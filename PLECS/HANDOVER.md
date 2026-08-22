@@ -132,8 +132,9 @@ IDA 标注：exe 6 函数重命名 + dll 1 函数重命名、6 注释（两库�
 任意皮肤互切，免 IDA 一键定位+补丁）。详见 `verify/conclusion_win506_ui_style.md`。
 
 **新增（2026-08-22，同日延伸）：Linux 5.0.6 样式切换 + 4.9 机制考证**——
-- Linux 包无任何样式插件且 GTK 集成被裁剪 ⇒ 可用皮肤仅 QtWidgets 内置的
-  Fusion（默认）+ Windows（Win98 复古风）；vista/win11 原理性不可用；
+- Linux 包无任何样式插件且 GTK 集成被裁剪；**Ubuntu 实测定论：Linux 版
+  Widgets 静态插件 key 表仅含 fusion（Windows key 未注册，补丁回落 Fusion），
+  Linux 无可补样式，分支结题**；vista/win11 原理性不可用（Win32 专属）；
 - IDA 终审实锤：Linux bin 的 "Fusion" 是 LLVM `"Loop Fusion"` 串的 +5 复用切片
   （tail-merging），故字节探针不可见；工厂/外观入口与 Windows exe 逐分支同构；
 - 补丁已产出：`scripts/linux506_style_patch_auto.py`（22 字节/3 处），

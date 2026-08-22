@@ -112,7 +112,34 @@ plecs49_apply_appearance_wrapper (0x11CFA30)   ← Appearance 设置入口
   0x71C8318 处的 vtable 区（off_71C8338 即 dark 分支替换的代理 vtable）；
 - 字节级 e8 直连穷举法在 4.9 上同样适用（本次用于确认 create 无导入）。
 
-## 结论与待办
+## 实机验证结论（✅ 2026-08-22 Ubuntu 22.04 定论）
+
+**Windows key 在 Linux 上不可用——分支正式结题。**
+
+- 用户实测 `PLECS.bin.Windows.uipatched`：界面与原版无差异；
+- 诊断：Linux 版 `libQt6Widgets.so.6` 的静态样式插件 key 表**只含 `fusion`**
+  （hex dump 实锤：`StyleHint.StandardPixmap.fusion./styles.Fusion.qdial`，
+  无第二 key；`windowsvista`/`windows11` 全文零命中）；
+- 对照 Windows 版 DLL 同区域为 `fusion......Windows.Fusion` 双 key——
+  同源 Qt 代码的平台条件编译差异：QWindowsStylePlugin 仅在 Windows 构建
+  中编入静态插件表（类本体在 Linux .so 中存在但无注册胶水）；
+- 运行时链路：create("Windows") → 表中无匹配 → nullptr → setStyle(nullptr)
+  → Qt 回落默认 → 维持 Fusion。补丁字节本身落盘正确（十项复核），
+  是目标 key 在该平台不存在；
+- 附带发现：装齐 xcb 依赖后（libxcb-cursor0 等）PLECS 观感显著改善——
+  这是 XCB 平台插件完整初始化的效果（字体渲染/DPI/菜单阴影），与样式无关；
+- QT_DEBUG_PLUGINS=1 对静态插件无诊断输出（它只报动态插件加载），此路不通
+  的原因已记录。
+
+### 最终跨平台皮肤矩阵
+
+| 平台 | 可用样式 key | 结论 |
+|---|---|---|
+| Windows | fusion, windowsvista✅部署, windows11, (Windows) | 四选三可用，补丁体系完整 |
+| Linux | 仅 fusion | 无可补，分支结题 |
+| macOS | 未测（推测 fusion + macos 原生） | 不影响主结论 |
+
+4.9 Linux 补丁不再产出（同 Widgets 单 key 表，打了同样回落）。
 
 - ✅ **可行性终审通过**：Linux 版与 Windows 版是同一套跨平台样式代码，
   补丁方法论完全同构；`Windows`（Win98 复古风）为 Linux 推荐皮肤；
