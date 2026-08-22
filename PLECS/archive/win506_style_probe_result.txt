@@ -1,0 +1,259 @@
+==============================================================================
+win506_style_probe — 2026-08-22T19:33:00.390236
+==============================================================================
+
+##############################################################################
+[49_vista] D:\plecs49\plugins\styles\qwindowsvistastylePlexim.dll
+  size: 142,848 bytes
+  -- ASCII style keys --
+    ASCII b'WindowsVista' @ 0x16809  ctx='.......................QWindowsVistaStyle...................................'
+    ASCII b'WindowsVista' @ 0x16869  ctx='...............p0......QWindowsVistaStyle..............p.......@.......`....'
+    ASCII b'WindowsVista' @ 0x16949  ctx='.......................QWindowsVistaAnimation...............................'
+    ASCII b'windowsvista' @ 0x16bf8  ctx='.M.......N..............windowsvista....X...................................'
+    ASCII b'windowsvista' @ 0x184bc  ctx="\\qtbase\\plugins\\styles\\qwindowsvistastylePlexim.pdb.....'...'.......'......."
+    ASCII b'windowsvista' @ 0x1983d  ctx='...........Y...l.......qwindowsvistastylePlexim.dll.qt_plugin_instance.qt_pl'
+  -- UTF-16 style keys --
+    UTF16 'windowsvista' x1 @ 0x226ee ctx='F.i.l.e.n.a.m.e...q.w.i.n.d.o.w.s.v.i.s.t.a.s.t.y.l.e.P.l.e.x.i.m...d.l.l.'
+  -- Qt banner hints --
+    b'6.5.' @ 0x18497 ctx='qtbuild-6.5.8-dynamic\\qtbase\\plugins\\styles\\qwindowsvist'
+  -- Qt imports --
+    qt6coreplexim.dll: 89 symbols
+    qt6guiplexim.dll: 172 symbols
+      -> ?colorScheme@QStyleHints@QtPlexim@@QEBA?AW4ColorScheme@Qt@2@XZ
+      -> ?styleHints@QGuiApplication@QtPlexim@@SAPEAVQStyleHints@2@XZ
+      -> ??0QBrush@QtPlexim@@QEAA@AEBVQColor@1@W4BrushStyle@Qt@1@@Z
+      -> ?style@QBrush@QtPlexim@@QEBA?AW4BrushStyle@Qt@2@XZ
+      -> ??0QPen@QtPlexim@@QEAA@AEBVQBrush@1@NW4PenStyle@Qt@1@W4PenCapStyle@41@W4PenJoinStyle@41@@Z
+    qt6widgetsplexim.dll: 147 symbols
+      -> ?staticMetaObject@QWindowsStyle@QtPlexim@@2UQMetaObject@2@B
+      -> ?currentImage@QBlendStyleAnimation@QtPlexim@@QEBA?AVQImage@2@XZ
+      -> ?staticMetaObject@QProgressStyleAnimation@QtPlexim@@2UQMetaObject@2@B
+      -> ?eventFilter@QWindowsStyle@QtPlexim@@MEAA_NPEAVQObject@2@PEAVQEvent@2@@Z
+      -> ?unpolish@QWindowsStyle@QtPlexim@@UEAAXPEAVQApplication@2@@Z
+      -> ?tabLayout@QCommonStylePrivate@QtPlexim@@UEBAXPEBVQStyleOptionTab@2@PEBVQWidget@2@PEAVQRect@2@2@Z
+      -> ?layoutSpacing@QCommonStyle@QtPlexim@@UEBAHW4ControlType@QSizePolicy@2@0W4Orientation@Qt@2@PEBVQStyleOption@2@PEBVQWidget@2@@Z
+      -> ?generatedIconPixmap@QCommonStyle@QtPlexim@@UEBA?AVQPixmap@2@W4Mode@QIcon@2@AEBV32@PEBVQStyleOption@2@@Z
+      -> ?isUpdateNeeded@QProgressStyleAnimation@QtPlexim@@MEBA_NXZ
+      -> ?qt_metacall@QProgressStyleAnimation@QtPlexim@@UEAAHW4Call@QMetaObject@2@HPEAPEAX@Z
+
+##############################################################################
+[50_modern] D:\plecs50\plugins\styles\qmodernwindowsstylePlexim.dll
+  size: 205,824 bytes
+  -- ASCII style keys --
+    ASCII b'WindowsVista' @ 0x231c1  ctx='.......................QWindowsVistaTransition.........QWindowsVistaPulse...'
+    ASCII b'WindowsVista' @ 0x231e1  ctx='istaTransition.........QWindowsVistaPulse...................................'
+    ASCII b'WindowsVista' @ 0x23241  ctx='...............p ......QWindowsVistaPulse..............QWindowsVistaStyle...'
+    ASCII b'Windows11' @ 0x23369  ctx='G......................QWindows11Style...................................'
+    ASCII b'Windows11' @ 0x233c1  ctx='...............P!......QWindows11Style..................H.......H........'
+    ASCII b'Windows11' @ 0x3091d  ctx='....[...............?AVQWindows11StylePrivate@QtPlexim@@....[............'
+    ASCII b'windowsvista' @ 0x236c8  ctx='........windows11.......windowsvista....Xa..............p.......P....... $..'
+    ASCII b'windowsvista' @ 0x31861  ctx='dowsStylePlugin..dKeys.lwindowsvistaiwindows11..............................'
+    ASCII b'windows11' @ 0x236b8  ctx=' .......0...............windows11.......windowsvista....Xa..............p'
+    ASCII b'windows11' @ 0x3186e  ctx='in..dKeys.lwindowsvistaiwindows11........................................'
+    ASCII b'modernwindows' @ 0x25914  ctx='\\qtbase\\plugins\\styles\\qmodernwindowsstylePlexim.pdb........&...&.......&....'
+    ASCII b'modernwindows' @ 0x2712d  ctx='... ...0...J...].......qmodernwindowsstylePlexim.dll.qt_plugin_instance.qt_pl'
+  -- UTF-16 style keys --
+  -- Qt banner hints --
+    b'6.8.' @ 0x258ef ctx='qtbuild-6.8.5-dynamic\\qtbase\\plugins\\styles\\qmodernwindo'
+  -- Qt imports --
+    qt6coreplexim.dll: 102 symbols
+    qt6guiplexim.dll: 212 symbols
+      -> ?styleHints@QGuiApplicationPrivate@QtPlexim@@2PEAVQStyleHints@2@EA
+      -> ?setBrush@QPainter@QtPlexim@@QEAAXW4BrushStyle@Qt@2@@Z
+      -> ?setPen@QPainter@QtPlexim@@QEAAXW4PenStyle@Qt@2@@Z
+      -> ??0QBrush@QtPlexim@@QEAA@W4GlobalColor@Qt@1@W4BrushStyle@31@@Z
+      -> ??0QBrush@QtPlexim@@QEAA@W4BrushStyle@Qt@1@@Z
+      -> ?colorScheme@QStyleHints@QtPlexim@@QEBA?AW4ColorScheme@Qt@2@XZ
+      -> ?styleHints@QGuiApplication@QtPlexim@@SAPEAVQStyleHints@2@XZ
+      -> ??0QBrush@QtPlexim@@QEAA@AEBVQColor@1@W4BrushStyle@Qt@1@@Z
+      -> ?style@QBrush@QtPlexim@@QEBA?AW4BrushStyle@Qt@2@XZ
+      -> ??0QPen@QtPlexim@@QEAA@AEBVQBrush@1@NW4PenStyle@Qt@1@W4PenCapStyle@41@W4PenJoinStyle@41@@Z
+    qt6widgetsplexim.dll: 197 symbols
+      -> ?staticMetaObject@QBlendStyleAnimation@QtPlexim@@2UQMetaObject@2@B
+      -> ?currentImage@QBlendStyleAnimation@QtPlexim@@QEBA?AVQImage@2@XZ
+      -> ?staticMetaObject@QNumberStyleAnimation@QtPlexim@@2UQMetaObject@2@B
+      -> ?isUpdateNeeded@QNumberStyleAnimation@QtPlexim@@MEBA_NXZ
+      -> ?qt_metacall@QNumberStyleAnimation@QtPlexim@@UEAAHW4Call@QMetaObject@2@HPEAPEAX@Z
+      -> ?qt_metacast@QNumberStyleAnimation@QtPlexim@@UEAAPEAXPEBD@Z
+      -> ?metaObject@QNumberStyleAnimation@QtPlexim@@UEBAPEBUQMetaObject@2@XZ
+      -> ?toolButtonElideText@QCommonStylePrivate@QtPlexim@@QEBA?AVQString@2@PEBVQStyleOptionToolButton@2@AEBVQRect@2@H@Z
+      -> ?viewItemDrawText@QCommonStylePrivate@QtPlexim@@QEBAXPEAVQPainter@2@PEBVQStyleOptionViewItem@2@AEBVQRect@2@@Z
+      -> ?currentValue@QNumberStyleAnimation@QtPlexim@@QEBANXZ
+
+##############################################################################
+[50_qtcore] D:\plecs50\Qt6CorePlexim.dll
+  size: 6,275,072 bytes
+  -- ASCII style keys --
+    ASCII b'Windows11' @ 0x557daf  ctx='gSystemVersionBase@2@B.?Windows11@QOperatingSystemVersion@QtPlexim@@2VQOp'
+    ASCII b'Windows11' @ 0x557dfe  ctx='gSystemVersionBase@2@B.?Windows11_21H2@QOperatingSystemVersion@QtPlexim@@'
+    ASCII b'Windows11' @ 0x557e52  ctx='gSystemVersionBase@2@B.?Windows11_22H2@QOperatingSystemVersion@QtPlexim@@'
+  -- UTF-16 style keys --
+  -- Qt banner hints --
+    b'Qt 6.' @ 0x3c7e70 ctx='........Qt 6.8.5 (x86_64-little_endian-llp64 shared (dyn'
+    b'6.8.' @ 0x3c7e73 ctx='.....Qt 6.8.5 (x86_64-little_endian-llp64 shared (dynami'
+  -- Qt imports --
+
+##############################################################################
+[49_qtcore] D:\plecs49\Qt6CorePlexim.dll
+  size: 5,486,592 bytes
+  -- ASCII style keys --
+    ASCII b'Windows11' @ 0x4a721b  ctx='gSystemVersionBase@2@B.?Windows11@QOperatingSystemVersion@QtPlexim@@2VQOp'
+    ASCII b'Windows11' @ 0x4a726a  ctx='gSystemVersionBase@2@B.?Windows11_21H2@QOperatingSystemVersion@QtPlexim@@'
+    ASCII b'Windows11' @ 0x4a72be  ctx='gSystemVersionBase@2@B.?Windows11_22H2@QOperatingSystemVersion@QtPlexim@@'
+  -- UTF-16 style keys --
+  -- Qt banner hints --
+    b'Qt 6.' @ 0x32e0d0 ctx='qt.conf.Qt 6.5.8 (x86_64-little_endian-llp64 shared (dyn'
+    b'6.5.' @ 0x32e0d3 ctx='conf.Qt 6.5.8 (x86_64-little_endian-llp64 shared (dynami'
+  -- Qt imports --
+
+##############################################################################
+[50_exe] D:\plecs50\PLECS.exe
+  size: 98,072,080 bytes
+  -- ASCII style keys --
+    ASCII b'Fusion' @ 0x4451078  ctx=' change.click to reset..Fusion..%1 | %2 | %3.....%.D.......@....b..C..'
+    ASCII b'Fusion' @ 0x58c4438  ctx='.?AV<lambda_5_>@?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@'
+    ASCII b'Fusion' @ 0x58c4468  ctx='Choice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@@cl@'
+  -- UTF-16 style keys --
+  -- Qt banner hints --
+    b'6.8.' @ 0x520ea9f ctx='.0.B&R.@6.8.:.>.BBJJ>:Zp.. .. .Q..........p.`.0.P"[....!'
+  -- Qt imports --
+    qt6concurrentplexim.dll: 19 symbols
+    qt6coreplexim.dll: 1677 symbols
+    qt6guiplexim.dll: 855 symbols
+      -> ?setColorScheme@QStyleHints@QtPlexim@@QEAAXW4ColorScheme@Qt@2@@Z
+      -> ?colorScheme@QStyleHints@QtPlexim@@QEBA?AW4ColorScheme@Qt@2@XZ
+      -> ?joinStyle@QPen@QtPlexim@@QEBA?AW4PenJoinStyle@Qt@2@XZ
+      -> ?capStyle@QPen@QtPlexim@@QEBA?AW4PenCapStyle@Qt@2@XZ
+      -> ?style@QBrush@QtPlexim@@QEBA?AW4BrushStyle@Qt@2@XZ
+      -> ??0QBrush@QtPlexim@@QEAA@W4BrushStyle@Qt@1@@Z
+      -> ?setDefaultStyleSheet@QTextDocument@QtPlexim@@QEAAXAEBVQString@2@@Z
+      -> ?style@QFont@QtPlexim@@QEBA?AW4Style@12@XZ
+      -> ?setStyleHint@QFont@QtPlexim@@QEAAXW4StyleHint@12@W4StyleStrategy@12@@Z
+      -> ?setStyle@QFont@QtPlexim@@QEAAXW4Style@12@@Z
+    qt6networkplexim.dll: 142 symbols
+    qt6printsupportplexim.dll: 30 symbols
+    qt6remoteobjectsplexim.dll: 25 symbols
+    qt6serialportplexim.dll: 26 symbols
+    qt6svgplexim.dll: 5 symbols
+    qt6widgetsplexim.dll: 2354 symbols
+      -> ?initStyleOption@QTabBar@QtPlexim@@MEBAXPEAVQStyleOptionTab@2@H@Z
+      -> ?editorEvent@QItemDelegate@QtPlexim@@MEAA_NPEAVQEvent@2@PEAVQAbstractItemModel@2@AEBVQStyleOptionViewItem@2@AEBVQModelIndex@2@@Z
+      -> ?drawCheck@QItemDelegate@QtPlexim@@MEBAXPEAVQPainter@2@AEBVQStyleOptionViewItem@2@AEBVQRect@2@W4CheckState@Qt@2@@Z
+      -> ?drawFocus@QItemDelegate@QtPlexim@@MEBAXPEAVQPainter@2@AEBVQStyleOptionViewItem@2@AEBVQRect@2@@Z
+      -> ?drawDecoration@QItemDelegate@QtPlexim@@MEBAXPEAVQPainter@2@AEBVQStyleOptionViewItem@2@AEBVQRect@2@AEBVQPixmap@2@@Z
+      -> ?drawDisplay@QItemDelegate@QtPlexim@@MEBAXPEAVQPainter@2@AEBVQStyleOptionViewItem@2@AEBVQRect@2@AEBVQString@2@@Z
+      -> ?updateEditorGeometry@QItemDelegate@QtPlexim@@UEBAXPEAVQWidget@2@AEBVQStyleOptionViewItem@2@AEBVQModelIndex@2@@Z
+      -> ?createEditor@QItemDelegate@QtPlexim@@UEBAPEAVQWidget@2@PEAV32@AEBVQStyleOptionViewItem@2@AEBVQModelIndex@2@@Z
+      -> ?sizeHint@QItemDelegate@QtPlexim@@UEBA?AVQSize@2@AEBVQStyleOptionViewItem@2@AEBVQModelIndex@2@@Z
+      -> ?paint@QItemDelegate@QtPlexim@@UEBAXPEAVQPainter@2@AEBVQStyleOptionViewItem@2@AEBVQModelIndex@2@@Z
+    qt6xmlplexim.dll: 31 symbols
+
+##############################################################################
+[49_exe] D:\plecs49\PLECS.exe
+  size: 84,842,712 bytes
+  -- ASCII style keys --
+    ASCII b'WindowsVista' @ 0x3c01380  ctx='..`@....@.`@......mC....WindowsVista....Fusion...RfD....l|mC....LxmC....RxmC'
+    ASCII b'Fusion' @ 0x3c01390  ctx='..mC....WindowsVista....Fusion...RfD....l|mC....LxmC....RxmC......`@..'
+    ASCII b'Fusion' @ 0x4da5b08  ctx='.?AV<lambda_5_>@?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@'
+    ASCII b'Fusion' @ 0x4da5b38  ctx='Choice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@@cl@'
+  -- UTF-16 style keys --
+  -- Qt banner hints --
+  -- Qt imports --
+    qt6concurrentplexim.dll: 19 symbols
+    qt6coreplexim.dll: 1564 symbols
+    qt6guiplexim.dll: 787 symbols
+      -> ?style@QPen@QtPlexim@@QEBA?AW4PenStyle@Qt@2@XZ
+      -> ?setStyle@QPen@QtPlexim@@QEAAXW4PenStyle@Qt@2@@Z
+      -> ?setCapStyle@QPen@QtPlexim@@QEAAXW4PenCapStyle@Qt@2@@Z
+      -> ?setJoinStyle@QPen@QtPlexim@@QEAAXW4PenJoinStyle@Qt@2@@Z
+      -> ?setBrush@QPainter@QtPlexim@@QEAAXW4BrushStyle@Qt@2@@Z
+      -> ?colorScheme@QStyleHints@QtPlexim@@QEBA?AW4ColorScheme@Qt@2@XZ
+      -> ?joinStyle@QPen@QtPlexim@@QEBA?AW4PenJoinStyle@Qt@2@XZ
+      -> ?capStyle@QPen@QtPlexim@@QEBA?AW4PenCapStyle@Qt@2@XZ
+      -> ?style@QBrush@QtPlexim@@QEBA?AW4BrushStyle@Qt@2@XZ
+      -> ?setStyle@QFont@QtPlexim@@QEAAXW4Style@12@@Z
+    qt6networkplexim.dll: 140 symbols
+    qt6printsupportplexim.dll: 30 symbols
+    qt6remoteobjectsplexim.dll: 25 symbols
+    qt6serialportplexim.dll: 26 symbols
+    qt6svgplexim.dll: 12 symbols
+    qt6widgetsplexim.dll: 2282 symbols
+      -> ?visualAlignment@QStyle@QtPlexim@@SA?AV?$QFlags@W4AlignmentFlag@Qt@QtPlexim@@@2@W4LayoutDirection@Qt@2@V32@@Z
+      -> ??1QStyleOptionGraphicsItem@QtPlexim@@QEAA@XZ
+      -> ??0QStyleOptionGraphicsItem@QtPlexim@@QEAA@XZ
+      -> ?initStyleOption@QHeaderView@QtPlexim@@MEBAXPEAVQStyleOptionHeader@2@@Z
+      -> ?initStyleOption@QHeaderView@QtPlexim@@EEBAXPEAVQStyleOptionFrame@2@@Z
+      -> ?initStyleOptionForIndex@QHeaderView@QtPlexim@@MEBAXPEAVQStyleOptionHeader@2@H@Z
+      -> ?initStyleOption@QTabBar@QtPlexim@@MEBAXPEAVQStyleOptionTab@2@H@Z
+      -> ?paint@QGraphicsPolygonItem@QtPlexim@@UEAAXPEAVQPainter@2@PEBVQStyleOptionGraphicsItem@2@PEAVQWidget@2@@Z
+      -> ?paint@QGraphicsItemGroup@QtPlexim@@UEAAXPEAVQPainter@2@PEBVQStyleOptionGraphicsItem@2@PEAVQWidget@2@@Z
+      -> ?paint@QGraphicsLineItem@QtPlexim@@UEAAXPEAVQPainter@2@PEBVQStyleOptionGraphicsItem@2@PEAVQWidget@2@@Z
+    qt6xmlplexim.dll: 31 symbols
+
+##############################################################################
+[50_exe] style-candidate context dump
+  b'Fusion' @ 0x4451078:
+    nd (75,75,75)...PLECS Colors....click to change.click to reset..Fusion..%1 | %2 | %3.....%.D.......@....b..C.... ..@.......@....t..C....z..C....
+  b'Fusion' @ 0x58c4438:
+    @llvm@@$$V@3@@Z@...........D.............?AV<lambda_5_>@?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@
+  b'Fusion' @ 0x58c4468:
+    bda_5_>@?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@@cl@llvm@@.......D.............?AV<lam
+  b'Fusion' @ 0x5a36c59:
+    ?AVMachineDominanceFrontier@llvm@@........D.............?AVMacroFusion@?A0xce43503e@@.....D.............?AVGCModuleInfo@llvm@@....D.............
+  b'Fusion' @ 0x5a67b0f:
+    BasicBlock@4@@std@@.................D.............?AV?$parser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@..........D.............?AV?$opt@W4Fus
+  b'Fusion' @ 0x5a67b5c:
+    nceAnalysisChoice@@@cl@llvm@@..........D.............?AV?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@
+  b'Fusion' @ 0x5a67b8c:
+    .....?AV?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@@cl@llvm@@...................D........
+  b'Fusion' @ 0x5a67bf4:
+    @@@cl@llvm@@...................D.............?AV?$opt_storage@W4FusionDependenceAnalysisChoice@@$0A@$0A@@cl@llvm@@.............D.............?AU
+  b'Fusion' @ 0x5a67c54:
+    $0A@$0A@@cl@llvm@@.............D.............?AU?$OptionValue@W4FusionDependenceAnalysisChoice@@@cl@llvm@@.....D.............?AU?$OptionValueBas
+  b'Fusion' @ 0x5a67ca8:
+    ysisChoice@@@cl@llvm@@.....D.............?AU?$OptionValueBase@W4FusionDependenceAnalysisChoice@@$0A@@cl@llvm@@.............D.............?AV?$Op
+  b'Fusion' @ 0x5a67d08:
+    $0A@@cl@llvm@@.............D.............?AV?$OptionValueCopy@W4FusionDependenceAnalysisChoice@@@cl@llvm@@.................D.............?AV?$_F
+  b'Fusion' @ 0x5a67d67:
+    @@cl@llvm@@.................D.............?AV?$_Func_base@XAEBW4FusionDependenceAnalysisChoice@@@std@@......D.............?AV?$_Func_impl_no_all
+  b'Fusion' @ 0x5a67dcf:
+    ....D.............?AV?$_Func_impl_no_alloc@V<lambda_5_>@?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@
+  b'Fusion' @ 0x5a67dff:
+    bda_5_>@?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@@cl@llvm@@XAEBW4FusionDependenceAnalys
+  b'Fusion' @ 0x5a67e39:
+    ser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@@cl@llvm@@XAEBW4FusionDependenceAnalysisChoice@@@std@@....D.............?AV?$_Func_impl_no_alloc
+  b'dark mode' @ 0x4451000:
+     > 4.5 for a good readability..- The actual "normalBg" color in dark mode is set in the "General" tab, between (0,0,0) and (75,75,75)...PLECS Co
+
+##############################################################################
+[49_exe] style-candidate context dump
+  b'Fusion' @ 0x3c01390:
+    n.mC......`@......mC......`@....@.`@......mC....WindowsVista....Fusion...RfD....l|mC....LxmC....RxmC......`@......mC....tzmC......mC......mC....
+  b'Fusion' @ 0x4da5b08:
+    @llvm@@$$V@3@@Z@........H.aD.............?AV<lambda_5_>@?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@
+  b'Fusion' @ 0x4da5b38:
+    bda_5_>@?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@@cl@llvm@@....H.aD.............?AV<lam
+  b'Fusion' @ 0x4e17aa9:
+    ?AVMachineDominanceFrontier@llvm@@.....H.aD.............?AVMacroFusion@?A0xce43503e@@..H.aD.............?AVGCModuleInfo@llvm@@.H.aD.............
+  b'Fusion' @ 0x4e4895f:
+    BasicBlock@4@@std@@..............H.aD.............?AV?$parser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@.......H.aD.............?AV?$opt@W4Fus
+  b'Fusion' @ 0x4e489ac:
+    nceAnalysisChoice@@@cl@llvm@@.......H.aD.............?AV?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@
+  b'Fusion' @ 0x4e489dc:
+    .....?AV?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@@cl@llvm@@................H.aD........
+  b'Fusion' @ 0x4e48a44:
+    @@@cl@llvm@@................H.aD.............?AV?$opt_storage@W4FusionDependenceAnalysisChoice@@$0A@$0A@@cl@llvm@@..........H.aD.............?AU
+  b'Fusion' @ 0x4e48aa4:
+    $0A@$0A@@cl@llvm@@..........H.aD.............?AU?$OptionValue@W4FusionDependenceAnalysisChoice@@@cl@llvm@@..H.aD.............?AU?$OptionValueBas
+  b'Fusion' @ 0x4e48af8:
+    ysisChoice@@@cl@llvm@@..H.aD.............?AU?$OptionValueBase@W4FusionDependenceAnalysisChoice@@$0A@@cl@llvm@@..........H.aD.............?AV?$Op
+  b'Fusion' @ 0x4e48b58:
+    $0A@@cl@llvm@@..........H.aD.............?AV?$OptionValueCopy@W4FusionDependenceAnalysisChoice@@@cl@llvm@@..............H.aD.............?AV?$_F
+  b'Fusion' @ 0x4e48bb7:
+    @@cl@llvm@@..............H.aD.............?AV?$_Func_base@XAEBW4FusionDependenceAnalysisChoice@@@std@@...H.aD.............?AV?$_Func_impl_no_all
+  b'Fusion' @ 0x4e48c1f:
+    .H.aD.............?AV?$_Func_impl_no_alloc@V<lambda_5_>@?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@
+  b'Fusion' @ 0x4e48c4f:
+    bda_5_>@?$opt@W4FusionDependenceAnalysisChoice@@$0A@V?$parser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@@cl@llvm@@XAEBW4FusionDependenceAnalys
+  b'Fusion' @ 0x4e48c89:
+    ser@W4FusionDependenceAnalysisChoice@@@cl@llvm@@@cl@llvm@@XAEBW4FusionDependenceAnalysisChoice@@@std@@.H.aD.............?AV?$_Func_impl_no_alloc

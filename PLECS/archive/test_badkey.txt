@@ -1,0 +1,6 @@
+[!] 未知皮肤 'badskin'。已知目录：
+    windowsvista   经典原生风（4.9 同款，推荐）
+    windows11      Fluent 圆角现代风
+    Windows        Win98/XP 复古浮雕风
+    Fusion         官方默认灰色跨平台风
+    （如需第三方自定义样式插件 key，请改代码中 STYLES 表）

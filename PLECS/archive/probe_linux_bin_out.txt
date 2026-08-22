@@ -1,0 +1,4 @@
+PLECS.bin size: 134,077,216
+'\0Fusion\0' hits: []
+'PLECS Colors' @ 0x6145b39
+'dark mode is set in the' @ 0x62a8b40

@@ -1,0 +1,4 @@
+4.9 PLECS.bin size: 117,054,624
+WindowsVista: x1
+  @0x5664f30: 'eLabel.clicked..ClickableLabel..13PlecsComboBox.WindowsVista....20AppearanceProxyStyle..................'
+Fusion: x9

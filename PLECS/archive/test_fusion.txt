@@ -1,0 +1,13 @@
+[*] D:\plecs50\PLECS.exe  size=98,072,080  sha256=71685f8f0e7ca7b08388a1b4ea96d19abb975cf3abbad34de2bbff3eb666c44a
+[*] 目标皮肤: Fusion
+[1] IAT slot: 0x1442c8ef0
+[2] create() call sites: ['0x1408d8327', '0x140bef226']
+[3] style leas x3: 当前指向 ['fusion', 'windowsvista']
+[*] 检测到现有皮肤 fusion/windowsvista -> 切换为 'Fusion'（混合态属正常：旧补丁可能未覆盖全部调用点）
+[4] plant 'Fusion' @ 0x1417aa06e (zero-run, reloc-free)
+[5] patch plan:
+    file 0x17a946e: 00 00 00 00 00 00 00 -> 46 75 73 69 6f 6e 00   (plant string)
+    file 0x8d7711: 48 8d 15 60 a9 b7 03 -> 48 8d 15 56 1d ed 00   (lea rdx @ 0x1408d8311 ('Fusion' -> 'Fusion'))
+    file 0xbee5af: 48 8d 15 23 c3 6e 03 -> 48 8d 15 b8 ae bb 00   (lea rdx @ 0x140bef1af ('windowsvista' -> 'Fusion'))
+    file 0xbee60e: 48 8d 15 c4 c2 6e 03 -> 48 8d 15 59 ae bb 00   (lea rdx @ 0x140bef20e ('windowsvista' -> 'Fusion'))
+[dry-run] add --apply to write.

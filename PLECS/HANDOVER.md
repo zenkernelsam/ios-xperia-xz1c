@@ -120,6 +120,29 @@ ret 化它同时废掉 kill-timer 的退出路径（双重效果）；正常关�
 详见 `verify/conclusion_windows_506_patch_implementation.md`（v2）。
 IDA 标注：exe 6 函数重命名 + dll 1 函数重命名、6 注释（两库已存）。待实机验证。
 
+**新增（2026-08-22，题外话分支 ✅ 已结题）：Windows 5.0.6 UI 原生样式恢复**——
+5.0 灰色 Fusion 观感根因 = exe 内样式工厂 `plecs_style_factory`（VA 0x140BEF180）
+硬编码 "Fusion" 且经全 exe 唯一 `QApplication::setStyle` 调用点生效
+（⇒ `QT_STYLE_OVERRIDE` 无效）；而官方自带的 `qmodernwindowsstylePlexim.dll`
+（Qt 6.8.5）实际同时注册 `windowsvista`+`windows11` 双 key，原生观感插件从未缺席。
+终版方案 = **27 字节 exe 补丁**（.rdata 零填充区植入 "windowsvista" + 两处
+`lea rdx, aFusion` disp32 重定向），**实机验证通过**：界面完整恢复 4.9 原生观感，
+授权路径零触碰（与 ReTeam 12 字节补丁不重叠）。部署哈希 `71685f8f…`。
+版本更新复用：`scripts/win506_style_patch_auto.py` v2（四皮肤别名菜单 +
+任意皮肤互切，免 IDA 一键定位+补丁）。详见 `verify/conclusion_win506_ui_style.md`。
+
+**新增（2026-08-22，同日延伸）：Linux 5.0.6 样式切换 + 4.9 机制考证**——
+- Linux 包无任何样式插件且 GTK 集成被裁剪 ⇒ 可用皮肤仅 QtWidgets 内置的
+  Fusion（默认）+ Windows（Win98 复古风）；vista/win11 原理性不可用；
+- IDA 终审实锤：Linux bin 的 "Fusion" 是 LLVM `"Loop Fusion"` 串的 +5 复用切片
+  （tail-merging），故字节探针不可见；工厂/外观入口与 Windows exe 逐分支同构；
+- 补丁已产出：`scripts/linux506_style_patch_auto.py`（22 字节/3 处），
+  成品 `PLECS.bin.Windows.uipatched`，**待 Ubuntu 实机验证**；
+- 4.9 对照考证：候选列表机制（`setStyle("WindowsVista")` 失败回落 Fusion）+
+  AppearanceProxyStyle 暗色包装；4.9 Linux 用户实际看到的也一直是 Fusion
+  （回落分支），完美解释两代用户行为差异。详见
+  `verify/linux506_style_feasibility_note.md`。
+
 ---
 
 ## 4. 待办 1：Linux 4.9.10 运行失败（非 patch 问题）
@@ -252,8 +275,13 @@ v1 patched DMG ×4，仅作 v1↔v2 diff 对照用，不再维护。
 | `scripts/plecs_linux_repro.sh` | Linux 复现脚本（5.0.6 地址已修正） |
 | `scripts/make_v2_macos.py` | macOS v2 批量 patch 脚本（幂等 + 三重断言） |
 | `scripts/win506_patch.py` | Windows 5.0.6 patch 脚本（三重断言 + SHA256 门） |
+| `scripts/win506_native_style_patch.py` | Windows 5.0.6 UI 样式补丁（固定地址版，27 字节/3 处，2026-08-22） |
+| `scripts/win506_style_patch_auto.py` | **UI 样式补丁·版本自适应版 v2**（Qt 架构锚点自动定位；四皮肤别名菜单 vista/win11/classicwin/fusion；任意皮肤间直接切换；PLECS 更新后免 IDA 一键复用） |
+| `scripts/win506_style_probe.py` | 样式插件字节级取证探针（styles key / Qt 版本横幅 / 导入表） |
+| `scripts/linux506_style_patch_auto.py` | **Linux 5.0.6 样式补丁·版本自适应版**（Win98 复古风等，22 字节/3 处；实机验证待做） |
 | `scripts/scan_callers.py` | ELF x86-64 全二进制调用者扫描工具 |
 | `verify/conclusion_windows_506_patcher_analysis.md` | Windows 5.0.6 第三方 patcher 逆向分析（2026-08-21） |
+| `verify/conclusion_win506_ui_style.md` | **Windows 5.0.6 UI 原生样式恢复（题外话分支结题，2026-08-22：27 字节 exe 补丁实机验证通过 + 版本自适应补丁器）** |
 | `verify/conclusion_methodology_comparison.md` | 本团队 vs 第三方方法论对比研究（2026-08-21） |
 | `verify/conclusion_495_reference_autopsy.md` | 4.9.5 参照样本结案：exe 侧悬案告破 + 三代方案谱系（2026-08-22） |
 | `archive/pps506_patcher.py` + `archive/pps506_data.json` / `archive/pps506_embedded_license.txt` | 第三方攻击样本原件 + 数据字典/license 存档（物证） |
@@ -341,3 +369,28 @@ PLECS_macOS/
 - **Blockset v2 DMG 已交付**：`Patched_v2/PLECS_Blockset_5.0.6_maca64_patched_v2.dmg`
   （346M，三处 patch + license 打包 + 卫生清理完成），待明日运行时验证
   （三项：内嵌 app 启动 / MATLAB+Simulink 仿真 / RSim 路径）。
+
+---
+
+## 附录 C：2026-08-22 工作日志（UI 样式分支会话摘要）
+
+1. **题外话分支结题**：Windows 5.0.6 UI 原生样式恢复（丑小鸭→白天鹅）。
+   静态取证（字节探针 + IDA Pro MCP）→ 27 字节 exe 补丁 → 实机验证通过；
+2. **三个关键结论**：
+   - `qmodernwindowsstylePlexim.dll`（Qt 6.8.5）注册 `windowsvista`+`windows11`
+     双 key → 上游「实验 C 移植插件」路线作废，原生观感从未缺席；
+   - 全 exe 唯一 `QApplication::setStyle`（VA 0x140BEF5B4）+ 工厂硬编码
+     "Fusion" ⇒ `QT_STYLE_OVERRIDE` 判死（实验 A 作废有据）；
+   - 补丁 = 植串 + 双 lea 重定向；版本自适应工具链已固化（免 IDA 复用）。
+3. **过程教训存档**：
+   - `.uipatched` 后缀文件未真正覆盖程序目录 exe 造成一轮假失败——
+     **替换后必须 certutil 哈希比对再测试**；
+   - 自写 PE 导入表解析器槽位公式错误（应为 FirstThunk + 8×索引），
+     由 IDA 反汇编对拍抓出——自研解析器必须交叉裁判；
+4. **文档动作**：新增 `verify/conclusion_win506_ui_style.md` +
+   `scripts/win506_native_style_patch.py` / `win506_style_patch_auto.py` /
+   `win506_style_probe.py`；`WIN506_UI_STYLE_HANDOVER.md` 各实验标注结局并结题；
+   本文件 §3/§9 索引同步更新。
+5. **同日延伸（Linux + 4.9 考证）**：新增 `verify/linux506_style_feasibility_note.md`
+   + `scripts/linux506_style_patch_auto.py`；4.9/5.0 两代 Linux IDB 均已标注存盘
+   （archive/linux_extract*/plecs/*.i64）。Linux 实机验证待做（重启至 Ubuntu 测试）。

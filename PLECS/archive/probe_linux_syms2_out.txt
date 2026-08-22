@@ -1,0 +1,44 @@
+_ZN8QtPlexim12QFusionStyleC1ERNS_19QFusionStylePrivateE
+    @ 0x2d71b0  size=29
+_ZN8QtPlexim12QFusionStyleC1Ev
+    @ 0x2d70d0  size=215
+_ZN8QtPlexim12QFusionStyleC2ERNS_19QFusionStylePrivateE
+    @ 0x2d71b0  size=29
+_ZN8QtPlexim12QFusionStyleC2Ev
+    @ 0x2d70d0  size=215
+_ZN8QtPlexim12QStylePlugin11qt_metacallENS_11QMetaObject4CallEiPPv
+    @ 0x25d5a0  size=9
+_ZN8QtPlexim12QStylePlugin11qt_metacastEPKc
+    @ 0x25d540  size=83
+_ZN8QtPlexim12QStylePlugin16staticMetaObjectE
+    @ 0x7c6040  size=56
+_ZN8QtPlexim12QStylePluginC1EPNS_7QObjectE
+    @ 0x25d4e0  size=29
+_ZN8QtPlexim12QStylePluginC2EPNS_7QObjectE
+    @ 0x25d4e0  size=29
+_ZN8QtPlexim12QStylePluginD0Ev
+    @ 0x25d520  size=27
+_ZN8QtPlexim12QStylePluginD1Ev
+    @ 0x25d500  size=23
+_ZN8QtPlexim12QStylePluginD2Ev
+    @ 0x25d500  size=23
+_ZN8QtPlexim13QStyleFactory4keysEv
+    @ 0x258c30  size=750
+_ZN8QtPlexim13QStyleFactory6createERKNS_7QStringE
+    @ 0x2589d0  size=598
+_ZN8QtPlexim13QWindowsStyleC1ERNS_20QWindowsStylePrivateE
+    @ 0x2ca8e0  size=29
+_ZN8QtPlexim13QWindowsStyleC1Ev
+    @ 0x2ca890  size=66
+_ZN8QtPlexim13QWindowsStyleC2ERNS_20QWindowsStylePrivateE
+    @ 0x2ca8e0  size=29
+_ZN8QtPlexim13QWindowsStyleC2Ev
+    @ 0x2ca890  size=66
+_ZNK8QtPlexim12QStylePlugin10metaObjectEv
+    @ 0x25d4c0  size=32
+_ZTIN8QtPlexim12QStylePluginE
+    @ 0x7c5f98  size=24
+_ZTSN8QtPlexim12QStylePluginE
+    @ 0x660360  size=26
+_ZTVN8QtPlexim12QStylePluginE
+    @ 0x7c5fb0  size=120

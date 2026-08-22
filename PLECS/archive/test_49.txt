@@ -1,0 +1,10 @@
+[*] 别名 'vista' -> 'windowsvista'
+[*] D:\plecs49\PLECS.exe  size=84,842,712  sha256=a45906eeae29055a2bd8c72404c761586a36a4515a4d2c0f54d47a268b2ba822
+[*] 目标皮肤: windowsvista
+Traceback (most recent call last):
+  File "D:\Desktop\Patch\PLECS\scripts\win506_style_patch_auto.py", line 306, in <module>
+    main()
+  File "D:\Desktop\Patch\PLECS\scripts\win506_style_patch_auto.py", line 178, in main
+    assert len(hits) == 1, f"expect exactly 1 create import, got {hits}"
+           ^^^^^^^^^^^^^^
+AssertionError: expect exactly 1 create import, got []
