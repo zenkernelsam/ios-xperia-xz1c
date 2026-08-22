@@ -2,12 +2,17 @@
 
 > **目的**：让任何人（包括未来的我们）根据本文档从零复现，**不重走五轮弯路**。
 > 所有结论均经 Windows 11 实机验证，含完整失败案例的法医证据。
-> 配套文档：`PIEBALD_PRO_BYPASS_REPORT_WINDOWS.md`（技术细节 §5.5–§5.8）
+> 配套文档：`PIEBALD_PRO_BYPASS_REPORT_WINDOWS.md`（0.5.2 技术细节 §5.5–§5.8）、
+> `0.6.0/PIEBALD_060_PATCH_REPORT.md`（0.6.0 移植报告）。
+>
+> **版本目录约定**：每个目标版本一个子目录（如 `0.6.0/`），存放该版本的
+> 补丁脚本、产物与报告；原版 exe 与 IDA 数据库留在上级共享。
 
 ---
 
 ## 0. 快速复现（TL;DR，只想拿结果看这里）
 
+**0.5.2 版本：**
 ```cmd
 cd Piebald_Windows
 python patch_piebald_windows_v5.py --dry-run    :: 校验原版字节（必须 ALL MATCH）
@@ -15,11 +20,32 @@ python patch_piebald_windows_v5.py              :: 生成 piebald_patched_v5.exe
 python patch_piebald_windows_v5.py --verify     :: 复核补丁完整性
 ```
 
-前提：`piebald_unpatched.exe` SHA256 = `3edc2c096d2d91c6f6391f661c4e8e30ef457ce4e5b96c0ebbed40967dfab814`
-预期产物 SHA256 = `e4f153048af53db909824b5defd7618cd57e7315282249bbbabe957db42f19da`
+**0.6.0 版本**（脚本在 `0.6.0/` 子目录，自动回溯上级找原版）：
+```cmd
+cd Piebald_Windows\0.6.0
+python patch_piebald_060.py --dry-run && python patch_piebald_060.py && python patch_piebald_060.py --verify
+```
+
+前提哈希：
+- 0.5.2 原版 = `3edc2c096d2d91c6f6391f661c4e8e30ef457ce4e5b96c0ebbed40967dfab814`
+  → 产物 v5 = `e4f153048af53db909824b5defd7618cd57e7315282249bbbabe957db42f19da`
+- 0.6.0 原版 = `f9cd3e04a6c15502fe74273848900faca0e5a629c808095f749108329985b731`
+  → 产物 060 = `ddb383615974d9af00494fbc9db2797574243ab8d1b16e54c167f843cc1c4bea`
 
 验证方式：登录任意账号（免费即可）→ 消息排队 / 继续回复 / 中断 / regenerate 全部可用；
 订阅页显示 Pro。**不要用未登录状态判断成败**——未登录显示登录界面才是正确行为。
+
+### 新版本移植清单（下次 0.7.0 直接照做）
+
+1. 磁盘普查：`analysis/scan_census_060.py` 改目标文件跑一遍——错误串副本数
+   （=L2/L3 实例数信号）、同步门签名站点、枚举池布局；
+2. IDA 归属：错误串 xref 反查宿主；L2 看 DISC×2+NONE64×2 齐整度；
+   L3 三胞胎看 PLAN jz；同步门八胞胎按签名基址 +6/+21 取点；
+3. Serialize 定位：枚举字符串池 xref → 入口 `movzx eax,[rcx]` + switch 跳转表
+   + 引号写入特征筛选（0.6.0 起合并串可能拆散，别依赖完整匹配）；
+4. **每个点先读实测字节再写表**——寄存器（rbx/rdx 变体）和 jz 位移
+   （09/0C/1C）都会随版本漂移；
+5. None 检查永远保留；jz NOP 永远全宽 2 字节；写入永远全宽度。
 
 ---
 

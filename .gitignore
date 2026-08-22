@@ -34,3 +34,6 @@ win506_ida/*.i64
 # 探针/中间产物保留，但大输出除外
 archive/linux_tree.txt
 archive/plugins_full.txt
+
+# python bytecode
+__pycache__/
