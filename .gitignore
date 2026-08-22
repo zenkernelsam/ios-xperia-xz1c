@@ -7,3 +7,13 @@
 *.orig
 *.app/
 piebald_orig_v0.5.2
+
+# IDA loose database files (unpacked .i64)
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+
+# session working-dir placeholder (tooling artifact, not project content)
+Patch/
