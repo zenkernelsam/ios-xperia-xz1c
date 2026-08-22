@@ -1,0 +1,32 @@
+{
+ "file": "C:\\Users\\Cisco He\\Desktop\\PLECS\\macOS_extract\\PLECS 4.9.10\\PLECS 4.9.app\\Contents\\MacOS\\PLECS",
+ "size": 93753504,
+ "signature_blob": {
+  "offset": "0x58b2fd0",
+  "size": "0xb60d0"
+ },
+ "superblob": {
+  "magic": "0xfade0cc0",
+  "length": 736654,
+  "count": 5
+ },
+ "codedirectory": {
+  "version": "0xb17bc",
+  "flags": "0x20500",
+  "hash_offset": "0x58b3160",
+  "ident": "com.plexim.plecs",
+  "team_id": "65S8P623ZX",
+  "n_special": 7,
+  "n_code": 22707,
+  "code_limit": "0x58b2fd0",
+  "hash_size": 32,
+  "hash_type": 2,
+  "page_size_log2": 12
+ },
+ "page_verify": {
+  "page_size": 4096,
+  "checked": 22707,
+  "mismatch": 0,
+  "valid": true
+ }
+}

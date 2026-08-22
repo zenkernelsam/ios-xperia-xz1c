@@ -1,0 +1,148 @@
+{
+ "input": "C:\\Users\\Cisco He\\Desktop\\PLECS\\macOS_extract\\PLECS 4.9.10\\PLECS 4.9.app\\Contents\\MacOS\\PLECS",
+ "image_base": "0x100000000",
+ "checks": {
+  "M_A1_sign_kw": {
+   "count": 1,
+   "addrs": [
+    "0x104609c20"
+   ],
+   "content": "SIGN= keyword required but missing from the license certificate."
+  },
+  "M_A1_missing_dongle": {
+   "count": 1,
+   "addrs": [
+    "0x104609c09"
+   ],
+   "content": "Missing Dongle Driver."
+  },
+  "M_A1_banner": {
+   "count": 1,
+   "addrs": [
+    "0x104620c02"
+   ],
+   "content": "FlexNet Licensing v11.18.3.0 build 283040 (ipv6) arm64_mac11 (liblmgr.a), Copyright (c) 1988-2021 Flexera. All Rights Reserved."
+  },
+  "M_A2_checkout_str": {
+   "count": 1,
+   "addrs": [
+    "0x10461e6cb"
+   ],
+   "content": "Checkout succeeded: %s/%s\n"
+  },
+  "M_A2_msgtable_A": {
+   "table_ea": "0x1050e3180",
+   "xrefs": [
+    {
+     "from": "0x100e8e6b4",
+     "type": 1,
+     "func": "sub_100E8E500",
+     "func_ea": "0x100e8e500"
+    },
+    {
+     "from": "0x100e8f0bc",
+     "type": 1,
+     "func": "sub_100E8F008",
+     "func_ea": "0x100e8f008"
+    }
+   ]
+  },
+  "M_A2_msgtable_B": {
+   "table_ea": "0x1050ead40",
+   "xrefs": [
+    {
+     "from": "0x10105b718",
+     "type": 1,
+     "func": "sub_10105B668",
+     "func_ea": "0x10105b668"
+    },
+    {
+     "from": "0x10105c0d4",
+     "type": 1,
+     "func": "sub_10105C058",
+     "func_ea": "0x10105c058"
+    },
+    {
+     "from": "0x10105c220",
+     "type": 1,
+     "func": "sub_10105C1D4",
+     "func_ea": "0x10105c1d4"
+    }
+   ]
+  },
+  "M_A2_checkout_ref_decomp": "__int64 __fastcall sub_100FF9510(\n        __int64 a1,\n        __int64 a2,\n        __int64 a3,\n        int a4,\n        __int64 a5,\n        __int64 a6,\n        __int16 a7,\n        int a8,\n        int a9,\n        __int64 a10)\n{\n  bool v11; // [xsp+1Ch] [xbp-94h]\n  __int64 v12; // [xsp+40h] [xbp-70h]\n  _QWORD *i; // [xsp+48h] [xbp-68h]\n  _QWORD *v14; // [xsp+48h] [xbp-68h]\n  int v15; // [xsp+50h] [xbp-60h]\n  int v16; // [xsp+54h] [xbp-5Ch]\n  __int64 v17; // [xsp+58h] [xbp-58h]\n\n  v16 = 0;\n  if ( qword_1054BF4E8 == -1 )\n    qword_1054BF4E8 = sub_10101254C(a1, \"FLEXLM_DIAGNOSTICS\");\n  if ( qword_1054BF4E8 && *(char *)qword_1054BF4E8 >= 51 && (*(_QWORD *)(*(_QWORD *)(a1 + 256) + 4424LL) & 4LL) != 0 )\n  {\n    fprintf(__stderrp, \"Checkout succeeded: %s/%s\\n\", (const char *)(a6 + 2), (const char *)(a6 + 584));\n    fprintf(__stderrp, \"\\tLicense file: %s\\n\", *(const char **)(*(_QWORD *)(a1 + 304) + 8LL * *(int *)(a6 + 624)));\n    if ( *(int *)(*(_QWORD *)(a1 + 248) + 20LL) >= 0 && *(_QWORD *)(a6 + 608) && **(_BYTE **)(a6 + 608) )\n    {\n      fprintf(__stderrp, \"\\tLicense Server: \");\n      if ( *(_DWORD *)(*(_QWORD *)(a6 + 608) + 1052LL) != -1 )\n        fprintf(__stderrp, \"%d\", *(_DWORD *)(*(_QWORD *)(a6 + 608) + 1052LL));\n      fprintf(__stderrp, \"@%s\", *(const char **)(a6 + 608));\n    }\n    else\n    {\n      fprintf(__stderrp, \"\\tNo server used\");\n    }\n    fprintf(__stderrp, \"\\n\");\n  }\n  v17 = sub_100FF9E64(a1, a2, 0LL, 1LL);\n  if ( v17 )\n  {\n    if ( (sub_101008968(v17 + 1840), (*(_WORD *)(v17 + 776) & 1) == 0) && *(_WORD *)(v17 + 776) != 4\n      || *(_BYTE *)(v17 + 8)\n      && a9 == 5\n      && (*(_WORD *)(v17 + 776) & 1) != 0\n      && *(_DWORD *)(v17 + 60) == *(_DWORD *)(*(_QWORD *)(a1 + 248) + 28LL) )\n    {\n      v15 = 1;\n      if ( a8 == -35 )\n        *(_WORD *)(v17 + 776) = 4;\n      else\n        *(_WORD *)(v17 + 776) &= 2u;\n      if ( (*(_WORD *)(v17 + 776) & 2) != 0 || (*(_WORD *)(v17 + 776) & 8) != 0 || *(_BYTE *)(a6 + 939) == 1 || a9 != 4 )\n      {\n        if ( *(_BYTE *)(a6 + 939) != 1 && a9 == 5 )\n        {\n          *(_DWORD *)(v17 + 1844) = *(_DWORD *)(a6 + 1052);\n        }\n        else if ( *(_DWORD *)(v17 + 52) < a4 )\n        {\n          *(_DWORD *)(v17 + 52) = a4;\n        }\n      }\n      else\n      {\n        ++*(_DWORD *)(v17 + 1832);\n        *(_DWORD *)(v17 + 1836) += *(_DWORD *)(a6 + 1052);\n        *(_DWORD *)(v17 + 52) += *(_DWORD *)(a6 + 1052);\n      }\n      if ( (int)sub_10100769C(a1, v17 + 39, a3) < 0 )\n        sub_10107D560(v17 + 39, a3, 10LL, 0",
+  "M_A2_ref_100E8E6B4": {
+   "in_func": "0x100e8e500",
+   "decomp_head": "__int64 __fastcall sub_100E8E500(__int64 a1, __int64 a2, QtPlexim::QString *a3)\n{\n  __int64 v6; // x21\n  __int64 v7; // x22\n  const QtPlexim::QString *v8; // x1\n  int v9; // w21\n  const char *v10; // x0\n  const char *v11; // x22\n  size_t v12; // x0\n  __int64 v13; // x19\n  atomic_uint *v14; // x8\n  __int64 v15; // x9\n  unsigned int v16; // w8\n  const char *v17; // x21\n  size_t v18; // x0\n  atomic_uint *v19; // x8\n  __int64 v20; // x9\n  __int128 v22; // [xsp+0h] [xbp-70h] BYREF\n  __int64 v23; // [xsp+10h] [xbp-60h]\n  _QWORD v24[2]; // [xsp+18h] [xbp-58h] BYREF\n  __int128 v25; // [xsp+28h] [xbp-48h] BYREF\n  __int64 v26; // [xsp+38h] [xbp-38h]\n\n  if ( !*(_QWORD *)(a1 + 56) )\n    return 0LL;\n  sub_100EACB5C(v24, a2);\n  v6 = *(_QWORD *)(a1 + 56);\n  v7 = v24[0];\n  QtPlexim::QString::toLatin1_helper(a3, v8);\n  if ( !(_QWORD)v25 || *(int *)v25 >= 2 )\n    QtPlexim::QByteArray::reallocData(&v25, v26, 1LL);\n  v9 = sub_101033C38(v6, v7, *((_QWORD *)&v25 + 1), 1LL, 3LL, *(_QWORD *)(a1 + 64), 0x4000LL);\n  if ( (_QWORD)v25 && atomic_fetch_add((atomic_uint *volatile)v25, 0xFFFFFFFF) == 1 )\n    QtPlexim::QArrayData::deallocate(v25, 1LL, 8LL);\n  if ( v9 )\n  {\n    v10 = (const char *)sub_10105B668(*(_QWORD *)(a1 + 56));\n    v11 = v10;\n    if ( v10 )\n      v12 = strlen(v10);\n    else\n      v12 = 0LL;\n    QtPlexim::QString::fromUtf8(&v25, v12, v11);\n    v22 = v25;\n    v23 = v26;\n    v14 = *(atomic_uint **)a2;\n    v15 = *(_QWORD *)(a2 + 8);\n    *(_QWORD *)&v25 = v14;\n    *((_QWORD *)&v25 + 1) = v15;\n    v26 = *(_QWORD *)(a2 + 16);\n    if ( v14 )\n      atomic_fetch_add(v14, 1u);\n    sub_100E923C0(a1 + 104, &v25, &v22);\n    if ( (_QWORD)v25 && atomic_fetch_add((atomic_uint *volatile)v25, 0xFFFFFFFF) == 1 )\n      QtPlexim::QArrayData::deallocate(v25, 1LL, 8LL);\n    if ( (_QWORD)v22 && atomic_fetch_add((atomic_uint *volatile)v22, 0xFFFFFFFF) == 1 )\n      QtPlexim::QArrayData::deallocate(v22, 2LL, 8LL);\n    if ( v9 >= 0 )\n      v16 = v9;\n    else\n      v16 = -v9;\n    if ( v9 < 0 && v16 <= 0x11"
+  },
+  "M_A2_ref_10105B718": {
+   "in_func": "0x10105b668",
+   "decomp_head": "__int64 __fastcall sub_10105B668(__int64 a1)\n{\n  __int64 v1; // x0\n  const char *v3; // [xsp+B0h] [xbp-18D0h]\n  unsigned __int64 v4; // [xsp+C0h] [xbp-18C0h]\n  __int64 v5; // [xsp+C8h] [xbp-18B8h]\n  _QWORD *i; // [xsp+D8h] [xbp-18A8h]\n  int v7; // [xsp+E0h] [xbp-18A0h]\n  _BOOL4 v8; // [xsp+E4h] [xbp-189Ch]\n  int v9; // [xsp+E8h] [xbp-1898h]\n  int v10; // [xsp+ECh] [xbp-1894h]\n  __int64 v11; // [xsp+F0h] [xbp-1890h]\n  char v13[100]; // [xsp+102h] [xbp-187Eh] BYREF\n  char v14[3073]; // [xsp+166h] [xbp-181Ah] BYREF\n  char __b[3073]; // [xsp+D67h] [xbp-C19h] BYREF\n\n  v10 = *(_DWORD *)(a1 + 144);\n  v9 = -v10;\n  v7 = -v10;\n  memset(__b, 0, sizeof(__b));\n  sub_101006C50(20LL);\n  if ( *(int *)(a1 + 144) >= -277 && *(int *)(a1 + 144) <= 0 )\n  {\n    *(_QWORD *)(a1 + 208) = *((_QWORD *)&off_1050EAD40 + v7);\n    *(_QWORD *)(a1 + 216) = off_1050EB5F0[v7];\n  }\n  if ( *(_QWORD *)(a1 + 232) )\n  {\n    sub_10101AC5C(*(_QWORD *)(a1 + 232));\n    *(_QWORD *)(a1 + 232) = 0LL;\n  }\n  v8 = *(_QWORD *)(a1 + 256) && (*(_QWORD *)(*(_QWORD *)(a1 + 256) + 4424LL) & 0x400LL) != 0;\n  if ( !v10 && *(_DWORD *)(a1 + 240) )\n    v10 = *(_DWORD *)(a1 + 240);\n  if ( v10 <= 0 )\n  {\n    if ( v9 <= 0 || v9 >= dword_1054C0384 )\n    {\n      if ( v9 < dword_1054C0384 )\n        v1 = sub_10105BDC8(a1, &byte_1045B1B3E);\n      else\n        v1 = sub_10105BDC8(a1, \"INVALID error code\");\n    }\n    else\n    {\n      v1 = sub_10105BDC8(a1, *(_QWORD *)(a1 + 208));\n      if ( v8 && *(_QWORD *)(a1 + 216) )\n      {\n        sub_10105BDC8(a1, \"\\n\");\n        v1 = sub_10105BDC8(a1, *(_QWORD *)(a1 + 216));\n      }\n    }\n  }\n  else\n  {\n    v1 = sub_10105BDC8(a1, *(_QWORD *)(a1 + 224));\n  }\n  if ( v8 )\n  {\n    if ( !*(_QWORD *)(a1 + 160) )\n      *(_QWORD *)(a1 + 160) = *(_QWORD *)(a1 + 304);\n    if ( *(_BYTE *)(a1 + 168) && (*(_WORD *)(a1 + 244) & 1) != 0 )\n    {\n      __sprintf_chk(__b, 0, 0xC01uLL, \"\\n%-15s%s\", \"Feature:\", (const char *)(a1 + 168));\n      v1 = sub_10105BDC8(a1, __b);\n    }\n    if ( *(_QWORD *)(a1 + 200) )\n    {\n"
+  },
+  "M_A3_symbols": {
+   "total_names": 60,
+   "non_llvm_clang_sample": [
+    "__mh_execute_header",
+    "aUsrLibDyld",
+    "aRpathBreakpadF",
+    "aRpathQtremoteo",
+    "aRpathQtsvgFram",
+    "aRpathQtprintsu",
+    "aSystemLibraryF",
+    "aUsrLibLibcups2",
+    "aRpathQtconcurr",
+    "aSystemLibraryF_0",
+    "aRpathQtnetwork",
+    "aRpathQtxmlFram",
+    "aRpathQtserialp",
+    "aSystemLibraryF_1",
+    "aUsrLibLibz1Dyl",
+    "aRpathQtwidgets",
+    "aRpathQtguiFram",
+    "aRpathQtcoreFra",
+    "aSystemLibraryF_2",
+    "aSystemLibraryF_3",
+    "aSystemLibraryF_4",
+    "aSystemLibraryF_5",
+    "aSystemLibraryF_6",
+    "aUsrLibLibc1Dyl",
+    "aUsrLibLibsyste",
+    "aSystemLibraryF_7",
+    "aUsrLibLibobjcA",
+    "aLoaderPathFram",
+    "start",
+    "def_10000C904",
+    "def_10000C758",
+    "def_10000CBB8",
+    "j___ZNSt9exceptionD2Ev",
+    "j___ZNSt9exceptionD2Ev_0",
+    "nullsub_1",
+    "nullsub_2",
+    "j___ZN8QtPlexim16QCoreApplication4quitEv",
+    "def_10001BFB0",
+    "nullsub_3",
+    "j___ZdlPv",
+    "nullsub_4",
+    "j___ZdlPv_0",
+    "nullsub_5",
+    "j___ZdlPv_1",
+    "nullsub_6",
+    "j___ZdlPv_2",
+    "nullsub_7",
+    "j___ZdlPv_3",
+    "nullsub_8",
+    "j___ZdlPv_4",
+    "nullsub_9",
+    "j___ZdlPv_5",
+    "nullsub_10",
+    "j___ZdlPv_6",
+    "j___Unwind_Resume",
+    "def_100023840",
+    "j___Unwind_Resume_0",
+    "def_10002459C",
+    "def_100030810",
+    "def_1000316A4"
+   ]
+  }
+ }
+}

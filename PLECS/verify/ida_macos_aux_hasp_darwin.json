@@ -1,0 +1,48 @@
+{
+ "input": "C:\\Users\\Cisco He\\Desktop\\PLECS\\macOS_extract\\PLECS 4.9.10\\PLECS 4.9.app\\Contents\\flexid\\hasp_darwin.dylib",
+ "image_base": "0x0",
+ "checks": {
+  "license_kw": {
+   "count": 19,
+   "addrs": [
+    "0x84c6a",
+    "0x84cbe",
+    "0x84cee",
+    "0x84d49",
+    "0x84d79",
+    "0x84dd7"
+   ]
+  },
+  "flexnet_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "sign_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "hasp_kw": {
+   "count": 15,
+   "addrs": [
+    "0x610",
+    "0x84be7",
+    "0x84c1d",
+    "0x84c3d",
+    "0x8524d",
+    "0x85367"
+   ]
+  },
+  "sentinel_kw": {
+   "count": 1,
+   "addrs": [
+    "0x86d23"
+   ]
+  },
+  "checkout_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "exports": 27,
+  "func_count": 1831
+ }
+}

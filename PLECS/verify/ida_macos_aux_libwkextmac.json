@@ -1,0 +1,32 @@
+{
+ "input": "C:\\Users\\Cisco He\\Desktop\\PLECS\\macOS_extract\\PLECS 4.9.10\\PLECS 4.9.app\\Contents\\flexid\\libwkextmac.dylib",
+ "image_base": "0x0",
+ "checks": {
+  "license_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "flexnet_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "sign_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "hasp_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "sentinel_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "checkout_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "exports": 37,
+  "func_count": 2090
+ }
+}

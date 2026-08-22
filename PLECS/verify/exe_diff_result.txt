@@ -1,0 +1,18 @@
+﻿瀹樻柟: C:\Users\Cisco He\Desktop\PLECS\win_setup_extract\PLECS_official_4.9.10.exe (84899544 bytes)
+鐮磋В: C:\Users\Cisco He\Desktop\PLECS\Plexim PLECS Standalone 4.9.5 x64\Crack\PLECS.exe (84842712 bytes)
+
+########## 鑺傚尯 .text (VA 0x1000, 瀹樻柟 60796928 / 鐮磋В 60766208 瀛楄妭) ##########
+[!] 鑺傚尯澶у皬涓嶅悓: 瀹樻柟 0x39FB000 vs 鐮磋В 0x39F3800 -> 鍙兘鏄笉鍚岀増鏈?
+  RVA 0x00001007  [60766200 瀛楄妭]  浠ｇ爜淇敼
+    瀹樻柟: 3d a6 aa 03 48 8d 4c 24 20 ff 15 92 72 a9 03 90 45 33 c9 4c 8d 44 24 20
+    鐮磋В: c5 35 aa 03 48 8d 4c 24 20 ff 15 92 02 a9 03 90 45 33 c9 4c 8d 44 24 20
+  宸紓鍧楁暟: 1, 宸紓鎬诲瓧鑺? 60766200
+
+[璺宠繃] .textidx
+[!] 鑺傚尯 .rdata VA 涓嶄竴鑷? 瀹樻柟 0x3A97000 vs 鐮磋В 0x3A90000 (鐗堟湰涓嶅悓?)
+[!] 鑺傚尯 .data VA 涓嶄竴鑷? 瀹樻柟 0x4D2C000 vs 鐮磋В 0x4D20000 (鐗堟湰涓嶅悓?)
+[!] 鑺傚尯 .pdata VA 涓嶄竴鑷? 瀹樻柟 0x4ED7000 vs 鐮磋В 0x4ECA000 (鐗堟湰涓嶅悓?)
+
+[璺宠繃] .rsrc
+
+[璺宠繃] .reloc

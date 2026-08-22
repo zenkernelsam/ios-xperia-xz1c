@@ -1,0 +1,9 @@
+{
+  "python_version": "3.12.10",
+  "procname": "ARM",
+  "filetype": 25,
+  "min_ea": "0x100000000",
+  "max_ea": "0x10003f208",
+  "start_ip": "0x100007728",
+  "image_base": "0x100000000"
+}

@@ -1,0 +1,591 @@
+{
+ "input": "C:\\Users\\Cisco He\\Desktop\\PLECS\\Plexim PLECS Standalone 4.9.5 x64\\Crack\\PLECS.exe",
+ "image_base": "0x140000000",
+ "checks": {
+  "W_A5_sign_kw": {
+   "count": 2,
+   "addrs": [
+    "0x143c5b820",
+    "0x143ccca90"
+   ],
+   "expect": 2,
+   "match": true,
+   "content": "SIGN= keyword required but missing from the license certificate."
+  },
+  "W_A5_missing_dongle": {
+   "count": 2,
+   "addrs": [
+    "0x143c5b800",
+    "0x143ccca70"
+   ],
+   "expect": 2,
+   "match": true,
+   "content": "Missing Dongle Driver."
+  },
+  "W_A3_banner": {
+   "count": 1,
+   "addrs": [
+    "0x143ccdec5"
+   ],
+   "content": "FlexNet Licensing v11.18.3.0 build 283040 (ipv6) x64_n6 (lmgr.lib), Copyright (c) 1988-2021 Flexera. All Rights Reserved."
+  },
+  "W_A2_checkout_succeeded": {
+   "count": 1,
+   "addrs": [
+    "0x143cc6d00"
+   ],
+   "expect": 1,
+   "match": true,
+   "content": "Checkout succeeded: %s/%s\n"
+  },
+  "W_A3_obtain_sign": {
+   "count": 1,
+   "addrs": [
+    "0x143ccb235"
+   ],
+   "content": "You need to obtain a SIGN= version of this license from your vendor."
+  },
+  "W_A2_checkout_xref": {
+   "ea": "0x143cc6d00",
+   "xrefs": [
+    {
+     "from": "0x1439fb8cf",
+     "type": 1,
+     "func": "sub_1439FB840",
+     "func_ea": "0x1439fb840"
+    }
+   ],
+   "string_ea": "0x143cc6d00",
+   "xrefs_at_string": [
+    {
+     "from": "0x1439fb8cf",
+     "type": 1,
+     "func": "sub_1439FB840",
+     "func_ea": "0x1439fb840"
+    }
+   ]
+  },
+  "W_A1_stub_614760": {
+   "rva": "0x614760",
+   "ea": "0x140614760",
+   "is_func": true,
+   "func_range": [
+    "0x140614760",
+    "0x140614763"
+   ],
+   "bytes": "33 c0 c3 cc cc cc cc cc cc cc cc cc cc cc cc cc",
+   "xrefs": [
+    {
+     "from": "0x14061176e",
+     "type": 17,
+     "func": "sub_1406113E0",
+     "func_ea": "0x1406113e0"
+    },
+    {
+     "from": "0x140ff8624",
+     "type": 17,
+     "func": "sub_140FF83A0",
+     "func_ea": "0x140ff83a0"
+    },
+    {
+     "from": "0x141024f9d",
+     "type": 17,
+     "func": "sub_141024C20",
+     "func_ea": "0x141024c20"
+    },
+    {
+     "from": "0x141025173",
+     "type": 17,
+     "func": "sub_141024C20",
+     "func_ea": "0x141024c20"
+    },
+    {
+     "from": "0x14197a293",
+     "type": 19,
+     "func": null,
+     "func_ea": null
+    },
+    {
+     "from": "0x14197a298",
+     "type": 19,
+     "func": null,
+     "func_ea": null
+    },
+    {
+     "from": "0x1421a5271",
+     "type": 19,
+     "func": "sub_1421A5200",
+     "func_ea": "0x1421a5200"
+    },
+    {
+     "from": "0x142f58809",
+     "type": 17,
+     "func": "sub_142F58720",
+     "func_ea": "0x142f58720"
+    },
+    {
+     "from": "0x142f58894",
+     "type": 17,
+     "func": "sub_142F58720",
+     "func_ea": "0x142f58720"
+    },
+    {
+     "from": "0x142f58a09",
+     "type": 17,
+     "func": "sub_142F58920",
+     "func_ea": "0x142f58920"
+    },
+    {
+     "from": "0x142f58a94",
+     "type": 17,
+     "func": "sub_142F58920",
+     "func_ea": "0x142f58920"
+    },
+    {
+     "from": "0x142f58d99",
+     "type": 17,
+     "func": "sub_142F58CB0",
+     "func_ea": "0x142f58cb0"
+    },
+    {
+     "from": "0x142f58e24",
+     "type": 17,
+     "func": "sub_142F58CB0",
+     "func_ea": "0x142f58cb0"
+    },
+    {
+     "from": "0x142f59179",
+     "type": 17,
+     "func": "sub_142F59090",
+     "func_ea": "0x142f59090"
+    },
+    {
+     "from": "0x142f59204",
+     "type": 17,
+     "func": "sub_142F59090",
+     "func_ea": "0x142f59090"
+    },
+    {
+     "from": "0x1439f7426",
+     "type": 17,
+     "func": "sub_1439F7340",
+     "func_ea": "0x1439f7340"
+    },
+    {
+     "from": "0x143a02e3a",
+     "type": 17,
+     "func": "sub_143A02D70",
+     "func_ea": "0x143a02d70"
+    },
+    {
+     "from": "0x143a03136",
+     "type": 17,
+     "func": "sub_143A02D70",
+     "func_ea": "0x143a02d70"
+    },
+    {
+     "from": "0x143a03623",
+     "type": 17,
+     "func": "sub_143A02D70",
+     "func_ea": "0x143a02d70"
+    },
+    {
+     "from": "0x143a0365c",
+     "type": 17,
+     "func": "sub_143A02D70",
+     "func_ea": "0x143a02d70"
+    },
+    {
+     "from": "0x143a06416",
+     "type": 17,
+     "func": "sub_143A06350",
+     "func_ea": "0x143a06350"
+    },
+    {
+     "from": "0x143a065a6",
+     "type": 17,
+     "func": "sub_143A06350",
+     "func_ea": "0x143a06350"
+    },
+    {
+     "from": "0x143a0664a",
+     "type": 17,
+     "func": "sub_143A06350",
+     "func_ea": "0x143a06350"
+    },
+    {
+     "from": "0x143a06705",
+     "type": 17,
+     "func": "sub_143A06350",
+     "func_ea": "0x143a06350"
+    },
+    {
+     "from": "0x143a2c2ba",
+     "type": 17,
+     "func": "sub_143A2C1D0",
+     "func_ea": "0x143a2c1d0"
+    },
+    {
+     "from": "0x143a2c593",
+     "type": 17,
+     "func": "sub_143A2C1D0",
+     "func_ea": "0x143a2c1d0"
+    },
+    {
+     "from": "0x143a3dc3e",
+     "type": 17,
+     "func": "sub_143A3DB90",
+     "func_ea": "0x143a3db90"
+    },
+    {
+     "from": "0x143a3dc66",
+     "type": 17,
+     "func": "sub_143A3DB90",
+     "func_ea": "0x143a3db90"
+    },
+    {
+     "from": "0x143a3ddc6",
+     "type": 17,
+     "func": "sub_143A3DD40",
+     "func_ea": "0x143a3dd40"
+    },
+    {
+     "from": "0x143a3de6e",
+     "type": 17,
+     "func": "sub_143A3DD40",
+     "func_ea": "0x143a3dd40"
+    }
+   ],
+   "pdata": [],
+   "caller_decomp": [
+    {
+     "caller": "0x14061176e",
+     "func_ea": "0x1406113e0",
+     "decomp": "__int64 __fastcall sub_1406113E0(\n        __int64 a1,\n        __int64 a2,\n        int *a3,\n        int *a4,\n        unsigned int *a5,\n        int *a6,\n        double *a7,\n        int *a8,\n        __int64 a9,\n        __int64 a10,\n        int *a11,\n        _DWORD *a12)\n{\n  int v15; // r12d\n  int v17; // edx\n  int v18; // eax\n  int v19; // r11d\n  __int64 v20; // r8\n  int v21; // r10d\n  int v22; // eax\n  int v23; // r9d\n  int v24; // ecx\n  int v25; // r9d\n  int v26; // eax\n  int v27; // ecx\n  int v28; // eax\n  int v29; // ecx\n  int v30; // r9d\n  int v31; // eax\n  double v32; // xmm0_8\n  __int64 v33; // r8\n  double v34; // xmm1_8\n  __int64 *v35; // rax\n  int *v37; // [rsp+38h] [rbp-80h]\n  __int64 v38; // [rsp+40h] [rbp-78h]\n  __int64 v39; // [rsp+48h] [rbp-70h]\n  int *v40; // [rsp+50h] [rbp-68h]\n  int v41; // [rsp+D0h] [rbp+18h]\n  int v42; // [rsp+D8h] [rbp+20h]\n\n  v42 = (int)a4;\n  v41 = (int)a3;\n  v15 = 0;\n  *a12 = 0;\n  dword_144E61968 = sub_14060F280(a1, &word_143C04B58, 1LL, 1LL);\n  if ( (unsigned int)sub_14060F280(a2, \"G\", 1LL, 1LL) )\n  {\n    v17 = 0;\n  }\n  else if ( (unsigned int)sub_14060F280(a2, &word_143BE3FB4, 1LL, 1LL) )\n  {\n    v17 = 1;\n  }\n  else if ( (unsigned int)sub_14060F280(a2, \"U\", 1LL, 1LL) )\n  {\n    v17 = 2;\n  }\n  else if ( (unsigned int)sub_14060F280(a2, \"H\", 1LL, 1LL) )\n  {\n    v17 = 3;\n  }\n  else if ( (unsigned int)sub_14060F280(a2, \"B\", 1LL, 1LL) )\n  {\n    v17 = 4;\n  }\n  else if ( (unsigned int)sub_14060F280(a2, &unk_143BDC614, 1LL, 1LL) )\n  {\n    v17 = 5;\n  }\n  else\n  {\n    v18 = sub_14060F280(a2, \"Z\", 1LL, 1LL);\n    v17 = -1;\n    if ( v18 )\n      v17 = 6;\n  }\n  v19 = *a3;\n  v20 = 0LL;\n  if ( *a3 > *a4 )\n    v19 = *a4;\n  dword_144E61964 = v17;\n  v21 = *a8;\n  dword_144E6195C = v19;\n  dword_144E61960 = 0;\n  if ( v21 > 0 )\n  {\n    dword_144E61958 = 1;\n    v22 = 1;\n    v23 = 1;\n    do\n    {\n      v20 = (unsigned int)(*(_DWORD *)(a9 + 4LL * v22 - 4) + v20);\n      v22 = v23 + 1;\n      v23 = v22;\n    }\n    while ( v22 <= v21 );\n    dword_144E61960 = v20;\n    dword_144E61958 = v22;\n  }\n  if ( !dword_144E61968 )\n  {\n    if ( !(unsigned int)sub_14060F280(a1, \"U\", 1LL, 1LL) )\n    {\n      *a12 = -1;\n      return 0LL;\n    }\n    v17 = dword_144E61964;\n    v19 = dword_144E6195C;\n    v20 = (unsigned int)dword_144E61960;\n  }\n  if ( v17 == -1 )\n  {\n    *a12 = -2;\n    return 0LL;\n  }\n  v24 = *a3;\n  if ( *a3 < 0 )\n  {\n    *a12 = -3;\n    return 0LL;\n  }\n  v25 = *a4;\n  if ( *a4 < 0 || (unsigned int)(v17 - 4) <= 1 && v25 != v24 )\n  {\n    *a12 = -4;\n    return"
+    },
+    {
+     "caller": "0x140ff8624",
+     "func_ea": "0x140ff83a0",
+     "decomp": "// Hidden C++ exception states: #wind=2\n__int64 __fastcall sub_140FF83A0(HBITMAP *a1, __int64 a2)\n{\n  __int64 v3; // r14\n  __int64 v4; // rdi\n  int v5; // ecx\n  unsigned __int16 v6; // bx\n  __int64 v7; // rcx\n  __int64 v8; // r8\n  __int64 v9; // rax\n  HBITMAP v10; // rax\n  __int64 v11; // rax\n  HBITMAP *v12; // r15\n  __int64 result; // rax\n  __int64 v14; // rbx\n  __int64 v15; // rdx\n  unsigned __int64 v16; // r8\n  unsigned int v17; // r13d\n  HBITMAP *v18; // rcx\n  int v19; // ebx\n  unsigned __int64 v20; // rax\n  __int64 v21; // r15\n  __int64 v22; // rbx\n  __int64 v23; // r14\n  unsigned __int64 v24; // r8\n  unsigned int v25; // ecx\n  __int64 v26; // rax\n  unsigned int v27; // edx\n  unsigned __int64 v28; // r8\n  __int64 v29; // rbx\n  unsigned int v30; // eax\n  __int64 v31; // rbx\n  __int128 v32; // [rsp+30h] [rbp-D0h] BYREF\n  __int64 v33; // [rsp+40h] [rbp-C0h]\n  __int64 v34; // [rsp+48h] [rbp-B8h] BYREF\n  __int128 v35; // [rsp+50h] [rbp-B0h] BYREF\n  _BYTE v36[4]; // [rsp+60h] [rbp-A0h] BYREF\n  int v37; // [rsp+64h] [rbp-9Ch]\n  void *Block; // [rsp+B0h] [rbp-50h] BYREF\n  unsigned int v39; // [rsp+B8h] [rbp-48h]\n  unsigned int v40; // [rsp+BCh] [rbp-44h]\n  _BYTE v41[128]; // [rsp+C0h] [rbp-40h] BYREF\n\n  v33 = a2;\n  v3 = 0LL;\n  v4 = 0LL;\n  if ( *(_BYTE *)(a2 + 16) == 24 )\n    v4 = a2;\n  if ( !v4 )\n  {\n    v12 = a1 + 2;\n    goto LABEL_18;\n  }\n  sub_140E29560(v4, v36);\n  if ( (v37 & 1) != 0 )\n  {\n    v5 = v37 & 6;\n    v6 = 38;\n  }\n  else if ( (unsigned __int8)(v37 & 7) >> 2 )\n  {\n    v5 = v37 & 3;\n    v6 = 53;\n  }\n  else\n  {\n    if ( (v37 & 2) == 0 )\n    {\n      v12 = a1 + 2;\n      goto LABEL_18;\n    }\n    v5 = v37 & 5;\n    v6 = 55;\n  }\n  v37 = v5;\n  v7 = 0LL;\n  if ( v4 != -40 )\n    v7 = v4;\n  v8 = v7 + 8 * ((unsigned __int16)((unsigned __int64)*(unsigned int *)(v4 + 20) >> 6) + 5LL);\n  v9 = 0LL;\n  if ( v4 != -40 )\n    v9 = v4;\n  *(_QWORD *)&v32 = v9 + 40;\n  *((_QWORD *)&v32 + 1) = (v8 - (v9 + 40)) >> 3;\n  v10 = *a1;\n  v35 = v32;\n  sub_141BC5B40(*((_QWORD *)v10 + 18), (unsigned int)&v32, *(_QWORD *)(v4 + 24), (unsigned int)&v35, (__int64)v36, 0);\n  v11 = sub_141027110(a1);\n  v12 = a1 + 2;\n  result = sub_1435841A0(a1 + 2, v6, v11);\n  if ( !result )\n  {\nLABEL_18:\n    Block = v41;\n    v39 = 0;\n    v40 = 16;\n    v14 = sub_141027110(a1);\n    v15 = v39;\n    v16 = v39 + 1LL;\n    if ( v16 > v40 )\n    {\n      sub_1435E4F40(&Block, v41, v16, 8LL);\n      v15 = v39;\n    }\n    *((_QWORD *)Block + v15) = v14;\n    ++v39;\n    v17 = 0;\n    if ( v4 )\n    {\n      v19 = 0x2000;\n   "
+    },
+    {
+     "caller": "0x141024f9d",
+     "func_ea": "0x141024c20",
+     "decomp": "// Hidden C++ exception states: #wind=4\n__int64 __fastcall sub_141024C20(HBITMAP *a1, __int64 a2, __int64 a3)\n{\n  unsigned __int64 v7; // r12\n  __int64 v8; // rcx\n  __int64 v9; // rsi\n  int v10; // eax\n  __int64 v11; // r13\n  __int64 v12; // rbx\n  __int64 v13; // r14\n  __int64 v14; // rax\n  __int64 v15; // rcx\n  unsigned __int64 v16; // rcx\n  __int64 v17; // rax\n  __int64 v18; // rbx\n  unsigned int v19; // edx\n  unsigned __int64 v20; // r8\n  __int64 v21; // rbx\n  unsigned __int64 v22; // rbx\n  __int64 v23; // rcx\n  __int64 v24; // rsi\n  __int64 v25; // rax\n  __int64 v26; // rbx\n  __int64 v27; // rax\n  __int64 v28; // rdx\n  __int64 v29; // rax\n  __int64 v30; // rbx\n  __int64 v31; // rdx\n  unsigned __int64 v32; // r8\n  unsigned int v33; // ecx\n  __int64 v34; // rbx\n  __int64 j; // r14\n  __int64 v36; // rsi\n  unsigned __int64 v37; // r8\n  __int64 v38; // rbx\n  unsigned int v39; // edx\n  unsigned __int64 v40; // r8\n  unsigned int v41; // eax\n  __int64 v42; // rbx\n  _BYTE *v43; // rax\n  _BYTE *v44; // rcx\n  __int64 v45; // rdx\n  __int64 v46; // rax\n  __int64 v47; // rdx\n  __int64 v48; // rax\n  __int64 v49; // rbx\n  unsigned __int64 v50; // rax\n  __int64 v51; // r14\n  __int64 i; // rbx\n  __int64 v53; // rsi\n  unsigned __int64 v54; // r8\n  HBITMAP *v55; // rdi\n  __int64 v56; // rbx\n  unsigned int v57; // edx\n  unsigned __int64 v58; // r8\n  unsigned int v59; // eax\n  _QWORD *v60; // rax\n  unsigned int v61; // [rsp+20h] [rbp-E0h]\n  __int128 v62; // [rsp+30h] [rbp-D0h] BYREF\n  unsigned __int64 v63; // [rsp+40h] [rbp-C0h] BYREF\n  __int64 v64; // [rsp+48h] [rbp-B8h] BYREF\n  void *Block; // [rsp+50h] [rbp-B0h] BYREF\n  unsigned int v66; // [rsp+58h] [rbp-A8h]\n  unsigned int v67; // [rsp+5Ch] [rbp-A4h]\n  _BYTE v68[128]; // [rsp+60h] [rbp-A0h] BYREF\n  _BYTE *v69; // [rsp+E0h] [rbp-20h] BYREF\n  unsigned int v70; // [rsp+E8h] [rbp-18h]\n  unsigned int v71; // [rsp+ECh] [rbp-14h]\n  _BYTE v72[128]; // [rsp+F0h] [rbp-10h] BYREF\n\n  if ( !a2 || *((int *)a1 + 2) <= 3 && (*(_BYTE *)(*((_QWORD *)*a1 + 23) + 92LL) & 0x10) == 0 )\n  {\n    v62 = 0LL;\n    v60 = (_QWORD *)sub_1435861E0(a1 + 2, &v64, &v62);\n    return sub_1435846B0(a1 + 2, *v60, 0LL, 0LL);\n  }\n  if ( (*(_DWORD *)(a2 + 28) & 0x7Fu) - 54 <= 3 )\n    return sub_141025BF0(a1);\n  v7 = a3 & 0xFFFFFFFFFFFFFFF0uLL;\n  v8 = *(_QWORD *)(a3 & 0xFFFFFFFFFFFFFFF0uLL);\n  v9 = 0LL;\n  if ( (unsigned int)*(unsigned __int8 *)(v8 + 16) - 23 <= 1 && v8\n    || (unsigned int)*(unsigned __int8 *)(*(_QWORD *)(*(_QWORD *)(v8 + 8) & 0xFFFFFFFFFFFFFFF"
+    }
+   ]
+  },
+  "W_A1_stub_119AA0": {
+   "rva": "0x119aa0",
+   "ea": "0x140119aa0",
+   "is_func": true,
+   "func_range": [
+    "0x140119aa0",
+    "0x140119aa3"
+   ],
+   "bytes": "33 c0 c3 cc cc cc cc cc cc cc cc cc cc cc cc cc",
+   "xrefs": [
+    {
+     "from": "0x1436db2e8",
+     "type": 17,
+     "func": "?pre_c_initialization@@YAHXZ",
+     "func_ea": "0x1436db2cc"
+    },
+    {
+     "from": "0x1436db349",
+     "type": 17,
+     "func": "?pre_c_initialization@@YAHXZ",
+     "func_ea": "0x1436db2cc"
+    },
+    {
+     "from": "0x1436db363",
+     "type": 17,
+     "func": "?pre_c_initialization@@YAHXZ",
+     "func_ea": "0x1436db2cc"
+    },
+    {
+     "from": "0x1436db39d",
+     "type": 17,
+     "func": "?pre_cpp_initialization@@YAXXZ",
+     "func_ea": "0x1436db394"
+    },
+    {
+     "from": "0x1436dc0ec",
+     "type": 19,
+     "func": "j_UserMathErrorFunction",
+     "func_ea": "0x1436dc0ec"
+    },
+    {
+     "from": "0x1403b6375",
+     "type": 1,
+     "func": "sub_1403B6300",
+     "func_ea": "0x1403b6300"
+    },
+    {
+     "from": "0x1403b63af",
+     "type": 1,
+     "func": "sub_1403B6300",
+     "func_ea": "0x1403b6300"
+    },
+    {
+     "from": "0x1403b63ea",
+     "type": 1,
+     "func": "sub_1403B6300",
+     "func_ea": "0x1403b6300"
+    },
+    {
+     "from": "0x1403b6418",
+     "type": 1,
+     "func": "sub_1403B6300",
+     "func_ea": "0x1403b6300"
+    },
+    {
+     "from": "0x1403bc51c",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1403bc546",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1403bc578",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1403bc59f",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1403bc5ce",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1403bc5fc",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1403bc631",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1403bc65c",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1403bc68c",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1403bc6ba",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1403bc6e5",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1403bc710",
+     "type": 1,
+     "func": "sub_1403BC470",
+     "func_ea": "0x1403bc470"
+    },
+    {
+     "from": "0x1436db333",
+     "type": 1,
+     "func": "?pre_c_initialization@@YAHXZ",
+     "func_ea": "0x1436db2cc"
+    },
+    {
+     "from": "0x143aad750",
+     "type": 1,
+     "func": null,
+     "func_ea": null
+    },
+    {
+     "from": "0x143aad7c0",
+     "type": 1,
+     "func": null,
+     "func_ea": null
+    },
+    {
+     "from": "0x143aad8f8",
+     "type": 1,
+     "func": null,
+     "func_ea": null
+    },
+    {
+     "from": "0x143ab0cb8",
+     "type": 1,
+     "func": null,
+     "func_ea": null
+    },
+    {
+     "from": "0x143ab0d08",
+     "type": 1,
+     "func": null,
+     "func_ea": null
+    },
+    {
+     "from": "0x143ab0d48",
+     "type": 1,
+     "func": null,
+     "func_ea": null
+    },
+    {
+     "from": "0x143ab0fe0",
+     "type": 1,
+     "func": null,
+     "func_ea": null
+    },
+    {
+     "from": "0x143ab1050",
+     "type": 1,
+     "func": null,
+     "func_ea": null
+    }
+   ],
+   "pdata": [],
+   "caller_decomp": [
+    {
+     "caller": "0x1436db2e8",
+     "func_ea": "0x1436db2cc",
+     "decomp": "int pre_c_initialization(void)\n{\n  int startup_file_mode; // eax\n  struct _exception *v1; // rcx\n  int v2; // ebx\n  charNode *v3; // rcx\n  _crt_argv_mode v4; // eax\n  struct _exception *v5; // rcx\n  int v6; // eax\n  struct _exception *v7; // rcx\n  struct _exception *v8; // rcx\n  int result; // eax\n\n  set_app_type(_crt_gui_app);\n  startup_file_mode = get_startup_file_mode();\n  set_fmode(startup_file_mode);\n  v2 = UserMathErrorFunction(v1);\n  *_p__commode() = v2;\n  if ( !(unsigned __int8)_scrt_initialize_onexit_tables(1LL) )\n    goto LABEL_8;\n  sub_1436DC1B4();\n  atexit(sub_1436DC1F0);\n  v4 = (unsigned int)charNode::raw_length(v3);\n  if ( configure_narrow_argv(v4) )\n    goto LABEL_8;\n  sub_1436DBD70();\n  if ( (unsigned int)_scrt_is_user_matherr_present() )\n    _setusermatherr(UserMathErrorFunction);\n  v6 = UserMathErrorFunction(v5);\n  configthreadlocale(v6);\n  if ( (unsigned __int8)sub_1400EC920() )\n    initialize_narrow_environment();\n  UserMathErrorFunction(v7);\n  result = j_UserMathErrorFunction(v8);\n  if ( result )\n  {\nLABEL_8:\n    _scrt_fastfail(7LL);\n    JUMPOUT(0x1436DB381LL);\n  }\n  return result;\n}\n"
+    },
+    {
+     "caller": "0x1436db349",
+     "func_ea": "0x1436db2cc",
+     "decomp": "int pre_c_initialization(void)\n{\n  int startup_file_mode; // eax\n  struct _exception *v1; // rcx\n  int v2; // ebx\n  charNode *v3; // rcx\n  _crt_argv_mode v4; // eax\n  struct _exception *v5; // rcx\n  int v6; // eax\n  struct _exception *v7; // rcx\n  struct _exception *v8; // rcx\n  int result; // eax\n\n  set_app_type(_crt_gui_app);\n  startup_file_mode = get_startup_file_mode();\n  set_fmode(startup_file_mode);\n  v2 = UserMathErrorFunction(v1);\n  *_p__commode() = v2;\n  if ( !(unsigned __int8)_scrt_initialize_onexit_tables(1LL) )\n    goto LABEL_8;\n  sub_1436DC1B4();\n  atexit(sub_1436DC1F0);\n  v4 = (unsigned int)charNode::raw_length(v3);\n  if ( configure_narrow_argv(v4) )\n    goto LABEL_8;\n  sub_1436DBD70();\n  if ( (unsigned int)_scrt_is_user_matherr_present() )\n    _setusermatherr(UserMathErrorFunction);\n  v6 = UserMathErrorFunction(v5);\n  configthreadlocale(v6);\n  if ( (unsigned __int8)sub_1400EC920() )\n    initialize_narrow_environment();\n  UserMathErrorFunction(v7);\n  result = j_UserMathErrorFunction(v8);\n  if ( result )\n  {\nLABEL_8:\n    _scrt_fastfail(7LL);\n    JUMPOUT(0x1436DB381LL);\n  }\n  return result;\n}\n"
+    },
+    {
+     "caller": "0x1436db363",
+     "func_ea": "0x1436db2cc",
+     "decomp": "int pre_c_initialization(void)\n{\n  int startup_file_mode; // eax\n  struct _exception *v1; // rcx\n  int v2; // ebx\n  charNode *v3; // rcx\n  _crt_argv_mode v4; // eax\n  struct _exception *v5; // rcx\n  int v6; // eax\n  struct _exception *v7; // rcx\n  struct _exception *v8; // rcx\n  int result; // eax\n\n  set_app_type(_crt_gui_app);\n  startup_file_mode = get_startup_file_mode();\n  set_fmode(startup_file_mode);\n  v2 = UserMathErrorFunction(v1);\n  *_p__commode() = v2;\n  if ( !(unsigned __int8)_scrt_initialize_onexit_tables(1LL) )\n    goto LABEL_8;\n  sub_1436DC1B4();\n  atexit(sub_1436DC1F0);\n  v4 = (unsigned int)charNode::raw_length(v3);\n  if ( configure_narrow_argv(v4) )\n    goto LABEL_8;\n  sub_1436DBD70();\n  if ( (unsigned int)_scrt_is_user_matherr_present() )\n    _setusermatherr(UserMathErrorFunction);\n  v6 = UserMathErrorFunction(v5);\n  configthreadlocale(v6);\n  if ( (unsigned __int8)sub_1400EC920() )\n    initialize_narrow_environment();\n  UserMathErrorFunction(v7);\n  result = j_UserMathErrorFunction(v8);\n  if ( result )\n  {\nLABEL_8:\n    _scrt_fastfail(7LL);\n    JUMPOUT(0x1436DB381LL);\n  }\n  return result;\n}\n"
+    }
+   ]
+  },
+  "W_A1_ptr_table_3CEC390": {
+   "table_ea": "0x143cec390",
+   "slots": [
+    {
+     "slot": "0x143cec370",
+     "val": "0x140ca38b0",
+     "func_size": 15,
+     "rva": "0xca38b0"
+    },
+    {
+     "slot": "0x143cec378",
+     "val": "0x140ca3910",
+     "func_size": 5,
+     "rva": "0xca3910"
+    },
+    {
+     "slot": "0x143cec380",
+     "val": "0x144696d90",
+     "func_size": null,
+     "rva": "0x4696d90"
+    },
+    {
+     "slot": "0x143cec388",
+     "val": "0x140ca8500",
+     "func_size": 52,
+     "rva": "0xca8500"
+    },
+    {
+     "slot": "0x143cec390",
+     "val": "0x140614760",
+     "func_size": 3,
+     "rva": "0x614760"
+    },
+    {
+     "slot": "0x143cec398",
+     "val": "0x140d269e0",
+     "func_size": 11,
+     "rva": "0xd269e0"
+    },
+    {
+     "slot": "0x143cec3a0",
+     "val": "0x140614760",
+     "func_size": 3,
+     "rva": "0x614760"
+    },
+    {
+     "slot": "0x143cec3a8",
+     "val": "0x140614760",
+     "func_size": 3,
+     "rva": "0x614760"
+    },
+    {
+     "slot": "0x143cec3b0",
+     "val": "0x140614760",
+     "func_size": 3,
+     "rva": "0x614760"
+    },
+    {
+     "slot": "0x143cec3b8",
+     "val": "0x140614760",
+     "func_size": 3,
+     "rva": "0x614760"
+    },
+    {
+     "slot": "0x143cec3c0",
+     "val": "0x140bee250",
+     "func_size": 3,
+     "rva": "0xbee250"
+    },
+    {
+     "slot": "0x143cec3c8",
+     "val": "0x140cac1c0",
+     "func_size": 3,
+     "rva": "0xcac1c0"
+    },
+    {
+     "slot": "0x143cec3d0",
+     "val": "0x140bee250",
+     "func_size": 3,
+     "rva": "0xbee250"
+    },
+    {
+     "slot": "0x143cec3d8",
+     "val": "0x140614760",
+     "func_size": 3,
+     "rva": "0x614760"
+    },
+    {
+     "slot": "0x143cec3e0",
+     "val": "0x141c137f0",
+     "func_size": 11,
+     "rva": "0x1c137f0"
+    },
+    {
+     "slot": "0x143cec3e8",
+     "val": "0x140d18400",
+     "func_size": 6,
+     "rva": "0xd18400"
+    }
+   ],
+   "rtti": null
+  }
+ }
+}

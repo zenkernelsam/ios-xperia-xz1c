@@ -1,0 +1,9 @@
+# macOS
+.DS_Store
+
+# Installers & compiled binaries — kept out of Git
+*.exe
+*.i64
+*.orig
+*.app/
+piebald_orig_v0.5.2

@@ -1,0 +1,29 @@
+{
+ "input": "C:\\Users\\Cisco He\\Desktop\\PLECS\\Plexim PLECS Standalone 4.9.5 x64\\Crack\\Qt6CorePlexim.dll",
+ "image_base": "0x180000000",
+ "checks": {
+  "license_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "sign_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "flexnet_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "checkout_kw": {
+   "count": 0,
+   "addrs": []
+  },
+  "func_stats": {
+   "total": 13753,
+   "small_le5": 279,
+   "xor_eax_ret": 1,
+   "xor_eax_ret_with_xref": 1
+  },
+  "exports": 7643
+ }
+}

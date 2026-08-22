@@ -1,0 +1,285 @@
+[CPMOY4y91D] key=0x81 len=12
+  'tVKCVEIbMHAW'
+
+[CPMOY4y91D] key=0xA5 len=16
+  'C:\\Program Files'
+
+[CPMOY4y91D] key=0x81 len=8
+  'tAVWKJEH'
+
+[CPMOY4y91D] key=0x80 len=1
+  '['
+
+[CPMOY4y91D] key=0xA5 len=17
+  'ProgramFiles(x86)'
+
+[CPMOY4y91D] key=0xA5 len=22
+  'C:\\Program Files (x86)'
+
+[CPMOY4y91D] key=0x82 len=9
+  'cHDRJBIST'
+
+[RX1KO7Da7h] key=0x80 len=5
+  'WPKDV'
+
+[RX1KO7Da7h] key=0xA0 len=1
+  '%'
+
+[cvWB4CJBeK] key=0x80 len=2
+  'WG'
+
+[bodCodAA3z] key=0xA0 len=2
+  '::'
+
+[bodCodAA3z] key=0xA0 len=2
+  '//'
+
+[bodCodAA3z] key=0xA0 len=1
+  ':'
+
+[qoW1x38DQT] key=0xA0 len=1
+  '%'
+
+[m2TF4pboDS] key=0x80 len=1
+  'W'
+
+[m2TF4pboDS] key=0xA0 len=5
+  'pqc(='
+
+[m2TF4pboDS] key=0x80 len=1
+  'D'
+
+[m2TF4pboDS] key=0x80 len=1
+  '/'
+
+[vhgk2V1NB6] key=0x81 len=8
+  'BMHAJEIA'
+
+[vhgk2V1NB6] key=0x80 len=4
+  'ADQD'
+
+[vhgk2V1NB6] key=0x80 len=2
+  'RG'
+
+[f62OXLGVQS] key=0x81 len=8
+  'BMHAJEIA'
+
+[f62OXLGVQS] key=0x8B len=16
+  'ZO\\IKZq][LHABJK\\'
+
+[f62OXLGVQS] key=0xA2 len=2
+  '(['
+
+[f62OXLGVQS] key=0x80 len=4
+  'ADQD'
+
+[f62OXLGVQS] key=0x80 len=2
+  'RG'
+
+[f62OXLGVQS] key=0x82 len=11
+  'B_SUFxANKBT'
+
+[rwZreO2tfK] key=0x82 len=11
+  'B_SUFxANKBT'
+
+[rwZreO2tfK] key=0x82 len=12
+  'OHTSxBISUNBT'
+
+[rwZreO2tfK] key=0x80 len=2
+  'LU'
+
+[rwZreO2tfK] key=0x81 len=8
+  'LKWPJEIA'
+
+[rwZreO2tfK] key=0x81 len=8
+  'BMHAJEIA'
+
+[rwZreO2tfK] key=0x82 len=10
+  'TBFUDOxOB_'
+
+[rwZreO2tfK] key=0x82 len=11
+  'UBWKFDBxOB_'
+
+[rwZreO2tfK] key=0x80 len=2
+  'WG'
+
+[rwZreO2tfK] key=0x80 len=2
+  'RG'
+
+[rwZreO2tfK] key=0x83 len=16
+  'TCAOURT_yCHRTOCU'
+
+[rwZreO2tfK] key=0x8A len=9
+  ']JHpIFCJ\\'
+
+[rwZreO2tfK] key=0x81 len=4
+  'LMRA'
+
+[rwZreO2tfK] key=0xA1 len=17
+  'LOA][GQVVAJP[QWAV'
+
+[rwZreO2tfK] key=0x8F len=18
+  'baosufeikfugkibcdo'
+
+[rwZreO2tfK] key=0x83 len=8
+  'MC_yVGRN'
+
+[rwZreO2tfK] key=0x82 len=10
+  'QFKRBxIFJB'
+
+[rwZreO2tfK] key=0x82 len=10
+  'QFKRBxCFSF'
+
+[rwZreO2tfK] key=0x82 len=15
+  'WFSSBUIxWFSDOBT'
+
+[rwZreO2tfK] key=0x82 len=10
+  'WFSDOxJHCB'
+
+[rwZreO2tfK] key=0x81 len=4
+  'HMRA'
+
+[rwZreO2tfK] key=0x81 len=6
+  'WMHAJP'
+
+[rwZreO2tfK] key=0x82 len=11
+  'CNAABUBIDBT'
+
+[rwZreO2tfK] key=0xA0 len=15
+  'jwlblkdiZvmd703'
+
+[rwZreO2tfK] key=0x80 len=8
+  'UJVLQLJK'
+
+[rwZreO2tfK] key=0x82 len=8
+  'CFSFxOB_'
+
+[rwZreO2tfK] key=0x82 len=12
+  'ANKBxWFSDOBT'
+
+[__init__] key=0x82 len=10
+  'WFSDOxJHCB'
+
+[__init__] key=0x81 len=4
+  'HMRA'
+
+[__init__] key=0x82 len=18
+  'UBKFSNQBxTREAHKCBU'
+
+[__init__] key=0x80 len=11
+  'LKVQDIIzALW'
+
+[__init__] key=0xA2 len=1
+  ')'
+
+[__init__] key=0x81 len=6
+  'WMHAJP'
+
+[init_ui] key=0xA5 len=20
+  'Patchvorgang Starten'
+
+[init_ui] key=0x80 len=4
+  'ADQD'
+
+[init_ui] key=0xA0 len=5
+  'pqc(='
+
+[init_ui] key=0x81 len=6
+  'FEJJAV'
+
+[init_ui] key=0x81 len=6
+  'WMHAJP'
+
+[init_ui] key=0xA2 len=16
+  'Ahustdounss=\'"w"'
+
+[Z9VZMFhcn0] key=0x81 len=6
+  'aVBKHC'
+
+[Z9VZMFhcn0] key=0xA1 len=21
+  'Avbkhcvamgl$catepglp%'
+
+[Z9VZMFhcn0] key=0x81 len=6
+  'bALHAV'
+
+[<module>] key=0x81 len=6
+  'FEJJAV'
+
+[<module>] key=0x82 len=11
+  'B_SUFxANKBT'
+
+[<module>] key=0x80 len=4
+  'ADQD'
+
+[<module>] key=0x81 len=8
+  'BMHAJEIA'
+
+[<module>] key=0xA4 len=10
+  'qmdyhl/mhb'
+
+[<module>] key=0x8B len=16
+  'ZO\\IKZq][LHABJK\\'
+
+[<module>] key=0x82 len=12
+  'ANKBxWFSDOBT'
+
+[<module>] key=0x82 len=11
+  'CNAABUBIDBT'
+
+[<module>] key=0x82 len=8
+  'CFSFxOB_'
+
+[<module>] key=0xA0 len=4
+  '433c'
+
+[<module>] key=0x80 len=8
+  'UJVLQLJK'
+
+[<module>] key=0x81 len=2
+  'AF'
+
+[<module>] key=0xA4 len=9
+  'QMDBR/dyd'
+
+[<module>] key=0xA0 len=15
+  'jwlblkdiZvmd703'
+
+[<module>] key=0xA1 len=14
+  'g7=4=4=4=4=4=4'
+
+[<module>] key=0xA4 len=17
+  'Pu7BnsdQmdyhl/emm'
+
+[<module>] key=0x82 len=12
+  'OHTSxBISUNBT'
+
+[<module>] key=0x80 len=11
+  'LKVQDIIzALW'
+
+[<module>] key=0x80 len=5
+  'HPVLF'
+
+[<module>] key=0x82 len=10
+  'WFSDOxJHCB'
+
+[<module>] key=0x81 len=6
+  'WMHAJP'
+
+[<module>] key=0x82 len=15
+  'WFSSBUIxWFSDOBT'
+
+[<module>] key=0x8A len=9
+  ']JHpIFCJ\\'
+
+[<module>] key=0x83 len=16
+  'TCAOURT_yCHRTOCU'
+
+[<module>] key=0x82 len=18
+  'UBKFSNQBxTREAHKCBU'
+
+[<module>] key=0xA5 len=25
+  'Plexim\\PLECS 5.0 (64 bit)'
+
+[<module>] key=0x80 len=8
+  'zzHDLKzz'
+

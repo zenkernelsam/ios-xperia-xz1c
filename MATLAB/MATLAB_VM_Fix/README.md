@@ -1,0 +1,335 @@
+# MATLAB 在 Apple 虚拟机 (VM) 上的安装与修复指南
+
+> 实战记录：在 **Apple 虚拟化框架 VM**（`Apple Virtual Machine 1` / `VirtualMac2,1`，
+> macOS 15.6.1，Apple Silicon）上安装并修复 MATLAB R2024a 桌面版。
+>
+> 症状（三类）：
+> 1. 安装器 / MATLAB 桌面 / 登录窗口报 **`TS_PROCESS_CRASHED`** 崩溃
+> 2. Live Editor **打字空白、右键菜单不显示、内容要鼠标移过才刷新**
+> 3. Control System Designer 等 Swing 应用**左侧面板/控件渲染不出来**
+>
+> 结论：根因都是 **Chromium (CEF) 在这台 VM 上无法正常工作**，
+> 一是 JIT 检查函数返回 0 触发断言崩溃，二是 GPU 硬件加速合成不完整。
+> 与 Java 版本、GPU 型号、MATLAB 版本号都无关。
+
+---
+
+## TL;DR
+
+```bash
+# 崩溃根因（TS_PROCESS_CRASHED）：
+#   虚拟机里 pthread_jit_write_protect_supported_np 返回 0，
+#   Chromium 的 CHECK 失败 -> brk #0 -> SIGTRAP -> TS_PROCESS_CRASHED
+
+# 编辑器空白/右键菜单不显示根因：
+#   CEF WebUI 在 VM 里走 GPU 硬件加速合成，合成不完整导致局部不刷新
+
+# Swing 面板渲染不全根因：
+#   Java Swing 用 Metal/OpenGL 加速，VM GPU 不完整
+
+# 本目录的一键脚本（幂等，可重复跑，三种问题一起修）：
+bash ~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.sh
+```
+
+---
+
+## 一、根因分析（证据链）
+
+1. **崩溃报告**（`~/Library/Logs/DiagnosticReports/matlabwindowhelper-*.ips`）
+   - 异常：`EXC_BREAKPOINT` / `SIGTRAP`，线程 `CrRendererMain`
+   - 崩溃点：`Chromium Embedded Framework` 内 `imageOffset = 0x688c08`
+
+2. **反汇编崩溃点**（AArch64）：
+
+   ```asm
+   0x688bf0:  bl   #0x81f471c          ; 调用 pthread_jit_write_protect_supported_np
+   0x688bf4:  cbz  w0, #0x688c08       ; 返回 0 则跳去崩溃
+   0x688bf8:  mov  x0, x19
+   ...
+   0x688c08:  brk  #0                  ; 崩溃点（CHECK 失败）
+   ```
+
+3. **符号解析**（Mach-O 间接符号表 → PLT stub → 导入名）：
+   `bl` 的目标 `0x81f471c` 最终绑定到导入函数
+   **`_pthread_jit_write_protect_supported_np`**。
+
+4. **结论**：V8 JavaScript 引擎初始化时查询 JIT 写保护能力；
+   Apple 虚拟化框架 VM 中该系统调用返回 `0`（不支持），
+   Chromium 的 `CHECK(...)` 断言失败 → 主动 `brk` 崩溃。
+
+5. **为什么真机正常 / 网上 R2023 无此案例**：
+   真机返回 `1`；旧版 Chromium 可能没有这个 CHECK 路径。
+   R2024a 的 CEF 构建时间是 2023 年 9 月，但代码里已带此检查
+   （所以"换旧版 MATLAB 就能好"是错误推论——R2023 用户曾反馈同样闪退）。
+
+---
+
+## 二、修复内容
+
+> 前 3 项为必需修复（缺一不可），第 4 项为可选辅助增强。
+
+### 1. CEF 二进制补丁（解决 TS_PROCESS_CRASHED）
+
+- 对每个含 `_pthread_jit_write_protect_supported_np` 导入的
+  `Chromium Embedded Framework` 二进制：
+  - 找到 2 处 `bl <跳板>; cbz w0,..` 模式
+  - 把 `bl` 替换为 `mov w0, #1`（字节 `20 00 80 52`）
+  - `codesign --force --sign -` 重新 ad-hoc 签名
+- 幂等：已补丁过的文件再次运行会提示"未找到可补丁的模式"，零副作用。
+
+**需要补丁的所有 CEF 副本位置：**
+
+| 位置 | 作用 |
+|---|---|
+| `/Applications/MATLAB_R20XXx.app/bin/maca64/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework` | MATLAB 桌面 |
+| `~/Library/Application Support/MathWorks/ServiceHost/*/MathWorksServiceHost.app/.../Frameworks/Chromium Embedded Framework.framework/Versions/A/Chromium Embedded Framework` | 登录/许可弹窗 |
+| 安装器解包目录 `bin/maca64/Frameworks/...`（临时） | 安装界面 |
+
+### 2. GPU 参数补丁（解决 Live Editor 打字空白/右键菜单不显示）
+
+- 对含 `disable-gpu-shader-disk-cache` 字符串的 dylib：
+  - 把该字符串（29 字符）替换为 `disable-gpu`（11 字符）
+  - 把对应的长度参数 `mov w1, #29` 改成 `mov w1, #11`
+  - 重新 ad-hoc 签名
+- 效果：MATLABWebUI / Live Editor 的渲染进程收到 `--disable-gpu`，
+  改用软件渲染，不再依赖 VM 的 GPU 硬件加速合成。
+- 涉及库（R2024a）：
+  - `libmwcef_common.dylib`（MATLABWebUI 参数构建）
+  - `libmwmatlabwindowlib.dylib`（MATLABWindow 参数构建）
+- 幂等：已补丁过的文件再次运行无副作用。
+
+### 3. Java 软件渲染（解决 Swing 界面面板渲染不全）
+
+Control System Designer、Sisotool 等 **Java Swing** 应用在虚拟机里
+左侧面板/控件会渲染不出来（Metal/OpenGL 加速不完整）。
+
+```bash
+launchctl setenv JAVA_TOOL_OPTIONS "-Dsun.java2d.metal=false -Dsun.java2d.opengl=false"
+```
+
+> 注意：不要加 `-Dapple.awt.graphics.UseQuartz=false`
+> （Java 11 已废弃该属性，会导致桌面初始化异常）。
+
+### 4. USE_SWIFTSHADER 注入（辅助：让 CEF WebUI 走 SwiftShader 软件渲染）
+
+> ⚠️ **作用域警告（2026-08-13 补充）**：
+> `USE_SWIFTSHADER=1` **绝不能**通过 `launchctl setenv` 全局设置！
+> 该变量会被**所有** Chromium 内核的应用继承（如 PLECS 的 Qt WebEngine），
+> 强制它们也走 SwiftShader 软件渲染，导致 UI 拖拽/连线/组件交互失灵。
+>
+> **正确做法**：只写入 MATLAB 自己的 `Info.plist` 的 `LSEnvironment`
+> （仅对 MATLAB 进程注入，不污染其他应用）：
+>
+> ```bash
+> /usr/libexec/PlistBuddy -c "Add :LSEnvironment:USE_SWIFTSHADER string 1" \
+>   "/Applications/MATLAB_R20XXx.app/Contents/Info.plist"
+> ```
+>
+> 已验证：MATLAB 从 Launchpad/Finder 启动时 `USE_SWIFTSHADER=1` 正确注入；
+> 同机的 PLECS 进程环境干净（无该变量），UI 交互恢复正常。
+>
+> 注：本项为**辅助增强**，与 §2.2 的 GPU 补丁（`--disable-gpu`）功能重叠，
+> 二者有一即可保证编辑器正常。SIP 已禁用时，修改 Info.plist 后无需重签
+> （LaunchServices 读取 LSEnvironment 不校验 bundle 签名）。
+
+---
+
+## 三、持久化（重启后自动生效）
+
+### 已安装 LaunchAgent
+
+- plist：`~/Library/LaunchAgents/com.user.matlab-vm-fix.plist`
+- 脚本：`~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.sh`
+- 行为：**每次登录时自动运行**（RunAtLoad），完成：
+  1. 设置 `JAVA_TOOL_OPTIONS` 环境变量（仅 JVM 读取，不影响 C/C++/Qt 应用）
+  2. 扫描并补丁所有含 JIT 检查的 CEF 副本（幂等）
+  3. 扫描并补丁所有含 GPU 参数字符串的 dylib（幂等）
+  4. 若 MATLAB 正在运行则跳过二进制补丁（保护运行中的二进制）
+
+> ⚠️ **2026-08-13 变更**：`USE_SWIFTSHADER` 已从脚本的全局
+> `launchctl setenv` 移除，改由 MATLAB 的 `Info.plist` 的
+> `LSEnvironment` 注入（见 §2.4 作用域警告）。这样 MATLAB 仍享受
+> SwiftShader 修复，同时不再污染 PLECS 等其他 Chromium 应用。
+
+### 验证命令
+
+```bash
+launchctl list | grep matlab-vm-fix           # 确认已加载
+launchctl getenv JAVA_TOOL_OPTIONS            # 确认环境变量
+cat ~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.log   # 查看日志
+```
+
+### 手动重跑
+
+```bash
+bash ~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.sh
+```
+
+---
+
+## 四、安装其他 MATLAB 版本的完整流程
+
+> 无论 R2024a / R2024b / 未来版本，只要是在这台 VM 上安装，都用这套流程。
+
+1. **获取安装包**（完整离线 DMG 最省流量；只有登录账号那一步需要联网）
+
+2. **解包并补丁安装器**（若 DMG 只读）：
+   ```bash
+   # 复制可执行部分到 /tmp，archives 用符号链接（避免复制 6GB+）
+   ditto /Volumes/XXX/InstallForMacOSAppleSilicon.app /tmp/inst/InstallForMacOSAppleSilicon.app
+   ditto /Volumes/XXX/bin /tmp/inst/bin
+   ditto /Volumes/XXX/resources /tmp/inst/resources
+   ditto /Volumes/XXX/sys /tmp/inst/sys
+   ditto /Volumes/XXX/ui /tmp/inst/ui
+   ditto /Volumes/XXX/install /tmp/inst/install
+   ditto /Volumes/XXX/installer_input.txt /tmp/inst/installer_input.txt
+   ln -s /Volumes/XXX/archives /tmp/inst/archives
+
+   # 对安装器 CEF 打补丁
+   python3 ~/Desktop/Piebald/MATLAB_VM_Fix/patch_cef_jit.py \
+     /tmp/inst/bin/maca64/Frameworks/Chromium\ Embedded\ Framework.framework/Chromium\ Embedded\ Framework
+   ```
+
+3. **用 launchd 启动安装器**（脱离终端，避免终端关闭被杀）：
+   ```bash
+   launchctl submit -l com.local.mwinst -o /tmp/inst.log -e /tmp/inst.log -- /tmp/inst/install
+   ```
+
+4. **在安装界面登录 MathWorks 账号**
+   - LNU 许可：首次启动 MATLAB 时才真正登录；
+   - 若开了两步验证，安装/登录时输入验证码；
+   - 产品文件来自本地 archives，不耗流量。
+
+5. **安装完成后打补丁**：
+   ```bash
+   # 退出 MATLAB 后执行（自动补丁桌面 CEF + ServiceHost CEF + GPU 渲染 dylib + 设 JAVA_TOOL_OPTIONS）
+   bash ~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.sh
+   ```
+
+6. **设置 `USE_SWIFTSHADER` 到新装 MATLAB 的 LSEnvironment**（辅助项，可选；见 §2.4 说明）：
+   ```bash
+   /usr/libexec/PlistBuddy -c "Add :LSEnvironment:USE_SWIFTSHADER string 1" \
+     "/Applications/MATLAB_R20XXx.app/Contents/Info.plist"
+   ```
+   > ⚠️ **每次安装新版本 MATLAB 都要重做这一步**（Info.plist 会被安装器覆盖）。
+   > - 不要用 `launchctl setenv USE_SWIFTSHADER 1` 全局设置，会污染 PLECS 等
+   >   Chromium 应用的 UI（详见 §2.4 作用域警告）。
+   > - SIP 已禁用时，修改 Info.plist 后**无需重签 bundle**
+   >   （LaunchServices 读取 LSEnvironment 不校验签名；之前用
+   >   `codesign --force --deep` 重签整个 bundle 反而会触发
+   >   "unsealed contents" 报错，故不再推荐）。
+
+7. **启动 MATLAB**，确认桌面打开、Control System Designer 面板正常。
+
+---
+
+## 五、踩坑记录（血泪经验）
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 安装器报 `TS_PROCESS_CRASHED` | CEF JIT 检查崩溃（根因） | 补丁 `mov w0,#1` |
+| 安装器装完后又反复弹窗要密码 | 可选的"启动加速器"服务要管理员授权，授权弹窗加载失败 | 忽略/停掉安装器，不影响使用 |
+| 安装器一启动就退出 | 挂在终端会话下，终端关闭连带被杀 | 用 `launchctl submit` 交给 launchd |
+| DMG 只读无法补丁 | 挂载卷只读 | 复制 bin 等可执行部分到 /tmp，archives 用符号链接 |
+| 补丁后 MATLAB 桌面还崩 | ServiceHost 里还有一份 CEF 副本 | 找出所有 `Chromium Embedded Framework` 全部补丁 |
+| Control System Designer 左侧面板空白 | Java Swing 用 Metal/OpenGL 加速，VM GPU 不完整 | `-Dsun.java2d.metal=false -Dsun.java2d.opengl=false` |
+| 加了 Java 参数后桌面起不来 | `-Dapple.awt.graphics.UseQuartz=false` 在 Java 11 已废弃 | 去掉该参数 |
+| **Live Editor 打字空白/右键菜单不显示** | **CEF WebUI 走 GPU 硬件加速合成，VM GPU 不完整** | **`disable-gpu-shader-disk-cache` 参数替换为 `disable-gpu`（见 §2.2）** |
+| **Preferences 设置窗口画面不切换/重叠** | **同 Live Editor：MATLABWindow 体系的 CEF 渲染，需同一 GPU 补丁生效**。早期异常是运行中的旧进程未加载补丁所致 | **退出 MATLAB 完全重启（确保加载已补丁的 dylib）后恢复正常** |
+| **figure 窗口 plot 区域空白（工具栏正常，导出图片正常）** | **两个原因叠加：① VM GPU OpenGL 加速不完整，默认 OpenGL 渲染器无法在屏幕合成；② MATLAB 已知 bug——undocked 浮动 figure 可能空白** | **`startup.m` 设 `defaultFigureRenderer='painters'` + `defaultFigureWindowStyle='docked'`（Quartz 矢量绘制不走 GPU；停靠规避空白 bug）。急救：`set(gcf,'WindowStyle','docked')` 再 `'normal'`** |
+| **Editor/View 选项卡消失** | **CEF Ribbon 功能区刷新 bug（与 Preferences 同源）** | **无害。`Command+O` 打开任意文件或新建 .m 触发 Ribbon 重绘即恢复** |
+| **Preferences 滚动慢、多次开关后重叠（增强修复）** | **CEF 子进程的 `disable-gpu` 添加受两个条件分支阻断**（① browser 层 `a2[1]` 非空即跳过；② 子进程层 `CommandLine::disableGpu()` 检查恒为假）。导致 renderer 始终走 `--use-gl=angle`（GPU 合成） | **`patch_cef_gpu_extra.py`：NOP 掉两个条件分支 + 强制 SwiftShader 参数组（3 处地址特定补丁）** |
+| **试探补丁让 Preferences 更差** | 把 `enable-direct-write`（Windows 专用参数）改成 `disable-gpu`，产生参数冲突 | **已回滚**。正确修复只需 §2.2 的两处字符串替换，勿画蛇添足 |
+| **PLECS 等应用 UI 拖拽/连线失灵** | **`USE_SWIFTSHADER` 被全局 `launchctl setenv` 设置，污染了所有 Chromium 应用（Qt WebEngine）** | **把 `USE_SWIFTSHADER` 移到 MATLAB 的 `Info.plist` LSEnvironment，并 `unsetenv` 全局变量（见 §2.4）** |
+
+---
+
+## 六、黑库（Specialized Power Systems）版本时间线
+
+> 用户装 R2024a 是为了电力电子仿真"黑库"。各版本状态：
+
+| 版本 | 黑库 SPS 状态 |
+|---|---|
+| R2023a/b | ✅ 保留 |
+| **R2024a** | ✅ 保留（本机已装） |
+| R2024b | ✅ 保留 |
+| R2025a | ✅ 保留 |
+| R2025b | ⚠️ 移除后又在 R1 恢复（`sps_lib` 调出），宣布即将移除 |
+| R2026a+ | ❌ 已彻底移除 |
+
+黑库位置：Simulink Library Browser →
+`Simscape → Electrical → Specialized Power Systems`
+（含 powergui、Universal Bridge、IGBT、三相电源等）。
+必备产品：**MATLAB + Simulink + Simscape + Simscape Electrical**。
+
+---
+
+## 七、全面审计结论（2026-08-13 傍晚）
+
+对已修复系统做了一次完整审计（终端静态分析 + IDA Pro 交叉验证主程序）：
+
+### ✅ 通过项
+
+| 审计项 | 结果 |
+|---|---|
+| JIT 补丁覆盖 | ✅ 全系统仅 2 个 CEF 框架；唯一含 JIT bug 的已补丁（两处字节 `20008052` 验证通过）；另一个是 ServiceHost v2026.8.0.4 新版（0 个 JIT 导入，无需补丁） |
+| GPU 补丁覆盖 | ✅ `libmwcef_common.dylib` 与 `libmwmatlabwindowlib.dylib` 均已补丁；旧字符串残留 0。CEF 主二进制内残留的 `disable-gpu-shader-disk-cache` 是 **Chromium 内置开关注册表**（周边全是 GPU 开关名），非 MathWorks 参数构建代码，正常无需处理 |
+| 组件签名 | ✅ 三个被修改组件（CEF framework、2 个 dylib）`codesign --verify` 全部 valid on disk |
+| 运行时 | ✅ MATLAB 运行中，崩溃报告零新增 |
+| IDA 主程序交叉验证 | ✅ MATLAB 主程序（启动器）无 CEF/JIT 直接依赖；桌面由子进程 dylib 初始化（均已 patch）。主程序仅做：`webui::opt_in::isEnabled` 检查 → `runMatlabDesktop()` |
+| IDA CEF 交叉验证 | ✅ IDA 对 `0x8301A78` 正确绑定符号 `_pthread_jit_write_protect_supported_np`，与手工解析一致；补丁点两处字节验证通过 |
+
+### 🔧 本轮（最终审阅）修复的脚本健壮性问题
+
+| 问题 | 影响 | 修复 |
+|---|---|---|
+| `patch_cef_jit.py` 用 fileoff 而非 vaddr 计算 adrp/bl 目标 | 当未来 Mach-O 的 `__TEXT` vmaddr≠0 时会静默失败（当前 R2024a CEF 恰为 0，侥幸工作） | 统一改用 vaddr 计算，并加了单元测试验证 `text_addr=0x100000000` 场景 |
+| 两个补丁器遇到 fat binary 会静默破坏其他架构 slice | 数据损坏风险 | 检测到 fat binary 时安全拒绝，并提示用 `lipo` 提取/合并的正确流程 |
+
+### ⚠️ 已知无害项
+
+| 项 | 说明 | 影响 |
+|---|---|---|
+| 主 bundle 签名警告 `Info.plist not bound` | 早期一次不完整的 `--deep` 签名尝试残留 | 无害：SIP 已禁用 + adhoc 签名足够，MATLAB 一直正常运行。**勿强行重签整个 bundle**（曾触发 "unsealed contents" 报错） |
+| `USE_SWIFTSHADER` 与 GPU 补丁功能重叠 | 二者都是让 CEF 走软件渲染 | 无害：保留其一即可；本机两者都保留，互为冗余 |
+| `USE_SWIFTSHADER` 仅对 LaunchServices 启动生效 | 通过 `open`/双击启动时注入；终端直接执行二进制时不注入 | 无害：GPU 补丁（`--disable-gpu`）已提供等效软件渲染，见 §2.4 |
+| LaunchAgent plist 硬编码 `/Users/ciscohe` 路径 | 若迁移到其他用户名/机器需改路径 | 无害：本机固定用户。迁移时改 `com.user.matlab-vm-fix.plist` 和 `matlab_vm_fix.sh` 中的绝对路径即可 |
+
+### 结论
+
+**无需进一步修复。** 系统处于稳定可用的最终状态。
+
+**三个问题的最终修复映射：**
+
+| 问题 | 修复 | 验证 |
+|---|---|---|
+| 安装器/桌面崩溃 | CEF JIT 补丁（`mov w0,#1` × 2 处） | ✅ IDA + 文件层双重验证 |
+| Live Editor 渲染 | `libmwcef_common` 0x43788 + `libmwmatlabwindowlib` 0x11ad34 的 `disable-gpu` 补丁 | ✅ 打字/右键菜单正常 |
+| Preferences 渲染 | 与 Live Editor 同源（MATLABWindow 体系共用上述 dylib），补丁生效后正常 | ✅ 重启后画面切换正常 |
+
+> ⚠️ **重要教训**：补丁后**必须完全退出并重启 MATLAB**（`open` 之前先 `pkill`），
+> 运行中的旧进程不会重新加载已修改的 dylib，会让人误判"补丁无效"。
+
+若日后 MathWorks ServiceHost 自动更新或重装 MATLAB，重跑 `matlab_vm_fix.sh` 即可。
+
+---
+
+## 八、文件清单（本目录）
+
+```
+MATLAB_VM_Fix/
+├── patch_cef_jit.py               # 补丁器 1：JIT 崩溃（TS_PROCESS_CRASHED）
+├── patch_cef_gpu.py               # 补丁器 2：GPU 渲染（编辑器空白/菜单不显示，字符串替换）
+├── patch_cef_gpu_extra.py         # 补丁器 2b：GPU 增强（Preferences 滚动/重叠，地址特定）
+├── matlab_vm_fix.sh               # 一键修复：设环境变量 + 扫全部 CEF/dylib 补丁
+├── com.user.matlab-vm-fix.plist   # LaunchAgent 配置（已装到 ~/Library/LaunchAgents/）
+├── matlab_vm_fix.log              # 每次运行的日志（自动生成）
+└── README.md                      # 本文档
+
+另（不在本目录，已部署到用户目录）：
+└── ~/Documents/MATLAB/startup.m   # MATLAB 启动配置：figure 用 Painters + docked
+```
+
+---
+
+*记录日期：2026-08-14（最终更新）*
