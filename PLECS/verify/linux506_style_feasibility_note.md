@@ -112,9 +112,46 @@ plecs49_apply_appearance_wrapper (0x11CFA30)   ← Appearance 设置入口
   0x71C8318 处的 vtable 区（off_71C8338 即 dark 分支替换的代理 vtable）；
 - 字节级 e8 直连穷举法在 4.9 上同样适用（本次用于确认 create 无导入）。
 
-## 🔄 重大反转（2026-08-23 凌晨）：v1 补丁 bug 实锤，Windows key 其实可用！
+## 外部 AI 报告交叉审核（2026-08-23 凌晨）
+
+另一 AI 的「三锤证据」报告送达后逐条验证，结论：**三锤全对，因果链错了一半**。
+
+### 验证通过的部分（与我 v2 分析互相印证）
+
+1. ✅ `keys()` @0x258C30 无条件追加 "Windows"/"Fusion"——反编译属实；
+   且其引用的 "Windows" 字面量确为 tail-merge 切片：
+   `aQmdiareaClosea+0x15`（VA 0x647106）字节实读 `57 69 6E 64 6F 77 73 00`，
+   唯一引用者 = `QStyleFactory_keys_impl` @0x258CEE——与我的 v2 结论一致；
+2. ✅ `create()` 内置 `new QWindowsStyle` 直连分支存活——即我 v2 修复的依据；
+3. ✅ "Windows" 字面量 tail-merge 藏匿导致字节探针失明——方法论教训双向适用
+   （"Fusion" 藏在 "Loop Fusion"+5，"Windows" 藏在 "QMdiArea::closeAllSubWindows"+0x15）。
+
+### 验证失败的部分（其因果链猜测错误）
+
+该 AI 猜测真因是「PLECS 传小写 windows 导致大小写敏感匹配失败」——**方向错了**：
+
+- `create()` 第一行就是 `toLower_helper(key)`（@0x258A14），然后与小写常量
+  `"windows"`/`"fusion"` 做 `equalStrings`——**大小写免疫**，传 "Windows" 或
+  "windows" 都会命中；
+- **实锤真因**（字节级证据）：PLECS.bin 工厂两处 `mov esi, 6`（@VA 0x1BB2BBE /
+  0x1BB2C0B，字节 `BE 06 00 00 00`）把 fromUtf8 长度硬编码为 6：
+  植入 `"Windows\0"` 后只读前 6 字节 = `"Window"` → toLower = `"window"`(6字符)
+  → 长度≠7 不进 windows 分支；len==6 进 fusion 分支但 `"window"!="fusion"`
+  → indexOf("window") 无匹配 → nullptr → 回落 Fusion。
+- 该 AI 自己也承认「PLECS 侧具体行为我没有实测细节，是唯一待核对点」——
+  这个缺口正是我们已有的 `mov esi,6` 字节证据填上的。
+
+### 教训沉淀
+
+- 两边 AI 各自持有半张拼图：外部 AI 有 keys()/create() 的 Widgets 侧视角，
+  我们有 PLECS.bin 工厂的 mov esi,6 应用侧视角；单独任何一边都会得出错误因果。
+  **跨二进制（应用+库）分析必须两边对拍**；
+- 字节探针、hex dump、运行时日志三种手段对 tail-merge/静态插件全部失明，
+  反编译才是这类问题的终审手段（本分支已三次验证此规律）。
 
 用户实测「没变化」的根因**不是** Linux 裁剪了 Windows key——是我 v1 补丁漏了一个点位。
+
+## 🔄 重大反转（2026-08-23 凌晨）：v1 补丁 bug 实锤，Windows key 其实可用！
 
 ### 真正的机制（IDA 分析 libQt6Widgets.so.6 IDB 实锤）
 
