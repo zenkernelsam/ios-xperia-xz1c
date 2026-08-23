@@ -28,7 +28,7 @@
 #   Java Swing 用 Metal/OpenGL 加速，VM GPU 不完整
 
 # 本目录的一键脚本（幂等，可重复跑，三种问题一起修）：
-bash ~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.sh
+bash ~/Desktop/Patch/MATLAB/MATLAB_VM_Fix/matlab_vm_fix.sh
 ```
 
 ---
@@ -112,25 +112,25 @@ launchctl setenv JAVA_TOOL_OPTIONS "-Dsun.java2d.metal=false -Dsun.java2d.opengl
 
 ### 4. USE_SWIFTSHADER 注入（辅助：让 CEF WebUI 走 SwiftShader 软件渲染）
 
-> ⚠️ **作用域警告（2026-08-13 补充）**：
-> `USE_SWIFTSHADER=1` **绝不能**通过 `launchctl setenv` 全局设置！
+> ⚠️ **作用域警告**：`USE_SWIFTSHADER=1` **绝不能**通过 `launchctl setenv` 全局设置！
 > 该变量会被**所有** Chromium 内核的应用继承（如 PLECS 的 Qt WebEngine），
 > 强制它们也走 SwiftShader 软件渲染，导致 UI 拖拽/连线/组件交互失灵。
 >
-> **正确做法**：只写入 MATLAB 自己的 `Info.plist` 的 `LSEnvironment`
-> （仅对 MATLAB 进程注入，不污染其他应用）：
+> **最终实际方案（2026-08-14）**：用**启动器 wrapper** 替换 MATLAB 主程序，
+> 由 wrapper 在 exec 前 `setenv("USE_SWIFTSHADER","1")`，只对 MATLAB 进程注入：
+> - `Contents/MacOS/MATLAB` → 已替换为 50KB wrapper（签名 `matlab_launcher-*`）
+> - `Contents/MacOS/MATLAB_real` → 原真正的 MATLAB 二进制（141KB）
+> - wrapper 逻辑：`setenv` → `execv MATLAB_real`
 >
-> ```bash
-> /usr/libexec/PlistBuddy -c "Add :LSEnvironment:USE_SWIFTSHADER string 1" \
->   "/Applications/MATLAB_R20XXx.app/Contents/Info.plist"
-> ```
->
-> 已验证：MATLAB 从 Launchpad/Finder 启动时 `USE_SWIFTSHADER=1` 正确注入；
-> 同机的 PLECS 进程环境干净（无该变量），UI 交互恢复正常。
+> ⚠️ 为什么不走 Info.plist LSEnvironment：
+> 早期尝试写入 `Info.plist` 的 `LSEnvironment`，但 bundle 签名损坏
+> （`Info.plist=not bound`，因 MATLAB bundle 布局特殊无法重签），
+> LaunchServices 拒绝读取 LSEnvironment，注入从未生效。
+> 启动器 wrapper 绕开了 bundle 签名问题，已验证 `USE_SWIFTSHADER=1`
+> 正确注入 MATLAB 进程。
 >
 > 注：本项为**辅助增强**，与 §2.2 的 GPU 补丁（`--disable-gpu`）功能重叠，
-> 二者有一即可保证编辑器正常。SIP 已禁用时，修改 Info.plist 后无需重签
-> （LaunchServices 读取 LSEnvironment 不校验 bundle 签名）。
+> 二者有一即可保证编辑器正常。
 
 ---
 
@@ -139,30 +139,25 @@ launchctl setenv JAVA_TOOL_OPTIONS "-Dsun.java2d.metal=false -Dsun.java2d.opengl
 ### 已安装 LaunchAgent
 
 - plist：`~/Library/LaunchAgents/com.user.matlab-vm-fix.plist`
-- 脚本：`~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.sh`
+- 脚本：`~/Desktop/Patch/MATLAB/MATLAB_VM_Fix/matlab_vm_fix.sh`
 - 行为：**每次登录时自动运行**（RunAtLoad），完成：
   1. 设置 `JAVA_TOOL_OPTIONS` 环境变量（仅 JVM 读取，不影响 C/C++/Qt 应用）
   2. 扫描并补丁所有含 JIT 检查的 CEF 副本（幂等）
   3. 扫描并补丁所有含 GPU 参数字符串的 dylib（幂等）
   4. 若 MATLAB 正在运行则跳过二进制补丁（保护运行中的二进制）
 
-> ⚠️ **2026-08-13 变更**：`USE_SWIFTSHADER` 已从脚本的全局
-> `launchctl setenv` 移除，改由 MATLAB 的 `Info.plist` 的
-> `LSEnvironment` 注入（见 §2.4 作用域警告）。这样 MATLAB 仍享受
-> SwiftShader 修复，同时不再污染 PLECS 等其他 Chromium 应用。
-
 ### 验证命令
 
 ```bash
 launchctl list | grep matlab-vm-fix           # 确认已加载
 launchctl getenv JAVA_TOOL_OPTIONS            # 确认环境变量
-cat ~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.log   # 查看日志
+cat ~/Desktop/Patch/MATLAB/MATLAB_VM_Fix/Log/matlab_vm_fix.log   # 查看日志
 ```
 
 ### 手动重跑
 
 ```bash
-bash ~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.sh
+bash ~/Desktop/Patch/MATLAB/MATLAB_VM_Fix/matlab_vm_fix.sh
 ```
 
 ---
@@ -186,7 +181,7 @@ bash ~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.sh
    ln -s /Volumes/XXX/archives /tmp/inst/archives
 
    # 对安装器 CEF 打补丁
-   python3 ~/Desktop/Piebald/MATLAB_VM_Fix/patch_cef_jit.py \
+   python3 ~/Desktop/Patch/MATLAB/MATLAB_VM_Fix/patch_cef_jit.py \
      /tmp/inst/bin/maca64/Frameworks/Chromium\ Embedded\ Framework.framework/Chromium\ Embedded\ Framework
    ```
 
@@ -203,21 +198,19 @@ bash ~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.sh
 5. **安装完成后打补丁**：
    ```bash
    # 退出 MATLAB 后执行（自动补丁桌面 CEF + ServiceHost CEF + GPU 渲染 dylib + 设 JAVA_TOOL_OPTIONS）
-   bash ~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.sh
+   bash ~/Desktop/Patch/MATLAB/MATLAB_VM_Fix/matlab_vm_fix.sh
    ```
 
-6. **设置 `USE_SWIFTSHADER` 到新装 MATLAB 的 LSEnvironment**（辅助项，可选；见 §2.4 说明）：
+6. **设置 `USE_SWIFTSHADER` 注入（辅助项，可选；见 §2.4 说明）**：
+   用启动器 wrapper 替换主程序（只对 MATLAB 注入，绕开 bundle 签名问题）：
    ```bash
-   /usr/libexec/PlistBuddy -c "Add :LSEnvironment:USE_SWIFTSHADER string 1" \
-     "/Applications/MATLAB_R20XXx.app/Contents/Info.plist"
+   # 编译 wrapper 并替换（详细源码见 §2.4）
+   # 核心：Contents/MacOS/MATLAB → wrapper（setenv USE_SWIFTSHADER=1 → execv MATLAB_real）
    ```
-   > ⚠️ **每次安装新版本 MATLAB 都要重做这一步**（Info.plist 会被安装器覆盖）。
+   > ⚠️ **每次安装新版本 MATLAB 都要重做这一步**（bundle 主程序会被安装器覆盖）。
    > - 不要用 `launchctl setenv USE_SWIFTSHADER 1` 全局设置，会污染 PLECS 等
    >   Chromium 应用的 UI（详见 §2.4 作用域警告）。
-   > - SIP 已禁用时，修改 Info.plist 后**无需重签 bundle**
-   >   （LaunchServices 读取 LSEnvironment 不校验签名；之前用
-   >   `codesign --force --deep` 重签整个 bundle 反而会触发
-   >   "unsealed contents" 报错，故不再推荐）。
+   > - 不要用 Info.plist LSEnvironment（bundle 签名损坏，LaunchServices 不读取）。
 
 7. **启动 MATLAB**，确认桌面打开、Control System Designer 面板正常。
 
@@ -240,7 +233,7 @@ bash ~/Desktop/Piebald/MATLAB_VM_Fix/matlab_vm_fix.sh
 | **Editor/View 选项卡消失** | **CEF Ribbon 功能区刷新 bug（与 Preferences 同源）** | **无害。`Command+O` 打开任意文件或新建 .m 触发 Ribbon 重绘即恢复** |
 | **Preferences 滚动慢、多次开关后重叠（增强修复）** | **CEF 子进程的 `disable-gpu` 添加受两个条件分支阻断**（① browser 层 `a2[1]` 非空即跳过；② 子进程层 `CommandLine::disableGpu()` 检查恒为假）。导致 renderer 始终走 `--use-gl=angle`（GPU 合成） | **`patch_cef_gpu_extra.py`：NOP 掉两个条件分支 + 强制 SwiftShader 参数组（3 处地址特定补丁）** |
 | **试探补丁让 Preferences 更差** | 把 `enable-direct-write`（Windows 专用参数）改成 `disable-gpu`，产生参数冲突 | **已回滚**。正确修复只需 §2.2 的两处字符串替换，勿画蛇添足 |
-| **PLECS 等应用 UI 拖拽/连线失灵** | **`USE_SWIFTSHADER` 被全局 `launchctl setenv` 设置，污染了所有 Chromium 应用（Qt WebEngine）** | **把 `USE_SWIFTSHADER` 移到 MATLAB 的 `Info.plist` LSEnvironment，并 `unsetenv` 全局变量（见 §2.4）** |
+| **PLECS 等应用 UI 拖拽/连线失灵** | **`USE_SWIFTSHADER` 被全局 `launchctl setenv` 设置，污染了所有 Chromium 应用（Qt WebEngine）** | **改用启动器 wrapper 只对 MATLAB 注入，并 `unsetenv` 全局变量（见 §2.4）** |
 
 ---
 
@@ -323,11 +316,14 @@ MATLAB_VM_Fix/
 ├── patch_cef_gpu_extra.py         # 补丁器 2b：GPU 增强（Preferences 滚动/重叠，地址特定）
 ├── matlab_vm_fix.sh               # 一键修复：设环境变量 + 扫全部 CEF/dylib 补丁
 ├── com.user.matlab-vm-fix.plist   # LaunchAgent 配置（已装到 ~/Library/LaunchAgents/）
-├── matlab_vm_fix.log              # 每次运行的日志（自动生成）
+├── Log/matlab_vm_fix.log          # 每次运行的日志（自动生成）
 └── README.md                      # 本文档
 
-另（不在本目录，已部署到用户目录）：
-└── ~/Documents/MATLAB/startup.m   # MATLAB 启动配置：figure 用 Painters + docked
+另（不在本目录，已部署到系统）：
+├── ~/Documents/MATLAB/startup.m   # MATLAB 启动配置：figure 用 Painters + docked
+└── /Applications/MATLAB_R2024a.app/Contents/MacOS/
+    ├── MATLAB                      # 启动器 wrapper（setenv USE_SWIFTSHADER=1 → exec MATLAB_real）
+    └── MATLAB_real                 # 原真正 MATLAB 二进制
 ```
 
 ---
