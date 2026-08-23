@@ -212,6 +212,23 @@ IDA↔磁盘交叉复核 40/40 → `CFBundleIdentifier` 改为 `ai.piebald.deskt
 - [ ] 合并双 slice 后 `codesign --force --deep --sign - --options runtime`
 - [ ] bundle ID 若需并行运行：`PlistBuddy -c "Set :CFBundleIdentifier ai.piebald.desktop.patched"`
 
+## 基准文件状态变更记录（2026-08-23 清理日）
+
+⚠️ 工作区整理时发生一起操作事故并已定损：
+
+- **事件**：批量重签脚本误将 `Piebald_Unpatched_v0.6.0.app`（原始基准）一并
+  ad-hoc 重签，二进制 SHA256 由发布态 `a74fe46913967b64ba54056db516662f7d1ad6e0afa6b47e502e6c62558405ce`
+  变为 `cc3e388b53d670c4f67cd10a8141b2b01eecf1172c2e0d3462896fa7292539e8`。
+- **损失评估**：仅签名区 blob 变更（原开发者签名 → 本地 ad-hoc）。
+  全部 40 处门控点位经磁盘逐点审计确认仍为**原始字节**（40/40 intact），
+  分析价值与补丁推导参考价值无损；IDB 数据库继续有效。
+- **不可还原项**：无 APFS 快照/TimeMachine，无法回到位级原件；
+  如需位级纯净基准，从官方渠道重新下载即可（SHA256 应为 `a74fe469...`）。
+- **流程修正**：后续任何重签操作必须显式枚举目标路径，禁止 glob 通配扫描。
+
+同日清理记录：三个 Patched 系 app 内的孤儿 IDA 文件已清空；
+`Piebald_Patched_v0.6.0 / v0.5.2 / v0.5.2_OLD` 及 Unpatched 包均已重签且校验 VALID。
+
 ## 免责声明
 
 本文档仅用于授权红队评估与防御加固参考。请勿用于未经授权的软件破解。
