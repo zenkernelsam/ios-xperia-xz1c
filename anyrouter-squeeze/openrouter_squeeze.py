@@ -80,7 +80,7 @@ DEFAULT_JITTER = 2.0          # 抖动幅度（秒），用于防封号/封IP
 CONFIG_TOML_PATH = os.path.expanduser("~/.codex/config.toml")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 USER_AGENT = "openrouter-squeeze/1.0"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 # 判定"容量/限流/上游故障"的错误特征（大小写不敏感）
 CAPACITY_PATTERNS = [
@@ -456,6 +456,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         """把客户端相对 base_url 的路径映射回上游完整 URL。
         例：base_url=https://openrouter.ai/api/v1，客户端路径 /api/v1/responses
             → https://openrouter.ai/api/v1/responses
+        注意：客户端（如 Piebald）可能发出 /api/v1//responses 这种双斜杠路径
+        （base_url 末尾斜杠 + 请求路径开头斜杠叠加），需要折叠连续斜杠。
         """
         base = PROXY["base_url"].rstrip("/")
         base_path = urlparse(base).path.rstrip("/")  # 例如 "/api/v1"
@@ -466,10 +468,21 @@ class ProxyHandler(BaseHTTPRequestHandler):
             rest = path[len(base_path):]
         else:
             rest = path
+        # 折叠连续斜杠：//responses → /responses，避免转发成非法路径导致 404
+        rest = re.sub(r"/{2,}", "/", rest)
         url = base + rest
         if query:
             url += "?" + query
         return url
+
+    def client_label(self):
+        """根据 User-Agent 判断客户端名称，用于日志输出。"""
+        ua = (self.headers.get("User-Agent") or "").lower()
+        if "piebald" in ua:
+            return "Piebald"
+        if "codex" in ua or "chatgpt" in ua or "openai" in ua:
+            return "Codex"
+        return "客户端"
 
     def do_POST(self):
         try:
@@ -542,7 +555,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 err_body = e.read().decode("utf-8", "replace")
                 kind = classify(e.code, err_body)
                 if kind == "fatal":
-                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex", flush=True)
+                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 {self.client_label()}", flush=True)
                     self.send_json_error(e.code, err_body)
                     return
                 self.log_retry(attempt, e.code, err_body)
@@ -584,7 +597,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 err_body = e.read().decode("utf-8", "replace")
                 kind = classify(e.code, err_body)
                 if kind == "fatal":
-                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex", flush=True)
+                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 {self.client_label()}", flush=True)
                     self.send_json_error(e.code, err_body)
                     return
                 self.log_retry(attempt, e.code, err_body)
@@ -654,7 +667,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
             # 完整流：一次性发出（Content-Length，无 chunked）
             if attempt > 1:
-                print(f"[{ts()}] [proxy] ✅ 重试成功（第 {attempt} 次），已收到完整流，发送给 Codex", flush=True)
+                print(f"[{ts()}] [proxy] ✅ 重试成功（第 {attempt} 次），已收到完整流，发送给 {self.client_label()}", flush=True)
             self._send_buffered(status, resp_headers, data)
             return
 
@@ -722,7 +735,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 err_body = e.read().decode("utf-8", "replace")
                 kind = classify(e.code, err_body)
                 if kind == "fatal":
-                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex", flush=True)
+                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 {self.client_label()}", flush=True)
                     self.send_json_error(e.code, err_body)
                     return
                 self.log_retry(attempt, e.code, err_body)
@@ -968,10 +981,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     # 客户端中途断开（点了停止 / 关闭连接 / 超时），安静停止
                     break
         except socket.timeout:
-            print(f"[{ts()}] [proxy] ⚠️ 上游流读取超时（推理停顿过长），流被截断，Codex 可能报错", flush=True)
+            print(f"[{ts()}] [proxy] ⚠️ 上游流读取超时（推理停顿过长），流被截断，{self.client_label()} 可能报错", flush=True)
         except http.client.IncompleteRead as e:
             print(f"[{ts()}] [proxy] ⚠️ 上游流提前关闭（已读 {len(e.partial) if e.partial else 0} 字节，"
-                  f"Content-Length 声明更多）→ 截断流已透传，Codex 可能报 'stream closed before response.completed'。"
+                  f"Content-Length 声明更多）→ 截断流已透传，{self.client_label()} 可能报 'stream closed before response.completed'。"
                   f"建议用 --buffer-stream 让代理自动整次重试", flush=True)
         finally:
             try:
