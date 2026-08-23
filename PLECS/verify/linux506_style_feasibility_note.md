@@ -225,3 +225,79 @@ key 长度恰为 6 时自动跳过长度位）。
 若 IDA 终审通过，产出 `scripts/linux506_style_patch_auto.py`
 （ELF 版锚点：PLT/GOT 替代 IAT、`lea rdi` 替代 `lea rdx`、
 R_X86_64_RELATIVE 重定位表替代 BASE RELOC）。
+
+---
+
+## 用户三点实测观察考证（2026-08-23，Ubuntu 实机，四发探针补验）
+
+用户在 Ubuntu（Lenovo XiaoXinPro-13ARE-2020，默认 Wayland 会话）对照实测两版后提出
+三条观察，逐条考证。**第 2 条推翻了此前口头结论与外部 AI 报告的归因——以字节证据为准。**
+
+### 观察 1：4.9 启动打印 wayland 警告 / 5.0 安静 → ✅ 属实，插件装备差
+
+```
+4.9 plugins/platforms/: libqxcb.so 等 7 个基础插件，无 libqwayland*.so（实机 dir 实锤）
+5.0 plugins/platforms/: 同上 + libqwayland-egl.so + libqwayland-generic.so
+```
+
+- 4.9 包连 `libQt6WaylandClient.so.6` 运行库都没有（glob 全包 ABSENT）——wayland 支持零装备；
+- 「点名 wayland」的不是 PLECS：PLECS.bin 里的 `QT_QPA_PLATFORM` 只是标准环境变量名表
+  （紧邻 `-platform`/`offscreen`，v5 探针实锤），qt.conf 干净；
+- 真凶是 Qt Gui 自带的默认平台探测：两代 `libQt6Gui.so.6` 均含
+  `XDG_SESSION_TYPE` / `WAYLAND_DISPLAY` 探测串（4.9 @0x782d30 区 / 5.0 @0x89f320 区），
+  Wayland 会话下默认平台解析为 wayland；
+- 4.9 试探失败 → 打警告 → 回落 xcb 继续跑。**纯噪音，零危害**；
+  静音：`QT_QPA_PLATFORM=xcb`；
+- 反向推论：警告出现本身即证明会话是 Wayland（X11 会话 Qt 不会去试 wayland，
+  也就不会有这条警告）。
+
+### 观察 2：4.9 黑光标 / 5.0 进窗变白 → ✅ 属实，根因是平台后端分歧（wayland vs xcb）
+
+❌ **旧归因否决**（此前口头结论、外部 AI 报告第 2 条、probe_user3points.py 注释同错）：
+「Qt 6.8 XCB 层新增光标主题感知，6.5 硬编码黑光标」——三发探针字节证据不支持：
+
+- v2：两代 `libqxcb.so`（~19KB 薄壳）均链接 `libxcb-cursor.so`；
+- v3：两代 `libQt6XcbQpa.so.6` 均含 `xcb_cursor_context_new` + `QXcbCursor`；
+- v4 终审（ELF .dynsym 全解析）：两代 XcbQpa 光标相关导入**逐项一致**
+  （xcb_cursor_load_cursor / xcb_create_cursor / xcb_render_create_cursor /
+  xcb_xfixes_set_cursor_name / QPlatformCursor 全套）——
+  不存在「6.5 硬编码、6.8 主题感知」的代差。
+
+✅ **新归因（假说 B）：平台后端分歧**——
+
+- 仅 5.0 带完整 wayland 光标管线：`libQt6WaylandClient.so.6` 含
+  `QWaylandCursor` / `wl_cursor_theme_load` / `wl_cursor_theme_get_cursor` /
+  `cursor_shape`（wp_cursor_shape_v1 痕迹）；
+- Wayland 会话下：4.9 无插件 → 回落 xcb → 光标经 xcb-cursor 走会话主题
+  （Yaru 黑，与桌面一致）；5.0 → 原生 wayland → QWaylandCursor 经 wl_cursor
+  加载 default 主题链（Ubuntu 上指向 DMZ-White 白箭头）→ 进窗变白；
+- 用户两条观察互证：4.9 警告 + 5.0 无警告 = wayland 探测一败一成 = 会话是 Wayland。
+
+**10 秒终审实验（可选，未做）**：`QT_QPA_PLATFORM=xcb ./PLECS\ 5.0.6/PLECS` ——
+光标变回黑色则假说 B 实锤；若仍白则本归因存疑（备选：Qt 6.8 xcb 渲染差异）。
+按现有证据强度暂记假说 B 为最优解释。
+
+### 观察 3：4.9 WinClassic 暗色回落 Fusion / 5.0 保持暗色浮雕 → ✅ 属实，官方设计分歧（IDA 实锤）
+
+```
+4.9 plecs49_apply_dark_style (@0x11CF810):
+    new QProxyStyle("Fusion") + 暗色调色板  ← dark 整个换样式对象 → WinClassic 掉回 Fusion（蓝滑条）
+5.0 plecs_apply_appearance_and_style (@0x1BB2C70):
+    setStyle(同一对象) + setPalette(暗色)   ← 只换调色板 → WinClassic 保持暗色浮雕
+```
+
+4.9 = 「亮暗两套样式」设计（dark 分支写死 Fusion）；5.0 重构为「一个样式 + 两套调色板」。
+均为官方原意，非补丁副作用。理论上可改 4.9 dark 分支的 QProxyStyle key 为 Windows，
+但复古浮雕控件 × 4.9 暗色调色板观感不可控，**不建议折腾**。
+
+### 方法论沉淀（本分支第四次验证同一规律）
+
+- 「版本代差」类归因必须做 dynsym/字节对照，不能凭 Qt 更新日志或直觉脑补——
+  本次旧归因（含外部 AI 报告与我方口头结论）就是栽在没对拍两代二进制；
+- 平台后端类行为差异的排查顺序：先查「插件装备差」（谁带了什么 .so），
+  再查运行库符号（QWaylandCursor vs QXcbCursor），最后才怀疑代码逻辑。
+
+探针存档：`archive/probe_cursor_layer.py`（v2-v3）、`archive/probe_cursor_dynsym.py`（v4 终审）、
+`archive/probe_wayland_origin.py`（v5 请求源定位）、`archive/probe_user3points.py`（v1 初版，
+其第 2 点注释归因已作废，保留作方法论反面教材）。
+
