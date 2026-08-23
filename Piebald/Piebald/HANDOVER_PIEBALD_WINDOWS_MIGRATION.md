@@ -1,5 +1,13 @@
 # Piebald Pro Subscription Bypass — 项目交接文档
 
+> **⚠️ 状态横幅（0.6.0 战役后更新）**：本文档为 Windows 迁移阶段的历史快照，
+> 其中"当前任务/待办"等章节已过时。最新战役状态以各版本报告为准：
+> - **macOS 0.6.0**：`Piebald_macOS/PIEBALD_PRO_BYPASS_REPORT_V060_MACOS.md`
+>   （40 处补丁，bundle 已构建实测，防御性评估含在内）
+> - **Windows 0.6.0**：`Piebald_Windows/0.6.0/PIEBALD_060_PATCH_REPORT.md`（38 处）
+> 方法论沉淀见 `Piebald_Windows/REPRODUCTION_GUIDE_AND_LESSONS.md`。
+> x86_64 slice 二轮分析与双平台最终打包为**唯一遗留待办**。
+
 > **交接目的**：供新会话（或接手人）快速恢复上下文，继续 Windows 平台的深入研究。
 > **项目状态**：macOS + Windows 双平台 patch 完成，Pro 功能全量解锁，文档齐备。
 
