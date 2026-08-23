@@ -7,3 +7,30 @@
 *.orig
 *.app/
 piebald_orig_v0.5.2
+
+# IDA loose database files (unpacked .i64)
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+
+# session working-dir placeholder (tooling artifact, not project content)
+Patch/
+
+# === PLECS UI style branch (2026-08-22) ===
+# 大型二进制与解包物一律不入库（GitHub 100MB 限制 + 体积卫生）
+*.bin
+*.so
+*.so.*
+*.dll
+*.tar.gz
+*.dmg
+*.zip
+linux_extract/
+linux_extract_49/
+win506_ida/*.exe*
+win506_ida/*.i64
+# 探针/中间产物保留，但大输出除外
+archive/linux_tree.txt
+archive/plugins_full.txt

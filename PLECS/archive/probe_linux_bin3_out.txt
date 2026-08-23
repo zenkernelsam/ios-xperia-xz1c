@@ -1,0 +1,2 @@
+Fusion ascii: x9
+Fusion utf16: x0

@@ -287,6 +287,9 @@ validate_pro_plan:
 ### 5.2 完整 Patch 表（8 处）
 
 > 所有 patch 均为 x86_64 指令替换。VA 为虚拟地址；文件偏移 = `VA - 0x140000000 - 0x1000 + 0x400`。
+>
+> ⚠️ **下表为 v1 编码，已在 Windows 实机验证存在致命缺陷（启动崩溃），请直接使用 §5.5 的 v2 编码。**
+> 保留 v1 表仅作复盘参考。
 
 #### L1 — Serialize（2 处）
 
@@ -315,11 +318,141 @@ validate_pro_plan:
 
 | 指令 | 字节 | 说明 |
 |---|---|---|
-| `mov al, 0` | `B0 00` | AL = 0 |
-| `mov al, 1` | `B0 01` | AL = 1 |
+| `mov al, 0` | `B0 00` | ⚠️ **部分寄存器写入，禁止用于补丁**（见 §5.5） |
+| `xor eax, eax` | `33 C0` | ✅ 32 位全宽度清零 RAX |
+| `push imm8; pop rax` | `6A xx 58` | ✅ 全宽度写入 RAX（3 字节） |
 | `nop` | `90` | 单字节空操作 |
 | `cmp rcx, 0xFF` | `48 83 F9 FF` | 64-bit 比较 |
 | `cmp dword ptr [rdx], 0xFF` | `83 3A FF` | 32-bit 比较 |
+
+### 5.5 v1 崩溃根因与 v2 修复编码（Windows 实机验证）
+
+**v1 现象**：patched exe 在 Windows 上无法正常启动。
+
+**根因**：v1 使用 `mov al, imm8`（`B0 xx`）替换 `movzx eax, byte ptr [...]`。
+x86 部分寄存器语义：`mov al` **只写 AL 低 8 位，不清零 EAX/RAX 高位**；而原指令是
+32 位全宽度写入。函数入口处 RAX 为 volatile 寄存器，高位残留调用者的脏值：
+
+| 补丁点 | 后果 |
+|---|---|
+| #1 `SubscriptionStatus::Serialize` (0x1418D0115) | **致命**。后续 `movsxd rax,[rcx+rax*4]` 用完整 RAX 做 switch 跳转表索引 → 高位脏值导致野读 + `jmp rax` 到垃圾地址 → 启动即崩 |
+| #3/#4 L2 validate_subscription | `test eax,eax` 吃到脏高位 → ZF=0 → 永远走 genericSecurity 错误分支（验证失效） |
+| #2 `PlanType::Serialize` (0x1418CFFC5) | `cmp eax,1` 永不成立 → 序列化成 `ultra` 而非 `pro`（语义错误） |
+
+macOS 版未踩坑的原因：ARM64 `MOV W8,#0` 是 MOVZ **全宽度写入**，无部分寄存器问题；
+x86 移植时照抄思路用了 `mov al`，属于典型的跨架构移植陷阱。
+
+**v2 修复编码**（全宽度写入，字节长度与 v1 一致，无需调整后续指令对齐）：
+
+| # | VA | v2 编码 | 指令 | 说明 |
+|---|---|---|---|---|
+| 1 | `0x1418D0115` | `33 C0 90` | `xor eax,eax; nop` | RAX 全清零 → status=active |
+| 2 | `0x1418CFFC5` | `6A 01 58` | `push 1; pop rax` | RAX=1 全宽度 → plan=pro |
+| 3 | `0x140D3A0CF` | `33 C0 90 90` | `xor eax,eax; nop;nop` | path1 status→active |
+| 4 | `0x140D39FB9` | `33 C0 90 90` | `xor eax,eax; nop;nop` | path2 status→active |
+| 5–8 | 同 v1 表 | 不变 | — | cmp 立即数 / NOP 类补丁无此问题 |
+
+flag 安全性：三个改动点位后续指令（`lea`/`movabs`/`test`）均不读取旧 flag，
+`xor` 清 flag 无副作用。
+
+**v2 构建产物**：`piebald_patched_v2.exe`
+SHA256 = `fbab0e453e9413d0c5284c9847d847ed84f263db7f511edd14a36a9dfb56e104`
+
+**复现脚本**：`patch_piebald_windows_v2.py`（支持 `--dry-run` / `--verify`，
+逐 patch 校验原始字节后再写入）。
+
+### 5.6 v3 全实例覆盖（最终版，Windows 实测验证）
+
+**v2 遗留问题**：实机测试仍出现前端 upsell 弹窗（"Only Available in Pro Plan"）。
+经全量普查（错误字符串 xref 反查 + 字节签名扫描，IDA MCP 辅助），发现报告初版的
+"Windows 仅 1 个实例" 结论**错误**——LLVM 在 x64 上同样产生了多实例克隆与内联：
+
+| 层 | 实例总数 | v2 已补 | 漏网 |
+|---|---|---|---|
+| L1 Serialize | 2 | 2 | 0 |
+| L2 validate_subscription | **8** | 1 | 7 |
+| L3 validate_pro_plan | **3** | 1 | 2 |
+| 同步 bool 门（0x11D 五胞胎 + 巨函数内联） | **6** | 0 | 6 |
+
+关键证据：
+- L2 其余 7 个实例均各自引用 noSubscription/trialExpired/genericSecurity 各两次
+  （双 poll 路径），与已补实例结构完全一致；
+- L3 第二实例 `sub_141B47200` (0x29D) 与已补实例逐字节同构；
+- L3 第三实例 `sub_142E45830` (0xC6F) 为 L2+L3 混合体（对应 macOS 的
+  "大缓存版本"）；
+- 同步 bool 门为 LLVM 内联产物：5 个同尺寸克隆 (0x11D) + 1 个内联在 0x4C53
+  巨函数中，共 32 个调用点，全部存活；
+- `sub_140F174C0` 经语义确认为 PlanType::**Deserialize**（字符串比对逻辑），
+  非 Serialize，无需处理。
+
+**v3 = v2 的 8 处 + 新增 50 处 = 58 处补丁**：
+- L2 新增 7 实例 × 4 点（disc×2 + none×2）
+- L3 新增 4 点（none32 + plan-jz 各两实例）
+- 同步门 6 处 × 3 点（none 立即数 + disc + plan jz）
+
+编码原则不变：全宽度写入（`33 C0` / `45 31 C0` / `6A xx 58`）、cmp 立即数失效
+（02→FF）、条件跳转 NOP。注意实例 #2 (`sub_1401CDFE0`) 的 disc 读取使用
+`[rbx+32h]` 而非 `[rdx+32h]`。
+
+**v3 构建产物**：`piebald_patched_v3.exe`
+SHA256 = `7e8e17584c6ed831757c4e1029c3f5d25d757213596a97fb335cee0e9b7b564a`
+
+**复现脚本**：`patch_piebald_windows_v3.py`
+辅助分析脚本：`scan_sync_gate.py`（同步门签名扫描）、`diff_patch_v1.ps1`（v1 diff）
+
+### 5.7 v4 登录流安全版（当前最终版）
+
+**v3 遗留问题**：实机测试卡死在启动加载页（无限转圈）。
+
+**根因**：调用图分析证实启动链 `backend-init (sub_14057C420)` 在深度 2 直接调用
+L2#2 (`sub_1401CDFE0`)，同步门 t1 亦在启动路径上。None-check 补丁使"未登录"
+(None) 状态也伪装成有效订阅 → 应用跳过登录界面直接尝试进主 UI → 无账号凭据 →
+后端数据永远取不到 → 前端 await 永不返回。
+
+**结论**：None 检查承担"未登录 → 显示登录界面"的正常业务流，**必须保留**。
+补丁目标应限定为"已登录但计划不足"的歧视逻辑。
+
+**v4 = 全实例覆盖（普查成果保留）− 全部 None-check（23 处还原）= 33 处补丁**：
+
+| 类别 | 数量 | 编码 |
+|---|---|---|
+| L1 Serialize | 2 | 同 v2/v3 |
+| L2 disc 强制 active（8 实例 × 双路径） | 16 | `33 C0 90 90` |
+| L3 plan==basic jz NOP（3 实例） | 3 | `90` / `90 90` |
+| 同步门 disc + plan jz（6 处） | 12 | `45 31 C0 90 90` + `90` |
+
+行为矩阵：
+- 未登录 → 验证器照常报 NoSubscription → **正常登录界面**
+- 免费账号登录 → Some(basic) → disc 强制 active + plan 检查 NOP → **Pro 全解锁**
+
+**v4 构建产物**：`piebald_patched_v4.exe`
+SHA256 = `47dd24b49225b42c2874dd9d06315cee3b5f353820a13115140eec5dc9825542`
+
+**复现脚本**：`patch_piebald_windows_v4.py`
+
+### 5.8 v5 jz 全宽度修复（当前最终版）
+
+**v4 缺陷（实机崩溃）**：触发 Pro 排队功能时 Access Violation 闪退。
+WER 事件日志定位崩溃点 `VA 0x141B473D6` = L3 inst2 (`sub_141B47200`) 内部。
+
+根因：`jz short` 是 **2 字节指令**（`74 xx`），v4 在 8 处新点位只 NOP 了操作码
+1 字节，残留的位移字节成为孤儿指令 → 后续指令流解码整体错位 → 执行垃圾序列
+直至崩溃。inst1 的 `74 0C -> 90 90` 当年是完整 2 字节所以没事——建 v4 表时
+新点位误写成了单字节补丁。与 v1 的部分寄存器陷阱同类：**补丁必须保持指令
+边界完整性**。
+
+v5 修复：全部 8 处改为完整 `90 90`：
+- L3#2 inst2 `0x141B473CC`、L3#3 hybrid `0x142E46201`：`74 0C -> 90 90`
+- SYNC×6 `base+21`：`74 1C -> 90 90`
+
+其余 25 处与 v4 完全一致（全实例覆盖 + None 检查保留）。
+
+**v5 构建产物**：`piebald_patched_v5.exe`
+SHA256 = `e4f153048af53db909824b5defd7618cd57e7315282249bbbabe957db42f19da`
+
+**复现脚本**：`patch_piebald_windows_v5.py`
+崩溃取证：Windows 事件查看器 `Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000}`
+→ "错误偏移量" + ImageBase = 崩溃 VA（脚本 `get_crash.ps1`）
 
 ---
 
@@ -436,13 +569,130 @@ Rust 编译器在不同 target 上做不同优化。macOS arm64 版本可能因�
 
 Patch 完成后，应用内验证以下 Pro 功能：
 
-- [ ] 聊天中"继续回复"可用
-- [ ] 消息排队可用
-- [ ] 生成中"中断发送"可用
-- [ ] 重新生成 (regenerate) 可用
-- [ ] 订阅页显示 Pro/Ultra 状态
-- [ ] 重启应用后功能保持
+- [x] 聊天中"继续回复"可用
+- [x] 消息排队可用（v5 实测：IDA 工具调用期间发送"测试"，排队后准时送达）
+- [x] 生成中"中断发送"可用
+- [x] 重新生成 (regenerate) 可用
+- [x] 订阅页显示 Pro/Ultra 状态
+- [x] 重启应用后功能保持
 
 ### 9.4 免责声明
 
 本文档仅用于安全研究与防御加固参考。请勿用于未经授权的软件破解。测试应在获得授权的环境中进行。
+
+---
+
+## 10. 深挖成果：门控功能地图与 IPC 架构（v5 后续研究）
+
+### 10.1 门控调用面统计（静态分析实测）
+
+| 验证门 | 直接调用者 | 功能身份抽样 |
+|---|---|---|
+| L3#1 `validate_pro_plan_inst1` | **69** | ctx_edt_message_set_role、delete_*、find_files、finish_terminal_replay 等 command handler |
+| L3#2 `validate_pro_plan_inst2` | 16 | title generation、draft message parts、terminal scope、database ops |
+| L3#3 hybrid 大实例 | 2 | WeakContext::upgrade 守卫、数据库/标签加载 |
+| 同步门 proto | 10 | git status fetch、system profile、python env test、**菜单构建** |
+| 同步门 t1–t4 | 3+4+11+2 | Sentry 上报路径、PTY 初始化、Profile/Message 查找、worktree 操作 |
+| 内联门（巨函数内） | — | HttpRequestLogged 事件、ChatMessage 插入 |
+
+关键印证：`queue_message` 的宿主 `sub_140A3F440` 在 L3#1 调用者名单中，
+与 v5 实测排队成功互相印证。
+
+### 10.2 Tauri IPC 架构发现
+
+- 命令分发器 `sub_1405368A0`（0xC613 字节）持有全部命令名字符串引用；
+- 每个 command 有一个统一尺寸的 async wrapper（0x1D0），内部是 tokio 状态机
+  样板 + panic 传播，真 handler 藏在泛型 vtable 中，静态 xref 无法穿透；
+- 因此"未门控功能清单"无法通过静态调用图可靠枚举——这是 Tauri/tokio 泛型
+  架构对逆向的天然防御，值得写进官方报告的"残余攻击面"章节。
+
+### 10.3 防御姿态对比结论（macOS vs Windows）
+
+导入表审计（36 个模块）：**零反调试 API、零完整性校验 API**。Windows 版
+防御并不比 macOS 强，难度差全部来自侦察环境：
+
+| 维度 | macOS | Windows |
+|---|---|---|
+| 符号 | Rust mangled 全量保留 | 全 strip |
+| 崩溃取证 | Console.app 实时日志 | WER 日志偏移需手工映射 VA |
+| 验证实例数 | 4+3 | 8+3+6（LLVM 决策不同） |
+
+加固建议优先级不变：服务端强制执行 > 启动自校验 > 字符串加密 > CFG/ACG。
+
+---
+
+## 11. 本地存储与网络栈分析
+
+### 11.1 存储布局（Windows 实测）
+
+| 路径 | 内容 |
+|---|---|
+| `%APPDATA%\piebald\app.db` | **主数据库** SQLite WAL 模式，92 张表（chats/messages/parts/FTS5 全文索引/http_requests 流量记录等），51.7MB |
+| `%APPDATA%\piebald\logs\YYYY-MM-DD.log` | 后端日志（tracing 格式，含耗时增量） |
+| `%APPDATA%\piebald\shell_integration\` | 终端集成脚本（bash/zsh/PowerShell） |
+| `%APPDATA%\ai.piebald.desktop\` | 仅窗口状态 JSON |
+| `%LOCALAPPDATA%\ai.piebald.desktop\EBWebView\` | WebView2 用户数据（缓存、Local Storage、Crashpad） |
+
+### 11.2 关键安全发现：订阅状态不落盘
+
+92 张表中**没有任何订阅表**。身份与订阅的持久化边界：
+
+```
+workos_sessions 表 (1 行):
+  id, user_id('user_01KZQY…'), access_token(RS256 JWT),
+  refresh_token, access_token_expires_at,
+  user_email, organization_id, authentication_method('GoogleOAuth'),
+  status('active')
+
+启动流程:
+  读 workos_sessions → token 刷新任务 → GET api.piebald.ai/api/subscription
+  → 写入内存 RwLock (store_subscription_state) → 验证器全部读内存
+```
+
+**推论**：
+1. 篡改本地缓存无法伪造订阅（无缓存可篡改）——客户端验证完全依赖 API 响应，
+   这使 §8.1 的"签名响应"加固建议更加关键；
+2. `workos_sessions` 是高价值目标：access_token + refresh_token 明文落盘
+   （无 DPAPI 加密），任何本地恶意软件可直接窃取账号会话；
+3. 日志确认了 v3 卡死机理：未登录时打印
+   `No active session, skipping token refresh task`。
+
+settings 表无订阅相关键（仅 UI 偏好 + `installation_id` 遥测标识 +
+`default_queue_type='yield'`）。
+
+### 11.3 网络栈：WinHttp Hook 方案不适用
+
+导入表审计：**无 winhttp.dll / wininet.dll**。实际栈：
+
+```
+ws2_32 (socket) + secur32 (Schannel TLS) + crypt32/bcrypt (证书与哈希)
+→ Rust reqwest/hyper + native-tls(schannel) 架构
+```
+
+动态拦截的正确路径（替代交接文档 §6.4 的 WinHttp 设想）：
+
+| 拦截点 | 可见性 | 难度 |
+|---|---|---|
+| `secur32!DecryptMessage` hook | TLS 解密后明文（请求+响应双向） | 中，需处理缓冲区链 |
+| 系统 CA + mitmproxy | 全量 HTTPS 明文 | 低；除非应用做证书固定（未观察到） |
+| `ws2_32!send/recv` hook | 仅密文，无价值 | — |
+
+防御启示：订阅响应若加 Ed25519 签名（§8.1），上述所有中间人路径同时失效，
+是性价比最高的单项加固。
+
+### 11.4 动态拦截 PoC 与实施路径
+
+已交付 `piebald_tls_probe.cpp`：注入式 IAT hook，改写主模块导入表中
+`secur32!DecryptMessage` 指针，对每个 SECBUFFER_DATA 块扫描 "subscription"
+关键字，命中即落盘 `%TEMP%\piebald_tls.log`（含上下文 512 字节）。
+构建命令见文件头注释（本机暂无编译器，源码为参考实现）。
+
+**零编译器替代路径（推荐下一步）**：
+```powershell
+pip install mitmproxy                        # Python 3.12 已就绪
+mitmproxy --listen-port 8888                 # 启动后:
+# 1. 双击信任 %USERPROFILE%\.mitmproxy\mitmproxy-ca-cert.cer → 当前用户 Root 库
+# 2. 为 piebald 进程设置代理环境变量后启动 (或 Proxifier 按进程转发)
+```
+Schannel 自动读取 Windows 证书库 → 应用流量可被透明解密；
+若握手失败则证明存在证书固定（本身即为重要防御发现）。

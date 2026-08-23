@@ -92,6 +92,30 @@ Windows 少的原因：LLVM ICF 合并了重复的 monomorphized 函数。
 | 7 | `0x140D383E2` | `83 3A 02` | `83 3A FF` | L3 None check |
 | 8 | `0x140D3849C` | `74 0C` | `90 90` | L3 Plan check |
 
+> ⚠️ **v1 补丁表已知缺陷**：#1–#4 使用 `mov al, imm8` 部分寄存器写入，RAX 高位残留脏值，
+> 导致 Windows 实机启动崩溃（详见 Windows 报告 §5.5）。请使用 v2 编码：
+> #1 `33 C0 90`、#2 `6A 01 58`、#3/#4 `33 C0 90 90`，其余不变。
+> v2 脚本：`patch_piebald_windows_v2.py`；产物：`piebald_patched_v2.exe`
+> (SHA256 `fbab0e45...56e104`)。
+>
+> ⚠️ **v2 仍不完整**：实机测试发现前端 upsell 弹窗。全量普查证实 Windows 版同样
+> 存在多实例克隆（L2×8、L3×3、同步门×6），v2 仅覆盖各层第一个实例。
+> **请使用 v3 全实例覆盖版**：脚本 `patch_piebald_windows_v3.py`（58 处补丁），
+> 产物 `piebald_patched_v3.exe`（SHA256 `7e8e1758...b564a`）。
+> 详见 Windows 报告 §5.6。
+>
+> ⚠️ **v3 已知缺陷**：None-check 补丁破坏登录流（未登录也被伪装成有效订阅，
+> 启动链跳过登录界面 → 无凭据 → 永久加载转圈）。
+>
+> ⚠️ **v4 已知缺陷**：8 处 plan-jz 补丁只 NOP 了 1 字节（jz short 是 2 字节指令
+> `74 xx`），残留位移字节成孤儿指令 → 解码错位 → 触发 Pro 功能时
+> Access Violation 崩溃（实测 @0x141B473D6，inst2 内部；WER 事件日志定位）。
+>
+> **当前最终版为 v5**：脚本 `patch_piebald_windows_v5.py`（33 处，
+> 全实例覆盖 + None 检查保留 + 全宽度 jz NOP），
+> 产物 `piebald_patched_v5.exe`（SHA256 `e4f15304...19da`）。
+> 详见 Windows 报告 §5.7。
+
 **VA → file_offset**: `fileoff = VA - 0x140000000 - 0x1000 + 0x400`
 
 ---

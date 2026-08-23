@@ -1,0 +1,23 @@
+=== [bin] PLECS.bin  size=134,077,216 ===
+  QStyleFactoryInterface: NOT FOUND
+  'Fusion' @ 0x62216a0: 'p-distribute-verify.enable-loop-distribute.Loop Fusion.Use all available analyses.loop-fusion-peel-max-c'
+  'Fusion' @ 0x6a62647: 'intingPassE..............*N12_GLOBAL__N_111MacroFusionE..................*N12_GLOBAL__N_119PseudoProbeIn'
+  'Fusion' @ 0x6a9e659: '.u.`.u.................N4llvm2cl11opt_storageI30FusionDependenceAnalysisChoiceLb0ELb0EEE................'
+  'Fusion' @ 0x6a9e6bd: '...................N4llvm2cl15OptionValueCopyI30FusionDependenceAnalysisChoiceEE...N4llvm2cl15OptionValu'
+  'Fusion' @ 0x6a9e6fd: 'AnalysisChoiceEE...N4llvm2cl15OptionValueBaseI30FusionDependenceAnalysisChoiceLb0EEE....................'
+  'Fusion' @ 0x6a9e759: '.......................N4llvm2cl11OptionValueI30FusionDependenceAnalysisChoiceEE.......N4llvm2cl6parserI'
+  'Fusion' @ 0x6a9e793: 'ndenceAnalysisChoiceEE.......N4llvm2cl6parserI30FusionDependenceAnalysisChoiceEE.............N4llvm2cl3o'
+  'Fusion' @ 0x6a9e7d0: 'nceAnalysisChoiceEE.............N4llvm2cl3optI30FusionDependenceAnalysisChoiceLb0ENS0_6parserIS2_EEEE...'
+  'Fusion' @ 0x6a9e870: 'E...............................N4llvm2cl3optI30FusionDependenceAnalysisChoiceLb0ENS0_6parserIS2_EEE8Cal'
+
+=== [widgets] libQt6Widgets.so.6  size=8,404,856 ===
+  QStyleFactoryInterface @ 0x64c3c8: 'org.qt-project.Qt.QStyleFactoryInterface........filedialog-parent-direct'
+  QFusionStyle         x44  first@0x7251d
+  QWindowsStyle        x44  first@0x7253c
+  QWindowsVistaStyle   x1   first@0x64619e
+  QWindows11Style      x1   first@0x6461b1
+
+=== [core] libQt6Core.so.6  size=7,203,112 ===
+  banner: b'\x00\x00\x00\x00Qt 6.8.5 (x86_64-little_endian-lp64 shar'
+  QStyleFactoryInterface: NOT FOUND
+

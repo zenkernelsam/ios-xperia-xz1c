@@ -1,0 +1,16 @@
+qgifPlexim.dll
+qicnsPlexim.dll
+qicoPlexim.dll
+qjpegPlexim.dll
+qpdfPlexim.dll
+qsvgPlexim.dll
+qtgaPlexim.dll
+qtiffPlexim.dll
+qwbmpPlexim.dll
+qwebpPlexim.dll
+qminimalPlexim.dll
+qoffscreenPlexim.dll
+qwindowsPlexim.dll
+qsqlitePlexim.dll
+qcertonlybackendPlexim.dll
+qschannelbackendPlexim.dll

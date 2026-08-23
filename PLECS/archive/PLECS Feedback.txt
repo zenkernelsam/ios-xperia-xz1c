@@ -1,0 +1,38 @@
+PLECS Patch 后反馈
+macOS x86 PLECS 分析：
+
+4.9： 可以直接打开运行，甚至跳过License Manager界面，可以直接使用。就算打开License Manager，也会在还没有加载license的情况下说license is valid，可以直接使用。加载License后重启应用，也可以正常用（正道是这样）。不过现在macOS x86版本比arm64版本还更加bypass，第一次启动也不弹窗license manager，直接进入主页面使用。被bypass的effort更加强。
+5.0：与4.9一样，直接开箱使用，license manager都不加载了，直接进主页面使用。
+
+Linux x86 PLECS 分析（Ubuntu 22.04）:
+4.9：运行PLECS失败。
+命令行：
+cisco@cisco-Lenovo-XiaoXinPro-13ARE-2020:~/下载/PLECS 4.9$ ./PLECS
+qt.qpa.plugin: Could not find the Qt platform plugin "wayland" in ""
+qt.qpa.plugin: From 6.5.0, xcb-cursor0 or libxcb-cursor0 is needed to load the Qt xcb platform plugin.
+qt.qpa.plugin: Could not load the Qt platform plugin "xcb" in "" even though it was found.
+This application failed to start because no Qt platform plugin could be initialized. Reinstalling the application may fix this problem.
+
+Available platform plugins are: linuxfb, eglfs, minimalegl, vnc, minimal, offscreen, xcb.
+
+5.0：弹出应用Problem Report - PLECS quite expectedly.
+信息：
+Click "Send to Plexim" to submit the report to Plexim so that the problem may be fixed.
+
+The attached dump file describes the program state at the time of the problem. It does not contain any sensitive or personal data.
+
+Please provide your email address so that we may contact you in case further information is needed to analyze the issue.
+命令行：
+cisco@cisco-Lenovo-XiaoXinPro-13ARE-2020:~/下载/PLECS 5.0$ ./PLECS
+terminate called after throwing an instance of 'PlecsSIGSEGVError'
+  what():  SIGSEGV
+
+
+总体而言，需要分析两件事情：
+1. 为什么macOS x86版本可以更彻底直接绕过了要假装加载license文件的步骤，相比arm64可以直接进入主页面正常使用。
+2. Linux x86似乎patch的不够好，不能够运行，还需要改进（如有）。
+
+
+PLECS Linux:
+sudo apt update
+sudo apt install libxcb-cursor0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xkb1 libxkbcommon-x11-0

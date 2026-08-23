@@ -1,0 +1,9 @@
+4.9 WindowsVista wide ctx:
+L.......M.......T.......DualTextClickableLabel.stateChanged..aState.setState....................................................................................+.......................'......./.......ClickableLabel.clicked..ClickableLabel..13PlecsComboBox.WindowsVista....20AppearanceProxyStyle....................................dddddd..PPPPPP..........######........@2x..* { color: %1 } .%1 { color: %2 } .........16RichTextDelegate.QRemoteObjectPendingCall.....`.v...v...v.0.v...v...v...v.@.v...v.P.v...v...v...v...v...v...v.T.v...v...v...v...v...v.4.v...v...v.D.v.d.v...v...v...v.........................................................................................T.......................U.......................X.......................].......................
+
+5.0 bin AppearanceProxyStyle: x1 @ 0x64d8072
+   ctx: "......................'......./.......ClickableLabel.clicked..ClickableLabel..13PlecsComboBox.20AppearanceProxyStyle..........16RichTextDelegate..............................0.-...-.P.-...-...-...-.p.-...-...-...-.H.-.P.-...-...-...-...-...-.0.-.P.-...-..."
+5.0 bin ClickableLabel: x6 @ 0x64d7e52
+   ctx: '..............40ToggleCommentOutConnectionBeforeDeletion......26RemoveFsmDuringActionsStep....14ClickableLabel................22DualTextClickableLabel........DualTextClickableLabel............................................................................'
+5.0 bin PlecsComboBox: x1 @ 0x64d8062
+   ctx: "..............+.......................'......./.......ClickableLabel.clicked..ClickableLabel..13PlecsComboBox.20AppearanceProxyStyle..........16RichTextDelegate..............................0.-...-.P.-...-...-...-.p.-...-...-...-.H.-.P.-...-...-...-...-..."
