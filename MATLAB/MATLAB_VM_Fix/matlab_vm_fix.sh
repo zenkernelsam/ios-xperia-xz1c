@@ -16,7 +16,9 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-LOG_FILE="$SCRIPT_DIR/matlab_vm_fix.log"
+LOG_DIR="$SCRIPT_DIR/Log"
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/matlab_vm_fix.log"
 JIT_PATCHER="$SCRIPT_DIR/patch_cef_jit.py"
 GPU_PATCHER="$SCRIPT_DIR/patch_cef_gpu.py"
 PY=/usr/bin/python3
@@ -29,7 +31,7 @@ echo "=== MATLAB VM Fix 开始: $(date) ==="
 # ------------------------------------------------------------
 # 1. 设置登录会话环境变量
 #    注意：USE_SWIFTSHADER 绝不全局设置（会污染 PLECS 等 Chromium 应用），
-#    已改由 MATLAB 的 Info.plist LSEnvironment 注入。
+#    由 MATLAB 主程序启动器 wrapper 注入（Contents/MacOS/MATLAB → MATLAB_real）。
 #    JAVA_TOOL_OPTIONS 仅 JVM 读取，对 C/C++/Qt 应用无影响，可全局设置。
 # ------------------------------------------------------------
 launchctl setenv JAVA_TOOL_OPTIONS "-Dsun.java2d.metal=false -Dsun.java2d.opengl=false"

@@ -112,34 +112,95 @@ plecs49_apply_appearance_wrapper (0x11CFA30)   ← Appearance 设置入口
   0x71C8318 处的 vtable 区（off_71C8338 即 dark 分支替换的代理 vtable）；
 - 字节级 e8 直连穷举法在 4.9 上同样适用（本次用于确认 create 无导入）。
 
-## 实机验证结论（✅ 2026-08-22 Ubuntu 22.04 定论）
+## 外部 AI 报告交叉审核（2026-08-23 凌晨）
 
-**Windows key 在 Linux 上不可用——分支正式结题。**
+另一 AI 的「三锤证据」报告送达后逐条验证，结论：**三锤全对，因果链错了一半**。
 
-- 用户实测 `PLECS.bin.Windows.uipatched`：界面与原版无差异；
-- 诊断：Linux 版 `libQt6Widgets.so.6` 的静态样式插件 key 表**只含 `fusion`**
-  （hex dump 实锤：`StyleHint.StandardPixmap.fusion./styles.Fusion.qdial`，
-  无第二 key；`windowsvista`/`windows11` 全文零命中）；
-- 对照 Windows 版 DLL 同区域为 `fusion......Windows.Fusion` 双 key——
-  同源 Qt 代码的平台条件编译差异：QWindowsStylePlugin 仅在 Windows 构建
-  中编入静态插件表（类本体在 Linux .so 中存在但无注册胶水）；
-- 运行时链路：create("Windows") → 表中无匹配 → nullptr → setStyle(nullptr)
-  → Qt 回落默认 → 维持 Fusion。补丁字节本身落盘正确（十项复核），
-  是目标 key 在该平台不存在；
-- 附带发现：装齐 xcb 依赖后（libxcb-cursor0 等）PLECS 观感显著改善——
-  这是 XCB 平台插件完整初始化的效果（字体渲染/DPI/菜单阴影），与样式无关；
-- QT_DEBUG_PLUGINS=1 对静态插件无诊断输出（它只报动态插件加载），此路不通
-  的原因已记录。
+### 验证通过的部分（与我 v2 分析互相印证）
 
-### 最终跨平台皮肤矩阵
+1. ✅ `keys()` @0x258C30 无条件追加 "Windows"/"Fusion"——反编译属实；
+   且其引用的 "Windows" 字面量确为 tail-merge 切片：
+   `aQmdiareaClosea+0x15`（VA 0x647106）字节实读 `57 69 6E 64 6F 77 73 00`，
+   唯一引用者 = `QStyleFactory_keys_impl` @0x258CEE——与我的 v2 结论一致；
+2. ✅ `create()` 内置 `new QWindowsStyle` 直连分支存活——即我 v2 修复的依据；
+3. ✅ "Windows" 字面量 tail-merge 藏匿导致字节探针失明——方法论教训双向适用
+   （"Fusion" 藏在 "Loop Fusion"+5，"Windows" 藏在 "QMdiArea::closeAllSubWindows"+0x15）。
 
-| 平台 | 可用样式 key | 结论 |
+### 验证失败的部分（其因果链猜测错误）
+
+该 AI 猜测真因是「PLECS 传小写 windows 导致大小写敏感匹配失败」——**方向错了**：
+
+- `create()` 第一行就是 `toLower_helper(key)`（@0x258A14），然后与小写常量
+  `"windows"`/`"fusion"` 做 `equalStrings`——**大小写免疫**，传 "Windows" 或
+  "windows" 都会命中；
+- **实锤真因**（字节级证据）：PLECS.bin 工厂两处 `mov esi, 6`（@VA 0x1BB2BBE /
+  0x1BB2C0B，字节 `BE 06 00 00 00`）把 fromUtf8 长度硬编码为 6：
+  植入 `"Windows\0"` 后只读前 6 字节 = `"Window"` → toLower = `"window"`(6字符)
+  → 长度≠7 不进 windows 分支；len==6 进 fusion 分支但 `"window"!="fusion"`
+  → indexOf("window") 无匹配 → nullptr → 回落 Fusion。
+- 该 AI 自己也承认「PLECS 侧具体行为我没有实测细节，是唯一待核对点」——
+  这个缺口正是我们已有的 `mov esi,6` 字节证据填上的。
+
+### 教训沉淀
+
+- 两边 AI 各自持有半张拼图：外部 AI 有 keys()/create() 的 Widgets 侧视角，
+  我们有 PLECS.bin 工厂的 mov esi,6 应用侧视角；单独任何一边都会得出错误因果。
+  **跨二进制（应用+库）分析必须两边对拍**；
+- 字节探针、hex dump、运行时日志三种手段对 tail-merge/静态插件全部失明，
+  反编译才是这类问题的终审手段（本分支已三次验证此规律）。
+
+用户实测「没变化」的根因**不是** Linux 裁剪了 Windows key——是我 v1 补丁漏了一个点位。
+
+## 🔄 重大反转（2026-08-23 凌晨）：v1 补丁 bug 实锤，Windows key 其实可用！
+
+### 真正的机制（IDA 分析 libQt6Widgets.so.6 IDB 实锤）
+
+`QStyleFactory::create` 内部有**内置直连分支**（不走任何插件表）：
+
+```c
+toLower(key);
+if (key == "windows")  → new QWindowsStyle;   // ← Linux 上活得好好的！
+if (key == "fusion")   → new QFusionStyle;
+// 都不匹配才查 QFactoryLoader（静态表+动态插件）
+```
+
+而 PLECS.bin 工厂构造 key 的方式是 `QString::fromUtf8(buf, **6**, ptr)` ——
+**长度立即数 6 是为 "Fusion" 硬编码的**。v1 补丁只改了 lea 指针植入
+`"Windows\0"`，但 fromUtf8 仍只读前 6 字节 = `"Window"`：
+- `"window"`(6字符) ≠ `"windows"`(7字符) → 内置分支不命中；
+- QFactoryLoader 表里也没有 → 返回 nullptr → 回落 Fusion。
+完美解释 Ubuntu 实测「无变化」。
+
+（顺带澄清：`QT_DEBUG_PLUGINS=1` 无输出与此无关——它只报动态插件加载，
+静态内置分支根本不产生日志。之前「Linux 裁剪了 Windows key」的推断是错的，
+真正的证据是 create 的反编译而非 key 注册表 hex dump——注册表里没有
+"Windows" 只说明它不需要注册，因为它是硬编码直连分支。）
+
+### v2 修复：5 处 / 27 字节
+
+| # | 文件偏移 | 内容 |
 |---|---|---|
-| Windows | fusion, windowsvista✅部署, windows11, (Windows) | 四选三可用，补丁体系完整 |
-| Linux | 仅 fusion | 无可补，分支结题 |
-| macOS | 未测（推测 fusion + macos 原生） | 不影响主结论 |
+| 1 | `0x63DB481` | 植入 `"Windows\0"`（不变） |
+| 2 | `0x17B2BC6` | lea disp32 → 新串（不变） |
+| 3 | `0x17B2C13` | lea disp32 → 新串（不变） |
+| 4 | `0x17B2BBE` | **`mov esi, 6 → 7`**（proxy fromUtf8 长度）|
+| 5 | `0x17B2C0B` | **`mov esi, 6 → 7`**（direct fromUtf8 长度）|
 
-4.9 Linux 补丁不再产出（同 Widgets 单 key 表，打了同样回落）。
+新产物 SHA256：`4e5c4c4da4f21fd76d04fc00696823f98157bb8c8c30b24d30f09cfd093c0fb2`
+脚本已升级 `scripts/linux506_style_patch_auto.py` v2（自动处理长度立即数，
+key 长度恰为 6 时自动跳过长度位）。
+
+语义链验证：`fromUtf8(v3,7,"Windows")` → `create: toLower="windows"(7)` →
+`equalStrings(7,"windows") HIT` → `new QWindowsStyle` → Win98 复古风激活。
+
+### 待办更新
+
+- ⏳ 用 v2 产物重新部署 Ubuntu 实测（旧 v1 产物作废）；
+- Widgets IDB 已标注（create/keys 重命名 + 2 注释）并存盘。
+
+---
+
+## 历史记录：实机验证第一轮（已被上方反转修正）
 
 - ✅ **可行性终审通过**：Linux 版与 Windows 版是同一套跨平台样式代码，
   补丁方法论完全同构；`Windows`（Win98 复古风）为 Linux 推荐皮肤；

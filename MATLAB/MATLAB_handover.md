@@ -96,18 +96,22 @@
 ## 5. 关键文件清单（macOS）
 
 ```
-~/Desktop/Piebald/MATLAB_VM_Fix/
+~/Desktop/Patch/MATLAB/MATLAB_VM_Fix/
 ├── patch_cef_jit.py           # 补丁器1：JIT 崩溃（通用，幂等）
 ├── patch_cef_gpu.py           # 补丁器2：GPU 参数字符串替换（通用，幂等）
 ├── patch_cef_gpu_extra.py     # 补丁器2b：地址特定增强（R2024a 专用）
 ├── matlab_vm_fix.sh           # 一键修复（LaunchAgent 登录自动运行）
 ├── com.user.matlab-vm-fix.plist  # LaunchAgent 配置
-├── matlab_vm_fix.log
+├── Log/matlab_vm_fix.log      # 运行日志
 └── README.md                  # 完整文档（根因/修复/踩坑/审计）
 
 ~/Documents/MATLAB/startup.m   # figure 修复（Painters + docked）
 
 ~/Library/LaunchAgents/com.user.matlab-vm-fix.plist  # 已部署的 LaunchAgent
+
+/Applications/MATLAB_R2024a.app/Contents/MacOS/
+├── MATLAB                      # 启动器 wrapper（注入 USE_SWIFTSHADER=1）
+└── MATLAB_real                 # 原真正 MATLAB 二进制
 ```
 
 安装包：
