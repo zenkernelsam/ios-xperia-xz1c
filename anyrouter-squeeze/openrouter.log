@@ -1,0 +1,365 @@
+[21:20:12] 日志已双写至: D:\Desktop\Patch\anyrouter-squeeze\openrouter.log
+================================================================
+OpenRouter 自动重试代理（proxy）  v1.1.1
+================================================================
+本地监听 : http://127.0.0.1:18181/api/v1/responses
+上游转发 : https://openrouter.ai/api/v1/responses
+模型     : openai/gpt-5.6（proxy 模式下实际模型由 Codex 请求体决定）
+重试间隔 : 5.0s ± 2.0s（无限重试）
+流模式   : 先发响应头+静默重试（默认，Piebald/Codex 通吃）
+
+【Key 来源】优先透传 Codex 发来的 Authorization header（即你在 Codex 里设置的 key）；
+            若客户端没带 header，则用脚本配置的 key（--key / 环境变量 / openrouter_key.txt / auth.json）。
+
+要让 Codex 走这个代理，请把 ~/.codex/config.toml 中
+  [model_providers.custom] 的 base_url 改成：
+    base_url = "http://127.0.0.1:18181/api/v1"
+（可运行: python3 openrouter_squeeze.py --apply-config 自动修改，含备份）
+然后完全退出并重启 ChatGPT/Codex 应用。
+Ctrl+C 随时退出
+[21:22:47] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[21:23:02] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[21:23:34] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[21:23:49] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[21:24:09] [proxy] ⛔ 不可重试错误 400，以 error 事件结束
+[21:24:10] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[21:24:24] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[21:24:28] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[21:24:34] [proxy] 尝试 #2: HTTP 429 · Provider returned error → 等待后自动重试
+[21:24:50] [proxy] ⛔ 不可重试错误 400，以 error 事件结束
+[21:39:30] 日志已双写至: D:\Desktop\Patch\anyrouter-squeeze\openrouter.log
+================================================================
+OpenRouter 自动重试代理（proxy）  v1.1.1
+================================================================
+本地监听 : http://127.0.0.1:18181/api/v1/responses
+上游转发 : https://openrouter.ai/api/v1/responses
+模型     : openai/gpt-5.6（proxy 模式下实际模型由 Codex 请求体决定）
+重试间隔 : 5.0s ± 2.0s（无限重试）
+流模式   : 先发响应头+静默重试（默认，Piebald/Codex 通吃）
+
+【Key 来源】优先透传 Codex 发来的 Authorization header（即你在 Codex 里设置的 key）；
+            若客户端没带 header，则用脚本配置的 key（--key / 环境变量 / openrouter_key.txt / auth.json）。
+
+要让 Codex 走这个代理，请把 ~/.codex/config.toml 中
+  [model_providers.custom] 的 base_url 改成：
+    base_url = "http://127.0.0.1:18181/api/v1"
+（可运行: python3 openrouter_squeeze.py --apply-config 自动修改，含备份）
+然后完全退出并重启 ChatGPT/Codex 应用。
+Ctrl+C 随时退出
+错误：无法监听 127.0.0.1:18181（[WinError 10013] 以一种访问权限不允许的方式做了一个访问套接字的尝试。）。端口被占用？
+[21:39:42] 日志已双写至: D:\Desktop\Patch\anyrouter-squeeze\openrouter.log
+================================================================
+OpenRouter 自动重试代理（proxy）  v1.1.1
+================================================================
+本地监听 : http://127.0.0.1:18181/api/v1/responses
+上游转发 : https://openrouter.ai/api/v1/responses
+模型     : openai/gpt-5.6（proxy 模式下实际模型由 Codex 请求体决定）
+重试间隔 : 5.0s ± 2.0s（无限重试）
+流模式   : 先发响应头+静默重试（默认，Piebald/Codex 通吃）
+
+【Key 来源】优先透传 Codex 发来的 Authorization header（即你在 Codex 里设置的 key）；
+            若客户端没带 header，则用脚本配置的 key（--key / 环境变量 / openrouter_key.txt / auth.json）。
+
+要让 Codex 走这个代理，请把 ~/.codex/config.toml 中
+  [model_providers.custom] 的 base_url 改成：
+    base_url = "http://127.0.0.1:18181/api/v1"
+（可运行: python3 openrouter_squeeze.py --apply-config 自动修改，含备份）
+然后完全退出并重启 ChatGPT/Codex 应用。
+Ctrl+C 随时退出
+错误：无法监听 127.0.0.1:18181（[WinError 10013] 以一种访问权限不允许的方式做了一个访问套接字的尝试。）。端口被占用？
+[23:26:43] 日志已双写至: D:\Desktop\Patch\anyrouter-squeeze\openrouter.log
+[23:26:43] [proxy] ⚠️ 无法绑定 127.0.0.1:18181（[WinError 10013] 以一种访问权限不允许的方式做了一个访问套接字的尝试。），尝试下一个端口...
+================================================================
+⚠️ 原端口 18181 不可用（可能被 Windows Hyper-V/WinNAT 动态保留段吞掉），
+⚠️ 已自动改用端口 18500。
+⚠️ 请把 Piebald/Codex 里 provider 的 base_url 改为：
+⚠️     http://127.0.0.1:18500/api/v1
+⚠️ （或者以管理员运行: net stop winnat && net start winnat 释放保留段后重启代理）
+================================================================
+================================================================
+OpenRouter 自动重试代理（proxy）  v1.2.0
+================================================================
+本地监听 : http://127.0.0.1:18500/api/v1/responses
+上游转发 : https://openrouter.ai/api/v1/responses
+模型     : openai/gpt-5.6（proxy 模式下实际模型由 Codex 请求体决定）
+重试间隔 : 5.0s ± 2.0s（无限重试）
+流模式   : 先发响应头+静默重试（默认，Piebald/Codex 通吃）
+
+【Key 来源】优先透传 Codex 发来的 Authorization header（即你在 Codex 里设置的 key）；
+            若客户端没带 header，则用脚本配置的 key（--key / 环境变量 / openrouter_key.txt / auth.json）。
+
+要让 Codex 走这个代理，请把 ~/.codex/config.toml 中
+  [model_providers.custom] 的 base_url 改成：
+    base_url = "http://127.0.0.1:18500/api/v1"
+（可运行: python3 openrouter_squeeze.py --apply-config 自动修改，含备份）
+然后完全退出并重启 ChatGPT/Codex 应用。
+Ctrl+C 随时退出
+[23:27:54] [proxy] ⛔ 不可重试错误 400，以 error 事件结束
+[23:27:54] [proxy] ⛔ 不可重试错误 400，以 error 事件结束
+
+[23:30:52] 代理已停止
+[23:31:02] 日志已双写至: D:\Desktop\Patch\anyrouter-squeeze\openrouter.log
+[23:31:02] [proxy] ⚠️ 无法绑定 127.0.0.1:18185（[WinError 10013] 以一种访问权限不允许的方式做了一个访问套接字的尝试。），尝试下一个端口...
+================================================================
+⚠️ 原端口 18185 不可用（可能被 Windows Hyper-V/WinNAT 动态保留段吞掉），
+⚠️ 已自动改用端口 18500。
+⚠️ 请把 Piebald/Codex 里 provider 的 base_url 改为：
+⚠️     http://127.0.0.1:18500/api/v1
+⚠️ （或者以管理员运行: net stop winnat && net start winnat 释放保留段后重启代理）
+================================================================
+================================================================
+OpenRouter 自动重试代理（proxy）  v1.2.0
+================================================================
+本地监听 : http://127.0.0.1:18500/api/v1/responses
+上游转发 : https://openrouter.ai/api/v1/responses
+模型     : openai/gpt-5.6（proxy 模式下实际模型由 Codex 请求体决定）
+重试间隔 : 5.0s ± 2.0s（无限重试）
+流模式   : 先发响应头+静默重试（默认，Piebald/Codex 通吃）
+
+【Key 来源】优先透传 Codex 发来的 Authorization header（即你在 Codex 里设置的 key）；
+            若客户端没带 header，则用脚本配置的 key（--key / 环境变量 / openrouter_key.txt / auth.json）。
+
+要让 Codex 走这个代理，请把 ~/.codex/config.toml 中
+  [model_providers.custom] 的 base_url 改成：
+    base_url = "http://127.0.0.1:18500/api/v1"
+（可运行: python3 openrouter_squeeze.py --apply-config 自动修改，含备份）
+然后完全退出并重启 ChatGPT/Codex 应用。
+Ctrl+C 随时退出
+[23:34:36] [proxy] 处理请求异常: IncompleteRead(840 bytes read)
+[23:34:37] [proxy] 尝试 #1: 网络错误 · <urlopen error EOF occurred in violation of protocol (_ssl.c:2427)> → 等待后自动重试
+[23:35:06] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[23:38:16] 日志已双写至: D:\Desktop\Patch\anyrouter-squeeze\openrouter.log
+================================================================
+OpenRouter 自动重试代理（proxy）  v1.2.0
+================================================================
+本地监听 : http://127.0.0.1:18185/api/v1/responses
+上游转发 : https://openrouter.ai/api/v1/responses
+模型     : openai/gpt-5.6（proxy 模式下实际模型由 Codex 请求体决定）
+重试间隔 : 5.0s ± 2.0s（无限重试）
+流模式   : 先发响应头+静默重试（默认，Piebald/Codex 通吃）
+
+【Key 来源】优先透传 Codex 发来的 Authorization header（即你在 Codex 里设置的 key）；
+            若客户端没带 header，则用脚本配置的 key（--key / 环境变量 / openrouter_key.txt / auth.json）。
+
+要让 Codex 走这个代理，请把 ~/.codex/config.toml 中
+  [model_providers.custom] 的 base_url 改成：
+    base_url = "http://127.0.0.1:18185/api/v1"
+（可运行: python3 openrouter_squeeze.py --apply-config 自动修改，含备份）
+然后完全退出并重启 ChatGPT/Codex 应用。
+Ctrl+C 随时退出
+
+[23:40:55] 代理已停止
+[23:40:57] 日志已双写至: D:\Desktop\Patch\anyrouter-squeeze\openrouter.log
+================================================================
+OpenRouter 自动重试代理（proxy）  v1.2.0
+================================================================
+本地监听 : http://127.0.0.1:18185/api/v1/responses
+上游转发 : https://openrouter.ai/api/v1/responses
+模型     : openai/gpt-5.6（proxy 模式下实际模型由 Codex 请求体决定）
+重试间隔 : 5.0s ± 2.0s（无限重试）
+流模式   : 先发响应头+静默重试（默认，Piebald/Codex 通吃）
+
+【Key 来源】优先透传 Codex 发来的 Authorization header（即你在 Codex 里设置的 key）；
+            若客户端没带 header，则用脚本配置的 key（--key / 环境变量 / openrouter_key.txt / auth.json）。
+
+要让 Codex 走这个代理，请把 ~/.codex/config.toml 中
+  [model_providers.custom] 的 base_url 改成：
+    base_url = "http://127.0.0.1:18185/api/v1"
+（可运行: python3 openrouter_squeeze.py --apply-config 自动修改，含备份）
+然后完全退出并重启 ChatGPT/Codex 应用。
+Ctrl+C 随时退出
+[19:49:07] 日志已双写至: D:\Desktop\Patch\anyrouter-squeeze\openrouter.log
+[19:49:07] [proxy] ⚠️ 无法绑定 127.0.0.1:18185（[WinError 10048] 通常每个套接字地址(协议/网络地址/端口)只允许使用一次。），尝试下一个端口...
+================================================================
+⚠️ 原端口 18185 不可用（可能被 Windows Hyper-V/WinNAT 动态保留段吞掉），
+⚠️ 已自动改用端口 18500。
+⚠️ 请把 Piebald/Codex 里 provider 的 base_url 改为：
+⚠️     http://127.0.0.1:18500/api/v1
+⚠️ （或者以管理员运行: net stop winnat && net start winnat 释放保留段后重启代理）
+================================================================
+================================================================
+OpenRouter 自动重试代理（proxy）  v1.2.0
+================================================================
+本地监听 : http://127.0.0.1:18500/api/v1/responses
+上游转发 : https://openrouter.ai/api/v1/responses
+模型     : openai/gpt-5.6（proxy 模式下实际模型由 Codex 请求体决定）
+重试间隔 : 5.0s ± 2.0s（无限重试）
+流模式   : 先发响应头+静默重试（默认，Piebald/Codex 通吃）
+
+【Key 来源】优先透传 Codex 发来的 Authorization header（即你在 Codex 里设置的 key）；
+            若客户端没带 header，则用脚本配置的 key（--key / 环境变量 / openrouter_key.txt / auth.json）。
+
+要让 Codex 走这个代理，请把 ~/.codex/config.toml 中
+  [model_providers.custom] 的 base_url 改成：
+    base_url = "http://127.0.0.1:18500/api/v1"
+（可运行: python3 openrouter_squeeze.py --apply-config 自动修改，含备份）
+然后完全退出并重启 ChatGPT/Codex 应用。
+Ctrl+C 随时退出
+[19:57:34] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[19:57:48] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:00:26] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:00:40] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:02:57] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:03:11] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:04:29] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:04:45] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:06:24] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:06:40] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:09:39] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:09:55] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:11:04] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:11:20] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:12:09] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:12:23] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:25:11] [proxy] 处理请求异常: IncompleteRead(836 bytes read)
+[20:25:12] [proxy] 尝试 #1: 网络错误 · <urlopen error [WinError 10054] 远程主机强迫关闭了一个现有的连接。> → 等待后自动重试
+[20:25:30] [proxy] 尝试 #2: HTTP 429 · Provider returned error → 等待后自动重试
+[20:25:32] [proxy] 客户端已断开，停止重试（避免僵尸线程）
+[20:25:33] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:25:48] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:26:48] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:27:03] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:27:48] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:27:53] [proxy] 尝试 #2: HTTP 429 · Provider returned error → 等待后自动重试
+[20:28:08] [proxy] ✅ 重试成功（第 3 次），开始透传流式响应
+[20:31:03] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:31:07] [proxy] 尝试 #2: HTTP 429 · Provider returned error → 等待后自动重试
+[20:31:22] [proxy] ✅ 重试成功（第 3 次），开始透传流式响应
+[20:32:21] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:32:27] [proxy] 尝试 #2: HTTP 429 · Provider returned error → 等待后自动重试
+[20:32:41] [proxy] ✅ 重试成功（第 3 次），开始透传流式响应
+[20:33:05] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:33:19] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:34:15] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:34:21] [proxy] 尝试 #2: HTTP 429 · Provider returned error → 等待后自动重试
+[20:34:37] [proxy] ✅ 重试成功（第 3 次），开始透传流式响应
+[20:53:13] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:53:27] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:53:40] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:53:47] [proxy] 尝试 #2: HTTP 429 · Provider returned error → 等待后自动重试
+[20:53:54] [proxy] 尝试 #3: HTTP 429 · Provider returned error → 等待后自动重试
+[20:54:01] [proxy] 尝试 #4: HTTP 429 · Provider returned error → 等待后自动重试
+[20:54:16] [proxy] ✅ 重试成功（第 5 次），开始透传流式响应
+[20:54:51] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:55:08] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:56:44] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:56:52] [proxy] 尝试 #2: 网络错误 · Remote end closed connection without response → 等待后自动重试
+[20:56:52] [proxy] 客户端已断开，停止重试（避免僵尸线程）
+[20:56:53] [proxy] 尝试 #1: 网络错误 · <urlopen error EOF occurred in violation of protocol (_ssl.c:2427)> → 等待后自动重试
+[20:57:12] [proxy] 尝试 #2: HTTP 429 · Provider returned error → 等待后自动重试
+[20:57:12] [proxy] 客户端已断开，停止重试（避免僵尸线程）
+[20:57:13] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:57:27] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[20:58:07] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[20:58:13] [proxy] 尝试 #2: HTTP 429 · Provider returned error → 等待后自动重试
+[20:58:18] [proxy] 尝试 #3: HTTP 429 · Provider returned error → 等待后自动重试
+[20:58:23] [proxy] 尝试 #4: HTTP 429 · Provider returned error → 等待后自动重试
+[20:58:30] [proxy] 尝试 #5: HTTP 429 · Provider returned error → 等待后自动重试
+[20:58:36] [proxy] 尝试 #6: HTTP 429 · Provider returned error → 等待后自动重试
+[20:58:43] [proxy] 尝试 #7: HTTP 429 · Provider returned error → 等待后自动重试
+[20:58:59] [proxy] ✅ 重试成功（第 8 次），开始透传流式响应
+[21:00:09] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[21:00:26] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[21:03:54] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[21:04:00] [proxy] 尝试 #2: HTTP 429 · Provider returned error → 等待后自动重试
+[21:04:07] [proxy] 尝试 #3: HTTP 429 · Provider returned error → 等待后自动重试
+[21:04:14] [proxy] 尝试 #4: HTTP 429 · Provider returned error → 等待后自动重试
+[21:04:22] [proxy] 尝试 #5: HTTP 429 · Provider returned error → 等待后自动重试
+[21:04:39] [proxy] ✅ 重试成功（第 6 次），开始透传流式响应
+[21:13:24] 日志已双写至: D:\Desktop\Patch\anyrouter-squeeze\openrouter.log
+================================================================
+OpenRouter 自动重试代理（proxy）  v1.2.0
+================================================================
+本地监听 : http://127.0.0.1:18185/api/v1/responses
+上游转发 : https://openrouter.ai/api/v1/responses
+模型     : openai/gpt-5.6（proxy 模式下实际模型由 Codex 请求体决定）
+重试间隔 : 5.0s ± 2.0s（无限重试）
+流模式   : 先发响应头+静默重试（默认，Piebald/Codex 通吃）
+
+【Key 来源】优先透传 Codex 发来的 Authorization header（即你在 Codex 里设置的 key）；
+            若客户端没带 header，则用脚本配置的 key（--key / 环境变量 / openrouter_key.txt / auth.json）。
+
+要让 Codex 走这个代理，请把 ~/.codex/config.toml 中
+  [model_providers.custom] 的 base_url 改成：
+    base_url = "http://127.0.0.1:18185/api/v1"
+（可运行: python3 openrouter_squeeze.py --apply-config 自动修改，含备份）
+然后完全退出并重启 ChatGPT/Codex 应用。
+Ctrl+C 随时退出
+[21:40:05] 日志已双写至: D:\Desktop\Patch\anyrouter-squeeze\openrouter.log
+================================================================
+OpenRouter 自动重试代理（proxy）  v1.2.0
+================================================================
+本地监听 : http://127.0.0.1:18185/api/v1/responses
+上游转发 : https://openrouter.ai/api/v1/responses
+模型     : openai/gpt-5.6（proxy 模式下实际模型由 Codex 请求体决定）
+重试间隔 : 5.0s ± 2.0s（无限重试）
+流模式   : 先发响应头+静默重试（默认，Piebald/Codex 通吃）
+
+【Key 来源】优先透传 Codex 发来的 Authorization header（即你在 Codex 里设置的 key）；
+            若客户端没带 header，则用脚本配置的 key（--key / 环境变量 / openrouter_key.txt / auth.json）。
+
+要让 Codex 走这个代理，请把 ~/.codex/config.toml 中
+  [model_providers.custom] 的 base_url 改成：
+    base_url = "http://127.0.0.1:18185/api/v1"
+（可运行: python3 openrouter_squeeze.py --apply-config 自动修改，含备份）
+然后完全退出并重启 ChatGPT/Codex 应用。
+Ctrl+C 随时退出
+[21:42:40] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[21:42:54] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[21:45:59] [proxy] 尝试 #1: HTTP 429 · Provider returned error → 等待后自动重试
+[21:46:13] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[22:12:45] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:12:55] [proxy] 尝试 #2: HTTP 400 · Provider returned error → 等待后自动重试
+[22:13:06] [proxy] 尝试 #3: HTTP 400 · Provider returned error → 等待后自动重试
+[22:13:17] [proxy] 尝试 #4: HTTP 400 · Provider returned error → 等待后自动重试
+[22:13:30] [proxy] 尝试 #5: HTTP 400 · Provider returned error → 等待后自动重试
+[22:13:39] [proxy] 尝试 #6: HTTP 400 · Provider returned error → 等待后自动重试
+[22:13:49] [proxy] 尝试 #7: HTTP 400 · Provider returned error → 等待后自动重试
+[22:14:01] [proxy] 尝试 #8: HTTP 400 · Provider returned error → 等待后自动重试
+[22:14:11] [proxy] 尝试 #9: HTTP 400 · Provider returned error → 等待后自动重试
+[22:14:25] [proxy] 尝试 #10: HTTP 400 · Provider returned error → 等待后自动重试
+[22:14:36] [proxy] 尝试 #11: HTTP 400 · Provider returned error → 等待后自动重试
+[22:14:48] [proxy] 尝试 #12: HTTP 400 · Provider returned error → 等待后自动重试
+[22:15:01] [proxy] 尝试 #13: HTTP 400 · Provider returned error → 等待后自动重试
+[22:15:11] [proxy] 尝试 #14: HTTP 400 · Provider returned error → 等待后自动重试
+[22:15:23] [proxy] 尝试 #15: HTTP 400 · Provider returned error → 等待后自动重试
+[22:15:34] [proxy] 尝试 #16: HTTP 400 · Provider returned error → 等待后自动重试
+[22:15:50] [proxy] ✅ 重试成功（第 17 次），开始透传流式响应
+[22:16:27] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:16:41] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[22:16:54] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:17:11] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[22:17:34] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:17:49] [proxy] 尝试 #2: HTTP 400 · Provider returned error → 等待后自动重试
+[22:18:03] [proxy] ✅ 重试成功（第 3 次），开始透传流式响应
+[22:18:15] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:18:27] [proxy] 尝试 #2: HTTP 400 · Provider returned error → 等待后自动重试
+[22:18:44] [proxy] ✅ 重试成功（第 3 次），开始透传流式响应
+[22:18:52] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:19:06] [proxy] 尝试 #2: HTTP 400 · Provider returned error → 等待后自动重试
+[22:19:17] [proxy] 尝试 #3: HTTP 400 · Provider returned error → 等待后自动重试
+[22:19:30] [proxy] 尝试 #4: HTTP 400 · Provider returned error → 等待后自动重试
+[22:19:47] [proxy] ✅ 重试成功（第 5 次），开始透传流式响应
+[22:19:57] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:20:08] [proxy] 尝试 #2: HTTP 400 · Provider returned error → 等待后自动重试
+[22:20:19] [proxy] 尝试 #3: HTTP 400 · Provider returned error → 等待后自动重试
+[22:20:32] [proxy] ✅ 重试成功（第 4 次），开始透传流式响应
+[22:20:43] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:21:00] [proxy] ✅ 重试成功（第 2 次），开始透传流式响应
+[22:21:29] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:21:42] [proxy] 尝试 #2: HTTP 400 · Provider returned error → 等待后自动重试
+[22:21:56] [proxy] ✅ 重试成功（第 3 次），开始透传流式响应
+[22:22:34] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:22:45] [proxy] 尝试 #2: HTTP 400 · Provider returned error → 等待后自动重试
+[22:22:59] [proxy] ✅ 重试成功（第 3 次），开始透传流式响应
+[22:24:16] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:24:26] [proxy] 尝试 #2: HTTP 400 · Provider returned error → 等待后自动重试
+[22:24:42] [proxy] ✅ 重试成功（第 3 次），开始透传流式响应
+[22:24:59] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:25:13] [proxy] 尝试 #2: HTTP 400 · Provider returned error → 等待后自动重试
+[22:25:26] [proxy] 尝试 #3: HTTP 400 · Provider returned error → 等待后自动重试
+[22:25:40] [proxy] ✅ 重试成功（第 4 次），开始透传流式响应
+[22:26:03] [proxy] 尝试 #1: HTTP 400 · Provider returned error → 等待后自动重试
+[22:26:15] [proxy] 尝试 #2: HTTP 400 · Provider returned error → 等待后自动重试
+[22:26:25] [proxy] 尝试 #3: HTTP 400 · Provider returned error → 等待后自动重试
+[22:26:42] [proxy] ✅ 重试成功（第 4 次），开始透传流式响应

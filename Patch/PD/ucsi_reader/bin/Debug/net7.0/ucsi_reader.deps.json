@@ -1,0 +1,39 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v7.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v7.0": {
+      "ucsi_reader/1.0.0": {
+        "dependencies": {
+          "LibreHardwareMonitorLib": "0.9.3.0"
+        },
+        "runtime": {
+          "ucsi_reader.dll": {}
+        }
+      },
+      "LibreHardwareMonitorLib/0.9.3.0": {
+        "runtime": {
+          "LibreHardwareMonitorLib.dll": {
+            "assemblyVersion": "0.9.3.0",
+            "fileVersion": "0.9.3.0"
+          }
+        }
+      }
+    }
+  },
+  "libraries": {
+    "ucsi_reader/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "LibreHardwareMonitorLib/0.9.3.0": {
+      "type": "reference",
+      "serviceable": false,
+      "sha512": ""
+    }
+  }
+}

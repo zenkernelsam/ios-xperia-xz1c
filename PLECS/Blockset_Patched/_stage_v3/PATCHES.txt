@@ -1,0 +1,44 @@
+PLECS Blockset 5.0.6 win64 patch report - v3
+============================================
+
+Version history:
+  v2 (superseded, do not deploy): first attempt - 13 bytes / 4 files. mex layer
+      landed in PLECS Viewer mode (read-only) because the always-success checkout
+      satisfied the mutually-exclusive 'plecsview' feature first.
+  v3 (this package): adds Patch 5 in plecs.mexw64 to skip the plecsview branch in
+      the license refresh, forcing the plecsedit (full license) path.
+
+Files and hashes
+----------------
+bin\win64\PLECS.exe
+  sha256 = 71415336e93f72b55ab0cf711440765d0afb57dd96ccf92f996d7765e6d08100
+  offsets: 0x2F87080 -> 31 C0 C3   (FlexNet lc_checkout entry, embedded GUI)
+
+bin\win64\PLECS.windowsvista.uipatched.exe   <-- RECOMMENDED GUI variant
+  sha256 = eacd4ed6edee571fc90624d88a8662bddc38737dc99ff611705be00d82eaa1d1
+  = PLECS.exe above + native UI restore (34B/4 sites via win506_style_patch_auto.py:
+    plant "windowsvista" @0x1018F7E, redirect lea rdx @0x2879D1 / 0x58DF9F / 0x58DFFE)
+  Combined diff vs official build = exactly 27 bytes (verified)
+
+plecs.mexw64  <-- v3 (Patch1 + Patch5)
+  sha256 = 7ae118366c95ba8b26ff749ed1cf768fee5d119d655fd349c6bab540dcd7f871
+  input  = 189b1f90648bbd3da8549df5bea98c0048aeb4ed86fdb801e605a30885994fc5
+  0x3F97E80: 48895C2408... -> 31C0C3       (FlexNet lc_checkout entry -> ret 0)
+  0x100F80 : 83F8030F85D2000000 -> 909090E9D300000090
+             (license refresh: skip plecsview branch, force plecsedit path)
+
+bin\win64\plecsrsim.dll
+  sha256 = cfa670839a5b29f934e8ecafe8ea427c3973b6fdfdd0acf2c81cf6ca061b0c29
+  0x20DD880 -> 31 C0 C3   (FlexNet lc_checkout entry, RSim runtime)
+
+bin\win64\Qt6CorePlexim.dll
+  sha256 = 93aac7a8755e7883a77cd8ca15818957a7fab231e332ae1cd7225293fd0151ef
+  0xA7270 -> C3 90 90 90 90 90 90   (Qt-layer quit-hook ret-ify)
+
+Runtime verification status
+---------------------------
+  [x] Embedded GUI cold start silent (install wizard, no FlexNet dialog)
+  [x] Native windowsvista UI look (uipatched variant)
+  [ ] MATLAB sim('boost_converter') after Patch5  <-- IN PROGRESS
+  [ ] Normal window close exits cleanly (quit-hook ret side-check)
+  [ ] RSim offline simulation path

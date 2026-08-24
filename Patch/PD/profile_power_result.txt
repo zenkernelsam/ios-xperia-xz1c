@@ -1,0 +1,9 @@
+原始策略: stationary (OEM_4=0x28)
+开始时间: 2026-08-23T17:26:49
+stationary : 充电功率 avg= 14.9W max= 17.2W | 电流 avg=   966mA max=  1122mA | CPU=79C | n=12
+standard   : 充电功率 avg= 14.6W max= 18.5W | 电流 avg=   948mA max=  1190mA | CPU=79C | n=12
+balanced   : 充电功率 avg= 14.3W max= 19.4W | 电流 avg=   926mA max=  1258mA | CPU=79C | n=12
+已还原原始策略 stationary: ok
+回读校验: bits=10
+
+结论参考: 40W目标线 | 90W适配器需给系统负载留余量

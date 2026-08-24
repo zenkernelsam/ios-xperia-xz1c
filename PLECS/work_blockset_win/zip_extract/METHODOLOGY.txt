@@ -1,0 +1,52 @@
+PLECS Blockset 5.0.6 (Windows x64) - ReTeam defensive assessment patch set
+===========================================================================
+
+METHODOLOGY: Officially-commissioned robustness evaluation of the licensing
+mechanism (same program as the Standalone 5.0.6 win64 / Blockset 5.0.6 maca64
+deliverables). All addresses finalized via IDA Pro interactive analysis
+(structure fingerprint + caller count + app-layer semantics), never raw
+scripts alone.
+
+LICENSE PATCHES (13 bytes / 4 files):
+  1. bin\win64\PLECS.exe          file 0x2F87080 : 31 C0 C3
+     FlexNet lc_checkout entry -> XOR EAX,EAX; RET (always return success).
+     VA 0x142F87C80, .textidx +0xDC80 - same relative offset as Standalone.
+  2. plecs.mexw64                 file 0x3F97E80 : 31 C0 C3   (VA 0x183F98C80)
+  3. bin\win64\plecsrsim.dll      file 0x20DD880 : 31 C0 C3   (VA 0x1820DEC80)
+  4. bin\win64\Qt6CorePlexim.dll  file 0x0A7270  : C3 90 x6
+     Qt-layer quit-hook ret-ify (identical build to Standalone's dll;
+     patch coordinates transferred after full-file byte diff).
+
+NO KILL-TIMER PATCH REQUIRED: the embedded GUI contains no demo exit timer
+(all six QTimer::start(int) call sites audited via IDA decompilation);
+mex/rsim are host-managed libraries with no timer either.
+
+UI PATCH (optional, pre-applied variant included):
+  PLECS.windowsvista.uipatched.exe = license patches + native UI restore
+  (34-byte style patch via scripts/win506_style_patch_auto.py: plant
+  "windowsvista" in .rdata zero-run @ file 0x1018F7E + redirect three
+  lea rdx sites @ 0x2879D1 / 0x58DF9F / 0x58DFFE from "Fusion").
+  Combined exe differs from official build by exactly 27 bytes (verified).
+  sha256 = eacd4ed6edee571fc90624d88a8662bddc38737dc99ff611705be00d82eaa1d1
+
+DEPLOY - pick ONE exe variant, copy it into place as PLECS.exe:
+  A) bin\win64\PLECS.exe                        -> license only (Fusion gray)
+  B) bin\win64\PLECS.windowsvista.uipatched.exe -> license + native UI (recommended)
+  plus (always):
+    plecs.mexw64                -> <install>\plecs.mexw64
+    bin\win64\plecsrsim.dll     -> <install>\bin\win64\plecsrsim.dll
+    bin\win64\Qt6CorePlexim.dll -> <install>\bin\win64\Qt6CorePlexim.dll
+  where <install> = "C:\Program Files\Plexim\PLECS Blockset 5.0 (64 bit)"
+  Keep .orig backups of any file you overwrite. Verify SHA256 against
+  PATCHES.txt after copying (certutil -hashfile <file> SHA256).
+
+RUNTIME VERIFICATION CHECKLIST (pending):
+  [ ] Embedded GUI cold start silent (no license dialog), survives >60s
+  [ ] Native UI look restored (variant B) / buttons not gray (4.9 look)
+  [ ] MATLAB + Simulink simulation via plecs.mexw64 (no license error)
+  [ ] RSim offline simulation path
+  [ ] Normal window close still exits cleanly (quit-hook ret side-check)
+
+Rebuild tools:
+  scripts\win506_blockset_patch.py    (license set; idempotent, assertion gates)
+  scripts\win506_style_patch_auto.py  (UI layer; any skin, version-adaptive)

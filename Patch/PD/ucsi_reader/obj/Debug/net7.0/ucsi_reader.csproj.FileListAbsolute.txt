@@ -1,0 +1,17 @@
+D:\Desktop\Patch\Patch\PD\ucsi_reader\bin\Debug\net7.0\ucsi_reader.exe
+D:\Desktop\Patch\Patch\PD\ucsi_reader\bin\Debug\net7.0\ucsi_reader.deps.json
+D:\Desktop\Patch\Patch\PD\ucsi_reader\bin\Debug\net7.0\ucsi_reader.runtimeconfig.json
+D:\Desktop\Patch\Patch\PD\ucsi_reader\bin\Debug\net7.0\ucsi_reader.dll
+D:\Desktop\Patch\Patch\PD\ucsi_reader\bin\Debug\net7.0\ucsi_reader.pdb
+D:\Desktop\Patch\Patch\PD\ucsi_reader\bin\Debug\net7.0\LibreHardwareMonitorLib.dll
+D:\Desktop\Patch\Patch\PD\ucsi_reader\obj\Debug\net7.0\ucsi_reader.csproj.AssemblyReference.cache
+D:\Desktop\Patch\Patch\PD\ucsi_reader\obj\Debug\net7.0\ucsi_reader.GeneratedMSBuildEditorConfig.editorconfig
+D:\Desktop\Patch\Patch\PD\ucsi_reader\obj\Debug\net7.0\ucsi_reader.AssemblyInfoInputs.cache
+D:\Desktop\Patch\Patch\PD\ucsi_reader\obj\Debug\net7.0\ucsi_reader.AssemblyInfo.cs
+D:\Desktop\Patch\Patch\PD\ucsi_reader\obj\Debug\net7.0\ucsi_reader.csproj.CoreCompileInputs.cache
+D:\Desktop\Patch\Patch\PD\ucsi_reader\obj\Debug\net7.0\ucsi_reader.csproj.CopyComplete
+D:\Desktop\Patch\Patch\PD\ucsi_reader\obj\Debug\net7.0\ucsi_reader.dll
+D:\Desktop\Patch\Patch\PD\ucsi_reader\obj\Debug\net7.0\refint\ucsi_reader.dll
+D:\Desktop\Patch\Patch\PD\ucsi_reader\obj\Debug\net7.0\ucsi_reader.pdb
+D:\Desktop\Patch\Patch\PD\ucsi_reader\obj\Debug\net7.0\ucsi_reader.genruntimeconfig.cache
+D:\Desktop\Patch\Patch\PD\ucsi_reader\obj\Debug\net7.0\ref\ucsi_reader.dll

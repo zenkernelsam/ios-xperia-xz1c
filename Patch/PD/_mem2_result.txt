@@ -1,0 +1,3 @@
+﻿[*] WinRing0 physical mem read (IOCTL 0x841)
+    driver version: 1.2.0.5
+[FAIL] IOCTL read failed: 87

@@ -1,0 +1,5 @@
+﻿[A: u64addr+u32size(hdr12)] count=4096 -> fail(87)
+[B: u32lo+u32hi+u32size(12)] count=4096 -> fail(87)
+[C: u32addr+u32size(8)] count=4096 -> fail(87)
+[D: u64addr+u32size+pad(16)] count=4096 -> fail(87)
+[E: u32addr+u32size+pad(8)] count=4096 -> fail(87)

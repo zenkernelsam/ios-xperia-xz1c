@@ -1,0 +1,290 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>usb: typec: ucsi: revert broken buffer management | Patchew</title>
+
+<!-- HTML5 shim and Respond.js for IE8 support of HTML5 elements and media queries -->
+<!-- WARNING: Respond.js doesn't work if you view the page via file:// -->
+<!--[if lt IE 9]>
+      <script src="https://oss.maxcdn.com/html5shiv/3.7.2/html5shiv.min.js"></script>
+      <script src="https://oss.maxcdn.com/respond/1.4.2/respond.min.js"></script>
+    <![endif]-->
+
+<link rel="shortcut icon" type="image/png" href="/static/favicon.ico"/>
+
+<!-- Latest compiled and minified CSS -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.1.3/dist/css/bootstrap.min.css" integrity="sha384-MCw98/SFnGE8fJT3GXwEOngsV7Zt27NXFoaoApmYm81iuXoPkFOJwJ8ERdknLPMO" crossorigin="anonymous">
+
+<script src="https://code.jquery.com/jquery-2.2.4.min.js"
+integrity="sha256-BbhdlvQf/xTY9gja0Dq3HiwQF8LaCRTXxZKRutelT44="
+crossorigin="anonymous"></script>
+
+<!-- Latest compiled and minified JavaScript -->
+<script src="https://cdn.jsdelivr.net/npm/popper.js@1.14.3/dist/umd/popper.min.js" integrity="sha384-ZMP7rVo3mIykV+2+9J3UJ46jBk0WLaUAdn689aCwoqbBJiSnjAK/l8WvCWPIPm49" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@4.1.3/dist/js/bootstrap.min.js" integrity="sha384-ChfqqxuZUCnJSK3+MXmPNIyE6ZbWh2IMqE241rYiqJxyMiZ6OW/JmZQ5stwEULTy" crossorigin="anonymous"></script>
+
+<link rel="stylesheet" href="/static/highlight/default.css">
+<link rel="stylesheet" href="/static/css/base.css?v=4">
+
+<script src="/static/js/patchew.js"></script>
+
+
+<link rel="stylesheet" href="/static/css/series-detail.css?v=4">
+<script src="/static/highlight/highlight.pack.js"></script>
+<link rel="stylesheet" href="/static/css/colorbox.css">
+<script src="/static/js/jquery.colorbox-min.js"></script>
+
+
+</head>
+<body>
+<div class="wrapper">
+<nav class="navbar navbar-light navbar-expand-lg ml-3 mr-3">
+    <!-- Brand and toggle get grouped for better mobile display -->
+    <div class="navbar-brand">
+      <button type="button" class="navbar-toggler collapsed" data-toggle="collapse" data-target="#navbar-collapse-1" aria-controls="#navbar-collapse-1" aria-expanded="false" aria-label="Toggle navigation">
+        <span class="navbar-toggler-icon"></span>
+      </button>
+      <a class="navbar-brand" href="/"><span class="smiley">:p</span>atchew</a>
+    </div>
+
+    <!-- Collect the nav links, forms, and other content for toggling -->
+    <div class="collapse navbar-collapse" id="navbar-collapse-1">
+        <ul class="nav navbar-nav ml-auto">
+            <form class="form-inline navbar-left search-form" role="search" method="GET" action="/search">
+                <div class="form-group">
+                    <input type="text" enterkeyhint="search" class="form-control" id="q" name="q" placeholder="Search" value="id:20251222152204.2846-1-johan@kernel.org">
+                </div>
+                <button type="button" class="form-glyph-action" aria-label="Copy to clipboard"
+				onclick="copy_to_clipboard(document.getElementById('q')); return 0"><span
+				class="fa fa-clipboard"></span></button>
+                <a href="/search-help" class="form-glyph-action" aria-label="Help"><span
+				class="fa fa-question"></span></a>
+            </form>
+            <div class="btn-group user-button">
+                
+                <a href="/login/?next=/linux/20251222152204.2846-1-johan@kernel.org/20251222152204.2846-2-johan@kernel.org/" class="btn btn-primary">Login</a>
+                
+            </div>
+        </ul>
+    </div><!-- /.navbar-collapse -->
+</nav>
+<div class="col-xl-12 container-fluid">
+
+    
+        <ol class="breadcrumb navigate">
+        
+            <li class="breadcrumb-item "><a href="/">Patchew</a></li>
+        
+            <li class="breadcrumb-item "><a href="/linux/">linux</a></li>
+        
+            <li class="breadcrumb-item "><a href="/linux/20251222152204.2846-1-johan@kernel.org/">[PATCH 0/4] usb: typec: ucsi: revert broken buffer management</a></li>
+        
+            <li class="breadcrumb-item active"><a href="">View patch</a></li>
+        
+        </ol>
+    
+
+    
+
+<div class="series-detail" id="top"></div>
+
+<div class="row">
+<div class="col-xl-12">
+<h2>[PATCH 1/4] Revert &quot;usb: typec: ucsi: Add support for SET_PDOS command&quot;</h2>
+<div class="series-header-info">
+            <span class="message-author" title="Johan Hovold &lt;johan@kernel.org&gt;">
+                Johan Hovold
+            </span> posted <span class="patch-count">
+                4
+                patches
+            </span> <span class="message-age" title="Dec. 22, 2025, 3:22 p.m.">
+                8 months ago</span>
+  
+  <ul id="series-links">
+    
+    <li>
+      <span class="fa fa-download"></span>
+        <a href="/linux/20251222152204.2846-2-johan@kernel.org/mbox">Download mbox</a></li>
+    
+  </ul>
+  
+</div>
+
+
+
+<div class="status">
+
+
+
+
+
+</div>
+</div><!-- col -->
+</div><!-- row -->
+
+<div id="pre-fixed"></div>
+<div class="row">
+<div class="col-xl-2 mb-3">
+    <div id="fixed" class="list-group">
+        <a href="#" class="list-group-item list-group-item-action" id="btn-expand-all">Expand all</a>
+        <a href="#" class="list-group-item list-group-item-action" id="btn-fold-all">Fold all</a>
+    </div>
+</div>
+
+<div class="col-xl-10">
+    <div id="thread">
+    
+        <div id="20251222152204.2846-2-johan@kernel.org" class="card message reply-lvl-0">
+            <div class="card-header card-toggler" onclick="return patchew_toggler_onclick(this)">
+                    <div class="card-title text-larger mb-0">
+                      [PATCH 1/4] Revert &quot;usb: typec: ucsi: Add support for SET_PDOS command&quot; <a class="hover-icon" href="#20251222152204.2846-2-johan@kernel.org"><span class="fa fa-sm fa-link"></span></a>
+                    </div>
+
+                    <div class="message-info">
+                        Posted by
+                        <span class="message-author" title="Johan Hovold &lt;johan@kernel.org&gt;">
+                            Johan Hovold</span>
+                        <span class="message-age" title="Dec. 22, 2025, 3:22 p.m.">
+                            8 months ago
+                        </span>
+                    </div>
+            </div>
+            <div class="card-body card-collapse collapse show" aria-expanded="true">
+                
+                <pre class="body-full"><code class="diff">This reverts commit 1b474ee01fbb73b1365adbf9b3067f7375e471ee.
+
+The new buffer management code that this feature relies on is broken so
+revert for now.
+
+The interface for writing data and support for UCSI_SET_PDOS looks like
+it could use some more thought as well.
+
+Signed-off-by: Johan Hovold &lt;johan@kernel.org&gt;
+---
+ drivers/usb/typec/ucsi/debugfs.c | 1 -
+ drivers/usb/typec/ucsi/ucsi.h    | 1 -
+ 2 files changed, 2 deletions(-)
+
+diff --git a/drivers/usb/typec/ucsi/debugfs.c b/drivers/usb/typec/ucsi/debugfs.c
+index 174f4d53b777..90d11b79d2c0 100644
+--- a/drivers/usb/typec/ucsi/debugfs.c
++++ b/drivers/usb/typec/ucsi/debugfs.c
+@@ -37,7 +37,6 @@ static int ucsi_cmd(void *data, u64 val)
+ 	case UCSI_SET_USB:
+ 	case UCSI_SET_POWER_LEVEL:
+ 	case UCSI_READ_POWER_LEVEL:
+-	case UCSI_SET_PDOS:
+ 		ucsi-&gt;message_in_size = 0;
+ 		ret = ucsi_send_command(ucsi, val);
+ 		break;
+diff --git a/drivers/usb/typec/ucsi/ucsi.h b/drivers/usb/typec/ucsi/ucsi.h
+index f946b728c373..d01b796a8d23 100644
+--- a/drivers/usb/typec/ucsi/ucsi.h
++++ b/drivers/usb/typec/ucsi/ucsi.h
+@@ -137,7 +137,6 @@ void ucsi_connector_change(struct ucsi *ucsi, u8 num);
+ #define UCSI_GET_PD_MESSAGE			0x15
+ #define UCSI_GET_CAM_CS			0x18
+ #define UCSI_SET_SINK_PATH			0x1c
+-#define UCSI_SET_PDOS				0x1d
+ #define UCSI_READ_POWER_LEVEL			0x1e
+ #define UCSI_SET_USB				0x21
+ #define UCSI_GET_LPM_PPM_INFO			0x22
+-- 
+2.51.2</code></pre>
+                
+            </div>
+        </div>
+    
+    </div>
+
+    
+    
+    <ul class="card no-bullet" id="patches">
+    
+    <li class="active">
+      <span class="fa-lg fa fa-ellipsis-v"></span>
+      [PATCH 1/4] Revert &quot;usb: typec: ucsi: Add support for SET_PDOS command&quot;
+      </li>
+    
+    <li ><a href="../20251222152204.2846-3-johan@kernel.org/">
+      <span class="fa-lg fa fa-ellipsis-v"></span>
+      [PATCH 2/4] Revert &quot;usb: typec: ucsi: Enable debugfs for message_out data structure&quot;
+      </a></li>
+    
+    <li ><a href="../20251222152204.2846-4-johan@kernel.org/">
+      <span class="fa-lg fa fa-ellipsis-v"></span>
+      [PATCH 3/4] Revert &quot;usb: typec: ucsi: Add support for message out data structure&quot;
+      </a></li>
+    
+    <li ><a href="../20251222152204.2846-5-johan@kernel.org/">
+      <span class="fa-lg fa fa-ellipsis-v"></span>
+      [PATCH 4/4] Revert &quot;usb: typec: ucsi: Update UCSI structure to have message in and message out fields&quot;
+      </a></li>
+    
+    </ul>
+    
+</div><!-- col -->
+</div><!-- row -->
+
+<script type="text/javascript">
+
+function main() {
+    $(".timestamp").each(function (i, o) {
+        $(o).attr("title", new Date(1000 * $(o).attr("title")));
+    });
+    $("#btn-expand-all").click(function (e) {
+        $(".card-collapse").collapse("show");
+	e.preventDefault();
+    });
+    $("#btn-fold-all").click(function (e) {
+        $(".card-collapse").collapse("hide");
+	e.preventDefault();
+    });
+    $(document).ready(function() {
+        $('pre code').each(function(i, block) {
+            hljs.highlightBlock(block);
+        });
+        $(".cbox-log").colorbox({width:"90%", height: "80%", iframe: true,
+                                 href: function() {
+                                     link = $(this).data('link');
+                                     return link ? link : $(this).attr('href');
+                                 }, onComplete: function() {
+                                     setTimeout(function() {
+                                         $('.cboxIframe')[0].contentWindow.focus();
+                                      }, 400);
+                                 }});
+    });
+    add_fixed_scroll_events();
+}
+
+$(main);
+
+</script>
+
+
+
+</div>
+
+<div class="push"></div>
+</div>
+
+<div class="footer">
+    <script>
+  (function(i,s,o,g,r,a,m){i['GoogleAnalyticsObject']=r;i[r]=i[r]||function(){
+  (i[r].q=i[r].q||[]).push(arguments)},i[r].l=1*new Date();a=s.createElement(o),
+  m=s.getElementsByTagName(o)[0];a.async=1;a.src=g;m.parentNode.insertBefore(a,m)
+  })(window,document,'script','https://www.google-analytics.com/analytics.js','ga');
+
+  ga('create', 'UA-60254440-1', 'auto');
+  ga('send', 'pageview');
+
+</script>
+    <p><a href="https://github.com/patchew-project/patchew">Patchew 2.1-devel-ea86937
+</a></p>
+    <p>© 2016 - 2026 Red Hat, Inc. </p>
+</div>
+</body>
+

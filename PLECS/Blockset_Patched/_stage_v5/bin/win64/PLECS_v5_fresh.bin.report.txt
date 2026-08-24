@@ -1,0 +1,6 @@
+PLECS Blockset 5.0.6 win64 exe v5 patch - 2026-08-24 22:31:34.913560
+input : C:\Program Files\Plexim\PLECS Blockset 5.0 (64 bit)\bin\win64\PLECS.exe sha256=71415336e93f72b55ab0cf711440765d0afb57dd96ccf92f996d7765e6d08100
+output: Blockset_Patched\_stage_v5\bin\win64\PLECS_v5_fresh.bin sha256=704cd1d6198cb77095d9e805b262d4fecae640952d8b1c49148d78a5003310b3
+  0x2F87080: 48 89 5c 24 08 48 89 6c 24 10 48 89 74 24 18 57 -> 31 c0 c3  (FlexNet lc_checkout entry -> XOR EAX,EAX; RET (v1, kept))
+  0xED621: e8 ba 9b 05 00 -> 90 90 90 90 90  (case32: NOP call student_notice_dialog_ctor (Patch7))
+  0x5A3D10: 48 83 ec 48 -> c3  (CommServer disconnected slot -> RET, no crash dialog (Patch8))

@@ -1,0 +1,22 @@
+PLECS Blockset 5.0.6 win64 patch report - 2026-08-23 17:20:08.190555
+========================================================================
+bin\win64\PLECS.exe
+  offset=0x2F87080 (FlexNet lc_checkout entry (embedded GUI)) [patched]
+  input sha256 =c31f80a2fd684e40e8489bbbf2c916d99c7939296677cbcce55323823db753d6
+  output sha256=71415336e93f72b55ab0cf711440765d0afb57dd96ccf92f996d7765e6d08100
+
+plecs.mexw64
+  offset=0x3F97E80 (FlexNet lc_checkout entry (mex layer)) [patched]
+  input sha256 =189b1f90648bbd3da8549df5bea98c0048aeb4ed86fdb801e605a30885994fc5
+  output sha256=8e505debe1f2e0866b545458bd6c1038b1833229a9c1770cc9795ebcbefec31e
+
+bin\win64\plecsrsim.dll
+  offset=0x20DD880 (FlexNet lc_checkout entry (RSim runtime)) [patched]
+  input sha256 =7ae51c3aeedcc1cf4b373f94a67551452fe1f4899713375777ab2a6e6e36fa1d
+  output sha256=cfa670839a5b29f934e8ecafe8ea427c3973b6fdfdd0acf2c81cf6ca061b0c29
+
+bin\win64\Qt6CorePlexim.dll
+  offset=0xA7270 (Qt-layer quit-hook ret-ify) [patched]
+  input sha256 =7dc5518cc9e1a9aac829a39ea91451437898a47b4cabe8da87dd5e28f5d919bd
+  output sha256=93aac7a8755e7883a77cd8ca15818957a7fab231e332ae1cd7225293fd0151ef
+

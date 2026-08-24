@@ -1,0 +1,519 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>[v8] platform/x86: uniwill-laptop: More support for TUXEDO devices | Patchew</title>
+
+<!-- HTML5 shim and Respond.js for IE8 support of HTML5 elements and media queries -->
+<!-- WARNING: Respond.js doesn't work if you view the page via file:// -->
+<!--[if lt IE 9]>
+      <script src="https://oss.maxcdn.com/html5shiv/3.7.2/html5shiv.min.js"></script>
+      <script src="https://oss.maxcdn.com/respond/1.4.2/respond.min.js"></script>
+    <![endif]-->
+
+<link rel="shortcut icon" type="image/png" href="/static/favicon.ico"/>
+
+<!-- Latest compiled and minified CSS -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.1.3/dist/css/bootstrap.min.css" integrity="sha384-MCw98/SFnGE8fJT3GXwEOngsV7Zt27NXFoaoApmYm81iuXoPkFOJwJ8ERdknLPMO" crossorigin="anonymous">
+
+<script src="https://code.jquery.com/jquery-2.2.4.min.js"
+integrity="sha256-BbhdlvQf/xTY9gja0Dq3HiwQF8LaCRTXxZKRutelT44="
+crossorigin="anonymous"></script>
+
+<!-- Latest compiled and minified JavaScript -->
+<script src="https://cdn.jsdelivr.net/npm/popper.js@1.14.3/dist/umd/popper.min.js" integrity="sha384-ZMP7rVo3mIykV+2+9J3UJ46jBk0WLaUAdn689aCwoqbBJiSnjAK/l8WvCWPIPm49" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@4.1.3/dist/js/bootstrap.min.js" integrity="sha384-ChfqqxuZUCnJSK3+MXmPNIyE6ZbWh2IMqE241rYiqJxyMiZ6OW/JmZQ5stwEULTy" crossorigin="anonymous"></script>
+
+<link rel="stylesheet" href="/static/highlight/default.css">
+<link rel="stylesheet" href="/static/css/base.css?v=4">
+
+<script src="/static/js/patchew.js"></script>
+
+
+<link rel="stylesheet" href="/static/css/series-detail.css?v=4">
+<script src="/static/highlight/highlight.pack.js"></script>
+<link rel="stylesheet" href="/static/css/colorbox.css">
+<script src="/static/js/jquery.colorbox-min.js"></script>
+
+
+</head>
+<body>
+<div class="wrapper">
+<nav class="navbar navbar-light navbar-expand-lg ml-3 mr-3">
+    <!-- Brand and toggle get grouped for better mobile display -->
+    <div class="navbar-brand">
+      <button type="button" class="navbar-toggler collapsed" data-toggle="collapse" data-target="#navbar-collapse-1" aria-controls="#navbar-collapse-1" aria-expanded="false" aria-label="Toggle navigation">
+        <span class="navbar-toggler-icon"></span>
+      </button>
+      <a class="navbar-brand" href="/"><span class="smiley">:p</span>atchew</a>
+    </div>
+
+    <!-- Collect the nav links, forms, and other content for toggling -->
+    <div class="collapse navbar-collapse" id="navbar-collapse-1">
+        <ul class="nav navbar-nav ml-auto">
+            <form class="form-inline navbar-left search-form" role="search" method="GET" action="/search">
+                <div class="form-group">
+                    <input type="text" enterkeyhint="search" class="form-control" id="q" name="q" placeholder="Search" value="id:20260324203413.454361-1-wse@tuxedocomputers.com">
+                </div>
+                <button type="button" class="form-glyph-action" aria-label="Copy to clipboard"
+				onclick="copy_to_clipboard(document.getElementById('q')); return 0"><span
+				class="fa fa-clipboard"></span></button>
+                <a href="/search-help" class="form-glyph-action" aria-label="Help"><span
+				class="fa fa-question"></span></a>
+            </form>
+            <div class="btn-group user-button">
+                
+                <a href="/login/?next=/linux/20260324203413.454361-1-wse@tuxedocomputers.com/20260324203413.454361-3-wse@tuxedocomputers.com/" class="btn btn-primary">Login</a>
+                
+            </div>
+        </ul>
+    </div><!-- /.navbar-collapse -->
+</nav>
+<div class="col-xl-12 container-fluid">
+
+    
+        <ol class="breadcrumb navigate">
+        
+            <li class="breadcrumb-item "><a href="/">Patchew</a></li>
+        
+            <li class="breadcrumb-item "><a href="/linux/">linux</a></li>
+        
+            <li class="breadcrumb-item "><a href="/linux/20260324203413.454361-1-wse@tuxedocomputers.com/">[PATCH v8 0/5] platform/x86: uniwill-laptop: More support for TUXEDO devices</a></li>
+        
+            <li class="breadcrumb-item active"><a href="">View patch</a></li>
+        
+        </ol>
+    
+
+    
+
+<div class="series-detail" id="top"></div>
+
+<div class="row">
+<div class="col-xl-12">
+<h2>[PATCH v8 2/5] platform/x86: uniwill-laptop: Implement USB-C power priority setting</h2>
+<div class="series-header-info">
+            <span class="message-author" title="Werner Sembach &lt;wse@tuxedocomputers.com&gt;">
+                Werner Sembach
+            </span> posted <span class="patch-count">
+                5
+                patches
+            </span> <span class="message-age" title="March 24, 2026, 8:32 p.m.">
+                5 months ago</span>
+  
+  <ul id="series-links">
+    
+    <li>
+      <span class="fa fa-exchange"></span>
+        Diff against <a href="/linux/20260312192456.75913-1-wse@tuxedocomputers.com/diff/20260324203413.454361-1-wse@tuxedocomputers.com/">v5</a> <a href="/linux/20260312192705.76576-1-wse@tuxedocomputers.com/diff/20260324203413.454361-1-wse@tuxedocomputers.com/">v6</a> <a href="/linux/20260324180437.69594-1-wse@tuxedocomputers.com/diff/20260324203413.454361-1-wse@tuxedocomputers.com/">v7</a></li>
+    
+    <li>
+      <span class="fa fa-download"></span>
+        <a href="/linux/20260324203413.454361-3-wse@tuxedocomputers.com/mbox">Download mbox</a></li>
+    
+  </ul>
+  
+</div>
+
+
+
+<div class="status">
+
+
+
+
+
+</div>
+</div><!-- col -->
+</div><!-- row -->
+
+<div id="pre-fixed"></div>
+<div class="row">
+<div class="col-xl-2 mb-3">
+    <div id="fixed" class="list-group">
+        <a href="#" class="list-group-item list-group-item-action" id="btn-expand-all">Expand all</a>
+        <a href="#" class="list-group-item list-group-item-action" id="btn-fold-all">Fold all</a>
+    </div>
+</div>
+
+<div class="col-xl-10">
+    <div id="thread">
+    
+        <div id="20260324203413.454361-3-wse@tuxedocomputers.com" class="card message reply-lvl-0">
+            <div class="card-header card-toggler" onclick="return patchew_toggler_onclick(this)">
+                    <div class="card-title text-larger mb-0">
+                      [PATCH v8 2/5] platform/x86: uniwill-laptop: Implement USB-C power priority setting <a class="hover-icon" href="#20260324203413.454361-3-wse@tuxedocomputers.com"><span class="fa fa-sm fa-link"></span></a>
+                    </div>
+
+                    <div class="message-info">
+                        Posted by
+                        <span class="message-author" title="Werner Sembach &lt;wse@tuxedocomputers.com&gt;">
+                            Werner Sembach</span>
+                        <span class="message-age" title="March 24, 2026, 8:32 p.m.">
+                            5 months ago
+                        </span>
+                    </div>
+            </div>
+            <div class="card-body card-collapse collapse show" aria-expanded="true">
+                
+                <pre class="body-full"><code class="diff">On some devices Uniwill offers the option to set the USB-C port to
+prioritise charging or performance. This patch exposes this setting to the
+userspace via sysfs for all TUXEDO devices supporting it.
+
+Reviewed-by: Armin Wolf &lt;W_Armin@gmx.de&gt;
+Signed-off-by: Werner Sembach &lt;wse@tuxedocomputers.com&gt;
+---
+ drivers/platform/x86/uniwill/uniwill-acpi.c | 145 +++++++++++++++++++-
+ 1 file changed, 138 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/platform/x86/uniwill/uniwill-acpi.c b/drivers/platform/x86/uniwill/uniwill-acpi.c
+index 048b265bff374..48bdf43b4cb53 100644
+--- a/drivers/platform/x86/uniwill/uniwill-acpi.c
++++ b/drivers/platform/x86/uniwill/uniwill-acpi.c
+@@ -266,8 +266,8 @@
+ #define BATTERY_CHARGE_FULL_OVER_24H	BIT(3)
+ #define BATTERY_ERM_STATUS_REACHED	BIT(4)
+ 
+-#define EC_ADDR_CHARGE_PRIO		0x07CC
+-#define CHARGING_PERFORMANCE		BIT(7)
++#define EC_ADDR_USB_C_POWER_PRIORITY	0x07CC
++#define USB_C_POWER_PRIORITY		BIT(7)
+ 
+ /* Same bits as EC_ADDR_LIGHTBAR_AC_CTRL except LIGHTBAR_S3_OFF */
+ #define EC_ADDR_LIGHTBAR_BAT_CTRL	0x07E2
+@@ -324,6 +324,12 @@
+ #define UNIWILL_FEATURE_PRIMARY_FAN		BIT(7)
+ #define UNIWILL_FEATURE_SECONDARY_FAN		BIT(8)
+ #define UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL	BIT(9)
++#define UNIWILL_FEATURE_USB_C_POWER_PRIORITY	BIT(10)
++
++enum usb_c_power_priority_options {
++	USB_C_POWER_PRIORITY_CHARGING = 0,
++	USB_C_POWER_PRIORITY_PERFORMANCE,
++};
+ 
+ struct uniwill_data {
+ 	struct device *dev;
+@@ -343,6 +349,8 @@ struct uniwill_data {
+ 	struct mutex input_lock;	/* Protects input sequence during notify */
+ 	struct input_dev *input_device;
+ 	struct notifier_block nb;
++	struct mutex usb_c_power_priority_lock; /* Protects dependent bit write and state safe */
++	enum usb_c_power_priority_options last_usb_c_power_priority_option;
+ };
+ 
+ struct uniwill_battery_entry {
+@@ -527,6 +535,7 @@ static bool uniwill_writeable_reg(struct device *dev, unsigned int reg)
+ 	case EC_ADDR_CTGP_DB_CTGP_OFFSET:
+ 	case EC_ADDR_CTGP_DB_TPP_OFFSET:
+ 	case EC_ADDR_CTGP_DB_DB_OFFSET:
++	case EC_ADDR_USB_C_POWER_PRIORITY:
+ 		return true;
+ 	default:
+ 		return false;
+@@ -565,6 +574,7 @@ static bool uniwill_readable_reg(struct device *dev, unsigned int reg)
+ 	case EC_ADDR_CTGP_DB_CTGP_OFFSET:
+ 	case EC_ADDR_CTGP_DB_TPP_OFFSET:
+ 	case EC_ADDR_CTGP_DB_DB_OFFSET:
++	case EC_ADDR_USB_C_POWER_PRIORITY:
+ 		return true;
+ 	default:
+ 		return false;
+@@ -587,6 +597,7 @@ static bool uniwill_volatile_reg(struct device *dev, unsigned int reg)
+ 	case EC_ADDR_TRIGGER:
+ 	case EC_ADDR_SWITCH_STATUS:
+ 	case EC_ADDR_CHARGE_CTRL:
++	case EC_ADDR_USB_C_POWER_PRIORITY:
+ 		return true;
+ 	default:
+ 		return false;
+@@ -883,6 +894,104 @@ static int uniwill_nvidia_ctgp_init(struct uniwill_data *data)
+ 	return 0;
+ }
+ 
++static const char * const usb_c_power_priority_text[] = {
++	[USB_C_POWER_PRIORITY_CHARGING]		= &quot;charging&quot;,
++	[USB_C_POWER_PRIORITY_PERFORMANCE]	= &quot;performance&quot;,
++};
++
++static const u8 usb_c_power_priority_value[] = {
++	[USB_C_POWER_PRIORITY_CHARGING]		= 0,
++	[USB_C_POWER_PRIORITY_PERFORMANCE]	= USB_C_POWER_PRIORITY,
++};
++
++static ssize_t usb_c_power_priority_store(struct device *dev,
++					  struct device_attribute *attr,
++					  const char *buf, size_t count)
++{
++	struct uniwill_data *data = dev_get_drvdata(dev);
++	enum usb_c_power_priority_options option;
++	unsigned int value;
++	int ret;
++
++	option = sysfs_match_string(usb_c_power_priority_text, buf);
++	if (option &lt; 0)
++		return option;
++
++	value = usb_c_power_priority_value[option];
++
++	guard(mutex)(&amp;data-&gt;usb_c_power_priority_lock);
++
++	ret = regmap_update_bits(data-&gt;regmap, EC_ADDR_USB_C_POWER_PRIORITY,
++				 USB_C_POWER_PRIORITY, value);
++	if (ret &lt; 0)
++		return ret;
++
++	data-&gt;last_usb_c_power_priority_option = option;
++
++	return count;
++}
++
++static ssize_t usb_c_power_priority_show(struct device *dev,
++					 struct device_attribute *attr,
++					 char *buf)
++{
++	struct uniwill_data *data = dev_get_drvdata(dev);
++	unsigned int value;
++	int ret;
++
++	ret = regmap_read(data-&gt;regmap, EC_ADDR_USB_C_POWER_PRIORITY, &amp;value);
++	if (ret &lt; 0)
++		return ret;
++
++	value &amp;= USB_C_POWER_PRIORITY;
++
++	if (usb_c_power_priority_value[USB_C_POWER_PRIORITY_PERFORMANCE] == value)
++		return sysfs_emit(buf, &quot;%s\n&quot;,
++				  usb_c_power_priority_text[USB_C_POWER_PRIORITY_PERFORMANCE]);
++
++	return sysfs_emit(buf, &quot;%s\n&quot;, usb_c_power_priority_text[USB_C_POWER_PRIORITY_CHARGING]);
++}
++
++static DEVICE_ATTR_RW(usb_c_power_priority);
++
++static int usb_c_power_priority_restore(struct uniwill_data *data)
++{
++	unsigned int value;
++
++	value = usb_c_power_priority_value[data-&gt;last_usb_c_power_priority_option];
++
++	guard(mutex)(&amp;data-&gt;usb_c_power_priority_lock);
++
++	return regmap_update_bits(data-&gt;regmap, EC_ADDR_USB_C_POWER_PRIORITY,
++				  USB_C_POWER_PRIORITY, value);
++}
++
++static int usb_c_power_priority_init(struct uniwill_data *data)
++{
++	unsigned int value;
++	int ret;
++
++	if (!uniwill_device_supports(data, UNIWILL_FEATURE_USB_C_POWER_PRIORITY))
++		return 0;
++
++	ret = devm_mutex_init(data-&gt;dev, &amp;data-&gt;usb_c_power_priority_lock);
++	if (ret &lt; 0)
++		return ret;
++
++	ret = regmap_read(data-&gt;regmap, EC_ADDR_USB_C_POWER_PRIORITY, &amp;value);
++	if (ret &lt; 0)
++		return ret;
++
++	value &amp;= USB_C_POWER_PRIORITY;
++
++	data-&gt;last_usb_c_power_priority_option =
++		usb_c_power_priority_value[USB_C_POWER_PRIORITY_PERFORMANCE] == value ?
++			USB_C_POWER_PRIORITY_PERFORMANCE :
++			USB_C_POWER_PRIORITY_CHARGING;
++
++	return 0;
++}
++
+ static struct attribute *uniwill_attrs[] = {
+ 	/* Keyboard-related */
+ 	&amp;dev_attr_fn_lock.attr,
+@@ -893,6 +1002,7 @@ static struct attribute *uniwill_attrs[] = {
+ 	&amp;dev_attr_breathing_in_suspend.attr,
+ 	/* Power-management-related */
+ 	&amp;dev_attr_ctgp_offset.attr,
++	&amp;dev_attr_usb_c_power_priority.attr,
+ 	NULL
+ };
+ 
+@@ -927,6 +1037,11 @@ static umode_t uniwill_attr_is_visible(struct kobject *kobj, struct attribute *a
+ 			return attr-&gt;mode;
+ 	}
+ 
++	if (attr == &amp;dev_attr_usb_c_power_priority.attr) {
++		if (uniwill_device_supports(data, UNIWILL_FEATURE_USB_C_POWER_PRIORITY))
++			return attr-&gt;mode;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1417,11 +1532,10 @@ static int uniwill_notifier_call(struct notifier_block *nb, unsigned long action
+ 
+ 		return NOTIFY_OK;
+ 	case UNIWILL_OSD_DC_ADAPTER_CHANGED:
+-		/* noop for the time being, will change once charging priority
+-		 * gets implemented.
+-		 */
++		if (!uniwill_device_supports(data, UNIWILL_FEATURE_USB_C_POWER_PRIORITY))
++			return NOTIFY_DONE;
+ 
+-		return NOTIFY_OK;
++		return notifier_from_errno(usb_c_power_priority_restore(data));
+ 	case UNIWILL_OSD_FN_LOCK:
+ 		if (!uniwill_device_supports(data, UNIWILL_FEATURE_FN_LOCK))
+ 			return NOTIFY_DONE;
+@@ -1515,6 +1629,7 @@ static int uniwill_probe(struct platform_device *pdev)
+ 		return PTR_ERR(regmap);
+ 
+ 	data-&gt;regmap = regmap;
++
+ 	ret = devm_mutex_init(&amp;pdev-&gt;dev, &amp;data-&gt;super_key_lock);
+ 	if (ret &lt; 0)
+ 		return ret;
+@@ -1552,6 +1667,10 @@ static int uniwill_probe(struct platform_device *pdev)
+ 	if (ret &lt; 0)
+ 		return ret;
+ 
++	ret = usb_c_power_priority_init(data);
++	if (ret &lt; 0)
++		return ret;
++
+ 	return uniwill_input_init(data);
+ }
+ 
+@@ -1681,6 +1800,14 @@ static int uniwill_resume_nvidia_ctgp(struct uniwill_data *data)
+ 			       CTGP_DB_DB_ENABLE | CTGP_DB_CTGP_ENABLE);
+ }
+ 
++static int uniwill_resume_usb_c_power_priority(struct uniwill_data *data)
++{
++	if (!uniwill_device_supports(data, UNIWILL_FEATURE_USB_C_POWER_PRIORITY))
++		return 0;
++
++	return usb_c_power_priority_restore(data);
++}
++
+ static int uniwill_resume(struct device *dev)
+ {
+ 	struct uniwill_data *data = dev_get_drvdata(dev);
+@@ -1704,7 +1831,11 @@ static int uniwill_resume(struct device *dev)
+ 	if (ret &lt; 0)
+ 		return ret;
+ 
+-	return uniwill_resume_nvidia_ctgp(data);
++	ret = uniwill_resume_nvidia_ctgp(data);
++	if (ret &lt; 0)
++		return ret;
++
++	return uniwill_resume_usb_c_power_priority(data);
+ }
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(uniwill_pm_ops, uniwill_suspend, uniwill_resume);
+-- 
+2.43.0</code></pre>
+                
+            </div>
+        </div>
+    
+    </div>
+
+    
+    
+    <ul class="card no-bullet" id="patches">
+    
+    <li ><a href="../20260324203413.454361-2-wse@tuxedocomputers.com/">
+      <span class="fa-lg fa fa-ellipsis-v"></span>
+      [PATCH v8 1/5] platform/x86: uniwill-laptop: Rework hwmon feature defines
+      </a></li>
+    
+    <li class="active">
+      <span class="fa-lg fa fa-ellipsis-v"></span>
+      [PATCH v8 2/5] platform/x86: uniwill-laptop: Implement USB-C power priority setting
+      </li>
+    
+    <li ><a href="../20260324203413.454361-4-wse@tuxedocomputers.com/">
+      <span class="fa-lg fa fa-ellipsis-v"></span>
+      [PATCH v8 3/5] platform/x86: uniwill-laptop: Fix XMG Fusion 15 (L19) entries
+      </a></li>
+    
+    <li ><a href="../20260324203413.454361-5-wse@tuxedocomputers.com/">
+      <span class="fa-lg fa fa-ellipsis-v"></span>
+      [PATCH v8 4/5] platform/x86: uniwill-laptop: Apply features across all TUXEDO devices
+      </a></li>
+    
+    <li ><a href="../20260324203413.454361-6-wse@tuxedocomputers.com/">
+      <span class="fa-lg fa fa-ellipsis-v"></span>
+      [PATCH v8 5/5] Documentation: laptops: Update documentation for uniwill laptops
+      </a></li>
+    
+    </ul>
+    
+</div><!-- col -->
+</div><!-- row -->
+
+<script type="text/javascript">
+
+function main() {
+    $(".timestamp").each(function (i, o) {
+        $(o).attr("title", new Date(1000 * $(o).attr("title")));
+    });
+    $("#btn-expand-all").click(function (e) {
+        $(".card-collapse").collapse("show");
+	e.preventDefault();
+    });
+    $("#btn-fold-all").click(function (e) {
+        $(".card-collapse").collapse("hide");
+	e.preventDefault();
+    });
+    $(document).ready(function() {
+        $('pre code').each(function(i, block) {
+            hljs.highlightBlock(block);
+        });
+        $(".cbox-log").colorbox({width:"90%", height: "80%", iframe: true,
+                                 href: function() {
+                                     link = $(this).data('link');
+                                     return link ? link : $(this).attr('href');
+                                 }, onComplete: function() {
+                                     setTimeout(function() {
+                                         $('.cboxIframe')[0].contentWindow.focus();
+                                      }, 400);
+                                 }});
+    });
+    add_fixed_scroll_events();
+}
+
+$(main);
+
+</script>
+
+
+
+</div>
+
+<div class="push"></div>
+</div>
+
+<div class="footer">
+    <script>
+  (function(i,s,o,g,r,a,m){i['GoogleAnalyticsObject']=r;i[r]=i[r]||function(){
+  (i[r].q=i[r].q||[]).push(arguments)},i[r].l=1*new Date();a=s.createElement(o),
+  m=s.getElementsByTagName(o)[0];a.async=1;a.src=g;m.parentNode.insertBefore(a,m)
+  })(window,document,'script','https://www.google-analytics.com/analytics.js','ga');
+
+  ga('create', 'UA-60254440-1', 'auto');
+  ga('send', 'pageview');
+
+</script>
+    <p><a href="https://github.com/patchew-project/patchew">Patchew 2.1-devel-ea86937
+</a></p>
+    <p>© 2016 - 2026 Red Hat, Inc. </p>
+</div>
+</body>
+

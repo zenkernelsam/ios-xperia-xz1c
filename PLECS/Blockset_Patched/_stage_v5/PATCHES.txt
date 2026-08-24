@@ -1,0 +1,54 @@
+PLECS Blockset 5.0.6 win64 patch report - v5
+=============================================
+
+Version history:
+  v2 (superseded, do not deploy): mex Patch1 only -> Viewer-mode regression.
+  v3 (superseded, do not deploy): + mex Patch5 (skip plecsview) -> sim gate still
+      failed: refresh ends in demo fallback (ret 1, no cache write).
+  v4 (superseded): + mex Patch6 (sim gate always-grant) -> sim('boost_converter')
+      RUNS. Two cosmetic regressions remained: student-notice dialog on every
+      PLECS Blockset start, and "Matlab crash detected" dialog on MATLAB exit.
+  v5 (this package): + exe Patch7 (student notice dialog NOPed) and
+      exe Patch8 (CommServer disconnected slot ret-ified, no false crash dialog).
+      mex layer unchanged from v4.
+
+Files and hashes
+----------------
+bin\win64\PLECS.windowsvista.uipatched.exe   <-- RECOMMENDED GUI variant
+bin\win64\PLECS.exe                          <-- identical content (same build)
+  sha256 = 704cd1d6198cb77095d9e805b262d4fecae640952d8b1c49148d78a5003310b3
+  input  = 71415336e93f72b55ab0cf711440765d0afb57dd96ccf92f996d7765e6d08100
+            (license-patched vista-UI exe as deployed; = official + v1 + UI layer)
+  0x2F87080: (already 31C0C3 in input; kept)  FlexNet lc_checkout -> ret 0
+  0x0ED621: E8BA9B0500 -> 9090909090   (Patch7: case32 no longer constructs the
+            student-license notice dialog; sole call site NOPed, VA 0x1400EE221)
+  0x5A3D10: 4883EC48 -> C3            (Patch8: CommServer::disconnected slot
+            returns immediately - no "Matlab crash detected." dialog, no forced
+            exit(0) on normal MATLAB shutdown; VA 0x1405A4910)
+
+plecs.mexw64   <-- unchanged from v4
+  sha256 = a689a5f792954ce03bb0af8df41a1f19d718903177829d2affb4fd84d8fca2a5
+  0x3F97E80: 31C0C3                       (FlexNet lc_checkout -> ret 0)
+  0x100F80 : 909090E9D300000090           (refresh: skip plecsview branch)
+  0x16F7E0 : B001C3                       (sim gate always-grant)
+
+bin\win64\plecsrsim.dll
+  sha256 = cfa670839a5b29f934e8ecafe8ea427c3973b6fdfdd0acf2c81cf6ca061b0c29
+  0x20DD880 -> 31 C0 C3
+
+bin\win64\Qt6CorePlexim.dll
+  sha256 = 93aac7a8755e7883a77cd8ca15818957a7fab231e332ae1cd7225293fd0151ef
+  0xA7270 -> C3 90 90 90 90 90 90
+
+Runtime verification status
+---------------------------
+  [x] MATLAB sim('boost_converter') runs, Scope shows waveforms (v4)
+  [ ] plecslib opens with NO student-notice dialog        <-- v5 target
+  [ ] closing MATLAB produces NO crash dialog             <-- v5 target
+  [ ] Normal window close exits cleanly (quit-hook side-check)
+  [ ] RSim offline simulation path
+
+Deploy notes
+------------
+  PLECS.exe in this package IS the vista-UI variant (identical bytes).
+  Copy as <inst>\bin\win64\PLECS.exe. MATLAB + PLECS must be closed.

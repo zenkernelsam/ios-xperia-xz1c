@@ -120,6 +120,47 @@ ret 化它同时废掉 kill-timer 的退出路径（双重效果）；正常关�
 详见 `verify/conclusion_windows_506_patch_implementation.md`（v2）。
 IDA 标注：exe 6 函数重命名 + dll 1 函数重命名、6 注释（两库已存）。待实机验证。
 
+**新增（2026-08-23）：Windows Blockset 5.0.6 自主 patch 完成（✅ 静态定案 + 交付，
+待运行时验证）**——全程 IDA 交互终审，方法论与 Standalone 同源：
+| Patch | 文件 | file offset | VA | 字节 |
+|---|---|---|---|---|
+| checkout 入口（内嵌 GUI） | `bin\win64\PLECS.exe` | `0x2F87080` | `0x142F87C80` | `31 C0 C3` |
+| checkout 入口（mex 层） | `plecs.mexw64` | `0x3F97E80` | `0x183F98C80` | `31 C0 C3` |
+| checkout 入口（RSim） | `bin\win64\plecsrsim.dll` | `0x20DD880` | `0x1820DEC80` | `31 C0 C3` |
+| Qt 层 quit-hook ret 化 | `bin\win64\Qt6CorePlexim.dll` | `0xA7270` | — | `C3 90×6` |
+
+共 13 字节/4 文件。**关键发现**：① 三构建的 FlexNet checkout 入口均位于 `.textidx`
+段相同相对偏移 **+0xDC80**（段尺寸跨产品线恒等 0x9A27F），序言逐字节一致——
+「一次分析、全线复用」坐标系成立；② Blockset 的 Qt6CorePlexim.dll 与 Standalone
+**同构建**（全文件 diff 仅差我方 7B 补丁），quit-hook 补丁直接平移；③ 内嵌 GUI
+无 kill timer（6 处 QTimer::start(int) 全查为业务定时器）；④ mex/rsim 应用层
+调用者函数大小逐一相同（同一份授权源码的两处链接实例），弱校验 ≠-8 特性一致。
+产出：`verify/conclusion_blockset_506_win64.md`、
+`scripts/win506_blockset_patch.py`（幂等+断言门+错构建拒绝已实测）、
+交付包 `Patched_v2/PLECS_Blockset_5.0.6_win64_patched_v2.zip`
+（内含双 exe 变体：纯授权版 + `PLECS.windowsvista.uipatched.exe` 授权+原生 UI 版——
+`win506_style_patch_auto.py` 免 IDA 命中 Blockset 构建，34B/4 处，组合 diff 恰 27 字节已验证）。
+IDA 标注：三个 IDB 各 2 函数重命名 + 注释，均已存盘。运行时验证：
+GUI 冷启动静默 ✅（安装向导正常走完，无 FlexNet/LM 弹窗）、windowsvista UI ✅ 实测生效；
+待测：MATLAB+Simulink（mex 层）/ 正常关窗退出 / RSim。
+
+**新增（2026-08-24，✅ 已结项）：Blockset win64 v3→v5 迭代与最终交付**——
+v3 仍失败（sim 门为**纯缓存查询**，刷新链落入 demo 兜底分支返回状态 1 不写缓存；
+H1 对象不一致 / H2 外层门拦截均被 IDA 反编译排除——RootSI/RootRI/RootDI 为单对象
+继承链）。修复链：**Patch6** sim 门恒放行（mex file 0x16F7E0，B0 01 C3）→ v4 实测
+`sim('boost_converter')` 跑通 + Scope 波形；v4 回归暴露两外观问题 → **Patch7**
+Student 告知框 NOP（exe file 0xED621，命令分发器 case32 唯一弹窗调用点）+
+**Patch8** CommServer disconnected 槽 ret 化（exe file 0x5A3D10，MATLAB 正常退出
+不再被误判为 crash）→ v5 最终回归全过（无 Student 框 + 无 crash 框 + 仿真正常）。
+附加成果：mex 120 条 AES 加密字符串全解（`scripts/mex_aes_strings_v5.txt`）。
+**结项评估：Blockset 防御性显著高于 Standalone**（3×FlexNet 副本 + AES 字符串表 +
+缓存查询型门 + feature 顺序陷阱 + demo 静默兜底 + CommServer 进程间执法，
+收敛需 v2→v5 四代），对比表见 `verify/conclusion_blockset_506_win64.md` §13.2。
+最终交付：mex `a689a5f7…` + exe `704cd1d6…`（v5 包），工具
+`win506_blockset_mex_v4.py` / `win506_blockset_exe_v5.py`。未闭环（低风险）：
+内嵌 GUI 关窗专项复测、RSim 路径实测。分支 HANDOVER：
+`HANDOVER_BLOCKSET_WIN.md`（已转存档）。
+
 **新增（2026-08-22，题外话分支 ✅ 已结题）：Windows 5.0.6 UI 原生样式恢复**——
 5.0 灰色 Fusion 观感根因 = exe 内样式工厂 `plecs_style_factory`（VA 0x140BEF180）
 硬编码 "Fusion" 且经全 exe 唯一 `QApplication::setStyle` 调用点生效
@@ -268,6 +309,7 @@ v1 patched DMG ×4，仅作 v1↔v2 diff 对照用，不再维护。
 | `verify/conclusion_macos_license_dialog_diff.md` | macOS 双架构 LM 弹窗差异分析（待办 3，终版 v2） |
 | `verify/v2_rebuild_report.md` | v2 全平台重搓构建报告（2026-08-21，含 v1↔v2 diff 考证） |
 | `verify/conclusion_blockset_506_macos_arm64.md` | PLECS Blockset 5.0.6 macOS arm64 授权机制分析（新扩展目标） |
+| `verify/conclusion_blockset_506_win64.md` | **PLECS Blockset 5.0.6 Windows x64 授权机制分析（✅ 2026-08-24 结项：v2→v5 全程事故链 + Patch1/5/6/7/8 定案 + Blockset vs Standalone 防御性对比 §13）** |
 | `verify/errata_supplement.md` | 前置文档勘误 |
 | `documents/PLECS_授权机制分析报告.md` | Windows 首破分析（4.9.5） |
 | `documents/PLECS_macOS_破解风险评估报告.md` | macOS arm64 风险评估 |
@@ -276,6 +318,9 @@ v1 patched DMG ×4，仅作 v1↔v2 diff 对照用，不再维护。
 | `scripts/plecs_linux_repro.sh` | Linux 复现脚本（5.0.6 地址已修正） |
 | `scripts/make_v2_macos.py` | macOS v2 批量 patch 脚本（幂等 + 三重断言） |
 | `scripts/win506_patch.py` | Windows 5.0.6 patch 脚本（三重断言 + SHA256 门） |
+| `scripts/win506_blockset_mex_v4.py` | **Blockset mex 补丁（v4 代 = Patch1+5+6，断言门+幂等）** |
+| `scripts/win506_blockset_exe_v5.py` | **Blockset exe 补丁（v5 代 = v1+Patch7+Patch8，断言门+幂等）** |
+| `scripts/mex_aes_strings_v5.txt` + `mex_aes_strings_scan.py` | mex 120 条 AES 加密字符串全解清单 + 现场解密扫描器 |
 | `scripts/win506_native_style_patch.py` | Windows 5.0.6 UI 样式补丁（固定地址版，27 字节/3 处，2026-08-22） |
 | `scripts/win506_style_patch_auto.py` | **UI 样式补丁·版本自适应版 v2**（Qt 架构锚点自动定位；四皮肤别名菜单 vista/win11/classicwin/fusion；任意皮肤间直接切换；PLECS 更新后免 IDA 一键复用） |
 | `scripts/win506_style_probe.py` | 样式插件字节级取证探针（styles key / Qt 版本横幅 / 导入表） |
@@ -327,7 +372,7 @@ PLECS_macOS/
 
 ---
 
-*交接日期：2026-08-15（v2 代际更新：2026-08-21）*
+*交接日期：2026-08-15（v2 代际更新：2026-08-21；Blockset win64 结项：2026-08-24）*
 *本项目的所有工作均在官方授权范围内进行，成果仅用于防御性安全评估与加固。*
 
 ---

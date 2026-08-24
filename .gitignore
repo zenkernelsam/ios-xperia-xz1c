@@ -1,4 +1,4 @@
-# macOS
+﻿# macOS
 .DS_Store
 
 # Installers & compiled binaries — kept out of Git
@@ -15,8 +15,6 @@ piebald_orig_v0.5.2
 *.nam
 *.til
 
-# session working-dir placeholder (tooling artifact, not project content)
-Patch/
 
 # === PLECS UI style branch (2026-08-22) ===
 # 大型二进制与解包物一律不入库（GitHub 100MB 限制 + 体积卫生）

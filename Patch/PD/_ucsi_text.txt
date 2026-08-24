@@ -1,0 +1,6631 @@
+
+===== PAGE 0 =====
+Revision 2.0 
+- 1 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+USB Type-C® Connector 
+System Software Interface 
+(UCSI) Specification 
+ 
+ 
+Apple Inc. 
+HP Inc. 
+Intel Corporation 
+Microsoft Corporation 
+Renesas Corporation 
+STMicroelectronics 
+Texas Instruments 
+ 
+ 
+ 
+Revision 2.0 
+January 2022 
+ 
+ 
+ 
+ 
+
+===== PAGE 1 =====
+Revision 2.0 
+- 2 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+ 
+Release History 
+ 
+Revision 
+Comments 
+Issue Date 
+2.0 
+Initial release 
+January 2022 
+ 
+ 
+ 
+ 
+
+===== PAGE 2 =====
+Revision 2.0 
+- 3 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+NOTE: Adopters may only use this USB specification to implement USB or third party 
+functionality as expressly described in this Specification; all other uses are prohibited.  
+ 
+LIMITED COPYRIGHT LICENSE: The Promoters grant a conditional copyright license under the 
+copyrights embodied in this USB Specification to use and reproduce the Specification for the 
+sole purpose of, and solely to the extent necessary for, evaluating whether to implement the 
+Specification in products that would comply with the specification.  Without limiting the 
+foregoing, use of the Specification for the purpose of filing or modifying any patent application 
+to target the Specification or USB compliant products is not authorized.  Except for this express 
+copyright license, no other rights or licenses are granted, including without limitation any 
+patent licenses.  In order to obtain any additional intellectual property licenses or licensing 
+commitments associated with the Specification a party must execute the USB Adopters 
+Agreement.  NOTE: By using the Specification, you accept these license terms on your own 
+behalf and, in the case where you are doing this as an employee, on behalf of your employer. 
+ 
+INTELLECTUAL PROPERTY DISCLAIMER 
+THIS SPECIFICATION IS PROVIDED TO YOU “AS IS” WITH NO WARRANTIES WHATSOEVER 
+INCLUDING ANY WARRANTY OF MERCHANTABILITY, NON-INFRINGEMENT, OR FITNESS FOR ANY 
+PARTICULAR PURPOSE.  THE AUTHORS OF THIS SPECIFICATION DISCLAIM ALL LIABILITY FOR 
+INFRINGEMENT OF ANY PROPRIETARY RIGHTS, RELATING TO THE USE OR IMPLEMENTATION OF 
+INFORMATION IN THIS SPECIFICATION.  THE PROVISION OF THIS SPECIFICATION TO YOU DOES 
+NOT PROVIDE YOU WITH ANY LICENSE, EXPRESS OR IMPLIED, BY ESTOPPEL OR OTHERWISE, TO 
+ANY INTELLECTUAL PROPERTY RIGHTS. 
+ 
+ 
+Please send comments to techsup@usb.org. 
+For industry information, refer to the USB Implementers Forum web page at http://www.usb.org. 
+ 
+USB Type-C®, USB-C®, USB 2.0 Type-C™, and USB4® are trademarks of the Universal Serial Bus 
+Implementers Forum (USB-IF).  DisplayPort™ is a trademark of VESA.  All product names are 
+trademarks, registered trademarks, or service marks of their respective owners. 
+Thunderbolt™ is a trademark of Intel Corporation.  You may only use the Thunderbolt™ trademark 
+or logo in conjunction with products designed to this specification that complete proper 
+certification and executing a Thunderbolt™ trademark license – see usb.org/compliance for further 
+information 
+ 
+Copyright © 2022, USB Promoter Group (Apple Inc., HP Inc., Intel Corporation, Microsoft 
+Corporation, Renesas Corporation, STMicroelectronics, and Texas Instruments). 
+ 
+
+===== PAGE 3 =====
+Revision 2.0 
+- 4 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+ 
+Acknowledgement of Technical Contribution 
+The authors of this specification would like to recognize the following people who participated in 
+the USB4 Specification technical work group. 
+Apple Inc. – Promoter Company Employees 
+Scott Jackson 
+ 
+ 
+ 
+HP Inc. – Promoter Company Employees 
+ 
+ 
+ 
+ 
+Intel Corporation – Promoter Company Employees 
+Dmitriy Berchanskiy 
+Venkataramani 
+Gopalakrishnan 
+Yaniv Hayat 
+Abdul Ismail 
+Guobin Liu 
+Uma Medepalli 
+Aruni Nelson 
+Rajaram Regupathy 
+Brad Saunders 
+Stephanie Wallick 
+ 
+ 
+Microsoft Corporation – Promoter Company Employees 
+Matt Chung 
+Rajib Dutta 
+Philip Froese 
+Nathan Sherman 
+Shyamal Varma 
+Andrew Yang 
+ 
+ 
+Renesas Corporation – Promoter Company Employees 
+Hajime Nozaki 
+Yuhuan Zhou 
+ 
+ 
+STMicroelectronics  – Promoter Company Employees 
+Nathalie Ballot 
+ 
+ 
+ 
+Texas Instruments – Promoter Company Employees 
+Anant Gole 
+Shafiuddin Mohammed 
+Deric Waters 
+Gregory Watkins 
+Contributor Company Employees 
+ACON, Advanced-
+Connectek, Inc. 
+Conrad Choy 
+ 
+ 
+ 
+ 
+ 
+Advanced Micro 
+Devices 
+Will Harris 
+Jason Hawken 
+Joseph Scanlon 
+Sujan Thomas 
+ 
+ 
+Allion Labs, Inc. 
+Otto Wei 
+Brian Shih 
+Shawn Tsou 
+Analogix 
+Semiconductor, Inc. 
+Greg Stewart 
+Ji Xin 
+ 
+eEver Technology, 
+Inc. 
+Chien-Cheng Kuo 
+ 
+ 
+Google, Inc, 
+Benson Leung 
+ 
+ 
+Infineon 
+Technologies 
+Ashok Kumar 
+ 
+ 
+Luxshare-ICT 
+John Lin 
+ 
+ 
+Microchip 
+Technology Inc. 
+Richard Petrie 
+ 
+ 
+Power Integrations 
+Shruti Anand 
+Rahul Joshi 
+Clomiferds Sales 
+Qualcomm, Inc. 
+Nicholas Cadieux 
+Jack Pham 
+ 
+Realtek 
+Semiconductor Corp. 
+Terry Lin 
+ 
+ 
+SiliConch Systems 
+Private Limited 
+Robin Chalana 
+Kaustubh Kumar 
+Shubham Paliwal 
+Rakesh Polasa 
+ 
+ 
+
+===== PAGE 4 =====
+Revision 2.0 
+- 5 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Specwerkz 
+Robert Dunstan 
+ 
+ 
+Synopsis, Inc. 
+Morten Christiansen 
+ 
+ 
+UNIGRAF OY 
+Steven Chen 
+Sergey Grushin 
+ 
+VIA Technologies, 
+Inc. 
+Jay Tseng 
+ 
+ 
+Weltrend 
+Semiconductor 
+Tony Lin 
+Jeng Cheng Liu 
+Wayne Lo 
+Ho Wen Tsai 
+Eric Wu 
+ 
+ 
+ 
+ 
+
+===== PAGE 5 =====
+Revision 2.0 
+- 6 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+CONTENTS 
+1 
+Introduction .......................................................................................................................................................10 
+1.1 
+Scope ........................................................................................................................................................10 
+1.2 
+Purpose....................................................................................................................................................10 
+1.3 
+Related Documents ..............................................................................................................................10 
+1.4 
+Terms and Abbreviations...................................................................................................................11 
+1.5 
+Conventions and Notations ...............................................................................................................11 
+1.5.1 
+Precedence ..............................................................................................................................11 
+1.5.2 
+Keywords .................................................................................................................................11 
+1.5.3 
+Numbering ..............................................................................................................................12 
+1.5.4 
+Byte Ordering .........................................................................................................................12 
+2 
+Management Overview ...................................................................................................................................13 
+3 
+Data Structures .................................................................................................................................................14 
+3.1 
+VERSION – USB Type-C Interface Version Number ...................................................................14 
+3.2 
+CCI – USB Type-C Command Status and Connector Change Indication ...............................14 
+3.3 
+CONTROL – USB Type-C Control ......................................................................................................15 
+3.4 
+MESSAGE IN – USB Type-C Message In ..........................................................................................16 
+3.5 
+MESSAGE OUT – USB Type-C Message Out ...................................................................................16 
+4 
+Operational Model ...........................................................................................................................................17 
+4.1 
+PPM State Machine ...............................................................................................................................19 
+4.2 
+OPM State Machine ..............................................................................................................................21 
+4.3 
+PPM Initialization .................................................................................................................................21 
+4.4 
+PPM Suspend/Resume ........................................................................................................................22 
+4.5 
+PPM Controller Commands ...............................................................................................................22 
+4.5.1 
+PPM RESET (R) ......................................................................................................................22 
+4.5.2 
+CANCEL (R) .............................................................................................................................23 
+4.5.3 
+Connector Reset (R) .............................................................................................................24 
+4.5.4 
+Acknowledge Command Completion and/or Change Indication (R) ....................26 
+4.5.5 
+Set Notification Enable (R) ................................................................................................27 
+4.5.6 
+Get Capability (R)..................................................................................................................29 
+4.5.7 
+Get Connector Capability (R).............................................................................................32 
+4.5.8 
+Set CC Operation Mode (O) ................................................................................................35 
+4.5.9 
+Set USB Operation Role (R) ................................................................................................36 
+4.5.10 Set Power Direction Role (R) ............................................................................................38 
+4.5.11 Get Alternate Modes (O) .....................................................................................................40 
+4.5.12 Get Connector Alternate Modes Supported (O) ...........................................................42 
+4.5.13 Get Current Connector Alternate Mode (O) ..................................................................44 
+4.5.14 Set New Connector Alternate Mode (O) .........................................................................46 
+4.5.15 Get PDOs (O) ...........................................................................................................................47 
+4.5.16 Get Cable Property (O) ........................................................................................................50 
+4.5.17 Get Connector Status (R) ....................................................................................................52 
+4.5.18 Get Error Status (R) .............................................................................................................58 
+4.5.19 Set Power Level (R) ..............................................................................................................60 
+
+===== PAGE 6 =====
+Revision 2.0 
+- 7 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+4.5.20 Get PD Message (O) ..............................................................................................................62 
+4.5.21 Get Attention VDO (O) .........................................................................................................66 
+4.5.22 Get Current Alternate Mode Configuration and Status (R) ......................................68 
+4.5.23 LPM Firmware Update Request (O) ................................................................................70 
+4.5.24 Security Request (O) ............................................................................................................73 
+4.5.25 Set Re-Timer Mode (O) ........................................................................................................75 
+4.5.26 Set Sink Path (R) ...................................................................................................................77 
+4.6 
+Optional Features .................................................................................................................................79 
+4.6.1 
+SET_CCOM Supported ..........................................................................................................79 
+4.6.2 
+SET_POWER_LEVEL Supported .........................................................................................79 
+4.6.3 
+Alternate Mode Details Supported ..................................................................................79 
+4.6.4 
+Alternate Mode Override Supported ...............................................................................80 
+4.6.5 
+PDO Details Supported ........................................................................................................80 
+4.6.6 
+Cable Details Supported ......................................................................................................80 
+4.6.7 
+External Supply Notification Supported ........................................................................80 
+4.6.8 
+PD Reset Notification Supported .....................................................................................80 
+4.6.9 
+GET_PD_MESSAGE Supported ...........................................................................................80 
+4.6.10 Get Attention VDO Supported ...........................................................................................80 
+4.6.11 FW_UPDATE_REQUEST Supported ..................................................................................81 
+4.6.12 Negotiated Power Level Changed Supported ...............................................................81 
+4.6.13 Security Request Supported ..............................................................................................81 
+4.6.14 Set Re-timer Mode Supported ...........................................................................................81 
+A 
+Values of Constants .........................................................................................................................................82 
+A.1. 
+Commands ..............................................................................................................................................82 
+A.2. 
+Parameter values ..................................................................................................................................83 
+A.3. 
+Example of LPM FW update from the Port Partner ...................................................................83 
+ 
+ FIGURES 
+Figure 4-1  PPM State Machine (Core) ................................................................................................................................................. 19 
+Figure 4-2  PPM State Machine (Extended) ....................................................................................................................................... 20 
+Figure 4-3  OPM State Machine ............................................................................................................................................................... 21 
+ 
+TABLES 
+Table 1-1: Terms and Abbreviations .................................................................................................................................................... 11 
+Table 3-1: Data Structures ........................................................................................................................................................................ 14 
+Table 3-2: USB Type-C Command Status and Connector Change Indication Data Structure ...................................... 14 
+Table 3-3: USB Type-C Control Data Structure ................................................................................................................................ 16 
+Table 4-1: PPM_RESET Command ......................................................................................................................................................... 23 
+Table 4-2: PPM_RESET Status .................................................................................................................................................................. 23 
+Table 4-3: CANCEL Command ................................................................................................................................................................. 24 
+Table 4-4: CANCEL Status .......................................................................................................................................................................... 24 
+Table 4-5: CONNECTOR_RESET Command ....................................................................................................................................... 25 
+Table 4-6: CONNECTOR_RESET Status ................................................................................................................................................ 26 
+Table 4-7: ACK_CC_CI Command ............................................................................................................................................................ 27 
+Table 4-8: ACK_CC_CI Status ..................................................................................................................................................................... 27 
+
+===== PAGE 7 =====
+Revision 2.0 
+- 8 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-9: SET_NOTIFICATION_ENABLE Command ..................................................................................................................... 28 
+Table 4-10: SET_NOTIFICATION_ENABLE Status ........................................................................................................................... 29 
+Table 4-11: GET_CAPABILITY Command ........................................................................................................................................... 29 
+Table 4-12: GET_CAPABILITY Status .................................................................................................................................................... 30 
+Table 4-13: GET_CAPABILITY Data ....................................................................................................................................................... 31 
+Table 4-14: bmAttributes Field Description ..................................................................................................................................... 32 
+Table 4-15: GET_CONNECTOR_CAPABILITY Command .............................................................................................................. 33 
+Table 4-16: GET_CONNECTOR_CAPABILITY Status ...................................................................................................................... 33 
+Table 4-17: GET_CONNECTOR_CAPABILTY Data ........................................................................................................................... 34 
+Table 4-18: SET_CCOM Command ......................................................................................................................................................... 35 
+Table 4-19: SET_CCOM Status .................................................................................................................................................................. 36 
+Table 4-20: SET_UOR Command ............................................................................................................................................................ 37 
+Table 4-21: SET_UOR Status ..................................................................................................................................................................... 38 
+Table 4-22: SET_PDR Command ............................................................................................................................................................. 39 
+Table 4-23: SET_PDR Status ..................................................................................................................................................................... 40 
+Table 4-24: GET_ALTERNATE_MODES Command ......................................................................................................................... 41 
+Table 4-25: GET_ALTERNATE_MODES Status .................................................................................................................................. 42 
+Table 4-26: GET_ALTERNATE_MODES Data ..................................................................................................................................... 42 
+Table 4-27: GET_CAM_SUPPORTED Command ............................................................................................................................... 43 
+Table 4-28: GET_CAM_SUPPORTED Status ........................................................................................................................................ 43 
+Table 4-29: GET_CAM_SUPPORTED Data ........................................................................................................................................... 44 
+Table 4-30: GET_CURRENT_CAM Command ..................................................................................................................................... 44 
+Table 4-31: GET_CURRENT_CAM Status ............................................................................................................................................. 45 
+Table 4-32: GET_CURRENT_CAM Data ................................................................................................................................................ 46 
+Table 4-33: SET_NEW_CAM Command ................................................................................................................................................ 46 
+Table 4-34: SET_NEW_CAM Status ........................................................................................................................................................ 47 
+Table 4-35: GET_PDOS Command .......................................................................................................................................................... 48 
+Table 4-36: GET_PDOS Status .................................................................................................................................................................. 49 
+Table 4-37: GET_PDO Data ........................................................................................................................................................................ 49 
+Table 4-38: GET_CABLE_PROPERTY Command .............................................................................................................................. 50 
+Table 4-39: GET_CABLE_PROPERTY Status ...................................................................................................................................... 51 
+Table 4-40: GET_CABLE_PROPERTY Data .......................................................................................................................................... 52 
+Table 4-41: GET_CONNECTOR_STATUS Command ....................................................................................................................... 53 
+Table 4-42: GET_CONNECTOR_STATUS Status ................................................................................................................................ 53 
+Table 4-43: GET_CONNECTOR_STATUS Data ................................................................................................................................... 53 
+Table 4-44: Connector Status Change Field Description ............................................................................................................. 56 
+Table 4-45: Provider Capabilities Limited Reason Field Description .................................................................................... 58 
+Table 4-46: GET_ERROR_STATUS Command ................................................................................................................................... 58 
+Table 4-47: GET_ERROR_STATUS Status ............................................................................................................................................ 59 
+Table 4-48: GET_ERROR_STATUS Data ............................................................................................................................................... 60 
+Table 4-49: SET_POWER_LEVEL Command ...................................................................................................................................... 61 
+Table 4-50: SET_POWER_LEVEL Status .............................................................................................................................................. 62 
+Table 4-51: GET_PD_MESSAGE Command ......................................................................................................................................... 63 
+Table 4-52: GET_PD_MESSAGE Status ................................................................................................................................................. 64 
+Table 4-53: GET_PD_MESSAGE Data (Example: 1st Part of Sink Capabilities Extended) .............................................. 65 
+Table 4-54: GET_PD_MESSAGE Data (Example: 2nd Part of Sink Capabilities Extended) ............................................. 66 
+Table 4-55: GET_ATTENTION Command ........................................................................................................................................... 66 
+Table 4-56: GET_ATTENTION_VDO Status ........................................................................................................................................ 67 
+Table 4-57: GET_ATTENTION_VDO Data ............................................................................................................................................ 68 
+Table 4-58: GET_CAM_CS Command..................................................................................................................................................... 69 
+Table 4-59: GET_CAM_CS Status ............................................................................................................................................................. 69 
+Table 4-60: GET_CAM_CS Data ................................................................................................................................................................ 70 
+Table 4-61: LPM_FIRMWARE_UPDATE_REQUEST Command .................................................................................................. 70 
+Table 4-62: LPM_FIRMWARE_UPDATE_REQUEST Status .......................................................................................................... 71 
+Table 4-63: LPM_FIRMWARE_UPDATE_REQUEST MESSAGE_OUT Structure ................................................................... 72 
+
+===== PAGE 8 =====
+Revision 2.0 
+- 9 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-64: SET_SINK_PATH Status ...................................................................................................................................................... 78 
+Table 4-65: bmOptionalFeatures Field Description ....................................................................................................................... 79 
+ 
+
+===== PAGE 9 =====
+Revision 2.0 
+- 10 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+1 Introduction 
+1.1 Scope 
+The USB Type-C Connector System Software Interface (UCSI) describes the registers and data structures used 
+to interface with the USB Type-C connectors on a system. The system software component is referred to as 
+the OS Policy Manager (OPM) in this specification. 
+This specification is intended for hardware component designers, system builders and device driver 
+(software) developers. The reader is expected to be familiar with [USBTYPEC] and [USBPD]. In spite of due 
+diligence, there may exist conflicts between this specification and either one or both of the above mentioned 
+specifications. In such cases the [USBTYPEC] and [USBPD] take precedence.  
+The combination of hardware and firmware and any vendor-provided OS software that provides the interface 
+to all the USB Type-C connectors on the platform is referred to as the Platform Policy Manager (PPM) in this 
+specification. In addition, there may be individual policy managers for each USB Type-C connector on the 
+platform. The individual policy managers are referred to as Local Policy Managers (LPM) in this specification.  
+This specification does not define the method to use (PCIe/ACPI/I2C/etc.) in order to interface with the PPM. 
+It is left to individual system manufacturers to determine what bus/protocol they use to expose the PPM. 
+1.2 Purpose 
+The purpose of this document is to describe the minimum registers and data structures that a PPM shall 
+support. These registers and data structures shall be used to communicate with the PPM. They shall be used 
+to send commands to and retrieve capabilities and status from the PPM. 
+1.3 Related Documents 
+• 
+[USB2.0] – Universal Serial Bus Specification, Revision 2.0, (including errata and ECNs through 
+August 11, 2014) (referred to in this document as the USB 2.0 Specification) (available at: 
+https://www.usb.org/documents.)   
+• 
+[USB3.2] – Universal Serial Bus 3.2 Specification, Revision 1.0, released September 22, 2017 
+(including errata and ECNs through January 25, 2021) (referred to in this document as the USB 
+3.1 Specification) (available at: https://www.usb.org/documents.) 
+• 
+[USBPD] – USB Power Delivery Specification Rev. 3.1, Version 1.2, October 2021 (referred to in 
+this document as the USB PD Specification) (available at: https://www.usb.org/documents.)  
+• 
+[USBTYPEC] – USB Type-C™ Cable and Connector Specification Revision 2.1, May 2021 (referred 
+to in this document as the USB Type-C Specification) (available at: 
+https://www.usb.org/documents.)  
+• 
+[PDFU] USB Power Delivery Firmware Update Specification, Revision 1.0, September 15, 2016 
+(available at: https://www.usb.org/documents.) 
+• 
+[USBAUTH] USB Type-C Authentication Rev 1.0 with ECN and Errata through January 7, 2019 
+(available at: https://www.usb.org/documents.) 
+• 
+[VESA] DisplayPort Alt Mode on USB Type-C Version 1.0 22 September, 2014 
+• 
+[USB4.0]- Universal Serial Bus 4.0 Specification, Version 1.0 with Errata and ECN through May 
+19 2021 (referred to in this document as the USB 4.0 Specification) (available at: 
+https://www.usb.org/documents.) 
+ 
+ 
+ 
+
+===== PAGE 10 =====
+Revision 2.0 
+- 11 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+1.4 Terms and Abbreviations 
+This section defines terms and abbreviations used throughout this document. For additional terms and 
+abbreviations that pertain to the Universal Serial Bus, see Chapter 2, “Terms and Abbreviations,” in [USB2.0] 
+and [USB3.2], Section 1.5 in [USBTYPEC] and Section 1.6 in [USBPD]. 
+Table 1-1: Terms and Abbreviations 
+Term 
+Description 
+Connector 
+A USB Type-C connector that is attached to the platform. 
+LPM 
+Local Policy Manager. Hardware/firmware that manages an individual USB 
+Type-C connector. 
+OPM 
+OS Policy Manager. Operating Software that interfaces with the PPM. 
+PPM 
+Platform Policy Manager. Hardware/firmware that manages all the USB 
+Type-C connectors on the platform. 
+ 
+1.5 Conventions and Notations 
+1.5.1 Precedence 
+If there is a conflict between text, figures, and tables, the precedence shall be tables, figures, and 
+then text. 
+1.5.2 Keywords 
+The following keywords differentiate between the levels of requirements and options.  
+1.5.2.1 Informative 
+Informative is a keyword that describes information with this specification that intends to discuss 
+and clarify requirements and features as opposed to mandating them. 
+1.5.2.2 May 
+May is a keyword that indicates a choice with no implied preference. 
+1.5.2.3 N/A 
+N/A is a keyword that indicates that a field or value is not applicable and has no defined value and 
+shall not be checked or used by the recipient. 
+1.5.2.4 Normative 
+Normative is a keyword that describes features that are mandated by this specification.  
+1.5.2.5 Optional 
+Optional is a keyword that describes features not mandated by this specification.  However, if an 
+optional feature is implemented, the feature shall be implemented as defined by this specification 
+(optional normative). 
+1.5.2.6 Reserved 
+Reserved is a keyword indicating reserved bits, bytes, words, fields, and code values that are set-
+aside for future standardization.  Their use and interpretation may be specified by future extensions 
+to this specification and, unless otherwise stated, shall not be utilized or adapted by vendor 
+implementation.  A reserved bit, byte, word, or field shall be set to zero by the sender and shall be 
+ignored by the receiver.  Reserved field values shall not be sent by the sender and, if received, shall 
+be ignored by the receiver. 
+
+===== PAGE 11 =====
+Revision 2.0 
+- 12 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+1.5.2.7 Shall 
+Shall is a keyword indicating a mandatory (normative) requirement.  Designers are mandated to 
+implement all such requirements to ensure interoperability with other compliant Devices.  
+1.5.2.8 Should 
+Should is a keyword indicating flexibility of choice with a preferred alternative.  Equivalent to the 
+phrase “it is recommended that”. 
+1.5.3 Numbering 
+Numbers that are immediately followed by a lowercase “b” (e.g., 01b) are binary values.  Numbers 
+that are immediately followed by an uppercase “B” are byte values.  Numbers that are immediately  
+followed by a lowercase “h” (e.g., 3Ah) are hexadecimal values.  Numbers not immediately followed 
+by either a “b”, “B”, or “h” are decimal values. 
+1.5.4 Byte Ordering 
+All multiple byte fields in this specification are interpreted as and moved over the bus in li ttle-
+endian order, i.e., LSB to MSB unless otherwise specified. 
+
+===== PAGE 12 =====
+Revision 2.0 
+- 13 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+2 Management Overview 
+This specification defines the various commands and notifications to manage a platform that 
+exposes one or more USB Type-C connectors. It details the initialization sequence to determine the 
+number of connectors on the system and capabilities of the system and each of the connectors on 
+the platform. 
+The data structures are defined in Section 3 and the Operational Model, State Machines and 
+Commands are defined in Section 4. 
+Note that this specification does not define the policy that the OPM is required to implement.  
+
+===== PAGE 13 =====
+Revision 2.0 
+- 14 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+3 Data Structures 
+This section defines the structure of the memory locations used to pass information between the 
+OPM and PPM. Table 3-1 lists the direction in which each memory location is used. OPM->PPM 
+indicates that the OPM uses the memory location to pass information to the PPM. The location is  
+Read Only (RO) as far as the PPM is concerned. Similarly, PPM->OPM indicates that the PPM uses the 
+memory location to pass information to the OPM. The location is RO as far as the OPM is concerned.  
+Table 3-1: Data Structures 
+Offset 
+(Bytes) 
+Mnemonic 
+Memory Location Name 
+Direction 
+Size 
+(bits) 
+0 
+VERSION 
+UCSI Version Number 
+PPM->OPM 
+16 
+2 
+RESERVED 
+Reserved 
+N/A 
+16 
+4 
+CCI 
+USB Type-C Command Status and Connector 
+Change Indication 
+PPM->OPM 
+32 
+8 
+CONTROL 
+USB Type-C Control 
+OPM->PPM 
+64 
+16 
+MESSAGE IN 
+USB Type-C Message In 
+PPM->OPM 
+2048 
+272 
+MESSAGE OUT 
+USB Type-C Message Out 
+OPM->PPM 
+2048 
+ 
+3.1 VERSION – USB Type-C Interface Version Number 
+The Version Data Structure contains the BCD version of the UCSI specification that the PPM is 
+compliant to. The OPM shall only read from this Data Structure. The PPM shall update this Data 
+Structure right after Power On or after a Reset. The value of the Version Data Structure is 0xJJMN for 
+version JJ.M.N (JJ – major version number, M – minor version number, N – sub-minor version 
+number), e.g. version 2.1.3 is represented with value 0x0213 and version 3.0 is represented with a 
+value of 0x0300. 
+3.2 CCI – USB Type-C Command Status and Connector Change Indication 
+Table 3-2: USB Type-C Command Status and Connector Change Indication Data Structure 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+End of Message 
+Indicator 
+1 
+This bit is used in multi- chunk commands such as a FW 
+update request (FW Update Indicator =1) or security 
+request (Security Request Indicator =1). For all other 
+commands it is reserved and shall be set to 0. 
+1 
+Connector Change 
+Indicator 
+7 
+The PPM shall use this field to indicate the connector 
+number that a change occurred on.  
+Valid values are 0 to the maximum number of connectors 
+supported on the platform. 
+If this field is set to zero, then no change occurred on 
+any of the connectors. 
+8 
+Data Length 
+8 
+Length of valid data in bytes. If this value is greater than 
+zero then the MESSAGE IN Data Structure contents are 
+valid. 
+The value in this register shall be less than or equal to 
+MAX_DATA_LENGTH. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+
+===== PAGE 14 =====
+Revision 2.0 
+- 15 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+23 
+Security Request 
+Indicator 
+1 
+For a Security Request, set to 1 when the request comes 
+from the Port Partner (Asynchronous message). 
+Otherwise set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+For an LPM FW Update Request, set to 1 when the 
+request comes from the Port Partner (Asynchronous 
+message). Otherwise set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+The PPM shall set this field to one when it wants to 
+indicate that it does not currently support a command. 
+This field shall only be valid when the Command 
+Completed Indicator field is set to one. 
+26 
+Cancel Completed 
+Indicator 
+1 
+The PPM shall set this field to one when it has completed 
+a CANCEL command.  
+This field shall only be valid when the Command 
+Completed Indicator field is set to one. 
+27 
+Reset Completed 
+Indicator 
+1 
+The PPM shall set this field to one when it has completed 
+a PPM_RESET command.  
+If this field is set to one, then no other bits in this Data 
+Structure shall be set by the PPM. 
+The PPM shall clear this field on reception of the next 
+command (not PPM_RESET) from the OPM. 
+28 
+Busy Indicator 
+1 
+The PPM shall set this field to one when it wants to 
+indicate that the PPM is currently busy and will 
+complete the command sent to it by the OPM at a later 
+time. 
+If this field is set to one, then no other bits in this Data 
+Structure shall be set by the PPM. 
+When the PPM completes the command sent to it, it shall 
+set this field to zero and update the other fields in this 
+Data Structure appropriately before notifying the OPM. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+The PPM shall set this field to one when it completes the 
+ACK_CC_CI (Acknowledge Command Completion and/or 
+Change Indication) command. The PPM shall automatically 
+reset this bit when it receives the next command from the 
+OPM. 
+If this field is set to one, then the only other field that can be 
+set is the Connector Change Indicator field. 
+30 
+Error Indicator 
+1 
+The PPM shall set this field to one when it encounters an 
+error when executing the command sent to it by the OPM. 
+This field shall only be valid when the Command Completed 
+Indicator field is set to one. 
+31 
+Command 
+Completed Indicator 
+1 
+The PPM shall set this field to one when it wants to indicate 
+that it completed the command sent to it by the OPM. 
+ 
+When the OPM is notified it shall read this Data Structure to determine the reason for the 
+notification. 
+3.3 CONTROL – USB Type-C Control 
+The CONTROL Data Structure indicates the command to be executed by the PPM. Depending on the 
+command type, some fields in this Data Structure need to be interpreted differently. This section 
+
+===== PAGE 15 =====
+Revision 2.0 
+- 16 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+defines the high level structure of the fields that are static and the fields that change based on the 
+command.  Subsequent sections define the structure of the CONTROL Data Structure for each type of 
+command. 
+Table 3-3: USB Type-C Control Data Structure 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+The value in this field determines the command that 
+OPM wants the PPM to execute.  
+Bits 16-63 shall contain any parameters specific to this 
+command. 
+8 
+Data Length 
+8 
+Length of valid data in bytes. If this value is greater than 
+zero then the MESSAGE OUT Data Structure contents are 
+valid. 
+The value in this field shall be less than or equal to 
+MAX_DATA_LENGTH. 
+16 
+Command Specific 
+48 
+The definition of these bits is different for each 
+command that can be sent to the PPM. 
+ 
+Section 4.5 describes the definition of the Command Specific field for each command that can be sent 
+to a PPM. 
+The OPM is the only entity that can write to this Data Structure. The PPM shall only read from this 
+Data Structure. 
+3.4 MESSAGE IN – USB Type-C Message In 
+The MESSAGE IN Data Structure contains the data that the PPM wants to send to the OPM. The 
+format of this Data Structure is command specific. The OPM shall only read from this Data Structure 
+when it gets a notification that the PPM has completed a command. The PPM shall only write to this 
+Data Structure in response to a command (from the OPM) that requires data to be returned. If the 
+PPM is required to return data it shall write to this Data Structure before notifying the OPM.  
+3.5 MESSAGE OUT – USB Type-C Message Out 
+The MESSAGE OUT Data Structure contains the data to be sent to the PPM. The format of this Data 
+Structure is command specific. The OPM shall only write to this Data Structure when there is no 
+active command being executed by the PPM. The PPM shall only read from this Data Structure if the 
+command (from the OPM) sent to it defines that data shall be present in this Data Structure.  
+ 
+
+===== PAGE 16 =====
+Revision 2.0 
+- 17 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+4 Operational Model 
+The general operational model describes how the OPM shall interact with the PPM. It also defines all 
+the commands that the OPM may send to the PPM. Some of the commands may be optional for the 
+PPM to implement. This specification clearly states which commands are optional and which are 
+mandatory. 
+The OPM shall send at most one command at a time to the PPM. The OPM shall wait until the PPM 
+completes the current command before sending the next command. The PPM shall notify the OPM 
+when it completes the command if the Command Completed notification is enabled. The only 
+exceptions to the one command rule are CANCEL and PPM_RESET. A PPM_RESET command may be 
+sent by the OPM at any time. The CANCEL command shall only be sent by the OPM when it wants to 
+cancel an outstanding command that it had previously got a PPM Busy response for. 
+NOTE: If a command takes longer than MIN_TIME_TO_RESPOND_WITH_BUSY ms for the PPM 
+(excluding PPM to OPM communication latency) to complete, then the PPM shall respond to the 
+command by setting the CCI Busy Indicator and notify the OPM. Subsequently, when the PPM 
+actually completes the command, the PPM shall notify the OPM of the outcome of the command 
+via an asynchronous notification associated with that command.  
+The PPM shall send at most one Connection Change notification at a time to the OPM. The PPM shall 
+wait until the OPM Acknowledges the notification (due to an asynchronous event) before sending 
+the next notification. The PPM shall not set the Connector Change Indicator if the change on the 
+connector occurred as a direct result of a command sent to that connector unless the PPM will 
+require more time to process the command. 
+On reception of a command (neither CANCEL nor PPM_RESET), the PPM shall: 
+1. If the PPM is Busy or the PPM will take more than MIN_TIME_TO_RESPOND_WITH_BUSY ms 
+to complete the command then it shall set the Busy Indicator in the CCI Data Structure. Go to 
+step 4. 
+2. The PPM shall execute the command. 
+3. The PPM shall set the CCI Data Structure and optionally update the STATUS and MESSAGE IN 
+Data Structures as detailed in the sections for each command. 
+4. If the “Command Completed” notification was enabled by the OPM then the PPM shall notify 
+the OPM. 
+On reception of a CANCEL command, the PPM shall: 
+1. If the PPM was not currently processing a command then go drop the CANCEL request. 
+2. Cancel the current operation(s) it was performing. 
+3. The PPM shall complete the CANCEL command successfully and update the CCI Data 
+Structure with the “Cancel Completed Indicator” set to one. 
+4. If the “Command Completed” notification was enabled by the OPM then the PPM shall notify 
+the OPM. 
+On reception of a PPM_RESET command, the PPM shall: 
+1. Disable all notifications. 
+2. The PPM shall transition to the “PPM Idle (Notifications Disabled)” state. 
+
+===== PAGE 17 =====
+Revision 2.0 
+- 18 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+3. Reset itself and set the Reset Completed Indicator in the CCI Data Structure. 
+4. The OPM shall poll for the Reset Completed Indicator in the CCI Data Structure. 
+When an asynchronous event occurs on one or more of the connectors, then the PPM shall:  
+1. Update the CCI and STATUS Data Structures. 
+2. If the corresponding notification was enabled by the OPM, then notify the OPM. 
+Once the OPM is notified of either a command completion and/or an asynchronous event it shall: 
+1. Read the CCI and optionally the STATUS Data Structures. 
+2. It shall send any other commands it needs to get details on the event. 
+3. Acknowledge the notification via the ACK_CC_CI (Acknowledge Command Completion and/or 
+Change Indication) command. The only notification that is not acknowledged by the OPM is 
+the command completion notification for the ACK_CC_CI or the PPM_RESET command. 
+
+===== PAGE 18 =====
+Revision 2.0 
+- 19 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+4.1 PPM State Machine 
+Figure 4-1  PPM State Machine (Core) 
+PPM Idle 
+(Notification 
+disabled)
+Process Command
+Clear Command 
+Pending
+PPM Idle 
+(Notification 
+enabled)
+OPM Command Completed 
+Acknowledge (optionally set 
+Connector Change Indicator) 
+ Send ACK_CC_CI command
+Process Asynch 
+Event Ack 
+Completion
+Process Connector Asynch 
+Event Completion 
+(clear Asynch Event 
+Pending)
+Wait for Asynch 
+Event Ack
+Asynch Event Pending
+Command Pending from 
+OPM, PPM reset 
+Command Completed indicator
+Wait for 
+Command 
+Completion 
+Acknowledge
+Process Command 
+Completion 
+Acknowledge
+PPM send Notification 
+to OPM with Acknowledge 
+Command Indicator set
+Asynch Event Pending
+If notification is disabled, no 
+Notification sent to OPM  
+Immediate completion – 
+If Notification is enabled, update CCI
+Command Completed Indicator, 
+Send Notification to OPM
+OPM set Connector Change 
+Indicator and send 
+ACK_CC_CI to PPM
+PPM send Notification
+ to OPM with Acknowledge 
+Command Indicator set
+B
+Set Notification Enable 
+Command received from OPM
+Command received from 
+OPM, PPM reset Indicator 
+Command indicator
+A
+Asynch Event detected
+Asynch Event detected
+Asynch Event detected
+Aync event detected
+Command received 
+from OPM
+PPM Busy
+PPM not ready for 
+receiving Command 
+from OPM
+PPM ready for receiving 
+Command from OPM
+PPM not ready for 
+receiving Command 
+from OPM
+PPM ready for 
+receiving Command 
+from OPM
+C
+PPM update CCI, Connector Status,
+send send Notification to OPM
+Command received 
+from OPM
+Processing 
+Command
+Delay completion – 
+If Notification is enabled, PPM will set
+ CCI Busy Indicator and send Notification
+ to OPM (if notification is enabled)
+Update CCICommand 
+Completed Indicator Or 
+Cancel Completed indicator 
+Send Notification to OPM
+OPM set Connector 
+Change Indicator and 
+Command Change Indicator
+If Cancel Command is
+ received from OPM
+PPM attempt to cancel 
+existing command; and 
+process Cancel command as 
+new command
+Previous Command cancelled
+Cancel is current command – 
+Cancel Completed Indicator to 
+be set when Cancel command 
+completed
+Asynch Event detected
+Cancel Command dropped
+If Command Received 
+is not Set Notification 
+Enable Command
+D
+ 
+
+===== PAGE 19 =====
+Revision 2.0 
+- 20 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Figure 4-2  PPM State Machine (Extended) 
+PPM update Asynch 
+Event Pending
+A
+Return to 
+previous 
+state
+PPM update 
+Command Pending
+B
+Return to 
+previous 
+state
+PPM set Command 
+Pending
+C
+PPM will set CCI Busy 
+Indicator and send 
+Notification to OPM if 
+notification is enabled 
+If No Command
+Pending
+Return to 
+caller
+PPM will cancel existing 
+command, new command 
+is Cancel command
+If Command Pending and the 
+current command is Cancel
+On completion PPM 
+set PPM RESET 
+Completion CCI
+D
+PPM_RESET
+ 
+
+===== PAGE 20 =====
+Revision 2.0 
+- 21 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+4.2 OPM State Machine 
+Figure 4-3  OPM State Machine 
+ 
+OPM Idle
+OPM wait for 
+command 
+completion
+Return to 
+caller
+Wait for 
+Notification
+OPM process 
+connector 
+change
+OPM wait for 
+ACK Command 
+Indicator
+Connector Change Pending set
+Send associated command
+PPM set ACK Command Indicator 
+to indicate ACK_CC_CI command 
+Being completed
+Acknowledge connector 
+Change by update CCA and
+send ACK_CC_CI command
+If command is not  PPM RESET 
+Send command
+OPM Process 
+command 
+completion
+Acknowledge Command Completion 
+and any pending connector change
+  by update CCA and send 
+ACK_CC_CI command
+Receive Notification from PPM with CCI 
+Command Completed Indicator set
+and 
+Cancel Completed Indicator set 
+if the command was a Cancel Command
+Receive CCI with 
+Connector Change Indicator 
+Set from PPM
+Delay Completion –
+Receive Notification from 
+PPM with CCI Busy Indicator set
+A
+OPM update 
+connector change 
+pending
+A
+OPM Cancel 
+present 
+command
+If PPM responded with Busy Indicator
+and
+OPM determines that it needs to cancel
+OPM sent PPM_RESET, PPM will complete 
+PPM_RESET which results in Notification Disabled.
+PPM will set the CCI Reset Completed
+Indicator without sending notification.
+OPM send Cancel command
+OPM wait for 
+Reset Completed 
+Indicator in CCI
+If command is  PPM RESET 
+Send command
+Reset Completed Indicator Set
+ 
+4.3 PPM Initialization 
+The PPM is expected to function without any OS interaction. On completion of internal initialization 
+the PPM shall be in the “PPM Idle (Notifications Disabled)/” state. The PPM shall not notify the OPM 
+until the OPM enables one or more notifications via the SET_NOTIFICATION_ENABLE command. On 
+successful completion of the SET_NOTIFICATION_ENABLE command the PPM shall transition to the 
+“PPM Idle (Notifications Enabled)” state. 
+The only commands the PPM is required to process in the “PPM Idle (Notifications Disabled)” state 
+are SET_NOTIFICATION_ENABLE and PPM_RESET. 
+
+===== PAGE 21 =====
+Revision 2.0 
+- 22 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Not all notifications are required to be supported by the PPM. Hence, the OPM shall first enable only 
+the “Command Completed” notification, query the PPM for supported notifications using the 
+GET_CAPABILITY command, and then enable the rest of the supported notifications. Alternatively, 
+the OPM may choose to enable only those notifications that this specification requires the PPM to 
+support. 
+An example of the PPM Initialization flow is given below:  
+1. Optionally send a PPM_RESET. 
+2. Enable the “Command Completed” notification. 
+3. Determine platform capability by sending GET_CAPABILITY command.  
+a. Indicates the number of connectors supported by the PPM. 
+b. Indicates the notifications supported by the PPM. 
+4. Enable as many of the notifications supported by the PPM as needed by sending a 
+SET_NOTIFICATION_ENABLE command. 
+5. For each of the connectors, the OPM sends GET_CONNECTOR_CAPABILITY command to 
+determine the capabilities of each connector. 
+6. If Alternate Modes are supported by the Platform and the connector, the OPM can use the 
+GET_ALTERNATE_MODES on each connector to determine the Alternate Modes supported by 
+the PPM. Then, the OPM can use the GET_CAM_SUPPORTED to determine the Alternate 
+Modes supported by each connector. 
+7. If there is a device connected (indicated by the Connector Change Indicator) on a 
+connector, the OPM can use the GET_ALTERNATE_MODES (Recipient field equal to SOP’, 
+SOP’’ and SOP) to determine the Alternate Modes supported by the cable and the connected 
+device respectively. 
+8. If additional information about the cable is needed and the PPM supports it, OPM can use the 
+GET_CABLE_PROPERTY command to determine the same. 
+NOTE: The Result of #5, #6, #7 and #8 can be used to create an Alternate Mode support bit 
+map of the current system configuration (Platform/connector/cable/device). 
+9. The OPM can use the GET_CURRENT_CAM command to determine the current Alternate 
+Mode that a connector is operating in. 
+10. The OPM can use the SET_NEW_CAM to set connector in new Alternate Mode, if needed and 
+the PPM supports it. 
+4.4 PPM Suspend/Resume 
+This Suspend/Resume behavior is dependent on the underlying method (PCIe/ACPI/I 2C etc.) used to 
+interface with the PPM and hence this specification does not define the behavior of the OPM/PPM 
+during Suspend/Resume. 
+4.5 PPM Controller Commands 
+This section describes each of the commands that an OPM may send to the PPM and the 
+requirements of the PPM when it receives the command. It also indicates in the title of the command 
+whether support for the command is required or optional. An (R) at the end stands for “Required” 
+and (O) stands for “Optional”. Certain notifications and fields in the data structures are also 
+optional, and are indicated similarly. 
+4.5.1 PPM RESET (R) 
+This command is used to reset the PPM. It may be sent at any time by the OPM to the PPM. Note that, 
+if the OPM wants to reset the connectors on the PPM then it shall perform a CONNECTOR_RESET on 
+each individual connector before sending the PPM a PPM_RESET. The format of the CONTROL Data 
+Structure for this command is given in Table 4-1. 
+
+===== PAGE 22 =====
+Revision 2.0 
+- 23 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-1: PPM_RESET Command 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to PPM_RESET. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+48 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-2. 
+ 
+ 
+Table 4-2: PPM_RESET Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+Set to 0x00. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 1b. The PPM shall clear this field on reception of 
+the next command from the OPM. 
+28 
+Busy Indicator 
+1 
+Set to 0b. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+Set to 0b. 
+31 
+Command 
+Completed 
+Indicator 
+1 
+Set to 0b. 
+NOTE: The OPM shall poll this Data Structure to determine when the PPM completes the PPM_RESET 
+command. 
+4.5.2 CANCEL (R) 
+This command is used to cancel a command previously sent to the PPM. The OPM shall only send 
+this command if it received a response with the CCI Busy Indicator set for the previous command it 
+sent. If the PPM has already completed the command by the time it received the CANCEL command, 
+it shall drop the CANCEL command. 
+The format of the CONTROL Data Structure for this command is given in Table 4-3. 
+
+===== PAGE 23 =====
+Revision 2.0 
+- 24 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-3: CANCEL Command 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to CANCEL. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+48 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-4. 
+Table 4-4: CANCEL Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+9 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 1b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+Set to 0b. 
+31 
+Command 
+Completed 
+Indicator 
+1 
+Set to 1b. 
+ 
+4.5.3 Connector Reset (R) 
+This command is used to reset the connector specified in the command. The PPM shall send a 
+command completion once it starts the Reset process and send an Asynchronous notification after 
+the Reset process is completed on the connector.  
+There are two options: 
+1) Hard reset. On successful completion of a Connect Reset, the connector shall go through a 
+disconnect-connect sequence. 
+
+===== PAGE 24 =====
+Revision 2.0 
+- 25 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+If a USB Type-C charger is connected to the connector being reset and if there is no other power 
+source (e.g. Dead Battery condition), then the PPM shall fail the Connector Reset request. The 
+OPM can determine the cause of the failure by reading Bit 5 of Get Error Status Command.  
+2) Data Reset. This command is used to reset the USB data connection and exit all Alternative 
+Modes with a Port Partner while preserving the power on VBUS. Data Reset follows the 
+behavior of Data_Reset Message from [USBPD]. A Port that supports USB4 capability shall 
+support this command. A Port that does not support USB4 may not implement Data_Reset. In 
+this case the PPM/LPM shall set the Not Supported indicator to 1.  
+The PPM/LPM shall set the Command Completed Indicator within tSenderResponse + 
+tDataReset + LPM_BUSY_ATOMIC_TIME upon success, where tSenderResponse and 
+tDataReset commands are defined in [USBPD]. Otherwise, the PPM/LPM sets the Error 
+Indicator.  
+The format of the CONTROL Data Structure for this command is given in Table 4-5. 
+Table 4-5: CONNECTOR_RESET Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to CONNECTOR_RESET. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field shall be set to the connector being reset. 
+23 
+Reset Type 
+1 
+ 
+Field Value 
+Reset Type 
+0 
+Hard Reset (Default) 
+1 
+Data Reset  
+24 
+Reserved 
+40 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-6. 
+
+===== PAGE 25 =====
+Revision 2.0 
+- 26 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-6: CONNECTOR_RESET Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b 
+24 
+FW Update 
+Request Indicator 
+1 
+Set to 0b 
+25 
+Not Supported 
+Indicator 
+1 
+If a port does not support USB4, may set this field to 1. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command 
+Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the PPM 
+shall set this field to 1b. 
+31 
+Command 
+Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+4.5.4 Acknowledge Command Completion and/or Change Indication (R) 
+This command is used to acknowledge to the PPM that the OPM received and processed a Command 
+Completion and/or a Connector Change Indication. The OPM acknowledges either the Command 
+Completion or the Connector Change or both by setting the appropriate fields in the CONTROL Data 
+Structure. The format of the CONTROL Data Structure for this command is given in Table 4-7. 
+
+===== PAGE 26 =====
+Revision 2.0 
+- 27 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-7: ACK_CC_CI Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to ACK_CC_CI. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Change 
+Acknowledge 
+1 
+The OPM shall this field to a one to acknowledge a 
+connector change that occurred on the connector 
+indicated by the PPM in the CCI Data Structure. 
+17 
+Command 
+Completed 
+Acknowledge 
+1 
+The OPM shall set this field to a one to acknowledge that 
+a command completed. 
+18 
+Reserved 
+46 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-8. 
+Table 4-8: ACK_CC_CI Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+Set to 0x00. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b 
+24 
+FW Update 
+Request Indicator 
+1 
+Set to 0b 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. 
+29 
+Acknowledge 
+Command 
+Indicator 
+1 
+Set to 1b. 
+30 
+Error Indicator 
+1 
+Set to 0b. 
+31 
+Command 
+Completed 
+Indicator 
+1 
+Set to 0b. 
+ 
+4.5.5 Set Notification Enable (R) 
+This command is used to set the list of asynchronous events that the PPM may send notifications 
+about to the OPM. The OPM may update the list at any time. The format of the CONTROL Data 
+Structure for this command is given in Table 4-9. 
+
+===== PAGE 27 =====
+Revision 2.0 
+- 28 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+The OPM shall not attempt to enable any notifications that the PPM does not support. Table 4-9 
+indicates which notifications are required and which are optional using a convention similar to that 
+used for commands in this specification. 
+NOTE: If any notification is enabled, it is imperative that the Command Completed notification is also 
+enabled. 
+Table 4-9: SET_NOTIFICATION_ENABLE Command 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to SET_NOTIFICATION_ENABLE. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Notification 
+Enable 
+17 
+The list of notifications that the OPM wants to Enable.  
+Bit 
+Notification Enabled when Set to 1 
+0 
+Command Completed (R) 
+1 
+External Supply Change (O) 
+2 
+Power Operation Mode Change (R) 
+3 
+Attention (O) 
+4 
+LPM FW Update Request From Port 
+Partner(O) 
+5 
+Supported Provider Capabilities Change (O) 
+6 
+Negotiated Power Level Change (O) 
+7 
+PD Reset Complete (O) 
+8 
+Supported CAM Change (O) 
+9 
+Battery Charging Status Change (R)  
+10 
+Security Request from Port Partner(O) 
+11 
+Connector Partner Change (R) 
+12 
+Power Direction Change (R) 
+13 
+Set Re-timer Mode(O) 
+14 
+Connect Change (R) 
+15 
+Error (R) 
+16 
+Sink Path Status Change(R) 
+33 
+Reserved 
+31 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-10. 
+
+===== PAGE 28 =====
+Revision 2.0 
+- 29 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-10: SET_NOTIFICATION_ENABLE Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update 
+Request Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. 
+29 
+Acknowledge 
+Command 
+Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command 
+Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+4.5.6 Get Capability (R) 
+This command is used to get the PPM capabilities. The format of the CONTROL Data Structure for 
+this command is given in Table 4-11. 
+Table 4-11: GET_CAPABILITY Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_CAPABILITY. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+48 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-12. 
+
+===== PAGE 29 =====
+Revision 2.0 
+- 30 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-12: GET_CAPABILITY Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+If successful set to 0x10 else set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update 
+Request Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command 
+Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command 
+Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+If the command completed successfully then the PPM shall set the MESSAGE IN Data Structure as 
+described in Table 4-13.  
+
+===== PAGE 30 =====
+Revision 2.0 
+- 31 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-13: GET_CAPABILITY Data 
+Offset 
+(Bits) 
+Field 
+ 
+Size 
+(Bits) 
+Description 
+0 
+bmAttributes 
+32 
+Bitmap encoding of supported PPM features. See Table 
+4-14 for a description of each bit. 
+32 
+bNumConnectors 
+7 
+This field indicates the number of Connectors that this 
+PPM supports. 
+A value of zero is illegal in this field. 
+39 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+40 
+bmOptionalFeatures 
+24 
+Bitmap encoding indicating which optional features are 
+supported by the PPM. This field is described in detail 
+in Section4.6. 
+64 
+bNumAltModes 
+8 
+This field indicates the number of Alternate Modes that 
+this PPM supports. 
+A value of zero in this field indicates that the PPM does 
+not support Alternate Modes. 
+The complete list of Alternate Modes supported by the 
+PPM can be obtained using the GET_ALTERNATE_MODE 
+command. 
+The maximum number of Alternate Modes a PPM can 
+support is limited to MAX_NUM_ALT_MODE. 
+72 
+Reserved 
+8 
+Reserved and shall be set to zero. 
+80 
+bcdBCVersion 
+16 
+Battery Charging Specification Release Number in 
+Binary-Coded Decimal (e.g., V1.20 is 120H).  This field 
+shall only be valid if the device indicates that it 
+supports BC in the bmAttributes field. 
+96 
+bcdPDVersion 
+16 
+USB Power Delivery Specification Revision Number in 
+Binary-Coded Decimal (e.g. Revision 3.0 is 300h).  This 
+field shall only be valid if the device indicates that it 
+supports PD in the bmAttributes field. 
+112 
+bcdUSBTypeCVersion 
+16 
+USB Type-C Specification Release Number in Binary-
+Coded Decimal (e.g. Release 2.0 is 200h). This field 
+shall only be valid if the device indicates that it 
+supports USB Type-C in the bmAttributes field. 
+ 
+ 
+ 
+
+===== PAGE 31 =====
+Revision 2.0 
+- 32 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-14: bmAttributes Field Description 
+Bit 
+Description 
+0 
+Disabled State Support 
+This bit shall be set to one to indicate this platform supports the Disabled State 
+as defined in Section 4.5.2.2.1 in the [USBTYPEC]. 
+1 
+Battery Charging 
+This bit shall be set to one to indicate this platform supports the Battery 
+Charging Specification as per the value reported in the bcdBCVersion field. 
+2 
+USB Power Delivery 
+This bit shall be set to one to indicate this platform supports the USB Power 
+Delivery Specification as per the value reported in the bcdPDVersion field. 
+5:3 
+Reserved  
+Shall be set to zero. 
+6 
+USB Type-C Current 
+This bit shall be set to one to indicate this platform supports power 
+capabilities defined in the USB Type-C Specification as per the value reported 
+in the bcdUSBTypeCVersion field. 
+7 
+Reserved 
+Shall be set to zero. 
+15:8 
+bmPowerSource 
+At least one of the following bits 8, 10 and 14 shall be set to indicate which 
+power sources are supported. 
+Bit 
+Description 
+8 
+AC Supply 
+9 
+Reserved and shall be set to zero. 
+10 
+Other 
+13:1
+1 
+Reserved and shall be set to zero. 
+14 
+Uses VBUS 
+15 
+Reserved and shall be set to zero. 
+31:16 
+Reserved 
+Shall be set to zero. 
+ 
+4.5.7 Get Connector Capability (R) 
+This command is used to get the capabilities of a connector. The format of the CONTROL Data 
+Structure for this command is given in Table 4-15.  
+
+===== PAGE 32 =====
+Revision 2.0 
+- 33 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-15: GET_CONNECTOR_CAPABILITY Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_CONNECTOR_CAPABILITY. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field indicates the connector whose capabilities 
+are to be retrieved. 
+A value of zero in this field is illegal. 
+23 
+Reserved 
+41 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-16. 
+Table 4-16: GET_CONNECTOR_CAPABILITY Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+If successful set to 0x04 else set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+If the command completed successfully then the PPM shall set the MESSAGE IN Data Structure as 
+described in Table 4-17.  
+
+===== PAGE 33 =====
+Revision 2.0 
+- 34 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-17: GET_CONNECTOR_CAPABILTY Data 
+Offset 
+(Bits) 
+Field 
+ 
+Size 
+(Bits) 
+Description 
+0 
+Operation Mode 
+8 
+This field shall indicate the mode that the connector 
+can support.  
+Note: Additional capabilities are described in the 
+Extended Operation Mode field. 
+Bit 
+Meaning 
+0 
+Rp only 
+1  
+Rd only 
+2 
+DRP (Rp/Rd) 
+3 
+Analog Audio Accessory Mode 
+(Ra/Ra) 
+4 
+Debug Accessory Mode (Rd/Rd) 
+5 
+USB2 
+6 
+USB3 
+7 
+Alternate Mode 
+8 
+Provider 
+1 
+This bit is valid only when the operation mode is DRP 
+or Rp only. This bit shall be set to one if the connector 
+is capable of providing power on this connector. [Either 
+PD, USB Type-C Current or BC 1.2) 
+9 
+Consumer 
+1 
+This bit is valid only when the operation mode is DRP 
+or Rd only. This bit shall be set to one if the connector 
+is capable of consuming power on this connector.  
+[Either PD, USB Type-C Current or BC 1.2) 
+10 
+Swap to DFP  
+1 
+This bit is valid only when the operation mode is DRP 
+or Rp only or Rd only. This bit shall be set to one if the 
+connector is capable of accepting swap to DFP 
+11 
+Swap to UFP 
+1 
+This bit is valid only when the operation mode is DRP 
+or Rp only or Rd only. This bit shall be set to one if the 
+connector is capable of accepting swap to UFP 
+12 
+Swap to SRC 
+1 
+This bit is valid only when the operation mode is DRP. 
+This bit shall be set to one if the connector is capable of 
+accepting swap to SRC 
+13 
+Swap to SNK 
+1 
+This bit is valid only when the operation mode is DRP. 
+This bit shall be set to one if the connector is capable of 
+accepting swap to SNK 
+14 
+Extended Operation 
+Mode 
+8 
+ 
+Bit 
+Meaning 
+0 
+USB4 V1 
+1-7 
+Reserved 
+22 
+Miscellaneous 
+Capabilities 
+4 
+ 
+Bit 
+Feature 
+0 
+FW Update 
+1  
+Security 
+2 
+Reserved 
+3 
+Reserved 
+
+===== PAGE 34 =====
+Revision 2.0 
+- 35 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+26 
+Reverse Current 
+Protection Support 
+1 
+This is debug level information. This bit shall be set to 
+one if the LPM supports this feature. Otherwise, this bit 
+shall be set to zero 
+27 
+Reserved 
+5 
+Set to zero. 
+ 
+4.5.8 Set CC Operation Mode (O) 
+This command is used to set the CC operation mode that the OPM wants the connector to operate at. 
+The CC operation mode set by the OPM shall be a subset of the supported operation modes that the 
+PPM reported that the connector can operate at. The effect of this command is to change the USB 
+Type-C state machine that the connector shall operate under. 
+The value set by this command gets reset when the PPM is reset. If the connector supports being a 
+DRP, the default value on reset is DRP. The format of the CONTROL Data Structure for this command 
+is given in Table 4-18. 
+Table 4-18: SET_CCOM Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to SET_CCOM. 
+8 
+Data Length 
+8 
+This field shall be set to zero. 
+16 
+Connector Number 
+7 
+This field indicates the connector whose CC operational 
+mode is to be modified. 
+A value of zero in this field is illegal. 
+23 
+CC Operation Mode 
+3 
+Bit 
+Meaning 
+0 
+If this bit is set then the connector 
+shall operate as Rp Only.  
+1 
+If this bit is set then the connector 
+shall operate as Rd Only. 
+2 
+If this bit is set then the connector 
+shall operate as a DRP. 
+It is illegal for the OPM to set all these bits to zero. 
+These bits are valid only if Get Connector Capability 
+returns DRP. 
+26 
+Reserved 
+38 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-19. 
+
+===== PAGE 35 =====
+Revision 2.0 
+- 36 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-19: SET_CCOM Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+4.5.9 Set USB Operation Role (R) 
+This command is used to set the USB operation role that the OPM wants the connector to operate at, 
+for the current connection. If the connector does not have an active connection, this command has 
+no effect and the command should be failed. If the connector is already in the operation role that is 
+being requested, the command should be completed successfully. If the connector does not support 
+the role requested, this command has no effect and should be failed. 
+The USB operation role set by the OPM shall be compatible with the current operation mode. If the 
+operation mode is DRP, bit 2 will denote whether connector will accept any data role swaps that 
+may be initiated by the partner.  
+The execution of this command might require PPM to initiate a data role swap. The PPM might 
+achieve the role swap by using the PD role swap mechanism. The successful completion of this 
+command indicates that a successful connection was established in the new operation mode. If the 
+change of the operation mode did not result in a successful connection, the command should return 
+an error. If the command returns error for any reason, the CC operation mode should remain 
+unchanged. Note that if the execution of the command resulted in a successful data role swap, it 
+should not result in a connector status change notification.  
+The value set by this command gets reset when either PPM is reset or is power cycled or the remote 
+device gets detached.  
+
+===== PAGE 36 =====
+Revision 2.0 
+- 37 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+This command will return error in these cases – Port Partner rejected Swap, Hard reset occurred 
+while performing this command, or PPM detects policy conflict and sets the Error Information field 
+to PPM Policy Conflict.  
+The format of the CONTROL Data Structure for this command is given in Table 4-20. 
+Table 4-20: SET_UOR Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to SET_UOR. 
+8 
+Data Length 
+8 
+This field shall be set to zero. 
+16 
+Connector Number 
+7 
+This field indicates the connector whose USB 
+operational mode is to be modified. 
+A value of zero in this field is illegal. 
+23 
+USB Operation Role 
+3 
+Bit 
+Meaning 
+0 
+If this bit is set then the connector 
+shall initiate swap to DFP if not 
+already operating in DFP mode. 
+1 
+If this bit is set then the connector 
+shall initiate swap to UFP if not 
+already operating in UFP mode. 
+2 
+If this bit is set then the connector 
+shall accept role swap change 
+requests from the port partner.  
+If this bit is cleared then connector 
+shall reject Role Swap change 
+requests from the port partner. 
+It is illegal for the OPM to set/clear Bit0 and Bit1 at the 
+same time. This command is valid only if connector 
+supports PD. 
+26 
+Reserved 
+38 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-21. 
+
+===== PAGE 37 =====
+Revision 2.0 
+- 38 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-21: SET_UOR Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+4.5.10 Set Power Direction Role (R) 
+This command is used to set the Power direction that the OPM wants the connector to operate at, for 
+the current connection. If the connector does not have an active connection, or the partner is not 
+PD-capable, this command has no effect and the command should be failed. If the power direction is 
+already the one that is being requested the command should be completed successfully. If the 
+connector does not support the role requested, this command has no effect and should be failed. The 
+default behavior prior to execution of this command is to accept power swaps. 
+The execution of this command might require PPM to initiate a power role swap. If the power role 
+swap fails for any reason, the command returns and error and the power direction should remain 
+unchanged. Note that if the execution of the command resulted in a successful power role swap, it 
+should not result in a connector status change notification.  
+The value set by this command gets reset when either PPM is reset or is power cycled or the remote 
+device gets detached. The format of the CONTROL Data Structure for this command is given in Table 
+4-22. 
+
+===== PAGE 38 =====
+Revision 2.0 
+- 39 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-22: SET_PDR Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to SET_PDR. 
+8 
+Data Length 
+8 
+This field shall be set to zero. 
+16 
+Connector Number 
+7 
+This field indicates the connector whose Power 
+Direction Role is to be modified. 
+A value of zero in this field is illegal. 
+23 
+Power Direction Role 
+3 
+Bit 
+Meaning 
+0 
+If this bit is set then the connector 
+shall initiate swap to Source, if not 
+already operating as Source 
+1 
+If this bit is set then the connector 
+shall initiate swap to Sink, if not 
+already operating as Sink 
+2 
+If this bit is set then the connector 
+shall accept power swap change 
+requests from the port partner.  
+If this bit is cleared then the 
+connector shall reject power swap 
+change requests from the port 
+partner 
+It is illegal for the OPM to set all these bits to zero. 
+26 
+Reserved 
+38 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-23. 
+
+===== PAGE 39 =====
+Revision 2.0 
+- 40 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-23: SET_PDR Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+4.5.11 Get Alternate Modes (O) 
+This command is used to get the Alternate Modes that the Connector/Cable/Attached Device is 
+capable of supporting. If the Connector/Cable/Attached device does not support the number of 
+Alternate Modes requested, starting from the value in the Alternate Mode offset field, it shall return 
+only (six times the number of Alternate Mode) bytes to report the number of Alternate Modes it 
+supports. 
+The format of the CONTROL Data Structure for this command is given in Table 4-24. 
+Example flow for a connector that supports three alternate modes: 
+1. OPM sends GET_ALTERNATE_MODES to the connector to query the first two alternate 
+modes. Recipient = 0. Alternate Mode Offset = 0. Number of Alternate Modes = 1. 
+2. PPM returns SVID[0], MID[0], SVID[1], MID[1]. Data length = 0xC (96 bits in 
+GET_ALTERNATE_MODES_DATA = 12 bytes) 
+3. OPM sends GET_ALTERNATE_MODES again to the connector to query the next two alternate 
+modes. Recipient = 0. Alternate Mode Offset = 2. Number of Alternate Modes = 1. 
+4. PPM returns SVID[2], MID[2] and leaves the other data fields blank. Data length = 0x6 (48 
+bits in GET_ALTERNATE_MODES_DATA = 6 bytes). 
+
+===== PAGE 40 =====
+Revision 2.0 
+- 41 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+ 
+Table 4-24: GET_ALTERNATE_MODES Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_ALTERNATE_MODES. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Recipient 
+3 
+Value 
+Meaning 
+0 
+Connector 
+1 
+SOP 
+2 
+SOP’ 
+3 
+SOP” 
+4-7 
+Reserved. Shall be set to zero. 
+19 
+Reserved 
+5 
+Reserved and shall be set to zero. 
+24 
+Connector Number 
+7 
+This field shall be set to the connector being queried.  
+31 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+32 
+Alternate Mode Offset 
+8 
+Starting offset of the first Alternate Mode to be 
+returned. 
+40 
+Number of Alternate 
+Modes 
+2 
+Number of Alternate Modes to return starting from the 
+Alternate Mode Offset. The number of Alternate Modes 
+to return is the value in this field plus 1. The maximum 
+value of this field is 1. 
+42 
+Reserved 
+22 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-25. 
+
+===== PAGE 41 =====
+Revision 2.0 
+- 42 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-25: GET_ALTERNATE_MODES Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector 
+then the PPM shall set this field to the connector 
+number on which the change occurred. 
+8 
+Data Length 
+8 
+If successful, set to the number of bytes returned in 
+GET_ALTERNATE_MODES Data up to 
+MAX_DATA_LENGTH. Else set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+If the command completed successfully then the PPM shall set the MESSAGE IN Data Structure as 
+described in Table 4-26. 
+Table 4-26: GET_ALTERNATE_MODES Data 
+Offset 
+(Bits) 
+Field 
+ 
+Size 
+(Bits) 
+Description 
+0 
+SVID[0] 
+16 
+Standard or Vendor ID. 
+16 
+MID[0] 
+32 
+Mode ID for associated with the above SVID. 
+48 
+SVID[1] 
+16 
+Standard or Vendor ID (If supported). 
+64 
+MID[1] 
+32 
+Mode ID for associated with the above SVID.  
+ 
+4.5.12 Get Connector Alternate Modes Supported (O) 
+This command is used to get the list of Alternate Modes that are currently supported on the 
+connector identified by this command. This shall be a subset of the complete list of Alternate Modes 
+that the Connector is capable of supporting if the Alternate Mode resources are being used by some 
+other connector and are not available currently for this connector. The complete list of Alternate 
+Modes that the Connector is capable of supporting is returned by GET_ALTERNATE_MODES with 
+Connector as Recipient. For this command, the list is returned as a bit vector with one bit per 
+
+===== PAGE 42 =====
+Revision 2.0 
+- 43 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Alternate Mode supported in the order that they were returned by the Connector in response to the 
+GET_ALTERNATE_MODES commands. The PPM shall return floor((Number of Alternate Modes + 
+7)/8) number of bytes to the OPM in response to this command. The format of the CONTROL Data 
+Structure for this command is given in Table 4-27. 
+Table 4-27: GET_CAM_SUPPORTED Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_CAM_SUPPORTED. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field shall be set to the connector being queried. 
+23 
+Reserved 
+41 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-28. 
+Table 4-28: GET_CAM_SUPPORTED Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+If successful set to ((Number of Alternate Modes Mod 8) 
++ 1) else set to 0x00. 
+16 
+Reserved 
+9 
+Reserved and shall be set to zero. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+If the command completed successfully then the PPM shall set the MESSAGE IN Data Structure as 
+described in Table 4-29.  
+
+===== PAGE 43 =====
+Revision 2.0 
+- 44 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-29: GET_CAM_SUPPORTED Data 
+Offset 
+(Bits) 
+Field 
+ 
+Size 
+(Bits) 
+Description 
+0 
+bmAlternateModeSuppported 
+N 
+If an Alternate Mode is supported then that bit 
+position shall be set to one. Else it shall be set to 
+zero. 
+N 
+ZeroBits 
+M 
+If (N Mod 8 == 0) then M = 0, else M = (8 - (N 
+Mod 8)). 
+The PPM shall set these bits to zero. 
+  
+4.5.13 Get Current Connector Alternate Mode (O) 
+This command is used to get the current Alternate Mode that the connector is operating in. The 
+format of the CONTROL Data Structure for this command is given in Table 4-30. 
+Table 4-30: GET_CURRENT_CAM Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_CURRENT_CAM. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field shall be set to the connector being queried. 
+23 
+Reserved 
+41 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-31. 
+
+===== PAGE 44 =====
+Revision 2.0 
+- 45 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-31: GET_CURRENT_CAM Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+If successful, set to the number of Alternate Modes that 
+the connector is currently operating in. Else set to 
+0x00.  
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+If the command completed successfully then the PPM shall set the MESSAGE IN Data Structure as 
+described in Table 4-32. The GET_CURRENT CAM Data structure shall contain the same number of 
+Current Alternate Mode offsets as given in the Data Length field of the GET_CURRENT_CAM Status.    
+
+===== PAGE 45 =====
+Revision 2.0 
+- 46 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-32: GET_CURRENT_CAM Data 
+Offset 
+(Bits) 
+Field 
+ 
+Size 
+(Bits) 
+Description 
+0 
+Current Alternate 
+Mode[0] 
+8 
+First offset into the list of Alternate Modes that the 
+connector is currently operating in. 
+This is an offset into the list of Alternate Modes 
+supported by the PPM. If the connector is not operating 
+in an alternate mode, the PPM shall set this field to 
+0xFF. 
+8 
+Current Alternate 
+Mode[1]  
+8 
+Second offset into the list of Alternate Modes that the 
+connector is currently operating in (if connector is 
+currently operating in multiple Alternate Modes). 
+16 
+… 
+varies 
+… 
+N * 8 
+Current Alternate 
+Mode[N] 
+8 
+Final offset into the list of Alternate Modes that the 
+connector is currently operating in (if connector is 
+currently operating in multiple Alternate Modes). 
+ 
+4.5.14 Set New Connector Alternate Mode (O) 
+This command is used to set the new Alternate Mode that the OPM wants the PPM to operate in. The 
+PPM shall respond with “PPM Busy” on reception of this command if it will take longer than 
+MIN_TIME_TO_RESPOND_WITH_BUSY ms to complete the same. The format of the CONTROL Data 
+Structure for this command is given in Table 4-33. 
+Table 4-33: SET_NEW_CAM Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to SET_NEW_CAM. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field shall be set to the connector being queried. 
+23 
+EnterOrExit 
+1 
+This field shall be set to one if the OPM wants to enter 
+this Alternate Mode. 
+This field shall be set to zero if the OPM wants to exit 
+this Alternate Mode. 
+24 
+New CAM 
+8 
+This field shall be set to an offset into the list of 
+Alternate Modes that the OPM wants the connector to 
+operate in. 
+This shall be an offset into the list of Alternate Modes 
+supported by the PPM. 
+32 
+AMSpecific 
+32 
+This field shall be set by the OPM as per the 
+requirements of the Standard or Vendor specific 
+Alternate Mode. For example, if the Alternate Mode 
+being changed is the DP Alternate Mode, then this field 
+shall be a byte in length and shall contain the 
+configuration within the DP Alternate Mode that the 
+OPM wants the connector to operate in. 
+NOTE: A command to enter an Alternate Mode that has already been entered is not an error and 
+similarly, a command to exit an Alternate Mode that has already been exited is not an error.  
+
+===== PAGE 46 =====
+Revision 2.0 
+- 47 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-34. 
+Table 4-34: SET_NEW_CAM Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the PPM 
+shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+4.5.15 Get PDOs (O) 
+This command is used to get the Sink or Source PDOs associated with the connector identified with 
+the command. For the connector, this command can be used to get the Source PDOs/Capabilities as 
+defined below: 
+• 
+Maximum Supported Source Capabilities 
+o 
+The Maximum Provider Capabilities that the Source can support. These wouldn’t 
+change for a connector. 
+• 
+Current Supported Source capabilities  
+o 
+The Provider Capabilities that the Source currently supports. These could change 
+dynamically and could be lower than the Maximum Source Capabilities if the system 
+is Reaching Power Budget Limit due to multiple connected Sinks or if the Power 
+Budget has been lowered due to it being unplugged from external power supply. 
+• 
+Advertised Source Capabilities 
+
+===== PAGE 47 =====
+Revision 2.0 
+- 48 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+o 
+The Provider Capabilities that are advertised by the Source during PD contract 
+negotiation. These could be lower due to the Cable’s current carrying capabilities. This 
+is only valid when a port partner is present. 
+In addition, this command can be used to return the Sink or Source PDOs of the device that is 
+connected to this connector. The format of the CONTROL Data Structure for this command is given 
+in Table 4-35. 
+Table 4-35: GET_PDOS Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_PDOS. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field shall be set to the connector being queried. 
+23 
+Partner PDO 
+1 
+This field shall be set to one if the OPM wants to 
+retrieve the PDOS of the device attached to the 
+connector. 
+24 
+PDO Offset 
+8 
+Starting offset of the first PDO to be returned. 
+Valid values are 0 through 7. Values 8 through 255 shall 
+not be used. 
+32 
+Number of PDOs 
+2 
+Number of PDOs to return starting from the PDO Offset. 
+The number of PDOs to return is the value in this field 
+plus 1. 
+34 
+Source or Sink PDOs 
+1 
+This field shall be set to one if the OPM wants to 
+retrieve the Source PDOs otherwise it wants to retrieve 
+the Sink PDOs. 
+35 
+Source Capabilities 
+Type 
+2 
+This field indicates the type of Source Capabilities 
+requested. This field is valid only if OPM sets Partner 
+PDO to 0 and Source or Sink PDOs to 1. 
+ 
+Value 
+Meaning 
+0 
+Current Supported Source 
+Capabilities 
+1 
+Advertised Capabilities 
+2 
+Maximum Supported Source 
+Capabilities 
+3 
+Not Used 
+37 
+Reserved 
+27 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-36. 
+
+===== PAGE 48 =====
+Revision 2.0 
+- 49 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-36: GET_PDOS Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector 
+then the PPM shall set this field to the connector 
+number on which the change occurred. 
+8 
+Data Length 
+8 
+Set to four times the number of PDOs returned. If not 
+successful, shall be set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+If the command completed successfully and the Data Length field is not 0x00 then the PPM shall set 
+the MESSAGE IN Data Structure as described in Table 4-37. 
+Table 4-37: GET_PDO Data 
+Offset 
+(Bits) 
+Field 
+ 
+Size 
+(Bits) 
+Description 
+0 
+PDO[0] 
+32 
+First PDO at PDO Offset. 
+32 
+PDO[1] 
+32 
+Next PDO (If present). 
+64 
+PDO[2] 
+32 
+Next PDO (If present). 
+96 
+PDO[3] 
+32 
+Next PDO (If present). 
+ 
+If the PPM receives an otherwise valid GET_PDOS Command for which the target cannot provide any 
+PDOs, it shall set the Error Indicator to 0b in the GET_PDOS Status and shall set the Data Length field 
+to 0. The PPM shall not return any GET_PDO data. 
+If the PPM receives a GET_PDOS Command in which the sum of the PDO Offset field and the Number 
+of PDOs field is greater than 7, it shall set the Error Indicator to 1b in the GET_PDOS Status and shall 
+set the Invalid Command Specific Parameters bit to 1b in the GET_ERROR_STATUS Data. 
+
+===== PAGE 49 =====
+Revision 2.0 
+- 50 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+If the PPM receives a GET_PDOS Command with the Partner PDO field set to 1 when no PD device is 
+attached, it shall set the Error Indicator to 1b in the GET_PDOS Status and shall set the Incompatible 
+Connector Partner bit to 1b in the GET_ERROR_STATUS Data. 
+If the PPM receives a GET_PDOS command with the Partner PDO field set to 1 when no Connector 
+partner is present, it shall set the Error Indicator to 1b in the GET_PDOS Status and shall set the CC 
+Communication Error bit to 1b in the GET_ERROR_STATUS Data. 
+If the PPM receives a GET_PDOS Command with the Partner PDOs field set to 0 that is inappropriate 
+for the target (e.g. requesting Source PDOs from a Sink-only target), it shall set the Error Indicator 
+to 1b in the GET_PDOS Status and shall set the Invalid Command Specific Parameters  bit to 1b in the 
+GET_ERROR_STATUS Data. 
+If the PPM receives a GET_PDOS Command with the Partner PDOs field set to 1 that is inappropriate 
+for the target (e.g. requesting Source PDOs from a Sink-only target), it shall set the Error Indicator 
+to 1b in the GET_PDOS Status and shall set the Incompatible Connector Partner bit to 1b in  the 
+GET_ERROR_STATUS Data. 
+4.5.16 Get Cable Property (O) 
+This command is used to get the Cable properties on the connector identified by this command. The 
+format of the CONTROL Data Structure for this command is given in Table 4-38. 
+Table 4-38: GET_CABLE_PROPERTY Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_CABLE_PROPERTY. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field shall be set to the connector on which the 
+cable is connected. 
+23 
+Reserved 
+41 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-39. 
+
+===== PAGE 50 =====
+Revision 2.0 
+- 51 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-39: GET_CABLE_PROPERTY Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector 
+then the PPM shall set this field to the connector 
+number on which the change occurred. 
+8 
+Data Length 
+8 
+If successful set to 0x05 else set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+If the command completed successfully then the PPM shall set the MESSAGE IN Data Structure as 
+described in Table 4-40.  
+
+===== PAGE 51 =====
+Revision 2.0 
+- 52 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-40: GET_CABLE_PROPERTY Data 
+Offset 
+(Bits) 
+Field 
+ 
+Size 
+(Bits) 
+Description 
+0 
+bmSpeedSupported 
+16 
+Bit 
+Description 
+1:0 
+Speed Exponent (SE). This field 
+defines the base 10 exponent times 3, 
+that shall be applied to the Speed 
+Mantissa (SM) when calculating the 
+maximum bit rate that this Cable 
+supports. 
+Value 
+Meaning 
+0 
+Bits per second 
+1 
+Kb/s 
+2 
+Mb/s 
+3 
+Gb/s 
+15:2 
+This field defines the mantissa that 
+shall be applied to the SE when 
+calculating the maximum bit rate. 
+16 
+bCurrentCapability 
+8 
+Return the amount of current the cable is designed for 
+in 50ma units. 
+24 
+VBUSInCable 
+1 
+The PPM shall set this field to a one if the cable has a 
+VBUS connection from end to end. 
+25 
+CableType 
+1 
+The PPM shall set this field to one if the cable is an 
+Active cable otherwise it shall set this field to zero if 
+the cable is a Passive cable. 
+26 
+Directionality 
+1 
+The PPM shall set this field to one if the lane 
+directionality is configurable else it shall set this field 
+to zero if the lane directionality is fixed in the cable. 
+27 
+Plug End Type 
+2 
+Value 
+Meaning 
+0 
+USB Type-A 
+1 
+USB Type-B 
+2 
+USB Type-C 
+3 
+Other (Not USB) 
+29 
+Mode Support 
+1 
+This field shall only be valid if the CableType field is 
+set to one. This field shall indicate that the cable 
+supports Alternate Modes. 
+The OPM can use the GET_ALTERNATE_MODE 
+command to get the list of modes this cable supports. 
+30 
+Reserved 
+2 
+Reserved and shall be set to zero. 
+32 
+Latency 
+4 
+See Table 6-28 in the [USBPD] for additional 
+information on the contents of this field. 
+36 
+Reserved 
+4 
+Reserved and shall be set to zero. 
+ 
+4.5.17 Get Connector Status (R) 
+This command is used to get the current status of the connector identified by this command. The 
+format of the CONTROL Data Structure for this command is given in Table 4-41. 
+
+===== PAGE 52 =====
+Revision 2.0 
+- 53 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-41: GET_CONNECTOR_STATUS Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_CONNECTOR_STATUS. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field shall be set to the connector on which the 
+cable is connected. 
+23 
+Reserved 
+41 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-42. 
+Table 4-42: GET_CONNECTOR_STATUS Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector 
+then the PPM shall set this field to the connector 
+number on which the change occurred. 
+8 
+Data Length 
+8 
+If successful set to 0x10. Else set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+If the command completed successfully then the PPM shall set the MESSAGE IN Data Structure as 
+described in Table 4-43.  
+Table 4-43: GET_CONNECTOR_STATUS Data 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Connector Status 
+Change 
+16 
+A bitmap indicating the types of status changes that 
+have occurred on the connector. 
+See Table 4-44 for a description of each bit. 
+
+===== PAGE 53 =====
+Revision 2.0 
+- 54 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+16 
+Power Operation Mode 
+3 
+This field is only valid when the Connect Status field is 
+set to one. This field shall indicate the current power 
+operation mode of the connector. 
+Value 
+Meaning 
+0 
+Reserved 
+1 
+USB Default Operation 
+2 
+BC 
+3 
+PD 
+4 
+USB Type-C Current – 1.5A 
+5 
+USB Type-C Current – 3A 
+6 
+USB Type-C Current – 5A 
+7 
+Reserved 
+19 
+Connect Status 
+1 
+This field indicates the current connect status of the 
+connector. This field shall be set to one when a device 
+is connected to this connector. 
+20 
+Power Direction 
+1 
+This field is only valid when the Connect Status field is 
+set to one. The field shall indicate whether the 
+connector is operating as a consumer or provider. 
+Value 
+Meaning 
+0 
+Connector is operating as a 
+consumer 
+1 
+Connector is operating as a provider 
+21 
+Connector Partner Flags 
+8 
+This field is only valid when the Connect Status field is 
+set to one. This field indicates the current mode the 
+connector is operating in. 
+Bit 
+Meaning 
+0 
+USB (USB 2.0 or USB 3.x) 
+1 
+Alternate Mode 
+2 
+USB4 V1 
+3-7 
+Reserved 
+
+===== PAGE 54 =====
+Revision 2.0 
+- 55 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+29 
+Connector Partner Type 
+3 
+This field is only valid when the Connect Status field is 
+set to one. This field indicates the type of connector 
+partner detected on this connector. 
+Value 
+Meaning 
+0 
+Reserved 
+1 
+DFP attached 
+2 
+UFP attached 
+3 
+Powered cable/No UFP attached 
+4 
+Powered cable/UFP attached 
+5 
+Debug Accessory attached 
+6 
+Audio Adapter Accessory attached 
+7 
+Reserved 
+32 
+Request Data Object (O) 
+32 
+This field is only valid when the Connect Status field is 
+set to one and the Power Operation Mode field is set to 
+PD. Additionally, this is an optional field, and is valid 
+only if the PPM has indicated support for the 
+appropriate feature, as described in Section 4.5.6. This 
+field shall return the currently negotiated power level. 
+See Tables 6-13, 6-14, 6-15 and 6-16 in the [USBPD] 
+for additional information on the contents of this data 
+structure. 
+64 
+Battery Charging 
+Capability Status 
+2 
+This field is only valid if the connector is operating as 
+a Sink. Slow or very slow charging rate shall be 
+indicated only if the PPM determines that the 
+currently negotiated contract (or current level) is not 
+sufficient for nominal charging rate. 
+As an example, if the nominal charging rate capability 
+is 45W: 
+Slow charging rate capability is indicated when the 
+negotiated power level is between 27W and 45W 
+Very slow charging rate capability is indicated when 
+the negotiated power level is between 15W and 27W 
+No charging capability is indicated when the 
+negotiated power level is less than 15W 
+ 
+Value 
+Meaning 
+0 
+Not charging 
+1 
+Nominal charging rate 
+2 
+Slow charging rate 
+3 
+Very slow charging rate 
+
+===== PAGE 55 =====
+Revision 2.0 
+- 56 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+66 
+Provider Capabilities 
+Limited Reason 
+4 
+A bitmap indicating the reasons why the Provider 
+capabilities of the connector have been limited. This 
+field is only valid if the connector is operating as a 
+provider. 
+If the PPM has lowered the capabilities but the reason 
+doesn’t fall into any of the predefined categories, it 
+can choose to not set any of these bits. Also, if the 
+Provider Capabilities change and are no longer 
+limited, the PPM shall clear these bits.  
+See Table 4-51 for description of each bit. 
+70 
+bcdPDVersion Operation 
+Mode 
+16 
+This field indicates the USB Power Delivery 
+Specification Revision Number the connector uses 
+during an Explicit Contract (as described in the 
+[USBPD]), and the format is in Binary-Coded Decimal 
+(e.g., Revision 3.0 is 300H).  
+This field shall only be valid if the Power Operation 
+Mode field is set to PD. Additionally, this is an optional 
+field, and is valid only if the PPM has indicated 
+support for the appropriate feature, as described in 
+Section 4.5.6 
+86 
+Orientation 
+1 
+This field shall be set to 0 when the connection is in 
+the direct orientation.  
+This field shall be set to 1 when the connection is in 
+the flipped orientation. 
+87 
+Sink Path Status 
+1 
+This field shall indicate the status of the Sink Path. The 
+bit shall be set to one if the sink path is enabled, and 
+set to zero if the sink is disabled. The PPM can disable 
+or enable the Sink Path without OPM knowledge. In 
+this case, the Sink Path Status Change bit shall be set 
+to one and the Sink Path Status bit shall be set 
+accordingly. 
+88 
+Reverse Current 
+Protection Status 
+1 
+This field is valid if the Reverse Current Protection 
+Support field is set to one in the 
+GET_CONNECTOR_CAPABILITY. This field shall be set 
+to one when the Reverse Current Protection happens. 
+Otherwise this bit shall be set to zero. 
+89 
+Reserved 
+39 
+Reserved and shall be set to zero. 
+ 
+ 
+Table 4-44: Connector Status Change Field Description 
+Bit 
+Description 
+0 
+Reserved 
+Shall be set to zero. 
+1 
+External Supply Change 
+When set to 1b, the OPM can get the current status of the supply attached to the PPM by 
+using the GET_PDO command. 
+2 
+Power Operation Mode Change 
+When set to 1b, the Power Operation Mode field in the STATUS Data Structure shall indicate 
+the current power operational mode of the connector. 
+
+===== PAGE 56 =====
+Revision 2.0 
+- 57 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+3 
+Attention  
+This bit shall be set to 1b when an LPM receives an attention from the port partner. 
+4 
+Reserved 
+Shall be set to zero 
+5 
+Supported Provider Capabilities Change 
+When set to 1b, the OPM shall get the updated Power Data Objects by using the GET_PDOS 
+command. 
+The Supported Provider Capabilities Limited Reason field shall indicate the reason if the 
+provider capabilities are limited. 
+6 
+Negotiated Power Level Change  
+When set to 1b, the Request Data Object field in the STATUS Data Structure shall indicate the 
+newly negotiated power level. 
+Note that this bit shall be set by the PPM whenever a Power contract is established or 
+renegotiated. 
+7 
+PD Reset Complete 
+This bit shall be set to 1b when the PPM completes a PD Hard Reset requested by the 
+connector partner. 
+8 
+Supported CAM Change 
+When set to 1b, the OPM shall get the updated Alternate Modes supported by using the 
+GET_CAM_SUPPORTED command.  
+9 
+Battery Charging Status Change 
+This bit shall be set to 1b when the Battery Charging status changes. 
+10 
+Reserved  
+Shall be set to zero. 
+11 
+Connector Partner Changed 
+This bit shall be set to 1b when the Connector Partner Type field or Connector Partner Flags 
+change. 
+12 
+Power Direction Changed 
+This bit shall be set to 1b when the PPM completes a Power Role Swap requested by the 
+connector partner or due to the PPM autonomously performing a Power Role Swap or as a 
+side effect of the OPM issuing a Data Role Swap command. The Power Direction field in the 
+STATUS Data Structure shall indicate the new Power Role. 
+13 
+Sink Path Status Change  
+This bit shall be set to 1b when the Sink Path Status changes. 
+14 
+Connect Change 
+When set to 1b, the Connect Status field in the STATUS Data Structure shall indicate whether 
+a device is attached to the connector. In addition the Operation Mode field in the STATUS 
+Data Structure shall indicate the current operational mode of the connector. 
+15 
+Error 
+When set to 1b, this field shall indicate that an error has occurred on the connector. 
+
+===== PAGE 57 =====
+Revision 2.0 
+- 58 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+ 
+Table 4-45: Provider Capabilities Limited Reason Field Description 
+Bit 
+Description 
+0 
+Power Budget Lowered 
+When set to 1b, indicates that the Power Budget for the PPM has been lowered due to it 
+being unplugged from an External Supply. 
+1 
+Reaching Power Budget Limit 
+When set to 1b, indicates that the PPM is reaching the Power Budget Limit due to too many 
+connected Sink devices. 
+2 
+Reserved  
+Shall bet set to zero. 
+3 
+Reserved  
+Shall bet set to zero. 
+ 
+4.5.18 Get Error Status (R) 
+This command is used to get details about an error, if one is reported by the  
+PPM. The OPM may send this command to get additional details on why a command failed, which is 
+indicated by the PPM by completing the command with the Error Indicator set. The OPM may also 
+send this command to get additional details on the error associated with a connector change event 
+with the Error bit set. In either case, the PPM may clear the Error Status Data after the OPM has 
+acknowledged the command completion or connector change notification, or after receiving a 
+PPM_RESET Command but not before. The format of the CONTROL Data Structure for this command 
+is given in Table 4-46. 
+Table 4-46: GET_ERROR_STATUS Command  
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_ERROR_STATUS. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field shall be set to the connector on which the 
+cable is connected. 
+23 
+Reserved 
+41 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-47. 
+
+===== PAGE 58 =====
+Revision 2.0 
+- 59 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-47: GET_ERROR_STATUS Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector 
+then the PPM shall set this field to the connector 
+number on which the change occurred. 
+8 
+Data Length 
+8 
+If successful set to 
+GET_ERROR_STATUS_DATA_LENGTH else set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+Set to 0b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+If the command completed successfully then the PPM shall set the MESSAGE IN Data Structure as 
+described in Table 4-48.  
+
+===== PAGE 59 =====
+Revision 2.0 
+- 60 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-48: GET_ERROR_STATUS Data 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Error Information 
+16 
+This field indicates the reason for the error reported 
+by the PPM. 
+Bit 
+Meaning 
+0 
+Unrecognized command 
+1 
+Non-existent connector number 
+2 
+Invalid command specific 
+parameters 
+3 
+Incompatible connector partner 
+4 
+CC communication error 
+5 
+Command unsuccessful due to dead 
+battery condition 
+6 
+Contract negotiation failure 
+7 
+Overcurrent  
+8 
+Undefined 
+9 
+Port partner rejected swap 
+10 
+Hard Reset 
+11 
+PPM Policy Conflict 
+12 
+Swap Rejected 
+13 
+Reverse Current Protection 
+14 
+Set Sink Path Rejected 
+15 
+Reserved and shall be set to zero 
+16 
+Vendor Defined 
+N 
+This contents of this filed are vendor specific. 
+16+N 
+Reserved 
+112-N 
+Reserved and shall be set to zero. 
+ 
+4.5.19 Set Power Level (R) 
+This command is used by the OPM to set the maximum negotiable power level of Sink or Source 
+associated with the connector identified with the command, for the current connection. If the 
+connector does not have an active connection, this command has no effect and the PPM shall set the 
+Error Information field to indicate Invalid Command Specific Parameters. If the power direction of 
+the current connection does not match the command, this command has no effect and the PPM shall 
+set the Error Information field to indicate Invalid Command Specific Parameters. The default 
+behavior prior to execution of this command is PPM determining the maximum negotiable power 
+level of the connector. 
+If the PPM receives a SET_POWER_LEVEL command while there is an active connection, the PPM 
+shall notify the OPM that it has completed the command and then renegotiate a power contract if 
+necessary.  
+NOTE: If the PPM negotiates a new power contract after receiving a SET_POWER_LEVEL command 
+and the new power contract is for a power level that is different than the previous power level, 
+the PPM will send a Negotiated Power Level Change notification (if supported). 
+
+===== PAGE 60 =====
+Revision 2.0 
+- 61 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+The format of the CONTROL Data Structure for this command is given in Table 4-49. The port may 
+offer other Type-C Current or PDO(s) with lower power capability than the maximum negotiable 
+power level within this command.  
+The value set by this command is reset when one of the following occurs: 
+1. PPM is reset  
+2. PPM is power cycled 
+3. The connector is reset  
+4. The connector is detached  
+Setting the value of the “Max Power” field to 0xFF would disable this command and result in PPM 
+determining the maximum negotiable power level of the connector. If the PPM detects a policy 
+conflict (for example, the maximum negotiable power level identified within this command cannot 
+be supported by the PPM), the PPM shall set the Error Information field to indicate PPM Policy 
+Conflict. 
+Table 4-49: SET_POWER_LEVEL Command 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to SET_POWER_LEVEL. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field shall be set to the connector being queried. 
+A value of zero in this field indicates that the USB PD 
+Max Power field is the total power for all ports. 
+23 
+Source or Sink  
+1 
+This field shall be set to one if the OPM wants to set 
+the Source power level. Otherwise, the OPM wants to 
+set the Sink power level. 
+24 
+USB PD Max Power 
+8 
+This field shall indicate the maximum negotiable 
+power level the connector shall advertise/request in 
+0.5W unit. 
+This field shall only be valid for USB PD capable 
+connectors. 
+If this field is set to 0x00 then the PPM shall determine 
+the maximum negotiable power level of the connector 
+by itself. 
+32 
+USB Type-C Current 
+3 
+This field shall indicate the maximum current the 
+connector shall advertise/consume. This field shall be 
+set to zero when the Connector Number field is set to 
+zero. 
+ 
+Value 
+Meaning 
+0 
+PPM defined default 
+1 
+3A 
+2 
+1.5A 
+3 
+USB Type-C Default 
+35 
+Reserved 
+29 
+Reserved and shall be set to zero. 
+ 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-50.  
+ 
+
+===== PAGE 61 =====
+Revision 2.0 
+- 62 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-50: SET_POWER_LEVEL Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector 
+then the PPM shall set this field to the connector 
+number on which the change occurred. 
+8 
+Data Length 
+8 
+Set to 0x00 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the 
+PPM shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+4.5.20 Get PD Message (O) 
+This command is used by the OPM to retrieve the USB Power Delivery response message of the 
+identified connector, the port partner, or the cable plug of the identified connector.  
+There are two scenarios of the OPM retrieving a USB PD response message from the PPM:  
+• 
+If the OPM wants to retrieve a USB PD response message from the port partner or the cable 
+plug of the identified connector, the PPM requests data by sending the appropriate request 
+message. For example, when the OPM sends a GET_PD_MESSAGE command with the Response 
+Message Type field set to Sink_Capabilities_Extended and the Recipient field is set to 1, the 
+PPM sends the Get_Sink_Cap_Extended to the port partner using SOP then returns the 
+Sink_Capabilities_Extended response message. This process applies to the messages 
+provided in the Response Message Type field in GET_PD_MESSAGE Command. 
+• 
+If the OPM wants to retrieve a USB PD response message from the identified connector, the 
+PPM returns the response message that the platform would send upon receiving the 
+corresponding request message from its port partner. For example, when the OPM sends a 
+GET_PD_MESSAGE command with the Response Message Type field set to 
+Sink_Capabilities_Extended and the Recipient field is set to 0, the PPM returns the Sink 
+Capabilities Extended response message that the platform would send upon receiving the 
+
+===== PAGE 62 =====
+Revision 2.0 
+- 63 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Get_Sink_Cap_Extended. This process applies to the messages provided in the Response 
+Message Type field in GET_PD_MESSAGE Command. 
+The following rules shall be followed when the OPM sends GET_PD_MESSAGE command with 
+Recipient field set to 1, 2 or 3: 
+• 
+When the OPM sends a GET_PD_MESSAGE command with the Message Offset field set to 0 
+and the Recipient field set to 1, 2 or 3, the PPM shall initiate sending a USB PD request 
+message and return the new USB PD response message. 
+• 
+The PPM shall return a cached response message when it receives GET_PD_MESSAGE 
+Command with the Message Offset field set to non-zero value and Recipient field set to 1, 2 or 
+3. If the PPM does not have a cached response message (because the OPM has not sent 
+GET_PD_MESSAGE command for the corresponding response message with Message Offset 
+field set to 0), then the PPM shall set the Error Indicator bit to 1b in the GET_PD_MESSAGE 
+Status and shall set the CC Communication Error bit to 1b in the GET_ERROR_STATUS Data. 
+ 
+Table 4-51: GET_PD_MESSAGE Command 
+Offset 
+(bits) 
+Field 
+Size 
+(bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_PD_MSG 
+8 
+Data 
+Length 
+8 
+Shall be set to 0x0 
+16 
+Connector 
+Number 
+7 
+This field shall be set to the connector being queried 
+23 
+Recipient 
+3 
+This field shall be set to zero if the OPM wants to retrieve the USB PD 
+response message from the identified connector.  
+This field shall be set to 1, 2 or 3 if the OPM wants to retrieve the USB 
+PD response message from either the port partner or the cable plug of 
+the identified connector. This field shall provide a valid Start of 
+Packet (SOP*) that matches the Response Message Type field as 
+specified in Chapter 6 of [USBPD] (e.g. the only valid Recipient value, 
+which is non-zero, for Sink_Capabilities_Extended response message 
+is SOP).  
+0: Connector 
+1: SOP 
+2: SOP’ 
+3: SOP’’ 
+4-7: Reserved 
+26 
+Message 
+Offset 
+8 
+This field indicates the starting offset (in bytes) of the message to be 
+returned.  
+If the response message is an Extended Message, then the valid values 
+are less than the Data Size in the Extended Message header (as 
+defined in [USBPD]).  
+If the response message is a Data Message or a Structured VDM, then 
+the valid values are multiples of four that are less than four times the 
+Number of Data Objects in the message. 
+
+===== PAGE 63 =====
+Revision 2.0 
+- 64 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+34 
+Number of 
+Bytes 
+8 
+This field indicates the number of bytes to return starting from the 
+offset.  
+Valid values in this field are less than or equal to MAX_DATA_LENGTH. 
+If the response message is a Data Message, then the valid values are 
+non-zero multiples of four.  
+42 
+Response 
+Message 
+Type 
+6 
+ 
+Value 
+PD Response Message 
+Corresponding PD 
+Request Message 
+0 
+Sink_Capabilities_Extended 
+(Extended Message) 
+Get_Sink_Cap_Extended 
+1 
+Source_Capabilities_Extended 
+(Extended Message) 
+Get_Source_Cap_Extended 
+2 
+Battery_Capabilities 
+(Extended Message) 
+Get_Battery_Cap 
+3 
+Battery_Status (Data Message) 
+Get_Battery_Status 
+4 
+Discover Identity Response – 
+ACK, NAK or BUSY 
+(Structured VDM) 
+Discover Identity Request 
+ 
+5-63 
+Reserved 
+Reserved 
+48 
+Reserved 
+16 
+Reserved and shall be set to zero. 
+ 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-52. 
+Table 4-52: GET_PD_MESSAGE Status 
+Offset 
+(bits) 
+Field 
+Size 
+(bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector then the 
+PPM shall set this field to the connector number on which 
+the change occurred. 
+8 
+Data Length 
+8 
+The PPM shall set this field to the number of bytes 
+returned. This field shall not exceed the value in the 
+Number of Bytes field in the GET_PD_MESSAGE command.  
+Note: When the value in this field is zero or less than the 
+Number of Bytes field in the GET_PD_MESSAGE command, it 
+indicates that the OPM has requested more data than the 
+PPM can return. For example, if the OPM assumes a revision 
+of  [USBPD] that defines a larger data size. 
+If the command was not successful or there isn’t any data to 
+be returned, the PPM shall set this field to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+
+===== PAGE 64 =====
+Revision 2.0 
+- 65 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Offset 
+(bits) 
+Field 
+Size 
+(bits) 
+Description 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+If the PPM is Busy then the PPM shall set this field to a 1b 
+and all other fields to zero. Otherwise, set to 0b. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed the PPM 
+shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set to 1b. 
+ 
+If the command completed successfully and the Data Length field (in GET_PD_MESSAGE Status) is 
+not 0x00 then the PPM shall return the entire Data Block of Extended Message, the Data Object(s) of 
+Data Message, or the VDM Header and Object(s) of Structured VDM Command in the MESSAGE IN 
+Data Structure. Note that the PPM shall not include Message Header and Extended Message Header 
+(as defined by [USBPD]) in the MESSAGE IN Data Structure. The PPM shall return the entire Data 
+Block of the Extended Message in one whole message in the MESSAGE IN Data Structure i.e. the PPM 
+shall merge a Chunked Extended Message before returning as a PD response message. 
+Table 4-53 and Table 4-54 provide examples that assume the identified connector supports USB 
+Power Delivery Rev3.0 Ver2.0 and the Data Size of Sink Capabilities Extended message is 21 bytes. If 
+the PPM receives a GET_PD_MESSAGE Command in which the Response Message Type is Sink 
+Capabilities Extended, the Message Offset is 0 and the Number of Bytes is 16, then the PPM sets the 
+Data Length field (in GET_PD_MESSAGE Status) to 16 and the MESSAGE IN Data Structure as 
+described in Table 4-53. If the PPM receives a GET_PD_MESSAGE Command in which the Response 
+Message Type is Sink Capabilities Extended, the Message Offset is 16 and the Number of Bytes is more 
+than 5, then the PPM sets the Data Length field (in GET_PD_MESSAGE Status) to 5 and the MESSAGE 
+IN Data Structure as described in Table 4-54. 
+Table 4-53: GET_PD_MESSAGE Data (Example: 1st Part of Sink Capabilities Extended) 
+Offset 
+(bits) 
+Field 
+Size 
+(bits) 
+Description 
+0 
+VID 
+16 
+Refer to [USBPD] 
+16 
+PID 
+16 
+Refer to [USBPD] 
+32 
+XID 
+32 
+Refer to [USBPD] 
+64 
+FW Version 
+8 
+Refer to [USBPD] 
+72 
+HW Version 
+8 
+Refer to [USBPD] 
+80 
+SKEDB Version 
+8 
+Refer to [USBPD] 
+88 
+Load Step 
+8 
+Refer to [USBPD] 
+96 
+Sink Load Characteristics 
+16 
+Refer to [USBPD] 
+112 
+Compliance 
+8 
+Refer to [USBPD] 
+120 
+Touch Temp 
+8 
+Refer to [USBPD] 
+ 
+
+===== PAGE 65 =====
+Revision 2.0 
+- 66 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-54: GET_PD_MESSAGE Data (Example: 2nd Part of Sink Capabilities Extended) 
+Offset 
+(bits) 
+Field 
+Size 
+(bits) 
+Description 
+0 
+Battery Info 
+8 
+Refer to [USBPD] 
+8 
+Sink Modes 
+8 
+Refer to [USBPD] 
+16 
+Sink Minimum PDP 
+8 
+Refer to [USBPD] 
+24 
+Sink Operational PDP 
+8 
+Refer to [USBPD] 
+32 
+Sink Maximum PDP 
+8 
+Refer to [USBPD] 
+ 
+If the PPM receives a GET_PD_MESSAGE Command with the Recipient field set to 1, 2 or 3 and a port 
+partner is not present, it shall set the Error Indicator bit to 1b in the GET_PD_MESSAGE Status and 
+shall set the CC Communication Error bit to 1b in the GET_ERROR_STATUS Data. 
+If the PPM receives a GET_PD_MESSAGE Command with the Recipient field set to 1, 2 or 3 and the 
+responder either responds with an Ignored Message (as defined in [USBPD]) or a Not Supported 
+Message, then the PPM shall set the Error Indicator bit to 1b in the GET_PD_MESSAGE Status and 
+shall set the Incompatible Connector Partner bit to 1b in the GET_ERROR_STATUS Data.  
+If the PPM receives a GET_PD_MESSAGE Command with the Recipient field set to 0 and the USB PD 
+request message is not supported by the connector, then the PPM shall set the Error Indicator bit to 
+1b in the GET_PD_MESSAGE Status and shall set the Invalid Command Specific Parameters bit to 1b in 
+the GET_ERROR_STATUS Data. 
+If the PPM receives a GET_PD_MESSAGE Command with an invalid  Start of Packet (SOP*) (as 
+specified in Chapter 6 of [USBPD]) in the Recipient field, then the PPM shall set the Error Indicator 
+bit to 1b in the GET_PD_MESSAGE Status and shall set the Invalid Command Specific Parameters bit 
+to 1b in the GET_ERROR_STATUS Data.  
+4.5.21 Get Attention VDO (O) 
+This command is used to get a VDO after an ATTENTION command is received from the port partner 
+device. The format of the control data structure for the Get Attention VDO command is given in 
+Table 4-55. 
+Table 4-55: GET_ATTENTION Command 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_ATTENTION_VDO. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field identifies the connector being queried.  
+23 
+Reserved 
+48 
+Reserved and shall be set to zero. 
+ 
+On completion of this command, the PPM shall set the CCI Data Structure as described in Table 4-56. 
+
+===== PAGE 66 =====
+Revision 2.0 
+- 67 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-56: GET_ATTENTION_VDO Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector 
+then the PPM shall set this field to the connector 
+number on which the change occurred. 
+8 
+Data Length 
+8 
+If successful, set to the number of bytes returned in 
+the GET_ATTENTION_VDO Data (up to 33). Else set to 
+0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 1 if the connector does not support this 
+command. Else set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. if PPM is Busy, then PPM shall set this field 
+to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed, PPM 
+shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+If the command completed successfully then the PPM shall set the MESSAGE IN Data Structure as 
+described in Table 4-57. 
+ 
+
+===== PAGE 67 =====
+Revision 2.0 
+- 68 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-57: GET_ATTENTION_VDO Data 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Alt Mode Index 
+16 
+First offset into the list of Alternate Modes that the 
+connector is currently operating in. 
+This is an offset into the list of Alternate Modes 
+supported by the PPM. If the connector is not 
+operating in an Alternate Mode, the PPM shall set this 
+field to 0xFF. 
+16 
+Number of VDOs 
+3 
+Number of returned VDOs. Shall be set to 1 if a VDO is 
+returned or 0 if a VDO is not returned. 
+19 
+Reserved  
+2 
+Reserved and shall be set to zero. 
+21 
+Sequence Number  
+3 
+A number that identifies the ordering of the 
+GET_ATTENTION_VDO completion data.  
+This number increments by 1 for each returned set of  
+GET_ATTENTION_VDO completion data. The number 
+rolls over to 0 after the maximum value is reached. 
+24 
+VDM Header  
+32 
+VDM Header. 
+56 
+VDO 
+32 
+Contains the VDO. 
+ 
+4.5.22 Get Current Alternate Mode Configuration and Status (R) 
+This command is used to get the configuration and status of one of the current Alternative Mode of 
+the connector (e.g. DP_SID and DP status). 
+The following is a possible set of commands that OPM can issue to find about the current 
+configuration and status of the connector: 
+• 
+GET_ALTERNATE_MODES – Gets a set of possible Alternate Modes 
+• 
+GET_CAM_SUPPORTED – Gets the Alternate Modes currently supported by a connector  
+• 
+GET_CURRENT_CAM – Gets an array of indexes 0-N for currently supported Alternate Modes 
+on a connector 
+• 
+GET_CAM_CS – Gets the configuration and status of one of the current Alternate Modes i, 
+where 0 <= i <= N. 
+ 
+
+===== PAGE 68 =====
+Revision 2.0 
+- 69 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-58: GET_CAM_CS Command 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to GET_CAM_CS. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Connector Number 
+7 
+This field shall be set to the connector being queried. 
+23 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+24 
+Current Alt Mode 
+8 
+0 <= i <= N - One of the Current Alternate Modes 
+obtained from GET_CURRENT_CAM. 
+ 
+On completion of the GET_CAM_CS command, the PPM shall set the CCI Data Structure as described 
+in Table 4-59. 
+Table 4-59: GET_CAM_CS Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector 
+then the PPM shall set this field to the connector 
+number on which the change occurred. 
+8 
+Data Length 
+8 
+If successful, set to the number of bytes returned in 
+GET_CAM_CS Data, else set to 0x00. 
+16 
+Reserved 
+8 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 1b if the connector does not support this 
+command. Else set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. if PPM is Busy, then PPM shall set this field 
+to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed, PPM 
+shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+If the command completed successfully then the PPM shall set the MESSAGE IN Data Structure as 
+described in Table 4-60. If there is no data to return, the PPM shall complete the command 
+successfully and return 0 VDOs. 
+
+===== PAGE 69 =====
+Revision 2.0 
+- 70 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-60: GET_CAM_CS Data 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Current Alternate 
+Mode 
+8 
+The index of the Alternative Mode that is currently 
+being used. This index is from the array of indexes 
+obtained by the GET_CURRENT_CAM command. 
+8 
+Status  
+32 
+The status of the Current Alternate Mode. The Status 
+for an Alternative Mode is defined in the specification 
+that defines that Alternate Mode. If a status is not 
+defined for the Alternative Mode, this field shall be set 
+to 0. 
+40 
+Number of VDOs 
+8 
+Number of returned VDOs (N) 
+48+N*32 
+VDO[N] 
+32 
+Contains N VDOs. 
+ 
+The tables with DisplayPort status and Configuration VDOs can be obtained from “VESA DisplayPort 
+Alt Mode on USB Type-C” on page 84 Table 5-3 and page 86 Table 5-4 correspondingly        
+4.5.23 LPM Firmware Update Request (O) 
+This command is used to initiate a firmware update using the mechanism defined in [PDFU].   
+An OPM may broadcast a firmware update by setting the connector number to 7Fh in the LPM 
+Firmware Update Request Command. When the connector number is set to 7Fh the PPM shall send 
+the command to all LPMs. The broadcasting option is intended for use in factory only. It is not 
+recommended if different LPMs require different firmware updates.  
+Table 4-61: LPM_FIRMWARE_UPDATE_REQUEST Command 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to LPM_FW_UPDATE_REQUEST. 
+8 
+Data Length 
+8 
+If the Direction Field is set to “OPM-LPM”, “OPM-
+PortPartner” or “OPM-Cable Plug” the field will be set 
+to the length of the FW Update chunk in the Message 
+OUT data structure (in bytes)   
+If the Direction Field is set to “Update from 
+PortPartner” the maximum length of chunk in Message 
+In shall not exceed this number specified in this field.  
+ 
+16 
+Connector Number 
+7 
+The connector number which FW has to be updated. 
+To update all connectors at the same time, the number 
+shall be set to 7Fh. 
+23 
+Direction 
+2 
+ 
+Value 
+Direction 
+0 
+OPM-LPM 
+1  
+OPM-PortPartner 
+2 
+OPM-Cable Plug 
+3 
+Update from PortPartner  
+
+===== PAGE 70 =====
+Revision 2.0 
+- 71 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+25 
+FW Update Request 
+8 
+Firmware Update Message Request Types. The values 
+are defined in [PDFU]. This field shall be used only if 
+the Direction field is set to “OPM-PortPartner” or 
+“OPM-Cable Plug”,  
+Otherwise this field shall be set to 0.  
+34 
+Data Index 
+7 
+The index of the FW Update message chunk. If a FW 
+Update message is bigger than 256 bytes, it is broken 
+into chunks as described in [USBPD]. 
+The index increments by 1 for each FW Update 
+message chunk. The index shall roll over to 0 after the 
+maximum value (7Fh) is reached. This field gets 
+updated at the entity that is responsible for UCSI 
+translation. If the LPM implements the UCSI interface, 
+LPM will update this field. Similarly, with PPM, if the 
+PPM implements the UCSI interface, the PPM is 
+responsible for updating this field. 
+41 
+End of Message  
+1 
+Set to 1 if this chunk is the only chunk or the last 
+chunk in a message. Otherwise shall be 0. 
+42-63 
+Reserved 
+21 
+Reserved and shall be set to zero. 
+ 
+On completion of the LPM Firmware Update Request Command, the PPM shall set the CCI Data 
+Structure as described in Table 4-62. 
+Table 4-62: LPM_FIRMWARE_UPDATE_REQUEST Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+End of Message 
+Indicator 
+1 
+Set to 1 if chunk is the only chunk or the last chunk in 
+a message. Otherwise shall be 0. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector 
+then the PPM shall set this field to the connector 
+number on which the change occurred. 
+8 
+Data Length 
+8 
+If error indicator is set, the data length is set to 0x02. 
+Otherwise, contains the length of the Firmware Update 
+Response.  
+16 
+Data index 
+7 
+The index of the FW Update message chunk. If a FW 
+Update message is bigger than 256 bytes, it is broken 
+into chunks as described in [USBPD]. 
+The index increments by 1 for each FW Update 
+message chunk. The index shall roll over to 0 after the 
+maximum value (7Fh) is reached. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 1 when the request comes from the Port Partner 
+(Asynchronous message). 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 1 if the Port Partner does not support this 
+command. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+
+===== PAGE 71 =====
+Revision 2.0 
+- 72 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. if PPM is Busy, then PPM shall set this field 
+to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed, PPM 
+shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+The response data contains the FW Update Response for the FW Update Request in the 
+FIRMWARE_UPDATE_REQUEST Command. See [PDFU] for more information on FW Update 
+messages. 
+The Data Index is used to synchronize the OPM/PPM and LPM. If the Data Index in the status does 
+not match the Data Index in the command, the OPM/PPM shall consider the command as fail. It is 
+per OPM/PPM discretion how to proceed from this point (e.g. re-send data, cancel operation, reset 
+the connector, etc.).   
+The FW Update Request Indicator shall not be set at the same time as the Security Request 
+Indicator. 
+If OPM is initiator of the FW UPDATE, the MESSAGE_OUT structure contains Data Payload.  
+Table 4-63: LPM_FIRMWARE_UPDATE_REQUEST MESSAGE_OUT Structure 
+Offset 
+(Bytes) 
+Field 
+Size 
+(Bytes) 
+Description 
+0 
+Data Payload 
+0-N 
+Data payload. Size should match to Data Length, where 
+N cannot exceed 255. 
+ 
+If the FW update request is coming from the PD port partner device, the MESSAGE_IN structure shall 
+be populated as depicted in Table 4-. The Direction field of the FW Update Command in this case 
+shall be set to “From Port Partner” 
+Table 4-4: LPM_FIRMWARE_UPDATE_REQUEST MESSAGE_IN Structure 
+Offset 
+(Bytes) 
+Field 
+Size 
+(Bytes) 
+Description 
+0 
+FW Update 
+Request 
+1 
+Firmware Update Message Request Types. The values 
+defined in [PDFU]. 
+1 
+Data Payload 
+1-255 
+Data payload. Size should match to Data Length 
+NOTE: The LPM should have a recovery mechanism for when a firmware update does not complete.  
+
+===== PAGE 72 =====
+Revision 2.0 
+- 73 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+4.5.24 Security Request (O) 
+This command is used to authenticate a USB PD Source or Sink as defined in [USBAUTH].  
+Table 4-5: SECURITY_REQUEST Command 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to SECURITY_REQUEST. 
+8 
+Data Length 
+8 
+If the Direction Field is set to “OPM-LPM”, “OPM-
+PortPartner” or “OPM-Cable Plug” the field will be set 
+to the length of the Security Authentication chunk in 
+the Message OUT data structure (in bytes)   
+If the Direction Field is set to “Update from 
+PortPartner” the maximum length of chunk in Message 
+In shall not exceed this number specified in this field.  
+ 
+16 
+Connector Number 
+7 
+This field indicates the connector to authonticate. 
+23 
+Direction 
+2 
+ 
+Value 
+Direction 
+0 
+OPM-LPM 
+1  
+OPM-PortPartner 
+2 
+OPM-Cable Plug 
+3 
+Request from PortPartner 
+25 
+Security Request 
+1 
+Set 0 when request comes from PPM/OPM to 
+authenticate LPM (for example, prior FW update to 
+prevent malicious application from accessing the 
+LPM).   
+Set to 1 when the request goes to the Port Partner 
+(Asynchronous message).  
+26 
+Auth Protocol Revision 
+8 
+Authentication protocol version as defined in 
+[USBAUTH]. 
+This field is valid when the request comes from OPM 
+If the request from PortPartner this field shall be set 
+to 0b 
+34 
+Authentication 
+Message 
+8 
+Authentication Request Types as defined in 
+[USBAUTH]. 
+This field is valid when the request comes from OPM 
+If the request from PortPartner this field shall be set 
+to 0b 
+42 
+Data Index 
+7 
+The index of the requested security message chunk. If 
+a security message is bigger than 256 bytes, it is 
+broken into chunks as described in [USBPD].  
+The index increments by 1 for each chunk in the 
+security message. The index shall roll over to 0 after 
+the maximum value (7Fh) is reached.  
+51 
+End of Message 
+1 
+Set 0 when message transmitted partially, Set 1 when 
+the last chunk is sent. 
+52-63 
+Reserved 
+11 
+Reserved and shall be set to zero. 
+ 
+
+===== PAGE 73 =====
+Revision 2.0 
+- 74 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+On completion of the Security Request Command, the PPM shall set the CCI Data Structure as 
+described in Table 4-. 
+Table 4-6: SECURITY_REQUEST Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+End of Message 
+Indicator 
+1 
+Set to 1 if this chunk is the only chunk or the last 
+chunk in a message. Otherwise, shall be 0. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector 
+then the PPM shall set this field to the connector 
+number on which the change occurred. 
+8 
+Data Length 
+8 
+Contains the length of the Authentication Response. 
+16 
+Data Index 
+7 
+The index of the security message chunk returned in 
+the Response Data. The index increments by 1 for each 
+security message chunk. The index shall roll over to 0 
+after the maximum value (7Fh) is reached.  
+23 
+Security Request 
+Indicator 
+1 
+Set to 1b if the Port Partner requested authentication. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 1 if the Port Partner does not support this 
+command. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. if PPM is Busy, then PPM shall set this field 
+to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed, PPM 
+shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+ 
+The response data contains the Authentication Response for the Authentication Request in the 
+SECURITY_REQUEST Command. See [USBAUTH] for more information on Authentication messages. 
+The Data Index is used to synchronize the OPM/PPM and LPM. If the Data Index in the status does 
+not match the Data Index in the command, the OPM/PPM shall consider the command as fail. It is 
+per OPM/PPM discretion how to proceed from this point (e.g. re-send data, cancel operation, reset 
+the connector, etc.).   
+The Security Request Indicator shall not be set at the same time as The FW Update Request 
+Indicator. 
+ 
+If OPM is initiator of the Security Request, the MESSAGE_OUT structure contains Data Payload.  
+
+===== PAGE 74 =====
+Revision 2.0 
+- 75 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-67: LPM_SECURITY UPDATE_REQUEST MESSAGE_OUT Structure 
+Offset 
+(Bytes) 
+Field 
+Size 
+(Bytes) 
+Description 
+0 
+Data Payload 
+0-N 
+Data payload. Size should match to Data Length, where 
+N cannot exceed 255. 
+ 
+If the Security Request is coming from the PD port partner device, the MESSAGE_IN structure shall 
+be populated as depicted in Table 4-. 
+Table 4-8: SECURITY REQUEST MESSAGE_IN Structure 
+Offset 
+(Bytes) 
+Field 
+Size 
+(Bytes) 
+Description 
+0 
+Security Header 
+4 
+Security Header defined in [USBAUTH]. 
+4 
+Data Payload 
+4-255 
+Data payload.  Shall equal the Data Length. 
+ 
+4.5.25 Set Re-Timer Mode (O) 
+This command sets the functional mode for a re-timer. This Command is intended for the FW update 
+and EV/DV calibration routines. 
+Table 4-9: SET_RETIMER_MODE Command 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to SET_RETIMER_MODE. 
+8 
+Data Length 
+8 
+Set to 0x0 if the Function is not Flashing Mode with 
+Payload. Otherwise set to number of bytes of FW 
+chunk. 
+16 
+Connector Number 
+7 
+This field shall be set to the connector. 
+23 
+Re-timer Number 
+2 
+Selects the re-timer (there can be up to two). If there 
+is only a single re-timer, the value shall be set to 1. 
+Value 
+State 
+0 
+Reserved 
+1 
+Re-timer facing connector (default) 
+2  
+Re-timer facing SoC 
+3 
+Both re-timers at the same time 
+25 
+State 
+3 
+ 
+Value 
+State 
+0 
+Off 
+1 
+On/Force Power 
+2  
+Low Power Mode 
+3 
+Compliance Mode 
+4 
+Flashing Mode 
+5 
+Flashing Mode with Payload 
+6-7 
+Reserved 
+
+===== PAGE 75 =====
+Revision 2.0 
+- 76 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+28 
+Functional Mode 
+4 
+The Functional Mode is valid if State is set to 1, else 
+this field is ignored 
+Value 
+Mode 
+0 
+USB 3.2 Gen 1 
+1  
+USB 3.2 Gen 2 
+2 
+USB 3.2 2x2 
+3 
+USB4 Gen 2 
+4 
+USB4 Gen 3 
+5 
+USB4 Gen 4 
+6 
+TBT3 
+6 
+TBT4 
+7 
+DP1.4 
+8 
+DP2.0 
+9 
+MFD USB3.2 + DP 
+10 
+Debug accessory 
+11-15 
+Reserved 
+32 
+DP Source-Sink 
+1 
+Zero if the connected device is a DP source. One if the 
+connected device is a DP sink. 
+33 
+Gain 
+8 
+The Amplification Gain field is valid if state is set to 1, 
+else this field could be ignored. 
+41 
+Orientation  
+1 
+Set to 0 if direct orientation, else set to 1 – flipped 
+orientation. 
+42 
+Reserved 
+4 
+Reserved and shall be set to zero. 
+46 
+Data Index 
+7 
+The index of the requested data chunk. This field is 
+only valid if the State field is set to “Flashing Mode 
+with Payload”. 
+When valid. the index increments by 1 for each chunk. 
+The index rolls over to 0 after the maximum value 
+(FFh) is reached. 
+When not valid, this field shall be set to 0 and the 
+Index shall not increment. 
+53 
+End of Message 
+1 
+Indicates end of the message. This field is valid only if 
+State is “Flashing mode with payload”. 
+54-63 
+Reserved 
+8 
+Reserved and shall be set to zero. 
+ 
+On completion of the Set Re-Timer Mode Command, the PPM shall set the CCI Data Structure as 
+described in Table 4-. 
+Table 4-70: SET_RETIMER_MODE Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+
+===== PAGE 76 =====
+Revision 2.0 
+- 77 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector 
+then the PPM shall set this field to the connector 
+number on which the change occurred. 
+8 
+Data Length 
+8 
+Set to 0x0 
+16 
+Data Index 
+7 
+The index of the data chunk that was processed. This 
+field is only valid if the State field is set to “Flashing 
+Mode with Payload” otherwise shall be set to 0. 
+When valid, the index increments by 1 for each data 
+chunk. The index shall roll over to 0 after the 
+maximum value (7Fh) is reached. 
+When not valid, this field shall be set to 0 and the 
+Index shall not increment. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 1 if the LPM does not support this command 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. if PPM is Busy, then PPM shall set this field 
+to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed, PPM 
+shall set this field to 1b. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to a 1b. 
+  
+The Data Index is used to synchronize the OPM/PPM and the LPM. If the Data Index in the status 
+does not match the Data Index in the command, the OPM/PPM shall consider the command as failed. 
+It is per OPM/PPM discretion how to proceed from this point (e.g. re-send data, cancel operation, 
+reset the connector, etc.).   
+4.5.26 Set Sink Path (R) 
+This command is used to either enable the sink path to get power from the port partner or disable 
+the sink path. An attempt to enable the sink path when the LPM is in the power provider mode or 
+when no port partner is connected shall result in the Error Indicator bit getting set to 1b. 
+The format of the Sink Path Command Structure for this command is given in Table 4-. 
+
+===== PAGE 77 =====
+Revision 2.0 
+- 78 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+Table 4-71: SET_SINK_PATH Command 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Command 
+8 
+This field shall be set to SET_SINK_PATH. 
+8 
+Data Length 
+8 
+This field shall be set to zero. 
+16 
+Connector Number 
+7 
+This field indicates the connector whose Power 
+Direction Role is to be modified. 
+A value of zero in this field is illegal. 
+23 
+Sink Path 
+1 
+This bit should be set to one to enable the sink path on 
+the specified connector. To disable the sink path this 
+bit shall be set to zero. 
+24 
+Reserved 
+40 
+Reserved and shall be set to zero. 
+On completion of the command the PPM shall set the CCI Data Structure as described in Table 4-64. 
+Table 4-64: SET_SINK_PATH Status 
+Offset 
+(Bits) 
+Field 
+Size 
+(Bits) 
+Description 
+0 
+Reserved 
+1 
+Reserved and shall be set to zero. 
+1 
+Connector Change 
+Indicator 
+7 
+If an asynchronous event occurred on a connector, then 
+the PPM shall set this field to the connector number on 
+which the change occurred. 
+8 
+Data Length 
+8 
+Set to 0x00. 
+16 
+Reserved 
+7 
+Reserved and shall be set to zero. 
+23 
+Security Request 
+Indicator 
+1 
+Set to 0b. 
+24 
+FW Update Request 
+Indicator 
+1 
+Set to 0b. 
+25 
+Not Supported 
+Indicator 
+1 
+Set to 0b. 
+26 
+Cancel Completed 
+Indicator 
+1 
+Set to 0b. 
+27 
+Reset Completed 
+Indicator 
+1 
+Set to 0b. 
+28 
+Busy Indicator 
+1 
+Set to 0b. If the PPM is Busy, then the PPM shall set this 
+field to a 1b and all other fields to zero. 
+29 
+Acknowledge 
+Command Indicator 
+1 
+Set to 0b. 
+30 
+Error Indicator 
+1 
+If the command was not successfully completed, the 
+PPM shall set this field to 1b. Also, if the LPM is in the 
+source mode, this bit shall be set to 1b. 
+Get_Error_Status command can provide additional 
+information. 
+31 
+Command Completed 
+Indicator 
+1 
+Set this field to 1b if the command is completed 
+successfully. 
+ 
+
+===== PAGE 78 =====
+Revision 2.0 
+- 79 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+4.6 Optional Features 
+Features are groups of commands and/or notifications that the PPM may optionally support. The 
+bmOptionalFeatures field in the GET_CAPABILITY Data indicates which optional features the PPM 
+supports. This section lists the optional features, and the commands and/or notifications associated 
+with each. 
+Table 4- describes each of the bits in the bmOptionalFeatures field in GET_CAPABILITY Data. Each 
+bit corresponds to a Feature, which is described in a subsequent section. 
+Table 4-65: bmOptionalFeatures Field Description 
+Bit 
+Description 
+0 
+SET_CCOM supported 
+1 
+SET_POWER_LEVEL supported* 
+2 
+Alternate mode details supported 
+3 
+Alternate mode override supported 
+4 
+PDO details supported 
+5 
+Cable details supported 
+6 
+External supply notification supported 
+7 
+PD reset notification supported 
+8 
+GET_PD_MESSAGE supported 
+9 
+Get Attention VDO 
+10 
+FW Update Request 
+11 
+Negotiated Power Level Change 
+12 
+Security Request 
+13 
+Set Re-timer Mode 
+* The field shall be set to always supported. It is left for backward compatability 
+4.6.1 SET_CCOM Supported 
+This feature indicates that the PPM supports the SET_CCOM command.  
+If the SET_CCOM Supported bit in the bmOptionalFeatures field is 0b, the PPM shall set the Not 
+Supported Indicator in the CCI Data Structure if it receives a SET_CCOM command. 
+4.6.2 SET_POWER_LEVEL Supported 
+This command is required and shall be set to always supported. 
+4.6.3 Alternate Mode Details Supported 
+This feature indicates that the PPM can report details about supported alternate modes to the OPM. 
+The following commands may be used by the OPM: 
+• 
+GET_ALTERNATE_MODES 
+• 
+GET_CAM_SUPPORTED 
+• 
+GET_CURRENT_CAM 
+If the Alternate Mode Details Supported bit in the bmOptionalFeatures field is 0b, the PPM shall set 
+the Not Supported Indicator in the CCI Data Structure if it receives a GET_ALTERNATE_MODES, 
+GET_CAM_SUPPORTED, or GET_CURRENT_CAM command. 
+
+===== PAGE 79 =====
+Revision 2.0 
+- 80 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+The following notifications are also supported, and may be enabled by the OPM: 
+• 
+Supported CAM Change 
+ 
+4.6.4 Alternate Mode Override Supported 
+This feature indicates that the PPM allows the OPM to change the currently negotiated alternate 
+mode using the SET_NEW_CAM command.  
+If the Alternate Mode Override Supported bit in the bmOptionalFeatures field is 0b, the PPM shall set 
+the Not Supported Indicator in the CCI Data Structure if it receives SET_NEW_CAM command.  
+4.6.5 PDO Details Supported 
+This feature indicates that the PPM can report details of Power Delivery Power Data Objects to the 
+OPM. The following commands may be used by the OPM: 
+• 
+GET_PDOS 
+If the PDO Details Supported bit in the bmOptionalFeatures field is 0b, the PPM shall set the Not 
+Supported Indicator in the CCI Data Structure if it receives GET_PDOS command. 
+The following notifications are also supported, and may be enabled by the OPM: 
+• 
+Negotiated Power Level Change 
+• 
+Supported Provider Capabilities Change 
+The Request Data Object field in the GET_CONNECTOR_STATUS Data will be valid. 
+4.6.6 Cable Details Supported 
+This feature indicates that the PPM supports the GET_CABLE_PROPERTY command.  
+If the Cable Details Supported bit in the bmOptionalFeatures field is 0b, the PPM shall set the Not 
+Supported Indicator in the CCI Data Structure if it receives GET_CABLE_PROPERTY command.  
+4.6.7 External Supply Notification Supported 
+This feature indicates that the PPM supports the External Supply Change notification. 
+4.6.8 PD Reset Notification Supported 
+This feature indicates that the PPM supports the PD Reset notification. 
+4.6.9 GET_PD_MESSAGE Supported 
+This feature indicates that the PPM supports the GET_PD_MESSAGE command.  
+If the GET_PD_MESSAGE Supported bit in the bmOptionalFeatures field is 0b, the PPM shall set the 
+Not Supported Indicator in the CCI Data Structure if it receives GET_PD_MESSAGE command.  
+4.6.10 Get Attention VDO Supported 
+This feature indicates that the PPM supports GET_ATTENTION_VDO command.  
+If the GET_ATTENTION_VDO Supported bit in the bmOptionalFeatures field is 0b, the PPM shall set 
+the Not Supported Indicator in the CCI Data Structure if it receives GET_ATTENTION_VDO command. 
+
+===== PAGE 80 =====
+Revision 2.0 
+- 81 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+4.6.11 FW_UPDATE_REQUEST Supported 
+This feature indicates that the PPM supports FW_UPDATE_REQUEST command.  
+If the FW_UPDATE_REQUEST Supported bit in the bmOptionalFeatures field is 0b, the PPM shall set 
+the Not Supported Indicaor in the CCI Data Structure if it receives FW_UPDATE_REQUEST command 
+4.6.12 Negotiated Power Level Changed Supported 
+This feature indicates that the PPM supports Power Level Notifications. 
+4.6.13 Security Request Supported 
+This feature indicates that the PPM supports SECURITY_REQUEST command.  
+If the SECURITY_REQUEST Supported bit in the bmOptionalFeatures field is 0b, the PPM shall set the 
+Not Supported Indicator in the CCI Data Structure if it receives SECURITY_REQUEST command. 
+4.6.14 Set Re-timer Mode Supported 
+This feature indicates that the PPM supports SET_RETIMER_MODE command.  
+If the SET_RETIMER_MODE Supported bit in the bmOptionalFeatures field is 0b, the PPM shall set the 
+Not Supported Indicator in the CCI Data Structure if it receives SET_RETIMER_MODE command . 
+ 
+
+===== PAGE 81 =====
+Revision 2.0 
+- 82 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+A Values of Constants 
+A.1. 
+Commands 
+Table A-1 Command Code 
+Command 
+Value 
+RESERVED 
+0x00 
+PPM_RESET 
+0x01 
+CANCEL 
+0x02 
+CONNECTOR_RESET 
+0x03 
+ACK_CC_CI  
+0x04 
+SET_NOTIFICATION_ENABLE  
+0x05 
+GET_CAPABILITY 
+0x06 
+GET_CONNECTOR_CAPABILITY 
+0x07 
+SET_CCOM  
+0x08 
+SET_UOR 
+0x09 
+SET_PDM (obsolete) 
+0x0A 
+SET_PDR 
+0x0B 
+GET_ALTERNATE_MODES 
+0x0C 
+GET_CAM_SUPPORTED 
+0x0D 
+GET_CURRENT_CAM 
+0x0E 
+SET_NEW_CAM 
+0x0F 
+GET_PDOS 
+0x10 
+GET_CABLE_PROPERTY 
+0x11 
+GET_CONNECTOR_STATUS 
+0x12 
+GET_ERROR_STATUS 
+0x13 
+SET_POWER_LEVEL 
+0x14 
+GET_PD_MESSAGE 
+0x15 
+GET_ATTENTION_VDO 
+0x16 
+Reserved 
+0x17 
+GET_CAM_CS 
+0x18 
+LPM_FW_UPDATE_REQUEST 
+0x19 
+SECURITY_REQUEST 
+0x1A 
+SET_RETIMER_MODE 
+0x1B 
+SET_SINK_PATH 
+0x1C 
+ 
+
+===== PAGE 82 =====
+Revision 2.0 
+- 83 - 
+ UCSI Specification 
+January 2022 
+ 
+  
+Copyright © 2022 USB Promoter Group. All rights reserved. 
+A.2. 
+Parameter values 
+Table A-2 Parameter Values 
+CONSTANT 
+Minimum Value 
+Maximum Value 
+MAX_DATA_LENGTH 
+N/A 
+0xFF 
+MAX_NUM_ALT_MODE 
+N/A 
+0x80 
+MIN_TIME_TO_RESPOND_WITH_BUSY 
+0x0A 
+N/A 
+GET_ERROR_STATUS_DATA_LENGTH 
+N/A 
+0x10 
+LPM_BUSY_ATOMIC_TIME  
+0xF0  
+N/A  
+ 
+A.3. 
+Example of LPM FW update from the Port Partner 
+Port Partner OPM/
+PPM
+Port Partner LPM
+ LPM
+PPM/OPM
+App
+FW Request update
+FW Request Update
+FW Request Update over CC lines
+Assert alert
+Set FW update indicator from port partner
+Read CCI
+CCI
+MESG IN
+comment 1:
+Example of 
+updating 500 
+bytes of patch 
+from port 
+partner
+comment 2: CCI
+Connector change indicator:3F
+Data Length: 260
+Data Index: 0
+Security Request Indicator:0
+FW Update Request Indicator:1
+Not Supported Indicator: 0
+Cancel Completed Indicator:0
+Reset Completed Indicator: 0
+Busy Indicator:0
+ACK ind: 0
+Error indicator: 0
+CCI: 0
+End_Of_Message Indicator: 0
+MESG IN
+comment 4: MESG IN
+Read in chunks of  128 bytes till 260
+ACK
+Firmware Response
+FW Request Update
+FW Request Update over CC lines
+FW Request Update
+De-Assert alert
+Set FW update indicator from port partner
+Assert alert
+Read CCI
+CCI
+MESG IN
+MESG IN
+comment 5: CCI
+Connector change indicator:3F
+Data Length: 240
+Data Index: 4
+Security Request Indicator:0
+FW Update Request Indicator:1
+Not Supported Indicator: 0
+Cancel Completed Indicator:0
+Reset Completed Indicator: 0
+Busy Indicator:0
+ACK ind: 0
+Error indicator: 0
+CCI: 0
+End_Of_Message: 0 on first chunk 
+and 1 on the last
+Firmware response
+Frimware Response
+De-Assert alert
+Writing to EEPROM offset 0 + Data_ Index*128
+Writing to EEPROM offset 260 + Data_Index * 128
+Firmware Response
+Firmware Response
+comment 3: FW update command
+command: 0x19
+data_length (requested): 128 bytes
+connector number: 1
+device: 0
+FW protocol revision: 1
+FW update request: 0x89
+Data Index: 0
+End of Message: 0
+LPM FW UPDATE REQUEST
+Prepare memory chunk to message in 
+loop
+Data_Index++
+LPM FW UPDATE REQUEST
+Prepare memory chunk to message in 
+loop
+Data_Index++
+comment 6: FW update command
+command: 0x19
+data_length (requested): 128 bytes
+connector number: 1
+device: 0
+FW protocol revision: 1
+FW update request: 0x89
+Data Index: 0
+End of Message: 0
+comment 7: MESG IN
+Read in chunks of  128 bytes till 240
+ 
