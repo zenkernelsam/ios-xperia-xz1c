@@ -19,8 +19,9 @@ OpenAI **Responses API** 请求转发给上游中转站；遇到限流/高负载
 | 文件 | 状态 | 说明 |
 |------|------|------|
 | `anyroute_squeeze.py` | ✅ 稳定 v1.5.1 | AnyRouter 版，已验证整夜无人值守可用。**不要动它**（用户明确要求） |
-| `openrouter_squeeze.py` | 🚧 开发中 v1.0.1 | OpenRouter 版，新脚本，**待 debug**（见第七节） |
-| `mock_upstream.py` | 测试用 | 模拟上游：前 N 次返回 500 限流，之后返回 200 SSE。用于本地测试重试逻辑 |
+| `openrouter_squeeze.py` | ✅ v1.1.1 | OpenRouter 版，已针对 **Piebald 10054 断连**完成大修（见第五节 #9-#16），mock 冒烟测试通过（default + buffer-stream 双场景） |
+| `mock_upstream.py` | 测试用 | 模拟上游：前 N 次返回 500 限流，之后返回 200 SSE。用于本地测试重试逻辑（已加 Content-Length 定界防 close 竞态） |
+| `smoke_test.py` | 测试用 | 裸 socket 冒烟测试：起 mock+代理，验证两种流模式（default / --buffer-stream）。**每次改完脚本必须跑**：`python smoke_test.py` |
 | `README.md` | 仅覆盖 AnyRouter 版 | 用法文档，缺 OpenRouter 版说明 |
 
 ### 两个脚本对比（关键差异）
@@ -72,9 +73,11 @@ Codex / Piebald ──▶ 本地代理 127.0.0.1:<port> ──▶ 上游中转�
 ## 四、当前进度（截至本 commit）
 
 - ✅ AnyRouter 版 v1.5.1：整夜无人值守实测通过（2026-08-14），核心目标达成
-- ✅ OpenRouter 版 v1.0.1 已建好，语法检查通过
-- ✅ OpenRouter 版已加：key 透传、双斜杠修复、Piebald/Codex 客户端识别
-- 🚧 **待办**：OpenRouter 版 + Piebald 实测 debug（用户接下来要做的）
+- ✅ OpenRouter 版 v1.1.1：**Piebald 10054 断连问题已修复**（踩坑 #9-#18），
+  mock 冒烟测试双场景通过（default：TTFB 毫秒级、重试成功、chunked 流完整；
+  buffer-stream：Content-Length 完整缓冲）。含一次重大回归修复（踩坑 #16）
+- ✅ 回归测试：`python smoke_test.py`（default + buffer-stream 双场景，改完必跑）
+- 🚧 **待办**：OpenRouter 版 v1.1.1 + Piebald 真机实测（用户接下来要做的）
 
 ---
 
@@ -96,6 +99,43 @@ Codex / Piebald ──▶ 本地代理 127.0.0.1:<port> ──▶ 上游中转�
 7. **改 config.toml 后必须完全退出并重启客户端**：Codex 有 provider 快照缓存。
 8. **Windows 上客户端断连会刷 traceback**：`ConnectionAbortedError(10053)` /
    `ConnectionResetError(10054)` 需安静处理 + 每个响应后主动 `Connection: close`。
+9. **中文 Windows + 日志重定向 = GBK 编码炸线程（v1.1.0 修复）**：stdout 被重定向到
+   文件/管道时 Python 退回 GBK，日志里的 `✅/⛔/⚠️` 触发 `UnicodeEncodeError`
+   → 整个请求处理线程崩 → 客户端 10054。已强制 stdout/stderr UTF-8
+   （`reconfigure(encoding="utf-8", errors="replace")`）。**任何新脚本都要带这一条**。
+10. **`end_headers()` 不 flush（v1.1.0 修复）**：响应头只是写进 wfile 内存缓冲区，
+    重试期间零字节静默时头永远不会真正发出 → Piebald 等不到响应 → 传输层重试 10 次 → 10054。
+    发头后必须立即 `wfile.flush()`。这就是「先发头吊连接」模式必须配套的细节。
+11. **Piebald 与 Codex 对"静默等待"耐受度完全不同**：Codex 能等几分钟"正在思考"；
+    **Piebald 的 HTTP transport 只给很短时间**，等不到响应头就自己断连并内部重试
+    （错误样式：`HTTP transport failed ... os error 10054 (Retried 10 times)`）。
+    所以 OpenRouter 版默认流模式改为**先发 200+SSE 响应头、零事件字节静默重试**
+    （不发心跳注释——HANDOVER #2 的坑依然成立）。Codex 也兼容此模式。
+12. **全局重试锁可被单请求霸占 600s**：原版把 stream_timeout(600s) 套在拿响应头上，
+    上游一黑洞其他对话全部饿死。新增 `--upstream-timeout`（默认45s）：只管"挤进去"
+    阶段（拿到上游响应头之前），拿到头之后仍用 600s 慢慢读流。
+13. **Windows 双开陷阱（v1.1.0 修复）**：`allow_reuse_address=True` 在 Linux 是防
+    TIME_WAIT 的常规操作，但 **Windows 上 SO_REUSEADDR 允许两个进程同时 bind 同一端口**，
+    新连接被随机分发给新旧实例 → 时好时坏的 10054。已改为：Windows 独占绑定
+    （REUSEADDR 关 + `SO_EXCLUSIVEADDRUSE`），非 Windows 保持 REUSEADDR。
+14. **Windows close 竞态会丢尾部字节 / 发 RST（v1.1.0 修复）**：写完响应直接 close，
+    内核可能在数据还在路上时就发 RST（客户端表现为 10054 + body 缺失/截断）。
+    已在所有响应路径加 `_graceful_close()`：`shutdown(SHUT_WR)` 让 FIN 排队在数据后面。
+15. **listen backlog 默认只有 5**：多对话突发连接会溢出被 RST。已调到 128
+    （`request_queue_size`）。
+16. **大编辑后必须跑冒烟测试（v1.1.1 血泪教训）**：某次编辑重构 `_retry_then_stream`
+    时把 `_buffer_and_stream` 整个方法误删了（方法体还在但名字变成了另一个方法），
+    `--buffer-stream` 模式一收到请求就 `AttributeError` → 给 Piebald 写 500 → 10054。
+    `smoke_test.py` 已扩展为 default + buffer-stream 双场景，**改完必跑**：
+    `python smoke_test.py` 输出 `OVERALL: PASS` 才能交付。
+17. **"挤进去"短超时不能污染读流阶段（v1.1.1 修复）**：`upstream_open_bounded` 用
+    upstream_timeout(45s) 开 urlopen 防锁霸占，但 urllib 的 timeout 是套在整个
+    socket 生命周期上的——不处理的话读流阶段也只剩 45s，高峰推理停顿 >45s 会被切断。
+    修复：拿到响应头后 `resp.fp.raw._sock.settimeout(stream_timeout)` 恢复长超时。
+18. **Windows 上 REUSEADDR 与 EXCLUSIVEADDRUSE 不能同时设置**（setsockopt 直接 10022），
+    只能二选一。实测结论（本机）：
+    - 仅 EXCL（无 REUSEADDR）：TIME_WAIT 下重启 **不受影响**，且能挡住仅 REUSEADDR 的
+      旧实例双开（第二个进程 bind 报 10048）→ v1.1.x 的绑定配置就是最优解，不要动。
 
 ---
 
@@ -112,6 +152,9 @@ Codex / Piebald ──▶ 本地代理 127.0.0.1:<port> ──▶ 上游中转�
 | HTTP 401/403/402 | Key 无效 / 余额不足 | 立即停止（fatal），不白刷 |
 | HTTP 404 `/api/v1//responses`（双斜杠） | 客户端 base_url 末尾斜杠叠加 | 已修复（斜杠折叠） |
 | `IncompleteRead (N bytes read)` | 上游提前关闭 | `--buffer-stream` 自动重试 |
+| Piebald `HTTP transport failed ... os error 10054 ... [Retried 10 times]` | 见踩坑 #9-#18：旧版"成功后才发头"+头未 flush / 日志 GBK 炸线程 / 双开旧实例 / close 竞态 RST / 某次编辑误删 `_buffer_and_stream` 导致 `--buffer-stream` 全崩 | 升级 **v1.1.1** 且**启动命令不要带 `--buffer-stream`**（默认模式已通吃）；重启前确认旧进程已退出 |
+| Piebald `tcp connect error ... os error 10061` | **18181 上没有任何进程在监听**（代理没启动/已关闭），不是脚本 bug | 先启动代理并用 `netstat -ano \| findstr :18181` 确认 LISTENING，再开 Piebald |
+| `'gbk' codec can't encode character '\u2705'` | 中文 Windows 下 stdout 重定向到文件后用 GBK 编码日志 | 已修复（强制 UTF-8）；新脚本记得带同样的 reconfigure |
 
 ---
 
@@ -128,11 +171,37 @@ Codex / Piebald ──▶ 本地代理 127.0.0.1:<port> ──▶ 上游中转�
 4. **双斜杠修复是否生效**：不再出现 `//responses` 的 404。
 5. **截断流**：若出现 `stream closed before response.completed`，推荐 `--buffer-stream`。
 
-### Windows 上启动 OpenRouter 版
+### Windows 上启动 OpenRouter 版（v1.1.1）
 
 ```bat
 cd C:\路径\anyrouter-squeeze
-python openrouter_squeeze.py --mode proxy --buffer-stream --debug-headers --log-file openrouter.log
+python openrouter_squeeze.py --mode proxy --log-file openrouter.log
+```
+
+- 默认模式已是「先发响应头+静默重试」，Piebald/Codex 通吃，**不要加** `--buffer-stream`
+  （缓冲模式下重试期间 Piebald 收不到任何字节，长时间排队仍可能超时）。
+- `--upstream-timeout 45`：挤进去阶段单次请求超时（防单请求霸占全局锁饿死其他对话）。
+
+**启动后必须确认两件事：**
+```bat
+:: 1) 横幅显示 v1.1.1
+:: 2) 端口确实在监听
+netstat -ano | findstr :18181
+::   应看到 TCP 127.0.0.1:18181 ... LISTENING
+```
+
+**⚠️ 重启新版前必须确认旧进程已退出**（Windows 双开旧实例 = 间歇 10054 的来源之一）：
+
+```bat
+netstat -ano | findstr :18181
+:: 有输出就按 PID 杀掉
+taskkill /F /PID <pid>
+```
+
+### 回归测试（改完代码必跑）
+
+```bash
+python smoke_test.py    # 双场景（default + --buffer-stream），输出 OVERALL: PASS 才可交付
 ```
 
 ### 语法检查

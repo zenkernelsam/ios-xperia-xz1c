@@ -32,23 +32,29 @@ class H(BaseHTTPRequestHandler):
             self.send_response(500)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
+            self.wfile.flush()
+            time.sleep(0.3)
         else:
             print(f"[mock] #{n} → HTTP 200 SSE", flush=True)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            events = [
+            body_bytes = b"".join(e.encode("utf-8") for e in [
                 'event: response.created\ndata: {"type":"response.created","response":{"id":"r_test","status":"in_progress"}}\n\n',
                 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hello from mock"}\n\n',
                 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r_test","status":"completed"}}\n\n',
-            ]
-            for e in events:
-                self.wfile.write(e.encode("utf-8"))
-                self.wfile.flush()
-                time.sleep(0.15)
+            ])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            # 关键：带 Content-Length + Connection: close，客户端/代理按长度读完，
+            # 不依赖"连接关闭"来定界 —— 避免 Windows 上 close 竞态先发 RST 丢数据
+            self.send_header("Content-Length", str(len(body_bytes)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body_bytes)
+            self.wfile.flush()
+            time.sleep(0.3)  # 留出时间让数据送达对端后再关连接
         self.close_connection = True
 
 
