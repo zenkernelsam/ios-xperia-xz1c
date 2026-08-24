@@ -1,0 +1,2 @@
+# 统一换行符策略:提交时存 LF,Windows 检出 CRLF,Linux/macOS 检出 LF
+* text=auto
