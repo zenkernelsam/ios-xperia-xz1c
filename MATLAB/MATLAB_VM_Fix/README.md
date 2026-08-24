@@ -116,21 +116,21 @@ launchctl setenv JAVA_TOOL_OPTIONS "-Dsun.java2d.metal=false -Dsun.java2d.opengl
 > 该变量会被**所有** Chromium 内核的应用继承（如 PLECS 的 Qt WebEngine），
 > 强制它们也走 SwiftShader 软件渲染，导致 UI 拖拽/连线/组件交互失灵。
 >
-> **最终实际方案（2026-08-14）**：用**启动器 wrapper** 替换 MATLAB 主程序，
+> **最终实际方案**：用**启动器 wrapper** 替换 MATLAB 主程序，
 > 由 wrapper 在 exec 前 `setenv("USE_SWIFTSHADER","1")`，只对 MATLAB 进程注入：
-> - `Contents/MacOS/MATLAB` → 已替换为 50KB wrapper（签名 `matlab_launcher-*`）
+> - `Contents/MacOS/MATLAB` → wrapper（约 52KB，adhoc 签名）
 > - `Contents/MacOS/MATLAB_real` → 原真正的 MATLAB 二进制（141KB）
-> - wrapper 逻辑：`setenv` → `execv MATLAB_real`
+> - wrapper 逻辑（v2，2026-08-24）：检查标记文件 `~/Desktop/Patch/MATLAB/MATLAB_VM_Fix/NO_SWIFTSHADER`
+>   - 无标记 → `setenv("USE_SWIFTSHADER","1")` 后 `execv MATLAB_real`（当前默认）
+>   - 有标记 → 直接 `execv MATLAB_real`（VM 1.2 OpenGL 试验用，现已不用）
+> - 源码：`~/Desktop/Patch/MATLAB/MATLAB_VM_Fix/matlab_launcher_v2.c`
 >
-> ⚠️ 为什么不走 Info.plist LSEnvironment：
-> 早期尝试写入 `Info.plist` 的 `LSEnvironment`，但 bundle 签名损坏
-> （`Info.plist=not bound`，因 MATLAB bundle 布局特殊无法重签），
-> LaunchServices 拒绝读取 LSEnvironment，注入从未生效。
-> 启动器 wrapper 绕开了 bundle 签名问题，已验证 `USE_SWIFTSHADER=1`
-> 正确注入 MATLAB 进程。
+> ⚠️ 注意：注入源的**唯一**正确位置是 wrapper。历史上还曾有：
+> - Info.plist `LSEnvironment`（已删除——bundle 签名损坏，LaunchServices 不读取）
+> - `launchctl setenv` 全局（已清除——会污染 PLECS 等应用）
 >
-> 注：本项为**辅助增强**，与 §2.2 的 GPU 补丁（`--disable-gpu`）功能重叠，
-> 二者有一即可保证编辑器正常。
+> 诊断技巧：验证进程环境时不要用 `ps eww | grep 变量名`（命令字符串自污染），
+> 应在 MATLAB 内执行 `getenv('USE_SWIFTSHADER')` 确认。
 
 ---
 
@@ -328,4 +328,52 @@ MATLAB_VM_Fix/
 
 ---
 
-*记录日期：2026-08-14（最终更新）*
+## 九、当前版本状态（2026-08-24 VM 1.2 试验后）
+
+### 稳定配置总览（所有项已验证）
+
+| 组件 | 状态 |
+|---|---|
+| figure 渲染 | `startup.m`：Painters + docked（曲线完整、稳定） |
+| CEF JIT 补丁 | ✅ 在位（TS_PROCESS_CRASHED 修复，**永久保留**——1.2 未修 Hypervisor 层） |
+| GPU 字符串补丁 | ✅ 在位（Live Editor / Preferences） |
+| 增强补丁（NOP×3 + SwiftShader 强制） | ✅ 在位 |
+| USE_SWIFTSHADER | ✅ v2 wrapper 注入（无 NO_SWIFTSHADER 标记） |
+| JAVA_TOOL_OPTIONS | ✅ LaunchAgent 设置（Swing 软件渲染） |
+| LaunchAgent | ✅ 已加载，登录自动运行 |
+
+### VM 1.2 试验结论（详见 experiment_vm12.md）
+
+- 1.2 的 OpenGL 加速**对 MATLAB figure 不可用**：第一次 plot 勉强成功（慢），
+  之后 GL 管线损坏全部空白。根因：兼容层只修简单游戏场景，
+  未覆盖 MATLAB 的 VBO+着色器+MSAA 管线。
+- Preferences 在 1.2 下**自发改善**（但多开后仍有撕裂）。
+- 将来 VM 更新若提到 MSAA/VBO/着色器修复，可重试 OpenGL。
+
+### 当前版本 vs ~/MATLAB_R2024a_BACKUP.app 的区别
+
+备份是 2026-08-24 试验**前**做的。两者差异：
+
+| 项 | 备份（试验前） | 当前版本 |
+|---|---|---|
+| 二进制补丁（JIT/GPU/增强） | 相同 ✅ | 相同 ✅ |
+| startup.m | Painters + docked | Painters + docked（仅注释更新） |
+| wrapper | v1（无条件注入） | **v2**（带 NO_SWIFTSHADER 标记检测，默认行为相同） |
+| Info.plist LSEnvironment | **有** USE_SWIFTSHADER=1 | 无（已删，更干净，避免双注入） |
+| launchctl 全局 USE_SWIFTSHADER | 可能有 | 无（已清） |
+
+**结论：当前版本 ≥ 备份**（更干净、wrapper 更灵活、行为等价）。
+若回滚到备份，需注意备份的 Info.plist 含旧 LSEnvironment 键（无害但冗余）。
+
+### 已修复的脚本/文件错误历史（避免再犯）
+
+- `patch_cef_jit.py`：fileoff/vaddr 混用 bug 已修（fat binary 拒绝处理）
+- `patch_cef_gpu.py`：fat binary 静默破坏 bug 已修
+- 诊断自污染：`ps eww | grep 变量名` 会匹配自身命令行 → 用 MATLAB `getenv()` 验证
+- 补丁后必须完全重启 MATLAB（旧进程不加载新 dylib）
+- 不要 `codesign --deep` 重签整个 MATLAB bundle（"unsealed contents" 报错）
+- 不要全局 `launchctl setenv USE_SWIFTSHADER`（污染 PLECS 等 Chromium 应用）
+
+---
+
+*记录日期：2026-08-24（VM 1.2 试验后最终版）*

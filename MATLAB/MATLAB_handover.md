@@ -91,6 +91,16 @@
 
 这些是 CEF 渲染在 VM 上的固有限制，与 Preferences 同源，未找到彻底根治手段。
 
+### 4.1 VM 1.2 OpenGL 加速试验结论（2026-08-24）
+
+VirtualMacOniPad 1.2 引入了 OpenGL/OpenCL 加速（OpenGLPVGCompat 兼容层），
+对 MATLAB figure **不可用**：
+- 坐标轴/网格/标签正常，但**曲线(line)不显示**；关闭 GraphicsSmoothing 后仅第一次成功（极慢），之后 GL 管线损坏全部空白
+- 离屏渲染（print 导出）正常 = 数据管线没问题，仅屏幕上屏失败
+- 根因：兼容层只修了简单游戏场景（清 FSAA 采样、Rosetta 顶点缓冲内联），未覆盖 MATLAB 的 VBO+着色器+MSAA 管线
+- **结论：figure 保持 Painters + docked 稳定方案；JIT/GPU 补丁全部保留**
+- 将来 VM 更新若 changelog 提到 MSAA/VBO/着色器修复，可重试 OpenGL
+
 ---
 
 ## 5. 关键文件清单（macOS）
@@ -102,15 +112,18 @@
 ├── patch_cef_gpu_extra.py     # 补丁器2b：地址特定增强（R2024a 专用）
 ├── matlab_vm_fix.sh           # 一键修复（LaunchAgent 登录自动运行）
 ├── com.user.matlab-vm-fix.plist  # LaunchAgent 配置
-├── Log/matlab_vm_fix.log      # 运行日志
-└── README.md                  # 完整文档（根因/修复/踩坑/审计）
+├── matlab_launcher_v2.c       # wrapper 源码（NO_SWIFTSHADER 标记检测）
+├── experiment_vm12.md         # VM 1.2 OpenGL 加速试验方案与结论
+├── backups/                   # 备份资产（UNPATCHED 原始版 + PATCHED 工作版）
+├── Log/matlab_vm_fix.log      # 运行日志（git 已忽略）
+└── README.md                  # 完整文档（根因/修复/踩坑/审计/版本状态）
 
 ~/Documents/MATLAB/startup.m   # figure 修复（Painters + docked）
 
 ~/Library/LaunchAgents/com.user.matlab-vm-fix.plist  # 已部署的 LaunchAgent
 
 /Applications/MATLAB_R2024a.app/Contents/MacOS/
-├── MATLAB                      # 启动器 wrapper（注入 USE_SWIFTSHADER=1）
+├── MATLAB                      # v2 启动器 wrapper（注入 USE_SWIFTSHADER=1）
 └── MATLAB_real                 # 原真正 MATLAB 二进制
 ```
 

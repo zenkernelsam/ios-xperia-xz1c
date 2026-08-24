@@ -41,6 +41,14 @@ archive/plugins_full.txt
 matlab_vm_fix.log
 MATLAB/MATLAB_VM_Fix/Log/
 
+# 回滚资产大二进制不入库（README.md 与 sha256 清单仍入库）
+MATLAB/MATLAB_VM_Fix/backups/CEF_*
+MATLAB/MATLAB_VM_Fix/backups/libmw*
+MATLAB/MATLAB_VM_Fix/backups/MATLAB_*
+MATLAB/MATLAB_VM_Fix/backups/Info.plist.backup
+MATLAB/MATLAB_VM_Fix/backups/startup.m.backup
+MATLAB/MATLAB_VM_Fix/backups/com.user.matlab-vm-fix.plist
+
 # python bytecode
 __pycache__/
 
