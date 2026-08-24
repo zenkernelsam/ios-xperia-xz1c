@@ -1,8 +1,32 @@
 # VirtualMacOniPad 1.2 试验方案（OpenGL/OpenCL 加速 vs MATLAB 补丁）
 
-> 目标：验证 VM 1.2 的 OpenGL/OpenCL 加速能否让 MATLAB **无需补丁**正常工作。
+> 目标：验证 VM 的 OpenGL/OpenCL 加速能否让 MATLAB **无需补丁**正常工作。
 > 原则：**全程保留当前可用的 MATLAB**，随时可回滚。
-> 更新：2026-08-24（试验完成，结论见 §六）
+> 更新：2026-08-24（1.2 试验完成，结论见 §六）
+
+---
+
+## 🚀 下次 VM 新版快速重试入口（先看这个）
+
+1. **看 changelog 找关键词**：`MSAA` / `VBO` / `shader` / `OpenGL` / `GL renderer`
+   - 有 → 值得试（1.2 失败就是因为没修这些）
+   - 只有游戏/视频类修复 → 大概率对 MATLAB 无用，跳过
+2. **先跑 3 连测**（全部通过才继续）：
+   ```matlab
+   plot(1:10); drawnow;                 % 第 1 次
+   plot(1:10, (1:10).^2); drawnow;      % 第 2 次（1.2 时这次就坏了）
+   plot(rand(50)); drawnow;             % 第 3 次
+   ```
+   - 3 次都显示曲线 → OpenGL 可用，继续
+   - 任何一次空白 → 立即停，结论同 1.2
+3. **通过后切 OpenGL**：
+   ```matlab
+   set(groot,'defaultFigureRenderer','opengl');
+   set(groot,'defaultFigureWindowStyle','normal');
+   ```
+   写入 `~/Documents/MATLAB/startup.m` 并重启验证
+4. **回滚资产**在 `~/Desktop/Patch/MATLAB/MATLAB_VM_Fix/backups/`（大二进制仅磁盘）
+5. **记录结论**：追加到本文档 §六
 
 ---
 
