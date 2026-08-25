@@ -8,21 +8,21 @@
 用户想在机械革命无界14X (MECHREVO WUJIE14XA, AMD Ryzen 7 8845HS, ODM=Uniwill, Project ID 0x1A) 上，
 让小米 MDY-15-EL 充电器（对笔记本 PD 上限 65W）**只输出约 45W**。
 
-**2026-08-25 更新（最重要）**:
-- 之前结论"软件层确认无解"【已过时/错误】
-- **新发现**: EC[0x0834-35] queued_charge_current 可【直接限制充电电流】
-- 通过 ec_reverse 的 i2ec_rw.py (IT5571 I2EC 端口 0x681-683) 访问
-- 这是【唯一】不碰CPU、只限充电电流的软件路径 → 见第4节第0项
+**2026-08-25 晚 实测修正（结论性，见 FINDINGS_LINUX.md 第九节）**:
+- 早前"0x0834 充电电流直控"的乐观判断【已被实测证伪】：
+  0x0834 直写 ~2s 被固件覆盖；hold 循环导致 0↔1250mA 电流振荡。
+- **真正有效的软件杠杆 = 充电电压 0x0522/0x0836 压到包电压以下** → 干净停充/恢复。
+- 已落地 `charge_power_guard.py`（总功率估算充电守护，不碰 CPU）：估算总功率超上限即停充。
 - 用户明确需求: "不想对cpu做任何设置，改变的只有充电头的电流"
 
-真正控制 = 修改充电电流/功率，**不是** CPU throttle。
+真正控制 = 充电电压杠杆（停充/恢复），**不是** CPU throttle，也不是 0x0834 直写。
 同时解决“充电过热断充、拔插复活”问题（充电头 IP2726 NTC 过温保护触发）。
 
-当前结论（2026-08-25 修正）：
-- Windows 软件层已确认无法通过 UCSI 标准命令改 PD 合同（SET_POWER_LEVEL 等全部 NOT_SUPPORTED）。
-- **但【不是没救】！** 新发现 EC[0x0834-35] queued_charge_current 可直接限制充电电流（SMBus 层），
-  绕过了 UCSI 限制，且完全不动 CPU。这是当前最高优先级方案，见第4节第0项。
-- Linux 阶段第一要务 = 用 ec_reverse 的 i2ec_rw.py 读/写 0x0834 实测充电电流直控。
+当前结论（2026-08-25 晚修正）：
+- UCSI 标准命令改 PD 合同：Windows/Linux 均 NOT_SUPPORTED，此路关闭。
+- 充电电流 0x0834 直写：被固件 ~1s 覆盖，此路关闭。
+- **充电电压 0x0522/0x0836 压到包电压以下：干净停充/恢复，已验证可行**（唯一不碰 CPU 的软件杠杆）。
+- 落地工具 = `charge_power_guard.py`（`sudo python3 charge_power_guard.py`，--dry-run 只监控）。
 
 ## 1. 环境事实（重要）
 - 机器: MECHREVO WUJIE14XA, AMD Ryzen 7 8845HS w/ Radeon 780M
@@ -107,8 +107,12 @@ Windows 下已确认:
 
 ## 4. Linux 阶段主攻方向（按优先级）
 
-### ⭐⭐⭐ 0. 充电电流直控（新发现！最高优先级）
-**2026-08-25 重大突破：EC[0x0834-35] = queued_charge_current 可以直接限制充电电流！**
+### ⭐⭐⭐ 0. 充电电流直控（已证伪！勿走此路）
+> ⚠️ **2026-08-25 晚实测推翻**：0x0834 直写 ~2s 被固件覆盖，hold 循环导致电流振荡。
+> 真正可行的杠杆是【充电电压 0x0522/0x0836 压到包电压以下】→ 见 `charge_power_guard.py`
+> 和 FINDINGS_LINUX.md 第九节。本节保留作历史记录，**不要再按本节操作**。
+
+**（历史）2026-08-25 曾误判为突破：EC[0x0834-35] = queued_charge_current 可以直接限制充电电流**
 
 来源: `src/ec_reverse/tools/ec_registers.tsv`（EC固件二进制逆向出的159个符号化寄存器）
 
@@ -248,20 +252,20 @@ sudo cat /sys/firmware/acpi/tables/DSDT > DSDT.dat
 
 ## 6. 给 Linux Agent 的立刻行动清单（按顺序！）
 1. 找到项目目录：`find / -name "HANDOVER_LINUX.md" 2>/dev/null`
-2. 读本文件 + `EXPERIENCE_ARCHIVE.md` + `FINDINGS_LINUX.md`
+2. 读本文件 + `EXPERIENCE_ARCHIVE.md` + `FINDINGS_LINUX.md`（重点读第九节实测结论）
 3. **【探路】** `sudo python3 src/ec_reverse/tools/i2ec_rw.py read 0x200D` 检查 I2EC 模式
    - 0x03=读-写 → 继续；0x02=只读 → 报告用户；0x00=禁用 → 报告用户
-4. **【主攻】** `sudo bash charge_current_limit.sh status` 看当前充电电流/电压/功率
-5. **【测试】** `sudo bash charge_current_limit.sh limit 1500` 限流1500mA
-6. `watch -n1 cat /sys/class/power_supply/BAT0/current_now` 观察实际效果
+4. **【主攻】** 直接跑守护：`sudo python3 charge_power_guard.py --dry-run` 先看监控
+   （dry-run 只读不写，确认总功率估算正常后再去掉 --dry-run 实际守护）
+5. 观察 `watch -n1 cat /sys/class/power_supply/BAT0/current_now` 配合用户功率计验证效果
+6. 用 `--limit-watts` / `--idle-watts` / `--scale-watts` 按功率计读数校准模型
 7. 把结果写回 `FINDINGS_LINUX.md`，向用户汇报
-8. 如果写入被覆盖 → 常驻脚本每2秒重复写，或用0x07C3=0x04触发技巧
-9. 如果脚本报错 → 用原始 `i2ec_rw.py dump 0x0830 8` 调试周边寄存器
 
 ## 7. 文件索引（Linux 阶段）
-- `FINDINGS_LINUX.md` — Linux 探测结果（已存在，含I2C扫描和UCSI注入结论）
+- `FINDINGS_LINUX.md` — Linux 探测结果（第九节含 2026-08-25 晚实测结论）
 - `HANDOVER_LINUX.md` — 本文件
-- `charge_current_limit.sh` — ★ 充电电流直控一键脚本
+- `charge_power_guard.py` — ★ 总功率估算充电守护（电压杠杆停充/恢复，不碰CPU）
+- `charge_current_limit.sh` — 已废弃（0x0834 直写被固件覆盖，勿用）
 - `src/ec_reverse/` — ★ EC逆向仓库（i2ec_rw.py + ec_registers.tsv）
 - 原 Windows 文件全部保留供参考
 
@@ -270,7 +274,7 @@ sudo cat /sys/firmware/acpi/tables/DSDT > DSDT.dat
 - 喜欢冒险尝试新方法，给足尝试次数
 - 有 Type-C 功率计可实时验证
 - **明确要求: 不碰CPU任何设置，只改变充电头的电流（=功耗）**
-- 如果 0x0834 方案也失败，用户接受硬件 MITM 方案
+- 电压杠杆方案已验证可行；若仍不够，用户接受硬件 MITM 方案
 
 ## 9. 启动对话 Prompt（可直接复制给 Linux 上的 DeepSeek Harness）
 
@@ -279,56 +283,53 @@ sudo cat /sys/firmware/acpi/tables/DSDT > DSDT.dat
 
 【第一步：必读】
 1. 先读 HANDOVER_LINUX.md（用 find / -name "HANDOVER_LINUX.md" 定位）
-2. 再读 EXPERIENCE_ARCHIVE.md（含0x0834充电电流直控发现）
-3. 再读 FINDINGS_LINUX.md（含之前的I2C扫描和UCSI注入结论）
+2. 再读 FINDINGS_LINUX.md 第九节（含 2026-08-25 晚实测结论：0x0834 已证伪、电压杠杆可行）
+3. 再读 EXPERIENCE_ARCHIVE.md（历史档案，注意其中 0x0834 乐观判断已被实测推翻）
 
-【任务目标（2026-08-25更新）】
+【任务目标（2026-08-25晚更新）】
 用户想在机械革命无界14X（AMD 8845HS，ODM=Uniwill）上，
 让小米 MDY-15-EL 充电器（PD上限65W）只输出约45W。
-用户明确要求：【不碰CPU任何设置，只限制充电电流】。
+用户明确要求：【不碰CPU任何设置，只改变充电头的电流】。
 
-【核心方案：EC[0x0834-35] 充电电流直控（最高优先级）】
-- EC[0x0834-0x0835] = queued_charge_current (uint16 LE, mA)
-- 通过 SMBus ChargingCurrent(0x14) 让充电IC硬件级限流
-- 访问: ec_reverse 的 tools/i2ec_rw.py (IT5571 I2EC 端口 0x681-683)
-- 触发: EC[0x0832] bit0=1
-- 换算: 45W总输入 → 充电支路预算~30W → 电池16V → ~1800mA → 安全设1500mA
+【核心方案：充电电压杠杆 + 总功率守护（已验证可行）】
+- 充电头输出 = 系统功耗 + 电池充电功率。
+- 充电电压 EC[0x0522/0x0836] 压到包电压以下 → 充电电流归零（干净停充）；恢复电压即重新充电。
+- 落地工具：charge_power_guard.py（估算总功率超上限即停充，低于上限-滞回恢复）。
+- 用法：sudo python3 charge_power_guard.py --dry-run 先监控；去掉 --dry-run 实际守护。
+- 校准：--idle-watts / --scale-watts 按 Type-C 功率计读数调整。
 
-【已排除的旧方向（别重复）】
+【已排除的旧方向（别重复，均已实测）】
 - UCSI SET_POWER_LEVEL/GET_PDOS 等 → EC 全部 NOT_SUPPORTED（已实测）
 - 独立 TCPC 芯片 → 全机20条I2C总线扫描无果（已实测）
 - UCSI debugfs → 本机内核没有该节点（已实测）
+- 充电电流 0x0834 直写 → 被固件 ~1s 覆盖/hold 振荡（已实测，勿用）
+- 充电上限 0x07B9 停充 → 需 0x07C3 触发序列+固件 bug，不生效（已实测）
 
 【立即行动（按顺序，不要跳步）】
 1. find / -name "HANDOVER_LINUX.md" 2>/dev/null 定位项目目录
 2. 【克隆外部仓库】src/ 未提交到 git, 需要自己 clone（ec_reverse 是必须的）:
    cd <项目目录>/src
    git clone --depth 1 https://github.com/minortex/ec_reverse.git
-   git clone --depth 1 https://github.com/minortex/mech-forza-control.git
-   git clone --depth 1 https://github.com/LongSang01/wujie14X-Linux-Driver.git
    cd ..
    （若 src 不存在, 先 mkdir src; 若已 clone 过可跳过）
 3. 确认 src/ec_reverse/tools/i2ec_rw.py 存在
 4. 【探路】sudo python3 src/ec_reverse/tools/i2ec_rw.py read 0x200D
    - 检查 I2EC 模式: 0x03=读-写(继续) / 0x02=只读(报告用户) / 0x00=禁用(报告用户)
-5. 【主攻】sudo bash charge_current_limit.sh status  ← 优先用这个一键脚本!
-   （脚本自动处理字节序+备份+触发0x0832+回读验证, 比手动 i2ec_rw write 可靠）
-6. 【测试】sudo bash charge_current_limit.sh limit 1500
-7. watch -n1 cat /sys/class/power_supply/BAT0/current_now 观察实际效果
-8. 若电流没降 → 脚本会提示被EC覆盖 → 常驻脚本每2秒重复写
-9. 若脚本报错 → sudo python3 src/ec_reverse/tools/i2ec_rw.py dump 0x0830 8 调试
-10. 结果写回 FINDINGS_LINUX.md 并汇报
+5. 【主攻】sudo python3 charge_power_guard.py --dry-run  先看监控
+   （确认总功率估算正常后，去掉 --dry-run 实际守护）
+6. watch -n1 cat /sys/class/power_supply/BAT0/current_now 配合功率计观察实际效果
+7. 结果写回 FINDINGS_LINUX.md 并汇报
 
 【安全铁律】
 - i2ec_rw.py 的 write 自带 0x200D 读-写检查，不是 0x03 会拒绝写入
 - 读写间隔 ≥250ms；i2ec_rw.py 单实例（I2EC事务不可并发）
 - 拔插充电器前后5-20秒内不碰EC
-- 写任何寄存器前先读原值可回滚（charge_current_limit.sh 已内置备份）
+- 写任何寄存器前先读原值可回滚（charge_power_guard.py 退出自动恢复电压）
 - 用户有Type-C功率计可实时验证
 
 【工作方式】
 - 中文交流；给足尝试次数再下结论
-- 用户明确不碰CPU；若0x0834失败，接受硬件MITM方案
+- 用户明确不碰CPU；电压杠杆已验证可行；若仍不够，接受硬件MITM方案
 ```
 
 
