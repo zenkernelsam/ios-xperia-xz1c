@@ -1,16 +1,77 @@
 # PD HACK 项目 - 完整经验与成果档案（上下文丢失保险）
 # =====================================================
-# 更新: 2026-08-23 深夜 (v2, 补充UCSI大包与蓝屏分析)
-# 机器: 机械革命无界14X (MECHREVO WUJIE14XA), AMD平台, AMI BIOS N.1.06MRO09
-# ODM: Uniwill (Project ID 0x1A)
+# 更新: 2026-08-25 (v3, 补充社区逆向重大突破)
+# 机器: 机械革命无界14X (MECHREVO WUJIE14XA), AMD 8845HS, ODM=Uniwill/同方公模
+# BIOS: N.1.14MRO50 | EC: 21.200族 | Project ID 0x1A
 # 充电器: 小米 MDY-15-EL 90W (英集芯IP2726方案, 对笔记本PD输出上限65W)
 
-## ⚡ 快速恢复上下文清单（新会话必读）
-1. 本文件 = 所有经验的单一真相源
-2. TOMORROW_PLAN.md = 明日实验步骤（放电池到60%再拔插抓148B包）
-3. 核心工具 = uniwill_ec.py(读写EC) + ucsi_sniffer_v5.py(安全监听) + pd40_guard.py(功耗守护)
-4. 蓝屏教训 = 永不<100ms轮询EC，电源事件后20秒退避
-5. 最终目标 = 通过SET_RDO注入45W合同（当前卡点：IO端口扳机需内核驱动）
+## 🚀 2026-08-25 重大突破：社区逆向成果整合
+
+### 用户找到的关键资源（全部已分析）
+1. **w568w gist x2**: ACPI调用逆向 + 充电限制bug修复
+   - AMLI调试方法: bcdedit -debug on + WinDbg !amli set traceon spewon
+   - EC固件bug: limit_enabled永远false, 因0x087F(stored limit)>0x07FF不可写
+   - 修复: 写0x07B9=目标% → 写0x07C3=0x04触发limit_enabled → 等2秒store_limit() → 恢复
+2. **minortex/mech-forza-control**: 完整EC寄存器地图(来自dnSpy反编译GCUService)
+   - Windows后端: \\.\ACPIDriver IOCTL_EC_READ=2621482120 WRITE=2621482124
+   - 输入结构: struct.pack("<II", addr, val) 8字节
+3. **LongSang01/wujie14X-Linux-Driver**: wujie14xCC.go Go工具
+   - 0x0751 = 性能模式: 0xA0=25W / 0x00=45W / 0x10=65W
+4. **minortex/ec_reverse**: ★★★ EC固件二进制逆向(8051), 最深度资料
+   - docs/performance_power/ec_ac_battery_power_profile_investigation_20260726.md
+5. **deali.cn博客**: 刷Slimbook固件可解锁BIOS充电限制菜单
+6. **ArchWiki中文**: 确认同方公模=Tuxedo兼容
+
+### ★ 核心发现：功耗仲裁链（来自EC固件逆向）
+```
+用户/GCU 写 EC[0x0751] (模式: 0x00=Gaming 0xA0=Office 0x10=Turbo)
+  ↓ 固件用 0x0751 & 0x90 区分模式
+检查 AC状态 EC[0x0490].bit0 + 工作状态 EC[0x06E6]==1
+  ↓
+AC路径: 填候选槽 EC[0x0873/7B/8B]  (插电Turbo实测54/65/70W)
+电池路径: 按RSOC(EC[0x04AB])阶梯查ROM表→填 EC[0x0872/7A/8A]
+  ↓
+bank1:0xB761 仲裁 = 所有非零候选取最小值
+  ↓
+最终值 EC[0x086B/6C/6E] → 公开镜像 0x046A/6B/6F → 发布给SMU
+ryzenadj -i 可交叉验证 (STAPM/SPPT/FPPT)
+```
+
+### ★ 45W注入的正解：0x0783/84/85 override 路径！
+之前以为PL寄存器无效是错的。固件二进制确认 override 条件:
+```
+前提: APExist(0x0741.bit0)=1 AND Custom(0x0727.bit6)=1
+写入: EC[0x0783]=STAPM_W, [0x0784]=SPPT_W, [0x0785]=FPPT_W (单位W,非零才生效)
+效果: 覆盖内部字段 EC[0x08C0/1/3], 经仲裁后发布给SMU
+注意: AP离线时0xC47C会清空这些寄存器; 需维持ApExist
+建议45W配置: 0x0783=30, 0x0784=38, 0x0785=42 (留余量防过载)
+```
+配合已有手段: stationary慢充(限充电支路) + 45W模式override(限CPU) 
+=> 整机需求<45W => 小米头永不过热 => 断充根除
+
+### 其他重要寄存器（社区验证）
+| 地址 | 功能 |
+|---|---|
+| 0x0742 bit2 | 充电限制门控已启用标志 |
+| 0x07C3 / 0x0770 | 状态值(=4或5时limit_enabled=true); 本机0x07C3=0x05 |
+| 0x087F | Stored Limit(>0x7FF不可经ACPI写) |
+| 0x0983 bit1 | 电池降额组选择 |
+| 0x0522/0x0523 | EC限制的充电电压(LE word, 实测17000mV) R |
+| 0x04AB | RSOC% |
+| 0x07CC bit7 | USB-C优先级(性能/充电) |
+
+### Linux阶段结论(FINDINGS_LINUX.md)
+- I2C全总线扫描: 无独立TCPC, PD完全封装在EC内
+- /dev/mem直写UCSI邮箱+/dev/port触发0x93可行!
+- SET_POWER_LEVEL(0x14)注入成功但EC返回NOT_SUPPORTED(0x82000000)
+- 本机ACK命令码=0x04(非标准0x03, Uniwill定制)
+- 注入后需ACK清理恢复邮箱
+
+### BIOS镜像分析(GXxHXxxN114MRO50_CAP.EXE)
+- IDA已加载: AMI AFU刷写工具壳, 含SecureFlash EmbeddedEC模块
+- EC固件本体在capsule内, 可用minortex/ec_reverse的firmware_tool.py解析
+- ec_reverse提供8051反编译伪C生成器和寄存器符号表(tools/)
+
 
 
 ## 一、核心架构认知（最重要的心智模型）

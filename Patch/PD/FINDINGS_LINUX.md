@@ -5,6 +5,14 @@
 > 内核: 6.8.0-136-generic #136~22.04.1-Ubuntu SMP x86_64
 > 状态: 当前会话运行在受限容器/沙箱中，无 root、无 /dev/i2c-*、debugfs 只读
 
+## ⚠️ 2026-08-25 重要更新：结论已推翻！
+> 本文件原结论"软件层确认无解"【已过时】。
+> 新发现: **EC[0x0834-35] queued_charge_current** 可【直接限制充电电流】！
+> 详见 HANDOVER_LINUX.md 第4节第0项 和 EXPERIENCE_ARCHIVE.md。
+> 该寄存器通过 SMBus ChargingCurrent(0x14) 让充电IC硬件级限流, 不碰CPU。
+> 访问方式: ec_reverse 的 tools/i2ec_rw.py (IT5571 I2EC 端口 0x681-683)。
+> 下一步: Linux root 下用 i2ec_rw.py 读/写 0x0834 实测！
+
 ## 一、结论速览
 
 1. **Linux 下目前没有看到独立 PD/TCPC 芯片暴露在 I2C/ACPI 设备树中。**

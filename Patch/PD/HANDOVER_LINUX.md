@@ -8,11 +8,21 @@
 用户想在机械革命无界14X (MECHREVO WUJIE14XA, AMD Ryzen 7 8845HS, ODM=Uniwill, Project ID 0x1A) 上，
 让小米 MDY-15-EL 充电器（对笔记本 PD 上限 65W）**只输出约 45W**。
 
-真正控制 = 修改 PD 功率合同 (RDO)，**不是** CPU throttle。
+**2026-08-25 更新（最重要）**:
+- 之前结论"软件层确认无解"【已过时/错误】
+- **新发现**: EC[0x0834-35] queued_charge_current 可【直接限制充电电流】
+- 通过 ec_reverse 的 i2ec_rw.py (IT5571 I2EC 端口 0x681-683) 访问
+- 这是【唯一】不碰CPU、只限充电电流的软件路径 → 见第4节第0项
+- 用户明确需求: "不想对cpu做任何设置，改变的只有充电头的电流"
+
+真正控制 = 修改充电电流/功率，**不是** CPU throttle。
 同时解决“充电过热断充、拔插复活”问题（充电头 IP2726 NTC 过温保护触发）。
 
-当前结论：Windows 软件层已确认无法通过 UCSI 标准命令改 PD 合同。
-Linux 阶段的核心希望 = **直接访问 I2C 上的 PD/TCPC 芯片，绕过 EC 修改 RDO**。
+当前结论（2026-08-25 修正）：
+- Windows 软件层已确认无法通过 UCSI 标准命令改 PD 合同（SET_POWER_LEVEL 等全部 NOT_SUPPORTED）。
+- **但【不是没救】！** 新发现 EC[0x0834-35] queued_charge_current 可直接限制充电电流（SMBus 层），
+  绕过了 UCSI 限制，且完全不动 CPU。这是当前最高优先级方案，见第4节第0项。
+- Linux 阶段第一要务 = 用 ec_reverse 的 i2ec_rw.py 读/写 0x0834 实测充电电流直控。
 
 ## 1. 环境事实（重要）
 - 机器: MECHREVO WUJIE14XA, AMD Ryzen 7 8845HS w/ Radeon 780M
@@ -50,119 +60,205 @@ Linux 阶段的核心希望 = **直接访问 I2C 上的 PD/TCPC 芯片，绕过 
    - GET_CONNECTOR_STATUS 实测: Connector 1 无 PD, Connector 2 PD 活动, Connector 3 ERROR
    - 当前 RDO = 0x43051545 => PDO#4 @3.25A（约65W）
 7. WinRing0 物理内存直读在此驱动上不可用于高地址:
-   - IOCTL_OLS_READ_MEMORY = 0x9C406104
-   - 输入结构是 `Address(8)+UnitSize(4)+Count(4)` 共16字节
-   - 但驱动未编译 _PHYSICAL_MEMORY_SUPPORT，只允许 0xC0000~0xFFFFF
-   - 所以 0xFED50000 读不了；这不影响 Linux 阶段
+   - IOCTL 值有过多个版本（0x841 / 0x9C4020D0 / 0x9C406104），最终因驱动未编译
+     _PHYSICAL_MEMORY_SUPPORT 而无法读 0xFED50000
+   - 这不影响 Linux 阶段（Linux 用 /dev/mem 或 i2ec_rw.py）
 
 ## 3. Windows 阶段已做的事 / 工具（供参考）
 项目目录: `D:\Desktop\Patch\Patch\PD\`，Linux 下通常挂载在:
-- `~/桌面/Patch/Patch/PD/`
+- `~/桌面/Patch/Patch/PD/`（按你的实际挂载路径为准）
 - 或 `/media/<user>/.../PD/`
-请先找到该目录。
+- 或 Windows 分区直接挂载
+
+请先 `find / -name "HANDOVER_LINUX.md" 2>/dev/null` 定位。
 
 关键文件:
 - `HANDOVER.md` — Windows 阶段交接
-- `EXPERIENCE_ARCHIVE.md` — 全部经验单一真相源
+- `EXPERIENCE_ARCHIVE.md` — 全部经验单一真相源（含0x0834发现）
 - `FINDINGS_DSDT.md` — DSDT/SSDT 反编译发现
-- `pd_ucsi_tool.py` — Windows 下直接 UCSI 命令注入工具
-- `uniwill_ec.py` — WMI→EC 读写工具
-- `ryzenadj/` — RyzenAdj Windows 版（限 APU 功耗，非目标方案）
+- `FINDINGS_LINUX.md` — Linux 阶段探测结果（已存在，含I2C扫描结论）
+- `HANDOVER_LINUX.md` — 本文件
+- `charge_current_limit.sh` — ★ 新脚本：一键读/写0x0834充电电流（Linux侧用）
+- `src/ec_reverse/` — ★ minortex的EC逆向仓库（含tools/i2ec_rw.py和ec_registers.tsv）
+- `src/mech-forza-control/` — EC寄存器地图文档
+- `src/wujie14X-Linux-Driver/` — Go控制中心(wujie14xCC.go)
+- `uniwill_ec.py` — Windows WMI→EC 读写工具
 - `winring0/` — WinRing0 驱动资源
 - `ssdt_src/*.dsl` — 反编译 ACPI 表
 - `IP2726.html/pdf` — 充电头协议IC手册
 
 Windows 下已确认:
 - ADPT 寄存器 (0x049F bits3-6) 可写，改低会降低充电电流，但不能真正限制充电器输出上限
-- RyzenAdj 可限 APU 功耗，但那是需求侧，不是用户要的“充电器 45W”
-- 所有测试改动已还原（ADPT=1, RyzenAdj=35/40/35, CPU=100%, 充电阈值=100%）
+- UCSI SET_POWER_LEVEL/GET_PDOS 等命令全部被 EC 拒绝（NOT_SUPPORTED）
+- RyzenAdj 可限 APU 功耗，但那是需求侧，不是用户要的
+- 所有测试改动已还原
 
 ## 4. Linux 阶段主攻方向（按优先级）
 
-### A. 寻找并直接访问 PD/TCPC 芯片（最大机会）
-怀疑这颗 AMD 平台的 USB-C PD 控制器可能是一颗独立 TCPC，挂在 I2C 上。
-ACPI SSDT_07 里有多个 I2C 控制器映射，例如:
-- "I2C1", 0x93, 0x94, ..., 0xFED81E4C, 0xFEDC3000
-- 这些可能是 AMD CPM I2C，也可能包含 PD 芯片
+### ⭐⭐⭐ 0. 充电电流直控（新发现！最高优先级）
+**2026-08-25 重大突破：EC[0x0834-35] = queued_charge_current 可以直接限制充电电流！**
 
-在 Linux 下执行:
-```bash
-# 1. 看内核是否识别 Type-C / UCSI / TCPC
-dmesg | grep -i -E 'typec|ucsi|tcpci|fusb|parade|richtek|tps|ccg|usbpd'
+来源: `src/ec_reverse/tools/ec_registers.tsv`（EC固件二进制逆向出的159个符号化寄存器）
 
-# 2. 列出 I2C 总线
-i2cdetect -l
+```
+EC[0x0834-0x0835]: queued_charge_current (R/W)
+  → SMBus Smart Battery Charger ChargingCurrent (command 0x14)
+  → uint16 little-endian, 单位 mA
+  → 写入此值 = EC 通过 SMBus 直接告诉主板充电IC限制给电池的电流
+  → 这是【唯一】直接控制充电电流、且【不碰CPU】的寄存器！
 
-# 3. 扫描每条 I2C 总线上的设备（需要 root）
-for bus in /dev/i2c-*; do
-  echo "=== $bus ==="
-  i2cdetect -y -r "${bus##*/i2c-}"
-done
+EC[0x0836-0x0837]: queued_charge_voltage (R/W)
+  ← 从 EC[0x0522:0x0523] 复制
+  → SMBus ChargingVoltage (command 0x15), uint16 LE, mV
 
-# 4. 看 typec 类设备
-ls -l /sys/class/typec/
-ls -l /sys/bus/typec/devices/
+EC[0x0832]: charger_command_retry_flags
+  bit0=1 → 请求重发 ChargingCurrent
+  bit1=1 → 请求重发 ChargingVoltage
 
-# 5. 看 I2C 设备名称
-find /sys/bus/i2c/devices/ -maxdepth 2 -name name -exec sh -c 'echo "$1: $(cat "$1")"' _ {} \;
+EC[0x0833]: charger_command_active_flags (SMBus worker 消费)
+
+工作流:
+  1. 写 EC[0x0834:35] = 目标充电电流(mA, uint16 LE)
+  2. 置 EC[0x0832].bit0 = 1 (请求 ChargingCurrent 重发)
+  3. EC 的 SMBus worker 自动发送给充电IC → 电流被硬件限制
 ```
 
-如果找到类似 `fusb302`, `tps6598x`, `tcpci`, `parade`, `rt1711`, `ccgx`, `stm32g0` 等设备:
-- 先记录设备地址和驱动
-- 尝试读取芯片寄存器/版本
-- 搜索该芯片手册，找到 Sink 侧 RDO/PDO 控制寄存器
-- 目标是直接向 PD 芯片写入新的 RDO（例如 20V@2.25A=45W），绕过 EC
+**⚠️ 访问障碍**: `0x0834` 在 `0x0800` 以上, 超出 WMI/ACPI(ECRW)可写的 `0x0000-0x07FF`!
+**✅ 解决**: ec_reverse 提供 `tools/i2ec_rw.py`, 通过 ITE I2EC 端口 0x681-0x683 访问完整16位EC空间
 
-### B. 使用 Linux UCSI debugfs 再次确认/尝试
-如果内核有 UCSI debugfs:
+```bash
+cd src/ec_reverse
+# 1. 读当前充电电流 (安全只读)
+sudo python3 tools/i2ec_rw.py read 0x0834
+sudo python3 tools/i2ec_rw.py read 0x0835
+
+# 2. 写入 1500mA 限制 (uint16 LE: 0xDC 0x05 = 0x05DC = 1500)
+sudo python3 tools/i2ec_rw.py write 0x0834 0xDC --allow-write --confirm I_UNDERSTAND_I2EC_WRITES
+sudo python3 tools/i2ec_rw.py write 0x0835 0x05 --allow-write --confirm I_UNDERSTAND_I2EC_WRITES
+
+# 3. 触发重发给充电IC
+sudo python3 tools/i2ec_rw.py write 0x0832 0x01 --allow-write --confirm I_UNDERSTAND_I2EC_WRITES
+
+# 4. 验证: 监控充电电流应降到 ≤1500mA
+watch -n1 cat /sys/class/power_supply/BAT0/current_now
+```
+
+**45W换算**: 目标总输入45W → 充电支路预算 ≈ 45W - 系统功耗(~15W idle) ≈ 30W
+  电池电压16V, 充电效率~90% → 充电电流上限 ≈ 30W/16V ≈ 1800mA → 安全设1500mA
+
+**一键脚本（已准备好）**: `charge_current_limit.sh`
+```bash
+sudo bash charge_current_limit.sh status        # 读当前0x0834电流/电压/功率
+sudo bash charge_current_limit.sh limit 1500    # 限制充电电流1500mA
+sudo bash charge_current_limit.sh restore       # 恢复原值
+```
+
+**⚠️ I2EC 读-写模式警告（重要！已确认 i2ec_rw.py 源码细节）**:
+
+`tools/i2ec_rw.py` 的 `write` 命令在写入前【会自动】执行以下检查:
+```python
+control = i2ec.read(0x200D)          # SPCTRL1
+if control & 0x03 != 0x03:           # bit1:0 必须 = 11
+    raise RuntimeError("EC does not report I2EC read-write mode")
+```
+也就是说:
+- **如果 `0x200D & 0x03 == 0x03`（读-写）→ 写入直接成功**
+- **如果 `0x200D & 0x03 == 0x02`（只读）→ write 命令会直接报错退出**
+- **如果 `0x200D & 0x03 == 0x00`（禁用）→ 连 read 都可能失败**
+
+- ec_reverse README 指出: stock 镜像初始化表把 I2EC 配置为**读-写**(0x03)
+- 但 `43 -> 42` 的 modded 补丁会降为只读(0x02)
+- 如果本机是 stock 固件, 大概率是 0x03 读-写, 方案可行
+
+### 🎯 明确执行路径（哪个命令先冲？按这个顺序！）
+
+```bash
+cd <项目目录>
+
+# 步骤1【探路·必须先做】: 确认 I2EC 读-写模式
+sudo python3 src/ec_reverse/tools/i2ec_rw.py read 0x200D
+#   = 0x03 → 继续步骤2
+#   = 0x02 → 只读, 写入无望, 报告用户
+#   = 0x00 → 禁用, I2EC 不可用, 报告用户
+
+# 步骤2【首选·一键封装】: 直接用 charge_current_limit.sh
+#   (脚本已正确处理: 字节序/备份/触发0x0832/回读验证)
+sudo bash charge_current_limit.sh status        # 看当前状态
+sudo bash charge_current_limit.sh limit 1500    # 限流1500mA
+sudo bash charge_current_limit.sh restore       # 恢复原值
+
+# 步骤3【仅调试时】: 才用原始 i2ec_rw.py 单字节操作
+#   场景: 脚本报错需要定位 / 需要 dump 连续地址 / 需要读其他寄存器
+sudo python3 src/ec_reverse/tools/i2ec_rw.py dump 0x0830 8   # 看周边寄存器
+```
+
+**为什么优先用 charge_current_limit.sh 而不是直接 i2ec_rw.py write?**
+1. 脚本自动读原值备份（可 restore 回滚）
+2. 脚本自动处理 uint16 LE 字节序（1500 = lo 0xDC + hi 0x05, 手动易错）
+3. 脚本自动触发 0x0832 重发 + 回读验证 + 被覆盖时的应对提示
+4. 原始 i2ec_rw.py write 需要你手动算字节序、手动触发、手动验证
+
+### A. 【已排除】寻找独立 PD/TCPC 芯片（旧方向，勿重复）
+⚠️ 此方向在 FINDINGS_LINUX.md 已完整做过并确认失败：
+- 全机 20 条 I2C 总线扫描完毕，唯一的 I2C 客户端是触摸板 HID
+- 没有独立 TCPC（fusb302/tps6598x/tcpci/parade/rt1711/ccgx 全部未发现）
+- PD 控制器 100% 封装在 EC 固件内
+- **无需再重复 i2cdetect 扫描**，除非换内核后想再确认一次
+
+### B. 使用 Linux UCSI debugfs 再次确认/尝试（低优先级）
+⚠️ FINDINGS_LINUX.md 已确认本机内核(6.8.0-136)【没有】UCSI debugfs，直接跳过。
 ```bash
 ls /sys/kernel/debug/ucsi/
-# 查看支持的命令格式
-cat /sys/kernel/debug/ucsi/*/command 2>/dev/null
-# 发送 SET_POWER_LEVEL (0x14) 到 connector 2
-echo 0x14 > /sys/kernel/debug/ucsi/0/command
+# 预期: 不存在
 ```
-预期大概率仍是 NOT_SUPPORTED，但值得确认。
 
-### C. 检查 ACPI / DSDT 在 Linux 下的表现
+### C. 检查 ACPI / DSDT 在 Linux 下的表现（可选）
+Windows 侧已完整反编译了 DSDT + 20张SSDT（`ssdt_src/*.dsl`），无需重复。
+Linux 侧若想对比，可：
 ```bash
-# 导出 ACPI 表
 sudo cat /sys/firmware/acpi/tables/DSDT > DSDT.dat
-sudo cat /sys/firmware/acpi/tables/SSDT* > SSDT.dat
-# 或使用 acpidbg / acpixtract / iasl 反编译
 ```
-对比 Windows 已反编译的 `ssdt_src/`，看有没有遗漏的 PD 相关方法。
+但 Windows 反编译结果已足够，PD 相关逻辑在 SSDT_16(CPMUCSI) 已查明。
 
-### D. 如果找不到独立 PD 芯片
-- 基本可以判定 PD 控制器完全集成在 EC 内
-- 软件层无法真正改 PD 合同
-- 最终只能硬件 MITM (RP2040 + FUSB302)
+### D. 如果 0x0834 写入被 EC 覆盖（需要应对的预期）
+- EC 每秒会重新计算充电策略并可能覆盖 0x0834
+- 如果写完几秒后又被覆盖回原值，需要常驻脚本每 1-2 秒重复写入
+- 或者用 w568w 的 0x07C3=0x04 技巧触发 EC 接受新值（见 EXPERIENCE_ARCHIVE）
+- 若 0x0834 确实无法保持，最后兜底仍是硬件 MITM (RP2040 + FUSB302)
 
 ## 5. Linux 下安全注意
 - 不要高频读写 EC/ACPI（沿用 Windows 教训：间隔 ≥250ms）
 - 拔插充电器前后 5~20 秒内不要访问 UCSI/PD 寄存器
-- 写任何 I2C 寄存器前，先读原值并记录，方便回滚
+- 写任何寄存器前，先读原值并记录，方便回滚
+- i2ec_rw.py 一次只运行一个实例（I2EC 事务不可并发）
 - 如果系统是 Live USB，改动重启即失效，风险较低，但仍要小心
-- 用户有功率计，可以让用户配合观察实际功率变化
+- 用户有 Type-C 功率计，可以实时验证
 
-## 6. 给 Linux Agent 的立刻行动清单
-1. 找到项目目录（通常 `~/桌面/Patch/Patch/PD/`）
-2. 读 `EXPERIENCE_ARCHIVE.md` 和本文件，建立完整上下文
-3. 运行第4节 A 组探测命令，收集 dmesg / i2cdetect / typec 信息
-4. 如果发现 PD/TCPC 芯片，研究其寄存器并设计 RDO 注入
-5. 把结果写入 `FINDINGS_LINUX.md` 或追加到 `EXPERIENCE_ARCHIVE.md`
-6. 向用户汇报进度，不要过早下结论
+## 6. 给 Linux Agent 的立刻行动清单（按顺序！）
+1. 找到项目目录：`find / -name "HANDOVER_LINUX.md" 2>/dev/null`
+2. 读本文件 + `EXPERIENCE_ARCHIVE.md` + `FINDINGS_LINUX.md`
+3. **【探路】** `sudo python3 src/ec_reverse/tools/i2ec_rw.py read 0x200D` 检查 I2EC 模式
+   - 0x03=读-写 → 继续；0x02=只读 → 报告用户；0x00=禁用 → 报告用户
+4. **【主攻】** `sudo bash charge_current_limit.sh status` 看当前充电电流/电压/功率
+5. **【测试】** `sudo bash charge_current_limit.sh limit 1500` 限流1500mA
+6. `watch -n1 cat /sys/class/power_supply/BAT0/current_now` 观察实际效果
+7. 把结果写回 `FINDINGS_LINUX.md`，向用户汇报
+8. 如果写入被覆盖 → 常驻脚本每2秒重复写，或用0x07C3=0x04触发技巧
+9. 如果脚本报错 → 用原始 `i2ec_rw.py dump 0x0830 8` 调试周边寄存器
 
-## 7. 文件索引（Linux 阶段新增建议）
-- `FINDINGS_LINUX.md` — Linux 探测结果（尚未创建）
+## 7. 文件索引（Linux 阶段）
+- `FINDINGS_LINUX.md` — Linux 探测结果（已存在，含I2C扫描和UCSI注入结论）
 - `HANDOVER_LINUX.md` — 本文件
+- `charge_current_limit.sh` — ★ 充电电流直控一键脚本
+- `src/ec_reverse/` — ★ EC逆向仓库（i2ec_rw.py + ec_registers.tsv）
 - 原 Windows 文件全部保留供参考
 
 ## 8. 用户偏好
 - 中文交流
 - 喜欢冒险尝试新方法，给足尝试次数
 - 有 Type-C 功率计可实时验证
-- 如果 Linux 也确认无解，用户接受硬件 MITM 方案
+- **明确要求: 不碰CPU任何设置，只改变充电头的电流（=功耗）**
+- 如果 0x0834 方案也失败，用户接受硬件 MITM 方案
 
 ## 9. 启动对话 Prompt（可直接复制给 Linux 上的 DeepSeek Harness）
 
@@ -170,49 +266,50 @@ sudo cat /sys/firmware/acpi/tables/SSDT* > SSDT.dat
 你是 PD 充电功率控制项目的 Linux 接手 agent。
 
 【第一步：必读】
-1. 先读 ~/桌面/Patch/Patch/PD/HANDOVER_LINUX.md（本文件）
-2. 再读 ~/桌面/Patch/Patch/PD/EXPERIENCE_ARCHIVE.md
-3. 如有需要再读 FINDINGS_DSDT.md / HANDOVER.md
+1. 先读 HANDOVER_LINUX.md（用 find / -name "HANDOVER_LINUX.md" 定位）
+2. 再读 EXPERIENCE_ARCHIVE.md（含0x0834充电电流直控发现）
+3. 再读 FINDINGS_LINUX.md（含之前的I2C扫描和UCSI注入结论）
 
-【任务目标】
-用户想在机械革命无界14X（AMD Ryzen 7 8845HS，ODM=Uniwill，Project ID 0x1A）上，
-让小米 MDY-15-EL 充电器（对笔记本 PD 上限 65W）只输出约 45W。
-真正控制 = 修改 PD 功率合同(RDO)，不是 CPU throttle。
-Windows 阶段已确认：UCSI SET_POWER_LEVEL(0x14) 在这台 EC 上返回 NOT_SUPPORTED，
-所以 Linux 阶段的核心希望是：找到并直接访问 I2C 上的 PD/TCPC 芯片，绕过 EC 修改 RDO。
+【任务目标（2026-08-25更新）】
+用户想在机械革命无界14X（AMD 8845HS，ODM=Uniwill）上，
+让小米 MDY-15-EL 充电器（PD上限65W）只输出约45W。
+用户明确要求：【不碰CPU任何设置，只限制充电电流】。
 
-【已确认事实（别走回头路）】
-- 充电器在 Connector 2，当前 RDO=0x43051545（约65W）
-- UCSI 标准命令：GET_CONNECTOR_STATUS=0x12, SET_POWER_LEVEL=0x14（不支持）
-- 新命令 SET_PDOS=0x1D / READ_POWER_LEVEL=0x1E 也试过，均 NOT_SUPPORTED
-- Windows 下已有直接 UCSI 注入工具 pd_ucsi_tool.py，但无法突破 EC 固件限制
+【核心方案：EC[0x0834-35] 充电电流直控（最高优先级）】
+- EC[0x0834-0x0835] = queued_charge_current (uint16 LE, mA)
+- 通过 SMBus ChargingCurrent(0x14) 让充电IC硬件级限流
+- 访问: ec_reverse 的 tools/i2ec_rw.py (IT5571 I2EC 端口 0x681-683)
+- 触发: EC[0x0832] bit0=1
+- 换算: 45W总输入 → 充电支路预算~30W → 电池16V → ~1800mA → 安全设1500mA
 
-【立即行动】
-1. 找到项目目录（通常 ~/桌面/Patch/Patch/PD/）
-2. 运行诊断：
-   dmesg | grep -i -E 'typec|ucsi|tcpci|fusb|parade|richtek|tps|ccg|usbpd'
-   i2cdetect -l
-   for bus in /dev/i2c-*; do echo "=== $bus ==="; i2cdetect -y -r "${bus##*/i2c-}"; done
-   ls -l /sys/class/typec/
-   find /sys/bus/i2c/devices/ -maxdepth 2 -name name -exec sh -c 'echo "$1: $(cat "$1")"' _ {} \;
-3. 如果发现 PD/TCPC 芯片（如 fusb302/tps6598x/tcpci/parade/rt1711/ccgx 等），
-   记录芯片型号、I2C 地址、驱动、寄存器，并研究如何写入新的 RDO（20V@2.25A=45W）。
-4. 尝试 UCSI debugfs：
-   ls /sys/kernel/debug/ucsi/
-   echo 0x14 > /sys/kernel/debug/ucsi/0/command
-5. 把发现写入 ~/桌面/Patch/Patch/PD/FINDINGS_LINUX.md，
-   并向用户汇报进度。
+【已排除的旧方向（别重复）】
+- UCSI SET_POWER_LEVEL/GET_PDOS 等 → EC 全部 NOT_SUPPORTED（已实测）
+- 独立 TCPC 芯片 → 全机20条I2C总线扫描无果（已实测）
+- UCSI debugfs → 本机内核没有该节点（已实测）
+
+【立即行动（按顺序，不要跳步）】
+1. find / -name "HANDOVER_LINUX.md" 2>/dev/null 定位项目目录
+2. 确认 src/ec_reverse/tools/i2ec_rw.py 存在（没有就 git clone https://github.com/minortex/ec_reverse.git）
+3. 【探路】sudo python3 src/ec_reverse/tools/i2ec_rw.py read 0x200D
+   - 检查 I2EC 模式: 0x03=读-写(继续) / 0x02=只读(报告用户) / 0x00=禁用(报告用户)
+4. 【主攻】sudo bash charge_current_limit.sh status  ← 优先用这个一键脚本!
+   （脚本自动处理字节序+备份+触发0x0832+回读验证, 比手动 i2ec_rw write 可靠）
+5. 【测试】sudo bash charge_current_limit.sh limit 1500
+6. watch -n1 cat /sys/class/power_supply/BAT0/current_now 观察实际效果
+7. 若电流没降 → 脚本会提示被EC覆盖 → 常驻脚本每2秒重复写
+8. 若脚本报错 → sudo python3 src/ec_reverse/tools/i2ec_rw.py dump 0x0830 8 调试
+9. 结果写回 FINDINGS_LINUX.md 并汇报
 
 【安全铁律】
-- 不要高频读写 EC/ACPI，间隔 ≥250ms
-- 拔插充电器前后 5~20 秒内不要访问 UCSI/PD 寄存器
-- 写任何 I2C 寄存器前先读原值，可回滚
-- 用户有 Type-C 功率计，可实时验证
+- i2ec_rw.py 的 write 自带 0x200D 读-写检查，不是 0x03 会拒绝写入
+- 读写间隔 ≥250ms；i2ec_rw.py 单实例（I2EC事务不可并发）
+- 拔插充电器前后5-20秒内不碰EC
+- 写任何寄存器前先读原值可回滚（charge_current_limit.sh 已内置备份）
+- 用户有Type-C功率计可实时验证
 
 【工作方式】
-- 中文交流
-- 给足尝试次数再下结论，别太早放弃
-- 如果 Linux 也确认无解，用户接受硬件 MITM 方案（RP2040 + FUSB302）
+- 中文交流；给足尝试次数再下结论
+- 用户明确不碰CPU；若0x0834失败，接受硬件MITM方案
 ```
 
 
