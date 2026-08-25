@@ -262,9 +262,10 @@ sudo cat /sys/firmware/acpi/tables/DSDT > DSDT.dat
 7. 把结果写回 `FINDINGS_LINUX.md`，向用户汇报
 
 ## 7. 文件索引（Linux 阶段）
-- `FINDINGS_LINUX.md` — Linux 探测结果（第九节含 2026-08-25 晚实测结论）
+- `FINDINGS_LINUX.md` — Linux 探测结果（第九节含 2026-08-25 晚实测 + 受控负载实验结论）
 - `HANDOVER_LINUX.md` — 本文件
 - `charge_power_guard.py` — ★ 总功率估算充电守护（电压杠杆停充/恢复，不碰CPU）
+- `lever_load_test.py` — ★ 受控实验脚本（自动 CPU 负载循环，对比各 EC 杠杆）
 - `charge_current_limit.sh` — 已废弃（0x0834 直写被固件覆盖，勿用）
 - `src/ec_reverse/` — ★ EC逆向仓库（i2ec_rw.py + ec_registers.tsv）
 - 原 Windows 文件全部保留供参考
