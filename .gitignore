@@ -50,3 +50,6 @@ MATLAB/MATLAB_VM_Fix/backups/com.user.matlab-vm-fix.plist
 # python bytecode
 __pycache__/
 
+# Qwen Code agent local config (approval mode etc.), not project source
+.qwen/
+
