@@ -268,6 +268,8 @@ sudo cat /sys/firmware/acpi/tables/DSDT > DSDT.dat
 - `lever_load_test.py` — ★ 受控实验脚本（自动 CPU 负载循环，对比各 EC 杠杆）
 - `charge_current_limit.sh` — 已废弃（0x0834 直写被固件覆盖，勿用）
 - `src/ec_reverse/` — ★ EC逆向仓库（i2ec_rw.py + ec_registers.tsv）
+- `HANDOVER_WINDOWS.md` — ★ Windows 侧接手文档（电压杠杆复现配方）
+- `charge_power_guard_win.py` — Windows probe/杠杆/守护（ACPIDriver 路径，待 Windows 实测）
 - 原 Windows 文件全部保留供参考
 
 ## 8. 用户偏好
