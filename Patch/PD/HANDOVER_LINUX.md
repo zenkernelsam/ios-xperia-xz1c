@@ -79,9 +79,21 @@
 - `FINDINGS_LINUX.md` — Linux 阶段探测结果（已存在，含I2C扫描结论）
 - `HANDOVER_LINUX.md` — 本文件
 - `charge_current_limit.sh` — ★ 新脚本：一键读/写0x0834充电电流（Linux侧用）
-- `src/ec_reverse/` — ★ minortex的EC逆向仓库（含tools/i2ec_rw.py和ec_registers.tsv）
-- `src/mech-forza-control/` — EC寄存器地图文档
-- `src/wujie14X-Linux-Driver/` — Go控制中心(wujie14xCC.go)
+- `clone_repos.bat` / `clone_ec_reverse.bat` — 外部仓库克隆脚本（Windows侧）
+
+⚠️ **关于 `src/` 目录（重要！）**:
+`src/` 下是三个外部克隆仓库，**没有提交到 git**（已加入 .gitignore）。
+本仓库 clone 下来后 `src/` 是空的，Linux 上需要自己重新 clone：
+```bash
+cd <项目目录>/src
+git clone --depth 1 https://github.com/minortex/ec_reverse.git
+git clone --depth 1 https://github.com/minortex/mech-forza-control.git
+git clone --depth 1 https://github.com/LongSang01/wujie14X-Linux-Driver.git
+```
+其中 **ec_reverse 是必须的**（含 tools/i2ec_rw.py 和 tools/ec_registers.tsv），
+另外两个只需审阅文档时用到。
+- `src/ec_reverse/tools/i2ec_rw.py` — ★ I2EC 读写工具（充电电流直控的核心）
+- `src/ec_reverse/tools/ec_registers.tsv` — ★ EC寄存器符号表（0x0834来源）
 - `uniwill_ec.py` — Windows WMI→EC 读写工具
 - `winring0/` — WinRing0 驱动资源
 - `ssdt_src/*.dsl` — 反编译 ACPI 表
@@ -289,16 +301,23 @@ sudo cat /sys/firmware/acpi/tables/DSDT > DSDT.dat
 
 【立即行动（按顺序，不要跳步）】
 1. find / -name "HANDOVER_LINUX.md" 2>/dev/null 定位项目目录
-2. 确认 src/ec_reverse/tools/i2ec_rw.py 存在（没有就 git clone https://github.com/minortex/ec_reverse.git）
-3. 【探路】sudo python3 src/ec_reverse/tools/i2ec_rw.py read 0x200D
+2. 【克隆外部仓库】src/ 未提交到 git, 需要自己 clone（ec_reverse 是必须的）:
+   cd <项目目录>/src
+   git clone --depth 1 https://github.com/minortex/ec_reverse.git
+   git clone --depth 1 https://github.com/minortex/mech-forza-control.git
+   git clone --depth 1 https://github.com/LongSang01/wujie14X-Linux-Driver.git
+   cd ..
+   （若 src 不存在, 先 mkdir src; 若已 clone 过可跳过）
+3. 确认 src/ec_reverse/tools/i2ec_rw.py 存在
+4. 【探路】sudo python3 src/ec_reverse/tools/i2ec_rw.py read 0x200D
    - 检查 I2EC 模式: 0x03=读-写(继续) / 0x02=只读(报告用户) / 0x00=禁用(报告用户)
-4. 【主攻】sudo bash charge_current_limit.sh status  ← 优先用这个一键脚本!
+5. 【主攻】sudo bash charge_current_limit.sh status  ← 优先用这个一键脚本!
    （脚本自动处理字节序+备份+触发0x0832+回读验证, 比手动 i2ec_rw write 可靠）
-5. 【测试】sudo bash charge_current_limit.sh limit 1500
-6. watch -n1 cat /sys/class/power_supply/BAT0/current_now 观察实际效果
-7. 若电流没降 → 脚本会提示被EC覆盖 → 常驻脚本每2秒重复写
-8. 若脚本报错 → sudo python3 src/ec_reverse/tools/i2ec_rw.py dump 0x0830 8 调试
-9. 结果写回 FINDINGS_LINUX.md 并汇报
+6. 【测试】sudo bash charge_current_limit.sh limit 1500
+7. watch -n1 cat /sys/class/power_supply/BAT0/current_now 观察实际效果
+8. 若电流没降 → 脚本会提示被EC覆盖 → 常驻脚本每2秒重复写
+9. 若脚本报错 → sudo python3 src/ec_reverse/tools/i2ec_rw.py dump 0x0830 8 调试
+10. 结果写回 FINDINGS_LINUX.md 并汇报
 
 【安全铁律】
 - i2ec_rw.py 的 write 自带 0x200D 读-写检查，不是 0x03 会拒绝写入
