@@ -20,8 +20,21 @@
   # I2EC 端口: 0x681=地址高, 0x682=地址低, 0x683=数据
   # select协议: 写0x681, 写0x682, 然后读/写0x683
   ```
-- WinRing0 服务名: WinRing0_1_2_0（驱动文件 winring0/WinRing0x64.sys，签名有效）
+- WinRing0 服务名: WinRing0_1_2_0（驱动文件 winring0/WinRing0x64.sys）
 - 重启后服务会丢失，需重新 install_winring0.ps1 加载
+
+### ★ 为什么 WinRing0 是【唯一】可行解（2026-08-26 签名调查结论）
+对比了所有 Windows IO 端口驱动方案：
+| 驱动 | 签名状态 | Win11(DSE开启) |
+|---|---|---|
+| WinRing0x64.sys (FanControl内嵌) | ✅ Valid (LHM作者重签) | ✅ 唯一可用 |
+| inpoutx64.sys (LHM内嵌) | ❌ NotSigned | 无法加载 |
+| inpoutx64.dll (highrez官网最新) | ❌ NotSigned | 无法加载 |
+| 自编译KMDF驱动 | 需自签名/测试模式 | 过度工程 |
+
+结论: Win11 默认强制驱动签名(DSE)，InpOut 全生态未签名。
+WinRing0 恰好被 LibreHardwareMonitor 作者签名 → 是当前唯一选择。
+(除非关闭 Secure Boot + 测试模式，不推荐，削弱系统安全)
 
 ### 实测数据（2026-08-26 晚，全部实测验证）
 ```
