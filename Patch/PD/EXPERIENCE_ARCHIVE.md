@@ -8,6 +8,30 @@
 1. **充电头总输出 ≤45W**（最初的大方向）→ ✅ charge_power_guard_win2.py
 2. **充电上限 75%**（新加需求，类似其它笔记本健康电池模式）→ ✅ 已生效
 
+### ★ 2026-08-26 深夜补充：inpoutx64 第二后端实测成功！
+用户系统里发现了签名版 inpoutx64（之前没查到）：
+```
+C:\Windows\System32\Drivers\inpoutx64.sys
+  签名: Valid (Red Fox UK) | 大小: 15KB | 安装: 2023/02
+  服务: inpoutx64 RUNNING (某软件预装)
+```
+配套 DLL 从 highrez 官网下载（用户态DLL无需签名）:
+```python
+dll = ctypes.WinDLL(r"...\inpoutx64.dll")
+dll.Inp32(port)   # 读端口
+dll.Out32(port, v) # 写端口
+```
+实测 I2EC 通过: 0x200D=0xCB(读写), 0x0522-23 读数与WinRing0一致 ✓
+
+**两后端对比**:
+| | WinRing0 | inpoutx64 |
+|---|---|---|
+| CVE | ⚠️ CVE-2020-14979 | 无此CVE |
+| 预装 | 需自己装 | 系统已有(2023) |
+| 大小 | 14.5KB | 15KB |
+
+GUI 分发策略: 优先检测系统已有的 inpoutx64, 否则 fallback WinRing0。
+
 ### ★ 最关键的技术突破：WinRing0 + I2EC 是 Windows 唯一正解
 之前卡了很久的根因终于查明：
 - **ACPIDriver (\\.\ACPIDriver) 读写 >0x7FF 的 EC 地址是【假的】！**
