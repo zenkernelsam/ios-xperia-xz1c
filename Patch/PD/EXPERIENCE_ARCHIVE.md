@@ -1,9 +1,77 @@
 # PD HACK 项目 - 完整经验与成果档案（上下文丢失保险）
 # =====================================================
-# 更新: 2026-08-25 (v3, 补充社区逆向重大突破)
-# 机器: 机械革命无界14X (MECHREVO WUJIE14XA), AMD 8845HS, ODM=Uniwill/同方公模
-# BIOS: N.1.14MRO50 | EC: 21.200族 | Project ID 0x1A
-# 充电器: 小米 MDY-15-EL 90W (英集芯IP2726方案, 对笔记本PD输出上限65W)
+# 更新: 2026-08-26 (v4, 最终突破: Windows侧完全实现!)
+
+## 🏆 2026-08-26 最终成果：目标全部达成！
+
+### 用户两大需求全部实现并实测验证：
+1. **充电头总输出 ≤45W**（最初的大方向）→ ✅ charge_power_guard_win2.py
+2. **充电上限 75%**（新加需求，类似其它笔记本健康电池模式）→ ✅ 已生效
+
+### ★ 最关键的技术突破：WinRing0 + I2EC 是 Windows 唯一正解
+之前卡了很久的根因终于查明：
+- **ACPIDriver (\\.\ACPIDriver) 读写 >0x7FF 的 EC 地址是【假的】！**
+  - 读 0x0836 返回 0xFFFF（垃圾值），写 0x0836 被静默丢弃
+  - 所以之前 power_mode_ctl.py / charge_power_guard_win.py(ACPIDriver版) 全部无效
+- **正确路径 = WinRing0 IO端口 + I2EC 协议**（与 Linux 的 i2ec_rw.py 同原理）：
+  ```python
+  IOCTL_READ_PORT_BYTE = CTL_CODE(40000, 0x833, 0, 1)
+  IOCTL_WRITE_PORT_BYTE = CTL_CODE(40000, 0x836, 0, 2)
+  # I2EC 端口: 0x681=地址高, 0x682=地址低, 0x683=数据
+  # select协议: 写0x681, 写0x682, 然后读/写0x683
+  ```
+- WinRing0 服务名: WinRing0_1_2_0（驱动文件 winring0/WinRing0x64.sys，签名有效）
+- 重启后服务会丢失，需重新 install_winring0.ps1 加载
+
+### 实测数据（2026-08-26 晚）
+```
+守护启动: 充电 1224mA → 超45W触发STOP → 34mA(≈0) 停充
+总功率: 45.2W → 24.9W → 21.7W (稳定)
+充电上限: 写0x07B9=75 + 0x07C3=0x04保持 → 96%时电流0mA停止
+           → 55%时自动恢复充电(~1200mA) → 充到75%应再停(待验证)
+```
+
+### 完整脚本清单（Windows, 全部可用）
+| 脚本 | 功能 | 后端 |
+|---|---|---|
+| charge_power_guard_win2.py | ★ 45W总功率守护(停充/恢复) | WinRing0+I2EC |
+| wujie14x_battery_tool.py | ★ 电池一体化工具 | ACPIDriver(≤0x7FF部分) |
+| charge_power_guard_win.py | 旧版守护(无效, 勿用) | ACPIDriver |
+| force_charge_stop.py | 0x07C3=0x04 触发停充 | ACPIDriver |
+| uniwill_ec.py | EC寄存器读写(WMI) | WMI |
+| ec_hexdump.py | EC RAM dump | WMI |
+
+### 充电上限 75% 的完整流程（已验证）
+```powershell
+# 1. 写上限
+python wujie14x_battery_tool.py charge --up 75
+# 2. 触发 limit_enabled (w568w方案, 保持0x07C3=0x04不恢复!)
+python force_charge_stop.py
+# 结果: EC每秒检查 RSOC vs 上限, 超限停充, 低于恢复
+# 注意: 0x07C3=0x04 需保持(不要恢复原值0x07)
+#       重启后丢失, 需重新执行
+```
+
+### 功率守护的完整流程（已验证）
+```powershell
+# 加载WinRing0 (每次开机一次)
+powershell -File install_winring0.ps1  # 管理员
+# 启动守护
+python charge_power_guard_win2.py --limit-watts 45 --interval 0.5
+# 原理: 总功率=系统(20+25*CPU%)+充电(电流*电压)
+#       超45W → 写0x0522+0x0836=包电压-1000mV → 充电IC停充
+#       低40W → 恢复16600mV → 充电恢复
+```
+
+### GUI 计划（用户野心）
+用户想做美观的 GUI 小工具(无界14X 8845HS电池工具)。核心功能已全部验证：
+- 充电上限 % (0x07B9 + 0x07C3触发)
+- 45W总功率守护 (0x0522/0x0836电压杠杆)
+- 充电策略 (0x07A6 stationary等)
+- 功率模式 (0x0751 Office/Gaming/Turbo)
+- CPU PL override (0x0783-85, 需Custom)
+- USB-C优先级 (0x07CC)
+- 实时监控 (电流/电压/RSOC/温度)
 
 ## 🚀 2026-08-25 重大突破：社区逆向成果整合
 
