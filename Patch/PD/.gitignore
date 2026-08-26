@@ -1,4 +1,23 @@
 # 临时调试/输出文件
 _*.txt
 _*.py
-src/ 
+_*.bat
+inpout_upstream/
+
+# 外部克隆仓库(不提交, 见 clone_repos.bat / clone_ec_reverse.bat / clone_tcc.bat)
+src/
+
+# BIOS 固件镜像 + IDA 数据库(太大)
+BIOS/
+
+# 大文件/二进制工具
+*.exe
+*.zip
+*.sys
+*.aml
+*.i64
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
