@@ -36,6 +36,15 @@
 WinRing0 恰好被 LibreHardwareMonitor 作者签名 → 是当前唯一选择。
 (除非关闭 Secure Boot + 测试模式，不推荐，削弱系统安全)
 
+**2026-08-26 补充裁决（InpOut 彻底排除）**:
+- highrez 官网首页明说: "This project is legacy and no longer actively
+  supported... I am unable to build and sign the driver in any case"
+  (作者弃坑且无法签名)
+- **KB5121003 (2026-08 Win11更新) 正在封杀 inpoutx64.sys**，
+  导致 ARC Raiders/THE FINALS 等游戏崩溃，微软建议删除该驱动
+- 结论: 若选 InpOut，GUI 发布数月后即撞封杀墙；
+  WinRing0 (BSD许可+生态广泛+LHM签名) 才是"过时但活着"的正确答案
+
 ### 实测数据（2026-08-26 晚，全部实测验证）
 ```
 守护启动: 充电 1224mA → 超45W触发STOP → 34mA(≈0) 停充
