@@ -32,6 +32,25 @@ dll.Out32(port, v) # 写端口
 
 GUI 分发策略: 优先检测系统已有的 inpoutx64, 否则 fallback WinRing0。
 
+### ⚠️ Type-C 线缆/e-marker 是 5V 卡死的隐藏原因 (2026-08-26 深夜)
+小米头卡5V完整事后分析:
+1. 写0x07C3=0x04 → EC的AC-present标志被清 → EC停止SMBus充电指令
+2. 充电IC无负载 → 小米IP2726检测"无需PD功率" → 掉回5V safe mode
+3. 恢复0x07C3=0x07 → EC恢复充电管理 → 但小米头仍卡在5V
+4. 换联想头插入 → 正常协商20V → 确认EC/主板无硬件问题
+5. 最终发现: **换了一根普通的USB-C线缆后小米头恢复正常**
+结论: 线缆内的 e-marker 芯片在异常断联后可能锁存旧状态。
+GUI 应包含此排查引导(检测到VBUS<9V时提示用户更换线缆或拔墙插30秒)。
+
+### 补充修正：0x07C3=0x04 在本机(BIOS N.1.06MRO09)不能用
+w568w 方案基于 BIOS N.1.14MRO17+ EC 2.08/2.12。你的机器是较老版本。
+行为差异:
+- w568w 机器: 写完自动恢复, limit_enabled 生效, 无副作用
+- 你的机器: 0x07C3 控制综合状态(bit0=AC在线,bit1=电池会话),
+  写0x04会同时切断这两位 → PD断联 + 适配器掉5V
+正确做法: 直接写 0x07B9 = 目标%, 不碰 0x07C3
+(mech-forza-control 的 battery.py 就是这么做的)
+
 ### ★ 最关键的技术突破：WinRing0 + I2EC 是 Windows 唯一正解
 之前卡了很久的根因终于查明：
 - **ACPIDriver (\\.\ACPIDriver) 读写 >0x7FF 的 EC 地址是【假的】！**
