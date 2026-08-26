@@ -18,7 +18,7 @@ OpenRouter 自动"挤"进去工具（probe 探测 / proxy 自动重试代理）
       Body:   {"model":"provider/model","input":..., ...}
 - OpenRouter 免费/热门模型被挤爆时返回 HTTP 429，错误体形如：
       {"error":{"message":"Provider returned error","code":429,
-        "metadata":{"raw":"stealth/ox-alpha is temporarily rate-limited upstream...",
+        "metadata":{"raw":"z-ai/glm-5.3-flash is temporarily rate-limited upstream...",
         "provider_name":"Stealth","is_byok":false,
         "limit_source":"upstream_provider_shared_pool",...}}}
   特征是 429 + "rate-limited" / "shared_pool" / "Provider returned error"。
@@ -46,9 +46,9 @@ OpenRouter 自动"挤"进去工具（probe 探测 / proxy 自动重试代理）
 
 用法示例
 --------
-python3 openrouter_squeeze.py --mode proxy --key sk-or-v1-xxxx --model stealth/ox-alpha
+python3 openrouter_squeeze.py --mode proxy --key sk-or-v1-xxxx --model z-ai/glm-5.3-flash
 python3 openrouter_squeeze.py --mode proxy --key sk-or-v1-xxxx --buffer-stream
-python3 openrouter_squeeze.py --mode probe --key sk-or-v1-xxxx --model stealth/ox-alpha
+python3 openrouter_squeeze.py --mode probe --key sk-or-v1-xxxx --model z-ai/glm-5.3-flash
 python3 openrouter_squeeze.py --apply-config   # 把 ~/.codex/config.toml 指到本地代理(含备份)
 
 API Key 给法（任选其一；proxy 模式下也可以全都不配，直接透传 Codex 发来的 header）：
@@ -81,7 +81,7 @@ from urllib.parse import urlparse
 # 常量
 # ----------------------------------------------------------------------------
 # proxy 模式下模型名由 Codex 请求体决定（--model 仅用于 probe 模式与横幅显示）
-DEFAULT_MODEL = "openai/gpt-5.6"
+DEFAULT_MODEL = "z-ai/glm-5.3-flash"
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_PORT = 18181
 DEFAULT_INTERVAL = 5.0        # 基础间隔（秒）

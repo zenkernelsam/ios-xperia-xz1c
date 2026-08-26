@@ -140,7 +140,7 @@ def request_stream(port, max_attempts=5):
     真实 Piebald 会自动重发请求，代理会再次兜底。"""
     last_buf = b""
     for attempt in range(1, max_attempts + 1):
-        body = b'{"model":"stealth/ox-alpha","stream":true,"input":"hi"}'
+        body = b'{"model":"z-ai/glm-5.3-flash","stream":true,"input":"hi"}'
         req = (f"POST /api/v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
                f"Connection: close\r\n\r\n").encode() + body
