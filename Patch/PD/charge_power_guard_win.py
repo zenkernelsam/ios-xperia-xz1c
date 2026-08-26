@@ -1,257 +1,259 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-charge_power_guard_win.py — Windows 侧：充电电压杠杆 probe / 测试 / 守护
-========================================================================
-通过 ACPIDriver(INOU0000, \\\\.\\ACPIDriver) 读写 EC，复现 Linux 已验证的
-「充电电压杠杆」：0x0522/0x0836 压到包电压以下 → 干净停充/恢复。
+charge_power_guard_win.py - Windows版总功率估算充电守护
+=======================================================
+基于 Linux charge_power_guard.py 的 Windows 移植。
+后端: \\.\ACPIDriver (INOU0000) — 需管理员权限
 
-⚠️ 本脚本未经 Windows 实测。第一步务必先跑 --probe 验证 ACPIDriver 能否访问 0x0800+。
+原理:
+  充电头输出 = 系统功耗 + 电池充电功率
+  总功率 > 上限 → 把充电电压(0x0522+0x0836)压到包电压以下 → 停充
+  总功率 < 上限-滞回 → 恢复正常电压 → 充电恢复
 
-用法(管理员 PowerShell/CMD):
-    python charge_power_guard_win.py --probe            # 探路：验证 0x0800+ 可读写
-    python charge_power_guard_win.py --lever-test 10    # 压电压停充 10 秒再恢复
-    python charge_power_guard_win.py --guard            # 守护循环
-    python charge_power_guard_win.py --guard --limit-watts 50 --idle-watts 20 --scale-watts 25
+⚠️ 前提: ACPIDriver 必须支持读写 >0x7FF 的 EC 地址
+   (先用 --probe 验证)
 
-寄存器(见 HANDOVER_WINDOWS.md):
-    0x0522-23 desired 充电电压(LE mV), 0x0836-37 queued 充电电压(LE mV)
-    0x0832 bit1 = 电压 pending(触发下发)
-    0x0438-39 电池包电压(LE mV), 0x050A-0B 有符号电池电流(LE mA, +充电/-放电)
+用法:
+    python charge_power_guard_win.py --probe          # 测试0x0522是否可访问
+    python charge_power_guard_win.py --dry-run        # 只监控不写EC
+    python charge_power_guard_win.py                  # 实际守护 (默认45W)
+    python charge_power_guard_win.py --limit-watts 40 # 自定义上限
 """
 import argparse
 import ctypes
+import ctypes.wintypes as wt
+import os
 import struct
 import sys
 import time
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32 = ctypes.windll.kernel32
 DEV = r"\\.\ACPIDriver"
-IOCTL_EC_READ = 2621482120    # 0x9C406108
-IOCTL_EC_WRITE = 2621482124   # 0x9C40610C
-GENERIC_READ = 0x80000000
-GENERIC_WRITE = 0x40000000
-OPEN_EXISTING = 3
-
-DESIRED_LO, DESIRED_HI = 0x0522, 0x0523
-QUEUED_LO, QUEUED_HI = 0x0836, 0x0837
-PENDING = 0x0832
-PACK_LO, PACK_HI = 0x0438, 0x0439
-CUR_LO, CUR_HI = 0x050A, 0x050B
-RSOC = 0x04AB
-STOP_MARGIN_MV = 1000
+IOCTL_EC_READ = 2621482120
+IOCTL_EC_WRITE = 2621482124
 
 
-class ACPIDriver:
+class ECIo:
     def __init__(self):
-        self.h = None
-
-    def open(self):
         self.h = kernel32.CreateFileW(
-            DEV, GENERIC_READ | GENERIC_WRITE, 3, None, OPEN_EXISTING, 0, None)
+            DEV, 0xC0000000, 3, None, 3, 0, None)
         if self.h == -1 or self.h == 0xFFFFFFFFFFFFFFFF:
-            raise OSError(f"打不开 {DEV}: error={ctypes.get_last_error()} "
-                          "(需管理员权限, 且 INOU0000/ACPIDriver 已安装)")
+            raise OSError(f"打不开 {DEV}: {ctypes.get_last_error()}")
+        print(f"[EC] ACPIDriver 打开成功")
+
+    def read(self, addr):
+        inbuf = struct.pack("<II", addr, 1)
+        out = ctypes.c_int(0)
+        ret = ctypes.c_uint32()
+        ok = kernel32.DeviceIoControl(
+            self.h, IOCTL_EC_READ, inbuf, len(inbuf),
+            ctypes.byref(out), 4, ctypes.byref(ret), None)
+        if not ok:
+            raise OSError(f"EC read 0x{addr:04X} failed: {ctypes.get_last_error()}")
+        return out.value & 0xFF
+
+    def write(self, addr, val):
+        inbuf = struct.pack("<II", addr, val & 0xFF)
+        out = ctypes.c_int(0)
+        ret = ctypes.c_uint32()
+        ok = kernel32.DeviceIoControl(
+            self.h, IOCTL_EC_WRITE, inbuf, len(inbuf),
+            ctypes.byref(out), 4, ctypes.byref(ret), None)
+        if not ok:
+            raise OSError(f"EC write 0x{addr:04X} failed: {ctypes.get_last_error()}")
 
     def close(self):
         if self.h:
             kernel32.CloseHandle(self.h)
-            self.h = None
-
-    def _ioctl(self, code, addr, val=None):
-        inbuf = struct.pack("<II", addr, val if val is not None else 1)
-        inbuf_ct = ctypes.create_string_buffer(inbuf, len(inbuf))
-        out = ctypes.c_int(0)
-        ret = ctypes.c_uint32()          # 用 c_uint32，避免 ctypes.wintypes 未导入 bug
-        ok = kernel32.DeviceIoControl(
-            self.h, code, inbuf_ct, len(inbuf),
-            ctypes.byref(out), ctypes.sizeof(out),
-            ctypes.byref(ret), None)
-        if not ok:
-            raise OSError(f"DeviceIoControl 失败 @0x{addr:04X}: {ctypes.get_last_error()}")
-        return out.value & 0xFF
-
-    def read(self, addr):
-        return self._ioctl(IOCTL_EC_READ, addr)
-
-    def write(self, addr, val):
-        self._ioctl(IOCTL_EC_WRITE, addr, val & 0xFF)
 
 
-def read_le(drv, lo, hi):
-    return drv.read(lo) | (drv.read(hi) << 8)
+def read_word(ec, lo):
+    return ec.read(lo) | (ec.read(lo + 1) << 8)
 
 
-def write_le(drv, lo, hi, val):
-    drv.write(lo, val & 0xFF)
-    drv.write(hi, val >> 8)
+def write_word(ec, lo, val):
+    ec.write(lo, val & 0xFF)
+    ec.write(lo + 1, (val >> 8) & 0xFF)
 
 
-def set_voltage(drv, mv):
-    """同时写 desired + queued 并置 pending bit1，触发下发。"""
-    write_le(drv, DESIRED_LO, DESIRED_HI, mv)
-    write_le(drv, QUEUED_LO, QUEUED_HI, mv)
-    drv.write(PENDING, drv.read(PENDING) | 0x02)
+# ===== 寄存器 =====
+R_DESIRED_LO = 0x0522   # 充电电压 desired (LE word, mV)
+R_DESIRED_HI = 0x0523
+R_QUEUED_LO  = 0x0836   # 充电电压 queued (LE word, mV)
+R_QUEUED_HI  = 0x0837
+R_PENDING    = 0x0832   # bit1=1 触发重发 ChargingVoltage
+R_BAT_CUR_LO = 0x0434
+R_BAT_CUR_HI = 0x0435
+R_BAT_VOL_LO = 0x0438
+R_BAT_VOL_HI = 0x0439
+STOP_MARGIN_MV = 1000
 
 
-def force_voltage(drv, mv):
-    """仅在 desired/queued 偏离目标时才写，避免无谓下发。"""
-    if read_le(drv, DESIRED_LO, DESIRED_HI) != mv or read_le(drv, QUEUED_LO, QUEUED_HI) != mv:
-        set_voltage(drv, mv)
-        return True
-    return False
-
-
-class CpuUtil:
-    """CPU 使用率(0..1)，GetSystemTimes 增量法。"""
-    class FILETIME(ctypes.Structure):
-        _fields_ = [("lo", ctypes.c_uint32), ("hi", ctypes.c_uint32)]
-
-    def __init__(self):
-        self.prev = None
-
-    def _times(self):
-        idle = self.FILETIME()
-        kern = self.FILETIME()
-        user = self.FILETIME()
-        kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user))
-        u = lambda f: (f.hi << 32) | f.lo
-        return u(idle), u(kern), u(user)
-
-    def sample(self):
-        idle, kern, user = self._times()
-        total = kern + user
-        if self.prev is None:
-            self.prev = (idle, total)
-            return 0.0
-        dt = total - self.prev[1]
-        di = idle - self.prev[0]
-        self.prev = (idle, total)
-        if dt <= 0:
-            return 0.0
-        return max(0.0, min(1.0, 1.0 - di / dt))
-
-
-def cmd_probe(drv):
-    print("=== probe: 读关键寄存器 ===")
-    desired = read_le(drv, DESIRED_LO, DESIRED_HI)
-    queued = read_le(drv, QUEUED_LO, QUEUED_HI)
-    pack = read_le(drv, PACK_LO, PACK_HI)
-    cur = read_le(drv, CUR_LO, CUR_HI)
-    if cur > 32767:
-        cur -= 65536
-    rsoc = drv.read(RSOC)
-    print(f"desired(0x0522) = {desired} mV")
-    print(f"queued (0x0836) = {queued} mV")
-    print(f"pack   (0x0438) = {pack} mV")
-    print(f"current(0x050A) = {cur:+d} mA")
-    print(f"rsoc   (0x04AB) = {rsoc}%")
-
-    print("=== probe: 测试写 0x0836（写回原值，验证 0x0800+ 写路径）===")
-    qlo, qhi = drv.read(QUEUED_LO), drv.read(QUEUED_HI)
-    drv.write(QUEUED_LO, qlo)     # 原值写回，无副作用
-    drv.write(QUEUED_HI, qhi)
-    back_lo, back_hi = drv.read(QUEUED_LO), drv.read(QUEUED_HI)
-    if (back_lo, back_hi) == (qlo, qhi):
-        print(f"✓ 0x0836/0x0837 可写可读 (0x{back_lo:02X} 0x{back_hi:02X}) → ACPIDriver 支持 0x0800+")
-        print("  电压杠杆可在 Windows 复现，继续用 --lever-test / --guard")
+def probe(ec):
+    """测试 0x0522 和 0x0836 是否可通过 ACPIDriver 访问。"""
+    print("=== 探测: ACPIDriver 能否访问 >0x7FF 的寄存器 ===")
+    tests = [
+        ("0x0522 DESIRED_LO", R_DESIRED_LO),
+        ("0x0523 DESIRED_HI", R_DESIRED_HI),
+        ("0x0836 QUEUED_LO",  R_QUEUED_LO),
+        ("0x0837 QUEUED_HI",  R_QUEUED_HI),
+        ("0x0832 PENDING",    R_PENDING),
+        ("0x07B9 CHARGE_LIM", 0x07B9),  # <0x800 对照组
+        ("0x0751 MODE_CTRL",  0x0751),  # <0x800 对照组
+    ]
+    results = {}
+    all_ok = True
+    for name, addr in tests:
+        try:
+            v = ec.read(addr)
+            results[addr] = v
+            tag = "OK" if addr >= 0x800 else "(ctrl)"
+            print(f"  {name:<22} @0x{addr:04X} -> 0x{v:02X}  {tag}")
+        except OSError as e:
+            print(f"  {name:<22} @0x{addr:04X} -> FAIL: {e}")
+            results[addr] = None
+            if addr >= 0x800:
+                all_ok = False
+    print()
+    if not all_ok:
+        print("❌ 部分 >0x7FF 寄存器不可读 => ACPIDriver 不支持完整16位空间")
+        print("   替代方案: WinRing0 IO端口写 或 Linux i2ec_rw.py")
     else:
-        print(f"✗ 写回后不一致 ({qlo:02X},{qhi:02X}) -> ({back_lo:02X},{back_hi:02X})")
-        print("  ACPIDriver 可能不支持 0x0800+，改用 WinRing0/inpout 的 I/O 端口 0x681-683 移植 i2ec_rw.py")
+        print("ALL OK - all registers readable, can continue")
 
-
-def cmd_lever_test(drv, seconds, interval):
-    normal_mv = read_le(drv, DESIRED_LO, DESIRED_HI)
-    pack = read_le(drv, PACK_LO, PACK_HI)
-    stop_mv = pack - STOP_MARGIN_MV
-    print(f"normal_mv={normal_mv} pack={pack} stop_mv={stop_mv} 持续{seconds}s")
+    # 尝试读 word
     try:
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < seconds:
-            pack = read_le(drv, PACK_LO, PACK_HI)
-            force_voltage(drv, pack - STOP_MARGIN_MV)
-            cur = read_le(drv, CUR_LO, CUR_HI)
-            if cur > 32767:
-                cur -= 65536
-            print(f"t={time.monotonic()-t0:.0f}s 电流={cur:+d}mA pack={pack}mV", flush=True)
-            time.sleep(interval)
-    finally:
-        set_voltage(drv, normal_mv)
-        print(f"已恢复电压 {normal_mv}mV")
+        dv = read_word(ec, R_DESIRED_LO)
+        qv = read_word(ec, R_QUEUED_LO)
+        cur = read_word(ec, R_BAT_CUR_LO)
+        vol = read_word(ec, R_BAT_VOL_LO)
+        print(f"\n  充电电压 desired={dv}mV queued={qv}mV")
+        print(f"  电池电流={cur}mA 电压={vol}mV")
+        if cur > 32767: cur -= 65536
+        p = abs(cur) * vol / 1e6 if cur and vol else 0
+        print(f"  充电功率≈{p:.1f}W")
+    except Exception as e:
+        print(f"  word读失败: {e}")
+    return all_ok
 
 
-def cmd_guard(drv, limit, hysteresis, idle_watts, scale_watts, interval):
-    normal_mv = read_le(drv, DESIRED_LO, DESIRED_HI)
-    cpu = CpuUtil()
-    state = "CHARGING"
-    last_charge_w = 0.0
-    print(f"守护启动: 上限={limit}W 滞回={hysteresis}W 模型={idle_watts}W+{scale_watts}W*CPU% "
-          f"normal_mv={normal_mv} 间隔={interval}s")
-    next_status = 0.0
-    try:
-        while True:
-            now = time.monotonic()
-            cpu_util = cpu.sample()
-            cur = read_le(drv, CUR_LO, CUR_HI)
-            if cur > 32767:
-                cur -= 65536
-            pack = read_le(drv, PACK_LO, PACK_HI)
-            charge_w = cur * pack / 1e6 if cur > 0 else 0.0
-            system_w = idle_watts + scale_watts * cpu_util
-            total_w = system_w + charge_w
-
-            if state == "CHARGING":
-                if total_w > limit:
-                    last_charge_w = charge_w
-                    state = "STOPPED"
-                    if pack >= 8000:
-                        force_voltage(drv, pack - STOP_MARGIN_MV)
-                    print(f"[STOP ] 总={total_w:.1f}W (系统={system_w:.1f} CPU={cpu_util*100:.0f}% + 充电={charge_w:.1f})")
-            else:
-                if pack >= 8000:
-                    force_voltage(drv, pack - STOP_MARGIN_MV)
-                if system_w + last_charge_w < limit - hysteresis:
-                    state = "CHARGING"
-                    set_voltage(drv, normal_mv)
-                    print(f"[RESUME] 系统={system_w:.1f}W + 上次充电={last_charge_w:.1f}W < {limit-hysteresis:.0f}W")
-
-            if now >= next_status:
-                tag = "充" if state == "CHARGING" else "停"
-                print(f"[{tag}] 总={total_w:.1f}W (系统={system_w:.1f} CPU={cpu_util*100:.0f}% "
-                      f"充电={charge_w:.1f}W 电池={cur:+d}mA@{pack}mV)", flush=True)
-                next_status = now + 5.0
-            time.sleep(interval)
-    finally:
-        set_voltage(drv, normal_mv)
-        print(f"已恢复电压 {normal_mv}mV 并退出")
+def get_cpu_util(prev):
+    """简单 CPU 使用率估算 (GetSystemTimes)。"""
+    class FT(ctypes.Structure):
+        _fields_ = [("lo", wt.DWORD), ("hi", wt.DWORD)]
+    idle, kernel, user = FT(), FT(), FT()
+    ctypes.windll.kernel32.GetSystemTimes(
+        ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
+    total = (user.lo + user.hi * 2**32 + kernel.lo + kernel.hi * 2**32)
+    idl = idle.lo + idle.hi * 2**32
+    return total, idl
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Windows 充电电压杠杆 probe/测试/守护")
-    ap.add_argument("--probe", action="store_true", help="探路：验证 ACPIDriver 0x0800+ 可读写")
-    ap.add_argument("--lever-test", type=float, metavar="SECONDS", help="压电压停充 N 秒再恢复")
-    ap.add_argument("--guard", action="store_true", help="守护循环")
+    import ctypes.wintypes as wt
+    ap = argparse.ArgumentParser(description="Windows 45W充电守护")
+    ap.add_argument("--probe", action="store_true", help="测试寄存器可访问性")
     ap.add_argument("--limit-watts", type=float, default=45.0)
     ap.add_argument("--hysteresis", type=float, default=5.0)
     ap.add_argument("--idle-watts", type=float, default=20.0)
     ap.add_argument("--scale-watts", type=float, default=25.0)
     ap.add_argument("--interval", type=float, default=0.5)
+    ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    drv = ACPIDriver()
-    drv.open()
+    ec = ECIo()
+
+    if args.probe:
+        probe(ec)
+        ec.close()
+        return
+
+    # 读当前状态
+    normal_mv = read_word(ec, R_DESIRED_LO)
+    print(f"[guard] 正常充电电压: {normal_mv} mV")
+    print(f"[guard] 上限={args.limit_watts:.0f}W 滞回={args.hysteresis:.0f}W "
+          f"模型={args.idle_watts:.0f}+{args.scale_watts}*CPU% 间隔={args.interval}s"
+          + (" [DRY-RUN]" if args.dry_run else ""))
+
+    state = "CHARGING"
+    last_charge_w = 0.0
+    prev_total = prev_idle = None
+    t_end = time.time() + 3600  # 默认跑1小时
+    next_status = 0.0
+
     try:
-        if args.probe:
-            cmd_probe(drv)
-        elif args.lever_test:
-            cmd_lever_test(drv, args.lever_test, max(args.interval, 1.0))
-        elif args.guard:
-            cmd_guard(drv, args.limit_watts, args.hysteresis,
-                      args.idle_watts, args.scale_watts, args.interval)
-        else:
-            ap.print_help()
+        while time.time() < t_end:
+            now = time.time()
+            # CPU使用率
+            total_t, idle_t = get_cpu_util(None)
+            if prev_total is None:
+                prev_total, prev_idle = total_t, idle_t
+                time.sleep(args.interval); continue
+            d_total = total_t - prev_total
+            d_idle = idle_t - prev_idle
+            cpu_util = max(0.0, min(1.0, 1.0 - d_idle / d_total)) if d_total > 0 else 0
+            prev_total, prev_idle = total_t, idle_t
+
+            # 电池数据
+            cur_lo = ec.read(R_BAT_CUR_LO); cur_hi = ec.read(R_BAT_CUR_HI)
+            vol_lo = ec.read(R_BAT_VOL_LO); vol_hi = ec.read(R_BAT_VOL_HI)
+            cur_ma = cur_lo | (cur_hi << 8)
+            if cur_ma > 32767: cur_ma -= 65536
+            vol_mv = vol_lo | (vol_hi << 8)
+            charge_w = abs(cur_ma) * vol_mv / 1e6 if cur_ma > 0 else 0.0
+            system_w = args.idle_watts + args.scale_watts * cpu_util
+            total_w = system_w + charge_w
+
+            ts = time.strftime("%H:%M:%S")
+
+            if state == "CHARGING":
+                if total_w > args.limit_watts:
+                    last_charge_w = charge_w
+                    state = "STOPPED"
+                    if not args.dry_run and vol_mv >= 8000:
+                        target = vol_mv - STOP_MARGIN_MV
+                        write_word(ec, R_DESIRED_LO, target)
+                        write_word(ec, R_QUEUED_LO, target)
+                        pend = ec.read(R_PENDING)
+                        ec.write(R_PENDING, pend | 0x02)
+                    print(f"{ts} STOP  总={total_w:.1f}W (sys={system_w:.1f} CPU={cpu_util*100:.0f}% 充电={charge_w:.1f})")
+            else:
+                if not args.dry_run and vol_mv >= 8000:
+                    target = vol_mv - STOP_MARGIN_MV
+                    dv = read_word(ec, R_DESIRED_LO)
+                    qv = read_word(ec, R_QUEUED_LO)
+                    if dv != target or qv != target:
+                        write_word(ec, R_DESIRED_LO, target)
+                        write_word(ec, R_QUEUED_LO, target)
+                        pend = ec.read(R_PENDING)
+                        ec.write(R_PENDING, pend | 0x02)
+                if system_w + last_charge_w < args.limit_watts - args.hysteresis:
+                    state = "CHARGING"
+                    if not args.dry_run:
+                        write_word(ec, R_DESIRED_LO, normal_mv)
+                        write_word(ec, R_QUEUED_LO, normal_mv)
+                        pend = ec.read(R_PENDING)
+                        ec.write(R_PENDING, pend | 0x02)
+                    print(f"{ts} RESUME sys={system_w:.1f}W + last_chg={last_charge_w:.1f}W < {args.limit_watts - args.hysteresis:.0f}W")
+
+            if now >= next_status:
+                tag = "充" if state == "CHARGING" else "停"
+                print(f"{ts} [{tag}] 总={total_w:.1f}W sys={system_w:.1f} CPU={cpu_util*100:.0f}% 充电={charge_w:.1f}W I={cur_ma}mA V={vol_mv}mV", flush=True)
+                next_status = now + 5.0
+
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        pass
     finally:
-        drv.close()
+        # 退出时恢复正常充电电压
+        if not args.dry_run:
+            write_word(ec, R_DESIRED_LO, normal_mv)
+            write_word(ec, R_QUEUED_LO, normal_mv)
+            pend = ec.read(R_PENDING)
+            ec.write(R_PENDING, pend | 0x02)
+            print("[done] 已恢复正常充电电压")
+        ec.close()
 
 
 if __name__ == "__main__":

@@ -5,7 +5,12 @@
 > 内核: 6.8.0-136-generic #136~22.04.1-Ubuntu SMP x86_64
 > 状态: 当前会话运行在受限容器/沙箱中，无 root、无 /dev/i2c-*、debugfs 只读
 
-## ⚠️ 2026-08-25 晚 实测修正（见第九节）
+## ⚠️ 2026-08-26 最终更新：Windows 侧也完全打通！
+> Linux 的电压杠杆方案(0x0522+0x0836双写停充)已在 Windows 复现成功！
+> 关键: **必须用 WinRing0 IO端口 + I2EC 协议(0x681-683)**，
+>       ACPIDriver 读写 >0x7FF 地址是假的(读回0xFFFF, 写入丢弃)！
+> 实测: 充电电流 1224mA→34mA, 总功率 45W→21W, 稳定运行。
+> 详见 EXPERIENCE_ARCHIVE.md v4 章节和 charge_power_guard_win2.py。
 > 早前"0x0834 充电电流直控"的乐观判断【已被实测证伪】：0x0834 直写 ~2s 被固件覆盖，
 > hold 循环导致电流振荡。**真正有效的软件杠杆是充电电压 0x0522/0x0836 压到包电压以下
 > → 干净停充/恢复**，已实现总功率守护脚本 charge_power_guard.py。详见第九节。
@@ -255,6 +260,7 @@ printf '\x93' | dd of=/dev/port bs=1 seek=$((0x66)) conv=notrunc
 ---
 
 ## 九、2026-08-25 晚：充电电流/电压直控实测（root 真机，结论性）
+> ★ 本节所有结论已在 2026-08-26 Windows 侧复现验证通过！见 EXPERIENCE_ARCHIVE.md v4。
 
 > 本会话以 root 运行在真机 WUJIE14XA（BIOS N.1.06MRO09）。
 > 通过 ec_reverse 的 `tools/i2ec_rw.py`（IT5571 I2EC 端口 0x680，SPCTRL1=0x200D）直接读写 EC。
