@@ -36,6 +36,14 @@
 WinRing0 恰好被 LibreHardwareMonitor 作者签名 → 是当前唯一选择。
 (除非关闭 Secure Boot + 测试模式，不推荐，削弱系统安全)
 
+**⚠️ 已知风险（如实记录）**:
+- WinRing0 被 CVE-2020-14979 标记为漏洞驱动(本地攻击面, 需已获管理员权限才能利用)
+- 微软 Defender 会检测 VulnerableDriver:WinNT/Winring0 并可能隔离
+- 微软漏洞驱动阻止列表(Blocklist)理论上覆盖它
+- 本机实测: 用户用 ESET NOD32 + Defender服务不可用 → 无影响, 驱动RUNNING正常
+- 个人自用风险极低(HWiNFO/LHM等数十万用户在跑同一个驱动)
+- 若 GUI 公开分发: 需在 README 声明此已知事项, 或改走自签KMDF驱动正路
+
 **2026-08-26 补充裁决（InpOut 彻底排除）**:
 - highrez 官网首页明说: "This project is legacy and no longer actively
   supported... I am unable to build and sign the driver in any case"
