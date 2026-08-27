@@ -23,11 +23,15 @@ BIOS: N.1.06MRO09 (SMBIOS 实测) | EC: IT5571 21.200 族
 【技术栈已定案】Python 3.11+ / CustomTkinter / pystray / PyInstaller onefile
 【色卡已定案】见 GUI_PLAN.md 附录 B.2 (暗夜蓝灰底 #202838 + 主题绿 #46AF0D 等)
 【绝对红线】
-- 任何路径不写 0x07C3 和 0x07B9(当作只读展示)
 - >0x7FF EC 地址只能走 WinRing0+I2EC, 绝不用 ACPIDriver
 - EC 访问全局节流 ≥250ms, 单一写队列
 - 启动时 I2EC 自校验(对拍 RSOC+0x07B9), 不过则锁定高地址功能
 - 检测到 GCUService 或其他 EC 并发进程→警告用户
+【0x07C3/0x07B9 特殊说明(2026-08-28 更新)】
+- "写 0x07C3=0x04 切 PD 掉 5V"已重新归因为线缆 e-marker 锁死(非因果), 顾虑解除
+- 0x07B9 单写无效仍属实(limit_enabled bug); 两步触发(0x07B9 + 0x07C3=0x04保持)
+  重新成为候选路线, 待 SOC 窗口期实验定夺(详见 TRAPS §0x07C3 语义)
+- GUI 首版充电上限: 守护方案(v1.3现行); 若窗口期实验通过两步触发, M5 切换路线
 【工作方式】中文交流; 实验前先备份原值; 每一步写文档。
 【M1 第一件事】写 src/ec_backend.py 双通道抽象层(ACPIDriver ≤0x7FF + I2EC 全域)
               + 250ms 节流器 + I2EC 自校验 → 通过 verify 后再搭 CustomTkinter 窗口骨架
@@ -53,7 +57,7 @@ BIOS: N.1.06MRO09 (SMBIOS 实测) | EC: IT5571 21.200 族
 
 ```
 时间线:
-├─ 前天 v4   写 0x07B9+0x07C3 触发 → "75%闭环" → 后来发现是 stationary+高电量巧合
+├─ 前天 v4   写 0x07B9+0x07C3 触发 → "75%闭环" → 归因后来被质疑(可能是 stationary+高电量巧合)
 ├─ 昨天 v5   TRAPS 警告: 0x07C3 会切断 PD → 0x07B9 本机固件 limit_enabled 永 false
 │            → v1.2 改为 stationary + 电压杠杆守护 做停充
 ├─ 今天上午  用户质疑: "为何放弃网友逆向的原生路线?"
@@ -63,8 +67,24 @@ BIOS: N.1.06MRO09 (SMBIOS 实测) | EC: IT5571 21.200 族
 │            GET_PDOS 用正确编码首次成功(但返回的是 sink 片段而非 source 表)
 │            "APDO(PPS)"在无源状态出现 → 被用户质疑 → 确认是缓存残片+解码bug
 │            → 方案3(PPS直控)从"已证伪"降级为"通道存在但请求路径未证实"
-└─ 今晚      全部文档更新完毕, GUI_PLAN v1.3, 等 M1 开工
+├─ 今天晚间  95% 事件: 用户离开时 v2 守护(只有功率逻辑)没拦 SOC → 充到 95%+
+│            → 催生 v3 守护(--soc-limit 75 参数)
+├─ 今晚      另一 AI 会话提出"两步触发论": 75% 闭环失败是因为缺 Step2 触发
+│            → 同时用户澄清"掉5V"实为线缆 e-marker 问题, 与 0x07C3 无因果
+│            → 两步触发论解除安全性顾虑, 重新进入候选池
+└─ 现在      全部文档更新完毕, GUI_PLAN v1.3, 等 M1 开工
 ```
+
+**充电上限的三条候选路线(GUI 需封装用户无感知, 路线定夺待 SOC 窗口期实验):**
+
+| 路线 | 步骤 | 依据 | 状态 |
+|---|---|---|---|
+| **A. 两步触发**(w568w 原方案) | ① `charge --up 75` 写 0x07B9 ② `force_charge_stop.py` 写 0x07C3=0x04 并保持 | 昨天实测闭环(96%停→55%恢复→75%停) | 🟡 安全顾虑已解除, 归因待窗口期实验 |
+| **B. 守护 SOC** | v3 守护 `--soc-limit 75`: RSOC≥75 → 电压杠杆停充, <70 恢复 | 双平台实测(杠杆本身) | ✅ 现行方案 |
+| **C. Native 0x087F** | I2EC 直写 StoredLimit | EXP 实测写入可保持>8s | 🟡 写入成功≠逻辑生效, 待窗口期实验 |
+
+**注意**: 三条路线都指向同一个用户体验("充到75%停"), GUI 只需暴露一个滑条,
+底层路由到哪条路线是实现细节。推荐 M2 实现 A+B 双路线可切换(实验对比)。
 
 **关键教训(用户反复纠正我两次):**
 1. "75%闭环"的归因: 不是寄存器写入生效, 是 stationary 策略+高电量的巧合
@@ -111,11 +131,15 @@ BIOS: N.1.06MRO09 (SMBIOS 实测) | EC: IT5571 21.200 族
 | 电压杠杆 | 0x0522+0x0836+0x0832\|=2 | 持续 hold 200-500ms 循环 |
 
 ### 禁区（绝对不写）
-- 0x07C3: 综合状态字节, 写0x04会切PD掉5V
-- 0x0490: 固件自有多生产者字段
 - 0x0742 / 0x0768: 状态字节当控制位写
 - 0x0786 裸 0x80
 - 0x07B9 作为"唯一控制手段"（Native 路线未闭环前不放独立滑条）
+
+### 特殊/实验项（允许但需前置+观察）
+| 地址 | 用途 | 状态 |
+|---|---|---|
+| 0x07C3=0x04 | 两步触发的 Step2 (激活 limit_enabled) | 🟡 "切PD掉5V"已重新归因为线缆问题; bit0/bit1 清除的副作用待窗口期实验定性 |
+| 0x087F | Native StoredLimit 直写 | 🟡 EXP 实测可写可保持; 是否真正门控停充待窗口期实验 |
 
 ---
 
@@ -235,7 +259,7 @@ apply_charge_targets 的逻辑, 然后把守护作为后台线程跑。手动命
 | apply_charge_targets.py | 应用充电目标(Native+发布层) |
 | charge_power_guard_win2.py | 45W 功率守护(现役) |
 | ucsi_reprobe.py / ucsi_getpdos.py | UCSI 重审补测工具 |
-| force_charge_stop.py | ❌ 已弃用(0x07C3 危险) |
+| force_charge_stop.py | 🟡 两步触发的 Step2 (写 0x07C3=0x04 保持)——"掉5V"已重归因线缆, 待窗口期实验定夺 |
 | wise_assets/ | Wise UI 分析: Menu.PNG + 色卡脚本 + 解码器测试 |
 | verify_result.txt | 最近一次审计结果快照 |
 | run_verify_now.ps1 / verify_elevated.ps1 | 审计启动器(自提权) |
