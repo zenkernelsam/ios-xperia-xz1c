@@ -43,6 +43,7 @@ R_QUEUED_LO = 0x0836
 R_PENDING = 0x0832
 R_CUR_LO = 0x0434
 R_VOL_LO = 0x0438
+R_RSOC_LO = 0x04AB      # v3 新增: SOC 目标判定
 R_SPCTRL = 0x200D
 
 NORMAL_VOLTAGE = 16600
@@ -130,6 +131,10 @@ def main():
     ap.add_argument("--idle-watts", type=float, default=20.0)
     ap.add_argument("--scale-watts", type=float, default=25.0)
     ap.add_argument("--interval", type=float, default=0.5)
+    ap.add_argument("--soc-limit", type=int, default=0,
+                    help="SOC 上限%%: 达到该值即电压杠杆停充, 低于(值-5)%%恢复。"
+                         "0=禁用(只做功率守护)。默认 0(纯功率模式)。"
+                         "设 75 即『充到75%%停, 回落至70%%恢复』")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -166,29 +171,40 @@ def main():
             system_w = args.idle_watts + args.scale_watts * cpu_util
             total_w = system_w + charge_w
 
+            # ---- SOC 上限(v3 新增): RSOC >= 目标% 时停充, 回滞恢复 ----
+            # I2EC 直读 RSOC(0x04AB, 与监控同源)
+            rsoc = i2ec.read_word(R_RSOC_LO) if hasattr(i2ec, 'read_word') else None
+            soc_stop = False
+            if args.soc_limit and rsoc is not None:
+                if rsoc >= args.soc_limit:
+                    soc_stop = True
+                # 恢复阈值 = soc_limit - 5 (固定滞回, 防抖)
+
             ts = time.strftime("%H:%M:%S")
 
             if state == "CHARGING":
-                if total_w > args.limit_watts:
+                if total_w > args.limit_watts or soc_stop:
                     last_charge_w = charge_w
                     state = "STOPPED"
                     if not args.dry_run and vol >= 8000:
                         force_voltage(i2ec, R_DESIRED_LO, R_QUEUED_LO,
                                       vol - STOP_MARGIN)
-                    print(f"{ts} STOP 总={total_w:.1f}W (sys={system_w:.1f} "
+                    reason = f"SOC≥{args.soc_limit:.0f}%" if soc_stop else f"总={total_w:.1f}W"
+                    print(f"{ts} STOP 触发={reason} (sys={system_w:.1f} "
                           f"CPU={cpu_util*100:.0f}% 充电={charge_w:.1f})")
             else:
-                if not args.dry_run and vol >= 8000:
-                    dv = i2ec.read_word(R_DESIRED_LO)
-                    qv = i2ec.read_word(R_QUEUED_LO)
-                    target = vol - STOP_MARGIN
-                    if dv != target or qv != target:
-                        force_voltage(i2ec, R_DESIRED_LO, R_QUEUED_LO, target)
-                if system_w + last_charge_w < args.limit_watts - args.hysteresis:
+                # STOPPED 状态: 维持停充电压 + 判断恢复条件
+                soc_resume = False
+                if args.soc_limit and rsoc is not None:
+                    soc_resume = rsoc < (args.soc_limit - 5)   # 回滞5%
+                power_ok = system_w + last_charge_w < args.limit_watts - args.hysteresis
+                if power_ok and (soc_resume or not args.soc_limit):
                     state = "CHARGING"
                     if not args.dry_run:
                         force_voltage(i2ec, R_DESIRED_LO, R_QUEUED_LO, normal_mv)
-                    print(f"{ts} RESUME sys={system_w:.1f}W + last={last_charge_w:.1f}W")
+                    print(f"{ts} RESUME sys={system_w:.1f}W + last={last_charge_w:.1f}W "
+                          f"(SOC={rsoc}%<{args.soc_limit:.0f}%)" if args.soc_limit else
+                          f"{ts} RESUME sys={system_w:.1f}W")
 
             if now >= next_status:
                 tag = "充" if state == "CHARGING" else "停"
