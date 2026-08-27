@@ -1,12 +1,26 @@
 # PD HACK 项目 - 完整经验与成果档案（上下文丢失保险）
 # =====================================================
-# 更新: 2026-08-26 (v4, 最终突破: Windows侧完全实现!)
+# 更新: 2026-08-27 v5 最终定稿：全部闭环+陷阱清单+GUI蓝图
+# 机器: 机械革命无界14X (MECHREVO WUJIE14XA), AMD 8845HS, ODM=Uniwill
+# BIOS: N.1.14MRO50 | EC: 21.200族 | Project ID 0x1A
+# 充电器: 小米 MDY-15-EL 90W (英集芯IP2726, PD上限65W)
 
-## 🏆 2026-08-26 最终成果：目标全部达成！
+## ⚡ 新会话必读优先级
+1. GUI_PLAN_TRAPS.md ← 踩坑清单，做GUI前必读！
+2. EXPERIENCE_ARCHIVE.md ← 本文件
+3. GUI_PLAN.md ← GUI蓝图
+4. HANDOVER_LINUX.md / FINDINGS_LINUX.md
 
-### 用户两大需求全部实现并实测验证：
-1. **充电头总输出 ≤45W**（最初的大方向）→ ✅ charge_power_guard_win2.py
-2. **充电上限 75%**（新加需求，类似其它笔记本健康电池模式）→ ✅ 已生效
+## 🏆 核心成果（全部实测验证）
+### 需求1: 充电头总输出 ≤45W → ✅ charge_power_guard_win2.py
+### 需求2: 充电上限75% + stationary → ✅ wujie14x_battery_tool.py
+### 实测: 功率计~20W稳定, 小米头不再过热断充
+
+## 💡 四大教训（违反=蓝屏/功能失效）
+1. ACPIDriver >0x7FF 地址读写是假的 → 用WinRing0+I2EC
+2. 0x07C3 不能碰 → 切断AC标志导致PD掉5V
+3. EC轮询≥250ms → 高频会蓝屏(DRIVER_POWER_STATE_FAILURE)
+4. 0x07B9 单独写无效 → 本机固件bug(limit_enabled永远false)
 
 ### ★ 2026-08-26 深夜补充：inpoutx64 第二后端实测成功！
 用户系统里发现了签名版 inpoutx64（之前没查到）：
