@@ -193,7 +193,16 @@ def main():
                     print(f"{ts} STOP 触发={reason} (sys={system_w:.1f} "
                           f"CPU={cpu_util*100:.0f}% 充电={charge_w:.1f})")
             else:
-                # STOPPED 状态: 维持停充电压 + 判断恢复条件
+                # STOPPED 状态: 先维持停充电压(防固件夺回), 再判断恢复条件
+                if not args.dry_run and vol >= 8000:
+                    dv = i2ec.read_word(0x0522)
+                    qv = i2ec.read_word(0x0836)
+                    target = vol - 1000
+                    if dv != target or qv != target:
+                        i2ec.write_word(0x0522, target)
+                        i2ec.write_word(0x0836, target)
+                        pend = i2ec.read(0x0832)
+                        i2ec.write(0x0832, (pend or 0) | 0x02)
                 soc_resume = False
                 if args.soc_limit and rsoc is not None:
                     soc_resume = rsoc < (args.soc_limit - 5)   # 回滞5%
@@ -202,9 +211,10 @@ def main():
                     state = "CHARGING"
                     if not args.dry_run:
                         force_voltage(i2ec, R_DESIRED_LO, R_QUEUED_LO, normal_mv)
-                    print(f"{ts} RESUME sys={system_w:.1f}W + last={last_charge_w:.1f}W "
-                          f"(SOC={rsoc}%<{args.soc_limit:.0f}%)" if args.soc_limit else
-                          f"{ts} RESUME sys={system_w:.1f}W")
+                    msg = f"{ts} RESUME sys={system_w:.1f}W + last={last_charge_w:.1f}W"
+                    if args.soc_limit and rsoc is not None:
+                        msg += f" (SOC={rsoc}%<{args.soc_limit}%)"
+                    print(msg)
 
             if now >= next_status:
                 tag = "充" if state == "CHARGING" else "停"
