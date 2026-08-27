@@ -2,7 +2,8 @@
 # =====================================================
 # 更新: 2026-08-27 v5 最终定稿：全部闭环+陷阱清单+GUI蓝图
 # 机器: 机械革命无界14X (MECHREVO WUJIE14XA), AMD 8845HS, ODM=Uniwill
-# BIOS: N.1.14MRO50 | EC: 21.200族 | Project ID 0x1A
+# BIOS: N.1.06MRO09 (SMBIOS 实测校准; 旧版此行曾误写 N.1.14MRO50, 已修正)
+# EC: 21.200族 | Project ID 0x1A
 # 充电器: 小米 MDY-15-EL 90W (英集芯IP2726, PD上限65W)
 
 ## ⚡ 新会话必读优先级
@@ -224,7 +225,11 @@ ryzenadj -i 可交叉验证 (STAPM/SPPT/FPPT)
 - I2C全总线扫描: 无独立TCPC, PD完全封装在EC内
 - /dev/mem直写UCSI邮箱+/dev/port触发0x93可行!
 - SET_POWER_LEVEL(0x14)注入成功但EC返回NOT_SUPPORTED(0x82000000)
-- 本机ACK命令码=0x04(非标准0x03, Uniwill定制)
+- 本机ACK命令码=0x04 ——【2026-08-27 纠偏】0x04 并非 Uniwill 定制, 它就是 UCSI 规范
+  中 ACK_CC_CI 的标准位置(见微软 ucmucsispec 枚举: 0x01=PPM_RESET, 0x02=CANCEL,
+  0x03=CONNECTOR_RESET, 0x04=ACK_CC_CI); 当年发 0x03 被拒是因为 0x03 是
+  CONNECTOR_RESET 而非 ACK。旧记录"发0x03得0xC0000000"与重审"0x03被干净接受"
+  的矛盾仍待归因(疑 CTL 包构造差异), 详见 GUI_PLAN.md 附录 D6a。
 - 注入后需ACK清理恢复邮箱
 
 ### BIOS镜像分析(GXxHXxxN114MRO50_CAP.EXE)
