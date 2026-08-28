@@ -345,18 +345,23 @@ IDA 静态证据链:
    /TFoxButton/TFoxLabel/TFoxPanel/TFoxScrollBar/TFoxMenu/TFoxGif·PNG·SVG/FoxColorManager)。
 3. WebView2 排除: Imports 无 WebView2Loader; TCustomEdgeBrowser 是 RTL 死代码。
 
-**代码级色卡铁证 (2026-08-28, IDA py_eval 字节搜索):**
+**代码级色卡铁证 (2026-08-28 深夜, IDA py_eval 全镜像字节搜索最终版):**
 
-| 颜色 | TColor 常量(小端) | 二进制命中 | 所在函数上下文 |
+| 颜色 | 命中方式 | 命中数 | 所在函数(上下文) |
 |---|---|---|---|
-| 圆环绿 #46AF0D | `46 AF 0D 00` (mov edx, 0DAF46h) | **6 处** | sub_C7B600 绘制函数 → sub_607FA0 画刷 setter |
-| 按钮主体橙 #F8A005 | `F8 A0 05 00` | **2 处** | sub_C8CDB0 |
-| 按钮阴影橙 #DC8300 | `DC 83 00 00` | **2 处** | sub_708280 |
+| **圆环绿 #46AF0D** | `mov edx, 0DAF46h` (TColor BGR) | **6 处** | sub_C7B600 圆环绘制 → sub_607FA0 画刷 setter |
+| **按钮橙 #F8A005** | `F8 A0 05 00` | **2 处** | sub_C8CDB0 |
+| **暗橙 #DC8300** | `DC 83 00 00` | **2 处** | sub_708280 |
+| **背景深蓝 #272C3C** | `3C 2C 27 00` | **10 处!** | sub_C7F8B0(x4, slider/panel) + sub_C8EC90(x6, main panel) |
+| **滑条蓝 #5F93FF** | RGB 顺序 `5F 93 FF` | **3 处** | sub_C7F980 + sub_C7FA80 + 0xADA5C7 |
+| **文字白 #F8F8F8** | `F8 F8 F8 00` | **5 处** | sub_B3D530 + sub_B3D860(字体色) + sub_C8EC90(主面板) |
+| **金色 #F0D800** | `F0 D8 00 00` | **2 处** | .data 数据区 |
 
-→ 像素分析所得三色与代码常量**完全一致**, 设计语言确认闭环。
-背景色(#202838)与次级文字色(#B3B4B9)不在代码常量中 →
-来自运行时皮肤资源(压缩打包)或 FoxColorManager 动态生成;
-但圆环/按钮三个 UI 主题色已获代码级实锤。
+→ 像素分析与代码常量**完全一致**(7 种颜色、29 处代码级命中)。
+编译器: **Embarcadero Delphi 11 Alexandria (35.0, 28.0.44500.8973) Win64**
+
+未在代码常量中找到(运行时合成/压缩皮肤资源):
+`#CFEFC1`(轨道) `#345EAD`(info icon) `#B3B4B9`(次级文字) `#FEE3B1`(高光) `#F03000`(红) `#72B4F0`(图标蓝)
 
 **FoxUI 技术栈最终确认(代码级)**
 
