@@ -1,2 +1,0 @@
-﻿[*] 直读物理内存 via WinRing0
-[FAIL] DeviceIoControl read failed: 1

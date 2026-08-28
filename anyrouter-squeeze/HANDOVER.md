@@ -19,10 +19,10 @@ OpenAI **Responses API** 请求转发给上游中转站；遇到限流/高负载
 | 文件 | 状态 | 说明 |
 |------|------|------|
 | `anyroute_squeeze.py` | ✅ 稳定 v1.5.1 | AnyRouter 版，已验证整夜无人值守可用。**不要动它**（用户明确要求） |
-| `openrouter_squeeze.py` | ✅ v1.1.1 | OpenRouter 版，已针对 **Piebald 10054 断连**完成大修（见第五节 #9-#16），mock 冒烟测试通过（default + buffer-stream 双场景） |
+| `openrouter_squeeze.py` | ✅ **v1.2.0** | OpenRouter 版。针对 Piebald 无人值守完成三轮大修：① Piebald 10054 断连（踩坑 #9-#18）② 兜住 OpenRouter 式 400 `Provider returned error` 自动重试 ③ `--no-thinking` 根治 DeepSeek 思考模式多轮 400 + 端口自动回退（Hyper-V/WinNAT 保留段）。默认模型 `z-ai/glm-5.3-flash` |
 | `mock_upstream.py` | 测试用 | 模拟上游：前 N 次返回 500 限流，之后返回 200 SSE。用于本地测试重试逻辑（已加 Content-Length 定界防 close 竞态） |
-| `smoke_test.py` | 测试用 | 裸 socket 冒烟测试：起 mock+代理，验证两种流模式（default / --buffer-stream）。**每次改完脚本必须跑**：`python smoke_test.py` |
-| `README.md` | 仅覆盖 AnyRouter 版 | 用法文档，缺 OpenRouter 版说明 |
+| `smoke_test.py` | 测试用 | 裸 socket 冒烟测试：起 mock+代理，验证两种流模式（default / --buffer-stream）。**每次改完脚本必须跑** |
+| `test_v120.py` | 测试用 | v1.2.0 专项回归：① OpenRouter 式 400 必须被兜住重试不透传 ② `--no-thinking` 注入生效 ③ 端口回退 |
 
 ### 两个脚本对比（关键差异）
 
@@ -58,26 +58,33 @@ Codex / Piebald ──▶ 本地代理 127.0.0.1:<port> ──▶ 上游中转�
 
 ---
 
-## 三、三种流式处理模式
+## 三、三种流式处理模式（v1.2.0 起默认模式已改）
 
-| 模式 | 参数 | 行为 | 结论 |
+| 模式 | 参数 | 行为 | 适用 |
 |------|------|------|------|
-| **先重试、成功后才发头**（默认） | 无 | 重试期间**不发任何字节**，上游成功后才发响应头+透传流 | ✅ **最稳**，Codex 显示"正在思考"，无 SSE idle 超时 |
-| 缓冲完整流 | `--buffer-stream` | 完整读完上游流（截断则整次重试），再一次性发 | ✅ 次稳，防止上游中途截断；但完成前客户端看不到输出 |
-| 提前发头+心跳 | `--early-headers` | 一收到请求就发 200 头 + 周期性 `: keepalive` 注释 | ❌ 会触发 `idle timeout waiting for SSE`（心跳注释不重置 SSE idle 计时器） |
-
-**结论**：默认模式 + `--buffer-stream` 是实战验证过的推荐组合。
+| **先发响应头+静默重试**（**v1.2.0 默认**） | 无 | 一收到请求立即发 200+SSE 响应头并 flush 吊住 TCP，重试期间零事件字节静默；成功后透传真实流 | ✅ **Piebald/Codex 通吃**。Piebald 的 HTTP transport 等不到响应头会自己断连重试 10 次后终止对话（10054），此模式根治；不发心跳（坑 #2 仍成立） |
+| 先重试、成功后才发头（旧默认） | - | 重试期间不发任何字节，上游成功后才发头+透传流 | ⚠️ 只适合 Codex（能无限"正在思考"）；对 Piebald 是 10054 根源之一，已弃用 |
+| 缓冲完整流 | `--buffer-stream` | 完整读完上游流（截断则整次重试），再一次性发 | 备用。完成前客户端零字节（对 Piebald 不友好），一般不用 |
+| 提前发头+心跳 | `--early-headers` | 一收到请求就发 200 头 + 周期性 `: keepalive` 注释 | ❌ 心跳会触发部分客户端 SSE idle timeout，仅实验 |
 
 ---
 
 ## 四、当前进度（截至本 commit）
 
-- ✅ AnyRouter 版 v1.5.1：整夜无人值守实测通过（2026-08-14），核心目标达成
-- ✅ OpenRouter 版 v1.1.1：**Piebald 10054 断连问题已修复**（踩坑 #9-#18），
-  mock 冒烟测试双场景通过（default：TTFB 毫秒级、重试成功、chunked 流完整；
-  buffer-stream：Content-Length 完整缓冲）。含一次重大回归修复（踩坑 #16）
-- ✅ 回归测试：`python smoke_test.py`（default + buffer-stream 双场景，改完必跑）
-- 🚧 **待办**：OpenRouter 版 v1.1.1 + Piebald 真机实测（用户接下来要做的）
+- ✅ **OpenRouter 版 v1.2.0**（2026-08-24）：
+  - 兜住 OpenRouter 式 HTTP 400「Provider returned error」（上游渠道临时故障打包成 400），
+    classify 改为按错误体特征判定 → 自动重试，不再透传给 Piebald 终止对话
+  - `--no-thinking`：注入 `{"reasoning":{"effort":"none"}}` 关思考模式，
+    根治 DeepSeek 思考模式多轮确定性 400（`reasoning_text must be passed back`，
+    Piebald 不会回传 reasoning_text，此类错误重试无效只能预防）
+  - 端口自动回退：Windows Hyper-V/WinNAT 动态保留段会吞掉 18181（bind 报 10013），
+    自动换候选端口并醒目提示改 base_url
+  - 默认模型改为 `z-ai/glm-5.3-flash`（proxy 模式下实际由客户端请求体决定）
+- ✅ Piebald 10054 断连修复链（v1.1.x，踩坑 #9-#18）：UTF-8 日志 / 发头即 flush /
+  EXCL 单实例绑定 / graceful close / backlog 128 / 有界上游超时
+- ✅ 回归测试双套件：`python smoke_test.py`（default+buffer-stream）、
+  `python test_v120.py`（400兜底/no-thinking/端口回退）——**每次改动后必跑**
+- 🚧 待办：真机长时间无人值守观察；偶发网络层 RST 与本机 TUN/VPN 相关（踩坑 #19）
 
 ---
 
@@ -136,6 +143,24 @@ Codex / Piebald ──▶ 本地代理 127.0.0.1:<port> ──▶ 上游中转�
     只能二选一。实测结论（本机）：
     - 仅 EXCL（无 REUSEADDR）：TIME_WAIT 下重启 **不受影响**，且能挡住仅 REUSEADDR 的
       旧实例双开（第二个进程 bind 报 10048）→ v1.1.x 的绑定配置就是最优解，不要动。
+19. **OpenRouter 会把上游渠道临时故障打包成 HTTP 400**（v1.2.0 修复）：
+    `{"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"ERROR",
+    "provider_name":"Stealth",...}}}` —— 本质是渠道临时挂了，重试就能过。
+    若按通用语义把所有 4xx 判 fatal，这类错误会直接透传给 Piebald → 对话终止、
+    破坏无人值守。classify 现在对带临时故障特征的错误体（provider returned error /
+    temporarily / upstream / busy 等）一律判 capacity 自动重试。
+20. **DeepSeek 思考模式多轮对话是确定性 400**（v1.2.0 提供 `--no-thinking` 规避）：
+    思考模式默认开启且 effort=high；多轮时客户端必须把上一轮 `reasoning_text`
+    原样回传，Piebald 目前不会回传 → 每轮必报
+    `The reasoning_text in the thinking mode must be passed back to the API`。
+    这类错误**重试一万次也不会成功**（不是网络问题），只能预防：
+    启动代理加 `--no-thinking` 注入 `reasoning.effort=none` 让模型不产生思维链。
+    （代价：看不到思考过程。）官方文档：api-docs.deepseek.com/guides/thinking_mode
+21. **Windows Hyper-V/WinNAT 动态保留端口段会吞掉常用端口**（v1.2.0 加自动回退）：
+    实测 18179–18278 等多个段被系统保留（且随重启漂移），bind 直接报 10013
+    「以一种访问权限不允许的方式做了一个访问套接字的尝试」——不是端口被占用！
+    查看：`netsh interface ipv4 show excludedportrange protocol=tcp`；
+    释放：管理员运行 `net stop winnat && net start winnat`；脚本已自动换候选端口。
 
 ---
 
@@ -152,8 +177,11 @@ Codex / Piebald ──▶ 本地代理 127.0.0.1:<port> ──▶ 上游中转�
 | HTTP 401/403/402 | Key 无效 / 余额不足 | 立即停止（fatal），不白刷 |
 | HTTP 404 `/api/v1//responses`（双斜杠） | 客户端 base_url 末尾斜杠叠加 | 已修复（斜杠折叠） |
 | `IncompleteRead (N bytes read)` | 上游提前关闭 | `--buffer-stream` 自动重试 |
-| Piebald `HTTP transport failed ... os error 10054 ... [Retried 10 times]` | 见踩坑 #9-#18：旧版"成功后才发头"+头未 flush / 日志 GBK 炸线程 / 双开旧实例 / close 竞态 RST / 某次编辑误删 `_buffer_and_stream` 导致 `--buffer-stream` 全崩 | 升级 **v1.1.1** 且**启动命令不要带 `--buffer-stream`**（默认模式已通吃）；重启前确认旧进程已退出 |
-| Piebald `tcp connect error ... os error 10061` | **18181 上没有任何进程在监听**（代理没启动/已关闭），不是脚本 bug | 先启动代理并用 `netstat -ano \| findstr :18181` 确认 LISTENING，再开 Piebald |
+| Piebald `HTTP transport failed ... os error 10054 ... [Retried 10 times]` | 见踩坑 #9-#18：旧版"成功后才发头"+头未 flush / 日志 GBK 炸线程 / 双开旧实例 / close 竞态 RST / 某次编辑误删 `_buffer_and_stream` 导致 `--buffer-stream` 全崩 | 升级 **v1.2.0** 且**启动命令不要带 `--buffer-stream`**（默认模式已通吃）；重启前确认旧进程已退出 |
+| Piebald `HTTP error 400 ... Provider returned error ... provider_name: Stealth` | 上游渠道临时故障被 OpenRouter 打包成 400（踩坑 #19） | v1.2.0 已兜住自动重试，无需干预；若仍出现说明是持续故障，换模型或稍后再试 |
+| DeepSeek `The reasoning_text in the thinking mode must be passed back to the API`（HTTP 400） | 思考模式多轮对话要求回传思维链，Piebald 不回传（踩坑 #20） | 启动代理加 `--no-thinking`（确定性错误，重试无效） |
+| 代理启动报 `10013 以一种访问权限不允许的方式做了一个访问套接字的尝试` | 端口落入 Windows Hyper-V/WinNAT 动态保留段（踩坑 #21），不是被占用 | v1.2.0 自动回退候选端口并提示；或管理员 `net stop winnat && net start winnat` |
+| Piebald `tcp connect error ... os error 10061` | **目标端口上没有任何进程在监听**（代理没启动/已关闭/端口已回退），不是脚本 bug | 先启动代理，看横幅「本地监听」实际端口并确认 base_url 一致 |
 | `'gbk' codec can't encode character '\u2705'` | 中文 Windows 下 stdout 重定向到文件后用 GBK 编码日志 | 已修复（强制 UTF-8）；新脚本记得带同样的 reconfigure |
 
 ---
@@ -171,23 +199,24 @@ Codex / Piebald ──▶ 本地代理 127.0.0.1:<port> ──▶ 上游中转�
 4. **双斜杠修复是否生效**：不再出现 `//responses` 的 404。
 5. **截断流**：若出现 `stream closed before response.completed`，推荐 `--buffer-stream`。
 
-### Windows 上启动 OpenRouter 版（v1.1.1）
+### Windows 上启动 OpenRouter 版（v1.2.0）
 
 ```bat
 cd C:\路径\anyrouter-squeeze
-python openrouter_squeeze.py --mode proxy --log-file openrouter.log
+python openrouter_squeeze.py --mode proxy --no-thinking --log-file openrouter.log
 ```
 
 - 默认模式已是「先发响应头+静默重试」，Piebald/Codex 通吃，**不要加** `--buffer-stream`
   （缓冲模式下重试期间 Piebald 收不到任何字节，长时间排队仍可能超时）。
+- `--no-thinking`：关思考模式（推荐）。若走 DeepSeek 且 Piebald 不回传 reasoning_text，
+  不加必报确定性 400；代价是看不到思维链。
 - `--upstream-timeout 45`：挤进去阶段单次请求超时（防单请求霸占全局锁饿死其他对话）。
 
 **启动后必须确认两件事：**
 ```bat
-:: 1) 横幅显示 v1.1.1
-:: 2) 端口确实在监听
-netstat -ano | findstr :18181
-::   应看到 TCP 127.0.0.1:18181 ... LISTENING
+:: 1) 横幅显示 v1.2.0
+:: 2) 横幅「本地监听」的端口 —— 若 18181 被系统保留段吞掉会自动回退（如 18500），
+::    必须把 Piebald 里 provider 的 base_url 改成横幅提示的端口！
 ```
 
 **⚠️ 重启新版前必须确认旧进程已退出**（Windows 双开旧实例 = 间歇 10054 的来源之一）：
@@ -201,7 +230,9 @@ taskkill /F /PID <pid>
 ### 回归测试（改完代码必跑）
 
 ```bash
-python smoke_test.py    # 双场景（default + --buffer-stream），输出 OVERALL: PASS 才可交付
+python smoke_test.py    # 双场景（default + --buffer-stream）
+python test_v120.py     # v1.2.0 专项（400兜底 / --no-thinking / 端口回退）
+# 两个都输出 OVERALL: PASS 才可交付
 ```
 
 ### 语法检查

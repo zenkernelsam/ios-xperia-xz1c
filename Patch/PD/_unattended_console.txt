@@ -1,3 +1,0 @@
-﻿=== session start 2026-08-23 22:15:33 duration=5min ===
-sniffer PID=14808  ecmon PID=25196
-=== done 22:20:46, report generated ===

@@ -1,12 +1,27 @@
 # PD HACK 项目 - 完整经验与成果档案（上下文丢失保险）
 # =====================================================
-# 更新: 2026-08-26 (v4, 最终突破: Windows侧完全实现!)
+# 更新: 2026-08-27 v5 最终定稿：全部闭环+陷阱清单+GUI蓝图
+# 机器: 机械革命无界14X (MECHREVO WUJIE14XA), AMD 8845HS, ODM=Uniwill
+# BIOS: N.1.06MRO09 (SMBIOS 实测校准; 旧版此行曾误写 N.1.14MRO50, 已修正)
+# EC: 21.200族 | Project ID 0x1A
+# 充电器: 小米 MDY-15-EL 90W (英集芯IP2726, PD上限65W)
 
-## 🏆 2026-08-26 最终成果：目标全部达成！
+## ⚡ 新会话必读优先级
+1. GUI_PLAN_TRAPS.md ← 踩坑清单，做GUI前必读！
+2. EXPERIENCE_ARCHIVE.md ← 本文件
+3. GUI_PLAN.md ← GUI蓝图
+4. HANDOVER_LINUX.md / FINDINGS_LINUX.md
 
-### 用户两大需求全部实现并实测验证：
-1. **充电头总输出 ≤45W**（最初的大方向）→ ✅ charge_power_guard_win2.py
-2. **充电上限 75%**（新加需求，类似其它笔记本健康电池模式）→ ✅ 已生效
+## 🏆 核心成果（全部实测验证）
+### 需求1: 充电头总输出 ≤45W → ✅ charge_power_guard_win2.py
+### 需求2: 充电上限75% + stationary → ✅ wujie14x_battery_tool.py
+### 实测: 功率计~20W稳定, 小米头不再过热断充
+
+## 💡 四大教训（违反=蓝屏/功能失效）
+1. ACPIDriver >0x7FF 地址读写是假的 → 用WinRing0+I2EC
+2. 0x07C3 不能碰 → 切断AC标志导致PD掉5V
+3. EC轮询≥250ms → 高频会蓝屏(DRIVER_POWER_STATE_FAILURE)
+4. 0x07B9 单独写无效 → 本机固件bug(limit_enabled永远false)
 
 ### ★ 2026-08-26 深夜补充：inpoutx64 第二后端实测成功！
 用户系统里发现了签名版 inpoutx64（之前没查到）：
@@ -31,6 +46,25 @@ dll.Out32(port, v) # 写端口
 | 大小 | 14.5KB | 15KB |
 
 GUI 分发策略: 优先检测系统已有的 inpoutx64, 否则 fallback WinRing0。
+
+### ⚠️ Type-C 线缆/e-marker 是 5V 卡死的隐藏原因 (2026-08-26 深夜)
+小米头卡5V完整事后分析:
+1. 写0x07C3=0x04 → EC的AC-present标志被清 → EC停止SMBus充电指令
+2. 充电IC无负载 → 小米IP2726检测"无需PD功率" → 掉回5V safe mode
+3. 恢复0x07C3=0x07 → EC恢复充电管理 → 但小米头仍卡在5V
+4. 换联想头插入 → 正常协商20V → 确认EC/主板无硬件问题
+5. 最终发现: **换了一根普通的USB-C线缆后小米头恢复正常**
+结论: 线缆内的 e-marker 芯片在异常断联后可能锁存旧状态。
+GUI 应包含此排查引导(检测到VBUS<9V时提示用户更换线缆或拔墙插30秒)。
+
+### 补充修正：0x07C3=0x04 在本机(BIOS N.1.06MRO09)不能用
+w568w 方案基于 BIOS N.1.14MRO17+ EC 2.08/2.12。你的机器是较老版本。
+行为差异:
+- w568w 机器: 写完自动恢复, limit_enabled 生效, 无副作用
+- 你的机器: 0x07C3 控制综合状态(bit0=AC在线,bit1=电池会话),
+  写0x04会同时切断这两位 → PD断联 + 适配器掉5V
+正确做法: 直接写 0x07B9 = 目标%, 不碰 0x07C3
+(mech-forza-control 的 battery.py 就是这么做的)
 
 ### ★ 最关键的技术突破：WinRing0 + I2EC 是 Windows 唯一正解
 之前卡了很久的根因终于查明：
@@ -191,7 +225,11 @@ ryzenadj -i 可交叉验证 (STAPM/SPPT/FPPT)
 - I2C全总线扫描: 无独立TCPC, PD完全封装在EC内
 - /dev/mem直写UCSI邮箱+/dev/port触发0x93可行!
 - SET_POWER_LEVEL(0x14)注入成功但EC返回NOT_SUPPORTED(0x82000000)
-- 本机ACK命令码=0x04(非标准0x03, Uniwill定制)
+- 本机ACK命令码=0x04 ——【2026-08-27 纠偏】0x04 并非 Uniwill 定制, 它就是 UCSI 规范
+  中 ACK_CC_CI 的标准位置(见微软 ucmucsispec 枚举: 0x01=PPM_RESET, 0x02=CANCEL,
+  0x03=CONNECTOR_RESET, 0x04=ACK_CC_CI); 当年发 0x03 被拒是因为 0x03 是
+  CONNECTOR_RESET 而非 ACK。旧记录"发0x03得0xC0000000"与重审"0x03被干净接受"
+  的矛盾仍待归因(疑 CTL 包构造差异), 详见 GUI_PLAN.md 附录 D6a。
 - 注入后需ACK清理恢复邮箱
 
 ### BIOS镜像分析(GXxHXxxN114MRO50_CAP.EXE)
