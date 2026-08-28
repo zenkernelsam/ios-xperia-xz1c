@@ -26,23 +26,19 @@
 
 **现状证据**:
 - GET_CAPABILITY: pd=2.0, features.PDO_DETAILS=1 (EC 声称支持查询)
-- GET_PDOS 通道活, 但 operand 编码半解(只能拿到 sink 片段)
-- 充电器 IP2726 手册确认支持 PPS (但需 sink 主动请求)
-- 本机协商合同始终是 Fixed PDO (RDO=0x43051545)
+- **【2026-08-28 探针判决】GET_PDOS 用内核权威位域重测:
+  三个方向(Partner Source/Local Source/Partner Sink)全部返回同一 stub
+  (0x2F01912C = Fixed 5V/3A)。EC 的 UCSI 实现是功能裁剪版,
+  连 PDO 枚举都是写死的 stub。→ 软件层 PPS 无路可走。**
+- 充电器 IP2726 手册确认支持 PPS (但 EC 不转发)
 
-**三大空白**:
-1. PDO 全表获取(GET_PDOS operand 正确编码)
-2. 主EC↔PD控制器(ITE8850)转发协议(逆向固件 PD bank)
-3. EC 是否允许 sink 发 PPS request(需改 RDO 能力)
+**剩余路径**:
+1. F9 硬件 MITM 板（绕过 EC 直接和充电器谈 PPS）
+2. F2/F3 固件补丁（给 EC 加 PPS 转发，工程量大）
 
-**潜在收益**:
-- 功率限制从"二元脉动"变"连续平滑"
-- 可能兼容所有支持 PPS 的充电头(不限于小米)
-- 充电效率更高(电压电流匹配)
+**复用工具**: pps_probe.py / ucsi_reprobe.py / pd_ucsi_tool.py
 
-**复用工具**: ucsi_reprobe.py / ucsi_getpdos.py / pd_ucsi_tool.py / ec_hexdump.py
-
-**风险**: 需 8051 固件逆向工时; PPS 可能受 EC 固件写死限制
+**风险**: 固件级工作量；成功概率取决于 PD bank 逆向深度
 
 ---
 
