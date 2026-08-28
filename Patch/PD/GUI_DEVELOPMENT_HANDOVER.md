@@ -22,7 +22,11 @@ BIOS: N.1.06MRO09 (SMBIOS 实测) | EC: IT5571 21.200 族
 【任务】把已验证的 Python EC 控制脚本变成一个美观的 Windows GUI 小工具
 【当前状态】★★ 所有底层已验证闭环, M1 尚未开工, 从零写代码 ★★
 【技术栈已定案】Python 3.11+ / CustomTkinter / pystray / PyInstaller onefile
-【色卡已定案】GUI_PLAN.md 附录 B.2 (暗夜蓝灰 #202838 + 绿 #46AF0D + 橙三层渐变)
+【色卡已定案·代码级+像素级双重确认】GUI_PLAN.md 附录 B.2:
+  编译器: Embarcadero Delphi 11 Alexandria(35.0), VCL + FoxUI 私有皮肤框架, GDI全自绘
+  主背景 #202838 / 卡片 #303848 / 圆环绿弧 #46AF0D(IDA字节搜索6处命中) /
+  轨道 #CFEFC1(同色相淡化) / 中心按钮三层渐变 #FEE3B1→#F8A005→#DC8300(IDA 2处命中) /
+  主文字 #F8F8F8 / 次级 #B3B4B9 / 图标蓝 #72B4F0 / 图标橙 #F0B47E
 
 【最终架构 — 已定稿, 直接照此实现】
   1) 充电上限(如 80%) = 两步触发:

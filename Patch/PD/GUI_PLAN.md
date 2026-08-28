@@ -336,17 +336,40 @@ pyinstaller --onefile --windowed ^
   观测记录; v5/TRAPS 将其归因为 stationary+高电量的组合效应, 且现场审计
   (verify TEST2) 显示 0x07C3 已自行回到 0x07、gate 灯熄灭, 支持"状态位易失/非控制位"判断。
 
-**B.2 UI 组件路线 —— 【已鉴定完毕 2026-08-27, 判决: VCL 自绘; 设计语言按主界面截图 Menu.PNG 实测】**
+**B.2 UI 组件路线 —— 【已鉴定完毕 2026-08-27 像素级 + 2026-08-28 代码级双重确认】**
 
-IDA + 资源提取结论(证据见 wise_assets/):
-1. 主框架 = Delphi/C++Builder **VCL**(155 个 `Vcl.*` 运行时单元名 RTTI);
-   Imports 无任何 WebView2Loader, 此前 109 个 "WebView2" 字符串是 Delphi RTL
-   自带的 TCustomEdgeBrowser 单元静态链接进来的死代码(ActRec 零引用)——干扰项排除。
-2. 真正的 UI 渲染 = Wise 私有皮肤框架 **"FoxUI"**(78 处 Fox* 残留), 组件谱系:
-   TFoxDDForm(皮肤化主窗体) / TFoxProgressEx(圆环进度条) / TFoxButton / TFoxLabel /
-   TFoxPanel / TFoxScrollBar / TFoxMenu / TFoxGif·PNG·SVG / FoxColorManager /
-   FoxAnimate。→ 即: 圆环仪表是 **自绘控件**, 不是网页。
-3. 商业闭源 → "直接复用它的 UI 组件"不可行; 但设计语言/色卡可完整复刻。
+IDA 静态证据链:
+1. 主框架 = **Embarcadero Delphi 11 Alexandria (compiler 35.0, 28.0.44500.8973) Win64**
+   —— 编译器版本字符串直接在二进制中命中。
+2. UI 渲染 = Wise 私有皮肤框架 **"FoxUI"**(78 处 Fox* 字符串, TFoxDDForm/TFoxProgressEx
+   /TFoxButton/TFoxLabel/TFoxPanel/TFoxScrollBar/TFoxMenu/TFoxGif·PNG·SVG/FoxColorManager)。
+3. WebView2 排除: Imports 无 WebView2Loader; TCustomEdgeBrowser 是 RTL 死代码。
+
+**代码级色卡铁证 (2026-08-28, IDA py_eval 字节搜索):**
+
+| 颜色 | TColor 常量(小端) | 二进制命中 | 所在函数上下文 |
+|---|---|---|---|
+| 圆环绿 #46AF0D | `46 AF 0D 00` (mov edx, 0DAF46h) | **6 处** | sub_C7B600 绘制函数 → sub_607FA0 画刷 setter |
+| 按钮主体橙 #F8A005 | `F8 A0 05 00` | **2 处** | sub_C8CDB0 |
+| 按钮阴影橙 #DC8300 | `DC 83 00 00` | **2 处** | sub_708280 |
+
+→ 像素分析所得三色与代码常量**完全一致**, 设计语言确认闭环。
+背景色(#202838)与次级文字色(#B3B4B9)不在代码常量中 →
+来自运行时皮肤资源(压缩打包)或 FoxColorManager 动态生成;
+但圆环/按钮三个 UI 主题色已获代码级实锤。
+
+**FoxUI 技术栈最终确认(代码级)**
+
+| 技术项 | 结论 | 证据 |
+|---|---|---|
+| 编译器 | Embarcadero Delphi 11 Alexandria (35.0) | 编译器版本字符串命中 |
+| UI 框架 | VCL + FoxUI 私有皮肤 | RTTI 155 Vcl 单元 + 78 Fox 字符串 |
+| 渲染 | GDI+ / Direct2D 全自绘 | Imports + 无 DFM 资源 |
+| 皮肤资源 | 运行时解包(非静态嵌入) | 严格 PNG 扫描 0 命中 |
+| WebView2 | RTL 死代码 | 无 Imports 命中 |
+| **关键 UI 色常量** | **0x0DAF46(绿) / 0x0005A0F8(橙) / 0x000083DC(暗橙)** | **IDA 字节搜索直接命中 mov edx** |
+
+**本工具复刻方案: CustomTkinter + Canvas 自绘, 色卡照 B.2 值硬编码。**
 
 **设计语言色卡 v2 —— 基于 Menu.PNG 主界面截图逐区域实测**
 (menu_analysis2/3/4.py; 早前基于内嵌图标 PNG 的色卡作废, 那些是资源图非运行时UI)
