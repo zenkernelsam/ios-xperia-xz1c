@@ -1,6 +1,6 @@
 # 无界14X 电池助手 — GUI 开发交接文档
 # =============================================
-# 生成: 2026-08-27 深夜 | 最后更新: 2026-08-28 深夜(全部验证闭环)
+# 生成: 2026-08-27 深夜 | 最后更新: 2026-08-28 深夜(全部验证闭环+技术栈定稿)
 # 用途: 新对话 Agent 立即接手 GUI 开发
 # 前置: 先读完本文件, 再按需读 GUI_PLAN.md 和 GUI_PLAN_TRAPS.md
 # 状态: ★★★ 所有底层验证 100% 闭环, 无任何 ❓ 遗留, 可直接开工 M1 ★★★
@@ -16,18 +16,29 @@
 1. D:\Desktop\Patch\Patch\PD\GUI_DEVELOPMENT_HANDOVER.md  ← 本文件，恢复全部上下文
 2. D:\Desktop\Patch\Patch\PD\GUI_PLAN.md                  ← 蓝图(色卡在附录B.2, 判决D1-D13)
 3. D:\Desktop\Patch\Patch\PD\GUI_PLAN_TRAPS.md            ← 踩坑清单(含最终版方法论)
+4. D:\Desktop\Patch\Patch\PD\FUTURE_RESEARCH.md           ← 长线研究方向(F1-F10)
 
 【机器】机械革命无界14X (MECHREVO WUJIE14XA), AMD 8845HS, ODM=Uniwill
 BIOS: N.1.06MRO09 (SMBIOS 实测) | EC: IT5571 21.200 族
-【任务】把已验证的 Python EC 控制脚本变成一个美观的 Windows GUI 小工具
+【任务】用 C# WinForms (.NET 9 + NativeAOT) 构建美观轻量的 Windows 桌面小工具
 【当前状态】★★ 所有底层已验证闭环, M1 尚未开工, 从零写代码 ★★
-【技术栈已定案】Python 3.11+ / CustomTkinter / pystray / PyInstaller onefile
-【色卡已定案·代码级(7色29处命中)+像素级(Menu.PNG)双重确认】GUI_PLAN.md 附录 B.2:
-  编译器: Embarcadero Delphi 11 Alexandria(35.0), VCL + FoxUI 私有皮肤框架, GDI全自绘
-  主背景 #272C3C(10处代码命中!) / 圆环绿弧 #46AF0D(6处) /
-  轨道 #CFEFC1(同色相淡化) / 中心按钮三层渐变 #FEE3B1→#F8A005→#DC8300(2处命中) /
-  主文字 #F8F8F8(5处) / 次级 #B3B4B9 / 图标蓝 #72B4F0 / 图标橙 #F0B47E /
-  滑条蓝 #5F93FF(3处) / 金色 #F0D800(2处)
+
+【为什么是 C# WinForms 而非 Python(方法论核心)】
+用户要求: 小、快、稳定, 如 Wise Memory Optimizer 般轻巧。
+通过对 Wise 本尊的 IDA 逆向确认: 其使用 Delphi 11 Alexandria + VCL + FoxUI 私有皮肤框架,
+渲染引擎为 GDI+/Direct2D 全自绘。11.6MB 单体 EXE, 秒开, ~30MB 内存。
+→ C# WinForms 的 GDI+ 渲染层与 FoxUI 同源(同为 Windows 原生绘图 API)。
+→ NativeAOT 打包 ~12MB 单文件, 启动 <1s, 内存 30-50MB。
+→ EC 交互用 P/Invoke 直接调 WinRing0 驱动, 无需中间层。
+→ 所有 Python 已验证的 EC 逻辑直接翻译为 C#, 知识零丢失。
+
+【色卡已定案·代码级(16色57处命中)+像素级(Menu.PNG)双重确认】
+见 GUI_PLAN.md 附录 B.2, 核心色:
+  主背景 #272C3C(10处代码命中) / 卡片边框 #303C4F(12处) /
+  圆环绿弧 #46AF0D(6处) / 圆环轨道 #CFEFC1(同色相淡化) /
+  中心按钮 #F8A005(2处) + 阴影 #E69704/#DC8300 / 悬停 #E6F0FD(6处) /
+  主文字 #F8F8F8(5处) / 次级 #B3B4B9 / 滑条蓝 #5F93FF(3处) /
+  警告红 #DF3A3A(1处) / 金色 #F0D800(2处) / 图标蓝 #72B4F0
 
 【最终架构 — 已定稿, 直接照此实现】
   1) 充电上限(如 80%) = 两步触发:
@@ -35,8 +46,9 @@ BIOS: N.1.06MRO09 (SMBIOS 实测) | EC: IT5571 21.200 族
      → EC 自主停充, Windows 显示"已接通电源", 无需进程
      → 重启后 0x07C3 丢失: GUI 启动时检查 gate(0x0742.bit2), 若 False 自动重新触发
   2) 功率限制(45W) = 守护电压杠杆(需常驻线程):
-     参数最终版: --limit-watts 45 --hysteresis 2 --interval 0.25
+     参数最终版: 45W 上限, 滞回 2W, 采样间隔 250ms
      超45W压电压停充, 低于43W恢复, 形成窄带脉动
+     实测: 功率计 43-55W 波动, 峰值被压在 45-50W 窄带
   3) 辅助 = stationary 策略(0x07A6=0x28 已设) + 监控(RSOC/电流/电压/温度)
 
 【绝对红线】
@@ -49,11 +61,18 @@ BIOS: N.1.06MRO09 (SMBIOS 实测) | EC: IT5571 21.200 族
 【已排除方案(不要再尝试)】
 - 0x087F 直写(固件不消费) / 0x0802 触发(固件计数器) / ADPT 改低(电流零变化)
 - 电流直写 0x0834(振荡) / UCSI SET_POWER_LEVEL(NOT_SUPPORTED) / Windows 原生 API(不存在)
+- PPS 协议层(EC UCSI 是裁剪版, GET_PDOS 返回 stub)
 
-【工作方式】中文交流; 用 git_commit.py 提交(避免乱码); 每一步写文档。
-【M1 第一件事】写 src/ec_backend.py 双通道抽象层(ACPIDriver ≤0x7FF + I2EC 全域)
+【守护 bug 修复链(改守护代码必须知道)】
+1. v3.1: STOPPED 态不维持电压 → 振荡 → 修复: 无条件维持
+2. v3.2: normal_mv 读残留停充值(<16000) → 永远卡死 → 修复: <16000 用常量16600
+3. v3.3: 恢复条件用触发时峰值(last_charge_w) → 永远不RESUME → 修复: 只用当前系统功耗
+最终参数: 45W 上限, 滞回 2W, 间隔 250ms
+
+【工作方式】中文交流; 每一步写文档。
+【M1 第一件事】写 EcBackend.cs 双通道抽象层(P/Invoke WinRing0 + ACPIDriver ≤0x7FF)
               + 250ms 节流器 + I2EC 自校验 + 五步闭环写协议
-              → 通过 verify 后再搭 CustomTkinter 窗口骨架
+              → 通过 verify 后再搭 WinForms 窗口骨架(圆环仪表 + 渐变按钮)
 ```
 
 ---
@@ -146,25 +165,26 @@ BIOS: N.1.06MRO09 (SMBIOS 实测) | EC: IT5571 21.200 族
 | 0x200D | SPCTRL1 (I2EC) | 健康态=0xCB |
 
 ### 写类（控制, 需前置条件）
-| 功能 | 地址 | 前置/写法 |
-|---|---|---|
-| 充电策略 | 0x07A6 bits5:4 | RMW保bit3, 前置 ApExist=1 |
-| 性能模式 | 0x0751 | 写 0xA0/00/10 |
-| PL override | 0x0783-85 | ApExist+0x0727.bit6+非零 |
-| TCC | 0x0786 | N\|0x80 启用, 0x00 禁用 |
-| Native 上限 | 0x087F (I2EC) | EXP 实测可写可保持 |
-| 电压杠杆 | 0x0522+0x0836+0x0832\|=2 | 持续 hold 200-500ms 循环 |
+| 功能 | 地址 | 前置/写法 | 验证状态 |
+|---|---|---|---|
+| **充电上限(两步触发)** | **0x07B9 + 0x07C3=0x04保持** | **Step1→Step2→等1周期→回读gate** | **✅ E2 实测成功(75%/82%双验证)** |
+| 充电策略 | 0x07A6 bits5:4 | RMW保bit3, 前置 ApExist=1 | ✅ |
+| 性能模式 | 0x0751 | 写 0xA0/00/10 | ✅ |
+| PL override | 0x0783-85 | ApExist+0x0727.bit6+非零 | 🟡 需Custom门控 |
+| TCC | 0x0786 | N\|0x80 启用, 0x00 禁用 | ✅ |
+| 电压杠杆 | 0x0522+0x0836+0x0832\|=2 | 持续 hold 250ms 循环 | ✅ 45W 守护 |
 
 ### 禁区（绝对不写）
 - 0x0742 / 0x0768: 状态字节当控制位写
 - 0x0786 裸 0x80
-- 0x07B9 作为"唯一控制手段"（Native 路线未闭环前不放独立滑条）
+- 0x07B9 单独写(需配合 0x07C3 触发才生效)
+- 0x087F 单独写(固件不消费, D11 已证伪)
 
-### 特殊/实验项（允许但需前置+观察）
+### 已验证安全的实验项
 | 地址 | 用途 | 状态 |
 |---|---|---|
-| 0x07C3=0x04 | 两步触发的 Step2 (激活 limit_enabled) | 🟡 "切PD掉5V"已重新归因为线缆问题; bit0/bit1 清除的副作用待窗口期实验定性 |
-| 0x087F | Native StoredLimit 直写 | 🟡 EXP 实测可写可保持; 是否真正门控停充待窗口期实验 |
+| 0x07C3=0x04 保持 | 两步触发 Step2 | ✅ **E2 实测成功**(75%/82% 双验证, "掉5V"已归因线缆) |
+| 0x087F 直写 | 可写入可保持 | ❌ 固件不消费(D11 证伪), 无使用价值 |
 
 ---
 
@@ -275,24 +295,31 @@ python test_0802_trigger.py   # 修改脚本让 target=75 不还原, 或手动
 
 ---
 
-## 六、M1 开工清单（按顺序做）
+## 六、M1 开工清单（C# WinForms, 按顺序做）
 
-### M1.1 双通道 EC 后端抽象层 `src/ec_backend.py`
-- [ ] `AcpidriverEC` 类 (≤0x7FF 读优先通道)
-- [ ] `I2ecWinRing0` 类 (全16位, 含自校验)
-- [ ] `RouterEC` 路由器 (≤0x7FF 用 ACPIDriver, >0x7FF 强制 I2EC)
-- [ ] `throttle()` 全局 250ms 节流器
-- [ ] `self_validate()` I2EC 数据对拍自校验 (RSOC+0x07B9 两点)
-- [ ] 单元测试(不依赖硬件): 用 mock 替代 DeviceIoControl
+### M1.1 EC 后端抽象层 `EcBackend.cs`
+- [ ] `WinRing0I2EC` 类 (P/Invoke CreateFileW + DeviceIoControl, 全16位)
+- [ ] `AcpidriverChannel` 类 (≤0x7FF 读, P/Invoke DeviceIoControl IOCTL 2621482120/24)
+- [ ] `RouterEC` 路由器 (≤0x7FF 用 ACPI, >0x7FF 强制 I2EC)
+- [ ] `Throttle()` 全局 250ms 节流器
+- [ ] `SelfValidate()` I2EC 数据对拍自校验 (RSOC+0x07B9 两点 vs ACPI)
+- [ ] `SafeWrite()` 五步闭环: Read → Judge → Write → Wait(1s) → Verify
 
-### M1.2 GUI 骨架 `main.py`
-- [ ] CustomTkinter 主窗口 800x600, 暗夜蓝灰主题
-- [ ] 圆环仪表 Canvas 组件 (分段 arc + 大号文字)
-- [ ] 顶部标题栏 + 底部状态栏
-- [ ] 后台监控线程 (500ms 周期读 EC)
+### M1.2 GUI 骨架 `MainForm.cs`
+- [ ] WinForms 主窗口 800x600, 背景色 `#202838`
+- [ ] `RingGauge` 自定义控件: GDI+ DrawArc 圆环仪表(外径230px, 环带25px, 色值照 B.2)
+- [ ] `GradientButton` 自定义控件: 三层渐变 `#FEE3B1→#F8A005→#DC8300` + 白字
+- [ ] 顶部标题栏 `#303848` + 底部状态栏
+- [ ] 后台监控线程 (500ms 周期读 EC, 用 ACPI 通道)
 - [ ] I2EC 自校验启动流程 (失败→警告条+锁定高地址按钮)
 
-### M1.3 验证点
+### M1.3 功能接线
+- [ ] 充电上限滑条: 松手触发 → 两步触发(0x07B9 + 0x07C3=0x04保持) → 回读gate确认
+- [ ] 启动时 gate 检查: 0x0742.bit2=False → 自动重新触发 → gate=True 才算就绪
+- [ ] 45W 守护线程: 超限压电压/恢复, 滞回 2W, 间隔 250ms
+- [ ] 状态栏: 守护运行状态 + EC 通道健康 + GCUService 共存警告
+
+### M1.4 验证点
 - [ ] 窗口能打开并显示实时 RSOC/电压/电流
 - [ ] EC 访问频率实测 ≤250ms (用日志确认)
 - [ ] I2EC 自校验失败时按钮正确禁用
@@ -300,14 +327,17 @@ python test_0802_trigger.py   # 修改脚本让 target=75 不还原, 或手动
 
 ---
 
-## 七、剩余待办 (不阻塞 M1, 但 M5 前要闭环)
+## 七、剩余待办 (不阻塞 M1)
 
-| 编号 | 内容 | 阻塞条件 |
-|---|---|---|
-| 待办1 | SOC 窗口期实验: 电量<70% 时插电, 设目标75%, 观察是否真停在75% | 需电量条件 |
-| 待办2 | 验证 0x087F 是否经 0x0802 倒计时链持久化到 NVM (跨重启) | 需重启条件 |
-| 待办3 | GET_PDOS operand 位域精确化 (当前两个方向只有 sink 方向能拿到) | 需更多逆向 |
-| 待办4 | FoxUI 皮肤资源解包 (找运行时解密点) | 可选, 色卡已有 |
+| 编号 | 内容 | 阻塞条件 | 详见 |
+|---|---|---|---|
+| ~~待办1~~ | ~~SOC 窗口期实验~~ | **✅ 已完成**(E2 成功) | |
+| ~~待办2~~ | ~~0x087F 持久化验证~~ | **✅ 已证伪**(D11) | |
+| 待办3 | GET_PDOS operand 位域精确化 | 需更多逆向 | FUTURE_RESEARCH F7 |
+| 待办4 | FoxUI 皮肤资源解包 | 可选 | FUTURE_RESEARCH F10 |
+| 待办5 | 方案2 固件补丁(charging_judge 逆向) | 长线 | FUTURE_RESEARCH F2 |
+| 待办6 | PPS 协议层(需 MITM 板或固件补丁) | 长线 | FUTURE_RESEARCH F1 |
+| 待办7 | FlexiCharge v2.2 部署(充电下限) | 需刷机 | FUTURE_RESEARCH F5 |
 | 待办5 | 方案2 固件补丁预研 (charging_judge 完整逆向) | 长线 |
 
 ---
@@ -320,7 +350,7 @@ python test_0802_trigger.py   # 修改脚本让 target=75 不还原, 或手动
 | SPCTRL1 ≠ 0xCB | I2EC 半加载态/并发 | 重跑 install_winring0.ps1 + 管理员 |
 | 写 0x0522 后几秒又变回去 | 固件 ~1s 周期覆盖 | 正常, 守护必须持续 hold |
 | SetColor 闪退 | 触控板LED bit3 被覆盖 | 用 RMW 不用整字节写 |
-| CustomTkinter 打不开 | Python 版本<3.8 或缺 VC++ 运行时 | 升级/安装依赖 |
+| CustomTkinter 打不开 | 已切换到 C# WinForms, 此条保留供参考 | — |
 | UAC 弹了但窗口闪退 | 内联 -Command 嵌套引号问题 | 改用 -File 指向独立 .ps1 |
 | 蓝屏 DRIVER_POWER_STATE_FAILURE | <100ms 轮询 EC 或电源事件时访问 | 遵守 §五 铁律 |
 
@@ -337,36 +367,46 @@ python test_0802_trigger.py   # 修改脚本让 target=75 不还原, 或手动
 | apply_charge_targets.py | 应用充电目标(Native+发布层) |
 | charge_power_guard_win2.py | 45W 功率守护(现役) |
 | ucsi_reprobe.py / ucsi_getpdos.py | UCSI 重审补测工具 |
-| force_charge_stop.py | 🟡 两步触发的 Step2 (写 0x07C3=0x04 保持)——"掉5V"已重归因线缆, 待窗口期实验定夺 |
-| wise_assets/ | Wise UI 分析: Menu.PNG + 色卡脚本 + 解码器测试 |
-| verify_result.txt | 最近一次审计结果快照 |
-| run_verify_now.ps1 / verify_elevated.ps1 | 审计启动器(自提权) |
+| force_charge_stop.py | ✅ 两步触发的 Step2 (写 0x07C3=0x04 保持)——**E2 实测成功** |
+| wise_assets/ | Wise UI 分析: Menu.PNG + 色卡脚本 + 代码级色卡验证 |
 
 ---
 
-## 十、启动 Prompt (给新对话 AI)
+## 十、启动 Prompt (最终版 · C# WinForms)
 
 ```text
 你是"无界14X 电池助手"GUI 开发的接手 agent。
 
 请立刻按序读取以下文件恢复上下文:
 1. D:\Desktop\Patch\Patch\PD\GUI_DEVELOPMENT_HANDOVER.md
-2. D:\Desktop\Patch\Patch\PD\GUI_PLAN.md (v1.3)
+2. D:\Desktop\Patch\Patch\PD\GUI_PLAN.md
 3. D:\Desktop\Patch\Patch\PD\GUI_PLAN_TRAPS.md
 
 背景: 机械革命无界14X 笔记本, EC 寄存器级别的充电/功率控制已经全部验证完毕,
-现在要做 Windows GUI 小工具把命令行脚本变成美观的应用。
+现在要用 C# WinForms (.NET 9 + NativeAOT) 做一个轻量美观的 Windows 桌面应用。
 
-技术栈已定: Python 3.11+ / CustomTkinter / pystray / PyInstaller onefile
-色卡已定: Wise 风格暗夜蓝灰底 #202838 + 主题绿 #46AF0D (完整表见 GUI_PLAN B.2)
-架构已定: 双通道 EC 后端(ACPIDriver ≤0x7FF + I2EC >0x7FF) + 250ms 节流 + I2EC 自校验
+技术栈: C# WinForms (.NET 9 + NativeAOT) + GDI+ 自绘 + P/Invoke WinRing0
+色卡: Wise 风格, 16色57处代码级确认 (完整表见 GUI_PLAN B.2):
+  背景 #272C3C / 面板 #303C4F / 绿弧 #46AF0D / 轨道 #CFEFC1 /
+  按钮三层渐变 #FEE3B1→#F8A005→#DC8300 / 文字 #F8F8F8 / 次级 #B3B4B9 /
+  滑条蓝 #5F93FF / 警告红 #DF3A3A / 金色 #F0D800 / 图标蓝 #72B4F0
+
+架构(已定稿):
+  1) 充电上限 = 两步触发(0x07B9=目标% + 0x07C3=0x04保持) → EC 自主停充
+     重启后 0x07C3 丢失 → GUI 启动时检查 gate(0x0742.bit2), False 则自动重触发
+  2) 功率限制(45W) = 守护电压杠杆(常驻线程, 滞回2W, 间隔250ms)
+  3) 辅助 = stationary 策略(0x07A6=0x28) + 监控(RSOC/电流/电压/温度/健康度/循环)
 
 红线(违反=蓝屏/功能失效):
-- 绝不写 0x07C3 和 0x07B9
-- >0x7FF 只走 I2EC
-- 全局节流 ≥250ms
-- 写前读原值, 可回滚
+- >0x7FF 只走 I2EC (ACPIDriver 返回假值)
+- 全局节流 ≥250ms, 单一写队列
+- 启动时 I2EC 自校验(对拍 RSOC+0x07B9), 失败则锁定高地址功能
+- 写前读值 + 写后回读验证(五步闭环)
 
-M1 第一件事: 写 src/ec_backend.py 双通道抽象层, 然后搭 CustomTkinter 骨架。
-请确认理解后立即开始 M1.1 (ec_backend.py)。
+已排除(不要再尝试):
+- 0x087F 直写 / 0x0802 触发 / ADPT 改低 / 电流直写 0x0834
+- UCSI SET_POWER_LEVEL / Windows 原生 API / PPS(EC 裁剪版)
+
+M1 第一件事: 写 EcBackend.cs 双通道抽象层, 然后搭 WinForms 骨架。
 ```
+
