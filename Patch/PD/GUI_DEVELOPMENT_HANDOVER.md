@@ -197,6 +197,59 @@ apply_charge_targets 的逻辑, 然后把守护作为后台线程跑。手动命
 
 ---
 
+## 五B、用户回来后必须完成的实验（按序执行, 不做完不开工 M1）
+
+> 这些实验依赖物理操作(插拔充电器/电量条件), 远程无法完成。
+> 全部做完后, 充电上限+功率限制的方案矩阵里不再有 ❓。
+
+### 前置条件
+- 拔掉充电器, 正常使用放电到 **70% 以下**
+- 关闭所有守护进程(消除变量)
+- 管理员 PowerShell
+
+### E1 · ADPT 矛盾消解（5分钟）
+```powershell
+# 插回充电器, 确认在充电中(RSOC<100%, I>0), 然后跑:
+python test_adpt_isolation.py
+```
+判定: 充电电流变化 → B5 可用 / 不变 → B5 不可用
+
+### E2 · 两步触发(最优先, 因为上次"成功"就是这个方案)
+```powershell
+# 电量 <75% 且插电时:
+python wujie14x_battery_tool.py charge --up 75
+python force_charge_stop.py
+# 观察: 充到 75% 时是否停? Windows 是否变"已接通电源"?
+```
+判定: 停了 → 两步触发是主方案 / 没停 → 跑 E3
+
+### E3 · 0x087F 直写（如果 E2 没停才做）
+```powershell
+# 先取消 E2 的 0x07C3 (写回 0x07)
+python -c "from uniwill_ec import EcChannel; c=EcChannel(); c.write_reg(0x07C3, 0x07)"
+# 然后写 0x087F:
+python test_0802_trigger.py   # 修改脚本让 target=75 不还原, 或手动
+```
+判定: 停了 → Native 直写可行 / 没停 → 跑 E4
+
+### E4 · A2+A3 联合（最后的希望）
+```powershell
+# 同时设 0x07B9=75, 0x07C3=0x04, 0x087F=75
+# 如果还不停 → 路线A正式死刑, 守护方案是唯一选择
+```
+
+### 实验结果记录
+```
+| 实验 | 执行了? | 停充了? | Windows 显示? | 结论 |
+|---|---|---|---|---|
+| E1(ADPT) | | | | |
+| E2(两步触发) | | | | |
+| E3(0x087F) | | | | |
+| E4(联合) | | | | |
+```
+
+---
+
 ## 六、M1 开工清单（按顺序做）
 
 ### M1.1 双通道 EC 后端抽象层 `src/ec_backend.py`
