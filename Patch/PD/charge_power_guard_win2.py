@@ -139,7 +139,13 @@ def main():
     args = ap.parse_args()
 
     i2ec = I2EC()
+    # v3.2 FIX: 启动时读到的 desired 可能是上次守护残留的停充电压(<16000)。
+    # 若读到压停值, 一律用已知正常值 16600 (NORMAL_VOLTAGE 常量)。
+    # 不能用运行时读数当"正常值"——否则会把停充电压当正常电压写回去, 永远充不进。
     normal_mv = i2ec.read_word(R_DESIRED_LO)
+    if normal_mv is None or normal_mv < 16000:
+        print(f"[guard] desired={normal_mv} 是停充残留值, 采用 NORMAL_VOLTAGE={NORMAL_VOLTAGE}")
+        normal_mv = NORMAL_VOLTAGE
     print(f"[guard] 正常充电电压: {normal_mv} mV")
 
     state = "CHARGING"
@@ -206,12 +212,15 @@ def main():
                 soc_resume = False
                 if args.soc_limit and rsoc is not None:
                     soc_resume = rsoc < (args.soc_limit - 5)   # 回滞5%
-                power_ok = system_w + last_charge_w < args.limit_watts - args.hysteresis
+                # v3.3 FIX: 恢复条件只用当前系统功耗(充电已停=0W)。
+                # 之前用 last_charge_w(触发时峰值)导致 系统W+峰值W 永远 > 阈值-滞回,
+                # 守护永远卡在 STOP 不恢复。
+                power_ok = system_w < args.limit_watts - args.hysteresis
                 if power_ok and (soc_resume or not args.soc_limit):
                     state = "CHARGING"
                     if not args.dry_run:
                         force_voltage(i2ec, R_DESIRED_LO, R_QUEUED_LO, normal_mv)
-                    msg = f"{ts} RESUME sys={system_w:.1f}W + last={last_charge_w:.1f}W"
+                    msg = f"{ts} RESUME sys={system_w:.1f}W"
                     if args.soc_limit and rsoc is not None:
                         msg += f" (SOC={rsoc}%<{args.soc_limit}%)"
                     print(msg)
