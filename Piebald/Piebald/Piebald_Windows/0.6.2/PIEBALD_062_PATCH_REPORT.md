@@ -71,6 +71,43 @@ sub_143227F70 (0xE6D)：disc `0x1432284B7`/`0x1432285D5` + jz `0x143228A35`。
    全库扫描确认，无遗漏（错误串副本数同步降为 8→6 簇）；
 4. hybrid 用"DISC×2 + PLAN + NONE32"组合特征全库扫描定位。
 
+## 排查记录：Send now 失败（实机复现 + 完整根因）
+
+**症状**：排队消息入队正常（工具调用期间发送可正常排队、正常送达），
+但点击 "Send this queued message now" 弹出错误：
+`Failed to resolve parent: [bug] cannot walk forward from stale hint 25 245 2 156`
+
+**两次复现，错误参数完全相同** → hint 持久化在排队消息的数据库记录中，
+失败后不会刷新，该消息永久卡死（只能删除重排）。
+
+**执行链（静态分析 + 日志双重验证）**：
+```
+Send now 点击
+→ send_queued_message_now handler (sub_14139F0A0, 0x2A1A)
+→ validate_pro_plan_inst1 (0x1411E58E0) ✅ 已补、通过
+→ parent 解析 (sub_14130D040, 0x11CA)
+→ 消息树遍历器 (sub_141307FD0, 0x923)
+→ 💥 "[bug] cannot walk forward from stale hint"
+```
+
+**根因**：入队时将当时的 leaf message_id 记录为 parent hint 并持久化；
+生成期间（尤其工具调用链）leaf 持续前进（日志实测 477→480→492→496），
+点击 Send now 时 hint 已 stale；walk forward 恢复机制在长会话（350+ 消息）
++ 工具调用产生的复杂树结构上失效，触发官方自己的 `[bug]` 断言。
+
+**与 patch 无关的证据**：
+1. 树遍历器到全部 18 个补丁函数的可达性 = NONE（BFS depth 6）；
+2. 验证门在失败点之前且已通过（否则报 "Only available on the Pro plan"）；
+3. 后端日志零 queue 相关记录——失败路径无 tracing 埋点（官方未测此场景）；
+4. 0.5.2 原版（未 patch）即有同症状（"有时候发不出去"的随机性 =
+   hint 失效窗口大小的随机性）。
+
+**Workaround**：生成完全结束后再排队 + Send now（hint 新鲜、树稳定）；
+已卡死的排队消息只能删除。
+
+**给官方**：可复现、有错误链、有根因——建议入队时存储树坐标而非单点 hint，
+或 Send now 时以当前 leaf 重建挂载点。
+
 ## 产物
 
 - `piebald_patched_0.6.2.exe` — SHA256 `14e4d4c999dbf68c031a7058231fc68bc125df39e40c31402dd5116388e3baf0`
