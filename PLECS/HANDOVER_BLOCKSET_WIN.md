@@ -190,13 +190,13 @@ v4 mex sha256 `a689a5f7…`；v5 exe（vista UI）sha256 `704cd1d6…`。
 
 ---
 
-## 8. 待执行删除批示（2026-08-29 LO 批示，下会话执行）
+## 8. 删除批示执行记录（2026-08-29 LO 批示，同日执行完毕）
 
-| 批次 | 内容 | 批示 |
-|---|---|---|
-| E | `archive\linux_patched_v2\`（2×tar.gz，653.5 MB） | ✅ **可删**——已 MD5 核对与 Nextcloud `PLECS_Patched\v2\` 完全一致（`4b8544f7…` / `8966acbe…`），Nextcloud 为准 |
-| F | `work_blockset_win\` IDA 松散工作文件 + IDB | ❌ **保留**——Blockset 可能遇新问题需再分析/向官方反馈 |
-| G | archive 历史小文件（git_*.ps1、检查输出等） | ❌ 保留（不占空间） |
-| H | scripts 一次性调试脚本（hexdump_ui_sites/dump_sections/diag_mcp/smoke_test/verify_v2） | ❌ 保留 |
+| 批次 | 内容 | 批示 | 状态 |
+|---|---|---|---|
+| E | `archive\linux_patched_v2\`（2×tar.gz，653.5 MB） | ✅ 可删（MD5 已核对与 Nextcloud `PLECS_Patched\v2\` 一致：`4b8544f7…` / `8966acbe…`） | ✅ **已删除** |
+| F | `work_blockset_win\` IDA 松散工作文件 + IDB | ❌ 保留——Blockset 可能遇新问题需再分析/向官方反馈 | 保留 |
+| G | archive 历史小文件（git_*.ps1、检查输出等） | ❌ 保留（不占空间） | 保留 |
+| H | scripts 一次性调试脚本 | ❌ 保留 | 保留 |
 
-**执行清单（下会话）**：仅删批次 E；删除后把本表状态改为"已执行"。
+执行工具留档：`scripts/hash_linux_v2_compare.py`（MD5 对比脚本，可复用）。
