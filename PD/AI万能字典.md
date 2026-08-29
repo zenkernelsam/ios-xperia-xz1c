@@ -34,7 +34,8 @@
 ## ④ 45W 守护逻辑/参数混乱时
 | 资源 | 用途 |
 |---|---|
-| `charge_power_guard_win2.py` | **守护 v3.3 终版**, C# 守护线程就是翻译它 |
+| `charge_power_guard_win2.py` | **守护 v3.3 终版(45W)**, C# 守护线程就是翻译它 |
+| **`charge_power_guard_40w.py`** | **⭐ 守护成熟范例(40W)**——最干净的单文件实现, 包含: 保守恢复线(避免STOP/RESUME高频振荡)、STOPPED态无条件维持电压(v3.1教训)、normal_mv残留检测(v3.2教训)、恢复条件只看当前系统功耗(v3.3教训)。新守护照这个改参数即可 |
 | `GUI_PLAN_TRAPS.md` §守护 bug 修复链 | 三个历史 bug(v3.1振荡/v3.2卡死/v3.3不恢复), 改守护前必读 |
 | `GUI_DEVELOPMENT_HANDOVER.md` §六 M1.3 | 守护功能接线的验收标准 |
 
