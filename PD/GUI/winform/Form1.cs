@@ -25,6 +25,8 @@ internal sealed partial class Form1 : Form
     private readonly CardPanel statusCard = new();
     private readonly Label chargeLimitLabel = new();
     private readonly SlimSlider chargeLimitSlider = new();
+    private readonly Label powerLimitLabel = new();
+    private readonly SlimSlider powerLimitSlider = new();
     private readonly PillButton actionButton = new();
     private readonly PillButton advancedButton = new();
     private readonly PillButton strategyStandard = new();
@@ -46,6 +48,7 @@ internal sealed partial class Form1 : Form
     private bool operationBusy;
     private bool refreshing;
     private bool choicesLoaded;
+    private int consecutiveAlerts;
     private bool allowClose;
     private byte? currentStrategy;
     private byte? currentMode;
@@ -125,17 +128,33 @@ internal sealed partial class Form1 : Form
         modeGaming.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Gaming);
         modeTurbo.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Turbo);
 
-        chargeLimitLabel.SetBounds(52, 660, 300, 28);
+        chargeLimitLabel.SetBounds(48, 660, 245, 28);
         chargeLimitLabel.ForeColor = AppTheme.Text;
         chargeLimitLabel.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         chargeLimitLabel.Text = "充电上限";
 
-        chargeLimitSlider.SetBounds(48, 688, 530, 42);
+        chargeLimitSlider.SetBounds(48, 688, 245, 42);
         chargeLimitSlider.Minimum = 20;
         chargeLimitSlider.Maximum = 100;
         chargeLimitSlider.ValueChanged += (_, _) => chargeLimitLabel.Text = $"充电上限 {chargeLimitSlider.Value}%";
         chargeLimitSlider.MouseUp += async (_, _) => await ApplyChargeLimitAsync();
         chargeLimitSlider.KeyUp += async (_, _) => await ApplyChargeLimitAsync();
+
+        powerLimitLabel.SetBounds(330, 660, 245, 28);
+        powerLimitLabel.ForeColor = AppTheme.Text;
+        powerLimitLabel.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
+        powerLimitLabel.Text = "功率上限";
+
+        powerLimitSlider.SetBounds(330, 688, 245, 42);
+        powerLimitSlider.Minimum = 15;
+        powerLimitSlider.Maximum = 65;
+        powerLimitSlider.ValueChanged += (_, _) =>
+        {
+            powerLimitLabel.Text = $"功率上限 {powerLimitSlider.Value}W";
+            UpdateActionButtonText();
+        };
+        powerLimitSlider.MouseUp += async (_, _) => await ApplyPowerLimitAsync();
+        powerLimitSlider.KeyUp += async (_, _) => await ApplyPowerLimitAsync();
 
         actionButton.SetBounds(48, 740, 604, 48);
         actionButton.BackColor = AppTheme.AccentButton;
@@ -167,6 +186,8 @@ internal sealed partial class Form1 : Form
             modeTurbo,
             chargeLimitLabel,
             chargeLimitSlider,
+            powerLimitLabel,
+            powerLimitSlider,
             actionButton,
             statusLine,
         });
@@ -174,6 +195,9 @@ internal sealed partial class Form1 : Form
         settingsCache = LoadSettings();
         chargeLimitSlider.Value = Math.Clamp(settingsCache.ChargeLimitPercent, 20, 100);
         chargeLimitLabel.Text = $"充电上限 {chargeLimitSlider.Value}%";
+        powerLimitSlider.Value = Math.Clamp(settingsCache.PowerGuardLimit, 15, 65);
+        powerLimitLabel.Text = $"功率上限 {powerLimitSlider.Value}W";
+        UpdateActionButtonText();
         guardRequested = settingsCache.PowerGuardEnabled;
     }
 
@@ -438,18 +462,24 @@ internal sealed partial class Form1 : Form
                 powerGuard.Dispose();
                 powerGuard = null;
                 guardRequested = false;
-                actionButton.Text = "启用 45W 输入守护";
+                UpdateActionButtonText();
                 statusLine.ForeColor = AppTheme.SecondaryText;
-                statusLine.Text = "45W 输入守护已关闭";
+                statusLine.Text = $"{powerLimitSlider.Value}W 输入守护已关闭（电压已恢复）";
             }
             else
             {
-                powerGuard = new PowerGuard(backend);
+                powerGuard = new PowerGuard(backend, CreateGuardOptions());
                 bool started = await powerGuard.StartAsync();
                 guardRequested = started;
-                actionButton.Text = started ? "关闭 45W 输入守护" : "45W 守护启动失败";
+                if (!started)
+                {
+                    powerGuard.Dispose();
+                    powerGuard = null;
+                }
+
+                UpdateActionButtonText();
                 statusLine.ForeColor = started ? AppTheme.OkGreen : AppTheme.BadRed;
-                statusLine.Text = powerGuard.Report.Message;
+                statusLine.Text = powerGuard is null ? "45W 守护启动失败" : powerGuard.Report.Message;
             }
 
             SaveSettings();
@@ -460,6 +490,58 @@ internal sealed partial class Form1 : Form
         }
     }
 
+    private PowerGuardOptions CreateGuardOptions()
+    {
+        // 充电上限滑条（两步触发）为 EC 主方案；同时把同一 SOC 作为守护兜底（双保险）。
+        byte? socLimit = settingsCache.ChargeLimitEnabled && chargeLimitSlider.Value < 100
+            ? (byte)chargeLimitSlider.Value
+            : null;
+        return new PowerGuardOptions
+        {
+            LimitWatts = powerLimitSlider.Value,
+            SocLimitPercent = socLimit,
+        };
+    }
+
+    private async Task ApplyPowerLimitAsync()
+    {
+        if (operationBusy)
+        {
+            return;
+        }
+
+        operationBusy = true;
+        try
+        {
+            int target = powerLimitSlider.Value;
+            if (powerGuard is { IsRunning: true })
+            {
+                powerGuard.SetLimitWatts(target);
+                statusLine.ForeColor = AppTheme.OkGreen;
+                statusLine.Text = $"守护功率上限已动态调整为 {target}W";
+            }
+            else
+            {
+                statusLine.ForeColor = AppTheme.SecondaryText;
+                statusLine.Text = $"功率上限已设为 {target}W（点击下方按钮启动守护）";
+            }
+
+            UpdateActionButtonText();
+            SaveSettings();
+        }
+        finally
+        {
+            operationBusy = false;
+        }
+    }
+
+    private void UpdateActionButtonText()
+    {
+        actionButton.Text = powerGuard is { IsRunning: true }
+            ? $"关闭 {powerGuard.LimitWatts:F0}W 输入守护"
+            : $"启用 {powerLimitSlider.Value}W 输入守护";
+    }
+
     private async Task StartPowerGuardAsync()
     {
         if (powerGuard is { IsRunning: true })
@@ -467,11 +549,8 @@ internal sealed partial class Form1 : Form
             return;
         }
 
-        powerGuard = new PowerGuard(backend);
+        powerGuard = new PowerGuard(backend, CreateGuardOptions());
         bool started = await powerGuard.StartAsync();
-        actionButton.Text = started ? "关闭 45W 输入守护" : "45W 守护启动失败";
-        statusLine.ForeColor = started ? AppTheme.OkGreen : AppTheme.BadRed;
-        statusLine.Text = powerGuard.Report.Message;
         if (!started)
         {
             powerGuard.Dispose();
@@ -479,6 +558,9 @@ internal sealed partial class Form1 : Form
             guardRequested = false;
         }
 
+        UpdateActionButtonText();
+        statusLine.ForeColor = started ? AppTheme.OkGreen : AppTheme.BadRed;
+        statusLine.Text = powerGuard?.Report.Message ?? "45W 守护启动失败";
         SaveSettings();
     }
 
@@ -517,7 +599,7 @@ internal sealed partial class Form1 : Form
         if (backend.HasAcpiChannel || backend.HasI2ecChannel)
         {
             EcSnapshot snapshot = await Task.Run(backend.ReadSnapshot);
-            double limit = powerGuard?.Report.State == PowerGuardState.Running ? 45D : 45D;
+            double limit = powerGuard?.LimitWatts ?? 45D;
             progressRing.SetValues(
                 snapshot.Rsoc,
                 snapshot.ChargeWatts,
@@ -554,7 +636,12 @@ internal sealed partial class Form1 : Form
     {
         bool apOnline = snapshot.ApExistRaw.HasValue && (snapshot.ApExistRaw.Value & 0x01) != 0;
         int? adapterLevel = snapshot.AdapterLevelRaw.HasValue ? (snapshot.AdapterLevelRaw.Value >> 3) & 0x0F : null;
-        bool batteryAlert = snapshot.BatteryAlert.HasValue && snapshot.BatteryAlert.Value != 0;
+        bool reachedLimit = snapshot.GateRaw.HasValue && (snapshot.GateRaw.Value & 0x04) != 0 && (snapshot.CurrentMa ?? 0) == 0;
+
+        // 0x0494 偶尔镜像 RSOC 造成假告警：连续 3 次非零才判定为真告警。
+        bool rawAlert = snapshot.BatteryAlert.HasValue && snapshot.BatteryAlert.Value != 0;
+        consecutiveAlerts = rawAlert ? consecutiveAlerts + 1 : 0;
+        bool batteryAlert = consecutiveAlerts >= 3;
 
         if (batteryAlert)
         {
@@ -571,7 +658,9 @@ internal sealed partial class Form1 : Form
         }
 
         statusCard.ForeColor = AppTheme.Text;
-        statusCard.Text = $"  适配器：{FormatAdapterLevel(adapterLevel)}  ·  {FormatApState(apOnline)}  ·  告警：无";
+        statusCard.Text = reachedLimit
+            ? $"  适配器：{FormatAdapterLevel(adapterLevel)}  ·  {FormatApState(apOnline)}  ·  已达上限停充（Windows：已接通电源）"
+            : $"  适配器：{FormatAdapterLevel(adapterLevel)}  ·  {FormatApState(apOnline)}  ·  告警：无";
     }
 
     private void UpdateChannelStatus()
@@ -609,6 +698,7 @@ internal sealed partial class Form1 : Form
                 ChargeLimitPercent = chargeLimitSlider.Value,
                 ChargeLimitEnabled = settingsCache.ChargeLimitEnabled,
                 PowerGuardEnabled = guardRequested,
+                PowerGuardLimit = powerLimitSlider.Value,
             };
             File.WriteAllText(ConfigPath, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }));
         }
@@ -773,4 +863,5 @@ internal sealed record AppSettings
     public int ChargeLimitPercent { get; set; } = 80;
     public bool ChargeLimitEnabled { get; set; }
     public bool PowerGuardEnabled { get; set; }
+    public int PowerGuardLimit { get; set; } = 45;
 }

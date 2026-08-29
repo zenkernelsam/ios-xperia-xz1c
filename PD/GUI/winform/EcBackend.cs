@@ -261,6 +261,7 @@ public sealed class EcBackend : IDisposable
 
     public EcWriteResult SetChargeLimit(byte targetPercent)
     {
+        // 范围说明：EC 寄存器支持 1-100；GUI 充电上限滑条限制为 20-100（产品决策，避免过低上限误锁充电）。
         if (targetPercent is < 20 or > 100)
         {
             return new EcWriteResult(false, "Charge limit must be between 20% and 100%", null, null);

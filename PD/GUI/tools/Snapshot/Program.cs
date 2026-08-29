@@ -23,6 +23,7 @@ internal static class SnapshotProgram
 
         ProgressRing ring = new();
         SlimSlider slider = new();
+        SlimSlider powerSlider = new();
         PillButton button = new();
         PillButton advanced = new();
         CardPanel usedCard = new();
@@ -39,6 +40,9 @@ internal static class SnapshotProgram
         slider.Minimum = 20;
         slider.Maximum = 100;
         slider.Value = 82;
+        powerSlider.Minimum = 15;
+        powerSlider.Maximum = 65;
+        powerSlider.Value = 45;
         button.Text = "启用 45W 输入守护";
         advanced.Text = "高级设置";
 
@@ -61,7 +65,8 @@ internal static class SnapshotProgram
         usedCard.SetBounds(48, 308, 604, 80);
         availableCard.SetBounds(48, 392, 604, 80);
         statusCard.SetBounds(48, 476, 604, 80);
-        slider.SetBounds(48, 688, 530, 42);
+        slider.SetBounds(48, 688, 245, 42);
+        powerSlider.SetBounds(330, 688, 245, 42);
         button.Checked = true;
         button.SetBounds(48, 740, 604, 48);
 
@@ -83,6 +88,7 @@ internal static class SnapshotProgram
         Render(modeGaming, bitmap);
         Render(modeTurbo, bitmap);
         Render(slider, bitmap);
+        Render(powerSlider, bitmap);
         Render(button, bitmap);
         bitmap.Save(args[0], ImageFormat.Png);
         return 0;

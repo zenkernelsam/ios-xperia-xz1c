@@ -100,6 +100,24 @@
 - 离屏快照 `ui_snapshot4.png` + GUI 实机（用户授权只读）：细环 82%、双行实时信息卡（健康度 65%、循环 99 次）、EC 回读选中态（保养慢充/游戏 45W）、渐变药丸按钮、`ACPIDriver ✓ | WinRing0 ✓ · I2EC 可信` 全部正常；无白底/错位/文本溢出。
 - 未执行任何 EC 写入（GUI 启动时 settings.json 不存在，无自动触发），未改动 EcBackend/PowerGuard 既有安全逻辑。
 
+## 2026-08-29 · 审计报告 v1.0 逐条处置
+
+> 审计官报告存档：`D:\Desktop\Patch\PD\GUI\AUDIT_REPORT_2026-08-29.md`
+
+- **P0-1（不维持电压）核实为误报**：STOPPED 分支含"读 desired/queued → 不符则重写 vol-1000"无条件维持（v3.1 修复在案）。
+- **P0-2 已修复**：`PowerGuardOptions.SocLimitPercent` 可选 SOC 兜底（GUI_PLAN 4.2 [B] SOC-守护联动）；Form1 启动守护时若用户已启用充电上限（且 <100%），守护带同一 SOC 阈值，两步触发 gate 之外双保险；恢复需 RSOC < 上限-1。
+- **P0-3 保持现状**：16600 为最高充电电压安全写（v3.2 修复链依据，审计亦认可）。
+- **P1 limit 恒等表达式已修复**：`powerGuard?.Report.State == Running ? 45D : 45D` → `powerGuard?.LimitWatts ?? 45D`（PowerGuard 暴露 LimitWatts）。
+- **P1 功率上限滑条已实现**（审计问题④）：新增 15-65W 滑条（与充电上限滑条左右并排），松手即时生效；守护运行时 `PowerGuard.SetLimitWatts` 动态调整无需重启；`PowerGuardOptions.LimitWatts` 改可变；按钮文本动态显示当前值；设置持久化 `PowerGuardLimit`。
+- **P1 电池温度保护已实现**：>50°C 主动停充、<45°C 恢复（滞回），消息区分原因（温度/电量/功率）。
+- **P1 BAT_ALERT 假告警已修复**：0x0494 偶尔镜像 RSOC；连续 3 次非零才判定告警（Form1 计数器）。
+- **P1 进度环细环**：已由用户裁决改回 B.2 规格（22px 细环，非饼图）——审计基于旧快照。
+- **P1 SafeWriteByte 1s sleep 保持现状**：写路径低频+后台线程（不阻塞 UI）；sleep 即 D10 五步闭环 WAIT 步；异步化需重写整条同步写链，列入 M5 优化候选。
+- **P1 SetChargeLimit 20-100**：注释记录来源（EC 支持 1-100，GUI 滑条限制 20-100 为产品决策）。
+- **建议：区分"已达上限停充"**：statusCard 在 Gate=True 且电流=0 时显示"已达上限停充（Windows：已接通电源）"。
+- 其余建议（±1% 容差说明、性能模式小字）列为 M5 打磨项（200% DPI 下标签空间受限）。
+- 验证：`dotnet build` 0 警告 / 0 错误；快照 `ui_snapshot5.png` + GUI 实机（72%/24.5W 充电中、双滑条、卡片、选中态、通道状态全部正常）；未触发 EC 写。
+
 ## 2026-08-29 · WMO 实心饼图与信息卡收尾（HANDOVER 轮）
 
 - `ProgressRing` 从 22px 细环改为 WMO 风格实心饼盘：整圆轨道用轨道色 `FillEllipse` 填充，前景用 `FillPie` 实心扇形（起始角 -90°，swipe = 百分比 × 3.6°）；保留三分段颜色（近上限琥珀 / 达上限红 / 其余绿）与中心 `#FDFDFD` 白字；`SetValues(byte?, double?, double, bool)` 接口未变。

@@ -22,11 +22,18 @@ public sealed record PowerGuardReport(
 
 public sealed class PowerGuardOptions
 {
-    public double LimitWatts { get; init; } = 45D;
+    /// <summary>总输入功率上限（W），运行中可被 SetLimitWatts 动态调整。</summary>
+    public double LimitWatts { get; set; } = 45D;
     public double HysteresisWatts { get; init; } = 2D;
     public int SampleIntervalMs { get; init; } = 250;
     public double IdleWatts { get; init; } = 20D;
     public double ScaleWatts { get; init; } = 25D;
+    /// <summary>可选 SOC 兜底：RSOC 达到该值即停充（两步触发 gate 之外的双保险）。null=不启用。</summary>
+    public byte? SocLimitPercent { get; init; }
+    /// <summary>电池温度保护：超过该温度（°C）主动停充。</summary>
+    public double TemperatureLimitCelsius { get; init; } = 50D;
+    /// <summary>温度恢复阈值（°C）：低于该值才允许恢复充电（滞回）。</summary>
+    public double TemperatureResumeCelsius { get; init; } = 45D;
 }
 
 public sealed class PowerGuard : IDisposable
@@ -61,6 +68,29 @@ public sealed class PowerGuard : IDisposable
             {
                 return latestReport;
             }
+        }
+    }
+
+    /// <summary>当前功率上限（W），供 UI 显示。</summary>
+    public double LimitWatts
+    {
+        get
+        {
+            lock (stateLock)
+            {
+                return options.LimitWatts;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 动态调整功率上限（运行中立即生效，无需重启守护）。
+    /// </summary>
+    public void SetLimitWatts(double watts)
+    {
+        lock (stateLock)
+        {
+            options.LimitWatts = Math.Clamp(watts, 15, 65);
         }
     }
 
@@ -168,6 +198,13 @@ public sealed class PowerGuard : IDisposable
         }
     }
 
+    private static double BatteryCelsius(EcSnapshot snapshot)
+    {
+        return snapshot.BatteryTemperatureTenthsKelvin.HasValue
+            ? snapshot.BatteryTemperatureTenthsKelvin.Value / 10.0 - 273.15
+            : 0;
+    }
+
     private async Task<PowerGuardReport> SampleOnceAsync(CancellationToken cancellationToken)
     {
         double currentTotalTime = GetTotalProcessorSeconds();
@@ -178,19 +215,43 @@ public sealed class PowerGuard : IDisposable
         previousIdleTime = currentIdleTime;
 
         EcSnapshot snapshot = await Task.Run(backend.ReadSnapshot, cancellationToken);
+        double limitWatts;
+        double hysteresisWatts;
+        double temperatureLimit;
+        double temperatureResume;
+        byte? socLimit;
+        lock (stateLock)
+        {
+            limitWatts = options.LimitWatts;
+            hysteresisWatts = options.HysteresisWatts;
+            temperatureLimit = options.TemperatureLimitCelsius;
+            temperatureResume = options.TemperatureResumeCelsius;
+            socLimit = options.SocLimitPercent;
+        }
+
         double systemWatts = options.IdleWatts + options.ScaleWatts * cpuUtilization;
         double chargeWatts = snapshot.ChargeWatts ?? 0D;
         double totalWatts = systemWatts + chargeWatts;
+        double batteryCelsius = BatteryCelsius(snapshot);
+        byte currentSoc = snapshot.Rsoc ?? 0;
         GuardChargeState nextState;
         string message;
 
         if (chargeState == GuardChargeState.Charging)
         {
-            if (totalWatts > options.LimitWatts)
+            bool overPower = totalWatts > limitWatts;
+            bool overSoc = socLimit.HasValue && currentSoc >= socLimit.Value;
+            bool overTemp = batteryCelsius >= temperatureLimit;
+            if (overPower || overSoc || overTemp)
             {
                 await SetVoltageAsync((snapshot.VoltageMv ?? 0) - StopMarginMillivolts, cancellationToken);
                 nextState = GuardChargeState.StoppedByGuard;
-                message = $"STOP：总功耗 {totalWatts:F1}W 超过 {options.LimitWatts:F0}W";
+                string reason = overTemp
+                    ? $"电池温度 {batteryCelsius:F1}°C 超过 {temperatureLimit:F0}°C"
+                    : overSoc
+                        ? $"电量 {currentSoc}% 达到 SOC 上限 {socLimit}%"
+                        : $"总功耗 {totalWatts:F1}W 超过 {limitWatts:F0}W";
+                message = $"STOP：{reason}";
             }
             else
             {
@@ -200,6 +261,7 @@ public sealed class PowerGuard : IDisposable
         }
         else
         {
+            // v3.1 修复：STOPPED 态无条件维持停充电压（固件 ~1s 覆盖，需每轮重写）。
             if (snapshot.VoltageMv.HasValue && snapshot.VoltageMv.Value >= 8000)
             {
                 int stoppedTarget = snapshot.VoltageMv.Value - StopMarginMillivolts;
@@ -211,17 +273,24 @@ public sealed class PowerGuard : IDisposable
                 }
             }
 
-            bool powerOk = systemWatts < options.LimitWatts - options.HysteresisWatts;
-            if (powerOk)
+            bool powerOk = systemWatts < limitWatts - hysteresisWatts;
+            bool socOk = !socLimit.HasValue || currentSoc < socLimit.Value - 1;
+            bool tempOk = batteryCelsius < temperatureResume;
+            if (powerOk && socOk && tempOk)
             {
                 await RestoreNormalVoltageAsync();
                 nextState = GuardChargeState.Charging;
-                message = $"RESUME：系统功耗 {systemWatts:F1}W 低于 {options.LimitWatts - options.HysteresisWatts:F0}W";
+                message = $"RESUME：系统功耗 {systemWatts:F1}W 低于 {limitWatts - hysteresisWatts:F0}W，温度/电量条件满足";
             }
             else
             {
                 nextState = GuardChargeState.StoppedByGuard;
-                message = $"维持停充：系统功耗 {systemWatts:F1}W";
+                string holdReason = !tempOk
+                    ? $"电池温度 {batteryCelsius:F1}°C 未降至 {temperatureResume:F0}°C"
+                    : !socOk
+                        ? $"电量 {currentSoc}% 仍高于 SOC 上限 {socLimit}%"
+                        : $"系统功耗 {systemWatts:F1}W";
+                message = $"维持停充：{holdReason}";
             }
         }
 
