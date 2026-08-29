@@ -5,6 +5,10 @@ namespace winform;
 internal static class Program
 {
     private const string SingleInstanceMutexName = @"Global\Wujie14XBatteryHelper.SingleInstance";
+    private static readonly string StartupLogPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "Wujie14XBatteryHelper",
+        "startup.log");
 
     [STAThread]
     private static int Main(string[] args)
@@ -17,9 +21,8 @@ internal static class Program
         {
             try
             {
-                File.AppendAllText(
-                    @"D:\Desktop\Patch\PD\_gui_startup.log",
-                    $"[{DateTime.Now:HH:mm:ss}] FATAL: {exception}\n");
+                Directory.CreateDirectory(Path.GetDirectoryName(StartupLogPath)!);
+                File.AppendAllText(StartupLogPath, $"[{DateTime.Now:O}] FATAL: {exception}{Environment.NewLine}");
             }
             catch
             {
@@ -34,6 +37,7 @@ internal static class Program
         if (args.Contains("backend-verify", StringComparer.OrdinalIgnoreCase) ||
             args.Contains("diagnostics", StringComparer.OrdinalIgnoreCase))
         {
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
             return args.Contains("backend-verify", StringComparer.OrdinalIgnoreCase)
                 ? BackendVerify()
                 : RunDiagnostics();
@@ -41,6 +45,7 @@ internal static class Program
 
         if (args.Contains("safety-check", StringComparer.OrdinalIgnoreCase))
         {
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
             return RunSafetyCheck();
         }
 
@@ -97,6 +102,18 @@ internal static class Program
             Console.WriteLine($"  - {conflict}");
         }
 
+        IReadOnlyList<string> services = ProcessProbe.FindConflictingServices();
+        Console.WriteLine($"ConflictingServices: {services.Count}");
+        foreach (string service in services)
+        {
+            Console.WriteLine($"  - {service}");
+        }
+
+        if (conflicts.Count > 0 || services.Count > 0)
+        {
+            Console.WriteLine("WARNING: another EC/controller component is running; no control write was attempted.");
+        }
+
         using EcBackend backend = new();
         bool initialized = backend.Initialize();
         Console.WriteLine($"BackendInitialized: {initialized}");
@@ -110,6 +127,7 @@ internal static class Program
         bool validated = backend.SelfValidate();
         Console.WriteLine($"I2ecSelfValidation: {(validated ? "PASS" : "FAIL")}");
         Console.WriteLine($"I2ecTrusted: {backend.IsI2ecTrusted}");
+        Console.WriteLine($"I2ecSpctrlSamples: {string.Join(", ", backend.I2ecSpctrlSamples.Select(sample => Format(sample)))}");
         if (!validated)
         {
             Console.WriteLine($"LastError: {backend.LastError}");
@@ -131,17 +149,40 @@ internal static class Program
         bool initialized = backend.Initialize();
         Console.WriteLine($"Initialize: {(initialized ? "PASS" : "FAIL")}");
 
-        EcWriteResult blockedHighAddressWrite = backend.SafeWriteByte(0x800, 0x00);
-        bool addressPolicyOk = backend.IsI2ecTrusted || !blockedHighAddressWrite.Success;
+        // This diagnostic must remain read-only even when I2EC is healthy.
+        // Calling SafeWriteByte here would turn the safety test itself into an
+        // EC mutation on a machine with a trusted driver.
+        bool canWriteHighAddress = backend.CanWriteAddress(0x800, 0x00, out string policyReason);
+        bool addressPolicyOk = backend.IsI2ecTrusted || !canWriteHighAddress;
         Console.WriteLine($"HighAddressPolicy: {(addressPolicyOk ? "PASS" : "FAIL")}");
-        if (!addressPolicyOk)
+        Console.WriteLine(backend.IsI2ecTrusted
+            ? "  I2EC trusted; high-address path is available (no write attempted)."
+            : $"  High-address write remains locked: {policyReason}");
+
+        (ushort Address, byte Value, string Name)[] blockedCases =
         {
-            Console.WriteLine($"LastError: {backend.LastError}");
+            (EcBackend.PowerSourceRegister, 0x00, "state register 0x0490"),
+            (EcBackend.GateStatusRegister, 0x00, "gate status 0x0742"),
+            (EcBackend.StatusRegister, 0x00, "status register 0x0768"),
+            (EcBackend.TccRegister, 0x80, "bare TCC 0x80"),
+            (EcBackend.ChargeTargetRegister, 80, "standalone charge target"),
+            (EcBackend.ChargeGateTriggerRegister, 0x04, "standalone gate trigger"),
+            (EcBackend.StoredLimitRegister, 80, "excluded stored limit"),
+            (EcBackend.FirmwareCounterRegister, 6, "excluded firmware counter"),
+            (EcBackend.QueuedCurrentRegister, 0, "excluded current lever"),
+            (0x07D0, 60, "unsupported FlexiCharge lower limit"),
+        };
+        bool policyCasesPass = true;
+        foreach ((ushort address, byte value, string name) in blockedCases)
+        {
+            bool allowed = backend.IsWritePolicyAllowed(address, value, out string reason);
+            policyCasesPass &= !allowed;
+            Console.WriteLine($"Policy {name}: {(!allowed ? "PASS" : "FAIL")} ({reason})");
         }
 
         Console.WriteLine("WriteGate: locked unless I2EC self-validation passes");
         Console.WriteLine("No EC write was requested.");
-        return initialized && addressPolicyOk ? 0 : 3;
+        return initialized && addressPolicyOk && policyCasesPass ? 0 : 3;
     }
 
     private static string Format(object? value) => value?.ToString() ?? "?";

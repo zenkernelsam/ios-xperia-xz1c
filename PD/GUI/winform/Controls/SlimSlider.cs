@@ -19,14 +19,31 @@ public sealed class SlimSlider : Control
     public int Minimum
     {
         get => minimum;
-        set => minimum = Math.Max(0, value);
+        set
+        {
+            minimum = Math.Max(0, value);
+            if (maximum < minimum)
+            {
+                maximum = minimum;
+            }
+
+            this.value = Math.Clamp(this.value, minimum, maximum);
+            valueRatio = GetRatio(this.value);
+            Invalidate();
+        }
     }
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public int Maximum
     {
         get => maximum;
-        set => maximum = Math.Max(Minimum, value);
+        set
+        {
+            maximum = Math.Max(Minimum, value);
+            this.value = Math.Clamp(this.value, Minimum, maximum);
+            valueRatio = GetRatio(this.value);
+            Invalidate();
+        }
     }
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -64,27 +81,30 @@ public sealed class SlimSlider : Control
         base.OnPaint(e);
         Graphics graphics = e.Graphics;
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        graphics.Clear(Parent?.BackColor ?? AppTheme.Background);
 
         const int trackHeight = 6;
         int thumbSize = (int)Math.Round(20F * DeviceDpi / 96F);
         int margin = thumbSize / 2;
         int trackY = (Height - trackHeight) / 2;
-        Rectangle trackRectangle = new(margin, trackY, Width - margin * 2, trackHeight);
-        using GraphicsPath trackPath = CreateRoundedRectangle(trackRectangle, trackHeight);
+        int trackWidth = Math.Max(1, Width - margin * 2);
+        Rectangle trackRectangle = new(margin, trackY, trackWidth, trackHeight);
+        using GraphicsPath trackPath = CreateRoundedRectangle(trackRectangle, trackHeight / 2);
         using SolidBrush trackBrush = new(AppTheme.SliderTrack);
         graphics.FillPath(trackBrush, trackPath);
 
-        float filledWidth = valueRatio * (Width - thumbSize);
-        if (filledWidth >= 1F)
+        float thumbCenterX = margin + valueRatio * trackWidth;
+        float filledWidth = thumbCenterX - margin;
+        if (filledWidth > 0F)
         {
-            int fillWidth = Math.Min((int)Math.Ceiling(filledWidth), trackRectangle.Width);
+            int fillWidth = Math.Clamp((int)Math.Ceiling(filledWidth), 1, trackRectangle.Width);
             Rectangle fillRectangle = new(trackRectangle.Left, trackY, fillWidth, trackHeight);
-            using GraphicsPath fillPath = CreateRoundedRectangle(fillRectangle, trackHeight);
+            using GraphicsPath fillPath = CreateRoundedRectangle(fillRectangle, trackHeight / 2);
             using SolidBrush fillBrush = new(AppTheme.SliderBlue);
             graphics.FillPath(fillBrush, fillPath);
         }
 
-        int thumbX = (int)Math.Round(margin + filledWidth - (thumbSize / 2F));
+        int thumbX = (int)Math.Round(thumbCenterX - (thumbSize / 2F));
         Rectangle thumbRectangle = new(thumbX, (Height - thumbSize) / 2, thumbSize, thumbSize);
         using SolidBrush thumbBrush = new(AppTheme.Text);
         using Pen thumbBorderPen = new(AppTheme.SliderThumbBorder, DeviceDpi / 96F);
@@ -106,17 +126,22 @@ public sealed class SlimSlider : Control
         };
         if (delta != 0)
         {
+            int oldValue = Value;
             Value += delta;
-            ValueCommitted?.Invoke(this, EventArgs.Empty);
+            if (Value != oldValue)
+            {
+                ValueCommitted?.Invoke(this, EventArgs.Empty);
+            }
         }
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
-        if (e.Button == MouseButtons.Left)
+        if (Enabled && e.Button == MouseButtons.Left)
         {
             isDragging = true;
+            Capture = true;
             SetRatioFromX(e.Location.X);
         }
     }
@@ -136,14 +161,16 @@ public sealed class SlimSlider : Control
         if (isDragging && e.Button == MouseButtons.Left)
         {
             isDragging = false;
-            ValueCommitted?.Invoke(this, EventArgs.Empty);
+            Capture = false;
+            CommitValue();
         }
     }
 
     private void SetRatioFromX(int x)
     {
-        const int margin = 10;
-        valueRatio = Math.Clamp((x - margin) / (float)(Width - margin * 2), 0F, 1F);
+        int margin = (int)Math.Round(10F * DeviceDpi / 96F);
+        int width = Math.Max(1, Width - margin * 2);
+        valueRatio = Math.Clamp((x - margin) / (float)width, 0F, 1F);
         int newValue = (int)Math.Round(Minimum + valueRatio * (Maximum - Minimum));
         if (Value == newValue)
         {
@@ -160,12 +187,39 @@ public sealed class SlimSlider : Control
     private static GraphicsPath CreateRoundedRectangle(Rectangle rectangle, int radius)
     {
         GraphicsPath path = new();
-        path.AddArc(rectangle.Left, rectangle.Top, radius, radius, 180F, 180F);
-        path.AddArc(rectangle.Right - radius, rectangle.Top, radius, radius, 270F, 180F);
-        path.AddArc(rectangle.Right - radius, rectangle.Bottom - radius, radius, radius, 0F, 180F);
-        path.AddArc(rectangle.Left, rectangle.Bottom - radius, radius, radius, 90F, 180F);
+        radius = Math.Max(1, Math.Min(radius, Math.Min(rectangle.Width, rectangle.Height) / 2));
+        int diameter = radius * 2;
+        path.AddArc(rectangle.Left, rectangle.Top, diameter, diameter, 180F, 90F);
+        path.AddArc(rectangle.Right - diameter, rectangle.Top, diameter, diameter, 270F, 90F);
+        path.AddArc(rectangle.Right - diameter, rectangle.Bottom - diameter, diameter, diameter, 0F, 90F);
+        path.AddArc(rectangle.Left, rectangle.Bottom - diameter, diameter, diameter, 90F, 90F);
         path.CloseFigure();
         return path;
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture)
+        {
+            if (isDragging)
+            {
+                isDragging = false;
+                CommitValue();
+            }
+        }
+    }
+
+    private void CommitValue()
+    {
+        ValueCommitted?.Invoke(this, EventArgs.Empty);
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        valueRatio = GetRatio(Value);
+        Invalidate();
     }
 }
 

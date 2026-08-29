@@ -28,6 +28,21 @@ public enum PerformanceMode : byte
 
 public sealed record EcWriteResult(bool Success, string Message, byte? Expected, byte? Actual);
 
+public sealed record EcVoltageWriteResult(
+    bool Success,
+    string Message,
+    int? ExpectedMillivolts,
+    ushort? DesiredMillivolts,
+    ushort? QueuedMillivolts);
+
+public sealed record ChargeLimitState(
+    byte? TargetPercent,
+    bool TriggerHeld,
+    bool GateEnabled,
+    byte? TargetRaw,
+    byte? TriggerRaw,
+    byte? GateRaw);
+
 public sealed record EcSnapshot(
     byte? Rsoc,
     int? CurrentMa,
@@ -42,7 +57,8 @@ public sealed record EcSnapshot(
     byte? AdapterLevelRaw,
     byte? ChargeTargetRaw,
     byte? GateRaw,
-    byte? ApExistRaw);
+    byte? ApExistRaw,
+    byte? PowerSourceRaw);
 
 /// <summary>
 /// Serializes every EC access, enforces the 250 ms safety interval, and routes
@@ -61,6 +77,14 @@ public sealed class EcBackend : IDisposable
     public const ushort PlOverrideBaseRegister = 0x0783;
     public const ushort TccRegister = 0x0786;
     public const ushort FlexiChargeSlotRegister = 0x0773;
+    public const ushort PowerSourceRegister = 0x0490;
+    public const ushort StatusRegister = 0x0768;
+    public const ushort DesiredVoltageRegister = 0x0522;
+    public const ushort QueuedVoltageRegister = 0x0836;
+    public const ushort PendingVoltageRegister = 0x0832;
+    public const ushort StoredLimitRegister = 0x087F;
+    public const ushort FirmwareCounterRegister = 0x0802;
+    public const ushort QueuedCurrentRegister = 0x0834;
     public const ushort NormalVoltageMv = 16600;
     public const int MinimumAccessIntervalMs = 250;
 
@@ -84,21 +108,32 @@ public sealed class EcBackend : IDisposable
     private SafeFileHandle? acpiHandle;
     private SafeFileHandle? winRing0Handle;
     private bool i2ecTrusted;
+    private bool disposed;
+    private bool handlesReady;
     private DateTime lastAccess = DateTime.MinValue;
     private DateTime powerCooldownUntil = DateTime.MinValue;
+    private byte?[] i2ecSpctrlSamples = Array.Empty<byte?>();
 
     public EcBackendStatus Status { get; private set; } = EcBackendStatus.NotInitialized;
     public string LastError { get; private set; } = string.Empty;
     public bool HasAcpiChannel => acpiHandle is not null;
     public bool HasI2ecChannel => winRing0Handle is not null;
     public bool IsI2ecTrusted => i2ecTrusted;
+    public IReadOnlyList<byte?> I2ecSpctrlSamples => i2ecSpctrlSamples;
 
     public bool Initialize()
     {
         lock (accessGate)
         {
+            if (disposed)
+            {
+                LastError = "EC backend has already been disposed";
+                return false;
+            }
+
             DisposeHandles();
             LastError = string.Empty;
+            i2ecSpctrlSamples = Array.Empty<byte?>();
 
             try
             {
@@ -158,6 +193,7 @@ public sealed class EcBackend : IDisposable
                 : winRing0Handle is not null
                     ? EcBackendStatus.I2ecReady
                     : EcBackendStatus.NotInitialized;
+            handlesReady = acpiHandle is not null || winRing0Handle is not null;
             return Status != EcBackendStatus.NotInitialized;
         }
     }
@@ -168,78 +204,132 @@ public sealed class EcBackend : IDisposable
     /// </summary>
     public bool SelfValidate()
     {
-        if (winRing0Handle is null)
+        if (disposed)
         {
             i2ecTrusted = false;
-            Status = HasAcpiChannel ? EcBackendStatus.AcpiReady : EcBackendStatus.NotInitialized;
-            LastError = "I2EC unavailable";
+            Status = EcBackendStatus.NotInitialized;
+            LastError = "EC backend has already been disposed";
             return false;
         }
 
-        foreach (ushort address in new[] { (ushort)0x04AB, ChargeTargetRegister })
+        // Serialize validation with all other writes/reads.  It is normally
+        // called before the worker starts, but this also makes an explicit
+        // revalidation safe while the UI is open.
+        writeQueue.Wait();
+        try
         {
-            byte? viaI2ec = ReadI2ec(address);
-            byte? viaAcpi = HasAcpiChannel ? ReadAcpi(address) : ReadI2ec(address);
-            if (viaI2ec is null || viaAcpi is null || viaI2ec.Value != viaAcpi.Value)
+            return SelfValidateCore();
+        }
+        finally
+        {
+            writeQueue.Release();
+        }
+    }
+
+    private bool SelfValidateCore()
+    {
+
+        // A same-channel comparison is not a validation.  The reference
+        // verifier requires a second, independent ACPIDriver result; without
+        // it an I2EC half-load state could simply compare its own garbage to
+        // itself and unlock high-address writes.
+        if (!handlesReady || winRing0Handle is null || acpiHandle is null)
+        {
+            lock (accessGate)
             {
                 i2ecTrusted = false;
+                Status = HasAcpiChannel || HasI2ecChannel
+                    ? EcBackendStatus.SelfValidationFailed
+                    : EcBackendStatus.NotInitialized;
+                LastError = "I2EC self-validation requires both I2EC and ACPIDriver channels";
+            }
+            return false;
+        }
+
+        lock (accessGate)
+        {
+            i2ecTrusted = false;
+            LastError = string.Empty;
+
+            foreach (ushort address in new[] { (ushort)0x04AB, ChargeTargetRegister })
+            {
+                Throttle();
+                byte? viaI2ec = ReadI2ec(address);
+                Throttle();
+                byte? viaAcpi = ReadAcpi(address);
+                if (viaI2ec is null || viaAcpi is null || viaI2ec.Value != viaAcpi.Value)
+                {
+                    Status = EcBackendStatus.SelfValidationFailed;
+                    LastError = $"I2EC validation failed at 0x{address:X3} (I2EC={Format(viaI2ec)}, reference={Format(viaAcpi)})";
+                    return false;
+                }
+            }
+
+                // SPCTRL1 can briefly expose a restricted mode while the EC
+                // changes power state.  Take the same three samples as the
+                // authoritative Python verifier, but reject the known all-
+                // 0x3F interleaved-garbage pattern even though its low bits
+                // look writable.
+            byte?[] samples = new byte?[3];
+            for (int i = 0; i < samples.Length; i++)
+            {
+                Throttle();
+                samples[i] = ReadI2ec(0x200D);
+            }
+
+            i2ecSpctrlSamples = samples;
+            bool rwReady = samples.Any(sample =>
+                sample.HasValue && (sample.Value & 0x03) == 0x03);
+            bool allKnownGarbage = samples.All(sample =>
+                sample.HasValue && (sample.Value & 0x3F) == 0x3F);
+            bool healthyMode = samples.Any(sample => sample == 0xCB) ||
+                               (rwReady && !allKnownGarbage);
+
+            if (!healthyMode)
+            {
                 Status = EcBackendStatus.SelfValidationFailed;
-                LastError = $"I2EC validation failed at 0x{address:X3} (I2EC={Format(viaI2ec)}, reference={Format(viaAcpi)})";
+                string samplesText = string.Join(", ", samples.Select(Format));
+                LastError = $"I2EC control mode invalid (SPCTRL1 samples: {samplesText})";
                 return false;
             }
-        }
 
-        // 数据对拍全过 → 再校验 SPCTRL1 写能力。多次采样（权威 verify_gui_foundation 采样 3 次，
-        // 固件模式位可能呈瞬态），任一样本低 2 位=11 即认定可写路径存在。
-        bool rwReady = false;
-        byte? spctrl = null;
-        for (int i = 0; i < 3; i++)
-        {
-            spctrl = ReadI2ec(0x200D);
-            if (spctrl.HasValue && (spctrl.Value & 0x03) == 0x03)
-            {
-                rwReady = true;
-                break;
-            }
+            i2ecTrusted = true;
+            Status = EcBackendStatus.I2ecReady;
+            return true;
         }
-
-        i2ecTrusted = rwReady;
-        Status = i2ecTrusted ? EcBackendStatus.I2ecReady : EcBackendStatus.SelfValidationFailed;
-        LastError = i2ecTrusted ? string.Empty : $"I2EC control mode invalid (SPCTRL1={Format(spctrl)})";
-        return i2ecTrusted;
     }
 
     public byte? ReadByte(ushort address)
     {
         lock (accessGate)
         {
+            if (disposed)
+            {
+                return null;
+            }
+
             Throttle();
-            return ReadThrough(address);
+            return ReadThroughRaw(address);
         }
     }
 
     public ushort? ReadWordLittleEndian(ushort address)
     {
-        byte? low = ReadByte(address);
-        byte? high = ReadByte((ushort)(address + 1));
-        if (low is null || high is null)
+        lock (accessGate)
         {
-            return null;
+            if (disposed)
+            {
+                return null;
+            }
+
+            Throttle();
+            return ReadWordRaw(address);
         }
-        return (ushort)(low.Value | (high.Value << 8));
     }
 
     public async Task<EcWriteResult> SafeWriteByteAsync(ushort address, byte value)
     {
-        await writeQueue.WaitAsync();
-        try
-        {
-            return await Task.Run(() => SafeWriteByte(address, value));
-        }
-        finally
-        {
-            writeQueue.Release();
-        }
+        return await Task.Run(() => SafeWriteByte(address, value));
     }
 
     public async Task<byte?> ReadByteAsync(ushort address)
@@ -248,28 +338,54 @@ public sealed class EcBackend : IDisposable
     }
     public EcWriteResult SafeWriteByte(ushort address, byte value)
     {
-        lock (accessGate)
+        return ExecuteWriteTransaction(() => SafeWriteByteCore(address, value));
+    }
+
+    private EcWriteResult SafeWriteByteCore(
+        ushort address,
+        byte value,
+        bool allowChargeLimitSequence = false,
+        bool forceI2ec = false)
+    {
+        if (!IsWritePolicyAllowed(address, value, allowChargeLimitSequence, out string policyError))
         {
-            Throttle();
-            byte? original = ReadThrough(address);
-            if (original is null)
-            {
-                return new EcWriteResult(false, "Failed to read the original value before writing", value, null);
-            }
-
-            Throttle();
-            if (!WriteThrough(address, value))
-            {
-                return new EcWriteResult(false, "EC write request failed", value, original);
-            }
-
-            Thread.Sleep(1000);
-            Throttle();
-            byte? verified = ReadThrough(address);
-            return verified == value
-                ? new EcWriteResult(true, $"Verified 0x{value:X2}", value, verified)
-                : new EcWriteResult(false, $"Verification failed after write: expected 0x{value:X2}, found {Format(verified)}", value, verified);
+            LastError = policyError;
+            return new EcWriteResult(false, policyError, value, null);
         }
+
+        if (forceI2ec && !i2ecTrusted)
+        {
+            LastError = "I2EC is not trusted; the requested operation was blocked";
+            return new EcWriteResult(false, LastError, value, null);
+        }
+
+        Throttle();
+        byte? original = ReadThroughRaw(address, forceI2ec);
+        if (original is null)
+        {
+            return new EcWriteResult(false, "Failed to read the original value before writing", value, null);
+        }
+
+        // D10 JUDGE step: do not touch an already-correct register.
+        if (original == value)
+        {
+            return new EcWriteResult(true, $"Already 0x{value:X2}; no write needed", value, original);
+        }
+
+        Throttle();
+        if (!WriteThrough(address, value, forceI2ec, allowChargeLimitSequence))
+        {
+            return new EcWriteResult(false, "EC write request failed", value, original);
+        }
+
+        // D10 WAIT step: allow at least one firmware scheduling period before
+        // judging the readback.
+        Thread.Sleep(1000);
+        Throttle();
+        byte? verified = ReadThroughRaw(address, forceI2ec);
+        return verified == value
+            ? new EcWriteResult(true, $"Verified 0x{value:X2}", value, verified)
+            : new EcWriteResult(false, $"Verification failed after write: expected 0x{value:X2}, found {Format(verified)}", value, verified);
     }
 
     public EcWriteResult SetChargeLimit(byte targetPercent)
@@ -280,30 +396,254 @@ public sealed class EcBackend : IDisposable
             return new EcWriteResult(false, "Charge limit must be between 20% and 100%", null, null);
         }
 
-        if (!IsI2ecTrusted && !HasAcpiChannel)
+        // The verified two-step recipe is deliberately an I2EC transaction.
+        // Keeping both writes on the same validated channel avoids mixing an
+        // ACPIDriver read with an I2EC trigger while the EC is changing state.
+        if (!IsI2ecTrusted)
         {
-            return new EcWriteResult(false, "No trusted EC channel", null, null);
+            return new EcWriteResult(false, "I2EC 自校验未通过，拒绝执行充电上限设置", null, null);
         }
 
-        // 权威（apply_charge_targets.py）：写 0x07B9 保留 bit7（停充指示位），只改低 7 位目标%。
-        byte? currentTarget = ReadByte(ChargeTargetRegister);
-        byte targetValue = (byte)(((currentTarget ?? 0) & 0x80) | targetPercent);
-        EcWriteResult targetResult = SafeWriteByte(ChargeTargetRegister, targetValue);
-        if (!targetResult.Success)
+        return ExecuteWriteTransaction(() => SetChargeLimitCore(targetPercent));
+    }
+
+    private EcWriteResult SetChargeLimitCore(byte targetPercent)
+    {
+        // D10 READ/JUDGE: the gate is a result indicator, never a write target.
+        Throttle();
+        byte? currentTarget = ReadThroughRaw(ChargeTargetRegister, forceI2ec: true);
+        byte? currentTrigger = ReadThroughRaw(ChargeGateTriggerRegister, forceI2ec: true);
+        byte? currentGate = ReadThroughRaw(GateStatusRegister, forceI2ec: true);
+        byte? powerSource = ReadThroughRaw(PowerSourceRegister, forceI2ec: true);
+        if (currentTarget is null || currentTrigger is null || currentGate is null || powerSource is null)
         {
-            return targetResult;
+            return new EcWriteResult(false, "读取充电上限状态失败，未执行写入", targetPercent, null);
         }
 
-        EcWriteResult triggerResult = SafeWriteByte(ChargeGateTriggerRegister, 0x04);
-        return triggerResult.Success
-            ? new EcWriteResult(true, $"Charge limit applied and gate triggered at {targetPercent}%", targetPercent, targetPercent)
-            : new EcWriteResult(false, $"Target written but gate trigger failed: {triggerResult.Message}", 0x04, triggerResult.Actual);
+        if ((powerSource.Value & 0x01) == 0)
+        {
+            return new EcWriteResult(false, "适配器未在线，拒绝触发充电上限", targetPercent, powerSource);
+        }
+
+        // 0x07B9 bit7 is an EC-owned stop indicator.  Preserve it while
+        // changing only bits 6:0, as required by apply_charge_targets.py.
+        byte targetValue = (byte)((currentTarget.Value & 0x80) | targetPercent);
+        bool targetAlreadyCorrect = (currentTarget.Value & 0x7F) == targetPercent;
+        bool gateAlreadyEnabled = (currentGate.Value & 0x04) != 0;
+        bool triggerAlreadyHeld = currentTrigger.Value == 0x04;
+        if (targetAlreadyCorrect && gateAlreadyEnabled && triggerAlreadyHeld)
+        {
+            return new EcWriteResult(
+                true,
+                $"充电上限已是 {targetPercent}% 且 gate 已生效，无需写入",
+                targetPercent,
+                currentTarget);
+        }
+
+        // D10 WRITE: Step 1 publishes the target, Step 2 arms the gate and is
+        // intentionally not restored afterwards.
+        if (!targetAlreadyCorrect)
+        {
+            Throttle();
+            if (!WriteThrough(ChargeTargetRegister, targetValue, forceI2ec: true, allowChargeLimitSequence: true))
+            {
+                return new EcWriteResult(false, "写入 0x07B9 失败", targetValue, currentTarget);
+            }
+        }
+
+        Throttle();
+        if (!WriteThrough(ChargeGateTriggerRegister, 0x04, forceI2ec: true, allowChargeLimitSequence: true))
+        {
+            return new EcWriteResult(false, "写入 0x07C3=0x04 失败", 0x04, currentTrigger);
+        }
+
+        // D10 WAIT: give the EC at least one scheduling period to consume the
+        // trigger before inspecting the gate.
+        Thread.Sleep(1000);
+        Throttle();
+        byte? verifiedTarget = ReadThroughRaw(ChargeTargetRegister, forceI2ec: true);
+        byte? verifiedTrigger = ReadThroughRaw(ChargeGateTriggerRegister, forceI2ec: true);
+        byte? verifiedGate = ReadThroughRaw(GateStatusRegister, forceI2ec: true);
+        bool targetOk = verifiedTarget.HasValue && (verifiedTarget.Value & 0x7F) == targetPercent;
+        bool triggerOk = verifiedTrigger == 0x04;
+        bool gateOk = verifiedGate.HasValue && (verifiedGate.Value & 0x04) != 0;
+        if (!targetOk || !triggerOk || !gateOk)
+        {
+            string gateText = verifiedGate.HasValue ? $"0x{verifiedGate.Value:X2}" : "读取失败";
+            string triggerText = verifiedTrigger.HasValue ? $"0x{verifiedTrigger.Value:X2}" : "读取失败";
+            return new EcWriteResult(
+                false,
+                $"充电上限写入未完成：target={(targetOk ? "OK" : "不符")}，trigger={triggerText}，gate={gateText}",
+                targetPercent,
+                verifiedTarget);
+        }
+
+        return new EcWriteResult(
+            true,
+            $"充电上限已应用为 {targetPercent}%；EC gate 已生效（0x07C3 保持 0x04）",
+            targetPercent,
+            verifiedTarget);
+    }
+
+    /// <summary>
+    /// Applies the voltage-lever transaction used by the 45W guard.  All
+    /// three control locations are forced through the validated I2EC path,
+    /// including 0x0522 (which is below the ACPIDriver boundary), so a single
+    /// guard action cannot mix two EC clients.
+    /// </summary>
+    public EcVoltageWriteResult SetVoltageLever(int millivolts)
+    {
+        if (millivolts is < 8000 or > ushort.MaxValue)
+        {
+            return new EcVoltageWriteResult(false, "充电电压目标超出安全范围", millivolts, null, null);
+        }
+
+        if (!IsI2ecTrusted)
+        {
+            return new EcVoltageWriteResult(false, "I2EC 自校验未通过，拒绝电压杠杆写入", millivolts, null, null);
+        }
+
+        return ExecuteWriteTransaction(() => SetVoltageLeverCore(millivolts, waitForFirmwareCycle: true));
+    }
+
+    /// <summary>
+    /// Maintains an already-running voltage-lever stop state.  The guard calls
+    /// this on every 250 ms pass; unlike a user-initiated setting it must not
+    /// sleep for a full firmware period after every hold write.  It still does
+    /// READ → JUDGE → WRITE → paced VERIFY, while the next pass provides the
+    /// continuous hold against the EC's approximately one-second rewrite.
+    /// </summary>
+    public EcVoltageWriteResult MaintainVoltageLever(int millivolts)
+    {
+        if (millivolts is < 8000 or > ushort.MaxValue)
+        {
+            return new EcVoltageWriteResult(false, "充电电压目标超出安全范围", millivolts, null, null);
+        }
+
+        if (!IsI2ecTrusted)
+        {
+            return new EcVoltageWriteResult(false, "I2EC 自校验未通过，拒绝维持电压杠杆", millivolts, null, null);
+        }
+
+        return ExecuteWriteTransaction(() => SetVoltageLeverCore(millivolts, waitForFirmwareCycle: false));
+    }
+
+    private EcVoltageWriteResult SetVoltageLeverCore(int millivolts, bool waitForFirmwareCycle)
+    {
+        Throttle();
+        ushort? desired = ReadWordRaw(DesiredVoltageRegister, forceI2ec: true);
+        ushort? queued = ReadWordRaw(QueuedVoltageRegister, forceI2ec: true);
+        byte? pending = ReadThroughRaw(PendingVoltageRegister, forceI2ec: true);
+        if (desired is null || queued is null || pending is null)
+        {
+            return new EcVoltageWriteResult(false, "读取电压杠杆当前值失败，未执行写入", millivolts, desired, queued);
+        }
+
+        if (desired.Value == millivolts && queued.Value == millivolts)
+        {
+            return new EcVoltageWriteResult(true, "电压杠杆已是目标值，无需写入", millivolts, desired, queued);
+        }
+
+        Throttle();
+        if (!WriteWordRaw(DesiredVoltageRegister, (ushort)millivolts) ||
+            !WriteWordRaw(QueuedVoltageRegister, (ushort)millivolts) ||
+            !WriteThrough(PendingVoltageRegister, (byte)(pending.Value | 0x02), forceI2ec: true))
+        {
+            return new EcVoltageWriteResult(false, "电压杠杆写入失败", millivolts, desired, queued);
+        }
+
+        if (waitForFirmwareCycle)
+        {
+            // D10 WAIT for a user-visible setting transition.
+            Thread.Sleep(1000);
+        }
+
+        Throttle();
+        ushort? verifiedDesired = ReadWordRaw(DesiredVoltageRegister, forceI2ec: true);
+        ushort? verifiedQueued = ReadWordRaw(QueuedVoltageRegister, forceI2ec: true);
+        bool verified = verifiedDesired == millivolts && verifiedQueued == millivolts;
+        return new EcVoltageWriteResult(
+            verified,
+            verified ? "电压杠杆已验证" : "电压杠杆回读不符",
+            millivolts,
+            verifiedDesired,
+            verifiedQueued);
+    }
+
+    public (ushort? DesiredMillivolts, ushort? QueuedMillivolts) ReadVoltageLever()
+    {
+        lock (accessGate)
+        {
+            if (disposed || !i2ecTrusted)
+            {
+                return (null, null);
+            }
+
+            Throttle();
+            return (
+                ReadWordRaw(DesiredVoltageRegister, forceI2ec: true),
+                ReadWordRaw(QueuedVoltageRegister, forceI2ec: true));
+        }
+    }
+
+    /// <summary>Reads the EC power-source status bit without writing it.</summary>
+    public bool? ReadAdapterOnline()
+    {
+        lock (accessGate)
+        {
+            if (disposed)
+            {
+                return null;
+            }
+
+            Throttle();
+            byte? raw = ReadThroughRaw(PowerSourceRegister);
+            return raw.HasValue ? (raw.Value & 0x01) != 0 : null;
+        }
     }
 
     public bool IsChargeGateEnabled()
     {
-        byte? gate = ReadByte(GateStatusRegister);
-        return gate.HasValue && (gate.Value & 0x04) != 0;
+        return ReadChargeLimitState().GateEnabled;
+    }
+
+    /// <summary>Reads the gate status without ever treating it as writable.</summary>
+    public byte? ReadChargeGateStatus()
+    {
+        lock (accessGate)
+        {
+            if (disposed)
+            {
+                return null;
+            }
+
+            Throttle();
+            return ReadThroughRaw(GateStatusRegister, forceI2ec: i2ecTrusted);
+        }
+    }
+
+    public ChargeLimitState ReadChargeLimitState()
+    {
+        lock (accessGate)
+        {
+            if (disposed)
+            {
+                return new ChargeLimitState(null, false, false, null, null, null);
+            }
+
+            Throttle();
+            bool forceI2ec = i2ecTrusted;
+            byte? target = ReadThroughRaw(ChargeTargetRegister, forceI2ec);
+            byte? trigger = ReadThroughRaw(ChargeGateTriggerRegister, forceI2ec);
+            byte? gate = ReadThroughRaw(GateStatusRegister, forceI2ec);
+            return new ChargeLimitState(
+                target.HasValue ? (byte)(target.Value & 0x7F) : null,
+                trigger == 0x04,
+                gate.HasValue && (gate.Value & 0x04) != 0,
+                target,
+                trigger,
+                gate);
+        }
     }
 
     /// <summary>读取当前充电策略档位（0x07A6 bits5:4）。</summary>
@@ -319,33 +659,38 @@ public sealed class EcBackend : IDisposable
     /// </summary>
     public EcWriteResult SetChargeStrategy(byte strategyBits)
     {
-        if (strategyBits > 3)
+        if (strategyBits > 2)
         {
             return new EcWriteResult(false, "充电策略档位无效", null, null);
         }
 
-        byte? apExist = ReadByte(ApExistFlagRegister);
-        if (!apExist.HasValue || (apExist.Value & 0x01) == 0)
+        return ExecuteWriteTransaction(() =>
         {
-            return new EcWriteResult(false, "适配器不在线（ApExist=0），拒绝修改充电策略", null, apExist);
-        }
+            EcWriteResult apResult = EnsureApExistCore();
+            if (!apResult.Success)
+            {
+                return apResult;
+            }
 
-        byte? current = ReadByte(ChargeStrategyRegister);
-        if (!current.HasValue)
-        {
-            return new EcWriteResult(false, "读取充电策略失败", strategyBits, null);
-        }
+            Throttle();
+            byte? current = ReadThroughRaw(ChargeStrategyRegister);
+            if (!current.HasValue)
+            {
+                return new EcWriteResult(false, "读取充电策略失败", strategyBits, null);
+            }
 
-        byte target = (byte)((current.Value & 0xCF) | (strategyBits << 4));
-        if (target == current.Value)
-        {
-            return new EcWriteResult(true, "充电策略已是目标档位", strategyBits, current.Value);
-        }
+            // Keep every unrelated bit (notably the touchpad LED bit 3).
+            byte target = (byte)((current.Value & 0xCF) | (strategyBits << 4));
+            if (target == current.Value)
+            {
+                return new EcWriteResult(true, "充电策略已是目标档位", strategyBits, current.Value);
+            }
 
-        EcWriteResult result = SafeWriteByte(ChargeStrategyRegister, target);
-        return result.Success
-            ? new EcWriteResult(true, $"充电策略已设为档位 {strategyBits}（位域 0x{target:X2}）", target, result.Actual)
-            : result;
+            EcWriteResult result = SafeWriteByteCore(ChargeStrategyRegister, target);
+            return result.Success
+                ? new EcWriteResult(true, $"充电策略已设为档位 {strategyBits}（位域 0x{target:X2}）", target, result.Actual)
+                : result;
+        });
     }
 
     /// <summary>读取性能模式字节（0x0751）。</summary>
@@ -365,23 +710,30 @@ public sealed class EcBackend : IDisposable
             return new EcWriteResult(false, "性能模式值无效", null, null);
         }
 
-        byte? current = ReadByte(PerformanceModeRegister);
-        if (current == mode)
+        return ExecuteWriteTransaction(() =>
         {
-            return new EcWriteResult(true, "性能模式已是目标档位", mode, current);
-        }
+            EcWriteResult apResult = EnsureApExistCore();
+            if (!apResult.Success)
+            {
+                return apResult;
+            }
 
-        EcWriteResult result = SafeWriteByte(PerformanceModeRegister, mode);
-        if (result.Success)
-        {
-            return result;
-        }
+            Throttle();
+            byte? current = ReadThroughRaw(PerformanceModeRegister);
+            if (current == mode)
+            {
+                return new EcWriteResult(true, "性能模式已是目标档位", mode, current);
+            }
 
-        return new EcWriteResult(
-            false,
-            "性能模式写入未生效（可能处于电池模式，仅插电生效）或写入被拒绝",
-            mode,
-            result.Actual);
+            EcWriteResult result = SafeWriteByteCore(PerformanceModeRegister, mode);
+            return result.Success
+                ? result
+                : new EcWriteResult(
+                    false,
+                    "性能模式写入未生效（可能处于电池模式，仅插电生效）或写入被拒绝",
+                    mode,
+                    result.Actual);
+        });
     }
 
     /// <summary>
@@ -390,10 +742,16 @@ public sealed class EcBackend : IDisposable
     /// </summary>
     public (bool ApExist, bool CustomGateEnabled) ReadPlGate()
     {
-        byte? apExist = ReadByte(ApExistFlagRegister);
-        byte? customGate = ReadByte(CustomGateRegister);
-        return (apExist.HasValue && (apExist.Value & 0x01) != 0,
-                customGate.HasValue && (customGate.Value & 0x40) != 0);
+        lock (accessGate)
+        {
+            if (disposed)
+            {
+                return (false, false);
+            }
+
+            Throttle();
+            return ReadPlGateCore();
+        }
     }
 
     /// <summary>
@@ -403,37 +761,32 @@ public sealed class EcBackend : IDisposable
     /// </summary>
     public EcWriteResult EnablePlGate()
     {
-        byte? apExist = ReadByte(ApExistFlagRegister);
-        if (!apExist.HasValue)
+        return ExecuteWriteTransaction(() =>
         {
-            return new EcWriteResult(false, "读取 ApExist 失败", null, null);
-        }
-
-        if ((apExist.Value & 0x01) == 0)
-        {
-            EcWriteResult result = SafeWriteByte(ApExistFlagRegister, (byte)(apExist.Value | 0x01));
-            if (!result.Success)
+            EcWriteResult apResult = EnsureApExistCore();
+            if (!apResult.Success)
             {
-                return new EcWriteResult(false, $"启用 ApExist 失败：{result.Message}", null, null);
+                return apResult;
             }
-        }
 
-        byte? customGate = ReadByte(CustomGateRegister);
-        if (!customGate.HasValue)
-        {
-            return new EcWriteResult(false, "读取 Custom 门控失败", null, null);
-        }
-
-        if ((customGate.Value & 0x40) == 0)
-        {
-            EcWriteResult result = SafeWriteByte(CustomGateRegister, (byte)(customGate.Value | 0x40));
-            if (!result.Success)
+            Throttle();
+            byte? customGate = ReadThroughRaw(CustomGateRegister);
+            if (!customGate.HasValue)
             {
-                return new EcWriteResult(false, $"启用 Custom 门控失败：{result.Message}", null, null);
+                return new EcWriteResult(false, "读取 Custom 门控失败", null, null);
             }
-        }
 
-        return new EcWriteResult(true, "PL 门控已启用（ApExist + CustomerModeLight）", null, null);
+            if ((customGate.Value & 0x40) == 0)
+            {
+                EcWriteResult result = SafeWriteByteCore(CustomGateRegister, (byte)(customGate.Value | 0x40));
+                if (!result.Success)
+                {
+                    return new EcWriteResult(false, $"启用 Custom 门控失败：{result.Message}", null, null);
+                }
+            }
+
+            return new EcWriteResult(true, "PL 门控已启用（ApExist + CustomerModeLight）", null, null);
+        });
     }
 
     /// <summary>
@@ -455,38 +808,55 @@ public sealed class EcBackend : IDisposable
             return new EcWriteResult(false, "没有需要写入的 PL 值", null, null);
         }
 
-        (bool apExist, bool customGate) = ReadPlGate();
-        if (!apExist)
+        return ExecuteWriteTransaction(() =>
         {
-            return new EcWriteResult(false, "ApExist 不在线（0x0741.bit0=0），PL 门控不满足（可先启用门控）", null, null);
-        }
-
-        if (!customGate)
-        {
-            return new EcWriteResult(false, "Custom 门控未启用（0x0727.bit6=0），PL 写入被拒绝（可先启用门控）", null, null);
-        }
-
-        byte? customGateRaw = ReadByte(CustomGateRegister);
-        bool pl4Double = customGateRaw.HasValue && (customGateRaw.Value & 0x80) != 0;
-        byte pl4Value = pl4.HasValue ? (byte)(pl4Double ? Math.Max(0, pl4.Value / 2) : pl4.Value) : (byte)0;
-
-        (ushort address, byte value)[] writes =
-        {
-            (PlOverrideBaseRegister, (byte)(pl1 ?? 0)),
-            ((ushort)(PlOverrideBaseRegister + 1), (byte)(pl2 ?? 0)),
-            ((ushort)(PlOverrideBaseRegister + 2), pl4Value),
-        };
-
-        foreach ((ushort address, byte value) in writes)
-        {
-            EcWriteResult result = SafeWriteByte(address, value);
-            if (!result.Success)
+            (bool apExist, bool customGate) = ReadPlGateCore();
+            if (!apExist)
             {
-                return new EcWriteResult(false, $"PL 写入失败 @0x{address:X3}：{result.Message}", value, result.Actual);
+                return new EcWriteResult(false, "ApExist 不在线（0x0741.bit0=0），PL 门控不满足（可先启用门控）", null, null);
             }
-        }
 
-        return new EcWriteResult(true, $"PL override 已应用（PL1={pl1?.ToString() ?? "跟随BIOS"}，PL2={pl2?.ToString() ?? "跟随BIOS"}，PL4={pl4?.ToString() ?? "跟随BIOS"}{(pl4Double ? "，双倍标志=1 已÷2" : "")}）", null, null);
+            if (!customGate)
+            {
+                return new EcWriteResult(false, "Custom 门控未启用（0x0727.bit6=0），PL 写入被拒绝（可先启用门控）", null, null);
+            }
+
+            Throttle();
+            byte? customGateRaw = ReadThroughRaw(CustomGateRegister);
+            if (!customGateRaw.HasValue)
+            {
+                return new EcWriteResult(false, "读取 PL4 双倍标志失败", null, null);
+            }
+
+            bool pl4Double = (customGateRaw.Value & 0x80) != 0;
+            List<(ushort Address, byte Value)> writes = new();
+            if (pl1.HasValue)
+            {
+                writes.Add((PlOverrideBaseRegister, (byte)pl1.Value));
+            }
+
+            if (pl2.HasValue)
+            {
+                writes.Add(((ushort)(PlOverrideBaseRegister + 1), (byte)pl2.Value));
+            }
+
+            if (pl4.HasValue)
+            {
+                byte pl4Value = (byte)(pl4Double ? Math.Max(0, pl4.Value / 2) : pl4.Value);
+                writes.Add(((ushort)(PlOverrideBaseRegister + 2), pl4Value));
+            }
+
+            foreach ((ushort address, byte value) in writes)
+            {
+                EcWriteResult result = SafeWriteByteCore(address, value);
+                if (!result.Success)
+                {
+                    return new EcWriteResult(false, $"PL 写入失败 @0x{address:X3}：{result.Message}", value, result.Actual);
+                }
+            }
+
+            return new EcWriteResult(true, $"PL override 已应用（PL1={pl1?.ToString() ?? "保持不变"}，PL2={pl2?.ToString() ?? "保持不变"}，PL4={pl4?.ToString() ?? "保持不变"}{(pl4Double ? "，双倍标志=1 已÷2" : "")}）", null, null);
+        });
     }
 
     /// <summary>读取 TCC 完整字节（0x0786）。</summary>
@@ -514,14 +884,24 @@ public sealed class EcBackend : IDisposable
             }
         }
 
-        byte value = enable ? (byte)((targetCelsius!.Value & 0x7F) | 0x80) : (byte)0x00;
-        byte? current = ReadByte(TccRegister);
-        if (current == value)
+        return ExecuteWriteTransaction(() =>
         {
-            return new EcWriteResult(true, "TCC 已是目标状态", value, current);
-        }
+            EcWriteResult apResult = EnsureApExistCore();
+            if (!apResult.Success)
+            {
+                return apResult;
+            }
 
-        return SafeWriteByte(TccRegister, value);
+            byte value = enable ? (byte)((targetCelsius!.Value & 0x7F) | 0x80) : (byte)0x00;
+            Throttle();
+            byte? current = ReadThroughRaw(TccRegister);
+            if (current == value)
+            {
+                return new EcWriteResult(true, "TCC 已是目标状态", value, current);
+            }
+
+            return SafeWriteByteCore(TccRegister, value);
+        });
     }
 
     /// <summary>读取 FlexiCharge 持久化槽（0x0773）；0xFF 表示未格式化（stock 固件）。</summary>
@@ -530,59 +910,233 @@ public sealed class EcBackend : IDisposable
         return ReadByte(FlexiChargeSlotRegister);
     }
 
-    /// <summary>FlexiCharge 下限可用判定：有效位=1 且低限∈[1,95]（本机 0x0773=0xFF → False）。</summary>
+    /// <summary>FlexiCharge 下限可用判定：bit7 有效且低限 bits6:0∈[1,95]（本机 0x0773=0xFF → False）。</summary>
     public bool IsFlexiChargeLowerLimitAvailable()
     {
         byte? slot = ReadFlexiChargeSlot();
-        return slot.HasValue && slot.Value != 0xFF && slot.Value is >= 1 and <= 95;
+        return slot.HasValue && (slot.Value & 0x80) != 0 && (slot.Value & 0x7F) is >= 1 and <= 95;
     }
 
     public EcSnapshot ReadSnapshot()
     {
-        ushort? rawCurrent = ReadWordLittleEndian(0x0434);
-        ushort? rawVoltage = ReadWordLittleEndian(0x0438);
-        int? currentMa = rawCurrent.HasValue ? ToSigned16(rawCurrent.Value) : null;
-        double? chargeWatts = currentMa.HasValue && rawVoltage.HasValue && currentMa.Value > 0
-            ? currentMa.Value * rawVoltage.Value / 1_000_000.0
-            : 0;
-
-        return new EcSnapshot(
-            ReadByte(0x04AB),
-            currentMa,
-            rawVoltage,
-            chargeWatts,
-            ReadWordLittleEndian(0x04A2),
-            ReadByte(0x043E),
-            ReadWordLittleEndian(0x0402),
-            ReadWordLittleEndian(0x0404),
-            ReadWordLittleEndian(0x04A6),
-            ReadByte(0x0494),
-            ReadByte(0x049F),
-            ReadByte(ChargeTargetRegister),
-            ReadByte(GateStatusRegister),
-            ReadByte(0x0741));
-    }
-
-    private byte? ReadThrough(ushort address)
-    {
-        return address <= LowAddressBoundary && HasAcpiChannel ? ReadAcpi(address) : ReadI2ec(address);
-    }
-
-    private bool WriteThrough(ushort address, byte value)
-    {
-        if (address > LowAddressBoundary && HasAcpiChannel && !i2ecTrusted)
+        lock (accessGate)
         {
-            LastError = $"High address 0x{address:X4} blocked because ACPIDriver is unsafe above 0x7FF";
+            if (disposed)
+            {
+                return EmptySnapshot();
+            }
+
+            // One complete monitor snapshot is one logical EC transaction.
+            // The 250 ms gate is applied between transactions, while the
+            // adjacent byte reads inside a word remain coherent and fast.
+            Throttle();
+            ushort? rawCurrent = ReadWordRaw(0x0434);
+            ushort? rawVoltage = ReadWordRaw(0x0438);
+            int? currentMa = rawCurrent.HasValue ? ToSigned16(rawCurrent.Value) : null;
+            double? chargeWatts = CalculateChargeWatts(currentMa, rawVoltage);
+
+            return new EcSnapshot(
+                NormalizeRsoc(ReadThroughRaw(0x04AB)),
+                currentMa,
+                rawVoltage,
+                chargeWatts,
+                ReadWordRaw(0x04A2),
+                ReadThroughRaw(0x043E),
+                ReadWordRaw(0x0402),
+                ReadWordRaw(0x0404),
+                ReadWordRaw(0x04A6),
+                ReadThroughRaw(0x0494),
+                ReadThroughRaw(0x049F),
+                ReadThroughRaw(ChargeTargetRegister),
+                ReadThroughRaw(GateStatusRegister),
+                ReadThroughRaw(ApExistFlagRegister),
+                ReadThroughRaw(PowerSourceRegister));
+        }
+    }
+
+    /// <summary>
+    /// Fast, I2EC-only sample for the 250 ms power-guard loop.  The full UI
+    /// snapshot contains many informational fields and must not be used by a
+    /// control loop: doing so would turn the intended 250 ms cadence into a
+    /// multi-second sequence of unrelated reads.
+    /// </summary>
+    public EcSnapshot ReadPowerGuardSnapshot()
+    {
+        lock (accessGate)
+        {
+            if (disposed || !i2ecTrusted)
+            {
+                throw new InvalidOperationException("I2EC is unavailable or no longer trusted");
+            }
+
+            Throttle();
+            ushort? rawCurrent = ReadWordRaw(0x0434, forceI2ec: true);
+            ushort? rawVoltage = ReadWordRaw(0x0438, forceI2ec: true);
+            int? currentMa = rawCurrent.HasValue ? ToSigned16(rawCurrent.Value) : null;
+            return new EcSnapshot(
+                NormalizeRsoc(ReadThroughRaw(0x04AB, forceI2ec: true)),
+                currentMa,
+                rawVoltage,
+                CalculateChargeWatts(currentMa, rawVoltage),
+                ReadWordRaw(0x04A2, forceI2ec: true),
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                ReadThroughRaw(ApExistFlagRegister, forceI2ec: true),
+                ReadThroughRaw(PowerSourceRegister, forceI2ec: true));
+        }
+    }
+
+    private byte? ReadThroughRaw(ushort address, bool forceI2ec = false)
+    {
+        if (address > LowAddressBoundary && !i2ecTrusted)
+        {
+            // High-address reads are just as untrustworthy as high-address
+            // writes until the independent I2EC/ACPI comparison passes.
+            // SelfValidateCore calls ReadI2ec directly for the probe itself.
+            return null;
+        }
+
+        if (!forceI2ec && address <= LowAddressBoundary && HasAcpiChannel)
+        {
+            return ReadAcpi(address);
+        }
+
+        return ReadI2ec(address);
+    }
+
+    private ushort? ReadWordRaw(ushort address, bool forceI2ec = false)
+    {
+        byte? low = ReadThroughRaw(address, forceI2ec);
+        byte? high = ReadThroughRaw((ushort)(address + 1), forceI2ec);
+        return low.HasValue && high.HasValue
+            ? (ushort)(low.Value | (high.Value << 8))
+            : null;
+    }
+
+    private bool WriteWordRaw(ushort address, ushort value)
+    {
+        return WriteThrough(address, (byte)value, forceI2ec: true) &&
+               WriteThrough((ushort)(address + 1), (byte)(value >> 8), forceI2ec: true);
+    }
+
+    private bool WriteThrough(
+        ushort address,
+        byte value,
+        bool forceI2ec = false,
+        bool allowChargeLimitSequence = false)
+    {
+        if (!IsWritePolicyAllowed(address, value, allowChargeLimitSequence, out string policyError))
+        {
+            LastError = policyError;
+            return false;
+        }
+
+        if (address > LowAddressBoundary || forceI2ec)
+        {
+            if (!i2ecTrusted)
+            {
+                LastError = $"EC address 0x{address:X4} blocked because I2EC is untrusted";
+                return false;
+            }
+
+            return WriteI2ec(address, value);
+        }
+
+        if (HasAcpiChannel)
+        {
+            return WriteAcpi(address, value);
+        }
+
+        if (i2ecTrusted)
+        {
+            return WriteI2ec(address, value);
+        }
+
+        LastError = $"EC address 0x{address:X4} has no usable channel";
+        return false;
+    }
+
+    /// <summary>
+    /// Read-only policy query used by diagnostics.  It intentionally does not
+    /// open a device or attempt a write.
+    /// </summary>
+    public bool IsWritePolicyAllowed(ushort address, byte value, out string reason)
+    {
+        return IsWritePolicyAllowed(address, value, allowChargeLimitSequence: false, out reason);
+    }
+
+    /// <summary>
+    /// Read-only channel/policy check.  Unlike SafeWriteByte this method never
+    /// opens a transaction and never touches the EC; it is suitable for the
+    /// safety-check diagnostic command.
+    /// </summary>
+    public bool CanWriteAddress(ushort address, byte value, out string reason)
+    {
+        if (!IsWritePolicyAllowed(address, value, out reason))
+        {
             return false;
         }
 
         if (address > LowAddressBoundary && !i2ecTrusted)
         {
-            LastError = $"High address 0x{address:X4} blocked because I2EC is untrusted";
+            reason = $"高地址 0x{address:X4} 需要已验证的 I2EC 通道";
             return false;
         }
 
-        return address <= LowAddressBoundary && HasAcpiChannel ? WriteAcpi(address, value) : WriteI2ec(address, value);
+        if (address <= LowAddressBoundary && !HasAcpiChannel && !i2ecTrusted)
+        {
+            reason = $"地址 0x{address:X4} 没有可用 EC 通道";
+            return false;
+        }
+
+        reason = string.Empty;
+        return true;
+    }
+
+    private static bool IsWritePolicyAllowed(
+        ushort address,
+        byte value,
+        bool allowChargeLimitSequence,
+        out string reason)
+    {
+        if (address is PowerSourceRegister or GateStatusRegister or StatusRegister)
+        {
+            reason = $"禁止写入状态寄存器 0x{address:X4}";
+            return false;
+        }
+
+        if (address == TccRegister && value == 0x80)
+        {
+            reason = "禁止写入裸 0x80（TCC 目标为 0 的危险状态）";
+            return false;
+        }
+
+        if (address == FlexiChargeSlotRegister || address == 0x07D0)
+        {
+            reason = "未实现 FlexiCharge 固件能力，禁止写入充电下限槽";
+            return false;
+        }
+
+        if (address is StoredLimitRegister or FirmwareCounterRegister or QueuedCurrentRegister or (ushort)(QueuedCurrentRegister + 1))
+        {
+            reason = $"地址 0x{address:X4} 属于已排除/不安全方案，禁止写入";
+            return false;
+        }
+
+        if (!allowChargeLimitSequence && address is ChargeTargetRegister or ChargeGateTriggerRegister)
+        {
+            reason = $"禁止单独写入充电上限寄存器 0x{address:X4}；必须使用已验证的两步事务";
+            return false;
+        }
+
+        reason = string.Empty;
+        return true;
     }
 
     private byte? ReadAcpi(ushort address)
@@ -700,9 +1254,102 @@ public sealed class EcBackend : IDisposable
     {
         lock (accessGate)
         {
-            powerCooldownUntil = DateTime.UtcNow.AddSeconds(Math.Clamp(seconds, 5, 20));
+            DateTime requestedUntil = DateTime.UtcNow.AddSeconds(Math.Clamp(seconds, 5, 20));
+            if (requestedUntil > powerCooldownUntil)
+            {
+                powerCooldownUntil = requestedUntil;
+            }
         }
     }
+
+    private EcWriteResult EnsureApExistCore()
+    {
+        Throttle();
+        byte? apExist = ReadThroughRaw(ApExistFlagRegister);
+        if (!apExist.HasValue)
+        {
+            return new EcWriteResult(false, "读取 ApExist 失败", null, null);
+        }
+
+        if ((apExist.Value & 0x01) != 0)
+        {
+            return new EcWriteResult(true, "ApExist 已置位", 0x01, apExist);
+        }
+
+        EcWriteResult result = SafeWriteByteCore(
+            ApExistFlagRegister,
+            (byte)(apExist.Value | 0x01));
+        return result.Success
+            ? new EcWriteResult(true, "ApExistFlag 已置位", 0x01, result.Actual)
+            : new EcWriteResult(false, $"启用 ApExist 失败：{result.Message}", 0x01, result.Actual);
+    }
+
+    private (bool ApExist, bool CustomGateEnabled) ReadPlGateCore()
+    {
+        byte? apExist = ReadThroughRaw(ApExistFlagRegister);
+        byte? customGate = ReadThroughRaw(CustomGateRegister);
+        return (
+            apExist.HasValue && (apExist.Value & 0x01) != 0,
+            customGate.HasValue && (customGate.Value & 0x40) != 0);
+    }
+
+    private T ExecuteWriteTransaction<T>(Func<T> action)
+    {
+        if (disposed)
+        {
+            throw new ObjectDisposedException(nameof(EcBackend));
+        }
+
+        writeQueue.Wait();
+        try
+        {
+            lock (accessGate)
+            {
+                if (disposed)
+                {
+                    throw new ObjectDisposedException(nameof(EcBackend));
+                }
+
+                return action();
+            }
+        }
+        finally
+        {
+            writeQueue.Release();
+        }
+    }
+
+    private static double? CalculateChargeWatts(int? currentMa, ushort? voltageMv)
+    {
+        if (!currentMa.HasValue || !voltageMv.HasValue)
+        {
+            return null;
+        }
+
+        return currentMa.Value > 0
+            ? currentMa.Value * voltageMv.Value / 1_000_000.0
+            : 0D;
+    }
+
+    private static byte? NormalizeRsoc(byte? value) =>
+        value is >= 0 and <= 100 ? value : null;
+
+    private static EcSnapshot EmptySnapshot() => new(
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null);
 
     private bool TryDeviceIoControl(SafeFileHandle handle, uint ioctl, byte[] input, byte[] output)
     {
@@ -743,13 +1390,43 @@ public sealed class EcBackend : IDisposable
         winRing0Handle?.Dispose();
         acpiHandle = null;
         winRing0Handle = null;
+        handlesReady = false;
         i2ecTrusted = false;
     }
 
     public void Dispose()
     {
-        DisposeHandles();
-        writeQueue.Dispose();
+        bool shouldDisposeQueue;
+        lock (accessGate)
+        {
+            if (disposed)
+            {
+                return;
+            }
+
+            disposed = true;
+            shouldDisposeQueue = true;
+        }
+
+        // Wait for an in-flight write transaction before closing device
+        // handles.  Do not hold accessGate while waiting: the transaction
+        // needs that lock to finish.
+        writeQueue.Wait();
+        try
+        {
+            lock (accessGate)
+            {
+                DisposeHandles();
+            }
+        }
+        finally
+        {
+            writeQueue.Release();
+            if (shouldDisposeQueue)
+            {
+                writeQueue.Dispose();
+            }
+        }
     }
 }
 

@@ -29,7 +29,7 @@ public sealed class PowerGuardOptions
     public double IdleWatts { get; init; } = 20D;
     public double ScaleWatts { get; init; } = 25D;
     /// <summary>可选 SOC 兜底：RSOC 达到该值即停充（两步触发 gate 之外的双保险）。null=不启用。</summary>
-    public byte? SocLimitPercent { get; init; }
+    public byte? SocLimitPercent { get; set; }
     /// <summary>电池温度保护：超过该温度（°C）主动停充。</summary>
     public double TemperatureLimitCelsius { get; init; } = 50D;
     /// <summary>温度恢复阈值（°C）：低于该值才允许恢复充电（滞回）。</summary>
@@ -46,6 +46,7 @@ public sealed class PowerGuard : IDisposable
     private readonly EcBackend backend;
     private readonly PowerGuardOptions options;
     private readonly CancellationTokenSource cancellation = new();
+    private readonly SemaphoreSlim lifecycleGate = new(1, 1);
     private readonly object stateLock = new();
     private Task? worker;
     private GuardChargeState chargeState = GuardChargeState.Charging;
@@ -53,6 +54,8 @@ public sealed class PowerGuard : IDisposable
     private double previousIdleTime;
     private PowerGuardReport latestReport = new(PowerGuardState.Stopped, 0, 0, 0, 0, null, "未启动");
     private int consecutiveFailures;
+    private bool disposed;
+    private bool stoppedAndRestored;
 
     public PowerGuard(EcBackend backend, PowerGuardOptions? options = null)
     {
@@ -94,51 +97,125 @@ public sealed class PowerGuard : IDisposable
         }
     }
 
-    public bool IsRunning => worker is not null && !worker.IsCompleted;
+    public (double HysteresisWatts, int SampleIntervalMs) Timing =>
+        (options.HysteresisWatts, Math.Max(EcBackend.MinimumAccessIntervalMs, options.SampleIntervalMs));
+
+    /// <summary>
+    /// Updates the optional SOC fallback without restarting the guard.  A
+    /// slider commit in the main window must update this value; otherwise the
+    /// running guard would silently continue enforcing the previous target.
+    /// </summary>
+    public void SetSocLimitPercent(byte? percent)
+    {
+        lock (stateLock)
+        {
+            options.SocLimitPercent = percent is >= 20 and < 100 ? percent : null;
+        }
+    }
+
+    public void MarkConfigurationChanged()
+    {
+        lock (stateLock)
+        {
+            // Force the next pass to re-evaluate the threshold from the
+            // current telemetry rather than carrying a stale transition.
+            if (chargeState == GuardChargeState.StoppedByGuard)
+            {
+                latestReport = latestReport with { Message = "配置已更新，正在重新评估守护条件" };
+            }
+        }
+    }
+
+    public bool IsRunning
+    {
+        get
+        {
+            lock (stateLock)
+            {
+                return worker is not null && !worker.IsCompleted;
+            }
+        }
+    }
 
     public async Task<bool> StartAsync()
     {
-        if (!backend.IsI2ecTrusted)
+        await lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            latestReport = new PowerGuardReport(PowerGuardState.Stopped, 0, 0, 0, 0, null, "I2EC 自校验未通过，守护拒绝启动");
-            return false;
-        }
+            if (disposed || cancellation.IsCancellationRequested)
+            {
+                latestReport = new PowerGuardReport(PowerGuardState.Stopped, 0, 0, 0, 0, null, "守护对象已停止，不能重复启动");
+                return false;
+            }
 
-        if (IsRunning)
-        {
+            if (!backend.IsI2ecTrusted)
+            {
+                latestReport = new PowerGuardReport(PowerGuardState.Stopped, 0, 0, 0, 0, null, "I2EC 自校验未通过，守护拒绝启动");
+                return false;
+            }
+
+            if (IsRunning)
+            {
+                return true;
+            }
+
+            // Startup is read-only with respect to the voltage lever.  The
+            // first sample decides whether a stale stop-voltage residue needs
+            // rescue, avoiding an unconditional write that could disturb the
+            // native SOC gate.
+
+            chargeState = GuardChargeState.Charging;
+            stoppedAndRestored = false;
+            latestReport = new PowerGuardReport(PowerGuardState.Running, 0, 0, 0, 0, null, "守护已启动");
+            worker = Task.Run(() => RunAsync(cancellation.Token));
             return true;
         }
-
-        if (!await RestoreNormalVoltageAsync())
+        finally
         {
-            return false;
+            lifecycleGate.Release();
         }
-
-        chargeState = GuardChargeState.Charging;
-        latestReport = new PowerGuardReport(PowerGuardState.Running, 0, 0, 0, 0, null, "守护已启动");
-        worker = Task.Run(() => RunAsync(cancellation.Token));
-        return true;
     }
 
     public async Task StopAsync()
     {
-        cancellation.Cancel();
-        Task current = worker ?? Task.CompletedTask;
+        await lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            await current;
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception exception)
-        {
-            latestReport = new PowerGuardReport(PowerGuardState.WaitingForRescue, 0, 0, 0, 0, null, $"守护停止异常：{exception.Message}");
-        }
+            if (disposed)
+            {
+                return;
+            }
 
-        worker = null;
-        await RestoreNormalVoltageAsync();
-        latestReport = new PowerGuardReport(PowerGuardState.Stopped, 0, 0, 0, 0, null, "守护已停止，电压已恢复");
+            if (worker is null && cancellation.IsCancellationRequested)
+            {
+                return;
+            }
+
+            cancellation.Cancel();
+            Task current = worker ?? Task.CompletedTask;
+            try
+            {
+                await current.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception exception)
+            {
+                latestReport = new PowerGuardReport(PowerGuardState.WaitingForRescue, 0, 0, 0, 0, null, $"守护停止异常：{exception.Message}");
+            }
+
+            worker = null;
+            bool restored = await RestoreNormalVoltageAsync(forceKnownNormal: true).ConfigureAwait(false);
+            stoppedAndRestored = restored;
+            latestReport = restored
+                ? new PowerGuardReport(PowerGuardState.Stopped, 0, 0, 0, 0, null, "守护已停止，电压已恢复")
+                : new PowerGuardReport(PowerGuardState.WaitingForRescue, 0, 0, 0, 0, null, "守护已停止，但正常充电电压恢复失败");
+        }
+        finally
+        {
+            lifecycleGate.Release();
+        }
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -165,7 +242,7 @@ public sealed class PowerGuard : IDisposable
             stopwatch.Restart();
             try
             {
-                PowerGuardReport report = await SampleOnceAsync(cancellationToken);
+                PowerGuardReport report = await SampleOnceAsync(cancellationToken).ConfigureAwait(false);
                 lock (stateLock)
                 {
                     latestReport = report;
@@ -183,14 +260,26 @@ public sealed class PowerGuard : IDisposable
                 }
 
                 consecutiveFailures++;
+                // Keep the previous charge state.  A failed sample/write is
+                // not evidence that a stop transaction succeeded; switching
+                // to STOPPED here could make the next pass write a synthetic
+                // stop voltage without a validated trigger.  The report is
+                // already WaitingForRescue and the loop backs off before retry.
             }
 
+            int configuredInterval;
+            lock (stateLock)
+            {
+                configuredInterval = options.SampleIntervalMs;
+            }
+
+            int baseInterval = Math.Max(EcBackend.MinimumAccessIntervalMs, configuredInterval);
             int delay = consecutiveFailures == 0
-                ? options.SampleIntervalMs
-                : Math.Min(options.SampleIntervalMs << Math.Min(consecutiveFailures, 4), 4000);
+                ? baseInterval
+                : Math.Min(baseInterval << Math.Min(consecutiveFailures, 4), 4000);
             int elapsed = (int)stopwatch.ElapsedMilliseconds;
             delay = Math.Max(0, delay - elapsed);
-            await Task.Delay(delay, cancellationToken);
+            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
             if (consecutiveFailures > 0 && !cancellationToken.IsCancellationRequested)
             {
                 consecutiveFailures = 0;
@@ -198,11 +287,11 @@ public sealed class PowerGuard : IDisposable
         }
     }
 
-    private static double BatteryCelsius(EcSnapshot snapshot)
+    private static double? BatteryCelsius(EcSnapshot snapshot)
     {
         return snapshot.BatteryTemperatureTenthsKelvin.HasValue
-            ? snapshot.BatteryTemperatureTenthsKelvin.Value / 10.0 - 273.15
-            : 0;
+            ? snapshot.BatteryTemperatureTenthsKelvin.Value / 10.0 - 273.2
+            : null;
     }
 
     private async Task<PowerGuardReport> SampleOnceAsync(CancellationToken cancellationToken)
@@ -214,7 +303,10 @@ public sealed class PowerGuard : IDisposable
         previousCpuTime = currentTotalTime;
         previousIdleTime = currentIdleTime;
 
-        EcSnapshot snapshot = await Task.Run(backend.ReadSnapshot, cancellationToken);
+        // The guard must use the compact I2EC-only sample.  A full UI
+        // snapshot contains many informational reads and would make a 250 ms
+        // control loop impossible.
+        EcSnapshot snapshot = await Task.Run(backend.ReadPowerGuardSnapshot, cancellationToken).ConfigureAwait(false);
         double limitWatts;
         double hysteresisWatts;
         double temperatureLimit;
@@ -229,27 +321,81 @@ public sealed class PowerGuard : IDisposable
             socLimit = options.SocLimitPercent;
         }
 
-        double systemWatts = options.IdleWatts + options.ScaleWatts * cpuUtilization;
-        double chargeWatts = snapshot.ChargeWatts ?? 0D;
+        if (!snapshot.VoltageMv.HasValue || !snapshot.CurrentMa.HasValue || !snapshot.ChargeWatts.HasValue ||
+            !snapshot.BatteryTemperatureTenthsKelvin.HasValue || !snapshot.Rsoc.HasValue ||
+            !snapshot.PowerSourceRaw.HasValue)
+        {
+            throw new InvalidOperationException("电池电压/电流遥测不完整，守护进入救援等待");
+        }
+
+        double idleWatts;
+        double scaleWatts;
+        lock (stateLock)
+        {
+            idleWatts = options.IdleWatts;
+            scaleWatts = options.ScaleWatts;
+        }
+
+        double systemWatts = idleWatts + scaleWatts * cpuUtilization;
+        double chargeWatts = snapshot.ChargeWatts.Value;
         double totalWatts = systemWatts + chargeWatts;
-        double batteryCelsius = BatteryCelsius(snapshot);
-        byte currentSoc = snapshot.Rsoc ?? 0;
+        double? batteryCelsius = BatteryCelsius(snapshot);
+        byte? currentSoc = snapshot.Rsoc;
+        bool adapterOnline = (snapshot.PowerSourceRaw.Value & 0x01) != 0;
         GuardChargeState nextState;
         string message;
 
         if (chargeState == GuardChargeState.Charging)
         {
-            bool overPower = totalWatts > limitWatts;
-            bool overSoc = socLimit.HasValue && currentSoc >= socLimit.Value;
-            bool overTemp = batteryCelsius >= temperatureLimit;
-            if (overPower || overSoc || overTemp)
+            // v3.2 rescue: if a previous instance left a stop-voltage residue,
+            // restore the known normal target before evaluating fresh power.
+            (ushort? desired, ushort? queued) = await Task.Run(backend.ReadVoltageLever, cancellationToken).ConfigureAwait(false);
+            if (adapterOnline && (!desired.HasValue || !queued.HasValue))
             {
-                await SetVoltageAsync((snapshot.VoltageMv ?? 0) - StopMarginMillivolts, cancellationToken);
+                throw new InvalidOperationException("电压杠杆回读失败，拒绝执行停充决策");
+            }
+
+            if (adapterOnline && ((desired.HasValue && desired.Value < 16000) ||
+                (queued.HasValue && queued.Value < 16000)))
+            {
+                if (!await RestoreNormalVoltageAsync().ConfigureAwait(false))
+                {
+                    throw new InvalidOperationException("检测到停充残留，但正常充电电压恢复失败");
+                }
+            }
+
+            // The voltage lever is meaningful only during an active adapter
+            // session.  On battery power it must never write a synthetic
+            // stop voltage.
+            bool overPower = adapterOnline && totalWatts > limitWatts;
+            // If a configured safety sensor disappears, fail closed instead
+            // of converting the missing value to zero.
+            bool overSoc = socLimit.HasValue &&
+                           (!currentSoc.HasValue || currentSoc.Value >= socLimit.Value);
+            bool overTemp = adapterOnline && (!batteryCelsius.HasValue || batteryCelsius.Value >= temperatureLimit);
+            if (adapterOnline && (overPower || overSoc || overTemp))
+            {
+                int stoppedTarget = snapshot.VoltageMv.Value - StopMarginMillivolts;
+                if (stoppedTarget < 8000)
+                {
+                    throw new InvalidOperationException("电池电压异常，拒绝生成停充目标");
+                }
+
+                EcVoltageWriteResult voltageResult = await SetVoltageAsync(stoppedTarget, cancellationToken).ConfigureAwait(false);
+                if (!voltageResult.Success)
+                {
+                    throw new InvalidOperationException(voltageResult.Message);
+                }
+
                 nextState = GuardChargeState.StoppedByGuard;
                 string reason = overTemp
-                    ? $"电池温度 {batteryCelsius:F1}°C 超过 {temperatureLimit:F0}°C"
+                    ? batteryCelsius.HasValue
+                        ? $"电池温度 {batteryCelsius.Value:F1}°C 超过 {temperatureLimit:F0}°C"
+                        : "电池温度遥测不可用"
                     : overSoc
-                        ? $"电量 {currentSoc}% 达到 SOC 上限 {socLimit}%"
+                        ? currentSoc.HasValue
+                            ? $"电量 {currentSoc.Value}% 达到 SOC 上限 {socLimit}%"
+                            : "电量遥测不可用，保持停充"
                         : $"总功耗 {totalWatts:F1}W 超过 {limitWatts:F0}W";
                 message = $"STOP：{reason}";
             }
@@ -261,24 +407,52 @@ public sealed class PowerGuard : IDisposable
         }
         else
         {
-            // v3.1 修复：STOPPED 态无条件维持停充电压（固件 ~1s 覆盖，需每轮重写）。
-            if (snapshot.VoltageMv.HasValue && snapshot.VoltageMv.Value >= 8000)
+            if (!adapterOnline)
             {
-                int stoppedTarget = snapshot.VoltageMv.Value - StopMarginMillivolts;
-                ushort? currentDesired = await ReadWordAsync(DesiredVoltageRegister, cancellationToken);
-                ushort? currentQueued = await ReadWordAsync(QueuedVoltageRegister, cancellationToken);
-                if (currentDesired != stoppedTarget || currentQueued != stoppedTarget)
+                // Once the adapter is gone, the voltage lever must not be
+                // written at all.  Restore only if a previous stop left a
+                // residue; otherwise leave the EC alone and return to the
+                // idle/charging state machine.
+                if (!await RestoreNormalVoltageAsync().ConfigureAwait(false))
                 {
-                    await SetVoltageAsync(stoppedTarget, cancellationToken);
+                    throw new InvalidOperationException("适配器已断开，但正常充电电压恢复失败");
                 }
+
+                chargeState = GuardChargeState.Charging;
+                return new PowerGuardReport(
+                    PowerGuardState.Running,
+                    systemWatts,
+                    chargeWatts,
+                    totalWatts,
+                    cpuUtilization,
+                    snapshot.Rsoc,
+                    "适配器已断开，功率守护待机");
             }
 
-            bool powerOk = systemWatts < limitWatts - hysteresisWatts;
-            bool socOk = !socLimit.HasValue || currentSoc < socLimit.Value - 5; // 权威 v3 滞回 5%
-            bool tempOk = batteryCelsius < temperatureResume;
+            // v3.1 修复：STOPPED 态无条件维持停充电压（固件 ~1s 覆盖，需每轮重写）。
+            int stoppedTarget = snapshot.VoltageMv.Value - StopMarginMillivolts;
+            if (stoppedTarget < 8000)
+            {
+                throw new InvalidOperationException("电池电压异常，拒绝维持停充目标");
+            }
+
+            EcVoltageWriteResult holdResult = await MaintainVoltageAsync(stoppedTarget, cancellationToken).ConfigureAwait(false);
+            if (!holdResult.Success)
+            {
+                throw new InvalidOperationException(holdResult.Message);
+            }
+
+            bool powerOk = !adapterOnline || systemWatts < limitWatts - hysteresisWatts;
+            bool socOk = !socLimit.HasValue ||
+                         (currentSoc.HasValue && currentSoc.Value < socLimit.Value - 5); // v3 5% hysteresis
+            bool tempOk = !adapterOnline || (batteryCelsius.HasValue && batteryCelsius.Value < temperatureResume);
             if (powerOk && socOk && tempOk)
             {
-                await RestoreNormalVoltageAsync();
+                if (!await RestoreNormalVoltageAsync().ConfigureAwait(false))
+                {
+                    throw new InvalidOperationException("恢复正常充电电压失败");
+                }
+
                 nextState = GuardChargeState.Charging;
                 message = $"RESUME：系统功耗 {systemWatts:F1}W 低于 {limitWatts - hysteresisWatts:F0}W，温度/电量条件满足";
             }
@@ -286,9 +460,13 @@ public sealed class PowerGuard : IDisposable
             {
                 nextState = GuardChargeState.StoppedByGuard;
                 string holdReason = !tempOk
-                    ? $"电池温度 {batteryCelsius:F1}°C 未降至 {temperatureResume:F0}°C"
+                    ? batteryCelsius.HasValue
+                        ? $"电池温度 {batteryCelsius.Value:F1}°C 未降至 {temperatureResume:F0}°C"
+                        : "电池温度遥测不可用"
                     : !socOk
-                        ? $"电量 {currentSoc}% 仍高于 SOC 上限 {socLimit}%"
+                        ? currentSoc.HasValue
+                            ? $"电量 {currentSoc.Value}% 仍高于 SOC 上限 {socLimit}%"
+                            : "电量遥测不可用"
                         : $"系统功耗 {systemWatts:F1}W";
                 message = $"维持停充：{holdReason}";
             }
@@ -298,51 +476,34 @@ public sealed class PowerGuard : IDisposable
         return new PowerGuardReport(PowerGuardState.Running, systemWatts, chargeWatts, totalWatts, cpuUtilization, snapshot.Rsoc, message);
     }
 
-    private async Task<ushort?> ReadWordAsync(ushort address, CancellationToken cancellationToken)
+    private async Task<EcVoltageWriteResult> SetVoltageAsync(int millivolts, CancellationToken cancellationToken)
     {
-        return await Task.Run(() => backend.ReadWordLittleEndian(address), cancellationToken);
+        return await Task.Run(() => backend.SetVoltageLever(millivolts), cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task SetVoltageAsync(int? millivolts, CancellationToken cancellationToken)
+    private async Task<EcVoltageWriteResult> MaintainVoltageAsync(int millivolts, CancellationToken cancellationToken)
     {
-        if (millivolts is not int voltage || voltage is < 8000 or > ushort.MaxValue)
-        {
-            return;
-        }
-
-        await Task.Run(async () =>
-        {
-            await WriteOrThrowAsync(DesiredVoltageRegister, (byte)(voltage & 0xFF), "desired low");
-            await WriteOrThrowAsync((ushort)(DesiredVoltageRegister + 1), (byte)(voltage >> 8), "desired high");
-            await WriteOrThrowAsync(QueuedVoltageRegister, (byte)(voltage & 0xFF), "queued low");
-            await WriteOrThrowAsync((ushort)(QueuedVoltageRegister + 1), (byte)(voltage >> 8), "queued high");
-            byte? originalPending = backend.ReadByte(PendingTriggerRegister);
-            if (originalPending is null)
-            {
-                throw new InvalidOperationException("读取 pending 失败");
-            }
-
-            await WriteOrThrowAsync(PendingTriggerRegister, (byte)(originalPending.Value | 0x02), "pending trigger");
-        }, cancellationToken);
+        return await Task.Run(() => backend.MaintainVoltageLever(millivolts), cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task WriteOrThrowAsync(ushort address, byte value, string label)
-    {
-        EcWriteResult result = await backend.SafeWriteByteAsync(address, value);
-        if (!result.Success)
-        {
-            throw new InvalidOperationException($"写入 {label} 失败：{result.Message}");
-        }
-    }
-
-    private async Task<bool> RestoreNormalVoltageAsync()
+    private async Task<bool> RestoreNormalVoltageAsync(bool forceKnownNormal = false)
     {
         try
         {
-            ushort? desired = await ReadWordAsync(DesiredVoltageRegister, CancellationToken.None);
-            int normalVoltage = desired.HasValue && desired.Value >= 16000 ? desired.Value : EcBackend.NormalVoltageMv;
-            await SetVoltageAsync(normalVoltage, CancellationToken.None);
-            return true;
+            (ushort? desired, ushort? queued) = await Task.Run(backend.ReadVoltageLever).ConfigureAwait(false);
+            if (!forceKnownNormal && desired.HasValue && queued.HasValue &&
+                desired.Value == queued.Value && desired.Value >= 16000)
+            {
+                return true;
+            }
+
+            // v3.2: never reuse a previous stop-voltage residue as the
+            // "normal" value; use the known safe 16600 mV constant instead.
+            int normalVoltage = desired.HasValue && desired.Value >= 16000
+                ? desired.Value
+                : EcBackend.NormalVoltageMv;
+            EcVoltageWriteResult result = await SetVoltageAsync(normalVoltage, CancellationToken.None).ConfigureAwait(false);
+            return result.Success;
         }
         catch (Exception exception)
         {
@@ -353,17 +514,38 @@ public sealed class PowerGuard : IDisposable
 
     public void Dispose()
     {
-        cancellation.Cancel();
+        if (disposed)
+        {
+            return;
+        }
+
         try
         {
-            worker?.Wait(TimeSpan.FromSeconds(2));
+            // StopAsync is deliberately context-free, so this synchronous
+            // cleanup is safe even when Dispose is called from FormClosing on
+            // the UI thread.  It also guarantees the normal voltage rescue
+            // runs before EcBackend is disposed.
+            if (!stoppedAndRestored)
+            {
+                StopAsync().GetAwaiter().GetResult();
+            }
         }
         catch
         {
+            cancellation.Cancel();
+            try
+            {
+                worker?.Wait(TimeSpan.FromSeconds(2));
+            }
+            catch
+            {
+            }
         }
 
-        cancellation.Dispose();
+        disposed = true;
         worker = null;
+        cancellation.Dispose();
+        lifecycleGate.Dispose();
     }
 
     private enum GuardChargeState

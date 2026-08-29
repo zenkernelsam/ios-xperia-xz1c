@@ -35,6 +35,7 @@ public sealed class CardPanel : Control
 
         Rectangle bodyRectangle = Rectangle.Inflate(ClientRectangle, -1, -1);
         int radius = Math.Max(6, (int)Math.Round(8F * DeviceDpi / 96F));
+        radius = Math.Min(radius, Math.Min(bodyRectangle.Width, bodyRectangle.Height) / 2);
         using GraphicsPath bodyPath = CreateRoundedRectangle(bodyRectangle, radius);
         using SolidBrush bodyBrush = new(AppTheme.Card);
         graphics.FillPath(bodyBrush, bodyPath);
@@ -48,16 +49,18 @@ public sealed class CardPanel : Control
             Font,
             textRectangle,
             ForeColor,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.PreserveGraphicsClipping);
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak |
+            TextFormatFlags.EndEllipsis | TextFormatFlags.PreserveGraphicsClipping);
     }
 
     private static GraphicsPath CreateRoundedRectangle(Rectangle rectangle, int radius)
     {
         GraphicsPath path = new();
-        path.AddArc(rectangle.Left, rectangle.Top, radius, radius, 180F, 180F);
-        path.AddArc(rectangle.Right - radius, rectangle.Top, radius, radius, 270F, 180F);
-        path.AddArc(rectangle.Right - radius, rectangle.Bottom - radius, radius, radius, 0F, 180F);
-        path.AddArc(rectangle.Left, rectangle.Bottom - radius, radius, radius, 90F, 180F);
+        int diameter = radius * 2;
+        path.AddArc(rectangle.Left, rectangle.Top, diameter, diameter, 180F, 90F);
+        path.AddArc(rectangle.Right - diameter, rectangle.Top, diameter, diameter, 270F, 90F);
+        path.AddArc(rectangle.Right - diameter, rectangle.Bottom - diameter, diameter, diameter, 0F, 90F);
+        path.AddArc(rectangle.Left, rectangle.Bottom - diameter, diameter, diameter, 90F, 90F);
         path.CloseFigure();
         return path;
     }

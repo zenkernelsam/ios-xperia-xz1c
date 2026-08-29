@@ -12,6 +12,15 @@ public sealed class ProgressRing : Control
     private double limitWatts = 45D;
     private bool charging;
 
+    public ProgressRing()
+    {
+        SetStyle(
+            ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+            ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor,
+            true);
+        BackColor = AppTheme.Background;
+    }
+
     public void SetValues(byte? newPercentage, double? newWatts, double newLimitWatts, bool isCharging)
     {
         percentage = newPercentage;
@@ -28,16 +37,20 @@ public sealed class ProgressRing : Control
         graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         graphics.Clear(Parent?.BackColor ?? AppTheme.Background);
 
-        // WMO 细环仪表（B.2 像素级规格）：环带 22px，轨道同色相淡化，活跃弧 -90° 平头起笔。
-        int inset = 22;
-        Rectangle ringRectangle = new(inset, inset, Width - inset * 2, Height - inset * 2);
+        // WMO 细环仪表（B.2）：约 22px 环带、同色相淡化轨道、活跃弧从 12 点钟开始。
+        float scale = DeviceDpi / 96F;
+        float ringWidth = 22F * scale;
+        float inset = ringWidth / 2F + 1F * scale;
+        RectangleF ringRectangle = new(inset, inset, Math.Max(1F, Width - inset * 2F), Math.Max(1F, Height - inset * 2F));
         (Color progressColor, Color trackColor) = SelectColors();
-        using Pen paleTrackPen = new(trackColor, 22F);
+        using Pen paleTrackPen = new(trackColor, ringWidth);
+        paleTrackPen.StartCap = LineCap.Flat;
+        paleTrackPen.EndCap = LineCap.Flat;
         graphics.DrawArc(paleTrackPen, ringRectangle, 0F, 360F);
         float sweep = percentage.HasValue ? percentage.Value * 3.6F : 0F;
-        if (charging || sweep > 0F)
+        if (sweep > 0F)
         {
-            using Pen progressPen = new(progressColor, 22F);
+            using Pen progressPen = new(progressColor, ringWidth);
             progressPen.StartCap = LineCap.Flat;
             progressPen.EndCap = LineCap.Flat;
             graphics.DrawArc(progressPen, ringRectangle, -90F, sweep);
@@ -63,7 +76,7 @@ public sealed class ProgressRing : Control
             return (AppTheme.BadRed, AppTheme.BadTrack);
         }
 
-        if (watts.HasValue && watts.Value >= limitWatts - 5D)
+        if (watts.HasValue && watts.Value >= limitWatts - 2D)
         {
             return (AppTheme.WarnAmber, AppTheme.WarnTrack);
         }
@@ -88,5 +101,4 @@ public sealed class ProgressRing : Control
         }
     }
 }
-
 

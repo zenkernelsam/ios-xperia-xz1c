@@ -9,8 +9,8 @@ namespace winform;
 internal sealed partial class Form1 : Form
 {
     private const int WmPowerBroadcast = 0x0218;
-    private const int PbtApmPowerStatusChange = 0x0A10;
-    private const int PbtApmResumeAutomatic = 0x0012;
+    private const int PbtApMpowerStatusChange = 0x000A;
+    private const int PbtApMresumeAutomatic = 0x0012;
 
     private static readonly string ConfigPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -20,6 +20,8 @@ internal sealed partial class Form1 : Form
     private readonly EcBackend backend = new();
     private readonly ProgressRing progressRing = new();
     private readonly Label headline = new();
+    private readonly Label deviceLine = new();
+    private readonly Label ringCaption = new();
     private readonly CardPanel usedCard = new();
     private readonly CardPanel availableCard = new();
     private readonly CardPanel statusCard = new();
@@ -36,7 +38,17 @@ internal sealed partial class Form1 : Form
     private readonly PillButton modeGaming = new();
     private readonly PillButton modeTurbo = new();
     private readonly Label strategyLabel = new();
+    private readonly Label strategyHint = new();
     private readonly Label modeLabel = new();
+    private readonly Label modeHint = new();
+    private readonly Label chargeSectionLabel = new();
+    private readonly Label powerSectionLabel = new();
+    private readonly Label chargeLimitHint = new();
+    private readonly Label powerLimitHint = new();
+    private readonly Panel chargeDivider = new();
+    private readonly Panel powerDivider = new();
+    private readonly Panel titleBar = new();
+    private readonly Label titleBarMark = new();
     private readonly Label statusLine = new();
     private readonly System.Windows.Forms.Timer refreshTimer = new();
     private readonly NotifyIcon trayIcon = new();
@@ -47,9 +59,14 @@ internal sealed partial class Form1 : Form
     private AppSettings settingsCache = new();
     private bool operationBusy;
     private bool refreshing;
-    private bool choicesLoaded;
     private int consecutiveAlerts;
     private bool allowClose;
+    private bool backendReady;
+    private IReadOnlyList<string> conflictingServices = Array.Empty<string>();
+    private readonly CancellationTokenSource lifetime = new();
+    private string? transientStatusMessage;
+    private Color transientStatusColor = AppTheme.SecondaryText;
+    private DateTime powerEventCooldownUntil = DateTime.MinValue;
     private byte? currentStrategy;
     private byte? currentMode;
 
@@ -59,11 +76,9 @@ internal sealed partial class Form1 : Form
         ConfigureWindow();
         ConfigureControls();
         ConfigureTray();
-        ConfigureBackend();
         refreshTimer.Interval = 2000;
         refreshTimer.Tick += async (_, _) => await RefreshStatusAsync();
-        refreshTimer.Start();
-        _ = RefreshStatusAsync();
+        Load += async (_, _) => await InitializeBackendAsync();
     }
 
     private void ConfigureWindow()
@@ -72,80 +87,130 @@ internal sealed partial class Form1 : Form
         BackColor = AppTheme.Background;
         ForeColor = AppTheme.Text;
         DoubleBuffered = true;
+        FormBorderStyle = FormBorderStyle.FixedSingle;
+        MaximizeBox = false;
         Font = new Font("Microsoft YaHei UI", 9.75F);
-        MinimumSize = new Size(680, 852);
-        ClientSize = new Size(700, 830);
+        MinimumSize = new Size(680, 960);
+        ClientSize = new Size(700, 980);
         StartPosition = FormStartPosition.CenterScreen;
     }
 
     private void ConfigureControls()
     {
+        titleBar.BackColor = AppTheme.TitleBar;
+        titleBar.SetBounds(0, 0, ClientSize.Width, 64);
+        titleBar.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        titleBar.Enabled = false;
+
+        titleBarMark.Font = new Font("Segoe UI Symbol", 16F, FontStyle.Bold);
+        titleBarMark.ForeColor = AppTheme.OkGreen;
+        titleBarMark.BackColor = Color.Transparent;
+        titleBarMark.Text = "⚡";
+        titleBarMark.TextAlign = ContentAlignment.MiddleCenter;
+        titleBarMark.SetBounds(10, 10, 28, 38);
+
         headline.Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold);
         headline.ForeColor = AppTheme.Text;
         headline.BackColor = Color.Transparent;
-        headline.Text = "电源与电池";
-        headline.SetBounds(32, 22, 320, 34);
+        headline.Text = "无界14X 电池助手";
+        headline.SetBounds(42, 10, 360, 34);
 
-        advancedButton.SetBounds(556, 20, 96, 38);
+        deviceLine.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
+        deviceLine.ForeColor = AppTheme.SecondaryText;
+        deviceLine.BackColor = Color.Transparent;
+        deviceLine.Text = "电池健康 · 输入功率 · EC 状态";
+        deviceLine.SetBounds(44, 40, 360, 22);
+
+        advancedButton.SetBounds(556, 14, 96, 38);
         advancedButton.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
         advancedButton.Text = "高级设置";
         advancedButton.Clicked += (_, _) => OpenAdvancedSettings();
 
-        progressRing.SetBounds(210, 66, 240, 240);
+        ringCaption.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+        ringCaption.ForeColor = AppTheme.SecondaryText;
+        ringCaption.BackColor = Color.Transparent;
+        ringCaption.Text = "实时电池状态";
+        ringCaption.TextAlign = ContentAlignment.MiddleCenter;
+        ringCaption.SetBounds(210, 55, 240, 22);
+
+        progressRing.SetBounds(210, 75, 240, 240);
         progressRing.Anchor = AnchorStyles.Top;
 
-        usedCard.SetBounds(48, 308, 604, 80);
+        usedCard.SetBounds(48, 326, 604, 76);
         usedCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         usedCard.Text = "  正在读取电池状态…";
 
-        availableCard.SetBounds(48, 392, 604, 80);
+        availableCard.SetBounds(48, 408, 604, 76);
         availableCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         availableCard.Text = "  监控数据刷新间隔 250 ms";
 
-        statusCard.SetBounds(48, 476, 604, 80);
+        statusCard.SetBounds(48, 490, 604, 76);
         statusCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         statusCard.Text = "  适配器状态…";
 
-        strategyLabel.SetBounds(48, 566, 96, 28);
+        chargeDivider.BackColor = AppTheme.Separator;
+        chargeDivider.SetBounds(48, 578, 604, 1);
+        chargeSectionLabel.SetBounds(48, 584, 604, 22);
+        chargeSectionLabel.ForeColor = AppTheme.Text;
+        chargeSectionLabel.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        chargeSectionLabel.Text = "充电守护";
+
+        strategyLabel.SetBounds(48, 613, 96, 28);
         strategyLabel.ForeColor = AppTheme.Text;
         strategyLabel.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         strategyLabel.Text = "充电策略";
-        ConfigureChoiceButton(strategyStandard, "标准", 146, 560);
-        ConfigureChoiceButton(strategyBalanced, "均衡", 312, 560);
-        ConfigureChoiceButton(strategyStationary, "保养慢充", 478, 560);
+        ConfigureChoiceButton(strategyStandard, "标准", 146, 607);
+        ConfigureChoiceButton(strategyBalanced, "均衡", 312, 607);
+        ConfigureChoiceButton(strategyStationary, "保养慢充", 478, 607);
         strategyStandard.Clicked += async (_, _) => await ApplyChargeStrategyAsync(0);
         strategyBalanced.Clicked += async (_, _) => await ApplyChargeStrategyAsync(1);
         strategyStationary.Clicked += async (_, _) => await ApplyChargeStrategyAsync(2);
 
-        modeLabel.SetBounds(48, 614, 96, 28);
+        strategyHint.SetBounds(146, 647, 506, 22);
+        strategyHint.ForeColor = AppTheme.SecondaryText;
+        strategyHint.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
+        strategyHint.Text = "保养慢充：降低充电支路功率；按钮松开后才提交设置";
+
+        powerDivider.BackColor = AppTheme.Separator;
+        powerDivider.SetBounds(48, 678, 604, 1);
+        powerSectionLabel.SetBounds(48, 684, 604, 22);
+        powerSectionLabel.ForeColor = AppTheme.Text;
+        powerSectionLabel.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        powerSectionLabel.Text = "输入功率守护";
+
+        modeLabel.SetBounds(48, 713, 96, 28);
         modeLabel.ForeColor = AppTheme.Text;
         modeLabel.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         modeLabel.Text = "性能模式";
-        ConfigureChoiceButton(modeOffice, "办公 25W", 146, 608);
-        ConfigureChoiceButton(modeGaming, "游戏 45W", 312, 608);
-        ConfigureChoiceButton(modeTurbo, "极速 65W", 478, 608);
+        ConfigureChoiceButton(modeOffice, "办公 25W", 146, 707);
+        ConfigureChoiceButton(modeGaming, "游戏 45W", 312, 707);
+        ConfigureChoiceButton(modeTurbo, "极速 65W", 478, 707);
         modeOffice.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Office);
         modeGaming.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Gaming);
         modeTurbo.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Turbo);
 
-        chargeLimitLabel.SetBounds(48, 660, 245, 28);
+        modeHint.SetBounds(146, 747, 506, 22);
+        modeHint.ForeColor = AppTheme.SecondaryText;
+        modeHint.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
+        modeHint.Text = "性能模式仅在接通适配器时由固件消费";
+
+        chargeLimitLabel.SetBounds(48, 778, 245, 26);
         chargeLimitLabel.ForeColor = AppTheme.Text;
-        chargeLimitLabel.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
+        chargeLimitLabel.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
         chargeLimitLabel.Text = "充电上限";
 
-        chargeLimitSlider.SetBounds(48, 688, 245, 42);
+        chargeLimitSlider.SetBounds(48, 806, 245, 38);
         chargeLimitSlider.Minimum = 20;
         chargeLimitSlider.Maximum = 100;
         chargeLimitSlider.ValueChanged += (_, _) => chargeLimitLabel.Text = $"充电上限 {chargeLimitSlider.Value}%";
-        chargeLimitSlider.MouseUp += async (_, _) => await ApplyChargeLimitAsync();
-        chargeLimitSlider.KeyUp += async (_, _) => await ApplyChargeLimitAsync();
+        chargeLimitSlider.ValueCommitted += async (_, _) => await ApplyChargeLimitAsync();
 
-        powerLimitLabel.SetBounds(330, 660, 245, 28);
+        powerLimitLabel.SetBounds(330, 778, 245, 26);
         powerLimitLabel.ForeColor = AppTheme.Text;
-        powerLimitLabel.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
+        powerLimitLabel.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
         powerLimitLabel.Text = "功率上限";
 
-        powerLimitSlider.SetBounds(330, 688, 245, 42);
+        powerLimitSlider.SetBounds(330, 806, 245, 38);
         powerLimitSlider.Minimum = 15;
         powerLimitSlider.Maximum = 65;
         powerLimitSlider.ValueChanged += (_, _) =>
@@ -153,10 +218,19 @@ internal sealed partial class Form1 : Form
             powerLimitLabel.Text = $"功率上限 {powerLimitSlider.Value}W";
             UpdateActionButtonText();
         };
-        powerLimitSlider.MouseUp += async (_, _) => await ApplyPowerLimitAsync();
-        powerLimitSlider.KeyUp += async (_, _) => await ApplyPowerLimitAsync();
+        powerLimitSlider.ValueCommitted += async (_, _) => await ApplyPowerLimitAsync();
 
-        actionButton.SetBounds(48, 740, 604, 48);
+        chargeLimitHint.SetBounds(48, 846, 245, 18);
+        chargeLimitHint.ForeColor = AppTheme.SecondaryText;
+        chargeLimitHint.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular);
+        chargeLimitHint.Text = "两步触发 · 目标值写入后验证 gate";
+
+        powerLimitHint.SetBounds(330, 846, 245, 18);
+        powerLimitHint.ForeColor = AppTheme.SecondaryText;
+        powerLimitHint.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular);
+        powerLimitHint.Text = "45W / 滞回 2W / 采样 250ms";
+
+        actionButton.SetBounds(48, 866, 604, 48);
         actionButton.BackColor = AppTheme.AccentButton;
         actionButton.ForeColor = AppTheme.Text;
         actionButton.Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold);
@@ -164,30 +238,46 @@ internal sealed partial class Form1 : Form
         actionButton.Text = "启用 45W 输入守护";
         actionButton.Clicked += async (_, _) => await TogglePowerGuardAsync();
 
-        statusLine.SetBounds(48, 796, 604, 34);
+        statusLine.SetBounds(48, 920, 604, 40);
         statusLine.ForeColor = AppTheme.SecondaryText;
+        statusLine.BackColor = AppTheme.TitleBar;
+        statusLine.BorderStyle = BorderStyle.FixedSingle;
+        statusLine.Padding = new Padding(10, 0, 10, 0);
+        statusLine.TextAlign = ContentAlignment.MiddleLeft;
         statusLine.Text = "正在检查 EC 通道…";
 
         Controls.AddRange(new Control[]
         {
             progressRing,
+            titleBar,
+            titleBarMark,
             headline,
+            deviceLine,
+            ringCaption,
             advancedButton,
             usedCard,
             availableCard,
             statusCard,
+            chargeDivider,
+            chargeSectionLabel,
             strategyLabel,
             strategyStandard,
             strategyBalanced,
             strategyStationary,
+            strategyHint,
+            powerDivider,
+            powerSectionLabel,
             modeLabel,
             modeOffice,
             modeGaming,
             modeTurbo,
+            modeHint,
             chargeLimitLabel,
             chargeLimitSlider,
+            chargeLimitHint,
             powerLimitLabel,
             powerLimitSlider,
+            powerLimitHint,
             actionButton,
             statusLine,
         });
@@ -243,49 +333,102 @@ internal sealed partial class Form1 : Form
         Close();
     }
 
-    private void ConfigureBackend()
+    private async Task InitializeBackendAsync()
     {
-        IReadOnlyList<string> conflicts = ProcessProbe.FindConflictingProcesses();
-        if (conflicts.Count != 0)
+        if (lifetime.IsCancellationRequested)
         {
-            statusLine.ForeColor = AppTheme.WarnAmber;
-            statusLine.Text = $"检测到 {conflicts.Count} 个疑似 EC 并发进程，已暂停 EC 读取";
-            actionButton.Text = "EC 被其他进程占用";
-            actionButton.Enabled = false;
             return;
         }
 
-        if (!backend.Initialize())
+        SetWriteControlsEnabled(false);
+        statusLine.ForeColor = AppTheme.SecondaryText;
+        statusLine.Text = "正在检查 EC 通道与并发占用…";
+
+        IReadOnlyList<string> conflicts = await Task.Run(ProcessProbe.FindConflictingProcesses);
+        if (conflicts.Count != 0)
+        {
+            backendReady = false;
+            refreshTimer.Stop();
+            statusLine.ForeColor = AppTheme.WarnAmber;
+            statusLine.Text = $"检测到 {conflicts.Count} 个疑似 EC/控制中心进程，已暂停 EC 访问；请先退出其它工具";
+            actionButton.Text = "EC 被其他进程占用";
+            return;
+        }
+
+        conflictingServices = await Task.Run(ProcessProbe.FindConflictingServices);
+        if (conflictingServices.Count != 0)
+        {
+            transientStatusColor = AppTheme.WarnAmber;
+            transientStatusMessage = $"检测到 GCUService（{conflictingServices.Count} 个）可能覆盖 EC 模式；请避免并行控制";
+        }
+
+        bool initialized = await Task.Run(backend.Initialize);
+        if (!initialized)
         {
             statusLine.ForeColor = AppTheme.BadRed;
             statusLine.Text = $"EC 后端不可用：{backend.LastError}";
             actionButton.Text = "需要安装 / 启动 WinRing0 驱动";
-            actionButton.Enabled = false;
             return;
         }
 
-        bool selfValidationPassed = backend.SelfValidate();
+        bool selfValidationPassed = await Task.Run(backend.SelfValidate);
+        backendReady = selfValidationPassed;
         UpdateChannelStatus();
         if (!selfValidationPassed)
         {
             statusLine.ForeColor = AppTheme.BadRed;
             statusLine.Text = $"I2EC 自校验失败，高地址功能已锁定：{backend.LastError}";
             actionButton.Text = "EC 安全校验未通过";
-            actionButton.Enabled = false;
-            chargeLimitSlider.Enabled = false;
-            return;
+        }
+        else
+        {
+            SetWriteControlsEnabled(true);
+            await LoadInitialChoicesAsync();
+
+            // The trigger byte is volatile across a real EC power loss.  Only
+            // repair it when the user previously enabled the feature; first
+            // launch remains strictly read-only until the user commits a
+            // setting.
+            ChargeLimitState chargeState = await Task.Run(backend.ReadChargeLimitState);
+            bool chargeStateMatchesSettings =
+                chargeState.TargetPercent == chargeLimitSlider.Value &&
+                chargeState.TriggerHeld &&
+                chargeState.GateEnabled;
+            if (settingsCache.ChargeLimitEnabled && !chargeStateMatchesSettings)
+            {
+                bool restored = await RestoreChargeLimitAsync();
+                if (!restored)
+                {
+                    // Do not start a persisted power guard while the native
+                    // charge-limit gate is known to be out of sync.
+                    guardRequested = false;
+                    SaveSettings();
+                }
+            }
+
+            if (guardRequested)
+            {
+                await StartPowerGuardAsync();
+            }
         }
 
-        chargeLimitSlider.Enabled = true;
-        actionButton.Enabled = true;
-        if (settingsCache.ChargeLimitEnabled && !backend.IsChargeGateEnabled())
-        {
-            _ = RestoreChargeLimitThenStartGuardAsync();
-        }
-        else if (guardRequested)
-        {
-            _ = StartPowerGuardAsync();
-        }
+        refreshTimer.Start();
+        await RefreshStatusAsync();
+    }
+
+    private void SetWriteControlsEnabled(bool enabled)
+    {
+        bool canWrite = enabled && backendReady;
+        advancedButton.Enabled = canWrite;
+        chargeLimitSlider.Enabled = canWrite;
+        powerLimitSlider.Enabled = canWrite;
+        actionButton.Enabled = canWrite;
+        strategyStandard.Enabled = canWrite;
+        strategyBalanced.Enabled = canWrite;
+        strategyStationary.Enabled = canWrite;
+        modeOffice.Enabled = canWrite;
+        modeGaming.Enabled = canWrite;
+        modeTurbo.Enabled = canWrite;
     }
 
     private async Task LoadInitialChoicesAsync()
@@ -309,7 +452,7 @@ internal sealed partial class Form1 : Form
 
     private async Task ApplyChargeStrategyAsync(byte strategy)
     {
-        if (operationBusy)
+        if (operationBusy || !backendReady)
         {
             return;
         }
@@ -330,6 +473,11 @@ internal sealed partial class Form1 : Form
                 SyncChoiceButtons();
             }
         }
+        catch (Exception exception)
+        {
+            statusLine.ForeColor = AppTheme.BadRed;
+            statusLine.Text = $"充电策略失败：{exception.Message}";
+        }
         finally
         {
             operationBusy = false;
@@ -346,7 +494,7 @@ internal sealed partial class Form1 : Form
 
     private async Task ApplyPerformanceModeAsync(byte mode)
     {
-        if (operationBusy)
+        if (operationBusy || !backendReady)
         {
             return;
         }
@@ -367,6 +515,11 @@ internal sealed partial class Form1 : Form
                 SyncChoiceButtons();
             }
         }
+        catch (Exception exception)
+        {
+            statusLine.ForeColor = AppTheme.BadRed;
+            statusLine.Text = $"性能模式失败：{exception.Message}";
+        }
         finally
         {
             operationBusy = false;
@@ -383,7 +536,7 @@ internal sealed partial class Form1 : Form
 
     private async Task ApplyChargeLimitAsync()
     {
-        if (operationBusy || !backend.IsI2ecTrusted)
+        if (operationBusy || !backendReady || !backend.IsI2ecTrusted)
         {
             return;
         }
@@ -402,8 +555,14 @@ internal sealed partial class Form1 : Form
             if (result.Success)
             {
                 settingsCache = settingsCache with { ChargeLimitEnabled = true };
+                powerGuard?.SetSocLimitPercent(target < 100 ? (byte)target : null);
                 SaveSettings();
             }
+        }
+        catch (Exception exception)
+        {
+            statusLine.ForeColor = AppTheme.BadRed;
+            statusLine.Text = $"充电上限失败：{exception.Message}";
         }
         finally
         {
@@ -411,19 +570,11 @@ internal sealed partial class Form1 : Form
         }
     }
 
-    private async Task RestoreChargeLimitThenStartGuardAsync()
+    private async Task<bool> RestoreChargeLimitAsync()
     {
-        await RestoreChargeLimitAsync();
-        if (guardRequested)
+        if (operationBusy || !backendReady || !backend.IsI2ecTrusted)
         {
-            await StartPowerGuardAsync();
-        }
-    }
-    private async Task RestoreChargeLimitAsync()
-    {
-        if (operationBusy)
-        {
-            return;
+            return false;
         }
 
         operationBusy = true;
@@ -438,8 +589,18 @@ internal sealed partial class Form1 : Form
             if (result.Success)
             {
                 settingsCache = settingsCache with { ChargeLimitEnabled = true };
+                powerGuard?.SetSocLimitPercent(target < 100 ? target : null);
                 SaveSettings();
+                return true;
             }
+
+            return false;
+        }
+        catch (Exception exception)
+        {
+            statusLine.ForeColor = AppTheme.BadRed;
+            statusLine.Text = $"充电上限恢复失败：{exception.Message}";
+            return false;
         }
         finally
         {
@@ -448,7 +609,7 @@ internal sealed partial class Form1 : Form
     }
     private async Task TogglePowerGuardAsync()
     {
-        if (operationBusy)
+        if (operationBusy || !backendReady)
         {
             return;
         }
@@ -479,10 +640,17 @@ internal sealed partial class Form1 : Form
 
                 UpdateActionButtonText();
                 statusLine.ForeColor = started ? AppTheme.OkGreen : AppTheme.BadRed;
-                statusLine.Text = powerGuard is null ? "45W 守护启动失败" : powerGuard.Report.Message;
+                statusLine.Text = powerGuard is null
+                    ? $"{powerLimitSlider.Value}W 守护启动失败"
+                    : powerGuard.Report.Message;
             }
 
             SaveSettings();
+        }
+        catch (Exception exception)
+        {
+            statusLine.ForeColor = AppTheme.BadRed;
+            statusLine.Text = $"功率守护操作失败：{exception.Message}";
         }
         finally
         {
@@ -505,7 +673,7 @@ internal sealed partial class Form1 : Form
 
     private async Task ApplyPowerLimitAsync()
     {
-        if (operationBusy)
+        if (operationBusy || !backendReady)
         {
             return;
         }
@@ -517,6 +685,7 @@ internal sealed partial class Form1 : Form
             if (powerGuard is { IsRunning: true })
             {
                 powerGuard.SetLimitWatts(target);
+                powerGuard.MarkConfigurationChanged();
                 statusLine.ForeColor = AppTheme.OkGreen;
                 statusLine.Text = $"守护功率上限已动态调整为 {target}W";
             }
@@ -544,7 +713,7 @@ internal sealed partial class Form1 : Form
 
     private async Task StartPowerGuardAsync()
     {
-        if (powerGuard is { IsRunning: true })
+        if (!backendReady || powerGuard is { IsRunning: true })
         {
             return;
         }
@@ -560,12 +729,17 @@ internal sealed partial class Form1 : Form
 
         UpdateActionButtonText();
         statusLine.ForeColor = started ? AppTheme.OkGreen : AppTheme.BadRed;
-        statusLine.Text = powerGuard?.Report.Message ?? "45W 守护启动失败";
+        statusLine.Text = powerGuard?.Report.Message ?? $"{powerLimitSlider.Value}W 守护启动失败";
         SaveSettings();
     }
 
     private async Task RefreshStatusAsync()
     {
+        if (lifetime.IsCancellationRequested || IsDisposed)
+        {
+            return;
+        }
+
         // 快照读取约 5s（多寄存器 × 250ms 节流），未完成前不派发下一轮，避免任务堆积。
         if (refreshing)
         {
@@ -590,13 +764,14 @@ internal sealed partial class Form1 : Form
 
     private async Task RefreshStatusCoreAsync()
     {
-        if (!choicesLoaded)
+        if (DateTime.UtcNow < powerEventCooldownUntil)
         {
-            choicesLoaded = true;
-            _ = LoadInitialChoicesAsync();
+            statusLine.ForeColor = AppTheme.SecondaryText;
+            statusLine.Text = $"检测到电源事件，EC 访问冷却至 {powerEventCooldownUntil.ToLocalTime():HH:mm:ss}";
+            return;
         }
 
-        if (backend.HasAcpiChannel || backend.HasI2ecChannel)
+        if (backend.HasAcpiChannel || backend.IsI2ecTrusted)
         {
             EcSnapshot snapshot = await Task.Run(backend.ReadSnapshot);
             double limit = powerGuard?.LimitWatts ?? 45D;
@@ -615,17 +790,25 @@ internal sealed partial class Form1 : Form
             UpdateStatusCard(snapshot);
         }
 
-        if (powerGuard is { IsRunning: true })
+        if (transientStatusMessage is not null && powerGuard is not { IsRunning: true })
+        {
+            statusLine.ForeColor = transientStatusColor;
+            statusLine.Text = transientStatusMessage;
+        }
+        else if (powerGuard is { IsRunning: true })
         {
             PowerGuardReport report = powerGuard.Report;
             statusLine.ForeColor = report.State == PowerGuardState.WaitingForRescue ? AppTheme.WarnAmber : AppTheme.OkGreen;
-            statusLine.Text = $"45W 守护 · {report.Message}";
-            trayStatusItem.Text = "45W 守护：运行中";
+            (double hysteresis, int sampleInterval) = powerGuard.Timing;
+            statusLine.Text = $"{powerGuard.LimitWatts:F0}W 守护 · 滞回 {hysteresis:F0}W · {sampleInterval}ms · {report.Message}";
+            trayStatusItem.Text = conflictingServices.Count == 0
+                ? $"{powerGuard.LimitWatts:F0}W 守护：运行中"
+                : $"{powerGuard.LimitWatts:F0}W 守护：运行中 · GCUService ⚠";
         }
         else
         {
             trayStatusItem.Text = "45W 守护：未启动";
-            if (statusLine.ForeColor != AppTheme.BadRed && statusLine.ForeColor != AppTheme.WarnAmber)
+            if (transientStatusMessage is null && statusLine.ForeColor != AppTheme.BadRed && statusLine.ForeColor != AppTheme.WarnAmber)
             {
                 UpdateChannelStatus();
             }
@@ -635,8 +818,13 @@ internal sealed partial class Form1 : Form
     private void UpdateStatusCard(EcSnapshot snapshot)
     {
         bool apOnline = snapshot.ApExistRaw.HasValue && (snapshot.ApExistRaw.Value & 0x01) != 0;
+        bool acOnline = snapshot.PowerSourceRaw.HasValue
+            ? (snapshot.PowerSourceRaw.Value & 0x01) != 0
+            : apOnline;
         int? adapterLevel = snapshot.AdapterLevelRaw.HasValue ? (snapshot.AdapterLevelRaw.Value >> 3) & 0x0F : null;
-        bool reachedLimit = snapshot.GateRaw.HasValue && (snapshot.GateRaw.Value & 0x04) != 0 && (snapshot.CurrentMa ?? 0) == 0;
+        bool reachedLimit = acOnline && snapshot.GateRaw.HasValue &&
+                            (snapshot.GateRaw.Value & 0x04) != 0 &&
+                            (snapshot.CurrentMa ?? 0) == 0;
 
         // 0x0494 偶尔镜像 RSOC 造成假告警：连续 3 次非零才判定为真告警。
         bool rawAlert = snapshot.BatteryAlert.HasValue && snapshot.BatteryAlert.Value != 0;
@@ -650,7 +838,7 @@ internal sealed partial class Form1 : Form
             return;
         }
 
-        if (apOnline && adapterLevel == 0 && (snapshot.CurrentMa ?? 0) == 0 && !batteryAlert)
+        if (acOnline && adapterLevel == 0 && (snapshot.CurrentMa ?? 0) == 0 && !batteryAlert)
         {
             statusCard.ForeColor = AppTheme.WarnAmber;
             statusCard.Text = "  ⚠ 疑似线缆 e-marker 锁死：请换线或拔充电头 30 秒再插回";
@@ -659,16 +847,19 @@ internal sealed partial class Form1 : Form
 
         statusCard.ForeColor = AppTheme.Text;
         statusCard.Text = reachedLimit
-            ? $"  适配器：{FormatAdapterLevel(adapterLevel)}  ·  {FormatApState(apOnline)}  ·  已达上限停充（Windows：已接通电源）"
-            : $"  适配器：{FormatAdapterLevel(adapterLevel)}  ·  {FormatApState(apOnline)}  ·  告警：无";
+            ? $"  适配器：{FormatAdapterLevel(adapterLevel)}  ·  {FormatApState(acOnline)}  ·  已达上限停充（Windows：已接通电源）"
+            : $"  适配器：{FormatAdapterLevel(adapterLevel)}  ·  {FormatApState(acOnline)}  ·  告警：无";
     }
 
     private void UpdateChannelStatus()
     {
         string channels = $"ACPIDriver {(backend.HasAcpiChannel ? "✓" : "×")} | WinRing0 {(backend.HasI2ecChannel ? "✓" : "×")}";
         string trust = backend.IsI2ecTrusted ? "I2EC 可信" : "I2EC 未验证";
+        string service = conflictingServices.Count == 0
+            ? "GCUService 未检测"
+            : $"GCUService ⚠ {conflictingServices.Count} 个运行中";
         statusLine.ForeColor = backend.IsI2ecTrusted ? AppTheme.OkGreen : AppTheme.SecondaryText;
-        statusLine.Text = $"{channels} · {trust} · 状态 {backend.Status}";
+        statusLine.Text = $"{channels} · {trust} · {service} · 状态 {backend.Status}";
     }
 
     private static AppSettings LoadSettings()
@@ -723,7 +914,10 @@ internal sealed partial class Form1 : Form
             return "—";
         }
 
-        double celsius = tenthsKelvin.Value / 10.0 - 273.15;
+        // The EC register map defines the raw unit as 0.1 K with an offset of
+        // 273.2 K (2732 raw), so keep the same conversion as the reference
+        // tools rather than silently mixing a 273.15 approximation.
+        double celsius = tenthsKelvin.Value / 10.0 - 273.2;
         return $"{celsius.ToString("F1", CultureInfo.CurrentCulture)}°C";
     }
 
@@ -762,11 +956,13 @@ internal sealed partial class Form1 : Form
     {
         if (message.Msg == WmPowerBroadcast)
         {
-            if (message.WParam.ToInt32() == PbtApmPowerStatusChange ||
-                message.WParam.ToInt32() == PbtApmResumeAutomatic)
+            int eventCode = message.WParam.ToInt32();
+            if (eventCode == PbtApMpowerStatusChange ||
+                eventCode == PbtApMresumeAutomatic)
             {
                 // 安全铁律：拔/插电源后冻结 EC 访问 10 秒（防假数据/写入碰撞/蓝屏）。
                 backend.EnterPowerEventCooldown(10);
+                powerEventCooldownUntil = DateTime.UtcNow.AddSeconds(10);
                 if (statusLine.ForeColor == AppTheme.SecondaryText || statusLine.ForeColor == AppTheme.OkGreen)
                 {
                     statusLine.ForeColor = AppTheme.SecondaryText;
@@ -794,13 +990,13 @@ internal sealed partial class Form1 : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        lifetime.Cancel();
         refreshTimer.Stop();
-        if (powerGuard is { IsRunning: true })
+        if (powerGuard is not null)
         {
-            powerGuard.StopAsync().GetAwaiter().GetResult();
+            powerGuard.Dispose();
+            powerGuard = null;
         }
-
-        powerGuard?.Dispose();
         trayMenu.Dispose();
         trayIcon.Visible = false;
         trayIcon.Dispose();

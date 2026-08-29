@@ -19,7 +19,7 @@ internal static class SnapshotProgram
 
         // 画布尺寸与 Form1.ClientSize 一致，坐标也按 Form1 布局摆放。
         const int canvasWidth = 700;
-        const int canvasHeight = 830;
+        const int canvasHeight = 980;
 
         ProgressRing ring = new();
         SlimSlider slider = new();
@@ -35,6 +35,95 @@ internal static class SnapshotProgram
         PillButton modeOffice = new();
         PillButton modeGaming = new();
         PillButton modeTurbo = new();
+
+        Label headline = new()
+        {
+            Text = "无界14X 电池助手",
+            Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        headline.SetBounds(32, 16, 360, 34);
+        Label deviceLine = new()
+        {
+            Text = "电池健康 · 输入功率 · EC 状态",
+            Font = new Font("Microsoft YaHei UI", 8.5F),
+            ForeColor = AppTheme.SecondaryText,
+            BackColor = AppTheme.Background,
+        };
+        deviceLine.SetBounds(34, 47, 360, 22);
+        Label ringCaption = new()
+        {
+            Text = "实时电池状态",
+            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
+            ForeColor = AppTheme.SecondaryText,
+            BackColor = AppTheme.Background,
+            TextAlign = ContentAlignment.MiddleCenter,
+        };
+        ringCaption.SetBounds(210, 55, 240, 22);
+        Panel chargeDivider = new() { BackColor = AppTheme.Separator };
+        chargeDivider.SetBounds(48, 578, 604, 1);
+        Label chargeSection = new()
+        {
+            Text = "充电守护",
+            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        chargeSection.SetBounds(48, 584, 604, 22);
+        Label strategyHint = new()
+        {
+            Text = "保养慢充：降低充电支路功率；按钮松开后才提交设置",
+            Font = new Font("Microsoft YaHei UI", 8.5F),
+            ForeColor = AppTheme.SecondaryText,
+            BackColor = AppTheme.Background,
+        };
+        strategyHint.SetBounds(146, 647, 506, 22);
+        Panel powerDivider = new() { BackColor = AppTheme.Separator };
+        powerDivider.SetBounds(48, 678, 604, 1);
+        Label powerSection = new()
+        {
+            Text = "输入功率守护",
+            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        powerSection.SetBounds(48, 684, 604, 22);
+        Label modeHint = new()
+        {
+            Text = "性能模式仅在接通适配器时由固件消费",
+            Font = new Font("Microsoft YaHei UI", 8.5F),
+            ForeColor = AppTheme.SecondaryText,
+            BackColor = AppTheme.Background,
+        };
+        modeHint.SetBounds(146, 747, 506, 22);
+        Label chargeHint = new()
+        {
+            Text = "两步触发 · 目标值写入后验证 gate",
+            Font = new Font("Microsoft YaHei UI", 8F),
+            ForeColor = AppTheme.SecondaryText,
+            BackColor = AppTheme.Background,
+        };
+        chargeHint.SetBounds(48, 846, 245, 18);
+        Label powerHint = new()
+        {
+            Text = "45W / 滞回 2W / 采样 250ms",
+            Font = new Font("Microsoft YaHei UI", 8F),
+            ForeColor = AppTheme.SecondaryText,
+            BackColor = AppTheme.Background,
+        };
+        powerHint.SetBounds(330, 846, 245, 18);
+        Label statusLine = new()
+        {
+            Text = "I2EC 可信 · 守护未启动",
+            Font = new Font("Microsoft YaHei UI", 8.5F),
+            ForeColor = AppTheme.SecondaryText,
+            BackColor = AppTheme.TitleBar,
+            BorderStyle = BorderStyle.FixedSingle,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(10, 0, 10, 0),
+        };
+        statusLine.SetBounds(48, 920, 604, 40);
 
         ring.SetValues(72, 38.4, 45, true);
         slider.Minimum = 20;
@@ -60,15 +149,21 @@ internal static class SnapshotProgram
         ConfigureChoice(modeGaming, "游戏 45W", 312, 608, true);
         ConfigureChoice(modeTurbo, "极速 65W", 478, 608, false);
 
-        ring.SetBounds(210, 66, 240, 240);
-        advanced.SetBounds(556, 20, 96, 38);
-        usedCard.SetBounds(48, 308, 604, 80);
-        availableCard.SetBounds(48, 392, 604, 80);
-        statusCard.SetBounds(48, 476, 604, 80);
-        slider.SetBounds(48, 688, 245, 42);
-        powerSlider.SetBounds(330, 688, 245, 42);
+        ring.SetBounds(210, 75, 240, 240);
+        advanced.SetBounds(556, 14, 96, 38);
+        usedCard.SetBounds(48, 326, 604, 76);
+        availableCard.SetBounds(48, 408, 604, 76);
+        statusCard.SetBounds(48, 490, 604, 76);
+        strategyStandard.SetBounds(146, 607, 158, 40);
+        strategyBalanced.SetBounds(312, 607, 158, 40);
+        strategyStationary.SetBounds(478, 607, 158, 40);
+        modeOffice.SetBounds(146, 707, 158, 40);
+        modeGaming.SetBounds(312, 707, 158, 40);
+        modeTurbo.SetBounds(478, 707, 158, 40);
+        slider.SetBounds(48, 806, 245, 38);
+        powerSlider.SetBounds(330, 806, 245, 38);
         button.Checked = true;
-        button.SetBounds(48, 740, 604, 48);
+        button.SetBounds(48, 866, 604, 48);
 
         using Bitmap bitmap = new(canvasWidth, canvasHeight);
         using (Graphics graphics = Graphics.FromImage(bitmap))
@@ -76,20 +171,32 @@ internal static class SnapshotProgram
             graphics.Clear(AppTheme.Background);
         }
 
+        Render(headline, bitmap);
+        Render(deviceLine, bitmap);
+        Render(ringCaption, bitmap);
         Render(advanced, bitmap);
         Render(ring, bitmap);
         Render(usedCard, bitmap);
         Render(availableCard, bitmap);
         Render(statusCard, bitmap);
+        Render(chargeDivider, bitmap);
+        Render(chargeSection, bitmap);
         Render(strategyStandard, bitmap);
         Render(strategyBalanced, bitmap);
         Render(strategyStationary, bitmap);
+        Render(strategyHint, bitmap);
+        Render(powerDivider, bitmap);
+        Render(powerSection, bitmap);
         Render(modeOffice, bitmap);
         Render(modeGaming, bitmap);
         Render(modeTurbo, bitmap);
+        Render(modeHint, bitmap);
         Render(slider, bitmap);
         Render(powerSlider, bitmap);
+        Render(chargeHint, bitmap);
+        Render(powerHint, bitmap);
         Render(button, bitmap);
+        Render(statusLine, bitmap);
         bitmap.Save(args[0], ImageFormat.Png);
         return 0;
     }

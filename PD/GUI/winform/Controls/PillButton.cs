@@ -8,6 +8,7 @@ public sealed class PillButton : Control
 {
     private bool isHovered;
     private bool isPressed;
+    private bool leftPressed;
     private bool isChecked;
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public Color DisabledFill { get; set; } = AppTheme.DisabledButton;
@@ -44,9 +45,11 @@ public sealed class PillButton : Control
         Graphics graphics = e.Graphics;
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
         graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        graphics.Clear(Parent?.BackColor ?? AppTheme.Background);
 
         Rectangle bodyRectangle = Rectangle.Inflate(ClientRectangle, -1, -1);
-        int radius = bodyRectangle.Height / 2;
+        int radius = Math.Max(1, bodyRectangle.Height / 2);
+        radius = Math.Min(radius, Math.Min(bodyRectangle.Width, bodyRectangle.Height) / 2);
         using GraphicsPath bodyPath = CreateRoundedRectangle(bodyRectangle, radius);
 
         Color textColor;
@@ -104,16 +107,16 @@ public sealed class PillButton : Control
             Font,
             ClientRectangle,
             textColor,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.PreserveGraphicsClipping);
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+            TextFormatFlags.NoPrefix | TextFormatFlags.PreserveGraphicsClipping);
     }
 
     private static GraphicsPath CreateRoundedRectangle(Rectangle rectangle, int radius)
     {
         GraphicsPath path = new();
-        path.AddArc(rectangle.Left, rectangle.Top, radius, radius, 180F, 180F);
-        path.AddArc(rectangle.Right - radius, rectangle.Top, radius, radius, 270F, 180F);
-        path.AddArc(rectangle.Right - radius, rectangle.Bottom - radius, radius, radius, 0F, 180F);
-        path.AddArc(rectangle.Left, rectangle.Bottom - radius, radius, radius, 90F, 180F);
+        int diameter = radius * 2;
+        path.AddArc(rectangle.Left, rectangle.Top, diameter, diameter, 90F, 180F);
+        path.AddArc(rectangle.Right - diameter, rectangle.Top, diameter, diameter, 270F, 180F);
         path.CloseFigure();
         return path;
     }
@@ -142,9 +145,11 @@ public sealed class PillButton : Control
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
-        if (e.Button == MouseButtons.Left)
+        if (Enabled && e.Button == MouseButtons.Left)
         {
+            leftPressed = true;
             isPressed = true;
+            Capture = true;
             Invalidate();
         }
     }
@@ -152,12 +157,39 @@ public sealed class PillButton : Control
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        bool activate = leftPressed && e.Button == MouseButtons.Left && ClientRectangle.Contains(e.Location);
+        leftPressed = false;
         isPressed = false;
-        if (Enabled)
+        Capture = false;
+        if (activate && Enabled)
         {
             Clicked?.Invoke(this, EventArgs.Empty);
         }
         Invalidate();
+    }
+
+    protected override bool IsInputKey(Keys keyData) =>
+        keyData is Keys.Enter or Keys.Space || base.IsInputKey(keyData);
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (Enabled && e.KeyCode is Keys.Enter or Keys.Space)
+        {
+            Clicked?.Invoke(this, EventArgs.Empty);
+            e.Handled = true;
+        }
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture && leftPressed)
+        {
+            leftPressed = false;
+            isPressed = false;
+            Invalidate();
+        }
     }
 
     protected override void OnEnabledChanged(EventArgs e)

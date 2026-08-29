@@ -11,11 +11,24 @@ internal static class ProcessProbe
         "ec",
         "battery",
         "charge",
+        "GCUService",
+        "GCUBridge",
+        "OSDTpDetect",
+    };
+
+    private static readonly HashSet<string> BenignProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Common security/utility products whose names happen to contain
+        // “guard” or “battery” but do not own this laptop's EC.
+        "Adguard",
+        "AdguardSvc",
+        "BatteryBar",
     };
 
     public static IReadOnlyList<string> FindConflictingProcesses()
     {
         List<string> conflicts = new();
+        HashSet<int> seenProcessIds = new();
         uint currentProcessId = (uint)Environment.ProcessId;
 
         try
@@ -41,19 +54,114 @@ internal static class ProcessProbe
                 if (IsLikelyEcWorker(Path.GetFileNameWithoutExtension(name), commandLine))
                 {
                     conflicts.Add($"{name} (PID {processId}): {commandLine}");
+                    seenProcessIds.Add((int)processId);
                 }
             }
         }
         catch
         {
-            // WMI unavailable: probe degrades gracefully; EC access remains gated by validation.
+            // WMI command-line access is commonly denied for elevated/vendor
+            // processes.  Fall through to the name-only process snapshot.
+        }
+
+        // Name-only fallback is intentionally kept even when WMI returned
+        // some results: a protected GCU process can be invisible to the WMI
+        // enumeration but still appear through the normal process list.
+        try
+        {
+            foreach (Process process in Process.GetProcesses())
+            {
+                using (process)
+                {
+                    if (process.Id == Environment.ProcessId || seenProcessIds.Contains(process.Id))
+                    {
+                        continue;
+                    }
+
+                    string processName;
+                    try
+                    {
+                        processName = process.ProcessName;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    if (!IsLikelyEcWorker(processName, commandLine: null))
+                    {
+                        continue;
+                    }
+
+                    conflicts.Add($"{processName} (PID {process.Id})");
+                    seenProcessIds.Add(process.Id);
+                }
+            }
+        }
+        catch
+        {
+            // Process enumeration itself can be restricted in a hardened
+            // session; backend self-validation still remains authoritative.
         }
 
         return conflicts;
     }
 
+    /// <summary>
+    /// Detects the vendor Control Center service which can hold the same
+    /// ApExist lease and rewrite EC profile registers.  This is intentionally
+    /// a warning-only probe; the user may choose which controller remains
+    /// active.
+    /// </summary>
+    public static IReadOnlyList<string> FindConflictingServices()
+    {
+        List<string> services = new();
+        try
+        {
+            using ManagementObjectSearcher searcher = new(
+                "SELECT Name, DisplayName, State FROM Win32_Service WHERE State = 'Running'");
+            foreach (ManagementBaseObject? item in searcher.Get())
+            {
+                if (item is not ManagementObject service)
+                {
+                    continue;
+                }
+
+                string name = service["Name"]?.ToString() ?? string.Empty;
+                string displayName = service["DisplayName"]?.ToString() ?? string.Empty;
+                string combined = $"{name} {displayName}";
+                if (!combined.Contains("GCU", StringComparison.OrdinalIgnoreCase) &&
+                    !combined.Contains("ControlCenter", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                // Brother printer software also uses “ControlCenter” in its
+                // service names and is unrelated to the laptop EC controller.
+                if (combined.Contains("Brother", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                services.Add($"{name} ({displayName})");
+            }
+        }
+        catch
+        {
+            // Service enumeration is advisory; backend validation remains the
+            // authoritative safety gate.
+        }
+
+        return services;
+    }
+
     private static bool IsLikelyEcWorker(string processName, string? commandLine)
     {
+        if (BenignProcessNames.Contains(processName))
+        {
+            return false;
+        }
+
         if (RiskyProcessNames.Contains(processName))
         {
             return true;
@@ -66,6 +174,10 @@ internal static class ProcessProbe
 
         string lower = commandLine.ToLowerInvariant();
         return lower.Contains("charge_power_guard") ||
+               lower.Contains("gcuservice") ||
+               lower.Contains("gcubridge") ||
+               lower.Contains("osdtpdetect") ||
+               lower.Contains("mycontrolcenter") ||
                lower.Contains("winring0") ||
                lower.Contains("i2ec") ||
                lower.Contains("uniwill_ec") ||

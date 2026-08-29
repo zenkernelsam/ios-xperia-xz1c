@@ -1,0 +1,55 @@
+PLECS Blockset 5.0.6 win64 patch report - v6 (multi-style)
+===========================================================
+
+Version history:
+  v2..v4: mex-layer iterations (Viewer regression -> sim gate failure -> sim OK).
+  v5:     + exe Patch7/Patch8. REGRESSION: exe lacked the UI layer (Fusion look).
+  v5.1:   exe rebuilt from official pristine with Patch1+UI+Patch7+Patch8 (vista).
+  v6 (this package): multi-style delivery - four style variants of the SAME
+      fully-patched exe (P1+P7+P8 license/workflow patches in ALL of them),
+      differing ONLY in the Qt style key (plant + 3 lea redirects).
+
+Contents
+--------
+plecs.mexw64
+  sha256 = a689a5f792954ce03bb0af8df41a1f19d718903177829d2affb4fd84d8fca2a5
+  (Patch1 + Patch5 + Patch6; unchanged since v4)
+
+bin\win64\plecsrsim.dll
+  sha256 = cfa670839a5b29f934e8ecafe8ea427c3973b6fdfdd0acf2c81cf6ca061b0c29
+
+bin\win64\Qt6CorePlexim.dll
+  sha256 = 93aac7a8755e7883a77cd8ca15818957a7fab231e332ae1cd7225293fd0151ef
+
+bin\win64\styles\  <- pick ONE, copy AS <inst>\bin\win64\PLECS.exe (rename!)
+  PLECS.windowsvista.exe   8e177652...  classic native look (4.9-era, RECOMMENDED)
+  PLECS.windows11.exe      276d805c...  Fluent rounded modern look
+  PLECS.Windows.classic.exe d59b78c0... Win98/XP retro embossed look
+  PLECS.fusion.official.exe c31f80a2... OFFICIAL PRISTINE (stock Fusion gray,
+                            zero patches - kept for A/B comparison only;
+                            do NOT use as the deployed binary)
+
+All three patched variants carry: Patch1 (checkout ret0) + Patch7 (no student
+dialog) + Patch8 (no false crash dialog). Style switch = swap the deployed
+PLECS.exe with another variant; no re-deployment of mex/dll needed.
+
+Deploy
+------
+  1. Close MATLAB + all PLECS windows (check Task Manager for stragglers).
+  2. Admin PowerShell:
+     Copy-Item <variant> '<inst>\bin\win64\PLECS.exe' -Force
+     <inst> = C:\Program Files\Plexim\PLECS Blockset 5.0 (64 bit)
+  3. Deploy mex + dlls (first install only):
+     plecs.mexw64 -> <inst>\plecs.mexw64
+     bin\win64\plecsrsim.dll / Qt6CorePlexim.dll -> <inst>\bin\win64\
+  4. Verify hashes (certutil / Get-FileHash) against this file.
+  5. Launch <inst>\bin\win64\PLECS.exe directly: look = chosen style proves
+     the patch is alive; no license dialog proves Patch1.
+
+Style keys (Qt): windowsvista / windows11 / Windows(classic) / Fusion.
+These four are the complete set registered by qmodernwindowsstylePlexim.dll
++ Qt built-ins on Windows; macOS/Linux-only keys do not exist here.
+
+Rebuild/switch tool: scripts\win506_style_patch_auto.py (key: vista/win11/
+classic/fusion; --apply). UI-state verifier: scripts\check_ui_state.py.
+License-patch verifier: scripts\check_license_patches.py.
