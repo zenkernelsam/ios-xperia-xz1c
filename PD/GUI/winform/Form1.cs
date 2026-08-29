@@ -9,6 +9,8 @@ namespace winform;
 internal sealed partial class Form1 : Form
 {
     private const int WmPowerBroadcast = 0x0218;
+    private const int WmNcLButtonDown = 0x00A1;
+    private static readonly IntPtr HtCaption = new(2);
     private const int PbtApMpowerStatusChange = 0x000A;
     private const int PbtApMresumeAutomatic = 0x0012;
 
@@ -49,6 +51,8 @@ internal sealed partial class Form1 : Form
     private readonly Panel powerDivider = new();
     private readonly Panel titleBar = new();
     private readonly Label titleBarMark = new();
+    private readonly Label titleBarMinimize = new();
+    private readonly Label titleBarClose = new();
     private readonly Label statusLine = new();
     private readonly System.Windows.Forms.Timer refreshTimer = new();
     private readonly NotifyIcon trayIcon = new();
@@ -87,10 +91,11 @@ internal sealed partial class Form1 : Form
         BackColor = AppTheme.Background;
         ForeColor = AppTheme.Text;
         DoubleBuffered = true;
-        FormBorderStyle = FormBorderStyle.FixedSingle;
+        FormBorderStyle = FormBorderStyle.None;
         MaximizeBox = false;
         Font = new Font("Microsoft YaHei UI", 9.75F);
-        MinimumSize = new Size(680, 960);
+        MinimumSize = new Size(700, 980);
+        MaximumSize = new Size(700, 980);
         ClientSize = new Size(700, 980);
         StartPosition = FormStartPosition.CenterScreen;
     }
@@ -100,40 +105,48 @@ internal sealed partial class Form1 : Form
         titleBar.BackColor = AppTheme.TitleBar;
         titleBar.SetBounds(0, 0, ClientSize.Width, 64);
         titleBar.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-        titleBar.Enabled = false;
+        titleBar.MouseDown += BeginWindowDrag;
 
         titleBarMark.Font = new Font("Segoe UI Symbol", 16F, FontStyle.Bold);
         titleBarMark.ForeColor = AppTheme.OkGreen;
-        titleBarMark.BackColor = Color.Transparent;
+        titleBarMark.BackColor = AppTheme.TitleBar;
         titleBarMark.Text = "⚡";
         titleBarMark.TextAlign = ContentAlignment.MiddleCenter;
-        titleBarMark.SetBounds(10, 10, 28, 38);
+        titleBarMark.SetBounds(12, 10, 28, 38);
+        titleBarMark.MouseDown += BeginWindowDrag;
 
         headline.Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold);
         headline.ForeColor = AppTheme.Text;
-        headline.BackColor = Color.Transparent;
+        headline.BackColor = AppTheme.TitleBar;
         headline.Text = "无界14X 电池助手";
-        headline.SetBounds(42, 10, 360, 34);
+        headline.SetBounds(44, 8, 360, 32);
+        headline.MouseDown += BeginWindowDrag;
 
         deviceLine.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
         deviceLine.ForeColor = AppTheme.SecondaryText;
-        deviceLine.BackColor = Color.Transparent;
+        deviceLine.BackColor = AppTheme.TitleBar;
         deviceLine.Text = "电池健康 · 输入功率 · EC 状态";
-        deviceLine.SetBounds(44, 40, 360, 22);
+        deviceLine.SetBounds(46, 38, 360, 20);
+        deviceLine.MouseDown += BeginWindowDrag;
 
-        advancedButton.SetBounds(556, 14, 96, 38);
+        advancedButton.SetBounds(474, 14, 104, 36);
         advancedButton.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
         advancedButton.Text = "高级设置";
         advancedButton.Clicked += (_, _) => OpenAdvancedSettings();
+
+        ConfigureTitleBarButton(titleBarMinimize, "—", 580, false);
+        ConfigureTitleBarButton(titleBarClose, "×", 628, true);
+        titleBarMinimize.Click += (_, _) => HideToTray(showTip: true);
+        titleBarClose.Click += (_, _) => Close();
 
         ringCaption.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
         ringCaption.ForeColor = AppTheme.SecondaryText;
         ringCaption.BackColor = Color.Transparent;
         ringCaption.Text = "实时电池状态";
         ringCaption.TextAlign = ContentAlignment.MiddleCenter;
-        ringCaption.SetBounds(210, 55, 240, 22);
+        ringCaption.SetBounds(210, 66, 240, 18);
 
-        progressRing.SetBounds(210, 75, 240, 240);
+        progressRing.SetBounds(210, 84, 240, 240);
         progressRing.Anchor = AnchorStyles.Top;
 
         usedCard.SetBounds(48, 326, 604, 76);
@@ -251,6 +264,8 @@ internal sealed partial class Form1 : Form
             progressRing,
             titleBar,
             titleBarMark,
+            titleBarMinimize,
+            titleBarClose,
             headline,
             deviceLine,
             ringCaption,
@@ -296,6 +311,47 @@ internal sealed partial class Form1 : Form
         button.Text = text;
         button.SetBounds(x, y, 158, 40);
         button.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+    }
+
+    private static void ConfigureTitleBarButton(Label button, string text, int x, bool closeButton)
+    {
+        button.Text = text;
+        button.SetBounds(x, 0, 48, 64);
+        button.Font = new Font("Segoe UI", closeButton ? 24F : 18F, FontStyle.Regular);
+        button.ForeColor = AppTheme.SecondaryText;
+        button.BackColor = AppTheme.TitleBar;
+        button.TextAlign = ContentAlignment.MiddleCenter;
+        button.Cursor = Cursors.Hand;
+        button.MouseEnter += (_, _) =>
+        {
+            button.BackColor = closeButton ? AppTheme.BadRed : AppTheme.Border;
+            button.ForeColor = AppTheme.Text;
+        };
+        button.MouseLeave += (_, _) =>
+        {
+            button.BackColor = AppTheme.TitleBar;
+            button.ForeColor = AppTheme.SecondaryText;
+        };
+    }
+
+    private void HideToTray(bool showTip)
+    {
+        Hide();
+        if (showTip)
+        {
+            trayIcon.ShowBalloonTip(1200, "无界14X 电池助手", "已最小化到托盘，后台守护仍在运行。", ToolTipIcon.Info);
+        }
+    }
+
+    private void BeginWindowDrag(object? sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left)
+        {
+            return;
+        }
+
+        ReleaseCapture();
+        SendMessage(Handle, WmNcLButtonDown, HtCaption, IntPtr.Zero);
     }
 
     private void ConfigureTray()
@@ -352,6 +408,7 @@ internal sealed partial class Form1 : Form
             statusLine.ForeColor = AppTheme.WarnAmber;
             statusLine.Text = $"检测到 {conflicts.Count} 个疑似 EC/控制中心进程，已暂停 EC 访问；请先退出其它工具";
             actionButton.Text = "EC 被其他进程占用";
+            deviceLine.Text = "检测到其它 EC 控制器 · 已暂停访问";
             return;
         }
 
@@ -360,6 +417,7 @@ internal sealed partial class Form1 : Form
         {
             transientStatusColor = AppTheme.WarnAmber;
             transientStatusMessage = $"检测到 GCUService（{conflictingServices.Count} 个）可能覆盖 EC 模式；请避免并行控制";
+            deviceLine.Text = "检测到厂商控制中心 · 请避免并行控制";
         }
 
         bool initialized = await Task.Run(backend.Initialize);
@@ -980,8 +1038,7 @@ internal sealed partial class Form1 : Form
         {
             // 守护依赖进程存活：关窗 = 缩到托盘继续守护。
             e.Cancel = true;
-            Hide();
-            trayIcon.ShowBalloonTip(1500, "无界14X 电池助手", "已最小化到托盘，守护继续运行。", ToolTipIcon.Info);
+            HideToTray(showTip: true);
             return;
         }
 
@@ -1006,6 +1063,12 @@ internal sealed partial class Form1 : Form
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyIcon(IntPtr handle);
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr handle, int message, IntPtr wParam, IntPtr lParam);
 
     private static Icon CreateTrayIcon()
     {

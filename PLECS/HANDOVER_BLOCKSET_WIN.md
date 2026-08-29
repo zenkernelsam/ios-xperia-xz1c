@@ -178,6 +178,25 @@ v4 mex sha256 `a689a5f7…`；v5 exe（vista UI）sha256 `704cd1d6…`。
 ## 7. 会话边界（已结项）
 
 - 本分支目标达成：**Blockset 全链路无弹窗可用**（sim 主线 v4 通、外观弹窗 v5 清零）。
-- 全部成果落盘：报告 §11–§13 + 本 HANDOVER 终版 + mex/exe 补丁脚本 + v5 交付包。
+- 全部成果落盘：报告 §11–§13 + 本 HANDOVER 终版 + mex/exe 补丁脚本 + 交付包。
+- **2026-08-29 补充**：v5 交付包曾缺 UI 层（Fusion 回归，机器 2 部署时暴露），
+  已重建为 **v5.1** 并升级 **v6 多皮肤包**（vista/win11/classic/fusion 四变体，
+  同授权补丁仅 UI key 不同）。事故复盘与校验工具：
+  `scripts/check_ui_state.py`（UI 层活检）+ `check_license_patches.py`（P1/7/8 活检）。
+  v5/v5.1 zip 已删除，现行交付 = `Blockset_Patched\PLECS_Blockset_5.0.6_win64_patched_v6_multistyle.zip`
+  （_stage_v6 保留）。
 
 *交接终版：2026-08-24 深夜。分支结项。*
+
+---
+
+## 8. 待执行删除批示（2026-08-29 LO 批示，下会话执行）
+
+| 批次 | 内容 | 批示 |
+|---|---|---|
+| E | `archive\linux_patched_v2\`（2×tar.gz，653.5 MB） | ✅ **可删**——已 MD5 核对与 Nextcloud `PLECS_Patched\v2\` 完全一致（`4b8544f7…` / `8966acbe…`），Nextcloud 为准 |
+| F | `work_blockset_win\` IDA 松散工作文件 + IDB | ❌ **保留**——Blockset 可能遇新问题需再分析/向官方反馈 |
+| G | archive 历史小文件（git_*.ps1、检查输出等） | ❌ 保留（不占空间） |
+| H | scripts 一次性调试脚本（hexdump_ui_sites/dump_sections/diag_mcp/smoke_test/verify_v2） | ❌ 保留 |
+
+**执行清单（下会话）**：仅删批次 E；删除后把本表状态改为"已执行"。

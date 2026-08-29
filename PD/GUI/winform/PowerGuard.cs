@@ -345,6 +345,18 @@ public sealed class PowerGuard : IDisposable
         GuardChargeState nextState;
         string message;
 
+        if (!adapterOnline && chargeState == GuardChargeState.Charging)
+        {
+            return new PowerGuardReport(
+                PowerGuardState.Running,
+                systemWatts,
+                chargeWatts,
+                totalWatts,
+                cpuUtilization,
+                snapshot.Rsoc,
+                "适配器已断开，功率守护待机");
+        }
+
         if (chargeState == GuardChargeState.Charging)
         {
             // v3.2 rescue: if a previous instance left a stop-voltage residue,
@@ -409,15 +421,10 @@ public sealed class PowerGuard : IDisposable
         {
             if (!adapterOnline)
             {
-                // Once the adapter is gone, the voltage lever must not be
-                // written at all.  Restore only if a previous stop left a
-                // residue; otherwise leave the EC alone and return to the
-                // idle/charging state machine.
-                if (!await RestoreNormalVoltageAsync().ConfigureAwait(false))
-                {
-                    throw new InvalidOperationException("适配器已断开，但正常充电电压恢复失败");
-                }
-
+                // Once the adapter is gone, leave all EC voltage registers
+                // untouched.  The next adapter attach event starts a fresh
+                // state evaluation; this avoids writing during the unstable
+                // detach transition.
                 chargeState = GuardChargeState.Charging;
                 return new PowerGuardReport(
                     PowerGuardState.Running,

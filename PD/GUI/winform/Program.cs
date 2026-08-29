@@ -112,6 +112,8 @@ internal static class Program
         if (conflicts.Count > 0 || services.Count > 0)
         {
             Console.WriteLine("WARNING: another EC/controller component is running; no control write was attempted.");
+            Console.WriteLine("Diagnostics stopped before opening EC device handles.");
+            return 5;
         }
 
         using EcBackend backend = new();

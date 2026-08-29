@@ -43,7 +43,36 @@ internal static class SnapshotProgram
             ForeColor = AppTheme.Text,
             BackColor = AppTheme.Background,
         };
-        headline.SetBounds(32, 16, 360, 34);
+        headline.SetBounds(44, 8, 360, 32);
+        Panel titleBar = new() { BackColor = AppTheme.TitleBar };
+        titleBar.SetBounds(0, 0, canvasWidth, 64);
+        Label titleMark = new()
+        {
+            Text = "⚡",
+            Font = new Font("Segoe UI Symbol", 16F, FontStyle.Bold),
+            ForeColor = AppTheme.OkGreen,
+            BackColor = AppTheme.TitleBar,
+            TextAlign = ContentAlignment.MiddleCenter,
+        };
+        titleMark.SetBounds(12, 10, 28, 38);
+        Label titleMinimize = new()
+        {
+            Text = "—",
+            Font = new Font("Segoe UI", 18F),
+            ForeColor = AppTheme.SecondaryText,
+            BackColor = AppTheme.TitleBar,
+            TextAlign = ContentAlignment.MiddleCenter,
+        };
+        titleMinimize.SetBounds(580, 0, 48, 64);
+        Label titleClose = new()
+        {
+            Text = "×",
+            Font = new Font("Segoe UI", 24F),
+            ForeColor = AppTheme.SecondaryText,
+            BackColor = AppTheme.TitleBar,
+            TextAlign = ContentAlignment.MiddleCenter,
+        };
+        titleClose.SetBounds(628, 0, 48, 64);
         Label deviceLine = new()
         {
             Text = "电池健康 · 输入功率 · EC 状态",
@@ -51,7 +80,7 @@ internal static class SnapshotProgram
             ForeColor = AppTheme.SecondaryText,
             BackColor = AppTheme.Background,
         };
-        deviceLine.SetBounds(34, 47, 360, 22);
+        deviceLine.SetBounds(46, 38, 360, 20);
         Label ringCaption = new()
         {
             Text = "实时电池状态",
@@ -60,7 +89,7 @@ internal static class SnapshotProgram
             BackColor = AppTheme.Background,
             TextAlign = ContentAlignment.MiddleCenter,
         };
-        ringCaption.SetBounds(210, 55, 240, 22);
+        ringCaption.SetBounds(210, 66, 240, 18);
         Panel chargeDivider = new() { BackColor = AppTheme.Separator };
         chargeDivider.SetBounds(48, 578, 604, 1);
         Label chargeSection = new()
@@ -171,6 +200,10 @@ internal static class SnapshotProgram
             graphics.Clear(AppTheme.Background);
         }
 
+        Render(titleBar, bitmap);
+        Render(titleMark, bitmap);
+        Render(titleMinimize, bitmap);
+        Render(titleClose, bitmap);
         Render(headline, bitmap);
         Render(deviceLine, bitmap);
         Render(ringCaption, bitmap);
