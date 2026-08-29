@@ -1,0 +1,161 @@
+using System.Globalization;
+using Wujie14xBattery;
+using winform.Controls;
+
+namespace winform;
+
+/// <summary>
+/// 高级设置对话框：CPU 功耗墙 PL override（实验）、TCC 温度目标、充电下限（FlexiCharge 条件功能）。
+/// 全部为 EC 控制写入，失败信息会原样展示，不做静默忽略。
+/// </summary>
+internal sealed class AdvancedSettingsForm : Form
+{
+    private readonly EcBackend backend;
+    private readonly Label plInfo = new();
+    private readonly Label tccInfo = new();
+    private readonly SlimSlider tccSlider = new();
+    private readonly Label lowerInfo = new();
+
+    public AdvancedSettingsForm(EcBackend backend)
+    {
+        this.backend = backend;
+        Text = "高级设置";
+        BackColor = AppTheme.Background;
+        ForeColor = AppTheme.Text;
+        Font = new Font("Microsoft YaHei UI", 9.75F);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        ClientSize = new Size(620, 360);
+
+        Label title = MakeLabel("高级设置（实验性功能）", 14F, FontStyle.Bold, AppTheme.Text, 24, 14, 320, 28);
+        PillButton closeButton = MakeButton("关闭", 480, 14, 116, 30);
+        closeButton.Clicked += (_, _) => Close();
+
+        Label plTitle = MakeLabel("CPU 功耗墙 PL override（实验）", 10.5F, FontStyle.Bold, AppTheme.Text, 24, 56, 440, 24);
+        plInfo = MakeLabel("读取中…", 10F, FontStyle.Regular, AppTheme.SecondaryText, 24, 82, 572, 22);
+        PillButton plApply = MakeButton("应用 30 / 38 / 42", 24, 108, 180, 34);
+        plApply.Clicked += async (_, _) => await ApplyPlAsync(30, 38, 42);
+        PillButton plBios = MakeButton("跟随 BIOS", 216, 108, 150, 34);
+        plBios.Clicked += async (_, _) => await ApplyPlAsync(0, 0, 0);
+        Label plNote = MakeLabel("需 ApExist + Custom 门控（0x0727.bit6）", 9F, FontStyle.Regular, AppTheme.SecondaryText, 378, 108, 218, 34);
+
+        Label tccTitle = MakeLabel("TCC 温度目标", 10.5F, FontStyle.Bold, AppTheme.Text, 24, 156, 440, 24);
+        tccSlider.SetBounds(24, 184, 380, 40);
+        tccSlider.Minimum = 60;
+        tccSlider.Maximum = 100;
+        tccSlider.Value = 95;
+        tccInfo = MakeLabel("95°C", 10.5F, FontStyle.Bold, AppTheme.Text, 420, 188, 100, 24);
+        tccSlider.ValueChanged += (_, _) => tccInfo.Text = $"{tccSlider.Value}°C";
+        PillButton tccOn = MakeButton("启用", 24, 228, 120, 34);
+        tccOn.Clicked += async (_, _) => await ApplyTccAsync(true);
+        PillButton tccOff = MakeButton("关闭", 156, 228, 120, 34);
+        tccOff.Clicked += async (_, _) => await ApplyTccAsync(false);
+        Label tccNote = MakeLabel("目标 60-100°C，启用后写入 N|0x80；拦截裸 0x80", 9F, FontStyle.Regular, AppTheme.SecondaryText, 288, 228, 308, 34);
+
+        Label lowerTitle = MakeLabel("充电下限（FlexiCharge 条件功能）", 10.5F, FontStyle.Bold, AppTheme.Text, 24, 276, 440, 24);
+        lowerInfo = MakeLabel("检测中…", 10F, FontStyle.Regular, AppTheme.SecondaryText, 24, 302, 572, 26);
+
+        Controls.AddRange(new Control[]
+        {
+            title,
+            closeButton,
+            plTitle,
+            plInfo,
+            plApply,
+            plBios,
+            plNote,
+            tccTitle,
+            tccSlider,
+            tccInfo,
+            tccOn,
+            tccOff,
+            tccNote,
+            lowerTitle,
+            lowerInfo,
+        });
+
+        Load += async (_, _) => await RefreshInfoAsync();
+    }
+
+    private static Label MakeLabel(string text, float size, FontStyle style, Color color, int x, int y, int w, int h)
+    {
+        Label label = new()
+        {
+            Text = text,
+            Font = new Font("Microsoft YaHei UI", size, style),
+            ForeColor = color,
+            BackColor = Color.Transparent,
+        };
+        label.SetBounds(x, y, w, h);
+        return label;
+    }
+
+    private static PillButton MakeButton(string text, int x, int y, int w, int h)
+    {
+        PillButton button = new()
+        {
+            Text = text,
+            Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
+        };
+        button.SetBounds(x, y, w, h);
+        return button;
+    }
+
+    private async Task ApplyPlAsync(int? pl1, int? pl2, int? pl4)
+    {
+        EcWriteResult result = await Task.Run(() => backend.SetPlOverride(pl1, pl2, pl4));
+        plInfo.ForeColor = result.Success ? AppTheme.OkGreen : AppTheme.BadRed;
+        plInfo.Text = result.Success ? $"已应用：{result.Message}" : $"失败：{result.Message}";
+        await RefreshPlAsync();
+    }
+
+    private async Task ApplyTccAsync(bool enable)
+    {
+        EcWriteResult result = await Task.Run(() => backend.SetTcc((byte)tccSlider.Value, enable));
+        tccInfo.ForeColor = result.Success ? AppTheme.OkGreen : AppTheme.BadRed;
+        tccInfo.Text = result.Success
+            ? $"{(enable ? "已启用" : "已禁用")}（{tccSlider.Value}°C）"
+            : $"失败：{result.Message}";
+    }
+
+    private async Task RefreshInfoAsync()
+    {
+        await RefreshPlAsync();
+
+        byte? tcc = await Task.Run(backend.ReadTcc);
+        if (tcc.HasValue)
+        {
+            bool enabled = (tcc.Value & 0x80) != 0;
+            byte target = (byte)(tcc.Value & 0x7F);
+            tccInfo.Text = $"当前：{(enabled ? "启用" : "关闭")}（{(enabled ? target.ToString() : "—")}°C）";
+            if (enabled && target is >= 60 and <= 100)
+            {
+                tccSlider.Value = target;
+            }
+        }
+
+        bool flexAvailable = await Task.Run(backend.IsFlexiChargeLowerLimitAvailable);
+        byte? slot = await Task.Run(backend.ReadFlexiChargeSlot);
+        lowerInfo.Text = flexAvailable
+            ? $"已检测到 FlexiCharge 槽（0x0773=0x{slot!.Value:X2}），支持充电下限。"
+            : $"未检测到 FlexiCharge 固件槽（0x0773={(slot.HasValue ? $"0x{slot.Value:X2}" : "读取失败")}），本机不支持充电下限。";
+        lowerInfo.ForeColor = flexAvailable ? AppTheme.OkGreen : AppTheme.SecondaryText;
+    }
+
+    private async Task RefreshPlAsync()
+    {
+        (bool apExist, bool customGate) = await Task.Run(backend.ReadPlGate);
+        byte? pl1 = await Task.Run(() => backend.ReadByte(EcBackend.PlOverrideBaseRegister));
+        byte? pl2 = await Task.Run(() => backend.ReadByte((ushort)(EcBackend.PlOverrideBaseRegister + 1)));
+        byte? pl4 = await Task.Run(() => backend.ReadByte((ushort)(EcBackend.PlOverrideBaseRegister + 2)));
+        string current = $"门控 ApExist={(apExist ? "✓" : "×")} Custom={(customGate ? "✓" : "×")} · " +
+            $"当前 PL1={pl1?.ToString(CultureInfo.InvariantCulture) ?? "—"}  PL2={pl2?.ToString(CultureInfo.InvariantCulture) ?? "—"}  PL4={pl4?.ToString(CultureInfo.InvariantCulture) ?? "—"}";
+        if (!plInfo.Text.StartsWith("失败") && !plInfo.Text.StartsWith("已应用"))
+        {
+            plInfo.Text = current;
+            plInfo.ForeColor = AppTheme.SecondaryText;
+        }
+    }
+}
