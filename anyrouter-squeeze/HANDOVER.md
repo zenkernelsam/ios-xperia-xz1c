@@ -18,7 +18,7 @@ OpenAI **Responses API** 请求转发给上游中转站；遇到限流/高负载
 
 | 文件 | 状态 | 说明 |
 |------|------|------|
-| `anyroute_squeeze.py` | ✅ 稳定 v1.5.1 | AnyRouter 版，已验证整夜无人值守可用。**不要动它**（用户明确要求） |
+| `anyroute_squeeze.py` | ✅ **v1.5.2** | Codex+AnyRouter 版。v1.5.2：**400 也兜住重试**（与 500 同待遇，渠道异常的 400 不再透传给 Codex 终止对话；连续 8 次相同错误才判确定性并返回，防死循环）。整夜无人值守可用。**其余部分不要动**（用户明确要求） |
 | `openrouter_squeeze.py` | ✅ **v1.2.0** | OpenRouter 版。针对 Piebald 无人值守完成三轮大修：① Piebald 10054 断连（踩坑 #9-#18）② 兜住 OpenRouter 式 400 `Provider returned error` 自动重试 ③ `--no-thinking` 根治 DeepSeek 思考模式多轮 400 + 端口自动回退（Hyper-V/WinNAT 保留段）。默认模型 `z-ai/glm-5.3-flash` |
 | `mock_upstream.py` | 测试用 | 模拟上游：前 N 次返回 500 限流，之后返回 200 SSE。用于本地测试重试逻辑（已加 Content-Length 定界防 close 竞态） |
 | `smoke_test.py` | 测试用 | 裸 socket 冒烟测试：起 mock+代理，验证两种流模式（default / --buffer-stream）。**每次改完脚本必须跑** |
@@ -161,6 +161,15 @@ Codex / Piebald ──▶ 本地代理 127.0.0.1:<port> ──▶ 上游中转�
     「以一种访问权限不允许的方式做了一个访问套接字的尝试」——不是端口被占用！
     查看：`netsh interface ipv4 show excludedportrange protocol=tcp`；
     释放：管理员运行 `net stop winnat && net start winnat`；脚本已自动换候选端口。
+22. **(anyroute v1.5.2) 400 也可能是暂时性错误，必须兜住**：Codex 遇到上游 400 会
+    `stream disconnected before completion` 直接停止对话。实测 Codex+AnyRouter 高峰期
+    400 与 500 `get_channel_failed` 交错出现（同一 key 同一请求）→ 400 同样是渠道
+    暂时性故障，不能当 fatal 透传。classify 改为：仅 401/402/403/404 fatal，
+    其余 4xx 与 500 同待遇重试。
+23. **(anyroute v1.5.2) 兜住 400 必须配"确定性错误防死循环"**：如果 400 是请求体
+    格式错误等确定性错误，无限重试会永远刷上游。对策：同一错误（状态码+错误体）
+    连续出现 8 次（`DETERMINISTIC_ERR_LIMIT`）才判确定性、原样返回。
+    网络层偶发 RST 不影响此计数（那是网络错误分支，不走 HTTPError）。
 
 ---
 
@@ -177,6 +186,7 @@ Codex / Piebald ──▶ 本地代理 127.0.0.1:<port> ──▶ 上游中转�
 | HTTP 401/403/402 | Key 无效 / 余额不足 | 立即停止（fatal），不白刷 |
 | HTTP 404 `/api/v1//responses`（双斜杠） | 客户端 base_url 末尾斜杠叠加 | 已修复（斜杠折叠） |
 | `IncompleteRead (N bytes read)` | 上游提前关闭 | `--buffer-stream` 自动重试 |
+| Codex `stream disconnected before completion`（anyroute 代理日志有 `⛔ 不可重试错误 400`） | 上游渠道暂时性故障被打包成 400，v1.5.1 会透传 → Codex 停止对话（踩坑 #22） | 升级 **v1.5.2**：400 已与 500 同待遇兜住重试；连续 8 次相同错误才原样返回（防死循环，踩坑 #23） |
 | Piebald `HTTP transport failed ... os error 10054 ... [Retried 10 times]` | 见踩坑 #9-#18：旧版"成功后才发头"+头未 flush / 日志 GBK 炸线程 / 双开旧实例 / close 竞态 RST / 某次编辑误删 `_buffer_and_stream` 导致 `--buffer-stream` 全崩 | 升级 **v1.2.0** 且**启动命令不要带 `--buffer-stream`**（默认模式已通吃）；重启前确认旧进程已退出 |
 | Piebald `HTTP error 400 ... Provider returned error ... provider_name: Stealth` | 上游渠道临时故障被 OpenRouter 打包成 400（踩坑 #19） | v1.2.0 已兜住自动重试，无需干预；若仍出现说明是持续故障，换模型或稍后再试 |
 | DeepSeek `The reasoning_text in the thinking mode must be passed back to the API`（HTTP 400） | 思考模式多轮对话要求回传思维链，Piebald 不回传（踩坑 #20） | 启动代理加 `--no-thinking`（确定性错误，重试无效） |

@@ -69,7 +69,9 @@ DEFAULT_JITTER = 2.0          # 抖动幅度（秒），用于防封号/封IP
 AUTH_JSON_PATH = os.path.expanduser("~/.codex/auth.json")
 CONFIG_TOML_PATH = os.path.expanduser("~/.codex/config.toml")
 USER_AGENT = "anyroute-squeeze/1.0"
-VERSION = "1.5.1"
+VERSION = "1.5.2"
+# 连续相同的错误（状态码+错误体）出现该次数后判定为确定性错误，停止重试
+DETERMINISTIC_ERR_LIMIT = 8
 
 # 判定"容量/高负载"的错误特征（大小写不敏感）
 CAPACITY_PATTERNS = [
@@ -147,21 +149,29 @@ def classify(status, body):
     把上游响应归类为：
       success  - 请求真正成功（挤进去了）
       capacity - 高负载/限流，值得重试
-      retry    - 其它可重试错误（网络层/5xx/429 等）
-      fatal    - 不可重试（Key 无效、路径错误、格式错误等），应停止
+      retry    - 其它可重试错误（网络层/5xx/429/400 渠道异常等）
+      fatal    - 不可重试（Key 无效、余额不足、路径错误），应停止
     """
     if 200 <= status < 300:
         return "success"
     text = (body or "").lower()
     if status in (401, 403):
         return "fatal"
+    if status == 402:
+        return "fatal"   # 余额不足，确定性错误
+    if status == 404:
+        return "fatal"   # 路径错误（base_url 配置错等），确定性错误
     if status == 429:
         return "capacity" if any(p.search(text) for p in CAPACITY_PATTERNS) else "retry"
     if status == 408:  # 请求超时，可以重试
         return "retry"
     if 500 <= status < 600:
         return "capacity" if any(p.search(text) for p in CAPACITY_PATTERNS) else "retry"
-    return "fatal"  # 其余 4xx
+    # 400 及其它 4xx：AnyRouter 在渠道满载/渠道异常时也会返回 400（实测与 500
+    # 交错出现），同样是暂时性错误 —— 与 500 同待遇：兜住自动重试，不返回给 Codex
+    # 免得 Codex 停止对话。确定性 400（如请求体格式错误）由"连续相同错误计数"
+    # 防死循环（见 _consecutive_error_check），连续 N 次仍失败才原样返回。
+    return "capacity" if any(p.search(text) for p in CAPACITY_PATTERNS) else "retry"
 
 
 def short_reason(status, body):
@@ -397,7 +407,26 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         # 写锁：心跳线程与主线程可能同时写 wfile，需要串行化
         self._write_lock = threading.Lock()
+        # 连续相同错误计数（防确定性 400 无限重试死循环，见 _consecutive_error_check）
+        self._consec_err_key = None
+        self._consec_err_count = 0
         super().__init__(*args, **kwargs)
+
+    def _consecutive_error_check(self, code, err_body):
+        """同一个错误（状态码+错误体）连续出现 DETERMINISTIC_ERR_LIMIT 次，
+        判定为确定性错误（重试无效），返回 True 表示应停止重试并原样返回。
+        防止把 400 兜住后，请求体格式错误之类的确定性 400 无限刷上游。"""
+        key = f"{code}:{err_body}"
+        if key == self._consec_err_key:
+            self._consec_err_count += 1
+        else:
+            self._consec_err_key = key
+            self._consec_err_count = 1
+        if self._consec_err_count >= DETERMINISTIC_ERR_LIMIT:
+            self._consec_err_key = None
+            self._consec_err_count = 0
+            return True
+        return False
 
     def log_message(self, fmt, *args):
         # 默认静默成功请求；--verbose 时记录每一个经过代理的请求
@@ -518,7 +547,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 err_body = e.read().decode("utf-8", "replace")
                 kind = classify(e.code, err_body)
                 if kind == "fatal":
-                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex", flush=True)
+                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex：{short_reason(e.code, err_body)}", flush=True)
+                    self.send_json_error(e.code, err_body)
+                    return
+                if self._consecutive_error_check(e.code, err_body):
+                    print(f"[{ts()}] [proxy] ⛔ 连续 {DETERMINISTIC_ERR_LIMIT} 次相同错误，判定为确定性失败（重试无效），原样返回：{short_reason(e.code, err_body)}", flush=True)
                     self.send_json_error(e.code, err_body)
                     return
                 self.log_retry(attempt, e.code, err_body)
@@ -560,7 +593,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 err_body = e.read().decode("utf-8", "replace")
                 kind = classify(e.code, err_body)
                 if kind == "fatal":
-                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex", flush=True)
+                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex：{short_reason(e.code, err_body)}", flush=True)
+                    self.send_json_error(e.code, err_body)
+                    return
+                if self._consecutive_error_check(e.code, err_body):
+                    print(f"[{ts()}] [proxy] ⛔ 连续 {DETERMINISTIC_ERR_LIMIT} 次相同错误，判定为确定性失败（重试无效），原样返回：{short_reason(e.code, err_body)}", flush=True)
                     self.send_json_error(e.code, err_body)
                     return
                 self.log_retry(attempt, e.code, err_body)
@@ -698,7 +735,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 err_body = e.read().decode("utf-8", "replace")
                 kind = classify(e.code, err_body)
                 if kind == "fatal":
-                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex", flush=True)
+                    print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex：{short_reason(e.code, err_body)}", flush=True)
+                    self.send_json_error(e.code, err_body)
+                    return
+                if self._consecutive_error_check(e.code, err_body):
+                    print(f"[{ts()}] [proxy] ⛔ 连续 {DETERMINISTIC_ERR_LIMIT} 次相同错误，判定为确定性失败（重试无效），原样返回：{short_reason(e.code, err_body)}", flush=True)
                     self.send_json_error(e.code, err_body)
                     return
                 self.log_retry(attempt, e.code, err_body)
@@ -778,6 +819,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     if kind == "fatal":
                         _stop_keepalive()
                         print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，以 error 事件结束", flush=True)
+                        self._send_error_event(e.code, err_body)
+                        return
+                    if self._consecutive_error_check(e.code, err_body):
+                        _stop_keepalive()
+                        print(f"[{ts()}] [proxy] ⛔ 连续 {DETERMINISTIC_ERR_LIMIT} 次相同错误，判定为确定性失败（重试无效），原样返回：{short_reason(e.code, err_body)}", flush=True)
                         self._send_error_event(e.code, err_body)
                         return
                     self.log_retry(attempt, e.code, err_body)
