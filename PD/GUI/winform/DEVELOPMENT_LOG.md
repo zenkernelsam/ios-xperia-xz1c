@@ -67,6 +67,39 @@
 - 非裁剪自包含发布成功：`D:\Desktop\Patch\PD\GUI\publish\winform.exe`；发布版 `safety-check` 实测 PASS。
 - 真实 I2EC 仍因 WinRing0 服务不可用阻塞，需管理员修复后执行 `backend-verify`。
 
+## 2026-08-29 · M2-M4 功能补齐 + WinRing0/I2EC 实测打通 + WMO 风格定稿
+
+### 驱动与 I2EC 通道（本次先决条件）
+- 清理 StopPending 残留后成功安装 WinRing0 驱动（`install_winring0_retry2/start.ps1` 系列脚本，管理员 UAC）；服务 Running。
+- **修复 EcBackend 致命 bug**：WinRing0 IOCTL 常量错误（原 `0x00222CCC/0x00222CD8` → 以已验证 Python 实现为准改为 `0x9C4060CC/0x9C40A0D8`）导致端口读写全部失败；修正后 `backend-verify` 实测 `CHANNELS ACPI=True I2EC=True` + `I2EC SELF-VALIDATION PASS`。
+- 实测快照：RSOC=82%、I=0mA、V=15,645mV、Target=0xD2(82%+停充位)、Gate=0x26(bit2=1)、AP=0x81、Alert=0 —— 与真实硬件状态一致。
+
+### EcBackend 新增（不改协议语义，沿用 250ms 节流+单写队列+五步闭环）
+- `ReadChargeStrategy/SetChargeStrategy`（0x07A6 RMW 清 bits5:4、保留 bit3 触控板 LED；前置 ApExist=1）。
+- `ReadPerformanceMode/SetPerformanceMode`（0x0751：办公 0xA0/游戏 0x00/极速 0x10；不生效时明示"仅插电生效"）。
+- `ReadPlGate/SetPlOverride`（0x0783-85；门控 ApExist=1 且 0x0727.bit6=1，不满足拒绝写入）。
+- `ReadTcc/SetTcc`（0x0786；启用=N|0x80，禁用=0x00，拦截裸 0x80）。
+- `ReadFlexiChargeSlot/IsFlexiChargeLowerLimitAvailable`（0x0773；0xFF=未格式化=下限禁用）。
+- `EnterPowerEventCooldown`（电源事件退避：冻结所有 EC 访问 10s，接入 250ms 节流器）。
+
+### Form1 功能补齐（按 GUI_PLAN §三/§四）
+- **托盘驻留**：关窗=缩托盘继续守护（NotifyIcon + 暗色菜单：显示/退出恢复电压）；退出才真正清理。
+- **电源事件退避**：`WM_POWERBROADCAST`（AC 变化/恢复）→ 冻结 EC 10s（安全铁律落地）。
+- **充电策略三段按钮**（标准/均衡/保养慢充）与**性能模式三段按钮**（办公 25W/游戏 45W/极速 65W），选中态由 EC 实时回读。
+- **监控补全**：三张信息卡（电量/电压/温度/健康度/循环/功率/电流/设计容量；适配器等级/BAT_ALERT/e-marker 排障灯：AC 在+ADPT=0+I=0+ALERT=0 → 黄灯换线提示）。
+- **高级设置对话框** `AdvancedSettingsForm`：PL override（门控显示+应用 30/38/42/跟随 BIOS）、TCC（60-100°C 滑条+启用/关闭）、充电下限（FlexiCharge 未检测到→禁用说明）。
+- `PillButton` 升级：**WMO B.2 三层渐变** `#FEE3B1→#F8A005→#DC8300`（悬停/按下明暗变化）+ `Checked` 选中态（未选中=暗卡片样式）；主按钮改为渐变药丸。
+- `CardPanel` 支持两行文本（WordBreak），`OnTextChanged` 触发重绘（修复自绘控件 Text 变化不重绘的 bug，`PillButton` 同步修复）。
+- `ProcessProbe` 修复：由"每进程一次 WMI 查询"（阻塞数十秒）改为单次全量查询；黑名单去掉 python/pythonw（IDA MCP server 误报），只按 EC 相关命令行精确匹配。
+- `ProgressRing` 按用户最新要求改回 **WMO 细环仪表**（B.2：22px 环带、-90° 平头起笔、轨道 #CFEFC1 淡化、中心白色大数字+灰副标签）。
+- 修复刷新堆积：Timer 2000ms + `refreshing` 防重入（原 100ms 无限派发导致快照 12s+ 才完成）。
+
+### 验证
+- `dotnet build -c Release`：0 警告 / 0 错误。
+- `dotnet publish -c Release -r win-x64 --self-contained true -p:PublishAot=false`：通过（PublishAot=false / Trimming=false 保持）。
+- 离屏快照 `ui_snapshot4.png` + GUI 实机（用户授权只读）：细环 82%、双行实时信息卡（健康度 65%、循环 99 次）、EC 回读选中态（保养慢充/游戏 45W）、渐变药丸按钮、`ACPIDriver ✓ | WinRing0 ✓ · I2EC 可信` 全部正常；无白底/错位/文本溢出。
+- 未执行任何 EC 写入（GUI 启动时 settings.json 不存在，无自动触发），未改动 EcBackend/PowerGuard 既有安全逻辑。
+
 ## 2026-08-29 · WMO 实心饼图与信息卡收尾（HANDOVER 轮）
 
 - `ProgressRing` 从 22px 细环改为 WMO 风格实心饼盘：整圆轨道用轨道色 `FillEllipse` 填充，前景用 `FillPie` 实心扇形（起始角 -90°，swipe = 百分比 × 3.6°）；保留三分段颜色（近上限琥珀 / 达上限红 / 其余绿）与中心 `#FDFDFD` 白字；`SetValues(byte?, double?, double, bool)` 接口未变。

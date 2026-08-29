@@ -28,17 +28,19 @@ public sealed class ProgressRing : Control
         graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         graphics.Clear(Parent?.BackColor ?? AppTheme.Background);
 
-        // WMO 风格实心饼盘：整圆轨道 + 实心扇形前景（起始角 -90°）。
-        int inset = 10;
-        Rectangle pieRectangle = new(inset, inset, Width - inset * 2, Height - inset * 2);
+        // WMO 细环仪表（B.2 像素级规格）：环带 22px，轨道同色相淡化，活跃弧 -90° 平头起笔。
+        int inset = 22;
+        Rectangle ringRectangle = new(inset, inset, Width - inset * 2, Height - inset * 2);
         (Color progressColor, Color trackColor) = SelectColors();
-        using SolidBrush trackBrush = new(trackColor);
-        graphics.FillEllipse(trackBrush, pieRectangle);
+        using Pen paleTrackPen = new(trackColor, 22F);
+        graphics.DrawArc(paleTrackPen, ringRectangle, 0F, 360F);
         float sweep = percentage.HasValue ? percentage.Value * 3.6F : 0F;
         if (charging || sweep > 0F)
         {
-            using SolidBrush progressBrush = new(progressColor);
-            graphics.FillPie(progressBrush, pieRectangle, -90F, sweep);
+            using Pen progressPen = new(progressColor, 22F);
+            progressPen.StartCap = LineCap.Flat;
+            progressPen.EndCap = LineCap.Flat;
+            graphics.DrawArc(progressPen, ringRectangle, -90F, sweep);
         }
 
         string centerTop = percentage.HasValue ? $"{percentage.Value}%" : "—";

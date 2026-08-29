@@ -7,8 +7,6 @@ internal static class ProcessProbe
 {
     private static readonly HashSet<string> RiskyProcessNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "python",
-        "pythonw",
         "guard",
         "ec",
         "battery",
@@ -18,31 +16,37 @@ internal static class ProcessProbe
     public static IReadOnlyList<string> FindConflictingProcesses()
     {
         List<string> conflicts = new();
-        int currentProcessId = Environment.ProcessId;
+        uint currentProcessId = (uint)Environment.ProcessId;
 
-        foreach (Process process in Process.GetProcesses())
+        try
         {
-            if (process.Id == currentProcessId)
+            // 单次 WMI 查询取全部进程（逐个查询会在进程多时阻塞数十秒）。
+            using ManagementObjectSearcher searcher = new(
+                "SELECT ProcessId, Name, CommandLine FROM Win32_Process");
+            foreach (ManagementBaseObject? item in searcher.Get())
             {
-                continue;
-            }
-
-            try
-            {
-                string? commandLine = GetCommandLine(process.Id);
-                if (IsLikelyEcWorker(process.ProcessName, commandLine))
+                if (item is not ManagementObject managementObject)
                 {
-                    conflicts.Add($"{process.ProcessName} (PID {process.Id}): {commandLine}");
+                    continue;
+                }
+
+                uint processId = Convert.ToUInt32(managementObject["ProcessId"]);
+                if (processId == currentProcessId)
+                {
+                    continue;
+                }
+
+                string name = managementObject["Name"]?.ToString() ?? string.Empty;
+                string? commandLine = managementObject["CommandLine"]?.ToString();
+                if (IsLikelyEcWorker(Path.GetFileNameWithoutExtension(name), commandLine))
+                {
+                    conflicts.Add($"{name} (PID {processId}): {commandLine}");
                 }
             }
-            catch
-            {
-                // WMI or process metadata can be unavailable for protected processes.
-            }
-            finally
-            {
-                process.Dispose();
-            }
+        }
+        catch
+        {
+            // WMI unavailable: probe degrades gracefully; EC access remains gated by validation.
         }
 
         return conflicts;
@@ -61,21 +65,16 @@ internal static class ProcessProbe
         }
 
         string lower = commandLine.ToLowerInvariant();
-        return lower.Contains("charge_power_guard") || lower.Contains("winring0") || lower.Contains("i2ec");
-    }
-
-    private static string? GetCommandLine(int processId)
-    {
-        using ManagementObjectSearcher searcher = new(
-            $"SELECT CommandLine FROM Win32_Process WHERE ProcessId = {processId}");
-        foreach (object? item in searcher.Get())
-        {
-            if (item is ManagementObject managementObject)
-            {
-                return managementObject["CommandLine"]?.ToString();
-            }
-        }
-
-        return null;
+        return lower.Contains("charge_power_guard") ||
+               lower.Contains("winring0") ||
+               lower.Contains("i2ec") ||
+               lower.Contains("uniwill_ec") ||
+               lower.Contains("wujie14x_battery_tool") ||
+               lower.Contains("force_charge_stop") ||
+               lower.Contains("apply_charge_targets") ||
+               lower.Contains("ec_probe") ||
+               lower.Contains("ec_status") ||
+               lower.Contains("ec_write") ||
+               lower.Contains("ec_read");
     }
 }

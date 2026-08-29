@@ -44,6 +44,7 @@ internal sealed partial class Form1 : Form
     private bool guardRequested;
     private AppSettings settingsCache = new();
     private bool operationBusy;
+    private bool refreshing;
     private bool choicesLoaded;
     private bool allowClose;
     private byte? currentStrategy;
@@ -56,6 +57,7 @@ internal sealed partial class Form1 : Form
         ConfigureControls();
         ConfigureTray();
         ConfigureBackend();
+        refreshTimer.Interval = 2000;
         refreshTimer.Tick += async (_, _) => await RefreshStatusAsync();
         refreshTimer.Start();
         _ = RefreshStatusAsync();
@@ -68,8 +70,8 @@ internal sealed partial class Form1 : Form
         ForeColor = AppTheme.Text;
         DoubleBuffered = true;
         Font = new Font("Microsoft YaHei UI", 9.75F);
-        MinimumSize = new Size(680, 800);
-        ClientSize = new Size(700, 772);
+        MinimumSize = new Size(680, 852);
+        ClientSize = new Size(700, 830);
         StartPosition = FormStartPosition.CenterScreen;
     }
 
@@ -89,53 +91,53 @@ internal sealed partial class Form1 : Form
         progressRing.SetBounds(210, 66, 240, 240);
         progressRing.Anchor = AnchorStyles.Top;
 
-        usedCard.SetBounds(48, 312, 604, 52);
+        usedCard.SetBounds(48, 308, 604, 80);
         usedCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         usedCard.Text = "  正在读取电池状态…";
 
-        availableCard.SetBounds(48, 372, 604, 52);
+        availableCard.SetBounds(48, 392, 604, 80);
         availableCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         availableCard.Text = "  监控数据刷新间隔 250 ms";
 
-        statusCard.SetBounds(48, 432, 604, 52);
+        statusCard.SetBounds(48, 476, 604, 80);
         statusCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         statusCard.Text = "  适配器状态…";
 
-        strategyLabel.SetBounds(48, 496, 96, 28);
+        strategyLabel.SetBounds(48, 566, 96, 28);
         strategyLabel.ForeColor = AppTheme.Text;
         strategyLabel.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         strategyLabel.Text = "充电策略";
-        ConfigureChoiceButton(strategyStandard, "标准", 146, 490);
-        ConfigureChoiceButton(strategyBalanced, "均衡", 312, 490);
-        ConfigureChoiceButton(strategyStationary, "保养慢充", 478, 490);
+        ConfigureChoiceButton(strategyStandard, "标准", 146, 560);
+        ConfigureChoiceButton(strategyBalanced, "均衡", 312, 560);
+        ConfigureChoiceButton(strategyStationary, "保养慢充", 478, 560);
         strategyStandard.Clicked += async (_, _) => await ApplyChargeStrategyAsync(0);
         strategyBalanced.Clicked += async (_, _) => await ApplyChargeStrategyAsync(1);
         strategyStationary.Clicked += async (_, _) => await ApplyChargeStrategyAsync(2);
 
-        modeLabel.SetBounds(48, 544, 96, 28);
+        modeLabel.SetBounds(48, 614, 96, 28);
         modeLabel.ForeColor = AppTheme.Text;
         modeLabel.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         modeLabel.Text = "性能模式";
-        ConfigureChoiceButton(modeOffice, "办公 25W", 146, 538);
-        ConfigureChoiceButton(modeGaming, "游戏 45W", 312, 538);
-        ConfigureChoiceButton(modeTurbo, "极速 65W", 478, 538);
+        ConfigureChoiceButton(modeOffice, "办公 25W", 146, 608);
+        ConfigureChoiceButton(modeGaming, "游戏 45W", 312, 608);
+        ConfigureChoiceButton(modeTurbo, "极速 65W", 478, 608);
         modeOffice.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Office);
         modeGaming.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Gaming);
         modeTurbo.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Turbo);
 
-        chargeLimitLabel.SetBounds(52, 592, 300, 28);
+        chargeLimitLabel.SetBounds(52, 660, 300, 28);
         chargeLimitLabel.ForeColor = AppTheme.Text;
         chargeLimitLabel.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         chargeLimitLabel.Text = "充电上限";
 
-        chargeLimitSlider.SetBounds(48, 620, 530, 42);
+        chargeLimitSlider.SetBounds(48, 688, 530, 42);
         chargeLimitSlider.Minimum = 20;
         chargeLimitSlider.Maximum = 100;
         chargeLimitSlider.ValueChanged += (_, _) => chargeLimitLabel.Text = $"充电上限 {chargeLimitSlider.Value}%";
         chargeLimitSlider.MouseUp += async (_, _) => await ApplyChargeLimitAsync();
         chargeLimitSlider.KeyUp += async (_, _) => await ApplyChargeLimitAsync();
 
-        actionButton.SetBounds(48, 672, 604, 48);
+        actionButton.SetBounds(48, 740, 604, 48);
         actionButton.BackColor = AppTheme.AccentButton;
         actionButton.ForeColor = AppTheme.Text;
         actionButton.Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold);
@@ -143,7 +145,7 @@ internal sealed partial class Form1 : Form
         actionButton.Text = "启用 45W 输入守护";
         actionButton.Clicked += async (_, _) => await TogglePowerGuardAsync();
 
-        statusLine.SetBounds(48, 732, 604, 40);
+        statusLine.SetBounds(48, 796, 604, 34);
         statusLine.ForeColor = AppTheme.SecondaryText;
         statusLine.Text = "正在检查 EC 通道…";
 
@@ -482,6 +484,30 @@ internal sealed partial class Form1 : Form
 
     private async Task RefreshStatusAsync()
     {
+        // 快照读取约 5s（多寄存器 × 250ms 节流），未完成前不派发下一轮，避免任务堆积。
+        if (refreshing)
+        {
+            return;
+        }
+
+        refreshing = true;
+        try
+        {
+            await RefreshStatusCoreAsync();
+        }
+        catch (Exception exception)
+        {
+            statusLine.ForeColor = AppTheme.BadRed;
+            statusLine.Text = $"刷新失败：{exception.Message}";
+        }
+        finally
+        {
+            refreshing = false;
+        }
+    }
+
+    private async Task RefreshStatusCoreAsync()
+    {
         if (!choicesLoaded)
         {
             choicesLoaded = true;
@@ -500,12 +526,10 @@ internal sealed partial class Form1 : Form
             progressRing.Invalidate();
 
             usedCard.ForeColor = AppTheme.Text;
-            usedCard.Text = $"  电池电量：{FormatPercent(snapshot.Rsoc)}    " +
-                $"电压：{FormatMillivolts(snapshot.VoltageMv)}    温度：{FormatTemperature(snapshot.BatteryTemperatureTenthsKelvin)}    " +
-                $"健康度：{FormatHealth(snapshot)}";
-            availableCard.Text = $"  充电功率：{FormatWatts(snapshot.ChargeWatts)}    " +
-                $"电流：{FormatCurrent(snapshot.CurrentMa)}    设计容量：{FormatCapacity(snapshot.DesignCapacityMah)}    " +
-                $"循环：{(snapshot.CycleCount.HasValue ? $"{snapshot.CycleCount.Value:N0} 次" : "—")}";
+            usedCard.Text = $"  电量：{FormatPercent(snapshot.Rsoc)}  ·  电压：{FormatMillivolts(snapshot.VoltageMv)}\n" +
+                $"  温度：{FormatTemperature(snapshot.BatteryTemperatureTenthsKelvin)}  ·  健康度：{FormatHealth(snapshot)}";
+            availableCard.Text = $"  充电功率：{FormatWatts(snapshot.ChargeWatts)}  ·  电流：{FormatCurrent(snapshot.CurrentMa)}\n" +
+                $"  设计容量：{FormatCapacity(snapshot.DesignCapacityMah)}  ·  循环：{(snapshot.CycleCount.HasValue ? $"{snapshot.CycleCount.Value:N0} 次" : "—")}";
             UpdateStatusCard(snapshot);
         }
 
@@ -535,19 +559,19 @@ internal sealed partial class Form1 : Form
         if (batteryAlert)
         {
             statusCard.ForeColor = AppTheme.BadRed;
-            statusCard.Text = $"  电池告警：0x{snapshot.BatteryAlert!.Value:X2}   适配器：{FormatAdapterLevel(adapterLevel)}";
+            statusCard.Text = $"  电池告警：0x{snapshot.BatteryAlert!.Value:X2}  ·  适配器：{FormatAdapterLevel(adapterLevel)}";
             return;
         }
 
         if (apOnline && adapterLevel == 0 && (snapshot.CurrentMa ?? 0) == 0 && !batteryAlert)
         {
             statusCard.ForeColor = AppTheme.WarnAmber;
-            statusCard.Text = "  ⚠ 疑似线缆 e-marker 锁死：请更换 USB-C 线，或拔下充电头等 30 秒再插回";
+            statusCard.Text = "  ⚠ 疑似线缆 e-marker 锁死：请换线或拔充电头 30 秒再插回";
             return;
         }
 
         statusCard.ForeColor = AppTheme.Text;
-        statusCard.Text = $"  适配器：{FormatAdapterLevel(adapterLevel)} · {FormatApState(apOnline)} · 电池告警：无";
+        statusCard.Text = $"  适配器：{FormatAdapterLevel(adapterLevel)}  ·  {FormatApState(apOnline)}  ·  告警：无";
     }
 
     private void UpdateChannelStatus()

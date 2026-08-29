@@ -19,7 +19,7 @@ internal static class SnapshotProgram
 
         // 画布尺寸与 Form1.ClientSize 一致，坐标也按 Form1 布局摆放。
         const int canvasWidth = 700;
-        const int canvasHeight = 772;
+        const int canvasHeight = 830;
 
         ProgressRing ring = new();
         SlimSlider slider = new();
@@ -45,25 +45,25 @@ internal static class SnapshotProgram
         usedCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         availableCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         statusCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
-        usedCard.Text = "  电池电量：72%    电压：15,645 mV    温度：28.5°C    健康度：84%";
-        availableCard.Text = "  充电功率：38.4 W    电流：1,234 mA    设计容量：99,000 mAh    循环：98 次";
-        statusCard.Text = "  适配器：65W 级 · AC 在线 · 电池告警：无";
+        usedCard.Text = "  电量：72%  ·  电压：15,645 mV\n  温度：28.5°C  ·  健康度：84%";
+        availableCard.Text = "  充电功率：38.4 W  ·  电流：1,234 mA\n  设计容量：99,000 mAh  ·  循环：98 次";
+        statusCard.Text = "  适配器：65W 级  ·  AC 在线  ·  告警：无";
 
-        ConfigureChoice(strategyStandard, "标准", 146, 490, false);
-        ConfigureChoice(strategyBalanced, "均衡", 312, 490, false);
-        ConfigureChoice(strategyStationary, "保养慢充", 478, 490, true);
-        ConfigureChoice(modeOffice, "办公 25W", 146, 538, false);
-        ConfigureChoice(modeGaming, "游戏 45W", 312, 538, true);
-        ConfigureChoice(modeTurbo, "极速 65W", 478, 538, false);
+        ConfigureChoice(strategyStandard, "标准", 146, 560, false);
+        ConfigureChoice(strategyBalanced, "均衡", 312, 560, false);
+        ConfigureChoice(strategyStationary, "保养慢充", 478, 560, true);
+        ConfigureChoice(modeOffice, "办公 25W", 146, 608, false);
+        ConfigureChoice(modeGaming, "游戏 45W", 312, 608, true);
+        ConfigureChoice(modeTurbo, "极速 65W", 478, 608, false);
 
         ring.SetBounds(210, 66, 240, 240);
         advanced.SetBounds(556, 20, 96, 38);
-        usedCard.SetBounds(48, 312, 604, 52);
-        availableCard.SetBounds(48, 372, 604, 52);
-        statusCard.SetBounds(48, 432, 604, 52);
-        slider.SetBounds(48, 620, 530, 42);
+        usedCard.SetBounds(48, 308, 604, 80);
+        availableCard.SetBounds(48, 392, 604, 80);
+        statusCard.SetBounds(48, 476, 604, 80);
+        slider.SetBounds(48, 688, 530, 42);
         button.Checked = true;
-        button.SetBounds(48, 672, 604, 48);
+        button.SetBounds(48, 740, 604, 48);
 
         using Bitmap bitmap = new(canvasWidth, canvasHeight);
         using (Graphics graphics = Graphics.FromImage(bitmap))

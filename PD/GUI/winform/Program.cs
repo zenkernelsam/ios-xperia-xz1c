@@ -9,6 +9,28 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        try
+        {
+            return MainCore(args);
+        }
+        catch (Exception exception)
+        {
+            try
+            {
+                File.AppendAllText(
+                    @"D:\Desktop\Patch\PD\_gui_startup.log",
+                    $"[{DateTime.Now:HH:mm:ss}] FATAL: {exception}\n");
+            }
+            catch
+            {
+            }
+
+            throw;
+        }
+    }
+
+    private static int MainCore(string[] args)
+    {
         if (args.Contains("backend-verify", StringComparer.OrdinalIgnoreCase) ||
             args.Contains("diagnostics", StringComparer.OrdinalIgnoreCase))
         {

@@ -410,3 +410,22 @@ python test_0802_trigger.py   # 修改脚本让 target=75 不还原, 或手动
 M1 第一件事: 写 EcBackend.cs 双通道抽象层, 然后搭 WinForms 骨架。
 ```
 
+---
+
+## 附：GUI 开发 AI 迷路导航表（2026-08-29 增补）
+
+> 新 Agent 困惑时按场景查表；核心原则：先跑 `check_now_v2.py` 看现实状态，
+> 再查 GUI_PLAN.md 附录 D 的判决表，最后才动手改代码。
+
+| 困惑场景 | 必读文档 | 可跑/可抄脚本 |
+|---|---|---|
+| ① EC 寄存器语义/地址不确定 | `src\mech-forza-control\docs\ec-register-map.md`（权威表）；`GUI_PLAN.md` 附录 D1-D13（实测判决） | `wujie14x_battery_tool.py`（R_* 常量段）；`check_now_v2.py`（一键现状） |
+| ② 双通道/I2EC/ACPIDriver 搞不清 | `GUI_PLAN.md` 附录 D1/D2（并发污染 + 0x7FF 分界） | `verify_gui_foundation.py`（RouterEC/throttle/self_validate 范例）；`charge_power_guard_win2.py` 的 I2EC 类（端口协议唯一可信实现） |
+| ③ 充电上限（两步触发） | `GUI_PLAN_TRAPS.md` §两步触发验证史；`GUI_PLAN.md` D13 | `force_charge_stop.py`（Step2）；`apply_charge_targets.py`（含 gate 检查） |
+| ④ 45W 守护逻辑/参数 | `charge_power_guard_win2.py`（v3.3 终版）；`GUI_PLAN_TRAPS.md` §守护 bug 修复链（v3.1 振荡/v3.2 卡死/v3.3 不恢复） | `restart_guard_optimized.ps1` |
+| ⑤ 写 EC 前注意什么 | `GUI_PLAN_TRAPS.md` 全文（三条致命陷阱）；`GUI_PLAN.md` D10（五步闭环+三物理前提） | `verify_gui_foundation.py`（可运行范例） |
+| ⑥ UI 色卡/绘制细节 | `GUI_PLAN.md` 附录 B.2（16 色 57 处命中+FoxUI 函数地址） | `wise_assets\menu_analysis*.py`（像素分析）；IDA MCP `py_val` 反编译 |
+| ⑦ 某方案是否已排除 | `GUI_PLAN.md` D12（上限 10 方案+功率 8 方案穷尽清单）；`FUTURE_RESEARCH.md` F1-F10 | — |
+| ⑧ git 提交乱码 | `GIT_GUIDE.md` | `git_commit.py "msg" --push`；`fix_commit_msgs.py` |
+| ⑨ 深层逆向 | `src\ec_reverse\docs\`；`src\mech-forza-control\docs\llm\ec-mode-switch.md`；`FINDINGS_LINUX.md` §九 | IDA MCP（IDB: `PD\GUI\Wise Memory Optimizer\WiseMemoryOptimzer.exe.i64`） |
+

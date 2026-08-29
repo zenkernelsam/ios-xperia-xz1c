@@ -19,6 +19,12 @@ public sealed class CardPanel : Control
         ForeColor = AppTheme.Text;
     }
 
+    protected override void OnTextChanged(EventArgs e)
+    {
+        base.OnTextChanged(e);
+        Invalidate();
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
@@ -35,14 +41,14 @@ public sealed class CardPanel : Control
         using Pen borderPen = new(AppTheme.Border, DeviceDpi / 96F);
         graphics.DrawPath(borderPen, bodyPath);
 
-        Rectangle textRectangle = Rectangle.Inflate(ClientRectangle, -14, 0);
+        Rectangle textRectangle = Rectangle.Inflate(ClientRectangle, -14, -6);
         TextRenderer.DrawText(
             graphics,
             Text,
             Font,
             textRectangle,
             ForeColor,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.PreserveGraphicsClipping);
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.PreserveGraphicsClipping);
     }
 
     private static GraphicsPath CreateRoundedRectangle(Rectangle rectangle, int radius)
