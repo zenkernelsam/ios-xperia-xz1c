@@ -46,7 +46,7 @@ c) 5.0 Linux 构建的样式工厂代码路径与 Windows 不同（如直接用
 
 **谜底揭晓：5.0 Linux bin 的 "Fusion" 根本不是独立字符串，而是 LLVM 符号区的复用串。**
 
-IDA（IDB: `archive/linux_extract/plecs/PLECS.bin.i64`，已标注）定位过程：
+IDA（IDB: ~~`archive/linux_extract/plecs/PLECS.bin.i64`，已标注~~ *2026-08-24 结项清理中删除；定位过程完整记录于本节文字*）定位过程：
 1. `QStyleFactory::create` 是 extern 导入（PLT 槽 `0x5A4D60`），全 bin 仅 **2 个调用点**
    （`0x1989274` / `0x1BB2C22`）——比 Windows exe 还干净；
 2. 调用点 #1 = `plecs_colors_dev_tool`（`0x1988DE0`，PLECS Colors 开发者调色工具，
@@ -76,7 +76,7 @@ IDA 干跑验证：两处 lea 反汇编均指向新串 ✓；标注 4 函数 + 3
 
 ## 4.9 Linux 对照分析（✅ 2026-08-22 完成，机制演化史补全）
 
-IDB: `archive/linux_extract_49/plecs/PLECS.bin.i64`（已标注 4 函数 + 3 注释）。
+IDB: ~~`archive/linux_extract_49/plecs/PLECS.bin.i64`~~（*2026-08-24 结项清理中删除*；曾标注 4 函数 + 3 注释，过程记录见前文）。
 
 ### 4.9 的样式机制（候选列表 + 双分支）
 

@@ -3,7 +3,7 @@
 > **分支**：WIN506_UI_STYLE_HANDOVER.md 的 Windows 实机执行 + 深化。
 > **日期**：2026-08-22。**状态**：✅ **实机验证通过（2026-08-22）**——5.0 界面已恢复 4.9 原生观感。
 > 分析手段：字节级字符串/导入表探针（`archive/win506_style_probe.py`）+
-> IDA Pro MCP 静态分析（IDB：`archive/win506_ida/PLECS_506_copy.exe.i64`，已标注）。
+> IDA Pro MCP 静态分析（IDB：~~`archive/win506_ida/PLECS_506_copy.exe.i64`，已标注~~ *2026-08-24 结项清理中删除；全部结论已沉淀于本文*）。
 
 ---
 
@@ -194,5 +194,5 @@ v2 新增能力：
 - 注释 4 处（工厂、总入口、事件钩子、新字符串位）
 
 ---
-*产物：`archive/win506_ida/PLECS_506_patch_target.exe.uipatched`；探针结果：`archive/win506_style_probe_result.txt`*
+*产物：~~`archive/win506_ida/PLECS_506_patch_target.exe.uipatched`~~（2026-08-24 结项清理中删除；同构建成品已归档 `themes_archive/standalone_506_win64/`）；探针结果：`archive/win506_style_probe_result.txt`*
 *终版部署哈希：程序目录 PLECS.exe = `71685f8f…`（27 字节 UI 补丁版，实机验证通过）*

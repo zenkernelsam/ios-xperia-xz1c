@@ -333,19 +333,23 @@ v1 patched DMG ×4，仅作 v1↔v2 diff 对照用，不再维护。
 | `archive/pps506_patcher.py` + `archive/pps506_data.json` / `archive/pps506_embedded_license.txt` | 第三方攻击样本原件 + 数据字典/license 存档（物证） |
 | `scripts/deobf6.py` / `deobf7.py` / `deobf8_sandbox.py` | NanoPy 反混淆工具链（需 Python 3.14；用法与五步标准流程见 patcher_analysis 报告附录 A） |
 
-### 9.1 工作区目录结构（2026-08-22 整理生效）
+### 9.1 工作区目录结构（2026-08-24 结项整理生效）
 
 ```
-PLECS_macOS/
-├── HANDOVER.md            # 本文件（唯一入口）
-├── documents/             # 根目录历史报告（授权机制分析 / 风险评估 / VM 备忘）
-├── scripts/               # 可复用工具链（repro / patch / 取证 / 反混淆 / 验证）
-├── archive/               # 一次性与中间产物（todo3_*、deobf2~5、win506 扫描迭代、
-│                          #   pps506 样本及提取物、todo3_dynamic 实验数据）
-└── verify/                # 结题报告群 + IDA 取证 JSON 证据链（保持原位，勿动）
-
-原始安装包/样本统一存放于 ~/Downloads/PLECS/Unpatched/（Standalone + Blockset
-官方原版 tar/dmg/exe 全集），本工作区不再保留样本副本。
+PLECS/  (D:\Desktop\Patch\PLECS)
+├── HANDOVER.md               # 本文件（唯一入口）
+├── HANDOVER_BLOCKSET_WIN.md  # Blockset win64 分支交接（✅ 已结项，转存档）
+├── WIN506_UI_STYLE_HANDOVER.md  # UI 样式分支交接（已结题）
+├── documents/                # 根目录历史报告（授权机制分析 / 风险评估 / VM 备忘）
+├── scripts/                  # 现行工具链（v4/v5 patch 工具、style_patch_auto、
+│                             #   deobf 工具链、AES 字符串表、repro 脚本）
+├── themes_archive/           # 全平台主题变体成品归档（vista/win11/Windows，
+│                             #   Blockset + Standalone win64 + Linux 两代）
+├── archive/                  # 物证与历史对照（pps506 攻击样本、deobf 产物、
+│                             #   linux_patched_v2 交付副本、小体积方法论脚本）
+├── verify/                   # 结题报告群 + IDA 取证 JSON 证据链
+└── work_blockset_win/        # Blockset IDB + .orig 三件套（分支结项保留，
+                              #   应对 macOS 重分析需求与潜在新问题）
 ```
 
 > **清理记录（2026-08-22，经批准，三轮）**：
@@ -369,6 +373,17 @@ PLECS_macOS/
 > **保留**：Unpatched 官方原版全集、Patched_v2 全部成品、extracted/v2_blockset
 > （Blockset 运行时验证未完成）、Original_Patched_v1（用户未批删）。
 > 所有分析结论均已沉淀至 verify 报告群。
+>
+> **第四轮清理（2026-08-24，Blockset win64 结项后，经 LO 批示 + dry-run 校验执行）**：
+> ① Blockset 旧代际（_stage_v3/v4、v2/v3/v4 zip、mex_v2/patch 工具）——被 v5 超集取代；
+> ② Linux 两代 IDB（linux_extract*/plecs/*.i64 ≈2.5GB）——主题变体已归档
+> themes_archive、结论已记录（win506 classic 已实现），orig 可从官方安装器重取；
+> ③ archive 大体积提取物（linux_extract ×2、win506_ida、todo3_dynamic ≈6.6GB）；
+> ④ scripts 临时文件与 v4 以下旧脚本 ×41（win506_patch.py / native_style_patch /
+> win50_* 扫描迭代等，被 auto 版与 v4/v5 工具取代）。
+> **保留**：Blockset 两个 IDB + .orig（应对后续分析与 macOS 复盘）、
+> themes_archive（全部主题成品）、archive 物证（pps506 样本/deobf 产物）、
+> linux_patched_v2 交付副本（未确认他处有副本）。释放 ≈10GB。
 
 ---
 
@@ -439,4 +454,4 @@ PLECS_macOS/
    本文件 §3/§9 索引同步更新。
 5. **同日延伸（Linux + 4.9 考证）**：新增 `verify/linux506_style_feasibility_note.md`
    + `scripts/linux506_style_patch_auto.py`；4.9/5.0 两代 Linux IDB 均已标注存盘
-   （archive/linux_extract*/plecs/*.i64）。Linux 实机验证待做（重启至 Ubuntu 测试）。
+   （~~archive/linux_extract*/plecs/*.i64~~ 2026-08-24 结项清理中删除，标注内容已记录于 linux506_style_feasibility_note.md）。Linux 实机验证待做（重启至 Ubuntu 测试）。
