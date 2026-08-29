@@ -274,7 +274,7 @@ public sealed class PowerGuard : IDisposable
             }
 
             bool powerOk = systemWatts < limitWatts - hysteresisWatts;
-            bool socOk = !socLimit.HasValue || currentSoc < socLimit.Value - 1;
+            bool socOk = !socLimit.HasValue || currentSoc < socLimit.Value - 5; // 权威 v3 滞回 5%
             bool tempOk = batteryCelsius < temperatureResume;
             if (powerOk && socOk && tempOk)
             {

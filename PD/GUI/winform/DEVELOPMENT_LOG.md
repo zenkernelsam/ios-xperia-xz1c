@@ -127,3 +127,22 @@
 - `tools\Snapshot` 扩展为 700×640 画布并按 `Form1` 布局同时离屏渲染：实心饼图（72% / 38.4 W / 45W 上限，绿色态）、两张信息卡、SlimSlider（80%）、PillButton；输出 `ui_snapshot.png` 已人工核对：实心饼盘、卡片圆角边框、橙色药丸按钮全部正常，无白底、无错位、文本无溢出。
 - `dotnet build -c Release` 通过：0 警告 / 0 错误；`dotnet publish -c Release -r win-x64 --self-contained true -p:PublishAot=false -o ..\publish` 通过（保持 `PublishAot=false` / `Trimming=false`）。
 - 未启动 GUI，未执行任何 EC 写入，未改动 `EcBackend` / `PowerGuard` / EC 协议，项目未新增第三方依赖。
+
+## 2026-08-29 · 以「AI万能字典」权威资料复核核心逻辑
+
+> 权威依据（`AI万能字典.md` 引用）：`charge_power_guard_win2.py`（守护 v3.3）、`apply_charge_targets.py`、`wujie14x_battery_tool.py`、`verify_gui_foundation.py`、`ec-mode-switch.md`、`ec-register-map.md`。
+
+复核发现并修复 5 处：
+
+- **B1 SOC 兜底滞回 1%→5%**：`PowerGuard` 恢复阈值对齐守护 v3.3（`rsoc < soc_limit - 5`，权威 `charge_power_guard_win2.py` L214）。
+- **B2 两步触发写 0x07B9 保留 bit7**：对齐 `apply_charge_targets.py` L135 的 `(cur & 0x80) | target` RMW（bit7=停充指示位），原直接写目标值会清掉 bit7。
+- **B3 PL override 启用序列**：新增 `EcBackend.EnablePlGate()`（先 0x0741.bit0=1 → 0x0727|=0x40，对齐 GUI_PLAN 4.2 与 `wujie14x_battery_tool.py`）；`AdvancedSettingsForm` 加"启用门控"按钮。
+- **B4 I2EC 自校验 SPCTRL1 采样 3 次**：对齐 `verify_gui_foundation.py`（固件模式位可能瞬态），任一样本低 2 位=11 即可写。
+- **B5 PL4 双倍标志**：0x0727.bit7=1 时 PL4 写入 ÷2（对齐 `ec-mode-switch.md` L427-446）。
+
+以实测为准、不改的文档冲突（记录备查）：
+- 0x0434 电流符号：`ec-register-map.md` 注"正值=放电" vs `HANDOVER`+守护实测"正充负放"（GUI 实测充电中 I>0 → 正充负放，C# 正确）。
+- 电池温度换算 273.15 vs 权威 `(raw-2732)/10`：0.05°C 差异，可忽略。
+- 0x049F 命名："BIOS_INFO_3"（ec-register-map）vs "适配器等级 bits3:6"（HANDOVER/TRAPS）：显示功能，待进一步位级核实。
+
+验证：`dotnet build` 0 警告 / 0 错误；`backend-verify` 只读实测 `I2EC SELF-VALIDATION PASS`（RSOC=63%、充电 2857mA/41.7W、上限 89% gate ON），未触发 EC 写。

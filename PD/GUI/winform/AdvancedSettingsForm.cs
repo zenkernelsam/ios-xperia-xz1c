@@ -35,11 +35,13 @@ internal sealed class AdvancedSettingsForm : Form
 
         Label plTitle = MakeLabel("CPU 功耗墙 PL override（实验）", 10.5F, FontStyle.Bold, AppTheme.Text, 24, 56, 440, 24);
         plInfo = MakeLabel("读取中…", 10F, FontStyle.Regular, AppTheme.SecondaryText, 24, 82, 572, 22);
-        PillButton plApply = MakeButton("应用 30 / 38 / 42", 24, 108, 180, 34);
+        PillButton plApply = MakeButton("应用 30/38/42", 24, 108, 140, 34);
         plApply.Clicked += async (_, _) => await ApplyPlAsync(30, 38, 42);
-        PillButton plBios = MakeButton("跟随 BIOS", 216, 108, 150, 34);
+        PillButton plGate = MakeButton("启用门控", 172, 108, 120, 34);
+        plGate.Clicked += async (_, _) => await EnablePlGateAsync();
+        PillButton plBios = MakeButton("跟随 BIOS", 300, 108, 120, 34);
         plBios.Clicked += async (_, _) => await ApplyPlAsync(0, 0, 0);
-        Label plNote = MakeLabel("需 ApExist + Custom 门控（0x0727.bit6）", 9F, FontStyle.Regular, AppTheme.SecondaryText, 378, 108, 218, 34);
+        Label plNote = MakeLabel("门控：ApExist + Custom（0x0727.bit6）", 9F, FontStyle.Regular, AppTheme.SecondaryText, 428, 108, 168, 34);
 
         Label tccTitle = MakeLabel("TCC 温度目标", 10.5F, FontStyle.Bold, AppTheme.Text, 24, 156, 440, 24);
         tccSlider.SetBounds(24, 184, 380, 40);
@@ -64,6 +66,7 @@ internal sealed class AdvancedSettingsForm : Form
             plTitle,
             plInfo,
             plApply,
+            plGate,
             plBios,
             plNote,
             tccTitle,
@@ -108,6 +111,14 @@ internal sealed class AdvancedSettingsForm : Form
         EcWriteResult result = await Task.Run(() => backend.SetPlOverride(pl1, pl2, pl4));
         plInfo.ForeColor = result.Success ? AppTheme.OkGreen : AppTheme.BadRed;
         plInfo.Text = result.Success ? $"已应用：{result.Message}" : $"失败：{result.Message}";
+        await RefreshPlAsync();
+    }
+
+    private async Task EnablePlGateAsync()
+    {
+        EcWriteResult result = await Task.Run(backend.EnablePlGate);
+        plInfo.ForeColor = result.Success ? AppTheme.OkGreen : AppTheme.BadRed;
+        plInfo.Text = result.Success ? $"门控已启用：{result.Message}" : $"启用失败：{result.Message}";
         await RefreshPlAsync();
     }
 

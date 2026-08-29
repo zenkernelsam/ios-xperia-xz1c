@@ -1,4 +1,4 @@
-﻿# macOS
+# macOS
 .DS_Store
 
 # Installers & compiled binaries — kept out of Git
@@ -19,12 +19,14 @@ piebald_orig_v0.5.2
 # === PLECS UI style branch (2026-08-22) ===
 # 大型二进制与解包物一律不入库（GitHub 100MB 限制 + 体积卫生）
 *.bin
+*.uipatched
 *.so
 *.so.*
 *.dll
 *.tar.gz
 *.dmg
 *.zip
+PLECS/themes_archive/
 linux_extract/
 linux_extract_49/
 win506_ida/*.exe*

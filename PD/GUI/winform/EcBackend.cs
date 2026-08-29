@@ -189,8 +189,21 @@ public sealed class EcBackend : IDisposable
             }
         }
 
-        byte? spctrl = ReadI2ec(0x200D);
-        i2ecTrusted = spctrl.HasValue && (spctrl.Value & 0x03) == 0x03;
+        // 数据对拍全过 → 再校验 SPCTRL1 写能力。多次采样（权威 verify_gui_foundation 采样 3 次，
+        // 固件模式位可能呈瞬态），任一样本低 2 位=11 即认定可写路径存在。
+        bool rwReady = false;
+        byte? spctrl = null;
+        for (int i = 0; i < 3; i++)
+        {
+            spctrl = ReadI2ec(0x200D);
+            if (spctrl.HasValue && (spctrl.Value & 0x03) == 0x03)
+            {
+                rwReady = true;
+                break;
+            }
+        }
+
+        i2ecTrusted = rwReady;
         Status = i2ecTrusted ? EcBackendStatus.I2ecReady : EcBackendStatus.SelfValidationFailed;
         LastError = i2ecTrusted ? string.Empty : $"I2EC control mode invalid (SPCTRL1={Format(spctrl)})";
         return i2ecTrusted;
@@ -272,7 +285,10 @@ public sealed class EcBackend : IDisposable
             return new EcWriteResult(false, "No trusted EC channel", null, null);
         }
 
-        EcWriteResult targetResult = SafeWriteByte(ChargeTargetRegister, targetPercent);
+        // 权威（apply_charge_targets.py）：写 0x07B9 保留 bit7（停充指示位），只改低 7 位目标%。
+        byte? currentTarget = ReadByte(ChargeTargetRegister);
+        byte targetValue = (byte)(((currentTarget ?? 0) & 0x80) | targetPercent);
+        EcWriteResult targetResult = SafeWriteByte(ChargeTargetRegister, targetValue);
         if (!targetResult.Success)
         {
             return targetResult;
@@ -381,8 +397,49 @@ public sealed class EcBackend : IDisposable
     }
 
     /// <summary>
+    /// 启用 PL override 门控（蓝图 GUI_PLAN 4.2 启用顺序）：
+    /// 先写 0x0741.bit0=1（ApExist），再写 0x0727|=0x40（CustomerModeLight），之后才写 PL。
+    /// 参照权威 wujie14x_battery_tool.py（ensure_ap + 0x0727|=0x40）。
+    /// </summary>
+    public EcWriteResult EnablePlGate()
+    {
+        byte? apExist = ReadByte(ApExistFlagRegister);
+        if (!apExist.HasValue)
+        {
+            return new EcWriteResult(false, "读取 ApExist 失败", null, null);
+        }
+
+        if ((apExist.Value & 0x01) == 0)
+        {
+            EcWriteResult result = SafeWriteByte(ApExistFlagRegister, (byte)(apExist.Value | 0x01));
+            if (!result.Success)
+            {
+                return new EcWriteResult(false, $"启用 ApExist 失败：{result.Message}", null, null);
+            }
+        }
+
+        byte? customGate = ReadByte(CustomGateRegister);
+        if (!customGate.HasValue)
+        {
+            return new EcWriteResult(false, "读取 Custom 门控失败", null, null);
+        }
+
+        if ((customGate.Value & 0x40) == 0)
+        {
+            EcWriteResult result = SafeWriteByte(CustomGateRegister, (byte)(customGate.Value | 0x40));
+            if (!result.Success)
+            {
+                return new EcWriteResult(false, $"启用 Custom 门控失败：{result.Message}", null, null);
+            }
+        }
+
+        return new EcWriteResult(true, "PL 门控已启用（ApExist + CustomerModeLight）", null, null);
+    }
+
+    /// <summary>
     /// 写 CPU 功耗墙 PL override（0x0783/84/85，字节=W，0=跟随 BIOS）。
-    /// 门控：ApExist=1 且 0x0727.bit6=1；任一不满足则拒绝写入。
+    /// 门控：ApExist=1 且 0x0727.bit6=1；任一不满足则拒绝写入（可先调 EnablePlGate）。
+    /// PL4 双倍标志：0x0727.bit7=1 时写入值需 ÷2（EC 固件自动翻倍，参照 ec-mode-switch.md）。
     /// </summary>
     public EcWriteResult SetPlOverride(int? pl1, int? pl2, int? pl4)
     {
@@ -401,19 +458,23 @@ public sealed class EcBackend : IDisposable
         (bool apExist, bool customGate) = ReadPlGate();
         if (!apExist)
         {
-            return new EcWriteResult(false, "ApExist 不在线（0x0741.bit0=0），PL 门控不满足", null, null);
+            return new EcWriteResult(false, "ApExist 不在线（0x0741.bit0=0），PL 门控不满足（可先启用门控）", null, null);
         }
 
         if (!customGate)
         {
-            return new EcWriteResult(false, "Custom 门控未启用（0x0727.bit6=0），PL 写入被拒绝", null, null);
+            return new EcWriteResult(false, "Custom 门控未启用（0x0727.bit6=0），PL 写入被拒绝（可先启用门控）", null, null);
         }
+
+        byte? customGateRaw = ReadByte(CustomGateRegister);
+        bool pl4Double = customGateRaw.HasValue && (customGateRaw.Value & 0x80) != 0;
+        byte pl4Value = pl4.HasValue ? (byte)(pl4Double ? Math.Max(0, pl4.Value / 2) : pl4.Value) : (byte)0;
 
         (ushort address, byte value)[] writes =
         {
             (PlOverrideBaseRegister, (byte)(pl1 ?? 0)),
             ((ushort)(PlOverrideBaseRegister + 1), (byte)(pl2 ?? 0)),
-            ((ushort)(PlOverrideBaseRegister + 2), (byte)(pl4 ?? 0)),
+            ((ushort)(PlOverrideBaseRegister + 2), pl4Value),
         };
 
         foreach ((ushort address, byte value) in writes)
@@ -425,7 +486,7 @@ public sealed class EcBackend : IDisposable
             }
         }
 
-        return new EcWriteResult(true, $"PL override 已应用（PL1={pl1?.ToString() ?? "跟随BIOS"}，PL2={pl2?.ToString() ?? "跟随BIOS"}，PL4={pl4?.ToString() ?? "跟随BIOS"}）", null, null);
+        return new EcWriteResult(true, $"PL override 已应用（PL1={pl1?.ToString() ?? "跟随BIOS"}，PL2={pl2?.ToString() ?? "跟随BIOS"}，PL4={pl4?.ToString() ?? "跟随BIOS"}{(pl4Double ? "，双倍标志=1 已÷2" : "")}）", null, null);
     }
 
     /// <summary>读取 TCC 完整字节（0x0786）。</summary>
