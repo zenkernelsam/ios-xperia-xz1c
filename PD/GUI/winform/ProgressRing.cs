@@ -35,7 +35,7 @@ public sealed class ProgressRing : Control
         Graphics graphics = e.Graphics;
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
         graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        graphics.Clear(Parent?.BackColor ?? AppTheme.Background);
+        graphics.Clear(BackColor);
 
         // WMO 细环仪表（B.2）：约 22px 环带、同色相淡化轨道、活跃弧从 12 点钟开始。
         float scale = DeviceDpi / 96F;
@@ -101,4 +101,3 @@ public sealed class ProgressRing : Control
         }
     }
 }
-

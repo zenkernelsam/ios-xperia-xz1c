@@ -23,8 +23,8 @@ public static class AppTheme
     public static readonly Color WarnTrack = Color.FromArgb(0xFE, 0xE3, 0xB1);
     public static readonly Color BadRed = Color.FromArgb(0xDF, 0x3A, 0x3A);
     public static readonly Color BadTrack = Color.FromArgb(0xF6, 0xC6, 0xC6);
+    public static readonly Color IconBlue = Color.FromArgb(0x72, 0xB4, 0xF0);
     public static readonly Color RingText = Color.FromArgb(0xFD, 0xFD, 0xFD);
 }
-
 
 

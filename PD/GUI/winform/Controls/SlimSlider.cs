@@ -81,7 +81,7 @@ public sealed class SlimSlider : Control
         base.OnPaint(e);
         Graphics graphics = e.Graphics;
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        graphics.Clear(Parent?.BackColor ?? AppTheme.Background);
+        graphics.Clear(BackColor);
 
         const int trackHeight = 6;
         int thumbSize = (int)Math.Round(20F * DeviceDpi / 96F);

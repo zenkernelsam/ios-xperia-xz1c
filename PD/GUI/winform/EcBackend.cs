@@ -79,6 +79,8 @@ public sealed class EcBackend : IDisposable
     public const ushort FlexiChargeSlotRegister = 0x0773;
     public const ushort PowerSourceRegister = 0x0490;
     public const ushort StatusRegister = 0x0768;
+    public const ushort SharedTriggerRegister = 0x0767;
+    public const ushort UsbCPowerStateRegister = 0x07CC;
     public const ushort DesiredVoltageRegister = 0x0522;
     public const ushort QueuedVoltageRegister = 0x0836;
     public const ushort PendingVoltageRegister = 0x0832;
@@ -119,82 +121,91 @@ public sealed class EcBackend : IDisposable
     public bool HasAcpiChannel => acpiHandle is not null;
     public bool HasI2ecChannel => winRing0Handle is not null;
     public bool IsI2ecTrusted => i2ecTrusted;
+    public bool IsElevated => Environment.IsPrivilegedProcess;
     public IReadOnlyList<byte?> I2ecSpctrlSamples => i2ecSpctrlSamples;
 
     public bool Initialize()
     {
-        lock (accessGate)
+        writeQueue.Wait();
+        try
         {
-            if (disposed)
+            lock (accessGate)
             {
-                LastError = "EC backend has already been disposed";
-                return false;
-            }
-
-            DisposeHandles();
-            LastError = string.Empty;
-            i2ecSpctrlSamples = Array.Empty<byte?>();
-
-            try
-            {
-                SafeFileHandle handle = NativeMethods.CreateFileW(
-                    AcpiDevicePath,
-                    GenericRead | GenericWrite,
-                    FileShareRead | FileShareWrite,
-                    IntPtr.Zero,
-                    OpenExisting,
-                    0,
-                    IntPtr.Zero);
-                if (handle.IsInvalid)
+                if (disposed)
                 {
-                    handle.Dispose();
+                    LastError = "EC backend has already been disposed";
+                    return false;
                 }
-                else
-                {
-                    acpiHandle = handle;
-                }
-            }
-            catch (Exception exception)
-            {
-                LastError = $"ACPIDriver unavailable: {exception.Message}";
-            }
 
-            try
-            {
-                SafeFileHandle handle = NativeMethods.CreateFileW(
-                    WinRing0DevicePath,
-                    GenericRead | GenericWrite,
-                    0,
-                    IntPtr.Zero,
-                    OpenExisting,
-                    0,
-                    IntPtr.Zero);
-                if (handle.IsInvalid)
+                DisposeHandles();
+                LastError = string.Empty;
+                i2ecSpctrlSamples = Array.Empty<byte?>();
+
+                try
                 {
-                    handle.Dispose();
+                    SafeFileHandle handle = NativeMethods.CreateFileW(
+                        AcpiDevicePath,
+                        GenericRead | GenericWrite,
+                        FileShareRead | FileShareWrite,
+                        IntPtr.Zero,
+                        OpenExisting,
+                        0,
+                        IntPtr.Zero);
+                    if (handle.IsInvalid)
+                    {
+                        handle.Dispose();
+                    }
+                    else
+                    {
+                        acpiHandle = handle;
+                    }
+                }
+                catch (Exception exception)
+                {
+                    LastError = $"ACPIDriver unavailable: {exception.Message}";
+                }
+
+                try
+                {
+                    SafeFileHandle handle = NativeMethods.CreateFileW(
+                        WinRing0DevicePath,
+                        GenericRead | GenericWrite,
+                        0,
+                        IntPtr.Zero,
+                        OpenExisting,
+                        0,
+                        IntPtr.Zero);
+                    if (handle.IsInvalid)
+                    {
+                        handle.Dispose();
+                        LastError = LastError.Length == 0
+                            ? "WinRing0 not loaded"
+                            : $"{LastError}; WinRing0 not loaded";
+                    }
+                    else
+                    {
+                        winRing0Handle = handle;
+                    }
+                }
+                catch (Exception exception)
+                {
                     LastError = LastError.Length == 0
-                        ? "WinRing0 not loaded"
-                        : $"{LastError}; WinRing0 not loaded";
+                        ? $"WinRing0 unavailable: {exception.Message}"
+                        : $"{LastError}; WinRing0 unavailable: {exception.Message}";
                 }
-                else
-                {
-                    winRing0Handle = handle;
-                }
-            }
-            catch (Exception exception)
-            {
-                LastError = LastError.Length == 0
-                    ? $"WinRing0 unavailable: {exception.Message}"
-                    : $"{LastError}; WinRing0 unavailable: {exception.Message}";
-            }
 
-            Status = acpiHandle is not null
-                ? EcBackendStatus.AcpiReady
-                : winRing0Handle is not null
-                    ? EcBackendStatus.I2ecReady
-                    : EcBackendStatus.NotInitialized;
-            handlesReady = acpiHandle is not null || winRing0Handle is not null;
-            return Status != EcBackendStatus.NotInitialized;
+                Status = acpiHandle is not null
+                    ? EcBackendStatus.AcpiReady
+                    : winRing0Handle is not null
+                        ? EcBackendStatus.I2ecReady
+                        : EcBackendStatus.NotInitialized;
+                handlesReady = acpiHandle is not null || winRing0Handle is not null;
+                return Status != EcBackendStatus.NotInitialized;
+            }
+        }
+        finally
+        {
+            writeQueue.Release();
         }
     }
 
@@ -228,6 +239,13 @@ public sealed class EcBackend : IDisposable
 
     private bool SelfValidateCore()
     {
+        if (disposed)
+        {
+            i2ecTrusted = false;
+            Status = EcBackendStatus.NotInitialized;
+            LastError = "EC backend has already been disposed";
+            return false;
+        }
 
         // A same-channel comparison is not a validation.  The reference
         // verifier requires a second, independent ACPIDriver result; without
@@ -263,13 +281,20 @@ public sealed class EcBackend : IDisposable
                     LastError = $"I2EC validation failed at 0x{address:X3} (I2EC={Format(viaI2ec)}, reference={Format(viaAcpi)})";
                     return false;
                 }
+
+                if (address == 0x04AB && (viaI2ec.Value > 100 || viaAcpi.Value > 100))
+                {
+                    Status = EcBackendStatus.SelfValidationFailed;
+                    LastError = $"RSOC validation returned an implausible value (I2EC={viaI2ec.Value}, reference={viaAcpi.Value})";
+                    return false;
+                }
             }
 
-                // SPCTRL1 can briefly expose a restricted mode while the EC
-                // changes power state.  Take the same three samples as the
-                // authoritative Python verifier, but reject the known all-
-                // 0x3F interleaved-garbage pattern even though its low bits
-                // look writable.
+            // SPCTRL1 can briefly expose a restricted mode while the EC
+            // changes power state. Take the same three samples as the
+            // authoritative Python verifier, but reject the known all-
+            // 0x3F interleaved-garbage pattern even though its low bits
+            // look writable.
             byte?[] samples = new byte?[3];
             for (int i = 0; i < samples.Length; i++)
             {
@@ -345,9 +370,23 @@ public sealed class EcBackend : IDisposable
         ushort address,
         byte value,
         bool allowChargeLimitSequence = false,
-        bool forceI2ec = false)
+        bool forceI2ec = false,
+        bool allowStructuredWrite = false,
+        bool allowVoltageLeverSequence = false)
     {
-        if (!IsWritePolicyAllowed(address, value, allowChargeLimitSequence, out string policyError))
+        if (!Environment.IsPrivilegedProcess)
+        {
+            LastError = "管理员权限是 EC 写入的前置条件";
+            return new EcWriteResult(false, LastError, value, null);
+        }
+
+        if (!IsWritePolicyAllowed(
+                address,
+                value,
+                allowChargeLimitSequence,
+                allowStructuredWrite,
+                allowVoltageLeverSequence,
+                out string policyError))
         {
             LastError = policyError;
             return new EcWriteResult(false, policyError, value, null);
@@ -373,7 +412,13 @@ public sealed class EcBackend : IDisposable
         }
 
         Throttle();
-        if (!WriteThrough(address, value, forceI2ec, allowChargeLimitSequence))
+        if (!WriteThrough(
+                address,
+                value,
+                forceI2ec,
+                allowChargeLimitSequence,
+                allowStructuredWrite,
+                allowVoltageLeverSequence))
         {
             return new EcWriteResult(false, "EC write request failed", value, original);
         }
@@ -394,6 +439,11 @@ public sealed class EcBackend : IDisposable
         if (targetPercent is < 20 or > 100)
         {
             return new EcWriteResult(false, "Charge limit must be between 20% and 100%", null, null);
+        }
+
+        if (!Environment.IsPrivilegedProcess)
+        {
+            return new EcWriteResult(false, "需要管理员权限才能设置充电上限", targetPercent, null);
         }
 
         // The verified two-step recipe is deliberately an I2EC transaction.
@@ -498,6 +548,11 @@ public sealed class EcBackend : IDisposable
             return new EcVoltageWriteResult(false, "充电电压目标超出安全范围", millivolts, null, null);
         }
 
+        if (!Environment.IsPrivilegedProcess)
+        {
+            return new EcVoltageWriteResult(false, "需要管理员权限才能写入电压杠杆", millivolts, null, null);
+        }
+
         if (!IsI2ecTrusted)
         {
             return new EcVoltageWriteResult(false, "I2EC 自校验未通过，拒绝电压杠杆写入", millivolts, null, null);
@@ -518,6 +573,11 @@ public sealed class EcBackend : IDisposable
         if (millivolts is < 8000 or > ushort.MaxValue)
         {
             return new EcVoltageWriteResult(false, "充电电压目标超出安全范围", millivolts, null, null);
+        }
+
+        if (!Environment.IsPrivilegedProcess)
+        {
+            return new EcVoltageWriteResult(false, "需要管理员权限才能维持电压杠杆", millivolts, null, null);
         }
 
         if (!IsI2ecTrusted)
@@ -545,9 +605,19 @@ public sealed class EcBackend : IDisposable
         }
 
         Throttle();
-        if (!WriteWordRaw(DesiredVoltageRegister, (ushort)millivolts) ||
-            !WriteWordRaw(QueuedVoltageRegister, (ushort)millivolts) ||
-            !WriteThrough(PendingVoltageRegister, (byte)(pending.Value | 0x02), forceI2ec: true))
+        if (!WriteWordRaw(
+                DesiredVoltageRegister,
+                (ushort)millivolts,
+                allowVoltageLeverSequence: true) ||
+            !WriteWordRaw(
+                QueuedVoltageRegister,
+                (ushort)millivolts,
+                allowVoltageLeverSequence: true) ||
+            !WriteThrough(
+                PendingVoltageRegister,
+                (byte)(pending.Value | 0x02),
+                forceI2ec: true,
+                allowVoltageLeverSequence: true))
         {
             return new EcVoltageWriteResult(false, "电压杠杆写入失败", millivolts, desired, queued);
         }
@@ -666,6 +736,12 @@ public sealed class EcBackend : IDisposable
 
         return ExecuteWriteTransaction(() =>
         {
+            EcWriteResult onlineResult = EnsureAdapterOnlineCore();
+            if (!onlineResult.Success)
+            {
+                return onlineResult;
+            }
+
             EcWriteResult apResult = EnsureApExistCore();
             if (!apResult.Success)
             {
@@ -686,7 +762,10 @@ public sealed class EcBackend : IDisposable
                 return new EcWriteResult(true, "充电策略已是目标档位", strategyBits, current.Value);
             }
 
-            EcWriteResult result = SafeWriteByteCore(ChargeStrategyRegister, target);
+            EcWriteResult result = SafeWriteByteCore(
+                ChargeStrategyRegister,
+                target,
+                allowStructuredWrite: true);
             return result.Success
                 ? new EcWriteResult(true, $"充电策略已设为档位 {strategyBits}（位域 0x{target:X2}）", target, result.Actual)
                 : result;
@@ -712,6 +791,12 @@ public sealed class EcBackend : IDisposable
 
         return ExecuteWriteTransaction(() =>
         {
+            EcWriteResult onlineResult = EnsureAdapterOnlineCore();
+            if (!onlineResult.Success)
+            {
+                return onlineResult;
+            }
+
             EcWriteResult apResult = EnsureApExistCore();
             if (!apResult.Success)
             {
@@ -763,6 +848,12 @@ public sealed class EcBackend : IDisposable
     {
         return ExecuteWriteTransaction(() =>
         {
+            EcWriteResult onlineResult = EnsureAdapterOnlineCore();
+            if (!onlineResult.Success)
+            {
+                return onlineResult;
+            }
+
             EcWriteResult apResult = EnsureApExistCore();
             if (!apResult.Success)
             {
@@ -778,7 +869,10 @@ public sealed class EcBackend : IDisposable
 
             if ((customGate.Value & 0x40) == 0)
             {
-                EcWriteResult result = SafeWriteByteCore(CustomGateRegister, (byte)(customGate.Value | 0x40));
+                EcWriteResult result = SafeWriteByteCore(
+                    CustomGateRegister,
+                    (byte)(customGate.Value | 0x40),
+                    allowStructuredWrite: true);
                 if (!result.Success)
                 {
                     return new EcWriteResult(false, $"启用 Custom 门控失败：{result.Message}", null, null);
@@ -810,6 +904,12 @@ public sealed class EcBackend : IDisposable
 
         return ExecuteWriteTransaction(() =>
         {
+            EcWriteResult onlineResult = EnsureAdapterOnlineCore();
+            if (!onlineResult.Success)
+            {
+                return onlineResult;
+            }
+
             (bool apExist, bool customGate) = ReadPlGateCore();
             if (!apExist)
             {
@@ -886,6 +986,12 @@ public sealed class EcBackend : IDisposable
 
         return ExecuteWriteTransaction(() =>
         {
+            EcWriteResult onlineResult = EnsureAdapterOnlineCore();
+            if (!onlineResult.Success)
+            {
+                return onlineResult;
+            }
+
             EcWriteResult apResult = EnsureApExistCore();
             if (!apResult.Success)
             {
@@ -900,7 +1006,7 @@ public sealed class EcBackend : IDisposable
                 return new EcWriteResult(true, "TCC 已是目标状态", value, current);
             }
 
-            return SafeWriteByteCore(TccRegister, value);
+            return SafeWriteByteCore(TccRegister, value, allowStructuredWrite: true);
         });
     }
 
@@ -985,8 +1091,8 @@ public sealed class EcBackend : IDisposable
                 null,
                 null,
                 null,
-                null,
-                null,
+                ReadThroughRaw(ChargeTargetRegister, forceI2ec: true),
+                ReadThroughRaw(GateStatusRegister, forceI2ec: true),
                 ReadThroughRaw(ApExistFlagRegister, forceI2ec: true),
                 ReadThroughRaw(PowerSourceRegister, forceI2ec: true));
         }
@@ -1019,19 +1125,38 @@ public sealed class EcBackend : IDisposable
             : null;
     }
 
-    private bool WriteWordRaw(ushort address, ushort value)
+    private bool WriteWordRaw(
+        ushort address,
+        ushort value,
+        bool allowVoltageLeverSequence = false)
     {
-        return WriteThrough(address, (byte)value, forceI2ec: true) &&
-               WriteThrough((ushort)(address + 1), (byte)(value >> 8), forceI2ec: true);
+        return WriteThrough(
+                   address,
+                   (byte)value,
+                   forceI2ec: true,
+                   allowVoltageLeverSequence: allowVoltageLeverSequence) &&
+               WriteThrough(
+                   (ushort)(address + 1),
+                   (byte)(value >> 8),
+                   forceI2ec: true,
+                   allowVoltageLeverSequence: allowVoltageLeverSequence);
     }
 
     private bool WriteThrough(
         ushort address,
         byte value,
         bool forceI2ec = false,
-        bool allowChargeLimitSequence = false)
+        bool allowChargeLimitSequence = false,
+        bool allowStructuredWrite = false,
+        bool allowVoltageLeverSequence = false)
     {
-        if (!IsWritePolicyAllowed(address, value, allowChargeLimitSequence, out string policyError))
+        if (!IsWritePolicyAllowed(
+                address,
+                value,
+                allowChargeLimitSequence,
+                allowStructuredWrite,
+                allowVoltageLeverSequence,
+                out string policyError))
         {
             LastError = policyError;
             return false;
@@ -1068,7 +1193,13 @@ public sealed class EcBackend : IDisposable
     /// </summary>
     public bool IsWritePolicyAllowed(ushort address, byte value, out string reason)
     {
-        return IsWritePolicyAllowed(address, value, allowChargeLimitSequence: false, out reason);
+        return IsWritePolicyAllowed(
+            address,
+            value,
+            allowChargeLimitSequence: false,
+            allowStructuredWrite: false,
+            allowVoltageLeverSequence: false,
+            out reason);
     }
 
     /// <summary>
@@ -1103,6 +1234,8 @@ public sealed class EcBackend : IDisposable
         ushort address,
         byte value,
         bool allowChargeLimitSequence,
+        bool allowStructuredWrite,
+        bool allowVoltageLeverSequence,
         out string reason)
     {
         if (address is PowerSourceRegister or GateStatusRegister or StatusRegister)
@@ -1111,9 +1244,57 @@ public sealed class EcBackend : IDisposable
             return false;
         }
 
+        if (address == UsbCPowerStateRegister)
+        {
+            reason = "禁止写入 0x07CC：该地址是固件维护的只读复合电源状态";
+            return false;
+        }
+
+        bool isVoltageLeverRegister =
+            address == DesiredVoltageRegister ||
+            address == DesiredVoltageRegister + 1 ||
+            address == QueuedVoltageRegister ||
+            address == QueuedVoltageRegister + 1 ||
+            address == PendingVoltageRegister;
+        if (isVoltageLeverRegister && !allowVoltageLeverSequence)
+        {
+            reason = $"禁止裸写电压杠杆寄存器 0x{address:X4}；必须使用 desired+queued+pending 组合事务";
+            return false;
+        }
+
+        bool isRmwRegister =
+            address == ApExistFlagRegister ||
+            address == CustomGateRegister ||
+            address == ChargeStrategyRegister ||
+            address == SharedTriggerRegister;
+        if (isRmwRegister && !allowStructuredWrite)
+        {
+            reason = $"禁止直接覆盖复用寄存器 0x{address:X4}；必须先读值再按位 RMW";
+            return false;
+        }
+
         if (address == TccRegister && value == 0x80)
         {
             reason = "禁止写入裸 0x80（TCC 目标为 0 的危险状态）";
+            return false;
+        }
+
+        if (address == TccRegister && value != 0x00 &&
+            ((value & 0x80) == 0 || (value & 0x7F) == 0 || (value & 0x7F) > 100))
+        {
+            reason = "TCC 写入必须是 0x00（禁用）或有效目标值 | 0x80";
+            return false;
+        }
+
+        if (address == PerformanceModeRegister && value is not (0xA0 or 0x00 or 0x10))
+        {
+            reason = $"性能模式值 0x{value:X2} 不在已验证枚举内";
+            return false;
+        }
+
+        if (address >= PlOverrideBaseRegister && address <= PlOverrideBaseRegister + 2 && value > 100)
+        {
+            reason = "PL override 值不能超过 100W";
             return false;
         }
 
@@ -1129,7 +1310,8 @@ public sealed class EcBackend : IDisposable
             return false;
         }
 
-        if (!allowChargeLimitSequence && address is ChargeTargetRegister or ChargeGateTriggerRegister)
+        if (!allowChargeLimitSequence &&
+            (address == ChargeTargetRegister || address == ChargeGateTriggerRegister))
         {
             reason = $"禁止单独写入充电上限寄存器 0x{address:X4}；必须使用已验证的两步事务";
             return false;
@@ -1278,10 +1460,25 @@ public sealed class EcBackend : IDisposable
 
         EcWriteResult result = SafeWriteByteCore(
             ApExistFlagRegister,
-            (byte)(apExist.Value | 0x01));
+            (byte)(apExist.Value | 0x01),
+            allowStructuredWrite: true);
         return result.Success
             ? new EcWriteResult(true, "ApExistFlag 已置位", 0x01, result.Actual)
             : new EcWriteResult(false, $"启用 ApExist 失败：{result.Message}", 0x01, result.Actual);
+    }
+
+    private EcWriteResult EnsureAdapterOnlineCore()
+    {
+        Throttle();
+        byte? powerSource = ReadThroughRaw(PowerSourceRegister);
+        if (!powerSource.HasValue)
+        {
+            return new EcWriteResult(false, "读取适配器状态失败，拒绝写入", null, null);
+        }
+
+        return (powerSource.Value & 0x01) != 0
+            ? new EcWriteResult(true, "适配器在线", 0x01, powerSource)
+            : new EcWriteResult(false, "适配器未在线，拒绝执行 EC 控制", 0x01, powerSource);
     }
 
     private (bool ApExist, bool CustomGateEnabled) ReadPlGateCore()
@@ -1396,7 +1593,10 @@ public sealed class EcBackend : IDisposable
 
     public void Dispose()
     {
-        bool shouldDisposeQueue;
+        // Mark the backend disposed before waiting for the write queue.  The
+        // queue is acquired first by every transaction, so taking
+        // accessGate and then waiting here would deadlock against a writer
+        // that already owns the queue and is waiting for accessGate.
         lock (accessGate)
         {
             if (disposed)
@@ -1405,7 +1605,6 @@ public sealed class EcBackend : IDisposable
             }
 
             disposed = true;
-            shouldDisposeQueue = true;
         }
 
         // Wait for an in-flight write transaction before closing device
@@ -1422,10 +1621,12 @@ public sealed class EcBackend : IDisposable
         finally
         {
             writeQueue.Release();
-            if (shouldDisposeQueue)
-            {
-                writeQueue.Dispose();
-            }
+            // Do not dispose the semaphore here.  A caller that raced with
+            // Dispose may already have passed the disposed check and be
+            // waiting on it; releasing it lets that caller observe the
+            // disposed state and exit without an ObjectDisposedException.
+            // The process lifetime is bounded and the semaphore owns no
+            // native EC handle.
         }
     }
 }

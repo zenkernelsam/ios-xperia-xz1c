@@ -146,3 +146,50 @@
 - 0x049F 命名："BIOS_INFO_3"（ec-register-map）vs "适配器等级 bits3:6"（HANDOVER/TRAPS）：显示功能，待进一步位级核实。
 
 验证：`dotnet build` 0 警告 / 0 错误；`backend-verify` 只读实测 `I2EC SELF-VALIDATION PASS`（RSOC=63%、充电 2857mA/41.7W、上限 89% gate ON），未触发 EC 写。
+
+## 2026-08-30 · 权威资料复核后的安全与 UI 收尾
+
+依据：`PD/GUI/Chat/2026-08-29.md`、`AI万能字典.md`、`GUI_DEVELOPMENT_HANDOVER.md`、
+`GUI_PLAN.md`、`GUI_PLAN_TRAPS.md`、`FUTURE_RESEARCH.md`，以及字典指定的
+`verify_gui_foundation.py`、`charge_power_guard_win2.py`、`apply_charge_targets.py`、
+`force_charge_stop.py`、`ec-register-map.md` 和 `wise_assets/menu_analysis*.py`。
+
+- 重新核对 D13 最终裁决：充电上限使用 `0x07B9 → 0x07C3=0x04` 两步触发并验证 gate；功率守护使用 45W / 2W / 250ms 电压杠杆。旧文档中的废弃路线仅作历史记录，不再作为代码依据。
+- `EcBackend`：I2EC 自校验必须有独立 ACPIDriver 对拍；保存三次 SPCTRL1 样本；高地址读写在未验证时均锁定；增加状态/禁区策略检查；`safety-check` 不再通过真实写入测试安全策略。
+- `EcBackend`：加入紧凑的 I2EC 守护采样和电压杠杆事务；保留 `0x07B9` bit7；两步上限设置最终同时验证 target、trigger、gate；FlexiCharge 只有有效位和合法范围同时满足才可识别。
+- `PowerGuard`：守护循环不再调用完整 UI 快照；STOPPED 态持续 hold，v3.2 残留电压使用 16600mV，v3.3 恢复只看当前系统功耗并保留 SOC/温度保护；拔电期间不写电压，重新接电后重新捕获正常电压基线；控制事务取消时不截断 READ/WRITE/VERIFY 链。
+- 并发保护：除 Python/EC 工具外，名称兜底识别 `GCUService`、`GCUBridge`、`OSDTpDetect`；发现并发控制器时 GUI、诊断和 backend-verify 均锁定或停止 EC 访问。
+- UI：按 `wise_assets` 像素分析结果统一暗蓝灰底、`#CFEFC1` 轨道、`#46AF0D` 绿弧、`#F8A005/#E69704/#DC8300` 渐变药丸、`#5F93FF` 滑条；卡片和分组线使用统一圆角/边框；自绘标题栏关闭按钮遵循“最小化到托盘”，真正退出仍走托盘菜单。
+- `PillButton` 修复鼠标离开误触发点击，并增加捕获/键盘触发边界；`SlimSlider` 只在松手或键盘提交时触发写入；离屏 Snapshot 扩展为完整 700×980 主界面。
+
+验证结果（当前现场）：
+
+- 串行 `dotnet build -c Release --no-restore`：0 警告 / 0 错误。
+- 串行 Snapshot 构建和离屏渲染：通过；截图检查标题栏、细环、卡片、分段按钮、滑条、主药丸和底部状态栏无白底/明显裁切。
+- `safety-check`：策略表通过且不执行 EC 写入；当前若检测到厂商控制中心会在打开 EC 句柄前报告 BLOCKED。
+- 只读现场检查曾确认 WinRing0 服务 Running、I2EC 对拍通过；当前仍有 `GCUService/GCUBridge/OSDTpDetect`，因此未继续执行任何硬件读写。
+- 未启动主 GUI，未执行真实 EC 写入，未改动 PLECS 或其它并行任务文件。
+
+## 2026-08-30 · 安全策略与守护生命周期复核
+
+本轮继续以 `AI万能字典.md`、`GUI_PLAN_TRAPS.md`、`GUI_PLAN.md` D10/D13 及其引用脚本为准，
+只做源码、离屏和只读验证：
+
+- `EcBackend` 的通用写入口现在拒绝 `0x07CC`、电压杠杆寄存器裸写，以及对 `0x07A6`、
+  `0x0767`、`0x0741`、`0x0727` 的非 RMW 覆盖；TCC、性能模式和 PL 值也做编码/范围校验。
+  专用的两步充电上限、电压杠杆和 RMW 流程保持原有协议不变。
+- `PowerGuard` 在正常电压救援回读失败时会使缓存基线失效，下一轮继续重试，不会误回到
+  未保护的 `CHARGING` 状态；停止清理最多做三次有限恢复尝试。
+- 停止守护前增加只读原生 gate 判定：若 `0x0742.bit2` 置位且目标值合法，便保留 EC
+  自主停充而不写回 16600mV；无法确认 gate 时也不盲写，并显示待救援状态。
+- 停止守护后的 UI 提示改为读取实际恢复结果，恢复失败时显示告警而不是报告成功；守护线程
+  意外结束时清除持久化的运行标志并刷新按钮状态。
+- 记录适配器事件后的待恢复标志：冷却期结束且电源稳定后，已启用的充电上限自动重新走
+  `0x07B9 → 0x07C3=0x04 → gate` 闭环；首次运行仍保持只读，未自动触发。
+- `safety-check` 增加上述禁区和编码回归项；当前检测到 `GCUBridge`/`GCUService` 时，
+  仍在打开 EC 句柄前停止，未执行任何真实 EC 写入。
+- Snapshot 补齐 Form1 的策略/模式/双滑条标签，并修正主药丸按钮的页面底色，避免自绘
+  控件清屏时出现矩形橙色背景。
+
+验证：主项目 Release 构建 0 警告/0 错误；Snapshot 离屏构建与渲染通过；只读
+`safety-check` 策略项全部 PASS，并报告并发控制器后停止；未启动主 GUI、未执行真实 EC 写入。

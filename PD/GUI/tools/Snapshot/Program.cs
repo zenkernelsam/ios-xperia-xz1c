@@ -41,11 +41,9 @@ internal static class SnapshotProgram
             Text = "无界14X 电池助手",
             Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold),
             ForeColor = AppTheme.Text,
-            BackColor = AppTheme.Background,
+            BackColor = AppTheme.TitleBar,
         };
         headline.SetBounds(44, 8, 360, 32);
-        Panel titleBar = new() { BackColor = AppTheme.TitleBar };
-        titleBar.SetBounds(0, 0, canvasWidth, 64);
         Label titleMark = new()
         {
             Text = "⚡",
@@ -78,7 +76,7 @@ internal static class SnapshotProgram
             Text = "电池健康 · 输入功率 · EC 状态",
             Font = new Font("Microsoft YaHei UI", 8.5F),
             ForeColor = AppTheme.SecondaryText,
-            BackColor = AppTheme.Background,
+            BackColor = AppTheme.TitleBar,
         };
         deviceLine.SetBounds(46, 38, 360, 20);
         Label ringCaption = new()
@@ -108,6 +106,14 @@ internal static class SnapshotProgram
             BackColor = AppTheme.Background,
         };
         strategyHint.SetBounds(146, 647, 506, 22);
+        Label strategyLabel = new()
+        {
+            Text = "充电策略",
+            Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        strategyLabel.SetBounds(48, 613, 96, 28);
         Panel powerDivider = new() { BackColor = AppTheme.Separator };
         powerDivider.SetBounds(48, 678, 604, 1);
         Label powerSection = new()
@@ -126,6 +132,30 @@ internal static class SnapshotProgram
             BackColor = AppTheme.Background,
         };
         modeHint.SetBounds(146, 747, 506, 22);
+        Label modeLabel = new()
+        {
+            Text = "性能模式",
+            Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        modeLabel.SetBounds(48, 713, 96, 28);
+        Label chargeLimitLabel = new()
+        {
+            Text = "充电上限 82%",
+            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        chargeLimitLabel.SetBounds(48, 778, 245, 26);
+        Label powerLimitLabel = new()
+        {
+            Text = "功率上限 45W",
+            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        powerLimitLabel.SetBounds(330, 778, 245, 26);
         Label chargeHint = new()
         {
             Text = "两步触发 · 目标值写入后验证 gate",
@@ -162,7 +192,12 @@ internal static class SnapshotProgram
         powerSlider.Maximum = 65;
         powerSlider.Value = 45;
         button.Text = "启用 45W 输入守护";
+        button.Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold);
+        button.ForeColor = AppTheme.Text;
+        button.BackColor = AppTheme.Background;
         advanced.Text = "高级设置";
+        advanced.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+        advanced.BackColor = AppTheme.TitleBar;
 
         usedCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         availableCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
@@ -178,8 +213,8 @@ internal static class SnapshotProgram
         ConfigureChoice(modeGaming, "游戏 45W", 312, 608, true);
         ConfigureChoice(modeTurbo, "极速 65W", 478, 608, false);
 
-        ring.SetBounds(210, 75, 240, 240);
-        advanced.SetBounds(556, 14, 96, 38);
+        ring.SetBounds(210, 84, 240, 240);
+        advanced.SetBounds(474, 14, 104, 36);
         usedCard.SetBounds(48, 326, 604, 76);
         availableCard.SetBounds(48, 408, 604, 76);
         statusCard.SetBounds(48, 490, 604, 76);
@@ -198,9 +233,12 @@ internal static class SnapshotProgram
         using (Graphics graphics = Graphics.FromImage(bitmap))
         {
             graphics.Clear(AppTheme.Background);
+            using SolidBrush titleBrush = new(AppTheme.TitleBar);
+            graphics.FillRectangle(titleBrush, 0, 0, canvasWidth, 64);
         }
 
-        Render(titleBar, bitmap);
+        // The title bar background is painted directly so this detached
+        // snapshot has the same full-width surface as the real Form1 parent.
         Render(titleMark, bitmap);
         Render(titleMinimize, bitmap);
         Render(titleClose, bitmap);
@@ -217,13 +255,17 @@ internal static class SnapshotProgram
         Render(strategyStandard, bitmap);
         Render(strategyBalanced, bitmap);
         Render(strategyStationary, bitmap);
+        Render(strategyLabel, bitmap);
         Render(strategyHint, bitmap);
         Render(powerDivider, bitmap);
         Render(powerSection, bitmap);
         Render(modeOffice, bitmap);
         Render(modeGaming, bitmap);
         Render(modeTurbo, bitmap);
+        Render(modeLabel, bitmap);
         Render(modeHint, bitmap);
+        Render(chargeLimitLabel, bitmap);
+        Render(powerLimitLabel, bitmap);
         Render(slider, bitmap);
         Render(powerSlider, bitmap);
         Render(chargeHint, bitmap);

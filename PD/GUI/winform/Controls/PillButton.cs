@@ -45,7 +45,7 @@ public sealed class PillButton : Control
         Graphics graphics = e.Graphics;
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
         graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        graphics.Clear(Parent?.BackColor ?? AppTheme.Background);
+        graphics.Clear(BackColor);
 
         Rectangle bodyRectangle = Rectangle.Inflate(ClientRectangle, -1, -1);
         int radius = Math.Max(1, bodyRectangle.Height / 2);

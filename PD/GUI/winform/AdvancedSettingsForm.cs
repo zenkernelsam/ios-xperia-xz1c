@@ -79,7 +79,18 @@ internal sealed class AdvancedSettingsForm : Form
             lowerInfo,
         });
 
-        Load += async (_, _) => await RefreshInfoAsync();
+        Load += async (_, _) =>
+        {
+            try
+            {
+                await RefreshInfoAsync();
+            }
+            catch (Exception exception)
+            {
+                lowerInfo.ForeColor = AppTheme.BadRed;
+                lowerInfo.Text = $"高级设置读取失败：{exception.Message}";
+            }
+        };
     }
 
     private static Label MakeLabel(string text, float size, FontStyle style, Color color, int x, int y, int w, int h)
@@ -108,27 +119,86 @@ internal sealed class AdvancedSettingsForm : Form
 
     private async Task ApplyPlAsync(int? pl1, int? pl2, int? pl4)
     {
-        EcWriteResult result = await Task.Run(() => backend.SetPlOverride(pl1, pl2, pl4));
-        plInfo.ForeColor = result.Success ? AppTheme.OkGreen : AppTheme.BadRed;
-        plInfo.Text = result.Success ? $"已应用：{result.Message}" : $"失败：{result.Message}";
-        await RefreshPlAsync();
+        if (MessageBox.Show(
+                this,
+                "PL override 属于实验性 EC 控制，可能改变平台功耗与温度行为。\n\n继续吗？",
+                "确认实验性功耗墙设置",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            EcWriteResult result = await Task.Run(() => backend.SetPlOverride(pl1, pl2, pl4));
+            plInfo.ForeColor = result.Success ? AppTheme.OkGreen : AppTheme.BadRed;
+            plInfo.Text = result.Success ? $"已应用：{result.Message}" : $"失败：{result.Message}";
+            await RefreshPlAsync();
+        }
+        catch (Exception exception)
+        {
+            plInfo.ForeColor = AppTheme.BadRed;
+            plInfo.Text = $"失败：{exception.Message}";
+        }
     }
 
     private async Task EnablePlGateAsync()
     {
-        EcWriteResult result = await Task.Run(backend.EnablePlGate);
-        plInfo.ForeColor = result.Success ? AppTheme.OkGreen : AppTheme.BadRed;
-        plInfo.Text = result.Success ? $"门控已启用：{result.Message}" : $"启用失败：{result.Message}";
-        await RefreshPlAsync();
+        if (MessageBox.Show(
+                this,
+                "这会把 ApExist 和 Custom 门控交给本工具管理，可能与厂商控制中心冲突。\n\n继续吗？",
+                "确认启用 PL 门控",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            EcWriteResult result = await Task.Run(backend.EnablePlGate);
+            plInfo.ForeColor = result.Success ? AppTheme.OkGreen : AppTheme.BadRed;
+            plInfo.Text = result.Success ? $"门控已启用：{result.Message}" : $"启用失败：{result.Message}";
+            await RefreshPlAsync();
+        }
+        catch (Exception exception)
+        {
+            plInfo.ForeColor = AppTheme.BadRed;
+            plInfo.Text = $"启用失败：{exception.Message}";
+        }
     }
 
     private async Task ApplyTccAsync(bool enable)
     {
-        EcWriteResult result = await Task.Run(() => backend.SetTcc((byte)tccSlider.Value, enable));
-        tccInfo.ForeColor = result.Success ? AppTheme.OkGreen : AppTheme.BadRed;
-        tccInfo.Text = result.Success
-            ? $"{(enable ? "已启用" : "已禁用")}（{tccSlider.Value}°C）"
-            : $"失败：{result.Message}";
+        if (MessageBox.Show(
+                this,
+                enable
+                    ? $"将启用 TCC 温度目标 {tccSlider.Value}°C。\n\n继续吗？"
+                    : "将关闭 AP 侧 TCC 温度目标。\n\n继续吗？",
+                "确认 TCC 设置",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            EcWriteResult result = await Task.Run(() => backend.SetTcc((byte)tccSlider.Value, enable));
+            tccInfo.ForeColor = result.Success ? AppTheme.OkGreen : AppTheme.BadRed;
+            tccInfo.Text = result.Success
+                ? $"{(enable ? "已启用" : "已禁用")}（{tccSlider.Value}°C）"
+                : $"失败：{result.Message}";
+        }
+        catch (Exception exception)
+        {
+            tccInfo.ForeColor = AppTheme.BadRed;
+            tccInfo.Text = $"失败：{exception.Message}";
+        }
     }
 
     private async Task RefreshInfoAsync()

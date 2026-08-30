@@ -63,6 +63,24 @@ internal static class Program
 
     private static int BackendVerify()
     {
+        IReadOnlyList<string> conflicts = ProcessProbe.FindConflictingProcesses();
+        IReadOnlyList<string> services = ProcessProbe.FindConflictingServices();
+        if (conflicts.Count > 0 || services.Count > 0)
+        {
+            Console.Error.WriteLine("BACKEND VERIFY BLOCKED: conflicting EC/controller processes detected:");
+            foreach (string conflict in conflicts)
+            {
+                Console.Error.WriteLine($"  - {conflict}");
+            }
+
+            foreach (string service in services)
+            {
+                Console.Error.WriteLine($"  service: {service}");
+            }
+
+            return 5;
+        }
+
         using EcBackend backend = new();
         if (!backend.Initialize())
         {
@@ -83,7 +101,8 @@ internal static class Program
             $"SNAPSHOT RSOC={Format(snapshot.Rsoc)} I_mA={Format(snapshot.CurrentMa)} " +
             $"V_mV={Format(snapshot.VoltageMv)} P_W={snapshot.ChargeWatts:F2} " +
             $"Target={Format(snapshot.ChargeTargetRaw)} Gate={Format(snapshot.GateRaw)} " +
-            $"AP={Format(snapshot.ApExistRaw)} Alert={Format(snapshot.BatteryAlert)}");
+            $"AP={Format(snapshot.ApExistRaw)} PowerSource={Format(snapshot.PowerSourceRaw)} " +
+            $"Alert={Format(snapshot.BatteryAlert)}");
         Console.WriteLine("BACKEND VERIFY PASS");
         return 0;
     }
@@ -139,7 +158,8 @@ internal static class Program
         EcSnapshot snapshot = backend.ReadSnapshot();
         Console.WriteLine(
             $"Snapshot: RSOC={Format(snapshot.Rsoc)} V_mV={Format(snapshot.VoltageMv)} I_mA={Format(snapshot.CurrentMa)} " +
-            $"P_W={snapshot.ChargeWatts:F2} Target={Format(snapshot.ChargeTargetRaw)} Gate={Format(snapshot.GateRaw)}");
+            $"P_W={snapshot.ChargeWatts:F2} Target={Format(snapshot.ChargeTargetRaw)} Gate={Format(snapshot.GateRaw)} " +
+            $"PowerSource={Format(snapshot.PowerSourceRaw)}");
         Console.WriteLine("Diagnostics complete; no EC write was performed.");
         return 0;
     }
@@ -147,44 +167,94 @@ internal static class Program
     private static int RunSafetyCheck()
     {
         Console.WriteLine("WUJIE14X SAFETY CHECK (no EC write)");
+        (bool policyCasesPass, string[] policyReport) = RunPolicyChecks();
+        foreach (string line in policyReport)
+        {
+            Console.WriteLine(line);
+        }
+
+        IReadOnlyList<string> conflicts = ProcessProbe.FindConflictingProcesses();
+        IReadOnlyList<string> services = ProcessProbe.FindConflictingServices();
+        if (conflicts.Count > 0 || services.Count > 0)
+        {
+            Console.WriteLine("ConcurrentController: BLOCKED");
+            foreach (string conflict in conflicts)
+            {
+                Console.WriteLine($"  process: {conflict}");
+            }
+
+            foreach (string service in services)
+            {
+                Console.WriteLine($"  service: {service}");
+            }
+
+            Console.WriteLine("No EC device handle was opened.");
+            return policyCasesPass ? 5 : 3;
+        }
+
         using EcBackend backend = new();
         bool initialized = backend.Initialize();
         Console.WriteLine($"Initialize: {(initialized ? "PASS" : "FAIL")}");
+
+        bool validated = initialized && backend.SelfValidate();
+        Console.WriteLine($"I2ecSelfValidation: {(validated ? "PASS" : "FAIL")}");
 
         // This diagnostic must remain read-only even when I2EC is healthy.
         // Calling SafeWriteByte here would turn the safety test itself into an
         // EC mutation on a machine with a trusted driver.
         bool canWriteHighAddress = backend.CanWriteAddress(0x800, 0x00, out string policyReason);
-        bool addressPolicyOk = backend.IsI2ecTrusted || !canWriteHighAddress;
+        bool addressPolicyOk = validated
+            ? canWriteHighAddress
+            : !canWriteHighAddress;
         Console.WriteLine($"HighAddressPolicy: {(addressPolicyOk ? "PASS" : "FAIL")}");
         Console.WriteLine(backend.IsI2ecTrusted
             ? "  I2EC trusted; high-address path is available (no write attempted)."
             : $"  High-address write remains locked: {policyReason}");
 
+        Console.WriteLine("WriteGate: locked unless I2EC self-validation passes");
+        Console.WriteLine("No EC write was requested.");
+        return initialized && addressPolicyOk && policyCasesPass ? 0 : 3;
+    }
+
+    private static (bool Pass, string[] Report) RunPolicyChecks()
+    {
         (ushort Address, byte Value, string Name)[] blockedCases =
         {
             (EcBackend.PowerSourceRegister, 0x00, "state register 0x0490"),
             (EcBackend.GateStatusRegister, 0x00, "gate status 0x0742"),
             (EcBackend.StatusRegister, 0x00, "status register 0x0768"),
+            (EcBackend.SharedTriggerRegister, 0x01, "standalone shared trigger 0x0767 RMW"),
+            (EcBackend.UsbCPowerStateRegister, 0x80, "read-only USB-C power state 0x07CC"),
             (EcBackend.TccRegister, 0x80, "bare TCC 0x80"),
             (EcBackend.ChargeTargetRegister, 80, "standalone charge target"),
             (EcBackend.ChargeGateTriggerRegister, 0x04, "standalone gate trigger"),
+            (EcBackend.ChargeStrategyRegister, 0x20, "standalone charge strategy RMW"),
+            (EcBackend.ApExistFlagRegister, 0x01, "standalone ApExist RMW"),
+            (EcBackend.CustomGateRegister, 0x40, "standalone Custom gate RMW"),
+            (EcBackend.DesiredVoltageRegister, 0x00, "standalone desired voltage lever"),
+            ((ushort)(EcBackend.DesiredVoltageRegister + 1), 0x00, "standalone desired voltage high byte"),
+            (EcBackend.QueuedVoltageRegister, 0x00, "standalone queued voltage lever"),
+            ((ushort)(EcBackend.QueuedVoltageRegister + 1), 0x00, "standalone queued voltage high byte"),
+            (EcBackend.PendingVoltageRegister, 0x02, "standalone pending voltage trigger"),
+            (EcBackend.TccRegister, 0x5F, "invalid TCC encoding"),
+            (EcBackend.PerformanceModeRegister, 0x01, "invalid performance mode"),
+            (EcBackend.PlOverrideBaseRegister, 101, "out-of-range PL override"),
             (EcBackend.StoredLimitRegister, 80, "excluded stored limit"),
             (EcBackend.FirmwareCounterRegister, 6, "excluded firmware counter"),
             (EcBackend.QueuedCurrentRegister, 0, "excluded current lever"),
             (0x07D0, 60, "unsupported FlexiCharge lower limit"),
         };
         bool policyCasesPass = true;
+        List<string> report = new();
+        using EcBackend policyBackend = new();
         foreach ((ushort address, byte value, string name) in blockedCases)
         {
-            bool allowed = backend.IsWritePolicyAllowed(address, value, out string reason);
+            bool allowed = policyBackend.IsWritePolicyAllowed(address, value, out string reason);
             policyCasesPass &= !allowed;
-            Console.WriteLine($"Policy {name}: {(!allowed ? "PASS" : "FAIL")} ({reason})");
+            report.Add($"Policy {name}: {(!allowed ? "PASS" : "FAIL")} ({reason})");
         }
 
-        Console.WriteLine("WriteGate: locked unless I2EC self-validation passes");
-        Console.WriteLine("No EC write was requested.");
-        return initialized && addressPolicyOk && policyCasesPass ? 0 : 3;
+        return (policyCasesPass, report.ToArray());
     }
 
     private static string Format(object? value) => value?.ToString() ?? "?";

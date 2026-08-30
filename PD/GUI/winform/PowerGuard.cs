@@ -56,6 +56,13 @@ public sealed class PowerGuard : IDisposable
     private int consecutiveFailures;
     private bool disposed;
     private bool stoppedAndRestored;
+    private bool started;
+    private bool normalVoltageInitialized;
+    private bool normalVoltageNeedsRescue;
+    private int normalVoltageMillivolts = EcBackend.NormalVoltageMv;
+    private bool previousNativeGateStopped;
+    private bool nativeGateObserved;
+    private bool nativeGatePreservedOnStop;
 
     public PowerGuard(EcBackend backend, PowerGuardOptions? options = null)
     {
@@ -97,8 +104,16 @@ public sealed class PowerGuard : IDisposable
         }
     }
 
-    public (double HysteresisWatts, int SampleIntervalMs) Timing =>
-        (options.HysteresisWatts, Math.Max(EcBackend.MinimumAccessIntervalMs, options.SampleIntervalMs));
+    public (double HysteresisWatts, int SampleIntervalMs) Timing
+    {
+        get
+        {
+            lock (stateLock)
+            {
+                return (options.HysteresisWatts, Math.Max(EcBackend.MinimumAccessIntervalMs, options.SampleIntervalMs));
+            }
+        }
+    }
 
     /// <summary>
     /// Updates the optional SOC fallback without restarting the guard.  A
@@ -126,6 +141,23 @@ public sealed class PowerGuard : IDisposable
         }
     }
 
+    /// <summary>
+    /// Invalidates the cached normal-voltage baseline after an adapter
+    /// detach/attach event.  The next post-cooldown sample will capture it
+    /// again, while the power-event cooldown itself remains read/write-free.
+    /// </summary>
+    public void ResetVoltageBaseline()
+    {
+        lock (stateLock)
+        {
+            normalVoltageInitialized = false;
+            normalVoltageNeedsRescue = false;
+            normalVoltageMillivolts = EcBackend.NormalVoltageMv;
+            previousNativeGateStopped = false;
+            nativeGateObserved = false;
+        }
+    }
+
     public bool IsRunning
     {
         get
@@ -133,6 +165,34 @@ public sealed class PowerGuard : IDisposable
             lock (stateLock)
             {
                 return worker is not null && !worker.IsCompleted;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Indicates whether the most recent stop/cleanup completed the normal
+    /// voltage restoration (or correctly determined that the adapter was
+    /// already absent and no write was required).
+    /// </summary>
+    public bool StopRestored
+    {
+        get
+        {
+            lock (stateLock)
+            {
+                return stoppedAndRestored;
+            }
+        }
+    }
+
+    /// <summary>True when stop cleanup deliberately left an active EC-owned charge-limit gate untouched.</summary>
+    public bool NativeGatePreservedOnStop
+    {
+        get
+        {
+            lock (stateLock)
+            {
+                return nativeGatePreservedOnStop;
             }
         }
     }
@@ -154,6 +214,12 @@ public sealed class PowerGuard : IDisposable
                 return false;
             }
 
+            if (!backend.IsElevated)
+            {
+                latestReport = new PowerGuardReport(PowerGuardState.Stopped, 0, 0, 0, 0, null, "需要管理员权限，守护拒绝启动");
+                return false;
+            }
+
             if (IsRunning)
             {
                 return true;
@@ -166,6 +232,11 @@ public sealed class PowerGuard : IDisposable
 
             chargeState = GuardChargeState.Charging;
             stoppedAndRestored = false;
+            started = true;
+            normalVoltageInitialized = false;
+            normalVoltageNeedsRescue = false;
+            normalVoltageMillivolts = EcBackend.NormalVoltageMv;
+            nativeGatePreservedOnStop = false;
             latestReport = new PowerGuardReport(PowerGuardState.Running, 0, 0, 0, 0, null, "守护已启动");
             worker = Task.Run(() => RunAsync(cancellation.Token));
             return true;
@@ -186,8 +257,11 @@ public sealed class PowerGuard : IDisposable
                 return;
             }
 
-            if (worker is null && cancellation.IsCancellationRequested)
+            if (!started)
             {
+                cancellation.Cancel();
+                stoppedAndRestored = true;
+                latestReport = new PowerGuardReport(PowerGuardState.Stopped, 0, 0, 0, 0, null, "守护未启动");
                 return;
             }
 
@@ -206,11 +280,47 @@ public sealed class PowerGuard : IDisposable
             }
 
             worker = null;
-            bool restored = await RestoreNormalVoltageAsync(forceKnownNormal: true).ConfigureAwait(false);
-            stoppedAndRestored = restored;
-            latestReport = restored
-                ? new PowerGuardReport(PowerGuardState.Stopped, 0, 0, 0, 0, null, "守护已停止，电压已恢复")
-                : new PowerGuardReport(PowerGuardState.WaitingForRescue, 0, 0, 0, 0, null, "守护已停止，但正常充电电压恢复失败");
+            bool? nativeGateActive = await ReadNativeGateForStopAsync().ConfigureAwait(false);
+            if (nativeGateActive == true)
+            {
+                // The EC-owned two-step charge limit is still in force.  Do
+                // not restore 16600 mV over it; that would fight the native
+                // gate and could resume charging above the requested target.
+                stoppedAndRestored = true;
+                nativeGatePreservedOnStop = true;
+                latestReport = new PowerGuardReport(
+                    PowerGuardState.Stopped,
+                    0,
+                    0,
+                    0,
+                    0,
+                    null,
+                    "守护已停止，保留 EC 充电上限 gate（未改动电压）");
+            }
+            else if (nativeGateActive is null)
+            {
+                // If the gate state cannot be established, fail closed rather
+                // than issuing a voltage write that might override it.
+                stoppedAndRestored = false;
+                nativeGatePreservedOnStop = false;
+                latestReport = new PowerGuardReport(
+                    PowerGuardState.WaitingForRescue,
+                    0,
+                    0,
+                    0,
+                    0,
+                    null,
+                    "守护已停止，但无法确认原生 gate 状态，未执行电压恢复");
+            }
+            else
+            {
+                bool restored = await RestoreNormalVoltageWithRetriesAsync().ConfigureAwait(false);
+                stoppedAndRestored = restored;
+                nativeGatePreservedOnStop = false;
+                latestReport = restored
+                    ? new PowerGuardReport(PowerGuardState.Stopped, 0, 0, 0, 0, null, "守护已停止，电压已恢复")
+                    : new PowerGuardReport(PowerGuardState.WaitingForRescue, 0, 0, 0, 0, null, "守护已停止，但正常充电电压恢复失败");
+            }
         }
         finally
         {
@@ -240,6 +350,7 @@ public sealed class PowerGuard : IDisposable
         while (!cancellationToken.IsCancellationRequested)
         {
             stopwatch.Restart();
+            bool sampleSucceeded = false;
             try
             {
                 PowerGuardReport report = await SampleOnceAsync(cancellationToken).ConfigureAwait(false);
@@ -247,6 +358,7 @@ public sealed class PowerGuard : IDisposable
                 {
                     latestReport = report;
                 }
+                sampleSucceeded = true;
             }
             catch (OperationCanceledException)
             {
@@ -280,7 +392,7 @@ public sealed class PowerGuard : IDisposable
             int elapsed = (int)stopwatch.ElapsedMilliseconds;
             delay = Math.Max(0, delay - elapsed);
             await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-            if (consecutiveFailures > 0 && !cancellationToken.IsCancellationRequested)
+            if (sampleSucceeded && consecutiveFailures > 0 && !cancellationToken.IsCancellationRequested)
             {
                 consecutiveFailures = 0;
             }
@@ -342,11 +454,23 @@ public sealed class PowerGuard : IDisposable
         double? batteryCelsius = BatteryCelsius(snapshot);
         byte? currentSoc = snapshot.Rsoc;
         bool adapterOnline = (snapshot.PowerSourceRaw.Value & 0x01) != 0;
+        bool nativeGateConfigured = IsNativeGateConfigured(snapshot);
+        lock (stateLock)
+        {
+            nativeGateObserved = nativeGateConfigured;
+        }
+        bool nativeGateStopped = adapterOnline &&
+                                 snapshot.CurrentMa.Value <= 0 &&
+                                 snapshot.ChargeTargetRaw.HasValue &&
+                                 (snapshot.GateRaw.GetValueOrDefault() & 0x04) != 0 &&
+                                 (snapshot.ChargeTargetRaw.Value & 0x7F) is > 0 and <= 100 &&
+                                 snapshot.Rsoc.Value >= (snapshot.ChargeTargetRaw.Value & 0x7F);
         GuardChargeState nextState;
         string message;
 
         if (!adapterOnline && chargeState == GuardChargeState.Charging)
         {
+            ResetVoltageBaselineCore();
             return new PowerGuardReport(
                 PowerGuardState.Running,
                 systemWatts,
@@ -357,22 +481,74 @@ public sealed class PowerGuard : IDisposable
                 "适配器已断开，功率守护待机");
         }
 
+        // The native two-step SOC gate owns this state.  Do not interpret its
+        // intentionally lowered voltage as a stale guard residue and do not
+        // fight it with the software voltage lever.
+        if (nativeGateStopped)
+        {
+            previousNativeGateStopped = true;
+            chargeState = GuardChargeState.Charging;
+            return new PowerGuardReport(
+                PowerGuardState.Running,
+                systemWatts,
+                chargeWatts,
+                totalWatts,
+                cpuUtilization,
+                snapshot.Rsoc,
+                $"EC 充电上限 gate 已生效（{snapshot.Rsoc.Value}%），功率守护等待");
+        }
+
+        if (previousNativeGateStopped)
+        {
+            previousNativeGateStopped = false;
+            normalVoltageInitialized = true;
+            normalVoltageMillivolts = EcBackend.NormalVoltageMv;
+            normalVoltageNeedsRescue = true;
+            if (!await RestoreNormalVoltageAsync(forceKnownNormal: true).ConfigureAwait(false))
+            {
+                normalVoltageInitialized = false;
+                normalVoltageNeedsRescue = true;
+                throw new InvalidOperationException("EC 充电上限 gate 已释放，但正常充电电压恢复失败");
+            }
+        }
+
         if (chargeState == GuardChargeState.Charging)
         {
-            // v3.2 rescue: if a previous instance left a stop-voltage residue,
-            // restore the known normal target before evaluating fresh power.
-            (ushort? desired, ushort? queued) = await Task.Run(backend.ReadVoltageLever, cancellationToken).ConfigureAwait(false);
-            if (adapterOnline && (!desired.HasValue || !queued.HasValue))
+            if (adapterOnline)
             {
-                throw new InvalidOperationException("电压杠杆回读失败，拒绝执行停充决策");
-            }
-
-            if (adapterOnline && ((desired.HasValue && desired.Value < 16000) ||
-                (queued.HasValue && queued.Value < 16000)))
-            {
-                if (!await RestoreNormalVoltageAsync().ConfigureAwait(false))
+                // Capture the normal voltage once per guard session.  The
+                // reference v3.2 fix deliberately uses 16600 mV when the
+                // previous desired/queued values are stop-voltage residue;
+                // reading them on every 250 ms pass both slows the loop and
+                // risks treating residue as the new normal value.
+                if (!normalVoltageInitialized)
                 {
-                    throw new InvalidOperationException("检测到停充残留，但正常充电电压恢复失败");
+                    (ushort? desired, ushort? queued) = await Task.Run(backend.ReadVoltageLever, cancellationToken).ConfigureAwait(false);
+                    if (!desired.HasValue || !queued.HasValue)
+                    {
+                        throw new InvalidOperationException("电压杠杆回读失败，拒绝执行停充决策");
+                    }
+
+                    normalVoltageNeedsRescue = desired.Value < 16000 || queued.Value < 16000 ||
+                                               desired.Value != queued.Value;
+                    normalVoltageMillivolts = !normalVoltageNeedsRescue && desired.Value >= 16000
+                        ? desired.Value
+                        : EcBackend.NormalVoltageMv;
+                    normalVoltageInitialized = true;
+                }
+
+                if (normalVoltageNeedsRescue)
+                {
+                    if (!await RestoreNormalVoltageAsync().ConfigureAwait(false))
+                    {
+                        // Keep the baseline invalid so the next pass retries
+                        // the READ -> JUDGE -> WRITE -> VERIFY rescue path.
+                        normalVoltageInitialized = false;
+                        normalVoltageNeedsRescue = true;
+                        throw new InvalidOperationException("检测到停充残留，但正常充电电压恢复失败");
+                    }
+
+                    normalVoltageNeedsRescue = false;
                 }
             }
 
@@ -382,7 +558,7 @@ public sealed class PowerGuard : IDisposable
             bool overPower = adapterOnline && totalWatts > limitWatts;
             // If a configured safety sensor disappears, fail closed instead
             // of converting the missing value to zero.
-            bool overSoc = socLimit.HasValue &&
+            bool overSoc = !nativeGateStopped && socLimit.HasValue &&
                            (!currentSoc.HasValue || currentSoc.Value >= socLimit.Value);
             bool overTemp = adapterOnline && (!batteryCelsius.HasValue || batteryCelsius.Value >= temperatureLimit);
             if (adapterOnline && (overPower || overSoc || overTemp))
@@ -393,6 +569,12 @@ public sealed class PowerGuard : IDisposable
                     throw new InvalidOperationException("电池电压异常，拒绝生成停充目标");
                 }
 
+                // Enter the fail-safe state before issuing the write.  If the
+                // transaction fails halfway (or its verification is lost),
+                // subsequent passes will keep attempting the stop/hold path
+                // instead of silently returning to an unguarded charging
+                // state.
+                chargeState = GuardChargeState.StoppedByGuard;
                 EcVoltageWriteResult voltageResult = await SetVoltageAsync(stoppedTarget, cancellationToken).ConfigureAwait(false);
                 if (!voltageResult.Success)
                 {
@@ -419,6 +601,20 @@ public sealed class PowerGuard : IDisposable
         }
         else
         {
+            if (nativeGateStopped)
+            {
+                previousNativeGateStopped = true;
+                chargeState = GuardChargeState.Charging;
+                return new PowerGuardReport(
+                    PowerGuardState.Running,
+                    systemWatts,
+                    chargeWatts,
+                    totalWatts,
+                    cpuUtilization,
+                    snapshot.Rsoc,
+                    $"EC 充电上限 gate 已生效（{snapshot.Rsoc.Value}%），功率守护等待");
+            }
+
             if (!adapterOnline)
             {
                 // Once the adapter is gone, leave all EC voltage registers
@@ -426,6 +622,7 @@ public sealed class PowerGuard : IDisposable
                 // state evaluation; this avoids writing during the unstable
                 // detach transition.
                 chargeState = GuardChargeState.Charging;
+                ResetVoltageBaselineCore();
                 return new PowerGuardReport(
                     PowerGuardState.Running,
                     systemWatts,
@@ -455,10 +652,12 @@ public sealed class PowerGuard : IDisposable
             bool tempOk = !adapterOnline || (batteryCelsius.HasValue && batteryCelsius.Value < temperatureResume);
             if (powerOk && socOk && tempOk)
             {
-                if (!await RestoreNormalVoltageAsync().ConfigureAwait(false))
+                if (!await RestoreNormalVoltageAsync(forceKnownNormal: true).ConfigureAwait(false))
                 {
                     throw new InvalidOperationException("恢复正常充电电压失败");
                 }
+
+                normalVoltageNeedsRescue = false;
 
                 nextState = GuardChargeState.Charging;
                 message = $"RESUME：系统功耗 {systemWatts:F1}W 低于 {limitWatts - hysteresisWatts:F0}W，温度/电量条件满足";
@@ -485,31 +684,73 @@ public sealed class PowerGuard : IDisposable
 
     private async Task<EcVoltageWriteResult> SetVoltageAsync(int millivolts, CancellationToken cancellationToken)
     {
-        return await Task.Run(() => backend.SetVoltageLever(millivolts), cancellationToken).ConfigureAwait(false);
+        // Once a control transaction starts, let it finish its READ → WRITE
+        // → VERIFY sequence.  Cancelling the Task.Run wrapper midway could
+        // otherwise leave the EC changed while the guard still believes it is
+        // in the previous state.
+        cancellationToken.ThrowIfCancellationRequested();
+        return await Task.Run(() => backend.SetVoltageLever(millivolts)).ConfigureAwait(false);
     }
 
     private async Task<EcVoltageWriteResult> MaintainVoltageAsync(int millivolts, CancellationToken cancellationToken)
     {
-        return await Task.Run(() => backend.MaintainVoltageLever(millivolts), cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        return await Task.Run(() => backend.MaintainVoltageLever(millivolts)).ConfigureAwait(false);
     }
 
     private async Task<bool> RestoreNormalVoltageAsync(bool forceKnownNormal = false)
     {
         try
         {
-            (ushort? desired, ushort? queued) = await Task.Run(backend.ReadVoltageLever).ConfigureAwait(false);
-            if (!forceKnownNormal && desired.HasValue && queued.HasValue &&
-                desired.Value == queued.Value && desired.Value >= 16000)
+            // Never write the voltage lever while the adapter is absent (or
+            // its status cannot be read).  The EC is in a transient state
+            // around detach/attach, and the reference workflow treats that
+            // period as read-only.
+            bool? adapterOnline = await Task.Run(backend.ReadAdapterOnline).ConfigureAwait(false);
+            if (adapterOnline != true)
+            {
+                return adapterOnline == false;
+            }
+
+            if (!normalVoltageInitialized)
+            {
+                (ushort? desired, ushort? queued) = await Task.Run(backend.ReadVoltageLever).ConfigureAwait(false);
+                if (!desired.HasValue || !queued.HasValue)
+                {
+                    return false;
+                }
+
+                normalVoltageNeedsRescue = desired.Value < 16000 || queued.Value < 16000 ||
+                                           desired.Value != queued.Value;
+                normalVoltageMillivolts = !normalVoltageNeedsRescue && desired.Value >= 16000
+                    ? desired.Value
+                    : EcBackend.NormalVoltageMv;
+                normalVoltageInitialized = true;
+            }
+
+            if (!forceKnownNormal && !normalVoltageNeedsRescue)
             {
                 return true;
             }
 
             // v3.2: never reuse a previous stop-voltage residue as the
             // "normal" value; use the known safe 16600 mV constant instead.
-            int normalVoltage = desired.HasValue && desired.Value >= 16000
-                ? desired.Value
+            int normalVoltage = normalVoltageMillivolts >= 16000
+                ? normalVoltageMillivolts
                 : EcBackend.NormalVoltageMv;
             EcVoltageWriteResult result = await SetVoltageAsync(normalVoltage, CancellationToken.None).ConfigureAwait(false);
+            if (result.Success)
+            {
+                normalVoltageNeedsRescue = false;
+            }
+            else
+            {
+                // A failed verification must not poison the cached baseline:
+                // a later pass/stop cleanup needs to retry the rescue write.
+                normalVoltageInitialized = false;
+                normalVoltageNeedsRescue = true;
+            }
+
             return result.Success;
         }
         catch (Exception exception)
@@ -517,6 +758,74 @@ public sealed class PowerGuard : IDisposable
             latestReport = new PowerGuardReport(PowerGuardState.WaitingForRescue, 0, 0, 0, 0, null, $"恢复电压失败：{exception.Message}");
             return false;
         }
+    }
+
+    private async Task<bool> RestoreNormalVoltageWithRetriesAsync()
+    {
+        const int maxAttempts = 3;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            if (await RestoreNormalVoltageAsync(forceKnownNormal: true).ConfigureAwait(false))
+            {
+                return true;
+            }
+
+            if (attempt < maxAttempts)
+            {
+                // The backend still enforces the global 250 ms interval; this
+                // pause gives a transient EC/driver failure another bounded
+                // chance without turning shutdown into an unbounded wait.
+                await Task.Delay(300).ConfigureAwait(false);
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<bool?> ReadNativeGateForStopAsync()
+    {
+        try
+        {
+            EcSnapshot snapshot = await Task.Run(backend.ReadPowerGuardSnapshot).ConfigureAwait(false);
+            bool active = IsNativeGateConfigured(snapshot);
+            lock (stateLock)
+            {
+                nativeGateObserved = active;
+            }
+
+            return active;
+        }
+        catch
+        {
+            lock (stateLock)
+            {
+                return nativeGateObserved ? true : null;
+            }
+        }
+    }
+
+    private static bool IsNativeGateConfigured(EcSnapshot snapshot)
+    {
+        if (snapshot.PowerSourceRaw is not byte powerRaw || (powerRaw & 0x01) == 0 ||
+            snapshot.ChargeTargetRaw is not byte targetRaw ||
+            (snapshot.GateRaw.GetValueOrDefault() & 0x04) == 0)
+        {
+            return false;
+        }
+
+        int target = targetRaw & 0x7F;
+        // The gate bit itself is the EC-owned enable/result indicator.  Do not
+        // require RSOC to have reached the target here: during a transition
+        // or immediately after enabling, preserving the active gate is safer
+        // than restoring 16600 mV over it.
+        return target is > 0 and <= 100;
+    }
+
+    private void ResetVoltageBaselineCore()
+    {
+        normalVoltageInitialized = false;
+        normalVoltageNeedsRescue = false;
+        normalVoltageMillivolts = EcBackend.NormalVoltageMv;
     }
 
     public void Dispose()

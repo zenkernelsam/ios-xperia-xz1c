@@ -10,6 +10,7 @@ internal sealed partial class Form1 : Form
 {
     private const int WmPowerBroadcast = 0x0218;
     private const int WmNcLButtonDown = 0x00A1;
+    private const int PbtPowerSettingChange = 0x8013;
     private static readonly IntPtr HtCaption = new(2);
     private const int PbtApMpowerStatusChange = 0x000A;
     private const int PbtApMresumeAutomatic = 0x0012;
@@ -71,6 +72,11 @@ internal sealed partial class Form1 : Form
     private string? transientStatusMessage;
     private Color transientStatusColor = AppTheme.SecondaryText;
     private DateTime powerEventCooldownUntil = DateTime.MinValue;
+    private DateTime nextChargeLimitRestoreUtc = DateTime.MinValue;
+    private bool chargeLimitRestorePending;
+    private bool closing;
+    private Icon? trayImage;
+    private int lastAppliedChargeLimit;
     private byte? currentStrategy;
     private byte? currentMode;
 
@@ -82,7 +88,20 @@ internal sealed partial class Form1 : Form
         ConfigureTray();
         refreshTimer.Interval = 2000;
         refreshTimer.Tick += async (_, _) => await RefreshStatusAsync();
-        Load += async (_, _) => await InitializeBackendAsync();
+        Load += async (_, _) =>
+        {
+            try
+            {
+                await InitializeBackendAsync();
+            }
+            catch (Exception exception)
+            {
+                backendReady = false;
+                SetWriteControlsEnabled(false);
+                statusLine.ForeColor = AppTheme.BadRed;
+                statusLine.Text = $"初始化失败：{exception.Message}";
+            }
+        };
     }
 
     private void ConfigureWindow()
@@ -130,6 +149,7 @@ internal sealed partial class Form1 : Form
         deviceLine.MouseDown += BeginWindowDrag;
 
         advancedButton.SetBounds(474, 14, 104, 36);
+        advancedButton.BackColor = AppTheme.TitleBar;
         advancedButton.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
         advancedButton.Text = "高级设置";
         advancedButton.Clicked += (_, _) => OpenAdvancedSettings();
@@ -137,7 +157,9 @@ internal sealed partial class Form1 : Form
         ConfigureTitleBarButton(titleBarMinimize, "—", 580, false);
         ConfigureTitleBarButton(titleBarClose, "×", 628, true);
         titleBarMinimize.Click += (_, _) => HideToTray(showTip: true);
-        titleBarClose.Click += (_, _) => Close();
+        // Wise's close affordance is a tray minimize for this resident
+        // helper; the actual exit remains explicit in the tray menu.
+        titleBarClose.Click += (_, _) => HideToTray(showTip: true);
 
         ringCaption.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
         ringCaption.ForeColor = AppTheme.SecondaryText;
@@ -244,7 +266,9 @@ internal sealed partial class Form1 : Form
         powerLimitHint.Text = "45W / 滞回 2W / 采样 250ms";
 
         actionButton.SetBounds(48, 866, 604, 48);
-        actionButton.BackColor = AppTheme.AccentButton;
+        // The custom painter draws the orange gradient inside the rounded
+        // path; the control's uncovered rectangle must remain page-colored.
+        actionButton.BackColor = AppTheme.Background;
         actionButton.ForeColor = AppTheme.Text;
         actionButton.Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold);
         actionButton.Checked = true;
@@ -304,6 +328,7 @@ internal sealed partial class Form1 : Form
         powerLimitLabel.Text = $"功率上限 {powerLimitSlider.Value}W";
         UpdateActionButtonText();
         guardRequested = settingsCache.PowerGuardEnabled;
+        lastAppliedChargeLimit = chargeLimitSlider.Value;
     }
 
     private static void ConfigureChoiceButton(PillButton button, string text, int x, int y)
@@ -369,7 +394,7 @@ internal sealed partial class Form1 : Form
         trayMenu.ForeColor = AppTheme.Text;
         trayMenu.Renderer = new ToolStripProfessionalRenderer(new DarkColorTable());
 
-        trayIcon.Icon = CreateTrayIcon();
+        SetTrayIcon(AppTheme.IconBlue);
         trayIcon.Text = "无界14X 电池助手";
         trayIcon.ContextMenuStrip = trayMenu;
         trayIcon.DoubleClick += (_, _) => ShowFromTray();
@@ -386,6 +411,7 @@ internal sealed partial class Form1 : Form
     private void ExitFromTray()
     {
         allowClose = true;
+        closing = true;
         Close();
     }
 
@@ -401,6 +427,10 @@ internal sealed partial class Form1 : Form
         statusLine.Text = "正在检查 EC 通道与并发占用…";
 
         IReadOnlyList<string> conflicts = await Task.Run(ProcessProbe.FindConflictingProcesses);
+        if (lifetime.IsCancellationRequested || IsDisposed)
+        {
+            return;
+        }
         if (conflicts.Count != 0)
         {
             backendReady = false;
@@ -409,10 +439,15 @@ internal sealed partial class Form1 : Form
             statusLine.Text = $"检测到 {conflicts.Count} 个疑似 EC/控制中心进程，已暂停 EC 访问；请先退出其它工具";
             actionButton.Text = "EC 被其他进程占用";
             deviceLine.Text = "检测到其它 EC 控制器 · 已暂停访问";
+            SetTrayIcon(AppTheme.WarnAmber);
             return;
         }
 
         conflictingServices = await Task.Run(ProcessProbe.FindConflictingServices);
+        if (lifetime.IsCancellationRequested || IsDisposed)
+        {
+            return;
+        }
         if (conflictingServices.Count != 0)
         {
             transientStatusColor = AppTheme.WarnAmber;
@@ -421,15 +456,24 @@ internal sealed partial class Form1 : Form
         }
 
         bool initialized = await Task.Run(backend.Initialize);
+        if (lifetime.IsCancellationRequested || IsDisposed)
+        {
+            return;
+        }
         if (!initialized)
         {
             statusLine.ForeColor = AppTheme.BadRed;
             statusLine.Text = $"EC 后端不可用：{backend.LastError}";
             actionButton.Text = "需要安装 / 启动 WinRing0 驱动";
+            SetTrayIcon(AppTheme.BadRed);
             return;
         }
 
         bool selfValidationPassed = await Task.Run(backend.SelfValidate);
+        if (lifetime.IsCancellationRequested || IsDisposed)
+        {
+            return;
+        }
         backendReady = selfValidationPassed;
         UpdateChannelStatus();
         if (!selfValidationPassed)
@@ -437,36 +481,75 @@ internal sealed partial class Form1 : Form
             statusLine.ForeColor = AppTheme.BadRed;
             statusLine.Text = $"I2EC 自校验失败，高地址功能已锁定：{backend.LastError}";
             actionButton.Text = "EC 安全校验未通过";
+            SetTrayIcon(AppTheme.BadRed);
         }
         else
         {
-            SetWriteControlsEnabled(true);
+            SetWriteControlsEnabled(Environment.IsPrivilegedProcess);
+            if (!Environment.IsPrivilegedProcess)
+            {
+                statusLine.ForeColor = AppTheme.WarnAmber;
+                statusLine.Text = "当前为非管理员权限：仅允许读取，控制功能已锁定";
+            }
             await LoadInitialChoicesAsync();
+            if (lifetime.IsCancellationRequested || IsDisposed)
+            {
+                return;
+            }
 
             // The trigger byte is volatile across a real EC power loss.  Only
             // repair it when the user previously enabled the feature; first
             // launch remains strictly read-only until the user commits a
             // setting.
             ChargeLimitState chargeState = await Task.Run(backend.ReadChargeLimitState);
+            if (lifetime.IsCancellationRequested || IsDisposed)
+            {
+                return;
+            }
             bool chargeStateMatchesSettings =
                 chargeState.TargetPercent == chargeLimitSlider.Value &&
                 chargeState.TriggerHeld &&
                 chargeState.GateEnabled;
-            if (settingsCache.ChargeLimitEnabled && !chargeStateMatchesSettings)
+            bool? adapterOnline = await Task.Run(backend.ReadAdapterOnline);
+            if (!settingsCache.ChargeLimitEnabled || chargeStateMatchesSettings)
+            {
+                chargeLimitRestorePending = false;
+            }
+            else if (adapterOnline == true && Environment.IsPrivilegedProcess)
             {
                 bool restored = await RestoreChargeLimitAsync();
+                chargeLimitRestorePending = !restored;
+                nextChargeLimitRestoreUtc = restored
+                    ? DateTime.MinValue
+                    : DateTime.UtcNow.AddSeconds(10);
                 if (!restored)
                 {
-                    // Do not start a persisted power guard while the native
-                    // charge-limit gate is known to be out of sync.
+                    // Do not silently start a previously persisted guard while
+                    // the native charge-limit gate is known to be out of sync.
+                    // The pending restore remains eligible for a later stable
+                    // retry, and the user can explicitly start the guard again.
                     guardRequested = false;
                     SaveSettings();
                 }
             }
+            else
+            {
+                chargeLimitRestorePending = true;
+                nextChargeLimitRestoreUtc = DateTime.UtcNow.AddSeconds(10);
+                statusLine.ForeColor = AppTheme.WarnAmber;
+                statusLine.Text = adapterOnline == false
+                    ? "充电上限 gate 待适配器接入后自动恢复"
+                    : "无法确认适配器状态，暂缓恢复充电上限";
+            }
 
-            if (guardRequested)
+            if (guardRequested && Environment.IsPrivilegedProcess)
             {
                 await StartPowerGuardAsync();
+            }
+            else if (guardRequested)
+            {
+                statusLine.ForeColor = AppTheme.WarnAmber;
+                statusLine.Text = "已保存守护配置；请以管理员权限重新启动以恢复守护";
             }
         }
 
@@ -599,8 +682,27 @@ internal sealed partial class Form1 : Form
             return;
         }
 
+        int requestedTarget = chargeLimitSlider.Value;
+        if (!settingsCache.ChargeLimitEnabled)
+        {
+            DialogResult confirmation = MessageBox.Show(
+                this,
+                $"将设置充电上限为 {requestedTarget}%。\n\n" +
+                "该操作会写入目标值并保持 EC gate 触发状态（0x07C3=0x04），" +
+                "系统会在回读 target、trigger 和 gate 全部成功后才报告完成。\n\n继续吗？",
+                "确认启用充电上限",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (confirmation != DialogResult.Yes)
+            {
+                chargeLimitSlider.Value = lastAppliedChargeLimit;
+                return;
+            }
+        }
+
         operationBusy = true;
-        int target = chargeLimitSlider.Value;
+        int target = requestedTarget;
         statusLine.ForeColor = AppTheme.SecondaryText;
         statusLine.Text = $"正在写入充电上限 {target}%…";
         try
@@ -613,12 +715,20 @@ internal sealed partial class Form1 : Form
             if (result.Success)
             {
                 settingsCache = settingsCache with { ChargeLimitEnabled = true };
+                lastAppliedChargeLimit = target;
+                chargeLimitRestorePending = false;
+                nextChargeLimitRestoreUtc = DateTime.MinValue;
                 powerGuard?.SetSocLimitPercent(target < 100 ? (byte)target : null);
                 SaveSettings();
+            }
+            else
+            {
+                chargeLimitSlider.Value = lastAppliedChargeLimit;
             }
         }
         catch (Exception exception)
         {
+            chargeLimitSlider.Value = lastAppliedChargeLimit;
             statusLine.ForeColor = AppTheme.BadRed;
             statusLine.Text = $"充电上限失败：{exception.Message}";
         }
@@ -647,6 +757,8 @@ internal sealed partial class Form1 : Form
             if (result.Success)
             {
                 settingsCache = settingsCache with { ChargeLimitEnabled = true };
+                chargeLimitRestorePending = false;
+                nextChargeLimitRestoreUtc = DateTime.MinValue;
                 powerGuard?.SetSocLimitPercent(target < 100 ? target : null);
                 SaveSettings();
                 return true;
@@ -677,16 +789,30 @@ internal sealed partial class Form1 : Form
         {
             if (powerGuard is { IsRunning: true })
             {
-                await powerGuard.StopAsync();
-                powerGuard.Dispose();
+                PowerGuard stoppedGuard = powerGuard;
+                await stoppedGuard.StopAsync();
+                stoppedGuard.Dispose();
+                bool restored = stoppedGuard.StopRestored;
+                bool preservedNativeGate = stoppedGuard.NativeGatePreservedOnStop;
                 powerGuard = null;
                 guardRequested = false;
                 UpdateActionButtonText();
-                statusLine.ForeColor = AppTheme.SecondaryText;
-                statusLine.Text = $"{powerLimitSlider.Value}W 输入守护已关闭（电压已恢复）";
+                statusLine.ForeColor = restored ? AppTheme.SecondaryText : AppTheme.BadRed;
+                statusLine.Text = preservedNativeGate
+                    ? $"{powerLimitSlider.Value}W 输入守护已关闭（保留 EC 充电上限 gate）"
+                    : restored
+                        ? $"{powerLimitSlider.Value}W 输入守护已关闭（电压已恢复）"
+                        : $"{powerLimitSlider.Value}W 输入守护已关闭，但正常电压恢复失败；请保持适配器在线后重试";
             }
             else
             {
+                if (powerGuard is not null)
+                {
+                    PowerGuard staleGuard = powerGuard;
+                    powerGuard = null;
+                    await Task.Run(staleGuard.Dispose);
+                }
+
                 powerGuard = new PowerGuard(backend, CreateGuardOptions());
                 bool started = await powerGuard.StartAsync();
                 guardRequested = started;
@@ -829,9 +955,11 @@ internal sealed partial class Form1 : Form
             return;
         }
 
+        EcSnapshot? snapshotForRestore = null;
         if (backend.HasAcpiChannel || backend.IsI2ecTrusted)
         {
             EcSnapshot snapshot = await Task.Run(backend.ReadSnapshot);
+            snapshotForRestore = snapshot;
             double limit = powerGuard?.LimitWatts ?? 45D;
             progressRing.SetValues(
                 snapshot.Rsoc,
@@ -848,6 +976,8 @@ internal sealed partial class Form1 : Form
             UpdateStatusCard(snapshot);
         }
 
+        ReconcileGuardLifecycle();
+
         if (transientStatusMessage is not null && powerGuard is not { IsRunning: true })
         {
             statusLine.ForeColor = transientStatusColor;
@@ -859,18 +989,63 @@ internal sealed partial class Form1 : Form
             statusLine.ForeColor = report.State == PowerGuardState.WaitingForRescue ? AppTheme.WarnAmber : AppTheme.OkGreen;
             (double hysteresis, int sampleInterval) = powerGuard.Timing;
             statusLine.Text = $"{powerGuard.LimitWatts:F0}W 守护 · 滞回 {hysteresis:F0}W · {sampleInterval}ms · {report.Message}";
+            SetTrayIcon(report.State == PowerGuardState.WaitingForRescue ? AppTheme.WarnAmber : AppTheme.OkGreen);
             trayStatusItem.Text = conflictingServices.Count == 0
                 ? $"{powerGuard.LimitWatts:F0}W 守护：运行中"
                 : $"{powerGuard.LimitWatts:F0}W 守护：运行中 · GCUService ⚠";
         }
         else
         {
-            trayStatusItem.Text = "45W 守护：未启动";
+            trayStatusItem.Text = $"{powerLimitSlider.Value}W 守护：未启动";
+            SetTrayIcon(backend.IsI2ecTrusted ? AppTheme.IconBlue : AppTheme.SecondaryText);
             if (transientStatusMessage is null && statusLine.ForeColor != AppTheme.BadRed && statusLine.ForeColor != AppTheme.WarnAmber)
             {
                 UpdateChannelStatus();
             }
         }
+
+        if (chargeLimitRestorePending &&
+            settingsCache.ChargeLimitEnabled &&
+            backendReady &&
+            backend.IsI2ecTrusted &&
+            Environment.IsPrivilegedProcess &&
+            DateTime.UtcNow >= nextChargeLimitRestoreUtc &&
+            (powerGuard is null || powerGuard.IsRunning) &&
+            !operationBusy)
+        {
+            // Use the already-read power-source bit from this snapshot.  The
+            // actual restore method performs its own READ/JUDGE/WRITE/WAIT/
+            // VERIFY transaction before touching either charge-limit register.
+            bool adapterOnline = false;
+            if (snapshotForRestore?.PowerSourceRaw is byte powerRaw)
+            {
+                adapterOnline = (powerRaw & 0x01) != 0;
+            }
+
+            if (adapterOnline)
+            {
+                bool restored = await RestoreChargeLimitAsync();
+                chargeLimitRestorePending = !restored;
+                nextChargeLimitRestoreUtc = restored
+                    ? DateTime.MinValue
+                    : DateTime.UtcNow.AddSeconds(10);
+            }
+        }
+    }
+
+    private void ReconcileGuardLifecycle()
+    {
+        if (powerGuard is not null && !powerGuard.IsRunning && guardRequested && !operationBusy)
+        {
+            // A worker that exits unexpectedly must not leave the persisted
+            // setting claiming that the 45W guard is still active.
+            guardRequested = false;
+            transientStatusColor = AppTheme.WarnAmber;
+            transientStatusMessage = "功率守护线程已停止，请检查状态后重新启动";
+            SaveSettings();
+        }
+
+        UpdateActionButtonText();
     }
 
     private void UpdateStatusCard(EcSnapshot snapshot)
@@ -1010,17 +1185,32 @@ internal sealed partial class Form1 : Form
 
     private static string FormatApState(bool apOnline) => apOnline ? "AC 在线" : "电池模式";
 
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        e.Graphics.Clear(BackColor);
+    }
+
     protected override void WndProc(ref Message message)
     {
         if (message.Msg == WmPowerBroadcast)
         {
             int eventCode = message.WParam.ToInt32();
             if (eventCode == PbtApMpowerStatusChange ||
-                eventCode == PbtApMresumeAutomatic)
+                eventCode == PbtApMresumeAutomatic ||
+                eventCode == PbtPowerSettingChange)
             {
                 // 安全铁律：拔/插电源后冻结 EC 访问 10 秒（防假数据/写入碰撞/蓝屏）。
                 backend.EnterPowerEventCooldown(10);
                 powerEventCooldownUntil = DateTime.UtcNow.AddSeconds(10);
+                powerGuard?.ResetVoltageBaseline();
+                if (settingsCache.ChargeLimitEnabled)
+                {
+                    // 0x07C3 is volatile across a real power transition.  Do
+                    // not write during the cooldown; queue a re-application for
+                    // the first stable post-attach snapshot instead.
+                    chargeLimitRestorePending = true;
+                    nextChargeLimitRestoreUtc = powerEventCooldownUntil;
+                }
                 if (statusLine.ForeColor == AppTheme.SecondaryText || statusLine.ForeColor == AppTheme.OkGreen)
                 {
                     statusLine.ForeColor = AppTheme.SecondaryText;
@@ -1034,7 +1224,7 @@ internal sealed partial class Form1 : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (!allowClose && e.CloseReason == CloseReason.UserClosing)
+        if (!allowClose && !closing && e.CloseReason == CloseReason.UserClosing)
         {
             // 守护依赖进程存活：关窗 = 缩到托盘继续守护。
             e.Cancel = true;
@@ -1047,6 +1237,7 @@ internal sealed partial class Form1 : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        closing = true;
         lifetime.Cancel();
         refreshTimer.Stop();
         if (powerGuard is not null)
@@ -1057,6 +1248,8 @@ internal sealed partial class Form1 : Form
         trayMenu.Dispose();
         trayIcon.Visible = false;
         trayIcon.Dispose();
+        trayImage?.Dispose();
+        trayImage = null;
         backend.Dispose();
         base.OnFormClosed(e);
     }
@@ -1070,7 +1263,21 @@ internal sealed partial class Form1 : Form
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr SendMessage(IntPtr handle, int message, IntPtr wParam, IntPtr lParam);
 
-    private static Icon CreateTrayIcon()
+    private void SetTrayIcon(Color fill)
+    {
+        if (closing)
+        {
+            return;
+        }
+
+        Icon next = CreateTrayIcon(fill);
+        Icon? previous = trayImage;
+        trayImage = next;
+        trayIcon.Icon = next;
+        previous?.Dispose();
+    }
+
+    private static Icon CreateTrayIcon(Color fill)
     {
         using Bitmap bitmap = new(32, 32);
         using (Graphics graphics = Graphics.FromImage(bitmap))
@@ -1078,7 +1285,7 @@ internal sealed partial class Form1 : Form
             graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             graphics.Clear(Color.Transparent);
             using SolidBrush bodyBrush = new(AppTheme.Card);
-            using SolidBrush fillBrush = new(AppTheme.OkGreen);
+            using SolidBrush fillBrush = new(fill);
             using SolidBrush capBrush = new(AppTheme.Border);
             graphics.FillRectangle(bodyBrush, 7, 8, 17, 16);
             graphics.FillRectangle(fillBrush, 9, 10, 13, 12);
