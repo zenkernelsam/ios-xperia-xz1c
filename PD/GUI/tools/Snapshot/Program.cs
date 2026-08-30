@@ -5,8 +5,7 @@ using Wujie14xBattery;
 
 internal static class SnapshotProgram
 {
-    // 画布尺寸与 Form1.ClientSize 的 96DPI 基准一致（700×916 Wise 对齐版），
-    // 坐标也按 Form1.ConfigureControls 的 96DPI 基准摆放。
+    // 画布与 Form1 的 LayoutGrid.CanvasSize 一致（96DPI 基准）。
     private const int CanvasWidth = 700;
     private const int CanvasHeight = 916;
 
@@ -36,9 +35,8 @@ internal static class SnapshotProgram
         FoxButton modeGaming = new();
         FoxButton modeTurbo = new();
 
-        // ---- 标题栏（与 Form1 相同：子控件挂在 titleBar 内部）----
+        // ---- 标题栏（子控件挂 titleBar 内部，坐标相对）----
         Panel titleBar = new() { BackColor = AppTheme.TitleBar, Width = CanvasWidth, Height = 64 };
-
         Label titleMark = new()
         {
             Text = "⚡",
@@ -48,7 +46,6 @@ internal static class SnapshotProgram
             TextAlign = ContentAlignment.MiddleCenter,
         };
         titleMark.SetBounds(12, 10, 28, 38);
-
         Label headline = new()
         {
             Text = "无界14X 电池助手",
@@ -57,7 +54,6 @@ internal static class SnapshotProgram
             BackColor = AppTheme.TitleBar,
         };
         headline.SetBounds(44, 8, 360, 32);
-
         Label deviceLine = new()
         {
             Text = "电池健康 · 输入功率 · EC 状态",
@@ -66,12 +62,10 @@ internal static class SnapshotProgram
             BackColor = AppTheme.TitleBar,
         };
         deviceLine.SetBounds(46, 38, 360, 20);
-
         advanced.Text = "高级设置";
         advanced.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
         advanced.BackColor = AppTheme.TitleBar;
         advanced.SetBounds(474, 14, 104, 36);
-
         Label titleMinimize = new()
         {
             Text = "—",
@@ -81,7 +75,6 @@ internal static class SnapshotProgram
             TextAlign = ContentAlignment.MiddleCenter,
         };
         titleMinimize.SetBounds(580, 0, 48, 64);
-
         Label titleClose = new()
         {
             Text = "×",
@@ -91,128 +84,48 @@ internal static class SnapshotProgram
             TextAlign = ContentAlignment.MiddleCenter,
         };
         titleClose.SetBounds(628, 0, 48, 64);
-
         titleBar.Controls.AddRange(new Control[]
         {
             titleMark, headline, deviceLine, advanced, titleMinimize, titleClose,
         });
 
-        // ---- 内容区（Wise 对齐版坐标，与 Form1 一一对应）----
-        Panel chargeDivider = new() { BackColor = AppTheme.Separator };
-        chargeDivider.SetBounds(48, 724, 604, 1);
-        Label chargeSection = new()
-        {
-            Text = "充电守护",
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
-            ForeColor = AppTheme.Text,
-            BackColor = AppTheme.Background,
-        };
-        chargeSection.SetBounds(48, 728, 300, 18);
-        Label strategyLabel = new()
-        {
-            Text = "充电策略",
-            Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
-            ForeColor = AppTheme.Text,
-            BackColor = AppTheme.Background,
-        };
-        strategyLabel.SetBounds(48, 748, 88, 34);
-        Label powerSection = new()
-        {
-            Text = "输入功率守护",
-            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
-            ForeColor = AppTheme.Text,
-            BackColor = AppTheme.Background,
-        };
-        powerSection.SetBounds(48, 786, 300, 18);
-        Label modeLabel = new()
-        {
-            Text = "性能模式",
-            Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
-            ForeColor = AppTheme.Text,
-            BackColor = AppTheme.Background,
-        };
-        modeLabel.SetBounds(48, 806, 88, 34);
-        Label chargeLimitLabel = new()
-        {
-            Text = "充电上限 82%",
-            Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
-            ForeColor = AppTheme.Text,
-            BackColor = AppTheme.Background,
-        };
-        chargeLimitLabel.SetBounds(100, 846, 245, 20);
-        Label powerLimitLabel = new()
-        {
-            Text = "功率上限 45W",
-            Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
-            ForeColor = AppTheme.Text,
-            BackColor = AppTheme.Background,
-        };
-        powerLimitLabel.SetBounds(360, 846, 245, 20);
-        Label chargeHint = new()
-        {
-            Text = "两步触发 · 验证 gate",
-            Font = new Font("Microsoft YaHei UI", 7.5F),
-            ForeColor = AppTheme.SecondaryText,
-            BackColor = AppTheme.Background,
-        };
-        chargeHint.SetBounds(100, 896, 245, 15);
-        Label powerHint = new()
-        {
-            Text = "45W / 滞回 2W / 250ms",
-            Font = new Font("Microsoft YaHei UI", 7.5F),
-            ForeColor = AppTheme.SecondaryText,
-            BackColor = AppTheme.Background,
-        };
-        powerHint.SetBounds(360, 896, 245, 15);
-        Label statusLine = new()
-        {
-            Text = "ACPIDriver ✓ | WinRing0 ✓ · I2EC 可信",
-            Font = new Font("Microsoft YaHei UI", 8F),
-            ForeColor = AppTheme.OkGreen,
-            BackColor = AppTheme.TitleBar,
-            BorderStyle = BorderStyle.FixedSingle,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Padding = new Padding(8, 0, 8, 0),
-        };
-        statusLine.SetBounds(48, 890, 604, 20);
-
-        ring.SetValues(82, 0.0, 45, false);
+        // ---- 内容区：与 Form1.LayoutGrid 同一网格 ----
+        ring.SetValues(85, 0.0, 45, false);
         slider.Minimum = 20;
         slider.Maximum = 100;
-        slider.Value = 82;
+        slider.Value = 85;
         powerSlider.Minimum = 15;
         powerSlider.Maximum = 65;
-        powerSlider.Value = 45;
-        button.Text = "启用 45W 输入守护";
+        powerSlider.Value = 40;
+        button.Text = "启用 40W 输入守护";
         button.Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold);
         button.ForeColor = AppTheme.Text;
         button.BackColor = AppTheme.Background;
 
         usedCard.Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold);
         availableCard.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
-        usedCard.Text = "  电量 82% · 电压 14,707 mV · 温度 35.8°C · 健康度 65%";
-        availableCard.Text = "  监控 250 ms · 守护待机 · 适配器 65W 级 · AC 在线";
+        usedCard.Text = "  电量 85% · 电压 14,707 mV · 温度 35.8°C · 健康度 65%";
+        availableCard.Text = "  充电 0.0 W · 电流 0 mA · 适配器 65W 级 · AC 在线 · 循环 100 次";
 
-        ConfigureChoice(strategyStandard, "标准", 138, 748, true);
-        ConfigureChoice(strategyBalanced, "均衡", 306, 748, false);
-        ConfigureChoice(strategyStationary, "保养慢充", 474, 748, false);
-        ConfigureChoice(modeOffice, "办公 25W", 138, 806, false);
-        ConfigureChoice(modeGaming, "游戏 45W", 306, 806, true);
-        ConfigureChoice(modeTurbo, "极速 65W", 474, 806, false);
+        ConfigureChoice(strategyStandard, "标准", LayoutGrid.StrategyButtonX(0), LayoutGrid.RowY(LayoutGrid.Row.Strategy), true);
+        ConfigureChoice(strategyBalanced, "均衡", LayoutGrid.StrategyButtonX(1), LayoutGrid.RowY(LayoutGrid.Row.Strategy), false);
+        ConfigureChoice(strategyStationary, "保养慢充", LayoutGrid.StrategyButtonX(2), LayoutGrid.RowY(LayoutGrid.Row.Strategy), false);
+        ConfigureChoice(modeOffice, "办公 25W", LayoutGrid.StrategyButtonX(0), LayoutGrid.RowY(LayoutGrid.Row.Mode), false);
+        ConfigureChoice(modeGaming, "游戏 45W", LayoutGrid.StrategyButtonX(1), LayoutGrid.RowY(LayoutGrid.Row.Mode), true);
+        ConfigureChoice(modeTurbo, "极速 65W", LayoutGrid.StrategyButtonX(2), LayoutGrid.RowY(LayoutGrid.Row.Mode), false);
 
-        ring.SetBounds(73, 70, 554, 554);
-        usedCard.SetBounds(100, 632, 500, 52);
-        availableCard.SetBounds(100, 688, 500, 30);
-        strategyStandard.SetBounds(138, 748, 158, 34);
-        strategyBalanced.SetBounds(306, 748, 158, 34);
-        strategyStationary.SetBounds(474, 748, 158, 34);
-        modeOffice.SetBounds(138, 806, 158, 34);
-        modeGaming.SetBounds(306, 806, 158, 34);
-        modeTurbo.SetBounds(474, 806, 158, 34);
-        slider.SetBounds(100, 866, 245, 30);
-        powerSlider.SetBounds(360, 866, 245, 30);
+        ring.SetBounds(LayoutGrid.RingBounds().X, LayoutGrid.RingBounds().Y, LayoutGrid.RingBounds().Width, LayoutGrid.RingBounds().Height);
+        Rectangle infoBounds = LayoutGrid.InfoCardBounds();
+        usedCard.SetBounds(infoBounds.X, infoBounds.Y, infoBounds.Width, infoBounds.Height);
+        Rectangle subBounds = LayoutGrid.SubCardBounds();
+        availableCard.SetBounds(subBounds.X, subBounds.Y, subBounds.Width, subBounds.Height);
+        Rectangle chargeBounds = LayoutGrid.ChargeSliderBounds();
+        slider.SetBounds(chargeBounds.X, chargeBounds.Y, chargeBounds.Width, chargeBounds.Height);
+        Rectangle powerBounds = LayoutGrid.PowerSliderBounds();
+        powerSlider.SetBounds(powerBounds.X, powerBounds.Y, powerBounds.Width, powerBounds.Height);
         button.Checked = true;
-        button.SetBounds(138, 820, 424, 52);
+        Rectangle actionBounds = LayoutGrid.ActionButtonBounds();
+        button.SetBounds(actionBounds.X, actionBounds.Y, actionBounds.Width, actionBounds.Height);
 
         using Bitmap bitmap = new(CanvasWidth, CanvasHeight);
         using (Graphics graphics = Graphics.FromImage(bitmap))
@@ -220,7 +133,6 @@ internal static class SnapshotProgram
             graphics.Clear(AppTheme.Background);
         }
 
-        // 标题栏先画（底板+子控件随后按各自位置渲染）。
         Render(titleBar, bitmap);
         foreach (Control titleChild in new Control[]
                  {
@@ -233,25 +145,7 @@ internal static class SnapshotProgram
         Render(ring, bitmap);
         Render(usedCard, bitmap);
         Render(availableCard, bitmap);
-        Render(chargeDivider, bitmap);
-        Render(chargeSection, bitmap);
-        Render(strategyLabel, bitmap);
-        Render(strategyStandard, bitmap);
-        Render(strategyBalanced, bitmap);
-        Render(strategyStationary, bitmap);
-        Render(powerSection, bitmap);
-        Render(modeLabel, bitmap);
-        Render(modeOffice, bitmap);
-        Render(modeGaming, bitmap);
-        Render(modeTurbo, bitmap);
-        Render(chargeLimitLabel, bitmap);
-        Render(powerLimitLabel, bitmap);
-        Render(slider, bitmap);
-        Render(powerSlider, bitmap);
-        Render(chargeHint, bitmap);
-        Render(powerHint, bitmap);
         Render(button, bitmap);
-        Render(statusLine, bitmap);
         bitmap.Save(args[0], ImageFormat.Png);
         return 0;
     }
@@ -259,8 +153,8 @@ internal static class SnapshotProgram
     private static void ConfigureChoice(FoxButton button, string text, int x, int y, bool @checked)
     {
         button.Text = text;
-        button.SetBounds(x, y, 158, 34);
-        button.Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
+        button.SetBounds(x, y, 158, 40);
+        button.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
         button.Checked = @checked;
     }
 
@@ -276,4 +170,70 @@ internal static class SnapshotProgram
         graphics.FillRectangle(backgroundBrush, left, top, control.Width, control.Height);
         graphics.DrawImage(controlBitmap, new Point(left, top));
     }
+}
+
+/// <summary>
+/// 主窗唯一布局真值表（Form1 与 Snapshot 共用，同文件两份拷贝须同步）。
+/// 行网格：内容区按固定行序排布，每行一个语义（环/卡1/卡2/策略/模式/滑条/按钮）。
+/// </summary>
+internal static class LayoutGrid
+{
+    public const int CanvasWidth = 700;
+    public const int CanvasHeight = 916;
+
+    public const int MarginX = 48;      // 左右边距
+    public const int ContentWidth = CanvasWidth - MarginX * 2;   // 604
+
+    // 环：窗宽 79% 居中（Wise 实测占比）
+    public const int RingDiameter = 554;
+    public const int RingTop = 70;
+
+    // 行定义（y 为行顶）
+    public static Rectangle RingBounds() => new((CanvasWidth - RingDiameter) / 2, RingTop, RingDiameter, RingDiameter);
+
+    public enum Row
+    {
+        InfoCard,   // 主信息卡
+        SubCard,    // 次信息卡
+        Strategy,   // 充电策略
+        Mode,       // 性能模式
+        Sliders,    // 双滑条（标签行在滑条上方）
+        Action,     // 主按钮
+        Status,     // 状态栏
+    }
+
+    public const int CardHeight = 52;
+    public const int SubCardHeight = 36;
+    public const int SegmentHeight = 40;
+    public const int SliderHeight = 34;
+    public const int ActionHeight = 56;
+    public const int StatusHeight = 22;
+    public const int RowGap = 10;       // 行间距
+
+    public static int RowY(Row row) => row switch
+    {
+        Row.InfoCard => 632,
+        Row.SubCard => 632 + CardHeight + 6,          // 690
+        Row.Strategy => 690 + SubCardHeight + 12,      // 738
+        Row.Mode => 738 + SegmentHeight + 8,           // 786
+        Row.Sliders => 786 + SegmentHeight + 8,        // 834
+        Row.Action => 834 + SliderHeight + 22 + 8,     // 898
+        Row.Status => CanvasHeight - StatusHeight - 4, // 890
+        _ => 0,
+    };
+
+    public static Rectangle InfoCardBounds() => new(MarginX + 4, RowY(Row.InfoCard), ContentWidth - 8, CardHeight);
+    public static Rectangle SubCardBounds() => new(MarginX + 4, RowY(Row.SubCard), ContentWidth - 8, SubCardHeight);
+    public static Rectangle ActionButtonBounds() => new(138, RowY(Row.Action), 424, ActionHeight);
+
+    // 分段按钮：3 列均分内容宽
+    public static int StrategyButtonX(int index)
+    {
+        int buttonWidth = 158;
+        int gap = (ContentWidth - buttonWidth * 3) / 2;
+        return MarginX + index * (buttonWidth + gap);
+    }
+
+    public static Rectangle ChargeSliderBounds() => new(MarginX, RowY(Row.Sliders) + 22, 245, SliderHeight);
+    public static Rectangle PowerSliderBounds() => new(MarginX + 282, RowY(Row.Sliders) + 22, 245, SliderHeight);
 }
