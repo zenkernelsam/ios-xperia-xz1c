@@ -27,11 +27,22 @@
 本项目不会在普通诊断命令中执行 EC 写入。`diagnostics`、`backend-verify` 和 `safety-check`
 在检测到并发控制器时会停止，避免污染 I2EC 状态。
 
+## 启动方式（重要）
+
+| 场景 | 行为 |
+|---|---|
+| 双击/正常启动 | UAC 自动请求管理员权限（app.manifest `requireAdministrator`） |
+| 服务未加载（如刚重启） | 自动从内嵌资源释放 `WinRing0x64.sys` 到 `%LOCALAPPDATA%\Wujie14XBatteryHelper\drivers`，`sc create/start WinRing0_1_2_0` 后继续初始化，无需手动跑 install 脚本 |
+| 检测到 GCUService/GCUBridge/OSDTpDetect 等占用 EC | **不再锁死**：状态栏黄色警告并列出进程名，继续运行——I2EC 自校验通过即共存可用（字典实测：守护脚本与机械革命控制中心共存正常工作）；自校验失败才会锁定高地址功能 |
+| `winform.exe --debug` | 额外弹出控制台窗口滚动显示日志（CONOUT$ 重绑，WinExe 必需）；**文件日志无条件常开**：`%LOCALAPPDATA%\Wujie14XBatteryHelper\debug.log` |
+| 窗口观感 | 物理像素固定 700×760（复刻 Wise 的 DPI 虚拟化行为），任何系统缩放下观感一致 |
+
 ## 构建与验证
 
 ```powershell
 dotnet build .\winform.csproj -c Release --no-restore
 dotnet build ..\tools\Snapshot\Snapshot.csproj -c Release --no-restore
+# 诊断命令也需要提权（manifest），失败时请用管理员 PowerShell：
 dotnet run --project .\winform.csproj -c Release --no-build -- diagnostics
 dotnet run --project .\winform.csproj -c Release --no-build -- safety-check
 dotnet run --project ..\tools\Snapshot\Snapshot.csproj -c Release --no-build -- .\ui_snapshot.png
@@ -39,7 +50,8 @@ dotnet publish .\winform.csproj -c Release -r win-x64 --self-contained true `
   -p:PublishAot=false -p:Trimming=false -o ..\publish
 ```
 
-快照工具只创建离屏控件，不启动主窗口，也不访问 EC。
+快照工具只创建离屏控件，不启动主窗口，也不访问 EC。`verify_rect.py`
+用像素采样机器验证"按钮是矩形不是胶囊"（胶囊在角落采样点必为背景色）。
 
 当前发布配置明确保持 `PublishAot=false`、`Trimming=false`：WinForms 的裁剪/NativeAOT 支持受
 当前 .NET SDK 限制，先以可验证的非裁剪自包含发布保证运行正确性；不应通过强行开启裁剪绕过安全门。

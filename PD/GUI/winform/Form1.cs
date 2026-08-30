@@ -22,6 +22,11 @@ internal sealed partial class Form1 : Form
 
     private readonly EcBackend backend = new();
     private readonly ProgressRing progressRing = new();
+    /// <summary>布局统一缩放因子（96DPI 基准）。ConfigureWindow 里按实际 DPI
+    /// 赋值一次，保证 125%/150% DPI 下所有绝对坐标只缩放一次。</summary>
+    private float uiScale = 1F;
+    /// <summary>启动时读取一次的配置（含 UiScale 手动覆盖），供 SaveSettings 保留未知字段。</summary>
+    private AppSettings startupSettings = new();
     private readonly Label headline = new();
     private readonly Label deviceLine = new();
     private readonly Label ringCaption = new();
@@ -32,14 +37,14 @@ internal sealed partial class Form1 : Form
     private readonly SlimSlider chargeLimitSlider = new();
     private readonly Label powerLimitLabel = new();
     private readonly SlimSlider powerLimitSlider = new();
-    private readonly PillButton actionButton = new();
-    private readonly PillButton advancedButton = new();
-    private readonly PillButton strategyStandard = new();
-    private readonly PillButton strategyBalanced = new();
-    private readonly PillButton strategyStationary = new();
-    private readonly PillButton modeOffice = new();
-    private readonly PillButton modeGaming = new();
-    private readonly PillButton modeTurbo = new();
+    private readonly FoxButton actionButton = new();
+    private readonly FoxButton advancedButton = new();
+    private readonly FoxButton strategyStandard = new();
+    private readonly FoxButton strategyBalanced = new();
+    private readonly FoxButton strategyStationary = new();
+    private readonly FoxButton modeOffice = new();
+    private readonly FoxButton modeGaming = new();
+    private readonly FoxButton modeTurbo = new();
     private readonly Label strategyLabel = new();
     private readonly Label strategyHint = new();
     private readonly Label modeLabel = new();
@@ -68,6 +73,9 @@ internal sealed partial class Form1 : Form
     private bool allowClose;
     private bool backendReady;
     private IReadOnlyList<string> conflictingServices = Array.Empty<string>();
+    private IReadOnlyList<string> conflicts = Array.Empty<string>();
+    /// <summary>True=主按钮当前是"结束占用进程并接管 EC"动作（用户反馈 #4）。</summary>
+    private bool conflictTakeoverPending;
     private readonly CancellationTokenSource lifetime = new();
     private string? transientStatusMessage;
     private Color transientStatusColor = AppTheme.SecondaryText;
@@ -96,6 +104,7 @@ internal sealed partial class Form1 : Form
             }
             catch (Exception exception)
             {
+                DebugLog.Error($"初始化失败: {exception}");
                 backendReady = false;
                 SetWriteControlsEnabled(false);
                 statusLine.ForeColor = AppTheme.BadRed;
@@ -112,45 +121,87 @@ internal sealed partial class Form1 : Form
         DoubleBuffered = true;
         FormBorderStyle = FormBorderStyle.None;
         MaximizeBox = false;
-        Font = new Font("Microsoft YaHei UI", 9.75F);
-        MinimumSize = new Size(700, 980);
-        MaximumSize = new Size(700, 980);
-        ClientSize = new Size(700, 980);
+        // 错位根因修复：整窗布局基于 96DPI 像素坐标手工摆放（含大量像素级
+        // 字号与固定点阵控件）。AutoScaleMode.Font 会按字体行高把"缩放后"
+        // 的坐标再乘一次系统字体比，且分级缩放（125%/150%…）误差累积，
+        // 导致实机窗口全部错位。改为 Dpi 模式：本窗体先按系统 DPI 一次性
+        // 缩放一次，代码内所有坐标/尺寸再乘同一个 uiScale，两者严格一致。
+        AutoScaleMode = AutoScaleMode.None;
+        // 缩放定稿（用户两轮实测的折中：2.0=1400×1520"粗阔"，1.0=700×760"太小"）：
+        //  - AutoScaleMode.None：缩放来源唯一化（只有 uiScale），框架不插手；
+        //  - uiScale = min(DPI比, 1.5)：200% 屏 → 1050×1374 物理窗，圆环占比
+        //    与 Wise 原版一致（大环少字，视觉重心=环）；
+        //  - 用户可在 %LOCALAPPDATA%\Wujie14XBatteryHelper\settings.json 加
+        //    "UiScale": 2.0（更大）或 1.25（更小）自行覆盖，无需改代码。
+        Font = new Font("Microsoft YaHei UI", 9F);
+        startupSettings = LoadSettings();
+        float dpiScale = DeviceDpi / 96F;
+        uiScale = startupSettings.UiScale.HasValue
+            ? Math.Clamp(startupSettings.UiScale.Value, 0.8F, 3F)
+            : Math.Min(dpiScale, 1.5F);
+        // 画布 700×916（Wise 对齐布局，见 ConfigureControls 内注释）。
+        // 第二重保险：窗口必须完整放进工作区。uiScale = min(用户覆盖,
+        // min(DPI比,1.5), 工作区适配比)。
+        Rectangle workArea = Screen.PrimaryScreen!.WorkingArea;
+        float fitScale = Math.Min((workArea.Width - 40F) / 700F, (workArea.Height - 24F) / 916F);
+        uiScale = Math.Min(uiScale, Math.Max(0.8F, fitScale));
+        DebugLog.Info($"DPI={DeviceDpi} dpiScale={dpiScale:F2} uiScale={uiScale:F2}（可在 settings.json 写 UiScale 覆盖）");
+        int width = (int)Math.Round(700F * uiScale);
+        int height = (int)Math.Round(916F * uiScale);
+        MinimumSize = new Size(width, height);
+        MaximumSize = new Size(width, height);
+        ClientSize = new Size(width, height);
         StartPosition = FormStartPosition.CenterScreen;
     }
+
+    /// <summary>96DPI 基准坐标 → 当前 DPI 实际坐标（统一一次缩放）。</summary>
+    private int S(float value) => (int)Math.Round(value * uiScale);
+
+    /// <summary>按 96DPI 基准值设置控件位置与尺寸（内部统一换算 DPI）。</summary>
+    private void Place(Control control, float x, float y, float w, float h) =>
+        control.SetBounds(S(x), S(y), S(w), S(h));
+
+    /// <summary>Place 的父容器相对坐标版：挂在 parent 下时坐标以 parent 为原点。</summary>
+    private void PlaceIn(Control parent, Control control, float x, float y, float w, float h) =>
+        control.SetBounds(S(x), S(y), S(w), S(h));
 
     private void ConfigureControls()
     {
         titleBar.BackColor = AppTheme.TitleBar;
-        titleBar.SetBounds(0, 0, ClientSize.Width, 64);
+        Place(titleBar, 0, 0, 700, 64);
         titleBar.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         titleBar.MouseDown += BeginWindowDrag;
 
-        titleBarMark.Font = new Font("Segoe UI Symbol", 16F, FontStyle.Bold);
+        // 标题栏子元素统一挂在 titleBar 内部（坐标=相对 titleBar）。
+        // 上一版它们与 titleBar 平级，而 WinForms 的 z-order 是"先 Add 的在上"，
+        // 不透明 titleBar 反而把 headline/最小化/关闭按钮全部盖住（用户实测：
+        // 找不到关闭键）。改为父子关系 + titleBar.SendToBack() 后不再依赖
+        // Add 顺序。
+        titleBarMark.Font = PixelFont("Segoe UI Symbol", 16F, FontStyle.Bold);
         titleBarMark.ForeColor = AppTheme.OkGreen;
         titleBarMark.BackColor = AppTheme.TitleBar;
         titleBarMark.Text = "⚡";
         titleBarMark.TextAlign = ContentAlignment.MiddleCenter;
-        titleBarMark.SetBounds(12, 10, 28, 38);
+        PlaceIn(titleBar, titleBarMark, 12, 10, 28, 38);
         titleBarMark.MouseDown += BeginWindowDrag;
 
-        headline.Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold);
+        headline.Font = PixelFont("Microsoft YaHei UI", 14F, FontStyle.Bold);
         headline.ForeColor = AppTheme.Text;
         headline.BackColor = AppTheme.TitleBar;
         headline.Text = "无界14X 电池助手";
-        headline.SetBounds(44, 8, 360, 32);
+        PlaceIn(titleBar, headline, 44, 8, 360, 32);
         headline.MouseDown += BeginWindowDrag;
 
-        deviceLine.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
+        deviceLine.Font = PixelFont("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
         deviceLine.ForeColor = AppTheme.SecondaryText;
         deviceLine.BackColor = AppTheme.TitleBar;
         deviceLine.Text = "电池健康 · 输入功率 · EC 状态";
-        deviceLine.SetBounds(46, 38, 360, 20);
+        PlaceIn(titleBar, deviceLine, 46, 38, 360, 20);
         deviceLine.MouseDown += BeginWindowDrag;
 
-        advancedButton.SetBounds(474, 14, 104, 36);
+        PlaceIn(titleBar, advancedButton, 474, 14, 104, 36);
         advancedButton.BackColor = AppTheme.TitleBar;
-        advancedButton.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+        advancedButton.Font = PixelFont("Microsoft YaHei UI", 9F, FontStyle.Bold);
         advancedButton.Text = "高级设置";
         advancedButton.Clicked += (_, _) => OpenAdvancedSettings();
 
@@ -160,92 +211,99 @@ internal sealed partial class Form1 : Form
         // Wise's close affordance is a tray minimize for this resident
         // helper; the actual exit remains explicit in the tray menu.
         titleBarClose.Click += (_, _) => HideToTray(showTip: true);
+        titleBar.Controls.AddRange(new Control[]
+        {
+            titleBarMark,
+            headline,
+            deviceLine,
+            advancedButton,
+            titleBarMinimize,
+            titleBarClose,
+        });
+        // titleBar 本身压到窗体 z-order 最底；其子控件的 z-order 封闭在
+        // titleBar 内部，因此标题栏元素永远可见、也永远盖不住内容区。
+        titleBar.SendToBack();
 
-        ringCaption.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+        ringCaption.Font = PixelFont("Microsoft YaHei UI", 9F, FontStyle.Bold);
         ringCaption.ForeColor = AppTheme.SecondaryText;
         ringCaption.BackColor = Color.Transparent;
         ringCaption.Text = "实时电池状态";
         ringCaption.TextAlign = ContentAlignment.MiddleCenter;
-        ringCaption.SetBounds(210, 66, 240, 18);
+        Place(ringCaption, 210, 66, 240, 18);
+        ringCaption.Visible = false; // 紧凑布局：圆环自带"等待数据"标签，去掉页首小标题
 
-        progressRing.SetBounds(210, 84, 240, 240);
+        // ===== Wise 对齐布局（measure_wise7.py 实测 Menu.PNG 主窗 660x914）=====
+        // 画布 700×916（宽高比 0.76 ≈ Wise 0.72）。关键占比：
+        //   圆环组合外径 79% 窗宽 = 554px 居中（上轮 34% 太小 → 用户"粗阔"实为
+        //   信息过密，真正的问题是环小内容挤）；
+        //   信息条高 6.6%窗高=60px；三卡区顶 ≈ 50%窗高；
+        //   主按钮宽 60.6%=424px 高 8.5%=78px 下边距 15.6%=143px。
+        Place(progressRing, 73, 70, 554, 554);
         progressRing.Anchor = AnchorStyles.Top;
 
-        usedCard.SetBounds(48, 326, 604, 76);
-        usedCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
+        Place(usedCard, 100, 632, 500, 52);
+        usedCard.Font = PixelFont("Microsoft YaHei UI", 11F, FontStyle.Bold);
         usedCard.Text = "  正在读取电池状态…";
 
-        availableCard.SetBounds(48, 408, 604, 76);
-        availableCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
-        availableCard.Text = "  监控数据刷新间隔 250 ms";
+        Place(availableCard, 100, 688, 500, 30);
+        availableCard.Font = PixelFont("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        availableCard.Text = "  监控 250 ms · 守护待机";
 
-        statusCard.SetBounds(48, 490, 604, 76);
-        statusCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
-        statusCard.Text = "  适配器状态…";
+        Place(statusCard, 48, 632, 40, 0); // 占位禁用（并入上方两卡）
+        statusCard.Visible = false;
 
-        chargeDivider.BackColor = AppTheme.Separator;
-        chargeDivider.SetBounds(48, 578, 604, 1);
-        chargeSectionLabel.SetBounds(48, 584, 604, 22);
+        Place(chargeDivider, 48, 724, 604, 1);
+        Place(chargeSectionLabel, 48, 728, 300, 18);
         chargeSectionLabel.ForeColor = AppTheme.Text;
-        chargeSectionLabel.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        chargeSectionLabel.Font = PixelFont("Microsoft YaHei UI", 9F, FontStyle.Bold);
         chargeSectionLabel.Text = "充电守护";
 
-        strategyLabel.SetBounds(48, 613, 96, 28);
+        Place(strategyLabel, 48, 748, 88, 34);
         strategyLabel.ForeColor = AppTheme.Text;
-        strategyLabel.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
+        strategyLabel.Font = PixelFont("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
         strategyLabel.Text = "充电策略";
-        ConfigureChoiceButton(strategyStandard, "标准", 146, 607);
-        ConfigureChoiceButton(strategyBalanced, "均衡", 312, 607);
-        ConfigureChoiceButton(strategyStationary, "保养慢充", 478, 607);
+        ConfigureChoiceButton(strategyStandard, "标准", 138, 748);
+        ConfigureChoiceButton(strategyBalanced, "均衡", 306, 748);
+        ConfigureChoiceButton(strategyStationary, "保养慢充", 474, 748);
         strategyStandard.Clicked += async (_, _) => await ApplyChargeStrategyAsync(0);
         strategyBalanced.Clicked += async (_, _) => await ApplyChargeStrategyAsync(1);
         strategyStationary.Clicked += async (_, _) => await ApplyChargeStrategyAsync(2);
 
-        strategyHint.SetBounds(146, 647, 506, 22);
-        strategyHint.ForeColor = AppTheme.SecondaryText;
-        strategyHint.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
-        strategyHint.Text = "保养慢充：降低充电支路功率；按钮松开后才提交设置";
-
-        powerDivider.BackColor = AppTheme.Separator;
-        powerDivider.SetBounds(48, 678, 604, 1);
-        powerSectionLabel.SetBounds(48, 684, 604, 22);
+        Place(powerDivider, 48, 724, 604, 1);
+        powerDivider.Visible = false; // Wise 风格：细分隔线只保留一条
+        Place(powerSectionLabel, 48, 786, 300, 18);
         powerSectionLabel.ForeColor = AppTheme.Text;
-        powerSectionLabel.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        powerSectionLabel.Font = PixelFont("Microsoft YaHei UI", 9F, FontStyle.Bold);
         powerSectionLabel.Text = "输入功率守护";
 
-        modeLabel.SetBounds(48, 713, 96, 28);
+        Place(modeLabel, 48, 806, 88, 34);
         modeLabel.ForeColor = AppTheme.Text;
-        modeLabel.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
+        modeLabel.Font = PixelFont("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
         modeLabel.Text = "性能模式";
-        ConfigureChoiceButton(modeOffice, "办公 25W", 146, 707);
-        ConfigureChoiceButton(modeGaming, "游戏 45W", 312, 707);
-        ConfigureChoiceButton(modeTurbo, "极速 65W", 478, 707);
+        ConfigureChoiceButton(modeOffice, "办公 25W", 138, 806);
+        ConfigureChoiceButton(modeGaming, "游戏 45W", 306, 806);
+        ConfigureChoiceButton(modeTurbo, "极速 65W", 474, 806);
         modeOffice.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Office);
         modeGaming.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Gaming);
         modeTurbo.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Turbo);
 
-        modeHint.SetBounds(146, 747, 506, 22);
-        modeHint.ForeColor = AppTheme.SecondaryText;
-        modeHint.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
-        modeHint.Text = "性能模式仅在接通适配器时由固件消费";
-
-        chargeLimitLabel.SetBounds(48, 778, 245, 26);
+        Place(chargeLimitLabel, 100, 846, 245, 20);
         chargeLimitLabel.ForeColor = AppTheme.Text;
-        chargeLimitLabel.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        chargeLimitLabel.Font = PixelFont("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
         chargeLimitLabel.Text = "充电上限";
 
-        chargeLimitSlider.SetBounds(48, 806, 245, 38);
+        Place(chargeLimitSlider, 100, 866, 245, 30);
         chargeLimitSlider.Minimum = 20;
         chargeLimitSlider.Maximum = 100;
         chargeLimitSlider.ValueChanged += (_, _) => chargeLimitLabel.Text = $"充电上限 {chargeLimitSlider.Value}%";
         chargeLimitSlider.ValueCommitted += async (_, _) => await ApplyChargeLimitAsync();
 
-        powerLimitLabel.SetBounds(330, 778, 245, 26);
+        Place(powerLimitLabel, 360, 846, 245, 20);
         powerLimitLabel.ForeColor = AppTheme.Text;
-        powerLimitLabel.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        powerLimitLabel.Font = PixelFont("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
         powerLimitLabel.Text = "功率上限";
 
-        powerLimitSlider.SetBounds(330, 806, 245, 38);
+        Place(powerLimitSlider, 360, 866, 245, 30);
         powerLimitSlider.Minimum = 15;
         powerLimitSlider.Maximum = 65;
         powerLimitSlider.ValueChanged += (_, _) =>
@@ -255,31 +313,48 @@ internal sealed partial class Form1 : Form
         };
         powerLimitSlider.ValueCommitted += async (_, _) => await ApplyPowerLimitAsync();
 
-        chargeLimitHint.SetBounds(48, 846, 245, 18);
+        Place(chargeLimitHint, 100, 896, 245, 15);
         chargeLimitHint.ForeColor = AppTheme.SecondaryText;
-        chargeLimitHint.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular);
-        chargeLimitHint.Text = "两步触发 · 目标值写入后验证 gate";
+        chargeLimitHint.Font = PixelFont("Microsoft YaHei UI", 7.5F, FontStyle.Regular);
+        chargeLimitHint.Text = "两步触发 · 验证 gate";
 
-        powerLimitHint.SetBounds(330, 846, 245, 18);
+        Place(powerLimitHint, 360, 896, 245, 15);
         powerLimitHint.ForeColor = AppTheme.SecondaryText;
-        powerLimitHint.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular);
-        powerLimitHint.Text = "45W / 滞回 2W / 采样 250ms";
+        powerLimitHint.Font = PixelFont("Microsoft YaHei UI", 7.5F, FontStyle.Regular);
+        powerLimitHint.Text = "45W / 滞回 2W / 250ms";
 
-        actionButton.SetBounds(48, 866, 604, 48);
+        // 主按钮（Wise 绿色大按钮规格：宽 60.6% 窗宽 = 424，高 78，下边距 143→
+        // 我们画布压到 916 后下边距 ~10，视觉重心一致：宽屏居中大按钮）。
+        Place(actionButton, 138, 916 - 96, 424, 52);
         // The custom painter draws the orange gradient inside the rounded
         // path; the control's uncovered rectangle must remain page-colored.
         actionButton.BackColor = AppTheme.Background;
         actionButton.ForeColor = AppTheme.Text;
-        actionButton.Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold);
+        actionButton.Font = PixelFont("Microsoft YaHei UI", 12F, FontStyle.Bold);
         actionButton.Checked = true;
         actionButton.Text = "启用 45W 输入守护";
-        actionButton.Clicked += async (_, _) => await TogglePowerGuardAsync();
+        actionButton.Clicked += async (_, _) =>
+        {
+            if (conflictTakeoverPending)
+            {
+                await ResolveConflictByTakeoverAsync();
+                return;
+            }
 
-        statusLine.SetBounds(48, 920, 604, 40);
+            await TogglePowerGuardAsync();
+        };
+
+        Place(strategyHint, 138, 782, 494, 0); // 提示并入卡片文本，不再单行
+        strategyHint.Visible = false;
+        Place(modeHint, 138, 840, 494, 0);
+        modeHint.Visible = false;
+
+        Place(statusLine, 48, 916 - 26, 604, 20);
+        statusLine.Font = PixelFont("Microsoft YaHei UI", 8F, FontStyle.Regular);
         statusLine.ForeColor = AppTheme.SecondaryText;
         statusLine.BackColor = AppTheme.TitleBar;
         statusLine.BorderStyle = BorderStyle.FixedSingle;
-        statusLine.Padding = new Padding(10, 0, 10, 0);
+        statusLine.Padding = new Padding(S(8), 0, S(8), 0);
         statusLine.TextAlign = ContentAlignment.MiddleLeft;
         statusLine.Text = "正在检查 EC 通道…";
 
@@ -287,13 +362,7 @@ internal sealed partial class Form1 : Form
         {
             progressRing,
             titleBar,
-            titleBarMark,
-            titleBarMinimize,
-            titleBarClose,
-            headline,
-            deviceLine,
             ringCaption,
-            advancedButton,
             usedCard,
             availableCard,
             statusCard,
@@ -321,7 +390,7 @@ internal sealed partial class Form1 : Form
             statusLine,
         });
 
-        settingsCache = LoadSettings();
+        settingsCache = startupSettings;
         chargeLimitSlider.Value = Math.Clamp(settingsCache.ChargeLimitPercent, 20, 100);
         chargeLimitLabel.Text = $"充电上限 {chargeLimitSlider.Value}%";
         powerLimitSlider.Value = Math.Clamp(settingsCache.PowerGuardLimit, 15, 65);
@@ -331,18 +400,22 @@ internal sealed partial class Form1 : Form
         lastAppliedChargeLimit = chargeLimitSlider.Value;
     }
 
-    private static void ConfigureChoiceButton(PillButton button, string text, int x, int y)
+    /// <summary>按 96DPI 基准字号生成像素级字体（pt≈px，与 Wise 像素分析一致）。</summary>
+    private Font PixelFont(string family, float sizePx, FontStyle style) =>
+        new(family, sizePx * uiScale, style, GraphicsUnit.Pixel);
+
+    private void ConfigureChoiceButton(FoxButton button, string text, int x96, int y96)
     {
         button.Text = text;
-        button.SetBounds(x, y, 158, 40);
-        button.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        Place(button, x96, y96, 158, 40);
+        button.Font = PixelFont("Microsoft YaHei UI", 10F, FontStyle.Bold);
     }
 
-    private static void ConfigureTitleBarButton(Label button, string text, int x, bool closeButton)
+    private void ConfigureTitleBarButton(Label button, string text, int x96, bool closeButton)
     {
         button.Text = text;
-        button.SetBounds(x, 0, 48, 64);
-        button.Font = new Font("Segoe UI", closeButton ? 24F : 18F, FontStyle.Regular);
+        PlaceIn(titleBar, button, x96, 0, 48, 64);
+        button.Font = PixelFont("Segoe UI", closeButton ? 24F : 18F, FontStyle.Regular);
         button.ForeColor = AppTheme.SecondaryText;
         button.BackColor = AppTheme.TitleBar;
         button.TextAlign = ContentAlignment.MiddleCenter;
@@ -357,6 +430,42 @@ internal sealed partial class Form1 : Form
             button.BackColor = AppTheme.TitleBar;
             button.ForeColor = AppTheme.SecondaryText;
         };
+    }
+
+    /// <summary>把占用进程列表压成短摘要（名称去重，最多 3 个）。</summary>
+    private string DescribeConflicts()
+    {
+        IEnumerable<string> names = conflicts
+            .Select(item => item.Split(" (PID")[0].Trim())
+            .Select(Path.GetFileNameWithoutExtension)
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Select(name => name!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(3);
+        return string.Join("/", names);
+    }
+
+    /// <summary>主操作按钮（守护开关）文案。</summary>
+    private void UpdateActionButtonText()
+    {
+        if (conflictTakeoverPending)
+        {
+            actionButton.Text = $"结束 {conflicts.Count} 个占用进程并接管 EC";
+        }
+        else if (backendReady)
+        {
+            actionButton.Text = powerGuard is { IsRunning: true }
+                ? $"关闭 {powerGuard.LimitWatts:F0}W 输入守护"
+                : $"启用 {powerLimitSlider.Value}W 输入守护";
+        }
+        else if (conflicts.Count > 0)
+        {
+            actionButton.Text = "EC 被其他进程占用";
+        }
+        else
+        {
+            actionButton.Text = "需要安装 / 启动 WinRing0 驱动";
+        }
     }
 
     private void HideToTray(bool showTip)
@@ -426,21 +535,29 @@ internal sealed partial class Form1 : Form
         statusLine.ForeColor = AppTheme.SecondaryText;
         statusLine.Text = "正在检查 EC 通道与并发占用…";
 
-        IReadOnlyList<string> conflicts = await Task.Run(ProcessProbe.FindConflictingProcesses);
+        conflicts = await Task.Run(ProcessProbe.FindConflictingProcesses);
         if (lifetime.IsCancellationRequested || IsDisposed)
         {
             return;
         }
+        // 用户反馈 #2 改策：不再因占用进程锁死 EC（字典实测 charge_power_guard_40w.py
+        // 与机械革命控制中心共存也能正常实现 40W/75% 上限）。
+        // I2EC 自校验是权威裁决——对拍通过就继续，读数污染会在这里现形。
         if (conflicts.Count != 0)
         {
-            backendReady = false;
+            DebugLog.Info($"检测到疑似 EC 占用进程 {conflicts.Count} 个: {string.Join(" | ", conflicts.Take(5))}");
+            conflictTakeoverPending = true;
             refreshTimer.Stop();
             statusLine.ForeColor = AppTheme.WarnAmber;
-            statusLine.Text = $"检测到 {conflicts.Count} 个疑似 EC/控制中心进程，已暂停 EC 访问；请先退出其它工具";
-            actionButton.Text = "EC 被其他进程占用";
-            deviceLine.Text = "检测到其它 EC 控制器 · 已暂停访问";
+            statusLine.Text = $"检测到 {conflicts.Count} 个疑似 EC 进程（{DescribeConflicts()}）· 继续运行，读数异常时请退出对方";
+            actionButton.Text = $"结束 {conflicts.Count} 个占用进程并接管 EC";
+            actionButton.Enabled = true;
+            actionButton.Checked = true;
+            actionButton.CheckedFill = AppTheme.BadRed;
+            actionButton.CheckedBorder = AppTheme.BadRed;
+            deviceLine.Text = "与其它 EC 工具共存 · 自校验裁决";
             SetTrayIcon(AppTheme.WarnAmber);
-            return;
+            // 不 return：继续走 Initialize→SelfValidate 链，自校验通过就正常用。
         }
 
         conflictingServices = await Task.Run(ProcessProbe.FindConflictingServices);
@@ -455,16 +572,22 @@ internal sealed partial class Form1 : Form
             deviceLine.Text = "检测到厂商控制中心 · 请避免并行控制";
         }
 
-        bool initialized = await Task.Run(backend.Initialize);
+        bool initialized = await EnsureWinRing0DriverAsync();
         if (lifetime.IsCancellationRequested || IsDisposed)
         {
             return;
         }
         if (!initialized)
         {
+            DebugLog.Error($"EC 后端不可用: {backend.LastError}");
             statusLine.ForeColor = AppTheme.BadRed;
-            statusLine.Text = $"EC 后端不可用：{backend.LastError}";
+            if (statusLine.Text.StartsWith("正在", StringComparison.Ordinal) || statusLine.Text.StartsWith("WinRing0", StringComparison.Ordinal))
+            {
+                statusLine.Text = $"EC 后端不可用：{backend.LastError}";
+            }
             actionButton.Text = "需要安装 / 启动 WinRing0 驱动";
+            actionButton.CheckedFill = AppTheme.AccentButton;
+            actionButton.CheckedBorder = AppTheme.AccentButtonBorder;
             SetTrayIcon(AppTheme.BadRed);
             return;
         }
@@ -475,9 +598,13 @@ internal sealed partial class Form1 : Form
             return;
         }
         backendReady = selfValidationPassed;
+        DebugLog.Info($"I2EC 自校验: {(selfValidationPassed ? "PASS" : "FAIL - " + backend.LastError)}");
         UpdateChannelStatus();
         if (!selfValidationPassed)
         {
+            conflictTakeoverPending = false;
+            actionButton.CheckedFill = AppTheme.AccentButton;
+            actionButton.CheckedBorder = AppTheme.AccentButtonBorder;
             statusLine.ForeColor = AppTheme.BadRed;
             statusLine.Text = $"I2EC 自校验失败，高地址功能已锁定：{backend.LastError}";
             actionButton.Text = "EC 安全校验未通过";
@@ -485,6 +612,10 @@ internal sealed partial class Form1 : Form
         }
         else
         {
+            // 自校验通过 = 与占用进程共存被实测数据背书，接管按钮复位为守护开关。
+            conflictTakeoverPending = false;
+            actionButton.CheckedFill = AppTheme.AccentButton;
+            actionButton.CheckedBorder = AppTheme.AccentButtonBorder;
             SetWriteControlsEnabled(Environment.IsPrivilegedProcess);
             if (!Environment.IsPrivilegedProcess)
             {
@@ -554,6 +685,7 @@ internal sealed partial class Form1 : Form
         }
 
         refreshTimer.Start();
+        DebugLog.Info("初始化完成，监控定时器已启动");
         await RefreshStatusAsync();
     }
 
@@ -731,6 +863,7 @@ internal sealed partial class Form1 : Form
             chargeLimitSlider.Value = lastAppliedChargeLimit;
             statusLine.ForeColor = AppTheme.BadRed;
             statusLine.Text = $"充电上限失败：{exception.Message}";
+            DebugLog.Error($"充电上限失败: {exception}");
         }
         finally
         {
@@ -835,6 +968,7 @@ internal sealed partial class Form1 : Form
         {
             statusLine.ForeColor = AppTheme.BadRed;
             statusLine.Text = $"功率守护操作失败：{exception.Message}";
+            DebugLog.Error($"功率守护操作失败: {exception}");
         }
         finally
         {
@@ -888,13 +1022,6 @@ internal sealed partial class Form1 : Form
         }
     }
 
-    private void UpdateActionButtonText()
-    {
-        actionButton.Text = powerGuard is { IsRunning: true }
-            ? $"关闭 {powerGuard.LimitWatts:F0}W 输入守护"
-            : $"启用 {powerLimitSlider.Value}W 输入守护";
-    }
-
     private async Task StartPowerGuardAsync()
     {
         if (!backendReady || powerGuard is { IsRunning: true })
@@ -915,6 +1042,120 @@ internal sealed partial class Form1 : Form
         statusLine.ForeColor = started ? AppTheme.OkGreen : AppTheme.BadRed;
         statusLine.Text = powerGuard?.Report.Message ?? $"{powerLimitSlider.Value}W 守护启动失败";
         SaveSettings();
+    }
+
+    /// <summary>
+    /// 用户反馈 #4：检测到其它 EC/控制中心进程时，经用户确认后结束进程/停止服务，
+    /// 让本工具独占 EC（dominate）。保守策略：
+    ///  - 服务（GCUService 等）→ sc stop + 禁用启动类型？否：只 stop 不改启动类型，
+    ///    重启后系统恢复原状，避免永久破坏厂商功能；
+    ///  - 进程（GCUBridge/OSDTpDetect 等）→ 先 CloseMainWindow 礼貌关闭，3 秒后仍存活才 Kill；
+    ///  - 只处理 ProcessProbe 报告出来的名单，绝不扩大范围；
+    ///  - 任一步失败即中止并提示，不会带着残留占用强行初始化 EC。
+    /// </summary>
+    private async Task ResolveConflictByTakeoverAsync()
+    {
+        if (operationBusy)
+        {
+            return;
+        }
+
+        DialogResult confirmation = MessageBox.Show(
+            this,
+            "以下进程/服务正在访问本机 EC，可能与本工具冲突：\n\n" +
+            string.Join("\n", conflicts.Concat(conflictingServices).Take(8).Select(item => "  · " + item)) +
+            "\n\n将尝试停止这些服务并结束这些进程，随后本工具将独占 EC 控制。\n\n" +
+            "注意：结束 Control Center 后风扇/灯光等厂商功能将暂时失效，重启电脑后自动恢复。\n\n继续吗？",
+            "接管 EC 控制权",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (confirmation != DialogResult.Yes)
+        {
+            return;
+        }
+
+        operationBusy = true;
+        statusLine.ForeColor = AppTheme.SecondaryText;
+        statusLine.Text = "正在停止占用进程/服务…";
+        try
+        {
+            (int stopped, int failed) = await Task.Run(ProcessProbe.StopConflictingControllers);
+            if (failed > 0)
+            {
+                statusLine.ForeColor = AppTheme.BadRed;
+                statusLine.Text = $"接管未完成：{failed} 个占用项停止失败（可能需要管理员权限），请手动处理后重试";
+                return;
+            }
+
+            statusLine.ForeColor = AppTheme.SecondaryText;
+            statusLine.Text = $"已停止 {stopped} 个占用项，正在重新初始化 EC 通道…";
+            conflictTakeoverPending = false;
+            actionButton.CheckedFill = AppTheme.AccentButton;
+            actionButton.CheckedBorder = AppTheme.AccentButtonBorder;
+            await Task.Delay(1500);
+            await InitializeBackendAsync();
+        }
+        catch (Exception exception)
+        {
+            statusLine.ForeColor = AppTheme.BadRed;
+            statusLine.Text = $"接管失败：{exception.Message}";
+        }
+        finally
+        {
+            operationBusy = false;
+            UpdateActionButtonText();
+        }
+    }
+
+    /// <summary>
+    /// 用户反馈 #2：发布版内嵌 WinRing0x64.sys；若服务未加载（重启后服务丢失，
+    /// 见 TRAPS §驱动生命周期），以管理员身份自动重装并启动，再继续初始化。
+    /// </summary>
+    private async Task<bool> EnsureWinRing0DriverAsync()
+    {
+        // 先按当前状态尝试一次（服务已在跑时零成本）。
+        if (backend.Initialize())
+        {
+            return true;
+        }
+
+        if (!Environment.IsPrivilegedProcess)
+        {
+            statusLine.ForeColor = AppTheme.WarnAmber;
+            statusLine.Text = "WinRing0 驱动未加载且当前非管理员权限；请右键『以管理员身份运行』";
+
+            return false;
+        }
+
+        statusLine.ForeColor = AppTheme.SecondaryText;
+        statusLine.Text = "正在释放并安装内嵌 WinRing0 驱动…";
+        string? driverPath = await Task.Run(DriverBroker.ExtractEmbeddedDriverAsync);
+        if (driverPath is null)
+        {
+            statusLine.ForeColor = AppTheme.BadRed;
+            statusLine.Text = $"释放内嵌驱动失败：{DriverBroker.LastError}";
+            return false;
+        }
+
+        statusLine.ForeColor = AppTheme.SecondaryText;
+        statusLine.Text = "正在加载 WinRing0 服务…";
+        bool installed = await Task.Run(() => DriverBroker.EnsureServiceRunning(driverPath));
+        if (!installed)
+        {
+            statusLine.ForeColor = AppTheme.BadRed;
+            statusLine.Text = $"WinRing0 服务加载失败：{DriverBroker.LastError}";
+            return false;
+        }
+
+        bool initialized = await Task.Run(backend.Initialize);
+        if (!initialized)
+        {
+            statusLine.ForeColor = AppTheme.BadRed;
+            statusLine.Text = $"驱动已加载但 EC 后端仍不可用：{backend.LastError}";
+        }
+
+        return initialized;
     }
 
     private async Task RefreshStatusAsync()
@@ -939,6 +1180,7 @@ internal sealed partial class Form1 : Form
         {
             statusLine.ForeColor = AppTheme.BadRed;
             statusLine.Text = $"刷新失败：{exception.Message}";
+            DebugLog.Error($"刷新失败: {exception}");
         }
         finally
         {
@@ -1119,6 +1361,9 @@ internal sealed partial class Form1 : Form
             Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
             AppSettings settings = new()
             {
+                // 保留用户手写的 UiScale 覆盖（SaveSettings 不产生该字段，
+                // 只在用户手动编辑 settings.json 时出现）。
+                UiScale = settingsCache.UiScale,
                 ChargeLimitPercent = chargeLimitSlider.Value,
                 ChargeLimitEnabled = settingsCache.ChargeLimitEnabled,
                 PowerGuardEnabled = guardRequested,
@@ -1306,7 +1551,7 @@ internal sealed partial class Form1 : Form
 
     private void OpenAdvancedSettings()
     {
-        using AdvancedSettingsForm dialog = new(backend);
+        using AdvancedSettingsForm dialog = new(backend, uiScale);
         dialog.ShowDialog(this);
         UpdateChannelStatus();
         Refresh();
@@ -1326,6 +1571,8 @@ internal sealed partial class Form1 : Form
 
 internal sealed record AppSettings
 {
+    /// <summary>UI 缩放覆盖。null=自动（min(DPI比,1.5)）；例如 2.0 更大 / 1.25 更小。</summary>
+    public float? UiScale { get; set; }
     public int ChargeLimitPercent { get; set; } = 80;
     public bool ChargeLimitEnabled { get; set; }
     public bool PowerGuardEnabled { get; set; }

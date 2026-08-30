@@ -15,19 +15,25 @@ internal sealed class AdvancedSettingsForm : Form
     private readonly Label tccInfo = new();
     private readonly SlimSlider tccSlider = new();
     private readonly Label lowerInfo = new();
+    private readonly float uiScale;
 
-    public AdvancedSettingsForm(EcBackend backend)
+    public AdvancedSettingsForm(EcBackend backend, float uiScale = 1F)
     {
         this.backend = backend;
+        this.uiScale = uiScale;
         Text = "高级设置";
         BackColor = AppTheme.Background;
         ForeColor = AppTheme.Text;
-        Font = new Font("Microsoft YaHei UI", 9.75F);
+        // 与主窗同款布局体系：None + 像素字体 + 手工坐标，禁止框架二次缩放
+        //（此前用默认 Font 缩放模式，200% 屏上标题/标签互相叠印，用户实测截图）。
+        // 所有坐标/字号经 uiScale（主窗传入，保持观感一致）。
+        AutoScaleMode = AutoScaleMode.None;
+        Font = new Font("Microsoft YaHei UI", 9F);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(620, 360);
+        ClientSize = new Size(S(620), S(360));
 
         Label title = MakeLabel("高级设置（实验性功能）", 14F, FontStyle.Bold, AppTheme.Text, 24, 14, 320, 28);
         PillButton closeButton = MakeButton("关闭", 480, 14, 116, 30);
@@ -44,7 +50,7 @@ internal sealed class AdvancedSettingsForm : Form
         Label plNote = MakeLabel("门控：ApExist + Custom（0x0727.bit6）", 9F, FontStyle.Regular, AppTheme.SecondaryText, 428, 108, 168, 34);
 
         Label tccTitle = MakeLabel("TCC 温度目标", 10.5F, FontStyle.Bold, AppTheme.Text, 24, 156, 440, 24);
-        tccSlider.SetBounds(24, 184, 380, 40);
+        tccSlider.SetBounds(S(24), S(184), S(380), S(40));
         tccSlider.Minimum = 60;
         tccSlider.Maximum = 100;
         tccSlider.Value = 95;
@@ -93,27 +99,31 @@ internal sealed class AdvancedSettingsForm : Form
         };
     }
 
-    private static Label MakeLabel(string text, float size, FontStyle style, Color color, int x, int y, int w, int h)
+    /// <summary>96DPI 基准 → 实际像素（与主窗 uiScale 一致）。</summary>
+    private int S(float value) => (int)Math.Round(value * uiScale);
+
+    private Label MakeLabel(string text, float size, FontStyle style, Color color, int x, int y, int w, int h)
     {
         Label label = new()
         {
             Text = text,
-            Font = new Font("Microsoft YaHei UI", size, style),
+            // 像素字号：GraphicsUnit.Pixel + uiScale，不随系统 DPI/字体二次放大。
+            Font = new Font("Microsoft YaHei UI", size * uiScale, style, GraphicsUnit.Pixel),
             ForeColor = color,
             BackColor = Color.Transparent,
         };
-        label.SetBounds(x, y, w, h);
+        label.SetBounds(S(x), S(y), S(w), S(h));
         return label;
     }
 
-    private static PillButton MakeButton(string text, int x, int y, int w, int h)
+    private PillButton MakeButton(string text, int x, int y, int w, int h)
     {
         PillButton button = new()
         {
             Text = text,
-            Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
+            Font = new Font("Microsoft YaHei UI", 9.5F * uiScale, FontStyle.Bold, GraphicsUnit.Pixel),
         };
-        button.SetBounds(x, y, w, h);
+        button.SetBounds(S(x), S(y), S(w), S(h));
         return button;
     }
 

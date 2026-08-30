@@ -17,6 +17,7 @@ public static class AppTheme
     public static readonly Color AccentButtonHighlight = Color.FromArgb(0xFE, 0xE3, 0xB1);
     public static readonly Color AccentButtonShadow = Color.FromArgb(0xDC, 0x83, 0x00);
     public static readonly Color DisabledButton = Color.FromArgb(0x3A, 0x43, 0x58);
+    public static readonly Color HoverFill = Color.FromArgb(0xE6, 0xF0, 0xFD);
     public static readonly Color OkGreen = Color.FromArgb(0x46, 0xAF, 0x0D);
     public static readonly Color OkTrack = Color.FromArgb(0xCF, 0xEF, 0xC1);
     public static readonly Color WarnAmber = Color.FromArgb(0xF8, 0xA0, 0x05);

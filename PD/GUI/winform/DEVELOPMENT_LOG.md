@@ -193,3 +193,167 @@
 
 验证：主项目 Release 构建 0 警告/0 错误；Snapshot 离屏构建与渲染通过；只读
 `safety-check` 策略项全部 PASS，并报告并发控制器后停止；未启动主 GUI、未执行真实 EC 写入。
+
+## 2026-08-30 · 用户反馈四连修复（错位/胶囊按钮/驱动自装/Debug 日志/EC 接管）
+
+> 输入：用户实机截图反馈 4 条 + IDA MCP 反编译 WMO 按钮/菜单绘制函数。
+
+### 1. 界面错位（根因 = 双重 DPI 缩放）
+- 根因定位：窗体用 `AutoScaleMode.Font`（先按字体行高缩放坐标），代码里控件又用
+  绝对像素坐标在 96DPI 基准摆放；200% 屏幕上控件被缩放两次且起点漂移 → 全局错位。
+  截图佐证：标签文字叠印到彼此（"充电守护"压在"策略"上）。
+- 修复：`AutoScaleMode.Dpi` + `uiScale = DeviceDpi/96F` 统一换算：
+  - 所有 `SetBounds` 改走 `Place()/S()`（96DPI 基准 → 实际 DPI 只乘一次）；
+  - 字体改 `PixelFont()`（`GraphicsUnit.Pixel`，Wise 像素分析口径）；
+  - 窗口 700×980 也按 uiScale 缩放；manifest 加 `PerMonitorV2`。
+
+### 2. 按钮"正正方方"（IDA 证据级）
+- 反编译 `sub_C8CDB0`（主按钮绘制）：`sub_81F020` 矩形填充 `0x05A0F8=#F8A005` +
+  `sub_81F110` 外扩 1px 矩形描边 `0x0497E6=#E69704` —— 全程无圆角弧调用，
+  **Wise 本尊按钮就是直角矩形**；颜色由 `sub_819600`（Delphi TColor BGR→RGB）确认。
+- 新增 `Controls/FoxButton.cs`：矩形填充+外扩1px描边、悬停 `#E6F0FD` 低透明覆盖、
+  `CheckedFill/CheckedBorder` 可注入（接管态变红）；替换全部 `PillButton` 引用
+  （PillButton 文件暂留，下一步删除）。
+- 机器验证：`tools/Snapshot/verify_rect.py` 像素采样 7/7 PASS——四个角落
+  (53,871)/(648,871)/(53,910)/(648,910) 均为纯 `#F8A005`，胶囊形状被数学排除。
+
+### 3. 自带 WinRing0 + UAC（用户反馈 #2）
+- `app.manifest`：`requireAdministrator` → 双击即弹 UAC（实测已生效：非管理员
+  shell 直接启动被系统拒绝并要求提权）。
+- `DriverBroker.cs`：嵌入资源自动探测 → 释放到
+  `%LOCALAPPDATA%\Wujie14XBatteryHelper\drivers\WinRing0x64.sys` →
+  `sc stop/delete/create/start WinRing0_1_2_0`（binPath 引号包裹）→ `sc query`
+  确认 RUNNING。解决 TRAPS 记录的"重启后服务丢失 + 旧 binPath 路径漂移"问题。
+- `EnsureWinRing0DriverAsync()`：Initialize 失败时自动走释放→装服务→重试链。
+
+### 4. --debug 日志（用户反馈 #3）
+- `DebugLog`：`AllocConsole()` 弹控制台 + 双写
+  `%LOCALAPPDATA%\Wujie14XBatteryHelper\debug.log`；非 --debug 时零开销 no-op。
+- 埋点：初始化/I2EC 自校验结果/驱动安装 `sc` 输出/守护状态机转换（消息变化才记）/写失败。
+
+### 5. EC 接管（用户反馈 #4）
+- 检测到占用进程时不再死锁界面：主按钮变红「结束 N 个占用进程并接管 EC」，
+  点击弹确认框（列出进程名/说明后果），同意后 `ProcessProbe.StopConflictingControllers`：
+  - 服务（GCUService）：`sc stop`（不改启动类型，重启后系统自恢复）；
+  - 进程（GCUBridge/OSDTpDetect/Python 守护）：先 `CloseMainWindow()`，3s 不退才 `Kill(entireProcessTree)`；
+  - 严格白名单（`TakeoverWhitelist`），非白名单跳过并记日志；任一失败即中止不硬闯。
+- 接管成功 → 自动重跑 `InitializeBackendAsync()` 全链（含 I2EC 自校验）。
+
+### 验证
+- `dotnet build -c Release`：0 警告 / 0 错误（Snapshot 同）。
+- `dotnet publish`（非 AOT 自包含）：通过，`publish\winform.exe` 已更新；
+  反射确认嵌入资源 `winform.Drivers.WinRing0x64.sys` 存在。
+- `verify_rect.py`：7/7 PASS（矩形按钮 + 背景无溢出 + 未选中态卡片色正确）。
+- `--debug` 控制台与文件日志代码路径已接通（真实 EC 链路待用户以管理员运行验证）。
+- 未执行任何 EC 写入；未改动 EcBackend/PowerGuard 安全协议。
+
+## 2026-08-30 · 窗口撑爆全屏 + 标题栏按钮被盖（用户实测反馈第二轮）
+
+> 用户截图：200% DPI 实机上窗口占满全屏、右上角关闭/最小化按钮找不到。
+
+### 根因 1：窗口撑爆 = 缩放链仍有两处叠加 + 设计稿本身超高
+- `AutoScaleMode.Dpi` 会让 WinForms 框架在句柄创建时**自动**按 DPI 再缩放一次全部
+  控件与窗体尺寸；加上代码内 `uiScale` 预缩放，200% 屏 = 坐标被乘 4 倍。
+- 即便没有叠加，旧设计稿 980 逻辑高 × 2 = 1960 物理像素，也超出 2.5K/200% 屏的
+  工作区（约 1600px），Windows 会把超屏窗口钳到全屏 → 用户看到"铺满桌面"。
+- **修复**：
+  1. `AutoScaleMode.None`——缩放来源唯一化（只有 uiScale），框架不再插手；
+  2. 设计稿紧凑化 700×980 → **700×760**（对照 Wise 本尊实际仅 ~590×460）：
+     圆环 240→180 并去掉页首小标题、三张信息卡 76→48 高改单行文本、
+     分段按钮 40→36、滑条区/主按钮/状态栏整体上收（内容总高 752 ≤ 760）；
+  3. 工作区钳制：`uiScale = min(DPI比, 工作区适配比)`，任何屏幕都不会超界。
+
+### 根因 2：关闭/最小化按钮"消失" = WinForms z-order 规则
+- 平级 Add 时 z-order 是**先加者在最上层**：`titleBar`（700×64 不透明底板）
+  排在 `headline/titleBarMinimize/titleBarClose` 之前 → 底板把按钮全部盖住。
+  Snapshot 离屏渲染按"逐个控件平铺"画，掩盖了这个只在真实 Form 出现的问题。
+- **修复**：标题栏 6 个子元素（⚡/标题/副标题/高级设置/最小化/关闭）改挂到
+  `titleBar.Controls` 下（`PlaceIn` 相对坐标）+ `titleBar.SendToBack()`。
+  子控件 z-order 封闭在 titleBar 内部，不再依赖 Add 顺序，也不会遮内容区。
+
+### 机器验证（verify_compact.py，15/15 PASS）
+- 标题栏底色/标题文字/最小化"‑"字形/关闭"×"字形/高级设置按钮均可见；
+- 矩形主按钮四角采样仍全橙（回归不破）；
+- 圆环轨道色、信息卡卡片色、状态栏底色与页面背景全部按新坐标命中；
+- 画布 700×760、状态栏底边 752 + 8px 余量完整可见。
+
+### 状态
+- `dotnet build -c Release` 0 警告/0 错误；Snapshot 同步重写为紧凑布局；
+- `dotnet publish` 已更新 `publish\winform.exe`；
+- 未执行任何 EC 写入。待用户实机复核：窗口完整可见、标题栏按钮可点、
+  `--debug` 日志中 `uiScale=...` 一行可确认实际缩放系数。
+
+## 2026-08-30 · 用户实测反馈第三轮（4 项）
+
+### 1. `--debug` 无任何输出（用户实测）
+- 根因：本项目是 `/target:winexe`（WinExe），.NET 运行时在进程启动时就把
+  `Console.Out` 绑定成 `TextWriter.Null`。`AllocConsole()` 只是分配了新控制台
+  设备，旧绑定不变 → 所有 WriteLine 写进黑洞。
+- 修复（DebugLog v2）：`AllocConsole()` 成功后用 `CreateFileW("CONOUT$")` 重建
+  文件句柄 → `StreamWriter(AutoFlush)` → `Console.SetOut/SetError` 重绑；
+  **文件日志无条件常开**（`%LOCALAPPDATA%\Wujie14XBatteryHelper\debug.log`），
+  即使控制台分配失败也有完整记录，每次会话写分隔头。
+
+### 2. 接管会杀掉机械革命控制中心（用户纠正）
+- 用户依据字典实测：`charge_power_guard_40w.py` 与控制中心**共存**即可实现
+  40W 上限 + 75% 充电上限，无需结束对方。
+- 修复：检测到占用进程**不再锁定 EC/不再刷新暂停**——显示进程名摘要
+  （`DescribeConflicts()`：名称去重最多 3 个）+ 黄色警告后**继续初始化链**，
+  I2EC 自校验是权威裁决（对拍通过=共存可用；读数被污染会在此现形并锁定）。
+  自校验通过后接管按钮自动复位为守护开关；"结束进程"动作仅保留在状态异常
+  时由用户显式点击。
+
+### 3. 界面粗阔（对比 Wise 截图）
+- Wise 在任何系统缩放下都是固定 ~693×840 **物理像素**小窗（DPI 虚拟化拉
+  伸位图，观感不变粗）。本工具此前按 DPI 比例放大几何 → 200% 屏观感粗一倍。
+- 修复：`uiScale = 1.0` 固定——700×760 逻辑像素 = 700×760 物理像素，
+  与 Wise 同款"小而精"观感；`S()/Place()` 退化为直通，坐标体系零改动。
+
+### 4. 高级设置对话框错位（用户补充截图：文字互相叠印）
+- 同主窗首个 bug 的翻版：对话框用默认 Font 缩放模式 + pt 字体。
+- 修复：`AutoScaleMode.None` + 全部字体 `GraphicsUnit.Pixel`（MakeLabel/
+  MakeButton 改像素口径），620×360 固定布局。
+
+### 验证
+- `dotnet build -c Release`（备用目录 bin\verify）：0 警告/0 错误；
+- Snapshot 紧凑布局 15/15 PASS（回归不破）；
+- 主 bin 与 publish 因旧实例（PID 190376，管理员）占用 exe 锁未完成复制，
+  待进程退出后 `dotnet build` + `dotnet publish` 即出正式包。
+- 未执行任何 EC 写入。
+
+## 2026-08-30 · 尺寸定稿：PIL 实测 Wise 原版 → 占比对齐布局
+
+> 方法论突破：AI 无看图 MCP，但用户提供 Menu.PNG 原版截图 + PIL 逐像素测量
+> = 比肉眼更精确的几何规格。全部测量脚本存档于 tools/Snapshot/measure_wise*.py。
+
+### Wise 原版实测（Menu.PNG 左主窗 660×914）
+| 元素 | 实测 | 占比 |
+|---|---|---|
+| 标题栏 | 60px | 6.6% 窗高 |
+| 圆环组合（中心饼+环）外径 | ≈524px | **79% 窗宽，水平居中** |
+| 中心饼 | ≈466px | 70.6% 窗宽 |
+| 信息条高 | 60px | 6.6% 窗高 |
+| 底部主按钮 | 400×78px | 宽 61% / 高 8.5% / 下边距 15.6% |
+
+### 我们旧布局的差距（对照上表）
+圆环只占窗宽 34%（Wise 79%）→"界面粗阔"的真实原因不是几何太大，而是
+**环太小+行太多**——信息密度挤压出"表格感"，Wise 的设计重心是大环+大按钮。
+
+### 新布局（700×916，96DPI 基准）
+- 圆环 554×554 @ (73,70)：占窗宽 79%，水平居中，中心白字 82%/0.0W；
+- 信息卡两行 500px 宽（左缘 100px 对齐），高 52/30；
+- 主按钮 424×52 @ 底部居中（占窗宽 61%，Wise 同款宽按钮重心）；
+- 策略/模式分段按钮 158×34 三列居中；双滑条 245px 双列；
+- 状态栏 604×20 底部；冗余 hint 行隐藏（并入卡片文案）。
+
+### 缩放体系终稿
+`uiScale = min(用户覆盖, min(DPI比, 1.5), 工作区适配比)`；200% 屏 →
+1050×1374 物理窗（< 2.5K 屏工作区），圆环物理 ≈830px 直径、按钮物理 ≈636px 宽，
+接近 Wise 原版实物的视觉重量。settings.json `"UiScale": 1.25~2.0` 可手动覆盖。
+
+### 机器验证（verify_wise_align.py 16/16 PASS）
+圆环 78% 居中 / 按钮 59% 居中+矩形四角纯橙 / 中心白字 / 卡片色 / 状态栏 /
+标题栏三元素 / 分段按钮选中态——全部与 Wise 规格对齐。
+
+### 发布
+`publish\winform.exe` 已更新（0 警告/0 错误）。未执行任何 EC 写入。

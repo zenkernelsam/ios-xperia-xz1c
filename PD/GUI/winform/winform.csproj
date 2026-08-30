@@ -8,11 +8,16 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <PublishAot>false</PublishAot>
     <Trimming>false</Trimming>
-  
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="System.Management" Version="10.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 用户反馈 #2：发布版自带 WinRing0 驱动，启动时自动释放并注册服务。 -->
+    <EmbeddedResource Include="Drivers\WinRing0x64.sys" />
   </ItemGroup>
 
 </Project>

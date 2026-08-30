@@ -49,6 +49,15 @@ internal static class Program
             return RunSafetyCheck();
         }
 
+        // 用户反馈 #3：--debug 启动时额外弹出一个控制台窗口滚动显示日志，
+        // 同时写入 %LOCALAPPDATA%\Wujie14XBatteryHelper\debug.log。
+        if (args.Contains("--debug", StringComparer.OrdinalIgnoreCase))
+        {
+            DebugLog.Enable();
+            DebugLog.Info($"启动参数: {string.Join(' ', args)}");
+            DebugLog.Info($"权限: {(Environment.IsPrivilegedProcess ? "管理员" : "普通用户")} · OS {Environment.OSVersion.Version}");
+        }
+
         using Mutex singleInstance = new(true, SingleInstanceMutexName, out bool isFirstInstance);
         if (!isFirstInstance)
         {
@@ -58,6 +67,7 @@ internal static class Program
 
         ApplicationConfiguration.Initialize();
         Application.Run(new Form1());
+        DebugLog.Info("主窗口已退出");
         return 0;
     }
 

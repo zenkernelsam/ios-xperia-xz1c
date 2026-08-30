@@ -356,6 +356,11 @@ public sealed class PowerGuard : IDisposable
                 PowerGuardReport report = await SampleOnceAsync(cancellationToken).ConfigureAwait(false);
                 lock (stateLock)
                 {
+                    if (latestReport.Message != report.Message)
+                    {
+                        DebugLog.Info($"[Guard] {report.State} 总={report.TotalWatts:F1}W 充电={report.ChargeWatts:F1}W: {report.Message}");
+                    }
+
                     latestReport = report;
                 }
                 sampleSucceeded = true;
