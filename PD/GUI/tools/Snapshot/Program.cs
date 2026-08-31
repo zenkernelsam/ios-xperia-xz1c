@@ -5,11 +5,8 @@ using Wujie14xBattery;
 
 internal static class SnapshotProgram
 {
-    // 画布与 winform.LayoutGrid.CanvasSize 一致（700×966，96DPI 基准）。
-    // LayoutGrid 通过 <Compile Include> 源码级共享（单一定义）；
-    // 控件类型（ProgressRing 等）来自 winform.dll 引用。
-    private static int CanvasWidth => winform.LayoutGrid.CanvasWidth;
-    private static int CanvasHeight => winform.LayoutGrid.CanvasHeight;
+    // 画布与 winform.LayoutGrid 一致（836×1120，96DPI 基准，DFM 坐标直采）。
+    // LayoutGrid 经 <Compile Include> 源码共享（单一定义）。
 
     [STAThread]
     private static int Main(string[] args)
@@ -20,7 +17,6 @@ internal static class SnapshotProgram
             return 1;
         }
 
-        // 布局网格守恒断言（重叠/越界立即退出）。
         string issues = winform.LayoutGrid.Validate();
         if (issues.Length > 0)
         {
@@ -31,6 +27,9 @@ internal static class SnapshotProgram
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+
+        int W = winform.LayoutGrid.CanvasWidth;
+        int H = winform.LayoutGrid.CanvasHeight;
 
         ProgressRing ring = new();
         SlimSlider slider = new();
@@ -47,60 +46,60 @@ internal static class SnapshotProgram
         FoxButton modeTurbo = new();
 
         // ---- 标题栏 ----
-        Panel titleBar = new() { BackColor = AppTheme.TitleBar, Width = CanvasWidth, Height = 64 };
+        Panel titleBar = new() { BackColor = AppTheme.TitleBar, Width = W, Height = winform.LayoutGrid.TitleBarHeight };
         Label titleMark = new()
         {
             Text = "⚡",
-            Font = new Font("Segoe UI Symbol", 16F, FontStyle.Bold),
+            Font = new Font("Segoe UI Symbol", 17F, FontStyle.Bold),
             ForeColor = AppTheme.OkGreen,
             BackColor = AppTheme.TitleBar,
             TextAlign = ContentAlignment.MiddleCenter,
         };
-        titleMark.SetBounds(12, 10, 28, 38);
+        titleMark.SetBounds(16, 4, 40, 40);
         Label headline = new()
         {
             Text = "无界14X 电池助手",
-            Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold),
+            Font = new Font("Microsoft YaHei UI", 20F, FontStyle.Bold, GraphicsUnit.Pixel),
             ForeColor = AppTheme.Text,
             BackColor = AppTheme.TitleBar,
         };
-        headline.SetBounds(44, 8, 360, 32);
+        headline.SetBounds(64, 2, 480, 26);
         Label deviceLine = new()
         {
             Text = "电池健康 · 输入功率 · EC 状态",
-            Font = new Font("Microsoft YaHei UI", 8.5F),
+            Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Regular, GraphicsUnit.Pixel),
             ForeColor = AppTheme.SecondaryText,
             BackColor = AppTheme.TitleBar,
         };
-        deviceLine.SetBounds(46, 38, 360, 20);
+        deviceLine.SetBounds(66, 26, 480, 18);
         advanced.Text = "高级设置";
-        advanced.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+        advanced.Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold, GraphicsUnit.Pixel);
         advanced.BackColor = AppTheme.TitleBar;
-        advanced.SetBounds(474, 14, 104, 36);
+        advanced.SetBounds(W - 260, 6, 160, 36);
         Label titleMinimize = new()
         {
             Text = "—",
-            Font = new Font("Segoe UI", 18F),
+            Font = new Font("Segoe UI", 26F),
             ForeColor = AppTheme.SecondaryText,
             BackColor = AppTheme.TitleBar,
             TextAlign = ContentAlignment.MiddleCenter,
         };
-        titleMinimize.SetBounds(580, 0, 48, 64);
+        titleMinimize.SetBounds(W - 190, 0, 88, winform.LayoutGrid.TitleBarHeight);
         Label titleClose = new()
         {
             Text = "×",
-            Font = new Font("Segoe UI", 24F),
+            Font = new Font("Segoe UI", 26F),
             ForeColor = AppTheme.SecondaryText,
             BackColor = AppTheme.TitleBar,
             TextAlign = ContentAlignment.MiddleCenter,
         };
-        titleClose.SetBounds(628, 0, 48, 64);
+        titleClose.SetBounds(W - 100, 0, 88, winform.LayoutGrid.TitleBarHeight);
         titleBar.Controls.AddRange(new Control[]
         {
             titleMark, headline, deviceLine, advanced, titleMinimize, titleClose,
         });
 
-        // ---- 内容区：LayoutGrid ----
+        // ---- 内容区（LayoutGrid v5 = DFM 坐标）----
         ring.SetValues(85, 0.0, 45, false);
         slider.Minimum = 20;
         slider.Maximum = 100;
@@ -109,14 +108,23 @@ internal static class SnapshotProgram
         powerSlider.Maximum = 65;
         powerSlider.Value = 40;
         button.Text = "启用 40W 输入守护";
-        button.Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold);
+        button.Font = new Font("Microsoft YaHei UI", 22F, FontStyle.Bold, GraphicsUnit.Pixel);
         button.ForeColor = AppTheme.Text;
         button.BackColor = AppTheme.Background;
 
-        usedCard.Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold);
-        availableCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
+        usedCard.Font = new Font("Microsoft YaHei UI", 20F, FontStyle.Bold, GraphicsUnit.Pixel);
+        availableCard.Font = new Font("Microsoft YaHei UI", 20F, FontStyle.Bold, GraphicsUnit.Pixel);
         usedCard.Text = "  电量 85% · 电压 14,707 mV · 温度 35.8°C · 健康度 65%";
         availableCard.Text = "  充电 0.0 W · 电流 0 mA · 适配器 65W 级 · AC 在线";
+
+        Rectangle R(int x, int y, int w, int h) => new(x, y, w, h);
+
+        Rectangle ringB = R(winform.LayoutGrid.RingLeft, winform.LayoutGrid.RingTop, winform.LayoutGrid.RingDiameter, winform.LayoutGrid.RingDiameter);
+        ring.SetBounds(ringB.X, ringB.Y, ringB.Width, ringB.Height);
+        Rectangle infoB = R(winform.LayoutGrid.InfoCardX, winform.LayoutGrid.Panel1Top, winform.LayoutGrid.InfoCardWidth, winform.LayoutGrid.PanelHeight);
+        usedCard.SetBounds(infoB.X, infoB.Y, infoB.Width, infoB.Height);
+        Rectangle subB = R(winform.LayoutGrid.InfoCardX, winform.LayoutGrid.Panel2Top, winform.LayoutGrid.InfoCardWidth, winform.LayoutGrid.PanelHeight);
+        availableCard.SetBounds(subB.X, subB.Y, subB.Width, subB.Height);
 
         ConfigureChoice(strategyStandard, "标准", winform.LayoutGrid.SegmentButtonX(0), winform.LayoutGrid.StrategyRowY, true);
         ConfigureChoice(strategyBalanced, "均衡", winform.LayoutGrid.SegmentButtonX(1), winform.LayoutGrid.StrategyRowY, false);
@@ -125,50 +133,16 @@ internal static class SnapshotProgram
         ConfigureChoice(modeGaming, "游戏 45W", winform.LayoutGrid.SegmentButtonX(1), winform.LayoutGrid.ModeRowY, true);
         ConfigureChoice(modeTurbo, "极速 65W", winform.LayoutGrid.SegmentButtonX(2), winform.LayoutGrid.ModeRowY, false);
 
-        Rectangle ringBounds = new(
-            (CanvasWidth - winform.LayoutGrid.RingDiameter) / 2,
-            winform.LayoutGrid.RingY,
-            winform.LayoutGrid.RingDiameter,
-            winform.LayoutGrid.RingDiameter);
-        ring.SetBounds(ringBounds.X, ringBounds.Y, ringBounds.Width, ringBounds.Height);
-
-        Rectangle infoBounds = new(
-            winform.LayoutGrid.InfoCardX,
-            winform.LayoutGrid.InfoCardY,
-            winform.LayoutGrid.InfoCardWidth,
-            winform.LayoutGrid.CardHeight);
-        usedCard.SetBounds(infoBounds.X, infoBounds.Y, infoBounds.Width, infoBounds.Height);
-
-        Rectangle subBounds = new(
-            winform.LayoutGrid.InfoCardX,
-            winform.LayoutGrid.SubCardY,
-            winform.LayoutGrid.InfoCardWidth,
-            winform.LayoutGrid.SubCardHeight);
-        availableCard.SetBounds(subBounds.X, subBounds.Y, subBounds.Width, subBounds.Height);
-
-        Rectangle chargeBounds = new(
-            winform.LayoutGrid.LeftSliderX,
-            winform.LayoutGrid.SliderY,
-            winform.LayoutGrid.SliderColumnWidth,
-            winform.LayoutGrid.SliderHeight);
-        slider.SetBounds(chargeBounds.X, chargeBounds.Y, chargeBounds.Width, chargeBounds.Height);
-
-        Rectangle powerBounds = new(
-            winform.LayoutGrid.RightSliderX,
-            winform.LayoutGrid.SliderY,
-            winform.LayoutGrid.SliderColumnWidth,
-            winform.LayoutGrid.SliderHeight);
-        powerSlider.SetBounds(powerBounds.X, powerBounds.Y, powerBounds.Width, powerBounds.Height);
+        Rectangle clB = R(winform.LayoutGrid.LeftSliderX, winform.LayoutGrid.SliderY, winform.LayoutGrid.SliderColumnWidth, winform.LayoutGrid.SliderHeight);
+        slider.SetBounds(clB.X, clB.Y, clB.Width, clB.Height);
+        Rectangle plB = R(winform.LayoutGrid.RightSliderX, winform.LayoutGrid.SliderY, winform.LayoutGrid.SliderColumnWidth, winform.LayoutGrid.SliderHeight);
+        powerSlider.SetBounds(plB.X, plB.Y, plB.Width, plB.Height);
 
         button.Checked = true;
-        Rectangle actionBounds = new(
-            winform.LayoutGrid.ActionButtonX,
-            winform.LayoutGrid.ActionY,
-            winform.LayoutGrid.ActionButtonWidth,
-            winform.LayoutGrid.ActionHeight);
-        button.SetBounds(actionBounds.X, actionBounds.Y, actionBounds.Width, actionBounds.Height);
+        Rectangle actionB = R(winform.LayoutGrid.ActionLeft, winform.LayoutGrid.ActionTop, winform.LayoutGrid.ActionWidth, winform.LayoutGrid.ActionHeight);
+        button.SetBounds(actionB.X, actionB.Y, actionB.Width, actionB.Height);
 
-        using Bitmap bitmap = new(CanvasWidth, CanvasHeight);
+        using Bitmap bitmap = new(W, H);
         using (Graphics graphics = Graphics.FromImage(bitmap))
         {
             graphics.Clear(AppTheme.Background);
@@ -183,26 +157,63 @@ internal static class SnapshotProgram
             RenderAt(titleChild, titleBar.Left + titleChild.Left, titleBar.Top + titleChild.Top, bitmap);
         }
 
-        Render(ring, bitmap);
-        Render(usedCard, bitmap);
-        Render(availableCard, bitmap);
-        // 策略/模式行（左标题 + 三按钮）
+        // 行标题
         Label strategyTitle = new()
         {
             Text = "策略",
-            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Pixel),
             ForeColor = AppTheme.Text,
             BackColor = AppTheme.Background,
         };
-        strategyTitle.SetBounds(winform.LayoutGrid.MarginX, winform.LayoutGrid.StrategyRowY + (winform.LayoutGrid.SegmentHeight - 20) / 2, winform.LayoutGrid.SectionTitleWidth, 20);
+        strategyTitle.SetBounds(winform.LayoutGrid.MarginX + 20, winform.LayoutGrid.StrategyRowY + 10, winform.LayoutGrid.SectionTitleWidth, 30);
         Label modeTitle = new()
         {
             Text = "模式",
-            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Pixel),
             ForeColor = AppTheme.Text,
             BackColor = AppTheme.Background,
         };
-        modeTitle.SetBounds(winform.LayoutGrid.MarginX, winform.LayoutGrid.ModeRowY + (winform.LayoutGrid.SegmentHeight - 20) / 2, winform.LayoutGrid.SectionTitleWidth, 20);
+        modeTitle.SetBounds(winform.LayoutGrid.MarginX + 20, winform.LayoutGrid.ModeRowY + 10, winform.LayoutGrid.SectionTitleWidth, 30);
+        Label chargeLimitLabel = new()
+        {
+            Text = "充电上限 85%",
+            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Pixel),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        chargeLimitLabel.SetBounds(winform.LayoutGrid.LeftSliderX, winform.LayoutGrid.SliderLabelY, winform.LayoutGrid.SliderColumnWidth, winform.LayoutGrid.SliderLabelHeight);
+        Label powerLimitLabel = new()
+        {
+            Text = "功率上限 40W",
+            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Pixel),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        powerLimitLabel.SetBounds(winform.LayoutGrid.RightSliderX, winform.LayoutGrid.SliderLabelY, winform.LayoutGrid.SliderColumnWidth, winform.LayoutGrid.SliderLabelHeight);
+        Label optInfo = new()
+        {
+            Text = "  策略与模式修改立即写 EC；保养慢充降低充电支路功率",
+            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Regular, GraphicsUnit.Pixel),
+            ForeColor = AppTheme.SecondaryText,
+            BackColor = AppTheme.Background,
+        };
+        optInfo.SetBounds(winform.LayoutGrid.PanelLeft, winform.LayoutGrid.OptInfoTop, winform.LayoutGrid.OptInfoWidth, winform.LayoutGrid.OptInfoHeight);
+        Label statusLine = new()
+        {
+            Text = "ACPIDriver ✓ | WinRing0 ✓ · I2EC 可信",
+            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Regular, GraphicsUnit.Pixel),
+            ForeColor = AppTheme.OkGreen,
+            BackColor = AppTheme.TitleBar,
+            BorderStyle = BorderStyle.FixedSingle,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(8, 0, 8, 0),
+        };
+        statusLine.SetBounds(winform.LayoutGrid.StatusX, winform.LayoutGrid.StatusTop, winform.LayoutGrid.StatusWidth, winform.LayoutGrid.StatusHeight);
+
+        Render(ring, bitmap);
+        Render(usedCard, bitmap);
+        Render(availableCard, bitmap);
+        Render(optInfo, bitmap);
         Render(strategyTitle, bitmap);
         Render(strategyStandard, bitmap);
         Render(strategyBalanced, bitmap);
@@ -211,45 +222,12 @@ internal static class SnapshotProgram
         Render(modeOffice, bitmap);
         Render(modeGaming, bitmap);
         Render(modeTurbo, bitmap);
-
-        // 滑条组（标签 + 轨道）
-        Label chargeLimitLabel = new()
-        {
-            Text = "充电上限 85%",
-            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
-            ForeColor = AppTheme.Text,
-            BackColor = AppTheme.Background,
-        };
-        chargeLimitLabel.SetBounds(winform.LayoutGrid.LeftSliderX, winform.LayoutGrid.SliderLabelY, winform.LayoutGrid.SliderColumnWidth, winform.LayoutGrid.SliderLabelHeight);
-        Label powerLimitLabel = new()
-        {
-            Text = "功率上限 40W",
-            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
-            ForeColor = AppTheme.Text,
-            BackColor = AppTheme.Background,
-        };
-        powerLimitLabel.SetBounds(winform.LayoutGrid.RightSliderX, winform.LayoutGrid.SliderLabelY, winform.LayoutGrid.SliderColumnWidth, winform.LayoutGrid.SliderLabelHeight);
         Render(chargeLimitLabel, bitmap);
         Render(powerLimitLabel, bitmap);
         Render(slider, bitmap);
         Render(powerSlider, bitmap);
-
         Render(button, bitmap);
-
-        // 状态栏（贴底）
-        Label statusLine = new()
-        {
-            Text = "ACPIDriver ✓ | WinRing0 ✓ · I2EC 可信",
-            Font = new Font("Microsoft YaHei UI", 9F),
-            ForeColor = AppTheme.OkGreen,
-            BackColor = AppTheme.TitleBar,
-            BorderStyle = BorderStyle.FixedSingle,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Padding = new Padding(8, 0, 8, 0),
-        };
-        statusLine.SetBounds(winform.LayoutGrid.StatusX, winform.LayoutGrid.StatusY, winform.LayoutGrid.StatusWidth, winform.LayoutGrid.StatusHeight);
         Render(statusLine, bitmap);
-
         bitmap.Save(args[0], ImageFormat.Png);
         return 0;
     }
@@ -257,8 +235,8 @@ internal static class SnapshotProgram
     private static void ConfigureChoice(FoxButton button, string text, int x, int y, bool @checked)
     {
         button.Text = text;
-        button.SetBounds(x, y, 158, 40);
-        button.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        button.SetBounds(x, y, winform.LayoutGrid.SegmentButtonWidth, winform.LayoutGrid.SegmentHeight);
+        button.Font = new Font("Microsoft YaHei UI", 17F, FontStyle.Bold, GraphicsUnit.Pixel);
         button.Checked = @checked;
     }
 

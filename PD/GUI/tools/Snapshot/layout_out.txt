@@ -1,0 +1,39 @@
+=== Wise 主窗 DFM 完整规格 ===
+
+窗体: ClientWidth=836 ClientHeight=1064 PixelsPerInch=216 TextHeight=30
+窗体 Font: Name=None Height=None Size=None
+
+TFrmMOMain 'FrmMOMain' L=0 T=0 W=- H=-  
+  TFoxButton 'BtnOpt' L=165 T=797 W=369 H=88  
+  TFoxProgressEx 'FoxProgressEx1' L=246 T=169 W=288 H=288  
+  TFoxButton 'btn1' L=536 T=797 W=79 H=88  
+  TFoxLabel 'lblMore' L=520 T=972 W=185 H=45  
+  TFoxLabel 'lblverinfo' L=72 T=972 W=185 H=45  
+  TFoxAdvLabel 'optinfo' L=165 T=732 W=540 H=45  
+  TFoxPanel 'WisePanel1' L=165 T=540 W=450 H=70  
+    TFoxLabel 'lblused' L=61 T=14 W=383 H=40  
+  TFoxPanel 'WisePanel2' L=165 T=648 W=450 H=70  
+    TFoxLabel 'lblav' L=61 T=14 W=383 H=40  
+  TFoxPopupMenu 'pmtray' L=18 T=64 W=- H=-  
+  TTimer 'tmrkline' L=18 T=16 W=- H=-  
+  TTimer 'tmrauto' L=283 T=98 W=- H=-  
+  TTimer 'tmr2' L=282 T=257 W=- H=-  
+  TTimer 'tmrupdate' L=284 T=202 W=- H=-  
+  TFoxMsgBox 'WiseMsgBox1' L=20 T=321 W=- H=-  
+  TFoxSkinManager 'FoxSkinManager1' L=16 T=200 W=- H=-  
+  TFoxColorManager 'FoxColorManager1' L=16 T=256 W=- H=-  
+  TFoxCaptionHintManager 'FoxCaptionHintManager1' L=280 T=150 W=- H=-  
+  TFoxDDForm 'FoxDDForm1' L=284 T=26 W=- H=-  
+  TFoxPopupMenu 'MenuMemSet' L=16 T=152 W=- H=-  
+  TTimer 'Timer1' L=16 T=112 W=- H=-  
+  TTimer 'tmrhint' L=328 T=284 W=- H=-  
+  THotKeyManager 'htkymngr1' L=92 T=500 W=- H=-  
+
+=== 关键布局推导 ===
+主窗客户区: 836x1064
+BtnOpt(立即优化): L=165 T=797 W=369 H=88 → 水平居中=False, 底边距=179
+FoxProgressEx1(环): L=246 T=169 W=288 H=288 → 占窗宽 34%
+btn1(下拉): L=536 T=797 W=79 H=88
+optinfo(TFoxAdvLabel): L=165 T=732 W=540 H=45
+WisePanel1: L=165 T=540 W=450 H=70 | 子标签 L=61 T=14 W=383 H=40 Font(H=None)
+WisePanel2: L=165 T=648 W=450 H=70 | 子标签 L=61 T=14 W=383 H=40 Font(H=None)

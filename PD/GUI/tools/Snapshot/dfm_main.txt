@@ -1,0 +1,30 @@
+root: TFrmMOMain 'FrmMOMain' objects=25
+
+class                  name                       L     T     W     H  FontH Caption
+TFrmMOMain             FrmMOMain                  0     0     -     -        Wise Memory Optimi
+TFoxButton             BtnOpt                   165   797   369    88        Optmize
+TFoxProgressEx         FoxProgressEx1           246   169   288   288        
+TFoxButton             btn1                     536   797    79    88        
+TFoxLabel              lblMore                  520   972   185    45        More...
+TFoxLabel              lblverinfo                72   972   185    45        Total Memory:
+TFoxAdvLabel           optinfo                  165   732   540    45        
+TFoxPanel              WisePanel1               165   540   450    70        
+TFoxLabel              lblused                   61    14   383    40        
+TFoxPanel              WisePanel2               165   648   450    70        
+TFoxLabel              lblav                     61    14   383    40        
+TFoxPopupMenu          pmtray                    18    64     -     -        
+TTimer                 tmrkline                  18    16     -     -        
+TTimer                 tmrauto                  283    98     -     -        
+TTimer                 tmr2                     282   257     -     -        
+TTimer                 tmrupdate                284   202     -     -        
+TFoxMsgBox             WiseMsgBox1               20   321     -     -        
+TFoxSkinManager        FoxSkinManager1           16   200     -     -        
+TFoxColorManager       FoxColorManager1          16   256     -     -        
+TFoxCaptionHintManager FoxCaptionHintManager1   280   150     -     -        
+TFoxDDForm             FoxDDForm1               284    26     -     -        
+TFoxPopupMenu          MenuMemSet                16   152     -     -        
+TTimer                 Timer1                    16   112     -     -        
+TTimer                 tmrhint                  328   284     -     -        
+THotKeyManager         htkymngr1                 92   500     -     -        
+
+saved: wise_dfm_main.json

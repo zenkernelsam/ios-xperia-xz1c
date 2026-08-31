@@ -127,27 +127,29 @@ internal sealed partial class Form1 : Form
         // 导致实机窗口全部错位。改为 Dpi 模式：本窗体先按系统 DPI 一次性
         // 缩放一次，代码内所有坐标/尺寸再乘同一个 uiScale，两者严格一致。
         AutoScaleMode = AutoScaleMode.None;
-        // 缩放定稿（用户两轮实测的折中：2.0=1400×1520"粗阔"，1.0=700×760"太小"）：
-        //  - AutoScaleMode.None：缩放来源唯一化（只有 uiScale），框架不插手；
-        //  - uiScale = min(DPI比, 1.5)：200% 屏 → 1050×1374 物理窗，圆环占比
-        //    与 Wise 原版一致（大环少字，视觉重心=环）；
-        //  - 用户可在 %LOCALAPPDATA%\Wujie14XBatteryHelper\settings.json 加
-        //    "UiScale": 2.0（更大）或 1.25（更小）自行覆盖，无需改代码。
+        // ===== v5：Wise DFM 实测对齐（parse_dfm.py / extract_layout.py）=====
+        // Wise 的 DFM 设计稿：836×1064 @ PixelsPerInch=216（150% 屏上设计）。
+        // 控件几何（DFM 坐标）：环 288×288 @ (246,169) 占窗宽 34%；
+        //  BtnOpt 369×88 @ (165,797)；WisePanel 450×70 @ x=165。
+        // 换算公式：物理像素 = DFM 坐标 × (DeviceDpi / 216)。
+        // 我们画布直接采用 DFM 原坐标（700→836, 966→1064），uiScale=DeviceDpi/216：
+        //   200% 屏 → 窗口 743×945 物理、环 256px —— 与 Wise 实机运行观感一致。
+        AutoScaleMode = AutoScaleMode.None;
         Font = new Font("Microsoft YaHei UI", 9F);
         startupSettings = LoadSettings();
         float dpiScale = DeviceDpi / 96F;
+        // Wise 设计基准 216DPI：uiScale = DeviceDpi/216；用户可覆盖。
+        float wiseScale = DeviceDpi / 216F;
         uiScale = startupSettings.UiScale.HasValue
-            ? Math.Clamp(startupSettings.UiScale.Value, 0.8F, 3F)
-            : Math.Min(dpiScale, 1.5F);
-        // 画布 700×916（Wise 对齐布局，见 ConfigureControls 内注释）。
-        // 第二重保险：窗口必须完整放进工作区。uiScale = min(用户覆盖,
-        // min(DPI比,1.5), 工作区适配比)。
+            ? Math.Clamp(startupSettings.UiScale.Value, 0.5F, 3F)
+            : wiseScale;
+        // 兜底：窗口必须完整放进工作区。
         Rectangle workArea = Screen.PrimaryScreen!.WorkingArea;
-        float fitScale = Math.Min((workArea.Width - 40F) / 700F, (workArea.Height - 24F) / 916F);
-        uiScale = Math.Min(uiScale, Math.Max(0.8F, fitScale));
-        DebugLog.Info($"DPI={DeviceDpi} dpiScale={dpiScale:F2} uiScale={uiScale:F2}（可在 settings.json 写 UiScale 覆盖）");
-        int width = (int)Math.Round(700F * uiScale);
-        int height = (int)Math.Round(916F * uiScale);
+        float fitScale = Math.Min((workArea.Width - 40F) / 836F, (workArea.Height - 24F) / 1064F);
+        uiScale = Math.Min(uiScale, Math.Max(0.5F, fitScale));
+        DebugLog.Info($"DPI={DeviceDpi} dpiScale={dpiScale:F2} uiScale={uiScale:F2} (Wise 216DPI 基准, DFM 836x1064)");
+        int width = (int)Math.Round(836F * uiScale);
+        int height = (int)Math.Round(1064F * uiScale);
         MinimumSize = new Size(width, height);
         MaximumSize = new Size(width, height);
         ClientSize = new Size(width, height);
@@ -168,7 +170,7 @@ internal sealed partial class Form1 : Form
     private void ConfigureControls()
     {
         titleBar.BackColor = AppTheme.TitleBar;
-        Place(titleBar, 0, 0, 700, 64);
+        Place(titleBar, 0, 0, LayoutGrid.CanvasWidth, LayoutGrid.TitleBarHeight);
         titleBar.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         titleBar.MouseDown += BeginWindowDrag;
 
@@ -177,36 +179,38 @@ internal sealed partial class Form1 : Form
         // 不透明 titleBar 反而把 headline/最小化/关闭按钮全部盖住（用户实测：
         // 找不到关闭键）。改为父子关系 + titleBar.SendToBack() 后不再依赖
         // Add 顺序。
-        titleBarMark.Font = PixelFont("Segoe UI Symbol", 16F, FontStyle.Bold);
+        // 字号按 DFM TextHeight=30@216DPI 折算：20px 物理@200% → 20/uiScale px 逻辑。
+        int titleFontPx = (int)Math.Round(20F / uiScale);
+        titleBarMark.Font = PixelFont("Segoe UI Symbol", titleFontPx * 0.9F, FontStyle.Bold);
         titleBarMark.ForeColor = AppTheme.OkGreen;
         titleBarMark.BackColor = AppTheme.TitleBar;
         titleBarMark.Text = "⚡";
         titleBarMark.TextAlign = ContentAlignment.MiddleCenter;
-        PlaceIn(titleBar, titleBarMark, 12, 10, 28, 38);
+        PlaceIn(titleBar, titleBarMark, 16, 4, 40, 40);
         titleBarMark.MouseDown += BeginWindowDrag;
 
-        headline.Font = PixelFont("Microsoft YaHei UI", 14F, FontStyle.Bold);
+        headline.Font = PixelFont("Microsoft YaHei UI", titleFontPx, FontStyle.Bold);
         headline.ForeColor = AppTheme.Text;
         headline.BackColor = AppTheme.TitleBar;
         headline.Text = "无界14X 电池助手";
-        PlaceIn(titleBar, headline, 44, 8, 360, 32);
+        PlaceIn(titleBar, headline, 64, 2, 480, 26);
         headline.MouseDown += BeginWindowDrag;
 
-        deviceLine.Font = PixelFont("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
+        deviceLine.Font = PixelFont("Microsoft YaHei UI", titleFontPx * 0.65F, FontStyle.Regular);
         deviceLine.ForeColor = AppTheme.SecondaryText;
         deviceLine.BackColor = AppTheme.TitleBar;
         deviceLine.Text = "电池健康 · 输入功率 · EC 状态";
-        PlaceIn(titleBar, deviceLine, 46, 38, 360, 20);
+        PlaceIn(titleBar, deviceLine, 66, 26, 480, 18);
         deviceLine.MouseDown += BeginWindowDrag;
 
-        PlaceIn(titleBar, advancedButton, 474, 14, 104, 36);
+        PlaceIn(titleBar, advancedButton, LayoutGrid.CanvasWidth - 260, 6, 160, 36);
         advancedButton.BackColor = AppTheme.TitleBar;
-        advancedButton.Font = PixelFont("Microsoft YaHei UI", 9F, FontStyle.Bold);
+        advancedButton.Font = PixelFont("Microsoft YaHei UI", titleFontPx * 0.7F, FontStyle.Bold);
         advancedButton.Text = "高级设置";
         advancedButton.Clicked += (_, _) => OpenAdvancedSettings();
 
-        ConfigureTitleBarButton(titleBarMinimize, "—", 580, false);
-        ConfigureTitleBarButton(titleBarClose, "×", 628, true);
+        ConfigureTitleBarButton(titleBarMinimize, "—", LayoutGrid.CanvasWidth - 190, false);
+        ConfigureTitleBarButton(titleBarClose, "×", LayoutGrid.CanvasWidth - 100, true);
         titleBarMinimize.Click += (_, _) => HideToTray(showTip: true);
         // Wise's close affordance is a tray minimize for this resident
         // helper; the actual exit remains explicit in the tray menu.
@@ -232,53 +236,67 @@ internal sealed partial class Form1 : Form
         Place(ringCaption, 210, 66, 240, 18);
         ringCaption.Visible = false; // 紧凑布局：圆环自带"等待数据"标签，去掉页首小标题
 
-        // ===== v3.2 行网格重构（LayoutGrid.cs = 唯一布局真值表）=====
-        // 历史教训：手工散点坐标三轮翻车（撑爆全屏/标题栏被盖/滑条越界出屏）。
-        // 现在每行 y 由上一行 y + 行高 + 行距推导，LayoutGrid.Validate()
-        // 在启动时断言无重叠/无越界，断言结果写入 debug.log。
-        Place(progressRing,
-            (LayoutGrid.CanvasWidth - LayoutGrid.RingDiameter) / 2,
-            LayoutGrid.RingY,
-            LayoutGrid.RingDiameter,
-            LayoutGrid.RingDiameter);
+        // ===== v5 DFM 对齐布局（LayoutGrid.cs，坐标源自 Wise TFrmMOMain DFM）=====
+        // Wise 设计稿 836×1064@216DPI；环 288×288@34% 窗宽；面板 450×70 左对齐 165；
+        // 字号基准 TextHeight=30@216DPI → 逻辑 px = 30 * uiScale（PixelFont 已乘）。
+        int bodyFontPx = (int)Math.Round(20F / uiScale);   // 面板正文 20 物理px
+        int subFontPx = (int)Math.Round(15F / uiScale);    // 次级文字 15 物理px
+        int segFontPx = (int)Math.Round(17F / uiScale);    // 分段按钮 17 物理px
+        int btnFontPx = (int)Math.Round(22F / uiScale);    // 主按钮 22 物理px（Wise -30）
+
+        Place(progressRing, LayoutGrid.RingLeft, LayoutGrid.RingTop, LayoutGrid.RingDiameter, LayoutGrid.RingDiameter);
         progressRing.Anchor = AnchorStyles.Top;
 
-        Place(usedCard, LayoutGrid.InfoCardX, LayoutGrid.InfoCardY, LayoutGrid.InfoCardWidth, LayoutGrid.CardHeight);
-        usedCard.Font = PixelFont("Microsoft YaHei UI", 12F, FontStyle.Bold);
+        // 信息卡：WisePanel1/2 几何（450×70 @ x165），文本两行
+        Place(usedCard, LayoutGrid.InfoCardX, LayoutGrid.Panel1Top, LayoutGrid.InfoCardWidth, LayoutGrid.PanelHeight);
+        usedCard.Font = PixelFont("Microsoft YaHei UI", bodyFontPx, FontStyle.Bold);
         usedCard.Text = "  正在读取电池状态…";
 
-        Place(availableCard, LayoutGrid.InfoCardX, LayoutGrid.SubCardY, LayoutGrid.InfoCardWidth, LayoutGrid.SubCardHeight);
-        availableCard.Font = PixelFont("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
+        Place(availableCard, LayoutGrid.InfoCardX, LayoutGrid.Panel2Top, LayoutGrid.InfoCardWidth, LayoutGrid.PanelHeight);
+        availableCard.Font = PixelFont("Microsoft YaHei UI", bodyFontPx, FontStyle.Bold);
         availableCard.Text = "  监控 250 ms · 守护待机";
 
         // 状态卡不再单独占行：e-marker/告警时覆盖显示在 availableCard。
-        Place(statusCard, LayoutGrid.InfoCardX, LayoutGrid.SubCardY, LayoutGrid.InfoCardWidth, LayoutGrid.SubCardHeight);
+        Place(statusCard, LayoutGrid.InfoCardX, LayoutGrid.Panel2Top, LayoutGrid.InfoCardWidth, LayoutGrid.PanelHeight);
         statusCard.Visible = false;
 
-        // ---- 策略行：左标题 88px + 右侧三按钮（同行）----
-        Place(chargeSectionLabel, LayoutGrid.MarginX, LayoutGrid.StrategyRowY + (LayoutGrid.SegmentHeight - 20) / 2, LayoutGrid.SectionTitleWidth, 20);
-        chargeSectionLabel.ForeColor = AppTheme.Text;
-        chargeSectionLabel.Font = PixelFont("Microsoft YaHei UI", 10F, FontStyle.Bold);
-        chargeSectionLabel.Text = "策略";
+        // ---- optinfo 行位（Wise 165,732,540×45）：用于显示当前模式说明 ----
+        Place(chargeSectionLabel, LayoutGrid.PanelLeft, LayoutGrid.OptInfoTop, LayoutGrid.OptInfoWidth, LayoutGrid.OptInfoHeight);
+        chargeSectionLabel.ForeColor = AppTheme.SecondaryText;
+        chargeSectionLabel.Font = PixelFont("Microsoft YaHei UI", subFontPx, FontStyle.Regular);
+        chargeSectionLabel.Text = "  策略与模式修改立即写 EC；保养慢充降低充电支路功率";
         chargeDivider.Visible = false;
+        chargeSectionLabel.TextAlign = ContentAlignment.MiddleLeft;
+
+        // ---- 策略行（左标题 + 三按钮）----
+        Place(strategyLabel, LayoutGrid.MarginX + 20, LayoutGrid.StrategyRowY + (LayoutGrid.SegmentHeight - 30) / 2, LayoutGrid.SectionTitleWidth, 30);
+        strategyLabel.ForeColor = AppTheme.Text;
+        strategyLabel.Font = PixelFont("Microsoft YaHei UI", subFontPx, FontStyle.Bold);
+        strategyLabel.Text = "策略";
         ConfigureChoiceButton(strategyStandard, "标准", LayoutGrid.SegmentButtonX(0), LayoutGrid.StrategyRowY);
         ConfigureChoiceButton(strategyBalanced, "均衡", LayoutGrid.SegmentButtonX(1), LayoutGrid.StrategyRowY);
         ConfigureChoiceButton(strategyStationary, "保养慢充", LayoutGrid.SegmentButtonX(2), LayoutGrid.StrategyRowY);
+        strategyStandard.Font = PixelFont("Microsoft YaHei UI", segFontPx, FontStyle.Bold);
+        strategyBalanced.Font = PixelFont("Microsoft YaHei UI", segFontPx, FontStyle.Bold);
+        strategyStationary.Font = PixelFont("Microsoft YaHei UI", segFontPx, FontStyle.Bold);
         strategyStandard.Clicked += async (_, _) => await ApplyChargeStrategyAsync(0);
         strategyBalanced.Clicked += async (_, _) => await ApplyChargeStrategyAsync(1);
         strategyStationary.Clicked += async (_, _) => await ApplyChargeStrategyAsync(2);
         strategyHint.Visible = false;
 
         // ---- 模式行 ----
-        Place(modeLabel, LayoutGrid.MarginX, LayoutGrid.ModeRowY + (LayoutGrid.SegmentHeight - 20) / 2, LayoutGrid.SectionTitleWidth, 20);
+        Place(modeLabel, LayoutGrid.MarginX + 20, LayoutGrid.ModeRowY + (LayoutGrid.SegmentHeight - 30) / 2, LayoutGrid.SectionTitleWidth, 30);
         modeLabel.ForeColor = AppTheme.Text;
-        modeLabel.Font = PixelFont("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        modeLabel.Font = PixelFont("Microsoft YaHei UI", subFontPx, FontStyle.Bold);
         modeLabel.Text = "模式";
         powerSectionLabel.Visible = false;
         powerDivider.Visible = false;
         ConfigureChoiceButton(modeOffice, "办公 25W", LayoutGrid.SegmentButtonX(0), LayoutGrid.ModeRowY);
         ConfigureChoiceButton(modeGaming, "游戏 45W", LayoutGrid.SegmentButtonX(1), LayoutGrid.ModeRowY);
         ConfigureChoiceButton(modeTurbo, "极速 65W", LayoutGrid.SegmentButtonX(2), LayoutGrid.ModeRowY);
+        modeOffice.Font = PixelFont("Microsoft YaHei UI", segFontPx, FontStyle.Bold);
+        modeGaming.Font = PixelFont("Microsoft YaHei UI", segFontPx, FontStyle.Bold);
+        modeTurbo.Font = PixelFont("Microsoft YaHei UI", segFontPx, FontStyle.Bold);
         modeOffice.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Office);
         modeGaming.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Gaming);
         modeTurbo.Clicked += async (_, _) => await ApplyPerformanceModeAsync((byte)PerformanceMode.Turbo);
@@ -287,7 +305,7 @@ internal sealed partial class Form1 : Form
         // ---- 滑条组：两列，标签在上滑条在下 ----
         Place(chargeLimitLabel, LayoutGrid.LeftSliderX, LayoutGrid.SliderLabelY, LayoutGrid.SliderColumnWidth, LayoutGrid.SliderLabelHeight);
         chargeLimitLabel.ForeColor = AppTheme.Text;
-        chargeLimitLabel.Font = PixelFont("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        chargeLimitLabel.Font = PixelFont("Microsoft YaHei UI", subFontPx, FontStyle.Bold);
         chargeLimitLabel.Text = "充电上限";
         Place(chargeLimitSlider, LayoutGrid.LeftSliderX, LayoutGrid.SliderY, LayoutGrid.SliderColumnWidth, LayoutGrid.SliderHeight);
         chargeLimitSlider.Minimum = 20;
@@ -297,7 +315,7 @@ internal sealed partial class Form1 : Form
 
         Place(powerLimitLabel, LayoutGrid.RightSliderX, LayoutGrid.SliderLabelY, LayoutGrid.SliderColumnWidth, LayoutGrid.SliderLabelHeight);
         powerLimitLabel.ForeColor = AppTheme.Text;
-        powerLimitLabel.Font = PixelFont("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        powerLimitLabel.Font = PixelFont("Microsoft YaHei UI", subFontPx, FontStyle.Bold);
         powerLimitLabel.Text = "功率上限";
         Place(powerLimitSlider, LayoutGrid.RightSliderX, LayoutGrid.SliderY, LayoutGrid.SliderColumnWidth, LayoutGrid.SliderHeight);
         powerLimitSlider.Minimum = 15;
@@ -312,11 +330,11 @@ internal sealed partial class Form1 : Form
         chargeLimitHint.Visible = false;
         powerLimitHint.Visible = false;
 
-        // ---- 主按钮（61% 窗宽居中，Wise 同款重心）----
-        Place(actionButton, LayoutGrid.ActionButtonX, LayoutGrid.ActionY, LayoutGrid.ActionButtonWidth, LayoutGrid.ActionHeight);
+        // ---- 主按钮（DFM BtnOpt 几何：165,988,369×88）----
+        Place(actionButton, LayoutGrid.ActionLeft, LayoutGrid.ActionTop, LayoutGrid.ActionWidth, LayoutGrid.ActionHeight);
         actionButton.BackColor = AppTheme.Background;
         actionButton.ForeColor = AppTheme.Text;
-        actionButton.Font = PixelFont("Microsoft YaHei UI", 13F, FontStyle.Bold);
+        actionButton.Font = PixelFont("Microsoft YaHei UI", btnFontPx, FontStyle.Bold);
         actionButton.Checked = true;
         actionButton.Text = "启用 45W 输入守护";
         actionButton.Clicked += async (_, _) =>
@@ -331,8 +349,8 @@ internal sealed partial class Form1 : Form
         };
 
         // ---- 状态栏（贴底）----
-        Place(statusLine, LayoutGrid.StatusX, LayoutGrid.StatusY, LayoutGrid.StatusWidth, LayoutGrid.StatusHeight);
-        statusLine.Font = PixelFont("Microsoft YaHei UI", 9F, FontStyle.Regular);
+        Place(statusLine, LayoutGrid.StatusX, LayoutGrid.StatusTop, LayoutGrid.StatusWidth, LayoutGrid.StatusHeight);
+        statusLine.Font = PixelFont("Microsoft YaHei UI", subFontPx, FontStyle.Regular);
         statusLine.ForeColor = AppTheme.SecondaryText;
         statusLine.BackColor = AppTheme.TitleBar;
         statusLine.BorderStyle = BorderStyle.FixedSingle;
@@ -395,15 +413,15 @@ internal sealed partial class Form1 : Form
     private void ConfigureChoiceButton(FoxButton button, string text, int x96, int y96)
     {
         button.Text = text;
-        Place(button, x96, y96, 158, 40);
-        button.Font = PixelFont("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        Place(button, x96, y96, LayoutGrid.SegmentButtonWidth, LayoutGrid.SegmentHeight);
+        button.Font = PixelFont("Microsoft YaHei UI", 14F, FontStyle.Bold);
     }
 
     private void ConfigureTitleBarButton(Label button, string text, int x96, bool closeButton)
     {
         button.Text = text;
-        PlaceIn(titleBar, button, x96, 0, 48, 64);
-        button.Font = PixelFont("Segoe UI", closeButton ? 24F : 18F, FontStyle.Regular);
+        PlaceIn(titleBar, button, x96, 0, 88, LayoutGrid.TitleBarHeight);
+        button.Font = PixelFont("Segoe UI", 26F, FontStyle.Regular);
         button.ForeColor = AppTheme.SecondaryText;
         button.BackColor = AppTheme.TitleBar;
         button.TextAlign = ContentAlignment.MiddleCenter;
