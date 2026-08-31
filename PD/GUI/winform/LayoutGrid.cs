@@ -19,8 +19,8 @@ public static class LayoutGrid
     public const int CanvasWidth = 836;
     public const int CanvasHeight = 1260;
 
-    // ---- 标题栏 ----
-    public const int TitleBarHeight = 56;
+    // ---- 标题栏（v7.3：64px 高配 34px 标题）----
+    public const int TitleBarHeight = 64;
 
     // ---- 边距 ----
     public const int MarginX = 48;
@@ -30,12 +30,12 @@ public static class LayoutGrid
     public const int RingTop = 190;         // 169 → 190（标题栏下多留空气，对齐 Wise 视觉重心）
     public const int RingDiameter = 288;
 
-    // ---- 信息面板（DFM 原值）----
+    // ---- 信息面板（v7.3：加宽到 604 全宽防文字截断）----
     public const int PanelLeft = 165;
-    public const int Panel1Top = 560;        // 540 → 560
-    public const int Panel2Top = 672;        // 648 → 672（间隙 640→672=+32）
-    public const int PanelWidth = 450;
-    public const int PanelHeight = 84;       // 70 → 84（两行 25px 字需要）
+    public const int Panel1Top = 560;
+    public const int Panel2Top = 672;
+    public const int PanelWidth = 604;       // 450 → 604（内容区全宽，"循环：100 次"不再截断）
+    public const int PanelHeight = 84;
 
     // ---- 说明行 ----
     public const int OptInfoTop = 780;       // 732 → 780
@@ -92,16 +92,16 @@ public static class LayoutGrid
     public const int StatusX = PanelLeft;
     public const int StatusWidth = CanvasWidth - PanelLeft * 2;
 
-    /// <summary>字号体系（IDA 实测 Font.Height @216DPI，直传 PixelFont）。</summary>
+    /// <summary>字号体系（v7.3 用户裁决上调：IDA 体系 +1.4 倍）。</summary>
     public static class FontPx
     {
-        public const int Title = 26;      // 标题栏主标题（介于面板25与按钮30之间）
-        public const int Sub = 15;        // 标题栏副行/小注（DFM -13/-12 档）
-        public const int Body = 25;       // 信息面板正文（DFM -25）
-        public const int Segment = 20;    // 分段按钮（25 与 13 之间的档）
+        public const int Title = 34;      // 标题栏主标题（26→34）
+        public const int Sub = 20;        // 标题栏副行/小注（15→20）
+        public const int Body = 28;       // 信息面板正文（25→28）
+        public const int Segment = 22;    // 分段按钮（20→22）
         public const int Action = 30;     // 主按钮（DFM -30 原值）
-        public const int Label = 20;      // 行标题/滑条标签
-        public const int Small = 16;      // 状态栏（DFM -11/-9 档，取大）
+        public const int Label = 22;      // 行标题/滑条标签（20→22）
+        public const int Small = 18;      // 状态栏（16→18）
     }
 
     /// <summary>布局守恒断言。</summary>

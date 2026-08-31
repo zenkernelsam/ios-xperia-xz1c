@@ -63,7 +63,7 @@ internal static class SnapshotProgram
             BackColor = AppTheme.TitleBar,
             TextAlign = ContentAlignment.MiddleCenter,
         };
-        titleMark.SetBounds(16, 6, 40, 44);
+        titleMark.SetBounds(16, 8, 44, 48);
         Label headline = new()
         {
             Text = "无界14X 电池助手",
@@ -71,7 +71,7 @@ internal static class SnapshotProgram
             ForeColor = AppTheme.Text,
             BackColor = AppTheme.TitleBar,
         };
-        headline.SetBounds(64, 2, 500, 28);
+        headline.SetBounds(68, 2, 480, 30);
         Label deviceLine = new()
         {
             Text = "电池健康 · 输入功率 · EC 状态",
@@ -79,29 +79,29 @@ internal static class SnapshotProgram
             ForeColor = AppTheme.SecondaryText,
             BackColor = AppTheme.TitleBar,
         };
-        deviceLine.SetBounds(66, 30, 500, 20);
+        deviceLine.SetBounds(70, 34, 480, 22);
         advanced.Text = "高级设置";
         advanced.Font = new Font("Microsoft YaHei UI", FSub, FontStyle.Bold, GraphicsUnit.Pixel);
         advanced.BackColor = AppTheme.TitleBar;
-        advanced.SetBounds(W - 270, 6, 170, 44);
+        advanced.SetBounds(W - 340, 8, 210, 48);
         Label titleMinimize = new()
         {
             Text = "—",
-            Font = new Font("Segoe UI", 28F, FontStyle.Regular, GraphicsUnit.Pixel),
+            Font = new Font("Segoe UI", 34F, FontStyle.Regular, GraphicsUnit.Pixel),
             ForeColor = AppTheme.SecondaryText,
             BackColor = AppTheme.TitleBar,
             TextAlign = ContentAlignment.MiddleCenter,
         };
-        titleMinimize.SetBounds(W - 200, 0, 96, winform.LayoutGrid.TitleBarHeight);
+        titleMinimize.SetBounds(W - 230, 0, 100, winform.LayoutGrid.TitleBarHeight);
         Label titleClose = new()
         {
             Text = "×",
-            Font = new Font("Segoe UI", 28F, FontStyle.Regular, GraphicsUnit.Pixel),
+            Font = new Font("Segoe UI", 34F, FontStyle.Regular, GraphicsUnit.Pixel),
             ForeColor = AppTheme.SecondaryText,
             BackColor = AppTheme.TitleBar,
             TextAlign = ContentAlignment.MiddleCenter,
         };
-        titleClose.SetBounds(W - 104, 0, 96, winform.LayoutGrid.TitleBarHeight);
+        titleClose.SetBounds(W - 115, 0, 100, winform.LayoutGrid.TitleBarHeight);
         titleBar.Controls.AddRange(new Control[]
         {
             titleMark, headline, deviceLine, advanced, titleMinimize, titleClose,

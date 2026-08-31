@@ -176,43 +176,37 @@ internal sealed partial class Form1 : Form
         titleBar.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         titleBar.MouseDown += BeginWindowDrag;
 
-        // 标题栏子元素统一挂在 titleBar 内部（坐标=相对 titleBar）。
-        // 上一版它们与 titleBar 平级，而 WinForms 的 z-order 是"先 Add 的在上"，
-        // 不透明 titleBar 反而把 headline/最小化/关闭按钮全部盖住（用户实测：
-        // 找不到关闭键）。改为父子关系 + titleBar.SendToBack() 后不再依赖
-        // Add 顺序。
-        // 字号按 DFM TextHeight=30@216DPI 折算：20px 物理@200% → 20/uiScale px 逻辑。
-        int titleFontPx = LayoutGrid.FontPx.Title;   // IDA 实测体系
+        // 标题栏子元素统一挂在 titleBar 内部（v7.3：64px 高 + FontPx.Title 34px）。
         titleBarMark.Font = PixelFont("Segoe UI Symbol", LayoutGrid.FontPx.Title, FontStyle.Bold);
         titleBarMark.ForeColor = AppTheme.OkGreen;
         titleBarMark.BackColor = AppTheme.TitleBar;
         titleBarMark.Text = "⚡";
         titleBarMark.TextAlign = ContentAlignment.MiddleCenter;
-        PlaceIn(titleBar, titleBarMark, 16, 4, 40, 40);
+        PlaceIn(titleBar, titleBarMark, 16, 8, 44, 48);
         titleBarMark.MouseDown += BeginWindowDrag;
 
-        headline.Font = PixelFont("Microsoft YaHei UI", titleFontPx, FontStyle.Bold);
+        headline.Font = PixelFont("Microsoft YaHei UI", LayoutGrid.FontPx.Title, FontStyle.Bold);
         headline.ForeColor = AppTheme.Text;
         headline.BackColor = AppTheme.TitleBar;
         headline.Text = "无界14X 电池助手";
-        PlaceIn(titleBar, headline, 64, 2, 480, 26);
+        PlaceIn(titleBar, headline, 68, 2, 480, 30);
         headline.MouseDown += BeginWindowDrag;
 
         deviceLine.Font = PixelFont("Microsoft YaHei UI", LayoutGrid.FontPx.Sub, FontStyle.Regular);
         deviceLine.ForeColor = AppTheme.SecondaryText;
         deviceLine.BackColor = AppTheme.TitleBar;
         deviceLine.Text = "电池健康 · 输入功率 · EC 状态";
-        PlaceIn(titleBar, deviceLine, 66, 26, 480, 18);
+        PlaceIn(titleBar, deviceLine, 70, 34, 480, 22);
         deviceLine.MouseDown += BeginWindowDrag;
 
-        PlaceIn(titleBar, advancedButton, LayoutGrid.CanvasWidth - 260, 6, 160, 36);
+        PlaceIn(titleBar, advancedButton, LayoutGrid.CanvasWidth - 340, 8, 210, 48);
         advancedButton.BackColor = AppTheme.TitleBar;
-        advancedButton.Font = PixelFont("Microsoft YaHei UI", LayoutGrid.FontPx.Sub, FontStyle.Bold);
+        advancedButton.Font = PixelFont("Microsoft YaHei UI", LayoutGrid.FontPx.Segment, FontStyle.Bold);
         advancedButton.Text = "高级设置";
         advancedButton.Clicked += (_, _) => OpenAdvancedSettings();
 
-        ConfigureTitleBarButton(titleBarMinimize, "—", LayoutGrid.CanvasWidth - 190, false);
-        ConfigureTitleBarButton(titleBarClose, "×", LayoutGrid.CanvasWidth - 100, true);
+        ConfigureTitleBarButton(titleBarMinimize, "—", LayoutGrid.CanvasWidth - 230, false);
+        ConfigureTitleBarButton(titleBarClose, "×", LayoutGrid.CanvasWidth - 115, true);
         titleBarMinimize.Click += (_, _) => HideToTray(showTip: true);
         // Wise's close affordance is a tray minimize for this resident
         // helper; the actual exit remains explicit in the tray menu.
@@ -422,8 +416,8 @@ internal sealed partial class Form1 : Form
     private void ConfigureTitleBarButton(Label button, string text, int x96, bool closeButton)
     {
         button.Text = text;
-        PlaceIn(titleBar, button, x96, 0, 88, LayoutGrid.TitleBarHeight);
-        button.Font = PixelFont("Segoe UI", 26F, FontStyle.Regular);
+        PlaceIn(titleBar, button, x96, 0, 100, LayoutGrid.TitleBarHeight);
+        button.Font = PixelFont("Segoe UI", 34F, FontStyle.Regular);
         button.ForeColor = AppTheme.SecondaryText;
         button.BackColor = AppTheme.TitleBar;
         button.TextAlign = ContentAlignment.MiddleCenter;
