@@ -5,7 +5,7 @@ using Wujie14xBattery;
 
 internal static class SnapshotProgram
 {
-    // 画布与 winform.LayoutGrid 一致（836×1120，96DPI 基准，DFM 坐标直采）。
+    // 画布与 winform.LayoutGrid 一致（836×1240 v7，96DPI 基准）。
     // LayoutGrid 经 <Compile Include> 源码共享（单一定义）。
 
     [STAThread]
@@ -30,6 +30,14 @@ internal static class SnapshotProgram
 
         int W = winform.LayoutGrid.CanvasWidth;
         int H = winform.LayoutGrid.CanvasHeight;
+        // 字号体系别名（LayoutGrid.FontPx 是静态类，用 using 别名替代）
+        int FTitle = winform.LayoutGrid.FontPx.Title;
+        int FSub = winform.LayoutGrid.FontPx.Sub;
+        int FBody = winform.LayoutGrid.FontPx.Body;
+        int FSeg = winform.LayoutGrid.FontPx.Segment;
+        int FAction = winform.LayoutGrid.FontPx.Action;
+        int FLabel = winform.LayoutGrid.FontPx.Label;
+        int FSmall = winform.LayoutGrid.FontPx.Small;
 
         ProgressRing ring = new();
         SlimSlider slider = new();
@@ -45,62 +53,62 @@ internal static class SnapshotProgram
         FoxButton modeGaming = new();
         FoxButton modeTurbo = new();
 
-        // ---- 标题栏 ----
+        // ---- 标题栏（56px）----
         Panel titleBar = new() { BackColor = AppTheme.TitleBar, Width = W, Height = winform.LayoutGrid.TitleBarHeight };
         Label titleMark = new()
         {
             Text = "⚡",
-            Font = new Font("Segoe UI Symbol", 17F, FontStyle.Bold),
+            Font = new Font("Segoe UI Symbol", FTitle, FontStyle.Bold, GraphicsUnit.Pixel),
             ForeColor = AppTheme.OkGreen,
             BackColor = AppTheme.TitleBar,
             TextAlign = ContentAlignment.MiddleCenter,
         };
-        titleMark.SetBounds(16, 4, 40, 40);
+        titleMark.SetBounds(16, 6, 40, 44);
         Label headline = new()
         {
             Text = "无界14X 电池助手",
-            Font = new Font("Microsoft YaHei UI", 20F, FontStyle.Bold, GraphicsUnit.Pixel),
+            Font = new Font("Microsoft YaHei UI", FTitle, FontStyle.Bold, GraphicsUnit.Pixel),
             ForeColor = AppTheme.Text,
             BackColor = AppTheme.TitleBar,
         };
-        headline.SetBounds(64, 2, 480, 26);
+        headline.SetBounds(64, 2, 500, 28);
         Label deviceLine = new()
         {
             Text = "电池健康 · 输入功率 · EC 状态",
-            Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Regular, GraphicsUnit.Pixel),
+            Font = new Font("Microsoft YaHei UI", FSub, FontStyle.Regular, GraphicsUnit.Pixel),
             ForeColor = AppTheme.SecondaryText,
             BackColor = AppTheme.TitleBar,
         };
-        deviceLine.SetBounds(66, 26, 480, 18);
+        deviceLine.SetBounds(66, 30, 500, 20);
         advanced.Text = "高级设置";
-        advanced.Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold, GraphicsUnit.Pixel);
+        advanced.Font = new Font("Microsoft YaHei UI", FSub, FontStyle.Bold, GraphicsUnit.Pixel);
         advanced.BackColor = AppTheme.TitleBar;
-        advanced.SetBounds(W - 260, 6, 160, 36);
+        advanced.SetBounds(W - 270, 6, 170, 44);
         Label titleMinimize = new()
         {
             Text = "—",
-            Font = new Font("Segoe UI", 26F),
+            Font = new Font("Segoe UI", 28F, FontStyle.Regular, GraphicsUnit.Pixel),
             ForeColor = AppTheme.SecondaryText,
             BackColor = AppTheme.TitleBar,
             TextAlign = ContentAlignment.MiddleCenter,
         };
-        titleMinimize.SetBounds(W - 190, 0, 88, winform.LayoutGrid.TitleBarHeight);
+        titleMinimize.SetBounds(W - 200, 0, 96, winform.LayoutGrid.TitleBarHeight);
         Label titleClose = new()
         {
             Text = "×",
-            Font = new Font("Segoe UI", 26F),
+            Font = new Font("Segoe UI", 28F, FontStyle.Regular, GraphicsUnit.Pixel),
             ForeColor = AppTheme.SecondaryText,
             BackColor = AppTheme.TitleBar,
             TextAlign = ContentAlignment.MiddleCenter,
         };
-        titleClose.SetBounds(W - 100, 0, 88, winform.LayoutGrid.TitleBarHeight);
+        titleClose.SetBounds(W - 104, 0, 96, winform.LayoutGrid.TitleBarHeight);
         titleBar.Controls.AddRange(new Control[]
         {
             titleMark, headline, deviceLine, advanced, titleMinimize, titleClose,
         });
 
-        // ---- 内容区（LayoutGrid v5 = DFM 坐标）----
-        ring.SetValues(85, 0.0, 45, false);
+        // ---- 内容区 ----
+        ring.SetValues(82, 36.9, 45, false);
         slider.Minimum = 20;
         slider.Maximum = 100;
         slider.Value = 85;
@@ -108,14 +116,14 @@ internal static class SnapshotProgram
         powerSlider.Maximum = 65;
         powerSlider.Value = 40;
         button.Text = "启用 40W 输入守护";
-        button.Font = new Font("Microsoft YaHei UI", 30F, FontStyle.Bold, GraphicsUnit.Pixel);
+        button.Font = new Font("Microsoft YaHei UI", FAction, FontStyle.Bold, GraphicsUnit.Pixel);
         button.ForeColor = AppTheme.Text;
         button.BackColor = AppTheme.Background;
 
-        usedCard.Font = new Font("Microsoft YaHei UI", 22F, FontStyle.Bold, GraphicsUnit.Pixel);
-        availableCard.Font = new Font("Microsoft YaHei UI", 22F, FontStyle.Bold, GraphicsUnit.Pixel);
-        usedCard.Text = "  电量 85% · 电压 14,707 mV · 温度 35.8°C · 健康度 65%";
-        availableCard.Text = "  充电 0.0 W · 电流 0 mA · 适配器 65W 级 · AC 在线";
+        usedCard.Font = new Font("Microsoft YaHei UI", FBody, FontStyle.Bold, GraphicsUnit.Pixel);
+        availableCard.Font = new Font("Microsoft YaHei UI", FBody, FontStyle.Bold, GraphicsUnit.Pixel);
+        usedCard.Text = "  电量 82% · 电压 13,561 mV · 温度 34.8°C · 健康度 65%";
+        availableCard.Text = "  充电 36.9 W · 电流 2,721 mA · 适配器 65W 级 · AC 在线";
 
         Rectangle R(int x, int y, int w, int h) => new(x, y, w, h);
 
@@ -126,11 +134,11 @@ internal static class SnapshotProgram
         Rectangle subB = R(winform.LayoutGrid.InfoCardX, winform.LayoutGrid.Panel2Top, winform.LayoutGrid.InfoCardWidth, winform.LayoutGrid.PanelHeight);
         availableCard.SetBounds(subB.X, subB.Y, subB.Width, subB.Height);
 
-        ConfigureChoice(strategyStandard, "标准", winform.LayoutGrid.SegmentButtonX(0), winform.LayoutGrid.StrategyRowY, true);
+        ConfigureChoice(strategyStandard, "标准", winform.LayoutGrid.SegmentButtonX(0), winform.LayoutGrid.StrategyRowY, false);
         ConfigureChoice(strategyBalanced, "均衡", winform.LayoutGrid.SegmentButtonX(1), winform.LayoutGrid.StrategyRowY, false);
-        ConfigureChoice(strategyStationary, "保养慢充", winform.LayoutGrid.SegmentButtonX(2), winform.LayoutGrid.StrategyRowY, false);
-        ConfigureChoice(modeOffice, "办公 25W", winform.LayoutGrid.SegmentButtonX(0), winform.LayoutGrid.ModeRowY, false);
-        ConfigureChoice(modeGaming, "游戏 45W", winform.LayoutGrid.SegmentButtonX(1), winform.LayoutGrid.ModeRowY, true);
+        ConfigureChoice(strategyStationary, "保养慢充", winform.LayoutGrid.SegmentButtonX(2), winform.LayoutGrid.StrategyRowY, true);
+        ConfigureChoice(modeOffice, "办公 25W", winform.LayoutGrid.SegmentButtonX(0), winform.LayoutGrid.ModeRowY, true);
+        ConfigureChoice(modeGaming, "游戏 45W", winform.LayoutGrid.SegmentButtonX(1), winform.LayoutGrid.ModeRowY, false);
         ConfigureChoice(modeTurbo, "极速 65W", winform.LayoutGrid.SegmentButtonX(2), winform.LayoutGrid.ModeRowY, false);
 
         Rectangle clB = R(winform.LayoutGrid.LeftSliderX, winform.LayoutGrid.SliderY, winform.LayoutGrid.SliderColumnWidth, winform.LayoutGrid.SliderHeight);
@@ -157,27 +165,35 @@ internal static class SnapshotProgram
             RenderAt(titleChild, titleBar.Left + titleChild.Left, titleBar.Top + titleChild.Top, bitmap);
         }
 
-        // 行标题
+        // 行标题/标签/说明/状态
+        Label optInfo = new()
+        {
+            Text = "  策略与模式修改立即写 EC；保养慢充降低充电支路功率",
+            Font = new Font("Microsoft YaHei UI", FSub, FontStyle.Regular, GraphicsUnit.Pixel),
+            ForeColor = AppTheme.SecondaryText,
+            BackColor = AppTheme.Background,
+        };
+        optInfo.SetBounds(winform.LayoutGrid.PanelLeft, winform.LayoutGrid.OptInfoTop, winform.LayoutGrid.OptInfoWidth, winform.LayoutGrid.OptInfoHeight);
         Label strategyTitle = new()
         {
             Text = "策略",
-            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Pixel),
+            Font = new Font("Microsoft YaHei UI", FLabel, FontStyle.Bold, GraphicsUnit.Pixel),
             ForeColor = AppTheme.Text,
             BackColor = AppTheme.Background,
         };
-        strategyTitle.SetBounds(winform.LayoutGrid.MarginX + 20, winform.LayoutGrid.StrategyRowY + 10, winform.LayoutGrid.SectionTitleWidth, 30);
+        strategyTitle.SetBounds(winform.LayoutGrid.MarginX + 20, winform.LayoutGrid.StrategyRowY + 14, winform.LayoutGrid.SectionTitleWidth, 30);
         Label modeTitle = new()
         {
             Text = "模式",
-            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Pixel),
+            Font = new Font("Microsoft YaHei UI", FLabel, FontStyle.Bold, GraphicsUnit.Pixel),
             ForeColor = AppTheme.Text,
             BackColor = AppTheme.Background,
         };
-        modeTitle.SetBounds(winform.LayoutGrid.MarginX + 20, winform.LayoutGrid.ModeRowY + 10, winform.LayoutGrid.SectionTitleWidth, 30);
+        modeTitle.SetBounds(winform.LayoutGrid.MarginX + 20, winform.LayoutGrid.ModeRowY + 14, winform.LayoutGrid.SectionTitleWidth, 30);
         Label chargeLimitLabel = new()
         {
             Text = "充电上限 85%",
-            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Pixel),
+            Font = new Font("Microsoft YaHei UI", FLabel, FontStyle.Bold, GraphicsUnit.Pixel),
             ForeColor = AppTheme.Text,
             BackColor = AppTheme.Background,
         };
@@ -185,23 +201,15 @@ internal static class SnapshotProgram
         Label powerLimitLabel = new()
         {
             Text = "功率上限 40W",
-            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold, GraphicsUnit.Pixel),
+            Font = new Font("Microsoft YaHei UI", FLabel, FontStyle.Bold, GraphicsUnit.Pixel),
             ForeColor = AppTheme.Text,
             BackColor = AppTheme.Background,
         };
         powerLimitLabel.SetBounds(winform.LayoutGrid.RightSliderX, winform.LayoutGrid.SliderLabelY, winform.LayoutGrid.SliderColumnWidth, winform.LayoutGrid.SliderLabelHeight);
-        Label optInfo = new()
-        {
-            Text = "  策略与模式修改立即写 EC；保养慢充降低充电支路功率",
-            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Regular, GraphicsUnit.Pixel),
-            ForeColor = AppTheme.SecondaryText,
-            BackColor = AppTheme.Background,
-        };
-        optInfo.SetBounds(winform.LayoutGrid.PanelLeft, winform.LayoutGrid.OptInfoTop, winform.LayoutGrid.OptInfoWidth, winform.LayoutGrid.OptInfoHeight);
         Label statusLine = new()
         {
-            Text = "ACPIDriver ✓ | WinRing0 ✓ · I2EC 可信",
-            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Regular, GraphicsUnit.Pixel),
+            Text = "ACPIDriver ✓ | WinRing0 ✓ · I2EC 可信 · GCUService 未检测",
+            Font = new Font("Microsoft YaHei UI", FSmall, FontStyle.Regular, GraphicsUnit.Pixel),
             ForeColor = AppTheme.OkGreen,
             BackColor = AppTheme.TitleBar,
             BorderStyle = BorderStyle.FixedSingle,
@@ -236,7 +244,7 @@ internal static class SnapshotProgram
     {
         button.Text = text;
         button.SetBounds(x, y, winform.LayoutGrid.SegmentButtonWidth, winform.LayoutGrid.SegmentHeight);
-        button.Font = new Font("Microsoft YaHei UI", 17F, FontStyle.Bold, GraphicsUnit.Pixel);
+        button.Font = new Font("Microsoft YaHei UI", winform.LayoutGrid.FontPx.Segment, FontStyle.Bold, GraphicsUnit.Pixel);
         button.Checked = @checked;
     }
 

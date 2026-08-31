@@ -182,8 +182,8 @@ internal sealed partial class Form1 : Form
         // 找不到关闭键）。改为父子关系 + titleBar.SendToBack() 后不再依赖
         // Add 顺序。
         // 字号按 DFM TextHeight=30@216DPI 折算：20px 物理@200% → 20/uiScale px 逻辑。
-        const int titleFontPx = 26;   // DFM 26px@216 ≈ 标题（TextHeight30 的 0.87 倍）
-        titleBarMark.Font = PixelFont("Segoe UI Symbol", 22F, FontStyle.Bold);
+        int titleFontPx = LayoutGrid.FontPx.Title;   // IDA 实测体系
+        titleBarMark.Font = PixelFont("Segoe UI Symbol", LayoutGrid.FontPx.Title, FontStyle.Bold);
         titleBarMark.ForeColor = AppTheme.OkGreen;
         titleBarMark.BackColor = AppTheme.TitleBar;
         titleBarMark.Text = "⚡";
@@ -198,7 +198,7 @@ internal sealed partial class Form1 : Form
         PlaceIn(titleBar, headline, 64, 2, 480, 26);
         headline.MouseDown += BeginWindowDrag;
 
-        deviceLine.Font = PixelFont("Microsoft YaHei UI", 15F, FontStyle.Regular);
+        deviceLine.Font = PixelFont("Microsoft YaHei UI", LayoutGrid.FontPx.Sub, FontStyle.Regular);
         deviceLine.ForeColor = AppTheme.SecondaryText;
         deviceLine.BackColor = AppTheme.TitleBar;
         deviceLine.Text = "电池健康 · 输入功率 · EC 状态";
@@ -207,7 +207,7 @@ internal sealed partial class Form1 : Form
 
         PlaceIn(titleBar, advancedButton, LayoutGrid.CanvasWidth - 260, 6, 160, 36);
         advancedButton.BackColor = AppTheme.TitleBar;
-        advancedButton.Font = PixelFont("Microsoft YaHei UI", 15F, FontStyle.Bold);
+        advancedButton.Font = PixelFont("Microsoft YaHei UI", LayoutGrid.FontPx.Sub, FontStyle.Bold);
         advancedButton.Text = "高级设置";
         advancedButton.Clicked += (_, _) => OpenAdvancedSettings();
 
@@ -241,10 +241,10 @@ internal sealed partial class Form1 : Form
         // ===== v5 DFM 对齐布局（LayoutGrid.cs，坐标源自 Wise TFrmMOMain DFM）=====
         // Wise 设计稿 836×1064@216DPI；环 288×288@34% 窗宽；面板 450×70 左对齐 165；
         // 字号基准 TextHeight=30@216DPI → 逻辑 px = 30 * uiScale（PixelFont 已乘）。
-        const int bodyFontPx = 22;    // DFM 22px@216 → 面板正文
-        const int subFontPx = 16;     // 次级/标签
-        const int segFontPx = 18;     // 分段按钮
-        const int btnFontPx = 30;     // 主按钮 = Wise DFM Font.Height=-30 原值
+        int bodyFontPx = LayoutGrid.FontPx.Body;    // IDA 实测 -25
+        int subFontPx = LayoutGrid.FontPx.Label;    // 行标题/标签
+        int segFontPx = LayoutGrid.FontPx.Segment;  // 分段按钮
+        int btnFontPx = LayoutGrid.FontPx.Action;   // 主按钮 = DFM -30
 
         Place(progressRing, LayoutGrid.RingLeft, LayoutGrid.RingTop, LayoutGrid.RingDiameter, LayoutGrid.RingDiameter);
         progressRing.Anchor = AnchorStyles.Top;
@@ -352,7 +352,7 @@ internal sealed partial class Form1 : Form
 
         // ---- 状态栏（贴底）----
         Place(statusLine, LayoutGrid.StatusX, LayoutGrid.StatusTop, LayoutGrid.StatusWidth, LayoutGrid.StatusHeight);
-        statusLine.Font = PixelFont("Microsoft YaHei UI", subFontPx, FontStyle.Regular);
+        statusLine.Font = PixelFont("Microsoft YaHei UI", LayoutGrid.FontPx.Small, FontStyle.Regular);
         statusLine.ForeColor = AppTheme.SecondaryText;
         statusLine.BackColor = AppTheme.TitleBar;
         statusLine.BorderStyle = BorderStyle.FixedSingle;

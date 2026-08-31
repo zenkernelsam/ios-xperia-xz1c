@@ -42,8 +42,9 @@ internal sealed class AdvancedSettingsForm : Form
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
-        // TfrmSettings 914×1109@216；我们三块功能紧凑化 → 940×760
-        ClientSize = new Size(S(940), S(760));
+        // TfrmSettings 914×1109@216；我们三块功能 → 940×880（底部留 60px 空白，
+        // 末行文字完整可见——用户实测此前 760 底部被裁）。
+        ClientSize = new Size(S(940), S(880));
 
         int x = 36;
         int y = 20;
@@ -84,7 +85,8 @@ internal sealed class AdvancedSettingsForm : Form
 
         Label lowerTitle = MakeLabel("充电下限（FlexiCharge 条件功能）", 24, FontStyle.Bold, AppTheme.Text, x, y, 560, 34);
         y += RowTitleH;
-        lowerInfo = MakeLabel("检测中…", 20, FontStyle.Regular, AppTheme.SecondaryText, x, y, 860, 34);
+        // 末行信息给足高度（两行小注空间），且距窗底 ≥60px 空白
+        lowerInfo = MakeLabel("检测中…", 20, FontStyle.Regular, AppTheme.SecondaryText, x, y, 860, 60);
 
         Controls.AddRange(new Control[]
         {
