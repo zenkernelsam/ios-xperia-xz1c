@@ -2,11 +2,16 @@ using System.Globalization;
 using Wujie14xBattery;
 using winform.Controls;
 
-namespace winform;
-
 /// <summary>
-/// 高级设置对话框：CPU 功耗墙 PL override（实验）、TCC 温度目标、充电下限（FlexiCharge 条件功能）。
-/// 全部为 EC 控制写入，失败信息会原样展示，不做静默忽略。
+/// 高级设置对话框（v2 = Wise TfrmSettings DFM 对齐版）。
+///
+/// DFM 权威数据（parse_settings_dfm.py，文件偏移 0xB08078）：
+///   TfrmSettings 914×1109 @ 216DPI；CheckBox 高 45；Button 225×56；
+///   ComboBox 高 52；TrackBar 449×49；正文字号 = 窗体 TextHeight 30px 级。
+///
+/// 我们收纳三个功能块（PL/TCC/下限），纵向紧凑为 940×700@216 口径；
+/// 字号：标题 30、正文 22、按钮 22、小注 17（DFM px，乘 uiScale）。
+/// 布局仍走行距推导 + S() 缩放，AutoScaleMode.None 禁止框架二次缩放。
 /// </summary>
 internal sealed class AdvancedSettingsForm : Form
 {
@@ -17,6 +22,13 @@ internal sealed class AdvancedSettingsForm : Form
     private readonly Label lowerInfo = new();
     private readonly float uiScale;
 
+    // ---- DFM 尺度行高（乘 uiScale 使用）----
+    private const int RowTitleH = 40;      // 区块标题
+    private const int RowInfoH = 34;       // 信息行
+    private const int RowButtonH = 62;     // DFM 按钮 225×56 → 高 62
+    private const int RowGap = 18;
+    private const int SliderH = 56;        // DFM TrackBar 49 → 56
+
     public AdvancedSettingsForm(EcBackend backend, float uiScale = 1F)
     {
         this.backend = backend;
@@ -24,48 +36,55 @@ internal sealed class AdvancedSettingsForm : Form
         Text = "高级设置";
         BackColor = AppTheme.Background;
         ForeColor = AppTheme.Text;
-        // 与主窗同款布局体系：None + 像素字体 + 手工坐标，禁止框架二次缩放
-        //（此前用默认 Font 缩放模式，200% 屏上标题/标签互相叠印，用户实测截图）。
-        // 所有坐标/字号经 uiScale（主窗传入，保持观感一致）。
         AutoScaleMode = AutoScaleMode.None;
         Font = new Font("Microsoft YaHei UI", 9F);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
-        // 字体整体上调 1.5 档（用户反馈"字体偏小"）：正文 10→12、小注 9→10.5、
-        // 按钮 9.5→11、标题 14→16；对话框同步加高到 420。
-        ClientSize = new Size(S(620), S(420));
+        // TfrmSettings 914×1109@216；我们三块功能紧凑化 → 940×760
+        ClientSize = new Size(S(940), S(760));
 
-        Label title = MakeLabel("高级设置（实验性功能）", 16F, FontStyle.Bold, AppTheme.Text, 24, 14, 340, 30);
-        PillButton closeButton = MakeButton("关闭", 480, 14, 116, 34);
+        int x = 36;
+        int y = 20;
+
+        Label title = MakeLabel("高级设置（实验性功能）", 30, FontStyle.Bold, AppTheme.Text, x, y, 500, 44);
+        PillButton closeButton = MakeButton("关闭", 770, y, 134, 56);
         closeButton.Clicked += (_, _) => Close();
+        y += RowTitleH + RowGap;
 
-        Label plTitle = MakeLabel("CPU 功耗墙 PL override（实验）", 12F, FontStyle.Bold, AppTheme.Text, 24, 62, 440, 26);
-        plInfo = MakeLabel("读取中…", 11F, FontStyle.Regular, AppTheme.SecondaryText, 24, 92, 572, 24);
-        PillButton plApply = MakeButton("应用 30/38/42", 24, 122, 150, 38);
+        Label plTitle = MakeLabel("CPU 功耗墙 PL override（实验）", 24, FontStyle.Bold, AppTheme.Text, x, y, 560, 34);
+        y += RowTitleH;
+        plInfo = MakeLabel("读取中…", 20, FontStyle.Regular, AppTheme.SecondaryText, x, y, 860, 32);
+        y += RowInfoH + 8;
+        PillButton plApply = MakeButton("应用 30/38/42", x, y, 210, RowButtonH);
         plApply.Clicked += async (_, _) => await ApplyPlAsync(30, 38, 42);
-        PillButton plGate = MakeButton("启用门控", 184, 122, 124, 38);
+        PillButton plGate = MakeButton("启用门控", x + 226, y, 180, RowButtonH);
         plGate.Clicked += async (_, _) => await EnablePlGateAsync();
-        PillButton plBios = MakeButton("跟随 BIOS", 318, 122, 124, 38);
+        PillButton plBios = MakeButton("跟随 BIOS", x + 422, y, 180, RowButtonH);
         plBios.Clicked += async (_, _) => await ApplyPlAsync(0, 0, 0);
-        Label plNote = MakeLabel("门控：ApExist + Custom（0x0727.bit6）", 10.5F, FontStyle.Regular, AppTheme.SecondaryText, 452, 122, 148, 40);
+        Label plNote = MakeLabel("门控：ApExist + Custom（0x0727.bit6）", 17, FontStyle.Regular, AppTheme.SecondaryText, x + 618, y, 270, 62);
+        y += RowButtonH + RowGap + 8;
 
-        Label tccTitle = MakeLabel("TCC 温度目标", 12F, FontStyle.Bold, AppTheme.Text, 24, 174, 440, 26);
-        tccSlider.SetBounds(S(24), S(204), S(380), S(42));
+        Label tccTitle = MakeLabel("TCC 温度目标", 24, FontStyle.Bold, AppTheme.Text, x, y, 440, 34);
+        y += RowTitleH;
+        tccSlider.SetBounds(S(x), S(y), S(600), S(SliderH));
         tccSlider.Minimum = 60;
         tccSlider.Maximum = 100;
         tccSlider.Value = 95;
-        tccInfo = MakeLabel("95°C", 11.5F, FontStyle.Bold, AppTheme.Text, 420, 208, 110, 26);
+        tccInfo = MakeLabel("95°C", 22, FontStyle.Bold, AppTheme.Text, x + 620, y + 10, 120, 36);
         tccSlider.ValueChanged += (_, _) => tccInfo.Text = $"{tccSlider.Value}°C";
-        PillButton tccOn = MakeButton("启用", 24, 252, 124, 38);
+        y += SliderH + 10;
+        PillButton tccOn = MakeButton("启用", x, y, 180, RowButtonH);
         tccOn.Clicked += async (_, _) => await ApplyTccAsync(true);
-        PillButton tccOff = MakeButton("关闭", 158, 252, 124, 38);
+        PillButton tccOff = MakeButton("关闭", x + 196, y, 180, RowButtonH);
         tccOff.Clicked += async (_, _) => await ApplyTccAsync(false);
-        Label tccNote = MakeLabel("目标 60-100°C，启用后写入 N|0x80；拦截裸 0x80", 10.5F, FontStyle.Regular, AppTheme.SecondaryText, 292, 252, 308, 40);
+        Label tccNote = MakeLabel("目标 60-100°C，启用后写入 N|0x80；拦截裸 0x80", 17, FontStyle.Regular, AppTheme.SecondaryText, x + 392, y, 470, 62);
+        y += RowButtonH + RowGap + 8;
 
-        Label lowerTitle = MakeLabel("充电下限（FlexiCharge 条件功能）", 12F, FontStyle.Bold, AppTheme.Text, 24, 304, 440, 26);
-        lowerInfo = MakeLabel("检测中…", 11F, FontStyle.Regular, AppTheme.SecondaryText, 24, 334, 572, 30);
+        Label lowerTitle = MakeLabel("充电下限（FlexiCharge 条件功能）", 24, FontStyle.Bold, AppTheme.Text, x, y, 560, 34);
+        y += RowTitleH;
+        lowerInfo = MakeLabel("检测中…", 20, FontStyle.Regular, AppTheme.SecondaryText, x, y, 860, 34);
 
         Controls.AddRange(new Control[]
         {
@@ -104,13 +123,13 @@ internal sealed class AdvancedSettingsForm : Form
     /// <summary>96DPI 基准 → 实际像素（与主窗 uiScale 一致）。</summary>
     private int S(float value) => (int)Math.Round(value * uiScale);
 
-    private Label MakeLabel(string text, float size, FontStyle style, Color color, int x, int y, int w, int h)
+    private Label MakeLabel(string text, int sizePx, FontStyle style, Color color, int x, int y, int w, int h)
     {
         Label label = new()
         {
             Text = text,
-            // 像素字号：GraphicsUnit.Pixel + uiScale，不随系统 DPI/字体二次放大。
-            Font = new Font("Microsoft YaHei UI", size * uiScale, style, GraphicsUnit.Pixel),
+            // DFM 像素字号：GraphicsUnit.Pixel + uiScale（同主窗 PixelFont 口径）。
+            Font = new Font("Microsoft YaHei UI", sizePx * uiScale, style, GraphicsUnit.Pixel),
             ForeColor = color,
             BackColor = Color.Transparent,
         };
@@ -123,7 +142,7 @@ internal sealed class AdvancedSettingsForm : Form
         PillButton button = new()
         {
             Text = text,
-            Font = new Font("Microsoft YaHei UI", 11F * uiScale, FontStyle.Bold, GraphicsUnit.Pixel),
+            Font = new Font("Microsoft YaHei UI", 22F * uiScale, FontStyle.Bold, GraphicsUnit.Pixel),
         };
         button.SetBounds(S(x), S(y), S(w), S(h));
         return button;

@@ -128,12 +128,13 @@ internal sealed partial class Form1 : Form
         // 缩放一次，代码内所有坐标/尺寸再乘同一个 uiScale，两者严格一致。
         AutoScaleMode = AutoScaleMode.None;
         // ===== v5：Wise DFM 实测对齐（parse_dfm.py / extract_layout.py）=====
-        // Wise 的 DFM 设计稿：836×1064 @ PixelsPerInch=216（150% 屏上设计）。
-        // 控件几何（DFM 坐标）：环 288×288 @ (246,169) 占窗宽 34%；
-        //  BtnOpt 369×88 @ (165,797)；WisePanel 450×70 @ x=165。
+        // Wise 的 DFM 设计稿：主窗 836×1064 @ PixelsPerInch=216（150% 屏上设计）。
         // 换算公式：物理像素 = DFM 坐标 × (DeviceDpi / 216)。
-        // 我们画布直接采用 DFM 原坐标（700→836, 966→1064），uiScale=DeviceDpi/216：
-        //   200% 屏 → 窗口 743×945 物理、环 256px —— 与 Wise 实机运行观感一致。
+        // 我们画布直接采用 DFM 原坐标（836×1120，含我们的控制区 56px），
+        // uiScale=DeviceDpi/216：200% 屏 → 窗口 743×995 物理、环 256px —— 与
+        // Wise 实机运行观感一致。
+        // （BUG 修复记录：此前 ConfigureWindow 高度硬编码 1064 未随 LayoutGrid
+        //  画布 1120 更新，窗口矮 56 逻辑像素 → 主按钮底部被裁掉，用户实测。）
         AutoScaleMode = AutoScaleMode.None;
         Font = new Font("Microsoft YaHei UI", 9F);
         startupSettings = LoadSettings();
@@ -143,13 +144,14 @@ internal sealed partial class Form1 : Form
         uiScale = startupSettings.UiScale.HasValue
             ? Math.Clamp(startupSettings.UiScale.Value, 0.5F, 3F)
             : wiseScale;
-        // 兜底：窗口必须完整放进工作区。
+        // 兜底：窗口必须完整放进工作区（下限放宽到 0.5，小屏可缩）。
         Rectangle workArea = Screen.PrimaryScreen!.WorkingArea;
-        float fitScale = Math.Min((workArea.Width - 40F) / 836F, (workArea.Height - 24F) / 1064F);
+        float fitScale = Math.Min((workArea.Width - 40F) / 836F, (workArea.Height - 24F) / 1120F);
         uiScale = Math.Min(uiScale, Math.Max(0.5F, fitScale));
-        DebugLog.Info($"DPI={DeviceDpi} dpiScale={dpiScale:F2} uiScale={uiScale:F2} (Wise 216DPI 基准, DFM 836x1064)");
-        int width = (int)Math.Round(836F * uiScale);
-        int height = (int)Math.Round(1064F * uiScale);
+        DebugLog.Info($"DPI={DeviceDpi} dpiScale={dpiScale:F2} uiScale={uiScale:F2} (Wise 216DPI 基准, DFM 836x1120)");
+        // 画布尺寸必须从 LayoutGrid 单一来源读取（防止再次与网格定义漂移）。
+        int width = (int)Math.Round(LayoutGrid.CanvasWidth * uiScale);
+        int height = (int)Math.Round(LayoutGrid.CanvasHeight * uiScale);
         MinimumSize = new Size(width, height);
         MaximumSize = new Size(width, height);
         ClientSize = new Size(width, height);
@@ -180,8 +182,8 @@ internal sealed partial class Form1 : Form
         // 找不到关闭键）。改为父子关系 + titleBar.SendToBack() 后不再依赖
         // Add 顺序。
         // 字号按 DFM TextHeight=30@216DPI 折算：20px 物理@200% → 20/uiScale px 逻辑。
-        int titleFontPx = (int)Math.Round(20F / uiScale);
-        titleBarMark.Font = PixelFont("Segoe UI Symbol", titleFontPx * 0.9F, FontStyle.Bold);
+        const int titleFontPx = 26;   // DFM 26px@216 ≈ 标题（TextHeight30 的 0.87 倍）
+        titleBarMark.Font = PixelFont("Segoe UI Symbol", 22F, FontStyle.Bold);
         titleBarMark.ForeColor = AppTheme.OkGreen;
         titleBarMark.BackColor = AppTheme.TitleBar;
         titleBarMark.Text = "⚡";
@@ -196,7 +198,7 @@ internal sealed partial class Form1 : Form
         PlaceIn(titleBar, headline, 64, 2, 480, 26);
         headline.MouseDown += BeginWindowDrag;
 
-        deviceLine.Font = PixelFont("Microsoft YaHei UI", titleFontPx * 0.65F, FontStyle.Regular);
+        deviceLine.Font = PixelFont("Microsoft YaHei UI", 15F, FontStyle.Regular);
         deviceLine.ForeColor = AppTheme.SecondaryText;
         deviceLine.BackColor = AppTheme.TitleBar;
         deviceLine.Text = "电池健康 · 输入功率 · EC 状态";
@@ -205,7 +207,7 @@ internal sealed partial class Form1 : Form
 
         PlaceIn(titleBar, advancedButton, LayoutGrid.CanvasWidth - 260, 6, 160, 36);
         advancedButton.BackColor = AppTheme.TitleBar;
-        advancedButton.Font = PixelFont("Microsoft YaHei UI", titleFontPx * 0.7F, FontStyle.Bold);
+        advancedButton.Font = PixelFont("Microsoft YaHei UI", 15F, FontStyle.Bold);
         advancedButton.Text = "高级设置";
         advancedButton.Clicked += (_, _) => OpenAdvancedSettings();
 
@@ -239,10 +241,10 @@ internal sealed partial class Form1 : Form
         // ===== v5 DFM 对齐布局（LayoutGrid.cs，坐标源自 Wise TFrmMOMain DFM）=====
         // Wise 设计稿 836×1064@216DPI；环 288×288@34% 窗宽；面板 450×70 左对齐 165；
         // 字号基准 TextHeight=30@216DPI → 逻辑 px = 30 * uiScale（PixelFont 已乘）。
-        int bodyFontPx = (int)Math.Round(20F / uiScale);   // 面板正文 20 物理px
-        int subFontPx = (int)Math.Round(15F / uiScale);    // 次级文字 15 物理px
-        int segFontPx = (int)Math.Round(17F / uiScale);    // 分段按钮 17 物理px
-        int btnFontPx = (int)Math.Round(22F / uiScale);    // 主按钮 22 物理px（Wise -30）
+        const int bodyFontPx = 22;    // DFM 22px@216 → 面板正文
+        const int subFontPx = 16;     // 次级/标签
+        const int segFontPx = 18;     // 分段按钮
+        const int btnFontPx = 30;     // 主按钮 = Wise DFM Font.Height=-30 原值
 
         Place(progressRing, LayoutGrid.RingLeft, LayoutGrid.RingTop, LayoutGrid.RingDiameter, LayoutGrid.RingDiameter);
         progressRing.Anchor = AnchorStyles.Top;
@@ -414,7 +416,7 @@ internal sealed partial class Form1 : Form
     {
         button.Text = text;
         Place(button, x96, y96, LayoutGrid.SegmentButtonWidth, LayoutGrid.SegmentHeight);
-        button.Font = PixelFont("Microsoft YaHei UI", 14F, FontStyle.Bold);
+        button.Font = PixelFont("Microsoft YaHei UI", 18F, FontStyle.Bold);
     }
 
     private void ConfigureTitleBarButton(Label button, string text, int x96, bool closeButton)

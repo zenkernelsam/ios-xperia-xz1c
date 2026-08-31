@@ -108,12 +108,12 @@ internal static class SnapshotProgram
         powerSlider.Maximum = 65;
         powerSlider.Value = 40;
         button.Text = "启用 40W 输入守护";
-        button.Font = new Font("Microsoft YaHei UI", 22F, FontStyle.Bold, GraphicsUnit.Pixel);
+        button.Font = new Font("Microsoft YaHei UI", 30F, FontStyle.Bold, GraphicsUnit.Pixel);
         button.ForeColor = AppTheme.Text;
         button.BackColor = AppTheme.Background;
 
-        usedCard.Font = new Font("Microsoft YaHei UI", 20F, FontStyle.Bold, GraphicsUnit.Pixel);
-        availableCard.Font = new Font("Microsoft YaHei UI", 20F, FontStyle.Bold, GraphicsUnit.Pixel);
+        usedCard.Font = new Font("Microsoft YaHei UI", 22F, FontStyle.Bold, GraphicsUnit.Pixel);
+        availableCard.Font = new Font("Microsoft YaHei UI", 22F, FontStyle.Bold, GraphicsUnit.Pixel);
         usedCard.Text = "  电量 85% · 电压 14,707 mV · 温度 35.8°C · 健康度 65%";
         availableCard.Text = "  充电 0.0 W · 电流 0 mA · 适配器 65W 级 · AC 在线";
 

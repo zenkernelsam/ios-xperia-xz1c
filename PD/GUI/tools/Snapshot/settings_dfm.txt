@@ -1,0 +1,26 @@
+root: TfrmSettings  ClientWidth=914 ClientHeight=1109 PixelsPerInch=216
+
+class                  name                         L     T     W     H  FontH
+TFoxButton             btnOk                      570  1013   225    56       
+TFoxCheckBox           chkauto                     72   169   715    45       
+TFoxCheckBox           chkautoopt                  72   595   715    45       
+TFoxCheckBox           chkidle                    171   763   561    45       
+TFoxCheckBox           chkmin                      72   113   715    45       
+TFoxCheckBox           chkupdate                   72   288   715    45       
+TFoxCheckBox           ckchkclearborad             72   228   715    45       
+TFoxLabel              lbllang                     72   920   325    45       
+TFoxLabel              lblmem                     621   707   166    45       
+TFoxCheckBox           cknotice                    72   351   715    45       
+TFoxCheckBox           ckMode                      72   410   715    45       
+TFoxCheckBox           ckperiod                   117   821   400    45       
+TFoxCheckBox           lblaopt                    117   652   670    45       
+TFoxCheckBox           ckShutkey                   72   531   271    45       
+TFoxLabel              fxlbl1                     583   531    24    45       
+TFoxButton             btn2                       713   536    36    36       
+TFoxCheckBox           ckIcon                      72   469   715    45       
+TFoxComboBox           cbblang                    428   920   304    52       
+TFoxTrackBar           tbmem                      158   707   449    49       
+TFoxComboBox           FoxComboBox1               524   815   263    52       
+TFoxComboBox           cbShutkey                  344   531   234    45       
+TFoxComboBox           cbKey                      614   531    99    45       
+TFoxDDForm             FoxDDForm1                 753    19     -     -       
