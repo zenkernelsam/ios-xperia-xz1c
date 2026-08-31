@@ -7,8 +7,10 @@
     <UseWindowsForms>true</UseWindowsForms>
   </PropertyGroup>
   <ItemGroup>
+    <!-- 控件类型在 winform.dll；LayoutGrid 以源码引用保证单一定义。 -->
     <Reference Include="winform">
       <HintPath>..\..\winform\bin\Release\net10.0-windows\winform.dll</HintPath>
     </Reference>
+    <Compile Include="..\..\winform\LayoutGrid.cs" Link="LayoutGrid.cs" />
   </ItemGroup>
 </Project>

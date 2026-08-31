@@ -1,16 +1,31 @@
 # -*- coding: utf-8 -*-
-"""Form1.ConfigureControls 手工布局段 → LayoutGrid 行网格重构（一次性补丁）。"""
+"""Form1.ConfigureControls 手工布局段 → LayoutGrid 行网格重构（安全版补丁）。
+
+安全措施：
+  1. 先读全文、定位标记，任何定位失败立即退出且不写文件；
+  2. 先写到临时文件再 os.replace（原子替换，不会出现半截/空文件）；
+  3. 补丁后立即验证新内容包含关键 token。
+"""
 import io
+import os
 
 path = r"D:\Desktop\Patch\PD\GUI\winform\Form1.cs"
 with io.open(path, "r", encoding="utf-8") as f:
     src = f.read()
 
-START = "        // ===== Wise 对齐布局（measure_wise7.py 实测 Menu.PNG 主窗 660x914）====="
+if len(src) < 50000:
+    raise SystemExit(f"Form1.cs 太小({len(src)}B)，疑似损坏，拒绝打补丁")
+
+START = "        // ===== Wise 对齐布局"
 END = "        Controls.AddRange(new Control[]"
 
+if START not in src:
+    raise SystemExit("找不到起始标记（可能已打过补丁）")
+if END not in src:
+    raise SystemExit("找不到结束标记")
+
 i0 = src.index(START)
-i1 = src.index(END)
+i1 = src.index(END, i0)  # 从 i0 之后找，避免匹配文件前部
 
 new_block = '''        // ===== v3.2 行网格重构（LayoutGrid.cs = 唯一布局真值表）=====
         // 历史教训：手工散点坐标三轮翻车（撑爆全屏/标题栏被盖/滑条越界出屏）。
@@ -128,7 +143,17 @@ new_block = '''        // ===== v3.2 行网格重构（LayoutGrid.cs = 唯一布
 
 '''
 
-src = src[:i0] + new_block + src[i1:]
-with io.open(path, "w", encoding="utf-8", newline="\n") as f:
-    f.write(src)
-print("patched OK")
+src_new = src[:i0] + new_block + src[i1:]
+
+# 验证补丁结果
+for token in ("LayoutGrid.Validate()", "LayoutGrid.SegmentButtonX(0)", "LayoutGrid.ActionY"):
+    assert token in src_new, f"补丁后缺少 token: {token}"
+
+tmp = path + ".tmp"
+with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
+    f.write(src_new)
+os.replace(tmp, path)
+
+size = os.path.getsize(path)
+print(f"patched OK, new size = {size} bytes")
+assert size > 50000

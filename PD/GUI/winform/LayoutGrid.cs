@@ -67,10 +67,10 @@ public static class LayoutGrid
     }
 
     // ---- 滑条组 ----
-    // 两列：左列 x=48 宽 288，右列 x=364 宽 288；标签在上，滑条在下。
+    // 两列各 288px：左列贴左边距，右列贴右边距（对称，中缝自然形成）。
     public const int SliderColumnWidth = 288;
-    public const int LeftSliderX = MarginX;                 // 48
-    public const int RightSliderX = CanvasWidth / 2 + 16;   // 366
+    public const int LeftSliderX = MarginX;                                  // 48
+    public const int RightSliderX = CanvasWidth - MarginX - SliderColumnWidth; // 364
 
     // ---- 主按钮（61% 窗宽居中，Wise 同款）----
     public const int ActionButtonWidth = 424;

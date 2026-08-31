@@ -33,37 +33,39 @@ internal sealed class AdvancedSettingsForm : Form
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(S(620), S(360));
+        // 字体整体上调 1.5 档（用户反馈"字体偏小"）：正文 10→12、小注 9→10.5、
+        // 按钮 9.5→11、标题 14→16；对话框同步加高到 420。
+        ClientSize = new Size(S(620), S(420));
 
-        Label title = MakeLabel("高级设置（实验性功能）", 14F, FontStyle.Bold, AppTheme.Text, 24, 14, 320, 28);
-        PillButton closeButton = MakeButton("关闭", 480, 14, 116, 30);
+        Label title = MakeLabel("高级设置（实验性功能）", 16F, FontStyle.Bold, AppTheme.Text, 24, 14, 340, 30);
+        PillButton closeButton = MakeButton("关闭", 480, 14, 116, 34);
         closeButton.Clicked += (_, _) => Close();
 
-        Label plTitle = MakeLabel("CPU 功耗墙 PL override（实验）", 10.5F, FontStyle.Bold, AppTheme.Text, 24, 56, 440, 24);
-        plInfo = MakeLabel("读取中…", 10F, FontStyle.Regular, AppTheme.SecondaryText, 24, 82, 572, 22);
-        PillButton plApply = MakeButton("应用 30/38/42", 24, 108, 140, 34);
+        Label plTitle = MakeLabel("CPU 功耗墙 PL override（实验）", 12F, FontStyle.Bold, AppTheme.Text, 24, 62, 440, 26);
+        plInfo = MakeLabel("读取中…", 11F, FontStyle.Regular, AppTheme.SecondaryText, 24, 92, 572, 24);
+        PillButton plApply = MakeButton("应用 30/38/42", 24, 122, 150, 38);
         plApply.Clicked += async (_, _) => await ApplyPlAsync(30, 38, 42);
-        PillButton plGate = MakeButton("启用门控", 172, 108, 120, 34);
+        PillButton plGate = MakeButton("启用门控", 184, 122, 124, 38);
         plGate.Clicked += async (_, _) => await EnablePlGateAsync();
-        PillButton plBios = MakeButton("跟随 BIOS", 300, 108, 120, 34);
+        PillButton plBios = MakeButton("跟随 BIOS", 318, 122, 124, 38);
         plBios.Clicked += async (_, _) => await ApplyPlAsync(0, 0, 0);
-        Label plNote = MakeLabel("门控：ApExist + Custom（0x0727.bit6）", 9F, FontStyle.Regular, AppTheme.SecondaryText, 428, 108, 168, 34);
+        Label plNote = MakeLabel("门控：ApExist + Custom（0x0727.bit6）", 10.5F, FontStyle.Regular, AppTheme.SecondaryText, 452, 122, 148, 40);
 
-        Label tccTitle = MakeLabel("TCC 温度目标", 10.5F, FontStyle.Bold, AppTheme.Text, 24, 156, 440, 24);
-        tccSlider.SetBounds(S(24), S(184), S(380), S(40));
+        Label tccTitle = MakeLabel("TCC 温度目标", 12F, FontStyle.Bold, AppTheme.Text, 24, 174, 440, 26);
+        tccSlider.SetBounds(S(24), S(204), S(380), S(42));
         tccSlider.Minimum = 60;
         tccSlider.Maximum = 100;
         tccSlider.Value = 95;
-        tccInfo = MakeLabel("95°C", 10.5F, FontStyle.Bold, AppTheme.Text, 420, 188, 100, 24);
+        tccInfo = MakeLabel("95°C", 11.5F, FontStyle.Bold, AppTheme.Text, 420, 208, 110, 26);
         tccSlider.ValueChanged += (_, _) => tccInfo.Text = $"{tccSlider.Value}°C";
-        PillButton tccOn = MakeButton("启用", 24, 228, 120, 34);
+        PillButton tccOn = MakeButton("启用", 24, 252, 124, 38);
         tccOn.Clicked += async (_, _) => await ApplyTccAsync(true);
-        PillButton tccOff = MakeButton("关闭", 156, 228, 120, 34);
+        PillButton tccOff = MakeButton("关闭", 158, 252, 124, 38);
         tccOff.Clicked += async (_, _) => await ApplyTccAsync(false);
-        Label tccNote = MakeLabel("目标 60-100°C，启用后写入 N|0x80；拦截裸 0x80", 9F, FontStyle.Regular, AppTheme.SecondaryText, 288, 228, 308, 34);
+        Label tccNote = MakeLabel("目标 60-100°C，启用后写入 N|0x80；拦截裸 0x80", 10.5F, FontStyle.Regular, AppTheme.SecondaryText, 292, 252, 308, 40);
 
-        Label lowerTitle = MakeLabel("充电下限（FlexiCharge 条件功能）", 10.5F, FontStyle.Bold, AppTheme.Text, 24, 276, 440, 24);
-        lowerInfo = MakeLabel("检测中…", 10F, FontStyle.Regular, AppTheme.SecondaryText, 24, 302, 572, 26);
+        Label lowerTitle = MakeLabel("充电下限（FlexiCharge 条件功能）", 12F, FontStyle.Bold, AppTheme.Text, 24, 304, 440, 26);
+        lowerInfo = MakeLabel("检测中…", 11F, FontStyle.Regular, AppTheme.SecondaryText, 24, 334, 572, 30);
 
         Controls.AddRange(new Control[]
         {
@@ -121,7 +123,7 @@ internal sealed class AdvancedSettingsForm : Form
         PillButton button = new()
         {
             Text = text,
-            Font = new Font("Microsoft YaHei UI", 9.5F * uiScale, FontStyle.Bold, GraphicsUnit.Pixel),
+            Font = new Font("Microsoft YaHei UI", 11F * uiScale, FontStyle.Bold, GraphicsUnit.Pixel),
         };
         button.SetBounds(S(x), S(y), S(w), S(h));
         return button;

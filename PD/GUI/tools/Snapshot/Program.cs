@@ -5,9 +5,11 @@ using Wujie14xBattery;
 
 internal static class SnapshotProgram
 {
-    // 画布与 Form1 的 LayoutGrid.CanvasSize 一致（96DPI 基准）。
-    private const int CanvasWidth = 700;
-    private const int CanvasHeight = 916;
+    // 画布与 winform.LayoutGrid.CanvasSize 一致（700×966，96DPI 基准）。
+    // LayoutGrid 通过 <Compile Include> 源码级共享（单一定义）；
+    // 控件类型（ProgressRing 等）来自 winform.dll 引用。
+    private static int CanvasWidth => winform.LayoutGrid.CanvasWidth;
+    private static int CanvasHeight => winform.LayoutGrid.CanvasHeight;
 
     [STAThread]
     private static int Main(string[] args)
@@ -17,6 +19,15 @@ internal static class SnapshotProgram
             Console.Error.WriteLine("Usage: Snapshot <output-png>");
             return 1;
         }
+
+        // 布局网格守恒断言（重叠/越界立即退出）。
+        string issues = winform.LayoutGrid.Validate();
+        if (issues.Length > 0)
+        {
+            Console.Error.WriteLine($"LAYOUT GRID INVALID: {issues}");
+            return 2;
+        }
+        Console.WriteLine("LAYOUT GRID OK");
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -35,7 +46,7 @@ internal static class SnapshotProgram
         FoxButton modeGaming = new();
         FoxButton modeTurbo = new();
 
-        // ---- 标题栏（子控件挂 titleBar 内部，坐标相对）----
+        // ---- 标题栏 ----
         Panel titleBar = new() { BackColor = AppTheme.TitleBar, Width = CanvasWidth, Height = 64 };
         Label titleMark = new()
         {
@@ -89,7 +100,7 @@ internal static class SnapshotProgram
             titleMark, headline, deviceLine, advanced, titleMinimize, titleClose,
         });
 
-        // ---- 内容区：与 Form1.LayoutGrid 同一网格 ----
+        // ---- 内容区：LayoutGrid ----
         ring.SetValues(85, 0.0, 45, false);
         slider.Minimum = 20;
         slider.Maximum = 100;
@@ -98,33 +109,63 @@ internal static class SnapshotProgram
         powerSlider.Maximum = 65;
         powerSlider.Value = 40;
         button.Text = "启用 40W 输入守护";
-        button.Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold);
+        button.Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold);
         button.ForeColor = AppTheme.Text;
         button.BackColor = AppTheme.Background;
 
-        usedCard.Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold);
-        availableCard.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
+        usedCard.Font = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold);
+        availableCard.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold);
         usedCard.Text = "  电量 85% · 电压 14,707 mV · 温度 35.8°C · 健康度 65%";
-        availableCard.Text = "  充电 0.0 W · 电流 0 mA · 适配器 65W 级 · AC 在线 · 循环 100 次";
+        availableCard.Text = "  充电 0.0 W · 电流 0 mA · 适配器 65W 级 · AC 在线";
 
-        ConfigureChoice(strategyStandard, "标准", LayoutGrid.StrategyButtonX(0), LayoutGrid.RowY(LayoutGrid.Row.Strategy), true);
-        ConfigureChoice(strategyBalanced, "均衡", LayoutGrid.StrategyButtonX(1), LayoutGrid.RowY(LayoutGrid.Row.Strategy), false);
-        ConfigureChoice(strategyStationary, "保养慢充", LayoutGrid.StrategyButtonX(2), LayoutGrid.RowY(LayoutGrid.Row.Strategy), false);
-        ConfigureChoice(modeOffice, "办公 25W", LayoutGrid.StrategyButtonX(0), LayoutGrid.RowY(LayoutGrid.Row.Mode), false);
-        ConfigureChoice(modeGaming, "游戏 45W", LayoutGrid.StrategyButtonX(1), LayoutGrid.RowY(LayoutGrid.Row.Mode), true);
-        ConfigureChoice(modeTurbo, "极速 65W", LayoutGrid.StrategyButtonX(2), LayoutGrid.RowY(LayoutGrid.Row.Mode), false);
+        ConfigureChoice(strategyStandard, "标准", winform.LayoutGrid.SegmentButtonX(0), winform.LayoutGrid.StrategyRowY, true);
+        ConfigureChoice(strategyBalanced, "均衡", winform.LayoutGrid.SegmentButtonX(1), winform.LayoutGrid.StrategyRowY, false);
+        ConfigureChoice(strategyStationary, "保养慢充", winform.LayoutGrid.SegmentButtonX(2), winform.LayoutGrid.StrategyRowY, false);
+        ConfigureChoice(modeOffice, "办公 25W", winform.LayoutGrid.SegmentButtonX(0), winform.LayoutGrid.ModeRowY, false);
+        ConfigureChoice(modeGaming, "游戏 45W", winform.LayoutGrid.SegmentButtonX(1), winform.LayoutGrid.ModeRowY, true);
+        ConfigureChoice(modeTurbo, "极速 65W", winform.LayoutGrid.SegmentButtonX(2), winform.LayoutGrid.ModeRowY, false);
 
-        ring.SetBounds(LayoutGrid.RingBounds().X, LayoutGrid.RingBounds().Y, LayoutGrid.RingBounds().Width, LayoutGrid.RingBounds().Height);
-        Rectangle infoBounds = LayoutGrid.InfoCardBounds();
+        Rectangle ringBounds = new(
+            (CanvasWidth - winform.LayoutGrid.RingDiameter) / 2,
+            winform.LayoutGrid.RingY,
+            winform.LayoutGrid.RingDiameter,
+            winform.LayoutGrid.RingDiameter);
+        ring.SetBounds(ringBounds.X, ringBounds.Y, ringBounds.Width, ringBounds.Height);
+
+        Rectangle infoBounds = new(
+            winform.LayoutGrid.InfoCardX,
+            winform.LayoutGrid.InfoCardY,
+            winform.LayoutGrid.InfoCardWidth,
+            winform.LayoutGrid.CardHeight);
         usedCard.SetBounds(infoBounds.X, infoBounds.Y, infoBounds.Width, infoBounds.Height);
-        Rectangle subBounds = LayoutGrid.SubCardBounds();
+
+        Rectangle subBounds = new(
+            winform.LayoutGrid.InfoCardX,
+            winform.LayoutGrid.SubCardY,
+            winform.LayoutGrid.InfoCardWidth,
+            winform.LayoutGrid.SubCardHeight);
         availableCard.SetBounds(subBounds.X, subBounds.Y, subBounds.Width, subBounds.Height);
-        Rectangle chargeBounds = LayoutGrid.ChargeSliderBounds();
+
+        Rectangle chargeBounds = new(
+            winform.LayoutGrid.LeftSliderX,
+            winform.LayoutGrid.SliderY,
+            winform.LayoutGrid.SliderColumnWidth,
+            winform.LayoutGrid.SliderHeight);
         slider.SetBounds(chargeBounds.X, chargeBounds.Y, chargeBounds.Width, chargeBounds.Height);
-        Rectangle powerBounds = LayoutGrid.PowerSliderBounds();
+
+        Rectangle powerBounds = new(
+            winform.LayoutGrid.RightSliderX,
+            winform.LayoutGrid.SliderY,
+            winform.LayoutGrid.SliderColumnWidth,
+            winform.LayoutGrid.SliderHeight);
         powerSlider.SetBounds(powerBounds.X, powerBounds.Y, powerBounds.Width, powerBounds.Height);
+
         button.Checked = true;
-        Rectangle actionBounds = LayoutGrid.ActionButtonBounds();
+        Rectangle actionBounds = new(
+            winform.LayoutGrid.ActionButtonX,
+            winform.LayoutGrid.ActionY,
+            winform.LayoutGrid.ActionButtonWidth,
+            winform.LayoutGrid.ActionHeight);
         button.SetBounds(actionBounds.X, actionBounds.Y, actionBounds.Width, actionBounds.Height);
 
         using Bitmap bitmap = new(CanvasWidth, CanvasHeight);
@@ -145,7 +186,70 @@ internal static class SnapshotProgram
         Render(ring, bitmap);
         Render(usedCard, bitmap);
         Render(availableCard, bitmap);
+        // 策略/模式行（左标题 + 三按钮）
+        Label strategyTitle = new()
+        {
+            Text = "策略",
+            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        strategyTitle.SetBounds(winform.LayoutGrid.MarginX, winform.LayoutGrid.StrategyRowY + (winform.LayoutGrid.SegmentHeight - 20) / 2, winform.LayoutGrid.SectionTitleWidth, 20);
+        Label modeTitle = new()
+        {
+            Text = "模式",
+            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        modeTitle.SetBounds(winform.LayoutGrid.MarginX, winform.LayoutGrid.ModeRowY + (winform.LayoutGrid.SegmentHeight - 20) / 2, winform.LayoutGrid.SectionTitleWidth, 20);
+        Render(strategyTitle, bitmap);
+        Render(strategyStandard, bitmap);
+        Render(strategyBalanced, bitmap);
+        Render(strategyStationary, bitmap);
+        Render(modeTitle, bitmap);
+        Render(modeOffice, bitmap);
+        Render(modeGaming, bitmap);
+        Render(modeTurbo, bitmap);
+
+        // 滑条组（标签 + 轨道）
+        Label chargeLimitLabel = new()
+        {
+            Text = "充电上限 85%",
+            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        chargeLimitLabel.SetBounds(winform.LayoutGrid.LeftSliderX, winform.LayoutGrid.SliderLabelY, winform.LayoutGrid.SliderColumnWidth, winform.LayoutGrid.SliderLabelHeight);
+        Label powerLimitLabel = new()
+        {
+            Text = "功率上限 40W",
+            Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+            ForeColor = AppTheme.Text,
+            BackColor = AppTheme.Background,
+        };
+        powerLimitLabel.SetBounds(winform.LayoutGrid.RightSliderX, winform.LayoutGrid.SliderLabelY, winform.LayoutGrid.SliderColumnWidth, winform.LayoutGrid.SliderLabelHeight);
+        Render(chargeLimitLabel, bitmap);
+        Render(powerLimitLabel, bitmap);
+        Render(slider, bitmap);
+        Render(powerSlider, bitmap);
+
         Render(button, bitmap);
+
+        // 状态栏（贴底）
+        Label statusLine = new()
+        {
+            Text = "ACPIDriver ✓ | WinRing0 ✓ · I2EC 可信",
+            Font = new Font("Microsoft YaHei UI", 9F),
+            ForeColor = AppTheme.OkGreen,
+            BackColor = AppTheme.TitleBar,
+            BorderStyle = BorderStyle.FixedSingle,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(8, 0, 8, 0),
+        };
+        statusLine.SetBounds(winform.LayoutGrid.StatusX, winform.LayoutGrid.StatusY, winform.LayoutGrid.StatusWidth, winform.LayoutGrid.StatusHeight);
+        Render(statusLine, bitmap);
+
         bitmap.Save(args[0], ImageFormat.Png);
         return 0;
     }
@@ -170,70 +274,4 @@ internal static class SnapshotProgram
         graphics.FillRectangle(backgroundBrush, left, top, control.Width, control.Height);
         graphics.DrawImage(controlBitmap, new Point(left, top));
     }
-}
-
-/// <summary>
-/// 主窗唯一布局真值表（Form1 与 Snapshot 共用，同文件两份拷贝须同步）。
-/// 行网格：内容区按固定行序排布，每行一个语义（环/卡1/卡2/策略/模式/滑条/按钮）。
-/// </summary>
-internal static class LayoutGrid
-{
-    public const int CanvasWidth = 700;
-    public const int CanvasHeight = 916;
-
-    public const int MarginX = 48;      // 左右边距
-    public const int ContentWidth = CanvasWidth - MarginX * 2;   // 604
-
-    // 环：窗宽 79% 居中（Wise 实测占比）
-    public const int RingDiameter = 554;
-    public const int RingTop = 70;
-
-    // 行定义（y 为行顶）
-    public static Rectangle RingBounds() => new((CanvasWidth - RingDiameter) / 2, RingTop, RingDiameter, RingDiameter);
-
-    public enum Row
-    {
-        InfoCard,   // 主信息卡
-        SubCard,    // 次信息卡
-        Strategy,   // 充电策略
-        Mode,       // 性能模式
-        Sliders,    // 双滑条（标签行在滑条上方）
-        Action,     // 主按钮
-        Status,     // 状态栏
-    }
-
-    public const int CardHeight = 52;
-    public const int SubCardHeight = 36;
-    public const int SegmentHeight = 40;
-    public const int SliderHeight = 34;
-    public const int ActionHeight = 56;
-    public const int StatusHeight = 22;
-    public const int RowGap = 10;       // 行间距
-
-    public static int RowY(Row row) => row switch
-    {
-        Row.InfoCard => 632,
-        Row.SubCard => 632 + CardHeight + 6,          // 690
-        Row.Strategy => 690 + SubCardHeight + 12,      // 738
-        Row.Mode => 738 + SegmentHeight + 8,           // 786
-        Row.Sliders => 786 + SegmentHeight + 8,        // 834
-        Row.Action => 834 + SliderHeight + 22 + 8,     // 898
-        Row.Status => CanvasHeight - StatusHeight - 4, // 890
-        _ => 0,
-    };
-
-    public static Rectangle InfoCardBounds() => new(MarginX + 4, RowY(Row.InfoCard), ContentWidth - 8, CardHeight);
-    public static Rectangle SubCardBounds() => new(MarginX + 4, RowY(Row.SubCard), ContentWidth - 8, SubCardHeight);
-    public static Rectangle ActionButtonBounds() => new(138, RowY(Row.Action), 424, ActionHeight);
-
-    // 分段按钮：3 列均分内容宽
-    public static int StrategyButtonX(int index)
-    {
-        int buttonWidth = 158;
-        int gap = (ContentWidth - buttonWidth * 3) / 2;
-        return MarginX + index * (buttonWidth + gap);
-    }
-
-    public static Rectangle ChargeSliderBounds() => new(MarginX, RowY(Row.Sliders) + 22, 245, SliderHeight);
-    public static Rectangle PowerSliderBounds() => new(MarginX + 282, RowY(Row.Sliders) + 22, 245, SliderHeight);
 }
