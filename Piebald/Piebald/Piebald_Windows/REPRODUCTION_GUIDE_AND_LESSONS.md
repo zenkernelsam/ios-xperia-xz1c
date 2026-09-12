@@ -35,17 +35,26 @@ python patch_piebald_060.py --dry-run && python patch_piebald_060.py && python p
 验证方式：登录任意账号（免费即可）→ 消息排队 / 继续回复 / 中断 / regenerate 全部可用；
 订阅页显示 Pro。**不要用未登录状态判断成败**——未登录显示登录界面才是正确行为。
 
-### 新版本移植清单（下次 0.7.0 直接照做）
+### 新版本移植清单（0.6.3 实战更新版，照做即可）
 
-1. 磁盘普查：`analysis/scan_census_060.py` 改目标文件跑一遍——错误串副本数
-   （=L2/L3 实例数信号）、同步门签名站点、枚举池布局；
-2. IDA 归属：错误串 xref 反查宿主；L2 看 DISC×2+NONE64×2 齐整度；
-   L3 三胞胎看 PLAN jz；同步门八胞胎按签名基址 +6/+21 取点；
-3. Serialize 定位：枚举字符串池 xref → 入口 `movzx eax,[rcx]` + switch 跳转表
-   + 引号写入特征筛选（0.6.0 起合并串可能拆散，别依赖完整匹配）；
-4. **每个点先读实测字节再写表**——寄存器（rbx/rdx 变体）和 jz 位移
-   （09/0C/1C）都会随版本漂移；
-5. None 检查永远保留；jz NOP 永远全宽 2 字节；写入永远全宽度。
+1. **先做磁盘普查**：`analysis/scan_census_06x.py` 改目标文件跑一遍——错误串副本数
+   （=L2/L3 实例数信号）、枚举字符串池布局、旧签名命中数；
+2. **⚠️ 结构体偏移指纹（0.6.3 教训）**：不要假设 SubscriptionData 布局稳定！
+   0.6.3 把全部字段偏移 +0x10（status +0x32→+0x42，plan +0x30→+0x40），
+   旧的 `+32h/+30h` 签名全零命中。先用**偏移扫描**（`+0x30..+0x50` 范围
+   的 movzx/cmp 簇）探测实际偏移，再扫签名；
+3. IDA 归属：L3 三胞胎看 `cmp byte [rdx+X], 3` 后跟 `cmp byte [rdx+Y], 0`；
+   L2 看双 `movzx` 读 status（注意目标寄存器变体：eax/ecx/rbx...）；
+4. Serialize 定位：状态变体字符串簇窗口 LEA 反查（0.6.3 起变体名会重构：
+   active/paused/blocked/usage_limited/budget_limited/complete）；
+5. **同步门全家族**：标准克隆（0x123）+ 寄存器变体（r9b 等）+ **巨型函数内联
+   （6 字节 near-jz）**。用 `cmp byte [rdx+plan_off],0` 的**全部**命中做上下文
+   分类：`jz/near-jz` = 门；`cmov/jnz` = 业务逻辑，勿误伤；
+6. **每个点先读实测字节再写表**——寄存器（rbx/rdx/ecx/r9 变体）和 jz 位移
+   （09/0C/1C/26）随版本漂移，补丁长度必须等长（near-jz 要 6 字节全 NOP）；
+7. None 检查永远保留；jz NOP 永远全宽（2 或 6 字节）；写入永远全宽度；
+8. 全库函数级扫描会被 60s 超时限制卡住——改成"磁盘字节扫描 + 单点 IDA 归属"
+   两段式流水线。
 
 ---
 
