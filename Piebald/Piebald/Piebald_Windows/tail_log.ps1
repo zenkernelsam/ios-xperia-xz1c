@@ -1,5 +1,6 @@
 $dir = 'C:\Users\Cisco He\AppData\Roaming\piebald\logs'
 $latest = Get-ChildItem $dir | Sort-Object Name | Select-Object -Last 1
-"watching: $($latest.Name) size=$($latest.Length) t=$($latest.LastWriteTime)"
+"watching: $($latest.Name) size=$($latest.Length) mtime=$($latest.LastWriteTime)"
 ""
-Get-Content $latest.FullName -Tail 12
+"=== last 10 lines ==="
+Get-Content $latest.FullName -Tail 10

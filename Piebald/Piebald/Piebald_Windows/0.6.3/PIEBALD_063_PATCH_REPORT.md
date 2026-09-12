@@ -96,7 +96,34 @@ Status 序列化器定位方法：状态变体字符串簇
 - 分析脚本：`analysis/scan_census_063.py`、`analysis/new_offsets_063.py`、
   `analysis/plan40_ctx_063.py`、`analysis/status_lea_063.py` 等
 
+## 回归验证：Send-now stale-hint bug（上游，0.6.3 仍未修复）
+
+**结论**：0.6.2 报告中的 `Send this queued message now` 失败 bug 在 0.6.3
+中**依然存在**，根因相同。
+
+**实测（2026-09-12）**：
+- 工具调用期间排队消息正常（排队功能 OK）；
+- 点击 Send now → 弹出与 0.6.2 完全相同的错误：
+  `Failed to resolve parent: [bug] cannot walk forward from stale hint 25 245 2 156`
+- **错误参数逐字节相同**（25 245 2 156）→ 排队消息记录里持久化的 parent
+  hint 未被刷新，卡死行为一致；
+- 后端日志零 queue 相关记录（失败路径仍无 tracing 埋点）。
+
+**静态确认**：0.6.3 中相关代码机制全部保留——
+- stale-hint 断言字符串宿主 `sub_141407BD0`、`sub_14149E910`（调用者
+  `sub_14154E1A0`、`sub_1414A3E60`）；
+- `Failed to resolve parent` 宿主 `sub_141539B70`（0x296F）、`sub_14153F320`（0xD3B）。
+
+**给官方的复现步骤**（三次版本验证一致，100% 可靠）：
+1. 在生成（尤其工具调用）进行中排队一条消息；
+2. 点击 "Send this queued message now"；
+3. 观察 `[bug] cannot walk forward from stale hint` 报错；
+4. 该排队消息从此永久卡死（每次点击错误参数相同），只能删除重排。
+
+**修复建议**（同前）：Send now 时以当前 leaf 重建挂载点，或刷新持久化 hint。
+
 ## 待办
 
-- [ ] 实机验证：启动 → 登录 → 订阅页显示 → 排队（IDA 调用期间发送测试）
+- [x] 实机验证：启动 → 登录 → 排队（IDA 调用期间发送测试）✅ 通过
+- [ ] 实机验证：订阅页 Pro 显示（L1）
 - [ ] IDA 关闭后移入散装数据库文件与带时间戳的 .i64
