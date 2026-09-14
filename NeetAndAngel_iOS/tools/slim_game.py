@@ -54,6 +54,9 @@
     python3 tools/slim_game.py game --video nvenc-h264 --only-above-kbps 5000 --apply
     python3 tools/slim_game.py game --video nvenc-hevc --only-above-kbps 5000 --apply
 
+    # 解码也交给 GPU（NVDEC）：源是 VP9 时加 --gpu-decode，CPU 只负责搬运与封装
+    python3 tools/slim_game.py game --video nvenc-h264 --gpu-decode --only-above-kbps 5000 --apply
+
 支持的编码器（--video）：
     h264         libx264，软件，质量/体积最划算，但慢
     vp9          libvpx-vp9，软件，体积与 h264 持平但慢得多；保持 .webm 扩展名
@@ -371,12 +374,19 @@ def write_video_manifest(root: str, output: str, jobs: int, threshold: int) -> i
 
 
 def video_reencode(root: str, encoder: str, crf: int, jobs: int, apply: bool,
-                   min_kbps: int = 0, limit: int = 0) -> int:
+                   min_kbps: int = 0, limit: int = 0, gpu_decode: bool = False) -> int:
     section(f"④ 视频重编码 -> {encoder}（质量值 {crf}）")
     if encoder not in VIDEO_ENCODERS:
         print(f"  [ERROR] 未知编码器 {encoder}；可用：{', '.join(VIDEO_ENCODERS)}")
         return 0
     extension, quality_args, codec_args = VIDEO_ENCODERS[encoder]
+    # GPU 解码（NVDEC）：把 VP9 解码也交给 GPU，CPU 只做搬运与封装。
+    # 这是输入侧选项，必须放在 -i 之前；只对 VP9 源有效（本作视频全部是 VP9 webm）。
+    # 默认关闭，保证与交接文档的命令行完全一致；显卡不支持时 ffmpeg 会报错，
+    # 加 --gpu-decode 才启用，不加即退化为原来的 CPU 软解。
+    decode_args = ["-c:v", "vp9_cuvid"] if gpu_decode else []
+    if gpu_decode:
+        print("  GPU 解码：启用 NVDEC(vp9_cuvid)，解码与编码都在 GPU 上")
     sources = sorted(
         path for path in all_files(os.path.join(root, "data", "video"))
         if path.lower().endswith(".webm")
@@ -449,7 +459,7 @@ def video_reencode(root: str, encoder: str, crf: int, jobs: int, apply: bool,
         before = os.path.getsize(path)
         code = subprocess.run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-             "-i", path, *codec_args, *quality_args, str(crf), target],
+             *decode_args, "-i", path, *codec_args, *quality_args, str(crf), target],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
         ).returncode
         # 先验后删：编码必须成功且产物非空，才允许动原文件。
@@ -508,6 +518,9 @@ def main() -> int:
     parser.add_argument("--write-video-manifest", metavar="PATH",
                         help="把 data/video 清单写成 CSV（只读，用于跨机器对账）")
     parser.add_argument("--jobs", type=int, default=min(6, (os.cpu_count() or 4)))
+    parser.add_argument("--gpu-decode", action="store_true",
+                        help="用 GPU(NVDEC) 解码 VP9 源，把解码也从 CPU 卸下（需 NVIDIA；"
+                             "与 nvenc-* 编码搭配最快）")
     args = parser.parse_args()
 
     if not os.path.isdir(args.root):
@@ -539,7 +552,7 @@ def main() -> int:
         default_crf = {"h264": 26, "vp9": 28, "nvenc-h264": 26, "nvenc-hevc": 28}
         crf = args.crf if args.crf is not None else default_crf.get(args.video, 26)
         saved += video_reencode(args.root, args.video, crf, args.jobs, args.apply,
-                                args.only_above_kbps, args.limit)
+                                args.only_above_kbps, args.limit, args.gpu_decode)
 
     after_files, after_bytes = total_size(args.root)
     section("结果")

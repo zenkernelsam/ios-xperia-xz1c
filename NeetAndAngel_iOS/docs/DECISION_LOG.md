@@ -618,6 +618,38 @@ Windows 侧基于**原始资源**只处理视频，回传 `.mp4`；Mac 侧用
 
 ---
 
+## 决策 21 · Windows 端 NVENC 环境适配与 GPU 解码（本次视频瘦身任务）
+
+**决策**
+1. ffmpeg 采用本机 JianyingPro 自带、经实编码验证 `h264_nvenc` 可用的构建（`ffprobe` 用本机另一份 portable 构建），
+   **未**执行交接文档 §3 的 `winget install Gyan.FFmpeg`。
+2. 给 `tools/slim_game.py` 增加**向后兼容**的 `--gpu-decode` 开关（默认关闭）。
+   Windows 全量跑的命令为：
+   `py tools/slim_game.py <work> --video nvenc-h264 --crf 26 --gpu-decode --only-above-kbps 5000 --apply --jobs 4`。
+
+**理由**
+- 本机驱动 **596.49** 只提供 NVENC API **13.0**，而本机已有的 portable nightly ffmpeg
+  （N-125084-20260617）要求 API **13.1**（驱动 610+），其 `*_nvenc` 一开就报
+  `Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0`。
+  故改用一个与驱动匹配的构建：Jianying 自带 ffmpeg 经实编码验证
+  （`h264_nvenc -preset p7 -tune hq -multipass fullres -rc vbr -cq 26` 退出码 0），
+  且具备 aac 编码、VP9 解码、mp4+faststart，功能齐备。
+- 交接文档 §7 已指出「瓶颈通常在解码」。实测单样本：CPU 解码 2.51s、GPU 解码(NVDEC) 2.10s；
+  全量运行时 NVENC 引擎 88~96%、NVDEC 引擎 10~18% 同时工作，解码确实被卸到 GPU。
+- 开关默认关闭，保证不改变文档原本的命令行语义；不用 `--gpu-decode` 即退化为原 CPU 软解。
+
+**被否方案**
+- `winget install Gyan.FFmpeg`（文档原方案）：winget 上的最新构建（Gyan 9.0.1 / BtbN 2026-06~08 分支）
+  与 nightly 同源，大概率同样要求 API 13.1、与 596.49 驱动不匹配；为省一次不确定的下载而未采用。
+- 升级 NVIDIA 驱动到 610+（文档 §9 的兜底建议）：改动整机状态且需重启，超出本任务授权。
+- 纯 CPU 软解（不加 `--gpu-decode`）：解码留在 CPU，与用户「用 2080 加速」的诉求不符。
+
+**验收（实测）**
+- 207 个全部成功、0 失败；处理前 **2.954 GiB → 0.944 GiB**，省 **2.010 GiB（68.0%）**，平均压缩比 32.0%；
+- 逐文件时长与源一致（0 不一致、0 未变小）；总耗时约 **4.2 分钟**；其余 476 个 `.webm` 原样保留。
+
+---
+
 ## 附：未偏离但值得记录的实测结论
 
 - **交接文档 §1.4 的机制逐字成立**（已在 §1.4 原文核对，见验收报告）。
