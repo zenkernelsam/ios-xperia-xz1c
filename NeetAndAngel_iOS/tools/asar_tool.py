@@ -113,11 +113,18 @@ def cmd_info(asar_path: str) -> int:
     return 0
 
 
-def cmd_extract(asar_path: str, target: str, force: bool) -> int:
+def cmd_extract(asar_path: str, target: str, force: bool, only: str | None) -> int:
     header, data_start = read_header(asar_path)
     entries = list(walk(header))
     if not entries:
         raise SystemExit("[ERROR] 头部登记文件数为 0")
+    if only:
+        # 按需解包子集：只要几百个大文件时，比整包解出六千多个小文件快很多
+        # （Windows/NTFS 上小文件的元数据开销往往比字节数更耗时）。
+        entries = [(p, e) for p, e in entries if only in p]
+        if not entries:
+            raise SystemExit(f"[ERROR] --filter {only!r} 没有匹配到任何条目")
+        print(f"  仅解包匹配 {only!r} 的 {len(entries)} 个条目")
 
     os.makedirs(target, exist_ok=True)
     written = 0
@@ -243,6 +250,10 @@ def main() -> int:
     p_extract.add_argument("asar")
     p_extract.add_argument("target")
     p_extract.add_argument("--force", action="store_true", help="覆盖已存在文件")
+    p_extract.add_argument(
+        "--filter", default=None, metavar="SUBSTR",
+        help="只解包路径包含该子串的条目（如 data/video），用于在另一台机器上按需取子集",
+    )
 
     p_verify = sub.add_parser("verify", help="逐文件哈希比对 asar 与磁盘")
     p_verify.add_argument("asar")
@@ -253,7 +264,7 @@ def main() -> int:
     if args.command == "info":
         return cmd_info(args.asar)
     if args.command == "extract":
-        return cmd_extract(args.asar, args.target, args.force)
+        return cmd_extract(args.asar, args.target, args.force, args.filter)
     if args.command == "verify":
         return cmd_verify(args.asar, args.source, args.quiet)
     return 2

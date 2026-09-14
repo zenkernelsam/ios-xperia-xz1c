@@ -1,61 +1,107 @@
-# Handover · 在 Windows（RTX 2080）上完成游戏资源瘦身
+# HANDOVER · Windows（RTX 2080）端视频重编码
 
-> **接手者只需本文件 + 本仓库的 `game/` 目录**，不需要了解之前的任何过程。
-> 目标机器：Windows + NVIDIA RTX 2080（Turing 架构）。
-
----
-
-## 0. 一句话任务
-
-把 `game/data/video/` 里**码率异常偏高的 207 个 `.webm`** 用 GPU 重编码成 MP4，
-使其体积从 **3.0 GiB 降到约 0.6~1.2 GiB**。
-
-**绝对不要改动 `.ks` 剧本、HTML、引擎 JS**（原因见 §2）。
+> 本文件是**自包含**的：接手者（人或 AI Agent）只需本文件 + 本仓库，
+> 不需要了解任何前置过程。
+> 目标机器：Windows + NVIDIA RTX 2080（Turing）。
 
 ---
 
-## 1. 当前状态：哪些已经做完，不要重做
+## 0. 一句话目标
 
-| 项目 | 状态 |
+把游戏资源里 `data/video/` 下**码率 ≥ 5000 kbps 的 207 个 `.webm`**
+用 NVENC 重编码为**同基名的 `.mp4`**（并删除对应的 `.webm`），
+使这部分体积从 **3.0 GiB 降到约 0.6~1.2 GiB**。
+
+**其它一切都不做**（见 §1）。
+
+---
+
+## 0.5 【给 Windows 上 AI Agent 的启动指令】
+
+> 把下面整段**原样复制**到 Windows 上 AI（编码 Agent）的对话框，作为第一条消息。
+
+```text
+你是运行在 Windows（NVIDIA RTX 2080）上的编码 Agent。请先获取仓库：
+
+    git clone https://github.com/zenkernelsam/Patch.git
+    cd Patch/NeetAndAngel_iOS
+
+【任务】
+只做一件事：把游戏资源 data/video/ 里码率 ≥ 5000 kbps 的 207 个 .webm
+用 NVENC 重编码为同基名的 .mp4，并删除对应的 .webm。
+其它一切都不做（详细边界见 HANDOVER_WINDOWS_VIDEO_SLIM.md §1）。
+
+【执行要求】
+1. 完整通读 HANDOVER_WINDOWS_VIDEO_SLIM.md，然后严格按 §3 → §7 的顺序执行：
+   验证环境 → 取得视频源并做一致性对账 → 试跑 2 个 → 检验 → 全量 207 个。
+2. 每一步都有「验收」标准，完成后必须对照自检并向我简报：
+   做了什么、结果、是否通过、下一步。
+3. 环境缺失（ffmpeg）按 §3 安装；缺少 NVENC 或驱动异常时停下来告诉我。
+4. 【最重要】不要改动 .ks 剧本、HTML、引擎 JS；不要转码音频；
+   不要碰 data/video 以外的任何目录；不要构建 IPA。
+   （音频转码与其余瘦身已在 Mac 侧完成，你重做只会让回传量翻三倍。）
+5. 在 §4 的一致性对账不通过时（文件数/文件名/字节数与仓库里的
+   docs/video_manifest.csv 不符），**立即停下问我**，不要继续。
+6. 遇到本文件未覆盖的歧义：先问我再继续；若确有必要偏离，
+   在本文件末尾追加「决策记录（决策 / 理由 / 被否方案）」。
+
+【最终交付物】
+- 重编码后的 .mp4 文件（207 个中成功的那部分）
+- 一份自检报告：处理数量、处理前/后体积、失败清单与原因、耗时
+
+现在开始：先读文档，然后给我一个分步执行计划，等我确认后逐步执行。
+```
+
+---
+
+## 1. 任务边界（先读这一节，避免做多余或有害的事）
+
+### 要做
+
+| # | 事项 |
 |---|---|
-| 游戏资源解包 | ✅ 完成（`game/`，原本 6.2 GiB） |
-| 音频 ogg → m4a 转码 | ✅ 完成，2953 组 1:1 配对，零缺失 |
-| 存档方式改 webstorage | ✅ 完成 |
-| **瘦身 Tier A** | ✅ **已完成：删 `.ogg`(765 MiB) + Electron 残留(2.6 MiB) → 6.2 GiB 降到 5.4 GiB（-12.1%）** |
-| 服务端「扩展名回退」机制 | ✅ 已实现，有 7 项测试覆盖 |
-| **本次待做** | ⬜ **视频重编码**（3.0 GiB → 0.6~1.2 GiB） |
-| 可选后续 | ⬜ 背景图 PNG→JPEG（另可省约 247 MiB，见 §8） |
+| 1 | 从原始安装的 `resources/app.asar` 里解出 `data/video` 的视频 |
+| 2 | 与仓库里的 `docs/video_manifest.csv` 对账，确认是同一份资源 |
+| 3 | 把码率 ≥ 5000 kbps 的 207 个 `.webm` 用 NVENC 重编码为 `.mp4` |
+| 4 | 每个文件**验证输出有效后**再删除对应的 `.webm` |
+| 5 | 把 `.mp4` 交付回 Mac 侧（见 §8） |
 
-瘦身前后的完整性均已用浏览器端到端验证（引擎启动、真进游戏、真实存档、刷新持久化）。
+### 绝对不要做
+
+| 不做 | 原因 |
+|---|---|
+| ❌ 改动 `.ks` / HTML / 引擎 JS | 瘦身靠服务端「扩展名回退」支持，游戏数据须保持原样 |
+| ❌ 转码音频、删 `.ogg`、删 `node_modules` | **Mac 侧已全部完成**，重做会让回传量从 1 GiB 变成 3.6 GiB |
+| ❌ 处理 `data/video` 以外的目录 | 超出范围，且没有必要 |
+| ❌ 构建 IPA / 碰 Xcode / 碰 Flutter | 与本次任务无关，Mac 侧负责 |
+| ❌ 全量重编码 683 个视频 | 耗时翻三倍，还会给本已在合理码率的 476 个文件引入画质损失 |
+| ❌ 改文件名、移动目录、放进子目录 | 服务端靠**同基名**匹配，改名会导致找不到 |
 
 ---
 
-## 2. 为什么全程不需要改游戏数据（请先读这一节）
+## 2. 背景：为什么不需要改游戏数据
 
 剧本里有 **229 处图片路径是用 `[eval]` 动态拼接**的，逐处改写引用风险极高。
-因此瘦身**只增删资源文件**，改由服务端做一次「同基名、换扩展名」回退：
+因此 Mac 侧在服务端实现了一个「同基名、换扩展名」回退：
 
 > 浏览器请求 `x.webm`，磁盘上只有 `x.mp4` → 服务端直接返回 `x.mp4`，
-> 并把 `Content-Type` 设为 **`video/mp4`**（取自实际文件，而不是请求的扩展名）。
+> 且 `Content-Type` 设为 **`video/mp4`**（取自实际文件，而非请求的扩展名）。
 
-这条机制已在 `app/lib/local_server.dart` 实现，并有 7 项自动化测试覆盖，
-其中包括「MIME 必须来自实际文件」这个关键点（否则解码器会静默失败）。
-
-**所以你只需要产出文件、删掉旧文件，不需要理解或修改游戏逻辑。**
+所以你只需要**产出文件 + 删掉旧文件**，不必理解或修改任何游戏逻辑。
 
 ---
 
-## 3. Windows 环境准备
+## 3. 环境准备与验证
 
 ```bat
-:: 1) 安装 ffmpeg（必须包含 NVENC 编码器）
+:: 1) 安装 ffmpeg（必须包含 NVENC）
 winget install Gyan.FFmpeg
 
-:: 2) 安装 Python 3（仓库脚本需要）
+:: 2) 安装 Python 3（仓库脚本需要，纯标准库，无第三方依赖）
 winget install Python.Python.3.12
 ```
 
-装完**新开一个终端**，逐条验证（这三条都必须通过再往下走）：
+装完**新开一个终端**，逐条跑，三条全部通过才继续：
 
 ```bat
 ffmpeg -version
@@ -63,201 +109,206 @@ ffmpeg -hide_banner -encoders | findstr nvenc
 ffmpeg -hide_banner -h encoder=hevc_nvenc | findstr /C:"preset"
 ```
 
-预期：第二条能看到 `h264_nvenc` 与 `hevc_nvenc`；第三条能列出 preset 选项。
+**验收**
+- 能看到 `h264_nvenc` 与 `hevc_nvenc`；
+- 第三条能列出 preset 选项（说明该 ffmpeg 支持 `-preset p7`）。
 
-**准备磁盘与退路**：
+若第二条为空：ffmpeg 不是含 NVENC 的构建，换 gyan.dev 的 `full` 版本。
 
+**磁盘准备**
 - 源视频 4.7 GiB + 输出约 1~1.5 GiB → **预留 15 GiB**
-- **先把 `game\data\video` 整个复制一份到别处**（万一要回退，这是最快的路）
+- 建议先把要处理的 `data/video` 复制一份留底（回退用，见 §10）
 
 ---
 
-## 4. RTX 2080（Turing）上选哪种编码
+## 4. 步骤 1：取得视频源 + 一致性对账（**最关键的一步**）
 
-Turing 的 NVENC 支持 **H.264 / HEVC**（均含 B 帧），**不支持 AV1 编码**
-（AV1 编码要 Ada / RTX 40 系，所以那一条路不存在）。
+### 4.1 从原始安装包解出视频
 
-| 方案 | 相对体积 | WKWebView 播放把握 | 建议 |
-|---|---|---|---|
-| `nvenc-h264` | 基准 | **很确定**（iOS 全平台硬件解码） | **默认用它** |
-| `nvenc-hevc` | 再小约 **20~25%** | 较确定，但需真机确认一次 | 愿意先试播 2 个文件再用 |
-
-关于 HEVC 的说明：iOS 自 iOS 11 起支持 MP4 里的 HEVC，但有两个硬性要求，
-**参数里已经处理好**：必须是 8-bit `Main` profile，且 MP4 内必须是 **`hvc1`** 标签
-（Apple 平台不播 `hev1`）。
-
-**建议做法**：先按 §5 用 `--limit 2` 试跑，把 `nvenc-h264` 跑通；
-若想再压 20%，把编码器换成 `nvenc-hevc`、CQ 从 26 改 28，同样先 `--limit 2`
-跑两个，装到手机上试播这两段——**能播再全量**。
-
----
-
-## 5. 执行步骤（严格按顺序）
-
-### 步骤 1：只看不改，确认范围与预估
+假设你的游戏安装在 `D:\NeetAndAngel`（按实际路径替换）：
 
 ```bat
-cd NeetAndAngel_iOS
-py tools\slim_game.py game --video nvenc-h264 --only-above-kbps 5000
+:: 只解包 data/video，不解其余六千多个文件——快得多
+py tools\asar_tool.py extract "D:\NeetAndAngel\resources\app.asar" work --filter "data/video"
 ```
 
-这条是 **dry-run**（默认不动文件），会打印码率分布与预估节省量。
-预期看到：`≥5000 kbps 待处理: 207 个 / 3.0 GiB（占视频 63.3%）`。
+> `--filter` 是本仓库工具支持的按需解包。只要得到 `work\data\video\*.webm`（683 个）。
 
-> **为什么是 5000 这个阈值**：`data/video` 全片平均 4336 kbps、最高 20000 kbps，
-> 720p 动画根本不需要这个码率。≥5000 kbps 的 207 个文件就占了视频总量的 **63.3%**，
-> 动它们性价比最高；其余 476 个已在合理码率，动它们收益小、画质风险大。
-
-### 步骤 2：试跑 2 个文件（必须做，别跳过）
+### 4.2 与仓库清单对账
 
 ```bat
-py tools\slim_game.py game --video nvenc-h264 --crf 26 --only-above-kbps 5000 --limit 2 --apply
+py tools\slim_game.py work --write-video-manifest work\manifest.csv --only-above-kbps 5000
+fc work\manifest.csv docs\video_manifest.csv
+```
+
+**验收（必须完全一致）**
+- `fc` 无差异输出，或至少：**行数都是 684**（1 行表头 + 683 条）；
+- 文件数 683、文件名集合一致；
+- `bytes` 列逐行一致。
+
+**如果对账不通过**：说明两侧的游戏资源不是同一版本（例如你那边更新过）。
+**立即停下报告，不要继续**——否则会把不同版本的视频混进同一份资源里，
+而这种污染在真机上极难定位。
+
+> 若因换行符导致 `fc` 报差异，用 `py -c` 逐行比较即可，重点看「文件数、文件名、字节数」。
+
+---
+
+## 5. 步骤 2：试跑 2 个文件（不要跳过）
+
+```bat
+py tools\slim_game.py work --video nvenc-h264 --crf 26 --only-above-kbps 5000 --limit 2 --apply
 ```
 
 脚本会自动：编码 → **验证输出非空** → 才删除对应的 `.webm`（「先验后删」）。
 失败的文件会保留原文件并在末尾列出。
 
-### 步骤 3：检查试跑结果
+**验收**
+- 输出末尾显示成功处理 2 个、失败 0 个；
+- `work\data\video\` 下出现 2 个 `.mp4`，且对应 `.webm` 已消失；
+- 脚本打印的「已省」为正数。
+
+---
+
+## 6. 步骤 3：检验试跑结果
 
 ```bat
-:: 看编码参数是否符合预期
-ffprobe -v error -show_entries stream=codec_name,profile,pix_fmt,width,height -show_entries format=duration -of default=noprint_wrappers=1 game\data\video\mov_14_3_4.mp4
+ffprobe -v error -show_entries stream=codec_name,profile,pix_fmt,width,height ^
+  -show_entries format=duration,bit_rate -of default=noprint_wrappers=1 ^
+  work\data\video\mov_14_3_4.mp4
 
-:: 对比体积
-dir game\data\video\*.mp4
+:: 看体积对比
+for %f in (work\data\video\*.mp4) do @echo %~zf %f
 ```
 
-**人工确认**：用播放器打开 `mov_14_3_4.mp4`，与原 `.webm`（如果备份还在）对比一下
-动画画面有没有可见劣化。觉得可以再继续。
+**验收**
+- `codec_name=h264`、`profile=High`、`pix_fmt=yuv420p`、`width=1280 height=720`；
+- `duration` 与源文件一致（±1 秒）；
+- 体积明显小于源文件（这几档预计降到约 1/4）；
+- **人工播放一遍**：与源 `.webm` 对照，动画画面无明显劣化。
 
-### 步骤 4：全量跑这 207 个
+> 关于质量判断：游戏内视频是 1280×720，而手机屏约 2500px 宽——
+> **本来就要放大 2 倍显示**，所以适度降码率带来的细节损失在放大后更不易察觉。
+
+确认没问题再进入下一步。
+
+---
+
+## 7. 步骤 4：处理全部 207 个
 
 ```bat
-py tools\slim_game.py game --video nvenc-h264 --crf 26 --only-above-kbps 5000 --apply --jobs 4
+py tools\slim_game.py work --video nvenc-h264 --crf 26 --only-above-kbps 5000 --apply --jobs 4
 ```
 
-- `--jobs 4`：并发 4 个。2080 的 NVENC 是独立硬件单元，**并发不会让编码变慢**，
-  瓶颈通常在解码与磁盘；`--jobs 4` 是稳妥值，想更快可试 `--jobs 6`。
+- `--jobs 4`：2080 的 NVENC 是独立硬件单元，**并发不会让编码变慢**
+  （瓶颈通常在解码与磁盘），4~6 都合适。
 - **可中断续跑**：同名 `.mp4` 已存在且非空就跳过，中途关机再跑不会重头来。
-- RTX 2080 预计耗时：这 207 个约 1 小时素材，**几分钟到十几分钟**级别。
+- 预计耗时：这 207 个约 1 小时素材，**几分钟到十几分钟**级别。
 
-### 步骤 5（可选）：背景图转 JPEG
+**验收**
+- 脚本报告的「已省」总量在 **1.8 ~ 2.3 GiB** 区间；
+- 失败清单为空（若有失败，逐个看原因，见 §9）；
+- `work\data\video` 下 `.mp4` 数量为 207，且这 207 个 `.webm` 全部消失；
+- **其余 476 个 `.webm` 原样保留**（这是预期，不要动它们）。
 
-```bat
-py tools\slim_game.py game --images-to-jpeg --jpeg-quality 92 --apply
-```
+### 可选：想再小 20~25%
 
-预期省约 **247 MiB**。脚本会逐张用 ffprobe 判断是否含 alpha，
-**只转无 alpha 的图**（实测 623 张可转、86 张含 alpha 会原样保留）。
-默认只处理 `data/bgimage`（背景图）；`data/fgimage` 是角色立绘（含 alpha）不要动。
-
----
-
-## 6. 质量档位怎么选
-
-`--crf` 对 NVENC 而言实际是 **CQ**（数值越小质量越高、体积越大）：
-
-| 编码器 | 建议值 | 说明 |
-|---|---|---|
-| `nvenc-h264` | **26**（默认） | 起点。想更保真用 23，想更小用 30 |
-| `nvenc-hevc` | **28**（默认） | 同上，HEVC 数值需要略大 |
-
-**如果输出体积反而变大**：说明 CQ 太小，把数值调大（如 30/32）。
-
-**判定标准**：目标是「1080p 手机屏上看不出来」。注意游戏内视频是 1280×720，
-而手机屏约 2500px 宽——**本来就要放大 2 倍显示**，所以适度降码率带来的
-细节损失在放大后更不容易察觉。
-
----
-
-## 7. 完成后必须做的验证
-
-在 Windows 上先自检：
+把编码器换成 HEVC（Turing 支持，iOS 11+ 原生支持）：
 
 ```bat
-:: 每个 .mp4 都应能被解出时长，且与预期一致
-for %f in (game\data\video\*.mp4) do @ffprobe -v error -show_entries format=duration -of csv=p=0 "%f"
+py tools\slim_game.py work --video nvenc-hevc --crf 28 --only-above-kbps 5000 --limit 2 --apply
 ```
 
-拷回 Mac 后（见 §8），在 Mac 上跑这三步 —— 这三套工具已经能捕获 404、
-解码失败与引擎异常：
-
-```bash
-# ① 全量服务审计：逐文件 HEAD，验 MIME / 长度 / Range
-python3 tools/audit_serving.py game --port 8123
-
-# ② 浏览器冒烟：引擎启动、编解码、改写链路
-node tools/browser_smoke.mjs --port 8123
-
-# ③ 深度验证：真进游戏 + 真实存档 + 刷新持久化
-node tools/browser_gameplay.mjs --port 8123
-```
-
-> ②③ 需要先起本地服务：`cd app && dart run tool/serve_game.dart ../game 8123`
-
-**最后一步（不可省）**：装到 iPhone 上，**实际播放一段被重编码过的过场视频**。
-前两步只能证明「文件能被正确服务与解码」，播放体验要在真机确认。
+**但 HEVC 在 WKWebView 里播放需要先确认一次**：先只跑 `--limit 2`，
+把那两个 `.mp4` 拿到 Mac 侧装到手机上试播；能播再全量。
+脚本已自动加上 Apple 要求的 `-tag:v hvc1` 与 8-bit `Main` profile。
 
 ---
 
-## 8. 拷回 Mac 的硬性要求
+## 8. 步骤 5：交付与回传
 
-| 要求 | 原因 |
+### 需要回传的内容
+
+**只回传 `work\data\video\` 下新生成的 207 个 `.mp4`**（约 0.6~1.2 GiB）。
+不需要回传 4.7 GiB 源文件（Mac 侧已有），也不需要回传任何其它目录。
+
+### 回传前的自检
+
+```bat
+:: 逐个确认能解出时长（0 或报错的文件要挑出来重做）
+for %f in (work\data\video\*.mp4) do @ffprobe -v error -show_entries format=duration -of csv=p=0 "%f"
+
+:: 汇总体积
+py -c "import os,glob;p=r'work\data\video';f=glob.glob(p+r'\*.mp4');print(len(f),'个',round(sum(os.path.getsize(x) for x in f)/1048576,1),'MiB')"
+```
+
+### 交付报告（请一并给出）
+
+| 项 | 值 |
 |---|---|
-| 输出放在 `game/data/video/`，文件名与源相同、扩展名为 `.mp4` | 服务端回退靠**同基名**匹配 |
-| **必须删除对应的 `.webm`** | 否则「精确命中优先」会继续用旧的 `.webm`，白做 |
-| 不要改文件名、不要移动目录、不要放进子目录 | 同上 |
-| 不要留下 `*-reenc*` 临时文件 | 只会在极少数中断时出现，可手动删 |
-
-打包回 Mac 时只需回传 `game/data/video/` 里**新增的 `.mp4`**（约 0.6~1.2 GiB），
-不需要把 4.7 GiB 源文件带回来。
-
----
-
-## 9. 回退方案
-
-1. **最快**：用 §3 里备份的 `game\data\video` 覆盖回去。
-2. **彻底重建**（Mac 上）：
-   ```bash
-   python3 tools/asar_tool.py extract "/Users/ciscohe/Desktop/072 Project_NeetAndAngel/resources/app.asar" game --force
-   python3 tools/transcode_audio.py game --jobs 6                      # 重建 m4a
-   python3 tools/slim_game.py game --strip-electron --strip-ogg --apply  # 重做 Tier A
-   ```
-   源 `app.asar` 一直保留在 072 目录，不会被任何步骤修改。
+| 处理成功 / 失败数量 | |
+| 这 207 个处理前总体积 | |
+| 处理后总体积 | |
+| 实际节省 | |
+| 编码器与质量值 | |
+| 总耗时 | |
+| 失败文件与原因 | |
 
 ---
 
-## 10. 常见问题
+## 9. 常见问题
 
 | 现象 | 处理 |
 |---|---|
-| `Unknown encoder 'h264_nvenc'` | ffmpeg 不是含 NVENC 的构建；换 gyan.dev 的 `full` 版 |
-| `Invalid preset` / preset 报错 | 该 ffmpeg 版本不认 `p7`；把命令里的 `-preset p7` 删掉（默认 p4） |
-| `-multipass` 报错 | 删掉 `-multipass fullres` 再跑 |
-| 编码失败且提示驱动 | 更新 NVIDIA 驱动到最新 Game Ready 版 |
-| 输出比源还大 | CQ 太小 → 调大（h264 用 30、hevc 用 32） |
-| 输出体积几乎没降 | 检查是否真的命中了 `--only-above-kbps` 选出的文件；也可能是 `-b:v 0` 被误删 |
-| 手机上有画面没声音 | 检查音频参数是否被改动；应为 `-c:a aac -b:a 128k` |
-| 某几个文件处理失败 | 脚本不会删原文件，直接重跑即可（其余已完成的会自动跳过） |
+| `Unknown encoder 'h264_nvenc'` | ffmpeg 不含 NVENC；换 gyan.dev 的 `full` 构建 |
+| `Invalid preset` 或 preset 报错 | 该 ffmpeg 不认 `p7`；编辑 `tools/slim_game.py` 的 `VIDEO_ENCODERS`，把 `-preset p7` 删掉（默认 p4） |
+| `-multipass` 报错 | 同上，删掉 `-multipass fullres` |
+| 编码失败并提示驱动 | 更新 NVIDIA 驱动到最新 Game Ready 版本 |
+| 输出比源还大 | CQ 太小 → 调大（h264 用 30、hevc 用 32），重跑（会自动跳过已成功的） |
+| 体积几乎没降 | 确认确实命中了 `--only-above-kbps` 选出的文件；确认 `-b:v 0` 没被删 |
+| 手机上画面正常但无声音 | 检查音频参数是否被改过；应为 `-c:a aac -b:a 128k` |
+| 个别文件反复失败 | 用原始的 ffmpeg 命令单独跑一次看完整报错；把该文件列进失败清单，不要删它的 `.webm` |
+| 对账行数不符 | **停下报告**，两侧资源不是同一份（见 §4.2） |
 
 ---
 
-## 11. 预估收益汇总
+## 10. 回退
 
-| 阶段 | 体积 | 相对最初 |
-|---|---|---|
-| 最初（解包后） | 6.19 GiB | 100% |
-| Tier A 已完成（删 ogg + Electron 残留） | **5.4 GiB** | 87.9% |
-| ＋ 视频重编码（207 个，仅 H.264） | **约 3.6 GiB** | **约 58%** |
-| ＋ 背景图转 JPEG（可选） | **约 3.4 GiB** | **约 55%** |
-
-即：**最终可压到最初的一半左右，而游戏数据里的引用一个字节都没改。**
+1. **最快**：用 §3 里复制的 `data/video` 备份覆盖回去。
+2. **重新解包**：`py tools\asar_tool.py extract "<asar>" work --filter "data/video" --force`
+   —— 源 `app.asar` 不会被任何步骤修改。
 
 ---
 
-## 12. 本次不涉及但要知道的事
+## 11. 验收清单（逐项打勾后交付）
 
-- 游戏资源的最终去处是 **iPhone 上 App 的 Documents 目录**（不是 App 包内），
-  这样以后更新程序只需装 18 MB 的精简 IPA，资源和存档都不受影响。
-- 资源目录的定位支持两种：App 包内优先，其次 `Documents/game`。
-- 若资源本身有更新，需要删除 `Documents/game` 后重新放入（旧副本会拦住新资源）。
+- [ ] `ffmpeg` 含 `h264_nvenc` / `hevc_nvenc`
+- [ ] `work\data\video` 解出 683 个 `.webm`
+- [ ] 与 `docs/video_manifest.csv` 对账通过（文件数 683、字节数逐行一致）
+- [ ] 试跑 2 个成功，`ffprobe` 参数与时长符合预期，人工播放无明显劣化
+- [ ] 207 个全部处理，失败清单为空（或已逐条说明）
+- [ ] 这 207 个 `.webm` 已删除，其余 476 个 `.webm` 原样保留
+- [ ] 每个 `.mp4` 都能被 `ffprobe` 解出时长
+- [ ] 交付报告数据齐全并与实测一致
+- [ ] **未触碰** `.ks` / HTML / 引擎 JS / 音频 / 其它目录
+
+---
+
+## 12. 参考数据（本机实测，供判断是否合理）
+
+资源解包后 6.19 GiB，其中 `data/video` **4.67 GiB（75%）**：
+
+| 码率档 | 个数 | 体积 | 占视频比 |
+|---|---|---|---|
+| ≤1000 kbps | 64 | 54 MiB | 1.1% |
+| 1000-2000 | 165 | 349 MiB | 7.3% |
+| 2000-3000 | 107 | 455 MiB | 9.5% |
+| 3000-5000 | 140 | 895 MiB | 18.7% |
+| **5000-8000** | 138 | **1683 MiB** | 35.2% |
+| **>8000** | 69 | **1342 MiB** | 28.1% |
+
+- 683 个视频，总时长 2.57 小时，**平均 4336 kbps**，最高 20000 kbps
+  （`mov_14_3_4.webm`：14.7 秒 35 MiB）。
+- **≥5000 kbps 的 207 个就占了视频总量的 63.3%** —— 所以只动这批。
+- Mac 侧软件编码实测：样本可降到 **23~40%**；本机因虚拟机无硬件媒体引擎
+  （`h264_videotoolbox` / `hevc_videotoolbox` 全部失败），只能软编，故移交 GPU 处理。

@@ -334,6 +334,42 @@ BITRATE_BUCKETS = [(0, 1000), (1000, 2000), (2000, 3000),
                    (3000, 5000), (5000, 8000), (8000, 10 ** 9)]
 
 
+def write_video_manifest(root: str, output: str, jobs: int, threshold: int) -> int:
+    """把 data/video 下的视频清单写成 CSV。
+
+    用途是**跨机器一致性校验**：Windows 那边重新解包后先生成一份清单，
+    与本仓已提交的那份逐行对账。若文件数/文件名/字节数不一致，
+    说明两侧拿到的不是同一份资源（例如游戏版本不同），必须先查清楚再动手，
+    否则会把不同版本的视频混进同一份资源里。
+    """
+    video_dir = os.path.join(root, "data", "video")
+    if not os.path.isdir(video_dir):
+        print(f"[ERROR] 找不到 {video_dir}", file=sys.stderr)
+        return 1
+    sources = sorted(
+        path for path in all_files(video_dir) if path.lower().endswith(".webm")
+    )
+    print(f"正在统计 {len(sources)} 个视频…", flush=True)
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        probed = list(pool.map(video_bitrate, sources))
+
+    os.makedirs(os.path.dirname(os.path.abspath(output)) or ".", exist_ok=True)
+    rows = 0
+    with open(output, "w", encoding="utf-8", newline="") as handle:
+        handle.write("relpath,bytes,seconds,kbps,over_threshold\n")
+        for path, size, seconds in probed:
+            relative = os.path.relpath(path, root).replace(os.sep, "/")
+            kbps = (size * 8 / seconds / 1000) if seconds > 0 else 0
+            handle.write(
+                f"{relative},{size},{seconds:.3f},{kbps:.1f},"
+                f"{'yes' if kbps >= threshold else 'no'}\n"
+            )
+            rows += 1
+    print(f"已写入 {output}（{rows} 行）")
+    print("用途：Windows 端解包后重新生成一份并逐行对账，确认两侧是同一份资源。")
+    return 0
+
+
 def video_reencode(root: str, encoder: str, crf: int, jobs: int, apply: bool,
                    min_kbps: int = 0, limit: int = 0) -> int:
     section(f"④ 视频重编码 -> {encoder}（质量值 {crf}）")
@@ -469,12 +505,18 @@ def main() -> int:
                              "本作实测建议 5000，可只动 63%% 的体积但只需约 1/3 的时间")
     parser.add_argument("--limit", type=int, default=0,
                         help="只处理前 N 个（0=全部），用于先试跑几个再批量")
+    parser.add_argument("--write-video-manifest", metavar="PATH",
+                        help="把 data/video 清单写成 CSV（只读，用于跨机器对账）")
     parser.add_argument("--jobs", type=int, default=min(6, (os.cpu_count() or 4)))
     args = parser.parse_args()
 
     if not os.path.isdir(args.root):
         print(f"[ERROR] 目录不存在: {args.root}", file=sys.stderr)
         return 1
+
+    if args.write_video_manifest:
+        return write_video_manifest(args.root, args.write_video_manifest,
+                                    args.jobs, args.only_above_kbps or 5000)
 
     before_files, before_bytes = total_size(args.root)
     print(f"处理前：{before_files} 个文件 / {human(before_bytes)}"

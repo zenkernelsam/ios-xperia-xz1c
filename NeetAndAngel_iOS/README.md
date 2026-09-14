@@ -29,13 +29,48 @@ NeetAndAngel_iOS/                 ← 主工作区（Patch 仓库内，其余目
 │   ├── transcode_audio.sh        交接文档原版脚本（macOS 上不可用，仅存档）
 │   ├── add_game_folder_reference.rb  脚本化挂载/摘除 game/ 文件夹引用
 │   ├── build_ipa.sh              打包未签名 IPA（含打包前产物校验）
+│   ├── analyze_composition.py    体积构成分析（为瘦身决策提供数据）
+│   ├── experiment_slim.py        瘦身方案实验台（各编码器体积/耗时对比）
+│   ├── slim_game.py              资源瘦身（默认 dry-run；先验后删）
 │   ├── audit_serving.py          全量服务审计（逐个文件 HEAD）
 │   ├── audit_media.py            媒体编解码审计（webm 逐个 ffprobe + m4a 配对）
 │   ├── browser_smoke.mjs         浏览器冒烟（iOS Safari UA + 引擎状态探测）
 │   └── browser_gameplay.mjs      深度验证（真玩 + 真存档 + 刷新持久化）
 ├── dist/                         【gitignore】IPA 产物 + 验证截图
-└── docs/                         决策记录、验收报告、构建日志
+├── docs/                         决策记录、验收报告、构建日志
+└── HANDOVER_WINDOWS_VIDEO_SLIM.md  交 Windows 机做视频重编码的交接文档
 ```
+
+## 资源瘦身
+
+游戏资源解包后 6.19 GiB，重心极其集中：`data/video` 占 **75%**。
+
+| 阶段 | 体积 | 做法 | 状态 |
+|---|---|---|---|
+| 解包后 | 6.19 GiB | — | — |
+| **Tier A** | **5.4 GiB** | 删 `.ogg`（765 MiB，引擎在 Safari 只读 `.m4a`）+ Electron 残留（2.6 MiB） | ✅ 已完成 |
+| Tier B | ~5.2 GiB | 背景图 PNG→JPEG q92（仅无 alpha 的 623 张） | ⬜ 可选 |
+| Tier C | **~3.6 GiB** | 视频重编码：只动码率 ≥5000 kbps 的 **207 个**（占视频 63.3%） | ⬜ 待做（见下方 handover） |
+
+**为什么不需要改游戏数据**：剧本里有 229 处图片路径是 `[eval]` 动态拼接的，
+逐处改写风险极高。因此 `local_server.dart` 增加了「同基名换扩展名」回退：
+请求 `x.webm` 但磁盘上只有 `x.mp4` 时，直接服务 `x.mp4` 并返回 `video/mp4`。
+所以瘦身**只增删资源文件，绝不碰剧本与引擎**。
+
+```bash
+# 看体积构成与可省估算
+python3 tools/analyze_composition.py game
+
+# 各编码器的实际体积/耗时对比（只读，不改文件）
+python3 tools/experiment_slim.py game --seconds 6
+
+# 瘦身（默认 dry-run，加 --apply 才真改）
+python3 tools/slim_game.py game --video h264 --only-above-kbps 5000 --limit 2 --apply
+```
+
+> 视频重编码（Tier C）在本机是**纯 CPU 软件编码**，全套要数小时；
+> 因此已写成交接文档交 Windows(RTX 2080) 用 NVENC 做：
+> [`HANDOVER_WINDOWS_VIDEO_SLIM.md`](HANDOVER_WINDOWS_VIDEO_SLIM.md)。
 
 ## 产物
 
