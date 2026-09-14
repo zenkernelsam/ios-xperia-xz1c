@@ -32,6 +32,7 @@ NeetAndAngel_iOS/                 ← 主工作区（Patch 仓库内，其余目
 │   ├── analyze_composition.py    体积构成分析（为瘦身决策提供数据）
 │   ├── experiment_slim.py        瘦身方案实验台（各编码器体积/耗时对比）
 │   ├── slim_game.py              资源瘦身（默认 dry-run；先验后删）
+│   ├── merge_incoming.py         合并另一台机器回传的替换文件（带校验，默认 dry-run）
 │   ├── audit_serving.py          全量服务审计（逐个文件 HEAD）
 │   ├── audit_media.py            媒体编解码审计（webm 逐个 ffprobe + m4a 配对）
 │   ├── browser_smoke.mjs         浏览器冒烟（iOS Safari UA + 引擎状态探测）
@@ -71,6 +72,35 @@ python3 tools/slim_game.py game --video h264 --only-above-kbps 5000 --limit 2 --
 > 视频重编码（Tier C）在本机是**纯 CPU 软件编码**，全套要数小时；
 > 因此已写成交接文档交 Windows(RTX 2080) 用 NVENC 做：
 > [`HANDOVER_WINDOWS_VIDEO_SLIM.md`](HANDOVER_WINDOWS_VIDEO_SLIM.md)。
+
+### 与另一台机器回传结果的合并
+
+Windows 侧基于**原始资源**处理完回传 `.mp4` 后，不需要重建整套资源——
+那边只处理视频，本机已完成的部分（音频转 m4a、删 .ogg、删 Electron 残留）
+完全可以保留。合并就是「用同名的 `.mp4` 替换掉对应的 `.webm`」：
+
+```bash
+# 先看计划（dry-run，不动文件）
+python3 tools/merge_incoming.py game /path/to/incoming
+
+# 确认后执行，并核对是否覆盖了清单里全部待处理项
+python3 tools/merge_incoming.py game incoming --apply \
+    --expect-manifest docs/video_manifest.csv
+```
+
+这一步会**删除文件**，所以工具不是简单的 copy+del，而是带校验的：
+非空、时长与原文件一致（拦截断）、只做替换不做新增（找不到旧文件的直接拒绝）、
+先落位后删除（中断可重跑并自动补删）。默认 dry-run。
+
+> 合并的安全性建立在一条已实测的前提上：**任何瘦身步骤都没改动过 `data/video`**。
+> 已用 SHA-256 与源 `app.asar` 逐一比对确认（207 个待替换视频全部逐字节一致）。
+
+合并后建议重跑验证：
+
+```bash
+python3 tools/audit_serving.py game --port 8123   # 全量服务审计
+node tools/browser_smoke.mjs --port 8123          # 浏览器端到端验证
+```
 
 ## 产物
 
