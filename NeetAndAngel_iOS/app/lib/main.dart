@@ -152,6 +152,12 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   /// 界面（例如右上角入口）仍然正常」。这时页面已经死了，只能重新加载。
   int _contentProcessDeaths = 0;
 
+  /// 定期现场探测的计时器。
+  ///
+  /// 黑屏往往是「没报错、只是停住了」，而初次那三次探测之后就再没有
+  /// 任何可见性了。用它每 15 秒把引擎与视频现场写进日志。
+  Timer? _probeTimer;
+
   @override
   void initState() {
     super.initState();
@@ -163,6 +169,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _noticeTimer?.cancel();
+    _probeTimer?.cancel();
     // 服务端随组件生命周期销毁，避免热重启后端口残留被占用。
     unawaited(_server?.stop());
     super.dispose();
@@ -170,6 +177,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 前后台切换一定要记：切后台会暂停 <video>，回来若没能恢复，
+    // 引擎就会一直等那个视频——表现就是黑屏。时间点能对上就能定性。
+    DebugLog.append('App 生命周期: $state');
     // 从后台回来时探活一次监听：iOS/LiveContainer 会静默回收空闲的
     // loopback 套接字，不探活的话表现是「回前台后所有资源都读不到」。
     if (state == AppLifecycleState.resumed) {
@@ -382,6 +392,45 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     send('console.error', Array.prototype.map.call(arguments, String).join(' '));
     return originalError.apply(console, arguments);
   };
+
+  // ── 视频生命周期 ───────────────────────────────────────────
+  // 黑屏十有八九卡在 <video> 上：TyranoScript 的 <movie> 默认会等视频的
+  // ended 事件，视频一旦没播完，引擎就永远等下去，画面停在黑色的视频图层。
+  // 所以把每个 video 元素的关键事件都转发出来，一眼能看出断在哪一步。
+  function attachVideo(v) {
+    if (!v || v.__naHooked) return;
+    v.__naHooked = true;
+    function tag() {
+      try { return (v.currentSrc || v.src || '?').split('/').pop(); } catch (e) { return '?'; }
+    }
+    ['loadedmetadata', 'playing', 'waiting', 'stalled', 'pause', 'ended', 'error', 'abort', 'emptied']
+      .forEach(function (type) {
+        v.addEventListener(type, function () {
+          var extra = '';
+          if (type === 'error' && v.error) {
+            extra = ' errCode=' + v.error.code + ' msg=' + (v.error.message || '');
+          } else if (type === 'loadedmetadata' || type === 'playing' || type === 'ended' || type === 'pause') {
+            extra = ' t=' + (v.currentTime || 0).toFixed(2) +
+                    '/' + (isFinite(v.duration) ? v.duration.toFixed(2) : '?') +
+                    ' ready=' + v.readyState + ' paused=' + v.paused;
+          }
+          send('VIDEO', type + ' ' + tag() + extra);
+        });
+      });
+  }
+  var createElement = document.createElement.bind(document);
+  document.createElement = function (tagName) {
+    var element = createElement(tagName);
+    if (String(tagName).toLowerCase() === 'video') {
+      send('VIDEO', '创建 video 元素');
+      setTimeout(function () { attachVideo(element); }, 0);
+    }
+    return element;
+  };
+  document.addEventListener('DOMContentLoaded', function () {
+    Array.prototype.forEach.call(document.querySelectorAll('video'), attachVideo);
+  });
+
   send('boot', 'JS 钩子已装 | UA=' + navigator.userAgent);
 })();
 ''',
@@ -393,12 +442,22 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   ///   · TYRANO 根本没挂上 ⇒ 引擎脚本没跑起来（脚本 404 / JS 报错）；
   ///   · 挂上了但没画面   ⇒ 问题在渲染或后续资源加载。
   /// 两种情况排查方向完全不同，所以先把这一条拿到手。
-  Future<void> _probeEngineState(InAppWebViewController controller) async {
+  /// 探一次引擎与视频状态并写进日志。
+  ///
+  /// [periodic] 为 true 时是定期探测（每 15 秒一次，见 _startPeriodicProbe）。
+  Future<void> _probeEngineState(
+    InAppWebViewController controller, {
+    bool periodic = false,
+  }) async {
+    final points = periodic ? const <int>[0] : const <int>[3, 10, 20];
     var elapsed = 0;
-    for (final point in const <int>[3, 10, 20]) {
-      await Future<void>.delayed(Duration(seconds: point - elapsed));
-      elapsed = point;
+    for (final point in points) {
+      if (point > 0) {
+        await Future<void>.delayed(Duration(seconds: point - elapsed));
+        elapsed = point;
+      }
       if (!mounted) return;
+      final label = periodic ? '定期' : '${point}s';
       try {
         final result = await controller.evaluateJavascript(source: '''
 (function () {
@@ -414,12 +473,33 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     if (window.TYRANO && TYRANO.kag) {
       out.scenario = TYRANO.kag.stat ? TYRANO.kag.stat.current_scenario : null;
       out.layer = TYRANO.kag.layer ? 'ok' : 'missing';
+      // is_wait 是引擎自己的“正在等待”标志：它 + 一个没在播的 video
+      // 就等于“引擎在等视频，视频没播”这个黑屏形态。
+      out.waiting = TYRANO.kag.stat ? TYRANO.kag.stat.is_wait : null;
     }
   } catch (e) { out.error = String(e); }
+  // 视频现场：把当前页面里所有 <video> 的状态带上。
+  try {
+    var videos = document.querySelectorAll('video');
+    out.videos = [];
+    for (var i = 0; i < videos.length && i < 6; i++) {
+      var v = videos[i];
+      out.videos.push({
+        src: (v.currentSrc || v.src || '?').split('/').pop(),
+        paused: v.paused,
+        ended: v.ended,
+        ready: v.readyState,
+        t: Number((v.currentTime || 0).toFixed(2)),
+        dur: isFinite(v.duration) ? Number(v.duration.toFixed(2)) : -1,
+        err: v.error ? v.error.code : 0
+      });
+    }
+    out.videoCount = videos.length;
+  } catch (e) { out.videoProbeError = String(e); }
   return JSON.stringify(out);
 })();
 ''');
-        DebugLog.append('引擎状态(${point}s): $result');
+        DebugLog.append('引擎状态($label): $result');
         // 引擎状态探测结果同时用来判断“引擎到底起没起来”。
         // 这是自己判断、不依赖用户描述的“白屏”检测。
         // 注：入口现在常显了，这个标志不再是入口的开关条件，但探测本身
@@ -437,9 +517,21 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           }
         }
       } catch (error) {
-        DebugLog.append('引擎状态(${point}s) 探测失败: $error');
+        DebugLog.append('引擎状态($label) 探测失败: $error');
       }
     }
+  }
+
+  /// 启动定期探测。
+  ///
+  /// 定期探测会带上引擎的 is_wait 标志与所有 <video> 元素的状态，
+  /// 正好覆盖「引擎在等视频、视频却没在播」这个黑屏形态。
+  void _startPeriodicProbe(InAppWebViewController controller) {
+    _probeTimer?.cancel();
+    _probeTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (!mounted) return;
+      unawaited(_probeEngineState(controller, periodic: true));
+    });
   }
 
   /// 把完整日志复制到剪贴板。
@@ -689,6 +781,8 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         DebugLog.append('页面加载完成: $url');
         // 探引擎状态：判断“白屏是引擎没起来还是渲染没出来”靠的就是它。
         unawaited(_probeEngineState(controller));
+        // 并且从现在开始每 15 秒报一次现场，直至页面被换掉。
+        _startPeriodicProbe(controller);
       },
       onProgressChanged: (controller, progress) {
         // 只记 25% 的台阶，避免刷屏。

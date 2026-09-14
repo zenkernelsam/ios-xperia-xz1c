@@ -209,18 +209,42 @@ class LocalServer {
         return;
       }
       if (matchedPath != candidates.first) {
-        logger?.call('[LocalServer] 扩展名回退: ${candidates.first} -> $matchedPath');
+        _log('[LocalServer] 扩展名回退: ${candidates.first} -> $matchedPath');
       }
-      await _serveFile(request, target);
+      // 视频请求要记：黑屏往往卡在某个视频上，而正常的 200/206 原来完全不进
+      // 日志，出问题时根本看不到引擎在拉什么、有没有拉完。
+      // 只记视频（体积大、最可能卡）；音频请求量大得多，靠 _fail 记异常就够。
+      final isVideo = _isVideoPath(matchedPath);
+      if (isVideo) {
+        _log(
+          '[LocalServer] 视频请求 ${request.method} $matchedPath'
+          ' range=${request.headers.value(HttpHeaders.rangeHeader) ?? '(无)'}',
+        );
+      }
+      await _serveFile(request, target, logCompletion: isVideo);
     } catch (error) {
-      logger?.call('[LocalServer] 处理 ${request.uri.path} 时异常: $error');
+      _log('[LocalServer] 处理 ${request.uri.path} 时异常: $error');
       await _fail(request, HttpStatus.internalServerError);
+    }
+  }
+
+  /// 输出一条诊断日志。
+  ///
+  /// **日志绝不能影响服务本身**：它是外部注入的钩子，一旦抛异常会直接
+  /// 把整个请求带崩——真机上表现为「资源请求被空回复」，而且极难定位
+  /// （现场遇到过：logger 里并发调用 stdout.flush() 抛 Bad state，
+  /// 结果所有请求都返回空响应）。所以这里一律吞掉异常。
+  void _log(String message) {
+    try {
+      logger?.call(message);
+    } catch (_) {
+      // 忽略：诊断失败不该影响正常服务。
     }
   }
 
   /// 回错误响应，并把该错误记入日志。
   Future<void> _fail(HttpRequest request, int status) async {
-    logger?.call('[LocalServer] $status ${request.method} ${request.uri.path}');
+    _log('[LocalServer] $status ${request.method} ${request.uri.path}');
     await _respond(request.response, status);
   }
 
@@ -260,7 +284,11 @@ class LocalServer {
   /// - `bytes=0-1023`  闭区间
   /// - `bytes=1024-`   开放区间（拖动进度条时最常用）
   /// - `bytes=-512`    后缀区间（取末尾 N 字节，seek 到尾部时用到）
-  Future<void> _serveFile(HttpRequest request, File file) async {
+  Future<void> _serveFile(
+    HttpRequest request,
+    File file, {
+    bool logCompletion = false,
+  }) async {
     final length = await file.length();
 
     var start = 0;
@@ -322,6 +350,21 @@ class LocalServer {
       await response.addStream(file.openRead(start, end + 1));
     }
     await response.close();
+    if (logCompletion) {
+      // 只记“已送出多少字节”：一次请求卡在半途时，看得见的是“请求了但没完成”。
+      _log(
+        '[LocalServer] 视频响应 ${response.statusCode} ${request.uri.path}'
+        ' 已送出 $responseLength 字节',
+      );
+    }
+  }
+
+  /// 是否是需要单独记录的视频文件。
+  /// 接受可空：调用点上的 matchedPath 类型上可空，直接判空比用 `!` 稳。
+  static bool _isVideoPath(String? path) {
+    if (path == null) return false;
+    final lower = path.toLowerCase();
+    return lower.endsWith('.webm') || lower.endsWith('.mp4') || lower.endsWith('.mov');
   }
 
   /// 按扩展名给出精确 MIME。

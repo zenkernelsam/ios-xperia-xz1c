@@ -39,7 +39,15 @@ Future<void> main(List<String> arguments) async {
     }
   }
 
-  final server = LocalServer(root);
+  // 一定要把 logger 接上：否则本地验证时看不到服务端的 404、扩展名回退、
+  // 视频请求与响应，而真机排查正是靠这几条。
+  // 注意：**不要在这里调用 stdout.flush()**。flush 与后续 writeln 并发时
+  // stdout 会报 “StreamSink is bound to a stream”，而这个异常是从请求处理
+  // 流程里抛出去的，会把整个请求带崩（表现为空响应）。
+  final server = LocalServer(
+    root,
+    logger: (message) => stdout.writeln('[serve] $message'),
+  );
   final port = await server.start(preferredPort: preferredPort);
   stdout.writeln('SERVING http://127.0.0.1:$port');
   stdout.writeln('ROOT ${root.absolute.path}');
