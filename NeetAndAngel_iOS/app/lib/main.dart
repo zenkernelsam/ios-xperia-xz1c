@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import 'game_inventory.dart';
 import 'game_root.dart';
 import 'local_server.dart';
 import 'resource_provisioner.dart';
@@ -78,6 +79,30 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   ProvisionProgress? _provision;
   bool _cancelProvision = false;
 
+  /// 本次启动使用的资源根。用它判断「当前跑的是包内资源还是 Documents 资源」。
+  GameRoot? _root;
+
+  /// WebView 控制器。仅用于向页面查询 localStorage 占用来展示，
+  /// 不参与任何播放逻辑。
+  InAppWebViewController? _controller;
+
+  /// 资源管理面板是否展开。
+  bool _panelOpen = false;
+
+  /// 占用统计与「是否需要迁移」。
+  ///
+  /// 按需统计（展开面板时才跑）：遍历六千多个文件不该放在启动路径上，
+  /// 否则每次启动都要白等一遍。
+  GameInventory? _inventory;
+  bool _measuring = false;
+  bool _needsProvisioning = false;
+
+  /// 迁移完成后的逐文件比对结果。
+  /// 
+  /// 这是用户切换精简包之前唯一一次确认 Documents 副本真的完整的机会，
+  /// 所以结果要显式展示，而不是只打一行日志。
+  TreeDiff? _migrationDiff;
+
   @override
   void initState() {
     super.initState();
@@ -136,6 +161,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
 
       setState(() {
         _server = server;
+        _root = root;
         _stage = _Stage.ready;
       });
       if (server.usedFallbackPort) {
@@ -250,8 +276,22 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         '${ProvisionProgress.humanBytes(result.bytes)} -> ${result.target.path}',
       );
       _provision = null;
+
+      // 迁移后立刻做一次逐文件比对。
+      // 为什么必须在“换精简包”之前做：一旦覆盖安装把包内那份替掉，
+      // Documents 就是唯一副本了，那时才发现文件缺失就只剩重装一条路。
+      final sitesAfter = await gameRootSites();
+      final diff = await compareTrees(sitesAfter.bundled, sitesAfter.shared);
+      debugPrint('[NeetAndAngel] 迁移后逐文件比对: $diff');
+
       // 重新解析一遍：这次应当命中 Documents。
       await _boot();
+      if (!mounted) return;
+      setState(() {
+        _migrationDiff = diff;
+        _panelOpen = true; // 直接把校验结果与下一步指引摊开给用户看
+      });
+      unawaited(_refreshInventory());
     } catch (error, stackTrace) {
       debugPrint('[NeetAndAngel] 资源迁移失败: $error\n$stackTrace');
       if (!mounted) return;
@@ -261,6 +301,63 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         _failure = '资源迁移失败：$error\n\n$stackTrace';
       });
     }
+  }
+
+  /// 重新统计占用与「是否需要迁移」。只在展开面板时调用。
+  Future<void> _refreshInventory() async {
+    if (_measuring) return;
+    setState(() => _measuring = true);
+    try {
+      final saveBytes = await _measureSaveBytes();
+      final inventory = await collectInventory(saveBytes: saveBytes);
+      final sites = await gameRootSites();
+      final needed = await ResourceProvisioner(
+        source: sites.bundled,
+        target: sites.shared,
+      ).needed;
+      if (!mounted) return;
+      setState(() {
+        _inventory = inventory;
+        _needsProvisioning = needed;
+      });
+    } catch (error) {
+      debugPrint('[NeetAndAngel] 统计资源占用失败: $error');
+    } finally {
+      if (mounted) setState(() => _measuring = false);
+    }
+  }
+
+  /// 向页面询问 localStorage 占用。
+  ///
+  /// Dart 侧读不到 WKWebView 的存储（它在 WebKit 自己的数据目录里），
+  /// 所以只能问页面。取不到就返回 null，面板上显示「—」，不影响其它数据。
+  Future<int?> _measureSaveBytes() async {
+    final controller = _controller;
+    if (controller == null) return null;
+    try {
+      final result = await controller.evaluateJavascript(
+        source: '''
+        (function () {
+          var chars = 0;
+          for (var i = 0; i < localStorage.length; i++) {
+            var key = localStorage.key(i);
+            chars += (localStorage.getItem(key) || '').length;
+          }
+          return chars * 2;
+        })();
+        ''',
+      );
+      if (result is num) return result.toInt();
+      return null;
+    } catch (error) {
+      debugPrint('[NeetAndAngel] 读取存档占用失败: $error');
+      return null;
+    }
+  }
+
+  Future<void> _openPanel() async {
+    setState(() => _panelOpen = true);
+    await _refreshInventory();
   }
 
   @override
@@ -297,8 +394,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                     // 可操作提示：只有这一小块区域可点，其余照常传给游戏。
                     : _NoticeBanner(
                         text: _notice!,
-                        onTap: () {
-                          final action = _noticeAction;
+                        onTap: () {                          final action = _noticeAction;
                           _noticeTimer?.cancel();
                           setState(() {
                             _notice = null;
@@ -307,6 +403,30 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                           action?.call();
                         },
                       ),
+              ),
+            ),
+          // 资源管理入口：只在「当前跑的是包内资源」时出现，也就是真的存在
+          // 「包内 + Documents 两份重复」的时候。换成精简包后包内资源不再存在，
+          // 这个入口会自然消失，游戏界面就重新变回干净的全屏。
+          if (_stage == _Stage.ready && (_root?.isBundled ?? false))
+            Positioned(
+              top: 6,
+              right: 8,
+              child: SettingsPill(onTap: _openPanel),
+            ),
+          if (_panelOpen)
+            Positioned.fill(
+              child: ResourcePanel(
+                inventory: _inventory,
+                measuring: _measuring,
+                migrationDiff: _migrationDiff,
+                needsProvisioning: _needsProvisioning,
+                onRefresh: _refreshInventory,
+                onMigrate: () {
+                  setState(() => _panelOpen = false);
+                  unawaited(_startProvisioning());
+                },
+                onClose: () => setState(() => _panelOpen = false),
               ),
             ),
         ],
@@ -344,6 +464,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       initialUrlRequest: URLRequest(
         url: WebUri('http://127.0.0.1:$port/index.html'),
       ),
+      onWebViewCreated: (controller) => _controller = controller,
       initialSettings: InAppWebViewSettings(
         javaScriptEnabled: true,
         // localStorage 存档必需（Config.tjs 的 configSave 已改为 webstorage）。
@@ -398,6 +519,265 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           '[NeetAndAngel] HTTP ${errorResponse.statusCode} ${request.url}',
         );
       },
+    );
+  }
+}
+
+/// 资源管理入口。
+///
+/// 只在「当前跑的是包内资源」时出现——也就是真的存在「包内 + Documents
+/// 两份重复」的时候。换成精简包后包内资源不再存在，这个入口会自然消失，
+/// 游戏界面就重新变回干净的全屏播放。
+class SettingsPill extends StatelessWidget {
+  const SettingsPill({super.key, required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Opacity(
+      // 压到半透明：这是管理入口，不该抢游戏的视觉重心。
+      opacity: 0.45,
+      child: Material(
+        color: Colors.white10,
+        shape: const CircleBorder(),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: const SizedBox(
+            width: 34,
+            height: 34,
+            child: Icon(Icons.settings_outlined, size: 17, color: Colors.white),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 资源管理面板：**只读展示占用**，并给出迁移与「换成精简包」的指引。
+///
+/// 刻意不提供「删除包内资源」：iOS 的 App 包在正常安装下是只读的，
+/// 即使写得到（LiveContainer 的容器里），删完也会让包内内容与签名不符，
+/// 下次启动可能直接失败。所以“省空间”这件事改成引导用户覆盖安装精简包
+/// ——覆盖安装是系统层面安全地替换整个包，不会碰签名。
+class ResourcePanel extends StatelessWidget {
+  const ResourcePanel({
+    super.key,
+    required this.inventory,
+    required this.measuring,
+    required this.migrationDiff,
+    required this.needsProvisioning,
+    required this.onRefresh,
+    required this.onMigrate,
+    required this.onClose,
+  });
+
+  final GameInventory? inventory;
+  final bool measuring;
+  final TreeDiff? migrationDiff;
+  final bool needsProvisioning;
+  final Future<void> Function() onRefresh;
+  final VoidCallback onMigrate;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final data = inventory;
+    final diff = migrationDiff;
+    return ColoredBox(
+      color: Colors.black.withValues(alpha: 0.72),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 560, maxHeight: 540),
+          child: Container(
+            margin: const EdgeInsets.all(20),
+            padding: const EdgeInsets.all(18),
+            decoration: BoxDecoration(
+              color: const Color(0xFF16181C),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.white24),
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      const Text(
+                        '资源管理',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white,
+                        ),
+                      ),
+                      const Spacer(),
+                      TextButton(
+                        onPressed: measuring ? null : () => unawaited(onRefresh()),
+                        child: Text(measuring ? '统计中…' : '重新统计'),
+                      ),
+                      TextButton(onPressed: onClose, child: const Text('关闭')),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Divider(height: 1, color: Colors.white24),
+                  const SizedBox(height: 12),
+                  _usageRow(
+                    'App 包内置',
+                    '覆盖安装后会消失的那一份',
+                    data?.bundled,
+                    highlight: data?.isDuplicated ?? false,
+                  ),
+                  const SizedBox(height: 8),
+                  _usageRow(
+                    'Documents',
+                    '跨更新保留，游戏实际使用的那一份',
+                    data?.shared,
+                  ),
+                  const SizedBox(height: 8),
+                  _plainRow(
+                    '存档',
+                    'localStorage',
+                    data?.saveBytes == null
+                        ? '—'
+                        : ProvisionProgress.humanBytes(data!.saveBytes!),
+                  ),
+                  const SizedBox(height: 12),
+                  const Divider(height: 1, color: Colors.white24),
+                  const SizedBox(height: 10),
+                  Text(
+                    data == null
+                        ? '正在统计…'
+                        : '估算合计：${ProvisionProgress.humanBytes(data.totalBytes)}'
+                              '${data.isDuplicated ? '；去掉重复可省 ${ProvisionProgress.humanBytes(data.reclaimableBytes)}' : ''}',
+                    style: const TextStyle(fontSize: 12.5, color: Colors.white, height: 1.5),
+                  ),
+                  if (needsProvisioning) ...[
+                    const SizedBox(height: 14),
+                    FilledButton.icon(
+                      onPressed: onMigrate,
+                      icon: const Icon(Icons.download_outlined, size: 18),
+                      label: const Text('迁移内置资源到 Documents'),
+                    ),
+                  ],
+                  if (diff != null) ...[
+                    const SizedBox(height: 14),
+                    const Divider(height: 1, color: Colors.white24),
+                    const SizedBox(height: 10),
+                    Text(
+                      diff.isComplete ? '迁移校验：通过 ✅' : '迁移校验：发现问题 ❌',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: diff.isComplete ? const Color(0xFF8BD98B) : const Color(0xFFFF8A8A),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '逐文件比对 ${diff.matchedFiles} 个文件 / '
+                      '${ProvisionProgress.humanBytes(diff.matchedBytes)}：'
+                      '缺 ${diff.missingInTarget.length}、'
+                      '多 ${diff.extraInTarget.length}、'
+                      '大小不符 ${diff.sizeMismatch.length}',
+                      style: const TextStyle(fontSize: 12, color: Colors.white70, height: 1.5),
+                    ),
+                    if (!diff.isComplete) ...[
+                      const SizedBox(height: 6),
+                      ...diff.missingInTarget.take(5).map(
+                            (item) => Text(
+                              '缺 $item',
+                              style: const TextStyle(fontSize: 11, color: Color(0xFFFFB4B4)),
+                            ),
+                          ),
+                      ...diff.sizeMismatch.take(5).map(
+                            (item) => Text(
+                              '大小不符 $item',
+                              style: const TextStyle(fontSize: 11, color: Color(0xFFFFB4B4)),
+                            ),
+                          ),
+                      const SizedBox(height: 8),
+                      const Text(
+                        '先不要换成精简包：请再点一次「迁移内置资源」\n'
+                        '（会断点续跑补齐缺失项），或手工把上面列出的文件补进 Documents。',
+                        style: TextStyle(fontSize: 12, color: Colors.white70, height: 1.6),
+                      ),
+                    ] else ...[
+                      const SizedBox(height: 10),
+                      const Text(
+                        '现在是安全的：Documents 里的副本与包内逐文件一致。'
+                        '想省下重复占用的那份，按下面做：\n'
+                        '  1. 用 NeetAndAngel-lite.ipa（约 18MB，构建号更高）覆盖安装本 App；\n'
+                        '  2. 覆盖安装会替换整个 App 包，包内那份资源随之消失；\n'
+                        '  3. Documents 里的资源与存档都不受影响，启动后自动用 Documents 启动。\n'
+                        '完成后这个入口会自己消失（因为包内已经没有资源了）。',
+                        style: TextStyle(fontSize: 12, color: Colors.white70, height: 1.7),
+                      ),
+                    ],
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _usageRow(
+    String title,
+    String subtitle,
+    ResourceUsage? usage, {
+    bool highlight = false,
+  }) {
+    final summary = usage == null
+        ? '…'
+        : !usage.exists
+            ? '不存在'
+            : '${usage.files} 个文件 / ${usage.humanBytes}';
+    return _plainRow(title, subtitle, summary, highlight: highlight);
+  }
+
+  Widget _plainRow(
+    String title,
+    String subtitle,
+    String summary, {
+    bool highlight = false,
+  }) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 96,
+          child: Text(
+            title,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: highlight ? const Color(0xFFFFD479) : Colors.white,
+            ),
+          ),
+        ),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                summary,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: highlight ? const Color(0xFFFFD479) : Colors.white,
+                ),
+              ),
+              Text(
+                subtitle,
+                style: const TextStyle(fontSize: 11, color: Colors.white54, height: 1.4),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }
