@@ -1,0 +1,37 @@
+#
+#
+#	  Standalone license
+#
+#
+#
+PACKAGE SIMetrixSIMPLISElite2 NEWTECH 9999.9999 594BAD4D87C2 \
+	COMPONENTS="mcsp2 mcsp1 vl va simplis_if rtn micron advanced \
+	digital basic remotesim simplis_elite simplis_pro elite \
+	simplis_c pro mcsp12 dvm simplis_vl remotesimplis debug vx \
+	beta schematic script ad mcore2 sim mcore1 opt snapshot \
+	convolution simplisElite scripts allowwan" SIGN2="0CBD B2B3 \
+	02E2 67E3 FC6E 0FC0 E36C D826 5FA4 4959 8B08 FB23 66A9 EC45 \
+	E54D 0F63 3404 7176 5857 3CEC 43EB F674 7105 A18C BD08 1EF2 \
+	DAF8 7CE4 7119 E22B"
+#
+INCREMENT SIMetrixSIMPLISElite2 NEWTECH 9999.9999 permanent uncounted \
+	6216F88BC7E1 HOSTID=ANY SUPERSEDE ISSUED=15-jan-2017 \
+	SIGN2="04D5 D018 8A04 29B5 DDB7 230E 4AEF 9C7E 8570 B3D9 8DBA \
+	3FC0 4A74 4781 3F3B 0807 7BC6 6202 ED13 8ECC 73CE 9F0F 3633 \
+	58B9 BD62 FC32 4CC1 331C 842C F203"
+#
+#
+#
+PACKAGE simplis_elitepkg pdt 9999.9999 COMPONENTS="system_designer \
+	dll_model digital1 simplis tran_sim periodic_op freq_anlys \
+	dvm_if dvm_standard dvm_advanced simplis_verilog \
+	launch_simplis multi_tone_ac" SIGN="0D12 A5F5 75F5 04CD 4352 \
+	F997 0329 A38F 295A 733E 4806 22B9 1664 82BF E1C3 1A7F 1605 \
+	2C9E F48F DF57 AA46 86D4 C3E4 07AE 32F0 2692 1702 DF71 F2E0 \
+	0254"
+#
+INCREMENT simplis_elitepkg pdt 9999.9999 permanent uncounted \
+	HOSTID=ANY SUPERSEDE ISSUED=15-jan-2017 SIGN="0CF0 3736 D159 \
+	69FF F8B2 C2FD 8BCA D552 CF0D C428 C027 0741 9488 3493 3A48 \
+	1314 D501 A4DF 11B7 D41A 27CD 6FBF 833B 5247 B687 8436 5B9C \
+	A641 2B43 02DF"

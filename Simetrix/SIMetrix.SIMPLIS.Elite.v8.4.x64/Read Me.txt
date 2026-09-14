@@ -1,0 +1,48 @@
+SIMetrix/SIMPLIS v8.4
+----------------------
+
+1. Disable your Internet connection before the installation or 
+   permanently block the connections of SX81.exe/SX81-X64.exe (or any other installation pack) 
+   to the Internet during installation with your Firewall rules.
+
+2. Run the installation process.
+
+3. Do not run the main application after installation.
+
+4. Use 'simetrix.simplis.8.xx-patch.exe' to patch the files simplis.exe, Sim.exe and DVMAdvanced.dll.
+   You have to run 'simetrix.simplis.8.xx-patch.exe' three times to patch every single file.
+   
+   Choose your case to find these files.
+
+  case 1 
+   32bit installation (SX81.exe or SX82.exe) paths 
+      c:\Program Files (x86)\SIMetrix810\bin\simplis.exe
+      c:\Program Files (x86)\SIMetrix810\bin\Sim.exe
+      c:\Program Files (x86)\SIMetrix810\plugins\functions\DVMAdvanced.dll
+    or
+      c:\Program Files (x86)\SIMetrix820\bin\simplis.exe
+      c:\Program Files (x86)\SIMetrix820\bin\Sim.exe
+      c:\Program Files (x86)\SIMetrix820\plugins\functions\DVMAdvanced.dll
+
+  case 2 
+   64bit installation (SX81-X64.exe or SX82-X64.exe) paths 
+      c:\Program Files\SIMetrix810\bin\simplis.exe
+      c:\Program Files\SIMetrix810\bin64\Sim.exe
+      c:\Program Files\SIMetrix810\plugins\functions\DVMAdvanced.dll
+    or
+      c:\Program Files\SIMetrix820\bin\simplis.exe
+      c:\Program Files\SIMetrix820\bin64\Sim.exe
+      c:\Program Files\SIMetrix820\plugins\functions\DVMAdvanced.dll
+
+5. Now run the installed application and choose to use the Standalone license file.
+   You may sure the 'license.lic' file has placed on
+   "c:\ProgramData\SIMetrix Technologies\License\license.lic"
+
+6. Attention! If you need to apply the offical patch update (like PATCH81l-SIMetrix-SIMPLIS-x64.exe)
+   you have to restore the original files simplis.exe, Sim.exe and DVMAdvanced.dll. 
+   Use *.BAK file copies to restore these files.
+   
+7. If you need, apply the official patch update (like PATCH81l-SIMetrix-SIMPLIS-x64.exe),
+   then come back to item #4 to re-patch updated files.
+
+8. Run the application and enjoy! 
