@@ -4,7 +4,8 @@
 **Flutter iOS App（内嵌 WKWebView + 本地 HTTP 服务器）**，产出**未签名 IPA**，
 用于 **iOS 18 + SideStore + LiveContainer（JIT-Less）** 离线运行。
 
-- 权威依据：`~/Desktop/072 Project_NeetAndAngel/iOS_Handover_NeetAndAngel.md`
+- 权威依据：需求文档**原件已归档**为 [`docs/ARCHIVE_SOURCE_HANDOVER.md`](docs/ARCHIVE_SOURCE_HANDOVER.md)
+  （原位置 `~/Desktop/072 Project_NeetAndAngel/`，已可删除；归档页头列明了原文中已被实测推翻、勿照做的几处）
 - 本工程的实现细节、与交接文档的**偏离及理由**：见 [`docs/DECISION_LOG.md`](docs/DECISION_LOG.md)
 - 逐步验收证据：见 [`docs/VERIFICATION_REPORT.md`](docs/VERIFICATION_REPORT.md)
 
@@ -175,9 +176,10 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
 # 1) 解包游戏本体（约 6.9GB 落到 game/）
 #    注意：不要用 `npx @electron/asar extract`，理由见 docs/DECISION_LOG.md
-python3 tools/asar_tool.py info    "/Users/ciscohe/Desktop/072 Project_NeetAndAngel/resources/app.asar"
-python3 tools/asar_tool.py extract "/Users/ciscohe/Desktop/072 Project_NeetAndAngel/resources/app.asar" game --force
-python3 tools/asar_tool.py verify  "/Users/ciscohe/Desktop/072 Project_NeetAndAngel/resources/app.asar" game
+ASAR="<存放 app.asar 的路径>/app.asar"   # 约 5.8GB，游戏数据的唯一原始来源
+python3 tools/asar_tool.py info    "$ASAR"
+python3 tools/asar_tool.py extract "$ASAR" game --force
+python3 tools/asar_tool.py verify  "$ASAR" game
 
 # 2) 音频转码 ogg → m4a（约 10 分钟；可中断重跑）
 python3 tools/transcode_audio.py game --jobs 6

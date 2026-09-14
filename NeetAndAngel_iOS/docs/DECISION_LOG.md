@@ -452,6 +452,20 @@ $.setStorageWeb = function (key, val) {
 - 直接把槽位改成 5：属于在**未证实问题存在**的前提下削减功能。
 - 改 `configThumbnail=false`：会丢失存档缩略图这一游戏功能。
 
+**已知但未实现的替代方案（原文档 §7.7，特意记录以免随原件一起丢失）**
+保持 `configSave = file`，并注入脚本重定义
+`$.setStorageFile / $.getStorageFile / $.removeStorageFile`，
+通过 `flutter_inappwebview` 的 `addJavaScriptHandler`
+（如 `save_write / save_read / save_remove`）读写 Documents。
+
+好处：存档写成**真实文件**，可复用既有的 `.sav`（桌面版/旧版存档），
+且与 origin 无关——就不必再依赖「端口固定 8123」这条约束。
+
+未做的原因：webstorage 已实测可用（写入 + 含真实缩略图 + 刷新后保留），
+且 10 档仅占配额 21%，没有必须落到真实文件的驱动需求。
+但若将来需要「存档可导出 / 可跳设备迁移」，这是一条现成的升级路径。
+（`.sav` 旧存档本身在 `~/Desktop/072 Project_NeetAndAngel/bambiproject_*.sav`。）
+
 ---
 
 ## 决策 17 · 增加「内置资源迁移到 Documents」能力，并为打包脚本加 build number 控制
