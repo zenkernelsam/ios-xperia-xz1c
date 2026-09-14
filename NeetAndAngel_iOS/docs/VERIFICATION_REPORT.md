@@ -2,7 +2,7 @@
 
 生成时间：2026-09-14
 工作目录：`/Users/ciscohe/Desktop/Patch/NeetAndAngel_iOS`
-依据：`~/Desktop/072 Project_NeetAndAngel/iOS_Handover_NeetAndAngel.md`
+依据：[`ARCHIVE_SOURCE_HANDOVER.md`](ARCHIVE_SOURCE_HANDOVER.md)（需求文档原件，原在 `~/Desktop/072 Project_NeetAndAngel/`，已归档进仓库）
 
 > 本报告只记录**已实际执行并取得证据**的项目。
 > 所有"真机行为"均**未验证**，已在文末单列。
