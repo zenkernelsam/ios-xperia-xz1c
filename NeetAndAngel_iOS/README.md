@@ -52,8 +52,10 @@ NeetAndAngel_iOS/                 ← 主工作区（Patch 仓库内，其余目
 |---|---|---|---|
 | 解包后 | 6.19 GiB | — | — |
 | **Tier A** | **5.4 GiB** | 删 `.ogg`（765 MiB，引擎在 Safari 只读 `.m4a`）+ Electron 残留（2.6 MiB） | ✅ 已完成 |
-| Tier B | ~5.2 GiB | 背景图 PNG→JPEG q92（仅无 alpha 的 623 张） | ⬜ 可选 |
-| Tier C | **~3.6 GiB** | 视频重编码：只动码率 ≥5000 kbps 的 **207 个**（占视频 63.3%） | ⬜ 待做（见下方 handover） |
+| **Tier C** | **3.4 GiB** | 视频重编码：只动码率 ≥5000 kbps 的 **207 个**，NVENC H.264 CQ26，2.954→0.944 GiB（−68%） | ✅ 已完成（Windows/RTX 2080） |
+| Tier B | ~3.2 GiB | 背景图 PNG→JPEG q92（仅无 alpha 的 623 张，约可再省 247 MiB） | ⬜ 可选 |
+
+即：**从 6.19 GiB 降到 3.4 GiB（约 55%），而游戏数据里的引用一个字节都没改。**
 
 **为什么不需要改游戏数据**：剧本里有 229 处图片路径是 `[eval]` 动态拼接的，
 逐处改写风险极高。因此 `local_server.dart` 增加了「同基名换扩展名」回退：
@@ -71,9 +73,10 @@ python3 tools/experiment_slim.py game --seconds 6
 python3 tools/slim_game.py game --video h264 --only-above-kbps 5000 --limit 2 --apply
 ```
 
-> 视频重编码（Tier C）在本机是**纯 CPU 软件编码**，全套要数小时；
-> 因此已写成交接文档交 Windows(RTX 2080) 用 NVENC 做：
-> [`HANDOVER_WINDOWS_VIDEO_SLIM.md`](HANDOVER_WINDOWS_VIDEO_SLIM.md)。
+> 视频重编码（Tier C）已完成：因本机是**无硬件媒体引擎的虚拟机**，
+> 软件编码太慢，实际做法是交 Windows(RTX 2080) 用 NVENC 跑，
+> 再回传合并（见 [`HANDOVER_WINDOWS_VIDEO_SLIM.md`](HANDOVER_WINDOWS_VIDEO_SLIM.md)
+> 与 [`docs/DECISION_LOG.md`](docs/DECISION_LOG.md) 决策 18/20/21）。
 
 ### 与另一台机器回传结果的合并
 
@@ -108,7 +111,7 @@ node tools/browser_smoke.mjs --port 8123          # 浏览器端到端验证
 
 | 文件 | 体积 | 说明 |
 |---|---|---|
-| `dist/NeetAndAngel.ipa` | **6.2 GB** | 含 `game/` 资源，导入即玩，无需任何手动操作 |
+| `dist/NeetAndAngel.ipa` | **3.4 GB** | 含 `game/` 资源，导入即玩，无需任何手动操作 |
 | `dist/NeetAndAngel-lite.ipa` | **18 MB** | 不含资源，`game/` 需自行拷入 App 的 Documents |
 
 两者是**同一份二进制**，只是资源是否随包。App 会在运行时按
