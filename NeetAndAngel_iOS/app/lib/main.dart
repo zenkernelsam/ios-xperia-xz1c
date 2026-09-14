@@ -1,6 +1,8 @@
 import 'dart:async';
 // 只为给 WebView 注入 UserScript 时构造不可变列表
 import 'dart:collection';
+// 只为解析引擎状态探测的 JSON 结果
+import 'dart:convert';
 // 只为启动自检里的 HttpClient（本工程仅构建 iOS，无 Web 目标，可安全引入）
 import 'dart:io';
 
@@ -129,6 +131,12 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
 
   /// 调试日志的末尾片段，供面板在设备上直接查看（不必连电脑）。
   String? _logTail;
+
+  /// 引擎是否没起来（探测到 `TYRANO` 未挂上）。
+  ///
+  /// 用它把设置入口在“出问题时”也显出来：否则单跑精简包时入口是隐藏的，
+  /// 一旦白屏，用户就既看不到日志、也点不到「重新加载游戏」。
+  bool _engineLooksBroken = false;
 
   @override
   void initState() {
@@ -398,6 +406,20 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
 })();
 ''');
         DebugLog.append('引擎状态(${point}s): $result');
+        // 探测结果同时用来判断“引擎到底起没起来”。
+        // 这是自己判断、不依赖用户描述的“白屏”检测：TYRANO 没挂上就是没起来。
+        if (result is String) {
+          try {
+            final decoded = jsonDecode(result) as Map<String, dynamic>;
+            final tyrano = decoded['tyrano']?.toString() ?? '';
+            final broken = tyrano != 'object';
+            if (mounted && broken != _engineLooksBroken) {
+              setState(() => _engineLooksBroken = broken);
+            }
+          } catch (_) {
+            // 解析失败不影响“已记下原文”这件事
+          }
+        }
       } catch (error) {
         DebugLog.append('引擎状态(${point}s) 探测失败: $error');
       }
@@ -522,10 +544,15 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                       ),
               ),
             ),
-          // 资源管理入口：只在「当前跑的是包内资源」时出现，也就是真的存在
-          // 「包内 + Documents 两份重复」的时候。换成精简包后包内资源不再存在，
-          // 这个入口会自然消失，游戏界面就重新变回干净的全屏。
-          if (_stage == _Stage.ready && (_root?.isBundled ?? false))
+          // 资源管理入口：两种情况出现——
+          //   1. 当前跑的是包内资源（真的存在“包内 + Documents 两份重复”，
+          //      迁移与“换精简包”的引导才有意义）；
+          //   2. 引擎没起来（此时界面多半是白屏，必须让用户能打开面板看日志、
+          //      点一次「重新加载游戏」）。
+          // 换成精简包且引擎正常后两者都不成立，入口自然消失，
+          // 游戏界面就重新变回干净的全屏。
+          if (_stage == _Stage.ready &&
+              ((_root?.isBundled ?? false) || _engineLooksBroken))
             Positioned(
               top: 6,
               right: 8,
