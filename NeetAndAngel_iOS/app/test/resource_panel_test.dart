@@ -42,6 +42,7 @@ void main() {
     TreeDiff? diff,
     bool needsProvisioning = false,
     bool measuring = false,
+    String? logTail,
   }) =>
       wrap(
         ResourcePanel(
@@ -49,7 +50,9 @@ void main() {
           measuring: measuring,
           migrationDiff: diff,
           needsProvisioning: needsProvisioning,
+          logTail: logTail,
           onRefresh: () async {},
+          onReload: () {},
           onMigrate: () {},
           onClose: () {},
         ),
@@ -163,6 +166,38 @@ void main() {
     expect(find.textContaining('先不要换成精简包'), findsOneWidget);
     // 只列前 5 条，避免列表过长把面板撑爆。
     expect(find.textContaining('data/video/f.webm'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('有日志时：显示日志查看区（不必连电脑就能看）', (tester) async {
+    await tester.pumpWidget(panel(
+      inventory: GameInventory(
+        bundled: usage(6084, 3650000000),
+        shared: usage(6084, 3650000000),
+        saveBytes: null,
+      ),
+      logTail: '10:00:01.000  资源解析结果: file\n'
+          '10:00:02.000  本地服务已启动，端口 8123\n'
+          '10:00:05.000  引擎状态(3s): {"tyrano":"object"}',
+    ));
+
+    expect(find.text('调试日志'), findsOneWidget);
+    expect(find.textContaining('文件位置：'), findsOneWidget);
+    // 日志内容本身也要渲染出来，否则这个区等于白加。
+    expect(find.textContaining('引擎状态(3s)'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('无日志时：不显示日志查看区（不占位置）', (tester) async {
+    await tester.pumpWidget(panel(
+      inventory: GameInventory(
+        bundled: usage(6084, 3650000000),
+        shared: usage(0, 0),
+        saveBytes: null,
+      ),
+    ));
+
+    expect(find.text('调试日志'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

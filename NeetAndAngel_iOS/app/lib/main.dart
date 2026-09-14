@@ -1,4 +1,6 @@
 import 'dart:async';
+// 只为给 WebView 注入 UserScript 时构造不可变列表
+import 'dart:collection';
 // 只为启动自检里的 HttpClient（本工程仅构建 iOS，无 Web 目标，可安全引入）
 import 'dart:io';
 
@@ -7,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import 'debug_log.dart';
 import 'game_inventory.dart';
 import 'game_root.dart';
 import 'local_server.dart';
@@ -20,6 +23,19 @@ const int kPreferredPort = 8123;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 日志尽早初始化：后面每一步都要往里写。真机上出问题时，用户可以直接用
+  // 「文件」App 把这个日志拷出来，不必依赖 Xcode / Safari 远程调试。
+  await DebugLog.init();
+  // 全局异常兜底：只要有任何未捕获异常，日志里一定留下痕迹，
+  // 这样“白屏”时至少有据可查，而不是只能猜。
+  FlutterError.onError = (details) {
+    FlutterError.presentError(details);
+    DebugLog.append('❌ FlutterError: ${details.exception}\n${details.stack}');
+  };
+  PlatformDispatcher.instance.onError = (error, stack) {
+    DebugLog.append('❌ 未捕获异步异常: $error\n$stack');
+    return true; // 已处理，避免重复上报
+  };
   // 《NeetAndAngel》是 1280x720 的横屏 galgame，直接锁死横屏并隐藏状态栏。
   await SystemChrome.setPreferredOrientations(const [
     DeviceOrientation.landscapeLeft,
@@ -103,6 +119,17 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   /// 所以结果要显式展示，而不是只打一行日志。
   TreeDiff? _migrationDiff;
 
+  /// 每次重新启动本地服务都会 +1，用作 WebView 的 key。
+  ///
+  /// 这一点对“迁移后白屏”很关键：InAppWebView 的 `initialUrlRequest`
+  /// **只在创建时生效**，如果 Flutter 复用了旧的 element（widget 类型相同、
+  /// 只是 URL 变了），它不会重新加载，页面就会停在旧的（服务已停的）状态上。
+  /// 用 key 强制换实例，服务一重启就必定拿到一个全新的 WebView。
+  int _webViewGeneration = 0;
+
+  /// 调试日志的末尾片段，供面板在设备上直接查看（不必连电脑）。
+  String? _logTail;
+
   @override
   void initState() {
     super.initState();
@@ -137,10 +164,13 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     LocalServer? server;
     try {
       final root = await resolveGameRoot();
+      DebugLog.append('资源解析结果: $root');
       // 先确保上一个实例已释放，否则重试时 8123 会「被自己占用」而退化端口。
       await _server?.stop();
-      server = LocalServer(root.directory, logger: debugPrint);
+      server = LocalServer(root.directory, logger: DebugLog.append);
       final port = await server.start(preferredPort: kPreferredPort);
+      DebugLog.append('本地服务已启动，端口 $port'
+          '${server.usedFallbackPort ? '（$kPreferredPort 被占用，已退化）' : ''}');
       if (!mounted) {
         await server.stop();
         return;
@@ -154,14 +184,16 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         throw StateError('本地服务已在端口 $port 启动，但自检失败：$checkFailure');
       }
 
-      debugPrint('[NeetAndAngel] 资源根目录 : $root');
-      debugPrint('[NeetAndAngel] 本地服务   : http://127.0.0.1:$port');
-      debugPrint('[NeetAndAngel] 存档 origin: http://127.0.0.1:$port（须跨启动稳定）');
-      debugPrint('[NeetAndAngel] 启动自检   : index.html 可正常获取');
+      DebugLog.append('资源根目录 : $root');
+      DebugLog.append('本地服务   : http://127.0.0.1:$port');
+      DebugLog.append('存档 origin: http://127.0.0.1:$port（须跨启动稳定）');
+      DebugLog.append('启动自检   : index.html 可正常获取');
 
       setState(() {
         _server = server;
         _root = root;
+        // 新服务 ⇒ 新一代 WebView。必须递增，理由见 _webViewGeneration 注释。
+        _webViewGeneration += 1;
         _stage = _Stage.ready;
       });
       if (server.usedFallbackPort) {
@@ -179,7 +211,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         unawaited(_offerProvisioning());
       }
     } catch (error, stackTrace) {
-      debugPrint('[NeetAndAngel] 启动失败: $error\n$stackTrace');
+      DebugLog.append('❌ 启动失败: $error\n$stackTrace');
       await server?.stop();
       if (!mounted) return;
       setState(() {
@@ -303,6 +335,88 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     }
   }
 
+  /// 注入到每个文档开头的调试钩子：把 JS 侧的异常与 console 输出转发到 Dart。
+  ///
+  /// 为什么需要它：引擎起不来时线索往往只在 JS 侧，而 WKWebView 的控制台在
+  /// 真机上不方便看。转发过来就能写进 Documents 里的日志文件。
+  static final UserScript _debugUserScript = UserScript(
+    injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+    source: '''
+(function () {
+  function send(level, text) {
+    try {
+      window.flutter_inappwebview.callHandler('debugLog', level + ' | ' + text);
+    } catch (e) { /* 桥还没就绪就算了，绝不能因此再抛一次 */ }
+  }
+  window.addEventListener('error', function (e) {
+    send('JS-ERROR', (e.message || '') + ' @ ' + (e.filename || '?') + ':' + (e.lineno || 0) +
+      (e.error && e.error.stack ? ' | stack: ' + e.error.stack : ''));
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    send('JS-REJECT', String(e.reason));
+  });
+  var originalError = console.error;
+  console.error = function () {
+    send('console.error', Array.prototype.map.call(arguments, String).join(' '));
+    return originalError.apply(console, arguments);
+  };
+  send('boot', 'JS 钩子已装 | UA=' + navigator.userAgent);
+})();
+''',
+  );
+
+  /// 页面加载后分几次探引擎状态，写进日志。
+  ///
+  /// 这是定位「白屏」最有价值的一条数据，因为它能把故障层一刀切开：
+  ///   · TYRANO 根本没挂上 ⇒ 引擎脚本没跑起来（脚本 404 / JS 报错）；
+  ///   · 挂上了但没画面   ⇒ 问题在渲染或后续资源加载。
+  /// 两种情况排查方向完全不同，所以先把这一条拿到手。
+  Future<void> _probeEngineState(InAppWebViewController controller) async {
+    var elapsed = 0;
+    for (final point in const <int>[3, 10, 20]) {
+      await Future<void>.delayed(Duration(seconds: point - elapsed));
+      elapsed = point;
+      if (!mounted) return;
+      try {
+        final result = await controller.evaluateJavascript(source: '''
+(function () {
+  var out = {};
+  out.url = location.href;
+  out.title = document.title;
+  out.tyrano = typeof window.TYRANO;
+  out.bodyChildren = document.body ? document.body.children.length : -1;
+  out.bodyHtmlLength = document.body ? document.body.innerHTML.length : -1;
+  var base = document.getElementById('tyrano_base');
+  out.baseChildren = base ? base.childElementCount : -1;
+  try {
+    if (window.TYRANO && TYRANO.kag) {
+      out.scenario = TYRANO.kag.stat ? TYRANO.kag.stat.current_scenario : null;
+      out.layer = TYRANO.kag.layer ? 'ok' : 'missing';
+    }
+  } catch (e) { out.error = String(e); }
+  return JSON.stringify(out);
+})();
+''');
+        DebugLog.append('引擎状态(${point}s): $result');
+      } catch (error) {
+        DebugLog.append('引擎状态(${point}s) 探测失败: $error');
+      }
+    }
+  }
+
+  /// 手动重新加载游戏（面板里的逃生口：白屏时不必重装 App）。
+  Future<void> _reloadGame() async {
+    DebugLog.append('用户手动触发重新加载游戏');
+    final controller = _controller;
+    if (controller == null) {
+      // WebView 还没建起来：直接重跑一次启动流程。
+      await _boot();
+      return;
+    }
+    await controller.reload();
+    unawaited(_probeEngineState(controller));
+  }
+
   /// 重新统计占用与「是否需要迁移」。只在展开面板时调用。
   Future<void> _refreshInventory() async {
     if (_measuring) return;
@@ -315,10 +429,12 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         source: sites.bundled,
         target: sites.shared,
       ).needed;
+      final logTail = await DebugLog.read(maxCharacters: 3000);
       if (!mounted) return;
       setState(() {
         _inventory = inventory;
         _needsProvisioning = needed;
+        _logTail = logTail;
       });
     } catch (error) {
       debugPrint('[NeetAndAngel] 统计资源占用失败: $error');
@@ -394,7 +510,8 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                     // 可操作提示：只有这一小块区域可点，其余照常传给游戏。
                     : _NoticeBanner(
                         text: _notice!,
-                        onTap: () {                          final action = _noticeAction;
+                        onTap: () {
+                          final action = _noticeAction;
                           _noticeTimer?.cancel();
                           setState(() {
                             _notice = null;
@@ -421,7 +538,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                 measuring: _measuring,
                 migrationDiff: _migrationDiff,
                 needsProvisioning: _needsProvisioning,
+                logTail: _logTail,
                 onRefresh: _refreshInventory,
+                onReload: () => unawaited(_reloadGame()),
                 onMigrate: () {
                   setState(() => _panelOpen = false);
                   unawaited(_startProvisioning());
@@ -460,11 +579,30 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   }
 
   Widget _buildWebView(int port) {
+    // key 绑定到 _webViewGeneration：服务一重启就换代，强制新建一个
+    // InAppWebView。理由见 _webViewGeneration 的字段注释。
     return InAppWebView(
+      key: ValueKey<int>(_webViewGeneration),
       initialUrlRequest: URLRequest(
         url: WebUri('http://127.0.0.1:$port/index.html'),
       ),
-      onWebViewCreated: (controller) => _controller = controller,
+      // 把 JS 侧的错误转发到 Dart 日志（细节见 _debugUserScript 的注释）。
+      initialUserScripts:
+          UnmodifiableListView<UserScript>(<UserScript>[_debugUserScript]),
+      onWebViewCreated: (controller) {
+        _controller = controller;
+        controller.addJavaScriptHandler(
+          handlerName: 'debugLog',
+          callback: (arguments) {
+            DebugLog.append('🌐 ${arguments.isEmpty ? '' : arguments.first}');
+            return null;
+          },
+        );
+        DebugLog.append(
+          'WebView 已创建（第 $_webViewGeneration 代），准备加载 '
+          'http://127.0.0.1:$port/index.html',
+        );
+      },
       initialSettings: InAppWebViewSettings(
         javaScriptEnabled: true,
         // localStorage 存档必需（Config.tjs 的 configSave 已改为 webstorage）。
@@ -473,7 +611,12 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         // 的自动播放策略拦下，表现是画面正常但完全没有声音。
         mediaPlaybackRequiresUserGesture: false,
         allowsInlineMediaPlayback: true,
-        useShouldOverrideUrlLoading: true,
+        // 刻意**不**设 useShouldOverrideUrlLoading。
+        //
+        // 它会让 iOS 把导航交给 WKNavigationDelegate 的 decidePolicyFor 分支，
+        // 而本工程并没有实现 shouldOverrideUrlLoading 回调。这个组合会让首次
+        // 导航被拦掉，症状恰好是「Flutter 界面正常、WebView 一片白、
+        // 且没有任何错误回调」——不设它就走默认放行，也不需要这个能力。
         supportZoom: false,
         verticalScrollBarEnabled: false,
         horizontalScrollBarEnabled: false,
@@ -481,17 +624,29 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         // iOS 16.4+ 可让 Safari「开发 → [设备] → 页面」直接连上控制台。
         isInspectable: true,
       ),
-      onLoadStop: (controller, url) {
-        debugPrint('[NeetAndAngel] 页面加载完成: $url');
+      onLoadStart: (controller, url) {
+        DebugLog.append('页面开始加载: $url');
       },
-      onConsoleMessage: (controller, message) {
-        // 保留 JS 控制台输出：很多「没声音/黑屏」的线索只在 JS 侧。
-        if (kDebugMode) {
-          debugPrint('[web/${message.messageLevel}] ${message.message}');
+      onLoadStop: (controller, url) {
+        DebugLog.append('页面加载完成: $url');
+        // 探引擎状态：判断“白屏是引擎没起来还是渲染没出来”靠的就是它。
+        unawaited(_probeEngineState(controller));
+      },
+      onProgressChanged: (controller, progress) {
+        // 只记 25% 的台阶，避免刷屏。
+        if (progress > 0 && progress % 25 == 0) {
+          DebugLog.append('加载进度: $progress%');
         }
       },
+      onConsoleMessage: (controller, message) {
+        // 全部记入文件日志（原来只在 kDebugMode 打控制台）：
+        // “没声音/黑屏”的线索往往只在 JS 侧，而真机上控制台不方便看。
+        DebugLog.append('[web/${message.messageLevel}] ${message.message}');
+      },
       onReceivedError: (controller, request, error) {
-        debugPrint('[NeetAndAngel] 请求失败 ${request.url} :: ${error.description}');
+        DebugLog.append(
+          '❌ 请求失败 ${request.url} :: ${error.type} :: ${error.description}',
+        );
         // 主框架（也就是 index.html 本身）加载失败是致命的：画面会停在
         // 一片空白，而日志在真机上不容易看。这里把它转成一个带排查指引的
         // 错误页，把「静默白屏」变成「看得懂的报错」。
@@ -515,8 +670,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       onReceivedHttpError: (controller, request, errorResponse) {
         // 404 是这里最有价值的信号：多半是某个 .m4a 没转出来，
         // 或 .webm 的 MIME 不对（后者通常连报错都没有）。
-        debugPrint(
-          '[NeetAndAngel] HTTP ${errorResponse.statusCode} ${request.url}',
+        DebugLog.append(
+          '❌ HTTP ${errorResponse.statusCode} ${request.url}'
+          '${(request.isForMainFrame ?? false) ? '（主文档！）' : ''}',
         );
       },
     );
@@ -568,7 +724,9 @@ class ResourcePanel extends StatelessWidget {
     required this.measuring,
     required this.migrationDiff,
     required this.needsProvisioning,
+    required this.logTail,
     required this.onRefresh,
+    required this.onReload,
     required this.onMigrate,
     required this.onClose,
   });
@@ -577,7 +735,13 @@ class ResourcePanel extends StatelessWidget {
   final bool measuring;
   final TreeDiff? migrationDiff;
   final bool needsProvisioning;
+
+  /// 调试日志的末尾片段。直接显示在面板里，这样在手机上不用连电脑
+  /// 也能看到发生了什么（也可以去「文件」App 把整个日志文件拷出来）。
+  final String? logTail;
+
   final Future<void> Function() onRefresh;
+  final VoidCallback onReload;
   final VoidCallback onMigrate;
   final VoidCallback onClose;
 
@@ -585,6 +749,9 @@ class ResourcePanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final data = inventory;
     final diff = migrationDiff;
+    // 提升到局部变量：Dart 的字段提升只对「私有 final」字段生效，
+    // 公开字段经过 null 检查后仍不会被提升，直接用会报类型错误。
+    final log = logTail;
     return ColoredBox(
       color: Colors.black.withValues(alpha: 0.72),
       child: Center(
@@ -617,6 +784,10 @@ class ResourcePanel extends StatelessWidget {
                       TextButton(
                         onPressed: measuring ? null : () => unawaited(onRefresh()),
                         child: Text(measuring ? '统计中…' : '重新统计'),
+                      ),
+                      TextButton(
+                        onPressed: onReload,
+                        child: const Text('重新加载游戏'),
                       ),
                       TextButton(onPressed: onClose, child: const Text('关闭')),
                     ],
@@ -715,6 +886,46 @@ class ResourcePanel extends StatelessWidget {
                         style: TextStyle(fontSize: 12, color: Colors.white70, height: 1.7),
                       ),
                     ],
+                  ],
+                  if (log != null) ...[
+                    const SizedBox(height: 14),
+                    const Divider(height: 1, color: Colors.white24),
+                    const SizedBox(height: 10),
+                    const Text(
+                      '调试日志',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    SelectableText(
+                      '文件位置：${DebugLog.path}\n'
+                      '（也可在「文件」App → 本 App 的文件夹里直接拷出）',
+                      style: const TextStyle(fontSize: 10.5, color: Colors.white54, height: 1.4),
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      width: double.infinity,
+                      constraints: const BoxConstraints(maxHeight: 190),
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: Colors.black38,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: SingleChildScrollView(
+                        child: SelectableText(
+                          log,
+                          style: const TextStyle(
+                            fontSize: 10,
+                            height: 1.35,
+                            fontFamily: 'Menlo',
+                            color: Colors.white70,
+                          ),
+                        ),
+                      ),
+                    ),
                   ],
                 ],
               ),

@@ -166,15 +166,14 @@ class LocalServer {
     try {
       // 只服务静态读取，其它动词一律拒绝（LocalServer 不是通用服务端）。
       if (request.method != 'GET' && request.method != 'HEAD') {
-        request.response.statusCode = HttpStatus.methodNotAllowed;
         request.response.headers.set(HttpHeaders.allowHeader, 'GET, HEAD');
-        await request.response.close();
+        await _fail(request, HttpStatus.methodNotAllowed);
         return;
       }
 
       final path = resolveRequestPath(request.uri.path);
       if (path == null) {
-        await _respond(request.response, HttpStatus.forbidden);
+        await _fail(request, HttpStatus.forbidden);
         return;
       }
       // 内置探活端点：供 onAppResumed 判断监听是否还活着。
@@ -204,16 +203,25 @@ class LocalServer {
         }
       }
       if (target == null) {
-        await _respond(request.response, HttpStatus.notFound);
+        // 404 一定要记：引擎拉不到某个资源时，往往就是它导致的黑屏/无声，
+        // 而浏览器侧不一定报错。这是排查“资源路径不对”的第一手证据。
+        await _fail(request, HttpStatus.notFound);
         return;
       }
       if (matchedPath != candidates.first) {
         logger?.call('[LocalServer] 扩展名回退: ${candidates.first} -> $matchedPath');
       }
       await _serveFile(request, target);
-    } catch (_) {
-      await _respond(request.response, HttpStatus.internalServerError);
+    } catch (error) {
+      logger?.call('[LocalServer] 处理 ${request.uri.path} 时异常: $error');
+      await _fail(request, HttpStatus.internalServerError);
     }
+  }
+
+  /// 回错误响应，并把该错误记入日志。
+  Future<void> _fail(HttpRequest request, int status) async {
+    logger?.call('[LocalServer] $status ${request.method} ${request.uri.path}');
+    await _respond(request.response, status);
   }
 
   /// 把请求 URL 规整成以 `/` 开头的站内相对路径；越权路径返回 null。
