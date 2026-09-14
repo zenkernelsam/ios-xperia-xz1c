@@ -23,6 +23,13 @@ import 'resource_provisioner.dart';
 /// 「存档 / 读档」跨启动可见（交接文档 §7.4 / §11 的头号坑）。
 const int kPreferredPort = 8123;
 
+/// 是否总是显示右上角的资源管理入口。
+///
+/// 调试阶段取 true：出问题时入口必须拿得到（白屏时尤其如此）。
+/// 将来想让游戏画面完全干净，改成 false 即可——那时退化为
+/// “仅在跑包内资源、或引擎没起来时显示”。
+const bool kAlwaysShowPanelEntry = true;
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // 日志尽早初始化：后面每一步都要往里写。真机上出问题时，用户可以直接用
@@ -137,6 +144,13 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   /// 用它把设置入口在“出问题时”也显出来：否则单跑精简包时入口是隐藏的，
   /// 一旦白屏，用户就既看不到日志、也点不到「重新加载游戏」。
   bool _engineLooksBroken = false;
+
+  /// 网页内容进程被系统回收的次数。
+  ///
+  /// WKWebView 的网页内容跑在**独立进程**里，iOS 在内存吃紧时会直接把它杀掉，
+  /// 而宿主 App 毫无感觉——表现就是「玩着玩着画面突然黑了，但 Flutter
+  /// 界面（例如右上角入口）仍然正常」。这时页面已经死了，只能重新加载。
+  int _contentProcessDeaths = 0;
 
   @override
   void initState() {
@@ -406,8 +420,10 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
 })();
 ''');
         DebugLog.append('引擎状态(${point}s): $result');
-        // 探测结果同时用来判断“引擎到底起没起来”。
-        // 这是自己判断、不依赖用户描述的“白屏”检测：TYRANO 没挂上就是没起来。
+        // 引擎状态探测结果同时用来判断“引擎到底起没起来”。
+        // 这是自己判断、不依赖用户描述的“白屏”检测。
+        // 注：入口现在常显了，这个标志不再是入口的开关条件，但探测本身
+        // 仍然是最有价值的诊断数据，所以保留。
         if (result is String) {
           try {
             final decoded = jsonDecode(result) as Map<String, dynamic>;
@@ -423,6 +439,19 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       } catch (error) {
         DebugLog.append('引擎状态(${point}s) 探测失败: $error');
       }
+    }
+  }
+
+  /// 把完整日志复制到剪贴板。
+  ///
+  /// 比起让用户在小小的选区里长按全选，一下点完直接粘贴要实用得多——
+  /// 日志动辄上千行，手选在手机上几乎不可行。
+  Future<void> _copyLogToClipboard() async {
+    final text = await DebugLog.readAll();
+    await Clipboard.setData(ClipboardData(text: text));
+    DebugLog.append('已把日志（${text.length} 字符）复制到剪贴板');
+    if (mounted) {
+      _showNotice('日志已复制（${text.length} 字符）。直接粘贴到聊天/备忘录即可发出。', seconds: 6);
     }
   }
 
@@ -544,15 +573,16 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                       ),
               ),
             ),
-          // 资源管理入口：两种情况出现——
-          //   1. 当前跑的是包内资源（真的存在“包内 + Documents 两份重复”，
-          //      迁移与“换精简包”的引导才有意义）；
-          //   2. 引擎没起来（此时界面多半是白屏，必须让用户能打开面板看日志、
-          //      点一次「重新加载游戏」）。
-          // 换成精简包且引擎正常后两者都不成立，入口自然消失，
-          // 游戏界面就重新变回干净的全屏。
+          // 资源管理入口。
+          //
+          // 现在**常显**：调试阶段入口藏起来反而碍事（尤其单跑精简包、引擎又正常时
+          // 原来会隐藏，一旦出问题就既看不到日志也点不到重载）。
+          // 想回到“干净全屏”时把 kAlwaysShowPanelEntry 改为 false 即可，
+          // 那时会退化为“仅在跑包内资源或引擎没起来时显示”。
           if (_stage == _Stage.ready &&
-              ((_root?.isBundled ?? false) || _engineLooksBroken))
+              (kAlwaysShowPanelEntry ||
+                  (_root?.isBundled ?? false) ||
+                  _engineLooksBroken))
             Positioned(
               top: 6,
               right: 8,
@@ -568,6 +598,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                 logTail: _logTail,
                 onRefresh: _refreshInventory,
                 onReload: () => unawaited(_reloadGame()),
+                onCopyLog: _copyLogToClipboard,
                 onMigrate: () {
                   setState(() => _panelOpen = false);
                   unawaited(_startProvisioning());
@@ -702,7 +733,56 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           '${(request.isForMainFrame ?? false) ? '（主文档！）' : ''}',
         );
       },
+      // 画面“突然变黑”的头号原因：iOS 在内存吃紧时直接终止网页内容进程。
+      // 宿主 App 不会收到任何 error 回调，只能靠这个专用回调发现。
+      onWebContentProcessDidTerminate: (controller) {
+        _contentProcessDeaths += 1;
+        DebugLog.append(
+          '⚠️ 网页内容进程被系统回收（第 $_contentProcessDeaths 次）。'
+          'iOS 在内存吃紧时会直接终止它，宿主 App 不会收到 error 回调。',
+        );
+        if (_contentProcessDeaths <= 3) {
+          DebugLog.append('→ 自动重新加载页面以期恢复');
+          unawaited(_recoverFromContentProcessDeath(controller));
+          return;
+        }
+        // 连续多次被杀说明这台设备上确实撑不住。此时再自动重载只会把用户
+        // 困在“黑屏 → 重载 → 又黑屏”的循环里，所以改成显式告知并停手。
+        if (mounted) {
+          setState(() {
+            _stage = _Stage.failed;
+            _failure = '游戏画面反复被系统回收（已 $_contentProcessDeaths 次）。\n\n'
+                '原因：iOS 在内存吃紧时会直接终止网页内容进程。本作素材以全屏图片为主，\n'
+                '连续浏览多个场景后容易触发。\n\n'
+                '可以这样做：\n'
+                '  1. 勤用游戏内的「存档」；被回收后用「继续游戏」接着玩；\n'
+                '  2. 关掉后台其它 App 再重开本游戏；\n'
+                '  3. 详细记录见 Documents/NeetAndAngel-debug.log。';
+          });
+        }
+      },
     );
+  }
+
+  /// 内容进程被回收后的恢复：先 reload，失败则重新加载入口 URL。
+  Future<void> _recoverFromContentProcessDeath(
+    InAppWebViewController controller,
+  ) async {
+    try {
+      await controller.reload();
+    } catch (error) {
+      DebugLog.append('自动重载失败（$error），改为重新加载入口 URL');
+      final port = _server?.port ?? kPreferredPort;
+      try {
+        await controller.loadUrl(
+          urlRequest: URLRequest(
+            url: WebUri('http://127.0.0.1:$port/index.html'),
+          ),
+        );
+      } catch (secondError) {
+        DebugLog.append('重新加载入口 URL 也失败: $secondError');
+      }
+    }
   }
 }
 
@@ -754,6 +834,7 @@ class ResourcePanel extends StatelessWidget {
     required this.logTail,
     required this.onRefresh,
     required this.onReload,
+    required this.onCopyLog,
     required this.onMigrate,
     required this.onClose,
   });
@@ -769,6 +850,10 @@ class ResourcePanel extends StatelessWidget {
 
   final Future<void> Function() onRefresh;
   final VoidCallback onReload;
+
+  /// 把完整日志复制到剪贴板。
+  final VoidCallback onCopyLog;
+
   final VoidCallback onMigrate;
   final VoidCallback onClose;
 
@@ -933,6 +1018,13 @@ class ResourcePanel extends StatelessWidget {
                       style: const TextStyle(fontSize: 10.5, color: Colors.white54, height: 1.4),
                     ),
                     const SizedBox(height: 8),
+                    // 一下点完直接粘贴，比在手机上手动长按全选实用得多。
+                    OutlinedButton.icon(
+                      onPressed: onCopyLog,
+                      icon: const Icon(Icons.copy_all_outlined, size: 16),
+                      label: const Text('复制完整日志'),
+                    ),
+                    const SizedBox(height: 10),
                     Container(
                       width: double.infinity,
                       constraints: const BoxConstraints(maxHeight: 190),

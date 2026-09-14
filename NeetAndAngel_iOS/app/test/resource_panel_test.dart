@@ -43,6 +43,7 @@ void main() {
     bool needsProvisioning = false,
     bool measuring = false,
     String? logTail,
+    VoidCallback? onCopyLog,
   }) =>
       wrap(
         ResourcePanel(
@@ -53,6 +54,7 @@ void main() {
           logTail: logTail,
           onRefresh: () async {},
           onReload: () {},
+          onCopyLog: onCopyLog ?? () {},
           onMigrate: () {},
           onClose: () {},
         ),
@@ -185,6 +187,26 @@ void main() {
     expect(find.textContaining('文件位置：'), findsOneWidget);
     // 日志内容本身也要渲染出来，否则这个区等于白加。
     expect(find.textContaining('引擎状态(3s)'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('点「复制完整日志」会回调（一下点完直接粘贴，比手选实用）', (tester) async {
+    var copied = 0;
+    await tester.pumpWidget(panel(
+      inventory: GameInventory(
+        bundled: usage(6084, 3650000000),
+        shared: usage(0, 0),
+        saveBytes: null,
+      ),
+      logTail: '10:00:01.000  示例日志',
+      onCopyLog: () => copied += 1,
+    ));
+
+    expect(find.text('复制完整日志'), findsOneWidget);
+    await tester.tap(find.text('复制完整日志'));
+    await tester.pumpAndSettle();
+
+    expect(copied, 1);
     expect(tester.takeException(), isNull);
   });
 

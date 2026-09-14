@@ -67,6 +67,21 @@ class DebugLog {
     unawaited(_flush());
   }
 
+  /// 把整个日志读回来（“复制日志”按钮用）。
+  ///
+  /// 与 [read] 的区别：这个不截断。文件本身有 1 MiB 上限，
+  /// 所以一次全读回内存是安全的。
+  static Future<String> readAll() async {
+    final file = _file;
+    if (file == null) return '(日志未初始化)';
+    try {
+      if (!await file.exists()) return '(日志文件不存在)';
+      return await file.readAsString();
+    } catch (error) {
+      return '(读取日志失败: $error)';
+    }
+  }
+
   /// 把当前日志读回来（给面板展示用，只取末尾部分）。
   static Future<String> read({int maxCharacters = 4000}) async {
     final file = _file;
@@ -112,14 +127,21 @@ class DebugLog {
         final batch = _pending.join('\n');
         _pending.clear();
         try {
-          if (await file.length() > maxBytes) {
+          // 注意：`File.length()` 在**文件不存在时会抛异常**，必须先 exists()。
+          // 第一版漏了这一步，异常被下面的 catch 吞掉后直接 return，
+          // 结果是「首批日志被丢弃、文件永远建不出来」——真机上的表现就是
+          // 功能都正常、但 Documents 里根本没有日志文件。
+          final existing = await file.exists() ? await file.length() : 0;
+          var prefix = '';
+          if (existing > maxBytes) {
             await file.delete();
-            await file.writeAsString(
-              '${_stamp()}  日志超过 ${maxBytes ~/ 1024} KiB，已重建\n',
-              flush: true,
-            );
+            prefix = '${_stamp()}  日志超过 ${maxBytes ~/ 1024} KiB，已重建\n';
           }
-          await file.writeAsString('$batch\n', mode: FileMode.append, flush: true);
+          await file.writeAsString(
+            '$prefix$batch\n',
+            mode: FileMode.append,
+            flush: true,
+          );
         } catch (_) {
           // 单次写失败就放弃这一批，不重试、不上抛。
           return;
