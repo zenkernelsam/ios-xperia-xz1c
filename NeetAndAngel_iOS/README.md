@@ -1,0 +1,184 @@
+# NeetAndAngel · Flutter iOS 移植工程
+
+把 **TyranoScript V5.20** 制作的 HTML5 Galgame《NeetAndAngel》封装成一个
+**Flutter iOS App（内嵌 WKWebView + 本地 HTTP 服务器）**，产出**未签名 IPA**，
+用于 **iOS 18 + SideStore + LiveContainer（JIT-Less）** 离线运行。
+
+- 权威依据：`~/Desktop/072 Project_NeetAndAngel/iOS_Handover_NeetAndAngel.md`
+- 本工程的实现细节、与交接文档的**偏离及理由**：见 [`docs/DECISION_LOG.md`](docs/DECISION_LOG.md)
+- 逐步验收证据：见 [`docs/VERIFICATION_REPORT.md`](docs/VERIFICATION_REPORT.md)
+
+---
+
+## 目录结构
+
+```
+NeetAndAngel_iOS/                 ← 主工作区（Patch 仓库内，其余目录不受影响）
+├── app/                          Flutter 工程（iOS only）
+│   ├── lib/
+│   │   ├── game_root.dart        游戏资源根目录解析（随包内置 / 文件共享 双支持）
+│   │   ├── local_server.dart     本地 HTTP 服务，完整 Range 语义（**纯 Dart**，可独立运行）
+│   │   └── main.dart             WebView 外壳（横屏锁定、自动播放、启动自检、错误页）
+│   ├── tool/serve_game.dart      验收用：单独拉起真实 LocalServer 供浏览器测试
+│   ├── test/local_server_test.dart  14 项 Range/MIME/安全集成测试
+│   └── ios/Runner/               Info.plist + AppDelegate（音频会话、bundle 通道）
+├── game/                         【gitignore】解包后的游戏本体（约 6.9GB）
+├── tools/
+│   ├── asar_tool.py              asar 精确解包 / 全量哈希校验
+│   ├── transcode_audio.py        ogg → m4a 并行转码（断点续跑）
+│   ├── transcode_audio.sh        交接文档原版脚本（macOS 上不可用，仅存档）
+│   ├── add_game_folder_reference.rb  脚本化挂载/摘除 game/ 文件夹引用
+│   ├── build_ipa.sh              打包未签名 IPA（含打包前产物校验）
+│   ├── audit_serving.py          全量服务审计（逐个文件 HEAD）
+│   ├── audit_media.py            媒体编解码审计（webm 逐个 ffprobe + m4a 配对）
+│   ├── browser_smoke.mjs         浏览器冒烟（iOS Safari UA + 引擎状态探测）
+│   └── browser_gameplay.mjs      深度验证（真玩 + 真存档 + 刷新持久化）
+├── dist/                         【gitignore】IPA 产物 + 验证截图
+└── docs/                         决策记录、验收报告、构建日志
+```
+
+## 产物
+
+| 文件 | 体积 | 说明 |
+|---|---|---|
+| `dist/NeetAndAngel.ipa` | **6.2 GB** | 含 `game/` 资源，导入即玩，无需任何手动操作 |
+| `dist/NeetAndAngel-lite.ipa` | **18 MB** | 不含资源，`game/` 需自行拷入 App 的 Documents |
+
+两者是**同一份二进制**，只是资源是否随包。App 会在运行时按
+`Bundle.main/game` → `Documents/game` 的顺序自动找资源，所以两个包都能用。
+
+## 部署（iOS 18 + SideStore + LiveContainer）
+
+两份 IPA 的 **`CFBundleIdentifier` 完全相同**（`com.local.neetAndAngel`），
+所以它们是**同一个 App**：覆盖安装不会新建 App，也不会丢掉数据容器
+（Documents 目录与 localStorage 存档都在数据容器里，会保留）。
+
+区别只有一处：完整包把 `game/` 放在 **App 包内**，精简包没有。
+
+> 这一点决定了更新流程：**覆盖安装会整体替换 App 包，包内的 `game/` 会随旧包一起消失。**
+> 真正能跨更新活下来的只有两处：**App 的 Documents 目录**和 **localStorage 存档**。
+
+### 路线 A：精简包 + 一次性拷资源（推荐，磁盘占用少一半）
+
+1. LiveContainer →「通过 IPA 文件安装」→ `dist/NeetAndAngel-lite.ipa`（18MB，几秒完成）。
+2. 把本目录的 `game/` 整个文件夹拷进 App 的 Documents：
+   Finder → 设备 → 文件共享（或 文件App → 我的 iPhone → NeetAndAngel）。
+   `UIFileSharingEnabled` 已在 Info.plist 打开，该目录可见。
+3. 启动即玩。之后每次更新只装精简包（18MB），资源与存档都保留。
+
+### 路线 B：先装完整包，再让它自己迁移（无需连电脑）
+
+1. 装 `dist/NeetAndAngel.ipa`（6.2GB），启动即玩。
+2. 游戏正常进入后，屏幕顶部会出现一条提示：
+   **「当前使用内置资源。点此迁移到 Documents…」** —— 点它。
+   迁移约 6.9GB，几分钟，只需做一次；中途取消不会白干（支持续跑）。
+3. 完成后，再用 `--lite` 包覆盖安装就不会丢资源。
+
+> **必须「趁现在」迁移**：只有全资源包还装着的时候，包内才有源可拷。
+> 一旦先用精简包覆盖上去，包内资源已随旧包消失，就无可挽回了。
+
+### 出更新包时递增 build number
+
+完整包与精简包的 `CFBundleVersion` 默认相同。部分安装器会把
+「同包名 + 同版本」当成无事可做而跳过，所以每次要覆盖安装时递增一次：
+
+```bash
+cd app && flutter build ios --release --no-codesign && cd ..
+./tools/build_ipa.sh --lite --build-number 3    # 每次 +1
+```
+
+打包脚本会打印每份 IPA 的「标识 / 版本 / 构建号」，便于确认两份是同一个 App。
+
+### 注意：如果游戏资源本身有更新
+
+`game/` 是内容数据，一般只改代码（Dart / 原生）而不改资源。
+但若确实换了资源，Documents 里的旧副本会拦住新资源：需要**删除
+Documents/game 后重新迁移**，或改用全资源包安装。
+
+### 其他
+
+- 本 App 是纯 WKWebView 外壳，**不需要 JIT**，无需「带 JIT 启动」。
+- 若资源找不到，App 会显示失败页并**列出所有搜索过的路径与各自缺失项**。
+
+## 从零重建
+
+```bash
+# 0) 环境：Flutter / Xcode / CocoaPods / ffmpeg
+#    本机 Xcode 的 xcode-select 指向 CommandLineTools，
+#    因此所有涉及 Xcode 的命令都需要显式指定 DEVELOPER_DIR：
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+
+# 1) 解包游戏本体（约 6.9GB 落到 game/）
+#    注意：不要用 `npx @electron/asar extract`，理由见 docs/DECISION_LOG.md
+python3 tools/asar_tool.py info    "/Users/ciscohe/Desktop/072 Project_NeetAndAngel/resources/app.asar"
+python3 tools/asar_tool.py extract "/Users/ciscohe/Desktop/072 Project_NeetAndAngel/resources/app.asar" game --force
+python3 tools/asar_tool.py verify  "/Users/ciscohe/Desktop/072 Project_NeetAndAngel/resources/app.asar" game
+
+# 2) 音频转码 ogg → m4a（约 10 分钟；可中断重跑）
+python3 tools/transcode_audio.py game --jobs 6
+
+# 3) 存档方式已改为 webstorage（game/data/system/Config.tjs，已在本目录内改好）
+
+# 4) 挂载资源文件夹引用（幂等）
+ruby tools/add_game_folder_reference.rb add
+
+# 5) 构建 + 打包
+cd app && flutter build ios --release --no-codesign && cd ..
+./tools/build_ipa.sh --both
+```
+
+## 本机验证（无真机）
+
+全部可重复执行；浏览器部分需要先单独拉起真实 LocalServer。
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+cd app
+
+# 1) 静态分析 + 单元/集成测试
+flutter analyze && flutter test
+
+# 2) 拉起真实 LocalServer（另开一个终端；端口写入 /tmp/neetandangel_serve_port）
+dart run tool/serve_game.dart ../game 8123
+```
+
+```bash
+# 3) 全量服务审计（逐文件 HEAD，验 MIME/长度/Range）
+python3 tools/audit_serving.py game --port 8123
+
+# 4) 媒体编解码审计（webm 逐个 ffprobe + ogg↔m4a 配对）
+python3 tools/audit_media.py game
+
+# 5) 浏览器冒烟（iOS Safari UA；验引擎启动、改写链路、编解码）
+#    需 playwright-core：mkdir -p /tmp/pw && cd /tmp/pw && npm i playwright-core
+node tools/browser_smoke.mjs --port 8123
+
+# 6) 深度验证（真玩 + 真存档 + 刷新持久化；约 2 分钟）
+node tools/browser_gameplay.mjs --port 8123
+```
+
+验证结果与诚实边界见 [`docs/VERIFICATION_REPORT.md`](docs/VERIFICATION_REPORT.md)。
+截图产物在 `dist/smoke/`。
+
+## 为什么需要这些"额外"的东西
+
+| 组件 | 不这么做会怎样 |
+|---|---|
+| **本地 HTTP 服务** | 引擎用 XHR 读 `.ks`/CSV，`file://` 下被 WKWebView 同源策略拦掉，游戏直接起不来 |
+| **完整 Range 语义** | `<video>` 无法边播边拖，表现是**黑屏/无声且控制台零报错** |
+| **固定端口 8123** | localStorage 按 origin 隔离，端口一变存档就"凭空消失" |
+| **音频转 m4a** | iOS 18 不支持 Ogg Vorbis，BGM/语音全哑（引擎会自动把 `.ogg` 改写成 `.m4a`） |
+| **AVAudioSession = .playback** | 默认类别遵循侧边静音拨杆，拨杆一开全部无声且无任何报错 |
+| **横屏锁定与状态栏隐藏** | 竖屏会拉伸变形，旋转会触发 WKWebView 重排 |
+| **启动自检 + 主框架错误页** | 真机上的静默白屏（资源路径错 / ATS 拦截）无法远程排查，变成可见报错 |
+
+## 已知限制
+
+- **未经真机验证**。本目录内所有验收均为构建期/静态/单元测试层面，
+  iOS 18 真机行为（SideStore + LiveContainer 导入、实际音视频播放、
+  存档持久化）仍需按交接文档 §10 的清单逐项走一遍。
+- `flutter_inappwebview_ios` 尚未支持 Swift Package Manager，构建时会有
+  一条警告（当前不影响，未来 Flutter 版本会变成错误）。
+- 6.2GB 的完整 IPA 在 LiveContainer 里导入较慢；`game/` 占 `Runner.app`
+  的 93%，属于网页游戏打包的固有成本。
+- 本工程只构建 iOS；未创建 Android / 桌面 / Web 平台目录。

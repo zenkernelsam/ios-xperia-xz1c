@@ -1,0 +1,517 @@
+# 决策记录 · NeetAndAngel → iOS
+
+按交接文档 §0.5 第 5 条要求：「若确有必要偏离文档，必须在文档末尾 §13 之后追加
+决策记录（决策 / 理由 / 被否方案）」。
+
+本文件记录实施过程中**所有偏离交接文档原文的决定**，以及**文档未覆盖但必须补的**事项。
+未列入本文件的部分均严格按文档执行。
+
+---
+
+## 决策 1 · 工作目录与资源落点
+
+**决策**
+主工作区取 `Patch/NeetAndAngel_iOS/`（而非文档 §4 的 `~/NeetAndAngel/`）；
+解包产物落 `NeetAndAngel_iOS/game/`，用同目录下的 `.gitignore` 隔离。
+
+**理由**
+- 用户明确指定 `Patch/NeetAndAngel_iOS` 为主工作区，且允许把原版资源复制进来构建。
+- `Patch` 是 Git 仓库、其余目录不得改动。把约 6.9GB 二进制放在仓库工作树内必须配套
+  忽略规则，否则 `git add -A` 会把 7GB 推进版本库并撞上 GitHub 100MB 单文件限制。
+- 自包含的好处：工程、资源、脚本、产物在同一目录，回滚/迁移只需搬一个文件夹。
+
+**被否方案**
+- 放 `~/NeetAndAngel/game`（文档原方案）：目录分散在仓库外，与用户指定的主工作区不一致。
+- 用 Flutter `assets:` 打包资源：会把 6.9GB 复制进 `App.framework/flutter_assets`，
+  且资源清单要登记 6000+ 条目，体积翻倍、构建更慢，还得改 `resolveGameRoot`。
+
+---
+
+## 决策 2 · 弃用 `npx @electron/asar extract`，自写 `tools/asar_tool.py`
+
+**决策**
+不使用交接文档 §4 给出的 `npx --yes @electron/asar extract`，改为自研
+`tools/asar_tool.py`（显式 `int()` 转换 offset 后 seek）。
+
+**理由**
+新版 `@electron/asar` 会产出 **942 个「体积正确、内容全零」的伪文件**
+（合计 4093 MB，包含 `index.html`、全部 `tyrano/*.js`、617 个 `.webm`），
+且**退出码为 0、无任何报错**。
+
+实测根因：本游戏的 asar 头部把每个条目的 `offset` **序列化成了字符串**
+（老版本 asar 打包器的产物）：
+
+```json
+"offset": "12345"      // 而非数字 12345
+```
+
+新版解包器执行 `数据区起点 + offset`，在 JS 里字符串相加变成**拼接**
+（`331992 + "12345"` → `"33199212345"`），随后拿这个天文数字当文件偏移去 read，
+越过 EOF 读回 0 字节、写入失败；而目标文件早已被预分配成正确大小 ——
+于是静默产出全零伪文件。
+
+这个坑的危险性在于**常规检查完全发现不了**：
+`du -sh` 显示 5.8G（与 asar 体积一致）、文件个数正确、文件大小正确。
+第一轮我还误以为是「后台进程被后续命令抢走终端而中断」，重跑一次仍然是 942 个坏文件，
+才转向用 raw 字节定位。
+
+因此本工具同时提供 `verify` 子命令，做**逐文件 SHA-256 比对**而非大小比对。
+
+**被否方案**
+- 沿用 `@electron/asar` 并加后置校验：能发现问题但修不了问题。
+- 换用 `update_tmp/node_modules/asar`（旧版 `asar@0.14`）：其 `extractFile` 读单个文件
+  确实正确（会隐式把字符串转数字），但 `extractAll` 未验证，且依赖一个随游戏包附带的
+  老依赖不够稳健。
+- 用 `asar` 的 `--unpack` 等参数绕开：与本问题无关。
+
+---
+
+## 决策 3 · 弃用 `tools/transcode_audio.sh`，自写 `tools/transcode_audio.py`
+
+**决策**
+不使用交接文档 §5 附带、`tools/` 下已提供的 `transcode_audio.sh`，
+改为自研 `tools/transcode_audio.py`。原 `.sh` 保留在 `tools/` 内仅作存档，
+其文件头注释已说明在 macOS 上不可用。
+
+**理由**
+该脚本用 `find -print0 | xargs -0 -P N -I{}` 驱动并行转码，在 macOS 的 BSD xargs 下：
+
+```
+xargs: command line cannot be assembled, too long
+```
+
+已排除「替换串超过 255 字节」这一常见原因（本作最长 ogg 路径仅 47 字节），
+用短模板跑 2953 个文件也完全正常（2953/2953，exit=0），说明是长模板 + 规模
+组合下的另一处限制。
+
+**致命之处**：脚本开头是 `set -euo pipefail`，xargs 一失败整条流水线立刻中止，
+实测 **2953 个文件一个都没转成功，日志里只留一行报错**，
+极易被误判成「已经跑过」。
+
+替代脚本补齐了原脚本没有的能力：
+- 可观测进度（完成数/速率/预计剩余时间）；
+- 断点续跑（同名非空 .m4a 跳过，中断后重跑不从头再来）；
+- 逐条失败定位 + 失败原因；
+- 退出码可信（有失败返回 1，可直接做构建门禁）；
+- 转码后自动核对 ogg↔m4a 一一对应，防止「转了一半」被当成完成。
+
+**被否方案**
+- 修 `.sh` 改用 `-n 1` 传参：能绕开 xargs 崩溃，但仍缺进度、续跑与失败定位，
+  对 2953 个文件的 10 分钟长任务来说可观测性太差。
+- 串行转码：约 3000 次 ffmpeg 串行，耗时约 6 倍，无必要。
+
+---
+
+## 决策 4 · 锁定 `path_provider_foundation: 2.4.1`
+
+**决策**
+在 `app/pubspec.yaml` 增加：
+
+```yaml
+dependency_overrides:
+  path_provider_foundation: 2.4.1
+```
+
+**理由**
+`path_provider_foundation 2.6.0`（`flutter pub add` 默认解析到的版本）会引入
+`objective_c`，而 `objective_c` 的 **native-assets 构建钩子失败**：
+
+```
+Building assets for package:objective_c failed.
+Unhandled exception:
+Bad state: No element
+  #1  firstLineOfStdout (objective_c-9.5.0/hook/build.dart:198:8)
+  #2  sdkPath          (objective_c-9.5.0/hook/build.dart:189:10)
+```
+
+它让 `flutter assemble` 整体失败，Xcode 的 `Run Script` 阶段随之报
+`Command PhaseScriptExecution failed with a nonzero exit code`。
+
+**极具误导性的一点**：`flutter_tools` 会把这个失败**误报成签名问题**——
+
+```
+Building a deployable iOS app requires a selected Development Team with a
+Provisioning Profile. ...
+```
+
+而实际上 `CODE_SIGNING_ALLOWED=NO` / `CODE_SIGNING_REQUIRED=NO` 都已正确传入
+（已在 `flutter build -v` 日志中逐项确认），而错误文案在日志里只有一处，
+正是 Flutter 自己打印的通用诊断，并非 xcodebuild 的原始报错。
+
+锁定 2.4.1 后 `objective_c` 从依赖树中移除，构建一次通过。
+本工程只用到 `getApplicationDocumentsDirectory()`，锁旧版无功能损失。
+
+> 该处理与用户参考工程 `SchoolBox_Flutter` 的 pubspec 完全一致
+> （其注释已记录同一问题：`path_provider` 新版本组件依赖 jni/objective_c）。
+
+**被否方案**
+- 升级 Flutter / 等 `objective_c` 修复：不可控，且不确定是否本机环境问题。
+- 自己 fork 并修补 `objective_c` 的 hook：为一个只用一次 API 的传递依赖维护 fork，
+  成本远高于收益。
+
+---
+
+## 决策 5 · `AppDelegate` 增加 `AVAudioSession` 类别设置（文档未覆盖）
+
+**决策**
+在 `app/ios/Runner/AppDelegate.swift` 的 `didFinishLaunchingWithOptions` 中设置
+`AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)`。
+
+**理由**
+交接文档未提及此项，但真机上会直接翻车：iOS 默认类别 `.soloAmbient`
+**遵循侧边静音拨杆**——拨杆一开，WKWebView 内的 BGM、角色语音、过场视频声音
+**全部静音，且控制台没有任何报错**，极易被误判成「转码失败」或「MIME 不对」。
+`.playback` 声明这是内容型播放，从而忽略静音拨杆。
+
+只设置类别、不主动 `setActive(true)`：类别决定行为，激活由 iOS 在首次播放时
+自动完成，避免启动瞬间打断用户正在听的其它音频。
+
+> 来源：参考工程 `SchoolBox_Flutter` 的 `AppDelegate.swift`（同一行写法）。
+> 这是本项目从参考工程获益最直接的一处。
+
+**被否方案**
+- 不设置：真机大概率无声音，且排查方向会被误导到转码/MIME 上。
+- 启动时同时 `setActive(true)`：会抢占音频焦点，对游戏非必需。
+
+---
+
+## 决策 6 · 增加原生「bundle 路径」通道（文档未覆盖）
+
+**决策**
+新增 `neetandangel/bundle` 的 `MethodChannel`，原生返回 `Bundle.main.bundlePath`，
+Dart 侧把它作为**首选**候选根，其后才是 `Platform.resolvedExecutable` 与 Documents。
+
+**理由**
+目标运行环境是 **LiveContainer**，它把客 App 当作库加载进**宿主进程**里运行，
+进程的可执行文件始终是宿主自己的。于是 `Platform.resolvedExecutable` 有可能
+指向 LiveContainer 而非本 App，拼出来的 `Runner.app/game` 自然不存在
+（交接文档 §7.3 的 `resolveGameRoot` 只用了 `resolvedExecutable`）。
+
+`Bundle.main` 才是被 LiveContainer 按 guest 做过虚拟化的那个。
+
+通道不可用时（单元测试环境等）静默回退到后续候选，不会因为一个诊断性通道
+而让启动失败。
+
+**被否方案**
+- 只用 `resolvedExecutable`（文档原方案）：在 LiveContainer 下定位资源有实质风险。
+- 直接用别的方式反推 bundle 路径（如 `Platform.environment`）：iOS 上不可靠。
+- 加原生常量而不走通道：需要改 Info.plist，且拿不到 LiveContainer 虚拟化后的值。
+
+---
+
+## 决策 7 · ATS 同时配置 `NSAllowsLocalNetworking` 与 `127.0.0.1` 例外
+
+**决策**
+`NSAppTransportSecurity` 内同时给出 `NSAllowsLocalNetworking = true`
+与 `NSExceptionDomains → 127.0.0.1 → NSExceptionAllowsInsecureHTTPLoads = true`。
+
+**理由**
+交接文档 §7.6 只给了 `NSAllowsLocalNetworking`。但不同 iOS 版本对回环地址是否
+命中该键的判定并不完全一致，显式再列一条 `127.0.0.1` 例外的成本为零，
+可消除一类「配置看起来对但请求被 ATS 拦掉」的不确定性。
+
+**被否方案**
+- 只给 `NSAllowsLocalNetworking`（文档原方案）：有概率在某些系统版本上不够。
+- 直接 `NSAllowsArbitraryLoads = true`（文档的兜底建议）：全局关闭 ATS 过宽，
+  且没必要——本地回环场景用精确例外即可。
+
+---
+
+## 决策 8 · 修正交接文档 §5 的预期值：`2954` → 实际 `2953` 组 1:1 配对
+
+**决策**
+不改动任何文件，仅在本工程的记录中修正该预期值。
+
+**理由**
+文档 §5 预期 `m4a produced ≈ 2954`（原 2953 + 包内已有的 1 个），
+隐含假设包内那个 `data/bgm/music.m4a` 是**额外**文件。
+
+实测：
+- `data/bgm/music.ogg` **存在**；
+- `ffprobe` 显示 `music.m4a` 本身是 `aac / 44100Hz / 2ch / 256kbps / 120.07s`，
+  即**开发者随包提供的官方 iOS 成品**。
+
+所以真实关系是 **2953 个 ogg ↔ 2953 个 m4a 完整 1:1 配对，无孤儿文件**。
+按此预期验收，我的转码脚本核对结果为「缺 m4a 0 / m4a 为空 0 / 无对应 ogg 0」，通过。
+
+**被否方案**
+- 强行凑到 2954（例如给 `music.ogg` 再转一份覆盖官方 m4a）：
+  只会让官方 256kbps 成品降级为 132kbps，是**倒退**，坚决不做。
+
+---
+
+## 决策 9 · Xcode 文件夹引用脚本化（替代图形界面拖拽）
+
+**决策**
+用 `tools/add_game_folder_reference.rb`（基于 `xcodeproj` gem）把 `game/`
+以「文件夹引用」挂进 Runner target 的 Resources，取代交接文档 §7.3 方案 A 要求的
+「在 `Runner.xcworkspace` 里把 game 文件夹拖进去，选 Create folder references」。
+
+**理由**
+文档明确说这一步需要手动操作 Xcode 图形界面。手工拖拽的问题：
+- 无法复现、无法审阅、无法回滚；
+- 6300 个文件若被误选成「Create groups」，pbxproj 会被撑成几万行；
+- 后续要交接给别人就完全说不清。
+
+脚本化后：`add` / `remove` / `status` 三个子命令，幂等，且 `remove` 可随时
+摘掉资源引用以产出小体积包。改工程前已备份 `project.pbxproj`。
+
+「文件夹引用」（蓝色文件夹）与「group」（黄色文件夹）的区别正是关键：
+前者只登记一个目录，构建时整棵目录树原样拷进 `Runner.app/game/`，目录结构与磁盘
+完全一致，正好匹配 Dart 侧按路径直接读文件的方式。
+
+**被否方案**
+- 手改 `project.pbxproj`：一个字节错位整个工程打不开，风险不可接受。
+- 加 Run Script 构建阶段做拷贝：同样要改 pbxproj，且每次构建都重新拷贝，
+  不如让 Xcode 用增量拷贝管理。
+
+---
+
+## 决策 10 · 追加产出「精简版 IPA」
+
+**决策**
+`tools/build_ipa.sh --both` 同时产出：
+- `dist/NeetAndAngel.ipa` —— 6.2GB，含 `game/`；
+- `dist/NeetAndAngel-lite.ipa` —— 18MB，不含 `game/`。
+
+**理由**
+同一份二进制，资源是否随包。交接文档 §7.3 把两条路线列为「二选一」，
+但代码侧 `resolveGameRoot` 本就天然支持两级回退，所以让两条路线**同时可用**
+的成本几乎为零（精简版只是 rsync 时排除一个目录）。
+
+实用价值明确：
+- 完整版免手动操作，但 6.2GB 导入 LiveContainer 很慢；
+- 精简版导入只需几秒，适合先验证 App 本身能起来，再决定要不要拷 6.9GB 资源；
+- 真机排障时用精简版迭代会快得多。
+
+**被否方案**
+- 只出完整版（文档方案 A）：迭代/排障时每次都要搬 6.2GB，代价过高。
+- 只出精简版（文档方案 B）：违背用户「把原版资源复制到工程文件夹里构建」的要求。
+
+---
+
+## 决策 11 · 为本地 HTTP 服务补 14 项集成测试
+
+**决策**
+新增 `app/test/local_server_test.dart`（真实起 HTTP 监听 + 真实 HTTP 客户端），
+覆盖 Range 三种区间、MIME、HEAD、416、路径规范化与目录穿越。
+
+**理由**
+交接文档未要求测试，但 §11 把「视频无声/黑屏但浏览器无报错」列在坑位表**第一位**，
+根因正是 Range 或 MIME 处理不当。这类问题在真机上只表现为「没反应」，
+靠肉眼极难定位，也不该在真机上反复试错——录成回归测试的成本远低于收益。
+
+写测试过程中有两次失败是**测试本身写错**，且都很典型，值得记下：
+1. 断言目录穿越返回 **403**，实际 404。原因：Dart 的 `Uri.parse` 在**客户端**
+   就把 `..` 归一化掉了，请求根本没带着 `..` 到服务端。
+2. 改用百分号编码的 `%2e%2e` 后仍得 404。原因：Dart 的 `HttpServer`/`Uri`
+   在更早阶段就把点段归一化（连 `%2e%2e` 也先解码再折叠）。
+
+结论：**该断言的是安全结果（不被放行、不泄露内容），而不是实现细节（具体状态码）**。
+已相应把 HTTP 层用例改为结果断言，同时把路径规范化函数标 `@visibleForTesting`
+做直接单测——否则那道守卫就是一段没人验证过的「摆设代码」。
+
+**被否方案**
+- 不写测试：把风险全部推到真机验收，与文档 §11 的重点提示不相称。
+- 只测 `_contentType` 之类的纯函数：避开了真正的风险点（Range 语义）。
+
+---
+
+## 决策 12 · 用 `DEVELOPER_DIR` 而非 `sudo xcode-select`
+
+**决策**
+所有涉及 Xcode 的命令都显式带
+`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`，
+不执行 `sudo xcode-select -s ...`。
+
+**理由**
+本机 `xcode-select -p` 指向 `/Library/Developer/CommandLineTools`，
+而 Xcode.app 已安装。切换全局 Xcode 路径需要 `sudo`（交互式密码），
+且会改变整机状态、影响用户其他工程。
+用 `DEVELOPER_DIR` 环境变量是**按命令生效、零副作用**的做法。
+
+**被否方案**
+- `sudo xcode-select -s`：需要密码，且改动全局状态超出本任务授权范围。
+- 不处理：`xcodebuild` 直接报 `requires Xcode, but active developer directory ...`，
+  构建无法进行。
+
+---
+
+## 决策 13 · 两个脚本内的具体坑（记录以免重踩）
+
+### 13.1 `tools/build_ipa.sh`：shell 变量后紧跟全角字符必须用 `${var}`
+
+原写法 `log "组装 Payload（$label）"` 报
+`label<乱码>: unbound variable` —— `$label` 后紧跟全角括号 `）`，
+bash 在多字节环境下把后续字节也当成了变量名的一部分。
+改成 `${label}` 明确界定。
+
+**通用教训**：变量插值后紧跟非 ASCII 字符时，一律写成 `${var}`。
+
+### 13.2 `tools/build_ipa.sh`：`set -o pipefail` 下禁止 `cmd | grep -q`
+
+原写法 `unzip -l "$ipa" | grep -q 'Payload/Runner.app/Info.plist' || die ...`
+把**明明存在**的 `Info.plist` 报成「缺少」。
+
+原因：`grep -q` 命中首个结果就立刻退出，上游 `unzip` 收到 SIGPIPE 并非零退出，
+`pipefail` 于是把整条流水线判为失败，触发 `|| die`。
+
+改为先把清单 `unzip -l > file` 落盘，再对文件 `grep -qE`（顺带避免对 6.6GB
+压缩包重复列目录）。
+
+**通用教训**：`pipefail` + `grep -q` 是经典陷阱；长输出宁愿落盘一次再匹配。
+
+---
+
+## 决策 14 · 把 `local_server.dart` 解耦为纯 Dart，并新增 `serve_game.dart`
+
+**决策**
+`local_server.dart` 原本 `import 'package:flutter/foundation.dart'`（只为拿
+`@visibleForTesting`）。改为只依赖 `package:meta`，使该文件成为**纯 Dart**；
+并新增 `app/tool/serve_game.dart` 把它单独拉起来当真实服务器。
+
+**理由**
+目标环境是真机，本机跑不了 App。但游戏引擎、资源改写、MIME、Range 这一整套
+是可以在桌面浏览器里跑的——前提是服务端必须是**线上那一份 LocalServer**，
+否则测的是仿制品。依赖 Flutter 时 `dart run` 拉不起来，测不成。
+解耦后浏览器端到端测试能直接跑在真实服务端代码上（见验收报告 §7）。
+
+**被否方案**
+- 用 Python `http.server` 当测试服务端：MIME/Range 行为与线上不一致，
+  测出来的结论不可用于判断真机。
+- 写一份 Dart 副本模拟 LocalServer：同样会与线上代码漂移，违背测试初衷。
+
+---
+
+## 决策 15 · 增加启动自检与 WebView 主框架错误页
+
+**决策**
+1. `main.dart` 在绑定端口后，**额外从 Dart 侧真实 GET 一次 `/index.html`**
+   并校验状态码与字节数；失败则直接进失败页。
+2. WebView 的 `onReceivedError` 中，若失败的是**主框架**，则切到失败页并给出
+   排查指引（资源路径 / ATS），而不是只打一行日志。
+
+**理由**
+这两条针对的都是**本机无法验证、且真机上表现为静默失败**的情形：
+
+- 「端口绑定成功但取不到内容」（路径错、只拷了半个目录）
+  → 真机上是一片白屏，没有任何提示，从零排查很痛苦；
+- ATS 拦截本地明文请求
+  → 同样是一片白屏，报错只在控制台，而真机上不方便看控制台。
+
+把两者转成**带路径清单与排查方向的错误页**，等于把「首次真机运行可能的盲盒」
+换成「看得懂的报错」。代价只是启动时多一个本地请求（毫秒级）。
+
+**被否方案**
+- 只打日志：真机上需要连电脑看日志，不符合“直接跑通”的目标。
+- 预加 `NSAllowsArbitraryLoads`：Apple 规则是「当 `NSAllowsLocalNetworking`
+  等新键存在时，`NSAllowsArbitraryLoads` 会被忽略」，同时写不生效，
+  且全局放开 ATS 过宽；保留精准的 `NSAllowsLocalNetworking` + 回环例外即可。
+
+---
+
+## 决策 16 · 用实测数据裁定 `configSaveSlotNum` 保持 10（不改 `Config.tjs`）
+
+**决策**
+不改动 `configSaveSlotNum = 10`，但在验收报告中记录实测容量数据作为依据。
+
+**理由**
+读引擎源码后曾出现一个真实顾虑：
+
+```js
+$.setStorageWeb = function (key, val) {
+    val = JSON.stringify(val);
+    //localStorage.setItem(key, LZString.compress(escape(val)));   ← 压缩被注释掉了
+    localStorage.setItem(key, escape(val));
+};
+```
+
+即 `webstorage` 模式存的是**未压缩**内容，且 `escape()` 会把非 ASCII 膨胀成
+`%uXXXX`；更要紧的是 `array_save.data[num] = data` 说明**全部槽位共用同一个 key**，
+一旦超配额，`setItem` 抛异常后只 `console.error` 就 return——玩家侧表现为
+「点了存档没反应」，而且**可能连带已有存档一起丢**。引擎自身也在注释里
+建议 webstorage 下「槽位压到 5 个左右」。
+
+但这只能靠实测裁定，不能靠推测。在浏览器侧用引擎自带的 `doSave(0)` 做了
+一次真实存档并量出体积：
+
+```
+  1 档: 0.21 MiB  (占 5MiB 配额  2.1%)
+ 10 档: 2.13 MiB  (占 5MiB 配额 21.3%)
+ 20 档: 4.26 MiB  (占 5MiB 配额 42.6%)
+```
+
+（单档 111757 字符，含 19187 字符的真实缩略图 `img_data`。）
+
+10 档仅占配额 21%，**余量充足，无需改动**。而改小槽位会改变玩家可见的游戏
+内容（存档栏位变少），属于无必要的功能倒退。
+
+**被否方案**
+- 改成 `webstorage_compress`（压缩存储）：能进一步降体积，但引擎注明
+  「存取变慢」，而实测表明根本不需要；且会偏离交接文档 §6 已锁定的 `webstorage`。
+- 直接把槽位改成 5：属于在**未证实问题存在**的前提下削减功能。
+- 改 `configThumbnail=false`：会丢失存档缩略图这一游戏功能。
+
+---
+
+## 决策 17 · 增加「内置资源迁移到 Documents」能力，并为打包脚本加 build number 控制
+
+**决策**
+1. 新增 `lib/resource_provisioner.dart`：把包内 `game/` 一次性复制到
+   `Documents/game`，采用「暂存目录 + 原子 rename」且支持断点续跑。
+2. 从内置资源启动时，顶部显示**可点击**提示来触发迁移
+   （12 秒自动消失；无动作的提示仍然不拦截触摸）。
+3. `tools/build_ipa.sh` 支持 `--build-number N`，在打包阶段改写
+   `CFBundleVersion`（产物未签名，改写不破坏签名）。
+
+**理由**
+用户提出的流程是「先装全资源 IPA，之后修复装 lite 覆盖」。核实后发现该流程
+有一个**必败点**：
+
+- 两份 IPA 的 `CFBundleIdentifier` 相同（实测两份 `Info.plist` 逐字节一致），
+  所以 LiveContainer 会按「覆盖」处理——用户这部分判断是对的；
+- 但**全资源包的 `game/` 位于 App 包内**（`Runner.app/game/`），而覆盖安装会
+  整体替换 App 包，包内资源随旧包一起消失。用户预期的「资源层面自我保留」
+  **并不成立**——能跨更新保留的只有 Documents 与数据容器里的 localStorage。
+- 因此第一次用 lite 覆盖后，`resolveGameRoot` 会依次找不到包内资源、也找不到
+  Documents 资源，游戏直接无法启动。
+
+要让该流程成立，资源必须在切到 lite **之前**就落到 Documents。两条途径：
+
+- 手工拷（README 路线 A）：把 lite 当首装，一次拷 6.9GB。总磁盘占用最小。
+- 迁移（路线 B，本决策新增）：全量包装着时由 App 自己拷一次，无需连电脑，
+  代价是多占一份 6.9GB。
+
+两条都提供，让用户按磁盘余量自选。
+
+「暂存 + 原子 rename」与「断点续跑」不是锦上添花：6.9GB 在手机上要几分钟，
+中途切后台或被系统回收都是常态；若直接往 `Documents/game` 里写，中断后会留下
+一个**能通过锚点检查的半个 game/**，游戏启动后在剧情中途崩，报错点离真正原因
+很远——半成品比没有更糟。
+
+`--build-number` 的必要性：两份 IPA 默认 `CFBundleVersion` 相同，部分安装器
+会把「同包名 + 同版本」当作无事可做而跳过，导致覆盖不生效。
+
+**被否方案**
+- 只在失败页提供「迁移内置资源」：**救不了**。装 lite 覆盖后包内资源已经不存在，
+  没有源可迁。（第一版设计就是这个，自查后推翻。）
+- 自动在首次启动时静默迁移：会在用户不知情时多占 6.9GB，磁盘紧张时可能直接写满。
+  故做成可点击的显式提示。
+- 迁移后删除包内资源以省磁盘：会破坏 App 包（签名校验/资源完整性），风险不可接受。
+- 让 `resolveGameRoot` 优先 Documents 而非包内：包内资源总是与当前构建同时产出、
+  必然最新；Documents 可能是旧副本。包内优先更安全。
+- 为改版本号而重新构建：改 `CFBundleVersion` 只需在打包阶段改 `Info.plist`，
+  产物未签名，无需为此重跑一次构建。
+
+---
+
+## 附：未偏离但值得记录的实测结论
+
+- **交接文档 §1.4 的机制逐字成立**（已在 §1.4 原文核对，见验收报告）。
+  WKWebView → `$.getBrowser()` 返回 `safari` → 引擎自动把 `.ogg` 改写成 `.m4a`。
+  这是整个方案「不转视频、只转音频」成立的基石。
+- **asar 数据区完全连续**（缺口 0 字节、无 `unpacked` 条目），
+  所以「体积之和 = asar 体积 − 头部开销」可作为快速完整性判据。
+- 交接文档 §2 所述 `update_tmp/`（719MB，「引擎+视频副本」）**确实可以忽略**：
+  asar 内的引擎文件是完好的真实内容，无需用它覆盖。
+  （第一轮因伪文件问题一度怀疑需要用它修补，确认 asar 完整后已排除。）

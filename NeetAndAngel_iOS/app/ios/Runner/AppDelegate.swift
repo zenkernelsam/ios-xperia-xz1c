@@ -1,0 +1,60 @@
+import AVFoundation
+import Flutter
+import UIKit
+
+@main
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  override func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+  ) -> Bool {
+    configureAudioSession()
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    configureBundlePathChannel(messenger: engineBridge.applicationRegistrar.messenger())
+  }
+
+  /// 向上层提供「本 App 所在的 bundle 路径」。
+  ///
+  /// 为什么不直接用 Dart 侧的 `Platform.resolvedExecutable`：
+  /// LiveContainer 是把客体 App 当作库加载进**宿主进程**里运行的，进程的
+  /// 可执行文件始终是宿主自己的。于是 `Platform.resolvedExecutable` 有可能
+  /// 指向 LiveContainer 而非本 App，拼出来的 `Runner.app/game` 自然不存在。
+  /// 而 `Bundle.main` 是 LiveContainer 按 guest 做过虚拟化的那个，以它为准
+  /// 才能在 SideStore + LiveContainer 环境下正确定位内置资源。
+  private func configureBundlePathChannel(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(
+      name: "neetandangel/bundle",
+      binaryMessenger: messenger
+    )
+    channel.setMethodCallHandler { call, result in
+      guard call.method == "bundlePath" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      result(Bundle.main.bundlePath)
+    }
+  }
+
+  /// 把音频会话类别设为 `.playback`。
+  ///
+  /// 为什么必须在启动时就设（交接文档未覆盖，但真机上会直接翻车）：
+  /// iOS 的默认类别 `.soloAmbient` 会遵循侧边静音拨杆——拨杆一开，WKWebView
+  /// 里的 BGM、角色语音、过场视频声音**全部静音**，而控制台不会有任何报错，
+  /// 极容易被误判成「转码失败」或「MIME 不对」。`.playback` 明确声明这是
+  /// 内容型播放，从而忽略静音拨杆。这对一个靠语音驱动的 galgame 是必需项。
+  ///
+  /// 这里只设置类别、不主动 activate：类别决定行为，激活由 iOS 在首次
+  /// 播放时自动完成，避免启动瞬间打断用户正在听的其它音频。
+  private func configureAudioSession() {
+    do {
+      try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+    } catch {
+      // 配置失败不应阻断启动；最坏情况只是受静音拨杆影响。
+      NSLog("[NeetAndAngel] AVAudioSession 配置失败: \(error.localizedDescription)")
+    }
+  }
+}
