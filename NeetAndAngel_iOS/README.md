@@ -5,7 +5,8 @@
 用于 **iOS 18 + SideStore + LiveContainer（JIT-Less）** 离线运行。
 
 - 权威依据：需求文档**原件已归档**为 [`docs/ARCHIVE_SOURCE_HANDOVER.md`](docs/ARCHIVE_SOURCE_HANDOVER.md)
-  （原位置 `~/Desktop/072 Project_NeetAndAngel/`，已可删除；归档页头列明了原文中已被实测推翻、勿照做的几处）
+  （原件所在的 `~/Desktop/072 Project_NeetAndAngel/` 已清理；归档页头列明了
+  原文中已被实测推翻、勿照做的几处。从原分发包抢救出来的小文件见 [`reference/`](reference/README.md)）
 - 本工程的实现细节、与交接文档的**偏离及理由**：见 [`docs/DECISION_LOG.md`](docs/DECISION_LOG.md)
 - 逐步验收证据：见 [`docs/VERIFICATION_REPORT.md`](docs/VERIFICATION_REPORT.md)
 

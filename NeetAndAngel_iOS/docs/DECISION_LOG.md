@@ -464,7 +464,8 @@ $.setStorageWeb = function (key, val) {
 未做的原因：webstorage 已实测可用（写入 + 含真实缩略图 + 刷新后保留），
 且 10 档仅占配额 21%，没有必须落到真实文件的驱动需求。
 但若将来需要「存档可导出 / 可跳设备迁移」，这是一条现成的升级路径。
-（`.sav` 旧存档本身在 `~/Desktop/072 Project_NeetAndAngel/bambiproject_*.sav`。）
+（`.sav` 旧存档已保留一份在 `../reference/bambiproject_*.sav`，
+见 [`../reference/README.md`](../reference/README.md）。
 
 ---
 
