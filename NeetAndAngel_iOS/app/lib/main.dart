@@ -709,6 +709,53 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       out.howlerContext = Howler.ctx ? Howler.ctx.state : 'no-ctx';
     }
   } catch (e) { out.howlerError = String(e); }
+  // 屏幕上到底是谁在最上面？这是“帧在呈现、但画面是黑的”唯一能给出答案的问法。
+  // 背景：所有视频的 requestVideoFrameCallback 都在 0~20ms 内回调（帧确实送到了
+  // 合成器），元素的 opacity/display/visibility 也都正常，可画面依旧是黑的。
+  // 而截图里对话框可见（它的 z-index 远低于视频的 199999）—— 如果视频真在那个
+  // 层级，对话框就该被盖住。这个矛盾指向：视频不是被盖了，就是不在它该在的位置。
+  try {
+    var cxe = Math.round(window.innerWidth / 2);
+    var cye = Math.round(window.innerHeight / 2);
+    var topEl = document.elementFromPoint(cxe, cye);
+    if (topEl) {
+      var tcs = window.getComputedStyle(topEl);
+      out.centerElement = {
+        tag: topEl.tagName,
+        id: topEl.id || '',
+        cls: (typeof topEl.className === 'string' ? topEl.className : '').slice(0, 50),
+        z: tcs.zIndex,
+        op: tcs.opacity,
+        bg: (tcs.backgroundColor || '').slice(0, 28)
+      };
+    }
+    // 视频的实际几何 + 祖先链的可见性：自己 opacity=1 不代表祖先没被隐藏或移出屏。
+    var vids2 = document.querySelectorAll('#tyrano_base video');
+    out.videoGeometry = [];
+    for (var g = 0; g < vids2.length && g < 3; g++) {
+      var vv = vids2[g];
+      var rect = vv.getBoundingClientRect();
+      var vcs = window.getComputedStyle(vv);
+      var chain = [];
+      var par = vv.parentNode;
+      var depth = 0;
+      while (par && par.nodeType === 1 && depth < 6) {
+        var pcs = window.getComputedStyle(par);
+        chain.push((par.id || par.tagName) + ':op=' + pcs.opacity + ',disp=' + pcs.display + ',vis=' + pcs.visibility);
+        par = par.parentNode;
+        depth++;
+      }
+      out.videoGeometry.push({
+        src: (vv.currentSrc || '').split('/').pop(),
+        rect: [Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height)],
+        z: vcs.zIndex,
+        pos: vcs.position,
+        op: vcs.opacity,
+        ancestors: chain
+      });
+    }
+    out.viewport = [window.innerWidth, window.innerHeight];
+  } catch (e) { out.geometryError = String(e); }
   return JSON.stringify(out);
 })();
 ''');
