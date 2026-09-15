@@ -457,6 +457,18 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     // errCode=3 "Media failed to decode"。也就是说**元素还在、画面却是黑的**，
     // 因为底层媒体管线已被 iOS 销毁且没有再建。
     // 而引擎只会等 ended 事件，永远不会自己恢复——只能在这里救。
+    // ── 给 video 强制一个自己的合成层 ────────────────────────
+    // iOS 上有一个长期存在的坑：<video> 放在带有 CSS transform（尤其是 scale）
+    // 的祖先里时，视频图层可能不会被正确合成——帧解出来了、
+    // requestVideoFrameCallback 也正常回调（帧确实到了合成器），
+    // 但画面就是不显示。引擎的 ScreenRatio=fix 恰好会把 #tyrano_base 整体 scale，
+    // 正好落在这个坑上。给 video 加 translateZ(0) 强制它独立合成，
+    // 是最常用的绕过做法（引擎自己不会给 video 设 transform，不会冲突）。
+    try {
+      v.style.transform = 'translateZ(0)';
+      v.style.webkitTransform = 'translateZ(0)';
+    } catch (e) {}
+
     function tag() {
       try { return (v.currentSrc || v.src || '?').split('/').pop(); } catch (e) { return '?'; }
     }
