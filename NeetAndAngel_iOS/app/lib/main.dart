@@ -473,6 +473,44 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     Array.prototype.forEach.call(document.querySelectorAll('video'), attachVideo);
   });
 
+  // ── 引擎 tag 执行追踪 ───────────────────────────────────
+  // 为什么需要它：取图只花了 43ms、图片解码约 100ms、视频解码也是毫秒级，
+  // 三个都不慢，屏幕却可以黑好几秒。这说明时间花在**两个 tag 之间的等待**上，
+  // 而不是花在某个资源上。所以这里包装引擎的 tag 执行：
+  //   · 关键 tag（图/音/视频/等待/转场）一律记下；
+  //   · 两个 tag 之间出现 >500ms 空档时，直接记下“空档多久 + 前一个 tag + 后一个 tag”。
+  // 黑屏就能直接被指认到具体是哪一步等了。
+  var INTERESTING = {
+    bg: 1, chara: 1, movie: 1, bgmovie: 1, wait_bgmovie: 1, stop_bgmovie: 1,
+    playse: 1, stopse: 1, playbgm: 1, stopbgm: 1, wait: 1, trans: 1,
+    clearfix: 1, freeimage: 1, cm: 1, layopt: 1, dialog: 1, close: 1, position: 1
+  };
+  var lastTag = '(无)';
+  var lastTagTime = 0;
+  setInterval(function () {
+    if (!(window.TYRANO && TYRANO.kag && TYRANO.kag.ftag)) return;
+    var ftag = TYRANO.kag.ftag;
+    if (ftag.__naHooked) return;
+    ftag.__naHooked = true;
+    var orig = ftag.startTag;
+    ftag.startTag = function (name, pm) {
+      var now = (window.performance && performance.now) ? performance.now() : Date.now();
+      var gap = lastTagTime ? Math.round(now - lastTagTime) : 0;
+      if (gap > 500) {
+        send('TAG', '★空档 ' + gap + 'ms：前=' + lastTag + ' 后=' + name);
+      }
+      if (INTERESTING[name]) {
+        var detail = '';
+        try { detail = JSON.stringify(pm).slice(0, 110); } catch (e) { detail = '(无法序列化)'; }
+        send('TAG', name + ' ' + detail);
+      }
+      lastTag = name;
+      lastTagTime = now;
+      return orig.apply(this, arguments);
+    };
+    send('TAG', 'tag 执行追踪已挂上');
+  }, 500);
+
   send('boot', 'JS 钩子已装 | UA=' + navigator.userAgent);
 })();
 ''',
@@ -566,6 +604,13 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     out.imageCount = imgs.length;
     out.slowestImages = imgs.slice(0, 6);
   } catch (e) { out.resourceProbeError = String(e); }
+  // 音频上下文状态：iOS 上 WebAudio 必须先解锁才能播，
+  // 一旦卡在“等音频”上，表现就是画面停住。
+  try {
+    if (window.Howler) {
+      out.howlerContext = Howler.ctx ? Howler.ctx.state : 'no-ctx';
+    }
+  } catch (e) { out.howlerError = String(e); }
   return JSON.stringify(out);
 })();
 ''');

@@ -60,8 +60,14 @@ done
 # 为什么必须查：flutter build 失败时，上一次的 Runner.app 会原地留着，
 # 本脚本若不检查就会用**旧产物**打出一个看起来成功、实际是废品的 IPA
 # （现场踩过：build 报错，但 IPA 照常生成、体积也正常，极具欺骗性）。
+#
+# 比较基准必须是 **App.framework/App** 而不是主程序 Runner：
+# Dart 代码的变更只会重新生成 App.framework，Runner（iOS 原生壳）只有在
+# 原生代码变动时才更新。拿 Runner 当基准会误报（实测拦下过一次正常打包）。
+APP_MARK="$APP/Frameworks/App.framework/App"
+[ -f "$APP_MARK" ] || APP_MARK="$APP/Runner"
 STALE="$(find "$ROOT/app/lib" "$ROOT/app/ios/Runner" "$ROOT/app/tool" \
-        "$ROOT/app/pubspec.yaml" -type f -newer "$APP/Runner" 2>/dev/null | head -1)"
+        "$ROOT/app/pubspec.yaml" -type f -newer "$APP_MARK" 2>/dev/null | head -1)"
 [ -z "$STALE" ] || die "构建产物比源码旧，说明上次构建并未成功：
   比产物更新的文件：$STALE
 请重新执行：cd app && flutter build ios --release --no-codesign"
