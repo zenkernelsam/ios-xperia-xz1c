@@ -205,9 +205,19 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       final result = await controller.evaluateJavascript(source: '''
 (function () {
   var videos = document.querySelectorAll('#tyrano_base video');
-  var resumed = [];
+  var resumed = [], repaired = [], broken = 0;
   for (var i = 0; i < videos.length; i++) {
     var v = videos[i];
+    // 先判断管线是不是被 iOS 拆掉了：元素还在、但 readyState 归零、
+    // 时长无效或已带 error。这种情况 play() 是没用的，必须重建。
+    var isBroken = (v.readyState < 2) || !isFinite(v.duration) || v.error;
+    if (isBroken && v.getAttribute('src')) {
+      broken++;
+      if (window.__naRepairVideo && window.__naRepairVideo(v, '回到前台检查')) {
+        repaired.push((v.currentSrc || v.src || '?').split('/').pop());
+      }
+      continue;
+    }
     if (v.paused && !v.ended && v.readyState >= 3) {
       try {
         var p = v.play();
@@ -216,7 +226,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       } catch (e) {}
     }
   }
-  return JSON.stringify({ found: videos.length, resumed: resumed });
+  return JSON.stringify({ found: videos.length, broken: broken, repaired: repaired, resumed: resumed });
 })();
 ''');
       DebugLog.append('回前台检查影片: $result');
@@ -439,6 +449,14 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     if (!v || v.__naHooked) return;
     v.__naHooked = true;
     window.__naVideosCreated = (window.__naVideosCreated || 0) + 1;
+
+    // ── 视频管线被 iOS 拆掉后的自愈 ──────────────────────────
+    // 现场证据：异常时刻都紧贴 App 前后台切换；出错时元素的
+    // opacity/display/visibility 全部正常（op=1、block、visible），
+    // 但 readyState 掍到 0、duration 变成 -1，甚至报
+    // errCode=3 "Media failed to decode"。也就是说**元素还在、画面却是黑的**，
+    // 因为底层媒体管线已被 iOS 销毁且没有再建。
+    // 而引擎只会等 ended 事件，永远不会自己恢复——只能在这里救。
     function tag() {
       try { return (v.currentSrc || v.src || '?').split('/').pop(); } catch (e) { return '?'; }
     }
@@ -459,6 +477,14 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           send('VIDEO', type + ' ' + tag() + extra);
         });
       });
+
+    // 出错就试一次重建（同一元素最多 3 次，避免与破坏它的因素对打死循环）。
+    v.addEventListener('error', function () {
+      var code = v.error ? v.error.code : 0;
+      var msg = v.error ? (v.error.message || '') : '';
+      send('VIDEO', '触发自愈（error code=' + code + ' msg=' + msg + '） ' + tag());
+      repairVideo(v, 'error code=' + code);
+    });
 
     // ★ 帧到底有没有被“呈现”：这是区分“解码了但没上屏”与“根本没解”的唯一可靠手段。
     // requestVideoFrameCallback 只在帧真正被呈现时回调，所以
@@ -489,6 +515,49 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     }
     return element;
   };
+
+  // ── 重建被拆掉的视频管线 ─────────────────────────────────
+  // 只重建「确实坏了」的元素：readyState<2、时长无效、或已有 error。
+  // 重建时尽量保留播放位置与播放状态，让剧情接得上。
+  var repairCount = {};
+  function repairVideo(v, why) {
+    if (!v || !v.getAttribute('src')) return false;
+    var broken = (v.readyState < 2) || !isFinite(v.duration) || v.error;
+    if (!broken) return false;
+    var name = '';
+    try { name = (v.currentSrc || v.src || '?').split('/').pop(); } catch (e) { name = '?'; }
+    repairCount[name] = (repairCount[name] || 0) + 1;
+    if (repairCount[name] > 3) {
+      send('VIDEO', '放弃自愈 ' + name + '（已尝试 ' + (repairCount[name] - 1) + ' 次）');
+      return false;
+    }
+    var resumeAt = 0, wasPlaying = false, wasMuted = false;
+    try {
+      resumeAt = isFinite(v.currentTime) ? v.currentTime : 0;
+      wasPlaying = !v.paused && !v.ended;
+      wasMuted = v.muted;
+    } catch (e) {}
+    send('VIDEO', '自愈 ' + name + '（' + why + '）第 ' + repairCount[name] +
+         ' 次，从 ' + resumeAt.toFixed(2) + 's 继续');
+    try {
+      v.load();
+      var onReady = function () {
+        v.removeEventListener('loadedmetadata', onReady);
+        try { if (resumeAt > 0.05) v.currentTime = resumeAt; } catch (e) {}
+        if (wasPlaying && !wasMuted) {
+          var pr = v.play();
+          if (pr && pr.catch) pr.catch(function () {});
+        }
+      };
+      v.addEventListener('loadedmetadata', onReady);
+    } catch (e) {
+      send('VIDEO', '自愈失败 ' + name + ': ' + e);
+      return false;
+    }
+    return true;
+  }
+  // 暴露出去，供 Dart 侧在“回到前台”时逐个检查并修复。
+  window.__naRepairVideo = repairVideo;
   document.addEventListener('DOMContentLoaded', function () {
     Array.prototype.forEach.call(document.querySelectorAll('video'), attachVideo);
   });
