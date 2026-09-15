@@ -291,6 +291,28 @@ class LocalServer {
   }) async {
     final length = await file.length();
 
+    // 校验器：用「大小 + 修改时间」做 ETag，配合 no-cache 让客户端
+    // **重新验证**而不是**重新下载**。
+    //
+    // 为什么必须给：只发 no-cache 而不给任何校验器时，客户端没有依据判断
+    // 缓存是否还有效，只能把整个文件重下一遍——对几 MB 的视频来说，
+    // 这会让每次播放都重新拉全量，媒体加载器反复启停（现场观察到的
+    // 「同一个视频第二次播就出问题」很可能与它有关）。给了 ETag 之后，
+    // 没变就回 304、变了就回新内容，既正确又不浪费。
+    final stat = await file.stat();
+    final etag = '"${stat.size}-${stat.modified.millisecondsSinceEpoch}"';
+    request.response.headers.set(HttpHeaders.etagHeader, etag);
+    final requestedRange = request.headers.value(HttpHeaders.rangeHeader);
+    final isWholeFileRequest = requestedRange == null || requestedRange.isEmpty;
+    // 只对「整文件请求」回 304：媒体播放器大量使用 Range 请求，
+    // 对 Range 请求回 304 有可能不被它的加载器接受。
+    if (isWholeFileRequest &&
+        request.headers.value(HttpHeaders.ifNoneMatchHeader) == etag) {
+      request.response.statusCode = HttpStatus.notModified;
+      await request.response.close();
+      return;
+    }
+  
     var start = 0;
     var end = length == 0 ? -1 : length - 1;
     var partial = false;
