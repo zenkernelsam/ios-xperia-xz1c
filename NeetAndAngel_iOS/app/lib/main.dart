@@ -459,6 +459,26 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           send('VIDEO', type + ' ' + tag() + extra);
         });
       });
+
+    // ★ 帧到底有没有被“呈现”：这是区分“解码了但没上屏”与“根本没解”的唯一可靠手段。
+    // requestVideoFrameCallback 只在帧真正被呈现时回调，所以
+    // “playing 事件 → 首次回调”的间隔就是黑屏时长。
+    var playAt = 0;
+    v.addEventListener('playing', function () {
+      if (!playAt) playAt = (window.performance && performance.now) ? performance.now() : Date.now();
+    });
+    if (v.requestVideoFrameCallback) {
+      var firstFrameLogged = false;
+      var onFrame = function (now, meta) {
+        if (!firstFrameLogged) {
+          firstFrameLogged = true;
+          var dt = playAt ? Math.round(now - playAt) : -1;
+          send('VIDEO', '★首帧呈现 ' + tag() + ' 播放→画面 ' + dt + 'ms mediaTime=' + (meta && meta.mediaTime ? meta.mediaTime.toFixed(2) : '?'));
+        }
+        v.requestVideoFrameCallback(onFrame);
+      };
+      v.requestVideoFrameCallback(onFrame);
+    }
   }
   var createElement = document.createElement.bind(document);
   document.createElement = function (tagName) {
@@ -566,6 +586,8 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     out.videos = [];
     for (var i = 0; i < videos.length && i < 6; i++) {
       var v = videos[i];
+      var cs = null;
+      try { cs = window.getComputedStyle(v); } catch (e) {}
       out.videos.push({
         src: (v.currentSrc || v.src || '?').split('/').pop(),
         paused: v.paused,
@@ -575,6 +597,13 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         dur: isFinite(v.duration) ? Number(v.duration.toFixed(2)) : -1,
         vw: v.videoWidth || 0,
         vh: v.videoHeight || 0,
+        // 以下三项是“有声音但黑屏”的关键：元素本身是否可见。
+        op: cs ? cs.opacity : '?',
+        disp: cs ? cs.display : '?',
+        vis: cs ? cs.visibility : '?',
+        // 解码/丢帧计数（WebKit 私有属性）：解了却没展示时两者相等。
+        dec: (v.webkitDecodedFrameCount === undefined ? -1 : v.webkitDecodedFrameCount),
+        drop: (v.webkitDroppedFrameCount === undefined ? -1 : v.webkitDroppedFrameCount),
         err: v.error ? v.error.code : 0
       });
     }
