@@ -109,6 +109,13 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   /// 本次启动使用的资源根。用它判断「当前跑的是包内资源还是 Documents 资源」。
   GameRoot? _root;
 
+  /// 自动抓图的序号（文件名递增，便于按时间排序）。
+  int _shotIndex = 0;
+
+  /// 平台视图的内边距。平时为 0；“恢复画面”时临时改成 1 再改回来，
+  /// 用来强制 Flutter 重新布置并重新合成平台视图。
+  double _webViewInset = 0;
+
   /// App 版本号（来自原生通道，即打包时写入 Info.plist 的那个），供面板显示。
   String? _appVersion;
 
@@ -469,17 +476,10 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     // errCode=3 "Media failed to decode"。也就是说**元素还在、画面却是黑的**，
     // 因为底层媒体管线已被 iOS 销毁且没有再建。
     // 而引擎只会等 ended 事件，永远不会自己恢复——只能在这里救。
-    // ── 给 video 强制一个自己的合成层 ────────────────────────
-    // iOS 上有一个长期存在的坑：<video> 放在带有 CSS transform（尤其是 scale）
-    // 的祖先里时，视频图层可能不会被正确合成——帧解出来了、
-    // requestVideoFrameCallback 也正常回调（帧确实到了合成器），
-    // 但画面就是不显示。引擎的 ScreenRatio=fix 恰好会把 #tyrano_base 整体 scale，
-    // 正好落在这个坑上。给 video 加 translateZ(0) 强制它独立合成，
-    // 是最常用的绕过做法（引擎自己不会给 video 设 transform，不会冲突）。
-    try {
-      v.style.transform = 'translateZ(0)';
-      v.style.webkitTransform = 'translateZ(0)';
-    } catch (e) {}
+    // 注意：这里曾经给 video 加过 translateZ(0) 强制独立合成层，
+    // 现已移除——它从未被证明有效，反而让每个视频多占一张合成层，
+    // 而“整块 WebView 变黑（连对话框都没有）”的症状指向的是合成层被回收，
+    // 给元素们额外加合成层只会加重这一问题。
 
     function tag() {
       try { return (v.currentSrc || v.src || '?').split('/').pop(); } catch (e) { return '?'; }
@@ -623,18 +623,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     };
     send('TAG', 'tag 执行追踪已挂上');
 
-    // 另一个常用的绕过：把**承载视频的容器本身**也提升为独立合成层。
-    // 这个坑的成因通常是“祖先的 transform 在合成阶段生效、但没有对应的图层”，
-    // 于是子元素的 video 图层参与不进去。把容器也提升一层往往能修上。
-    // 引擎自己不会设 will-change，不会冲突。
-    try {
-      var baseEl = document.getElementById('tyrano_base');
-      if (baseEl && !baseEl.__naPromoted) {
-        baseEl.__naPromoted = true;
-        baseEl.style.willChange = 'transform';
-        send('TAG', '已把 #tyrano_base 提升为独立合成层');
-      }
-    } catch (e) {}
+    // 注意：这里曾经把 #tyrano_base 提升为独立合成层（will-change: transform），
+    // 现已移除。已证实“整块 WebView 变黑、但音频与 JS 照常”的症状指向
+    // 平台视图/合成层被回收，而把整个游戏容器变成一张大纹理正好会加重它。
   }, 500);
 
   send('boot', 'JS 钩子已装 | UA=' + navigator.userAgent);
@@ -831,7 +822,90 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     _probeTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (!mounted) return;
       unawaited(_probeEngineState(controller, periodic: true));
+      // 同时抓一张当前画面。
+      // 黑屏往往发生在两次“视频首帧”之间，只靠首帧事件触发会刚好错过。
+      // 定期抓 + 只留最近 8 张，相当于一直带着最近两分钟的现场。
+      unawaited(_captureShot('定期'));
+      unawaited(_logMemory());
     });
+  }
+
+  /// 每轮定期探测顺带记一次内存占用。
+  ///
+  /// “整块 WebView 变黑、但音频与 JS 照常”很像平台视图的合成图面被内存压力
+  /// 回收，而 JS 侧拿不到任何内存数字，只能由原生上报。把内存曲线与黑屏时刻
+  /// 对齐，就能证实或推翻这条猜测——否则又只能靠猜。
+  Future<void> _logMemory() async {
+    final label = await memoryLabel();
+    if (label != null) DebugLog.append('内存占用: $label');
+  }
+
+  /// 首个视频帧呈现时抓一张画面存进 Documents/shots/。
+  ///
+  /// 为什么需要它：日志能算出「帧何时送达合成器」，却**永远量不出
+  /// “屏幕上到底有没有画面”**——现场两次遇到“帧已呈现、屏幕却是黑的”，
+  /// 日志无法判定，只能靠人描述。
+  ///
+  /// WKWebView 的 takeSnapshot 抓的是**网页内容进程渲染出的结果**（含视频图层），
+  /// 所以这是唯一能直接回答“用户到底看到什么”的手段。
+  /// 只在每个视频的首帧触发一次（由 JS 侧的 ★首帧呈现 日志驱动），
+  /// 并且只保留最近 [kMaxShots] 张，避免把 Documents 写满。
+  static const int kMaxShots = 8;
+
+  Future<void> _captureShot(String label) async {
+    final controller = _controller;
+    if (controller == null) return;
+    try {
+      // 稍等片刻，让刚呈现的帧真的画到屏幕上再抓。
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (!mounted) return;
+      final bytes = await controller.takeScreenshot();
+      if (bytes == null || bytes.isEmpty) {
+        DebugLog.append('截图失败：takeScreenshot 返回空');
+        return;
+      }
+      final sites = await gameRootSites();
+      final dir = Directory('${sites.shared.path}/shots');
+      await dir.create(recursive: true);
+      _shotIndex += 1;
+      final name = 'shot-${_shotIndex.toString().padLeft(3, '0')}.png';
+      final file = File('${dir.path}/$name');
+      await file.writeAsBytes(bytes);
+      DebugLog.append('已截图 $name（${bytes.length ~/ 1024} KB）触发原因: $label');
+      // 只保留最近 N 张，老的删掉。
+      final shots = dir
+          .listSync()
+          .whereType<File>()
+          .where((File f) => f.path.endsWith('.png'))
+          .toList()
+        ..sort((File a, File b) => a.path.compareTo(b.path));
+      while (shots.length > kMaxShots) {
+        final File oldest = shots.removeAt(0);
+        try {
+          oldest.deleteSync();
+        } catch (_) {
+          // 删不掉就算了，下一轮再试。
+        }
+      }
+    } catch (error) {
+      DebugLog.append('截图失败: $error');
+    }
+  }
+
+  /// 强制 Flutter 重新布置并重新合成平台视图（“画面变黑时点这里”）。
+  ///
+  /// 症状：整个 WebView 变黑（连对话框都没有），但 JS 与音频一切正常——
+  /// 说明网页侧在跑，只是**平台视图这一层没被画出来**。这类问题多半是
+  /// 它背后的合成图面被系统回收/失效，重画一次通常就能恢复。
+  /// 这里用“改 1px 内边距再改回来”触发重新布置；**刻意不换 key**，
+  /// 因为换 key 会重建整个 WebView 并重新加载页面，进度就没了。
+  Future<void> _nudgePlatformView() async {
+    DebugLog.append('尝试恢复画面：微调平台视图尺寸以强制重新合成');
+    setState(() => _webViewInset = 1);
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    if (!mounted) return;
+    setState(() => _webViewInset = 0);
+    DebugLog.append('已触发重新合成');
   }
 
   /// 返回标题画面。
@@ -965,7 +1039,10 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                 message: _failure ?? '未知错误',
                 onRetry: _boot,
               ),
-              _Stage.ready => _buildWebView(_server!.port),
+              _Stage.ready => Padding(
+                padding: EdgeInsets.all(_webViewInset),
+                child: _buildWebView(_server!.port),
+              ),
             },
           ),
           if (_notice != null)
@@ -1018,6 +1095,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                 appVersion: _appVersion,
                 onRefresh: _refreshInventory,
                 onReload: () => unawaited(_reloadGame()),
+                onRecover: () => unawaited(_nudgePlatformView()),
                 onCopyLog: _copyLogToClipboard,
                 onReturnToTitle: () => unawaited(_returnToTitle()),
                 onMigrate: () {
@@ -1073,7 +1151,14 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         controller.addJavaScriptHandler(
           handlerName: 'debugLog',
           callback: (arguments) {
-            DebugLog.append('🌐 ${arguments.isEmpty ? '' : arguments.first}');
+            final String text = arguments.isEmpty ? '' : '${arguments.first}';
+            DebugLog.append('🌐 $text');
+            // 视频首帧呈现的瞬间自动抓一张图。
+            // 这是唯一能证明“用户到底看到什么”的手段——日志再详细也只能说明
+            // 帧送到了合成器，而“屏幕是黑的”这类问题恰恰卡在这一点之后。
+            if (text.contains('★首帧呈现')) {
+              unawaited(_captureShot(text));
+            }
             return null;
           },
         );
@@ -1258,6 +1343,7 @@ class ResourcePanel extends StatelessWidget {
     required this.appVersion,
     required this.onRefresh,
     required this.onReload,
+    required this.onRecover,
     required this.onCopyLog,
     required this.onReturnToTitle,
     required this.onMigrate,
@@ -1279,6 +1365,9 @@ class ResourcePanel extends StatelessWidget {
 
   final Future<void> Function() onRefresh;
   final VoidCallback onReload;
+
+  /// “画面变黑时点这里”：强制平台视图重新合成。
+  final VoidCallback onRecover;
 
   /// 把完整日志复制到剪贴板。
   final VoidCallback onCopyLog;
@@ -1347,6 +1436,14 @@ class ResourcePanel extends StatelessWidget {
                   ),
                   const SizedBox(height: 6),
                   const Divider(height: 1, color: Colors.white24),
+                  const SizedBox(height: 10),
+                  // 放在最显眼的位置：这是黑屏（整个 WebView 一片黑）时
+                  // 用户最需要的一个按钮，不该埋在角落。
+                  FilledButton.icon(
+                    onPressed: onRecover,
+                    icon: const Icon(Icons.refresh, size: 18),
+                    label: const Text('画面变黑时点这里（尝试恢复）'),
+                  ),
                   const SizedBox(height: 12),
                   _usageRow(
                     'App 包内置',

@@ -43,6 +43,22 @@ import UIKit
         // build 与版本号通常一致（打包脚本会把两者写成同一个值），
         // 一致时就只报一个，避免界面出现“1.0.1 (build 1.0.1)”这种冗余。
         result(short == build ? short : "\(short) (build \(build))")
+      case "memory":
+        // 报告本进程的内存占用。
+        // 为什么需要：JS 侧拿不到任何内存数字，而“整块 WebView 变黑、
+        // 但音频与 JS 照常”很像平台视图/合成图面被内存压力回收——
+        // 把数字放进日志才能验证这个猜测，否则只能靠猜。
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+          MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) { pointer -> kern_return_t in
+          pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &count)
+          }
+        }
+        result(kr == KERN_SUCCESS
+          ? String(format: "%.0f MB", Double(info.phys_footprint) / 1048576.0)
+          : "查询失败(\(kr))")
       default:
         result(FlutterMethodNotImplemented)
       }

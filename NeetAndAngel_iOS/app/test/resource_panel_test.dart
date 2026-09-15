@@ -46,6 +46,7 @@ void main() {
     String? appVersion,
     VoidCallback? onCopyLog,
     VoidCallback? onReturnToTitle,
+    VoidCallback? onRecover,
   }) =>
       wrap(
         ResourcePanel(
@@ -57,6 +58,7 @@ void main() {
           appVersion: appVersion,
           onRefresh: () async {},
           onReload: () {},
+          onRecover: onRecover ?? () {},
           onCopyLog: onCopyLog ?? () {},
           onReturnToTitle: onReturnToTitle ?? () {},
           onMigrate: () {},
@@ -281,6 +283,24 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(returned, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('面板上有「画面变黑时点这里」的恢复按钮', (tester) async {
+    var recovered = 0;
+    await tester.pumpWidget(panel(
+      inventory: GameInventory(
+        bundled: usage(6084, 3650000000),
+        shared: usage(0, 0),
+        saveBytes: null,
+      ),
+      onRecover: () => recovered += 1,
+    ));
+
+    expect(find.textContaining('画面变黑时点这里'), findsOneWidget);
+    await tester.tap(find.textContaining('画面变黑时点这里'));
+    await tester.pumpAndSettle();
+    expect(recovered, 1);
     expect(tester.takeException(), isNull);
   });
 

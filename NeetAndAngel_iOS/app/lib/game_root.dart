@@ -156,6 +156,18 @@ Future<String?> appVersionLabel() async {
   }
 }
 
+/// 查询本进程的内存占用（形如 “412 MB”）。
+///
+/// 为什么需要：JS 侧拿不到任何内存数字，而“整块 WebView 变黑、但音频与
+/// JS 照常”很像合成图面被内存压力回收。把这个数字写进日志才能验证它。
+Future<String?> memoryLabel() async {
+  try {
+    return await _bundleChannel.invokeMethod<String>('memory');
+  } catch (_) {
+    return null;
+  }
+}
+
 /// 探测目录是否是一个可用的 TyranoScript 工程根。
 ///
 /// 只认三个「必须有」的锚点文件，避免误把空目录或半个拷贝当成可用资源——
