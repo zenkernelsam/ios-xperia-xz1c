@@ -56,6 +56,17 @@ done
 [ -d "$APP" ] || die "找不到构建产物：$APP
 请先在 app/ 下执行：flutter build ios --release --no-codesign"
 
+# --- 防呆：产物必须比源码新 -------------------------------------------------
+# 为什么必须查：flutter build 失败时，上一次的 Runner.app 会原地留着，
+# 本脚本若不检查就会用**旧产物**打出一个看起来成功、实际是废品的 IPA
+# （现场踩过：build 报错，但 IPA 照常生成、体积也正常，极具欺骗性）。
+STALE="$(find "$ROOT/app/lib" "$ROOT/app/ios/Runner" "$ROOT/app/tool" \
+        "$ROOT/app/pubspec.yaml" -type f -newer "$APP/Runner" 2>/dev/null | head -1)"
+[ -z "$STALE" ] || die "构建产物比源码旧，说明上次构建并未成功：
+  比产物更新的文件：$STALE
+请重新执行：cd app && flutter build ios --release --no-codesign"
+log "新鲜度校验通过：产物比源码新"
+
 # --- 打包前验证 -------------------------------------------------------------
 ARCH="$(lipo -info "$APP/Runner" 2>/dev/null | sed 's/.*: //')"
 [ "$ARCH" = "arm64" ] || die "可执行文件架构异常（期望 arm64，实际：$ARCH）。

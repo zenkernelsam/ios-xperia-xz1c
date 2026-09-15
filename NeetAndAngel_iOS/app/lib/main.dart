@@ -442,13 +442,13 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     function tag() {
       try { return (v.currentSrc || v.src || '?').split('/').pop(); } catch (e) { return '?'; }
     }
-    ['loadedmetadata', 'loadstart', 'playing', 'waiting', 'stalled', 'pause', 'ended', 'error', 'abort', 'emptied']
+    ['loadedmetadata', 'loadstart', 'loadeddata', 'canplay', 'playing', 'waiting', 'stalled', 'pause', 'ended', 'error', 'abort', 'emptied']
       .forEach(function (type) {
         v.addEventListener(type, function () {
           var extra = '';
           if (type === 'error' && v.error) {
             extra = ' errCode=' + v.error.code + ' msg=' + (v.error.message || '');
-          } else if (type === 'loadedmetadata' || type === 'playing' || type === 'ended' || type === 'pause') {
+          } else if (type === 'loadedmetadata' || type === 'playing' || type === 'ended' || type === 'pause' || type === 'canplay') {
             // vw/vh 是最关键的一项：**videoWidth 为 0 就意味着解码器还没出帧，
             // 屏幕就是黑的**。用它可以在日志里“看见”黑屏，而不靠用户描述。
             extra = ' t=' + (v.currentTime || 0).toFixed(2) +
@@ -543,6 +543,29 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     out.videoCount = videos.length;
     out.videoCreatedTotal = window.__naVideosCreated || 0;
   } catch (e) { out.videoProbeError = String(e); }
+  // 资源取用耗时：用来把“取图慢”和“解码/绘制慢”分开。
+  // fetch 很快但画面还是黑的 ⇒ 卡在解码/绘制，不是网络；
+  // fetch 本身就要好几秒 ⇒ 是服务端/传输问题。
+  try {
+    var entries = performance.getEntriesByType('resource');
+    var imgs = [];
+    for (var k = 0; k < entries.length; k++) {
+      var r = entries[k];
+      // 刻意不用正则：正则里的美元号和反斜杠在 Dart 字符串里都有转义语义
+      // （这段 JS 本身就在 Dart 的三引号字符串里），用 indexOf 最稳。
+      var low = r.name.toLowerCase();
+      if (low.indexOf('.png') < 0 && low.indexOf('.jpg') < 0 &&
+          low.indexOf('.jpeg') < 0 && low.indexOf('.webp') < 0) continue;
+      imgs.push({
+        n: r.name.split('/').pop(),
+        ms: Math.round(r.duration),
+        kb: Math.round((r.transferSize || 0) / 1024)
+      });
+    }
+    imgs.sort(function (a, b) { return b.ms - a.ms; });
+    out.imageCount = imgs.length;
+    out.slowestImages = imgs.slice(0, 6);
+  } catch (e) { out.resourceProbeError = String(e); }
   return JSON.stringify(out);
 })();
 ''');
