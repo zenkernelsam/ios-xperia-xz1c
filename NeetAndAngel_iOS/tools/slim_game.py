@@ -374,7 +374,8 @@ def write_video_manifest(root: str, output: str, jobs: int, threshold: int) -> i
 
 
 def video_reencode(root: str, encoder: str, crf: int, jobs: int, apply: bool,
-                   min_kbps: int = 0, limit: int = 0, gpu_decode: bool = False) -> int:
+                   min_kbps: int = 0, limit: int = 0, gpu_decode: bool = False,
+                   max_kbps: int = 0, cap_factor: float = 0.0) -> int:
     section(f"④ 视频重编码 -> {encoder}（质量值 {crf}）")
     if encoder not in VIDEO_ENCODERS:
         print(f"  [ERROR] 未知编码器 {encoder}；可用：{', '.join(VIDEO_ENCODERS)}")
@@ -414,25 +415,43 @@ def video_reencode(root: str, encoder: str, crf: int, jobs: int, apply: bool,
         print(f"  {(label + ' kbps'):<16}{len(bucket):>6}"
               f"{human(bucket_bytes):>12}{bucket_bytes / total_bytes * 100:>7.1f}%")
 
+    # 选批：min_kbps 与 max_kbps 互斥（同时给以后者为准）。
+    # max_kbps 是为“把剩下那批低码率素材也转成 H.264”准备的：
+    # 本作 683 个视频里 207 个高码率的已转，剩下 476 个都低于 5000 kbps。
     if min_kbps > 0:
         selected = [r for r in probed if r[1] * 8 / r[2] / 1000 >= min_kbps]
+        range_label = f"≥{min_kbps} kbps"
+    elif max_kbps > 0:
+        selected = [r for r in probed if r[1] * 8 / r[2] / 1000 < max_kbps]
+        range_label = f"<{max_kbps} kbps"
     else:
         selected = list(probed)
+        range_label = "全部"
     selected_bytes = sum(r[1] for r in selected)
-    print(f"  ≥{min_kbps} kbps 待处理: {len(selected)} 个 / {human(selected_bytes)}"
+    print(f"  {range_label} 待处理: {len(selected)} 个 / {human(selected_bytes)}"
           f"（占视频 {selected_bytes / total_bytes * 100:.1f}%）")
     if limit > 0 and limit < len(selected):
         print(f"  试跑模式 --limit {limit}：本次只处理前 {limit} 个"
               "（建议先试跑、抽看质量与体积，确认后再去掉 --limit 全量跑）")
         selected = selected[:limit]
         selected_bytes = sum(r[1] for r in selected)
-    if min_kbps <= 0:
+    if min_kbps <= 0 and max_kbps <= 0:
         print("  提示：加 --only-above-kbps 5000 可只动码率异常的那批，"
-              "耗时与画质风险都降到约 1/3。")
+              "耗时与画质风险都降到约 1/3；"
+              "加 --only-below-kbps 5000 则相反，只动低码率那批。")
 
     if not apply:
-        # 实测样本降到 23~40%；高码率文件通常更乐观，这里保守按省 60% 估。
-        print(f"  预估可省 {human(selected_bytes * 0.6)} ~ {human(selected_bytes * 0.77)}（有损）")
+        if max_kbps > 0:
+            # 这批是“为了统一成 H.264（以便原生播放）”而转，目标不是省体积。
+            # 而且低码率素材用 CQ 重编码**很可能反而变大**（H.264 的码率效率
+            # 低于 VP9），所以这里**不给“可省”预估**，免得误导。
+            print("  注意：这批的目的是统一编码，不是省体积——“预估可省”不适用。")
+            print("  建议先 --limit 5 试跑看实际数字，并用 --cap-factor 1.2 "
+                  "给单文件码率设上限，避免整体膨胀。")
+        else:
+            # 实测样本降到 23~40%；高码率文件通常更乐观，这里保守按省 60% 估。
+            print(f"  预估可省 {human(selected_bytes * 0.6)} ~ "
+                  f"{human(selected_bytes * 0.77)}（有损）")
         print(f"  输出扩展名 {extension}；同名输出已存在则跳过（断点续跑）")
         return 0
 
@@ -442,7 +461,12 @@ def video_reencode(root: str, encoder: str, crf: int, jobs: int, apply: bool,
     started = time.monotonic()
     done = 0
 
-    def encode(path: str) -> tuple[str, int, str | None]:
+    def encode(item: tuple[str, int, float]) -> tuple[str, int, str | None]:
+        # 注意：probed 存的是 3 元组（路径 / 字节 / 秒），码率是现算的。
+        # 这里曾经按 4 元组解包，结果是每个文件都抛 ValueError 而失败
+        # （本地跑一次测试就抓到了，没带到对方机器上）。
+        path, src_bytes, src_seconds = item
+        src_kbps = src_bytes * 8 / src_seconds / 1000 if src_seconds > 0 else 0
         # 输出与源同扩展名时（如 vp9 保持 .webm），输出路径会与输入重合：
         # 直接 `ffmpeg -i x.webm ... x.webm` 会把输入覆盖掉，是致命的。
         # 因此写到临时文件，成功后用 os.replace 原子替换。
@@ -456,10 +480,20 @@ def video_reencode(root: str, encoder: str, crf: int, jobs: int, apply: bool,
         if os.path.exists(target):
             os.remove(target)
 
+        # 码率上限：低码率素材用固定 CQ 重编码**可能反而变大**——
+        # VP9 在同画质下的码率效率高于 H.264，所以拿 CQ 直接转很容易膨胀。
+        # cap_factor 按「源码率的倍数」给一个 VBV 上限，保证单个文件不会胀。
+        # 0 表示不限（高码率那批不需要，它们本来就在降）。
+        cap_args: list[str] = []
+        if cap_factor > 0 and src_kbps > 0:
+            cap = max(200, int(src_kbps * cap_factor))
+            cap_args = ["-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"]
+
         before = os.path.getsize(path)
         code = subprocess.run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-             *decode_args, "-i", path, *codec_args, *quality_args, str(crf), target],
+             *decode_args, "-i", path, *codec_args, *quality_args, str(crf),
+             *cap_args, target],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
         ).returncode
         # 先验后删：编码必须成功且产物非空，才允许动原文件。
@@ -474,7 +508,7 @@ def video_reencode(root: str, encoder: str, crf: int, jobs: int, apply: bool,
         return path, before - after, None
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        for path, saved, error in pool.map(encode, [r[0] for r in selected]):
+        for path, saved, error in pool.map(encode, selected):
             done += 1
             if error == "已存在":
                 continue
@@ -513,6 +547,13 @@ def main() -> int:
     parser.add_argument("--only-above-kbps", type=int, default=0,
                         help="只重编码码率高于该值的视频（0=全部）；"
                              "本作实测建议 5000，可只动 63%% 的体积但只需约 1/3 的时间")
+    parser.add_argument("--only-below-kbps", type=int, default=0,
+                        help="只重编码码率低于该值的视频（0=不限）；"
+                             "把剩下的低码率素材也统一转成 H.264 时用 5000")
+    parser.add_argument("--cap-factor", type=float, default=0.0,
+                        help="输出码率上限 = 源码率 × 该倍数（0=不限）。"
+                             "低码率素材用固定 CQ 转成 H.264 容易反而变大，"
+                             "给个 1.2 左右的上限可以保证单文件不膨胀")
     parser.add_argument("--limit", type=int, default=0,
                         help="只处理前 N 个（0=全部），用于先试跑几个再批量")
     parser.add_argument("--write-video-manifest", metavar="PATH",
@@ -552,7 +593,8 @@ def main() -> int:
         default_crf = {"h264": 26, "vp9": 28, "nvenc-h264": 26, "nvenc-hevc": 28}
         crf = args.crf if args.crf is not None else default_crf.get(args.video, 26)
         saved += video_reencode(args.root, args.video, crf, args.jobs, args.apply,
-                                args.only_above_kbps, args.limit, args.gpu_decode)
+                                args.only_above_kbps, args.limit, args.gpu_decode,
+                                args.only_below_kbps, args.cap_factor)
 
     after_files, after_bytes = total_size(args.root)
     section("结果")

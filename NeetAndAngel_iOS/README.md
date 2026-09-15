@@ -54,8 +54,17 @@ NeetAndAngel_iOS/                 ← 主工作区（Patch 仓库内，其余目
 | **Tier A** | **5.4 GiB** | 删 `.ogg`（765 MiB，引擎在 Safari 只读 `.m4a`）+ Electron 残留（2.6 MiB） | ✅ 已完成 |
 | **Tier C** | **3.4 GiB** | 视频重编码：只动码率 ≥5000 kbps 的 **207 个**，NVENC H.264 CQ26，2.954→0.944 GiB（−68%） | ✅ 已完成（Windows/RTX 2080） |
 | Tier B | ~3.2 GiB | 背景图 PNG→JPEG q92（仅无 alpha 的 623 张，约可再省 247 MiB） | ⬜ 可选 |
+| **Tier D** | **~2.2 GiB** | 把剩下 **476 个** VP9 也统一转成 H.264（**为兼容性**，非为体积） | ⬜ 移交 Windows，见下方 handover |
 
 即：**从 6.19 GiB 降到 3.4 GiB（约 55%），而游戏数据里的引用一个字节都没改。**
+Tier D 完成后再降到约 **2.2 GiB**（本机 8 样本实测降约 73%）。
+
+> **Tier D 是为什么做的**：iOS 的原生播放器（AVFoundation）**不支持 VP9/WebM**。
+> 当前视频全部由 WKWebView 的 `<video>` 播放，而它在 iOS 上会出现
+> 「声音正常、画面长时间黑着不出」的合成问题（轻量手段如 `translateZ(0)`、
+> `will-change`、管线自愈均已试过且无效）。要改到原生播放器上播放，
+> 就必须先把所有视频统一成 H.264/MP4。
+> 任务文档：[`HANDOVER_WINDOWS_VP9_TO_H264.md`](HANDOVER_WINDOWS_VP9_TO_H264.md)
 
 **为什么不需要改游戏数据**：剧本里有 229 处图片路径是 `[eval]` 动态拼接的，
 逐处改写风险极高。因此 `local_server.dart` 增加了「同基名换扩展名」回退：
@@ -77,6 +86,11 @@ python3 tools/slim_game.py game --video h264 --only-above-kbps 5000 --limit 2 --
 > 软件编码太慢，实际做法是交 Windows(RTX 2080) 用 NVENC 跑，
 > 再回传合并（见 [`HANDOVER_WINDOWS_VIDEO_SLIM.md`](HANDOVER_WINDOWS_VIDEO_SLIM.md)
 > 与 [`docs/DECISION_LOG.md`](docs/DECISION_LOG.md) 决策 18/20/21）。
+>
+> **第二批（Tier D）**：把剩下 476 个 VP9 也统一成 H.264，
+> 目的是让视频能改由原生播放器播放。任务文档：
+> [`HANDOVER_WINDOWS_VP9_TO_H264.md`](HANDOVER_WINDOWS_VP9_TO_H264.md)。
+> 精确工作清单：[`docs/video_todo_h264.csv`](docs/video_todo_h264.csv)。
 
 ### 与另一台机器回传结果的合并
 
