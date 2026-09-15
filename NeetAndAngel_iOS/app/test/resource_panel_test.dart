@@ -41,12 +41,14 @@ void main() {
     GameInventory? inventory,
     TreeDiff? diff,
     bool needsProvisioning = false,
+    bool resourcesDiffer = false,
     bool measuring = false,
     String? logTail,
     String? appVersion,
     VoidCallback? onCopyLog,
     VoidCallback? onReturnToTitle,
     VoidCallback? onRecover,
+    VoidCallback? onForceMigrate,
   }) =>
       wrap(
         ResourcePanel(
@@ -54,6 +56,7 @@ void main() {
           measuring: measuring,
           migrationDiff: diff,
           needsProvisioning: needsProvisioning,
+          resourcesDiffer: resourcesDiffer,
           logTail: logTail,
           appVersion: appVersion,
           onRefresh: () async {},
@@ -61,6 +64,7 @@ void main() {
           onRecover: onRecover ?? () {},
           onCopyLog: onCopyLog ?? () {},
           onReturnToTitle: onReturnToTitle ?? () {},
+          onForceMigrate: onForceMigrate ?? () {},
           onMigrate: () {},
           onClose: () {},
         ),
@@ -283,6 +287,44 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(returned, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('资源不一致时：明确提示并提供覆盖迁移（否则 Documents 永远是旧的）', (tester) async {
+    var forced = 0;
+    await tester.pumpWidget(panel(
+      inventory: GameInventory(
+        bundled: usage(6084, 2857000000),
+        shared: usage(6084, 3650000000),
+        saveBytes: null,
+      ),
+      resourcesDiffer: true,
+      onForceMigrate: () => forced += 1,
+    ));
+
+    expect(find.text('包内资源与 Documents 不一致'), findsOneWidget);
+    await tester.tap(find.text('重新迁移（覆盖 Documents）'));
+    await tester.pumpAndSettle();
+    // 未确认前不应触发
+    expect(forced, 0);
+    expect(find.text('用包内资源覆盖 Documents？'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, '覆盖'));
+    await tester.pumpAndSettle();
+    expect(forced, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('资源一致时不显示覆盖提示', (tester) async {
+    await tester.pumpWidget(panel(
+      inventory: GameInventory(
+        bundled: usage(6084, 2857000000),
+        shared: usage(6084, 2857000000),
+        saveBytes: null,
+      ),
+    ));
+
+    expect(find.text('包内资源与 Documents 不一致'), findsNothing);
+    expect(find.textContaining('重新迁移'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

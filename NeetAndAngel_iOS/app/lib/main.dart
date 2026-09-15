@@ -134,6 +134,14 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   bool _measuring = false;
   bool _needsProvisioning = false;
 
+  /// 包内资源与 Documents 那份是否明显不一致。
+  ///
+  /// 为什么必须检测：迁移逻辑看到 Documents「已就绪」就会直接跳过，
+  /// 所以当**包内资源被更新过**（例如视频全部转成 H.264 之后），
+  /// 只靠原来的迁移按钮**永远更新不了 Documents 里那份旧资源**。
+  /// 必须显式提示，并允许强制覆盖。
+  bool _resourcesDiffer = false;
+
   /// 迁移完成后的逐文件比对结果。
   /// 
   /// 这是用户切换精简包之前唯一一次确认 Documents 副本真的完整的机会，
@@ -364,7 +372,10 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   }
 
   /// 执行「内置资源 → Documents」迁移。
-  Future<void> _startProvisioning() async {
+  ///
+  /// [force] 为 true 时**不考虑 Documents 是否已就绪**，直接覆盖——
+  /// 这是包内资源更新后唯一能刷新 Documents 的途径。
+  Future<void> _startProvisioning({bool force = false}) async {
     _noticeTimer?.cancel();
     setState(() {
       _notice = null;
@@ -387,6 +398,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           if (mounted) setState(() => _provision = progress);
         },
         shouldCancel: () => _cancelProvision,
+        force: force,
       );
 
       if (!mounted) return;
@@ -979,6 +991,13 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         _inventory = inventory;
         _needsProvisioning = needed;
         _logTail = logTail;
+        // 两边都有内容、且体积差得超过 2% ⇒ 包内那份已经换过，Documents 是旧的。
+        // 阈值取 2% 是为了避开统计噪音，不把正常的小差异当成需要覆盖。
+        final bundledBytes = inventory.bundled.bytes;
+        final sharedBytes = inventory.shared.bytes;
+        _resourcesDiffer = bundledBytes > 0 &&
+            sharedBytes > 0 &&
+            (bundledBytes - sharedBytes).abs() > bundledBytes * 0.02;
       });
     } catch (error) {
       debugPrint('[NeetAndAngel] 统计资源占用失败: $error');
@@ -1091,6 +1110,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                 measuring: _measuring,
                 migrationDiff: _migrationDiff,
                 needsProvisioning: _needsProvisioning,
+                resourcesDiffer: _resourcesDiffer,
                 logTail: _logTail,
                 appVersion: _appVersion,
                 onRefresh: _refreshInventory,
@@ -1101,6 +1121,10 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                 onMigrate: () {
                   setState(() => _panelOpen = false);
                   unawaited(_startProvisioning());
+                },
+                onForceMigrate: () {
+                  setState(() => _panelOpen = false);
+                  unawaited(_startProvisioning(force: true));
                 },
                 onClose: () => setState(() => _panelOpen = false),
               ),
@@ -1339,6 +1363,7 @@ class ResourcePanel extends StatelessWidget {
     required this.measuring,
     required this.migrationDiff,
     required this.needsProvisioning,
+    required this.resourcesDiffer,
     required this.logTail,
     required this.appVersion,
     required this.onRefresh,
@@ -1346,6 +1371,7 @@ class ResourcePanel extends StatelessWidget {
     required this.onRecover,
     required this.onCopyLog,
     required this.onReturnToTitle,
+    required this.onForceMigrate,
     required this.onMigrate,
     required this.onClose,
   });
@@ -1354,6 +1380,9 @@ class ResourcePanel extends StatelessWidget {
   final bool measuring;
   final TreeDiff? migrationDiff;
   final bool needsProvisioning;
+
+  /// 包内资源与 Documents 那份是否明显不一致（不一致时必须让用户覆盖一次）。
+  final bool resourcesDiffer;
 
   /// 调试日志的末尾片段。直接显示在面板里，这样在手机上不用连电脑
   /// 也能看到发生了什么（也可以去「文件」App 把整个日志文件拷出来）。
@@ -1374,6 +1403,9 @@ class ResourcePanel extends StatelessWidget {
 
   /// 返回标题画面（跳 title.ks）。
   final VoidCallback onReturnToTitle;
+
+  /// 强制用包内资源覆盖 Documents（包内更新过、Documents 是旧的时候用）。
+  final VoidCallback onForceMigrate;
 
   final VoidCallback onMigrate;
   final VoidCallback onClose;
@@ -1434,6 +1466,42 @@ class ResourcePanel extends StatelessWidget {
                     '版本 ${appVersion ?? '未知'}',
                     style: const TextStyle(fontSize: 11.5, color: Colors.white54),
                   ),
+                  if (resourcesDiffer) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0x33FFB300),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0x66FFB300)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '包内资源与 Documents 不一致',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFFFFD479),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          const Text(
+                            '迁移逻辑看到 Documents「已就绪」就会跳过，所以只点普通的迁移按钮'
+                            '永远更新不了 Documents 那份。这里必须显式覆盖一次。',
+                            style: TextStyle(fontSize: 11, color: Colors.white70, height: 1.5),
+                          ),
+                          const SizedBox(height: 8),
+                          FilledButton.icon(
+                            onPressed: () => unawaited(_confirmForceMigrate(context)),
+                            icon: const Icon(Icons.sync, size: 18),
+                            label: const Text('重新迁移（覆盖 Documents）'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 6),
                   const Divider(height: 1, color: Colors.white24),
                   const SizedBox(height: 10),
@@ -1614,6 +1682,35 @@ class ResourcePanel extends StatelessWidget {
       ),
     );
     if (confirmed == true) onReturnToTitle();
+  }
+
+  /// 覆盖迁移前弹确认：它会替换 Documents 里现有的游戏资源。
+  ///
+  /// 存档**不受影响**——存档在浏览器的 localStorage 里，不在 game/ 目录下。
+  Future<void> _confirmForceMigrate(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF1B1E23),
+        title: const Text('用包内资源覆盖 Documents？'),
+        content: const Text(
+          'Documents 里现有的游戏资源会被替换成包内这份。\n\n'
+          '存档不受影响（它在浏览器的存储里，不在游戏资源目录下）。\n'
+          '过程是先拷贝到暂存目录再整体替换，中途失败会保留原样。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('覆盖'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) onForceMigrate();
   }
 
   Widget _usageRow(
