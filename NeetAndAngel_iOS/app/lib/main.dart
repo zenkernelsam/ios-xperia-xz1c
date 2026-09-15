@@ -184,6 +184,44 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     // loopback 套接字，不探活的话表现是「回前台后所有资源都读不到」。
     if (state == AppLifecycleState.resumed) {
       unawaited(_server?.onAppResumed());
+      // 回前台必须推一下可能被卡住的影片，理由见 _resumePausedVideos。
+      unawaited(_resumePausedVideos());
+    }
+  }
+
+  /// 回到前台时，把停在 `<movie>` 图层里、被暂停却该继续播的视频重新推动。
+  ///
+  /// 为什么必须做：引擎的 `<movie>` 是**等视频的 `ended` 事件才推进剧情**的
+  /// （见 kag.tag_ext.js 的 playVideo）。切后台时 iOS 会暂停视频，而回来时
+  /// 不一定自动恢复；一旦没恢复，`ended` 永远不会触发，画面就永远停在那个
+  /// 黑底视频图层上——这正是“有时候一直加载不出来”的形态。
+  ///
+  /// 只动 `#tyrano_base` 里、已暂停且未播完、且数据已就绪的视频，
+  /// 不碰其它任何元素，避免干扰引擎自己的播放逻辑。
+  Future<void> _resumePausedVideos() async {
+    final controller = _controller;
+    if (controller == null) return;
+    try {
+      final result = await controller.evaluateJavascript(source: '''
+(function () {
+  var videos = document.querySelectorAll('#tyrano_base video');
+  var resumed = [];
+  for (var i = 0; i < videos.length; i++) {
+    var v = videos[i];
+    if (v.paused && !v.ended && v.readyState >= 3) {
+      try {
+        var p = v.play();
+        if (p && p.catch) { p.catch(function () {}); }
+        resumed.push((v.currentSrc || v.src || '?').split('/').pop());
+      } catch (e) {}
+    }
+  }
+  return JSON.stringify({ found: videos.length, resumed: resumed });
+})();
+''');
+      DebugLog.append('回前台检查影片: $result');
+    } catch (error) {
+      DebugLog.append('回前台检查影片失败: $error');
     }
   }
 
@@ -400,19 +438,23 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   function attachVideo(v) {
     if (!v || v.__naHooked) return;
     v.__naHooked = true;
+    window.__naVideosCreated = (window.__naVideosCreated || 0) + 1;
     function tag() {
       try { return (v.currentSrc || v.src || '?').split('/').pop(); } catch (e) { return '?'; }
     }
-    ['loadedmetadata', 'playing', 'waiting', 'stalled', 'pause', 'ended', 'error', 'abort', 'emptied']
+    ['loadedmetadata', 'loadstart', 'playing', 'waiting', 'stalled', 'pause', 'ended', 'error', 'abort', 'emptied']
       .forEach(function (type) {
         v.addEventListener(type, function () {
           var extra = '';
           if (type === 'error' && v.error) {
             extra = ' errCode=' + v.error.code + ' msg=' + (v.error.message || '');
           } else if (type === 'loadedmetadata' || type === 'playing' || type === 'ended' || type === 'pause') {
+            // vw/vh 是最关键的一项：**videoWidth 为 0 就意味着解码器还没出帧，
+            // 屏幕就是黑的**。用它可以在日志里“看见”黑屏，而不靠用户描述。
             extra = ' t=' + (v.currentTime || 0).toFixed(2) +
                     '/' + (isFinite(v.duration) ? v.duration.toFixed(2) : '?') +
-                    ' ready=' + v.readyState + ' paused=' + v.paused;
+                    ' ready=' + v.readyState + ' paused=' + v.paused +
+                    ' vw=' + (v.videoWidth || 0) + ' vh=' + (v.videoHeight || 0);
           }
           send('VIDEO', type + ' ' + tag() + extra);
         });
@@ -479,6 +521,8 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     }
   } catch (e) { out.error = String(e); }
   // 视频现场：把当前页面里所有 <video> 的状态带上。
+  // vw/vh 为 0 ⇒ 解码器没出帧（屏幕是黑的）；
+  // created/attached/detached 用来验证“解码器会话累积”这个假设。
   try {
     var videos = document.querySelectorAll('video');
     out.videos = [];
@@ -491,10 +535,13 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         ready: v.readyState,
         t: Number((v.currentTime || 0).toFixed(2)),
         dur: isFinite(v.duration) ? Number(v.duration.toFixed(2)) : -1,
+        vw: v.videoWidth || 0,
+        vh: v.videoHeight || 0,
         err: v.error ? v.error.code : 0
       });
     }
     out.videoCount = videos.length;
+    out.videoCreatedTotal = window.__naVideosCreated || 0;
   } catch (e) { out.videoProbeError = String(e); }
   return JSON.stringify(out);
 })();
