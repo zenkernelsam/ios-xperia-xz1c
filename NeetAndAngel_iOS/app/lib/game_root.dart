@@ -144,6 +144,18 @@ Future<String?> _nativeBundlePath() async {
   }
 }
 
+/// 查询 App 的版本号与构建号，用于让调试日志自报「这是哪一次构建」。
+///
+/// 为什么必须有：日志是跨启动累积的，没有构建标识就无法判断一份日志
+/// 来自修复前还是修复后——现场已经因此白跑过一轮（拿到日志却无法定性）。
+Future<String?> appVersionLabel() async {
+  try {
+    return await _bundleChannel.invokeMethod<String>('appVersion');
+  } catch (_) {
+    return null;
+  }
+}
+
 /// 探测目录是否是一个可用的 TyranoScript 工程根。
 ///
 /// 只认三个「必须有」的锚点文件，避免误把空目录或半个拷贝当成可用资源——

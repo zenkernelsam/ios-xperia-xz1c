@@ -31,11 +31,21 @@ import UIKit
       binaryMessenger: messenger
     )
     channel.setMethodCallHandler { call, result in
-      guard call.method == "bundlePath" else {
+      switch call.method {
+      case "bundlePath":
+        result(Bundle.main.bundlePath)
+      case "appVersion":
+        // 让日志与设置面板能自报“这是哪一次构建”。
+        // 没有它就无法判断一份日志来自修复前还是修复后——现场已经因这个
+        // 缺口白白多跑了一轮（拿到日志却无法定性）。
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        // build 与版本号通常一致（打包脚本会把两者写成同一个值），
+        // 一致时就只报一个，避免界面出现“1.0.1 (build 1.0.1)”这种冗余。
+        result(short == build ? short : "\(short) (build \(build))")
+      default:
         result(FlutterMethodNotImplemented)
-        return
       }
-      result(Bundle.main.bundlePath)
     }
   }
 

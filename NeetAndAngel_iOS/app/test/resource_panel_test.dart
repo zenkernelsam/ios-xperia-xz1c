@@ -43,7 +43,9 @@ void main() {
     bool needsProvisioning = false,
     bool measuring = false,
     String? logTail,
+    String? appVersion,
     VoidCallback? onCopyLog,
+    VoidCallback? onReturnToTitle,
   }) =>
       wrap(
         ResourcePanel(
@@ -52,9 +54,11 @@ void main() {
           migrationDiff: diff,
           needsProvisioning: needsProvisioning,
           logTail: logTail,
+          appVersion: appVersion,
           onRefresh: () async {},
           onReload: () {},
           onCopyLog: onCopyLog ?? () {},
+          onReturnToTitle: onReturnToTitle ?? () {},
           onMigrate: () {},
           onClose: () {},
         ),
@@ -207,6 +211,76 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(copied, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('显示版本号（一眼看出装的是哪一版）', (tester) async {
+    await tester.pumpWidget(panel(
+      inventory: GameInventory(
+        bundled: usage(6084, 3650000000),
+        shared: usage(0, 0),
+        saveBytes: null,
+      ),
+      appVersion: '1.0.1',
+    ));
+
+    expect(find.text('版本 1.0.1'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('版本未知时不崩（通道不可用）', (tester) async {
+    await tester.pumpWidget(panel(
+      inventory: GameInventory(
+        bundled: usage(6084, 3650000000),
+        shared: usage(0, 0),
+        saveBytes: null,
+      ),
+    ));
+
+    expect(find.text('版本 未知'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('点「返回标题」会先弹确认，确认后才回调', (tester) async {
+    var returned = 0;
+    await tester.pumpWidget(panel(
+      inventory: GameInventory(
+        bundled: usage(6084, 3650000000),
+        shared: usage(0, 0),
+        saveBytes: null,
+      ),
+      onReturnToTitle: () => returned += 1,
+    ));
+
+    await tester.tap(find.text('返回标题'));
+    await tester.pumpAndSettle();
+    // 未确认前不应触发跳转
+    expect(returned, 0);
+    expect(find.text('返回标题画面？'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(FilledButton, '返回标题'));
+    await tester.pumpAndSettle();
+    expect(returned, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('弹确认后选「取消」就不会返回标题', (tester) async {
+    var returned = 0;
+    await tester.pumpWidget(panel(
+      inventory: GameInventory(
+        bundled: usage(6084, 3650000000),
+        shared: usage(0, 0),
+        saveBytes: null,
+      ),
+      onReturnToTitle: () => returned += 1,
+    ));
+
+    await tester.tap(find.text('返回标题'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+
+    expect(returned, 0);
     expect(tester.takeException(), isNull);
   });
 

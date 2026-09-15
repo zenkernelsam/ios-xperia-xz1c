@@ -35,6 +35,8 @@ Future<void> main() async {
   // 日志尽早初始化：后面每一步都要往里写。真机上出问题时，用户可以直接用
   // 「文件」App 把这个日志拷出来，不必依赖 Xcode / Safari 远程调试。
   await DebugLog.init();
+  // 让日志自报构建标识：否则无法判断一份日志来自修复前还是修复后。
+  DebugLog.append('App 版本   : ${await appVersionLabel() ?? '查询失败'}');
   // 全局异常兜底：只要有任何未捕获异常，日志里一定留下痕迹，
   // 这样“白屏”时至少有据可查，而不是只能猜。
   FlutterError.onError = (details) {
@@ -107,6 +109,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   /// 本次启动使用的资源根。用它判断「当前跑的是包内资源还是 Documents 资源」。
   GameRoot? _root;
 
+  /// App 版本号（来自原生通道，即打包时写入 Info.plist 的那个），供面板显示。
+  String? _appVersion;
+
   /// WebView 控制器。仅用于向页面查询 localStorage 占用来展示，
   /// 不参与任何播放逻辑。
   InAppWebViewController? _controller;
@@ -162,7 +167,14 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    unawaited(_loadAppVersion());
     unawaited(_boot());
+  }
+
+  /// 取一次版本号供面板显示（通道不可用时保持 null，面板显示“未知”）。
+  Future<void> _loadAppVersion() async {
+    final label = await appVersionLabel();
+    if (mounted && label != null) setState(() => _appVersion = label);
   }
 
   @override
@@ -610,6 +622,19 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       return orig.apply(this, arguments);
     };
     send('TAG', 'tag 执行追踪已挂上');
+
+    // 另一个常用的绕过：把**承载视频的容器本身**也提升为独立合成层。
+    // 这个坑的成因通常是“祖先的 transform 在合成阶段生效、但没有对应的图层”，
+    // 于是子元素的 video 图层参与不进去。把容器也提升一层往往能修上。
+    // 引擎自己不会设 will-change，不会冲突。
+    try {
+      var baseEl = document.getElementById('tyrano_base');
+      if (baseEl && !baseEl.__naPromoted) {
+        baseEl.__naPromoted = true;
+        baseEl.style.willChange = 'transform';
+        send('TAG', '已把 #tyrano_base 提升为独立合成层');
+      }
+    } catch (e) {}
   }, 500);
 
   send('boot', 'JS 钩子已装 | UA=' + navigator.userAgent);
@@ -763,6 +788,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         z: vcs.zIndex,
         pos: vcs.position,
         op: vcs.opacity,
+        // transform 用来确认「强制合成层」到底有没有生效——
+        // 没有这一项就无法区分“补丁没生效”与“补丁生效但没解决问题”。
+        tf: (vcs.transform || '').slice(0, 40),
         ancestors: chain
       });
     }
@@ -804,6 +832,33 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       if (!mounted) return;
       unawaited(_probeEngineState(controller, periodic: true));
     });
+  }
+
+  /// 返回标题画面。
+  ///
+  /// 用引擎自己的 `jump`——游戏本体的 first.ks 里就是 `@jump storage="title.ks"`，
+  /// 这里不另造机制。调用前由面板弹确认，避免误触丢掉未存档的进度。
+  Future<void> _returnToTitle() async {
+    final controller = _controller;
+    if (controller == null) {
+      DebugLog.append('返回标题：WebView 尚未就绪，忽略');
+      return;
+    }
+    DebugLog.append('用户触发返回标题，跳转 title.ks');
+    try {
+      final result = await controller.evaluateJavascript(source: '''
+(function () {
+  try {
+    if (!(window.TYRANO && TYRANO.kag && TYRANO.kag.ftag)) return 'engine-not-ready';
+    TYRANO.kag.ftag.startTag('jump', { storage: 'title.ks' });
+    return 'ok';
+  } catch (e) { return 'error: ' + e; }
+})();
+''');
+      DebugLog.append('返回标题结果: $result');
+    } catch (error) {
+      DebugLog.append('返回标题失败: $error');
+    }
   }
 
   /// 把完整日志复制到剪贴板。
@@ -960,9 +1015,11 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                 migrationDiff: _migrationDiff,
                 needsProvisioning: _needsProvisioning,
                 logTail: _logTail,
+                appVersion: _appVersion,
                 onRefresh: _refreshInventory,
                 onReload: () => unawaited(_reloadGame()),
                 onCopyLog: _copyLogToClipboard,
+                onReturnToTitle: () => unawaited(_returnToTitle()),
                 onMigrate: () {
                   setState(() => _panelOpen = false);
                   unawaited(_startProvisioning());
@@ -1198,9 +1255,11 @@ class ResourcePanel extends StatelessWidget {
     required this.migrationDiff,
     required this.needsProvisioning,
     required this.logTail,
+    required this.appVersion,
     required this.onRefresh,
     required this.onReload,
     required this.onCopyLog,
+    required this.onReturnToTitle,
     required this.onMigrate,
     required this.onClose,
   });
@@ -1214,11 +1273,18 @@ class ResourcePanel extends StatelessWidget {
   /// 也能看到发生了什么（也可以去「文件」App 把整个日志文件拷出来）。
   final String? logTail;
 
+  /// App 版本号（打包时写入 Info.plist 的那个），直接显示在面板上，
+  /// 这样一眼就能看出手机上装的是哪一版。
+  final String? appVersion;
+
   final Future<void> Function() onRefresh;
   final VoidCallback onReload;
 
   /// 把完整日志复制到剪贴板。
   final VoidCallback onCopyLog;
+
+  /// 返回标题画面（跳 title.ks）。
+  final VoidCallback onReturnToTitle;
 
   final VoidCallback onMigrate;
   final VoidCallback onClose;
@@ -1267,8 +1333,17 @@ class ResourcePanel extends StatelessWidget {
                         onPressed: onReload,
                         child: const Text('重新加载游戏'),
                       ),
+                      TextButton(
+                        onPressed: () => unawaited(_confirmReturnToTitle(context)),
+                        child: const Text('返回标题'),
+                      ),
                       TextButton(onPressed: onClose, child: const Text('关闭')),
                     ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '版本 ${appVersion ?? '未知'}',
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white54),
                   ),
                   const SizedBox(height: 6),
                   const Divider(height: 1, color: Colors.white24),
@@ -1419,6 +1494,29 @@ class ResourcePanel extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  /// 返回标题前弹确认：那是不可逆的（未存档进度会丢）。
+  Future<void> _confirmReturnToTitle(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF1B1E23),
+        title: const Text('返回标题画面？'),
+        content: const Text('未存档的进度会丢失。游戏内存过的档不受影响。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('返回标题'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) onReturnToTitle();
   }
 
   Widget _usageRow(

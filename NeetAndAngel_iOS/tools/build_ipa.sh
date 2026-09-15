@@ -36,8 +36,33 @@ WORK="$DIST/_payload"
 MODE="--full"
 BUILD_NUMBER=""
 
+# 版本号唯一来源：tools/version.txt（形如 1.0.1）。
+# 每次成功打完一个 IPA 就自动把 patch 位 +1，所以：
+#   · 不需要手工记当前版本；
+#   · 「先全量、后精简」两次打包天然得到 1.0.1 → 1.0.2，
+#     精简包版本天然高于全量包，安装器就会认成升级（这正是想要的）。
+# --version 可临时指定，--no-bump 可打完不递增。
+VERSION_FILE="$ROOT/tools/version.txt"
+BUMP_VERSION="yes"
+RELEASE_VERSION=""
+
 log() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf '\033[31m[ERROR] %s\033[0m\n' "$*" >&2; exit 1; }
+
+# --- 自检：变量后不得紧跟非 ASCII 字符 -----------------------------------------
+# 中文提示在本脚本里很常见，而“美元变量名紧跟多字节字符”这种写法会让 bash
+# 把那些字节当成变量名的一部分，直接报 unbound variable。
+# 本脚本已经因此抦过两次，其中两处还是旧代码里一直没走到的错误分支，随时可能炸。
+#
+# 用 awk 单进程完成，刻意不用管道：写成 `grep | grep | head` 时，
+# “没有命中”会让首个 grep 返回 1，配合 set -o pipefail 直接把脚本判为失败——
+# 也就是自检在“通过”时会杀掉自己（已实测踩到）。
+BAD_VAR="$(awk '
+  /^[[:space:]]*#/ { next }
+  /\$[A-Za-z_][A-Za-z0-9_]*[^ -~]/ { print FNR ": " $0; n++; if (n >= 3) exit }
+' "${BASH_SOURCE[0]}")"
+[ -z "$BAD_VAR" ] || die "本脚本存在「变量后紧跟非 ASCII 字符」，必须写成花括号形式：
+$BAD_VAR"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -48,6 +73,9 @@ while [ $# -gt 0 ]; do
       BUILD_NUMBER="$1"
       ;;
     --build-number=*) BUILD_NUMBER="${1#*=}" ;;
+    --version) shift; RELEASE_VERSION="${1:-}" ;;
+    --version=*) RELEASE_VERSION="${1#*=}" ;;
+    --no-bump) BUMP_VERSION="no" ;;
     *) die "未知参数：$1（可用：--full / --lite / --both / --build-number N）" ;;
   esac
   shift
@@ -55,6 +83,18 @@ done
 
 [ -d "$APP" ] || die "找不到构建产物：$APP
 请先在 app/ 下执行：flutter build ios --release --no-codesign"
+
+# --- 解析本次版本号 ---------------------------------------------------------
+if [ -z "$RELEASE_VERSION" ]; then
+  [ -f "$VERSION_FILE" ] || die "找不到版本号文件：$VERSION_FILE"
+  RELEASE_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+fi
+# 必须是 X.Y.Z 三段数字，否则后面写进 Info.plist 会得到非法版本号。
+case "$RELEASE_VERSION" in
+  [0-9]*.[0-9]*.[0-9]*) ;;
+  *) die "版本号格式非法：${RELEASE_VERSION}（应为 X.Y.Z，例如 1.0.1）" ;;
+ esac
+log "本次版本号：$RELEASE_VERSION"
 
 # --- 防呆：产物必须比源码新 -------------------------------------------------
 # 为什么必须查：flutter build 失败时，上一次的 Runner.app 会原地留着，
@@ -75,7 +115,7 @@ log "新鲜度校验通过：产物比源码新"
 
 # --- 打包前验证 -------------------------------------------------------------
 ARCH="$(lipo -info "$APP/Runner" 2>/dev/null | sed 's/.*: //')"
-[ "$ARCH" = "arm64" ] || die "可执行文件架构异常（期望 arm64，实际：$ARCH）。
+[ "$ARCH" = "arm64" ] || die "可执行文件架构异常（期望 arm64，实际：${ARCH}）。
 真机只接受 arm64；出现 x86_64 通常说明误用了模拟器构建产物。"
 log "架构校验通过：$ARCH"
 
@@ -110,10 +150,21 @@ pack() {
   # 产物未签名，改 Info.plist 不会破坏任何签名。
   local plist="$WORK/Payload/Runner.app/Info.plist"
   [ -f "$plist" ] || die "Payload 里找不到 Info.plist：$plist"
+
+  # 版本号：CFBundleShortVersionString 用 tools/version.txt；
+  # 未显式给 build number 时，让 CFBundleVersion 也跟版本号一致。
+  # 这样全量 1.0.1 → 精简 1.0.2，版本比较是逐段数字比较，精简包自然更高，
+  # 不需要再手工维护 build number 的顺序。
+  plutil -replace CFBundleShortVersionString -string "$RELEASE_VERSION" "$plist" \
+    || die "写入 CFBundleShortVersionString 失败"
   if [ -n "$BUILD_NUMBER" ]; then
     plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$plist" \
       || die "写入 CFBundleVersion 失败"
-    log "build number 已设为 $BUILD_NUMBER"
+    log "build number 已显式设为 ${BUILD_NUMBER}（版本号 ${RELEASE_VERSION}）"
+  else
+    plutil -replace CFBundleVersion -string "$RELEASE_VERSION" "$plist" \
+      || die "写入 CFBundleVersion 失败"
+    log "版本号已设为 ${RELEASE_VERSION}（build 与版本号一致）"
   fi
 
   log "压缩为 IPA（${label}）"
@@ -148,6 +199,14 @@ pack() {
     "$(plutil -extract CFBundleIdentifier raw -o - "$plist")" \
     "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" \
     "$(plutil -extract CFBundleVersion raw -o - "$plist")"
+
+  # 打包成功后才递增版本号：失败时保持原值，不会白白跳号。
+  if [ "$BUMP_VERSION" = "yes" ]; then
+    local next
+    next="$(printf '%s' "$RELEASE_VERSION" | awk -F. '{printf "%s.%s.%d", $1, $2, $3+1}')"
+    printf '%s\n' "$next" > "$VERSION_FILE"
+    log "版本号已递增：${RELEASE_VERSION} → ${next}（下次打包生效）"
+  fi
 }
 
 case "$MODE" in
@@ -157,7 +216,7 @@ case "$MODE" in
     pack "完整版·含 game/ 资源" "$DIST/NeetAndAngel.ipa" no
     pack "精简版·资源放 Documents" "$DIST/NeetAndAngel-lite.ipa" yes
     ;;
-  *) die "未知参数：$MODE（可用：--full / --lite / --both）" ;;
+  *) die "未知参数：${MODE}（可用：--full / --lite / --both）" ;;
 esac
 
 rm -rf "$WORK"
