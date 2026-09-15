@@ -28,6 +28,28 @@
 
 ---
 
+## 0.5 【可直接粘给 Windows 上 AI Agent 的启动指令】
+
+```text
+克隆 https://github.com/zenkernelsam/Patch.git ，然后阅读并严格执行
+NeetAndAngel_iOS/HANDOVER_WINDOWS_VP9_TO_H264.md 。要点：
+
+1. 转码工具用本机剪映（JianyingPro）自带的 ffmpeg——本机驱动 596.49 只支持
+   NVENC API 13.0，portable/nightly 的 ffmpeg 要 13.1，一开就报错。
+   不要 winget install，直接用剪映那套。
+2. 解包必须用 tools/asar_tool.py，绝对不要用 npx @electron/asar
+   （会静默产出体积正确、内容全零的伪文件）。
+3. 先做 §3.2 的对账：把解包结果与 docs/video_todo_h264.csv 逐项比对，
+   必须完全一致才能往下走；不一致就停下来问我。
+4. 先 --limit 5 试跑，按 §4 验收；通过后再全量转那 476 个。
+5. 回传目录必须是 incoming/data/video/*.mp4（只回传新生成的 mp4）。
+
+文档里每一步都写了明确的验收标准与预期数字（数量、体积、时长）。
+**遇到不符合预期的地方就停下来把命令和输出贴出来，不要自行绕过。**
+```
+
+---
+
 ## 1. 任务边界
 
 ### 要做
