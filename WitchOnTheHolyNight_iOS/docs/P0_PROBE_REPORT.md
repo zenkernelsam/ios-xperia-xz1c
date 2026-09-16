@@ -209,7 +209,76 @@ sound.xp3   813/813      bgm.xp3       113/113
 
 ---
 
-## 6. 复现命令
+## 6. 引擎侧能力核验（源码级，不是猜测）
+
+数据侧搞清楚之后，同一条思路把**引擎侧**也先钉死：与其花几小时编译，不如先在源码里
+找齐「这个引擎到底有没有对应解码器」。结果如下（`_ref/KrKr2-Next/cpp/`）：
+
+| 本作需求 | 引擎支持 | 源码证据 |
+|---|---|---|
+| **TVP 预渲染位图字体 `.tft`** | ✅ | `core/visual/PrerenderedFont.cpp:43` 逐字比对本作实测到的魔数<br>`memcmp("TVP pre-rendered font\x1a", Image, 22)`；<br>另有 `LayerBitmapImpl.h` 的 `MapPrerenderedFont()/UnmapPrerenderedFont()` |
+| **WebP（伪装成 .png）** | ✅ | `core/visual/LoadWEBP.cpp` 调 `WebPDecode`；<br>`visual/CMakeLists.txt:88` 链接 `WebP::webp/webpdecoder/webpdemux` |
+| **TLG（TLG5/TLG6/Golomb）** | ✅ | `core/visual/tvpgl.cpp`（`TVPTLG6Golomb*`、`TVPTLG5DecompressSlide`） |
+| **Ogg Vorbis** | ✅ | `core/sound/VorbisWaveDecoder.cpp`（`vorbis/vorbisfile.h`）并在 `WaveIntf.cpp` 注册；<br>`plugins/extrans.cpp` 还把 `wuvorbis.dll` 做成桩模块 |
+| **UTF-16LE 脚本（含 BOM）** | ✅ | `core/base/TextStream.cpp:59-61` 识别 UTF-16LE BOM；<br>第 136 行还专门处理「跳过未加密的 UTF-16LE BOM」 |
+| **XP3 提取滤镜 TJS API** | ✅ | `plugins/xp3filter.cpp:408` 注册 `setXP3ArchiveExtractionFilter`；<br>`core/base/XP3Archive.cpp:1025` 实际回调该滤镜 |
+| Win32 插件名兼容 | ✅ | `cpp/plugins/` 下有一整套以 Windows DLL 命名的原生实现/桩：<br>`windowEx / layerExMovie / layerExImage / layerExRaster / fstat / saveStruct /<br>motionplayer / csvParser / json / psbfile / wutcwf / xp3filter / wuvorbis …` |
+
+### 6.1 已排除的一个启动风险：`Plugins.link("kirikiroid2.dll")`
+
+引擎里**没有**名为 `kirikiroid2.dll` 的模块，本来担心这一句会让 `patch.tjs` 直接报错退出。
+实测源码否定了这个担心：
+
+```cpp
+// cpp/core/plugin/PluginImpl.cpp:565
+TJS_BEGIN_NATIVE_METHOD_DECL(link) {
+    ...
+    TVPLoadPlugin(name);      // 失败只会 spdlog::error，不抛
+    return TJS_S_OK;          // 永远成功返回
+}
+```
+
+并且 `TVPLoadPlugin` 对缺失插件已有既定的打桩先例（`proxyfs.dll`、`gamepad.dll`）。
+所以这句话**无害**；若以后确需其提供的 API，照 `ncbind` 那套加一个同名桩即可。
+
+### 6.2 仍未由源码回答的一个问题
+
+`patch.tjs` 末尾把 `Font.mapPrerenderedFont` **覆盖成空函数**：
+
+```tjs
+// for chinese patch
+Plugins.link("kirikiroid2.dll");
+Font.mapPrerenderedFont = function() {};
+```
+
+而引擎核心是有这个能力的。两种可能：
+
+1. 汉化组故意禁掉映射，中文靠**已替换成含中文字形的 `.tft`** 出字；
+2. 该句只是「引擎若无此 API 就先占位」的防御式写法，真正的映射由包里更晚加载的脚本设置。
+
+两者对引擎的要求不同（前者要求 `.tft` 渲染，后者要求字体回退），但**都能靠同一次真跑判定**：
+macOS 上跑起来截一张对话框即可——有中文字就是前者，方框/空白就是后者。
+
+---
+
+## 7. 构建前置条件（本机实测）
+
+| 项 | 状态 |
+|---|---|
+| cmake | ✅ 4.4.2 |
+| Flutter | ✅ 3.44.8 stable |
+| Xcode | ✅ `/Applications/Xcode.app`（`xcode-select` 指向 CLT，需显式 `DEVELOPER_DIR`） |
+| ninja | ❌ 缺失 |
+| vcpkg | ❌ 未安装、`VCPKG_ROOT` 未设 |
+| 机器 | 8 核 / Apple 处理器（**虚拟机**），可用磁盘 340 GiB |
+
+vcpkg 需要现编的依赖里有几个「大件」：`ffmpeg`、`opencv4`、`bullet3`、`angle(metal)`、
+`boost-spirit/phoenix/locale`、`libarchive`、`openal-soft`、`spdlog`。
+在 8 核虚拟机上预估**数小时**量级（含下载数 GB）。
+
+---
+
+## 8. 复现命令
 
 ```bash
 cd 'WitchOnTheHolyNight_iOS/【KRKR】【汉化高压】魔法使之夜'
