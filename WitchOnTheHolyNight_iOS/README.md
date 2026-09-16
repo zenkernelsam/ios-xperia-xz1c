@@ -58,10 +58,33 @@ WitchOnTheHolyNight_iOS/
 
 ---
 
-## 快速开始
+## 测试与体检
+
+两件事分开：**开工前先体检**（避免烧了几小时才失败），**改完就跑测试**（把已踩过的坑钉住）。
+
+```bash
+./tools/preflight.sh          # 构建前置体检：主机/Xcode/工具链/vcpkg/磁盘/资源/字体
+./tools/test_all.sh           # 一键跑全部测试（Python 抽样 400 条/归档，约 2 分钟）
+./tools/test_all.sh --full-data   # Python 做全量校验（8908 条 / 1.04 GiB，较慢）
+./tools/test_all.sh --fast        # 只跑不依赖真实数据的部分
+```
+
+| 套件 | 项数 | 覆盖什么（均针对**已真实踩过**的失败类型） |
+|---|---|---|
+| `tools/tests/test_scripts.sh` | 45 | 静态守门（语法/变量后跟非 ASCII/bash 3.2 兼容/严格模式）、6 个脚本的参数拒绝路径、补丁幂等判定、`prepare_cjk_font.sh` 在沙箱里的功能与幂等 |
+| `tools/tests/test_xp3_tool.py` | 14 | P0 三条地基事实（XP3 可逆 / 脚本是 UTF-16LE / `.tft` 是 2870 字形日文集）、解密语义回归（重复查表那个坑）、magic 嗅探与编码探测 |
+| `app/test`（Flutter） | 35 | 资源定位（6 种候选路径）、迁移（可续跑/只增不删/先落位后校验）、日志（分级/轮转/自愈/多行续行）、坐标换算（留黑边/退化尺寸/不越界）、引擎启动顺序与**帧通路降级**（假桥注入） |
+
+> 体检脚本会明确告诉你「缺 pkg-config 该跑哪条命令」这类事 —— 这些坑当初都是在
+> 编到一半（例如 zlib）才暴露的，白等过时间（见 `docs/DECISION_LOG.md`）。
+
+## 复现命令
 
 ```bash
 cd WitchOnTheHolyNight_iOS
+
+# 0) 先体检（10 秒，能避免几小时白等）
+./tools/preflight.sh
 
 # 1) 工具链（全部装在工作区内，不动系统）
 ./tools/setup_toolchain.sh
@@ -72,7 +95,7 @@ cd WitchOnTheHolyNight_iOS
 # 3) 中文出字所需的字体（从游戏自带的安卓 APK 里取）
 ./tools/prepare_cjk_font.sh
 
-# 4) 先编译 macOS 引擎并跑起来（第一次会触发 vcpkg 编译全部依赖，很久）
+# 4) 先编译 macOS 引擎并跑起来（第一次会触发 vcpkg 编译 126 个依赖，很久）
 ./tools/build_engine.sh macos
 ./tools/build_app.sh macos --with-game      # 资源随包，直接能跑
 open app/build/macos/Build/Products/Release/*.app
@@ -82,6 +105,12 @@ open app/build/macos/Build/Products/Release/*.app
 ./tools/build_app.sh ios release
 ./tools/build_ipa.sh --both                 # dist/ 下得到 full 与 lite
 ```
+
+### 关于首次构建的耗时（诚实说明）
+
+vcpkg 要现场编译 **126 个包**（ffmpeg / opencv4 / angle(metal) / boost 全家桶 / libwebp /
+libvorbis / …）。本机是 8 核虚拟机，实测：依赖阶段数小时量级，成功后会写入 vcpkg 的
+binary cache，重复构建不再重编。`./tools/preflight.sh` 用来保证「不要白等」。
 
 > 本机 `xcode-select` 指向 CommandLineTools，所有涉及 Xcode 的命令都要
 > `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`（脚本里已默认带上）。

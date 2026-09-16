@@ -76,13 +76,19 @@ for f in "$TOOLS"/*.sh; do
 done
 
 # --- 4) 每个脚本都必须严格模式 ------------------------------------------------
-group '严格模式（set -euo pipefail，缺了会静默继续）'
+group '严格模式（错误不能被静默忽略）'
 for f in "$TOOLS"/*.sh; do
   name="$(basename "$f")"
   if grep -qE '^set -euo pipefail|^set -eou pipefail|^set -o errexit' "$f"; then
-    ok "$name 已启用严格模式"
+    ok "$name 已启用 set -euo pipefail"
+  elif grep -qE '^set -uo pipefail' "$f" && grep -q '允许非 -e' "$f"; then
+    # 体检/测试类脚本必须跑完所有项再汇总，一遇错就退反而不好用。
+    # 允许不带 -e，但要求**显式写出理由**（而不是默默降标准）。
+    ok "$name 未用 -e 但已显式说明理由"
+  elif grep -qE '^set -uo pipefail|^set -u|^set -o nounset' "$f"; then
+    bad "$name 只有部分严格模式（缺 -e，且未声明理由）"
   else
-    bad "$name 缺少严格模式"
+    bad "$name 完全没有严格模式"
   fi
 done
 
