@@ -514,6 +514,34 @@ void main() {
       controller.dispose();
     });
 
+    test('引擎报不可信的出帧尺寸（<320x240）时跳过该帧且不污染基准', () async {
+      // 实测：引擎过渡态会短暂报 24x24，若照单全收，尺寸会反复横跳
+      final fake = FakeEngineBridge(iosurfaceAttachResult: -3)
+        ..rgbaFrame = Uint8List(1920 * 1080 * 4)
+        ..frameDesc = const EngineFrameInfo(
+          width: 24,
+          height: 24,
+          strideBytes: 24 * 4,
+          pixelFormat: kEnginePixelFormatRgba8888,
+          frameSerial: 3,
+        );
+      final controller = await startWithTimeout(
+        fake,
+        const Duration(milliseconds: 400),
+      );
+
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      // 基准应当仍是请求的 1920x1080（输入坐标换算靠它）
+      expect(controller.surfaceWidth, 1920);
+      expect(controller.surfaceHeight, 1080);
+      expect(
+        DLog.tail(400).any((line) => line.contains('出帧尺寸不可信')),
+        isTrue,
+        reason: '跳过要有痕迹，否则排查时看不出“为什么这帧没上屏”',
+      );
+      controller.dispose();
+    });
+
     test('tick 瞬时异常会继续重试，画面不会永久静止', () async {
       // 长跑数小时里瞬时异常很常见；以前一旦抛异常就 cancel 定时器 → 画面永久静止
       final fake = FakeEngineBridge(tickThrowsRemaining: 3);

@@ -111,6 +111,9 @@ class EngineController extends ChangeNotifier {
   /// tick 连续异常次数：瞬时异常（纹理上传偶发失败等）不该让画面永久静止。
   int _consecutiveTickFailures = 0;
 
+  /// 不可信的出帧尺寸次数（<320x240 的过渡态）——只前几次告警，避免刷屏。
+  int _implausibleFrames = 0;
+
   int? get textureId => _textureId;
   FramePath get framePath => _framePath;
   String get status => _status;
@@ -157,6 +160,7 @@ class EngineController extends ChangeNotifier {
     _tickInFlight = false;
     _lastFrameSerial = null;
     _consecutiveTickFailures = 0;
+    _implausibleFrames = 0;
 
     // 0) FFI 是否可用：不可用时几乎都是构建期没把引擎静态库链进 App
     DLog.i('engine', 'FFI 可用=${_bridge.isFfiAvailable} '
@@ -417,16 +421,28 @@ class EngineController extends ChangeNotifier {
       case FramePath.cpuReadback:
         final desc = await _bridge.engineGetFrameDesc();
         if (desc != null) {
+          _lastFrameSerial = desc.frameSerial;
+          // 只采纳「可信」的尺寸变化。
+          // 实测（关机后自动恢复那次）：引擎短暂报过 24x24，而我们把 24x24 当真了，
+          // 于是尺寸在 24x24 与 1600x900 之间反复横跳，还会把垃圾帧传上去。
+          // 游戏正常分辨率不可能小于 320x240，所以小于它就当作过渡态：本帧直接跳过。
+          final plausible = desc.width >= 320 && desc.height >= 240;
+          if (!plausible) {
+            if (_implausibleFrames < 3) {
+              _implausibleFrames++;
+              DLog.w('engine', '引擎出帧尺寸不可信（${desc.width}x${desc.height}，'
+                  '小于 320x240）—— 本帧跳过（本会话第 $_implausibleFrames 次）');
+            }
+            return;
+          }
           // 引擎可能按自己的逻辑分辨率出帧，这里以它为准修正坐标换算基准
-          if (desc.width > 0 && desc.height > 0 &&
-              (desc.width != _surfaceWidth || desc.height != _surfaceHeight)) {
+          if (desc.width != _surfaceWidth || desc.height != _surfaceHeight) {
             DLog.i('engine', '引擎出帧尺寸 ${desc.width}x${desc.height} '
                 '与请求的 $_surfaceWidth x $_surfaceHeight 不同，已以其为准');
             _surfaceWidth = desc.width;
             _surfaceHeight = desc.height;
             notifyListeners();
           }
-          _lastFrameSerial = desc.frameSerial;
         }
         final rgba = await _bridge.engineReadFrameRgba();
         if (session != _session) return;
