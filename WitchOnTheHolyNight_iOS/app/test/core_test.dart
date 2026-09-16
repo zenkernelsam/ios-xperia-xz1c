@@ -203,4 +203,142 @@ void main() {
       expect(lines[tailIndex].trimLeft().startsWith('| '), isTrue);
     });
   });
+
+  group('DLog 轮转（单文件上限）', () {
+    late Directory sandbox;
+
+    setUp(() {
+      sandbox = Directory.systemTemp.createTempSync('won_rotate_test_');
+    });
+
+    tearDown(() {
+      if (sandbox.existsSync()) sandbox.deleteSync(recursive: true);
+    });
+
+    test('超过上限时滚成 .1，当前文件保持有界，最新日志不丢', () async {
+      // maxBytes 可注入正是为了这里：真默认值 1 MiB 写满太慢
+      await DLog.init(
+        directory: sandbox.path,
+        minLevel: DLogLevel.debug,
+        maxBytes: 400,
+      );
+      for (var i = 0; i < 20; i++) {
+        DLog.i('rot', '第 $i 条 ${'x' * 40}');
+      }
+
+      final backup = File('${DLog.instance.filePath}.1');
+      expect(backup.existsSync(), isTrue, reason: '超过上限后应滚出 .1');
+      expect(await backup.length(), greaterThan(0));
+
+      final current = File(DLog.instance.filePath);
+      final currentText = await current.readAsString();
+      // 最新一条必须在当前文件里
+      expect(currentText, contains('第 19 条'));
+      // 轮转是有界的：当前文件不应无限变大
+      expect(await current.length(), lessThan(400 + 200));
+      // 轮转会留下痕迹（真机上看到它就知道日志被切过）
+      expect(currentText, contains('已轮转'));
+    });
+
+    test('一次写入就把日志推过上限时也能正常轮转', () async {
+      await DLog.init(
+        directory: sandbox.path,
+        minLevel: DLogLevel.debug,
+        maxBytes: 120,
+      );
+      DLog.i('rot', 'A' * 80);
+      DLog.i('rot', 'B' * 200); // 这一条写前会看到长度已超限
+      final backup = File('${DLog.instance.filePath}.1');
+      expect(backup.existsSync(), isTrue);
+    });
+  });
+
+  group('GameMigrator 资源迁移', () {
+    late Directory sandbox;
+    late String source;
+    late String documents;
+
+    setUp(() async {
+      sandbox = Directory.systemTemp.createTempSync('won_migrate_test_');
+      source = '${sandbox.path}/bundle/game';
+      documents = '${sandbox.path}/docs';
+      Directory(documents).createSync(recursive: true);
+      // 把日志也指到本组的沙箱：否则 GameMigrator 打的日志会落到上一组（日志轮转）
+      // 已经被删除的沙箱路径上 —— DLog 的自愈逻辑会把那个目录**重新建出来**，
+      // 结果在 /tmp 里留下一堆空目录。
+      await DLog.init(directory: sandbox.path, minLevel: DLogLevel.info);
+    });
+
+    tearDown(() {
+      if (sandbox.existsSync()) sandbox.deleteSync(recursive: true);
+    });
+
+    void write(String relative, int bytes) {
+      final file = File('$source/$relative');
+      file.parent.createSync(recursive: true);
+      file.writeAsBytesSync(List<int>.filled(bytes, 0x42));
+    }
+
+    test('拷贝全部文件（含嵌套）并回报递增到 100%', () async {
+      write('data.xp3', 1024);
+      write('xp3filter.tjs', 16);
+      write('plugin/windowex.dll.sig', 8);
+      write('font/DroidSansFallback.ttf', 64);
+
+      final progress = <double>[];
+      final ok = await GameMigrator.migrate(
+        from: source,
+        documentsPath: documents,
+        onProgress: (_, value) => progress.add(value),
+      );
+
+      expect(ok, isTrue);
+      expect(File('$documents/game/data.xp3').existsSync(), isTrue);
+      expect(File('$documents/game/plugin/windowex.dll.sig').existsSync(), isTrue);
+      expect(File('$documents/game/font/DroidSansFallback.ttf').existsSync(), isTrue);
+      expect(progress, isNotEmpty);
+      expect(progress.last, closeTo(1, 0.0001));
+      // 单调递增（进度条不会来回跳）
+      for (var i = 1; i < progress.length; i++) {
+        expect(progress[i], greaterThanOrEqualTo(progress[i - 1]));
+      }
+    });
+
+    test('重复执行会跳过已一致文件（可续跑，不白干）', () async {
+      write('data.xp3', 2048);
+      write('image.xp3', 512);
+      expect(await GameMigrator.migrate(from: source, documentsPath: documents), isTrue);
+
+      final target = File('$documents/game/data.xp3');
+      final before = target.lastModifiedSync();
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+
+      expect(await GameMigrator.migrate(from: source, documentsPath: documents), isTrue);
+      // 跳过意味着没被重写：修改时间不变
+      expect(target.lastModifiedSync(), before);
+    });
+
+    test('只增不删：目标目录里已有的无关文件保持原样', () async {
+      write('data.xp3', 256);
+      final keep = File('$documents/game/keep-me.txt')
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync('user data');
+
+      expect(await GameMigrator.migrate(from: source, documentsPath: documents), isTrue);
+      expect(keep.existsSync(), isTrue);
+      expect(await keep.readAsString(), 'user data');
+    });
+
+    test('目标文件被截断时会重新拷贝（先落位后校验的意义）', () async {
+      write('data.xp3', 4096);
+      expect(await GameMigrator.migrate(from: source, documentsPath: documents), isTrue);
+
+      final target = File('$documents/game/data.xp3');
+      target.writeAsBytesSync(List<int>.filled(100, 0)); // 模拟拷到一半被中断
+      expect(target.lengthSync(), 100);
+
+      expect(await GameMigrator.migrate(from: source, documentsPath: documents), isTrue);
+      expect(target.lengthSync(), 4096);
+    });
+  });
 }

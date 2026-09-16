@@ -392,7 +392,10 @@ class Entry:
 class Xp3Archive:
     def __init__(self, path: str, filter_tjs_path: Optional[str] = None):
         self.path = path
-        self._raw = open(path, "rb").read()
+        # 用上下文管理器：测试里会反复打开 8 个归档，不关句柄会刷一堆
+        # ResourceWarning，把真正的失败信息淹掉。
+        with open(path, "rb") as fp:
+            self._raw = fp.read()
         if not self._raw.startswith(XP3_SIGNATURE):
             raise ValueError(f"{path} 不是 XP3 归档（魔数不符）")
         if filter_tjs_path is None:

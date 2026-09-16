@@ -56,6 +56,7 @@ class DLog {
 
   String _filePath = '';
   bool _ready = false;
+  int _maxBytes = defaultMaxBytes;
 
   /// 写盘失败只提示一次，避免刷屏把真正的问题淹掉。
   bool _reportedWriteFailure = false;
@@ -75,9 +76,12 @@ class DLog {
     required String directory,
     String fileName = 'WitchOnTheHolyNight-debug.log',
     DLogLevel minLevel = DLogLevel.debug,
+    int maxBytes = defaultMaxBytes,
   }) async {
     final self = instance;
     self._minLevel = minLevel;
+    // maxBytes 可注入：轮转逻辑必须可测（真实默认值 1 MiB，写满它太慢）
+    self._maxBytes = maxBytes;
     self._filePath = '$directory${Platform.pathSeparator}$fileName';
     self._ensureFile();
     self._ready = true;
@@ -174,7 +178,7 @@ class DLog {
     _ensureFile();
     try {
       final file = File(_filePath);
-      if (file.lengthSync() > defaultMaxBytes) _rotate(file);
+      if (file.lengthSync() > _maxBytes) _rotate(file);
       file.writeAsStringSync('$line\n', mode: FileMode.append, flush: false);
     } catch (err) {
       if (!_reportedWriteFailure) {
@@ -204,7 +208,7 @@ class DLog {
       if (backup.existsSync()) backup.deleteSync();
       file.renameSync(backup.path);
       File(_filePath).writeAsStringSync('', flush: true);
-      _write(DLogLevel.info, 'log', '日志超过 ${defaultMaxBytes ~/ 1024} KiB，已轮转到 $backup');
+      _write(DLogLevel.info, 'log', '日志超过 ${_maxBytes ~/ 1024} KiB，已轮转到 $backup');
     } catch (_) {
       // 轮转失败就继续在同文件上追加，只是会更大一些
     }

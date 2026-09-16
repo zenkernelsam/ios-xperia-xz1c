@@ -54,10 +54,22 @@ esac
 [ -d "$ENGINE_DIR" ] || die "找不到引擎目录：${ENGINE_DIR}（先跑 ./tools/fetch_engine.sh）"
 
 # --- 工具链定位（优先工作区内自建，避免污染系统）-------------------------------
+# 把 Homebrew 的两个常见位置补进 PATH：vcpkg 在编某些包（实测 zlib）时需要
+# pkg-config，而它只会在 PATH 上找。缺了会“编到一半才失败”。
+for d in /opt/homebrew/bin /usr/local/bin; do
+  case ":$PATH:" in
+    *":$d:"*) ;;
+    *) [ -d "$d" ] && PATH="$d:$PATH" ;;
+  esac
+done
+export PATH
+
 if [ -x "$ROOT/_ref/ninja-src/ninja" ]; then
   export PATH="$ROOT/_ref/ninja-src:$PATH"
 fi
 command -v ninja >/dev/null 2>&1 || die "找不到 ninja。可执行：cd _ref && git clone https://github.com/ninja-build/ninja ninja-src && cd ninja-src && python3 configure.py --bootstrap"
+command -v pkg-config >/dev/null 2>&1 || command -v pkgconf >/dev/null 2>&1 || \
+  die "找不到 pkg-config/pkgconf（是 vcpkg 的硬依赖，缺了会在编到一半时失败）。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install pkg-config"
 
 if [ -z "${VCPKG_ROOT:-}" ]; then
   if [ -d "$ROOT/_ref/vcpkg" ]; then
@@ -99,7 +111,18 @@ cd "$ENGINE_DIR"
 if [ ! -f "$BUILD_DIR/build.ninja" ]; then
   log "配置 CMake（preset：${CONFIG_PRESET}，首次会触发 vcpkg 编译全部依赖，耗时很长）"
   # ENABLE_TESTS/BUILD_TOOLS 关掉：验证阶段只要引擎本体
-  cmake --preset "$CONFIG_PRESET" -DENABLE_TESTS=OFF -DBUILD_TOOLS=OFF 2>&1 | tee "$LOG"
+  #
+  # 显式给 CMAKE_MAKE_PROGRAM：预设的生成器是 Ninja，默认靠 PATH 找。
+  # 实测踩到过：vcpkg 失败中断一次 configure 后，第二次会报
+  # “unable to find a build program corresponding to Ninja” —— 那是**连带报错**，
+  # 真正的失败原因在 vcpkg 日志里。显式给路径可以彻底消除这类噪声。
+  EXTRA_ARGS=("-DENABLE_TESTS=OFF" "-DBUILD_TOOLS=OFF")
+  # 注意：数组**必须非空** 才能直接展开。macOS 自带的是 bash 3.2，
+  # 在 set -u 下展开空数组 "${arr[@]}" 会报 unbound variable（bash 4.4+ 才修）。
+  if [ -x "$ROOT/_ref/ninja-src/ninja" ]; then
+    EXTRA_ARGS+=("-DCMAKE_MAKE_PROGRAM=$ROOT/_ref/ninja-src/ninja")
+  fi
+  cmake --preset "$CONFIG_PRESET" "${EXTRA_ARGS[@]}" 2>&1 | tee "$LOG"
 else
   log "构建目录已配置，跳过 configure"
 fi

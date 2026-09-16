@@ -342,18 +342,11 @@ class EngineController extends ChangeNotifier {
 
   /// 把控件内的坐标换算成引擎逻辑坐标（保持宽高比，居中留边）。
   ui.Offset _toEngineSpace(ui.Offset local, ui.Size widgetSize) {
-    if (widgetSize.width <= 0 || widgetSize.height <= 0) return local;
-    final scale = (widgetSize.width / _surfaceWidth)
-        .clamp(double.negativeInfinity, double.infinity);
-    final scaleY = widgetSize.height / _surfaceHeight;
-    final uniform = scale < scaleY ? scale : scaleY;
-    final drawnWidth = _surfaceWidth * uniform;
-    final drawnHeight = _surfaceHeight * uniform;
-    final offsetX = (widgetSize.width - drawnWidth) / 2;
-    final offsetY = (widgetSize.height - drawnHeight) / 2;
-    return ui.Offset(
-      ((local.dx - offsetX) / uniform).clamp(0, _surfaceWidth.toDouble()),
-      ((local.dy - offsetY) / uniform).clamp(0, _surfaceHeight.toDouble()),
+    return mapToEngineSpace(
+      local: local,
+      widgetSize: widgetSize,
+      surfaceWidth: _surfaceWidth,
+      surfaceHeight: _surfaceHeight,
     );
   }
 
@@ -443,6 +436,33 @@ class EngineController extends ChangeNotifier {
     _tickTimer?.cancel();
     super.dispose();
   }
+}
+
+/// 控件坐标 → 引擎逻辑坐标的换算（**纯函数，被单测覆盖**）。
+///
+/// 为什么要单独拿出来：这里错了的表现是「点得到但位置偏」或「边缘点不到」——
+/// 在真机上极难判断是引擎没响应、还是坐标算错。抽成纯函数后可以穷举边界。
+///
+/// 规则与画面的呈现方式一致（`FittedBox(fit: BoxFit.contain)`）：
+/// 等比缩放、居中、两侧/上下留黑边；点落在黑边上时会被 clamp 到画面边缘。
+ui.Offset mapToEngineSpace({
+  required ui.Offset local,
+  required ui.Size widgetSize,
+  required int surfaceWidth,
+  required int surfaceHeight,
+}) {
+  if (widgetSize.width <= 0 || widgetSize.height <= 0) return local;
+  final scaleX = widgetSize.width / surfaceWidth;
+  final scaleY = widgetSize.height / surfaceHeight;
+  final uniform = scaleX < scaleY ? scaleX : scaleY;
+  final drawnWidth = surfaceWidth * uniform;
+  final drawnHeight = surfaceHeight * uniform;
+  final offsetX = (widgetSize.width - drawnWidth) / 2;
+  final offsetY = (widgetSize.height - drawnHeight) / 2;
+  return ui.Offset(
+    ((local.dx - offsetX) / uniform).clamp(0, surfaceWidth.toDouble()),
+    ((local.dy - offsetY) / uniform).clamp(0, surfaceHeight.toDouble()),
+  );
 }
 
 /// 便于在不引入 `dart:async` 的地方调用。

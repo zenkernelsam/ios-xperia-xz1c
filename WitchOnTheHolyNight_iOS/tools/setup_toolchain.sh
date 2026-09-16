@@ -54,12 +54,31 @@ if [ -x "$VCPKG_DIR/vcpkg" ]; then
 else
   log "克隆并 bootstrap vcpkg"
   if [ ! -d "$VCPKG_DIR/.git" ]; then
-    # 用 blobless 克隆：保留完整历史（vcpkg 要按 manifest 的 baseline 取包清单），
-    # 但不下载文件内容，体积小很多。
-    git clone --filter=blob:none https://github.com/microsoft/vcpkg "$VCPKG_DIR"
+    # ❗不要用 --filter=blob:none 克隆 vcpkg。
+    # 实测踩到：blobless 克隆会让 vcpkg 在「按版本库逐个签出端口树」时
+    # 报 `could not fetch <sha> from promisor remote` 甚至
+    # `You are attempting to fetch <sha>, which is in the commit graph file but
+    #  not in the object database. This is probably due to repo corruption.`
+    # 因为 vcpkg 的 versions 数据库会引用大量历史 git-tree，必须当场拿到 blob。
+    # 官方就要求一个**正常克隆**（体积大但一次到位）。
+    git clone https://github.com/microsoft/vcpkg "$VCPKG_DIR"
   fi
   ( cd "$VCPKG_DIR" && ./bootstrap-vcpkg.sh -disableMetrics )
   [ -x "$VCPKG_DIR/vcpkg" ] || die "vcpkg bootstrap 失败"
+fi
+
+# --- 2b) 若现存克隆是「部分克隆」，先修复再继续 --------------------------------
+# 因为上面那个坑会以“中途随机失败”的形式出现（取决于 vcpkg 走到哪个端口），
+# 排查起来很贵；这里主动检测并修复。
+if [ -d "$VCPKG_DIR/.git" ]; then
+  FILTER="$(git -C "$VCPKG_DIR" config --get remote.origin.partialclonefilter 2>/dev/null || true)"
+  if [ -n "$FILTER" ]; then
+    log "检测到 vcpkg 是部分克隆（filter=${FILTER}），正在补齐对象"
+    log "  这一步可能下载较多数据（但比中途失败重试便宜）"
+    git -C "$VCPKG_DIR" fetch --refetch --no-tags origin HEAD 2>&1 | tail -3 || \
+      log "警告：补齐失败，若后续 vcpkg install 报 could not fetch，请删除 ${VCPKG_DIR} 重新执行本脚本"
+    log "补齐完成"
+  fi
 fi
 
 # --- 3) 交叉校验引擎清单里的 baseline 是否可达 --------------------------------
@@ -78,6 +97,78 @@ if [ -f "$CONFIG" ]; then
     fi
   fi
   [ -f "$MANIFEST" ] && log "引擎依赖清单：$MANIFEST"
+fi
+
+# --- 4) 避免为了一个补丁号的差异去下载巨大的工具包 ------------------------------
+#
+# vcpkg 的 scripts/vcpkg-tools.json 会把工具钉到很具体的版本（本次是 cmake 4.4.3），
+# 只要系统的 cmake **低一个补丁号**（本机 4.4.2），vcpkg 就会去下载
+# `cmake-4.4.3-macos-universal.tar.gz`（约 200 MB）。实测本机到 GitHub release
+# 的速率只有 ~20 KB/s，也就是要白等两个多小时；而“工具版本高于系统”这件事
+# 对补丁级差异（4.4.2 → 4.4.3）在实际构建里没有影响。
+#
+# 做法：把 osx 那条 cmake 的 version 降成系统版本，vcpkg 就会直接复用系统 cmake。
+# 这是对**工具链副本**（_ref/vcpkg，不入库）的局部修正，可随时删除重拉恢复。
+TOOLS_JSON="$VCPKG_DIR/scripts/vcpkg-tools.json"
+if [ -f "$TOOLS_JSON" ]; then
+  SYS_CMAKE="$(cmake --version 2>/dev/null | head -1 | awk '{print $3}')"
+  if [ -n "$SYS_CMAKE" ]; then
+    PATCHED="$(python3 - "$TOOLS_JSON" "$SYS_CMAKE" <<'PY'
+import json, sys
+
+path, sys_ver = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fp:
+    data = json.load(fp)
+
+def cmp_ver(a, b):
+    pa = [int(x) for x in a.split(".")]
+    pb = [int(x) for x in b.split(".")]
+    while len(pa) < len(pb): pa.append(0)
+    while len(pb) < len(pa): pb.append(0)
+    return (pa > pb) - (pa < pb)
+
+changed = []
+for tool in data.get("tools", []):
+    if tool.get("name") != "cmake" or tool.get("os") != "osx":
+        continue
+    want = tool.get("version", "")
+    # 只在「同主次、只差补丁号」时降级，跨小版本不动（风险不可控）
+    if cmp_ver(want, sys_ver) > 0 and want.rsplit(".", 1)[0] == sys_ver.rsplit(".", 1)[0]:
+        tool["version"] = sys_ver
+        changed.append(f"{want} -> {sys_ver}")
+
+if changed:
+    with open(path, "w", encoding="utf-8") as fp:
+        json.dump(data, fp, indent=2)
+    print(",".join(changed))
+PY
+)"
+    if [ -n "$PATCHED" ]; then
+      log "已降低 vcpkg 对 cmake 的版本要求（系统 ${SYS_CMAKE}）：${PATCHED}"
+      log "  → 跳过约 200 MB 的工具包下载"
+    else
+      log "vcpkg 的 cmake 版本要求与系统一致（${SYS_CMAKE}），无需调整"
+    fi
+  fi
+fi
+
+# --- 5) pkg-config 前置检查（vcpkg 的硬依赖）------------------------------------
+#
+# 实测踩到：vcpkg 编到 zlib 的 fixup 阶段才报
+#   Could not find pkg-config.  Please install it via your package manager
+# 而 vcpkg **不会**自己下载它（工具清单里没有 pkg-config/pkgconf 条目），
+# 于是整条构建在“已经编好几个包之后”才断掉 —— 这种失败最浪费时间。
+if command -v pkg-config >/dev/null 2>&1 || command -v pkgconf >/dev/null 2>&1; then
+  PKG_CONFIG_BIN="$(command -v pkg-config || command -v pkgconf)"
+  log "pkg-config 就绪：${PKG_CONFIG_BIN} ($("$PKG_CONFIG_BIN" --version 2>/dev/null | head -1))"
+else
+  log "!! 缺少 pkg-config —— vcpkg 会在编到某个包时失败（实测是 zlib）"
+  if command -v brew >/dev/null 2>&1; then
+    echo "    修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install pkg-config"
+  else
+    echo "    修复：安装 pkgconf/pkg-config（macOS 可用 brew install pkg-config）"
+  fi
+  echo "    （已检测到 brew 位置：$(command -v brew 2>/dev/null || echo '未找到')）"
 fi
 
 log "工具链就绪。下一步（第一次会很慢：要现编 ffmpeg/opencv4/angle 等依赖）："

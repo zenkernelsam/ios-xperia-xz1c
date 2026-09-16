@@ -121,7 +121,7 @@ class GameRootResolver {
       ('$documentsPath$separator$originalFolderName', GameRootKind.documents),
       // 没打包资源时，很可能被放在桌面/下载目录直接拖进来 —— 把 Documents 的
       // 上一级也试一下（LiveContainer 下 Documents 的父目录是容器根）
-      ('$documentsPath${separator}..${separator}$resourceFolderName', GameRootKind.documents),
+      ('$documentsPath$separator..$separator$resourceFolderName', GameRootKind.documents),
     ];
 
     final searched = <String>[];
@@ -152,6 +152,7 @@ class GameRootResolver {
         DLog.w('root', '资源目录 $candidate 缺少预期归档：${absent.join(', ')}');
       }
       DLog.i('root', '命中资源目录(${kind.name}) $candidate');
+      await _logFontReadiness(candidate);
       return GameRoot(
         path: candidate,
         kind: kind,
@@ -169,6 +170,47 @@ class GameRootResolver {
       missing: missingReport,
       archiveBytes: 0,
     );
+  }
+
+  /// 中文字体就绪度检查。
+  ///
+  /// 为什么要专门查这个：本作**唯一一个足以让整个移植白忙一场**的坑就是
+  /// 「能进游戏、有声音、但文字全是方框」。它由三件事共同决定：
+  ///   1. 资源目录里得有我们放进去的 CJK 字体（引擎自带字体链没有本作可用的中文字体）；
+  ///   2. 得有 `Kirikiroid2Preference.xml` 把 `default_font` 指向它
+  ///      （引擎在 EngineLoop::StartupFrom 里会自动加载该文件）；
+  ///   3. 字体文件本身要非空。
+  /// 三条任意一条不满足都会表现成方框，所以这里逐条记日志，真机上能一眼定位。
+  static Future<void> _logFontReadiness(String directory) async {
+    final separator = Platform.pathSeparator;
+    final font = File('$directory${separator}font${separator}DroidSansFallback.ttf');
+    final pref = File('$directory${separator}Kirikiroid2Preference.xml');
+
+    if (!font.existsSync()) {
+      DLog.w('font', '未找到 CJK 字体（${font.path}）—— '
+          '中文会显示为方框。请执行 tools/prepare_cjk_font.sh');
+    } else if (font.lengthSync() == 0) {
+      DLog.e('font', 'CJK 字体存在但为 0 字节（${font.path}），拷贝可能被中断');
+    } else {
+      DLog.i('font', 'CJK 字体就位：${(font.lengthSync() / 1048576).toStringAsFixed(1)} MiB');
+    }
+
+    if (!pref.existsSync()) {
+      DLog.w('font', '未找到 ${pref.path} —— 引擎不会知道用哪个默认字体，'
+          '同样会方框。请执行 tools/prepare_cjk_font.sh');
+      return;
+    }
+    try {
+      final text = await pref.readAsString();
+      if (text.contains('default_font') && text.contains('DroidSansFallback')) {
+        DLog.i('font', '字体偏好已生效：default_font → DroidSansFallback');
+      } else {
+        DLog.w('font', '字体偏好文件存在，但里面没有指向 DroidSansFallback 的 '
+            'default_font 项：${pref.path}');
+      }
+    } catch (err) {
+      DLog.w('font', '读取字体偏好文件失败：$err');
+    }
   }
 
   static Future<int> _sumArchiveBytes(String directory) async {
