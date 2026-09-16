@@ -131,7 +131,16 @@ log "产物体积：$APP_SIZE"
 mkdir -p "$DIST"
 
 pack() {
-  local label="$1" ipa="$2" exclude_game="$3"
+  local label="$1" exclude_game="$2"
+
+  # 产物文件名带版本号（如 NeetAndAngel_1.0.9.ipa / NeetAndAngel-lite_1.0.10.ipa）。
+  # 为什么必须带：固定文件名会把上一次的包**直接覆盖**——之前就因为这一点，
+  # 差点把用来做对照实验的旧包弄丢。带上版本号后，多个版本可以共存互不干扰。
+  local base="NeetAndAngel"
+  if [ "$exclude_game" = "yes" ]; then
+    base="NeetAndAngel-lite"
+  fi
+  local ipa="$DIST/${base}_${RELEASE_VERSION}.ipa"
 
   log "组装 Payload（${label}）"
   rm -rf "$WORK"
@@ -202,19 +211,23 @@ pack() {
 
   # 打包成功后才递增版本号：失败时保持原值，不会白白跳号。
   if [ "$BUMP_VERSION" = "yes" ]; then
+    local previous="$RELEASE_VERSION"
     local next
     next="$(printf '%s' "$RELEASE_VERSION" | awk -F. '{printf "%s.%s.%d", $1, $2, $3+1}')"
     printf '%s\n' "$next" > "$VERSION_FILE"
-    log "版本号已递增：${RELEASE_VERSION} → ${next}（下次打包生效）"
+    # 同时刷新内存里的版本号：--both 模式下一次调用要打两个包，
+    # 第二个包（精简包）必须用递增后的版本，否则文件名会与 Info.plist 不一致。
+    RELEASE_VERSION="$next"
+    log "版本号已递增：$previous → ${next}（下次打包生效）"
   fi
 }
 
 case "$MODE" in
-  --full) pack "完整版·含 game/ 资源" "$DIST/NeetAndAngel.ipa" no ;;
-  --lite) pack "精简版·资源放 Documents" "$DIST/NeetAndAngel-lite.ipa" yes ;;
+  --full) pack "完整版·含 game/ 资源" no ;;
+  --lite) pack "精简版·资源放 Documents" yes ;;
   --both)
-    pack "完整版·含 game/ 资源" "$DIST/NeetAndAngel.ipa" no
-    pack "精简版·资源放 Documents" "$DIST/NeetAndAngel-lite.ipa" yes
+    pack "完整版·含 game/ 资源" no
+    pack "精简版·资源放 Documents" yes
     ;;
   *) die "未知参数：${MODE}（可用：--full / --lite / --both）" ;;
 esac

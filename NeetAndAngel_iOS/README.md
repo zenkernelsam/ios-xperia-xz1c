@@ -54,10 +54,13 @@ NeetAndAngel_iOS/                 ← 主工作区（Patch 仓库内，其余目
 | **Tier A** | **5.4 GiB** | 删 `.ogg`（765 MiB，引擎在 Safari 只读 `.m4a`）+ Electron 残留（2.6 MiB） | ✅ 已完成 |
 | **Tier C** | **3.4 GiB** | 视频重编码：只动码率 ≥5000 kbps 的 **207 个**，NVENC H.264 CQ26，2.954→0.944 GiB（−68%） | ✅ 已完成（Windows/RTX 2080） |
 | Tier B | ~3.2 GiB | 背景图 PNG→JPEG q92（仅无 alpha 的 623 张，约可再省 247 MiB） | ⬜ 可选 |
-| **Tier D** | **~2.2 GiB** | 把剩下 **476 个** VP9 也统一转成 H.264（**为兼容性**，非为体积） | ⬜ 移交 Windows，见下方 handover |
+| **Tier D** | **2.6 GiB** | 把剩下 **476 个** VP9 也统一转成 H.264（**为兼容性**，非为体积） | ✅ 已完成（Windows/RTX 2080） |
+| **Tier E** | **4.4 GiB** | 全部 **683 个**以**高画质**重压（NVENC CQ21，VMAF mean 96.7 min 95.3）：修 Tier C/D 码率砍太狠导致的「画面发软」 | ✅ 已完成（Windows/RTX 2080） |
 
 即：**从 6.19 GiB 降到 3.4 GiB（约 55%），而游戏数据里的引用一个字节都没改。**
-Tier D 完成后再降到约 **2.2 GiB**（本机 8 样本实测降约 73%）。
+随后 Tier D 再降到 2.6 GiB；而 Tier E 为了修画质**又回到 4.4 GiB**——
+这是有意识的取舍：码率砍到源的 0.41× 时画面明显发软，现场肉眼可见，
+所以按「VMAF ≥ 95 / 资源总量 3.5~4.5 GiB」重压一遍（实测 0.782× 源）。
 
 > **Tier D 是为什么做的**：iOS 的原生播放器（AVFoundation）**不支持 VP9/WebM**。
 > 当前视频全部由 WKWebView 的 `<video>` 播放，而它在 iOS 上会出现

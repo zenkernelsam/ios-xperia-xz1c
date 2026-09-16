@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import filecmp
 import json
 import os
 import shutil
@@ -117,6 +118,23 @@ def superseded_candidates(target: str) -> list[str]:
     return [base + other for other in SUPERSEDES.get(extension.lower(), [])]
 
 
+def same_content(left: str, right: str) -> bool:
+    """两个文件是否逐字节相同（先比大小，再逐块比较）。
+
+    为什么要真的比内容，而不能只看「目标文件是否存在」：资源统一成 .mp4 之后
+    回传与目标同名，目标必然存在——只看存在性会把全部文件误判成“已合并”。
+    """
+    try:
+        if os.path.getsize(left) != os.path.getsize(right):
+            return False
+    except OSError:
+        return False
+    try:
+        return filecmp.cmp(left, right, shallow=False)
+    except OSError:
+        return False
+
+
 def build_plan(game_root: str, incoming_root: str):
     """返回 (计划项, 异常项)。计划项为 dict。"""
     plan: list[dict] = []
@@ -137,9 +155,19 @@ def build_plan(game_root: str, incoming_root: str):
                 # 必须补删旧文件，否则服务端会继续用旧文件。
                 plan.append({"incoming": path, "target": target, "size": size,
                              "superseded": found, "action": "完成上次中断的合并"})
-            else:
+            elif same_content(path, target):
+                # 目标与回传**逐字节相同** ⇒ 确实已合并过。
+                #
+                # 绝不能只用「目标是否存在」来判断！历史上回传是 .mp4、目标是
+                # .webm（名字不同），所以“目标存在”确实等于“已合并过”；但资源
+                # 统一成 .mp4 之后，**回传与目标同名，目标必然存在**，只看存在性
+                # 会把全部 683 个误判成“已合并”，合并静默空转（dry-run 实测踩到）。
                 plan.append({"incoming": path, "target": target, "size": size,
                              "superseded": [], "action": "已是合并后状态"})
+            else:
+                # 目标存在但内容不同：这是**同名替换**——既不是新增也不是已合并。
+                plan.append({"incoming": path, "target": target, "size": size,
+                             "superseded": [], "action": "替换"})
             continue
 
         if not found:
@@ -155,20 +183,29 @@ def build_plan(game_root: str, incoming_root: str):
 
 
 def validate_incoming(entry: dict) -> str | None:
-    """替换类项目在删除旧文件前的额外校验；返回错误描述或 None。"""
-    superseded = entry["superseded"]
-    if not superseded:
-        return None
+    """替换类项目在覆盖旧文件前的额外校验；返回错误描述或 None。"""
     new_duration = duration(entry["incoming"])
     if new_duration is None:
         return None  # 非媒体或探测失败：不做时长校验，但仍会校验非空
-    for old in superseded:
+
+    # 情况一：旧文件是同基名的其它扩展名（历史上的 .webm → .mp4）。
+    for old in entry["superseded"]:
         old_duration = duration(old)
         if old_duration is None:
             continue
         if not durations_compatible(new_duration, old_duration):
             return (f"时长不符：回传 {new_duration:.2f}s vs 原文件 {old_duration:.2f}s"
                     f"（{os.path.basename(old)}）——可能是截断或编码失败的产物")
+
+    # 情况二：与目标**同名**的替换（资源统一成 .mp4 之后就是这种情况）。
+    # 必须拿现有目标做时长比对：它同样是这部影片的上一版，时长必须一致。
+    # 这正是发现「串号 / 截断」的关键校验，不能因为 superseded 为空就跳过。
+    target = entry["target"]
+    if os.path.exists(target):
+        old_duration = duration(target)
+        if old_duration is not None and not durations_compatible(new_duration, old_duration):
+            return (f"时长不符：回传 {new_duration:.2f}s vs 现有文件 {old_duration:.2f}s"
+                    f"（{os.path.basename(target)}）——可能是截断或编码失败的产物")
     return None
 
 
