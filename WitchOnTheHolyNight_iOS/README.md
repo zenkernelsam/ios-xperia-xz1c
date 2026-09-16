@@ -3,33 +3,27 @@
 把 **KiriKiri Z（吉里吉里Z）+ Type-Moon 定制 KAG3** 制作的《魔法使之夜》
 （`【KRKR】【汉化高压】` 中文重打包版）搬到 **iOS（LiveContainer，JIT-Less）** 上运行。
 
-- **权威结论与实测证据**：[`docs/P0_PROBE_REPORT.md`](docs/P0_PROBE_REPORT.md)
-- 参照工程（同一条 LiveContainer 路线上已跑通）：
-  NeetAndAngel_iOS（Flutter + WKWebView 壳、双 IPA、Documents 资源分离）、
-  SchoolBox_Flutter（原生 Swift 通道 + LiveContainer 兼容处理）
+| 文档 | 内容 |
+|---|---|
+| [`docs/P0_PROBE_REPORT.md`](docs/P0_PROBE_REPORT.md) | P0 实测报告：XP3 加密可逆性、资源格式普查、引擎能力源码级核验 |
+| [`docs/DECISION_LOG.md`](docs/DECISION_LOG.md) | 决策记录：为什么选这个引擎/这条路，被否掉的备选及原因 |
 
 ---
 
-## 现状：P0 探针已完成
+## 现状
 
-在动手做 iOS 之前，先解决了「这套 XP3 到底要求引擎支持什么」。实测结论：
+**已确认可行**，且已完成到「壳 + 工具链」齐备、等引擎编译：
 
-| 项 | 结果 |
+| 环节 | 状态 |
 |---|---|
-| XP3 加密 | ✅ **8908/8908 条目全部解出**，逐条以索引自带 adler32 自证 |
-| 脚本编码 | ✅ **UTF-16LE + BOM**（**不是** GBK —— 原假设已被推翻） |
-| 中文出字 | ⚠️ 依赖 **TVP 预渲染位图字体 `.tft`**（30 个 / 21.9 MiB） |
-| 图片 | ⚠️ **WebP 伪装成 `.png`** + TLG + PNG/BMP（**必须按内容嗅探**） |
-| 音频 | Ogg Vorbis 64 + WAV 817 |
-| 视频 | **仅 1 个 `.amv`（0.8 MiB）**，可忽略 |
-| Win32 插件 | 归档内仅 1 个 PE，且已被 `patch.tjs` 用 TJS 重写 → iOS 无需加载 DLL |
+| XP3 解密 | ✅ 8908/8908 条目全部解出，逐条 adler32 自证（`tools/xp3_tool.py`） |
+| 引擎能力核验 | ✅ `.tft` / WebP / TLG / Ogg Vorbis / UTF-16LE / XP3 滤镜 全部在源码里找到 |
+| 引擎编译 | 🔨 vcpkg 依赖编译中（数小时量级，见下） |
+| App 壳 | ✅ Flutter 壳 + 分级日志 + 双帧通路 + 输入转发 + 单测 10/10 |
+| 中文出字 | ⚠️ 已备好 CJK 字体，**引擎侧注册补丁待做**（不做=整屏方框） |
+| 双 IPA 打包 | ✅ 脚本就绪（full / lite） |
 
-由此，引擎选型从"看起来最合适"变成"事实上的唯一低风险选择"：
-
-> 本作资源（WebP + `.tft` + 预渲染字体钩子）本质上是**为 Kirikiroid2 的能力集定制**的，
-> 因此应选 **krkr2 系**（`KrKr2-Next` 或 `krkr2`），而不是 krkrsdl2。
-
-**JIT 不需要**：TJS2 是 C++ 解释器，Flutter release 走 AOT —— LiveContainer 的
+**不需要 JIT**：TJS2 是 C++ 解释器，Flutter release 走 AOT —— LiveContainer 的
 JIT-Less 模式天然够用。
 
 ---
@@ -38,74 +32,109 @@ JIT-Less 模式天然够用。
 
 ```
 WitchOnTheHolyNight_iOS/
-├── docs/
-│   └── P0_PROBE_REPORT.md        P0 实测报告（解密方法学 / 格式普查 / 风险矩阵）
+├── app/                          Flutter 壳（iOS + macOS 双端）
+│   ├── lib/
+│   │   ├── debug_log.dart        分级日志 → Documents，1MiB 轮转，可自愈
+│   │   ├── game_root.dart        资源定位（包内/Documents 多候选）+ 可续跑迁移
+│   │   ├── engine_controller.dart 引擎生命周期 + 帧通路（IOSurface→CPU 回退）+ 输入
+│   │   └── main.dart             单游戏壳（失败页列候选路径、常驻日志面板）
+│   ├── test/core_test.dart       10 项单测（资源定位边界 + 日志行为）
+│   └── ios/Runner/               Info.plist（Files 可见/横屏）、AppDelegate（音频/崩溃日志）
 ├── tools/
-│   └── xp3_tool.py              【只读】XP3 解包 / 自校验 / 编码探针 / 格式普查
-└── 【KRKR】【汉化高压】魔法使之夜/   游戏本体（1.04 GiB，**已 gitignore**）
+│   ├── xp3_tool.py               【只读】XP3 解包/自校验/编码探针/格式普查/.tft 解析
+│   ├── setup_toolchain.sh        工作区内自建 ninja + 部署 vcpkg
+│   ├── fetch_engine.sh           按钉死提交拉引擎 + 建插件符号链接 + 应用补丁
+│   ├── build_engine.sh           macos/ios 编译引擎（iOS 侧合并静态库）
+│   ├── build_app.sh              flutter 构建 + 平台差异（macOS 拷 dylib/重签名）
+│   ├── build_ipa.sh              双形态 IPA（full/lite）
+│   └── prepare_cjk_font.sh       取出 CJK 字体（中文出字的硬需求）
+├── docs/                         P0 报告 + 决策记录
+├── patches/                      引擎侧补丁（由 fetch_engine.sh 幂等应用）
+├── work/                         【gitignore】日志/中间产物
+├── dist/                         【gitignore】IPA 产物
+├── _ref/                         【gitignore】引擎源码/ninja/vcpkg
+└── 【KRKR】【汉化高压】魔法使之夜/    游戏本体（1.04 GiB，**gitignore**）
 ```
 
-## 工具：`tools/xp3_tool.py`
+---
 
-解密不硬编码任何密钥：`EncryptionControlBlock` 直接从**游戏自带的**
-`xp3filter.tjs` 解析（并已与 `plugin/魔法使いの夜.tpm` 逐字比对，0/1024 差异）。
-每个条目解出后都用索引里的 `adlr` 值当 adler32 做自校验，因此**解错会立刻暴露**。
+## 快速开始
 
 ```bash
-cd 'WitchOnTheHolyNight_iOS/【KRKR】【汉化高压】魔法使之夜'
+cd WitchOnTheHolyNight_iOS
 
-# 全量自校验（8 个归档 / 8908 条 / 1.04 GiB；全绿才算通过）
-for f in data.xp3 启动游戏.xp3 image.xp3 bg.xp3 rule.xp3 fg.xp3 sound.xp3 bgm.xp3; do
-  python3 ../tools/xp3_tool.py verify "$f"
-done
+# 1) 工具链（全部装在工作区内，不动系统）
+./tools/setup_toolchain.sh
 
-# 内容格式普查（引擎兼容性矩阵的事实依据）
-python3 ../tools/xp3_tool.py census data.xp3 image.xp3 bg.xp3
+# 2) 取引擎（钉死提交；同时建好 app/plugins 的符号链接）
+./tools/fetch_engine.sh
 
-# 编码证据 / 二进制头部
-python3 ../tools/xp3_tool.py probe  data.xp3 'scenario\1-0.ks'
-python3 ../tools/xp3_tool.py entropy image.xp3 '筑紫明朝b.tft'
+# 3) 中文出字所需的字体（从游戏自带的安卓 APK 里取）
+./tools/prepare_cjk_font.sh
 
-# 导出明文（供离线转码/预处理）
-python3 ../tools/xp3_tool.py extract data.xp3 ../work/data --grep scenario
+# 4) 先编译 macOS 引擎并跑起来（第一次会触发 vcpkg 编译全部依赖，很久）
+./tools/build_engine.sh macos
+./tools/build_app.sh macos --with-game      # 资源随包，直接能跑
+open app/build/macos/Build/Products/Release/*.app
+
+# 5) iOS：编译引擎 → 构建 App → 出双 IPA
+./tools/build_engine.sh ios
+./tools/build_app.sh ios release
+./tools/build_ipa.sh --both                 # dist/ 下得到 full 与 lite
 ```
 
-> `keyinfo` / `solve` 是排障用子命令：本轮就是靠"已知明文头反推真实密钥流"
-> 定位到 `EmitProlog case 2` 抄错（详见报告 §1.4）。
+> 本机 `xcode-select` 指向 CommandLineTools，所有涉及 Xcode 的命令都要
+> `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`（脚本里已默认带上）。
 
-## 交付形态（规划）
+### 两个 IPA 怎么用（导入 LiveContainer）
 
-沿用 NeetAndAngel 已验证的形态：
+| 形态 | 体积 | 用法 |
+|---|---|---|
+| `WitchOnTheHolyNight_x.y.z.ipa` | ≈1.1 GiB | **full**：导入即玩；首次启动后在面板里点「迁移资源到 Documents」 |
+| `WitchOnTheHolyNight-lite_x.y.z.ipa` | ≈几十 MB | **lite**：先把资源拷进 App 的 Documents（`game/`），再启动；**日常 debug 用这个** |
 
-- **Flutter 壳**（iOS only）+ 静态链接的 krkr 引擎；触控经 MethodChannel 送入，
-  引擎帧经 Texture 显示。
-- **分级 Debug 日志**：启动每一步、引擎各阶段、资源解析路径、解码器命中/回退、
-  脚本与字体加载结果，全部写入 **`Documents/WitchOnTheHolyNight-debug.log`**，
-  面板内可直接查看与一键复制 —— 真机排查不依赖连电脑。
-- **双 IPA**（同一二进制、同 `CFBundleIdentifier`）：
-  - `full`：资源随包，首次启动提供"迁移到 Documents"入口；
-  - `lite`：不含资源，资源放 Documents —— **日常 debug 构建用 lite，出包快**。
+两者 `CFBundleIdentifier` 相同 → 是**同一个 App**，覆盖安装不会丢数据容器。
+**顺序很重要**：必须先装 full → 迁移 → 再用 lite 覆盖；反过来包内资源就没了。
 
-## 本机验证（无真机）
+资源放置（lite 路线）：文件 App → 我的 iPhone → 本应用 → 直接拖入 `game` 文件夹，
+使其与 `data.xp3`、`patch.tjs`、`xp3filter.tjs`、`plugin/`、`font/` 同级。
 
-```bash
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer   # 本机 xcode-select 指向 CLT
+### 排查（真机上不连电脑）
 
-# 1) 工具自检（P0 结论可复现）
-for f in data.xp3 启动游戏.xp3 image.xp3 bg.xp3 rule.xp3 fg.xp3 sound.xp3 bgm.xp3; do
-  python3 tools/xp3_tool.py verify "【KRKR】【汉化高压】魔法使之夜/$f"; done
+日志写在 **`Documents/WitchOnTheHolyNight-debug.log`**，原生侧未捕获异常也追加进同一文件。
 
-# 2) 引擎侧先跑 macOS（KrKr2-Next 的 macOS 构建已「基本完成」）
-#    重点观察：能否读 xp3 → 能否进标题 → **对话框有没有中文**
-```
+- 手机上看：右上角半透明面板入口 → 状态/帧通路/资源路径 + 日志尾部；
+- 一键发出来：面板里「复制完整日志」；
+- 需要更细：面板里「打开 trace」（会把每帧与每次输入的坐标都记下来）。
 
-## 下一步
+---
 
-1. 取 `KrKr2-Next`，用本作数据在 **macOS** 上跑通并记录卡点（成本最低、信息量最大）。
-2. 按卡点分三支处理：`.tft`/预渲染字体、WebP 解码、Ogg Vorbis。
-3. 再进 iOS：Flutter 壳 → 分级日志 → 双 IPA 打包脚本。
+## 关于「中文出字」（本工程最容易白忙一场的地方）
+
+结论来自实测（详见 P0 报告 §6.2）：**中文不靠 `.tft` 出字，靠宿主机 CJK 字体**。
+
+- 游戏确实在用预渲染位图字体（`override/kagwindow.override.tjs` 里调
+  `.mapPrerenderedFont("筑紫明朝d.tft")`）；
+- 但那 30 个 `.tft` 是**原版日文字形集**（30 个文件字形数完全一致 = 2870，
+  中文样本 `为/这/孩/谧/发` 缺失）；
+- 游戏自带的 8 个 `.xp3` 里**没有任何字体文件**；
+- 安卓能显示，是因为 Kirikiroid2 的 APK 里内置了 `assets/DroidSansFallback.ttf`。
+
+所以本工程 `tools/prepare_cjk_font.sh` 把同一个字体取出来放进 `font/`，
+**引擎侧还需要在启动早期把它注册进字体系统**（`System.addFont` 等价调用或
+`--cjk-font` 选项），否则整屏方框。注册补丁放在 `patches/`。
+
+---
 
 ## 入库边界
 
-游戏数据（8 个 `.xp3` + 安卓 APK，约 1.04 GiB）与所有构建产物、`work/`、
-`dist/`、运行期日志一律 **不入库**，见 [`.gitignore`](.gitignore)。
+游戏数据（8 个 `.xp3` + 安卓 APK，约 1.04 GiB）、引擎源码与 vcpkg（`_ref/`）、
+构建产物（`app/build`、`dist/`、`work/`）、插件符号链接（`app/plugins/`，生成物）
+一律**不入库**。见 [`.gitignore`](.gitignore)。
+
+## 下一步
+
+1. 等 vcpkg 依赖编译完 → 跑 macOS 端到端，**截图确认中文出字**；
+2. 按结果决定：若中文为方框 → 写引擎侧字体注册补丁（`patches/`）；
+3. 评估是否给 iOS 补 IOSurface 零拷贝通路（判断依据是面板里记录的降级原因）；
+4. iOS 出包 → LiveContainer 验收（音频/存档/长时段稳定性）。

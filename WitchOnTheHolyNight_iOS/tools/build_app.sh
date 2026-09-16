@@ -97,7 +97,7 @@ if [ "$PLATFORM" = "macos" ]; then
   printf '    或前台运行看日志： "%s/Contents/MacOS/witchontheholynight"\n' "$APP_BUNDLE"
 else
   PLUGIN_LIBS="$ENGINE_DIR/bridge/flutter_engine_bridge/ios/Libs"
-  [ -f "$PLUGIN_LIBS/libengine_project.a" ] && [ -f "$PLUGIN_LIBS/libengine_vendors.a" ] || die "缺少 iOS 引擎静态库（$PLUGIN_LIBS）
+  [ -f "$PLUGIN_LIBS/libengine_project.a" ] && [ -f "$PLUGIN_LIBS/libengine_vendors.a" ] || die "缺少 iOS 引擎静态库（${PLUGIN_LIBS}）
 请先执行：./tools/build_engine.sh ios $BUILD_TYPE"
 
   log "flutter pub get"

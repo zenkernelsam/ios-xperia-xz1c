@@ -48,10 +48,10 @@ case "$PLATFORM" in
 esac
 case "$BUILD_TYPE" in
   debug|release) ;;
-  *) die "构建类型只能是 debug 或 release（收到：$BUILD_TYPE）" ;;
+  *) die "构建类型只能是 debug 或 release（收到：${BUILD_TYPE}）" ;;
 esac
 
-[ -d "$ENGINE_DIR" ] || die "找不到引擎目录：$ENGINE_DIR（先跑 ./tools/fetch_engine.sh）"
+[ -d "$ENGINE_DIR" ] || die "找不到引擎目录：${ENGINE_DIR}（先跑 ./tools/fetch_engine.sh）"
 
 # --- 工具链定位（优先工作区内自建，避免污染系统）-------------------------------
 if [ -x "$ROOT/_ref/ninja-src/ninja" ]; then
@@ -97,17 +97,17 @@ log "日志=$LOG"
 cd "$ENGINE_DIR"
 
 if [ ! -f "$BUILD_DIR/build.ninja" ]; then
-  log "配置 CMake（preset：$CONFIG_PRESET，首次会触发 vcpkg 编译全部依赖，耗时很长）"
+  log "配置 CMake（preset：${CONFIG_PRESET}，首次会触发 vcpkg 编译全部依赖，耗时很长）"
   # ENABLE_TESTS/BUILD_TOOLS 关掉：验证阶段只要引擎本体
   cmake --preset "$CONFIG_PRESET" -DENABLE_TESTS=OFF -DBUILD_TOOLS=OFF 2>&1 | tee "$LOG"
 else
   log "构建目录已配置，跳过 configure"
 fi
 
-log "开始编译（日志追加到 $LOG）"
+log "开始编译（日志追加到 ${LOG}）"
 cmake --build --preset "$BUILD_PRESET" -- -j"$JOBS" 2>&1 | tee -a "$LOG"
 
-[ -f "$ARTIFACT" ] || die "编译结束但找不到产物：$ARTIFACT（见 $LOG）"
+[ -f "$ARTIFACT" ] || die "编译结束但找不到产物：${ARTIFACT}（见 ${LOG}）"
 log "引擎产物就绪：$ARTIFACT ($(du -h "$ARTIFACT" | cut -f1))"
 
 # --- iOS：合并静态库交给插件 ---------------------------------------------------
