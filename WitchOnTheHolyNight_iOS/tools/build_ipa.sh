@@ -123,12 +123,31 @@ pack() {
     ditto "$APP" "$WORK/Payload/Runner.app"
     [ -d "$GAME_SRC" ] || die "找不到资源目录：${GAME_SRC}（可用 GAME_SRC 环境变量指定）"
     log "拷入游戏资源（约 1 GiB，这一步最慢）"
-    rm -rf "$WORK/Payload/Runner.app/game"
-    ditto "$GAME_SRC" "$WORK/Payload/Runner.app/game"
+    # ★ 布局至关重要（实测踩坑，花了一小时定位）：引擎的 AutoMountXP3 只扫
+    #   **工程目录的父目录**里的 *.xp3（core/base/impl/StorageImpl.cpp:1523-1545），
+    #   并跳过与工程目录同名的归档。所以：
+    #     Runner.app/game/   ← 工程目录：松散脚本/字体/偏好/plugin
+    #     Runner.app/*.xp3   ← 归档放**包根**（工程目录的同级）
+    #   若把 xp3 与松散文件一起塞进 game/，一个归档都不会被挂载，
+    #   表现为启动报 Cannot find storage startup.tjs（它就在 data.xp3 里）。
+    local dest="$WORK/Payload/Runner.app"
+    rm -rf "$dest/game"
+    rm -f "$dest"/*.xp3
+    mkdir -p "$dest/game"
+    rsync -a --exclude '*.xp3' "$GAME_SRC"/ "$dest/game/"
+    local xp3_n=0
+    for _f in "$GAME_SRC"/*.xp3; do
+      [ -f "$_f" ] || continue
+      cp -p "$_f" "$dest/"
+      xp3_n=$((xp3_n + 1))
+    done
+    [ "$xp3_n" -gt 0 ] || die "资源目录里没有任何 *.xp3 —— 布局不对，引擎不会挂载任何归档"
+    log "  已放 ${xp3_n} 个 xp3 到包根（工程目录同级）"
   else
     rsync -a "$APP/" "$WORK/Payload/Runner.app/"
-    # 双保险：精简包绝不能夹带资源
+    # 双保险：精简包绝不能夹带资源（game/ 与包根的 xp3 都要清）
     rm -rf "$WORK/Payload/Runner.app/game"
+    rm -f "$WORK/Payload/Runner.app"/*.xp3
   fi
 
   rm -f "$ipa"
