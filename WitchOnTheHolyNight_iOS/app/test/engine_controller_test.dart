@@ -386,4 +386,84 @@ void main() {
       controller.dispose();
     });
   });
+
+  // 这两条是「没有截图时，靠日志判断画面是否真的跑起来了」的地基。
+  // 验收要看中文出字（必须靠像素），但「有没有帧」是能自动断言的。
+  group('画面存活性（日志证据）', () {
+    Future<EngineController> startWithTimeout(
+      FakeEngineBridge fake,
+      Duration timeout,
+    ) async {
+      final controller = EngineController(
+        bridge: fake,
+        frameWatchdogTimeout: timeout,
+      );
+      await controller.start(
+        root: _rootAt('${sandbox.path}/game'),
+        documentsPath: sandbox.path,
+        cachePath: sandbox.path,
+        viewSize: const ui.Size(1920, 1080),
+      );
+      return controller;
+    }
+
+    test('首帧只报一次，并带上方式/通路/分辨率', () async {
+      final fake = FakeEngineBridge(iosurfaceAttachResult: -3)
+        ..rgbaFrame = Uint8List(1920 * 1080 * 4)
+        ..frameDesc = const EngineFrameInfo(
+          width: 1920,
+          height: 1080,
+          strideBytes: 1920 * 4,
+          pixelFormat: kEnginePixelFormatRgba8888,
+          frameSerial: 7,
+        );
+      final controller = await startWithTimeout(
+        fake,
+        const Duration(milliseconds: 400),
+      );
+
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      final firstFrames = DLog.tail(400)
+          .where((line) => line.contains('【首帧】'))
+          .toList();
+      expect(firstFrames, hasLength(1), reason: '首帧只应记一条，否则日志会被刷屏');
+      expect(firstFrames.single, contains('方式=updateTextureRgba'));
+      expect(firstFrames.single, contains('通路=cpuReadback'));
+      expect(firstFrames.single, contains('1920x1080'));
+      controller.dispose();
+    });
+
+    test('启动成功但一直没有帧 → 看门狗报错（把黑屏与正常区分开）', () async {
+      // IOSurface 通路且引擎从不报新帧 —— 正是「引擎起来了但画面是黑的」那种情形
+      final fake = FakeEngineBridge(frameRendered: false);
+      final controller = await startWithTimeout(
+        fake,
+        const Duration(milliseconds: 60),
+      );
+
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+      expect(
+        DLog.tail(400).any((line) => line.contains('仍未看到任何新帧')),
+        isTrue,
+        reason: '没有任何帧时必须报出来，否则无法区分黑屏与正常',
+      );
+      controller.dispose();
+    });
+
+    test('有帧时看门狗不会误报', () async {
+      final fake = FakeEngineBridge(frameRendered: true);
+      final controller = await startWithTimeout(
+        fake,
+        const Duration(milliseconds: 60),
+      );
+
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+      expect(
+        DLog.tail(400).any((line) => line.contains('仍未看到任何新帧')),
+        isFalse,
+      );
+      expect(fake.notifyCalls, greaterThan(0));
+      controller.dispose();
+    });
+  });
 }

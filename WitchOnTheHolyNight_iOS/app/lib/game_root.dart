@@ -112,6 +112,12 @@ class GameRootResolver {
     // 包内布局两个平台不一样，但**都算「随包内置」**：
     //   iOS   ：Runner.app/game/                （build_ipa.sh 往这里放）
     //   macOS ：X.app/Contents/Resources/game/  （build_app.sh 往这里放）
+    //
+    // 最后一项是「Documents 的上一级」：没用包内资源时，很可能被你直接拖到了
+    // 容器根（LiveContainer 下的 Documents 父目录就是容器根）。这里先用
+    // `Directory(...).parent` 算出真实路径，而不是拼一个带 `..` 的字符串 ——
+    // 否则失败页与日志里会打印 `/xx/Documents/../game` 这种不好对照的路径。
+    final parentOfDocuments = Directory(documentsPath).parent.path;
     final candidates = <(String, GameRootKind)>[
       ('$bundlePath$separator$resourceFolderName', GameRootKind.bundled),
       ('$bundlePath${separator}Contents${separator}Resources$separator$resourceFolderName',
@@ -119,9 +125,7 @@ class GameRootResolver {
       ('$documentsPath$separator$resourceFolderName', GameRootKind.documents),
       ('$documentsPath$separator$appFolderName', GameRootKind.documents),
       ('$documentsPath$separator$originalFolderName', GameRootKind.documents),
-      // 没打包资源时，很可能被放在桌面/下载目录直接拖进来 —— 把 Documents 的
-      // 上一级也试一下（LiveContainer 下 Documents 的父目录是容器根）
-      ('$documentsPath$separator..$separator$resourceFolderName', GameRootKind.documents),
+      ('$parentOfDocuments$separator$resourceFolderName', GameRootKind.documents),
     ];
 
     final searched = <String>[];

@@ -132,8 +132,19 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       media.size.height * media.devicePixelRatio,
     );
     DLog.i('shell', '启动流程开始（Documents=${widget.documentsPath}）');
-    DLog.i('shell', '控件逻辑尺寸=${media.size} dpr=${media.devicePixelRatio} '
-        '→ 引擎像素尺寸=$viewSize');
+    // 先记「引擎库到底在不在」这个**一阶信号**。
+    // 实测教训：资源缺失时我们会提前返回，导致整份日志里从来没有 FFI 状态 ——
+    // 真机上就无法区分「只是没放资源」与「引擎静态库没链进来」。
+    DLog.i(
+      'shell',
+      '引擎 FFI 可用=${_engine.isFfiAvailable}'
+          '${_engine.isFfiAvailable ? '' : '，原因=${_engine.ffiInitializationError}'}',
+    );
+    // 注意：`Size` 直接插值会打成 `Instance of 'Size'`（实测踩到）—— 尺寸是排查
+    // 坐标偏移的关键信息，必须打成可读的宽x高（并取整，避免 1600.0x900.0 这种噪声）。
+    DLog.i('shell', '控件逻辑尺寸=${media.size.width.round()}x${media.size.height.round()} '
+        'dpr=${media.devicePixelRatio} '
+        '→ 引擎像素尺寸=${viewSize.width.round()}x${viewSize.height.round()}');
     final bundlePath = _bundlePath();
     DLog.i('shell', 'Bundle 路径=$bundlePath');
 

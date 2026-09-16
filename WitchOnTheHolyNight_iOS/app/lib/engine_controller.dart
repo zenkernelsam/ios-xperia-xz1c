@@ -50,10 +50,16 @@ enum FramePath {
 class EngineController extends ChangeNotifier {
   /// [bridge] 可注入：生产默认直接用插件；单测传一个假实现，
   /// 从而能验证「启动顺序」与「帧通路降级」这两段原本只能上真机才知道的逻辑。
-  EngineController({EngineBridgeLike? bridge})
-      : _bridge = bridge ?? PluginEngineBridgeAdapter();
+  /// [frameWatchdogTimeout] 同样可注入：真实默认 25 秒，测里改成几十毫秒。
+  EngineController({
+    EngineBridgeLike? bridge,
+    this.frameWatchdogTimeout = const Duration(seconds: 25),
+  }) : _bridge = bridge ?? PluginEngineBridgeAdapter();
 
   final EngineBridgeLike _bridge;
+
+  /// 启动成功后在多长时间内没看到新帧就报错（见 _startFrameWatchdog）。
+  final Duration frameWatchdogTimeout;
 
   int? _textureId;
   int _surfaceWidth = 1280;
@@ -68,6 +74,16 @@ class EngineController extends ChangeNotifier {
   String _status = '未启动';
   String _rendererInfo = '';
   String _backend = '';
+
+  /// 「画面是不是活的」相关状态。
+  ///
+  /// 为什么需要（无人值守场景的关键）：审查验收要看“中文出字”，而那一项必须靠像素
+  /// （截图）。在没有截图的场合下，日志里能拿到的最强信号就是「第一帧何时出现」
+  /// 与「长时间没帧」——前者证明渲染真的跑起来了，后者把「引擎起来了但黑屏」与
+  /// 「一切正常」区分开。
+  bool _firstFrameLogged = false;
+  Timer? _frameWatchdog;
+  DateTime? _startedAt;
 
   int? get textureId => _textureId;
   FramePath get framePath => _framePath;
@@ -100,6 +116,11 @@ class EngineController extends ChangeNotifier {
       return _startupSucceeded;
     }
     _started = true;
+    _startedAt = DateTime.now();
+    // 每轮 start 都重置首帧状态：否则重载后第二次不会再报「首帧」，
+    // 而重载后首帧没出现恰恰是最需要看到的信息。
+    _firstFrameLogged = false;
+    _tickCount = 0;
 
     // 0) FFI 是否可用：不可用时几乎都是构建期没把引擎静态库链进 App
     DLog.i('engine', 'FFI 可用=${_bridge.isFfiAvailable} '
@@ -255,6 +276,35 @@ class EngineController extends ChangeNotifier {
     DLog.i('engine', '启动 tick 循环：${fps}fps 间隔=${interval.inMicroseconds}us');
     _tickTimer?.cancel();
     _tickTimer = Timer.periodic(interval, (_) => unawaited(_tick()));
+    _startFrameWatchdog();
+  }
+
+  /// 首帧看门狗：启动成功却一直没帧，就明确报出来。
+  ///
+  /// 实测含义：在真机上，「引擎启动成功」与「画面真的出来了」是两件事 ——
+  /// 脚本报错、纹理没建、渲染面尺寸不对都会导致前者成立、后者不成立，
+  /// 而表现都是静态的黑屏。这条日志把它变成可判断的。
+  void _startFrameWatchdog() {
+    _frameWatchdog?.cancel();
+    _frameWatchdog = Timer(frameWatchdogTimeout, () {
+      if (_firstFrameLogged) return;
+      DLog.e('engine', '已启动 ${frameWatchdogTimeout.inSeconds} 秒但仍未看到任何新帧 '
+          '（tick=$_tickCount 通路=${_framePath.name}）—— '
+          '画面很可能是黑的/没在渲染；请对照上面的引擎日志与字体日志');
+    });
+  }
+
+  /// 第一次成功把帧交出去时记一条 —— 这是「渲染真的跑起来了」的里程碑。
+  void _noteFirstFrame(String how) {
+    if (_firstFrameLogged) return;
+    _firstFrameLogged = true;
+    _frameWatchdog?.cancel();
+    final elapsed = _startedAt == null
+        ? 0
+        : DateTime.now().difference(_startedAt!).inMilliseconds;
+    DLog.i('engine', '【首帧】第 $_tickCount 次 tick / 启动后 ${elapsed}ms 首次上屏 '
+        '（方式=$how 通路=${_framePath.name} '
+        '分辨率=${_surfaceWidth}x$_surfaceHeight 帧号=$_lastFrameSerial）');
   }
 
   Future<void> _tick() async {
@@ -284,6 +334,7 @@ class EngineController extends ChangeNotifier {
         final hasNewFrame = await _bridge.engineGetFrameRenderedFlag();
         if (hasNewFrame && _textureId != null) {
           await _bridge.notifyFrameAvailable(textureId: _textureId!);
+          _noteFirstFrame('notifyFrameAvailable');
         }
       case FramePath.cpuReadback:
         final desc = await _bridge.engineGetFrameDesc();
@@ -313,6 +364,7 @@ class EngineController extends ChangeNotifier {
           height: _surfaceHeight,
           rowBytes: rowBytes,
         );
+        _noteFirstFrame('updateTextureRgba');
       case FramePath.unavailable:
       case FramePath.unknown:
         return;
@@ -414,6 +466,13 @@ class EngineController extends ChangeNotifier {
     DLog.i('engine', '停止引擎');
     _tickTimer?.cancel();
     _tickTimer = null;
+    _frameWatchdog?.cancel();
+    _frameWatchdog = null;
+    if (_startedAt != null) {
+      final seconds = DateTime.now().difference(_startedAt!).inSeconds;
+      DLog.i('engine', '本次运行小结：时长 ${seconds}s tick=$_tickCount '
+          '通路=${_framePath.name} 首帧=${_firstFrameLogged ? "已出现" : "未出现"}');
+    }
     if (_textureId != null) {
       if (_framePath == FramePath.iosurface) {
         await _bridge.disposeIOSurfaceTexture(textureId: _textureId!);
@@ -437,6 +496,7 @@ class EngineController extends ChangeNotifier {
   @override
   void dispose() {
     _tickTimer?.cancel();
+    _frameWatchdog?.cancel();
     super.dispose();
   }
 }

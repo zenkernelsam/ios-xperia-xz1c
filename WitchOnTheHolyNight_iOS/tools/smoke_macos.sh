@@ -76,12 +76,25 @@ log "日志：${LOG_PATH}"
 
 # --- 启动（可选）--------------------------------------------------------------
 if [ "$LAUNCH" = "yes" ]; then
+  # 关键（实测踩到）：`open` 遇到同 bundle id **已在运行**时，只会「激活旧实例」，
+  # 并不会启动新进程。于是新日志里只会出现生命周期事件（inactive/resumed），
+  # 一条启动日志都没有 —— 很容易被误判成「App 起不来」。
+  # 所以先杀干净，再用 -n 强制新实例。
+  # 用 `pkill -x`（按进程名精确匹配）而不是 `-f`（整条命令行）：
+  # 后者会把「命令行里含该字符串的其它进程」（包括我自己的 shell）一起干掉。
+  APP_NAME="$(basename "$APP" .app)"
+  if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
+    note "发现已在运行的旧实例，先退出它（否则 open 只会激活旧实例）"
+    pkill -x "$APP_NAME" >/dev/null 2>&1 || true
+    sleep 2
+  fi
+
   if [ -f "$LOG_PATH" ]; then
     mv "$LOG_PATH" "$LOG_PATH.prev" 2>/dev/null || true
     note "已把上一轮日志挪到 ${LOG_PATH##*/}.prev（保证本次判定只看新日志）"
   fi
-  log '启动 App'
-  open "$APP" || { log '启动失败（open 返回非零）'; exit 2; }
+  log '启动 App（强制新实例）'
+  open -n "$APP" || { log '启动失败（open 返回非零）'; exit 2; }
   log "等待 ${WAIT_SECONDS} 秒，让它把日志写完"
   sleep "$WAIT_SECONDS"
 fi
@@ -136,7 +149,12 @@ log '反例检查（这些出现就说明有问题）'
 forbid '未出现「资源未找到」' '资源未找到'
 forbid '未出现「引擎不可用」' '引擎不可用'
 forbid '未出现「启动失败」' '启动失败'
-forbid '未出现「FFI 不可用」' 'FFI 可用=false'
+# 注意：这里**不**再拿 'FFI 可用=false' 当反例 —— 它和上面那句 expect 是同一件事，
+# 重复报会把报告弄乱（之前实测就是这个现象）。下面单独把原因打出来更有用。
+if grep -q 'ffi_initialization_error\|原因=' "$LOG_PATH"; then
+  note 'FFI 不可用的原因：'
+  grep -o '原因=[^"]*' "$LOG_PATH" | head -1 | sed 's/^/      /'
+fi
 
 # 卡在等启动状态：说明脚本加载/资源解析阶段有问题（最常见的失败形态）
 if grep -q '等待启动状态超时' "$LOG_PATH"; then
@@ -150,9 +168,18 @@ fi
 SHOT="$OUT_DIR/macos_smoke.png"
 if command -v screencapture >/dev/null 2>&1; then
   log '截图（用于人工判定中文是否出字）'
-  # -x 静音；只截 App 窗口所在的主屏
-  screencapture -x "$SHOT" 2>/dev/null && note "已保存：${SHOT}"
-  note '看它就能判定 P0 报告里唯一未实测的结论：中文是出字，还是整屏方框。'
+  if screencapture -x "$SHOT" 2>/dev/null && [ -f "$SHOT" ]; then
+    note "已保存：${SHOT}"
+    note '看它就能判定 P0 报告里唯一未实测的结论：中文是出字，还是整屏方框。'
+  else
+    # 最常见原因：Qoder/终端没拿到「屏幕录制」权限，而这个权限**必须重启应用才生效**。
+    # 注意：截图失败**不计入 FAILS** —— 它只是人工判定用的辅助证据，
+    # 不应该把「环境没授权」误报成「移植失败」。
+    note '截图未生成（未计入失败）'
+    note '可能原因：系统设置 → 隐私与安全性 → 屏幕录制 里没给 Qoder/终端授权；'
+    note '         且该权限**授权后需要重启 Qoder 才生效**。'
+    note '备选：直接看游戏窗口里的中文是否正常（其余断言已自动完成）。'
+  fi
 else
   note '（无 screencapture，跳过截图）'
 fi

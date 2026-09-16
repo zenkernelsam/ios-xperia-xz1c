@@ -80,6 +80,12 @@ class DLog {
   }) async {
     final self = instance;
     self._minLevel = minLevel;
+    // init 代表「新会话」：清空内存缓冲。
+    // 不清会有一个真实际后果：测试里每轮 init 都换沙箱目录，但 tail() 返回的
+    // 却是历次运行的混合 —— 实测就因此让「首帧只应记一条」与「看门狗不应误报」
+    // 两个断言假失败。生产里 init 只调一次，行为不变。
+    self._lines.clear();
+    self._reportedWriteFailure = false;
     // maxBytes 可注入：轮转逻辑必须可测（真实默认值 1 MiB，写满它太慢）
     self._maxBytes = maxBytes;
     self._filePath = '$directory${Platform.pathSeparator}$fileName';

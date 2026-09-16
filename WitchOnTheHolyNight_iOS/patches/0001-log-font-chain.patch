@@ -1,0 +1,45 @@
+diff --git a/cpp/core/visual/FontImpl.cpp b/cpp/core/visual/FontImpl.cpp
+index b5a1e85..f4b07a8 100644
+--- a/cpp/core/visual/FontImpl.cpp
++++ b/cpp/core/visual/FontImpl.cpp
+@@ -357,6 +357,40 @@ void TVPInitFontNames() {
+         TVPDefaultFontName = TVPFontNames.GetLast().GetKey();
+     }
+ 
++    // ---------------------------------------------------------------------
++    // [WitchOnTheHolyNight patch 0001] 字体链路的可观测性
++    //
++    // 为什么需要（本工程的实测背景）：
++    //   本作中文**不靠 .tft** 出字 —— 那 30 个 .tft 是原版日文字形集（30 个文件
++    //   字形数完全一致 = 2870，中文样本里的 为/这/孩 全部缺失）。中文靠的是
++    //   宿主机提供的 CJK TrueType：我们在 <game>/Kirikiroid2Preference.xml 里把
++    //   default_font 指向 font/DroidSansFallback.ttf。
++    //
++    //   但引擎走**storage 路径**枚举字体时一条日志都不打（只有 POSIX 直读那条
++    //   分支会打 "loaded system font: ..."），于是「到底枚举到了哪个字体、默认字体名
++    //   解析成了什么」无从判断 —— 真机上就只剩下“看方框猜”。
++    //
++    //   这两行日志就是「中文是否走对字体」的直接证据：
++    //     [won-font] enumerated ... / default font name = Droid Sans Fallback
++    //   如果 default font name 是日文字体（Hiragino 系），就说明我们的
++    //   default_font 配置没生效 —— 那才需要继续查。
++    //
++    // 该补丁纯诊断：不改任何行为，只是把已有状态打出来。
++    // ---------------------------------------------------------------------
++    {
++        std::vector<ttstr> wonAllFonts;
++        TVPGetAllFontList(wonAllFonts);
++        spdlog::info("[won-font] enumerated font count = {}",
++                     static_cast<int>(wonAllFonts.size()));
++        for(size_t wonI = 0; wonI < wonAllFonts.size() && wonI < 8; ++wonI) {
++            spdlog::info("[won-font] enumerated[{}] = {}",
++                         static_cast<int>(wonI),
++                         wonAllFonts[wonI].AsStdString());
++        }
++        spdlog::info("[won-font] default font name = {}",
++                     TVPDefaultFontName.AsStdString());
++    }
++
+     // check exePath + "/fonts/*.ttf"
+     {
+         std::vector<ttstr> list;
