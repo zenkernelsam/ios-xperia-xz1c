@@ -147,6 +147,26 @@ cmake --build --preset "$BUILD_PRESET" -- -j"$JOBS" 2>&1 | tee -a "$LOG"
 [ -f "$ARTIFACT" ] || die "编译结束但找不到产物：${ARTIFACT}（见 ${LOG}）"
 log "引擎产物就绪：$ARTIFACT ($(du -h "$ARTIFACT" | cut -f1))"
 
+# --- 产物自检（不启动引擎就能判定）---------------------------------------------
+# 为什么加这一步：产物可能存在但“内容不对”（例如编译中途被掐断只剩半截），
+# 而那种失败会拖到装 App/跑游戏时才暴露，归因成本高得多。
+#   · 符号：引擎的 C API 是否真的导出（否则 FFI 永远起不来）；
+#   · 字符串：我们的字体诊断补丁是否编进去（否则日志里根本不会有 [won-font]）。
+check_engine_artifact() {
+  local lib="$1" label="$2"
+  if nm -g "$lib" 2>/dev/null | grep -q "engine_open_game_async"; then
+    log "  ✓ ${label}：引擎 C API 符号存在（engine_open_game_async）"
+  else
+    log "  ! ${label}：找不到 engine_open_game_async —— 产物可能不完整，建议重新编译"
+  fi
+  if strings -a "$lib" 2>/dev/null | grep -q "won-font"; then
+    log "  ✓ ${label}：字体诊断补丁已编入（字符串 [won-font] 存在）"
+  else
+    log "  ! ${label}：产物里没有 [won-font] 字符串 —— 补丁未生效？检查 patches/ 是否已应用"
+  fi
+}
+check_engine_artifact "$ARTIFACT" "macOS"
+
 # --- iOS：合并静态库交给插件 ---------------------------------------------------
 if [ "$PLATFORM" = "ios" ]; then
   PLUGIN_LIBS="$ENGINE_DIR/bridge/flutter_engine_bridge/ios/Libs"
@@ -208,6 +228,8 @@ if [ "$PLATFORM" = "ios" ]; then
   log "  第三方库 ${#VCPKG_LIBS[@]} 个"
   libtool -static -o "$PLUGIN_LIBS/libengine_vendors.a" "${VCPKG_LIBS[@]}"
   log "  → $PLUGIN_LIBS/libengine_vendors.a"
+
+  check_engine_artifact "$PLUGIN_LIBS/libengine_project.a" "iOS项目库"
 
   log "iOS 引擎库就绪。下一步：./tools/build_app.sh ios"
 else
