@@ -16,13 +16,21 @@
 
 | 项 | 状态 |
 |---|---|
-| vcpkg 依赖 | **97/126 已安装**，正在编 `gettext-libintl`（autotools 慢包，正常） |
+| vcpkg 依赖 | 已装 **106/126**，剩 20 个（含大件 opencv4、libgdiplus）；cairo 曾因下载被对端重置而重试 |
 | 引擎本体编译 | 未开始（依赖装完才 configure/build） |
 | macOS 壳 | ✅ 已能编译（40.2 MB），**已实跑**：日志落盘、失败页列 6 条候选路径都正常 |
 | Dart 测试 | ✅ 41 项通过 |
-| 脚本测试 | ✅ 55 项通过 |
-| 引擎字体诊断补丁 | ✅ 已应用（`patches/0001-log-font-chain.patch`），且会随本次编译生效 |
+| 脚本测试 | ✅ 67 项通过 |
+| 引擎字体诊断补丁 | ✅ 已应用（`patches/0001-log-font-chain.patch`）且构建脚本会自检产物里是否有 [won-font] |
 | iOS 静态库 | ⬜ 未开始（见 §5 的耗时提醒） |
+
+### 夜里真实踩到的三个坑（都已修，供日后参考）
+
+| 现象 | 真因 | 处理 |
+|---|---|---|
+| 构建在 103/126 自己失败退出 | `gperf` 缺 **autoconf/automake/autoconf-archive**；且 `libtoolize` 不在 PATH（Apple 只提供 `libtool`，Homebrew 的在 `/opt/homebrew/opt/libtool/libexec/gnubin`） | `brew install` 四件套；`build_engine.sh` 加 PATH + 开跑前硬校验；`preflight.sh` 加入体检 |
+| 流水线“还在跑”却无进度 | 它在**空等一个已经死掉的构建**，要等到 8 小时超时 | 流水线改为每分钟确认构建进程存活，死了且无产物就重启（限 3 次） |
+| cairo 下载反复被重置 | `gitlab.freedesktop.org` 的 curl 56（对端断开），vcpkg 判为“非瞬时错误”不自动重试 | 重跑构建即重试（本次已在下）. 若持续失败，见 §5 的备选方案 |
 
 **编译是否卡住怎么判断**（今晚已验证过一轮，结论是没卡）：
 

@@ -42,13 +42,20 @@ WitchOnTheHolyNight_iOS/
 │   └── ios/Runner/               Info.plist（Files 可见/横屏）、AppDelegate（音频/崩溃日志）
 ├── tools/
 │   ├── xp3_tool.py               【只读】XP3 解包/自校验/编码探针/格式普查/.tft 解析
-│   ├── setup_toolchain.sh        工作区内自建 ninja + 部署 vcpkg
+│   ├── setup_toolchain.sh        工作区内自建 ninja + 部署 vcpkg + 宿主工具体检
 │   ├── fetch_engine.sh           按钉死提交拉引擎 + 建插件符号链接 + 应用补丁
-│   ├── build_engine.sh           macos/ios 编译引擎（iOS 侧合并静态库）
+│   ├── build_engine.sh           macos/ios 编译引擎（iOS 侧合并静态库 + 产物自检）
 │   ├── build_app.sh              flutter 构建 + 平台差异（macOS 拷 dylib/重签名）
 │   ├── build_ipa.sh              双形态 IPA（full/lite）
-│   └── prepare_cjk_font.sh       取出 CJK 字体（中文出字的硬需求）
-├── docs/                         P0 报告 + 决策记录
+│   ├── verify_ipa.sh             出包后自查（结构/arm64/未签名/引擎符号/资源与字体）
+│   ├── prepare_cjk_font.sh       取出 CJK 字体 + 写 default_font 偏好（中文出字必需）
+│   ├── preflight.sh              构建前置体检（10 秒内查完主机/工具链/资源/字体）
+│   ├── test_all.sh               一键跑三套测试
+│   ├── smoke_macos.sh            端到端冒烟：自动启动 → 断言启动里程碑 → 截图
+│   ├── git_checkpoint.sh         定时备份（只 add 本工程，拒绝外来文件）
+│   ├── unattended_night.sh       无人值守流水线（等构建 → 装 App → 冒烟 → 报告 → 备份）
+│   └── tests/                    脚本测试与 XP3 工具测试
+├── docs/                         P0 报告 / 决策记录 / 无人值守记录（夜跑结果）
 ├── patches/                      引擎侧补丁（由 fetch_engine.sh 幂等应用）
 ├── work/                         【gitignore】日志/中间产物
 ├── dist/                         【gitignore】IPA 产物
