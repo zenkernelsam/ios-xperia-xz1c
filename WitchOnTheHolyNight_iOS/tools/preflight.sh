@@ -113,6 +113,21 @@ else
   fail "缺少 autotools 组件：${MISSING_AUTOTOOLS[*]} —— vcpkg 会在搬到某个 port 时失败。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install autoconf automake autoconf-archive libtool"
 fi
 
+# bison：引擎的 TJS2 语法文件写了 %require "3.8.2"，而 /usr/bin/bison 是 Apple 自带的 2.3
+# —— 实测它让 ninja 第一步就失败（第三个“缺宿主工具”的坑，前两个是 pkg-config / autotools）。
+# Homebrew 的 bison 是 keg-only，不会自动进 PATH，所以这里同时报出实际用的路径。
+if have bison; then
+  BISON_VER="$(bison --version 2>/dev/null | head -1 | awk '{print $NF}')"
+  BISON_MM="$(printf '%s' "${BISON_VER}" | cut -d. -f1,2)"
+  if [ "$(printf '%s\n%s\n' "${BISON_MM}" "3.8" | sort -V | tail -1)" = "3.8" ]; then
+    pass "bison ${BISON_VER}（$(command -v bison)）"
+  else
+    fail "bison 版本过低：${BISON_VER}（需 ≥3.8.2）—— TJS2 解析表生成会失败。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install bison"
+  fi
+else
+  fail "缺少 bison —— 引擎编译必需。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install bison"
+fi
+
 if have flutter; then
   pass "flutter $(flutter --version 2>/dev/null | head -1 | awk '{print $2}')"
 else

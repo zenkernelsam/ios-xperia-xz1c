@@ -57,8 +57,11 @@ esac
 # 把 Homebrew 的位置补进 PATH：
 #   · /opt/homebrew/bin：vcpkg 编某些包（实测 zlib）时需要 pkg-config，只会在 PATH 上找；
 #   · libtool 的 gnubin：autotools port 需要 libtoolize，而 Apple 只提供 libtool，
-#     不提供 libtoolize（实测 gperf 就卡在这里，报缺 autoconf/automake）。
-for d in /opt/homebrew/opt/libtool/libexec/gnubin /opt/homebrew/bin /usr/local/bin; do
+#     不提供 libtoolize（实测 gperf 就卡在这里，报缺 autoconf/automake）；
+#   · bison 的 bin：引擎的 TJS2 语法文件写了 %require "3.8.2"，而 /usr/bin/bison 是
+#     Apple 自带的 2.3，会在 ninja 第一步直接失败（实测报 require bison 3.8.2）。
+#     Homebrew 的 bison 是 keg-only，不会自动进 PATH，必须显式加。
+for d in /opt/homebrew/opt/libtool/libexec/gnubin /opt/homebrew/opt/bison/bin /opt/homebrew/bin /usr/local/bin; do
   case ":$PATH:" in
     *":$d:"*) ;;
     *) [ -d "$d" ] && PATH="$d:$PATH" ;;
@@ -78,6 +81,17 @@ command -v autoconf >/dev/null 2>&1 || die "找不到 autoconf（autotools port 
 command -v automake >/dev/null 2>&1 || die "找不到 automake。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install autoconf automake autoconf-archive libtool"
 command -v libtoolize >/dev/null 2>&1 || command -v glibtoolize >/dev/null 2>&1 || \
   die "找不到 libtoolize/glibtoolize。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install libtool（并将 /opt/homebrew/opt/libtool/libexec/gnubin 加入 PATH）"
+# bison 版本：引擎的 .y 文件要求 ≥ 3.8.2，Apple 自带的是 2.3（会直接编译失败）。
+if command -v bison >/dev/null 2>&1; then
+  BISON_VER="$(bison --version 2>/dev/null | head -1 | awk '{print $NF}')"
+  BISON_MAJOR_MINOR="$(printf '%s' "${BISON_VER}" | cut -d. -f1,2)"
+  if [ "$(printf '%s\n%s\n' "${BISON_MAJOR_MINOR}" "3.8" | sort -V | tail -1)" = "3.8" ] \
+     || [ "${BISON_MAJOR_MINOR}" = "3.8" ]; then
+    log "bison 版本 OK：${BISON_VER}（$(command -v bison)）"
+  else
+    die "bison 版本过低：${BISON_VER}（需 ≥ 3.8.2，Apple 自带的是 2.3）。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install bison（Homebrew 的 bison 是 keg-only，靠本脚本加 PATH 生效）"
+  fi
+fi
 
 if [ -z "${VCPKG_ROOT:-}" ]; then
   if [ -d "$ROOT/_ref/vcpkg" ]; then
@@ -135,6 +149,11 @@ if [ ! -f "$BUILD_DIR/build.ninja" ]; then
   # 在 set -u 下展开空数组 "${arr[@]}" 会报 unbound variable（bash 4.4+ 才修）。
   if [ -x "$ROOT/_ref/ninja-src/ninja" ]; then
     EXTRA_ARGS+=("-DCMAKE_MAKE_PROGRAM=$ROOT/_ref/ninja-src/ninja")
+  fi
+  # 显式指定 bison：CMakeCache 里可能缓存了上一次找到的 /usr/bin/bison(2.3)，
+  # 只改 PATH 不一定能覆盖缓存值 —— 实测就是这里被绊住。
+  if [ -x /opt/homebrew/opt/bison/bin/bison ]; then
+    EXTRA_ARGS+=("-DBISON_EXECUTABLE=/opt/homebrew/opt/bison/bin/bison")
   fi
   cmake --preset "$CONFIG_PRESET" "${EXTRA_ARGS[@]}" 2>&1 | tee "$LOG"
 else

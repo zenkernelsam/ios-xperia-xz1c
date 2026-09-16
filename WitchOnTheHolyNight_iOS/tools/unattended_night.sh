@@ -74,6 +74,17 @@ trap 'rm -f "$LOCK"' EXIT
 say() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$PIPELINE_LOG"; }
 stage() { printf '\n===== %s =====\n' "$*" | tee -a "$PIPELINE_LOG"; }
 
+# 构建是否还在跑（**统一判据**，首次判断与循环里都用它）。
+# 必须包含 build_engine.sh 本身：只盯 vcpkg/cmake 会误判——它们在「依赖装完 →
+# 引擎 ninja 编译」的切换间隙会瞬时不存在，那时重启会变成两个构建同操一个目录。
+# 实测就因为这个漏判，同一目录上跑起了两个 ninja。
+builder_alive() {
+  pgrep -f "tools/build_engine.sh" >/dev/null 2>&1 \
+    || pgrep -f "vcpkg install --triplet arm64-osx" >/dev/null 2>&1 \
+    || pgrep -f "cmake --preset MacOS Release Config" >/dev/null 2>&1 \
+    || pgrep -f "ninja" >/dev/null 2>&1
+}
+
 RESULT="未开始"
 FAILURE_STAGE=""
 
@@ -87,8 +98,7 @@ elif [ -f "$ARTIFACT" ]; then
   say "引擎产物已存在，跳过构建：${ARTIFACT}"
 else
   # 先看有没有在跑的构建（本会话可能已经启动了一个）
-  if pgrep -f "vcpkg install --triplet arm64-osx" >/dev/null 2>&1 \
-     || pgrep -f "cmake --preset MacOS Release Config" >/dev/null 2>&1; then
+  if builder_alive; then
     say '检测到已有构建在运行，转为等待它结束（不重复启动）'
   else
     say '没有在跑的构建，自己启动一次（可续跑：已编好的包不会重编）'
@@ -109,11 +119,10 @@ else
     fi
     POLL=$((POLL + 1))
 
-    # ★ 关键补充（实测踩到）：构建进程可能早就**死掉**了（例如 gperf 缺 autoconf 导致
-    #   vcpkg 失败退出），而流水线会在那里一直空等到超时。所以每分钟确认一次
-    #   “构建进程是否还活着”，死了且没产物就重启（可续跑），限 3 次。
-    if ! pgrep -f "vcpkg install --triplet arm64-osx" >/dev/null 2>&1 \
-       && ! pgrep -f "cmake --preset MacOS Release Config" >/dev/null 2>&1; then
+    # ★ 关键补充（实测踩到）：构建进程可能早就**死掉**了（例如 gperf 缺 autoconf、
+    #   或 configure 阶段 CMake 报错），而流水线会一直空等到超时。所以每分钟确认一次
+    #   “构建是否还在跑”，死了且没产物就重启（可续跑），限 3 次。
+    if ! builder_alive; then
       if [ "$RESTARTS" -lt 3 ]; then
         RESTARTS=$((RESTARTS + 1))
         say "构建进程已不在且未见产物 —— 第 ${RESTARTS}/3 次重启构建（已编好的包不会重编）"

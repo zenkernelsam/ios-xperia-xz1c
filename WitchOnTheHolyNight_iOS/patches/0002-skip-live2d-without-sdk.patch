@@ -1,5 +1,5 @@
 diff --git a/cpp/plugins/CMakeLists.txt b/cpp/plugins/CMakeLists.txt
-index b6183e0..cd849e0 100644
+index b6183e0..74fec0d 100644
 --- a/cpp/plugins/CMakeLists.txt
 +++ b/cpp/plugins/CMakeLists.txt
 @@ -28,7 +28,8 @@ target_sources(${PROJECT_NAME} PUBLIC
@@ -40,15 +40,17 @@ index b6183e0..cd849e0 100644
  add_library(CubismFramework STATIC ${CUBISM_FW_SOURCES})
  target_include_directories(CubismFramework PUBLIC
      ${CUBISM_FW_DIR}
-@@ -115,12 +137,21 @@ endif()
+@@ -115,12 +137,23 @@ endif()
  
  target_link_libraries(CubismFramework PUBLIC ${CUBISM_CORE_LIB})
  
-+# SDK 可用时才把 live2d 插件源文件加进主插件库
-+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/krkrlive2d.cpp)
++# SDK 可用时用真实现；不可用时用空实现补上被引用的两个符号
++# （TVPRegisterKrkrLive2DPluginAnchor / g_live2dRenderTarget）。
++# 实测：只跳过 krkrlive2d.cpp 会在链接 engine_api 时报
++#   Undefined symbols: "_TVPRegisterKrkrLive2DPluginAnchor", "_g_live2dRenderTarget"
 +    target_sources(${PROJECT_NAME} PUBLIC krkrlive2d.cpp)
-+endif()
-+
++else()
++    target_sources(${PROJECT_NAME} PUBLIC krkrlive2d_stub.cpp)
 +endif()   # WON_CUBISM_AVAILABLE
 +
 +if(WON_CUBISM_AVAILABLE)
@@ -62,3 +64,59 @@ index b6183e0..cd849e0 100644
  
  target_include_directories(${PROJECT_NAME} PUBLIC ${KRKR2PLUGIN_PATH} ${KRKR2PLUGIN_PATH}/simplebinder})
  target_link_libraries(${PROJECT_NAME} PUBLIC krkr2core)
+diff --git a/cpp/plugins/krkrlive2d_stub.cpp b/cpp/plugins/krkrlive2d_stub.cpp
+new file mode 100644
+index 0000000..d6a8115
+--- /dev/null
++++ b/cpp/plugins/krkrlive2d_stub.cpp
+@@ -0,0 +1,50 @@
++// =============================================================================
++// [WitchOnTheHolyNight patch 0002] Live2D 缺失时的空实现
++// -----------------------------------------------------------------------------
++// 为什么需要这个文件
++// ----------------
++// Live2D Cubism 是**专有 SDK**：仓库里只带了一个头文件
++// （cpp/plugins/cubism/Core/include/Live2DCubismCore.h），Framework 源码与
++// Core 静态库都要自行放入。本作（魔法使之夜）**不使用 Live2D**，所以
++// cpp/plugins/CMakeLists.txt 会在 SDK 不完整时跳过 krkrlive2d.cpp 与
++// CubismFramework（否则 CMake 在 generate 阶段就报
++// "No SOURCES given to target: CubismFramework"）。
++//
++// 但跳过之后还有两个符号被别的文件引用，不补会让**链接**失败：
++//   · bridge/engine_api/src/engine_api.cpp
++//       extern "C" void TVPRegisterKrkrLive2DPluginAnchor();
++//     它在 EnsureInternalPluginAnchorsLinked() / OpenGameCore() 里被调用，
++//     用途是「把插件注册函数锚定住，防止静态库被链接器丢弃」。
++//   · cpp/plugins/krkrgles.cpp
++//       extern Live2DRenderTarget g_live2dRenderTarget;
++//     它在 copyLayer 里被读取（g_live2dRenderTarget.fbo 非零时才拷贝 FBO）。
++//
++// 实测报错（第一次链接时的原文）：
++//   Undefined symbols for architecture arm64:
++//     "_TVPRegisterKrkrLive2DPluginAnchor", referenced from _engine_create ...
++//     "_g_live2dRenderTarget", referenced from GLESModule::copyLayerCb ...
++//
++// 本文件只在 SDK 缺失时参与编译（见 CMakeLists 的 else 分支），提供：
++//   · 注册函数：什么都不做 —— 本作不加载 live2d 插件（等价于 Plugins.link 失败，
++//     而引擎对插件加载失败本来就是容忍的）；
++//   · 渲染目标：恒为零值 —— krkrgles 的判据是 .fbo 非零才拷贝，
++//     零值正好等价于「没有 live2d 图层」，行为与不打 Live2D 补丁时一致。
++//
++// 作者：Qoder（AI 协作），需求方：ciscohe
++// =============================================================================
++
++// 与 krkrlive2d.cpp / krkrgles.cpp 里的定义保持**相同布局**：
++// 两边用的都是 32 位类型（GLuint / GLsizei），这里直接用 32 位整数以避开
++// GL 头文件与 ANGLE/EAGL 的包含顺序问题。
++struct Live2DRenderTarget {
++    unsigned int fbo = 0;
++    int width = 0;
++    int height = 0;
++};
++
++Live2DRenderTarget g_live2dRenderTarget;
++
++extern "C" void TVPRegisterKrkrLive2DPluginAnchor() {
++    // 无 Live2D：不注册任何东西。保留一个空函数体（而不是删掉调用点），
++    // 这样 engine_api.cpp 保持原样，补丁面最小。
++}
