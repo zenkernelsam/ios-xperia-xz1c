@@ -30,6 +30,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_engine_bridge/flutter_engine_bridge.dart';
 
 import 'debug_log.dart';
+import 'engine_bridge_like.dart';
 import 'game_root.dart';
 
 enum FramePath {
@@ -47,10 +48,12 @@ enum FramePath {
 }
 
 class EngineController extends ChangeNotifier {
-  EngineController({FlutterEngineBridge? bridge})
-      : _bridge = bridge ?? FlutterEngineBridge();
+  /// [bridge] 可注入：生产默认直接用插件；单测传一个假实现，
+  /// 从而能验证「启动顺序」与「帧通路降级」这两段原本只能上真机才知道的逻辑。
+  EngineController({EngineBridgeLike? bridge})
+      : _bridge = bridge ?? PluginEngineBridgeAdapter();
 
-  final FlutterEngineBridge _bridge;
+  final EngineBridgeLike _bridge;
 
   int? _textureId;
   int _surfaceWidth = 1280;
