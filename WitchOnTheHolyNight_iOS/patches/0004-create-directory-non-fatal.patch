@@ -1,0 +1,48 @@
+diff --git a/cpp/plugins/fstat/main.cpp b/cpp/plugins/fstat/main.cpp
+index c3882d3..a614400 100644
+--- a/cpp/plugins/fstat/main.cpp
++++ b/cpp/plugins/fstat/main.cpp
+@@ -659,7 +659,24 @@ public:
+         }
+         dir = TVPNormalizeStorageName(dir);
+         TVPGetLocalName(dir);
+-        const bool r = fs::create_directories(dir.AsNarrowStdString());
++        // --- [WitchOnTheHolyNight patch 0004] 建不出目录不该是致命的 ---------
++        // 实测：本作 storages.tjs 会尝试创建 System.dataPath + "patches/"，而托管运行
++        // （App 包内只读 / 沙箱受限）下 fs::create_directories 直接抛
++        //   filesystem error: in create_directories: Operation not permitted
++        // 异常冒到 KAG 启动流程 → 整个游戏启动中止（日志里只能看到
++        //   @line(82) storages.tjs / runtime requested termination during startup）。
++        // 而该目录（放 *.xp3 补丁）是**可选**的：脚本自己就写着
++        //   if(!Storages.isExistentDirectory(patchdir)) Storages.createDirectory(patchdir);
++        // 所以这里把异常转成“失败返回值 + 日志”，行为与原本的 !r 分支一致。
++        bool r = false;
++        try {
++            r = fs::create_directories(dir.AsNarrowStdString());
++        } catch(const std::exception &e) {
++            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectory 失败（已忽略）：")) + dir +
++                      TJS_W(" —— ") + ttstr(e.what()));
++        } catch(...) {
++            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectory 未知异常（已忽略）：")) + dir);
++        }
+         if(!r) {
+             TVPAddLog(ttstr(TJS_W("createDirectory : ")) + dir +
+                       TJS_W(" failed."));
+@@ -678,7 +695,16 @@ public:
+                 "'/' must be specified at the end of given directory name."));
+         }
+         TVPGetLocalName(dir);
+-        const bool r = fs::create_directories(dir.AsNarrowStdString());
++        // 同 createDirectory：[WitchOnTheHolyNight patch 0004] 不因建目录失败而中止
++        bool r = false;
++        try {
++            r = fs::create_directories(dir.AsNarrowStdString());
++        } catch(const std::exception &e) {
++            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectoryNoNormalize 失败（已忽略）：")) + dir +
++                      TJS_W(" —— ") + ttstr(e.what()));
++        } catch(...) {
++            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectoryNoNormalize 未知异常（已忽略）：")) + dir);
++        }
+         if(!r) {
+             TVPAddLog(ttstr(TJS_W("createDirectory : ")) + dir +
+                       TJS_W(" failed."));

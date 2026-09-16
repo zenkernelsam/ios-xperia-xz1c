@@ -16,21 +16,83 @@
 
 | 项 | 状态 |
 |---|---|
-| vcpkg 依赖 | 已装 **106/126**，剩 20 个（含大件 opencv4、libgdiplus）；cairo 曾因下载被对端重置而重试 |
-| 引擎本体编译 | 未开始（依赖装完才 configure/build） |
-| macOS 壳 | ✅ 已能编译（40.2 MB），**已实跑**：日志落盘、失败页列 6 条候选路径都正常 |
-| Dart 测试 | ✅ 41 项通过 |
-| 脚本测试 | ✅ 67 项通过 |
-| 引擎字体诊断补丁 | ✅ 已应用（`patches/0001-log-font-chain.patch`）且构建脚本会自检产物里是否有 [won-font] |
-| iOS 静态库 | ⬜ 未开始（见 §5 的耗时提醒） |
+| **macOS 端到端** | ✅ **跑通了，中文正常出字**（证据帧：`docs/evidence_chinese_renders.png`） |
+| vcpkg 依赖 | ✅ 126/126（macOS arm64-osx） |
+| 引擎本体 | ✅ `libengine_api.dylib` 71.5 MB（含字体诊断补丁 ✓） |
+| macOS 壳 | ✅ 编译 + 实跑：启动状态=成功、帧号在走、CPU 80%+ |
+| Dart 测试 | ✅ 45 项通过 |
+| 脚本测试 | ✅ 67 项通过（+ 新增 verify_ipa 共 71） |
+| 引擎补丁 | ✅ 5 个（字体日志 / 跳 Live2D / 异常可见 / 建目录不致命 / 可写路径） |
+| iOS 引擎 | ⏳ 已启动（arm64-ios 要重编 126 个包，数小时） |
 
-### 夜里真实踩到的三个坑（都已修，供日后参考）
+### 决定性证据（无需截图权限就能拿到画面）
+
+引擎的帧数据本来经过我们手里（CPU 回读），所以新增了 **帧导出**：`frame_dump.dart` 把帧写成
+零依赖的 BMP（首帧 + 之后每 5 秒一张，用 tick 号命名），需要时用 `sips` 转 PNG 即可。
+这解决了两个真实困境：**没屏幕录制权限**、**iOS/LiveContainer 没有可见窗口**。
+
+导出后看到（`docs/evidence_chinese_renders.png`）：
+> 「成为这孩子的影子，是在8年前的冬天。」 —— 中文正常渲染，背景立绘/黑边都对
+
+**重要附带发现**：中文是用**系统 CJK 字体**渲染的（`[won-font] default font name` 显示为
+“冬青黑体简体中文 W3”，日志里因编码问题显示为乱码）。也就是说：
+- macOS 上**系统字体就够**，不需要引擎补丁；
+- iOS 上对应的苹方（PingFang SC）应该同理，我们放的 DroidSansFallback 是额外保险；
+- 但它**没有被采用**（`[won-font]` 里没有 Droid Sans Fallback）—— 不阻塞，但值得日后查一下
+  （可能是 `default_font` 期望“字体名”而非“路径”）。
+
+### 夜里真实踩到的坑（都已修，供日后参考）
 
 | 现象 | 真因 | 处理 |
 |---|---|---|
-| 构建在 103/126 自己失败退出 | `gperf` 缺 **autoconf/automake/autoconf-archive**；且 `libtoolize` 不在 PATH（Apple 只提供 `libtool`，Homebrew 的在 `/opt/homebrew/opt/libtool/libexec/gnubin`） | `brew install` 四件套；`build_engine.sh` 加 PATH + 开跑前硬校验；`preflight.sh` 加入体检 |
-| 流水线“还在跑”却无进度 | 它在**空等一个已经死掉的构建**，要等到 8 小时超时 | 流水线改为每分钟确认构建进程存活，死了且无产物就重启（限 3 次） |
-| cairo 下载反复被重置 | `gitlab.freedesktop.org` 的 curl 56（对端断开），vcpkg 判为“非瞬时错误”不自动重试 | 重跑构建即重试（本次已在下）. 若持续失败，见 §5 的备选方案 |
+| 构建在 103/126 自己失败退出 | `gperf` 缺 **autoconf/automake/autoconf-archive**；且 `libtoolize` 不在 PATH（Apple 只提供 `libtool`） | `brew install` 四件套；`build_engine.sh` 加 PATH + 开跑前硬校验；`preflight.sh` 加入体检 |
+| 配置报 `No SOURCES given to target: CubismFramework` | Live2D Cubism 是**专有 SDK**，仓库只带一个头文件；本作不用 Live2D | 补丁 0002：SDK 不完整时跳过该插件 + 空实现补上被引用的两个符号 |
+| ninja 第一步就失败 `require bison 3.8.2` | `/usr/bin/bison` 是 Apple 自带的 **2.3**；Homebrew 的 bison 是 keg-only | `brew install bison` + PATH + 显式 `-DBISON_EXECUTABLE`（缓存里存了旧路径） |
+| 流水线“还在跑”却无进度 | 它在**空等一个已经死掉的构建**；且存活判据漏了 ninja 阶段 | 抽成 `builder_alive()` 统一判据（含 build_engine.sh/ninja） |
+| cairo 下载反复被重置 | `gitlab.freedesktop.org` 的 curl 56，vcpkg 判为非瞬时错误不重试 | 重跑构建即重试（本次已成功） |
+
+---
+
+## 3.5 端到端跑通之路：四个真根因（今晚最有价值的部分）
+
+引擎库在 01:10 编出来（71.5 MB）。随后**启动一直失败**，靠日志 + `sample` 抓线程栈逐个破案：
+
+### 根因 1：启动失败想弹框 → 与宿主主线程死锁（补丁 0003）
+
+`sample` 抓到的阻塞栈：
+```
+OpenGameCore → StartApplication → ShowException → TVPShowSimpleMessageBox
+  → dispatch_sync(main_queue) → __DISPATCH_WAIT_FOR_QUEUE__ → __ulock_wait
+```
+引擎在 **worker 线程**里启动失败要弹 NSAlert，而弹框同步等主队列；宿主占着主线程 → 互等卡死（CPU 0%、日志不再增长）。危害是双重的：不仅卡死，**异常文本也随之丢掉**（对话框没显示出来、日志里也没有）。
+
+→ 补丁 0003：托管模式（`TVPHostSuppressProcessExit`）下只记日志不弹框 + `ShowException` 先打日志。效果立竿见影，第一行就透了病因：
+```
+[won-exception] 启动/运行异常：Cannot find storage startup.tjs
+```
+
+### 根因 2：XP3 一个都没挂载（**资源布局**，非引擎 bug）
+
+错字“找不到 startup.tjs”的真因是 `data.xp3` 没被挂载。引擎 `core/base/impl/StorageImpl.cpp:1523-1545` 写明：`AutoMountXP3` 只扫**工程目录的父目录**里的 `*.xp3`，并跳过与工程目录同名的归档。而我们的（也是所有人自然的）放法是 xp3 全在工程目录**里面** ✗。
+
+→ 修法有两层：
+- `build_app.sh` / `build_ipa.sh`：布局改为 `…/game/`（松散脚本/字体/偏好）+ `…/*.xp3`（**同级**）；`verify_ipa.sh` / `build_ipa.sh` 自检同步。
+- `game_root.dart` 新增 `prepareEngineRoot()`：若用户的资源是“一个文件夹装着 xp3”（放 Documents 的自然情形），就建一个**符号链接垫片**（不搬 1 GiB 文件）：`staging/project → 工程目录` + `staging/*.xp3 → 各归档`，把 `staging/project` 交给引擎。已补 2 项测试。
+
+### 根因 3：建目录被沙箱拒绝 → 异常中止启动（补丁 0004）
+
+过了前两关后，引擎已能读到 `data.xp3` 里的脚本（`initialize.tjs` / `storages.tjs` 都出来了）。新报错：
+```
+filesystem error: in create_directories: Operation not permitted
+@line(82) storages.tjs   ← KAGLoadScript
+```
+即游戏脚本要建 `System.dataPath + "patches/"`（放 *.xp3 补丁的**可选**目录），而 `System.dataPath` = `TVPDataPath` 落在 **App 包内（只读）**；fstat 插件的 `createDirectory` 直接 `fs::create_directories` **不捕异常** → 异常冒到 KAG → 启动中止。
+
+→ 补丁 0004：`createDirectory` / `createDirectoryNoNormalize` 建不出目录时只记录、返回 false（脚本本就是 `if(!isExistentDirectory(...)) createDirectory(...)`，容忍 false）。
+
+### 待验证：存档路径也得可写（下一关，候选）
+
+`System.personalPath` / `System.appDataPath` 在 `SystemImpl.cpp:354/379` 的 `#if 0` 之后都退化为 `TVPGetAppPath()`（= 工程目录的父目录，包内只读）。补丁 0004 能让启动不再被打断，但**存档很可能还会撞同一面墙**。若日志出现写存档失败，就在托管模式下把这两个路径改指到容器可写目录（与 0004 同一思路：先记录、不致命）。
 
 **编译是否卡住怎么判断**（今晚已验证过一轮，结论是没卡）：
 

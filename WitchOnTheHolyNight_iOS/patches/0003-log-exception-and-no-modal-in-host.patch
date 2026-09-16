@@ -1,0 +1,56 @@
+diff --git a/cpp/core/environ/Application.cpp b/cpp/core/environ/Application.cpp
+index c911908..68c1d2a 100644
+--- a/cpp/core/environ/Application.cpp
++++ b/cpp/core/environ/Application.cpp
+@@ -506,6 +506,15 @@ void tTVPApplication::BringToFront() {
+ }
+ #endif
+ void tTVPApplication::ShowException(const ttstr &e) {
++    // [WitchOnTheHolyNight patch 0003] 先把异常文本写进日志。
++    // 原因：托管模式下弹框那条路会与宿主主线程死锁（实测 sample 栈可见），
++    // 于是异常内容既不在对话框里（没显示出来）、也不在日志里（本来就不打印）——
++    // 而它才是“启动为什么失败”的唯一答案。
++    {
++        tTJSNarrowStringHolder wonMsg(e.c_str());
++        spdlog::error("[won-exception] 启动/运行异常：{}",
++                      wonMsg.operator const char *());
++    }
+     TVPShowSimpleMessageBox(e, TVPGetErrorDialogTitle());
+     TVPSystemUninit();
+     TVPExitApplication(0);
+diff --git a/cpp/core/environ/apple/macos/platform.mm b/cpp/core/environ/apple/macos/platform.mm
+index b2718fa..150469c 100644
+--- a/cpp/core/environ/apple/macos/platform.mm
++++ b/cpp/core/environ/apple/macos/platform.mm
+@@ -360,6 +360,31 @@ tjs_int TVPGetSystemFreeMemory() {
+ 
+ int TVPShowSimpleMessageBox(const ttstr &text, const ttstr &caption,
+                             const std::vector<ttstr> &vecButtons) {
++    // ---------------------------------------------------------------------
++    // [WitchOnTheHolyNight patch 0003] 托管模式下不打模态框
++    //
++    // 实测病因（sample 抓到的阻塞栈）：
++    //   StartApplication → ShowException → TVPShowSimpleMessageBox
++    //     → dispatch_sync(main_queue) → __DISPATCH_WAIT_FOR_QUEUE__ → __ulock_wait
++    // 即：引擎在 **worker 线程**里启动失败要弹框，而弹框要同步等主队列；
++    // 宿主（Flutter）占着主线程 → 两边互等，启动永久卡死（CPU 0%，日志不再增长）。
++    //
++    // 危害：不仅卡死，而且**异常文本也随之丢掉** —— 对话框没显示出来，
++    // 日志里也没有，真正的病因（启动异常）就彻底看不见了。
++    //
++    // 所以托管模式（TVPHostSuppressProcessExit=true，由 engine_api 设置）下：
++    // 只记日志、直接返回默认按钮，绝不阻塞。引擎自带的独立 App 不受影响
++    // （那里主跑自己的 NSApplication 循环，弹框是正常行为）。
++    // ---------------------------------------------------------------------
++    if (TVPHostSuppressProcessExit) {
++        tTJSNarrowStringHolder wonText(text.c_str());
++        tTJSNarrowStringHolder wonCaption(caption.c_str());
++        spdlog::error("[won-modal] (hosted, 已改为只记录不弹框) {}",
++                      wonCaption.operator const char *());
++        spdlog::error("[won-modal] {}", wonText.operator const char *());
++        return 0;
++    }
++
+     // 确保在主线程执行UI操作
+     if (![NSThread isMainThread]) {
+         __block int result = -1;

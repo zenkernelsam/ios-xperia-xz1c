@@ -81,7 +81,8 @@ class GameShell extends StatefulWidget {
 }
 
 class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
-  final EngineController _engine = EngineController();
+  // 注意：不能写成字段初始化器 —— `widget` 在初始化器里不可访问（Dart 规则）。
+  late final EngineController _engine;
 
   GameRoot? _root;
   bool _panelOpen = false;
@@ -93,6 +94,11 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _engine = EngineController(
+      // 把前几帧导出到 Documents/frames/：真机/无人值守时没有截图权限、或根本没有
+      // 可见窗口（iOS/LiveContainer）时，这是**唯一能看到“画出了什么”的途径**。
+      frameDumpDir: '${widget.documentsPath}${Platform.pathSeparator}frames',
+    );
     WidgetsBinding.instance.addObserver(this);
     _engine.addListener(_onEngineChanged);
     // 首帧之后再启动：需要拿到真实控件尺寸来告诉引擎逻辑分辨率
@@ -173,8 +179,17 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     }
 
     setState(() => _bootNote = '正在启动引擎…');
+    // 关键一步（实测血泪）：引擎的 AutoMountXP3 只挂载**工程目录父目录**里的 xp3，
+    // 而自然放法是「一个文件夹装所有 xp3」。prepareEngineRoot 会在必要时建一个
+    // 符号链接垫片（不搬 1 GiB 文件），并把应当交给引擎的目录返回回来。
+    final engineRootPath = await GameRootResolver.prepareEngineRoot(
+      rootPath: root.path!,
+      stagingParent: cachePath,
+    );
+    if (!mounted) return;
     final ok = await _engine.start(
       root: root,
+      engineRootPath: engineRootPath,
       documentsPath: widget.documentsPath,
       cachePath: cachePath,
       viewSize: viewSize,

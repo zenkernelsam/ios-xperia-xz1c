@@ -153,11 +153,26 @@ if [ "$EXPECT_LITE" = "yes" ] || [ "$DETECTED_LITE" = "yes" ]; then
   fi
 else
   if [ -d "$GAME" ]; then
-    ok "资源随包：Runner.app/game"
-    for must in data.xp3 xp3filter.tjs patch.tjs; do
+    ok "资源随包：Runner.app/game（工程目录）"
+    for must in xp3filter.tjs patch.tjs; do
       if [ -f "$GAME/$must" ]; then ok "  game/${must} 存在"
       else bad "  game/${must} 缺失（引擎/滤镜必需）"; fi
     done
+    # 实测关键点：xp3 必须在**工程目录的同级**（包根），因为引擎的 AutoMountXP3
+    # 只扫工程目录的父目录（core/base/impl/StorageImpl.cpp:1523-1545）。
+    XP3_N=0
+    for _x in "$APP"/*.xp3; do
+      [ -f "$_x" ] || continue
+      XP3_N=$((XP3_N + 1))
+    done
+    if [ "$XP3_N" -gt 0 ]; then
+      ok "  包根有 ${XP3_N} 个 xp3（工程目录同级 —— 引擎只从这里挂载）"
+    else
+      bad '  包根没有 xp3 —— 引擎不会挂载任何归档，启动会报 Cannot find storage startup.tjs'
+    fi
+    if [ -f "$GAME/data.xp3" ]; then
+      warn '  game/ 里还有 data.xp3（多余副本；引擎只看包根那份，会白占 1 GB）'
+    fi
     if [ -f "$GAME/font/DroidSansFallback.ttf" ]; then
       ok '  game/font/DroidSansFallback.ttf 存在（中文出字依赖它）'
     else
@@ -169,11 +184,11 @@ else
     else
       warn '  缺少 default_font 偏好项 —— 引擎不会知道用哪个默认字体（同样方框）'
     fi
-    SIZE_MB="$(du -sm "$GAME" | cut -f1)"
+    SIZE_MB="$(du -sm "$APP" | cut -f1)"
     if [ "$SIZE_MB" -ge 900 ]; then
-      ok "  game/ 体积 ${SIZE_MB} MB（与预期 1.04 GiB 相符）"
+      ok "  Runner.app 体积 ${SIZE_MB} MB（与预期 1.04 GiB 相符）"
     else
-      warn "  game/ 体积仅 ${SIZE_MB} MB —— 疑似资源不全"
+      warn "  Runner.app 体积仅 ${SIZE_MB} MB —— 疑似资源不全"
     fi
   else
     bad 'full 形态却没有 Runner.app/game（资源未随包）'

@@ -79,12 +79,15 @@ class GameRoot {
 class GameRootResolver {
   GameRootResolver._();
 
-  /// 缺任何一个都算资源不完整：前者是数据，后两个是引擎与滤镜（都是**包外**文件，
-  /// 位置必须与 .xp3 同级，否则 KiriKiri 不会自动加载）。
+  /// 工程目录（松散文件）里必须存在的东西。
+  ///
+  /// 重要（实测改过一次）：**不再在这里要求 data.xp3**！
+  /// 引擎的 AutoMountXP3 只扫工程目录的**父目录**里的 *.xp3
+  /// （core/base/impl/StorageImpl.cpp:1523-1545，且跳过与工程目录同名的归档），
+  /// 也就是说归档与工程目录是**同级**关系。早期版本把 xp3 写在这里，
+  /// 布局改对之后反而会误判成「资源不完整」。
   static const List<String> requiredFiles = <String>[
-    'data.xp3',
     'xp3filter.tjs',
-    'patch.tjs',
   ];
 
   /// 其余归档：缺了游戏能起来但会缺内容，只告警不判失败。
@@ -147,13 +150,19 @@ class GameRootResolver {
         missingReport.add('$candidate（缺 ${missing.join(', ')}）');
         continue;
       }
-      final bytes = await _sumArchiveBytes(candidate);
+      final parentPath = Directory(candidate).parent.path;
+      final bytes = await _sumArchiveBytes(candidate) +
+          await _sumArchiveBytes(parentPath);
+      // 归档可能在工程目录本身（自然放法），也可能在它的父目录（引擎要求的布局）。
+      // 两边都查，仅当两处都没有时才告警 —— 缺归档不判失败（见 prepareEngineRoot）。
       final absent = <String>[
         for (final name in expectedArchives)
-          if (!File('$candidate$separator$name').existsSync()) name,
+          if (!File('$candidate$separator$name').existsSync() &&
+              !File('$parentPath$separator$name').existsSync())
+            name,
       ];
       if (absent.isNotEmpty) {
-        DLog.w('root', '资源目录 $candidate 缺少预期归档：${absent.join(', ')}');
+        DLog.w('root', '资源目录 $candidate 及其同级都缺少预期归档：${absent.join(', ')}');
       }
       DLog.i('root', '命中资源目录(${kind.name}) $candidate');
       await _logFontReadiness(candidate);
@@ -214,6 +223,80 @@ class GameRootResolver {
       }
     } catch (err) {
       DLog.w('font', '读取字体偏好文件失败：$err');
+    }
+  }
+
+  /// 把「自然放法的资源目录」整理成引擎要求的布局，返回**应当交给引擎的路径**。
+  ///
+  /// 引擎的硬事实（实测确认，见 core/base/impl/StorageImpl.cpp:1523-1545）：
+  /// AutoMountXP3 只扫**工程目录的父目录**里的 *.xp3，并跳过与工程目录同名的归档。
+  /// 而自然放法是「一个文件夹装着所有 xp3 + 松散脚本」—— 那样一个 xp3 都不会被
+  /// 挂载，表现为启动失败：Cannot find storage startup.tjs（它就在 data.xp3 里）。
+  ///
+  /// 做法：**不搬 1 GiB 文件**，而是在缓存目录里建一个符号链接布局：
+  ///   `staging/project`      → 指向真正的工程目录（松散脚本/字体/偏好都在里面）
+  ///   `staging/<name>.xp3`   → 指向各个归档
+  /// 再把 `staging/project` 交给引擎，它的父目录扫描就能看到这些 xp3。
+  ///
+  /// 三种情形：
+  ///   1) xp3 已在同级（随包 full 情形）→ 直接用原目录，零开销；
+  ///   2) xp3 在工程目录里（用户放 Documents / 原始压缩包情形）→ 建垫片；
+  ///   3) 两处都没 xp3 → 保持原目录返回并告警（让失败页去报原因）。
+  ///
+  /// 任何一步失败都**回退**成直接返回原目录：宁可保持原状，也要比“更坏”好。
+  static Future<String> prepareEngineRoot({
+    required String rootPath,
+    required String stagingParent,
+  }) async {
+    final sep = Platform.pathSeparator;
+    List<String> xp3In(String dir) {
+      try {
+        final d = Directory(dir);
+        if (!d.existsSync()) return const <String>[];
+        final list = d
+            .listSync(followLinks: false)
+            .whereType<File>()
+            .map((f) => f.path)
+            .where((p) => p.toLowerCase().endsWith('.xp3'))
+            .toList();
+        list.sort();
+        return list;
+      } catch (err) {
+        DLog.w('root', '枚举归档失败（$dir）：$err');
+        return const <String>[];
+      }
+    }
+
+    final insideRoot = xp3In(rootPath);
+    final inParent = xp3In(Directory(rootPath).parent.path);
+
+    if (insideRoot.isEmpty && inParent.isNotEmpty) {
+      DLog.i('root', '布局已符合引擎要求：xp3 在工程目录同级（${inParent.length} 个）');
+      return rootPath;
+    }
+    if (insideRoot.isEmpty) {
+      DLog.w('root', '工程目录本身与同级都没有 xp3 —— 引擎不会挂载任何归档（先看失败页）');
+      return rootPath;
+    }
+
+    try {
+      final staging = Directory('$stagingParent${sep}engine_layout');
+      final stagingPath = staging.path;
+      if (staging.existsSync()) staging.deleteSync(recursive: true);
+      staging.createSync(recursive: true);
+      final projectLink = Link('$stagingPath${sep}project');
+      projectLink.createSync(rootPath, recursive: true);
+      for (final xp3 in insideRoot) {
+        final name = xp3.split(sep).last;
+        Link('$stagingPath$sep$name').createSync(xp3, recursive: true);
+      }
+      final linkCount = insideRoot.length;
+      DLog.i('root', '已为引擎建好符号链接布局：$staging.path '
+          '（project → 工程目录，另有 $linkCount 个 xp3 链接）');
+      return projectLink.path;
+    } catch (err, stack) {
+      DLog.w('root', '创建符号链接布局失败（$err）—— 回退为直接使用原目录', err, stack);
+      return rootPath;
     }
   }
 

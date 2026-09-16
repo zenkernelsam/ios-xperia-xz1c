@@ -31,6 +31,7 @@ import 'package:flutter_engine_bridge/flutter_engine_bridge.dart';
 
 import 'debug_log.dart';
 import 'engine_bridge_like.dart';
+import 'frame_dump.dart';
 import 'game_root.dart';
 
 enum FramePath {
@@ -56,12 +57,25 @@ class EngineController extends ChangeNotifier {
   EngineController({
     EngineBridgeLike? bridge,
     this.frameWatchdogTimeout = const Duration(seconds: 60),
+    this.frameDumpDir,
+    this.frameDumpLimit = 8,
   }) : _bridge = bridge ?? PluginEngineBridgeAdapter();
 
   final EngineBridgeLike _bridge;
 
   /// 启动成功后在多长时间内没看到新帧就报错（见 _startFrameWatchdog）。
   final Duration frameWatchdogTimeout;
+
+  /// 把前几帧导出成图片的目录（null = 不导出）。
+  ///
+  /// 为什么要导出：**「画面到底画出了什么」是真机上最难拿到的东西** ——
+  /// 没有屏幕录制权限、没可见窗口（iOS/LiveContainer）时就彻底瞎了。
+  /// 帧数据本来就经过我们手里（CPU 回读），写成文件只多几十行、零依赖。
+  final String? frameDumpDir;
+
+  /// 最多导出几帧（避免把 Documents 写爆）。默认 8：首帧 2 张 + 之后每 5 秒 1 张。
+  final int frameDumpLimit;
+  int _frameDumpCount = 0;
 
   int? _textureId;
   int _surfaceWidth = 1280;
@@ -116,11 +130,16 @@ class EngineController extends ChangeNotifier {
   // ---- 生命周期 ----------------------------------------------------------
 
   /// 启动引擎并打开游戏。任何一步失败都留下可读日志，不会静默。
+  ///
+  /// [engineRootPath] 可选：**实际交给引擎**的目录。它可能与 [root] 的路径不同 ——
+  /// 引擎只挂载「工程目录的父目录」里的 xp3（见 game_root.dart 的
+  /// prepareEngineRoot），所以那里可能返回一个符号链接垫片路径。
   Future<bool> start({
     required GameRoot root,
     required String documentsPath,
     required String cachePath,
     required ui.Size viewSize,
+    String? engineRootPath,
     int fps = 60,
   }) async {
     if (_started) {
@@ -178,8 +197,14 @@ class EngineController extends ChangeNotifier {
 
       // 3) 打开游戏目录：KiriKiri 会自动读取同级的 data.xp3 与包外
       //    patch.tjs / xp3filter.tjs，所以这里传**目录**而不是某个 xp3。
-      final openResult = await _bridge.engineOpenGameAsync(root.path!);
-      DLog.i('engine', 'engine_open_game_async("${root.path}") 返回=$openResult '
+      //    注意：这里用 engineRootPath（如果有）—— 它可能是符号链接垫片，
+      //    因为引擎只扫工程目录的**父目录**里的 xp3。
+      final enginePath = engineRootPath ?? root.path!;
+      if (enginePath != root.path) {
+        DLog.i('engine', '交给引擎的目录与资源目录不同（符号链接垫片）：$enginePath');
+      }
+      final openResult = await _bridge.engineOpenGameAsync(enginePath);
+      DLog.i('engine', 'engine_open_game_async("$enginePath") 返回=$openResult '
           '${openResult == 0 ? "OK" : _lastErrorSuffix()}');
       await _drainEngineLogs('open');
 
@@ -419,6 +444,27 @@ class EngineController extends ChangeNotifier {
           rowBytes: rowBytes,
         );
         _noteFirstFrame('updateTextureRgba');
+        // 导出帧：首帧 + 之后每隔 ~5 秒各一张。
+        // 为什么要间隔：实测只导前 3 帧会得到 3 张**全白** —— 启动后 2 秒内
+        // 游戏还在白屏初始化，看不出任何东西。用 tick 号命名，便于对照时间线。
+        final dumpDir = frameDumpDir;
+        final shouldDump =
+            _tickCount <= 2 || (_tickCount % 300 == 0);
+        if (dumpDir != null && _frameDumpCount < frameDumpLimit && shouldDump) {
+          _frameDumpCount++;
+          final saved = dumpFrameBmp(
+            rgba: rgba,
+            width: _surfaceWidth,
+            height: _surfaceHeight,
+            rowBytes: rowBytes,
+            directory: dumpDir,
+            index: _tickCount,
+          );
+          if (saved != null) {
+            DLog.i('engine', '已导出帧（tick=$_tickCount）→ $saved '
+                '（${_surfaceWidth}x$_surfaceHeight；看中文是否出字就靠它）');
+          }
+        }
       case FramePath.unavailable:
       case FramePath.unknown:
         return;

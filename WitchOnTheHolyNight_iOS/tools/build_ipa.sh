@@ -163,12 +163,16 @@ pack() {
   grep -qE 'Payload/Runner\.app/Info\.plist$' "$listing" \
     || die "IPA 结构异常：缺少 Payload/Runner.app/Info.plist"
   if [ "$include_game" = "yes" ]; then
-    grep -qE 'Payload/Runner\.app/game/data\.xp3$' "$listing" \
-      || die "完整版缺少 game/data.xp3，资源未随包"
+    # 注意布局（实测踩坑）：xp3 必须在**工程目录(game/)的同级**，也就是包根
+    # Runner.app/ 下，因为引擎的 AutoMountXP3 只扫工程目录的父目录
+    # （core/base/impl/StorageImpl.cpp:1523-1545）。松散脚本仍在工程目录里。
+    grep -qE 'Payload/Runner\.app/data\.xp3$' "$listing" \
+      || die "完整版缺少 Runner.app/data.xp3（xp3 必须放工程目录同级，否则引擎不会挂载）"
     grep -qE 'Payload/Runner\.app/game/xp3filter\.tjs$' "$listing" \
-      || die "完整版缺少 game/xp3filter.tjs（包外滤镜文件必须与 xp3 同级）"
+      || die "完整版缺少 game/xp3filter.tjs（包外滤镜文件要在工程目录里）"
   else
     grep -qE 'Payload/Runner\.app/game/' "$listing" && die "精简版意外包含了 game/ 资源"
+    grep -qE 'Payload/Runner\.app/[^/]*\.xp3$' "$listing" && die "精简版意外包含了 xp3 归档"
   fi
 
   printf '    %s\n    条目数 %s / 体积 %s\n' "$ipa" "$count" "$(du -h "$ipa" | cut -f1)"

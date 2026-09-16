@@ -1,0 +1,80 @@
+diff --git a/cpp/core/base/impl/SysInitImpl.cpp b/cpp/core/base/impl/SysInitImpl.cpp
+index 7bde22b..e27fbcb 100644
+--- a/cpp/core/base/impl/SysInitImpl.cpp
++++ b/cpp/core/base/impl/SysInitImpl.cpp
+@@ -10,6 +10,9 @@
+ //---------------------------------------------------------------------------
+ #include "tjsCommHead.h"
+ 
++// --- [WitchOnTheHolyNight patch 0005] 需要的声明 -------------------------------
++extern const std::string &TVPGetInternalPreferencePath();
++
+ #include "FilePathUtil.h"
+ // #include <delayimp.h>
+ // #include <mmsystem.h>
+@@ -574,6 +577,19 @@ static void TVPInitProgramArgumentsAndDataPath(bool stop_after_datapath_got) {
+                 delete option;
+ 
+         // set data path
++        // --- [WitchOnTheHolyNight patch 0005] 托管模式：改用容器内**可写**目录 ------
++        // 实测崩溃（SIGABRT，崩溃栈在 docs/OVERNIGHT_REPORT.md）：System.dataPath
++        // 落在 App 包内（只读），游戏脚本写存档/配置时：
++        //   tTVPLocalFileStream::~tTVPLocalFileStream — std::terminate — abort
++        // 因为流的析构在打开/写入失败时会抛异常，而只读目录下必然失败。
++        // 托管模式（TVPHostSuppressProcessExit=true，由 engine_api 设置）下把数据目录
++        // 改指到容器内可写位置——复用引擎 Apple 端已有的
++        // TVPGetInternalPreferencePath()（$HOME/Library/Application Support/krkr2/，会自建）。
++        if(TVPHostSuppressProcessExit) {
++            TVPNativeDataPath = ttstr(TVPGetInternalPreferencePath().c_str());
++            if(TVPNativeDataPath.GetLastChar() != TJS_W('/'))
++                TVPNativeDataPath += TJS_W('/');
++        }
+         TVPDataPath = TVPNormalizeStorageName(TVPNativeDataPath);
+         TVPAddImportantLog(TVPFormatMessage(TVPInfoDataPath, TVPDataPath));
+ 
+diff --git a/cpp/core/base/impl/SystemImpl.cpp b/cpp/core/base/impl/SystemImpl.cpp
+index 256c70e..13de18d 100644
+--- a/cpp/core/base/impl/SystemImpl.cpp
++++ b/cpp/core/base/impl/SystemImpl.cpp
+@@ -10,6 +10,12 @@
+ //---------------------------------------------------------------------------
+ #include "tjsCommHead.h"
+ 
++// --- [WitchOnTheHolyNight patch 0005] 需要的两个声明 ---------------------------
++// 引擎没有为它们提供可用的头文件声明（TVPGetInternalPreferencePath 定义在
++// environ/stubs/ui_stubs.cpp），这里就地声明。重复声明是合法的。
++extern const std::string &TVPGetInternalPreferencePath();
++extern bool TVPHostSuppressProcessExit;
++
+ // #include <shellapi.h>
+ // #include <shlobj.h>
+ 
+@@ -352,6 +358,15 @@ static ttstr TVPGetSpecialFolderPath(int csidl)
+ // TVPGetPersonalPath
+ //---------------------------------------------------------------------------
+ ttstr TVPGetPersonalPath() {
++    // [WitchOnTheHolyNight patch 0005] 托管模式：指向容器内可写目录。
++    // 下面 #if 0 的那段是原 Windows 实现（取“我的文档”）；被禁用后函数退化为
++    // TVPGetAppPath()（App 包内，只读）→ 写存档必失败，而流对象的析构会抛异常
++    // 导致 std::terminate/SIGABRT（实测）。
++    if(TVPHostSuppressProcessExit) {
++        ttstr base(TVPGetInternalPreferencePath().c_str());
++        if(base.GetLastChar() != TJS_W('/')) base += TJS_W('/');
++        return base;
++    }
+ #if 0
+     // Retrieve personal directory;
+     // This usually refers "My Documents".
+@@ -377,6 +392,12 @@ ttstr TVPGetPersonalPath() {
+ // TVPGetAppDataPath
+ //---------------------------------------------------------------------------
+ ttstr TVPGetAppDataPath() {
++    // [WitchOnTheHolyNight patch 0005] 同 TVPGetPersonalPath：托管模式下必须可写。
++    if(TVPHostSuppressProcessExit) {
++        ttstr base(TVPGetInternalPreferencePath().c_str());
++        if(base.GetLastChar() != TJS_W('/')) base += TJS_W('/');
++        return base;
++    }
+ #if 0
+     // Retrieve application data directory;
+     // If this is not exist, returns application exe path.

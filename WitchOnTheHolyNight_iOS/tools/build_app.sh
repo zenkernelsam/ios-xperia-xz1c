@@ -80,9 +80,25 @@ if [ "$PLATFORM" = "macos" ]; then
 
   if [ "$WITH_GAME" = "yes" ]; then
     [ -d "$GAME_SRC" ] || die "找不到资源目录：$GAME_SRC"
-    log "拷贝游戏资源进包（约 1 GiB，请稍等）"
+    log "拷游戏资源进包（约 1 GiB，请稍等）"
+    # ★ 布局很关键（实测踩坑，花了一小时定位）：
+    #   引擎的 AutoMountXP3 只扫**工程目录的父目录**里的 *.xp3
+    #   （core/base/impl/StorageImpl.cpp:1523-1545），并且跳过与工程目录同名的那个。
+    #   所以布局必须是：
+    #     Contents/Resources/game/    ← 工程目录：松散脚本/字体/偏好/plugin
+    #     Contents/Resources/*.xp3    ← 归档放**同级**
+    #   把 xp3 放在 game/ 里面的话一个都不会挂载，表现为启动报
+    #   “Cannot find storage startup.tjs”（因为 startup.tjs 就在 data.xp3 里）。
     mkdir -p "$APP_BUNDLE/Contents/Resources/game"
-    ditto "$GAME_SRC" "$APP_BUNDLE/Contents/Resources/game"
+    rsync -a --exclude '*.xp3' "$GAME_SRC"/ "$APP_BUNDLE/Contents/Resources/game/"
+    XP3_COUNT=0
+    for _f in "$GAME_SRC"/*.xp3; do
+      [ -f "$_f" ] || continue
+      cp -p "$_f" "$APP_BUNDLE/Contents/Resources/"
+      XP3_COUNT=$((XP3_COUNT + 1))
+    done
+    [ "$XP3_COUNT" -gt 0 ] || die "资源目录里没有任何 *.xp3 —— 布局不对，引擎不会挂载任何归档"
+    log "  已放 ${XP3_COUNT} 个 xp3 到工程目录同级（引擎只从那里挂载）"
   fi
 
   # 插入了新 dylib / 新资源 → 原签名失效，必须重签
@@ -111,9 +127,21 @@ else
 
   if [ "$WITH_GAME" = "yes" ]; then
     [ -d "$GAME_SRC" ] || die "找不到资源目录：$GAME_SRC"
-    log "把资源拷进包内 game/（full 形态；lite 形态请勿使用本参数）"
+    log "把资源拷进包内（full 形态；lite 形态请勿使用本参数）"
+    # 布局与 macOS 同理（引擎只从工程目录的父目录挂载 xp3）：
+    #   Runner.app/game/       ← 工程目录（松散脚本/字体/偏好/plugin）
+    #   Runner.app/*.xp3       ← 归档放包根（工程目录的同级）
     rm -rf "$APP_BUNDLE/game"
-    ditto "$GAME_SRC" "$APP_BUNDLE/game"
+    mkdir -p "$APP_BUNDLE/game"
+    rsync -a --exclude '*.xp3' "$GAME_SRC"/ "$APP_BUNDLE/game/"
+    XP3_COUNT=0
+    for _f in "$GAME_SRC"/*.xp3; do
+      [ -f "$_f" ] || continue
+      cp -p "$_f" "$APP_BUNDLE/"
+      XP3_COUNT=$((XP3_COUNT + 1))
+    done
+    [ "$XP3_COUNT" -gt 0 ] || die "资源目录里没有任何 *.xp3 —— 布局不对，引擎不会挂载任何归档"
+    log "  已放 ${XP3_COUNT} 个 xp3 到包根（工程目录同级）"
   fi
 
   log "完成。产物：$APP_BUNDLE"

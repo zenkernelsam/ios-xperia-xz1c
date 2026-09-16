@@ -11,9 +11,11 @@
 // 运行：cd app && flutter test
 
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:witchontheholynight/debug_log.dart';
+import 'package:witchontheholynight/frame_dump.dart';
 import 'package:witchontheholynight/game_root.dart';
 
 void main() {
@@ -131,8 +133,9 @@ void main() {
       for (final name in GameRootResolver.requiredFiles) {
         writeFile('$bundle/game/$name');
       }
-      // data.xp3 清空：截断的下载/拷贝必须被发现
-      File('$bundle/game/data.xp3').writeAsBytesSync(<int>[]);
+      // 把必需文件清空：截断的下载/拷贝必须被发现（0 字节 = 缺失）
+      File('$bundle/game/${GameRootResolver.requiredFiles.first}')
+          .writeAsBytesSync(<int>[]);
 
       final root = await GameRootResolver.resolve(
         bundlePath: bundle,
@@ -140,7 +143,133 @@ void main() {
       );
 
       expect(root.found, isFalse);
-      expect(root.missing.first, contains('data.xp3'));
+      // 缺失原因要出现在日志里（失败页与真机排查都靠它）——
+      // 勿再断言 data.xp3：归档现在归 AutoMountXP3 管，不在必需松散文件里。
+      expect(
+        DLog.tail(200).any((line) => line.contains('xp3filter.tjs')),
+        isTrue,
+      );
+    });
+  });
+
+  // ---- 引擎布局垫片（实测血泪：引擎只挂载工程目录**父目录**里的 xp3）----
+  group('引擎布局垫片 prepareEngineRoot', () {
+    late Directory sandbox;
+
+    setUp(() {
+      sandbox = Directory.systemTemp.createTempSync('won_layout_test_');
+    });
+
+    tearDown(() {
+      if (sandbox.existsSync()) sandbox.deleteSync(recursive: true);
+    });
+
+    void writeFile(String path, [int bytes = 16]) {
+      final file = File(path);
+      file.parent.createSync(recursive: true);
+      file.writeAsBytesSync(List<int>.filled(bytes, 0x41));
+    }
+
+    test('xp3 已在工程目录同级 → 原样返回（零开销，随包 full 情形）', () async {
+      final bundle = '${sandbox.path}/bundle';
+      Directory('$bundle/game').createSync(recursive: true);
+      writeFile('$bundle/game/xp3filter.tjs');
+      writeFile('$bundle/data.xp3', 4096);
+
+      final enginePath = await GameRootResolver.prepareEngineRoot(
+        rootPath: '$bundle/game',
+        stagingParent: sandbox.path,
+      );
+
+      expect(enginePath, '$bundle/game');
+    });
+
+    test('xp3 在工程目录内 → 建符号链接垫片（不搬 1 GiB 文件）', () async {
+      final bundle = '${sandbox.path}/bundle';
+      Directory('$bundle/game').createSync(recursive: true);
+      writeFile('$bundle/game/xp3filter.tjs');
+      writeFile('$bundle/game/data.xp3', 4096);
+      writeFile('$bundle/game/bg.xp3', 4096);
+
+      final enginePath = await GameRootResolver.prepareEngineRoot(
+        rootPath: '$bundle/game',
+        stagingParent: sandbox.path,
+      );
+
+      // 返回的是垫片里的 project 链接；它的**同级**应当能看到 xp3 ——
+      // 那正是引擎 AutoMountXP3 扫描的位置。
+      expect(enginePath, endsWith('engine_layout/project'));
+      final parent = File(enginePath).parent.path;
+      final siblings = Directory(parent)
+          .listSync()
+          .map((e) => e.path.split(Platform.pathSeparator).last)
+          .toList();
+      expect(siblings, contains('data.xp3'));
+      expect(siblings, contains('bg.xp3'));
+      // 垫片里指向的工程目录必须真的能读到松散文件
+      expect(File('$enginePath/xp3filter.tjs').existsSync(), isTrue);
+    });
+  });
+
+  // ---- 帧导出（无截图权限时看画面的唯一途径）----
+  group('帧导出 dumpFrameBmp', () {
+    late Directory sandbox;
+
+    setUp(() {
+      sandbox = Directory.systemTemp.createTempSync('won_dump_test_');
+    });
+
+    tearDown(() {
+      if (sandbox.existsSync()) sandbox.deleteSync(recursive: true);
+    });
+
+    test('写出合法 BMP 头，且像素是 BGR + 行倒序', () {
+      // 2x2：只有左上角像素是不透明红（RGBA）
+      final rgba = Uint8List(4 * 2 * 2);
+      rgba[0] = 255;
+      rgba[1] = 0;
+      rgba[2] = 0;
+      rgba[3] = 255;
+
+      final path = dumpFrameBmp(
+        rgba: rgba,
+        width: 2,
+        height: 2,
+        directory: sandbox.path,
+        index: 7,
+      );
+
+      expect(path, isNotNull);
+      expect(path, endsWith('frame_0007.bmp'));
+      final bytes = File(path!).readAsBytesSync();
+      int u16(int o) => bytes[o] | (bytes[o + 1] << 8);
+      int u32(int o) =>
+          bytes[o] | (bytes[o + 1] << 8) | (bytes[o + 2] << 16) | (bytes[o + 3] << 24);
+
+      // BMP 每行 4 字节对齐：2 像素 x 3 字节 = 6 → 补齐到 8
+      expect(bytes.length, 54 + 8 * 2);
+      expect(u32(2), bytes.length); // 文件大小
+      expect(u32(10), 54); // 像素数据偏移
+      expect(u32(14), 40); // 信息头大小
+      expect(u32(18), 2); // 宽
+      expect(u32(22), 2); // 高（正数=自下而上）
+      expect(u16(28), 24); // 位深
+      // 第一行是图像的“最后一行”（全零），第二行才是左上角那个红点：BGR=00 00 FF
+      expect(bytes[54], 0x00);
+      expect(bytes[54 + 8], 0x00);
+      expect(bytes[54 + 8 + 1], 0x00);
+      expect(bytes[54 + 8 + 2], 0xFF);
+    });
+
+    test('数据长度不足时拒绝导出（不写坏文件、不抛异常）', () {
+      final path = dumpFrameBmp(
+        rgba: Uint8List(8),
+        width: 4,
+        height: 4,
+        directory: sandbox.path,
+        index: 1,
+      );
+      expect(path, isNull);
     });
   });
 
