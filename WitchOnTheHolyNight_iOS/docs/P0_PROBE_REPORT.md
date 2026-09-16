@@ -1,0 +1,231 @@
+# P0 探针报告 · 魔法使之夜 XP3 技术栈实测
+
+> 目标：在**动手做 iOS 之前**，用数据回答「这套 XP3 到底要求引擎支持什么」。
+> 所有数字都可由 `tools/xp3_tool.py` 复现，不是估计值。
+
+---
+
+## 0. 结论速览
+
+| 项 | 结果 | 影响 |
+|---|---|---|
+| XP3 加密可逆性 | ✅ **8908/8908 条目全部解出**，并以索引自带 adler32 逐一自证 | 离线预处理路线完全打通 |
+| 脚本编码 | ✅ **UTF-16LE + BOM**（不是 GBK！） | **GBK 转码风险清零**，Unicode 引擎直接可跑 |
+| 中文出字机制 | ⚠️ **TVP 预渲染位图字体 `.tft`**（30 个、21.9 MiB） | 引擎**必须**有该机制，否则"能进游戏但没字" |
+| 图片真实格式 | ⚠️ **WebP 占绝大多数**（伪装成 `.png`）+ TLG + PNG/BMP | 引擎需 WebP 解码能力，或离线转码 |
+| 音频 | Ogg Vorbis 64 个 + WAV 817 个 | 引擎需 Vorbis 解码 |
+| 视频 | **仅 1 个 `.amv`（0.8 MiB）** | 视频风险可忽略 |
+| Win32 插件 | 归档内仅 1 个 PE（`stringutil.dll`），且已被 `patch.tjs` 打桩 | iOS 不需要加载任何 DLL |
+
+**一句话**：这套数据对引擎的要求是「Unicode 脚本 + WebP + TLG + Ogg + 预渲染位图字体」，
+而这正好是**安卓 Kirikiroid2 那套能力**（它靠内置 ffmpeg 覆盖了 WebP/Ogg）。
+
+---
+
+## 1. 方法（为什么这份报告可信）
+
+### 1.1 不硬编码任何密钥，直接用游戏自带的滤镜
+
+`xp3filter.tjs` 是**包外文件**（`Storages.setXP3ArchiveExtractionFilter`），
+即算法本体就在游戏目录里、而且是 TJS 源码 —— 所以从它里面解析出那 1024 字的
+`EncryptionControlBlock`，而不是把表抄进工具：
+
+- 与 `plugin/魔法使いの夜.tpm` 里的控制块逐字比对：**0/1024 差异**（互为印证）。
+
+### 1.2 用 adler32 当判据：解密"对不对"可以自证
+
+索引每个条目的 `adlr` 段存着一个 32 位值，它**同时是解密密钥与明文 adler32**
+（GARbro 的字段名就叫 `Hash`）。于是每个文件解出来都能自证：
+
+```
+adler32(解密后的明文) == 索引里那个值     ← 不成立就是解错了
+```
+
+这条判据在本项目里救了一次大命（见 §1.4）。
+
+### 1.3 顺序：解密在 zlib **解压之后**
+
+实测：段数据本身就是**合法 zlib 流**，解压后长度等于索引登记的明文长度。
+所以流程是 `读段 → zlib 解压 → cxdec 解密`，与 GARbro 的实现一致
+（它在 `ZLibStream` 之外套滤镜）。
+
+### 1.4 用"已知明文头"把语义 bug 钉死（关键一步）
+
+第一版移植后出现一个非常刁钻的现象：
+
+```
+明文长度 < boundary 的文件：全对（AppConfig.tjs 287B 一次通过）
+明文长度 > boundary 的文件：全错
+```
+
+先排除掉 RNG/ECB/换键粒度（含 8 种语义组合穷举、六种块长模拟），全部不命中。
+最后用**本作把图片重编码成了 WebP**这一事实破局 —— `RIFF....WEBP` 是铁定明文头，
+可以反推出真实密钥流是常量 `0xCC`、`0xF0`……
+
+```
+反推密钥流 = 密文[0:8] XOR "RIFF..WEBP"   →  得到真实 key3
+```
+
+再统计「哪些槽位对、哪些错」，规律一目了然：
+
+| 槽位 | 程序用到的指令集 | 结果 |
+|---|---|---|
+| 28 / 117 | **不含** `TABLE_ECB` | ✅ 全对 |
+| 11 / 40 / 100 / 116 / 0 / 14 / 73 / 95 … | **含** `TABLE_ECB` | ❌ 全错 |
+
+根因：`EmitProlog` 的 `case 2`（GARbro 里的 `MOV EAX, Random()&0x3ff` +
+`MOV EAX, ECB[EAX]`）被我抄成了"推入 `TABLE_ECB` 且带立即数"，于是解释器
+**拿表值又查了一次表**。修正为「推入 `MOV_VAL`，立即数即表值」后：
+
+```
+data.xp3   2276/2276     启动游戏.xp3  130/130
+image.xp3  2259/2259     bg.xp3        593/593
+rule.xp3   1045/1045     fg.xp3       1679/1679
+sound.xp3   813/813      bgm.xp3       113/113
+```
+
+**这点值得记住**：这类"差一次查表/差一次移位"的 bug，靠肉眼比对 TJS 与 C#
+两份实现是抓不住的；只有给工具配一个**可自校验的判据**，才能把它逼出来。
+
+---
+
+## 2. 内容格式普查（按**真实文件头**，不按扩展名）
+
+```
+=== data.xp3  条目 2276 ===
+  WebP(VP8) 1403 / WebP(VP8X) 456 / PNG 15 / BMP -   ← 图片已被"高压"转成 WebP
+  UTF-16LE 文本(BOM) 239                              ← 剧本脚本
+  TJS 脚本 61 / KAG 脚本(@ ) 27 / KAG 脚本(;) 9
+  WAV 12 / PE 可执行 1（scenario\stringutil.dll）
+  [!] .png 混杂: WebP×1859, PNG×15
+  [!] .ks  混杂: UTF-16LE×219, ';'开头×9, '@'开头×4, ...
+  [!] .tjs 混杂: '//'开头×61, '/*'开头×41, '@'开头×19, ...
+
+=== 启动游戏.xp3  条目 130 ===
+  UTF-16LE 文本(BOM) 130                              ← KAG3 框架本体 + TypeMoon 扩展
+
+=== image.xp3  条目 2259 ===
+  WebP(VP8X) 853 / PNG 748 / WebP(VP8) 435 / BMP 188
+  TVP 预渲染位图字体(.tft) 30                          ← 中文出字的关键
+  8BPS（Photoshop） 1
+  [!] .bmp 混杂: BMP×188, PNG×49
+  [!] .png 混杂: WebP×1288, PNG×699
+
+=== bg.xp3  条目 593 ===
+  WebP(VP8) 387 / WebP(VP8X) 146 / PNG 45 / BMP 15
+```
+
+**两个隐型地雷**（只看扩展名一定会踩）：
+
+1. `.png` 里绝大多数其实是 **WebP**（有的还带 VP8X 扩展头/alpha）。
+   引擎如果用"扩展名 → 解码器"来派发，这些图会直接解不出来。
+2. `.bmp` 里掺着 PNG。同理。
+
+→ 结论：**引擎必须按内容嗅探（magic）派发**，或者我们离线转成统一格式。
+
+---
+
+## 3. P0 三问的答案
+
+### 3.1 脚本编码 = UTF-16LE(BOM)，**不需要 GBK 转码**
+
+`scenario\1-0.ks` 解密后（`adler32 OK`）开头即 `FF FE`，内容是中文剧本：
+
+```
+@call target=*tladata
+*page0|
+@bg time=100 rule=crossfade storage=black
+@invisibleframe
+@partbg rule=crossfade time=800 storage=im02空(曇り) ...
+　成为这孩子的影子，是在8年前的冬天。[l][r]
+　那是在少女第一次触及生命的某个[ruby char=1 text=しず]静谧清晨发生的事情。
+```
+
+- 中文 + 日文 ruby 混排 → 是**真正的 Unicode 文本**，不是 GBK 双字节。
+- 这解释了 `patch.tjs` 里 `//Storages.setTextEncoding("gbk");` 为何被注释掉。
+- **对移植是重大利好**：`krkrsdl2` 那条"只吃 UTF-8"的限制不再是阻塞项
+  （UTF-16LE 也是 Unicode，引擎解析 BOM 即可）。
+
+### 3.2 中文出字 = TVP 预渲染位图字体（`.tft`）
+
+```
+筑紫明朝b.tft  1128836 字节  adler32 OK
+  head: 54 56 50 20 70 72 65 2d 72 65 6e 64 65 72 65 64 20 66 6f 6e 74 1a ...
+  ascii: "TVP pre-rendered font"
+```
+
+- 30 个 `.tft`（共 **21.9 MiB**），命名对应日文字体族（筑紫ゴシック / 筑紫明朝）
+  的多种字重、斜体与 ruby 变体。
+- 配套钩子：`patch.tjs` 末尾 `Plugins.link("kirikiroid2.dll")` 之后紧跟
+  `Font.mapPrerenderedFont = function() {};` —— 这个 API 就是"预渲染字体"通路。
+- **风险等级：高**。若目标引擎没有"预渲染位图字体"机制，表现将是
+  **能进游戏、能播音频、但文字是空白/方框**。这也是"必须先跑 macOS 验一遍"的
+  第一优先观察点。
+- 待确认：这 30 个 `.tft` 是**原版日文**（那中文靠 `mapPrerenderedFont` 回退到 TTF
+  渲染），还是**已被汉化组替换成含中文字形**的版本。前者要求引擎支持字体回退，
+  后者要求引擎支持 `.tft` 渲染 —— 两者对引擎的要求不同，需要用文字实际出字来判。
+  macOS 验证时截一张对话框截图即可定论。
+
+### 3.3 其它依赖（都是低风险）
+
+| 依赖 | 数量 | 说明 |
+|---|---|---|
+| TLG（`TLG0.0` 包 `TLG5.0`） | 1679（fg.xp3 全部） | KiriKiri 系引擎内建解码；否则离线转 PNG |
+| Ogg Vorbis | 64 | bgm 60 + se 4；krkr2 系有 ffmpeg/Vorbis |
+| WAV | 817 | 内建即可 |
+| `.amv` 视频 | **1 个（0.8 MiB）** | 可以忽略；缺 krmovie 时打个桩 |
+| `stringutil.dll`（PE） | 1 | **已被 `patch.tjs` 用 TJS 重写**（`isNumber`/`parseKeyFrame`），iOS 无需加载 DLL |
+
+---
+
+## 4. 本次结论对引擎选型的影响（修订版）
+
+| 需求 | krkr2 系（Kirikiroid2 / KrKr2-Next） | krkrsdl2 | 备注 |
+|---|---|---|---|
+| 标准 XP3 + TJS 层 cxdec | ✅ 同源 | ✅ | 加密不需引擎特殊支持 |
+| UTF-16LE 脚本 | ✅ | ✅ | **不再是问题** |
+| WebP（含 VP8X/alpha） | ✅（内置 ffmpeg，安卓上正是它在解） | ❓ | 需实测；必要时离线转 PNG |
+| TLG（TLG0.0/TLG5） | ✅（安卓上已验证） | ✅ | — |
+| Ogg Vorbis | ✅ | ❌（新版已移除） | 需补 libvorbis |
+| `.tft` 预渲染字体 | ✅（`Font.mapPrerenderedFont`） | ❓ | **最大不确定项** |
+| 无需 JIT | ✅ TJS2 是解释器 | ✅ | LiveContainer JIT-Less 可用 |
+
+**结论**：**路线 A（KrKr2-Next / krkr2 系）从"看起来最合适"升级为"事实上的唯一低风险选择"** ——
+因为这份重打包的资源（WebP + `.tft`）本质上是**为 Kirikiroid2 的能力集定制的**。
+
+---
+
+## 5. 下一步（按优先级）
+
+1. **macOS 上跑通**：拿 KrKr2-Next 的 macOS 构建喂本作数据（`WitchOnTheHolyNight_iOS/【KRKR】【汉化高压】魔法使之夜/`），记录卡点：
+   - 能否读 xp3 / cxdec 是否被引擎自身正确应用；
+   - 能否进标题；
+   - **对话框有没有中文**（一锤定音判定 `.tft` 路径）。
+2. 若文字不显示 → 优先查 `Font.mapPrerenderedFont` 与 `.tft` 解析；
+   必要时做**离线渲染替换**（把 `.tft` 转成引擎能吃的普通字体，或转 PNG 贴图）。
+3. 若 WebP 解不出 → 离线把 WebP 转 PNG（体积会涨，但可用 NeetAndAngel 那套
+   `slim_game.py` 思路反向做：只改格式不改引用，文件名保持不变）。
+4. 之后再进 iOS：Flutter 壳 + 分级 Debug 日志（写 Documents）+ 双 IPA（full/lite）。
+
+---
+
+## 6. 复现命令
+
+```bash
+cd 'WitchOnTheHolyNight_iOS/【KRKR】【汉化高压】魔法使之夜'
+
+# 全量自校验（8908 条，约 1.04 GiB；全绿才算通过）
+for f in data.xp3 启动游戏.xp3 image.xp3 bg.xp3 rule.xp3 fg.xp3 sound.xp3 bgm.xp3; do
+  python3 ../tools/xp3_tool.py verify "$f"
+done
+
+# 内容格式普查（引擎兼容性矩阵的依据）
+python3 ../tools/xp3_tool.py census data.xp3 image.xp3 bg.xp3
+
+# 单文件编码证据 / 二进制头部
+python3 ../tools/xp3_tool.py probe data.xp3 'scenario\1-0.ks'
+python3 ../tools/xp3_tool.py entropy image.xp3 '筑紫明朝b.tft'
+
+# 解密语义排障（用已知明文头反推真实密钥流）
+python3 ../tools/xp3_tool.py keyinfo data.xp3 'others\1-3.png' --assume-hex 89504E470D0A1A0A
+```
