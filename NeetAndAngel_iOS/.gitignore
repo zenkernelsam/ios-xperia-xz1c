@@ -41,3 +41,6 @@ reference/*.sav
 
 # --- macOS --------------------------------------------------------------
 .DS_Store
+
+# 原版 VP9 抽样（仅本机留存的质量比对基准，67 MB，不进 git）
+reference/video_samples_original/
