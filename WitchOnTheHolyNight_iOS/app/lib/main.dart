@@ -222,14 +222,26 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     });
   }
 
+  /// 「重新加载」—— 在同一个进程里**做不到**，这里只能把原因说清楚。
+  ///
+  /// 实测结论（引擎源码 bridge/engine_api/src/engine_api.cpp）：全局标志
+  /// g_runtime_started_once 只在启动时置 true，engine_destroy() **不复位**它，
+  /// 于是第二次 engine_open_game_async 直接返回 NOT_SUPPORTED：
+  ///   "runtime restart is not supported yet; restart process to open another game"
+  ///
+  /// 危害：以前这里会真的走 stop→start，结果是「打开返回非 0 → 等启动状态 30 秒超时 →
+  /// 报『引擎启动失败』」—— 而真因（不支持同进程重开）只在前一行日志里。
+  /// 无人值守/真机排查时这是一种典型的错诊。所以改成直接告知 + 留日志。
   Future<void> _reload() async {
-    DLog.i('shell', '用户触发重新加载');
-    await _engine.stop();
+    DLog.e('shell', '引擎不支持同进程重开游戏（runtime restart is not supported）—— '
+        '必须彻底退出 App 后重新打开（LiveContainer 里从后台任务列表划掉再进），'
+        '或直接重装/重导 IPA');
+    if (!mounted) return;
     setState(() {
-      _booting = true;
-      _bootNote = '正在重新加载…';
+      _booting = false;
+      _migrateNote = '本引擎不支持同进程重开：请彻底退出 App（后台任务列表划掉）后重新打开';
+      _panelOpen = true;
     });
-    await _boot();
   }
 
   // ---- UI ----------------------------------------------------------------
@@ -330,7 +342,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
             const SizedBox(height: 12),
             Row(
               children: [
-                FilledButton(onPressed: _reload, child: const Text('重新加载')),
+                FilledButton(onPressed: _reload, child: const Text('重开说明（需重启 App）')),
                 const SizedBox(width: 12),
                 FilledButton(
                   onPressed: () => setState(() => _panelOpen = true),
@@ -400,7 +412,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
               spacing: 8,
               runSpacing: 8,
               children: [
-                FilledButton.tonal(onPressed: _reload, child: const Text('重新加载')),
+                FilledButton.tonal(onPressed: _reload, child: const Text('重开说明')),
                 FilledButton.tonal(
                   onPressed: () async {
                     await Clipboard.setData(ClipboardData(text: await DLog.readAll()));

@@ -66,8 +66,18 @@ fi
 
 if git diff --cached --quiet; then
   echo "（无改动，跳过提交）"
-  # 仍尝试推一次：可能上一次因网络失败而没推成
-  [ "$PUSH" = "yes" ] && git push -q origin "$(git rev-parse --abbrev-ref HEAD)" 2>/dev/null && echo '已推送（或无需推送）'
+  # 仍尝试推一次：可能上一次因网络失败而没推成。
+  # 但**不能把失败吞掉**（审查指出过）：无人值守的定时备份若静默失败，
+  # 等发现时后面几轮也都没落上去。
+  if [ "$PUSH" = "yes" ]; then
+    BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+    if git push -q origin "$BRANCH"; then
+      echo '已推送（或无需推送）'
+    else
+      echo '⚠ 无改动但推送失败（稍后重试）' >&2
+      exit 1
+    fi
+  fi
   exit 0
 fi
 

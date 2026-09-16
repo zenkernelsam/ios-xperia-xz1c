@@ -28,24 +28,37 @@ class FakeEngineBridge implements EngineBridgeLike {
     this.ffiAvailable = true,
     this.iosurfaceAttachResult = 0,
     this.iosurfaceCreateReturnsNull = false,
+    this.iosurfaceCreateMissingFields = false,
+    this.iosurfaceAttachThrows = false,
     this.startupState = kEngineStartupStateSucceeded,
     this.runningPolls = 0,
     this.frameRendered = true,
     this.rgbaFrame,
     this.frameDesc,
     this.memoryStats,
+    this.tickThrowsRemaining = 0,
   });
 
   // --- 可编程行为 ---
   bool ffiAvailable;
   int iosurfaceAttachResult;
   bool iosurfaceCreateReturnsNull;
+
+  /// 模拟「返回的 map 字段不全」（引擎/插件版本不匹配时的真实形态）
+  bool iosurfaceCreateMissingFields;
+
+  /// 模拟 attach 抛异常（而不是返回错误码）
+  bool iosurfaceAttachThrows;
+
   int startupState;
   int runningPolls; // 前 N 次轮询先返回 running，用来测「等待收敛」
   bool frameRendered;
   Uint8List? rgbaFrame;
   EngineFrameInfo? frameDesc;
   EngineMemoryStatsData? memoryStats;
+
+  /// 前 N 次 engineTick 抛异常（用于验证「瞬时异常不会让画面永久静止」）
+  int tickThrowsRemaining;
 
   // --- 调用记录 ---
   final List<String> calls = <String>[];
@@ -110,6 +123,10 @@ class FakeEngineBridge implements EngineBridgeLike {
 
   @override
   Future<int> engineTick({int deltaMs = 16}) async {
+    if (tickThrowsRemaining > 0) {
+      tickThrowsRemaining--;
+      throw StateError('假实现：模拟瞬时 tick 异常');
+    }
     tickCalls++;
     return 0;
   }
@@ -174,6 +191,10 @@ class FakeEngineBridge implements EngineBridgeLike {
   }) async {
     calls.add('iosurfaceTexture:$width x $height');
     if (iosurfaceCreateReturnsNull) return null;
+    if (iosurfaceCreateMissingFields) {
+      // 只有 textureId、没有 ioSurfaceID
+      return <String, dynamic>{'textureId': 303, 'width': width, 'height': height};
+    }
     return <String, dynamic>{'textureId': 202, 'ioSurfaceID': 777, 'width': width, 'height': height};
   }
 
@@ -184,6 +205,9 @@ class FakeEngineBridge implements EngineBridgeLike {
     required int height,
   }) async {
     calls.add('attachIOSurface:$iosurfaceId');
+    if (iosurfaceAttachThrows) {
+      throw StateError('假实现：attach 抛异常');
+    }
     return iosurfaceAttachResult;
   }
 
@@ -309,6 +333,30 @@ void main() {
       final fake = FakeEngineBridge(iosurfaceCreateReturnsNull: true);
       final controller = await startWith(fake);
       expect(controller.framePath, FramePath.cpuReadback);
+      controller.dispose();
+    });
+
+    // 下面两条针对代码审查发现的**真实纹理泄漏**：这两条路径创建的纹理从不被
+    // _textureId 引用，stop() 也扫不到 → 每次 start 泄漏一个平台纹理。
+    test('IOSurface 返回字段不全时也会回收纹理（不泄漏）', () async {
+      final fake = FakeEngineBridge(iosurfaceCreateMissingFields: true);
+      final controller = await startWith(fake);
+
+      expect(controller.framePath, FramePath.cpuReadback);
+      expect(
+        fake.disposeTextureCalls,
+        greaterThan(0),
+        reason: '字段不全分支必须回收已经创建成功的那张纹理',
+      );
+      controller.dispose();
+    });
+
+    test('attach 抛异常时也会回收纹理并降级（不把异常泄到上层）', () async {
+      final fake = FakeEngineBridge(iosurfaceAttachThrows: true);
+      final controller = await startWith(fake);
+
+      expect(controller.framePath, FramePath.cpuReadback);
+      expect(fake.disposeTextureCalls, greaterThan(0));
       controller.dispose();
     });
 
@@ -443,7 +491,7 @@ void main() {
 
       await Future<void>.delayed(const Duration(milliseconds: 220));
       expect(
-        DLog.tail(400).any((line) => line.contains('仍未看到任何新帧')),
+        DLog.tail(400).any((line) => line.contains('没有新帧')),
         isTrue,
         reason: '没有任何帧时必须报出来，否则无法区分黑屏与正常',
       );
@@ -459,10 +507,28 @@ void main() {
 
       await Future<void>.delayed(const Duration(milliseconds: 220));
       expect(
-        DLog.tail(400).any((line) => line.contains('仍未看到任何新帧')),
+        DLog.tail(400).any((line) => line.contains('没有新帧')),
         isFalse,
       );
       expect(fake.notifyCalls, greaterThan(0));
+      controller.dispose();
+    });
+
+    test('tick 瞬时异常会继续重试，画面不会永久静止', () async {
+      // 长跑数小时里瞬时异常很常见；以前一旦抛异常就 cancel 定时器 → 画面永久静止
+      final fake = FakeEngineBridge(tickThrowsRemaining: 3);
+      final controller = await startWithTimeout(
+        fake,
+        const Duration(milliseconds: 400),
+      );
+
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      expect(fake.tickCalls, greaterThan(0), reason: '异常过后应当继续 tick');
+      expect(
+        DLog.tail(400).any((line) => line.contains('继续重试')),
+        isTrue,
+        reason: '重试过程要在日志里留下痕迹',
+      );
       controller.dispose();
     });
   });

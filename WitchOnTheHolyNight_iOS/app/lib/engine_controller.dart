@@ -50,10 +50,12 @@ enum FramePath {
 class EngineController extends ChangeNotifier {
   /// [bridge] 可注入：生产默认直接用插件；单测传一个假实现，
   /// 从而能验证「启动顺序」与「帧通路降级」这两段原本只能上真机才知道的逻辑。
-  /// [frameWatchdogTimeout] 同样可注入：真实默认 25 秒，测里改成几十毫秒。
+  /// [frameWatchdogTimeout] 同样可注入：真实默认 60 秒，测里改成几十毫秒。
+  /// 为什么是 60 秒而不是更短：本作资源 1.04 GiB，启动成功后第一次真正绘制
+  /// 可能还要几十秒，过短的阈值会在「一切正常」时打出一条像黑屏的 ERROR。
   EngineController({
     EngineBridgeLike? bridge,
-    this.frameWatchdogTimeout = const Duration(seconds: 25),
+    this.frameWatchdogTimeout = const Duration(seconds: 60),
   }) : _bridge = bridge ?? PluginEngineBridgeAdapter();
 
   final EngineBridgeLike _bridge;
@@ -84,6 +86,16 @@ class EngineController extends ChangeNotifier {
   bool _firstFrameLogged = false;
   Timer? _frameWatchdog;
   DateTime? _startedAt;
+
+  /// 会话代际号。
+  ///
+  /// stop()/start() 只能取消「还没触发」的定时器，**取消不了已经在途的 _tick()**；
+  /// 它在 await 之后会继续跑，可能：把新会话的 tick 计数加错、把旧引擎的帧记成
+  /// 新会话的首帧（而首帧日志正是验收物证）。所以每个 await 之后都比一次代际号。
+  int _session = 0;
+
+  /// tick 连续异常次数：瞬时异常（纹理上传偶发失败等）不该让画面永久静止。
+  int _consecutiveTickFailures = 0;
 
   int? get textureId => _textureId;
   FramePath get framePath => _framePath;
@@ -117,10 +129,15 @@ class EngineController extends ChangeNotifier {
     }
     _started = true;
     _startedAt = DateTime.now();
-    // 每轮 start 都重置首帧状态：否则重载后第二次不会再报「首帧」，
-    // 而重载后首帧没出现恰恰是最需要看到的信息。
+    _session++;
+    // 重置会话级状态：否则重载后第二次不会再报「首帧」（而重载后首帧没出现恰恰最需要
+    // 看到）；_tickInFlight 不复位则新会话头几次回调会被直接 return 掉；
+    // _lastFrameSerial 不复位会把上一会话的帧号打到新会话的首帧日志里。
     _firstFrameLogged = false;
     _tickCount = 0;
+    _tickInFlight = false;
+    _lastFrameSerial = null;
+    _consecutiveTickFailures = 0;
 
     // 0) FFI 是否可用：不可用时几乎都是构建期没把引擎静态库链进 App
     DLog.i('engine', 'FFI 可用=${_bridge.isFfiAvailable} '
@@ -218,6 +235,11 @@ class EngineController extends ChangeNotifier {
   /// 建立渲染面：先试 IOSurface（零拷贝），失败则明确降级到 CPU 回读。
   Future<void> _setupPresentation() async {
     // 通路 A：IOSurface
+    //
+    // orphanTextureId：用于「已经创建成功、但后续没走通」的纹理。
+    // 审查发现的真缺陷：字段不全分支与 attach 抛异常分支都没回收，而它们创建的纹理
+    // 从不被 _textureId 引用，stop() 也不会扫到 → 每次 start 泄漏一个平台纹理。
+    int? orphanTextureId;
     try {
       final surface = await _bridge.createIOSurfaceTexture(
         width: _surfaceWidth,
@@ -226,6 +248,7 @@ class EngineController extends ChangeNotifier {
       if (surface != null) {
         final textureId = surface['textureId'] as int?;
         final iosurfaceId = surface['ioSurfaceID'] as int?;
+        orphanTextureId = textureId;
         if (textureId != null && iosurfaceId != null) {
           final attach = await _bridge.engineSetRenderTargetIOSurface(
             iosurfaceId: iosurfaceId,
@@ -234,6 +257,7 @@ class EngineController extends ChangeNotifier {
           );
           if (attach == 0) {
             _textureId = textureId;
+            orphanTextureId = null;   // 归入正式引用，不再算孤儿
             _framePath = FramePath.iosurface;
             DLog.i('engine', '帧通路=I OSURFACE 零拷贝 纹理=$textureId '
                 'IOSurfaceID=$iosurfaceId');
@@ -242,7 +266,6 @@ class EngineController extends ChangeNotifier {
           }
           DLog.w('engine', 'engine_set_render_target_iosurface 返回=$attach'
               '${_lastErrorSuffix()} —— 降级到 CPU 回读');
-          await _bridge.disposeIOSurfaceTexture(textureId: textureId);
         } else {
           DLog.w('engine', 'createIOSurfaceTexture 返回字段不全：$surface');
         }
@@ -251,6 +274,17 @@ class EngineController extends ChangeNotifier {
       }
     } catch (err) {
       DLog.w('engine', 'IOSurface 通路不可用（$err）—— 降级到 CPU 回读');
+    }
+
+    // 降级前先把孤儿纹理还回去（包括字段不全与抛异常两种路径）
+    if (orphanTextureId != null) {
+      try {
+        await _bridge.disposeIOSurfaceTexture(textureId: orphanTextureId);
+        DLog.i('engine', '已回收降级时遗留的 IOSurface 纹理=$orphanTextureId');
+      } catch (err) {
+        DLog.w('engine', '回收遗留 IOSurface 纹理失败（$err）—— 仅影响内存占用');
+      }
+      orphanTextureId = null;
     }
 
     // 通路 B：CPU 回读
@@ -279,18 +313,22 @@ class EngineController extends ChangeNotifier {
     _startFrameWatchdog();
   }
 
-  /// 首帧看门狗：启动成功却一直没帧，就明确报出来。
+  /// 首帧看门狗：启动成功后一段时间内没帧，就明确报出来。
   ///
   /// 实测含义：在真机上，「引擎启动成功」与「画面真的出来了」是两件事 ——
   /// 脚本报错、纹理没建、渲染面尺寸不对都会导致前者成立、后者不成立，
   /// 而表现都是静态的黑屏。这条日志把它变成可判断的。
-  void _startFrameWatchdog() {
+  ///
+  /// [forceReport] 为 true 时即使已经出现过首帧也照报 —— 用于 tick 停摆后追踪
+  /// 「画面不再更新」（此时首帧早就出现过，普通判据会直接 return）。
+  void _startFrameWatchdog({bool forceReport = false}) {
     _frameWatchdog?.cancel();
     _frameWatchdog = Timer(frameWatchdogTimeout, () {
-      if (_firstFrameLogged) return;
-      DLog.e('engine', '已启动 ${frameWatchdogTimeout.inSeconds} 秒但仍未看到任何新帧 '
+      if (_firstFrameLogged && !forceReport) return;
+      DLog.e('engine', '自看门狗武装起 ${frameWatchdogTimeout.inSeconds} 秒内没有新帧 '
           '（tick=$_tickCount 通路=${_framePath.name}）—— '
-          '画面很可能是黑的/没在渲染；请对照上面的引擎日志与字体日志');
+          '若是刚启动/正在加载资源，这属于正常；若长时间如此则是黑屏/没在渲染，'
+          '请对照上面的引擎日志与 [won-font] 字体日志');
     });
   }
 
@@ -311,27 +349,42 @@ class EngineController extends ChangeNotifier {
     // 引擎调用是异步的：上一帧还没回来就跳过，避免积压把内存打爆
     if (_tickInFlight) return;
     _tickInFlight = true;
+    final session = _session;   // 捕获本次会话：stop()/start() 之后在途的 tick 不再影响新会话
     try {
       final deltaMs = (1000 / 60).round();
       final tickResult = await _bridge.engineTick(deltaMs: deltaMs);
+      if (session != _session) return;
       _tickCount++;
+      _consecutiveTickFailures = 0;
       if (tickResult != 0 && _tickCount % 120 == 0) {
         DLog.w('engine', 'engine_tick 返回=$tickResult${_lastErrorSuffix()}');
       }
-      await _presentFrame();
+      await _presentFrame(session);
+      if (session != _session) return;
       if (_tickCount % 600 == 0) await _logPeriodicStats();
     } catch (err, stack) {
-      DLog.e('engine', 'tick 循环异常，已停止循环', err, stack);
-      _tickTimer?.cancel();
+      if (session != _session) return;
+      _consecutiveTickFailures++;
+      if (_consecutiveTickFailures <= 5) {
+        // 瞬时异常不该让画面永久静止：先重试（长跑数小时很常见）
+        DLog.w('engine', 'tick 第 $_consecutiveTickFailures 次异常，继续重试', err, stack);
+      } else {
+        DLog.e('engine', 'tick 连续 $_consecutiveTickFailures 次异常，已停止循环 —— '
+            '画面将不再更新，请据此判断是否需要重启 App', err, stack);
+        _tickTimer?.cancel();
+        // 再武装一次看门狗并强制上报：让「停摆」这件事在后续日志里继续可见
+        _startFrameWatchdog(forceReport: true);
+      }
     } finally {
       _tickInFlight = false;
     }
   }
 
-  Future<void> _presentFrame() async {
+  Future<void> _presentFrame(int session) async {
     switch (_framePath) {
       case FramePath.iosurface:
         final hasNewFrame = await _bridge.engineGetFrameRenderedFlag();
+        if (session != _session) return;
         if (hasNewFrame && _textureId != null) {
           await _bridge.notifyFrameAvailable(textureId: _textureId!);
           _noteFirstFrame('notifyFrameAvailable');
@@ -351,6 +404,7 @@ class EngineController extends ChangeNotifier {
           _lastFrameSerial = desc.frameSerial;
         }
         final rgba = await _bridge.engineReadFrameRgba();
+        if (session != _session) return;
         if (rgba == null || rgba.isEmpty || _textureId == null) return;
         final rowBytes = _surfaceWidth * 4;
         if (rgba.length < rowBytes * _surfaceHeight) {
@@ -450,6 +504,10 @@ class EngineController extends ChangeNotifier {
 
   Future<void> pause() async {
     DLog.i('engine', 'pause');
+    // 挂起期间不该有画面判据：iOS 挂起时回调不会跑，恢复瞬间可能先补发一条
+    // 「没有新帧」的假警报，而它恰好污染我们唯一的判据。
+    _frameWatchdog?.cancel();
+    _frameWatchdog = null;
     await _bridge.enginePause();
     _tickTimer?.cancel();
   }
@@ -464,6 +522,7 @@ class EngineController extends ChangeNotifier {
 
   Future<void> stop() async {
     DLog.i('engine', '停止引擎');
+    _session++;   // 作废在途的 tick（它只能被取消“还没触发”的）
     _tickTimer?.cancel();
     _tickTimer = null;
     _frameWatchdog?.cancel();

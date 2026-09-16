@@ -110,12 +110,24 @@ class DLog {
   static void t(String tag, String message) => instance._write(DLogLevel.trace, tag, message);
   static void d(String tag, String message) => instance._write(DLogLevel.debug, tag, message);
   static void i(String tag, String message) => instance._write(DLogLevel.info, tag, message);
-  static void w(String tag, String message) => instance._write(DLogLevel.warn, tag, message);
+
+  /// 告警。与 [e] 一样可携带异常上下文 —— 长期运行里“可恢复的异常”很常见
+  /// （重试前先告警），那时仍需要栈信息，否则事后无法定位。
+  static void w(String tag, String message, [Object? error, StackTrace? stack]) {
+    instance._write(DLogLevel.warn, tag, _withCause(message, error, stack));
+  }
+
   static void e(String tag, String message, [Object? error, StackTrace? stack]) {
+    instance._write(DLogLevel.error, tag, _withCause(message, error, stack));
+  }
+
+  /// 把异常与调用栈接到消息后面（续行用 `↳` 标记，便于人眼与 grep 区分）。
+  static String _withCause(String message, Object? error, StackTrace? stack) {
+    if (error == null && stack == null) return message;
     final buffer = StringBuffer(message);
     if (error != null) buffer.write('\n    ↳ $error');
     if (stack != null) buffer.write('\n$stack');
-    instance._write(DLogLevel.error, tag, buffer.toString());
+    return buffer.toString();
   }
 
   /// 把一段多行文本（如引擎自身的启动日志）逐行并入。

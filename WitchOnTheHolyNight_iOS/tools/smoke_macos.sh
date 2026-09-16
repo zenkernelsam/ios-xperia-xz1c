@@ -39,7 +39,7 @@ while [ $# -gt 0 ]; do
     --wait) shift; [ $# -gt 0 ] || { echo '--wait 需要一个秒数' >&2; exit 2; }; WAIT_SECONDS="$1" ;;
     --wait=*) WAIT_SECONDS="${1#*=}" ;;
     --no-launch) LAUNCH="no" ;;
-    --app) shift; APP="$1" ;;
+    --app) shift; [ $# -gt 0 ] || { echo '--app 需要一个路径' >&2; exit 2; }; APP="$1" ;;
     --app=*) APP="${1#*=}" ;;
     *) printf '未知参数：%s（可用 --wait / --no-launch / --app）\n' "$1" >&2; exit 2 ;;
   esac
@@ -140,7 +140,10 @@ expect '资源目录已命中' '命中资源目录'
 expect 'CJK 字体已就位' 'CJK 字体就位'
 expect '字体偏好已生效' '字体偏好已生效'
 expect 'engine_create 成功' 'engine_create 返回=0'
-expect '打开游戏目录成功' 'engine_open_game_async'
+# 注意（审查指出）：不能只 grep 'engine_open_game_async' —— 引擎自己启动期也会往同一份
+# 日志里写 'engine_open_game_async: queued startup' / 'worker started'，
+# 即使我们的调用返回非 0，这条断言也会“假通过”。所以要带上返回码。
+expect '打开游戏目录成功' 'engine_open_game_async.*返回=0 OK'
 expect '引擎启动状态=成功' '启动状态=成功'
 expect '已选定帧通路' '帧通路='
 expect '启动完成' '启动完成：帧通路='
