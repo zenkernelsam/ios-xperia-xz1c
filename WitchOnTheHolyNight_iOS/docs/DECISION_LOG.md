@@ -163,6 +163,71 @@ only supported on macOS"`；而插件的 iOS Swift 侧**已经实现了** IOSurf
 
 ---
 
+## 决策 11 · 先 macOS 验证、再 iOS；但 iOS 引擎可在 macOS 编完后并行开跑
+
+**结论**：先用 macOS 跑通「这份游戏数据能否被引擎吃下 + 中文是否出字」，再把 iOS 引擎构建拉起来。
+
+**依据（成本对比）**
+
+| | macOS | iOS |
+|---|---|---|
+| 依赖 | 与 iOS 同一批包，编一次即可 | 另一个 triplet（`arm64-ios`），126 个包**全部重编**，数小时 |
+| 迭代代价 | 改完重跑几分钟 | 编引擎 → 出 IPA → 导入 LiveContainer，一轮很久 |
+| 证据强度 | 有界面/截图（像素级） | 只能看日志 |
+
+而两端**引擎代码相同**，差异只在平台层；所以「脚本/解码/字体」这些真正的未知在
+macOS 上能等价验证。
+
+**关键前提（决定了可以并行）**：中文方案是**资源/配置层**改动（`font/` +
+`Kirikiroid2Preference.xml` 的 `default_font`），**不是引擎改动** —— 所以就算验证结果
+要求调字体，也不需要重编 iOS 引擎。因此 macOS 引擎一编完，iOS 引擎就可以并行开跑。
+
+---
+
+## 决策 12 · 宿主工具缺失统一前置体检（pkg-config、autotools 两课）
+
+**结论**：`build_engine.sh` 开跑前硬校验 pkg-config / autoconf / automake / libtoolize；
+`preflight.sh` 把这些当作 FAIL 项；PATH 里固定带上 libtool 的 gnubin 目录。
+
+**依据（两次真实踩坑，都在“烧掉一小时后”）**
+1. `zlib` 在 fixup 阶段报 `Could not find pkg-config`（vcpkg 不会自己下载它）；
+2. `gperf` 报缺 `autoconf/automake/autoconf-archive`；而且 **libtoolize 特别容易漏** ——
+   Apple 只提供 `libtool`，Homebrew 的 `libtoolize` 在 `/opt/homebrew/opt/libtool/libexec/gnubin`。
+
+**影响**：同类问题以后在 10 秒体检里暴露，而不是等一小时。
+
+---
+
+## 决策 13 · 无人值守：后台终端托管 + 流水线自愈 + 定时备份
+
+**结论**：长任务一律用 **Qoder 后台终端**托管（有 terminal_id，可随时查、不会丢）；
+流水线每分钟确认「构建进程是否还活着」；每个有意义的小结都 git 提交并推送。
+
+**依据**
+- Qoder IDE **不会**自动续跑对话：一旦我结束回合，无人值守就断在那里 —— 所以必须持续保持推进；
+- 实测发生过：构建因 gperf 失败退出，而流水线**仍在空等到 8 小时超时**（盲点）；
+- 备份脚本曾把推送失败静默吞掉（已修）。
+
+**影响**：`tools/unattended_night.sh` 现在会在构建死掉且无产物时自动重启（限 3 次）；
+`tools/git_checkpoint.sh` 只 add 本工程目录，并拒绝提交外来文件。
+
+---
+
+## 决策 14 · 构建产物与缓存全部落在工作区内
+
+**结论**：`VCPKG_DEFAULT_BINARY_CACHE` 固定为 `<repo>/_ref/vcpkg-cache`；
+依赖源码/编译树/安装树都在 `_ref/` 与引擎的 `out/` 下。
+
+**依据**：vcpkg 默认把二进制缓存写到 `~/.cache/vcpkg`（实测 322MB，已在工作区之外）。
+明确「删 `_ref/` 就等于完全清干净」这个边界，避免往用户主目录里累积东西。
+
+**已知的、必要的工作区外写入**（如实记录）：
+- Homebrew 包：`pkgconf`、`autoconf`、`automake`、`autoconf-archive`、`libtool`
+  （缺它们 vcpkg 编不过；可用 `brew uninstall` 移除）；
+- App 的沙箱容器 `~/Library/Containers/com.local.witchontheholynight`（运行调试日志）。
+
+---
+
 ## 决策 10 · 日志：分级 + 落 Documents + 可自愈 + 原生异常并入同一文件
 
 **结论**：见 `app/lib/debug_log.dart` 与 `app/ios/Runner/AppDelegate.swift`。

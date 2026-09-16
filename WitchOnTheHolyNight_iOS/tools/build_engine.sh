@@ -89,6 +89,12 @@ fi
 export VCPKG_ROOT
 [ -x "$VCPKG_ROOT/vcpkg" ] || die "vcpkg 未 bootstrap：$VCPKG_ROOT/vcpkg"
 
+# 二进制缓存固定到工作区内：
+# 默认位置是 ~/.cache/vcpkg/archives，实测会涨到几百 MB 并落在工作区之外；
+# 这里指到 _ref/vcpkg-cache，删 _ref/ 就等于完全清干净（不往 home 写东西）。
+export VCPKG_DEFAULT_BINARY_CACHE="$ROOT/_ref/vcpkg-cache"
+mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+
 # 本机 xcode-select 指向 CommandLineTools，涉及 Xcode 的命令都要显式指定
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
