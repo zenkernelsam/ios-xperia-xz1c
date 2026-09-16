@@ -1,0 +1,45 @@
+# =============================================================================
+# WitchOnTheHolyNight_iOS · 入库边界
+# -----------------------------------------------------------------------------
+# 原则（与 NeetAndAngel_iOS 一致）：**只在库里放代码、文档、脚本**，
+# 绝不入库任何游戏数据与构建产物。
+#
+# 为什么第一条必须放在最前面且必须存在：
+#   游戏本体约 1.04 GiB（8 个 .xp3）+ 32 MB 安卓 APK，且都是二进制大文件。
+#   一旦被 `git add -A` 扫进去，仓库体积会永久膨胀（历史无法优雅回退）。
+#   实测：加本文件之前，`git status` 把整个目录列为未跟踪、且无任何忽略规则。
+# =============================================================================
+
+# ---- 游戏数据：绝不入库（约 1.04 GiB，8 个 xp3 + 安卓模拟器 APK）----
+【KRKR】【汉化高压】魔法使之夜/
+
+# ---- 第三方引擎源码克隆（KrKr2-Next / krkr2 / krkrsdl2；含 ANGLE，体积巨大）----
+_ref/
+
+# ---- 解包 / 转码 / 迁移的中间产物 ----
+work/
+
+# ---- Flutter / Xcode 构建产物 ----
+app/build/
+app/.dart_tool/
+app/.packages
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/ios/Pods/
+app/ios/.symlinks/
+app/ios/Flutter/Generated.xcconfig
+app/ios/Flutter/flutter_export_environment.sh
+app/ios/Flutter/ephemeral/
+app/ios/Runner.xcworkspace/xcuserdata/
+app/ios/Runner.xcodeproj/xcuserdata/
+*.xcuserstate
+
+# ---- IPA 产物与验证截图 ----
+dist/
+
+# ---- 运行期日志（真机排查用，不入库）----
+*.log
+Log/
+
+# ---- macOS ----
+.DS_Store
