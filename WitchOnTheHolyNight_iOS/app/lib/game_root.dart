@@ -1,0 +1,258 @@
+// WitchOnTheHolyNight iOS · 游戏资源定位与迁移
+//
+// 作者：Qoder（AI 协作），需求方：ciscohe
+// 变更：初版 —— 支撑「全资源包 / 精简包」两种 IPA 形态。
+//
+// 为什么要两套路径、还要能迁移
+// ---------------------------
+// 本作资源约 **1.04 GiB**（8 个 .xp3 + patch.tjs + xp3filter.tjs + plugin/）。
+// 如果每个调试包都把它打进去：
+//   · 出包慢（每次都要拷贝并压缩 1 GB）；
+//   · LiveContainer 导入慢；
+//   · 而调试阶段我们改的是**代码与配置**，资源几乎不变。
+//
+// 所以沿用本仓库既有形态（见 NeetAndAngel_iOS）：
+//   · `full` 包：资源随包（`Runner.app/game/`），导入即可玩；
+//   · `lite` 包：不含资源，资源放 App 的 Documents —— **日常 debug 用这个**。
+//
+// 两个包是**同一个二进制、同一个 Bundle Identifier**，所以是同一个 App：
+// 覆盖安装不会新建容器，Documents 里的资源与存档都留着。
+//
+// 关键推论（决定了迁移存在的意义）：
+//   **覆盖安装会整体替换 App 包，包内那份 game/ 会随旧包一起消失。**
+//   所以「full 包第一次启动」时要把包内资源拷进 Documents —— 这件事只能
+//   在还装着 full 包的时候做，之后换成 lite 包才安全。
+
+import 'dart:async';
+import 'dart:io';
+
+import 'debug_log.dart';
+
+/// 资源所在位置。
+enum GameRootKind {
+  /// 随包内置（full IPA）：`Runner.app/game/`
+  bundled,
+
+  /// 放在 Documents（lite IPA 或迁移后）：`<Documents>/game/`
+  documents,
+
+  /// 没找到。
+  none,
+}
+
+class GameRoot {
+  GameRoot({
+    required this.path,
+    required this.kind,
+    required this.searched,
+    required this.missing,
+    required this.archiveBytes,
+  });
+
+  /// 资源根目录；未找到时为 null。
+  final String? path;
+  final GameRootKind kind;
+
+  /// 所有找过的候选路径（失败页要逐条列出来，否则真机上没法判断）。
+  final List<String> searched;
+
+  /// 缺失的关键文件。
+  final List<String> missing;
+
+  /// 已找到的 .xp3 总体积，用于在日志里确认资源是否完整。
+  final int archiveBytes;
+
+  bool get found => path != null;
+
+  String describe() {
+    final kindText = switch (kind) {
+      GameRootKind.bundled => '包内资源',
+      GameRootKind.documents => 'Documents 资源',
+      GameRootKind.none => '未找到',
+    };
+    if (!found) return '$kindText（已找过 ${searched.length} 处）';
+    return '$kindText ${path!} '
+        '(${(archiveBytes / 1048576).toStringAsFixed(1)} MiB)';
+  }
+}
+
+class GameRootResolver {
+  GameRootResolver._();
+
+  /// 缺任何一个都算资源不完整：前者是数据，后两个是引擎与滤镜（都是**包外**文件，
+  /// 位置必须与 .xp3 同级，否则 KiriKiri 不会自动加载）。
+  static const List<String> requiredFiles = <String>[
+    'data.xp3',
+    'xp3filter.tjs',
+    'patch.tjs',
+  ];
+
+  /// 其余归档：缺了游戏能起来但会缺内容，只告警不判失败。
+  static const List<String> expectedArchives = <String>[
+    '启动游戏.xp3',
+    'image.xp3',
+    'bg.xp3',
+    'rule.xp3',
+    'fg.xp3',
+    'sound.xp3',
+    'bgm.xp3',
+  ];
+
+  /// 依次尝试：包内 → Documents 的各种常见落点。
+  ///
+  /// 最后一项是游戏原始的文件夹名，方便「直接从电脑拷进来」的临时测试场景。
+  static Future<GameRoot> resolve({
+    required String bundlePath,
+    required String documentsPath,
+    String resourceFolderName = 'game',
+    String appFolderName = 'WitchOnTheHolyNight',
+    String originalFolderName = '【KRKR】【汉化高压】魔法使之夜',
+  }) async {
+    final separator = Platform.pathSeparator;
+    // 包内布局两个平台不一样，但**都算「随包内置」**：
+    //   iOS   ：Runner.app/game/                （build_ipa.sh 往这里放）
+    //   macOS ：X.app/Contents/Resources/game/  （build_app.sh 往这里放）
+    final candidates = <(String, GameRootKind)>[
+      ('$bundlePath$separator$resourceFolderName', GameRootKind.bundled),
+      ('$bundlePath${separator}Contents${separator}Resources$separator$resourceFolderName',
+          GameRootKind.bundled),
+      ('$documentsPath$separator$resourceFolderName', GameRootKind.documents),
+      ('$documentsPath$separator$appFolderName', GameRootKind.documents),
+      ('$documentsPath$separator$originalFolderName', GameRootKind.documents),
+      // 没打包资源时，很可能被放在桌面/下载目录直接拖进来 —— 把 Documents 的
+      // 上一级也试一下（LiveContainer 下 Documents 的父目录是容器根）
+      ('$documentsPath${separator}..${separator}$resourceFolderName', GameRootKind.documents),
+    ];
+
+    final searched = <String>[];
+    final missingReport = <String>[];
+
+    for (final (candidate, kind) in candidates) {
+      searched.add(candidate);
+      final dir = Directory(candidate);
+      if (!dir.existsSync()) {
+        missingReport.add('$candidate（目录不存在）');
+        continue;
+      }
+      final missing = <String>[];
+      for (final name in requiredFiles) {
+        final file = File('$candidate$separator$name');
+        if (!file.existsSync() || file.lengthSync() == 0) missing.add(name);
+      }
+      if (missing.isNotEmpty) {
+        missingReport.add('$candidate（缺 ${missing.join(', ')}）');
+        continue;
+      }
+      final bytes = await _sumArchiveBytes(candidate);
+      final absent = <String>[
+        for (final name in expectedArchives)
+          if (!File('$candidate$separator$name').existsSync()) name,
+      ];
+      if (absent.isNotEmpty) {
+        DLog.w('root', '资源目录 $candidate 缺少预期归档：${absent.join(', ')}');
+      }
+      DLog.i('root', '命中资源目录(${kind.name}) $candidate');
+      return GameRoot(
+        path: candidate,
+        kind: kind,
+        searched: searched,
+        missing: absent,
+        archiveBytes: bytes,
+      );
+    }
+
+    DLog.e('root', '未找到可用资源目录。候选与缺失情况：\n${missingReport.join('\n')}');
+    return GameRoot(
+      path: null,
+      kind: GameRootKind.none,
+      searched: searched,
+      missing: missingReport,
+      archiveBytes: 0,
+    );
+  }
+
+  static Future<int> _sumArchiveBytes(String directory) async {
+    var total = 0;
+    try {
+      await for (final entity in Directory(directory).list(followLinks: false)) {
+        if (entity is! File) continue;
+        if (!entity.path.toLowerCase().endsWith('.xp3')) continue;
+        total += await entity.length();
+      }
+    } catch (err) {
+      DLog.w('root', '统计归档体积失败：$err');
+    }
+    return total;
+  }
+}
+
+/// full 包 → Documents 的一次性迁移。
+///
+/// 设计要点（都是踩过或预判过的坑）：
+///   · **可续跑**：只拷「缺失或体积不符」的文件，中断后重跑不会白干；
+///   · **只增不删**：不动目标里已有的其它文件；
+///   · **先落位后校验**：拷完逐个比体积，全一致才回报成功。
+class GameMigrator {
+  GameMigrator._();
+
+  /// 是否值得迁移：包内找到了资源、且 Documents 里还没有。
+  static bool shouldOffer(GameRoot root, String documentsPath) {
+    return root.kind == GameRootKind.bundled;
+  }
+
+  static Future<bool> migrate({
+    required String from,
+    required String documentsPath,
+    String resourceFolderName = 'game',
+    void Function(String message, double progress)? onProgress,
+  }) async {
+    final separator = Platform.pathSeparator;
+    final target = '$documentsPath$separator$resourceFolderName';
+    DLog.i('migrate', '开始迁移资源：$from → $target');
+    try {
+      Directory(target).createSync(recursive: true);
+      final files = <File>[];
+      await for (final entity in Directory(from).list(recursive: true, followLinks: false)) {
+        if (entity is File) files.add(entity);
+      }
+      files.sort((a, b) => a.path.compareTo(b.path));
+      DLog.i('migrate', '待处理文件 ${files.length} 个');
+
+      var copied = 0;
+      var skipped = 0;
+      var doneBytes = 0;
+      final totalBytes = files.fold<int>(0, (sum, f) => sum + f.lengthSync());
+
+      for (final file in files) {
+        final relative = file.path.substring(from.length + 1);
+        final destination = File('$target$separator$relative');
+        final sourceSize = file.lengthSync();
+        if (destination.existsSync() && destination.lengthSync() == sourceSize) {
+          skipped++;
+        } else {
+          destination.parent.createSync(recursive: true);
+          file.copySync(destination.path);
+          copied++;
+        }
+        doneBytes += sourceSize;
+        onProgress?.call(relative, totalBytes == 0 ? 1 : doneBytes / totalBytes);
+      }
+
+      // 先落位后校验：体积逐个对齐才算成功
+      var mismatched = 0;
+      for (final file in files) {
+        final relative = file.path.substring(from.length + 1);
+        final destination = File('$target$separator$relative');
+        if (!destination.existsSync() || destination.lengthSync() != file.lengthSync()) {
+          mismatched++;
+          DLog.e('migrate', '校验不符：$relative');
+        }
+      }
+      DLog.i('migrate', '迁移结束：新拷 $copied，跳过 $skipped，校验不符 $mismatched');
+      return mismatched == 0;
+    } catch (err, stack) {
+      DLog.e('migrate', '迁移失败（可重跑续传）', err, stack);
+      return false;
+    }
+  }
+}

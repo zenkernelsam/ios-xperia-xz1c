@@ -1,0 +1,468 @@
+// WitchOnTheHolyNight iOS · 引擎控制器
+//
+// 作者：Qoder（AI 协作），需求方：ciscohe
+// 变更：初版 —— 把 KrKr2 引擎的 C API 包成「一个游戏、一条生命周期」。
+//
+// 这一层存在的意义：**把不可见的失败变成可读的日志**。
+// 本作在 iOS 上的失败模式几乎全是静默的（黑屏 / 白屏 / 方框字 / 画面不动），
+// 所以这里每个阶段都成对记录「即将做什么 → 结果如何 → 失败时引擎自述的原因」，
+// 并且把引擎自己的启动日志（`engineDrainStartupLogs`）逐行并进同一份日志文件。
+//
+// 关于帧呈现的两条通路（这是 iOS 侧最关键的工程分歧）
+// ------------------------------------------------
+//   A. **IOSurface 零拷贝**：插件创建 IOSurface，引擎直接渲染进去，Flutter 侧
+//      用 `notifyFrameAvailable` 触发上屏。开销最低。
+//   B. **CPU 回读**：`engineReadFrameRgba()` 把整帧读到 Dart，再
+//      `updateTextureRgba()` 交给 Flutter。1080p RGBA 每帧约 8 MB，
+//      60fps 就是 ~480 MB/s 的内存搬运，能跑但很重。
+//
+// 实测依据（决定了默认顺序）：引擎 C API 的注释写着
+//   `engine_set_render_target_iosurface` —— "Platform: macOS only"，
+// 且 `engine_api.cpp:1906` 会回 "IOSurface render target is only supported on macOS"。
+// 所以 iOS 上 A 通路**当前未实现**：这里会先试 A，**失败就明确记一条日志并
+// 自动降级到 B**，并且在二者切换时打印原因 —— 这条日志就是后续决定
+// 「要不要给 iOS 补 IOSurface 通路」的依据。
+
+import 'dart:async';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_engine_bridge/flutter_engine_bridge.dart';
+
+import 'debug_log.dart';
+import 'game_root.dart';
+
+enum FramePath {
+  /// 尚未确定
+  unknown,
+
+  /// IOSurface 零拷贝
+  iosurface,
+
+  /// CPU 回读
+  cpuReadback,
+
+  /// 两条都不通（引擎没起来或插件不可用）
+  unavailable,
+}
+
+class EngineController extends ChangeNotifier {
+  EngineController({FlutterEngineBridge? bridge})
+      : _bridge = bridge ?? FlutterEngineBridge();
+
+  final FlutterEngineBridge _bridge;
+
+  int? _textureId;
+  int _surfaceWidth = 1280;
+  int _surfaceHeight = 720;
+  FramePath _framePath = FramePath.unknown;
+  Timer? _tickTimer;
+  bool _tickInFlight = false;
+  int _tickCount = 0;
+  int? _lastFrameSerial;
+  bool _started = false;
+  bool _startupSucceeded = false;
+  String _status = '未启动';
+  String _rendererInfo = '';
+  String _backend = '';
+
+  int? get textureId => _textureId;
+  FramePath get framePath => _framePath;
+  String get status => _status;
+  String get rendererInfo => _rendererInfo;
+  String get backend => _backend;
+  bool get startupSucceeded => _startupSucceeded;
+  int get surfaceWidth => _surfaceWidth;
+  int get surfaceHeight => _surfaceHeight;
+  bool get isFfiAvailable => _bridge.isFfiAvailable;
+  String get ffiInitializationError => _bridge.ffiInitializationError;
+
+  void _setStatus(String value) {
+    _status = value;
+    notifyListeners();
+  }
+
+  // ---- 生命周期 ----------------------------------------------------------
+
+  /// 启动引擎并打开游戏。任何一步失败都留下可读日志，不会静默。
+  Future<bool> start({
+    required GameRoot root,
+    required String documentsPath,
+    required String cachePath,
+    required ui.Size viewSize,
+    int fps = 60,
+  }) async {
+    if (_started) {
+      DLog.w('engine', '已经在运行，忽略重复的 start()');
+      return _startupSucceeded;
+    }
+    _started = true;
+
+    // 0) FFI 是否可用：不可用时几乎都是构建期没把引擎静态库链进 App
+    DLog.i('engine', 'FFI 可用=${_bridge.isFfiAvailable} '
+        '初始化错误="${_bridge.ffiInitializationError}"');
+    if (!_bridge.isFfiAvailable) {
+      _framePath = FramePath.unavailable;
+      _setStatus('引擎不可用（FFI 未初始化）');
+      DLog.e('engine', '引擎 FFI 不可用，后续步骤无法继续。'
+          '常见原因：引擎静态库未链接进 App（见 tools/build_engine.sh）');
+      return false;
+    }
+
+    try {
+      final apiVersion = await _bridge.engineRuntimeApiVersion();
+      _backend = await _bridge.getBackendDescription();
+      _rendererInfo = _bridge.engineGetRendererInfo();
+      DLog.i('engine', 'API 版本=0x${apiVersion.toRadixString(16)} '
+          '后端="$_backend" 渲染器="$_rendererInfo"');
+
+      // 1) 创建引擎。可写目录必须是 Documents —— 包内是只读的，
+      //    存档/临时展开都会写在这里。
+      final createResult = await _bridge.engineCreate(
+        writablePath: documentsPath,
+        cachePath: cachePath,
+      );
+      DLog.i('engine', 'engine_create 返回=$createResult '
+          '${createResult == 0 ? "OK" : _lastErrorSuffix()}');
+
+      // 2) 设定逻辑分辨率（引擎按这个尺寸合成画面；输入坐标也用它换算）
+      _surfaceWidth = viewSize.width.round().clamp(1, 8192);
+      _surfaceHeight = viewSize.height.round().clamp(1, 8192);
+      final sizeResult = await _bridge.engineSetSurfaceSize(
+        width: _surfaceWidth,
+        height: _surfaceHeight,
+      );
+      DLog.i('engine', 'engine_set_surface_size($_surfaceWidth, $_surfaceHeight) '
+          '返回=$sizeResult');
+
+      // 3) 打开游戏目录：KiriKiri 会自动读取同级的 data.xp3 与包外
+      //    patch.tjs / xp3filter.tjs，所以这里传**目录**而不是某个 xp3。
+      final openResult = await _bridge.engineOpenGameAsync(root.path!);
+      DLog.i('engine', 'engine_open_game_async("${root.path}") 返回=$openResult '
+          '${openResult == 0 ? "OK" : _lastErrorSuffix()}');
+      await _drainEngineLogs('open');
+
+      // 4) 等启动状态收敛，并持续把引擎日志搬进来
+      _startupSucceeded = await _awaitStartup();
+      if (!_startupSucceeded) {
+        _framePath = FramePath.unavailable;
+        _setStatus('引擎启动失败');
+        DLog.e('engine', '启动未成功，已放弃创建渲染面。'
+            '请对照上面的引擎日志定位（脚本报错 / 资源缺失 / 滤镜异常）');
+        return false;
+      }
+
+      // 5) 建立渲染面 + 起 tick 循环
+      await _setupPresentation();
+      _startTickLoop(fps);
+      _setStatus('运行中（${_framePath.name}）');
+      DLog.i('engine', '启动完成：帧通路=${_framePath.name} '
+          '纹理=${_textureId ?? "(无)"} 分辨率=${_surfaceWidth}x$_surfaceHeight');
+      return true;
+    } catch (err, stack) {
+      _framePath = FramePath.unavailable;
+      _setStatus('启动异常');
+      DLog.e('engine', '启动过程抛出异常', err, stack);
+      return false;
+    }
+  }
+
+  /// 轮询启动状态直到 succeeded / failed / 超时。
+  Future<bool> _awaitStartup({Duration timeout = const Duration(seconds: 30)}) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      final state = await _bridge.engineGetStartupState();
+      await _drainEngineLogs('startup');
+      switch (state) {
+        case kEngineStartupStateSucceeded:
+          DLog.i('engine', '启动状态=成功');
+          return true;
+        case kEngineStartupStateFailed:
+          DLog.e('engine', '启动状态=失败${_lastErrorSuffix()}');
+          return false;
+        case kEngineStartupStateRunning:
+        case kEngineStartupStateIdle:
+        default:
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+    }
+    DLog.e('engine', '等待启动状态超时（${timeout.inSeconds}s）'
+        '—— 引擎可能卡在资源加载，见上面的引擎日志');
+    return false;
+  }
+
+  /// 建立渲染面：先试 IOSurface（零拷贝），失败则明确降级到 CPU 回读。
+  Future<void> _setupPresentation() async {
+    // 通路 A：IOSurface
+    try {
+      final surface = await _bridge.createIOSurfaceTexture(
+        width: _surfaceWidth,
+        height: _surfaceHeight,
+      );
+      if (surface != null) {
+        final textureId = surface['textureId'] as int?;
+        final iosurfaceId = surface['ioSurfaceID'] as int?;
+        if (textureId != null && iosurfaceId != null) {
+          final attach = await _bridge.engineSetRenderTargetIOSurface(
+            iosurfaceId: iosurfaceId,
+            width: _surfaceWidth,
+            height: _surfaceHeight,
+          );
+          if (attach == 0) {
+            _textureId = textureId;
+            _framePath = FramePath.iosurface;
+            DLog.i('engine', '帧通路=I OSURFACE 零拷贝 纹理=$textureId '
+                'IOSurfaceID=$iosurfaceId');
+            notifyListeners();
+            return;
+          }
+          DLog.w('engine', 'engine_set_render_target_iosurface 返回=$attach'
+              '${_lastErrorSuffix()} —— 降级到 CPU 回读');
+          await _bridge.disposeIOSurfaceTexture(textureId: textureId);
+        } else {
+          DLog.w('engine', 'createIOSurfaceTexture 返回字段不全：$surface');
+        }
+      } else {
+        DLog.w('engine', 'createIOSurfaceTexture 返回 null —— 降级到 CPU 回读');
+      }
+    } catch (err) {
+      DLog.w('engine', 'IOSurface 通路不可用（$err）—— 降级到 CPU 回读');
+    }
+
+    // 通路 B：CPU 回读
+    final textureId = await _bridge.createTexture(
+      width: _surfaceWidth,
+      height: _surfaceHeight,
+    );
+    if (textureId == null) {
+      _framePath = FramePath.unavailable;
+      DLog.e('engine', 'createTexture 也失败，画面无处可放：'
+          '${_bridge.ffiInitializationError}');
+      return;
+    }
+    _textureId = textureId;
+    _framePath = FramePath.cpuReadback;
+    DLog.i('engine', '帧通路=CPU 回读 纹理=$textureId '
+        '（提醒：iOS 上零拷贝通路当前未实现，见 engine_api.cpp "macOS only"）');
+    notifyListeners();
+  }
+
+  void _startTickLoop(int fps) {
+    final interval = Duration(microseconds: (1000000 / fps).round());
+    DLog.i('engine', '启动 tick 循环：${fps}fps 间隔=${interval.inMicroseconds}us');
+    _tickTimer?.cancel();
+    _tickTimer = Timer.periodic(interval, (_) => unawaited(_tick()));
+  }
+
+  Future<void> _tick() async {
+    // 引擎调用是异步的：上一帧还没回来就跳过，避免积压把内存打爆
+    if (_tickInFlight) return;
+    _tickInFlight = true;
+    try {
+      final deltaMs = (1000 / 60).round();
+      final tickResult = await _bridge.engineTick(deltaMs: deltaMs);
+      _tickCount++;
+      if (tickResult != 0 && _tickCount % 120 == 0) {
+        DLog.w('engine', 'engine_tick 返回=$tickResult${_lastErrorSuffix()}');
+      }
+      await _presentFrame();
+      if (_tickCount % 600 == 0) await _logPeriodicStats();
+    } catch (err, stack) {
+      DLog.e('engine', 'tick 循环异常，已停止循环', err, stack);
+      _tickTimer?.cancel();
+    } finally {
+      _tickInFlight = false;
+    }
+  }
+
+  Future<void> _presentFrame() async {
+    switch (_framePath) {
+      case FramePath.iosurface:
+        final hasNewFrame = await _bridge.engineGetFrameRenderedFlag();
+        if (hasNewFrame && _textureId != null) {
+          await _bridge.notifyFrameAvailable(textureId: _textureId!);
+        }
+      case FramePath.cpuReadback:
+        final desc = await _bridge.engineGetFrameDesc();
+        if (desc != null) {
+          // 引擎可能按自己的逻辑分辨率出帧，这里以它为准修正坐标换算基准
+          if (desc.width > 0 && desc.height > 0 &&
+              (desc.width != _surfaceWidth || desc.height != _surfaceHeight)) {
+            DLog.i('engine', '引擎出帧尺寸 ${desc.width}x${desc.height} '
+                '与请求的 $_surfaceWidth x $_surfaceHeight 不同，已以其为准');
+            _surfaceWidth = desc.width;
+            _surfaceHeight = desc.height;
+            notifyListeners();
+          }
+          _lastFrameSerial = desc.frameSerial;
+        }
+        final rgba = await _bridge.engineReadFrameRgba();
+        if (rgba == null || rgba.isEmpty || _textureId == null) return;
+        final rowBytes = _surfaceWidth * 4;
+        if (rgba.length < rowBytes * _surfaceHeight) {
+          // 长度不够说明引擎还没真正出帧，属于正常过渡态
+          return;
+        }
+        await _bridge.updateTextureRgba(
+          textureId: _textureId!,
+          rgba: rgba,
+          width: _surfaceWidth,
+          height: _surfaceHeight,
+          rowBytes: rowBytes,
+        );
+      case FramePath.unavailable:
+      case FramePath.unknown:
+        return;
+    }
+  }
+
+  Future<void> _logPeriodicStats() async {
+    final stats = await _bridge.engineGetMemoryStats();
+    DLog.d('engine', 'tick=$_tickCount 帧号=$_lastFrameSerial '
+        '通路=${_framePath.name} 内存=${stats?.selfUsedMb ?? "?"}MB '
+        '图形缓存=${stats?.graphicCacheBytes ?? 0}B '
+        'XP3段缓存=${stats?.xp3SegmentCacheBytes ?? 0}B');
+  }
+
+  /// 把引擎自己的启动日志逐行并进我们的日志（这是排查最有力的一手材料）。
+  Future<void> _drainEngineLogs(String phase) async {
+    try {
+      final text = await _bridge.engineDrainStartupLogs();
+      if (text.trim().isEmpty) return;
+      DLog.block('engine:$phase', text);
+    } catch (err) {
+      DLog.w('engine', '读取引擎日志失败：$err');
+    }
+  }
+
+  /// 主动拉一次引擎日志（面板里「刷新引擎日志」用）。
+  Future<void> pumpEngineLogs() => _drainEngineLogs('manual');
+
+  // ---- 输入 --------------------------------------------------------------
+
+  /// 把控件内的坐标换算成引擎逻辑坐标（保持宽高比，居中留边）。
+  ui.Offset _toEngineSpace(ui.Offset local, ui.Size widgetSize) {
+    if (widgetSize.width <= 0 || widgetSize.height <= 0) return local;
+    final scale = (widgetSize.width / _surfaceWidth)
+        .clamp(double.negativeInfinity, double.infinity);
+    final scaleY = widgetSize.height / _surfaceHeight;
+    final uniform = scale < scaleY ? scale : scaleY;
+    final drawnWidth = _surfaceWidth * uniform;
+    final drawnHeight = _surfaceHeight * uniform;
+    final offsetX = (widgetSize.width - drawnWidth) / 2;
+    final offsetY = (widgetSize.height - drawnHeight) / 2;
+    return ui.Offset(
+      ((local.dx - offsetX) / uniform).clamp(0, _surfaceWidth.toDouble()),
+      ((local.dy - offsetY) / uniform).clamp(0, _surfaceHeight.toDouble()),
+    );
+  }
+
+  Future<void> pointerDown(ui.Offset local, ui.Size widgetSize) async {
+    final point = _toEngineSpace(local, widgetSize);
+    DLog.t('input', 'pointerDown 控件=$local → 引擎=(${point.dx.toStringAsFixed(1)},'
+        '${point.dy.toStringAsFixed(1)})');
+    await _bridge.engineSendInput(EngineInputEventData(
+      type: kEngineInputEventPointerDown,
+      x: point.dx,
+      y: point.dy,
+      button: 1,
+    ));
+  }
+
+  Future<void> pointerMove(ui.Offset local, ui.Size widgetSize) async {
+    final point = _toEngineSpace(local, widgetSize);
+    DLog.t('input', 'pointerMove → (${point.dx.toStringAsFixed(1)},'
+        '${point.dy.toStringAsFixed(1)})');
+    await _bridge.engineSendInput(EngineInputEventData(
+      type: kEngineInputEventPointerMove,
+      x: point.dx,
+      y: point.dy,
+    ));
+  }
+
+  Future<void> pointerUp(ui.Offset local, ui.Size widgetSize) async {
+    final point = _toEngineSpace(local, widgetSize);
+    DLog.t('input', 'pointerUp → (${point.dx.toStringAsFixed(1)},'
+        '${point.dy.toStringAsFixed(1)})');
+    await _bridge.engineSendInput(EngineInputEventData(
+      type: kEngineInputEventPointerUp,
+      x: point.dx,
+      y: point.dy,
+      button: 1,
+    ));
+  }
+
+  /// 引擎理解的「返回」（相当于键盘 Esc / 右键菜单），VN 里用于呼出系统菜单。
+  Future<void> sendBack() async {
+    DLog.i('input', '发送 Back 事件（呼出引擎菜单/取消）');
+    await _bridge.engineSendInput(
+      const EngineInputEventData(type: kEngineInputEventBack),
+    );
+  }
+
+  Future<void> pause() async {
+    DLog.i('engine', 'pause');
+    await _bridge.enginePause();
+    _tickTimer?.cancel();
+  }
+
+  Future<void> resume() async {
+    DLog.i('engine', 'resume');
+    await _bridge.engineResume();
+    _startTickLoop(60);
+  }
+
+  // ---- 收尾 --------------------------------------------------------------
+
+  Future<void> stop() async {
+    DLog.i('engine', '停止引擎');
+    _tickTimer?.cancel();
+    _tickTimer = null;
+    if (_textureId != null) {
+      if (_framePath == FramePath.iosurface) {
+        await _bridge.disposeIOSurfaceTexture(textureId: _textureId!);
+      } else {
+        await _bridge.disposeTexture(textureId: _textureId!);
+      }
+      _textureId = null;
+    }
+    await _bridge.engineDestroy();
+    _started = false;
+    _startupSucceeded = false;
+    _framePath = FramePath.unknown;
+    _setStatus('已停止');
+  }
+
+  String _lastErrorSuffix() {
+    final message = _bridge.engineGetLastError();
+    return message.isEmpty ? '' : '（引擎自述：$message）';
+  }
+
+  @override
+  void dispose() {
+    _tickTimer?.cancel();
+    super.dispose();
+  }
+}
+
+/// 便于在不引入 `dart:async` 的地方调用。
+void unawaited(Future<void> future) {
+  future.catchError((Object err) => DLog.e('async', '未捕获的异步错误', err));
+}
+
+/// 由 Uint8List → ui.Image 的备用通路（当前未启用，保留给未来的截图功能）。
+Future<ui.Image> decodeRgbaToImage(
+  Uint8List rgba,
+  int width,
+  int height,
+) async {
+  final completer = Completer<ui.Image>();
+  ui.decodeImageFromPixels(
+    rgba,
+    width,
+    height,
+    ui.PixelFormat.rgba8888,
+    completer.complete,
+  );
+  return completer.future;
+}

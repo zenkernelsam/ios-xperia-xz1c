@@ -1,0 +1,41 @@
+name: witchontheholynight
+description: "《魔法使之夜》(KiriKiri Z / XP3) 单游戏 iOS 运行壳，用于 LiveContainer。"
+publish_to: 'none'
+
+# 版本号与构建号会由 tools/build_ipa.sh 在打包阶段改写（未签名产物改 Info.plist 安全）。
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+
+  # 取 Documents 路径：日志与存档都写在这里。
+  # 注意 LiveContainer 下同样返回被虚拟化的容器路径，测试过没问题。
+  path_provider: ^2.1.4
+
+  # KrKr2 引擎桥：MethodChannel（纹理/原生面）+ FFI（引擎 C API）。
+  #
+  # 为什么是 path 依赖而不是 pub 包：这个插件与引擎 C API（engine_api.h）是
+  # 同一个仓库里的东西，必须成对升级。路径指向 app/plugins/ 下的符号链接，
+  # 由 tools/fetch_engine.sh 创建到引擎源码 checkout（默认 _ref/KrKr2-Next）。
+  # 这样 pubspec 保持稳定，同时兼容「引擎放别处」的用法。
+  flutter_engine_bridge:
+    path: plugins/flutter_engine_bridge
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+
+  # 注意：**游戏资源不放 assets**。
+  # 1.04 GiB 的 .xp3 走 assets 会让 Flutter 打包时把它们塞进 AssetManifest 并额外
+  # 复制一份；本项目改用「包内 game/ 目录 + Documents/game 目录」双路径方案
+  # （见 lib/game_root.dart），由 tools/build_ipa.sh 决定哪份进包。

@@ -1,0 +1,178 @@
+#!/bin/bash
+# =============================================================================
+# WitchOnTheHolyNight iOS · 编译引擎（macOS / iOS）
+# -----------------------------------------------------------------------------
+# 作者：Qoder（AI 协作），需求方：ciscohe
+# 变更：初版 —— 把引擎编译与「产物落到哪」固化成两条命令。
+#
+# 关键背景（决定了这个脚本为什么要做两件很不一样的事）
+# --------------------------------------------------
+#   · **macOS**：引擎产出 `libengine_api.dylib`（动态库），由 App 在运行时加载，
+#     打包时需要拷进 .app/Frameworks 并 ad-hoc 重签名 —— 所以这里只负责编出来，
+#     拷进包的动作在 tools/build_app.sh。
+#   · **iOS**：引擎产出**静态库**，必须**合并**成两个 .a 交给 CocoaPods 链接
+#     （见插件 podspec 的 vendored_libraries）：
+#        libengine_project.a  引擎自身代码（且要 -force_load，保证静态初始化器都跑）
+#        libengine_vendors.a  第三方（vcpkg）库
+#     这个「合并 + 去重」的规则不是我拍的，而是照搬引擎自带的
+#     `build/build_ios.sh`（它踩过重复符号的坑，排除表里有注释说明）。
+#     直接调它的脚本会连带编译它自己的 Flutter 示例 App，所以这里只抽取引擎部分。
+#
+# 依赖工具（都不装到系统里，全部在工作区内）：
+#   cmake（系统）+ ninja（工作区自建，见 _ref/ninja-src）
+#   vcpkg（工作区 _ref/vcpkg，见 tools/setup_toolchain.sh）
+#
+# 用法
+#   ./tools/build_engine.sh macos [debug|release]   # 默认 release
+#   ./tools/build_engine.sh ios   [debug|release]
+# 环境变量
+#   JOBS=8            并行任务数
+#   VCPKG_ROOT=...    覆盖 vcpkg 位置
+# =============================================================================
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ENGINE_DIR="${ENGINE_DIR:-$ROOT/_ref/KrKr2-Next}"
+LOG_DIR="$ROOT/work/logs"
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+
+PLATFORM="${1:-}"
+BUILD_TYPE="${2:-release}"
+
+log() { printf '\033[1m==> %s\033[0m\n' "$*"; }
+die() { printf '\033[31m[ERROR] %s\033[0m\n' "$*" >&2; exit 1; }
+
+case "$PLATFORM" in
+  macos|ios) ;;
+  *) die "用法：$0 <macos|ios> [debug|release]" ;;
+esac
+case "$BUILD_TYPE" in
+  debug|release) ;;
+  *) die "构建类型只能是 debug 或 release（收到：$BUILD_TYPE）" ;;
+esac
+
+[ -d "$ENGINE_DIR" ] || die "找不到引擎目录：$ENGINE_DIR（先跑 ./tools/fetch_engine.sh）"
+
+# --- 工具链定位（优先工作区内自建，避免污染系统）-------------------------------
+if [ -x "$ROOT/_ref/ninja-src/ninja" ]; then
+  export PATH="$ROOT/_ref/ninja-src:$PATH"
+fi
+command -v ninja >/dev/null 2>&1 || die "找不到 ninja。可执行：cd _ref && git clone https://github.com/ninja-build/ninja ninja-src && cd ninja-src && python3 configure.py --bootstrap"
+
+if [ -z "${VCPKG_ROOT:-}" ]; then
+  if [ -d "$ROOT/_ref/vcpkg" ]; then
+    VCPKG_ROOT="$ROOT/_ref/vcpkg"
+  else
+    die "未设置 VCPKG_ROOT，且 $ROOT/_ref/vcpkg 不存在（先跑 ./tools/setup_toolchain.sh）"
+  fi
+fi
+export VCPKG_ROOT
+[ -x "$VCPKG_ROOT/vcpkg" ] || die "vcpkg 未 bootstrap：$VCPKG_ROOT/vcpkg"
+
+# 本机 xcode-select 指向 CommandLineTools，涉及 Xcode 的命令都要显式指定
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+
+if [ "$PLATFORM" = "macos" ]; then
+  CAP="$(printf '%s' "${BUILD_TYPE:0:1}" | tr '[:lower:]' '[:upper:]')${BUILD_TYPE:1}"
+  CONFIG_PRESET="MacOS $CAP Config"
+  BUILD_PRESET="MacOS $CAP Build"
+  BUILD_DIR="$ENGINE_DIR/out/macos/$BUILD_TYPE"
+  ARTIFACT="$BUILD_DIR/bridge/engine_api/libengine_api.dylib"
+else
+  CAP="$(printf '%s' "${BUILD_TYPE:0:1}" | tr '[:lower:]' '[:upper:]')${BUILD_TYPE:1}"
+  CONFIG_PRESET="iOS $CAP Config"
+  BUILD_PRESET="iOS $CAP Build"
+  BUILD_DIR="$ENGINE_DIR/out/ios/$BUILD_TYPE"
+  ARTIFACT="$BUILD_DIR/bridge/engine_api/libengine_api.a"
+fi
+
+mkdir -p "$LOG_DIR"
+LOG="$LOG_DIR/engine_${PLATFORM}_${BUILD_TYPE}.log"
+
+log "平台=$PLATFORM 类型=$BUILD_TYPE 并行=$JOBS"
+log "VCPKG_ROOT=$VCPKG_ROOT"
+log "引擎目录=$ENGINE_DIR"
+log "日志=$LOG"
+
+cd "$ENGINE_DIR"
+
+if [ ! -f "$BUILD_DIR/build.ninja" ]; then
+  log "配置 CMake（preset：$CONFIG_PRESET，首次会触发 vcpkg 编译全部依赖，耗时很长）"
+  # ENABLE_TESTS/BUILD_TOOLS 关掉：验证阶段只要引擎本体
+  cmake --preset "$CONFIG_PRESET" -DENABLE_TESTS=OFF -DBUILD_TOOLS=OFF 2>&1 | tee "$LOG"
+else
+  log "构建目录已配置，跳过 configure"
+fi
+
+log "开始编译（日志追加到 $LOG）"
+cmake --build --preset "$BUILD_PRESET" -- -j"$JOBS" 2>&1 | tee -a "$LOG"
+
+[ -f "$ARTIFACT" ] || die "编译结束但找不到产物：$ARTIFACT（见 $LOG）"
+log "引擎产物就绪：$ARTIFACT ($(du -h "$ARTIFACT" | cut -f1))"
+
+# --- iOS：合并静态库交给插件 ---------------------------------------------------
+if [ "$PLATFORM" = "ios" ]; then
+  PLUGIN_LIBS="$ENGINE_DIR/bridge/flutter_engine_bridge/ios/Libs"
+  mkdir -p "$PLUGIN_LIBS"
+  TMP="$(mktemp -d)"
+  trap 'rm -rf "$TMP"' EXIT
+
+  log "收集引擎自身静态库（排除 vcpkg 与 plugins 顶层，规则同 build_ios.sh）"
+  PROJECT_LIBS=()
+  while IFS= read -r -d '' lib; do
+    PROJECT_LIBS+=("$lib")
+  done < <(find "$BUILD_DIR" -name "*.a" \
+             -not -path "*/vcpkg_installed/*" \
+             -not -path "*/cpp/plugins/*" -print0)
+  [ ${#PROJECT_LIBS[@]} -gt 0 ] || die "没找到任何引擎静态库，编译可能没真正产出"
+  log "  引擎库 ${#PROJECT_LIBS[@]} 个"
+
+  libtool -static -o "$TMP/base.a" "${PROJECT_LIBS[@]}"
+  ar t "$TMP/base.a" | sort -u > "$TMP/objs.txt"
+
+  # 深层插件子库（如 psdparse）里可能有不在 base 里的唯一 .o —— 必须补进来
+  UNIQUE_OBJS=()
+  while IFS= read -r -d '' sublib; do
+    dir="$TMP/x_$(basename "$sublib" .a)"
+    mkdir -p "$dir"
+    (cd "$dir" && ar x "$sublib")
+    for obj in "$dir"/*.o; do
+      [ -f "$obj" ] || continue
+      name="$(basename "$obj")"
+      if ! grep -qx "$name" "$TMP/objs.txt"; then
+        UNIQUE_OBJS+=("$obj")
+      fi
+    done
+  done < <(find "$BUILD_DIR/cpp/plugins" -mindepth 3 -name "*.a" -print0 2>/dev/null)
+
+  if [ ${#UNIQUE_OBJS[@]} -gt 0 ]; then
+    log "  插件子库唯一目标文件 ${#UNIQUE_OBJS[@]} 个，一并合并"
+    libtool -static -o "$PLUGIN_LIBS/libengine_project.a" "$TMP/base.a" "${UNIQUE_OBJS[@]}"
+  else
+    cp "$TMP/base.a" "$PLUGIN_LIBS/libengine_project.a"
+  fi
+  log "  → $PLUGIN_LIBS/libengine_project.a"
+
+  # vcpkg 第三方库；排除会导致重复符号的子集库（原脚本注释里的坑）
+  VCPKG_LIB_DIR="$BUILD_DIR/vcpkg_installed/arm64-ios/lib"
+  VCPKG_EXCLUDE='^(libpng\.a|libjpeg\.a|libwebpdecoder\.a|libharfbuzz-subset\.a)$'
+  VCPKG_LIBS=()
+  if [ -d "$VCPKG_LIB_DIR" ]; then
+    while IFS= read -r -d '' lib; do
+      base="$(basename "$lib")"
+      if printf '%s' "$base" | grep -qE "$VCPKG_EXCLUDE"; then
+        log "  跳过重复子集库：$base"
+        continue
+      fi
+      VCPKG_LIBS+=("$lib")
+    done < <(find "$VCPKG_LIB_DIR" -maxdepth 1 -name "*.a" -print0)
+  fi
+  [ ${#VCPKG_LIBS[@]} -gt 0 ] || die "没找到 vcpkg 静态库：$VCPKG_LIB_DIR"
+  log "  第三方库 ${#VCPKG_LIBS[@]} 个"
+  libtool -static -o "$PLUGIN_LIBS/libengine_vendors.a" "${VCPKG_LIBS[@]}"
+  log "  → $PLUGIN_LIBS/libengine_vendors.a"
+
+  log "iOS 引擎库就绪。下一步：./tools/build_app.sh ios"
+else
+  log "macOS 引擎就绪。下一步：./tools/build_app.sh macos（会把 dylib 拷进 .app 并 ad-hoc 签名）"
+fi

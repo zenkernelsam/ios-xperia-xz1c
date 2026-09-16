@@ -16,6 +16,11 @@
 # ---- 第三方引擎源码克隆（KrKr2-Next / krkr2 / krkrsdl2；含 ANGLE，体积巨大）----
 _ref/
 
+# ---- 插件符号链接（由 tools/fetch_engine.sh 生成，指向 _ref/ 里的引擎仓库）----
+# 不入库的理由：它是「生成物」。入库后新克隆的人会得到一个悬空链接；
+# 而一条 fetch_engine.sh 就能正确重建，且能顺便钉住引擎提交。
+app/plugins/
+
 # ---- 解包 / 转码 / 迁移的中间产物 ----
 work/
 

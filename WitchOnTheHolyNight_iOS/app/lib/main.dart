@@ -1,0 +1,465 @@
+// WitchOnTheHolyNight iOS · 单游戏运行壳
+//
+// 作者：Qoder（AI 协作），需求方：ciscohe
+// 变更：初版 —— 一个游戏、一条生命周期、一份可带走的日志。
+//
+// 设计取舍（都为了「真机上出问题能自己查」）
+// ----------------------------------------
+//   1. **资源目录找不到时不做静默兜底**，而是把「找过的每一处 + 各自缺了什么」
+//      逐条列在屏幕上。真机上最常见的情况就是把 lite 包装好却忘了拷资源。
+//   2. **面板常驻但不碍事**：右上角一个半透明入口，点开有引擎状态、帧通路、
+//      日志尾部、以及「复制完整日志 / 重新加载 / 迁移资源」。
+//      出问题时你不用连电脑就能把日志发出来。
+//   3. **full 包给一次性迁移入口**：在还装着内置资源的包时把它拷进 Documents，
+//      之后才能安全地换 lite 包（覆盖安装会整体替换 App 包，包内资源会消失）。
+//   4. **横屏锁定 + 隐藏状态栏**：VN 是横向画面，竖屏会拉伸，旋转会触发重排。
+
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+
+import 'debug_log.dart';
+import 'engine_controller.dart';
+import 'game_root.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  // 横屏 + 沉浸式：先做，避免启动瞬间出现竖屏重排
+  await SystemChrome.setPreferredOrientations([
+    DeviceOrientation.landscapeLeft,
+    DeviceOrientation.landscapeRight,
+  ]);
+  await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+
+  // 日志落 Documents：LiveContainer 下同样适用，且 Files App 里能看到
+  String documentsPath = '';
+  try {
+    final docs = await getApplicationDocumentsDirectory();
+    documentsPath = docs.path;
+    await DLog.init(directory: documentsPath, minLevel: DLogLevel.debug);
+  } catch (err) {
+    // 日志系统本身起不来也要让 App 跑（这里只能打到 stdout）
+    debugPrint('DLog 初始化失败：$err');
+  }
+
+  runApp(WitchApp(documentsPath: documentsPath));
+}
+
+class WitchApp extends StatelessWidget {
+  const WitchApp({super.key, required this.documentsPath});
+
+  final String documentsPath;
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: '魔法使之夜',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF2A2B4A),
+          brightness: Brightness.dark,
+        ),
+        fontFamily: 'Hiragino Sans',
+      ),
+      home: GameShell(documentsPath: documentsPath),
+    );
+  }
+}
+
+class GameShell extends StatefulWidget {
+  const GameShell({super.key, required this.documentsPath});
+
+  final String documentsPath;
+
+  @override
+  State<GameShell> createState() => _GameShellState();
+}
+
+class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
+  final EngineController _engine = EngineController();
+
+  GameRoot? _root;
+  bool _panelOpen = false;
+  bool _booting = true;
+  String _bootNote = '正在定位游戏资源…';
+  String _migrateNote = '';
+  double _migrateProgress = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _engine.addListener(_onEngineChanged);
+    // 首帧之后再启动：需要拿到真实控件尺寸来告诉引擎逻辑分辨率
+    WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_boot()));
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _engine.removeListener(_onEngineChanged);
+    unawaited(_engine.stop());
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // LiveContainer 里切后台会被挂起，恢复时引擎的 tick 必须续上，
+    // 否则回来是「画面不动」而不是黑屏，很容易误判成资源问题。
+    DLog.i('shell', '生命周期=$state');
+    if (state == AppLifecycleState.resumed && _engine.startupSucceeded) {
+      unawaited(_engine.resume());
+    } else if (state == AppLifecycleState.paused && _engine.startupSucceeded) {
+      unawaited(_engine.pause());
+    }
+  }
+
+  void _onEngineChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _boot() async {
+    // 先把需要 context 的东西取完再做异步 —— 否则就是
+    // 「BuildContext across async gaps」，而这里的 size 又正好是启动引擎的入参。
+    final media = MediaQuery.of(context);
+    final viewSize = Size(
+      media.size.width * media.devicePixelRatio,
+      media.size.height * media.devicePixelRatio,
+    );
+    DLog.i('shell', '启动流程开始（Documents=${widget.documentsPath}）');
+    DLog.i('shell', '控件逻辑尺寸=${media.size} dpr=${media.devicePixelRatio} '
+        '→ 引擎像素尺寸=$viewSize');
+    final bundlePath = _bundlePath();
+    DLog.i('shell', 'Bundle 路径=$bundlePath');
+
+    final root = await GameRootResolver.resolve(
+      bundlePath: bundlePath,
+      documentsPath: widget.documentsPath,
+    );
+    if (!mounted) return;
+    setState(() {
+      _root = root;
+      _bootNote = root.describe();
+    });
+
+    if (!root.found) {
+      DLog.e('shell', '资源未找到，进入失败页');
+      setState(() => _booting = false);
+      return;
+    }
+
+    // 缓存目录：引擎展开归档等用途，放 Caches 不占备份体积
+    String cachePath = widget.documentsPath;
+    try {
+      cachePath = (await getApplicationSupportDirectory()).path;
+    } catch (err) {
+      DLog.w('shell', '取 ApplicationSupport 失败，cache 退回 Documents：$err');
+    }
+
+    setState(() => _bootNote = '正在启动引擎…');
+    final ok = await _engine.start(
+      root: root,
+      documentsPath: widget.documentsPath,
+      cachePath: cachePath,
+      viewSize: viewSize,
+    );
+    if (!mounted) return;
+    setState(() {
+      _booting = false;
+      _bootNote = ok ? '运行中' : '引擎启动失败';
+    });
+  }
+
+  /// LiveContainer 会虚拟化 Bundle.main，所以这里能拿到包内路径。
+  String _bundlePath() {
+    final executable = Platform.resolvedExecutable;
+    final marker = '.app/';
+    final index = executable.indexOf(marker);
+    if (index > 0) return executable.substring(0, index + marker.length - 1);
+    return Directory.current.path;
+  }
+
+  Future<void> _migrate() async {
+    final root = _root;
+    if (root == null || root.path == null) return;
+    setState(() {
+      _migrateNote = '迁移中…';
+      _migrateProgress = 0;
+    });
+    final ok = await GameMigrator.migrate(
+      from: root.path!,
+      documentsPath: widget.documentsPath,
+      onProgress: (path, progress) {
+        if (!mounted) return;
+        setState(() {
+          _migrateProgress = progress;
+          _migrateNote = '迁移中 ${(progress * 100).toStringAsFixed(0)}%  $path';
+        });
+      },
+    );
+    if (!mounted) return;
+    setState(() {
+      _migrateNote = ok
+          ? '迁移完成且逐文件校验通过 —— 现在可以安全换精简包了'
+          : '迁移未完成（可重跑续传，见日志）';
+      _migrateProgress = 1;
+    });
+  }
+
+  Future<void> _reload() async {
+    DLog.i('shell', '用户触发重新加载');
+    await _engine.stop();
+    setState(() {
+      _booting = true;
+      _bootNote = '正在重新加载…';
+    });
+    await _boot();
+  }
+
+  // ---- UI ----------------------------------------------------------------
+
+  @override
+  Widget build(BuildContext context) {
+    final root = _root;
+    final textureId = _engine.textureId;
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        children: [
+          Positioned.fill(child: _buildStage(textureId)),
+          if (!_booting && textureId == null) Positioned.fill(child: _buildFailurePage(root)),
+          if (_booting) Positioned.fill(child: _buildBootingPage()),
+          Positioned(top: 8, right: 8, child: _buildPanelEntry()),
+          if (_panelOpen) Positioned(top: 44, right: 8, bottom: 8, width: 420, child: _buildPanel(root)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStage(int? textureId) {
+    if (textureId == null) return const SizedBox.expand();
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final size = Size(constraints.maxWidth, constraints.maxHeight);
+        return Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: (event) => unawaited(_engine.pointerDown(event.localPosition, size)),
+          onPointerMove: (event) => unawaited(_engine.pointerMove(event.localPosition, size)),
+          onPointerUp: (event) => unawaited(_engine.pointerUp(event.localPosition, size)),
+          child: FittedBox(
+            fit: BoxFit.contain,
+            child: SizedBox(
+              width: _engine.surfaceWidth.toDouble(),
+              height: _engine.surfaceHeight.toDouble(),
+              child: Texture(textureId: textureId),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildBootingPage() {
+    return Container(
+      color: Colors.black,
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const CircularProgressIndicator(),
+          const SizedBox(height: 16),
+          Text(_bootNote, style: const TextStyle(color: Colors.white70)),
+        ],
+      ),
+    );
+  }
+
+  /// 失败页：把「找过哪些路径、各处缺什么」原样列出来 —— 这是不连电脑也能自查的关键。
+  Widget _buildFailurePage(GameRoot? root) {
+    final searched = root?.searched ?? const <String>[];
+    return Container(
+      color: const Color(0xFF14060A),
+      padding: const EdgeInsets.all(24),
+      child: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('游戏资源未就绪', style: TextStyle(color: Colors.redAccent, fontSize: 22)),
+            const SizedBox(height: 8),
+            Text('引擎状态：${_engine.status}', style: const TextStyle(color: Colors.white70)),
+            Text('FFI 可用：${_engine.isFfiAvailable}'
+                '${_engine.isFfiAvailable ? '' : '  (${_engine.ffiInitializationError})'}',
+                style: const TextStyle(color: Colors.white70)),
+            const SizedBox(height: 16),
+            const Text('已搜索的位置：', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+            for (final path in searched)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text('· $path', style: const TextStyle(color: Colors.white54, fontSize: 12)),
+              ),
+            const SizedBox(height: 16),
+            const Text('缺失详情：', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+            for (final item in (root?.missing ?? const <String>[]))
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text('· $item', style: const TextStyle(color: Colors.orangeAccent, fontSize: 12)),
+              ),
+            const SizedBox(height: 16),
+            const Text(
+              '把资源放到 Documents/game/ 即可（8 个 .xp3 与 patch.tjs、xp3filter.tjs、plugin/ 同级）。\n'
+              'Files App → 我的 iPhone → 本应用 → 直接拖入 game 文件夹。',
+              style: TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                FilledButton(onPressed: _reload, child: const Text('重新加载')),
+                const SizedBox(width: 12),
+                FilledButton(
+                  onPressed: () => setState(() => _panelOpen = true),
+                  child: const Text('查看日志'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPanelEntry() {
+    return Material(
+      color: Colors.white10,
+      borderRadius: BorderRadius.circular(6),
+      child: InkWell(
+        onTap: () => setState(() => _panelOpen = !_panelOpen),
+        child: const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          child: Icon(Icons.tune, size: 18, color: Colors.white70),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPanel(GameRoot? root) {
+    final lines = DLog.tail(160);
+    final root2 = root;
+    final canMigrate = root2 != null && root2.path != null && GameMigrator.shouldOffer(root2, widget.documentsPath);
+    return Material(
+      color: Colors.black.withValues(alpha: 0.88),
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Expanded(
+                  child: Text('魔法使之夜 · 运行面板',
+                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                ),
+                IconButton(
+                  tooltip: '关闭',
+                  onPressed: () => setState(() => _panelOpen = false),
+                  icon: const Icon(Icons.close, size: 18, color: Colors.white54),
+                ),
+              ],
+            ),
+            _kv('状态', _engine.status),
+            _kv('资源', root2?.describe() ?? '(未解析)'),
+            _kv('帧通路', _engine.framePath.name),
+            _kv('分辨率', '${_engine.surfaceWidth} x ${_engine.surfaceHeight}'),
+            _kv('后端/渲染器', '${_engine.backend} / ${_engine.rendererInfo}'),
+            _kv('日志级别', DLog.instance.minLevel.name),
+            if (_migrateNote.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(_migrateNote, style: const TextStyle(color: Colors.lightGreenAccent, fontSize: 11)),
+              if (_migrateProgress > 0 && _migrateProgress < 1)
+                LinearProgressIndicator(value: _migrateProgress),
+            ],
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.tonal(onPressed: _reload, child: const Text('重新加载')),
+                FilledButton.tonal(
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(text: await DLog.readAll()));
+                    if (mounted) setState(() => _migrateNote = '完整日志已复制到剪贴板');
+                  },
+                  child: const Text('复制完整日志'),
+                ),
+                FilledButton.tonal(
+                  onPressed: () => unawaited(_engine.pumpEngineLogs()),
+                  child: const Text('刷新引擎日志'),
+                ),
+                FilledButton.tonal(
+                  onPressed: () => unawaited(_engine.sendBack()),
+                  child: const Text('发送返回键'),
+                ),
+                FilledButton.tonal(
+                  onPressed: () {
+                    DLog.setMinLevel(
+                      DLog.instance.minLevel == DLogLevel.trace ? DLogLevel.debug : DLogLevel.trace,
+                    );
+                    setState(() {});
+                  },
+                  child: Text(DLog.instance.minLevel == DLogLevel.trace ? '关闭 trace' : '打开 trace'),
+                ),
+                if (canMigrate)
+                  FilledButton.tonal(onPressed: _migrate, child: const Text('迁移资源到 Documents')),
+              ],
+            ),
+            const SizedBox(height: 8),
+            const Text('日志尾部（完整内容见 Documents 下的日志文件）',
+                style: TextStyle(color: Colors.white54, fontSize: 11)),
+            const SizedBox(height: 4),
+            Expanded(
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: Colors.black45,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: SingleChildScrollView(
+                  reverse: true,
+                  child: Text(
+                    lines.join('\n'),
+                    style: const TextStyle(color: Colors.white70, fontSize: 10, fontFamily: 'Menlo'),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _kv(String key, String value) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 78,
+            child: Text(key, style: const TextStyle(color: Colors.white54, fontSize: 11)),
+          ),
+          Expanded(
+            child: Text(value, style: const TextStyle(color: Colors.white, fontSize: 11)),
+          ),
+        ],
+      ),
+    );
+  }
+}

@@ -1,0 +1,25 @@
+# 分析器配置
+#
+# 作者：Qoder（AI 协作），需求方：ciscohe
+# 变更：初版 —— 把「引擎插件」从分析范围里排除。
+#
+# 为什么要排除 plugins/：
+#   `plugins/flutter_engine_bridge` 是指向引擎仓库（_ref/KrKr2-Next/bridge/...）
+#   的**符号链接**，属于第三方源码。它自带的 example/ 与 test/ 在本工程里
+#   缺少集成测试依赖（integration_test 等），会报出一堆与本工程无关的错误，
+#   把 `flutter analyze` 的输出淹掉 —— 而我们的排查严重依赖「analyze 全绿」
+#   这个信号来判断自己的代码没问题。
+
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  exclude:
+    # 引擎插件（符号链接到 _ref/KrKr2-Next，第三方代码）
+    - plugins/**
+    # 构建产物
+    - build/**
+
+linter:
+  rules:
+    # 说明：本项目的失败排查极度依赖日志，所以 `print` 在日志模块外的滥用
+    # 仍按默认规则禁止；日志统一走 lib/debug_log.dart。
