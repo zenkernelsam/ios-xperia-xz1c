@@ -649,6 +649,75 @@ def sniff(data: bytes) -> str:
     return "未知(" + data[:8].hex() + ")"
 
 
+def cmd_tft(args) -> int:
+    """解析 `.tft`（TVP 预渲染位图字体）并统计**字形覆盖**。
+
+    为什么这个统计能定案：中文"能不能出字"取决于 `.tft` 里到底有没有中文字形。
+    格式来自引擎自身解析器（`cpp/core/visual/PrerenderedFont.cpp`）：
+
+        [0:22]  签名 "TVP pre-rendered font\\x1a"
+        [22]    Version（0 或 1）
+        [23]    必须为 2（表示 16 位 Unicode）
+        [24]    u32 IndexCount（字形个数）
+        [28]    u32 → ChIndex（IndexCount 个 UTF-16 码元，**已排序**，二分查找用）
+        [32]    u32 → Index（IndexCount × 20 字节的字形条目）
+
+    所以只要读 ChIndex，就能看出它覆盖了哪些 Unicode 区间 —— 
+    包含 CJK 统一表意文字（含中文常用字）还是只有日文假名/汉字。
+    """
+    import collections
+
+    # 取自本作实际剧本里的中文句子（scenario\1-0.ks）：
+    # 「成为这孩子的影子，是在8年前的冬天。」「静谧清晨」「发生的事情」
+    SAMPLE_CN = "成为这孩子的影是在年前的冬天静谧清发事情"
+    arc = Xp3Archive(args.archive, args.filter)
+    matches = arc.find(args.name)
+    if not matches:
+        print(f"找不到条目：{args.name}")
+        return 1
+    for entry in matches[:args.limit or 1]:
+        data = arc.read(entry)
+        if data[:22] != b"TVP pre-rendered font\x1a":
+            print(f"{entry.name}: 不是 .tft（头部 {data[:22]!r}）")
+            continue
+        version, bits = data[22], data[23]
+        count = struct.unpack_from("<I", data, 24)[0]
+        ch_off = struct.unpack_from("<I", data, 28)[0]
+        idx_off = struct.unpack_from("<I", data, 32)[0]
+        if count == 0 or ch_off + count * 2 > len(data):
+            print(f"{entry.name}: 索引异常（count={count} ch_off={ch_off}）")
+            continue
+        chars = struct.unpack_from(f"<{count}H", data, ch_off)
+        aset = set(chars)
+        blocks = (
+            (0x0020, 0x007E, "ASCII"),
+            (0x3000, 0x303F, "CJK 标点"),
+            (0x3040, 0x309F, "平假名"),
+            (0x30A0, 0x30FF, "片假名"),
+            (0x4E00, 0x9FFF, "CJK 统一表意"),
+            (0x3400, 0x4DBF, "CJK 扩展 A"),
+            (0xFF00, 0xFFEF, "半角/全角形式"),
+        )
+        print(f"=== {entry.name} ===")
+        print(f"  版本 {version}  位宽标志 {bits}  字形数 {count}  "
+              f"ChIndex@{ch_off}  Index@{idx_off}  文件 {len(data)} 字节")
+        print(f"  码位范围 U+{min(chars):04X} .. U+{max(chars):04X}  "
+              f"（去重 {len(aset)}）")
+        for lo, hi, label in blocks:
+            n = sum(1 for c in chars if lo <= c <= hi)
+            if n:
+                print(f"    {label:<14} {n}")
+        hit = [c for c in SAMPLE_CN if ord(c) in aset]
+        miss = [c for c in SAMPLE_CN if ord(c) not in aset]
+        print(f"  本作中文样本 {len(SAMPLE_CN)} 字：命中 {len(hit)}（{''.join(hit)}）"
+              f"  缺失 {len(miss)}（{''.join(miss)}）")
+        if not miss:
+            print("  → 结论：该 .tft **包含中文字形**，中文靠它直接渲染（无需字体回退）")
+        else:
+            print("  → 结论：样本字有缺失，需配合字体回退或另有其他 .tft 补位")
+    return 0
+
+
 def cmd_census(args) -> int:
     """按**真实文件头**统计每个归档的内容构成。
 
@@ -876,6 +945,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     p.add_argument("--grep")
     p.add_argument("--limit", type=int)
     p.set_defaults(func=cmd_extract)
+
+    p = sub.add_parser("tft", help="解析 .tft 预渲染字体并统计字形覆盖（判定中文出字路径）")
+    p.add_argument("archive")
+    p.add_argument("name")
+    p.add_argument("--limit", type=int)
+    p.set_defaults(func=cmd_tft)
 
     p = sub.add_parser("census", help="按真实文件头统计内容构成（引擎兼容性矩阵依据）")
     p.add_argument("archives", nargs="+")

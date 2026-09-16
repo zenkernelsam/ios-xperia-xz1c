@@ -241,9 +241,9 @@ TJS_BEGIN_NATIVE_METHOD_DECL(link) {
 并且 `TVPLoadPlugin` 对缺失插件已有既定的打桩先例（`proxyfs.dll`、`gamepad.dll`）。
 所以这句话**无害**；若以后确需其提供的 API，照 `ncbind` 那套加一个同名桩即可。
 
-### 6.2 仍未由源码回答的一个问题
+### 6.2 字体链路（已查清，并得出一个必须做的动作）
 
-`patch.tjs` 末尾把 `Font.mapPrerenderedFont` **覆盖成空函数**：
+`patch.tjs` 末尾把 `Font.mapPrerenderedFont` 覆盖成空函数：
 
 ```tjs
 // for chinese patch
@@ -251,13 +251,49 @@ Plugins.link("kirikiroid2.dll");
 Font.mapPrerenderedFont = function() {};
 ```
 
-而引擎核心是有这个能力的。两种可能：
+这句话到底意味着什么？查两头：
 
-1. 汉化组故意禁掉映射，中文靠**已替换成含中文字形的 `.tft`** 出字；
-2. 该句只是「引擎若无此 API 就先占位」的防御式写法，真正的映射由包里更晚加载的脚本设置。
+**（a）游戏确实在用 `.tft`。** `data.xp3` 解密后，override/kagwindow.override.tjs 里有：
 
-两者对引擎的要求不同（前者要求 `.tft` 渲染，后者要求字体回退），但**都能靠同一次真跑判定**：
-macOS 上跑起来截一张对话框即可——有中文字就是前者，方框/空白就是后者。
+```tjs
+if(historyLayer.font.face == "筑紫明朝D") with(historyLayer.font)
+{
+    .mapPrerenderedFont("筑紫明朝d.tft");
+    .mapPrerenderedFont("筑紫明朝d_rb.tft");   // ruby 用
+}
+```
+
+**（b）但这 30 个 `.tft` 是原版日文字形集，而不是中文集。** 用引擎自己的解析器
+（`core/visual/PrerenderedFont.cpp` 的 `IndexCount/ChIndex/Index` 三段结构）
+逐个读出字形表：
+
+| 统计项 | 结果 |
+|---|---|
+| 字形总数 | **30 个文件全部是 2870**（完全一致） |
+| 构成 | ASCII 95 / CJK 标点 22 / 平假名 87 / 片假名 90 / **CJK 表意 2422** / 全角 94 |
+| 本作中文样本 20 字 | **命中 15，缺失 `为 这 孩 谧 发`** |
+
+`为 / 这 / 孩` 是简体特有的常用字，JIS 字形集里本就没有 —— 若中文正文走 `.tft`，
+这些字会直接显示不出来。所以：
+
+> **中文正文不是靠 `.tft` 出字的，而是靠宿主机提供的 CJK TrueType 字体。**
+> `patch.tjs` 把 `mapPrerenderedFont` 置空，正是为了**强制走 TTF**，
+> 因为那批 `.tft` 根本不含中文字形。
+
+**安卓为什么能显示中文**：Kirikiroid2 的 APK 里带着
+`assets/DroidSansFallback.ttf`（7.2 MB，Apache-2.0），由引擎侧当回退字体用。
+本工程已从游戏自带的 `模拟器/Kirikiroid2_1.3.9.apk` 里核到该文件。
+
+**相应，iOS 侧必须做的一件事**（新发现的硬需求）：
+
+- 随 App 内置一份 **CJK TrueType**（可直接用游戏自带 APK 里那个
+  `DroidSansFallback.ttf`，Apache-2.0，与安卓端表现一致）；
+- 在引擎启动早期把它注册进字体系统（引擎已提供 `System.addFont(path)`：
+  `cpp/plugins/addFont.cpp` → `TVPEnumFontsProc`），或用 `-deffont` 指定默认字体名；
+- 因为游戏脚本里到处是 Windows 字体名（如 `fontFace:"MS ゴシック"`、
+  `"筑紫明朝"`），还必须确认**找不到该名字时会回退到我们注册的 CJK 字体**。
+
+> 这一步风险不高（引擎已有注册接口），但**不做就是方框字**，属于 P0 级别。
 
 ---
 
