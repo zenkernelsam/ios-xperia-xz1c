@@ -98,6 +98,7 @@ else
 
   DEADLINE=$(( $(date +%s) + MAX_WAIT_HOURS * 3600 ))
   POLL=0
+  RESTARTS=0
   while [ ! -f "$ARTIFACT" ]; do
     NOW=$(date +%s)
     if [ "$NOW" -ge "$DEADLINE" ]; then
@@ -107,6 +108,25 @@ else
       break
     fi
     POLL=$((POLL + 1))
+
+    # ★ 关键补充（实测踩到）：构建进程可能早就**死掉**了（例如 gperf 缺 autoconf 导致
+    #   vcpkg 失败退出），而流水线会在那里一直空等到超时。所以每分钟确认一次
+    #   “构建进程是否还活着”，死了且没产物就重启（可续跑），限 3 次。
+    if ! pgrep -f "vcpkg install --triplet arm64-osx" >/dev/null 2>&1 \
+       && ! pgrep -f "cmake --preset MacOS Release Config" >/dev/null 2>&1; then
+      if [ "$RESTARTS" -lt 3 ]; then
+        RESTARTS=$((RESTARTS + 1))
+        say "构建进程已不在且未见产物 —— 第 ${RESTARTS}/3 次重启构建（已编好的包不会重编）"
+        nohup "$ROOT/tools/build_engine.sh" macos release >> "$BUILD_LOG" 2>&1 &
+        sleep 30
+      else
+        say "已重启 3 次仍无产物，停止 —— 需人工看日志：${ENGINE_LOG}"
+        RESULT="失败"
+        FAILURE_STAGE="阶段 A：构建反复失败（已重启 3 次）"
+        break
+      fi
+    fi
+
     # 每 10 分钟记一次心跳：包含安装计数与最新日志行，便于事后判断是否卡住
     if [ $((POLL % 10)) -eq 0 ]; then
       COUNT="$(grep -oE '^Installing [0-9]+/126' "$BUILD_LOG" 2>/dev/null | tail -1)"

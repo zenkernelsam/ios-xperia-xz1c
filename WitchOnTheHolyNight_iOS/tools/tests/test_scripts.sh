@@ -122,6 +122,12 @@ check_arg_reject fetch_engine.sh '未知参数' '--bogus'
 # 把测试变成有副作用且很慢的东西。
 check_arg_reject smoke_macos.sh '找不到 macOS 构建产物' --app /nonexistent/path.app
 check_arg_reject smoke_macos.sh '未知参数' --bogus
+# verify_ipa.sh 特意传一个不存在的路径：否则将来 dist/ 里真有 ipa 时，
+# 这个用例会变成“跑去真的校验一个包”（虽然只读，但期望值就不成立了）。
+check_arg_reject verify_ipa.sh '找不到 IPA' /nonexistent/not-an-ipa.ipa
+check_arg_reject verify_ipa.sh '未知参数' --bogus
+check_arg_reject unattended_night.sh '未知参数' --bogus
+check_arg_reject unattended_night.sh 'max-wait-hours 需要一个数字' --max-wait-hours
 
 # --- 6) fetch_engine.sh 的补丁机制自检逻辑（不联网）----------------------------
 group 'fetch_engine.sh 的“补丁已应用”判定'

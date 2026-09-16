@@ -54,9 +54,11 @@ esac
 [ -d "$ENGINE_DIR" ] || die "找不到引擎目录：${ENGINE_DIR}（先跑 ./tools/fetch_engine.sh）"
 
 # --- 工具链定位（优先工作区内自建，避免污染系统）-------------------------------
-# 把 Homebrew 的两个常见位置补进 PATH：vcpkg 在编某些包（实测 zlib）时需要
-# pkg-config，而它只会在 PATH 上找。缺了会“编到一半才失败”。
-for d in /opt/homebrew/bin /usr/local/bin; do
+# 把 Homebrew 的位置补进 PATH：
+#   · /opt/homebrew/bin：vcpkg 编某些包（实测 zlib）时需要 pkg-config，只会在 PATH 上找；
+#   · libtool 的 gnubin：autotools port 需要 libtoolize，而 Apple 只提供 libtool，
+#     不提供 libtoolize（实测 gperf 就卡在这里，报缺 autoconf/automake）。
+for d in /opt/homebrew/opt/libtool/libexec/gnubin /opt/homebrew/bin /usr/local/bin; do
   case ":$PATH:" in
     *":$d:"*) ;;
     *) [ -d "$d" ] && PATH="$d:$PATH" ;;
@@ -70,6 +72,12 @@ fi
 command -v ninja >/dev/null 2>&1 || die "找不到 ninja。可执行：cd _ref && git clone https://github.com/ninja-build/ninja ninja-src && cd ninja-src && python3 configure.py --bootstrap"
 command -v pkg-config >/dev/null 2>&1 || command -v pkgconf >/dev/null 2>&1 || \
   die "找不到 pkg-config/pkgconf（是 vcpkg 的硬依赖，缺了会在编到一半时失败）。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install pkg-config"
+# autotools 三件套 + libtoolize：vcpkg 的 vcpkg_make_configure 会对 autotools port
+# 跑 autoreconf，缺了就在搬到某个 port 时失败（实测 gperf）。
+command -v autoconf >/dev/null 2>&1 || die "找不到 autoconf（autotools port 必需）。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install autoconf automake autoconf-archive libtool"
+command -v automake >/dev/null 2>&1 || die "找不到 automake。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install autoconf automake autoconf-archive libtool"
+command -v libtoolize >/dev/null 2>&1 || command -v glibtoolize >/dev/null 2>&1 || \
+  die "找不到 libtoolize/glibtoolize。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install libtool（并将 /opt/homebrew/opt/libtool/libexec/gnubin 加入 PATH）"
 
 if [ -z "${VCPKG_ROOT:-}" ]; then
   if [ -d "$ROOT/_ref/vcpkg" ]; then

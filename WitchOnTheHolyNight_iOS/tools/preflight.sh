@@ -98,6 +98,21 @@ else
   fail "缺少 pkg-config/pkgconf —— vcpkg 会编到一半才失败。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install pkg-config"
 fi
 
+# autotools：vcpkg 会对 autotools 类 port 跑 autoreconf（实测 gperf 因缺它们而失败）。
+# libtoolize 特别容易漏：Apple 只提供 libtool，而 autotools 要的是 libtoolize。
+MISSING_AUTOTOOLS=()
+for t in autoconf automake; do
+  have "$t" || MISSING_AUTOTOOLS+=("$t")
+done
+if ! have libtoolize && ! have glibtoolize; then
+  MISSING_AUTOTOOLS+=('libtoolize(=libtool)')
+fi
+if [ ${#MISSING_AUTOTOOLS[@]} -eq 0 ]; then
+  pass "autotools 就绪（autoconf/automake/libtoolize）"
+else
+  fail "缺少 autotools 组件：${MISSING_AUTOTOOLS[*]} —— vcpkg 会在搬到某个 port 时失败。修复：HOMEBREW_NO_AUTO_UPDATE=1 brew install autoconf automake autoconf-archive libtool"
+fi
+
 if have flutter; then
   pass "flutter $(flutter --version 2>/dev/null | head -1 | awk '{print $2}')"
 else
