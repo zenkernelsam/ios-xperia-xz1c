@@ -91,6 +91,17 @@ python3 tools/slim_game.py game --video h264 --only-above-kbps 5000 --limit 2 --
 > 目的是让视频能改由原生播放器播放。任务文档：
 > [`HANDOVER_WINDOWS_VP9_TO_H264.md`](HANDOVER_WINDOWS_VP9_TO_H264.md)。
 > 精确工作清单：[`docs/video_todo_h264.csv`](docs/video_todo_h264.csv)。
+>
+> **第三批（Tier E）**：上一轮为了省体积，码率砍得过狠（合计降到源的
+> **0.41×**），现场反馈**画面明显发软**。第三批是为了**修画质**而重压：
+> 全部 683 个从原始 VP9 重转，目标 VMAF ≥ 95、视频总量回到源的
+> **0.60~0.81×**（资源总量 3.5~4.5 GiB）。
+> 任务文档：[`HANDOVER_WINDOWS_H264_HIGH_QUALITY.md`](HANDOVER_WINDOWS_H264_HIGH_QUALITY.md)。
+> 精确工作清单：[`docs/video_all_683.csv`](docs/video_all_683.csv)。
+>
+> 注意：三批之间**不存在链式二次压缩**——每批都是从原始 VP9 转的，
+> 每个文件的有损世代是 2（原始编码 + 一次转码）。模糊的成因是码率砍得过狠，
+> 不是「压了第三次」。
 
 ### 与另一台机器回传结果的合并
 
