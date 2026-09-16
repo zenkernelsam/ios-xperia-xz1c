@@ -1,0 +1,64 @@
+diff --git a/cpp/plugins/CMakeLists.txt b/cpp/plugins/CMakeLists.txt
+index b6183e0..cd849e0 100644
+--- a/cpp/plugins/CMakeLists.txt
++++ b/cpp/plugins/CMakeLists.txt
+@@ -28,7 +28,8 @@ target_sources(${PROJECT_NAME} PUBLIC
+     layerExRaster.cpp
+     layerExAreaAverage.cpp
+     layerExLongExposure.cpp
+-    krkrlive2d.cpp
++    # krkrlive2d.cpp 刻意不在此处列出：它依赖专有 Live2D Cubism SDK，
++    # 只有 SDK 完整时才在下面条件性加入（见 [WitchOnTheHolyNight patch 0002]）。
+     krkrgles.cpp
+     drawDeviceD2DCompat.cpp
+     wfBasicEffectCompat.cpp
+@@ -72,6 +73,27 @@ file(GLOB_RECURSE CUBISM_FW_SOURCES
+ # Exclude non-OpenGL renderers (already removed from tree, but safety net)
+ list(FILTER CUBISM_FW_SOURCES EXCLUDE REGEX ".*/D3D9/.*|.*/D3D11/.*|.*/Vulkan/.*|.*/Metal/.*|.*/Cocos2d/.*")
+ 
++# --- [WitchOnTheHolyNight patch 0002] -------------------------------------------------
++# Live2D Cubism 是**专有 SDK**：仓库里只带了一个头文件
++# （cubism/Core/include/Live2DCubismCore.h），Framework 源码与 Core 静态库
++# 都需要自行放入。缺 SDK 时原 CMakeLists 会直接
++#   add_library(CubismFramework STATIC <空列表>)
++# 于是在 **generate 阶段**报 “No SOURCES given to target: CubismFramework”，
++# 整个工程配置失败 —— 实测就卡在这里。
++#
++# 本作（魔法使之夜）**不使用 Live2D**，所以缺 SDK 时应优雅跳过，
++# 而不是让构建硬失败。
++# ---------------------------------------------------------------------------------
++if(CUBISM_FW_SOURCES AND EXISTS ${CUBISM_CORE_DIR}/include/Live2DCubismCore.h)
++    set(WON_CUBISM_AVAILABLE ON)
++    message(STATUS "[won] Live2D Cubism SDK 完整 —— 启用 CubismFramework 与 krkrlive2d 插件")
++else()
++    set(WON_CUBISM_AVAILABLE OFF)
++    message(STATUS "[won] Live2D Cubism SDK 不完整（缺 Framework 源码或 Core 库）"
++                   " —— 跳过 CubismFramework 与 krkrlive2d 插件（本作不使用 Live2D）")
++endif()
++
++if(WON_CUBISM_AVAILABLE)
+ add_library(CubismFramework STATIC ${CUBISM_FW_SOURCES})
+ target_include_directories(CubismFramework PUBLIC
+     ${CUBISM_FW_DIR}
+@@ -115,12 +137,21 @@ endif()
+ 
+ target_link_libraries(CubismFramework PUBLIC ${CUBISM_CORE_LIB})
+ 
++# SDK 可用时才把 live2d 插件源文件加进主插件库
++if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/krkrlive2d.cpp)
++    target_sources(${PROJECT_NAME} PUBLIC krkrlive2d.cpp)
++endif()
++
++endif()   # WON_CUBISM_AVAILABLE
++
++if(WON_CUBISM_AVAILABLE)
+ target_include_directories(${PROJECT_NAME} PUBLIC
+     ${CUBISM_FW_DIR}
+     ${CUBISM_CORE_DIR}/include
+ )
+ target_compile_definitions(${PROJECT_NAME} PUBLIC CSM_TARGET_ANGLE_ES2)
+ target_link_libraries(${PROJECT_NAME} PUBLIC CubismFramework)
++endif()   # WON_CUBISM_AVAILABLE
+ 
+ target_include_directories(${PROJECT_NAME} PUBLIC ${KRKR2PLUGIN_PATH} ${KRKR2PLUGIN_PATH}/simplebinder})
+ target_link_libraries(${PROJECT_NAME} PUBLIC krkr2core)
