@@ -118,6 +118,10 @@ check_arg_reject prepare_cjk_font.sh '未知参数' '--nope'
 check_arg_reject build_ipa.sh '未知参数' '--wat'
 check_arg_reject build_ipa.sh '必须指定形态'
 check_arg_reject fetch_engine.sh '未知参数' '--bogus'
+# smoke_macos.sh 特意传一个不存在的 --app：否则它可能真的去启动 App（还要等 45 秒），
+# 把测试变成有副作用且很慢的东西。
+check_arg_reject smoke_macos.sh '找不到 macOS 构建产物' --app /nonexistent/path.app
+check_arg_reject smoke_macos.sh '未知参数' --bogus
 
 # --- 6) fetch_engine.sh 的补丁机制自检逻辑（不联网）----------------------------
 group 'fetch_engine.sh 的“补丁已应用”判定'

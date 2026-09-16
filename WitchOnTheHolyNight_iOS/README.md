@@ -67,6 +67,9 @@ WitchOnTheHolyNight_iOS/
 ./tools/test_all.sh           # 一键跑全部测试（Python 抽样 400 条/归档，约 2 分钟）
 ./tools/test_all.sh --full-data   # Python 做全量校验（8908 条 / 1.04 GiB，较慢）
 ./tools/test_all.sh --fast        # 只跑不依赖真实数据的部分
+
+# 端到端冒烟（需要先建好 macOS 产物）：自动启动 → 断言启动里程碑 → 截图
+./tools/smoke_macos.sh            # 默认等 45 秒；--wait 90 可加长
 ```
 
 | 套件 | 项数 | 覆盖什么（均针对**已真实踩过**的失败类型） |
