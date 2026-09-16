@@ -42,8 +42,6 @@ void main() {
     TreeDiff? diff,
     bool needsProvisioning = false,
     bool resourcesDiffer = false,
-    bool nativeVideoEnabled = false,
-    ValueChanged<bool>? onToggleNativeVideo,
     bool measuring = false,
     String? logTail,
     String? appVersion,
@@ -59,8 +57,6 @@ void main() {
           migrationDiff: diff,
           needsProvisioning: needsProvisioning,
           resourcesDiffer: resourcesDiffer,
-          nativeVideoEnabled: nativeVideoEnabled,
-          onToggleNativeVideo: onToggleNativeVideo ?? (_) {},
           logTail: logTail,
           appVersion: appVersion,
           onRefresh: () async {},
@@ -295,27 +291,6 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(returned, 0);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('原生播放是实验特性：默认关闭，且能手动切换', (tester) async {
-    final changes = <bool>[];
-    await tester.pumpWidget(panel(
-      inventory: GameInventory(
-        bundled: usage(6084, 2857000000),
-        shared: usage(6084, 2857000000),
-        saveBytes: null,
-      ),
-      onToggleNativeVideo: changes.add,
-    ));
-
-    // 默认必须是关闭状态——它替换核心播放链路，不能默默生效
-    final toggle = tester.widget<Switch>(find.byType(Switch));
-    expect(toggle.value, isFalse);
-
-    await tester.tap(find.byType(Switch));
-    await tester.pumpAndSettle();
-    expect(changes, [true]);
     expect(tester.takeException(), isNull);
   });
 

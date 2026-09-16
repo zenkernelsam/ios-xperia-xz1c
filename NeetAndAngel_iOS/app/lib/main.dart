@@ -15,7 +15,6 @@ import 'debug_log.dart';
 import 'game_inventory.dart';
 import 'game_root.dart';
 import 'local_server.dart';
-import 'native_video.dart';
 import 'resource_provisioner.dart';
 
 /// 首选监听端口，固定为 8123。
@@ -38,8 +37,6 @@ Future<void> main() async {
   await DebugLog.init();
   // 让日志自报构建标识：否则无法判断一份日志来自修复前还是修复后。
   DebugLog.append('App 版本   : ${await appVersionLabel() ?? '查询失败'}');
-  // 原生视频通道：必须尽早挂上，否则第一条播放结束事件会丢。
-  await NativeVideo.install();
   // 全局异常兜底：只要有任何未捕获异常，日志里一定留下痕迹，
   // 这样“白屏”时至少有据可查，而不是只能猜。
   FlutterError.onError = (details) {
@@ -115,15 +112,6 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   /// 自动抓图的序号（文件名递增，便于按时间排序）。
   int _shotIndex = 0;
 
-  /// 是否用原生播放器播视频（实现见 native_video.dart）。
-  ///
-  /// **默认关闭**，原因很重要：在全部视频转成 H.264 之后，现场已经出现
-  /// 「不再黑屏」的结果。此时把一条未经充分验证的新播放链路默认打开，等于
-  /// 用未验证的改动去替换一个已经有效的方案。所以它只在开关显式打开时生效，
-  /// 供对比与备用；不放开关文件时它不会干扰任何现有行为。
-  bool _nativeVideoEnabled = false;
-  File? _nativeVideoFlag;
-
   /// 平台视图的内边距。平时为 0；“恢复画面”时临时改成 1 再改回来，
   /// 用来强制 Flutter 重新布置并重新合成平台视图。
   double _webViewInset = 0;
@@ -195,10 +183,6 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     unawaited(_loadAppVersion());
-    unawaited(_loadNativeVideoFlag());
-    NativeVideo.onEvent = (reason, payload) {
-      unawaited(_onNativeVideoEvent(reason, payload));
-    };
     unawaited(_boot());
   }
 
@@ -206,93 +190,6 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   Future<void> _loadAppVersion() async {
     final label = await appVersionLabel();
     if (mounted && label != null) setState(() => _appVersion = label);
-  }
-
-  /// 读取「是否用原生播放器播视频」的开关。
-  ///
-  /// 为什么放在 Documents 下的一个文本文件里：在手机的「文件」App 里改一行
-  /// 就能 A/B 对比，不必为了改一个开关重新打包。这是一个替换核心播放链路的
-  /// 改动，必须能随时退回去。
-  Future<void> _loadNativeVideoFlag() async {
-    try {
-      final sites = await gameRootSites();
-      final flag = File('${sites.shared.path}/native-video.flag');
-      _nativeVideoFlag = flag;
-      if (!flag.existsSync()) {
-        DebugLog.append('原生播放开关：未设置，默认关闭（用引擎原生 <video> 路径）');
-        return;
-      }
-      final text = flag.readAsStringSync().trim().toLowerCase();
-      // 只有显式写 on 才开启。写其它任何值（包括 off、空、乱填）都保持关闭——
-      // 这是“默认安全”的方向：这个开关会改变核心播放链路。
-      final enabled = text == 'on';
-      DebugLog.append('原生播放开关：读到 "$text" ⇒ ${enabled ? '开启' : '关闭（用引擎原路径）'}');
-      if (mounted) setState(() => _nativeVideoEnabled = enabled);
-    } catch (error) {
-      DebugLog.append('读取原生播放开关失败（保持默认关闭）: $error');
-    }
-  }
-
-  /// 切换开关：写文件 + 立即同步到页面（不需要刷新就能生效）。
-  Future<void> _setNativeVideoEnabled(bool value) async {
-    setState(() => _nativeVideoEnabled = value);
-    DebugLog.append('原生播放开关已设为: $value');
-    try {
-      _nativeVideoFlag?.writeAsStringSync(value ? 'on' : 'off');
-    } catch (error) {
-      DebugLog.append('写入原生播放开关失败: $error');
-    }
-    final controller = _controller;
-    if (controller != null) {
-      await controller.evaluateJavascript(source: 'window.__naUseNativeVideo = $value;');
-    }
-  }
-
-  /// 原生播放结束/失败 → 回到页面里让引擎推进剧情。
-  ///
-  /// 刻意不在原生侧直接推进：引擎的 `nextOrder()` 必须在页面里调用，
-  /// 否则 TAG 队列与状态机会错乱。
-  Future<void> _onNativeVideoEvent(String reason, Map<Object?, Object?> payload) async {
-    DebugLog.append('原生视频事件: $reason $payload');
-    final controller = _controller;
-    if (controller == null) return;
-    await controller.evaluateJavascript(
-      source: 'window.__naMovieFinish && window.__naMovieFinish("$reason");',
-    );
-  }
-
-  /// 把引擎请求的 storage 解析成真实路径并交给原生播放器。
-  Future<void> _playNativeVideo(String storage, double? volume, bool muted) async {
-    final root = _root?.directory;
-    if (root == null) {
-      DebugLog.append('原生播放：资源根未就绪，忽略 $storage');
-      await _failNativeVideo('no-root');
-      return;
-    }
-    final file = NativeVideo.resolveMediaFile(root, storage);
-    if (file == null) {
-      DebugLog.append('原生播放：找不到文件 $storage（换扩展名也找不到）');
-      await _failNativeVideo('missing-file');
-      return;
-    }
-    final result = await NativeVideo.play(
-      path: file.path,
-      volume: (volume != null && volume >= 0) ? volume : null,
-      muted: muted,
-    );
-    DebugLog.append('原生播放 ${file.path} ⇒ $result');
-    if (result['ok'] != true) {
-      await _failNativeVideo('${result['error']}');
-    }
-  }
-
-  /// 原生播放失败时的兜底：不再自己扛，直接让引擎继续推进。
-  ///
-  /// 取舍：看不到视频总比整段剧情卡死好。用同一个 finish 函数，
-  /// 所以不会重复推进。
-  Future<void> _failNativeVideo(String reason) async {
-    DebugLog.append('原生播放失败，回退让引擎推进（$reason）');
-    await _onNativeVideoEvent('native-fail', {'reason': reason});
   }
 
   @override
@@ -738,70 +635,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
     };
     send('TAG', 'tag 执行追踪已挂上');
 
-    // ── 用原生播放器接管全屏过场视频 ─────────────────────────
-    // 为什么必须换掉：WKWebView 的 <video> 在这个环境里只渲染出一块恒定黑框
-    // （硬证据：页面里存在 <video> 时 takeSnapshot 恒为同一张 218 KB 全黑图，
-    // 不存在时是 4.5~5.2 MB 的真实画面），而音频照常播放。translateZ(0)、
-    // will-change、自愈重建媒体管线均已实测无效。
-    //
-    // 只接管全屏 <movie>；<bgmovie>（bgmode）有循环与队列，行为复杂，
-    // 先原样交回引擎，不要一次性把风险搬过来。
-    // 是否启用看 window.__naUseNativeVideo（Dart 侧注入，便于手机上直接 A/B）。
-    //
-    // 注意：这段 JS 里**刻意不使用 jQuery 的美元符号写法**——注入脚本是
-    // Dart 三引号字符串，美元符号会被当成插值，已经因此踩过坑。
-    if (tyrano.plugin.kag.tag.movie && !tyrano.plugin.kag.tag.movie.__naNative) {
-      var tagMovie = tyrano.plugin.kag.tag.movie;
-      var origPlayVideo = tagMovie.playVideo;
-      tagMovie.__naNative = true;
-      tagMovie.playVideo = function (pm) {
-        if (!window.__naUseNativeVideo || String(pm.bgmode) === 'true') {
-          return origPlayVideo.apply(this, arguments);
-        }
-        var that = this;
-        var storage = String(pm.storage || '');
-        var finished = false;
-        function finish(reason) {
-          if (finished) return;
-          finished = true;
-          var skipper = window.__naMovieSkip;
-          if (skipper) {
-            document.removeEventListener('click', skipper, true);
-            document.removeEventListener('touchstart', skipper, true);
-            window.__naMovieSkip = null;
-          }
-          window.__naMovieFinish = null;
-          send('TAG', '原生视频结束(' + reason + ')：' + storage + '，推进剧情');
-          try {
-            window.flutter_inappwebview.callHandler('nativeVideoStop');
-          } catch (e) {}
-          that.kag.ftag.nextOrder();
-        }
-        window.__naMovieFinish = finish;
-        var volume = -1;
-        if (pm.volume !== '' && pm.volume !== undefined && pm.volume !== null) {
-          var parsed = parseInt(pm.volume, 10);
-          if (!isNaN(parsed)) volume = parsed / 100;
-        }
-        send('TAG', '交给原生播放：' + storage + ' volume=' + volume);
-        try {
-          window.flutter_inappwebview.callHandler(
-            'nativeVideoPlay', storage, volume, String(pm.mute) === 'true');
-        } catch (e) {
-          send('TAG', '原生播放桥接失败，直接推进：' + e);
-          finish('bridge-error');
-          return;
-        }
-        // 引擎的 <movie skip>：点一下就跳过（原生图层不拦截触摸，点击会透到这里）
-        if (String(pm.skip) === 'true') {
-          var skipper = function () { finish('skip'); };
-          window.__naMovieSkip = skipper;
-          document.addEventListener('click', skipper, true);
-          document.addEventListener('touchstart', skipper, true);
-        }
-      };
-      send('TAG', '已接管全屏 movie 标签（待开关决定是否生效）');
-    }
+    // 注意：这里曾经把 #tyrano_base 提升为独立合成层（will-change: transform），
+    // 现已移除。已证实“整块 WebView 变黑、但音频与 JS 照常”的症状指向
+    // 平台视图/合成层被回收，而把整个游戏容器变成一张大纹理正好会加重它。
   }, 500);
 
   send('boot', 'JS 钩子已装 | UA=' + navigator.userAgent);
@@ -1275,8 +1111,6 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                 migrationDiff: _migrationDiff,
                 needsProvisioning: _needsProvisioning,
                 resourcesDiffer: _resourcesDiffer,
-                nativeVideoEnabled: _nativeVideoEnabled,
-                onToggleNativeVideo: (value) => unawaited(_setNativeVideoEnabled(value)),
                 logTail: _logTail,
                 appVersion: _appVersion,
                 onRefresh: _refreshInventory,
@@ -1352,27 +1186,6 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
             return null;
           },
         );
-        // 页面请求播放 / 停止原生视频。
-        // 注意：这些回调只负责把命令转给原生播放器，**不推进剧情**——
-        // 推进由播放结束事件回到页面里按引擎自己的流程走。
-        controller.addJavaScriptHandler(
-          handlerName: 'nativeVideoPlay',
-          callback: (arguments) {
-            final storage = arguments.isNotEmpty ? '${arguments[0]}' : '';
-            final rawVolume = arguments.length > 1 ? arguments[1] : null;
-            final volume = rawVolume is num ? rawVolume.toDouble() : null;
-            final muted = arguments.length > 2 && arguments[2] == true;
-            unawaited(_playNativeVideo(storage, volume, muted));
-            return null;
-          },
-        );
-        controller.addJavaScriptHandler(
-          handlerName: 'nativeVideoStop',
-          callback: (arguments) {
-            unawaited(NativeVideo.stop());
-            return null;
-          },
-        );
         DebugLog.append(
           'WebView 已创建（第 $_webViewGeneration 代），准备加载 '
           'http://127.0.0.1:$port/index.html',
@@ -1402,14 +1215,8 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       onLoadStart: (controller, url) {
         DebugLog.append('页面开始加载: $url');
       },
-      onLoadStop: (controller, url) async {
+      onLoadStop: (controller, url) {
         DebugLog.append('页面加载完成: $url');
-        // 把「是否用原生播放器」告诉页面。
-        // 放在这里注入：页面已加载完、而游戏的第一条影片还在后面，
-        // 能保证播放之前开关就已经就位。
-        await controller.evaluateJavascript(
-          source: 'window.__naUseNativeVideo = $_nativeVideoEnabled;',
-        );
         // 探引擎状态：判断“白屏是引擎没起来还是渲染没出来”靠的就是它。
         unawaited(_probeEngineState(controller));
         // 并且从现在开始每 15 秒报一次现场，直至页面被换掉。
@@ -1557,8 +1364,6 @@ class ResourcePanel extends StatelessWidget {
     required this.migrationDiff,
     required this.needsProvisioning,
     required this.resourcesDiffer,
-    required this.nativeVideoEnabled,
-    required this.onToggleNativeVideo,
     required this.logTail,
     required this.appVersion,
     required this.onRefresh,
@@ -1578,10 +1383,6 @@ class ResourcePanel extends StatelessWidget {
 
   /// 包内资源与 Documents 那份是否明显不一致（不一致时必须让用户覆盖一次）。
   final bool resourcesDiffer;
-
-  /// 是否用原生播放器播视频（默认关闭，见 main.dart 里的说明）。
-  final bool nativeVideoEnabled;
-  final ValueChanged<bool> onToggleNativeVideo;
 
   /// 调试日志的末尾片段。直接显示在面板里，这样在手机上不用连电脑
   /// 也能看到发生了什么（也可以去「文件」App 把整个日志文件拷出来）。
@@ -1710,34 +1511,6 @@ class ResourcePanel extends StatelessWidget {
                     onPressed: onRecover,
                     icon: const Icon(Icons.refresh, size: 18),
                     label: const Text('画面变黑时点这里（尝试恢复）'),
-                  ),
-                  const SizedBox(height: 8),
-                  // 默认关闭：这是替换核心播放链路的实验特性，只在你主动打开时生效。
-                  // 放在这里是为了随时能 A/B 对比，不必重新打包。
-                  Row(
-                    children: [
-                      const Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '视频改用原生播放器（实验）',
-                              style: TextStyle(fontSize: 12.5, color: Colors.white),
-                            ),
-                            SizedBox(height: 2),
-                            Text(
-                              '默认关闭。打开后过场视频由 iOS 原生播放器播放，'
-                              '可用来对比是否还有黑屏。',
-                              style: TextStyle(fontSize: 10.5, color: Colors.white54),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Switch(
-                        value: nativeVideoEnabled,
-                        onChanged: onToggleNativeVideo,
-                      ),
-                    ],
                   ),
                   const SizedBox(height: 12),
                   _usageRow(
