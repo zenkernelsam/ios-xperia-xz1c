@@ -103,6 +103,19 @@ fi
 export VCPKG_ROOT
 [ -x "$VCPKG_ROOT/vcpkg" ] || die "vcpkg 未 bootstrap：$VCPKG_ROOT/vcpkg"
 
+# vcpkg 的 iOS autotools host 修复（补丁 0006）—— 只有 iOS 需要。
+# 为何要在这里兜底：_ref/vcpkg 是我们管理的克隆，重新拉取/更新后会丢掉这个修复，
+# 而它一旦缺失，iOS 构建会在 libiconv 这类 autotools 端口上**卡死**（autotools 误以为
+# 不是交叉编译，就去运行 iOS 目标的可执行文件，conftest 卡在 _dyld_start，CPU 0%）。
+if [ "$PLATFORM" = "ios" ]; then
+  VCPKG_MAKE_CMAKE="$VCPKG_ROOT/scripts/cmake/vcpkg_configure_make.cmake"
+  if [ -f "$VCPKG_MAKE_CMAKE" ] && ! grep -q "patch 0006" "$VCPKG_MAKE_CMAKE"; then
+    log '应用 vcpkg iOS autotools 修复（补丁 0006）'
+    ( cd "$VCPKG_ROOT" && git apply "$ROOT/patches/0006-vcpkg-ios-autotools-host.patch" ) \
+      || die "补丁 0006 应用失败：$ROOT/patches/0006-vcpkg-ios-autotools-host.patch"
+  fi
+fi
+
 # 二进制缓存固定到工作区内：
 # 默认位置是 ~/.cache/vcpkg/archives，实测会涨到几百 MB 并落在工作区之外；
 # 这里指到 _ref/vcpkg-cache，删 _ref/ 就等于完全清干净（不往 home 写东西）。

@@ -22,7 +22,7 @@
 | macOS 壳 | ✅ 编译 + 实跑：启动状态=成功、帧号在走、CPU 80%+ |
 | Dart 测试 | ✅ 45 项通过 |
 | 脚本测试 | ✅ 67 项通过（+ 新增 verify_ipa 共 71） |
-| 引擎补丁 | ✅ 5 个（字体日志 / 跳 Live2D / 异常可见 / 建目录不致命 / 可写路径） |
+| 引擎补丁 | ✅ 6 个（字体日志 / 跳 Live2D / 异常可见 / 建目录不致命 / 可写路径 / vcpkg iOS 交叉编译） |
 | iOS 引擎 | ⏳ 夜里跑到 **95/126** 后**电脑关机中断**；已续跑（可续跑，已装的不重编） |
 
 ### 关机重启后的一个健壮性修复（顺手做掉）
@@ -62,6 +62,13 @@
 | ninja 第一步就失败 `require bison 3.8.2` | `/usr/bin/bison` 是 Apple 自带的 **2.3**；Homebrew 的 bison 是 keg-only | `brew install bison` + PATH + 显式 `-DBISON_EXECUTABLE`（缓存里存了旧路径） |
 | 流水线“还在跑”却无进度 | 它在**空等一个已经死掉的构建**；且存活判据漏了 ninja 阶段 | 抽成 `builder_alive()` 统一判据（含 build_engine.sh/ninja） |
 | cairo 下载反复被重置 | `gitlab.freedesktop.org` 的 curl 56，vcpkg 判为非瞬时错误不重试 | 重跑构建即重试（本次已成功） |
+| iOS 构建在 libiconv 上**卡死**（CPU 0%、日志 10 分钟不动） | vcpkg 的 `vcpkg_configure_make.cmake:388` 对**所有 Apple 目标**硬编码 `--host=<arch>-apple-darwin`，iOS 也用了 `-darwin` → autotools 认为不是交叉编译 → 去**运行** iOS 目标的 conftest → 卡在 `_dyld_start` | 补丁 0006（改 vcpkg 脚本：iOS 用 `-apple-ios`）；`build_engine.sh` 里加幂等兜底（重拉 vcpkg 后自动重打） |
+
+> 排查手法：`sample` 抓线程栈看到进程树 `configure → configure → ./conftest`，
+> 再用 `file` 确认 conftest 是「Mach-O arm64 但目标是 iOS」；
+> 卡住的那一行是 libiconv 的 `checking for an english Unicode locale...`。
+> **经验：判断构建是否卡住要看进程与 per-port 目录，外层日志在单个包编译期间本来就不更新。**
+
 
 ---
 
