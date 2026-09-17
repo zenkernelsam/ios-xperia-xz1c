@@ -64,6 +64,23 @@ if [ -n "$FOREIGN" ]; then
   exit 1
 fi
 
+# 安全检查（实测踩到的坑）：暂存区里若混进了大量构建产物，立刻停下。
+# 为什么需要：曾经因为 .gitignore 漏了 app/ios/build/，把 1281 个文件、约 200MB 的
+# dSYM/中间件提交了进去，结果 git push 被 GitHub 以 **HTTP 408** 反复拒绝 ——
+# 看上去像网络问题，实际是包太大。这里用「文件数 + 体积」两道阈值提前拦住。
+STAGED_COUNT="$(git diff --cached --name-only | wc -l | tr -d ' ')"
+STAGED_BYTES="$(git diff --cached --name-only | while IFS= read -r f; do
+  [ -f "$f" ] && stat -f%z "$f" 2>/dev/null || echo 0
+done | awk '{s+=$1} END {print s+0}')"
+STAGED_MB=$(( ${STAGED_BYTES:-0} / 1048576 ))
+if [ "$STAGED_COUNT" -gt 400 ] || [ "$STAGED_MB" -gt 30 ]; then
+  echo "⚠ 暂存区看起来混进了构建产物：${STAGED_COUNT} 个文件、约 ${STAGED_MB} MB —— 已取消提交。" >&2
+  echo '  可先看看： git diff --cached --name-only | grep -E "ios/build|Pods|\.dSYM|build/" | head' >&2
+  echo '  修法：（1）把它们加进 .gitignore；（2）git rm -r --cached <目录>' >&2
+  echo '  若确实是正常提交，请显式设 WON_ALLOW_BIG_COMMIT=1 再跑。' >&2
+  [ "${WON_ALLOW_BIG_COMMIT:-0}" = "1" ] || exit 1
+fi
+
 if git diff --cached --quiet; then
   echo "（无改动，跳过提交）"
   # 仍尝试推一次：可能上一次因网络失败而没推成。
