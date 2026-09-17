@@ -1,0 +1,4 @@
+# 本工程专属：补丁文件必须保持原字节 —— git 的换行规范化会改掉 patch 的 context 行，
+# 导致日后 git apply 失败（实测：vcpkg 端口的 .patch 含 CRLF）。
+*.patch -text
+*.diff -text

@@ -118,7 +118,7 @@ apply_vcpkg_patch() {
   fi
   log "应用 vcpkg 修复（${label}）：$patch_name"
   ( cd "$VCPKG_ROOT" && git apply "$ROOT/patches/$patch_name" ) \
-    || die "补丁应用失败：$patch_name（手动：cd _ref/vcpkg && git apply ../../patches/$patch_name）"
+    || die "补丁应用失败：${patch_name}（手动：cd _ref/vcpkg && git apply ../../patches/${patch_name}）"
 }
 
 # 把补丁应用到**引擎仓库**（用于引擎侧的 overlay 端口等；重拉引擎后会丢，所以幂等兜底）
@@ -130,7 +130,7 @@ apply_engine_patch() {
   fi
   log "应用引擎侧修复（${label}）：$patch_name"
   ( cd "$ENGINE_DIR" && git apply "$ROOT/patches/$patch_name" ) \
-    || die "补丁应用失败：$patch_name（手动：cd _ref/KrKr2-Next && git apply ../../patches/$patch_name）"
+    || die "补丁应用失败：${patch_name}（手动：cd _ref/KrKr2-Next && git apply ../../patches/${patch_name}）"
 }
 if [ "$PLATFORM" = "ios" ]; then
   apply_vcpkg_patch "0006-vcpkg-ios-autotools-host.patch" "patch 0006" \
