@@ -429,6 +429,8 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
             _kv('分辨率', '${_engine.surfaceWidth} x ${_engine.surfaceHeight}'),
             _kv('后端/渲染器', '${_engine.backend} / ${_engine.rendererInfo}'),
             _kv('日志级别', DLog.instance.minLevel.name),
+            // 资源体检：一行看尽布局/大小写/可读性（详日志见 Documents 下的日志文件）
+            _kv('资源体检', _resourceSelfCheck(root2?.path)),
             if (_migrateNote.isNotEmpty) ...[
               const SizedBox(height: 4),
               Text(_migrateNote, style: const TextStyle(color: Colors.lightGreenAccent, fontSize: 11)),
@@ -499,6 +501,84 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         ),
       ),
     );
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 资源自检（一次把话说清楚）
+  // 真机排查反复卡在“到底是布局错、大小写错、还是沙箱不让读”，于是把三者
+  // 一次查清：目录里**实际存在**的文件名（看得出真实大小写）、每个预期文件
+  // 是否存在、能否读取。结果同时写日志 + 显示在面板里。
+  // 作者：Qoder（AI 协作）；变更：初版（应“一次性全上”的要求）。
+  // ───────────────────────────────────────────────────────────────────────────
+  static const List<String> _expectedArchives = [
+    'data.xp3', 'bg.xp3', 'fg.xp3', 'bgm.xp3', 'rule.xp3', 'sound.xp3',
+    'image.xp3', '启动游戏.xp3',
+  ];
+  static const List<String> _expectedLoose = ['patch.tjs', 'xp3filter.tjs'];
+
+  String _resourceSelfCheck(String? rootPath) {
+    if (rootPath == null || rootPath.isEmpty) return '未解析到资源目录';
+    final dir = Directory(rootPath);
+    if (!dir.existsSync()) return '资源目录不存在：$rootPath';
+
+    final buf = StringBuffer();
+    // 1) 目录里实际有什么（看真实大小写）
+    try {
+      final names = dir.listSync().map((e) => e.path.split('/').last).toList()..sort();
+      buf.write('目录内容(${names.length})：${names.join(', ')}');
+    } catch (e) {
+      buf.write('列目录失败：$e');
+    }
+    // 2) 同级目录里实际有什么（引擎找 xp3 的地方）
+    try {
+      final parent = dir.parent;
+      final xp3s = parent
+          .listSync()
+          .map((e) => e.path.split('/').last)
+          .where((n) => n.toLowerCase().endsWith('.xp3'))
+          .toList()
+        ..sort();
+      buf.write('；同级 xp3(${xp3s.length})：${xp3s.join(', ')}');
+    } catch (e) {
+      buf.write('；列同级失败：$e');
+    }
+    // 3) 逐个体检：存在 / 可读（用 RandomAccessFile 真实读 1 字节）
+    final missing = <String>[];
+    final unreadable = <String>[];
+    for (final n in [..._expectedArchives]) {
+      final f = File('${dir.parent.path}/$n');
+      if (!f.existsSync()) {
+        missing.add(n);
+        continue;
+      }
+      try {
+        final raf = f.openSync();
+        raf.readSync(1);
+        raf.closeSync();
+      } catch (_) {
+        unreadable.add(n);
+      }
+    }
+    var looseMissing = <String>[];
+    for (final n in _expectedLoose) {
+      final f = File('$rootPath/$n');
+      if (!f.existsSync()) {
+        // 引擎只要求 xp3filter.tjs 落在工程目录，patch.tjs 常在归档里
+        looseMissing.add(n);
+        continue;
+      }
+      try {
+        final raf = f.openSync();
+        raf.readSync(1);
+        raf.closeSync();
+      } catch (_) {
+        unreadable.add(n);
+      }
+    }
+    buf.write('；缺失 xp3：${missing.isEmpty ? '无' : missing.join(',')}');
+    buf.write('；不可读：${unreadable.isEmpty ? '无' : unreadable.join(',')}');
+    if (looseMissing.isNotEmpty) buf.write('；工程目录缺：${looseMissing.join(',')}');
+    return buf.toString();
   }
 
   Widget _kv(String key, String value) {

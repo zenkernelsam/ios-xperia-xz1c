@@ -1,6 +1,6 @@
 # iOS 段无人值守结果
 
-- 运行时间：2026-09-17 22:39:33
+- 运行时间：2026-09-17 22:53:25
 - 静态库：已就绪
 - 链条结果：完成
 - IPA：两个 IPA 都已产出
@@ -8,8 +8,10 @@
 ## 产物
 
 - `WitchOnTheHolyNight_1.0.10.ipa`（1.1G）
+- `WitchOnTheHolyNight_1.0.12.ipa`（1.2G）
 - `WitchOnTheHolyNight_1.0.8.ipa`（1.1G）
 - `WitchOnTheHolyNight-lite_1.0.11.ipa`（ 63M）
+- `WitchOnTheHolyNight-lite_1.0.13.ipa`（ 63M）
 - `WitchOnTheHolyNight-lite_1.0.9.ipa`（ 63M）
 
 ## 关键日志
@@ -47,7 +49,7 @@
 
 [1m结果：13 通过，0 失败，0 警告[0m
 可以导入 LiveContainer ✓
-[22:39:33] 自查通过：WitchOnTheHolyNight-lite_1.0.9.ipa
+[22:53:25] 自查通过：WitchOnTheHolyNight-lite_1.0.9.ipa
 
 ===== 阶段 D：写报告 + git 备份 =====
 
