@@ -119,10 +119,27 @@ else
   log "flutter pub get"
   ( cd "$APP_DIR" && "$FLUTTER" pub get )
 
-  log "flutter build ios --$BUILD_TYPE --no-codesign"
-  ( cd "$APP_DIR" && "$FLUTTER" build ios "--$BUILD_TYPE" --no-codesign )
+  # ★ 不走 `flutter build ios`（它会卡在“需要一个 Development Team”的签名检查上，而
+  # 我们本来就要**未签名** IPA），改为两段：flutter 只生成配置，再用 xcodebuild
+  # 显式关闭签名出包。实测：flutter build 时 Xcode 其实是成功编完的（62s），
+  # 只是之后的签名检查把它判失败 —— 典型的误导性报错。
+  log "flutter build ios --config-only（只生成配置）"
+  ( cd "$APP_DIR" && "$FLUTTER" build ios "--$BUILD_TYPE" --config-only )
 
-  APP_BUNDLE="$APP_DIR/build/ios/iphoneos/Runner.app"
+  log "pod install"
+  ( cd "$APP_DIR/ios" && pod install ) || die "pod install 失败"
+
+  xc_config="Release"
+  [ "$BUILD_TYPE" = "debug" ] && xc_config="Debug"
+  log "xcodebuild（CODE_SIGNING_ALLOWED=NO，产出未签名 Runner.app）"
+  ( cd "$APP_DIR/ios" && xcodebuild \
+      -workspace Runner.xcworkspace -scheme Runner \
+      -configuration "$xc_config" -sdk iphoneos \
+      -derivedDataPath build/ios_dd \
+      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+      build ) || die "xcodebuild 失败（未签名构建）"
+
+  APP_BUNDLE="$APP_DIR/ios/build/ios_dd/Build/Products/${xc_config}-iphoneos/Runner.app"
   [ -d "$APP_BUNDLE" ] || die "找不到 iOS 产物：$APP_BUNDLE"
 
   if [ "$WITH_GAME" = "yes" ]; then
