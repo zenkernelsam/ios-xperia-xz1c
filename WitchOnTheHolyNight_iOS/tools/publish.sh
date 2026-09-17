@@ -22,11 +22,16 @@
 #     macOS 的运行日志混在一起 —— 以前就因为这个误判过“macOS 也坏了”。
 # =============================================================================
 set -uo pipefail
-# 故意不开 -e：发布/取回是多步骤流程，某一步失败也要把已完成的报出来，
+# 允许非 -e：发布/取回是多步骤流程，某一步失败也要把已完成的报出来，
 # 由末尾的结果与退出码体现，而不是一失败就静默中断。
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SYNC_DIR="${SYNC_DIR:-$HOME/Documents/WitchOnTheHolyNight}"
+# 同步目录：优先环境变量；否则**自动探测** CloudStorage 下的飞牛同步目录
+# （用户给任务改过几次名字：同步任务2 / HomeNAS …，所以不能写死一个路径）。
+if [ -z "${SYNC_DIR:-}" ]; then
+  SYNC_DIR="$(ls -dt "$HOME"/Library/CloudStorage/飞牛同步-* 2>/dev/null | head -1)"
+  [ -n "$SYNC_DIR" ] || SYNC_DIR="$HOME/Documents/WitchOnTheHolyNight"
+fi
 OUT_LOG_DIR="$ROOT/work/phone"
 OUT_SHOT_DIR="$ROOT/work/phone/shots"
 
@@ -57,6 +62,12 @@ if [ "$DO_PUBLISH" = "yes" ]; then
     # shellcheck disable=SC2012
     ls -t "$SYNC_DIR"/$pat 2>/dev/null | tail -n +3 | while IFS= read -r old; do
       rm -f "$old" && printf '  · 清理旧包 %s\n' "$(basename "$old")"
+    done
+  done
+  # 本机 dist 同样只留最新一对（用户明确要求：除同步夹外，工作区 dist 也要清）
+  for pat in "WitchOnTheHolyNight_*.ipa" "WitchOnTheHolyNight-lite_*.ipa"; do
+    ls -t "$ROOT"/dist/$pat 2>/dev/null | tail -n +2 | while IFS= read -r old; do
+      rm -f "$old" && printf '  · 清理本机 dist 旧包 %s\n' "$(basename "$old")"
     done
   done
 fi
