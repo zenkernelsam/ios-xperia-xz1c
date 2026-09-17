@@ -64,6 +64,17 @@ step(){ printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 
 cleanup() {
   pkill -x "$(basename "$APP" .app)" >/dev/null 2>&1 || true
+  # ★ 归还日志（实测踩到的坑）：本冒烟跑的是“大小写敏感卷”这个**注定失败**的场景，
+  #   如果把自己的日志留在共用位置，用户随后打开日志文件（或 App 面板）会看到
+  #   “启动状态=失败”，误以为 macOS 也坏了。（已真实发生过一次）
+  #   所以：把本次记录归档到 dist/smoke/，再把用户原本的日志换回去。
+  if [ -f "$LOG_PATH" ]; then
+    mkdir -p "$OUT_DIR"
+    mv -f "$LOG_PATH" "$OUT_DIR/smoke_case_sensitive.log" 2>/dev/null || true
+  fi
+  if [ -f "$LOG_PATH.caseprev" ]; then
+    mv -f "$LOG_PATH.caseprev" "$LOG_PATH" 2>/dev/null || true
+  fi
   if [ "$KEEP" = "no" ]; then
     hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
     rm -f "$DMG"
@@ -98,9 +109,11 @@ sleep "${WAIT_SECONDS:-90}"
 
 step '断言'
 if [ -f "$LOG_PATH" ]; then
-  grep -q '大小写敏感文件系统：改用原始父目录' "$LOG_PATH" \
-    && ok '命中了补丁 0010 的分支（识别出大小写敏感并改用原始路径）' \
-    || bad '没有看到 [won] 大小写敏感 的日志 —— 补丁 0010 可能没编进去'
+  # 注意：引擎日志里的中文在日志文件里是乱码（编码问题），断言必须用 ASCII 标记 ——
+  # 之前用中文串 grep 导致本条误报为失败（实测踩到）。
+  grep -q 'StorageImpl: \[won\]' "$LOG_PATH" \
+    && ok '命中了补丁 0010 的大小写纠正分支' \
+    || bad '没有看到 StorageImpl: [won] 的日志 —— 补丁 0010 可能没编进去'
   grep -q '启动状态=成功' "$LOG_PATH" \
     && ok '引擎启动状态=成功' || bad '引擎未启动成功（仍可能在 Cannot find storage startup.tjs）'
   grep -q 'Cannot find storage startup.tjs' "$LOG_PATH" \

@@ -1,31 +1,36 @@
 diff --git a/cpp/core/base/impl/StorageImpl.cpp b/cpp/core/base/impl/StorageImpl.cpp
-index fd6d0ec..e18b58c 100644
+index fd6d0ec..c0a61d1 100644
 --- a/cpp/core/base/impl/StorageImpl.cpp
 +++ b/cpp/core/base/impl/StorageImpl.cpp
-@@ -157,6 +157,63 @@ bool tTVPFileMedia::CheckExistentStorage(const ttstr &name) {
-     return TVPCheckExistentLocalFile(_name);
+@@ -484,6 +484,68 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+     name = newname;
  }
  
 +//---------------------------------------------------------------------------
-+// [WitchOnTheHolyNight patch 0010] 大小写纠正
++// [WitchOnTheHolyNight patch 0010] 大小写敏感文件系统的本地路径纠正
 +//
-+// 背景：iOS 文件系统**大小写敏感**，而 storage 名会被规范化为小写，于是
-+// GetLocalName() 得到的本地路径也是小写，直接 fopen 会失败：
-+//   · 兄弟 xp3 打不开 → AutoMountXP3 报 “Failed to open sibling archive”
-+//     → 启动报 Cannot find storage startup.tjs
-+//   · 字体等带大写字母的文件同理（DroidSansFallback.ttf → droidsansfallback.ttf）
++// 定位过程（用探针实测）：iOS 文件系统**区分大小写**，而 storage 名会被规范化为小写，
++// 本地路径由 tTVPFileMedia::GetLocalName 产出 —— 归档打开 21 次全部经过它，
++// 而 tTVPFileMedia::Open 只走 1 次、TVPGetLocalName 一次都不走，所以纠正必须放这里。
++// 不修的话：兄弟 xp3 打不开 → AutoMountXP3 报 “Failed to open sibling archive”
++//           → 启动报 Cannot find storage startup.tjs（真机实测）。
 +// macOS 默认大小写**不**敏感，所以这个 bug 在本机永远看不出来。
 +//
-+// 做法：仅在原路径确实访问不了时，从根开始逐级用 readdir 做不区分大小写的匹配，
-+// 把真实大小写拼回来。能访问/非 Apple 平台时几乎零开销；尽量纠正而不强行失败。
++// 做法：**只在路径确实访问不了时**从根开始逐级用 readdir 做不区分大小写的匹配，
++// 把真实大小写拼回来。能访问时（macOS 全部情况、iOS 的小写路径）零行为变化。
 +//---------------------------------------------------------------------------
 +#if defined(__APPLE__) || defined(__linux__)
-+static ttstr WonCaseCorrectLocalPath(const ttstr &in) {
++static ttstr WonCaseCorrectLocalPathImpl(const ttstr &in) {
 +    std::string p = in.AsStdString();
++    // ★ 实测踩到的坑：storage 名会带前导 “./”（探针看到的是
++    //   in=./private/tmp/... ，而不是 /private/tmp/... ），直接判 p[0] != '/' 会
++    //   在所有 iOS 路径上直接返回 —— 必须先把这一层去掉。
++    if(p.size() > 1 && p[0] == '.' && p[1] == '/')
++        p = p.substr(1); // "./private/..." → "/private/..."
 +    if(p.empty() || p[0] != '/')
 +        return in;
 +    if(access(p.c_str(), F_OK) == 0)
-+        return in; // 已经能访问，直接用（正常情况走这里）
++        return in; // 已能访问 —— 正常情况走这里，零开销
 +
 +    std::string out;
 +    size_t i = 1;
@@ -34,7 +39,7 @@ index fd6d0ec..e18b58c 100644
 +        if(j == std::string::npos)
 +            j = p.size();
 +        std::string comp = p.substr(i, j - i);
-+        if(comp.empty()) { // 跳过连续斜杠
++        if(comp.empty()) {
 +            i = j + 1;
 +            continue;
 +        }
@@ -59,23 +64,109 @@ index fd6d0ec..e18b58c 100644
 +        spdlog::info("StorageImpl: [won] 大小写纠正 {} -> {}", p, out);
 +        return ttstr(out.c_str());
 +    }
-+    return in;
++    return in; // 纠正不动就保持原样，不强行失败
 +}
 +#endif
 +
  //---------------------------------------------------------------------------
- tTJSBinaryStream *tTVPFileMedia::Open(const ttstr &name, tjs_uint32 flags) {
-     // open storage named "name".
-@@ -169,6 +226,12 @@ tTJSBinaryStream *tTVPFileMedia::Open(const ttstr &name, tjs_uint32 flags) {
-     ttstr _name(name);
-     GetLocalName(_name);
- 
+ void tTVPFileMedia::GetLocalName(ttstr &name) {
+     ttstr tmp = name;
+@@ -491,6 +553,11 @@ void tTVPFileMedia::GetLocalName(ttstr &name) {
+     if(tmp.IsEmpty())
+         TVPThrowExceptionMessage(TVPCannotGetLocalName, name);
+     name = tmp;
 +#if defined(__APPLE__) || defined(__linux__)
-+    // [won patch 0010] 见上方注释：iOS 上把小写的本地路径纠正回真实大小写。
-+    // macOS（大小写不敏感）下 access() 一般直接成功，走不到这里，行为不变。
-+    _name = WonCaseCorrectLocalPath(_name);
++    // [won patch 0010] 见上方注释：这里是从 storage 名变成**本地路径**的真正收口，
++    // 归档/字体/存档等所有本地文件访问一起受益（探针实测 21/21 都经过这里）。
++    name = WonCaseCorrectLocalPathImpl(name);
 +#endif
-+
-     return new tTVPLocalFileStream(origname, _name, flags);
+ }
+ //---------------------------------------------------------------------------
+ 
+@@ -656,16 +723,22 @@ static tTVPArchive *(*ArchiveCreators[])(
+ // TVPOpenArchive
+ //---------------------------------------------------------------------------
+ tTVPArchive *TVPOpenArchive(const ttstr &name, bool normalizeFileName) {
++    // [won probe] 归档打开入口探针：看 name 是什么、流是否建得起来、哪个 creator 成功。
++    // （用于定位 iOS 大小写敏感卷上 “Failed to open sibling archive” 卡在哪一步）
+     tTJSBinaryStream *st = TVPCreateStream(name);
++    spdlog::info("[won-probe] TVPOpenArchive name={} stream={}", name.AsStdString(),
++                 st ? "ok" : "NULL");
+     if(!st)
+         return nullptr;
+     for(auto creator : ArchiveCreators) {
+         tTVPArchive *archive = creator(name, st, normalizeFileName);
++        spdlog::info("[won-probe] TVPOpenArchive creator result={}", archive ? "hit" : "miss");
+         if(archive)
+             return archive;
+         st->SetPosition(0);
+     }
+     delete st;
++    spdlog::warn("[won-probe] TVPOpenArchive 所有 creator 都未接受该流");
+     return nullptr;
  }
  
+@@ -1499,11 +1572,55 @@ void TVPAutoMountSiblingXP3Archives() {
+ 
+     ttstr projBaseName = TVPExtractStorageName(projDir);
+ 
++    // --- [WitchOnTheHolyNight patch 0010 · 扫描层] --------------------------------
++    // iOS/大小写敏感卷上，storage 名已被规范化为小写，用 parentStoragePath 去 opendir
++    // 必然失败（真机日志：opendir failed for: .../documents/applications/...）
++    // → 一个归档都找不到（探针实据：TVPOpenArchive 一次都不会被调到）
++    //   → 启动报 Cannot find storage startup.tjs。
++    // macOS 默认大小写**不**敏感，所以本机看不出来。
++    //
++    // 注意：这里只把**扫描/拼路径的基准**换成真实大小写，归档“打开”由
++    // tTVPFileMedia::GetLocalName 里的大小写纠正层负责（两层必须同时存在，
++    // 只上这一层会把 macOS 也弄坏 —— 已踩过）。
++    // ---------------------------------------------------------------------------------
++    extern ttstr TVPNativeProjectDir;
++    bool wonHasNativeParent = false;
++    try {
++        if(!TVPNativeProjectDir.IsEmpty()) {
++            ttstr nativeProjDir = TVPNativeProjectDir;
++            tjs_int nlen = nativeProjDir.GetLen();
++            while(nlen > 0 && (nativeProjDir[nlen - 1] == TJS_W('/') ||
++                               nativeProjDir[nlen - 1] == TJS_W('\\')))
++                nlen--;
++            if(nlen > 0) {
++                nativeProjDir = nativeProjDir.SubString(0, nlen);
++                ttstr nativeParentPath = TVPExtractStoragePath(nativeProjDir);
++                if(!nativeParentPath.IsEmpty() &&
++                   nativeParentPath.AsStdString() != parentStoragePath.AsStdString()) {
++                    DIR *wonProbe = opendir(nativeParentPath.AsStdString().c_str());
++                    if(wonProbe) {
++                        closedir(wonProbe);
++                        spdlog::info("AutoMountXP3: [won] 大小写敏感文件系统：改用原始父目录 {}",
++                                     nativeParentPath.AsStdString());
++                        parentStoragePath = nativeParentPath;
++                        wonHasNativeParent = true;
++                    }
++                }
++            }
++        }
++    } catch(...) {
++        spdlog::warn("AutoMountXP3: [won] 原始路径替换失败，继续用原值");
++    }
++
+     spdlog::info("AutoMountXP3: TVPProjectDir={}", TVPProjectDir.AsStdString());
+     spdlog::info("AutoMountXP3: parentStoragePath={}", parentStoragePath.AsStdString());
+     spdlog::info("AutoMountXP3: projBaseName={}", projBaseName.AsStdString());
+ 
+     ttstr nativeParent = parentStoragePath;
++    // 注意：[won] 若已换成真实大小的本地路径，就**不能**再过 TVPGetLocalName ——
++    // 那个 API 只接受规范化（小写）的 storage 名，遇真实大小写会抛 “Not supported
++    // media type”并直接 return，归档就全挂不上（已踩过）。
++    if(!wonHasNativeParent) {
+     try {
+         TVPGetLocalName(nativeParent);
+     } catch(eTJSError &e) {
+@@ -1513,6 +1630,7 @@ void TVPAutoMountSiblingXP3Archives() {
+         spdlog::error("AutoMountXP3: TVPGetLocalName threw unknown exception");
+         return;
+     }
++    }
+ 
+     std::string parentPath = nativeParent.AsStdString();
+     spdlog::info("AutoMountXP3: nativeParent={}", parentPath);
