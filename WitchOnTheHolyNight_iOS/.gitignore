@@ -48,3 +48,8 @@ Log/
 
 # ---- macOS ----
 .DS_Store
+
+# iOS/macOS 构建产物（实测：漏了它们会把几百 MB 的 dSYM/中间件提交进去，
+# 导致 git push 被 GitHub 以 HTTP 408 拒绝）
+app/ios/build/
+**/*.dSYM/

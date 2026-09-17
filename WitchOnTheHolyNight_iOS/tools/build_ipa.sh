@@ -29,7 +29,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP="$ROOT/app/build/ios/iphoneos/Runner.app"
+# 默认产物路径：build_app.sh ios 现在用 xcodebuild 出包，落在 ios/build/ios_dd 下。
+# 找不到就自动搜（兼容旧路径 build/ios/iphoneos 与 Debug 配置），避免脚本之间路径漂移。
+APP="$ROOT/app/ios/build/ios_dd/Build/Products/Release-iphoneos/Runner.app"
+if [ ! -d "$APP" ]; then
+  APP="$(find "$ROOT/app/ios/build" "$ROOT/app/build/ios" -maxdepth 5 -name "Runner.app" -type d 2>/dev/null | head -1)"
+fi
 DIST="$ROOT/dist"
 WORK="$DIST/_payload"
 VERSION_FILE="$ROOT/tools/version.txt"

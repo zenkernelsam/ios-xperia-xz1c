@@ -39,3 +39,12 @@ flutter:
   # 1.04 GiB 的 .xp3 走 assets 会让 Flutter 打包时把它们塞进 AssetManifest 并额外
   # 复制一份；本项目改用「包内 game/ 目录 + Documents/game 目录」双路径方案
   # （见 lib/game_root.dart），由 tools/build_ipa.sh 决定哪份进包。
+
+# ★ 必须固定 path_provider_foundation 到 2.4.1（实测坑，已记入项目记忆）：
+# 2.6.x 会引入 objective_c，它的 native-assets 构建钩子会在 iOS 构建时抛
+#   Bad state: No element → flutter assemble 失败 → Xcode Run Script 阶段
+#   PhaseScriptExecution failed，而 flutter_tools 把该失败**误报**成
+#   「requires a selected Development Team」—— 与签名毫无关系。
+# 本工程只用到 getApplicationDocumentsDirectory，2.4.1 完全够用。
+dependency_overrides:
+  path_provider_foundation: 2.4.1

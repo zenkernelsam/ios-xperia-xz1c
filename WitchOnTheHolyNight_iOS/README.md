@@ -12,19 +12,39 @@
 
 ## 现状
 
-**已确认可行**，且已完成到「壳 + 工具链」齐备、等引擎编译：
+**已跑通，并且已产出可导入 LiveContainer 的双 IPA。**
 
 | 环节 | 状态 |
 |---|---|
 | XP3 解密 | ✅ 8908/8908 条目全部解出，逐条 adler32 自证（`tools/xp3_tool.py`） |
 | 引擎能力核验 | ✅ `.tft` / WebP / TLG / Ogg Vorbis / UTF-16LE / XP3 滤镜 全部在源码里找到 |
-| 引擎编译 | 🔨 vcpkg 依赖编译中（数小时量级，见下） |
-| App 壳 | ✅ Flutter 壳 + 分级日志 + 双帧通路 + 输入转发 + 单测 10/10 |
-| 中文出字 | ⚠️ 已备好 CJK 字体，**引擎侧注册补丁待做**（不做=整屏方框） |
-| 双 IPA 打包 | ✅ 脚本就绪（full / lite） |
+| **macOS 端到端** | ✅ **启动成功、持续出帧、中文正常出字**（证据帧 `docs/evidence_chinese_renders.png`） |
+| **iOS 引擎与 App** | ✅ 静态库（27 MB + 200 MB）→ `Runner.app`（arm64、未签名，用 xcodebuild 出包） |
+| **双 IPA** | ✅ `dist/WitchOnTheHolyNight_1.0.0.ipa`（1166 MB，资源随包）与 `dist/WitchOnTheHolyNight-lite_1.0.1.ipa`（62 MB）—— `verify_ipa.sh` 自查 19/0 与 13/0 |
+| 中文出字 | ✅ **实测正常**：走宿主机 CJK 字体（macOS 为冬青黑体，iOS 预期苹方），`[won-font]` 会把结果打出来 |
+| 引擎补丁 | ✅ 9 个（见 `patches/`），`build_engine.sh` 会对它们做幂等兜底 |
 
 **不需要 JIT**：TJS2 是 C++ 解释器，Flutter release 走 AOT —— LiveContainer 的
 JIT-Less 模式天然够用。
+
+### 版本号约定（与 NeetAndAngel 一致）
+
+完整包用当前版本号、**lite 包用版本号 + 1**（例如 full `1.0.0` / lite `1.0.1`），
+便于一眼区分形态。两个包必须**同 Bundle Identifier**（`com.local.witchontheholynight`），
+覆盖安装才不会丢 Documents 里的资源与存档。
+
+### 中断/断电后如何续跑
+
+```bash
+./tools/preflight.sh                     # 10 秒体检（工具链/磁盘/资源/字体）
+./tools/build_engine.sh macos release    # 续跑引擎（已编好的包不重编）
+bash ./tools/chain_ios.sh                # iOS 链条：等静态库 → App → 双 IPA → 自查 → 报告备份
+./tools/verify_ipa.sh dist/xxx.ipa       # 单独复验某个包
+```
+
+真机排查靠两样（**都不需要屏幕录制权限**）：
+- 日志 `Documents/WitchOnTheHolyNight-debug.log`（含引擎自身日志与 `[won-font]`）
+- 帧导出 `Documents/frames/*.bmp`（首帧 + 之后每 5 秒一张）
 
 ---
 

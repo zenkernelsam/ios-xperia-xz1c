@@ -96,12 +96,30 @@ if [ -f "$BIN" ]; then
     bad "架构异常：${ARCH}（真机只接受 arm64）"
   fi
 
-  # 引擎是静态库链进主二进制的：这里查符号是否存在
-  if nm -gU "$BIN" 2>/dev/null | grep -q "engine_open_game_async" \
-     || strings -a "$BIN" 2>/dev/null | grep -q "engine_open_game_async"; then
-    ok '主二进制里能找到引擎符号 engine_open_game_async（静态库已链入）'
+  # 引擎符号的**位置取决于 Podfile 是否用 use_frameworks!**：
+  #   use_frameworks!（本工程） → 静态库链进 flutter_engine_bridge.framework，
+  #   Runner 本体里查不到（实测：Runner=0、flutter_engine_bridge=1）。
+  # 所以必须遍历 App 内所有 Mach-O，只看 Runner 会**误报**「引擎没链进来」。
+  found_engine="no"
+  # 工程用 use_frameworks! → 静态库链进 flutter_engine_bridge.framework，
+  # Runner 本体里查不到（实测 Runner=0、framework=1）；所以两个都查。
+  # 注意写法：这里**不能**直接用 `cmd | grep -q` 组合 —— 本脚本开了 pipefail，
+  # 而 nm/strings 读大二进制时可能返回非 0，会把“匹配成功”也判成失败（实测踩到）。
+  for bin in "$APP/Runner" "$APP/Frameworks/flutter_engine_bridge.framework/flutter_engine_bridge"; do
+    [ -f "$bin" ] || continue
+    hit="$(strings -a "$bin" 2>/dev/null | grep -m1 engine_open_game_async || true)"
+    if [ -z "$hit" ]; then
+      hit="$(nm -g "$bin" 2>/dev/null | grep -m1 engine_open_game_async || true)"
+    fi
+    if [ -n "$hit" ]; then
+      found_engine="$(basename "$bin")"
+      break
+    fi
+  done
+  if [ "$found_engine" != "no" ]; then
+    ok "App 内找到引擎符号 engine_open_game_async（在 ${found_engine}）"
   else
-    bad '主二进制里找不到引擎符号 —— FFI 会起不来（表现：App 能开但一直说引擎不可用）'
+    bad 'App 内找不到引擎符号 —— FFI 会起不来（表现：App 能开但一直说引擎不可用）'
   fi
 else
   bad '缺少主程序 Runner'

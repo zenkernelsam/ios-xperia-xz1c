@@ -119,25 +119,29 @@ else
   log "flutter pub get"
   ( cd "$APP_DIR" && "$FLUTTER" pub get )
 
-  # ★ 不走 `flutter build ios`（它会卡在“需要一个 Development Team”的签名检查上，而
-  # 我们本来就要**未签名** IPA），改为两段：flutter 只生成配置，再用 xcodebuild
-  # 显式关闭签名出包。实测：flutter build 时 Xcode 其实是成功编完的（62s），
-  # 只是之后的签名检查把它判失败 —— 典型的误导性报错。
-  log "flutter build ios --config-only（只生成配置）"
-  ( cd "$APP_DIR" && "$FLUTTER" build ios "--$BUILD_TYPE" --config-only )
-
+  # ★ 不走 `flutter build ios`（连 --config-only 也会跑“要不要 Development Team”的签名
+  # 检查，直接判失败；实测：它其实已经把 Xcode 编完了，只是之后的检查把它判死 ——
+  # 典型的误导性报错）。
+  # 正解：交给 **xcodebuild**。Flutter 的 iOS 工程里本来就有 Run Script 阶段调
+  # `flutter assemble` 编 Dart（这就是 Flutter 的标准集成方式），
+  # 而 `flutter pub get` 已经生成了 Generated.xcconfig，所以 xcodebuild 能独立编出完整 App。
   log "pod install"
   ( cd "$APP_DIR/ios" && pod install ) || die "pod install 失败"
 
   xc_config="Release"
   [ "$BUILD_TYPE" = "debug" ] && xc_config="Debug"
   log "xcodebuild（CODE_SIGNING_ALLOWED=NO，产出未签名 Runner.app）"
+  # 注意：xcodebuild 可能返回非 0，但产物其实已经生成 —— 实测踩到过
+  # （例如它对未签名包仍报 code-signing 相关警告/错误码）。
+  # 所以这里**以产物为准**：只要 Runner.app 存在就继续，只把返回码记进日志。
   ( cd "$APP_DIR/ios" && xcodebuild \
       -workspace Runner.xcworkspace -scheme Runner \
       -configuration "$xc_config" -sdk iphoneos \
       -derivedDataPath build/ios_dd \
       CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-      build ) || die "xcodebuild 失败（未签名构建）"
+      build )
+  xc_rc=$?
+  [ "$xc_rc" -eq 0 ] || printf '\033[33m==> xcodebuild 返回 %s（以产物为准，继续）\033[0m\n' "$xc_rc"
 
   APP_BUNDLE="$APP_DIR/ios/build/ios_dd/Build/Products/${xc_config}-iphoneos/Runner.app"
   [ -d "$APP_BUNDLE" ] || die "找不到 iOS 产物：$APP_BUNDLE"
