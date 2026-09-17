@@ -109,11 +109,10 @@ sleep "${WAIT_SECONDS:-90}"
 
 step '断言'
 if [ -f "$LOG_PATH" ]; then
-  # 注意：引擎日志里的中文在日志文件里是乱码（编码问题），断言必须用 ASCII 标记 ——
-  # 之前用中文串 grep 导致本条误报为失败（实测踩到）。
-  grep -q 'StorageImpl: \[won\]' "$LOG_PATH" \
-    && ok '命中了补丁 0010 的大小写纠正分支' \
-    || bad '没有看到 StorageImpl: [won] 的日志 —— 补丁 0010 可能没编进去'
+  # 注：早前这里断言过 `StorageImpl: [won]`（当时补丁打在 GetLocalName 里）。
+  # 审查推翻了那个方案，正解改为“把真实大小写的父目录/$HOME 注册为引擎 home”
+  # （见图 stubs/ui_stubs.cpp patch 0012），因此不再有那行日志。
+  # 现在以**功能断言**为准：启动成功 + 无 startup.tjs 报错 + 有首帧。
   grep -q '启动状态=成功' "$LOG_PATH" \
     && ok '引擎启动状态=成功' || bad '引擎未启动成功（仍可能在 Cannot find storage startup.tjs）'
   grep -q 'Cannot find storage startup.tjs' "$LOG_PATH" \
