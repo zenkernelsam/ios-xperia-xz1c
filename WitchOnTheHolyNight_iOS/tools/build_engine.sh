@@ -234,6 +234,13 @@ check_engine_artifact "$ARTIFACT" "macOS"
 if [ "$PLATFORM" = "ios" ]; then
   PLUGIN_LIBS="$ENGINE_DIR/bridge/flutter_engine_bridge/ios/Libs"
   mkdir -p "$PLUGIN_LIBS"
+  # ★ 必须用 **Apple 的 libtool**（/usr/bin/libtool），不能只写 `libtool`：
+  # 本脚本为了 autotools 端口把 Homebrew 的 gnubin 放进了 PATH，那里也有一个
+  # `libtool`（GNU libtool），而它**不认 -static** —— 表现为合并时
+  #   libtool: error: unrecognised option: '-static'
+  # 于是“引擎已编完但静态库合并失败”，链条会误以为构建没产出而反复重启（实测踩到）。
+  LIBTOOL=/usr/bin/libtool
+  [ -x "$LIBTOOL" ] || die "找不到 Apple 的 libtool：$LIBTOOL"
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT
 
@@ -247,7 +254,7 @@ if [ "$PLATFORM" = "ios" ]; then
   [ ${#PROJECT_LIBS[@]} -gt 0 ] || die "没找到任何引擎静态库，编译可能没真正产出"
   log "  引擎库 ${#PROJECT_LIBS[@]} 个"
 
-  libtool -static -o "$TMP/base.a" "${PROJECT_LIBS[@]}"
+  "$LIBTOOL" -static -o "$TMP/base.a" "${PROJECT_LIBS[@]}"
   ar t "$TMP/base.a" | sort -u > "$TMP/objs.txt"
 
   # 深层插件子库（如 psdparse）里可能有不在 base 里的唯一 .o —— 必须补进来
@@ -267,7 +274,7 @@ if [ "$PLATFORM" = "ios" ]; then
 
   if [ ${#UNIQUE_OBJS[@]} -gt 0 ]; then
     log "  插件子库唯一目标文件 ${#UNIQUE_OBJS[@]} 个，一并合并"
-    libtool -static -o "$PLUGIN_LIBS/libengine_project.a" "$TMP/base.a" "${UNIQUE_OBJS[@]}"
+    "$LIBTOOL" -static -o "$PLUGIN_LIBS/libengine_project.a" "$TMP/base.a" "${UNIQUE_OBJS[@]}"
   else
     cp "$TMP/base.a" "$PLUGIN_LIBS/libengine_project.a"
   fi
@@ -289,7 +296,7 @@ if [ "$PLATFORM" = "ios" ]; then
   fi
   [ ${#VCPKG_LIBS[@]} -gt 0 ] || die "没找到 vcpkg 静态库：$VCPKG_LIB_DIR"
   log "  第三方库 ${#VCPKG_LIBS[@]} 个"
-  libtool -static -o "$PLUGIN_LIBS/libengine_vendors.a" "${VCPKG_LIBS[@]}"
+  "$LIBTOOL" -static -o "$PLUGIN_LIBS/libengine_vendors.a" "${VCPKG_LIBS[@]}"
   log "  → $PLUGIN_LIBS/libengine_vendors.a"
 
   check_engine_artifact "$PLUGIN_LIBS/libengine_project.a" "iOS项目库"

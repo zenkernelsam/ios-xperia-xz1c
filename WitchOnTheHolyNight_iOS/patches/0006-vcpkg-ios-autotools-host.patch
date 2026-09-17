@@ -1,8 +1,8 @@
 diff --git a/scripts/cmake/vcpkg_configure_make.cmake b/scripts/cmake/vcpkg_configure_make.cmake
-index a546dc0d7..8cd46cb2b 100644
+index a546dc0d7..b183b5867 100644
 --- a/scripts/cmake/vcpkg_configure_make.cmake
 +++ b/scripts/cmake/vcpkg_configure_make.cmake
-@@ -375,6 +375,40 @@ function(vcpkg_configure_make)
+@@ -375,7 +375,62 @@ function(vcpkg_configure_make)
      endif()
  
      # Apple platforms - cross-compiling support
@@ -41,9 +41,31 @@ index a546dc0d7..8cd46cb2b 100644
 +    endif()
 +
      if(VCPKG_TARGET_IS_APPLE)
++        # --- [WitchOnTheHolyNight patch 0006c] -------------------------------------------
++        # ★ iOS 必须**无条件**给出 --host/--build。
++        # 原因（实测）：下面的默认分支只在 `requires_autoconfig AND NOT arg_BUILD_TRIPLET`
++        # 或 `arg_DETERMINE_BUILD_TRIPLET` 时才会计算。而 **libexif 这类端口两者都不满足**
++        # → arg_BUILD_TRIPLET 为空 → autoconf 只好自己去“**运行**一个测试程序”来判定
++        # 是否在交叉编译 → 而 iOS 二进制在 macOS 上会**卡在内核态（U，kill -9 都无效）**
++        # → 卡在 “checking whether we are cross compiling...” 永挂。
++        # 因此 iOS 一律显式声明 host（目标）与 build（本机 mac），autoconf 直接就能
++        # 得出 cross_compiling=yes，不会去运行任何目标二进制。
++        # --------------------------------------------------------------------------------
++        if(VCPKG_TARGET_IS_IOS)
++            z_vcpkg_determine_autotools_host_arch_mac(BUILD_ARCH)
++            z_vcpkg_determine_autotools_target_arch_mac(TARGET_ARCH)
++            # ★ iOS **一律覆盖**（而不是“为空时才设”）：
++            # 引擎 triplet 自己设了 VCPKG_MAKE_BUILD_TRIPLET="--host=aarch64-apple-ios"，
++            # 但那**只有 host、没有 build** —— autoconf 仍会去“运行一个测试程序”
++            # 来判定是否交叉编译，于是在 iOS 上直接卡在内核态（U，kill -9 都无效）。
++            # 所以这里不看原值，直接写成 host + build 两段（覆盖掉只有 host 的那种）。
++            set(arg_BUILD_TRIPLET "--host=${TARGET_ARCH}-apple-ios --build=${BUILD_ARCH}-apple-darwin")
++            debug_message("Using make triplet (won ios, forced): ${arg_BUILD_TRIPLET}")
++        endif()
          if (requires_autoconfig AND NOT arg_BUILD_TRIPLET OR arg_DETERMINE_BUILD_TRIPLET)
              z_vcpkg_determine_autotools_host_arch_mac(BUILD_ARCH) # machine you are building on => --build=
-@@ -385,7 +419,29 @@ function(vcpkg_configure_make)
+             z_vcpkg_determine_autotools_target_arch_mac(TARGET_ARCH)
+@@ -385,7 +440,29 @@ function(vcpkg_configure_make)
              # https://stackoverflow.com/questions/21990021/how-to-determine-host-value-for-configure-when-using-cross-compiler
              # Only for ports using autotools so we can assume that they follow the common conventions for build/target/host
              if(NOT "${TARGET_ARCH}" STREQUAL "${BUILD_ARCH}" OR NOT VCPKG_TARGET_IS_OSX) # we don't need to specify the additional flags if we build natively.
