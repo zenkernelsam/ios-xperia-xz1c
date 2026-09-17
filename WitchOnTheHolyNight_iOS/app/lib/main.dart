@@ -404,9 +404,12 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       borderRadius: BorderRadius.circular(8),
       child: Padding(
         padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
+        // 整个面板可滚动：按钮/日志再长也不会被屏幕边缘切掉。
+        // （位置仍靠右，左侧的失败页 debug 信息不被挡住。）
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
             Row(
               children: [
                 const Expanded(
@@ -470,7 +473,11 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
             const Text('日志尾部（完整内容见 Documents 下的日志文件）',
                 style: TextStyle(color: Colors.white54, fontSize: 11)),
             const SizedBox(height: 4),
-            Expanded(
+            // ★ 固定高度而不是 Expanded（实测教训）：面板外层套了 SafeArea 后，
+            // Expanded 会被底部手势条的 padding 挤压，面板整体变矮、按钮被切。
+            // 改成固定高度的日志框，再让**整个面板**可滚动，就不会再出现“被遮住”。
+            SizedBox(
+              height: 190,
               child: Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(6),
@@ -488,6 +495,7 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
               ),
             ),
           ],
+          ),
         ),
       ),
     );
