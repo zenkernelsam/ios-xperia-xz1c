@@ -1,0 +1,81 @@
+diff --git a/cpp/core/base/impl/StorageImpl.cpp b/cpp/core/base/impl/StorageImpl.cpp
+index fd6d0ec..e18b58c 100644
+--- a/cpp/core/base/impl/StorageImpl.cpp
++++ b/cpp/core/base/impl/StorageImpl.cpp
+@@ -157,6 +157,63 @@ bool tTVPFileMedia::CheckExistentStorage(const ttstr &name) {
+     return TVPCheckExistentLocalFile(_name);
+ }
+ 
++//---------------------------------------------------------------------------
++// [WitchOnTheHolyNight patch 0010] 大小写纠正
++//
++// 背景：iOS 文件系统**大小写敏感**，而 storage 名会被规范化为小写，于是
++// GetLocalName() 得到的本地路径也是小写，直接 fopen 会失败：
++//   · 兄弟 xp3 打不开 → AutoMountXP3 报 “Failed to open sibling archive”
++//     → 启动报 Cannot find storage startup.tjs
++//   · 字体等带大写字母的文件同理（DroidSansFallback.ttf → droidsansfallback.ttf）
++// macOS 默认大小写**不**敏感，所以这个 bug 在本机永远看不出来。
++//
++// 做法：仅在原路径确实访问不了时，从根开始逐级用 readdir 做不区分大小写的匹配，
++// 把真实大小写拼回来。能访问/非 Apple 平台时几乎零开销；尽量纠正而不强行失败。
++//---------------------------------------------------------------------------
++#if defined(__APPLE__) || defined(__linux__)
++static ttstr WonCaseCorrectLocalPath(const ttstr &in) {
++    std::string p = in.AsStdString();
++    if(p.empty() || p[0] != '/')
++        return in;
++    if(access(p.c_str(), F_OK) == 0)
++        return in; // 已经能访问，直接用（正常情况走这里）
++
++    std::string out;
++    size_t i = 1;
++    while(i <= p.size()) {
++        size_t j = p.find('/', i);
++        if(j == std::string::npos)
++            j = p.size();
++        std::string comp = p.substr(i, j - i);
++        if(comp.empty()) { // 跳过连续斜杠
++            i = j + 1;
++            continue;
++        }
++        std::string cur = out + "/" + comp;
++        if(access(cur.c_str(), F_OK) != 0) {
++            DIR *d = opendir(out.empty() ? "/" : out.c_str());
++            if(d) {
++                struct dirent *e;
++                while((e = readdir(d)) != nullptr) {
++                    if(strcasecmp(e->d_name, comp.c_str()) == 0) {
++                        cur = out + "/" + e->d_name;
++                        break;
++                    }
++                }
++                closedir(d);
++            }
++        }
++        out = cur;
++        i = j + 1;
++    }
++    if(!out.empty() && access(out.c_str(), F_OK) == 0) {
++        spdlog::info("StorageImpl: [won] 大小写纠正 {} -> {}", p, out);
++        return ttstr(out.c_str());
++    }
++    return in;
++}
++#endif
++
+ //---------------------------------------------------------------------------
+ tTJSBinaryStream *tTVPFileMedia::Open(const ttstr &name, tjs_uint32 flags) {
+     // open storage named "name".
+@@ -169,6 +226,12 @@ tTJSBinaryStream *tTVPFileMedia::Open(const ttstr &name, tjs_uint32 flags) {
+     ttstr _name(name);
+     GetLocalName(_name);
+ 
++#if defined(__APPLE__) || defined(__linux__)
++    // [won patch 0010] 见上方注释：iOS 上把小写的本地路径纠正回真实大小写。
++    // macOS（大小写不敏感）下 access() 一般直接成功，走不到这里，行为不变。
++    _name = WonCaseCorrectLocalPath(_name);
++#endif
++
+     return new tTVPLocalFileStream(origname, _name, flags);
+ }
+ 
