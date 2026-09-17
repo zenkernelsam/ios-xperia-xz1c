@@ -1,8 +1,49 @@
 diff --git a/scripts/cmake/vcpkg_configure_make.cmake b/scripts/cmake/vcpkg_configure_make.cmake
-index a546dc0d7..5e86ee19e 100644
+index a546dc0d7..8cd46cb2b 100644
 --- a/scripts/cmake/vcpkg_configure_make.cmake
 +++ b/scripts/cmake/vcpkg_configure_make.cmake
-@@ -385,7 +385,29 @@ function(vcpkg_configure_make)
+@@ -375,6 +375,40 @@ function(vcpkg_configure_make)
+     endif()
+ 
+     # Apple platforms - cross-compiling support
++    # --- [WitchOnTheHolyNight patch 0006b] -----------------------------------------------
++    # iOS 交叉编译时，**gnulib 的 locale 系列检查不看 cross_compiling**，会去
++    # “编译并运行”目标平台的可执行文件。而 iOS 二进制在 macOS 上不是“运行失败”，
++    # 是**卡在内核态（进程状态 U，连 kill -9 都无效）** → configure 永挂、CPU 0%、
++    # 每个包都会在 buildtrees 里积下一个卡死的 conftest。
++    # 实测中招的包：libiconv、gettext-libintl（gettext）、libexif …（同一类问题）。
++    #
++    # 这类检查都支持用 cache 变量直接给答案，生成形式统一为：
++    #     if test ${xxx_locale_yyy+y}
++    # 所以在跑 configure **之前**，把所有 configure 里的这类 guard 换成
++    # “先赋值 none（等义“无此 locale”）、再无条件跳过”。
++    #
++    # 两个关键细节（都是实测踩出来的）：
++    #   1) 必须**递归**处理：一个包里往往有多个 configure（gettext 就有顶层 + 
++    #      gettext-runtime/intl/configure 等，卡住的是子目录那份）；
++    #   2) 必须放在 **vcpkg 脚本层**（而不是逐包建 overlay 端口）：这样才能一次覆盖
++    #      全部 autotools 端口，而不是修一个撞一个。
++    # 幂等：补丁过的 configure 里已无该 guard，重复执行不会再改。
++    # ---------------------------------------------------------------------------------------
++    if(VCPKG_TARGET_IS_IOS AND DEFINED SOURCE_PATH AND IS_DIRECTORY "${SOURCE_PATH}")
++        file(GLOB_RECURSE _won_cfgs "${SOURCE_PATH}/*configure")
++        foreach(_won_cfg IN LISTS _won_cfgs)
++            if(_won_cfg MATCHES "configure\\..*$")
++                continue()
++            endif()
++            file(READ "${_won_cfg}" _won_text)
++            string(REGEX REPLACE
++                "if test \\$\\{([A-Za-z0-9_]*[Ll]ocale[A-Za-z0-9_]*)\\+y\\}"
++                "\\1=none\nif :"
++                _won_text "${_won_text}")
++            file(WRITE "${_won_cfg}" "${_won_text}")
++        endforeach()
++    endif()
++
+     if(VCPKG_TARGET_IS_APPLE)
+         if (requires_autoconfig AND NOT arg_BUILD_TRIPLET OR arg_DETERMINE_BUILD_TRIPLET)
+             z_vcpkg_determine_autotools_host_arch_mac(BUILD_ARCH) # machine you are building on => --build=
+@@ -385,7 +419,29 @@ function(vcpkg_configure_make)
              # https://stackoverflow.com/questions/21990021/how-to-determine-host-value-for-configure-when-using-cross-compiler
              # Only for ports using autotools so we can assume that they follow the common conventions for build/target/host
              if(NOT "${TARGET_ARCH}" STREQUAL "${BUILD_ARCH}" OR NOT VCPKG_TARGET_IS_OSX) # we don't need to specify the additional flags if we build natively.

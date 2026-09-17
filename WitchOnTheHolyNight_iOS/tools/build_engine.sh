@@ -143,6 +143,8 @@ if [ "$PLATFORM" = "ios" ]; then
   # 因为工作区那份是 1.19（比 baseline 新），根本不是一个端口。
   apply_engine_patch "0008-libiconv-ios-overlay-port.patch" "patch 0007" \
     "vcpkg/ports/libiconv/portfile.cmake" "libiconv iOS locale 检查"
+  apply_engine_patch "0009-gettext-libintl-ios-overlay-port.patch" "patch 0009" \
+    "vcpkg/ports/gettext-libintl/portfile.cmake" "gettext-libintl iOS locale 检查"
 fi
 
 # 二进制缓存固定到工作区内：
