@@ -1,0 +1,50 @@
+diff --git a/cpp/core/base/impl/StorageImpl.cpp b/cpp/core/base/impl/StorageImpl.cpp
+index fd6d0ec..b0f4de2 100644
+--- a/cpp/core/base/impl/StorageImpl.cpp
++++ b/cpp/core/base/impl/StorageImpl.cpp
+@@ -1499,6 +1499,45 @@ void TVPAutoMountSiblingXP3Archives() {
+ 
+     ttstr projBaseName = TVPExtractStorageName(projDir);
+ 
++    // --- [WitchOnTheHolyNight patch 0010] ---------------------------------------------
++    // iOS 文件系统**大小写敏感**，而 storage 名已被规范化为小写（TVPProjectDir 就是小写
++    // 形式），於是用 parentStoragePath 去 opendir 必然失败：
++    //   AutoMountXP3: nativeParent=/private/var/mobile/containers/data/.../documents/applications/...
++    //   AutoMountXP3: opendir failed for: ...
++    // → 一个归档都没挂载 → 启动报 “Cannot find storage startup.tjs”。
++    // macOS 上之所以看不出来，是因为它默认大小写**不**敏感，小写路径照样能打开。
++    //
++    // 修法：引擎本来就保存着**未经规范化的原始路径** TVPNativeProjectDir
++    // （就是上层传进来的那个真实路径），用它取父目录作为扫描/打开归档的基准。
++    // 仅在磁盘上确实存在时替换，不影响其他平台。
++    // ---------------------------------------------------------------------------------
++    extern ttstr TVPNativeProjectDir;
++    try {
++        if(!TVPNativeProjectDir.IsEmpty()) {
++            ttstr nativeProjDir = TVPNativeProjectDir;
++            tjs_int nlen = nativeProjDir.GetLen();
++            while(nlen > 0 && (nativeProjDir[nlen - 1] == TJS_W('/') ||
++                               nativeProjDir[nlen - 1] == TJS_W('\\')))
++                nlen--;
++            if(nlen > 0) {
++                nativeProjDir = nativeProjDir.SubString(0, nlen);
++                ttstr nativeParentPath = TVPExtractStoragePath(nativeProjDir);
++                if(!nativeParentPath.IsEmpty() &&
++                   nativeParentPath.AsStdString() != parentStoragePath.AsStdString()) {
++                    DIR *wonProbe = opendir(nativeParentPath.AsStdString().c_str());
++                    if(wonProbe) {
++                        closedir(wonProbe);
++                        spdlog::info("AutoMountXP3: [won] 大小写敏感文件系统：改用原始父目录 {}",
++                                     nativeParentPath.AsStdString());
++                        parentStoragePath = nativeParentPath;
++                    }
++                }
++            }
++        }
++    } catch(...) {
++        spdlog::warn("AutoMountXP3: [won] 原始路径替换失败，继续用原值");
++    }
++
+     spdlog::info("AutoMountXP3: TVPProjectDir={}", TVPProjectDir.AsStdString());
+     spdlog::info("AutoMountXP3: parentStoragePath={}", parentStoragePath.AsStdString());
+     spdlog::info("AutoMountXP3: projBaseName={}", projBaseName.AsStdString());

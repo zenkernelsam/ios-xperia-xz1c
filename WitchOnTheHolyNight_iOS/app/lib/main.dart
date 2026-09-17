@@ -274,7 +274,17 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           if (!_booting && textureId == null) Positioned.fill(child: _buildFailurePage(root)),
           if (_booting) Positioned.fill(child: _buildBootingPage()),
           Positioned(top: 8, right: 8, child: _buildPanelEntry()),
-          if (_panelOpen) Positioned(top: 44, right: 8, bottom: 8, width: 420, child: _buildPanel(root)),
+          // 面板：宽度按屏幕自适应（手机上 420 太宽会把主页面文字挤住），
+          // 并且用 SafeArea 避开底部手势条/刘海 —— 实测在手机横屏上面板底部按钮
+          // （发送返回键 / 打开 trace）会被手势条遮住。
+          if (_panelOpen)
+            Positioned(
+              top: 44,
+              right: 8,
+              bottom: 8,
+              width: (MediaQuery.of(context).size.width - 24).clamp(260.0, 420.0),
+              child: SafeArea(top: false, left: false, child: _buildPanel(root)),
+            ),
         ],
       ),
     );
@@ -494,7 +504,14 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
             child: Text(key, style: const TextStyle(color: Colors.white54, fontSize: 11)),
           ),
           Expanded(
-            child: Text(value, style: const TextStyle(color: Colors.white, fontSize: 11)),
+            // maxLines + 省略号：实测「资源」那一行是完整沙箱路径，不限制行数时
+            // 会把面板其它内容顶出去（手机上尤其明显）。完整路径仍在日志里，
+            // 这里只做展示；长按可选可复制。
+            child: SelectableText(
+              value,
+              maxLines: 4,
+              style: const TextStyle(color: Colors.white, fontSize: 11),
+            ),
           ),
         ],
       ),
