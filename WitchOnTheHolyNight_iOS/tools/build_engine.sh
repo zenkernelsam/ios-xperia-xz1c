@@ -103,17 +103,46 @@ fi
 export VCPKG_ROOT
 [ -x "$VCPKG_ROOT/vcpkg" ] || die "vcpkg 未 bootstrap：$VCPKG_ROOT/vcpkg"
 
-# vcpkg 的 iOS autotools host 修复（补丁 0006）—— 只有 iOS 需要。
-# 为何要在这里兜底：_ref/vcpkg 是我们管理的克隆，重新拉取/更新后会丢掉这个修复，
-# 而它一旦缺失，iOS 构建会在 libiconv 这类 autotools 端口上**卡死**（autotools 误以为
-# 不是交叉编译，就去运行 iOS 目标的可执行文件，conftest 卡在 _dyld_start，CPU 0%）。
-if [ "$PLATFORM" = "ios" ]; then
-  VCPKG_MAKE_CMAKE="$VCPKG_ROOT/scripts/cmake/vcpkg_configure_make.cmake"
-  if [ -f "$VCPKG_MAKE_CMAKE" ] && ! grep -q "patch 0006" "$VCPKG_MAKE_CMAKE"; then
-    log '应用 vcpkg iOS autotools 修复（补丁 0006）'
-    ( cd "$VCPKG_ROOT" && git apply "$ROOT/patches/0006-vcpkg-ios-autotools-host.patch" ) \
-      || die "补丁 0006 应用失败：$ROOT/patches/0006-vcpkg-ios-autotools-host.patch"
+# vcpkg 侧的 iOS 修复（补丁 0006/0007）—— 只有 iOS 需要。
+# 为何要在这里兜底：_ref/vcpkg 是我们管理的克隆，重新拉取/更新后会丢掉这些修复，
+# 而它们一旦缺失，iOS 构建会在 autotools 端口上**卡死**：autotools 误以为不是交叉编译，
+# 就去**运行** iOS 目标的可执行文件，而那种二进制在 macOS 上不是运行失败、
+# 是卡在内核态（状态 U，连 kill -9 都无效）→ configure 永挂、CPU 0%。
+#   0006：vcpkg_configure_make.cmake 的 Apple 分支改用 --host=<arch>-apple-ios
+#   0007：libiconv 端口预设 gt_cv_locale_en_utf8，跳过 gnulib 的“编译并运行”检查
+apply_vcpkg_patch() {
+  local patch_name="$1" marker="$2" target_file="$3" label="$4"
+  [ -f "$VCPKG_ROOT/$target_file" ] || return 0
+  if grep -q "$marker" "$VCPKG_ROOT/$target_file"; then
+    return 0
   fi
+  log "应用 vcpkg 修复（${label}）：$patch_name"
+  ( cd "$VCPKG_ROOT" && git apply "$ROOT/patches/$patch_name" ) \
+    || die "补丁应用失败：$patch_name（手动：cd _ref/vcpkg && git apply ../../patches/$patch_name）"
+}
+
+# 把补丁应用到**引擎仓库**（用于引擎侧的 overlay 端口等；重拉引擎后会丢，所以幂等兜底）
+apply_engine_patch() {
+  local patch_name="$1" marker="$2" target_file="$3" label="$4"
+  [ -f "$ENGINE_DIR/$target_file" ] || return 0
+  if grep -q "$marker" "$ENGINE_DIR/$target_file"; then
+    return 0
+  fi
+  log "应用引擎侧修复（${label}）：$patch_name"
+  ( cd "$ENGINE_DIR" && git apply "$ROOT/patches/$patch_name" ) \
+    || die "补丁应用失败：$patch_name（手动：cd _ref/KrKr2-Next && git apply ../../patches/$patch_name）"
+}
+if [ "$PLATFORM" = "ios" ]; then
+  apply_vcpkg_patch "0006-vcpkg-ios-autotools-host.patch" "patch 0006" \
+    "scripts/cmake/vcpkg_configure_make.cmake" "iOS autotools host"
+  # ★ 注意：libiconv 的修复必须落在**引擎的 overlay 端口**目录，而不是 vcpkg 工作区。
+  # 实测四轮才找到原因：versioning 模式下 vcpkg **不读工作区的 ports/**，
+  # 它从 git 快照物化端口（buildtrees/versioning_/versions/<port>/<hash>/），
+  # 所以改 _ref/vcpkg/ports/libiconv/ 完全无效；必须做成 overlay 端口。
+  # 同理，overlay 端口内容要取自 vcpkg-configuration.json 的 baseline 提交（1.18#1），
+  # 因为工作区那份是 1.19（比 baseline 新），根本不是一个端口。
+  apply_engine_patch "0008-libiconv-ios-overlay-port.patch" "patch 0007" \
+    "vcpkg/ports/libiconv/portfile.cmake" "libiconv iOS locale 检查"
 fi
 
 # 二进制缓存固定到工作区内：

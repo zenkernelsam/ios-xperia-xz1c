@@ -1,8 +1,8 @@
 diff --git a/scripts/cmake/vcpkg_configure_make.cmake b/scripts/cmake/vcpkg_configure_make.cmake
-index a546dc0d7..f05639476 100644
+index a546dc0d7..5e86ee19e 100644
 --- a/scripts/cmake/vcpkg_configure_make.cmake
 +++ b/scripts/cmake/vcpkg_configure_make.cmake
-@@ -385,7 +385,23 @@ function(vcpkg_configure_make)
+@@ -385,7 +385,29 @@ function(vcpkg_configure_make)
              # https://stackoverflow.com/questions/21990021/how-to-determine-host-value-for-configure-when-using-cross-compiler
              # Only for ports using autotools so we can assume that they follow the common conventions for build/target/host
              if(NOT "${TARGET_ARCH}" STREQUAL "${BUILD_ARCH}" OR NOT VCPKG_TARGET_IS_OSX) # we don't need to specify the additional flags if we build natively.
@@ -12,15 +12,21 @@ index a546dc0d7..f05639476 100644
 +                #   --host=arm64-apple-darwin 与 configure 自己猜出的 --build 相同
 +                #   → autotools 认为**不是交叉编译** → 去运行 iOS 目标的可执行文件
 +                #   → conftest 卡死在 _dyld_start。
-+                # 实测：libiconv 的 "checking for an english Unicode locale..." 就卡在这里，
++                # 实测：libiconv 的 "checking for an english Unicode locale..."（以及
++                # "checking whether we are cross compiling..."）就卡在这里，
 +                # 十几分钟无输出、CPU 0%；进程树 configure → configure → ./conftest（Mach-O arm64，
-+                # 但目标是 iOS）。引擎 triplet 里那条 VCPKG_MAKE_BUILD_TRIPLET 修复也拦不住，
-+                # 因为本文件会把它覆盖掉。
-+                # 正确做法：iOS 目标用 -apple-ios，让 host 与 build 不同，
-+                # autotools 就会跳过所有“编译并运行”的测试。
++                # 但目标是 iOS，状态 U 无法 kill）。引擎 triplet 里那条 VCPKG_MAKE_BUILD_TRIPLET
++                # 修复也拦不住，因为本文件会把它覆盖掉。
++                # 正确做法：iOS 目标给出 --host=-apple-ios 与 --build=-apple-darwin，
++                # 让 autoconf 直接判定为交叉编译。
 +                # -----------------------------------------------------------------------
 +                if(VCPKG_TARGET_IS_IOS)
-+                    set(arg_BUILD_TRIPLET "--host=${TARGET_ARCH}-apple-ios")
++                    # 必须同时给 --build：只给 --host 时，autoconf 仍会**运行**一次 conftest
++                    # 来判定是否交叉编译；而 iOS 二进制在 macOS 上不是“运行失败”，是
++                    # **卡在内核里（状态 U，kill -9 都无效）**，导致 configure 永挂。
++                    # 显式声明 --build 为 Mac 主机后，autoconf 直接由 host≠build 得出
++                    # cross_compiling=yes，在运行任何目标二进制之前就跳过所有“编译并运行”测试。
++                    set(arg_BUILD_TRIPLET "--host=${TARGET_ARCH}-apple-ios --build=${BUILD_ARCH}-apple-darwin")
 +                else()
 +                    set(arg_BUILD_TRIPLET "--host=${TARGET_ARCH}-apple-darwin")
 +                endif()
