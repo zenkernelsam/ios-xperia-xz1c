@@ -86,6 +86,10 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
 
   GameRoot? _root;
   bool _panelOpen = false;
+  // 多指手势支持：记录当前按下的指针，用于识别“双指轻点 = 右键”。
+  // 引擎的 tTVPMouseButton：mbLeft=0 / mbRight=1 / mbMiddle=2。
+  final Set<int> _activePointers = <int>{};
+  bool _twoFingerTap = false;
   bool _booting = true;
   String _bootNote = '正在定位游戏资源…';
   String _migrateNote = '';
@@ -297,9 +301,30 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
         final size = Size(constraints.maxWidth, constraints.maxHeight);
         return Listener(
           behavior: HitTestBehavior.opaque,
-          onPointerDown: (event) => unawaited(_engine.pointerDown(event.localPosition, size)),
-          onPointerMove: (event) => unawaited(_engine.pointerMove(event.localPosition, size)),
-          onPointerUp: (event) => unawaited(_engine.pointerUp(event.localPosition, size)),
+          // 手势方案（手游化，对齐 Kirikiroid2）：
+          //   单指轻点 = 左键（推进剧情）
+          //   双指轻点 = 右键（KiriKiri 右键 = 系统菜单：存档/读档/设置）
+          onPointerDown: (event) {
+            _activePointers.add(event.pointer);
+            if (_activePointers.length >= 2) _twoFingerTap = true;
+            unawaited(_engine.pointerDown(event.localPosition, size));
+          },
+          onPointerMove: (event) =>
+              unawaited(_engine.pointerMove(event.localPosition, size)),
+          onPointerUp: (event) {
+            final twoFinger = _twoFingerTap;
+            _activePointers.remove(event.pointer);
+            if (_activePointers.isEmpty) _twoFingerTap = false;
+            unawaited(_engine.pointerUp(event.localPosition, size));
+            // 双指轻点：等全部手抬起后再补发右键，避免单指被误判
+            if (twoFinger && _activePointers.isEmpty) {
+              unawaited(_engine.sendRightClick(event.localPosition, size));
+            }
+          },
+          onPointerCancel: (event) {
+            _activePointers.remove(event.pointer);
+            if (_activePointers.isEmpty) _twoFingerTap = false;
+          },
           child: FittedBox(
             fit: BoxFit.contain,
             child: SizedBox(

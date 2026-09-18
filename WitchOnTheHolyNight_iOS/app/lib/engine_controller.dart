@@ -525,11 +525,14 @@ class EngineController extends ChangeNotifier {
     final point = _toEngineSpace(local, widgetSize);
     DLog.t('input', 'pointerDown 控件=$local → 引擎=(${point.dx.toStringAsFixed(1)},'
         '${point.dy.toStringAsFixed(1)})');
+    // ★ 按钮值必须用引擎的 tTVPMouseButton 枚举：mbLeft=0 / mbRight=1 / mbMiddle=2。
+    // 这里原为 1（= 右键）—— 于是点击屏幕等于右键，KiriKiri 的右键正是“呼出系统菜单”，
+    // 真机上表现为“点一下就弹系统菜单、再按就是返回，什么也做不了”。
     await _bridge.engineSendInput(EngineInputEventData(
       type: kEngineInputEventPointerDown,
       x: point.dx,
       y: point.dy,
-      button: 1,
+      button: 0,
     ));
   }
 
@@ -548,6 +551,26 @@ class EngineController extends ChangeNotifier {
     final point = _toEngineSpace(local, widgetSize);
     DLog.t('input', 'pointerUp → (${point.dx.toStringAsFixed(1)},'
         '${point.dy.toStringAsFixed(1)})');
+    await _bridge.engineSendInput(EngineInputEventData(
+      type: kEngineInputEventPointerUp,
+      x: point.dx,
+      y: point.dy,
+      button: 0,
+    ));
+  }
+
+  /// 双指轻点 → 右键（mbRight=1）。KiriKiri 里右键 = 呼出系统菜单（存档/读档/设置）。
+  /// 手游化方案（对齐 Kirikiroid2）：单指轻点=左键推进，双指轻点=右键菜单。
+  Future<void> sendRightClick(ui.Offset local, ui.Size widgetSize) async {
+    final point = _toEngineSpace(local, widgetSize);
+    DLog.i('input', '双指轻点 → 右键 (${point.dx.toStringAsFixed(1)},'
+        '${point.dy.toStringAsFixed(1)})');
+    await _bridge.engineSendInput(EngineInputEventData(
+      type: kEngineInputEventPointerDown,
+      x: point.dx,
+      y: point.dy,
+      button: 1,
+    ));
     await _bridge.engineSendInput(EngineInputEventData(
       type: kEngineInputEventPointerUp,
       x: point.dx,
