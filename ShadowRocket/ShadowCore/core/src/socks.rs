@@ -4,9 +4,14 @@
 use std::net::IpAddr;
 
 pub fn encode_addr(target: &str) -> Result<Vec<u8>, String> {
-    let (host, port_s) = target.rsplit_once(':').ok_or_else(|| format!("bad target {target}"))?;
+    let (host, port_s) = target
+        .rsplit_once(':')
+        .ok_or_else(|| format!("bad target {target}"))?;
     // "[::1]:443" -> "::1"; bracketed form keeps the port split unambiguous.
-    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
     let port: u16 = port_s.parse().map_err(|_| format!("bad port {port_s}"))?;
     let mut out = Vec::with_capacity(1 + host.len() + 3);
     match host.parse::<IpAddr>() {

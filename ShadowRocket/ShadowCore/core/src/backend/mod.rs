@@ -92,36 +92,156 @@ pub struct Entry {
 
 /// type string -> implementation, mirroring the author's static dictionary.
 static BUILTIN: &[Entry] = &[
-    Entry { kind: "direct", class: "direct", build: Some(direct::new) },
-    Entry { kind: "DIRECT", class: "direct", build: Some(direct::new) },
-    Entry { kind: "Shadowsocks", class: "DLWSSBackend", build: Some(ss::new) },
-    Entry { kind: "ShadowsocksR", class: "DLWSSRBackend", build: None },
-    Entry { kind: "Vmess", class: "DLWVmessBackend", build: None },
-    Entry { kind: "VLESS", class: "DLWVmessBackend", build: None },
-    Entry { kind: "HTTP", class: "DLWHTTPBackend", build: None },
-    Entry { kind: "HTTPS", class: "DLWHTTPBackend", build: None },
-    Entry { kind: "HTTP2", class: "DLWHTTP2Backend", build: None },
-    Entry { kind: "HTTP3", class: "DLWHTTP2Backend", build: None },
-    Entry { kind: "Socks5", class: "DLWSocksBackend", build: None },
-    Entry { kind: "SSocks5", class: "DLWSocksBackend", build: None },
-    Entry { kind: "Trojan", class: "DLWTrojanBackend", build: Some(trojan::new) },
-    Entry { kind: "GFW.Press", class: "DLWGFWPressBackend", build: None },
-    Entry { kind: "Lua", class: "DLWLuaBackend", build: None },
-    Entry { kind: "Snell", class: "DLWSnellBackend", build: None },
-    Entry { kind: "Relay", class: "DLWGostBackend", build: None },
-    Entry { kind: "Brook", class: "DLWBrookBackend", build: None },
-    Entry { kind: "Hysteria", class: "DLWHysteriaBackend", build: None },
-    Entry { kind: "Hysteria2", class: "DLWHysteria2Backend", build: None },
-    Entry { kind: "TUIC", class: "DLWTUICBackend", build: None },
-    Entry { kind: "Juicity", class: "DLWTUICBackend", build: None },
-    Entry { kind: "Mieru", class: "DLWMieruBackend", build: None },
-    Entry { kind: "WireGuard", class: "DLWWireGuardBackend", build: None },
-    Entry { kind: "SSH", class: "DLWSSHBackend", build: None },
-    Entry { kind: "AnyTLS", class: "DLWAnyTLSBackend", build: None },
-    Entry { kind: "OpenConnect", class: "DLWOpenConnectBackend", build: None },
-    Entry { kind: "TrustTunnel", class: "DLWTrustTunnelBackend", build: None },
-    Entry { kind: "MASQUE", class: "DLWMasqueBackend", build: None },
-    Entry { kind: "Sudoku", class: "DLWSudokuBackend", build: None },
+    Entry {
+        kind: "direct",
+        class: "direct",
+        build: Some(direct::new),
+    },
+    Entry {
+        kind: "DIRECT",
+        class: "direct",
+        build: Some(direct::new),
+    },
+    Entry {
+        kind: "Shadowsocks",
+        class: "DLWSSBackend",
+        build: Some(ss::new),
+    },
+    Entry {
+        kind: "ShadowsocksR",
+        class: "DLWSSRBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Vmess",
+        class: "DLWVmessBackend",
+        build: None,
+    },
+    Entry {
+        kind: "VLESS",
+        class: "DLWVmessBackend",
+        build: None,
+    },
+    Entry {
+        kind: "HTTP",
+        class: "DLWHTTPBackend",
+        build: None,
+    },
+    Entry {
+        kind: "HTTPS",
+        class: "DLWHTTPBackend",
+        build: None,
+    },
+    Entry {
+        kind: "HTTP2",
+        class: "DLWHTTP2Backend",
+        build: None,
+    },
+    Entry {
+        kind: "HTTP3",
+        class: "DLWHTTP2Backend",
+        build: None,
+    },
+    Entry {
+        kind: "Socks5",
+        class: "DLWSocksBackend",
+        build: None,
+    },
+    Entry {
+        kind: "SSocks5",
+        class: "DLWSocksBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Trojan",
+        class: "DLWTrojanBackend",
+        build: Some(trojan::new),
+    },
+    Entry {
+        kind: "GFW.Press",
+        class: "DLWGFWPressBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Lua",
+        class: "DLWLuaBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Snell",
+        class: "DLWSnellBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Relay",
+        class: "DLWGostBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Brook",
+        class: "DLWBrookBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Hysteria",
+        class: "DLWHysteriaBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Hysteria2",
+        class: "DLWHysteria2Backend",
+        build: None,
+    },
+    Entry {
+        kind: "TUIC",
+        class: "DLWTUICBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Juicity",
+        class: "DLWTUICBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Mieru",
+        class: "DLWMieruBackend",
+        build: None,
+    },
+    Entry {
+        kind: "WireGuard",
+        class: "DLWWireGuardBackend",
+        build: None,
+    },
+    Entry {
+        kind: "SSH",
+        class: "DLWSSHBackend",
+        build: None,
+    },
+    Entry {
+        kind: "AnyTLS",
+        class: "DLWAnyTLSBackend",
+        build: None,
+    },
+    Entry {
+        kind: "OpenConnect",
+        class: "DLWOpenConnectBackend",
+        build: None,
+    },
+    Entry {
+        kind: "TrustTunnel",
+        class: "DLWTrustTunnelBackend",
+        build: None,
+    },
+    Entry {
+        kind: "MASQUE",
+        class: "DLWMasqueBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Sudoku",
+        class: "DLWSudokuBackend",
+        build: None,
+    },
 ];
 
 /// A backend table. Tests and embedders can extend it, which is what makes
@@ -164,12 +284,12 @@ impl Registry {
     pub fn build(&self, srv: &Server) -> Result<Box<dyn Backend>, String> {
         match self.entry(&srv.kind) {
             None => Err(format!("backend type {:?} is not supported", srv.kind)),
-            Some(Entry { build: None, kind, .. }) => {
-                Err(format!("backend type {kind:?} is known but not implemented yet"))
-            }
             Some(Entry {
-                build: Some(f), ..
-            }) => f(srv),
+                build: None, kind, ..
+            }) => Err(format!(
+                "backend type {kind:?} is known but not implemented yet"
+            )),
+            Some(Entry { build: Some(f), .. }) => f(srv),
         }
     }
 
@@ -326,7 +446,10 @@ mod tests {
         s.forward = true;
         let chained = r.build_chain(&s, 0).unwrap();
         assert_eq!(chained.name(), "direct");
-        assert!(chained.dial("127.0.0.1:1").is_err(), "dial still reaches direct");
+        assert!(
+            chained.dial("127.0.0.1:1").is_err(),
+            "dial still reaches direct"
+        );
     }
 
     /// The F7 acceptance for backends: a new one is a row, registered from

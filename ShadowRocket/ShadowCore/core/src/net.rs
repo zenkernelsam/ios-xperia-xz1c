@@ -311,7 +311,7 @@ mod tests {
     use super::*;
     use crate::tun::loopback;
     use smoltcp::phy::ChecksumCapabilities;
-    use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, Ipv4Address, Ipv4Packet, IpProtocol};
+    use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, IpProtocol, Ipv4Address, Ipv4Packet};
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -479,8 +479,16 @@ mod tests {
     #[test]
     fn tcp_handshake_and_bidirectional_data() {
         let (host_dev, fire_dev) = loopback::pair();
-        let mut host = Net::new(host_dev, Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]), 24);
-        let mut fire = Net::new(fire_dev, Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]), 24);
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        let mut fire = Net::new(
+            fire_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+        );
 
         let srv = fire.listen(80);
         let cli = host.connect(40000, SocketAddr::from((FIRE, 80)));
@@ -507,7 +515,10 @@ mod tests {
         );
 
         // client -> server
-        assert_eq!(host.tcp(cli).send_slice(b"GET / HTTP/1.0\r\n\r\n").unwrap(), 18);
+        assert_eq!(
+            host.tcp(cli).send_slice(b"GET / HTTP/1.0\r\n\r\n").unwrap(),
+            18
+        );
         drive(&mut host, &mut fire, 100);
         let mut buf = [0u8; 64];
         let n = fire.tcp(srv).recv_slice(&mut buf).unwrap();

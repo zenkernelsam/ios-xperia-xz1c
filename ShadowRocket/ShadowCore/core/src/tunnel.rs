@@ -50,8 +50,6 @@ const CHUNK: usize = 16 * 1024;
 /// ACK), so the tunnel carries the timer half.
 const ACK_DELAY: Duration = Duration::from_millis(2);
 
-
-
 /// One relayed flow: a terminated client connection on one side, the backend
 /// stream on the other.
 struct Flow {
@@ -319,9 +317,7 @@ impl<D: TunDevice> Tunnel<D> {
             } else if f.held_since.is_none() {
                 f.held_since = Some(Instant::now());
             }
-            let waited = f
-                .held_since
-                .map_or(false, |t| t.elapsed() >= ACK_DELAY);
+            let waited = f.held_since.map_or(false, |t| t.elapsed() >= ACK_DELAY);
             let read = if waited {
                 f.fsm.drain_client_now(sock, f.rx.window())
             } else {
@@ -518,9 +514,7 @@ mod tests {
             tunnel.listener_state()
         );
 
-        let request = format!(
-            "GET / HTTP/1.0\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
-        );
+        let request = format!("GET / HTTP/1.0\r\nHost: {origin}\r\nConnection: close\r\n\r\n");
         assert!(host.tcp(cli).send_slice(request.as_bytes()).unwrap() > 0);
 
         let mut received = Vec::new();
@@ -570,8 +564,7 @@ mod tests {
         let addr = std::env::var("SHADOWCORE_SS_INTEROP")
             .expect("set SHADOWCORE_SS_INTEROP=host:port (scripts/interop.sh does)");
         let (node_host, node_port) = addr.split_once(':').expect("host:port");
-        let method =
-            std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into());
+        let method = std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into());
 
         let (origin, origin_port) = spawn_origin(BODY);
         let backend = Arc::from(
@@ -657,8 +650,8 @@ mod tests {
         let backend: Arc<dyn Backend> = match std::env::var("SHADOWCORE_SS_INTEROP") {
             Ok(addr) => {
                 let (host, port) = addr.split_once(':').expect("host:port");
-                let method = std::env::var("SHADOWCORE_SS_METHOD")
-                    .unwrap_or_else(|_| "aes-256-gcm".into());
+                let method =
+                    std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into());
                 Arc::from(
                     Registry::builtin()
                         .build(&Server {
@@ -713,7 +706,10 @@ mod tests {
         let start = Instant::now();
         let deadline = start + Duration::from_secs(120);
         while received < TOTAL {
-            assert!(Instant::now() < deadline, "stalled at {received} of {TOTAL}");
+            assert!(
+                Instant::now() < deadline,
+                "stalled at {received} of {TOTAL}"
+            );
             tunnel.poll();
             host.poll();
             if let Ok(n) = host.tcp(cli).recv_slice(&mut buf) {
@@ -757,12 +753,16 @@ mod tests {
         let seen = Arc::new(AtomicUsize::new(0));
         let intact = Arc::new(AtomicBool::new(true));
         let reads = Arc::new(AtomicUsize::new(0));
-        let (seen_t, intact_t, reads_t) = (Arc::clone(&seen), Arc::clone(&intact), Arc::clone(&reads));
+        let (seen_t, intact_t, reads_t) =
+            (Arc::clone(&seen), Arc::clone(&intact), Arc::clone(&reads));
         std::thread::spawn(move || {
             for conn in l.incoming() {
                 let Ok(mut s) = conn else { break };
-                let (seen_t, intact_t, reads_t) =
-                    (Arc::clone(&seen_t), Arc::clone(&intact_t), Arc::clone(&reads_t));
+                let (seen_t, intact_t, reads_t) = (
+                    Arc::clone(&seen_t),
+                    Arc::clone(&intact_t),
+                    Arc::clone(&reads_t),
+                );
                 std::thread::spawn(move || {
                     let mut buf = vec![0u8; 64 * 1024];
                     loop {
@@ -806,8 +806,8 @@ mod tests {
         let backend: Arc<dyn Backend> = match std::env::var("SHADOWCORE_SS_INTEROP") {
             Ok(addr) => {
                 let (host, port) = addr.split_once(':').expect("host:port");
-                let method = std::env::var("SHADOWCORE_SS_METHOD")
-                    .unwrap_or_else(|_| "aes-256-gcm".into());
+                let method =
+                    std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into());
                 Arc::from(
                     Registry::builtin()
                         .build(&Server {
@@ -921,8 +921,7 @@ mod tests {
         let addr = std::env::var("SHADOWCORE_SS_INTEROP")
             .expect("set SHADOWCORE_SS_INTEROP=host:port (scripts/interop.sh does)");
         let (node_host, node_port) = addr.split_once(':').expect("host:port");
-        let method =
-            std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into());
+        let method = std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into());
         let rounds: usize = std::env::var("SHADOWCORE_STRESS_ROUNDS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -970,8 +969,7 @@ mod tests {
             let cli = host.connect(41000 + round as u16, origin_addr);
             let want = tunnel.accepted() + 1;
             drive_until_accepted(&mut tunnel, &mut host, want, cli);
-            let request =
-                format!("GET / HTTP/1.0\r\nHost: {origin}\r\nConnection: close\r\n\r\n");
+            let request = format!("GET / HTTP/1.0\r\nHost: {origin}\r\nConnection: close\r\n\r\n");
             host.tcp(cli).send_slice(request.as_bytes()).unwrap();
 
             const MARKER: &str = "SHADOWCORE_TUNNEL_SS_OK";

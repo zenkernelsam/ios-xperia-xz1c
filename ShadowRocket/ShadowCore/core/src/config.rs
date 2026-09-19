@@ -122,7 +122,9 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (k, v) = line.split_once('=').ok_or_else(|| format!("bad line: {line}"))?;
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| format!("bad line: {line}"))?;
         match k.trim() {
             "listen" => cfg.listen = v.trim().to_string(),
             "server" => cfg.servers.push(parse_server(v.trim())),
@@ -148,7 +150,9 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                 let address: Ipv4Addr = addr
                     .parse()
                     .map_err(|_| format!("bad tun address {addr:?}"))?;
-                let prefix: u8 = prefix.parse().map_err(|_| format!("bad tun prefix {prefix:?}"))?;
+                let prefix: u8 = prefix
+                    .parse()
+                    .map_err(|_| format!("bad tun prefix {prefix:?}"))?;
                 let mut tun = cfg.tun.unwrap_or(TunConfig {
                     address,
                     prefix,
@@ -160,7 +164,10 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                 cfg.tun = Some(tun);
             }
             "tun_port" => {
-                let port: u16 = v.trim().parse().map_err(|_| format!("bad tun_port {v:?}"))?;
+                let port: u16 = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad tun_port {v:?}"))?;
                 let mut tun = cfg
                     .tun
                     .ok_or_else(|| "tun_port needs a tun= line first".to_string())?;
@@ -168,7 +175,10 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                 cfg.tun = Some(tun);
             }
             "tun_unit" => {
-                let unit: u32 = v.trim().parse().map_err(|_| format!("bad tun_unit {v:?}"))?;
+                let unit: u32 = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad tun_unit {v:?}"))?;
                 let mut tun = cfg
                     .tun
                     .ok_or_else(|| "tun_unit needs a tun= line first".to_string())?;
@@ -219,7 +229,10 @@ mod tests {
 
     #[test]
     fn parses_listen_and_server() {
-        let p = write_tmp("ok.txt", "# c\nlisten=127.0.0.1:1080\nserver=Shadowsocks,1.2.3.4,8388,pw,aes-256-gcm\n");
+        let p = write_tmp(
+            "ok.txt",
+            "# c\nlisten=127.0.0.1:1080\nserver=Shadowsocks,1.2.3.4,8388,pw,aes-256-gcm\n",
+        );
         let c = load(p.to_str().unwrap()).unwrap();
         assert_eq!(c.listen, "127.0.0.1:1080");
         let s = &c.servers[0];
@@ -234,7 +247,10 @@ mod tests {
 
     #[test]
     fn the_sixth_field_requests_chaining() {
-        let p = write_tmp("fwd.txt", "listen=127.0.0.1:1080\nserver=Trojan,h,443,pw,,forward\n");
+        let p = write_tmp(
+            "fwd.txt",
+            "listen=127.0.0.1:1080\nserver=Trojan,h,443,pw,,forward\n",
+        );
         let c = load(p.to_str().unwrap()).unwrap();
         assert!(c.servers[0].forward);
         assert_eq!(c.servers[0].method, "");
@@ -251,9 +267,11 @@ mod tests {
         assert_eq!(s.sni, "h");
         assert_eq!(s.cert, "/tmp/node.der");
 
-        let c = parse(r#"{"servers":[{"type":"Trojan","host":"h","port":443,
-                        "password":"pw","tls":true,"sni":"h","cert":"/tmp/node.der"}]}"#)
-            .unwrap();
+        let c = parse(
+            r#"{"servers":[{"type":"Trojan","host":"h","port":443,
+                        "password":"pw","tls":true,"sni":"h","cert":"/tmp/node.der"}]}"#,
+        )
+        .unwrap();
         assert!(c.servers[0].tls);
         assert_eq!(c.servers[0].cert, "/tmp/node.der");
 
@@ -374,4 +392,3 @@ mod tests {
         assert!(e.starts_with("json:"), "got: {e}");
     }
 }
-

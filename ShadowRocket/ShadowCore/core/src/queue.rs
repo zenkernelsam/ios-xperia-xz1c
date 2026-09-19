@@ -410,7 +410,10 @@ mod tests {
         thread::sleep(Duration::from_millis(150));
         let n = fires.load(Ordering::Relaxed);
         assert!(n >= 1, "the timer never fired");
-        assert!(n <= 3, "10k schedules should collapse into a few fires, got {n}");
+        assert!(
+            n <= 3,
+            "10k schedules should collapse into a few fires, got {n}"
+        );
     }
 
     #[test]
@@ -447,7 +450,12 @@ mod tests {
     /// become a flood of polls.
     #[test]
     fn a_kick_flood_collapses_into_a_few_polls() {
-        let actor = StackActor::new(Idle, std::net::Ipv4Addr::new(10, 9, 0, 2), 24, Duration::from_millis(20));
+        let actor = StackActor::new(
+            Idle,
+            std::net::Ipv4Addr::new(10, 9, 0, 2),
+            24,
+            Duration::from_millis(20),
+        );
         for _ in 0..10_000 {
             actor.kick();
         }
@@ -473,7 +481,9 @@ mod tests {
     fn ten_thousand_connections_serialise_on_one_thread() {
         let q = SerialQueue::new("stress");
         let done = Arc::new(Counter::new(0));
-        let threads = Arc::new(Mutex::new(std::collections::HashSet::<thread::ThreadId>::new()));
+        let threads = Arc::new(Mutex::new(
+            std::collections::HashSet::<thread::ThreadId>::new(),
+        ));
         for _ in 0..10_000 {
             let done = Arc::clone(&done);
             let threads = Arc::clone(&threads);

@@ -244,7 +244,9 @@ mod utun {
                     "short utun frame",
                 ));
             }
-            check_af(u32::from_be_bytes([self.rx[0], self.rx[1], self.rx[2], self.rx[3]]))?;
+            check_af(u32::from_be_bytes([
+                self.rx[0], self.rx[1], self.rx[2], self.rx[3],
+            ]))?;
             Ok(&self.rx[4..n])
         }
 
@@ -396,9 +398,7 @@ mod linux {
         }
 
         fn send(&mut self, pkt: &[u8]) -> io::Result<()> {
-            let n = unsafe {
-                libc::write(self.fd, pkt.as_ptr() as *const libc::c_void, pkt.len())
-            };
+            let n = unsafe { libc::write(self.fd, pkt.as_ptr() as *const libc::c_void, pkt.len()) };
             if n < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -408,9 +408,8 @@ mod linux {
         /// No framing to strip with `IFF_NO_PI`, so the kernel writes the
         /// datagram straight into the caller's block.
         fn recv_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-            let n = unsafe {
-                libc::read(self.fd, dst.as_mut_ptr() as *mut libc::c_void, dst.len())
-            };
+            let n =
+                unsafe { libc::read(self.fd, dst.as_mut_ptr() as *mut libc::c_void, dst.len()) };
             if n < 0 {
                 return Err(io::Error::last_os_error());
             }

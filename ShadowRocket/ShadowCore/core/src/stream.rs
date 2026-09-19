@@ -184,7 +184,11 @@ impl Stream {
     /// (the caller must queue the data and retry), or an error when the write
     /// tore the stream down. The tag is `(generation << 32) | length`, and an
     /// ambiguous tag is refused before it is built.
-    pub fn write_to_remote(&mut self, data: &Buf, sink: &mut dyn Write) -> std::io::Result<Option<u64>> {
+    pub fn write_to_remote(
+        &mut self,
+        data: &Buf,
+        sink: &mut dyn Write,
+    ) -> std::io::Result<Option<u64>> {
         if self.is(flags::PENDING_FULL) {
             return Ok(None);
         }
@@ -326,11 +330,7 @@ impl Stream {
         Ok(Some(self.read_once(sock, dst)?))
     }
 
-    fn read_once(
-        &mut self,
-        sock: &mut tcp::Socket<'_>,
-        dst: &mut [u8],
-    ) -> std::io::Result<usize> {
+    fn read_once(&mut self, sock: &mut tcp::Socket<'_>, dst: &mut [u8]) -> std::io::Result<usize> {
         self.set(flags::READING);
         let n = match sock.recv_slice(dst) {
             Ok(n) => n,
@@ -486,7 +486,10 @@ mod tests {
 
         assert!(!s.should_read(0, false), "nothing queued");
         assert!(!s.should_read(1024, false), "one segment waits");
-        assert!(!s.should_read(32 * 1024 - 1, false), "just under the threshold");
+        assert!(
+            !s.should_read(32 * 1024 - 1, false),
+            "just under the threshold"
+        );
         assert!(s.should_read(32 * 1024, false), "threshold reached");
         assert!(s.should_read(1, true), "the tail is never held back");
 
@@ -502,7 +505,11 @@ mod tests {
     fn acknowledging_a_large_span_clears_it_in_chunks() {
         let mut s = Stream::new();
         s.deferred_ack = 200_000;
-        assert_eq!(s.note_acked(s.deferred_ack), 4, "200_000 needs four u16 calls");
+        assert_eq!(
+            s.note_acked(s.deferred_ack),
+            4,
+            "200_000 needs four u16 calls"
+        );
         assert_eq!(s.deferred_ack(), 0);
         assert_eq!(s.acks_sent(), 4);
         assert_eq!(s.close(), CloseAction::Release);
@@ -547,7 +554,10 @@ mod tests {
 
     impl Lcg {
         fn next(&mut self, bound: usize) -> usize {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((self.0 >> 33) as usize) % bound.max(1)
         }
     }
@@ -583,7 +593,11 @@ mod tests {
             for _ in 0..40 {
                 if held.is_none() {
                     let len = rng.next(64);
-                    held = Some((0..len).map(|i| (seed as u8).wrapping_add(i as u8)).collect());
+                    held = Some(
+                        (0..len)
+                            .map(|i| (seed as u8).wrapping_add(i as u8))
+                            .collect(),
+                    );
                 }
                 let chunk = held.as_ref().expect("chunk ready");
                 let b = buf_of(&pool, chunk);
@@ -756,7 +770,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
 
         while received.len() < payload.len() {
-            assert!(Instant::now() < deadline, "upload stalled at {sent} sent / {} received", received.len());
+            assert!(
+                Instant::now() < deadline,
+                "upload stalled at {sent} sent / {} received",
+                received.len()
+            );
             if sent < payload.len() {
                 if let Ok(n) = host.tcp(cli_h).send_slice(&payload[sent..]) {
                     sent += n;
@@ -814,8 +832,14 @@ mod tests {
         );
 
         // Correctness first: both runs delivered the identical byte stream.
-        assert_eq!(control.received, payload, "control run corrupted the payload");
-        assert_eq!(deferred.received, payload, "deferred run corrupted the payload");
+        assert_eq!(
+            control.received, payload,
+            "control run corrupted the payload"
+        );
+        assert_eq!(
+            deferred.received, payload,
+            "deferred run corrupted the payload"
+        );
 
         // The acceptance bar: acknowledgements far below one per data segment.
         assert!(

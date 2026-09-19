@@ -292,6 +292,7 @@ ShadowCore/                       # ★ 自研内核
 - **rustls 的两条**：① 握手中的 `complete_io` 必须在切非阻塞**之前**做完（半完成握手会把每条半截记录都推给 poll 循环）；② CA 证书**不能同时当叶子**（`CaUsedAsEndEntity`），自签节点必须"CA 签叶子"两张证书。
 - **"纯 Rust 实现"不等于"该默认选它"**：AES-GCM 换 ring 后 **2.4×**、ChaCha20 后 **2.2×**（§6d）。判据只能是**同口径实测**，不能是"文档说有硬件后端"——RustCrypto 的 aarch64 后端确实存在、`polyval` 也确有 armv8 分支，但实测就是慢一倍以上。更要注意：`sample` 里看到 `aes::backends::aarch64_aes::*` 这类符号只能说明"硬件后端被选中了"，**不能**推出"所以够快"。
 - **bench 必须每次重建被测二进制**：`bench.sh` 原先是"存在就复用 `target/release/shadowcore`"，改代码后跑 bench 会**静默测旧二进制**（本节两次数字不一致曾差点据此得出错误结论）。现在无条件 `cargo build --release`（增量编译很便宜）。
+- **`cargo fmt` 不是"只格式化我改的文件"**：它会重排整 crate（本次顺手一跑就把 11 个文件、+303/-112 变成未提交改动，`git diff -w` 也看不出来，因为 rustfmt 是**拆行**而不是改空白）。要么跑完单独提一个 `style:` commit，要么别在中途跑——否则下次接手会看到一堆与自己无关的 diff 而不知来源。
 - **对比两行数字前先确认它们在比同一件事**：`ring` 原生 API 那一行比出货路径**慢**（1493 vs 2157 MiB/s），因为它每轮多一次 `copy_from_slice` 做 16KiB 拷贝，而出货路径把明文 `to_vec()` 后直接原地封。这种行看似"更有料"，实则是**不同工作量**，已从 bench 里删掉，只留两行同 `Aead::seal_aad` 的口径。
 
 ## 10. 关键证据（PORT_SPEC 索引）

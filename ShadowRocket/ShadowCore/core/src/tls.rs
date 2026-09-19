@@ -71,7 +71,11 @@ pub struct TlsStream {
 impl TlsStream {
     /// Whether the handshake is still in progress, for diagnostics.
     pub fn is_handshaking(&self) -> bool {
-        self.inner.lock().expect("tls session").conn.is_handshaking()
+        self.inner
+            .lock()
+            .expect("tls session")
+            .conn
+            .is_handshaking()
     }
 }
 
@@ -164,11 +168,7 @@ impl Stream for TlsStream {
     fn wants_write(&self) -> bool {
         // The socket may have refused part of a record; without this the relay
         // would wait on readability alone and never retry the send.
-        self.inner
-            .lock()
-            .expect("tls session")
-            .conn
-            .wants_write()
+        self.inner.lock().expect("tls session").conn.wants_write()
     }
 
     fn shutdown_write(&self) -> io::Result<()> {
@@ -198,7 +198,9 @@ mod tests {
 
     #[test]
     fn a_missing_certificate_file_is_reported() {
-        let e = pinned_roots("/nonexistent/cert.der").err().expect("missing");
+        let e = pinned_roots("/nonexistent/cert.der")
+            .err()
+            .expect("missing");
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
     }
 }

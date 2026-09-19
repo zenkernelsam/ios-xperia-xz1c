@@ -161,7 +161,10 @@ mod tests {
         let head = request_head("pw", CMD_CONNECT, "example.com:443").unwrap();
         // Asserted on the bytes, not on a lossy string: the port's 0xbb is not
         // valid UTF-8, and lossy conversion would silently shift every offset.
-        assert_eq!(std::str::from_utf8(&head[..56]).unwrap(), password_hash("pw"));
+        assert_eq!(
+            std::str::from_utf8(&head[..56]).unwrap(),
+            password_hash("pw")
+        );
         assert_eq!(&head[56..58], b"\r\n");
         assert_eq!(head[58], CMD_CONNECT);
         // ATYP 3 (domain), length, name, port, then the closing CRLF.

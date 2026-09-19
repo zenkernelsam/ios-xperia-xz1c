@@ -179,13 +179,8 @@ fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> !
         backend.name()
     );
     let fd = dev.raw_fd();
-    let mut tunnel = tunnel::Tunnel::new(
-        dev,
-        tun_cfg.address,
-        tun_cfg.prefix,
-        backend,
-        tun_cfg.port,
-    );
+    let mut tunnel =
+        tunnel::Tunnel::new(dev, tun_cfg.address, tun_cfg.prefix, backend, tun_cfg.port);
     loop {
         tunnel.poll();
         // Block until the device has work, with a bound so timers and the far
@@ -292,7 +287,11 @@ fn tun_loopback_check() {
     match stack.recv() {
         Ok(got) if got == &pkt[..] => {}
         Ok(got) => {
-            eprintln!("tun-loopback: FAIL - {} bytes came back, expected {}", got.len(), pkt.len());
+            eprintln!(
+                "tun-loopback: FAIL - {} bytes came back, expected {}",
+                got.len(),
+                pkt.len()
+            );
             std::process::exit(1);
         }
         Err(e) => {
