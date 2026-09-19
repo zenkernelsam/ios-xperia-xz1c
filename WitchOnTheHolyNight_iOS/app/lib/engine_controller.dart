@@ -87,6 +87,16 @@ class EngineController extends ChangeNotifier {
   int _pendingSizeFrames = 0;
   /// 上一次**真正上屏**的帧序号：用于跳过“引擎没出新帧”的空转（省下 8MB/帧）。
   int _lastRenderedSerial = -1;
+  /// 是否已经把“输入坐标空间”同步给引擎。
+  ///
+  /// ★ 只能做一次（真机实测教训）：游戏自己会改分辨率，若每帧都“跟随出帧尺寸
+  ///   回设 engine_set_surface_size”，就会形成正反馈——回设→引擎重画→出帧再变
+  ///   （差 1 像素）→又回设……尺寸持续漂移（日志：1820→1818→1816→…每 130ms 一次），
+  ///   表现就是花屏 + 卡死。所以只对齐一次，之后只跟随出帧更新纹理。
+  bool _inputSpaceSynced = false;
+  /// 上次同步给引擎的尺寸，用于判断“是否属于真正改分辨率”（差异 >5%）而非 1~2 像素抖动。
+  int _syncedSurfaceWidth = 0;
+  int _syncedSurfaceHeight = 0;
   FramePath _framePath = FramePath.unknown;
   Timer? _tickTimer;
   bool _tickInFlight = false;
@@ -470,15 +480,31 @@ class EngineController extends ChangeNotifier {
               //   之前只把本地基准改成出帧尺寸、却不告知引擎，于是两边不一致 →
               //   点击整体偏移（点 title 命中 skip）。这里把它**回设给引擎**，
               //   使“输入空间”与“映射基准”始终一致。
-              try {
-                final r = await _bridge.engineSetSurfaceSize(
-                  width: _surfaceWidth,
-                  height: _surfaceHeight,
-                );
-                DLog.i('engine', '已同步输入坐标空间：engine_set_surface_size'
-                    '($_surfaceWidth, $_surfaceHeight) 返回=$r');
-              } catch (err) {
-                DLog.w('engine', '同步输入坐标空间失败（$err）—— 点击可能偏移');
+              // ★ 只同步**一次**输入坐标空间（原因见字段注释：反复回设会正反馈、花屏）。
+              // 安全阀：若尺寸**真的变了**（相对上次同步时的尺寸差异 >5%，例如玩家在
+              // graphic 里改了分辨率），则重新对齐一次；而 1~2 像素的漂移不再回设。
+              final int lastW = _syncedSurfaceWidth;
+              final int lastH = _syncedSurfaceHeight;
+              final bool bigChange = lastW == 0 || lastH == 0 ||
+                  (_surfaceWidth - lastW).abs() * 100 > lastW * 5 ||
+                  (_surfaceHeight - lastH).abs() * 100 > lastH * 5;
+              if (!_inputSpaceSynced || bigChange) {
+                try {
+                  final r = await _bridge.engineSetSurfaceSize(
+                    width: _surfaceWidth,
+                    height: _surfaceHeight,
+                  );
+                  _inputSpaceSynced = true;
+                  _syncedSurfaceWidth = _surfaceWidth;
+                  _syncedSurfaceHeight = _surfaceHeight;
+                  DLog.i('engine', '已同步输入坐标空间（${r == 0 ? "成功" : "返回$r"}）：'
+                      'engine_set_surface_size($_surfaceWidth, $_surfaceHeight)');
+                } catch (err) {
+                  DLog.w('engine', '同步输入坐标空间失败（$err）—— 点击可能偏移');
+                }
+              } else {
+                DLog.i('engine', '出帧尺寸变为 ${_surfaceWidth}x$_surfaceHeight（仅更新纹理，'
+                    '不再回设引擎，避免尺寸正反馈）');
               }
               // 平台纹理尺寸在创建时固定，尺寸变了必须重建，
               // 否则把新尺寸像素塞进旧纹理 → 画面挤压/错位。
@@ -491,7 +517,12 @@ class EngineController extends ChangeNotifier {
                 if (newId != null) {
                   _textureId = newId;
                   try {
-                    await _bridge.disposeIOSurfaceTexture(textureId: oldId);
+                    // ★ 必须用 disposeTexture：这里的纹理来自 createTexture（CPU 回读通路），
+                    //   而 disposeIOSurfaceTexture 只清 IOSurface 表、不动 textures 表，
+                    //   用它回收 CPU 纹理等于没回收——每次尺寸采纳永久泄漏一个纹理 +
+                    //   CVPixelBuffer（2096x1179 时约 9.9MB）。审查已用日志内存曲线
+                    //   （336→364→429→461MB、图形缓存 19.6→60MB）应证了这个泄漏。
+                    await _bridge.disposeTexture(textureId: oldId);
                   } catch (err) {
                     DLog.w('engine', '旧纹理回收失败（$err）—— 仅影响内存占用');
                   }
