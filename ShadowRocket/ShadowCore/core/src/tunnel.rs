@@ -67,9 +67,6 @@ struct Flow {
     /// block is offered again before anything newer is drained, or bytes would
     /// be lost.
     rx_holds: bool,
-    /// Reusable read buffer for the far side. Kept so the steady state does not
-    /// allocate per poll.
-    from_remote: Vec<u8>,
     /// Bytes destined for the client that its socket would not take yet.
     to_client: Vec<u8>,
     to_client_off: usize,
@@ -193,7 +190,6 @@ impl<D: TunDevice> Tunnel<D> {
                         remote,
                         rx,
                         rx_holds: false,
-                        from_remote: Vec::new(),
                         to_client: Vec::new(),
                         to_client_off: 0,
                         held_since: None,
@@ -220,20 +216,26 @@ impl<D: TunDevice> Tunnel<D> {
 
         // ---- far side -> client -------------------------------------------
         if !f.remote_eof && f.to_client.is_empty() && sock.may_send() {
-            if f.from_remote.len() < CHUNK {
-                f.from_remote.resize(CHUNK, 0);
-            }
-            match f.remote.read(&mut f.from_remote) {
+            // Read straight into the buffer we will send from: an intermediate
+            // buffer here is a whole extra copy per byte on the client-bound
+            // path, which is the direction a download spends its time in.
+            let start = f.to_client.len();
+            f.to_client.resize(start + CHUNK, 0);
+            match f.remote.read(&mut f.to_client[start..]) {
                 Ok(0) => {
+                    f.to_client.truncate(start);
                     f.remote_eof = true;
                     moved = true;
                 }
                 Ok(n) => {
-                    f.to_client.extend_from_slice(&f.from_remote[..n]);
+                    f.to_client.truncate(start + n);
                     moved = true;
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    f.to_client.truncate(start);
+                }
                 Err(_) => {
+                    f.to_client.truncate(start);
                     f.remote_eof = true;
                     moved = true;
                 }
@@ -341,22 +343,49 @@ mod tests {
     /// site a user asked for. Returns its address, which is also the port the
     /// tunnel must intercept.
     fn spawn_origin(body: &'static str) -> (String, u16) {
+        spawn_origin_body(body.as_bytes().to_vec())
+    }
+
+    /// An origin that writes `body` and closes, with no protocol around it, so
+    /// the throughput measurement can compare bytes exactly.
+    fn spawn_raw_origin(body: Vec<u8>) -> (String, u16) {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind origin");
         let addr = l.local_addr().expect("origin addr");
         std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { break };
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let mut sink = [0u8; 1024];
+                    let _ = s.read(&mut sink);
+                    let _ = s.write_all(&body);
+                    let _ = s.flush();
+                });
+            }
+        });
+        (addr.to_string(), addr.port())
+    }
+
+    /// An origin serving `body` as an HTTP response, for the correctness tests.
+    fn spawn_origin_body(body: Vec<u8>) -> (String, u16) {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind origin");
+        let addr = l.local_addr().expect("origin addr");
+        std::thread::spawn(move || {
+            let body = body.clone();
             // Serve every connection, so a multi-flow test is not limited by
             // the harness accepting only one.
             for conn in l.incoming() {
                 let Ok(mut s) = conn else { break };
+                let body = body.clone();
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 1024];
                     let _ = s.read(&mut buf);
-                    let response = format!(
-                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
+                    let head = format!(
+                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
                     );
-                    let _ = s.write_all(response.as_bytes());
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.write_all(&body);
                     let _ = s.flush();
                 });
             }
@@ -550,6 +579,107 @@ mod tests {
         assert!(
             text.contains(BODY),
             "the body did not survive the encrypted path: {text:?}"
+        );
+    }
+
+    /// F9's number for the path that matters: one flow through the assembled
+    /// kernel - TUN, smoltcp, the F5 stream state machine, a backend (the SS
+    /// AEAD one when scripts/interop.sh provides a node, otherwise direct) and
+    /// the origin and back.
+    ///
+    /// `cargo test --release -- --ignored --nocapture bench_`
+    #[test]
+    #[ignore = "benchmark; run with --release --ignored"]
+    fn bench_tunnel_throughput() {
+        const TOTAL: usize = 16 * 1024 * 1024;
+        // A body of ramp bytes, so a wrong byte would show up as well as a
+        // missing one.
+        let body: Vec<u8> = (0..TOTAL).map(|i| (i * 7) as u8).collect();
+        let (origin, origin_port) = spawn_raw_origin(body.clone());
+
+        // The backend is the encrypted one when the interop harness provides a
+        // node, so the same test measures both paths.
+        let backend: Arc<dyn Backend> = match std::env::var("SHADOWCORE_SS_INTEROP") {
+            Ok(addr) => {
+                let (host, port) = addr.split_once(':').expect("host:port");
+                let method = std::env::var("SHADOWCORE_SS_METHOD")
+                    .unwrap_or_else(|_| "aes-256-gcm".into());
+                Arc::from(
+                    Registry::builtin()
+                        .build(&Server {
+                            kind: "Shadowsocks".into(),
+                            host: host.into(),
+                            port: port.parse().expect("node port"),
+                            password: "shadowcore-interop".into(),
+                            method,
+                            forward: false,
+                        })
+                        .expect("Shadowsocks backend"),
+                )
+            }
+            Err(_) => Arc::from(
+                Registry::builtin()
+                    .build(&Server {
+                        kind: "direct".into(),
+                        ..Server::default()
+                    })
+                    .expect("direct backend"),
+            ),
+        };
+
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let origin_addr: SocketAddr = origin.parse().expect("origin address");
+        let cli = host.connect(40000, origin_addr);
+        drive_until_accepted(&mut tunnel, &mut host, 1, cli);
+
+        // The raw origin does not wait for a request before sending, so a byte
+        // on the wire is enough to start it.
+        host.tcp(cli).send_slice(b"\n").unwrap();
+
+        let mut received = 0usize;
+        let mut body_ok = true;
+        let mut buf = vec![0u8; 64 * 1024];
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(120);
+        while received < TOTAL {
+            assert!(Instant::now() < deadline, "stalled at {received} of {TOTAL}");
+            tunnel.poll();
+            host.poll();
+            if let Ok(n) = host.tcp(cli).recv_slice(&mut buf) {
+                for b in &buf[..n] {
+                    if received < TOTAL {
+                        if *b != body[received] {
+                            body_ok = false;
+                        }
+                        received += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(received, TOTAL, "the origin's bytes did not all arrive");
+        assert!(body_ok, "a payload byte differed");
+        let secs = start.elapsed().as_secs_f64();
+        let mb = received as f64 / (1024.0 * 1024.0);
+        let pool = tunnel.net().pool();
+        eprintln!(
+            "bench tunnel: {mb:.0} MiB in {secs:.3}s = {:.0} MiB/s (pool {} gets, {} grows, {} free)",
+            mb / secs,
+            pool.gets(),
+            pool.grows(),
+            pool.free_blocks()
         );
     }
 
