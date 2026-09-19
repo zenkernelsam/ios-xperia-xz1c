@@ -70,6 +70,7 @@ ShadowCore/                       # ★ 自研内核
 - `75cdd01` feat(core): the encrypted data path, end to end against an independent node
 - `af329ce` test(core): F9 benchmark through the assembled path, and one less copy
 - `2647b28` perf(core): decrypt records in place, as the author's cipher call does
+- `43eeb86` perf(core): seal records in place too, into the caller's queue
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
@@ -146,7 +147,7 @@ ShadowCore/                       # ★ 自研内核
   | aes-256-gcm（SS） | 125~131 MiB/s |
   | chacha20-ietf-poly1305 | 76 → **94** MiB/s（改为原地解密后 +24%） |
   ⚠️ 口径诚实说明：该数含**测试替身**（内存 TUN 每包一次 `Vec` 分配 + 两个 smoltcp 栈），所以远低于裸栈的 670~830 MiB/s；它是"装配可用 + cipher 边际成本"的证据，不是内核热路径上限。要拿真实上限必须走真 TUN（需 root）。
-- **已做的热路径优化**：AEAD 增加 `open_detached`（原地解密，`decrypt_in_place_detached`），记录不再为"载荷 + 解密输出"各分配一个 Vec，长度记录改用栈数组。**写方向仍未原地化**（`seal_record` 自建输出 Vec），下一步。
+- **已做的热路径优化**：AEAD 增加 `open_detached`/`seal_detached`（原地加解密），记录不再为"载荷 + 解密输出/密文输出"分配 Vec，长度记录改用栈数组，SS 流的两端都就地操作。⚠️ 写方向（seal）**无实测**：`bench_tunnel` 是下载方向，seal 只承载那个小请求；要测上传得再加一个 origin 收数据的 bench。
 - 验收（**免 root、免外部服务**）：
   - `tunnel::a_flow_crosses_the_stack_to_a_real_origin`：对端栈请求真实 origin 地址 → Tunnel 接受并拨号 → HTTP 响应头+体原样穿回。
   - `tunnel::two_flows_do_not_share_state`：两条流并发（顺序握手，见上限制），共用缓冲/句柄错乱会失败而不是侥幸通过。
@@ -179,7 +180,7 @@ ShadowCore/                       # ★ 自研内核
 7. ~~**F7** 后端注册表 + cipher 统一派发~~：✅ `f702656`，28 类型全表 + method id 派发表。
 8. ~~**F8** 配置/CLI（JSON）~~：✅ `5e5334e`，JSON 与 key=value 双格式 + `-gen-config` 往返。
 9. **F9**（部分）：✅ 属性测试 + `make test`/`make bench`（裸栈 670~830 MiB/s）**+ 装配路径**（含 cipher，见 §6a 表）。
-   剩余：① 写方向原地加密；② 真 TUN 三内核对比（见下）。
+   剩余：① 上传方向 bench（才能给 seal 路径出数）；② 真 TUN 三内核对比（见下，需 root）。
    ❌ **待补**：三内核真 TUN 流量对比。需要：`sudo` 建 TUN 接口 + 装好 Xray/sing-box 二进制；
    脚本骨架可复用 `../scripts/bench.sh`（Go 原型是 loopback 口径），TUN 模式要新增
    "TUN→ShadowCore→出站" 与 "TUN→Xray/sing-box" 的同用例对比、3+ 次取中位。
