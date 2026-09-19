@@ -202,6 +202,13 @@ impl Stream {
         // Anything the remote refused earlier goes first, so the peer sees a
         // strictly ordered byte stream.
         self.flush_pending(sink)?;
+        if self.pending.is_some() {
+            // The backlog did not drain. Writing the new data now would put it
+            // in front of the tail, so the stream reports itself busy and the
+            // caller keeps the data until the backlog clears.
+            self.set(flags::PENDING_FULL);
+            return Ok(None);
+        }
 
         let n = sink.write(data.as_slice())?;
         if n < data.len() {
@@ -533,6 +540,97 @@ mod tests {
         s.pending_len = HIGH_WATER + 1;
         s.set(flags::PENDING_FULL);
         assert_eq!(s.write_to_remote(&b, &mut sink).unwrap(), None);
+    }
+
+    /// A deterministic pseudo-random source, so a failure reproduces exactly.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, bound: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % bound.max(1)
+        }
+    }
+
+    /// Property check over the two retention paths: whatever the sink accepts
+    /// per call and however the payload is chopped up, the bytes that come out
+    /// are the bytes that went in, in order, with nothing dropped or repeated.
+    ///
+    /// The caller models what the spec's stream does with `pendingData`: a
+    /// chunk the stream refuses (busy) is kept and retried, so the invariant
+    /// being checked is the one `pendingLength` and `remainWriteData` exist to
+    /// protect. Exercising it against many shapes rather than two hand-picked
+    /// ones is what found the reordering this guards against.
+    #[test]
+    fn random_chunking_never_reorders_or_loses_bytes() {
+        let pool = Pool::new(16, 4096);
+        for seed in 0..200u64 {
+            let mut rng = Lcg(seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(1));
+            let mut s = Stream::new();
+            let mut sink = Trickle {
+                // Accept between 1 and 7 bytes per call: partial writes are the
+                // normal case, not an edge case. A peer that accepts nothing is
+                // backpressure rather than an ordering case, and the
+                // backpressure test above covers it.
+                limit: 1 + rng.next(7),
+                written: Vec::new(),
+            };
+
+            // Chunks the stream has accepted, in order, plus one it refused.
+            let mut accepted: Vec<Vec<u8>> = Vec::new();
+            let mut held: Option<Vec<u8>> = None;
+
+            for _ in 0..40 {
+                if held.is_none() {
+                    let len = rng.next(64);
+                    held = Some((0..len).map(|i| (seed as u8).wrapping_add(i as u8)).collect());
+                }
+                let chunk = held.as_ref().expect("chunk ready");
+                let b = buf_of(&pool, chunk);
+                match s.write_to_remote(&b, &mut sink) {
+                    Ok(Some(_)) => accepted.push(held.take().expect("chunk")),
+                    // Busy: keep it and retry, exactly as the caller must.
+                    Ok(None) => {}
+                    Err(e) => panic!("seed {seed}: unexpected write error: {e}"),
+                }
+                // Drain whatever tail the sink left behind.
+                let _ = s.flush_pending(&mut sink);
+            }
+            // The last chunk must go out too. Only `Ok(Some(_))` means the
+            // stream took it; `Ok(None)` is "busy, retry", and treating that as
+            // accepted is exactly the mistake this test exists to catch.
+            if let Some(chunk) = held {
+                let b = buf_of(&pool, &chunk);
+                let mut accepted_final = false;
+                for _ in 0..256 {
+                    match s.write_to_remote(&b, &mut sink) {
+                        Ok(Some(_)) => {
+                            accepted.push(chunk);
+                            accepted_final = true;
+                            break;
+                        }
+                        Ok(None) => {
+                            s.flush_pending(&mut sink).unwrap();
+                        }
+                        Err(e) => panic!("seed {seed}: final chunk failed: {e}"),
+                    }
+                }
+                assert!(accepted_final, "seed {seed}: final chunk never accepted");
+            }
+            for _ in 0..256 {
+                if s.pending_len() == 0 {
+                    break;
+                }
+                s.flush_pending(&mut sink).unwrap();
+            }
+
+            let expected: Vec<u8> = accepted.concat();
+            assert_eq!(
+                sink.written, expected,
+                "seed {seed}: stream did not preserve the byte sequence"
+            );
+            assert_eq!(s.pending_len(), 0, "seed {seed}: left bytes pending");
+        }
     }
 
     // ---- F5 gate ----------------------------------------------------------

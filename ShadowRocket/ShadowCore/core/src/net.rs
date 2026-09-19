@@ -398,6 +398,74 @@ mod tests {
         }
     }
 
+    /// F9: throughput of the userspace path this crate actually owns - the
+    /// data moves through our pooled buffers and smoltcp's TCP, over the
+    /// in-memory TUN pair, with no kernel stack and no root involved.
+    ///
+    /// `cargo test --release -- --ignored --nocapture bench_`
+    #[test]
+    #[ignore = "benchmark; run with --release --ignored"]
+    fn bench_userspace_stack_throughput() {
+        const TOTAL: usize = 16 * 1024 * 1024;
+        let payload: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+
+        let (client_dev, server_dev) = loopback::pair();
+        let mut host = Net::new(
+            client_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        let mut server = Net::new(
+            server_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+        );
+        let srv = server.listen(80);
+        let cli = host.connect(40000, SocketAddr::from((FIRE, 80)));
+        for _ in 0..2000 {
+            host.poll();
+            server.poll();
+            if host.tcp(cli).state() == tcp::State::Established
+                && server.tcp(srv).state() == tcp::State::Established
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host.tcp(cli).state(), tcp::State::Established);
+
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut received = 0usize;
+        let mut sent = 0usize;
+        let start = std::time::Instant::now();
+        while received < TOTAL {
+            if sent < TOTAL {
+                if let Ok(n) = host.tcp(cli).send_slice(&payload[sent..]) {
+                    sent += n;
+                }
+            }
+            if let Ok(n) = server.tcp(srv).recv_slice(&mut buf) {
+                received += n;
+            }
+            host.poll();
+            server.poll();
+        }
+        let elapsed = start.elapsed();
+        let mb = TOTAL as f64 / (1024.0 * 1024.0);
+        let secs = elapsed.as_secs_f64();
+        // Also report the pooled-buffer side, which is what F4 optimised.
+        let pool = server.pool();
+        eprintln!(
+            "bench: {mb:.0} MiB through the userspace stack in {secs:.3}s = {:.0} MiB/s \
+             (pool: {} gets, {} grows, {} free)",
+            mb / secs,
+            pool.gets(),
+            pool.grows(),
+            pool.free_blocks()
+        );
+        assert_eq!(received, TOTAL);
+    }
+
     /// F4 gate: with the pool warm, pumping packets through ingress and
     /// egress must not reach the system allocator, and the pool must not have
     /// to grow. Both are counted, not asserted by inspection.
