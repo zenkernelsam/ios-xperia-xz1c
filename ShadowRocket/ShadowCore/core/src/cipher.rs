@@ -499,7 +499,11 @@ fn aes128gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
     ring_aead::aes128gcm_new(key)
 }
 fn aes192gcm_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
-    pending("aes-192-gcm")
+    // `ring` has no AES-192-GCM, and the pure-Rust engine we moved away from is
+    // the only alternative in the tree, where the 192-bit alias is not exported
+    // either. Adding a second engine for one method would cost more than it
+    // buys, so this says what is missing instead of pretending to be a stub.
+    Err("aes-192-gcm is unavailable: the AES engine in use (ring) has no 192-bit GCM".into())
 }
 fn aes256gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
     ring_aead::aes256gcm_new(key)
@@ -1186,6 +1190,13 @@ mod tests {
             .err()
             .expect("pending cipher");
         assert!(e.contains("not implemented"), "got: {e}");
+        // AES-192 is a different case: it is a real SS method and the reason it
+        // is missing is upstream, so the message has to name that reason rather
+        // than read like a missing binding.
+        let e = Dispatch::new(method::AES_192_GCM, &[0u8; 24])
+            .err()
+            .expect("aes-192-gcm");
+        assert!(e.contains("no 192-bit GCM"), "got: {e}");
     }
 
     /// A record that fails authentication must not consume a nonce.

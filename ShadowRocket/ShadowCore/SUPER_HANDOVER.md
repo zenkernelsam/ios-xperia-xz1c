@@ -73,7 +73,14 @@ ShadowCore/                       # ★ 自研内核
 - `43eeb86` perf(core): seal records in place too, into the caller's queue
 - `790d795` fix(core): stop the TUN link losing packets when the device is full
 - `bda46cb` feat(core): U2 Trojan request framing, verified against a Go node
-- `test(core)`: the same-shape stress run, now part of the interop gate
+- `a382886` test(core): stress the shape that flaked once, and retire the uncertainty（含 300 响应压力门禁）
+- `c6d35ba` / `b181bb9` docs: U2 handover；把"偶发丢包"结案为**量具问题**（§9）
+- `0849a42` feat(core): Trojan over TLS, and the contract that keeps it honest
+- `34204d6` feat(core): drive a TLS session on the inbound relay with a poll loop
+- `bf187c8` chore(bench): measure the SOCKS case honestly, and say why it is that case
+- `f662ddf` perf(core): move AEAD to ring, and measure why that was the right call（§6d，AES **2.4×**）
+- `d00cc5f` perf(core): one poll loop per connection instead of three threads（16 连接 +25%）
+- `5747b38` chore(bench): report peak RSS, where the compactness actually shows（1 连接 **2.7 MiB**）
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
@@ -168,7 +175,8 @@ ShadowCore/                       # ★ 自研内核
   3. **全链路 A**：`curl --socks5 → shadowcore 入站 → SS AEAD → Go 节点(relay 模式) → python http.server`，断言响应体。
   3'. **全链路 B（组合了 6a 的装配）**：`tunnel::the_tunnel_reaches_an_origin_through_the_go_node` —— `TUN → smoltcp → F5 → SS AEAD → Go 节点 → origin`，在进程内断言 body。
   另有 KAT：`aes-128/256-gcm` 的密钥/随机数/密文/标签由 **Go 标准库**生成（`scripts/kat/main.go`，可重跑），Rust 侧逐字节一致。
-- ⚠️ 诚实边界：`chacha20-ietf-poly1305` 的互通靠 Go `x/crypto`（已下载到本机 module cache），**没有**用 RFC 8439 官方向量单独核对；`aes-192-gcm`、`aez-384`、`lea-*-gcm`、`rabbit128-poly1305`、`deoxys-ii-256`、作者三个内部变体仍是 `pending()`（报"not implemented"），其中 aes-192 是 aes-gcm 未导出可用的 192 位别名所致。
+- ⚠️ 诚实边界：`chacha20-ietf-poly1305` 的互通靠 Go `x/crypto`（已下载到本机 module cache），**没有**用 RFC 8439 官方向量单独核对；`aez-384`、`lea-*-gcm`、`rabbit128-poly1305`、`deoxys-ii-256`、作者三个内部变体仍是 `pending()`（报"not implemented"）。
+  **`aes-192-gcm` 是另一类**：它是真实 SS 方法、`key_len_for` 也认（24 字节），但**换到 ring 之后发现 ring 根本没有 AES-192-GCM**（曾试图补上并加了 Go 生成的 KAT 向量，编译即报无此常量）。纯 Rust 那个引擎又不导出可用的 192 位别名，为单一方法再挂第二个引擎不划算，于是**保持未实现，但把原因写进错误信息**（"the AES engine in use (ring) has no 192-bit GCM"），并有断言钉住这句话——不是含糊的 stub。
 
 ## 6c. U2（Trojan 请求帧 + TLS）— 帧与 TLS 均与独立实现互通 ✅
 - `src/backend/trojan.rs`：请求为 `hex(SHA-224(password)) CRLF cmd(0x01) ATYP addr CRLF payload`，ATYP 直接复用 F1 的 `encode_addr`。
