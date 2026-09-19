@@ -73,6 +73,7 @@ ShadowCore/                       # ★ 自研内核
 - `43eeb86` perf(core): seal records in place too, into the caller's queue
 - `790d795` fix(core): stop the TUN link losing packets when the device is full
 - `bda46cb` feat(core): U2 Trojan request framing, verified against a Go node
+- `test(core)`: the same-shape stress run, now part of the interop gate
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
@@ -230,7 +231,8 @@ ShadowCore/                       # ★ 自研内核
 - 排查"看起来卡死"时，先打印**各层队列深度**（两端 socket 的 txq/rxq、隧道自身持有量、EOF 标志）。本例四个队列全为 0 + 数据缺失 ⇒ 结论只能是"发出去但丢了"，而不是"卡住了"。
 - **对二进制帧做断言时别用 `from_utf8_lossy`**：非 UTF-8 字节（如端口 0xbb）会被替换成 3 字节 U+FFFD，后续所有偏移错位（Trojan 头测试因此空转一轮）。断言直接看 `&[u8]`。
 - **`cargo test` 的过滤串会互相撞名**：新增 `trojan_backend_reaches_the_go_server` 后被 SS 那段的 `reaches_the_go_server` 命中，于是拿 SS 节点跑 Trojan 测试（报"env 未设置"）。过滤器要写足前缀。
-- **已知偶发**：SS 隧道测试出现过一次"只收到 HTTP 头、23 字节 body 丢失后连接关闭"。之后连跑 3 次全绿，未能复现。怀疑仍是设备队列满时的边界（已修 staged-packet 覆盖），若再现，用 bench 的 `[stall-check]` 诊断（每层队列 + EOF 标志）定位。
+- **曾经的一次偶发已按"不复现"结案**：某次运行只收到 HTTP 头、23 字节 body 丢失。为此写了同形状的压力测试（`stress_small_responses_through_the_go_node`，已并入 interop 门禁）：单轮 60 请求 × 5 轮 = **300 个响应全部完整、且所有流都正常回收（finished == rounds）**。staged-packet 修复后该形状不再复现，故记为"未解释但不复现"，而不是已知 bug。
+  ⚠️ 写这个测试时先踩了两次同类坑：**断言的阈值把响应头也算进 body 长度**（于是在收到头之后就提前收工，报出不存在的丢失）。教训与上面 lossy 字符串那条同源：**先怀疑量具，再怀疑被测**。
 - RustCrypto 0.6 系 API 仍在变：`decrypt_in_place_detached` 属于 **`AeadInPlace` trait**，不 `use` 进作用域会报"no method named ..."；`encrypt_in_place_detached` 已 deprecated（用 `#[allow(deprecated)]` + 注释说明为何仍用它）。改这类代码时用**精确 Edit**，别用脆弱的字符串批量替换（本会话为此空转数轮）。
 - 用 `cargo test <filter>` 跑**需要特定测试装置**的用例时，filter 必须只命中该装置能服务的用例：用 echo 节点跑"relay 才有意义"的用例，失败原因是正确的（但浪费时间）。
 - 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。
