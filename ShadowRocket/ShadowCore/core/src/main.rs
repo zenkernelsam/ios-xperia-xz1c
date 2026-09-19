@@ -76,9 +76,11 @@ fn main() {
                 return;
             }
             "-gen-config" | "--gen-config" => {
-                let sample = "# shadowcore simple config\nlisten=127.0.0.1:1080\nserver=direct\n";
-                match std::fs::write("config.txt", sample) {
-                    Ok(_) => println!("wrote config.txt"),
+                match config::to_json(&config::Config::default()) {
+                    Ok(text) => match std::fs::write("config.json", text) {
+                        Ok(_) => println!("wrote config.json"),
+                        Err(e) => eprintln!("gen-config: {e}"),
+                    },
                     Err(e) => eprintln!("gen-config: {e}"),
                 }
                 return;

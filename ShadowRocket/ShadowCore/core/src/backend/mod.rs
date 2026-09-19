@@ -17,14 +17,23 @@ use crate::io_util::Stream;
 use std::io;
 
 /// Outbound node description (subset of DLWServer).
-#[derive(Clone, Debug)]
+///
+/// Field names follow the JSON a Shadowrocket config uses, so a real node
+/// config deserialises into this directly.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Server {
+    #[serde(rename = "type")]
     pub kind: String,
+    #[serde(default)]
     pub host: String,
+    #[serde(default)]
     pub port: u16,
+    #[serde(default)]
     pub password: String,
+    #[serde(default)]
     pub method: String,
     /// Route through this node's own outbound, i.e. chain instead of direct.
+    #[serde(default)]
     pub forward: bool,
 }
 
