@@ -361,6 +361,86 @@ mod tests {
         }
     }
 
+    /// A device that refuses to send until told otherwise, so the link's
+    /// backpressure can be tested without depending on timing.
+    struct Refusing {
+        accept: bool,
+        /// Packets the device actually took.
+        sent: Vec<Vec<u8>>,
+        /// How many packets it still has to hand out on receive.
+        packets_left: usize,
+    }
+
+    impl TunDevice for Refusing {
+        fn name(&self) -> &str {
+            "refusing0"
+        }
+        fn recv(&mut self) -> io::Result<&[u8]> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        fn recv_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            if self.packets_left == 0 || dst.len() < 20 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.packets_left -= 1;
+            dst[..20].fill(0);
+            dst[0] = 0x45;
+            Ok(20)
+        }
+        fn send(&mut self, pkt: &[u8]) -> io::Result<()> {
+            if !self.accept {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.sent.push(pkt.to_vec());
+            Ok(())
+        }
+    }
+
+    /// Regression: `Device::receive` hands out a TxToken that smoltcp will use
+    /// for a reply. If a packet is already staged because the device refused it,
+    /// that reply must not overwrite it - which is what silently lost a packet
+    /// whenever the device was briefly full.
+    #[test]
+    fn a_refusing_device_gets_backpressure_not_silent_loss() {
+        use smoltcp::phy::{Device, TxToken};
+
+        let pool = Pool::new(4, 2048);
+        let mut link = TunLink::new(
+            Refusing {
+                accept: false,
+                sent: Vec::new(),
+                packets_left: 2,
+            },
+            pool,
+        );
+
+        let (_rx, tx) = link
+            .receive(Instant::now())
+            .expect("the device has one packet to hand out");
+        // The reply path writes a packet, and the device refuses it.
+        tx.consume(4, |b| b.copy_from_slice(&[1, 2, 3, 4]));
+        assert!(link.dev.sent.is_empty(), "a refused packet was not dropped");
+        assert_eq!(link.refused(), 1, "the refusal was counted");
+
+        // With a packet staged, no further token may be handed out: that is
+        // exactly the overwrite that used to happen.
+        assert!(
+            link.transmit(Instant::now()).is_none(),
+            "a token was offered while a packet was waiting"
+        );
+
+        // Once the device accepts, the staged packet goes out first and the
+        // link works normally again.
+        link.dev.accept = true;
+        assert!(link.transmit(Instant::now()).is_some());
+        assert_eq!(link.dev.sent, vec![vec![1u8, 2, 3, 4]]);
+        // The receive side was never starved into losing its packet.
+        assert!(
+            link.receive(Instant::now()).is_some(),
+            "the pending packet was consumed while refusing"
+        );
+    }
+
     /// F3 gate part 1: the stack answers ping.
     #[test]
     fn answers_icmp_echo() {
