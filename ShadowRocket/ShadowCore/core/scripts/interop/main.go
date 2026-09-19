@@ -1,0 +1,219 @@
+// An independent Shadowsocks AEAD server, used to prove the Rust side's wire
+// format interoperates with something that is not itself.
+//
+// It uses Go's standard library only, and speaks the same framing the author's
+// nodes do: [salt][enc(len)+tag][enc(payload)+tag], with the subkey derived as
+// HKDF-SHA1(master, salt, "ss-subkey") and the nonce incremented per record.
+//
+// Behaviour, so a test can assert something specific:
+//   - decrypts the first record, which must start with an ATYP address
+//   - replies on its own salt with "SHADOWCORE-SS-OK " followed by an echo of
+//     every record it received
+//
+// Build and run:  go build -o /tmp/ss_server . && /tmp/ss_server <port>
+package main
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/md5"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"os"
+)
+
+const (
+	password = "shadowcore-interop"
+	keyLen   = 32
+	tagLen   = 16
+)
+
+func evpBytesToKey(pw string, n int) []byte {
+	var out, prev []byte
+	for len(out) < n {
+		h := md5.New()
+		h.Write(prev)
+		h.Write([]byte(pw))
+		prev = h.Sum(nil)
+		out = append(out, prev...)
+	}
+	return out[:n]
+}
+
+func hkdfSHA1(secret, salt []byte, info string, n int) []byte {
+	prk := hmac.New(sha1.New, salt)
+	prk.Write(secret)
+	key := prk.Sum(nil)
+	var out, t []byte
+	for i := byte(1); len(out) < n; i++ {
+		m := hmac.New(sha1.New, key)
+		m.Write(t)
+		m.Write([]byte(info))
+		m.Write([]byte{i})
+		t = m.Sum(nil)
+		out = append(out, t...)
+	}
+	return out[:n]
+}
+
+func incNonce(n []byte) {
+	for i := range n {
+		n[i]++
+		if n[i] != 0 {
+			return
+		}
+	}
+}
+
+// readRecord decrypts one length record and returns the payload record's bytes.
+func readRecord(r io.Reader, g cipher.AEAD, nonce []byte) ([]byte, error) {
+	lenBuf := make([]byte, 2+tagLen)
+	if _, err := io.ReadFull(r, lenBuf); err != nil {
+		return nil, err
+	}
+	plain, err := g.Open(lenBuf[:0], nonce, lenBuf, nil)
+	if err != nil {
+		return nil, fmt.Errorf("length record: %w", err)
+	}
+	incNonce(nonce)
+	n := int(binary.BigEndian.Uint16(plain))
+	if n == 0 {
+		return nil, io.EOF
+	}
+	pay := make([]byte, n+tagLen)
+	if _, err := io.ReadFull(r, pay); err != nil {
+		return nil, err
+	}
+	out, err := g.Open(pay[:0], nonce, pay, nil)
+	if err != nil {
+		return nil, fmt.Errorf("payload record: %w", err)
+	}
+	incNonce(nonce)
+	return out, nil
+}
+
+func writeRecord(w io.Writer, g cipher.AEAD, nonce []byte, payload []byte) error {
+	out := make([]byte, 0, 2+tagLen+len(payload)+tagLen)
+	out = g.Seal(out, nonce, []byte{byte(len(payload) >> 8), byte(len(payload))}, nil)
+	incNonce(nonce)
+	out = g.Seal(out, nonce, payload, nil)
+	incNonce(nonce)
+	_, err := w.Write(out)
+	return err
+}
+
+func handle(conn net.Conn, master []byte) error {
+	defer conn.Close()
+
+	salt := make([]byte, keyLen)
+	if _, err := io.ReadFull(conn, salt); err != nil {
+		return fmt.Errorf("client salt: %w", err)
+	}
+	block, err := aes.NewCipher(hkdfSHA1(master, salt, "ss-subkey", keyLen))
+	if err != nil {
+		return err
+	}
+	rAEAD, err := cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+	rNonce := make([]byte, rAEAD.NonceSize())
+
+	// The server's direction gets its own salt, as the protocol requires.
+	outSalt := make([]byte, keyLen)
+	if _, err := rand.Read(outSalt); err != nil {
+		return err
+	}
+	wBlock, err := aes.NewCipher(hkdfSHA1(master, outSalt, "ss-subkey", keyLen))
+	if err != nil {
+		return err
+	}
+	wAEAD, err := cipher.NewGCM(wBlock)
+	if err != nil {
+		return err
+	}
+	wNonce := make([]byte, wAEAD.NonceSize())
+	if _, err := conn.Write(outSalt); err != nil {
+		return err
+	}
+
+	first := true
+	for {
+		payload, err := readRecord(conn, rAEAD, rNonce)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if first {
+			// ATYP + address + port; the test sends example.com:443.
+			atyp := payload[0]
+			var host string
+			var off int
+			switch atyp {
+			case 1:
+				host = net.IP(payload[1:5]).String()
+				off = 5
+			case 3:
+				l := int(payload[1])
+				host = string(payload[2 : 2+l])
+				off = 2 + l
+			case 4:
+				host = net.IP(payload[1:17]).String()
+				off = 17
+			default:
+				return fmt.Errorf("unexpected ATYP %d", atyp)
+			}
+			port := binary.BigEndian.Uint16(payload[off : off+2])
+			fmt.Printf("target %s:%d\n", host, port)
+			// Acknowledge with a fixed banner, then echo each record back.
+			if err := writeRecord(conn, wAEAD, wNonce, []byte("SHADOWCORE-SS-OK")); err != nil {
+				return err
+			}
+			first = false
+			if len(payload) > off+2 {
+				if err := writeRecord(conn, wAEAD, wNonce, payload[off+2:]); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := writeRecord(conn, wAEAD, wNonce, payload); err != nil {
+			return err
+		}
+		fmt.Printf("echoed %d bytes\n", len(payload))
+	}
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: ss_server <port>")
+		os.Exit(2)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:"+os.Args[1])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	// The port is printed so a caller using port 0 can discover it.
+	fmt.Printf("listening %s\n", ln.Addr().String())
+	master := evpBytesToKey(password, keyLen)
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		go func() {
+			if err := handle(conn, master); err != nil {
+				fmt.Fprintf(os.Stderr, "connection: %v\n", err)
+			}
+		}()
+	}
+}

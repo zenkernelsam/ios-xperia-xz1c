@@ -429,25 +429,20 @@ pub mod ss {
     pub struct Sealer {
         aead: Box<dyn Aead>,
         nonce: Vec<u8>,
-        /// Salt sent once, before the first record.
+        /// Salt sent once, before the first record. Writing it is the caller's
+        /// job: only the caller knows when the socket is ready for it.
         salt: Vec<u8>,
-        sent_salt: bool,
     }
 
     impl Sealer {
         pub fn new(aead: Box<dyn Aead>, salt: Vec<u8>) -> Sealer {
             let nonce = vec![0u8; aead.nonce_len()];
-            Sealer {
-                aead,
-                nonce,
-                salt,
-                sent_salt: false,
-            }
+            Sealer { aead, nonce, salt }
         }
 
-        /// Bytes to put on the wire before the first record.
-        pub fn preamble(&mut self) -> &[u8] {
-            self.sent_salt = true;
+        /// The salt that must precede the first record. Each direction has its
+        /// own, so a reply is not encrypted under the request's key.
+        pub fn salt(&self) -> &[u8] {
             &self.salt
         }
 
@@ -718,8 +713,8 @@ mod tests {
         assert_eq!(row_by_name("aes-256-gcm").unwrap().0, method::AES_256_GCM);
         assert_eq!(row_by_name("AES-256-GCM").unwrap().0, method::AES_256_GCM);
         assert_eq!(
-            row_by_name("chacha20-ietf-poly1305").unwrap().2 as usize,
-            chacha20_new as usize
+            row_by_name("chacha20-ietf-poly1305").unwrap().2 as *const (),
+            chacha20_new as *const ()
         );
         assert!(row_by_name("rc4-md5").is_none());
     }
@@ -884,7 +879,7 @@ mod tests {
             Dispatch::by_name("aes-256-gcm", &subkey).unwrap().into_aead(),
         );
         // The reader reads the salt off the wire before anything else.
-        assert_eq!(sealer.preamble(), &salt[..]);
+        assert_eq!(sealer.salt(), &salt[..]);
 
         for payload in [b"a".as_slice(), b"a full segment of payload"] {
             let record = sealer.seal_record(payload).unwrap();
@@ -944,6 +939,78 @@ mod tests {
         let record = sealer.seal_record(b"secret").unwrap();
         let (len_rec, _) = record.split_at(opener.length_record_len());
         assert!(opener.payload_len(len_rec).is_err());
+    }
+
+    /// Interop with an implementation that is not this one: `scripts/interop.sh`
+    /// builds and starts a Shadowsocks AEAD server written in Go, then runs this
+    /// test against it. The vectors above prove the primitives agree; this proves
+    /// the whole framing - salt, subkey, record boundaries, both counters - is
+    /// what a different SS implementation expects on the wire.
+    #[test]
+    #[ignore = "needs the Go server: run scripts/interop.sh"]
+    fn interops_with_the_go_shadowsocks_server() {
+        use std::io::{Read, Write};
+
+        fn read_record(opener: &mut ss::Opener, tcp: &mut std::net::TcpStream) -> Vec<u8> {
+            let mut len_rec = vec![0u8; opener.length_record_len()];
+            tcp.read_exact(&mut len_rec).expect("length record");
+            let n = match opener.payload_len(&len_rec).expect("open length record") {
+                ss::Record::Payload(n) => n,
+                ss::Record::Eof => return Vec::new(),
+            };
+            let mut pay = vec![0u8; opener.payload_record_len(n)];
+            tcp.read_exact(&mut pay).expect("payload record");
+            opener.payload(&pay).expect("open payload record")
+        }
+
+        let addr = std::env::var("SHADOWCORE_SS_INTEROP")
+            .expect("set SHADOWCORE_SS_INTEROP=host:port (scripts/interop.sh does)");
+        let master = ss::evp_bytes_to_key(b"shadowcore-interop", 32);
+
+        let mut tcp = std::net::TcpStream::connect(&addr).expect("connect to the Go server");
+        tcp.set_nodelay(true).ok();
+
+        // Client direction: its own salt, then the address header and payload
+        // in the first record, which is how SS carries the request line.
+        let salt = vec![0x11u8; 32];
+        let subkey = ss::subkey(&master, &salt, 32).expect("subkey");
+        let mut sealer = ss::Sealer::new(
+            Dispatch::by_name("aes-256-gcm", &subkey)
+                .expect("cipher")
+                .into_aead(),
+            salt,
+        );
+        let mut request = crate::socks::encode_addr("example.com:443").expect("encode");
+        request.extend_from_slice(b"ping");
+        tcp.write_all(sealer.salt()).expect("write salt");
+        tcp.write_all(&sealer.seal_record(&request).expect("seal")).expect("write record");
+
+        // Server direction: keyed by the salt it chose, not by ours.
+        let mut server_salt = [0u8; 32];
+        tcp.read_exact(&mut server_salt).expect("server salt");
+        let server_subkey = ss::subkey(&master, &server_salt, 32).expect("server subkey");
+        let mut opener = ss::Opener::new(
+            Dispatch::by_name("aes-256-gcm", &server_subkey)
+                .expect("cipher")
+                .into_aead(),
+        );
+
+        assert_eq!(
+            read_record(&mut opener, &mut tcp),
+            b"SHADOWCORE-SS-OK",
+            "the Go server did not acknowledge the address header"
+        );
+        assert_eq!(
+            read_record(&mut opener, &mut tcp),
+            b"ping",
+            "the Go server did not echo the first payload"
+        );
+
+        // A second record, so both directions have advanced their counters and
+        // a nonce desync would show up here rather than in production.
+        tcp.write_all(&sealer.seal_record(b"second record").expect("seal"))
+            .expect("write");
+        assert_eq!(read_record(&mut opener, &mut tcp), b"second record");
     }
 
     #[test]
