@@ -198,9 +198,15 @@ fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
                 compact(r);
                 return Ok(None);
             }
-            let len_rec = r.wire[r.wire_off..r.wire_off + len_len].to_vec();
+            // A stack buffer: the length record is at most 2 + 16 bytes, so
+            // there is no reason to allocate one per record.
+            let mut len_rec = [0u8; 32];
+            if len_len > len_rec.len() {
+                return Err(format!("length record of {len_len} bytes is too large"));
+            }
+            len_rec[..len_len].copy_from_slice(&r.wire[r.wire_off..r.wire_off + len_len]);
             r.wire_off += len_len;
-            match opener.payload_len(&len_rec)? {
+            match opener.payload_len(&len_rec[..len_len])? {
                 ss::Record::Eof => return Ok(Some(false)),
                 ss::Record::Payload(n) => {
                     r.awaiting = Some(n);
@@ -215,9 +221,15 @@ fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
         compact(r);
         return Ok(None);
     }
-    let record = r.wire[r.wire_off..r.wire_off + pay_len].to_vec();
+    // Move the record into the buffer that will hold its plaintext and decrypt
+    // it there: one copy into reused capacity, and no per-record allocation.
+    r.plain.clear();
+    r.plain.extend_from_slice(&r.wire[r.wire_off..r.wire_off + pay_len]);
     r.wire_off += pay_len;
-    r.plain = opener.payload(&record)?;
+    match opener.payload_in_place(&mut r.plain)? {
+        true => {}
+        false => return Err("payload record failed authentication".into()),
+    }
     r.off = 0;
     r.awaiting = None;
     compact(r);

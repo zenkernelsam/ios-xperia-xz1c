@@ -75,6 +75,30 @@ pub trait Aead: Send + Sync {
     fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Option<Vec<u8>>, String> {
         self.open_aad(nonce, b"", ciphertext)
     }
+
+    /// Decrypt `buf` in place using `tag`. `false` means the tag did not match.
+    ///
+    /// The record path calls this per record; an implementation that avoids the
+    /// allocating `open_aad` keeps the steady state free of allocation, which
+    /// is what the author's in-place cipher call does.
+    fn open_detached(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<bool, String> {
+        let mut joined = Vec::with_capacity(buf.len() + tag.len());
+        joined.extend_from_slice(buf);
+        joined.extend_from_slice(tag);
+        match self.open_aad(nonce, aad, &joined)? {
+            Some(plain) => {
+                buf.copy_from_slice(&plain);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
 }
 
 /// The identity transform, used by the Shadowsocks `none` method.
@@ -110,7 +134,9 @@ impl Aead for Plain {
 mod rustcrypto {
     use super::Aead;
     // `aead` is re-exported by these crates, so it is not a direct dependency.
-    use aes_gcm::aead::{Aead as _, AeadCore, Key, KeyInit, KeySizeUser, Nonce, Payload, Tag};
+    use aes_gcm::aead::{
+        Aead as _, AeadCore, AeadInPlace, Key, KeyInit, KeySizeUser, Nonce, Payload, Tag,
+    };
     use aes_gcm::{Aes128Gcm, Aes256Gcm};
     use chacha20poly1305::ChaCha20Poly1305;
 
@@ -172,6 +198,31 @@ mod rustcrypto {
                         // A tag mismatch is a normal outcome on a hostile or
                         // damaged link, not an internal error.
                         Err(_) => Ok(None),
+                    }
+                }
+
+                /// The in-place call the record path uses: no second buffer,
+                /// which is what keeps a stream of records allocation free.
+                ///
+                /// `decrypt_in_place_detached` is deprecated in aead 0.6 in
+                /// favour of an `InOutBuf` API, but it is the one that works on
+                /// a plain slice.
+                #[allow(deprecated)]
+                fn open_detached(
+                    &self,
+                    nonce: &[u8],
+                    aad: &[u8],
+                    buf: &mut [u8],
+                    tag: &[u8],
+                ) -> Result<bool, String> {
+                    let n = <&Nonce<$cipher>>::try_from(nonce)
+                        .map_err(|_| format!("needs a {}-byte nonce", nonce_len::<$cipher>()))?;
+                    let t = <&Tag<$cipher>>::try_from(tag).map_err(|_| {
+                        format!("tag is {} bytes, expected {}", tag.len(), tag_len::<$cipher>())
+                    })?;
+                    match self.inner.decrypt_in_place_detached(n, aad, buf, t) {
+                        Ok(()) => Ok(true),
+                        Err(_) => Ok(false),
                     }
                 }
             }
@@ -379,6 +430,18 @@ impl Dispatch {
         Ok(out)
     }
 
+    /// Decrypt in place under the current nonce, advancing it only on success.
+    pub fn open_detached(&mut self, buf: &mut [u8], tag: &[u8]) -> Result<bool, String> {
+        match self.aead.open_detached(&self.nonce, b"", buf, tag)? {
+            true => {
+                ss::inc_nonce(&mut self.nonce);
+                self.counter = self.counter.wrapping_add(1);
+                Ok(true)
+            }
+            false => Ok(false),
+        }
+    }
+
     /// Decrypt one message and advance the nonce. `None` means a bad tag.
     ///
     /// The nonce only moves for a record that authenticated: a tampered or
@@ -559,6 +622,26 @@ pub mod ss {
                 Some(plain) => Ok(plain),
                 None => Err("payload record failed authentication".into()),
             }
+        }
+
+        /// Consume a payload record held in `buf` (payload || tag), leaving the
+        /// plaintext in it. `false` means the tag did not match.
+        ///
+        /// This is the call the stream path uses: the record is decrypted where
+        /// it already sits, so one record costs no allocation and no second
+        /// copy.
+        pub fn payload_in_place(&mut self, buf: &mut Vec<u8>) -> Result<bool, String> {
+            let tag_len = self.dispatch.tag_len();
+            if buf.len() < tag_len {
+                return Err("payload record is shorter than its tag".into());
+            }
+            let body_len = buf.len() - tag_len;
+            let (body, tag) = buf.split_at_mut(body_len);
+            let ok = self.dispatch.open_detached(body, tag)?;
+            if ok {
+                buf.truncate(body_len);
+            }
+            Ok(ok)
         }
     }
 }
