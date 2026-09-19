@@ -94,9 +94,9 @@ class EngineController extends ChangeNotifier {
   ///   （差 1 像素）→又回设……尺寸持续漂移（日志：1820→1818→1816→…每 130ms 一次），
   ///   表现就是花屏 + 卡死。所以只对齐一次，之后只跟随出帧更新纹理。
   bool _inputSpaceSynced = false;
-  /// 上次同步给引擎的尺寸，用于判断“是否属于真正改分辨率”（差异 >5%）而非 1~2 像素抖动。
-  int _syncedSurfaceWidth = 0;
-  int _syncedSurfaceHeight = 0;
+  /// 出帧/纹理尺寸（只影响显示），与“输入空间”分离（见 _tick 内注释）。
+  int _frameWidth = 0;
+  int _frameHeight = 0;
   FramePath _framePath = FramePath.unknown;
   Timer? _tickTimer;
   bool _tickInFlight = false;
@@ -139,6 +139,12 @@ class EngineController extends ChangeNotifier {
   bool get startupSucceeded => _startupSucceeded;
   int get surfaceWidth => _surfaceWidth;
   int get surfaceHeight => _surfaceHeight;
+  /// 出帧/纹理尺寸（显示用）。与 [surfaceWidth]/[surfaceHeight]（引擎输入空间）
+  /// 是**两回事**：游戏会在不同画面/画质之间切换出帧尺寸（真机日志：
+  /// 2096x1179 ⇄ 2048x1024），而输入空间是启动时锁定的一次性值。
+  /// 显示框必须用这里的尺寸，否则宽高比不匹配会被拉伸（实测表现为“画面突然放大”）。
+  int get frameWidth => _frameWidth > 0 ? _frameWidth : _surfaceWidth;
+  int get frameHeight => _frameHeight > 0 ? _frameHeight : _surfaceHeight;
   bool get isFfiAvailable => _bridge.isFfiAvailable;
   String get ffiInitializationError => _bridge.ffiInitializationError;
 
@@ -480,39 +486,48 @@ class EngineController extends ChangeNotifier {
               //   之前只把本地基准改成出帧尺寸、却不告知引擎，于是两边不一致 →
               //   点击整体偏移（点 title 命中 skip）。这里把它**回设给引擎**，
               //   使“输入空间”与“映射基准”始终一致。
-              // ★ 只同步**一次**输入坐标空间（原因见字段注释：反复回设会正反馈、花屏）。
-              // 安全阀：若尺寸**真的变了**（相对上次同步时的尺寸差异 >5%，例如玩家在
-              // graphic 里改了分辨率），则重新对齐一次；而 1~2 像素的漂移不再回设。
-              final int lastW = _syncedSurfaceWidth;
-              final int lastH = _syncedSurfaceHeight;
-              final bool bigChange = lastW == 0 || lastH == 0 ||
-                  (_surfaceWidth - lastW).abs() * 100 > lastW * 5 ||
-                  (_surfaceHeight - lastH).abs() * 100 > lastH * 5;
-              if (!_inputSpaceSynced || bigChange) {
+              final int frameW = desc.width;
+              final int frameH = desc.height;
+              // ★ 关键分离（审查 H1 + 真机日志实证）：
+              //   · **输入空间**（engine_set_surface_size）只对齐一次，永不跟随出帧；
+              //   · **映射基准**（_surfaceWidth/Height）跟随输入空间，不跟随出帧；
+              //   · **纹理尺寸**单独跟随出帧（只影响显示）。
+              // 之前的写法是“出帧变了就回设引擎”，而本作会在多个尺寸档之间切换
+              // （2096x1179 ⇄ 1024x576 ⇄ 1120x672 ⇄ 1024x1024），每档差异都 >5%，
+              // 于是每次都回设 → 引擎重画 → 出帧又变 → 无限 ping-pong、
+              // 每轮还重建纹理 → 花屏 + 卡死（真机复现）。
+              if (!_inputSpaceSynced) {
+                // ★ 只在这里写 _surfaceWidth/Height（输入空间基准）。
+                //   审查指出：把它写成“输入空间锁定”后，下面若是又用 desc 覆盖它，
+                //   两段换算的比例恒为 1（退化成一段）、点击会随出帧尺寸漂移，
+                //   而且日志里那句“输入空间保持…”打印的就是刚被覆盖的值（形同虚设）。
+                _surfaceWidth = frameW;
+                _surfaceHeight = frameH;
                 try {
                   final r = await _bridge.engineSetSurfaceSize(
                     width: _surfaceWidth,
                     height: _surfaceHeight,
                   );
                   _inputSpaceSynced = true;
-                  _syncedSurfaceWidth = _surfaceWidth;
-                  _syncedSurfaceHeight = _surfaceHeight;
-                  DLog.i('engine', '已同步输入坐标空间（${r == 0 ? "成功" : "返回$r"}）：'
-                      'engine_set_surface_size($_surfaceWidth, $_surfaceHeight)');
+                  DLog.i('engine', '已同步输入坐标空间（一次性，此后不再改）：'
+                      'engine_set_surface_size($_surfaceWidth, $_surfaceHeight) → $r');
                 } catch (err) {
                   DLog.w('engine', '同步输入坐标空间失败（$err）—— 点击可能偏移');
                 }
               } else {
-                DLog.i('engine', '出帧尺寸变为 ${_surfaceWidth}x$_surfaceHeight（仅更新纹理，'
-                    '不再回设引擎，避免尺寸正反馈）');
+                DLog.i('engine', '出帧尺寸 ${frameW}x$frameH（仅更新纹理，'
+                    '输入空间保持 ${_surfaceWidth}x$_surfaceHeight 不变）');
               }
+              _frameWidth = frameW;
+              _frameHeight = frameH;
               // 平台纹理尺寸在创建时固定，尺寸变了必须重建，
               // 否则把新尺寸像素塞进旧纹理 → 画面挤压/错位。
+              // 注意：纹理用**出帧尺寸**（_frameWidth/Height），与输入空间无关。
               if (_framePath == FramePath.cpuReadback && _textureId != null) {
                 final int oldId = _textureId!;
                 final newId = await _bridge.createTexture(
-                  width: _surfaceWidth,
-                  height: _surfaceHeight,
+                  width: _frameWidth,
+                  height: _frameHeight,
                 );
                 if (newId != null) {
                   _textureId = newId;
@@ -531,6 +546,12 @@ class EngineController extends ChangeNotifier {
                 }
               }
               notifyListeners();
+              // ★ 采纳新尺寸后**跳过当帧**：切场景/改分辨率时，引擎刚换过表面，
+              //   这一帧往往是“旧内容 + 新几何”或被清空过的缓冲（见审查 B2：
+              //   engine_set_surface_size 内部会 rgba.clear() 并把 ready 置 false），
+              //   上屏就会出现一闪而过的花屏。丢一帧肉眼无感，但能消掉那次闪现。
+              DLog.i('engine', '跳过尺寸切换当帧（避免花屏闪过）');
+              return;
             }
           }
         }
@@ -545,18 +566,31 @@ class EngineController extends ChangeNotifier {
         final rgba = await _bridge.engineReadFrameRgba();
         if (session != _session) return;
         if (rgba == null || rgba.isEmpty || _textureId == null) return;
-        final rowBytes = _surfaceWidth * 4;
-        if (rgba.length < rowBytes * _surfaceHeight) {
+        // ★ 上传几何必须来自**本帧自己的 desc**（审查指出）：
+        //   之前用 _frameWidth/Height（= 上次采纳值），而尺寸要连续 8 帧才采纳，
+        //   于是过渡期（最多 ~130ms）里二者不一致；再叠加 “>=” 这个宽松校验，
+        //   就以错步长读取 → 斜切/彩条 = 你看到的“新对话花屏一闪”。
+        if (desc == null || desc.width <= 0 || desc.height <= 0) return;
+        final int upW = desc.width;
+        final int upH = desc.height;
+        final int rowBytes = desc.strideBytes > 0 ? desc.strideBytes : upW * 4;
+        if (rgba.length < rowBytes * upH) {
           // 长度不够说明引擎还没真正出帧，属于正常过渡态
           return;
         }
         await _bridge.updateTextureRgba(
           textureId: _textureId!,
           rgba: rgba,
-          width: _surfaceWidth,
-          height: _surfaceHeight,
+          width: upW,
+          height: upH,
           rowBytes: rowBytes,
         );
+        // 显示尺寸与上传同源：用刚上传的那份几何，保证框与纹理永远一致
+        if (upW != _frameWidth || upH != _frameHeight) {
+          _frameWidth = upW;
+          _frameHeight = upH;
+          notifyListeners();
+        }
         _noteFirstFrame('updateTextureRgba');
         _lastRenderedSerial = desc?.frameSerial ?? _lastRenderedSerial;
         // 导出帧：首帧 + 之后每隔 ~5 秒各一张。
@@ -612,12 +646,21 @@ class EngineController extends ChangeNotifier {
 
   /// 把控件内的坐标换算成引擎逻辑坐标（保持宽高比，居中留边）。
   ui.Offset _toEngineSpace(ui.Offset local, ui.Size widgetSize) {
-    return mapToEngineSpace(
+    // 两段换算（审查导致的结构修正）：
+    //   ① 屏幕坐标 →（扣除 letterbox）→ **出帧像素坐标**（画面上实际看到的像素）；
+    //   ② 出帧像素 →（按比例）→ **引擎输入空间**（= 我们一次性同步的那个尺寸）。
+    // 为什么必须两段：引擎的输入坐标系是我们请求的尺寸，而**画面/纹理**尺寸是引擎
+    // 实际出帧的尺寸，两者会被游戏在不同场景弄成不同值（2096x1179 vs 1024x576 等）。
+    final inFrame = mapToEngineSpace(
       local: local,
       widgetSize: widgetSize,
-      surfaceWidth: _surfaceWidth,
-      surfaceHeight: _surfaceHeight,
+      surfaceWidth: _frameWidth > 0 ? _frameWidth : _surfaceWidth,
+      surfaceHeight: _frameHeight > 0 ? _frameHeight : _surfaceHeight,
     );
+    if (_frameWidth <= 0 || _frameHeight <= 0) return inFrame;
+    final scaleX = _surfaceWidth / _frameWidth;
+    final scaleY = _surfaceHeight / _frameHeight;
+    return ui.Offset(inFrame.dx * scaleX, inFrame.dy * scaleY);
   }
 
   Future<void> pointerDown(ui.Offset local, ui.Size widgetSize,

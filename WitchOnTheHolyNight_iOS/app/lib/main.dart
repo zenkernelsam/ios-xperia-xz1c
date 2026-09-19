@@ -308,7 +308,15 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           //   双指轻点 = 右键（KiriKiri 右键 = 系统菜单：存档/读档/设置）
           onPointerDown: (event) {
             _activePointers.add(event.pointer);
-            if (_activePointers.length >= 2) _twoFingerTap = true;
+            // ★ 必须区分“双指”与“三指”（实测教训）：
+            //   原来写成 `length >= 2` 就把**三指也当成双指** → 三指抬起时补发的是
+            //   右键（= 呼出系统菜单），所以“三指按住快进”从来没生效，只是弹菜单。
+            //   现在：2 指 = 双指轻点（右键）；≥3 指 = 三指手势（Ctrl 快进）。
+            if (_activePointers.length == 2) {
+              _twoFingerTap = true;
+            } else if (_activePointers.length >= 3) {
+              _twoFingerTap = false; // 三指优先，不当作双指右键
+            }
             // 触控板/鼠标的真右键：Flutter 用 buttons 位标记（不是多指），
             // 若不看它就会被当成左键 —— 这正是“右键没反应”的原因。
             // 0x02 = kSecondaryMouseButton（用数值以免引入额外 import）。
@@ -327,7 +335,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
             final twoFinger = _twoFingerTap;
             _activePointers.remove(event.pointer);
             if (_activePointers.isEmpty) _twoFingerTap = false;
-            if (_activePointers.length < 3 && _ctrlHeld) {
+            // 三指：全部手都松开才松 Ctrl（原来写成 length<3 就松，
+            // 导致三指中抬走一指就停止快进，与注释「全部松下」不符）。
+            if (_activePointers.isEmpty && _ctrlHeld) {
               _ctrlHeld = false;
               unawaited(_engine.sendCtrl(false));
             }
@@ -341,7 +351,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           onPointerCancel: (event) {
             _activePointers.remove(event.pointer);
             if (_activePointers.isEmpty) _twoFingerTap = false;
-            if (_activePointers.length < 3 && _ctrlHeld) {
+            // 三指：全部手都松开才松 Ctrl（原来写成 length<3 就松，
+            // 导致三指中抬走一指就停止快进，与注释「全部松下」不符）。
+            if (_activePointers.isEmpty && _ctrlHeld) {
               _ctrlHeld = false;
               unawaited(_engine.sendCtrl(false));
             }
@@ -349,8 +361,12 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           child: FittedBox(
             fit: BoxFit.contain,
             child: SizedBox(
-              width: _engine.surfaceWidth.toDouble(),
-              height: _engine.surfaceHeight.toDouble(),
+              // ★ 必须用**出帧尺寸**（frameWidth/Height），不能用输入空间尺寸：
+              //   本作会在不同画面/画质间切换出帧尺寸（2096x1179 ⇄ 2048x1024），
+              //   而输入空间启动时就锁死了。若用输入空间尺寸当显示框，2048x1024 的
+              //   纹理会被拉进 2096x1179 的框里 → 宽高比不符 → “画面突然放大”。
+              width: _engine.frameWidth.toDouble(),
+              height: _engine.frameHeight.toDouble(),
               child: Texture(textureId: textureId),
             ),
           ),
