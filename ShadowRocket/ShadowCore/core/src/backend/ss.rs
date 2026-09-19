@@ -6,6 +6,12 @@
 //! plain byte stream - the same shape as the author's `DLWSSBackend`, where
 //! `backendWriteData:` encrypts and `backendReadData:state:` decrypts and hides
 //! the framing from everything above.
+//!
+//! The stream works on a non-blocking socket, because the poll loop drives many
+//! flows on one thread. That has two consequences the code makes explicit: a
+//! record is only decoded once all of its bytes are in hand, so a short read
+//! cannot desynchronise the frame, and ciphertext that does not fit the send
+//! buffer is queued rather than lost or re-sealed.
 
 use super::{Backend, Server};
 use crate::cipher::{self, ss, Dispatch};
@@ -19,10 +25,16 @@ use std::sync::{Arc, Mutex};
 /// spans two segments.
 const MAX_RECORD: usize = ss::MAX_CHUNK;
 
-/// The write direction: a sealer plus whether its salt has gone out yet.
+/// How much one read may pull off the socket.
+const READ_CHUNK: usize = 16 * 1024;
+
+/// The write direction: a sealer, whether its salt has gone out, and the
+/// ciphertext that has not reached the socket yet.
 struct WriteSide {
     sealer: ss::Sealer,
     salt_sent: bool,
+    out: Vec<u8>,
+    out_off: usize,
 }
 
 /// The read direction. The opener cannot be built until the peer's salt
@@ -33,6 +45,12 @@ struct ReadSide {
     method: String,
     key_len: usize,
     opener: Option<ss::Opener>,
+    /// Bytes read but not yet consumed as a whole record.
+    wire: Vec<u8>,
+    wire_off: usize,
+    /// Set once a length record is decoded, so a payload split across reads is
+    /// reassembled instead of a second length record being expected.
+    awaiting: Option<usize>,
     /// Decrypted bytes not yet handed to the caller.
     plain: Vec<u8>,
     off: usize,
@@ -87,26 +105,37 @@ impl Backend for Shadowsocks {
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
         let header =
             encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut tcp = TcpStream::connect((self.host.as_str(), self.port))?;
+        // Still blocking here: the tunnel switches the socket to non-blocking
+        // once the header is on its way, so a slow node does not stall the poll
+        // loop during the handshake.
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))?;
         tcp.set_nodelay(true).ok();
 
         // A fresh salt per connection; the key is derived from it.
         let mut salt = vec![0u8; self.key_len];
         getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
         let subkey = ss::subkey(&self.master, &salt, self.key_len).map_err(invalid)?;
-        let sealer = ss::Sealer::new(Dispatch::by_name(&self.method, &subkey).map_err(invalid)?, salt);
+        let sealer = ss::Sealer::new(
+            Dispatch::by_name(&self.method, &subkey).map_err(invalid)?,
+            salt,
+        );
 
         let mut stream = SsStream {
             tcp,
             w: Arc::new(Mutex::new(WriteSide {
                 sealer,
                 salt_sent: false,
+                out: Vec::new(),
+                out_off: 0,
             })),
             r: Arc::new(Mutex::new(ReadSide {
                 master: self.master.clone(),
                 method: self.method.clone(),
                 key_len: self.key_len,
                 opener: None,
+                wire: Vec::new(),
+                wire_off: 0,
+                awaiting: None,
                 plain: Vec::new(),
                 off: 0,
             })),
@@ -119,35 +148,80 @@ impl Backend for Shadowsocks {
     }
 }
 
-/// Read one record into `r.plain`. Returns false at a clean end of stream.
-fn read_record(tcp: &mut TcpStream, r: &mut ReadSide) -> io::Result<bool> {
-    if r.opener.is_none() {
-        let mut salt = vec![0u8; r.key_len];
-        tcp.read_exact(&mut salt)?;
-        let subkey = ss::subkey(&r.master, &salt, r.key_len).map_err(invalid)?;
-        r.opener = Some(ss::Opener::new(
-            Dispatch::by_name(&r.method, &subkey).map_err(invalid)?,
-        ));
+/// Drop consumed bytes once nothing ahead of the cursor is needed.
+fn compact(r: &mut ReadSide) {
+    if r.wire_off == 0 {
+        return;
     }
-    let plain = {
-        let opener = r.opener.as_mut().expect("opener just built");
-        let mut len_rec = vec![0u8; opener.length_record_len()];
-        tcp.read_exact(&mut len_rec)?;
-        match opener.payload_len(&len_rec).map_err(invalid)? {
-            ss::Record::Eof => return Ok(false),
-            ss::Record::Payload(n) => {
-                if n > MAX_RECORD {
-                    return Err(invalid(format!("record of {n} bytes is too large")));
+    if r.wire_off == r.wire.len() {
+        r.wire.clear();
+    } else {
+        r.wire.drain(..r.wire_off);
+    }
+    r.wire_off = 0;
+}
+
+/// Pull one chunk from the socket into `wire`. Returns bytes read, 0 at EOF.
+fn fill(r: &mut ReadSide, tcp: &mut TcpStream) -> io::Result<usize> {
+    // Only compact when no half-decoded record is in flight, or the compact
+    // would move bytes still needed.
+    if r.awaiting.is_none() {
+        compact(r);
+    }
+    let mut buf = [0u8; READ_CHUNK];
+    let n = tcp.read(&mut buf)?;
+    r.wire.extend_from_slice(&buf[..n]);
+    Ok(n)
+}
+
+/// Decode one record from `wire` if a whole one is there.
+///
+/// `Ok(Some(true))` decoded a payload into `plain`, `Ok(Some(false))` is a
+/// clean end of stream, `Ok(None)` needs more bytes.
+fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
+    if r.opener.is_none() {
+        if r.wire.len() - r.wire_off < r.key_len {
+            return Ok(None);
+        }
+        let salt = r.wire[r.wire_off..r.wire_off + r.key_len].to_vec();
+        r.wire_off += r.key_len;
+        let subkey = ss::subkey(&r.master, &salt, r.key_len)?;
+        r.opener = Some(ss::Opener::new(Dispatch::by_name(&r.method, &subkey)?));
+    }
+    let opener = r.opener.as_mut().expect("opener just built");
+
+    let n = match r.awaiting {
+        Some(n) => n,
+        None => {
+            let len_len = opener.length_record_len();
+            if r.wire.len() - r.wire_off < len_len {
+                compact(r);
+                return Ok(None);
+            }
+            let len_rec = r.wire[r.wire_off..r.wire_off + len_len].to_vec();
+            r.wire_off += len_len;
+            match opener.payload_len(&len_rec)? {
+                ss::Record::Eof => return Ok(Some(false)),
+                ss::Record::Payload(n) => {
+                    r.awaiting = Some(n);
+                    n
                 }
-                let mut record = vec![0u8; opener.payload_record_len(n)];
-                tcp.read_exact(&mut record)?;
-                opener.payload(&record).map_err(invalid)?
             }
         }
     };
-    r.plain = plain;
+
+    let pay_len = opener.payload_record_len(n);
+    if r.wire.len() - r.wire_off < pay_len {
+        compact(r);
+        return Ok(None);
+    }
+    let record = r.wire[r.wire_off..r.wire_off + pay_len].to_vec();
+    r.wire_off += pay_len;
+    r.plain = opener.payload(&record)?;
     r.off = 0;
-    Ok(!r.plain.is_empty())
+    r.awaiting = None;
+    compact(r);
+    Ok(Some(true))
 }
 
 impl Read for SsStream {
@@ -156,18 +230,50 @@ impl Read for SsStream {
             return Ok(0);
         }
         let mut r = self.r.lock().expect("read side");
-        if r.off >= r.plain.len() {
-            r.plain.clear();
-            r.off = 0;
-            if !read_record(&mut self.tcp, &mut r)? {
-                return Ok(0);
+        loop {
+            if r.off < r.plain.len() {
+                let n = out.len().min(r.plain.len() - r.off);
+                out[..n].copy_from_slice(&r.plain[r.off..r.off + n]);
+                r.off += n;
+                return Ok(n);
+            }
+            match try_decode(&mut r).map_err(invalid)? {
+                Some(true) => continue,
+                Some(false) => return Ok(0),
+                None => {}
+            }
+            match fill(&mut r, &mut self.tcp) {
+                Ok(0) => {
+                    // Clean only if nothing is half-read.
+                    if r.wire.len() == r.wire_off {
+                        return Ok(0);
+                    }
+                    return Err(invalid("stream ended inside a record".into()));
+                }
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(e) => return Err(e),
             }
         }
-        let n = out.len().min(r.plain.len() - r.off);
-        out[..n].copy_from_slice(&r.plain[r.off..r.off + n]);
-        r.off += n;
-        Ok(n)
     }
+}
+
+/// Push queued ciphertext. A partial write keeps the tail rather than losing a
+/// record that only half fits.
+fn write_pending(tcp: &mut TcpStream, w: &mut WriteSide) -> io::Result<()> {
+    while w.out_off < w.out.len() {
+        match tcp.write(&w.out[w.out_off..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "peer closed")),
+            Ok(n) => w.out_off += n,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    w.out.clear();
+    w.out_off = 0;
+    Ok(())
 }
 
 impl Write for SsStream {
@@ -175,22 +281,31 @@ impl Write for SsStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        // One record per call, capped at a segment so a record never spans two.
-        let n = buf.len().min(MAX_RECORD);
         let mut w = self.w.lock().expect("write side");
+        // Anything still queued goes first. If it cannot, the caller keeps its
+        // plaintext (the F5 layer retains it) and the order is preserved.
+        if !w.out.is_empty() {
+            write_pending(&mut self.tcp, &mut w)?;
+            if !w.out.is_empty() {
+                return Ok(0);
+            }
+        }
         if !w.salt_sent {
             let salt = w.sealer.salt().to_vec();
-            self.tcp.write_all(&salt)?;
+            w.out.extend_from_slice(&salt);
             w.salt_sent = true;
         }
+        let n = buf.len().min(MAX_RECORD);
         let record = w.sealer.seal_record(&buf[..n]).map_err(invalid)?;
-        drop(w);
-        self.tcp.write_all(&record)?;
+        w.out.extend_from_slice(&record);
+        write_pending(&mut self.tcp, &mut w)?;
+        // The plaintext is ours now: the ciphertext is queued or already gone.
         Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.tcp.flush()
+        let mut w = self.w.lock().expect("write side");
+        write_pending(&mut self.tcp, &mut w)
     }
 }
 
@@ -203,6 +318,10 @@ impl Stream for SsStream {
         }))
     }
 
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.tcp.set_nonblocking(on)
+    }
+
     fn shutdown_write(&self) -> io::Result<()> {
         // Tell the peer this is a clean end rather than a cut: a zero-length
         // record, then the FIN. Only if the salt went out, or the peer would
@@ -210,13 +329,15 @@ impl Stream for SsStream {
         if let Ok(mut w) = self.w.lock() {
             if w.salt_sent {
                 if let Ok(eof) = w.sealer.seal_eof() {
-                    if let Ok(mut tcp) = self.tcp.try_clone() {
-                        let _ = tcp.write_all(&eof);
-                        let _ = tcp.flush();
-                    }
+                    w.out.extend_from_slice(&eof);
+                }
+                if let Ok(mut tcp) = self.tcp.try_clone() {
+                    let _ = write_pending(&mut tcp, &mut w);
                 }
             }
         }
+        // Blocking for the shutdown, so the end marker is not left queued.
+        let _ = self.tcp.set_nonblocking(false);
         self.tcp.shutdown(Shutdown::Write)
     }
 }
@@ -224,6 +345,8 @@ impl Stream for SsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{SocketAddr, TcpListener};
+    use std::time::Duration;
 
     fn node(host: &str, port: u16) -> Server {
         Server {
@@ -256,6 +379,80 @@ mod tests {
         let mut s = node("127.0.0.1", 8388);
         s.method = String::new();
         assert!(new(&s).is_ok());
+    }
+
+    fn connected_pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr: SocketAddr = l.local_addr().unwrap();
+        let c = TcpStream::connect(addr).unwrap();
+        let (s, _) = l.accept().unwrap();
+        (c, s)
+    }
+
+    /// A record delivered a few bytes at a time must still be decoded, and the
+    /// reader must report "nothing yet" rather than a frame error: this is the
+    /// non-blocking contract the poll loop depends on, and it is what a short
+    /// read on a real socket looks like.
+    #[test]
+    fn a_record_split_across_reads_is_reassembled() {
+        let (client, server) = connected_pair();
+        let key: Vec<u8> = (0..32).collect();
+        let salt = vec![0x11u8; 32];
+        let subkey = ss::subkey(&key, &salt, 32).unwrap();
+        let mut sealer = ss::Sealer::new(
+            Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+            salt.clone(),
+        );
+        let mut wire = Vec::new();
+        wire.extend_from_slice(sealer.salt());
+        wire.extend_from_slice(&sealer.seal_record(b"a split record").unwrap());
+
+        // Feed it in 5-byte pieces from another thread.
+        let mut peer = server;
+        let feeder = std::thread::spawn(move || {
+            for piece in wire.chunks(5) {
+                let _ = peer.write_all(piece);
+                let _ = peer.flush();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let mut r = ReadSide {
+            master: key,
+            method: "aes-256-gcm".into(),
+            key_len: 32,
+            opener: None,
+            wire: Vec::new(),
+            wire_off: 0,
+            awaiting: None,
+            plain: Vec::new(),
+            off: 0,
+        };
+        let mut sock = client;
+        sock.set_nonblocking(true).unwrap();
+
+        let mut got = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while got.len() < b"a split record".len() {
+            assert!(std::time::Instant::now() < deadline, "record never arrived");
+            match try_decode(&mut r).map_err(invalid).unwrap() {
+                Some(true) => {
+                    got.extend_from_slice(&r.plain[r.off..]);
+                    break;
+                }
+                Some(false) => panic!("unexpected end of stream"),
+                None => {}
+            }
+            match fill(&mut r, &mut sock) {
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("fill: {e}"),
+            }
+        }
+        assert_eq!(got, b"a split record");
+        feeder.join().unwrap();
     }
 
     /// The U1 gate that needs no real node: our backend, with its own salt

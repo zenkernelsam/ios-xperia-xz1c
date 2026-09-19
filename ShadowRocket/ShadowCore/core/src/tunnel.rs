@@ -481,6 +481,78 @@ mod tests {
         assert_eq!(tunnel.accepted(), 1);
     }
 
+    /// The whole chain with encryption in it: a peer stack asks for an origin,
+    /// and the flow crosses our stack, the F5 stream state machine, the SS AEAD
+    /// backend, an independently implemented node, and back.
+    ///
+    /// Run by scripts/interop.sh, which starts that node (in relay mode) and
+    /// sets SHADOWCORE_SS_INTEROP.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn the_tunnel_reaches_an_origin_through_the_go_node() {
+        const BODY: &str = "SHADOWCORE_TUNNEL_SS_OK";
+        let addr = std::env::var("SHADOWCORE_SS_INTEROP")
+            .expect("set SHADOWCORE_SS_INTEROP=host:port (scripts/interop.sh does)");
+        let (node_host, node_port) = addr.split_once(':').expect("host:port");
+        let method =
+            std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into());
+
+        let (origin, origin_port) = spawn_origin(BODY);
+        let backend = Arc::from(
+            Registry::builtin()
+                .build(&Server {
+                    kind: "Shadowsocks".into(),
+                    host: node_host.into(),
+                    port: node_port.parse().expect("node port"),
+                    password: "shadowcore-interop".into(),
+                    method,
+                    forward: false,
+                })
+                .expect("Shadowsocks backend"),
+        );
+
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let origin_addr: SocketAddr = origin.parse().expect("origin address");
+        let cli = host.connect(40000, origin_addr);
+        drive_until_accepted(&mut tunnel, &mut host, 1, cli);
+
+        let request = format!("GET / HTTP/1.0\r\nHost: {origin}\r\nConnection: close\r\n\r\n");
+        host.tcp(cli).send_slice(request.as_bytes()).unwrap();
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            tunnel.poll();
+            host.poll();
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = host.tcp(cli).recv_slice(&mut buf) {
+                received.extend_from_slice(&buf[..n]);
+            }
+            if received.len() >= BODY.len() || host.tcp(cli).state() == tcp::State::Closed {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let text = String::from_utf8_lossy(&received);
+        assert!(
+            text.contains(BODY),
+            "the body did not survive the encrypted path: {text:?}"
+        );
+    }
+
     /// Two flows at once, so a stray shared buffer or a mixed-up socket handle
     /// shows up rather than passing by luck.
     #[test]

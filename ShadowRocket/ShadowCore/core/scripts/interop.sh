@@ -53,8 +53,12 @@ for METHOD in aes-256-gcm chacha20-ietf-poly1305; do
   wait_port "$PORT" || { echo "  FAIL: server did not start"; fail=1; continue; }
 
   LOG="$TMP/test-$METHOD.log"
+  # Two filters, chosen so this leaves out the tunnel test: that one needs the
+  # relay node below, and against an echo node it would fail for the right
+  # reason (the echo is not a relay).
   if SHADOWCORE_SS_INTEROP="127.0.0.1:$PORT" SHADOWCORE_SS_METHOD="$METHOD" \
-     cargo test --quiet the_go -- --ignored --nocapture >"$LOG" 2>&1; then
+     cargo test --quiet -- --ignored --nocapture \
+       reaches_the_go_server interops_with_the_go >"$LOG" 2>&1; then
     grep -E '^test result' "$LOG" | sed 's/^/  /' || true
     echo "  PASS: framing + backend against the Go server"
     grep -E 'target|echoed' "$TMP/server-$METHOD.log" | sed 's/^/    server: /' || true
@@ -76,6 +80,19 @@ for METHOD in aes-256-gcm chacha20-ietf-poly1305; do
     "$SCPORT" "$RELAY" "$METHOD" > "$TMP/sc-$METHOD.txt"
   target/debug/shadowcore -config "$TMP/sc-$METHOD.txt" >"$TMP/sc-$METHOD.log" 2>&1 & SC=$!
   wait_port "$SCPORT" || { echo "  FAIL: shadowcore did not start"; cat "$TMP/sc-$METHOD.log"; fail=1; continue; }
+
+  # The same node, driven by the assembled kernel in-process: TUN -> stack ->
+  # F5 stream FSM -> SS AEAD -> Go node -> origin, asserted in the test.
+  # host:port, not a bare port: the tests parse the address.
+  if SHADOWCORE_SS_INTEROP="127.0.0.1:$RELAY" SHADOWCORE_SS_METHOD="$METHOD" \
+     cargo test --quiet the_tunnel_reaches -- --ignored --nocapture \
+       >"$TMP/tunnel-$METHOD.log" 2>&1; then
+    echo "  PASS: the assembled kernel reached an origin through the Go node"
+  else
+    echo "  FAIL: the assembled kernel over SS"
+    cat "$TMP/tunnel-$METHOD.log"
+    fail=1
+  fi
 
   BODY=$(curl -sS --max-time 10 --socks5-hostname "127.0.0.1:$SCPORT" "http://127.0.0.1:$ORIGIN/" 2>&1)
   if [ "$BODY" = "SHADOWCORE_SS_OK" ]; then
