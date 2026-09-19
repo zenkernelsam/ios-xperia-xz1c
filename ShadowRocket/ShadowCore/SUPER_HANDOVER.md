@@ -51,7 +51,14 @@ ShadowCore/                       # ★ 自研内核
 - `8c0c263` feat: ShadowCore learning kernel (Go) + analysis specs（28 files/+4207）
 - `9c94f2c` chore: bench 三家对比（sing-box run -c）
 - `3cebb38`(近似) docs: KERNEL_PLAN.md（地基优先 Rust 计划）
-- 待提交：`ShadowCore/core/`（Rust F1）——**装好 Rust 后编译通过再提交**。
+- `2b8b1d6` fix: F1 compiles on Rust 1.98（Rust 已装，镜像 tip）
+- `455f438` feat(core): finish F1 — buffered inbound conn, half-close relay, tests, smoke script
+- `00aec74` feat(core): F2 TUN abstraction（utun / /dev/net/tun / VpnService fd）
+- `0d451f5` feat(core): F3 userspace TCP/IP on smoltcp（ICMP + TCP termination）
+- `59e90b0` feat(core): F4 pooled refcounted buffers, proven allocation-free path
+- `cfd38ad` feat(core): F5 stream FSM（bitmask, gen-tag writes, remain, delayed ACK）
+- 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M)。
+- 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
 ## 5. ShadowCore v0.1（Go）— 已验证 ✅
 - 能力：SOCKS5/HTTP CONNECT(mixed) 入站；后端注册表；`direct/Shadowsocks(AES-GCM AEAD)/Trojan(SHA224+TLS)`。
@@ -64,12 +71,34 @@ ShadowCore/                       # ★ 自研内核
   ```
 - 最近基准（loopback 直连，非 TUN）：ShadowCore ~960MB/s · Xray ~1079 · sing-box ~1302（同量级）。
 
-## 6. ShadowCore v2（Rust）— F1 骨架（进行中）
+## 6. ShadowCore v2（Rust）— F1~F5 地基已完成 ✅
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
-- F1 已写：workspace 单 crate、`io_util`（`Stream/dup`、`pipe`、`Duplex`、`Prefixed` 嗅探）、`config`（简易 key=value）、`socks::encode_addr`、`backend`（trait+registry+direct）、`inbound`（socks5/http/mixed）、`tun/net/stream` 占位、`main`（-config/-gen-config/-version）。
-- 编译/验证：✅ `cd ShadowRocket/ShadowCore/core && cargo build` **已通过**（仅 dead-code 警告=占位模块 `tun/net/stream/socks`，正常）。
-- 剩余 F1 收尾：写 Rust 冒烟脚本（mixed 监听→curl SOCKS5/CONNECT）→ 提交。
-- ⚠️ 待检查点：`inbound/http.rs` 的 `BufReader::new(&mut *c)` 逐行读可能**吞掉请求后的早到字节**（F1 暂接受，后续修）。
+- 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）。零其它依赖，`cargo build` 秒级增量。
+- 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
+  - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
+    - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
+    - `pipe()` 双向 pump，EOF 转 SHUT_WR 半关闭（否则先结束的一方等不到 FIN 而死等）。
+    - `encode_addr` 支持 `[::1]:port`；单测覆盖 config/socks/io_util。
+    - 验收：`bash scripts/smoke.sh`（SOCKS5 + **流水线 CONNECT** + cargo test）ALL PASS。
+  - **F2 TUN 抽象** `src/tun.rs`
+    - `trait TunDevice { recv, recv_into, send, raw_fd, set_nonblocking }`。
+    - macOS/iOS：`PF_SYSTEM` 控制套接字 → `com.apple.net.utun_control`；`recv_into` 用 **readv** 把 4 字节家族头与载荷分开读，`send` 用 **writev** 拼头，均无中转拷贝。
+    - Linux/Android：`/dev/net/tun` + `IFF_TUN|IFF_NO_PI`；`from_fd()` 收 Android `VpnService` 交来的 fd。ifreq 按字节布局（16 字节名字 + offset 16 的标志）以免受字长影响。
+    - `loopback`：内存 TUN 对（Condvar 队列），**无需 root** 即可跑通全数据面测试。
+    - 验收：`bash scripts/tun.sh`。真机 `sudo target/debug/shadowcore -tun-selftest`（建接口→ifconfig→ping→读到包）；非 root 时 EPERM 与 C 参考实现一致，证明只差权限。
+  - **F3 用户态 TCP/IP** `src/net.rs`
+    - `TunLink` 把 `TunDevice` 接成 smoltcp 的 link；`Net` 封装 `Interface`+地址+`SocketSet`，提供 `listen/connect/poll/tcp`。固定 random_seed 保证 ISN/端口可复现。
+    - 验收：ICMP echo 有应答；两个栈完成真实三次握手并双向传数据（均免 root，走内存 TUN 对）。
+  - **F4 零拷贝缓冲** `src/buf.rs`
+    - `Pool`+`Buf`：字节常驻池块，交接只搬引用。`share()`=`pbuf_ref`，最后一个引用 drop=`pbuf_free`（块回池），共享缓冲拒绝原地写（pbuf 写保护），池有上限=背压而非无限增长。
+    - `recv_into` 让内核字节直接落进池块；`TunLink` 收发全程走池块。
+    - 验收：**逐线程**分配计数器（进程级会被并发测试污染），稳态 256 次 poll **零分配**、池零增长。
+  - **F5 流 FSM** `src/stream.rs`
+    - 位掩码状态；写 tag `(gen<<32)|len` 且长度/代数越界即拆流；`pendingLength` 用 `share()` 保留未写尾巴并**先补发后新发**；`remainWriteData` 同法用于回客户端方向；延迟 ACK：读客户端 socket 的时机被阈值卡住（读才触发 ACK），覆盖字节按 **u16 分块**记账（lwIP `tcp_recved` 上限），`close()` 先结清再决定 Release/Defer。
+    - 验收：256 KiB 单流端到端字节完全一致，ACK 数 6 vs 180 个数据段（远低于逐段 ACK）。
+    - ⚠️ 诚实边界：smoltcp 自己的 delayed-ACK 与 poll 节奏主导线上 ACK 数，且它不暴露"给哪些事件发 ACK"，所以**读策略无法在线上分出高下**；合并决策与分块记账用单测直接验证，等 F5 的 FSM 换掉 smoltcp socket 后才在线上可见。
+- 下一步：详见 §8（F6 起）。
+- ⚠️ 仍未做：`inbound/http.rs` 只支持 CONNECT（明文代理不在范围）；F6 之前没有事件循环，`Net` 靠调用方轮询。
 
 ## 7. 关键设计决策
 - 语言：Rust（≈C 性能、更强移植性；FFI 复用作者同款 C 库）。
@@ -78,13 +107,20 @@ ShadowCore/                       # ★ 自研内核
 - 基准必须走**真实数据路径**（TUN→lwIP→流→AEAD→出站）才有意义；当前 loopback 直连仅供参考。
 
 ## 8. 下一步（严格按 KERNEL_PLAN.md）
-1. **F1 收尾**：✅ Rust 装好、✅ `cargo build` 通过；剩：冒烟脚本 → 提交。
-2. **F2** TUN 抽象（macOS `utun`/Linux `/dev/net/tun`/Android fd）→ 读到 IP 包。
-3. **F3** 用户态 TCP/IP（**smoltcp** 优先，必要时 FFI lwIP）→ 能应答 ICMP/TCP。
-4. **F4** 零拷贝缓冲（池化 Buf，无 memcpy 交接）。
-5. **F5** TCP 流 FSM（位掩码 + 延迟 ACK + gen-tag）。
-6. **F6** 每组件串行队列 + 合并定时器。 **F7** 后端注册表 + cipher 统一派发。 **F8** 配置/CLI。 **F9** 测试与三内核基准。
+1. ~~**F1 收尾**~~：✅ 已完成（commit `455f438`，`scripts/smoke.sh` ALL PASS）。
+2. ~~**F2** TUN 抽象~~：✅ 已完成（commit `00aec74`，`scripts/tun.sh`；真机读包需 `sudo`）。
+3. ~~**F3** 用户态 TCP/IP（smoltcp）~~：✅ 已完成（commit `0d451f5`，ICMP + 三次握手 + 双向数据）。
+4. ~~**F4** 零拷贝缓冲~~：✅ 已完成（commit `59e90b0`，稳态零分配已测量）。
+5. ~~**F5** TCP 流 FSM~~：✅ 已完成（commit `cfd38ad`，位掩码/tag/remain/延迟 ACK + 单流 256KiB 正确）。
+6. **F6** 每组件串行队列 + 合并定时器（对应 §1.2/§4.8）。验收：万连接压测无锁争用崩溃、CPU 平稳。
+   - 现状：`Net::poll` 由调用方驱动，还没有事件循环；`TunDevice::raw_fd()` 已备好接 kqueue/epoll。
+7. **F7** 后端注册表 + cipher 统一派发（对应 §2.7/§2.8）。验收：新增后端/加密零改动核心。
+   - 现状：`backend::registry()` 已存在（只有 direct），cipher 跳转表未做（属 U1 一起）。
+8. **F8** 配置/CLI：JSON（对齐 DLWServer 子集）+ `-config/-gen-config/-version`。验收：配置驱动起停。
+   - 现状：只有 key=value 简易格式（`config.rs`），JSON 需引 serde。
+9. **F9** 测试与三内核基准：单元 + 属性/模糊 + 集成（TUN 环回）+ ShadowCore/Xray/sing-box 真实 TUN 流量对比。验收：一键 `make test bench` 出数。
 - 上层：U1 SS 全 AEAD → U2 Trojan/VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+- 每步收尾动作：`cargo test` + 相关 `scripts/*.sh` 全绿 → 英文 commit（只 add `ShadowRocket/` 路径）→ 更新本文件 §6/§8。
 
 ## 9. 已踩过的坑（避免重犯）
 - SS `AEAD.Seal` 的 dst 与 plaintext **重叠用法不规范** → 用 `Seal(nil/独立buf,...)`。
@@ -94,10 +130,20 @@ ShadowCore/                       # ★ 自研内核
 - `brew install` 易被前台超时杀掉 → **后台跑 + 轮询**。
 - IDA：`entity_query` 默认只回 100 条需分页；`auto_analysis_ready` 未就绪时采集会固化半成品。
 - **brew 直连 ghcr.io 会静默卡死**（0MB/15s）→ 换 USTC 镜像（见 §3）。
+- 网络检查前**必须等对端真的在监听**（否则 dial 失败、客户端收到 RST 而不是"拒绝连接"，现象像 bug）。
+- `pipe()` 不传播半关闭（SHUT_WR）→ 先发完数据的一方等不到 FIN 而**死等**；EOF 必须转 FIN。
+- **`io::Error::new(kind, "msg")` 会堆分配**（约 3 次/次），放在 per-poll 热路径上就是稳态分配；无消息的 `ErrorKind::into()` 不分配。
+- 进程级分配计数器在并发测试里会把别的线程算进来 → 计量要**逐线程**。
+- smoltcp 的 `Device` 实现：`type RxToken<'a> = ... where Self: 'a`，且 `FnOnce(&mut [u8])` 这类省略生命周期的 bound 在 impl 里会被绑到 impl 生命周期上 → 用**具名生命周期 + where 子句**；`RxToken::consume` 的闭包参数是 `&[u8]`（不是 `&mut`）。
+- 让 smoltcp 的 `Device` 永远"有包"会让 `Interface::poll` 的 ingress 循环**永不退出** → 测试设备必须能报"空了"。
+- macOS 上验证 TUN 系统调用：**ctypes 传 ioctl request 可能 EFAULT**，别据此怀疑常量；用 clang 写 10 行 C 对照最快（本机结论：`CTLIOCGINFO=0xc0644e03`、`ctl_id=5`、`connect` 非 root 报 EPERM）。注意 XNU 的 `struct ctl_info` 是 **ctl_id 在前**、`ctl_name` 在后。
+- 真机 `sudo` 需密码 → 需要 root 的验收项拆成"免 root 合同测试 + 有 root 一键脚本"，别假装跑过。
 
 ## 10. 关键证据（PORT_SPEC 索引）
 - 零拷贝/双 lwIP：§2.2；DLWLwipContext：§2.3；TCP 流 FSM：§2.4；UDP：§2.5；DNS+Fake-IP：§2.6；
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：确认 `cargo --version` 可用 → `cd ShadowRocket/ShadowCore/core && cargo build` → 修完编译错误 → 提交 → 按 §8 推进 F2。
+**接手第一步**：`cd ShadowRocket/ShadowCore/core && cargo build` → `cargo test`（应 30 passed）
+→ `bash scripts/smoke.sh` + `bash scripts/tun.sh`（应 ALL PASS）→ 然后按 §8 从 **F6** 继续。
+需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest`（用户手动跑一次即可补上该证据）。
