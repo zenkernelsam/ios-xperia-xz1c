@@ -12,6 +12,7 @@ mod queue;
 mod socks;
 mod stream;
 mod tun;
+mod tunnel;
 
 use std::net::TcpListener;
 use std::sync::Arc;

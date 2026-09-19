@@ -22,6 +22,14 @@ pub trait Stream: Read + Write + Send {
     fn shutdown_write(&self) -> io::Result<()> {
         Ok(())
     }
+
+    /// Switch between blocking and pollable operation, so a single thread can
+    /// service many flows. Streams that cannot report an error and the caller
+    /// falls back to blocking (the in-memory devices used by tests).
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        let _ = on;
+        Ok(())
+    }
 }
 
 /// Wrapper so a plain TcpStream participates in the Stream trait.
@@ -46,6 +54,9 @@ impl Stream for TcpStreamBox {
     }
     fn shutdown_write(&self) -> io::Result<()> {
         self.0.shutdown(std::net::Shutdown::Write)
+    }
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.0.set_nonblocking(on)
     }
 }
 
@@ -187,6 +198,9 @@ impl Stream for Conn {
     }
     fn shutdown_write(&self) -> io::Result<()> {
         self.stream.shutdown(std::net::Shutdown::Write)
+    }
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.stream.set_nonblocking(on)
     }
 }
 

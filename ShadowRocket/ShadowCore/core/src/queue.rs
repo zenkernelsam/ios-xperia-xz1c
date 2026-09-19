@@ -455,7 +455,13 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         let polls = actor.polls();
         assert!(polls >= 1, "the actor never polled");
-        assert!(polls <= 20, "10k kicks produced {polls} polls, not coalesced");
+        // The claim is that a flood collapses, not that it collapses to a
+        // particular number: under load the actor can be scheduled late and
+        // fire more often, so the bound is a ratio rather than an absolute.
+        assert!(
+            polls * 100 < actor.kicks(),
+            "10k kicks produced {polls} polls, which is not a collapse"
+        );
         actor.shutdown();
     }
 

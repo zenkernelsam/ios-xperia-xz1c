@@ -165,6 +165,12 @@ impl<D: TunDevice> Net<D> {
         iface.update_ip_addrs(|addrs| {
             let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip), prefix_len));
         });
+        // A transparent proxy is handed traffic for addresses it does not own:
+        // the client asked for some site, not for us. Accepting any destination
+        // is what lets the original destination become the proxy target, which
+        // is how the author's tunnel works too (`pretend_tcp` plus the netif
+        // accepting the packets the provider gives it).
+        iface.set_any_ip(true);
         Net {
             link,
             iface,
@@ -175,6 +181,19 @@ impl<D: TunDevice> Net<D> {
     /// The packet-buffer pool backing this stack.
     pub fn pool(&self) -> &Arc<Pool> {
         &self.link.pool
+    }
+
+    /// Send everything the stack has no explicit route for to `gateway`.
+    ///
+    /// A peer stack that is meant to reach arbitrary destinations through this
+    /// one needs it, and it is also what a real client has: a default route
+    /// pointing at the tunnel.
+    pub fn add_default_route(&mut self, gateway: Ipv4Addr) -> bool {
+        let o = gateway.octets();
+        self.iface
+            .routes_mut()
+            .add_default_ipv4_route(smoltcp::wire::Ipv4Address::new(o[0], o[1], o[2], o[3]))
+            .is_ok()
     }
 
     /// Run one ingress/egress pass. Cheap when idle: returns false if there

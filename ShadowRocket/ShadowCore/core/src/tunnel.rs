@@ -1,0 +1,554 @@
+//! The assembly: one userspace stack, one TUN device, one outbound backend.
+//!
+//! F1's inbound model meets F3's stack here. Packets arrive on the TUN, smoltcp
+//! terminates TCP, and every accepted flow is relayed to the backend through
+//! the F5 stream state machine, moving F4 pool blocks instead of copies.
+//!
+//! Nothing blocks: the stack is polled, the backend stream is switched to
+//! non-blocking, and every partially completed step is retained - the socket's
+//! send window, the stream's `pendingLength`, the flow's client-bound tail - so
+//! a slow peer shows up as backpressure rather than a stalled thread.
+//!
+//! Known gaps, listed rather than implied:
+//! - `Backend::dial` is a blocking call, so a slow node stalls the poll loop
+//!   while connecting. Running dial on the F6 queue is the fix.
+//! - The tunnel intercepts the port it is told to listen on. A real transparent
+//!   proxy has to answer a SYN for *any* port, which smoltcp cannot express as a
+//!   listening socket; it needs either a listener per port or a packet-level SYN
+//!   handler that creates the flow itself.
+//! - One smoltcp socket serves one connection, so the listener is replaced as
+//!   soon as it is taken. A connection arriving in the same ingress batch as
+//!   another is therefore refused: the replacement cannot be bound while the
+//!   previous socket is mid-handshake, and a pool of listeners on the same port
+//!   does not work either (measured: the sockets stay in SynReceived, so the
+//!   handshake never completes). lwIP, which the author uses, clones the
+//!   listening PCB and so has a real backlog; smoltcp's socket model cannot
+//!   express that.
+
+use crate::backend::Backend;
+use crate::buf::Buf;
+use crate::io_util::Stream;
+use crate::net::Net;
+use crate::stream::Stream as StreamFsm;
+use crate::tun::TunDevice;
+use smoltcp::iface::SocketHandle;
+use smoltcp::socket::tcp;
+use std::io::{self, Read, Write};
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Bytes moved per poll, per direction.
+const CHUNK: usize = 16 * 1024;
+
+/// How long a span may wait for more before it is read anyway.
+///
+/// The stream's threshold coalesces acknowledgements during a burst, but on its
+/// own it would hold a small request back forever waiting for company that is
+/// never coming. The author's engine pairs the threshold with a timer for
+/// exactly this reason (its `cancelTimer`/coalescing timer flushes the deferred
+/// ACK), so the tunnel carries the timer half.
+const ACK_DELAY: Duration = Duration::from_millis(2);
+
+
+
+/// One relayed flow: a terminated client connection on one side, the backend
+/// stream on the other.
+struct Flow {
+    handle: SocketHandle,
+    /// The F5 state machine: bitmask flags, write tags, ACK policy.
+    fsm: StreamFsm,
+    /// The far side, set non-blocking.
+    remote: Box<dyn Stream>,
+    /// Read from the client into a pool block, so whatever encrypts next sees
+    /// pooled memory rather than a local buffer.
+    rx: Buf,
+    /// Set when `rx` holds data the stream refused because it was busy. The
+    /// block is offered again before anything newer is drained, or bytes would
+    /// be lost.
+    rx_holds: bool,
+    /// Reusable read buffer for the far side. Kept so the steady state does not
+    /// allocate per poll.
+    from_remote: Vec<u8>,
+    /// Bytes destined for the client that its socket would not take yet.
+    to_client: Vec<u8>,
+    to_client_off: usize,
+    /// When the oldest unread byte arrived, so the timer half of delayed ACK
+    /// knows when a span has waited long enough.
+    held_since: Option<Instant>,
+    remote_eof: bool,
+    client_eof: bool,
+    done: bool,
+}
+
+pub struct Tunnel<D: TunDevice> {
+    net: Net<D>,
+    backend: Arc<dyn Backend>,
+    listen_port: u16,
+    /// The socket waiting for the next connection. One smoltcp socket serves
+    /// one connection, so taking it consumes it and a fresh listener replaces
+    /// it for the next one.
+    listener: SocketHandle,
+    flows: Vec<Flow>,
+    accepted: usize,
+    finished: usize,
+}
+
+impl<D: TunDevice> Tunnel<D> {
+    pub fn new(
+        dev: D,
+        ip: Ipv4Addr,
+        prefix_len: u8,
+        backend: Arc<dyn Backend>,
+        listen_port: u16,
+    ) -> Self {
+        let mut net = Net::new(dev, ip, prefix_len);
+        let listener = net.listen(listen_port);
+        Tunnel {
+            net,
+            backend,
+            listen_port,
+            listener,
+            flows: Vec::new(),
+            accepted: 0,
+            finished: 0,
+        }
+    }
+
+    /// The stack underneath, for tests and for the event loop's raw fd.
+    pub fn net(&mut self) -> &mut Net<D> {
+        &mut self.net
+    }
+
+    /// Flows currently being relayed.
+    pub fn flows(&self) -> usize {
+        self.flows.len()
+    }
+
+    /// Flows accepted since startup.
+    pub fn accepted(&self) -> usize {
+        self.accepted
+    }
+
+    /// The listening socket's state. Diagnostics: a handshake that never
+    /// completes is either a listener that never left Listen or a peer that
+    /// never got its reply.
+    pub fn listener_state(&mut self) -> tcp::State {
+        self.net.tcp(self.listener).state()
+    }
+
+    /// Flows that ran to completion.
+    pub fn finished(&self) -> usize {
+        self.finished
+    }
+
+    /// One ingress/egress pass plus one step of every flow. Returns whether
+    /// anything happened, so a caller can park when the tunnel is idle.
+    pub fn poll(&mut self) -> bool {
+        let mut worked = self.net.poll();
+
+        if self.net.tcp(self.listener).state() == tcp::State::Established {
+            let handle = self.listener;
+            self.adopt(handle);
+            // Bind the replacement straight away, so the next connection has
+            // something to be accepted by.
+            self.listener = self.net.listen(self.listen_port);
+            worked = true;
+        }
+
+        let mut i = 0;
+        while i < self.flows.len() {
+            worked |= self.service(i);
+            if self.flows[i].done {
+                let f = self.flows.swap_remove(i);
+                self.net.tcp(f.handle).close();
+                self.finished += 1;
+                worked = true;
+            } else {
+                i += 1;
+            }
+        }
+        worked
+    }
+
+    /// Take the established connection and open the far side for it.
+    fn adopt(&mut self, handle: SocketHandle) {
+        // The destination the client asked for, not the client itself: our
+        // stack accepts traffic for any address, so the local endpoint of the
+        // accepted connection is the original destination.
+        let target = match self.net.tcp(handle).local_endpoint() {
+            Some(ep) => format!("{}:{}", ep.addr, ep.port),
+            None => {
+                self.net.tcp(handle).abort();
+                return;
+            }
+        };
+        match self.backend.dial(&target) {
+            Ok(remote) => {
+                let _ = remote.set_nonblocking(true);
+                if let Some(rx) = self.net.pool().get(true) {
+                    self.flows.push(Flow {
+                        handle,
+                        fsm: StreamFsm::new(),
+                        remote,
+                        rx,
+                        rx_holds: false,
+                        from_remote: Vec::new(),
+                        to_client: Vec::new(),
+                        to_client_off: 0,
+                        held_since: None,
+                        remote_eof: false,
+                        client_eof: false,
+                        done: false,
+                    });
+                    self.accepted += 1;
+                }
+            }
+            // A node we cannot reach is this flow's problem, not the tunnel's:
+            // reset it so the client sees a refusal rather than a hang.
+            Err(_) => self.net.tcp(handle).abort(),
+        }
+    }
+
+    /// Move bytes for one flow. Returns whether it made progress.
+    fn service(&mut self, i: usize) -> bool {
+        // Destructured so the stack and this flow are borrowed separately.
+        let Tunnel { net, flows, .. } = self;
+        let f = &mut flows[i];
+        let sock = net.tcp(f.handle);
+        let mut moved = false;
+
+        // ---- far side -> client -------------------------------------------
+        if !f.remote_eof && f.to_client.is_empty() && sock.may_send() {
+            if f.from_remote.len() < CHUNK {
+                f.from_remote.resize(CHUNK, 0);
+            }
+            match f.remote.read(&mut f.from_remote) {
+                Ok(0) => {
+                    f.remote_eof = true;
+                    moved = true;
+                }
+                Ok(n) => {
+                    f.to_client.extend_from_slice(&f.from_remote[..n]);
+                    moved = true;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    f.remote_eof = true;
+                    moved = true;
+                }
+            }
+        }
+        if !f.to_client.is_empty() {
+            match sock.send_slice(&f.to_client[f.to_client_off..]) {
+                Ok(n) => {
+                    f.to_client_off += n;
+                    moved = true;
+                    if f.to_client_off >= f.to_client.len() {
+                        f.to_client.clear();
+                        f.to_client_off = 0;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        // ---- client -> far side -------------------------------------------
+        if !f.done && !f.remote_eof {
+            // A block the stream refused goes first, or the peer would see the
+            // newer bytes ahead of it.
+            if f.rx_holds {
+                match f.fsm.write_to_remote(&f.rx, &mut *f.remote) {
+                    Ok(Some(_)) => {
+                        f.rx_holds = false;
+                        moved = true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => f.done = true,
+                }
+            }
+            // Track how long a span has been waiting, and read it anyway once
+            // the delay is up: coalescing must not become starvation.
+            let queued = sock.recv_queue();
+            if queued == 0 {
+                f.held_since = None;
+            } else if f.held_since.is_none() {
+                f.held_since = Some(Instant::now());
+            }
+            let waited = f
+                .held_since
+                .map_or(false, |t| t.elapsed() >= ACK_DELAY);
+            let read = if waited {
+                f.fsm.drain_client_now(sock, f.rx.window())
+            } else {
+                f.fsm.drain_client(sock, f.rx.window())
+            };
+            if !f.rx_holds && !f.done {
+                match read {
+                    Ok(Some(n)) => {
+                        f.rx.set_len(n);
+                        match f.fsm.write_to_remote(&f.rx, &mut *f.remote) {
+                            Ok(Some(_)) => moved = true,
+                            Ok(None) => f.rx_holds = true,
+                            Err(_) => f.done = true,
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => f.done = true,
+                }
+            }
+            // Whatever tail the stream still retains goes out too.
+            if f.fsm.flush_pending(&mut *f.remote).unwrap_or(0) > 0 {
+                moved = true;
+            }
+        }
+
+        // ---- teardown -----------------------------------------------------
+        if !sock.may_recv() && !f.client_eof {
+            // The client is done sending: pass the half-close on, so the far
+            // side can finish its reply without waiting for a close that will
+            // not come (and without us dropping the read side).
+            f.client_eof = true;
+            let _ = f.remote.shutdown_write();
+            moved = true;
+        }
+        if f.remote_eof && f.to_client.is_empty() && f.fsm.pending_len() == 0 {
+            // Nothing left in either direction.
+            f.done = true;
+            moved = true;
+        }
+        if !sock.is_open() && f.client_eof {
+            f.done = true;
+            moved = true;
+        }
+        moved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{Registry, Server};
+    use crate::tun::loopback;
+    use std::io::Write as _;
+    use std::net::{SocketAddr, TcpListener};
+    use std::time::{Duration, Instant};
+
+    const FIRE: [u8; 4] = [10, 9, 0, 2];
+    const HOST: [u8; 4] = [10, 9, 0, 1];
+
+    /// An origin that answers with a fixed body and closes, standing in for the
+    /// site a user asked for. Returns its address, which is also the port the
+    /// tunnel must intercept.
+    fn spawn_origin(body: &'static str) -> (String, u16) {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind origin");
+        let addr = l.local_addr().expect("origin addr");
+        std::thread::spawn(move || {
+            // Serve every connection, so a multi-flow test is not limited by
+            // the harness accepting only one.
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { break };
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let response = format!(
+                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(response.as_bytes());
+                    let _ = s.flush();
+                });
+            }
+        });
+        (addr.to_string(), addr.port())
+    }
+
+    /// Drive both sides until the proxy has taken `want` connections.
+    ///
+    /// Waiting on the proxy rather than on the client matters: the client
+    /// reaches Established as soon as the SYN-ACK arrives, which is before the
+    /// proxy has seen the final ACK and taken the flow.
+    fn drive_until_accepted(
+        tunnel: &mut Tunnel<loopback::Endpoint>,
+        host: &mut Net<loopback::Endpoint>,
+        want: usize,
+        handle: smoltcp::iface::SocketHandle,
+    ) {
+        for _ in 0..2000 {
+            tunnel.poll();
+            host.poll();
+            if tunnel.accepted() >= want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            tunnel.accepted() >= want,
+            "proxy took {} of {want} connections: client {:?}, listener {:?}",
+            tunnel.accepted(),
+            host.tcp(handle).state(),
+            tunnel.listener_state()
+        );
+    }
+
+    /// The assembled kernel, with no root and no external server: a peer stack
+    /// talks to our stack over the in-memory TUN pair, and the flow crosses the
+    /// stream state machine and the pool to a real origin socket.
+    #[test]
+    fn a_flow_crosses_the_stack_to_a_real_origin() {
+        const BODY: &str = "SHADOWCORE_TUNNEL_OK";
+        let (origin, origin_port) = spawn_origin(BODY);
+
+        let backend: Arc<dyn Backend> = Arc::from(
+            Registry::builtin()
+                .build(&Server {
+                    kind: "direct".into(),
+                    ..Server::default()
+                })
+                .expect("direct backend"),
+        );
+
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            // Intercept the port the client is actually asking for.
+            origin_port,
+        );
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        // As a real client would: everything not on-link goes to the tunnel.
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        // The client asks for the origin itself; the tunnel is expected to
+        // accept the destination and dial it through the backend.
+        let origin_addr: SocketAddr = origin.parse().expect("origin address");
+        let cli = host.connect(40000, origin_addr);
+
+        // Handshake first.
+        for _ in 0..2000 {
+            tunnel.poll();
+            host.poll();
+            if host.tcp(cli).state() == tcp::State::Established {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            host.tcp(cli).state(),
+            tcp::State::Established,
+            "handshake incomplete: client {:?}, tunnel listener {:?}",
+            host.tcp(cli).state(),
+            tunnel.listener_state()
+        );
+
+        let request = format!(
+            "GET / HTTP/1.0\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+        );
+        assert!(host.tcp(cli).send_slice(request.as_bytes()).unwrap() > 0);
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            tunnel.poll();
+            host.poll();
+            let mut buf = [0u8; 4096];
+            match host.tcp(cli).recv_slice(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(_) => {}
+            }
+            if received.len() >= BODY.len() || host.tcp(cli).state() == tcp::State::Closed {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let text = String::from_utf8_lossy(&received);
+        assert!(
+            text.contains("200 OK"),
+            "no response crossed the tunnel: {text:?}"
+        );
+        assert!(
+            text.contains(BODY),
+            "the origin's body did not survive the trip: {text:?}"
+        );
+        assert_eq!(tunnel.accepted(), 1);
+    }
+
+    /// Two flows at once, so a stray shared buffer or a mixed-up socket handle
+    /// shows up rather than passing by luck.
+    #[test]
+    fn two_flows_do_not_share_state() {
+        let (origin, origin_port) = spawn_origin("SHADOWCORE_TWO");
+        let backend: Arc<dyn Backend> = Arc::from(
+            Registry::builtin()
+                .build(&Server {
+                    kind: "direct".into(),
+                    ..Server::default()
+                })
+                .expect("direct backend"),
+        );
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            // Intercept the port the client is actually asking for.
+            origin_port,
+        );
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let origin_addr: SocketAddr = origin.parse().expect("origin address");
+        let a = host.connect(40001, origin_addr);
+        // Establish the first flow before opening the second: the listener is
+        // replaced on accept, so a simultaneous burst would be refused (see the
+        // module note). The point here is two flows at once, not a burst.
+        drive_until_accepted(&mut tunnel, &mut host, 1, a);
+        let b = host.connect(40002, origin_addr);
+        drive_until_accepted(&mut tunnel, &mut host, 2, b);
+
+        for h in [a, b] {
+            assert_eq!(host.tcp(h).state(), tcp::State::Established);
+            let req = format!("GET / HTTP/1.0\r\nHost: {origin}\r\n\r\n");
+            host.tcp(h).send_slice(req.as_bytes()).unwrap();
+        }
+        assert!(
+            tunnel.accepted() >= 2,
+            "both connections should have been accepted, got {}",
+            tunnel.accepted()
+        );
+
+        let mut seen = [0usize; 2];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while seen[0] == 0 || seen[1] == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "flows stalled at {seen:?}: client a {:?}, client b {:?}, listener {:?}, finished {}",
+                host.tcp(a).state(),
+                host.tcp(b).state(),
+                tunnel.listener_state(),
+                tunnel.finished()
+            );
+            tunnel.poll();
+            host.poll();
+            for (i, h) in [a, b].into_iter().enumerate() {
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = host.tcp(h).recv_slice(&mut buf) {
+                    seen[i] += n;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
