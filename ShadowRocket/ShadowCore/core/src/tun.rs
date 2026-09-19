@@ -23,6 +23,17 @@ pub trait TunDevice: Send {
     /// call, so callers must finish with it before receiving again.
     fn recv(&mut self) -> io::Result<&[u8]>;
 
+    /// Zero-copy receive: read the datagram straight into `dst` and return its
+    /// length. This is the primitive the data path uses, so the kernel's bytes
+    /// land in the destination buffer (a pool block) with no bounce copy.
+    /// The default falls back to `recv` + copy for devices that cannot.
+    fn recv_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let pkt = self.recv()?;
+        let n = pkt.len().min(dst.len());
+        dst[..n].copy_from_slice(&pkt[..n]);
+        Ok(n)
+    }
+
     /// Send one IP packet.
     fn send(&mut self, pkt: &[u8]) -> io::Result<()>;
 
@@ -49,6 +60,19 @@ fn af_for(pkt: &[u8]) -> io::Result<u32> {
             io::ErrorKind::InvalidInput,
             "not an IPv4/IPv6 packet",
         )),
+    }
+}
+
+/// Validate the address-family word utun prefixes each datagram with.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn check_af(af: u32) -> io::Result<()> {
+    if af == libc::AF_INET as u32 || af == libc::AF_INET6 as u32 {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected address family {af}"),
+        ))
     }
 }
 
@@ -91,7 +115,7 @@ pub fn open(_unit: u32) -> io::Result<Box<dyn TunDevice>> {
 /// Darwin utun: a PF_SYSTEM control socket bound to `com.apple.net.utun_control`.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod utun {
-    use super::{af_for, set_nonblocking, TunDevice, MAX_PACKET};
+    use super::{af_for, check_af, set_nonblocking, TunDevice, MAX_PACKET};
     use std::ffi::CStr;
     use std::io;
     use std::os::fd::RawFd;
@@ -197,13 +221,7 @@ mod utun {
                     "short utun frame",
                 ));
             }
-            let af = u32::from_be_bytes([self.rx[0], self.rx[1], self.rx[2], self.rx[3]]);
-            if af != libc::AF_INET as u32 && af != libc::AF_INET6 as u32 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected address family {af}"),
-                ));
-            }
+            check_af(u32::from_be_bytes([self.rx[0], self.rx[1], self.rx[2], self.rx[3]]))?;
             Ok(&self.rx[4..n])
         }
 
@@ -226,6 +244,35 @@ mod utun {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
+        }
+
+        /// Readv splits the family word from the datagram, so the packet is
+        /// delivered straight into `dst` with no intermediate buffer.
+        fn recv_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            let mut hdr = [0u8; 4];
+            let mut iov = [
+                libc::iovec {
+                    iov_base: hdr.as_mut_ptr() as *mut libc::c_void,
+                    iov_len: hdr.len(),
+                },
+                libc::iovec {
+                    iov_base: dst.as_mut_ptr() as *mut libc::c_void,
+                    iov_len: dst.len(),
+                },
+            ];
+            let n = unsafe { libc::readv(self.fd, iov.as_mut_ptr(), 2) };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let n = n as usize;
+            if n < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "short utun frame",
+                ));
+            }
+            check_af(u32::from_be_bytes(hdr))?;
+            Ok(n - 4)
         }
 
         fn raw_fd(&self) -> Option<RawFd> {
@@ -335,6 +382,18 @@ mod linux {
             Ok(())
         }
 
+        /// No framing to strip with `IFF_NO_PI`, so the kernel writes the
+        /// datagram straight into the caller's block.
+        fn recv_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            let n = unsafe {
+                libc::read(self.fd, dst.as_mut_ptr() as *mut libc::c_void, dst.len())
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(n as usize)
+        }
+
         fn raw_fd(&self) -> Option<RawFd> {
             Some(self.fd)
         }
@@ -417,32 +476,48 @@ pub mod loopback {
         (a, b)
     }
 
+    impl Endpoint {
+        /// Pop the next queued packet, blocking unless non-blocking.
+        ///
+        /// The "nothing queued" error is built from a plain kind: an
+        /// `io::Error` carrying a message heap-allocates, and this sits on the
+        /// per-poll path where F4 requires zero allocation.
+        fn take(&mut self) -> io::Result<Vec<u8>> {
+            let mut q = self.inp.q.lock().unwrap();
+            while q.is_empty() {
+                if self.nonblocking {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                q = self.inp.cv.wait(q).unwrap();
+            }
+            Ok(q.pop_front().expect("non-empty"))
+        }
+    }
+
     impl TunDevice for Endpoint {
         fn name(&self) -> &str {
             &self.name
         }
 
         fn recv(&mut self) -> io::Result<&[u8]> {
-            let mut q = self.inp.q.lock().unwrap();
-            while q.is_empty() {
-                if self.nonblocking {
-                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "empty"));
-                }
-                q = self.inp.cv.wait(q).unwrap();
-            }
-            let pkt = q.pop_front().unwrap();
-            drop(q);
+            let pkt = self.take()?;
             self.buf = pkt;
             Ok(&self.buf)
+        }
+
+        /// The packet was queued as owned storage, so this direction has to
+        /// copy; an in-memory device cannot hand out mapped kernel memory.
+        fn recv_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            let pkt = self.take()?;
+            let n = pkt.len().min(dst.len());
+            dst[..n].copy_from_slice(&pkt[..n]);
+            Ok(n)
         }
 
         fn send(&mut self, pkt: &[u8]) -> io::Result<()> {
             let mut q = self.out.q.lock().unwrap();
             if q.len() >= QUEUE_CAP {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "loopback queue full",
-                ));
+                return Err(io::ErrorKind::WouldBlock.into());
             }
             q.push_back(pkt.to_vec());
             self.out.cv.notify_one();

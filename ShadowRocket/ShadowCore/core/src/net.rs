@@ -7,6 +7,7 @@
 //! and the pretend-TCP state machine lives here (F5 replaces smoltcp's with
 //! the bitmask FSM once the data path is measured).
 
+use crate::buf::{Buf, Pool, DEFAULT_BLOCK};
 use crate::tun::TunDevice;
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -14,9 +15,14 @@ use smoltcp::socket::tcp::{self, SocketBuffer};
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 /// Advertised link MTU; TCP MSS is derived from it.
 pub const MTU: usize = 1500;
+
+/// Blocks reserved per stack. Enough that the data path never has to reach
+/// the system allocator while traffic is flowing.
+const POOL_BLOCKS: usize = 64;
 
 /// Per-socket TCP buffers. Deep enough that a single flow is not
 /// window-limited before the relay's own buffering kicks in.
@@ -25,23 +31,28 @@ const TCP_TX: usize = 256 * 1024;
 
 /// Lets a `TunDevice` act as smoltcp's link layer.
 ///
-/// Ingress copies the packet out of the device because smoltcp may ask for
-/// another one before it has finished with the first; egress hands smoltcp
-/// the buffer to fill in place and writes it out without an extra copy.
+/// Every packet lives in a pooled block: ingress reads the datagram straight
+/// into it, smoltcp parses it in place, and egress fills another block and
+/// hands it to the device. No layer copies the bytes and, once warm, no layer
+/// allocates either (see `steady_state_pipeline_allocates_nothing`).
 pub struct TunLink<D: TunDevice> {
     dev: D,
-    rx: Vec<u8>,
-    tx: Vec<u8>,
+    pool: Arc<Pool>,
+    /// Receive block, kept between polls unless a later stage still holds it.
+    rx: Option<Buf>,
+    tx: Buf,
 }
 
 impl<D: TunDevice> TunLink<D> {
-    pub fn new(mut dev: D) -> Self {
+    pub fn new(mut dev: D, pool: Arc<Pool>) -> Self {
         // The stack is polled, never parked on a blocking read.
         let _ = dev.set_nonblocking(true);
+        let tx = pool.get(true).expect("pool has a block for tx");
         TunLink {
             dev,
-            rx: Vec::new(),
-            tx: vec![0; MTU],
+            pool,
+            rx: None,
+            tx,
         }
     }
 }
@@ -57,20 +68,25 @@ impl<D: TunDevice> Device for TunLink<D> {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        match self.dev.recv() {
-            Ok(pkt) => {
-                self.rx.clear();
-                self.rx.extend_from_slice(pkt);
-            }
-            // WouldBlock is the normal "nothing queued right now".
-            Err(_) => return None,
+        let TunLink {
+            dev,
+            pool,
+            rx,
+            tx,
+        } = self;
+        // A block that a downstream stage still references cannot be written
+        // in place, so take a fresh one from the pool instead.
+        if rx.as_ref().map_or(true, |b| !b.exclusive()) {
+            *rx = Some(pool.get(true)?);
         }
-        if self.rx.is_empty() {
-            return None;
-        }
-        let TunLink { rx, tx, dev } = self;
+        let cur = rx.as_mut()?;
+        let n = match dev.recv_into(cur.window()) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => n,
+        };
+        cur.set_len(n);
         Some((
-            Rx { buf: rx },
+            Rx { buf: cur },
             Tx {
                 dev,
                 buf: tx,
@@ -79,7 +95,7 @@ impl<D: TunDevice> Device for TunLink<D> {
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        let TunLink { tx, dev, .. } = self;
+        let TunLink { dev, tx, .. } = self;
         Some(Tx { dev, buf: tx })
     }
 
@@ -92,7 +108,7 @@ impl<D: TunDevice> Device for TunLink<D> {
 }
 
 pub struct Rx<'a> {
-    buf: &'a mut Vec<u8>,
+    buf: &'a Buf,
 }
 
 impl<'a> RxToken for Rx<'a> {
@@ -100,7 +116,7 @@ impl<'a> RxToken for Rx<'a> {
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.buf[..])
+        f(self.buf.as_slice())
     }
 }
 
@@ -108,7 +124,7 @@ impl<'a> RxToken for Rx<'a> {
 /// device type (which would force `D: 'a` bounds on every associated type).
 pub struct Tx<'a> {
     dev: &'a mut dyn TunDevice,
-    buf: &'a mut Vec<u8>,
+    buf: &'a mut Buf,
 }
 
 impl<'a> TxToken for Tx<'a> {
@@ -116,9 +132,10 @@ impl<'a> TxToken for Tx<'a> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let n = len.min(self.buf.len());
-        let r = f(&mut self.buf[..n]);
-        let _ = self.dev.send(&self.buf[..n]);
+        let block = self.buf.window();
+        let n = len.min(block.len());
+        let r = f(&mut block[..n]);
+        let _ = self.dev.send(&block[..n]);
         r
     }
 }
@@ -133,7 +150,12 @@ pub struct Net<D: TunDevice> {
 impl<D: TunDevice> Net<D> {
     /// `ip/prefix_len` is the address the stack answers on.
     pub fn new(dev: D, ip: Ipv4Addr, prefix_len: u8) -> Self {
-        let mut link = TunLink::new(dev);
+        Self::with_pool(dev, Pool::new(POOL_BLOCKS, DEFAULT_BLOCK), ip, prefix_len)
+    }
+
+    /// Same, with a caller-owned pool so its recycling can be observed.
+    pub fn with_pool(dev: D, pool: Arc<Pool>, ip: Ipv4Addr, prefix_len: u8) -> Self {
+        let mut link = TunLink::new(dev, pool);
         let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
         // Fixed seed: the stack must behave identically across runs (ISN,
         // ephemeral port choice) so benchmarks and packet traces are
@@ -148,6 +170,11 @@ impl<D: TunDevice> Net<D> {
             iface,
             sockets: SocketSet::new(Vec::new()),
         }
+    }
+
+    /// The packet-buffer pool backing this stack.
+    pub fn pool(&self) -> &Arc<Pool> {
+        &self.link.pool
     }
 
     /// Run one ingress/egress pass. Cheap when idle: returns false if there
@@ -202,9 +229,9 @@ mod tests {
     use super::*;
     use crate::tun::loopback;
     use smoltcp::phy::ChecksumCapabilities;
-    use smoltcp::wire::{
-        Icmpv4Packet, Icmpv4Repr, Ipv4Address, Ipv4Packet, IpProtocol,
-    };
+    use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, Ipv4Address, Ipv4Packet, IpProtocol};
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     const HOST: [u8; 4] = [10, 9, 0, 1];
@@ -329,5 +356,89 @@ mod tests {
         drive(&mut host, &mut fire, 100);
         let n = host.tcp(cli).recv_slice(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"SHADOWCORE_OK");
+    }
+
+    /// A device with preallocated storage, so anything the allocator counter
+    /// sees during the measured loop came from our own data path rather than
+    /// from the test double.
+    ///
+    /// It only reports a packet while armed: `Interface::poll` drains ingress
+    /// until the device says "nothing left", so an always-ready device would
+    /// spin forever.
+    struct CountedDev {
+        pkt: Vec<u8>,
+        armed: Arc<AtomicBool>,
+        sent: usize,
+    }
+
+    impl TunDevice for CountedDev {
+        fn name(&self) -> &str {
+            "counted0"
+        }
+
+        fn recv(&mut self) -> io::Result<&[u8]> {
+            if !self.armed.swap(false, Ordering::Relaxed) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Ok(&self.pkt)
+        }
+
+        fn recv_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            if !self.armed.swap(false, Ordering::Relaxed) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let n = self.pkt.len().min(dst.len());
+            dst[..n].copy_from_slice(&self.pkt[..n]);
+            Ok(n)
+        }
+
+        fn send(&mut self, pkt: &[u8]) -> io::Result<()> {
+            self.sent += pkt.len();
+            Ok(())
+        }
+    }
+
+    /// F4 gate: with the pool warm, pumping packets through ingress and
+    /// egress must not reach the system allocator, and the pool must not have
+    /// to grow. Both are counted, not asserted by inspection.
+    #[test]
+    fn steady_state_pipeline_allocates_nothing() {
+        let mut req = vec![0u8; 28];
+        icmp_echo_request(&mut req);
+        let pool = Pool::new(8, 2048);
+        let armed = Arc::new(AtomicBool::new(false));
+        let dev = CountedDev {
+            pkt: req,
+            armed: Arc::clone(&armed),
+            sent: 0,
+        };
+        let mut net = Net::with_pool(
+            dev,
+            Arc::clone(&pool),
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+        );
+
+        // Warm up: address list, routes, socket set, first few polls.
+        for _ in 0..64 {
+            armed.store(true, Ordering::Relaxed);
+            net.poll();
+        }
+        let grows_before = pool.grows();
+
+        let before = crate::alloc_count::count();
+        for _ in 0..256 {
+            armed.store(true, Ordering::Relaxed);
+            net.poll();
+        }
+        let used = crate::alloc_count::count() - before;
+
+        assert_eq!(used, 0, "steady-state polling allocated {used} times");
+        assert_eq!(
+            pool.grows(),
+            grows_before,
+            "pool reached the allocator after warmup"
+        );
+        assert_eq!(pool.free_blocks(), 6, "pool blocks were not returned");
     }
 }

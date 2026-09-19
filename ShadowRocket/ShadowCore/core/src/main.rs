@@ -2,6 +2,7 @@
 //! F1: workspace skeleton + backend registry + SOCKS5/HTTP inbound + CLI.
 
 mod backend;
+mod buf;
 mod config;
 mod inbound;
 mod io_util;
@@ -14,6 +15,53 @@ use std::net::TcpListener;
 use std::sync::Arc;
 
 const VERSION: &str = "0.2.0 (Rust, foundation)";
+
+/// Test-only allocation counter. The F4 gate is "the zero-copy path performs
+/// no extra allocation", which can only be checked by counting allocations
+/// rather than by reading the code.
+///
+/// The count is per-thread: the test harness runs tests in parallel, so a
+/// process-wide counter would attribute other tests' allocations to the
+/// measurement.
+#[cfg(test)]
+mod alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            bump();
+            System.alloc(l)
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            System.dealloc(p, l)
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            bump();
+            System.realloc(p, l, new)
+        }
+    }
+
+    /// Never panics: an allocator must not unwind, and TLS access can fail
+    /// while a thread is being torn down.
+    fn bump() {
+        let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// Allocations made by the calling thread.
+    pub fn count() -> usize {
+        COUNT.try_with(|c| c.get()).unwrap_or(0)
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
