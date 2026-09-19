@@ -1,0 +1,73 @@
+{
+  "deliverables": [
+    {
+      "file": "README.md",
+      "lines": 60,
+      "bytes": 3762,
+      "sha256": "843bff89bc720cd4"
+    },
+    {
+      "file": "EXEC_SUMMARY.md",
+      "lines": 42,
+      "bytes": 2815,
+      "sha256": "cfd0fce0f9904130"
+    },
+    {
+      "file": "PORT_SPEC.md",
+      "lines": 1044,
+      "bytes": 75584,
+      "sha256": "f921cc92aabc6f75"
+    },
+    {
+      "file": "PORT_SPEC.symbols.md",
+      "lines": 423,
+      "bytes": 28485,
+      "sha256": "1f0fb1c7b0fec0c9"
+    },
+    {
+      "file": "PORT_CHECKLIST.md",
+      "lines": 69,
+      "bytes": 3638,
+      "sha256": "dbd7a43997569537"
+    },
+    {
+      "file": "notes.md",
+      "lines": 473,
+      "bytes": 34593,
+      "sha256": "700909dc89c49c4a"
+    },
+    {
+      "file": "BACKENDS.md",
+      "lines": 542,
+      "bytes": 11070,
+      "sha256": "6d75c35903585b6e"
+    },
+    {
+      "file": "CLASSES.md",
+      "lines": 364,
+      "bytes": 9601,
+      "sha256": "64e43ab56f7699d7"
+    },
+    {
+      "file": "HANDOVER.md",
+      "lines": 51,
+      "bytes": 3244,
+      "sha256": "65340fda8e2cd859"
+    }
+  ],
+  "corpus": {
+    "dir": ".ida-mcp/raw",
+    "files": 20093,
+    "bytes": 15822675
+  },
+  "pipeline": [
+    "idamcp_client.py",
+    "inida_decompile.py",
+    "inida_named.py",
+    "inida_subset.py",
+    "inida_verify.py",
+    "run_inida.py",
+    "run_inida_loop.py",
+    "worker.py"
+  ]
+}
