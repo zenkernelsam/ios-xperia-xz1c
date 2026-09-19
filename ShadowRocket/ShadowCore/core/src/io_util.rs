@@ -36,9 +36,27 @@ pub trait Stream: Read + Write + Send {
     /// A TLS session says no: it is a single object holding both directions, so
     /// a blocking read in one thread would hold it while the other thread waits
     /// to write - a deadlock, not a slow path. Such a stream has to be driven
-    /// by the poll loop, which interleaves both directions on one thread.
+    /// by `poll_pipe`, which interleaves both directions on one thread.
     fn shareable_across_threads(&self) -> bool {
         true
+    }
+
+    /// A descriptor `poll` can watch, when the stream has one.
+    ///
+    /// `poll_pipe` needs this to know when a direction has something to do.
+    /// `None` means the stream cannot be driven that way, and the caller must
+    /// not pretend otherwise.
+    #[cfg(unix)]
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
+
+    /// Whether the stream is holding output that the socket would not take yet.
+    ///
+    /// Only a session that buffers internally (TLS) says yes here; it is what
+    /// makes waiting for writability meaningful instead of a busy loop.
+    fn wants_write(&self) -> bool {
+        false
     }
 }
 
@@ -67,6 +85,11 @@ impl Stream for TcpStreamBox {
     }
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.0.set_nonblocking(on)
+    }
+    #[cfg(unix)]
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        Some(self.0.as_raw_fd())
     }
 }
 
@@ -212,6 +235,11 @@ impl Stream for Conn {
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.stream.set_nonblocking(on)
     }
+    #[cfg(unix)]
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        Some(self.stream.as_raw_fd())
+    }
 }
 
 /// One direction of a relay: copy until EOF, then forward the EOF as a FIN.
@@ -244,6 +272,172 @@ pub fn pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) {
     let t = thread::spawn(move || pump(&mut *a_rd, &mut *b_wr));
     pump(&mut *b_rd, &mut *a_wr);
     let _ = t.join();
+}
+
+/// One direction of the poll relay: bytes taken from the source that the sink
+/// has not accepted yet, plus how far that direction has got.
+///
+/// The residue is what makes waiting-for-writability meaningful: without it the
+/// loop would have to ask for `POLLOUT` unconditionally, and a socket that is
+/// almost always writable would spin.
+struct Half {
+    pending: Vec<u8>,
+    off: usize,
+    /// The source ended. Nothing more arrives on this direction.
+    eof: bool,
+    /// The sink was already told about that end (FIN or close_notify).
+    ended: bool,
+}
+
+impl Half {
+    fn new() -> Self {
+        Half {
+            pending: Vec::new(),
+            off: 0,
+            eof: false,
+            ended: false,
+        }
+    }
+
+    fn leftover(&self) -> usize {
+        self.pending.len() - self.off
+    }
+}
+
+/// Move `src` -> `dst` as far as it will go without waiting. Returns whether
+/// anything changed - bytes moved, or the end of a direction observed - because
+/// that is the signal that another pass is worth making before polling.
+fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]) -> bool {
+    let mut moved = false;
+
+    if !h.eof && h.leftover() < buf.len() {
+        match src.read(buf) {
+            Ok(0) => h.eof = true,
+            Ok(n) => {
+                h.pending.extend_from_slice(&buf[..n]);
+                moved = true;
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // A broken source is an end of direction, not something to retry
+            // forever; the sink still needs its half-close.
+            Err(_) => h.eof = true,
+        }
+    }
+
+    while h.leftover() > 0 {
+        match dst.write(&h.pending[h.off..]) {
+            // Not an error: a session whose own buffer is full accepts nothing
+            // rather than reporting would-block (see `TlsStream::write`).
+            Ok(0) => break,
+            Ok(n) => {
+                h.off += n;
+                moved = true;
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                h.pending.clear();
+                h.off = 0;
+                h.eof = true;
+                break;
+            }
+        }
+    }
+    if h.off == h.pending.len() {
+        h.pending.clear();
+        h.off = 0;
+    }
+
+    // Forward the end of a direction only once everything read has been written,
+    // so the peer sees the same byte stream before the FIN.
+    if h.eof && !h.ended && h.leftover() == 0 {
+        let _ = dst.flush();
+        let _ = dst.shutdown_write();
+        h.ended = true;
+        moved = true;
+    }
+    moved
+}
+
+/// Events worth waiting for on one descriptor: readable until the direction
+/// reading from it has ended, writable while the direction writing to it still
+/// holds bytes.
+#[cfg(unix)]
+fn interest(src: &Half, sink: &Half, s: &dyn Stream) -> libc::c_short {
+    let mut e: libc::c_short = 0;
+    if !src.eof {
+        e |= libc::POLLIN;
+    }
+    if sink.leftover() > 0 || s.wants_write() {
+        e |= libc::POLLOUT;
+    }
+    e
+}
+
+/// Relay two streams on one thread, alternating between the directions.
+///
+/// `pipe` is the fast shape - one blocking thread per direction - but it cannot
+/// drive a stream that owns both directions under one lock, which is exactly
+/// what a TLS session is. This loop interleaves instead: whatever either
+/// direction can move without waiting gets moved, and then the thread waits on
+/// the descriptors for whichever direction has something to do next.
+///
+/// Neither stream is left non-blocking on return, so a stream handed back to a
+/// caller that assumes blocking behaves predictably.
+#[cfg(unix)]
+pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
+    use std::os::fd::RawFd;
+
+    let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
+    let fd_a: RawFd = a.raw_fd().ok_or_else(unsupported)?;
+    let fd_b: RawFd = b.raw_fd().ok_or_else(unsupported)?;
+    a.set_nonblocking(true)?;
+    b.set_nonblocking(true)?;
+
+    let (mut a, mut b) = (a, b);
+    let mut fwd = Half::new(); // a -> b
+    let mut back = Half::new(); // b -> a
+    let mut buf = [0u8; 16 * 1024];
+
+    loop {
+        let moved = step(&mut *a, &mut *b, &mut fwd, &mut buf)
+            | step(&mut *b, &mut *a, &mut back, &mut buf);
+        if fwd.ended && back.ended {
+            break;
+        }
+        // A session may hold output the socket would not take; give it another
+        // chance, and wait for writability only if it still holds some.
+        let _ = a.flush();
+        let _ = b.flush();
+        if moved {
+            continue;
+        }
+
+        let mut fds = [
+            libc::pollfd {
+                fd: fd_a,
+                events: interest(&fwd, &back, &*a),
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: fd_b,
+                events: interest(&back, &fwd, &*b),
+                revents: 0,
+            },
+        ];
+        if fds[0].events == 0 && fds[1].events == 0 {
+            // Neither direction can make progress, so nothing will change.
+            break;
+        }
+        // A timeout rather than an infinite wait, so a peer that dies without
+        // closing cannot pin this thread to a dead descriptor for good.
+        let _ = unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) };
+    }
+
+    let _ = a.set_nonblocking(false);
+    let _ = b.set_nonblocking(false);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -344,5 +538,105 @@ mod tests {
         assert_eq!(got2, b"pong");
         drop(origin);
         let _ = h.join();
+    }
+
+    /// The poll relay must move data both ways on one thread and still forward
+    /// each half-close, because that is the whole reason it exists: a stream
+    /// that owns both directions cannot be split into two blocking threads.
+    #[cfg(unix)]
+    #[test]
+    fn poll_pipe_carries_both_directions_and_half_closes() {
+        use std::net::Shutdown;
+        use std::time::Duration;
+
+        let cl = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cl_addr = cl.local_addr().unwrap();
+        let ol = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ol_addr = ol.local_addr().unwrap();
+
+        let mut client = TcpStream::connect(cl_addr).unwrap();
+        let (client_side, _) = cl.accept().unwrap();
+        let origin_side = TcpStream::connect(ol_addr).unwrap();
+        let (mut origin, _) = ol.accept().unwrap();
+
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        origin
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let h = thread::spawn(move || {
+            poll_pipe(
+                Box::new(TcpStreamBox(client_side)),
+                Box::new(TcpStreamBox(origin_side)),
+            )
+        });
+
+        // Both directions at once, so a serialised relay would still pass this
+        // first part - the half-close below is what pins the interleaving.
+        client.write_all(b"request").unwrap();
+        origin.write_all(b"early").unwrap();
+        let mut buf = [0u8; 64];
+        let n = origin.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"request");
+        let n = client.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"early");
+
+        // The client finishes first: the origin must see the FIN, and the reply
+        // must still come back afterwards.
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        loop {
+            match origin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => panic!("origin read: {e}"),
+            }
+        }
+        assert!(got.is_empty(), "nothing more was sent: {got:?}");
+
+        origin.write_all(b"reply").unwrap();
+        origin.shutdown(Shutdown::Write).unwrap();
+        let mut back = Vec::new();
+        loop {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => back.extend_from_slice(&buf[..n]),
+                Err(e) => panic!("client read: {e}"),
+            }
+        }
+        assert_eq!(back, b"reply");
+        drop(origin);
+        h.join().unwrap().expect("poll relay");
+    }
+
+    /// A stream with no descriptor cannot be driven by the poll relay, and the
+    /// relay must say so rather than returning as if it had worked.
+    #[cfg(unix)]
+    #[test]
+    fn poll_pipe_refuses_a_stream_without_a_descriptor() {
+        struct NoFd;
+        impl Read for NoFd {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for NoFd {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for NoFd {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Ok(Box::new(NoFd))
+            }
+        }
+
+        let e = poll_pipe(Box::new(NoFd), Box::new(NoFd)).expect_err("no descriptor");
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
     }
 }

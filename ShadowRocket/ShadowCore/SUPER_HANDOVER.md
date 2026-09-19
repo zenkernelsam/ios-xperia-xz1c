@@ -174,9 +174,9 @@ ShadowCore/                       # ★ 自研内核
 - `src/backend/trojan.rs`：请求为 `hex(SHA-224(password)) CRLF cmd(0x01) ATYP addr CRLF payload`，ATYP 直接复用 F1 的 `encode_addr`。
 - 证据：密码哈希钉在 `openssl dgst -sha224` 产出的值上；头部布局有逐字节测试（含 port 的 0xbb —— 用 `from_utf8_lossy` 会把它换成 U+FFFD 并让所有偏移错位，这个坑已写进 §9）。Go 侧新增 **Trojan 节点**（校验凭证与命令，可 echo 或 relay），`scripts/interop.sh` 两层全绿：帧格式 + **整机** `curl → SOCKS5 → Trojan → Go 节点 → origin`（配置里写 `server=Trojan,...`，注册表据此构建）。
 - **TLS（`src/tls.rs`）**：rustls 0.23 + ring，`Server` 新增 `tls`/`sni`/`cert`（配置里是第 7 个 CSV 字段 + `sni=`/`cert=` 行）。证书策略是**钉住 CA**（首版刻意不接公共根库：基准/互通场景下更可复现），握手在 `connect` 内**同步完成**（`complete_io`），失败即报错而不是留个半开的会话。
-- TLS 证据：Go 节点现在**自己签 CA+叶子**（`IsCA=true` 的 CA 签 `IsCA=false` 的叶子，并把 CA DER 落盘供钉住）；`scripts/interop.sh` 一段断言帧层 TLS 互通（Trojan over TLS + 钉住证书），一段断言入站拒绝合同。
+- **TLS 证据**：Go 节点现在**自己签 CA+叶子**（`IsCA=true` 的 CA 签 `IsCA=false` 的叶子，并把 CA DER 落盘供钉住）；`scripts/interop.sh` 两段全绿：帧层 TLS 互通（Trojan over TLS + 钉住证书），以及**整机** `curl → SOCKS5 → Trojan over TLS → Go 节点(relay) → origin`（入站中继现在能承载 TLS，见下）。
 - ⚠️ **诚实边界 1**：证书**钉 CA**，不是系统根库校验（`Other(OtherError(CaUsedAsEndEntity))` 那个坑：rustls 要求签名用的 CA 与叶子分开，Go 侧因此改成双证书）。
-- ⚠️ **诚实边界 2（重要，架构性）**：入站中继目前**不能承载 TLS 会话**。`inbound::pipe()` 是"每方向一线程"，而 TLS 是**一个对象同时持有两个方向**，一线程阻塞读会持锁让另一线程写不进去 → 死锁（不是"慢"）。因此新增 `Stream::shareable_across_threads()`（TLS 返回 false），`inbound::handle` 对这类后端**明确拒绝并打印原因**，而不是静默挂住；interop 里有一条断言这个拒绝合同。**解法**：把入站中继改成单线程 poll 驱动（两个方向在一处交错），即 `-tun-loopback` 之外再给个 poll 版 relay —— 这是下一步，也是让"TLS 后端 → 明文入站客户端"成立的唯一前提。真实部署里客户端本来也走 TLS 到服务端，所以这条边界不影响后端可用性，只影响"本机入站中继"这一用法。
+- **入站中继已改为"两形态"**（原先的 TLS 死锁已解决）：`pipe()` 仍是快形态（每方向一线程、阻塞拷贝），但**只能给可拆分**的流用；TLS 是"一个对象同时持两个方向 + 一把锁"，一线程阻塞读会持锁让另一线程写不进去 → 死锁。故新增 `io_util::poll_pipe()`：**单线程交错驱动**，能搬的立刻搬，搬不动才 `poll()` 等；`Stream` 新增 `raw_fd()`/`wants_write()`，`TlsStream::wants_write()` 报"会话里还有没推出去的记录"，`Half` 结构保存"已读但还没被对端收下"的残留 —— 没有这个残留就只能无条件等 `POLLOUT`，而 socket 几乎总是可写 → 空转。`inbound::handle` 据此分流：可拆分走 `pipe`，否则走 `poll_pipe`；`poll_pipe` 在流没有 fd 时报 `Unsupported`（精确拒绝，而不是装成功）。两形态各自有测试（`poll_pipe_carries_both_directions_and_half_closes`、`poll_pipe_refuses_a_stream_without_a_descriptor`）。
 
 ## 7. 关键设计决策
 - 语言：Rust（≈C 性能、更强移植性；FFI 复用作者同款 C 库）。
@@ -200,8 +200,8 @@ ShadowCore/                       # ★ 自研内核
    "TUN→ShadowCore→出站" 与 "TUN→Xray/sing-box" 的同用例对比、3+ 次取中位。
 10. 上层（U 层）：~~U1 SS 全 AEAD~~：✅ 见 §6b（两个 cipher 与 Go 独立实现三层互通；KAT 由 Go 生成）。
     数据面装配（§6a）已通：TUN→栈→F5→后端、且加密链路已验证。
-    U2：Trojan 帧 + **TLS** 已完成（§6c）；**入站 poll 中继未做**（TLS 后端无法走每方向一线程的中继，见 §6c 边界 2）；VMess/VLESS 未做。
-    余下 U 层：入站 poll 中继 → VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+    U2：Trojan 帧 + **TLS** 已完成（§6c，含入站 poll 中继）；VMess/VLESS 未做。
+    余下 U 层：VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
     可立刻做的收尾：把 Tunnel 接进 CLI（配置驱动起 TUN 模式，需 root 才有真接口）；给 F9 的 bench 换成"经 cipher 的装配路径"口径。
     另可补：把 `cipher.rs` 里 `pending()` 的算法补齐（aes-192/aez/lea/rabbit/deoxys/内部变体）。
 - 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
@@ -240,6 +240,9 @@ ShadowCore/                       # ★ 自研内核
 - 用 `cargo test <filter>` 跑**需要特定测试装置**的用例时，filter 必须只命中该装置能服务的用例：用 echo 节点跑"relay 才有意义"的用例，失败原因是正确的（但浪费时间）。
 - 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。
 - Go 侧拉 `golang.org/x/crypto` **可以联网**（proxy.golang.org 通），因此 ChaCha20-Poly1305 也能找到独立 oracle；Go 的 `%q` 打印 `[]byte` **不是**合法 Rust 字面量（`\a`/`\v`/裸 UTF-8），KAT 生成器要输出 hex。
+- **别把"每方向一线程"当成通用中继**：`pipe()` 需要 `dup()` 出两个可独立阻塞的流，而 TLS 会话是**一个对象 + 一把锁**，一线程阻塞读会持锁让另一线程写不进去 → 死锁（现象是握手后 0 字节、不报错）。判据是"能不能被两个线程各持一半"，不是"是不是 socket"。
+- **单线程 poll 中继的三个要点**（`poll_pipe`）：① 必须留"已读但还没被对端收下"的**残留缓冲**，否则只能无条件等 `POLLOUT`，而 socket 几乎总是可写 → 空转；② 只有**真的还有残留**时才把 `POLLOUT` 加进 `poll` 事件（TLS 还要看 `wants_write()`，即会话里压着没推出去的记录）；③ `TlsStream::write` 在会话自己的缓冲满时返回 `Ok(0)`（不是 `WouldBlock`），用 `write_all` 会把它当 `WriteZero` 报错，所以中继必须用 `write` 并按"0 = 退让"处理。另：poll 用**超时**而不是无限等，对端不关闭就死掉时才不会把线程钉死。
+- **rustls 的两条**：① 握手中的 `complete_io` 必须在切非阻塞**之前**做完（半完成握手会把每条半截记录都推给 poll 循环）；② CA 证书**不能同时当叶子**（`CaUsedAsEndEntity`），自签节点必须"CA 签叶子"两张证书。
 
 ## 10. 关键证据（PORT_SPEC 索引）
 - 零拷贝/双 lwIP：§2.2；DLWLwipContext：§2.3；TCP 流 FSM：§2.4；UDP：§2.5；DNS+Fake-IP：§2.6；

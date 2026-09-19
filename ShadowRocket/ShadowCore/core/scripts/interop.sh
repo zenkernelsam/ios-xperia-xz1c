@@ -195,15 +195,16 @@ if wait_port "$TTLS"; then
       target/debug/shadowcore -config "$TMP/trojan-tls-sc.txt" >"$TMP/trojan-tls-sc.log" 2>&1 & TTLS_PID=$!
       if wait_port "$TTLSC"; then
         # The inbound relay is one thread per direction, and a TLS session owns
-        # both, so a blocking read in one thread would hold the session while
-        # the other waits to write. It refuses with a reason instead of hanging;
-        # that refusal is the contract here, and the poll-driven relay (TUN
-        # mode) is what will carry TLS once it takes the inbound path too.
-        curl -sS --max-time 5 --socks5-hostname "127.0.0.1:$TTLSC" "http://127.0.0.1:$ORIGIN/" >/dev/null 2>&1
-        if grep -q 'needs the poll-driven relay' "$TMP/trojan-tls-sc.log"; then
-          echo "  PASS: the inbound relay refuses a TLS session with a precise reason"
+        # both: a blocking read in one thread would hold the session while the
+        # other waited to write. The relay therefore hands such a backend to the
+        # poll loop, which interleaves the directions on one thread. This is the
+        # assertion that the whole chain - SOCKS5 in, TLS out, pinned cert -
+        # carries a body, not just a handshake.
+        TLBODY=$(curl -sS --max-time 10 --socks5-hostname "127.0.0.1:$TTLSC" "http://127.0.0.1:$ORIGIN/" 2>&1)
+        if [ "$TLBODY" = "SHADOWCORE_SS_OK" ]; then
+          echo "  PASS: curl -> SOCKS5 -> Trojan over TLS -> Go node -> origin"
         else
-          echo "  FAIL: the inbound relay neither carried it nor said why"
+          echo "  FAIL: Trojan-over-TLS full path returned '$TLBODY'"
           cat "$TMP/trojan-tls-sc.log" "$TMP/trojan-tls-relay.log"
           fail=1
         fi

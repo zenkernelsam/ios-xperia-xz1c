@@ -5,7 +5,7 @@ pub mod http;
 pub mod socks5;
 
 use crate::backend::Backend;
-use crate::io_util::{pipe, Conn};
+use crate::io_util::{pipe, poll_pipe, Conn};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
@@ -53,17 +53,19 @@ fn handle(c: TcpStream, backend: Arc<dyn Backend>, mode: Mode) -> std::io::Resul
     };
     match backend.dial(&target) {
         Ok(remote) => {
-            if !remote.shareable_across_threads() {
-                // Better a precise refusal than a hang: this relay is one thread
-                // per direction, which a session that owns both cannot take.
+            let client = conn.into_stream();
+            if remote.shareable_across_threads() {
+                // The fast shape: one blocking thread per direction.
+                pipe(client, remote)
+            } else if let Err(e) = poll_pipe(client, remote) {
+                // A session that owns both directions needs the interleaving
+                // loop, and that loop needs a descriptor to wait on. Without one
+                // a precise refusal beats a hang.
                 eprintln!(
-                    "[shadowcore] {} needs the poll-driven relay (run as a TUN proxy); \
-                     refusing {target}",
+                    "[shadowcore] {} cannot be relayed to {target}: {e}",
                     backend.name()
                 );
-                return Ok(());
             }
-            pipe(conn.into_stream(), remote)
         }
         Err(e) => eprintln!("[shadowcore] dial {target} via {} failed: {e}", backend.name()),
     }

@@ -7,7 +7,7 @@
 
 use crate::io_util::Stream;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, Connection, RootCertStore, StreamOwned};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
@@ -150,9 +150,25 @@ impl Stream for TlsStream {
     }
 
     fn shareable_across_threads(&self) -> bool {
-        // One session, both directions, under one lock: the poll loop is the
-        // only driver that can interleave them.
+        // One session, both directions, under one lock: `poll_pipe` is the only
+        // driver that can interleave them.
         false
+    }
+
+    #[cfg(unix)]
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        Some(self.inner.lock().expect("tls session").sock.as_raw_fd())
+    }
+
+    fn wants_write(&self) -> bool {
+        // The socket may have refused part of a record; without this the relay
+        // would wait on readability alone and never retry the send.
+        self.inner
+            .lock()
+            .expect("tls session")
+            .conn
+            .wants_write()
     }
 
     fn shutdown_write(&self) -> io::Result<()> {
