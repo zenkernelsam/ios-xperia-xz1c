@@ -112,7 +112,11 @@ impl Conn {
             Some(b) => vec![b],
             None => Vec::new(),
         };
-        Conn { stream, buf, off: 0 }
+        Conn {
+            stream,
+            buf,
+            off: 0,
+        }
     }
 
     #[inline]
@@ -186,11 +190,7 @@ impl Conn {
         if off >= buf.len() {
             Box::new(TcpStreamBox(stream))
         } else {
-            Box::new(Conn {
-                stream,
-                buf,
-                off,
-            })
+            Box::new(Conn { stream, buf, off })
         }
     }
 }
@@ -398,7 +398,10 @@ pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
     let (mut a, mut b) = (a, b);
     let mut fwd = Half::new(); // a -> b
     let mut back = Half::new(); // b -> a
-    let mut buf = [0u8; 16 * 1024];
+    // Sized to `pump`'s buffer: the poll loop pays a `poll` and a would-block
+    // read per pass, so the fewer passes a chunk takes the better, while the
+    // buffer stays small enough that thousands of connections can each hold one.
+    let mut buf = [0u8; 32 * 1024];
 
     loop {
         let moved = step(&mut *a, &mut *b, &mut fwd, &mut buf)
@@ -453,7 +456,8 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let h = thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
-            s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nBODY").unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nBODY")
+                .unwrap();
             drop(s);
         });
         let c = TcpStream::connect(addr).unwrap();
@@ -502,8 +506,12 @@ mod tests {
         let origin_side = TcpStream::connect(ol_addr).unwrap();
         let (mut origin, _) = ol.accept().unwrap();
 
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        origin.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        origin
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
 
         let h = thread::spawn(move || {
             pipe(

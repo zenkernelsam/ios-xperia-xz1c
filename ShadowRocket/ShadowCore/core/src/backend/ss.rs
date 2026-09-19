@@ -224,7 +224,8 @@ fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
     // Move the record into the buffer that will hold its plaintext and decrypt
     // it there: one copy into reused capacity, and no per-record allocation.
     r.plain.clear();
-    r.plain.extend_from_slice(&r.wire[r.wire_off..r.wire_off + pay_len]);
+    r.plain
+        .extend_from_slice(&r.wire[r.wire_off..r.wire_off + pay_len]);
     r.wire_off += pay_len;
     match opener.payload_in_place(&mut r.plain)? {
         true => {}
@@ -340,6 +341,23 @@ impl Stream for SsStream {
         self.tcp.set_nonblocking(on)
     }
 
+    #[cfg(unix)]
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        // The framing is ours; the descriptor is the node's socket, and that is
+        // what a poll loop has to watch.
+        Some(self.tcp.as_raw_fd())
+    }
+
+    fn wants_write(&self) -> bool {
+        // A record that only half fitted the send buffer is queued here, so the
+        // poll loop must keep asking for writability until it drains.
+        match self.w.lock() {
+            Ok(w) => !w.out.is_empty(),
+            Err(_) => false,
+        }
+    }
+
     fn shutdown_write(&self) -> io::Result<()> {
         // Tell the peer this is a clean end rather than a cut: a zero-length
         // record, then the FIN. Only if the salt went out, or the peer would
@@ -374,8 +392,7 @@ mod tests {
             port,
             password: "shadowcore-interop".into(),
             // The script runs this per cipher family.
-            method: std::env::var("SHADOWCORE_SS_METHOD")
-                .unwrap_or_else(|_| "aes-256-gcm".into()),
+            method: std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into()),
             forward: false,
             tls: false,
             sni: String::new(),
