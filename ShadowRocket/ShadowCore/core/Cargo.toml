@@ -1,0 +1,11 @@
+[package]
+name = "shadowcore"
+version = "0.2.0"
+edition = "2021"
+description = "ShadowCore v2 (Rust) - learning kernel; foundation-first"
+
+[[bin]]
+name = "shadowcore"
+path = "src/main.rs"
+
+[dependencies]
