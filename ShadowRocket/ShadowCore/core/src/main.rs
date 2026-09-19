@@ -7,6 +7,7 @@ mod config;
 mod inbound;
 mod io_util;
 mod net;
+mod queue;
 mod socks;
 mod stream;
 mod tun;

@@ -3,3 +3,4 @@ binaries/
 unpacked/
 analysis/.ida-mcp/
 *.tipa
+*.ipa
