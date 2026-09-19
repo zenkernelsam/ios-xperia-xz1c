@@ -12,6 +12,7 @@
 //! changes, which is the F7 acceptance.
 
 pub mod direct;
+pub mod ss;
 
 use crate::io_util::Stream;
 use std::io;
@@ -79,7 +80,7 @@ pub struct Entry {
 static BUILTIN: &[Entry] = &[
     Entry { kind: "direct", class: "direct", build: Some(direct::new) },
     Entry { kind: "DIRECT", class: "direct", build: Some(direct::new) },
-    Entry { kind: "Shadowsocks", class: "DLWSSBackend", build: None },
+    Entry { kind: "Shadowsocks", class: "DLWSSBackend", build: Some(ss::new) },
     Entry { kind: "ShadowsocksR", class: "DLWSSRBackend", build: None },
     Entry { kind: "Vmess", class: "DLWVmessBackend", build: None },
     Entry { kind: "VLESS", class: "DLWVmessBackend", build: None },

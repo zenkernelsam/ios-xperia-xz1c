@@ -2,9 +2,14 @@
 # U1 interop: does the Shadowsocks AEAD wire format interoperate with an
 # implementation that is not this one?
 #
-# The server is Go (standard library only, no shared code with the kernel), so
+# The server is Go (standard library only, no code shared with the kernel), so
 # a pass means the salt, the HKDF subkey, the record boundaries and both nonce
 # counters match what a different SS implementation expects.
+#
+# Two levels run:
+#   - interops_with_the_go_shadowsocks_server: the framing directly
+#   - ss_backend_reaches_the_go_server: through the Shadowsocks backend the
+#     relay uses, so salt generation and the address header are covered too
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,11 +30,16 @@ for _ in $(seq 1 60); do
 done
 
 echo "[interop] Rust client <-> Go server on 127.0.0.1:$PORT"
-if SHADOWCORE_SS_INTEROP="127.0.0.1:$PORT" cargo test --quiet interops_with_the_go -- --ignored --nocapture; then
+# A filter matching both test names; cargo's exit status decides the result,
+# because grepping its output would report success on a failing run.
+LOG="$TMP/test.log"
+if SHADOWCORE_SS_INTEROP="127.0.0.1:$PORT" cargo test --quiet the_go -- --ignored --nocapture >"$LOG" 2>&1; then
+  grep -E '^test result' "$LOG" | sed 's/^/  /' || true
   echo "[interop] PASS - the Go server decrypted and re-encrypted our records"
   grep -E 'target|echoed' "$TMP/server.log" | sed 's/^/  server: /' || true
 else
   echo "[interop] FAIL"
+  cat "$LOG"
   cat "$TMP/server.log"
   exit 1
 fi
