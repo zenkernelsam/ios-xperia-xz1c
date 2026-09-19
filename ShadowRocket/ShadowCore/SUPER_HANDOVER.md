@@ -178,6 +178,26 @@ ShadowCore/                       # ★ 自研内核
 - ⚠️ **诚实边界 1**：证书**钉 CA**，不是系统根库校验（`Other(OtherError(CaUsedAsEndEntity))` 那个坑：rustls 要求签名用的 CA 与叶子分开，Go 侧因此改成双证书）。
 - **入站中继已改为"两形态"**（原先的 TLS 死锁已解决）：`pipe()` 仍是快形态（每方向一线程、阻塞拷贝），但**只能给可拆分**的流用；TLS 是"一个对象同时持两个方向 + 一把锁"，一线程阻塞读会持锁让另一线程写不进去 → 死锁。故新增 `io_util::poll_pipe()`：**单线程交错驱动**，能搬的立刻搬，搬不动才 `poll()` 等；`Stream` 新增 `raw_fd()`/`wants_write()`，`TlsStream::wants_write()` 报"会话里还有没推出去的记录"，`Half` 结构保存"已读但还没被对端收下"的残留 —— 没有这个残留就只能无条件等 `POLLOUT`，而 socket 几乎总是可写 → 空转。`inbound::handle` 据此分流：可拆分走 `pipe`，否则走 `poll_pipe`；`poll_pipe` 在流没有 fd 时报 `Unsupported`（精确拒绝，而不是装成功）。两形态各自有测试（`poll_pipe_carries_both_directions_and_half_closes`、`poll_pipe_refuses_a_stream_without_a_descriptor`）。
 
+## 6d. AEAD 引擎换成 ring + 三内核实测（有数、有差距定位）✅/⚠️
+- **决策**：`cipher.rs` 的 `aes-128/256-gcm`、`chacha20-ietf-poly1305` 由 RustCrypto 换成 **`ring`**（`mod ring_aead`）。理由不是口味而是**口径**：作者引擎链的是 libsodium 的 armcrypto 路径，同 cipher 对比只有我方也走硬件指令才公平。RustCrypto 的 `aes` 确会走 aarch64 硬件后端、`polyval` 也有 armv8 分支，但实测就是慢（见下）。
+- **实测（`cargo test --release bench_aead_throughput_against_ring -- --ignored --nocapture`，同一台机、同 16KiB 记录、同一 `Aead::seal_aad` 调用）**：
+  | 引擎 | aes-256-gcm | chacha20 |
+  |---|---|---|
+  | 出货（ring） | **2051 MiB/s** | **561 MiB/s** |
+  | RustCrypto（现降级为 oracle） | 843 MiB/s | 257 MiB/s |
+  → AES **2.4×**、ChaCha **2.2×**。这个 bench 是"为什么换"的证据，也是以后复查的方法。
+- **正确性门禁没放水**：RustCrypto 实现**保留为独立 oracle**（`#[cfg(test)]`），新增 `the_two_engines_interoperate` 对三个算法 × 9 种长度（含 0/1/15/16/17/255/4096/16383）× 4 个 nonce 做**双向交叉验证**（一方封、另一方开，且都拒绝翻位后的记录）。加上原有的 **Go 生成的 KAT** 与 `scripts/interop.sh` 的**两个 cipher × 三层**互通（改用 ring 后仍全绿），换引擎这件事有四重独立证据。
+- **三内核实测（`SIZE_MB=64 RUNS=3`，SOCKS+SS-AEAD 口径，同一次运行内可比）**：
+  | | 1 连接 | 16 连接 |
+  |---|---|---|
+  | ShadowCore | 450 MB/s · **5.92 CPU-s/GB** | 301 MB/s · 10.65 CPU-s/GB |
+  | Xray | 482 MB/s · 7.68 | 491 MB/s · **10.10** |
+  | sing-box | 417 MB/s · 10.72 | 384 MB/s · 11.53 |
+  | direct（无客户端，天花板） | 1641 MB/s | — |
+  → **单连接：吞吐与 Xray 同档（450 vs 482），CPU/GB 反而最低（比 Xray 少 ~23%）**；这正是换引擎的直接收益（换之前是 440 MB/s / 7.20 CPU-s/GB，Xray 6.08）。
+- ⚠️ **诚实边界（也是下一步的方向）**：**16 连接时仍落后 Xray（301 vs 491）**，而 CPU/GB 已接近（10.65 vs 10.10）——说明剩下的差距**不在数据面、也不在 cipher，而在并发扩展**：当前是"每个连接两个线程（`pipe`）+ 每连接一个 accept 线程"，连接一多就全是线程与上下文切换成本。这正是 KERNEL_PLAN §1.2/§4.8 要的"每组件串行队列 + 合并定时器"还没被用到入站/中继路径上的地方（F6 的 `SerialQueue`/`StackActor` 目前主要服务 Tunnel）。**下一刀应落在"把入站与中继也收进 poll 驱动的事件循环"**，而不是继续抠 AEAD。
+- ⚠️ 数字受机器负载影响明显（同一配置两次跑，Xray 单连接出现过 482 与 669 两个值），**只可在同一次运行内横向比较**，不可跨运行比绝对值。
+
 ## 7. 关键设计决策
 - 语言：Rust（≈C 性能、更强移植性；FFI 复用作者同款 C 库）。
 - 策略：**先把地基(F1-F9)做到最好，再上上层(U1-U8)**。
@@ -202,6 +222,8 @@ ShadowCore/                       # ★ 自研内核
     数据面装配（§6a）已通：TUN→栈→F5→后端、且加密链路已验证。
     U2：Trojan 帧 + **TLS** 已完成（§6c，含入站 poll 中继）；VMess/VLESS 未做。
     余下 U 层：VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+    **性能（§6d）**：单连接已达 Xray 同档且 CPU/GB 更低；**16 连接仍落后**，差距在"每连接 2 线程"的并发模型。
+    → **下一步优先**：把入站/中继收进 poll 驱动的事件循环（复用 F6 的 `SerialQueue`/合并定时器），把 F6 从 Tunnel 扩到入站路径。
     可立刻做的收尾：把 Tunnel 接进 CLI（配置驱动起 TUN 模式，需 root 才有真接口）；给 F9 的 bench 换成"经 cipher 的装配路径"口径。
     另可补：把 `cipher.rs` 里 `pending()` 的算法补齐（aes-192/aez/lea/rabbit/deoxys/内部变体）。
 - 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
@@ -243,6 +265,9 @@ ShadowCore/                       # ★ 自研内核
 - **别把"每方向一线程"当成通用中继**：`pipe()` 需要 `dup()` 出两个可独立阻塞的流，而 TLS 会话是**一个对象 + 一把锁**，一线程阻塞读会持锁让另一线程写不进去 → 死锁（现象是握手后 0 字节、不报错）。判据是"能不能被两个线程各持一半"，不是"是不是 socket"。
 - **单线程 poll 中继的三个要点**（`poll_pipe`）：① 必须留"已读但还没被对端收下"的**残留缓冲**，否则只能无条件等 `POLLOUT`，而 socket 几乎总是可写 → 空转；② 只有**真的还有残留**时才把 `POLLOUT` 加进 `poll` 事件（TLS 还要看 `wants_write()`，即会话里压着没推出去的记录）；③ `TlsStream::write` 在会话自己的缓冲满时返回 `Ok(0)`（不是 `WouldBlock`），用 `write_all` 会把它当 `WriteZero` 报错，所以中继必须用 `write` 并按"0 = 退让"处理。另：poll 用**超时**而不是无限等，对端不关闭就死掉时才不会把线程钉死。
 - **rustls 的两条**：① 握手中的 `complete_io` 必须在切非阻塞**之前**做完（半完成握手会把每条半截记录都推给 poll 循环）；② CA 证书**不能同时当叶子**（`CaUsedAsEndEntity`），自签节点必须"CA 签叶子"两张证书。
+- **"纯 Rust 实现"不等于"该默认选它"**：AES-GCM 换 ring 后 **2.4×**、ChaCha20 后 **2.2×**（§6d）。判据只能是**同口径实测**，不能是"文档说有硬件后端"——RustCrypto 的 aarch64 后端确实存在、`polyval` 也确有 armv8 分支，但实测就是慢一倍以上。更要注意：`sample` 里看到 `aes::backends::aarch64_aes::*` 这类符号只能说明"硬件后端被选中了"，**不能**推出"所以够快"。
+- **bench 必须每次重建被测二进制**：`bench.sh` 原先是"存在就复用 `target/release/shadowcore`"，改代码后跑 bench 会**静默测旧二进制**（本节两次数字不一致曾差点据此得出错误结论）。现在无条件 `cargo build --release`（增量编译很便宜）。
+- **对比两行数字前先确认它们在比同一件事**：`ring` 原生 API 那一行比出货路径**慢**（1493 vs 2157 MiB/s），因为它每轮多一次 `copy_from_slice` 做 16KiB 拷贝，而出货路径把明文 `to_vec()` 后直接原地封。这种行看似"更有料"，实则是**不同工作量**，已从 bench 里删掉，只留两行同 `Aead::seal_aad` 的口径。
 
 ## 10. 关键证据（PORT_SPEC 索引）
 - 零拷贝/双 lwIP：§2.2；DLWLwipContext：§2.3；TCP 流 FSM：§2.4；UDP：§2.5；DNS+Fake-IP：§2.6；

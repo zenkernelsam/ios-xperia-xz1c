@@ -99,17 +99,14 @@ echo "[bench] payload ${SIZE_MB}MB, ${RUNS} rounds, ciphers ${CIPHER}, conns [${
 
 # ---------------------------------------------------------------- build stage
 echo "[bench] build"
+# Always rebuild: cargo is incremental, and reusing a binary because it happens
+# to exist is how a benchmark ends up measuring code that is no longer there.
 SC_BIN=""
-if [ -x core/target/release/shadowcore ] && [ -z "${REBUILD:-}" ]; then
+if (cd core && cargo build --release --quiet) 2>"$TMP/cargo.log"; then
   SC_BIN=core/target/release/shadowcore
-fi
-if [ -z "$SC_BIN" ]; then
-  if (cd core && cargo build --release --quiet) 2>"$TMP/cargo.log"; then
-    SC_BIN=core/target/release/shadowcore
-  else
-    echo "  ShadowCore: BUILD FAILED (see below) - continuing without it"
-    sed 's/^/    /' "$TMP/cargo.log" | tail -20
-  fi
+else
+  echo "  ShadowCore: BUILD FAILED (see below) - continuing without it"
+  sed 's/^/    /' "$TMP/cargo.log" | tail -20
 fi
 [ -n "$SC_BIN" ] && describe ShadowCore "$SC_BIN" -version
 command -v xray >/dev/null && describe Xray-core xray version
