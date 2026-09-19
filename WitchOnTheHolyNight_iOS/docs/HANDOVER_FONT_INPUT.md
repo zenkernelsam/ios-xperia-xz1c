@@ -63,6 +63,37 @@
 看画面而无需截图权限：帧导出在 `~/Library/Containers/com.local.witchontheholynight/Data/Documents/frames/`
 （BMP，可用 `sips -s format png x.bmp --out y.png` 转好后直接读图）。
 
+## 六、最新进展（2026-09-19 中午，务必先看这段）
+
+**验收标准已纠正：iOS 才是目标 ✗，macOS 只当“能不能启动”的快速冒烟**（其虚拟机 + CPU 回读
+的表现不代表 iOS，不要在 macOS 上反复调）。
+
+### 已做完
+- **归档挂载** ✓：`ui_stubs.cpp` 的 `TVPGetApplicationHomeDirectory` 注册真实大小写父目录 + `$HOME`（patch 0012）。已能进游戏看画面。
+- **输入** ✓：左键 `button=0`（原来错发 `1=mbRight` → 点一下就弹系统菜单）；双指轻点=右键；三指按住=Ctrl 快进（`VK_CONTROL=0x11`，`KeyDown/KeyUp`）。
+- **点击错位** ✓（已改，待 iOS 验证）：根因是**引擎的输入坐标系 = 我们请求的 surface 尺寸**
+  （源码注释明写“输入坐标也用它”），而帧尺寸会被游戏改成 1600x900 → 两者不一致就整体偏移。
+  修法：采纳稳定尺寸时**回设** `engine_set_surface_size`，让两边永远一致。
+  尺寸振荡用“连续 8 帧才采纳”抑制（引擎会逐帧翻转 1600x1200 ⇄ 1600x900）。
+- **字体缺字** ✓（已改，待 iOS 验证）：iOS 上引擎只有**日文**系统字体
+  （`[won-font] default font name = ヒラギノ角ゴシック W3`），日文字形无简体字。
+  patch 0013：`default_font` 相对路径失败后，再用“**工程目录绝对路径**”加载包内
+  `game/font/DroidSansFallback.ttf`（`FontImpl.cpp:200` 附近）。
+
+### 待办
+1. iOS 上验三件事：中文是否完整 / 点菜单项是否“点哪是哪” / 多点是否卡。
+2. **卡死**：macOS 上 `sample` 抓到主线程停在
+   `Dart_HandleMessage → TJS 脚本 → std::mutex::lock → __psynch_mutexwait`
+   （CPU 97%、非死锁）——即 tick 在主线程同步调用引擎脚本时被锁顶住。
+   先看 **iOS 是否复现**；复现就把 tick 移出主线程（或让引擎自驱、我们只取帧）。
+   **macOS 侧不追** ✗。
+3. 产物：`1.0.34` / `lite 1.0.35`，已发布 `~/Library/CloudStorage/飞牛同步-HomeNAS`。
+
+### 校验字符串的坑（必记）
+C++ 引擎库里的字符串是 **UTF-8**，Dart AOT 里是 **UTF-16LE** —— 用 `strings` 查中文 **一定查不到** ✗。
+
+---
+
 ## 五、踩过的坑（别再重复）
 
 - `button: 1` 就是**右键**，KiriKiri 里右键=系统菜单 —— 曾因此"点一下就弹菜单"。
