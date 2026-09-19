@@ -167,13 +167,19 @@ round() { # $1 outfile  $2 socks port  $3 conns
   wait "${pids[@]}"
 }
 
-report_row() { # $1 name  $2 cpu_s  $3 conns  $4..n round files
-  local name=$1 cpu_s=$2 conns=$3; shift 3
-  python3 - "$name" "$cpu_s" "$conns" "$SIZE_MB" "$@" <<'PY'
+# rss_kib <pid>: resident set size in KiB, 0 if the process is gone.
+rss_kib() {
+  ps -o rss= -p "$1" 2>/dev/null | tr -d ' ' | head -1
+}
+
+report_row() { # $1 name  $2 cpu_s  $3 rss_kib  $4 conns  $5..n round files
+  local name=$1 cpu_s=$2 rss=$3 conns=$4; shift 4
+  python3 - "$name" "$cpu_s" "$rss" "$conns" "$SIZE_MB" "$@" <<'PY'
 import statistics, sys
-name, cpu_s, conns, size_mb = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+name, cpu_s, rss, conns = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
+size_mb = float(sys.argv[5])
 speeds, ttfbs = [], []
-for path in sys.argv[5:]:
+for path in sys.argv[6:]:
     rows = [l.split() for l in open(path) if l.strip()]
     if not rows:
         continue
@@ -187,21 +193,26 @@ mb = statistics.median(speeds) if speeds else 0.0
 gb = size_mb * conns / 1024
 cpu_per_gb = cpu_s / gb if gb else float("nan")
 ttfb = "  %8.1f ms" % statistics.median(ttfbs) if ttfbs else "         -"
-print("  %-11s %8.1f MB/s%s   %7.2f CPU-s/GB" % (name, mb, ttfb, cpu_per_gb))
+rss_col = "%6.1f MiB RSS" % (rss / 1024) if rss else "           -"
+print("  %-11s %8.1f MB/s%s   %7.2f CPU-s/GB   %s" % (name, mb, ttfb, cpu_per_gb, rss_col))
 PY
 }
 
 # bench_client <name> <socks port> <pid> <conns>
 bench_client() {
-  local name=$1 port=$2 pid=$3 conns=$4 r files=() before after f
+  local name=$1 port=$2 pid=$3 conns=$4 r files=() before after f rss=0 now=0
   before=$(cpu_seconds "$pid")
   for r in $(seq 1 "$RUNS"); do
     f="$TMP/round_${name}_${conns}_${r}.txt"
     round "$f" "$port" "$conns"
     files+=("$f")
+    # Sample after each round and keep the peak: memory that grows with
+    # connections shows up here even when throughput looks fine.
+    now=$(rss_kib "$pid"); now=${now:-0}
+    [ "$now" -gt "$rss" ] && rss=$now
   done
   after=$(cpu_seconds "$pid")
-  report_row "$name" "$(python3 -c "print($after - $before)")" "$conns" "${files[@]}"
+  report_row "$name" "$(python3 -c "print($after - $before)")" "$rss" "$conns" "${files[@]}"
 }
 
 # started_ok <name> <pid> <port> <launcher>: a contestant that was installed but
@@ -271,7 +282,7 @@ for conns in $CONNS_LIST; do
       wait "${pids[@]}"
       files+=("$f")
     done
-    report_row "direct" 0 "$conns" "${files[@]}" | sed 's|CPU-s/GB|CPU-s/GB (no client)|'
+    report_row "direct" 0 0 "$conns" "${files[@]}" | sed 's|CPU-s/GB|CPU-s/GB (no client)|'
   fi
 
   for core in ShadowCore Xray sing-box; do
