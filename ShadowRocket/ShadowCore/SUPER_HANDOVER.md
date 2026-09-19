@@ -66,6 +66,8 @@ ShadowCore/                       # ★ 自研内核
 - `d05a2a1` feat(core): U1 Shadowsocks backend, reachable through the registry
 - `2743449` test(core): U1 full-path interop through a relay-mode Go node
 - `b399a28` test(core): U1 interop over two cipher families
+- `a8efbfc` feat(core): assemble the data path — TUN, stack, stream FSM and backend in one flow
+- `75cdd01` feat(core): the encrypted data path, end to end against an independent node
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
@@ -128,13 +130,26 @@ ShadowCore/                       # ★ 自研内核
 - 下一步：U2（Trojan/VMess/VLESS），或先补 F9 的真 TUN 对比（需 root）。
 - ⚠️ 仍未做：`inbound/http.rs` 只支持 CONNECT（明文代理不在范围）；`-tun-selftest` 真机分支未被非 root 会话执行过。
 
+## 6a. 数据面装配（Tunnel）— 两半已接通 ✅
+- `src/tunnel.rs`：**一次 poll 驱动**——TUN 收包 → smoltcp 终结 TCP → 每条流经 F5 流 FSM 转到后端（`Backend`），交接走 F4 池块。
+- 关键实现点（都是装配时被逼出来的，不是设计先验）：
+  - **透明代理必须接任意目的地址**：`Net` 开 `set_any_ip(true)`，目标取**被接受连接的目的端**（`local_endpoint()`），不是客户端地址；对端栈还需一条默认路由（真实客户端本来就有）。
+  - **F5 的 ACK 阈值必须配定时器**：只按阈值合并会把小请求（如一个 GET）无限期扣住——作者引擎里那个 flush 定时器就是干这个的；Tunnel 在"最早未读字节已等 2ms"时强制读一次。
+  - **一个 smoltcp socket 只服务一条连接**：接受后立刻换新 listener。**同端口的 listener 池不行**（实测：socket 停在 `SynReceived`，握手永不完成），因此同一批 ingress 里的第二个连接会被拒。lwIP 是 clone listen PCB（有真 backlog），smoltcp 表达不了 → 已写在模块注释里。
+  - **非阻塞 + 分帧必须缓冲**：SS 流只在**整条记录到齐**时才解密（记住"长度已解出"的中间态），否则短读会串帧；发送侧把塞不下的密文排队，写完才封下一条。
+- 验收（**免 root、免外部服务**）：
+  - `tunnel::a_flow_crosses_the_stack_to_a_real_origin`：对端栈请求真实 origin 地址 → Tunnel 接受并拨号 → HTTP 响应头+体原样穿回。
+  - `tunnel::two_flows_do_not_share_state`：两条流并发（顺序握手，见上限制），共用缓冲/句柄错乱会失败而不是侥幸通过。
+  - **加密全链路**（需 Go 节点，见 §6b）：`TUN → 栈 → F5 → SS AEAD → Go 节点 → origin`，两个 cipher 都绿。
+
 ## 6b. U1（Shadowsocks AEAD）— 已完成并**与独立实现互通** ✅
 - 代码：`src/cipher.rs`（AEAD 实现 + method id 派发表 + SS 记录封装）、`src/backend/ss.rs`（registry 里的 `Shadowsocks` 后端）。
 - 已实现：`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`；主密钥 `EVP_BytesToKey(MD5)`；每连接 `HKDF-SHA1(master, salt, "ss-subkey")`；记录格式 `[salt][enc(len)+tag][enc(payload)+tag]`；nonce = IV **原地递增**（对应作者的 post-call 步进）；`[ATYP][host][port]` 作为首记录。
 - 互通证据（**不需要真实付费节点**）：`bash scripts/interop.sh`（已并入 `make test`）用 **Go 写的独立 SS 节点**（不共享任何代码）跑三层、两个 cipher × 三层 = 6 组全绿：
   1. 帧层（`cipher::tests::interops_with_the_go_shadowsocks_server`）；
   2. 后端层（`backend::ss::tests::ss_backend_reaches_the_go_server`，覆盖 salt 生成/HKDF/ATYP）；
-  3. **全链路**：`curl --socks5 → shadowcore 入站 → SS AEAD → Go 节点(relay 模式) → python http.server`，断言响应体。
+  3. **全链路 A**：`curl --socks5 → shadowcore 入站 → SS AEAD → Go 节点(relay 模式) → python http.server`，断言响应体。
+  3'. **全链路 B（组合了 6a 的装配）**：`tunnel::the_tunnel_reaches_an_origin_through_the_go_node` —— `TUN → smoltcp → F5 → SS AEAD → Go 节点 → origin`，在进程内断言 body。
   另有 KAT：`aes-128/256-gcm` 的密钥/随机数/密文/标签由 **Go 标准库**生成（`scripts/kat/main.go`，可重跑），Rust 侧逐字节一致。
 - ⚠️ 诚实边界：`chacha20-ietf-poly1305` 的互通靠 Go `x/crypto`（已下载到本机 module cache），**没有**用 RFC 8439 官方向量单独核对；`aes-192-gcm`、`aez-384`、`lea-*-gcm`、`rabbit128-poly1305`、`deoxys-ii-256`、作者三个内部变体仍是 `pending()`（报"not implemented"），其中 aes-192 是 aes-gcm 未导出可用的 192 位别名所致。
 
@@ -158,7 +173,9 @@ ShadowCore/                       # ★ 自研内核
    脚本骨架可复用 `../scripts/bench.sh`（Go 原型是 loopback 口径），TUN 模式要新增
    "TUN→ShadowCore→出站" 与 "TUN→Xray/sing-box" 的同用例对比、3+ 次取中位。
 10. 上层（U 层）：~~U1 SS 全 AEAD~~：✅ 见 §6b（两个 cipher 与 Go 独立实现三层互通；KAT 由 Go 生成）。
+    数据面装配（§6a）已通：TUN→栈→F5→后端、且加密链路已验证。
     余下 U 层：U2 Trojan/VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+    可立刻做的收尾：把 Tunnel 接进 CLI（配置驱动起 TUN 模式，需 root 才有真接口）；给 F9 的 bench 换成"经 cipher 的装配路径"口径。
     另可补：把 `cipher.rs` 里 `pending()` 的算法补齐（aes-192/aez/lea/rabbit/deoxys/内部变体）。
 - 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
 
@@ -183,6 +200,11 @@ ShadowCore/                       # ★ 自研内核
 - 用 `read_line` 读没有换行的握手横幅会**永久阻塞**（bufio/BufReader 都一样）→ 定长 `read_exact`。
 - `cargo test` 的过滤参数**只接受一个**；多个过滤串要么用不带空格的单一子串，要么改写测试名。
 - RustCrypto 新版 API：`aead::Aead` 是 alloc 版（自带 `Payload{msg,aad}`，tag 后置）、`Nonce/Tag/Key` 都是 `Array` 别名，构造要用 `<&Nonce<C>>::try_from(slice)`（**turbofish 指定引用**，否则推断成按值复制）；`encrypt_in_place_detached` 已 deprecated。
+- **smoltcp 不能用"同端口多 listener"当 backlog**：实测握手停在 `SynReceived` 永不完成；只能"接受即换 listener"，代价是同批 ingress 的第二个连接被拒（lwIP 有真 backlog，smoltcp 没有）。
+- **非阻塞 socket 上做分帧必须自己缓冲**：`read_exact` 读到一半遇 `WouldBlock` 会丢半条记录并串帧；同理发送侧要塞不下的密文排队，否则半条记录被重封或丢失。
+- **`sample <name> 1` 前先杀掉同名的僵尸进程**：被杀掉的 `cargo test` 会留下同名的测试二进制，采样到的是**旧进程**（栈里出现已删除的函数），据此推断会南辕北辙。本会话为此浪费了数轮。
+- 用 `cargo test <filter>` 跑**需要特定测试装置**的用例时，filter 必须只命中该装置能服务的用例：用 echo 节点跑"relay 才有意义"的用例，失败原因是正确的（但浪费时间）。
+- 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。
 - Go 侧拉 `golang.org/x/crypto` **可以联网**（proxy.golang.org 通），因此 ChaCha20-Poly1305 也能找到独立 oracle；Go 的 `%q` 打印 `[]byte` **不是**合法 Rust 字面量（`\a`/`\v`/裸 UTF-8），KAT 生成器要输出 hex。
 
 ## 10. 关键证据（PORT_SPEC 索引）
