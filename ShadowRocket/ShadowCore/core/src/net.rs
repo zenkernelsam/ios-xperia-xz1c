@@ -41,6 +41,12 @@ pub struct TunLink<D: TunDevice> {
     /// Receive block, kept between polls unless a later stage still holds it.
     rx: Option<Buf>,
     tx: Buf,
+    /// A packet the device would not take. It is kept, not dropped: losing it
+    /// would look like a network fault to TCP, which then has to wait for a
+    /// retransmission instead of simply being told to try later.
+    staged_tx: Vec<u8>,
+    /// Packets the device refused, so a test can tell backpressure from loss.
+    refused: usize,
 }
 
 impl<D: TunDevice> TunLink<D> {
@@ -53,7 +59,14 @@ impl<D: TunDevice> TunLink<D> {
             pool,
             rx: None,
             tx,
+            staged_tx: Vec::new(),
+            refused: 0,
         }
+    }
+
+    /// Packets the device refused and that were kept for a later attempt.
+    pub fn refused(&self) -> usize {
+        self.refused
     }
 }
 
@@ -73,11 +86,24 @@ impl<D: TunDevice> Device for TunLink<D> {
             pool,
             rx,
             tx,
+            staged_tx,
+            refused,
         } = self;
         // A block that a downstream stage still references cannot be written
         // in place, so take a fresh one from the pool instead.
         if rx.as_ref().map_or(true, |b| !b.exclusive()) {
             *rx = Some(pool.get(true)?);
+        }
+        // Flush a staged packet before taking anything new. The token returned
+        // below can be used for a reply (an ACK, say), and that would overwrite
+        // a staged packet - a silent loss. If the device is still full, take no
+        // packet at all: the queue keeps it, so nothing is dropped either way.
+        if !staged_tx.is_empty() {
+            if dev.send(staged_tx).is_err() {
+                *refused += 1;
+                return None;
+            }
+            staged_tx.clear();
         }
         let cur = rx.as_mut()?;
         let n = match dev.recv_into(cur.window()) {
@@ -90,13 +116,36 @@ impl<D: TunDevice> Device for TunLink<D> {
             Tx {
                 dev,
                 buf: tx,
+                staged_tx,
+                refused,
             },
         ))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        let TunLink { dev, tx, .. } = self;
-        Some(Tx { dev, buf: tx })
+        let TunLink {
+            dev,
+            tx,
+            staged_tx,
+            refused,
+            ..
+        } = self;
+        // Retry anything the device refused before offering the stack a fresh
+        // buffer; if it is still refused, hand back no token at all, so the
+        // stack keeps the data instead of writing a packet that would be lost.
+        if !staged_tx.is_empty() {
+            if dev.send(staged_tx).is_err() {
+                *refused += 1;
+                return None;
+            }
+            staged_tx.clear();
+        }
+        Some(Tx {
+            dev,
+            buf: tx,
+            staged_tx,
+            refused,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -125,6 +174,9 @@ impl<'a> RxToken for Rx<'a> {
 pub struct Tx<'a> {
     dev: &'a mut dyn TunDevice,
     buf: &'a mut Buf,
+    /// Where a refused packet is parked for the next `transmit`.
+    staged_tx: &'a mut Vec<u8>,
+    refused: &'a mut usize,
 }
 
 impl<'a> TxToken for Tx<'a> {
@@ -135,7 +187,13 @@ impl<'a> TxToken for Tx<'a> {
         let block = self.buf.window();
         let n = len.min(block.len());
         let r = f(&mut block[..n]);
-        let _ = self.dev.send(&block[..n]);
+        // A device that cannot take the packet now must not lose it: park it so
+        // `transmit` retries before the next one is built.
+        if self.dev.send(&block[..n]).is_err() {
+            *self.refused += 1;
+            self.staged_tx.clear();
+            self.staged_tx.extend_from_slice(&block[..n]);
+        }
         r
     }
 }

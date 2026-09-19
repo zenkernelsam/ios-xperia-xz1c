@@ -139,6 +139,30 @@ impl<D: TunDevice> Tunnel<D> {
         self.finished
     }
 
+    /// `(remote_eof, client_eof, rx_holds)` for the first flow, for diagnostics.
+    pub fn flow_flags(&self) -> Option<(bool, bool, bool)> {
+        self.flows
+            .first()
+            .map(|f| (f.remote_eof, f.client_eof, f.rx_holds))
+    }
+
+    /// The first flow's socket queues `(recv_queue, send_queue)`, so a stall
+    /// can be attributed to a full buffer rather than guessed at.
+    pub fn flow_queues(&mut self) -> Option<(usize, usize)> {
+        let handle = self.flows.first()?.handle;
+        let sock = self.net.tcp(handle);
+        Some((sock.recv_queue(), sock.send_queue()))
+    }
+
+    /// Bytes still queued inside the tunnel, for diagnostics: a stall with
+    /// bytes here is ours, a stall with none is downstream.
+    pub fn queued_bytes(&self) -> usize {
+        self.flows
+            .iter()
+            .map(|f| f.to_client.len() + f.fsm.pending_len())
+            .sum()
+    }
+
     /// One ingress/egress pass plus one step of every flow. Returns whether
     /// anything happened, so a caller can park when the tunnel is idle.
     pub fn poll(&mut self) -> bool {
@@ -210,6 +234,9 @@ impl<D: TunDevice> Tunnel<D> {
     fn service(&mut self, i: usize) -> bool {
         // Destructured so the stack and this flow are borrowed separately.
         let Tunnel { net, flows, .. } = self;
+        // Taken before the socket borrows the stack, so a flow can still reach
+        // the pool for a fresh block.
+        let pool = Arc::clone(net.pool());
         let f = &mut flows[i];
         let sock = net.tcp(f.handle);
         let mut moved = false;
@@ -267,6 +294,15 @@ impl<D: TunDevice> Tunnel<D> {
                     }
                     Ok(None) => {}
                     Err(_) => f.done = true,
+                }
+            }
+            // The stream keeps a reference to any block whose write was only
+            // partial (its pendingLength tail), so such a block must not be
+            // written into again. Take a fresh one before touching the window.
+            if !f.rx_holds && !f.done && !f.rx.exclusive() {
+                match pool.get(true) {
+                    Some(fresh) => f.rx = fresh,
+                    None => return moved,
                 }
             }
             // Track how long a span has been waiting, and read it anyway once
@@ -680,6 +716,171 @@ mod tests {
             pool.gets(),
             pool.grows(),
             pool.free_blocks()
+        );
+    }
+
+    /// A sink that drains whatever it is sent and verifies it against the ramp
+    /// it expects, reporting how much arrived. The upload measurement needs a
+    /// receiver, not an origin.
+    fn spawn_raw_sink() -> (
+        String,
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind sink");
+        let addr = l.local_addr().expect("sink addr");
+        let seen = Arc::new(AtomicUsize::new(0));
+        let intact = Arc::new(AtomicBool::new(true));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (seen_t, intact_t, reads_t) = (Arc::clone(&seen), Arc::clone(&intact), Arc::clone(&reads));
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { break };
+                let (seen_t, intact_t, reads_t) =
+                    (Arc::clone(&seen_t), Arc::clone(&intact_t), Arc::clone(&reads_t));
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                reads_t.fetch_add(1, Ordering::Relaxed);
+                                let at = seen_t.fetch_add(n, Ordering::Relaxed);
+                                // The sender writes a ramp, so the expected byte
+                                // is a function of the offset alone.
+                                for (i, b) in buf[..n].iter().enumerate() {
+                                    if *b != ((at + i) * 7) as u8 {
+                                        intact_t.store(false, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr.to_string(), addr.port(), seen, intact, reads)
+    }
+
+    /// F9's other half: the same assembly uploading, so the seal path gets a
+    /// number and the test does not pass on corruption.
+    ///
+    /// `cargo test --release -- --ignored --nocapture bench_tunnel`
+    #[test]
+    #[ignore = "benchmark; run with --release --ignored"]
+    fn bench_tunnel_upload_throughput() {
+        use std::sync::atomic::Ordering;
+        let mib: usize = std::env::var("SHADOWCORE_BENCH_MIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
+        let total = mib * 1024 * 1024;
+        let payload: Vec<u8> = (0..total).map(|i| (i * 7) as u8).collect();
+        let (sink, sink_port, seen, intact, sink_reads) = spawn_raw_sink();
+
+        let backend: Arc<dyn Backend> = match std::env::var("SHADOWCORE_SS_INTEROP") {
+            Ok(addr) => {
+                let (host, port) = addr.split_once(':').expect("host:port");
+                let method = std::env::var("SHADOWCORE_SS_METHOD")
+                    .unwrap_or_else(|_| "aes-256-gcm".into());
+                Arc::from(
+                    Registry::builtin()
+                        .build(&Server {
+                            kind: "Shadowsocks".into(),
+                            host: host.into(),
+                            port: port.parse().expect("node port"),
+                            password: "shadowcore-interop".into(),
+                            method,
+                            forward: false,
+                        })
+                        .expect("Shadowsocks backend"),
+                )
+            }
+            Err(_) => Arc::from(
+                Registry::builtin()
+                    .build(&Server {
+                        kind: "direct".into(),
+                        ..Server::default()
+                    })
+                    .expect("direct backend"),
+            ),
+        };
+
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            sink_port,
+        );
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let sink_addr: SocketAddr = sink.parse().expect("sink address");
+        let cli = host.connect(40000, sink_addr);
+        drive_until_accepted(&mut tunnel, &mut host, 1, cli);
+
+        let mut sent = 0usize;
+        let start = Instant::now();
+        // A stall is a failure, not something to wait out: fail fast enough to
+        // be useful in a loop.
+        let deadline = start + Duration::from_secs(25);
+        let mut last_report = Instant::now();
+        while seen.load(Ordering::Relaxed) < total {
+            // Bounded diagnostics: a stall has to say what is stuck, not just
+            // that it is stuck.
+            if last_report.elapsed() >= Duration::from_secs(1) {
+                last_report = Instant::now();
+                eprintln!(
+                    "  [stall-check] received {} / {total}, sent {sent}, sink reads {}, client {:?} txq {} rxq {}, tunnel sock {:?}, held {}, flags {:?}",
+                    seen.load(Ordering::Relaxed),
+                    sink_reads.load(Ordering::Relaxed),
+                    host.tcp(cli).state(),
+                    host.tcp(cli).send_queue(),
+                    host.tcp(cli).recv_queue(),
+                    tunnel.flow_queues(),
+                    tunnel.queued_bytes(),
+                    tunnel.flow_flags()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stalled: {sent} queued, {} received, sink reads {}, client {:?}, flows {} finished {}, held {}",
+                seen.load(Ordering::Relaxed),
+                sink_reads.load(Ordering::Relaxed),
+                host.tcp(cli).state(),
+                tunnel.flows(),
+                tunnel.finished(),
+                tunnel.queued_bytes()
+            );
+            if sent < total {
+                if let Ok(n) = host.tcp(cli).send_slice(&payload[sent..]) {
+                    sent += n;
+                }
+            }
+            tunnel.poll();
+            host.poll();
+        }
+        let secs = start.elapsed().as_secs_f64();
+        let mb = total as f64 / (1024.0 * 1024.0);
+        let pool = tunnel.net().pool();
+        eprintln!(
+            "bench tunnel upload: {mb:.0} MiB in {secs:.3}s = {:.0} MiB/s (pool {} gets, {} grows, {} free)",
+            mb / secs,
+            pool.gets(),
+            pool.grows(),
+            pool.free_blocks()
+        );
+        assert!(
+            intact.load(Ordering::Relaxed),
+            "a payload byte differed after the encrypted path"
         );
     }
 
