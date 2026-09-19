@@ -30,6 +30,16 @@ pub trait Stream: Read + Write + Send {
         let _ = on;
         Ok(())
     }
+
+    /// Whether one thread per direction may use this stream.
+    ///
+    /// A TLS session says no: it is a single object holding both directions, so
+    /// a blocking read in one thread would hold it while the other thread waits
+    /// to write - a deadlock, not a slow path. Such a stream has to be driven
+    /// by the poll loop, which interleaves both directions on one thread.
+    fn shareable_across_threads(&self) -> bool {
+        true
+    }
 }
 
 /// Wrapper so a plain TcpStream participates in the Stream trait.

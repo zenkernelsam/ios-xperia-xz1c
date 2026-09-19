@@ -126,6 +126,22 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
         match k.trim() {
             "listen" => cfg.listen = v.trim().to_string(),
             "server" => cfg.servers.push(parse_server(v.trim())),
+            // Applies to the server just parsed, so the simple format can still
+            // carry the two fields a JSON config sets directly.
+            "sni" => {
+                let s = cfg
+                    .servers
+                    .last_mut()
+                    .ok_or_else(|| "sni needs a server= line first".to_string())?;
+                s.sni = v.trim().to_string();
+            }
+            "cert" => {
+                let s = cfg
+                    .servers
+                    .last_mut()
+                    .ok_or_else(|| "cert needs a server= line first".to_string())?;
+                s.cert = v.trim().to_string();
+            }
             // tun=<address>/<prefix>
             "tun" => {
                 let (addr, prefix) = v.trim().split_once('/').unwrap_or((v.trim(), "24"));
@@ -185,6 +201,9 @@ fn parse_server(v: &str) -> Server {
     if parts.len() > 5 {
         s.forward = matches!(parts[5], "forward" | "1" | "true");
     }
+    if parts.len() > 6 {
+        s.tls = matches!(parts[6], "tls" | "1" | "true");
+    }
     s
 }
 
@@ -220,6 +239,28 @@ mod tests {
         assert!(c.servers[0].forward);
         assert_eq!(c.servers[0].method, "");
         let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn tls_settings_parse_from_both_formats() {
+        // The simple format takes tls as a field and the rest as lines that
+        // apply to the server just given.
+        let c = parse("server=Trojan,h,443,pw,,,tls\nsni=h\ncert=/tmp/node.der\n").unwrap();
+        let s = &c.servers[0];
+        assert!(s.tls);
+        assert_eq!(s.sni, "h");
+        assert_eq!(s.cert, "/tmp/node.der");
+
+        let c = parse(r#"{"servers":[{"type":"Trojan","host":"h","port":443,
+                        "password":"pw","tls":true,"sni":"h","cert":"/tmp/node.der"}]}"#)
+            .unwrap();
+        assert!(c.servers[0].tls);
+        assert_eq!(c.servers[0].cert, "/tmp/node.der");
+
+        // Plaintext configs leave it off.
+        assert!(!parse("server=direct\n").unwrap().servers[0].tls);
+        // A line that attaches to nothing is refused rather than ignored.
+        assert!(parse("cert=/tmp/x.der\n").is_err());
     }
 
     #[test]
@@ -284,6 +325,9 @@ mod tests {
                     password: "pw".into(),
                     method: String::new(),
                     forward: true,
+                    tls: false,
+                    sni: String::new(),
+                    cert: String::new(),
                 },
             ],
         };

@@ -37,6 +37,16 @@ pub struct Server {
     /// Route through this node's own outbound, i.e. chain instead of direct.
     #[serde(default)]
     pub forward: bool,
+    /// Speak TLS to this node. Trojan and several others require it.
+    #[serde(default)]
+    pub tls: bool,
+    /// Name to verify the certificate against; empty means the host.
+    #[serde(default)]
+    pub sni: String,
+    /// DER certificate pinned as the trust anchor, for a self-signed node.
+    /// Empty means no pin, which is refused rather than silently made insecure.
+    #[serde(default)]
+    pub cert: String,
 }
 
 impl Default for Server {
@@ -48,6 +58,9 @@ impl Default for Server {
             password: String::new(),
             method: String::new(),
             forward: false,
+            tls: false,
+            sni: String::new(),
+            cert: String::new(),
         }
     }
 }

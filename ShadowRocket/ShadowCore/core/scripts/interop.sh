@@ -20,7 +20,7 @@ cd "$(dirname "$0")/.."
 TMP=$(mktemp -d)
 BIN="$TMP/ss_server"
 cleanup() {
-  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} 2>/dev/null
+  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} 2>/dev/null
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -163,6 +163,70 @@ else
   echo "  FAIL: trojan relay did not start"; fail=1
 fi
 kill $TROJAN_RELAY 2>/dev/null; TROJAN_RELAY=
+
+# ---- U2: the same request inside TLS, with the node's certificate pinned ----
+echo "[interop] === trojan over TLS ==="
+TTLS=$(freeport)
+TDER="$TMP/trojan.der"
+"$BIN" -trojan -tls-cert "$TDER" "$TTLS" >"$TMP/trojan-tls.log" 2>&1 & TROJAN_TLS=$!
+if wait_port "$TTLS"; then
+  if [ -s "$TDER" ]; then
+    if SHADOWCORE_TROJAN_TLS_INTEROP="127.0.0.1:$TTLS" SHADOWCORE_TROJAN_TLS_CERT="$TDER" \
+       cargo test --quiet trojan_over_tls_reaches -- --ignored --nocapture \
+         >"$TMP/trojan-tls-test.log" 2>&1; then
+      grep -E '^test result' "$TMP/trojan-tls-test.log" | sed 's/^/  /' || true
+      echo "  PASS: Trojan over TLS with a pinned certificate"
+    else
+      echo "  FAIL: Trojan over TLS"
+      cat "$TMP/trojan-tls-test.log" "$TMP/trojan-tls.log"
+      fail=1
+    fi
+
+    # And through the kernel, so the config plumbing for tls/sni/cert is
+    # exercised rather than only the backend. A *relay* node, and its own
+    # certificate to pin: the echo node above would echo the request back.
+    TDER2="$TMP/trojan-relay.der"
+    TTLSR=$(freeport)
+    "$BIN" -trojan -relay -tls-cert "$TDER2" "$TTLSR" >"$TMP/trojan-tls-relay.log" 2>&1 & TTLS_RELAY=$!
+    if wait_port "$TTLSR" && [ -s "$TDER2" ]; then
+      TTLSC=$(freeport)
+      printf 'listen=127.0.0.1:%s\nserver=Trojan,127.0.0.1,%s,shadowcore-trojan,,,tls\nsni=shadowcore.test\ncert=%s\n' \
+        "$TTLSC" "$TTLSR" "$TDER2" > "$TMP/trojan-tls-sc.txt"
+      target/debug/shadowcore -config "$TMP/trojan-tls-sc.txt" >"$TMP/trojan-tls-sc.log" 2>&1 & TTLS_PID=$!
+      if wait_port "$TTLSC"; then
+        # The inbound relay is one thread per direction, and a TLS session owns
+        # both, so a blocking read in one thread would hold the session while
+        # the other waits to write. It refuses with a reason instead of hanging;
+        # that refusal is the contract here, and the poll-driven relay (TUN
+        # mode) is what will carry TLS once it takes the inbound path too.
+        curl -sS --max-time 5 --socks5-hostname "127.0.0.1:$TTLSC" "http://127.0.0.1:$ORIGIN/" >/dev/null 2>&1
+        if grep -q 'needs the poll-driven relay' "$TMP/trojan-tls-sc.log"; then
+          echo "  PASS: the inbound relay refuses a TLS session with a precise reason"
+        else
+          echo "  FAIL: the inbound relay neither carried it nor said why"
+          cat "$TMP/trojan-tls-sc.log" "$TMP/trojan-tls-relay.log"
+          fail=1
+        fi
+      else
+        echo "  FAIL: shadowcore (trojan tls) did not start"; cat "$TMP/trojan-tls-sc.log"; fail=1
+      fi
+      kill $TTLS_PID 2>/dev/null; TTLS_PID=
+    else
+      echo "  FAIL: TLS relay node did not start"
+      cat "$TMP/trojan-tls-relay.log"
+      fail=1
+    fi
+    kill $TTLS_RELAY 2>/dev/null; TTLS_RELAY=
+  else
+    echo "  FAIL: the node did not write its certificate"
+    cat "$TMP/trojan-tls.log"
+    fail=1
+  fi
+else
+  echo "  FAIL: TLS trojan node did not start"
+  fail=1
+fi
+kill $TROJAN_TLS 2>/dev/null; TROJAN_TLS=
 
 if [ $fail -eq 0 ]; then
   echo "[interop] ALL PASS"

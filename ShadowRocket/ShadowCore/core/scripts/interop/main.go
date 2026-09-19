@@ -17,19 +17,27 @@ import (
 	"bufio"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -41,6 +49,63 @@ import (
 // It checks the credential and the command, then either echoes (so a test can
 // assert the framing) or relays to the address the client named. Plain TCP:
 // a real node speaks this inside TLS, and that wrap is not what is under test.
+// selfSignedCert mints a certificate for the node and returns it with its DER
+// form, so a client can pin exactly the certificate the server presents.
+func selfSignedCert(host string) (tls.Certificate, []byte, error) {
+	// Two certificates: a CA to pin, and the leaf it signs. webpki refuses a
+	// certificate that is both a CA and the end entity, which one self-signed
+	// certificate would be, so pinning a self-signed leaf does not work.
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	caTmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "shadowcore-interop-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDer, err := x509.CreateCertificate(rand.Reader, &caTmpl, &caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	leafTmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: host},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+		DNSNames:              []string{host},
+	}
+	leafDer, err := x509.CreateCertificate(rand.Reader, &leafTmpl, &caTmpl, &leafKey.PublicKey, caKey)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	keyDer, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	// The leaf first, then its issuer, so the client can build the chain to the
+	// pinned anchor.
+	chain := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDer}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDer})...,
+	)
+	cert, err := tls.X509KeyPair(chain, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDer}))
+	return cert, caDer, err
+}
+
 func trojanHash(password string) string {
 	sum := sha256.Sum224([]byte(password))
 	return hex.EncodeToString(sum[:])
@@ -368,9 +433,17 @@ func handle(conn net.Conn, master []byte, relay bool) error {
 func main() {
 	relay := false
 	trojan := false
+	tlsCertPath := ""
 	args := os.Args[1:]
 	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' {
 		switch args[0] {
+		case "-tls-cert":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-tls-cert needs a path")
+				os.Exit(2)
+			}
+			tlsCertPath = args[1]
+			args = args[1:]
 		case "-trojan":
 			trojan = true
 		case "-relay":
@@ -401,6 +474,20 @@ func main() {
 	kind := "shadowsocks method " + method
 	if trojan {
 		kind = "trojan"
+	}
+	if tlsCertPath != "" {
+		host := "shadowcore.test"
+		cert, der, err := selfSignedCert(host)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(tlsCertPath, der, 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}})
+		kind += " over TLS (cert " + host + ")"
 	}
 	fmt.Printf("listening %s %s\n", ln.Addr().String(), kind)
 	master := evpBytesToKey(password, keyLen)

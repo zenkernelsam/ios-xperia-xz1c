@@ -17,9 +17,11 @@
 use super::{Backend, Server};
 use crate::io_util::{Stream, TcpStreamBox};
 use crate::socks::encode_addr;
+use crate::tls;
 use sha2::{Digest, Sha224};
 use std::io::{self, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 
 /// CONNECT, the only command implemented here. `0x03` is UDP ASSOCIATE.
 pub const CMD_CONNECT: u8 = 0x01;
@@ -52,6 +54,10 @@ struct Trojan {
     host: String,
     port: u16,
     password: String,
+    /// When set, the request is spoken inside TLS, which is what a real node
+    /// expects. The anchor is pinned rather than taken from a bundled root
+    /// store, so a self-signed node can be used deliberately.
+    tls: Option<(String, String)>,
 }
 
 /// Registry entry: build from a node description.
@@ -62,10 +68,28 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     if srv.password.is_empty() {
         return Err("Trojan needs a password: the request is authenticated by its hash".into());
     }
+    let tls = if srv.tls {
+        if srv.cert.is_empty() {
+            return Err(
+                "Trojan over TLS needs a pinned certificate (cert= or \"cert\"); public roots \
+                 are not bundled yet"
+                    .into(),
+            );
+        }
+        let sni = if srv.sni.is_empty() {
+            srv.host.clone()
+        } else {
+            srv.sni.clone()
+        };
+        Some((sni, srv.cert.clone()))
+    } else {
+        None
+    };
     Ok(Box::new(Trojan {
         host: srv.host.clone(),
         port: srv.port,
         password: srv.password.clone(),
+        tls,
     }))
 }
 
@@ -79,12 +103,21 @@ impl Backend for Trojan {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let stream = TcpStream::connect((self.host.as_str(), self.port))?;
         stream.set_nodelay(true).ok();
-        // The head goes first, and the relay's first write of payload follows
-        // it on the same stream, which is exactly the wire layout.
-        let mut out = TcpStreamBox(stream);
+
+        // The head goes first, and the relay's first write of payload follows it
+        // on the same stream, which is exactly the wire layout. Over TLS the
+        // handshake is completed during dial, so the poll loop only ever sees a
+        // session that is ready to carry records.
+        let mut out: Box<dyn Stream> = match &self.tls {
+            Some((sni, cert)) => {
+                let roots = Arc::new(tls::pinned_roots(cert)?);
+                Box::new(tls::connect(stream, sni, roots)?)
+            }
+            None => Box::new(TcpStreamBox(stream)),
+        };
         out.write_all(&head)?;
         out.flush()?;
-        Ok(Box::new(out))
+        Ok(out)
     }
 }
 
@@ -100,6 +133,9 @@ mod tests {
             password: "shadowcore-trojan".into(),
             method: String::new(),
             forward: false,
+            tls: false,
+            sni: String::new(),
+            cert: String::new(),
         }
     }
 
@@ -173,6 +209,39 @@ mod tests {
         assert_eq!(&echo, b"ping", "the payload after the head did not arrive");
     }
 
+    /// Trojan as a real node speaks it: inside TLS, with the node's
+    /// certificate pinned. The Go node mints a self-signed certificate and
+    /// writes its DER out, so this pins exactly what the server presents.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn trojan_over_tls_reaches_the_go_server() {
+        use std::io::Read;
+
+        let addr = std::env::var("SHADOWCORE_TROJAN_TLS_INTEROP")
+            .expect("set SHADOWCORE_TROJAN_TLS_INTEROP=host:port (scripts/interop.sh does)");
+        let cert = std::env::var("SHADOWCORE_TROJAN_TLS_CERT").expect("cert path");
+        let (host, port) = addr.split_once(':').expect("host:port");
+
+        let mut s = node(host, port.parse().expect("port"));
+        s.tls = true;
+        s.cert = cert;
+        s.sni = "shadowcore.test".into();
+        let backend = new(&s).expect("backend");
+
+        let mut conn = backend.dial("example.com:443").expect("TLS dial");
+        conn.write_all(b"ping").expect("write");
+        conn.flush().expect("flush");
+
+        const BANNER: &[u8] = b"SHADOWCORE-TROJAN-OK";
+        let mut banner = [0u8; BANNER.len()];
+        conn.read_exact(&mut banner).expect("banner over TLS");
+        assert_eq!(&banner, BANNER);
+
+        let mut echo = [0u8; 4];
+        conn.read_exact(&mut echo).expect("echo over TLS");
+        assert_eq!(&echo, b"ping");
+    }
+
     #[test]
     fn the_backend_refuses_an_incomplete_node() {
         assert!(new(&node("127.0.0.1", 443)).is_ok());
@@ -182,5 +251,20 @@ mod tests {
         let mut s = node("127.0.0.1", 443);
         s.password = String::new();
         assert!(new(&s).err().expect("refused").contains("password"));
+    }
+
+    /// TLS without a pinned anchor is refused rather than silently downgraded
+    /// to a default trust store, which would be a different security promise
+    /// than the config asked for.
+    #[test]
+    fn tls_without_an_anchor_is_refused() {
+        let mut s = node("127.0.0.1", 443);
+        s.tls = true;
+        let e = new(&s).err().expect("refused");
+        assert!(e.contains("pinned certificate"), "got: {e}");
+
+        // With an anchor it builds, and the anchor is checked when dialling.
+        s.cert = "/nonexistent/node.der".into();
+        assert!(new(&s).is_ok());
     }
 }

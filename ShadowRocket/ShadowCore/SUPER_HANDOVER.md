@@ -170,10 +170,13 @@ ShadowCore/                       # ★ 自研内核
   另有 KAT：`aes-128/256-gcm` 的密钥/随机数/密文/标签由 **Go 标准库**生成（`scripts/kat/main.go`，可重跑），Rust 侧逐字节一致。
 - ⚠️ 诚实边界：`chacha20-ietf-poly1305` 的互通靠 Go `x/crypto`（已下载到本机 module cache），**没有**用 RFC 8439 官方向量单独核对；`aes-192-gcm`、`aez-384`、`lea-*-gcm`、`rabbit128-poly1305`、`deoxys-ii-256`、作者三个内部变体仍是 `pending()`（报"not implemented"），其中 aes-192 是 aes-gcm 未导出可用的 192 位别名所致。
 
-## 6c. U2（Trojan 请求帧）— 帧格式已完成并与独立实现互通 ✅（TLS 未接）
+## 6c. U2（Trojan 请求帧 + TLS）— 帧与 TLS 均与独立实现互通 ✅
 - `src/backend/trojan.rs`：请求为 `hex(SHA-224(password)) CRLF cmd(0x01) ATYP addr CRLF payload`，ATYP 直接复用 F1 的 `encode_addr`。
 - 证据：密码哈希钉在 `openssl dgst -sha224` 产出的值上；头部布局有逐字节测试（含 port 的 0xbb —— 用 `from_utf8_lossy` 会把它换成 U+FFFD 并让所有偏移错位，这个坑已写进 §9）。Go 侧新增 **Trojan 节点**（校验凭证与命令，可 echo 或 relay），`scripts/interop.sh` 两层全绿：帧格式 + **整机** `curl → SOCKS5 → Trojan → Go 节点 → origin`（配置里写 `server=Trojan,...`，注册表据此构建）。
-- ⚠️ **诚实边界**：这是**明文 TCP** 上的帧；真实节点在 **TLS** 之内通话，TLS 尚未接入（需要 rustls + 证书配置）。别把"互通"读成"能连真实付费节点"。
+- **TLS（`src/tls.rs`）**：rustls 0.23 + ring，`Server` 新增 `tls`/`sni`/`cert`（配置里是第 7 个 CSV 字段 + `sni=`/`cert=` 行）。证书策略是**钉住 CA**（首版刻意不接公共根库：基准/互通场景下更可复现），握手在 `connect` 内**同步完成**（`complete_io`），失败即报错而不是留个半开的会话。
+- TLS 证据：Go 节点现在**自己签 CA+叶子**（`IsCA=true` 的 CA 签 `IsCA=false` 的叶子，并把 CA DER 落盘供钉住）；`scripts/interop.sh` 一段断言帧层 TLS 互通（Trojan over TLS + 钉住证书），一段断言入站拒绝合同。
+- ⚠️ **诚实边界 1**：证书**钉 CA**，不是系统根库校验（`Other(OtherError(CaUsedAsEndEntity))` 那个坑：rustls 要求签名用的 CA 与叶子分开，Go 侧因此改成双证书）。
+- ⚠️ **诚实边界 2（重要，架构性）**：入站中继目前**不能承载 TLS 会话**。`inbound::pipe()` 是"每方向一线程"，而 TLS 是**一个对象同时持有两个方向**，一线程阻塞读会持锁让另一线程写不进去 → 死锁（不是"慢"）。因此新增 `Stream::shareable_across_threads()`（TLS 返回 false），`inbound::handle` 对这类后端**明确拒绝并打印原因**，而不是静默挂住；interop 里有一条断言这个拒绝合同。**解法**：把入站中继改成单线程 poll 驱动（两个方向在一处交错），即 `-tun-loopback` 之外再给个 poll 版 relay —— 这是下一步，也是让"TLS 后端 → 明文入站客户端"成立的唯一前提。真实部署里客户端本来也走 TLS 到服务端，所以这条边界不影响后端可用性，只影响"本机入站中继"这一用法。
 
 ## 7. 关键设计决策
 - 语言：Rust（≈C 性能、更强移植性；FFI 复用作者同款 C 库）。
@@ -197,8 +200,8 @@ ShadowCore/                       # ★ 自研内核
    "TUN→ShadowCore→出站" 与 "TUN→Xray/sing-box" 的同用例对比、3+ 次取中位。
 10. 上层（U 层）：~~U1 SS 全 AEAD~~：✅ 见 §6b（两个 cipher 与 Go 独立实现三层互通；KAT 由 Go 生成）。
     数据面装配（§6a）已通：TUN→栈→F5→后端、且加密链路已验证。
-    U2：Trojan 帧已完成（§6c，TLS 未接）；VMess/VLESS 未做。
-    余下 U 层：补 Trojan 的 TLS → VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+    U2：Trojan 帧 + **TLS** 已完成（§6c）；**入站 poll 中继未做**（TLS 后端无法走每方向一线程的中继，见 §6c 边界 2）；VMess/VLESS 未做。
+    余下 U 层：入站 poll 中继 → VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
     可立刻做的收尾：把 Tunnel 接进 CLI（配置驱动起 TUN 模式，需 root 才有真接口）；给 F9 的 bench 换成"经 cipher 的装配路径"口径。
     另可补：把 `cipher.rs` 里 `pending()` 的算法补齐（aes-192/aez/lea/rabbit/deoxys/内部变体）。
 - 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
@@ -231,8 +234,8 @@ ShadowCore/                       # ★ 自研内核
 - 排查"看起来卡死"时，先打印**各层队列深度**（两端 socket 的 txq/rxq、隧道自身持有量、EOF 标志）。本例四个队列全为 0 + 数据缺失 ⇒ 结论只能是"发出去但丢了"，而不是"卡住了"。
 - **对二进制帧做断言时别用 `from_utf8_lossy`**：非 UTF-8 字节（如端口 0xbb）会被替换成 3 字节 U+FFFD，后续所有偏移错位（Trojan 头测试因此空转一轮）。断言直接看 `&[u8]`。
 - **`cargo test` 的过滤串会互相撞名**：新增 `trojan_backend_reaches_the_go_server` 后被 SS 那段的 `reaches_the_go_server` 命中，于是拿 SS 节点跑 Trojan 测试（报"env 未设置"）。过滤器要写足前缀。
-- **曾经的一次偶发已按"不复现"结案**：某次运行只收到 HTTP 头、23 字节 body 丢失。为此写了同形状的压力测试（`stress_small_responses_through_the_go_node`，已并入 interop 门禁）：单轮 60 请求 × 5 轮 = **300 个响应全部完整、且所有流都正常回收（finished == rounds）**。staged-packet 修复后该形状不再复现，故记为"未解释但不复现"，而不是已知 bug。
-  ⚠️ 写这个测试时先踩了两次同类坑：**断言的阈值把响应头也算进 body 长度**（于是在收到头之后就提前收工，报出不存在的丢失）。教训与上面 lossy 字符串那条同源：**先怀疑量具，再怀疑被测**。
+- **曾经的一次"偶发丢包"已定性为量具问题，不是内核 bug**：某次运行只收到 HTTP 头、23 字节 body 缺失。真因是当时的隧道测试用 `received.len() >= BODY.len()` 当退出条件，而 **98 字节的响应头本身就比 body 长**，于是循环在 body 到达前就收工，报出一个不存在的丢失。两个测试现已改为**以响应标记为退出条件**（`tunnel.rs` 内有注释说明为何不能用字节数）。教训：**先怀疑量具，再怀疑被测** —— 与上面 lossy 字符串那条同源。
+  同形状的回归护栏：`stress_small_responses_through_the_go_node`（已并入 interop 门禁，单轮 60 请求 × 5 轮 = **300 个响应全部完整、且所有流都正常回收（finished == rounds）**）。staged-packet 修复后该形状未再出现，但真正的收口是上面那条退出条件。
 - RustCrypto 0.6 系 API 仍在变：`decrypt_in_place_detached` 属于 **`AeadInPlace` trait**，不 `use` 进作用域会报"no method named ..."；`encrypt_in_place_detached` 已 deprecated（用 `#[allow(deprecated)]` + 注释说明为何仍用它）。改这类代码时用**精确 Edit**，别用脆弱的字符串批量替换（本会话为此空转数轮）。
 - 用 `cargo test <filter>` 跑**需要特定测试装置**的用例时，filter 必须只命中该装置能服务的用例：用 echo 节点跑"relay 才有意义"的用例，失败原因是正确的（但浪费时间）。
 - 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。

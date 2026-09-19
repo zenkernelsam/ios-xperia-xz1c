@@ -18,6 +18,7 @@ mod net;
 mod queue;
 mod socks;
 mod stream;
+mod tls;
 mod tun;
 mod tunnel;
 

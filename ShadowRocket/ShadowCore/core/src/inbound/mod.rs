@@ -52,7 +52,19 @@ fn handle(c: TcpStream, backend: Arc<dyn Backend>, mode: Mode) -> std::io::Resul
         Err(_) => return Ok(()),
     };
     match backend.dial(&target) {
-        Ok(remote) => pipe(conn.into_stream(), remote),
+        Ok(remote) => {
+            if !remote.shareable_across_threads() {
+                // Better a precise refusal than a hang: this relay is one thread
+                // per direction, which a session that owns both cannot take.
+                eprintln!(
+                    "[shadowcore] {} needs the poll-driven relay (run as a TUN proxy); \
+                     refusing {target}",
+                    backend.name()
+                );
+                return Ok(());
+            }
+            pipe(conn.into_stream(), remote)
+        }
         Err(e) => eprintln!("[shadowcore] dial {target} via {} failed: {e}", backend.name()),
     }
     Ok(())

@@ -534,7 +534,12 @@ mod tests {
                 Ok(n) => received.extend_from_slice(&buf[..n]),
                 Err(_) => {}
             }
-            if received.len() >= BODY.len() || host.tcp(cli).state() == tcp::State::Closed {
+            // Exit on the marker, never on a byte count: the response head is
+            // longer than the body, so a count would stop before the body
+            // arrives and report a loss that is not there.
+            if String::from_utf8_lossy(&received).contains(BODY)
+                || host.tcp(cli).state() == tcp::State::Closed
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -578,6 +583,9 @@ mod tests {
                     password: "shadowcore-interop".into(),
                     method,
                     forward: false,
+                    tls: false,
+                    sni: String::new(),
+                    cert: String::new(),
                 })
                 .expect("Shadowsocks backend"),
         );
@@ -612,7 +620,12 @@ mod tests {
             if let Ok(n) = host.tcp(cli).recv_slice(&mut buf) {
                 received.extend_from_slice(&buf[..n]);
             }
-            if received.len() >= BODY.len() || host.tcp(cli).state() == tcp::State::Closed {
+            // Exit on the marker, never on a byte count: the response head is
+            // longer than the body, so a count would stop before the body
+            // arrives and report a loss that is not there.
+            if String::from_utf8_lossy(&received).contains(BODY)
+                || host.tcp(cli).state() == tcp::State::Closed
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -655,6 +668,9 @@ mod tests {
                             password: "shadowcore-interop".into(),
                             method,
                             forward: false,
+                            tls: false,
+                            sni: String::new(),
+                            cert: String::new(),
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -801,6 +817,9 @@ mod tests {
                             password: "shadowcore-interop".into(),
                             method,
                             forward: false,
+                            tls: false,
+                            sni: String::new(),
+                            cert: String::new(),
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -923,6 +942,9 @@ mod tests {
                     password: "shadowcore-interop".into(),
                     method,
                     forward: false,
+                    tls: false,
+                    sni: String::new(),
+                    cert: String::new(),
                 })
                 .expect("Shadowsocks backend"),
         );

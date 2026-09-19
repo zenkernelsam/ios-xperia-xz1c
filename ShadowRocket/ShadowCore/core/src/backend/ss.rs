@@ -377,6 +377,9 @@ mod tests {
             method: std::env::var("SHADOWCORE_SS_METHOD")
                 .unwrap_or_else(|_| "aes-256-gcm".into()),
             forward: false,
+            tls: false,
+            sni: String::new(),
+            cert: String::new(),
         }
     }
 
