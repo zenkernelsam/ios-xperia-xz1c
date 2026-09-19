@@ -231,7 +231,9 @@ mod tests {
             host: host.into(),
             port,
             password: "shadowcore-interop".into(),
-            method: "aes-256-gcm".into(),
+            // The script runs this per cipher family.
+            method: std::env::var("SHADOWCORE_SS_METHOD")
+                .unwrap_or_else(|_| "aes-256-gcm".into()),
             forward: false,
         }
     }

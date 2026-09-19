@@ -1006,6 +1006,9 @@ mod tests {
 
         let addr = std::env::var("SHADOWCORE_SS_INTEROP")
             .expect("set SHADOWCORE_SS_INTEROP=host:port (scripts/interop.sh does)");
+        // The script runs this once per cipher family, so both are checked
+        // against the Go side rather than only the first.
+        let method = std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into());
         let master = ss::evp_bytes_to_key(b"shadowcore-interop", 32);
 
         let mut tcp = std::net::TcpStream::connect(&addr).expect("connect to the Go server");
@@ -1016,7 +1019,7 @@ mod tests {
         let salt = vec![0x11u8; 32];
         let subkey = ss::subkey(&master, &salt, 32).expect("subkey");
         let mut sealer = ss::Sealer::new(
-            Dispatch::by_name("aes-256-gcm", &subkey).expect("cipher"),
+            Dispatch::by_name(&method, &subkey).expect("cipher"),
             salt,
         );
         let mut request = crate::socks::encode_addr("example.com:443").expect("encode");
@@ -1028,7 +1031,7 @@ mod tests {
         let mut server_salt = [0u8; 32];
         tcp.read_exact(&mut server_salt).expect("server salt");
         let server_subkey = ss::subkey(&master, &server_salt, 32).expect("server subkey");
-        let mut opener = ss::Opener::new(Dispatch::by_name("aes-256-gcm", &server_subkey).expect("cipher"));
+        let mut opener = ss::Opener::new(Dispatch::by_name(&method, &server_subkey).expect("cipher"));
 
         assert_eq!(
             read_record(&mut opener, &mut tcp),

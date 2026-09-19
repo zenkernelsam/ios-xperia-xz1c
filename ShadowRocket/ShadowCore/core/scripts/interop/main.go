@@ -26,6 +26,8 @@ import (
 	"net"
 	"os"
 	"strconv"
+
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 const (
@@ -33,6 +35,25 @@ const (
 	keyLen   = 32
 	tagLen   = 16
 )
+
+// method selects the AEAD, so the same framing is exercised over two cipher
+// families: one from Go's standard library, one from x/crypto.
+var method = "aes-256-gcm"
+
+func newAEAD(key []byte) (cipher.AEAD, error) {
+	switch method {
+	case "aes-256-gcm", "":
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		return cipher.NewGCM(block)
+	case "chacha20-ietf-poly1305":
+		return chacha20poly1305.New(key)
+	default:
+		return nil, fmt.Errorf("unsupported method %q", method)
+	}
+}
 
 func evpBytesToKey(pw string, n int) []byte {
 	var out, prev []byte
@@ -169,11 +190,7 @@ func handle(conn net.Conn, master []byte, relay bool) error {
 	if _, err := io.ReadFull(conn, salt); err != nil {
 		return fmt.Errorf("client salt: %w", err)
 	}
-	block, err := aes.NewCipher(hkdfSHA1(master, salt, "ss-subkey", keyLen))
-	if err != nil {
-		return err
-	}
-	rAEAD, err := cipher.NewGCM(block)
+	rAEAD, err := newAEAD(hkdfSHA1(master, salt, "ss-subkey", keyLen))
 	if err != nil {
 		return err
 	}
@@ -184,11 +201,7 @@ func handle(conn net.Conn, master []byte, relay bool) error {
 	if _, err := rand.Read(outSalt); err != nil {
 		return err
 	}
-	wBlock, err := aes.NewCipher(hkdfSHA1(master, outSalt, "ss-subkey", keyLen))
-	if err != nil {
-		return err
-	}
-	wAEAD, err := cipher.NewGCM(wBlock)
+	wAEAD, err := newAEAD(hkdfSHA1(master, outSalt, "ss-subkey", keyLen))
 	if err != nil {
 		return err
 	}
@@ -252,12 +265,25 @@ func handle(conn net.Conn, master []byte, relay bool) error {
 func main() {
 	relay := false
 	args := os.Args[1:]
-	if len(args) > 0 && args[0] == "-relay" {
-		relay = true
+	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' {
+		switch args[0] {
+		case "-relay":
+			relay = true
+		case "-method":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-method needs a value")
+				os.Exit(2)
+			}
+			method = args[1]
+			args = args[1:]
+		default:
+			fmt.Fprintf(os.Stderr, "unknown flag %s\n", args[0])
+			os.Exit(2)
+		}
 		args = args[1:]
 	}
 	if len(args) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: ss_server [-relay] <port>")
+		fmt.Fprintln(os.Stderr, "usage: ss_server [-relay] [-method <name>] <port>")
 		os.Exit(2)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:"+args[0])
@@ -266,7 +292,7 @@ func main() {
 		os.Exit(1)
 	}
 	// The port is printed so a caller using port 0 can discover it.
-	fmt.Printf("listening %s\n", ln.Addr().String())
+	fmt.Printf("listening %s method %s\n", ln.Addr().String(), method)
 	master := evpBytesToKey(password, keyLen)
 	for {
 		conn, err := ln.Accept()

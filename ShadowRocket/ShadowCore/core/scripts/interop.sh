@@ -2,11 +2,13 @@
 # U1 interop: does the Shadowsocks AEAD wire format interoperate with an
 # implementation that is not this one?
 #
-# The server is Go (standard library only, no code shared with the kernel), so
-# a pass means the salt, the HKDF subkey, the record boundaries and both nonce
-# counters match what a different SS implementation expects.
+# The server is Go (no code shared with the kernel), so a pass means the salt,
+# the HKDF subkey, the record boundaries and both nonce counters match what a
+# different SS implementation expects. Two cipher families are covered, which
+# also checks that the method dispatch picks the same primitive on both sides:
+# aes-256-gcm (Go standard library) and chacha20-ietf-poly1305 (x/crypto).
 #
-# Three levels run:
+# Three levels run per method:
 #   - interops_with_the_go_shadowsocks_server: the framing directly
 #   - ss_backend_reaches_the_go_server: through the Shadowsocks backend, so salt
 #     generation and the address header are covered too
@@ -34,50 +36,63 @@ wait_port() {
 
 echo "[interop] build the Go server"
 ( cd scripts/interop && go build -o "$BIN" . ) || { echo "  FAIL: go build"; exit 1; }
-
-PORT=$(freeport)
-"$BIN" "$PORT" >"$TMP/server.log" 2>&1 & SRV=$!
-wait_port "$PORT" || { echo "  FAIL: server did not start"; exit 1; }
-
-echo "[interop] Rust client <-> Go server (framing and backend) on 127.0.0.1:$PORT"
-# A filter matching both test names; cargo's exit status decides the result,
-# because grepping its output would report success on a failing run.
-LOG="$TMP/test.log"
-if ! SHADOWCORE_SS_INTEROP="127.0.0.1:$PORT" cargo test --quiet the_go -- --ignored --nocapture >"$LOG" 2>&1; then
-  echo "[interop] FAIL"
-  cat "$LOG"
-  cat "$TMP/server.log"
-  exit 1
-fi
-grep -E '^test result' "$LOG" | sed 's/^/  /' || true
-echo "[interop] PASS - the Go server decrypted and re-encrypted our records"
-grep -E 'target|echoed' "$TMP/server.log" | sed 's/^/  server: /' || true
-
-# ---- the whole kernel, over SS ---------------------------------------------
-echo "[interop] full path: curl -> SOCKS5 -> shadowcore -> SS AEAD -> Go node -> origin"
 cargo build --quiet || { echo "  FAIL: cargo build"; exit 1; }
+
 ORIGIN=$(freeport)
 mkdir -p "$TMP/www"; echo "SHADOWCORE_SS_OK" > "$TMP/www/index.html"
 ( cd "$TMP/www" && exec python3 -m http.server "$ORIGIN" >/dev/null 2>&1 ) & HTTP=$!
 wait_port "$ORIGIN" || { echo "  FAIL: origin did not start"; exit 1; }
 
-RELAY=$(freeport)
-"$BIN" -relay "$RELAY" >"$TMP/relay.log" 2>&1 & RELAY_PID=$!
-wait_port "$RELAY" || { echo "  FAIL: relay did not start"; exit 1; }
+fail=0
+for METHOD in aes-256-gcm chacha20-ietf-poly1305; do
+  echo "[interop] === $METHOD ==="
 
-SCPORT=$(freeport)
-printf 'listen=127.0.0.1:%s\nserver=Shadowsocks,127.0.0.1,%s,shadowcore-interop,aes-256-gcm\n' \
-  "$SCPORT" "$RELAY" > "$TMP/sc.txt"
-target/debug/shadowcore -config "$TMP/sc.txt" >"$TMP/sc.log" 2>&1 & SC=$!
-wait_port "$SCPORT" || { echo "  FAIL: shadowcore did not start"; cat "$TMP/sc.log"; exit 1; }
+  # ---- 1+2: framing and backend, against the echo server -------------------
+  PORT=$(freeport)
+  "$BIN" -method "$METHOD" "$PORT" >"$TMP/server-$METHOD.log" 2>&1 & SRV=$!
+  wait_port "$PORT" || { echo "  FAIL: server did not start"; fail=1; continue; }
 
-BODY=$(curl -sS --max-time 10 --socks5-hostname "127.0.0.1:$SCPORT" "http://127.0.0.1:$ORIGIN/" 2>&1)
-if [ "$BODY" = "SHADOWCORE_SS_OK" ]; then
-  echo "[interop] PASS - the origin's response came back through the SS tunnel"
-  grep -E 'relay' "$TMP/relay.log" | sed 's/^/  server: /' || true
+  LOG="$TMP/test-$METHOD.log"
+  if SHADOWCORE_SS_INTEROP="127.0.0.1:$PORT" SHADOWCORE_SS_METHOD="$METHOD" \
+     cargo test --quiet the_go -- --ignored --nocapture >"$LOG" 2>&1; then
+    grep -E '^test result' "$LOG" | sed 's/^/  /' || true
+    echo "  PASS: framing + backend against the Go server"
+    grep -E 'target|echoed' "$TMP/server-$METHOD.log" | sed 's/^/    server: /' || true
+  else
+    echo "  FAIL: framing + backend"
+    cat "$LOG"
+    cat "$TMP/server-$METHOD.log"
+    fail=1
+  fi
+  kill $SRV 2>/dev/null; SRV=
+
+  # ---- 3: the whole kernel over this cipher --------------------------------
+  RELAY=$(freeport)
+  "$BIN" -relay -method "$METHOD" "$RELAY" >"$TMP/relay-$METHOD.log" 2>&1 & RELAY_PID=$!
+  wait_port "$RELAY" || { echo "  FAIL: relay did not start"; fail=1; continue; }
+
+  SCPORT=$(freeport)
+  printf 'listen=127.0.0.1:%s\nserver=Shadowsocks,127.0.0.1,%s,shadowcore-interop,%s\n' \
+    "$SCPORT" "$RELAY" "$METHOD" > "$TMP/sc-$METHOD.txt"
+  target/debug/shadowcore -config "$TMP/sc-$METHOD.txt" >"$TMP/sc-$METHOD.log" 2>&1 & SC=$!
+  wait_port "$SCPORT" || { echo "  FAIL: shadowcore did not start"; cat "$TMP/sc-$METHOD.log"; fail=1; continue; }
+
+  BODY=$(curl -sS --max-time 10 --socks5-hostname "127.0.0.1:$SCPORT" "http://127.0.0.1:$ORIGIN/" 2>&1)
+  if [ "$BODY" = "SHADOWCORE_SS_OK" ]; then
+    echo "  PASS: curl -> SOCKS5 -> SS AEAD -> Go node -> origin"
+    grep -E 'relay' "$TMP/relay-$METHOD.log" | sed 's/^/    server: /' || true
+  else
+    echo "  FAIL: full path returned '$BODY'"
+    echo "    --- shadowcore ---"; cat "$TMP/sc-$METHOD.log"
+    echo "    --- relay ---"; cat "$TMP/relay-$METHOD.log"
+    fail=1
+  fi
+  kill $RELAY_PID $SC 2>/dev/null; RELAY_PID=; SC=
+done
+
+if [ $fail -eq 0 ]; then
+  echo "[interop] ALL PASS"
 else
-  echo "[interop] FAIL: got '$BODY'"
-  echo "  --- shadowcore ---"; cat "$TMP/sc.log"
-  echo "  --- relay ---"; cat "$TMP/relay.log"
-  exit 1
+  echo "[interop] FAILURES"
 fi
+exit $fail
