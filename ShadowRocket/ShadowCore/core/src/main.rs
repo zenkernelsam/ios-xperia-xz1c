@@ -178,32 +178,15 @@ fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> !
         tun_cfg.port,
         backend.name()
     );
-    let fd = dev.raw_fd();
     let mut tunnel =
         tunnel::Tunnel::new(dev, tun_cfg.address, tun_cfg.prefix, backend, tun_cfg.port);
     loop {
         tunnel.poll();
-        // Block until the device has work, with a bound so timers and the far
-        // side of each flow are serviced even when no packet arrives. Putting
-        // the flow descriptors in the same poll set is the next step; today the
-        // timeout is what keeps latency bounded.
-        match fd {
-            Some(fd) => wait_readable(fd, 10),
-            None => std::thread::sleep(std::time::Duration::from_millis(1)),
-        }
-    }
-}
-
-/// Block until `fd` is readable or the timeout passes.
-fn wait_readable(fd: std::os::fd::RawFd, timeout_ms: i32) {
-    let mut p = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // A failure here just means the loop runs once more; it is not fatal.
-    unsafe {
-        libc::poll(&mut p, 1, timeout_ms);
+        // Wait on the device *and* every flow's far side. Waiting on the device
+        // alone would leave flow events to be discovered by the timeout, which
+        // would put the timeout under every response's latency. The bound is
+        // still there for the timers.
+        tunnel.wait(10);
     }
 }
 

@@ -121,6 +121,63 @@ impl<D: TunDevice> Tunnel<D> {
         self.net.raw_fd()
     }
 
+    /// Everything one turn of the loop should wait on: the device, plus each
+    /// flow's far side.
+    ///
+    /// Waiting on the device alone would leave every flow event to be found by
+    /// the timeout, which puts a floor under latency equal to that timeout. The
+    /// author's engine keeps one poll set per component, and this is the same
+    /// idea: the descriptor is ready exactly when a flow has something to move.
+    #[cfg(unix)]
+    pub fn poll_set(&self) -> Vec<libc::pollfd> {
+        let mut fds = Vec::with_capacity(1 + self.flows.len());
+        if let Some(fd) = self.net.raw_fd() {
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        for flow in &self.flows {
+            if let Some(fd) = flow.remote.raw_fd() {
+                let mut events: libc::c_short = 0;
+                if !flow.remote_eof {
+                    events |= libc::POLLIN;
+                }
+                // Writable is worth waiting for only when we owe the far side
+                // bytes; otherwise a nearly always-writable socket spins.
+                if flow.to_client_off < flow.to_client.len() || flow.remote.wants_write() {
+                    events |= libc::POLLOUT;
+                }
+                if events != 0 {
+                    fds.push(libc::pollfd {
+                        fd,
+                        events,
+                        revents: 0,
+                    });
+                }
+            }
+        }
+        fds
+    }
+
+    /// Block until the device or a flow has work, or `max_ms` passes.
+    ///
+    /// `max_ms` is a bound for the timers, not the mechanism: readiness is what
+    /// normally ends the wait.
+    #[cfg(unix)]
+    pub fn wait(&self, max_ms: i32) {
+        let mut fds = self.poll_set();
+        if fds.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(max_ms as u64));
+            return;
+        }
+        // A failure here only means the loop runs once more; it is not fatal.
+        unsafe {
+            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, max_ms);
+        }
+    }
+
     /// Flows currently being relayed.
     pub fn flows(&self) -> usize {
         self.flows.len()
@@ -516,6 +573,21 @@ mod tests {
 
         let request = format!("GET / HTTP/1.0\r\nHost: {origin}\r\nConnection: close\r\n\r\n");
         assert!(host.tcp(cli).send_slice(request.as_bytes()).unwrap() > 0);
+
+        // The wait set has to include the flow's far side, or a response could
+        // only be noticed when the timeout expired - a floor under every
+        // response's latency. The device has no descriptor here (in-memory), so
+        // the only entries are the flows' sockets. Two turns, because the
+        // tunnel adopts the connection and dials on the first one.
+        for _ in 0..2 {
+            tunnel.poll();
+            host.poll();
+        }
+        let set = tunnel.poll_set();
+        assert!(
+            set.iter().any(|p| p.events & libc::POLLIN != 0),
+            "the flow's descriptor is missing: {set:?}"
+        );
 
         let mut received = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);

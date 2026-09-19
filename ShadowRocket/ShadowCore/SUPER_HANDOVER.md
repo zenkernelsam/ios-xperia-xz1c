@@ -161,6 +161,7 @@ ShadowCore/                       # ★ 自研内核
 - **修掉一个真 bug（由上面这个 bench 暴露）**：`Device::receive` 同时发 RxToken 和 TxToken，而 TxToken 正是 smoltcp 用来发 ACK 的；若此时已有"被设备拒绝而暂存"的包，ACK 会**覆盖**暂存包 → **静默丢包**，只能靠 TCP RTO 重传（表现为上传 bench 时快时慢地卡住）。现在：暂存包先冲，冲不掉就不取新包、也不发 token，双向都不丢；`TunLink` 还计数 refused 以便区分背压与丢失。修复后上传 bench 8/8 通过（此前 4/6）。
   ⚠️ 这不是测试替身问题：真 utun 的 write 同样会 EAGAIN，封装层必须报"现在不能发"而不是吞掉错误。
 - **已做的热路径优化**：AEAD 增加 `open_detached`/`seal_detached`（原地加解密），记录不再为"载荷 + 解密输出/密文输出"分配 Vec，长度记录改用栈数组，SS 流的两端都就地操作。⚠️ 写方向（seal）**无实测**：`bench_tunnel` 是下载方向，seal 只承载那个小请求；要测上传得再加一个 origin 收数据的 bench。
+- **TUN 等待集不再是"只看设备 + 靠超时"**（`Tunnel::poll_set()` / `wait()`）：原先 `run_tun` 只 poll TUN 设备的 fd，流上的事件只能等 10ms 超时被发现 —— 那等于给**每个响应**压了一层 10ms 延迟地板（作者的做法是每组件一个 poll 集）。现在等待集 = 设备 fd + **每条流的远端 fd**（`POLLIN` 到远端 EOF 为止；只在**确实欠它字节**或 `wants_write()` 时才加 `POLLOUT`，否则几乎总是可写的 socket 会空转），超时退回为"定时器的上界"而非机制。测试断言等待集里含该流的 fd（`a_flow_crosses_the_stack_to_a_real_origin`）。⚠️ 诚实边界：**真机 utun 上的延迟改善未实测**（需 root），单测验证的是"等待集确实包含流 fd"这一机制。
 - 验收（**免 root、免外部服务**）：
   - `tunnel::a_flow_crosses_the_stack_to_a_real_origin`：对端栈请求真实 origin 地址 → Tunnel 接受并拨号 → HTTP 响应头+体原样穿回。
   - `tunnel::two_flows_do_not_share_state`：两条流并发（顺序握手，见上限制），共用缓冲/句柄错乱会失败而不是侥幸通过。
@@ -249,8 +250,8 @@ ShadowCore/                       # ★ 自研内核
     余下 U 层：VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
     **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
     → **下一步优先**：把"每连接一个 poll 线程"升级为**所有连接共用的事件循环**（一个线程轮询全部连接），这才是 F6/§4.8 的本意，也是剩余扩展差距的收口点。
-    可立刻做的收尾：把 Tunnel 接进 CLI（配置驱动起 TUN 模式，需 root 才有真接口）；给 F9 的 bench 换成"经 cipher 的装配路径"口径。
-    另可补：把 `cipher.rs` 里 `pending()` 的算法补齐（aes-192/aez/lea/rabbit/deoxys/内部变体）。
+    可立刻做的收尾：把 `cipher.rs` 里 `pending()` 的算法补齐（aez/lea/rabbit/deoxys/内部变体；aes-192 见 §6b，卡在 ring 没有 192 位 GCM）。
+    ⚠️ 修正一条旧说法：**Tunnel 早已接进 CLI**（`-config` 带 tun 段 → `run_tun()` 建真 utun 并跑 Tunnel 循环），不需要再"接"。真正待补的是**root 下的一次真机验收**（`sudo target/debug/shadowcore -config <含 tun 段的配置>` 或 `-tun-selftest`），以及由它才能得出的三内核真 TUN 对比。
 - 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
 
 ## 9. 已踩过的坑（避免重犯）
