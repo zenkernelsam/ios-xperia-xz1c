@@ -14,6 +14,33 @@
 
 use crate::backend::Server;
 use std::fs;
+use std::net::Ipv4Addr;
+
+/// TUN mode: intercept traffic on a device instead of listening on a socket.
+///
+/// Creating the interface needs root (or a VpnService fd), so this is opt-in
+/// through the config rather than the default.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TunConfig {
+    /// Address the stack answers on, and the address the peer route points at.
+    pub address: Ipv4Addr,
+    #[serde(default = "default_prefix")]
+    pub prefix: u8,
+    /// Port to intercept. One smoltcp socket serves one connection, so the
+    /// listener is bound to a specific port rather than to all of them.
+    #[serde(default = "default_tun_port")]
+    pub port: u16,
+    /// Interface unit; 0 lets the OS pick the next free one.
+    #[serde(default)]
+    pub unit: u32,
+}
+
+fn default_prefix() -> u8 {
+    24
+}
+fn default_tun_port() -> u16 {
+    80
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Config {
@@ -21,6 +48,9 @@ pub struct Config {
     pub listen: String,
     #[serde(default)]
     pub servers: Vec<Server>,
+    /// When set, run as a TUN proxy instead of a listening proxy.
+    #[serde(default)]
+    pub tun: Option<TunConfig>,
 }
 
 fn default_listen() -> String {
@@ -32,19 +62,33 @@ impl Default for Config {
         Config {
             listen: default_listen(),
             servers: vec![Server::default()],
+            tun: None,
         }
     }
 }
 
 impl Config {
-    /// Fill in what a config may legitimately omit.
-    fn normalise(&mut self) {
+    /// Fill in what a config may legitimately omit, and reject what it must not
+    /// get wrong. Checking here covers both the key=value and the JSON form.
+    fn normalise(&mut self) -> Result<(), String> {
         if self.listen.is_empty() {
             self.listen = default_listen();
         }
         if self.servers.is_empty() {
             self.servers.push(Server::default());
         }
+        if let Some(tun) = &self.tun {
+            if tun.prefix > 32 {
+                return Err(format!(
+                    "tun prefix {} is not a valid IPv4 prefix length",
+                    tun.prefix
+                ));
+            }
+            if tun.address.is_unspecified() {
+                return Err("tun needs a concrete address".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -61,7 +105,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
     } else {
         parse_pairs(text)?
     };
-    cfg.normalise();
+    cfg.normalise()?;
     Ok(cfg)
 }
 
@@ -82,6 +126,39 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
         match k.trim() {
             "listen" => cfg.listen = v.trim().to_string(),
             "server" => cfg.servers.push(parse_server(v.trim())),
+            // tun=<address>/<prefix>
+            "tun" => {
+                let (addr, prefix) = v.trim().split_once('/').unwrap_or((v.trim(), "24"));
+                let address: Ipv4Addr = addr
+                    .parse()
+                    .map_err(|_| format!("bad tun address {addr:?}"))?;
+                let prefix: u8 = prefix.parse().map_err(|_| format!("bad tun prefix {prefix:?}"))?;
+                let mut tun = cfg.tun.unwrap_or(TunConfig {
+                    address,
+                    prefix,
+                    port: default_tun_port(),
+                    unit: 0,
+                });
+                tun.address = address;
+                tun.prefix = prefix;
+                cfg.tun = Some(tun);
+            }
+            "tun_port" => {
+                let port: u16 = v.trim().parse().map_err(|_| format!("bad tun_port {v:?}"))?;
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tun_port needs a tun= line first".to_string())?;
+                tun.port = port;
+                cfg.tun = Some(tun);
+            }
+            "tun_unit" => {
+                let unit: u32 = v.trim().parse().map_err(|_| format!("bad tun_unit {v:?}"))?;
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tun_unit needs a tun= line first".to_string())?;
+                tun.unit = unit;
+                cfg.tun = Some(tun);
+            }
             other => return Err(format!("unknown key: {other}")),
         }
     }
@@ -197,6 +274,7 @@ mod tests {
     fn json_round_trips_through_gen_config() {
         let before = Config {
             listen: "127.0.0.1:1080".into(),
+            tun: None,
             servers: vec![
                 Server::default(),
                 Server {
@@ -216,6 +294,34 @@ mod tests {
         assert_eq!(after.servers[1].kind, "Trojan");
         assert_eq!(after.servers[1].port, 443);
         assert!(after.servers[1].forward);
+    }
+
+    #[test]
+    fn tun_mode_parses_from_both_formats() {
+        let c = parse("tun=10.9.0.2/24\ntun_port=443\ntun_unit=3\n").unwrap();
+        let tun = c.tun.expect("tun config");
+        assert_eq!(tun.address, Ipv4Addr::new(10, 9, 0, 2));
+        assert_eq!(tun.prefix, 24);
+        assert_eq!(tun.port, 443);
+        assert_eq!(tun.unit, 3);
+
+        // JSON takes the same shape, and the defaults fill in the rest.
+        let c = parse(r#"{"tun":{"address":"10.9.0.2"}}"#).unwrap();
+        let tun = c.tun.expect("tun config");
+        assert_eq!(tun.prefix, 24);
+        assert_eq!(tun.port, 80);
+        assert_eq!(tun.unit, 0);
+
+        // A listening proxy has no tun section at all.
+        assert!(parse("listen=127.0.0.1:1080\n").unwrap().tun.is_none());
+    }
+
+    #[test]
+    fn tun_notation_errors_are_reported() {
+        assert!(parse("tun=not-an-address\n").is_err());
+        assert!(parse("tun=10.9.0.2/99\n").is_err());
+        // A tun_port without a tun address has nothing to attach to.
+        assert!(parse("tun_port=443\n").is_err());
     }
 
     #[test]

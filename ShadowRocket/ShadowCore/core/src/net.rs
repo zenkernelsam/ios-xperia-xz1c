@@ -68,6 +68,11 @@ impl<D: TunDevice> TunLink<D> {
     pub fn refused(&self) -> usize {
         self.refused
     }
+
+    /// The device's descriptor, so a caller can wait on it rather than spin.
+    pub fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.dev.raw_fd()
+    }
 }
 
 impl<D: TunDevice> Device for TunLink<D> {

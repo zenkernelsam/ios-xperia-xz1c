@@ -33,7 +33,7 @@ use crate::stream::Stream as StreamFsm;
 use crate::tun::TunDevice;
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -112,9 +112,15 @@ impl<D: TunDevice> Tunnel<D> {
         }
     }
 
-    /// The stack underneath, for tests and for the event loop's raw fd.
+    /// The stack underneath, for tests.
     pub fn net(&mut self) -> &mut Net<D> {
         &mut self.net
+    }
+
+    /// The TUN device's descriptor, so the caller can block on it instead of
+    /// polling in a spin. `None` for the in-memory devices tests use.
+    pub fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.net.raw_fd()
     }
 
     /// Flows currently being relayed.

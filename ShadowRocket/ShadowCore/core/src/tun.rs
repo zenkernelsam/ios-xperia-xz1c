@@ -112,6 +112,29 @@ pub fn open(_unit: u32) -> io::Result<Box<dyn TunDevice>> {
     ))
 }
 
+/// A boxed device is still a device: the platform is chosen at runtime, so the
+/// caller has a `Box<dyn TunDevice>` to hand to the stack.
+impl TunDevice for Box<dyn TunDevice> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+    fn recv(&mut self) -> io::Result<&[u8]> {
+        (**self).recv()
+    }
+    fn recv_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        (**self).recv_into(dst)
+    }
+    fn send(&mut self, pkt: &[u8]) -> io::Result<()> {
+        (**self).send(pkt)
+    }
+    fn raw_fd(&self) -> Option<RawFd> {
+        (**self).raw_fd()
+    }
+    fn set_nonblocking(&mut self, on: bool) -> io::Result<()> {
+        (**self).set_nonblocking(on)
+    }
+}
+
 /// Darwin utun: a PF_SYSTEM control socket bound to `com.apple.net.utun_control`.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod utun {

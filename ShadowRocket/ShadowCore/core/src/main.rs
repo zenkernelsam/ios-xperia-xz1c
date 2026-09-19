@@ -128,6 +128,11 @@ fn main() {
         }
     };
 
+    // TUN mode: intercept a port on a device instead of listening on a socket.
+    if let Some(tun_cfg) = cfg.tun.clone() {
+        run_tun(&tun_cfg, backend);
+    }
+
     let mode = inbound::Mode::Mixed;
     let listener = match TcpListener::bind(&cfg.listen) {
         Ok(l) => l,
@@ -142,6 +147,61 @@ fn main() {
         backend.name()
     );
     inbound::serve(listener, backend, mode);
+}
+
+/// Run as a TUN proxy: packets arrive on the device, smoltcp terminates TCP,
+/// and each flow is relayed through the configured backend.
+///
+/// Never returns: the loop owns the device until the process is stopped.
+fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> ! {
+    let dev = match tun::open(tun_cfg.unit) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("tun-selftest: open failed: {e}");
+            eprintln!("hint: creating a TUN interface requires root (or a VpnService fd), retry with sudo");
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "shadowcore {VERSION} tun {} = {}/{} intercepting port {} -> backend {}",
+        dev.name(),
+        tun_cfg.address,
+        tun_cfg.prefix,
+        tun_cfg.port,
+        backend.name()
+    );
+    let fd = dev.raw_fd();
+    let mut tunnel = tunnel::Tunnel::new(
+        dev,
+        tun_cfg.address,
+        tun_cfg.prefix,
+        backend,
+        tun_cfg.port,
+    );
+    loop {
+        tunnel.poll();
+        // Block until the device has work, with a bound so timers and the far
+        // side of each flow are serviced even when no packet arrives. Putting
+        // the flow descriptors in the same poll set is the next step; today the
+        // timeout is what keeps latency bounded.
+        match fd {
+            Some(fd) => wait_readable(fd, 10),
+            None => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+}
+
+/// Block until `fd` is readable or the timeout passes.
+fn wait_readable(fd: std::os::fd::RawFd, timeout_ms: i32) {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // A failure here just means the loop runs once more; it is not fatal.
+    unsafe {
+        libc::poll(&mut p, 1, timeout_ms);
+    }
 }
 
 /// F2 acceptance: bring up a TUN device and read one IP packet.

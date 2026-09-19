@@ -518,7 +518,7 @@ impl Dispatch {
 /// in little-endian. The master key is OpenSSL's EVP_BytesToKey(MD5) of the
 /// password, which is what the author's nodes and every SS implementation use.
 pub mod ss {
-    use super::{Aead, Dispatch};
+    use super::Dispatch;
     use hkdf::Hkdf;
     use md5::{Digest, Md5};
     use sha1::Sha1;
