@@ -90,6 +90,8 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   // 引擎的 tTVPMouseButton：mbLeft=0 / mbRight=1 / mbMiddle=2。
   final Set<int> _activePointers = <int>{};
   bool _twoFingerTap = false;
+  bool _ctrlHeld = false;
+  int _currentButton = 0;
   bool _booting = true;
   String _bootNote = '正在定位游戏资源…';
   String _migrateNote = '';
@@ -307,7 +309,17 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           onPointerDown: (event) {
             _activePointers.add(event.pointer);
             if (_activePointers.length >= 2) _twoFingerTap = true;
-            unawaited(_engine.pointerDown(event.localPosition, size));
+            // 触控板/鼠标的真右键：Flutter 用 buttons 位标记（不是多指），
+            // 若不看它就会被当成左键 —— 这正是“右键没反应”的原因。
+            // 0x02 = kSecondaryMouseButton（用数值以免引入额外 import）。
+            _currentButton = (event.buttons & 0x02) != 0 ? 1 : 0;
+            // 三指按住 = Ctrl（快进）。按下时发一次 KeyDown，全部松下再发 KeyUp。
+            if (_activePointers.length >= 3 && !_ctrlHeld) {
+              _ctrlHeld = true;
+              unawaited(_engine.sendCtrl(true));
+            }
+            unawaited(_engine.pointerDown(event.localPosition, size,
+                button: _currentButton));
           },
           onPointerMove: (event) =>
               unawaited(_engine.pointerMove(event.localPosition, size)),
@@ -315,15 +327,24 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
             final twoFinger = _twoFingerTap;
             _activePointers.remove(event.pointer);
             if (_activePointers.isEmpty) _twoFingerTap = false;
-            unawaited(_engine.pointerUp(event.localPosition, size));
+            if (_activePointers.length < 3 && _ctrlHeld) {
+              _ctrlHeld = false;
+              unawaited(_engine.sendCtrl(false));
+            }
+            unawaited(_engine.pointerUp(event.localPosition, size,
+                button: _currentButton));
             // 双指轻点：等全部手抬起后再补发右键，避免单指被误判
-            if (twoFinger && _activePointers.isEmpty) {
+            if (twoFinger && _activePointers.isEmpty && _currentButton == 0) {
               unawaited(_engine.sendRightClick(event.localPosition, size));
             }
           },
           onPointerCancel: (event) {
             _activePointers.remove(event.pointer);
             if (_activePointers.isEmpty) _twoFingerTap = false;
+            if (_activePointers.length < 3 && _ctrlHeld) {
+              _ctrlHeld = false;
+              unawaited(_engine.sendCtrl(false));
+            }
           },
           child: FittedBox(
             fit: BoxFit.contain,

@@ -80,6 +80,13 @@ class EngineController extends ChangeNotifier {
   int? _textureId;
   int _surfaceWidth = 1280;
   int _surfaceHeight = 720;
+  // 尺寸稳定性判定：新尺寸需连续出现若干帧才采纳，避免「逐帧振荡」导致
+  // 纹理反复重建 + 坐标基准翻转（真机日志实测：2096x1179 ⇄ 2048x1024 来回跳）。
+  int _pendingWidth = 0;
+  int _pendingHeight = 0;
+  int _pendingSizeFrames = 0;
+  /// 上一次**真正上屏**的帧序号：用于跳过“引擎没出新帧”的空转（省下 8MB/帧）。
+  int _lastRenderedSerial = -1;
   FramePath _framePath = FramePath.unknown;
   Timer? _tickTimer;
   bool _tickInFlight = false;
@@ -435,14 +442,74 @@ class EngineController extends ChangeNotifier {
             }
             return;
           }
-          // 引擎可能按自己的逻辑分辨率出帧，这里以它为准修正坐标换算基准
+          // 引擎可能按自己的逻辑分辨率出帧，这里以它为准修正坐标换算基准。
+          //
+          // ★ 关键（真机日志实测）：引擎会在两种尺寸间**逐帧振荡**
+          //   （2096x1179 ⇄ 2048x1024，见日志“已采纳并重建纹理”刷屏），
+          //   若每帧都采纳，就会：① 每帧重建纹理（浪费）② 坐标基准每帧翻转
+          //   → 点击落到隔壁按钮（点 graphic 命中 config）。
+          //   所以要求新尺寸**连续出现 _sizeStableNeeded 帧**才采纳。
+          const sizeStableNeeded = 8;
           if (desc.width != _surfaceWidth || desc.height != _surfaceHeight) {
-            DLog.i('engine', '引擎出帧尺寸 ${desc.width}x${desc.height} '
-                '与请求的 $_surfaceWidth x $_surfaceHeight 不同，已以其为准');
-            _surfaceWidth = desc.width;
-            _surfaceHeight = desc.height;
-            notifyListeners();
+            if (_pendingWidth == desc.width && _pendingHeight == desc.height) {
+              _pendingSizeFrames++;
+            } else {
+              _pendingWidth = desc.width;
+              _pendingHeight = desc.height;
+              _pendingSizeFrames = 1;
+            }
+            if (_pendingSizeFrames >= sizeStableNeeded) {
+              DLog.i('engine', '引擎出帧尺寸稳定为 ${desc.width}x${desc.height} '
+                  '（连续 $_pendingSizeFrames 帧）—— 采纳并重建纹理');
+              _surfaceWidth = desc.width;
+              _surfaceHeight = desc.height;
+              _pendingSizeFrames = 0;
+              // ★ 关键修正（源码注释为据）：engine_controller 上方写着
+              //   “设定逻辑分辨率（引擎按这个尺寸合成画面；**输入坐标也用它**）”——
+              //   即引擎的**输入坐标系**就是我们请求的这个尺寸。
+              //   之前只把本地基准改成出帧尺寸、却不告知引擎，于是两边不一致 →
+              //   点击整体偏移（点 title 命中 skip）。这里把它**回设给引擎**，
+              //   使“输入空间”与“映射基准”始终一致。
+              try {
+                final r = await _bridge.engineSetSurfaceSize(
+                  width: _surfaceWidth,
+                  height: _surfaceHeight,
+                );
+                DLog.i('engine', '已同步输入坐标空间：engine_set_surface_size'
+                    '($_surfaceWidth, $_surfaceHeight) 返回=$r');
+              } catch (err) {
+                DLog.w('engine', '同步输入坐标空间失败（$err）—— 点击可能偏移');
+              }
+              // 平台纹理尺寸在创建时固定，尺寸变了必须重建，
+              // 否则把新尺寸像素塞进旧纹理 → 画面挤压/错位。
+              if (_framePath == FramePath.cpuReadback && _textureId != null) {
+                final int oldId = _textureId!;
+                final newId = await _bridge.createTexture(
+                  width: _surfaceWidth,
+                  height: _surfaceHeight,
+                );
+                if (newId != null) {
+                  _textureId = newId;
+                  try {
+                    await _bridge.disposeIOSurfaceTexture(textureId: oldId);
+                  } catch (err) {
+                    DLog.w('engine', '旧纹理回收失败（$err）—— 仅影响内存占用');
+                  }
+                } else {
+                  DLog.w('engine', '重建纹理失败，仍用旧尺寸纹理 —— 画面可能错位');
+                }
+              }
+              notifyListeners();
+            }
           }
+        }
+        // 引擎没有出新帧时，不要做 8MB 的读回 + 上传。
+        // 为什么关键：CPU 回读通路下每帧要搬 ~8MB，60fps 就是 ~480MB/s；
+        // 在虚拟机里跑会直接把 I/O 与内存带宽吃满，表现为“多点几下就卡死”。
+        // 而 VN 画面绝大多数时间是**静止**的（只在推进/菜单时才变），
+        // 用引擎自己给的 frameSerial 判断即可，几乎零成本。
+        if (desc != null && desc.frameSerial == _lastRenderedSerial) {
+          return;
         }
         final rgba = await _bridge.engineReadFrameRgba();
         if (session != _session) return;
@@ -460,6 +527,7 @@ class EngineController extends ChangeNotifier {
           rowBytes: rowBytes,
         );
         _noteFirstFrame('updateTextureRgba');
+        _lastRenderedSerial = desc?.frameSerial ?? _lastRenderedSerial;
         // 导出帧：首帧 + 之后每隔 ~5 秒各一张。
         // 为什么要间隔：实测只导前 3 帧会得到 3 张**全白** —— 启动后 2 秒内
         // 游戏还在白屏初始化，看不出任何东西。用 tick 号命名，便于对照时间线。
@@ -521,18 +589,19 @@ class EngineController extends ChangeNotifier {
     );
   }
 
-  Future<void> pointerDown(ui.Offset local, ui.Size widgetSize) async {
+  Future<void> pointerDown(ui.Offset local, ui.Size widgetSize,
+      {int button = 0}) async {
     final point = _toEngineSpace(local, widgetSize);
     DLog.t('input', 'pointerDown 控件=$local → 引擎=(${point.dx.toStringAsFixed(1)},'
-        '${point.dy.toStringAsFixed(1)})');
-    // ★ 按钮值必须用引擎的 tTVPMouseButton 枚举：mbLeft=0 / mbRight=1 / mbMiddle=2。
-    // 这里原为 1（= 右键）—— 于是点击屏幕等于右键，KiriKiri 的右键正是“呼出系统菜单”，
-    // 真机上表现为“点一下就弹系统菜单、再按就是返回，什么也做不了”。
+        '${point.dy.toStringAsFixed(1)}) button=$button');
+    // 按钮值用引擎的 tTVPMouseButton：mbLeft=0 / mbRight=1 / mbMiddle=2。
+    // 原来固定传 1（= 右键）→ 点击屏幕等于右键，KiriKiri 右键是系统菜单；
+    // 现在默认 0（左键），触控板/鼠标的真右键由调用方传 1。
     await _bridge.engineSendInput(EngineInputEventData(
       type: kEngineInputEventPointerDown,
       x: point.dx,
       y: point.dy,
-      button: 0,
+      button: button,
     ));
   }
 
@@ -547,15 +616,27 @@ class EngineController extends ChangeNotifier {
     ));
   }
 
-  Future<void> pointerUp(ui.Offset local, ui.Size widgetSize) async {
+  Future<void> pointerUp(ui.Offset local, ui.Size widgetSize,
+      {int button = 0}) async {
     final point = _toEngineSpace(local, widgetSize);
     DLog.t('input', 'pointerUp → (${point.dx.toStringAsFixed(1)},'
-        '${point.dy.toStringAsFixed(1)})');
+        '${point.dy.toStringAsFixed(1)}) button=$button');
     await _bridge.engineSendInput(EngineInputEventData(
       type: kEngineInputEventPointerUp,
       x: point.dx,
       y: point.dy,
-      button: 0,
+      button: button,
+    ));
+  }
+
+  /// 按住/松开 Ctrl —— VN 里“按住 Ctrl = 快进”（键码 VK_CONTROL=0x11）。
+  /// 手机端由“三指按住”触发；控住时快进，松下即停，比开关式更不容易忘了关。
+  Future<void> sendCtrl(bool down) async {
+    DLog.i('input', '${down ? "按下" : "松开"} Ctrl（快进）');
+    await _bridge.engineSendInput(EngineInputEventData(
+      type: down ? kEngineInputEventKeyDown : kEngineInputEventKeyUp,
+      keyCode: 0x11,
+      modifiers: down ? 0x02 : 0,
     ));
   }
 

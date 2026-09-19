@@ -400,7 +400,10 @@ void main() {
         );
       final controller = await startWith(fake);
 
-      await Future<void>.delayed(const Duration(milliseconds: 90));
+      // 注：尺寸改动加了「稳定性判定」——新尺寸需连续出现 8 帧才采纳，
+      // 因为真机日志实测引擎会在两种尺寸间逐帧振荡（采纳会导致坐标基准翻转、
+      // 点击落到隔壁按钮）。所以这里必须等够帧数，不能只看一两帧。
+      await Future<void>.delayed(const Duration(milliseconds: 400));
       expect(controller.surfaceWidth, 1280);
       expect(controller.surfaceHeight, 720);
       controller.dispose();
