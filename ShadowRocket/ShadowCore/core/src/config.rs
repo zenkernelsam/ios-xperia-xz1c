@@ -65,3 +65,44 @@ pub fn load(path: &str) -> Result<Config, String> {
     }
     Ok(cfg)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_tmp(name: &str, body: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("sc_cfg_{}_{name}", std::process::id()));
+        fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn parses_listen_and_server() {
+        let p = write_tmp("ok.txt", "# c\nlisten=127.0.0.1:1080\nserver=Shadowsocks,1.2.3.4,8388,pw,aes-256-gcm\n");
+        let c = load(p.to_str().unwrap()).unwrap();
+        assert_eq!(c.listen, "127.0.0.1:1080");
+        let s = &c.servers[0];
+        assert_eq!(s.kind, "Shadowsocks");
+        assert_eq!(s.host, "1.2.3.4");
+        assert_eq!(s.port, 8388);
+        assert_eq!(s.password, "pw");
+        assert_eq!(s.method, "aes-256-gcm");
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn empty_config_falls_back_to_direct() {
+        let p = write_tmp("empty.txt", "\n\n");
+        let c = load(p.to_str().unwrap()).unwrap();
+        assert_eq!(c.servers.len(), 1);
+        assert_eq!(c.servers[0].kind, "direct");
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn unknown_key_is_rejected() {
+        let p = write_tmp("bad.txt", "nonsense=1\n");
+        assert!(load(p.to_str().unwrap()).is_err());
+        let _ = fs::remove_file(p);
+    }
+}

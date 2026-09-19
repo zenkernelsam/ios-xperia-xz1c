@@ -1,23 +1,18 @@
 //! HTTP CONNECT handshake -> "host:port" (minimal; plain proxying out of scope).
 
-use crate::io_util::Duplex;
-use std::io::{BufRead, BufReader};
+use crate::io_util::Conn;
+use std::io::Write;
 
-pub fn handshake(c: &mut dyn Duplex) -> Result<String, String> {
-    // Wrap without consuming past headers is hard on a &mut dyn; read line by line.
-    let mut line = Vec::new();
-    read_line(c, &mut line)?;
-    let text = String::from_utf8_lossy(&line).to_string();
+pub fn handshake(c: &mut Conn) -> Result<String, String> {
+    let req = c.read_line().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&req).to_string();
     let mut parts = text.split_whitespace();
-    let method = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
-    // drain headers
+    // Drain headers up to the blank line; Conn keeps the body queued.
     loop {
-        let mut h = Vec::new();
-        if read_line(c, &mut h)? == 0 {
-            break;
-        }
-        if h == b"\r\n" || h == b"\n" {
+        let h = c.read_line().map_err(|e| e.to_string())?;
+        if h == b"\r\n" || h == b"\n" || h.is_empty() {
             break;
         }
     }
@@ -28,9 +23,4 @@ pub fn handshake(c: &mut dyn Duplex) -> Result<String, String> {
     } else {
         Err(format!("only CONNECT supported, got {method}"))
     }
-}
-
-fn read_line(c: &mut dyn Duplex, out: &mut Vec<u8>) -> Result<usize, String> {
-    let mut br = BufReader::new(&mut *c);
-    br.read_until(b'\n', out).map_err(|e| e.to_string())
 }

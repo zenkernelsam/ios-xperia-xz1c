@@ -5,8 +5,7 @@ pub mod http;
 pub mod socks5;
 
 use crate::backend::Backend;
-use crate::io_util::{pipe, Duplex, Prefixed, TcpStreamBox};
-use std::io::Read;
+use crate::io_util::{pipe, Conn};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
@@ -18,21 +17,7 @@ pub enum Mode {
     Mixed,
 }
 
-type Handshake = fn(&mut dyn Duplex) -> Result<String, String>;
-
-fn pick(mode: Mode, first: u8) -> Handshake {
-    match mode {
-        Mode::Socks5 => socks5::handshake,
-        Mode::Http => http::handshake,
-        Mode::Mixed => {
-            if first == 0x05 {
-                socks5::handshake
-            } else {
-                http::handshake
-            }
-        }
-    }
-}
+type Handshake = fn(&mut Conn) -> Result<String, String>;
 
 pub fn serve(listener: TcpListener, backend: Arc<dyn Backend>, mode: Mode) {
     for conn in listener.incoming() {
@@ -47,30 +32,27 @@ pub fn serve(listener: TcpListener, backend: Arc<dyn Backend>, mode: Mode) {
     }
 }
 
-fn handle(mut c: TcpStream, backend: Arc<dyn Backend>, mode: Mode) -> std::io::Result<()> {
+fn handle(c: TcpStream, backend: Arc<dyn Backend>, mode: Mode) -> std::io::Result<()> {
     c.set_nodelay(true).ok();
-    let target = match mode {
+    let (mut conn, hs) = match mode {
+        // Sniff the first byte: 0x05 is SOCKS5, anything else goes to HTTP.
         Mode::Mixed => {
-            let mut b = [0u8; 1];
-            if c.read(&mut b)? == 0 {
-                return Ok(());
+            let mut conn = Conn::new(c, None);
+            match conn.peek_byte()? {
+                Some(0x05) => (conn, socks5::handshake as Handshake),
+                Some(_) => (conn, http::handshake as Handshake),
+                None => return Ok(()),
             }
-            let mut p = Prefixed::new(b[0], c);
-            let t = pick(Mode::Mixed, b[0])(&mut p);
-            c = p.into_inner();
-            t
         }
-        _ => {
-            let mut d: &mut dyn Duplex = &mut c;
-            pick(mode, 0)(&mut d)
-        }
+        Mode::Socks5 => (Conn::new(c, None), socks5::handshake as Handshake),
+        Mode::Http => (Conn::new(c, None), http::handshake as Handshake),
     };
-    let target = match target {
+    let target = match hs(&mut conn) {
         Ok(t) => t,
         Err(_) => return Ok(()),
     };
     match backend.dial(&target) {
-        Ok(remote) => pipe(Box::new(TcpStreamBox(c)), remote),
+        Ok(remote) => pipe(conn.into_stream(), remote),
         Err(e) => eprintln!("[shadowcore] dial {target} via {} failed: {e}", backend.name()),
     }
     Ok(())

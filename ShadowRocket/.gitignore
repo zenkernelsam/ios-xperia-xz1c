@@ -1,0 +1,5 @@
+# Reverse-engineering corpora and unpacked bundles: large, never commit.
+binaries/
+unpacked/
+analysis/.ida-mcp/
+*.tipa
