@@ -57,7 +57,11 @@ ShadowCore/                       # ★ 自研内核
 - `0d451f5` feat(core): F3 userspace TCP/IP on smoltcp（ICMP + TCP termination）
 - `59e90b0` feat(core): F4 pooled refcounted buffers, proven allocation-free path
 - `cfd38ad` feat(core): F5 stream FSM（bitmask, gen-tag writes, remain, delayed ACK）
-- 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M)。
+- `faf0e29` feat(core): F6 serial queues and the coalescing timer
+- `f702656` feat(core): F7 backend registry and the unified cipher dispatch
+- `5e5334e` feat(core): F8 JSON config alongside the terse format
+- `475924d` feat(core): F9 property test, throughput bench, one-command gates
+- 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
 ## 5. ShadowCore v0.1（Go）— 已验证 ✅
@@ -71,9 +75,10 @@ ShadowCore/                       # ★ 自研内核
   ```
 - 最近基准（loopback 直连，非 TUN）：ShadowCore ~960MB/s · Xray ~1079 · sing-box ~1302（同量级）。
 
-## 6. ShadowCore v2（Rust）— F1~F5 地基已完成 ✅
+## 6. ShadowCore v2（Rust）— F1~F8 完成，F9 部分完成
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
-- 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）。零其它依赖，`cargo build` 秒级增量。
+- 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
+- 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
@@ -97,8 +102,21 @@ ShadowCore/                       # ★ 自研内核
     - 位掩码状态；写 tag `(gen<<32)|len` 且长度/代数越界即拆流；`pendingLength` 用 `share()` 保留未写尾巴并**先补发后新发**；`remainWriteData` 同法用于回客户端方向；延迟 ACK：读客户端 socket 的时机被阈值卡住（读才触发 ACK），覆盖字节按 **u16 分块**记账（lwIP `tcp_recved` 上限），`close()` 先结清再决定 Release/Defer。
     - 验收：256 KiB 单流端到端字节完全一致，ACK 数 6 vs 180 个数据段（远低于逐段 ACK）。
     - ⚠️ 诚实边界：smoltcp 自己的 delayed-ACK 与 poll 节奏主导线上 ACK 数，且它不暴露"给哪些事件发 ACK"，所以**读策略无法在线上分出高下**；合并决策与分块记账用单测直接验证，等 F5 的 FSM 换掉 smoltcp socket 后才在线上可见。
-- 下一步：详见 §8（F6 起）。
-- ⚠️ 仍未做：`inbound/http.rs` 只支持 CONNECT（明文代理不在范围）；F6 之前没有事件循环，`Net` 靠调用方轮询。
+  - **F6 串行队列 + 合并定时器** `src/queue.rs`
+    - `SerialQueue`：单属主线程、提交序执行；`on_queue()` 对应作者的 `dispatch_queue_set_specific` 判定（线程本地标记，指针比较即得）。`CoalescingTimer`：待触发期间再 schedule 只推移截止时间，所以一次突发事件只回调一次。`StackActor`：`Net` 生于且只活在该 actor 线程（状态无需锁），10k 次 kick 合并成几次 poll。
+    - 验收：10k 任务严格串行在**同一线程**、顺序=提交序、线程数不随连接数增长；10k kick → ≤20 次 poll。
+    - ⚠️ 诚实边界："CPU 平稳"由"单 worker + 无共享状态"佐证，未实测 CPU。
+  - **F7 后端注册表 + cipher 统一派发** `src/backend/mod.rs` · `src/cipher.rs`
+    - 注册表列出二进制字典的**全部 28 个 type**，并记录实现类，于是别名是事实而非注释：Vmess/VLESS、HTTP/HTTPS、HTTP2/HTTP3、Socks5/SSocks5、TUIC/Juicity 共类共 builder。未知类型报"not supported"，已知未实现报"not implemented"。`register()` 是扩展点（测试从模块外注册并构建，核心零改动）。链式：`depth >= 9` 拒绝，`forward` 包一层 chain。
+    - cipher：按 method id 单表派发（0x23/0x25/0x26 内部变体、0x27 aes-256-gcm、0x28/0x29 chacha20-ietf-poly1305、0x2a aez-384、0x2b..0x2d lea-gcm、0x2e rabbit128-poly1305、0x2f deoxys-ii-256）；`Dispatch` 持有 nonce 并在每次操作后递增（对应作者的 post-call 步骤），nonce = IV base ‖ LE64 计数器。`none` 用恒等变换，**真正的 AEAD 属 U1**，各占一行表。
+  - **F8 配置/CLI** `src/config.rs`
+    - JSON（对齐 DLWServer 子集，字段名与配置一致，除 `type` 外全部可省）+ 极简 `key=value`，`parse` 按首字符自动识别；`-gen-config` 产出的 JSON 能被自己读回（有单测）。`-config` 驱动起停已验证。
+  - **F9 测试与基准** — 部分完成
+    - ✅ 属性测试：200 个确定性随机种子 × 随机分片/随机 sink 接受量，验证 `pendingLength`/`remainWriteData` 两条保留路径**不重排、不丢字节**（该测试抓出并修掉了真实的乱序缺陷：尾巴没排空就写新数据）。
+    - ✅ 一键 `make test` / `make bench`，bench 出数见上。
+    - ❌ **未做**：三内核（ShadowCore/Xray/sing-box）**真 TUN 流量**对比——需要 root 建接口 + 两个内核二进制。目前只有 Go 原型 loopback 三方数据（§5）。
+- 下一步：U 层（U1 SS 全 AEAD 起步），或先补 F9 的真 TUN 对比（需 root）。
+- ⚠️ 仍未做：`inbound/http.rs` 只支持 CONNECT（明文代理不在范围）；`-tun-selftest` 真机分支未被非 root 会话执行过。
 
 ## 7. 关键设计决策
 - 语言：Rust（≈C 性能、更强移植性；FFI 复用作者同款 C 库）。
@@ -107,20 +125,20 @@ ShadowCore/                       # ★ 自研内核
 - 基准必须走**真实数据路径**（TUN→lwIP→流→AEAD→出站）才有意义；当前 loopback 直连仅供参考。
 
 ## 8. 下一步（严格按 KERNEL_PLAN.md）
-1. ~~**F1 收尾**~~：✅ 已完成（commit `455f438`，`scripts/smoke.sh` ALL PASS）。
-2. ~~**F2** TUN 抽象~~：✅ 已完成（commit `00aec74`，`scripts/tun.sh`；真机读包需 `sudo`）。
-3. ~~**F3** 用户态 TCP/IP（smoltcp）~~：✅ 已完成（commit `0d451f5`，ICMP + 三次握手 + 双向数据）。
-4. ~~**F4** 零拷贝缓冲~~：✅ 已完成（commit `59e90b0`，稳态零分配已测量）。
-5. ~~**F5** TCP 流 FSM~~：✅ 已完成（commit `cfd38ad`，位掩码/tag/remain/延迟 ACK + 单流 256KiB 正确）。
-6. **F6** 每组件串行队列 + 合并定时器（对应 §1.2/§4.8）。验收：万连接压测无锁争用崩溃、CPU 平稳。
-   - 现状：`Net::poll` 由调用方驱动，还没有事件循环；`TunDevice::raw_fd()` 已备好接 kqueue/epoll。
-7. **F7** 后端注册表 + cipher 统一派发（对应 §2.7/§2.8）。验收：新增后端/加密零改动核心。
-   - 现状：`backend::registry()` 已存在（只有 direct），cipher 跳转表未做（属 U1 一起）。
-8. **F8** 配置/CLI：JSON（对齐 DLWServer 子集）+ `-config/-gen-config/-version`。验收：配置驱动起停。
-   - 现状：只有 key=value 简易格式（`config.rs`），JSON 需引 serde。
-9. **F9** 测试与三内核基准：单元 + 属性/模糊 + 集成（TUN 环回）+ ShadowCore/Xray/sing-box 真实 TUN 流量对比。验收：一键 `make test bench` 出数。
-- 上层：U1 SS 全 AEAD → U2 Trojan/VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
-- 每步收尾动作：`cargo test` + 相关 `scripts/*.sh` 全绿 → 英文 commit（只 add `ShadowRocket/` 路径）→ 更新本文件 §6/§8。
+1. ~~**F1 收尾**~~：✅ `455f438`，`scripts/smoke.sh` ALL PASS。
+2. ~~**F2** TUN 抽象~~：✅ `00aec74`，`scripts/tun.sh`；真机读包需 `sudo`。
+3. ~~**F3** 用户态 TCP/IP（smoltcp）~~：✅ `0d451f5`，ICMP + 三次握手 + 双向数据。
+4. ~~**F4** 零拷贝缓冲~~：✅ `59e90b0`，稳态零分配已测量。
+5. ~~**F5** TCP 流 FSM~~：✅ `cfd38ad`，位掩码/tag/remain/延迟 ACK + 单流 256KiB 正确。
+6. ~~**F6** 串行队列 + 合并定时器~~：✅ `faf0e29`，10k 任务单线程串行 + 10k kick 合并。
+7. ~~**F7** 后端注册表 + cipher 统一派发~~：✅ `f702656`，28 类型全表 + method id 派发表。
+8. ~~**F8** 配置/CLI（JSON）~~：✅ `5e5334e`，JSON 与 key=value 双格式 + `-gen-config` 往返。
+9. **F9**（部分）：✅ 属性测试 + `make test`/`make bench` 出数（16 MiB 过用户态栈约 670~830 MiB/s，池 0 增长）。
+   ❌ **待补**：三内核真 TUN 流量对比。需要：`sudo` 建 TUN 接口 + 装好 Xray/sing-box 二进制；
+   脚本骨架可复用 `../scripts/bench.sh`（Go 原型是 loopback 口径），TUN 模式要新增
+   "TUN→ShadowCore→出站" 与 "TUN→Xray/sing-box" 的同用例对比、3+ 次取中位。
+10. 上层（U 层，地基之后）：U1 SS 全 AEAD（填 `src/cipher.rs` 的 `pending()` 行）→ U2 Trojan/VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+- 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
 
 ## 9. 已踩过的坑（避免重犯）
 - SS `AEAD.Seal` 的 dst 与 plaintext **重叠用法不规范** → 用 `Seal(nil/独立buf,...)`。
@@ -144,6 +162,6 @@ ShadowCore/                       # ★ 自研内核
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore/core && cargo build` → `cargo test`（应 30 passed）
-→ `bash scripts/smoke.sh` + `bash scripts/tun.sh`（应 ALL PASS）→ 然后按 §8 从 **F6** 继续。
+**接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo 53 passed + smoke ALL PASS + tun ALL PASS）
+→ `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest`（用户手动跑一次即可补上该证据）。
