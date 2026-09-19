@@ -13,6 +13,7 @@
 
 pub mod direct;
 pub mod ss;
+pub mod trojan;
 
 use crate::io_util::Stream;
 use std::io;
@@ -90,7 +91,7 @@ static BUILTIN: &[Entry] = &[
     Entry { kind: "HTTP3", class: "DLWHTTP2Backend", build: None },
     Entry { kind: "Socks5", class: "DLWSocksBackend", build: None },
     Entry { kind: "SSocks5", class: "DLWSocksBackend", build: None },
-    Entry { kind: "Trojan", class: "DLWTrojanBackend", build: None },
+    Entry { kind: "Trojan", class: "DLWTrojanBackend", build: Some(trojan::new) },
     Entry { kind: "GFW.Press", class: "DLWGFWPressBackend", build: None },
     Entry { kind: "Lua", class: "DLWLuaBackend", build: None },
     Entry { kind: "Snell", class: "DLWSnellBackend", build: None },
@@ -285,7 +286,7 @@ mod tests {
 
         let unknown = r.build(&srv("Nonesuch")).err().expect("unknown type");
         assert!(unknown.contains("not supported"), "got: {unknown}");
-        let pending = r.build(&srv("Trojan")).err().expect("pending type");
+        let pending = r.build(&srv("Snell")).err().expect("pending type");
         assert!(pending.contains("not implemented"), "got: {pending}");
     }
 

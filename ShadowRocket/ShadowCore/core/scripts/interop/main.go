@@ -14,21 +14,124 @@
 package main
 
 import (
+	"bufio"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"strconv"
+	"strings"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
+
+// A Trojan node, for verifying the request framing the Rust side builds:
+//
+//	hex(SHA-224(password)) CRLF cmd ATYP addr CRLF payload
+//
+// It checks the credential and the command, then either echoes (so a test can
+// assert the framing) or relays to the address the client named. Plain TCP:
+// a real node speaks this inside TLS, and that wrap is not what is under test.
+func trojanHash(password string) string {
+	sum := sha256.Sum224([]byte(password))
+	return hex.EncodeToString(sum[:])
+}
+
+func trojanHandle(conn net.Conn, relay bool) error {
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return err
+	}
+	credential := strings.TrimRight(line, "\r\n")
+	if credential != trojanHash("shadowcore-trojan") {
+		return fmt.Errorf("bad credential %q", credential)
+	}
+	cmd, err := br.ReadByte()
+	if err != nil {
+		return err
+	}
+	if cmd != 1 {
+		return fmt.Errorf("unsupported command %d", cmd)
+	}
+	atyp, err := br.ReadByte()
+	if err != nil {
+		return err
+	}
+	var host string
+	switch atyp {
+	case 1:
+		b := make([]byte, 4)
+		if _, err := io.ReadFull(br, b); err != nil {
+			return err
+		}
+		host = net.IP(b).String()
+	case 3:
+		l, err := br.ReadByte()
+		if err != nil {
+			return err
+		}
+		b := make([]byte, int(l))
+		if _, err := io.ReadFull(br, b); err != nil {
+			return err
+		}
+		host = string(b)
+	case 4:
+		b := make([]byte, 16)
+		if _, err := io.ReadFull(br, b); err != nil {
+			return err
+		}
+		host = net.IP(b).String()
+	default:
+		return fmt.Errorf("unexpected ATYP %d", atyp)
+	}
+	portBytes := make([]byte, 2)
+	if _, err := io.ReadFull(br, portBytes); err != nil {
+		return err
+	}
+	port := binary.BigEndian.Uint16(portBytes)
+	if line, err := br.ReadString('\n'); err != nil || line != "\r\n" {
+		return fmt.Errorf("request head is not terminated by CRLF (%q)", line)
+	}
+	fmt.Printf("trojan target %s:%d\n", host, port)
+
+	if relay {
+		up, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "dial %s:%d: %v\n", host, port, err)
+			return nil
+		}
+		defer up.Close()
+		fmt.Printf("relay %s:%d\n", host, port)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = io.Copy(conn, up)
+		}()
+		// From the bufio reader, not the connection: it may already hold
+		// payload that arrived with the head.
+		_, _ = io.Copy(up, br)
+		<-done
+		return nil
+	}
+
+	if _, err := conn.Write([]byte("SHADOWCORE-TROJAN-OK")); err != nil {
+		return err
+	}
+	_, err = io.Copy(conn, br)
+	return err
+}
 
 const (
 	password = "shadowcore-interop"
@@ -264,9 +367,12 @@ func handle(conn net.Conn, master []byte, relay bool) error {
 
 func main() {
 	relay := false
+	trojan := false
 	args := os.Args[1:]
 	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' {
 		switch args[0] {
+		case "-trojan":
+			trojan = true
 		case "-relay":
 			relay = true
 		case "-method":
@@ -292,7 +398,11 @@ func main() {
 		os.Exit(1)
 	}
 	// The port is printed so a caller using port 0 can discover it.
-	fmt.Printf("listening %s method %s\n", ln.Addr().String(), method)
+	kind := "shadowsocks method " + method
+	if trojan {
+		kind = "trojan"
+	}
+	fmt.Printf("listening %s %s\n", ln.Addr().String(), kind)
 	master := evpBytesToKey(password, keyLen)
 	for {
 		conn, err := ln.Accept()
@@ -301,7 +411,13 @@ func main() {
 			os.Exit(1)
 		}
 		go func() {
-			if err := handle(conn, master, relay); err != nil {
+			var err error
+			if trojan {
+				err = trojanHandle(conn, relay)
+			} else {
+				err = handle(conn, master, relay)
+			}
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "connection: %v\n", err)
 			}
 		}()
