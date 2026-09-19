@@ -3,6 +3,7 @@
 
 mod backend;
 mod buf;
+mod cipher;
 mod config;
 mod inbound;
 mod io_util;
@@ -115,14 +116,8 @@ fn main() {
     };
 
     let srv = cfg.servers.first().cloned().unwrap_or_default();
-    let bserver = backend::Server {
-        kind: srv.kind.clone(),
-        host: srv.host.clone(),
-        port: srv.port,
-        password: srv.password.clone(),
-        method: srv.method.clone(),
-    };
-    let backend: Arc<dyn backend::Backend> = match backend::build(&bserver) {
+    let backend: Arc<dyn backend::Backend> = match backend::Registry::builtin().build_chain(&srv, 0)
+    {
         Ok(b) => Arc::from(b),
         Err(e) => {
             eprintln!("backend: {e}");
