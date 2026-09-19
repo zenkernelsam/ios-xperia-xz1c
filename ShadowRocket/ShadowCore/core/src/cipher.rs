@@ -76,6 +76,22 @@ pub trait Aead: Send + Sync {
         self.open_aad(nonce, b"", ciphertext)
     }
 
+    /// Encrypt `buf` in place, writing the tag to `tag`. The allocating default
+    /// keeps the test ciphers simple.
+    fn seal_detached(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &mut [u8],
+    ) -> Result<(), String> {
+        let out = self.seal_aad(nonce, aad, buf)?;
+        let split = out.len() - tag.len();
+        buf.copy_from_slice(&out[..split]);
+        tag.copy_from_slice(&out[split..]);
+        Ok(())
+    }
+
     /// Decrypt `buf` in place using `tag`. `false` means the tag did not match.
     ///
     /// The record path calls this per record; an implementation that avoids the
@@ -178,6 +194,34 @@ mod rustcrypto {
                     self.inner
                         .encrypt(n, Payload { msg: plaintext, aad })
                         .map_err(|e| e.to_string())
+                }
+
+                /// Encrypt `buf` in place, writing the tag to `tag`: the write
+                /// path's counterpart to `open_detached`, and the reason a
+                /// stream of records costs no allocation.
+                #[allow(deprecated)]
+                fn seal_detached(
+                    &self,
+                    nonce: &[u8],
+                    aad: &[u8],
+                    buf: &mut [u8],
+                    tag: &mut [u8],
+                ) -> Result<(), String> {
+                    let n = <&Nonce<$cipher>>::try_from(nonce)
+                        .map_err(|_| format!("needs a {}-byte nonce", nonce_len::<$cipher>()))?;
+                    let out = self
+                        .inner
+                        .encrypt_in_place_detached(n, aad, buf)
+                        .map_err(|e| e.to_string())?;
+                    if tag.len() != out.len() {
+                        return Err(format!(
+                            "tag buffer is {} bytes, expected {}",
+                            tag.len(),
+                            out.len()
+                        ));
+                    }
+                    tag.copy_from_slice(&out);
+                    Ok(())
                 }
 
                 fn open_aad(
@@ -430,6 +474,14 @@ impl Dispatch {
         Ok(out)
     }
 
+    /// Encrypt in place under the current nonce and advance it.
+    pub fn seal_detached(&mut self, buf: &mut [u8], tag: &mut [u8]) -> Result<(), String> {
+        self.aead.seal_detached(&self.nonce, b"", buf, tag)?;
+        ss::inc_nonce(&mut self.nonce);
+        self.counter = self.counter.wrapping_add(1);
+        Ok(())
+    }
+
     /// Decrypt in place under the current nonce, advancing it only on success.
     pub fn open_detached(&mut self, buf: &mut [u8], tag: &[u8]) -> Result<bool, String> {
         match self.aead.open_detached(&self.nonce, b"", buf, tag)? {
@@ -555,9 +607,41 @@ pub mod ss {
                 ));
             }
             let mut out = Vec::with_capacity(self.record_len(payload.len()));
-            out.extend_from_slice(&self.dispatch.seal(&(payload.len() as u16).to_be_bytes())?);
-            out.extend_from_slice(&self.dispatch.seal(payload)?);
+            self.seal_record_into(payload, &mut out)?;
             Ok(out)
+        }
+
+        /// Same, appending to a buffer the caller reuses.
+        ///
+        /// Both halves are sealed in place in `out`, so a steady stream of
+        /// records allocates nothing at all - the write path's counterpart to
+        /// `Opener::payload_in_place`.
+        pub fn seal_record_into(&mut self, payload: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+            if payload.len() > MAX_CHUNK {
+                return Err(format!(
+                    "record of {} bytes exceeds the {MAX_CHUNK}-byte chunk limit",
+                    payload.len()
+                ));
+            }
+            let tag_len = self.dispatch.tag_len();
+            let mut tag = [0u8; 16];
+            if tag_len > tag.len() {
+                return Err(format!("a {tag_len}-byte tag is larger than this path supports"));
+            }
+            let tag = &mut tag[..tag_len];
+
+            // The length record: staged in `out`, sealed where it sits.
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            let at = out.len() - 2;
+            self.dispatch.seal_detached(&mut out[at..], tag)?;
+            out.extend_from_slice(tag);
+
+            // The payload: appended, then sealed in place, then its tag.
+            out.extend_from_slice(payload);
+            let at = out.len() - payload.len();
+            self.dispatch.seal_detached(&mut out[at..], tag)?;
+            out.extend_from_slice(tag);
+            Ok(())
         }
     }
 

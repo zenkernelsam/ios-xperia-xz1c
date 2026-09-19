@@ -274,17 +274,17 @@ impl Read for SsStream {
 
 /// Push queued ciphertext. A partial write keeps the tail rather than losing a
 /// record that only half fits.
-fn write_pending(tcp: &mut TcpStream, w: &mut WriteSide) -> io::Result<()> {
-    while w.out_off < w.out.len() {
-        match tcp.write(&w.out[w.out_off..]) {
+fn write_pending(tcp: &mut TcpStream, out: &mut Vec<u8>, off: &mut usize) -> io::Result<()> {
+    while *off < out.len() {
+        match tcp.write(&out[*off..]) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "peer closed")),
-            Ok(n) => w.out_off += n,
+            Ok(n) => *off += n,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             Err(e) => return Err(e),
         }
     }
-    w.out.clear();
-    w.out_off = 0;
+    out.clear();
+    *off = 0;
     Ok(())
 }
 
@@ -293,11 +293,14 @@ impl Write for SsStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut w = self.w.lock().expect("write side");
+        let mut guard = self.w.lock().expect("write side");
+        // Through a direct reference so the sealer and the queue can be
+        // borrowed at the same time.
+        let w: &mut WriteSide = &mut guard;
         // Anything still queued goes first. If it cannot, the caller keeps its
         // plaintext (the F5 layer retains it) and the order is preserved.
         if !w.out.is_empty() {
-            write_pending(&mut self.tcp, &mut w)?;
+            write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)?;
             if !w.out.is_empty() {
                 return Ok(0);
             }
@@ -308,16 +311,19 @@ impl Write for SsStream {
             w.salt_sent = true;
         }
         let n = buf.len().min(MAX_RECORD);
-        let record = w.sealer.seal_record(&buf[..n]).map_err(invalid)?;
-        w.out.extend_from_slice(&record);
-        write_pending(&mut self.tcp, &mut w)?;
+        // Sealed straight into the queue, so a record costs no allocation.
+        w.sealer
+            .seal_record_into(&buf[..n], &mut w.out)
+            .map_err(invalid)?;
+        write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)?;
         // The plaintext is ours now: the ciphertext is queued or already gone.
         Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let mut w = self.w.lock().expect("write side");
-        write_pending(&mut self.tcp, &mut w)
+        let mut guard = self.w.lock().expect("write side");
+        let w: &mut WriteSide = &mut guard;
+        write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)
     }
 }
 
@@ -338,13 +344,14 @@ impl Stream for SsStream {
         // Tell the peer this is a clean end rather than a cut: a zero-length
         // record, then the FIN. Only if the salt went out, or the peer would
         // read a record before the key that decrypts it.
-        if let Ok(mut w) = self.w.lock() {
+        if let Ok(mut guard) = self.w.lock() {
+            let w: &mut WriteSide = &mut guard;
             if w.salt_sent {
                 if let Ok(eof) = w.sealer.seal_eof() {
                     w.out.extend_from_slice(&eof);
                 }
                 if let Ok(mut tcp) = self.tcp.try_clone() {
-                    let _ = write_pending(&mut tcp, &mut w);
+                    let _ = write_pending(&mut tcp, &mut w.out, &mut w.out_off);
                 }
             }
         }
