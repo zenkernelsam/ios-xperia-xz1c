@@ -25,6 +25,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 )
 
 const (
@@ -107,7 +108,61 @@ func writeRecord(w io.Writer, g cipher.AEAD, nonce []byte, payload []byte) error
 	return err
 }
 
-func handle(conn net.Conn, master []byte) error {
+// relayTo dials the requested target and pipes the stream through it, so the
+// client's HTTP hop (or anything else) is carried end to end. Half-close is
+// honoured in both directions: a clean client end closes the target's write
+// side and lets the reply finish.
+func relayTo(conn net.Conn, initial []byte, host string, port uint16, rAEAD, wAEAD cipher.AEAD, rNonce, wNonce []byte) error {
+	up, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "dial %s:%d: %v\n", host, port, err)
+		return nil
+	}
+	defer up.Close()
+	fmt.Printf("relay %s:%d\n", host, port)
+	if len(initial) > 0 {
+		if _, err := up.Write(initial); err != nil {
+			return err
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 16*1024)
+		for {
+			n, err := up.Read(buf)
+			if n > 0 {
+				if werr := writeRecord(conn, wAEAD, wNonce, buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	for {
+		payload, err := readRecord(conn, rAEAD, rNonce)
+		if err == io.EOF {
+			if tc, ok := up.(*net.TCPConn); ok {
+				tc.CloseWrite()
+			}
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := up.Write(payload); err != nil {
+			return err
+		}
+	}
+	<-done
+	return nil
+}
+
+func handle(conn net.Conn, master []byte, relay bool) error {
 	defer conn.Close()
 
 	salt := make([]byte, keyLen)
@@ -172,6 +227,9 @@ func handle(conn net.Conn, master []byte) error {
 			}
 			port := binary.BigEndian.Uint16(payload[off : off+2])
 			fmt.Printf("target %s:%d\n", host, port)
+			if relay {
+				return relayTo(conn, payload[off+2:], host, port, rAEAD, wAEAD, rNonce, wNonce)
+			}
 			// Acknowledge with a fixed banner, then echo each record back.
 			if err := writeRecord(conn, wAEAD, wNonce, []byte("SHADOWCORE-SS-OK")); err != nil {
 				return err
@@ -192,11 +250,17 @@ func handle(conn net.Conn, master []byte) error {
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: ss_server <port>")
+	relay := false
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "-relay" {
+		relay = true
+		args = args[1:]
+	}
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: ss_server [-relay] <port>")
 		os.Exit(2)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:"+os.Args[1])
+	ln, err := net.Listen("tcp", "127.0.0.1:"+args[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -211,7 +275,7 @@ func main() {
 			os.Exit(1)
 		}
 		go func() {
-			if err := handle(conn, master); err != nil {
+			if err := handle(conn, master, relay); err != nil {
 				fmt.Fprintf(os.Stderr, "connection: %v\n", err)
 			}
 		}()

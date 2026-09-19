@@ -1,10 +1,10 @@
-.PHONY: all test bench smoke tun check clean
+.PHONY: all test bench smoke tun interop check clean
 
 # F9: one command for the gates, one for the numbers.
 all: test
 
 # Everything that must be green before a commit.
-test: check smoke tun
+test: check smoke tun interop
 
 # Compile + unit/integration/property tests.
 check:
@@ -18,6 +18,11 @@ smoke:
 # without privilege; run `sudo target/debug/shadowcore -tun-selftest` to cover it).
 tun:
 	bash scripts/tun.sh
+
+# U1 gate: interop with an independent Shadowsocks implementation, including the
+# whole path (curl -> SOCKS5 -> SS AEAD -> a Go node -> origin).
+interop:
+	bash scripts/interop.sh
 
 # F9: throughput through the userspace stack (pooled buffers + smoltcp TCP,
 # in-memory TUN pair, no root). The three-way comparison against Xray and
