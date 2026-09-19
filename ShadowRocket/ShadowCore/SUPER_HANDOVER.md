@@ -61,6 +61,11 @@ ShadowCore/                       # ★ 自研内核
 - `f702656` feat(core): F7 backend registry and the unified cipher dispatch
 - `5e5334e` feat(core): F8 JSON config alongside the terse format
 - `475924d` feat(core): F9 property test, throughput bench, one-command gates
+- `18997ed` feat(core): U1 real AEADs and the Shadowsocks record framing
+- `e5b77a9` feat(core): U1 interop with an independent Shadowsocks server
+- `d05a2a1` feat(core): U1 Shadowsocks backend, reachable through the registry
+- `2743449` test(core): U1 full-path interop through a relay-mode Go node
+- `b399a28` test(core): U1 interop over two cipher families
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
@@ -74,6 +79,11 @@ ShadowCore/                       # ★ 自研内核
   SIZE_MB=32 RUNS=3 bash scripts/bench.sh     # 三家对比
   ```
 - 最近基准（loopback 直连，非 TUN）：ShadowCore ~960MB/s · Xray ~1079 · sing-box ~1302（同量级）。
+- ⚠️ **口径纠正（IDA 复核，2026-09-19）**：原版 PacketTunnel 有**两个入口**——包级（`inputPacket:` → lwIP，即 F2–F5 那条路）与连接级（`NEProxySettings` + `DLWProxyTunnel` 的 SOCKS/HTTP 监听口）。**HTTP 流量走连接级，不走 lwIP**。因此：
+  - 主载荷要用**非 HTTP 裸 TCP（iperf3）**，HTTP 单独成组并标注走的是连接级路径；
+  - 优先找"代理共享"暴露的 SOCKS5 口（`proxyShareSocks5CredentialToken`），用 `curl/iperf3 --socks5` 直接驱动原版，才是同口径；
+  - 同 cipher 比三家是公平的（libsodium 在 M 系列走 armcrypto 汇编，我们走 RustCrypto，须记录差异）；
+  - 外挂只能做**归因微基准**（作者自己的 SS AEAD 封装 `sub_10010EA00/EC78` 零外部依赖，可单独调用），整进程外挂不可行（NSExtensionMain + 系统给 utun fd + 厂商 entitlement）。
 
 ## 6. ShadowCore v2（Rust）— F1~F8 完成，F9 部分完成
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
@@ -115,8 +125,18 @@ ShadowCore/                       # ★ 自研内核
     - ✅ 属性测试：200 个确定性随机种子 × 随机分片/随机 sink 接受量，验证 `pendingLength`/`remainWriteData` 两条保留路径**不重排、不丢字节**（该测试抓出并修掉了真实的乱序缺陷：尾巴没排空就写新数据）。
     - ✅ 一键 `make test` / `make bench`，bench 出数见上。
     - ❌ **未做**：三内核（ShadowCore/Xray/sing-box）**真 TUN 流量**对比——需要 root 建接口 + 两个内核二进制。目前只有 Go 原型 loopback 三方数据（§5）。
-- 下一步：U 层（U1 SS 全 AEAD 起步），或先补 F9 的真 TUN 对比（需 root）。
+- 下一步：U2（Trojan/VMess/VLESS），或先补 F9 的真 TUN 对比（需 root）。
 - ⚠️ 仍未做：`inbound/http.rs` 只支持 CONNECT（明文代理不在范围）；`-tun-selftest` 真机分支未被非 root 会话执行过。
+
+## 6b. U1（Shadowsocks AEAD）— 已完成并**与独立实现互通** ✅
+- 代码：`src/cipher.rs`（AEAD 实现 + method id 派发表 + SS 记录封装）、`src/backend/ss.rs`（registry 里的 `Shadowsocks` 后端）。
+- 已实现：`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`；主密钥 `EVP_BytesToKey(MD5)`；每连接 `HKDF-SHA1(master, salt, "ss-subkey")`；记录格式 `[salt][enc(len)+tag][enc(payload)+tag]`；nonce = IV **原地递增**（对应作者的 post-call 步进）；`[ATYP][host][port]` 作为首记录。
+- 互通证据（**不需要真实付费节点**）：`bash scripts/interop.sh`（已并入 `make test`）用 **Go 写的独立 SS 节点**（不共享任何代码）跑三层、两个 cipher × 三层 = 6 组全绿：
+  1. 帧层（`cipher::tests::interops_with_the_go_shadowsocks_server`）；
+  2. 后端层（`backend::ss::tests::ss_backend_reaches_the_go_server`，覆盖 salt 生成/HKDF/ATYP）；
+  3. **全链路**：`curl --socks5 → shadowcore 入站 → SS AEAD → Go 节点(relay 模式) → python http.server`，断言响应体。
+  另有 KAT：`aes-128/256-gcm` 的密钥/随机数/密文/标签由 **Go 标准库**生成（`scripts/kat/main.go`，可重跑），Rust 侧逐字节一致。
+- ⚠️ 诚实边界：`chacha20-ietf-poly1305` 的互通靠 Go `x/crypto`（已下载到本机 module cache），**没有**用 RFC 8439 官方向量单独核对；`aes-192-gcm`、`aez-384`、`lea-*-gcm`、`rabbit128-poly1305`、`deoxys-ii-256`、作者三个内部变体仍是 `pending()`（报"not implemented"），其中 aes-192 是 aes-gcm 未导出可用的 192 位别名所致。
 
 ## 7. 关键设计决策
 - 语言：Rust（≈C 性能、更强移植性；FFI 复用作者同款 C 库）。
@@ -137,7 +157,9 @@ ShadowCore/                       # ★ 自研内核
    ❌ **待补**：三内核真 TUN 流量对比。需要：`sudo` 建 TUN 接口 + 装好 Xray/sing-box 二进制；
    脚本骨架可复用 `../scripts/bench.sh`（Go 原型是 loopback 口径），TUN 模式要新增
    "TUN→ShadowCore→出站" 与 "TUN→Xray/sing-box" 的同用例对比、3+ 次取中位。
-10. 上层（U 层，地基之后）：U1 SS 全 AEAD（填 `src/cipher.rs` 的 `pending()` 行）→ U2 Trojan/VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+10. 上层（U 层）：~~U1 SS 全 AEAD~~：✅ 见 §6b（两个 cipher 与 Go 独立实现三层互通；KAT 由 Go 生成）。
+    余下 U 层：U2 Trojan/VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+    另可补：把 `cipher.rs` 里 `pending()` 的算法补齐（aes-192/aez/lea/rabbit/deoxys/内部变体）。
 - 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
 
 ## 9. 已踩过的坑（避免重犯）
@@ -156,6 +178,12 @@ ShadowCore/                       # ★ 自研内核
 - 让 smoltcp 的 `Device` 永远"有包"会让 `Interface::poll` 的 ingress 循环**永不退出** → 测试设备必须能报"空了"。
 - macOS 上验证 TUN 系统调用：**ctypes 传 ioctl request 可能 EFAULT**，别据此怀疑常量；用 clang 写 10 行 C 对照最快（本机结论：`CTLIOCGINFO=0xc0644e03`、`ctl_id=5`、`connect` 非 root 报 EPERM）。注意 XNU 的 `struct ctl_info` 是 **ctl_id 在前**、`ctl_name` 在后。
 - 真机 `sudo` 需密码 → 需要 root 的验收项拆成"免 root 合同测试 + 有 root 一键脚本"，别假装跑过。
+- **认证失败的 AEAD 记录不能消耗 nonce**：否则注入一条坏记录就能让接收方此后每条记录都错位（远端可触发的失步）。已修 + 回归测试。
+- **收发方向必须各自持有 nonce 计数器**：一个 `Dispatch` 既 seal 又 open 会在第一次 seal 后失步；SS 的加密/解密是独立对象。
+- 用 `read_line` 读没有换行的握手横幅会**永久阻塞**（bufio/BufReader 都一样）→ 定长 `read_exact`。
+- `cargo test` 的过滤参数**只接受一个**；多个过滤串要么用不带空格的单一子串，要么改写测试名。
+- RustCrypto 新版 API：`aead::Aead` 是 alloc 版（自带 `Payload{msg,aad}`，tag 后置）、`Nonce/Tag/Key` 都是 `Array` 别名，构造要用 `<&Nonce<C>>::try_from(slice)`（**turbofish 指定引用**，否则推断成按值复制）；`encrypt_in_place_detached` 已 deprecated。
+- Go 侧拉 `golang.org/x/crypto` **可以联网**（proxy.golang.org 通），因此 ChaCha20-Poly1305 也能找到独立 oracle；Go 的 `%q` 打印 `[]byte` **不是**合法 Rust 字面量（`\a`/`\v`/裸 UTF-8），KAT 生成器要输出 hex。
 
 ## 10. 关键证据（PORT_SPEC 索引）
 - 零拷贝/双 lwIP：§2.2；DLWLwipContext：§2.3；TCP 流 FSM：§2.4；UDP：§2.5；DNS+Fake-IP：§2.6；
