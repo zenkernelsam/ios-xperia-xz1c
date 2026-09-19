@@ -46,7 +46,7 @@ start_singbox() { # $1 port
 {"inbounds":[{"type":"socks","listen":"127.0.0.1","listen_port":$1}],
  "outbounds":[{"type":"direct"}]}
 EOF
-  "$B" -c "$TMP/sb.json" >/dev/null 2>&1 & PIDS+=($!)
+  "$B" run -c "$TMP/sb.json" >/dev/null 2>&1 & PIDS+=($!)
 }
 
 bench_one() { # name startfunc
