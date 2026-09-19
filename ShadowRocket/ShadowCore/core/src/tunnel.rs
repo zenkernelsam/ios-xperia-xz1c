@@ -890,6 +890,123 @@ mod tests {
         );
     }
 
+    /// The shape the one observed flake had: a small response that ends the
+    /// connection, repeated, through the encrypted path. A body that goes
+    /// missing here is the loss that a single run showed and three reruns did
+    /// not, so this is what makes it reproducible or retires it.
+    ///
+    /// `cargo test --release -- --ignored --nocapture stress_small`
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn stress_small_responses_through_the_go_node() {
+        let addr = std::env::var("SHADOWCORE_SS_INTEROP")
+            .expect("set SHADOWCORE_SS_INTEROP=host:port (scripts/interop.sh does)");
+        let (node_host, node_port) = addr.split_once(':').expect("host:port");
+        let method =
+            std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into());
+        let rounds: usize = std::env::var("SHADOWCORE_STRESS_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60);
+
+        // A body of the size that went missing, with a per-round marker so a
+        // mix-up between rounds cannot pass as success.
+        const BODY_LEN: usize = 23;
+        let (origin, origin_port) = spawn_origin("SHADOWCORE_TUNNEL_SS_OK");
+
+        let backend = Arc::from(
+            Registry::builtin()
+                .build(&Server {
+                    kind: "Shadowsocks".into(),
+                    host: node_host.into(),
+                    port: node_port.parse().expect("node port"),
+                    password: "shadowcore-interop".into(),
+                    method,
+                    forward: false,
+                })
+                .expect("Shadowsocks backend"),
+        );
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let origin_addr: SocketAddr = origin.parse().expect("origin address");
+
+        for round in 0..rounds {
+            // A fresh client port per round, so nothing is served by a socket
+            // left over from the previous one.
+            let cli = host.connect(41000 + round as u16, origin_addr);
+            let want = tunnel.accepted() + 1;
+            drive_until_accepted(&mut tunnel, &mut host, want, cli);
+            let request =
+                format!("GET / HTTP/1.0\r\nHost: {origin}\r\nConnection: close\r\n\r\n");
+            host.tcp(cli).send_slice(request.as_bytes()).unwrap();
+
+            const MARKER: &str = "SHADOWCORE_TUNNEL_SS_OK";
+            let mut received = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "round {round}: stalled after {} bytes: {:?}",
+                    received.len(),
+                    String::from_utf8_lossy(&received)
+                );
+                tunnel.poll();
+                host.poll();
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = host.tcp(cli).recv_slice(&mut buf) {
+                    received.extend_from_slice(&buf[..n]);
+                }
+                // Stop on the marker, not on a byte count: the response head
+                // counts toward the length and would end the round early.
+                if String::from_utf8_lossy(&received).contains(MARKER)
+                    || host.tcp(cli).state() == tcp::State::Closed
+                {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&received);
+            assert!(
+                text.contains(MARKER),
+                "round {round}: the body went missing: {text:?}"
+            );
+            assert!(
+                text.contains(&format!("Content-Length: {BODY_LEN}")),
+                "round {round}: unexpected response: {text:?}"
+            );
+            // Let the client go, so its flow can retire rather than linger.
+            host.tcp(cli).close();
+        }
+
+        // Every flow should be retired once both sides are done; if one lingers,
+        // its buffers are still held and a long run would exhaust the pool.
+        for _ in 0..500 {
+            tunnel.poll();
+            host.poll();
+            if tunnel.finished() == rounds {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            tunnel.finished(),
+            rounds,
+            "flows retired: {} of {rounds}",
+            tunnel.finished()
+        );
+    }
+
     /// Two flows at once, so a stray shared buffer or a mixed-up socket handle
     /// shows up rather than passing by luck.
     #[test]

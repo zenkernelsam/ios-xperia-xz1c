@@ -84,11 +84,17 @@ for METHOD in aes-256-gcm chacha20-ietf-poly1305; do
 
   # The same node, driven by the assembled kernel in-process: TUN -> stack ->
   # F5 stream FSM -> SS AEAD -> Go node -> origin, asserted in the test.
-  # host:port, not a bare port: the tests parse the address.
+  # host:port, not a bare port: the tests parse the address. Two tests: one
+  # request end to end, then the same shape repeated, because a single response
+  # going missing is what a flaky run looked like once.
   if SHADOWCORE_SS_INTEROP="127.0.0.1:$RELAY" SHADOWCORE_SS_METHOD="$METHOD" \
-     cargo test --quiet the_tunnel_reaches -- --ignored --nocapture \
+     SHADOWCORE_STRESS_ROUNDS="40" \
+     cargo test --quiet -- --ignored --nocapture \
+       the_tunnel_reaches stress_small_responses \
        >"$TMP/tunnel-$METHOD.log" 2>&1; then
-    echo "  PASS: the assembled kernel reached an origin through the Go node"
+    grep -E '^test result' "$TMP/tunnel-$METHOD.log" | sed 's/^/  /' || true
+    echo "  PASS: the assembled kernel reached an origin through the Go node,"
+    echo "        and 40 more requests arrived intact"
   else
     echo "  FAIL: the assembled kernel over SS"
     cat "$TMP/tunnel-$METHOD.log"
