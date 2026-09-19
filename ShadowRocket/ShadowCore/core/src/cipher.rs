@@ -150,6 +150,10 @@ impl Aead for Plain {
 mod rustcrypto {
     use super::Aead;
     // `aead` is re-exported by these crates, so it is not a direct dependency.
+    // `AeadInPlace` is deprecated in aead 0.6 in favour of `AeadInOut`, but it
+    // is the one whose detached calls work on a plain slice, which is what keeps
+    // the record path allocation free.
+    #[allow(deprecated)]
     use aes_gcm::aead::{
         Aead as _, AeadCore, AeadInPlace, Key, KeyInit, KeySizeUser, Nonce, Payload, Tag,
     };

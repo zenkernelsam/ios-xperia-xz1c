@@ -180,7 +180,7 @@ impl CoalescingTimer {
                         return;
                     }
                     let due = g.due.expect("armed");
-                    let mut seen = g.gen;
+                    let seen = g.gen;
                     let now = Instant::now();
                     if now < due {
                         let (ng, _) = cv.wait_timeout(g, due - now).unwrap();

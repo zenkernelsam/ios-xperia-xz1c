@@ -1,6 +1,13 @@
 //! ShadowCore v2 (Rust) - foundation-first learning kernel.
 //! F1: workspace skeleton + backend registry + SOCKS5/HTTP inbound + CLI.
 
+// The foundation is built ahead of its users: the cipher dispatch helpers, the
+// serial queue and its timer, the pool's statistics and the host-app entry
+// points all land in F1-F9 and are covered by their tests, but the layers that
+// call them in the binary arrive with U2-U8. Allowing dead code here keeps a
+// *real* one visible; delete this attribute once those layers are wired.
+#![allow(dead_code)]
+
 mod backend;
 mod buf;
 mod cipher;
