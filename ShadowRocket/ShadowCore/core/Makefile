@@ -1,4 +1,4 @@
-.PHONY: all test bench smoke tun interop check clean
+.PHONY: all test bench bench-tunnel smoke tun interop check clean
 
 # F9: one command for the gates, one for the numbers.
 all: test
@@ -29,6 +29,11 @@ interop:
 # sing-box on a real TUN needs root and lives in ../scripts/bench.sh.
 bench:
 	cargo test --release -- --ignored --nocapture bench_
+
+# F9: throughput through the assembled path (TUN, stack, F5, backend, origin),
+# with the cipher when scripts/interop.sh provides a node.
+bench-tunnel:
+	cargo test --release -- --ignored --nocapture bench_tunnel
 
 clean:
 	cargo clean

@@ -68,6 +68,8 @@ ShadowCore/                       # ★ 自研内核
 - `b399a28` test(core): U1 interop over two cipher families
 - `a8efbfc` feat(core): assemble the data path — TUN, stack, stream FSM and backend in one flow
 - `75cdd01` feat(core): the encrypted data path, end to end against an independent node
+- `af329ce` test(core): F9 benchmark through the assembled path, and one less copy
+- `2647b28` perf(core): decrypt records in place, as the author's cipher call does
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
@@ -137,6 +139,14 @@ ShadowCore/                       # ★ 自研内核
   - **F5 的 ACK 阈值必须配定时器**：只按阈值合并会把小请求（如一个 GET）无限期扣住——作者引擎里那个 flush 定时器就是干这个的；Tunnel 在"最早未读字节已等 2ms"时强制读一次。
   - **一个 smoltcp socket 只服务一条连接**：接受后立刻换新 listener。**同端口的 listener 池不行**（实测：socket 停在 `SynReceived`，握手永不完成），因此同一批 ingress 里的第二个连接会被拒。lwIP 是 clone listen PCB（有真 backlog），smoltcp 表达不了 → 已写在模块注释里。
   - **非阻塞 + 分帧必须缓冲**：SS 流只在**整条记录到齐**时才解密（记住"长度已解出"的中间态），否则短读会串帧；发送侧把塞不下的密文排队，写完才封下一条。
+- **装配路径吞吐**（`make bench-tunnel` / `cargo test --release -- --ignored --nocapture bench_tunnel`，16 MiB，内存 TUN 对）：
+  | 路径 | 吞吐 |
+  |---|---|
+  | direct（无加密） | 171~214 MiB/s（机器负载敏感） |
+  | aes-256-gcm（SS） | 125~131 MiB/s |
+  | chacha20-ietf-poly1305 | 76 → **94** MiB/s（改为原地解密后 +24%） |
+  ⚠️ 口径诚实说明：该数含**测试替身**（内存 TUN 每包一次 `Vec` 分配 + 两个 smoltcp 栈），所以远低于裸栈的 670~830 MiB/s；它是"装配可用 + cipher 边际成本"的证据，不是内核热路径上限。要拿真实上限必须走真 TUN（需 root）。
+- **已做的热路径优化**：AEAD 增加 `open_detached`（原地解密，`decrypt_in_place_detached`），记录不再为"载荷 + 解密输出"各分配一个 Vec，长度记录改用栈数组。**写方向仍未原地化**（`seal_record` 自建输出 Vec），下一步。
 - 验收（**免 root、免外部服务**）：
   - `tunnel::a_flow_crosses_the_stack_to_a_real_origin`：对端栈请求真实 origin 地址 → Tunnel 接受并拨号 → HTTP 响应头+体原样穿回。
   - `tunnel::two_flows_do_not_share_state`：两条流并发（顺序握手，见上限制），共用缓冲/句柄错乱会失败而不是侥幸通过。
@@ -168,7 +178,8 @@ ShadowCore/                       # ★ 自研内核
 6. ~~**F6** 串行队列 + 合并定时器~~：✅ `faf0e29`，10k 任务单线程串行 + 10k kick 合并。
 7. ~~**F7** 后端注册表 + cipher 统一派发~~：✅ `f702656`，28 类型全表 + method id 派发表。
 8. ~~**F8** 配置/CLI（JSON）~~：✅ `5e5334e`，JSON 与 key=value 双格式 + `-gen-config` 往返。
-9. **F9**（部分）：✅ 属性测试 + `make test`/`make bench` 出数（16 MiB 过用户态栈约 670~830 MiB/s，池 0 增长）。
+9. **F9**（部分）：✅ 属性测试 + `make test`/`make bench`（裸栈 670~830 MiB/s）**+ 装配路径**（含 cipher，见 §6a 表）。
+   剩余：① 写方向原地加密；② 真 TUN 三内核对比（见下）。
    ❌ **待补**：三内核真 TUN 流量对比。需要：`sudo` 建 TUN 接口 + 装好 Xray/sing-box 二进制；
    脚本骨架可复用 `../scripts/bench.sh`（Go 原型是 loopback 口径），TUN 模式要新增
    "TUN→ShadowCore→出站" 与 "TUN→Xray/sing-box" 的同用例对比、3+ 次取中位。
@@ -203,6 +214,7 @@ ShadowCore/                       # ★ 自研内核
 - **smoltcp 不能用"同端口多 listener"当 backlog**：实测握手停在 `SynReceived` 永不完成；只能"接受即换 listener"，代价是同批 ingress 的第二个连接被拒（lwIP 有真 backlog，smoltcp 没有）。
 - **非阻塞 socket 上做分帧必须自己缓冲**：`read_exact` 读到一半遇 `WouldBlock` 会丢半条记录并串帧；同理发送侧要塞不下的密文排队，否则半条记录被重封或丢失。
 - **`sample <name> 1` 前先杀掉同名的僵尸进程**：被杀掉的 `cargo test` 会留下同名的测试二进制，采样到的是**旧进程**（栈里出现已删除的函数），据此推断会南辕北辙。本会话为此浪费了数轮。
+- RustCrypto 0.6 系 API 仍在变：`decrypt_in_place_detached` 属于 **`AeadInPlace` trait**，不 `use` 进作用域会报"no method named ..."；`encrypt_in_place_detached` 已 deprecated（用 `#[allow(deprecated)]` + 注释说明为何仍用它）。改这类代码时用**精确 Edit**，别用脆弱的字符串批量替换（本会话为此空转数轮）。
 - 用 `cargo test <filter>` 跑**需要特定测试装置**的用例时，filter 必须只命中该装置能服务的用例：用 echo 节点跑"relay 才有意义"的用例，失败原因是正确的（但浪费时间）。
 - 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。
 - Go 侧拉 `golang.org/x/crypto` **可以联网**（proxy.golang.org 通），因此 ChaCha20-Poly1305 也能找到独立 oracle；Go 的 `%q` 打印 `[]byte` **不是**合法 Rust 字面量（`\a`/`\v`/裸 UTF-8），KAT 生成器要输出 hex。
