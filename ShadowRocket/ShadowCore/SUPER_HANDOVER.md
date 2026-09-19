@@ -40,11 +40,10 @@ ShadowCore/                       # ★ 自研内核
 
 ## 3. 环境（已部署）
 - 工具链：**Go 1.27.1**、**sing-box 1.14.1**、**Xray-core 26.3.27**、git 2.39、python3 3.9、node 24。
-- **Rust**：`brew install rust` **后台安装中**（终端 id=1，非卡死）。注意：`rust` 会**连带下载 llvm@22**（很大，~1GB 级），
-  故耗时较长。判断是否在动：`ls -lt ~/Library/Caches/Homebrew/downloads | head`（`--rust--*.incomplete` 与 `--llvm@22--*.incomplete` 体积在涨即在下载）。
-  - 装好标志：`cargo --version` 有输出、`/opt/homebrew/Cellar/rust` 出现。
-  - **更轻的替代**（不想等 LLVM）：`brew install rustup && rustup-init -y`（装 rustc/cargo，不拉 LLVM）。
-  - 若重试 `brew install rust` 报锁冲突：说明旧进程仍在下载，**等它完成**即可，不要强行删锁。
+- **Rust**：✅ 已装好（`cargo 1.98.1` / `rustc 1.98.1`，Homebrew）。
+  - 教训：ghcr.io 直连会**卡死**（0MB/15s）；换 **USTC 镜像**后 ~13MB/s 秒装：
+    `export HOMEBREW_API_DOMAIN="https://mirrors.ustc.edu.cn/homebrew-bottles/api"; export HOMEBREW_BOTTLE_DOMAIN="https://mirrors.ustc.edu.cn/homebrew-bottles"; brew install rust`
+  - `rust` 连带 `llvm@22`（~1GB）较大；若重装报锁冲突 → 旧进程还在下，等它完成，勿强删锁。
 - IDA MCP（HTTP JSON-RPC）：`POST http://127.0.0.1:13337/mcp`；客户端 `.ida-mcp/idamcp_client.py`（含 `wait_ready`）。
 - 后台守护进程（整夜采集）**已停止**（已稳态 done=0，语料 20093 完整）。如需再采：`python3 .ida-mcp/run_inida_loop.py`。
 
@@ -68,10 +67,8 @@ ShadowCore/                       # ★ 自研内核
 ## 6. ShadowCore v2（Rust）— F1 骨架（进行中）
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - F1 已写：workspace 单 crate、`io_util`（`Stream/dup`、`pipe`、`Duplex`、`Prefixed` 嗅探）、`config`（简易 key=value）、`socks::encode_addr`、`backend`（trait+registry+direct）、`inbound`（socks5/http/mixed）、`tun/net/stream` 占位、`main`（-config/-gen-config/-version）。
-- 编译/验证（Rust 装好后）：
-  ```bash
-  cd ShadowRocket/ShadowCore/core && cargo build && cargo clippy
-  ```
+- 编译/验证：✅ `cd ShadowRocket/ShadowCore/core && cargo build` **已通过**（仅 dead-code 警告=占位模块 `tun/net/stream/socks`，正常）。
+- 剩余 F1 收尾：写 Rust 冒烟脚本（mixed 监听→curl SOCKS5/CONNECT）→ 提交。
 - ⚠️ 待检查点：`inbound/http.rs` 的 `BufReader::new(&mut *c)` 逐行读可能**吞掉请求后的早到字节**（F1 暂接受，后续修）。
 
 ## 7. 关键设计决策
@@ -81,7 +78,7 @@ ShadowCore/                       # ★ 自研内核
 - 基准必须走**真实数据路径**（TUN→lwIP→流→AEAD→出站）才有意义；当前 loopback 直连仅供参考。
 
 ## 8. 下一步（严格按 KERNEL_PLAN.md）
-1. **F1 收尾**：装好 Rust → `cargo build` 通过 → 冒烟 → 提交。
+1. **F1 收尾**：✅ Rust 装好、✅ `cargo build` 通过；剩：冒烟脚本 → 提交。
 2. **F2** TUN 抽象（macOS `utun`/Linux `/dev/net/tun`/Android fd）→ 读到 IP 包。
 3. **F3** 用户态 TCP/IP（**smoltcp** 优先，必要时 FFI lwIP）→ 能应答 ICMP/TCP。
 4. **F4** 零拷贝缓冲（池化 Buf，无 memcpy 交接）。
@@ -96,6 +93,7 @@ ShadowCore/                       # ★ 自研内核
 - 测试里 `t.Logf` 在测试结束后调用 → panic；改 stderr。
 - `brew install` 易被前台超时杀掉 → **后台跑 + 轮询**。
 - IDA：`entity_query` 默认只回 100 条需分页；`auto_analysis_ready` 未就绪时采集会固化半成品。
+- **brew 直连 ghcr.io 会静默卡死**（0MB/15s）→ 换 USTC 镜像（见 §3）。
 
 ## 10. 关键证据（PORT_SPEC 索引）
 - 零拷贝/双 lwIP：§2.2；DLWLwipContext：§2.3；TCP 流 FSM：§2.4；UDP：§2.5；DNS+Fake-IP：§2.6；

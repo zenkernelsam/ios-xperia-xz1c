@@ -1,7 +1,6 @@
 //! SOCKS5 CONNECT handshake -> "host:port" (see PORT_SPEC §2.1).
 
 use crate::io_util::Duplex;
-use std::io::Read;
 
 pub fn handshake(c: &mut dyn Duplex) -> Result<String, String> {
     let mut b = [0u8; 2];

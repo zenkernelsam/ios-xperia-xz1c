@@ -1,7 +1,7 @@
 //! HTTP CONNECT handshake -> "host:port" (minimal; plain proxying out of scope).
 
 use crate::io_util::Duplex;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 
 pub fn handshake(c: &mut dyn Duplex) -> Result<String, String> {
     // Wrap without consuming past headers is hard on a &mut dyn; read line by line.

@@ -65,7 +65,7 @@ fn main() {
         password: srv.password.clone(),
         method: srv.method.clone(),
     };
-    let backend = match backend::build(&bserver) {
+    let backend: Arc<dyn backend::Backend> = match backend::build(&bserver) {
         Ok(b) => Arc::from(b),
         Err(e) => {
             eprintln!("backend: {e}");
