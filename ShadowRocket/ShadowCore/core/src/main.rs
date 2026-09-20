@@ -13,6 +13,7 @@ mod buf;
 mod cipher;
 mod config;
 mod dns;
+mod dns_tunnel;
 mod fakeip;
 mod inbound;
 mod io_util;
