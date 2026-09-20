@@ -28,7 +28,7 @@
 use crate::backend::Backend;
 use crate::buf::Buf;
 use crate::dns_tunnel::{Pool, Resolver, Upstreams};
-use crate::fakeip::FakeIp;
+use crate::fakeip::{Derived, FakeIp};
 use crate::io_util::Stream;
 use crate::net::Net;
 use crate::stream::Stream as StreamFsm;
@@ -36,6 +36,7 @@ use crate::tun::TunDevice;
 use crate::udp_entry::{Entry, SharedEntry};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
+use smoltcp::wire::IpAddress;
 use std::io::{self, Read};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -52,6 +53,10 @@ const CHUNK: usize = 16 * 1024;
 /// exactly this reason (its `cancelTimer`/coalescing timer flushes the deferred
 /// ACK), so the tunnel carries the timer half.
 const ACK_DELAY: Duration = Duration::from_millis(2);
+
+/// How many "why this flow could not be opened" reasons are kept, so the list cannot grow
+/// without bound.
+const MAX_REFUSALS: usize = 16;
 
 /// One relayed flow: a terminated client connection on one side, the backend
 /// stream on the other.
@@ -96,6 +101,13 @@ pub struct Tunnel<D: TunDevice> {
     /// answers every name with an address it cannot then reach - which turns a working
     /// device into one that resolves nothing, worse than not touching UDP at all.
     udp: Option<std::sync::Arc<std::sync::Mutex<Entry>>>,
+    /// Why the last few flows could not be opened.
+    ///
+    /// A reset tells the client as much as the engine tells it, but it tells a *caller*
+    /// nothing: an address with no name behind it and a far side that refused the
+    /// connection look identical from outside. The UDP side keeps its reasons for the same
+    /// purpose.
+    refusals: Vec<String>,
 }
 
 impl<D: TunDevice> Tunnel<D> {
@@ -117,6 +129,7 @@ impl<D: TunDevice> Tunnel<D> {
             accepted: 0,
             finished: 0,
             udp: None,
+            refusals: Vec::new(),
         }
     }
 
@@ -142,6 +155,63 @@ impl<D: TunDevice> Tunnel<D> {
     /// The UDP side, once it is installed.
     pub fn udp(&self) -> Option<&std::sync::Arc<std::sync::Mutex<Entry>>> {
         self.udp.as_ref()
+    }
+
+    /// Why the last few flows could not be opened.
+    pub fn refusals(&self) -> &[String] {
+        &self.refusals
+    }
+
+    fn refuse(&mut self, reason: String) {
+        if self.refusals.len() >= MAX_REFUSALS {
+            self.refusals.remove(0);
+        }
+        self.refusals.push(reason);
+    }
+
+    /// The outbound target for a destination, with a fake address turned back into the name
+    /// it stands for.
+    ///
+    /// The author's engine does this on the accept path as well as on the UDP one:
+    /// `isFakeIp(dst)` -> `DLWDNSContext.domainOfAddress:` -> the flow is relayed with
+    /// `isDomain = 1`, so the exit node resolves the name. That is the whole point of
+    /// fake-IP mode - the answer stays consistent with the name and the local resolver is
+    /// never asked - and it is the only thing that makes a connection to `198.18.x.y` mean
+    /// anything at all.
+    ///
+    /// The device's own derived addresses are not names. The engine rejects a connection to
+    /// the black hole outright, and the rest are refused here with a reason instead of being
+    /// dialled: an address that exists only inside this device would leave the client
+    /// waiting on a connection nothing can answer.
+    fn outbound_target(&self, dst: Ipv4Addr, port: u16) -> Result<String, &'static str> {
+        // No UDP side means no pool: the tunnel is not in fake-IP mode, and the address the
+        // client asked for is the address to reach.
+        let Some(shared) = self.udp.as_ref() else {
+            return Ok(format!("{dst}:{port}"));
+        };
+        let Ok(entry) = shared.lock() else {
+            return Ok(format!("{dst}:{port}"));
+        };
+        let pool = entry.pool();
+        match pool.derived(dst) {
+            // The DNS address is a UDP-only hijack: DNS over TCP is not implemented, so this
+            // is refused rather than dialled as if it were a host.
+            Some(Derived::Dns) => Err("dns over tcp is not implemented yet"),
+            Some(Derived::Gateway) => Err("the control channel is not implemented yet"),
+            Some(Derived::BlackHole) => Err("the destination is the black-hole address"),
+            Some(Derived::Unnamed) => Err("a reserved address in the fake range"),
+            None => {
+                if !pool.contains(dst) {
+                    return Ok(format!("{dst}:{port}"));
+                }
+                match pool.domain_of(dst, entry.now()) {
+                    Some(name) => Ok(format!("{name}:{port}")),
+                    // In the range but never handed out: not a name, and not an address
+                    // worth reaching either. The UDP path refuses this case the same way.
+                    None => Err("a fake address that stands for nothing"),
+                }
+            }
+        }
     }
 
     /// The stack underneath, for tests.
@@ -302,12 +372,28 @@ impl<D: TunDevice> Tunnel<D> {
         // The destination the client asked for, not the client itself: our
         // stack accepts traffic for any address, so the local endpoint of the
         // accepted connection is the original destination.
-        let target = match self.net.tcp(handle).local_endpoint() {
-            Some(ep) => format!("{}:{}", ep.addr, ep.port),
+        let (dst, port) = match self.net.tcp(handle).local_endpoint() {
+            Some(ep) => (ep.addr, ep.port),
             None => {
                 self.net.tcp(handle).abort();
                 return;
             }
+        };
+        // Only an IPv4 destination can stand for a name: the pool is IPv4, and the engine's
+        // IPv6 fake prefix is the low-level path (not implemented here). An IPv6 literal is
+        // dialled as written, in brackets so the port cannot be read as part of the address.
+        let target = match dst {
+            IpAddress::Ipv4(v4) => match self.outbound_target(v4, port) {
+                Ok(target) => target,
+                // A destination this device cannot mean: refused with a reason rather than
+                // dialled, with the same reset the engine sends for it.
+                Err(why) => {
+                    self.refuse(why.to_string());
+                    self.net.tcp(handle).abort();
+                    return;
+                }
+            },
+            IpAddress::Ipv6(v6) => format!("[{v6}]:{port}"),
         };
         match self.backend.dial(&target) {
             Ok(remote) => {
@@ -331,7 +417,10 @@ impl<D: TunDevice> Tunnel<D> {
             }
             // A node we cannot reach is this flow's problem, not the tunnel's:
             // reset it so the client sees a refusal rather than a hang.
-            Err(_) => self.net.tcp(handle).abort(),
+            Err(e) => {
+                self.refuse(format!("{target} could not be reached: {e}"));
+                self.net.tcp(handle).abort();
+            }
         }
     }
 
@@ -470,9 +559,11 @@ impl<D: TunDevice> Tunnel<D> {
 mod tests {
     use super::*;
     use crate::backend::{Registry, Server};
+    use crate::io_util::TcpStreamBox;
     use crate::tun::loopback;
     use std::io::Write as _;
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     const FIRE: [u8; 4] = [10, 9, 0, 2];
@@ -1297,6 +1388,175 @@ mod tests {
                 .pool()
                 .contains(addr),
             "the address is from the pool, so a later connection can be reversed"
+        );
+    }
+
+    /// A backend that records the target it was asked for, then connects to that port on the
+    /// loopback.
+    ///
+    /// The name cannot resolve here, and resolving it is not what these tests are about: what
+    /// the tunnel *asked for* is, and the port is enough to reach the origin either way.
+    struct Recorder {
+        targets: Mutex<Vec<String>>,
+    }
+
+    impl Recorder {
+        fn new() -> Arc<Recorder> {
+            Arc::new(Recorder {
+                targets: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn targets(&self) -> Vec<String> {
+            self.targets.lock().expect("targets").clone()
+        }
+    }
+
+    impl Backend for Recorder {
+        fn name(&self) -> &str {
+            "recorder"
+        }
+
+        fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+            self.targets
+                .lock()
+                .expect("targets")
+                .push(target.to_string());
+            let port: u16 = target
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse().ok())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "no port in the target")
+                })?;
+            let s = TcpStream::connect(("127.0.0.1", port))?;
+            s.set_nodelay(true).ok();
+            Ok(Box::new(TcpStreamBox(s)))
+        }
+    }
+
+    /// Fake-IP on the TCP side: a connection to an address the pool handed out is dialled by
+    /// the *name* that address stands for.
+    ///
+    /// The engine does this on the accept path (`isFakeIp(dst)` ->
+    /// `DLWDNSContext.domainOfAddress:` -> relayed with `isDomain = 1`), and it is what makes
+    /// fake-IP mode mean anything: the exit node resolves the name, so the answer stays
+    /// consistent with the name and the local resolver is never asked.
+    ///
+    /// The recording backend is what makes this testable. It only ever connects to the *port*
+    /// of the target it was handed, so the origin's body arriving at all proves the tunnel
+    /// dialled `name:port` - and the recorded string says which name.
+    #[test]
+    fn a_connection_to_a_fake_address_is_dialled_by_name() {
+        const BODY: &str = "SHADOWCORE_FAKEIP_TCP";
+        let (_origin, origin_port) = spawn_origin(BODY);
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        // The pool only exists once the UDP side is installed, which is also what puts the
+        // tunnel in fake-IP mode.
+        tunnel.intercept_udp("127.0.0.1:9".parse().expect("an address"), 53);
+        let fake = {
+            let mut entry = tunnel.udp().expect("installed").lock().expect("lock");
+            let now = entry.now();
+            entry
+                .pool_mut()
+                .assign("api.example", 60, now)
+                .expect("the pool has room")
+        };
+
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let a = host.connect(40001, SocketAddr::from((fake, origin_port)));
+        drive_until_accepted(&mut tunnel, &mut host, 1, a);
+        host.tcp(a)
+            .send_slice(b"GET / HTTP/1.0\r\nHost: api.example\r\n\r\n")
+            .expect("send the request");
+
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !got.ends_with(BODY.as_bytes()) {
+            assert!(
+                Instant::now() < deadline,
+                "stalled after {} bytes: client {:?}, refusals {:?}",
+                got.len(),
+                host.tcp(a).state(),
+                tunnel.refusals()
+            );
+            tunnel.poll();
+            host.poll();
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("api.example:{origin_port}")],
+            "the tunnel asked for the name the fake address stood for, not the address"
+        );
+    }
+
+    /// The device's own derived addresses are not names: the engine rejects a connection to
+    /// the black hole outright, and nothing is dialled for it.
+    #[test]
+    fn a_connection_to_the_black_hole_is_refused_without_dialling() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_NEVER");
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        tunnel.intercept_udp("127.0.0.1:9".parse().expect("an address"), 53);
+        let black_hole = tunnel
+            .udp()
+            .expect("installed")
+            .lock()
+            .expect("lock")
+            .pool()
+            .black_hole_address();
+
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let _a = host.connect(40001, SocketAddr::from((black_hole, origin_port)));
+        for _ in 0..50 {
+            tunnel.poll();
+            host.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(
+            tunnel.accepted(),
+            0,
+            "no flow is opened for a reserved address"
+        );
+        assert!(recorder.targets().is_empty(), "and nothing is dialled");
+        assert!(
+            tunnel.refusals().iter().any(|r| r.contains("black-hole")),
+            "the reason is kept: {:?}",
+            tunnel.refusals()
         );
     }
 }

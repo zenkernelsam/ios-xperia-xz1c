@@ -277,7 +277,7 @@ ShadowCore/                       # ★ 自研内核
       - ✅ ② DNS 线格式编解码 `src/dns.rs`：作者自研的 12B 头（随机 id、flags 只置 `0x0100`、QDCOUNT=1）、QNAME/QTYPE、压缩指针（带环路保护 → 拒绝而不是空转）、以及 `dummyIpRecordForName:type:` 等价的自答记录。
       - ✅ ③ 策略层 `src/dns_tunnel.rs`：五个上游池的引擎顺序、真实 UDP 交换（先 connect 再收，只接受本查询的 id）、按**最短 TTL** 的缓存、伪造应答 + 反查（`name_for`）。
       - ✅ ④ 互通段：`interop.sh` 的 `=== dns ===` 用 Go 节点的**手写 DNS 应答**做真 UDP 解析，且节点日志只有**一条**应答 → 证明第二次询问来自缓存。
-      - ⏭ **U3 尚未做**：DoT/DoH/DoQ（现只有 UDP；截断应答需 TCP 重试，代码里明确报"未实现"而不是给半条答案）；ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录目前按 `RData::Other` 原样保留未解析）；**接进数据面**（tunnel 拦截 UDP:53 用 fake-IP 自答 + 用 `domain_of` 把到达伪地址的连接还原成域名）——这需要先补 UDP 路径（U6）。
+      - ⏭ **U3 尚未做**：DoT/DoH/DoQ（现只有 UDP；截断应答需 TCP 重试，代码里明确报"未实现"而不是给半条答案）；ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录目前按 `RData::Other` 原样保留未解析）。**接进数据面已做**，见下面 🌟 两条。
     **U6 进度（`173b27d` + `503ca072`）**：
       - ✅ 会话表 `src/udp.rs`：键 = `host:port:sport`（与作者的 `relayKeyWithHost:port:sport:` 一致：**含客户端源端口，不含客户端地址**，因为隧道后面只有一个客户端）+ 空闲超时回收；`rejectCache`（带 TTL 的记忆，避免客户端重试时每包重复匹配规则）；端口白名单（`allowPorts` 那一半，规则管理器那半属 U4）。
       - ✅ **伪造 STUN 应答**：`proto == 0x2112A442` 且 `type == 7168` → 回一个 Binding Success，mapped address 给**伪地址**（XOR 后上线），让探测者拿不到真实地址——这是作者防 NAT 探测的做法。
@@ -286,7 +286,13 @@ ShadowCore/                       # ★ 自研内核
       - ✅ **入口决策** `udp::decide`：按 `handlePacket:` 的**顺序**——STUN 先于一切 → 端口过滤先于目的查询 → 拒绝缓存先于二次查询 → 引擎自己的地址（DNS/网关/黑洞）先于池里的名字 → 真实地址直连 / 伪地址还原成名字。纯函数，顺序由测试钉住。
       - ✅ **认领钩子** `net::Claim` + `TunLink`：钩子在包交 smoltcp **之前**看到它，被认领的包永不到栈，钩子自答的包从同一设备发出；被 **拒绝** 的包仍归栈（测试用一个 ICMP echo 证明：只认领 UDP:53 的钩子不会吞掉其他协议）。`Net::flush_claim()` 让 poll 循环把"上游回复到达时"才产生的包也能发出去（回复不是随着收包一起来的）。
       - ✅ **执行层** `src/udp_entry.rs`：一次收包 → 自答（fake-IP 池）/ 开流（名字先解析，或直接地址）/ 拒绝（原因保留）。**回复形态与 flow key 分开存**：key 是引擎的（host + 目的端口 + 客户端源端口），而回复最需要的客户端**地址**恰恰不在里面。
-      - ✅ **已接进 Tunnel**（`351796bc`）：`Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，pool/filter/resolver 由 `Tunnel::new`/`intercept_udp` 传入；端到端测试 `a_dns_query_is_answered_without_the_stack_seeing_it` 钉住"DNS 查询被自答、栈看不到这个包"。**仍未做**：TCP 侧用 fake 地址建连时还原域名（U3 与 U4 的交界）、DoT/DoH/DoQ、ECH。
+      - ✅ **已接进 Tunnel**（`351796bc`）：`Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，pool/filter/resolver 由 `Tunnel::new`/`intercept_udp` 传入；端到端测试 `a_dns_query_is_answered_without_the_stack_seeing_it` 钉住"DNS 查询被自答、栈看不到这个包"。
+      - ✅ **🌟 TCP 侧也做 fake-IP 反查**（本轮）：accept 时先按引擎顺序处理保留地址（黑洞→拒绝：作者就是 `rejectTCPPacket4:`；控制通道→拒绝（U7 未做）；DNS 地址→拒绝，因为 DoT 未做），否则 `domain_of(dst, entry.now())` 得域名 → 出站 target 用 **`name:port`**——即作者的 `isFakeIp(dst)` → `DLWDNSContext.domainOfAddress:` → `isDomain=1`（PORT_SPEC §2.6 第 314/349 行）。这是 fake-IP 模式的意义所在：由出口节点去解析，答案与名字保持一致，本地不再泄漏 DNS。
+        - 验收：`a_connection_to_a_fake_address_is_dialled_by_name`（用一个记录 target 的 backend 钉住"出站拿到的是**域名**而不是伪地址"，并且请求真的穿回到 origin；**删掉反查该测试即失败**，已反向验证）；`a_connection_to_the_black_hole_is_refused_without_dialling`（保留地址不拨号、原因保留在 `Tunnel::refusals()`）。
+        - 口径：域名型 target 本来就已被各后端支持（SS 的 ATYP=3 域名字段就是 interop 在用的那条路），`direct` 则靠 `TcpStream::connect` 自己解析——所以这里不需要新的传输层能力。
+      - ✅ **🌟 出货二进制真的会装它**（本轮修的一个接线缺口）：`intercept_udp` 此前**除 tunnel 自己的测试外没有任何调用者**——U3/U6 整条 fake-IP 数据面只在测试里可达，而每个门禁都是绿的。（教训：**门禁绿 ≠ 功能可达**；要专门查"这个入口有没有 caller"。）现在 `-config` 的 tun 段可写 `tun_dns=<host:port>`（JSON 用 `"dns":"1.1.1.1:53"`），启动时 `install_dns()` 装上并打印 `dns hijack on: upstream …, fake-IP 198.18.0.0/15`；不开就打印 `off` + 怎么开，而不是静默。
+        - 验收（免 root）：`main.rs` 的 `dns_wiring::the_hijack_is_installed_only_when_a_resolver_is_configured`——内存设备对上建 Tunnel，断言装了/没装 UDP entry，并断言那行字。
+      - ⏭ **U3 仍未做**：DoT/DoH/DoQ（截断应答需 TCP 重试，代码明确报"未实现"）、ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录按 `RData::Other` 原样保留）。
       - ⏭ 仍未做：中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；UoT。
     **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
     → **下一步优先：共用事件循环 —— 已做完并测出"此路不通"**（`4e32152` + `8740402`）。
@@ -327,6 +333,7 @@ ShadowCore/                       # ★ 自研内核
 - **偶发挂死的定位顺序（这套流程值得复用）**：① `sample <pid> 1` 先确定**哪条路径**在跑（这里直接看到 4 个 `relay_pool::worker` 全停在 `poll`）；② 给事件循环加 opt-in 探针（`SHADOWCORE_RELAY_TRACE`）打印等待集/`revents`/每个 relay 的 eof 与 leftover——它一次性否掉了"等错 fd"这个方向（两个 fd 都注册了 POLLIN、两方向都活着、自身无残留）；③ **把 curl 的响应头与响应体分开存**，因为 `(28) ... with 0 out of 17 bytes received` 与 `with 0 bytes received` **含义不同**（前者=响应头已到达、curl 已知 Content-Length，我用一个"只发头不发体"的本地服务做了阴性对照）；④ 结论于是变成"第一条记录到了、第二条没到"，直接指向"流内部还攥着数据"。
 - **开关的"极性"必须有测试钉住**：`relay_pool::enabled()` 原本的实现读起来是"除非显式写 0，否则开启"，而它上面三处注释（模块顶部、函数自身、`inbound::relay`）都写着"不设 = 关闭"。**不设变量正是出货情形**，于是"默认关闭"实际是"默认开启"：被实测慢 19%/29% 的那条形状一直默认在跑，而且**没有任何一条测试会失败**。修法：把策略抽成 `enabled_from(Option<&str>) -> bool` 纯函数，把 `None`/`""`/`"0"`/`"1"` 四种取值钉住。
 - **局部变量名会遮住函数名**：worker 里本来有个 `let mut drain = [0u8; 256]`（唤醒缓冲），新加的 `fn drain(relay)` 在它下面就成了 "call expression requires function"——改名成 `wake_bytes` 即可。
+- **门禁绿 ≠ 功能可达**：`Tunnel::intercept_udp` 曾经**除了 tunnel 自己的测试外没有任何调用者**（`grep -rn intercept_udp src/` 只有定义与测试），于是 DNS 劫持 + fake-IP + TCP 反查整条数据面只在测试里活着，而四个门禁全绿。**接手一个"已经实现"的模块时，先查它的入口有没有 caller**；现在这条由 `main.rs` 的 `install_dns()` 接上，并有免 root 的验收测试。
 - 用 `read_line` 读没有换行的握手横幅会**永久阻塞**（bufio/BufReader 都一样）→ 定长 `read_exact`。
 - `cargo test` 的过滤参数**只接受一个**；多个过滤串要么用不带空格的单一子串，要么改写测试名。
 - RustCrypto 新版 API：`aead::Aead` 是 alloc 版（自带 `Payload{msg,aad}`，tag 后置）、`Nonce/Tag/Key` 都是 `Array` 别名，构造要用 `<&Nonce<C>>::try_from(slice)`（**turbofish 指定引用**，否则推断成按值复制）；`encrypt_in_place_detached` 已 deprecated。

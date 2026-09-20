@@ -183,6 +183,10 @@ SIZE_MB=64 RUNS=3 bash scripts/bench.sh
 # macOS/Linux 上：真机读包验收
 sudo target/debug/shadowcore -tun-selftest
 sudo target/debug/shadowcore -config /path/to/config-with-tun-section
+# tun 段里加 dns 上游就会装上 DNS 劫持 + fake-IP（不加则明确打印 off）：
+#   tun=10.9.0.2/24
+#   tun_port=80
+#   tun_dns=1.1.1.1:53
 ```
 
 **跑分前先确认机器是空的**：`uptime`。本工程的教训是——同机并行跑两份 benchmark 时，load 会从 7 冲到 65，
@@ -256,7 +260,10 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   - **U2**（Trojan 帧 + Trojan over TLS + **VMess/VLESS**）：注册表两行已可用；`interop.sh` 的 vmess/vless
     段对端是 **Xray（只作 peer，内核不链接不导入）**，两个方向都断言到 body。
   - **U3**（伪 IP 池 + DNS）：`fakeip.rs` / `dns.rs` / `dns_tunnel.rs` 已完成，`interop.sh` 的 dns 段
-    用 Go 节点的手写应答做真 UDP 解析，并用节点日志（只一条应答）证明第二次询问来自缓存。
+    用 Go 节点的手写应答做真 UDP 解析，并用节点日志（只一条应答）证明第二次询问来自缓存；
+    数据面两端都通：UDP:53 在入栈前被认领后**本地自答**，TCP accept 时用 `domain_of` 把伪地址**还原成域名**
+    （即作者的 `isFakeIp(dst)` → `domainOfAddress:` → `isDomain=1`），保留地址（黑洞/网关/DNS）按引擎那样拒绝。
+    出货二进制也会装它：tun 段写 `tun_dns=<host:port>`（JSON 用 `"dns"`），启动时打印 `dns hijack on/off`。
   - **U6**（UDP）：决策 `udp::decide` → 报文编解码 `udp_packet` → 每流 socket `udp_relay` → 执行层
     `udp_entry` → `Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，已接通并有端到端测试。
 - **性能收口**：入站中继抽出 `io_util::Relay`（`4e32152`）后做共用事件循环（`8740402`），**受控 A/B 测出它更慢**
@@ -275,7 +282,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   - 修复：`drain()` 排空到不再有进展（就绪后 + 认领时）；回归测试 `a_buffering_end_is_drained_not_left_holding`
     **在无修复时必失败**（只收到第一个字节，第二个 `WouldBlock`）。
   - 量化：修复前 pool **2/25**（另有历史 1/6、1/20），同一量具下 poll_pipe **0/8**；**修复后 pool 0/25**（同一量具、同一参数）。
-- **仍未做**：U3 余项（DoT/DoH/DoQ、ECH、TCP 侧伪地址反查）、U4 规则四源、U5 链式传输、U7 控制通道、U8 Lua。
+- **仍未做**：U3 余项（DoT/DoH/DoQ、ECH）、U4 规则四源、U5 链式传输、中继形态的 UDP（`backendXUDPPacket`）、U7 控制通道、U8 Lua。
 - **需要 root、必须你手动跑**：`sudo target/debug/shadowcore -tun-selftest`；以及真 utun 下的三内核对比。
 
 ---
@@ -298,6 +305,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 - **"每个就绪事件只推进一趟"的事件循环会把流内部缓冲的数据永久饿死**：被中继的流可能先读走整段、再每次只交出一条记录（`SsStream` 正是如此）。
   第一条记录投递完后 socket 已空，剩余记录藏在流里，没有 fd 会再通知它——于是"响应头到了、响应体永远不到"。修法是排空到无进展为止（`while relay.advance() {}`），不会空转。
 - **`curl` 的两种措辞含义不同**：`(28) ... with 0 out of 17 bytes received` = 响应头已到达（已知长度）；`with 0 bytes received` = 什么都没到。别把前者读成后者。
+- **门禁绿 ≠ 功能可达**：`intercept_udp` 曾经**除了 tunnel 自己的测试外没有任何调用者**，于是整条 fake-IP 数据面只在测试里活着，而四个门禁全绿。接手一个"已经实现"的功能时，用 `grep -rn 'fn_name' src/ | grep -v <所属模块>` 查一遍入口有没有 caller。
 - **`sample` 线程转储是"到底哪条路径在跑"的第一手证据**：偶发挂死时 `sample <pid> 1` 的栈里直接写着 `relay_pool::worker → poll`，
   这比"猜是负载"值钱得多——它一次性排除了 TLS / cipher / 握手阻塞这些方向。重现脚本见 `core/target/repro-flake.sh`（调试辅助，已 gitignore）。
 - 完整清单（约 45 条）见 `SUPER_HANDOVER.md §9` —— **接手前请通读那一节**。

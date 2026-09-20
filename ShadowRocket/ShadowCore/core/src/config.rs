@@ -14,7 +14,7 @@
 
 use crate::backend::Server;
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 /// TUN mode: intercept traffic on a device instead of listening on a socket.
 ///
@@ -33,6 +33,15 @@ pub struct TunConfig {
     /// Interface unit; 0 lets the OS pick the next free one.
     #[serde(default)]
     pub unit: u32,
+    /// Upstream resolver for the DNS hijack: a query to port 53 is answered locally with a
+    /// fake address, and the name behind that address is what an outbound flow is dialled
+    /// with.
+    ///
+    /// Absent means no hijack at all, which is deliberate rather than a default: fake-IP mode
+    /// without a resolver answers every name with an address that nothing can reach, which
+    /// turns a working device into one that resolves nothing.
+    #[serde(default)]
+    pub dns: Option<SocketAddr>,
 }
 
 fn default_prefix() -> u8 {
@@ -158,6 +167,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     prefix,
                     port: default_tun_port(),
                     unit: 0,
+                    dns: None,
                 });
                 tun.address = address;
                 tun.prefix = prefix;
@@ -183,6 +193,18 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "tun_unit needs a tun= line first".to_string())?;
                 tun.unit = unit;
+                cfg.tun = Some(tun);
+            }
+            // The upstream resolver for the DNS hijack, `host:port`.
+            "tun_dns" => {
+                let upstream: SocketAddr = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad tun_dns {v:?}: expected host:port"))?;
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tun_dns needs a tun= line first".to_string())?;
+                tun.dns = Some(upstream);
                 cfg.tun = Some(tun);
             }
             other => return Err(format!("unknown key: {other}")),
@@ -384,6 +406,28 @@ mod tests {
         assert!(parse("tun=10.9.0.2/99\n").is_err());
         // A tun_port without a tun address has nothing to attach to.
         assert!(parse("tun_port=443\n").is_err());
+    }
+
+    /// The DNS hijack is opt-in through the config, because turning it on without an upstream
+    /// is worse than leaving DNS alone.
+    #[test]
+    fn the_dns_upstream_parses_from_both_formats() {
+        let c = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1:53\n").unwrap();
+        assert_eq!(
+            c.tun.expect("tun config").dns,
+            Some("1.1.1.1:53".parse().expect("an address"))
+        );
+        let c = parse(r#"{"tun":{"address":"10.9.0.2","dns":"9.9.9.9:53"}}"#).unwrap();
+        assert_eq!(
+            c.tun.expect("tun config from json").dns,
+            Some("9.9.9.9:53".parse().expect("an address"))
+        );
+        // Off unless asked for.
+        assert!(parse("tun=10.9.0.2/24\n").unwrap().tun.expect("tun").dns.is_none());
+        // A resolver without a port cannot be dialled, and is reported rather than dropped.
+        let e = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1\n").err().expect("refused");
+        assert!(e.contains("tun_dns"), "got: {e}");
+        assert!(parse("tun_dns=1.1.1.1:53\n").is_err());
     }
 
     #[test]
