@@ -47,6 +47,27 @@ pub struct TunLink<D: TunDevice> {
     staged_tx: Vec<u8>,
     /// Packets the device refused, so a test can tell backpressure from loss.
     refused: usize,
+    /// A layer that sees each packet before the stack does.
+    ///
+    /// The author's dispatcher works this way: `handlePacket:` decides what a packet is
+    /// before lwIP's own handling gets a chance at it, which is what lets UDP be a
+    /// packet-level mapping instead of a second socket API. The hook is optional so a
+    /// stack with nobody listening behaves exactly as it did.
+    claim: Option<Box<dyn Claim>>,
+}
+
+/// A layer that may take a packet before the stack sees it.
+pub trait Claim {
+    /// Return true if the packet is this layer's. A claimed packet never reaches the
+    /// stack, so a hook that claims too much silently breaks TCP.
+    fn claim(&mut self, packet: &[u8]) -> bool;
+
+    /// Whatever the hook wants sent back, drained by the link.
+    ///
+    /// The hook cannot send it itself: the device is borrowed by the read it is in the
+    /// middle of. Draining upwards keeps every write to the device in one place, which
+    /// is also where backpressure is handled.
+    fn take_replies(&mut self) -> Vec<Vec<u8>>;
 }
 
 impl<D: TunDevice> TunLink<D> {
@@ -61,7 +82,13 @@ impl<D: TunDevice> TunLink<D> {
             tx,
             staged_tx: Vec::new(),
             refused: 0,
+            claim: None,
         }
+    }
+
+    /// Let a layer see each packet before the stack does.
+    pub fn set_claim(&mut self, claim: Box<dyn Claim>) {
+        self.claim = Some(claim);
     }
 
     /// Packets the device refused and that were kept for a later attempt.
@@ -93,6 +120,7 @@ impl<D: TunDevice> Device for TunLink<D> {
             tx,
             staged_tx,
             refused,
+            claim,
         } = self;
         // A block that a downstream stage still references cannot be written
         // in place, so take a fresh one from the pool instead.
@@ -111,11 +139,25 @@ impl<D: TunDevice> Device for TunLink<D> {
             staged_tx.clear();
         }
         let cur = rx.as_mut()?;
-        let n = match dev.recv_into(cur.window()) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => n,
-        };
-        cur.set_len(n);
+        loop {
+            let n = match dev.recv_into(cur.window()) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => n,
+            };
+            cur.set_len(n);
+            // The hook sees the packet first, and a hook that takes it means the stack
+            // must never see it. Read on, because this pass still owes the stack a
+            // packet if there is one behind it.
+            let claimed = match claim.as_mut() {
+                Some(hook) => hook.claim(cur.as_slice()),
+                None => false,
+            };
+            if claimed {
+                flush_replies(dev, claim, refused);
+                continue;
+            }
+            break;
+        }
         Some((
             Rx { buf: cur },
             Tx {
@@ -133,6 +175,7 @@ impl<D: TunDevice> Device for TunLink<D> {
             tx,
             staged_tx,
             refused,
+            claim,
             ..
         } = self;
         // Retry anything the device refused before offering the stack a fresh
@@ -145,6 +188,8 @@ impl<D: TunDevice> Device for TunLink<D> {
             }
             staged_tx.clear();
         }
+        // And anything the hook built, in case egress is asked for before ingress is.
+        flush_replies(dev, claim, refused);
         Some(Tx {
             dev,
             buf: tx,
@@ -163,6 +208,28 @@ impl<D: TunDevice> Device for TunLink<D> {
 
 pub struct Rx<'a> {
     buf: &'a Buf,
+}
+
+/// Send whatever the claim hook built while it was reading.
+///
+/// A reply the device will not take is dropped rather than queued, which is a
+/// deliberate difference from the staged-packet rule for the stack's own traffic: the
+/// engine built this datagram itself and knows it did not go out, the queue would grow
+/// with every retry a client makes, and UDP's own answer to a lost datagram is the
+/// client sending it again.
+fn flush_replies<D: TunDevice>(
+    dev: &mut D,
+    claim: &mut Option<Box<dyn Claim>>,
+    refused: &mut usize,
+) {
+    let Some(hook) = claim.as_mut() else {
+        return;
+    };
+    for packet in hook.take_replies() {
+        if dev.send(&packet).is_err() {
+            *refused += 1;
+        }
+    }
 }
 
 impl<'a> RxToken for Rx<'a> {
@@ -257,6 +324,11 @@ impl<D: TunDevice> Net<D> {
             .routes_mut()
             .add_default_ipv4_route(smoltcp::wire::Ipv4Address::new(o[0], o[1], o[2], o[3]))
             .is_ok()
+    }
+
+    /// Let a layer see each packet before the stack does.
+    pub fn set_claim(&mut self, claim: Box<dyn Claim>) {
+        self.link.set_claim(claim);
     }
 
     /// Run one ingress/egress pass. Cheap when idle: returns false if there
@@ -681,5 +753,110 @@ mod tests {
             "pool reached the allocator after warmup"
         );
         assert_eq!(pool.free_blocks(), 6, "pool blocks were not returned");
+    }
+
+    /// A hook that takes one kind of packet and answers it, the way the engine's
+    /// dispatcher does for UDP.
+    struct Answers {
+        expect_port: u16,
+        reply: Vec<u8>,
+        out: Vec<Vec<u8>>,
+    }
+
+    impl Claim for Answers {
+        fn claim(&mut self, packet: &[u8]) -> bool {
+            match crate::udp_packet::parse(packet) {
+                Ok(d) if d.dport == self.expect_port => {
+                    self.out.push(self.reply.clone());
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn take_replies(&mut self) -> Vec<Vec<u8>> {
+            std::mem::take(&mut self.out)
+        }
+    }
+
+    /// The hook sees a packet before the stack does, and what it answers with leaves
+    /// through the same device. That combination is what makes the engine's UDP path a
+    /// packet-level mapping rather than a second socket API.
+    #[test]
+    fn a_claimed_packet_never_reaches_the_stack_and_its_answer_goes_out() {
+        let (mut far, dev) = loopback::pair();
+        // The far side has to be non-blocking before it is read: the in-memory pair
+        // waits on a condition variable, so a read with nothing left to read would
+        // wait for a packet that is never coming.
+        far.set_nonblocking(true).expect("non-blocking far side");
+        let mut net = Net::new(dev, Ipv4Addr::new(10, 0, 0, 1), 24);
+
+        // A datagram to the address the engine keeps for DNS, which is what a client
+        // sends when it has been handed a fake address to ask.
+        let query = crate::udp_packet::reply(
+            Ipv4Addr::new(10, 0, 0, 2),
+            40000,
+            Ipv4Addr::new(198, 18, 0, 2),
+            53,
+            b"query",
+        );
+        let answer = crate::udp_packet::reply(
+            Ipv4Addr::new(198, 18, 0, 2),
+            53,
+            Ipv4Addr::new(10, 0, 0, 2),
+            40000,
+            b"answer",
+        );
+        net.set_claim(Box::new(Answers {
+            expect_port: 53,
+            reply: answer.clone(),
+            out: Vec::new(),
+        }));
+
+        far.send(&query).expect("inject the query");
+        for _ in 0..8 {
+            net.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // The far side sees the hook's answer and nothing else. The stack never replied,
+        // because it never saw the query: a stack that had seen a UDP datagram for an
+        // address it accepts but has no socket for would have had something to say about
+        // it, and there is exactly one packet here.
+        let mut got = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            match far.recv_into(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.push(buf[..n].to_vec()),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("read from the far side: {e}"),
+            }
+        }
+        assert_eq!(got.len(), 1, "one packet came back: {got:?}");
+        assert_eq!(got[0], answer, "and it is the hook's answer, not the stack's");
+    }
+
+    /// A hook that declines a packet has to leave it for the stack. An ICMP echo is not
+    /// one of the hook's packets, and the stack's own answer to it is what proves the
+    /// packet was not swallowed - a hook that claimed too much would break every
+    /// protocol it does not know about.
+    #[test]
+    fn a_hook_that_declines_leaves_the_packet_to_the_stack() {
+        let (mut host, dev) = loopback::pair();
+        let mut net = Net::new(dev, Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]), 24);
+        net.set_claim(Box::new(Answers {
+            expect_port: 53,
+            reply: Vec::new(),
+            out: Vec::new(),
+        }));
+
+        let mut req = [0u8; 28];
+        icmp_echo_request(&mut req);
+        host.send(&req).unwrap();
+
+        let reply = pump(&mut net, &mut host, 200).expect("the stack still answered the echo");
+        let ip = Ipv4Packet::new_checked(&reply[..]).unwrap();
+        assert_eq!(ip.next_header(), IpProtocol::Icmp);
     }
 }
