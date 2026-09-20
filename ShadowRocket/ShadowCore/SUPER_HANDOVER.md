@@ -154,6 +154,7 @@ ShadowCore/                       # ★ 自研内核
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
 - **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **295 passed / 0 failed / 25 ignored**；`make test` = `lint` + `check` + `smoke` + `tun` + `interop`（**11 段全 ALL PASS**：`aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`）+ **`docs`**（`scripts/check_docs.py`：两份交接与代码互相核对）；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **5.43 MiB**（Lua ~137 KiB + **bundled SQLite +1.74 MiB** + **quinn/tokio +0.93 MiB**，两个代价见 §8）。
+- **并且“提交的那棵树”单独验证过**（收尾那轮）：`git archive HEAD ShadowRocket/ShadowCore | tar -x -C core/target/verify` 后在**隔离副本里从零构建**跑同一条 `make test` → exit 0、**295 passed / 0 failed / 25 ignored**、`[smoke]`/`[tun]`/`interop`（11 段）/`[docs]` 全 ALL PASS。为什么多这一步：并行会话一直把工作区弄脏（`.gitignore`、`internal/backend/ss.go`、`ptcall/`），而**工作区绿不等于提交绿**；上面那一行是 HEAD 的结论。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
