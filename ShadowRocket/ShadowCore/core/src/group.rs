@@ -302,26 +302,70 @@ pub fn measured(ms: u64, timeout: u64) -> Measured {
     }
 }
 
+/// How many members may be measured at once, which is the spec's `_parallelCountForServerCount`.
+///
+/// The spec names the function and not its value. What it is here: one per member, capped - a group with
+/// fifty members would otherwise open fifty connections in the same instant, which a device that is also
+/// carrying traffic should not do to itself. The cap is this implementation's reading, written down rather
+/// than left to look like something the engine recorded.
+pub fn parallel_for(members: usize) -> usize {
+    members.clamp(1, 4)
+}
+
+/// Measure members, with at most `parallel_for(members)` probes in flight, keeping the order they came in.
+///
+/// The order is kept because it is what the group's strategies read: `fallback` takes the first member that
+/// answers, and that has to mean the first one the config listed rather than whichever thread finished
+/// first. One implementation, so a round driven by a test and a round run on the tunnel's own thread
+/// measure the same way.
+pub fn measure_all<F>(members: &[String], timeout: u64, probe: F) -> Vec<(String, Measured)>
+where
+    F: Fn(&str) -> Option<u64> + Sync,
+{
+    let results: Vec<std::sync::Mutex<Option<Measured>>> = (0..members.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = parallel_for(members.len()).min(members.len().max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(member) = members.get(at) else { break };
+                let measured = match probe(member) {
+                    Some(ms) => measured(ms, timeout),
+                    None => Measured::Unreachable,
+                };
+                if let Ok(mut slot) = results[at].lock() {
+                    *slot = Some(measured);
+                }
+            });
+        }
+    });
+    members
+        .iter()
+        .enumerate()
+        .map(|(at, member)| {
+            let measured = results[at]
+                .lock()
+                .ok()
+                .and_then(|slot| *slot)
+                .unwrap_or(Measured::Unreachable);
+            (member.clone(), measured)
+        })
+        .collect()
+}
+
 /// Run a round: ask `probe` about every member and hand the answers to the group.
 ///
 /// `probe` is what measures one member: the real one opens a flow through that member to the group's
 /// `URL` and times it, and a test passes one that returns numbers it chose. A probe that returns `None`
 /// is a member that did not answer, which is the only thing the group needs to know about a failure.
-pub fn round<F>(group: &mut Group, now: u64, mut probe: F) -> Option<String>
+pub fn round<F>(group: &mut Group, now: u64, probe: F) -> Option<String>
 where
-    F: FnMut(&str) -> Option<u64>,
+    F: Fn(&str) -> Option<u64> + Sync,
 {
-    let results: Vec<(String, Measured)> = group
-        .to_probe()
-        .into_iter()
-        .map(|member| {
-            let measured = match probe(&member) {
-                Some(ms) => measured(ms, group.timeout),
-                None => Measured::Unreachable,
-            };
-            (member, measured)
-        })
-        .collect();
+    let results = measure_all(&group.to_probe(), group.timeout, probe);
     group.finish(now, &results)
 }
 
@@ -592,18 +636,52 @@ mod tests {
     #[test]
     fn a_round_is_driven_by_the_probe_it_is_given() {
         let mut group = Group::new("auto", Strategy::UrlTest, &["a", "b"]).timings(300, 5, 50);
-        let asked = std::cell::RefCell::new(Vec::new());
+        let asked = std::sync::Mutex::new(Vec::new());
         let member = round(&mut group, 0, |name| {
-            asked.borrow_mut().push(name.to_string());
+            asked.lock().expect("asked").push(name.to_string());
             match name {
                 "a" => None,
                 _ => Some(12),
             }
         });
-        assert_eq!(asked.into_inner(), vec!["a".to_string(), "b".to_string()]);
+        let mut asked = asked.into_inner().expect("asked");
+        asked.sort();
+        assert_eq!(asked, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(member, Some("b".into()), "the one that answered");
         assert_eq!(group.measured("a"), Some(Measured::Unreachable));
         assert_eq!(group.measured("b"), Some(Measured::Took(12)));
+    }
+
+    /// Members are measured in parallel, up to `parallel_for`, and their answers come back in the order the
+    /// group lists them whatever order the probes finished in.
+    #[test]
+    fn members_are_measured_in_parallel() {
+        assert_eq!(parallel_for(1), 1, "one member needs one probe");
+        assert_eq!(parallel_for(3), 3);
+        assert_eq!(parallel_for(50), 4, "and a large group is capped");
+        assert_eq!(parallel_for(0), 1, "a round always has at least one worker");
+
+        // Four members, each probe taking 150ms. One after another that is 600ms; the assertion below is
+        // 400ms, so it cannot pass by being serial - and it is loose enough to survive a busy machine.
+        let members: Vec<String> = (0..4).map(|n| format!("m{n}")).collect();
+        let started = std::time::Instant::now();
+        let results = measure_all(&members, 5, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            Some(150)
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(400),
+            "four 150ms probes took {elapsed:?}, which is what one after another costs"
+        );
+        assert_eq!(
+            results.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
+            vec!["m0", "m1", "m2", "m3"],
+            "the order is the group's, not the threads'"
+        );
+        assert!(results
+            .iter()
+            .all(|(_, measured)| *measured == Measured::Took(150)));
     }
 
     /// A probe that takes longer than the group's `timeout` counts as not answering, so a member that

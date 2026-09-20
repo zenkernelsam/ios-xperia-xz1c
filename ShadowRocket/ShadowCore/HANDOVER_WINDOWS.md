@@ -363,12 +363,12 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   配置：键值式 `node_name=<名>` / `group=<名>,<类型>[,url=…][,interval=…][,timeout=…][,tolerance=…][,select=<成员>]` / `member=<组>,<节点名>`（可重复），JSON 式 `servers[].name` + `groups[]`；
   **9 种不成立的组会被拒绝启动**（成员无节点/策略名错/无成员/选了非成员/未知设置/非数字/顺序错等）；规则的策略为组名时走 `group.pick()`（不再等于配置的代理）。
   **端到端**：一条规则 + `load-balance` 两成员（一死一活）→ 第一跳走死成员被拒（`could not be reached`）、第二跳走活成员拿到 body、两条都不走默认后端 ✓。
-  **仍未做**：探测并发（规范有 `_parallelCountForServerCount`，本实现一轮一个接一个）；真实探测**已完成**（过成员拨一次计时、跑在独立线程上、`poll` 只读结果）。
+  **探测并发**：`group::parallel_for(n)` = 一成员一探测、封顶 4（规范只给函数名），`measure_all` 用 `thread::scope` 并发探测、**结果按组内顺序回收**（`fallback` 要的是“配置列出的第一个”）；模型与隧道线程同一份实现；测试：4×150ms 断言 < 400ms（串行 600ms）。
   真实探测的边界：`url-test` 必须给一个可拨的 `url=`（否则**拒绝启动**）；`dial` 无自身超时，所以黑洞节点可把一轮拖到 OS 放弃（轮次不在数据路径上，超 `timeout` 的数会被丢弃）。
 - **U8 Lua 桥（上一轮）**：`core/src/lua.rs` —— VM 初始化序列（`luaL_openlibs` → 注册模块 → 注入 `settings={user,password,method}` → 载入并执行脚本）与 §3.5 记的调用 ABI（`f(self,data) -> (code:int, data:string)`，`self` 是 lightuserdata，每次调用后推进一步增量 GC）；**返回值字节相同则复用原缓冲**（`Returned::Same`）。`backend` 模块 13 个函数 + 四个枚举（ADDRESS/PROXY/SUPPORT/RESULT）与 `network`（htons/htonl/ntohs/ntohl）已实现；
   **未做**：`crypto`/`http` 两个模块（规范只给了函数名、没说算什么，因此**不注册**，调用会 nil 报错）、以及把八个 backend 钩子接到脚本方法名（**规范未记录方法名**）。依赖 `mlua`（vendored Lua 5.4）+ 约 137 KiB。
 - **U5 链式（更正）**：交接里“`build_chain` 深度 9”容易读成多跳可用，实际上 `Chain` 是**透传**（`dial` 直接调内层）；多跳卡在**未记录的链头字节布局**上，如实标为未做。
-- **仍未做**：U3 余项（DoQ；ECH 的 TLS 半边仍待你拍板配置从哪来）、U4 的其余部分（SQLite/dastrie/MMDB 三源、`payload:`、分组的**探测并发**）、
+- **仍未做**：U3 余项（DoQ；ECH 的 TLS 半边仍待你拍板配置从哪来）、U4 的其余部分（SQLite/dastrie/MMDB 三源、`payload:`）、
   U5 的**多跳**（卡在未记录的链头字节格式）与 mux、中继形态的 UDP（`backendXUDPPacket`/UoT）、U7 的加密与其余 action、U8 的两个模块与八个钩子。
 - **需要 root、必须你手动跑**：`sudo target/debug/shadowcore -tun-selftest`；以及真 utun 下的三内核对比。
 

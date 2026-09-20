@@ -392,21 +392,19 @@ impl<D: TunDevice> Tunnel<D> {
 
         let (sender, round) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let results: Vec<(String, Measured)> = members
-                .into_iter()
-                .map(|(member, backend)| {
-                    let started = Instant::now();
-                    let measured = match backend.dial(&target) {
-                        // The stream is dropped here: the probe is the time to open a flow, not a
-                        // conversation over one.
-                        Ok(_stream) => {
-                            crate::group::measured(started.elapsed().as_millis() as u64, timeout)
-                        }
-                        Err(_) => Measured::Unreachable,
-                    };
-                    (member, measured)
-                })
-                .collect();
+            // The same concurrency the model's own rounds use (§6.20's `_parallelCountForServerCount`), so
+            // what a test measures for a round is what a device does.
+            let names: Vec<String> = members.iter().map(|(name, _)| name.clone()).collect();
+            let results = crate::group::measure_all(&names, timeout, |member| {
+                let backend = members.iter().find(|(name, _)| name == member)?;
+                let started = Instant::now();
+                // The stream is dropped here: the probe is the time to open a flow, not a conversation
+                // over one.
+                match backend.1.dial(&target) {
+                    Ok(_stream) => Some(started.elapsed().as_millis() as u64),
+                    Err(_) => None,
+                }
+            });
             let _ = sender.send((name, results));
         });
         self.probe = Some(Probe { round });

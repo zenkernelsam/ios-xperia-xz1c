@@ -136,7 +136,7 @@ ShadowCore/                       # ★ 自研内核
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
-- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **256 passed / 0 failed / 22 ignored**；`make test` 的 **9 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo build --release` **0 warning**；release 二进制 **2.62 MiB**（含 vendored Lua 5.4 的 ~137 KiB）。
+- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **257 passed / 0 failed / 22 ignored**；`make test` 的 **9 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo build --release` **0 warning**；release 二进制 **2.62 MiB**（含 vendored Lua 5.4 的 ~137 KiB）。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
@@ -351,7 +351,10 @@ ShadowCore/                       # ★ 自研内核
           - **一处判据只有一份**：`group::measured(ms, timeout)` 同时被“线程里量到的数”和“内联的 `round`”使用，所以两者含义不会分叉；超时的探测算“不应答”，这正是“慢但在”的节点不能靠慢赢下一轮的原因。
           - **URL 在配置期就要求可拨**：`url-test` 没给 URL（或给了不可拨的）→ **拒绝启动**，否则会得到一个“永远不测、永远选同一个成员”的组，看起来像正常工作。URL→`host:port` 是纯函数 `group::target`（取值号默认端口、丢掉 userinfo、`?`/`#` 不算 authority），带 11 条用例。
           - 验收：`a_url_test_group_picks_the_member_that_answers` —— 能应答的成员列在**最后**（按顺序取就会取到死成员，所以这条测的是“按测量”），零请求方要求轮次（隧道自己因 due 而启动），断言活成员有 `Took(_)`、死成员是 `Unreachable`、`current()` 是活的那个，然后再一条流确实到达了它 ✓✓。
-          - ⏳ **仍未做**：探测的并发（规范有 `_parallelCountForServerCount`，本实现一轮一个接一个）；`dial` 本身没有超时参数，所以黑洞进程可以把一轮拖到 OS 放弃——轮次不在数据路径上，超过 `timeout` 的数会被丢掉（已写进代码注释）。
+          - ✅ **探测并发（本轮）**：规范点名的 `_parallelCountForServerCount` 也做了 —— `group::parallel_for(n)` = “一个成员一个探测、封顶 4”（**规范只给了函数名、没给取值**，“封顶 4”是本实现的读法，写明了而不是装成事实；理由：五十个成员的组否则会在同一瞬间开五十个连接）。`measure_all` 用 `thread::scope` 跑工作面队列，**结果按组内顺序回收** —— 顺序是策略要读的（`fallback` 取“第一个应答的”必须是**配置列出的第一个**，而不是哪个线程先完）。
+            - **一份实现两处用**：模型里的 `round` 与隧道线程里的轮次都走 `measure_all`，所以“测试量到的并发”就是“设备跑的那份”。
+            - 验收：`members_are_measured_in_parallel` —— 四个成员各 `sleep(150ms)`：**断言 < 400ms**（串行是 600ms，所以它不可能靠“一个个来”通过，而 400ms 又足够宽松以抵抗忙机器），且回收顺序是 `m0..m3`、四条的读数都是 `Took(150)` ✓✓；`parallel_for(50)==4`、`parallel_for(0)==1` 等边界也钉住。
+            - ⏳ 剩下的是：`dial` 无自身超时（黑洞节点可把一轮拖到 OS 放弃；轮次不在数据路径上，超 `timeout` 的数会被丢弃，代码注释里写明了位置）—— 这一条要真正解决得给 `Backend::dial` 加超时，属接口改动。
       - ✅ **U4 的策略分组：模型（上一轮）**：§6.20 把这一块记得足够深（四种策略、`DLWGroup` 的字段、测速器的分工、**切换判据** `_needsUpdatePolicyWithWinner:currentKey:` 配 `currentMinTime`/`tolerance`），所以先做了 `group.rs`：
         - **四种策略**按名字实现：`select`（钉在 `selected`，它不应答时按**组内顺序**顺延 —— 不是选最快的）/ `url-test`（最小耗时者胜，但**只有当赢家比在用的快超过 `tolerance` 才切** —— 这正是 `tolerance` 字段的意义）/ `fallback`（按顺序取**第一个应答的**，不看快慢）/ `load-balance`（在存活成员间轮流）。
         - **判据可被数字检验**：探测是一个**参数**（闭包）—— 真实实现是“过该成员拨一次并计时”，而测试传自己选的毫秒数；「超 `timeout` 视为不应答」、「未测过的组先给第一个成员」（否则组会在 `interval` 内完全不可用）、「从未应答的成员不会被交给新流」都是断言。
