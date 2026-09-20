@@ -482,8 +482,7 @@ mod dns_wiring {
             None,
             None,
         )
-        .err()
-        .expect("refused");
+        .expect_err("refused");
         assert!(e.contains("tun_dns_sni"), "got: {e}");
         assert!(tunnel.udp().is_none(), "and nothing was installed");
 

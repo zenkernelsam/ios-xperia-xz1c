@@ -675,16 +675,13 @@ impl<D: TunDevice> Tunnel<D> {
             }
         }
         if !f.to_client.is_empty() {
-            match sock.send_slice(&f.to_client[f.to_client_off..]) {
-                Ok(n) => {
-                    f.to_client_off += n;
-                    moved = true;
-                    if f.to_client_off >= f.to_client.len() {
-                        f.to_client.clear();
-                        f.to_client_off = 0;
-                    }
+            if let Ok(n) = sock.send_slice(&f.to_client[f.to_client_off..]) {
+                f.to_client_off += n;
+                moved = true;
+                if f.to_client_off >= f.to_client.len() {
+                    f.to_client.clear();
+                    f.to_client_off = 0;
                 }
-                Err(_) => {}
             }
         }
 
@@ -719,7 +716,7 @@ impl<D: TunDevice> Tunnel<D> {
             } else if f.held_since.is_none() {
                 f.held_since = Some(Instant::now());
             }
-            let waited = f.held_since.map_or(false, |t| t.elapsed() >= ACK_DELAY);
+            let waited = f.held_since.is_some_and(|t| t.elapsed() >= ACK_DELAY);
             let read = if waited {
                 f.fsm.drain_client_now(sock, f.rx.window())
             } else {

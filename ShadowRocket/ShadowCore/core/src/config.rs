@@ -291,8 +291,10 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
 /// `type[,host[,port[,password[,method[,forward]]]]]`
 fn parse_server(v: &str) -> Server {
     let parts: Vec<&str> = v.split(',').map(|s| s.trim()).collect();
-    let mut s = Server::default();
-    s.kind = parts.first().copied().unwrap_or("direct").to_string();
+    let mut s = Server {
+        kind: parts.first().copied().unwrap_or("direct").to_string(),
+        ..Server::default()
+    };
     if parts.len() > 1 {
         s.host = parts[1].to_string();
     }
@@ -500,7 +502,7 @@ mod tests {
         // Off unless asked for.
         assert!(parse("tun=10.9.0.2/24\n").unwrap().tun.expect("tun").dns.is_none());
         // A resolver without a port cannot be dialled, and is reported rather than dropped.
-        let e = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1\n").err().expect("refused");
+        let e = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1\n").expect_err("refused");
         assert!(e.contains("tun_dns"), "got: {e}");
         assert!(parse("tun_dns=1.1.1.1:53\n").is_err());
 
@@ -567,7 +569,7 @@ mod tests {
 
     #[test]
     fn malformed_json_is_reported_as_json() {
-        let e = parse("{ not json }").err().expect("bad json");
+        let e = parse("{ not json }").expect_err("bad json");
         assert!(e.starts_with("json:"), "got: {e}");
     }
 }

@@ -554,7 +554,7 @@ SCRIPT,%@,PROXY
             .decide(&request(Some("example.com"), None))
             .expect("matched");
         assert!(rule.extended_matching, "the flag is kept");
-        assert!(rule.no_resolve == false, "and is not confused with the other flag");
+        assert!(!rule.no_resolve, "and is not confused with the other flag");
     }
 
     /// `no-resolve` is the flag that decides whether a lookup may happen, so it has to be

@@ -389,7 +389,7 @@ mod tests {
         for i in 0..11 {
             handed.push(pool.assign(&format!("h{i}.test"), 600, 0).expect("assign"));
         }
-        let refused = pool.assign("one.too.many", 600, 0).err().expect("refused");
+        let refused = pool.assign("one.too.many", 600, 0).expect_err("refused");
         assert!(refused.contains("full"), "got: {refused}");
         for addr in handed {
             assert!(pool.domain_of(addr, 0).is_some(), "nothing was evicted");

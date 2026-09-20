@@ -772,8 +772,7 @@ mod tests {
             ..bare
         };
         let e = exchange_tls(&no_name, &query, Duration::from_millis(50))
-            .err()
-            .expect("refused")
+            .expect_err("refused")
             .to_string();
         assert!(e.contains("name"), "got: {e}");
     }
@@ -854,7 +853,7 @@ mod tests {
     fn a_reply_with_the_wrong_id_is_not_accepted() {
         let (at, handle) = stub(1, 1234, [198, 18, 0, 8], 60);
         let mut r = resolver(at);
-        let e = r.resolve("forged.test", dns::TYPE_A, 0).err().expect("accepted");
+        let e = r.resolve("forged.test", dns::TYPE_A, 0).expect_err("accepted");
         assert!(e.contains("refused"), "got: {e}");
         assert_eq!(r.cached(), 0, "nothing was cached from it");
         handle.join().expect("stub");
@@ -876,7 +875,7 @@ mod tests {
     #[test]
     fn having_no_upstream_at_all_is_an_error_rather_than_a_silent_answer() {
         let mut r = Resolver::new(Upstreams::new());
-        let e = r.resolve("nowhere.test", dns::TYPE_A, 0).err().expect("no upstream");
+        let e = r.resolve("nowhere.test", dns::TYPE_A, 0).expect_err("no upstream");
         assert!(e.contains("no upstream"), "got: {e}");
     }
 

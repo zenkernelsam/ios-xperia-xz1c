@@ -177,11 +177,11 @@ fn datagram_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp: &[u8]) -> u16 {
 /// inverted.
 fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for pair in &mut chunks {
-        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    let (pairs, rest) = data.as_chunks::<2>();
+    for pair in pairs {
+        sum += u16::from_be_bytes(*pair) as u32;
     }
-    if let [odd] = chunks.remainder() {
+    if let [odd] = rest {
         // A trailing byte is the high half of a final word, not the low one.
         sum += (*odd as u32) << 8;
     }

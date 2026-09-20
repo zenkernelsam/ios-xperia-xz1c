@@ -1,11 +1,11 @@
 //! U3: the DNS wire codec (§6.15 of the port spec).
 //!
 //! The engine writes DNS itself rather than through a library, and the spec records
-//! what that means: `+[DLWDNSRecord DNSRequest:IPv6:]` lays down a twelve-byte header
-//! - a random id, flags of `0x0100` and nothing else, one question and three zero
-//! counts - then a QNAME as `[length][label]` runs ended by a zero, then the type.
-//! The convenience entries `ADNSRequest:` and `AAAADNSRequest:` differ only in that
-//! type byte, which is why they are one function here with the type as an argument.
+//! what that means: `+[DLWDNSRecord DNSRequest:IPv6:]` lays down a twelve-byte header - a
+//! random id, flags of `0x0100` and nothing else, one question and three zero counts -
+//! then a QNAME as `[length][label]` runs ended by a zero, then the type. The
+//! convenience entries `ADNSRequest:` and `AAAADNSRequest:` differ only in that type
+//! byte, which is why they are one function here with the type as an argument.
 //!
 //! Responses are read by `parseDNSResponse:length:`, which has to follow name
 //! compression: a real server writes a repeated name once and points at it, so a
@@ -509,7 +509,7 @@ mod tests {
     fn a_pointer_loop_is_an_error_not_a_spin() {
         let mut buf = vec![0u8; 12];
         buf.extend_from_slice(&[0xC0, 0x0C]); // points at itself
-        let e = decode_name(&buf, 12).err().expect("a loop was accepted");
+        let e = decode_name(&buf, 12).expect_err("a loop was accepted");
         assert!(e.contains("loop"), "got: {e}");
 
         // A pointer that walks forward into another pointer that walks back.
@@ -526,7 +526,7 @@ mod tests {
 
         let mut buf = compressed_response(1, 0x8180, [1, 2, 3, 4], 60);
         buf.truncate(buf.len() - 2);
-        let e = parse(&buf).err().expect("a short record was accepted");
+        let e = parse(&buf).expect_err("a short record was accepted");
         assert!(e.contains("does not have"), "got: {e}");
 
         // A label that runs off the end of the message.

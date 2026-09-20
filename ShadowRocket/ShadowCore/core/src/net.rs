@@ -124,7 +124,7 @@ impl<D: TunDevice> Device for TunLink<D> {
         } = self;
         // A block that a downstream stage still references cannot be written
         // in place, so take a fresh one from the pool instead.
-        if rx.as_ref().map_or(true, |b| !b.exclusive()) {
+        if rx.as_ref().is_none_or(|b| !b.exclusive()) {
             *rx = Some(pool.get(true)?);
         }
         // Flush a staged packet before taking anything new. The token returned

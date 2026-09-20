@@ -200,7 +200,11 @@ mod rustcrypto {
             }
 
             impl $name {
-                pub fn new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+                /// Build the cipher behind the trait object the dispatch table hands out.
+                ///
+                /// Named `boxed` rather than `new` for the reason clippy gives: a `new` that
+                /// returns something other than `Self` reads as a constructor and is not one.
+                pub fn boxed(key: &[u8]) -> Result<Box<dyn Aead>, String> {
                     let inner = <$cipher>::new_from_slice(key)
                         .map_err(|_| format!("needs a {}-byte key", key_len::<$cipher>()))?;
                     Ok(Box::new($name { inner }))
@@ -593,7 +597,7 @@ pub fn row_by_name(name: &str) -> Option<&'static Row> {
 }
 
 /// Find a row by method id in a caller-supplied table.
-pub fn row_in<'a>(table: &'a [Row], id: u8) -> Option<&'a Row> {
+pub fn row_in(table: &[Row], id: u8) -> Option<&Row> {
     table.iter().find(|(m, _, _)| *m == id)
 }
 
@@ -963,7 +967,7 @@ mod tests {
     use super::*;
 
     fn unhex(s: &str) -> Vec<u8> {
-        assert!(s.len() % 2 == 0, "odd hex length");
+        assert!(s.len().is_multiple_of(2), "odd hex length");
         (0..s.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
@@ -1506,21 +1510,21 @@ mod tests {
                 "aes-128-gcm",
                 Pair {
                     shipped: aes128gcm_new(&short_key).expect("shipped aes-128"),
-                    oracle: rustcrypto::Aes128GcmCipher::new(&short_key).expect("oracle aes-128"),
+                    oracle: rustcrypto::Aes128GcmCipher::boxed(&short_key).expect("oracle aes-128"),
                 },
             ),
             (
                 "aes-256-gcm",
                 Pair {
                     shipped: aes256gcm_new(&key).expect("shipped aes-256"),
-                    oracle: rustcrypto::Aes256GcmCipher::new(&key).expect("oracle aes-256"),
+                    oracle: rustcrypto::Aes256GcmCipher::boxed(&key).expect("oracle aes-256"),
                 },
             ),
             (
                 "chacha20-ietf-poly1305",
                 Pair {
                     shipped: chacha20_new(&key).expect("shipped chacha20"),
-                    oracle: rustcrypto::ChaCha20Cipher::new(&key).expect("oracle chacha20"),
+                    oracle: rustcrypto::ChaCha20Cipher::boxed(&key).expect("oracle chacha20"),
                 },
             ),
         ];
@@ -1624,7 +1628,7 @@ mod tests {
         );
         println!(
             "  rustcrypto aes-256-gcm  {:8.1} MiB/s",
-            timed(&*rustcrypto::Aes256GcmCipher::new(&key).expect("aes-256-gcm"))
+            timed(&*rustcrypto::Aes256GcmCipher::boxed(&key).expect("aes-256-gcm"))
         );
         println!(
             "  shipped    chacha20     {:8.1} MiB/s",
@@ -1632,7 +1636,7 @@ mod tests {
         );
         println!(
             "  rustcrypto chacha20     {:8.1} MiB/s",
-            timed(&*rustcrypto::ChaCha20Cipher::new(&key).expect("chacha20"))
+            timed(&*rustcrypto::ChaCha20Cipher::boxed(&key).expect("chacha20"))
         );
     }
 
@@ -1652,6 +1656,11 @@ mod tests {
     #[ignore = "benchmark; run with --release --ignored"]
     fn bench_aead_ptcall_metric() {
         use std::time::Instant;
+
+        /// One way to build a cipher from a key, which is what every row below differs in.
+        type AeadCtor = fn(&[u8]) -> Result<Box<dyn Aead>, String>;
+        /// A row: what it is, how it builds, and whether it rebuilds per record.
+        type AeadRow = (&'static str, AeadCtor, bool);
 
         const RUNS: usize = 5;
 
@@ -1702,17 +1711,17 @@ mod tests {
         let key = [7u8; 32];
         for (record, iters) in [(16384usize, 20_000usize), (1364, 200_000)] {
             println!("  record {record} B, empty AAD, median of {RUNS}");
-            let rows: [(&str, fn(&[u8]) -> Result<Box<dyn Aead>, String>, bool); 6] = [
+            let rows: [AeadRow; 6] = [
                 ("shipped    aes-256-gcm reuse", aes256gcm_new, false),
                 ("shipped    aes-256-gcm per-record", aes256gcm_new, true),
-                ("rustcrypto aes-256-gcm reuse", rustcrypto::Aes256GcmCipher::new, false),
+                ("rustcrypto aes-256-gcm reuse", rustcrypto::Aes256GcmCipher::boxed, false),
                 (
                     "rustcrypto aes-256-gcm per-record",
-                    rustcrypto::Aes256GcmCipher::new,
+                    rustcrypto::Aes256GcmCipher::boxed,
                     true,
                 ),
                 ("shipped    chacha20    reuse", chacha20_new, false),
-                ("rustcrypto chacha20    reuse", rustcrypto::ChaCha20Cipher::new, false),
+                ("rustcrypto chacha20    reuse", rustcrypto::ChaCha20Cipher::boxed, false),
             ];
             for (name, ctor, rebuild) in rows {
                 let Ok(cipher) = ctor(&key) else { continue };

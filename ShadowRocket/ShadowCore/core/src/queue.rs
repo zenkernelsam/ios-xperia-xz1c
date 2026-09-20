@@ -53,7 +53,7 @@ impl SerialQueue {
             .name(name.to_string())
             .spawn(move || {
                 // Mark the thread so `on_queue` is a pointer compare.
-                let me = Arc::as_ptr(&id_thread) as *const ();
+                let me = Arc::as_ptr(&id_thread);
                 while let Ok(job) = rx.recv() {
                     RUNNING.with(|c| c.set(me));
                     job();
@@ -91,7 +91,7 @@ impl SerialQueue {
     /// State that belongs to a component is only legal to touch when this is
     /// true, which is what removes the need to lock it.
     pub fn on_queue(&self) -> bool {
-        let me = Arc::as_ptr(&self.id) as *const ();
+        let me = Arc::as_ptr(&self.id);
         RUNNING.with(|c| c.get() == me)
     }
 
