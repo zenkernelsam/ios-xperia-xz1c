@@ -11,7 +11,7 @@
 
 | 能力 | Windows 原生 | 说明 |
 |---|---|---|
-| `cargo test`（87 passed / 11 ignored） | ✅ 预期可以 | 纯 Rust + ring/rustls；**尚未在 Windows 上实测过**，第一次构建可能要处理少数 `cfg(unix)` 边角 |
+| `cargo test`（当前 97 passed / 0 failed / 12 ignored） | ⚠️ 需先改四处 | 纯 Rust + ring/rustls；但**当前有四处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败，见下一节 |
 | `scripts/smoke.sh`（SOCKS5 + HTTP CONNECT） | ✅ 需要 UNIX shell | 脚本要 `bash` + `python3`；用 WSL2 或 Git Bash |
 | `scripts/tun.sh`（TUN 合同 + 内存 loopback） | ⚠️ 只有 loopback 段 | `tun::open()` 在非 macOS/iOS/Linux/Android 上**明确返回 `Unsupported`**，不是假装成功 |
 | `scripts/interop.sh` 的 SS / 明文 Trojan 段 | ✅ 需要 UNIX shell | 走 `pipe`（见下） |
@@ -21,6 +21,26 @@
 
 一句话：**Windows 是"能编译 + 能跑 SOCKS 侧"的宿主，不是 ShadowCore 的目标平台**（目标平台是 macOS / iOS / Linux / Android）。
 想要 Windows 上的真 TUN 代理，唯一正解是补一个 Wintun 后端，第 6 节给了接口与步骤。
+
+---
+
+## 0b. Windows 原生构建的四处阻塞点（静态审计，**未实测**）
+
+以下是通读源码找出来的、会让 Windows 第一次 `cargo build` 直接失败的地方。判据是：`std::os::fd::RawFd` / `AsRawFd` 只在 Unix 与 WASI 上存在，Windows 要用 `std::os::windows::io::{RawHandle, AsRawHandle}`，所以**没有 `#[cfg(unix)]` 保护的用法就是编译错误**。
+
+| 位置 | 问题 | 修法 |
+|---|---|---|
+| `src/tun.rs:13` | `use std::os::fd::RawFd;` **无条件导入** | 改为在 `#[cfg(unix)]` 下导入；或改用 `cfg_if` 分平台别名 |
+| `src/tun.rs:41`、`src/tun.rs:430` | `TunDevice::raw_fd(&self) -> Option<RawFd>` 与 `set_nonblocking(fd: RawFd, on: bool)` 无条件 | 该 trait 方法本身就需要分平台：Windows 应返回一个**可进等待集的句柄**（Wintun 读等待事件），而不是 fd |
+| `src/tunnel.rs:120` | `Tunnel::raw_fd()` 返回 `Option<std::os::fd::RawFd>`，未 gated | 同样分平台；`poll_set`/`wait` 也要跟着分 |
+| `src/net.rs:73`、`src/net.rs:304` | `Net`/`TunLink` 的 `raw_fd()` 未 gated | 同上 |
+
+另外一处是**测试专用**、但会让 `cargo test` 在 Windows 上编译不过：`src/cipher.rs` 里新增的 AEAD CPU 基准用了 `libc::getrusage` / `libc::rusage`（Unix 专有）。
+它不在数据路径上，加个 `#[cfg(unix)]` 或换成 Windows 的计时 API 即可。
+
+两点声明：
+1. 这四处是**读代码得出的**，没有在 Windows 上编译验证过 —— 因为 `ring` 会为目标平台编译 C/汇编，本机（macOS）没有 Windows C 工具链，无法交叉验证。请以你在 Windows 上的第一次 `cargo build` 输出为准。
+2. 这些修完也不等于 Windows 就完整可用：见第 0 节的表格（TUN 本来就要补后端，TLS 入站中继在 Windows 上仍会被精确拒绝）。
 
 ---
 
@@ -114,7 +134,7 @@ cargo build --release   # 应为 0 warning
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-cargo test                  # 期望：87 passed / 0 failed / 11 ignored
+cargo test                  # 期望：97 passed / 0 failed / 12 ignored（数字随测试增减而变）
 bash scripts/smoke.sh       # 期望：[smoke] ALL PASS
 bash scripts/tun.sh         # 期望：[tun] ALL PASS（非 root 只跑免权限段）
 bash scripts/interop.sh     # 期望：[interop] ALL PASS（Windows 上 TLS 段会 FAIL，见第 0 节）
@@ -237,9 +257,32 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-make test          # 期望：cargo 87 passed / 0 failed / 11 ignored + smoke / tun / interop 全 ALL PASS
+make test          # 期望：cargo 97 passed / 0 failed + smoke / tun / interop 全 ALL PASS
 cargo build --release   # 期望 0 warning
 ```
 
 然后按 `SUPER_HANDOVER.md §8` 继续。需要 root 的两项见第 4 节，那两项不做，`F2` 与 `F9` 的真机项会一直是"未实测"——
 **请如实标注，不要假装跑过**。
+
+---
+
+## 11. 交付清单（交作业时对着走）
+
+**必须说明清楚的边界（这几条写进报告里，比数字更能说明你在做什么）：**
+
+1. **复刻的是方法论与逻辑，不是抄源码**：不搬运二进制代码、不复制私有常数；线格式严格一致（互通是硬验收），代码结构按作者形态组织（buffer + `transformBytes:length:operation:`、显式解析 state），语言与写法用我们自己的（Rust 所有权、原地变换、零拷贝）。
+2. **对端只用独立实现做 oracle**：Xray / sing-box / Go 节点只出现在测量与验证里，**不是实现来源**。这条要在报告里写清楚，否则会被误读成"套壳"。
+3. **性能与体积是验收维度本身**：同 cipher、**同一次运行内**横向比较；报告必须写清口径与**未实测边界**（真 TUN 对比需要 root，目前标为未实测）。
+4. **诚实边界要主动写**：`poll_pipe` 与 `relay_pool` 的实测比值、AEAD 引擎换 ring 的 2.2–2.4×、`aes-192-gcm` 为何不做（`ring` 无 192 位 GCM）——这些都是加分项，不是扣分项。
+5. **Windows 部分要写"能到什么程度"**：第 0 节的表格 + 第 0b 节的四处阻塞点 + 第 6 节的 Wintun 方案，直接可以作为"下一步工作"章节。
+
+**交付前跑这三条并附上原始输出：**
+
+```bash
+cd ShadowRocket/ShadowCore/core
+make test                  # 四道门禁
+cargo build --release      # 0 warning
+cd .. && SIZE_MB=64 RUNS=3 bash scripts/bench.sh   # 三家对比（先看 uptime 确认机器是空的）
+```
+
+**体积这一栏要对等比较**：`shadowcore` release 约 2.6 MiB；Homebrew 的 `xray` 是 163 字节的 shell 包装脚本（真身需看 `/opt/homebrew/Cellar/xray/*/libexec/`），sing-box 约 79.9 MiB。**别直接拿 2.6 MiB 去比 163 字节**，先把三者的真实 payload 路径测准再说（见 `SUPER_HANDOVER.md §8` 里"二进制体积未测准"那条）。
