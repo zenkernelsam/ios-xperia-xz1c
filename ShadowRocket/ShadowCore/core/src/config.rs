@@ -274,6 +274,30 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .ok_or_else(|| "user needs a server= line first".to_string())?;
                 s.user = v.trim().to_string();
             }
+            // The connection's obfuscation and what it presents (§2.8 / §6.18's `obfs`, `obfsHost`,
+            // `path`): lines of their own because they describe the server= line above them, the way
+            // sni= and cert= do.
+            "obfs" => {
+                let s = cfg
+                    .servers
+                    .last_mut()
+                    .ok_or_else(|| "obfs needs a server= line first".to_string())?;
+                s.obfs = v.trim().to_string();
+            }
+            "obfs_host" => {
+                let s = cfg
+                    .servers
+                    .last_mut()
+                    .ok_or_else(|| "obfs_host needs a server= line first".to_string())?;
+                s.obfs_host = v.trim().to_string();
+            }
+            "path" => {
+                let s = cfg
+                    .servers
+                    .last_mut()
+                    .ok_or_else(|| "path needs a server= line first".to_string())?;
+                s.path = v.trim().to_string();
+            }
             // tun=<address>/<prefix>
             "tun" => {
                 let (addr, prefix) = v.trim().split_once('/').unwrap_or((v.trim(), "24"));
@@ -685,6 +709,9 @@ mod tests {
                     tls: false,
                     sni: String::new(),
                     cert: String::new(),
+                    obfs: String::new(),
+                    obfs_host: String::new(),
+                    path: String::new(),
                 },
             ],
         };

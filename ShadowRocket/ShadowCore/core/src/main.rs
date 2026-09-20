@@ -38,6 +38,7 @@ mod udp_relay;
 mod usage;
 mod vless;
 mod vmess;
+mod ws;
 
 use std::net::TcpListener;
 use std::sync::Arc;

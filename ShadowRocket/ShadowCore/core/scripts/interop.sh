@@ -338,6 +338,49 @@ else
   echo "  SKIP: xray is not installed - SOCKS5 interop is NOT verified"
 fi
 
+# ---- U5: the WebSocket obfs (peer: Xray) -------------------------------------
+#
+# The peer is Xray's own WebSocket server, which checks two things this repository
+# cannot check for itself: the upgrade (a client that got Sec-WebSocket-Accept wrong
+# is refused here) and the masking of every frame a client sends (§5.3 - a
+# conforming server treats an unmasked client frame as a protocol error, so a client
+# that skipped masking would pass against a lenient stub and fail everywhere real).
+#
+# The layering is the spec's and this section is what says so: the frames carry the
+# AES-GCM records, so the node has to deframe *and* decrypt, and the request only
+# arrives if both are right. `obfs=ws` rather than `wss` here because Xray's ws inbound
+# is plain - the TLS half of the keyword table is refused in the unit tests instead of
+# being claimed.
+echo "[interop] === shadowsocks over websocket (peer: Xray) ==="
+if command -v xray >/dev/null; then
+  WSPORT=$(freeport)
+  printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"shadowsocks","settings":{"method":"aes-256-gcm","password":"shadowcore-interop","network":"tcp"},"streamSettings":{"network":"ws","wsSettings":{"path":"/ws"}}}],"outbounds":[{"protocol":"freedom"}]}\n' \
+    "$WSPORT" > "$TMP/xr-ws.json"
+  xray -c "$TMP/xr-ws.json" >"$TMP/xr-ws.log" 2>&1 & XRPID=$!
+  if wait_port "$WSPORT"; then
+    if env SHADOWCORE_SS_WS_INTEROP="127.0.0.1:$WSPORT" SHADOWCORE_SS_WS_PATH="/ws" \
+           SHADOWCORE_SS_METHOD="aes-256-gcm" \
+           SHADOWCORE_INTEROP_MARK="SHADOWCORE_SS_OK" \
+           SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+           cargo test --quiet -- --ignored --nocapture ss_over_ws_reaches_the_origin \
+             >"$TMP/ws-test.log" 2>&1; then
+      grep -E '^test result' "$TMP/ws-test.log" | sed 's/^/  /' || true
+      echo "  PASS: an AES-GCM record went up inside WebSocket frames and a body came back"
+    else
+      echo "  FAIL: Shadowsocks over WebSocket against Xray"
+      cat "$TMP/ws-test.log" "$TMP/xr-ws.log"
+      fail=1
+    fi
+  else
+    echo "  FAIL: the xray ws inbound did not start"
+    tail -5 "$TMP/xr-ws.log"
+    fail=1
+  fi
+  kill $XRPID 2>/dev/null; XRPID=
+else
+  echo "  SKIP: xray is not installed - WebSocket interop is NOT verified"
+fi
+
 # ---- U3: a real DNS resolution, against the Go node -------------------------
 #
 # The node writes its replies out by hand, so this is the same kind of evidence the

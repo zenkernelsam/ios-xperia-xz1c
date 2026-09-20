@@ -12,13 +12,20 @@
 //! record is only decoded once all of its bytes are in hand, so a short read
 //! cannot desynchronise the frame, and ciphertext that does not fit the send
 //! buffer is queued rather than lost or re-sealed.
+//!
+//! The cipher is not the only layer here. The engine applies the connection's
+//! obfuscation **to the ciphertext** (§2.8: `encrypt in place`, then
+//! `websocketBinaryFrame` on the way out; `websocketParse`, then decryption on the
+//! way back), so the obfs sits below this stream rather than above it. That is why
+//! the transport is a `Box<dyn Stream>`: `obfs=wss` puts a TLS session under the
+//! frames, and the cipher writes into whichever of them the config asked for.
 
 use super::{Backend, Server};
 use crate::cipher::{self, ss, Dispatch};
-use crate::io_util::Stream;
+use crate::io_util::{Stream, TcpStreamBox};
 use crate::socks::encode_addr;
+use crate::ws;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -60,9 +67,20 @@ struct ReadSide {
 /// A Shadowsocks AEAD connection. `dup` shares the state because a relay uses
 /// each half in one direction only, so the locks are uncontended.
 pub struct SsStream {
-    tcp: TcpStream,
+    /// What the ciphertext is written to: the node's socket, or a framing and/or TLS layer over it.
+    transport: Box<dyn Stream>,
     w: Arc<Mutex<WriteSide>>,
     r: Arc<Mutex<ReadSide>>,
+}
+
+/// The obfuscation under the cipher, in the terms §2.8's keyword table uses.
+struct Obfs {
+    /// The name the upgrade asks for - `obfsHost` when the node is behind a CDN, else its host.
+    host: String,
+    path: String,
+    /// `wss` (`0x20 | 0x80`): the same framing with a TLS session underneath, in which case the
+    /// anchor to pin has to come from the config like every other TLS path here.
+    tls: Option<(String, String)>,
 }
 
 struct Shadowsocks {
@@ -71,6 +89,63 @@ struct Shadowsocks {
     master: Vec<u8>,
     method: String,
     key_len: usize,
+    obfs: Option<Obfs>,
+}
+
+/// The obfuscation the node asked for.
+///
+/// `ws`/`websocket` is flag `0x20` and `wss` is `0x20 | 0x80` (§4.2). The other keywords are
+/// recorded there too (`http`/`cdn` -> 4, `tls` -> 8, `h1` -> 4|0x40, `ssl` -> 0x80) and are
+/// **refused** rather than ignored: a node that asked for an obfuscation which is not applied is a
+/// different connection than the one the config describes, and quietly sending plain TCP would be
+/// the worst of the three outcomes.
+fn obfs_of(srv: &Server) -> Result<Option<Obfs>, String> {
+    let name = srv.obfs.trim().to_ascii_lowercase();
+    if name.is_empty() || name == "none" {
+        return Ok(None);
+    }
+    let tls = match name.as_str() {
+        "ws" | "websocket" => false,
+        "wss" => true,
+        other => {
+            return Err(format!(
+                "Shadowsocks obfs {other:?} is not implemented: only ws and wss are (the spec's \
+                 http/tls/h1 keywords are recorded but not built)"
+            ))
+        }
+    };
+    let anchor = if tls {
+        if srv.cert.is_empty() {
+            return Err(
+                "obfs=wss is a TLS session, and this kernel pins its anchors: set cert= to the \
+                 node's CA (public roots are not bundled yet)"
+                    .into(),
+            );
+        }
+        let sni = if !srv.sni.is_empty() {
+            srv.sni.clone()
+        } else if !srv.obfs_host.is_empty() {
+            srv.obfs_host.clone()
+        } else {
+            srv.host.clone()
+        };
+        Some((sni, srv.cert.clone()))
+    } else {
+        None
+    };
+    Ok(Some(Obfs {
+        host: if srv.obfs_host.is_empty() {
+            srv.host.clone()
+        } else {
+            srv.obfs_host.clone()
+        },
+        path: if srv.path.is_empty() {
+            "/".into()
+        } else {
+            srv.path.clone()
+        },
+        tls: anchor,
+    }))
 }
 
 /// Registry entry: build from a node description.
@@ -85,12 +160,24 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     if srv.host.is_empty() || srv.port == 0 {
         return Err("Shadowsocks needs a host and a port".into());
     }
+    let obfs = obfs_of(srv)?;
+    if srv.tls && obfs.is_none() {
+        // `tls` on its own is the simple-obfs wrapper (flag 8), which is not built; a real TLS
+        // session around Shadowsocks is `obfs=wss` here. Either way it is said out loud rather than
+        // silently connecting in the clear.
+        return Err(
+            "Shadowsocks over TLS is written obfs=wss; tls= on its own is refused rather than \
+             ignored"
+                .into(),
+        );
+    }
     Ok(Box::new(Shadowsocks {
         host: srv.host.clone(),
         port: srv.port,
         master: ss::evp_bytes_to_key(srv.password.as_bytes(), key_len),
         method,
         key_len,
+        obfs,
     }))
 }
 
@@ -113,6 +200,36 @@ impl Backend for Shadowsocks {
         let tcp = crate::backend::connect_within(&at, timeout)?;
         tcp.set_nodelay(true).ok();
         tcp.set_write_timeout(Some(timeout)).ok();
+        // The WebSocket upgrade reads while the socket is still blocking, so the allowance has to
+        // bound a read too. The plain path never read during dial, which is why nothing here did.
+        if self.obfs.is_some() {
+            tcp.set_read_timeout(Some(timeout)).ok();
+        }
+        // Cleared through a second handle once the upgrade is done: by then the transport is boxed,
+        // and a flow's silence is not the dial's business.
+        let guard = if self.obfs.is_some() {
+            tcp.try_clone().ok()
+        } else {
+            None
+        };
+
+        // The order is the spec's: the frames carry the ciphertext, and `wss` puts TLS underneath
+        // them, so the transport is built socket -> TLS -> frames and the cipher writes into the
+        // outermost of the three.
+        let mut base: Box<dyn Stream> = match self.obfs.as_ref().and_then(|obfs| obfs.tls.as_ref())
+        {
+            Some((sni, cert)) => {
+                let roots = Arc::new(crate::tls::pinned_roots(cert)?);
+                Box::new(crate::tls::connect(tcp, sni, roots)?)
+            }
+            None => Box::new(TcpStreamBox(tcp)),
+        };
+        if let Some(obfs) = &self.obfs {
+            base = ws::connect(base, &obfs.host, &obfs.path, timeout)?;
+        }
+        if let Some(guard) = &guard {
+            guard.set_read_timeout(None).ok();
+        }
 
         // A fresh salt per connection; the key is derived from it.
         let mut salt = vec![0u8; self.key_len];
@@ -124,7 +241,7 @@ impl Backend for Shadowsocks {
         );
 
         let mut stream = SsStream {
-            tcp,
+            transport: base,
             w: Arc::new(Mutex::new(WriteSide {
                 sealer,
                 salt_sent: false,
@@ -164,15 +281,15 @@ fn compact(r: &mut ReadSide) {
     r.wire_off = 0;
 }
 
-/// Pull one chunk from the socket into `wire`. Returns bytes read, 0 at EOF.
-fn fill(r: &mut ReadSide, tcp: &mut TcpStream) -> io::Result<usize> {
+/// Pull one chunk from the transport into `wire`. Returns bytes read, 0 at EOF.
+fn fill(r: &mut ReadSide, transport: &mut dyn Stream) -> io::Result<usize> {
     // Only compact when no half-decoded record is in flight, or the compact
     // would move bytes still needed.
     if r.awaiting.is_none() {
         compact(r);
     }
     let mut buf = [0u8; READ_CHUNK];
-    let n = tcp.read(&mut buf)?;
+    let n = transport.read(&mut buf)?;
     r.wire.extend_from_slice(&buf[..n]);
     Ok(n)
 }
@@ -258,7 +375,7 @@ impl Read for SsStream {
                 Some(false) => return Ok(0),
                 None => {}
             }
-            match fill(&mut r, &mut self.tcp) {
+            match fill(&mut r, &mut *self.transport) {
                 Ok(0) => {
                     // Clean only if nothing is half-read.
                     if r.wire.len() == r.wire_off {
@@ -278,9 +395,9 @@ impl Read for SsStream {
 
 /// Push queued ciphertext. A partial write keeps the tail rather than losing a
 /// record that only half fits.
-fn write_pending(tcp: &mut TcpStream, out: &mut Vec<u8>, off: &mut usize) -> io::Result<()> {
+fn write_pending(transport: &mut dyn Stream, out: &mut Vec<u8>, off: &mut usize) -> io::Result<()> {
     while *off < out.len() {
-        match tcp.write(&out[*off..]) {
+        match transport.write(&out[*off..]) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "peer closed")),
             Ok(n) => *off += n,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
@@ -304,7 +421,7 @@ impl Write for SsStream {
         // Anything still queued goes first. If it cannot, the caller keeps its
         // plaintext (the F5 layer retains it) and the order is preserved.
         if !w.out.is_empty() {
-            write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)?;
+            write_pending(&mut *self.transport, &mut w.out, &mut w.out_off)?;
             if !w.out.is_empty() {
                 return Ok(0);
             }
@@ -319,7 +436,7 @@ impl Write for SsStream {
         w.sealer
             .seal_record_into(&buf[..n], &mut w.out)
             .map_err(invalid)?;
-        write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)?;
+        write_pending(&mut *self.transport, &mut w.out, &mut w.out_off)?;
         // The plaintext is ours now: the ciphertext is queued or already gone.
         Ok(n)
     }
@@ -327,29 +444,35 @@ impl Write for SsStream {
     fn flush(&mut self) -> io::Result<()> {
         let mut guard = self.w.lock().expect("write side");
         let w: &mut WriteSide = &mut guard;
-        write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)
+        write_pending(&mut *self.transport, &mut w.out, &mut w.out_off)
     }
 }
 
 impl Stream for SsStream {
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(SsStream {
-            tcp: self.tcp.try_clone()?,
+            transport: self.transport.dup()?,
             w: Arc::clone(&self.w),
             r: Arc::clone(&self.r),
         }))
     }
 
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
-        self.tcp.set_nonblocking(on)
+        self.transport.set_nonblocking(on)
+    }
+
+    fn shareable_across_threads(&self) -> bool {
+        // The cipher keeps its directions apart, but the transport below it may not be able to: a
+        // framed or encrypted layer is one object, and the answer has to come from it rather than
+        // from what the cipher would prefer.
+        self.transport.shareable_across_threads()
     }
 
     #[cfg(unix)]
     fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        use std::os::fd::AsRawFd;
-        // The framing is ours; the descriptor is the node's socket, and that is
-        // what a poll loop has to watch.
-        Some(self.tcp.as_raw_fd())
+        // The framing is ours; the descriptor is whichever layer sits on the node's socket, and
+        // that is what a poll loop has to watch.
+        self.transport.raw_fd()
     }
 
     fn wants_write(&self) -> bool {
@@ -371,21 +494,21 @@ impl Stream for SsStream {
                 if let Ok(eof) = w.sealer.seal_eof() {
                     w.out.extend_from_slice(&eof);
                 }
-                if let Ok(mut tcp) = self.tcp.try_clone() {
-                    let _ = write_pending(&mut tcp, &mut w.out, &mut w.out_off);
+                if let Ok(mut transport) = self.transport.dup() {
+                    let _ = write_pending(&mut *transport, &mut w.out, &mut w.out_off);
                 }
             }
         }
         // Blocking for the shutdown, so the end marker is not left queued.
-        let _ = self.tcp.set_nonblocking(false);
-        self.tcp.shutdown(Shutdown::Write)
+        let _ = self.transport.set_nonblocking(false);
+        self.transport.shutdown_write()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::time::Duration;
 
     fn node(host: &str, port: u16) -> Server {
@@ -402,6 +525,9 @@ mod tests {
             tls: false,
             sni: String::new(),
             cert: String::new(),
+            obfs: String::new(),
+            obfs_host: String::new(),
+            path: String::new(),
         }
     }
 
@@ -423,6 +549,45 @@ mod tests {
         let mut s = node("127.0.0.1", 8388);
         s.method = String::new();
         assert!(new(&s).is_ok());
+    }
+
+    /// The obfs table one keyword at a time (§2.8): `ws` and `wss` build, a keyword that is recorded
+    /// but not built is refused with its reason, and `tls=` on its own is refused rather than
+    /// silently connecting in the clear.
+    #[test]
+    fn the_obfs_table_is_answered_one_keyword_at_a_time() {
+        let mut s = node("127.0.0.1", 8388);
+        assert!(new(&s).is_ok(), "no obfs is the plain path");
+
+        s.obfs = "ws".into();
+        assert!(new(&s).is_ok());
+        s.obfs = "websocket".into();
+        assert!(new(&s).is_ok());
+        s.obfs = "none".into();
+        assert!(new(&s).is_ok());
+
+        // `wss` is a TLS session, so it needs the anchor this kernel pins - the same promise Trojan
+        // over TLS makes, and checked at build time so a config that cannot work says so once.
+        s.obfs = "wss".into();
+        let e = new(&s).err().expect("refused");
+        assert!(e.contains("cert="), "got: {e}");
+        s.cert = "/nonexistent/node.der".into();
+        assert!(new(&s).is_ok(), "the anchor itself is read when dialling");
+
+        // Recorded in the keyword table and not built here: refused, never skipped.
+        for keyword in ["http", "cdn", "h1", "httpupgrade", "tls", "ssl"] {
+            let mut s = node("127.0.0.1", 8388);
+            s.obfs = keyword.into();
+            let e = new(&s).err().expect("refused");
+            assert!(e.contains("not implemented"), "{keyword}: got {e}");
+        }
+
+        // `tls=` with no obfs keyword is the simple-obfs wrapper, which is not built: saying so is
+        // the point, because ignoring it would make a TLS-asking config connect in the clear.
+        let mut s = node("127.0.0.1", 8388);
+        s.tls = true;
+        let e = new(&s).err().expect("refused");
+        assert!(e.contains("obfs=wss"), "got: {e}");
     }
 
     fn connected_pair() -> (TcpStream, TcpStream) {
@@ -472,8 +637,8 @@ mod tests {
             plain: Vec::new(),
             off: 0,
         };
-        let mut sock = client;
-        sock.set_nonblocking(true).unwrap();
+        let mut sock = crate::io_util::TcpStreamBox(client);
+        sock.0.set_nonblocking(true).unwrap();
 
         let mut got = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -497,6 +662,52 @@ mod tests {
         }
         assert_eq!(got, b"a split record");
         feeder.join().unwrap();
+    }
+
+    /// The U5 gate: the WebSocket obfs in front of a real node, with the peer being Xray's own WS
+    /// server. The layer order is the spec's - the frames carry the AES-GCM records - so the body
+    /// only arrives if the upgrade, the masking and the record framing are all right.
+    #[test]
+    #[ignore = "needs the Xray node: run scripts/interop.sh"]
+    fn ss_over_ws_reaches_the_origin() {
+        let addr = std::env::var("SHADOWCORE_SS_WS_INTEROP")
+            .expect("set SHADOWCORE_SS_WS_INTEROP=host:port (scripts/interop.sh does)");
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let mut s = node(host, port.parse().expect("port"));
+        s.obfs = "ws".into();
+        s.path = std::env::var("SHADOWCORE_SS_WS_PATH").expect("the node's ws path");
+        let backend = new(&s).expect("backend");
+
+        let body = std::env::var("SHADOWCORE_INTEROP_MARK").expect("the origin's body");
+        let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("the origin to ask for");
+        let mut conn = backend.dial(&target, Duration::from_secs(5)).expect("dial");
+        let request = format!("GET / HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
+        conn.write_all(request.as_bytes()).expect("write");
+        conn.flush().expect("flush");
+
+        let mut response = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let mut chunk = [0u8; 4096];
+            match conn.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    response.extend_from_slice(&chunk[..n]);
+                    if response.windows(body.len()).any(|w| w == body.as_bytes()) {
+                        break;
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        let text = String::from_utf8_lossy(&response);
+        let status = text.lines().next().unwrap_or("").to_string();
+        assert!(
+            status.contains(" 200"),
+            "the origin did not answer: {status:?}"
+        );
+        assert!(text.contains(&body), "the body never arrived: {text}");
     }
 
     /// The U1 gate that needs no real node: our backend, with its own salt

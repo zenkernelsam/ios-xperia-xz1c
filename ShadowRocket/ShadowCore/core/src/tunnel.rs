@@ -1278,6 +1278,9 @@ mod tests {
                     tls: false,
                     sni: String::new(),
                     cert: String::new(),
+                    obfs: String::new(),
+                    obfs_host: String::new(),
+                    path: String::new(),
                 })
                 .expect("Shadowsocks backend"),
         );
@@ -1365,6 +1368,9 @@ mod tests {
                             tls: false,
                             sni: String::new(),
                             cert: String::new(),
+                            obfs: String::new(),
+                            obfs_host: String::new(),
+                            path: String::new(),
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -1523,6 +1529,9 @@ mod tests {
                             tls: false,
                             sni: String::new(),
                             cert: String::new(),
+                            obfs: String::new(),
+                            obfs_host: String::new(),
+                            path: String::new(),
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -1649,6 +1658,9 @@ mod tests {
                     tls: false,
                     sni: String::new(),
                     cert: String::new(),
+                    obfs: String::new(),
+                    obfs_host: String::new(),
+                    path: String::new(),
                 })
                 .expect("Shadowsocks backend"),
         );

@@ -15,7 +15,7 @@
 | `scripts/smoke.sh`（SOCKS5 + HTTP CONNECT） | ✅ 需要 UNIX shell | 脚本要 `bash` + `python3`；用 WSL2 或 Git Bash |
 | `scripts/tun.sh`（TUN 合同 + 内存 loopback） | ⚠️ 只有 loopback 段 | `tun::open()` 在非 macOS/iOS/Linux/Android 上**明确返回 `Unsupported`**，不是假装成功 |
 | `scripts/interop.sh` 的 SS / 明文 Trojan 段 | ✅ 需要 UNIX shell | 走 `pipe`（见下） |
-| `scripts/interop.sh` 的 **VMess / VLESS / SOCKS5 / DNS** 段 | ✅ 需要 UNIX shell |  对端是 **Xray** 与 Go 独立节点（只作 peer，内核不链接不导入）；同样走 `pipe` |
+| `scripts/interop.sh` 的 **VMess / VLESS / SOCKS5 / SS-over-WS / DNS** 段 | ✅ 需要 UNIX shell |  对端是 **Xray** 与 Go 独立节点（只作 peer，内核不链接不导入）；同样走 `pipe` |
 | `scripts/interop.sh` 的 **Trojan over TLS** 段 | ❌ **Windows 上会失败** | `poll_pipe` / `RelayPool` 都是 `#[cfg(unix)]`；Windows 上没有 `raw_fd`，TLS 会话又不能一线程一个方向（会死锁）→ `inbound::relay` 走"精确拒绝"分支。要修就得加 Windows 版 `WSAPoll` 中继 |
 | 真 TUN 代理（透明代理） | ❌ 未实现 | 需要新增 **Wintun** 后端；`src/tun.rs` 已留好位置与 `Unsupported` 兜底 |
 | 三方跑分（ShadowCore / Xray / sing-box） | ✅ | 三者在 Windows 上都能跑 SOCKS 口径；`direct` 基线同法 |
@@ -284,6 +284,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   - **U1**（SS 全 AEAD）：与 Go 独立实现三层互通 + Go 生成 KAT。
   - **U2**（Trojan 帧 + Trojan over TLS + **VMess/VLESS** + **SOCKS5 出站**）：注册表里 `Trojan`/`Vmess`/`VLESS`/`Socks5`/`SSocks5` 五行都已可用；`interop.sh` 的 vmess/vless 段与新增的 **socks5 段**对端是 **Xray（只作 peer，内核不链接不导入）**，两个方向都断言到 body。
     SOCKS5 是 RFC 1928 + RFC 1929（公开标准），作为**客户端**去连别人写的服务端，所以对端那侧配了**账号密码**——这样跳过凭据子协商的实现会被拒，而不是被放过。它需要一个 **`user`** 字段（配置里新增 `user=` / JSON `"user"`，与 `password` 成对）：这不是发明，规范记的引擎 server 对象本来就有它（§3.5 的 `settings={user,password,method}`、§6.5 的 `server.user`）。`tls=true` 会被**明确拒绝**（不把"要 TLS"悄悄降级成明文）。
+  - **U5**（传输抽象 / obfs）：**WebSocket**（`ws.rs`，RFC 6455 客户端）已落地并接进 Shadowsocks。两个 Windows 相关的要点：① 它作为 SS 的**内层传输**（规范 §2.8 的层序是“加密→WS 帧→socket”），所以 `SsStream.transport` 从 `TcpStream` 改成了 `Box<dyn Stream>`；② 它 **`shareable_across_threads() == false`**，也就是说 SS+WS 的**中继必须走 `poll_pipe`** —— 而 `poll_pipe` 已经是 `#[cfg(unix)]`，所以这一形态在 Windows 上会落到“精确拒绝”分支（与 Trojan over TLS 同一个原因）。
+    未做：`http`/`h1`/`httpupgrade`/simple-obfs `tls`/`ssl` 这些关键字（**明确拒绝并说明**，不静默）；链式多跳仍卡在“链头字节布局未记录”。
   - **U3**（伪 IP 池 + DNS）：`fakeip.rs` / `dns.rs` / `dns_tunnel.rs` 已完成，`interop.sh` 的 dns 段
     用 Go 节点的手写应答做真 UDP 解析，并用节点日志（只一条应答）证明第二次询问来自缓存；
     数据面两端都通：UDP:53 在入栈前被认领后**本地自答**，TCP accept 时用 `domain_of` 把伪地址**还原成域名**
@@ -413,7 +415,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-make test          # 期望：cargo 266 passed / 0 failed / 24 ignored + smoke / tun / interop 全 ALL PASS
+make test          # 期望：cargo 281 passed / 0 failed / 25 ignored + smoke / tun / interop 全 ALL PASS
 cargo build --release   # 期望 0 warning
 ```
 

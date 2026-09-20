@@ -62,6 +62,17 @@ pub struct Server {
     /// Empty means no pin, which is refused rather than silently made insecure.
     #[serde(default)]
     pub cert: String,
+    /// The connection's obfuscation (§2.8's keyword table): `ws`/`wss` today. Empty is none, and a
+    /// keyword that is recorded but not built is refused rather than ignored.
+    #[serde(default)]
+    pub obfs: String,
+    /// The name the obfuscation presents, which is the spec's `obfsHost`: a node behind a CDN is
+    /// reached by a name that is not the one it dials.
+    #[serde(default, alias = "obfsHost")]
+    pub obfs_host: String,
+    /// The path the obfuscation asks for, which is the spec's `path`.
+    #[serde(default)]
+    pub path: String,
 }
 
 impl Default for Server {
@@ -78,6 +89,9 @@ impl Default for Server {
             tls: false,
             sni: String::new(),
             cert: String::new(),
+            obfs: String::new(),
+            obfs_host: String::new(),
+            path: String::new(),
         }
     }
 }
