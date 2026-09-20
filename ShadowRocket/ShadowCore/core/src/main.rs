@@ -16,11 +16,6 @@ mod control;
 mod dns;
 mod dns_tunnel;
 mod fakeip;
-// The frames and HPACK are here, generated from the RFC and checked against its own example vectors;
-// what is not here yet is the caller. The resolver keeps a DoH connection per upstream next, which is
-// the whole argument RFC 8484 §5.2 makes for HTTP/2 over HTTP/1.1 - until then nothing reads this
-// module, and it says so rather than pretending to be in service.
-#[allow(dead_code)]
 mod h2;
 mod inbound;
 mod io_util;

@@ -414,6 +414,20 @@ if wait_port "$DOHPORT" && [ -s "$HDER" ]; then
     fi
     echo "  PASS: a name resolved over DNS-over-HTTPS, and the node accepted the request"
     grep -E 'doh:' "$TMP/doh.log" | sed 's/^/    node: /' || true
+
+    # And the fallback: this node names no protocol in its TLS config, so the h2 handshake is refused and
+    # the same question has to be asked over HTTP/1.1 - which RFC 8484 5.2 allows outright.
+    if SHADOWCORE_DNS_INTEROP="127.0.0.1:$DOHPORT" SHADOWCORE_DNS_H2_FALLBACK="127.0.0.1:$DOHPORT" \
+       SHADOWCORE_DNS_NAME="shadowcore.test" SHADOWCORE_DNS_ANSWER="203.0.113.9" \
+       SHADOWCORE_DNS_DOH_CERT="$HDER" \
+       cargo test --quiet -- --ignored --nocapture without_http2_is_asked_over_http11 \
+         >"$TMP/doh-fallback.log" 2>&1 && grep -q '1 passed' "$TMP/doh-fallback.log"; then
+      echo "  PASS: a server without HTTP/2 was asked over HTTP/1.1 instead"
+    else
+      echo "  FAIL: the HTTP/1.1 fallback"
+      cat "$TMP/doh-fallback.log"
+      fail=1
+    fi
   else
     echo "  FAIL: DNS over HTTPS against the Go node"
     cat "$TMP/doh-test.log" "$TMP/doh.log"
@@ -425,6 +439,46 @@ else
   fail=1
 fi
 kill $DOHPID 2>/dev/null; DOHPID=
+
+#
+# DoH over HTTP/2, against Go's own HTTP/2 server - an independent implementation of the RFCs the Rust
+# side just grew frames and HPACK for. The node counts its own connections, and that count is the
+# evidence: three queries on **one** connection is what RFC 8484 5.2 argues HTTP/2 is for.
+#
+echo "[interop] === doh-h2 ==="
+H2DER="$TMP/doh-h2.der"
+H2PORT=$(freeport)
+"$BIN" -h2 -tls-cert "$H2DER" "$H2PORT" >"$TMP/doh-h2.log" 2>&1 & H2PID=$!
+if wait_port "$H2PORT" && [ -s "$H2DER" ]; then
+  if SHADOWCORE_DNS_H2="127.0.0.1:$H2PORT" SHADOWCORE_DNS_ANSWER="203.0.113.9" \
+     SHADOWCORE_DNS_H2_CERT="$H2DER" \
+     cargo test --quiet -- --ignored --nocapture share_one_connection \
+       >"$TMP/doh-h2-test.log" 2>&1; then
+    grep -E '^test result' "$TMP/doh-h2-test.log" | sed 's/^/  /' || true
+    # Three requests, all from one client address: the node's own view of the connection they arrived
+    # on. That is stronger than counting connections, because the harness' readiness probe opens one of
+    # its own and closes it without saying anything.
+    requests=$(grep -c 'doh-h2: served request' "$TMP/doh-h2.log" || true)
+    sources=$(grep -o 'on 127\.0\.0\.1:[0-9]*' "$TMP/doh-h2.log" | sort -u | wc -l | tr -d ' ')
+    if [ "$requests" != "3" ] || [ "$sources" != "1" ]; then
+      echo "  FAIL: the node saw $requests requests from $sources client addresses, wanted 3 from 1"
+      cat "$TMP/doh-h2.log"
+      fail=1
+    else
+      echo "  PASS: three DNS queries went over HTTP/2, all on one connection"
+    fi
+    grep -E 'doh-h2:' "$TMP/doh-h2.log" | sed 's/^/    node: /' || true
+  else
+    echo "  FAIL: DNS over HTTP/2 against the Go node"
+    cat "$TMP/doh-h2-test.log" "$TMP/doh-h2.log"
+    fail=1
+  fi
+else
+  echo "  FAIL: the HTTP/2 node did not start, or wrote no certificate"
+  tail -5 "$TMP/doh-h2.log"
+  fail=1
+fi
+kill $H2PID 2>/dev/null; H2PID=
 
 if [ $fail -eq 0 ]; then
   echo "[interop] ALL PASS"

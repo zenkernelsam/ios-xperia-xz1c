@@ -37,9 +37,34 @@ pub fn connect(
     server_name: &str,
     roots: Arc<RootCertStore>,
 ) -> io::Result<TlsStream> {
-    let config = ClientConfig::builder()
+    session(sock, server_name, roots, &[])
+}
+
+/// Open a TLS session that offers `alpn` as the protocols this client speaks.
+///
+/// The engine passes the same list to its TLS layer (`OpenSSLSetALPNProtocols`, §3.4) and reads back
+/// what was agreed (`ALPN`). rustls enforces the agreement rather than leaving it to the caller: a
+/// server that does not choose one of these fails the handshake with "no application protocol",
+/// which is a decision about the transport and not about whatever was going to be sent.
+pub fn connect_with_alpn(
+    sock: TcpStream,
+    server_name: &str,
+    roots: Arc<RootCertStore>,
+    alpn: &[&str],
+) -> io::Result<TlsStream> {
+    session(sock, server_name, roots, alpn)
+}
+
+fn session(
+    sock: TcpStream,
+    server_name: &str,
+    roots: Arc<RootCertStore>,
+    alpn: &[&str],
+) -> io::Result<TlsStream> {
+    let mut config = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|name| name.as_bytes().to_vec()).collect();
     let name = ServerName::try_from(server_name.to_string()).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -61,6 +86,16 @@ pub fn connect(
     })
 }
 
+/// Whether a handshake failed because the server would not agree to the protocol this client asked
+/// for.
+///
+/// rustls reports it as an `io::Error` with rustls's own wording inside, so the check is on that text:
+/// it is the only signal the layer gives, and a caller that wants to try another protocol has to have
+/// some way to tell this apart from a certificate that did not verify.
+pub fn no_application_protocol(error: &io::Error) -> bool {
+    error.to_string().contains("no application protocol")
+}
+
 /// A TLS stream usable as one end of a relay.
 pub struct TlsStream {
     /// Shared because a session cannot be cloned, and the relay uses each half
@@ -76,6 +111,17 @@ impl TlsStream {
             .expect("tls session")
             .conn
             .is_handshaking()
+    }
+
+    /// What the handshake agreed to carry, which is what says whether HTTP/2 was negotiated rather
+    /// than assumed. The engine reads the same thing back through `ALPN` (§3.4).
+    pub fn alpn(&self) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .expect("tls session")
+            .conn
+            .alpn_protocol()
+            .map(<[u8]>::to_vec)
     }
 }
 

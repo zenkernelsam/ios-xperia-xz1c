@@ -202,6 +202,13 @@ struct Remembered {
 pub struct Resolver {
     upstreams: Upstreams,
     cache: HashMap<(String, u16), Cached>,
+    /// The DoH connections that are kept, one per upstream.
+    ///
+    /// RFC 8484 §5.2 argues for HTTP/2 over HTTP/1.1 for parallelism and header compression across
+    /// many queries - and that argument only holds on a connection that outlives one query. A fresh
+    /// connection per query would cost an extra round trip and compress nothing, which is why this is
+    /// kept here rather than opened inside the exchange.
+    doh: HashMap<SocketAddr, Kept>,
     /// address -> the name a real answer resolved it for.
     ///
     /// The engine keeps a DNS result context (`resultForDomain:` / `saveDNSResult:`) and
@@ -219,6 +226,7 @@ impl Resolver {
         Resolver {
             upstreams,
             cache: HashMap::new(),
+            doh: HashMap::new(),
             by_addr: HashMap::new(),
             timeout: Duration::from_secs(5),
         }
@@ -270,7 +278,7 @@ impl Resolver {
                 Transport::Udp => exchange_udp(upstream.at, &attempt, self.timeout),
                 Transport::Tcp => exchange_tcp(upstream.at, &attempt, self.timeout),
                 Transport::Tls => exchange_tls(&upstream, &attempt, self.timeout),
-                Transport::Doh => exchange_doh(&upstream, &attempt, self.timeout),
+                Transport::Doh => self.doh_exchange(&upstream, &attempt),
             };
             match reply {
                 Ok(mut reply) => {
@@ -367,6 +375,72 @@ impl Resolver {
         Err(format!("every upstream refused: {last}"))
     }
 
+    /// How many DoH connections are being kept, which is what says whether queries are sharing one.
+    pub fn doh_connections(&self) -> usize {
+        self.doh.len()
+    }
+
+    /// A DoH query, preferring HTTP/2 the way RFC 8484 §5.2 does.
+    ///
+    /// HTTP/2 first, on a connection that is kept between queries. A server that does not speak it
+    /// fails the handshake before any question is asked, and §5.2 allows the earlier version - "earlier
+    /// versions of HTTP are capable of conveying the semantic requirements of DoH" - so the fallback is
+    /// HTTP/1.1 on a connection of its own.
+    fn doh_exchange(&mut self, upstream: &Upstream, query: &[u8]) -> io::Result<Vec<u8>> {
+        match self.doh_over_h2(upstream, query)? {
+            OverH2::Answer(answer) => Ok(answer),
+            OverH2::NoH2 => exchange_doh(upstream, query, self.timeout),
+        }
+    }
+
+    /// One query over the kept HTTP/2 connection, reconnecting once if it turned out to be closed.
+    fn doh_over_h2(&mut self, upstream: &Upstream, query: &[u8]) -> io::Result<OverH2> {
+        let headers = doh_headers(upstream, query.len());
+        let borrowed: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let first = match self.kept_h2(upstream)? {
+            Some(kept) => kept.conn.request(&borrowed, query),
+            None => return Ok(OverH2::NoH2),
+        };
+        let response = match first {
+            Ok(response) => response,
+            // A kept connection can be closed while it is idle, which is not a failure of the question:
+            // it is dropped and the whole attempt made once more, on a fresh connection.
+            Err(_) => {
+                self.doh.remove(&upstream.at);
+                match self.kept_h2(upstream)? {
+                    Some(kept) => kept.conn.request(&borrowed, query)?,
+                    None => return Ok(OverH2::NoH2),
+                }
+            }
+        };
+        Ok(OverH2::Answer(doh_body(response)?))
+    }
+
+    /// The kept HTTP/2 connection to this upstream, opening one when there is none.
+    ///
+    /// `None` means the server would not agree to `h2`, which is a decision about the transport and
+    /// not a failure of the question.
+    fn kept_h2(&mut self, upstream: &Upstream) -> io::Result<Option<&mut Kept>> {
+        let open = match self.doh.get(&upstream.at) {
+            Some(kept) => !kept.matches(upstream),
+            None => true,
+        };
+        if open {
+            self.doh.remove(&upstream.at);
+            let timeout = self.timeout;
+            match connect_h2(upstream, timeout)? {
+                Some(kept) => {
+                    self.doh.insert(upstream.at, kept);
+                }
+                None => return Ok(None),
+            }
+        }
+        Ok(self.doh.get_mut(&upstream.at))
+    }
+
     /// The ECH config a name publishes, read from its HTTPS record.
     ///
     /// This is the spec's `resolveECH:`: the config is fetched from DNS rather than configured,
@@ -388,7 +462,7 @@ impl Resolver {
             })
     }
 
-    fn ask(&self, upstream: &Upstream, name: &str, qtype: u16) -> Result<Response, String> {
+    fn ask(&mut self, upstream: &Upstream, name: &str, qtype: u16) -> Result<Response, String> {
         let id = dns::random_id();
         let mut query = dns::query(id, name, qtype)?;
         // RFC 8484 §4.1.1: a DoH client SHOULD put a DNS ID of 0 in every request, because HTTP is
@@ -401,7 +475,7 @@ impl Resolver {
             Transport::Udp => exchange_udp(upstream.at, &query, self.timeout),
             Transport::Tcp => exchange_tcp(upstream.at, &query, self.timeout),
             Transport::Tls => exchange_tls(upstream, &query, self.timeout),
-            Transport::Doh => exchange_doh(upstream, &query, self.timeout),
+            Transport::Doh => self.doh_exchange(upstream, &query),
         }
         .map_err(|e| e.to_string())?;
         let mut response = dns::parse(&answer)?;
@@ -480,6 +554,15 @@ fn exchange_tls(upstream: &Upstream, query: &[u8], timeout: Duration) -> io::Res
 /// is the whole difference between them, and the trust decision is not allowed to differ at all -
 /// this device pins the CA everywhere a certificate is checked.
 fn tls_session(upstream: &Upstream, timeout: Duration) -> io::Result<crate::tls::TlsStream> {
+    tls_session_alpn(upstream, timeout, &[])
+}
+
+/// The same session, offering `alpn` as the protocols this client speaks.
+fn tls_session_alpn(
+    upstream: &Upstream,
+    timeout: Duration,
+    alpn: &[&str],
+) -> io::Result<crate::tls::TlsStream> {
     let ca = upstream.ca.as_deref().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -496,7 +579,96 @@ fn tls_session(upstream: &Upstream, timeout: Duration) -> io::Result<crate::tls:
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let roots = Arc::new(crate::tls::pinned_roots(ca)?);
-    crate::tls::connect(stream, &upstream.sni, roots)
+    crate::tls::connect_with_alpn(stream, &upstream.sni, roots, alpn)
+}
+
+/// A TLS session that agreed to speak HTTP/2, or `None` when the server would not.
+///
+/// The agreement is *read back* rather than assumed, because rustls does not make it a condition of the
+/// handshake: a server that answers with no ALPN at all leaves the session usable, and sending an HTTP/2
+/// preface down a connection whose peer never named a protocol is exactly the confusion this check
+/// prevents (the first version of this did not check, and an HTTP/1.1 server answered by refusing a
+/// request line beginning "PRI * HTTP/2.0"). A server that names a protocol the client did not offer
+/// fails the handshake instead, which is the other way this comes out as `None`.
+fn connect_h2(upstream: &Upstream, timeout: Duration) -> io::Result<Option<Kept>> {
+    let stream = match tls_session_alpn(upstream, timeout, &["h2"]) {
+        Ok(stream) => stream,
+        Err(e) if crate::tls::no_application_protocol(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if stream.alpn().as_deref() != Some(b"h2") {
+        return Ok(None);
+    }
+    let conn = crate::h2::Conn::new(stream)?;
+    Ok(Some(Kept::new(upstream, conn)))
+}
+
+/// What came of trying to carry a query over HTTP/2.
+enum OverH2 {
+    /// The answer, off a connection that stays open for the next query.
+    Answer(Vec<u8>),
+    /// The server does not speak HTTP/2: a decision about the transport, not a failure.
+    NoH2,
+}
+
+/// A DoH connection that is being kept, and the trust decision it was opened under.
+///
+/// The decision travels with the connection because it is what the pin was checked against: an
+/// upstream whose name or CA has changed is a different upstream, and the kept connection has to be
+/// replaced rather than reused.
+struct Kept {
+    sni: String,
+    ca: String,
+    conn: crate::h2::Conn<crate::tls::TlsStream>,
+}
+
+impl Kept {
+    fn new(upstream: &Upstream, conn: crate::h2::Conn<crate::tls::TlsStream>) -> Kept {
+        Kept {
+            sni: upstream.sni.clone(),
+            ca: upstream.ca.clone().unwrap_or_default(),
+            conn,
+        }
+    }
+
+    fn matches(&self, upstream: &Upstream) -> bool {
+        self.sni == upstream.sni && self.ca == upstream.ca.clone().unwrap_or_default()
+    }
+}
+
+/// The headers for one DoH query over HTTP/2.
+///
+/// The same things the HTTP/1.1 path sends, in HTTP/2's spelling: the pseudo-headers replace the
+/// request line and the `Host` header (RFC 7540 §8.1.2.3), the path is RFC 8484's own URI template,
+/// and both media types are named as it requires.
+fn doh_headers(upstream: &Upstream, len: usize) -> Vec<(&'static str, String)> {
+    vec![
+        (":method", "POST".to_string()),
+        (":scheme", "https".to_string()),
+        (":path", "/dns-query".to_string()),
+        (":authority", upstream.sni.clone()),
+        ("content-type", "application/dns-message".to_string()),
+        ("accept", "application/dns-message".to_string()),
+        ("content-length", len.to_string()),
+    ]
+}
+
+/// The body of a DoH reply, once its status says it is one.
+///
+/// The same rule the HTTP/1.1 reader follows: only 2xx is an answer to this request, and a redirect is
+/// not followed, because RFC 8484 §5.3 has the client establish that the URI it chose is the one to
+/// use.
+fn doh_body(response: crate::h2::Response) -> io::Result<Vec<u8>> {
+    match response.status() {
+        Some(status) if (200..300).contains(&status) => Ok(response.body),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the server answered :status {}",
+                other.map_or_else(|| "and it did not say".to_string(), |s| s.to_string())
+            ),
+        )),
+    }
 }
 
 /// One DoH exchange: the query as the body of a POST, the answer as the body of the reply.
@@ -1163,6 +1335,82 @@ mod tests {
         let parsed = dns::parse(&reply).expect("the reply parses");
         assert_eq!(parsed.id, 0xBEEF, "the caller's id came back");
         assert_eq!(parsed.addresses(), vec![want]);
+    }
+
+    /// Three DoH queries over HTTP/2, against a real HTTP/2 server.
+    ///
+    /// The evidence is the peer's: the node counts its own connections, and `interop.sh` asserts that
+    /// three requests were served over **one** of them. That is the whole of RFC 8484 §5.2's argument
+    /// for HTTP/2 over HTTP/1.1 - many queries sharing a connection - and it is not something this side
+    /// can claim about itself. A successful query also says `h2` was negotiated, because rustls fails
+    /// the handshake when the server picks a protocol the client did not offer.
+    #[test]
+    #[ignore = "needs the Go HTTP/2 node: run scripts/interop.sh"]
+    fn doh_queries_over_http2_share_one_connection() {
+        let addr = std::env::var("SHADOWCORE_DNS_H2").expect("set host:port");
+        let want: Ipv4Addr = std::env::var("SHADOWCORE_DNS_ANSWER")
+            .expect("set the address the node answers with")
+            .parse()
+            .expect("address");
+        let ca = std::env::var("SHADOWCORE_DNS_H2_CERT").expect("set the CA to pin");
+        let server: SocketAddr = addr.parse().expect("host:port");
+
+        let mut ups = Upstreams::new();
+        ups.push_doh(Pool::System, server, "shadowcore.test", &ca);
+        let mut r = Resolver::new(ups);
+
+        // Three different names, because the resolver caches answers: a repeated question would be
+        // answered without asking anyone, and asking is what this test is about.
+        for name in [
+            "one.shadowcore.test",
+            "two.shadowcore.test",
+            "three.shadowcore.test",
+        ] {
+            let response = r
+                .resolve(name, dns::TYPE_A, 0)
+                .expect("resolve over http/2");
+            assert_eq!(response.question, name);
+            assert_eq!(response.addresses(), vec![want], "the node's answer");
+        }
+        assert_eq!(
+            r.doh_connections(),
+            1,
+            "one connection was opened and kept for all three"
+        );
+    }
+
+    /// The fallback: a server that does not speak HTTP/2 is asked over HTTP/1.1.
+    ///
+    /// RFC 8484 §5.2 allows it outright - "earlier versions of HTTP are capable of conveying the
+    /// semantic requirements of DoH" - and the node here is the one that serves DoT and DoH on a single
+    /// port by reading the first bytes. Its TLS config names no protocol at all, so the `h2` handshake is
+    /// refused before any query is sent, and the question is asked the other way.
+    #[test]
+    #[ignore = "needs the Go DNS node: run scripts/interop.sh"]
+    fn a_server_without_http2_is_asked_over_http11() {
+        let addr = std::env::var("SHADOWCORE_DNS_H2_FALLBACK").expect("set host:port");
+        let name = std::env::var("SHADOWCORE_DNS_NAME").expect("set a name to ask for");
+        let want: Ipv4Addr = std::env::var("SHADOWCORE_DNS_ANSWER")
+            .expect("set the address the node answers with")
+            .parse()
+            .expect("address");
+        let ca = std::env::var("SHADOWCORE_DNS_DOH_CERT").expect("set the CA to pin");
+        let server: SocketAddr = addr.parse().expect("host:port");
+
+        let mut ups = Upstreams::new();
+        ups.push_doh(Pool::System, server, "shadowcore.test", &ca);
+        let mut r = Resolver::new(ups);
+
+        let response = r
+            .resolve(&name, dns::TYPE_A, 0)
+            .expect("resolve over http/1.1");
+        assert_eq!(response.question, name);
+        assert_eq!(response.addresses(), vec![want]);
+        assert_eq!(
+            r.doh_connections(),
+            0,
+            "nothing was kept, because the server never agreed to h2"
+        );
     }
 
     /// The whole path: a query goes out over a real UDP socket, the answer is parsed,

@@ -35,9 +35,11 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -435,6 +437,7 @@ func main() {
 	relay := false
 	trojan := false
 	dns := false
+	h2 := false
 	tlsCertPath := ""
 	args := os.Args[1:]
 	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' {
@@ -450,6 +453,8 @@ func main() {
 			trojan = true
 		case "-dns":
 			dns = true
+		case "-h2":
+			h2 = true
 		case "-relay":
 			relay = true
 		case "-method":
@@ -466,8 +471,18 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: ss_server [-relay] [-method <name>] [-trojan] [-dns] <port>")
+		fmt.Fprintln(os.Stderr, "usage: ss_server [-relay] [-method <name>] [-trojan] [-dns|-h2] <port>")
 		os.Exit(2)
+	}
+	// A real HTTP/2 server, which is what says the Rust side's frames and HPACK interoperate with
+	// something that is not itself. Go's standard library turns HTTP/2 on for a TLS listener by itself,
+	// so this is an independent implementation of the same RFCs rather than a mock.
+	if h2 {
+		if err := serveDoH2(args[0], tlsCertPath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 	// A DNS node stands in for an upstream resolver. It serves the same port over UDP
 	// and TCP, which is what a real resolver does and what lets a caller's readiness
@@ -682,6 +697,88 @@ func dohAnswer(conn net.Conn, prefix []byte) {
 	fmt.Printf("doh: answered a %d-byte POST to /dns-query with id 0, %d bytes back\n", len(body), len(reply))
 	header := fmt.Sprintf("HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: %d\r\n\r\n", len(reply))
 	_, _ = conn.Write(append([]byte(header), reply...))
+}
+
+// serveDoH2 serves DoH over HTTP/2 on its own port, and counts the connections it is served over.
+//
+// That count is the point. RFC 8484 §5.2 argues for HTTP/2 because many queries can share one
+// connection - parallelism and header compression - so "three queries over one connection" is the
+// claim to check, and a server that counts its own connections is the thing that can check it.
+//
+// The request is checked the way the HTTP/1.1 side checks it: a POST to /dns-query, both media types
+// named, and a DNS ID of 0 (RFC 8484 §4.1.1). In HTTP/2 the authority arrives as `:authority`, which
+// Go puts in `r.Host`.
+func serveDoH2(port string, tlsCertPath string) error {
+	host := "shadowcore.test"
+	cert, der, err := selfSignedCert(host)
+	if err != nil {
+		return err
+	}
+	if tlsCertPath != "" {
+		if err := os.WriteFile(tlsCertPath, der, 0o600); err != nil {
+			return err
+		}
+	}
+
+	var mutex sync.Mutex
+	connections, served := 0, 0
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/dns-query" ||
+			r.Header.Get("content-type") != "application/dns-message" ||
+			r.Header.Get("accept") != "application/dns-message" ||
+			r.Host != host {
+			fmt.Printf("doh-h2: refused %s %s (content-type %q, accept %q, authority %q)\n",
+				r.Method, r.URL.Path, r.Header.Get("content-type"), r.Header.Get("accept"), r.Host)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(body) < 2 || body[0] != 0 || body[1] != 0 {
+			fmt.Printf("doh-h2: refused a request whose DNS id was not 0 (% x)\n", body[:2])
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		reply := dnsAnswer(body)
+		if reply == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mutex.Lock()
+		served++
+		seq := served
+		mutex.Unlock()
+		fmt.Printf("doh-h2: served request %d on %s: a %d-byte POST to /dns-query with id 0, %d bytes back (proto %s)\n",
+			seq, r.RemoteAddr, len(body), len(reply), r.Proto)
+		w.Header().Set("content-type", "application/dns-message")
+		_, _ = w.Write(reply)
+	})
+
+	server := &http.Server{
+		Handler: handler,
+		// The protocol is named explicitly so a client that offers h2 gets it and a client that offers
+		// anything else is told so by the handshake rather than by a frame it cannot read.
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2"}},
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state != http.StateNew {
+				return
+			}
+			mutex.Lock()
+			connections++
+			n := connections
+			mutex.Unlock()
+			fmt.Printf("doh-h2: connection %d opened\n", n)
+		},
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("listening %s doh over http/2 (cert %s)\n", listener.Addr().String(), host)
+	return server.ServeTLS(listener, "", "")
 }
 
 // dnsTestECH is what the node publishes in its HTTPS record: an ECHConfigList, which is what an
