@@ -85,6 +85,27 @@ pub enum Kind {
     Unsupported(&'static str),
 }
 
+/// A rule's argument, in the form the comparison wants it.
+///
+/// Prepared when the rule is parsed rather than when it is compared. The scan used to re-parse
+/// every rule it walked past - `net.parse::<IpAddr>()` for each CIDR rule, a `to_ascii_lowercase()`
+/// for each keyword, `port.to_string()` for each port - which made the cost of a list its length in
+/// string work on *every* connection. `bench_rule_lookup` is what made that visible, and it is also
+/// what keeps it visible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Matcher {
+    /// Already allocation-free to compare: the common case for domain rules.
+    None,
+    /// The argument, lowercased, for the substring kind.
+    Lower(String),
+    /// An address and its prefix length.
+    Cidr(IpAddr, u8),
+    /// A destination port.
+    Port(u16),
+    /// Which of TCP and UDP.
+    Network(Network),
+}
+
 /// One parsed rule line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
@@ -99,6 +120,7 @@ pub struct Rule {
     pub extended_matching: bool,
     /// The line as it was written, so a report can quote it.
     pub line: String,
+    matcher: Matcher,
 }
 
 /// A parsed rule file: the lines to try, in order.
@@ -151,7 +173,8 @@ impl Rules {
     /// The first rule that matches, which is the engine's rule: rules are a list, and the
     /// first one that applies is the answer.
     pub fn decide(&self, request: &Request<'_>) -> Option<&Rule> {
-        self.lines.iter().find(|rule| matches(rule, request))
+        let probe = Probe::new(request);
+        self.lines.iter().find(|rule| matches(rule, &probe))
     }
 
     /// Whether any rule here could match an address that has to be looked up first.
@@ -264,9 +287,37 @@ fn parse_line(line: &str) -> Result<Rule, String> {
         other => other,
     };
 
+    // The argument is prepared here, once, for the comparison that will use it. Every kind that
+    // needed a parse or a case fold per comparison is now a comparison of two prepared values:
+    // the same comparison, made once per rule instead of once per rule and per connection.
+    let matcher = match kind {
+        Kind::DomainKeyword => Matcher::Lower(arg.to_ascii_lowercase()),
+        Kind::DestIp | Kind::SrcIp | Kind::IpCidr6 => match parse_cidr(&arg) {
+            Some((net, len)) => Matcher::Cidr(net, len),
+            // A range that does not parse matches nothing, which is what it did when the parse
+            // happened per comparison. Reporting it beside the other lines that cannot be honoured
+            // would be a change in what a config means, so it is not made here.
+            None => Matcher::None,
+        },
+        // The comparison was against the port's own decimal form, so `0443` never matched a port
+        // and must not start matching now.
+        Kind::DestPort => match arg.parse::<u16>() {
+            Ok(port) if port.to_string() == arg => Matcher::Port(port),
+            _ => Matcher::None,
+        },
+        // `kind_of` and the check above have already kept only the two protocol names.
+        Kind::Network => Matcher::Network(if arg.eq_ignore_ascii_case("TCP") {
+            Network::Tcp
+        } else {
+            Network::Udp
+        }),
+        _ => Matcher::None,
+    };
+
     Ok(Rule {
         kind,
         arg,
+        matcher,
         policy,
         no_resolve,
         extended_matching,
@@ -274,58 +325,96 @@ fn parse_line(line: &str) -> Result<Rule, String> {
     })
 }
 
-fn matches(rule: &Rule, request: &Request<'_>) -> bool {
-    let name = rule.arg.as_str();
-    match rule.kind {
-        Kind::Domain => request.domain.is_some_and(|d| d.eq_ignore_ascii_case(name)),
+/// Whether this rule matches, against values the caller prepared once.
+///
+/// The kind says what the rule claims and the matcher holds what it was prepared into; a pair the
+/// parser does not build matches nothing rather than something else, because a rule whose argument
+/// could not be prepared must not quietly match everything.
+fn matches(rule: &Rule, probe: &Probe<'_>) -> bool {
+    let request = probe.request;
+    let arg = rule.arg.as_str();
+    match (&rule.kind, &rule.matcher) {
+        (Kind::Domain, _) => request.domain.is_some_and(|d| d.eq_ignore_ascii_case(arg)),
         // A suffix has to end at a label boundary: `example.com` matches `a.example.com`
         // and not `notexample.com`, which a bare `ends_with` gets wrong.
-        Kind::DomainSuffix => {
+        (Kind::DomainSuffix, _) => {
             request.domain.is_some_and(|d| {
-                d.len() > name.len()
-                    && d.as_bytes()[d.len() - name.len() - 1] == b'.'
-                    && d[d.len() - name.len()..].eq_ignore_ascii_case(name)
-            }) || request.domain.is_some_and(|d| d.eq_ignore_ascii_case(name))
+                d.len() > arg.len()
+                    && d.as_bytes()[d.len() - arg.len() - 1] == b'.'
+                    && d[d.len() - arg.len()..].eq_ignore_ascii_case(arg)
+            }) || request.domain.is_some_and(|d| d.eq_ignore_ascii_case(arg))
         }
-        Kind::DomainKeyword => request
-            .domain
-            .is_some_and(|d| d.to_ascii_lowercase().contains(&name.to_ascii_lowercase())),
-        Kind::DomainWildcard => request
-            .domain
-            .is_some_and(|d| wildcard_matches(name, &d.to_ascii_lowercase())),
-        Kind::DestIp => request.ip.is_some_and(|ip| cidr_matches(ip, name)),
-        Kind::SrcIp => request.src.is_some_and(|ip| cidr_matches(ip, name)),
-        Kind::IpCidr6 => request
+        (Kind::DomainKeyword, Matcher::Lower(needle)) => {
+            probe.lower().is_some_and(|d| d.contains(needle))
+        }
+        // The pattern is compared as it was written, which is what the first version did: a
+        // wildcard spelled with capitals never matched a lower-cased name. That quirk is preserved
+        // here rather than fixed in passing, since fixing it is a change in what a config means.
+        (Kind::DomainWildcard, _) => probe.lower().is_some_and(|d| wildcard_matches(arg, d)),
+        (Kind::DestIp, Matcher::Cidr(net, len)) => {
+            request.ip.is_some_and(|ip| cidr_matches(ip, *net, *len))
+        }
+        (Kind::SrcIp, Matcher::Cidr(net, len)) => {
+            request.src.is_some_and(|ip| cidr_matches(ip, *net, *len))
+        }
+        (Kind::IpCidr6, Matcher::Cidr(net, len)) => request
             .ip
-            .is_some_and(|ip| ip.is_ipv6() && cidr_matches(ip, name)),
-        Kind::DestPort => request.port.to_string() == name,
-        Kind::Network => match name.to_ascii_uppercase().as_str() {
-            "TCP" => request.network == Network::Tcp,
-            "UDP" => request.network == Network::Udp,
-            // The parser only builds this for the two names above.
-            _ => false,
-        },
-        Kind::Unsupported(_) => false,
+            .is_some_and(|ip| ip.is_ipv6() && cidr_matches(ip, *net, *len)),
+        (Kind::DestPort, Matcher::Port(port)) => request.port == *port,
+        (Kind::Network, Matcher::Network(net)) => request.network == *net,
+        _ => false,
     }
 }
 
-/// `192.0.2.0/24` and `2001:db8::/32`. A bare address is a /32 or /128.
-fn cidr_matches(ip: IpAddr, spec: &str) -> bool {
-    let (net, len) = match spec.split_once('/') {
-        Some((net, len)) => (net, len.parse::<u8>().ok()),
-        None => (spec, None),
-    };
-    match (ip, net.parse::<IpAddr>()) {
-        (IpAddr::V4(ip), Ok(IpAddr::V4(net))) => {
-            let len = len.unwrap_or(32);
+/// A request with the one working copy a scan needs, made once instead of once per rule.
+struct Probe<'a> {
+    request: &'a Request<'a>,
+    lowered: std::cell::OnceCell<String>,
+}
+
+impl<'a> Probe<'a> {
+    fn new(request: &'a Request<'a>) -> Probe<'a> {
+        Probe {
+            request,
+            lowered: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The name in lower case, made the first time a rule asks for it.
+    ///
+    /// Lazily, because an allocation per decision is part of the cost this removed - and most
+    /// lists never reach a case-insensitive rule at all.
+    fn lower(&self) -> Option<&str> {
+        self.request
+            .domain
+            .map(|d| self.lowered.get_or_init(|| d.to_ascii_lowercase()).as_str())
+    }
+}
+
+/// `192.0.2.0/24` and `2001:db8::/32`, read once when the rule is parsed.
+///
+/// A bare address is a /32 or /128. A length that does not parse comes out as the family's full
+/// length, which is what the per-comparison version's `unwrap_or(32)` and `unwrap_or(128)` came to.
+fn parse_cidr(spec: &str) -> Option<(IpAddr, u8)> {
+    let (net, len) = spec
+        .split_once('/')
+        .map_or((spec, None), |(net, len)| (net, len.parse::<u8>().ok()));
+    let net: IpAddr = net.parse().ok()?;
+    let full = if net.is_ipv4() { 32 } else { 128 };
+    Some((net, len.unwrap_or(full)))
+}
+
+/// Whether `ip` is inside an address and prefix length that were parsed when the rule was.
+fn cidr_matches(ip: IpAddr, net: IpAddr, len: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(ip), IpAddr::V4(net)) => {
             if len > 32 {
                 return false;
             }
             let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
             (u32::from(ip) & mask) == (u32::from(net) & mask)
         }
-        (IpAddr::V6(ip), Ok(IpAddr::V6(net))) => {
-            let len = len.unwrap_or(128);
+        (IpAddr::V6(ip), IpAddr::V6(net)) => {
             if len > 128 {
                 return false;
             }
@@ -336,6 +425,8 @@ fn cidr_matches(ip: IpAddr, spec: &str) -> bool {
             };
             (u128::from(ip) & mask) == (u128::from(net) & mask)
         }
+        // Different families: a rule that cannot match this address, which is what the old
+        // fall-through arm meant too.
         _ => false,
     }
 }
@@ -649,6 +740,72 @@ SCRIPT,%@,PROXY
                 .is_none(),
             "no rule matches a name neither document mentioned"
         );
+    }
+
+    /// What the list costs per flow, at sizes a real rule set reaches.
+    ///
+    /// A decision happens once per accepted flow, so this is the matcher's whole contribution to
+    /// connection setup. Three probes, because they are three different walks: a hit on the first
+    /// line, a hit on the last line, and a miss - and the miss is the common case on a device
+    /// whose traffic mostly matches nothing.
+    ///
+    /// This is a micro-benchmark of one function, not an end-to-end run: it says what the matcher
+    /// costs and nothing about throughput. The reason to have the number is that the engine keeps
+    /// four different indexes here (an in-memory table, a SQLite suffix walk, a prebuilt dastrie
+    /// and an MMDB - §3.1) while this scans, so "how much does scanning cost" is a question about
+    /// this design, not about the machine.
+    #[test]
+    #[ignore = "a measurement: cargo test --release -- --ignored --nocapture bench_rule_lookup"]
+    fn bench_rule_lookup() {
+        println!("[rules] ns per decision, one decision per flow");
+        for n in [0usize, 100, 1_000, 10_000, 100_000] {
+            let text = rule_corpus(n);
+            let parsing = std::time::Instant::now();
+            let rules = Rules::parse(&text).expect("the corpus parses");
+            let parse_ms = parsing.elapsed().as_secs_f64() * 1000.0;
+
+            let rounds = (1_000_000 / (n + 1)).clamp(50, 100_000);
+            let mut cells = Vec::new();
+            for probe in ["hit-first.example", "hit-last.example", "no-match.example"] {
+                let request = request(Some(probe), None);
+                let started = std::time::Instant::now();
+                for _ in 0..rounds {
+                    std::hint::black_box(rules.decide(std::hint::black_box(&request)));
+                }
+                let ns = started.elapsed().as_secs_f64() * 1e9 / rounds as f64;
+                cells.push(format!("{ns:8.0}"));
+            }
+            println!(
+                "  {n:>7} rules, parse {parse_ms:7.1} ms: {}",
+                cells.join(" ")
+            );
+        }
+        println!("  (columns: hit first / hit last / no match)");
+    }
+
+    /// A rule list of `n` lines shaped like a real one: the first and last lines are the probes,
+    /// and the middle is a mix of the three kinds that appear in bulk (suffixes, CIDRs, keywords).
+    ///
+    /// Written from the index so it is the same list every run - a benchmark whose input changes
+    /// is a benchmark whose number changes, and then the number is the only thing anyone remembers.
+    fn rule_corpus(n: usize) -> String {
+        let mut out = String::new();
+        if n == 0 {
+            return out;
+        }
+        out.push_str("DOMAIN,hit-first.example,PROXY\n");
+        for k in 0..n.saturating_sub(2) {
+            let line = match k % 3 {
+                0 => format!("DOMAIN-SUFFIX,cdn{k}.example,DIRECT\n"),
+                1 => format!("IP-CIDR,10.{}.{}.0/24,DIRECT\n", k / 256 % 256, k % 256),
+                _ => format!("DOMAIN-KEYWORD,ads{k},REJECT\n"),
+            };
+            out.push_str(&line);
+        }
+        if n > 1 {
+            out.push_str("DOMAIN,hit-last.example,REJECT\n");
+        }
+        out
     }
 
     /// A malformed line is an error that says which one, and a config whose *meaning* is

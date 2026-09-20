@@ -308,6 +308,11 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     Rust 侧逐字节读回（`make interop` 里的 `the HTTPS record's ECH config and ALPN crossed intact`）。
     TLS 那半在 rustls 0.23.45 上是现成的（`EchConfig::new(EchConfigListBytes)` / `EchMode` / `EchStatus`），
     没接的原因是它要回答"配置从哪来、属于谁"（后端 `dial` 只拿 target、手里没有 resolver），属单独一步。`ipv6Probe` 未做。
+- **规则匹配的代价（本轮量化 + 修了一遍）**：匹配器把规则参数**在解析时准备一次**（`Rule.matcher`：CIDR 已解析成地址+前缀、关键词已小写、端口已变成数字），不再每次比较重新 `parse::<IpAddr>()`/`to_ascii_lowercase()`/`to_string()`。跑量具：
+  `cd core && cargo test --release -- --ignored --nocapture bench_rule_lookup`（输出四行：规则数 / 首行命中 / 末行命中 / 不命中）——
+  修前 10k 规则的下行两项分别是 1537 µs 与 1303 µs，修后 **331 µs / 318 µs**（每条走过规则 ~110 → ~28 ns）；
+  但**仍是线性扫描**，10k = 每连接 ~0.32 ms、100k = ~2.8 ms。做索引（作者那边是四源）是下一步而非顺手活：
+  难点在保持“第一条命中”次序（要先取候选集再比行号）。
 - **性能收口**：入站中继抽出 `io_util::Relay`（`4e32152`）后做共用事件循环（`8740402`），**受控 A/B 测出它更慢**
   （同进程内交替两臂：**pool/poll_pipe = 0.81（1 连接）/ 0.71（16 连接）**）。
 - **16 连接的真实位置（同一次运行内、aes-256-gcm）**：干净一跑是 **ShadowCore 453.6 MB/s / 3.07 CPU-s/GB**，

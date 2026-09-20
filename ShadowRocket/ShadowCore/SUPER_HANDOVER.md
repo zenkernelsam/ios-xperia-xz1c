@@ -340,7 +340,18 @@ ShadowCore/                       # ★ 自研内核
       - ⏭ **ECH 的 TLS 半边未接**：rustls 0.23.45 确实有 `EchConfig::new(EchConfigListBytes)` / `EchMode` / `EchStatus`，路是通的；但要接就得回答"配置从哪来、属于谁"——后端 `dial` 现在只拿 target、手里没有 resolver，所以这是单独的一步，不顺手塞。`ipv6Probe` 同样未做。
       - ✅ **规则文件加载（本轮）**：规范记了入口 `-[DLWRuleManager loadWithFileName:]` / `loadWithFileName:routingType:`，所以这是"记录过的行为"：tun 段可写 **`rule_file=<路径>`**（可重复、按序；JSON `rule_file`；路径**相对配置文件目录**解析）。**合并次序由本实现定义并写明**（规范只记了加载入口、没记与内联规则的先后）：内联 `rule=` 先，再按列出的顺序逐文件追加，**先到者先赢**。文件读不到、或行不合法 → **带上文件名拒绝启动**：否则设备会带着"比配置少的规则"跑起来，而那正是看起来像成功的那种失败。
         - 验收：`rules::tests::a_later_document_is_appended_after_the_first`（后追加的文档不抢前者的命中）+ `main.rs::rules_wiring::the_configs_rules_and_its_files_are_both_loaded`（真写临时配置文件与规则文件，断言两边规则都在；缺文件时错误里带文件名）。
-      - ⏭ **U4 仍未做**：SQLite/dastrie/MMDB 三源、`payload:`、UDP 侧规则（现在只接在 TCP accept 与 DNS 劫持两处）、分组与测速（§6.20）。
+      - ✅ **规则匹配的代价：量出来了，并修掉了重复解析（本轮）**。原来每条规则在**每次比较**里都在做本可以只做一次的事：`DestIp`/`SrcIp` 每比较一次 `net.parse::<IpAddr>()`（`cidr_matches` 拿的是字符串）、关键词每规则两次 `to_ascii_lowercase()` 分配、端口每规则 `port.to_string()`、协议名每规则 `to_ascii_uppercase()`。修法是把参数**在解析时准备一次**（`Rule.matcher: Matcher::{None,Lower,Cidr,Port,Network}`），比较本身一个字节未改 —— **206 条测试一条都没改就全过**，这就是"纯优化"的证据。两处语义**刻意原样保留**：通配模式仍按**原样大小写**比较（大写通配对全小写名字永不命中，是该实现一直存在的怪癖，修它属于改配置含义）；`DEST-PORT` 仍只认十进制规范写法（`0443` 仍不匹配）。
+        - 量化（`cargo test --release -- --ignored --nocapture bench_rule_lookup`；同一次运行内，ns/决策 = ns/连接，每格 ≥5 万次取均值；三列是三种走法：首行命中 / 末行命中 / 完全不命中）：
+
+          | 规则数 | 首行命中 | 末行命中 | 不命中 |
+          |---|---|---|---|
+          | 100 | 51 → 39 | 10,130 → **4,011** | 10,942 → **4,473** |
+          | 1,000 | 48 → 70 | 102,811 → **35,811** | 111,344 → **33,102** |
+          | 10,000 | 55 → 59 | 1,537,343 → **331,469** | 1,302,904 → **317,853** |
+          | 100,000 | 129 → 129 | 13,876,060 → **2,713,031** | 10,119,893 → **2,828,912** |
+
+        - 读数：每条被走过的规则从 ~110 ns 降到 **~28 ns（4–5 倍）**，解析也快了近一倍（100k 行 114.8 → 52.5 ms）；首行命中几乎不受列表长度影响（那条路上本来就不分配）。**但仍是线性扫描**：10k 规则 = 每次连接 **~0.32 ms**、100k = **~2.8 ms**，而这是**每条连接的固定成本**。作者为此备了四个索引（内存表 / SQLite 后缀走查 / dastrie / MMDB，§3.1），所以"要不要做索引"现在有数字可依：**要**；但它是结构改动（关键在于保持"第一条命中"次序 —— 得先取候选集再取最小行号），不是顺手活。
+      - ⏭ **U4 仍未做**：SQLite/dastrie/MMDB 三源、`payload:`、**非 DNS 的 UDP 流**按规则路由（`Rules` 确实也传进了 UDP entry —— `Tunnel::set_rules` → `Entry::set_rules`，但只用于"这条 DNS 查询该不该本地作答"；非 DNS 的 UDP 根本还没被接管，所以谈不上按规则路由）、分组与测速（§6.20）。
       - ✅ **🌟 规则驱动的 DNS 决策 + 地址→名字记忆**（本轮）：规范里三个东西合起来指明了这一块 —— 应答写入器带 `direct:` 与 `ruleManager:`（`writePacket:ip:ttl:domain:direct:ruleManager:`）、`alwaysRealIPTrie`（“永远真 IP”的索引）、`DLWDNSContext` 的 DNS 结果缓存。做法：**`DIRECT` 路由的名字不进池，而是把客户端的查询原样转发上游并把真应答交回去**（`Resolver::forward`，带 id 校验）；**并把真应答里的地址→名字记下来**（`Resolver::name_of`，TTL 跟随应答）。
         - 后半句是前半句能安全存在的原因：名字一旦真解析，连接就带着**真实地址**到达，若不记得它叫什么都，写在名字上的规则会**默默失效**（流量静默走默认路由——看起来没报错那种错）。现在 accept 路径同时查池（伪地址）与 resolver 记忆（真地址），两者都还原成名字再交给规则。
         - 验收：`a_forwarded_answer_is_remembered_by_address`（TTL 到期后不再记得）+ `a_forwarded_reply_with_the_wrong_id_is_not_accepted`（带别人 id 的应答不会成为答案，也不会被记住——注意 `exchange_udp` 本来就按 id 过滤，`forward` 的校验是第二道锁）+ `a_name_a_rule_sends_direct_is_answered_for_real`（DIRECT 名字得到上游真应答且池子 `live()==0`；PROXY/无规则名字仍由池子回答）+ **`a_connection_to_a_real_address_is_still_matched_by_its_name`**（端到端：DIRECT 名字得到真应答 → 连到那个真地址 → 拒绝原因里是**域名**，且记录型 backend 证明代理没被用）。
@@ -416,6 +427,8 @@ ShadowCore/                       # ★ 自研内核
 - RustCrypto 0.6 系 API 仍在变：`decrypt_in_place_detached` 属于 **`AeadInPlace` trait**，不 `use` 进作用域会报"no method named ..."；`encrypt_in_place_detached` 已 deprecated（用 `#[allow(deprecated)]` + 注释说明为何仍用它）。改这类代码时用**精确 Edit**，别用脆弱的字符串批量替换（本会话为此空转数轮）。
 - 用 `cargo test <filter>` 跑**需要特定测试装置**的用例时，filter 必须只命中该装置能服务的用例：用 echo 节点跑"relay 才有意义"的用例，失败原因是正确的（但浪费时间）。
 - **"缓存命中"的断言要用记录自己的 TTL 算**：给 stub 的 TTL 是 60 秒，却在 `now + 100` 断言命中 —— 失败信息指向缓存，真因是**断言写的是期望而不是记录的话**（`shortest_ttl` 本来就取所有记录的最小值，代码是对的）。超 TTL 的正确断言是**不再命中**（本轮顺手补上：过期后 stub 已关，答案就该没有）。**自己刚写的断言失败时，先问"是我期望得不对吗"。**
+- **没量之前不要谈优化，且要把“长度”当自变量**：规则匹配看着只是一个 `for` 循环，实际每条被走过的规则要花 ~110 ns —— 根因是**每条规则都在重新 `parse::<IpAddr>()` / `to_ascii_lowercase()` / `to_string()`**（把常量工作放进了内循环）。拆成“首行命中 / 末行命中 / 不命中”三种走法分开报，才能把“固定开销”与“随长度增长的开销”分开；只报一个总数会把两件事混成一个数。`bench_rule_lookup` 就是按这个形状写的，它同时也是修改后的守门员。
+- **纯优化的证据是“测试一条不改就全过”**：本轮把规则参数的准备工作从“每次比较”挪到“解析一次”（`Rule.matcher`），206 条测试**没有一条需要改动或新增** —— 这比“我看了下觉得是一样的”强得多。反过来说：若一个“纯优化”必须改测试，那它就不是纯优化，先把这件事说清楚。
 - **手写 wire 字节的测试要交给工具对齐**：Go 侧手写分段后 `gofmt -l` 立刻报文件不干净（插入的注释列与一格缩进错了）。先用 `git show HEAD:文件 > /tmp/x && gofmt -l /tmp/x` 确认"原本就是干净的"，再 `gofmt -w` 让工具自己修 —— 这样能区分"我弄脏的"与"本来就脏的"，否则容易归错因。
 - **同机并行跑两份 benchmark，两份都作废**：本工程跑 `bench.sh` 时有另一个会话在同一台机器跑 `run.sh bench`，load 从 7 冲到 65，于是 A/B 里能跑 ~900 MB/s 的内核在三方跑分里只有 **21 MB/s** —— 看上去像"改动引入了 20 倍回归"。而且 `bench.sh` 是**逐行顺序**跑各家，尖峰永远砸在**第一行**上，恰好 `direct`/`ShadowCore` 总排最前，看起来永远最差。判据：先看 `uptime` 前后负载再决定这组数能不能用；要么改用**同进程内交替两臂**的 A/B（`bench_relay_shapes`），要么等机器静下来。
 - **跑分前先确认没有另一份跑分在跑**：`pgrep -fl 'bench|sing-box|xray|shadowcore'` + `uptime`。这比事后解释便宜得多。
