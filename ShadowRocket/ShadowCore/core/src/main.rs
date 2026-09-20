@@ -23,6 +23,8 @@ mod stream;
 mod tls;
 mod tun;
 mod tunnel;
+mod vless;
+mod vmess;
 
 use std::net::TcpListener;
 use std::sync::Arc;

@@ -17,8 +17,11 @@ package main
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 )
 
 type vector struct {
@@ -94,4 +97,61 @@ func main() {
 	emit(vector{"AES-256-GCM/1-byte/no-aad", seq(32, 0x20), seq(12, 0x0b), nil, []byte{0x42}, false})
 	// The size the SS hot path actually carries.
 	emit(vector{"AES-256-GCM/1500/no-aad", seq(32, 0x40), seq(12, 0x80), nil, ramp(1500), true})
+
+	// --- U2: the VMess AEAD KDF -----------------------------------------------
+	//
+	// The protocol's chain: the innermost level is HMAC keyed with the salt, and
+	// each path element becomes the hash function of the level above it. What is
+	// generated here is the expectation an implementation has to meet, using
+	// nothing but crypto/hmac and crypto/sha256 from the standard library - so a
+	// passing Rust test says the nested construction was reproduced, not merely
+	// that the same mistake was made twice.
+	fmt.Printf("\n%s\t%s\n", "vmess-kdf", "value")
+	uuid := seq(16, 0x00)
+	for _, p := range []string{
+		"AES Auth ID Encryption",
+		"VMess Header AEAD Key_Length",
+		"VMess Header AEAD Nonce_Length",
+		"VMess Header AEAD Key",
+		"VMess Header AEAD Nonce",
+	} {
+		fmt.Printf("kdf16/%-28s\t%x\n", p, vmessKDF(uuid, []byte(p))[:16])
+	}
+	// A path with binary elements, which is the case that must not be routed
+	// through anything that could re-encode a byte.
+	auth := seq(16, 0xa0)
+	nonce := seq(8, 0x30)
+	fmt.Printf("kdf16/len-key/auth+nonce       \t%x\n",
+		vmessKDF(uuid, []byte("VMess Header AEAD Key_Length"), auth, nonce)[:16])
+	fmt.Printf("kdf12/len-iv/auth+nonce        \t%x\n",
+		vmessKDF(uuid, []byte("VMess Header AEAD Nonce_Length"), auth, nonce)[:12])
+	fmt.Printf("kdf16/authid-key              \t%x\n",
+		vmessKDF(seq(16, 0xd0), []byte("AES Auth ID Encryption"))[:16])
+}
+
+// nested is the protocol's KDF as a chain of keyed hash functions.
+type nested struct {
+	parent *nested
+	value  []byte
+}
+
+func (n *nested) create() hash.Hash {
+	if n.parent == nil {
+		return hmac.New(sha256.New, n.value)
+	}
+	return hmac.New(n.parent.create, n.value)
+}
+
+const vmessKDFSalt = "VMess AEAD KDF"
+
+// vmessKDF reproduces the protocol's KDF from first principles: the salt keys the
+// innermost level and every path element keys the level above it.
+func vmessKDF(key []byte, path ...[]byte) []byte {
+	c := &nested{value: []byte(vmessKDFSalt)}
+	for _, p := range path {
+		c = &nested{value: p, parent: c}
+	}
+	h := c.create()
+	h.Write(key)
+	return h.Sum(nil)
 }
