@@ -1097,11 +1097,20 @@ mod tests {
         addr: [u8; 4],
         ttl: u32,
     ) -> (SocketAddr, thread::JoinHandle<()>, thread::JoinHandle<()>) {
-        let tcp = TcpListener::bind("127.0.0.1:0").expect("bind tcp stub");
-        let at = tcp.local_addr().expect("addr");
-        // The same port on the other protocol: that is what "ask the same server again"
-        // means, and what the retry has to find.
-        let udp = UdpSocket::bind(at).expect("bind udp beside it");
+        // The two sockets must share a port - "ask the same server again" is what the retry has to
+        // find - but a port the kernel just handed a TCP socket is **not** reserved for this
+        // process's next UDP bind: anything else binding UDP in between takes it. That window is how
+        // this helper flaked once (the `expect` below was the failure), so the pair is taken again
+        // until both halves come up on one number. What is being avoided is a port somebody else
+        // holds, which is not a defect in anything under test.
+        let (tcp, at, udp) = loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").expect("bind tcp stub");
+            let at = tcp.local_addr().expect("addr");
+            match UdpSocket::bind(at) {
+                Ok(udp) => break (tcp, at, udp),
+                Err(_) => continue,
+            }
+        };
         let udp_handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
             let Ok((n, from)) = udp.recv_from(&mut buf) else {
@@ -1217,7 +1226,14 @@ mod tests {
     #[test]
     fn a_truncated_answer_is_asked_for_again_over_tcp() {
         let (at, udp_handle, tcp_handle) = truncating_stub([198, 18, 0, 8], 60);
-        let mut r = resolver(at);
+        // The generous allowance on purpose, and not `resolver(at)`'s 200ms: that short one is for
+        // the tests this file uses it for - the ones that assert a lookup did *not* happen, where a
+        // long wait would be the assertion. This test expects two exchanges to succeed (one datagram,
+        // then a connection), and on a loaded machine 200ms is not a bound such a test should be held
+        // to: a transient window should cost a slower pass, not a spurious failure.
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, at);
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(5));
         let response = r.resolve("big.test", dns::TYPE_A, 0).expect("resolve");
         assert_eq!(response.question, "big.test");
         assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 8)]);
