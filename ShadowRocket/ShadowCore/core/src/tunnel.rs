@@ -34,6 +34,7 @@ use crate::net::Net;
 use crate::stream::Stream as StreamFsm;
 use crate::tun::TunDevice;
 use crate::udp_entry::{Entry, SharedEntry};
+use crate::usage::{Counters, Direction, Route};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use smoltcp::wire::IpAddress;
@@ -66,6 +67,8 @@ struct Flow {
     fsm: StreamFsm,
     /// The far side, set non-blocking.
     remote: Box<dyn Stream>,
+    /// Which way this flow left the device, so the bytes it carries are counted on the right one.
+    route: Route,
     /// Read from the client into a pool block, so whatever encrypts next sees
     /// pooled memory rather than a local buffer.
     rx: Buf,
@@ -120,6 +123,14 @@ pub struct Tunnel<D: TunDevice> {
     /// connection look identical from outside. The UDP side keeps its reasons for the same
     /// purpose.
     refusals: Vec<String>,
+    /// What has crossed this device, per route (§6.25).
+    ///
+    /// Atomics behind an `Arc` because the counters are written where the bytes move, and the app's
+    /// `stats.read` action reads them from somewhere else entirely (the control channel).
+    counters: Arc<Counters>,
+    /// Whether the control channel accepts messages without the engine's encryption. See
+    /// `udp_entry::Entry::accept_plain_control` for why it is off.
+    plain_control: bool,
     /// The rules, once a caller has loaded them.
     ///
     /// The engine consults `DLWRuleManager` per connection and per query; this path makes one
@@ -153,6 +164,8 @@ impl<D: TunDevice> Tunnel<D> {
             finished: 0,
             udp: None,
             refusals: Vec::new(),
+            counters: Arc::new(Counters::new()),
+            plain_control: false,
             rules: None,
             direct: crate::backend::Registry::builtin()
                 .build(&crate::backend::Server {
@@ -231,9 +244,33 @@ impl<D: TunDevice> Tunnel<D> {
         let pool = FakeIp::default_range().expect("the default fake-IP range parses");
         let entry = Entry::new(pool, dns_port, Some(Resolver::new(upstreams)));
         let shared = std::sync::Arc::new(std::sync::Mutex::new(entry));
+        {
+            // The counters are the tunnel's, so what a control message reports is what the flows that
+            // produced them counted - and the channel's switch travels with the entry that reads it.
+            let mut entry = shared.lock().expect("the entry is fresh");
+            entry.set_counters(Arc::clone(&self.counters));
+            entry.accept_plain_control(self.plain_control);
+        }
         self.net
             .set_claim(Box::new(SharedEntry(std::sync::Arc::clone(&shared))));
         self.udp = Some(shared);
+    }
+
+    /// What has crossed this device, per route, in the engine's five counters (§6.25).
+    pub fn usage(&self) -> crate::usage::Usage {
+        self.counters.snapshot()
+    }
+
+    /// Whether the control channel accepts messages without the engine's encryption.
+    ///
+    /// The switch is this kernel's own, not the engine's: see `udp_entry::Entry::accept_plain_control`.
+    pub fn set_plain_control(&mut self, on: bool) {
+        self.plain_control = on;
+        if let Some(udp) = self.udp.as_ref() {
+            if let Ok(mut entry) = udp.lock() {
+                entry.accept_plain_control(on);
+            }
+        }
     }
 
     /// The UDP side, once it is installed.
@@ -262,6 +299,9 @@ impl<D: TunDevice> Tunnel<D> {
     }
 
     fn refuse(&mut self, reason: String) {
+        // A refusal is a flow this device did not carry, which is what the engine's `reject` counts
+        // (a count of flows, not of bytes).
+        self.counters.refused();
         if self.refusals.len() >= MAX_REFUSALS {
             self.refusals.remove(0);
         }
@@ -630,6 +670,12 @@ impl<D: TunDevice> Tunnel<D> {
     /// One place where a flow is born, so the counters and the refusal reasons stay the same
     /// shape whichever route - proxy, direct - the flow is taking.
     fn open(&mut self, handle: SocketHandle, backend: Arc<dyn Backend>, target: &str) {
+        // The route is decided once, here, and travels with the flow: counting at the byte paths
+        // means knowing which counter to touch without looking anything up per buffer.
+        let route = match self.direct.as_ref() {
+            Some(direct) if Arc::ptr_eq(direct, &backend) => Route::Direct,
+            _ => Route::Proxy,
+        };
         match backend.dial(target) {
             Ok(remote) => {
                 let _ = remote.set_nonblocking(true);
@@ -638,6 +684,7 @@ impl<D: TunDevice> Tunnel<D> {
                         handle,
                         fsm: StreamFsm::new(),
                         remote,
+                        route,
                         rx,
                         rx_holds: false,
                         to_client: Vec::new(),
@@ -662,7 +709,12 @@ impl<D: TunDevice> Tunnel<D> {
     /// Move bytes for one flow. Returns whether it made progress.
     fn service(&mut self, i: usize) -> bool {
         // Destructured so the stack and this flow are borrowed separately.
-        let Tunnel { net, flows, .. } = self;
+        let Tunnel {
+            net,
+            flows,
+            counters,
+            ..
+        } = self;
         // Taken before the socket borrows the stack, so a flow can still reach
         // the pool for a fresh block.
         let pool = Arc::clone(net.pool());
@@ -685,6 +737,8 @@ impl<D: TunDevice> Tunnel<D> {
                 }
                 Ok(n) => {
                     f.to_client.truncate(start + n);
+                    // What came back from the far side is this route's inbound traffic.
+                    counters.add(f.route, Direction::In, n as u64);
                     moved = true;
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -714,8 +768,9 @@ impl<D: TunDevice> Tunnel<D> {
             // newer bytes ahead of it.
             if f.rx_holds {
                 match f.fsm.write_to_remote(&f.rx, &mut *f.remote) {
-                    Ok(Some(_)) => {
+                    Ok(Some(n)) => {
                         f.rx_holds = false;
+                        counters.add(f.route, Direction::Out, n);
                         moved = true;
                     }
                     Ok(None) => {}
@@ -750,7 +805,10 @@ impl<D: TunDevice> Tunnel<D> {
                     Ok(Some(n)) => {
                         f.rx.set_len(n);
                         match f.fsm.write_to_remote(&f.rx, &mut *f.remote) {
-                            Ok(Some(_)) => moved = true,
+                            Ok(Some(written)) => {
+                                counters.add(f.route, Direction::Out, written);
+                                moved = true;
+                            }
                             Ok(None) => f.rx_holds = true,
                             Err(_) => f.done = true,
                         }
@@ -759,9 +817,12 @@ impl<D: TunDevice> Tunnel<D> {
                     Err(_) => f.done = true,
                 }
             }
-            // Whatever tail the stream still retains goes out too.
-            if f.fsm.flush_pending(&mut *f.remote).unwrap_or(0) > 0 {
-                moved = true;
+            // Whatever tail the stream still retains goes out too, and it is the same traffic.
+            if let Ok(extra) = f.fsm.flush_pending(&mut *f.remote) {
+                if extra > 0 {
+                    counters.add(f.route, Direction::Out, extra as u64);
+                    moved = true;
+                }
             }
         }
 
@@ -1767,6 +1828,33 @@ mod tests {
             "the rule never got to refuse: refusals {:?}, accepted {}",
             tunnel.refusals(),
             tunnel.accepted()
+        );
+
+        // And the counters counted both flows, on the route each one took: the direct rule's bytes on
+        // the direct counters and the proxied flow's on the proxy ones, with the refusals counted as
+        // refusals rather than as bytes (§6.25). The numbers are what the clients actually sent and
+        // received, which is the whole reason the counters sit where the bytes move.
+        let usage = tunnel.usage();
+        // The direct flow sent exactly its request, and one origin answered both flows - so what came
+        // back is the same number on both routes, and the proxy route's own outbound bytes are there
+        // too. Exact numbers rather than "> 0", because a counter that is roughly right is not a
+        // counter.
+        let request = b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n".len() as u64;
+        assert_eq!(
+            usage.direct_out_bytes, request,
+            "the direct route's outbound bytes: {usage:?}"
+        );
+        assert!(
+            usage.proxy_out_bytes > 0,
+            "the proxied flow's bytes are on the proxy counters: {usage:?}"
+        );
+        assert_eq!(
+            usage.direct_in_bytes, usage.proxy_in_bytes,
+            "both flows were answered by the same origin: {usage:?}"
+        );
+        assert!(
+            usage.direct_in_bytes > 0 && usage.reject > 0,
+            "and a refusal is counted as a refusal: {usage:?}"
         );
         assert_eq!(
             recorder.targets(),

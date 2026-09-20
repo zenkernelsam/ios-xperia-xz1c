@@ -12,6 +12,7 @@ mod backend;
 mod buf;
 mod cipher;
 mod config;
+mod control;
 mod dns;
 mod dns_tunnel;
 mod fakeip;
@@ -31,6 +32,7 @@ mod udp;
 mod udp_entry;
 mod udp_packet;
 mod udp_relay;
+mod usage;
 mod vless;
 mod vmess;
 
@@ -212,6 +214,14 @@ fn run_tun(tun_cfg: &config::TunConfig, cfg_path: &str, backend: Arc<dyn backend
             std::process::exit(1);
         }
     }
+    if tun_cfg.control_plain {
+        tunnel.set_plain_control(true);
+        println!(
+            "  control channel: plain messages accepted (this kernel's own switch; the engine's \
+             channel is encrypted with a layer the spec does not describe)"
+        );
+    }
+
     // The rules decide direct / proxy / reject per connection. A line this kernel cannot
     // honour is printed rather than dropped, because a config that leans on one of them must
     // not look like it was applied - and a line that is malformed stops the run instead of

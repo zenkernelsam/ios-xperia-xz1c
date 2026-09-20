@@ -88,6 +88,18 @@ pub struct Entry {
     /// (`writePacket:ip:ttl:domain:direct:ruleManager:`).
     rules: Option<crate::rules::Rules>,
     started: Instant,
+    /// What has crossed this device, so a control message can report it (§6.25).
+    ///
+    /// The tunnel owns the counters and hands them over; an entry built on its own keeps its own set,
+    /// which is what a test wants.
+    counters: std::sync::Arc<crate::usage::Counters>,
+    /// Whether a control message is accepted without the channel's encryption.
+    ///
+    /// Off, because the engine's channel is encrypted (`dlw_decryptedNetworkData`) and the spec records
+    /// nothing about that layer - no key, no framing. An unauthenticated message would let anything that
+    /// can send a datagram into the tunnel ask for this device's numbers, so the door stays shut unless a
+    /// caller has said, in its own config (`tun_control=plain`), that this channel is a local one.
+    plain_control: bool,
     /// Why the last few datagrams could not be carried, so a caller sees a reason
     /// instead of only the absence of an answer.
     refusals: Vec<String>,
@@ -118,8 +130,21 @@ impl Entry {
             out: Vec::new(),
             rules: None,
             started: Instant::now(),
+            counters: std::sync::Arc::new(crate::usage::Counters::new()),
+            plain_control: false,
             refusals: Vec::new(),
         }
+    }
+
+    /// Hand this entry the tunnel's counters, so `stats.read` reports the device's numbers rather than
+    /// an entry's own.
+    pub fn set_counters(&mut self, counters: std::sync::Arc<crate::usage::Counters>) {
+        self.counters = counters;
+    }
+
+    /// Accept control messages without the channel's encryption. See the field's note.
+    pub fn accept_plain_control(&mut self, on: bool) {
+        self.plain_control = on;
     }
 
     /// Restrict the ports that may go out. An empty filter allows everything, which is
@@ -472,6 +497,39 @@ impl Claim for Entry {
                 }
                 true
             }
+            Action::Control {
+                src,
+                sport,
+                payload,
+            } => {
+                // The engine decrypts the message before the dispatcher sees it
+                // (`dlw_decryptedNetworkData`), and the spec records nothing about that layer. Without
+                // it a message cannot be authenticated - so unless a caller has said this channel is a
+                // local one, the message is refused and the reason says why, rather than being acted on.
+                if !self.plain_control {
+                    self.refuse(
+                        "a control message arrived, and the channel's encryption \
+                         (dlw_decryptedNetworkData) is not implemented, so it cannot be \
+                         authenticated"
+                            .to_string(),
+                    );
+                    return true;
+                }
+                match crate::control::handle(&payload, &self.counters) {
+                    Ok(reply) => {
+                        let gateway = self.pool.gateway_address();
+                        self.out.push(udp_packet::reply(
+                            gateway,
+                            udp::CONTROL_PORT,
+                            src,
+                            sport,
+                            &reply,
+                        ));
+                    }
+                    Err(e) => self.refuse(format!("control: {e}")),
+                }
+                true
+            }
             Action::Reject { key, reason } => {
                 if !key.is_empty() {
                     self.rejects.insert(&key, now);
@@ -572,6 +630,54 @@ mod tests {
             Some("ads.example"),
             "and the name is reversable, which is what a later connection needs"
         );
+    }
+
+    /// The control channel answers `stats.read` with this device's counters, and a message it cannot
+    /// authenticate is refused with the reason rather than acted on (§3.3).
+    ///
+    /// The message here is plain JSON because the channel's encryption is not implemented; the switch
+    /// that permits that is this kernel's own and off by default, so the first half of this test is what
+    /// a device actually does.
+    #[test]
+    fn a_control_message_reads_the_counters() {
+        let counters = std::sync::Arc::new(crate::usage::Counters::new());
+        counters.add(
+            crate::usage::Route::Proxy,
+            crate::usage::Direction::Out,
+            4096,
+        );
+        let pool = FakeIp::default_range().expect("default");
+        let gateway = pool.gateway_address();
+        let mut e = Entry::new(pool, 53, None);
+        e.set_counters(std::sync::Arc::clone(&counters));
+
+        let request = crate::control::Message::request(crate::control::STATS_READ, None, "id-1");
+        let bytes = request.bytes().expect("bytes");
+
+        assert!(e.claim(&from_client(gateway, 80, &bytes)));
+        assert!(e.take_replies().is_empty(), "nothing goes back");
+        assert!(
+            e.refusals()
+                .iter()
+                .any(|r| r.contains("dlw_decryptedNetworkData")),
+            "the reason names the layer that is missing: {:?}",
+            e.refusals()
+        );
+
+        // Asked for, the answer is a datagram from the gateway carrying the counters.
+        e.accept_plain_control(true);
+        assert!(e.claim(&from_client(gateway, 80, &bytes)));
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "one answer");
+        let parsed = udp_packet::parse(&replies[0]).expect("a datagram");
+        assert_eq!(parsed.src, gateway);
+        assert_eq!(parsed.sport, udp::CONTROL_PORT);
+        let answer = crate::control::Message::parse(parsed.payload).expect("a control message");
+        assert_eq!(answer.action(), crate::control::STATS_READ);
+        assert_eq!(answer.message_id(), "id-1", "the id is echoed");
+        let stats: crate::usage::Stats =
+            serde_json::from_value(answer.payload().expect("a payload").clone()).expect("stats");
+        assert_eq!(stats.proxy_out_bytes, 4096, "the device's own counters");
     }
 
     /// A datagram this path cannot carry is still consumed - the stack must not see a

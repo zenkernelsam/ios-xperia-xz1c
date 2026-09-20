@@ -70,6 +70,15 @@ pub struct TunConfig {
     /// list is the semantics.
     #[serde(default)]
     pub rule_file: Vec<String>,
+    /// Accept control messages without the channel's encryption (`tun_control=plain`).
+    ///
+    /// Off, and it is this kernel's own switch rather than a field the engine has: the engine's control
+    /// channel is encrypted with `dlw_decryptedNetworkData`, which the spec names without describing -
+    /// no key, no framing. Turning this on says the channel is a local one, which is what a test or a
+    /// peer on the same device can be; without it a message is refused because it cannot be
+    /// authenticated.
+    #[serde(default)]
+    pub control_plain: bool,
 }
 
 /// The transports the DNS hijack can put its query on.
@@ -215,6 +224,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     dns_cert: None,
                     rules: Vec::new(),
                     rule_file: Vec::new(),
+                    control_plain: false,
                 });
                 tun.address = address;
                 tun.prefix = prefix;
@@ -301,6 +311,21 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "rule_file needs a tun= line first".to_string())?;
                 tun.rule_file.push(v.trim().to_string());
+                cfg.tun = Some(tun);
+            }
+            // Whether the control channel accepts a message it cannot authenticate. Off unless asked
+            // for, because the engine's channel is encrypted and this kernel has no key for it.
+            "tun_control" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tun_control needs a tun= line first".to_string())?;
+                tun.control_plain = match v.trim() {
+                    "plain" => true,
+                    "off" => false,
+                    other => {
+                        return Err(format!("bad tun_control {other:?}: expected plain or off"))
+                    }
+                };
                 cfg.tun = Some(tun);
             }
             other => return Err(format!("unknown key: {other}")),
@@ -611,6 +636,21 @@ mod tests {
             parse("rule_file=extra.conf\n").is_err(),
             "needs the tun path"
         );
+
+        // The control channel's switch is off unless the config asks, and a value that is neither on
+        // nor off is an error rather than a default.
+        let c = parse("tun=10.9.0.2/24\ntun_control=plain\n").unwrap();
+        assert!(c.tun.expect("tun config").control_plain);
+        assert!(
+            !parse("tun=10.9.0.2/24\n")
+                .unwrap()
+                .tun
+                .expect("tun")
+                .control_plain,
+            "off unless asked for"
+        );
+        assert!(parse("tun=10.9.0.2/24\ntun_control=maybe\n").is_err());
+        assert!(parse("tun_control=plain\n").is_err(), "needs the tun path");
 
         let c =
             parse(r#"{"tun":{"address":"10.9.0.2","rules":["DOMAIN,a.example,DIRECT"]}}"#).unwrap();

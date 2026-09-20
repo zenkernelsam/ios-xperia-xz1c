@@ -28,6 +28,9 @@ use std::net::Ipv4Addr;
 
 /// The STUN magic cookie, which is the marker the engine looks for.
 pub const STUN_MAGIC: u32 = 0x2112_A442;
+
+/// The port the control channel answers on, which is the spec's "UDP:80" for the gateway address.
+pub const CONTROL_PORT: u16 = 80;
 /// The message type the engine treats as a probe, as the spec records the constant.
 pub const STUN_PROBE_TYPE: u16 = 7168;
 /// Binding success response, which is what the fabricated answer claims to be.
@@ -294,6 +297,14 @@ pub enum Action {
         sport: u16,
         payload: Vec<u8>,
     },
+    /// A message for the control channel: the gateway address at the control port. What to do with
+    /// it - the dispatcher, and whether a message can be authenticated at all - is the caller's
+    /// decision, the same way a DNS query is handed up rather than guessed at here.
+    Control {
+        src: Ipv4Addr,
+        sport: u16,
+        payload: Vec<u8>,
+    },
     /// Drop it, and remember the destination so a client that keeps sending does not
     /// cost another decision each time. An empty key means nothing is remembered, which
     /// is the case for a refusal that is already cheap to re-decide.
@@ -359,10 +370,17 @@ pub fn decide(
                 payload: datagram.payload.to_vec(),
             };
         }
+        Some(Derived::Gateway) if datagram.dport == CONTROL_PORT => {
+            return Action::Control {
+                src: datagram.src,
+                sport: datagram.sport,
+                payload: datagram.payload.to_vec(),
+            };
+        }
         Some(Derived::Gateway) => {
             return Action::Reject {
                 key,
-                reason: "the control channel is not implemented yet",
+                reason: "the gateway address carries the control channel on one port only",
             };
         }
         Some(_) => {
@@ -731,17 +749,41 @@ mod tests {
     /// The gateway and the black hole are reserved for the engine, and the refusal says
     /// which of them it was.
     #[test]
-    fn the_gateway_and_the_black_hole_are_refused_and_named() {
+    fn the_gateway_carries_the_control_channel_and_the_black_hole_is_refused() {
         let mut pool = pool();
         let filter = PortFilter::open();
         let mut rejects = RejectCache::new(60);
 
+        // Port 80 on the gateway address is the control channel (§3.3: "UDP:80 →
+        // controlDispatcher"), so the message is handed up rather than refused. On any other port that
+        // address holds nothing, and that is a refusal.
         let gateway = pool.gateway_address();
-        let bytes = packet(gateway, 80, 40000, b"");
+        let bytes = packet(gateway, 80, 40000, b"{}\n");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+            Action::Control {
+                payload,
+                src,
+                sport,
+            } => {
+                assert_eq!(
+                    payload, b"{}\n",
+                    "the message reaches the dispatcher as it arrived"
+                );
+                assert_eq!(
+                    (src, sport),
+                    (d.src, d.sport),
+                    "and with the client it came from"
+                );
+            }
+            other => panic!("expected the control channel, got {other:?}"),
+        }
+
+        let bytes = packet(gateway, 8080, 40000, b"");
         let d = udp_packet::parse(&bytes).expect("parse");
         match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
             Action::Reject { reason, .. } => {
-                assert!(reason.contains("control channel"), "got: {reason}")
+                assert!(reason.contains("one port only"), "got: {reason}")
             }
             other => panic!("expected a refusal, got {other:?}"),
         }

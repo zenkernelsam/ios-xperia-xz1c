@@ -350,8 +350,12 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   - 修复：`drain()` 排空到不再有进展（就绪后 + 认领时）；回归测试 `a_buffering_end_is_drained_not_left_holding`
     **在无修复时必失败**（只收到第一个字节，第二个 `WouldBlock`）。
   - 量化：修复前 pool **2/25**（另有历史 1/6、1/20），同一量具下 poll_pipe **0/8**；**修复后 pool 0/25**（同一量具、同一参数）。
+- **U7 控制通道 + 流量统计（本轮）**：信封/分派在 `core/src/control.rs`（`version/action/messageId/payload/error`，校验 `version==1`+id+action，`stats.read` 答计数器，其余四个 action 回引擎自己的 `unsupported action`），计数器在 `core/src/usage.rs`
+  （§6.25 的五个：`directInBytes/directOutBytes/proxyInBytes/proxyOutBytes/reject`，原子量，累加在 `Tunnel::service` 真正过字节的地方与 `refuse()`）。入口用的是早就有的“网关地址 :80”分支（§3.3）。
+  **默认关门**：引擎的控制报文经 `dlw_decryptedNetworkData` 加密，而规范未描述该层，所以报文会被拒并说明原因；本实现自己的开关 `tun_control=plain` 才能打开（仅用于测试/同机对端）。
+  未做：加密本身、`group.read`/`tsnet.read`/`dns.lookup` 的 payload、§6.25 的 SQLite 落库与 wifi/cellular 拆列。
 - **仍未做**：U3 余项（DoH 的 HTTP/2、DoQ、ECH 的 TLS 半边）、U4 的其余部分（SQLite/dastrie/MMDB 三源、`payload:`）、
-  U5 链式传输、中继形态的 UDP（`backendXUDPPacket`/UoT，即“规则要求走代理的 UDP”）、U7 控制通道、U8 Lua。
+  U5 链式传输、中继形态的 UDP（`backendXUDPPacket`/UoT，即“规则要求走代理的 UDP”）、U7 的加密与其余 action、U8 Lua。
 - **需要 root、必须你手动跑**：`sudo target/debug/shadowcore -tun-selftest`；以及真 utun 下的三内核对比。
 
 ---
