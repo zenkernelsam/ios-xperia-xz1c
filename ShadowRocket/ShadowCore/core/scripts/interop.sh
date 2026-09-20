@@ -34,6 +34,13 @@ wait_port() {
   return 1
 }
 
+# The load is printed because it is the one thing that makes this gate lie. The
+# full-path checks below drive curl with a timeout, and a box that is running somebody
+# else's benchmark can miss it - which happened twice, and both times the honest reading
+# was "the measurement was taken in a bad window", not "the kernel broke". The timeout
+# is deliberately generous for the same reason: a transient window should cost a slower
+# pass, not a spurious failure that sends the next reader hunting for a bug.
+echo "[interop] load: $(uptime | sed 's/.*averages: //')"
 echo "[interop] build the Go server"
 ( cd scripts/interop && go build -o "$BIN" . ) || { echo "  FAIL: go build"; exit 1; }
 cargo build --quiet || { echo "  FAIL: cargo build"; exit 1; }
@@ -101,7 +108,7 @@ for METHOD in aes-256-gcm chacha20-ietf-poly1305; do
     fail=1
   fi
 
-  BODY=$(curl -sS --max-time 10 --socks5-hostname "127.0.0.1:$SCPORT" "http://127.0.0.1:$ORIGIN/" 2>&1)
+  BODY=$(curl -sS --max-time 30 --socks5-hostname "127.0.0.1:$SCPORT" "http://127.0.0.1:$ORIGIN/" 2>&1)
   if [ "$BODY" = "SHADOWCORE_SS_OK" ]; then
     echo "  PASS: curl -> SOCKS5 -> SS AEAD -> Go node -> origin"
     grep -E 'relay' "$TMP/relay-$METHOD.log" | sed 's/^/    server: /' || true
@@ -146,7 +153,7 @@ if wait_port "$TRELAY"; then
     "$TSC" "$TRELAY" > "$TMP/trojan-sc.txt"
   target/debug/shadowcore -config "$TMP/trojan-sc.txt" >"$TMP/trojan-sc.log" 2>&1 & TSC_PID=$!
   if wait_port "$TSC"; then
-    TBODY=$(curl -sS --max-time 10 --socks5-hostname "127.0.0.1:$TSC" "http://127.0.0.1:$ORIGIN/" 2>&1)
+    TBODY=$(curl -sS --max-time 30 --socks5-hostname "127.0.0.1:$TSC" "http://127.0.0.1:$ORIGIN/" 2>&1)
     if [ "$TBODY" = "SHADOWCORE_SS_OK" ]; then
       echo "  PASS: curl -> SOCKS5 -> Trojan -> Go node -> origin"
       grep -E 'relay' "$TMP/trojan-relay.log" | sed 's/^/    node: /' || true
@@ -200,7 +207,7 @@ if wait_port "$TTLS"; then
         # poll loop, which interleaves the directions on one thread. This is the
         # assertion that the whole chain - SOCKS5 in, TLS out, pinned cert -
         # carries a body, not just a handshake.
-        TLBODY=$(curl -sS --max-time 10 --socks5-hostname "127.0.0.1:$TTLSC" "http://127.0.0.1:$ORIGIN/" 2>&1)
+        TLBODY=$(curl -sS --max-time 30 --socks5-hostname "127.0.0.1:$TTLSC" "http://127.0.0.1:$ORIGIN/" 2>&1)
         if [ "$TLBODY" = "SHADOWCORE_SS_OK" ]; then
           echo "  PASS: curl -> SOCKS5 -> Trojan over TLS -> Go node -> origin"
         else
