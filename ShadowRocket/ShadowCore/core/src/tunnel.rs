@@ -29,7 +29,7 @@ use crate::backend::Backend;
 use crate::buf::Buf;
 use crate::dns_tunnel::{Pool, Resolver, Upstreams};
 use crate::fakeip::{Derived, FakeIp};
-use crate::group::Group;
+use crate::group::{Group, Measured};
 use crate::io_util::Stream;
 use crate::net::Net;
 use crate::stream::Stream as StreamFsm;
@@ -60,6 +60,12 @@ const ACK_DELAY: Duration = Duration::from_millis(2);
 /// How many "why this flow could not be opened" reasons are kept, so the list cannot grow
 /// without bound.
 const MAX_REFUSALS: usize = 16;
+
+/// A round of probing that is running, and what the thread it owns will send.
+struct Probe {
+    /// The group it was started for, and the numbers it measured, in the order the members were walked.
+    round: std::sync::mpsc::Receiver<(String, Vec<(String, Measured)>)>,
+}
 
 /// One relayed flow: a terminated client connection on one side, the backend
 /// stream on the other.
@@ -138,6 +144,15 @@ pub struct Tunnel<D: TunDevice> {
     /// One backend per named node, built once: a group hands out a member per flow, and a node's setup
     /// belongs to the node rather than to every connection through it.
     members: HashMap<String, Arc<dyn Backend>>,
+    /// A round of probing that is running, and where its numbers will arrive.
+    ///
+    /// The engine's probing is asynchronous (`_startTestStream`, `_doNextTesting`); here a round is a thread
+    /// that measures every member and sends the results back, and `poll` only ever reads what it left. A
+    /// synchronous round inside the loop would put a whole node's timeout in front of every flow.
+    probe: Option<Probe>,
+    /// When this tunnel started, so the groups' intervals have a clock. Seconds, which is what `interval`
+    /// and `timeout` are measured in.
+    started: Instant,
     /// Whether the control channel accepts messages without the engine's encryption. See
     /// `udp_entry::Entry::accept_plain_control` for why it is off.
     plain_control: bool,
@@ -177,6 +192,8 @@ impl<D: TunDevice> Tunnel<D> {
             counters: Arc::new(Counters::new()),
             groups: Vec::new(),
             members: HashMap::new(),
+            probe: None,
+            started: Instant::now(),
             plain_control: false,
             rules: None,
             direct: crate::backend::Registry::builtin()
@@ -304,6 +321,95 @@ impl<D: TunDevice> Tunnel<D> {
     /// The groups installed, for a caller that wants to report or inspect them.
     pub fn groups(&self) -> &[Group] {
         &self.groups
+    }
+
+    /// Seconds since this tunnel started, which is the clock the groups' intervals are on.
+    fn now(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    /// One step of the speed test: take the numbers a round left, or start a round that is due.
+    ///
+    /// One round at a time, as the engine's `_doNextTesting` walks its members one after another, and the
+    /// results are applied where they arrive rather than where they were asked for - which is what lets the
+    /// round own a thread while the data path keeps moving.
+    fn probe_once(&mut self) -> bool {
+        if let Some(probe) = self.probe.as_ref() {
+            match probe.round.try_recv() {
+                Ok((name, results)) => {
+                    self.probe = None;
+                    let now = self.now();
+                    if let Some(group) = self.groups.iter_mut().find(|group| group.name == name) {
+                        group.finish(now, &results);
+                    }
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                // The thread went away without sending: a round that produced nothing, which the next
+                // interval will ask for again.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.probe = None;
+                    return false;
+                }
+            }
+        }
+        let now = self.now();
+        let due = self
+            .groups
+            .iter()
+            .position(|group| group.due(now) && crate::group::target(&group.url).is_some());
+        match due {
+            Some(at) => {
+                self.start_round(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Measure every member of one group, on a thread of its own.
+    ///
+    /// The thread holds clones of the members' backends, so it measures the nodes a flow would use. A dial
+    /// has no timeout of its own here, so a member that is black-holed can hold the round open for as long
+    /// as the operating system takes to give up; the round is not on the data path, and a number that comes
+    /// back over the group's timeout is thrown away by `group::measured`.
+    fn start_round(&mut self, at: usize) {
+        let group = &self.groups[at];
+        let Some(target) = crate::group::target(&group.url) else {
+            return;
+        };
+        let name = group.name.clone();
+        let timeout = group.timeout;
+        let members: Vec<(String, Arc<dyn Backend>)> = group
+            .members
+            .iter()
+            .filter_map(|member| {
+                self.members
+                    .get(member)
+                    .map(|backend| (member.clone(), Arc::clone(backend)))
+            })
+            .collect();
+
+        let (sender, round) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let results: Vec<(String, Measured)> = members
+                .into_iter()
+                .map(|(member, backend)| {
+                    let started = Instant::now();
+                    let measured = match backend.dial(&target) {
+                        // The stream is dropped here: the probe is the time to open a flow, not a
+                        // conversation over one.
+                        Ok(_stream) => {
+                            crate::group::measured(started.elapsed().as_millis() as u64, timeout)
+                        }
+                        Err(_) => Measured::Unreachable,
+                    };
+                    (member, measured)
+                })
+                .collect();
+            let _ = sender.send((name, results));
+        });
+        self.probe = Some(Probe { round });
     }
 
     /// The backend for the member a named group is using.
@@ -600,6 +706,7 @@ impl<D: TunDevice> Tunnel<D> {
     /// anything happened, so a caller can park when the tunnel is idle.
     pub fn poll(&mut self) -> bool {
         let mut worked = self.net.poll();
+        worked |= self.probe_once();
 
         if self.net.tcp(self.listener).state() == tcp::State::Established {
             let handle = self.listener;
@@ -1789,6 +1896,97 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         got
+    }
+
+    /// `url-test` picks by measurement, and the probe that measures runs on a thread of its own.
+    ///
+    /// The member that answers is listed *last*, so a group that went by order would take the dead one - which
+    /// is what makes this about the measurement rather than about the order. Nothing asks for the round: the
+    /// tunnel starts it because it is due, and the numbers arrive when the thread is done, so this drives the
+    /// tunnel until they do.
+    #[test]
+    fn a_url_test_group_picks_the_member_that_answers() {
+        const BODY: &str = "SHADOWCORE_PROBE";
+        let (_origin, origin_port) = spawn_origin(BODY);
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        tunnel.set_rules(
+            crate::rules::Rules::parse("IP-CIDR,127.0.0.1/32,auto\n").expect("the rules parse"),
+        );
+
+        let silence = std::net::TcpListener::bind("127.0.0.1:0").expect("a port to leave empty");
+        let dead_port = silence.local_addr().expect("addr").port();
+        drop(silence);
+        let live = Server {
+            kind: "direct".into(),
+            ..Server::default()
+        };
+        let dead = Server {
+            kind: "Shadowsocks".into(),
+            host: "127.0.0.1".into(),
+            port: dead_port,
+            password: "pw".into(),
+            method: "aes-256-gcm".into(),
+            ..Server::default()
+        };
+        // The URL the probing dials is the origin, so the reachable member answers it and the other cannot.
+        let group =
+            crate::group::Group::new("auto", crate::group::Strategy::UrlTest, &["dead", "live"])
+                .url(&format!("http://127.0.0.1:{origin_port}/generate_204"))
+                .timings(300, 2, 50);
+        tunnel
+            .set_groups(vec![group], &[("dead".into(), dead), ("live".into(), live)])
+            .expect("the group installs");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && tunnel.groups()[0].measured("live").is_none() {
+            tunnel.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let group = &tunnel.groups()[0];
+        assert!(
+            matches!(group.measured("live"), Some(Measured::Took(_))),
+            "the member that answers has a number: {:?}",
+            group.measured("live")
+        );
+        assert_eq!(
+            group.measured("dead"),
+            Some(Measured::Unreachable),
+            "and the one that does not is counted as not answering"
+        );
+        assert_eq!(
+            group.current(),
+            Some("live"),
+            "the measurement decided, not the order the config listed"
+        );
+
+        // And a flow through the rule reaches the member the measurement chose.
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let target = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), origin_port));
+        let flow = host.connect(43001, target);
+        drive_until_accepted(&mut tunnel, &mut host, 1, flow);
+        host.tcp(flow)
+            .send_slice(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+            .expect("send");
+        drive_until_body(&mut tunnel, &mut host, flow, BODY.as_bytes());
+        assert!(
+            recorder.targets().is_empty(),
+            "the group's member carried it, not the tunnel's own backend: {:?}",
+            recorder.targets()
+        );
     }
 
     /// A rule that names a group reaches the member that group picks, which is what §6.20 comes down to.

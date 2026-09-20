@@ -289,6 +289,19 @@ impl Group {
     }
 }
 
+/// What one measurement means to a group whose `timeout` is this.
+///
+/// A probe that took longer than the timeout is not an answer: the member counts as unreachable, which is
+/// what keeps a node that hangs from winning a round by being "slow but there". The rule lives here so that
+/// a probe made inline and one made on a thread of its own mean the same thing.
+pub fn measured(ms: u64, timeout: u64) -> Measured {
+    if ms <= timeout.saturating_mul(1000) {
+        Measured::Took(ms)
+    } else {
+        Measured::Unreachable
+    }
+}
+
 /// Run a round: ask `probe` about every member and hand the answers to the group.
 ///
 /// `probe` is what measures one member: the real one opens a flow through that member to the group's
@@ -303,13 +316,44 @@ where
         .into_iter()
         .map(|member| {
             let measured = match probe(&member) {
-                Some(ms) if ms <= group.timeout.saturating_mul(1000) => Measured::Took(ms),
-                _ => Measured::Unreachable,
+                Some(ms) => measured(ms, group.timeout),
+                None => Measured::Unreachable,
             };
             (member, measured)
         })
         .collect();
     group.finish(now, &results)
+}
+
+/// The URL a probe dials, as the `host:port` a backend's `dial` takes.
+///
+/// The engine asks each member to fetch the group's `URL` (`_startTestStream`); what this kernel can do
+/// with a URL is dial it, so the probe is the time to open a flow through the member to the URL's host and
+/// port - which is the part of the request that measures the node. The scheme supplies the port when the
+/// URL does not name one, and `None` means the URL is not something to dial, which a config refuses
+/// rather than leaving a group that can never measure anything.
+pub fn target(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    let default = match scheme.to_ascii_lowercase().as_str() {
+        "http" | "ws" => 80,
+        "https" | "wss" => 443,
+        _ => return None,
+    };
+    // The authority ends at the first `/`, `?` or `#`; userinfo is not something a probe needs.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.is_empty() {
+        return None;
+    }
+    match authority.rsplit_once(':') {
+        // A trailing `]` means the colon belonged to a bracketed IPv6 literal, not to a port.
+        Some((host, port)) if !host.ends_with(']') => {
+            let port: u16 = port.parse().ok()?;
+            Some(format!("{host}:{port}"))
+        }
+        _ => Some(format!("{authority}:{default}")),
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +365,41 @@ mod tests {
             .iter()
             .map(|(name, ms)| (name.to_string(), Measured::Took(*ms)))
             .collect()
+    }
+
+    /// The URL becomes the `host:port` a dial takes, with the scheme's port when none is written, and a
+    /// URL that is not a thing to dial is `None` rather than a guess.
+    #[test]
+    fn the_probe_target_comes_out_of_the_url() {
+        assert_eq!(target("http://probe.test/"), Some("probe.test:80".into()));
+        assert_eq!(
+            target("https://probe.test/generate_204"),
+            Some("probe.test:443".into())
+        );
+        assert_eq!(
+            target("http://127.0.0.1:8080/probe"),
+            Some("127.0.0.1:8080".into())
+        );
+        assert_eq!(
+            target("https://dns.example:8443"),
+            Some("dns.example:8443".into())
+        );
+        // A URL with credentials keeps the address and drops them, and a query or fragment is not part of
+        // the authority either.
+        assert_eq!(
+            target("http://u:p@probe.test/x"),
+            Some("probe.test:80".into())
+        );
+        assert_eq!(
+            target("http://probe.test?a=1"),
+            Some("probe.test:80".into())
+        );
+
+        // Nothing to dial: no scheme, no host, a scheme with no default port, or a port that is not one.
+        assert_eq!(target("probe.test"), None);
+        assert_eq!(target("http://"), None);
+        assert_eq!(target("ftp://probe.test/"), None);
+        assert_eq!(target("http://probe.test:seven/"), None);
     }
 
     /// The four strategies are the spec's four names, and nothing else is one.

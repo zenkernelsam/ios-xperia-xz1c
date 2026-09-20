@@ -472,6 +472,17 @@ impl Config {
                 ));
             }
         }
+        // `url-test` decides by measurement, so a group of that kind with nothing to dial would be a group
+        // that never measures - which looks like a group that always works and always picks the same member.
+        // The other three do not measure, so they may leave the URL out. (The members are checked first, so
+        // a group with both problems is reported by the one that is about its members.)
+        if strategy == crate::group::Strategy::UrlTest && crate::group::target(&spec.url).is_none()
+        {
+            return Err(format!(
+                "group {:?} is a url-test with no URL to dial: url=http://host/ (with a port if it is not 80 or 443)",
+                spec.name
+            ));
+        }
         let names: Vec<&str> = spec.members.iter().map(String::as_str).collect();
         let mut group = crate::group::Group::new(&spec.name, strategy, &names);
         group.url = spec.url.clone();
@@ -919,6 +930,14 @@ mod tests {
             (format!("{nodes}member=auto,fast\n"), "no group= line made"),
             ("node_name=fast\n".to_string(), "needs a server= line first"),
             (format!("{nodes}group=auto\n"), "takes a name and a type"),
+            (
+                format!("{nodes}group=auto,url-test\nmember=auto,fast\n"),
+                "no URL to dial",
+            ),
+            (
+                format!("{nodes}group=auto,url-test,url=probe.test\nmember=auto,fast\n"),
+                "no URL to dial",
+            ),
         ];
         for (text, want) in cases {
             let e = match parse(&text) {
