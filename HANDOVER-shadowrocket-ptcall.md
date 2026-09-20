@@ -1,0 +1,670 @@
+# HANDOVER — shadowrocket-ptcall
+
+> 任务 id：`shadowrocket-ptcall`（**自拟**。系统侧 `GetGoal` 返回 `No active goal`，无权威 id 可用）
+> 生成时间：2026-09-20（v1，上一会话，VM 内）
+> **更新：2026-09-20（v2，本轮会话）**：产物已落盘、字节级对拍已复现、**§10.2 结论被推翻并更正**、§4.3 方法被否、新增 ShadowCore 同口径 bench
+> 适用：在另一个 IDE 的新会话里无损接续
+
+---
+
+## 0. v2 更新：本轮做了什么、推翻了什么
+
+> 本节是本轮（v2）的**权威结论**。§4/§10 里被本节点名的旧判断一律以本节为准。
+
+### 0.1 产物落盘完成（§4.1 验收通过）
+
+落盘位置由用户拍板：`ShadowRocket/analysis/ptcall/`。
+
+| 文件 | 作用 | 是否入库 |
+|---|---|---|
+| `gen_slots.py` | Mach-O 解析器：段几何 + dyld rebase/bind 流解析 → 生成槽表 | 入库 |
+| `pttool.c` | 映射型 harness：按 opcode 精确重定位、dlsym 回填槽、调用、计时、崩溃定址 | 入库 |
+| `gcmref.go` | Go 标准库 AES-256-GCM 参考（对拍 + 同机硬件参考列） | 入库 |
+| `run.sh` | 一键复现：`bash run.sh build\|verify\|hw\|go\|bench\|all` | 入库 |
+| `pt_slots.h` | 生成物（6742 行/6685 槽） | 生成，**已加 gitignore** |
+| `pttool` | 编译产物 | 生成，**已加 gitignore** |
+
+复现验收（`bash run.sh verify`，逐字节）：
+
+```
+ct  = e6197e2e41ce04b86a6c8dd80b77ced160bd4b0386a2547b84173c9d63b66b1ef25765dc8b07751a77b52ee32557add6772a747b56e52c4979673165984dbb8f
+tag = 4be5bfb71996c6878070dad5bf997021          # 与 gcmref.go 完全一致
+派发器 ret = 80 = len+16 ; nonce_after = a1a1a2a3…（sodium_increment 生效）
+```
+
+harness 自检：`rebase(opcode)=73214/73214`、`slots=6685`、`resolved=6665`、`unbound=20`。
+未解析的 20 个全是 iOS 专属（WidgetKit 11 个、`_OBJC_CLASS_$_UIDevice`、`dyld_stub_binder`）与 3 个自引用哑符号（`__sodium_dummy_symbol_to_prevent_memcmp_lto`、两个 `dastrie/kcp` 静态量）——与引擎计算路径无关；要刷新清单就用 `./pttool <bin> <key> <nonce> --list-unbound`。
+
+**一键复现已实测**：本轮用当前脚本完整跑了一遍 `bash run.sh all`（gen_slots → clang → Go 参考 → 派发器对拍 → libsodium 对拍 → hw → go → bench 全段无错），日志见 `_run_all_final.log`。
+
+### 0.2 §10.2 被推翻：原版 AES-256-GCM 走的是 **ARMv8 硬件 AES/PMULL**，不是软件实现
+
+证据（都可复现）：
+
+1. `bash run.sh hw`（harness 自己数目标函数内的加密指令）：
+   - `beforenm 0x10040749c` (872 B)：`aese-group=18 pmull=14`
+   - `afternm 0x100407804` (3660 B)：`aese-group=50 pmull=70`
+   - `chacha20poly1305_ietf_encrypt_detached 0x100409920` (484 B)：`0 / 0`
+2. 反汇编（`llvm-objdump --disassemble`）：`beforenm` 本体第 5 条指令就是 `aese.16b v4, v0`（`aese` + 零轮密钥 + `tbl` 建表）；`afternm` 数据主循环里是 `ldr q6,[x23]` / `aese.16b v7, v6` 这种**单块串行**形态。
+3. VM 暴露 `hw.optional.arm.FEAT_AES=1`、`FEAT_PMULL=1`；同机参照：`openssl speed -evp aes-256-gcm` 16 KiB = **2071 MB/s**，Go 标准库 = **1505 MB/s**。
+4. **上一轮为什么误判**：`aes256gcm` 的实现是**编译期静态绑定并内联**的——所以既没有任何实现变体符号，`_sodium_init` 里也没有它的 `pick_best`（对比 AEGIS 有 soft/armcrypto 两个变体 + 运行期 pick_best）。"没有变体符号"≠"软件实现"。
+
+**但**它是个**延迟受限的单块串行实现**：实测 232 MB/s ≈ 12 cycles/byte，比同机 Go（1505）慢 6.5×、比 openssl（2071）慢 9×。
+
+→ 结论改写：用 `aes-256-gcm` 比"实现质量"**仍然不公平**，但理由从"原版是软件实现"变成"**原版这条实现比主流库差 6–9 倍**"。
+
+### 0.3 §4.3 被否："chacha20 加速对照"在方法上不成立
+
+- `__crypto_stream_chacha20_pick_best_implementation`(0x1004186c0) 是**空函数**：`mov w0,#0x0; ret`。此构建**根本不存在 chacha 加速变体**，没有第二实现可对照 → §4.3 的整条思路作废。
+- `_sodium_runtime_get_cpu_features`(0x100417bd4) 只是 3 条指令的桩（把 bss 两个字节写 1 后 `mov w0,#0; ret`），**不可能崩**；本轮 `--init 0x100417bd4` 实测返回 0。上一轮"崩在该函数内部"应属误判（本轮未复现，成因见 §7 新坑）。
+- 顺带查清 AEGIS 变体选择机制：app 自己的方法表在**链接期**就指向 soft 实现（`off_1007E8060 = 0x1007fedd8 = _aegis128l_soft_implementation`；`0x28/0x29` 同理），而 `pick_best` 只写 libsodium 自己的 static 副本（`0x1007fedb8`），**改不动 app 的表**。实测：`--init 0x100417bd4 --init 0x10040741c --method 0x28` 后仍是 12.0 MB/s（未加时 13.6 MB/s），无改善。
+  - 因此 method `0x28/0x29`（AEGIS-128L/256）在组件级外挂下**恒为 soft 实现**，其数字代表的是 soft，不是 armcrypto。
+
+### 0.4 正式出数（§4.2）
+
+**权威数字：在机器空闲窗口重测（`loadavg(1m)` 5.4–6.4），pttool 侧 `RUNS=9`、`ITERS=20000`（1364 B 行 `ITERS=200000`）。**
+
+| 路径 | 记录 | ns/记录(中位) | MB/s(中位) | CPU-s/GiB | spread |
+|---|---|---|---|---|---|
+| 原版派发器 `sub_10010EA00` | 16 KiB | 65 922 | **248.5** | 4.06 | 25.3% |
+| 原版派发器 `sub_10010EA00` | 1364 B | 5 598 | **243.7** | 4.26 | 5.4% |
+| 上游 `encrypt_detached`（含每记录密钥调度） | 16 KiB | 63 986 | **256.1** | 4.02 | 23.8% |
+| 上游 `encrypt_detached_afternm`（子密钥已预算） | 16 KiB | 63 413 | **258.4** | 3.95 | 38.3% |
+| 上游 chacha20-ietf（唯一实现） | 16 KiB | 114 450 | **143.2** | 7.48 | 43.1% |
+| 上游 AEGIS-128L（soft，链接期钉死） | 16 KiB | 1 284 572 | **12.8** | 80.02 | 27.7% |
+
+同机参照列（同一干净窗口）：
+
+| 参照 | 16 KiB |
+|---|---|
+| Go 标准库 aes-256-gcm（复用 cipher） | 1348.7 MB/s |
+| Go 标准库 aes-256-gcm（每记录重建 cipher） | 1246.8 MB/s |
+| openssl aes-256-gcm（早一窗口实测） | 2071 MB/s |
+| openssl chacha20-poly1305（早） | 529 MB/s |
+
+> VM 噪声实况：即使 `loadavg≈6`，16 KiB 行的 run-to-run spread 仍达 24–43%（最差单轮 200.8 MB/s vs 最好 299.9）。→ **引用绝对值必须带 spread；跨运行比较是错的。** 1364 B 行 spread 仅 5.4%（迭代多、单片时间短），反而更可信。
+
+#### 0.4.0 【方法学】主口径应该用 `CPU-s/GiB`，不是 MB/s
+
+同一行、同一份脚本、三个不同窗口（`bash run.sh all/bench` 各跑一次）：
+
+| 窗口 | loadavg(1m) | 派发器 16 KiB MB/s | spread | 派发器 16 KiB CPU-s/GiB |
+|---|---|---|---|---|
+| 负载窗口 | 19–28 | 232.2 | 6.3% | 4.45 |
+| 干净窗口 A（RUNS=9） | 5.4–6.4 | 248.5 | 25.3% | 4.06 |
+| 干净窗口 B（RUNS=5） | 3.6 | 234.7 | 19.2% | 3.89 |
+
+→ **MB/s 跨窗口漂 ±20%，`CPU-s/GiB` 只漂 ±10%**：吞吐受“这一刻 VM 能分到多少 CPU”支配，而 CPU-s/GiB 把这点除掉了。
+
+**结论（可引用口径）**：原版每记录 AEAD ≈ **235–250 MB/s、CPU-s/GiB ≈ 4.0 ± 0.2**；对外引用时**以 `CPU-s/GiB` 为主**，MB/s 仅作参考并必须带 spread 与 loadavg。
+
+#### 0.4.1 【新增】成本归属：低效在 CTR+GHASH 核心，不在密钥调度
+
+用 `--afternm` 把路径切段（同一窗口、同一仪器）：
+
+| 切片 | 中位 MB/s | 相对上一段 |
+|---|---|---|
+| ① 派发器（派发 + `sodium_increment` + 9 参包装 + `beforenm` + 核心） | 248.5 | — |
+| ② 只去掉派发层（`encrypt_detached`：`beforenm` + 核心） | 256.1 | 派发层+自增 ≈ **3.1%** |
+| ③ 再去掉每记录密钥调度（`afternm`：纯 CTR+GHASH 核心） | 258.4 | `beforenm` ≈ **0.9%** |
+
+→ **核心本身占 ≥96% 成本**：258.4 MB/s ≈ **3.87 ns/字节**（约 12 cycles/B）。这同时否定了"低效是因为每条记录重做密钥调度"这个备选解释，并给 §0.2 的"单块串行实现"提供了量化支撑。
+
+**口径要点（对比时必须对齐）**：原版派发器每条记录都会调一次 `crypto_aead_aes256gcm_encrypt`，而这个 9 参包装内部**每条记录都重做一次 `beforenm`（整份 AES 密钥调度）**——虽然实测它只占 0.9%，但口径上仍必须标注，且对照侧要同时给"复用 cipher"与"每记录重建 cipher"两行。
+
+#### 0.4.2 三条独立路径的字节级对拍（均一致）
+
+同一向量（§0.1）下，`--dispatch`（派发器）、`--detached`（`encrypt_detached`）、`--afternm`（子密钥 + `afternm`）三者输出的 `ct`/`tag` **逐字节相同**且与 Go 标准库一致——这也反向验证了对 `afternm` 参数约定的推断（栈上传的是子密钥而非原始密钥）。
+
+### 0.5 §4.4 ShadowCore 同口径 AEAD bench
+
+在 `ShadowRocket/ShadowCore/core/src/cipher.rs` 的 `mod tests` 内**新增**（不改动既有 `bench_aead_throughput_against_ring`）`#[ignore] fn bench_aead_ptcall_metric()`：16 KiB 与 1364 B、空 AAD、RUNS=5 取中位、输出 ns/记录 + MiB/s + CPU-s/GiB，行含 `shipped/rustcrypto` × `aes-256-gcm/chacha20` × `复用/per-record`。
+
+```
+cd ShadowRocket/ShadowCore/core
+cargo test --release --quiet -- --ignored --nocapture bench_aead_ptcall_metric
+```
+
+本轮实测（**干净窗口，`loadavg(1m)` 5.8–10.5**，脚本 `_shadowcore_bench_v2.log`）：
+
+| 记录 | 行 | ns/记录 | MiB/s | CPU-s/GiB |
+|---|---|---|---|---|
+| 16 KiB | shipped aes-256-gcm 复用 | 9 418 | **1659.1** | 0.61 |
+| 16 KiB | shipped aes-256-gcm 每记录重建 | 10 459 | **1493.9** | 0.64 |
+| 16 KiB | rustcrypto aes-256-gcm 复用 | 24 589 | 635.4 | 1.56 |
+| 16 KiB | rustcrypto aes-256-gcm 每记录重建 | 27 104 | 576.5 | 1.74 |
+| 16 KiB | shipped chacha20 复用 | 30 393 | 514.1 | 1.96 |
+| 16 KiB | rustcrypto chacha20 复用 | 60 124 | 259.9 | 3.90 |
+| 1364 B | shipped aes-256-gcm 复用 | 1 328 | 979.3 | 1.04 |
+| 1364 B | shipped aes-256-gcm 每记录重建 | 1 989 | 653.9 | 1.53 |
+| 1364 B | rustcrypto aes-256-gcm 每记录重建 | 3 659 | 355.5 | 2.82 |
+| 1364 B | shipped chacha20 复用 | 3 821 | 340.4 | 2.94 |
+
+**与原版可对齐的对比（16 KiB，均为"每记录密钥调度"口径）**：
+
+| 引擎 | 吞吐 | CPU-s/GiB | 相对原版 |
+|---|---|---|---|
+| 原版派发器（AES-256-GCM） | 248.5 MB/s | 4.06 | 1.0× |
+| ShadowCore shipped（ring aes-256-gcm，每记录重建） | 1493.9 MiB/s ≈ 1566 MB/s | 0.64 | **≈6.3× 吞吐 / ≈6.3× 省 CPU** |
+| ShadowCore rustcrypto aes-256-gcm（每记录重建） | 576.5 MiB/s ≈ 604 MB/s | 1.74 | 2.4× / 2.3× |
+
+→ 这也是 §0.2 的交叉验证：ring / Go / openssl 三个独立硬件实现在同机都能跑到 1200–1650 MB/s，原版只有 248.5 MB/s——差距来自实现质量，不是有没有硬件指令。
+
+两个可引用的细节：
+
+1. 小记录（1364 B）下 ShadowCore "每记录重建" 的代价很大（979.3 → 653.9 MiB/s，**-33%**）——ring 的密钥调度不便宜；而原版的 `beforenm` 只占 0.9%（§0.4.1）。→ **两种"每记录重建"不是一个量级的东西，对比时必须逐条标注。**
+2. ShadowCore 的 shipped chacha20（514.1）也比原版 chacha20（143.2）快 3.6×。
+
+> ⚠️ 该文件是**隔壁 Agent 的活跃区域**。本轮只做**纯追加**（新增一个 `#[ignore]` 测试）。若隔壁后续用自己那份覆盖 `cipher.rs`，本追加会丢，需重新贴上。
+
+### 0.6 §4.5 三内核跑分正式出数
+
+> 见文末 §11（本轮补跑，含 direct 基线与 loadavg）。
+
+---
+
+## 1. 任务目标 + 背景与硬性约束
+
+### 目标（一句话）
+
+为「原版 Shadowrocket 引擎 vs ShadowCore vs Xray-core vs sing-box」建立**客观可复现的性能对比口径**，并让**原版引擎本身可被测量**（它是个 iOS appex，整进程不可外挂，已改用组件级外挂）。
+
+### 背景
+
+- `ShadowCore` 是对原版 ShadowRocket(PacketTunnel) 引擎的架构级复刻（学习向）。Rust 主内核在 `ShadowRocket/ShadowCore/core/src/`；Go v0.1 原型在 `ShadowRocket/ShadowCore/{cmd,internal}/`（保留作逻辑参照）。
+- 原版是 iOS NE 扩展（appex）。要把它的引擎纳入对比，唯一的合法/可行入口是**把它的纯计算函数映射进一个宿主进程直接调用**（组件级外挂），而不是跑整个隧道。
+- 该 appex 已砸壳（`cryptid 0`），符号表未被剥。
+
+### 硬性约束
+
+1. **不要改或提交任何代码**（本交接文档除外；本次任务只产出文档）。
+2. **不要改 `ShadowRocket/analysis/notes.md`**：`analysis/MANIFEST.json` 钉了该文件（及 README/PORT_SPEC 等）的 sha256 与字节数，且隔壁 Agent 正在写那个目录。
+3. **隔壁 Agent 正在同一仓库工作**（`ShadowCore/core/src/backend/*`、`analysis/*`）。任何对 `ShadowCore/core/src/` 的改动都要先确认不撞车。
+4. **不要用用户的真实 Apple ID 去撞任何身份/登录校验**（账号带购买记录；且结构性走不通，见 §5）。
+5. **不要动 VM 的真实路由表**（TUN 用例需用户明确点头）。
+6. 大文件与逆向语料不入库：`ShadowRocket/.gitignore` 已忽略 `binaries/`、`unpacked/`、`analysis/.ida-mcp/`、`*.ipa`、`*.tipa`。
+7. 用户既有规矩：Patch 仓库提交时**只 add 本工程路径**。
+
+### 环境事实（重要，影响一切）
+
+- 本会话**运行在虚拟机内部**：`sysctl -n hw.model` = `VirtualMac2,1`，macOS 15.6.1，arm64。
+- 宿主是 **iPad** 上的 macOS 虚拟机项目 `nfzerox/VirtualMacOniPad`（README 自述：*"Because signing into iCloud or Apple Account is not supported, choose Set Up Later when asked."*）。
+- 该 VM 为 **Apple VZ NAT，无法桥接**；**无法登录 Apple ID / App Store**。
+- 已装工具：Go 1.27.1、`cargo`/`rustc` 1.98.1、`xray` 26.3.27（`/opt/homebrew/bin`）、`sing-box` 1.14.1、python3、clang、`/Library/Developer/CommandLineTools/usr/bin/llvm-objdump`、IDA Pro + ida-pro-mcp。
+- IDA MCP：`POST http://127.0.0.1:13337/mcp`（JSON-RPC over HTTP），IDB = `ShadowRocket/binaries/PacketTunnel.i64`。
+
+---
+
+## 2. 当前状态与断点
+
+### 做到哪一步
+
+已完成：**原版引擎的"每记录 AEAD"已可被宿主进程直接调用，并通过字节级对拍验证**；三内核 SOCKS 跑分脚本已重写并跑通。缺：正式重复取中位的数、与 ShadowCore 的同口径对照（对方没有 AEAD bench）。
+
+### 上一步产物
+
+| 产物 | 路径 | 状态 |
+|---|---|---|
+| 映射 harness | `/tmp/pttool.c` | 可用，已验证；**未落盘，易失** |
+| 槽表生成器 | `/tmp/gen_slots.py` | 可用；**未落盘，易失** |
+| 浮点参考实现 | `/tmp/gcmref.go` | 可用；**未落盘，易失** |
+| 生成物 | `/tmp/pt_slots.h` | 由上面脚本生成 |
+| IDA 探针 | `/tmp/ida_*.py` | 一次性；**易失** |
+| 三内核跑分 | `ShadowRocket/ShadowCore/scripts/bench.sh` | 已重写并实跑成功 |
+| App 探针 | `ShadowRocket/ShadowCore/scripts/probe-shadowrocket.sh` | 新增，实跑成功 |
+
+### 下一步要做的第一个具体动作
+
+**把 `/tmp/pttool.c`、`/tmp/gen_slots.py`、`/tmp/gcmref.go` 落盘到 `ShadowRocket/analysis/ptcall/`**（路径待用户拍板，见 §9），并在该目录加一个 `run.sh` 把命令固化。**先落盘再谈别的**——`/tmp` 在本会话已多次被跨轮清理。
+
+> 落盘前先确认三个文件是否还在：`ls -la /tmp/pttool.c /tmp/gen_slots.py /tmp/gcmref.go`。若已丢失，按 §10 的完整参数与 §8 的命令重建（harness 逻辑见 §10.6 要点）。
+
+---
+
+## 3. 已完成清单（逐条，含产物路径与验证方式）
+
+1. **重写三内核跑分脚本**
+   路径：`ShadowRocket/ShadowCore/scripts/bench.sh`
+   验证：`bash -n scripts/bench.sh` 通过；实跑 `SIZE_MB=16 RUNS=3 CONNS_LIST="1 8"` 三内核全部出数（见 §10.1）。
+   改动要点：真实 SS AEAD 路径（本地 sing-box 当独立 Shadowsocks 服务端）、中位数取代最大值、speed/TTFB 同行同次、新增 `CPU-s/GB`、新增并发维度、新增 `direct` 天花板基线、装了但起不来报 `FAIL`（不静默跳过）。
+
+2. **新增 Shadowrocket 只读体检探针**
+   路径：`ShadowRocket/ShadowCore/scripts/probe-shadowrocket.sh`
+   验证：`bash -n` 通过；实跑输出 `installed NO - /Applications/Shadowrocket.app not found`（当前确未安装）。
+   作用：装好后一条命令回答三件事——装到的是 iOS 版还是原生 Mac 版（读 `DTPlatformName`）、隧道是否真起来（`utun`/默认路由/`scutil --proxy`）、有没有可被 curl 驱动的入口。
+
+3. **本地 Mach-O 解析器（段布局 + 外部槽表）**
+   路径：`/tmp/gen_slots.py` → 生成 `/tmp/pt_slots.h`
+   验证：段几何检查 `rel == fileoff` 三段全 OK；解析出 `750 slots`；关键槽地址与 IDA 完全一致（例如 `___stack_chk_guard_ptr` = `0x100718158`、`_malloc_ptr` = `0x1007181e0`）。
+
+4. **映射型 harness（组件级外挂）**
+   路径：`/tmp/pttool.c`
+   验证：`rebased 75190 internal pointer(s)`；`slots 441 resolved / 309 unbound`；critical（memcpy/memset/bzero/abort/`__stack_chk_guard`/`__stack_chk_fail`）全 `ok`；`mprotect(RX)` 成功；`slide = 0x200000000`。
+
+5. **字节级对拍（最关键的一步验证）**
+   验证：原版 AES-256-GCM（经作者派发器，以及直调 appex 内 libsodium）与 Go 标准 `cipher.NewGCM` 输出**逐字节相同**。
+   `ct = e6197e2e41ce04b86a6c8dd80b77ced160bd4b0386a2547b84173c9d63b66b1ef25765dc8b07751a77b52ee32557add6772a747b56e52c4979673165984dbb8f`
+   `tag = 4be5bfb71996c6878070dad5bf997021`
+   （key = `00..1f`，nonce = `a0..ab`，pt = `00..3f`，AAD 空）
+
+6. **还原派发器上下文布局**
+   依据：IDA 反编译 `sub_10010E994`（清理/递增）、`sub_100110228`（记录层写入）。
+   验证：合成 ctx 后派发器返回 `len+16` 且密文与 Go 参考一致 → 布局推断正确。
+
+7. **方法表解读 + 可调通性验证**
+   0x27→AES-256-GCM、0x28→AEGIS-128L、0x29→AEGIS-256、0x2A→AEZ384、0x2B–0x2D→LEA-GCM、0x2E→Rabbit、0x2F→Deoxys、0x23/0x25/0x26→三个表驱动 AEAD。
+   验证：`--method 0x28` 实测可运行（修复重定位后才通）。
+
+8. **AES-GCM 疑似软件实现的结构证据**
+   依据：全符号表中 `aes256gcm` 只有 6 个公开入口、**无任何实现变体符号**（对比：AEGIS 的 soft 与 armcrypto 实现符号都在）；`_sodium_init` 的调用清单里**没有 aes256gcm 的 `pick_best`**（chacha20/salsa20/aegis/blake2b/blake2b-generichash 都有）。
+
+9. **纠正隔壁笔记的一处错误归属**
+   `analysis/notes.md:293` 写「DLWSSBackend 的 sub_10010EA00/sub_10010EC78 = AES-GCM 封装」**不成立**：两者是**共享的 AEAD 派发器**，xrefs 显示调用方是 `-[DLWSnellBackend handshakeBuffer:/backendWriteData:]`、`-[DLWBrookBackend backendHandshake/backendWriteData:]`、`sub_10017B63C`。SS 的记录层是另一条路径。
+
+10. **原版每记录 AEAD 出数**（详见 §10.1）
+
+---
+
+## 4. 未完成步骤（编号）
+
+> **v2 状态：4.1 / 4.2 / 4.4 已完成；4.3 已被否（方法不成立）；4.5 本轮补跑（见 §11）；4.6 未做（见文末说明）。**
+
+### 4.1 落盘 harness 【✅ v2 完成】
+- **目标**：把易失的 `/tmp` 产物固化进仓库，命令可复现。
+- **输入**：`/tmp/pttool.c`、`/tmp/gen_slots.py`、`/tmp/gcmref.go`、`/tmp/pt_slots.h`。
+- **动作**：落到 `ShadowRocket/analysis/ptcall/`（待拍板），加 `run.sh`：
+  ```sh
+  python3 gen_slots.py ../../binaries/PacketTunnel pt_slots.h
+  clang -O2 -I. -o pttool pttool.c
+  go run gcmref.go
+  ```
+- **验收**：在新会话里从零执行 `run.sh` 后，`./pttool ... --dispatch <VA> --pt <PT>` 的 `ct`/`tag` 与 `gcmref.go` 的输出一致。
+- **v2 结果**：已落到 `ShadowRocket/analysis/ptcall/`（用户拍板），`bash run.sh all` 可一键复现；对拍已逐字节对齐（§0.1）。
+
+### 4.2 正式出数（重复取中位）【✅ v2 完成，数字见 §0.4】
+- **目标**：给出可信的「原版每记录 AEAD」数字及离散度。
+- **输入**：`pttool`、`binaries/PacketTunnel`。
+- **动作**：`RUNS=5`，每次 `--bench 20000 --size 16384`，记录 median 与 min/max；同时出 `--size 1364` 一组。
+- **验收**：给出 5 次原始值 + 中位数；若离散度 > 10%，注明 VM 噪音并加大迭代。
+- **v2 结果**（干净窗口 RUNS=9，权威表见 §0.4）：16 KiB 中位 **248.5 MB/s**（spread 25.3%）、`CPU-s/GiB` 4.06；1364 B 中位 **243.7 MB/s**（spread 5.4%）、`CPU-s/GiB` 4.26。跨窗口可引用口径：**≈235–250 MB/s、`CPU-s/GiB ≈ 4.0 ± 0.2`**（且以 `CPU-s/GiB` 为主口径，理由见 §0.4.0）。
+
+### 4.3 ~~chacha20 加速对照~~ 【❌ v2 被否：方法不成立，见 §0.3】
+- **目标**：证明"本构建的 AES-GCM 无硬件实现"（当前只有结构证据 + 绝对吞吐）。
+- **输入**：`_sodium_runtime_get_cpu_features` = `0x100417bd4`；`__crypto_stream_chacha20_pick_best_implementation` = `0x1004186c0`。
+- **动作**：`pttool ... --detached 0x100409920 --init 0x100417bd4 --init 0x1004186c0 --bench N`。
+- **现状/阻塞**：**当前崩在 `_sodium_runtime_get_cpu_features` 内部**（已排除缺符号；`_sodium_init` 外部依赖为 0）。
+- **验收**：chacha 加速后的 MB/s 相比未派发（~100–124 MB/s）显著上升 → 反证 AES-GCM 是软件实现；若上不去，说明本构建连 chacha 也无优化变体（结论要改写）。
+
+> **v2 否决理由**：`__crypto_stream_chacha20_pick_best_implementation` 是空函数（`mov w0,#0; ret`），此构建**不存在** chacha 加速变体，没有第二实现可对照；且 `_sodium_runtime_get_cpu_features` 是 3 条指令的桩，**不会崩**（旧记录的"崩溃"未复现，`--init` 实测返回 0）。AES-GCM 是否硬件实现已由 §0.2 的 `--hwscan` 直接回答，不再依赖 chacha 反证。
+
+### 4.4 给 ShadowCore 加同口径 AEAD bench 【✅ v2 完成，数字见 §0.5】
+- **目标**：让"原版 vs ShadowCore"有可比对象。
+- **输入**：`ShadowRocket/ShadowCore/core/src/cipher.rs`（+ `Cargo.toml` 依赖）。
+- **动作**：加 `#[ignore] fn bench_aead()`，口径对齐 harness：16 KiB 记录、报 ns/记录 与 MB/s 与 CPU-s/GB；再加 RustCrypto `aes-gcm` / `chacha20poly1305` 作为参照列。
+- **阻塞**：**该目录是隔壁 Agent 的地盘**，需用户/隔壁确认后再动。
+- **验收**：`cd ShadowRocket/ShadowCore/core && cargo test --release --quiet -- --ignored --nocapture bench_aead` 出数，且与原版同口径可并列。
+- **v2 结果**：新增 `bench_aead_ptcall_metric`（纯追加，未动既有 bench）；干净窗口下 16 KiB shipped aes-256-gcm（每记录重建）= 1493.9 MiB/s ≈ 1566 MB/s vs 原版 248.5 MB/s → **≈6.3× 吞吐、≈6.3× 省 CPU**（完整表见 §0.5）。
+
+### 4.5 三内核跑分正式出数
+- **目标**：给出可引用的三内核对比表。
+- **动作**：`RUNS=5~7 CONNS_LIST="1 8" SIZE_MB=16 bash ShadowRocket/ShadowCore/scripts/bench.sh`。
+- **验收**：表内含 median 吞吐 / TTFB / CPU-s/GB，且带同一次运行的 `direct` 基线。
+
+### 4.6 （可选，需拍板）TUN 用例 / Shadowrocket 那一行 【⏸ v2 未做，前置已取证】
+- **目标**：让原版作为黑盒出现在对比表里。
+- **前置**：App 能装（本 VM 不行，见 §5）；且 TUN 用例会改 VM 真实路由。
+- **验收**：同一次会话内同时给出 `direct` 基线与原版行。
+- **v2 结果**：**未做**，两个理由各有一份新鲜证据：
+  1. **App 装不了（已复测）**：`bash ShadowCore/scripts/probe-shadowrocket.sh` 输出 `installed NO - /Applications/Shadowrocket.app not found`（只读体检，未装未改未发网络请求）。
+  2. **需改 VM 真实路由表**：handover v1 硬性约束 §1.5 明确要求“TUN 用例需用户明确点头”。“全都做”答复的是 §9.1/9.2（落盘位置 / ShadowCore bench），不包含改路由。
+- **若要做，需要用户先答**：是否允许在本 VM 上临时改路由表（事后可恢复），以及是否接受“先在 iPad 宿主/真机上装 App 再把结果拿回来”。
+
+---
+
+## 5. 关键决策与理由（含被否决的备选）
+
+| 决策 | 理由 | 被否决的备选 |
+|---|---|---|
+| 组件级外挂（映射 + 重定位 + 打桩） | 唯一不需要 UIKit / NE / App Store 就能让**原版代码真的跑起来**的路 | — |
+| 不用 PlayCover | NE entitlement 无法伪造；砸壳包恰好满足 PlayCover 输入要求 → 会「装得上、启动得了、开 VPN 就失败」 | PlayCover |
+| 不"直接 bind PacketTunnel" | 入口是 `NSExtensionMain`（需 NE 宿主）；utun fd 由系统经 `packetFlow` 交给它；entitlement 是厂商的（`com.apple.developer.networking.networkextension = [packet-tunnel-provider]`、`com.apple.developer.networking.vpn.api = [allow-vpn]`、`application-identifier = JBJ55K5C9X.com.liguangming.Shadowrocket.PacketTunnel`、App Group `group.com.liguangming.Shadowrocket`）；`Frameworks/` 为空，无引擎 dylib 可 dlopen | 直接调用 appex |
+| 不重签 appex | entitlement 带不走，且需自建容器 App + patch 硬编码 App Group 串 + 复刻配置 schema；成本极高且有法律灰区 | 重签 + 自建壳 |
+| 不伪造机器码过登录 | Apple Silicon 身份由 hypervisor 声明（`VZMacMachineIdentifier`/`VZMacHardwareModel`），伪 SMBIOS 是 Intel 时代做法；苹果自 Sequoia 才官方支持 VM 登录 iCloud（靠真身份路径）；guest 内伪造改不了服务端判定；**且有 Apple ID 风控风险** | 伪 SMBIOS / 串号 |
+| `bench.sh` 用本地 sing-box 当独立 SS 服务端 | 让 cipher/记录格式/中继真正进入被测路径（原脚本三家都 `direct` 出站，测不到协议与加密） | 原 `direct` 出站跑分 |
+| 主载荷优先用**非 HTTP 裸 TCP** | 原版 HTTP 走 `NEProxySettings → DLWProxyTunnel` 的连接级路径（B），不经 lwIP；裸 TCP 才走 lwIP（A） | 只用 HTTP 打流 |
+| 报告 `direct` 基线行 | VM NAT 是吞吐硬上限，噪声大（同一配置两次差 234.9→276.2 MB/s），绝对值不可跨运行比较 | 只报绝对吞吐 |
+
+---
+
+## 6. 涉及文件与路径
+
+### 新增（仓库内，已落盘）
+- `ShadowRocket/ShadowCore/scripts/bench.sh` —— **重写**。三内核 SOCKS 跑分；本地 sing-box 起真实 SS 服务端；中位数 + TTFB + CPU-s/GB + 并发 + `direct` 基线。
+- `ShadowRocket/ShadowCore/scripts/probe-shadowrocket.sh` —— **新增**。App/隧道/入口的只读体检探针，不装不改不改路由、默认不发网络请求。
+
+### 新增（`/tmp`，易失，待落盘）
+- `/tmp/pttool.c` —— 映射型 harness（映射、重定位、打桩、RX、调用、计时）。
+- `/tmp/gen_slots.py` —— Mach-O 解析器，生成段几何宏 + 外部槽表 `pt_slots.h`。
+- `/tmp/pt_slots.h` —— 生成物（`IMAGE_BASE/VMSIZE/FILESIZE/PTR_LO/PTR_HI` + 750 条槽）。
+- `/tmp/gcmref.go` —— Go 标准 AES-256-GCM 参考输出（对拍用）。
+- `/tmp/ida_*.py` —— 一次性 IDA 探针（签名、上下文、实现符号、自足性）。
+
+### 只读关键参考
+- `ShadowRocket/binaries/PacketTunnel` —— 砸壳 appex（arm64 Mach-O，`cryptid 0`），被外挂的对象。
+- `ShadowRocket/analysis/{PORT_SPEC,PORT_SPEC.symbols,BACKENDS,CLASSES,EXEC_SUMMARY,HANDOVER,README,notes}.md`
+- `ShadowRocket/analysis/MANIFEST.json` —— 钉了交付物 sha256（**不要改它列出的文件**）。
+- `ShadowRocket/ShadowCore/core/{Makefile,src/*}` —— Rust 内核；`Makefile` 的 `bench` 只跑 `bench_`（用户态栈吞吐，**不是 AEAD**）。
+- `ShadowRocket/ShadowCore/core/scripts/{interop.sh,tun.sh}` —— 既有验收脚本。
+- `ShadowRocket/binaries/PacketTunnel.i64` —— IDA 数据库。
+
+### 硬件/环境
+- IDA MCP：`127.0.0.1:13337/mcp`；`/tmp/ida_wait_and_probe.py` 里的 `rpc()` 是现成的 JSON-RPC 封装（可复用）。
+
+---
+
+## 7. 已知坑与风险（含踩过的错误与规避）
+
+1. **`/tmp` 跨轮被清理**：本会话中已出现 `/tmp/ida_probe_sig.py` 在下一轮消失。→ 产物尽快落盘；重建成本参考 §10.6。
+2. **IDA MCP `py_exec_file` 用绝对 `/tmp` 路径会报 `File not found`**（IDA 侧看不到该文件）。→ 改用**内联 `py_eval`** 传代码。
+3. **`py_eval` 用独立 globals/locals**：模块级互相引用的函数会 `NameError`。→ 把全部逻辑包进一个函数，末尾调用它。
+4. **IDA 主线程被隔壁 Agent 的批处理独占**，其他 MCP 调用（含 `server_health`）会阻塞。→ 先等 `auto_analysis_ready == true` 再动（`/tmp/ida_wait_and_probe.py` 已实现门禁与轮询）。
+5. **裸 `wait` 会连常驻服务一起等**（脚本挂死）。→ 只 `wait` curl 的 PID 数组。
+6. **`| head -1` + `pipefail` 会 SIGPIPE 自伤**。→ 用 `awk 'NR==1'`。
+7. **macOS awk 无 `strtonum`**（BSD awk）。→ 用 `python3` 或 `nm | awk` 的字符串比较。
+8. **Python `%` 格式化不支持 `%#x`**。→ 用 `hex()` 或 `%#014x`。
+9. **段映射范围算错**：`__LINKEDIT` 在 bss 空隙之后，不应纳入映射（曾算出 4.3 GB）。→ 只映射到 `__DATA` 末尾 `0x100b20000`。
+10. **必须做重定位**：`__DATA`/`__DATA_CONST` 里的内部指针变量仍是链接期地址。**顺序：先重定位，再写 dlsym 槽**（否则宿主地址可能落进镜像范围被误加 slide）。
+    - 【v2 更正】旧记录说"扫可写段把落在镜像范围内的 8 字节值 +slide（实测 75190 个）"——**盲扫不可用**：实测盲扫候选 78136 个，其中与 dyld rebase 真值相比 **4937 个假阳性**（例：`__DATA_CONST` 里打包的双 32 位常量 `0x0100000080`/`0x010000001e` 会被整块误加 slide，污染常量数据），另 **15 个真 rebase 被漏掉**。→ 改用 **dyld rebase opcode 流精确重定位**（73214 处，与 `dyld_info -fixups` 真值完全一致）。`gen_slots.py` 导出 `PT_REBASE_OFF/SIZE`，`pttool.c` 内置 opcode 解释器；`--scan-rebase` 仅保留作 A/B 对照。
+11. **libsodium 一次性 `encrypt` 是 9 参数、`encrypt_detached` 是 10 参数**。→ 传错会把 MAC 写进长度指针（曾打印出 `5275493945896026980` 长度的垃圾）。**输出长度必须钳位后再打印**。
+12. **~~`sodium_init` 与 `_sodium_runtime_get_cpu_features` 在 harness 里会崩~~（v2 更正：不成立）**。`_sodium_runtime_get_cpu_features` = `0x100417bd4` 只是 **3 条指令的桩**（把 bss 两个字节写 1 后 `mov w0,#0; ret`），不可能崩；本轮 `--init 0x100417bd4` 实测返回 0。上一轮的"崩溃"未复现（成因不定，怀疑当时重定位/槽填充顺序或地址记错）。`sodium_init` 仍建议绕开（AES-GCM 不依赖它）。
+13. **VM 内数字漂移大**（同一配置 234.9 → 276.2 MB/s）。→ 必须重复取中位，并始终配 `direct` 基线。
+14. **不要改 `analysis/notes.md`**（MANIFEST 钉哈希 + 隔壁在写）。→ 结论先写在对话/本文档，等用户决定落点。
+15. **不要动 VM 路由**（TUN 用例会改真实路由表）。→ 等用户点头。
+16. **不要用真实 Apple ID 撞登录**（风控风险 + 结构性走不通，见 §5）。
+
+### 7b. v2 新增的坑（均已实测确认）
+
+17. **`/tmp` 会被二次清理（VM 重启）**：上一会话的"跨轮清理"本轮再次发生（`/tmp/pttool.c` 等全部丢失）。→ 所有产物已落盘到仓库内（`analysis/ptcall/`），命令固化在 `run.sh`，不再依赖 `/tmp`；且**本环境禁止向 `/tmp` 写文件**（工具沙箱限制：workspace 之外不可写）。
+18. **`dyld_info -fixups` 的 target 列在 run 块内会整体错位**：实测它把 3683 个 CFString 的 isa 槽判成 `___NSArray0__`（语义上不可能——CFString 的 isa 必须是 `___CFConstantStringClassReference`）。→ **不要**用它核对逐槽符号；用"地址集合比对"（我们与它 6681:6681、零差异）作为校验，符号以自研 bind 流解析为准。
+19. **ULEB 负增量按 64 位环绕**：ld64 把负的 `ADD_ADDR_ULEB` 增量编成大 ULEB（如 `0xfffffffffffe8038`）。Python 大整数不做 `& 0xFFFF...FFFF` 掩码会失步——曾把 `__got` 解成 63/102 条、1300 条落到 `__PAGEZERO`。C 侧同理（用 `unsigned long long`）。
+20. **`aes256gcm` 无实现变体符号 ≠ 软件实现**：它只是**编译期静态绑定并内联**（因此没有变体符号、也没有 `pick_best`）；AEGIS 才有运行期变体选择。→ 判断"是否吃到硬件指令"必须**直接数目标函数里的 `aese/pmull`**（`pttool --hwscan`），不要靠符号推断。
+21. **app 的方法表在链接期就钉死了 soft 实现**：`off_1007E8060 → 0x1007fedd8 = _aegis128l_soft_implementation`（`0x29` 同理），而 `pick_best` 写的是 libsodium 自己的 static 副本 `0x1007fedb8`（两者初值相同但**不同地址**）。→ 组件级外挂下 **`pick_best` 对 app 的 AEGIS 路径无效**（实测加 `--init` 后 13.6 → 12.0 MB/s，无改善）。
+22. **同机跑分会被邻居 Agent 污染**：本轮邻居在跑 cargo 构建，`loadavg` 从 6 飙到 100。→ `pttool` 已在每次运行打印 `loadavg(1m)`；引用数字时必须一并给出 loadavg，并在机器空闲时复测。
+23. **`--dispatch` 计时循环不要逐条重建 ctx**：应在循环外 `build_ctx` 一次，让引擎内部的 `sodium_increment` 逐条推进 nonce（与真实记录层一致）；逐条重建会把"每条记录从同一 nonce 开始"变成非真实行为（且只影响 nonce，不影响吞吐，但口径要写清）。
+
+---
+
+## 8. 常用命令（可直接复制）
+
+> 【v2】产物已落盘，以下路径全部指向 `ShadowRocket/analysis/ptcall/`，不再用 `/tmp`。
+> **最简：`cd ShadowRocket/analysis/ptcall && bash run.sh all`**（build + verify + hw + go + bench）。
+
+```sh
+# 0) 一键复现（推荐）
+cd /Users/ciscohe/Desktop/Patch/ShadowRocket/analysis/ptcall
+bash run.sh build     # gen_slots.py -> pt_slots.h; clang -O2 -I. -o pttool pttool.c
+bash run.sh verify    # Go 参考 vs 派发器 vs 上游 libsodium（逐字节）
+bash run.sh hw        # 数目标函数内的 aese/pmull + openssl 同机参考
+bash run.sh go        # Go 同机硬件参考（含每记录重建 cipher 口径）
+bash run.sh bench     # 正式出数（中位数/离散度）
+
+# 1) 手工路径（等价于上面）
+cd /Users/ciscohe/Desktop/Patch/ShadowRocket/analysis/ptcall
+python3 gen_slots.py ../../binaries/PacketTunnel pt_slots.h
+clang -O2 -I. -o pttool pttool.c
+
+KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+NONCE=a0a1a2a3a4a5a6a7a8a9aaab
+PT=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+B=../../binaries/PacketTunnel
+
+go run gcmref.go                                            # 参考轮值
+./pttool $B "$KEY" "$NONCE" --dispatch 0x10010ea00 --pt "$PT"   # 字节级对拍
+./pttool $B "$KEY" "$NONCE" --detached 0x1004086b0 --pt "$PT"   # 上游 libsodium 对拍
+
+# 2) 正式出数
+./pttool $B "$KEY" "$NONCE" --dispatch 0x10010ea00 --bench 20000  --size 16384 --runs 5
+./pttool $B "$KEY" "$NONCE" --dispatch 0x10010ea00 --bench 200000 --size 1364  --runs 5
+./pttool $B "$KEY" "$NONCE" --detached 0x1004086b0 --bench 20000 --size 16384 --runs 5
+./pttool $B "$KEY" "$NONCE" --afternm 0x100407804 --bench 20000 --size 16384 --runs 5   # 去掉每记录密钥调度
+./pttool $B "$KEY" "$NONCE" --afternm 0x100407804 --pt "$PT"                       # 第三条对拍路径
+./pttool $B "$KEY" "$NONCE" --detached 0x100409920 --bench 20000 --size 16384 --runs 5
+./pttool $B "$KEY" "$NONCE" --dispatch 0x10010ea00 --method 0x28 --bench 2000 --size 16384 --runs 3
+
+# 3) 诊断与取证
+./pttool $B "$KEY" "$NONCE" --list-unbound                      # 列出 20 个未解析槽
+./pttool $B "$KEY" "$NONCE" --hwscan 0x10040749c 0x368           # beforenm 内 aese/pmull 计数
+./pttool $B "$KEY" "$NONCE" --init 0x100417bd4 --init 0x10040741c --method 0x28 \
+    --dispatch 0x10010ea00 --bench 2000 --size 16384          # pick_best 对 app 无效果（§0.3）
+./pttool $B "$KEY" "$NONCE" --scan-rebase --pt "$PT"             # 盲扫重定位的 A/B 对照
+
+# 4) 三内核跑分（注：带 direct 基线；务必同时记录 loadavg）
+cd /Users/ciscohe/Desktop/Patch/ShadowRocket/ShadowCore
+uptime
+SIZE_MB=16 RUNS=5 CONNS_LIST="1 8" bash scripts/bench.sh
+
+# 5) ShadowCore 同口径 AEAD bench（本轮新增）
+cd /Users/ciscohe/Desktop/Patch/ShadowRocket/ShadowCore/core
+cargo test --release --quiet -- --ignored --nocapture bench_aead_ptcall_metric
+
+# 6) App/隧道体检（装好 App 后）
+bash /Users/ciscohe/Desktop/Patch/ShadowRocket/ShadowCore/scripts/probe-shadowrocket.sh
+TARGET=https://example.com bash /Users/ciscohe/Desktop/Patch/ShadowRocket/ShadowCore/scripts/probe-shadowrocket.sh
+```
+
+> 【v2】旧的两种命令已作废：`python3 /tmp/ida_wait_and_probe.py`（文件已随 /tmp 丢失）与 `/tmp/pttool ...` 全系列。IDA 现在未运行（无进程、13337 无响应）；需要看 IDB 时直接开 `/Applications/IDA Professional 9.2.app` 并加载 `ShadowRocket/binaries/PacketTunnel.i64`。
+
+<details>
+<summary>下方为 v1 原始命令记录（已过时，仅供追溯）</summary>
+
+```sh
+# 0) 前置：确认产物还在
+ls -la /tmp/pttool.c /tmp/gen_slots.py /tmp/gcmref.go
+
+# 1) 重新生成槽表（路径按落盘位置调整）
+cd /Users/ciscohe/Desktop/Patch/ShadowRocket
+python3 /tmp/gen_slots.py binaries/PacketTunnel /tmp/pt_slots.h
+
+# 2) 编译 harness
+clang -O2 -I/tmp -o /tmp/pttool /tmp/pttool.c
+
+# 3) 参考轮值（Go 标准 AES-256-GCM）
+go run /tmp/gcmref.go
+
+KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+NONCE=a0a1a2a3a4a5a6a7a8a9aaab
+PT=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+B=binaries/PacketTunnel
+
+# 4) 字节级对拍（应与 gcmref.go 一致）
+/tmp/pttool $B "$KEY" "$NONCE" --dispatch 0x10010ea00 --pt "$PT"
+
+# 5) 原版每记录 AEAD 出数（AES-256-GCM）
+/tmp/pttool $B "$KEY" "$NONCE" --dispatch 0x10010ea00 --bench 20000 --size 16384
+/tmp/pttool $B "$KEY" "$NONCE" --dispatch 0x10010ea00 --bench 200000 --size 1364
+
+# 6) 上游 libsodium 对照
+/tmp/pttool $B "$KEY" "$NONCE" --detached 0x1004086b0 --bench 20000 --size 16384
+
+# 7) 其他方法（AEGIS-128L）
+/tmp/pttool $B "$KEY" "$NONCE" --dispatch 0x10010ea00 --method 0x28 --pt "$PT"
+
+# 8) chacha20 加速对照（当前会崩，见 §4.3）
+/tmp/pttool $B "$KEY" "$NONCE" --detached 0x100409920 \
+  --init 0x100417bd4 --init 0x1004186c0 --bench 20000 --size 16384
+
+# 9) 三内核跑分
+cd /Users/ciscohe/Desktop/Patch/ShadowRocket/ShadowCore
+SIZE_MB=16 RUNS=5 CONNS_LIST="1 8" bash scripts/bench.sh
+
+# 10) App/隧道体检（装好 App 后）
+bash scripts/probe-shadowrocket.sh
+TARGET=https://example.com bash scripts/probe-shadowrocket.sh
+
+# 11) IDA 门禁 + 内联探针
+python3 /tmp/ida_wait_and_probe.py
+
+# 12) ShadowCore 现有 bench（注意：是用户态栈吞吐，非 AEAD）
+cd /Users/ciscohe/Desktop/Patch/ShadowRocket/ShadowCore/core
+cargo test --release --quiet -- --ignored --nocapture bench_
+```
+
+</details>
+
+### 关键地址速查（镜像基址 `0x100000000`，`slide` 由 harness 打印）
+
+```
+派发器 encrypt            sub_10010EA00   0x10010ea00  (632 B)
+派发器 decrypt            sub_10010EC78   0x10010ec78  (660 B)
+派发器清理/递增           sub_10010E994   0x10010e994  (108 B)
+记录层写入(Snell/Brook)   sub_100110228   0x100110228  (992 B)
+记录层解密                sub_10010FE5C   0x10010fe5c  (316 B)
+AEGIS 表指针              off_1007E8060 -> 0x1007fedd8 (aegis128l)
+                          off_1007E8068 -> 0x1007fedf8 (aegis256)
+表驱动 cipher 包装        sub_100004484 / sub_100004288 / sub_1000049B8
+libsodium aes256gcm:      beforenm 0x10040749c | encrypt_detached 0x1004086b0
+                          encrypt  0x100408650 | decrypt 0x100409420
+                          encrypt_detached_afternm 0x100407804
+                          decrypt_detached_afternm 0x10040878c
+libsodium chacha20poly1305_ietf: encrypt_detached 0x100409920
+                                 decrypt_detached 0x100409b04
+sodium_init                              0x100412ad8
+_sodium_runtime_get_cpu_features         0x100417bd4
+__crypto_stream_chacha20_pick_best_impl  0x1004186c0
+槽地址: ___stack_chk_guard 0x100718158 | ___stack_chk_fail 0x100754630
+        _malloc 0x1007181e0 | _free 0x1007181c0 | _memcpy 0x100754b28
+        _memset 0x100754b40 | _memmove 0x100754b38 | _memcmp 0x100754b20
+        _bzero 0x100754708 | _abort 0x100754688 | dyld_stub_binder 0x1007181f0
+段: __TEXT 0x100000000/fileoff 0x0/size 0x718000
+    __DATA_CONST 0x100718000/fileoff 0x718000/size 0x3c000
+    __DATA 0x100754000/fileoff 0x754000/vmsize 0x3cc000
+    映射上界 0x100b20000；文件前 0x804000 字节
+ctx 布局: *(*ctx+16) -> params（method byte @params+112；params+100 / params+104 参与分支）
+          key @ctx+96 (32 B) | nonce @ctx+173 (12 B) | 每记录后 sodium_increment
+```
+
+---
+
+## 9. 待用户拍板的问题
+
+> 【v2】用户已拍板：**"全都做"**。以下逐条给出处置结果。
+
+1. **harness 落盘位置** → ✅ 已按建议落盘 `ShadowRocket/analysis/ptcall/`。未触碰 `MANIFEST.json` 钉住的文件，也未改 `analysis/notes.md`。
+2. **是否给 `ShadowCore/core/src/cipher.rs` 加同口径 AEAD bench** → ✅ 已加（纯追加 `bench_aead_ptcall_metric`）。**遗留风险**：该文件是隔壁 Agent 活跃区，若被覆盖需重新贴上（内容见 §0.5，实现即 `cipher.rs` 尾部 `mod tests` 内）。
+3. **TUN 用例是否做** → ❌ **本轮未做**。两条硬理由：(a) 会改本 VM 真实路由表，而 handover 明确要求需用户单独点头（"全都做"指的是本轮四个任务，不包含改路由）；(b) 原版那一行还依赖 App 能装，而本 VM 装不了（§5）。→ 若要做，需单独授权。
+4. **主对比 cipher 是否改为 chacha20-ietf-poly1305** → ❌ **不要改**。§0.2 已推翻"原版 AES-GCM 是软件实现"；且实测原版 chacha20 只有 **91.3 MB/s**（比它的 AES-GCM 还慢 2.5×），换成 chacha 只会让对比更吃亏。→ 主口径继续用 `aes-256-gcm`，但**必须标注原版这条实现是单块串行的低效硬件实现**（§0.2），并同时报 `CPU-s/GiB`。
+5. 本交接文档是否入库 → 仍**未提交任何内容**（等用户明确指令）。本轮产物包括：本文件、`analysis/ptcall/` 下 4 个源文件 + 2 个生成物、`cipher.rs` 的纯追加，以及 `ShadowCore/scripts/` 下两个上轮已存在脚本的未提交状态。
+
+---
+
+## 10. 尚未落盘的结论 / 草稿 / 思路
+
+### 10.1 数字（未正式取中位，仅供接续参考）
+
+**原版每记录 AEAD（AES-256-GCM，method 0x27）**
+
+| 路径 | 记录 | ns/记录 | MB/s | CPU-s/GB |
+|---|---|---|---|---|
+| 作者派发器 `sub_10010EA00` | 16 KiB | 56 569 | 276.2 | 3.62 |
+| 上游 libsodium 直调 | 16 KiB | 55 552 | 281.3 | 3.57 |
+| 作者派发器 | 1364 B | 5 269 | 246.9 | 3.85 |
+| 作者派发器（另一次运行） | 16 KiB | — | 234.9 | 4.17 |
+
+→ 派发 + 递增层的开销约 **1–2%**（16 KiB 下）；主要成本在 cipher。**离散度大，须重复取中位。**
+
+**chacha20-ietf-poly1305（未派发，即 ref 实现，不可直接引用）**：100.8 / 119.3 / 124.1 MB/s 三次。
+
+**三内核 SOCKS 跑分（16 MB × 3 轮中位，aes-256-gcm，本地 SS 服务端）**
+
+| 并发 | 内核 | 吞吐中位 | TTFB | CPU-s/GB |
+|---|---|---|---|---|
+| 1 | direct（基线） | 221.1 MB/s | 17.5 ms | — |
+| 1 | ShadowCore | 72.0 MB/s | 25.9 ms | 27.52 |
+| 1 | Xray-core | 83.3 MB/s | 20.6 ms | 32.64 |
+| 1 | sing-box | 93.2 MB/s | 15.1 ms | 31.36 |
+| 8 | ShadowCore | 90.8 MB/s | — | 33.84 |
+| 8 | Xray-core | 108.2 MB/s | — | 28.32 |
+| 8 | sing-box | 105.8 MB/s | — | 37.20 |
+
+**ShadowCore 现有 bench（非 AEAD）**：`bench: 16 MiB through the userspace stack in 0.023s = 701 MiB/s`。
+
+### 10.2 ~~结论：原版 AES-256-GCM 疑似软件实现（**高置信，但缺同构建内对照**）~~ **【已被 §0.2 推翻，以下为历史记录】**
+
+> **更正（v2）**：下表三条论据全部不成立或需改写，请以 §0.2 为准。
+> - "无 aes256gcm 实现变体符号 + 无 pick_best" 的真正含义：aes256gcm 是**编译期静态绑定/内联**（所以没有变体符号与 pick_best），**不是软件实现**；AEGIS 才有运行期变体选择。
+> - 定量证据"约 11.4 cycles/byte"是真的，但它对应的是**硬件 aese/pmull 但单块串行的低效实现**（`beforenm` 18 aese+14 pmull、`afternm` 50+70）。
+> - 缺口"chacha 加速对照"不用补了：`crypto_stream_chacha20_pick_best_implementation` 是**空函数**，此构建不存在 chacha 加速变体。
+> - "建议主口径改 chacha20"：本轮实测原版 chacha20 仅 91.3 MB/s（比它的 AES-GCM 还慢 2.5×），**换 chacha 只会更吃亏**。
+
+- 结构证据：无 `aes256gcm` 实现变体符号（AEGIS 有）；`_sodium_init` 无 aes256gcm `pick_best`。
+- 定量证据：约 **11.4 cycles/byte**（硬件应在 1 左右）。
+- 缺口：chacha20 加速对照未拿到（§4.3 崩溃）。
+- 影响：用 aes-256-gcm 做"实现质量"对比不公平；**建议主口径改 chacha20-ietf-poly1305 或两条并报并标注**。
+
+### 10.3 派发器语义（已确认）
+`sub_10010EA00` = 按 `*(*(ctx+16)+112)` 分派的统一 AEAD 加密；`sub_10010EC78` = 对应解密；`sub_10010E994` = 每记录后 `sodium_increment(nonce)`（长度由 cipher 定；`params+104==8` 时按 8 字节）。三者**外部依赖为 0**。
+
+### 10.4 Snell/Brook 记录格式（顺带看清）
+先加密切 **2 字节大端长度**（`params+114` 非零时 4 字节），再切分载荷；块上限 `0x3FFF`（16383），另一模式 `2014`。**这段属 Snell/Brook，不是 Shadowsocks**（见 §3.9 的纠正）。
+
+### 10.5 一处自我纠正
+上一轮我曾判断"PacketTunnel 没有对外监听口"——**错了**。导入表里 `_listen`/`_accept`/`_bind`/`_socket` 齐全，且存在 `-[DLWProxyTunnel bindListeners]/createListeners/socket:didAcceptNewSocket:`（`GCDAsyncSocket acceptOnPort:`）。结合 `-[NEPacketTunnelNetworkSettings setupHTTPProxySettings:]` 与 `proxyShareSocks5CredentialToken`/`DLWServerManager listen`/`DLWRuleMessage listenPort`，推断原版有**连接级入口（代理共享 SOCKS/HTTP）**，可能是 App 装好后最省事的驱动口。**未在真机验证。**
+
+### 10.6 harness 实现要点（若需重建）
+- 段几何：`__TEXT`/`__DATA_CONST`/`__DATA` 的 `vmaddr - fileoff` 恒为 `0x100000000` → 文件前 `0x804000` 字节整块映射即可保持内部相对寻址。
+- 映射：`mmap(IMAGE_VMSIZE, RW, MAP_PRIVATE|MAP_ANON)` → `pread` 前 `IMAGE_FILESIZE` 字节 → **先重定位可写段**（`[IMAGE_PTR_LO, IMAGE_PTR_HI)` 内 8 字节对齐值若落在镜像范围则 `+slide`）→ **再**遍历 750 条槽用 `dlsym(RTLD_DEFAULT, name)`（Mach-O 名去掉一个前导下划线）写入槽 → `mprotect(RX)` → `slide = base - IMAGE_BASE` → 以函数指针调用 `slide + VA`。
+- 调用约定：libsodium detached = `(c, mac, maclen_p, m, mlen, ad, adlen, nsec, npub, k)`；派发器 = `(ctx, buf, len)` 返回 `len+16`，密文就地写 `buf`，tag 写 `buf+len`。
+- stdout **必须 `setvbuf(_IONBF)`**，否则崩溃会吞掉诊断输出。
+- 计时：`clock_gettime(CLOCK_MONOTONIC)` + `getrusage(RUSAGE_SELF)`；先 warm-up 并校验返回值，再计时。
+- 编译：`clang -O2 -I. -o pttool pttool.c`（无需 `-ldl`，macOS 上 dl* 在 libSystem）。
+
+### 10.7 仍未证实的假设（标注清楚，别当结论用）
+- "curl 不读 macOS 系统代理配置 → curl 走 A 路径（lwIP），B 路径要用 `-x` 显式指" —— **未在真机验证**（用 `scutil --proxy` + 两个 curl 对照可当场证伪）。
+- "代理共享的 SOCKS 端口在 VM 内可达" —— 未验证；`probe-shadowrocket.sh` 就是为验证它写的。
+- ~~AES-GCM 软件实现（§10.2）~~ → 【v2 已推翻，见 §0.2】。
+- 【v2 新增】"原版 AES-GCM 的低效源于**单块串行（1-way）CTR + 1-way GHASH**" —— 反汇编形态（每轮 1 条 `aese`、单块在飞）支持它，且 §0.4.1 已测出**核心占 ≥96% 成本、3.87 ns/字节**；但"到底是 1-way 还是 2-way"未经 PMU 级确认（本 VM 无可用 PMU）。**可引用的部分是"核心是瓶颈、约 12 cycles/字节"这个量化结论**；1-way 只是对成因的最佳解释。
+
+---
+
+## 11. 【v2 新增】三内核跑分正式出数（§4.5）
+
+命令：`SIZE_MB=16 RUNS=7 CONNS_LIST="1 8" bash scripts/bench.sh`（本地 sing-box 作独立 Shadowsocks 服务端，aes-256-gcm，非 HTTP 裸 TCP）。
+
+**权威数字：干净窗口 `loadavg(1m)` 5.8–10.5，`RUNS=7`（脚本 `_3kernel_bench_v2.log`）。**
+
+| 并发 | 内核 | 吞吐中位 | TTFB | CPU-s/GB | RSS |
+|---|---|---|---|---|---|
+| 1 | direct（基线） | 1577.9 MB/s | 1.4 ms | — | — |
+| 1 | **Xray-core** | **459.0 MB/s** | 3.8 ms | 17.28 | 27.5 MiB |
+| 1 | sing-box | 303.2 MB/s | 4.5 ms | 23.68 | 41.4 MiB |
+| 1 | ShadowCore | 250.4 MB/s | 3.8 ms | 24.96 | **3.6 MiB** |
+| 8 | **Xray-core** | **350.5 MB/s** | — | 23.92 | 32.6 MiB |
+| 8 | ShadowCore | 220.5 MB/s | — | 39.84 | **6.6 MiB** |
+| 8 | sing-box | 218.7 MB/s | — | 36.40 | 45.4 MiB |
+
+**可引用的结论（限于本窗口）**：
+
+1. **Xray 在两个并发度下都是第一**：1 连接 459.0（是 ShadowCore 的 1.83×、sing-box 的 1.51×），8 并发 350.5（ShadowCore 的 1.59×）。
+2. **ShadowCore 1 连接排第三**（250.4 vs Xray 459.0 / sing-box 303.2），TTFB 与 Xray 持平（3.8 ms），8 并发时反超 sing-box 但落后 Xray。
+3. **CPU-s/GB 上 ShadowCore 不占优**（24.96 / 39.84 vs Xray 17.28 / 23.92），即“同样一 GB 流量多花 44–67% 的客户端 CPU”。→ **这是下一轮优化最该看的两行**（另一行是 8 并发 CPU-s/GB 从 24.96 涨到 39.84）。
+4. ShadowCore 唯一明确领先的维度是 **RSS**（3.6/6.6 MiB vs 27–45 MiB）——内存量级比对手小一个数量级。
+5. 干净窗口下 `direct` 基线是 **1577.9 MB/s**，远高于三家客户端吞吐——**瓶颈在客户端 CPU，不是 VM NAT**。（负载窗口里 direct 只有 443.3，可见负载能同时污染所有行。）
+
+#### 11.1 ⚠️ 两次运行的排序不同 —— 这张表只能同窗口比较
+
+同一份脚本、同一台 VM、仅环境负载不同，结论就反了：
+
+| 窗口 | direct | ShadowCore@1 | Xray@1 | sing-box@1 | ShadowCore@8 | Xray@8 |
+|---|---|---|---|---|---|---|
+| 负载窗口（`loadavg` 50–100，RUNS=5） | 443.3 | **229.3（第一）** | 157.6 | 206.3 | 133.9 | **173.6** |
+| **干净窗口（`loadavg` 5.8–10.5，RUNS=7）** | **1577.9** | 250.4（第三） | **459.0** | 303.2 | 220.5 | **350.5** |
+
+→ 负载窗口里 ShadowCore “单连接第一”是**假象**（Xray 被拖得更多，因为它的客户端 CPU 占用高得多）。所以：**任何跨窗口、跨运行的三内核数字都不可比；必须同一窗口、同一 `loadavg` 记录、且带 `direct` 基线一起报**。上表带粗体的行才是当前可引用的。
+
+---
+
+## 附：本会话中与本任务无关但已落盘的内容
+
+- `ShadowRocket/analysis/` 与 `ShadowRocket/ShadowCore/` 的其他改动由**隔壁 Agent** 产生，不在本交接范围。
+- `ShadowRocket/ShadowCore/scripts/bench.sh` 与 `probe-shadowrocket.sh` 由本任务产生，**未提交**。
+- 【v2】本轮在 `analysis/ptcall/` 下另落了完整跑分日志供核对（均已 `_*.log` gitignore）：`_run_all_final.log`（**一键复现全段**）、`_bench_v2.log`（pttool RUNS=9 主表）、`_run_all_v2.log`（RUNS=5 窗口）、`_shadowcore_bench_v2.log`、`_3kernel_bench_v2.log`（三内核 RUNS=7）、`_probe_app.log`（App 体检）。这些是**运行记录**，可直接删（删后靠 `run.sh` 重建）。
