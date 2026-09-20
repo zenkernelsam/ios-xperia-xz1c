@@ -11,6 +11,7 @@ use crate::relay_pool;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 #[derive(Clone, Copy)]
 pub enum Mode {
@@ -53,7 +54,8 @@ fn handle(c: TcpStream, backend: Arc<dyn Backend>, mode: Mode) -> std::io::Resul
         Ok(t) => t,
         Err(_) => return Ok(()),
     };
-    match backend.dial(&target) {
+    // The listening proxy has no timeout of its own to hand over, so it uses the same default a tunnel uses.
+    match backend.dial(&target, Duration::from_secs(10)) {
         Ok(remote) => {
             let client = conn.into_stream();
             if let Err(e) = relay(client, remote) {

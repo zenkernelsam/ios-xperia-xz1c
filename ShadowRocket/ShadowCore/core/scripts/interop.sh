@@ -374,6 +374,20 @@ if wait_port "$DOTPORT" && [ -s "$DDER" ]; then
     fi
     echo "  PASS: a name resolved over DNS-over-TLS with a pinned certificate"
     grep -E 'dns:' "$TMP/dot.log" | sed 's/^/    node: /' || true
+
+    # And that a dial's timeout is a real one: a node that accepts and then says nothing must be given up on
+    # in about the group's timeout, not in the operating system's minutes. The certificate is this segment's,
+    # which is why the test runs here.
+    if SHADOWCORE_PROBE_CERT="$DDER" \
+       cargo test --quiet -- --ignored --nocapture a_silent_node_does_not_hold_a_probe \
+         >"$TMP/probe-timeout.log" 2>&1 && grep -q '1 passed' "$TMP/probe-timeout.log"; then
+      grep -E '^test result' "$TMP/probe-timeout.log" | sed 's/^/  /' || true
+      echo "  PASS: a node that says nothing is given up on within the group's timeout"
+    else
+      echo "  FAIL: the probe's timeout"
+      cat "$TMP/probe-timeout.log"
+      fail=1
+    fi
   else
     echo "  FAIL: DNS over TLS against the Go node"
     cat "$TMP/dot-test.log" "$TMP/dot.log"

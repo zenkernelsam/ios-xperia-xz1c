@@ -359,7 +359,11 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   （§6.25 的五个：`directInBytes/directOutBytes/proxyInBytes/proxyOutBytes/reject`，原子量，累加在 `Tunnel::service` 真正过字节的地方与 `refuse()`）。入口用的是早就有的“网关地址 :80”分支（§3.3）。
   **默认关门**：引擎的控制报文经 `dlw_decryptedNetworkData` 加密，而规范未描述该层，所以报文会被拒并说明原因；本实现自己的开关 `tun_control=plain` 才能打开（仅用于测试/同机对端）。
   未做：加密本身、`group.read`/`tsnet.read`/`dns.lookup` 的 payload、§6.25 的 SQLite 落库与 wifi/cellular 拆列。
-- **U4 的策略分组（本轮接线完成）**：`core/src/group.rs` + 配置面 + 规则路径。§6.20 的四种策略（`select`/`url-test`/`fallback`/`load-balance`）与字段（`URL`/`interval`/`timeout`/`tolerance`/`selected`/`next`）；
+- **dial 的超时（本轮）**：规范 §2.9 的 `connectToHost:onPort:withTimeout:error:` 就是它 —— `Backend::dial(target, timeout)`，各实现用在“连接+握手”上（TLS 三个后端在握手前设 read/write 超时，因为 `complete_io` 会读）；隧道默认 10s（`set_dial_timeout` 可改，引擎传什么未记录），**组成员探测用组自己的 `timeout`**。
+  证据：沉默节点（接受后一字不发）+ 真钉 CA → 该成员不可达，且断言带**时间窗口**（>700ms 且 <6s）—— 只断言“不可达”会放过“瞬间失败”的实现。
+  边界：**超时不约束域名解析**（系统解析器照旧阻塞，引擎的 dial 同形）；要真正解决得动接口。
+  验收：`make interop` 新增 `PASS: a node that says nothing is given up on within the group's timeout`。
+- **U4 的策略分组（上一轮接线完成）**：`core/src/group.rs` + 配置面 + 规则路径。§6.20 的四种策略（`select`/`url-test`/`fallback`/`load-balance`）与字段（`URL`/`interval`/`timeout`/`tolerance`/`selected`/`next`）；
   配置：键值式 `node_name=<名>` / `group=<名>,<类型>[,url=…][,interval=…][,timeout=…][,tolerance=…][,select=<成员>]` / `member=<组>,<节点名>`（可重复），JSON 式 `servers[].name` + `groups[]`；
   **9 种不成立的组会被拒绝启动**（成员无节点/策略名错/无成员/选了非成员/未知设置/非数字/顺序错等）；规则的策略为组名时走 `group.pick()`（不再等于配置的代理）。
   **端到端**：一条规则 + `load-balance` 两成员（一死一活）→ 第一跳走死成员被拒（`could not be reached`）、第二跳走活成员拿到 body、两条都不走默认后端 ✓。

@@ -20,6 +20,7 @@ use crate::socks::encode_addr;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Plaintext one record carries: one maximum-size segment, so a record never
 /// spans two segments.
@@ -102,14 +103,16 @@ impl Backend for Shadowsocks {
         "Shadowsocks"
     }
 
-    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+    fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>> {
         let header =
             encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         // Still blocking here: the tunnel switches the socket to non-blocking
         // once the header is on its way, so a slow node does not stall the poll
         // loop during the handshake.
-        let tcp = TcpStream::connect((self.host.as_str(), self.port))?;
+        let at = format!("{}:{}", self.host, self.port);
+        let tcp = crate::backend::connect_within(&at, timeout)?;
         tcp.set_nodelay(true).ok();
+        tcp.set_write_timeout(Some(timeout)).ok();
 
         // A fresh salt per connection; the key is derived from it.
         let mut salt = vec![0u8; self.key_len];
@@ -506,7 +509,9 @@ mod tests {
         let (host, port) = addr.split_once(':').expect("host:port");
         let backend = new(&node(host, port.parse().expect("port"))).expect("backend");
 
-        let mut conn = backend.dial("example.com:443").expect("dial");
+        let mut conn = backend
+            .dial("example.com:443", Duration::from_secs(5))
+            .expect("dial");
         conn.write_all(b"ping").expect("write");
         conn.flush().expect("flush");
 

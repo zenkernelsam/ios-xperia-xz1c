@@ -17,8 +17,8 @@ use crate::io_util::{Stream, TcpStreamBox};
 use crate::tls;
 use crate::vmess::{self, Chunked, Keys, RESP_LEN_RECORD};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Plaintext one chunk carries. The format's length field is sixteen bits; 16 KiB
 /// is what the record codecs elsewhere use and it keeps a chunk inside one
@@ -47,9 +47,14 @@ fn now_secs() -> i64 {
 /// it. TLS is opened here rather than later so the handshake is complete before
 /// the relay can hand the stream to a poll loop, which is the same contract the
 /// Trojan backend keeps.
-fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
-    let tcp = TcpStream::connect((srv.host.as_str(), srv.port))?;
+fn open_socket(srv: &Server, timeout: Duration) -> io::Result<Box<dyn Stream>> {
+    let at = format!("{}:{}", srv.host, srv.port);
+    let tcp = crate::backend::connect_within(&at, timeout)?;
     tcp.set_nodelay(true).ok();
+    // The handshake is completed here, so both timeouts are set first: a node that accepts and then says
+    // nothing fails here rather than holding the caller.
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
     if !srv.tls {
         return Ok(Box::new(TcpStreamBox(tcp)));
     }
@@ -150,10 +155,10 @@ impl Backend for Vmess {
         "Vmess"
     }
 
-    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+    fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>> {
         let (head, keys) =
             vmess::request_header(&self.uuid, target, now_secs()).map_err(invalid)?;
-        let mut inner = open_socket(&self.srv)?;
+        let mut inner = open_socket(&self.srv, timeout)?;
         // The header is the first thing on the wire, and the body's first chunk
         // follows it without a gap - which is what the author's
         // `backendEncodePacketWithBuffer:` plus `backendWriteVmessData` produce.
@@ -173,9 +178,9 @@ impl Backend for Vless {
         "VLESS"
     }
 
-    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+    fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>> {
         let head = crate::vless::request_head(&self.uuid, target).map_err(invalid)?;
-        let mut inner = open_socket(&self.srv)?;
+        let mut inner = open_socket(&self.srv, timeout)?;
         inner.write_all(&head)?;
         inner.flush()?;
         Ok(Box::new(VlessStream::new(inner)))
@@ -612,7 +617,7 @@ mod tests {
         srv.password = uuid;
         let backend = new(&srv).expect("backend");
 
-        let mut conn = backend.dial(&target).expect("dial");
+        let mut conn = backend.dial(&target, Duration::from_secs(5)).expect("dial");
         conn.write_all(format!("GET / HTTP/1.0\r\nHost: {target}\r\n\r\n").as_bytes())
             .expect("request");
         conn.flush().expect("flush");

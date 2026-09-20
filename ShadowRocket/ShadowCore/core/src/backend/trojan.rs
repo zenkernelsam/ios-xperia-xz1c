@@ -20,8 +20,8 @@ use crate::socks::encode_addr;
 use crate::tls;
 use sha2::{Digest, Sha224};
 use std::io::{self, Write};
-use std::net::TcpStream;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// CONNECT, the only command implemented here. `0x03` is UDP ASSOCIATE.
 pub const CMD_CONNECT: u8 = 0x01;
@@ -98,11 +98,17 @@ impl Backend for Trojan {
         "Trojan"
     }
 
-    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+    fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>> {
         let head = request_head(&self.password, CMD_CONNECT, target)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let stream = TcpStream::connect((self.host.as_str(), self.port))?;
+        let at = format!("{}:{}", self.host, self.port);
+        let stream = crate::backend::connect_within(&at, timeout)?;
         stream.set_nodelay(true).ok();
+        // Both timeouts are set before the handshake: a node that accepts and then says nothing must fail
+        // here rather than hold the caller until the operating system gives up. `complete_io` reads and
+        // writes, so a read timeout is what bounds it.
+        stream.set_read_timeout(Some(timeout)).ok();
+        stream.set_write_timeout(Some(timeout)).ok();
 
         // The head goes first, and the relay's first write of payload follows it
         // on the same stream, which is exactly the wire layout. Over TLS the
@@ -199,7 +205,9 @@ mod tests {
         let (host, port) = addr.split_once(':').expect("host:port");
         let backend = new(&node(host, port.parse().expect("port"))).expect("backend");
 
-        let mut conn = backend.dial("example.com:443").expect("dial");
+        let mut conn = backend
+            .dial("example.com:443", Duration::from_secs(5))
+            .expect("dial");
         conn.write_all(b"ping").expect("write");
         conn.flush().expect("flush");
 
@@ -232,7 +240,9 @@ mod tests {
         s.sni = "shadowcore.test".into();
         let backend = new(&s).expect("backend");
 
-        let mut conn = backend.dial("example.com:443").expect("TLS dial");
+        let mut conn = backend
+            .dial("example.com:443", Duration::from_secs(5))
+            .expect("TLS dial");
         conn.write_all(b"ping").expect("write");
         conn.flush().expect("flush");
 

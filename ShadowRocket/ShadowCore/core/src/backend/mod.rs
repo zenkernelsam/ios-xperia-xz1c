@@ -18,6 +18,8 @@ pub mod vmess;
 
 use crate::io_util::Stream;
 use std::io;
+use std::net::TcpStream;
+use std::time::Duration;
 
 /// Outbound node description (subset of DLWServer).
 ///
@@ -74,13 +76,39 @@ impl Default for Server {
 }
 
 /// The DLWBackend contract collapsed to one call; handshake rides in Dial.
+///
+/// `dial` takes a timeout because the engine's does: its `connectToHost:onPort:withTimeout:error:` (§2.9)
+/// has one, and what it is for is the case that matters here - a node that accepts a connection and then
+/// says nothing must not pin a flow, or a group's probe, for as long as the operating system's own patience
+/// lasts. The timeout bounds the connect and the handshake; a name the *system* resolver has to look up is
+/// still the system's own block, which the engine's dial shares.
 pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
-    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>>;
+    fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>>;
 }
 
 /// Builds a backend from its server description.
 pub type Builder = fn(&Server) -> Result<Box<dyn Backend>, String>;
+
+/// Connect to `host:port`, giving up after `timeout`.
+///
+/// `TcpStream::connect_timeout` wants an address, so a literal is parsed and anything else is resolved and
+/// tried in turn. The resolution itself is the system's, which is what the engine's own dial does too: the
+/// timeout bounds the connect and the handshake, not the lookup.
+pub fn connect_within(target: &str, timeout: Duration) -> io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut last = io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{target} is not something to connect to"),
+    );
+    for addr in target.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
 
 /// Chains may nest this deep before the factory refuses (§2.7).
 pub const MAX_DEPTH: u8 = 9;
@@ -334,8 +362,8 @@ impl Backend for Chain {
         self.inner.name()
     }
 
-    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        self.inner.dial(target)
+    fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>> {
+        self.inner.dial(target, timeout)
     }
 }
 
@@ -455,7 +483,7 @@ mod tests {
         let chained = r.build_chain(&s, 0).unwrap();
         assert_eq!(chained.name(), "direct");
         assert!(
-            chained.dial("127.0.0.1:1").is_err(),
+            chained.dial("127.0.0.1:1", Duration::from_secs(1)).is_err(),
             "dial still reaches direct"
         );
     }
@@ -469,7 +497,7 @@ mod tests {
             fn name(&self) -> &str {
                 "echo"
             }
-            fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
+            fn dial(&self, _target: &str, _timeout: Duration) -> io::Result<Box<dyn Stream>> {
                 Err(io::Error::new(io::ErrorKind::Unsupported, "test backend"))
             }
         }

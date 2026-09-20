@@ -136,7 +136,7 @@ ShadowCore/                       # ★ 自研内核
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
-- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **257 passed / 0 failed / 22 ignored**；`make test` 的 **9 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo build --release` **0 warning**；release 二进制 **2.62 MiB**（含 vendored Lua 5.4 的 ~137 KiB）。
+- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **257 passed / 0 failed / 23 ignored**；`make test` 的 **9 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo build --release` **0 warning**；release 二进制 **2.62 MiB**（含 vendored Lua 5.4 的 ~137 KiB）。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
@@ -342,7 +342,11 @@ ShadowCore/                       # ★ 自研内核
           - `=== doh-h2 ===`：三条不同名字的查询 → 节点侧日志证明**三条请求来自同一个客户端地址**且 `proto HTTP/2.0`（比“数连接”强：探活连接会自己占一条），`interop.sh` 断言 3 条请求 + 1 个地址 ✓（另断言 `doh_connections()==1`）。
           - 回退：拿那个**不声明任何协议的 DoT/DoH 单端口节点**当对端 → 同一套代码退成 HTTP/1.1 并把名字解出来 ✓。
         - 坑（已写进 §9）：第一版的回退**从未发生** —— 因为 **rustls 不把 ALPN 协商成功当作握手成功的条件**（服务器不回 ALPN 时握手照样通过），于是我把 h2 前言发给了一个 HTTP/1.1 服务器，对端的反应是 `refused a request line "PRI * HTTP/2.0"`。修法是**把 `alpn_protocol()` 读回来校验**（`TlsStream::alpn()` 就是为此加的）。
-      - ✅ **U4 的策略分组：接线完成（本轮）**：上一轮做了模型，这一轮把它接上——
+      - ✅ **dial 的超时（本轮）**：“黑洞节点”那个坑真正解决了 —— 而且**不是我发明的**：规范 §2.9 记的就是 `connectToHost:onPort:withTimeout:error:` ✓（带着一个超时）。`Backend::dial(target, timeout)` 现在收一个超时，各实现把它用在“连接 + 握手”上：`connect_within` 走 `TcpStream::connect_timeout`，**TLS 封装（trojan / vmess / vless）在握手前把 read/write 超时都设上**（`complete_io` 会读，所以读超时才是真正卡住它的东西），SS 设写超时。
+        - **值是谁的**：引擎传什么没记录 ✗ → 隧道用 10s（可 `set_dial_timeout` 改，注释里写明来源），而**组成员探测用组自己的 `timeout`** ✓✓（这个规范记了 ✓）。`inbound`（监听式代理）没有可传的来源，用同一个默认值并注明。
+        - **证据必需带时间窗口**：一张沉默的节点（接受连接、一个字不说）配上真钉的 CA，测出组内该成员**不可达** —— 但是**仅仅断言“不可达”不算证据**：一个瞬间失败的 dial 也会给出同样的结论。所以断言同时要求 **> 700ms（真等完了 1s 的配额）且 < 6s（不是 OS 的耐心）** ✓✓。这个测试需要一份可钉的 DER（interop 为它自己的节点生成的），因此放在 `=== dot ===` 段里跑：`make interop` 新增 `PASS: a node that says nothing is given up on within the group's timeout` ✓。
+        - ⏳ **仍未做**：超时只约束“连接 + 握手”，**不约束域名解析**（系统解析器的阻塞依旧，引擎的 dial 也是这个形状，注释里写明了）；另：给 `Backend::dial` 加超时是接口改动，所以所有 9 个 `dial` 实现与 7 个调用点都改了（含测试替身）。
+      - ✅ **U4 的策略分组：接线完成（上一轮）**：上一轮做了模型，这一轮把它接上——
         - **配置面**（两种形态都支持；节点命名与组定义是本实现自己的键，因为引擎的组存在它自己的库里、成员是 `serverId`）：键值式 `node_name=<名>`（给上一个 `server=` 起名）、`group=<名>,<类型>[,url=…][,interval=…][,timeout=…][,tolerance=…][,select=<成员>]`、`member=<组>,<节点名>`（可重复，顺序有意义）；JSON 式 `servers[].name` 与 `groups[]`（字段名照 §6.20 的 `name`/`type`/`url`/`interval`/`timeout`/`tolerance`/`members`/`selected`）。
         - **校验是两步且都是硬错**：读取阶段管“未知设置/不是四种策略之一/缺名与类型”，`Config::groups()` 阶段管“成员无此节点/选了不是成员的成员/没有成员”—— 后一步必须独立，因为 `member=` 可以引用后面的行。启动时卡住而不是“带着少一个成员的组”跑。
         - **规则路径**：`Tunnel::set_groups(groups, nodes)` 为每个成员节点**建一次**后端（组成员是按流发放的，节点的手续属于节点而不是每条连接），accept 路径上规则策略为组名时走 `member_for()` → `group.pick()`；名字不是组时就还是“等于配置的代理” ✓（这是有组之前它就有的含义）。
@@ -490,6 +494,7 @@ ShadowCore/                       # ★ 自研内核
 - **"缓存命中"的断言要用记录自己的 TTL 算**：给 stub 的 TTL 是 60 秒，却在 `now + 100` 断言命中 —— 失败信息指向缓存，真因是**断言写的是期望而不是记录的话**（`shortest_ttl` 本来就取所有记录的最小值，代码是对的）。超 TTL 的正确断言是**不再命中**（本轮顺手补上：过期后 stub 已关，答案就该没有）。**自己刚写的断言失败时，先问"是我期望得不对吗"。**
 - **没量之前不要谈优化，且要把“长度”当自变量**：规则匹配看着只是一个 `for` 循环，实际每条被走过的规则要花 ~110 ns —— 根因是**每条规则都在重新 `parse::<IpAddr>()` / `to_ascii_lowercase()` / `to_string()`**（把常量工作放进了内循环）。拆成“首行命中 / 末行命中 / 不命中”三种走法分开报，才能把“固定开销”与“随长度增长的开销”分开；只报一个总数会把两件事混成一个数。`bench_rule_lookup` 就是按这个形状写的，它同时也是修改后的守门员。
 - **“协商”不是“成功”的前提**：rustls 提供 `alpn_protocols` 后，服务器**不回 ALPN 也不会让握手失败**（只有回了客户端没提供的协议才报 `no application protocol`）。所以“按 ALPN 决定上层协议”必须**读回** `alpn_protocol()` 再判断 —— 否则会把 HTTP/2 前言发给 HTTP/1.1 服务器，而现象（对端拒绝 `PRI * HTTP/2.0`）看起来像对端的问题。
+- **“失败”与“在超时后失败”是两个结论**：一个瞬间失败的路径与一个真的等完超时才失败的路径，**返回值完全可以一样**（都不可达）；所以断言里必须带**时间窗口**（> ~timeout 且 < OS 的耐心），否则在“超时没真正生效”的代码上测试也会绿。本轮那个沉默节点的测试就是这么写的：只断言 `Unreachable` 会放过一切。
 - **`> 0` 几乎不算断言，能算出来就写确切数字**：统计类改动尤其如此 —— 本轮把“直连流发过字节”改成“直连流发出的字节**恰好等于**客户端那句请求的长度、且两条路的入向字节**相等**（同一个 origin 回同一条应答）”。前者在“多算了一倍”时也会通过。
 - **“规范没说”的地方去读标准，往往比预想宽松**：DoH 用哪个 HTTP 版本规范没记，我原本准备自写 H2；读 RFC 8484 §5.2 后发现它写明“更早版本的 HTTP 能承载 DoH 的语义要求”，于是 HTTP/1.1 就是合规定实现，代价只有并行度与头压缩。**先读标准再决定要不要写那套重东西**（HPACK + 帧 + 流状态机）。
 - **让对端校验你的报文，比自己断言发出去的字节更有力**：`=== doh ===` 段里 Go 节点只在满足 RFC 形状时才回答，并把它的读取写进日志、由脚本断言 —— 一个“按测试要求拼字节”的客户端过不了这一关。

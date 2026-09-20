@@ -153,6 +153,13 @@ pub struct Tunnel<D: TunDevice> {
     /// When this tunnel started, so the groups' intervals have a clock. Seconds, which is what `interval`
     /// and `timeout` are measured in.
     started: Instant,
+    /// How long a flow's dial may take before it is refused.
+    ///
+    /// The engine's own value is not recorded (its `connectToHost:onPort:withTimeout:error:` takes one, but
+    /// the spec does not say what it passes); ten seconds here, and a caller can set it. What matters is
+    /// that there is one: without it a node that accepts and then says nothing holds a flow until the
+    /// operating system gives up.
+    dial_timeout: Duration,
     /// Whether the control channel accepts messages without the engine's encryption. See
     /// `udp_entry::Entry::accept_plain_control` for why it is off.
     plain_control: bool,
@@ -194,6 +201,7 @@ impl<D: TunDevice> Tunnel<D> {
             members: HashMap::new(),
             probe: None,
             started: Instant::now(),
+            dial_timeout: Duration::from_secs(10),
             plain_control: false,
             rules: None,
             direct: crate::backend::Registry::builtin()
@@ -323,6 +331,11 @@ impl<D: TunDevice> Tunnel<D> {
         &self.groups
     }
 
+    /// How long a flow's dial may take. See the field's note for where the number comes from.
+    pub fn set_dial_timeout(&mut self, timeout: Duration) {
+        self.dial_timeout = timeout;
+    }
+
     /// Seconds since this tunnel started, which is the clock the groups' intervals are on.
     fn now(&self) -> u64 {
         self.started.elapsed().as_secs()
@@ -399,8 +412,12 @@ impl<D: TunDevice> Tunnel<D> {
                 let backend = members.iter().find(|(name, _)| name == member)?;
                 let started = Instant::now();
                 // The stream is dropped here: the probe is the time to open a flow, not a conversation
-                // over one.
-                match backend.1.dial(&target) {
+                // over one. The dial gets the group's own `timeout` as its allowance, which is what bounds a
+                // member that accepts and then says nothing.
+                match backend
+                    .1
+                    .dial(&target, Duration::from_millis(timeout.saturating_mul(1000)))
+                {
                     Ok(_stream) => Some(started.elapsed().as_millis() as u64),
                     Err(_) => None,
                 }
@@ -855,7 +872,7 @@ impl<D: TunDevice> Tunnel<D> {
             Some(direct) if Arc::ptr_eq(direct, &backend) => Route::Direct,
             _ => Route::Proxy,
         };
-        match backend.dial(target) {
+        match backend.dial(target, self.dial_timeout) {
             Ok(remote) => {
                 let _ = remote.set_nonblocking(true);
                 if let Some(rx) = self.net.pool().get(true) {
@@ -1034,7 +1051,7 @@ mod tests {
     use crate::io_util::TcpStreamBox;
     use crate::tun::loopback;
     use std::io::Write as _;
-    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::net::{SocketAddr, TcpListener, UdpSocket};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -1896,6 +1913,104 @@ mod tests {
         got
     }
 
+    /// A node that accepts a connection and then says nothing does not hold a probe: the group's `timeout`
+    /// is what its dial is given, so the round ends with that member counted unreachable.
+    ///
+    /// The timing assertion is the point of the test: it must end *after* about a timeout's worth of waiting,
+    /// and well before the operating system's own patience. A dial that failed at once would give the same
+    /// verdict - unreachable - without any of this working, so "unreachable" alone is not evidence.
+    ///
+    /// It needs a certificate to pin, which the interop writes for its own nodes, so it runs with
+    /// scripts/interop.sh rather than from `cargo test` alone.
+    #[test]
+    #[ignore = "needs a pinned CA: run scripts/interop.sh"]
+    fn a_silent_node_does_not_hold_a_probe() {
+        const BODY: &str = "SHADOWCORE_SILENT";
+        let ca = std::env::var("SHADOWCORE_PROBE_CERT").expect("set the CA to pin");
+        let (_origin, origin_port) = spawn_origin(BODY);
+
+        // The silence: a listener that accepts and then says nothing at all, which is a TLS handshake that
+        // cannot finish. Only a dial that *reads* can be caught by this, which is why the member is a Trojan
+        // node over TLS rather than a plain one.
+        let silence = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let silent_port = silence.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = silence.accept() {
+                std::thread::sleep(Duration::from_secs(20));
+                drop(stream);
+            }
+        });
+
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+
+        let live = Server {
+            kind: "direct".into(),
+            ..Server::default()
+        };
+        let silent = Server {
+            kind: "Trojan".into(),
+            host: "127.0.0.1".into(),
+            port: silent_port,
+            password: "pw".into(),
+            tls: true,
+            sni: "silent.test".into(),
+            cert: ca,
+            ..Server::default()
+        };
+        // A one second allowance, so the round has to end in about that and not in minutes.
+        let group =
+            crate::group::Group::new("auto", crate::group::Strategy::UrlTest, &["silent", "live"])
+                .url(&format!("http://127.0.0.1:{origin_port}/"))
+                .timings(300, 1, 0);
+        tunnel
+            .set_groups(
+                vec![group],
+                &[("silent".into(), silent), ("live".into(), live)],
+            )
+            .expect("the group installs");
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        while Instant::now() < deadline && tunnel.groups()[0].measured("silent").is_none() {
+            tunnel.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(
+            tunnel.groups()[0].measured("silent"),
+            Some(Measured::Unreachable),
+            "a node that never answers is counted as not answering"
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "the round took {elapsed:?}, which is the operating system's patience rather than the group's"
+        );
+        assert!(
+            elapsed > Duration::from_millis(700),
+            "and it took {elapsed:?}, which is too soon to be the one second allowance running out"
+        );
+        assert_eq!(
+            tunnel.groups()[0].current(),
+            Some("live"),
+            "the member that answers is the one the group uses"
+        );
+        assert!(
+            recorder.targets().is_empty(),
+            "no flow was opened: {:?}",
+            recorder.targets()
+        );
+        let _ = (host_dev, BODY);
+    }
+
     /// `url-test` picks by measurement, and the probe that measures runs on a thread of its own.
     ///
     /// The member that answers is listed *last*, so a group that went by order would take the dead one - which
@@ -2502,7 +2617,7 @@ mod tests {
             "recorder"
         }
 
-        fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>> {
             self.targets
                 .lock()
                 .expect("targets")
@@ -2513,7 +2628,7 @@ mod tests {
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "no port in the target")
                 })?;
-            let s = TcpStream::connect(("127.0.0.1", port))?;
+            let s = crate::backend::connect_within(&format!("127.0.0.1:{port}"), timeout)?;
             s.set_nodelay(true).ok();
             Ok(Box::new(TcpStreamBox(s)))
         }
