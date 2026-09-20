@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# Three-way comparison: ShadowCore (Rust) vs Xray-core vs sing-box.
+#
+# Two cases, and they are NOT interchangeable:
+#
+#   socks (default, no root) - SOCKS inbound plus a real Shadowsocks AEAD
+#     outbound to a local Shadowsocks server. This puts the cipher, the record
+#     framing and the relay in the measured path, and it is the only case all
+#     three kernels can run. Shadowrocket has no column here: its engine is an
+#     NE packet tunnel with no SOCKS/HTTP inbound (verified in PacketTunnel).
+#
+#   tun (not implemented) - a transparent TUN case is the one that would let
+#     Shadowrocket appear, but it needs two things that do not exist yet: root
+#     (utun plus a route that keeps the server address out of the tunnel), and
+#     a TUN relay mode in the Rust kernel (src/main.rs today has -tun-selftest
+#     and -tun-loopback only). Until both exist there is nothing to compare.
+#
+# Why the payload is HTTP over SOCKS and not HTTP through a tunnel: in the
+# author's engine HTTP takes a proxy path (NEProxySettings -> DLWProxyTunnel)
+# while raw TCP takes the lwIP pretend-TCP path, so an HTTP-only benchmark
+# would measure a path the F2-F5 work does not live on. In the socks case no
+# contestant has that shortcut, so HTTP is safe here. For the TUN case the
+# payload has to be raw TCP (iperf3 or similar).
+#
+# Why one cipher: libsodium in that binary ships the arm64 crypto
+# implementations (_sodium_runtime_has_armcrypto, aegis*_armcrypto_*), so both
+# AES-GCM and ChaCha20 are hardware-accelerated there. Holding the cipher fixed
+# across the three contestants is therefore a fair test rather than a proxy for
+# which library each one happened to link.
+#
+# Reported per row: median throughput, median TTFB (single connection only) and
+# CPU seconds per GB. The last one matters most in a VM, where the NAT flattens
+# throughput long before it flattens CPU.
+#
+# Usage: bash scripts/bench.sh
+#   SIZE_MB=64 RUNS=5 CONNS_LIST="1 16" CIPHER=aes-256-gcm bash scripts/bench.sh
+#
+# Environment:
+#   SIZE_MB=64              payload size
+#   RUNS=5                  rounds per row; the median is reported
+#   CONNS_LIST="1 16"       concurrent connections per round, one table each
+#   CIPHER=aes-256-gcm      also accepts chacha20-ietf-poly1305
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+SIZE_MB=${SIZE_MB:-64}
+RUNS=${RUNS:-5}
+CONNS_LIST=${CONNS_LIST:-"1 16"}
+CIPHER=${CIPHER:-aes-256-gcm}
+PASSWORD="shadowcore-bench"
+
+TMP=$(mktemp -d)
+PIDS=()
+cleanup() {
+  for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null; done
+  wait 2>/dev/null
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+freeport() {
+  python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'
+}
+
+# wait_port <port> <pid>: a dead launcher is an error, not a slow start.
+wait_port() {
+  for _ in $(seq 1 100); do
+    python3 -c 'import socket,sys;s=socket.socket();sys.exit(0 if s.connect_ex(("127.0.0.1",int(sys.argv[1])))==0 else 1)' "$1" && return 0
+    kill -0 "$2" 2>/dev/null || return 1
+    sleep 0.1
+  done
+  return 1
+}
+
+# cpu_seconds <pid>: cumulative CPU (user+sys) of a process, in seconds.
+cpu_seconds() {
+  ps -o time= -p "$1" 2>/dev/null | python3 -c '
+import sys
+t = sys.stdin.read().strip()
+if not t: print(0.0); raise SystemExit
+d, _, frac = t.replace("-", ":").rpartition(".")
+parts = [float(x) for x in d.split(":")]
+print(sum(v * 60 ** i for i, v in enumerate(reversed(parts))) + float("0." + (frac or "0")))'
+}
+
+median() { python3 -c '
+import statistics, sys
+xs = [float(x) for x in sys.argv[1:]]
+print(statistics.median(xs) if xs else float("nan"))' "$@"; }
+
+# describe <name> <cmd...>: one line of provenance per contestant, because a
+# version bump between runs makes the numbers incomparable.
+describe() {
+  local name=$1; shift
+  printf '  %-11s %s\n' "$name" "$("$@" 2>&1 | awk 'NR==1')"
+}
+
+echo "[bench] payload ${SIZE_MB}MB, ${RUNS} rounds, ciphers ${CIPHER}, conns [${CONNS_LIST}]"
+
+# ---------------------------------------------------------------- build stage
+echo "[bench] build"
+# Always rebuild: cargo is incremental, and reusing a binary because it happens
+# to exist is how a benchmark ends up measuring code that is no longer there.
+SC_BIN=""
+if (cd core && cargo build --release --quiet) 2>"$TMP/cargo.log"; then
+  SC_BIN=core/target/release/shadowcore
+else
+  echo "  ShadowCore: BUILD FAILED (see below) - continuing without it"
+  sed 's/^/    /' "$TMP/cargo.log" | tail -20
+fi
+[ -n "$SC_BIN" ] && describe ShadowCore "$SC_BIN" -version
+command -v xray >/dev/null && describe Xray-core xray version
+command -v sing-box >/dev/null && describe sing-box sing-box version
+
+have_singbox=0; command -v sing-box >/dev/null && have_singbox=1
+have_xray=0; command -v xray >/dev/null && have_xray=1
+if [ "$have_singbox" -eq 0 ]; then
+  echo "[bench] sing-box is required (it is the Shadowsocks server and one contestant)"; exit 1
+fi
+
+# ------------------------------------------------------------------ origin
+ORIGIN_PORT=$(freeport)
+mkdir -p "$TMP/www"
+head -c $((SIZE_MB * 1024 * 1024)) /dev/urandom > "$TMP/www/blob.bin"
+( cd "$TMP/www" && exec python3 -m http.server "$ORIGIN_PORT" ) >/dev/null 2>&1 &
+PIDS+=($!)
+wait_port "$ORIGIN_PORT" "$!" || { echo "[bench] origin did not start"; exit 1; }
+echo "[bench] origin :$ORIGIN_PORT"
+
+# ------------------------------------------- the Shadowsocks server (sing-box)
+# An implementation none of the contestants share code with, so a number here
+# means the wire format and the AEAD path were both exercised.
+SS_PORT=$(freeport)
+cat > "$TMP/ss_server.json" <<EOF
+{
+  "log": {"level": "error"},
+  "inbounds": [{
+    "type": "shadowsocks",
+    "listen": "127.0.0.1",
+    "listen_port": $SS_PORT,
+    "method": "$CIPHER",
+    "password": "$PASSWORD"
+  }],
+  "outbounds": [{"type": "direct"}]
+}
+EOF
+sing-box run -c "$TMP/ss_server.json" >"$TMP/ss_server.log" 2>&1 &
+SS_PID=$!; PIDS+=($SS_PID)
+if ! wait_port "$SS_PORT" "$SS_PID"; then
+  echo "[bench] Shadowsocks server failed to start:"; sed 's/^/    /' "$TMP/ss_server.log"; exit 1
+fi
+echo "[bench] Shadowsocks server :$SS_PORT (${CIPHER}, sing-box)"
+
+# --------------------------------------------------------------- measurement
+# One round of curl through a SOCKS proxy, CONNS connections in flight.
+# Writes "<bytes> <ttfb_s> <total_s>" per connection to $1.
+round() { # $1 outfile  $2 socks port  $3 conns
+  : > "$1"
+  local pids=() i
+  for i in $(seq 1 "$3"); do
+    curl -s -o /dev/null --max-time 120 --socks5-hostname "127.0.0.1:$2" \
+      -w '%{size_download} %{time_starttransfer} %{time_total}\n' \
+      "http://127.0.0.1:$ORIGIN_PORT/blob.bin" >>"$1" 2>/dev/null &
+    pids+=($!)
+  done
+  # Only the curls: a bare `wait` would also block on the servers.
+  wait "${pids[@]}"
+}
+
+# rss_kib <pid>: resident set size in KiB, 0 if the process is gone.
+rss_kib() {
+  ps -o rss= -p "$1" 2>/dev/null | tr -d ' ' | head -1
+}
+
+report_row() { # $1 name  $2 cpu_s  $3 rss_kib  $4 conns  $5..n round files
+  local name=$1 cpu_s=$2 rss=$3 conns=$4; shift 4
+  python3 - "$name" "$cpu_s" "$rss" "$conns" "$SIZE_MB" "$@" <<'PY'
+import statistics, sys
+name, cpu_s, rss, conns = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
+size_mb = float(sys.argv[5])
+speeds, ttfbs = [], []
+for path in sys.argv[6:]:
+    rows = [l.split() for l in open(path) if l.strip()]
+    if not rows:
+        continue
+    # A round's aggregate: total bytes over the slowest stream's wall time.
+    total_bytes = sum(float(r[0]) for r in rows)
+    wall = max(float(r[2]) for r in rows)
+    speeds.append(total_bytes / wall / 1048576 if wall else 0.0)
+    if conns == 1:
+        ttfbs.append(float(rows[0][1]) * 1000)
+mb = statistics.median(speeds) if speeds else 0.0
+gb = size_mb * conns / 1024
+cpu_per_gb = cpu_s / gb if gb else float("nan")
+ttfb = "  %8.1f ms" % statistics.median(ttfbs) if ttfbs else "         -"
+rss_col = "%6.1f MiB RSS" % (rss / 1024) if rss else "           -"
+print("  %-11s %8.1f MB/s%s   %7.2f CPU-s/GB   %s" % (name, mb, ttfb, cpu_per_gb, rss_col))
+PY
+}
+
+# bench_client <name> <socks port> <pid> <conns>
+bench_client() {
+  local name=$1 port=$2 pid=$3 conns=$4 r files=() before after f rss=0 now=0
+  before=$(cpu_seconds "$pid")
+  for r in $(seq 1 "$RUNS"); do
+    f="$TMP/round_${name}_${conns}_${r}.txt"
+    round "$f" "$port" "$conns"
+    files+=("$f")
+    # Sample after each round and keep the peak: memory that grows with
+    # connections shows up here even when throughput looks fine.
+    now=$(rss_kib "$pid"); now=${now:-0}
+    [ "$now" -gt "$rss" ] && rss=$now
+  done
+  after=$(cpu_seconds "$pid")
+  report_row "$name" "$(python3 -c "print($after - $before)")" "$rss" "$conns" "${files[@]}"
+}
+
+# started_ok <name> <pid> <port> <launcher>: a contestant that was installed but
+# would not serve is a FAIL, not a SKIP - silence would read as "comparable".
+started_ok() {
+  if wait_port "$3" "$2"; then return 0; fi
+  echo "  $1: FAIL to start (log tail)"
+  tail -5 "$4" | sed 's/^/    /'
+  return 1
+}
+
+cat > "$TMP/sc.json" <<EOF
+{"listen": "127.0.0.1:PORT",
+ "servers": [{"type": "Shadowsocks", "host": "127.0.0.1", "port": $SS_PORT,
+              "password": "$PASSWORD", "method": "$CIPHER"}]}
+EOF
+
+start_shadowcore() { # $1 socks port  -> sets PID_FILE
+  sed "s/:PORT/:$1/" "$TMP/sc.json" > "$TMP/sc_$1.json"
+  "$SC_BIN" -config "$TMP/sc_$1.json" >"$TMP/sc_$1.log" 2>&1 & echo $!
+}
+
+start_singbox() { # $1 socks port
+  cat > "$TMP/sb_$1.json" <<EOF
+{
+  "log": {"level": "error"},
+  "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": $1}],
+  "outbounds": [{"type": "shadowsocks", "server": "127.0.0.1", "server_port": $SS_PORT,
+                 "method": "$CIPHER", "password": "$PASSWORD"}]
+}
+EOF
+  sing-box run -c "$TMP/sb_$1.json" >"$TMP/sb_$1.log" 2>&1 & echo $!
+}
+
+start_xray() { # $1 socks port
+  cat > "$TMP/xr_$1.json" <<EOF
+{
+  "log": {"loglevel": "error"},
+  "inbounds": [{"listen": "127.0.0.1", "port": $1, "protocol": "socks",
+                "settings": {"udp": false}}],
+  "outbounds": [{"protocol": "shadowsocks", "settings": {"servers": [{
+                  "address": "127.0.0.1", "port": $SS_PORT,
+                  "method": "$CIPHER", "password": "$PASSWORD"}]}}]
+}
+EOF
+  xray -c "$TMP/xr_$1.json" >"$TMP/xr_$1.log" 2>&1 & echo $!
+}
+
+for conns in $CONNS_LIST; do
+  echo
+  echo "[bench] throughput, ${conns} concurrent connection(s), median of ${RUNS}"
+
+  # Baseline: no proxy at all. This is the ceiling the VM's NAT and the origin
+  # allow, so a contestant's number can be read against it instead of in a void.
+  if [ "$conns" = "${CONNS_LIST%% *}" ]; then
+    files=()
+    for r in $(seq 1 "$RUNS"); do
+      f="$TMP/round_direct_${conns}_${r}.txt"
+      : > "$f"
+      pids=()
+      for i in $(seq 1 "$conns"); do
+        curl -s -o /dev/null --max-time 120 \
+          -w '%{size_download} %{time_starttransfer} %{time_total}\n' \
+          "http://127.0.0.1:$ORIGIN_PORT/blob.bin" >>"$f" 2>/dev/null &
+        pids+=($!)
+      done
+      wait "${pids[@]}"
+      files+=("$f")
+    done
+    report_row "direct" 0 0 "$conns" "${files[@]}" | sed 's|CPU-s/GB|CPU-s/GB (no client)|'
+  fi
+
+  for core in ShadowCore Xray sing-box; do
+    case $core in
+      ShadowCore) if [ -z "$SC_BIN" ]; then echo "  ShadowCore: SKIP (not built)"; continue; fi
+                  startfn=start_shadowcore; tag=sc ;;
+      Xray)       if [ "$have_xray" -eq 0 ]; then echo "  Xray:       SKIP (not installed)"; continue; fi
+                  startfn=start_xray; tag=xr ;;
+      sing-box)   startfn=start_singbox; tag=sb ;;
+    esac
+    PORT=$(freeport)
+    PID=$($startfn "$PORT")
+    PIDS+=("$PID")
+    if started_ok "$core" "$PID" "$PORT" "$TMP/${tag}_$PORT.log"; then
+      bench_client "$core" "$PORT" "$PID" "$conns"
+    fi
+    kill "$PID" 2>/dev/null
+  done
+done
+
+echo
+echo "[bench] done. Notes:"
+echo "  - throughput is a median of ${RUNS} rounds; a VM NAT caps it well below"
+echo "    what the kernels can do, so treat the ranking as more informative than"
+echo "    the absolute value, and compare only rows measured in this same run."
+echo "  - CPU-s/GB is the client process only (the 'direct' row has no client)."
+echo "  - Shadowrocket has no row here; see the header for why and what it needs."

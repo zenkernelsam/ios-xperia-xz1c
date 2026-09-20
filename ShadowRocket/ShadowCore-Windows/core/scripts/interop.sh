@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# U1 interop: does the Shadowsocks AEAD wire format interoperate with an
+# implementation that is not this one?
+#
+# The server is Go (no code shared with the kernel), so a pass means the salt,
+# the HKDF subkey, the record boundaries and both nonce counters match what a
+# different SS implementation expects. Two cipher families are covered, which
+# also checks that the method dispatch picks the same primitive on both sides:
+# aes-256-gcm (Go standard library) and chacha20-ietf-poly1305 (x/crypto).
+#
+# Three levels run per method:
+#   - interops_with_the_go_shadowsocks_server: the framing directly
+#   - ss_backend_reaches_the_go_server: through the Shadowsocks backend, so salt
+#     generation and the address header are covered too
+#   - the whole kernel: curl -> SOCKS5 inbound -> Shadowsocks backend -> Go node
+#     (relay mode) -> an HTTP origin, asserted on the response body
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+TMP=$(mktemp -d)
+BIN="$TMP/ss_server"
+cleanup() {
+  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} ${XRPID:-} ${DNSPID:-} 2>/dev/null
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+freeport() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
+wait_port() {
+  for _ in $(seq 1 60); do
+    python3 -c 'import socket,sys;s=socket.socket();sys.exit(0 if s.connect_ex(("127.0.0.1",int(sys.argv[1])))==0 else 1)' "$1" && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+# The load is printed because it is the one thing that makes this gate lie. The
+# full-path checks below drive curl with a timeout, and a box that is running somebody
+# else's benchmark can miss it - which happened twice, and both times the honest reading
+# was "the measurement was taken in a bad window", not "the kernel broke". The timeout
+# is deliberately generous for the same reason: a transient window should cost a slower
+# pass, not a spurious failure that sends the next reader hunting for a bug.
+echo "[interop] load: $(uptime | sed 's/.*averages: //')"
+echo "[interop] build the Go server"
+( cd scripts/interop && go build -o "$BIN" . ) || { echo "  FAIL: go build"; exit 1; }
+cargo build --quiet || { echo "  FAIL: cargo build"; exit 1; }
+
+ORIGIN=$(freeport)
+mkdir -p "$TMP/www"; echo "SHADOWCORE_SS_OK" > "$TMP/www/index.html"
+( cd "$TMP/www" && exec python3 -m http.server "$ORIGIN" >/dev/null 2>&1 ) & HTTP=$!
+wait_port "$ORIGIN" || { echo "  FAIL: origin did not start"; exit 1; }
+
+fail=0
+for METHOD in aes-256-gcm chacha20-ietf-poly1305; do
+  echo "[interop] === $METHOD ==="
+
+  # ---- 1+2: framing and backend, against the echo server -------------------
+  PORT=$(freeport)
+  "$BIN" -method "$METHOD" "$PORT" >"$TMP/server-$METHOD.log" 2>&1 & SRV=$!
+  wait_port "$PORT" || { echo "  FAIL: server did not start"; fail=1; continue; }
+
+  LOG="$TMP/test-$METHOD.log"
+  # Two filters, chosen so this leaves out the tunnel test: that one needs the
+  # relay node below, and against an echo node it would fail for the right
+  # reason (the echo is not a relay).
+  if SHADOWCORE_SS_INTEROP="127.0.0.1:$PORT" SHADOWCORE_SS_METHOD="$METHOD" \
+     cargo test --quiet -- --ignored --nocapture \
+       ss_backend_reaches_the_go_server interops_with_the_go_shadowsocks \
+       >"$LOG" 2>&1; then
+    grep -E '^test result' "$LOG" | sed 's/^/  /' || true
+    echo "  PASS: framing + backend against the Go server"
+    grep -E 'target|echoed' "$TMP/server-$METHOD.log" | sed 's/^/    server: /' || true
+  else
+    echo "  FAIL: framing + backend"
+    cat "$LOG"
+    cat "$TMP/server-$METHOD.log"
+    fail=1
+  fi
+  kill $SRV 2>/dev/null; SRV=
+
+  # ---- 3: the whole kernel over this cipher --------------------------------
+  RELAY=$(freeport)
+  "$BIN" -relay -method "$METHOD" "$RELAY" >"$TMP/relay-$METHOD.log" 2>&1 & RELAY_PID=$!
+  wait_port "$RELAY" || { echo "  FAIL: relay did not start"; fail=1; continue; }
+
+  SCPORT=$(freeport)
+  printf 'listen=127.0.0.1:%s\nserver=Shadowsocks,127.0.0.1,%s,shadowcore-interop,%s\n' \
+    "$SCPORT" "$RELAY" "$METHOD" > "$TMP/sc-$METHOD.txt"
+  target/debug/shadowcore -config "$TMP/sc-$METHOD.txt" >"$TMP/sc-$METHOD.log" 2>&1 & SC=$!
+  wait_port "$SCPORT" || { echo "  FAIL: shadowcore did not start"; cat "$TMP/sc-$METHOD.log"; fail=1; continue; }
+
+  # The same node, driven by the assembled kernel in-process: TUN -> stack ->
+  # F5 stream FSM -> SS AEAD -> Go node -> origin, asserted in the test.
+  # host:port, not a bare port: the tests parse the address. Two tests: one
+  # request end to end, then the same shape repeated, because a single response
+  # going missing is what a flaky run looked like once.
+  if SHADOWCORE_SS_INTEROP="127.0.0.1:$RELAY" SHADOWCORE_SS_METHOD="$METHOD" \
+     SHADOWCORE_STRESS_ROUNDS="40" \
+     cargo test --quiet -- --ignored --nocapture \
+       the_tunnel_reaches stress_small_responses \
+       >"$TMP/tunnel-$METHOD.log" 2>&1; then
+    grep -E '^test result' "$TMP/tunnel-$METHOD.log" | sed 's/^/  /' || true
+    echo "  PASS: the assembled kernel reached an origin through the Go node,"
+    echo "        and 40 more requests arrived intact"
+  else
+    echo "  FAIL: the assembled kernel over SS"
+    cat "$TMP/tunnel-$METHOD.log"
+    fail=1
+  fi
+
+  BODY=$(curl -sS --max-time 30 --socks5-hostname "127.0.0.1:$SCPORT" "http://127.0.0.1:$ORIGIN/" 2>&1)
+  if [ "$BODY" = "SHADOWCORE_SS_OK" ]; then
+    echo "  PASS: curl -> SOCKS5 -> SS AEAD -> Go node -> origin"
+    grep -E 'relay' "$TMP/relay-$METHOD.log" | sed 's/^/    server: /' || true
+  else
+    echo "  FAIL: full path returned '$BODY'"
+    echo "    --- shadowcore ---"; cat "$TMP/sc-$METHOD.log"
+    echo "    --- relay ---"; cat "$TMP/relay-$METHOD.log"
+    fail=1
+  fi
+  kill $RELAY_PID $SC 2>/dev/null; RELAY_PID=; SC=
+done
+
+# ---- U2: the Trojan request framing ---------------------------------------
+echo "[interop] === trojan ==="
+TPORT=$(freeport)
+"$BIN" -trojan "$TPORT" >"$TMP/trojan.log" 2>&1 & TROJAN=$!
+if wait_port "$TPORT"; then
+  if SHADOWCORE_TROJAN_INTEROP="127.0.0.1:$TPORT" \
+     cargo test --quiet trojan_backend_reaches -- --ignored --nocapture \
+       >"$TMP/trojan-test.log" 2>&1; then
+    grep -E '^test result' "$TMP/trojan-test.log" | sed 's/^/  /' || true
+    echo "  PASS: Trojan framing against the Go node"
+    grep -E 'trojan target' "$TMP/trojan.log" | sed 's/^/    node: /' || true
+  else
+    echo "  FAIL: Trojan framing"
+    cat "$TMP/trojan-test.log" "$TMP/trojan.log"
+    fail=1
+  fi
+else
+  echo "  FAIL: trojan node did not start"
+  fail=1
+fi
+kill $TROJAN 2>/dev/null; TROJAN=
+
+# The same request through the whole kernel: the config names Trojan, so the
+# registry builds it and the relay drives it.
+TRELAY=$(freeport)
+"$BIN" -trojan -relay "$TRELAY" >"$TMP/trojan-relay.log" 2>&1 & TROJAN_RELAY=$!
+if wait_port "$TRELAY"; then
+  TSC=$(freeport)
+  printf 'listen=127.0.0.1:%s\nserver=Trojan,127.0.0.1,%s,shadowcore-trojan\n' \
+    "$TSC" "$TRELAY" > "$TMP/trojan-sc.txt"
+  target/debug/shadowcore -config "$TMP/trojan-sc.txt" >"$TMP/trojan-sc.log" 2>&1 & TSC_PID=$!
+  if wait_port "$TSC"; then
+    TBODY=$(curl -sS --max-time 30 --socks5-hostname "127.0.0.1:$TSC" "http://127.0.0.1:$ORIGIN/" 2>&1)
+    if [ "$TBODY" = "SHADOWCORE_SS_OK" ]; then
+      echo "  PASS: curl -> SOCKS5 -> Trojan -> Go node -> origin"
+      grep -E 'relay' "$TMP/trojan-relay.log" | sed 's/^/    node: /' || true
+    else
+      echo "  FAIL: Trojan full path returned '$TBODY'"
+      cat "$TMP/trojan-sc.log" "$TMP/trojan-relay.log"
+      fail=1
+    fi
+  else
+    echo "  FAIL: shadowcore (trojan) did not start"; cat "$TMP/trojan-sc.log"; fail=1
+  fi
+  kill $TSC_PID 2>/dev/null; TSC_PID=
+else
+  echo "  FAIL: trojan relay did not start"; fail=1
+fi
+kill $TROJAN_RELAY 2>/dev/null; TROJAN_RELAY=
+
+# ---- U2: the same request inside TLS, with the node's certificate pinned ----
+echo "[interop] === trojan over TLS ==="
+TTLS=$(freeport)
+TDER="$TMP/trojan.der"
+"$BIN" -trojan -tls-cert "$TDER" "$TTLS" >"$TMP/trojan-tls.log" 2>&1 & TROJAN_TLS=$!
+if wait_port "$TTLS"; then
+  if [ -s "$TDER" ]; then
+    if SHADOWCORE_TROJAN_TLS_INTEROP="127.0.0.1:$TTLS" SHADOWCORE_TROJAN_TLS_CERT="$TDER" \
+       cargo test --quiet trojan_over_tls_reaches -- --ignored --nocapture \
+         >"$TMP/trojan-tls-test.log" 2>&1; then
+      grep -E '^test result' "$TMP/trojan-tls-test.log" | sed 's/^/  /' || true
+      echo "  PASS: Trojan over TLS with a pinned certificate"
+    else
+      echo "  FAIL: Trojan over TLS"
+      cat "$TMP/trojan-tls-test.log" "$TMP/trojan-tls.log"
+      fail=1
+    fi
+
+    # And through the kernel, so the config plumbing for tls/sni/cert is
+    # exercised rather than only the backend. A *relay* node, and its own
+    # certificate to pin: the echo node above would echo the request back.
+    TDER2="$TMP/trojan-relay.der"
+    TTLSR=$(freeport)
+    "$BIN" -trojan -relay -tls-cert "$TDER2" "$TTLSR" >"$TMP/trojan-tls-relay.log" 2>&1 & TTLS_RELAY=$!
+    if wait_port "$TTLSR" && [ -s "$TDER2" ]; then
+      TTLSC=$(freeport)
+      printf 'listen=127.0.0.1:%s\nserver=Trojan,127.0.0.1,%s,shadowcore-trojan,,,tls\nsni=shadowcore.test\ncert=%s\n' \
+        "$TTLSC" "$TTLSR" "$TDER2" > "$TMP/trojan-tls-sc.txt"
+      target/debug/shadowcore -config "$TMP/trojan-tls-sc.txt" >"$TMP/trojan-tls-sc.log" 2>&1 & TTLS_PID=$!
+      if wait_port "$TTLSC"; then
+        # The inbound relay is one thread per direction, and a TLS session owns
+        # both: a blocking read in one thread would hold the session while the
+        # other waited to write. The relay therefore hands such a backend to the
+        # poll loop, which interleaves the directions on one thread. This is the
+        # assertion that the whole chain - SOCKS5 in, TLS out, pinned cert -
+        # carries a body, not just a handshake.
+        TLBODY=$(curl -sS --max-time 30 --socks5-hostname "127.0.0.1:$TTLSC" "http://127.0.0.1:$ORIGIN/" 2>&1)
+        if [ "$TLBODY" = "SHADOWCORE_SS_OK" ]; then
+          echo "  PASS: curl -> SOCKS5 -> Trojan over TLS -> Go node -> origin"
+        else
+          echo "  FAIL: Trojan-over-TLS full path returned '$TLBODY'"
+          cat "$TMP/trojan-tls-sc.log" "$TMP/trojan-tls-relay.log"
+          fail=1
+        fi
+      else
+        echo "  FAIL: shadowcore (trojan tls) did not start"; cat "$TMP/trojan-tls-sc.log"; fail=1
+      fi
+      kill $TTLS_PID 2>/dev/null; TTLS_PID=
+    else
+      echo "  FAIL: TLS relay node did not start"
+      cat "$TMP/trojan-tls-relay.log"
+      fail=1
+    fi
+    kill $TTLS_RELAY 2>/dev/null; TTLS_RELAY=
+  else
+    echo "  FAIL: the node did not write its certificate"
+    cat "$TMP/trojan-tls.log"
+    fail=1
+  fi
+else
+  echo "  FAIL: TLS trojan node did not start"
+  fail=1
+fi
+kill $TROJAN_TLS 2>/dev/null; TROJAN_TLS=
+
+# ---- U2: VMess and VLESS, against an implementation this project did not write ----
+#
+# The peer here is Xray rather than the Go node above, and that is deliberate.
+# These two protocols carry their own crypto, so a server written from the same
+# notes as the client would agree with a shared misunderstanding and prove
+# nothing. Xray is a production implementation nobody here wrote, which makes a
+# body arriving through it evidence about the wire format rather than evidence
+# that our own notes are self-consistent.
+#
+# It is a peer, not a dependency: nothing under core/ links or imports it. If it
+# is not installed the section says so out loud, because a silent pass would read
+# as a verified protocol.
+echo "[interop] === vmess / vless (peer: Xray) ==="
+if command -v xray >/dev/null; then
+  UUID="de305d54-75b4-431b-adb2-eb6b9e546014"
+  for PROTO in vless vmess; do
+    NPORT=$(freeport)
+    if [ "$PROTO" = "vless" ]; then
+      SETTINGS="{\"clients\":[{\"id\":\"$UUID\"}],\"decryption\":\"none\"}"
+      ENVVAR=SHADOWCORE_VLESS_INTEROP
+      FILTER=vless_carries
+    else
+      SETTINGS="{\"clients\":[{\"id\":\"$UUID\",\"alterId\":0}]}"
+      ENVVAR=SHADOWCORE_VMESS_INTEROP
+      FILTER=vmess_carries
+    fi
+    printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"%s","settings":%s}],"outbounds":[{"protocol":"freedom"}]}\n' \
+      "$NPORT" "$PROTO" "$SETTINGS" > "$TMP/xr-$PROTO.json"
+    xray -c "$TMP/xr-$PROTO.json" >"$TMP/xr-$PROTO.log" 2>&1 & XRPID=$!
+    if wait_port "$NPORT"; then
+      # The node dials the origin through its own freedom outbound, so the test
+      # drives one request up and reads the body back down - both directions, no
+      # curl, and no shortcut around the framing.
+      if env "$ENVVAR=127.0.0.1:$NPORT" SHADOWCORE_INTEROP_UUID="$UUID" \
+             SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+             cargo test --quiet -- --ignored --nocapture "$FILTER" \
+               >"$TMP/$PROTO-test.log" 2>&1; then
+        grep -E '^test result' "$TMP/$PROTO-test.log" | sed 's/^/  /' || true
+        echo "  PASS: $PROTO carried a request up and a body back through Xray"
+      else
+        echo "  FAIL: $PROTO against Xray"
+        cat "$TMP/$PROTO-test.log" "$TMP/xr-$PROTO.log"
+        fail=1
+      fi
+    else
+      echo "  FAIL: the xray $PROTO inbound did not start"
+      tail -5 "$TMP/xr-$PROTO.log"
+      fail=1
+    fi
+    kill $XRPID 2>/dev/null; XRPID=
+  done
+else
+  echo "  SKIP: xray is not installed - VMess/VLESS interop is NOT verified"
+fi
+
+# ---- U3: a real DNS resolution, against the Go node -------------------------
+#
+# The node writes its replies out by hand, so this is the same kind of evidence the
+# other sections give: the wire format matched a second implementation rather than one
+# library agreeing with itself. The whole path is real - a UDP socket, a query, a
+# reply read back, a question echoed and a compression pointer followed - and the
+# node's log shows a single answered query, which is what proves the second ask was
+# served from the cache.
+echo "[interop] === dns ==="
+DPORT=$(freeport)
+"$BIN" -dns "$DPORT" >"$TMP/dns.log" 2>&1 & DNSPID=$!
+if wait_port "$DPORT"; then
+  if SHADOWCORE_DNS_INTEROP="127.0.0.1:$DPORT" SHADOWCORE_DNS_NAME="shadowcore.test" \
+     SHADOWCORE_DNS_ANSWER="203.0.113.9" \
+     cargo test --quiet -- --ignored --nocapture resolves_through_the_go_dns_node \
+       >"$TMP/dns-test.log" 2>&1; then
+    grep -E '^test result' "$TMP/dns-test.log" | sed 's/^/  /' || true
+    echo "  PASS: a name resolved over a real UDP socket through the Go node"
+    grep -E 'dns:' "$TMP/dns.log" | sed 's/^/    node: /' || true
+  else
+    echo "  FAIL: DNS resolution against the Go node"
+    cat "$TMP/dns-test.log" "$TMP/dns.log"
+    fail=1
+  fi
+else
+  echo "  FAIL: the DNS node did not start"
+  tail -5 "$TMP/dns.log"
+  fail=1
+fi
+kill $DNSPID 2>/dev/null; DNSPID=
+
+if [ $fail -eq 0 ]; then
+  echo "[interop] ALL PASS"
+else
+  echo "[interop] FAILURES"
+fi
+exit $fail

@@ -1,0 +1,16 @@
+# build artifacts
+/shadowcore
+/shadowcore.exe
+*.test
+*.out
+
+# local
+config.json
+
+# Windows-only tools, caches, build products, and verification logs.
+/.tools/
+/core/target/
+/core/artifacts/
+__pycache__/
+*.pyc
+*.log
