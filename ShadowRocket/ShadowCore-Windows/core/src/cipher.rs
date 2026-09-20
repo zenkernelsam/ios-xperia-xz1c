@@ -1,0 +1,1739 @@
+//! F7 dispatch + U1 ciphers.
+//!
+//! §2.8: the author does not pick a cipher by name at the call site. A method
+//! carries a small integer id and a single switch turns it into a concrete
+//! implementation, with the nonce advanced after every operation. That shape
+//! keeps the hot path branch-predictable and makes adding a cipher a one-row
+//! change instead of a core edit.
+//!
+//! The primitives are RustCrypto's (the author links libsodium for the same
+//! algorithms); the dispatch, the nonce machinery and the Shadowsocks framing
+//! on top are ours.
+
+/// Method ids, as observed in the binary's dispatch table.
+///
+/// Ids 0x23/0x25/0x26 are the author's internal variants and keep their
+/// single-character names. Ids 0x21/0x22 are not in the observed table: the
+/// 128/192-bit AES variants are named by config, so they get free ids here.
+pub mod method {
+    /// `aes-128-gcm`. Not an observed id - selected by name.
+    pub const AES_128_GCM: u8 = 0x21;
+    /// `aes-192-gcm`. Not an observed id - selected by name.
+    pub const AES_192_GCM: u8 = 0x22;
+    /// Internal variant "#".
+    pub const INTERNAL_HASH: u8 = 0x23;
+    /// Internal variant "%".
+    pub const INTERNAL_PERCENT: u8 = 0x25;
+    /// Internal variant "&".
+    pub const INTERNAL_AMP: u8 = 0x26;
+    /// `aes-256-gcm`, the id the binary switches on.
+    pub const AES_256_GCM: u8 = 0x27;
+    /// `chacha20-ietf-poly1305`.
+    pub const CHACHA20_POLY1305: u8 = 0x28;
+    /// Second id for the same cipher family.
+    pub const CHACHA20_POLY1305_ALT: u8 = 0x29;
+    /// `aez-384`.
+    pub const AEZ_384: u8 = 0x2A;
+    /// `lea-128-gcm`.
+    pub const LEA_128_GCM: u8 = 0x2B;
+    /// `lea-192-gcm`.
+    pub const LEA_192_GCM: u8 = 0x2C;
+    /// `lea-256-gcm`.
+    pub const LEA_256_GCM: u8 = 0x2D;
+    /// `rabbit128-poly1305`.
+    pub const RABBIT128_POLY1305: u8 = 0x2E;
+    /// `deoxys-ii-256`.
+    pub const DEOXYS_II_256: u8 = 0x2F;
+    /// Shadowsocks `none`: the identity transform.
+    pub const NONE: u8 = 0x00;
+}
+
+/// An authenticated cipher, one direction.
+///
+/// `seal`/`open` are the Shadowsocks hot path and use no associated data,
+/// which is what the writer does (`NULL, 0` for the AAD arguments); the
+/// `_aad` forms exist so that path is the same code the known-answer vectors
+/// exercise rather than a second, untested one.
+pub trait Aead: Send + Sync {
+    /// Key length this algorithm requires.
+    fn key_len(&self) -> usize;
+    /// Bytes of nonce (IV) consumed per message.
+    fn nonce_len(&self) -> usize;
+    /// Authentication tag length appended to the ciphertext.
+    fn tag_len(&self) -> usize;
+
+    /// Encrypt, authenticating `aad`; the tag is appended to the ciphertext.
+    fn seal_aad(&self, nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String>;
+    /// Verify and decrypt. `None` means the tag did not match.
+    fn open_aad(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Option<Vec<u8>>, String>;
+
+    fn seal(&self, nonce: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        self.seal_aad(nonce, b"", plaintext)
+    }
+
+    fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        self.open_aad(nonce, b"", ciphertext)
+    }
+
+    /// Encrypt `buf` in place, writing the tag to `tag`. The allocating default
+    /// keeps the test ciphers simple.
+    fn seal_detached(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &mut [u8],
+    ) -> Result<(), String> {
+        let out = self.seal_aad(nonce, aad, buf)?;
+        let split = out.len() - tag.len();
+        buf.copy_from_slice(&out[..split]);
+        tag.copy_from_slice(&out[split..]);
+        Ok(())
+    }
+
+    /// Decrypt `buf` in place using `tag`. `false` means the tag did not match.
+    ///
+    /// The record path calls this per record; an implementation that avoids the
+    /// allocating `open_aad` keeps the steady state free of allocation, which
+    /// is what the author's in-place cipher call does.
+    fn open_detached(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<bool, String> {
+        let mut joined = Vec::with_capacity(buf.len() + tag.len());
+        joined.extend_from_slice(buf);
+        joined.extend_from_slice(tag);
+        match self.open_aad(nonce, aad, &joined)? {
+            Some(plain) => {
+                buf.copy_from_slice(&plain);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Decrypt `buf` = ciphertext||tag in place, returning the plaintext length.
+    /// `None` means the tag did not match.
+    ///
+    /// This is the shape a record already sits in on the wire, so an engine that
+    /// verifies without first prying the tag off avoids a copy per record; the
+    /// default splits them and goes through `open_detached`.
+    fn open_in_place(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, String> {
+        let tag_len = self.tag_len();
+        if buf.len() < tag_len {
+            return Err("buffer is shorter than its tag".into());
+        }
+        let body = buf.len() - tag_len;
+        let (b, t) = buf.split_at_mut(body);
+        match self.open_detached(nonce, aad, b, t)? {
+            true => Ok(Some(body)),
+            false => Ok(None),
+        }
+    }
+}
+
+/// The identity transform, used by the Shadowsocks `none` method.
+///
+/// It is a real method name rather than a placeholder, but it authenticates
+/// nothing, so it must never be selected for traffic that needs confidentiality.
+pub struct Plain;
+
+impl Aead for Plain {
+    fn key_len(&self) -> usize {
+        0
+    }
+    fn nonce_len(&self) -> usize {
+        0
+    }
+    fn tag_len(&self) -> usize {
+        0
+    }
+    fn seal_aad(&self, _nonce: &[u8], _aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(plaintext.to_vec())
+    }
+    fn open_aad(
+        &self,
+        _nonce: &[u8],
+        _aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        Ok(Some(ciphertext.to_vec()))
+    }
+}
+
+/// The real AEADs, over RustCrypto primitives.
+///
+/// Kept as the second, independent implementation: the bench below compares it
+/// against the engine that actually ships, and agreement between two unrelated
+/// libraries is a stronger statement than either one passing its own tests.
+#[cfg(test)]
+mod rustcrypto {
+    use super::Aead;
+    // `aead` is re-exported by these crates, so it is not a direct dependency.
+    // `AeadInPlace` is deprecated in aead 0.6 in favour of `AeadInOut`, but it
+    // is the one whose detached calls work on a plain slice, which is what keeps
+    // the record path allocation free.
+    #[allow(deprecated)]
+    use aes_gcm::aead::{
+        Aead as _, AeadCore, AeadInPlace, Key, KeyInit, KeySizeUser, Nonce, Payload, Tag,
+    };
+    use aes_gcm::{Aes128Gcm, Aes256Gcm};
+    use chacha20poly1305::ChaCha20Poly1305;
+
+    macro_rules! aead_impl {
+        ($name:ident, $cipher:ty) => {
+            pub struct $name {
+                inner: $cipher,
+            }
+
+            impl $name {
+                pub fn new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+                    let inner = <$cipher>::new_from_slice(key)
+                        .map_err(|_| format!("needs a {}-byte key", key_len::<$cipher>()))?;
+                    Ok(Box::new($name { inner }))
+                }
+            }
+
+            impl Aead for $name {
+                fn key_len(&self) -> usize {
+                    key_len::<$cipher>()
+                }
+                fn nonce_len(&self) -> usize {
+                    nonce_len::<$cipher>()
+                }
+                fn tag_len(&self) -> usize {
+                    tag_len::<$cipher>()
+                }
+
+                fn seal_aad(
+                    &self,
+                    nonce: &[u8],
+                    aad: &[u8],
+                    plaintext: &[u8],
+                ) -> Result<Vec<u8>, String> {
+                    // The turbofish picks the borrowing conversion; without
+                    // it inference chooses the by-value one and copies.
+                    let n = <&Nonce<$cipher>>::try_from(nonce)
+                        .map_err(|_| format!("needs a {}-byte nonce", nonce_len::<$cipher>()))?;
+                    self.inner
+                        .encrypt(
+                            n,
+                            Payload {
+                                msg: plaintext,
+                                aad,
+                            },
+                        )
+                        .map_err(|e| e.to_string())
+                }
+
+                /// Encrypt `buf` in place, writing the tag to `tag`: the write
+                /// path's counterpart to `open_detached`, and the reason a
+                /// stream of records costs no allocation.
+                #[allow(deprecated)]
+                fn seal_detached(
+                    &self,
+                    nonce: &[u8],
+                    aad: &[u8],
+                    buf: &mut [u8],
+                    tag: &mut [u8],
+                ) -> Result<(), String> {
+                    let n = <&Nonce<$cipher>>::try_from(nonce)
+                        .map_err(|_| format!("needs a {}-byte nonce", nonce_len::<$cipher>()))?;
+                    let out = self
+                        .inner
+                        .encrypt_in_place_detached(n, aad, buf)
+                        .map_err(|e| e.to_string())?;
+                    if tag.len() != out.len() {
+                        return Err(format!(
+                            "tag buffer is {} bytes, expected {}",
+                            tag.len(),
+                            out.len()
+                        ));
+                    }
+                    tag.copy_from_slice(&out);
+                    Ok(())
+                }
+
+                fn open_aad(
+                    &self,
+                    nonce: &[u8],
+                    aad: &[u8],
+                    ciphertext: &[u8],
+                ) -> Result<Option<Vec<u8>>, String> {
+                    if ciphertext.len() < self.tag_len() {
+                        return Err("ciphertext is shorter than its tag".into());
+                    }
+                    // The turbofish picks the borrowing conversion; without
+                    // it inference chooses the by-value one and copies.
+                    let n = <&Nonce<$cipher>>::try_from(nonce)
+                        .map_err(|_| format!("needs a {}-byte nonce", nonce_len::<$cipher>()))?;
+                    match self.inner.decrypt(
+                        n,
+                        Payload {
+                            msg: ciphertext,
+                            aad,
+                        },
+                    ) {
+                        Ok(plain) => Ok(Some(plain)),
+                        // A tag mismatch is a normal outcome on a hostile or
+                        // damaged link, not an internal error.
+                        Err(_) => Ok(None),
+                    }
+                }
+
+                /// The in-place call the record path uses: no second buffer,
+                /// which is what keeps a stream of records allocation free.
+                ///
+                /// `decrypt_in_place_detached` is deprecated in aead 0.6 in
+                /// favour of an `InOutBuf` API, but it is the one that works on
+                /// a plain slice.
+                #[allow(deprecated)]
+                fn open_detached(
+                    &self,
+                    nonce: &[u8],
+                    aad: &[u8],
+                    buf: &mut [u8],
+                    tag: &[u8],
+                ) -> Result<bool, String> {
+                    let n = <&Nonce<$cipher>>::try_from(nonce)
+                        .map_err(|_| format!("needs a {}-byte nonce", nonce_len::<$cipher>()))?;
+                    let t = <&Tag<$cipher>>::try_from(tag).map_err(|_| {
+                        format!(
+                            "tag is {} bytes, expected {}",
+                            tag.len(),
+                            tag_len::<$cipher>()
+                        )
+                    })?;
+                    match self.inner.decrypt_in_place_detached(n, aad, buf, t) {
+                        Ok(()) => Ok(true),
+                        Err(_) => Ok(false),
+                    }
+                }
+            }
+        };
+    }
+
+    aead_impl!(Aes128GcmCipher, Aes128Gcm);
+    aead_impl!(Aes256GcmCipher, Aes256Gcm);
+    aead_impl!(ChaCha20Cipher, ChaCha20Poly1305);
+
+    fn key_len<C: KeySizeUser>() -> usize {
+        core::mem::size_of::<Key<C>>()
+    }
+    fn nonce_len<C: AeadCore>() -> usize {
+        core::mem::size_of::<Nonce<C>>()
+    }
+    fn tag_len<C: AeadCore>() -> usize {
+        core::mem::size_of::<Tag<C>>()
+    }
+}
+
+/// The engine the shipped ciphers use: `ring`.
+///
+/// Fidelity, not taste. The author's engine links libsodium's armcrypto paths,
+/// so the same-cipher comparison in the benchmark is only fair if our side runs
+/// the hardware instructions too. Measured on this machine, ring's AES-256-GCM
+/// and ChaCha20-Poly1305 are about 1.8x the pure-Rust implementations the
+/// dispatch table first pointed at - see `bench_aead_throughput_against_ring`,
+/// which is the evidence for that claim and how to re-check it.
+mod ring_aead {
+    use super::Aead;
+    use ::ring::aead::{
+        Aad, Algorithm, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
+    };
+
+    /// The nonce length every AEAD here uses (both families are 96-bit).
+    const NONCE_LEN: usize = 12;
+
+    pub struct RingCipher {
+        key: LessSafeKey,
+        name: &'static str,
+        key_len: usize,
+    }
+
+    impl RingCipher {
+        fn new(alg: &'static Algorithm, name: &'static str, key: &[u8]) -> Result<Self, String> {
+            let key_len = alg.key_len();
+            if key.len() != key_len {
+                return Err(format!(
+                    "{name} needs a {key_len}-byte key, got {}",
+                    key.len()
+                ));
+            }
+            let unbound =
+                UnboundKey::new(alg, key).map_err(|_| format!("{name} rejected the key"))?;
+            Ok(RingCipher {
+                key: LessSafeKey::new(unbound),
+                name,
+                key_len,
+            })
+        }
+
+        fn nonce(&self, n: &[u8]) -> Result<Nonce, String> {
+            Nonce::try_assume_unique_for_key(n).map_err(|_| {
+                format!(
+                    "{} needs a {NONCE_LEN}-byte nonce, got {}",
+                    self.name,
+                    n.len()
+                )
+            })
+        }
+    }
+
+    impl Aead for RingCipher {
+        fn key_len(&self) -> usize {
+            self.key_len
+        }
+        fn nonce_len(&self) -> usize {
+            NONCE_LEN
+        }
+        fn tag_len(&self) -> usize {
+            self.key.algorithm().tag_len()
+        }
+
+        fn seal_aad(&self, nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+            let mut out = plaintext.to_vec();
+            let tag = self
+                .key
+                .seal_in_place_separate_tag(self.nonce(nonce)?, Aad::from(aad), &mut out)
+                .map_err(|_| format!("{} seal failed", self.name))?;
+            out.extend_from_slice(tag.as_ref());
+            Ok(out)
+        }
+
+        fn open_aad(
+            &self,
+            nonce: &[u8],
+            aad: &[u8],
+            ciphertext: &[u8],
+        ) -> Result<Option<Vec<u8>>, String> {
+            let mut buf = ciphertext.to_vec();
+            match self
+                .key
+                .open_in_place(self.nonce(nonce)?, Aad::from(aad), &mut buf)
+            {
+                Ok(plain) => {
+                    // Read the length before the buffer is borrowed again.
+                    let n = plain.len();
+                    buf.truncate(n);
+                    Ok(Some(buf))
+                }
+                // A tag mismatch is a normal outcome on a hostile link.
+                Err(_) => Ok(None),
+            }
+        }
+
+        fn seal_detached(
+            &self,
+            nonce: &[u8],
+            aad: &[u8],
+            buf: &mut [u8],
+            tag: &mut [u8],
+        ) -> Result<(), String> {
+            let produced = self
+                .key
+                .seal_in_place_separate_tag(self.nonce(nonce)?, Aad::from(aad), buf)
+                .map_err(|_| format!("{} seal failed", self.name))?;
+            let produced = produced.as_ref();
+            if produced.len() != tag.len() {
+                return Err(format!(
+                    "{} produced a {}-byte tag, the caller reserved {}",
+                    self.name,
+                    produced.len(),
+                    tag.len()
+                ));
+            }
+            tag.copy_from_slice(produced);
+            Ok(())
+        }
+
+        fn open_in_place(
+            &self,
+            nonce: &[u8],
+            aad: &[u8],
+            buf: &mut [u8],
+        ) -> Result<Option<usize>, String> {
+            match self
+                .key
+                .open_in_place(self.nonce(nonce)?, Aad::from(aad), buf)
+            {
+                Ok(plain) => Ok(Some(plain.len())),
+                Err(_) => Ok(None),
+            }
+        }
+    }
+
+    pub fn aes128gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+        Ok(Box::new(RingCipher::new(&AES_128_GCM, "aes-128-gcm", key)?))
+    }
+    pub fn aes256gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+        Ok(Box::new(RingCipher::new(&AES_256_GCM, "aes-256-gcm", key)?))
+    }
+    pub fn chacha20_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+        Ok(Box::new(RingCipher::new(
+            &CHACHA20_POLY1305,
+            "chacha20-ietf-poly1305",
+            key,
+        )?))
+    }
+}
+
+fn plain_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    Ok(Box::new(Plain))
+}
+
+fn aes128gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    ring_aead::aes128gcm_new(key)
+}
+fn aes192gcm_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    // `ring` has no AES-192-GCM, and the pure-Rust engine we moved away from is
+    // the only alternative in the tree, where the 192-bit alias is not exported
+    // either. Adding a second engine for one method would cost more than it
+    // buys, so this says what is missing instead of pretending to be a stub.
+    Err("aes-192-gcm is unavailable: the AES engine in use (ring) has no 192-bit GCM".into())
+}
+fn aes256gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    ring_aead::aes256gcm_new(key)
+}
+fn chacha20_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    ring_aead::chacha20_new(key)
+}
+
+/// Not wired to an implementation yet.
+fn pending(name: &'static str) -> Result<Box<dyn Aead>, String> {
+    Err(format!("cipher {name} is not implemented yet"))
+}
+fn aez384_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    pending("aez-384")
+}
+fn lea_gcm_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    pending("lea-gcm")
+}
+fn rabbit_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    pending("rabbit128-poly1305")
+}
+fn deoxys_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    pending("deoxys-ii-256")
+}
+fn internal_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    pending("internal variant")
+}
+
+/// Builds a cipher for a key. A row of the dispatch table.
+pub type Ctor = fn(key: &[u8]) -> Result<Box<dyn Aead>, String>;
+
+/// A dispatch row: method id, canonical name, constructor.
+pub type Row = (u8, &'static str, Ctor);
+
+/// Every method the SS family needs; the ids marked in `method` as unobserved
+/// are selected by config name.
+///
+/// Adding a cipher is one row here; nothing else in the core changes.
+pub static TABLE: &[Row] = &[
+    (method::NONE, "none", plain_new),
+    (method::AES_128_GCM, "aes-128-gcm", aes128gcm_new),
+    (method::AES_192_GCM, "aes-192-gcm", aes192gcm_new),
+    (method::AES_256_GCM, "aes-256-gcm", aes256gcm_new),
+    (
+        method::CHACHA20_POLY1305,
+        "chacha20-ietf-poly1305",
+        chacha20_new,
+    ),
+    (
+        method::CHACHA20_POLY1305_ALT,
+        "chacha20-ietf-poly1305",
+        chacha20_new,
+    ),
+    (method::INTERNAL_HASH, "#", internal_new),
+    (method::INTERNAL_PERCENT, "%", internal_new),
+    (method::INTERNAL_AMP, "&", internal_new),
+    (method::AEZ_384, "aez-384", aez384_new),
+    (method::LEA_128_GCM, "lea-128-gcm", lea_gcm_new),
+    (method::LEA_192_GCM, "lea-192-gcm", lea_gcm_new),
+    (method::LEA_256_GCM, "lea-256-gcm", lea_gcm_new),
+    (method::RABBIT128_POLY1305, "rabbit128-poly1305", rabbit_new),
+    (method::DEOXYS_II_256, "deoxys-ii-256", deoxys_new),
+];
+
+/// The key (and therefore salt) length a Shadowsocks method uses.
+///
+/// Deriving the master key needs this before any cipher exists, so it cannot be
+/// asked of an instance. It is the Shadowsocks method table, nothing more.
+pub fn key_len_for(method: &str) -> Option<usize> {
+    match method.to_ascii_lowercase().as_str() {
+        "aes-128-gcm" => Some(16),
+        "aes-192-gcm" => Some(24),
+        "aes-256-gcm" => Some(32),
+        "chacha20-ietf-poly1305" | "chacha20-poly1305" => Some(32),
+        _ => None,
+    }
+}
+
+/// Find a row by method id.
+pub fn row(id: u8) -> Option<&'static Row> {
+    TABLE.iter().find(|(m, _, _)| *m == id)
+}
+
+/// Find a row by the name a config would use.
+pub fn row_by_name(name: &str) -> Option<&'static Row> {
+    TABLE.iter().find(|(_, n, _)| n.eq_ignore_ascii_case(name))
+}
+
+/// Find a row by method id in a caller-supplied table.
+pub fn row_in<'a>(table: &'a [Row], id: u8) -> Option<&'a Row> {
+    table.iter().find(|(m, _, _)| *m == id)
+}
+
+/// One direction of a connection: a cipher plus the running nonce.
+///
+/// The author advances the nonce with a call of its own after every
+/// encryption/decryption, so the counter lives here rather than in the cipher.
+pub struct Dispatch {
+    aead: Box<dyn Aead>,
+    /// Current nonce: the IV from the handshake, incremented in place after
+    /// every operation. Appending a counter would make the nonce longer than
+    /// the cipher accepts, and incrementing is what the author does.
+    nonce: Vec<u8>,
+    counter: u64,
+    tag_len: usize,
+}
+
+impl Dispatch {
+    /// Build from a method id and key material.
+    pub fn new(id: u8, key: &[u8]) -> Result<Dispatch, String> {
+        Dispatch::with_table(TABLE, id, key)
+    }
+
+    /// Build by the method name a config uses.
+    pub fn by_name(name: &str, key: &[u8]) -> Result<Dispatch, String> {
+        let (id, _, _) =
+            *row_by_name(name).ok_or_else(|| format!("unknown cipher method {name:?}"))?;
+        Dispatch::new(id, key)
+    }
+
+    /// Same, against a caller-supplied table (the extension point).
+    pub fn with_table(table: &[Row], id: u8, key: &[u8]) -> Result<Dispatch, String> {
+        let (_, name, ctor) =
+            row_in(table, id).ok_or_else(|| format!("unknown cipher method id 0x{id:02x}"))?;
+        let aead = ctor(key).map_err(|e| format!("{name}: {e}"))?;
+        if key.len() != aead.key_len() {
+            return Err(format!(
+                "{name}: key is {} bytes, expected {}",
+                key.len(),
+                aead.key_len()
+            ));
+        }
+        let tag_len = aead.tag_len();
+        let nonce = vec![0u8; aead.nonce_len()];
+        Ok(Dispatch {
+            nonce,
+            counter: 0,
+            tag_len,
+            aead,
+        })
+    }
+
+    /// Set the IV taken from the handshake.
+    pub fn set_iv(&mut self, iv: &[u8]) -> Result<(), String> {
+        if iv.len() != self.nonce.len() {
+            return Err(format!(
+                "iv is {} bytes, expected {}",
+                iv.len(),
+                self.nonce.len()
+            ));
+        }
+        self.nonce.copy_from_slice(iv);
+        Ok(())
+    }
+
+    pub fn tag_len(&self) -> usize {
+        self.tag_len
+    }
+
+    /// Messages processed so far.
+    pub fn counter(&self) -> u64 {
+        self.counter
+    }
+
+    /// The nonce the next message will use.
+    pub fn nonce(&self) -> &[u8] {
+        &self.nonce
+    }
+
+    /// Encrypt one message and advance the nonce.
+    pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let out = self.aead.seal(&self.nonce, plaintext)?;
+        ss::inc_nonce(&mut self.nonce);
+        self.counter = self.counter.wrapping_add(1);
+        Ok(out)
+    }
+
+    /// Encrypt in place under the current nonce and advance it.
+    pub fn seal_detached(&mut self, buf: &mut [u8], tag: &mut [u8]) -> Result<(), String> {
+        self.aead.seal_detached(&self.nonce, b"", buf, tag)?;
+        ss::inc_nonce(&mut self.nonce);
+        self.counter = self.counter.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Decrypt in place under the current nonce, advancing it only on success.
+    pub fn open_detached(&mut self, buf: &mut [u8], tag: &[u8]) -> Result<bool, String> {
+        match self.aead.open_detached(&self.nonce, b"", buf, tag)? {
+            true => {
+                ss::inc_nonce(&mut self.nonce);
+                self.counter = self.counter.wrapping_add(1);
+                Ok(true)
+            }
+            false => Ok(false),
+        }
+    }
+
+    /// Decrypt `ciphertext || tag` in place, returning the plaintext length.
+    ///
+    /// Same nonce discipline as `open_detached`: a record that fails
+    /// authentication must not consume a nonce.
+    pub fn open_in_place(&mut self, record: &mut [u8]) -> Result<Option<usize>, String> {
+        match self.aead.open_in_place(&self.nonce, b"", record)? {
+            Some(n) => {
+                ss::inc_nonce(&mut self.nonce);
+                self.counter = self.counter.wrapping_add(1);
+                Ok(Some(n))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Decrypt one message and advance the nonce. `None` means a bad tag.
+    ///
+    /// The nonce only moves for a record that authenticated: a tampered or
+    /// replayed record must not consume a nonce, or one bad record would
+    /// desynchronise every record after it.
+    pub fn open(&mut self, ciphertext: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        match self.aead.open(&self.nonce, ciphertext)? {
+            Some(plain) => {
+                ss::inc_nonce(&mut self.nonce);
+                self.counter = self.counter.wrapping_add(1);
+                Ok(Some(plain))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+/// Shadowsocks AEAD framing (§2.8 wire format).
+///
+/// `[salt][enc(len)+tag][enc(payload)+tag]`, with the subkey derived per
+/// connection as HKDF-SHA1(master, salt, "ss-subkey") and the nonce counting up
+/// in little-endian. The master key is OpenSSL's EVP_BytesToKey(MD5) of the
+/// password, which is what the author's nodes and every SS implementation use.
+pub mod ss {
+    use super::Dispatch;
+    use hkdf::Hkdf;
+    use md5::{Digest, Md5};
+    use sha1::Sha1;
+
+    /// Chunk size the writer uses: one maximum-size TCP segment per record, so
+    /// a record never spans two segments.
+    pub const MAX_CHUNK: usize = 0x3FFF;
+
+    /// OpenSSL `EVP_BytesToKey(MD5, salt = none, 1 iteration)`.
+    pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(key_len + 16);
+        let mut prev: Vec<u8> = Vec::new();
+        while out.len() < key_len {
+            let mut h = Md5::new();
+            h.update(&prev);
+            h.update(password);
+            prev = h.finalize().to_vec();
+            out.extend_from_slice(&prev);
+        }
+        out.truncate(key_len);
+        out
+    }
+
+    /// Per-connection subkey: HKDF-SHA1 with the salt from the wire.
+    pub fn subkey(master: &[u8], salt: &[u8], key_len: usize) -> Result<Vec<u8>, String> {
+        let hk = Hkdf::<Sha1>::new(Some(salt), master);
+        let mut okm = vec![0u8; key_len];
+        hk.expand(b"ss-subkey", &mut okm)
+            .map_err(|_| format!("hkdf expand to {key_len} bytes failed"))?;
+        Ok(okm)
+    }
+
+    /// Little-endian nonce counter, the increment the author applies after
+    /// every operation.
+    pub fn inc_nonce(nonce: &mut [u8]) {
+        for b in nonce.iter_mut() {
+            *b = b.wrapping_add(1);
+            if *b != 0 {
+                return;
+            }
+        }
+    }
+
+    /// The encrypting half of an AEAD connection.
+    ///
+    /// It owns the `Dispatch` rather than a bare cipher, so the nonce is
+    /// advanced in exactly one place - the same one the per-message dispatch
+    /// uses.
+    pub struct Sealer {
+        dispatch: Dispatch,
+        /// Salt sent once, before the first record. Writing it is the caller's
+        /// job: only the caller knows when the socket is ready for it.
+        salt: Vec<u8>,
+    }
+
+    impl Sealer {
+        pub fn new(dispatch: Dispatch, salt: Vec<u8>) -> Sealer {
+            Sealer { dispatch, salt }
+        }
+
+        /// The salt that must precede the first record. Each direction has its
+        /// own, so a reply is not encrypted under the request's key.
+        pub fn salt(&self) -> &[u8] {
+            &self.salt
+        }
+
+        /// Signal end of stream with a zero-length record, which is how the
+        /// reader's length decoder spells EOF.
+        pub fn seal_eof(&mut self) -> Result<Vec<u8>, String> {
+            self.seal_record(&[])
+        }
+
+        /// Bytes a record of `payload_len` plaintext will occupy on the wire.
+        pub fn record_len(&self, payload_len: usize) -> usize {
+            let tag = self.dispatch.tag_len();
+            2 + tag + payload_len + tag
+        }
+
+        /// Wrap one plaintext record: `enc(len) || enc(payload)`, both sealed,
+        /// with the nonce advanced after each.
+        pub fn seal_record(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+            if payload.len() > MAX_CHUNK {
+                return Err(format!(
+                    "record of {} bytes exceeds the {MAX_CHUNK}-byte chunk limit",
+                    payload.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(self.record_len(payload.len()));
+            self.seal_record_into(payload, &mut out)?;
+            Ok(out)
+        }
+
+        /// Same, appending to a buffer the caller reuses.
+        ///
+        /// Both halves are sealed in place in `out`, so a steady stream of
+        /// records allocates nothing at all - the write path's counterpart to
+        /// `Opener::payload_in_place`.
+        pub fn seal_record_into(
+            &mut self,
+            payload: &[u8],
+            out: &mut Vec<u8>,
+        ) -> Result<(), String> {
+            if payload.len() > MAX_CHUNK {
+                return Err(format!(
+                    "record of {} bytes exceeds the {MAX_CHUNK}-byte chunk limit",
+                    payload.len()
+                ));
+            }
+            let tag_len = self.dispatch.tag_len();
+            let mut tag = [0u8; 16];
+            if tag_len > tag.len() {
+                return Err(format!(
+                    "a {tag_len}-byte tag is larger than this path supports"
+                ));
+            }
+            let tag = &mut tag[..tag_len];
+
+            // The length record: staged in `out`, sealed where it sits.
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            let at = out.len() - 2;
+            self.dispatch.seal_detached(&mut out[at..], tag)?;
+            out.extend_from_slice(tag);
+
+            // The payload: appended, then sealed in place, then its tag.
+            out.extend_from_slice(payload);
+            let at = out.len() - payload.len();
+            self.dispatch.seal_detached(&mut out[at..], tag)?;
+            out.extend_from_slice(tag);
+            Ok(())
+        }
+    }
+
+    /// What one record yielded.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Record {
+        /// A payload of this length followed.
+        Payload(usize),
+        /// The peer closed cleanly.
+        Eof,
+    }
+
+    /// The decrypting half of an AEAD connection.
+    pub struct Opener {
+        dispatch: Dispatch,
+    }
+
+    impl Opener {
+        pub fn new(dispatch: Dispatch) -> Opener {
+            Opener { dispatch }
+        }
+
+        /// Bytes of the length record: 2 plaintext bytes plus the tag.
+        pub fn length_record_len(&self) -> usize {
+            2 + self.dispatch.tag_len()
+        }
+
+        /// Bytes a payload record of `n` plaintext bytes occupies.
+        pub fn payload_record_len(&self, n: usize) -> usize {
+            n + self.dispatch.tag_len()
+        }
+
+        /// How many payload bytes follow a decrypted length record.
+        pub fn payload_len(&mut self, length_record: &[u8]) -> Result<Record, String> {
+            if length_record.len() != self.length_record_len() {
+                return Err(format!(
+                    "length record is {} bytes, expected {}",
+                    length_record.len(),
+                    self.length_record_len()
+                ));
+            }
+            match self.dispatch.open(length_record)? {
+                Some(plain) => {
+                    if plain.len() != 2 {
+                        return Err("length record did not decrypt to 2 bytes".into());
+                    }
+                    let n = u16::from_be_bytes([plain[0], plain[1]]) as usize;
+                    if n == 0 {
+                        return Ok(Record::Eof);
+                    }
+                    Ok(Record::Payload(n))
+                }
+                // A bad tag on the length record is what a wrong key or a
+                // tampered stream looks like: report it, do not guess.
+                None => Err("length record failed authentication".into()),
+            }
+        }
+
+        /// Consume a payload record of `n` bytes plus its tag.
+        pub fn payload(&mut self, record: &[u8]) -> Result<Vec<u8>, String> {
+            match self.dispatch.open(record)? {
+                Some(plain) => Ok(plain),
+                None => Err("payload record failed authentication".into()),
+            }
+        }
+
+        /// Consume a payload record held in `buf` (payload || tag), leaving the
+        /// plaintext in it. `false` means the tag did not match.
+        ///
+        /// This is the call the stream path uses: the record is decrypted where
+        /// it already sits, so one record costs no allocation and no second
+        /// copy.
+        pub fn payload_in_place(&mut self, buf: &mut Vec<u8>) -> Result<bool, String> {
+            let tag_len = self.dispatch.tag_len();
+            if buf.len() < tag_len {
+                return Err("payload record is shorter than its tag".into());
+            }
+            match self.dispatch.open_in_place(buf)? {
+                Some(n) => {
+                    buf.truncate(n);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        assert!(s.len() % 2 == 0, "odd hex length");
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    /// Known-answer vectors generated by Go's standard library, which is an
+    /// independent implementation: `cd scripts/kat && go run main.go`.
+    ///
+    /// Layout: (name, key, nonce, aad, plaintext, ciphertext, tag).
+    const KAT: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
+        (
+            "AES-128-GCM",
+            "000102030405060708090a0b0c0d0e0f",
+            "000102030405060708090a0b",
+            "736861646f77636f72652d616164",
+            "736861646f77636f72652055312041454144206b6e6f776e2d616e7377657220766563746f720001feff",
+            "e004c6aa096c943b39b741df0783314df2623a8d3d828a98cb409f5e6321d04cf3c1b8839bf2b7e2be0b",
+            "fdd7b75b439e2ca5fe7acd347ad0644d",
+        ),
+        (
+            "AES-256-GCM",
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "000102030405060708090a0b",
+            "736861646f77636f72652d616164",
+            "736861646f77636f72652055312041454144206b6e6f776e2d616e7377657220766563746f720001feff",
+            "346ab77faa92a174ff24b7de80c93928c292a75f9e14281215068bf66a0c72927775cd88c0b312998a5b",
+            "9a1f266b4766a4588ce15b12bb5f3e92",
+        ),
+        (
+            "AES-256-GCM/1-byte/no-aad",
+            "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+            "0b0c0d0e0f10111213141516",
+            "",
+            "42",
+            "cd",
+            "ef026921b7ce399a29a891046781e873",
+        ),
+    ];
+
+    /// The vector label carries a description after '/' (".../1500/no-aad");
+    /// the method name is the part before it.
+    fn method_of(label: &str) -> &str {
+        label.split('/').next().expect("label")
+    }
+
+    fn kat_cipher(label: &str, key: &[u8]) -> Box<dyn Aead> {
+        Dispatch::by_name(method_of(label), key)
+            .unwrap_or_else(|e| panic!("{label}: {e}"))
+            .into_aead()
+    }
+
+    #[test]
+    fn aes_gcm_matches_an_independent_implementation() {
+        for (name, key, nonce, aad, plain, ct, tag) in KAT {
+            let cipher = kat_cipher(name, &unhex(key));
+            let (nonce, aad, plain) = (unhex(nonce), unhex(aad), unhex(plain));
+            let mut expected = unhex(ct);
+            expected.extend_from_slice(&unhex(tag));
+
+            let sealed = cipher.seal_aad(&nonce, &aad, &plain).expect("seal");
+            assert_eq!(sealed, expected, "{name}: ciphertext+tag differs from Go");
+
+            let opened = cipher
+                .open_aad(&nonce, &aad, &sealed)
+                .expect("open")
+                .expect("tag should verify");
+            assert_eq!(opened, plain, "{name}: round trip differs");
+        }
+    }
+
+    /// The 1500-byte record, the size the SS hot path carries.
+    #[test]
+    fn aes_gcm_matches_the_large_vector() {
+        let cipher = kat_cipher(
+            "AES-256-GCM",
+            &unhex("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"),
+        );
+        let nonce = unhex("808182838485868788898a8b");
+        let plain: Vec<u8> = (0..1500).map(|i| (i * 7) as u8).collect();
+        let sealed = cipher.seal(&nonce, &plain).expect("seal");
+        // Only the tag is compared: the vector's body is 1500 bytes of hex and
+        // a mismatch shows up in the tag.
+        assert_eq!(
+            hex(&sealed[sealed.len() - 16..]),
+            "91c9cf952e6752f0d3ff6c655cc92cd2"
+        );
+        assert_eq!(cipher.open(&nonce, &sealed).unwrap().unwrap(), plain);
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// A changed bit anywhere must be refused, including in the tag itself.
+    #[test]
+    fn every_aead_refuses_a_tampered_record() {
+        for (name, _, _, _, _, _, _) in KAT {
+            let key_len = if name.starts_with("AES-128") { 16 } else { 32 };
+            let cipher = kat_cipher(name, &vec![7u8; key_len]);
+            let nonce = vec![1u8; cipher.nonce_len()];
+            let sealed = cipher
+                .seal(&nonce, b"payload that must stay authentic")
+                .unwrap();
+            assert!(cipher.open(&nonce, &sealed).unwrap().is_some());
+
+            for i in 0..sealed.len() {
+                let mut bad = sealed.clone();
+                bad[i] ^= 0x01;
+                assert!(
+                    cipher.open(&nonce, &bad).unwrap().is_none(),
+                    "{name}: byte {i} was not authenticated"
+                );
+            }
+            // A truncated record must not verify either, and must not panic.
+            let short = cipher.open(&nonce, &sealed[..sealed.len() - 1]);
+            assert!(
+                !matches!(short, Ok(Some(_))),
+                "{name}: a truncated record was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn chacha20_round_trips_and_authenticates() {
+        let key: Vec<u8> = (0..32).collect();
+        let cipher = Dispatch::by_name("chacha20-ietf-poly1305", &key)
+            .unwrap()
+            .into_aead();
+        assert_eq!(cipher.key_len(), 32);
+        assert_eq!(cipher.nonce_len(), 12);
+        assert_eq!(cipher.tag_len(), 16);
+
+        let nonce = [0u8; 12];
+        let sealer = cipher.seal(&nonce, b"a zero-copy handoff").unwrap();
+        assert_eq!(sealer.len(), 19 + 16);
+        assert_eq!(
+            cipher.open(&nonce, &sealer).unwrap().unwrap(),
+            b"a zero-copy handoff"
+        );
+        // Cross-cipher confusion must not verify.
+        let aes = Dispatch::by_name("aes-256-gcm", &key).unwrap().into_aead();
+        assert!(aes.open(&nonce, &sealer).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_table_covers_every_id_the_binary_dispatches_on() {
+        // From the spec's id list: 0x23, 0x25..0x2F.
+        let ids = [
+            0x23u8, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
+        ];
+        for id in ids {
+            let (_, name, _) = row(id).unwrap_or_else(|| panic!("id 0x{id:02x} missing"));
+            assert!(!name.is_empty());
+        }
+        assert_eq!(row(0x24), None, "0x24 is not in the table");
+        assert_eq!(row(0x30), None);
+    }
+
+    #[test]
+    fn names_resolve_to_the_same_rows() {
+        assert_eq!(row_by_name("aes-256-gcm").unwrap().0, method::AES_256_GCM);
+        assert_eq!(row_by_name("AES-256-GCM").unwrap().0, method::AES_256_GCM);
+        assert_eq!(
+            row_by_name("chacha20-ietf-poly1305").unwrap().2 as *const (),
+            chacha20_new as *const ()
+        );
+        assert!(row_by_name("rc4-md5").is_none());
+    }
+
+    #[test]
+    fn the_nonce_advances_after_every_message() {
+        let mut d = Dispatch::new(method::NONE, &[]).unwrap();
+        assert_eq!(d.counter(), 0);
+        assert_eq!(d.seal(b"a").unwrap(), b"a");
+        assert_eq!(d.counter(), 1);
+        assert_eq!(d.open(b"a").unwrap().unwrap(), b"a");
+        assert_eq!(d.counter(), 2);
+    }
+
+    /// The nonce stays the IV's length and is incremented in place, byte 0
+    /// first - the counter the author advances after every operation.
+    #[test]
+    fn the_nonce_is_the_iv_incremented_in_place() {
+        let mut d = Dispatch::new(method::AES_256_GCM, &[0u8; 32]).unwrap();
+        assert_eq!(
+            d.nonce().len(),
+            12,
+            "a 12-byte cipher needs a 12-byte nonce"
+        );
+        d.set_iv(&[0xa0; 12]).unwrap();
+        assert_eq!(d.nonce(), &[0xa0; 12]);
+
+        d.seal(b"x").unwrap();
+        let mut want = [0xa0u8; 12];
+        want[0] = 0xa1;
+        assert_eq!(d.nonce(), &want[..], "byte 0 increments first");
+        assert_eq!(d.counter(), 1);
+
+        // And the increment carries into the next byte rather than growing
+        // the nonce: 0xff wraps to 0x00 and bumps byte 1.
+        d.set_iv(&[0xff, 0x7f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        d.seal(b"x").unwrap();
+        let mut want = [0u8; 12];
+        want[1] = 0x80;
+        assert_eq!(d.nonce(), &want[..]);
+        assert_eq!(d.nonce().len(), 12);
+    }
+
+    #[test]
+    fn unknown_ids_and_wrong_keys_are_refused() {
+        assert!(Dispatch::new(0x7f, &[]).is_err());
+        // `none` takes no key, so any key material is a configuration error.
+        assert!(Dispatch::new(method::NONE, &[1, 2, 3]).is_err());
+        assert!(Dispatch::by_name("no-such-method", &[]).is_err());
+        // AES-256 needs 32 bytes; 16 must be refused with a usable message.
+        let e = Dispatch::new(method::AES_256_GCM, &[0u8; 16])
+            .err()
+            .expect("short key");
+        assert!(e.contains("32-byte key"), "got: {e}");
+        // A cipher with no implementation yet says so plainly.
+        let e = Dispatch::new(method::AEZ_384, &[0u8; 48])
+            .err()
+            .expect("pending cipher");
+        assert!(e.contains("not implemented"), "got: {e}");
+        // AES-192 is a different case: it is a real SS method and the reason it
+        // is missing is upstream, so the message has to name that reason rather
+        // than read like a missing binding.
+        let e = Dispatch::new(method::AES_192_GCM, &[0u8; 24])
+            .err()
+            .expect("aes-192-gcm");
+        assert!(e.contains("no 192-bit GCM"), "got: {e}");
+    }
+
+    /// A record that fails authentication must not consume a nonce.
+    ///
+    /// Without this, anyone able to inject one corrupt record could knock every
+    /// following record out of step, which is a remote desynchronisation of a
+    /// stream they cannot otherwise read.
+    #[test]
+    fn a_failed_decryption_does_not_consume_a_nonce() {
+        let key = [7u8; 32];
+        let mut sender = Dispatch::by_name("aes-256-gcm", &key).unwrap();
+        let mut receiver = Dispatch::by_name("aes-256-gcm", &key).unwrap();
+        sender.set_iv(&[1u8; 12]).unwrap();
+        receiver.set_iv(&[1u8; 12]).unwrap();
+
+        let good = sender.seal(b"first").unwrap();
+        let mut bad = good.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(
+            receiver.open(&bad).unwrap().is_none(),
+            "a tampered record was accepted"
+        );
+        assert_eq!(
+            receiver.counter(),
+            0,
+            "a failed open must not count as a message"
+        );
+
+        // The stream stays in step, so the genuine records still open.
+        assert_eq!(receiver.open(&good).unwrap().unwrap(), b"first");
+        let second = sender.seal(b"second").unwrap();
+        assert_eq!(receiver.open(&second).unwrap().unwrap(), b"second");
+        assert_eq!(sender.counter(), receiver.counter());
+    }
+
+    /// The F7 acceptance for ciphers: a new one is a table row, and nothing in
+    /// this module has to change to make it usable.
+    #[test]
+    fn a_new_cipher_is_one_table_row() {
+        /// A toy "xor with the first key byte" cipher, defined entirely in the
+        /// test: no core edit was needed to add it.
+        struct Xor(u8);
+        impl Aead for Xor {
+            fn key_len(&self) -> usize {
+                1
+            }
+            fn nonce_len(&self) -> usize {
+                1
+            }
+            fn tag_len(&self) -> usize {
+                0
+            }
+            fn seal_aad(&self, nonce: &[u8], _aad: &[u8], p: &[u8]) -> Result<Vec<u8>, String> {
+                Ok(p.iter().map(|b| b ^ self.0 ^ nonce[0]).collect())
+            }
+            fn open_aad(
+                &self,
+                nonce: &[u8],
+                aad: &[u8],
+                c: &[u8],
+            ) -> Result<Option<Vec<u8>>, String> {
+                self.seal_aad(nonce, aad, c).map(Some)
+            }
+        }
+        fn xor_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+            Ok(Box::new(Xor(key[0])))
+        }
+
+        static EXTRA: &[Row] = &[(0x7e, "xor-test", xor_new as Ctor)];
+        // Two dispatches, as a real connection has: each direction keeps its
+        // own nonce counter, so a sender cannot desynchronise the receiver by
+        // sealing twice in a row.
+        let mut sender = Dispatch::with_table(EXTRA, 0x7e, &[0x5a]).unwrap();
+        let mut receiver = Dispatch::with_table(EXTRA, 0x7e, &[0x5a]).unwrap();
+        sender.set_iv(&[0x03]).unwrap();
+        receiver.set_iv(&[0x03]).unwrap();
+
+        let mask = 0x5a ^ 0x03;
+        let first = sender.seal(b"abc").unwrap();
+        assert_eq!(first, vec![mask ^ b'a', mask ^ b'b', mask ^ b'c']);
+        assert_eq!(receiver.open(&first).unwrap().unwrap(), b"abc");
+
+        // Records must be consumed in lockstep: skipping one on the receiver
+        // would leave its nonce behind and every later record would fail.
+        let second = sender.seal(b"round trip").unwrap();
+        assert_eq!(receiver.open(&second).unwrap().unwrap(), b"round trip");
+        assert_eq!(
+            sender.counter(),
+            receiver.counter(),
+            "counters stay in step"
+        );
+    }
+
+    impl Dispatch {
+        /// Hand out the cipher for a known-answer check.
+        fn into_aead(self) -> Box<dyn Aead> {
+            self.aead
+        }
+    }
+
+    // ---- Shadowsocks framing ---------------------------------------------
+
+    #[test]
+    fn evp_bytes_to_key_matches_its_definition() {
+        // MD5(password) is the first block; a second block is MD5(block1 || password).
+        let k = ss::evp_bytes_to_key(b"password", 32);
+        assert_eq!(hex(&k[..16]), "5f4dcc3b5aa765d61d8327deb882cf99");
+        // Deterministic and length-honouring.
+        assert_eq!(k.len(), 32);
+        assert_eq!(ss::evp_bytes_to_key(b"password", 16), k[..16]);
+        assert_eq!(ss::evp_bytes_to_key(b"", 8).len(), 8);
+    }
+
+    #[test]
+    fn subkey_derivation_is_stable_and_salt_dependent() {
+        let master = ss::evp_bytes_to_key(b"pw", 32);
+        let a = ss::subkey(&master, &[1u8; 32], 32).unwrap();
+        let b = ss::subkey(&master, &[1u8; 32], 32).unwrap();
+        let c = ss::subkey(&master, &[2u8; 32], 32).unwrap();
+        assert_eq!(a, b, "same salt must give the same subkey");
+        assert_ne!(a, c, "a different salt must give a different subkey");
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, master, "the subkey is not the master key");
+    }
+
+    #[test]
+    fn the_nonce_counter_carries_like_a_little_endian_integer() {
+        let mut n = [0xffu8, 0xff, 0, 0];
+        ss::inc_nonce(&mut n);
+        assert_eq!(n, [0, 0, 1, 0], "byte 0 carries into byte 1");
+    }
+
+    #[test]
+    fn the_record_framing_round_trips_through_the_wire_format() {
+        let key: Vec<u8> = (0..32).collect();
+        let salt = vec![0x5au8; 32];
+        let subkey = ss::subkey(&key, &salt, 32).unwrap();
+
+        let mut sealer = ss::Sealer::new(
+            Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+            salt.clone(),
+        );
+        let mut opener = ss::Opener::new(Dispatch::by_name("aes-256-gcm", &subkey).unwrap());
+        // The reader reads the salt off the wire before anything else.
+        assert_eq!(sealer.salt(), &salt[..]);
+
+        for payload in [b"a".as_slice(), b"a full segment of payload"] {
+            let record = sealer.seal_record(payload).unwrap();
+            assert_eq!(
+                record.len(),
+                opener.length_record_len() + opener.payload_record_len(payload.len())
+            );
+
+            let (len_rec, rest) = record.split_at(opener.length_record_len());
+            match opener.payload_len(len_rec).unwrap() {
+                ss::Record::Payload(n) => assert_eq!(n, payload.len()),
+                ss::Record::Eof => panic!("payload {payload:?} was reported as EOF"),
+            }
+            assert_eq!(opener.payload(rest).unwrap(), payload);
+
+            // The next record must use the next nonce, so a replayed record
+            // cannot verify twice.
+            let replay = opener.payload(rest);
+            assert!(replay.is_err(), "a replayed record was accepted");
+        }
+
+        // A zero-length record is how the peer says "done", so an empty
+        // payload is not a legitimate record and the reader spells it EOF.
+        let eof = sealer.seal_eof().unwrap();
+        let (len_rec, _) = eof.split_at(opener.length_record_len());
+        assert_eq!(opener.payload_len(len_rec).unwrap(), ss::Record::Eof);
+    }
+
+    #[test]
+    fn a_tampered_record_fails_authentication() {
+        let key = vec![9u8; 32];
+        let subkey = ss::subkey(&key, &[3u8; 32], 32).unwrap();
+        let mut sealer = ss::Sealer::new(
+            Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+            vec![3u8; 32],
+        );
+        let mut opener = ss::Opener::new(Dispatch::by_name("aes-256-gcm", &subkey).unwrap());
+
+        let mut record = sealer.seal_record(b"authentic").unwrap();
+        let last = record.len() - 1;
+        record[last] ^= 1;
+        let (len_rec, rest) = record.split_at(opener.length_record_len());
+        opener.payload_len(len_rec).unwrap();
+        assert!(opener.payload(rest).is_err());
+    }
+
+    #[test]
+    fn a_wrong_password_cannot_decrypt() {
+        let right = ss::subkey(&ss::evp_bytes_to_key(b"right", 32), &[0u8; 32], 32).unwrap();
+        let wrong = ss::subkey(&ss::evp_bytes_to_key(b"wrong", 32), &[0u8; 32], 32).unwrap();
+        assert_ne!(right, wrong);
+
+        let mut sealer = ss::Sealer::new(
+            Dispatch::by_name("aes-256-gcm", &right).unwrap(),
+            vec![0u8; 32],
+        );
+        let mut opener = ss::Opener::new(Dispatch::by_name("aes-256-gcm", &wrong).unwrap());
+        let record = sealer.seal_record(b"secret").unwrap();
+        let (len_rec, _) = record.split_at(opener.length_record_len());
+        assert!(opener.payload_len(len_rec).is_err());
+    }
+
+    /// Interop with an implementation that is not this one: `scripts/interop.sh`
+    /// builds and starts a Shadowsocks AEAD server written in Go, then runs this
+    /// test against it. The vectors above prove the primitives agree; this proves
+    /// the whole framing - salt, subkey, record boundaries, both counters - is
+    /// what a different SS implementation expects on the wire.
+    #[test]
+    #[ignore = "needs the Go server: run scripts/interop.sh"]
+    fn interops_with_the_go_shadowsocks_server() {
+        use std::io::{Read, Write};
+
+        fn read_record(opener: &mut ss::Opener, tcp: &mut std::net::TcpStream) -> Vec<u8> {
+            let mut len_rec = vec![0u8; opener.length_record_len()];
+            tcp.read_exact(&mut len_rec).expect("length record");
+            let n = match opener.payload_len(&len_rec).expect("open length record") {
+                ss::Record::Payload(n) => n,
+                ss::Record::Eof => return Vec::new(),
+            };
+            let mut pay = vec![0u8; opener.payload_record_len(n)];
+            tcp.read_exact(&mut pay).expect("payload record");
+            opener.payload(&pay).expect("open payload record")
+        }
+
+        let addr = std::env::var("SHADOWCORE_SS_INTEROP")
+            .expect("set SHADOWCORE_SS_INTEROP=host:port (scripts/interop.sh does)");
+        // The script runs this once per cipher family, so both are checked
+        // against the Go side rather than only the first.
+        let method = std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into());
+        let master = ss::evp_bytes_to_key(b"shadowcore-interop", 32);
+
+        let mut tcp = std::net::TcpStream::connect(&addr).expect("connect to the Go server");
+        tcp.set_nodelay(true).ok();
+
+        // Client direction: its own salt, then the address header and payload
+        // in the first record, which is how SS carries the request line.
+        let salt = vec![0x11u8; 32];
+        let subkey = ss::subkey(&master, &salt, 32).expect("subkey");
+        let mut sealer =
+            ss::Sealer::new(Dispatch::by_name(&method, &subkey).expect("cipher"), salt);
+        let mut request = crate::socks::encode_addr("example.com:443").expect("encode");
+        request.extend_from_slice(b"ping");
+        tcp.write_all(sealer.salt()).expect("write salt");
+        tcp.write_all(&sealer.seal_record(&request).expect("seal"))
+            .expect("write record");
+
+        // Server direction: keyed by the salt it chose, not by ours.
+        let mut server_salt = [0u8; 32];
+        tcp.read_exact(&mut server_salt).expect("server salt");
+        let server_subkey = ss::subkey(&master, &server_salt, 32).expect("server subkey");
+        let mut opener =
+            ss::Opener::new(Dispatch::by_name(&method, &server_subkey).expect("cipher"));
+
+        assert_eq!(
+            read_record(&mut opener, &mut tcp),
+            b"SHADOWCORE-SS-OK",
+            "the Go server did not acknowledge the address header"
+        );
+        assert_eq!(
+            read_record(&mut opener, &mut tcp),
+            b"ping",
+            "the Go server did not echo the first payload"
+        );
+
+        // A second record, so both directions have advanced their counters and
+        // a nonce desync would show up here rather than in production.
+        tcp.write_all(&sealer.seal_record(b"second record").expect("seal"))
+            .expect("write");
+        assert_eq!(read_record(&mut opener, &mut tcp), b"second record");
+    }
+
+    #[test]
+    fn an_oversized_record_is_refused_rather_than_split() {
+        let subkey = ss::subkey(&[1u8; 32], &[1u8; 32], 32).unwrap();
+        let mut sealer = ss::Sealer::new(
+            Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+            vec![1u8; 32],
+        );
+        assert!(sealer.seal_record(&vec![0u8; ss::MAX_CHUNK + 1]).is_err());
+        assert!(sealer.seal_record(&vec![0u8; ss::MAX_CHUNK]).is_ok());
+    }
+
+    /// The shipped engine and the independent one must agree, in both
+    /// directions, on every method and a range of lengths.
+    ///
+    /// Each library passing its own vectors only shows it is self-consistent.
+    /// This is the check that the two disagree nowhere on the record shapes the
+    /// backend actually produces, including the empty and non-block-aligned
+    /// ones, and that a tag from one is accepted by the other.
+    #[test]
+    fn the_two_engines_interoperate() {
+        let key = [0x11u8; 32];
+        let short_key = [0x22u8; 16];
+
+        struct Pair {
+            shipped: Box<dyn Aead>,
+            oracle: Box<dyn Aead>,
+        }
+        let pairs = [
+            (
+                "aes-128-gcm",
+                Pair {
+                    shipped: aes128gcm_new(&short_key).expect("shipped aes-128"),
+                    oracle: rustcrypto::Aes128GcmCipher::new(&short_key).expect("oracle aes-128"),
+                },
+            ),
+            (
+                "aes-256-gcm",
+                Pair {
+                    shipped: aes256gcm_new(&key).expect("shipped aes-256"),
+                    oracle: rustcrypto::Aes256GcmCipher::new(&key).expect("oracle aes-256"),
+                },
+            ),
+            (
+                "chacha20-ietf-poly1305",
+                Pair {
+                    shipped: chacha20_new(&key).expect("shipped chacha20"),
+                    oracle: rustcrypto::ChaCha20Cipher::new(&key).expect("oracle chacha20"),
+                },
+            ),
+        ];
+
+        let mut nonce = [0u8; 12];
+        let aad = b"\x3f\xff";
+        for (name, pair) in &pairs {
+            assert_eq!(
+                pair.shipped.key_len(),
+                pair.oracle.key_len(),
+                "{name} key len"
+            );
+            assert_eq!(
+                pair.shipped.tag_len(),
+                pair.oracle.tag_len(),
+                "{name} tag len"
+            );
+            for len in [0usize, 1, 2, 15, 16, 17, 255, 4096, ss::MAX_CHUNK] {
+                let plain: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+                for i in 0..4u64 {
+                    nonce[0..8].copy_from_slice(&i.to_le_bytes());
+
+                    let by_shipped = pair
+                        .shipped
+                        .seal_aad(&nonce, aad, &plain)
+                        .unwrap_or_else(|e| panic!("{name} seal at len {len}: {e}"));
+                    let by_oracle = pair
+                        .oracle
+                        .seal_aad(&nonce, aad, &plain)
+                        .unwrap_or_else(|e| panic!("{name} oracle seal at len {len}: {e}"));
+                    assert_eq!(by_shipped, by_oracle, "{name} ciphertext at len {len}");
+
+                    // Each engine accepts the other's tag.
+                    assert_eq!(
+                        pair.oracle.open_aad(&nonce, aad, &by_shipped).unwrap(),
+                        Some(plain.clone()),
+                        "{name} oracle opening the shipped tag at len {len}"
+                    );
+                    assert_eq!(
+                        pair.shipped.open_aad(&nonce, aad, &by_oracle).unwrap(),
+                        Some(plain.clone()),
+                        "{name} shipped opening the oracle tag at len {len}"
+                    );
+
+                    // And a flipped bit is refused rather than returned.
+                    let mut tampered = by_shipped.clone();
+                    tampered[len / 2] ^= 0x01;
+                    assert_eq!(
+                        pair.oracle.open_aad(&nonce, aad, &tampered).unwrap(),
+                        None,
+                        "{name} accepted a tampered record at len {len}"
+                    );
+                    assert_eq!(
+                        pair.shipped.open_aad(&nonce, aad, &tampered).unwrap(),
+                        None,
+                        "{name} accepted a tampered record at len {len}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// AEAD throughput of the engine that ships, next to the pure-Rust one it
+    /// replaced, on the same machine, record shape and trait calls.
+    ///
+    /// The point is not the absolute number: it is that a backend choice made on
+    /// "it compiles and it is pure Rust" can cost a large factor, and only a
+    /// measurement shows which side of that we are on. Both rows go through
+    /// `Aead::seal_aad`, so the difference is the engine and nothing else.
+    /// Ignored by default.
+    #[test]
+    #[ignore = "benchmark; run with --release --ignored"]
+    fn bench_aead_throughput_against_ring() {
+        use std::time::Instant;
+
+        const RECORD: usize = 16 * 1024;
+        const REPEATS: usize = 600;
+        const AAD: &[u8] = b"\x3f\xff";
+
+        fn rate(bytes: usize, took: std::time::Duration) -> f64 {
+            bytes as f64 / took.as_secs_f64() / 1048576.0
+        }
+
+        /// Run `REPEATS` records of `RECORD` bytes through one cipher.
+        fn timed(cipher: &dyn Aead) -> f64 {
+            let record = vec![0x5au8; RECORD];
+            let mut nonce = [0u8; 12];
+            let t = Instant::now();
+            for i in 0..REPEATS {
+                nonce[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let sealed = cipher.seal_aad(&nonce, AAD, &record).expect("seal");
+                assert_eq!(sealed.len(), RECORD + cipher.tag_len());
+            }
+            rate(RECORD * REPEATS, t.elapsed())
+        }
+
+        let key = [7u8; 32];
+        println!(
+            "  shipped    aes-256-gcm  {:8.1} MiB/s",
+            timed(&*aes256gcm_new(&key).expect("aes-256-gcm"))
+        );
+        println!(
+            "  rustcrypto aes-256-gcm  {:8.1} MiB/s",
+            timed(&*rustcrypto::Aes256GcmCipher::new(&key).expect("aes-256-gcm"))
+        );
+        println!(
+            "  shipped    chacha20     {:8.1} MiB/s",
+            timed(&*chacha20_new(&key).expect("chacha20"))
+        );
+        println!(
+            "  rustcrypto chacha20     {:8.1} MiB/s",
+            timed(&*rustcrypto::ChaCha20Cipher::new(&key).expect("chacha20"))
+        );
+    }
+
+    /// AEAD bench in the same 口径 as the reverse-engineering harness that measures
+    /// the original engine (`ShadowRocket/analysis/ptcall`, `bash run.sh bench`):
+    /// 16 KiB and 1364-byte records, empty AAD, median of `RUNS`, and the same three
+    /// columns (ns/record, MiB/s, CPU-s/GiB). Numbers from the two sides are only
+    /// comparable if they are produced the same way.
+    ///
+    /// One口径 detail matters more than the rest: the original dispatcher reaches
+    /// `crypto_aead_aes256gcm_encrypt` once per record, and that wrapper runs
+    /// `beforenm` (a full AES key schedule) every time. So the `rebuild` rows below
+    /// exist: they re-create the cipher per record, which is what the original path
+    /// actually pays, and they are a different number from the reusing rows.
+    /// Ignored by default.
+    #[test]
+    #[ignore = "benchmark; run with --release --ignored"]
+    fn bench_aead_ptcall_metric() {
+        use std::time::Instant;
+
+        const RUNS: usize = 5;
+
+        #[cfg(unix)]
+        fn cpu_seconds() -> f64 {
+            let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+            ru.ru_utime.tv_sec as f64
+                + ru.ru_utime.tv_usec as f64 / 1e6
+                + ru.ru_stime.tv_sec as f64
+                + ru.ru_stime.tv_usec as f64 / 1e6
+        }
+
+        #[cfg(windows)]
+        fn cpu_seconds() -> f64 {
+            use windows_sys::Win32::Foundation::FILETIME;
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+            let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut created, mut ended, mut kernel, mut user) = (zero, zero, zero, zero);
+            let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut ended, &mut kernel, &mut user) };
+            assert_ne!(ok, 0, "GetProcessTimes: {}", std::io::Error::last_os_error());
+            let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+            (ticks(kernel) + ticks(user)) as f64 / 10_000_000.0
+        }
+
+        /// -> (median ns/record, median MiB/s, median CPU-s/GiB)
+        fn measure(
+            record: usize,
+            iters: usize,
+            rebuild: bool,
+            mut make: impl FnMut() -> Box<dyn Aead>,
+        ) -> (f64, f64, f64) {
+            let buf = vec![0x5au8; record];
+            let nonce = [7u8; 12];
+            let mut ns = Vec::with_capacity(RUNS);
+            let mut cpu = Vec::with_capacity(RUNS);
+            for _ in 0..RUNS {
+                let mut cipher = make();
+                for _ in 0..64 {
+                    let _ = cipher.seal_aad(&nonce, &[], &buf).expect("seal");
+                }
+                let c0 = cpu_seconds();
+                let t = Instant::now();
+                for _ in 0..iters {
+                    if rebuild {
+                        cipher = make();
+                    }
+                    let sealed = cipher.seal_aad(&nonce, &[], &buf).expect("seal");
+                    assert_eq!(sealed.len(), record + cipher.tag_len());
+                }
+                ns.push(t.elapsed().as_secs_f64() / iters as f64 * 1e9);
+                cpu.push((cpu_seconds() - c0) / (record * iters) as f64 * 1073741824.0);
+            }
+            ns.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            cpu.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med_ns = ns[RUNS / 2];
+            let mib = record as f64 / (med_ns / 1e9) / 1048576.0;
+            (med_ns, mib, cpu[RUNS / 2])
+        }
+
+        let key = [7u8; 32];
+        for (record, iters) in [(16384usize, 20_000usize), (1364, 200_000)] {
+            println!("  record {record} B, empty AAD, median of {RUNS}");
+            let rows: [(&str, fn(&[u8]) -> Result<Box<dyn Aead>, String>, bool); 6] = [
+                ("shipped    aes-256-gcm reuse", aes256gcm_new, false),
+                ("shipped    aes-256-gcm per-record", aes256gcm_new, true),
+                ("rustcrypto aes-256-gcm reuse", rustcrypto::Aes256GcmCipher::new, false),
+                (
+                    "rustcrypto aes-256-gcm per-record",
+                    rustcrypto::Aes256GcmCipher::new,
+                    true,
+                ),
+                ("shipped    chacha20    reuse", chacha20_new, false),
+                ("rustcrypto chacha20    reuse", rustcrypto::ChaCha20Cipher::new, false),
+            ];
+            for (name, ctor, rebuild) in rows {
+                let Ok(cipher) = ctor(&key) else { continue };
+                let tag = cipher.tag_len();
+                assert_eq!(tag, 16, "{name} must be an AEAD with a 16-byte tag");
+                let (ns, mib, cpu) = measure(record, iters, rebuild, || ctor(&key).unwrap());
+                println!("    {name:34} {ns:9.0} ns  {mib:8.1} MiB/s  {cpu:6.2} CPU-s/GiB");
+            }
+        }
+    }
+}

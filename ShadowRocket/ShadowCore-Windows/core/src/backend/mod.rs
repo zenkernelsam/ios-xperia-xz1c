@@ -1,0 +1,479 @@
+//! F7: the backend contract, its registry, and chain construction (§2.7).
+//!
+//! The author's `+[DLWBackend initialize]` fills one static dictionary of type
+//! string -> class, and `backendWithServer:delegate:depth:` looks a type up,
+//! refuses past a depth of 9, and wraps the result in a chain backend when the
+//! server asks to forward. This module is that shape.
+//!
+//! Every type string from the dictionary is listed here, including the ones
+//! that share an implementation class, so a config naming a real backend gets
+//! a precise answer: unknown type, or known type whose implementation has not
+//! landed yet. Adding a backend is one row plus its file; nothing in the core
+//! changes, which is the F7 acceptance.
+
+pub mod direct;
+pub mod ss;
+pub mod trojan;
+pub mod vmess;
+
+use crate::io_util::Stream;
+use std::io;
+
+/// Outbound node description (subset of DLWServer).
+///
+/// Field names follow the JSON a Shadowrocket config uses, so a real node
+/// config deserialises into this directly.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Server {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub method: String,
+    /// Route through this node's own outbound, i.e. chain instead of direct.
+    #[serde(default)]
+    pub forward: bool,
+    /// Speak TLS to this node. Trojan and several others require it.
+    #[serde(default)]
+    pub tls: bool,
+    /// Name to verify the certificate against; empty means the host.
+    #[serde(default)]
+    pub sni: String,
+    /// DER certificate pinned as the trust anchor, for a self-signed node.
+    /// Empty means no pin, which is refused rather than silently made insecure.
+    #[serde(default)]
+    pub cert: String,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Server {
+            kind: "direct".into(),
+            host: String::new(),
+            port: 0,
+            password: String::new(),
+            method: String::new(),
+            forward: false,
+            tls: false,
+            sni: String::new(),
+            cert: String::new(),
+        }
+    }
+}
+
+/// The DLWBackend contract collapsed to one call; handshake rides in Dial.
+pub trait Backend: Send + Sync {
+    fn name(&self) -> &str;
+    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>>;
+}
+
+/// Builds a backend from its server description.
+pub type Builder = fn(&Server) -> Result<Box<dyn Backend>, String>;
+
+/// Chains may nest this deep before the factory refuses (§2.7).
+pub const MAX_DEPTH: u8 = 9;
+
+/// One registry row.
+#[derive(Clone)]
+pub struct Entry {
+    /// The type string a config uses.
+    pub kind: &'static str,
+    /// Implementation class in the binary. Types sharing a class share a
+    /// builder, which is how Vmess/VLESS or TUIC/Juicity are aliased.
+    pub class: &'static str,
+    /// `None` while the implementation has not landed, so the error can say
+    /// "known type, not implemented" instead of "unknown type".
+    pub build: Option<Builder>,
+}
+
+/// type string -> implementation, mirroring the author's static dictionary.
+static BUILTIN: &[Entry] = &[
+    Entry {
+        kind: "direct",
+        class: "direct",
+        build: Some(direct::new),
+    },
+    Entry {
+        kind: "DIRECT",
+        class: "direct",
+        build: Some(direct::new),
+    },
+    Entry {
+        kind: "Shadowsocks",
+        class: "DLWSSBackend",
+        build: Some(ss::new),
+    },
+    Entry {
+        kind: "ShadowsocksR",
+        class: "DLWSSRBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Vmess",
+        class: "DLWVmessBackend",
+        build: Some(vmess::new),
+    },
+    Entry {
+        kind: "VLESS",
+        class: "DLWVmessBackend",
+        build: Some(vmess::new),
+    },
+    Entry {
+        kind: "HTTP",
+        class: "DLWHTTPBackend",
+        build: None,
+    },
+    Entry {
+        kind: "HTTPS",
+        class: "DLWHTTPBackend",
+        build: None,
+    },
+    Entry {
+        kind: "HTTP2",
+        class: "DLWHTTP2Backend",
+        build: None,
+    },
+    Entry {
+        kind: "HTTP3",
+        class: "DLWHTTP2Backend",
+        build: None,
+    },
+    Entry {
+        kind: "Socks5",
+        class: "DLWSocksBackend",
+        build: None,
+    },
+    Entry {
+        kind: "SSocks5",
+        class: "DLWSocksBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Trojan",
+        class: "DLWTrojanBackend",
+        build: Some(trojan::new),
+    },
+    Entry {
+        kind: "GFW.Press",
+        class: "DLWGFWPressBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Lua",
+        class: "DLWLuaBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Snell",
+        class: "DLWSnellBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Relay",
+        class: "DLWGostBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Brook",
+        class: "DLWBrookBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Hysteria",
+        class: "DLWHysteriaBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Hysteria2",
+        class: "DLWHysteria2Backend",
+        build: None,
+    },
+    Entry {
+        kind: "TUIC",
+        class: "DLWTUICBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Juicity",
+        class: "DLWTUICBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Mieru",
+        class: "DLWMieruBackend",
+        build: None,
+    },
+    Entry {
+        kind: "WireGuard",
+        class: "DLWWireGuardBackend",
+        build: None,
+    },
+    Entry {
+        kind: "SSH",
+        class: "DLWSSHBackend",
+        build: None,
+    },
+    Entry {
+        kind: "AnyTLS",
+        class: "DLWAnyTLSBackend",
+        build: None,
+    },
+    Entry {
+        kind: "OpenConnect",
+        class: "DLWOpenConnectBackend",
+        build: None,
+    },
+    Entry {
+        kind: "TrustTunnel",
+        class: "DLWTrustTunnelBackend",
+        build: None,
+    },
+    Entry {
+        kind: "MASQUE",
+        class: "DLWMasqueBackend",
+        build: None,
+    },
+    Entry {
+        kind: "Sudoku",
+        class: "DLWSudokuBackend",
+        build: None,
+    },
+];
+
+/// A backend table. Tests and embedders can extend it, which is what makes
+/// "adding a backend touches no core code" checkable rather than a claim.
+pub struct Registry {
+    entries: Vec<Entry>,
+}
+
+impl Registry {
+    /// The author's 28 types plus our name for the plain path.
+    pub fn builtin() -> Registry {
+        Registry {
+            entries: BUILTIN.to_vec(),
+        }
+    }
+
+    /// Add or replace a type. The extension point.
+    pub fn register(&mut self, kind: &'static str, class: &'static str, build: Builder) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.kind == kind) {
+            e.class = class;
+            e.build = Some(build);
+        } else {
+            self.entries.push(Entry {
+                kind,
+                class,
+                build: Some(build),
+            });
+        }
+    }
+
+    pub fn entry(&self, kind: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.kind == kind)
+    }
+
+    pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.entries.iter().map(|e| e.kind)
+    }
+
+    /// Build the backend for one node.
+    pub fn build(&self, srv: &Server) -> Result<Box<dyn Backend>, String> {
+        match self.entry(&srv.kind) {
+            None => Err(format!("backend type {:?} is not supported", srv.kind)),
+            Some(Entry {
+                build: None, kind, ..
+            }) => Err(format!(
+                "backend type {kind:?} is known but not implemented yet"
+            )),
+            Some(Entry { build: Some(f), .. }) => f(srv),
+        }
+    }
+
+    /// Build for a node, honouring the chain depth cap and the forward flag.
+    pub fn build_chain(&self, srv: &Server, depth: u8) -> Result<Box<dyn Backend>, String> {
+        if depth >= MAX_DEPTH {
+            return Err(format!(
+                "chain depth {depth} exceeds the cap of {MAX_DEPTH}"
+            ));
+        }
+        let inner = self.build(srv)?;
+        if srv.forward {
+            Ok(Box::new(Chain {
+                inner,
+                depth: depth + 1,
+            }))
+        } else {
+            Ok(inner)
+        }
+    }
+}
+
+/// Wraps a backend so the next hop goes through this node's outbound
+/// (`DLWChainBackend`). Dispatch still reaches the wrapped backend, so the
+/// chain change is transparent to callers.
+pub struct Chain {
+    inner: Box<dyn Backend>,
+    /// How deep this chain sits; carried so a nested build can enforce the cap.
+    pub depth: u8,
+}
+
+impl Backend for Chain {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.inner.dial(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn srv(kind: &str) -> Server {
+        Server {
+            kind: kind.into(),
+            ..Server::default()
+        }
+    }
+
+    /// Every type string the binary registers must be recognised, or a config
+    /// naming a real backend would be rejected as a typo.
+    #[test]
+    fn the_registry_lists_every_type_the_binary_knows() {
+        let r = Registry::builtin();
+        let spec = [
+            "Shadowsocks",
+            "ShadowsocksR",
+            "Vmess",
+            "VLESS",
+            "HTTP",
+            "HTTPS",
+            "HTTP2",
+            "HTTP3",
+            "Socks5",
+            "SSocks5",
+            "Trojan",
+            "GFW.Press",
+            "Lua",
+            "Snell",
+            "Relay",
+            "Brook",
+            "Hysteria",
+            "Hysteria2",
+            "TUIC",
+            "Juicity",
+            "Mieru",
+            "WireGuard",
+            "SSH",
+            "AnyTLS",
+            "OpenConnect",
+            "TrustTunnel",
+            "MASQUE",
+            "Sudoku",
+        ];
+        assert_eq!(spec.len(), 28, "the dictionary holds 28 types");
+        for kind in spec {
+            assert!(r.entry(kind).is_some(), "missing type {kind}");
+        }
+    }
+
+    /// Types that share a class must share a builder, or the aliasing is a
+    /// documentation claim rather than a fact.
+    #[test]
+    fn types_sharing_a_class_are_aliased() {
+        let r = Registry::builtin();
+        let pairs = [
+            ("Vmess", "VLESS"),
+            ("HTTP", "HTTPS"),
+            ("HTTP2", "HTTP3"),
+            ("Socks5", "SSocks5"),
+            ("TUIC", "Juicity"),
+        ];
+        for (a, b) in pairs {
+            let (ea, eb) = (r.entry(a).unwrap(), r.entry(b).unwrap());
+            assert_eq!(ea.class, eb.class, "{a}/{b} should share a class");
+            assert_eq!(
+                ea.build.map(|f| f as usize),
+                eb.build.map(|f| f as usize),
+                "{a}/{b} should share a builder"
+            );
+        }
+        // And a type that does not share must differ.
+        assert_ne!(
+            r.entry("Vmess").unwrap().class,
+            r.entry("Trojan").unwrap().class
+        );
+    }
+
+    #[test]
+    fn unknown_and_pending_types_are_told_apart() {
+        let r = Registry::builtin();
+        assert!(r.build(&srv("direct")).is_ok());
+        assert_eq!(r.build(&srv("DIRECT")).unwrap().name(), "direct");
+
+        let unknown = r.build(&srv("Nonesuch")).err().expect("unknown type");
+        assert!(unknown.contains("not supported"), "got: {unknown}");
+        let pending = r.build(&srv("Snell")).err().expect("pending type");
+        assert!(pending.contains("not implemented"), "got: {pending}");
+    }
+
+    #[test]
+    fn chaining_respects_the_depth_cap() {
+        let r = Registry::builtin();
+        let mut s = srv("direct");
+        s.forward = true;
+        for depth in 0..MAX_DEPTH {
+            assert!(r.build_chain(&s, depth).is_ok(), "depth {depth} allowed");
+        }
+        let e = r.build_chain(&s, MAX_DEPTH).err().expect("past the cap");
+        assert!(e.contains("exceeds the cap"), "got: {e}");
+    }
+
+    #[test]
+    fn forwarding_wraps_the_backend() {
+        let r = Registry::builtin();
+        let mut s = srv("direct");
+        assert!(!s.forward);
+        // Not forwarding: the backend is used as-is.
+        assert!(r.build_chain(&s, 0).unwrap().name() == "direct");
+        // Forwarding: a chain sits in front of it, and still dials through.
+        s.forward = true;
+        let chained = r.build_chain(&s, 0).unwrap();
+        assert_eq!(chained.name(), "direct");
+        assert!(
+            chained.dial("127.0.0.1:1").is_err(),
+            "dial still reaches direct"
+        );
+    }
+
+    /// The F7 acceptance for backends: a new one is a row, registered from
+    /// outside this module, and the core is untouched.
+    #[test]
+    fn a_new_backend_is_one_registration() {
+        struct Echo;
+        impl Backend for Echo {
+            fn name(&self) -> &str {
+                "echo"
+            }
+            fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "test backend"))
+            }
+        }
+        fn echo_new(_s: &Server) -> Result<Box<dyn Backend>, String> {
+            Ok(Box::new(Echo))
+        }
+
+        let mut r = Registry::builtin();
+        r.register("Echo", "TestEcho", echo_new);
+        let built = r.build(&srv("Echo")).unwrap();
+        assert_eq!(built.name(), "echo");
+        assert_eq!(r.entry("Echo").unwrap().class, "TestEcho");
+    }
+}

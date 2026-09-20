@@ -1,0 +1,366 @@
+# SUPER HANDOVER — ShadowRocket 逆向 → 自研内核 ShadowCore
+
+> 给接手的 AI：读完本文即可 100% 恢复上下文并继续。**只在本 workspace 内作业**；
+> 仓库根 = `/Users/ciscohe/Desktop/Patch`（git，分支 main）；本工程目录 = `ShadowRocket/`。
+
+## 0. 任务背景与目标
+- 背景：对 iOS 代理引擎 **ShadowRocket PacketTunnel**（arm64 二进制）做 IDA 逆向，用于**个人学习 / 红客精神、非商业化**；只做架构理解，**不搬代码**。
+- 目标链：
+  1. 产出结构化《重实现规格书》→ 已完成（`analysis/PORT_SPEC.md` 等）。
+  2. 自研一个**逻辑等价、线协议互通、超快**的学习向内核，取名 **ShadowCore**。
+  3. 与 **Xray-core / sing-box** 做跑分对比。
+
+## 1. 硬性约束（务必遵守）
+- **不要停止对话 / 保持推进**（Qoder 不支持自动续跑；用户多次强调）。
+- 边界：**只碰 `ShadowRocket/` 目录**。
+- Git：英文 ASCII commit message；**绝不 force push**；**只 `git add` 本工程路径**（不要把 83MB 语料 `analysis/.ida-mcp/raw/` 提交）。参考 `../PD/GIT_GUIDE.md`。
+- 删除操作：先验证完整再删；禁止 shell `rm` 删源码。
+
+## 2. 目录与关键产物（均在 `ShadowRocket/`）
+```
+analysis/                         # 逆向规格（已完成，证据链）
+  PORT_SPEC.md (1045行)           # ★ 重实现规格书：§2 数据面 / §3 控制面 / §4 常量 / §6.1-26 深水协议
+  PORT_SPEC.symbols.md            # 函数/符号索引（A~O 组）
+  PORT_CHECKLIST.md               # 移植清单 M0~M6
+  BACKENDS.md                     # 28 后端类 / 483 方法（与语料零差异，已核验）
+  CLASSES.md / EXEC_SUMMARY.md / README.md / HANDOVER.md / notes.md
+  .ida-mcp/raw/                   # 语料库 20093 函数（83MB，勿提交）
+  .ida-mcp/{idamcp_client.py,worker.py,run_inida*.py,inida_*.py,loop.log}
+ShadowCore/                       # ★ 自研内核
+  PLAN.md                         # v0 路线图
+  KERNEL_PLAN.md                  # ★ v2(Rust) 地基优先计划（F1-F9 / U1-U8 / 验收门）
+  README.md  docs/{ARCHITECTURE.md,V2RAYN.md}
+  go.mod  cmd/ internal/ scripts/{smoke.sh,bench.sh}   # v0.1 (Go) 已跑通
+  core/                           # ★ v2 (Rust) F1 骨架（进行中）
+    Cargo.toml
+    src/{main.rs,config.rs,socks.rs,io_util.rs,tun.rs,net.rs,stream.rs}
+    src/backend/{mod.rs,direct.rs}
+    src/inbound/{mod.rs,socks5.rs,http.rs}
+```
+
+## 3. 环境（已部署）
+- 工具链：**Go 1.27.1**、**sing-box 1.14.1**、**Xray-core 26.3.27**、git 2.39、python3 3.9、node 24。
+- **Rust**：✅ 已装好（`cargo 1.98.1` / `rustc 1.98.1`，Homebrew）。
+  - 教训：ghcr.io 直连会**卡死**（0MB/15s）；换 **USTC 镜像**后 ~13MB/s 秒装：
+    `export HOMEBREW_API_DOMAIN="https://mirrors.ustc.edu.cn/homebrew-bottles/api"; export HOMEBREW_BOTTLE_DOMAIN="https://mirrors.ustc.edu.cn/homebrew-bottles"; brew install rust`
+  - `rust` 连带 `llvm@22`（~1GB）较大；若重装报锁冲突 → 旧进程还在下，等它完成，勿强删锁。
+- IDA MCP（HTTP JSON-RPC）：`POST http://127.0.0.1:13337/mcp`；客户端 `.ida-mcp/idamcp_client.py`（含 `wait_ready`）。
+- 后台守护进程（整夜采集）**已停止**（已稳态 done=0，语料 20093 完整）。如需再采：`python3 .ida-mcp/run_inida_loop.py`。
+
+## 4. Git 状态（main）
+- `8c0c263` feat: ShadowCore learning kernel (Go) + analysis specs（28 files/+4207）
+- `9c94f2c` chore: bench 三家对比（sing-box run -c）
+- `3cebb38`(近似) docs: KERNEL_PLAN.md（地基优先 Rust 计划）
+- `2b8b1d6` fix: F1 compiles on Rust 1.98（Rust 已装，镜像 tip）
+- `455f438` feat(core): finish F1 — buffered inbound conn, half-close relay, tests, smoke script
+- `00aec74` feat(core): F2 TUN abstraction（utun / /dev/net/tun / VpnService fd）
+- `0d451f5` feat(core): F3 userspace TCP/IP on smoltcp（ICMP + TCP termination）
+- `59e90b0` feat(core): F4 pooled refcounted buffers, proven allocation-free path
+- `cfd38ad` feat(core): F5 stream FSM（bitmask, gen-tag writes, remain, delayed ACK）
+- `faf0e29` feat(core): F6 serial queues and the coalescing timer
+- `f702656` feat(core): F7 backend registry and the unified cipher dispatch
+- `5e5334e` feat(core): F8 JSON config alongside the terse format
+- `475924d` feat(core): F9 property test, throughput bench, one-command gates
+- `18997ed` feat(core): U1 real AEADs and the Shadowsocks record framing
+- `e5b77a9` feat(core): U1 interop with an independent Shadowsocks server
+- `d05a2a1` feat(core): U1 Shadowsocks backend, reachable through the registry
+- `2743449` test(core): U1 full-path interop through a relay-mode Go node
+- `b399a28` test(core): U1 interop over two cipher families
+- `a8efbfc` feat(core): assemble the data path — TUN, stack, stream FSM and backend in one flow
+- `75cdd01` feat(core): the encrypted data path, end to end against an independent node
+- `af329ce` test(core): F9 benchmark through the assembled path, and one less copy
+- `2647b28` perf(core): decrypt records in place, as the author's cipher call does
+- `43eeb86` perf(core): seal records in place too, into the caller's queue
+- `790d795` fix(core): stop the TUN link losing packets when the device is full
+- `bda46cb` feat(core): U2 Trojan request framing, verified against a Go node
+- `a382886` test(core): stress the shape that flaked once, and retire the uncertainty（含 300 响应压力门禁）
+- `c6d35ba` / `b181bb9` docs: U2 handover；把"偶发丢包"结案为**量具问题**（§9）
+- `0849a42` feat(core): Trojan over TLS, and the contract that keeps it honest
+- `34204d6` feat(core): drive a TLS session on the inbound relay with a poll loop
+- `bf187c8` chore(bench): measure the SOCKS case honestly, and say why it is that case
+- `f662ddf` perf(core): move AEAD to ring, and measure why that was the right call（§6d，AES **2.4×**）
+- `d00cc5f` perf(core): one poll loop per connection instead of three threads（16 连接 +25%）
+- `5747b38` chore(bench): report peak RSS, where the compactness actually shows（1 连接 **2.7 MiB**）
+- `a33a3a3` docs(core): say why aes-192-gcm is missing instead of calling it a stub
+- `ea479c4` style(core): rustfmt the crate, kept apart from the changes it followed
+- `e6a0da2` perf(core): wait on the flows as well as the device（去掉"每响应 10ms 延迟地板"）
+- `4e32152` refactor(core): lift the poll relay out of poll_pipe into a Relay（共用事件循环**第一步**，纯重构）
+- `8740402` feat(core): a shared event loop for relays, off by default and said so（worker pool；A/B 实测比 `poll_pipe` 慢 19%/29%，故**不做默认**）
+- `8c44e62` docs: the Windows handover as a deliverable, blocker list included（含四处 Windows 原生构建阻塞点的静态审计）
+- `7cdc923` feat(core): the VMess and VLESS wire codecs, with the KDF pinned to Go（协议层：KDF/authID/密封头/chunk/响应头）
+- `bac5846` feat(core): VMess and VLESS behind the registry, settled by interop（**U2 完成**：两行已可用）
+- `53a53f0` docs: handover through U2, with the three things only interop could find
+- `f7955e2` feat(core): the fake-IP pool, from the offsets the spec recorded（**U3 起步**）
+- `702252a` feat(core): the DNS wire codec, written the way the engine writes it
+- `16af378` feat(core): the DNS tunnel's policy half - pools, cache and the fake-IP answer
+- `30d45c0` feat(core): a real DNS resolution through the Go node, and the gate for it
+- `173b27d` feat(core): the UDP path's bookkeeping - sessions, rejects and the STUN answer（**U6 起步**）
+- `503ca072` feat(core): one connected, non-blocking UDP socket per flow
+- `bdf3a430` feat(core): the IPv4 and UDP headers, read and written by hand
+- `f426bcfa` feat(core): the UDP entry, in the order the engine runs its checks
+- `37c52d0c` feat(core): a hook that sees each packet before the stack does
+- `cb314059` feat(core): the entry that acts on the UDP decision
+- `2354e285` test(interop): read the load before believing a failure（curl 超时 10s→30s + 打印负载）
+- 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
+- 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
+
+## 5. ShadowCore v0.1（Go）— 已验证 ✅
+- 能力：SOCKS5/HTTP CONNECT(mixed) 入站；后端注册表；`direct/Shadowsocks(AES-GCM AEAD)/Trojan(SHA224+TLS)`。
+- 验证命令（全绿）：
+  ```bash
+  cd ShadowRocket/ShadowCore
+  go build ./... && go test ./...            # SS AEAD 往返通过
+  bash scripts/smoke.sh                       # SOCKS5 + HTTP CONNECT + go test 全 PASS
+  SIZE_MB=32 RUNS=3 bash scripts/bench.sh     # 三家对比
+  ```
+- 最近基准（loopback 直连，非 TUN）：ShadowCore ~960MB/s · Xray ~1079 · sing-box ~1302（同量级）。
+- ⚠️ **口径纠正（IDA 复核，2026-09-19）**：原版 PacketTunnel 有**两个入口**——包级（`inputPacket:` → lwIP，即 F2–F5 那条路）与连接级（`NEProxySettings` + `DLWProxyTunnel` 的 SOCKS/HTTP 监听口）。**HTTP 流量走连接级，不走 lwIP**。因此：
+  - 主载荷要用**非 HTTP 裸 TCP（iperf3）**，HTTP 单独成组并标注走的是连接级路径；
+  - 优先找"代理共享"暴露的 SOCKS5 口（`proxyShareSocks5CredentialToken`），用 `curl/iperf3 --socks5` 直接驱动原版，才是同口径；
+  - 同 cipher 比三家是公平的（libsodium 在 M 系列走 armcrypto 汇编，我们走 RustCrypto，须记录差异）；
+  - 外挂只能做**归因微基准**（作者自己的 SS AEAD 封装 `sub_10010EA00/EC78` 零外部依赖，可单独调用），整进程外挂不可行（NSExtensionMain + 系统给 utun fd + 厂商 entitlement）。
+
+## 6. ShadowCore v2（Rust）— F1~F9 与 U1/U2 完成，性能收口中（见 §6d）
+- 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
+- 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
+- 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
+- 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
+  - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
+    - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
+    - `pipe()` 双向 pump，EOF 转 SHUT_WR 半关闭（否则先结束的一方等不到 FIN 而死等）。
+    - `encode_addr` 支持 `[::1]:port`；单测覆盖 config/socks/io_util。
+    - 验收：`bash scripts/smoke.sh`（SOCKS5 + **流水线 CONNECT** + cargo test）ALL PASS。
+  - **F2 TUN 抽象** `src/tun.rs`
+    - `trait TunDevice { recv, recv_into, send, raw_fd, set_nonblocking }`。
+    - macOS/iOS：`PF_SYSTEM` 控制套接字 → `com.apple.net.utun_control`；`recv_into` 用 **readv** 把 4 字节家族头与载荷分开读，`send` 用 **writev** 拼头，均无中转拷贝。
+    - Linux/Android：`/dev/net/tun` + `IFF_TUN|IFF_NO_PI`；`from_fd()` 收 Android `VpnService` 交来的 fd。ifreq 按字节布局（16 字节名字 + offset 16 的标志）以免受字长影响。
+    - `loopback`：内存 TUN 对（Condvar 队列），**无需 root** 即可跑通全数据面测试。
+    - 验收：`bash scripts/tun.sh`。真机 `sudo target/debug/shadowcore -tun-selftest`（建接口→ifconfig→ping→读到包）；非 root 时 EPERM 与 C 参考实现一致，证明只差权限。
+  - **F3 用户态 TCP/IP** `src/net.rs`
+    - `TunLink` 把 `TunDevice` 接成 smoltcp 的 link；`Net` 封装 `Interface`+地址+`SocketSet`，提供 `listen/connect/poll/tcp`。固定 random_seed 保证 ISN/端口可复现。
+    - 验收：ICMP echo 有应答；两个栈完成真实三次握手并双向传数据（均免 root，走内存 TUN 对）。
+  - **F4 零拷贝缓冲** `src/buf.rs`
+    - `Pool`+`Buf`：字节常驻池块，交接只搬引用。`share()`=`pbuf_ref`，最后一个引用 drop=`pbuf_free`（块回池），共享缓冲拒绝原地写（pbuf 写保护），池有上限=背压而非无限增长。
+    - `recv_into` 让内核字节直接落进池块；`TunLink` 收发全程走池块。
+    - 验收：**逐线程**分配计数器（进程级会被并发测试污染），稳态 256 次 poll **零分配**、池零增长。
+  - **F5 流 FSM** `src/stream.rs`
+    - 位掩码状态；写 tag `(gen<<32)|len` 且长度/代数越界即拆流；`pendingLength` 用 `share()` 保留未写尾巴并**先补发后新发**；`remainWriteData` 同法用于回客户端方向；延迟 ACK：读客户端 socket 的时机被阈值卡住（读才触发 ACK），覆盖字节按 **u16 分块**记账（lwIP `tcp_recved` 上限），`close()` 先结清再决定 Release/Defer。
+    - 验收：256 KiB 单流端到端字节完全一致，ACK 数 6 vs 180 个数据段（远低于逐段 ACK）。
+    - ⚠️ 诚实边界：smoltcp 自己的 delayed-ACK 与 poll 节奏主导线上 ACK 数，且它不暴露"给哪些事件发 ACK"，所以**读策略无法在线上分出高下**；合并决策与分块记账用单测直接验证，等 F5 的 FSM 换掉 smoltcp socket 后才在线上可见。
+  - **F6 串行队列 + 合并定时器** `src/queue.rs`
+    - `SerialQueue`：单属主线程、提交序执行；`on_queue()` 对应作者的 `dispatch_queue_set_specific` 判定（线程本地标记，指针比较即得）。`CoalescingTimer`：待触发期间再 schedule 只推移截止时间，所以一次突发事件只回调一次。`StackActor`：`Net` 生于且只活在该 actor 线程（状态无需锁），10k 次 kick 合并成几次 poll。
+    - 验收：10k 任务严格串行在**同一线程**、顺序=提交序、线程数不随连接数增长；10k kick → ≤20 次 poll。
+    - ⚠️ 诚实边界："CPU 平稳"由"单 worker + 无共享状态"佐证，未实测 CPU。
+  - **F7 后端注册表 + cipher 统一派发** `src/backend/mod.rs` · `src/cipher.rs`
+    - 注册表列出二进制字典的**全部 28 个 type**，并记录实现类，于是别名是事实而非注释：Vmess/VLESS、HTTP/HTTPS、HTTP2/HTTP3、Socks5/SSocks5、TUIC/Juicity 共类共 builder。未知类型报"not supported"，已知未实现报"not implemented"。`register()` 是扩展点（测试从模块外注册并构建，核心零改动）。链式：`depth >= 9` 拒绝，`forward` 包一层 chain。
+    - cipher：按 method id 单表派发（0x23/0x25/0x26 内部变体、0x27 aes-256-gcm、0x28/0x29 chacha20-ietf-poly1305、0x2a aez-384、0x2b..0x2d lea-gcm、0x2e rabbit128-poly1305、0x2f deoxys-ii-256）；`Dispatch` 持有 nonce 并在每次操作后递增（对应作者的 post-call 步骤），nonce = IV base ‖ LE64 计数器。`none` 用恒等变换，**真正的 AEAD 属 U1**，各占一行表。
+  - **F8 配置/CLI** `src/config.rs`
+    - JSON（对齐 DLWServer 子集，字段名与配置一致，除 `type` 外全部可省）+ 极简 `key=value`，`parse` 按首字符自动识别；`-gen-config` 产出的 JSON 能被自己读回（有单测）。`-config` 驱动起停已验证。
+  - **F9 测试与基准** — 部分完成
+    - ✅ 属性测试：200 个确定性随机种子 × 随机分片/随机 sink 接受量，验证 `pendingLength`/`remainWriteData` 两条保留路径**不重排、不丢字节**（该测试抓出并修掉了真实的乱序缺陷：尾巴没排空就写新数据）。
+    - ✅ 一键 `make test` / `make bench`，bench 出数见上。
+    - ❌ **未做**：三内核（ShadowCore/Xray/sing-box）**真 TUN 流量**对比——需要 root 建接口 + 两个内核二进制。目前只有 Go 原型 loopback 三方数据（§5）。
+- 下一步：见 §8（当前优先 = 共用事件循环的**第二步** worker pool）；F9 的真 TUN 对比与 `-tun-selftest` 仍需 root，由用户手动跑。
+- ⚠️ 仍未做：`inbound/http.rs` 只支持 CONNECT（明文代理不在范围）；`-tun-selftest` 真机分支未被非 root 会话执行过。
+
+## 6a. 数据面装配（Tunnel）— 两半已接通 ✅
+- `src/tunnel.rs`：**一次 poll 驱动**——TUN 收包 → smoltcp 终结 TCP → 每条流经 F5 流 FSM 转到后端（`Backend`），交接走 F4 池块。
+- 关键实现点（都是装配时被逼出来的，不是设计先验）：
+  - **透明代理必须接任意目的地址**：`Net` 开 `set_any_ip(true)`，目标取**被接受连接的目的端**（`local_endpoint()`），不是客户端地址；对端栈还需一条默认路由（真实客户端本来就有）。
+  - **F5 的 ACK 阈值必须配定时器**：只按阈值合并会把小请求（如一个 GET）无限期扣住——作者引擎里那个 flush 定时器就是干这个的；Tunnel 在"最早未读字节已等 2ms"时强制读一次。
+  - **一个 smoltcp socket 只服务一条连接**：接受后立刻换新 listener。**同端口的 listener 池不行**（实测：socket 停在 `SynReceived`，握手永不完成），因此同一批 ingress 里的第二个连接会被拒。lwIP 是 clone listen PCB（有真 backlog），smoltcp 表达不了 → 已写在模块注释里。
+  - **非阻塞 + 分帧必须缓冲**：SS 流只在**整条记录到齐**时才解密（记住"长度已解出"的中间态），否则短读会串帧；发送侧把塞不下的密文排队，写完才封下一条。
+- **装配路径吞吐**（`make bench-tunnel` / `cargo test --release -- --ignored --nocapture bench_tunnel`，16 MiB，内存 TUN 对；下载与上传两条都测、都逐字节校验）：
+  | 路径 | 下载（origin→client） | 上传（client→origin） |
+  |---|---|---|
+  | direct（无加密） | 149~250 MiB/s | 199~311 MiB/s |
+  | aes-256-gcm（SS） | 124~131 MiB/s | 73~181 MiB/s |
+  | chacha20-ietf-poly1305 | 75~94 MiB/s | 同量级 |
+  数字随机器负载波动明显（±40%），只可作为"同量级"证据。
+  ⚠️ 口径诚实说明：该数含**测试替身**（内存 TUN 每包一次 `Vec` 分配 + 两个 smoltcp 栈），所以远低于裸栈的 670~830 MiB/s；它是"装配可用 + cipher 边际成本"的证据，不是内核热路径上限。要拿真实上限必须走真 TUN（需 root）。
+- **修掉一个真 bug（由上面这个 bench 暴露）**：`Device::receive` 同时发 RxToken 和 TxToken，而 TxToken 正是 smoltcp 用来发 ACK 的；若此时已有"被设备拒绝而暂存"的包，ACK 会**覆盖**暂存包 → **静默丢包**，只能靠 TCP RTO 重传（表现为上传 bench 时快时慢地卡住）。现在：暂存包先冲，冲不掉就不取新包、也不发 token，双向都不丢；`TunLink` 还计数 refused 以便区分背压与丢失。修复后上传 bench 8/8 通过（此前 4/6）。
+  ⚠️ 这不是测试替身问题：真 utun 的 write 同样会 EAGAIN，封装层必须报"现在不能发"而不是吞掉错误。
+- **已做的热路径优化**：AEAD 增加 `open_detached`/`seal_detached`（原地加解密），记录不再为"载荷 + 解密输出/密文输出"分配 Vec，长度记录改用栈数组，SS 流的两端都就地操作。⚠️ 写方向（seal）**无实测**：`bench_tunnel` 是下载方向，seal 只承载那个小请求；要测上传得再加一个 origin 收数据的 bench。
+- **TUN 等待集不再是"只看设备 + 靠超时"**（`Tunnel::poll_set()` / `wait()`）：原先 `run_tun` 只 poll TUN 设备的 fd，流上的事件只能等 10ms 超时被发现 —— 那等于给**每个响应**压了一层 10ms 延迟地板（作者的做法是每组件一个 poll 集）。现在等待集 = 设备 fd + **每条流的远端 fd**（`POLLIN` 到远端 EOF 为止；只在**确实欠它字节**或 `wants_write()` 时才加 `POLLOUT`，否则几乎总是可写的 socket 会空转），超时退回为"定时器的上界"而非机制。测试断言等待集里含该流的 fd（`a_flow_crosses_the_stack_to_a_real_origin`）。⚠️ 诚实边界：**真机 utun 上的延迟改善未实测**（需 root），单测验证的是"等待集确实包含流 fd"这一机制。
+- 验收（**免 root、免外部服务**）：
+  - `tunnel::a_flow_crosses_the_stack_to_a_real_origin`：对端栈请求真实 origin 地址 → Tunnel 接受并拨号 → HTTP 响应头+体原样穿回。
+  - `tunnel::two_flows_do_not_share_state`：两条流并发（顺序握手，见上限制），共用缓冲/句柄错乱会失败而不是侥幸通过。
+  - **加密全链路**（需 Go 节点，见 §6b）：`TUN → 栈 → F5 → SS AEAD → Go 节点 → origin`，两个 cipher 都绿。
+
+## 6b. U1（Shadowsocks AEAD）— 已完成并**与独立实现互通** ✅
+- 代码：`src/cipher.rs`（AEAD 实现 + method id 派发表 + SS 记录封装）、`src/backend/ss.rs`（registry 里的 `Shadowsocks` 后端）。
+- 已实现：`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`；主密钥 `EVP_BytesToKey(MD5)`；每连接 `HKDF-SHA1(master, salt, "ss-subkey")`；记录格式 `[salt][enc(len)+tag][enc(payload)+tag]`；nonce = IV **原地递增**（对应作者的 post-call 步进）；`[ATYP][host][port]` 作为首记录。
+- 互通证据（**不需要真实付费节点**）：`bash scripts/interop.sh`（已并入 `make test`）用 **Go 写的独立 SS 节点**（不共享任何代码）跑三层、两个 cipher × 三层 = 6 组全绿：
+  1. 帧层（`cipher::tests::interops_with_the_go_shadowsocks_server`）；
+  2. 后端层（`backend::ss::tests::ss_backend_reaches_the_go_server`，覆盖 salt 生成/HKDF/ATYP）；
+  3. **全链路 A**：`curl --socks5 → shadowcore 入站 → SS AEAD → Go 节点(relay 模式) → python http.server`，断言响应体。
+  3'. **全链路 B（组合了 6a 的装配）**：`tunnel::the_tunnel_reaches_an_origin_through_the_go_node` —— `TUN → smoltcp → F5 → SS AEAD → Go 节点 → origin`，在进程内断言 body。
+  另有 KAT：`aes-128/256-gcm` 的密钥/随机数/密文/标签由 **Go 标准库**生成（`scripts/kat/main.go`，可重跑），Rust 侧逐字节一致。
+- ⚠️ 诚实边界：`chacha20-ietf-poly1305` 的互通靠 Go `x/crypto`（已下载到本机 module cache），**没有**用 RFC 8439 官方向量单独核对；`aez-384`、`lea-*-gcm`、`rabbit128-poly1305`、`deoxys-ii-256`、作者三个内部变体仍是 `pending()`（报"not implemented"）。
+  **`aes-192-gcm` 是另一类**：它是真实 SS 方法、`key_len_for` 也认（24 字节），但**换到 ring 之后发现 ring 根本没有 AES-192-GCM**（曾试图补上并加了 Go 生成的 KAT 向量，编译即报无此常量）。纯 Rust 那个引擎又不导出可用的 192 位别名，为单一方法再挂第二个引擎不划算，于是**保持未实现，但把原因写进错误信息**（"the AES engine in use (ring) has no 192-bit GCM"），并有断言钉住这句话——不是含糊的 stub。
+
+## 6c. U2（Trojan 请求帧 + TLS）— 帧与 TLS 均与独立实现互通 ✅
+- `src/backend/trojan.rs`：请求为 `hex(SHA-224(password)) CRLF cmd(0x01) ATYP addr CRLF payload`，ATYP 直接复用 F1 的 `encode_addr`。
+- 证据：密码哈希钉在 `openssl dgst -sha224` 产出的值上；头部布局有逐字节测试（含 port 的 0xbb —— 用 `from_utf8_lossy` 会把它换成 U+FFFD 并让所有偏移错位，这个坑已写进 §9）。Go 侧新增 **Trojan 节点**（校验凭证与命令，可 echo 或 relay），`scripts/interop.sh` 两层全绿：帧格式 + **整机** `curl → SOCKS5 → Trojan → Go 节点 → origin`（配置里写 `server=Trojan,...`，注册表据此构建）。
+- **TLS（`src/tls.rs`）**：rustls 0.23 + ring，`Server` 新增 `tls`/`sni`/`cert`（配置里是第 7 个 CSV 字段 + `sni=`/`cert=` 行）。证书策略是**钉住 CA**（首版刻意不接公共根库：基准/互通场景下更可复现），握手在 `connect` 内**同步完成**（`complete_io`），失败即报错而不是留个半开的会话。
+- **TLS 证据**：Go 节点现在**自己签 CA+叶子**（`IsCA=true` 的 CA 签 `IsCA=false` 的叶子，并把 CA DER 落盘供钉住）；`scripts/interop.sh` 两段全绿：帧层 TLS 互通（Trojan over TLS + 钉住证书），以及**整机** `curl → SOCKS5 → Trojan over TLS → Go 节点(relay) → origin`（入站中继现在能承载 TLS，见下）。
+- ⚠️ **诚实边界 1**：证书**钉 CA**，不是系统根库校验（`Other(OtherError(CaUsedAsEndEntity))` 那个坑：rustls 要求签名用的 CA 与叶子分开，Go 侧因此改成双证书）。
+- **入站中继已改为"两形态"**（原先的 TLS 死锁已解决）：`pipe()` 仍是快形态（每方向一线程、阻塞拷贝），但**只能给可拆分**的流用；TLS 是"一个对象同时持两个方向 + 一把锁"，一线程阻塞读会持锁让另一线程写不进去 → 死锁。故新增 `io_util::poll_pipe()`：**单线程交错驱动**，能搬的立刻搬，搬不动才 `poll()` 等；`Stream` 新增 `raw_fd()`/`wants_write()`，`TlsStream::wants_write()` 报"会话里还有没推出去的记录"，`Half` 结构保存"已读但还没被对端收下"的残留 —— 没有这个残留就只能无条件等 `POLLOUT`，而 socket 几乎总是可写 → 空转。`inbound::handle` 据此分流：可拆分走 `pipe`，否则走 `poll_pipe`；`poll_pipe` 在流没有 fd 时报 `Unsupported`（精确拒绝，而不是装成功）。两形态各自有测试（`poll_pipe_carries_both_directions_and_half_closes`、`poll_pipe_refuses_a_stream_without_a_descriptor`）。
+
+## 6d. AEAD 引擎换成 ring + 三内核实测（有数、有差距定位）✅/⚠️
+- **决策**：`cipher.rs` 的 `aes-128/256-gcm`、`chacha20-ietf-poly1305` 由 RustCrypto 换成 **`ring`**（`mod ring_aead`）。理由不是口味而是**口径**：作者引擎链的是 libsodium 的 armcrypto 路径，同 cipher 对比只有我方也走硬件指令才公平。RustCrypto 的 `aes` 确会走 aarch64 硬件后端、`polyval` 也有 armv8 分支，但实测就是慢（见下）。
+- **实测（`cargo test --release bench_aead_throughput_against_ring -- --ignored --nocapture`，同一台机、同 16KiB 记录、同一 `Aead::seal_aad` 调用）**：
+  | 引擎 | aes-256-gcm | chacha20 |
+  |---|---|---|
+  | 出货（ring） | **2051 MiB/s** | **561 MiB/s** |
+  | RustCrypto（现降级为 oracle） | 843 MiB/s | 257 MiB/s |
+  → AES **2.4×**、ChaCha **2.2×**。这个 bench 是"为什么换"的证据，也是以后复查的方法。
+- **正确性门禁没放水**：RustCrypto 实现**保留为独立 oracle**（`#[cfg(test)]`），新增 `the_two_engines_interoperate` 对三个算法 × 9 种长度（含 0/1/15/16/17/255/4096/16383）× 4 个 nonce 做**双向交叉验证**（一方封、另一方开，且都拒绝翻位后的记录）。加上原有的 **Go 生成的 KAT** 与 `scripts/interop.sh` 的**两个 cipher × 三层**互通（改用 ring 后仍全绿），换引擎这件事有四重独立证据。
+- **三内核实测（`SIZE_MB=64 RUNS=3`，SOCKS+SS-AEAD 口径，同一次运行内可比）**：
+  | | 1 连接 | 16 连接 |
+  |---|---|---|
+  | ShadowCore | 450 MB/s · **5.92 CPU-s/GB** | 301 MB/s · 10.65 CPU-s/GB |
+  | Xray | 482 MB/s · 7.68 | 491 MB/s · **10.10** |
+  | sing-box | 417 MB/s · 10.72 | 384 MB/s · 11.53 |
+  | direct（无客户端，天花板） | 1641 MB/s | — |
+  → **单连接：吞吐与 Xray 同档（450 vs 482），CPU/GB 反而最低（比 Xray 少 ~23%）**；这正是换引擎的直接收益（换之前是 440 MB/s / 7.20 CPU-s/GB，Xray 6.08）。
+- ⚠️ **诚实边界（也是下一步的方向）**：**16 连接时仍落后 Xray（301 vs 491）**，而 CPU/GB 已接近（10.65 vs 10.10）——说明剩下的差距**不在数据面、也不在 cipher，而在并发扩展**：当前是"每个连接两个线程（`pipe`）+ 每连接一个 accept 线程"，连接一多就全是线程与上下文切换成本。
+- **已做过的一刀（并把权衡如实记下）**：让入站中继改用单线程 `poll_pipe`（默认），即**每连接 1 线程**而非 3；为此给 `SsStream` 补了 `raw_fd()`（帧是我们加的，fd 就是节点 socket）与 `wants_write()`（半条记录排队时 true）。三种形态实测（各自同一次运行内可比）：
+  | 入站中继形态 | 1 连接 | 16 连接 |
+  |---|---|---|
+  | `pipe`（每方向一线程，3 线程/连接） | 450 MB/s · 5.92 CPU-s/GB | 301 MB/s · 10.65 CPU-s/GB |
+  | `poll_pipe` 16KiB 缓冲 | 466 · 6.24 | 375 · 13.76 |
+  | `poll_pipe` **32KiB 缓冲（出货）** | 449 · 6.40 | **378 · 12.09** |
+  | Xray（同三次运行） | 465~488 · 7.68~8.16 | 446~491 · 10.00~10.44 |
+  → **吞吐与扩展性赢了（16 连接 301→378，+25%），但 CPU/GB 在高并发下不如 `pipe`（12.09 vs 10.65）**：poll 每趟多一次 `poll` + 一次 would-block 读。仍选 poll 出货，因为它是**唯一能承载 TLS** 的形态，且吞吐/扩展是 KERNEL_PLAN §5 的口径。
+- **compact 有了硬数字（bench 新增 peak RSS 列）**：`SIZE_MB=64 RUNS=3` 同一次运行里——
+  | | 1 连接 | 16 连接 |
+  |---|---|---|
+  | ShadowCore | 478 MB/s · 6.08 CPU-s/GB · **2.7 MiB RSS** | 386 MB/s · 7.4 MiB RSS |
+  | Xray | 471 · 8.96 · 27.8 MiB | 432 · 39.7 MiB |
+  | sing-box | 389 · 10.56 · 41.6 MiB | 402 · 50.0 MiB |
+  → **内存是压倒性优势：1 连接比 Xray 小 ~10×、比 sing-box 小 ~15×；16 连接仍小 5~7×**。这正是"compact"这条要求目前最硬的证据（无 GC + 每连接仅一个 32KiB 栈缓冲，见 §6a/§F4）。
+  → 吞吐：**1 连接已是三家第一**；16 连接仍次于 Xray（386 vs 432）。CPU/GB 在 16 连接这一格三次运行读数波动大（10.65 / 12.09 / 17.12），**只能同运行内比较，且该格尚未定论**。
+- ⚠️ **下一步（已定位）**：真正的解法不是"每连接一个 poll 线程"，而是**所有连接共用的事件循环**（一个线程轮询全部连接）——即作者"每组件串行队列"的做法，也是 KERNEL_PLAN §4.8 的"合并定时器"该用上的地方。当前 `poll_pipe` 仍是"一连接一循环"，所以线程数虽降仍随连接数增长。
+  - ✅ **第一步已完成**（`4e32152`）：中继状态机抽成 `io_util::Relay`（`new`/`advance`/`poll_set`/`done`，非阻塞态回收放进 `Drop`），`poll_pipe` 变成"Relay + 循环"的薄包装。**纯重构、行为不变**：cargo 84 passed / 0 failed / 10 ignored，smoke·tun·interop 全 ALL PASS，release 零 warning。
+  - ✅ **第二步已做，并给出了结论**（`8740402`）：worker pool 落成 `core/src/relay_pool.rs`——`RelayPool::{new,global,submit}`，每 worker 一对 UnixStream 做唤醒管道，投递 = 轮询选 worker + 压队列 + 写一字节；worker 只 advance `poll` 报就绪的 relay，**另加"被领养时先无条件走一趟"**（这不是优化：握手把请求留在客户端预读队列里，那个 fd 在客户端再次发言前永远不会可读，等事件就是死等）。
+  - ❌ **结论：pool 不做默认路径。** 新增受控 A/B（`bench_relay_shapes`，同一进程内交替两臂、报告跨度）：**pool/poll_pipe = 0.81（1 连接）、0.71（16 连接）**，即慢 19% / 29%。亏在**每个 relay 每趟的固定成本**：多一次唤醒管道 read、取一次队列锁、以及每趟都要 poll（而 `poll_pipe` 用 `moved → continue` 直接跳过 poll）。单连接也慢 19% 恰恰说明这不是并发争用问题。故 `inbound::relay` 默认仍走 `poll_pipe`，pool 用 `SHADOWCORE_RELAY_POOL=1` 打开（开关存在就是为了下次能拿**出货二进制**重跑对比，而不是改代码）。
+  - ⏭ **因此"16 连接落后"的收口点不在线程数**（至少不在这两个形态之差）：同一次 A/B 里，16 连接下 16 条 `poll_pipe` 线程比 4 个 pool worker 快 41%。下一步该查别处，候选见 §8。
+- ⚠️ 数字受机器负载影响明显（同一配置两次跑，Xray 单连接出现过 482 与 669 两个值），**只可在同一次运行内横向比较**，不可跨运行比绝对值。
+
+## 7. 关键设计决策
+- 语言：Rust（≈C 性能、更强移植性；FFI 复用作者同款 C 库）。
+- 策略：**先把地基(F1-F9)做到最好，再上上层(U1-U8)**。
+- fidelity 口径：架构/行为/线格式等价；**不逐行一致**、不复制私有常数。
+- 基准必须走**真实数据路径**（TUN→lwIP→流→AEAD→出站）才有意义；当前 loopback 直连仅供参考。
+
+## 8. 下一步（严格按 KERNEL_PLAN.md）
+1. ~~**F1 收尾**~~：✅ `455f438`，`scripts/smoke.sh` ALL PASS。
+2. ~~**F2** TUN 抽象~~：✅ `00aec74`，`scripts/tun.sh`；真机读包需 `sudo`。
+3. ~~**F3** 用户态 TCP/IP（smoltcp）~~：✅ `0d451f5`，ICMP + 三次握手 + 双向数据。
+4. ~~**F4** 零拷贝缓冲~~：✅ `59e90b0`，稳态零分配已测量。
+5. ~~**F5** TCP 流 FSM~~：✅ `cfd38ad`，位掩码/tag/remain/延迟 ACK + 单流 256KiB 正确。
+6. ~~**F6** 串行队列 + 合并定时器~~：✅ `faf0e29`，10k 任务单线程串行 + 10k kick 合并。
+7. ~~**F7** 后端注册表 + cipher 统一派发~~：✅ `f702656`，28 类型全表 + method id 派发表。
+8. ~~**F8** 配置/CLI（JSON）~~：✅ `5e5334e`，JSON 与 key=value 双格式 + `-gen-config` 往返。
+9. **F9**（部分）：✅ 属性测试 + `make test`/`make bench`（裸栈 670~830 MiB/s）**+ 装配路径**（含 cipher，见 §6a 表）。
+   剩余：① 上传方向 bench（才能给 seal 路径出数）；② 真 TUN 三内核对比（见下，需 root）。
+   ❌ **待补**：三内核真 TUN 流量对比。需要：`sudo` 建 TUN 接口 + 装好 Xray/sing-box 二进制；
+   脚本骨架可复用 `../scripts/bench.sh`（Go 原型是 loopback 口径），TUN 模式要新增
+   "TUN→ShadowCore→出站" 与 "TUN→Xray/sing-box" 的同用例对比、3+ 次取中位。
+10. 上层（U 层）：~~U1 SS 全 AEAD~~：✅ 见 §6b（两个 cipher 与 Go 独立实现三层互通；KAT 由 Go 生成）。
+    数据面装配（§6a）已通：TUN→栈→F5→后端、且加密链路已验证。
+    U2：Trojan 帧 + **TLS**（§6c）+ **VMess/VLESS 已完成并与独立实现互通**（`bac5846`）——注册表两行已可用；`scripts/interop.sh` 新增 vmess/vless 段，对端是 **Xray（只作 peer，内核不链接不导入）**，双向都断言到 body。三个**只有真互通才能发现**的协议细节见 §9（cmdKey 不是 uuid / 地址端口在前 / chunk 长度前缀计的是密封长度）。
+    余下 U 层：~~VMess/VLESS~~（见上）→ **U3 DNS/Fake-IP（进行中）** → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+    **U3 进度（`f7955e2` → `30d45c0`）**：
+      - ✅ ① fake-IP 池 `src/fakeip.rs`：默认 `198.18.0.0/15`（RFC 2544 保留段，不与真实互联网冲突）、`base+{1,2,3,4}` 四个派生地址**保留不可分配**、命中判定 `(mask & addr) == base`、可分配池从 **base+5** 起、域名↔伪地址双向映射 + TTL + 机会式回收、`::ffff:0:%x:%x` 格式化、IPv6 伪地址前缀 = ASCII `"Shadowrocket"` + `0xF0`。
+      - ✅ ② DNS 线格式编解码 `src/dns.rs`：作者自研的 12B 头（随机 id、flags 只置 `0x0100`、QDCOUNT=1）、QNAME/QTYPE、压缩指针（带环路保护 → 拒绝而不是空转）、以及 `dummyIpRecordForName:type:` 等价的自答记录。
+      - ✅ ③ 策略层 `src/dns_tunnel.rs`：五个上游池的引擎顺序、真实 UDP 交换（先 connect 再收，只接受本查询的 id）、按**最短 TTL** 的缓存、伪造应答 + 反查（`name_for`）。
+      - ✅ ④ 互通段：`interop.sh` 的 `=== dns ===` 用 Go 节点的**手写 DNS 应答**做真 UDP 解析，且节点日志只有**一条**应答 → 证明第二次询问来自缓存。
+      - ⏭ **U3 尚未做**：DoT/DoH/DoQ（现只有 UDP；截断应答需 TCP 重试，代码里明确报"未实现"而不是给半条答案）；ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录目前按 `RData::Other` 原样保留未解析）；**接进数据面**（tunnel 拦截 UDP:53 用 fake-IP 自答 + 用 `domain_of` 把到达伪地址的连接还原成域名）——这需要先补 UDP 路径（U6）。
+    **U6 进度（`173b27d` + `503ca072`）**：
+      - ✅ 会话表 `src/udp.rs`：键 = `host:port:sport`（与作者的 `relayKeyWithHost:port:sport:` 一致：**含客户端源端口，不含客户端地址**，因为隧道后面只有一个客户端）+ 空闲超时回收；`rejectCache`（带 TTL 的记忆，避免客户端重试时每包重复匹配规则）；端口白名单（`allowPorts` 那一半，规则管理器那半属 U4）。
+      - ✅ **伪造 STUN 应答**：`proto == 0x2112A442` 且 `type == 7168` → 回一个 Binding Success，mapped address 给**伪地址**（XOR 后上线），让探测者拿不到真实地址——这是作者防 NAT 探测的做法。
+      - ✅ 每流一个 **connected + 非阻塞** 的 UDP socket `src/udp_relay.rs`：connected 让内核替我们丢掉其他来源的数据报（UDP 没有握手，这是它唯一能白拿的过滤）；非阻塞 + 暴露 `raw_fd` 让**同一个 poll 循环**既能驱动 UDP 也能驱动 TCP；由会话表按空闲超时关闭（UDP 没有 FIN，没人会替我们关）。
+      - ✅ **IPv4/UDP 报文编解码** `src/udp_packet.rs`：解析（含 **IHL>5 的选项头**、头部校验和验证）与**回包构造**；两个校验和都钉在用 Python 算出的向量上（本地永不会发现写错的校验和——包发得出去，但一路上每个接收方都默默丢掉）。**分片被明确拒绝**（枚举变体命名，而不是把第一片当整包转发）。
+      - ✅ **入口决策** `udp::decide`：按 `handlePacket:` 的**顺序**——STUN 先于一切 → 端口过滤先于目的查询 → 拒绝缓存先于二次查询 → 引擎自己的地址（DNS/网关/黑洞）先于池里的名字 → 真实地址直连 / 伪地址还原成名字。纯函数，顺序由测试钉住。
+      - ✅ **认领钩子** `net::Claim` + `TunLink`：钩子在包交 smoltcp **之前**看到它，被认领的包永不到栈，钩子自答的包从同一设备发出；被 **拒绝** 的包仍归栈（测试用一个 ICMP echo 证明：只认领 UDP:53 的钩子不会吞掉其他协议）。`Net::flush_claim()` 让 poll 循环把"上游回复到达时"才产生的包也能发出去（回复不是随着收包一起来的）。
+      - ✅ **执行层** `src/udp_entry.rs`：一次收包 → 自答（fake-IP 池）/ 开流（名字先解析，或直接地址）/ 拒绝（原因保留）。**回复形态与 flow key 分开存**：key 是引擎的（host + 目的端口 + 客户端源端口），而回复最需要的客户端**地址**恰恰不在里面。
+      - ⏭ **剩下的是"接进 Tunnel"**（机械动作）：`Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，并把 pool/filter/resolver 从 `Tunnel::new` 传进来（会改到 `main.rs` 与 tunnel 测试的构造）；另外 TCP 侧也需要 fake-IP 反查，才能在客户端用 fake 地址建 TCP 时还原成域名（U3 与 U4 的交界）。
+      - ⏭ 仍未做：中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；UoT。
+    **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
+    → **下一步优先：共用事件循环 —— 已做完并测出"此路不通"**（`4e32152` + `8740402`）。
+      - ✅ 第一步（纯重构，`4e32152`）：`io_util::Relay` 从 `poll_pipe` 里抽出状态机（`new`/`advance`/`poll_set`/`done`），`poll_pipe` 成为薄包装。
+      - ✅ 第二步（worker pool，`8740402`）：`core/src/relay_pool.rs`，含 3 个单测与受控 A/B `bench_relay_shapes`。
+      - ❌ **验收不达标，且原因已定位**：要求是 16 连接行 **≥ 430 MB/s 且 CPU-s/GB ≤ 11**；实际 A/B 里 pool 比 `poll_pipe` **慢 29%（16 连接）/ 19%（1 连接）**——不仅不更快，还更慢。故 `poll_pipe` 仍是默认，pool 收在 `SHADOWCORE_RELAY_POOL=1` 后面。
+      - ⏭ **要翻案，先打掉这三个每趟固定成本**（每个都是可数的）：① 唤醒管道的 `read` 每趟都做 → 改成只在 `poll` 报唤醒 slot 就绪时才排空；② 每趟都要抢一把 `Mutex` 取队列 → 换成 `AtomicUsize` 计数先探（只在非零时加锁）；③ 每趟都要 `poll` → 恢复"上一趟动过就跳过 poll"的快路，但加一个趟数上限以免热 relay 饿死同 worker 的其它连接。打完再用 `bench_relay_shapes` 判：**pool/pipe ≥ 1.0 才把它接回默认**。
+      - ⏭ **若不再攻 pool，则 16 连接的真收口点要换方向**：A/B 已否掉"线程数是瓶颈"这个前提，值得查的是 ① `SsStream::read` 每趟只返回一条记录（≤16383B），所以每趟至多挪 16KiB——瓶颈可能是**每趟的字节数**而不是线程；② 单连接 TTFB（作者引擎里对应的是握手路径，目前仍是每连接一个短命线程）；③ 三方跑分本身的量具（见 §9 新增条）。
+    可立刻做的收尾：把 `cipher.rs` 里 `pending()` 的算法补齐（aez/lea/rabbit/deoxys/内部变体；aes-192 见 §6b，卡在 ring 没有 192 位 GCM）。
+    ⚠️ 修正一条旧说法：**Tunnel 早已接进 CLI**（`-config` 带 tun 段 → `run_tun()` 建真 utun 并跑 Tunnel 循环），不需要再"接"。真正待补的是**root 下的一次真机验收**（`sudo target/debug/shadowcore -config <含 tun 段的配置>` 或 `-tun-selftest`），以及由它才能得出的三内核真 TUN 对比。
+    ⚠️ **未定性缺陷（优先级高于新功能）**：`interop.sh` 的 SOCKS 整机路径偶发挂死（负载 7 时 3 次挂 2 次，持满 30s 超时、零字节，与 cipher 无关，见 §9）。它**早于 U6 存在**，后果是 `make test` 会间歇性变红——建议先量化并定位它，再继续铺功能面。
+- 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
+
+## 9. 已踩过的坑（避免重犯）
+- SS `AEAD.Seal` 的 dst 与 plaintext **重叠用法不规范** → 用 `Seal(nil/独立buf,...)`。
+- SS 假服务器**响应方向漏写 salt**。
+- 冒烟脚本固定端口撞**残留旧服务**（404）→ 用动态端口。
+- 测试里 `t.Logf` 在测试结束后调用 → panic；改 stderr。
+- `brew install` 易被前台超时杀掉 → **后台跑 + 轮询**。
+- IDA：`entity_query` 默认只回 100 条需分页；`auto_analysis_ready` 未就绪时采集会固化半成品。
+- **brew 直连 ghcr.io 会静默卡死**（0MB/15s）→ 换 USTC 镜像（见 §3）。
+- 网络检查前**必须等对端真的在监听**（否则 dial 失败、客户端收到 RST 而不是"拒绝连接"，现象像 bug）。
+- `pipe()` 不传播半关闭（SHUT_WR）→ 先发完数据的一方等不到 FIN 而**死等**；EOF 必须转 FIN。
+- **`io::Error::new(kind, "msg")` 会堆分配**（约 3 次/次），放在 per-poll 热路径上就是稳态分配；无消息的 `ErrorKind::into()` 不分配。
+- 进程级分配计数器在并发测试里会把别的线程算进来 → 计量要**逐线程**。
+- smoltcp 的 `Device` 实现：`type RxToken<'a> = ... where Self: 'a`，且 `FnOnce(&mut [u8])` 这类省略生命周期的 bound 在 impl 里会被绑到 impl 生命周期上 → 用**具名生命周期 + where 子句**；`RxToken::consume` 的闭包参数是 `&[u8]`（不是 `&mut`）。
+- 让 smoltcp 的 `Device` 永远"有包"会让 `Interface::poll` 的 ingress 循环**永不退出** → 测试设备必须能报"空了"。
+- macOS 上验证 TUN 系统调用：**ctypes 传 ioctl request 可能 EFAULT**，别据此怀疑常量；用 clang 写 10 行 C 对照最快（本机结论：`CTLIOCGINFO=0xc0644e03`、`ctl_id=5`、`connect` 非 root 报 EPERM）。注意 XNU 的 `struct ctl_info` 是 **ctl_id 在前**、`ctl_name` 在后。
+- 真机 `sudo` 需密码 → 需要 root 的验收项拆成"免 root 合同测试 + 有 root 一键脚本"，别假装跑过。
+- **认证失败的 AEAD 记录不能消耗 nonce**：否则注入一条坏记录就能让接收方此后每条记录都错位（远端可触发的失步）。已修 + 回归测试。
+- **收发方向必须各自持有 nonce 计数器**：一个 `Dispatch` 既 seal 又 open 会在第一次 seal 后失步；SS 的加密/解密是独立对象。
+- 用 `read_line` 读没有换行的握手横幅会**永久阻塞**（bufio/BufReader 都一样）→ 定长 `read_exact`。
+- `cargo test` 的过滤参数**只接受一个**；多个过滤串要么用不带空格的单一子串，要么改写测试名。
+- RustCrypto 新版 API：`aead::Aead` 是 alloc 版（自带 `Payload{msg,aad}`，tag 后置）、`Nonce/Tag/Key` 都是 `Array` 别名，构造要用 `<&Nonce<C>>::try_from(slice)`（**turbofish 指定引用**，否则推断成按值复制）；`encrypt_in_place_detached` 已 deprecated。
+- **smoltcp 不能用"同端口多 listener"当 backlog**：实测握手停在 `SynReceived` 永不完成；只能"接受即换 listener"，代价是同批 ingress 的第二个连接被拒（lwIP 有真 backlog，smoltcp 没有）。
+- **非阻塞 socket 上做分帧必须自己缓冲**：`read_exact` 读到一半遇 `WouldBlock` 会丢半条记录并串帧；同理发送侧要塞不下的密文排队，否则半条记录被重封或丢失。
+- **`sample <name> 1` 前先杀掉同名的僵尸进程**：被杀掉的 `cargo test` 会留下同名的测试二进制，采样到的是**旧进程**（栈里出现已删除的函数），据此推断会南辕北辙。本会话为此浪费了数轮。
+- **TUN 封装层绝不能吞掉 `send` 的错误**：smoltcp 的 `TxToken` 一旦给出就认为包已发出，出错吞掉＝静默丢包（TCP 只能等 RTO）。正确做法：暂存并在下次 `transmit` 先冲；冲不掉就返回 `None`（背压），且 `receive` 在暂存非空时也不能取新包——否则给出去的那个 TxToken 会覆盖暂存包。
+- 排查"看起来卡死"时，先打印**各层队列深度**（两端 socket 的 txq/rxq、隧道自身持有量、EOF 标志）。本例四个队列全为 0 + 数据缺失 ⇒ 结论只能是"发出去但丢了"，而不是"卡住了"。
+- **对二进制帧做断言时别用 `from_utf8_lossy`**：非 UTF-8 字节（如端口 0xbb）会被替换成 3 字节 U+FFFD，后续所有偏移错位（Trojan 头测试因此空转一轮）。断言直接看 `&[u8]`。
+- **`cargo test` 的过滤串会互相撞名**：新增 `trojan_backend_reaches_the_go_server` 后被 SS 那段的 `reaches_the_go_server` 命中，于是拿 SS 节点跑 Trojan 测试（报"env 未设置"）。过滤器要写足前缀。
+- **曾经的一次"偶发丢包"已定性为量具问题，不是内核 bug**：某次运行只收到 HTTP 头、23 字节 body 缺失。真因是当时的隧道测试用 `received.len() >= BODY.len()` 当退出条件，而 **98 字节的响应头本身就比 body 长**，于是循环在 body 到达前就收工，报出一个不存在的丢失。两个测试现已改为**以响应标记为退出条件**（`tunnel.rs` 内有注释说明为何不能用字节数）。教训：**先怀疑量具，再怀疑被测** —— 与上面 lossy 字符串那条同源。
+  同形状的回归护栏：`stress_small_responses_through_the_go_node`（已并入 interop 门禁，单轮 60 请求 × 5 轮 = **300 个响应全部完整、且所有流都正常回收（finished == rounds）**）。staged-packet 修复后该形状未再出现，但真正的收口是上面那条退出条件。
+- RustCrypto 0.6 系 API 仍在变：`decrypt_in_place_detached` 属于 **`AeadInPlace` trait**，不 `use` 进作用域会报"no method named ..."；`encrypt_in_place_detached` 已 deprecated（用 `#[allow(deprecated)]` + 注释说明为何仍用它）。改这类代码时用**精确 Edit**，别用脆弱的字符串批量替换（本会话为此空转数轮）。
+- 用 `cargo test <filter>` 跑**需要特定测试装置**的用例时，filter 必须只命中该装置能服务的用例：用 echo 节点跑"relay 才有意义"的用例，失败原因是正确的（但浪费时间）。
+- **同机并行跑两份 benchmark，两份都作废**：本工程跑 `bench.sh` 时有另一个会话在同一台机器跑 `run.sh bench`，load 从 7 冲到 65，于是 A/B 里能跑 ~900 MB/s 的内核在三方跑分里只有 **21 MB/s** —— 看上去像"改动引入了 20 倍回归"。而且 `bench.sh` 是**逐行顺序**跑各家，尖峰永远砸在**第一行**上，恰好 `direct`/`ShadowCore` 总排最前，看起来永远最差。判据：先看 `uptime` 前后负载再决定这组数能不能用；要么改用**同进程内交替两臂**的 A/B（`bench_relay_shapes`），要么等机器静下来。
+- **跑分前先确认没有另一份跑分在跑**：`pgrep -fl 'bench|sing-box|xray|shadowcore'` + `uptime`。这比事后解释便宜得多。
+- **共享工作区被他人改到编译不过时，用 `git archive` 做隔离验证**：`git archive HEAD <crate> | tar -x -C core/target/verify`，再把**自己的文件**覆盖进去（`cp` 三份），在副本里 `make test`。好处有三：不碰对方在飞的改动、不动工作区、且**提交后的树本身就是验证过的那棵树**（HEAD + 我的文件）。本次 `cipher.rs` 被并行会话改成编译不过，`8740402` 就是这样验出来的。
+- **两个会话共用一个 shell 会互相抢终端**：`is_background` 起的命令会被另一个会话的命令整条替换，回显看到的不是自己的输出；`/tmp` 里的日志会随重启或对方清理而消失。结论：长任务的日志写进工程内 `core/target/`（已 gitignore），并且**用文件校验结果，不要靠终端回显**。
+- **`#[cfg(unix)]` 下的 `pub fn` 分两类，调用路径不同**：关联函数是 `relay_pool::RelayPool::global()`，模块级函数是 `relay_pool::enabled()`。把后者写进 `impl` 里，调用点会报 `cannot find function`（本次为此白编译两轮）。写之前先想它属于"某个 pool 实例"还是"要不要用 pool"。
+- **互通是线格式的唯一判据，自洽测试永远发现不了这三类错**（U2 VMess/VLESS 实测，`bac5846`）：
+  - **命令密钥不是 uuid**。作者的 `NewID` 是 `MD5(uuid ‖ "c48619fe-8f02-49e0-b9e9-edf763e17e21")`，所有头 KDF 都拿它的结果当种子。直接用 uuid 当种子 → 节点报 `user do not exist`（看起来像鉴权失败，实际是密钥错）。
+  - **地址是“端口在前”**。VMess 与 VLESS 都是 `[cmd][port(2)][atyp][addr]`，与 SOCKS5 的 `[atyp][addr][port]` **不同**。写成端口在后时，节点把前两字节当端口、把随后的字节当未知地址类型，于是**校验和窗口偏移两字节**，报的是 `invalid auth`（而不是“地址非法”）——症状会把人指向错误的方向。
+  - **长度前缀两处语义不同**。body chunk 的长度前缀计的是**密封长度**（含 16B tag），而响应头的长度记录计的是**明文长度**；两者帧形一样但含义不同。写错后者会让节点在第一个 body chunk 到达时就关连接，客户端只看到“零字节 EOF”。
+  - 配套证据手段（可复用）：能被外部向量钉住的就钉住（AES 单块用 FIPS-197、cmdKey 用 Python hashlib、FNV-1a 用 Python 按公开定义算、KDF 用 Go 标准库 HMAC）；**钉不住的（地址序、长度前缀）只能靠独立对端**。
+- **fake-IP 的四个派生地址不能当普通地址分配**（§2.6）：作者把 `base+{1,2,3,4}` 分别留给（未命名）/ DNS / 网关(控制通道) / 黑洞，所以可分配池从 **base+5** 开始。把 base+1 当第一个可分配地址会直接撞上引擎自己的特殊用途地址。另两条同源细节：命中判定是 `(mask & addr) == base`，**range 的 base 若带主机位必须先用掩码截断**（否则永不命中）；最小可用前缀是 **/29**（8 个地址 = base + 四个派生 + 三个可分配），再小就没有池了。
+- **`interop.sh` 的 SOCKS 整机路径有真实的偶发挂死（已定量 —— 别再归因于负载）**：它用 curl 加超时驱动整条链路，机器在跑别人（或你另一个会话）的跑分时会踩线，报 `curl: (28) ... with 0 out of 17 bytes received`；而 Go 节点日志会显示 `client salt: EOF`——那是 curl 超时的**后果**，不是原因，极容易被读成内核 bug。**量化**：负载 ~7 时连跑 3 次 → 1 通过 2 挂死；超时提到 30s 后**仍挂满 30s**（既不是负载窗口，也不是超时太短）；两次分别落在 chacha20-ietf-poly1305 与 aes-256-gcm 段（**与 cipher 无关**）；同一次运行里帧层/后端层/装配内核（同一条 Go relay）与 `smoke.sh`（SOCKS + direct）都通过 → 怀疑点收窄到 **SOCKS 入站那一段**（`inbound::serve` 握手 / `poll_pipe` / SS 后端首次写）。为定位而加的"超时 30s + 开头打印负载"值得留着，但**结论要从"负载"改掉**。
+- 教训（与上条同源）：**"偶发失败"在解释成 flake 之前必须先量化**。我曾两次把它归因为机器负载（当时负载确实高），但负载降到 7 后仍 2/3 复现 —— 错误归因会让真正的缺陷被"复跑一下就好"掩盖掉。
+- **`net::Claim` 钩子认领过多会静默打断 TCP**（`37c52d0c`）：钩子在每包入栈前跑，返回 true 就等于"这条包我的"，**栈再也看不到它**。所以"只认领 UDP"这种判断必须真的精确（用 `udp_packet::parse` 成功 + 目的端口），而且必须有"拒绝就留给栈"的回归测试（现用一个 ICMP echo 钉住）。钩子自己发不了包（设备正在被它所在的读操作借用），所以回复只能向上交回给 `TunLink` 从同一处发出。
+- 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。
+- Go 侧拉 `golang.org/x/crypto` **可以联网**（proxy.golang.org 通），因此 ChaCha20-Poly1305 也能找到独立 oracle；Go 的 `%q` 打印 `[]byte` **不是**合法 Rust 字面量（`\a`/`\v`/裸 UTF-8），KAT 生成器要输出 hex。
+- **别把"每方向一线程"当成通用中继**：`pipe()` 需要 `dup()` 出两个可独立阻塞的流，而 TLS 会话是**一个对象 + 一把锁**，一线程阻塞读会持锁让另一线程写不进去 → 死锁（现象是握手后 0 字节、不报错）。判据是"能不能被两个线程各持一半"，不是"是不是 socket"。
+- **单线程 poll 中继的三个要点**（`poll_pipe`）：① 必须留"已读但还没被对端收下"的**残留缓冲**，否则只能无条件等 `POLLOUT`，而 socket 几乎总是可写 → 空转；② 只有**真的还有残留**时才把 `POLLOUT` 加进 `poll` 事件（TLS 还要看 `wants_write()`，即会话里压着没推出去的记录）；③ `TlsStream::write` 在会话自己的缓冲满时返回 `Ok(0)`（不是 `WouldBlock`），用 `write_all` 会把它当 `WriteZero` 报错，所以中继必须用 `write` 并按"0 = 退让"处理。另：poll 用**超时**而不是无限等，对端不关闭就死掉时才不会把线程钉死。
+- **rustls 的两条**：① 握手中的 `complete_io` 必须在切非阻塞**之前**做完（半完成握手会把每条半截记录都推给 poll 循环）；② CA 证书**不能同时当叶子**（`CaUsedAsEndEntity`），自签节点必须"CA 签叶子"两张证书。
+- **"纯 Rust 实现"不等于"该默认选它"**：AES-GCM 换 ring 后 **2.4×**、ChaCha20 后 **2.2×**（§6d）。判据只能是**同口径实测**，不能是"文档说有硬件后端"——RustCrypto 的 aarch64 后端确实存在、`polyval` 也确有 armv8 分支，但实测就是慢一倍以上。更要注意：`sample` 里看到 `aes::backends::aarch64_aes::*` 这类符号只能说明"硬件后端被选中了"，**不能**推出"所以够快"。
+- **bench 必须每次重建被测二进制**：`bench.sh` 原先是"存在就复用 `target/release/shadowcore`"，改代码后跑 bench 会**静默测旧二进制**（本节两次数字不一致曾差点据此得出错误结论）。现在无条件 `cargo build --release`（增量编译很便宜）。
+- **`cargo fmt` 不是"只格式化我改的文件"**：它会重排整 crate（本次顺手一跑就把 11 个文件、+303/-112 变成未提交改动，`git diff -w` 也看不出来，因为 rustfmt 是**拆行**而不是改空白）。要么跑完单独提一个 `style:` commit，要么别在中途跑——否则下次接手会看到一堆与自己无关的 diff 而不知来源。
+- **对比两行数字前先确认它们在比同一件事**：`ring` 原生 API 那一行比出货路径**慢**（1493 vs 2157 MiB/s），因为它每轮多一次 `copy_from_slice` 做 16KiB 拷贝，而出货路径把明文 `to_vec()` 后直接原地封。这种行看似"更有料"，实则是**不同工作量**，已从 bench 里删掉，只留两行同 `Aead::seal_aad` 的口径。
+
+## 10. 关键证据（PORT_SPEC 索引）
+- 零拷贝/双 lwIP：§2.2；DLWLwipContext：§2.3；TCP 流 FSM：§2.4；UDP：§2.5；DNS+Fake-IP：§2.6；
+  Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
+
+---
+**接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo **84 passed / 0 failed / 10 ignored** + smoke + tun + interop 全部 ALL PASS）
+→ `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
+需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest`（用户手动跑一次即可补上该证据）。
