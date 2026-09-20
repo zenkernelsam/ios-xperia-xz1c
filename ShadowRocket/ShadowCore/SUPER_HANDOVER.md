@@ -89,6 +89,11 @@ ShadowCore/                       # ★ 自研内核
 - `8c44e62` docs: the Windows handover as a deliverable, blocker list included（含四处 Windows 原生构建阻塞点的静态审计）
 - `7cdc923` feat(core): the VMess and VLESS wire codecs, with the KDF pinned to Go（协议层：KDF/authID/密封头/chunk/响应头）
 - `bac5846` feat(core): VMess and VLESS behind the registry, settled by interop（**U2 完成**：两行已可用）
+- `53a53f0` docs: handover through U2, with the three things only interop could find
+- `f7955e2` feat(core): the fake-IP pool, from the offsets the spec recorded（**U3 起步**）
+- `702252a` feat(core): the DNS wire codec, written the way the engine writes it
+- `16af378` feat(core): the DNS tunnel's policy half - pools, cache and the fake-IP answer
+- `30d45c0` feat(core): a real DNS resolution through the Go node, and the gate for it
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
@@ -259,7 +264,13 @@ ShadowCore/                       # ★ 自研内核
 10. 上层（U 层）：~~U1 SS 全 AEAD~~：✅ 见 §6b（两个 cipher 与 Go 独立实现三层互通；KAT 由 Go 生成）。
     数据面装配（§6a）已通：TUN→栈→F5→后端、且加密链路已验证。
     U2：Trojan 帧 + **TLS**（§6c）+ **VMess/VLESS 已完成并与独立实现互通**（`bac5846`）——注册表两行已可用；`scripts/interop.sh` 新增 vmess/vless 段，对端是 **Xray（只作 peer，内核不链接不导入）**，双向都断言到 body。三个**只有真互通才能发现**的协议细节见 §9（cmdKey 不是 uuid / 地址端口在前 / chunk 长度前缀计的是密封长度）。
-    余下 U 层：VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+    余下 U 层：~~VMess/VLESS~~（见上）→ **U3 DNS/Fake-IP（进行中）** → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+    **U3 进度（`f7955e2` → `30d45c0`）**：
+      - ✅ ① fake-IP 池 `src/fakeip.rs`：默认 `198.18.0.0/15`（RFC 2544 保留段，不与真实互联网冲突）、`base+{1,2,3,4}` 四个派生地址**保留不可分配**、命中判定 `(mask & addr) == base`、可分配池从 **base+5** 起、域名↔伪地址双向映射 + TTL + 机会式回收、`::ffff:0:%x:%x` 格式化、IPv6 伪地址前缀 = ASCII `"Shadowrocket"` + `0xF0`。
+      - ✅ ② DNS 线格式编解码 `src/dns.rs`：作者自研的 12B 头（随机 id、flags 只置 `0x0100`、QDCOUNT=1）、QNAME/QTYPE、压缩指针（带环路保护 → 拒绝而不是空转）、以及 `dummyIpRecordForName:type:` 等价的自答记录。
+      - ✅ ③ 策略层 `src/dns_tunnel.rs`：五个上游池的引擎顺序、真实 UDP 交换（先 connect 再收，只接受本查询的 id）、按**最短 TTL** 的缓存、伪造应答 + 反查（`name_for`）。
+      - ✅ ④ 互通段：`interop.sh` 的 `=== dns ===` 用 Go 节点的**手写 DNS 应答**做真 UDP 解析，且节点日志只有**一条**应答 → 证明第二次询问来自缓存。
+      - ⏭ **U3 尚未做**：DoT/DoH/DoQ（现只有 UDP；截断应答需 TCP 重试，代码里明确报"未实现"而不是给半条答案）；ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录目前按 `RData::Other` 原样保留未解析）；**接进数据面**（tunnel 拦截 UDP:53 用 fake-IP 自答 + 用 `domain_of` 把到达伪地址的连接还原成域名）——这需要先补 UDP 路径（U6）。
     **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
     → **下一步优先：共用事件循环 —— 已做完并测出"此路不通"**（`4e32152` + `8740402`）。
       - ✅ 第一步（纯重构，`4e32152`）：`io_util::Relay` 从 `poll_pipe` 里抽出状态机（`new`/`advance`/`poll_set`/`done`），`poll_pipe` 成为薄包装。
@@ -313,6 +324,7 @@ ShadowCore/                       # ★ 自研内核
   - **地址是“端口在前”**。VMess 与 VLESS 都是 `[cmd][port(2)][atyp][addr]`，与 SOCKS5 的 `[atyp][addr][port]` **不同**。写成端口在后时，节点把前两字节当端口、把随后的字节当未知地址类型，于是**校验和窗口偏移两字节**，报的是 `invalid auth`（而不是“地址非法”）——症状会把人指向错误的方向。
   - **长度前缀两处语义不同**。body chunk 的长度前缀计的是**密封长度**（含 16B tag），而响应头的长度记录计的是**明文长度**；两者帧形一样但含义不同。写错后者会让节点在第一个 body chunk 到达时就关连接，客户端只看到“零字节 EOF”。
   - 配套证据手段（可复用）：能被外部向量钉住的就钉住（AES 单块用 FIPS-197、cmdKey 用 Python hashlib、FNV-1a 用 Python 按公开定义算、KDF 用 Go 标准库 HMAC）；**钉不住的（地址序、长度前缀）只能靠独立对端**。
+- **fake-IP 的四个派生地址不能当普通地址分配**（§2.6）：作者把 `base+{1,2,3,4}` 分别留给（未命名）/ DNS / 网关(控制通道) / 黑洞，所以可分配池从 **base+5** 开始。把 base+1 当第一个可分配地址会直接撞上引擎自己的特殊用途地址。另两条同源细节：命中判定是 `(mask & addr) == base`，**range 的 base 若带主机位必须先用掩码截断**（否则永不命中）；最小可用前缀是 **/29**（8 个地址 = base + 四个派生 + 三个可分配），再小就没有池了。
 - 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。
 - Go 侧拉 `golang.org/x/crypto` **可以联网**（proxy.golang.org 通），因此 ChaCha20-Poly1305 也能找到独立 oracle；Go 的 `%q` 打印 `[]byte` **不是**合法 Rust 字面量（`\a`/`\v`/裸 UTF-8），KAT 生成器要输出 hex。
 - **别把"每方向一线程"当成通用中继**：`pipe()` 需要 `dup()` 出两个可独立阻塞的流，而 TLS 会话是**一个对象 + 一把锁**，一线程阻塞读会持锁让另一线程写不进去 → 死锁（现象是握手后 0 字节、不报错）。判据是"能不能被两个线程各持一半"，不是"是不是 socket"。
