@@ -209,6 +209,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 #   tun_dns_cert=/path/to/ca.der
 #   rule=DOMAIN-SUFFIX,example.com,DIRECT    # 可重复，按序；第一条命中即答案
 #   rule=IP-CIDR,10.0.0.0/8,REJECT
+#   rule_file=extra.conf                     # 规则文件（相对配置文件解析），可重复；先内联后文件
 ```
 
 **跑分前先确认机器是空的**：`uptime`。本工程的教训是——同机并行跑两份 benchmark 时，load 会从 7 冲到 65，
@@ -296,7 +297,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     并接进 TCP accept 路径（验收：一个 IP 规则把流直连出去、一个域名规则走代理、一个规则拒绝）。
     **规则也决定 DNS：`DIRECT` 的名字不进 fake-IP 池，而是转发上游用真应答**，并把真应答的**地址→名字**
     记下来（否则名字一旦真解析，写在名字上的规则会默默失效）。`no-resolve` 按规范就是"不触发 DNS"——
-    **不带它的地址规则会先查一次名字再匹配**（测试成对断言：stub 计数 >0 与 =0）。
+    **不带它的地址规则会先查一次名字再匹配**（测试成对断言：stub 计数 >0 与 =0）。规则也能来自文件：
+    `rule_file=<路径>`（对应作者的 `loadWithFileName:`；先内联后文件、先到者先赢，文件读不到就带名字拒绝启动）。
     **规范记了但没定义的一律“记录 + 上报”而不是猜**（GeoIP/IP-ASN 要 MMDB、USER-AGENT/URL-REGEX 要 HTTP 层、
     RULE-SET/DOMAIN-SET/SCRIPT 要加载、`extended-matching` 语义未知）：启动时会把不能执行的行逐条打印出来。
 - **性能收口**：入站中继抽出 `io_util::Relay`（`4e32152`）后做共用事件循环（`8740402`），**受控 A/B 测出它更慢**

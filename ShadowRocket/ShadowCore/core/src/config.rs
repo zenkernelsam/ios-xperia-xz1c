@@ -62,6 +62,14 @@ pub struct TunConfig {
     /// lines mean what their sequence says rather than what a set of them contains.
     #[serde(default)]
     pub rules: Vec<String>,
+    /// Rule documents to load after `rules`, in the order they are listed.
+    ///
+    /// The engine loads rule files (`loadWithFileName:`); what it does *not* record is how a
+    /// file's rules and the config's own lines interleave, so this defines it: the inline rules
+    /// come first, then each file in the order given. An earlier rule still wins, because the
+    /// list is the semantics.
+    #[serde(default)]
+    pub rule_file: Vec<String>,
 }
 
 /// The transports the DNS hijack can put its query on.
@@ -203,6 +211,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     dns_sni: None,
                     dns_cert: None,
                     rules: Vec::new(),
+                    rule_file: Vec::new(),
                 });
                 tun.address = address;
                 tun.prefix = prefix;
@@ -280,6 +289,14 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "rule needs a tun= line first".to_string())?;
                 tun.rules.push(v.trim().to_string());
+                cfg.tun = Some(tun);
+            }
+            // A rule document to load, resolved next to this config file.
+            "rule_file" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "rule_file needs a tun= line first".to_string())?;
+                tun.rule_file.push(v.trim().to_string());
                 cfg.tun = Some(tun);
             }
             other => return Err(format!("unknown key: {other}")),
@@ -570,6 +587,26 @@ mod tests {
         // A rule with nowhere to apply is refused rather than ignored: the listening proxy
         // has no rule path, and a config that put one there was asking for something.
         assert!(parse("rule=DOMAIN,a.example,DIRECT\n").is_err());
+
+        // Rule files are kept in the order listed, and are a different thing from inline rules
+        // because the merge order between the two is defined rather than implied.
+        let c = parse(
+            "tun=10.9.0.2/24\n\
+             rule=DOMAIN,a.example,PROXY\n\
+             rule_file=extra.conf\n\
+             rule_file=more.conf\n",
+        )
+        .unwrap();
+        let tun = c.tun.expect("tun config");
+        assert_eq!(tun.rules.len(), 1);
+        assert_eq!(
+            tun.rule_file,
+            vec!["extra.conf".to_string(), "more.conf".to_string()]
+        );
+        assert!(
+            parse("rule_file=extra.conf\n").is_err(),
+            "needs the tun path"
+        );
 
         let c =
             parse(r#"{"tun":{"address":"10.9.0.2","rules":["DOMAIN,a.example,DIRECT"]}}"#).unwrap();

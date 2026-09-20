@@ -307,9 +307,10 @@ pub fn fake_answer(query: &[u8], addr: Ipv4Addr, ttl: u32) -> Result<Vec<u8>, St
         .ok_or_else(|| "the query has no whole question to answer".to_string())?;
 
     let mut out = Vec::with_capacity(question_end + 16);
-    out.extend_from_slice(&head[..2]); // the same id
-                                       // QR set, recursion desired echoed, recursion available: this is an answer, and
-                                       // there is no upstream behind it to be asked.
+    // The same id, then the answer's flags.
+    out.extend_from_slice(&head[..2]);
+    // QR set, recursion desired echoed, recursion available: this is an answer, and there is
+    // no upstream behind it to be asked.
     let flags = FLAG_QR | FLAG_RD | FLAG_RA;
     out.extend_from_slice(&flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // one question

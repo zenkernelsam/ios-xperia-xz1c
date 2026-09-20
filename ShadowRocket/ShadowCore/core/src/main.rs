@@ -153,7 +153,7 @@ fn main() {
 
     // TUN mode: intercept a port on a device instead of listening on a socket.
     if let Some(tun_cfg) = cfg.tun.clone() {
-        run_tun(&tun_cfg, backend);
+        run_tun(&tun_cfg, &cfg_path, backend);
     }
 
     let mode = inbound::Mode::Mixed;
@@ -176,7 +176,7 @@ fn main() {
 /// and each flow is relayed through the configured backend.
 ///
 /// Never returns: the loop owns the device until the process is stopped.
-fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> ! {
+fn run_tun(tun_cfg: &config::TunConfig, cfg_path: &str, backend: Arc<dyn backend::Backend>) -> ! {
     let dev = match tun::open(tun_cfg.unit) {
         Ok(d) => d,
         Err(e) => {
@@ -216,7 +216,7 @@ fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> !
     // honour is printed rather than dropped, because a config that leans on one of them must
     // not look like it was applied - and a line that is malformed stops the run instead of
     // quietly leaving the device ruleless.
-    match rules::Rules::parse(&tun_cfg.rules.join("\n")) {
+    match load_rules(tun_cfg, cfg_path) {
         Ok(rules) => {
             println!("  rules: {} loaded", rules.len());
             for line in rules.unsupported() {
@@ -356,6 +356,30 @@ fn run(prog: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// Load the rules: what the config carried, then the files it names, in that order.
+///
+/// Both halves come from the spec: the terse format carries rule lines, and the engine loads
+/// rule documents on top of them (`loadWithFileName:`). The merge order is defined here because
+/// the spec does not define it, and a file that cannot be read - or a line that is malformed -
+/// stops the run with the file named: a device that started anyway would be running with fewer
+/// rules than its config asked for, which is the failure that looks like success.
+fn load_rules(tun_cfg: &config::TunConfig, cfg_path: &str) -> Result<rules::Rules, String> {
+    let mut rules = rules::Rules::parse(&tun_cfg.rules.join("\n"))?;
+    // Relative to the config, because that is where a path in the config is read from.
+    let dir = std::path::Path::new(cfg_path)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    for file in &tun_cfg.rule_file {
+        let at = dir.join(file);
+        let text = std::fs::read_to_string(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+        let from_file = rules::Rules::parse(&text).map_err(|e| format!("{}: {e}", at.display()))?;
+        println!("  rule_file {}: {} rule(s)", at.display(), from_file.len());
+        rules.append(from_file);
+    }
+    Ok(rules)
+}
+
 /// Install the DNS hijack when the config carries an upstream, and say which way it went.
 ///
 /// Split out of `run_tun` so it can be exercised without root: creating the interface is the
@@ -401,6 +425,57 @@ fn install_dns<D: tun::TunDevice>(
             ))
         }
         None => Ok("dns hijack off: set tun_dns=<host:port> to answer names locally".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod rules_wiring {
+    use super::*;
+
+    fn named(host: &str) -> rules::Request<'_> {
+        rules::Request {
+            domain: Some(host),
+            ip: None,
+            src: None,
+            port: 443,
+            network: rules::Network::Tcp,
+        }
+    }
+
+    /// A config's own rules and the rule files it names are both loaded, and a file that cannot
+    /// be read is named rather than quietly skipped.
+    #[test]
+    fn the_configs_rules_and_its_files_are_both_loaded() {
+        let dir = std::env::temp_dir().join(format!("shadowcore-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        std::fs::write(dir.join("extra.conf"), "DOMAIN,from.file,DIRECT\n").expect("write");
+        let cfg_path = dir.join("rules.txt");
+        std::fs::write(
+            &cfg_path,
+            "tun=10.9.0.2/24\nrule=DOMAIN,from.config,PROXY\nrule_file=extra.conf\n",
+        )
+        .expect("write");
+
+        let cfg = config::load(&cfg_path.to_string_lossy()).expect("the config parses");
+        let tun = cfg.tun.expect("a tun section");
+        let rules = load_rules(&tun, &cfg_path.to_string_lossy()).expect("loaded");
+        assert_eq!(rules.len(), 2, "one from the config, one from the file");
+        assert!(
+            rules.decide(&named("from.config")).is_some(),
+            "the config's own rule is there"
+        );
+        assert!(
+            rules.decide(&named("from.file")).is_some(),
+            "and so is the file's"
+        );
+
+        // A file that is not there names itself in the error.
+        std::fs::write(&cfg_path, "tun=10.9.0.2/24\nrule_file=absent.conf\n").expect("write");
+        let cfg = config::load(&cfg_path.to_string_lossy()).expect("parses");
+        let e = load_rules(&cfg.tun.expect("tun"), &cfg_path.to_string_lossy())
+            .err()
+            .expect("refused");
+        assert!(e.contains("absent.conf"), "got: {e}");
     }
 }
 

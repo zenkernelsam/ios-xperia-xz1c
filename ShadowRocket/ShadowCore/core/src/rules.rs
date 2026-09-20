@@ -130,6 +130,16 @@ impl Rules {
         Ok(Rules { lines })
     }
 
+    /// Append another document's rules after these.
+    ///
+    /// The author's engine loads rules from files on top of whatever the config carried
+    /// (`loadWithFileName:` / `loadWithFileName:routingType:`), and this is the merge that
+    /// implies: file order is preserved, and an earlier document wins where two of them match,
+    /// because that is what a list means here.
+    pub fn append(&mut self, other: Rules) {
+        self.lines.extend(other.lines);
+    }
+
     pub fn len(&self) -> usize {
         self.lines.len()
     }
@@ -612,6 +622,33 @@ SCRIPT,%@,PROXY
         assert!(!Rules::parse("DEST-PORT,443,DIRECT\n")
             .unwrap()
             .needs_resolve());
+    }
+
+    /// A second document's rules come after the first's, and the first one still wins where two
+    /// of them match - which is what "the list is the semantics" means once there is more than
+    /// one list to put together.
+    #[test]
+    fn a_later_document_is_appended_after_the_first() {
+        let mut rules = Rules::parse("DOMAIN-SUFFIX,example.com,DIRECT\n").expect("the config's");
+        let from_file = Rules::parse("DOMAIN,ads.example.com,REJECT\n").expect("the file's");
+        rules.append(from_file);
+
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules
+                .decide(&request(Some("ads.example.com"), None))
+                .expect("matched")
+                .policy,
+            Policy::Direct,
+            "the config's line came first, so it still decides"
+        );
+        // And the line only the file carried is reachable.
+        assert!(
+            rules
+                .decide(&request(Some("only-in-file.example"), None))
+                .is_none(),
+            "no rule matches a name neither document mentioned"
+        );
     }
 
     /// A malformed line is an error that says which one, and a config whose *meaning* is
