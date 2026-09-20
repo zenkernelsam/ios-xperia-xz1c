@@ -23,6 +23,7 @@ mod io_util;
 mod lua;
 mod net;
 mod queue;
+mod quic;
 #[cfg(unix)]
 mod relay_pool;
 mod rules;
@@ -477,6 +478,13 @@ fn install_dns<D: tun::TunDevice>(
                         cert.ok_or("tun_dns_transport=doh needs tun_dns_cert, the CA to pin")?;
                     tunnel.intercept_doh(upstream, DNS_PORT, sni, cert);
                     format!("doh (sni {sni}, pinned {cert})")
+                }
+                config::DnsTransport::Doq => {
+                    let sni = sni.ok_or("tun_dns_transport=doq needs tun_dns_sni")?;
+                    let cert =
+                        cert.ok_or("tun_dns_transport=doq needs tun_dns_cert, the CA to pin")?;
+                    tunnel.intercept_doq(upstream, DNS_PORT, sni, cert);
+                    format!("doq (sni {sni}, pinned {cert})")
                 }
             };
             let (base, prefix_len) = {

@@ -93,6 +93,9 @@ pub enum DnsTransport {
     /// DNS over HTTPS (`DLWDohSocket`): the query POSTed to `/dns-query`. What RFC 8484 says about
     /// the HTTP version, and what this kernel therefore is, is in `dns_tunnel::exchange_doh`.
     Doh,
+    /// DNS over QUIC (`ngtcp2`'s family): RFC 9250, one bidirectional stream per query. What the RFC
+    /// fixes, and what this client does not do, is in `quic.rs`.
+    Doq,
 }
 
 fn default_prefix() -> u8 {
@@ -358,16 +361,17 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                 tun.dns = Some(upstream);
                 cfg.tun = Some(tun);
             }
-            // udp (default), tcp, dot or doh (the last two need tun_dns_sni and tun_dns_cert).
+            // udp (default), tcp, dot, doh or doq (the last three need tun_dns_sni and tun_dns_cert).
             "tun_dns_transport" => {
                 let transport = match v.trim() {
                     "udp" => DnsTransport::Udp,
                     "tcp" => DnsTransport::Tcp,
                     "dot" => DnsTransport::Dot,
                     "doh" => DnsTransport::Doh,
+                    "doq" => DnsTransport::Doq,
                     other => {
                         return Err(format!(
-                            "bad tun_dns_transport {other:?}: expected udp, tcp, dot or doh"
+                            "bad tun_dns_transport {other:?}: expected udp, tcp, dot, doh or doq"
                         ))
                     }
                 };
@@ -819,6 +823,23 @@ mod tests {
             "parsed, to be refused later"
         );
         assert!(bare.dns_sni.is_none() && bare.dns_cert.is_none());
+
+        // DoQ is the same pair for the same reason: it is a TLS handshake over QUIC, so there is
+        // still a name to check the certificate against and still an anchor to check it with.
+        let c = parse(
+            "tun=10.9.0.2/24\ntun_dns=1.1.1.1:853\ntun_dns_transport=doq\n\
+             tun_dns_sni=cloudflare-dns.com\ntun_dns_cert=/tmp/ca.der\n",
+        )
+        .unwrap();
+        let tun = c.tun.expect("tun config");
+        assert_eq!(tun.dns_transport, DnsTransport::Doq);
+        assert_eq!(tun.dns_sni.as_deref(), Some("cloudflare-dns.com"));
+        let bare = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1:853\ntun_dns_transport=doq\n").unwrap();
+        assert_eq!(
+            bare.tun.expect("tun").dns_transport,
+            DnsTransport::Doq,
+            "parsed, to be refused later"
+        );
     }
 
     /// Rules are lines, in the order written, and they belong to the path that consults them.

@@ -45,7 +45,8 @@ ShadowCore/                       # ★ 自研内核
     src/backend/{mod.rs,direct.rs,ss.rs,trojan.rs,vmess.rs,socks5.rs}  # 28 类型注册表（已实现 5 类 / 8 行）
     src/vmess.rs vless.rs         # U2：VMess AEAD 帧 / VLESS 帧
     src/ws.rs                     # U5：WebSocket obfs（RFC 6455；SS 的**内层**传输）
-    src/fakeip.rs dns.rs dns_tunnel.rs h2.rs  # U3：伪 IP / DNS 线格式 / 上游(UDP·TCP·DoT·DoH) / HTTP/2
+    src/fakeip.rs dns.rs dns_tunnel.rs h2.rs  # U3：伪 IP / DNS 线格式 / 上游(UDP·TCP·DoT·DoH·DoQ) / HTTP/2
+    src/quic.rs                   # U3：DNS over QUIC（RFC 9250；依赖 quinn+tokio，见 §8）
     src/udp.rs udp_packet.rs udp_relay.rs udp_entry.rs  # U6：决策 / 报文 / 每流 socket / 执行层
     src/rules.rs group.rs         # U4：规则（内存 + SQLite 两源）/ 分组与测速
     src/usage.rs control.rs       # U7：流量计数 / 控制通道信封
@@ -152,7 +153,7 @@ ShadowCore/                       # ★ 自研内核
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
-- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **288 passed / 0 failed / 25 ignored**；`make test` = `lint` + `check` + `smoke` + `tun` + `interop`（**11 段全 ALL PASS**：`aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`）+ **`docs`**（`scripts/check_docs.py`：两份交接与代码互相核对）；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **4.50 MiB**（Lua ~137 KiB + **bundled SQLite +1.74 MiB**，见 §8 的 U4 条）。
+- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **295 passed / 0 failed / 25 ignored**；`make test` = `lint` + `check` + `smoke` + `tun` + `interop`（**11 段全 ALL PASS**：`aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`）+ **`docs`**（`scripts/check_docs.py`：两份交接与代码互相核对）；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **5.43 MiB**（Lua ~137 KiB + **bundled SQLite +1.74 MiB** + **quinn/tokio +0.93 MiB**，两个代价见 §8）。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
@@ -281,9 +282,9 @@ ShadowCore/                       # ★ 自研内核
 
 | 门 | 判定 | 证据 / 例外 |
 |---|---|---|
-| **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**288 passed / 25 ignored**）+ smoke + tun + interop + `docs` 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：F9 的"三内核**真 TUN** 基准"需 root，**未实测**（另有手跑脚本就位）。 |
+| **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**295 passed / 25 ignored**）+ smoke + tun + interop + `docs` 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：F9 的"三内核**真 TUN** 基准"需 root，**未实测**（另有手跑脚本就位）。 |
 | **G1** U1（SS 全 AEAD）与真实节点互通 | ✅ | `interop.sh` 的 `aes-256-gcm` / `chacha20-ietf-poly1305` 两段，对端是 Go 独立实现；帧层与整机层都断言到 body。 |
-| **G2** U3（DNS/Fake-IP）可用 | ✅（含已列明未做项） | fake-IP 池 + DNS 编解码 + 五池策略 + **真 UDP/TCP/DoT 解析**（`dns`、`dot` 两段）+ TCP accept 侧反查 + 规则驱动的 fake-IP。**未做**：DoH（作者是 H2/H3，缺 HTTP 层）、DoQ（缺 QUIC）、ECH。 |
+| **G2** U3（DNS/Fake-IP）可用 | ✅（含已列明未做项） | fake-IP 池 + DNS 编解码 + 五池策略 + **真 UDP/TCP/DoT/DoH(H1+H2)/DoQ 解析**（`dns`、`dot`、`doh`、`doh-h2` 四段 + DoQ 的端到端单测）+ TCP accept 侧反查 + 规则驱动的 fake-IP。**未做**：ECH 的握手半边（需要 HPKE，而 rustls 里只有 aws-lc-rs provider 有——见 §8 的 U3 条）。 |
 | **G3** U4（规则）命中正确 | ✅（含已列明未做项） | 规则单测 + 三个端到端（直连/代理/拒绝命中；真地址仍能按名匹配；`no-resolve` 成对且带查询计数）+ **四源里的两源**（小集内存 / 大集 SQLite，阈值左右各一遍差分测试）+ 分组与测速。**未做**：dastrie（预编译格式未记录）、MMDB（无数据库可并发）、`payload:`/`RULE-SET`/`DOMAIN-SET`（行格式未记录）、UDP 侧规则。 |
 | **G4** 三内核基准出数，且"高并发/低内存"不劣于 | ✅ 一半，另一半量具不足 | 出数：同运行内 16 连接 **ShadowCore 453.6 MB/s / 3.07 CPU-s/GB** vs Xray 518.9 / 2.80 vs sing-box 405.1 / 3.75。**内存与体积明确更好**（RSS **5.2 MiB** vs 34.6 / 45.6；二进制 **2.48 MiB** vs 28.4 / 79.9）。**吞吐** ≈ Xray 的 **87%**（略劣），且本轮新量具 `bench-ab.sh` 显示逐轮离散 ~±40%、中位数也压不到 ±10%，所以"更快/更慢 10%"这个量级**目前既証不成也证不伪**——只能报数与口径。 |
 
@@ -334,6 +335,12 @@ ShadowCore/                       # ★ 自研内核
       - **反向验证（不是空跑）**：造一个没人记录的模块（例如 `src/zz_probe.rs`）→ 红（"no handover names it"）；往文档里加一句提到一个不存在的路径（例如 `src/nowhere.rs`）→ 红（"which is not here"）；删掉 / 改回 → 绿。
       - **它一上来就拓出 5 处真漂移**（都是之前几轮里漂掉的，人不看就不存在）：`scripts/check_docs.py` 与 `scripts/kat/vectors.tsv` 两份文档都没提；`control_plain` / `prefix` / `tun_unit` 三个解析器接受的配置名从来没被写过。另修了手工核出的几处：本文件 §2 的 `core/` 清单**还停在 F1 时代**（只列 10 个文件、写着“F1 骨架（进行中）”）；Windows §3 少了 9 个模块（`socks.rs`、`backend/socks5.rs`、`ws.rs`、`rules.rs`、`group.rs`、`h2.rs`、`usage.rs`、`control.rs`、`lua.rs`）；Windows §4 的“四条等价命令”实际是六条（少了 lint 两半与 docs）且计数停在 201/17；两份文档共 4 处测试计数停在 84/201（现 288/25）；Windows §0b 的 5+2 个 Windows 阻塞点**数目仍对但行号又漂了**（`Tunnel::raw_fd` 370→613、`main.rs` 的 `wait(10)` 238→290）→ 已改成**以符号名为判据**、行号只作定位。
       - 留档口径：门禁现在是 `make test` = `lint` + `check` + `smoke` + `tun` + `interop`（11 段）+ `docs`；每次收尾把整套输出落到 `core/target/make-test.log`（`target/` 不入库，所以**入库的留档就是本节这一行与 §6 那行**，要复现就跑同一条命令）。
+   **U3 余（本轮）：DoQ（RFC 9250）+ ECH 的边界结论** —— 最后一个可动的具名项。
+     - **DoQ 已通，且出货可达**：`src/quic.rs`（quinn 作为 QUIC 栈）+ `Transport::Doq` + `push_doq`/`intercept_doq` + `tun_dns_transport=doq`（与 DoT/DoH 一样必须有 `tun_dns_sni` 与 `tun_dns_cert`，缺一拒绝启动）。**先读标准才写**：ALPN 是 `doq`（§4.1.1）、**每个查询一条客户端发起的双向流**（§4.2）、消息一律 **2 字节长度前缀**（与 TCP 同构，所以“一条流的内容 = 一条只跑一个查询的 TCP 连接”）、客户端写完发 **FIN**、**Message ID 必须为 0**（§4.2.1，比 DoH 的“建议”更硬）。
+     - **两条具名边界**：① **不复用连接**（每查询一条 QUIC 连接，RFC §5.5.1 期待的是保持连接、加流）——正确但每次多一个握手，位置留给缓存（DoH 那条有 `Kept`，这里没有）；② **不用 0-RTT**（§4.5 写的是 MAY）。
+     - **验收**：7 条单测。分帧/取帧/错误码/ALPN 用 RFC 自己的形状钉死；**端到端**跑在 **quinn 的服务端**（第三方 QUIC 实现）上：它自己验 ALPN、收一条流、解 2 字节前缀、回分帧答案；另加“**钉的不是这张证书就拒**”与“沉默解析器在允许时间内放弃”。接线本身也是证据：第一版忘了给服务端配 ALPN，握手直接死到 `peer doesn't support any known protocol`—— 说明这个 token 真的是判据。
+     - **代价**：release **4.50 → 5.43 MiB（+0.93 MiB）**，依赖是 `quinn 0.11`（`rustls-ring`，不拖 aws-lc）+ `tokio`（只开 `rt`/`net`/`time`）；代价是核里多了一个异步 runtime，但它被约束在一处（一个 endpoint、每查询 `block_on` 跑完），与 DoT/DoH 那条“开 socket 然后阻塞等”是同一类等待。另一个代价：端到端那条测试要 **~30s**（收尾要等 QUIC 的关连接/idle 计时器）。
+     - **ECH 的结论（不是“没做”，是“不可达且有证据”）**：ECH 的握手半边需要 HPKE，而 **rustls 里 `Hpke` 只有 `crypto/aws_lc_rs/` 实现了**（`grep -rn "Hpke for" rustls-0.23.45/src/crypto/` 只在 aws_lc_rs 命中；ring provider 下没有 `hpke.rs`）。所以 `EchConfig::new(bytes, &[])` 拿不到任何可用套件，要上 ECH 就得**把整个 TLS provider 换成 aws-lc-rs**——那会推翻 §6d 里同口径测出并记录的 ring 选择。DNS 半边（从 HTTPS/SVCB 记录里取出 ECHConfigList）已完成（`resolve_ech`）。
     **U3 进度（`f7955e2` → `30d45c0`）**：
       - ✅ ① fake-IP 池 `src/fakeip.rs`：默认 `198.18.0.0/15`（RFC 2544 保留段，不与真实互联网冲突）、`base+{1,2,3,4}` 四个派生地址**保留不可分配**、命中判定 `(mask & addr) == base`、可分配池从 **base+5** 起、域名↔伪地址双向映射 + TTL + 机会式回收、`::ffff:0:%x:%x` 格式化、IPv6 伪地址前缀 = ASCII `"Shadowrocket"` + `0xF0`。
       - ✅ ② DNS 线格式编解码 `src/dns.rs`：作者自研的 12B 头（随机 id、flags 只置 `0x0100`、QDCOUNT=1）、QNAME/QTYPE、压缩指针（带环路保护 → 拒绝而不是空转）、以及 `dummyIpRecordForName:type:` 等价的自答记录。
@@ -566,6 +573,8 @@ ShadowCore/                       # ★ 自研内核
 - **把两张表合成一张，丢的不是性能而是语义**（U4 本轮）：map 把 host 规则存在两个桶里——**精确**桶只在探针**自身名字**上问一次，**后缀**桶沿标签路径逐级问。我第一版把两者塞进一张 `host` 表、每个祖先一条 `where host = ?`，于是 `DOMAIN,other.test` 在探针 `host.other.test` 走到祖辈时被命中，而 `matches()` 当场说它不匹配。两个教训：① **差分测试（新源 vs 旧扫描）是拓这种 bug 的唯一工具** —— 自证的单元测试永远只看“能命中的”，不会看“不该命中的被命中了”；② 规范里那行本来就带 `type`（dastrie 的节点类型位 `1`=精确/`2`=后缀），所以修法不是发明而**把没读的列读回来**。
 - **阈值不一定是性能交叉点，别把规范里的常数当成调优结论**（同一条）：`hostCount <= 1023` 是**分支条件**，实测同口径下 map 每查一次仍比表快两个数量级（≈350 ns vs ≈45,000 ns），表胜在**代价不随集合长**（集合 10×，代价 2.4×）且比线性扫描快 1.9×–7.5×。报告里把两件事分开写：源选择是**规范的**，代价是**实测的**。
 - **字节流上的协议层不能拆成两个线程，而且“写不进去”必须用队列而不是 `Ok(0)`**（WebSocket 上一轮）：① 帧是按“一次一帧、整帧掩码”组装的对象，一线程读一线程写会在读到一半时持锁等对方写——与 TLS 同一个死锁，所以 `shareable_across_threads()` 返回 `false`、仍由 `poll_pipe` 驱动；SS 的同一个方法现在**转问它下面的传输**，因为能不能拆是底层的事不是密码层的事。② 帧已经建好放进输出队列之后，写不完**不能**返回 `Ok(0)`（那是“我没收你的数据”），否则调用方重发时会变成**两个同样的帧**；正确的是像 SS/TLS 那样把残留留在队列里、返回已收长度、由 `wants_write()` 告诉 poll 循环还有输出欠着。③ 读侧不能顺手写（回 pong）：那一刻 socket 可能不可写，会卡住整条 flow——pong 拼成帧追加到同一个输出队列，顺序天然正确（部分帧的残尾在前）。④ 升级响应**逐字节读到空行**，否则一次带缓冲的读会把帧流的第一个字节吞掉。
+- **新加的并行 UDP 绑定会让一个既有测试的端口舞蹈偶发出错**（DoQ 本轮观察到**一次**，尚未定性）：`make test` 的一次运行里 `dns_tunnel::tests::a_truncated_answer_is_asked_for_again_over_tcp` 报了 FAILED（294 passed / 1 failed），而**同一个 `tun.sh` 里紧接的第二遍判定跑是绿的**（所以 `make test` 退出码 0 是真结论，不是门禁吞了错——它确实跑了两遍，第一遍只是打印），单独跑 **5/5 通过**（0.00s）。假设：那个 stub 要“先绑 TCP 拿到一个端口号，再用**同一个端口号**绑 UDP”，而本轮的 DoQ 测试大量 `0.0.0.0:0` 的 UDP 绑定会抬高“刚被 TCP 预留的端口被另一个 UDP 抓走”的概率。**未做的是定性**：没拿到那次失败的 panic 文本（`tun.sh` 只 grep `test result|FAILED`），也没用“排除 DoQ 测试”的重跑去比对失败率。下一步：先让那个 stub 的 TCP/UDP 成对绑定原子化（或失败重试），再用有/无 DoQ 两组跑各 10 次比对率。
+- **接一个异步栈进同步内核，坑集中在“谁在 runtime 里”**（DoQ 本轮，四处都是真金白银）：① tokio 只开 `rt` 忘了 `net` → 没有 I/O reactor，quinn 第一次 `connect` 就 `there is no reactor running`（**功能要的 feature 得连 driver 一起算**）；② 同一个错的第二个实例：`incoming.accept()` 与 `tokio::time::timeout(...)` 被当成 `block_on` 的**实参**求值 → 都在 runtime 上下文之外 → 同一个 panic。**规则：任何碰 runtime 的调用都要写在 `async { }` 里，不能站在 `block_on` 的实参位置**；③ quinn 的 `Endpoint` 必须在它的 `Runtime` **之前**被析构（字段声明顺序 / 显式 `drop`），否则析构里 panic → 非展开 panic → **直接 abort**（连测试结果都看不到）；④ 在 current-thread runtime 里用 `std::thread::sleep` 会**饿死自己的 driver**：测试服务端就是因此没把答案真发出去就 `close` 了（客户端只看到 `connection lost`）；正解是 `await` 一个真实事件（等对端关闭）而不是睡一觉。
 - **对比两行数字前先确认它们在比同一件事**：`ring` 原生 API 那一行比出货路径**慢**（1493 vs 2157 MiB/s），因为它每轮多一次 `copy_from_slice` 做 16KiB 拷贝，而出货路径把明文 `to_vec()` 后直接原地封。这种行看似"更有料"，实则是**不同工作量**，已从 bench 里删掉，只留两行同 `Aead::seal_aad` 的口径。
 
 ## 10. 关键证据（PORT_SPEC 索引）

@@ -36,6 +36,10 @@ libc = "0.2.189"
 md-5 = "0.11.0"
 mlua = { version = "0.12.1", features = ["lua54", "vendored", "send"] }
 ring = "0.17.14"
+# DNS over QUIC (RFC 9250) is the one transport in §6.8 whose standard *is* a QUIC stack, and quinn is
+# the implementation that works with the TLS provider this crate already uses: `rustls-ring` keeps HPKE
+# and the crypto provider story unchanged (the default features would drag in aws-lc-rs).
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
 # The rule engine's large-set source (§3.1's `hostCount > 1023` branch is a SQLite query), so the
 # store is the same one the engine uses rather than a lookalike. `bundled` because the alternative
 # is whichever SQLite the host happens to have, and a rule lookup cannot depend on that.
@@ -46,3 +50,12 @@ serde_json = "1.0.151"
 sha1 = "0.11.0"
 sha2 = "0.11.0"
 smoltcp = "0.14.0"
+# quinn is async, so one runtime comes with it. `rt` + `time` for the futures, and `net` for the I/O
+# driver: without it the runtime has no reactor to register the UDP socket with, and quinn's first
+# `connect` panics with "there is no reactor running".
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
+
+[dev-dependencies]
+# The DoQ test needs a QUIC server and therefore a certificate. Minting one at run time keeps a
+# private key out of the repository, and this is test-only so it costs the shipping binary nothing.
+rcgen = "0.13"

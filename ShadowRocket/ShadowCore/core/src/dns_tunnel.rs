@@ -79,6 +79,9 @@ pub enum Transport {
     /// DNS inside HTTPS (`DLWDohSocket` of §6.8): the query is the body of a POST and the answer is
     /// the body of the reply. See `exchange_doh` for why this is HTTP/1.1 and what that gives up.
     Doh,
+    /// DNS inside QUIC (`ngtcp2`'s family, §6.4): RFC 9250, one client-initiated bidirectional stream
+    /// per query. See `quic.rs` for what the RFC fixes and what the shape here gives up.
+    Doq,
 }
 
 /// One upstream server and how it is reached.
@@ -160,6 +163,19 @@ impl Upstreams {
         self.pools.entry(pool).or_default().push(Upstream {
             at: server,
             transport: Transport::Doh,
+            sni: sni.to_string(),
+            ca: Some(ca.to_string()),
+        });
+    }
+
+    /// Add a resolver reached over QUIC (RFC 9250).
+    ///
+    /// The same pair as DoT and DoH, for the same reason: a QUIC handshake checks a certificate too,
+    /// and this kernel pins the anchor rather than reading a public store.
+    pub fn push_doq(&mut self, pool: Pool, server: SocketAddr, sni: &str, ca: &str) {
+        self.pools.entry(pool).or_default().push(Upstream {
+            at: server,
+            transport: Transport::Doq,
             sni: sni.to_string(),
             ca: Some(ca.to_string()),
         });
@@ -270,8 +286,8 @@ impl Resolver {
             // own id goes back on the reply before it is handed over, and the check below is made
             // against what was actually on the wire.
             let mut attempt = query.to_vec();
-            let doh = upstream.transport == Transport::Doh;
-            if doh {
+            let zero_id = matches!(upstream.transport, Transport::Doh | Transport::Doq);
+            if zero_id {
                 attempt[..2].copy_from_slice(&0u16.to_be_bytes());
             }
             let reply = match upstream.transport {
@@ -279,13 +295,14 @@ impl Resolver {
                 Transport::Tcp => exchange_tcp(upstream.at, &attempt, self.timeout),
                 Transport::Tls => exchange_tls(&upstream, &attempt, self.timeout),
                 Transport::Doh => self.doh_exchange(&upstream, &attempt),
+                Transport::Doq => exchange_doq(&upstream, &attempt, self.timeout),
             };
             match reply {
                 Ok(mut reply) => {
-                    let expected = if doh { 0 } else { id };
+                    let expected = if zero_id { 0 } else { id };
                     match dns::parse(&reply) {
                         Ok(parsed) if parsed.id == expected => {
-                            if doh {
+                            if zero_id {
                                 reply[..2].copy_from_slice(&id.to_be_bytes());
                             }
                             self.remember(&parsed, now);
@@ -468,7 +485,10 @@ impl Resolver {
         // RFC 8484 §4.1.1: a DoH client SHOULD put a DNS ID of 0 in every request, because HTTP is
         // what correlates the reply with the request - and a varying id would make two clients'
         // identical questions cache separately. The id the caller needs goes back on below.
-        if upstream.transport == Transport::Doh {
+        //
+        // RFC 9250 §4.2.1 is stricter for DoQ and says MUST: the stream is the correlation there, so
+        // an id would be a second one, free to disagree with the first.
+        if matches!(upstream.transport, Transport::Doh | Transport::Doq) {
             query[..2].copy_from_slice(&0u16.to_be_bytes());
         }
         let answer = match upstream.transport {
@@ -476,6 +496,7 @@ impl Resolver {
             Transport::Tcp => exchange_tcp(upstream.at, &query, self.timeout),
             Transport::Tls => exchange_tls(upstream, &query, self.timeout),
             Transport::Doh => self.doh_exchange(upstream, &query),
+            Transport::Doq => exchange_doq(upstream, &query, self.timeout),
         }
         .map_err(|e| e.to_string())?;
         let mut response = dns::parse(&answer)?;
@@ -483,7 +504,7 @@ impl Resolver {
         // taking it would be how a forged reply gets into the cache. For DoH the id the request
         // carried is 0, so that is what the check is against - and then the caller's own id goes
         // back on, because everything above this line treats the id as the correlation.
-        let expected = if upstream.transport == Transport::Doh {
+        let expected = if matches!(upstream.transport, Transport::Doh | Transport::Doq) {
             0
         } else {
             id
@@ -494,7 +515,7 @@ impl Resolver {
                 response.id
             ));
         }
-        if upstream.transport == Transport::Doh {
+        if matches!(upstream.transport, Transport::Doh | Transport::Doq) {
             response.id = id;
         }
         if response.truncated {
@@ -509,7 +530,7 @@ impl Resolver {
                     retry.transport = Transport::Tcp;
                     self.ask(&retry, name, qtype)
                 }
-                Transport::Tcp | Transport::Tls | Transport::Doh => {
+                Transport::Tcp | Transport::Tls | Transport::Doh | Transport::Doq => {
                     Err("the reply was truncated on the transport that carries it".into())
                 }
             };
@@ -546,6 +567,29 @@ fn exchange_tcp(server: SocketAddr, query: &[u8], timeout: Duration) -> io::Resu
 fn exchange_tls(upstream: &Upstream, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
     let mut stream = tls_session(upstream, timeout)?;
     framed(&mut stream, query)
+}
+
+/// One query over QUIC, on a stream of its own (RFC 9250 §4.2).
+///
+/// The endpoint is built per query, which is where this differs from the RFC's expectation that a
+/// connection is kept and streams are added to it: correct, one handshake slower, and the place a
+/// cache goes (see `quic.rs`).
+fn exchange_doq(upstream: &Upstream, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    let ca = upstream.ca.as_deref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a QUIC upstream needs the CA to pin",
+        )
+    })?;
+    if upstream.sni.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a QUIC upstream needs the name its certificate must carry",
+        ));
+    }
+    let doq = crate::quic::Doq::new(ca).map_err(io::Error::other)?;
+    doq.ask(upstream.at, &upstream.sni, query, timeout)
+        .map_err(io::Error::other)
 }
 
 /// A TLS session to an upstream, with the CA pinned and the name its certificate must carry.

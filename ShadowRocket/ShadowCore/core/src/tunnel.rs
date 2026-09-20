@@ -273,6 +273,22 @@ impl<D: TunDevice> Tunnel<D> {
         self.install_udp_entry(upstreams, dns_port);
     }
 
+    /// Hijack DNS onto a resolver reached over QUIC (RFC 9250).
+    ///
+    /// The same pinned certificate and the same name again: a QUIC handshake is a TLS handshake, and
+    /// this kernel's policy about anchors does not change with the transport underneath it.
+    pub fn intercept_doq(
+        &mut self,
+        upstream: std::net::SocketAddr,
+        dns_port: u16,
+        sni: &str,
+        ca: &str,
+    ) {
+        let mut upstreams = Upstreams::new();
+        upstreams.push_doq(Pool::System, upstream, sni, ca);
+        self.install_udp_entry(upstreams, dns_port);
+    }
+
     /// Build the UDP side around a set of upstreams. One place, so every way of reaching a
     /// resolver installs the same entry and the same claim hook.
     fn install_udp_entry(&mut self, upstreams: Upstreams, dns_port: u16) {

@@ -11,7 +11,7 @@
 
 | 能力 | Windows 原生 | 说明 |
 |---|---|---|
-| `cargo test`（实测 **288 passed / 0 failed / 25 ignored**） | ⚠️ 需先改五处 | 纯 Rust + ring/rustls；但**当前有 5 处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败（另有 2 处只挂 `cargo test`），见下一节 |
+| `cargo test`（实测 **295 passed / 0 failed / 25 ignored**） | ⚠️ 需先改五处 | 纯 Rust + ring/rustls；但**当前有 5 处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败（另有 2 处只挂 `cargo test`），见下一节 |
 | `scripts/smoke.sh`（SOCKS5 + HTTP CONNECT） | ✅ 需要 UNIX shell | 脚本要 `bash` + `python3`；用 WSL2 或 Git Bash |
 | `scripts/tun.sh`（TUN 合同 + 内存 loopback） | ⚠️ 只有 loopback 段 | `tun::open()` 在非 macOS/iOS/Linux/Android 上**明确返回 `Unsupported`**，不是假装成功 |
 | `scripts/interop.sh` 的 SS / 明文 Trojan 段 | ✅ 需要 UNIX shell | 走 `pipe`（见下） |
@@ -148,6 +148,7 @@ ShadowRocket/
         vmess.rs  vless.rs         U2：VMess AEAD 帧 / VLESS 帧
         ws.rs                      U5：WebSocket obfs（RFC 6455；作为 SS 的**内层**传输，见 §8）
         fakeip.rs  dns.rs  dns_tunnel.rs  h2.rs   U3：伪 IP / DNS 线格式 / 上游(UDP·TCP·DoT·DoH) / HTTP/2
+        quic.rs                    U3：DNS over QUIC（RFC 9250）—— 依赖 **quinn + tokio**（见 §8 的 U3 条）
         udp.rs  udp_packet.rs  udp_relay.rs  udp_entry.rs   U6：决策 / 报文 / 每流 socket / 执行层
         rules.rs  group.rs         U4：规则（内存 + SQLite 两源）/ 分组与测速
         usage.rs  control.rs       U7：流量计数 / 控制通道信封
@@ -177,7 +178,7 @@ cargo build --release   # 应为 0 warning
 cd ShadowRocket/ShadowCore/core
 cargo fmt --check           # 期望：无输出（lint 的第一半）
 cargo clippy --all-targets -- -D warnings   # 期望：无 warning（lint 的第二半）
-cargo test                  # 期望：288 passed / 0 failed / 25 ignored（数字随测试增减而变）
+cargo test                  # 期望：295 passed / 0 failed / 25 ignored（数字随测试增减而变）
 bash scripts/smoke.sh       # 期望：[smoke] ALL PASS
 bash scripts/tun.sh         # 期望：[tun] ALL PASS（非 root 只跑免权限段）
 bash scripts/interop.sh     # 期望：[interop] ALL PASS（Windows 上 TLS 与 SS-over-WS 段会 FAIL，见第 0 节）
@@ -221,8 +222,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 #   tun_unit=3                    # 接口单元；0 = 让系统挑下一个空闲的
 #   tun_control=plain             # 控制通道（§3.3）在本内核里的形态；JSON 名是 "control_plain"
 #   tun_dns=1.1.1.1:53            # JSON 里 tun 段的字段："address"/"prefix"/"port"/"unit"/"dns"
-#   tun_dns_transport=tcp     # udp（默认）/ tcp / dot / doh；截断应答无论选哪个都会重试到 TCP
-#   # dot 与 doh 还要两样（缺一就拒绝启动）：证书上的名字，以及要钉住的 CA
+#   tun_dns_transport=tcp     # udp（默认）/ tcp / dot / doh / doq；截断应答无论选哪个都会重试到 TCP
+#   # dot / doh / doq 还要两样（缺一就拒绝启动）：证书上的名字，以及要钉住的 CA
 #   tun_dns_sni=cloudflare-dns.com
 #   tun_dns_cert=/path/to/ca.der
 #   rule=DOMAIN-SUFFIX,example.com,DIRECT    # 可重复，按序；第一条命中即答案
@@ -307,7 +308,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   - **U4**（规则引擎）：匹配半边 + `IP-CIDR`/`DOMAIN-SUFFIX`/关键词/通配/端口/协议、`no-resolve`、分组与测速、以及**四源里的两源**：小集 = 内存 map，大集（`hostCount > 1023`，规范阈值）= **SQLite 表 + 逐标签后缀走查**。
     **Windows 注意**：本轮的 SQLite 用的是 `rusqlite` 的 **`bundled`** 特性（仓库里编译 C 源码），所以 Windows 上要能构建就**必须有 MSVC 的 C 编译器**（已装 Rust MSVC toolchain 的话通常已具备；注意首次构建会多编译一个 SQLite，约 1–2 分钟，且 release 会大到 **4.50 MiB**（从 2.76 涨上来，+1.74 MiB）——试过 `SQLITE_OMIT_*` 只能拿回 2%，且要依赖构建环境变量，所以没采用）。如果 Windows 侧对体积不可接受，可行的替代是改成链系统 `sqlite3`（体积≈ 0，但构建取决于宿主的 SQLite），这是一个需要拍板的取舍。
     **未做**：dastrie（预编译格式未记录）、MMDB（无数据库可并发）、`payload:`/`RULE-SET`/`DOMAIN-SET`（行格式未记录）。代价与口径见 `SUPER_HANDOVER.md` §8 的 U4 条。
-  - **U3**（伪 IP 池 + DNS）：`fakeip.rs` / `dns.rs` / `dns_tunnel.rs` 已完成，`interop.sh` 的 dns 段
+  - **U3**（伪 IP 池 + DNS）：`fakeip.rs` / `dns.rs` / `dns_tunnel.rs` / `quic.rs` 已完成，`interop.sh` 的 dns 段
     用 Go 节点的手写应答做真 UDP 解析，并用节点日志（只一条应答）证明第二次询问来自缓存；
     数据面两端都通：UDP:53 在入栈前被认领后**本地自答**，TCP accept 时用 `domain_of` 把伪地址**还原成域名**
     （即作者的 `isFakeIp(dst)` → `domainOfAddress:` → `isDomain=1`），保留地址（黑洞/网关/DNS）按引擎那样拒绝。
@@ -320,7 +321,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     `content-type`/`accept: application/dns-message`、以及 §4.1.1 的“**DNS ID 用 0**”（回包再把调用方 id 装上，
     而校验仍对着线上那个值做）；chunked 与重定向都明确拒绝。`=== doh ===` 段由 **Go 节点侧校验**：
     只在形状合 RFC 时才回答，日志里的 `answered a ... POST to /dns-query with id 0` 被脚本断言。
-    **仍未做：DoH 的 HTTP/2**（需自写 HPACK + 帧 + 流状态机；§5.2 说那只影响并行度与头压缩）与 **DoQ**（缺 QUIC）。
+    **仍未做：ECH 的握手半边**（需要 HPKE，而 rustls 里只有 aws-lc-rs provider 有——要上就得换整个 TLS provider），以及 **DoH 之外还有 DoQ 已做**（见下）。
     出货二进制也会装它：tun 段写 `tun_dns=<host:port>`（JSON 用 `"dns"`），启动时打印 `dns hijack on/off`。
   - **U6**（UDP）：决策 `udp::decide` → 报文编解码 `udp_packet` → 每流 socket `udp_relay` → 执行层
     `udp_entry` → `Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，已接通并有端到端测试。
@@ -395,7 +396,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 - **U8 Lua 桥（上一轮）**：`core/src/lua.rs` —— VM 初始化序列（`luaL_openlibs` → 注册模块 → 注入 `settings={user,password,method}` → 载入并执行脚本）与 §3.5 记的调用 ABI（`f(self,data) -> (code:int, data:string)`，`self` 是 lightuserdata，每次调用后推进一步增量 GC）；**返回值字节相同则复用原缓冲**（`Returned::Same`）。`backend` 模块 13 个函数 + 四个枚举（ADDRESS/PROXY/SUPPORT/RESULT）与 `network`（htons/htonl/ntohs/ntohl）已实现；
   **未做**：`crypto`/`http` 两个模块（规范只给了函数名、没说算什么，因此**不注册**，调用会 nil 报错）、以及把八个 backend 钩子接到脚本方法名（**规范未记录方法名**）。依赖 `mlua`（vendored Lua 5.4）+ 约 137 KiB。
 - **U5 链式（更正）**：交接里“`build_chain` 深度 9”容易读成多跳可用，实际上 `Chain` 是**透传**（`dial` 直接调内层）；多跳卡在**未记录的链头字节布局**上，如实标为未做。
-- **仍未做**：U3 余项（DoQ；ECH 的 TLS 半边仍待你拍板配置从哪来）、U4 的其余部分（SQLite/dastrie/MMDB 三源、`payload:`）、
+- **仍未做**：U3 的 ECH 握手半边（需要 HPKE）；U4 的其余部分（dastrie/MMDB 两源、`payload:`）、
   U5 的**多跳**（卡在未记录的链头字节格式）与 mux、中继形态的 UDP（`backendXUDPPacket`/UoT）、U7 的加密与其余 action、U8 的两个模块与八个钩子。
 - **需要 root、必须你手动跑**：`sudo target/debug/shadowcore -tun-selftest`；以及真 utun 下的三内核对比。
 
@@ -436,8 +437,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-make test          # 期望：cargo 288 passed / 0 failed / 25 ignored + smoke / tun / interop 全 ALL PASS
-cargo build --release   # 期望 0 warning
+make test          # 期望：cargo 295 passed / 0 failed / 25 ignored + smoke / tun / interop 全 ALL PASS
+cargo build --release   # 期望 0 warning（二进制现在 **5.43 MiB**：SQLite +1.74、quinn/tokio +0.93）
 ```
 
 然后按 `SUPER_HANDOVER.md §8` 继续。**接手第一件事建议是性能收口**：那个偶发挂死已定性修复（见第 8 节），
