@@ -33,7 +33,7 @@ import os
 import re
 import sys
 
-DOCS = ["../SUPER_HANDOVER.md", "../HANDOVER_WINDOWS.md"]
+DOCS = ["../SUPER_HANDOVER.md", "../HANDOVER_WINDOWS.md", "../KERNEL_PLAN.md"]
 CRATE = "."
 failures = []
 
@@ -137,7 +137,10 @@ def main():
             print(f"  {line}")
         print(f"[docs] {len(failures)} disagreement(s)")
         return 1
-    print("[docs] PASS - both handovers name every module, path, interop section and config key")
+    print(
+        "[docs] PASS - the handovers and the plan name every module, path, interop section and"
+        " config key"
+    )
     return 0
 
 

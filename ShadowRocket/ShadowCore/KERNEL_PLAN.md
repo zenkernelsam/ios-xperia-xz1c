@@ -35,22 +35,57 @@
 - **F9 测试/基座**：单元 + 属性/模糊测试 + 集成（TUN 环回）+ **三内核基准**（ShadowCore/Xray/sing-box，真实 TUN 流量）。验收：一键 `make test bench` 出数。
 
 ## 3. 上层阶段（U，地基达标后）
+
+> 每一项后面的“✅/⚠️ + 证据指针”是收尾时补的**现状**（而不是计划时的愿望）。
+> 验收门 G0–G4 与逐条例外在 `SUPER_HANDOVER.md` §6e；逐步证据在 §8。
+
 - **U1 Shadowsocks 全 AEAD**：AES-GCM/ChaCha20-IETF-Poly1305/AES-CFB… 与真实节点互通。
+  ✅ AES-GCM / ChaCha20-IETF-Poly1305 与 **Go 独立实现三层互通**（帧层 + 后端 + 整机）；KAT 由 Go 生成。
+  ⚠️ AES-CFB 系列未做（引擎的 `method->id` 表里是 AEAD 与自研变体，CFB 不在已记录的那几条上）。
 - **U2 Trojan / VMess / VLESS(+VLESS-Enc)**。
+  ✅ Trojan（含 TLS，CA 钉住）、VMess、VLESS 均已与 **Xray** 双向互通；另外补了 **SOCKS5 出站**（RFC 1928/1929）。
+  ⚠️ VLESS-Enc（§6.2）未做：规范只给了目录形状与几个函数名。
 - **U3 DNS + Fake-IP**：UDP/TCP/DoT/DoH/DoQ + ECH；fake-ip 池与反查（对应 §2.6/§6.15）。
+  ✅ 伪 IP 池 + 反查；UDP/TCP（含 RFC 1035 §4.2.2 截断重试）/DoT/DoH(H1 + H2)/**DoQ（RFC 9250）** 均完成，
+  四个传输在 `interop.sh` 里有独立对端，DoQ 跑在 quinn（第三方 QUIC 实现）的服务端上。
+  ⚠️ **ECH 只有 DNS 半边**（`resolve_ech` 从 HTTPS/SVCB 里取出 ECHConfigList）；握手半边需要 HPKE，
+  而 rustls 里`Hpke` **只在 aws-lc-rs provider 实现**（ring 下没有 `hpke.rs`）——要上就得换整个 TLS provider，
+  代价是推翻已实测并记录的 ring 选择。**这是需要拍板的事，不是待写的代码。**
 - **U4 规则引擎**：四源自适应（内存 Trie / SQLite 后缀走查 / dastrie / MMDB）（对应 §3.1/§6.17）。
+  ✅ 匹配半边 + 接线；**四源实现了两源**：小集内存（索引）/ 大集 SQLite（`hostCount <= 1023` 是规范阈值，
+  后缀走查逐标签去首），并有**阈值两侧的差分测试**（40×300×40，两源必须答案一致）。
+  ⚠️ dastrie（预编译格式未记录）、MMDB（不随内核发数据库）仍未做，且是**具名拒绝**而非静默跳过。
 - **U5 传输抽象**：Chain/Socket（TLS/mux/HTTP2/连接池/多跳）（对应 §2.9/§6.16）。
+  ✅ TLS 包装、HTTP/2 层（帧 + HPACK）、**WebSocket obfs**（RFC 6455，作为 SS 的内层传输）。
+  ⚠️ 多跳（链头字节布局未记录）、mux（§6.7 只记了 smux 帧的四个字段名）与连接池仍为具名未做。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
+  ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
+  ⚠️ 中继形态的 UDP（`backendXUDPPacket`）与 UoT 未做。
 - **U7 控制通道**：UDP + JSON message（对应 §3.3）。
+  ✅ JSON 信封 + 三项校验 + 四个 action（`stats.read` 等）+ §6.25 的四个字节计数器。
+  ⚠️ 加密与其余 action 未做。
 - **U8 Lua 5.4 脚本层**：backend 模块 15 API，ABI `f(self,data)->(code,data)`（对应 §3.5）。
+  ✅ VM 初始化序列 + 调用 ABI（含“返回值字节相同则复用原缓冲”）+ `backend` 13 函数 + 四枚举 + `network`。
+  ⚠️ `crypto`/`http` 两个模块（规范只给函数名、没说算什么）与 8 个 backend 钩子（方法名未记录）未做。
 
 ## 4. 性能方法论清单（地基必须内建，来自 §4.10）
-- [ ] pbuf/ByteBuffer ↔ 内核缓冲 **零拷贝**（引用计数或所有权移交）。
-- [ ] 用户态 TCP（pretend-TCP）承担终结，避免内核栈往返。
-- [ ] 位掩码 FSM + 延迟 ACK + gen-tag 写保护。
-- [ ] cipher 统一派发（一张表覆盖全 AEAD）。
-- [ ] 每组件串行队列 + 合并定时器 + 延迟析构。
-- [ ] 自适应数据结构（小集内存/大集落库/编译 trie/MMDB）。
+
+> 收尾时逐条对应到实现（原本 6 个未勾的框，现在 5 个 ✅ + 1 个部分）。
+
+- [x] pbuf/ByteBuffer ↔ 内核缓冲 **零拷贝**（引用计数或所有权移交）。
+      → `buf.rs`：池化 + `share()`/`exclusive()` 引用计数，逐线程计数分配器测得**稳态零分配**。
+- [x] 用户态 TCP（pretend-TCP）承担终结，避免内核栈往返。
+      → `net.rs`：smoltcp netif + `Medium::Ip` + `set_any_ip(true)`；F3 的 ICMP/握手/双向数据测试。
+- [x] 位掩码 FSM + 延迟 ACK + gen-tag 写保护。
+      → `stream.rs`（F5）；gen-tag 让旧一代的写被丢弃而不是串行。
+- [x] cipher 统一派发（一张表覆盖全 AEAD）。
+      → `cipher.rs`（F7）：`Dispatch::by_name` 一张表；aes-192-gcm 未实现但**错误信息与断言钉住原因**。
+- [x] 每组件串行队列 + 合并定时器 + 延迟析构。
+      → `queue.rs`（F6）：10k 任务单线程串行 + 10k kick 合并；“延迟析构”落在池化缓冲的 `Drop` 回收（`buf.rs` 的 `recycle`），
+        没有单独的延后销毁队列（引擎的 `releaseQueue` 形状未在规范里给出）。
+- [~] 自适应数据结构（小集内存/大集落库/编译 trie/MMDB）。
+      → 内存 + SQLite 两源已实现并由**规范阈值**选源（见 U4 条）；编译 trie（dastrie）与 MMDB 具名未做。
+
 
 ## 5. 基准方法（能证伪"更快"）
 - 场景：本机 TUN 全栈（Linux）/ 环回；本地 origin 大文件。
