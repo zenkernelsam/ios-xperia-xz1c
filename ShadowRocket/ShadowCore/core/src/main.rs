@@ -12,6 +12,7 @@ mod backend;
 mod buf;
 mod cipher;
 mod config;
+mod fakeip;
 mod inbound;
 mod io_util;
 mod net;
