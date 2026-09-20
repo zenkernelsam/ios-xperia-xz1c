@@ -1,0 +1,5 @@
+// -[DLWMuxSession reuseTimes] @ 0x1000bca18 size=0x8
+unsigned __int64 __cdecl -[DLWMuxSession reuseTimes](DLWMuxSession *self, SEL a2)
+{
+  return self->_reuseTimes;
+}

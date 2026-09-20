@@ -1,6 +1,17 @@
-# Reverse-engineering corpora and unpacked bundles: large, never commit.
+# Unpacked bundles / app images: large binaries, never commit.
 binaries/
 unpacked/
-analysis/.ida-mcp/
 *.tipa
 *.ipa
+
+# NOTE: analysis/.ida-mcp/ is intentionally NOT ignored anymore — the
+# decompiled C corpus + tooling are tracked (see analysis/MANIFEST.json).
+
+# pttool harness: regenerable artifacts (keep the sources + run.sh).
+analysis/ptcall/pttool
+analysis/ptcall/pt_slots.h
+
+# Junk / regenerable
+__pycache__/
+*.pyc
+*.log

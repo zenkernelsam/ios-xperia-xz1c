@@ -1,0 +1,23 @@
+// -[FMDatabasePool countOfOpenDatabases] @ 0x10023d054
+unsigned __int64 __cdecl -[FMDatabasePool countOfOpenDatabases](FMDatabasePool *self, SEL a2)
+{
+  unsigned __int64 v2; // x19
+  _QWORD v4[6]; // [xsp+0h] [xbp-60h] BYREF
+  __int64 v5; // [xsp+30h] [xbp-30h] BYREF
+  __int64 *v6; // [xsp+38h] [xbp-28h]
+  __int64 v7; // [xsp+40h] [xbp-20h]
+
+  v5 = 0;
+  v6 = &v5;
+  v7 = 0x2020000000LL;
+  v4[0] = _NSConcreteStackBlock;
+  v4[1] = 3254779904LL;
+  v4[2] = sub_10023D0F0;
+  v4[3] = &unk_100718970;
+  v4[4] = self;
+  v4[5] = &v5;
+  -[FMDatabasePool executeLocked:](self, "executeLocked:", v4);
+  v2 = v6[3];
+  _Block_object_dispose(&v5, 8);
+  return v2;
+}

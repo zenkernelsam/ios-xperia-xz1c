@@ -1,0 +1,57 @@
+// _nghttp3_qpack_encoder_init @ 0x100466dd0
+double __fastcall nghttp3_qpack_encoder_init(__int64 a1, __int64 a2, __int64 a3, __int64 a4)
+{
+  nghttp3_ringbuf_init(a1, 0, 8);
+  *(_QWORD *)(a1 + 48) = a4;
+  *(_OWORD *)(a1 + 56) = 0u;
+  *(_QWORD *)(a1 + 72) = a2;
+  *(_QWORD *)(a1 + 80) = 0;
+  *(_OWORD *)(a1 + 88) = 0u;
+  *(_BYTE *)(a1 + 104) = 0;
+  nghttp3_map_init((_QWORD *)(a1 + 624), a3, a4);
+  nghttp3_ksl_init((_QWORD *)(a1 + 680), (__int64)sub_100466EF0, (__int64)sub_100466F28, 0x10u, a4);
+  *(_OWORD *)(a1 + 592) = 0u;
+  *(_OWORD *)(a1 + 608) = 0u;
+  *(_OWORD *)(a1 + 560) = 0u;
+  *(_OWORD *)(a1 + 576) = 0u;
+  *(_OWORD *)(a1 + 528) = 0u;
+  *(_OWORD *)(a1 + 544) = 0u;
+  *(_OWORD *)(a1 + 496) = 0u;
+  *(_OWORD *)(a1 + 512) = 0u;
+  *(_OWORD *)(a1 + 464) = 0u;
+  *(_OWORD *)(a1 + 480) = 0u;
+  *(_OWORD *)(a1 + 432) = 0u;
+  *(_OWORD *)(a1 + 448) = 0u;
+  *(_OWORD *)(a1 + 400) = 0u;
+  *(_OWORD *)(a1 + 416) = 0u;
+  *(_OWORD *)(a1 + 368) = 0u;
+  *(_OWORD *)(a1 + 384) = 0u;
+  *(_OWORD *)(a1 + 336) = 0u;
+  *(_OWORD *)(a1 + 352) = 0u;
+  *(_OWORD *)(a1 + 304) = 0u;
+  *(_OWORD *)(a1 + 320) = 0u;
+  *(_OWORD *)(a1 + 272) = 0u;
+  *(_OWORD *)(a1 + 288) = 0u;
+  *(_OWORD *)(a1 + 240) = 0u;
+  *(_OWORD *)(a1 + 256) = 0u;
+  *(_OWORD *)(a1 + 208) = 0u;
+  *(_OWORD *)(a1 + 224) = 0u;
+  *(_OWORD *)(a1 + 176) = 0u;
+  *(_OWORD *)(a1 + 192) = 0u;
+  *(_OWORD *)(a1 + 144) = 0u;
+  *(_OWORD *)(a1 + 160) = 0u;
+  *(_OWORD *)(a1 + 112) = 0u;
+  *(_OWORD *)(a1 + 128) = 0u;
+  nghttp3_pq_init((_QWORD *)(a1 + 808), (__int64)sub_100466F84, a4);
+  *(_OWORD *)(a1 + 848) = 0u;
+  *(_QWORD *)(a1 + 1000) = -1;
+  *(_OWORD *)(a1 + 936) = 0u;
+  *(_OWORD *)(a1 + 1008) = 0u;
+  *(_QWORD *)(a1 + 1021) = 0;
+  nghttp3_buf_init((_OWORD *)(a1 + 872));
+  nghttp3_buf_init((_OWORD *)(a1 + 904));
+  *(_OWORD *)(a1 + 980) = 0u;
+  *(_OWORD *)(a1 + 952) = 0u;
+  *(_OWORD *)(a1 + 968) = 0u;
+  return 0.0;
+}

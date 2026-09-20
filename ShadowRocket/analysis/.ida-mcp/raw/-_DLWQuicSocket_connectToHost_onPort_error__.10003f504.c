@@ -1,0 +1,17 @@
+// -[DLWQuicSocket connectToHost:onPort:error:] @ 0x10003f504
+// local variable allocation has failed, the output may be wrong!
+bool __cdecl -[DLWQuicSocket connectToHost:onPort:error:](
+        DLWQuicSocket *self,
+        SEL a2,
+        id a3,
+        unsigned __int16 a4,
+        id *a5)
+{
+  return -[DLWQuicSocket connectToHost:onPort:withTimeout:error:](
+           self,
+           "connectToHost:onPort:withTimeout:error:",
+           a3,
+           a4,
+           a5,
+           -1.0);
+}

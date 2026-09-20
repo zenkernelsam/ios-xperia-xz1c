@@ -1,0 +1,24 @@
+// -[NSData fnv1a32] @ 0x1001249e0
+unsigned int __cdecl -[NSData fnv1a32](NSData *self, SEL a2)
+{
+  unsigned int v3; // w19
+  unsigned __int8 *v4; // x20
+  __int64 v5; // x0
+  unsigned __int8 *v6; // x8
+  int v7; // t1
+
+  v3 = -2128831035;
+  v4 = -[NSData bytes](objc_retainAutorelease(self), "bytes");
+  v5 = -[NSData length](self, "length");
+  if ( v5 >= 1 )
+  {
+    v6 = &v4[v5];
+    do
+    {
+      v7 = *v4++;
+      v3 = 16777619 * (v3 ^ v7);
+    }
+    while ( v4 < v6 );
+  }
+  return v3;
+}
