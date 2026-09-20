@@ -433,6 +433,7 @@ func handle(conn net.Conn, master []byte, relay bool) error {
 func main() {
 	relay := false
 	trojan := false
+	dns := false
 	tlsCertPath := ""
 	args := os.Args[1:]
 	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' {
@@ -446,6 +447,8 @@ func main() {
 			args = args[1:]
 		case "-trojan":
 			trojan = true
+		case "-dns":
+			dns = true
 		case "-relay":
 			relay = true
 		case "-method":
@@ -462,8 +465,18 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: ss_server [-relay] [-method <name>] <port>")
+		fmt.Fprintln(os.Stderr, "usage: ss_server [-relay] [-method <name>] [-trojan] [-dns] <port>")
 		os.Exit(2)
+	}
+	// A DNS node stands in for an upstream resolver. It serves the same port over UDP
+	// and TCP, which is what a real resolver does and what lets a caller's readiness
+	// check be a connection rather than a guess.
+	if dns {
+		if err := serveDNS(args[0]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:"+args[0])
 	if err != nil {
@@ -509,4 +522,101 @@ func main() {
 			}
 		}()
 	}
+}
+
+// The address this node answers with. TEST-NET-3 is reserved for documentation, so
+// no real host is being pointed at.
+const dnsTestAddress = "203.0.113.9"
+
+// serveDNS answers every A query with one fixed address, written out by hand.
+//
+// It deliberately shares no code with the kernel's DNS codec: a pass then means the
+// wire format matched a second implementation, which is the only kind of check that
+// can tell a shared misunderstanding from a correct one.
+func serveDNS(port string) error {
+	udpAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:"+port)
+	if err != nil {
+		return err
+	}
+	udp, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("listening %s dns (udp and tcp, answering %s)\n", udp.LocalAddr().String(), dnsTestAddress)
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := udp.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if reply := dnsAnswer(buf[:n]); reply != nil {
+				_, _ = udp.WriteToUDP(reply, from)
+			}
+		}
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return err
+		}
+		go func(conn net.Conn) {
+			defer conn.Close()
+			// DNS over TCP prefixes the message with its length, which is the one
+			// difference from the UDP shape.
+			var lenBuf [2]byte
+			if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+				return
+			}
+			query := make([]byte, int(lenBuf[0])<<8|int(lenBuf[1]))
+			if _, err := io.ReadFull(conn, query); err != nil {
+				return
+			}
+			reply := dnsAnswer(query)
+			if reply == nil {
+				return
+			}
+			out := append([]byte{byte(len(reply) >> 8), byte(len(reply))}, reply...)
+			_, _ = conn.Write(out)
+		}(conn)
+	}
+}
+
+// dnsAnswer echoes the query's id and its question verbatim, then appends one A
+// record whose name is a compression pointer at that question - which is what a
+// resolver does and what a parser has to be able to walk.
+func dnsAnswer(query []byte) []byte {
+	if len(query) < 13 {
+		return nil
+	}
+	at := 12
+	for at < len(query) && query[at] != 0 {
+		if at+int(query[at])+1 > len(query) {
+			return nil
+		}
+		at += int(query[at]) + 1
+	}
+	// The terminating zero, then QTYPE and QCLASS.
+	if at+5 > len(query) {
+		return nil
+	}
+	qend := at + 5
+	reply := make([]byte, 0, qend+16)
+	reply = append(reply, query[0], query[1]) // the id
+	reply = append(reply, 0x81, 0x80)         // QR, RD echoed, RA
+	reply = append(reply, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+	reply = append(reply, query[12:qend]...) // the question, unchanged
+	reply = append(reply, 0xC0, 0x0C)        // the answer's name points at it
+	reply = append(reply, 0x00, 0x01, 0x00, 0x01)
+	reply = append(reply, 0x00, 0x00, 0x00, 0x3C) // a TTL of sixty seconds
+	reply = append(reply, 0x00, 0x04)
+	reply = append(reply, net.ParseIP(dnsTestAddress).To4()...)
+	fmt.Printf("dns: answered a %d-byte query with %d bytes\n", len(query), len(reply))
+	return reply
 }

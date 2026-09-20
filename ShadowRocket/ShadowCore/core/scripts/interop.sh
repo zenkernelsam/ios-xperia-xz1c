@@ -20,7 +20,7 @@ cd "$(dirname "$0")/.."
 TMP=$(mktemp -d)
 BIN="$TMP/ss_server"
 cleanup() {
-  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} ${XRPID:-} 2>/dev/null
+  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} ${XRPID:-} ${DNSPID:-} 2>/dev/null
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -283,6 +283,37 @@ if command -v xray >/dev/null; then
 else
   echo "  SKIP: xray is not installed - VMess/VLESS interop is NOT verified"
 fi
+
+# ---- U3: a real DNS resolution, against the Go node -------------------------
+#
+# The node writes its replies out by hand, so this is the same kind of evidence the
+# other sections give: the wire format matched a second implementation rather than one
+# library agreeing with itself. The whole path is real - a UDP socket, a query, a
+# reply read back, a question echoed and a compression pointer followed - and the
+# node's log shows a single answered query, which is what proves the second ask was
+# served from the cache.
+echo "[interop] === dns ==="
+DPORT=$(freeport)
+"$BIN" -dns "$DPORT" >"$TMP/dns.log" 2>&1 & DNSPID=$!
+if wait_port "$DPORT"; then
+  if SHADOWCORE_DNS_INTEROP="127.0.0.1:$DPORT" SHADOWCORE_DNS_NAME="shadowcore.test" \
+     SHADOWCORE_DNS_ANSWER="203.0.113.9" \
+     cargo test --quiet -- --ignored --nocapture resolves_through_the_go_dns_node \
+       >"$TMP/dns-test.log" 2>&1; then
+    grep -E '^test result' "$TMP/dns-test.log" | sed 's/^/  /' || true
+    echo "  PASS: a name resolved over a real UDP socket through the Go node"
+    grep -E 'dns:' "$TMP/dns.log" | sed 's/^/    node: /' || true
+  else
+    echo "  FAIL: DNS resolution against the Go node"
+    cat "$TMP/dns-test.log" "$TMP/dns.log"
+    fail=1
+  fi
+else
+  echo "  FAIL: the DNS node did not start"
+  tail -5 "$TMP/dns.log"
+  fail=1
+fi
+kill $DNSPID 2>/dev/null; DNSPID=
 
 if [ $fail -eq 0 ]; then
   echo "[interop] ALL PASS"

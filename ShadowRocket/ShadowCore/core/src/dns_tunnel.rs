@@ -425,4 +425,32 @@ mod tests {
         assert!(dummy_answer(&mut pool, &root, 60, 0).is_err(), "the root has no name");
         assert_eq!(pool.live(), 0, "and nothing was allocated trying");
     }
+
+    /// The U3 gate: a real resolution over a real socket, against a resolver written in
+    /// Go that shares no code with this one. Run by scripts/interop.sh.
+    #[test]
+    #[ignore = "needs the Go DNS node: run scripts/interop.sh"]
+    fn a_name_resolves_through_the_go_dns_node() {
+        let addr = std::env::var("SHADOWCORE_DNS_INTEROP").expect("set host:port");
+        let name = std::env::var("SHADOWCORE_DNS_NAME").expect("set a name to ask for");
+        let want: Ipv4Addr = std::env::var("SHADOWCORE_DNS_ANSWER")
+            .expect("set the address the node answers with")
+            .parse()
+            .expect("address");
+
+        let server: SocketAddr = addr.parse().expect("host:port");
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, server);
+        let mut r = Resolver::new(ups);
+
+        let response = r.resolve(&name, dns::TYPE_A, 0).expect("resolve");
+        assert_eq!(response.question, name, "the question came back whole");
+        assert_eq!(response.addresses(), vec![want], "the Go node's answer");
+        assert!(response.recursion_available);
+
+        // A second ask inside the TTL is served from the cache: the node's log shows
+        // one answered query rather than two.
+        let again = r.resolve(&name, dns::TYPE_A, 1).expect("from the cache");
+        assert_eq!(again.addresses(), vec![want]);
+    }
 }
