@@ -1635,4 +1635,92 @@ mod tests {
             timed(&*rustcrypto::ChaCha20Cipher::new(&key).expect("chacha20"))
         );
     }
+
+    /// AEAD bench in the same 口径 as the reverse-engineering harness that measures
+    /// the original engine (`ShadowRocket/analysis/ptcall`, `bash run.sh bench`):
+    /// 16 KiB and 1364-byte records, empty AAD, median of `RUNS`, and the same three
+    /// columns (ns/record, MiB/s, CPU-s/GiB). Numbers from the two sides are only
+    /// comparable if they are produced the same way.
+    ///
+    /// One口径 detail matters more than the rest: the original dispatcher reaches
+    /// `crypto_aead_aes256gcm_encrypt` once per record, and that wrapper runs
+    /// `beforenm` (a full AES key schedule) every time. So the `rebuild` rows below
+    /// exist: they re-create the cipher per record, which is what the original path
+    /// actually pays, and they are a different number from the reusing rows.
+    /// Ignored by default.
+    #[test]
+    #[ignore = "benchmark; run with --release --ignored"]
+    fn bench_aead_ptcall_metric() {
+        use std::time::Instant;
+
+        const RUNS: usize = 5;
+
+        fn cpu_seconds() -> f64 {
+            let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+            ru.ru_utime.tv_sec as f64
+                + ru.ru_utime.tv_usec as f64 / 1e6
+                + ru.ru_stime.tv_sec as f64
+                + ru.ru_stime.tv_usec as f64 / 1e6
+        }
+
+        /// -> (median ns/record, median MiB/s, median CPU-s/GiB)
+        fn measure(
+            record: usize,
+            iters: usize,
+            rebuild: bool,
+            mut make: impl FnMut() -> Box<dyn Aead>,
+        ) -> (f64, f64, f64) {
+            let buf = vec![0x5au8; record];
+            let nonce = [7u8; 12];
+            let mut ns = Vec::with_capacity(RUNS);
+            let mut cpu = Vec::with_capacity(RUNS);
+            for _ in 0..RUNS {
+                let mut cipher = make();
+                for _ in 0..64 {
+                    let _ = cipher.seal_aad(&nonce, &[], &buf).expect("seal");
+                }
+                let c0 = cpu_seconds();
+                let t = Instant::now();
+                for _ in 0..iters {
+                    if rebuild {
+                        cipher = make();
+                    }
+                    let sealed = cipher.seal_aad(&nonce, &[], &buf).expect("seal");
+                    assert_eq!(sealed.len(), record + cipher.tag_len());
+                }
+                ns.push(t.elapsed().as_secs_f64() / iters as f64 * 1e9);
+                cpu.push((cpu_seconds() - c0) / (record * iters) as f64 * 1073741824.0);
+            }
+            ns.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            cpu.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med_ns = ns[RUNS / 2];
+            let mib = record as f64 / (med_ns / 1e9) / 1048576.0;
+            (med_ns, mib, cpu[RUNS / 2])
+        }
+
+        let key = [7u8; 32];
+        for (record, iters) in [(16384usize, 20_000usize), (1364, 200_000)] {
+            println!("  record {record} B, empty AAD, median of {RUNS}");
+            let rows: [(&str, fn(&[u8]) -> Result<Box<dyn Aead>, String>, bool); 6] = [
+                ("shipped    aes-256-gcm reuse", aes256gcm_new, false),
+                ("shipped    aes-256-gcm per-record", aes256gcm_new, true),
+                ("rustcrypto aes-256-gcm reuse", rustcrypto::Aes256GcmCipher::new, false),
+                (
+                    "rustcrypto aes-256-gcm per-record",
+                    rustcrypto::Aes256GcmCipher::new,
+                    true,
+                ),
+                ("shipped    chacha20    reuse", chacha20_new, false),
+                ("rustcrypto chacha20    reuse", rustcrypto::ChaCha20Cipher::new, false),
+            ];
+            for (name, ctor, rebuild) in rows {
+                let Ok(cipher) = ctor(&key) else { continue };
+                let tag = cipher.tag_len();
+                assert_eq!(tag, 16, "{name} must be an AEAD with a 16-byte tag");
+                let (ns, mib, cpu) = measure(record, iters, rebuild, || ctor(&key).unwrap());
+                println!("    {name:34} {ns:9.0} ns  {mib:8.1} MiB/s  {cpu:6.2} CPU-s/GiB");
+            }
+        }
+    }
 }
