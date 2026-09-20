@@ -11,10 +11,11 @@
 
 | 能力 | Windows 原生 | 说明 |
 |---|---|---|
-| `cargo test`（当前 97 passed / 0 failed / 12 ignored） | ⚠️ 需先改四处 | 纯 Rust + ring/rustls；但**当前有四处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败，见下一节 |
+| `cargo test`（实测 **171 passed / 0 failed / 15 ignored**） | ⚠️ 需先改五处 | 纯 Rust + ring/rustls；但**当前有 5 处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败（另有 2 处只挂 `cargo test`），见下一节 |
 | `scripts/smoke.sh`（SOCKS5 + HTTP CONNECT） | ✅ 需要 UNIX shell | 脚本要 `bash` + `python3`；用 WSL2 或 Git Bash |
 | `scripts/tun.sh`（TUN 合同 + 内存 loopback） | ⚠️ 只有 loopback 段 | `tun::open()` 在非 macOS/iOS/Linux/Android 上**明确返回 `Unsupported`**，不是假装成功 |
 | `scripts/interop.sh` 的 SS / 明文 Trojan 段 | ✅ 需要 UNIX shell | 走 `pipe`（见下） |
+| `scripts/interop.sh` 的 **VMess / VLESS / DNS** 段 | ✅ 需要 UNIX shell | 对端是 **Xray** 与 Go 独立节点（只作 peer，内核不链接不导入）；同样走 `pipe` |
 | `scripts/interop.sh` 的 **Trojan over TLS** 段 | ❌ **Windows 上会失败** | `poll_pipe` / `RelayPool` 都是 `#[cfg(unix)]`；Windows 上没有 `raw_fd`，TLS 会话又不能一线程一个方向（会死锁）→ `inbound::relay` 走"精确拒绝"分支。要修就得加 Windows 版 `WSAPoll` 中继 |
 | 真 TUN 代理（透明代理） | ❌ 未实现 | 需要新增 **Wintun** 后端；`src/tun.rs` 已留好位置与 `Unsupported` 兜底 |
 | 三方跑分（ShadowCore / Xray / sing-box） | ✅ | 三者在 Windows 上都能跑 SOCKS 口径；`direct` 基线同法 |
@@ -24,23 +25,43 @@
 
 ---
 
-## 0b. Windows 原生构建的四处阻塞点（静态审计，**未实测**）
+## 0b. Windows 原生构建的阻塞点（静态审计，**未实测**）
 
-以下是通读源码找出来的、会让 Windows 第一次 `cargo build` 直接失败的地方。判据是：`std::os::fd::RawFd` / `AsRawFd` 只在 Unix 与 WASI 上存在，Windows 要用 `std::os::windows::io::{RawHandle, AsRawHandle}`，所以**没有 `#[cfg(unix)]` 保护的用法就是编译错误**。
+判据：`std::os::fd::RawFd` / `AsRawFd` / `libc` 只在 Unix 目标上存在，Windows 要用
+`std::os::windows::io::{RawHandle, AsRawHandle}`，所以**没有 `#[cfg(unix)]`（或 `cfg(target_os = ...)`）保护的用法就是编译错误**。
+下面这份是**按当前源码逐处 grep 核对**过的；行号会随重构漂移，接手时用这一条重新定位：
+
+```bash
+cd ShadowRocket/ShadowCore/core
+grep -rn "RawFd\|libc::" src/ | grep -v cfg
+```
+
+### A. 会让 `cargo build` 失败（5 处）
+
+| # | 位置 | 问题 | 修法 |
+|---|---|---|---|
+| 1 | `src/tun.rs:13` | `use std::os::fd::RawFd;` **无条件导入** | 改成 `#[cfg(unix)]` 导入 + 一个 `cfg(windows)` 别名 |
+| 2 | `src/tun.rs:41`（含 `impl TunDevice for Box<dyn TunDevice>` 的 `raw_fd`，`tun.rs:130`） | `trait TunDevice::raw_fd(&self) -> Option<RawFd>` 无条件 | trait 方法本身要分平台：Windows 应返回**可进等待集的句柄**（Wintun 的读等待事件），而不是 fd |
+| 3 | `src/net.rs:100`、`src/net.rs:392` | `Net` / `TunLink` 的 `raw_fd()` 未 gated | 同上（跟着 trait 走） |
+| 4 | `src/tunnel.rs:154` | `Tunnel::raw_fd()` 未 gated | 同上（原先记的是 120，行号漂了） |
+| 5 | `src/main.rs:200` | `tunnel.wait(10)` —— `wait` / `poll_set` 是 `#[cfg(unix)]`（`tunnel.rs:165`、`tunnel.rs:202`），**调用点却无条件** | 给 `wait` 加一个非 unix 兜底（`thread::sleep` 或 WaitForSingleObject），或把主循环也 gated |
+
+第 5 处是本次重审新查出来的，也是最容易漏的一类：**只 gated 了定义、漏了调用点，一样编不过**。
+
+### B. 只在 `cargo test` 时失败（2 处，都不在数据路径上）
 
 | 位置 | 问题 | 修法 |
 |---|---|---|
-| `src/tun.rs:13` | `use std::os::fd::RawFd;` **无条件导入** | 改为在 `#[cfg(unix)]` 下导入；或改用 `cfg_if` 分平台别名 |
-| `src/tun.rs:41`、`src/tun.rs:430` | `TunDevice::raw_fd(&self) -> Option<RawFd>` 与 `set_nonblocking(fd: RawFd, on: bool)` 无条件 | 该 trait 方法本身就需要分平台：Windows 应返回一个**可进等待集的句柄**（Wintun 读等待事件），而不是 fd |
-| `src/tunnel.rs:120` | `Tunnel::raw_fd()` 返回 `Option<std::os::fd::RawFd>`，未 gated | 同样分平台；`poll_set`/`wait` 也要跟着分 |
-| `src/net.rs:73`、`src/net.rs:304` | `Net`/`TunLink` 的 `raw_fd()` 未 gated | 同上 |
+| `src/cipher.rs:1659` | AEAD CPU 基准用 `libc::getrusage` / `libc::rusage`（Unix 专有；`libc` 在 Windows 目标上没有这两个符号） | 加 `#[cfg(unix)]` 或换成 Windows 计时 API；它本来就是 `#[ignore]` 的基准 |
+| `src/tunnel.rs:632`（`mod tests`） | 测试用 `tunnel.poll_set()` + `libc::POLLIN` 断言等待集，而该测试模块没有 gated | 给该测试加 `#[cfg(unix)]` |
 
-另外一处是**测试专用**、但会让 `cargo test` 在 Windows 上编译不过：`src/cipher.rs` 里新增的 AEAD CPU 基准用了 `libc::getrusage` / `libc::rusage`（Unix 专有）。
-它不在数据路径上，加个 `#[cfg(unix)]` 或换成 Windows 的计时 API 即可。
+### C. 已经做对的地方（改的时候不要改坏）
+
+`io_util.rs` 的 `Stream::raw_fd` / `Relay` / `poll_pipe` / `RELAY_BUF` / `interest`、`inbound/mod.rs:89` 的中继分支、`relay_pool.rs` 整个模块（`main.rs:22` gated）、`tls.rs`、`udp_relay.rs`、`backend/{ss,vmess}.rs` 的 `raw_fd`、`tun.rs` 的 `set_nonblocking(fd, on)` —— 这些**都已经带了 `#[cfg(unix)]`**。
 
 两点声明：
-1. 这四处是**读代码得出的**，没有在 Windows 上编译验证过 —— 因为 `ring` 会为目标平台编译 C/汇编，本机（macOS）没有 Windows C 工具链，无法交叉验证。请以你在 Windows 上的第一次 `cargo build` 输出为准。
-2. 这些修完也不等于 Windows 就完整可用：见第 0 节的表格（TUN 本来就要补后端，TLS 入站中继在 Windows 上仍会被精确拒绝）。
+1. 这份清单是**读代码 + 逐处 grep 得出的**，**没有在 Windows 上编译验证过**：`ring` 会为目标平台编译 C/汇编，而本机（macOS）既没有 `x86_64-pc-windows-msvc` / `-gnu` 工具链，也没有 `nasm` / mingw，无法交叉验证（`rustup target list --installed` 为空）。请以你在 Windows 上的第一次 `cargo build` 输出为准。
+2. 修完这 7 处也不等于 Windows 就完整可用：见第 0 节的表格（TUN 本来就要补 Wintun 后端，TLS 入站中继在 Windows 上仍会被精确拒绝）。
 
 ---
 
@@ -106,15 +127,18 @@ ShadowRocket/
         cipher.rs    AEAD trait、ring 引擎、SS 记录封装、派发表、KAT
         backend/     mod.rs（28 类型注册表 + build_chain 深度 9）、direct.rs、ss.rs、trojan.rs
         io_util.rs   Stream/Conn/pipe/poll_pipe + Relay（中继状态机）
-        relay_pool.rs  RelayPool（多连接共用事件循环，**默认关闭**）
+        relay_pool.rs  RelayPool（多连接共用事件循环，默认关闭；`SHADOWCORE_RELAY_POOL=1` 开启）
         tls.rs       rustls 封装（钉 CA、同步握手）
-        net.rs       smoltcp 用户态 TCP/IP
+        net.rs       smoltcp 用户态 TCP/IP + `Claim` 钩子（UDP 在入栈前被截下）
         stream.rs    F5 流 FSM（位掩码、gen-tag、延迟 ACK）
         buf.rs       F4 池化引用计数缓冲
         queue.rs     F6 串行队列 + 合并定时器
         tun.rs       F2 TUN 抽象（macOS utun / Linux tun / 其他平台 → Unsupported）
-        tunnel.rs    TUN→smoltcp→F5→backend 装配 + 等待集
+        tunnel.rs    TUN→smoltcp→F5→backend 装配 + 等待集 + UDP 入口接线
         inbound/     mod.rs / socks5.rs / http.rs
+        vmess.rs  vless.rs         U2：VMess AEAD 帧 / VLESS 帧
+        fakeip.rs  dns.rs  dns_tunnel.rs   U3：伪 IP 池 / DNS 线格式 / 上游与缓存
+        udp.rs  udp_packet.rs  udp_relay.rs  udp_entry.rs   U6：决策 / 报文编解码 / 每流 socket / 执行层
       scripts/       smoke.sh  tun.sh  interop.sh  interop/main.go  kat/main.go
 ```
 
@@ -134,11 +158,16 @@ cargo build --release   # 应为 0 warning
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-cargo test                  # 期望：97 passed / 0 failed / 12 ignored（数字随测试增减而变）
+cargo test                  # 期望：171 passed / 0 failed / 15 ignored（数字随测试增减而变）
 bash scripts/smoke.sh       # 期望：[smoke] ALL PASS
 bash scripts/tun.sh         # 期望：[tun] ALL PASS（非 root 只跑免权限段）
 bash scripts/interop.sh     # 期望：[interop] ALL PASS（Windows 上 TLS 段会 FAIL，见第 0 节）
 ```
+
+> 中介：`SHADOWCORE_RELAY_POOL=1` 会把入站中继换成多连接共用事件循环（`relay_pool.rs`）。
+> **默认关闭，而且应当保持关闭**：受控 A/B 里它比 `poll_pipe` 慢 19%（1 连接）/ 29%（16 连接）。
+> 它曾经还偶发挂死（1/6~2/25），但那是**它自己的一个缺陷，已定点修好**（见第 8 节）——所以现在把它打开只是为了重跑那条 A/B，
+> 不是因为怕挂死。
 
 跑分（不需要 root）：
 
@@ -148,12 +177,27 @@ SIZE_MB=64 RUNS=3 bash scripts/bench.sh
 # 单格：SIZE_MB=64 RUNS=3 CONNS_LIST="16" CIPHER=aes-256-gcm bash scripts/bench.sh
 ```
 
+要判"某个改动到底有没有用"，别用 `bench.sh`（它是对外报告的形状，跨运行噪声可达 40%），用同一次运行内**交替两臂**的量具：
+
+```bash
+# A=基线二进制 B=改动后的二进制；逐轮打印 + 只给比率
+A=/path/baseline B=/path/changed RUNS=8 CONNS=16 bash scripts/bench-ab.sh
+```
+
+它的分辨率有限（实测逐轮吞吐离散 ±40%）：**吞吐类结论在这台 VM 上基本测不出来，能用的是 CPU-s/GB 与 RSS**。
+写报告时把这个边界写上，比给一个漂亮数字可信。
+
 需要 root / 管理员权限、**必须你自己手动跑**的两项（AI 会话跑不了）：
 
 ```bash
 # macOS/Linux 上：真机读包验收
 sudo target/debug/shadowcore -tun-selftest
 sudo target/debug/shadowcore -config /path/to/config-with-tun-section
+# tun 段里加 dns 上游就会装上 DNS 劫持 + fake-IP（不加则明确打印 off）：
+#   tun=10.9.0.2/24
+#   tun_port=80
+#   tun_dns=1.1.1.1:53
+#   tun_dns_transport=tcp     # udp（默认）或 tcp；截断应答无论选哪个都会重试到 TCP
 ```
 
 **跑分前先确认机器是空的**：`uptime`。本工程的教训是——同机并行跑两份 benchmark 时，load 会从 7 冲到 65，
@@ -222,16 +266,44 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 - **已完成并逐项验收**：F1 骨架 → F2 TUN 抽象 → F3 smoltcp 用户态 TCP/IP → F4 池化零拷贝缓冲 →
   F5 流 FSM → F6 串行队列 + 合并定时器 → F7 后端注册表 + cipher 统一派发 → F8 配置/CLI →
   F9 属性测试与一键门禁（三内核**真 TUN** 对比仍待 root）。
-  上层：**U1**（SS 全 AEAD，与 Go 独立实现三层互通 + Go 生成 KAT）、**U2**（Trojan 帧 + Trojan over TLS）。
-- **最近两个提交（性能收口的前两步）**：
-  - `4e32152` refactor：把 `poll_pipe` 的中继状态机抽成 `io_util::Relay`（纯重构，行为不变）。
-  - `8740402` feat：worker pool `relay_pool.rs`，**并测出它更慢**——受控 A/B `bench_relay_shapes`
-    （同一进程内交替两臂）给出 **pool/poll_pipe = 0.81（1 连接）/ 0.71（16 连接）**。
-    → 因此 **`poll_pipe` 仍是默认**，pool 收在 `SHADOWCORE_RELAY_POOL=1` 后面。
-- **因此"16 连接落后 Xray"的收口点不在线程数**（16 连接下 16 条 `poll_pipe` 线程比 4 个 pool worker 快 41%）。
-  下一步候选见 `SUPER_HANDOVER.md §8`：① `SsStream::read` 每趟只返回一条记录（≤16383B），瓶颈可能是
-  **每趟的字节数**而不是线程；② 单连接 TTFB / 握手路径；③ 跑分量具本身。
-- **仍未做**：U2 的 VMess/VLESS；U3 DNS + Fake-IP；U4 规则四源；U5 链式传输；U6 UDP；U7 控制通道；U8 Lua。
+- **上层**：
+  - **U1**（SS 全 AEAD）：与 Go 独立实现三层互通 + Go 生成 KAT。
+  - **U2**（Trojan 帧 + Trojan over TLS + **VMess/VLESS**）：注册表两行已可用；`interop.sh` 的 vmess/vless
+    段对端是 **Xray（只作 peer，内核不链接不导入）**，两个方向都断言到 body。
+  - **U3**（伪 IP 池 + DNS）：`fakeip.rs` / `dns.rs` / `dns_tunnel.rs` 已完成，`interop.sh` 的 dns 段
+    用 Go 节点的手写应答做真 UDP 解析，并用节点日志（只一条应答）证明第二次询问来自缓存；
+    数据面两端都通：UDP:53 在入栈前被认领后**本地自答**，TCP accept 时用 `domain_of` 把伪地址**还原成域名**
+    （即作者的 `isFakeIp(dst)` → `domainOfAddress:` → `isDomain=1`），保留地址（黑洞/网关/DNS）按引擎那样拒绝。
+    上游传输：**UDP 与 TCP 都通**（`dns_tunnel::Transport`），**截断应答按 RFC 1035 §4.2.2 用同一服务器的 TCP 再问一次**
+    —— 这正是作者 `fallbackTransportForQuery:` 的做法，也是"UDP 能跑"与"大应答拿得到"的区别。
+    出货二进制也会装它：tun 段写 `tun_dns=<host:port>`（JSON 用 `"dns"`），`tun_dns_transport=udp|tcp`，启动时打印 `dns hijack on/off`。
+  - **U6**（UDP）：决策 `udp::decide` → 报文编解码 `udp_packet` → 每流 socket `udp_relay` → 执行层
+    `udp_entry` → `Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，已接通并有端到端测试。
+- **性能收口**：入站中继抽出 `io_util::Relay`（`4e32152`）后做共用事件循环（`8740402`），**受控 A/B 测出它更慢**
+  （同进程内交替两臂：**pool/poll_pipe = 0.81（1 连接）/ 0.71（16 连接）**）。
+- **16 连接的真实位置（同一次运行内、aes-256-gcm）**：干净一跑是 **ShadowCore 453.6 MB/s / 3.07 CPU-s/GB**，
+  Xray 518.9 / 2.80，sing-box 405.1 / 3.75 —— 即**吞吐 ≈ Xray 的 87%、CPU/GB 高约 10%**，而
+  **RSS 5.2 MiB vs 34.6 MiB**（体积/内存这一维已经赢）。验收门“CPU-s/GB ≤ 11”早已达标。
+  ⚠️ 另一次同配置 RUNS=3 跑出 276.9 MB/s / **11.66 CPU-s/GB**（连 `direct` 基线都从 1591 掉到 1238）：
+  **两次运行唯一一致的是排名**（Xray > ShadowCore ≳ sing-box）。**报告里只写同运行内的比率，别抄绝对值**。
+- **构建形状**：`[profile.release] lto = "thin"` + `codegen-units = 1`（本轮加的，已用 A/B 量具验证）：
+  二进制 **2.8M → 2.4M（−13%）**，**CPU-s/GB 两次 A/B 都更低（0.930 / 0.893）**，吞吐在噪声内不可分。
+  故意不设 `strip`（性能归因靠 `sample` 读符号）与 `panic="abort"`（会改变行为、也会弄坏测试框架的失败报错）。
+- ⚠️ **一个刚改正的、跨 7 个提交的错误**：由于 `relay_pool::enabled()` 的**极性写反**，上面这个"默认不该开"的 pool
+  从 `8740402` 起**一直是默认开启的**（不设变量就返回 true），而模块顶部/函数注释/`inbound::relay` 三处都写着"不设=关"。
+  影响：出货二进制一直在跑实测更慢的那条形状。已修为 `enabled_from(Option<&str>)` 纯函数 + 测试钉住四种取值。
+- ✅ **已定性并修复的缺陷（它曾是唯一让 `make test` 间歇变红的因素）**：入站整机路径偶发挂死，
+  根因是 **`relay_pool` 的事件循环"每个就绪只推进一趟"**——不是 cipher、不是握手、也不是负载。
+  - 现象：`curl: (28) ... with 0 out of 17 bytes received`。**这句话本身是线索**：它意味着响应头已到达（curl 已知 Content-Length），
+    而什么都没收到时 curl 说的是 `with 0 bytes received`——两种措辞已用本地"只发头不发体"的服务做过阴性对照。节点日志里的 `client salt: EOF` 是超时的**后果**。
+  - 定位：`sample` 显示 4 个 `shadowcore-relay` worker 全停在 `poll`；新加的 `SHADOWCORE_RELAY_TRACE` 探针显示等待集正确
+    （两个 fd 都注册了 POLLIN）、两方向都活着且自身无残留 → 排除了"等错 fd / 方向已结束 / 半关闭未传播"。
+  - 根因：被中继的流可能**先把整个 TCP 段读进自己的缓冲、再每次只交出一条**（SS 的 `SsStream` 就是这样），
+    于是第一条记录投递完 socket 已空，剩下的记录藏在流里，**再没有任何 fd 会通知它**。`poll_pipe` 的"动了就再来一趟"天然排空，pool 的一趟只走一条。
+  - 修复：`drain()` 排空到不再有进展（就绪后 + 认领时）；回归测试 `a_buffering_end_is_drained_not_left_holding`
+    **在无修复时必失败**（只收到第一个字节，第二个 `WouldBlock`）。
+  - 量化：修复前 pool **2/25**（另有历史 1/6、1/20），同一量具下 poll_pipe **0/8**；**修复后 pool 0/25**（同一量具、同一参数）。
+- **仍未做**：U3 余项（DoT/DoH/DoQ、ECH）、U4 规则四源、U5 链式传输、中继形态的 UDP（`backendXUDPPacket`）、U7 控制通道、U8 Lua。
 - **需要 root、必须你手动跑**：`sudo target/debug/shadowcore -tun-selftest`；以及真 utun 下的三内核对比。
 
 ---
@@ -249,7 +321,18 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 - **对二进制帧别用 `from_utf8_lossy` 做断言**（端口 `0xbb` 会变 3 字节 U+FFFD，偏移全错）。
 - **`cargo fmt` 会重排整个 crate**（不是只格式化你改的文件）：要么单独提一个 `style:` commit，要么别在中途跑。
 - **`cargo test` 的过滤串会互相撞名**，且过滤参数只接受一个位置参数。
-- 完整清单（约 40 条）见 `SUPER_HANDOVER.md §9` —— **接手前请通读那一节**。
+- **开关的"极性"必须有测试钉住**：`relay_pool::enabled()` 的实现读起来是"除非显式写 0，否则开启"，而它上面三处注释（模块顶部、函数自身、`inbound::relay`）都写着"不设 = 关闭"。
+  **不设变量正是出货情形**，于是"默认关闭"实际是"默认开启"，而且**没有任何一条测试会失败**。修法：把策略抽成 `enabled_from(Option<&str>) -> bool` 纯函数，把 `None`/`""`/`"0"`/`"1"` 四种取值钉住。
+- **"每个就绪事件只推进一趟"的事件循环会把流内部缓冲的数据永久饿死**：被中继的流可能先读走整段、再每次只交出一条记录（`SsStream` 正是如此）。
+  第一条记录投递完后 socket 已空，剩余记录藏在流里，没有 fd 会再通知它——于是"响应头到了、响应体永远不到"。修法是排空到无进展为止（`while relay.advance() {}`），不会空转。
+- **`curl` 的两种措辞含义不同**：`(28) ... with 0 out of 17 bytes received` = 响应头已到达（已知长度）；`with 0 bytes received` = 什么都没到。别把前者读成后者。
+- **门禁绿 ≠ 功能可达**：`intercept_udp` 曾经**除了 tunnel 自己的测试外没有任何调用者**，于是整条 fake-IP 数据面只在测试里活着，而四个门禁全绿。接手一个"已经实现"的功能时，用 `grep -rn 'fn_name' src/ | grep -v <所属模块>` 查一遍入口有没有 caller。
+- **`sample` 线程转储是"到底哪条路径在跑"的第一手证据**：偶发挂死时 `sample <pid> 1` 的栈里直接写着 `relay_pool::worker → poll`，
+  这比"猜是负载"值钱得多——它一次性排除了 TLS / cipher / 握手阻塞这些方向。重现脚本见 `core/target/repro-flake.sh`（调试辅助，已 gitignore）。
+- **“同一配置重复跑”可以差 3.8 倍**：16 连接那一格，一次 RUNS=3 跑出 276.9 MB/s / 11.66 CPU-s/GB，紧接着 RUNS=1 跑出 453.6 / 3.07；连 `direct` 基线都在 1238↔1591 之间摆。⇒ 只引用**同运行内的排名**；看到“比上次差一倍”先查机器负载（`uptime`），别先改代码。
+- **写 A/B 之前先证明量具自己有分辨率**：新量具 `scripts/bench-ab.sh`（交替两臂 + 逐轮打印）一跑就看出**逐轮吞吐离散 ±40%**，于是“比两个构建形状的吞吐”在这台 VM 上不成立；能落地的只有 CPU-s/GB 与 RSS。**先看逐轮序列，再谈中位数**。
+- **测试过滤器“撞名”可以故意利用，但要把数量断言上**：`cargo test <substr>` 同时命中 `..._go_dns_node` 与 `..._go_dns_node_over_tcp`，于是一次环境变量、一个节点就驱动两种传输；代价是“只命中一个”也显示绿——所以 `interop.sh` 里配了 `grep -q '2 passed'`。
+- 完整清单（约 48 条）见 `SUPER_HANDOVER.md §9` —— **接手前请通读那一节**。
 
 ---
 
@@ -257,11 +340,13 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-make test          # 期望：cargo 97 passed / 0 failed + smoke / tun / interop 全 ALL PASS
+make test          # 期望：cargo 171 passed / 0 failed + smoke / tun / interop 全 ALL PASS
 cargo build --release   # 期望 0 warning
 ```
 
-然后按 `SUPER_HANDOVER.md §8` 继续。需要 root 的两项见第 4 节，那两项不做，`F2` 与 `F9` 的真机项会一直是"未实测"——
+然后按 `SUPER_HANDOVER.md §8` 继续。**接手第一件事建议是性能收口**：那个偶发挂死已定性修复（见第 8 节），
+而 16 连接落后 Xray 的收口点不在线程数（A/B 已证伪），候选是"每趟的字节数"（`SsStream::read` 每趟只返回一条记录）。
+需要 root 的两项见第 4 节，那两项不做，`F2` 与 `F9` 的真机项会一直是"未实测"——
 **请如实标注，不要假装跑过**。
 
 ---

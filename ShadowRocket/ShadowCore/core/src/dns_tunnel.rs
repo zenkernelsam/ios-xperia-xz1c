@@ -12,14 +12,24 @@
 //! `writePacket:ip:ttl:domain:direct:ruleManager:` writes it out - so the pool hands
 //! out an address and the answer never leaves the device.
 //!
-//! DoT, DoH and DoQ are not here yet. They are transports over this same policy, and
-//! the handover records the gap rather than implying every upstream kind works.
+//! UDP and TCP are here: UDP is one datagram each way, TCP carries the same message behind
+//! the two-byte length prefix of RFC 1035 §4.2.2, and a UDP answer that comes back
+//! truncated is asked for again over TCP - which is what `fallbackTransportForQuery:` does,
+//! and what makes the datagram path *correct* rather than merely common. A resolver is
+//! allowed to truncate, and returning half an answer instead of asking again is a bug that
+//! only shows up on the queries whose answers are large - which is to say on the ones that
+//! matter.
+//!
+//! DoT, DoH and DoQ are still out, and they need a decision this module cannot take on its
+//! own: they run inside TLS, and the pinned-CA policy the rest of the device uses would have
+//! to be extended to a real trust store before a public resolver could be reached at all.
+//! The handover records that gap rather than implying every upstream kind works.
 
 use crate::dns::{self, Response};
 use crate::fakeip::FakeIp;
 use std::collections::HashMap;
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::Duration;
 
 /// The pools the engine consults, in the order it declares them.
@@ -51,10 +61,23 @@ impl Pool {
     ];
 }
 
+/// How a query reaches an upstream.
+///
+/// The engine chooses one per query (`fallbackTransportForQuery:`) and keeps a socket per
+/// transport (`dnsSockets[]`: UDP / DoT / DoH / DoQ). Two of those kinds are here; they
+/// carry the same message and differ in framing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transport {
+    /// One datagram out, one datagram back.
+    Udp,
+    /// The query and the reply each behind a two-byte length, over a connection.
+    Tcp,
+}
+
 /// The upstream servers, by pool.
 #[derive(Default)]
 pub struct Upstreams {
-    pools: HashMap<Pool, Vec<SocketAddr>>,
+    pools: HashMap<Pool, Vec<(SocketAddr, Transport)>>,
 }
 
 impl Upstreams {
@@ -62,17 +85,31 @@ impl Upstreams {
         Upstreams::default()
     }
 
+    /// Replace a pool with these servers, all asked over UDP.
     pub fn set(&mut self, pool: Pool, servers: Vec<SocketAddr>) {
-        self.pools.insert(pool, servers);
+        self.pools.insert(
+            pool,
+            servers.into_iter().map(|s| (s, Transport::Udp)).collect(),
+        );
     }
 
+    /// Add a server asked over UDP, which is what a bare `push` means.
     pub fn push(&mut self, pool: Pool, server: SocketAddr) {
-        self.pools.entry(pool).or_default().push(server);
+        self.push_over(pool, server, Transport::Udp);
+    }
+
+    /// Add a server asked over a particular transport.
+    pub fn push_over(&mut self, pool: Pool, server: SocketAddr, transport: Transport) {
+        self.pools.entry(pool).or_default().push((server, transport));
     }
 
     /// Every server to try, in the order the engine tries them: pool by pool, and
     /// within a pool in the order it was configured.
-    pub fn order(&self) -> Vec<SocketAddr> {
+    ///
+    /// The transport travels with the server rather than being decided here: a pool
+    /// configured for TCP must not be asked over UDP, and the retry a truncated answer
+    /// triggers is the one case where the transport is chosen after the fact.
+    pub fn order(&self) -> Vec<(SocketAddr, Transport)> {
         let mut out = Vec::new();
         for pool in Pool::ORDER {
             if let Some(servers) = self.pools.get(&pool) {
@@ -135,8 +172,8 @@ impl Resolver {
             return Err("no upstream server is configured".into());
         }
         let mut last = String::new();
-        for server in servers {
-            match self.ask(server, name, qtype) {
+        for (server, transport) in servers {
+            match self.ask(server, transport, name, qtype) {
                 Ok(response) => {
                     let ttl = shortest_ttl(&response);
                     self.cache.insert(
@@ -148,16 +185,29 @@ impl Resolver {
                     );
                     return Ok(response);
                 }
-                Err(e) => last = format!("{server}: {e}"),
+                Err(e) => last = format!("{server} over {transport:?}: {e}"),
             }
         }
         Err(format!("every upstream refused: {last}"))
     }
 
-    fn ask(&self, server: SocketAddr, name: &str, qtype: u16) -> Result<Response, String> {
+    fn ask(
+        &self,
+        server: SocketAddr,
+        transport: Transport,
+        name: &str,
+        qtype: u16,
+    ) -> Result<Response, String> {
         let id = dns::random_id();
         let query = dns::query(id, name, qtype)?;
-        let answer = exchange_udp(server, &query, self.timeout).map_err(|e| e.to_string())?;
+        let answer = match transport {
+            Transport::Udp => {
+                exchange_udp(server, &query, self.timeout).map_err(|e| e.to_string())?
+            }
+            Transport::Tcp => {
+                exchange_tcp(server, &query, self.timeout).map_err(|e| e.to_string())?
+            }
+        };
         let response = dns::parse(&answer)?;
         // A response that does not carry the question's id is not an answer to this
         // question, and taking it would be how a forged reply gets into the cache.
@@ -168,9 +218,17 @@ impl Resolver {
             ));
         }
         if response.truncated {
-            // The engine retries a truncated answer over TCP; that transport is not
-            // here yet, so this says so instead of returning half an answer.
-            return Err("the reply was truncated, and the TCP retry is not implemented".into());
+            // TC means the answer did not fit the transport, which is exactly what TCP
+            // exists for: RFC 1035 §4.2.2 says to ask the *same* server again the other
+            // way, and that is what the engine's `fallbackTransportForQuery:` does. A
+            // reply truncated over TCP too is an error - there is nothing left to fall
+            // back to, and half an answer is worse than none.
+            return match transport {
+                Transport::Udp => self.ask(server, Transport::Tcp, name, qtype),
+                Transport::Tcp => {
+                    Err("the reply was truncated over TCP, the transport that carries it".into())
+                }
+            };
         }
         Ok(response)
     }
@@ -185,6 +243,36 @@ fn shortest_ttl(response: &Response) -> u32 {
         .map(|a| a.ttl)
         .min()
         .unwrap_or(0)
+}
+
+/// One TCP exchange: the query and the reply are each behind their own two-byte length,
+/// which is the only difference from the datagram shape (RFC 1035 §4.2.2).
+///
+/// Both timeouts are set: a resolver that accepts the connection and then says nothing
+/// must not pin the caller, and this call is made from a thread the device is waiting on.
+/// A reply is read only after its length is known, so a short read is an error rather
+/// than a short message handed to the parser.
+fn exchange_tcp(server: SocketAddr, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect_timeout(&server, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let len = u16::try_from(query.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the query does not fit a two-byte length",
+        )
+    })?;
+    let mut framed = Vec::with_capacity(2 + query.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(query);
+    stream.write_all(&framed)?;
+
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf)?;
+    let want = usize::from(u16::from_be_bytes(len_buf));
+    let mut reply = vec![0u8; want];
+    stream.read_exact(&mut reply)?;
+    Ok(reply)
 }
 
 /// One UDP exchange: send the query, and read until the reply for it arrives.
@@ -249,8 +337,29 @@ pub fn name_for(pool: &FakeIp, addr: IpAddr, now: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, TcpListener};
     use std::thread;
+
+    /// The reply a stub sends: the query's id and question verbatim, then one A record.
+    ///
+    /// Built by hand rather than with the codec under test, so a test is never asking the
+    /// resolver to verify its own output.
+    fn answer(query: &[u8], addr: [u8; 4], ttl: u32) -> Vec<u8> {
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&query[..2]); // the id
+        reply.extend_from_slice(&0x8180u16.to_be_bytes()); // QR|RD|RA
+        reply.extend_from_slice(&1u16.to_be_bytes());
+        reply.extend_from_slice(&1u16.to_be_bytes());
+        reply.extend_from_slice(&[0u8; 4]);
+        reply.extend_from_slice(&query[12..]); // the question, verbatim
+        reply.extend_from_slice(&[0xC0, 0x0C]); // the answer's name points at it
+        reply.extend_from_slice(&dns::TYPE_A.to_be_bytes());
+        reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+        reply.extend_from_slice(&ttl.to_be_bytes());
+        reply.extend_from_slice(&4u16.to_be_bytes());
+        reply.extend_from_slice(&addr);
+        reply
+    }
 
     /// A stub upstream that answers exactly `serves` queries and then closes.
     ///
@@ -266,22 +375,83 @@ mod tests {
                     return;
                 };
                 let query = &buf[..n];
-                let mut reply = Vec::new();
+                let mut reply = answer(query, addr, ttl);
                 let id = u16::from_be_bytes([query[0], query[1]]).wrapping_add(id_delta as u16);
-                reply.extend_from_slice(&id.to_be_bytes());
-                reply.extend_from_slice(&0x8180u16.to_be_bytes()); // QR|RD|RA
-                reply.extend_from_slice(&1u16.to_be_bytes());
-                reply.extend_from_slice(&1u16.to_be_bytes());
-                reply.extend_from_slice(&[0u8; 4]);
-                reply.extend_from_slice(&query[12..]); // the question, verbatim
-                reply.extend_from_slice(&[0xC0, 0x0C]); // the answer's name points at it
-                reply.extend_from_slice(&dns::TYPE_A.to_be_bytes());
-                reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
-                reply.extend_from_slice(&ttl.to_be_bytes());
-                reply.extend_from_slice(&4u16.to_be_bytes());
-                reply.extend_from_slice(&addr);
+                reply[..2].copy_from_slice(&id.to_be_bytes());
                 let _ = sock.send_to(&reply, from);
             }
+        });
+        (at, handle)
+    }
+
+    /// A resolver that truncates over UDP and answers the same question over TCP, on one
+    /// address - which is how a real one behaves when the answer outgrows a datagram.
+    fn truncating_stub(
+        addr: [u8; 4],
+        ttl: u32,
+    ) -> (SocketAddr, thread::JoinHandle<()>, thread::JoinHandle<()>) {
+        let tcp = TcpListener::bind("127.0.0.1:0").expect("bind tcp stub");
+        let at = tcp.local_addr().expect("addr");
+        // The same port on the other protocol: that is what "ask the same server again"
+        // means, and what the retry has to find.
+        let udp = UdpSocket::bind(at).expect("bind udp beside it");
+        let udp_handle = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let Ok((n, from)) = udp.recv_from(&mut buf) else {
+                return;
+            };
+            let query = &buf[..n];
+            let mut reply = Vec::new();
+            reply.extend_from_slice(&query[..2]); // the id
+            reply.extend_from_slice(&0x8380u16.to_be_bytes()); // QR|TC|RD|RA
+            reply.extend_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&[0u8; 6]); // and no answers
+            reply.extend_from_slice(&query[12..]);
+            let _ = udp.send_to(&reply, from);
+        });
+        let tcp_handle = thread::spawn(move || {
+            let Ok((mut conn, _)) = tcp.accept() else {
+                return;
+            };
+            let mut len_buf = [0u8; 2];
+            if conn.read_exact(&mut len_buf).is_err() {
+                return;
+            }
+            let mut query = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+            if conn.read_exact(&mut query).is_err() {
+                return;
+            }
+            let reply = answer(&query, addr, ttl);
+            let mut framed = Vec::with_capacity(2 + reply.len());
+            framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&reply);
+            let _ = conn.write_all(&framed);
+        });
+        (at, udp_handle, tcp_handle)
+    }
+
+    /// A stream-only stub: a query that arrives over UDP has nowhere to land, so a
+    /// lookup that succeeds proves the transport was honoured.
+    fn tcp_stub(addr: [u8; 4], ttl: u32) -> (SocketAddr, thread::JoinHandle<()>) {
+        let tcp = TcpListener::bind("127.0.0.1:0").expect("bind tcp stub");
+        let at = tcp.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            let Ok((mut conn, _)) = tcp.accept() else {
+                return;
+            };
+            let mut len_buf = [0u8; 2];
+            if conn.read_exact(&mut len_buf).is_err() {
+                return;
+            }
+            let mut query = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+            if conn.read_exact(&mut query).is_err() {
+                return;
+            }
+            let reply = answer(&query, addr, ttl);
+            let mut framed = Vec::with_capacity(2 + reply.len());
+            framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&reply);
+            let _ = conn.write_all(&framed);
         });
         (at, handle)
     }
@@ -306,10 +476,50 @@ mod tests {
         ups.push(Pool::Assign, at(3));
         ups.push(Pool::Direct, at(2));
         ups.push(Pool::System, at(1));
-        let ports: Vec<u16> = ups.order().iter().map(|s| s.port()).collect();
+        let ports: Vec<u16> = ups.order().iter().map(|(s, _)| s.port()).collect();
         assert_eq!(ports, vec![1, 2, 3, 4, 5]);
+        // A bare push means UDP; the transport still has to survive the ordering, or a
+        // pool configured for TCP would quietly be asked over UDP.
+        assert!(ups.order().iter().all(|(_, t)| *t == Transport::Udp));
+        ups.push_over(Pool::Fallback, at(6), Transport::Tcp);
+        assert_eq!(
+            ups.order().pop().expect("an upstream").1,
+            Transport::Tcp,
+            "the transport travels with its server"
+        );
         assert!(!ups.is_empty());
         assert!(Upstreams::new().is_empty());
+    }
+
+    /// A truncated answer is asked for again over TCP, and the whole one comes back.
+    ///
+    /// This is the difference between "UDP only" and "correct": TC means the answer did
+    /// not fit a datagram, and both RFC 1035 §4.2.2 and the engine's
+    /// `fallbackTransportForQuery:` ask the same server again the other way. Before this the
+    /// path reported "the TCP retry is not implemented" and the caller got nothing at all.
+    #[test]
+    fn a_truncated_answer_is_asked_for_again_over_tcp() {
+        let (at, udp_handle, tcp_handle) = truncating_stub([198, 18, 0, 8], 60);
+        let mut r = resolver(at);
+        let response = r.resolve("big.test", dns::TYPE_A, 0).expect("resolve");
+        assert_eq!(response.question, "big.test");
+        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 8)]);
+        assert!(!response.truncated, "the answer that came back is whole");
+        udp_handle.join().expect("udp stub");
+        tcp_handle.join().expect("tcp stub");
+    }
+
+    /// An upstream configured for TCP is asked over TCP: the stub has no datagram side, so a
+    /// query that went out over UDP could not be answered at all.
+    #[test]
+    fn a_tcp_upstream_is_asked_over_tcp() {
+        let (at, handle) = tcp_stub([198, 18, 0, 9], 60);
+        let mut ups = Upstreams::new();
+        ups.push_over(Pool::System, at, Transport::Tcp);
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(500));
+        let response = r.resolve("stream.test", dns::TYPE_A, 0).expect("resolve");
+        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 9)]);
+        handle.join().expect("tcp stub");
     }
 
     /// The whole path: a query goes out over a real UDP socket, the answer is parsed,
@@ -452,5 +662,28 @@ mod tests {
         // one answered query rather than two.
         let again = r.resolve(&name, dns::TYPE_A, 1).expect("from the cache");
         assert_eq!(again.addresses(), vec![want]);
+    }
+
+    /// The same gate over the TCP transport, where the two-byte length prefix has to be
+    /// right for the node to answer at all - so this is what proves the framing, not just
+    /// that a stream was opened. Run by scripts/interop.sh.
+    #[test]
+    #[ignore = "needs the Go DNS node: run scripts/interop.sh"]
+    fn a_name_resolves_through_the_go_dns_node_over_tcp() {
+        let addr = std::env::var("SHADOWCORE_DNS_INTEROP").expect("set host:port");
+        let name = std::env::var("SHADOWCORE_DNS_NAME").expect("set a name to ask for");
+        let want: Ipv4Addr = std::env::var("SHADOWCORE_DNS_ANSWER")
+            .expect("set the address the node answers with")
+            .parse()
+            .expect("address");
+
+        let server: SocketAddr = addr.parse().expect("host:port");
+        let mut ups = Upstreams::new();
+        ups.push_over(Pool::System, server, Transport::Tcp);
+        let mut r = Resolver::new(ups);
+
+        let response = r.resolve(&name, dns::TYPE_A, 0).expect("resolve over tcp");
+        assert_eq!(response.question, name, "the question came back whole");
+        assert_eq!(response.addresses(), vec![want], "the Go node's answer over TCP");
     }
 }

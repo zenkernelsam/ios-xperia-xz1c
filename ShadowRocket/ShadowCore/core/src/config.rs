@@ -14,7 +14,7 @@
 
 use crate::backend::Server;
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 /// TUN mode: intercept traffic on a device instead of listening on a socket.
 ///
@@ -33,6 +33,30 @@ pub struct TunConfig {
     /// Interface unit; 0 lets the OS pick the next free one.
     #[serde(default)]
     pub unit: u32,
+    /// Upstream resolver for the DNS hijack: a query to port 53 is answered locally with a
+    /// fake address, and the name behind that address is what an outbound flow is dialled
+    /// with.
+    ///
+    /// Absent means no hijack at all, which is deliberate rather than a default: fake-IP mode
+    /// without a resolver answers every name with an address that nothing can reach, which
+    /// turns a working device into one that resolves nothing.
+    #[serde(default)]
+    pub dns: Option<SocketAddr>,
+    /// How that upstream is asked. The engine keeps one socket per transport
+    /// (`dnsSockets[]`) and chooses per query; UDP and TCP carry the same message and
+    /// differ in framing, and a truncated UDP answer is retried over TCP whichever of the
+    /// two is configured here.
+    #[serde(default)]
+    pub dns_transport: DnsTransport,
+}
+
+/// The transports the DNS hijack can put its query on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsTransport {
+    #[default]
+    Udp,
+    Tcp,
 }
 
 fn default_prefix() -> u8 {
@@ -158,6 +182,8 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     prefix,
                     port: default_tun_port(),
                     unit: 0,
+                    dns: None,
+                    dns_transport: DnsTransport::Udp,
                 });
                 tun.address = address;
                 tun.prefix = prefix;
@@ -183,6 +209,35 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "tun_unit needs a tun= line first".to_string())?;
                 tun.unit = unit;
+                cfg.tun = Some(tun);
+            }
+            // The upstream resolver for the DNS hijack, `host:port`.
+            "tun_dns" => {
+                let upstream: SocketAddr = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad tun_dns {v:?}: expected host:port"))?;
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tun_dns needs a tun= line first".to_string())?;
+                tun.dns = Some(upstream);
+                cfg.tun = Some(tun);
+            }
+            // udp (default) or tcp.
+            "tun_dns_transport" => {
+                let transport = match v.trim() {
+                    "udp" => DnsTransport::Udp,
+                    "tcp" => DnsTransport::Tcp,
+                    other => {
+                        return Err(format!(
+                            "bad tun_dns_transport {other:?}: expected udp or tcp"
+                        ))
+                    }
+                };
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tun_dns_transport needs a tun= line first".to_string())?;
+                tun.dns_transport = transport;
                 cfg.tun = Some(tun);
             }
             other => return Err(format!("unknown key: {other}")),
@@ -384,6 +439,48 @@ mod tests {
         assert!(parse("tun=10.9.0.2/99\n").is_err());
         // A tun_port without a tun address has nothing to attach to.
         assert!(parse("tun_port=443\n").is_err());
+    }
+
+    /// The DNS hijack is opt-in through the config, because turning it on without an upstream
+    /// is worse than leaving DNS alone.
+    #[test]
+    fn the_dns_upstream_parses_from_both_formats() {
+        let c = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1:53\n").unwrap();
+        assert_eq!(
+            c.tun.expect("tun config").dns,
+            Some("1.1.1.1:53".parse().expect("an address"))
+        );
+        let c = parse(r#"{"tun":{"address":"10.9.0.2","dns":"9.9.9.9:53"}}"#).unwrap();
+        assert_eq!(
+            c.tun.expect("tun config from json").dns,
+            Some("9.9.9.9:53".parse().expect("an address"))
+        );
+        // Off unless asked for.
+        assert!(parse("tun=10.9.0.2/24\n").unwrap().tun.expect("tun").dns.is_none());
+        // A resolver without a port cannot be dialled, and is reported rather than dropped.
+        let e = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1\n").err().expect("refused");
+        assert!(e.contains("tun_dns"), "got: {e}");
+        assert!(parse("tun_dns=1.1.1.1:53\n").is_err());
+
+        // The transport defaults to UDP, is settable, and a typo is reported rather than
+        // silently falling back to something else.
+        assert_eq!(
+            parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1:53\n")
+                .unwrap()
+                .tun
+                .expect("tun")
+                .dns_transport,
+            DnsTransport::Udp
+        );
+        assert_eq!(
+            parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1:53\ntun_dns_transport=tcp\n")
+                .unwrap()
+                .tun
+                .expect("tun")
+                .dns_transport,
+            DnsTransport::Tcp
+        );
+        assert!(parse("tun=10.9.0.2/24\ntun_dns_transport=quic\n").is_err());
     }
 
     #[test]

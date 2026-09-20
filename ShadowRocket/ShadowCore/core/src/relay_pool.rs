@@ -147,7 +147,24 @@ impl RelayPool {
 /// editing the inbound relay. Unset, empty, or `0` means the loop-per-connection
 /// shape.
 pub fn enabled() -> bool {
-    !matches!(std::env::var("SHADOWCORE_RELAY_POOL"), Ok(v) if v == "0" || v.is_empty())
+    enabled_from(std::env::var(SWITCH).ok().as_deref())
+}
+
+/// The name of the switch, in one place so it cannot drift between the reader
+/// and the tests that pin the polarity.
+pub const SWITCH: &str = "SHADOWCORE_RELAY_POOL";
+
+/// The policy, as a function of the variable's value rather than of the
+/// environment.
+///
+/// It is split out because the polarity was wrong for seven commits without any
+/// test noticing: the expression read as "enabled unless explicitly zero", so
+/// leaving the variable unset - the shipping case - turned the pool on, while
+/// three comments (this one, the module's, and the inbound relay's) all said
+/// the opposite. An environment read is awkward to test; the decision it feeds
+/// is not, and the decision is the part that was wrong.
+fn enabled_from(value: Option<&str>) -> bool {
+    matches!(value, Some(v) if v != "0" && !v.is_empty())
 }
 
 /// How many workers to build.
@@ -165,6 +182,28 @@ fn default_workers() -> usize {
         .max(1)
 }
 
+/// Advance one relay until it stops making progress, and say whether it moved.
+///
+/// One pass is not enough. A stream may buffer internally and hand out one unit
+/// per read - the SS reader keeps a whole segment of ciphertext and returns one
+/// record per call - so a single pass can leave data that no descriptor will ever
+/// announce again. `poll_pipe` never had to think about this: it loops while
+/// `advance` reports movement. A shared loop that advances once per readiness
+/// event strands everything after the first record, and that is exactly how the
+/// intermittent stall looked - the response's first record reached the client,
+/// its second never did, with the worker parked in `poll` and nothing pending in
+/// the relay's own halves.
+///
+/// Draining cannot spin: what it moves is bytes already buffered inside the
+/// streams, and it stops as soon as neither direction can read or write.
+fn drain(relay: &mut Relay) -> bool {
+    let mut moved = false;
+    while relay.advance() {
+        moved = true;
+    }
+    moved
+}
+
 /// Adopt what is queued, move what `poll` reported ready, then wait again.
 fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
     let wake_fd = wake.as_raw_fd();
@@ -179,7 +218,15 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
     // Whether the last poll found anything, which is when another look is worth
     // more than a wait.
     let mut active = false;
-    let mut drain = [0u8; 256];
+    let mut wake_bytes = [0u8; 256];
+    // Opt-in diagnostics. With `SHADOWCORE_RELAY_TRACE` set, a worker that has
+    // held relays for a second without moving anything prints its wait set and
+    // each relay's state, once a second. A shared loop that has stalled is
+    // otherwise indistinguishable from an idle one - the thread sits in `poll`
+    // either way - so the only way to see which descriptor it is waiting on is
+    // to print it.
+    let trace = std::env::var_os("SHADOWCORE_RELAY_TRACE").is_some();
+    let mut idle_since = std::time::Instant::now();
 
     loop {
         // Clear the wakeup bytes before doing anything else. A byte already
@@ -187,12 +234,13 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
         // worker spins instead of waiting. A clean end of socket means the pool
         // that owned this worker is gone, so there is nothing left to serve.
         loop {
-            match (&wake).read(&mut drain) {
+            match (&wake).read(&mut wake_bytes) {
                 Ok(0) => return,
                 Ok(_) => continue,
                 Err(_) => break,
             }
         }
+        let mut moved = false;
         {
             let mut q = queue.lock().unwrap();
             if !q.is_empty() {
@@ -204,14 +252,14 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
                 // the client says something else, so a relay that waited for an
                 // event would wait forever on the request it is already holding.
                 for r in &mut relays[first..] {
-                    r.advance();
+                    moved |= drain(r);
                 }
             }
         }
 
         for k in ready.drain(..) {
             if !relays[k].done() {
-                relays[k].advance();
+                moved |= drain(&mut relays[k]);
             }
         }
         relays.retain(|r| !r.done());
@@ -255,7 +303,13 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
         } else {
             1000
         };
-        let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        // Read the errno immediately: any later call would overwrite it.
+        let err = if ret < 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
 
         ready.clear();
         for (k, slot) in fds[1..].chunks(2).enumerate() {
@@ -264,6 +318,26 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
             }
         }
         active = !ready.is_empty();
+        // Only bytes moving resets the clock. A relay that poll keeps reporting
+        // ready without any of it turning into movement is exactly the case
+        // worth printing, so readiness must not count as progress.
+        if moved {
+            idle_since = std::time::Instant::now();
+        } else if trace && !relays.is_empty() && idle_since.elapsed().as_secs() >= 1 {
+            let set: Vec<String> = fds
+                .iter()
+                .map(|p| format!("{}/r{}/e{}", p.fd, p.revents, p.events))
+                .collect();
+            eprintln!(
+                "[relay-trace] worker={wake_fd} relays={} timeout={timeout} poll={ret} err={err:?} fd/rev/ev=[{}]",
+                relays.len(),
+                set.join(" ")
+            );
+            for (k, r) in relays.iter().enumerate() {
+                eprintln!("[relay-trace]   relay {k}: {}", r.state());
+            }
+            idle_since = std::time::Instant::now();
+        }
     }
 }
 
@@ -273,6 +347,123 @@ mod tests {
     use crate::io_util::{poll_pipe, TcpStreamBox};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::time::{Duration, Instant};
+
+    /// The switch's polarity, pinned.
+    ///
+    /// Unset is the shipping case, and for seven commits it turned the pool on
+    /// while every comment said otherwise - which is both a performance
+    /// regression (the pool is the slower shape) and the shape whose event loop
+    /// is under suspicion for the intermittent hang. A default is a decision,
+    /// so it gets a test rather than a reading.
+    #[test]
+    fn the_pool_is_off_unless_asked_for() {
+        assert!(
+            !enabled_from(None),
+            "unset must mean the loop-per-connection shape"
+        );
+        assert!(!enabled_from(Some("")), "an empty value is not an ask");
+        assert!(!enabled_from(Some("0")), "0 is the explicit off");
+        assert!(enabled_from(Some("1")), "1 asks for the pool");
+        assert!(enabled_from(Some("yes")), "and so does anything else");
+    }
+
+    /// A stream that takes everything the socket has and hands it out one byte at
+    /// a time, holding the rest.
+    ///
+    /// That is the shape of a record-framed end: the SS reader pulls a whole
+    /// segment off the socket and returns one record per `read`. A plain
+    /// `TcpStream` cannot behave this way, which is why the other tests here could
+    /// not see the stall - they always left the bytes in the socket, where `poll`
+    /// would announce them again.
+    struct Dribble {
+        inner: TcpStream,
+        held: Vec<u8>,
+    }
+
+    impl Dribble {
+        fn new(inner: TcpStream) -> Dribble {
+            inner.set_nodelay(true).unwrap();
+            Dribble {
+                inner,
+                held: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for Dribble {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if out.is_empty() {
+                return Ok(0);
+            }
+            if self.held.is_empty() {
+                let mut buf = [0u8; 4096];
+                match self.inner.read(&mut buf)? {
+                    0 => return Ok(0),
+                    n => self.held.extend_from_slice(&buf[..n]),
+                }
+            }
+            // One byte per call: the extreme of "hands out a unit and keeps the
+            // rest", so no single pass can move more than that.
+            out[0] = self.held.remove(0);
+            Ok(1)
+        }
+    }
+
+    impl Write for Dribble {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Stream for Dribble {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            Ok(Box::new(Dribble::new(self.inner.try_clone()?)))
+        }
+        fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+            Some(self.inner.as_raw_fd())
+        }
+        fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+            self.inner.set_nonblocking(on)
+        }
+        fn shutdown_write(&self) -> io::Result<()> {
+            self.inner.shutdown(Shutdown::Write)
+        }
+    }
+
+    /// Both units of one segment must come out, even when the stream that read it
+    /// hands them out one per call.
+    ///
+    /// Without `drain` this is the stall that made `interop.sh` intermittently
+    /// red: the first byte moved the relay, the second stayed inside the stream,
+    /// and no descriptor had anything left to announce - so the worker waited for
+    /// a readiness event that could not come, while the client had received the
+    /// response's headers and never its body.
+    #[test]
+    fn a_buffering_end_is_drained_not_left_holding() {
+        let (client_side, origin_side, mut client_far, mut origin_far) = tcp_pair();
+        origin_far
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let pool = RelayPool::new(1).unwrap();
+        pool.submit(
+            Box::new(Dribble::new(client_side)),
+            Box::new(Dribble::new(origin_side)),
+        )
+        .unwrap();
+        // Let the worker adopt the pair before anything is written, so this
+        // exercises the mid-stream path rather than the adoption pass.
+        thread::sleep(Duration::from_millis(100));
+
+        client_far.write_all(b"AB").unwrap();
+        let mut got = [0u8; 2];
+        origin_far
+            .read_exact(&mut got)
+            .expect("the whole segment arrives, not only its first unit");
+        assert_eq!(&got, b"AB");
+    }
 
     /// A client socket wired to an origin socket, or rather the four ends: the
     /// two that go into a relay and the two a test drives from outside.

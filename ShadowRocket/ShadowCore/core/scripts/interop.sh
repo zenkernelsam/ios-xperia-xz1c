@@ -295,10 +295,16 @@ fi
 #
 # The node writes its replies out by hand, so this is the same kind of evidence the
 # other sections give: the wire format matched a second implementation rather than one
-# library agreeing with itself. The whole path is real - a UDP socket, a query, a
-# reply read back, a question echoed and a compression pointer followed - and the
-# node's log shows a single answered query, which is what proves the second ask was
-# served from the cache.
+# library agreeing with itself. The whole path is real - a socket, a query, a reply read
+# back, a question echoed and a compression pointer followed - and each test's second ask
+# is served from the cache, so the node answers one query per test rather than two.
+#
+# The filter matches two tests **on purpose**: `resolves_through_the_go_dns_node` and
+# `resolves_through_the_go_dns_node_over_tcp`. Sharing the tail lets one node and one
+# environment drive both transports, and the node serves UDP and TCP on the same port -
+# so the TCP half is what proves the two-byte length prefix rather than just that a stream
+# opened. (Filters can collide by accident in this suite; here it is the point, so the
+# count is asserted below.)
 echo "[interop] === dns ==="
 DPORT=$(freeport)
 "$BIN" -dns "$DPORT" >"$TMP/dns.log" 2>&1 & DNSPID=$!
@@ -308,7 +314,13 @@ if wait_port "$DPORT"; then
      cargo test --quiet -- --ignored --nocapture resolves_through_the_go_dns_node \
        >"$TMP/dns-test.log" 2>&1; then
     grep -E '^test result' "$TMP/dns-test.log" | sed 's/^/  /' || true
-    echo "  PASS: a name resolved over a real UDP socket through the Go node"
+    # Two tests have to have run: a filter that matched one of them would look green.
+    if ! grep -q '2 passed' "$TMP/dns-test.log"; then
+      echo "  FAIL: expected both transports to be exercised"
+      cat "$TMP/dns-test.log"
+      fail=1
+    fi
+    echo "  PASS: a name resolved through the Go node over UDP and over TCP"
     grep -E 'dns:' "$TMP/dns.log" | sed 's/^/    node: /' || true
   else
     echo "  FAIL: DNS resolution against the Go node"

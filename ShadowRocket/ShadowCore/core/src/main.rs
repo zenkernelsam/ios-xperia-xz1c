@@ -38,6 +38,9 @@ use std::sync::Arc;
 
 const VERSION: &str = "0.2.0 (Rust, foundation)";
 
+/// The port the DNS hijack answers on, which is also the port a client queries.
+const DNS_PORT: u16 = 53;
+
 /// Test-only allocation counter. The F4 gate is "the zero-copy path performs
 /// no extra allocation", which can only be checked by counting allocations
 /// rather than by reading the code.
@@ -191,6 +194,12 @@ fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> !
     );
     let mut tunnel =
         tunnel::Tunnel::new(dev, tun_cfg.address, tun_cfg.prefix, backend, tun_cfg.port);
+    // Names are answered locally with a fake address, and the *name* behind that address is
+    // what an outbound flow is dialled with, so the exit node does the resolving.
+    println!(
+        "  {}",
+        install_dns(&mut tunnel, tun_cfg.dns, tun_cfg.dns_transport)
+    );
     loop {
         tunnel.poll();
         // Wait on the device *and* every flow's far side. Waiting on the device
@@ -316,4 +325,110 @@ fn run(prog: &str, args: &[&str]) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Install the DNS hijack when the config carries an upstream, and say which way it went.
+///
+/// Split out of `run_tun` so it can be exercised without root: creating the interface is the
+/// only part that needs privileges, and this is the part that decides whether the fake-IP
+/// path - answering names locally and dialling the name that an address stands for - is
+/// reachable from the binary at all.
+///
+/// It stays off unless asked for, and that is deliberate: fake-IP mode without a resolver
+/// answers every name with an address nothing can reach, which is worse than leaving DNS
+/// alone (`tunnel::intercept_udp` documents the same reasoning).
+fn install_dns<D: tun::TunDevice>(
+    tunnel: &mut tunnel::Tunnel<D>,
+    dns: Option<std::net::SocketAddr>,
+    transport: config::DnsTransport,
+) -> String {
+    match dns {
+        Some(upstream) => {
+            let over = match transport {
+                config::DnsTransport::Udp => dns_tunnel::Transport::Udp,
+                config::DnsTransport::Tcp => dns_tunnel::Transport::Tcp,
+            };
+            tunnel.intercept_udp_over(upstream, DNS_PORT, over);
+            let (base, prefix_len) = {
+                let entry = tunnel.udp().expect("just installed").lock().expect("lock");
+                (entry.pool().base(), entry.pool().prefix_len())
+            };
+            format!(
+                "dns hijack on: upstream {upstream} over {over:?}, fake-IP {base}/{prefix_len}"
+            )
+        }
+        None => "dns hijack off: set tun_dns=<host:port> to answer names locally".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod dns_wiring {
+    use super::*;
+    use crate::tun::loopback;
+
+    /// A tunnel over the in-memory device pair, with a direct backend and no privileges:
+    /// what is under test is the wiring, not the device.
+    fn tunnel_with(port: u16) -> (loopback::Endpoint, tunnel::Tunnel<loopback::Endpoint>) {
+        let backend: Arc<dyn backend::Backend> = Arc::from(
+            backend::Registry::builtin()
+                .build(&backend::Server {
+                    kind: "direct".into(),
+                    ..backend::Server::default()
+                })
+                .expect("direct backend"),
+        );
+        let (host_dev, kernel_dev) = loopback::pair();
+        let tunnel = tunnel::Tunnel::new(
+            kernel_dev,
+            std::net::Ipv4Addr::new(10, 9, 0, 2),
+            24,
+            backend,
+            port,
+        );
+        (host_dev, tunnel)
+    }
+
+    /// The hijack goes in exactly when the config asks for one, and the line says which way
+    /// it went.
+    ///
+    /// This is the acceptance for a gap that nothing else could see: `intercept_udp` had no
+    /// caller at all outside the tunnel's own tests, so the whole fake-IP path was unreachable
+    /// from the binary while every gate stayed green.
+    #[test]
+    fn the_hijack_is_installed_only_when_a_resolver_is_configured() {
+        let (_host, mut tunnel) = tunnel_with(80);
+        let line = install_dns(
+            &mut tunnel,
+            Some("1.1.1.1:53".parse().expect("an address")),
+            config::DnsTransport::Udp,
+        );
+        assert!(tunnel.udp().is_some(), "the entry is installed: {line}");
+        assert!(
+            line.contains("1.1.1.1:53"),
+            "and the line names the upstream: {line}"
+        );
+        assert!(
+            line.contains("198.18.0.0/15"),
+            "and the range it answers from: {line}"
+        );
+        assert!(line.contains("Udp"), "and the transport: {line}");
+
+        // The chosen transport reaches the pool rather than being decoration: it is the
+        // one the first query goes out on (interop.sh is what proves the wire part).
+        let (_host, mut tunnel) = tunnel_with(80);
+        let line = install_dns(
+            &mut tunnel,
+            Some("1.1.1.1:53".parse().expect("an address")),
+            config::DnsTransport::Tcp,
+        );
+        assert!(line.contains("Tcp"), "the line says which way: {line}");
+
+        let (_host, mut tunnel) = tunnel_with(80);
+        let line = install_dns(&mut tunnel, None, config::DnsTransport::Udp);
+        assert!(tunnel.udp().is_none(), "no resolver, no pool, no hijack");
+        assert!(
+            line.contains("off") && line.contains("tun_dns"),
+            "and the line says how to turn it on: {line}"
+        );
+    }
 }

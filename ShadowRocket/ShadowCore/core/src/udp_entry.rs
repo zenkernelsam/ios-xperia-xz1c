@@ -114,16 +114,32 @@ impl Entry {
         &self.pool
     }
 
+    /// The pool, for a caller that has to write a mapping itself.
+    ///
+    /// The DNS path writes through `dns_tunnel::dummy_answer`, which is the only writer in
+    /// service; this exists for the same reason `filter_mut` does - the entry owns the pool,
+    /// and the components that need to touch it live elsewhere. A rule manager (U4) will be
+    /// one of them, and a test that needs a name in the pool without a whole UDP exchange is
+    /// another.
+    pub fn pool_mut(&mut self) -> &mut FakeIp {
+        &mut self.pool
+    }
+
+    /// The entry's clock, in seconds since it started.
+    ///
+    /// Exposed because a name's TTL is measured on it: a caller that asks the pool about an
+    /// address from outside has to pass the same clock, or an expiry test it did not mean to
+    /// make would fail against it.
+    pub fn now(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
     pub fn flows(&self) -> usize {
         self.relay.len()
     }
 
     pub fn refusals(&self) -> &[String] {
         &self.refusals
-    }
-
-    fn now(&self) -> u64 {
-        self.started.elapsed().as_secs()
     }
 
     fn refuse(&mut self, reason: String) {

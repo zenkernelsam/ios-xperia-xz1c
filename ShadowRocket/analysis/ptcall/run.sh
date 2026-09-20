@@ -19,7 +19,7 @@ KEY="${KEY:-000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f}"
 NONCE="${NONCE:-a0a1a2a3a4a5a6a7a8a9aaab}"
 PT="${PT:-000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f}"
 
-# 关键地址 (镜像基址 0x100000000; 详见 HANDOVER-shadowrocket-ptcall.md §8)
+# 关键地址 (镜像基址 0x100000000; 详见同目录 HANDOVER.md §8)
 VA_DISPATCH="${VA_DISPATCH:-0x10010ea00}"   # 作者派发器 encrypt
 VA_AES_DET="${VA_AES_DET:-0x1004086b0}"     # libsodium aes256gcm encrypt_detached
 VA_AES_BEFORENM=0x10040749c                 # libsodium aes256gcm beforenm (密钥调度)

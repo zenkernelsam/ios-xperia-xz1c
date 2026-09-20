@@ -446,6 +446,30 @@ impl Relay {
         self.fwd.ended && self.back.ended
     }
 
+    /// One line of state, for the diagnostics a shared loop prints when it has
+    /// been idle while holding relays.
+    ///
+    /// A relay that is polled but silent is otherwise invisible: the worker
+    /// looks exactly like an idle one. The only way to tell "no descriptor has
+    /// anything" apart from "we are watching the wrong descriptor" is to print
+    /// what the relay actually holds, and this is what lets that be read off a
+    /// reproduction instead of argued about.
+    pub fn state(&self) -> String {
+        format!(
+            "fd_a={} fd_b={} fwd{{eof={} ended={} left={}}} back{{eof={} ended={} left={}}} a_wants={} b_wants={}",
+            self.fd_a,
+            self.fd_b,
+            self.fwd.eof,
+            self.fwd.ended,
+            self.fwd.leftover(),
+            self.back.eof,
+            self.back.ended,
+            self.back.leftover(),
+            self.a.wants_write(),
+            self.b.wants_write(),
+        )
+    }
+
     /// Append the descriptors this relay waits on, returning whether anything
     /// is left to wait for: `false` means neither direction can make progress,
     /// so the caller must finish this relay instead of polling.
