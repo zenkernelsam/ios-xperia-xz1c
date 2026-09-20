@@ -11,7 +11,7 @@
 
 | 能力 | Windows 原生 | 说明 |
 |---|---|---|
-| `cargo test`（实测 **201 passed / 0 failed / 17 ignored**） | ⚠️ 需先改五处 | 纯 Rust + ring/rustls；但**当前有 5 处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败（另有 2 处只挂 `cargo test`），见下一节 |
+| `cargo test`（实测 **288 passed / 0 failed / 25 ignored**） | ⚠️ 需先改五处 | 纯 Rust + ring/rustls；但**当前有 5 处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败（另有 2 处只挂 `cargo test`），见下一节 |
 | `scripts/smoke.sh`（SOCKS5 + HTTP CONNECT） | ✅ 需要 UNIX shell | 脚本要 `bash` + `python3`；用 WSL2 或 Git Bash |
 | `scripts/tun.sh`（TUN 合同 + 内存 loopback） | ⚠️ 只有 loopback 段 | `tun::open()` 在非 macOS/iOS/Linux/Android 上**明确返回 `Unsupported`**，不是假装成功 |
 | `scripts/interop.sh` 的 SS / 明文 Trojan 段 | ✅ 需要 UNIX shell | 走 `pipe`（见下） |
@@ -30,7 +30,7 @@
 判据：`std::os::fd::RawFd` / `AsRawFd` / `libc` 只在 Unix 目标上存在，Windows 要用
 `std::os::windows::io::{RawHandle, AsRawHandle}`，所以**没有 `#[cfg(unix)]`（或 `cfg(target_os = ...)`）保护的用法就是编译错误**。
 
-下面这份已按**当前源码逐处重校**一遍（行号每次重构都会漂：本轮就发现 `Tunnel::raw_fd` 从 154 漂到了 370）。接手时请自己重跑，**并看候选行的上一行有没有 `#[cfg(unix)]`**：
+下面这份已按**当前源码逐处重校**一遍（r7 收尾那轮：数目仍是 7 个，但行号又漂了——`Tunnel::raw_fd` 370→**613**、`main.rs` 的 `tunnel.wait(10)` 238→**290**）。所以**以符号名为准，行号只是方便定位**；接手时请自己重跑，**并看候选行的上一行有没有 `#[cfg(unix)]`**：
 
 ```bash
 cd ShadowRocket/ShadowCore/core
@@ -39,22 +39,24 @@ grep -rn "RawFd\|libc::" src/ | grep -v "cfg(unix)"
 
 ### A. 会让 `cargo build` 失败（5 处）
 
-| # | 位置 | 问题 | 修法 |
+| # | 符号（当前行号） | 问题 | 修法 |
 |---|---|---|---|
-| 1 | `src/tun.rs:13` | `use std::os::fd::RawFd;` **无条件导入** | 改成 `#[cfg(unix)]` 导入 + 一个 `cfg(windows)` 别名 |
-| 2 | `src/tun.rs:41`（含 `impl TunDevice for Box<dyn TunDevice>` 的 `raw_fd`，`tun.rs:130`） | `trait TunDevice::raw_fd(&self) -> Option<RawFd>` 无条件 | trait 方法本身要分平台：Windows 应返回**可进等待集的句柄**（Wintun 的读等待事件），而不是 fd |
-| 3 | `src/net.rs:100`、`src/net.rs:392` | `Net` / `TunLink` 的 `raw_fd()` 未 gated | 同上（跟着 trait 走） |
-| 4 | `src/tunnel.rs:370` | `Tunnel::raw_fd()` 未 gated | 同上（本轮从 154 漂到 370） |
-| 5 | `src/main.rs:238` | `tunnel.wait(10)` —— `wait` / `poll_set` 是 `#[cfg(unix)]`（`tunnel.rs:382`、`tunnel.rs:418`），**调用点却无条件** | 给 `wait` 加一个非 unix 兜底（`thread::sleep` 或 WaitForSingleObject），或把主循环也 gated |
+| 1 | `tun.rs` 的 `use std::os::fd::RawFd;`（13） | **无条件导入** | 改成 `#[cfg(unix)]` 导入 + 一个 `cfg(windows)` 别名 |
+| 2 | `tun.rs` 的 `trait TunDevice::raw_fd`（41）、`impl TunDevice for Box<dyn TunDevice>`（130）、两个测试实现（303/419） | trait 方法无条件 | trait 方法本身要分平台：Windows 应返回**可进等待集的句柄**（Wintun 的读等待事件），而不是 fd |
+| 3 | `net.rs` 的 `Net::raw_fd`（100）、`TunLink::raw_fd`（392） | 未 gated | 同上（跟着 trait 走） |
+| 4 | `tunnel.rs` 的 `Tunnel::raw_fd`（613） | 未 gated（它的 `poll_set`/`wait` 在 624/661 是有 `#[cfg(unix)]` 的） | 同上 |
+| 5 | `main.rs` 的 `tunnel.wait(10)` 调用点（290） | `wait` / `poll_set` 是 `#[cfg(unix)]`，**调用点却无条件** | 给 `wait` 加一个非 unix 兜底（`thread::sleep` 或 WaitForSingleObject），或把主循环也 gated |
 
 第 5 处是最容易漏的一类：**只 gated 了定义、漏了调用点，一样编不过**。
 
 ### B. 只在 `cargo test` 时失败（2 处，都不在数据路径上）
 
-| 位置 | 问题 | 修法 |
+| 位置（当前行号） | 问题 | 修法 |
 |---|---|---|
-| `src/cipher.rs:1660` | AEAD CPU 基准用 `libc::getrusage` / `libc::rusage`（Unix 专有；`libc` 在 Windows 目标上没有这两个符号） | 加 `#[cfg(unix)]` 或换成 Windows 计时 API；它本来就是 `#[ignore]` 的基准 |
-| `src/tunnel.rs:936`（`mod tests`） | 测试用 `tunnel.poll_set()` + `libc::POLLIN` 断言等待集，而该测试**没有** gated | 给该测试加 `#[cfg(unix)]` |
+| `cipher.rs` 的 `libc::getrusage` / `libc::rusage`（AEAD CPU 基准） | Unix 专有；`libc` 在 Windows 目标上没有这两个符号 | 加 `#[cfg(unix)]` 或换成 Windows 计时 API；它本来就是 `#[ignore]` 的基准 |
+| `tunnel.rs` 的 `mod tests` 里用 `tunnel.poll_set()` + `libc::POLLIN` 的那个断言（1213） | 该测试**没有** gated | 给该测试加 `#[cfg(unix)]` |
+
+> 行号是 r7 那轮实测的（`grep -n`），仍会漂；**符号是判据**。
 
 ### C. 已经做对的地方（改的时候不要改坏）
 
@@ -82,7 +84,7 @@ grep -rn "RawFd\|libc::" src/ | grep -v "cfg(unix)"
 4. **UNIX shell + make**（二选一）
    - 推荐 **WSL2**（Ubuntu）：`make` 与 `bash` 都齐，脚本零改动
    - 或者 **Git for Windows**（自带 Git Bash）+ `make`（`choco install make` 或 mingw32-make）
-   - 不想装也行：第 4 节给了四条不依赖 `make` 的等价命令
+   - 不想装也行：第 4 节给了六条不依赖 `make` 的等价命令
 5. **git** —— 提交纪律见第 7 节
 6. **可选**：`xray` 与 `sing-box`（跑分用），`IDA Pro 9.x`（逆向侧用）
 
@@ -122,29 +124,36 @@ ShadowRocket/
     KERNEL_PLAN.md               # ★ F1–F9（地基）+ U1–U8（上层）+ 验收门 G0–G4
     HANDOVER_WINDOWS.md          # ← 本文件
     scripts/bench.sh             # 三内核跑分（ShadowCore / Xray / sing-box）
-    core/                        # ★ Rust crate（bin: shadowcore）
-      Makefile                   # make test = check + smoke + tun + interop
+    core/                        # ★ Rust crate（bin: shadowcore；36 个 src 文件）
+      Makefile                   # make test = lint + check + smoke + tun + interop + docs
       src/
-        main.rs      CLI：-version / -gen-config / -config / -tun-selftest / -tun-loopback
-        config.rs    JSON + key=value；TunConfig；sni= / cert=
+        main.rs      CLI：-version / -gen-config / -config / -tun-selftest / -tun-loopback；规则装载
+        config.rs    JSON + key=value；Config/TunConfig/GroupSpec；obfs= / sni= / cert= / user=
         cipher.rs    AEAD trait、ring 引擎、SS 记录封装、派发表、KAT
-        backend/     mod.rs（28 类型注册表 + build_chain 深度上限 9；**注意：`Chain` 目前是透传**，
-                     真正的多跳需要链头格式，而规范只给了 `writeChainConnectData`/`writeChainAuthData`
-                     两个名字、未给字节布局，所以多跳尚未实现）、direct.rs、ss.rs、trojan.rs
         io_util.rs   Stream/Conn/pipe/poll_pipe + Relay（中继状态机）
-        relay_pool.rs  RelayPool（多连接共用事件循环，默认关闭；`SHADOWCORE_RELAY_POOL=1` 开启）
-        tls.rs       rustls 封装（钉 CA、同步握手）
+        relay_pool.rs  RelayPool（多连接共用事件循环，**默认关闭**；`SHADOWCORE_RELAY_POOL=1` 开）
+        tls.rs       rustls 封装（钉 CA、ALPN、同步握手）
         net.rs       smoltcp 用户态 TCP/IP + `Claim` 钩子（UDP 在入栈前被截下）
         stream.rs    F5 流 FSM（位掩码、gen-tag、延迟 ACK）
         buf.rs       F4 池化引用计数缓冲
         queue.rs     F6 串行队列 + 合并定时器
         tun.rs       F2 TUN 抽象（macOS utun / Linux tun / 其他平台 → Unsupported）
         tunnel.rs    TUN→smoltcp→F5→backend 装配 + 等待集 + UDP 入口接线
+        socks.rs     ATYP 地址编码（SS/Trojan/SOCKS5 共用）
         inbound/     mod.rs / socks5.rs / http.rs
+        backend/     mod.rs（28 类型注册表；**注意：`Chain` 目前是透传**，真正的多跳需要链头格式，
+                     而规范只给了 `writeChainConnectData`/`writeChainAuthData` 两个名字、未给字节
+                     布局，所以多跳尚未实现）、direct.rs、ss.rs、trojan.rs、vmess.rs、
+                     socks5.rs（U2 出站 SOCKS5，RFC 1928 + 1929）
         vmess.rs  vless.rs         U2：VMess AEAD 帧 / VLESS 帧
-        fakeip.rs  dns.rs  dns_tunnel.rs   U3：伪 IP 池 / DNS 线格式 / 上游与缓存
-        udp.rs  udp_packet.rs  udp_relay.rs  udp_entry.rs   U6：决策 / 报文编解码 / 每流 socket / 执行层
-      scripts/       smoke.sh  tun.sh  interop.sh  interop/main.go  kat/main.go
+        ws.rs                      U5：WebSocket obfs（RFC 6455；作为 SS 的**内层**传输，见 §8）
+        fakeip.rs  dns.rs  dns_tunnel.rs  h2.rs   U3：伪 IP / DNS 线格式 / 上游(UDP·TCP·DoT·DoH) / HTTP/2
+        udp.rs  udp_packet.rs  udp_relay.rs  udp_entry.rs   U6：决策 / 报文 / 每流 socket / 执行层
+        rules.rs  group.rs         U4：规则（内存 + SQLite 两源）/ 分组与测速
+        usage.rs  control.rs       U7：流量计数 / 控制通道信封
+        lua.rs                     U8：Lua 桥（ABI + backend/network 模块）
+      scripts/       smoke.sh  tun.sh  interop.sh  check_docs.py  gen_hpack_tables.py
+      scripts/interop/main.go  scripts/kat/main.go  scripts/kat/vectors.tsv
 ```
 
 ---
@@ -162,15 +171,20 @@ cargo build --release   # 应为 0 warning
 形式与静态检查也是门禁的一部分（F1 的验收里就写着 fmt/clippy/test）：`cargo fmt --check` 与
 `cargo clippy --all-targets -- -D warnings` **在 Windows 上同样适用**（它们是跨平台的，不依赖 Linux）。
 
-没有 `make` 时，四条等价命令（**这就是 `make test` 的全部内容**）：
+没有 `make` 时，六条等价命令（**这就是 `make test` 的全部内容**）：
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-cargo test                  # 期望：201 passed / 0 failed / 17 ignored（数字随测试增减而变）
+cargo fmt --check           # 期望：无输出（lint 的第一半）
+cargo clippy --all-targets -- -D warnings   # 期望：无 warning（lint 的第二半）
+cargo test                  # 期望：288 passed / 0 failed / 25 ignored（数字随测试增减而变）
 bash scripts/smoke.sh       # 期望：[smoke] ALL PASS
 bash scripts/tun.sh         # 期望：[tun] ALL PASS（非 root 只跑免权限段）
-bash scripts/interop.sh     # 期望：[interop] ALL PASS（Windows 上 TLS 段会 FAIL，见第 0 节）
+bash scripts/interop.sh     # 期望：[interop] ALL PASS（Windows 上 TLS 与 SS-over-WS 段会 FAIL，见第 0 节）
+python3 scripts/check_docs.py  # 期望：[docs] PASS（两份交接与代码互相核对；见下）
 ```
+
+> `scripts/check_docs.py` 是 r7 的门禁：它把“文档与树是否一致”从人的逐条阅读变成可复现的检查——每个模块都在某份交接里被点名、文档里写到的每条路径都存在、interop 的每一段都被文档列出、解析器接受的每个配置名都被文档提到。写文档时顺手改了个模块名而没改另一份，它就会红。
 
 > 中介：`SHADOWCORE_RELAY_POOL=1` 会把入站中继换成多连接共用事件循环（`relay_pool.rs`）。
 > **默认关闭，而且应当保持关闭**：受控 A/B 里它比 `poll_pipe` 慢 19%（1 连接）/ 29%（16 连接）。
@@ -204,14 +218,18 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 # tun 段里加 dns 上游就会装上 DNS 劫持 + fake-IP（不加则明确打印 off）：
 #   tun=10.9.0.2/24
 #   tun_port=80
-#   tun_dns=1.1.1.1:53
+#   tun_unit=3                    # 接口单元；0 = 让系统挑下一个空闲的
+#   tun_control=plain             # 控制通道（§3.3）在本内核里的形态；JSON 名是 "control_plain"
+#   tun_dns=1.1.1.1:53            # JSON 里 tun 段的字段："address"/"prefix"/"port"/"unit"/"dns"
 #   tun_dns_transport=tcp     # udp（默认）/ tcp / dot / doh；截断应答无论选哪个都会重试到 TCP
 #   # dot 与 doh 还要两样（缺一就拒绝启动）：证书上的名字，以及要钉住的 CA
 #   tun_dns_sni=cloudflare-dns.com
 #   tun_dns_cert=/path/to/ca.der
 #   rule=DOMAIN-SUFFIX,example.com,DIRECT    # 可重复，按序；第一条命中即答案
 #   rule=IP-CIDR,10.0.0.0/8,REJECT
-#   rule_file=extra.conf                     # 规则文件（相对配置文件解析），可重复；先内联后文件
+#   rule_file=extra.conf                     # 规则文件（相对配置文件解析），可 重复；先内联后文件
+#   # 节点级（每条作用于上面那条 server=）：node_name= / user= / obfs= / obfs_host= / path= / sni= / cert=
+#   # 分组（§6.20）：group=<名>,<类型>[,url=…] 与 member=<组>,<节点名>
 ```
 
 **跑分前先确认机器是空的**：`uptime`。本工程的教训是——同机并行跑两份 benchmark 时，load 会从 7 冲到 65，

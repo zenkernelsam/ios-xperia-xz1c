@@ -31,11 +31,27 @@ ShadowCore/                       # ★ 自研内核
   KERNEL_PLAN.md                  # ★ v2(Rust) 地基优先计划（F1-F9 / U1-U8 / 验收门）
   README.md  docs/{ARCHITECTURE.md,V2RAYN.md}
   go.mod  cmd/ internal/ scripts/{smoke.sh,bench.sh}   # v0.1 (Go) 已跑通
-  core/                           # ★ v2 (Rust) F1 骨架（进行中）
-    Cargo.toml
-    src/{main.rs,config.rs,socks.rs,io_util.rs,tun.rs,net.rs,stream.rs}
-    src/backend/{mod.rs,direct.rs}
-    src/inbound/{mod.rs,socks5.rs,http.rs}
+  core/                           # ★ v2 (Rust) crate（bin: shadowcore；36 个 src 文件）
+    Cargo.toml                    # □ 依赖表，每条最多两行说明为何是它
+    Makefile                      # make test = lint + check + smoke + tun + interop + docs
+    src/main.rs                   # CLI：-version / -gen-config / -config / -tun-selftest / -tun-loopback；规则装载
+    src/config.rs                 # JSON + key=value；Config/TunConfig/GroupSpec；obfs= / sni= / cert= / user=
+    src/cipher.rs                 # AEAD trait、ring 引擎、SS 记录封装、派发表、KAT
+    src/io_util.rs                # Stream/Conn/pipe/poll_pipe + Relay（中继状态机）
+    src/relay_pool.rs             # 多连接共用事件循环（**默认关**；SHADOWCORE_RELAY_POOL=1 开）
+    src/tls.rs                    # rustls 封装（钉 CA、ALPN、同步握手）
+    src/net.rs buf.rs stream.rs queue.rs tun.rs tunnel.rs   # 地基 F2–F6 + 装配 TUN→smoltcp→F5→backend
+    src/inbound/{mod.rs,socks5.rs,http.rs}  src/socks.rs    # 入站握手 + ATYP 编码
+    src/backend/{mod.rs,direct.rs,ss.rs,trojan.rs,vmess.rs,socks5.rs}  # 28 类型注册表（已实现 5 类 / 8 行）
+    src/vmess.rs vless.rs         # U2：VMess AEAD 帧 / VLESS 帧
+    src/ws.rs                     # U5：WebSocket obfs（RFC 6455；SS 的**内层**传输）
+    src/fakeip.rs dns.rs dns_tunnel.rs h2.rs  # U3：伪 IP / DNS 线格式 / 上游(UDP·TCP·DoT·DoH) / HTTP/2
+    src/udp.rs udp_packet.rs udp_relay.rs udp_entry.rs  # U6：决策 / 报文 / 每流 socket / 执行层
+    src/rules.rs group.rs         # U4：规则（内存 + SQLite 两源）/ 分组与测速
+    src/usage.rs control.rs       # U7：流量计数 / 控制通道信封
+    src/lua.rs                    # U8：Lua 桥（ABI + backend/network 模块）
+    scripts/{smoke.sh,tun.sh,interop.sh,check_docs.py,gen_hpack_tables.py}
+    scripts/interop/main.go  scripts/kat/{main.go,vectors.tsv}
 ```
 
 ## 3. 环境（已部署）
@@ -136,7 +152,7 @@ ShadowCore/                       # ★ 自研内核
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
-- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **288 passed / 0 failed / 25 ignored**；`make test` 的 **11 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **4.50 MiB**（Lua ~137 KiB + **bundled SQLite +1.74 MiB**，见 §8 的 U4 条）。
+- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **288 passed / 0 failed / 25 ignored**；`make test` = `lint` + `check` + `smoke` + `tun` + `interop`（**11 段全 ALL PASS**：`aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`）+ **`docs`**（`scripts/check_docs.py`：两份交接与代码互相核对）；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **4.50 MiB**（Lua ~137 KiB + **bundled SQLite +1.74 MiB**，见 §8 的 U4 条）。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
@@ -255,7 +271,7 @@ ShadowCore/                       # ★ 自研内核
   → **内存是压倒性优势：1 连接比 Xray 小 ~10×、比 sing-box 小 ~15×；16 连接仍小 5~7×**。这正是"compact"这条要求目前最硬的证据（无 GC + 每连接仅一个 32KiB 栈缓冲，见 §6a/§F4）。
   → 吞吐：**1 连接已是三家第一**；16 连接仍次于 Xray（386 vs 432）。CPU/GB 在 16 连接这一格三次运行读数波动大（10.65 / 12.09 / 17.12），**只能同运行内比较，且该格尚未定论**。
 - ⚠️ **下一步（已定位）**：真正的解法不是"每连接一个 poll 线程"，而是**所有连接共用的事件循环**（一个线程轮询全部连接）——即作者"每组件串行队列"的做法，也是 KERNEL_PLAN §4.8 的"合并定时器"该用上的地方。当前 `poll_pipe` 仍是"一连接一循环"，所以线程数虽降仍随连接数增长。
-  - ✅ **第一步已完成**（`4e32152`）：中继状态机抽成 `io_util::Relay`（`new`/`advance`/`poll_set`/`done`，非阻塞态回收放进 `Drop`），`poll_pipe` 变成"Relay + 循环"的薄包装。**纯重构、行为不变**：cargo 84 passed / 0 failed / 10 ignored，smoke·tun·interop 全 ALL PASS，release 零 warning。
+  - ✅ **第一步已完成**（`4e32152`）：中继状态机抽成 `io_util::Relay`（`new`/`advance`/`poll_set`/`done`，非阻塞态回收放进 `Drop`），`poll_pipe` 变成"Relay + 循环"的薄包装。**纯重构、行为不变**（当时的数）：cargo 84 passed / 0 failed / 10 ignored，smoke·tun·interop 全 ALL PASS，release 零 warning。
   - ✅ **第二步已做，并给出了结论**（`8740402`）：worker pool 落成 `core/src/relay_pool.rs`——`RelayPool::{new,global,submit}`，每 worker 一对 UnixStream 做唤醒管道，投递 = 轮询选 worker + 压队列 + 写一字节；worker 只 advance `poll` 报就绪的 relay，**另加"被领养时先无条件走一趟"**（这不是优化：握手把请求留在客户端预读队列里，那个 fd 在客户端再次发言前永远不会可读，等事件就是死等）。
   - ❌ **结论：pool 不做默认路径。** 新增受控 A/B（`bench_relay_shapes`，同一进程内交替两臂、报告跨度）：**pool/poll_pipe = 0.81（1 连接）、0.71（16 连接）**，即慢 19% / 29%。亏在**每个 relay 每趟的固定成本**：多一次唤醒管道 read、取一次队列锁、以及每趟都要 poll（而 `poll_pipe` 用 `moved → continue` 直接跳过 poll）。单连接也慢 19% 恰恰说明这不是并发争用问题。故 `inbound::relay` 默认仍走 `poll_pipe`，pool 用 `SHADOWCORE_RELAY_POOL=1` 打开（开关存在就是为了下次能拿**出货二进制**重跑对比，而不是改代码）。
   - ⏭ **因此"16 连接落后"的收口点不在线程数**（至少不在这两个形态之差）：同一次 A/B 里，16 连接下 16 条 `poll_pipe` 线程比 4 个 pool worker 快 41%。下一步该查别处，候选见 §8。
@@ -265,7 +281,7 @@ ShadowCore/                       # ★ 自研内核
 
 | 门 | 判定 | 证据 / 例外 |
 |---|---|---|
-| **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**288 passed / 25 ignored**）+ smoke + tun + interop 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：F9 的"三内核**真 TUN** 基准"需 root，**未实测**（另有手跑脚本就位）。 |
+| **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**288 passed / 25 ignored**）+ smoke + tun + interop + `docs` 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：F9 的"三内核**真 TUN** 基准"需 root，**未实测**（另有手跑脚本就位）。 |
 | **G1** U1（SS 全 AEAD）与真实节点互通 | ✅ | `interop.sh` 的 `aes-256-gcm` / `chacha20-ietf-poly1305` 两段，对端是 Go 独立实现；帧层与整机层都断言到 body。 |
 | **G2** U3（DNS/Fake-IP）可用 | ✅（含已列明未做项） | fake-IP 池 + DNS 编解码 + 五池策略 + **真 UDP/TCP/DoT 解析**（`dns`、`dot` 两段）+ TCP accept 侧反查 + 规则驱动的 fake-IP。**未做**：DoH（作者是 H2/H3，缺 HTTP 层）、DoQ（缺 QUIC）、ECH。 |
 | **G3** U4（规则）命中正确 | ✅（含已列明未做项） | 规则单测 + 三个端到端（直连/代理/拒绝命中；真地址仍能按名匹配；`no-resolve` 成对且带查询计数）+ **四源里的两源**（小集内存 / 大集 SQLite，阈值左右各一遍差分测试）+ 分组与测速。**未做**：dastrie（预编译格式未记录）、MMDB（无数据库可并发）、`payload:`/`RULE-SET`/`DOMAIN-SET`（行格式未记录）、UDP 侧规则。 |
@@ -313,6 +329,11 @@ ShadowCore/                       # ★ 自研内核
       - 验收：**阈值两侧的差分测试**（`both_sources_answer_what_the_scan_answers`：40 轮 × 300 随机规则 × 40 请求，一遍 map、一遍 table，每遍断言 `uses_store()` 与它声称的源一致——否则“跑到了另一个源”会被当成覆盖）；阈值边界（1023 → map 且无文件，1024 → table 且**文件真的存在**，最后一行也要答得出）；文件生命周期（clone 共享同一个库，最后一个持有者 Drop 后文件消失）；**走查步数**（`a.b.host1.example` = 4 步，与 1024 行无关；`localhost` = 1 步）；**store 坏掉时答案不变且失败被计数**（`drop table host` 后仍等于 `scan`，`errors > 0`）；两文件合并跨阈值且按写入序作答；**出货路径可达**（`main.rs` 的 `rules_wiring` 用两个 `rule_file=` 越过阈值，断言二进制自己会落库）。
       - **代价与口径（同一次 release 跑，`bench_rule_lookup` 的 domain-heavy 列，ns/次决策）**：1k 行 map **≈350**；10k 行 table **≈45,000（每决策约 2 次查询）**；100k 行 table **≈110,000（仍约 2 次）**；同样规模的线性扫描 10k **85,691** / 100k **824,469**。读法：表比扫描快 **1.9×（10k）/ 7.5×（100k）**，而集合长 10×、它的代价只长 **2.4×**——这就是“按标签数而不按集合大小”的证明；但**每查一次比 map 慢两个数量级**，所以 **1023 不是性能交叉点，它是引擎不再把集合放在堆里的那个大小**（原文 `hostCount <= 1023` 是分支条件，不是实测拐点）。启动代价也真：`parse+build` 10k 行 **30.6 ms**、100k 行 **211.9 ms**（map 路径 1k 行 0.9 ms）。
       - **体积代价诚实记录**：bundled SQLite 使 release 从 **2.76 → 4.50 MiB（+1.74 MiB / +63%）**。试过 `SQLITE_OMIT_*` 等 8 个编译开关，只到 **4.41 MiB（−2%）**，且要依赖构建环境变量（不可复现），所以没采用。bundled 而不是链系统 libsqlite3 的理由与 Cargo.toml 里写的一样：iOS 上 SQLite 是系统动态库（引擎代价≈0），而独立二进制的“和原作者一样 compact”不能让规则查询取决于宿主碰巧装了哪个 SQLite。
+    **r7 收尾（本轮）：两份交接与代码的互相核对，做成门禁** —— `scripts/check_docs.py` + `make docs`（已接进 `make test`）。
+      - 为什么是脚本而不是“再读一遍”：交接文档的失效是**静默的**——一份过期的文件表读起来和最新的一模一样。四个检查都尽量**双向**：① 盘上每个模块（`src/**/*.rs`、`scripts/*`）必须在某份交接里被点名；② 交接里写的每条路径必须存在（花括号列表要先展开，例如 `src/{a.rs,b.rs}`；路径允许相对 crate 或相对 ShadowCore/，因为文档两种都写）；③ `interop.sh` 的每个 `=== 段 ===` 必须被文档列出；④ 解析器接受的每个配置名（key=value 的 key + `Config`/`TunConfig`/`Server` 的 JSON 名与 serde 别名）必须被文档提到。
+      - **反向验证（不是空跑）**：造一个没人记录的模块（例如 `src/zz_probe.rs`）→ 红（"no handover names it"）；往文档里加一句提到一个不存在的路径（例如 `src/nowhere.rs`）→ 红（"which is not here"）；删掉 / 改回 → 绿。
+      - **它一上来就拓出 5 处真漂移**（都是之前几轮里漂掉的，人不看就不存在）：`scripts/check_docs.py` 与 `scripts/kat/vectors.tsv` 两份文档都没提；`control_plain` / `prefix` / `tun_unit` 三个解析器接受的配置名从来没被写过。另修了手工核出的几处：本文件 §2 的 `core/` 清单**还停在 F1 时代**（只列 10 个文件、写着“F1 骨架（进行中）”）；Windows §3 少了 9 个模块（`socks.rs`、`backend/socks5.rs`、`ws.rs`、`rules.rs`、`group.rs`、`h2.rs`、`usage.rs`、`control.rs`、`lua.rs`）；Windows §4 的“四条等价命令”实际是六条（少了 lint 两半与 docs）且计数停在 201/17；两份文档共 4 处测试计数停在 84/201（现 288/25）；Windows §0b 的 5+2 个 Windows 阻塞点**数目仍对但行号又漂了**（`Tunnel::raw_fd` 370→613、`main.rs` 的 `wait(10)` 238→290）→ 已改成**以符号名为判据**、行号只作定位。
+      - 留档口径：门禁现在是 `make test` = `lint` + `check` + `smoke` + `tun` + `interop`（11 段）+ `docs`；每次收尾把整套输出落到 `core/target/make-test.log`（`target/` 不入库，所以**入库的留档就是本节这一行与 §6 那行**，要复现就跑同一条命令）。
     **U3 进度（`f7955e2` → `30d45c0`）**：
       - ✅ ① fake-IP 池 `src/fakeip.rs`：默认 `198.18.0.0/15`（RFC 2544 保留段，不与真实互联网冲突）、`base+{1,2,3,4}` 四个派生地址**保留不可分配**、命中判定 `(mask & addr) == base`、可分配池从 **base+5** 起、域名↔伪地址双向映射 + TTL + 机会式回收、`::ffff:0:%x:%x` 格式化、IPv6 伪地址前缀 = ASCII `"Shadowrocket"` + `0xF0`。
       - ✅ ② DNS 线格式编解码 `src/dns.rs`：作者自研的 12B 头（随机 id、flags 只置 `0x0100`、QDCOUNT=1）、QNAME/QTYPE、压缩指针（带环路保护 → 拒绝而不是空转）、以及 `dummyIpRecordForName:type:` 等价的自答记录。
@@ -461,7 +482,7 @@ ShadowCore/                       # ★ 自研内核
       - 根因：流可能**先读走整段、再每次只交出一条**（`SsStream` 就是这样），于是第一条记录投递完 socket 已空，剩下的记录藏在流里，**再没有任何 fd 会通知它**。`poll_pipe` 的"动了就再来一趟"天然排空，pool 的一趟就只走一条。
       - 修复：`drain()` 排空到无进展为止（就绪后 + 认领时都排空）；回归测试 `a_buffering_end_is_drained_not_left_holding` **在无修复时必失败**（只收到第一个字节，第二个 `WouldBlock`）。
       - 验证：修复后同一量具（pool 开启、N=25）**0 次挂死**（修复前 2/25），`make test` 全绿。
-- 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
+- 每步收尾动作：`make test` 全绿（= lint + cargo test + smoke + tun + interop + docs）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
 
 ## 9. 已踩过的坑（避免重犯）
 - SS `AEAD.Seal` 的 dst 与 plaintext **重叠用法不规范** → 用 `Seal(nil/独立buf,...)`。
@@ -552,6 +573,6 @@ ShadowCore/                       # ★ 自研内核
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo **84 passed / 0 failed / 10 ignored** + smoke + tun + interop 全部 ALL PASS）
+**接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo **288 passed / 0 failed / 25 ignored** + fmt/clippy 0 + smoke + tun + interop + docs 全部 ALL PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest`（用户手动跑一次即可补上该证据）。

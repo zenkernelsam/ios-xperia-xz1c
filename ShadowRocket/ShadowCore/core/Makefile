@@ -1,10 +1,10 @@
-.PHONY: all test lint check smoke tun interop bench bench-tunnel clean
+.PHONY: all test lint docs check smoke tun interop bench bench-tunnel clean
 
 # F9: one command for the gates, one for the numbers.
 all: test
 
 # Everything that must be green before a commit.
-test: lint check smoke tun interop
+test: lint check smoke tun interop docs
 
 # F1 gate: the compiler's own opinions at the same bar as the tests. `fmt --check`
 # rather than `fmt`, so a gate never rewrites the tree it is judging; the formatting
@@ -16,6 +16,12 @@ lint:
 # Compile + unit/integration/property tests.
 check:
 	cargo test
+
+# r7 gate: the two handovers must describe the tree that is here - every module, every path they
+# name, every interop section and every config key. A stale file list reads exactly like a current
+# one, so this is a check rather than a habit.
+docs:
+	python3 scripts/check_docs.py
 
 # F1 gate: mixed inbound (SOCKS5 + pipelined HTTP CONNECT) over the direct backend.
 smoke:
