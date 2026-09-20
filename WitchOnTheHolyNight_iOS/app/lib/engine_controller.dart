@@ -477,8 +477,11 @@ class EngineController extends ChangeNotifier {
             if (_pendingSizeFrames >= sizeStableNeeded) {
               DLog.i('engine', '引擎出帧尺寸稳定为 ${desc.width}x${desc.height} '
                   '（连续 $_pendingSizeFrames 帧）—— 采纳并重建纹理');
-              _surfaceWidth = desc.width;
-              _surfaceHeight = desc.height;
+              // ★ 注意：这里**不能**再把 _surfaceWidth/_surfaceHeight 写成 desc 尺寸。
+              //   审查用行号指纹确认 1.0.44 跑的就是本文件，而这两行残留导致：
+              //   _surfaceWidth 一直跟着帧尺寸变 → 两段换算的 scaleX≈1（退化成一段）
+              //   → 送进引擎的坐标错位（引擎认为输入空间是启动时那个尺寸）。
+              //   输入空间只能在一处（下面的 !_inputSpaceSynced 分支）写。
               _pendingSizeFrames = 0;
               // ★ 关键修正（源码注释为据）：engine_controller 上方写着
               //   “设定逻辑分辨率（引擎按这个尺寸合成画面；**输入坐标也用它**）”——
@@ -592,7 +595,7 @@ class EngineController extends ChangeNotifier {
           notifyListeners();
         }
         _noteFirstFrame('updateTextureRgba');
-        _lastRenderedSerial = desc?.frameSerial ?? _lastRenderedSerial;
+        _lastRenderedSerial = desc.frameSerial ?? _lastRenderedSerial;
         // 导出帧：首帧 + 之后每隔 ~5 秒各一张。
         // 为什么要间隔：实测只导前 3 帧会得到 3 张**全白** —— 启动后 2 秒内
         // 游戏还在白屏初始化，看不出任何东西。用 tick 号命名，便于对照时间线。
@@ -603,8 +606,10 @@ class EngineController extends ChangeNotifier {
           _frameDumpCount++;
           final saved = dumpFrameBmp(
             rgba: rgba,
-            width: _surfaceWidth,
-            height: _surfaceHeight,
+            // ★ 导出几何必须与上传同源（desc），否则会 RangeError（审查已复算：
+            //   索引 9884738 与 2556x1179 + stride 8384 + 2096x1179 缓冲完全吻合）。
+            width: upW,
+            height: upH,
             rowBytes: rowBytes,
             directory: dumpDir,
             index: _tickCount,
