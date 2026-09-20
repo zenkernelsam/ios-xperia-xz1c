@@ -98,6 +98,8 @@ ShadowCore/                       # ★ 自研内核
 - `503ca072` feat(core): one connected, non-blocking UDP socket per flow
 - `bdf3a430` feat(core): the IPv4 and UDP headers, read and written by hand
 - `f426bcfa` feat(core): the UDP entry, in the order the engine runs its checks
+- `37c52d0c` feat(core): a hook that sees each packet before the stack does
+- `cb314059` feat(core): the entry that acts on the UDP decision
 - `2354e285` test(interop): read the load before believing a failure（curl 超时 10s→30s + 打印负载）
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
@@ -282,7 +284,10 @@ ShadowCore/                       # ★ 自研内核
       - ✅ 每流一个 **connected + 非阻塞** 的 UDP socket `src/udp_relay.rs`：connected 让内核替我们丢掉其他来源的数据报（UDP 没有握手，这是它唯一能白拿的过滤）；非阻塞 + 暴露 `raw_fd` 让**同一个 poll 循环**既能驱动 UDP 也能驱动 TCP；由会话表按空闲超时关闭（UDP 没有 FIN，没人会替我们关）。
       - ✅ **IPv4/UDP 报文编解码** `src/udp_packet.rs`：解析（含 **IHL>5 的选项头**、头部校验和验证）与**回包构造**；两个校验和都钉在用 Python 算出的向量上（本地永不会发现写错的校验和——包发得出去，但一路上每个接收方都默默丢掉）。**分片被明确拒绝**（枚举变体命名，而不是把第一片当整包转发）。
       - ✅ **入口决策** `udp::decide`：按 `handlePacket:` 的**顺序**——STUN 先于一切 → 端口过滤先于目的查询 → 拒绝缓存先于二次查询 → 引擎自己的地址（DNS/网关/黑洞）先于池里的名字 → 真实地址直连 / 伪地址还原成名字。纯函数，顺序由测试钉住。
-      - ⏭ **U6 尚未做**：① **接进数据面**（在入口处截 UDP：需要在 `TunLink` 读设备后、交 smoltcp 前拿到包（“认领”钩子），再用 smoltcp 的 TxToken 把回包写回。这是 U3 数据面集成的前提）；② 中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；③ UoT。
+      - ✅ **认领钩子** `net::Claim` + `TunLink`：钩子在包交 smoltcp **之前**看到它，被认领的包永不到栈，钩子自答的包从同一设备发出；被 **拒绝** 的包仍归栈（测试用一个 ICMP echo 证明：只认领 UDP:53 的钩子不会吞掉其他协议）。`Net::flush_claim()` 让 poll 循环把"上游回复到达时"才产生的包也能发出去（回复不是随着收包一起来的）。
+      - ✅ **执行层** `src/udp_entry.rs`：一次收包 → 自答（fake-IP 池）/ 开流（名字先解析，或直接地址）/ 拒绝（原因保留）。**回复形态与 flow key 分开存**：key 是引擎的（host + 目的端口 + 客户端源端口），而回复最需要的客户端**地址**恰恰不在里面。
+      - ⏭ **剩下的是"接进 Tunnel"**（机械动作）：`Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，并把 pool/filter/resolver 从 `Tunnel::new` 传进来（会改到 `main.rs` 与 tunnel 测试的构造）；另外 TCP 侧也需要 fake-IP 反查，才能在客户端用 fake 地址建 TCP 时还原成域名（U3 与 U4 的交界）。
+      - ⏭ 仍未做：中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；UoT。
     **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
     → **下一步优先：共用事件循环 —— 已做完并测出"此路不通"**（`4e32152` + `8740402`）。
       - ✅ 第一步（纯重构，`4e32152`）：`io_util::Relay` 从 `poll_pipe` 里抽出状态机（`new`/`advance`/`poll_set`/`done`），`poll_pipe` 成为薄包装。
@@ -338,6 +343,7 @@ ShadowCore/                       # ★ 自研内核
   - 配套证据手段（可复用）：能被外部向量钉住的就钉住（AES 单块用 FIPS-197、cmdKey 用 Python hashlib、FNV-1a 用 Python 按公开定义算、KDF 用 Go 标准库 HMAC）；**钉不住的（地址序、长度前缀）只能靠独立对端**。
 - **fake-IP 的四个派生地址不能当普通地址分配**（§2.6）：作者把 `base+{1,2,3,4}` 分别留给（未命名）/ DNS / 网关(控制通道) / 黑洞，所以可分配池从 **base+5** 开始。把 base+1 当第一个可分配地址会直接撞上引擎自己的特殊用途地址。另两条同源细节：命中判定是 `(mask & addr) == base`，**range 的 base 若带主机位必须先用掩码截断**（否则永不命中）；最小可用前缀是 **/29**（8 个地址 = base + 四个派生 + 三个可分配），再小就没有池了。
 - **`interop.sh` 的全路径检查对机器负载敏感，失败先看 `uptime` 再复跑**：它用 curl 加超时驱动整条链路，机器在跑别人（或你另一个会话）的跑分时会踩线，报 `curl: (28) ... with 0 out of 17 bytes received`；而 Go 节点日志会显示 `client salt: EOF`——那是 curl 超时的**后果**，不是原因，极容易被读成内核 bug。本会话踩了两次。已把超时从 10s 提到 30s 并在开头打印负载；**同类失败先复跑并看负载，不要先改代码**。
+- **`net::Claim` 钩子认领过多会静默打断 TCP**（`37c52d0c`）：钩子在每包入栈前跑，返回 true 就等于"这条包我的"，**栈再也看不到它**。所以"只认领 UDP"这种判断必须真的精确（用 `udp_packet::parse` 成功 + 目的端口），而且必须有"拒绝就留给栈"的回归测试（现用一个 ICMP echo 钉住）。钩子自己发不了包（设备正在被它所在的读操作借用），所以回复只能向上交回给 `TunLink` 从同一处发出。
 - 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。
 - Go 侧拉 `golang.org/x/crypto` **可以联网**（proxy.golang.org 通），因此 ChaCha20-Poly1305 也能找到独立 oracle；Go 的 `%q` 打印 `[]byte` **不是**合法 Rust 字面量（`\a`/`\v`/裸 UTF-8），KAT 生成器要输出 hex。
 - **别把"每方向一线程"当成通用中继**：`pipe()` 需要 `dup()` 出两个可独立阻塞的流，而 TLS 会话是**一个对象 + 一把锁**，一线程阻塞读会持锁让另一线程写不进去 → 死锁（现象是握手后 0 字节、不报错）。判据是"能不能被两个线程各持一半"，不是"是不是 socket"。
