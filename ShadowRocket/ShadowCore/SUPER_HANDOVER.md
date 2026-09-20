@@ -136,7 +136,7 @@ ShadowCore/                       # ★ 自研内核
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
-- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **257 passed / 0 failed / 23 ignored**；`make test` 的 **9 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo build --release` **0 warning**；release 二进制 **2.62 MiB**（含 vendored Lua 5.4 的 ~137 KiB）。
+- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **266 passed / 0 failed / 24 ignored**；`make test` 的 **10 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **2.72 MiB**（含 vendored Lua 5.4 的 ~137 KiB）。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
@@ -265,7 +265,7 @@ ShadowCore/                       # ★ 自研内核
 
 | 门 | 判定 | 证据 / 例外 |
 |---|---|---|
-| **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**201 passed / 17 ignored**）+ smoke + tun + interop 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：F9 的"三内核**真 TUN** 基准"需 root，**未实测**（另有手跑脚本就位）。 |
+| **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**266 passed / 24 ignored**）+ smoke + tun + interop 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：F9 的"三内核**真 TUN** 基准"需 root，**未实测**（另有手跑脚本就位）。 |
 | **G1** U1（SS 全 AEAD）与真实节点互通 | ✅ | `interop.sh` 的 `aes-256-gcm` / `chacha20-ietf-poly1305` 两段，对端是 Go 独立实现；帧层与整机层都断言到 body。 |
 | **G2** U3（DNS/Fake-IP）可用 | ✅（含已列明未做项） | fake-IP 池 + DNS 编解码 + 五池策略 + **真 UDP/TCP/DoT 解析**（`dns`、`dot` 两段）+ TCP accept 侧反查 + 规则驱动的 fake-IP。**未做**：DoH（作者是 H2/H3，缺 HTTP 层）、DoQ（缺 QUIC）、ECH。 |
 | **G3** U4（规则）命中正确 | ✅（含已列明未做项） | 12 个规则单测 + 三个端到端（直连/代理/拒绝命中；真地址仍能按名匹配；`no-resolve` 成对且带查询计数）。**未做**：四源加载、`payload:`、UDP 侧规则、分组与测速。 |
@@ -297,6 +297,12 @@ ShadowCore/                       # ★ 自研内核
     数据面装配（§6a）已通：TUN→栈→F5→后端、且加密链路已验证。
     U2：Trojan 帧 + **TLS**（§6c）+ **VMess/VLESS 已完成并与独立实现互通**（`bac5846`）——注册表两行已可用；`scripts/interop.sh` 新增 vmess/vless 段，对端是 **Xray（只作 peer，内核不链接不导入）**，双向都断言到 body。三个**只有真互通才能发现**的协议细节见 §9（cmdKey 不是 uuid / 地址端口在前 / chunk 长度前缀计的是密封长度）。
     余下 U 层：~~VMess/VLESS~~ → ~~U3 DNS/Fake-IP~~ → **U4 规则（匹配半边已完成并接线，见下）** → U5 链式传输 → ~~U6 UDP~~ → U7 控制通道 → U8 Lua。
+    **U2 余（本轮）：SOCKS5 出站后端** `src/backend/socks5.rs` —— 注册表里 `Socks5`/`SSocks5` 两行的 `build: None` 变成可用（这是 F7 "加一个后端只是加一行 + 一个文件" 的真正兑现）。
+      - 协议是公开标准（RFC 1928 + RFC 1929），地址部分**复用** `socks::encode_addr`：SOCKS5 的 ATYP 就是 SS/Trojan 头里那一套，没有理由写两遍。
+      - 为此给 `Server` 补了 **`user`** 字段。这不是发明：规范里引擎的 server 对象本来就有它（§3.5 注入 `settings={user,password,method}`、§6.5 TUIC 的 `uuid = uuid_parse(server.user)`），而 RFC 1929 的凭据是 user/password **一对**。键值格式新增 `user=`（与 `sni=`/`cert=` 同类，作用于刚落地的 `server=` 行），JSON 是 `"user"`。
+      - 两条明确边界：`tls=true` **直接拒绝**（把"要 TLS 的节点"悄悄降级成明文，是换了一个安全承诺）；`SSocks5` 与 `Socks5` **共用一个实现**（规范只把两者列到同一个 `DLWSocksBackend`、没记差异），所以两者建同一个后端——这是**对规范的读法**，写在文件头而不是当事实。另外 `BIND`/`UDP ASSOCIATE` 不做（本内核里一个 flow 就是一条 TCP 连接，只有 CONNECT 这一道门）。
+      - 验收：8 条单测（问候/凭据/CONNECT 三条**逐字节**、账号路径的完整交换、`rep != 0` **带码命名**、非 SOCKS5 版本拒绝、沉默节点**时间窗口**断言 ≥250ms 且 <3s）+ `interop.sh` 新增 `=== socks5 (peer: Xray) ===`（Xray 的 `socks` inbound **配了密码**，所以跳过 RFC 1929 的客户端会被拒而不是被放过；断言 origin 的 body 回来 = CONNECT 里的地址真的被拨了）+ 注册表接线由 `both_socks5_type_strings_build_it` 钉住（两个 type 字符串各自保留自己的名字）。
+      - **被测到的是回包而不是回执**：回复里的 `BND.ADDR/BND.PORT` 必须读掉（长度随 ATYP 变），不读就等于把它当成 payload 的前几字节交给中继；`the_bound_address_in_the_reply_is_not_payload` 用一个 ATYP=3 的 13 字节绑定地址证明了这一点。
     **U3 进度（`f7955e2` → `30d45c0`）**：
       - ✅ ① fake-IP 池 `src/fakeip.rs`：默认 `198.18.0.0/15`（RFC 2544 保留段，不与真实互联网冲突）、`base+{1,2,3,4}` 四个派生地址**保留不可分配**、命中判定 `(mask & addr) == base`、可分配池从 **base+5** 起、域名↔伪地址双向映射 + TTL + 机会式回收、`::ffff:0:%x:%x` 格式化、IPv6 伪地址前缀 = ASCII `"Shadowrocket"` + `0xF0`。
       - ✅ ② DNS 线格式编解码 `src/dns.rs`：作者自研的 12B 头（随机 id、flags 只置 `0x0100`、QDCOUNT=1）、QNAME/QTYPE、压缩指针（带环路保护 → 拒绝而不是空转）、以及 `dummyIpRecordForName:type:` 等价的自答记录。
@@ -526,6 +532,7 @@ ShadowCore/                       # ★ 自研内核
 - **"纯 Rust 实现"不等于"该默认选它"**：AES-GCM 换 ring 后 **2.4×**、ChaCha20 后 **2.2×**（§6d）。判据只能是**同口径实测**，不能是"文档说有硬件后端"——RustCrypto 的 aarch64 后端确实存在、`polyval` 也确有 armv8 分支，但实测就是慢一倍以上。更要注意：`sample` 里看到 `aes::backends::aarch64_aes::*` 这类符号只能说明"硬件后端被选中了"，**不能**推出"所以够快"。
 - **bench 必须每次重建被测二进制**：`bench.sh` 原先是"存在就复用 `target/release/shadowcore`"，改代码后跑 bench 会**静默测旧二进制**（本节两次数字不一致曾差点据此得出错误结论）。现在无条件 `cargo build --release`（增量编译很便宜）。
 - **`cargo fmt` 不是"只格式化我改的文件"**：它会重排整 crate（本次顺手一跑就把 11 个文件、+303/-112 变成未提交改动，`git diff -w` 也看不出来，因为 rustfmt 是**拆行**而不是改空白）。要么跑完单独提一个 `style:` commit，要么别在中途跑——否则下次接手会看到一堆与自己无关的 diff 而不知来源。
+- **写协议测试时，夹具的"读取器"和实现的读取器往往是同一个形状——那正是证据最弱的地方**（SOCKS5 本轮两处）：① RFC 1928 的 **ATYP=3 回复里名字前面也有长度字节**，我给夹具漏了 → 客户端把名字首字节 `'1'`(0x31) 当长度去等 51 字节，于是**两边各自等到 5s 超时**（现象长得很像死锁，实际是双方都在读）；② `read_request` 返回的地址没把 ATYP 字节本身算进去，断言就落到名字的第一个字符上（`left: 101`）。两层教训：真正独立的证据是那几条**写死期望字节**的断言与**回显是否对齐**，不是"夹具按同样理解读一遍"；以及看到"两边各自超时"，先查**夹具发了什么**，别先怀疑协议。
 - **对比两行数字前先确认它们在比同一件事**：`ring` 原生 API 那一行比出货路径**慢**（1493 vs 2157 MiB/s），因为它每轮多一次 `copy_from_slice` 做 16KiB 拷贝，而出货路径把明文 `to_vec()` 后直接原地封。这种行看似"更有料"，实则是**不同工作量**，已从 bench 里删掉，只留两行同 `Aead::seal_aad` 的口径。
 
 ## 10. 关键证据（PORT_SPEC 索引）

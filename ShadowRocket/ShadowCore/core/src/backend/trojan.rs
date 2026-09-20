@@ -137,6 +137,7 @@ mod tests {
             kind: "Trojan".into(),
             host: host.into(),
             port,
+            user: String::new(),
             password: "shadowcore-trojan".into(),
             method: String::new(),
             forward: false,

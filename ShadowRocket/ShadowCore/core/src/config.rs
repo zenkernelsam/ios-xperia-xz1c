@@ -251,7 +251,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                 spec.members.push(member.to_string());
             }
             // Applies to the server just parsed, so the simple format can still
-            // carry the two fields a JSON config sets directly.
+            // carry the extra fields a JSON config sets directly.
             "sni" => {
                 let s = cfg
                     .servers
@@ -265,6 +265,14 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .last_mut()
                     .ok_or_else(|| "cert needs a server= line first".to_string())?;
                 s.cert = v.trim().to_string();
+            }
+            // The user half of a credential pair, for the backends that take one (SOCKS5's RFC 1929).
+            "user" => {
+                let s = cfg
+                    .servers
+                    .last_mut()
+                    .ok_or_else(|| "user needs a server= line first".to_string())?;
+                s.user = v.trim().to_string();
             }
             // tun=<address>/<prefix>
             "tun" => {
@@ -670,6 +678,7 @@ mod tests {
                     kind: "Trojan".into(),
                     host: "example.com".into(),
                     port: 443,
+                    user: String::new(),
                     password: "pw".into(),
                     method: String::new(),
                     forward: true,

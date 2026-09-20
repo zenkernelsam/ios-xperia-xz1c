@@ -12,6 +12,7 @@
 //! changes, which is the F7 acceptance.
 
 pub mod direct;
+pub mod socks5;
 pub mod ss;
 pub mod trojan;
 pub mod vmess;
@@ -39,6 +40,11 @@ pub struct Server {
     pub host: String,
     #[serde(default)]
     pub port: u16,
+    /// The user half of a credential pair. The engine's own server object carries one - §3.5 injects
+    /// `settings={user,password,method}` into a Lua script and §6.5 reads `server.user` for TUIC - and
+    /// a backend that authenticates with a pair (SOCKS5's RFC 1929) needs it as much as a password.
+    #[serde(default)]
+    pub user: String,
     #[serde(default)]
     pub password: String,
     #[serde(default)]
@@ -65,6 +71,7 @@ impl Default for Server {
             name: String::new(),
             host: String::new(),
             port: 0,
+            user: String::new(),
             password: String::new(),
             method: String::new(),
             forward: false,
@@ -181,12 +188,12 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "Socks5",
         class: "DLWSocksBackend",
-        build: None,
+        build: Some(socks5::new),
     },
     Entry {
         kind: "SSocks5",
         class: "DLWSocksBackend",
-        build: None,
+        build: Some(socks5::new),
     },
     Entry {
         kind: "Trojan",
@@ -457,6 +464,19 @@ mod tests {
         assert!(unknown.contains("not supported"), "got: {unknown}");
         let pending = r.build(&srv("Snell")).err().expect("pending type");
         assert!(pending.contains("not implemented"), "got: {pending}");
+    }
+
+    /// The two SOCKS5 type strings are wired to the SOCKS5 backend, and each keeps the name the config
+    /// used: a refusal from an `SSocks5` node should not read as if it came from an `Socks5` one.
+    #[test]
+    fn both_socks5_type_strings_build_it() {
+        let r = Registry::builtin();
+        for kind in ["Socks5", "SSocks5"] {
+            let mut s = srv(kind);
+            s.host = "127.0.0.1".into();
+            s.port = 1080;
+            assert_eq!(r.build(&s).expect("builds").name(), kind);
+        }
     }
 
     #[test]

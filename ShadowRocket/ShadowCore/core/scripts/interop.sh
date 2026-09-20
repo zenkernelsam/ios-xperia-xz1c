@@ -291,6 +291,53 @@ else
   echo "  SKIP: xray is not installed - VMess/VLESS interop is NOT verified"
 fi
 
+# ---- U2: the SOCKS5 outbound backend (peer: Xray) ---------------------------
+#
+# Here the kernel is a SOCKS5 *client* and Xray is the server, which is the
+# other direction from every section above: what is being checked is not a
+# protocol this repository implements but one it speaks to somebody else's
+# implementation of.
+#
+# The inbound is given an account on purpose. A no-auth node would leave RFC
+# 1929 unexercised, and a client that skipped the credential step would still
+# pass; with a password set, that client is refused instead of quietly served.
+# The body coming back is what says the greeting, the credential, the CONNECT
+# and the reply were all the shape the standard describes.
+echo "[interop] === socks5 (peer: Xray) ==="
+if command -v xray >/dev/null; then
+  SOCKS_USER="shadowcore"
+  SOCKS_PASS="shadowcore-interop"
+  SPORT=$(freeport)
+  printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"socks","settings":{"auth":"password","accounts":[{"user":"%s","pass":"%s"}],"udp":false}}],"outbounds":[{"protocol":"freedom"}]}\n' \
+    "$SPORT" "$SOCKS_USER" "$SOCKS_PASS" > "$TMP/xr-socks.json"
+  xray -c "$TMP/xr-socks.json" >"$TMP/xr-socks.log" 2>&1 & XRPID=$!
+  if wait_port "$SPORT"; then
+    # The mark is the origin's own body, so the assertion is "the page came back" rather than "some
+    # 200 did": the node dials the 127.0.0.1 address from the CONNECT request, so a request the
+    # node merely accepted would not answer at all.
+    if env SHADOWCORE_SOCKS5_INTEROP="127.0.0.1:$SPORT" \
+           SHADOWCORE_SOCKS5_USER="$SOCKS_USER" SHADOWCORE_SOCKS5_PASSWORD="$SOCKS_PASS" \
+           SHADOWCORE_INTEROP_MARK="SHADOWCORE_SS_OK" \
+           SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+           cargo test --quiet -- --ignored --nocapture a_socks5_node_reaches_the_origin \
+             >"$TMP/socks5-test.log" 2>&1; then
+      grep -E '^test result' "$TMP/socks5-test.log" | sed 's/^/  /' || true
+      echo "  PASS: a request went up and a body came back through Xray's SOCKS5 inbound"
+    else
+      echo "  FAIL: SOCKS5 against Xray"
+      cat "$TMP/socks5-test.log" "$TMP/xr-socks.log"
+      fail=1
+    fi
+  else
+    echo "  FAIL: the xray socks inbound did not start"
+    tail -5 "$TMP/xr-socks.log"
+    fail=1
+  fi
+  kill $XRPID 2>/dev/null; XRPID=
+else
+  echo "  SKIP: xray is not installed - SOCKS5 interop is NOT verified"
+fi
+
 # ---- U3: a real DNS resolution, against the Go node -------------------------
 #
 # The node writes its replies out by hand, so this is the same kind of evidence the

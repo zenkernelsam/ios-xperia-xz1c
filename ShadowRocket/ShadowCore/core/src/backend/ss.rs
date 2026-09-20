@@ -394,6 +394,7 @@ mod tests {
             kind: "Shadowsocks".into(),
             host: host.into(),
             port,
+            user: String::new(),
             password: "shadowcore-interop".into(),
             // The script runs this per cipher family.
             method: std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into()),
