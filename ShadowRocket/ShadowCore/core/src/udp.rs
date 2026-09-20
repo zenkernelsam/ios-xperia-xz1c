@@ -12,9 +12,14 @@
 //! refused destination from being matched over and over, and the STUN answer the
 //! engine fabricates for a probe rather than letting one reach whatever is behind it.
 //!
-//! What is not here is the socket half: taking packets off the stack, sending them out
-//! and writing replies back. That is the next step, and the handover says so rather
-//! than implying a UDP path already runs.
+//! The socket half is `udp_entry`: that is where these decisions are carried out (the
+//! claim hook takes the packet off the stack, `send` opens a socket and resolves a name
+//! when the address was a fake one, and the relay's replies are written back to the
+//! client). What is genuinely missing is the *other* destination a flow could have: there
+//! is no UDP transport behind a proxy, so a rule that wants one is refused and reported
+//! by the entry rather than sent direct. (This paragraph used to say the socket half was
+//! "the next step", which stopped being true when the entry grew it - and a stale comment
+//! about missing work is how a real gap gets written down wrong.)
 
 use crate::fakeip::{Derived, FakeIp};
 use crate::udp_packet::{self, Datagram};

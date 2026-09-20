@@ -301,6 +301,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     `rule_file=<路径>`（对应作者的 `loadWithFileName:`；先内联后文件、先到者先赢，文件读不到就带名字拒绝启动）。
     **规范记了但没定义的一律“记录 + 上报”而不是猜**（GeoIP/IP-ASN 要 MMDB、USER-AGENT/URL-REGEX 要 HTTP 层、
     RULE-SET/DOMAIN-SET/SCRIPT 要加载、`extended-matching` 语义未知）：启动时会把不能执行的行逐条打印出来。
+- **UDP 路径（U6）**：簿记在 `core/src/udp.rs`（STUN 探测 + 伪造应答、端口过滤、`rejectCache`、会话表 `relayKeyWithHost:port:sport:` 与空闲回收），socket 半边在 `core/src/udp_entry.rs`（claim 取包、`send` 解名字/开 socket、回包写回客户端），两者已端到端跑通。**本轮补的是规则的发言权**：`Action::Send` 先问规则（名字来自 fake-IP 反查，地址来自报文）——`DIRECT`/无规则→直发（= 引擎 relay 关闭时的 `sendPacket:` 分支）；规则拒绝→丢包+进 `rejectCache`+上报（引用规则行）；规则要求走代理→**明确拒绝并上报“no backend carries UDP”，绝不退化成直连**（直连就是泄漏，而客户端看起来一切正常）。仍未做：给代理加 UDP 承载（UoT/session），之后才谈得上按规则中继。
 - **U3 的 ECH：DNS 半边已完成，TLS 半边未接。** `dns` 按 RFC 9460 §2.2 把 HTTPS/SVCB 记录读成结构
     （优先级 / 未压缩 target / `key,length,value`），`Https::ech()` 交出 `ech`（key 5）的原始字节、`alpn()` 交出 ALPN，
     其余参数原样保留；`Resolver::resolve_ech()` 就是作者的 `resolveECH:`（同一套上游池/缓存/截断重试），`None` = 没发布或问不到，

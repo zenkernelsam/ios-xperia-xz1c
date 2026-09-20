@@ -93,6 +93,17 @@ pub struct Entry {
     refusals: Vec<String>,
 }
 
+/// Why a destination could not be reached.
+///
+/// It is a reason and not a bool because the two cases are different problems: a rule refused this
+/// flow, or the rules want it somewhere this kernel cannot put it.
+pub(crate) enum UdpPolicy {
+    /// Out of this device.
+    Direct,
+    /// Nowhere, with the reason - which quotes the rule when a rule is what said so.
+    Refuse(String),
+}
+
 impl Entry {
     pub fn new(pool: FakeIp, dns_port: u16, resolver: Option<Resolver>) -> Entry {
         Entry {
@@ -181,6 +192,48 @@ impl Entry {
 
     pub fn refusals(&self) -> &[String] {
         &self.refusals
+    }
+
+    /// What the rules say about a destination.
+    ///
+    /// The question is asked the way the engine asks it: a name when the address was a fake one
+    /// (`domainOfAddress:`), the address itself when it was real. `Direct` and `Reject` are the two
+    /// answers this kernel can honour; a policy that names a proxy or a group is the third case -
+    /// the rules asking for something that is not here.
+    fn udp_policy(&self, dest: &Destination, src: Ipv4Addr) -> UdpPolicy {
+        let Some(rules) = self.rules.as_ref() else {
+            return UdpPolicy::Direct;
+        };
+        let request = crate::rules::Request {
+            domain: if dest.is_domain {
+                Some(dest.host.as_str())
+            } else {
+                None
+            },
+            ip: if dest.is_domain {
+                None
+            } else {
+                dest.host.parse::<IpAddr>().ok()
+            },
+            src: Some(IpAddr::V4(src)),
+            port: dest.port,
+            network: crate::rules::Network::Udp,
+        };
+        match rules.decide(&request) {
+            None => UdpPolicy::Direct,
+            Some(rule) => match rule.policy {
+                crate::rules::Policy::Direct => UdpPolicy::Direct,
+                crate::rules::Policy::Reject => UdpPolicy::Refuse(format!(
+                    "{} refused a UDP flow to {}:{}",
+                    rule.line, dest.host, dest.port
+                )),
+                _ => UdpPolicy::Refuse(format!(
+                    "{} wants a UDP flow to {}:{} to go through the proxy, and no backend carries \
+                     UDP yet (a direct send would be sending it where the rule did not ask)",
+                    rule.line, dest.host, dest.port
+                )),
+            },
+        }
     }
 
     fn refuse(&mut self, reason: String) {
@@ -390,17 +443,33 @@ impl Claim for Entry {
                 true
             }
             Action::Send(dest) => {
+                // The rules decide where a UDP flow goes, as they do for a TCP one. There is one
+                // place a datagram can go today - out of this device - because there is no UDP
+                // transport behind a proxy yet, so a rule that asks for the proxy is refused and
+                // reported instead of being sent direct: a direct send under a rule that says
+                // PROXY is a leak that looks exactly like a working connection.
                 let payload = datagram.payload.to_vec();
-                self.send(
-                    dest,
-                    &payload,
-                    Reply {
-                        client,
-                        client_port,
-                        from,
-                        from_port,
-                    },
-                );
+                match self.udp_policy(&dest, client) {
+                    UdpPolicy::Direct => {
+                        self.send(
+                            dest,
+                            &payload,
+                            Reply {
+                                client,
+                                client_port,
+                                from,
+                                from_port,
+                            },
+                        );
+                    }
+                    UdpPolicy::Refuse(reason) => {
+                        // Remembered, so a client that keeps sending does not cost another rule
+                        // decision each time - the engine's `rejectCache` does the same for a
+                        // refused destination.
+                        self.rejects.insert(&dest.key(), now);
+                        self.refuse(reason);
+                    }
+                }
                 true
             }
             Action::Reject { key, reason } => {
@@ -536,6 +605,59 @@ mod tests {
             e.refusals()
         );
         assert_eq!(e.flows(), 0, "and nothing was opened");
+    }
+
+    /// A rule that refuses a name refuses its UDP flow too.
+    ///
+    /// The UDP path used to ask the rules nothing but "may this DNS query be answered locally", so a
+    /// `REJECT` rule stopped a TCP connection and let the datagram straight through - the quietest
+    /// way for a rule to be wrong, since the client sees a working flow either way.
+    #[test]
+    fn a_udp_flow_a_rule_refuses_is_not_sent() {
+        let mut pool = FakeIp::default_range().expect("default");
+        let addr = pool.assign("blocked.example", 60, 0).expect("assign");
+        let mut e = Entry::new(pool, 53, None);
+        e.set_rules(crate::rules::Rules::parse("DOMAIN,blocked.example,REJECT\n").expect("rules"));
+
+        assert!(e.claim(&from_client(addr, 443, b"quic")));
+        assert_eq!(e.flows(), 0, "no flow was opened");
+        assert!(
+            e.refusals()
+                .iter()
+                .any(|r| r.contains("DOMAIN,blocked.example,REJECT")),
+            "the rule is quoted: {:?}",
+            e.refusals()
+        );
+        // And a client that keeps sending is refused from the cache rather than matched again.
+        assert!(e.claim(&from_client(addr, 443, b"quic")));
+        assert_eq!(e.flows(), 0);
+        assert!(
+            e.refusals().iter().any(|r| r.contains("refused")),
+            "a repeated send is still explained: {:?}",
+            e.refusals()
+        );
+    }
+
+    /// A rule that wants a flow to go through the proxy is refused rather than sent direct.
+    ///
+    /// This is the case that must not be "handled" by falling back: sending direct what a rule
+    /// said to proxy is a leak, and it looks exactly like a working connection. There is no UDP
+    /// transport behind a proxy here, so the honest answer is to say so.
+    #[test]
+    fn a_udp_flow_a_rule_wants_proxied_is_refused_rather_than_sent_direct() {
+        let mut pool = FakeIp::default_range().expect("default");
+        let addr = pool.assign("through.example", 60, 0).expect("assign");
+        let mut e = Entry::new(pool, 53, None);
+        e.set_rules(crate::rules::Rules::parse("DOMAIN,through.example,PROXY\n").expect("rules"));
+
+        assert!(e.claim(&from_client(addr, 443, b"quic")));
+        assert_eq!(e.flows(), 0, "nothing was sent anywhere");
+        let reason = e.refusals().join(" ");
+        assert!(
+            reason.contains("DOMAIN,through.example,PROXY")
+                && reason.contains("no backend carries"),
+            "the refusal names the rule and the missing transport: {reason}"
+        );
     }
 
     /// A rule that sends a name out for real keeps it out of the pool.
