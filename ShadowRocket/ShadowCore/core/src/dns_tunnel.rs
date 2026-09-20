@@ -130,10 +130,25 @@ struct Cached {
     expires: u64,
 }
 
+/// A name, remembered for an address that a *real* answer resolved it to.
+struct Remembered {
+    name: String,
+    expires: u64,
+}
+
 /// A resolver: the pools it may ask, and what it already knows.
 pub struct Resolver {
     upstreams: Upstreams,
     cache: HashMap<(String, u16), Cached>,
+    /// address -> the name a real answer resolved it for.
+    ///
+    /// The engine keeps a DNS result context (`resultForDomain:` / `saveDNSResult:`) and
+    /// hands the rule manager to its own answer writer
+    /// (`writePacket:ip:ttl:domain:direct:ruleManager:`), which is what makes an answer
+    /// *direct* rather than faked. A real address needs remembering for the same reason a
+    /// fake one does: a connection arrives carrying an address, and the rules are written
+    /// against names.
+    by_addr: HashMap<Ipv4Addr, Remembered>,
     timeout: Duration,
 }
 
@@ -142,6 +157,7 @@ impl Resolver {
         Resolver {
             upstreams,
             cache: HashMap::new(),
+            by_addr: HashMap::new(),
             timeout: Duration::from_secs(5),
         }
     }
@@ -153,6 +169,79 @@ impl Resolver {
 
     pub fn cached(&self) -> usize {
         self.cache.len()
+    }
+
+    /// Forward the client's own query and hand back the reply, remembering what the answer
+    /// says an address is called.
+    ///
+    /// This is the path a name takes when a rule says it is not one to answer locally. The
+    /// query goes out as it arrived, id and all, because the client is waiting for an answer
+    /// to *its* question - and the reply has to carry that id back, or it is not an answer.
+    ///
+    /// The answer itself is not cached here (the client keeps its own), but the
+    /// address-to-name pairs are: they are what lets a later connection to that address still
+    /// be matched against the rules by name, which is the whole reason a rule can safely say
+    /// "resolve this one for real".
+    pub fn forward(&mut self, query: &[u8], now: u64) -> Result<Vec<u8>, String> {
+        if query.len() < 4 {
+            return Err("the query is too short to carry a header".into());
+        }
+        let id = u16::from_be_bytes([query[0], query[1]]);
+        let servers = self.upstreams.order();
+        if servers.is_empty() {
+            return Err("no upstream server is configured".into());
+        }
+        let mut last = String::new();
+        for (server, transport) in servers {
+            let reply = match transport {
+                Transport::Udp => exchange_udp(server, query, self.timeout),
+                Transport::Tcp => exchange_tcp(server, query, self.timeout),
+            };
+            match reply {
+                Ok(reply) => match dns::parse(&reply) {
+                    Ok(parsed) if parsed.id == id => {
+                        self.remember(&parsed, now);
+                        return Ok(reply);
+                    }
+                    Ok(other) => last = format!("{server}: the reply carried id {}", other.id),
+                    Err(e) => last = format!("{server}: {e}"),
+                },
+                Err(e) => last = format!("{server}: {e}"),
+            }
+        }
+        Err(format!("every upstream refused: {last}"))
+    }
+
+    /// The name a real answer resolved this address for, while that answer still stands.
+    pub fn name_of(&self, addr: Ipv4Addr, now: u64) -> Option<&str> {
+        let hit = self.by_addr.get(&addr)?;
+        if hit.expires <= now {
+            return None;
+        }
+        Some(hit.name.as_str())
+    }
+
+    /// How many address-to-name pairs are still live, for tests and callers that report.
+    pub fn remembered(&self) -> usize {
+        self.by_addr.len()
+    }
+
+    fn remember(&mut self, response: &Response, now: u64) {
+        let ttl = shortest_ttl(response);
+        // A zero TTL is the answer saying "do not keep this", and a response with no question
+        // has nothing to call the address.
+        if ttl == 0 || response.question.is_empty() {
+            return;
+        }
+        for addr in response.addresses() {
+            self.by_addr.insert(
+                addr,
+                Remembered {
+                    name: response.question.clone(),
+                    expires: now.saturating_add(ttl as u64),
+                },
+            );
+        }
     }
 
     /// Ask for a name, from the cache when it is still good.
@@ -520,6 +609,49 @@ mod tests {
         let response = r.resolve("stream.test", dns::TYPE_A, 0).expect("resolve");
         assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 9)]);
         handle.join().expect("tcp stub");
+    }
+
+    /// A forwarded query is answered as asked, and the address the answer names is
+    /// remembered - which is what lets a later connection to it still be matched by name.
+    #[test]
+    fn a_forwarded_answer_is_remembered_by_address() {
+        let (at, handle) = stub(1, 0, [203, 0, 113, 9], 60);
+        let mut r = resolver(at);
+        let query = dns::query_a(0x2468, "real.example").expect("query");
+
+        let reply = r.forward(&query, 0).expect("forwarded");
+        let parsed = dns::parse(&reply).expect("a real answer");
+        assert_eq!(parsed.id, 0x2468, "the client's own id came back");
+        assert_eq!(parsed.addresses(), vec![Ipv4Addr::new(203, 0, 113, 9)]);
+        assert_eq!(
+            r.name_of(Ipv4Addr::new(203, 0, 113, 9), 0),
+            Some("real.example"),
+            "the address is remembered for its name"
+        );
+        assert_eq!(r.remembered(), 1);
+        // Past the TTL the address stops standing for the name, exactly as the fake pool does.
+        assert_eq!(r.name_of(Ipv4Addr::new(203, 0, 113, 9), 60), None);
+        handle.join().expect("stub");
+    }
+
+    /// A reply that is not an answer to the question asked never becomes one.
+    ///
+    /// The exchange reads until the id matches - that is what `exchange_udp` is for - so a
+    /// reply carrying someone else's id is not handed up at all, and `forward`'s own check is
+    /// the second lock on the same door rather than the only one. What matters for the caller is
+    /// that nothing was remembered from it: an address that only a forged reply named must not
+    /// become the name a later connection is dialled as.
+    #[test]
+    fn a_forwarded_reply_with_the_wrong_id_is_not_accepted() {
+        let (at, handle) = stub(1, 7, [203, 0, 113, 10], 60);
+        let mut r = resolver(at);
+        let query = dns::query_a(0x1111, "wrong.example").expect("query");
+        assert!(
+            r.forward(&query, 0).is_err(),
+            "an answer to a different question is not an answer"
+        );
+        assert_eq!(r.remembered(), 0, "and nothing was remembered from it");
+        handle.join().expect("stub");
     }
 
     /// The whole path: a query goes out over a real UDP socket, the answer is parsed,

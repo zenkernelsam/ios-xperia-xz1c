@@ -283,6 +283,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     `udp_entry` → `Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，已接通并有端到端测试。
   - **U4**（规则）：行语法按规范（`TYPE,ARG[,policy][,no-resolve][,extended-matching]`）的**匹配半边**已实现，
     并接进 TCP accept 路径（验收：一个 IP 规则把流直连出去、一个域名规则走代理、一个规则拒绝）。
+    **规则也决定 DNS：`DIRECT` 的名字不进 fake-IP 池，而是转发上游用真应答**，并把真应答的**地址→名字**
+    记下来（否则名字一旦真解析，写在名字上的规则会默默失效）。
     **规范记了但没定义的一律“记录 + 上报”而不是猜**（GeoIP/IP-ASN 要 MMDB、USER-AGENT/URL-REGEX 要 HTTP 层、
     RULE-SET/DOMAIN-SET/SCRIPT 要加载、`extended-matching` 语义未知）：启动时会把不能执行的行逐条打印出来。
 - **性能收口**：入站中继抽出 `io_util::Relay`（`4e32152`）后做共用事件循环（`8740402`），**受控 A/B 测出它更慢**
@@ -309,7 +311,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   - 修复：`drain()` 排空到不再有进展（就绪后 + 认领时）；回归测试 `a_buffering_end_is_drained_not_left_holding`
     **在无修复时必失败**（只收到第一个字节，第二个 `WouldBlock`）。
   - 量化：修复前 pool **2/25**（另有历史 1/6、1/20），同一量具下 poll_pipe **0/8**；**修复后 pool 0/25**（同一量具、同一参数）。
-- **仍未做**：U3 余项（DoT/DoH/DoQ、ECH）、U4 的其余部分（四源加载 / `payload:` / 规则驱动的 DNS 决策 / UDP 侧规则）、U5 链式传输、中继形态的 UDP（`backendXUDPPacket`）、U7 控制通道、U8 Lua。
+- **仍未做**：U3 余项（DoT/DoH/DoQ、ECH）、U4 的其余部分（四源加载 / `payload:` / UDP 侧规则）、U5 链式传输、中继形态的 UDP（`backendXUDPPacket`）、U7 控制通道、U8 Lua。
 - **需要 root、必须你手动跑**：`sudo target/debug/shadowcore -tun-selftest`；以及真 utun 下的三内核对比。
 
 ---
@@ -340,7 +342,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 - **测试过滤器“撞名”可以故意利用，但要把数量断言上**：`cargo test <substr>` 同时命中 `..._go_dns_node` 与 `..._go_dns_node_over_tcp`，于是一次环境变量、一个节点就驱动两种传输；代价是“只命中一个”也显示绿——所以 `interop.sh` 里配了 `grep -q '2 passed'`。
 - **一个“永不匹配”的规则与一个“没命中”的规则长得一模一样**：最危险的默认不是匹配错，而是静默永不匹配（GeoIP 没有 MMDB、语义未定义、值写不出来）。做法：能实现的按规范实现，语义不明的**解析出来、由 `unsupported()` 上报并在启动时打印**。
 - **依赖“谁先拒”的测试等于没断言**：新写的一条规则测试偶发失败，因为 smoltcp 没有 backlog，listener 换绑期间新连接被**栈**先 RST。修法：把断言收窄到**原因**（拒绝列表里那条规则行），栈拒掉就重试——竞态要么被隔离，要么被测的是运气。
-- 完整清单（约 50 条）见 `SUPER_HANDOVER.md §9` —— **接手前请通读那一节**。
+- **写断言前先读那一层已经做了什么**：我写过一条“带错误 id 的应答会被拒”的测试，但 `exchange_udp` 本来就按 id 过滤，于是测试实际等到了超时——**断言了一条永远不会走到的路径**。改成断言真实的结论（“它没有变成答案，也没被记住”），并把“第二道锁”写进注释。
+- 完整清单（约 51 条）见 `SUPER_HANDOVER.md §9` —— **接手前请通读那一节**。
 
 ---
 

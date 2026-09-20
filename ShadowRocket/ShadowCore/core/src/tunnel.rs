@@ -84,6 +84,18 @@ struct Flow {
     done: bool,
 }
 
+/// What a destination turns out to be once the pool and the resolver have been asked.
+///
+/// The two halves answer different questions, which is why they are not one field: `name` is
+/// what the flow is dialled as, and `real` is what the rules may match as an address - a fake
+/// address is not an address the rules may see.
+struct Lookup {
+    /// The name the flow is dialled as, when one is known.
+    name: Option<String>,
+    /// The address, offered to the rules only when it is a real one.
+    real: Option<IpAddr>,
+}
+
 pub struct Tunnel<D: TunDevice> {
     net: Net<D>,
     backend: Arc<dyn Backend>,
@@ -199,8 +211,14 @@ impl<D: TunDevice> Tunnel<D> {
     ///
     /// `rules::Rules::unsupported` is deliberately *not* filtered here: a line this kernel
     /// cannot honour is a caller's to report, and dropping it silently is how a config comes
-    /// to look matched when it was not.
+    /// to look matched when it was not. The UDP side gets the same rules, because a name a rule
+    /// sends out for real is a decision made where the query is answered.
     pub fn set_rules(&mut self, rules: crate::rules::Rules) {
+        if let Some(udp) = self.udp.as_ref() {
+            if let Ok(mut entry) = udp.lock() {
+                entry.set_rules(rules.clone());
+            }
+        }
         self.rules = Some(rules);
     }
 
@@ -211,20 +229,26 @@ impl<D: TunDevice> Tunnel<D> {
         self.refusals.push(reason);
     }
 
-    /// The name a fake address stands for, or why the destination cannot be one.
+    /// What is known about a destination before anything is opened: a name to dial, a real
+    /// address, both, or neither.
     ///
-    /// `Ok(None)` is the ordinary case: an address that is simply an address. The device's
-    /// own derived addresses are the error cases, because the engine rejects those rather
-    /// than dialling them, and an address that only exists inside this device would leave the
-    /// client waiting on a connection nothing can answer.
-    fn name_for(&self, dst: Ipv4Addr) -> Result<Option<String>, &'static str> {
+    /// It is a type of its own rather than a pair because the two halves answer different
+    /// questions: `name` is what the flow is dialled as, and `real` is what the rules may match
+    /// as an address - and a fake address is not an address the rules may see.
+    fn lookup(&self, dst: Ipv4Addr) -> Result<Lookup, &'static str> {
         // No UDP side means no pool: the tunnel is not in fake-IP mode, and the address the
         // client asked for is the address to reach.
         let Some(shared) = self.udp.as_ref() else {
-            return Ok(None);
+            return Ok(Lookup {
+                name: None,
+                real: Some(IpAddr::V4(dst)),
+            });
         };
         let Ok(entry) = shared.lock() else {
-            return Ok(None);
+            return Ok(Lookup {
+                name: None,
+                real: Some(IpAddr::V4(dst)),
+            });
         };
         let pool = entry.pool();
         match pool.derived(dst) {
@@ -235,15 +259,24 @@ impl<D: TunDevice> Tunnel<D> {
             Some(Derived::BlackHole) => Err("the destination is the black-hole address"),
             Some(Derived::Unnamed) => Err("a reserved address in the fake range"),
             None => {
-                if !pool.contains(dst) {
-                    return Ok(None);
+                if pool.contains(dst) {
+                    return match pool.domain_of(dst, entry.now()) {
+                        Some(name) => Ok(Lookup {
+                            name: Some(name.to_string()),
+                            real: None,
+                        }),
+                        // In the range but never handed out: not a name, and not an address
+                        // worth reaching either. The UDP path refuses this the same way.
+                        None => Err("a fake address that stands for nothing"),
+                    };
                 }
-                match pool.domain_of(dst, entry.now()) {
-                    Some(name) => Ok(Some(name.to_string())),
-                    // In the range but never handed out: not a name, and not an address
-                    // worth reaching either. The UDP path refuses this case the same way.
-                    None => Err("a fake address that stands for nothing"),
-                }
+                // A real address. When a rule sent this name out for real, the resolver
+                // remembered which name that was, so a rule written against the name still
+                // applies to a connection that arrives carrying only the address.
+                Ok(Lookup {
+                    name: entry.real_name_for(dst, entry.now()),
+                    real: Some(IpAddr::V4(dst)),
+                })
             }
         }
     }
@@ -419,14 +452,14 @@ impl<D: TunDevice> Tunnel<D> {
         // IPv4 destination can stand for a name: the pool is IPv4, and the engine's IPv6 fake
         // prefix is the low-level path. An IPv6 literal is dialled as written, in brackets so
         // the port cannot be read as part of the address.
-        let (named, target) = match dst {
-            IpAddress::Ipv4(v4) => match self.name_for(v4) {
-                Ok(named) => {
-                    let target = match &named {
+        let (lookup, target) = match dst {
+            IpAddress::Ipv4(v4) => match self.lookup(v4) {
+                Ok(lookup) => {
+                    let target = match &lookup.name {
                         Some(name) => format!("{name}:{port}"),
                         None => format!("{v4}:{port}"),
                     };
-                    (named, target)
+                    (lookup, target)
                 }
                 // A destination this device cannot mean: refused with a reason rather than
                 // dialled, with the same reset the engine sends for it.
@@ -436,20 +469,22 @@ impl<D: TunDevice> Tunnel<D> {
                     return;
                 }
             },
-            IpAddress::Ipv6(v6) => (None, format!("[{v6}]:{port}")),
+            IpAddress::Ipv6(v6) => (
+                Lookup {
+                    name: None,
+                    real: Some(IpAddr::V6(v6)),
+                },
+                format!("[{v6}]:{port}"),
+            ),
         };
 
         // The rules decide direct / proxy / reject before anything is dialled. The request
-        // offers an address only when that address is real: offering the pool's fake address
-        // would let an IP rule match somewhere that exists nowhere, which is exactly the
-        // question `no-resolve` is about.
+        // offers an address only when that address is real: offering a fake one would let an
+        // IP rule match somewhere that exists nowhere, which is exactly the question
+        // `no-resolve` is about.
         let request = crate::rules::Request {
-            domain: named.as_deref(),
-            ip: match (&named, dst) {
-                (None, IpAddress::Ipv4(v4)) => Some(IpAddr::V4(v4)),
-                (None, IpAddress::Ipv6(v6)) => Some(IpAddr::V6(v6)),
-                (Some(_), _) => None,
-            },
+            domain: lookup.name.as_deref(),
+            ip: lookup.real,
             src: self.net.tcp(handle).remote_endpoint().map(|ep| match ep.addr {
                 IpAddress::Ipv4(v4) => IpAddr::V4(v4),
                 IpAddress::Ipv6(v6) => IpAddr::V6(v6),
@@ -653,7 +688,7 @@ mod tests {
     use crate::io_util::TcpStreamBox;
     use crate::tun::loopback;
     use std::io::Write as _;
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -1627,6 +1662,131 @@ mod tests {
             recorder.targets(),
             vec![format!("proxied.example:{origin_port}")],
             "nothing else was dialled"
+        );
+    }
+
+    /// An upstream that answers every A query with one fixed address, written by hand so the
+    /// test is not asking the codec under test to produce what it then reads.
+    fn spawn_dns_stub(addr: [u8; 4], ttl: u32) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        let at = sock.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let query = &buf[..n];
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&query[..2]);
+                reply.extend_from_slice(&0x8180u16.to_be_bytes()); // QR|RD|RA
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&[0u8; 4]);
+                reply.extend_from_slice(&query[12..]);
+                reply.extend_from_slice(&[0xC0, 0x0C]);
+                reply.extend_from_slice(&crate::dns::TYPE_A.to_be_bytes());
+                reply.extend_from_slice(&crate::dns::CLASS_IN.to_be_bytes());
+                reply.extend_from_slice(&ttl.to_be_bytes());
+                reply.extend_from_slice(&4u16.to_be_bytes());
+                reply.extend_from_slice(&addr);
+                let _ = sock.send_to(&reply, from);
+            }
+        });
+        at
+    }
+
+    /// A rule can send a name out for real, and a connection that arrives carrying the address
+    /// that answer named is still matched by the name.
+    ///
+    /// The address-to-name memory is what makes the first half safe. Without it, a rule written
+    /// against a name would stop applying the moment the name resolved for real, and the flow
+    /// would quietly take the default instead - which is the kind of wrong that looks fine.
+    #[test]
+    fn a_connection_to_a_real_address_is_still_matched_by_its_name() {
+        const BODY: &str = "SHADOWCORE_REAL";
+        let (_origin, origin_port) = spawn_origin(BODY);
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+
+        // An upstream whose answer is an address nothing here can reach, so the only thing that
+        // can happen to a flow sent there is the direct backend failing on the *name* - which is
+        // what makes the refusal reason evidence rather than decoration.
+        let upstream = spawn_dns_stub([198, 51, 100, 7], 60);
+
+        let (mut peer, kernel_dev) = loopback::pair();
+        peer.set_nonblocking(true).expect("non-blocking peer");
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        tunnel.intercept_udp(upstream, 53);
+        tunnel.set_rules(crate::rules::Rules::parse("DOMAIN,real.example,DIRECT\n").expect("rules"));
+
+        let dns_ip = tunnel
+            .udp()
+            .expect("installed")
+            .lock()
+            .expect("lock")
+            .pool()
+            .dns_address();
+        let query = crate::dns::query_a(0x7777, "real.example").expect("query");
+        peer.send(&crate::udp_packet::reply(
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            40000,
+            dns_ip,
+            53,
+            &query,
+        ))
+        .expect("inject the query");
+
+        let mut buf = [0u8; 2048];
+        let mut real = None;
+        for _ in 0..200 {
+            tunnel.poll();
+            match peer.recv_into(&mut buf) {
+                Ok(n) if n > 0 => {
+                    let d = crate::udp_packet::parse(&buf[..n]).expect("parse the answer");
+                    real = crate::dns::parse(d.payload)
+                        .expect("an answer")
+                        .addresses()
+                        .first()
+                        .copied();
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        let real = real.expect("the answer came back out of the device");
+        assert_eq!(
+            real,
+            Ipv4Addr::new(198, 51, 100, 7),
+            "a DIRECT name is answered with what upstream said, not with an address of ours"
+        );
+
+        // Now connect to that address, over the same device the query came in on.
+        let mut host = Net::new(
+            peer,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let _flow = host.connect(40001, SocketAddr::from((real, origin_port)));
+        for _ in 0..200 {
+            tunnel.poll();
+            host.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(
+            tunnel.refusals().iter().any(|r| r.contains("real.example")),
+            "the flow was refused by its name, which the address had to be mapped back to: {:?}",
+            tunnel.refusals()
+        );
+        assert!(
+            recorder.targets().is_empty(),
+            "and the proxy was not used: {:?}",
+            recorder.targets()
         );
     }
 

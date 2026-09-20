@@ -81,6 +81,12 @@ pub struct Entry {
     dns_port: u16,
     /// Packets to send towards the client, drained by the link.
     out: Vec<Vec<u8>>,
+    /// The rules, once a caller has loaded them.
+    ///
+    /// They decide one thing here: whether a name is answered locally with a fake address or
+    /// resolved for real. The engine's answer writer takes the rule manager for exactly this
+    /// (`writePacket:ip:ttl:domain:direct:ruleManager:`).
+    rules: Option<crate::rules::Rules>,
     started: Instant,
     /// Why the last few datagrams could not be carried, so a caller sees a reason
     /// instead of only the absence of an answer.
@@ -99,6 +105,7 @@ impl Entry {
             resolver,
             dns_port,
             out: Vec::new(),
+            rules: None,
             started: Instant::now(),
             refusals: Vec::new(),
         }
@@ -134,6 +141,22 @@ impl Entry {
         self.started.elapsed().as_secs()
     }
 
+    /// Load the rules that decide which names are answered locally.
+    pub fn set_rules(&mut self, rules: crate::rules::Rules) {
+        self.rules = Some(rules);
+    }
+
+    /// The name a real answer resolved this address for, if one did.
+    ///
+    /// This is the real-address half of what the pool does for fake ones: a connection
+    /// arrives carrying an address, and a rule may be written against a name.
+    pub fn real_name_for(&self, addr: Ipv4Addr, now: u64) -> Option<String> {
+        self.resolver
+            .as_ref()
+            .and_then(|resolver| resolver.name_of(addr, now))
+            .map(|name| name.to_string())
+    }
+
     pub fn flows(&self) -> usize {
         self.relay.len()
     }
@@ -160,6 +183,58 @@ impl Entry {
             }
             Err(e) => {
                 self.refuse(format!("the query could not be answered: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Whether a rule sends this name out for real, which is what keeps it out of the pool.
+    ///
+    /// `DIRECT` is the policy that counts: the spec records `alwaysRealIPTrie` as the index of
+    /// names that always get a real address, and a name going out through the device's own
+    /// route is the one that has to. What a *rejected* name's query should become is not
+    /// recorded anywhere, so nothing is invented for it - it keeps the fake answer and the
+    /// connection is refused where it always was.
+    fn routes_direct(&self, query: &[u8], client: Ipv4Addr) -> bool {
+        let Some(rules) = self.rules.as_ref() else {
+            return false;
+        };
+        let Ok(parsed) = dns::parse(query) else {
+            return false;
+        };
+        let request = crate::rules::Request {
+            domain: Some(parsed.question.as_str()),
+            ip: None,
+            src: Some(IpAddr::V4(client)),
+            port: self.dns_port,
+            network: crate::rules::Network::Udp,
+        };
+        matches!(
+            rules.decide(&request).map(|rule| &rule.policy),
+            Some(crate::rules::Policy::Direct)
+        )
+    }
+
+    /// Ask upstream and answer with what it said, instead of with an address of our own.
+    ///
+    /// The client's query goes out as it is, so what comes back is an answer to its question
+    /// with its id - and the resolver remembers the addresses that answer names, so a later
+    /// connection to one of them can still be matched against the rules by name.
+    fn forward(&mut self, query: &[u8], to: Ipv4Addr, to_port: u16) -> Option<Vec<u8>> {
+        let now = self.now();
+        let Some(resolver) = self.resolver.as_mut() else {
+            self.refuse(
+                "a name has to be resolved for real, and no resolver is configured".to_string(),
+            );
+            return None;
+        };
+        match resolver.forward(query, now) {
+            Ok(reply) => {
+                let dns = self.pool.dns_address();
+                Some(udp_packet::reply(dns, self.dns_port, to, to_port, &reply))
+            }
+            Err(e) => {
+                self.refuse(format!("the query could not be forwarded: {e}"));
                 None
             }
         }
@@ -280,7 +355,18 @@ impl Claim for Entry {
                 true
             }
             Action::Dns { payload, .. } => {
-                if let Some(answer) = self.answer_from_pool(&payload, client, client_port) {
+                // The rules decide whether this name is one to answer locally. The engine's
+                // answer writer takes a `direct:` flag and the rule manager
+                // (`writePacket:ip:ttl:domain:direct:ruleManager:`), and it keeps an
+                // `alwaysRealIPTrie` for the names that must not be faked: a name a rule routes
+                // DIRECT has to resolve for real, or the direct route would be dialled with an
+                // address this device invented.
+                let answer = if self.routes_direct(&payload, client) {
+                    self.forward(&payload, client, client_port)
+                } else {
+                    self.answer_from_pool(&payload, client, client_port)
+                };
+                if let Some(answer) = answer {
                     self.out.push(answer);
                 }
                 true
@@ -432,6 +518,54 @@ mod tests {
             e.refusals()
         );
         assert_eq!(e.flows(), 0, "and nothing was opened");
+    }
+
+    /// A rule that sends a name out for real keeps it out of the pool.
+    ///
+    /// The engine's answer writer takes a `direct:` flag and the rule manager
+    /// (`writePacket:ip:ttl:domain:direct:ruleManager:`), and it keeps an `alwaysRealIPTrie` for
+    /// the names that must not be faked. `DIRECT` is what fills that index here: a name going
+    /// out through the device's own route has to resolve for real, or the route would be dialled
+    /// with an address this device invented.
+    #[test]
+    fn a_name_a_rule_sends_direct_is_answered_for_real() {
+        let pool = FakeIp::default_range().expect("default");
+        let dns_ip = pool.dns_address();
+        let (resolver, handle) = resolver_answering([203, 0, 113, 7]);
+        let mut e = Entry::new(pool, 53, Some(resolver));
+        e.set_rules(
+            crate::rules::Rules::parse(
+                "DOMAIN,real.example,DIRECT\nDOMAIN,proxied.example,PROXY\n",
+            )
+            .expect("rules"),
+        );
+
+        // The rule sends this one out for real, so the answer is upstream's and the pool never
+        // hands out an address for it.
+        let query = dns::query_a(0x5150, "real.example").expect("query");
+        assert!(e.claim(&from_client(dns_ip, 53, &query)));
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "one answer, from upstream");
+        let payload = udp_packet::parse(&replies[0]).expect("parse").payload;
+        let response = dns::parse(payload).expect("a real answer");
+        assert_eq!(response.addresses(), vec![Ipv4Addr::new(203, 0, 113, 7)]);
+        assert_eq!(e.pool().live(), 0, "nothing was taken from the pool");
+        assert_eq!(
+            e.real_name_for(Ipv4Addr::new(203, 0, 113, 7), e.now()),
+            Some("real.example".to_string()),
+            "and the address is remembered, so a later connection can still be named"
+        );
+
+        // A name a rule sends to the proxy - and one with no rule at all - is answered locally.
+        let query = dns::query_a(0x5151, "proxied.example").expect("query");
+        assert!(e.claim(&from_client(dns_ip, 53, &query)));
+        let replies = e.take_replies();
+        let payload = udp_packet::parse(&replies[0]).expect("parse").payload;
+        let response = dns::parse(payload).expect("a fake answer");
+        let fake = response.addresses()[0];
+        assert!(e.pool().contains(fake), "the pool answered this one");
+        assert_ne!(fake, Ipv4Addr::new(203, 0, 113, 7));
+        handle.join().expect("resolver stub");
     }
 
     /// A responder that answers every A query with one fixed address, built by hand so

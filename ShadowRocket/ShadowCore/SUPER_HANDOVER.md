@@ -305,7 +305,11 @@ ShadowCore/                       # ★ 自研内核
       - ✅ 出货可达：tun 段 `rule=<行>`（可重复、按序；JSON `"rules":[...]`），启动打印 `rules: N loaded` 与不能执行的行；**行本身写错则拒绝启动**（不让设备"无规则地"跑起来）。
       - 验收：`rules.rs` 12 个单测（顺序/标签边界/通配/双栈/端口与网络/组名不折叠/不支持上报/坏行报行号）+ `tunnel::tests::rules_decide_direct_proxy_and_reject_before_anything_is_dialled`——**一个 IP 规则把流直连出去**（记录型 backend 发现自己完全没被用）、**一个域名规则走代理**（记录到的 target 是**域名**而不是伪地址）、**一个规则拒绝**（不拨号、原因里带规则行）。
         - 那个测试里"重试到确实是规则拒的"是刻意的：smoltcp 没有 backlog，listener 换绑期间的连接会被**栈**先拒掉（模块注释早就记了这条）；第一版测试就因此偶发失败——断言运气等于没断言。
-      - ⏭ **U4 仍未做**：四源加载（SQLite/dastrie/MMDB/RULE-SET）、`payload:`、**规则驱动的 DNS 决策**（fake-IP 与否 / 用哪个上游池，这是 U3∩U4 的交界）、UDP 侧规则（现在只接在 TCP accept 上）、分组与测速（§6.20）。
+      - ⏭ **U4 仍未做**：四源加载（SQLite/dastrie/MMDB/RULE-SET）、`payload:`、UDP 侧规则（现在只接在 TCP accept 与 DNS 劫持两处）、分组与测速（§6.20）。
+      - ✅ **🌟 规则驱动的 DNS 决策 + 地址→名字记忆**（本轮）：规范里三个东西合起来指明了这一块 —— 应答写入器带 `direct:` 与 `ruleManager:`（`writePacket:ip:ttl:domain:direct:ruleManager:`）、`alwaysRealIPTrie`（“永远真 IP”的索引）、`DLWDNSContext` 的 DNS 结果缓存。做法：**`DIRECT` 路由的名字不进池，而是把客户端的查询原样转发上游并把真应答交回去**（`Resolver::forward`，带 id 校验）；**并把真应答里的地址→名字记下来**（`Resolver::name_of`，TTL 跟随应答）。
+        - 后半句是前半句能安全存在的原因：名字一旦真解析，连接就带着**真实地址**到达，若不记得它叫什么都，写在名字上的规则会**默默失效**（流量静默走默认路由——看起来没报错那种错）。现在 accept 路径同时查池（伪地址）与 resolver 记忆（真地址），两者都还原成名字再交给规则。
+        - 验收：`a_forwarded_answer_is_remembered_by_address`（TTL 到期后不再记得）+ `a_forwarded_reply_with_the_wrong_id_is_not_accepted`（带别人 id 的应答不会成为答案，也不会被记住——注意 `exchange_udp` 本来就按 id 过滤，`forward` 的校验是第二道锁）+ `a_name_a_rule_sends_direct_is_answered_for_real`（DIRECT 名字得到上游真应答且池子 `live()==0`；PROXY/无规则名字仍由池子回答）+ **`a_connection_to_a_real_address_is_still_matched_by_its_name`**（端到端：DIRECT 名字得到真应答 → 连到那个真地址 → 拒绝原因里是**域名**，且记录型 backend 证明代理没被用）。
+        - 未做且**刻意不发明**：被 REJECT 的名字的查询应该变成什么，规范没记 —— 它仍拿伪地址，在连接处被拒（与之前一致）。
     **性能（§6d + 本轮复测）**：单连接已达/略优于 Xray 且 CPU/GB 更低。**16 连接、同一次运行内、同 cipher（aes-256-gcm）**：
       - `scripts/bench.sh` RUNS=1：direct 1591 / **ShadowCore 453.6（3.07 CPU-s/GB）** / Xray 518.9（2.80）/ sing-box 405.1（3.75）。
       - 同配置 RUNS=3：direct 1238 / ShadowCore 276.9（**11.66**）/ Xray 304.9（8.85）/ sing-box 282.1（11.36）。
@@ -359,6 +363,7 @@ ShadowCore/                       # ★ 自研内核
 - **测试过滤器"撞名"可以故意利用，但必须把数量断言上**：`cargo test <substr>` 会同时命中 `..._go_dns_node` 与 `..._go_dns_node_over_tcp`，于是一次环境变量、一个节点就驱动了两种传输；代价是"只命中一个"也会显示绿——所以 `interop.sh` 里配了 `grep -q '2 passed'`，命中数不对就红。（这条与 §9 里"过滤串会互相撞名"是同一个机制，这里是把撞名变成目的。）
 - **一个永不匹配的规则与一个"没命中"的规则长得一模一样**：规则里最危险的默认不是"匹配错"，而是"静默永不匹配"（GeoIP 没有 MMDB、`extended-matching` 语义未知、端口区间等等）。做法：能实现的按规范实现，语义不明的**解析出来、挂在规则上、由 `unsupported()` 上报**，并在启动时打印——宁可可见地"做不到"，不要不可见地"看起来做到了"。
 - **依赖"谁先拒"的测试等于没断言**：`rules_decide_...` 第一次写完偶发失败，因为 smoltcp 没有 backlog，listener 换绑期间新连接会被**栈**先 RST，测试于是把"栈拒"当成了"规则拒"。修法：把断言收窄到**原因**（`refusals()` 里那条规则行），栈拒掉就重试，直到确实是规则在拒——**竞态要么被隔离，要么被测的是运气**。
+- **写断言前先读那一层已经做了什么**：我写过一条"带错误 id 的应答会被拒"的转发测试，但 `exchange_udp` 本来就按 id 过滤（不是它要的 id 就继续等），于是测试实际等到了超时——**断言了一条永远走不到的路径**。改成断言真实结论（"它没成为答案，也没被记住"），并把"`forward` 的校验是第二道锁"写进注释；**测到一个失败信息里写着 os error 而不是断言本身时，先怀疑断言的前提**。
 - 用 `read_line` 读没有换行的握手横幅会**永久阻塞**（bufio/BufReader 都一样）→ 定长 `read_exact`。
 - `cargo test` 的过滤参数**只接受一个**；多个过滤串要么用不带空格的单一子串，要么改写测试名。
 - RustCrypto 新版 API：`aead::Aead` 是 alloc 版（自带 `Payload{msg,aad}`，tag 后置）、`Nonce/Tag/Key` 都是 `Array` 别名，构造要用 `<&Nonce<C>>::try_from(slice)`（**turbofish 指定引用**，否则推断成按值复制）；`encrypt_in_place_detached` 已 deprecated。

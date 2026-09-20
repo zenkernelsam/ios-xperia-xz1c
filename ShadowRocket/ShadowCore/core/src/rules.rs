@@ -102,7 +102,10 @@ pub struct Rule {
 }
 
 /// A parsed rule file: the lines to try, in order.
-#[derive(Default)]
+///
+/// `Clone` because both sides of the tunnel need the same rules: the accept path decides where a
+/// flow goes, and the DNS path decides whether a name is answered locally at all.
+#[derive(Clone, Default)]
 pub struct Rules {
     lines: Vec<Rule>,
 }
