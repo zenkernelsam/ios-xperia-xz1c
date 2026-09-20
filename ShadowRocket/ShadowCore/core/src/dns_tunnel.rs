@@ -375,12 +375,7 @@ impl Resolver {
 /// The shortest TTL among the answers, which is what governs how long the whole
 /// response may be kept. No answers means no reason to keep it at all.
 fn shortest_ttl(response: &Response) -> u32 {
-    response
-        .answers
-        .iter()
-        .map(|a| a.ttl)
-        .min()
-        .unwrap_or(0)
+    response.answers.iter().map(|a| a.ttl).min().unwrap_or(0)
 }
 
 /// One TCP exchange: the query and the reply are each behind their own two-byte length,
@@ -536,7 +531,12 @@ mod tests {
     ///
     /// The reply is built here by hand rather than with the codec under test, so the
     /// test is not asking the resolver to verify its own output.
-    fn stub(serves: usize, id_delta: i16, addr: [u8; 4], ttl: u32) -> (SocketAddr, thread::JoinHandle<()>) {
+    fn stub(
+        serves: usize,
+        id_delta: i16,
+        addr: [u8; 4],
+        ttl: u32,
+    ) -> (SocketAddr, thread::JoinHandle<()>) {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
@@ -651,10 +651,7 @@ mod tests {
         assert_eq!(ports, vec![1, 2, 3, 4, 5]);
         // A bare push means UDP; the transport still has to survive the ordering, or a
         // pool configured for TCP would quietly be asked over UDP.
-        assert!(ups
-            .order()
-            .iter()
-            .all(|u| u.transport == Transport::Udp));
+        assert!(ups.order().iter().all(|u| u.transport == Transport::Udp));
         ups.push_over(Pool::Fallback, at(6), Transport::Tcp);
         assert_eq!(
             ups.order().pop().expect("an upstream").transport,
@@ -802,7 +799,11 @@ mod tests {
 
         let response = r.resolve(&name, dns::TYPE_A, 0).expect("resolve over tls");
         assert_eq!(response.question, name, "the question came back whole");
-        assert_eq!(response.addresses(), vec![want], "the Go node's answer inside TLS");
+        assert_eq!(
+            response.addresses(),
+            vec![want],
+            "the Go node's answer inside TLS"
+        );
     }
 
     /// The whole path: a query goes out over a real UDP socket, the answer is parsed,
@@ -827,7 +828,9 @@ mod tests {
         let first = r.resolve("cached.test", dns::TYPE_A, 0).expect("first");
         handle.join().expect("stub");
 
-        let again = r.resolve("cached.test", dns::TYPE_A, 59).expect("from the cache");
+        let again = r
+            .resolve("cached.test", dns::TYPE_A, 59)
+            .expect("from the cache");
         assert_eq!(again.addresses(), first.addresses());
 
         // The same resolver cannot reach anything else, which is what proves the
@@ -844,7 +847,10 @@ mod tests {
         r.resolve("brief.test", dns::TYPE_A, 0).expect("first");
         handle.join().expect("stub");
 
-        assert!(r.resolve("brief.test", dns::TYPE_A, 30).is_err(), "the TTL is up");
+        assert!(
+            r.resolve("brief.test", dns::TYPE_A, 30).is_err(),
+            "the TTL is up"
+        );
     }
 
     /// A reply whose id is not the query's is not an answer, and it must not reach the
@@ -853,7 +859,9 @@ mod tests {
     fn a_reply_with_the_wrong_id_is_not_accepted() {
         let (at, handle) = stub(1, 1234, [198, 18, 0, 8], 60);
         let mut r = resolver(at);
-        let e = r.resolve("forged.test", dns::TYPE_A, 0).expect_err("accepted");
+        let e = r
+            .resolve("forged.test", dns::TYPE_A, 0)
+            .expect_err("accepted");
         assert!(e.contains("refused"), "got: {e}");
         assert_eq!(r.cached(), 0, "nothing was cached from it");
         handle.join().expect("stub");
@@ -875,7 +883,9 @@ mod tests {
     #[test]
     fn having_no_upstream_at_all_is_an_error_rather_than_a_silent_answer() {
         let mut r = Resolver::new(Upstreams::new());
-        let e = r.resolve("nowhere.test", dns::TYPE_A, 0).expect_err("no upstream");
+        let e = r
+            .resolve("nowhere.test", dns::TYPE_A, 0)
+            .expect_err("no upstream");
         assert!(e.contains("no upstream"), "got: {e}");
     }
 
@@ -892,10 +902,7 @@ mod tests {
         assert_eq!(parsed.id, 0x4242, "the query's id came back");
         assert_eq!(parsed.question, "ads.example");
         assert_eq!(parsed.addresses(), vec![addr]);
-        assert!(
-            pool.contains(addr),
-            "the answer's address is from the pool"
-        );
+        assert!(pool.contains(addr), "the answer's address is from the pool");
 
         // The reverse direction, which is what a connection on a fake address needs.
         assert_eq!(
@@ -906,16 +913,25 @@ mod tests {
         // Idempotent: the same name does not consume a second address.
         let (again, addr2) = dummy_answer(&mut pool, &query, 60, 0).expect("answer");
         assert_eq!(addr, addr2);
-        assert_eq!(parsed.addresses(), dns::parse(&again).expect("parse").addresses());
+        assert_eq!(
+            parsed.addresses(),
+            dns::parse(&again).expect("parse").addresses()
+        );
         assert_eq!(pool.live(), 1);
     }
 
     #[test]
     fn a_query_with_nothing_to_answer_is_refused() {
         let mut pool = FakeIp::default_range().expect("default");
-        assert!(dummy_answer(&mut pool, &[0u8; 4], 60, 0).is_err(), "no header");
+        assert!(
+            dummy_answer(&mut pool, &[0u8; 4], 60, 0).is_err(),
+            "no header"
+        );
         let root = dns::query_a(1, ".").expect("query");
-        assert!(dummy_answer(&mut pool, &root, 60, 0).is_err(), "the root has no name");
+        assert!(
+            dummy_answer(&mut pool, &root, 60, 0).is_err(),
+            "the root has no name"
+        );
         assert_eq!(pool.live(), 0, "and nothing was allocated trying");
     }
 
@@ -967,6 +983,10 @@ mod tests {
 
         let response = r.resolve(&name, dns::TYPE_A, 0).expect("resolve over tcp");
         assert_eq!(response.question, name, "the question came back whole");
-        assert_eq!(response.addresses(), vec![want], "the Go node's answer over TCP");
+        assert_eq!(
+            response.addresses(),
+            vec![want],
+            "the Go node's answer over TCP"
+        );
     }
 }

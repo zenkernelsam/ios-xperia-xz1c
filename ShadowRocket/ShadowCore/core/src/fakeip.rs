@@ -307,7 +307,11 @@ mod tests {
         assert_eq!(pool.derived(ip("198.18.0.3")), Some(Derived::Gateway));
         assert_eq!(pool.derived(ip("198.18.0.4")), Some(Derived::BlackHole));
         assert_eq!(pool.derived(ip("198.18.0.5")), None, "the pool starts here");
-        assert_eq!(pool.derived(ip("203.0.113.1")), None, "not in the range at all");
+        assert_eq!(
+            pool.derived(ip("203.0.113.1")),
+            None,
+            "not in the range at all"
+        );
 
         assert_eq!(pool.dns_address(), ip("198.18.0.2"));
         assert_eq!(pool.gateway_address(), ip("198.18.0.3"));
@@ -315,7 +319,9 @@ mod tests {
 
         // And the allocator walks past all four, whatever order it is asked in.
         for i in 0..40 {
-            let got = pool.assign(&format!("host{i}.test"), 60, 0).expect("assign");
+            let got = pool
+                .assign(&format!("host{i}.test"), 60, 0)
+                .expect("assign");
             assert_eq!(pool.derived(got), None, "{got} is a reserved address");
         }
     }
@@ -346,8 +352,16 @@ mod tests {
             assert_eq!(pool.domain_of(addr, 0), Some(*name));
             assert_eq!(u32::from(addr), u32::from(pool.base()) + 5 + i as u32);
         }
-        assert_eq!(pool.domain_of(ip("198.18.9.9"), 0), None, "never handed out");
-        assert_eq!(pool.domain_of(ip("203.0.113.1"), 0), None, "not ours at all");
+        assert_eq!(
+            pool.domain_of(ip("198.18.9.9"), 0),
+            None,
+            "never handed out"
+        );
+        assert_eq!(
+            pool.domain_of(ip("203.0.113.1"), 0),
+            None,
+            "not ours at all"
+        );
     }
 
     /// Recycling: a TTL that has passed stops answering, and the slot comes back -
@@ -408,7 +422,9 @@ mod tests {
         assert!(FakeIp::parse("198.18.0.0/24").is_ok());
         assert!(FakeIp::parse("198.18.0.0/29").is_ok(), "three allocatable");
         for bad in ["198.18.0.0/33", "198.18.0.0/31", "198.18.0.0/30"] {
-            let e = FakeIp::parse(bad).err().unwrap_or_else(|| panic!("{bad} accepted"));
+            let e = FakeIp::parse(bad)
+                .err()
+                .unwrap_or_else(|| panic!("{bad} accepted"));
             assert!(!e.is_empty());
         }
         assert!(FakeIp::parse("198.18.0.0").is_err(), "no prefix length");
@@ -446,7 +462,10 @@ mod tests {
         assert!(!is_shadowrocket_v6(&dst), "the tail byte is part of it");
         dst[12] = V6_PREFIX_TAIL;
         dst[11] = b'X';
-        assert!(!is_shadowrocket_v6(&dst), "so is every letter of the prefix");
+        assert!(
+            !is_shadowrocket_v6(&dst),
+            "so is every letter of the prefix"
+        );
         assert!(!is_shadowrocket_v6(&dst[..12]), "and it needs all thirteen");
     }
 }

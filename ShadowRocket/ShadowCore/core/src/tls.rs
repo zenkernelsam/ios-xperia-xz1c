@@ -198,8 +198,7 @@ mod tests {
 
     #[test]
     fn a_missing_certificate_file_is_reported() {
-        let e = pinned_roots("/nonexistent/cert.der")
-            .expect_err("missing");
+        let e = pinned_roots("/nonexistent/cert.der").expect_err("missing");
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
     }
 }

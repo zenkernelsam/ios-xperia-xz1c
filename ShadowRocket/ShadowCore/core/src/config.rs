@@ -500,7 +500,12 @@ mod tests {
             Some("9.9.9.9:53".parse().expect("an address"))
         );
         // Off unless asked for.
-        assert!(parse("tun=10.9.0.2/24\n").unwrap().tun.expect("tun").dns.is_none());
+        assert!(parse("tun=10.9.0.2/24\n")
+            .unwrap()
+            .tun
+            .expect("tun")
+            .dns
+            .is_none());
         // A resolver without a port cannot be dialled, and is reported rather than dropped.
         let e = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1\n").expect_err("refused");
         assert!(e.contains("tun_dns"), "got: {e}");
@@ -541,7 +546,11 @@ mod tests {
         // the *device* refuses it at startup rather than sending a query unsigned.
         let bare = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1:853\ntun_dns_transport=dot\n").unwrap();
         let bare = bare.tun.expect("tun");
-        assert_eq!(bare.dns_transport, DnsTransport::Dot, "parsed, to be refused later");
+        assert_eq!(
+            bare.dns_transport,
+            DnsTransport::Dot,
+            "parsed, to be refused later"
+        );
         assert!(bare.dns_sni.is_none() && bare.dns_cert.is_none());
     }
 
@@ -562,8 +571,8 @@ mod tests {
         // has no rule path, and a config that put one there was asking for something.
         assert!(parse("rule=DOMAIN,a.example,DIRECT\n").is_err());
 
-        let c = parse(r#"{"tun":{"address":"10.9.0.2","rules":["DOMAIN,a.example,DIRECT"]}}"#)
-            .unwrap();
+        let c =
+            parse(r#"{"tun":{"address":"10.9.0.2","rules":["DOMAIN,a.example,DIRECT"]}}"#).unwrap();
         assert_eq!(c.tun.expect("json tun").rules.len(), 1);
     }
 

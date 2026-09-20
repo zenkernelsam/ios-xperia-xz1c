@@ -495,8 +495,14 @@ mod dns_wiring {
             Some("/tmp/ca.der"),
         )
         .expect("installed");
-        assert!(line.contains("dot (sni dot.example"), "the line says how: {line}");
-        assert!(line.contains("pinned /tmp/ca.der"), "and what it pins: {line}");
+        assert!(
+            line.contains("dot (sni dot.example"),
+            "the line says how: {line}"
+        );
+        assert!(
+            line.contains("pinned /tmp/ca.der"),
+            "and what it pins: {line}"
+        );
 
         let (_host, mut tunnel) = tunnel_with(80);
         let line = install_dns(&mut tunnel, None, config::DnsTransport::Udp, None, None)

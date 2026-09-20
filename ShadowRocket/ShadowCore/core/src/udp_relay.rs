@@ -61,7 +61,8 @@ impl Relay {
         let key = destination.key();
         let opened = !self.flows.contains_key(&key);
         if opened {
-            let socket = bind_for(&at).map_err(|e| format!("cannot open a UDP flow to {at}: {e}"))?;
+            let socket =
+                bind_for(&at).map_err(|e| format!("cannot open a UDP flow to {at}: {e}"))?;
             // Connected, so only the destination's datagrams are ever delivered here.
             socket
                 .connect(at)
@@ -271,7 +272,10 @@ mod tests {
         );
 
         // A key nobody opened is not an error, it is an answer of "no such flow".
-        assert!(relay.recv_from("nobody:1:2", &mut buf, 0).expect("no flow").is_none());
+        assert!(relay
+            .recv_from("nobody:1:2", &mut buf, 0)
+            .expect("no flow")
+            .is_none());
         drop(relay);
         let _ = handle.join();
     }
@@ -298,12 +302,7 @@ mod tests {
 
     /// Poll a flow until a datagram arrives or the deadline passes. The loop is the
     /// point: a reply from a real socket is not there the instant the request leaves.
-    fn wait_for(
-        relay: &mut Relay,
-        key: &str,
-        buf: &mut [u8],
-        millis: u64,
-    ) -> Option<usize> {
+    fn wait_for(relay: &mut Relay, key: &str, buf: &mut [u8], millis: u64) -> Option<usize> {
         let deadline = Instant::now() + Duration::from_millis(millis.max(1));
         while Instant::now() < deadline {
             match relay.recv_from(key, buf, 0) {

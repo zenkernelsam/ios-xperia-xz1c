@@ -850,7 +850,10 @@ mod tests {
             }
         }
         assert_eq!(got.len(), 1, "one packet came back: {got:?}");
-        assert_eq!(got[0], answer, "and it is the hook's answer, not the stack's");
+        assert_eq!(
+            got[0], answer,
+            "and it is the hook's answer, not the stack's"
+        );
     }
 
     /// A claimed packet is answered, and the answer goes out through the device.
@@ -884,7 +887,10 @@ mod tests {
 
         let mut buf = [0u8; 2048];
         let n = far.recv_into(&mut buf).expect("the answer came back");
-        assert_eq!(crate::udp_packet::parse(&buf[..n]).expect("parse").payload, b"answer");
+        assert_eq!(
+            crate::udp_packet::parse(&buf[..n]).expect("parse").payload,
+            b"answer"
+        );
     }
 
     /// A hook that declines a packet has to leave it for the stack. An ICMP echo is not

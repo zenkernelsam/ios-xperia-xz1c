@@ -185,8 +185,12 @@ fn kind_of(name: &str) -> Option<Kind> {
         // The spec lists both names for the same question: which of TCP and UDP this is.
         "PROTOCOL" | "NETWORK" => Kind::Network,
         "GEOIP" => Kind::Unsupported("GeoIP needs an MMDB, which this kernel does not ship"),
-        "IP-ASN" => Kind::Unsupported("ASN matching needs an MMDB, which this kernel does not ship"),
-        "USER-AGENT" => Kind::Unsupported("matching needs the request's HTTP layer, which is not here"),
+        "IP-ASN" => {
+            Kind::Unsupported("ASN matching needs an MMDB, which this kernel does not ship")
+        }
+        "USER-AGENT" => {
+            Kind::Unsupported("matching needs the request's HTTP layer, which is not here")
+        }
         "URL-REGEX" => Kind::Unsupported("matching needs the request's URL, which is not here"),
         "RULE-SET" => Kind::Unsupported("loading a rule set is not implemented"),
         "DOMAIN-SET" => Kind::Unsupported("loading a domain set is not implemented"),
@@ -263,19 +267,19 @@ fn parse_line(line: &str) -> Result<Rule, String> {
 fn matches(rule: &Rule, request: &Request<'_>) -> bool {
     let name = rule.arg.as_str();
     match rule.kind {
-        Kind::Domain => request
-            .domain
-            .is_some_and(|d| d.eq_ignore_ascii_case(name)),
+        Kind::Domain => request.domain.is_some_and(|d| d.eq_ignore_ascii_case(name)),
         // A suffix has to end at a label boundary: `example.com` matches `a.example.com`
         // and not `notexample.com`, which a bare `ends_with` gets wrong.
-        Kind::DomainSuffix => request.domain.is_some_and(|d| {
-            d.len() > name.len() && d.as_bytes()[d.len() - name.len() - 1] == b'.'
-                && d[d.len() - name.len()..].eq_ignore_ascii_case(name)
-        }) || request.domain.is_some_and(|d| d.eq_ignore_ascii_case(name)),
-        Kind::DomainKeyword => request.domain.is_some_and(|d| {
-            d.to_ascii_lowercase()
-                .contains(&name.to_ascii_lowercase())
-        }),
+        Kind::DomainSuffix => {
+            request.domain.is_some_and(|d| {
+                d.len() > name.len()
+                    && d.as_bytes()[d.len() - name.len() - 1] == b'.'
+                    && d[d.len() - name.len()..].eq_ignore_ascii_case(name)
+            }) || request.domain.is_some_and(|d| d.eq_ignore_ascii_case(name))
+        }
+        Kind::DomainKeyword => request
+            .domain
+            .is_some_and(|d| d.to_ascii_lowercase().contains(&name.to_ascii_lowercase())),
         Kind::DomainWildcard => request
             .domain
             .is_some_and(|d| wildcard_matches(name, &d.to_ascii_lowercase())),
@@ -315,7 +319,11 @@ fn cidr_matches(ip: IpAddr, spec: &str) -> bool {
             if len > 128 {
                 return false;
             }
-            let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
+            let mask = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - len)
+            };
             (u128::from(ip) & mask) == (u128::from(net) & mask)
         }
         _ => false,
@@ -433,8 +441,16 @@ mod tests {
     /// `HOST-SUFFIX`/`HOST-KEYWORD` are the older spellings of the same two rules.
     #[test]
     fn the_legacy_spellings_are_the_same_rules() {
-        assert!(decide("HOST-SUFFIX,example.com,DIRECT\n", &request(Some("a.example.com"), None)).is_some());
-        assert!(decide("HOST-KEYWORD,ads,DIRECT\n", &request(Some("ads.example"), None)).is_some());
+        assert!(decide(
+            "HOST-SUFFIX,example.com,DIRECT\n",
+            &request(Some("a.example.com"), None)
+        )
+        .is_some());
+        assert!(decide(
+            "HOST-KEYWORD,ads,DIRECT\n",
+            &request(Some("ads.example"), None)
+        )
+        .is_some());
     }
 
     /// An address rule matches an address, and `no-resolve` is kept as a statement about how
@@ -445,7 +461,10 @@ mod tests {
         let inside = request(None, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))));
         let outside = request(None, Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))));
         let (_, line) = decide(text, &inside).expect("inside the range");
-        assert!(line.ends_with("no-resolve"), "the flag travelled with the rule");
+        assert!(
+            line.ends_with("no-resolve"),
+            "the flag travelled with the rule"
+        );
         assert!(decide(text, &outside).is_none());
         assert!(
             decide(text, &request(Some("example.com"), None)).is_none(),
@@ -458,7 +477,10 @@ mod tests {
     /// Both address families, including the alias the spec records.
     #[test]
     fn both_families_are_matched_and_the_alias_works() {
-        let six = request(None, Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))));
+        let six = request(
+            None,
+            Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
+        );
         assert!(decide("IP-CIDR6,2001:db8::/32,PROXY\n", &six).is_some());
         assert!(decide("IP6-CIDR,2001:db8::/32,PROXY\n", &six).is_some());
         let four = request(None, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
@@ -512,8 +534,11 @@ mod tests {
     /// pretending the rule said PROXY.
     #[test]
     fn a_group_name_is_not_collapsed_to_proxy() {
-        let (policy, _) = decide("DOMAIN,example.com,Streaming\n", &request(Some("example.com"), None))
-            .expect("matched");
+        let (policy, _) = decide(
+            "DOMAIN,example.com,Streaming\n",
+            &request(Some("example.com"), None),
+        )
+        .expect("matched");
         assert_eq!(policy, Policy::Named("Streaming".into()));
     }
 
@@ -532,14 +557,20 @@ SCRIPT,%@,PROXY
         assert_eq!(rules.len(), 5, "every line is kept");
         let unsupported = rules.unsupported();
         assert_eq!(unsupported.len(), 4, "got {unsupported:?}");
-        assert!(unsupported.iter().any(|u| u.contains("GEOIP") && u.contains("MMDB")));
+        assert!(unsupported
+            .iter()
+            .any(|u| u.contains("GEOIP") && u.contains("MMDB")));
         assert!(unsupported.iter().any(|u| u.contains("RULE-SET")));
         assert!(
-            rules.decide(&request(Some("cdn.example.com"), None)).is_some(),
+            rules
+                .decide(&request(Some("cdn.example.com"), None))
+                .is_some(),
             "and the line that can be honoured still is"
         );
         assert!(
-            rules.decide(&request(Some("other.example"), None)).is_none(),
+            rules
+                .decide(&request(Some("other.example"), None))
+                .is_none(),
             "nothing fell through to an unsupported rule"
         );
     }
@@ -567,16 +598,20 @@ SCRIPT,%@,PROXY
         assert!(!Rules::parse("IP-CIDR,203.0.113.0/24,DIRECT,no-resolve\n")
             .unwrap()
             .needs_resolve());
-        assert!(!Rules::parse("IP-CIDR6,2001:db8::/32,PROXY,no-resolve\nIP-CIDR,10.0.0.0/8,PROXY,no-resolve\n")
-            .unwrap()
-            .needs_resolve());
+        assert!(!Rules::parse(
+            "IP-CIDR6,2001:db8::/32,PROXY,no-resolve\nIP-CIDR,10.0.0.0/8,PROXY,no-resolve\n"
+        )
+        .unwrap()
+        .needs_resolve());
         // A domain rule never needs one: the name is what it matches on.
         assert!(!Rules::parse("DOMAIN-SUFFIX,example.com,DIRECT\n")
             .unwrap()
             .needs_resolve());
         // And one that cannot be honoured must not drag a lookup along with it.
         assert!(!Rules::parse("GEOIP,CN,DIRECT\n").unwrap().needs_resolve());
-        assert!(!Rules::parse("DEST-PORT,443,DIRECT\n").unwrap().needs_resolve());
+        assert!(!Rules::parse("DEST-PORT,443,DIRECT\n")
+            .unwrap()
+            .needs_resolve());
     }
 
     /// A malformed line is an error that says which one, and a config whose *meaning* is
@@ -587,10 +622,24 @@ SCRIPT,%@,PROXY
             .err()
             .expect("refused");
         assert!(e.starts_with("line 2:"), "got {e}");
-        assert!(Rules::parse("DOMAIN-SUFFIX,example.com\n").is_err(), "no policy");
-        assert!(Rules::parse("DOMAIN-SUFFIX,,DIRECT\n").is_err(), "no argument");
-        assert!(Rules::parse("DOMAIN,a,DIRECT\nDOMAIN,b,PROXY,DIRECT\n").is_err(), "two policies");
+        assert!(
+            Rules::parse("DOMAIN-SUFFIX,example.com\n").is_err(),
+            "no policy"
+        );
+        assert!(
+            Rules::parse("DOMAIN-SUFFIX,,DIRECT\n").is_err(),
+            "no argument"
+        );
+        assert!(
+            Rules::parse("DOMAIN,a,DIRECT\nDOMAIN,b,PROXY,DIRECT\n").is_err(),
+            "two policies"
+        );
         // Comments and blank lines are not rules.
-        assert_eq!(Rules::parse("# nothing here\n\n// nor here\n").unwrap().len(), 0);
+        assert_eq!(
+            Rules::parse("# nothing here\n\n// nor here\n")
+                .unwrap()
+                .len(),
+            0
+        );
     }
 }

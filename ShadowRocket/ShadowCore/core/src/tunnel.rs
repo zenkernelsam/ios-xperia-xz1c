@@ -564,10 +564,14 @@ impl<D: TunDevice> Tunnel<D> {
         let mut request = crate::rules::Request {
             domain: lookup.name.as_deref(),
             ip: lookup.real,
-            src: self.net.tcp(handle).remote_endpoint().map(|ep| match ep.addr {
-                IpAddress::Ipv4(v4) => IpAddr::V4(v4),
-                IpAddress::Ipv6(v6) => IpAddr::V6(v6),
-            }),
+            src: self
+                .net
+                .tcp(handle)
+                .remote_endpoint()
+                .map(|ep| match ep.addr {
+                    IpAddress::Ipv4(v4) => IpAddr::V4(v4),
+                    IpAddress::Ipv6(v6) => IpAddr::V6(v6),
+                }),
             port,
             network: crate::rules::Network::Tcp,
         };
@@ -585,7 +589,10 @@ impl<D: TunDevice> Tunnel<D> {
         };
         let backend = match decision {
             Some(ref rule) if rule.policy == crate::rules::Policy::Reject => {
-                self.refuse(format!("{target} matches {:?}, which rejects it", rule.line));
+                self.refuse(format!(
+                    "{target} matches {:?}, which rejects it",
+                    rule.line
+                ));
                 self.net.tcp(handle).abort();
                 return;
             }
@@ -1678,7 +1685,10 @@ mod tests {
 
         // One: an address rule sends it out through the device's own route, so the origin
         // answers without the proxy having been used at all.
-        let direct = host.connect(40001, SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), origin_port)));
+        let direct = host.connect(
+            40001,
+            SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), origin_port)),
+        );
         drive_until_accepted(&mut tunnel, &mut host, 1, direct);
         host.tcp(direct)
             .send_slice(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
@@ -1809,7 +1819,8 @@ mod tests {
             origin_port,
         );
         tunnel.intercept_udp(upstream, 53);
-        tunnel.set_rules(crate::rules::Rules::parse("DOMAIN,real.example,DIRECT\n").expect("rules"));
+        tunnel
+            .set_rules(crate::rules::Rules::parse("DOMAIN,real.example,DIRECT\n").expect("rules"));
 
         let dns_ip = tunnel
             .udp()
@@ -1853,11 +1864,7 @@ mod tests {
         );
 
         // Now connect to that address, over the same device the query came in on.
-        let mut host = Net::new(
-            peer,
-            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
-            24,
-        );
+        let mut host = Net::new(peer, Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]), 24);
         assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
         let _flow = host.connect(40001, SocketAddr::from((real, origin_port)));
         for _ in 0..200 {
@@ -1962,7 +1969,8 @@ mod tests {
         );
         tunnel.intercept_udp(upstream, 53);
         tunnel.set_rules(
-            crate::rules::Rules::parse("IP-CIDR,203.0.113.0/24,REJECT,no-resolve\n").expect("rules"),
+            crate::rules::Rules::parse("IP-CIDR,203.0.113.0/24,REJECT,no-resolve\n")
+                .expect("rules"),
         );
         let fake = {
             let mut entry = tunnel.udp().expect("installed").lock().expect("lock");

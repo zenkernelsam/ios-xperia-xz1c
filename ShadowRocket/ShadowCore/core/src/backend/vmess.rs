@@ -292,10 +292,8 @@ fn try_decode(r: &mut ReadSide) -> Result<Decoded, String> {
                             compact(&mut r.wire, &mut r.wire_off);
                             return Ok(Decoded::Need);
                         }
-                        let n = u16::from_be_bytes([
-                            r.wire[r.wire_off],
-                            r.wire[r.wire_off + 1],
-                        ]) as usize;
+                        let n = u16::from_be_bytes([r.wire[r.wire_off], r.wire[r.wire_off + 1]])
+                            as usize;
                         r.wire_off += 2;
                         r.awaiting = Some(n);
                         n

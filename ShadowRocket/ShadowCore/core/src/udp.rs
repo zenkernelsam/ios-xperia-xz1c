@@ -147,7 +147,8 @@ impl RejectCache {
     }
 
     pub fn insert(&mut self, key: &str, now: u64) {
-        self.entries.insert(key.to_string(), now.saturating_add(self.ttl));
+        self.entries
+            .insert(key.to_string(), now.saturating_add(self.ttl));
     }
 
     /// Whether this destination is still refused, dropping the entry if it is not.
@@ -244,8 +245,8 @@ pub fn fake_stun_response(probe: &[u8], fake: Ipv4Addr, mapped_port: u16) -> Opt
     out.extend_from_slice(&XOR_MAPPED_LEN.to_be_bytes());
     out.push(0); // reserved
     out.push(0x01); // IPv4
-    // Both halves are XORed with the cookie: the port with its top half, the address
-    // with the whole of it, which is what keeps a middlebox from rewriting them.
+                    // Both halves are XORed with the cookie: the port with its top half, the address
+                    // with the whole of it, which is what keeps a middlebox from rewriting them.
     let cookie = STUN_MAGIC;
     out.extend_from_slice(&(mapped_port ^ (cookie >> 16) as u16).to_be_bytes());
     let raw = u32::from(fake) ^ cookie;
@@ -431,7 +432,10 @@ mod tests {
     /// from different client ports are two flows.
     #[test]
     fn the_session_key_is_the_three_fields_the_engine_names() {
-        assert_eq!(dest("example.test", 443, 51000).key(), "example.test:443:51000");
+        assert_eq!(
+            dest("example.test", 443, 51000).key(),
+            "example.test:443:51000"
+        );
         assert_ne!(
             dest("example.test", 443, 51000).key(),
             dest("example.test", 443, 51001).key(),
@@ -451,8 +455,14 @@ mod tests {
     #[test]
     fn a_flow_is_opened_once_and_then_only_touched() {
         let mut sessions = Sessions::new(30);
-        assert!(sessions.touch(dest("a.test", 53, 4000), 0), "the first packet opens it");
-        assert!(!sessions.touch(dest("a.test", 53, 4000), 1), "the second does not");
+        assert!(
+            sessions.touch(dest("a.test", 53, 4000), 0),
+            "the first packet opens it"
+        );
+        assert!(
+            !sessions.touch(dest("a.test", 53, 4000), 1),
+            "the second does not"
+        );
         assert_eq!(sessions.len(), 1);
         assert!(sessions.get("a.test:53:4000").is_some());
         assert!(sessions.get("a.test:53:4001").is_none());
@@ -470,7 +480,11 @@ mod tests {
         // packet.
         sessions.touch(dest("long.test", 53, 4000), 8);
         assert_eq!(sessions.reap(17), 0, "nine seconds after the last packet");
-        assert_eq!(sessions.reap(18), 1, "ten seconds after it, which is the timeout");
+        assert_eq!(
+            sessions.reap(18),
+            1,
+            "ten seconds after it, which is the timeout"
+        );
         assert!(sessions.is_empty());
     }
 
@@ -529,7 +543,10 @@ mod tests {
         wrong_cookie[4] ^= 0x01;
         assert!(!is_stun_probe(&wrong_cookie), "and so is the cookie");
 
-        assert!(!is_stun_probe(&good[..19]), "a probe is at least twenty bytes");
+        assert!(
+            !is_stun_probe(&good[..19]),
+            "a probe is at least twenty bytes"
+        );
         assert!(!is_stun_probe(b"not a stun packet at all"));
     }
 
@@ -541,8 +558,16 @@ mod tests {
         let fake = Ipv4Addr::new(198, 18, 0, 5);
         let answer = fake_stun_response(&probe(), fake, 51000).expect("answer");
 
-        assert_eq!(answer[..2], STUN_BINDING_SUCCESS.to_be_bytes(), "a success response");
-        assert_eq!(answer[4..8], STUN_MAGIC.to_be_bytes(), "the cookie is echoed");
+        assert_eq!(
+            answer[..2],
+            STUN_BINDING_SUCCESS.to_be_bytes(),
+            "a success response"
+        );
+        assert_eq!(
+            answer[4..8],
+            STUN_MAGIC.to_be_bytes(),
+            "the cookie is echoed"
+        );
         assert_eq!(&answer[8..20], &[0xAA; 12], "and so is the transaction id");
         assert_eq!(answer.len(), 32, "a header and one eight-byte attribute");
 
@@ -560,18 +585,15 @@ mod tests {
     #[test]
     fn a_payload_that_is_not_a_probe_gets_no_fabricated_answer() {
         assert!(fake_stun_response(b"hello", Ipv4Addr::new(1, 2, 3, 4), 1).is_none());
-        assert!(xor_mapped_address(&[0u8; 32]).is_none(), "no attribute there");
+        assert!(
+            xor_mapped_address(&[0u8; 32]).is_none(),
+            "no attribute there"
+        );
     }
 
     /// A packet carrying `payload` from the client to somewhere.
     fn packet(dst: Ipv4Addr, dport: u16, sport: u16, payload: &[u8]) -> Vec<u8> {
-        udp_packet::reply(
-            Ipv4Addr::new(192, 168, 1, 100),
-            sport,
-            dst,
-            dport,
-            payload,
-        )
+        udp_packet::reply(Ipv4Addr::new(192, 168, 1, 100), sport, dst, dport, payload)
     }
 
     fn pool() -> FakeIp {
@@ -588,17 +610,16 @@ mod tests {
         filter.allow(443); // and nothing else, so 3478 is not allowed out
         let mut rejects = RejectCache::new(60);
 
-        let bytes = packet(
-            Ipv4Addr::new(203, 0, 113, 9),
-            3478,
-            40000,
-            &probe(),
-        );
+        let bytes = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
         match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
             Action::Answer(answer) => {
                 let (addr, port) = xor_mapped_address(&answer).expect("a mapped address");
-                assert_eq!(addr, Ipv4Addr::new(203, 0, 113, 9), "the address is the lie");
+                assert_eq!(
+                    addr,
+                    Ipv4Addr::new(203, 0, 113, 9),
+                    "the address is the lie"
+                );
                 assert_eq!(port, 40000, "the port is the client's own");
             }
             other => panic!("expected an answer, got {other:?}"),

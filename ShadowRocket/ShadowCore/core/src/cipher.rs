@@ -1714,14 +1714,22 @@ mod tests {
             let rows: [AeadRow; 6] = [
                 ("shipped    aes-256-gcm reuse", aes256gcm_new, false),
                 ("shipped    aes-256-gcm per-record", aes256gcm_new, true),
-                ("rustcrypto aes-256-gcm reuse", rustcrypto::Aes256GcmCipher::boxed, false),
+                (
+                    "rustcrypto aes-256-gcm reuse",
+                    rustcrypto::Aes256GcmCipher::boxed,
+                    false,
+                ),
                 (
                     "rustcrypto aes-256-gcm per-record",
                     rustcrypto::Aes256GcmCipher::boxed,
                     true,
                 ),
                 ("shipped    chacha20    reuse", chacha20_new, false),
-                ("rustcrypto chacha20    reuse", rustcrypto::ChaCha20Cipher::boxed, false),
+                (
+                    "rustcrypto chacha20    reuse",
+                    rustcrypto::ChaCha20Cipher::boxed,
+                    false,
+                ),
             ];
             for (name, ctor, rebuild) in rows {
                 let Ok(cipher) = ctor(&key) else { continue };

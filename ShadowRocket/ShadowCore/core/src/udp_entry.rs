@@ -593,7 +593,8 @@ mod tests {
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
-            sock.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            sock.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
             if let Ok((n, from)) = sock.recv_from(&mut buf) {
                 let q = &buf[..n];
                 let mut end = 12;
@@ -638,7 +639,10 @@ mod tests {
             is_domain: true,
         }
         .key();
-        let at = e.relay.destination_of(&key).expect("the flow knows where it goes");
+        let at = e
+            .relay
+            .destination_of(&key)
+            .expect("the flow knows where it goes");
         assert_eq!(at.to_string(), "203.0.113.7:443");
         handle.join().expect("resolver stub");
     }
