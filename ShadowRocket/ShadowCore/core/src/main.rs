@@ -27,6 +27,7 @@ mod tls;
 mod tun;
 mod tunnel;
 mod udp;
+mod udp_packet;
 mod udp_relay;
 mod vless;
 mod vmess;
