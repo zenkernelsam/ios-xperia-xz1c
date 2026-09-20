@@ -11,7 +11,7 @@
 
 | 能力 | Windows 原生 | 说明 |
 |---|---|---|
-| `cargo test`（实测 **171 passed / 0 failed / 15 ignored**） | ⚠️ 需先改五处 | 纯 Rust + ring/rustls；但**当前有 5 处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败（另有 2 处只挂 `cargo test`），见下一节 |
+| `cargo test`（实测 **201 passed / 0 failed / 17 ignored**） | ⚠️ 需先改五处 | 纯 Rust + ring/rustls；但**当前有 5 处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败（另有 2 处只挂 `cargo test`），见下一节 |
 | `scripts/smoke.sh`（SOCKS5 + HTTP CONNECT） | ✅ 需要 UNIX shell | 脚本要 `bash` + `python3`；用 WSL2 或 Git Bash |
 | `scripts/tun.sh`（TUN 合同 + 内存 loopback） | ⚠️ 只有 loopback 段 | `tun::open()` 在非 macOS/iOS/Linux/Android 上**明确返回 `Unsupported`**，不是假装成功 |
 | `scripts/interop.sh` 的 SS / 明文 Trojan 段 | ✅ 需要 UNIX shell | 走 `pipe`（见下） |
@@ -29,11 +29,12 @@
 
 判据：`std::os::fd::RawFd` / `AsRawFd` / `libc` 只在 Unix 目标上存在，Windows 要用
 `std::os::windows::io::{RawHandle, AsRawHandle}`，所以**没有 `#[cfg(unix)]`（或 `cfg(target_os = ...)`）保护的用法就是编译错误**。
-下面这份是**按当前源码逐处 grep 核对**过的；行号会随重构漂移，接手时用这一条重新定位：
+
+下面这份已按**当前源码逐处重校**一遍（行号每次重构都会漂：本轮就发现 `Tunnel::raw_fd` 从 154 漂到了 370）。接手时请自己重跑，**并看候选行的上一行有没有 `#[cfg(unix)]`**：
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-grep -rn "RawFd\|libc::" src/ | grep -v cfg
+grep -rn "RawFd\|libc::" src/ | grep -v "cfg(unix)"
 ```
 
 ### A. 会让 `cargo build` 失败（5 处）
@@ -43,21 +44,23 @@ grep -rn "RawFd\|libc::" src/ | grep -v cfg
 | 1 | `src/tun.rs:13` | `use std::os::fd::RawFd;` **无条件导入** | 改成 `#[cfg(unix)]` 导入 + 一个 `cfg(windows)` 别名 |
 | 2 | `src/tun.rs:41`（含 `impl TunDevice for Box<dyn TunDevice>` 的 `raw_fd`，`tun.rs:130`） | `trait TunDevice::raw_fd(&self) -> Option<RawFd>` 无条件 | trait 方法本身要分平台：Windows 应返回**可进等待集的句柄**（Wintun 的读等待事件），而不是 fd |
 | 3 | `src/net.rs:100`、`src/net.rs:392` | `Net` / `TunLink` 的 `raw_fd()` 未 gated | 同上（跟着 trait 走） |
-| 4 | `src/tunnel.rs:154` | `Tunnel::raw_fd()` 未 gated | 同上（原先记的是 120，行号漂了） |
-| 5 | `src/main.rs:200` | `tunnel.wait(10)` —— `wait` / `poll_set` 是 `#[cfg(unix)]`（`tunnel.rs:165`、`tunnel.rs:202`），**调用点却无条件** | 给 `wait` 加一个非 unix 兜底（`thread::sleep` 或 WaitForSingleObject），或把主循环也 gated |
+| 4 | `src/tunnel.rs:370` | `Tunnel::raw_fd()` 未 gated | 同上（本轮从 154 漂到 370） |
+| 5 | `src/main.rs:238` | `tunnel.wait(10)` —— `wait` / `poll_set` 是 `#[cfg(unix)]`（`tunnel.rs:382`、`tunnel.rs:418`），**调用点却无条件** | 给 `wait` 加一个非 unix 兜底（`thread::sleep` 或 WaitForSingleObject），或把主循环也 gated |
 
-第 5 处是本次重审新查出来的，也是最容易漏的一类：**只 gated 了定义、漏了调用点，一样编不过**。
+第 5 处是最容易漏的一类：**只 gated 了定义、漏了调用点，一样编不过**。
 
 ### B. 只在 `cargo test` 时失败（2 处，都不在数据路径上）
 
 | 位置 | 问题 | 修法 |
 |---|---|---|
-| `src/cipher.rs:1659` | AEAD CPU 基准用 `libc::getrusage` / `libc::rusage`（Unix 专有；`libc` 在 Windows 目标上没有这两个符号） | 加 `#[cfg(unix)]` 或换成 Windows 计时 API；它本来就是 `#[ignore]` 的基准 |
-| `src/tunnel.rs:632`（`mod tests`） | 测试用 `tunnel.poll_set()` + `libc::POLLIN` 断言等待集，而该测试模块没有 gated | 给该测试加 `#[cfg(unix)]` |
+| `src/cipher.rs:1660` | AEAD CPU 基准用 `libc::getrusage` / `libc::rusage`（Unix 专有；`libc` 在 Windows 目标上没有这两个符号） | 加 `#[cfg(unix)]` 或换成 Windows 计时 API；它本来就是 `#[ignore]` 的基准 |
+| `src/tunnel.rs:936`（`mod tests`） | 测试用 `tunnel.poll_set()` + `libc::POLLIN` 断言等待集，而该测试**没有** gated | 给该测试加 `#[cfg(unix)]` |
 
 ### C. 已经做对的地方（改的时候不要改坏）
 
-`io_util.rs` 的 `Stream::raw_fd` / `Relay` / `poll_pipe` / `RELAY_BUF` / `interest`、`inbound/mod.rs:89` 的中继分支、`relay_pool.rs` 整个模块（`main.rs:22` gated）、`tls.rs`、`udp_relay.rs`、`backend/{ss,vmess}.rs` 的 `raw_fd`、`tun.rs` 的 `set_nonblocking(fd, on)` —— 这些**都已经带了 `#[cfg(unix)]`**。
+`io_util.rs` 的 `Stream::raw_fd` / `Relay` / `poll_pipe` / `RELAY_BUF` / `interest` / `Relay::state`、`inbound/mod.rs` 的中继分支、`relay_pool.rs` 整个模块（`main.rs:22` gated）、`tls.rs`、`udp_relay.rs`、`backend/{ss,vmess}.rs` 的 `raw_fd`、`tun.rs` 的 `set_nonblocking(fd, on)` —— 这些**都已经带了 `#[cfg(unix)]`**。
+
+**本轮的 U3/U4 新模块没有加重这项**：`rules.rs` / `dns_tunnel.rs` / `udp_entry.rs` 里 `RawFd`/`libc::` 出现 **0 次**（只用了 `TcpStream`/`UdpSocket`/`HashMap` 这类跨平台东西），所以阻塞点数目没有随着工作增加。
 
 两点声明：
 1. 这份清单是**读代码 + 逐处 grep 得出的**，**没有在 Windows 上编译验证过**：`ring` 会为目标平台编译 C/汇编，而本机（macOS）既没有 `x86_64-pc-windows-msvc` / `-gnu` 工具链，也没有 `nasm` / mingw，无法交叉验证（`rustup target list --installed` 为空）。请以你在 Windows 上的第一次 `cargo build` 输出为准。
@@ -158,7 +161,7 @@ cargo build --release   # 应为 0 warning
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-cargo test                  # 期望：171 passed / 0 failed / 15 ignored（数字随测试增减而变）
+cargo test                  # 期望：201 passed / 0 failed / 17 ignored（数字随测试增减而变）
 bash scripts/smoke.sh       # 期望：[smoke] ALL PASS
 bash scripts/tun.sh         # 期望：[tun] ALL PASS（非 root 只跑免权限段）
 bash scripts/interop.sh     # 期望：[interop] ALL PASS（Windows 上 TLS 段会 FAIL，见第 0 节）
@@ -357,7 +360,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-make test          # 期望：cargo 171 passed / 0 failed + smoke / tun / interop 全 ALL PASS
+make test          # 期望：cargo 201 passed / 0 failed + smoke / tun / interop 全 ALL PASS
 cargo build --release   # 期望 0 warning
 ```
 

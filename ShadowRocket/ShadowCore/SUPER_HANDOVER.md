@@ -100,6 +100,16 @@ ShadowCore/                       # ★ 自研内核
 - `f426bcfa` feat(core): the UDP entry, in the order the engine runs its checks
 - `37c52d0c` feat(core): a hook that sees each packet before the stack does
 - `cb314059` feat(core): the entry that acts on the UDP decision
+- `351796bc` feat(core): the UDP entry on the tunnel's poll loop（**U6 接进数据面**：每趟 `entry.service()` + `net.flush_claim()`）
+- `56eda4fc` docs: correct the interop flake to a real defect, with the numbers（把“偶发”量化成真缺陷：pool 2/25 vs pipe 0/8）
+- `0a721def` fix(core): drain a relay until it stops, so a buffered end cannot strand it（**修掉那个挂死**：一次就绪要排空；同时纠正 `relay_pool::enabled()` 的极性——它此前其实一直是默认开启）
+- `397fbe18` feat(core): answer a fake address with the name it stands for, and install the hijack（TCP 侧 fake-IP 反查（`isDomain=1`）+ `tun_dns` 让出货二进制真的装 DNS 劫持）
+- `c546485d` perf(core): thin LTO in release, and an A/B harness that can resolve a change（**体积 2.8M→2.4M**；新增 `scripts/bench-ab.sh`）
+- `e939033a` feat(core): ask a truncated DNS answer again over TCP, and add the TCP transport（**U3 传输：UDP + TCP**，截断重试）
+- `40b42293` feat(core): the rule engine's matching half, wired into the accept path（**U4 起步**：`src/rules.rs` + `rule=` 配置）
+- `d0464759` feat(core): let a rule decide that a name resolves for real, and remember the address（规则驱动 DNS + 地址→名字记忆）
+- `0e583b91` feat(core): let an address rule look the name up, unless it says no-resolve（`no-resolve` 语义 + **体积实测**（Xray 真身 28.4 MiB））
+- `40e5a001` feat(core): resolve over DNS-over-TLS, with the CA pinned（**U3 传输：DoT**）
 - `2354e285` test(interop): read the load before believing a failure（curl 超时 10s→30s + 打印负载）
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
@@ -120,10 +130,11 @@ ShadowCore/                       # ★ 自研内核
   - 同 cipher 比三家是公平的（libsodium 在 M 系列走 armcrypto 汇编，我们走 RustCrypto，须记录差异）；
   - 外挂只能做**归因微基准**（作者自己的 SS AEAD 封装 `sub_10010EA00/EC78` 零外部依赖，可单独调用），整进程外挂不可行（NSExtensionMain + 系统给 utun fd + 厂商 entitlement）。
 
-## 6. ShadowCore v2（Rust）— F1~F9 与 U1/U2 完成，性能收口中（见 §6d）
+## 6. ShadowCore v2（Rust）— F1–F9 已交，U1/U2/U3/U4/U6 已落地；性能与体积都有实测数（§6d / §8）
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
+- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **201 passed / 0 failed / 17 ignored**；`make test` 的 **7 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `dns` / `dot`，另加 `[smoke]` `[tun]` ALL PASS；`cargo build --release` **0 warning**；release 二进制 **2.48 MiB**。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
