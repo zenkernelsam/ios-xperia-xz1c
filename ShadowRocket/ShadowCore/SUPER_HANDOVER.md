@@ -136,7 +136,7 @@ ShadowCore/                       # ★ 自研内核
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
-- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **281 passed / 0 failed / 25 ignored**；`make test` 的 **11 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **2.76 MiB**（含 vendored Lua 5.4 的 ~137 KiB）。
+- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **288 passed / 0 failed / 25 ignored**；`make test` 的 **11 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **4.50 MiB**（Lua ~137 KiB + **bundled SQLite +1.74 MiB**，见 §8 的 U4 条）。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
@@ -265,10 +265,10 @@ ShadowCore/                       # ★ 自研内核
 
 | 门 | 判定 | 证据 / 例外 |
 |---|---|---|
-| **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**281 passed / 25 ignored**）+ smoke + tun + interop 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：F9 的"三内核**真 TUN** 基准"需 root，**未实测**（另有手跑脚本就位）。 |
+| **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**288 passed / 25 ignored**）+ smoke + tun + interop 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：F9 的"三内核**真 TUN** 基准"需 root，**未实测**（另有手跑脚本就位）。 |
 | **G1** U1（SS 全 AEAD）与真实节点互通 | ✅ | `interop.sh` 的 `aes-256-gcm` / `chacha20-ietf-poly1305` 两段，对端是 Go 独立实现；帧层与整机层都断言到 body。 |
 | **G2** U3（DNS/Fake-IP）可用 | ✅（含已列明未做项） | fake-IP 池 + DNS 编解码 + 五池策略 + **真 UDP/TCP/DoT 解析**（`dns`、`dot` 两段）+ TCP accept 侧反查 + 规则驱动的 fake-IP。**未做**：DoH（作者是 H2/H3，缺 HTTP 层）、DoQ（缺 QUIC）、ECH。 |
-| **G3** U4（规则）命中正确 | ✅（含已列明未做项） | 12 个规则单测 + 三个端到端（直连/代理/拒绝命中；真地址仍能按名匹配；`no-resolve` 成对且带查询计数）。**未做**：四源加载、`payload:`、UDP 侧规则、分组与测速。 |
+| **G3** U4（规则）命中正确 | ✅（含已列明未做项） | 规则单测 + 三个端到端（直连/代理/拒绝命中；真地址仍能按名匹配；`no-resolve` 成对且带查询计数）+ **四源里的两源**（小集内存 / 大集 SQLite，阈值左右各一遍差分测试）+ 分组与测速。**未做**：dastrie（预编译格式未记录）、MMDB（无数据库可并发）、`payload:`/`RULE-SET`/`DOMAIN-SET`（行格式未记录）、UDP 侧规则。 |
 | **G4** 三内核基准出数，且"高并发/低内存"不劣于 | ✅ 一半，另一半量具不足 | 出数：同运行内 16 连接 **ShadowCore 453.6 MB/s / 3.07 CPU-s/GB** vs Xray 518.9 / 2.80 vs sing-box 405.1 / 3.75。**内存与体积明确更好**（RSS **5.2 MiB** vs 34.6 / 45.6；二进制 **2.48 MiB** vs 28.4 / 79.9）。**吞吐** ≈ Xray 的 **87%**（略劣），且本轮新量具 `bench-ab.sh` 显示逐轮离散 ~±40%、中位数也压不到 ±10%，所以"更快/更慢 10%"这个量级**目前既証不成也证不伪**——只能报数与口径。 |
 
 一句话：**G0/G1/G2/G3 达成**（每个都附了已列明的未做项），**G4 在"内存与体积"维度达成**、在"吞吐"维度是 87% 且**量具分辨率不足以下结论**。这不是"待办清单"，而是可以在逐条追问下站住的现状声明。
@@ -308,6 +308,11 @@ ShadowCore/                       # ★ 自研内核
       - `Server` 又多了三个字段：**`obfs` / `obfs_host` / `path`**（规范 server 字典里的 `obfs` / `obfsHost` / `path`，JSON 接受 `obfsHost` 别名），配置项 `obfs=` / `obfs_host=` / `path=` 作用于刚落地的 `server=` 行。关键字表里 `http`/`cdn`/`h1`/`httpupgrade`/`tls`/`ssl` 全部**拒绝并说明未实现**，`tls=` 单独出现也拒绝（否则一个“要 TLS”的配置会静默明文上线）。
       - 验收：14 条单元测试（base64 与 accept key 用 RFC 6455 §1.3 **自带向量**；帧头 125/16 位/64 位三种形态与掩码用 §5.7 的向量；升级请求逐行；正文/续帧/掩码/文本帧/保留位/未知 opcode 各自命名拒绝；ping 回 pong 且不进字节流；close 当 EOF；与 `obfs_of` 关键字表 7 条拒绝）。
       - 真机证据（对端 Xray）：`interop.sh` 新增 `=== shadowsocks over websocket（peer: Xray）===`——AES-GCM 记录装在 WS 帧里上去，Xray **自己校验 upgrade 与掩码**、解帧、解密、再拨 `CONNECT` 里的地址，body 回来才算过。**反向验证**：把 `path` 写成 `/nope`，Xray 回 `HTTP/1.1 404 Not Found`、客户端报 `the node did not switch protocols`——说明这一段真的对请求形状敏感，不是空跑。
+    **U4 余（本轮）：四源里的两源** —— `Index`（小集内存）+ `Store`（大集 SQLite），由**规范自己的阈值** `hostCount <= 1023` 选源（§3.1）。
+      - 查的就是规范那条查询：`select ordinal from host where host = ?1 [and kind = ?2] order by ordinal limit 1`，沿名字**逐级去首标签**走（`a.b.example` → `b.example` → `example`）。三点与规范不同、都写进代码：① **不存 `name` 列**（引擎的 `name=hash(fileName)` 是每文件分库，本内核的规则已合成一个有序列表，没有东西会按它过滤）；② **行里存 ordinal 并按它排序**（引擎的答案是它那一行 `value,type`，而这里的答案必须是那一行本身，且一个 host 可以有多条规则，顺序就是文件的语义）；③ **行里存 kind**（`1`=精确/`2`=后缀，就是 dastrie 的节点类型位）——不存就会把 `DOMAIN,other.test` 拿去回答 `host.other.test`，因为一张表把 map 的两个桶合成了一层（**这条是本轮被差分测试当场拓出来的 bug**）。
+      - 验收：**阈值两侧的差分测试**（`both_sources_answer_what_the_scan_answers`：40 轮 × 300 随机规则 × 40 请求，一遍 map、一遍 table，每遍断言 `uses_store()` 与它声称的源一致——否则“跑到了另一个源”会被当成覆盖）；阈值边界（1023 → map 且无文件，1024 → table 且**文件真的存在**，最后一行也要答得出）；文件生命周期（clone 共享同一个库，最后一个持有者 Drop 后文件消失）；**走查步数**（`a.b.host1.example` = 4 步，与 1024 行无关；`localhost` = 1 步）；**store 坏掉时答案不变且失败被计数**（`drop table host` 后仍等于 `scan`，`errors > 0`）；两文件合并跨阈值且按写入序作答；**出货路径可达**（`main.rs` 的 `rules_wiring` 用两个 `rule_file=` 越过阈值，断言二进制自己会落库）。
+      - **代价与口径（同一次 release 跑，`bench_rule_lookup` 的 domain-heavy 列，ns/次决策）**：1k 行 map **≈350**；10k 行 table **≈45,000（每决策约 2 次查询）**；100k 行 table **≈110,000（仍约 2 次）**；同样规模的线性扫描 10k **85,691** / 100k **824,469**。读法：表比扫描快 **1.9×（10k）/ 7.5×（100k）**，而集合长 10×、它的代价只长 **2.4×**——这就是“按标签数而不按集合大小”的证明；但**每查一次比 map 慢两个数量级**，所以 **1023 不是性能交叉点，它是引擎不再把集合放在堆里的那个大小**（原文 `hostCount <= 1023` 是分支条件，不是实测拐点）。启动代价也真：`parse+build` 10k 行 **30.6 ms**、100k 行 **211.9 ms**（map 路径 1k 行 0.9 ms）。
+      - **体积代价诚实记录**：bundled SQLite 使 release 从 **2.76 → 4.50 MiB（+1.74 MiB / +63%）**。试过 `SQLITE_OMIT_*` 等 8 个编译开关，只到 **4.41 MiB（−2%）**，且要依赖构建环境变量（不可复现），所以没采用。bundled 而不是链系统 libsqlite3 的理由与 Cargo.toml 里写的一样：iOS 上 SQLite 是系统动态库（引擎代价≈0），而独立二进制的“和原作者一样 compact”不能让规则查询取决于宿主碰巧装了哪个 SQLite。
     **U3 进度（`f7955e2` → `30d45c0`）**：
       - ✅ ① fake-IP 池 `src/fakeip.rs`：默认 `198.18.0.0/15`（RFC 2544 保留段，不与真实互联网冲突）、`base+{1,2,3,4}` 四个派生地址**保留不可分配**、命中判定 `(mask & addr) == base`、可分配池从 **base+5** 起、域名↔伪地址双向映射 + TTL + 机会式回收、`::ffff:0:%x:%x` 格式化、IPv6 伪地址前缀 = ASCII `"Shadowrocket"` + `0xF0`。
       - ✅ ② DNS 线格式编解码 `src/dns.rs`：作者自研的 12B 头（随机 id、flags 只置 `0x0100`、QDCOUNT=1）、QNAME/QTYPE、压缩指针（带环路保护 → 拒绝而不是空转）、以及 `dummyIpRecordForName:type:` 等价的自答记录。
@@ -537,7 +542,9 @@ ShadowCore/                       # ★ 自研内核
 - **"纯 Rust 实现"不等于"该默认选它"**：AES-GCM 换 ring 后 **2.4×**、ChaCha20 后 **2.2×**（§6d）。判据只能是**同口径实测**，不能是"文档说有硬件后端"——RustCrypto 的 aarch64 后端确实存在、`polyval` 也确有 armv8 分支，但实测就是慢一倍以上。更要注意：`sample` 里看到 `aes::backends::aarch64_aes::*` 这类符号只能说明"硬件后端被选中了"，**不能**推出"所以够快"。
 - **bench 必须每次重建被测二进制**：`bench.sh` 原先是"存在就复用 `target/release/shadowcore`"，改代码后跑 bench 会**静默测旧二进制**（本节两次数字不一致曾差点据此得出错误结论）。现在无条件 `cargo build --release`（增量编译很便宜）。
 - **`cargo fmt` 不是"只格式化我改的文件"**：它会重排整 crate（本次顺手一跑就把 11 个文件、+303/-112 变成未提交改动，`git diff -w` 也看不出来，因为 rustfmt 是**拆行**而不是改空白）。要么跑完单独提一个 `style:` commit，要么别在中途跑——否则下次接手会看到一堆与自己无关的 diff 而不知来源。
-- **字节流上的协议层不能拆成两个线程，而且“写不进去”必须用队列而不是 `Ok(0)`**（WebSocket 本轮）：① 帧是按“一次一帧、整帧掩码”组装的对象，一线程读一线程写会在读到一半时持锁等对方写——与 TLS 同一个死锁，所以 `shareable_across_threads()` 返回 `false`、仍由 `poll_pipe` 驱动；SS 的同一个方法现在**转问它下面的传输**，因为能不能拆是底层的事不是密码层的事。② 帧已经建好放进输出队列之后，写不完**不能**返回 `Ok(0)`（那是“我没收你的数据”），否则调用方重发时会变成**两个同样的帧**；正确的是像 SS/TLS 那样把残留留在队列里、返回已收长度、由 `wants_write()` 告诉 poll 循环还有输出欠着。③ 读侧不能顺手写（回 pong）：那一刻 socket 可能不可写，会卡住整条 flow——pong 拼成帧追加到同一个输出队列，顺序天然正确（部分帧的残尾在前）。④ 升级响应**逐字节读到空行**，否则一次带缓冲的读会把帧流的第一个字节吞掉。
+- **把两张表合成一张，丢的不是性能而是语义**（U4 本轮）：map 把 host 规则存在两个桶里——**精确**桶只在探针**自身名字**上问一次，**后缀**桶沿标签路径逐级问。我第一版把两者塞进一张 `host` 表、每个祖先一条 `where host = ?`，于是 `DOMAIN,other.test` 在探针 `host.other.test` 走到祖辈时被命中，而 `matches()` 当场说它不匹配。两个教训：① **差分测试（新源 vs 旧扫描）是拓这种 bug 的唯一工具** —— 自证的单元测试永远只看“能命中的”，不会看“不该命中的被命中了”；② 规范里那行本来就带 `type`（dastrie 的节点类型位 `1`=精确/`2`=后缀），所以修法不是发明而**把没读的列读回来**。
+- **阈值不一定是性能交叉点，别把规范里的常数当成调优结论**（同一条）：`hostCount <= 1023` 是**分支条件**，实测同口径下 map 每查一次仍比表快两个数量级（≈350 ns vs ≈45,000 ns），表胜在**代价不随集合长**（集合 10×，代价 2.4×）且比线性扫描快 1.9×–7.5×。报告里把两件事分开写：源选择是**规范的**，代价是**实测的**。
+- **字节流上的协议层不能拆成两个线程，而且“写不进去”必须用队列而不是 `Ok(0)`**（WebSocket 上一轮）：① 帧是按“一次一帧、整帧掩码”组装的对象，一线程读一线程写会在读到一半时持锁等对方写——与 TLS 同一个死锁，所以 `shareable_across_threads()` 返回 `false`、仍由 `poll_pipe` 驱动；SS 的同一个方法现在**转问它下面的传输**，因为能不能拆是底层的事不是密码层的事。② 帧已经建好放进输出队列之后，写不完**不能**返回 `Ok(0)`（那是“我没收你的数据”），否则调用方重发时会变成**两个同样的帧**；正确的是像 SS/TLS 那样把残留留在队列里、返回已收长度、由 `wants_write()` 告诉 poll 循环还有输出欠着。③ 读侧不能顺手写（回 pong）：那一刻 socket 可能不可写，会卡住整条 flow——pong 拼成帧追加到同一个输出队列，顺序天然正确（部分帧的残尾在前）。④ 升级响应**逐字节读到空行**，否则一次带缓冲的读会把帧流的第一个字节吞掉。
 - **对比两行数字前先确认它们在比同一件事**：`ring` 原生 API 那一行比出货路径**慢**（1493 vs 2157 MiB/s），因为它每轮多一次 `copy_from_slice` 做 16KiB 拷贝，而出货路径把明文 `to_vec()` 后直接原地封。这种行看似"更有料"，实则是**不同工作量**，已从 bench 里删掉，只留两行同 `Aead::seal_aad` 的口径。
 
 ## 10. 关键证据（PORT_SPEC 索引）

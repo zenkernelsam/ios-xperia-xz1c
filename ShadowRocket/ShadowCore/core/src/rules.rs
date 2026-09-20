@@ -1,15 +1,16 @@
 //! U4: the rule engine's matching half (§3.1 and §6.17 of the port spec).
 //!
-//! The author's `DLWRuleManager` is four indexes behind one lookup: an in-memory table for
-//! small sets, a SQLite suffix walk for large ones, a precompiled dastrie for rule sets, and
-//! an MMDB for GeoIP/ASN. Two of the four need artifacts this kernel does not ship (a compiled
-//! trie, an MMDB), and a third is the database rather than the question - but the first is the
-//! same question this kernel has: *what is the first rule that matches*. `Index` below answers it
-//! by key where a rule can be keyed, and the semantics are still this file's, unchanged: the index
-//! is a lookup plan, not a second meaning.
+//! The author's `DLWRuleManager` is four indexes behind one lookup, and the source is chosen by the
+//! size of the set (§3.1): an in-memory table for small ones, a SQLite suffix walk for large ones, a
+//! precompiled dastrie for rule sets, an MMDB for GeoIP/ASN. **The first two are here.** `Index`
+//! answers a small set by key; `Store` puts a large one in a table and answers it one label at a
+//! time, with the spec's own threshold (`hostCount <= 1023`) choosing between them. What the two
+//! share is the question - *what is the first rule that matches* - and the semantics stay this
+//! file's, unchanged: a source is a lookup plan, not a second meaning. The other two need artifacts
+//! this kernel does not ship (a compiled trie, an MMDB) and are refused rather than approximated.
 //!
-//! Line format, as recorded: `TYPE,ARG[,policy][,no-resolve][,extended-matching]`, with the
-//! policy either `DIRECT`/`PROXY`/`REJECT` or a group's name.
+//! Line format, as recorded: `TYPE,ARG[,policy][,no-resolve][,extended-matching]`, with the policy
+//! either `DIRECT`/`PROXY`/`REJECT` or a group's name.
 //!
 //! Three things the spec records but does not define, and what this does instead of
 //! guessing:
@@ -26,11 +27,31 @@
 //! `FINAL` is not in the spec, so there is no catch-all keyword here: a connection that
 //! matches nothing keeps whatever the caller does by default, which for this kernel is the
 //! configured proxy.
+//!
+//! The spec's other index kinds (`alwaysRealIPTrie`, the MITM and HTTP-host tries, the dastrie that
+//! `saveTrieWithPath:`/`loadTrieAtPath:` loads) are the app's own lookups rather than the rule list's,
+//! so nothing here pretends to cover them.
 
+use rusqlite::Connection;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// How many host rules a document may hold before the set is stored rather than indexed.
+///
+/// This is the spec's threshold, recorded as `hostCount <= 1023` around the branch itself (§3.1), so
+/// it is the engine's number and not a tuning knob invented here. The reason for a threshold at all
+/// is the one that makes it worth having: the map is fast, while a query costs the name's label
+/// count rather than the set's size - so past a certain size the set stops being a heap allocation
+/// that grows with the config.
+///
+/// Only the host rules switch source. The address buckets, the walked run and the line order are the
+/// same either way, which is what lets one test require both sources to answer identically.
+pub const IN_MEMORY_HOSTS: usize = 1023;
 
 /// What a matched rule says to do with a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +159,160 @@ pub struct Rule {
 pub struct Rules {
     lines: Vec<Rule>,
     index: Index,
+    /// The host rules in a table, when there are more of them than a map should hold. `Arc` because
+    /// the two sides of a tunnel hold the same rules and share the one connection.
+    store: Option<Arc<Store>>,
+    /// Where each written line sits in `lines`, by its ordinal. The store answers with an ordinal - it
+    /// holds what was written, not where the plan put it - so this turns that into a position. Built
+    /// only when a store exists, because the small path does not need it.
+    by_ordinal: Vec<usize>,
+}
+
+/// The large-set half: the host rules in a SQLite table, answered one label at a time.
+///
+/// The spec records the query this is (§3.1): `select value,type from host where name=? and
+/// host=? ORDER BY name,host DESC limit 1`, run again for each ancestor of the name until one
+/// answers. Two things about that are deliberately different here, and for one reason: the engine's
+/// store is **per file** (`name` is `hash(fileName)`) and holds **one row per host**, while this
+/// kernel's rules arrive as one ordered list whose ordinals already say which document came first.
+///
+/// - **No `name` column.** A per-file key exists to keep two files' rows apart; here nothing would
+///   ever filter on it, and a column nothing reads is a claim rather than a lookup.
+/// - **The row carries the ordinal, and the query orders by it.** The engine's answer *is* its row
+///   (`value,type`), so one row per host is enough for it. Here the answer is the line itself - the
+///   caller reads its policy and a report quotes its text - and one host may carry several lines,
+///   whose order is the list's own meaning ("the first one written wins"). A stored copy of the
+///   policy would be a second version of the same rule, free to disagree with it.
+///
+/// The walk is the one `decide` makes over the map: the name, then each ancestor, because that is
+/// what makes one row answer a suffix rule. Only *what answers each step* changes, which is what lets
+/// a formal test require the two sources to agree line for line.
+struct Store {
+    /// One connection behind one lock: SQLite's is not shareable, and the rules are read from
+    /// whichever thread is deciding a flow.
+    db: Mutex<Connection>,
+    /// Where the database lives, so the file can go when the last holder does. It is on disk on
+    /// purpose: keeping the rows on the heap would remove the one thing this half is for.
+    path: PathBuf,
+    /// How many steps have been answered, and how many could not be. A count is how a test says the
+    /// store was consulted rather than silently skipped.
+    lookups: AtomicUsize,
+    errors: AtomicUsize,
+}
+
+/// The kind a row is filed under, in the dastrie's own terms (§3.1: a node's type bits are `1` for an
+/// exact name, `2` for a suffix).
+///
+/// The row has to carry it, because one name can be in the table as a whole name, as a suffix, or
+/// both - and the walk asks about a name's ancestors as well as the name itself. Only the name itself
+/// may be answered by an exact rule: `DOMAIN,other.test` must not match `host.other.test`, which is
+/// what the map's two buckets keep apart and what a single `host = ?` would run together.
+const KIND_EXACT: i64 = 1;
+const KIND_SUFFIX: i64 = 2;
+
+impl Store {
+    /// Put the host rules in a table, in a file of this kernel's own making.
+    fn build(rules: &[Rule]) -> Result<Store, String> {
+        let path = unique_path();
+        let mut db = Connection::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        db.execute_batch("create table host (host text not null, kind integer not null, ordinal integer not null);")
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        {
+            // One transaction, and the index built after the rows rather than before: the store is
+            // derived from the document and is rebuilt at every load, so what it must not cost is a
+            // flush - or an index update - per rule.
+            let tx = db.transaction().map_err(|e| e.to_string())?;
+            {
+                let mut insert = tx
+                    .prepare("insert into host (host, kind, ordinal) values (?1, ?2, ?3)")
+                    .map_err(|e| e.to_string())?;
+                for rule in rules {
+                    // The same function that decides what the map would file decides what the store
+                    // holds, kind included: an exact rule is filed under its own name, a suffix rule
+                    // under the suffix, and the kind is what tells the walk which of them may answer.
+                    let (name, kind) = match key_of(rule) {
+                        Some(Key::Exact(name)) => (name.to_ascii_lowercase(), KIND_EXACT),
+                        Some(Key::Suffix(name)) => (name.to_ascii_lowercase(), KIND_SUFFIX),
+                        _ => continue,
+                    };
+                    insert
+                        .execute(rusqlite::params![name, kind, rule.ordinal as i64])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        db.execute_batch("create index host_by_name on host (host, kind, ordinal);")
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Store {
+            db: Mutex::new(db),
+            path,
+            lookups: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
+        })
+    }
+
+    /// The earliest line written for `name` that may answer it. The query is the spec's shape, minus
+    /// its per-file key and with the kind in the selection.
+    ///
+    /// `suffix_only` is the difference between asking about the name itself and asking about one of
+    /// its ancestors: both an exact and a suffix rule may answer the former, only a suffix rule the
+    /// latter.
+    fn get(&self, name: &str, suffix_only: bool) -> Result<Option<usize>, String> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        match self.query(name, suffix_only) {
+            Ok(found) => Ok(found),
+            Err(e) => {
+                // Counted here rather than at the caller, so no path out of this type can fail
+                // without the failure being visible.
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    }
+
+    fn query(&self, name: &str, suffix_only: bool) -> Result<Option<usize>, String> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| "the rule store's lock was poisoned".to_string())?;
+        let sql = if suffix_only {
+            "select ordinal from host where host = ?1 and kind = ?2 order by ordinal limit 1"
+        } else {
+            "select ordinal from host where host = ?1 order by ordinal limit 1"
+        };
+        let mut st = db.prepare_cached(sql).map_err(|e| e.to_string())?;
+        let found = if suffix_only {
+            st.query_row(rusqlite::params![name, KIND_SUFFIX], |row| {
+                row.get::<_, i64>(0)
+            })
+        } else {
+            st.query_row([name], |row| row.get::<_, i64>(0))
+        };
+        match found {
+            Ok(at) => Ok(Some(at as usize)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // The file is this kernel's, so it goes with the rules that made it. A failure here is not a
+        // rule-lookup failure and there is nothing useful to do about it.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A path for one document's store, distinct within the process so two of them cannot collide.
+fn unique_path() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    std::env::temp_dir().join(format!(
+        "shadowcore-rules-{}-{}.db",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 /// Which address a rule is about: the destination or the source.
@@ -230,17 +405,24 @@ fn key_of(rule: &Rule) -> Option<Key<'_>> {
     }
 }
 
-/// Split the lines into the ones that have to be walked and the ones a key can reach, filing the
-/// second group as it goes.
+/// Put the lines in the order the lookup wants them, and choose which source answers the host rules.
 ///
 /// The walked rules are moved to the front on purpose. The walk is the part that still costs its
 /// length, and a walk over a contiguous run is one the prefetcher can help with - with the walked
 /// rules left scattered through a 100k-line array, a keyword-heavy list measured **2x slower** than
 /// the plain scan the index replaced, because every walked rule was a cache miss.
 ///
+/// The source is the spec's decision and it is about size, not taste: at or below `IN_MEMORY_HOSTS`
+/// host rules the map answers, above it the table does (§3.1). Only the host rules move - the address
+/// buckets are filed either way and the line order is untouched - and no rule is ever in both, because
+/// two copies of one rule are two chances to answer differently.
+///
+/// **A failure here is a failure to load the document.** The alternative would be a config that looks
+/// loaded and quietly answers from half its rules.
+///
 /// Called when a document is parsed and again when one is appended to, because appending is a
 /// startup step and a plan that is rebuilt is a plan that cannot drift from its lines.
-fn partition(lines: Vec<Rule>) -> (Vec<Rule>, Index) {
+fn plan(lines: Vec<Rule>) -> Result<Rules, String> {
     let mut walked: Vec<Rule> = Vec::new();
     let mut reachable: Vec<Rule> = Vec::new();
     for rule in lines {
@@ -253,17 +435,44 @@ fn partition(lines: Vec<Rule>) -> (Vec<Rule>, Index) {
     // Where a keyed rule sits once the two runs are together, which is what the index files. Each
     // run keeps the order it was written in, so the positions inside one run ascend with `ordinal`.
     let base = walked.len();
+    let hosts = reachable
+        .iter()
+        .filter(|rule| matches!(key_of(rule), Some(Key::Exact(_) | Key::Suffix(_))))
+        .count();
+    let store = match hosts > IN_MEMORY_HOSTS {
+        true => Some(Arc::new(Store::build(&reachable)?)),
+        false => None,
+    };
     let mut index = Index {
         base,
         ..Index::default()
     };
     for (at, rule) in reachable.iter().enumerate() {
-        if let Some(key) = key_of(rule) {
-            index.file(key, base + at);
+        let Some(key) = key_of(rule) else { continue };
+        // The host rules belong to one source or the other, never both.
+        if store.is_some() && matches!(key, Key::Exact(_) | Key::Suffix(_)) {
+            continue;
         }
+        index.file(key, base + at);
     }
     walked.extend(reachable);
-    (walked, index)
+    // Where each written line ended up, which is how a store's answer becomes a line to return.
+    // Built only when a store answers, because the small path does not need it.
+    let by_ordinal = if store.is_some() {
+        let mut map = vec![0usize; walked.len()];
+        for (at, rule) in walked.iter().enumerate() {
+            map[rule.ordinal] = at;
+        }
+        map
+    } else {
+        Vec::new()
+    };
+    Ok(Rules {
+        lines: walked,
+        index,
+        store,
+        by_ordinal,
+    })
 }
 
 /// An address with everything below `len` cleared, or `None` when `len` is longer than the family
@@ -305,8 +514,8 @@ impl Rules {
             rule.ordinal = lines.len();
             lines.push(rule);
         }
-        let (lines, index) = partition(lines);
-        Ok(Rules { lines, index })
+        let planned = plan(lines)?;
+        Ok(planned)
     }
 
     /// Append another document's rules after these.
@@ -315,7 +524,7 @@ impl Rules {
     /// (`loadWithFileName:` / `loadWithFileName:routingType:`), and this is the merge that
     /// implies: file order is preserved, and an earlier document wins where two of them match,
     /// because that is what a list means here.
-    pub fn append(&mut self, other: Rules) {
+    pub fn append(&mut self, other: Rules) -> Result<(), String> {
         // Both documents arrive partitioned and numbered from zero, so the incoming one is moved
         // past this list's end before the two are put back together: the merge is defined in terms
         // of the order the documents were written in, and that order is what the ordinals carry.
@@ -325,9 +534,9 @@ impl Rules {
             rule.ordinal += base;
         }
         self.lines.append(&mut incoming);
-        let (lines, index) = partition(std::mem::take(&mut self.lines));
-        self.lines = lines;
-        self.index = index;
+        let lines = std::mem::take(&mut self.lines);
+        *self = plan(lines)?;
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -347,22 +556,21 @@ impl Rules {
     /// have matched.
     pub fn decide(&self, request: &Request<'_>) -> Option<&Rule> {
         let probe = Probe::new(request);
-        if self.index.is_empty() {
+        if self.index.is_empty() && self.store.is_none() {
             return self.scan(&probe);
         }
         let mut best: Option<usize> = None;
         if let Some(name) = probe.lower() {
-            best = earliest(best, self.index.exact.get(name));
-            // A suffix rule is filed under the suffix itself, so a probe walks its own label path:
-            // `a.b.example` asks about `a.b.example`, `b.example` and `example`.
-            let mut at = 0;
-            loop {
-                best = earliest(best, self.index.suffix.get(&name[at..]));
-                match name[at..].find('.') {
-                    Some(dot) if at + dot + 1 < name.len() => at += dot + 1,
-                    _ => break,
-                }
-            }
+            best = match &self.store {
+                Some(store) => match self.store_walk(store, name) {
+                    Ok(found) => found,
+                    // A step that could not be answered costs speed and nothing else: the scan needs
+                    // no store and asks the same question. The store counts it as it happens, because
+                    // silently not consulting the store is how a test stops proving anything.
+                    Err(_) => return self.scan(&probe),
+                },
+                None => self.map_walk(name),
+            };
         }
         // One walk over the address buckets: each holds the rules written with one prefix length on
         // one side, so a probe masks itself once per length that is actually in use.
@@ -410,6 +618,47 @@ impl Rules {
         self.scan(&probe)
     }
 
+    /// The label walk over the in-memory map: the name itself, then each ancestor.
+    ///
+    /// A suffix rule is filed under the suffix itself, so `a.b.example` asks about `a.b.example`,
+    /// `b.example` and `example` - and the earliest of everything that answers wins. This is the walk
+    /// the store repeats one query at a time, which is why the two can be held to the same answers.
+    fn map_walk(&self, name: &str) -> Option<usize> {
+        let mut best = earliest(None, self.index.exact.get(name));
+        let mut at = 0;
+        loop {
+            best = earliest(best, self.index.suffix.get(&name[at..]));
+            match name[at..].find('.') {
+                Some(dot) if at + dot + 1 < name.len() => at += dot + 1,
+                _ => break,
+            }
+        }
+        best
+    }
+
+    /// The same walk, asked of the table: one query per label instead of one probe per label.
+    ///
+    /// What comes back is an ordinal, because the store holds what was written rather than where the
+    /// plan put it; `by_ordinal` turns that into a position, which is what `decide` compares and
+    /// returns. A query that fails is the caller's to fall back from, so it is an `Err` and not an
+    /// empty answer: "nothing matched" and "nothing could be asked" must not be the same value.
+    fn store_walk(&self, store: &Store, name: &str) -> Result<Option<usize>, String> {
+        let mut best: Option<usize> = None;
+        let mut at = 0;
+        loop {
+            // The name itself may be answered by an exact or a suffix rule; an ancestor only by a
+            // suffix one. That is the map's two buckets, said as a flag.
+            if let Some(ordinal) = store.get(&name[at..], at > 0)? {
+                best = Some(best.map_or(ordinal, |b| b.min(ordinal)));
+            }
+            match name[at..].find('.') {
+                Some(dot) if at + dot + 1 < name.len() => at += dot + 1,
+                _ => break,
+            }
+        }
+        Ok(best.map(|ordinal| self.by_ordinal[ordinal]))
+    }
+
     /// The walk the index replaced, kept as the answer to "what would the list say on its own".
     ///
     /// `decide` falls back to it if the index ever reaches a line that does not match, and the tests
@@ -423,13 +672,56 @@ impl Rules {
             .min_by_key(|rule| rule.ordinal)
     }
 
-    /// Whether this list has anything a key can reach.
+    /// Whether this list has something a key or a store can reach.
     ///
     /// A test uses it to be sure it is not comparing a scan with a scan, and a list of nothing but
-    /// keywords honestly says no: there is nothing to look up.
+    /// keywords honestly says no: there is nothing to look up. A store counts even when the address
+    /// buckets are empty, because the host rules are being looked up - just not here.
     #[cfg(test)]
     fn is_indexed(&self) -> bool {
-        !self.index.is_empty()
+        !self.index.is_empty() || self.store.is_some()
+    }
+
+    /// Whether the host rules are stored rather than indexed, which is what the threshold decides.
+    ///
+    /// `pub(crate)` because the test for the *shipping* path lives where that path is - a store the
+    /// binary installs is a claim about the binary, so it is asked from its own tests and not only
+    /// from this file's.
+    #[cfg(test)]
+    pub(crate) fn uses_store(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// How many steps the store has answered, and how many it could not.
+    #[cfg(test)]
+    fn store_steps(&self) -> (usize, usize) {
+        match &self.store {
+            Some(store) => (
+                store.lookups.load(Ordering::Relaxed),
+                store.errors.load(Ordering::Relaxed),
+            ),
+            None => (0, 0),
+        }
+    }
+
+    /// The store's file, so a test can ask whether it really is one, and whether it goes away.
+    #[cfg(test)]
+    fn store_path(&self) -> Option<std::path::PathBuf> {
+        self.store.as_ref().map(|store| store.path.clone())
+    }
+
+    /// Take the table away underneath the store, so a test can ask what a store that cannot answer
+    /// does to the answer. Nothing in the kernel calls this.
+    #[cfg(test)]
+    fn break_store(&self) {
+        if let Some(store) = &self.store {
+            store
+                .db
+                .lock()
+                .expect("the store")
+                .execute_batch("drop table host;")
+                .expect("the table is there to drop");
+        }
     }
 
     /// Whether any rule here could match an address that has to be looked up first.
@@ -1007,7 +1299,7 @@ SCRIPT,%@,PROXY
     fn a_later_document_is_appended_after_the_first() {
         let mut rules = Rules::parse("DOMAIN-SUFFIX,example.com,DIRECT\n").expect("the config's");
         let from_file = Rules::parse("DOMAIN,ads.example.com,REJECT\n").expect("the file's");
-        rules.append(from_file);
+        rules.append(from_file).expect("the documents merge");
 
         assert_eq!(rules.len(), 2);
         assert_eq!(
@@ -1087,15 +1379,21 @@ SCRIPT,%@,PROXY
                     cells.push(format!("{:8.0}|{:8.0}", per(indexed), per(scanned)));
                 }
                 println!(
-                    "  {n:>7} rules, parse {parse_ms:7.1} ms, walk {} of {}, indexed {}: {}",
+                    "  {n:>7} rules, parse+build {parse_ms:7.1} ms, walk {} of {}, source {}, {}: {}",
                     rules.index.base,
                     rules.lines.len(),
-                    rules.is_indexed(),
+                    if rules.uses_store() { "table" } else { "map  " },
+                    rules.store_steps().0,
                     cells.join("  ")
                 );
             }
         }
-        println!("  (each cell is indexed|scan, in ns per decision)");
+        println!("  (each cell is looked-up|scanned, in ns per decision; the source changes at");
+        println!(
+            "   {} host rules - §3.1's threshold - so the rows above and below it are not",
+            IN_MEMORY_HOSTS
+        );
+        println!("   the same lookup plan)");
     }
 
     /// A rule list of `n` lines shaped like a real one: the first and last lines are the probes,
@@ -1231,21 +1529,45 @@ SCRIPT,%@,PROXY
         }
     }
 
-    /// The index must not change a single answer.
+    /// Neither source may change a single answer.
     ///
-    /// Random rules and random requests, because the case that breaks an index is the one nobody
+    /// Random rules and random requests, because the case that breaks a lookup plan is the one nobody
     /// thought to write down: an earlier rule it cannot reach, or a later one it thinks is earlier.
-    /// The list is long enough to be indexed and the test asserts that, so it cannot quietly become
+    /// The list is long enough to be looked up and each pass asserts that, so it cannot quietly become
     /// a comparison of a scan with a scan.
+    ///
+    /// Run on both sides of the threshold - the map and the table - because they are two ways of
+    /// answering one question, and a source that answers differently is not a source but a second
+    /// meaning. The pass that means to be the table pads the document past the threshold and says so,
+    /// so a run that silently took the other path cannot pass as coverage.
     #[test]
-    fn the_index_answers_what_the_scan_answers() {
+    fn both_sources_answer_what_the_scan_answers() {
+        answers_are_unchanged(false);
+        answers_are_unchanged(true);
+    }
+
+    /// One pass of the comparison above, on the source it names.
+    fn answers_are_unchanged(want_store: bool) {
+        let source = if want_store { "the table" } else { "the map" };
         let mut seeded = Seeded::new(0x5EED);
         for round in 0..40 {
             let mut text = String::new();
             for _ in 0..300 {
                 text.push_str(&a_line(&mut seeded));
             }
+            // Host rules the probe alphabet never asks about: they move the source and leave the
+            // answers that are being compared alone.
+            if want_store {
+                for k in 0..IN_MEMORY_HOSTS {
+                    text.push_str(&format!("DOMAIN-SUFFIX,pad{k}.example,PROXY\n"));
+                }
+            }
             let rules = Rules::parse(&text).unwrap_or_else(|e| panic!("round {round}: {e}"));
+            assert_eq!(
+                rules.uses_store(),
+                want_store,
+                "round {round}: this pass is about {source}"
+            );
             assert!(
                 rules.is_indexed(),
                 "round {round} would compare a scan with a scan"
@@ -1298,9 +1620,201 @@ SCRIPT,%@,PROXY
                 assert_eq!(
                     rules.decide(&request).map(|rule| rule.line.clone()),
                     rules.scan(&probe).map(|rule| rule.line.clone()),
-                    "round {round}: the index disagreed with the scan for {request:?}"
+                    "round {round}: {source} disagreed with the scan for {request:?}"
                 );
             }
+        }
+    }
+
+    /// `n` host rules, each named after its number, with the policy the caller gives them: two
+    /// documents can then carry the same names under different policies, which is what makes a merge's
+    /// order visible in the answer rather than only in the list.
+    fn hosts_named(n: usize, policy: &str) -> String {
+        let mut text = String::new();
+        for k in 0..n {
+            text.push_str(&format!("DOMAIN-SUFFIX,host{k}.example,{policy}\n"));
+        }
+        text
+    }
+
+    fn hosts(n: usize) -> String {
+        hosts_named(n, "DIRECT")
+    }
+
+    /// A decision asked the way the tunnel asks it.
+    fn asked(rules: &Rules, name: &str) -> Option<String> {
+        let request = request(Some(name), None);
+        rules.decide(&request).map(|rule| rule.line.clone())
+    }
+
+    /// The source is the spec's threshold and nothing else: at 1023 host rules the map answers, at
+    /// 1024 the table does - and only the second of those leaves a file behind.
+    ///
+    /// Both sides are asked the same questions, because the interesting claim is not which source is
+    /// chosen but that the answer does not change with it.
+    #[test]
+    fn the_source_is_chosen_by_the_size_of_the_host_set() {
+        assert_eq!(IN_MEMORY_HOSTS, 1023, "the spec's own threshold");
+
+        let small = Rules::parse(&hosts(IN_MEMORY_HOSTS)).expect("parses");
+        assert!(!small.uses_store(), "at the threshold the map answers");
+        assert!(small.store_path().is_none(), "and there is no file");
+
+        let large = Rules::parse(&hosts(IN_MEMORY_HOSTS + 1)).expect("parses");
+        assert!(large.uses_store(), "one past it the table does");
+        let path = large.store_path().expect("a store has a file");
+        assert!(path.exists(), "the set is on disk: {}", path.display());
+
+        let last = format!("host{}.example", IN_MEMORY_HOSTS - 1);
+        let newest = format!("host{}.example", IN_MEMORY_HOSTS);
+        // A name, and the line that should answer it: `d.host3.example` is answered by its ancestor's
+        // suffix rule, which is what a suffix rule is for and what the walk is for.
+        let cases = [
+            ("host0.example", "DOMAIN-SUFFIX,host0.example,DIRECT"),
+            ("d.host3.example", "DOMAIN-SUFFIX,host3.example,DIRECT"),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                asked(&small, name),
+                Some(expected.to_string()),
+                "the map answered {name}"
+            );
+            assert_eq!(
+                asked(&large, name),
+                Some(expected.to_string()),
+                "the table answered {name}"
+            );
+        }
+        // The far end of the set too, so "it only knows the first few" cannot pass.
+        assert_eq!(
+            asked(&large, &newest),
+            Some(format!("DOMAIN-SUFFIX,{newest},DIRECT")),
+            "the table answered the last row"
+        );
+        assert_eq!(
+            asked(&small, &last),
+            Some(format!("DOMAIN-SUFFIX,{last},DIRECT")),
+            "the map answered the last row"
+        );
+        assert_eq!(asked(&large, "nowhere.example"), None);
+    }
+
+    /// The store is a file, and the file is this kernel's: it goes when the last holder of the rules
+    /// does, rather than leaving one behind per config load.
+    #[test]
+    fn the_stores_file_goes_away_with_the_rules() {
+        let path = {
+            let rules = Rules::parse(&hosts(IN_MEMORY_HOSTS + 1)).expect("parses");
+            let path = rules.store_path().expect("a file");
+            assert!(path.exists());
+            // A clone shares the one database rather than opening a second.
+            let twin = rules.clone();
+            assert_eq!(twin.store_path().as_deref(), Some(path.as_path()));
+            assert!(path.exists(), "still there while both hold it");
+            path
+        };
+        assert!(!path.exists(), "and gone once the last one does");
+    }
+
+    /// The lookup is bounded by the name's labels and not by the set's size - which is the whole
+    /// reason the spec has a threshold at all - and the step count is what makes that checkable
+    /// rather than asserted.
+    #[test]
+    fn the_store_answers_a_label_at_a_time() {
+        let rules = Rules::parse(&hosts(IN_MEMORY_HOSTS + 1)).expect("parses");
+        assert!(rules.uses_store());
+        assert_eq!(
+            asked(&rules, "a.b.host1.example"),
+            Some("DOMAIN-SUFFIX,host1.example,DIRECT".to_string())
+        );
+        let (steps, errors) = rules.store_steps();
+        assert_eq!(errors, 0, "nothing failed");
+        assert_eq!(
+            steps, 4,
+            "the name and its three ancestors, and not the {IN_MEMORY_HOSTS} rows around them"
+        );
+        // A name with no dot at all is one step, and a name that matches nothing is still four.
+        assert_eq!(asked(&rules, "localhost"), None);
+        assert_eq!(rules.store_steps().0, steps + 1, "one label, one query");
+    }
+
+    /// A store that cannot answer changes the cost and not the answer, and the failure is counted:
+    /// a lookup that quietly stopped consulting the store is a lookup whose tests prove nothing.
+    #[test]
+    fn a_store_that_cannot_answer_still_gives_the_right_one() {
+        let rules = Rules::parse(&hosts(IN_MEMORY_HOSTS + 1)).expect("parses");
+        rules.break_store();
+        let request = request(Some("a.b.host7.example"), None);
+        assert_eq!(
+            rules.decide(&request).map(|rule| rule.line.clone()),
+            rules
+                .scan(&Probe::new(&request))
+                .map(|rule| rule.line.clone()),
+            "the scan needs no store, so the answer cannot depend on one"
+        );
+        let (steps, errors) = rules.store_steps();
+        assert!(steps > 0, "the store was tried");
+        assert!(errors > 0, "and its failure was counted, not swallowed");
+    }
+
+    /// Two documents that are each small enough for a map add up to one that is not: the merge has to
+    /// re-decide the source, and the answer has to stay the first document's where they overlap.
+    #[test]
+    fn appending_can_move_the_host_set_into_the_store() {
+        let half = IN_MEMORY_HOSTS / 2 + 1;
+        let mut rules = Rules::parse(&hosts_named(half, "DIRECT")).expect("the config's");
+        assert!(!rules.uses_store(), "half a set is a map");
+
+        // The second document repeats every name the first carries, under another policy, and adds one
+        // of its own - so both the merge's order and the store's reach show up in the answers.
+        let mut text = hosts_named(half, "REJECT");
+        text.push_str("DOMAIN-SUFFIX,late.example,REJECT\n");
+        rules
+            .append(Rules::parse(&text).expect("the file's"))
+            .expect("the documents merge");
+
+        assert_eq!(rules.len(), half * 2 + 1);
+        assert!(rules.uses_store(), "{} host rules is past it", half * 2 + 1);
+        assert_eq!(
+            asked(&rules, "d.host0.example"),
+            Some("DOMAIN-SUFFIX,host0.example,DIRECT".to_string()),
+            "the first document's rule is the earlier one, across the merge and through the store"
+        );
+        assert_eq!(
+            asked(&rules, "d.late.example"),
+            Some("DOMAIN-SUFFIX,late.example,REJECT".to_string()),
+            "and the second document's own name is the second document's"
+        );
+    }
+
+    /// An exact rule is about its own name and no other: an ancestor's exact rule must not answer a
+    /// longer name. That is the one thing a bare `host = ?` per ancestor gets wrong, which is why the
+    /// map keeps two buckets and the store's rows carry their kind.
+    ///
+    /// Both sources are asked, because the claim is about the pair of them, not about the table.
+    #[test]
+    fn an_exact_rule_does_not_answer_a_longer_name() {
+        let mut text = "DOMAIN,other.test,DIRECT\n".to_string();
+        text.push_str(&hosts(IN_MEMORY_HOSTS));
+        let stored = Rules::parse(&text).expect("parses");
+        assert!(stored.uses_store());
+
+        let mut small = "DOMAIN,other.test,DIRECT\n".to_string();
+        small.push_str(&hosts(IN_MEMORY_HOSTS - 1));
+        let mapped = Rules::parse(&small).expect("parses");
+        assert!(!mapped.uses_store());
+
+        for (what, rules) in [("the table", &stored), ("the map", &mapped)] {
+            assert_eq!(
+                asked(rules, "other.test"),
+                Some("DOMAIN,other.test,DIRECT".to_string()),
+                "{what} answers the name the rule names"
+            );
+            assert_eq!(
+                asked(rules, "host.other.test"),
+                None,
+                "{what} answered a longer name with an exact rule"
+            );
         }
     }
 

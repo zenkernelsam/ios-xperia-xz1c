@@ -427,7 +427,11 @@ fn load_rules(tun_cfg: &config::TunConfig, cfg_path: &str) -> Result<rules::Rule
         let text = std::fs::read_to_string(&at).map_err(|e| format!("{}: {e}", at.display()))?;
         let from_file = rules::Rules::parse(&text).map_err(|e| format!("{}: {e}", at.display()))?;
         println!("  rule_file {}: {} rule(s)", at.display(), from_file.len());
-        rules.append(from_file);
+        // A document that cannot be planned is a document that cannot be loaded, and half a rule list
+        // is worse than a refusal: say which file, and stop.
+        rules
+            .append(from_file)
+            .map_err(|e| format!("{}: {e}", at.display()))?;
     }
     Ok(rules)
 }
@@ -535,6 +539,57 @@ mod rules_wiring {
             .err()
             .expect("refused");
         assert!(e.contains("absent.conf"), "got: {e}");
+    }
+
+    /// The shipping path installs the store: this is the same code `-config` runs, so a rule set large
+    /// enough to be stored is a thing the binary can actually reach, not one only the unit tests can.
+    ///
+    /// Two files each under the threshold and together past it also say that the merge re-decides the
+    /// source, which is the case a config with `rule_file=` hits in the wild.
+    #[test]
+    fn a_large_rule_file_is_stored_when_the_config_is_loaded() {
+        let dir = std::env::temp_dir().join(format!("shadowcore-bigrules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+
+        let half = rules::IN_MEMORY_HOSTS / 2 + 1;
+        for (file, prefix, policy) in [("a.conf", "a", "DIRECT"), ("b.conf", "b", "REJECT")] {
+            let mut text = String::new();
+            for k in 0..half {
+                text.push_str(&format!("DOMAIN-SUFFIX,{prefix}{k}.example,{policy}\n"));
+            }
+            std::fs::write(dir.join(file), text).expect("write");
+        }
+        let cfg_path = dir.join("big.txt");
+        std::fs::write(
+            &cfg_path,
+            "tun=10.9.0.2/24\nrule_file=a.conf\nrule_file=b.conf\n",
+        )
+        .expect("write");
+
+        let cfg = config::load(&cfg_path.to_string_lossy()).expect("the config parses");
+        let rules = load_rules(
+            &cfg.tun.expect("a tun section"),
+            &cfg_path.to_string_lossy(),
+        )
+        .expect("loaded");
+        assert_eq!(rules.len(), half * 2);
+        assert!(
+            rules.uses_store(),
+            "{} host rules from two files is past the threshold",
+            half * 2
+        );
+        assert_eq!(
+            rules
+                .decide(&named("x.a0.example"))
+                .map(|rule| rule.line.clone()),
+            Some("DOMAIN-SUFFIX,a0.example,DIRECT".to_string())
+        );
+        assert_eq!(
+            rules
+                .decide(&named("x.b0.example"))
+                .map(|rule| rule.line.clone()),
+            Some("DOMAIN-SUFFIX,b0.example,REJECT".to_string())
+        );
     }
 }
 

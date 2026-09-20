@@ -286,6 +286,9 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     SOCKS5 是 RFC 1928 + RFC 1929（公开标准），作为**客户端**去连别人写的服务端，所以对端那侧配了**账号密码**——这样跳过凭据子协商的实现会被拒，而不是被放过。它需要一个 **`user`** 字段（配置里新增 `user=` / JSON `"user"`，与 `password` 成对）：这不是发明，规范记的引擎 server 对象本来就有它（§3.5 的 `settings={user,password,method}`、§6.5 的 `server.user`）。`tls=true` 会被**明确拒绝**（不把"要 TLS"悄悄降级成明文）。
   - **U5**（传输抽象 / obfs）：**WebSocket**（`ws.rs`，RFC 6455 客户端）已落地并接进 Shadowsocks。两个 Windows 相关的要点：① 它作为 SS 的**内层传输**（规范 §2.8 的层序是“加密→WS 帧→socket”），所以 `SsStream.transport` 从 `TcpStream` 改成了 `Box<dyn Stream>`；② 它 **`shareable_across_threads() == false`**，也就是说 SS+WS 的**中继必须走 `poll_pipe`** —— 而 `poll_pipe` 已经是 `#[cfg(unix)]`，所以这一形态在 Windows 上会落到“精确拒绝”分支（与 Trojan over TLS 同一个原因）。
     未做：`http`/`h1`/`httpupgrade`/simple-obfs `tls`/`ssl` 这些关键字（**明确拒绝并说明**，不静默）；链式多跳仍卡在“链头字节布局未记录”。
+  - **U4**（规则引擎）：匹配半边 + `IP-CIDR`/`DOMAIN-SUFFIX`/关键词/通配/端口/协议、`no-resolve`、分组与测速、以及**四源里的两源**：小集 = 内存 map，大集（`hostCount > 1023`，规范阈值）= **SQLite 表 + 逐标签后缀走查**。
+    **Windows 注意**：本轮的 SQLite 用的是 `rusqlite` 的 **`bundled`** 特性（仓库里编译 C 源码），所以 Windows 上要能构建就**必须有 MSVC 的 C 编译器**（已装 Rust MSVC toolchain 的话通常已具备；注意首次构建会多编译一个 SQLite，约 1–2 分钟，且 release 会大到 **4.50 MiB**（从 2.76 涨上来，+1.74 MiB）——试过 `SQLITE_OMIT_*` 只能拿回 2%，且要依赖构建环境变量，所以没采用）。如果 Windows 侧对体积不可接受，可行的替代是改成链系统 `sqlite3`（体积≈ 0，但构建取决于宿主的 SQLite），这是一个需要拍板的取舍。
+    **未做**：dastrie（预编译格式未记录）、MMDB（无数据库可并发）、`payload:`/`RULE-SET`/`DOMAIN-SET`（行格式未记录）。代价与口径见 `SUPER_HANDOVER.md` §8 的 U4 条。
   - **U3**（伪 IP 池 + DNS）：`fakeip.rs` / `dns.rs` / `dns_tunnel.rs` 已完成，`interop.sh` 的 dns 段
     用 Go 节点的手写应答做真 UDP 解析，并用节点日志（只一条应答）证明第二次询问来自缓存；
     数据面两端都通：UDP:53 在入栈前被认领后**本地自答**，TCP accept 时用 `domain_of` 把伪地址**还原成域名**
@@ -415,7 +418,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-make test          # 期望：cargo 281 passed / 0 failed / 25 ignored + smoke / tun / interop 全 ALL PASS
+make test          # 期望：cargo 288 passed / 0 failed / 25 ignored + smoke / tun / interop 全 ALL PASS
 cargo build --release   # 期望 0 warning
 ```
 
