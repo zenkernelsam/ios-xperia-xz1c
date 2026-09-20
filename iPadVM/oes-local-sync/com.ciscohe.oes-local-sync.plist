@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  作者: ciscohe
+  变更说明: 首次实现 —— 以 root 身份常驻运行 oes_local_sync.py, 负责在虚拟机内部
+            主动发现飞牛 NAS 并幂等维护 /etc/hosts 中的 oes.local 记录。
+  风险说明: 系统级 LaunchDaemon, 以 root 运行, 具备改写 /etc/hosts 的权限。
+            卸载方式见 install.sh 末尾说明。
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ciscohe.oes-local-sync</string>
+
+    <!-- 显式写死系统 python3 绝对路径: launchd 的默认 PATH 不含 /usr/local/bin,
+         靠 shebang + env 查找解释器在守护进程里不够稳。 -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/usr/local/bin/oes_local_sync.py</string>
+    </array>
+
+    <!-- 开机(以及守护进程被拉起时)立即跑一次 -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- 每 5 分钟兜底刷新一次, 应对 NAS 换 IP 而不触发网络变化的情况 -->
+    <key>StartInterval</key>
+    <integer>300</integer>
+
+    <!-- 网络状态变化时(如 Wi-Fi 重连、宿主机切换网络)立刻重跑 -->
+    <key>WatchPaths</key>
+    <array>
+        <string>/Library/Preferences/SystemConfiguration</string>
+    </array>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/oes-local-sync.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/oes-local-sync.log</string>
+</dict>
+</plist>

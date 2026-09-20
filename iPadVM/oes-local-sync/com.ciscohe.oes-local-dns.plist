@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  作者: ciscohe
+  变更说明: 首次实现 —— 常驻运行 oes_local_dns.py, 在 127.0.0.1:53 上权威回答 oes.local
+            并把其余查询转发给上游, 解决自带解析器的应用不读 /etc/hosts 的问题。
+  风险说明: 系统级 LaunchDaemon, 以 root 运行以绑定 53 端口。KeepAlive 表示异常退出会
+            被自动拉起, 因此本服务的健壮性直接影响解析体验; 卸载方式见 install.sh 末尾。
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ciscohe.oes-local-dns</string>
+
+    <!-- 显式写死系统 python3 绝对路径: launchd 的默认 PATH 不含 /usr/local/bin。 -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/usr/local/bin/oes_local_dns.py</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- 常驻服务: 退出后必须立刻拉起, 否则解析会退化 -->
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- 与同步服务错开启动, 减少开机瞬间的竞争 -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/oes-local-dns.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/oes-local-dns.log</string>
+</dict>
+</plist>
