@@ -177,6 +177,16 @@ SIZE_MB=64 RUNS=3 bash scripts/bench.sh
 # 单格：SIZE_MB=64 RUNS=3 CONNS_LIST="16" CIPHER=aes-256-gcm bash scripts/bench.sh
 ```
 
+要判"某个改动到底有没有用"，别用 `bench.sh`（它是对外报告的形状，跨运行噪声可达 40%），用同一次运行内**交替两臂**的量具：
+
+```bash
+# A=基线二进制 B=改动后的二进制；逐轮打印 + 只给比率
+A=/path/baseline B=/path/changed RUNS=8 CONNS=16 bash scripts/bench-ab.sh
+```
+
+它的分辨率有限（实测逐轮吞吐离散 ±40%）：**吞吐类结论在这台 VM 上基本测不出来，能用的是 CPU-s/GB 与 RSS**。
+写报告时把这个边界写上，比给一个漂亮数字可信。
+
 需要 root / 管理员权限、**必须你自己手动跑**的两项（AI 会话跑不了）：
 
 ```bash
@@ -268,6 +278,14 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     `udp_entry` → `Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，已接通并有端到端测试。
 - **性能收口**：入站中继抽出 `io_util::Relay`（`4e32152`）后做共用事件循环（`8740402`），**受控 A/B 测出它更慢**
   （同进程内交替两臂：**pool/poll_pipe = 0.81（1 连接）/ 0.71（16 连接）**）。
+- **16 连接的真实位置（同一次运行内、aes-256-gcm）**：干净一跑是 **ShadowCore 453.6 MB/s / 3.07 CPU-s/GB**，
+  Xray 518.9 / 2.80，sing-box 405.1 / 3.75 —— 即**吞吐 ≈ Xray 的 87%、CPU/GB 高约 10%**，而
+  **RSS 5.2 MiB vs 34.6 MiB**（体积/内存这一维已经赢）。验收门“CPU-s/GB ≤ 11”早已达标。
+  ⚠️ 另一次同配置 RUNS=3 跑出 276.9 MB/s / **11.66 CPU-s/GB**（连 `direct` 基线都从 1591 掉到 1238）：
+  **两次运行唯一一致的是排名**（Xray > ShadowCore ≳ sing-box）。**报告里只写同运行内的比率，别抄绝对值**。
+- **构建形状**：`[profile.release] lto = "thin"` + `codegen-units = 1`（本轮加的，已用 A/B 量具验证）：
+  二进制 **2.8M → 2.4M（−13%）**，**CPU-s/GB 两次 A/B 都更低（0.930 / 0.893）**，吞吐在噪声内不可分。
+  故意不设 `strip`（性能归因靠 `sample` 读符号）与 `panic="abort"`（会改变行为、也会弄坏测试框架的失败报错）。
 - ⚠️ **一个刚改正的、跨 7 个提交的错误**：由于 `relay_pool::enabled()` 的**极性写反**，上面这个"默认不该开"的 pool
   从 `8740402` 起**一直是默认开启的**（不设变量就返回 true），而模块顶部/函数注释/`inbound::relay` 三处都写着"不设=关"。
   影响：出货二进制一直在跑实测更慢的那条形状。已修为 `enabled_from(Option<&str>)` 纯函数 + 测试钉住四种取值。
@@ -308,7 +326,9 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 - **门禁绿 ≠ 功能可达**：`intercept_udp` 曾经**除了 tunnel 自己的测试外没有任何调用者**，于是整条 fake-IP 数据面只在测试里活着，而四个门禁全绿。接手一个"已经实现"的功能时，用 `grep -rn 'fn_name' src/ | grep -v <所属模块>` 查一遍入口有没有 caller。
 - **`sample` 线程转储是"到底哪条路径在跑"的第一手证据**：偶发挂死时 `sample <pid> 1` 的栈里直接写着 `relay_pool::worker → poll`，
   这比"猜是负载"值钱得多——它一次性排除了 TLS / cipher / 握手阻塞这些方向。重现脚本见 `core/target/repro-flake.sh`（调试辅助，已 gitignore）。
-- 完整清单（约 45 条）见 `SUPER_HANDOVER.md §9` —— **接手前请通读那一节**。
+- **“同一配置重复跑”可以差 3.8 倍**：16 连接那一格，一次 RUNS=3 跑出 276.9 MB/s / 11.66 CPU-s/GB，紧接着 RUNS=1 跑出 453.6 / 3.07；连 `direct` 基线都在 1238↔1591 之间摆。⇒ 只引用**同运行内的排名**；看到“比上次差一倍”先查机器负载（`uptime`），别先改代码。
+- **写 A/B 之前先证明量具自己有分辨率**：新量具 `scripts/bench-ab.sh`（交替两臂 + 逐轮打印）一跑就看出**逐轮吞吐离散 ±40%**，于是“比两个构建形状的吞吐”在这台 VM 上不成立；能落地的只有 CPU-s/GB 与 RSS。**先看逐轮序列，再谈中位数**。
+- 完整清单（约 47 条）见 `SUPER_HANDOVER.md §9` —— **接手前请通读那一节**。
 
 ---
 

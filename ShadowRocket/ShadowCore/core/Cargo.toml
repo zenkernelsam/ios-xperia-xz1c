@@ -4,6 +4,21 @@ version = "0.2.0"
 edition = "2021"
 description = "ShadowCore v2 (Rust) - learning kernel; foundation-first"
 
+# Release build shape. Performance and size are acceptance dimensions here, so the
+# two settings that buy both are on: thin LTO lets the cipher/relay/buffer layers
+# inline across the crate boundary they are split along, and one codegen unit gives
+# the optimiser the whole crate to work with instead of sixteen parallel slices.
+#
+# Deliberately NOT set:
+# - `strip`: a profile is how a performance claim gets checked, and stripping the
+#   symbols is how it stops being checkable (see `scripts/bench-ab.sh`).
+# - `panic = "abort"`: it would shave the binary, but it changes behaviour (a
+#   poisoned lock in the relay pool is handled today, and unwinding is what makes
+#   the test harness able to report a failure instead of dying). Not worth the size.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [[bin]]
 name = "shadowcore"
 path = "src/main.rs"

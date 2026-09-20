@@ -294,8 +294,16 @@ ShadowCore/                       # ★ 自研内核
         - 验收（免 root）：`main.rs` 的 `dns_wiring::the_hijack_is_installed_only_when_a_resolver_is_configured`——内存设备对上建 Tunnel，断言装了/没装 UDP entry，并断言那行字。
       - ⏭ **U3 仍未做**：DoT/DoH/DoQ（截断应答需 TCP 重试，代码明确报"未实现"）、ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录按 `RData::Other` 原样保留）。
       - ⏭ 仍未做：中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；UoT。
-    **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
-    → **下一步优先：共用事件循环 —— 已做完并测出"此路不通"**（`4e32152` + `8740402`）。
+    **性能（§6d + 本轮复测）**：单连接已达/略优于 Xray 且 CPU/GB 更低。**16 连接、同一次运行内、同 cipher（aes-256-gcm）**：
+      - `scripts/bench.sh` RUNS=1：direct 1591 / **ShadowCore 453.6（3.07 CPU-s/GB）** / Xray 518.9（2.80）/ sing-box 405.1（3.75）。
+      - 同配置 RUNS=3：direct 1238 / ShadowCore 276.9（**11.66**）/ Xray 304.9（8.85）/ sing-box 282.1（11.36）。
+      - ⇒ **两次运行唯一一致的是排名**（Xray > ShadowCore ≳ sing-box）。连 `direct` 基线都在 1238↔1591 之间摆动，某行 CPU-s/GB 甚至 11.66↔3.07（3.8×）。所以"只可同运行内横比"这一条在 16 连接格上尤其致命——**别引用单次绝对值**（包括我上一轮报的那组 RUNS=3，它是被污染的）。
+      - 干净一跑的真实差距：**吞吐 ≈ Xray 的 87%，CPU/GB 高约 10%**（3.07 vs 2.80），**RSS 5.2 MiB vs 34.6 MiB**（体积/内存这一维已经赢了）。验收门"CPU-s/GB ≤ 11"早已达标（3.07）。
+    ⚠️ **这个量具的分辨率不够，新写了 `scripts/bench-ab.sh`**：同一运行内交替两臂（与 `bench_relay_shapes` 同法），带逐轮打印。实测**逐轮吞吐离散度 ±40%**（A 臂各轮 178–336 MB/s），8 轮中位数也压不到 ±10% ⇒ 在这台 VM 上"再抠 10% 吞吐"**测不出结论**；能判 A/B 的是 **CPU-s/GB 与 RSS**（离散小得多）。要改吞吐类判断，先换量具（比如把 python origin 换成能打满的 origin），再谈优化。
+    **构建形状（本轮，已用 A/B 验证）**：`[profile.release] lto = "thin"` + `codegen-units = 1`。
+      - 二进制 **2.8M → 2.4M（−13%）**；吞吐与基线在噪声内不可分（两次 A/B：0.991 / 0.848——后者就是噪声的样本），**CPU-s/GB 两次都更低：0.930 / 0.893**。⇒ 保留（更省 CPU + 更小）。
+      - 故意**不设**：`strip`（性能归因靠 `sample` 读符号，剥了就不可查）、`panic = "abort"`（会改变行为：现在 pool 的锁中毒是被处理的，且测试框架靠 unwinding 报失败）。
+    **下一步优先：共用事件循环 —— 已做完并测出"此路不通"**（`4e32152` + `8740402`）。
       - ✅ 第一步（纯重构，`4e32152`）：`io_util::Relay` 从 `poll_pipe` 里抽出状态机（`new`/`advance`/`poll_set`/`done`），`poll_pipe` 成为薄包装。
       - ✅ 第二步（worker pool，`8740402`）：`core/src/relay_pool.rs`，含 3 个单测与受控 A/B `bench_relay_shapes`。
       - ❌ **验收不达标，且原因已定位**：要求是 16 连接行 **≥ 430 MB/s 且 CPU-s/GB ≤ 11**；实际 A/B 里 pool 比 `poll_pipe` **慢 29%（16 连接）/ 19%（1 连接）**——不仅不更快，还更慢。所以 pool **理应是** opt-in；但这里当时写错了：`enabled()` 的**极性写反**（不设变量即开启），于是从那以后出货二进制跑的一直是这条更慢的形状，而注释与本文档都写着"默认关闭"。已修：抽成 `enabled_from` 纯函数 + 测试钉住四种取值。
@@ -334,6 +342,8 @@ ShadowCore/                       # ★ 自研内核
 - **开关的"极性"必须有测试钉住**：`relay_pool::enabled()` 原本的实现读起来是"除非显式写 0，否则开启"，而它上面三处注释（模块顶部、函数自身、`inbound::relay`）都写着"不设 = 关闭"。**不设变量正是出货情形**，于是"默认关闭"实际是"默认开启"：被实测慢 19%/29% 的那条形状一直默认在跑，而且**没有任何一条测试会失败**。修法：把策略抽成 `enabled_from(Option<&str>) -> bool` 纯函数，把 `None`/`""`/`"0"`/`"1"` 四种取值钉住。
 - **局部变量名会遮住函数名**：worker 里本来有个 `let mut drain = [0u8; 256]`（唤醒缓冲），新加的 `fn drain(relay)` 在它下面就成了 "call expression requires function"——改名成 `wake_bytes` 即可。
 - **门禁绿 ≠ 功能可达**：`Tunnel::intercept_udp` 曾经**除了 tunnel 自己的测试外没有任何调用者**（`grep -rn intercept_udp src/` 只有定义与测试），于是 DNS 劫持 + fake-IP + TCP 反查整条数据面只在测试里活着，而四个门禁全绿。**接手一个"已经实现"的模块时，先查它的入口有没有 caller**；现在这条由 `main.rs` 的 `install_dns()` 接上，并有免 root 的验收测试。
+- **"同一配置重复跑"在 16 连接那一格可以差 3.8 倍**：一次 RUNS=3 跑出 ShadowCore 276.9 MB/s 且 **11.66 CPU-s/GB**，紧接着 RUNS=1 跑出 453.6 MB/s 且 **3.07**；连 `direct` 基线都在 1238↔1591 之间摆。⇒ ① **只引用同运行内的排名**，跨运行的绝对值（含 CPU/GB）一概不可用；② 看到"某行比上次差一倍"先怀疑机器（`uptime` + 对方会话的负载），别先怀疑代码；③ 想把这种噪声写进报告时，直接说明"本轮量具分辨率不足"比给一个漂亮数字更可信。
+- **写 A/B 之前先证明量具自己有分辨率**：新量具 `scripts/bench-ab.sh`（同一运行内交替两臂 + 逐轮打印）一跑就看出**逐轮吞吐离散 ±40%**，于是"对比两个构建形状的吞吐"这件事在这台 VM 上根本不成立；能落地的结论只能来自离散小的指标（CPU-s/GB、RSS）。**先看逐轮序列，再谈中位数**——只看中位数会把噪声当成结论（也正好解释了为什么 `bench_relay_shapes` 当初要交替两臂）。
 - 用 `read_line` 读没有换行的握手横幅会**永久阻塞**（bufio/BufReader 都一样）→ 定长 `read_exact`。
 - `cargo test` 的过滤参数**只接受一个**；多个过滤串要么用不带空格的单一子串，要么改写测试名。
 - RustCrypto 新版 API：`aead::Aead` 是 alloc 版（自带 `Payload{msg,aad}`，tag 后置）、`Nonce/Tag/Key` 都是 `Array` 别名，构造要用 `<&Nonce<C>>::try_from(slice)`（**turbofish 指定引用**，否则推断成按值复制）；`encrypt_in_place_detached` 已 deprecated。
