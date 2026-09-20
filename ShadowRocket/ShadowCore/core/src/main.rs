@@ -19,6 +19,7 @@ mod fakeip;
 mod h2;
 mod inbound;
 mod io_util;
+mod lua;
 mod net;
 mod queue;
 #[cfg(unix)]

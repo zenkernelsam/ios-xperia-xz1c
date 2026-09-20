@@ -128,7 +128,9 @@ ShadowRocket/
         main.rs      CLI：-version / -gen-config / -config / -tun-selftest / -tun-loopback
         config.rs    JSON + key=value；TunConfig；sni= / cert=
         cipher.rs    AEAD trait、ring 引擎、SS 记录封装、派发表、KAT
-        backend/     mod.rs（28 类型注册表 + build_chain 深度 9）、direct.rs、ss.rs、trojan.rs
+        backend/     mod.rs（28 类型注册表 + build_chain 深度上限 9；**注意：`Chain` 目前是透传**，
+                     真正的多跳需要链头格式，而规范只给了 `writeChainConnectData`/`writeChainAuthData`
+                     两个名字、未给字节布局，所以多跳尚未实现）、direct.rs、ss.rs、trojan.rs
         io_util.rs   Stream/Conn/pipe/poll_pipe + Relay（中继状态机）
         relay_pool.rs  RelayPool（多连接共用事件循环，默认关闭；`SHADOWCORE_RELAY_POOL=1` 开启）
         tls.rs       rustls 封装（钉 CA、同步握手）
@@ -357,8 +359,11 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   （§6.25 的五个：`directInBytes/directOutBytes/proxyInBytes/proxyOutBytes/reject`，原子量，累加在 `Tunnel::service` 真正过字节的地方与 `refuse()`）。入口用的是早就有的“网关地址 :80”分支（§3.3）。
   **默认关门**：引擎的控制报文经 `dlw_decryptedNetworkData` 加密，而规范未描述该层，所以报文会被拒并说明原因；本实现自己的开关 `tun_control=plain` 才能打开（仅用于测试/同机对端）。
   未做：加密本身、`group.read`/`tsnet.read`/`dns.lookup` 的 payload、§6.25 的 SQLite 落库与 wifi/cellular 拆列。
-- **仍未做**：U3 余项（DoH 的 HTTP/2、DoQ、ECH 的 TLS 半边）、U4 的其余部分（SQLite/dastrie/MMDB 三源、`payload:`）、
-  U5 链式传输、中继形态的 UDP（`backendXUDPPacket`/UoT，即“规则要求走代理的 UDP”）、U7 的加密与其余 action、U8 Lua。
+- **U8 Lua 桥（本轮）**：`core/src/lua.rs` —— VM 初始化序列（`luaL_openlibs` → 注册模块 → 注入 `settings={user,password,method}` → 载入并执行脚本）与 §3.5 记的调用 ABI（`f(self,data) -> (code:int, data:string)`，`self` 是 lightuserdata，每次调用后推进一步增量 GC）；**返回值字节相同则复用原缓冲**（`Returned::Same`）。`backend` 模块 13 个函数 + 四个枚举（ADDRESS/PROXY/SUPPORT/RESULT）与 `network`（htons/htonl/ntohs/ntohl）已实现；
+  **未做**：`crypto`/`http` 两个模块（规范只给了函数名、没说算什么，因此**不注册**，调用会 nil 报错）、以及把八个 backend 钩子接到脚本方法名（**规范未记录方法名**）。依赖 `mlua`（vendored Lua 5.4）+ 约 137 KiB。
+- **U5 链式（更正）**：交接里“`build_chain` 深度 9”容易读成多跳可用，实际上 `Chain` 是**透传**（`dial` 直接调内层）；多跳卡在**未记录的链头字节布局**上，如实标为未做。
+- **仍未做**：U3 余项（DoQ；ECH 的 TLS 半边仍待你拍板配置从哪来）、U4 的其余部分（SQLite/dastrie/MMDB 三源、`payload:`）、
+  U5 的**多跳**（卡在未记录的链头字节格式）与 mux、中继形态的 UDP（`backendXUDPPacket`/UoT）、U7 的加密与其余 action、U8 的两个模块与八个钩子。
 - **需要 root、必须你手动跑**：`sudo target/debug/shadowcore -tun-selftest`；以及真 utun 下的三内核对比。
 
 ---
@@ -428,7 +433,7 @@ cargo build --release      # 0 warning
 cd .. && SIZE_MB=64 RUNS=3 bash scripts/bench.sh   # 三家对比（先看 uptime 确认机器是空的）
 ```
 
-**体积这一栏要对等比较（已量准）**：`shadowcore` release **2.48 MiB**（LTO）；`xray` 的真身是
+**体积这一栏要对等比较（已量准，含 Lua 后重测）**：`shadowcore` release **2.62 MiB**（LTO；其中 vendored Lua 5.4 约占 **137 KiB** —— 作者引擎本身就带 Lua 后端，所以这是对等比较而不是额外开销）；`xray` 的真身是
 `/opt/homebrew/Cellar/xray/26.3.27/libexec/xray` = **28.4 MiB**（`/opt/homebrew/bin/xray` 只是 163B 的 bash 包装，别拿它比）；
 `sing-box` **79.9 MiB**。即我们分别是 1/11.5 与 1/32。口径两点：Xray 另带 `geoip.dat` 19M + `geosite.dat` 10M 数据文件，
 而**我们零数据文件**（GeoIP/ASN 本就未做）；16 连接时 RSS **5.2 MiB vs 34.6 / 45.6 MiB**。

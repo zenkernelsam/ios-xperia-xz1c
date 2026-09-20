@@ -136,7 +136,7 @@ ShadowCore/                       # ★ 自研内核
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
-- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **201 passed / 0 failed / 17 ignored**；`make test` 的 **7 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `dns` / `dot`，另加 `[smoke]` `[tun]` ALL PASS；`cargo build --release` **0 warning**；release 二进制 **2.48 MiB**。
+- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **240 passed / 0 failed / 22 ignored**；`make test` 的 **9 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo build --release` **0 warning**；release 二进制 **2.62 MiB**（含 vendored Lua 5.4 的 ~137 KiB）。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
@@ -342,6 +342,14 @@ ShadowCore/                       # ★ 自研内核
           - `=== doh-h2 ===`：三条不同名字的查询 → 节点侧日志证明**三条请求来自同一个客户端地址**且 `proto HTTP/2.0`（比“数连接”强：探活连接会自己占一条），`interop.sh` 断言 3 条请求 + 1 个地址 ✓（另断言 `doh_connections()==1`）。
           - 回退：拿那个**不声明任何协议的 DoT/DoH 单端口节点**当对端 → 同一套代码退成 HTTP/1.1 并把名字解出来 ✓。
         - 坑（已写进 §9）：第一版的回退**从未发生** —— 因为 **rustls 不把 ALPN 协商成功当作握手成功的条件**（服务器不回 ALPN 时握手照样通过），于是我把 h2 前言发给了一个 HTTP/1.1 服务器，对端的反应是 `refused a request line "PRI * HTTP/2.0"`。修法是**把 `alpn_protocol()` 读回来校验**（`TlsStream::alpn()` 就是为此加的）。
+      - ✅ **U8 Lua 桥（本轮）**：规范 §3.5 把这一块记得**最细**（连“调用 ABI”里每条 `lua_*` 调用、返回值的字节复用、每次调用推进一次 `LUA_GCSTEP` 都写了），所以它是剩余项里**唯一能在有强证据的前提下落地**的一项。本轮实现 `lua.rs`：
+        - **初始化序列照录**：`luaL_newstate`+`luaL_openlibs`（mlua 的 `Vm::new`）→ 注册模块 → 注入全局 `settings={user,password,method}` → 载入并执行脚本文件 ✓；
+        - **调用 ABI 照录**：`f(self, data) -> (code:int, data:string)`；`self` 是 **lightuserdata**（`backend` 模块的函数就是把它转回上下文用的 —— 引擎就是这么设计的），数据作为字符串传入，取整型 code 与字符串 data 两个返回；**返回值与传入字节逐字节相同时复用原缓冲**（`Returned::Same`，这正是引擎避免多一次拷贝的原因）；每次调用后 `gc_step()` 一次（对应 `lua_gc(LUA_GCSTEP,0)`）✓；
+        - **`backend` 模块 13 个函数**（set/get_flags、set/get_counter、get_uuid、get_proxy_type、get_address_{type,host,bytes,port}、get_method_bytes、get_password_bytes、write、free、debug）+ **四个枚举的精确取值**（ADDRESS/PROXY/SUPPORT/RESULT）+ **`network`**（htons/htonl/ntohs/ntohl）✓。
+        - **明确不做的两件（都写明理由）**：（1）**不注册 `crypto`/`http`** —— 规范只给了函数名（`pseudo_bytes`/`add`/`seed`/`key.generate`/`cert.verify_pem`…）而没说它们算什么、返回什么，编一个会“能跑但含义不同”，所以脚本调用它们会**在 nil 上报错**；（2）**不接八个 backend 钩子** —— 引擎在连接的八个时点调脚本，但那八个**方法名未被记录**，所以 `Lua` 节点类型无法从它们构造出来，本文件不假装可以。
+        - 验收：11 条测试用**真脚本**跑通 ABI 两侧（两参两返回、code 原样、复用与不复用、`settings` 注入、`backend` 读上下文/写 bytes/记 debug/写 flags 与 counter 被读回、枚举值断言、`network` 字节序、缺方法报错、非函数报错、语法错在建 VM 时带文件名拒绝、脚本抛错、未注册模块报 nil）✓。
+        - 代价：`mlua`（vendored Lua 5.4）使 release 二进制 **2.49 → 2.62 MiB（+137 KiB）** —— 作者引擎本身带 Lua 后端，所以这是对等比较而不是额外开销。
+      - ✅ **U5 链式：一处文档更正（本轮查证）**：交接里“`build_chain`（深度 9）”容易被读成“多跳可用”，实测 `Chain` 只是**透传**（`dial` 直接调内层，只带深度上限与 `forward` 标志的检查 ✓）。真正的多跳需要**链头**（`writeChainConnectData`/`writeChainAuthData`），而规范**只给了这两个名字、没给字节布局** —— 所以多跳属“未记录格式卡住”，如实标为未做，不再含糊。
       - ✅ **HTTP/2 的帧与 HPACK（上一轮）**：这是上一轮推迟过的“重东西”，规范里对应 `DLWHTTP2UpstreamConnection` / `DLWHTTP2H1ConnectionWrapper` / `DLWMuxSession`（§6.7/§6.16），它同时服务两件事 —— DoH 的推荐形态（RFC 8484 §5.2 的论据就是并行与头压缩）与 U5 的 mux 底座。本轮先把**层本身**做出来：`h2.rs` = 连接前言 + SETTINGS 交换（含 ACK）+ 单流请求/响应（HEADERS/DATA/CONTINUATION/WINDOW_UPDATE/PING/GOAWAY/RST_STREAM，补白与优先级字段都处理）+ HPACK（RFC 7541）。
         - **两张表不是手抄的**：61 条静态表与 257 条 Huffman 码由 `scripts/gen_hpack_tables.py` 从 RFC 7541 正文（附录 A/B）**生成后注入 `h2.rs` 的标记区**，脚本留在仓库里、可对下载来的 RFC 重跑；脚本的自检用的就是 RFC 正文里用文字给过的两条（`/` = 0x18/6 位、EOS = 0x3fffffff/30 位）。
         - **证据是 RFC 自己的向量**：C.1.1–C.1.3（整数编码，含前缀跨界）、C.2.1–C.2.4（indexed / with indexing / without indexing / never indexed）、**C.3.1 与 C.3.2**（第二条用 `0xbe` 指向第一条填进去的动态表项 —— 所以它证明动态表在两条之间真的活着）、**C.4.1**（Huffman 请求）与 **C.6.1**（Huffman 响应，动态表长到 4 条）。9 条测试里 8 条是这些外部向量；唯一自己写的编码往返测试一上来就拓出一个真 bug（名字用索引时多写了一个占位字节），已修。
