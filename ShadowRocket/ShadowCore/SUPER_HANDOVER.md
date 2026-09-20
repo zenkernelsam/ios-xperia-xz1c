@@ -94,6 +94,9 @@ ShadowCore/                       # ★ 自研内核
 - `702252a` feat(core): the DNS wire codec, written the way the engine writes it
 - `16af378` feat(core): the DNS tunnel's policy half - pools, cache and the fake-IP answer
 - `30d45c0` feat(core): a real DNS resolution through the Go node, and the gate for it
+- `173b27d` feat(core): the UDP path's bookkeeping - sessions, rejects and the STUN answer（**U6 起步**）
+- `503ca072` feat(core): one connected, non-blocking UDP socket per flow
+- `2354e285` test(interop): read the load before believing a failure（curl 超时 10s→30s + 打印负载）
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
@@ -271,6 +274,11 @@ ShadowCore/                       # ★ 自研内核
       - ✅ ③ 策略层 `src/dns_tunnel.rs`：五个上游池的引擎顺序、真实 UDP 交换（先 connect 再收，只接受本查询的 id）、按**最短 TTL** 的缓存、伪造应答 + 反查（`name_for`）。
       - ✅ ④ 互通段：`interop.sh` 的 `=== dns ===` 用 Go 节点的**手写 DNS 应答**做真 UDP 解析，且节点日志只有**一条**应答 → 证明第二次询问来自缓存。
       - ⏭ **U3 尚未做**：DoT/DoH/DoQ（现只有 UDP；截断应答需 TCP 重试，代码里明确报"未实现"而不是给半条答案）；ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录目前按 `RData::Other` 原样保留未解析）；**接进数据面**（tunnel 拦截 UDP:53 用 fake-IP 自答 + 用 `domain_of` 把到达伪地址的连接还原成域名）——这需要先补 UDP 路径（U6）。
+    **U6 进度（`173b27d` + `503ca072`）**：
+      - ✅ 会话表 `src/udp.rs`：键 = `host:port:sport`（与作者的 `relayKeyWithHost:port:sport:` 一致：**含客户端源端口，不含客户端地址**，因为隧道后面只有一个客户端）+ 空闲超时回收；`rejectCache`（带 TTL 的记忆，避免客户端重试时每包重复匹配规则）；端口白名单（`allowPorts` 那一半，规则管理器那半属 U4）。
+      - ✅ **伪造 STUN 应答**：`proto == 0x2112A442` 且 `type == 7168` → 回一个 Binding Success，mapped address 给**伪地址**（XOR 后上线），让探测者拿不到真实地址——这是作者防 NAT 探测的做法。
+      - ✅ 每流一个 **connected + 非阻塞** 的 UDP socket `src/udp_relay.rs`：connected 让内核替我们丢掉其他来源的数据报（UDP 没有握手，这是它唯一能白拿的过滤）；非阻塞 + 暴露 `raw_fd` 让**同一个 poll 循环**既能驱动 UDP 也能驱动 TCP；由会话表按空闲超时关闭（UDP 没有 FIN，没人会替我们关）。
+      - ⏭ **U6 尚未做**：① **接进数据面**（从 smoltcp 取 UDP 包 → fake-IP 反查域名 → 查会话/开流 → 把回包写成回客户端的 UDP 包）——这是 U3 数据面集成的前提；② 中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；③ UoT。
     **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
     → **下一步优先：共用事件循环 —— 已做完并测出"此路不通"**（`4e32152` + `8740402`）。
       - ✅ 第一步（纯重构，`4e32152`）：`io_util::Relay` 从 `poll_pipe` 里抽出状态机（`new`/`advance`/`poll_set`/`done`），`poll_pipe` 成为薄包装。
@@ -325,6 +333,7 @@ ShadowCore/                       # ★ 自研内核
   - **长度前缀两处语义不同**。body chunk 的长度前缀计的是**密封长度**（含 16B tag），而响应头的长度记录计的是**明文长度**；两者帧形一样但含义不同。写错后者会让节点在第一个 body chunk 到达时就关连接，客户端只看到“零字节 EOF”。
   - 配套证据手段（可复用）：能被外部向量钉住的就钉住（AES 单块用 FIPS-197、cmdKey 用 Python hashlib、FNV-1a 用 Python 按公开定义算、KDF 用 Go 标准库 HMAC）；**钉不住的（地址序、长度前缀）只能靠独立对端**。
 - **fake-IP 的四个派生地址不能当普通地址分配**（§2.6）：作者把 `base+{1,2,3,4}` 分别留给（未命名）/ DNS / 网关(控制通道) / 黑洞，所以可分配池从 **base+5** 开始。把 base+1 当第一个可分配地址会直接撞上引擎自己的特殊用途地址。另两条同源细节：命中判定是 `(mask & addr) == base`，**range 的 base 若带主机位必须先用掩码截断**（否则永不命中）；最小可用前缀是 **/29**（8 个地址 = base + 四个派生 + 三个可分配），再小就没有池了。
+- **`interop.sh` 的全路径检查对机器负载敏感，失败先看 `uptime` 再复跑**：它用 curl 加超时驱动整条链路，机器在跑别人（或你另一个会话）的跑分时会踩线，报 `curl: (28) ... with 0 out of 17 bytes received`；而 Go 节点日志会显示 `client salt: EOF`——那是 curl 超时的**后果**，不是原因，极容易被读成内核 bug。本会话踩了两次。已把超时从 10s 提到 30s 并在开头打印负载；**同类失败先复跑并看负载，不要先改代码**。
 - 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。
 - Go 侧拉 `golang.org/x/crypto` **可以联网**（proxy.golang.org 通），因此 ChaCha20-Poly1305 也能找到独立 oracle；Go 的 `%q` 打印 `[]byte` **不是**合法 Rust 字面量（`\a`/`\v`/裸 UTF-8），KAT 生成器要输出 hex。
 - **别把"每方向一线程"当成通用中继**：`pipe()` 需要 `dup()` 出两个可独立阻塞的流，而 TLS 会话是**一个对象 + 一把锁**，一线程阻塞读会持锁让另一线程写不进去 → 死锁（现象是握手后 0 字节、不报错）。判据是"能不能被两个线程各持一半"，不是"是不是 socket"。
