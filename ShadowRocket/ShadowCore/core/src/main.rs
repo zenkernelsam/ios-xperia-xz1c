@@ -26,6 +26,7 @@ mod stream;
 mod tls;
 mod tun;
 mod tunnel;
+mod udp;
 mod vless;
 mod vmess;
 
