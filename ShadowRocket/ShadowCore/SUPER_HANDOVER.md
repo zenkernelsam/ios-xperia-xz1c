@@ -286,18 +286,23 @@ ShadowCore/                       # ★ 自研内核
       - ✅ **入口决策** `udp::decide`：按 `handlePacket:` 的**顺序**——STUN 先于一切 → 端口过滤先于目的查询 → 拒绝缓存先于二次查询 → 引擎自己的地址（DNS/网关/黑洞）先于池里的名字 → 真实地址直连 / 伪地址还原成名字。纯函数，顺序由测试钉住。
       - ✅ **认领钩子** `net::Claim` + `TunLink`：钩子在包交 smoltcp **之前**看到它，被认领的包永不到栈，钩子自答的包从同一设备发出；被 **拒绝** 的包仍归栈（测试用一个 ICMP echo 证明：只认领 UDP:53 的钩子不会吞掉其他协议）。`Net::flush_claim()` 让 poll 循环把"上游回复到达时"才产生的包也能发出去（回复不是随着收包一起来的）。
       - ✅ **执行层** `src/udp_entry.rs`：一次收包 → 自答（fake-IP 池）/ 开流（名字先解析，或直接地址）/ 拒绝（原因保留）。**回复形态与 flow key 分开存**：key 是引擎的（host + 目的端口 + 客户端源端口），而回复最需要的客户端**地址**恰恰不在里面。
-      - ⏭ **剩下的是"接进 Tunnel"**（机械动作）：`Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，并把 pool/filter/resolver 从 `Tunnel::new` 传进来（会改到 `main.rs` 与 tunnel 测试的构造）；另外 TCP 侧也需要 fake-IP 反查，才能在客户端用 fake 地址建 TCP 时还原成域名（U3 与 U4 的交界）。
+      - ✅ **已接进 Tunnel**（`351796bc`）：`Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，pool/filter/resolver 由 `Tunnel::new`/`intercept_udp` 传入；端到端测试 `a_dns_query_is_answered_without_the_stack_seeing_it` 钉住"DNS 查询被自答、栈看不到这个包"。**仍未做**：TCP 侧用 fake 地址建连时还原域名（U3 与 U4 的交界）、DoT/DoH/DoQ、ECH。
       - ⏭ 仍未做：中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；UoT。
     **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
     → **下一步优先：共用事件循环 —— 已做完并测出"此路不通"**（`4e32152` + `8740402`）。
       - ✅ 第一步（纯重构，`4e32152`）：`io_util::Relay` 从 `poll_pipe` 里抽出状态机（`new`/`advance`/`poll_set`/`done`），`poll_pipe` 成为薄包装。
       - ✅ 第二步（worker pool，`8740402`）：`core/src/relay_pool.rs`，含 3 个单测与受控 A/B `bench_relay_shapes`。
-      - ❌ **验收不达标，且原因已定位**：要求是 16 连接行 **≥ 430 MB/s 且 CPU-s/GB ≤ 11**；实际 A/B 里 pool 比 `poll_pipe` **慢 29%（16 连接）/ 19%（1 连接）**——不仅不更快，还更慢。故 `poll_pipe` 仍是默认，pool 收在 `SHADOWCORE_RELAY_POOL=1` 后面。
+      - ❌ **验收不达标，且原因已定位**：要求是 16 连接行 **≥ 430 MB/s 且 CPU-s/GB ≤ 11**；实际 A/B 里 pool 比 `poll_pipe` **慢 29%（16 连接）/ 19%（1 连接）**——不仅不更快，还更慢。所以 pool **理应是** opt-in；但这里当时写错了：`enabled()` 的**极性写反**（不设变量即开启），于是从那以后出货二进制跑的一直是这条更慢的形状，而注释与本文档都写着"默认关闭"。已修：抽成 `enabled_from` 纯函数 + 测试钉住四种取值。
       - ⏭ **要翻案，先打掉这三个每趟固定成本**（每个都是可数的）：① 唤醒管道的 `read` 每趟都做 → 改成只在 `poll` 报唤醒 slot 就绪时才排空；② 每趟都要抢一把 `Mutex` 取队列 → 换成 `AtomicUsize` 计数先探（只在非零时加锁）；③ 每趟都要 `poll` → 恢复"上一趟动过就跳过 poll"的快路，但加一个趟数上限以免热 relay 饿死同 worker 的其它连接。打完再用 `bench_relay_shapes` 判：**pool/pipe ≥ 1.0 才把它接回默认**。
       - ⏭ **若不再攻 pool，则 16 连接的真收口点要换方向**：A/B 已否掉"线程数是瓶颈"这个前提，值得查的是 ① `SsStream::read` 每趟只返回一条记录（≤16383B），所以每趟至多挪 16KiB——瓶颈可能是**每趟的字节数**而不是线程；② 单连接 TTFB（作者引擎里对应的是握手路径，目前仍是每连接一个短命线程）；③ 三方跑分本身的量具（见 §9 新增条）。
     可立刻做的收尾：把 `cipher.rs` 里 `pending()` 的算法补齐（aez/lea/rabbit/deoxys/内部变体；aes-192 见 §6b，卡在 ring 没有 192 位 GCM）。
     ⚠️ 修正一条旧说法：**Tunnel 早已接进 CLI**（`-config` 带 tun 段 → `run_tun()` 建真 utun 并跑 Tunnel 循环），不需要再"接"。真正待补的是**root 下的一次真机验收**（`sudo target/debug/shadowcore -config <含 tun 段的配置>` 或 `-tun-selftest`），以及由它才能得出的三内核真 TUN 对比。
-    ⚠️ **未定性缺陷（优先级高于新功能）**：`interop.sh` 的 SOCKS 整机路径偶发挂死（负载 7 时 3 次挂 2 次，持满 30s 超时、零字节，与 cipher 无关，见 §9）。它**早于 U6 存在**，后果是 `make test` 会间歇性变红——建议先量化并定位它，再继续铺功能面。
+    ✅ **已定性并修复（pool：2/25；poll_pipe：0/8）**：`interop.sh` 的 SOCKS 整机路径偶发挂死，根因在 **`relay_pool` 的事件循环"每个就绪只推进一趟"**，不是 cipher、不是握手、也不是负载。
+      - 现象：`curl: (28) ... with 0 out of 17 bytes received`（**注意：这句话意味着响应头已到达**，与"什么都没收到"的 `with 0 bytes received` 不同——已用本地阴性对照确认）；Go 节点日志里那句 `client salt: EOF` 是 curl 超时的**后果**。
+      - 定位：`sample` 显示 4 个 `relay_pool::worker` 全停在 `poll`；新加的 `SHADOWCORE_RELAY_TRACE` 探针显示等待集正确（两个 fd 都注册了 POLLIN）、两方向都活着且自身无残留 → 排除了"等错 fd / 方向已结束 / 半关闭未传播"。
+      - 根因：流可能**先读走整段、再每次只交出一条**（`SsStream` 就是这样），于是第一条记录投递完 socket 已空，剩下的记录藏在流里，**再没有任何 fd 会通知它**。`poll_pipe` 的"动了就再来一趟"天然排空，pool 的一趟就只走一条。
+      - 修复：`drain()` 排空到无进展为止（就绪后 + 认领时都排空）；回归测试 `a_buffering_end_is_drained_not_left_holding` **在无修复时必失败**（只收到第一个字节，第二个 `WouldBlock`）。
+      - 验证：修复后同一量具（pool 开启、N=25）**0 次挂死**（修复前 2/25），`make test` 全绿。
 - 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
 
 ## 9. 已踩过的坑（避免重犯）
@@ -318,6 +323,10 @@ ShadowCore/                       # ★ 自研内核
 - 真机 `sudo` 需密码 → 需要 root 的验收项拆成"免 root 合同测试 + 有 root 一键脚本"，别假装跑过。
 - **认证失败的 AEAD 记录不能消耗 nonce**：否则注入一条坏记录就能让接收方此后每条记录都错位（远端可触发的失步）。已修 + 回归测试。
 - **收发方向必须各自持有 nonce 计数器**：一个 `Dispatch` 既 seal 又 open 会在第一次 seal 后失步；SS 的加密/解密是独立对象。
+- **"每个就绪事件只推进一趟"的事件循环会把流内部缓冲的数据永久饿死**（`relay_pool.rs`，已修 `drain`）：被中继的流可能**先把整个 TCP 段读进自己的缓冲**，然后每次 `read` 只交出一条记录（`SsStream`：`wire` 收段、`plain` 交记录）。第一条记录投递完后 socket 已空，剩余记录藏在流里，**没有任何 fd 会再通知它**。`poll_pipe` 不受影响，因为它的循环是"动了就再来一趟"（`if moved { continue }`）；换成"每个就绪只 advance 一趟"就必然偶发挂死（实测 pool 2/25、poll_pipe 0/8，且与 cipher 无关）。修法：`fn drain(relay) -> bool { while relay.advance() {} }`，**认领时与就绪后都排空到不再有进展**；不会空转，因为动的是流内已缓冲的字节，动完即停。
+- **偶发挂死的定位顺序（这套流程值得复用）**：① `sample <pid> 1` 先确定**哪条路径**在跑（这里直接看到 4 个 `relay_pool::worker` 全停在 `poll`）；② 给事件循环加 opt-in 探针（`SHADOWCORE_RELAY_TRACE`）打印等待集/`revents`/每个 relay 的 eof 与 leftover——它一次性否掉了"等错 fd"这个方向（两个 fd 都注册了 POLLIN、两方向都活着、自身无残留）；③ **把 curl 的响应头与响应体分开存**，因为 `(28) ... with 0 out of 17 bytes received` 与 `with 0 bytes received` **含义不同**（前者=响应头已到达、curl 已知 Content-Length，我用一个"只发头不发体"的本地服务做了阴性对照）；④ 结论于是变成"第一条记录到了、第二条没到"，直接指向"流内部还攥着数据"。
+- **开关的"极性"必须有测试钉住**：`relay_pool::enabled()` 原本的实现读起来是"除非显式写 0，否则开启"，而它上面三处注释（模块顶部、函数自身、`inbound::relay`）都写着"不设 = 关闭"。**不设变量正是出货情形**，于是"默认关闭"实际是"默认开启"：被实测慢 19%/29% 的那条形状一直默认在跑，而且**没有任何一条测试会失败**。修法：把策略抽成 `enabled_from(Option<&str>) -> bool` 纯函数，把 `None`/`""`/`"0"`/`"1"` 四种取值钉住。
+- **局部变量名会遮住函数名**：worker 里本来有个 `let mut drain = [0u8; 256]`（唤醒缓冲），新加的 `fn drain(relay)` 在它下面就成了 "call expression requires function"——改名成 `wake_bytes` 即可。
 - 用 `read_line` 读没有换行的握手横幅会**永久阻塞**（bufio/BufReader 都一样）→ 定长 `read_exact`。
 - `cargo test` 的过滤参数**只接受一个**；多个过滤串要么用不带空格的单一子串，要么改写测试名。
 - RustCrypto 新版 API：`aead::Aead` 是 alloc 版（自带 `Payload{msg,aad}`，tag 后置）、`Nonce/Tag/Key` 都是 `Array` 别名，构造要用 `<&Nonce<C>>::try_from(slice)`（**turbofish 指定引用**，否则推断成按值复制）；`encrypt_in_place_detached` 已 deprecated。
@@ -343,7 +352,7 @@ ShadowCore/                       # ★ 自研内核
   - **长度前缀两处语义不同**。body chunk 的长度前缀计的是**密封长度**（含 16B tag），而响应头的长度记录计的是**明文长度**；两者帧形一样但含义不同。写错后者会让节点在第一个 body chunk 到达时就关连接，客户端只看到“零字节 EOF”。
   - 配套证据手段（可复用）：能被外部向量钉住的就钉住（AES 单块用 FIPS-197、cmdKey 用 Python hashlib、FNV-1a 用 Python 按公开定义算、KDF 用 Go 标准库 HMAC）；**钉不住的（地址序、长度前缀）只能靠独立对端**。
 - **fake-IP 的四个派生地址不能当普通地址分配**（§2.6）：作者把 `base+{1,2,3,4}` 分别留给（未命名）/ DNS / 网关(控制通道) / 黑洞，所以可分配池从 **base+5** 开始。把 base+1 当第一个可分配地址会直接撞上引擎自己的特殊用途地址。另两条同源细节：命中判定是 `(mask & addr) == base`，**range 的 base 若带主机位必须先用掩码截断**（否则永不命中）；最小可用前缀是 **/29**（8 个地址 = base + 四个派生 + 三个可分配），再小就没有池了。
-- **`interop.sh` 的 SOCKS 整机路径有真实的偶发挂死（已定量 —— 别再归因于负载）**：它用 curl 加超时驱动整条链路，机器在跑别人（或你另一个会话）的跑分时会踩线，报 `curl: (28) ... with 0 out of 17 bytes received`；而 Go 节点日志会显示 `client salt: EOF`——那是 curl 超时的**后果**，不是原因，极容易被读成内核 bug。**量化**：负载 ~7 时连跑 3 次 → 1 通过 2 挂死；超时提到 30s 后**仍挂满 30s**（既不是负载窗口，也不是超时太短）；两次分别落在 chacha20-ietf-poly1305 与 aes-256-gcm 段（**与 cipher 无关**）；同一次运行里帧层/后端层/装配内核（同一条 Go relay）与 `smoke.sh`（SOCKS + direct）都通过 → 怀疑点收窄到 **SOCKS 入站那一段**（`inbound::serve` 握手 / `poll_pipe` / SS 后端首次写）。为定位而加的"超时 30s + 开头打印负载"值得留着，但**结论要从"负载"改掉**。
+- **`interop.sh` 的 SOCKS 整机路径有真实的偶发挂死（已定量 —— 别再归因于负载）**：它用 curl 加超时驱动整条链路，失败时报的是 `curl: (28) ... with 0 out of 17 bytes received`；而 Go 节点日志会显示 `client salt: EOF`——那是 curl 超时的**后果**，不是原因，极容易被读成内核 bug。**量化**：负载 ~7 时连跑 3 次 → 1 通过 2 挂死；超时提到 30s 后**仍挂满 30s**（既不是负载窗口，也不是超时太短）；两次分别落在 chacha20-ietf-poly1305 与 aes-256-gcm 段（**与 cipher 无关**）；同一次运行里帧层/后端层/装配内核（同一条 Go relay）与 `smoke.sh`（SOCKS + direct）都通过 → 怀疑点收窄到 **SOCKS 入站那一段**（`inbound::serve` 握手 / `poll_pipe` / SS 后端首次写）。为定位而加的"超时 30s + 开头打印负载"值得留着，但**结论要从"负载"改掉**。
 - 教训（与上条同源）：**"偶发失败"在解释成 flake 之前必须先量化**。我曾两次把它归因为机器负载（当时负载确实高），但负载降到 7 后仍 2/3 复现 —— 错误归因会让真正的缺陷被"复跑一下就好"掩盖掉。
 - **`net::Claim` 钩子认领过多会静默打断 TCP**（`37c52d0c`）：钩子在每包入栈前跑，返回 true 就等于"这条包我的"，**栈再也看不到它**。所以"只认领 UDP"这种判断必须真的精确（用 `udp_packet::parse` 成功 + 目的端口），而且必须有"拒绝就留给栈"的回归测试（现用一个 ICMP echo 钉住）。钩子自己发不了包（设备正在被它所在的读操作借用），所以回复只能向上交回给 `TunLink` 从同一处发出。
 - 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。
