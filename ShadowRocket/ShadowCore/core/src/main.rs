@@ -197,10 +197,21 @@ fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> !
         tunnel::Tunnel::new(dev, tun_cfg.address, tun_cfg.prefix, backend, tun_cfg.port);
     // Names are answered locally with a fake address, and the *name* behind that address is
     // what an outbound flow is dialled with, so the exit node does the resolving.
-    println!(
-        "  {}",
-        install_dns(&mut tunnel, tun_cfg.dns, tun_cfg.dns_transport)
-    );
+    match install_dns(
+        &mut tunnel,
+        tun_cfg.dns,
+        tun_cfg.dns_transport,
+        tun_cfg.dns_sni.as_deref(),
+        tun_cfg.dns_cert.as_deref(),
+    ) {
+        Ok(line) => println!("  {line}"),
+        // A config that asks for a transport it has not given the parameters for is refused here,
+        // rather than the device sending queries it cannot verify.
+        Err(e) => {
+            eprintln!("dns: {e}");
+            std::process::exit(1);
+        }
+    }
     // The rules decide direct / proxy / reject per connection. A line this kernel cannot
     // honour is printed rather than dropped, because a config that leans on one of them must
     // not look like it was applied - and a line that is malformed stops the run instead of
@@ -359,23 +370,37 @@ fn install_dns<D: tun::TunDevice>(
     tunnel: &mut tunnel::Tunnel<D>,
     dns: Option<std::net::SocketAddr>,
     transport: config::DnsTransport,
-) -> String {
+    sni: Option<&str>,
+    cert: Option<&str>,
+) -> Result<String, String> {
     match dns {
         Some(upstream) => {
-            let over = match transport {
-                config::DnsTransport::Udp => dns_tunnel::Transport::Udp,
-                config::DnsTransport::Tcp => dns_tunnel::Transport::Tcp,
+            let how = match transport {
+                config::DnsTransport::Udp => {
+                    tunnel.intercept_udp_over(upstream, DNS_PORT, dns_tunnel::Transport::Udp);
+                    "udp".to_string()
+                }
+                config::DnsTransport::Tcp => {
+                    tunnel.intercept_udp_over(upstream, DNS_PORT, dns_tunnel::Transport::Tcp);
+                    "tcp".to_string()
+                }
+                config::DnsTransport::Dot => {
+                    let sni = sni.ok_or("tun_dns_transport=dot needs tun_dns_sni")?;
+                    let cert =
+                        cert.ok_or("tun_dns_transport=dot needs tun_dns_cert, the CA to pin")?;
+                    tunnel.intercept_dot(upstream, DNS_PORT, sni, cert);
+                    format!("dot (sni {sni}, pinned {cert})")
+                }
             };
-            tunnel.intercept_udp_over(upstream, DNS_PORT, over);
             let (base, prefix_len) = {
                 let entry = tunnel.udp().expect("just installed").lock().expect("lock");
                 (entry.pool().base(), entry.pool().prefix_len())
             };
-            format!(
-                "dns hijack on: upstream {upstream} over {over:?}, fake-IP {base}/{prefix_len}"
-            )
+            Ok(format!(
+                "dns hijack on: upstream {upstream} over {how}, fake-IP {base}/{prefix_len}"
+            ))
         }
-        None => "dns hijack off: set tun_dns=<host:port> to answer names locally".to_string(),
+        None => Ok("dns hijack off: set tun_dns=<host:port> to answer names locally".to_string()),
     }
 }
 
@@ -419,7 +444,10 @@ mod dns_wiring {
             &mut tunnel,
             Some("1.1.1.1:53".parse().expect("an address")),
             config::DnsTransport::Udp,
-        );
+            None,
+            None,
+        )
+        .expect("installed");
         assert!(tunnel.udp().is_some(), "the entry is installed: {line}");
         assert!(
             line.contains("1.1.1.1:53"),
@@ -429,7 +457,7 @@ mod dns_wiring {
             line.contains("198.18.0.0/15"),
             "and the range it answers from: {line}"
         );
-        assert!(line.contains("Udp"), "and the transport: {line}");
+        assert!(line.contains("udp"), "and the transport: {line}");
 
         // The chosen transport reaches the pool rather than being decoration: it is the
         // one the first query goes out on (interop.sh is what proves the wire part).
@@ -438,11 +466,42 @@ mod dns_wiring {
             &mut tunnel,
             Some("1.1.1.1:53".parse().expect("an address")),
             config::DnsTransport::Tcp,
-        );
-        assert!(line.contains("Tcp"), "the line says which way: {line}");
+            None,
+            None,
+        )
+        .expect("installed");
+        assert!(line.contains("tcp"), "the line says which way: {line}");
+
+        // DoT without the two things a TLS upstream needs is refused here, rather than the
+        // device sending queries it cannot verify.
+        let (_host, mut tunnel) = tunnel_with(80);
+        let e = install_dns(
+            &mut tunnel,
+            Some("1.1.1.1:853".parse().expect("an address")),
+            config::DnsTransport::Dot,
+            None,
+            None,
+        )
+        .err()
+        .expect("refused");
+        assert!(e.contains("tun_dns_sni"), "got: {e}");
+        assert!(tunnel.udp().is_none(), "and nothing was installed");
 
         let (_host, mut tunnel) = tunnel_with(80);
-        let line = install_dns(&mut tunnel, None, config::DnsTransport::Udp);
+        let line = install_dns(
+            &mut tunnel,
+            Some("127.0.0.1:853".parse().expect("an address")),
+            config::DnsTransport::Dot,
+            Some("dot.example"),
+            Some("/tmp/ca.der"),
+        )
+        .expect("installed");
+        assert!(line.contains("dot (sni dot.example"), "the line says how: {line}");
+        assert!(line.contains("pinned /tmp/ca.der"), "and what it pins: {line}");
+
+        let (_host, mut tunnel) = tunnel_with(80);
+        let line = install_dns(&mut tunnel, None, config::DnsTransport::Udp, None, None)
+            .expect("nothing to install");
         assert!(tunnel.udp().is_none(), "no resolver, no pool, no hijack");
         assert!(
             line.contains("off") && line.contains("tun_dns"),

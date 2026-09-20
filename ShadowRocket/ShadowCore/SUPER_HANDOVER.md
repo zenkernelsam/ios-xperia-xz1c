@@ -295,7 +295,10 @@ ShadowCore/                       # ★ 自研内核
       - ✅ **🌟 DNS 传输：UDP + TCP，外加截断重试**（本轮）：`dns_tunnel::Transport{Udp,Tcp}` + `Upstreams::push_over`，**传输跟着服务器走池序**（不会被悄悄改回 UDP，有测试钉住）。**截断应答现在按 RFC 1035 §4.2.2 / 引擎的 `fallbackTransportForQuery:` 用同一个服务器的 TCP 再问一次**——以前这里直接报"TCP 重试未实现"，后果是大应答（恰恰是重要的那些）拿不到答案；而 TCP 上再截断才算错（没有下一层可退）。
         - 验收：`a_truncated_answer_is_asked_for_again_over_tcp`（UDP 回 TC=1、同端口 TCP 回全量，断言拿到**完整**应答）；`a_tcp_upstream_is_asked_over_tcp`（stub 只绑 TCP，走 UDP 就不可能成功）；`interop.sh` 的 dns 段现在**故意用一个过滤器同时跑 UDP 与 TCP 两个测试**（Go 节点本来就同端口同时提供 UDP/TCP），并断言日志里是 `2 passed`——过滤器少命中一个也会红。
         - 出货可达：`tun_dns_transport=udp|tcp`（JSON `"dns_transport"`，默认 udp），`Tunnel::intercept_udp_over` 接上，启动行会打印 `over Udp/Tcp`。
-      - ⏭ **U3 仍未做**：DoT/DoH/DoQ、ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录按 `RData::Other` 原样保留）。**DoT/DoH/DoQ 的拦路石已不是协议而是信任决策**：它们跑在 TLS 里，而全项目现在是"钉住 CA"，要连公共解析器得先决定换真实信任库（即待拍板的那条）。
+      - ✅ **🌟 DNS over TLS（DoT，`DLWDotSocket`，本轮）**：`Transport::Tls` + 每个上游带上 **SNI 与要钉的 CA**（`Upstream {at, transport, sni, ca}`，`Upstreams::push_dot`）——因为一个 TLS 解析器是由**它证书上的名字**识别的，而本项目在哪都钉 CA 而不是读公共信任库，两样都必须来自配置。分帧与 TCP **共用**同一个 `framed()`（两字节长度），所以两种传输只有握手不同。
+        - 验收（真线）：`interop.sh` 新增 `=== dot ===` 段——节点自己签一份证书、把 DER 写出来供钉住，Rust 侧用 `push_dot` 在内里跑一次解析。节点日志一条应答 + `1 passed`（该段独立断言计数，不搭 UDP/TCP 段的“2 passed”便车）。
+        - 出货可达：`tun_dns_transport=dot` + **`tun_dns_sni`** + **`tun_dns_cert`**（缺失或只写一半就**拒绝启动**并说明缺哪个，而不是把查询明文发出去）；`Tunnel::intercept_dot`。单元测试还钉住了“没 SNI 没 CA 就在开 socket 之前就报错”。
+      - ⏭ **U3 仍未做**：DoH/DoQ、ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录按 `RData::Other` 原样保留）。**DoH 缺的是 HTTP 层**（一个请求编解码）；**DoQ 缺的是 QUIC/HTTP-3**（ngtcp2 那一层）；两者加上“连公共解析器需要真实信任库（仍是待拍板的那条）”共同构成它们的理由。
       - ⏭ 仍未做：中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；UoT。
     **U4 进度（本轮）**：规则引擎的**匹配半边** `src/rules.rs`（§3.1 + §6.17），并已**接进 accept 路径**（M4 的验收口径：按规则直连/代理/拒绝命中）。
       - ✅ 行语法按规范：`TYPE,ARG[,policy][,no-resolve][,extended-matching]`，policy = `DIRECT`/`PROXY`/`REJECT` 或**分组名**（`Policy::Named` 保留原名，不折叠成 PROXY——不把"我不知道的组"伪装成"走代理"）；别名按规范给的来（`IP-CIDR6`=`IP6-CIDR`、`DEST-IP`=`DST-IP`、`DEST-PORT`=`DST-PORT`、`HOST-SUFFIX`/`HOST-KEYWORD`）；`PROTOCOL` 与 `NETWORK` 是同一件事（TCP/UDP）。

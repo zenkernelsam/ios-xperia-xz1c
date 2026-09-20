@@ -187,6 +187,29 @@ impl<D: TunDevice> Tunnel<D> {
     ) {
         let mut upstreams = Upstreams::new();
         upstreams.push_over(Pool::System, upstream, transport);
+        self.install_udp_entry(upstreams, dns_port);
+    }
+
+    /// Let UDP be intercepted with the upstream reached inside TLS.
+    ///
+    /// The name the certificate has to carry and the CA to pin are both required: without either
+    /// there is nothing to verify the resolver against, and a query that cannot be verified is
+    /// not one this device should be sending.
+    pub fn intercept_dot(
+        &mut self,
+        upstream: std::net::SocketAddr,
+        dns_port: u16,
+        sni: &str,
+        ca: &str,
+    ) {
+        let mut upstreams = Upstreams::new();
+        upstreams.push_dot(Pool::System, upstream, sni, ca);
+        self.install_udp_entry(upstreams, dns_port);
+    }
+
+    /// Build the UDP side around a set of upstreams. One place, so every way of reaching a
+    /// resolver installs the same entry and the same claim hook.
+    fn install_udp_entry(&mut self, upstreams: Upstreams, dns_port: u16) {
         // The engine's own default range. A range that cannot be parsed would be a
         // compile-time constant changing, not a runtime condition.
         let pool = FakeIp::default_range().expect("the default fake-IP range parses");

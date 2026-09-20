@@ -48,6 +48,14 @@ pub struct TunConfig {
     /// two is configured here.
     #[serde(default)]
     pub dns_transport: DnsTransport,
+    /// For `dot`: the name the resolver's certificate has to carry. Its own key because it is a
+    /// property of the resolver, not of the address it is reached at.
+    #[serde(default)]
+    pub dns_sni: Option<String>,
+    /// For `dot`: the CA to pin, as a DER path - this device's policy wherever a certificate is
+    /// checked, so a TLS upstream has to name the one it trusts.
+    #[serde(default)]
+    pub dns_cert: Option<String>,
     /// The rules, as lines of the spec's format (§6.17), in the order they were written.
     ///
     /// Order is the semantics: the first rule that matches is the answer, so a config's
@@ -63,6 +71,8 @@ pub enum DnsTransport {
     #[default]
     Udp,
     Tcp,
+    /// DNS over TLS (`DLWDotSocket`): the stream framing inside a handshake, with a pinned CA.
+    Dot,
 }
 
 fn default_prefix() -> u8 {
@@ -190,6 +200,8 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     unit: 0,
                     dns: None,
                     dns_transport: DnsTransport::Udp,
+                    dns_sni: None,
+                    dns_cert: None,
                     rules: Vec::new(),
                 });
                 tun.address = address;
@@ -230,14 +242,15 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                 tun.dns = Some(upstream);
                 cfg.tun = Some(tun);
             }
-            // udp (default) or tcp.
+            // udp (default), tcp, or dot (which then needs tun_dns_sni and tun_dns_cert).
             "tun_dns_transport" => {
                 let transport = match v.trim() {
                     "udp" => DnsTransport::Udp,
                     "tcp" => DnsTransport::Tcp,
+                    "dot" => DnsTransport::Dot,
                     other => {
                         return Err(format!(
-                            "bad tun_dns_transport {other:?}: expected udp or tcp"
+                            "bad tun_dns_transport {other:?}: expected udp, tcp or dot"
                         ))
                     }
                 };
@@ -245,6 +258,20 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "tun_dns_transport needs a tun= line first".to_string())?;
                 tun.dns_transport = transport;
+                cfg.tun = Some(tun);
+            }
+            "tun_dns_sni" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tun_dns_sni needs a tun= line first".to_string())?;
+                tun.dns_sni = Some(v.trim().to_string());
+                cfg.tun = Some(tun);
+            }
+            "tun_dns_cert" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tun_dns_cert needs a tun= line first".to_string())?;
+                tun.dns_cert = Some(v.trim().to_string());
                 cfg.tun = Some(tun);
             }
             // A rule line, appended in the order the config writes them.
@@ -496,6 +523,24 @@ mod tests {
             DnsTransport::Tcp
         );
         assert!(parse("tun=10.9.0.2/24\ntun_dns_transport=quic\n").is_err());
+
+        // DoT carries the two things a TLS upstream cannot work without. They are separate keys
+        // because they are properties of the resolver rather than of the address.
+        let c = parse(
+            "tun=10.9.0.2/24\ntun_dns=1.1.1.1:853\ntun_dns_transport=dot\n\
+             tun_dns_sni=cloudflare-dns.com\ntun_dns_cert=/tmp/ca.der\n",
+        )
+        .unwrap();
+        let tun = c.tun.expect("tun config");
+        assert_eq!(tun.dns_transport, DnsTransport::Dot);
+        assert_eq!(tun.dns_sni.as_deref(), Some("cloudflare-dns.com"));
+        assert_eq!(tun.dns_cert.as_deref(), Some("/tmp/ca.der"));
+        // Naming the transport but not its parameters is a config that cannot be honoured, and
+        // the *device* refuses it at startup rather than sending a query unsigned.
+        let bare = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1:853\ntun_dns_transport=dot\n").unwrap();
+        let bare = bare.tun.expect("tun");
+        assert_eq!(bare.dns_transport, DnsTransport::Dot, "parsed, to be refused later");
+        assert!(bare.dns_sni.is_none() && bare.dns_cert.is_none());
     }
 
     /// Rules are lines, in the order written, and they belong to the path that consults them.

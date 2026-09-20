@@ -472,7 +472,7 @@ func main() {
 	// and TCP, which is what a real resolver does and what lets a caller's readiness
 	// check be a connection rather than a guess.
 	if dns {
-		if err := serveDNS(args[0]); err != nil {
+		if err := serveDNS(args[0], tlsCertPath); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -533,7 +533,7 @@ const dnsTestAddress = "203.0.113.9"
 // It deliberately shares no code with the kernel's DNS codec: a pass then means the
 // wire format matched a second implementation, which is the only kind of check that
 // can tell a shared misunderstanding from a correct one.
-func serveDNS(port string) error {
+func serveDNS(port string, tlsCert string) error {
 	udpAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:"+port)
 	if err != nil {
 		return err
@@ -546,7 +546,23 @@ func serveDNS(port string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("listening %s dns (udp and tcp, answering %s)\n", udp.LocalAddr().String(), dnsTestAddress)
+	// The same port also serves DNS over TLS when a certificate is asked for: the stream framing
+	// below, inside a handshake. The DER is written out so a client can pin exactly the
+	// certificate this server presents, which is the policy the Rust side uses everywhere.
+	kind := "udp and tcp"
+	if tlsCert != "" {
+		host := "shadowcore.test"
+		cert, der, err := selfSignedCert(host)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(tlsCert, der, 0o600); err != nil {
+			return err
+		}
+		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}})
+		kind = "udp, tcp and dot (cert " + host + ")"
+	}
+	fmt.Printf("listening %s dns (%s, answering %s)\n", udp.LocalAddr().String(), kind, dnsTestAddress)
 
 	go func() {
 		buf := make([]byte, 1500)

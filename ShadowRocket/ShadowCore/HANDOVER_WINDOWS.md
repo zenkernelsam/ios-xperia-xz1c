@@ -197,7 +197,10 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 #   tun=10.9.0.2/24
 #   tun_port=80
 #   tun_dns=1.1.1.1:53
-#   tun_dns_transport=tcp     # udp（默认）或 tcp；截断应答无论选哪个都会重试到 TCP
+#   tun_dns_transport=tcp     # udp（默认）/ tcp / dot；截断应答无论选哪个都会重试到 TCP
+#   # DoT 还要两样（缺一就拒绝启动）：证书上的名字，以及要钉住的 CA
+#   tun_dns_sni=cloudflare-dns.com
+#   tun_dns_cert=/path/to/ca.der
 #   rule=DOMAIN-SUFFIX,example.com,DIRECT    # 可重复，按序；第一条命中即答案
 #   rule=IP-CIDR,10.0.0.0/8,REJECT
 ```
@@ -276,9 +279,11 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     用 Go 节点的手写应答做真 UDP 解析，并用节点日志（只一条应答）证明第二次询问来自缓存；
     数据面两端都通：UDP:53 在入栈前被认领后**本地自答**，TCP accept 时用 `domain_of` 把伪地址**还原成域名**
     （即作者的 `isFakeIp(dst)` → `domainOfAddress:` → `isDomain=1`），保留地址（黑洞/网关/DNS）按引擎那样拒绝。
-    上游传输：**UDP 与 TCP 都通**（`dns_tunnel::Transport`），**截断应答按 RFC 1035 §4.2.2 用同一服务器的 TCP 再问一次**
+    上游传输：**UDP、TCP 与 DoT 都通**（`dns_tunnel::Transport`），**截断应答按 RFC 1035 §4.2.2 用同一服务器的 TCP 再问一次**
     —— 这正是作者 `fallbackTransportForQuery:` 的做法，也是"UDP 能跑"与"大应答拿得到"的区别。
-    出货二进制也会装它：tun 段写 `tun_dns=<host:port>`（JSON 用 `"dns"`），`tun_dns_transport=udp|tcp`，启动时打印 `dns hijack on/off`。
+    DoT 跑在**钉住 CA 的 TLS** 里（`tun_dns_sni` + `tun_dns_cert`），与 Trojan 同一套证书策略；
+    `interop.sh` 的 `=== dot ===` 段让 Go 节点自签一份证书去验它。仍有 DoH/DoQ（前者缺 HTTP 层、后者缺 QUIC）。
+    出货二进制也会装它：tun 段写 `tun_dns=<host:port>`（JSON 用 `"dns"`），启动时打印 `dns hijack on/off`。
   - **U6**（UDP）：决策 `udp::decide` → 报文编解码 `udp_packet` → 每流 socket `udp_relay` → 执行层
     `udp_entry` → `Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，已接通并有端到端测试。
   - **U4**（规则）：行语法按规范（`TYPE,ARG[,policy][,no-resolve][,extended-matching]`）的**匹配半边**已实现，

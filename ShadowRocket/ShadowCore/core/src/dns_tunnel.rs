@@ -30,6 +30,7 @@ use crate::fakeip::FakeIp;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The pools the engine consults, in the order it declares them.
@@ -72,12 +73,31 @@ pub enum Transport {
     Udp,
     /// The query and the reply each behind a two-byte length, over a connection.
     Tcp,
+    /// The same framing inside TLS (`DLWDotSocket` of §6.8), which is what makes the query
+    /// unreadable on the way and the answer unforgeable on the way back.
+    Tls,
+}
+
+/// One upstream server and how it is reached.
+///
+/// The TLS parameters travel with the server for the same reason the transport does: a TLS
+/// resolver is identified by the name its certificate carries, and this device pins the CA it
+/// accepts rather than reading a public trust store (the handover records that policy), so both
+/// have to come from whoever configured the upstream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Upstream {
+    pub at: SocketAddr,
+    pub transport: Transport,
+    /// For `Tls`: the name the certificate has to be issued for.
+    pub sni: String,
+    /// For `Tls`: the CA to pin, as a DER path.
+    pub ca: Option<String>,
 }
 
 /// The upstream servers, by pool.
 #[derive(Default)]
 pub struct Upstreams {
-    pools: HashMap<Pool, Vec<(SocketAddr, Transport)>>,
+    pools: HashMap<Pool, Vec<Upstream>>,
 }
 
 impl Upstreams {
@@ -89,7 +109,15 @@ impl Upstreams {
     pub fn set(&mut self, pool: Pool, servers: Vec<SocketAddr>) {
         self.pools.insert(
             pool,
-            servers.into_iter().map(|s| (s, Transport::Udp)).collect(),
+            servers
+                .into_iter()
+                .map(|at| Upstream {
+                    at,
+                    transport: Transport::Udp,
+                    sni: String::new(),
+                    ca: None,
+                })
+                .collect(),
         );
     }
 
@@ -100,7 +128,24 @@ impl Upstreams {
 
     /// Add a server asked over a particular transport.
     pub fn push_over(&mut self, pool: Pool, server: SocketAddr, transport: Transport) {
-        self.pools.entry(pool).or_default().push((server, transport));
+        self.pools.entry(pool).or_default().push(Upstream {
+            at: server,
+            transport,
+            sni: String::new(),
+            ca: None,
+        });
+    }
+
+    /// Add a server reached inside TLS, with the name its certificate has to carry and the CA to
+    /// pin. Both are required: without the name there is nothing to verify the certificate
+    /// against, and without the CA there is nothing to verify it with.
+    pub fn push_dot(&mut self, pool: Pool, server: SocketAddr, sni: &str, ca: &str) {
+        self.pools.entry(pool).or_default().push(Upstream {
+            at: server,
+            transport: Transport::Tls,
+            sni: sni.to_string(),
+            ca: Some(ca.to_string()),
+        });
     }
 
     /// Every server to try, in the order the engine tries them: pool by pool, and
@@ -109,7 +154,7 @@ impl Upstreams {
     /// The transport travels with the server rather than being decided here: a pool
     /// configured for TCP must not be asked over UDP, and the retry a truncated answer
     /// triggers is the one case where the transport is chosen after the fact.
-    pub fn order(&self) -> Vec<(SocketAddr, Transport)> {
+    pub fn order(&self) -> Vec<Upstream> {
         let mut out = Vec::new();
         for pool in Pool::ORDER {
             if let Some(servers) = self.pools.get(&pool) {
@@ -192,10 +237,12 @@ impl Resolver {
             return Err("no upstream server is configured".into());
         }
         let mut last = String::new();
-        for (server, transport) in servers {
-            let reply = match transport {
-                Transport::Udp => exchange_udp(server, query, self.timeout),
-                Transport::Tcp => exchange_tcp(server, query, self.timeout),
+        for upstream in servers {
+            let label = format!("{} over {:?}", upstream.at, upstream.transport);
+            let reply = match upstream.transport {
+                Transport::Udp => exchange_udp(upstream.at, query, self.timeout),
+                Transport::Tcp => exchange_tcp(upstream.at, query, self.timeout),
+                Transport::Tls => exchange_tls(&upstream, query, self.timeout),
             };
             match reply {
                 Ok(reply) => match dns::parse(&reply) {
@@ -203,10 +250,10 @@ impl Resolver {
                         self.remember(&parsed, now);
                         return Ok(reply);
                     }
-                    Ok(other) => last = format!("{server}: the reply carried id {}", other.id),
-                    Err(e) => last = format!("{server}: {e}"),
+                    Ok(other) => last = format!("{label}: the reply carried id {}", other.id),
+                    Err(e) => last = format!("{label}: {e}"),
                 },
-                Err(e) => last = format!("{server}: {e}"),
+                Err(e) => last = format!("{label}: {e}"),
             }
         }
         Err(format!("every upstream refused: {last}"))
@@ -261,8 +308,9 @@ impl Resolver {
             return Err("no upstream server is configured".into());
         }
         let mut last = String::new();
-        for (server, transport) in servers {
-            match self.ask(server, transport, name, qtype) {
+        for upstream in servers {
+            let label = format!("{} over {:?}", upstream.at, upstream.transport);
+            match self.ask(&upstream, name, qtype) {
                 Ok(response) => {
                     let ttl = shortest_ttl(&response);
                     // Every answer names its addresses, whether it is one this device made up or
@@ -279,29 +327,21 @@ impl Resolver {
                     );
                     return Ok(response);
                 }
-                Err(e) => last = format!("{server} over {transport:?}: {e}"),
+                Err(e) => last = format!("{label}: {e}"),
             }
         }
         Err(format!("every upstream refused: {last}"))
     }
 
-    fn ask(
-        &self,
-        server: SocketAddr,
-        transport: Transport,
-        name: &str,
-        qtype: u16,
-    ) -> Result<Response, String> {
+    fn ask(&self, upstream: &Upstream, name: &str, qtype: u16) -> Result<Response, String> {
         let id = dns::random_id();
         let query = dns::query(id, name, qtype)?;
-        let answer = match transport {
-            Transport::Udp => {
-                exchange_udp(server, &query, self.timeout).map_err(|e| e.to_string())?
-            }
-            Transport::Tcp => {
-                exchange_tcp(server, &query, self.timeout).map_err(|e| e.to_string())?
-            }
-        };
+        let answer = match upstream.transport {
+            Transport::Udp => exchange_udp(upstream.at, &query, self.timeout),
+            Transport::Tcp => exchange_tcp(upstream.at, &query, self.timeout),
+            Transport::Tls => exchange_tls(upstream, &query, self.timeout),
+        }
+        .map_err(|e| e.to_string())?;
         let response = dns::parse(&answer)?;
         // A response that does not carry the question's id is not an answer to this
         // question, and taking it would be how a forged reply gets into the cache.
@@ -317,10 +357,14 @@ impl Resolver {
             // way, and that is what the engine's `fallbackTransportForQuery:` does. A
             // reply truncated over TCP too is an error - there is nothing left to fall
             // back to, and half an answer is worse than none.
-            return match transport {
-                Transport::Udp => self.ask(server, Transport::Tcp, name, qtype),
-                Transport::Tcp => {
-                    Err("the reply was truncated over TCP, the transport that carries it".into())
+            return match upstream.transport {
+                Transport::Udp => {
+                    let mut retry = upstream.clone();
+                    retry.transport = Transport::Tcp;
+                    self.ask(&retry, name, qtype)
+                }
+                Transport::Tcp | Transport::Tls => {
+                    Err("the reply was truncated on the transport that carries it".into())
                 }
             };
         }
@@ -344,22 +388,55 @@ fn shortest_ttl(response: &Response) -> u32 {
 ///
 /// Both timeouts are set: a resolver that accepts the connection and then says nothing
 /// must not pin the caller, and this call is made from a thread the device is waiting on.
-/// A reply is read only after its length is known, so a short read is an error rather
-/// than a short message handed to the parser.
 fn exchange_tcp(server: SocketAddr, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
     let mut stream = TcpStream::connect_timeout(&server, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
+    framed(&mut stream, query)
+}
+
+/// One exchange inside TLS (`DLWDotSocket`): the same length-prefixed message the stream
+/// transport carries, with the name the certificate has to be in the SNI.
+///
+/// The CA is pinned rather than read from a trust store, which is this device's policy
+/// everywhere a certificate is checked - so a TLS upstream has to name the CA it trusts. Both
+/// parameters missing is a configuration error and says so, rather than falling back to
+/// something unsigned.
+fn exchange_tls(upstream: &Upstream, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    let ca = upstream.ca.as_deref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a TLS upstream needs the CA to pin",
+        )
+    })?;
+    if upstream.sni.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a TLS upstream needs the name its certificate carries",
+        ));
+    }
+    let stream = TcpStream::connect_timeout(&upstream.at, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let roots = Arc::new(crate::tls::pinned_roots(ca)?);
+    let mut stream = crate::tls::connect(stream, &upstream.sni, roots)?;
+    framed(&mut stream, query)
+}
+
+/// The message shape TCP and TLS share: a two-byte length before the query, and the reply read
+/// only after its own length is known, so a short read is an error rather than half a message
+/// handed to the parser.
+fn framed<S: Read + Write>(stream: &mut S, query: &[u8]) -> io::Result<Vec<u8>> {
     let len = u16::try_from(query.len()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "the query does not fit a two-byte length",
         )
     })?;
-    let mut framed = Vec::with_capacity(2 + query.len());
-    framed.extend_from_slice(&len.to_be_bytes());
-    framed.extend_from_slice(query);
-    stream.write_all(&framed)?;
+    let mut out = Vec::with_capacity(2 + query.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(query);
+    stream.write_all(&out)?;
 
     let mut len_buf = [0u8; 2];
     stream.read_exact(&mut len_buf)?;
@@ -570,17 +647,30 @@ mod tests {
         ups.push(Pool::Assign, at(3));
         ups.push(Pool::Direct, at(2));
         ups.push(Pool::System, at(1));
-        let ports: Vec<u16> = ups.order().iter().map(|(s, _)| s.port()).collect();
+        let ports: Vec<u16> = ups.order().iter().map(|u| u.at.port()).collect();
         assert_eq!(ports, vec![1, 2, 3, 4, 5]);
         // A bare push means UDP; the transport still has to survive the ordering, or a
         // pool configured for TCP would quietly be asked over UDP.
-        assert!(ups.order().iter().all(|(_, t)| *t == Transport::Udp));
+        assert!(ups
+            .order()
+            .iter()
+            .all(|u| u.transport == Transport::Udp));
         ups.push_over(Pool::Fallback, at(6), Transport::Tcp);
         assert_eq!(
-            ups.order().pop().expect("an upstream").1,
+            ups.order().pop().expect("an upstream").transport,
             Transport::Tcp,
             "the transport travels with its server"
         );
+        // And so do the TLS parameters, which are part of what a server *is* here.
+        ups.push_dot(Pool::System, at(7), "dot.example", "/tmp/ca.der");
+        let dot = ups
+            .order()
+            .into_iter()
+            .find(|u| u.transport == Transport::Tls)
+            .expect("the TLS one");
+        assert_eq!(dot.at.port(), 7, "found by transport, not by position");
+        assert_eq!(dot.sni, "dot.example");
+        assert_eq!(dot.ca.as_deref(), Some("/tmp/ca.der"));
         assert!(!ups.is_empty());
         assert!(Upstreams::new().is_empty());
     }
@@ -657,6 +747,63 @@ mod tests {
         );
         assert_eq!(r.remembered(), 0, "and nothing was remembered from it");
         handle.join().expect("stub");
+    }
+
+    /// A TLS upstream without the two things that make TLS mean anything is a configuration
+    /// error that says so, rather than a connection that quietly goes out unverified.
+    #[test]
+    fn a_tls_upstream_needs_a_name_and_a_ca() {
+        let at: SocketAddr = "127.0.0.1:853".parse().expect("addr");
+        let query = dns::query_a(1, "needs.example").expect("query");
+        let bare = Upstream {
+            at,
+            transport: Transport::Tls,
+            sni: String::new(),
+            ca: None,
+        };
+        let e = exchange_tls(&bare, &query, Duration::from_millis(50)).err();
+        // Nothing is listening on 853 either, so the *reason* is what is under test: the
+        // parameters are checked before a socket is opened.
+        let e = e.expect("refused").to_string();
+        assert!(e.contains("CA"), "got: {e}");
+
+        let no_name = Upstream {
+            ca: Some("/tmp/absent.der".into()),
+            ..bare
+        };
+        let e = exchange_tls(&no_name, &query, Duration::from_millis(50))
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("name"), "got: {e}");
+    }
+
+    /// The same gate over TLS: the node mints a certificate for itself, writes the CA out, and
+    /// serves DNS inside the handshake - so this is what proves the framing *and* the pinned
+    /// certificate rather than merely that a stream opened. Run by scripts/interop.sh.
+    ///
+    /// Named so that the DNS filter used by the UDP/TCP segment does not pick it up: that
+    /// segment asserts how many tests ran, and a name that drifted into it would make the count
+    /// lie.
+    #[test]
+    #[ignore = "needs the Go DNS node: run scripts/interop.sh"]
+    fn a_name_resolves_over_dot_through_the_go_node() {
+        let addr = std::env::var("SHADOWCORE_DNS_INTEROP").expect("set host:port");
+        let name = std::env::var("SHADOWCORE_DNS_NAME").expect("set a name to ask for");
+        let want: Ipv4Addr = std::env::var("SHADOWCORE_DNS_ANSWER")
+            .expect("set the address the node answers with")
+            .parse()
+            .expect("address");
+        let ca = std::env::var("SHADOWCORE_DNS_DOT_CERT").expect("set the CA to pin");
+
+        let server: SocketAddr = addr.parse().expect("host:port");
+        let mut ups = Upstreams::new();
+        ups.push_dot(Pool::System, server, "shadowcore.test", &ca);
+        let mut r = Resolver::new(ups);
+
+        let response = r.resolve(&name, dns::TYPE_A, 0).expect("resolve over tls");
+        assert_eq!(response.question, name, "the question came back whole");
+        assert_eq!(response.addresses(), vec![want], "the Go node's answer inside TLS");
     }
 
     /// The whole path: a query goes out over a real UDP socket, the answer is parsed,

@@ -20,7 +20,7 @@ cd "$(dirname "$0")/.."
 TMP=$(mktemp -d)
 BIN="$TMP/ss_server"
 cleanup() {
-  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} ${XRPID:-} ${DNSPID:-} 2>/dev/null
+  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} ${XRPID:-} ${DNSPID:-} ${DOTPID:-} 2>/dev/null
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -333,6 +333,45 @@ else
   fail=1
 fi
 kill $DNSPID 2>/dev/null; DNSPID=
+
+# ---- U3: the same resolution inside TLS (DoT) --------------------------------
+#
+# A second node, this one with a certificate of its own: the DER it writes is the CA the Rust
+# side pins, which is the policy that side uses everywhere rather than reading a trust store.
+# So the segment proves the handshake, the length-prefixed framing inside it, and the answer -
+# and nothing in between is unsigned.
+#
+# It is a separate segment rather than another test in the one above because the UDP/TCP
+# segment asserts how many tests ran; a name that drifted into its filter would make that
+# count lie.
+echo "[interop] === dot ==="
+DDER="$TMP/dot.der"
+DOTPORT=$(freeport)
+"$BIN" -dns -tls-cert "$DDER" "$DOTPORT" >"$TMP/dot.log" 2>&1 & DOTPID=$!
+if wait_port "$DOTPORT" && [ -s "$DDER" ]; then
+  if SHADOWCORE_DNS_INTEROP="127.0.0.1:$DOTPORT" SHADOWCORE_DNS_NAME="shadowcore.test" \
+     SHADOWCORE_DNS_ANSWER="203.0.113.9" SHADOWCORE_DNS_DOT_CERT="$DDER" \
+     cargo test --quiet -- --ignored --nocapture resolves_over_dot_through_the_go_node \
+       >"$TMP/dot-test.log" 2>&1; then
+    grep -E '^test result' "$TMP/dot-test.log" | sed 's/^/  /' || true
+    if ! grep -q '1 passed' "$TMP/dot-test.log"; then
+      echo "  FAIL: the TLS transport test did not run"
+      cat "$TMP/dot-test.log"
+      fail=1
+    fi
+    echo "  PASS: a name resolved over DNS-over-TLS with a pinned certificate"
+    grep -E 'dns:' "$TMP/dot.log" | sed 's/^/    node: /' || true
+  else
+    echo "  FAIL: DNS over TLS against the Go node"
+    cat "$TMP/dot-test.log" "$TMP/dot.log"
+    fail=1
+  fi
+else
+  echo "  FAIL: the DoT node did not start, or wrote no certificate"
+  tail -5 "$TMP/dot.log"
+  fail=1
+fi
+kill $DOTPID 2>/dev/null; DOTPID=
 
 if [ $fail -eq 0 ]; then
   echo "[interop] ALL PASS"
