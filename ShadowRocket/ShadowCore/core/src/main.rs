@@ -415,6 +415,13 @@ fn install_dns<D: tun::TunDevice>(
                     tunnel.intercept_dot(upstream, DNS_PORT, sni, cert);
                     format!("dot (sni {sni}, pinned {cert})")
                 }
+                config::DnsTransport::Doh => {
+                    let sni = sni.ok_or("tun_dns_transport=doh needs tun_dns_sni")?;
+                    let cert =
+                        cert.ok_or("tun_dns_transport=doh needs tun_dns_cert, the CA to pin")?;
+                    tunnel.intercept_doh(upstream, DNS_PORT, sni, cert);
+                    format!("doh (sni {sni}, pinned {cert})")
+                }
             };
             let (base, prefix_len) = {
                 let entry = tunnel.udp().expect("just installed").lock().expect("lock");

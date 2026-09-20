@@ -207,6 +207,22 @@ impl<D: TunDevice> Tunnel<D> {
         self.install_udp_entry(upstreams, dns_port);
     }
 
+    /// Hijack DNS onto a resolver reached over HTTPS (`DLWDohSocket`).
+    ///
+    /// The same pinned certificate and the same name as DoT, because it is the same server reached
+    /// a different way: what differs is only what goes on inside the session.
+    pub fn intercept_doh(
+        &mut self,
+        upstream: std::net::SocketAddr,
+        dns_port: u16,
+        sni: &str,
+        ca: &str,
+    ) {
+        let mut upstreams = Upstreams::new();
+        upstreams.push_doh(Pool::System, upstream, sni, ca);
+        self.install_udp_entry(upstreams, dns_port);
+    }
+
     /// Build the UDP side around a set of upstreams. One place, so every way of reaching a
     /// resolver installs the same entry and the same claim hook.
     fn install_udp_entry(&mut self, upstreams: Upstreams, dns_port: u16) {

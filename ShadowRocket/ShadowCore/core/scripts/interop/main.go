@@ -15,6 +15,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdsa"
@@ -584,13 +585,20 @@ func serveDNS(port string, tlsCert string) error {
 		}
 		go func(conn net.Conn) {
 			defer conn.Close()
-			// DNS over TCP prefixes the message with its length, which is the one
-			// difference from the UDP shape.
-			var lenBuf [2]byte
-			if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+			// One port, two protocols, told apart by what arrives first. DNS over TLS prefixes its
+			// message with a two-byte length; DoH begins with a request line. A real DNS message is
+			// small, so a first pair of bytes that could not be a length is an HTTP request - and
+			// the two bytes are handed on rather than dropped, since they are its first two.
+			var first [2]byte
+			if _, err := io.ReadFull(conn, first[:]); err != nil {
 				return
 			}
-			query := make([]byte, int(lenBuf[0])<<8|int(lenBuf[1]))
+			want := int(first[0])<<8 | int(first[1])
+			if want > 4096 {
+				dohAnswer(conn, first[:])
+				return
+			}
+			query := make([]byte, want)
 			if _, err := io.ReadFull(conn, query); err != nil {
 				return
 			}
@@ -602,6 +610,78 @@ func serveDNS(port string, tlsCert string) error {
 			_, _ = conn.Write(out)
 		}(conn)
 	}
+}
+
+// readHTTPHead reads until the empty line that ends a header block, starting with the bytes the
+// caller already read to tell this protocol from the one that shares the port.
+func readHTTPHead(conn net.Conn, prefix []byte) (string, error) {
+	head := append([]byte{}, prefix...)
+	one := make([]byte, 1)
+	for len(head) < 16*1024 {
+		if _, err := io.ReadFull(conn, one); err != nil {
+			return "", err
+		}
+		head = append(head, one[0])
+		if bytes.HasSuffix(head, []byte("\r\n\r\n")) {
+			return string(head), nil
+		}
+	}
+	return "", fmt.Errorf("the headers never ended")
+}
+
+// dohAnswer serves one DoH request: it reads the request, checks what RFC 8484 requires of it, and
+// answers with the DNS message as the body.
+//
+// The checks are the point of this function. A client that sends the right bytes because the test
+// told it to is not evidence; a client whose request a second implementation accepts is. So the node
+// refuses anything that is not a POST to /dns-query with both media types named, and - because
+// RFC 8484 4.1.1 asks for it - refuses a request whose DNS ID is not 0.
+func dohAnswer(conn net.Conn, prefix []byte) {
+	head, err := readHTTPHead(conn, prefix)
+	if err != nil {
+		fmt.Printf("doh: %v\n", err)
+		return
+	}
+	lines := strings.Split(head, "\r\n")
+	if len(lines) == 0 || !strings.HasPrefix(lines[0], "POST /dns-query ") {
+		fmt.Printf("doh: refused a request line %q\n", lines[0])
+		return
+	}
+	length, accept, ctype := -1, "", ""
+	for _, line := range lines[1:] {
+		name, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "content-length":
+			length, _ = strconv.Atoi(strings.TrimSpace(value))
+		case "accept":
+			accept = strings.TrimSpace(value)
+		case "content-type":
+			ctype = strings.TrimSpace(value)
+		}
+	}
+	if length < 0 || accept != "application/dns-message" || ctype != "application/dns-message" {
+		fmt.Printf("doh: refused a request (content-length %d, accept %q, content-type %q)\n", length, accept, ctype)
+		return
+	}
+	body := make([]byte, length)
+	if _, err := io.ReadFull(conn, body); err != nil {
+		fmt.Printf("doh: the body was short: %v\n", err)
+		return
+	}
+	if len(body) < 2 || body[0] != 0 || body[1] != 0 {
+		fmt.Printf("doh: refused a request whose DNS id was not 0 (% x)\n", body[:2])
+		return
+	}
+	reply := dnsAnswer(body)
+	if reply == nil {
+		return
+	}
+	fmt.Printf("doh: answered a %d-byte POST to /dns-query with id 0, %d bytes back\n", len(body), len(reply))
+	header := fmt.Sprintf("HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: %d\r\n\r\n", len(reply))
+	_, _ = conn.Write(append([]byte(header), reply...))
 }
 
 // dnsTestECH is what the node publishes in its HTTPS record: an ECHConfigList, which is what an

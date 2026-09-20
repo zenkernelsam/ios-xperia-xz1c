@@ -76,6 +76,9 @@ pub enum Transport {
     /// The same framing inside TLS (`DLWDotSocket` of §6.8), which is what makes the query
     /// unreadable on the way and the answer unforgeable on the way back.
     Tls,
+    /// DNS inside HTTPS (`DLWDohSocket` of §6.8): the query is the body of a POST and the answer is
+    /// the body of the reply. See `exchange_doh` for why this is HTTP/1.1 and what that gives up.
+    Doh,
 }
 
 /// One upstream server and how it is reached.
@@ -143,6 +146,20 @@ impl Upstreams {
         self.pools.entry(pool).or_default().push(Upstream {
             at: server,
             transport: Transport::Tls,
+            sni: sni.to_string(),
+            ca: Some(ca.to_string()),
+        });
+    }
+
+    /// Add a resolver reached over HTTPS (`DLWDohSocket`).
+    ///
+    /// The same three things DoT needs, because it is the same server reached a different way; the
+    /// path is `/dns-query`, which is the RFC's own URI template rather than a setting this kernel
+    /// made up (see `exchange_doh`).
+    pub fn push_doh(&mut self, pool: Pool, server: SocketAddr, sni: &str, ca: &str) {
+        self.pools.entry(pool).or_default().push(Upstream {
+            at: server,
+            transport: Transport::Doh,
             sni: sni.to_string(),
             ca: Some(ca.to_string()),
         });
@@ -221,7 +238,8 @@ impl Resolver {
     ///
     /// This is the path a name takes when a rule says it is not one to answer locally. The
     /// query goes out as it arrived, id and all, because the client is waiting for an answer
-    /// to *its* question - and the reply has to carry that id back, or it is not an answer.
+    /// to *its* question - and the reply has to carry that id back, or it is not an answer. DoH is
+    /// the one transport that changes that, and only on the wire: see below.
     ///
     /// The answer itself is not cached here (the client keeps its own), but the
     /// address-to-name pairs are: they are what lets a later connection to that address still
@@ -239,20 +257,36 @@ impl Resolver {
         let mut last = String::new();
         for upstream in servers {
             let label = format!("{} over {:?}", upstream.at, upstream.transport);
+            // RFC 8484 §4.1.1 applies to a forwarded query as much as to one this device asked
+            // itself: the wire carries a DNS ID of 0 and HTTP carries the correlation. The client's
+            // own id goes back on the reply before it is handed over, and the check below is made
+            // against what was actually on the wire.
+            let mut attempt = query.to_vec();
+            let doh = upstream.transport == Transport::Doh;
+            if doh {
+                attempt[..2].copy_from_slice(&0u16.to_be_bytes());
+            }
             let reply = match upstream.transport {
-                Transport::Udp => exchange_udp(upstream.at, query, self.timeout),
-                Transport::Tcp => exchange_tcp(upstream.at, query, self.timeout),
-                Transport::Tls => exchange_tls(&upstream, query, self.timeout),
+                Transport::Udp => exchange_udp(upstream.at, &attempt, self.timeout),
+                Transport::Tcp => exchange_tcp(upstream.at, &attempt, self.timeout),
+                Transport::Tls => exchange_tls(&upstream, &attempt, self.timeout),
+                Transport::Doh => exchange_doh(&upstream, &attempt, self.timeout),
             };
             match reply {
-                Ok(reply) => match dns::parse(&reply) {
-                    Ok(parsed) if parsed.id == id => {
-                        self.remember(&parsed, now);
-                        return Ok(reply);
+                Ok(mut reply) => {
+                    let expected = if doh { 0 } else { id };
+                    match dns::parse(&reply) {
+                        Ok(parsed) if parsed.id == expected => {
+                            if doh {
+                                reply[..2].copy_from_slice(&id.to_be_bytes());
+                            }
+                            self.remember(&parsed, now);
+                            return Ok(reply);
+                        }
+                        Ok(other) => last = format!("{label}: the reply carried id {}", other.id),
+                        Err(e) => last = format!("{label}: {e}"),
                     }
-                    Ok(other) => last = format!("{label}: the reply carried id {}", other.id),
-                    Err(e) => last = format!("{label}: {e}"),
-                },
+                }
                 Err(e) => last = format!("{label}: {e}"),
             }
         }
@@ -356,21 +390,38 @@ impl Resolver {
 
     fn ask(&self, upstream: &Upstream, name: &str, qtype: u16) -> Result<Response, String> {
         let id = dns::random_id();
-        let query = dns::query(id, name, qtype)?;
+        let mut query = dns::query(id, name, qtype)?;
+        // RFC 8484 §4.1.1: a DoH client SHOULD put a DNS ID of 0 in every request, because HTTP is
+        // what correlates the reply with the request - and a varying id would make two clients'
+        // identical questions cache separately. The id the caller needs goes back on below.
+        if upstream.transport == Transport::Doh {
+            query[..2].copy_from_slice(&0u16.to_be_bytes());
+        }
         let answer = match upstream.transport {
             Transport::Udp => exchange_udp(upstream.at, &query, self.timeout),
             Transport::Tcp => exchange_tcp(upstream.at, &query, self.timeout),
             Transport::Tls => exchange_tls(upstream, &query, self.timeout),
+            Transport::Doh => exchange_doh(upstream, &query, self.timeout),
         }
         .map_err(|e| e.to_string())?;
-        let response = dns::parse(&answer)?;
-        // A response that does not carry the question's id is not an answer to this
-        // question, and taking it would be how a forged reply gets into the cache.
-        if response.id != id {
+        let mut response = dns::parse(&answer)?;
+        // A response that does not carry the question's id is not an answer to this question, and
+        // taking it would be how a forged reply gets into the cache. For DoH the id the request
+        // carried is 0, so that is what the check is against - and then the caller's own id goes
+        // back on, because everything above this line treats the id as the correlation.
+        let expected = if upstream.transport == Transport::Doh {
+            0
+        } else {
+            id
+        };
+        if response.id != expected {
             return Err(format!(
-                "the reply carried id {} and the query carried {id}",
+                "the reply carried id {} and the query carried {expected}",
                 response.id
             ));
+        }
+        if upstream.transport == Transport::Doh {
+            response.id = id;
         }
         if response.truncated {
             // TC means the answer did not fit the transport, which is exactly what TCP
@@ -384,7 +435,7 @@ impl Resolver {
                     retry.transport = Transport::Tcp;
                     self.ask(&retry, name, qtype)
                 }
-                Transport::Tcp | Transport::Tls => {
+                Transport::Tcp | Transport::Tls | Transport::Doh => {
                     Err("the reply was truncated on the transport that carries it".into())
                 }
             };
@@ -419,6 +470,16 @@ fn exchange_tcp(server: SocketAddr, query: &[u8], timeout: Duration) -> io::Resu
 /// parameters missing is a configuration error and says so, rather than falling back to
 /// something unsigned.
 fn exchange_tls(upstream: &Upstream, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    let mut stream = tls_session(upstream, timeout)?;
+    framed(&mut stream, query)
+}
+
+/// A TLS session to an upstream, with the CA pinned and the name its certificate must carry.
+///
+/// DoT and DoH need exactly this and need it *before* they differ: what goes on inside the session
+/// is the whole difference between them, and the trust decision is not allowed to differ at all -
+/// this device pins the CA everywhere a certificate is checked.
+fn tls_session(upstream: &Upstream, timeout: Duration) -> io::Result<crate::tls::TlsStream> {
     let ca = upstream.ca.as_deref().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -435,8 +496,117 @@ fn exchange_tls(upstream: &Upstream, query: &[u8], timeout: Duration) -> io::Res
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let roots = Arc::new(crate::tls::pinned_roots(ca)?);
-    let mut stream = crate::tls::connect(stream, &upstream.sni, roots)?;
-    framed(&mut stream, query)
+    crate::tls::connect(stream, &upstream.sni, roots)
+}
+
+/// One DoH exchange: the query as the body of a POST, the answer as the body of the reply.
+///
+/// RFC 8484 defines this, and the version it settles is worth stating rather than assuming: §5.2
+/// says HTTP/2 is the minimum *recommended* version and that "earlier versions of HTTP are capable
+/// of conveying the semantic requirements of DoH". So this is HTTP/1.1 - a conformant client, not
+/// an approximation - and what is given up is exactly what §5.2 gives it up for: parallelism and
+/// header compression across many queries, which one query on one connection does not need.
+///
+/// What the RFC *does* require is on the wire here: POST to the server's URI (its template is
+/// `https://server/dns-query{?dns}`, so the path is `/dns-query`), `content-type` and `accept` both
+/// `application/dns-message`, and a `Host` header naming the server.
+fn exchange_doh(upstream: &Upstream, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    // The Host header is the name the certificate is for: this device already requires an HTTPS
+    // upstream to name one (that is what the pin is checked against), and inventing a second name
+    // for the same server would be a second thing to get wrong.
+    let host = upstream.sni.clone();
+    let mut stream = tls_session(upstream, timeout)?;
+
+    let mut request = Vec::with_capacity(query.len() + 192);
+    request.extend_from_slice(
+        format!(
+            "POST /dns-query HTTP/1.1\r\nhost: {host}\r\naccept: application/dns-message\r\n\
+             content-type: application/dns-message\r\ncontent-length: {}\r\n\r\n",
+            query.len()
+        )
+        .as_bytes(),
+    );
+    request.extend_from_slice(query);
+    stream.write_all(&request)?;
+    read_doh_response(&mut stream)
+}
+
+/// Read one HTTP/1.1 response: its status line, its headers, and the body they describe.
+fn read_doh_response<S: Read>(stream: &mut S) -> io::Result<Vec<u8>> {
+    let head = read_head(stream)?;
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap_or_default().to_string();
+    // Only 2xx is an answer to this request. A redirect in particular is not followed: RFC 8484
+    // §5.3 makes the client establish that the URI it chose is the one to use, and following a
+    // redirect would be accepting a different server's word for that.
+    if !(status.starts_with("HTTP/1.1 2") || status.starts_with("HTTP/1.0 2")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the server answered {status:?}"),
+        ));
+    }
+    let mut length: Option<usize> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        match name.trim().to_ascii_lowercase().as_str() {
+            "content-length" => {
+                length = Some(value.trim().parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("a content-length of {:?}", value.trim()),
+                    )
+                })?);
+            }
+            // Chunked is legal HTTP and this reader does not implement it, so it says so rather
+            // than reading chunk sizes as if they were DNS.
+            "transfer-encoding" if value.trim().eq_ignore_ascii_case("chunked") => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the server used chunked transfer-encoding, which this reader does not implement",
+                ));
+            }
+            _ => {}
+        }
+    }
+    match length {
+        Some(len) => {
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body)?;
+            Ok(body)
+        }
+        // Neither a length nor chunking: the body runs to the end of the connection, which is the
+        // third thing HTTP/1.1 allows and the last one left here.
+        None => {
+            let mut body = Vec::new();
+            stream.read_to_end(&mut body)?;
+            Ok(body)
+        }
+    }
+}
+
+/// The header block, up to and including the empty line that ends it.
+///
+/// Read a byte at a time on purpose: byte reads cannot run past the end of the headers into the
+/// body, and a DNS request's headers are a couple of hundred bytes. A peer that never ends its
+/// headers is an error rather than a reason to keep growing.
+fn read_head<S: Read>(stream: &mut S) -> io::Result<Vec<u8>> {
+    const MAX_HEAD: usize = 16 * 1024;
+    let mut head = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while head.len() < MAX_HEAD {
+        stream.read_exact(&mut byte)?;
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            return Ok(head);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the response headers never ended",
+    ))
 }
 
 /// The message shape TCP and TLS share: a two-byte length before the query, and the reply read
@@ -526,6 +696,57 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
     use std::thread;
+
+    /// The HTTP reader, over bytes, without a socket: what a reply has to look like to be taken as
+    /// an answer, and what it looks like when it is not one.
+    #[test]
+    fn an_http_response_is_read_only_when_it_is_one() {
+        let body: &[u8] = &[0x12, 0x34, 0x00, 0x00];
+        let ok: &[u8] =
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: 4\r\n\r\n\x12\x34\x00\x00";
+        assert_eq!(read_doh_response(&mut &ok[..]).expect("a 200"), body);
+
+        // A header name's case is not part of it, and a body with no length runs to the end.
+        let upper: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n\x12\x34\x00\x00";
+        assert_eq!(read_doh_response(&mut &upper[..]).expect("a 200"), body);
+        let bare: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nanything at all";
+        assert_eq!(
+            read_doh_response(&mut &bare[..]).expect("no length"),
+            b"anything at all"
+        );
+
+        // A status that is not 2xx is not an answer. A redirect in particular is not followed, and
+        // the error says which status it was rather than only that something went wrong.
+        let redirect: &[u8] = b"HTTP/1.1 301 Moved Permanently\r\nlocation: /elsewhere\r\n\r\n";
+        let err = read_doh_response(&mut &redirect[..]).expect_err("a redirect");
+        assert!(err.to_string().contains("301"), "got: {err}");
+
+        // A length that is not a number, and a body shorter than the length it declared: the second
+        // is the one that matters, because taking a short body would hand half a DNS message to the
+        // parser and look like a decoding bug.
+        let bad: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: many\r\n\r\n";
+        let err = read_doh_response(&mut &bad[..]).expect_err("a bad length");
+        assert!(err.to_string().contains("content-length"), "got: {err}");
+        let short: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n\x01\x02";
+        let err = read_doh_response(&mut &short[..]).expect_err("a short body");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Chunked is legal HTTP and is not implemented, so it is refused by name instead of being
+        // read as if the chunk sizes were DNS.
+        let chunked: &[u8] =
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4\r\nab\r\n0\r\n\r\n";
+        let err = read_doh_response(&mut &chunked[..]).expect_err("chunked");
+        assert!(err.to_string().contains("chunked"), "got: {err}");
+
+        // Headers that never end stop at the bound; a peer that just stops is an EOF.
+        let mut never: Vec<u8> = b"HTTP/1.1 200 OK\r\n".to_vec();
+        never.extend(std::iter::repeat_n(b'x', 20_000));
+        let err = read_doh_response(&mut &never[..]).expect_err("no end");
+        assert!(err.to_string().contains("never ended"), "got: {err}");
+        let cut: &[u8] = b"HTTP/1.1 200 OK\r\nx: y\r\n";
+        let err = read_doh_response(&mut &cut[..]).expect_err("a short read");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     /// The reply a stub sends: the query's id and question verbatim, then one A record.
     ///
@@ -903,6 +1124,45 @@ mod tests {
             vec![want],
             "the Go node's answer inside TLS"
         );
+    }
+
+    /// The DoH path against the Go node, where the evidence is the peer's reading of the request
+    /// rather than this side's idea of what it sent: the node answers only a POST to `/dns-query`
+    /// with both media types named and a DNS ID of 0 (RFC 8484 §4.1.1).
+    ///
+    /// The forwarded query is the one that shows the id handling - it arrives with the client's id,
+    /// goes out as 0, and comes back with the client's id restored.
+    #[test]
+    #[ignore = "needs the Go DNS node: run scripts/interop.sh"]
+    fn a_name_resolves_over_doh_through_the_go_node() {
+        let addr = std::env::var("SHADOWCORE_DNS_INTEROP").expect("set host:port");
+        let name = std::env::var("SHADOWCORE_DNS_NAME").expect("set a name to ask for");
+        let want: Ipv4Addr = std::env::var("SHADOWCORE_DNS_ANSWER")
+            .expect("set the address the node answers with")
+            .parse()
+            .expect("address");
+        let ca = std::env::var("SHADOWCORE_DNS_DOH_CERT").expect("set the CA to pin");
+
+        let server: SocketAddr = addr.parse().expect("host:port");
+        let mut ups = Upstreams::new();
+        ups.push_doh(Pool::System, server, "shadowcore.test", &ca);
+        let mut r = Resolver::new(ups);
+
+        let response = r
+            .resolve(&name, dns::TYPE_A, 0)
+            .expect("resolve over https");
+        assert_eq!(response.question, name, "the question came back whole");
+        assert_eq!(
+            response.addresses(),
+            vec![want],
+            "the Go node's answer inside HTTPS"
+        );
+
+        let query = dns::query(0xBEEF, &name, dns::TYPE_A).expect("a query");
+        let reply = r.forward(&query, 0).expect("forwarded over https");
+        let parsed = dns::parse(&reply).expect("the reply parses");
+        assert_eq!(parsed.id, 0xBEEF, "the caller's id came back");
+        assert_eq!(parsed.addresses(), vec![want]);
     }
 
     /// The whole path: a query goes out over a real UDP socket, the answer is parsed,

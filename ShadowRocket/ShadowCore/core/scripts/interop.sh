@@ -386,6 +386,46 @@ else
 fi
 kill $DOTPID 2>/dev/null; DOTPID=
 
+#
+# DoH is the same node on the same port: the two protocols are told apart by the first bytes, and the
+# node answers only a request of the shape RFC 8484 describes - a POST to /dns-query with both media
+# types named and a DNS ID of 0. That is the evidence here: the peer's reading of the request, not
+# this side's idea of what it sent.
+#
+echo "[interop] === doh ==="
+HDER="$TMP/doh.der"
+DOHPORT=$(freeport)
+"$BIN" -dns -tls-cert "$HDER" "$DOHPORT" >"$TMP/doh.log" 2>&1 & DOHPID=$!
+if wait_port "$DOHPORT" && [ -s "$HDER" ]; then
+  if SHADOWCORE_DNS_INTEROP="127.0.0.1:$DOHPORT" SHADOWCORE_DNS_NAME="shadowcore.test" \
+     SHADOWCORE_DNS_ANSWER="203.0.113.9" SHADOWCORE_DNS_DOH_CERT="$HDER" \
+     cargo test --quiet -- --ignored --nocapture resolves_over_doh_through_the_go_node \
+       >"$TMP/doh-test.log" 2>&1; then
+    grep -E '^test result' "$TMP/doh-test.log" | sed 's/^/  /' || true
+    if ! grep -q '1 passed' "$TMP/doh-test.log"; then
+      echo "  FAIL: the DoH transport test did not run"
+      cat "$TMP/doh-test.log"
+      fail=1
+    fi
+    if ! grep -q 'answered a .* POST to /dns-query with id 0' "$TMP/doh.log"; then
+      echo "  FAIL: the node did not take the request as conformant DoH"
+      cat "$TMP/doh.log"
+      fail=1
+    fi
+    echo "  PASS: a name resolved over DNS-over-HTTPS, and the node accepted the request"
+    grep -E 'doh:' "$TMP/doh.log" | sed 's/^/    node: /' || true
+  else
+    echo "  FAIL: DNS over HTTPS against the Go node"
+    cat "$TMP/doh-test.log" "$TMP/doh.log"
+    fail=1
+  fi
+else
+  echo "  FAIL: the DoH node did not start, or wrote no certificate"
+  tail -5 "$TMP/doh.log"
+  fail=1
+fi
+kill $DOHPID 2>/dev/null; DOHPID=
+
 if [ $fail -eq 0 ]; then
   echo "[interop] ALL PASS"
 else

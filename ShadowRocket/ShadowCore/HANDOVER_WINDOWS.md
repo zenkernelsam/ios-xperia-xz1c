@@ -203,8 +203,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 #   tun=10.9.0.2/24
 #   tun_port=80
 #   tun_dns=1.1.1.1:53
-#   tun_dns_transport=tcp     # udp（默认）/ tcp / dot；截断应答无论选哪个都会重试到 TCP
-#   # DoT 还要两样（缺一就拒绝启动）：证书上的名字，以及要钉住的 CA
+#   tun_dns_transport=tcp     # udp（默认）/ tcp / dot / doh；截断应答无论选哪个都会重试到 TCP
+#   # dot 与 doh 还要两样（缺一就拒绝启动）：证书上的名字，以及要钉住的 CA
 #   tun_dns_sni=cloudflare-dns.com
 #   tun_dns_cert=/path/to/ca.der
 #   rule=DOMAIN-SUFFIX,example.com,DIRECT    # 可重复，按序；第一条命中即答案
@@ -289,7 +289,13 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     上游传输：**UDP、TCP 与 DoT 都通**（`dns_tunnel::Transport`），**截断应答按 RFC 1035 §4.2.2 用同一服务器的 TCP 再问一次**
     —— 这正是作者 `fallbackTransportForQuery:` 的做法，也是"UDP 能跑"与"大应答拿得到"的区别。
     DoT 跑在**钉住 CA 的 TLS** 里（`tun_dns_sni` + `tun_dns_cert`），与 Trojan 同一套证书策略；
-    `interop.sh` 的 `=== dot ===` 段让 Go 节点自签一份证书去验它。仍有 DoH/DoQ（前者缺 HTTP 层、后者缺 QUIC）。
+    `interop.sh` 的 `=== dot ===` 段让 Go 节点自签一份证书去验它。**DoH 也已通**（`tun_dns_transport=doh`）：
+    先读 RFC 8484 才决定的版本 —— 它 §5.2 写“HTTP/2 是最低*推荐*版本，更早版本的 HTTP 能承载 DoH 的语义要求”，
+    所以这里是 **HTTP/1.1 的合规 DoH**（不是近似）：POST `/dns-query`（RFC 自己的 URI 模板）、
+    `content-type`/`accept: application/dns-message`、以及 §4.1.1 的“**DNS ID 用 0**”（回包再把调用方 id 装上，
+    而校验仍对着线上那个值做）；chunked 与重定向都明确拒绝。`=== doh ===` 段由 **Go 节点侧校验**：
+    只在形状合 RFC 时才回答，日志里的 `answered a ... POST to /dns-query with id 0` 被脚本断言。
+    **仍未做：DoH 的 HTTP/2**（需自写 HPACK + 帧 + 流状态机；§5.2 说那只影响并行度与头压缩）与 **DoQ**（缺 QUIC）。
     出货二进制也会装它：tun 段写 `tun_dns=<host:port>`（JSON 用 `"dns"`），启动时打印 `dns hijack on/off`。
   - **U6**（UDP）：决策 `udp::decide` → 报文编解码 `udp_packet` → 每流 socket `udp_relay` → 执行层
     `udp_entry` → `Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，已接通并有端到端测试。
@@ -344,7 +350,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   - 修复：`drain()` 排空到不再有进展（就绪后 + 认领时）；回归测试 `a_buffering_end_is_drained_not_left_holding`
     **在无修复时必失败**（只收到第一个字节，第二个 `WouldBlock`）。
   - 量化：修复前 pool **2/25**（另有历史 1/6、1/20），同一量具下 poll_pipe **0/8**；**修复后 pool 0/25**（同一量具、同一参数）。
-- **仍未做**：U3 余项（DoT/DoH/DoQ、ECH）、U4 的其余部分（四源加载 / `payload:` / UDP 侧规则）、U5 链式传输、中继形态的 UDP（`backendXUDPPacket`）、U7 控制通道、U8 Lua。
+- **仍未做**：U3 余项（DoH 的 HTTP/2、DoQ、ECH 的 TLS 半边）、U4 的其余部分（SQLite/dastrie/MMDB 三源、`payload:`）、
+  U5 链式传输、中继形态的 UDP（`backendXUDPPacket`/UoT，即“规则要求走代理的 UDP”）、U7 控制通道、U8 Lua。
 - **需要 root、必须你手动跑**：`sudo target/debug/shadowcore -tun-selftest`；以及真 utun 下的三内核对比。
 
 ---
