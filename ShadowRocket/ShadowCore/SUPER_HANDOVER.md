@@ -86,6 +86,9 @@ ShadowCore/                       # ★ 自研内核
 - `e6a0da2` perf(core): wait on the flows as well as the device（去掉"每响应 10ms 延迟地板"）
 - `4e32152` refactor(core): lift the poll relay out of poll_pipe into a Relay（共用事件循环**第一步**，纯重构）
 - `8740402` feat(core): a shared event loop for relays, off by default and said so（worker pool；A/B 实测比 `poll_pipe` 慢 19%/29%，故**不做默认**）
+- `8c44e62` docs: the Windows handover as a deliverable, blocker list included（含四处 Windows 原生构建阻塞点的静态审计）
+- `7cdc923` feat(core): the VMess and VLESS wire codecs, with the KDF pinned to Go（协议层：KDF/authID/密封头/chunk/响应头）
+- `bac5846` feat(core): VMess and VLESS behind the registry, settled by interop（**U2 完成**：两行已可用）
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
@@ -255,7 +258,7 @@ ShadowCore/                       # ★ 自研内核
    "TUN→ShadowCore→出站" 与 "TUN→Xray/sing-box" 的同用例对比、3+ 次取中位。
 10. 上层（U 层）：~~U1 SS 全 AEAD~~：✅ 见 §6b（两个 cipher 与 Go 独立实现三层互通；KAT 由 Go 生成）。
     数据面装配（§6a）已通：TUN→栈→F5→后端、且加密链路已验证。
-    U2：Trojan 帧 + **TLS** 已完成（§6c，含入站 poll 中继）；VMess/VLESS 未做。
+    U2：Trojan 帧 + **TLS**（§6c）+ **VMess/VLESS 已完成并与独立实现互通**（`bac5846`）——注册表两行已可用；`scripts/interop.sh` 新增 vmess/vless 段，对端是 **Xray（只作 peer，内核不链接不导入）**，双向都断言到 body。三个**只有真互通才能发现**的协议细节见 §9（cmdKey 不是 uuid / 地址端口在前 / chunk 长度前缀计的是密封长度）。
     余下 U 层：VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
     **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
     → **下一步优先：共用事件循环 —— 已做完并测出"此路不通"**（`4e32152` + `8740402`）。
@@ -305,6 +308,11 @@ ShadowCore/                       # ★ 自研内核
 - **共享工作区被他人改到编译不过时，用 `git archive` 做隔离验证**：`git archive HEAD <crate> | tar -x -C core/target/verify`，再把**自己的文件**覆盖进去（`cp` 三份），在副本里 `make test`。好处有三：不碰对方在飞的改动、不动工作区、且**提交后的树本身就是验证过的那棵树**（HEAD + 我的文件）。本次 `cipher.rs` 被并行会话改成编译不过，`8740402` 就是这样验出来的。
 - **两个会话共用一个 shell 会互相抢终端**：`is_background` 起的命令会被另一个会话的命令整条替换，回显看到的不是自己的输出；`/tmp` 里的日志会随重启或对方清理而消失。结论：长任务的日志写进工程内 `core/target/`（已 gitignore），并且**用文件校验结果，不要靠终端回显**。
 - **`#[cfg(unix)]` 下的 `pub fn` 分两类，调用路径不同**：关联函数是 `relay_pool::RelayPool::global()`，模块级函数是 `relay_pool::enabled()`。把后者写进 `impl` 里，调用点会报 `cannot find function`（本次为此白编译两轮）。写之前先想它属于"某个 pool 实例"还是"要不要用 pool"。
+- **互通是线格式的唯一判据，自洽测试永远发现不了这三类错**（U2 VMess/VLESS 实测，`bac5846`）：
+  - **命令密钥不是 uuid**。作者的 `NewID` 是 `MD5(uuid ‖ "c48619fe-8f02-49e0-b9e9-edf763e17e21")`，所有头 KDF 都拿它的结果当种子。直接用 uuid 当种子 → 节点报 `user do not exist`（看起来像鉴权失败，实际是密钥错）。
+  - **地址是“端口在前”**。VMess 与 VLESS 都是 `[cmd][port(2)][atyp][addr]`，与 SOCKS5 的 `[atyp][addr][port]` **不同**。写成端口在后时，节点把前两字节当端口、把随后的字节当未知地址类型，于是**校验和窗口偏移两字节**，报的是 `invalid auth`（而不是“地址非法”）——症状会把人指向错误的方向。
+  - **长度前缀两处语义不同**。body chunk 的长度前缀计的是**密封长度**（含 16B tag），而响应头的长度记录计的是**明文长度**；两者帧形一样但含义不同。写错后者会让节点在第一个 body chunk 到达时就关连接，客户端只看到“零字节 EOF”。
+  - 配套证据手段（可复用）：能被外部向量钉住的就钉住（AES 单块用 FIPS-197、cmdKey 用 Python hashlib、FNV-1a 用 Python 按公开定义算、KDF 用 Go 标准库 HMAC）；**钉不住的（地址序、长度前缀）只能靠独立对端**。
 - 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。
 - Go 侧拉 `golang.org/x/crypto` **可以联网**（proxy.golang.org 通），因此 ChaCha20-Poly1305 也能找到独立 oracle；Go 的 `%q` 打印 `[]byte` **不是**合法 Rust 字面量（`\a`/`\v`/裸 UTF-8），KAT 生成器要输出 hex。
 - **别把"每方向一线程"当成通用中继**：`pipe()` 需要 `dup()` 出两个可独立阻塞的流，而 TLS 会话是**一个对象 + 一把锁**，一线程阻塞读会持锁让另一线程写不进去 → 死锁（现象是握手后 0 字节、不报错）。判据是"能不能被两个线程各持一半"，不是"是不是 socket"。
