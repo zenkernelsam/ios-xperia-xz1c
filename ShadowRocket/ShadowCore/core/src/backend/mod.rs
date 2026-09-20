@@ -27,6 +27,12 @@ use std::io;
 pub struct Server {
     #[serde(rename = "type")]
     pub kind: String,
+    /// What a config calls this node. Empty is an unnamed node, which a group's member cannot refer to.
+    ///
+    /// The engine's members are `serverId`s into its own store (§6.20) and a node here carries its name
+    /// with it instead, because this kernel's nodes come from one config rather than from a database.
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub host: String,
     #[serde(default)]
@@ -54,6 +60,7 @@ impl Default for Server {
     fn default() -> Self {
         Server {
             kind: "direct".into(),
+            name: String::new(),
             host: String::new(),
             port: 0,
             password: String::new(),

@@ -359,12 +359,15 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   （§6.25 的五个：`directInBytes/directOutBytes/proxyInBytes/proxyOutBytes/reject`，原子量，累加在 `Tunnel::service` 真正过字节的地方与 `refuse()`）。入口用的是早就有的“网关地址 :80”分支（§3.3）。
   **默认关门**：引擎的控制报文经 `dlw_decryptedNetworkData` 加密，而规范未描述该层，所以报文会被拒并说明原因；本实现自己的开关 `tun_control=plain` 才能打开（仅用于测试/同机对端）。
   未做：加密本身、`group.read`/`tsnet.read`/`dns.lookup` 的 payload、§6.25 的 SQLite 落库与 wifi/cellular 拆列。
-- **U4 的“分组与测速”（本轮，尚未接线）**：`core/src/group.rs` —— §6.20 的四种策略（`select`/`url-test`/`fallback`/`load-balance`）与字段（`URL`/`interval`/`timeout`/`tolerance`/`selected`/`next`），探测作为**参数**（闭包）以便用数字检验判据；11 条测试。
-  **未做**：配置面与规则路径接线（`Policy::Named` 目前仍= 配置的代理）、真实探测（过成员拨一次计时）、探测并发（规范有 `_parallelCountForServerCount`，本实现串行——胜者不变）、`load-balance` 的分配规则（规范未记录，本实现取“一次一个存活成员”）。
-- **U8 Lua 桥（本轮）**：`core/src/lua.rs` —— VM 初始化序列（`luaL_openlibs` → 注册模块 → 注入 `settings={user,password,method}` → 载入并执行脚本）与 §3.5 记的调用 ABI（`f(self,data) -> (code:int, data:string)`，`self` 是 lightuserdata，每次调用后推进一步增量 GC）；**返回值字节相同则复用原缓冲**（`Returned::Same`）。`backend` 模块 13 个函数 + 四个枚举（ADDRESS/PROXY/SUPPORT/RESULT）与 `network`（htons/htonl/ntohs/ntohl）已实现；
+- **U4 的策略分组（本轮接线完成）**：`core/src/group.rs` + 配置面 + 规则路径。§6.20 的四种策略（`select`/`url-test`/`fallback`/`load-balance`）与字段（`URL`/`interval`/`timeout`/`tolerance`/`selected`/`next`）；
+  配置：键值式 `node_name=<名>` / `group=<名>,<类型>[,url=…][,interval=…][,timeout=…][,tolerance=…][,select=<成员>]` / `member=<组>,<节点名>`（可重复），JSON 式 `servers[].name` + `groups[]`；
+  **9 种不成立的组会被拒绝启动**（成员无节点/策略名错/无成员/选了非成员/未知设置/非数字/顺序错等）；规则的策略为组名时走 `group.pick()`（不再等于配置的代理）。
+  **端到端**：一条规则 + `load-balance` 两成员（一死一活）→ 第一跳走死成员被拒（`could not be reached`）、第二跳走活成员拿到 body、两条都不走默认后端 ✓。
+  **仍未做**：真实探测（“过成员拨一次计时”及其后台线程）、探测并发（规范有 `_parallelCountForServerCount`）。
+- **U8 Lua 桥（上一轮）**：`core/src/lua.rs` —— VM 初始化序列（`luaL_openlibs` → 注册模块 → 注入 `settings={user,password,method}` → 载入并执行脚本）与 §3.5 记的调用 ABI（`f(self,data) -> (code:int, data:string)`，`self` 是 lightuserdata，每次调用后推进一步增量 GC）；**返回值字节相同则复用原缓冲**（`Returned::Same`）。`backend` 模块 13 个函数 + 四个枚举（ADDRESS/PROXY/SUPPORT/RESULT）与 `network`（htons/htonl/ntohs/ntohl）已实现；
   **未做**：`crypto`/`http` 两个模块（规范只给了函数名、没说算什么，因此**不注册**，调用会 nil 报错）、以及把八个 backend 钩子接到脚本方法名（**规范未记录方法名**）。依赖 `mlua`（vendored Lua 5.4）+ 约 137 KiB。
 - **U5 链式（更正）**：交接里“`build_chain` 深度 9”容易读成多跳可用，实际上 `Chain` 是**透传**（`dial` 直接调内层）；多跳卡在**未记录的链头字节布局**上，如实标为未做。
-- **仍未做**：U3 余项（DoQ；ECH 的 TLS 半边仍待你拍板配置从哪来）、U4 的其余部分（SQLite/dastrie/MMDB 三源、`payload:`）、
+- **仍未做**：U3 余项（DoQ；ECH 的 TLS 半边仍待你拍板配置从哪来）、U4 的其余部分（SQLite/dastrie/MMDB 三源、`payload:`、分组的**真实探测**与探测并发）、
   U5 的**多跳**（卡在未记录的链头字节格式）与 mux、中继形态的 UDP（`backendXUDPPacket`/UoT）、U7 的加密与其余 action、U8 的两个模块与八个钩子。
 - **需要 root、必须你手动跑**：`sudo target/debug/shadowcore -tun-selftest`；以及真 utun 下的三内核对比。
 

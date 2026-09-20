@@ -387,6 +387,7 @@ mod tests {
 
     fn node(host: &str, port: u16) -> Server {
         Server {
+            name: String::new(),
             kind: "Shadowsocks".into(),
             host: host.into(),
             port,

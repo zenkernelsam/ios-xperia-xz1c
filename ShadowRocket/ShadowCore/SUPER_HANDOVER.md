@@ -136,7 +136,7 @@ ShadowCore/                       # ★ 自研内核
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
-- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **240 passed / 0 failed / 22 ignored**；`make test` 的 **9 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo build --release` **0 warning**；release 二进制 **2.62 MiB**（含 vendored Lua 5.4 的 ~137 KiB）。
+- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **254 passed / 0 failed / 22 ignored**；`make test` 的 **9 段全 ALL PASS** —— `aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `dns` / `dot` / `doh` / `doh-h2`，另加 `[smoke]` `[tun]` ALL PASS；`cargo build --release` **0 warning**；release 二进制 **2.62 MiB**（含 vendored Lua 5.4 的 ~137 KiB）。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
@@ -342,12 +342,18 @@ ShadowCore/                       # ★ 自研内核
           - `=== doh-h2 ===`：三条不同名字的查询 → 节点侧日志证明**三条请求来自同一个客户端地址**且 `proto HTTP/2.0`（比“数连接”强：探活连接会自己占一条），`interop.sh` 断言 3 条请求 + 1 个地址 ✓（另断言 `doh_connections()==1`）。
           - 回退：拿那个**不声明任何协议的 DoT/DoH 单端口节点**当对端 → 同一套代码退成 HTTP/1.1 并把名字解出来 ✓。
         - 坑（已写进 §9）：第一版的回退**从未发生** —— 因为 **rustls 不把 ALPN 协商成功当作握手成功的条件**（服务器不回 ALPN 时握手照样通过），于是我把 h2 前言发给了一个 HTTP/1.1 服务器，对端的反应是 `refused a request line "PRI * HTTP/2.0"`。修法是**把 `alpn_protocol()` 读回来校验**（`TlsStream::alpn()` 就是为此加的）。
-      - ✅ **U4 余项之一：策略分组与测速的模型（本轮，尚未接线）**：§6.20 把这一块记得足够深（四种策略、`DLWGroup` 的字段、测速器的分工、以及**切换判据** `_needsUpdatePolicyWithWinner:currentKey:` 配 `currentMinTime`/`tolerance`），所以本轮做 `group.rs`：
+      - ✅ **U4 的策略分组：接线完成（本轮）**：上一轮做了模型，这一轮把它接上——
+        - **配置面**（两种形态都支持；节点命名与组定义是本实现自己的键，因为引擎的组存在它自己的库里、成员是 `serverId`）：键值式 `node_name=<名>`（给上一个 `server=` 起名）、`group=<名>,<类型>[,url=…][,interval=…][,timeout=…][,tolerance=…][,select=<成员>]`、`member=<组>,<节点名>`（可重复，顺序有意义）；JSON 式 `servers[].name` 与 `groups[]`（字段名照 §6.20 的 `name`/`type`/`url`/`interval`/`timeout`/`tolerance`/`members`/`selected`）。
+        - **校验是两步且都是硬错**：读取阶段管“未知设置/不是四种策略之一/缺名与类型”，`Config::groups()` 阶段管“成员无此节点/选了不是成员的成员/没有成员”—— 后一步必须独立，因为 `member=` 可以引用后面的行。启动时卡住而不是“带着少一个成员的组”跑。
+        - **规则路径**：`Tunnel::set_groups(groups, nodes)` 为每个成员节点**建一次**后端（组成员是按流发放的，节点的手续属于节点而不是每条连接），accept 路径上规则策略为组名时走 `member_for()` → `group.pick()`；名字不是组时就还是“等于配置的代理” ✓（这是有组之前它就有的含义）。
+        - **端到端验收（这条最有力）**：一条 `IP-CIDR,127.0.0.1/32,lb` 规则 + `lb` 组（`load-balance`，两成员：一个 Shadowsocks 指向无人监听的端口、一个 direct）→ **第一跳走死成员**：客户端被拒且理由里是 `could not be reached` ✓；**第二跳走活成员**：origin 的 body 到达 ✓；并且**两条都没走隧道自己的后端**（后端是个记录器，`targets()` 为空）✓✓ —— 一次性证明了“按流轮转”“成员确实不同”“组名确实接管了默认路由”三件事。另有 **9 种不成立的组各被拒绝**（成员无节点/策略名错/无成员/选了非成员/未知设置/非数字/`member=` 先于 `group=`/`node_name=` 先于 `server=`/缺名与类型）+ 两种形态的读取测试。
+        - ⏭ **仍未做：真实探测**（“过成员拨一次并计时”及其后台线程；模型已把探测做成闭包参数，所以只差一个实现），以及探测的并发（规范有 `_parallelCountForServerCount`）。
+      - ✅ **U4 的策略分组：模型（上一轮）**：§6.20 把这一块记得足够深（四种策略、`DLWGroup` 的字段、测速器的分工、**切换判据** `_needsUpdatePolicyWithWinner:currentKey:` 配 `currentMinTime`/`tolerance`），所以先做了 `group.rs`：
         - **四种策略**按名字实现：`select`（钉在 `selected`，它不应答时按**组内顺序**顺延 —— 不是选最快的）/ `url-test`（最小耗时者胜，但**只有当赢家比在用的快超过 `tolerance` 才切** —— 这正是 `tolerance` 字段的意义）/ `fallback`（按顺序取**第一个应答的**，不看快慢）/ `load-balance`（在存活成员间轮流）。
         - **判据可被数字检验**：探测是一个**参数**（闭包）—— 真实实现是“过该成员拨一次并计时”，而测试传自己选的毫秒数；「超 `timeout` 视为不应答」、「未测过的组先给第一个成员」（否则组会在 `interval` 内完全不可用）、「从未应答的成员不会被交给新流」都是断言。
         - **一处真设计问题的当场修正**：第一版把 `load-balance` 的轮转按**测试轮**推进 ✗ —— 那样两轮之间的**所有流**都会打到同一节点，与均衡相反；规范里 `_lookupNextServerId` 是**按流查询** ✓。改成 `pick()`（新流取下一个存活成员并推进轮次），并把它写进文档。
         - **两处明确未做（已写明）**：（1）**探测不并发** —— 规范记了 `_parallelCountForServerCount`，这里一轮一个接一个；这是**时间选择而不是不同决策**（胜者一样），而并发只会让测试比它注入的数字更不确定；（2）**`load-balance` 的分配规则未记录** —— 规范只给了策略名与 `_lookupNextServerId`，所以“一次一个存活成员”是**本实现的读法**，写明白而不是装成事实。
-        - ⏭ **接线是下一步**：配置面（节点命名 + 组定义 + 成员引用）、把 `Policy::Named(name)` 从“等于配置的代理”改成“走本组 `pick()`”、以及**真实探测**（过成员拨一次并计时）。目前 `mod group` 上带 `#[allow(dead_code)]` 与说明。
+        - **当时的未做项现已完成**：配置面与规则路径接线、以及 `load-balance` 按流轮转（见上面那条）；**真实探测仍未做**，探测的并发也未做。
       - ✅ **U8 Lua 桥（本轮）**：规范 §3.5 把这一块记得**最细**（连“调用 ABI”里每条 `lua_*` 调用、返回值的字节复用、每次调用推进一次 `LUA_GCSTEP` 都写了），所以它是剩余项里**唯一能在有强证据的前提下落地**的一项。本轮实现 `lua.rs`：
         - **初始化序列照录**：`luaL_newstate`+`luaL_openlibs`（mlua 的 `Vm::new`）→ 注册模块 → 注入全局 `settings={user,password,method}` → 载入并执行脚本文件 ✓；
         - **调用 ABI 照录**：`f(self, data) -> (code:int, data:string)`；`self` 是 **lightuserdata**（`backend` 模块的函数就是把它转回上下文用的 —— 引擎就是这么设计的），数据作为字符串传入，取整型 code 与字符串 data 两个返回；**返回值与传入字节逐字节相同时复用原缓冲**（`Returned::Same`，这正是引擎避免多一次拷贝的原因）；每次调用后 `gc_step()` 一次（对应 `lua_gc(LUA_GCSTEP,0)`）✓；

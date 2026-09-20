@@ -108,9 +108,40 @@ pub struct Config {
     pub listen: String,
     #[serde(default)]
     pub servers: Vec<Server>,
+    /// Policy groups (§6.20), whose members name the servers above.
+    ///
+    /// The engine's groups live in its own store, where a member is a `serverId` (§6.20/§6.22); a
+    /// member here is the `name` of one of `servers`, which is the same idea with the store this kernel
+    /// has. A rule whose policy is a group's name ends up at whichever member the group picks.
+    #[serde(default)]
+    pub groups: Vec<GroupSpec>,
     /// When set, run as a TUN proxy instead of a listening proxy.
     #[serde(default)]
     pub tun: Option<TunConfig>,
+}
+
+/// One policy group as a config writes it: the spec's `DLWGroup` fields, under its own names.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct GroupSpec {
+    pub name: String,
+    /// `select`, `url-test`, `fallback` or `load-balance` - the spec's four.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The URL the probing asks each member to reach. Empty means the group does not measure, which is
+    /// what `select` and `fallback` do anyway.
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub interval: Option<u64>,
+    #[serde(default)]
+    pub timeout: Option<u64>,
+    #[serde(default)]
+    pub tolerance: Option<u64>,
+    #[serde(default)]
+    pub members: Vec<String>,
+    /// `selected`: the member a `select` group is pinned to.
+    #[serde(default)]
+    pub selected: Option<String>,
 }
 
 fn default_listen() -> String {
@@ -122,6 +153,7 @@ impl Default for Config {
         Config {
             listen: default_listen(),
             servers: vec![Server::default()],
+            groups: Vec::new(),
             tun: None,
         }
     }
@@ -188,6 +220,36 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
         match k.trim() {
             "listen" => cfg.listen = v.trim().to_string(),
             "server" => cfg.servers.push(parse_server(v.trim())),
+            // The name of the node the `server=`/`sni=`/`cert=` keys just described, so a group's member
+            // can refer to it. It has to come after the server line, or there is no node to name.
+            "node_name" => {
+                let name = v.trim();
+                if name.is_empty() {
+                    return Err("node_name needs a name".into());
+                }
+                match cfg.servers.last_mut() {
+                    Some(server) => server.name = name.to_string(),
+                    None => return Err("node_name needs a server= line first".into()),
+                }
+            }
+            // `group=<name>,<type>[,url=…][,interval=…][,timeout=…][,tolerance=…][,select=<member>]`
+            "group" => cfg.groups.push(parse_group(v.trim())?),
+            // `member=<group>,<node name>`, repeatable: the members in order, which is what `fallback`
+            // and a `select` group's `next` are about.
+            "member" => {
+                let (group, member) = v.split_once(',').ok_or_else(|| {
+                    "member= takes a group and a node name, as member=<group>,<node>".to_string()
+                })?;
+                let (group, member) = (group.trim(), member.trim());
+                let spec = cfg
+                    .groups
+                    .iter_mut()
+                    .find(|spec| spec.name == group)
+                    .ok_or_else(|| {
+                        format!("member= names the group {group:?}, which no group= line made")
+                    })?;
+                spec.members.push(member.to_string());
+            }
             // Applies to the server just parsed, so the simple format can still
             // carry the two fields a JSON config sets directly.
             "sni" => {
@@ -334,6 +396,116 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
     Ok(cfg)
 }
 
+/// `group=<name>,<type>[,url=…][,interval=…][,timeout=…][,tolerance=…][,select=<member>]`.
+///
+/// The name and the strategy are positional - a group without a type decides nothing - and everything
+/// after them is `key=value`, which is the shape the rest of the terse format uses.
+fn parse_group(v: &str) -> Result<GroupSpec, String> {
+    let mut parts = v.split(',').map(|s| s.trim());
+    let name = parts.next().unwrap_or_default();
+    let kind = parts.next().unwrap_or_default();
+    if name.is_empty() || kind.is_empty() {
+        return Err(format!(
+            "group= takes a name and a type, as group=<name>,<type>: got {v:?}"
+        ));
+    }
+    let mut spec = GroupSpec {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        ..GroupSpec::default()
+    };
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        let (key, value) = part.split_once('=').ok_or_else(|| {
+            format!("group {name:?} has {part:?}, which is neither the type nor key=value")
+        })?;
+        match key.trim() {
+            "url" => spec.url = value.trim().to_string(),
+            "interval" => spec.interval = Some(group_number(name, "interval", value)?),
+            "timeout" => spec.timeout = Some(group_number(name, "timeout", value)?),
+            "tolerance" => spec.tolerance = Some(group_number(name, "tolerance", value)?),
+            "select" => spec.selected = Some(value.trim().to_string()),
+            other => return Err(format!("group {name:?} has an unknown setting {other:?}")),
+        }
+    }
+    Ok(spec)
+}
+
+fn group_number(group: &str, key: &str, value: &str) -> Result<u64, String> {
+    value
+        .trim()
+        .parse()
+        .map_err(|_| format!("group {group:?}: {key} is not a number: {value:?}"))
+}
+
+impl Config {
+    /// The policy groups this config asked for, checked against the nodes it has.
+    ///
+    /// Both checks are errors rather than warnings, and for the same reason: a group that loses a member
+    /// to a typo is a group that measures and uses fewer nodes than its author wrote, and a group whose
+    /// strategy is misspelled would otherwise have to become something - at which point the config says
+    /// one thing and the kernel does another.
+    pub fn groups(&self) -> Result<Vec<crate::group::Group>, String> {
+        self.groups
+            .iter()
+            .map(|spec| self.one_group(spec))
+            .collect()
+    }
+
+    fn one_group(&self, spec: &GroupSpec) -> Result<crate::group::Group, String> {
+        let strategy = crate::group::Strategy::parse(&spec.kind).ok_or_else(|| {
+            format!(
+                "group {:?}: {:?} is not one of select, url-test, fallback or load-balance",
+                spec.name, spec.kind
+            )
+        })?;
+        if spec.members.is_empty() {
+            return Err(format!("group {:?} has no members", spec.name));
+        }
+        for member in &spec.members {
+            if !self.servers.iter().any(|server| server.name == *member) {
+                return Err(format!(
+                    "group {:?} names the member {member:?}, and no server carries that name",
+                    spec.name
+                ));
+            }
+        }
+        let names: Vec<&str> = spec.members.iter().map(String::as_str).collect();
+        let mut group = crate::group::Group::new(&spec.name, strategy, &names);
+        group.url = spec.url.clone();
+        if let Some(interval) = spec.interval {
+            group.interval = interval;
+        }
+        if let Some(timeout) = spec.timeout {
+            group.timeout = timeout;
+        }
+        if let Some(tolerance) = spec.tolerance {
+            group.tolerance = tolerance;
+        }
+        if let Some(selected) = &spec.selected {
+            if !spec.members.contains(selected) {
+                return Err(format!(
+                    "group {:?} selects {selected:?}, which is not one of its members",
+                    spec.name
+                ));
+            }
+            group = group.pin(selected);
+        }
+        Ok(group)
+    }
+
+    /// The nodes a group's members can name, in the order the config lists them.
+    pub fn named_servers(&self) -> Vec<(String, Server)> {
+        self.servers
+            .iter()
+            .filter(|server| !server.name.is_empty())
+            .map(|server| (server.name.clone(), server.clone()))
+            .collect()
+    }
+}
+
 /// `type[,host[,port[,password[,method[,forward]]]]]`
 fn parse_server(v: &str) -> Server {
     let parts: Vec<&str> = v.split(',').map(|s| s.trim()).collect();
@@ -477,11 +649,13 @@ mod tests {
     #[test]
     fn json_round_trips_through_gen_config() {
         let before = Config {
+            groups: Vec::new(),
             listen: "127.0.0.1:1080".into(),
             tun: None,
             servers: vec![
                 Server::default(),
                 Server {
+                    name: String::new(),
                     kind: "Trojan".into(),
                     host: "example.com".into(),
                     port: 443,
@@ -661,5 +835,100 @@ mod tests {
     fn malformed_json_is_reported_as_json() {
         let e = parse("{ not json }").expect_err("bad json");
         assert!(e.starts_with("json:"), "got: {e}");
+    }
+
+    /// Groups come from a config in both shapes: the terse one names nodes with `node_name=` and adds
+    /// members a line at a time, and the JSON one carries the same two pieces under the spec's names.
+    #[test]
+    fn groups_are_read_from_both_shapes_of_config() {
+        let c = parse(
+            "server=Shadowsocks,1.2.3.4,8388,pw,aes-256-gcm\n\
+             node_name=fast\n\
+             server=Shadowsocks,5.6.7.8,8388,pw,aes-256-gcm\n\
+             node_name=backup\n\
+             group=auto,url-test,url=http://probe.test/,interval=60,timeout=3,tolerance=20\n\
+             member=auto,fast\n\
+             member=auto,backup\n",
+        )
+        .expect("the config parses");
+        assert_eq!(c.named_servers().len(), 2, "both nodes carry a name");
+        let groups = c.groups().expect("the groups hold together");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "auto");
+        assert_eq!(groups[0].strategy, crate::group::Strategy::UrlTest);
+        assert_eq!(
+            groups[0].members,
+            vec!["fast".to_string(), "backup".to_string()],
+            "members keep the order the config wrote them in"
+        );
+        assert_eq!(groups[0].url, "http://probe.test/");
+        assert_eq!(
+            (groups[0].interval, groups[0].timeout, groups[0].tolerance),
+            (60, 3, 20)
+        );
+
+        // The JSON shape, where the nodes are an array and their names are theirs.
+        let c = parse(
+            r#"{"servers":[{"type":"Shadowsocks","name":"a","host":"1.2.3.4"},
+                            {"type":"Shadowsocks","name":"b","host":"5.6.7.8"}],
+                "groups":[{"name":"g","type":"select","members":["b","a"],"selected":"b"}]}"#,
+        )
+        .expect("json");
+        let groups = c.groups().expect("the groups hold together");
+        assert_eq!(groups[0].members, vec!["b".to_string(), "a".to_string()]);
+        assert_eq!(
+            groups[0].current(),
+            Some("b"),
+            "pinned where the config said"
+        );
+    }
+
+    /// A group that does not hold together is an error, and each of these is a different way for a config
+    /// to mean something other than it says.
+    ///
+    /// Some of them are refused while the text is being read (an unknown setting, a type that is not one
+    /// of the four) and the rest when the groups are checked against the nodes - which is a second step
+    /// because a `member=` line may name a node that a later line defines. The test runs both, because
+    /// both are what a config goes through before it is used; the first version of it stopped at the
+    /// parsing and reported a config it thought was accepted.
+    #[test]
+    fn a_group_that_does_not_hold_together_is_refused() {
+        let nodes = "server=Shadowsocks,1.2.3.4,8388,pw,m\nnode_name=fast\n";
+        let cases = [
+            (
+                format!("{nodes}group=auto,url-test\nmember=auto,ghost\n"),
+                "no server carries that name",
+            ),
+            (
+                format!("{nodes}group=auto,fastest\nmember=auto,fast\n"),
+                "is not one of select",
+            ),
+            (format!("{nodes}group=auto,url-test\n"), "has no members"),
+            (
+                format!("{nodes}group=auto,select,select=ghost\nmember=auto,fast\n"),
+                "is not one of its members",
+            ),
+            (
+                format!("{nodes}group=auto,url-test,wat=1\nmember=auto,fast\n"),
+                "unknown setting",
+            ),
+            (
+                format!("{nodes}group=auto,url-test,interval=soon\nmember=auto,fast\n"),
+                "is not a number",
+            ),
+            (format!("{nodes}member=auto,fast\n"), "no group= line made"),
+            ("node_name=fast\n".to_string(), "needs a server= line first"),
+            (format!("{nodes}group=auto\n"), "takes a name and a type"),
+        ];
+        for (text, want) in cases {
+            let e = match parse(&text) {
+                Err(e) => e,
+                Ok(config) => config
+                    .groups()
+                    .err()
+                    .unwrap_or_else(|| panic!("{want:?} was accepted")),
+            };
+            assert!(e.contains(want), "wanted {want:?} in {e:?}");
+        }
     }
 }

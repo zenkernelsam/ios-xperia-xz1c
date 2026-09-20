@@ -29,6 +29,7 @@ use crate::backend::Backend;
 use crate::buf::Buf;
 use crate::dns_tunnel::{Pool, Resolver, Upstreams};
 use crate::fakeip::{Derived, FakeIp};
+use crate::group::Group;
 use crate::io_util::Stream;
 use crate::net::Net;
 use crate::stream::Stream as StreamFsm;
@@ -38,6 +39,7 @@ use crate::usage::{Counters, Direction, Route};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use smoltcp::wire::IpAddress;
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -128,6 +130,14 @@ pub struct Tunnel<D: TunDevice> {
     /// Atomics behind an `Arc` because the counters are written where the bytes move, and the app's
     /// `stats.read` action reads them from somewhere else entirely (the control channel).
     counters: Arc<Counters>,
+    /// The policy groups (§6.20), and the node each member names.
+    ///
+    /// A rule whose policy is a group's name goes to whichever member the group is using, which is what
+    /// the engine's `lookupMatchedPolicy:group:` does with the same two pieces.
+    groups: Vec<Group>,
+    /// One backend per named node, built once: a group hands out a member per flow, and a node's setup
+    /// belongs to the node rather than to every connection through it.
+    members: HashMap<String, Arc<dyn Backend>>,
     /// Whether the control channel accepts messages without the engine's encryption. See
     /// `udp_entry::Entry::accept_plain_control` for why it is off.
     plain_control: bool,
@@ -165,6 +175,8 @@ impl<D: TunDevice> Tunnel<D> {
             udp: None,
             refusals: Vec::new(),
             counters: Arc::new(Counters::new()),
+            groups: Vec::new(),
+            members: HashMap::new(),
             plain_control: false,
             rules: None,
             direct: crate::backend::Registry::builtin()
@@ -254,6 +266,60 @@ impl<D: TunDevice> Tunnel<D> {
         self.net
             .set_claim(Box::new(SharedEntry(std::sync::Arc::clone(&shared))));
         self.udp = Some(shared);
+    }
+
+    /// Install the groups a config asked for, with the nodes their members name.
+    ///
+    /// A node that cannot be built is an error here rather than at the first flow that needs it, and so is
+    /// a member with no node: a group that silently lost a member would be a group quietly measuring and
+    /// using fewer nodes than its author wrote.
+    pub fn set_groups(
+        &mut self,
+        groups: Vec<Group>,
+        nodes: &[(String, crate::backend::Server)],
+    ) -> Result<(), String> {
+        let registry = crate::backend::Registry::builtin();
+        let mut built: HashMap<String, Arc<dyn Backend>> = HashMap::new();
+        for (name, node) in nodes {
+            let backend = registry
+                .build(node)
+                .map_err(|e| format!("node {name:?}: {e}"))?;
+            built.insert(name.clone(), Arc::from(backend));
+        }
+        for group in &groups {
+            for member in &group.members {
+                if !built.contains_key(member) {
+                    return Err(format!(
+                        "group {:?} names the member {member:?}, which is not a node here",
+                        group.name
+                    ));
+                }
+            }
+        }
+        self.members = built;
+        self.groups = groups;
+        Ok(())
+    }
+
+    /// The groups installed, for a caller that wants to report or inspect them.
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    /// The backend for the member a named group is using.
+    ///
+    /// `None` when the name is not a group's, which is what a policy group's name meant before there were
+    /// groups: the configured proxy.
+    fn member_for(&mut self, name: &str) -> Option<Arc<dyn Backend>> {
+        let group = self.groups.iter_mut().find(|group| group.name == name)?;
+        let member = group.pick()?;
+        let backend = self.members.get(&member).cloned();
+        if backend.is_none() {
+            self.refuse(format!(
+                "the group {name} picked the member {member}, which has no node"
+            ));
+        }
+        backend
     }
 
     /// What has crossed this device, per route, in the engine's five counters (§6.25).
@@ -643,6 +709,15 @@ impl<D: TunDevice> Tunnel<D> {
             // rules contain such a rule.
             None => self.decision_with_a_lookup(&mut request, &lookup),
         };
+        // A rule whose policy is a group's name goes to whichever member that group is using. A name that
+        // is not a group's keeps the meaning it had before there were groups: the configured proxy.
+        if let Some(crate::rules::Policy::Named(name)) = decision.as_ref().map(|rule| &rule.policy)
+        {
+            if let Some(backend) = self.member_for(name) {
+                self.open(handle, backend, &target);
+                return;
+            }
+        }
         let backend = match decision {
             Some(ref rule) if rule.policy == crate::rules::Policy::Reject => {
                 self.refuse(format!(
@@ -657,9 +732,8 @@ impl<D: TunDevice> Tunnel<D> {
                 .direct
                 .clone()
                 .unwrap_or_else(|| Arc::clone(&self.backend)),
-            // PROXY, a group's name (there are no groups here yet, so a name means the
-            // configured proxy), and no match at all - which is what the kernel did before
-            // there were rules.
+            // PROXY, a group's name that is not a group here, and no match at all - which is
+            // what the kernel did before there were rules.
             _ => Arc::clone(&self.backend),
         };
         self.open(handle, backend, &target);
@@ -1071,6 +1145,7 @@ mod tests {
         let backend = Arc::from(
             Registry::builtin()
                 .build(&Server {
+                    name: String::new(),
                     kind: "Shadowsocks".into(),
                     host: node_host.into(),
                     port: node_port.parse().expect("node port"),
@@ -1156,6 +1231,7 @@ mod tests {
                 Arc::from(
                     Registry::builtin()
                         .build(&Server {
+                            name: String::new(),
                             kind: "Shadowsocks".into(),
                             host: host.into(),
                             port: port.parse().expect("node port"),
@@ -1312,6 +1388,7 @@ mod tests {
                 Arc::from(
                     Registry::builtin()
                         .build(&Server {
+                            name: String::new(),
                             kind: "Shadowsocks".into(),
                             host: host.into(),
                             port: port.parse().expect("node port"),
@@ -1436,6 +1513,7 @@ mod tests {
         let backend = Arc::from(
             Registry::builtin()
                 .build(&Server {
+                    name: String::new(),
                     kind: "Shadowsocks".into(),
                     host: node_host.into(),
                     port: node_port.parse().expect("node port"),
@@ -1711,6 +1789,97 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         got
+    }
+
+    /// A rule that names a group reaches the member that group picks, which is what §6.20 comes down to.
+    ///
+    /// `load-balance` moves its turn once per flow, so the two flows here take two different members - and
+    /// the members answer differently, so which one a flow took is something the test sees rather than
+    /// something it trusts. The tunnel's own backend is a recorder: a flow that went to it instead of
+    /// through the group shows up as a target.
+    #[test]
+    fn a_rule_that_names_a_group_reaches_that_groups_member() {
+        const BODY: &str = "SHADOWCORE_GROUPS";
+        let (_origin, origin_port) = spawn_origin(BODY);
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        tunnel.set_rules(
+            crate::rules::Rules::parse("IP-CIDR,127.0.0.1/32,lb\n").expect("the rules parse"),
+        );
+
+        // One member that answers - the device's own route reaches the origin - and one that cannot: a
+        // node whose port has nothing behind it, so its dial is refused.
+        let silence = std::net::TcpListener::bind("127.0.0.1:0").expect("a port to leave empty");
+        let dead_port = silence.local_addr().expect("addr").port();
+        drop(silence);
+        let live = Server {
+            kind: "direct".into(),
+            ..Server::default()
+        };
+        let dead = Server {
+            kind: "Shadowsocks".into(),
+            host: "127.0.0.1".into(),
+            port: dead_port,
+            password: "pw".into(),
+            method: "aes-256-gcm".into(),
+            ..Server::default()
+        };
+        let group =
+            crate::group::Group::new("lb", crate::group::Strategy::LoadBalance, &["dead", "live"]);
+        tunnel
+            .set_groups(vec![group], &[("dead".into(), dead), ("live".into(), live)])
+            .expect("the group installs");
+        assert_eq!(tunnel.groups().len(), 1);
+
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+
+        // The first flow takes the first member, which does not answer. The tunnel accepts it and then
+        // cannot reach the node, so the client is reset and the reason says so - an accepted count would
+        // never move, which is why this waits on the refusal rather than on the flow.
+        let target = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), origin_port));
+        // The handle is not used again: this flow's outcome is the refusal, not a conversation.
+        let _first = host.connect(41001, target);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && tunnel.refusals().is_empty() {
+            tunnel.poll();
+            host.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            tunnel
+                .refusals()
+                .iter()
+                .any(|reason| reason.contains("could not be reached")),
+            "the first member is unreachable and said so: {:?}",
+            tunnel.refusals()
+        );
+
+        // The second flow takes the next member, which is the device's own route: the origin answers.
+        let second = host.connect(41002, target);
+        drive_until_accepted(&mut tunnel, &mut host, 1, second);
+        host.tcp(second)
+            .send_slice(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+            .expect("send");
+        drive_until_body(&mut tunnel, &mut host, second, BODY.as_bytes());
+
+        assert!(
+            recorder.targets().is_empty(),
+            "neither flow went to the tunnel's own backend: {:?}",
+            recorder.targets()
+        );
     }
 
     /// The author's M4 acceptance, as one test: a rule sends one flow direct, one through

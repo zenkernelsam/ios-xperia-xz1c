@@ -16,10 +16,6 @@ mod control;
 mod dns;
 mod dns_tunnel;
 mod fakeip;
-// §6.20's groups are modelled and tested here; the rules path still resolves a group's name to the
-// configured proxy, and wiring `pick()` into it is the next step. Until then nothing outside the tests
-// reads this module, which is what the attribute says.
-#[allow(dead_code)]
 mod group;
 mod h2;
 mod inbound;
@@ -162,7 +158,16 @@ fn main() {
 
     // TUN mode: intercept a port on a device instead of listening on a socket.
     if let Some(tun_cfg) = cfg.tun.clone() {
-        run_tun(&tun_cfg, &cfg_path, backend);
+        run_tun(
+            &tun_cfg,
+            &cfg_path,
+            cfg.groups().unwrap_or_else(|e| {
+                eprintln!("groups: {e}");
+                std::process::exit(1);
+            }),
+            &cfg.named_servers(),
+            backend,
+        );
     }
 
     let mode = inbound::Mode::Mixed;
@@ -185,7 +190,13 @@ fn main() {
 /// and each flow is relayed through the configured backend.
 ///
 /// Never returns: the loop owns the device until the process is stopped.
-fn run_tun(tun_cfg: &config::TunConfig, cfg_path: &str, backend: Arc<dyn backend::Backend>) -> ! {
+fn run_tun(
+    tun_cfg: &config::TunConfig,
+    cfg_path: &str,
+    groups: Vec<crate::group::Group>,
+    nodes: &[(String, backend::Server)],
+    backend: Arc<dyn backend::Backend>,
+) -> ! {
     let dev = match tun::open(tun_cfg.unit) {
         Ok(d) => d,
         Err(e) => {
@@ -221,6 +232,29 @@ fn run_tun(tun_cfg: &config::TunConfig, cfg_path: &str, backend: Arc<dyn backend
             std::process::exit(1);
         }
     }
+    // The policy groups decide which node a rule that names one ends up at (§6.20), so they go in before
+    // the rules are loaded - a rule can name a group, and the group has to be there to be named. A node
+    // that cannot be built stops the run rather than starting with a group that lost a member.
+    if !groups.is_empty() {
+        match tunnel.set_groups(groups, nodes) {
+            Ok(()) => {
+                for group in tunnel.groups() {
+                    println!(
+                        "  group {}: {} over {} member(s) ({})",
+                        group.name,
+                        group.strategy.name(),
+                        group.members.len(),
+                        group.members.join(", ")
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("groups: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if tun_cfg.control_plain {
         tunnel.set_plain_control(true);
         println!(

@@ -127,6 +127,7 @@ mod tests {
 
     fn node(host: &str, port: u16) -> Server {
         Server {
+            name: String::new(),
             kind: "Trojan".into(),
             host: host.into(),
             port,
