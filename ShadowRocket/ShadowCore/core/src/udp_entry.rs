@@ -31,6 +31,7 @@ use crate::udp_relay::Relay;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// The TTL a locally answered name is given. The spec does not record one; this is what
@@ -294,6 +295,32 @@ impl Claim for Entry {
 
     fn take_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.out)
+    }
+}
+
+/// The entry as a claim hook, shared with the poll loop.
+///
+/// It has to be shared because the link owns the hook and the loop owns the servicing,
+/// and both need the same state: the ingress path is where a datagram is claimed, and the
+/// loop is where a flow's reply is noticed. One mutex around one entry is the whole cost,
+/// and the hook is called once per ingress packet.
+pub struct SharedEntry(pub Arc<Mutex<Entry>>);
+
+impl Claim for SharedEntry {
+    fn claim(&mut self, packet: &[u8]) -> bool {
+        match self.0.lock() {
+            Ok(mut entry) => entry.claim(packet),
+            // A poisoned lock means a previous panic. Declining is the safe answer: the
+            // packet goes to the stack, which is what happens when no hook is installed.
+            Err(_) => false,
+        }
+    }
+
+    fn take_replies(&mut self) -> Vec<Vec<u8>> {
+        match self.0.lock() {
+            Ok(mut entry) => entry.take_replies(),
+            Err(_) => Vec::new(),
+        }
     }
 }
 

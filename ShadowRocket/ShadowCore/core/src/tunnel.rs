@@ -27,10 +27,13 @@
 
 use crate::backend::Backend;
 use crate::buf::Buf;
+use crate::dns_tunnel::{Pool, Resolver, Upstreams};
+use crate::fakeip::FakeIp;
 use crate::io_util::Stream;
 use crate::net::Net;
 use crate::stream::Stream as StreamFsm;
 use crate::tun::TunDevice;
+use crate::udp_entry::{Entry, SharedEntry};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use std::io::{self, Read};
@@ -87,6 +90,12 @@ pub struct Tunnel<D: TunDevice> {
     flows: Vec<Flow>,
     accepted: usize,
     finished: usize,
+    /// The UDP side, when one is configured.
+    ///
+    /// Installed only when an upstream resolver is known, because fake-IP mode without one
+    /// answers every name with an address it cannot then reach - which turns a working
+    /// device into one that resolves nothing, worse than not touching UDP at all.
+    udp: Option<std::sync::Arc<std::sync::Mutex<Entry>>>,
 }
 
 impl<D: TunDevice> Tunnel<D> {
@@ -107,7 +116,32 @@ impl<D: TunDevice> Tunnel<D> {
             flows: Vec::new(),
             accepted: 0,
             finished: 0,
+            udp: None,
         }
+    }
+
+    /// Let UDP be intercepted, with `upstream` as the resolver that turns a name back into
+    /// an address.
+    ///
+    /// Without this the tunnel does not touch UDP at all, which is the behaviour every
+    /// other test here was written against: a datagram goes to the stack the way it always
+    /// did.
+    pub fn intercept_udp(&mut self, upstream: std::net::SocketAddr, dns_port: u16) {
+        let mut upstreams = Upstreams::new();
+        upstreams.push(Pool::System, upstream);
+        // The engine's own default range. A range that cannot be parsed would be a
+        // compile-time constant changing, not a runtime condition.
+        let pool = FakeIp::default_range().expect("the default fake-IP range parses");
+        let entry = Entry::new(pool, dns_port, Some(Resolver::new(upstreams)));
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(entry));
+        self.net
+            .set_claim(Box::new(SharedEntry(std::sync::Arc::clone(&shared))));
+        self.udp = Some(shared);
+    }
+
+    /// The UDP side, once it is installed.
+    pub fn udp(&self) -> Option<&std::sync::Arc<std::sync::Mutex<Entry>>> {
+        self.udp.as_ref()
     }
 
     /// The stack underneath, for tests.
@@ -249,6 +283,16 @@ impl<D: TunDevice> Tunnel<D> {
             } else {
                 i += 1;
             }
+        }
+
+        // The UDP side every pass: a flow's reply arrives when its upstream decides to
+        // send it, which is not when the client next sends something, so waiting for
+        // ingress to service it would put the client's answer behind its own next query.
+        if let Some(udp) = self.udp.as_ref() {
+            if let Ok(mut entry) = udp.lock() {
+                worked |= entry.service();
+            }
+            self.net.flush_claim();
         }
         worked
     }
@@ -1168,5 +1212,91 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// U6's data-path acceptance in one test: a datagram to the engine's own DNS address
+    /// is taken before the stack sees it, answered from the fake-IP pool, and the answer
+    /// comes back out of the device.
+    ///
+    /// Nothing talks to the upstream here - the entry is installed with one because
+    /// fake-IP mode without a resolver is a device that resolves nothing, but this query
+    /// is answered locally rather than forwarded.
+    #[test]
+    fn a_dns_query_is_answered_without_the_stack_seeing_it() {
+        let backend: Arc<dyn Backend> = Arc::from(
+            Registry::builtin()
+                .build(&Server {
+                    kind: "direct".into(),
+                    ..Server::default()
+                })
+                .expect("direct backend"),
+        );
+        let (mut peer, kernel_dev) = loopback::pair();
+        // The in-memory pair waits on a condition variable, so the reading side has to be
+        // told not to wait for a packet that is not coming.
+        peer.set_nonblocking(true).expect("non-blocking peer");
+
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            // A port nothing will connect to: this test is about UDP, and the TCP listener
+            // is only here because the tunnel always has one.
+            1080,
+        );
+        tunnel.intercept_udp("127.0.0.1:9".parse().expect("an address"), 53);
+
+        let dns_ip = tunnel
+            .udp()
+            .expect("the entry is installed")
+            .lock()
+            .expect("lock")
+            .pool()
+            .dns_address();
+
+        let query = crate::dns::query_a(0x4321, "ads.example").expect("query");
+        let packet = crate::udp_packet::reply(
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            40000,
+            dns_ip,
+            53,
+            &query,
+        );
+        peer.send(&packet).expect("inject the query");
+
+        let mut buf = [0u8; 2048];
+        let mut answer = None;
+        for _ in 0..200 {
+            tunnel.poll();
+            match peer.recv_into(&mut buf) {
+                Ok(n) if n > 0 => {
+                    answer = Some(buf[..n].to_vec());
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+
+        let answer = answer.expect("the answer came back out of the device");
+        let d = crate::udp_packet::parse(&answer).expect("parse the answer");
+        assert_eq!(d.src, dns_ip, "it comes from the engine's DNS address");
+        assert_eq!(d.dst, Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]));
+        assert_eq!(d.dport, 40000, "and goes back to the port that asked");
+
+        let response = crate::dns::parse(d.payload).expect("the payload is a DNS answer");
+        assert_eq!(response.id, 0x4321, "the query's id came back");
+        assert_eq!(response.question, "ads.example");
+        let addr = response.addresses()[0];
+        assert!(
+            tunnel
+                .udp()
+                .expect("installed")
+                .lock()
+                .expect("lock")
+                .pool()
+                .contains(addr),
+            "the address is from the pool, so a later connection can be reversed"
+        );
     }
 }
