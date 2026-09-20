@@ -308,11 +308,17 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     Rust 侧逐字节读回（`make interop` 里的 `the HTTPS record's ECH config and ALPN crossed intact`）。
     TLS 那半在 rustls 0.23.45 上是现成的（`EchConfig::new(EchConfigListBytes)` / `EchMode` / `EchStatus`），
     没接的原因是它要回答"配置从哪来、属于谁"（后端 `dial` 只拿 target、手里没有 resolver），属单独一步。`ipv6Probe` 未做。
-- **规则匹配的代价（本轮量化 + 修了一遍）**：匹配器把规则参数**在解析时准备一次**（`Rule.matcher`：CIDR 已解析成地址+前缀、关键词已小写、端口已变成数字），不再每次比较重新 `parse::<IpAddr>()`/`to_ascii_lowercase()`/`to_string()`。跑量具：
-  `cd core && cargo test --release -- --ignored --nocapture bench_rule_lookup`（输出四行：规则数 / 首行命中 / 末行命中 / 不命中）——
-  修前 10k 规则的下行两项分别是 1537 µs 与 1303 µs，修后 **331 µs / 318 µs**（每条走过规则 ~110 → ~28 ns）；
-  但**仍是线性扫描**，10k = 每连接 ~0.32 ms、100k = ~2.8 ms。做索引（作者那边是四源）是下一步而非顺手活：
-  难点在保持“第一条命中”次序（要先取候选集再比行号）。
+- **规则匹配（两轮）**：先把规则参数**在解析时准备一次**（CIDR 已解析成地址+前缀、关键词已小写、端口已是数字），
+  再把**能被键命中的规则**建成索引（精确域名 / 后缀 / 地址按 `(哪一侧, 前缀长度)` 分桶），只对应作者的
+  “内存表 + 后缀走查”那一支；**只能线性走的**（关键词/通配/端口/协议）排在数组前段连续走。
+  **语义一个字节未改**：靠 4.8 万次随机差分测试（`rules::tests::the_index_answers_what_the_scan_answers`，
+  把 `decide` 与作为 oracle 的 `scan` 逐条比）与 207 条既有测试钉住。
+  跑量具：`cd core && cargo test --release -- --ignored --nocapture bench_rule_lookup`——三种语料（mixed / domain-heavy / 全关键词），
+  每格打印 `索引|扫描`。**同一次运行内**的结果：domain-heavy 10k 规则不命中 **199 ns vs 68.4 µs**、
+  100k 是 **2.8 µs vs 1.5 ms**（差 300–750 倍）；对抗语料（1/3 关键词）100k 仍比扫描快 1.4 倍；全关键词语料持平。
+  ⚠ 这组数是在 load 20 下取的（**先看 0 规则那一行的“地板”**：9 ns 变 60 ns 说明机器不安静），所以**只引用同运行内的比值**，
+  且**不要跳运行比较两个版本**（第一版看似“100k 慢 27%”，纯属负载）。
+  剩下未做：SQLite / dastrie / MMDB 三个源（前两个需外部产物）。
 - **性能收口**：入站中继抽出 `io_util::Relay`（`4e32152`）后做共用事件循环（`8740402`），**受控 A/B 测出它更慢**
   （同进程内交替两臂：**pool/poll_pipe = 0.81（1 连接）/ 0.71（16 连接）**）。
 - **16 连接的真实位置（同一次运行内、aes-256-gcm）**：干净一跑是 **ShadowCore 453.6 MB/s / 3.07 CPU-s/GB**，

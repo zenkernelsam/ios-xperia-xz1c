@@ -2,11 +2,11 @@
 //!
 //! The author's `DLWRuleManager` is four indexes behind one lookup: an in-memory table for
 //! small sets, a SQLite suffix walk for large ones, a precompiled dastrie for rule sets, and
-//! an MMDB for GeoIP/ASN. Which index answers a lookup is a performance question; what a
-//! rule *means* is this file. The four-index policy is recorded in `PORT_SPEC` §3.1 and is
-//! deliberately not built here: two of the four need artifacts this kernel does not ship
-//! (a compiled trie, an MMDB), and matching the same semantics out of an in-memory table is
-//! the part that can be checked.
+//! an MMDB for GeoIP/ASN. Two of the four need artifacts this kernel does not ship (a compiled
+//! trie, an MMDB), and a third is the database rather than the question - but the first is the
+//! same question this kernel has: *what is the first rule that matches*. `Index` below answers it
+//! by key where a rule can be keyed, and the semantics are still this file's, unchanged: the index
+//! is a lookup plan, not a second meaning.
 //!
 //! Line format, as recorded: `TYPE,ARG[,policy][,no-resolve][,extended-matching]`, with the
 //! policy either `DIRECT`/`PROXY`/`REJECT` or a group's name.
@@ -27,7 +27,10 @@
 //! matches nothing keeps whatever the caller does by default, which for this kernel is the
 //! configured proxy.
 
-use std::net::IpAddr;
+use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// What a matched rule says to do with a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,16 +123,167 @@ pub struct Rule {
     pub extended_matching: bool,
     /// The line as it was written, so a report can quote it.
     pub line: String,
+    /// Where the rule was written. The list is stored with the rules that have to be walked first
+    /// (see `partition`), so "the first rule that matches" is a question about this number and not
+    /// about the order they happen to sit in.
+    ordinal: usize,
     matcher: Matcher,
 }
 
-/// A parsed rule file: the lines to try, in order.
+/// A parsed rule file: the lines to try, in order, plus the index that finds them.
 ///
 /// `Clone` because both sides of the tunnel need the same rules: the accept path decides where a
 /// flow goes, and the DNS path decides whether a name is answered locally at all.
 #[derive(Clone, Default)]
 pub struct Rules {
     lines: Vec<Rule>,
+    index: Index,
+}
+
+/// Which address a rule is about: the destination or the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AddrSide {
+    Dst,
+    Src,
+}
+
+/// A lookup plan over the lines: what a request's own values can reach without walking the list.
+///
+/// Three kinds of rule *can* be reached by a key - a name that is named exactly, a name that ends
+/// at a suffix, and an address inside a network - so those are filed. The rest cannot: a keyword or
+/// a wildcard can match anywhere inside a name, and a port or a protocol rule is not about a name
+/// or an address at all. They are the first `base` lines, which is what `partition` puts there.
+#[derive(Clone, Default)]
+struct Index {
+    /// A whole name to the rules that name it exactly.
+    exact: HashMap<String, Vec<usize>>,
+    /// A suffix to the rules that name it, reached by walking the probe's label path.
+    suffix: HashMap<String, Vec<usize>>,
+    /// An address, by which side it is on and the prefix length it was written with, to the rules
+    /// naming that network. The network is stored with its host bits cleared, so a probe needs no
+    /// second masking step to match a rule written as `10.0.0.5/24`.
+    cidr: HashMap<(AddrSide, u8), HashMap<IpAddr, Vec<usize>>>,
+    /// How many lines at the front have to be walked. They keep their original order there, which
+    /// is what lets a walk stop at the first match instead of collecting and comparing.
+    base: usize,
+}
+
+impl Index {
+    /// Nothing can be reached by a key, so there is no lookup to plan: the scan is the lookup.
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.suffix.is_empty() && self.cidr.is_empty()
+    }
+
+    /// File a rule, at the position it will have once the two runs are together.
+    fn file(&mut self, key: Key<'_>, at: usize) {
+        match key {
+            Key::Exact(name) => self
+                .exact
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(at),
+            Key::Suffix(name) => self
+                .suffix
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(at),
+            Key::Cidr(side, net, len) => {
+                // A network written with host bits set (`10.0.0.5/24`) only ever matched an address
+                // in `10.0.0.0/24`, because the comparison masked both sides; masking it once here is
+                // the same comparison, done where it can be done once.
+                if let Some(masked) = mask(net, len) {
+                    self.cidr
+                        .entry((side, len))
+                        .or_default()
+                        .entry(masked)
+                        .or_default()
+                        .push(at);
+                }
+            }
+        }
+    }
+}
+
+/// The key a rule can be reached by, or `None` for one that has to be walked.
+///
+/// One function decides this for both the partition and the filing, because two would eventually
+/// disagree: a rule counted as reachable but never filed would simply stop matching.
+enum Key<'a> {
+    Exact(&'a str),
+    Suffix(&'a str),
+    Cidr(AddrSide, IpAddr, u8),
+}
+
+fn key_of(rule: &Rule) -> Option<Key<'_>> {
+    match (&rule.kind, &rule.matcher) {
+        (Kind::Domain, _) => Some(Key::Exact(&rule.arg)),
+        (Kind::DomainSuffix, _) => Some(Key::Suffix(&rule.arg)),
+        // A prefix length longer than the family has bits never matched anything, and it cannot be
+        // looked up either: walked, where the comparison answers the same way it always did.
+        (Kind::DestIp | Kind::IpCidr6, Matcher::Cidr(net, len)) if mask(*net, *len).is_some() => {
+            Some(Key::Cidr(AddrSide::Dst, *net, *len))
+        }
+        (Kind::SrcIp, Matcher::Cidr(net, len)) if mask(*net, *len).is_some() => {
+            Some(Key::Cidr(AddrSide::Src, *net, *len))
+        }
+        _ => None,
+    }
+}
+
+/// Split the lines into the ones that have to be walked and the ones a key can reach, filing the
+/// second group as it goes.
+///
+/// The walked rules are moved to the front on purpose. The walk is the part that still costs its
+/// length, and a walk over a contiguous run is one the prefetcher can help with - with the walked
+/// rules left scattered through a 100k-line array, a keyword-heavy list measured **2x slower** than
+/// the plain scan the index replaced, because every walked rule was a cache miss.
+///
+/// Called when a document is parsed and again when one is appended to, because appending is a
+/// startup step and a plan that is rebuilt is a plan that cannot drift from its lines.
+fn partition(lines: Vec<Rule>) -> (Vec<Rule>, Index) {
+    let mut walked: Vec<Rule> = Vec::new();
+    let mut reachable: Vec<Rule> = Vec::new();
+    for rule in lines {
+        if key_of(&rule).is_some() {
+            reachable.push(rule);
+        } else {
+            walked.push(rule);
+        }
+    }
+    // Where a keyed rule sits once the two runs are together, which is what the index files. Each
+    // run keeps the order it was written in, so the positions inside one run ascend with `ordinal`.
+    let base = walked.len();
+    let mut index = Index {
+        base,
+        ..Index::default()
+    };
+    for (at, rule) in reachable.iter().enumerate() {
+        if let Some(key) = key_of(rule) {
+            index.file(key, base + at);
+        }
+    }
+    walked.extend(reachable);
+    (walked, index)
+}
+
+/// An address with everything below `len` cleared, or `None` when `len` is longer than the family
+/// has bits.
+fn mask(ip: IpAddr, len: u8) -> Option<IpAddr> {
+    match ip {
+        IpAddr::V4(ip) if len <= 32 => {
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+            Some(IpAddr::V4(Ipv4Addr::from(u32::from(ip) & mask)))
+        }
+        IpAddr::V6(ip) if len <= 128 => {
+            let mask = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - len)
+            };
+            Some(IpAddr::V6(Ipv6Addr::from(u128::from(ip) & mask)))
+        }
+        _ => None,
+    }
 }
 
 impl Rules {
@@ -146,10 +300,13 @@ impl Rules {
             if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
                 continue;
             }
-            let rule = parse_line(line).map_err(|e| format!("line {}: {e}", i + 1))?;
+            let mut rule = parse_line(line).map_err(|e| format!("line {}: {e}", i + 1))?;
+            // The ordinal is what the written order is, and it survives the partition below.
+            rule.ordinal = lines.len();
             lines.push(rule);
         }
-        Ok(Rules { lines })
+        let (lines, index) = partition(lines);
+        Ok(Rules { lines, index })
     }
 
     /// Append another document's rules after these.
@@ -159,7 +316,18 @@ impl Rules {
     /// implies: file order is preserved, and an earlier document wins where two of them match,
     /// because that is what a list means here.
     pub fn append(&mut self, other: Rules) {
-        self.lines.extend(other.lines);
+        // Both documents arrive partitioned and numbered from zero, so the incoming one is moved
+        // past this list's end before the two are put back together: the merge is defined in terms
+        // of the order the documents were written in, and that order is what the ordinals carry.
+        let base = self.lines.len();
+        let mut incoming = other.lines;
+        for rule in &mut incoming {
+            rule.ordinal += base;
+        }
+        self.lines.append(&mut incoming);
+        let (lines, index) = partition(std::mem::take(&mut self.lines));
+        self.lines = lines;
+        self.index = index;
     }
 
     pub fn len(&self) -> usize {
@@ -172,9 +340,96 @@ impl Rules {
 
     /// The first rule that matches, which is the engine's rule: rules are a list, and the
     /// first one that applies is the answer.
+    ///
+    /// The index is asked for the earliest line the request's own values can reach, and the lines
+    /// no key can reach are walked in order - so the answer is the earlier of those two. That is the
+    /// whole of the change: the same comparisons, reached without visiting every line that could not
+    /// have matched.
     pub fn decide(&self, request: &Request<'_>) -> Option<&Rule> {
         let probe = Probe::new(request);
-        self.lines.iter().find(|rule| matches(rule, &probe))
+        if self.index.is_empty() {
+            return self.scan(&probe);
+        }
+        let mut best: Option<usize> = None;
+        if let Some(name) = probe.lower() {
+            best = earliest(best, self.index.exact.get(name));
+            // A suffix rule is filed under the suffix itself, so a probe walks its own label path:
+            // `a.b.example` asks about `a.b.example`, `b.example` and `example`.
+            let mut at = 0;
+            loop {
+                best = earliest(best, self.index.suffix.get(&name[at..]));
+                match name[at..].find('.') {
+                    Some(dot) if at + dot + 1 < name.len() => at += dot + 1,
+                    _ => break,
+                }
+            }
+        }
+        // One walk over the address buckets: each holds the rules written with one prefix length on
+        // one side, so a probe masks itself once per length that is actually in use.
+        for ((side, len), nets) in &self.index.cidr {
+            let Some(addr) = (match side {
+                AddrSide::Dst => request.ip,
+                AddrSide::Src => request.src,
+            }) else {
+                continue;
+            };
+            if let Some(masked) = mask(addr, *len) {
+                best = earliest(best, nets.get(&masked));
+            }
+        }
+        // Nothing a walk finds before the index's answer can change it, so the walk stops there. The
+        // walked run is the front of the array and is in written order, so the first match here is
+        // the earliest of them - and the two answers are compared by their ordinals, because the
+        // runs are not the order they were written in.
+        for at in 0..self.index.base {
+            // Past the index's answer nothing here can be earlier, and the run is in written order,
+            // so the walk stops - which is what keeps a list of keywords from being walked in full
+            // when the answer was a rule the index already found.
+            if best.is_some_and(|p| self.lines[at].ordinal > self.lines[p].ordinal) {
+                break;
+            }
+            if matches(&self.lines[at], &probe) {
+                return Some(match best {
+                    Some(p) if self.lines[p].ordinal < self.lines[at].ordinal => &self.lines[p],
+                    _ => &self.lines[at],
+                });
+            }
+        }
+        let at = best?;
+        // A line the index reached holds prepared values equal to the probe's, so it matches by
+        // construction. It is checked anyway: a broken invariant should cost speed rather than
+        // correctness, and `debug_assert` makes it fail loudly in tests instead of quietly.
+        if matches(&self.lines[at], &probe) {
+            return Some(&self.lines[at]);
+        }
+        debug_assert!(
+            false,
+            "the index reached {}, which does not match",
+            self.lines[at].line
+        );
+        self.scan(&probe)
+    }
+
+    /// The walk the index replaced, kept as the answer to "what would the list say on its own".
+    ///
+    /// `decide` falls back to it if the index ever reaches a line that does not match, and the tests
+    /// compare the two on random input: an index that changes an answer is a bug, and comparing
+    /// against this is the only way to say so with evidence rather than by reading it. It answers by
+    /// ordinal rather than by position, so it is the list's own answer and not the storage's.
+    fn scan(&self, probe: &Probe<'_>) -> Option<&Rule> {
+        self.lines
+            .iter()
+            .filter(|rule| matches(rule, probe))
+            .min_by_key(|rule| rule.ordinal)
+    }
+
+    /// Whether this list has anything a key can reach.
+    ///
+    /// A test uses it to be sure it is not comparing a scan with a scan, and a list of nothing but
+    /// keywords honestly says no: there is nothing to look up.
+    #[cfg(test)]
+    fn is_indexed(&self) -> bool {
+        !self.index.is_empty()
     }
 
     /// Whether any rule here could match an address that has to be looked up first.
@@ -193,11 +448,19 @@ impl Rules {
     /// The rules this kernel cannot honour, each with the reason and the line. Reported
     /// rather than dropped: a config that depends on one of them must not look matched.
     pub fn unsupported(&self) -> Vec<String> {
-        self.lines
+        let mut reported: Vec<&Rule> = self
+            .lines
             .iter()
-            .filter_map(|rule| match rule.kind {
-                Kind::Unsupported(why) => Some(format!("{}: {why}", rule.line)),
-                _ => None,
+            .filter(|rule| matches!(rule.kind, Kind::Unsupported(_)))
+            .collect();
+        // Sorted by where they were written: the report is about the file, and the file's order is
+        // not the order the rules are stored in.
+        reported.sort_by_key(|rule| rule.ordinal);
+        reported
+            .into_iter()
+            .map(|rule| match rule.kind {
+                Kind::Unsupported(why) => format!("{}: {why}", rule.line),
+                _ => unreachable!("only unsupported rules were filtered"),
             })
             .collect()
     }
@@ -318,6 +581,8 @@ fn parse_line(line: &str) -> Result<Rule, String> {
         kind,
         arg,
         matcher,
+        // Handed out by `parse`, which is the only place that knows the file's order.
+        ordinal: 0,
         policy,
         no_resolve,
         extended_matching,
@@ -366,28 +631,48 @@ fn matches(rule: &Rule, probe: &Probe<'_>) -> bool {
     }
 }
 
+/// The earlier of two line numbers, either of which may be absent.
+///
+/// The lists inside a bucket are built in line order, so a bucket's first entry is its earliest -
+/// which is the whole reason a rule file is a list and not a set.
+fn earliest(best: Option<usize>, bucket: Option<&Vec<usize>>) -> Option<usize> {
+    match bucket.and_then(|at| at.first()) {
+        Some(&first) => Some(best.map_or(first, |b| b.min(first))),
+        None => best,
+    }
+}
+
 /// A request with the one working copy a scan needs, made once instead of once per rule.
 struct Probe<'a> {
     request: &'a Request<'a>,
-    lowered: std::cell::OnceCell<String>,
+    lowered: OnceCell<Cow<'a, str>>,
 }
 
 impl<'a> Probe<'a> {
     fn new(request: &'a Request<'a>) -> Probe<'a> {
         Probe {
             request,
-            lowered: std::cell::OnceCell::new(),
+            lowered: OnceCell::new(),
         }
     }
 
     /// The name in lower case, made the first time a rule asks for it.
     ///
-    /// Lazily, because an allocation per decision is part of the cost this removed - and most
-    /// lists never reach a case-insensitive rule at all.
+    /// A name that is already lower case is **borrowed** rather than copied, which is the usual
+    /// case on the wire and the reason this costs nothing on the path that matters. Anything else is
+    /// lowered once, instead of once per rule as it was.
     fn lower(&self) -> Option<&str> {
-        self.request
-            .domain
-            .map(|d| self.lowered.get_or_init(|| d.to_ascii_lowercase()).as_str())
+        self.request.domain.map(|d| {
+            self.lowered
+                .get_or_init(|| {
+                    if !d.bytes().any(|b| b.is_ascii_uppercase()) {
+                        Cow::Borrowed(d)
+                    } else {
+                        Cow::Owned(d.to_ascii_lowercase())
+                    }
+                })
+                .as_ref()
+        })
     }
 }
 
@@ -757,55 +1042,266 @@ SCRIPT,%@,PROXY
     #[test]
     #[ignore = "a measurement: cargo test --release -- --ignored --nocapture bench_rule_lookup"]
     fn bench_rule_lookup() {
-        println!("[rules] ns per decision, one decision per flow");
-        for n in [0usize, 100, 1_000, 10_000, 100_000] {
-            let text = rule_corpus(n);
-            let parsing = std::time::Instant::now();
-            let rules = Rules::parse(&text).expect("the corpus parses");
-            let parse_ms = parsing.elapsed().as_secs_f64() * 1000.0;
+        for (what, corpus) in [
+            (
+                "mixed (a third keywords)",
+                rule_corpus as fn(usize) -> String,
+            ),
+            (
+                "domain-heavy (realistic)",
+                rule_corpus_domains as fn(usize) -> String,
+            ),
+            (
+                "keywords only (what a walk costs)",
+                rule_corpus_keywords as fn(usize) -> String,
+            ),
+        ] {
+            println!("[rules] {what}: ns per decision, one decision per flow");
+            for n in [0usize, 100, 1_000, 10_000, 100_000] {
+                let text = corpus(n);
+                let parsing = std::time::Instant::now();
+                let rules = Rules::parse(&text).expect("the corpus parses");
+                let parse_ms = parsing.elapsed().as_secs_f64() * 1000.0;
 
-            let rounds = (1_000_000 / (n + 1)).clamp(50, 100_000);
-            let mut cells = Vec::new();
-            for probe in ["hit-first.example", "hit-last.example", "no-match.example"] {
-                let request = request(Some(probe), None);
-                let started = std::time::Instant::now();
-                for _ in 0..rounds {
-                    std::hint::black_box(rules.decide(std::hint::black_box(&request)));
+                let rounds = (1_000_000 / (n + 1)).clamp(50, 100_000);
+                let mut cells = Vec::new();
+                for probe in ["hit-first.example", "hit-last.example", "no-match.example"] {
+                    let request = request(Some(probe), None);
+                    // Both ways of asking the same question, alternating inside one run. The
+                    // comparison that matters is this one: a number from another run is a number from
+                    // another machine load (this file's own parse column wandered by 3x between runs
+                    // while these were being taken).
+                    let (mut indexed, mut scanned) =
+                        (std::time::Duration::ZERO, std::time::Duration::ZERO);
+                    for _ in 0..rounds {
+                        let started = std::time::Instant::now();
+                        std::hint::black_box(rules.decide(std::hint::black_box(&request)));
+                        indexed += started.elapsed();
+                        let started = std::time::Instant::now();
+                        std::hint::black_box(
+                            rules.scan(std::hint::black_box(&Probe::new(&request))),
+                        );
+                        scanned += started.elapsed();
+                    }
+                    let per = |d: std::time::Duration| d.as_secs_f64() * 1e9 / rounds as f64;
+                    cells.push(format!("{:8.0}|{:8.0}", per(indexed), per(scanned)));
                 }
-                let ns = started.elapsed().as_secs_f64() * 1e9 / rounds as f64;
-                cells.push(format!("{ns:8.0}"));
+                println!(
+                    "  {n:>7} rules, parse {parse_ms:7.1} ms, walk {} of {}, indexed {}: {}",
+                    rules.index.base,
+                    rules.lines.len(),
+                    rules.is_indexed(),
+                    cells.join("  ")
+                );
             }
-            println!(
-                "  {n:>7} rules, parse {parse_ms:7.1} ms: {}",
-                cells.join(" ")
-            );
         }
-        println!("  (columns: hit first / hit last / no match)");
+        println!("  (each cell is indexed|scan, in ns per decision)");
     }
 
     /// A rule list of `n` lines shaped like a real one: the first and last lines are the probes,
     /// and the middle is a mix of the three kinds that appear in bulk (suffixes, CIDRs, keywords).
     ///
-    /// Written from the index so it is the same list every run - a benchmark whose input changes
-    /// is a benchmark whose number changes, and then the number is the only thing anyone remembers.
+    /// A third of it is keywords on purpose: that is the part of a list no key can reach, so this is
+    /// the corpus that says what the walk still costs.
     fn rule_corpus(n: usize) -> String {
+        corpus(n, |k| match k % 3 {
+            0 => format!("DOMAIN-SUFFIX,cdn{k}.example,DIRECT\n"),
+            1 => format!("IP-CIDR,10.{}.{}.0/24,DIRECT\n", k / 256 % 256, k % 256),
+            _ => format!("DOMAIN-KEYWORD,ads{k},REJECT\n"),
+        })
+    }
+
+    /// The same thing with no keywords: what a subscription's domain rule set actually looks like,
+    /// and the shape the author's own indexes (a host table and a suffix walk) are built for.
+    fn rule_corpus_domains(n: usize) -> String {
+        corpus(n, |k| match k % 4 {
+            0 => format!("DOMAIN-SUFFIX,cdn{k}.example,DIRECT\n"),
+            1 => format!("DOMAIN,exact{k}.example,PROXY\n"),
+            2 => format!("DOMAIN-SUFFIX,zone{}.example,REJECT\n", k / 100),
+            _ => format!("IP-CIDR,10.{}.{}.0/24,DIRECT\n", k / 256 % 256, k % 256),
+        })
+    }
+
+    /// Nothing but keywords: the part of any list that has to be walked, on its own.
+    ///
+    /// The mixed corpus walks a third of itself, so its number is a per-rule cost multiplied by a
+    /// count. This is that per-rule cost directly, and it is what the claim "a keyword still costs
+    /// its length" is actually about.
+    fn rule_corpus_keywords(n: usize) -> String {
+        corpus(n, |k| format!("DOMAIN-KEYWORD,ads{k},REJECT\n"))
+    }
+
+    /// One list of `n` lines: the two probe lines at the ends and `n - 2` generated in the middle.
+    ///
+    /// Written from the index so it is the same list every run - a benchmark whose input changes is
+    /// a benchmark whose number changes, and then the number is the only thing anyone remembers.
+    fn corpus(n: usize, middle: impl Fn(usize) -> String) -> String {
         let mut out = String::new();
         if n == 0 {
             return out;
         }
         out.push_str("DOMAIN,hit-first.example,PROXY\n");
         for k in 0..n.saturating_sub(2) {
-            let line = match k % 3 {
-                0 => format!("DOMAIN-SUFFIX,cdn{k}.example,DIRECT\n"),
-                1 => format!("IP-CIDR,10.{}.{}.0/24,DIRECT\n", k / 256 % 256, k % 256),
-                _ => format!("DOMAIN-KEYWORD,ads{k},REJECT\n"),
-            };
-            out.push_str(&line);
+            out.push_str(&middle(k));
         }
         if n > 1 {
             out.push_str("DOMAIN,hit-last.example,REJECT\n");
         }
         out
+    }
+
+    /// A small deterministic generator, so a round that fails can be reproduced by its seed.
+    struct Seeded(u64);
+
+    impl Seeded {
+        fn new(seed: u64) -> Seeded {
+            Seeded(seed)
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            self.next_u32() as usize % n
+        }
+
+        fn pick(&mut self, from: &[&'static str]) -> &'static str {
+            from[self.below(from.len())]
+        }
+
+        fn okta(&mut self) -> u8 {
+            [10, 127, 172, 192, 203][self.below(5)]
+        }
+    }
+
+    /// One randomly built rule line, from the kinds a real list is made of.
+    ///
+    /// The alphabet is deliberately small so that rules overlap: an index is only wrong when it
+    /// misses a rule that should have won, and a corpus of distinct names would never show it.
+    fn a_line(seeded: &mut Seeded) -> String {
+        let name = seeded.pick(&[
+            "a.example",
+            "b.example",
+            "c.d.example",
+            "example",
+            "other.test",
+            "x.y.z",
+        ]);
+        match seeded.below(10) {
+            0 => format!("DOMAIN,{name},DIRECT\n"),
+            1 => format!("DOMAIN-SUFFIX,{name},PROXY\n"),
+            2 => format!(
+                "DOMAIN-KEYWORD,{},REJECT\n",
+                seeded.pick(&["ex", "amp", "test", "z", "e"])
+            ),
+            3 => format!(
+                "DOMAIN-WILDCARD,*{},DIRECT\n",
+                seeded.pick(&[".example", ".test", "x*"])
+            ),
+            4 => format!(
+                "IP-CIDR,{}.{}.{}.{}/{},DIRECT\n",
+                seeded.okta(),
+                seeded.below(4),
+                seeded.below(4),
+                seeded.below(4),
+                seeded.pick(&["8", "16", "24", "32", "33", "0"])
+            ),
+            5 => format!(
+                "IP-CIDR,2001:db8::/{},PROXY\n",
+                seeded.pick(&["32", "48", "128"])
+            ),
+            6 => format!(
+                "IP-CIDR6,2001:db8:1::/{},REJECT\n",
+                seeded.pick(&["48", "64"])
+            ),
+            7 => format!(
+                "SRC-IP,{}.{}.0.0/16,DIRECT\n",
+                seeded.okta(),
+                seeded.below(4)
+            ),
+            8 => format!(
+                "DEST-PORT,{},PROXY\n",
+                seeded.pick(&["443", "080", "53", "0"])
+            ),
+            _ => format!("PROTOCOL,{},DIRECT\n", seeded.pick(&["tcp", "UDP", "TCP"])),
+        }
+    }
+
+    /// The index must not change a single answer.
+    ///
+    /// Random rules and random requests, because the case that breaks an index is the one nobody
+    /// thought to write down: an earlier rule it cannot reach, or a later one it thinks is earlier.
+    /// The list is long enough to be indexed and the test asserts that, so it cannot quietly become
+    /// a comparison of a scan with a scan.
+    #[test]
+    fn the_index_answers_what_the_scan_answers() {
+        let mut seeded = Seeded::new(0x5EED);
+        for round in 0..40 {
+            let mut text = String::new();
+            for _ in 0..300 {
+                text.push_str(&a_line(&mut seeded));
+            }
+            let rules = Rules::parse(&text).unwrap_or_else(|e| panic!("round {round}: {e}"));
+            assert!(
+                rules.is_indexed(),
+                "round {round} would compare a scan with a scan"
+            );
+
+            for _ in 0..40 {
+                let request = Request {
+                    domain: if seeded.below(5) == 0 {
+                        None
+                    } else {
+                        Some(seeded.pick(&[
+                            "a.example",
+                            "b.example",
+                            "c.d.example",
+                            "EXAMPLE",
+                            "x.y.z",
+                            "host.other.test",
+                        ]))
+                    },
+                    ip: if seeded.below(4) == 0 {
+                        None
+                    } else if seeded.below(4) == 0 {
+                        Some(IpAddr::V6(Ipv6Addr::from(seeded.next_u32() as u128)))
+                    } else {
+                        Some(IpAddr::V4(Ipv4Addr::new(
+                            seeded.okta(),
+                            seeded.below(4) as u8,
+                            seeded.below(4) as u8,
+                            seeded.below(4) as u8,
+                        )))
+                    },
+                    src: if seeded.below(3) == 0 {
+                        None
+                    } else {
+                        Some(IpAddr::V4(Ipv4Addr::new(
+                            seeded.okta(),
+                            seeded.below(4) as u8,
+                            0,
+                            1,
+                        )))
+                    },
+                    port: [443u16, 80, 53, 0][seeded.below(4)],
+                    network: if seeded.below(2) == 0 {
+                        Network::Tcp
+                    } else {
+                        Network::Udp
+                    },
+                };
+                let probe = Probe::new(&request);
+                assert_eq!(
+                    rules.decide(&request).map(|rule| rule.line.clone()),
+                    rules.scan(&probe).map(|rule| rule.line.clone()),
+                    "round {round}: the index disagreed with the scan for {request:?}"
+                );
+            }
+        }
     }
 
     /// A malformed line is an error that says which one, and a config whose *meaning* is
