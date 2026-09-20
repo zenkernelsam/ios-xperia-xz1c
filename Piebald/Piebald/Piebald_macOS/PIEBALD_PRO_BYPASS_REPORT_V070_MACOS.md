@@ -39,7 +39,8 @@ LDRB 编码随之变化：`C8 CA 40 39` → **`C8 0A 41 39`**（imm12 = 0x42）�
 | L3 async | 3 小 + 1 hybrid | **2 小**（hybrid 消失） |
 | L1 Serialize | 2 函数 | **5 形态**（vec_u8 + value::Serializer + RawValueEmitter ×2 枚举） |
 | 同步门 | is_pro 八胞胎 + 2 内联 + 2 融合 | **is_pro 三胞胎 + 2 域门 + 2 内联**（融合门消失） |
-| 合计 | 40 | **27** |
+| **L4 事件布尔** | 无 | **store_subscription_state ×3 预计算 has_active_subscription** |
+| 合计 | 40 | **33**（27 + 6） |
 
 新架构要点：
 - **域专属门**：`http_logging::SubscriptionGate::is_pro`（0x134）、
