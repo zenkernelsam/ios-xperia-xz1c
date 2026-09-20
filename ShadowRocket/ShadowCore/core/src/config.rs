@@ -48,6 +48,12 @@ pub struct TunConfig {
     /// two is configured here.
     #[serde(default)]
     pub dns_transport: DnsTransport,
+    /// The rules, as lines of the spec's format (§6.17), in the order they were written.
+    ///
+    /// Order is the semantics: the first rule that matches is the answer, so a config's
+    /// lines mean what their sequence says rather than what a set of them contains.
+    #[serde(default)]
+    pub rules: Vec<String>,
 }
 
 /// The transports the DNS hijack can put its query on.
@@ -184,6 +190,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     unit: 0,
                     dns: None,
                     dns_transport: DnsTransport::Udp,
+                    rules: Vec::new(),
                 });
                 tun.address = address;
                 tun.prefix = prefix;
@@ -238,6 +245,14 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "tun_dns_transport needs a tun= line first".to_string())?;
                 tun.dns_transport = transport;
+                cfg.tun = Some(tun);
+            }
+            // A rule line, appended in the order the config writes them.
+            "rule" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "rule needs a tun= line first".to_string())?;
+                tun.rules.push(v.trim().to_string());
                 cfg.tun = Some(tun);
             }
             other => return Err(format!("unknown key: {other}")),
@@ -481,6 +496,28 @@ mod tests {
             DnsTransport::Tcp
         );
         assert!(parse("tun=10.9.0.2/24\ntun_dns_transport=quic\n").is_err());
+    }
+
+    /// Rules are lines, in the order written, and they belong to the path that consults them.
+    #[test]
+    fn rules_keep_their_order_and_need_the_tun_path() {
+        let c = parse(
+            "tun=10.9.0.2/24\n\
+             rule=DOMAIN-SUFFIX,example.com,DIRECT\n\
+             rule=IP-CIDR,10.0.0.0/8,REJECT\n",
+        )
+        .unwrap();
+        let tun = c.tun.expect("tun config");
+        assert_eq!(tun.rules.len(), 2);
+        assert!(tun.rules[0].starts_with("DOMAIN-SUFFIX"), "{:?}", tun.rules);
+        assert!(tun.rules[1].starts_with("IP-CIDR"), "{:?}", tun.rules);
+        // A rule with nowhere to apply is refused rather than ignored: the listening proxy
+        // has no rule path, and a config that put one there was asking for something.
+        assert!(parse("rule=DOMAIN,a.example,DIRECT\n").is_err());
+
+        let c = parse(r#"{"tun":{"address":"10.9.0.2","rules":["DOMAIN,a.example,DIRECT"]}}"#)
+            .unwrap();
+        assert_eq!(c.tun.expect("json tun").rules.len(), 1);
     }
 
     #[test]

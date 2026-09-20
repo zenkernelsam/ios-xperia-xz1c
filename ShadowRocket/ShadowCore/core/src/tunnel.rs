@@ -38,7 +38,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use smoltcp::wire::IpAddress;
 use std::io::{self, Read};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -108,6 +108,17 @@ pub struct Tunnel<D: TunDevice> {
     /// connection look identical from outside. The UDP side keeps its reasons for the same
     /// purpose.
     refusals: Vec<String>,
+    /// The rules, once a caller has loaded them.
+    ///
+    /// The engine consults `DLWRuleManager` per connection and per query; this path makes one
+    /// decision - where a flow goes - so this is where they are consulted.
+    rules: Option<crate::rules::Rules>,
+    /// The device's own route, for a rule that says `DIRECT`.
+    ///
+    /// The engine keeps a direct outbound beside the proxies, and a DIRECT rule means "not
+    /// through the proxy" rather than "through this one". Built once in `new`, so a rule that
+    /// fires does not pay for a registry lookup per connection.
+    direct: Option<Arc<dyn Backend>>,
 }
 
 impl<D: TunDevice> Tunnel<D> {
@@ -130,6 +141,14 @@ impl<D: TunDevice> Tunnel<D> {
             finished: 0,
             udp: None,
             refusals: Vec::new(),
+            rules: None,
+            direct: crate::backend::Registry::builtin()
+                .build(&crate::backend::Server {
+                    kind: "direct".into(),
+                    ..Default::default()
+                })
+                .map(Arc::from)
+                .ok(),
         }
     }
 
@@ -176,6 +195,15 @@ impl<D: TunDevice> Tunnel<D> {
         &self.refusals
     }
 
+    /// Load the rules that decide where a flow goes.
+    ///
+    /// `rules::Rules::unsupported` is deliberately *not* filtered here: a line this kernel
+    /// cannot honour is a caller's to report, and dropping it silently is how a config comes
+    /// to look matched when it was not.
+    pub fn set_rules(&mut self, rules: crate::rules::Rules) {
+        self.rules = Some(rules);
+    }
+
     fn refuse(&mut self, reason: String) {
         if self.refusals.len() >= MAX_REFUSALS {
             self.refusals.remove(0);
@@ -183,28 +211,20 @@ impl<D: TunDevice> Tunnel<D> {
         self.refusals.push(reason);
     }
 
-    /// The outbound target for a destination, with a fake address turned back into the name
-    /// it stands for.
+    /// The name a fake address stands for, or why the destination cannot be one.
     ///
-    /// The author's engine does this on the accept path as well as on the UDP one:
-    /// `isFakeIp(dst)` -> `DLWDNSContext.domainOfAddress:` -> the flow is relayed with
-    /// `isDomain = 1`, so the exit node resolves the name. That is the whole point of
-    /// fake-IP mode - the answer stays consistent with the name and the local resolver is
-    /// never asked - and it is the only thing that makes a connection to `198.18.x.y` mean
-    /// anything at all.
-    ///
-    /// The device's own derived addresses are not names. The engine rejects a connection to
-    /// the black hole outright, and the rest are refused here with a reason instead of being
-    /// dialled: an address that exists only inside this device would leave the client
-    /// waiting on a connection nothing can answer.
-    fn outbound_target(&self, dst: Ipv4Addr, port: u16) -> Result<String, &'static str> {
+    /// `Ok(None)` is the ordinary case: an address that is simply an address. The device's
+    /// own derived addresses are the error cases, because the engine rejects those rather
+    /// than dialling them, and an address that only exists inside this device would leave the
+    /// client waiting on a connection nothing can answer.
+    fn name_for(&self, dst: Ipv4Addr) -> Result<Option<String>, &'static str> {
         // No UDP side means no pool: the tunnel is not in fake-IP mode, and the address the
         // client asked for is the address to reach.
         let Some(shared) = self.udp.as_ref() else {
-            return Ok(format!("{dst}:{port}"));
+            return Ok(None);
         };
         let Ok(entry) = shared.lock() else {
-            return Ok(format!("{dst}:{port}"));
+            return Ok(None);
         };
         let pool = entry.pool();
         match pool.derived(dst) {
@@ -216,10 +236,10 @@ impl<D: TunDevice> Tunnel<D> {
             Some(Derived::Unnamed) => Err("a reserved address in the fake range"),
             None => {
                 if !pool.contains(dst) {
-                    return Ok(format!("{dst}:{port}"));
+                    return Ok(None);
                 }
                 match pool.domain_of(dst, entry.now()) {
-                    Some(name) => Ok(format!("{name}:{port}")),
+                    Some(name) => Ok(Some(name.to_string())),
                     // In the range but never handed out: not a name, and not an address
                     // worth reaching either. The UDP path refuses this case the same way.
                     None => Err("a fake address that stands for nothing"),
@@ -383,9 +403,9 @@ impl<D: TunDevice> Tunnel<D> {
 
     /// Take the established connection and open the far side for it.
     fn adopt(&mut self, handle: SocketHandle) {
-        // The destination the client asked for, not the client itself: our
-        // stack accepts traffic for any address, so the local endpoint of the
-        // accepted connection is the original destination.
+        // The destination the client asked for, not the client itself: our stack accepts
+        // traffic for any address, so the local endpoint of the accepted connection is the
+        // original destination.
         let (dst, port) = match self.net.tcp(handle).local_endpoint() {
             Some(ep) => (ep.addr, ep.port),
             None => {
@@ -393,12 +413,21 @@ impl<D: TunDevice> Tunnel<D> {
                 return;
             }
         };
-        // Only an IPv4 destination can stand for a name: the pool is IPv4, and the engine's
-        // IPv6 fake prefix is the low-level path (not implemented here). An IPv6 literal is
-        // dialled as written, in brackets so the port cannot be read as part of the address.
-        let target = match dst {
-            IpAddress::Ipv4(v4) => match self.outbound_target(v4, port) {
-                Ok(target) => target,
+        // The engine turns a fake address back into its name on this path
+        // (`isFakeIp(dst)` -> `DLWDNSContext.domainOfAddress:` -> relayed with `isDomain = 1`),
+        // so the exit node resolves the name and the answer stays consistent with it. Only an
+        // IPv4 destination can stand for a name: the pool is IPv4, and the engine's IPv6 fake
+        // prefix is the low-level path. An IPv6 literal is dialled as written, in brackets so
+        // the port cannot be read as part of the address.
+        let (named, target) = match dst {
+            IpAddress::Ipv4(v4) => match self.name_for(v4) {
+                Ok(named) => {
+                    let target = match &named {
+                        Some(name) => format!("{name}:{port}"),
+                        None => format!("{v4}:{port}"),
+                    };
+                    (named, target)
+                }
                 // A destination this device cannot mean: refused with a reason rather than
                 // dialled, with the same reset the engine sends for it.
                 Err(why) => {
@@ -407,9 +436,57 @@ impl<D: TunDevice> Tunnel<D> {
                     return;
                 }
             },
-            IpAddress::Ipv6(v6) => format!("[{v6}]:{port}"),
+            IpAddress::Ipv6(v6) => (None, format!("[{v6}]:{port}")),
         };
-        match self.backend.dial(&target) {
+
+        // The rules decide direct / proxy / reject before anything is dialled. The request
+        // offers an address only when that address is real: offering the pool's fake address
+        // would let an IP rule match somewhere that exists nowhere, which is exactly the
+        // question `no-resolve` is about.
+        let request = crate::rules::Request {
+            domain: named.as_deref(),
+            ip: match (&named, dst) {
+                (None, IpAddress::Ipv4(v4)) => Some(IpAddr::V4(v4)),
+                (None, IpAddress::Ipv6(v6)) => Some(IpAddr::V6(v6)),
+                (Some(_), _) => None,
+            },
+            src: self.net.tcp(handle).remote_endpoint().map(|ep| match ep.addr {
+                IpAddress::Ipv4(v4) => IpAddr::V4(v4),
+                IpAddress::Ipv6(v6) => IpAddr::V6(v6),
+            }),
+            port,
+            network: crate::rules::Network::Tcp,
+        };
+        let decision = self
+            .rules
+            .as_ref()
+            .and_then(|rules| rules.decide(&request))
+            .cloned();
+        let backend = match decision {
+            Some(ref rule) if rule.policy == crate::rules::Policy::Reject => {
+                self.refuse(format!("{target} matches {:?}, which rejects it", rule.line));
+                self.net.tcp(handle).abort();
+                return;
+            }
+            // DIRECT means the device's own route rather than the configured proxy.
+            Some(ref rule) if rule.policy == crate::rules::Policy::Direct => self
+                .direct
+                .clone()
+                .unwrap_or_else(|| Arc::clone(&self.backend)),
+            // PROXY, a group's name (there are no groups here yet, so a name means the
+            // configured proxy), and no match at all - which is what the kernel did before
+            // there were rules.
+            _ => Arc::clone(&self.backend),
+        };
+        self.open(handle, backend, &target);
+    }
+
+    /// Dial and hand the connection to the state machine.
+    ///
+    /// One place where a flow is born, so the counters and the refusal reasons stay the same
+    /// shape whichever route - proxy, direct - the flow is taking.
+    fn open(&mut self, handle: SocketHandle, backend: Arc<dyn Backend>, target: &str) {
+        match backend.dial(target) {
             Ok(remote) => {
                 let _ = remote.set_nonblocking(true);
                 if let Some(rx) = self.net.pool().get(true) {
@@ -1402,6 +1479,154 @@ mod tests {
                 .pool()
                 .contains(addr),
             "the address is from the pool, so a later connection can be reversed"
+        );
+    }
+
+    /// Drive one connection until the origin's body has arrived whole.
+    fn drive_until_body(
+        tunnel: &mut Tunnel<loopback::Endpoint>,
+        host: &mut Net<loopback::Endpoint>,
+        handle: smoltcp::iface::SocketHandle,
+        want: &[u8],
+    ) -> Vec<u8> {
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !got.ends_with(want) {
+            assert!(
+                Instant::now() < deadline,
+                "stalled at {} bytes: client {:?}, refusals {:?}",
+                got.len(),
+                host.tcp(handle).state(),
+                tunnel.refusals()
+            );
+            tunnel.poll();
+            host.poll();
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = host.tcp(handle).recv_slice(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        got
+    }
+
+    /// The author's M4 acceptance, as one test: a rule sends one flow direct, one through
+    /// the proxy, and one nowhere at all.
+    ///
+    /// The recording backend is what makes "direct" checkable - it is the proxy, and a
+    /// direct rule has to reach the origin without it - and the same recorder says which
+    /// target the proxied flow asked for, which for a name is the name.
+    #[test]
+    fn rules_decide_direct_proxy_and_reject_before_anything_is_dialled() {
+        const BODY: &str = "SHADOWCORE_RULES";
+        let (_origin, origin_port) = spawn_origin(BODY);
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        tunnel.intercept_udp("127.0.0.1:9".parse().expect("an address"), 53);
+        tunnel.set_rules(
+            crate::rules::Rules::parse(
+                "DOMAIN-SUFFIX,blocked.example,REJECT\n\
+                 DOMAIN-SUFFIX,proxied.example,PROXY\n\
+                 IP-CIDR,127.0.0.1/32,DIRECT\n",
+            )
+            .expect("the rules parse"),
+        );
+        let (blocked, proxied) = {
+            let mut entry = tunnel.udp().expect("installed").lock().expect("lock");
+            let now = entry.now();
+            let pool = entry.pool_mut();
+            (
+                pool.assign("blocked.example", 60, now).expect("room"),
+                pool.assign("proxied.example", 60, now).expect("room"),
+            )
+        };
+
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+
+        // One: an address rule sends it out through the device's own route, so the origin
+        // answers without the proxy having been used at all.
+        let direct = host.connect(40001, SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), origin_port)));
+        drive_until_accepted(&mut tunnel, &mut host, 1, direct);
+        host.tcp(direct)
+            .send_slice(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+            .expect("send");
+        drive_until_body(&mut tunnel, &mut host, direct, BODY.as_bytes());
+        assert!(
+            recorder.targets().is_empty(),
+            "a DIRECT rule must not use the proxy: {:?}",
+            recorder.targets()
+        );
+
+        // Two: a name rule sends it through the proxy, and the target is the name rather
+        // than the fake address.
+        let through = host.connect(40002, SocketAddr::from((proxied, origin_port)));
+        drive_until_accepted(&mut tunnel, &mut host, 2, through);
+        host.tcp(through)
+            .send_slice(b"GET / HTTP/1.0\r\nHost: proxied.example\r\n\r\n")
+            .expect("send");
+        drive_until_body(&mut tunnel, &mut host, through, BODY.as_bytes());
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("proxied.example:{origin_port}")],
+            "and only that one flow went through it"
+        );
+
+        // Three: a rule that rejects. Nothing is dialled, and the reason says which rule.
+        //
+        // The retry is not the rule's doing: smoltcp has no backlog here, so a connection
+        // arriving while the listener is being replaced is refused by the stack before any
+        // rule sees it - the module note records that. What is under test is the *reason*,
+        // so this keeps asking until the refusal is the rule's rather than accepting
+        // whichever of the two answered first.
+        let blocked_addr = SocketAddr::from((blocked, origin_port));
+        let mut port = 40003u16;
+        let mut rejected = false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !rejected && Instant::now() < deadline {
+            let attempt = host.connect(port, blocked_addr);
+            port += 1;
+            let gave_up = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < gave_up {
+                tunnel.poll();
+                host.poll();
+                if tunnel
+                    .refusals()
+                    .iter()
+                    .any(|r| r.contains("blocked.example") && r.contains("rejects"))
+                {
+                    rejected = true;
+                    break;
+                }
+                if host.tcp(attempt).state() == tcp::State::Closed {
+                    break; // the stack refused it; the rule was never asked
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(
+            rejected,
+            "the rule never got to refuse: refusals {:?}, accepted {}",
+            tunnel.refusals(),
+            tunnel.accepted()
+        );
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("proxied.example:{origin_port}")],
+            "nothing else was dialled"
         );
     }
 

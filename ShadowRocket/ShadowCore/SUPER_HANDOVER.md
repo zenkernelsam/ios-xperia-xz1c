@@ -271,7 +271,7 @@ ShadowCore/                       # ★ 自研内核
 10. 上层（U 层）：~~U1 SS 全 AEAD~~：✅ 见 §6b（两个 cipher 与 Go 独立实现三层互通；KAT 由 Go 生成）。
     数据面装配（§6a）已通：TUN→栈→F5→后端、且加密链路已验证。
     U2：Trojan 帧 + **TLS**（§6c）+ **VMess/VLESS 已完成并与独立实现互通**（`bac5846`）——注册表两行已可用；`scripts/interop.sh` 新增 vmess/vless 段，对端是 **Xray（只作 peer，内核不链接不导入）**，双向都断言到 body。三个**只有真互通才能发现**的协议细节见 §9（cmdKey 不是 uuid / 地址端口在前 / chunk 长度前缀计的是密封长度）。
-    余下 U 层：~~VMess/VLESS~~（见上）→ **U3 DNS/Fake-IP（进行中）** → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
+    余下 U 层：~~VMess/VLESS~~ → ~~U3 DNS/Fake-IP~~ → **U4 规则（匹配半边已完成并接线，见下）** → U5 链式传输 → ~~U6 UDP~~ → U7 控制通道 → U8 Lua。
     **U3 进度（`f7955e2` → `30d45c0`）**：
       - ✅ ① fake-IP 池 `src/fakeip.rs`：默认 `198.18.0.0/15`（RFC 2544 保留段，不与真实互联网冲突）、`base+{1,2,3,4}` 四个派生地址**保留不可分配**、命中判定 `(mask & addr) == base`、可分配池从 **base+5** 起、域名↔伪地址双向映射 + TTL + 机会式回收、`::ffff:0:%x:%x` 格式化、IPv6 伪地址前缀 = ASCII `"Shadowrocket"` + `0xF0`。
       - ✅ ② DNS 线格式编解码 `src/dns.rs`：作者自研的 12B 头（随机 id、flags 只置 `0x0100`、QDCOUNT=1）、QNAME/QTYPE、压缩指针（带环路保护 → 拒绝而不是空转）、以及 `dummyIpRecordForName:type:` 等价的自答记录。
@@ -297,6 +297,15 @@ ShadowCore/                       # ★ 自研内核
         - 出货可达：`tun_dns_transport=udp|tcp`（JSON `"dns_transport"`，默认 udp），`Tunnel::intercept_udp_over` 接上，启动行会打印 `over Udp/Tcp`。
       - ⏭ **U3 仍未做**：DoT/DoH/DoQ、ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录按 `RData::Other` 原样保留）。**DoT/DoH/DoQ 的拦路石已不是协议而是信任决策**：它们跑在 TLS 里，而全项目现在是"钉住 CA"，要连公共解析器得先决定换真实信任库（即待拍板的那条）。
       - ⏭ 仍未做：中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；UoT。
+    **U4 进度（本轮）**：规则引擎的**匹配半边** `src/rules.rs`（§3.1 + §6.17），并已**接进 accept 路径**（M4 的验收口径：按规则直连/代理/拒绝命中）。
+      - ✅ 行语法按规范：`TYPE,ARG[,policy][,no-resolve][,extended-matching]`，policy = `DIRECT`/`PROXY`/`REJECT` 或**分组名**（`Policy::Named` 保留原名，不折叠成 PROXY——不把"我不知道的组"伪装成"走代理"）；别名按规范给的来（`IP-CIDR6`=`IP6-CIDR`、`DEST-IP`=`DST-IP`、`DEST-PORT`=`DST-PORT`、`HOST-SUFFIX`/`HOST-KEYWORD`）；`PROTOCOL` 与 `NETWORK` 是同一件事（TCP/UDP）。
+      - ✅ 匹配语义：**第一条命中即答案**（顺序就是语义）；`DOMAIN-SUFFIX` **按标签边界**匹配（`example.com` 命中 `a.example.com`、**不**命中 `notexample.com`——裸 `ends_with` 正好会错在这里）；`DOMAIN-WILDCARD` 的 glob 覆盖整名（规范只记了关键字没记语义，所以把读法写进注释/文档/测试，而不是留给人猜）；CIDR 双栈（缺 `/len` 按 /32 或 /128）。
+      - ✅ 四源索引**刻意未做**：§3.1 的两源需要本项目不携带的产物（预编译 dastrie、MMDB），而"用内存表实现同一语义"才是可检查的那一半。
+      - ✅ **规范记了但没定义的东西一律"记录 + 上报"，不猜**：`GEOIP`/`IP-ASN`（要 MMDB）、`USER-AGENT`/`URL-REGEX`（要 HTTP 层）、`RULE-SET`/`DOMAIN-SET`/`SCRIPT`（要加载；`payload:` 的行格式规范没说，所以不发明）、`extended-matching`（规范只说是个标志、没说改什么 → 保留在规则上但**不应用**）；另加两个"值写不出来"的情况（端口区间、非 TCP/UDP 的协议名）。`Rules::unsupported()` 给出行+原因，CLI 启动时逐条打印。**这是刻意的**：一个永不匹配的规则与一个"没命中"的规则长得一模一样，静默就等于撒谎。
+      - ✅ 出货可达：tun 段 `rule=<行>`（可重复、按序；JSON `"rules":[...]`），启动打印 `rules: N loaded` 与不能执行的行；**行本身写错则拒绝启动**（不让设备"无规则地"跑起来）。
+      - 验收：`rules.rs` 12 个单测（顺序/标签边界/通配/双栈/端口与网络/组名不折叠/不支持上报/坏行报行号）+ `tunnel::tests::rules_decide_direct_proxy_and_reject_before_anything_is_dialled`——**一个 IP 规则把流直连出去**（记录型 backend 发现自己完全没被用）、**一个域名规则走代理**（记录到的 target 是**域名**而不是伪地址）、**一个规则拒绝**（不拨号、原因里带规则行）。
+        - 那个测试里"重试到确实是规则拒的"是刻意的：smoltcp 没有 backlog，listener 换绑期间的连接会被**栈**先拒掉（模块注释早就记了这条）；第一版测试就因此偶发失败——断言运气等于没断言。
+      - ⏭ **U4 仍未做**：四源加载（SQLite/dastrie/MMDB/RULE-SET）、`payload:`、**规则驱动的 DNS 决策**（fake-IP 与否 / 用哪个上游池，这是 U3∩U4 的交界）、UDP 侧规则（现在只接在 TCP accept 上）、分组与测速（§6.20）。
     **性能（§6d + 本轮复测）**：单连接已达/略优于 Xray 且 CPU/GB 更低。**16 连接、同一次运行内、同 cipher（aes-256-gcm）**：
       - `scripts/bench.sh` RUNS=1：direct 1591 / **ShadowCore 453.6（3.07 CPU-s/GB）** / Xray 518.9（2.80）/ sing-box 405.1（3.75）。
       - 同配置 RUNS=3：direct 1238 / ShadowCore 276.9（**11.66**）/ Xray 304.9（8.85）/ sing-box 282.1（11.36）。
@@ -348,6 +357,8 @@ ShadowCore/                       # ★ 自研内核
 - **"同一配置重复跑"在 16 连接那一格可以差 3.8 倍**：一次 RUNS=3 跑出 ShadowCore 276.9 MB/s 且 **11.66 CPU-s/GB**，紧接着 RUNS=1 跑出 453.6 MB/s 且 **3.07**；连 `direct` 基线都在 1238↔1591 之间摆。⇒ ① **只引用同运行内的排名**，跨运行的绝对值（含 CPU/GB）一概不可用；② 看到"某行比上次差一倍"先怀疑机器（`uptime` + 对方会话的负载），别先怀疑代码；③ 想把这种噪声写进报告时，直接说明"本轮量具分辨率不足"比给一个漂亮数字更可信。
 - **写 A/B 之前先证明量具自己有分辨率**：新量具 `scripts/bench-ab.sh`（同一运行内交替两臂 + 逐轮打印）一跑就看出**逐轮吞吐离散 ±40%**，于是"对比两个构建形状的吞吐"这件事在这台 VM 上根本不成立；能落地的结论只能来自离散小的指标（CPU-s/GB、RSS）。**先看逐轮序列，再谈中位数**——只看中位数会把噪声当成结论（也正好解释了为什么 `bench_relay_shapes` 当初要交替两臂）。
 - **测试过滤器"撞名"可以故意利用，但必须把数量断言上**：`cargo test <substr>` 会同时命中 `..._go_dns_node` 与 `..._go_dns_node_over_tcp`，于是一次环境变量、一个节点就驱动了两种传输；代价是"只命中一个"也会显示绿——所以 `interop.sh` 里配了 `grep -q '2 passed'`，命中数不对就红。（这条与 §9 里"过滤串会互相撞名"是同一个机制，这里是把撞名变成目的。）
+- **一个永不匹配的规则与一个"没命中"的规则长得一模一样**：规则里最危险的默认不是"匹配错"，而是"静默永不匹配"（GeoIP 没有 MMDB、`extended-matching` 语义未知、端口区间等等）。做法：能实现的按规范实现，语义不明的**解析出来、挂在规则上、由 `unsupported()` 上报**，并在启动时打印——宁可可见地"做不到"，不要不可见地"看起来做到了"。
+- **依赖"谁先拒"的测试等于没断言**：`rules_decide_...` 第一次写完偶发失败，因为 smoltcp 没有 backlog，listener 换绑期间新连接会被**栈**先 RST，测试于是把"栈拒"当成了"规则拒"。修法：把断言收窄到**原因**（`refusals()` 里那条规则行），栈拒掉就重试，直到确实是规则在拒——**竞态要么被隔离，要么被测的是运气**。
 - 用 `read_line` 读没有换行的握手横幅会**永久阻塞**（bufio/BufReader 都一样）→ 定长 `read_exact`。
 - `cargo test` 的过滤参数**只接受一个**；多个过滤串要么用不带空格的单一子串，要么改写测试名。
 - RustCrypto 新版 API：`aead::Aead` 是 alloc 版（自带 `Payload{msg,aad}`，tag 后置）、`Nonce/Tag/Key` 都是 `Array` 别名，构造要用 `<&Nonce<C>>::try_from(slice)`（**turbofish 指定引用**，否则推断成按值复制）；`encrypt_in_place_detached` 已 deprecated。

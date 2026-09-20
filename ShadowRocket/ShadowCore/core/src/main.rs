@@ -21,6 +21,7 @@ mod net;
 mod queue;
 #[cfg(unix)]
 mod relay_pool;
+mod rules;
 mod socks;
 mod stream;
 mod tls;
@@ -200,6 +201,23 @@ fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> !
         "  {}",
         install_dns(&mut tunnel, tun_cfg.dns, tun_cfg.dns_transport)
     );
+    // The rules decide direct / proxy / reject per connection. A line this kernel cannot
+    // honour is printed rather than dropped, because a config that leans on one of them must
+    // not look like it was applied - and a line that is malformed stops the run instead of
+    // quietly leaving the device ruleless.
+    match rules::Rules::parse(&tun_cfg.rules.join("\n")) {
+        Ok(rules) => {
+            println!("  rules: {} loaded", rules.len());
+            for line in rules.unsupported() {
+                println!("    cannot be honoured - {line}");
+            }
+            tunnel.set_rules(rules);
+        }
+        Err(e) => {
+            eprintln!("rules: {e}");
+            std::process::exit(1);
+        }
+    }
     loop {
         tunnel.poll();
         // Wait on the device *and* every flow's far side. Waiting on the device
