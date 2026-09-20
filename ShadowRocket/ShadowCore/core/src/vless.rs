@@ -13,21 +13,27 @@
 //! optional `VLESS_STREAM_set_enc_ctx` binding (VLESS Encryption, §6.2) is a
 //! separate layer and is not implemented yet.
 
-use crate::vmess::{encode_addr_compatible, CMD_TCP};
+use crate::vmess::{addr_and_port, CMD_TCP};
 
 /// VLESS numbers its own version, and it is not VMess's.
 pub const VERSION: u8 = 0;
 
 /// The request head `vlessStreamHandshake` writes: version, credential, the
-/// addons block (empty here), the command, then the address and port through the
-/// shared encoder. Whatever the caller writes next is the payload.
+/// addons block (empty here), the command, then the port and only then the address
+/// type and address.
+///
+/// That order is not the one VMess uses, and it is not guessable from the VMess
+/// layout: VLESS configures its address parser to put the port first. It was the
+/// first thing an independent node rejected here, which is why the two halves come
+/// back separated from the shared encoder rather than as one blob.
 pub fn request_head(uuid: &[u8; 16], target: &str) -> Result<Vec<u8>, String> {
-    let addr = encode_addr_compatible(target)?;
-    let mut out = Vec::with_capacity(1 + 16 + 1 + 1 + addr.len());
+    let (addr, port) = addr_and_port(target)?;
+    let mut out = Vec::with_capacity(1 + 16 + 1 + 1 + 2 + addr.len());
     out.push(VERSION);
     out.extend_from_slice(uuid);
     out.push(0); // the addons block is empty, which is what the length byte says
     out.push(CMD_TCP);
+    out.extend_from_slice(&port);
     out.extend_from_slice(&addr);
     Ok(out)
 }
@@ -50,7 +56,8 @@ mod tests {
 
     /// The head layout, asserted on bytes rather than through a lossy string: the
     /// port's 0xbb is not valid UTF-8 and a lossy conversion would move every
-    /// offset after it.
+    /// offset after it. The port coming before the address type is the detail that
+    /// an independent node rejected when it was the other way round.
     #[test]
     fn the_request_head_is_the_wire_layout() {
         let head = request_head(&UUID, "example.com:443").expect("head");
@@ -58,21 +65,21 @@ mod tests {
         assert_eq!(&head[1..17], &UUID);
         assert_eq!(head[17], 0, "the addons block is empty");
         assert_eq!(head[18], CMD_TCP);
+        assert_eq!(&head[19..21], &[0x01, 0xbb], "443, before the address");
         // Address type 2 is a domain here, where SOCKS5 would say 3.
-        assert_eq!(head[19], 2);
-        assert_eq!(head[20], "example.com".len() as u8);
-        assert_eq!(&head[21..32], b"example.com");
-        assert_eq!(&head[32..34], &[0x01, 0xbb]); // 443
+        assert_eq!(head[21], 2);
+        assert_eq!(head[22], "example.com".len() as u8);
+        assert_eq!(&head[23..34], b"example.com");
         assert_eq!(head.len(), 34, "no payload yet, and no trailer");
     }
 
     #[test]
     fn an_ipv4_target_uses_the_other_type_table() {
         let head = request_head(&UUID, "1.2.3.4:80").expect("head");
-        let addr = &head[19..];
+        assert_eq!(&head[19..21], &[0, 80]);
+        let addr = &head[21..];
         assert_eq!(addr[0], 1, "IPv4 is 1 in both tables");
         assert_eq!(&addr[1..5], &[1, 2, 3, 4]);
-        assert_eq!(&addr[5..7], &[0, 80]);
     }
 
     /// An address type with no equivalent here is refused rather than sent as a

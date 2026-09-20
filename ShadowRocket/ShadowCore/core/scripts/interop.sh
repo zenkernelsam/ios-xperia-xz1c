@@ -20,7 +20,7 @@ cd "$(dirname "$0")/.."
 TMP=$(mktemp -d)
 BIN="$TMP/ss_server"
 cleanup() {
-  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} 2>/dev/null
+  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} ${XRPID:-} 2>/dev/null
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -228,6 +228,61 @@ else
   fail=1
 fi
 kill $TROJAN_TLS 2>/dev/null; TROJAN_TLS=
+
+# ---- U2: VMess and VLESS, against an implementation this project did not write ----
+#
+# The peer here is Xray rather than the Go node above, and that is deliberate.
+# These two protocols carry their own crypto, so a server written from the same
+# notes as the client would agree with a shared misunderstanding and prove
+# nothing. Xray is a production implementation nobody here wrote, which makes a
+# body arriving through it evidence about the wire format rather than evidence
+# that our own notes are self-consistent.
+#
+# It is a peer, not a dependency: nothing under core/ links or imports it. If it
+# is not installed the section says so out loud, because a silent pass would read
+# as a verified protocol.
+echo "[interop] === vmess / vless (peer: Xray) ==="
+if command -v xray >/dev/null; then
+  UUID="de305d54-75b4-431b-adb2-eb6b9e546014"
+  for PROTO in vless vmess; do
+    NPORT=$(freeport)
+    if [ "$PROTO" = "vless" ]; then
+      SETTINGS="{\"clients\":[{\"id\":\"$UUID\"}],\"decryption\":\"none\"}"
+      ENVVAR=SHADOWCORE_VLESS_INTEROP
+      FILTER=vless_carries
+    else
+      SETTINGS="{\"clients\":[{\"id\":\"$UUID\",\"alterId\":0}]}"
+      ENVVAR=SHADOWCORE_VMESS_INTEROP
+      FILTER=vmess_carries
+    fi
+    printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"%s","settings":%s}],"outbounds":[{"protocol":"freedom"}]}\n' \
+      "$NPORT" "$PROTO" "$SETTINGS" > "$TMP/xr-$PROTO.json"
+    xray -c "$TMP/xr-$PROTO.json" >"$TMP/xr-$PROTO.log" 2>&1 & XRPID=$!
+    if wait_port "$NPORT"; then
+      # The node dials the origin through its own freedom outbound, so the test
+      # drives one request up and reads the body back down - both directions, no
+      # curl, and no shortcut around the framing.
+      if env "$ENVVAR=127.0.0.1:$NPORT" SHADOWCORE_INTEROP_UUID="$UUID" \
+             SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+             cargo test --quiet -- --ignored --nocapture "$FILTER" \
+               >"$TMP/$PROTO-test.log" 2>&1; then
+        grep -E '^test result' "$TMP/$PROTO-test.log" | sed 's/^/  /' || true
+        echo "  PASS: $PROTO carried a request up and a body back through Xray"
+      else
+        echo "  FAIL: $PROTO against Xray"
+        cat "$TMP/$PROTO-test.log" "$TMP/xr-$PROTO.log"
+        fail=1
+      fi
+    else
+      echo "  FAIL: the xray $PROTO inbound did not start"
+      tail -5 "$TMP/xr-$PROTO.log"
+      fail=1
+    fi
+    kill $XRPID 2>/dev/null; XRPID=
+  done
+else
+  echo "  SKIP: xray is not installed - VMess/VLESS interop is NOT verified"
+fi
 
 if [ $fail -eq 0 ]; then
   echo "[interop] ALL PASS"

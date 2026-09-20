@@ -20,6 +20,7 @@
 //! never from the reverse-engineered offsets. Nothing here links or imports a
 //! third-party proxy: the protocol is a published format.
 
+use md5::Md5;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use sha2::{Digest, Sha256};
 
@@ -51,8 +52,13 @@ pub const SEC_AES128_GCM: u8 = 3;
 /// which is what a peer expects when the header says so.
 pub const OPT_CHUNK_STREAM: u8 = 0x01;
 
+/// A 16-byte authentication tag, which every sealed record here adds.
+pub const TAG: usize = 16;
+
 /// How many bytes the sealed response *length* occupies: two plaintext bytes plus
-/// a tag.
+/// a tag. Note that this record's decrypted value is a *plaintext* length, where a
+/// body chunk's prefix counts the sealed size - the two are framed the same way and
+/// mean different things, which is the sort of thing only a peer can settle.
 pub const RESP_LEN_RECORD: usize = 18;
 /// The four bytes the response header carries before any command data.
 pub const RESP_HEAD_BYTES: usize = 4;
@@ -185,6 +191,25 @@ fn open(key: &[u8; 16], nonce: [u8; 12], aad: &[u8], ct: &[u8]) -> Result<Vec<u8
     Ok(plain.to_vec())
 }
 
+/// The command key: a hash of the credential, not the credential.
+///
+/// The protocol does not use the uuid itself as a key. It hashes the uuid together
+/// with a fixed constant and seeds every KDF in the header with the result - the
+/// auth id's key, the length key and the payload key alike. Using the uuid
+/// directly produces a header a real node reads as an unknown user; that is how
+/// this was found, after an independent node answered `user do not exist` to a
+/// request whose auth id was otherwise well-formed.
+const CMD_KEY_SALT: &str = "c48619fe-8f02-49e0-b9e9-edf763e17e21";
+
+fn cmd_key(uuid: &[u8; 16]) -> [u8; 16] {
+    let mut h = Md5::new();
+    h.update(uuid);
+    h.update(CMD_KEY_SALT.as_bytes());
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&h.finalize());
+    key
+}
+
 /// The auth id: `CreateAuthID` of the protocol, and the first bytes of the
 /// author's `backendEncodePacketWithBuffer:` buffer.
 ///
@@ -202,14 +227,20 @@ pub fn auth_id(cmd_key: &[u8; 16], unix_secs: i64) -> Result<[u8; 16], String> {
     aes128_block_encrypt(&kdf16(cmd_key, &[salt::AUTH_ID_KEY.as_bytes()]), &plain)
 }
 
-/// The address table of both protocols.
+/// The address table of both protocols, split into the two parts whose *order*
+/// the two protocols disagree about, and with the type byte renamed.
 ///
 /// SOCKS5 numbers IPv4 = 1, domain = 3, IPv6 = 4; VMess and VLESS number
 /// IPv4 = 1, domain = 2, IPv6 = 3. The layout around those numbers is identical,
 /// so the SOCKS5 encoder is reused and only the type byte is renamed. A second
 /// parser would be one more place for the two to drift apart, and the rename is
 /// pinned by a test.
-pub fn encode_addr_compatible(target: &str) -> Result<Vec<u8>, String> {
+///
+/// The halves come back apart because the callers do not agree on their order: a
+/// node rejected this port's address outright while the port came last, and a
+/// window shifted by those two bytes is what a failed checksum looks like from the
+/// outside.
+pub fn addr_and_port(target: &str) -> Result<(Vec<u8>, [u8; 2]), String> {
     let mut out = crate::socks::encode_addr(target)?;
     out[0] = match out[0] {
         1 => 1,
@@ -217,7 +248,10 @@ pub fn encode_addr_compatible(target: &str) -> Result<Vec<u8>, String> {
         4 => 3,
         other => return Err(format!("address type {other} has no equivalent here")),
     };
-    Ok(out)
+    let tail = out.split_off(out.len() - 2);
+    let mut port = [0u8; 2];
+    port.copy_from_slice(&tail);
+    Ok((out, port))
 }
 
 /// A VMess or VLESS credential is a UUID: text in a config, sixteen bytes on the
@@ -272,7 +306,7 @@ pub fn request_header(
     target: &str,
     unix_secs: i64,
 ) -> Result<(Vec<u8>, Keys), String> {
-    let addr = encode_addr_compatible(target)?;
+    let (addr, port) = addr_and_port(target)?;
 
     let mut body_iv = [0u8; 16];
     let mut body_key = [0u8; 16];
@@ -287,7 +321,7 @@ pub fn request_header(
     // having the same length.
     let pad_len = (pad_len_byte[0] & 0x0f) as usize;
 
-    let mut plain = Vec::with_capacity(38 + addr.len() + pad_len);
+    let mut plain = Vec::with_capacity(38 + 2 + addr.len() + pad_len);
     plain.push(VERSION);
     plain.extend_from_slice(&body_iv);
     plain.extend_from_slice(&body_key);
@@ -296,6 +330,11 @@ pub fn request_header(
     plain.push(((pad_len as u8) << 4) | SEC_AES128_GCM);
     plain.push(0);
     plain.push(CMD_TCP);
+    // Port before address, as the format's own field table lists it. Getting this
+    // backwards does not fail loudly: the node reads two bytes as a port, finds an
+    // address family it does not know, and the checksum window lands two bytes off,
+    // which the node reports as an invalid checksum.
+    plain.extend_from_slice(&port);
     plain.extend_from_slice(&addr);
     if pad_len > 0 {
         let mut pad = vec![0u8; pad_len];
@@ -304,7 +343,8 @@ pub fn request_header(
     }
     plain.extend_from_slice(&fnv1a32(&plain).to_be_bytes());
 
-    let auth = auth_id(uuid, unix_secs)?;
+    let key = cmd_key(uuid);
+    let auth = auth_id(&key, unix_secs)?;
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
 
@@ -312,21 +352,19 @@ pub fn request_header(
     let payload_path: [&[u8]; 3] = [salt::HEADER_PAYLOAD_IV.as_bytes(), &auth, &nonce];
 
     let mut len_nonce = [0u8; 12];
-    len_nonce.copy_from_slice(&kdf(uuid, &len_path)[..12]);
-    let len_key = kdf16(uuid, &[
-        salt::HEADER_LEN_KEY.as_bytes(),
-        &auth,
-        &nonce,
-    ]);
+    len_nonce.copy_from_slice(&kdf(&key, &len_path)[..12]);
+    let len_key = kdf16(
+        &key,
+        &[salt::HEADER_LEN_KEY.as_bytes(), &auth, &nonce],
+    );
     let sealed_len = seal(&len_key, len_nonce, &auth, &(plain.len() as u16).to_be_bytes())?;
 
     let mut body_nonce = [0u8; 12];
-    body_nonce.copy_from_slice(&kdf(uuid, &payload_path)[..12]);
-    let body_header_key = kdf16(uuid, &[
-        salt::HEADER_PAYLOAD_KEY.as_bytes(),
-        &auth,
-        &nonce,
-    ]);
+    body_nonce.copy_from_slice(&kdf(&key, &payload_path)[..12]);
+    let body_header_key = kdf16(
+        &key,
+        &[salt::HEADER_PAYLOAD_KEY.as_bytes(), &auth, &nonce],
+    );
     let sealed_header = seal(&body_header_key, body_nonce, &auth, &plain)?;
 
     let mut wire = Vec::with_capacity(16 + sealed_len.len() + 8 + sealed_header.len());
@@ -383,15 +421,27 @@ impl Chunked {
 
     /// Seal one chunk, length prefix included, straight into the caller's queue.
     ///
+    /// The length prefix is the *sealed* size - plaintext plus tag - and not the
+    /// plaintext size. That is not guessable from the shape of the frame and it is
+    /// not what the plain-length intuition says: a peer reads exactly that many
+    /// bytes and opens them as one record, so a prefix that counted only the
+    /// plaintext leaves it one tag short and the record fails. An independent node
+    /// closing the connection the moment the first body chunk arrived is what this
+    /// looked like from the outside.
+    ///
     /// The tag comes back separately rather than appended, which is what lets the
     /// payload be sealed where it already sits in the queue instead of in a buffer
     /// of its own. A chunk is a data-path operation; a copy per chunk would be the
     /// kind of cost this port is supposed to avoid.
     pub fn seal_into(&mut self, plain: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
-        let len =
-            u16::try_from(plain.len()).map_err(|_| "chunk larger than the format".to_string())?;
+        let sealed_len = plain
+            .len()
+            .checked_add(TAG)
+            .ok_or_else(|| "chunk larger than the format".to_string())?;
+        let sealed_len =
+            u16::try_from(sealed_len).map_err(|_| "chunk larger than the format".to_string())?;
         let nonce = self.next_nonce();
-        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&sealed_len.to_be_bytes());
         let start = out.len();
         out.extend_from_slice(plain);
         let tag = self
@@ -475,6 +525,43 @@ mod tests {
         out
     }
 
+    /// The raw block call, against the published FIPS-197 vector for AES-128.
+    ///
+    /// The auth id is the only place this port uses the block cipher with no mode
+    /// around it, and a wrong call there is invisible everywhere except at the node,
+    /// where it looks like an unknown user rather than a broken crypto call. An
+    /// externally published vector is the only kind of check that can tell the two
+    /// apart.
+    #[test]
+    fn the_raw_block_call_matches_the_published_aes128_vector() {
+        let key: [u8; 16] = hex("000102030405060708090a0b0c0d0e0f")
+            .try_into()
+            .expect("16 bytes");
+        let plain: [u8; 16] = hex("00112233445566778899aabbccddeeff")
+            .try_into()
+            .expect("16 bytes");
+        assert_eq!(
+            aes128_block_encrypt(&key, &plain).expect("block").to_vec(),
+            hex("69c4e0d86a7b0430d8cdb78070b4c55a")
+        );
+    }
+
+    /// The command key against values Python's hashlib produces for the same two
+    /// inputs - a different language's MD5 and a different reading of the same
+    /// documented transformation.
+    #[test]
+    fn the_command_key_is_a_hash_of_the_credential() {
+        assert_eq!(
+            cmd_key(&seq16(0x00)).to_vec(),
+            hex("8e12bc156ecaf05b7f0a83a21aa77742")
+        );
+        let uuid = parse_uuid("de305d54-75b4-431b-adb2-eb6b9e546014").expect("uuid");
+        assert_eq!(
+            cmd_key(&uuid).to_vec(),
+            hex("cec646f87c62b6dba283881bc99c68d7")
+        );
+    }
+
     /// The KDF against vectors produced by the Go standard library
     /// (`scripts/kat/main.go`), which is a separate authoring pass over the same
     /// published chain. This is the check worth having: a KDF that is subtly wrong
@@ -528,20 +615,34 @@ mod tests {
         );
     }
 
-    /// The address tables differ, and that difference is the whole reason this
-    /// wrapper exists: SOCKS5 calls a domain 3, these protocols call it 2. Both are
-    /// pinned here so neither can drift.
+    /// The address tables differ, that the two halves come apart, and that only the
+    /// type byte is ours. Pinning both sides means neither can drift.
     #[test]
     fn the_address_type_table_is_the_other_one() {
-        let ours = encode_addr_compatible("example.com:443").expect("addr");
+        let (addr, port) = addr_and_port("example.com:443").expect("addr");
         let socks = crate::socks::encode_addr("example.com:443").expect("addr");
-        assert_eq!(ours[0], 2);
-        assert_eq!(socks[0], 3);
-        assert_eq!(ours[1..], socks[1..], "only the type byte differs");
+        assert_eq!(addr[0], 2, "a domain is 2 here");
+        assert_eq!(socks[0], 3, "and 3 in SOCKS5");
+        assert_eq!(
+            &addr[1..],
+            &socks[1..socks.len() - 2],
+            "only the type byte differs, and the port is not part of the address"
+        );
+        assert_eq!(port, [0x01, 0xbb]);
 
-        assert_eq!(encode_addr_compatible("1.2.3.4:80").unwrap()[0], 1);
-        assert_eq!(encode_addr_compatible("[::1]:80").unwrap()[0], 3);
+        assert_eq!(addr_and_port("1.2.3.4:80").unwrap().0[0], 1);
+        assert_eq!(addr_and_port("[::1]:80").unwrap().0[0], 3);
         assert_eq!(crate::socks::encode_addr("[::1]:80").unwrap()[0], 4);
+    }
+
+    /// FNV-1a against values computed from the published definition in Python, so
+    /// the checksum is pinned by something other than the code that computes it.
+    #[test]
+    fn the_checksum_matches_the_published_definition() {
+        assert_eq!(fnv1a32(b"hello"), 0x4f9f2cab);
+        assert_eq!(fnv1a32(b""), 0x811c_9dc5, "the offset basis, for nothing");
+        assert_eq!(fnv1a32(b"the quick brown fox"), 0x338f_85c2);
+        assert_eq!(fnv1a32(&seq(8, 0x00)), 0x6bf6_a41d);
     }
 
     /// A chunk round-trips, and the counter is what keeps the two directions and
@@ -556,15 +657,19 @@ mod tests {
         let mut wire = Vec::new();
         sender.seal_into(b"first", &mut wire).expect("seal");
         sender.seal_into(b"second", &mut wire).expect("seal");
-        assert_eq!(&wire[..2], &[0, 5], "the length prefix is plain with no masking");
+        assert_eq!(
+            &wire[..2],
+            &[0, 21],
+            "five bytes of plaintext and a tag: the prefix counts the sealed size"
+        );
 
         let mut receiver = Chunked::new(key, iv).expect("receiver");
         let mut off = 0;
         for want in [&b"first"[..], b"second"] {
             let len = u16::from_be_bytes([wire[off], wire[off + 1]]) as usize;
             off += 2;
-            assert_eq!(receiver.open(&wire[off..off + len + 16]).expect("open"), want);
-            off += len + 16;
+            assert_eq!(receiver.open(&wire[off..off + len]).expect("open"), want);
+            off += len;
         }
         assert_eq!(off, wire.len(), "the queue holds exactly the two chunks");
 
@@ -622,15 +727,14 @@ mod tests {
 
         // The auth id leads, and it is not a fixed value even for one second: its
         // tail is random so two headers never match.
-        assert_eq!(&wire[..16], &wire[..16]);
         let (again, _) = request_header(&uuid, "example.com:443", 1_700_000_000).expect("again");
         assert_ne!(wire[..16], again[..16]);
 
-        // Fixed prefix plus the plaintext header, whose address is a one-byte type,
-        // a length, the name and the port, plus the tag - and at most fifteen bytes
-        // of padding, which the header itself declares.
-        let addr = encode_addr_compatible("example.com:443").expect("addr");
-        let base = 16 + RESP_LEN_RECORD + 8 + 38 + addr.len() + 16;
+        // Fixed prefix plus the plaintext header: the fixed thirty-eight bytes, the
+        // port, the address, a four-byte checksum, and up to fifteen bytes of padding
+        // that the header itself declares - plus the tag that seals it.
+        let addr = addr_and_port("example.com:443").expect("addr").0;
+        let base = 16 + RESP_LEN_RECORD + 8 + 38 + 2 + addr.len() + 4 + TAG;
         assert!(
             wire.len() >= base && wire.len() <= base + 15,
             "sealed header ran to {} bytes, expected {base}..{}",

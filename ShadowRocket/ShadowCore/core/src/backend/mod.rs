@@ -14,6 +14,7 @@
 pub mod direct;
 pub mod ss;
 pub mod trojan;
+pub mod vmess;
 
 use crate::io_util::Stream;
 use std::io;
@@ -115,12 +116,12 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "Vmess",
         class: "DLWVmessBackend",
-        build: None,
+        build: Some(vmess::new),
     },
     Entry {
         kind: "VLESS",
         class: "DLWVmessBackend",
-        build: None,
+        build: Some(vmess::new),
     },
     Entry {
         kind: "HTTP",
