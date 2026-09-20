@@ -197,6 +197,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 #   tun=10.9.0.2/24
 #   tun_port=80
 #   tun_dns=1.1.1.1:53
+#   tun_dns_transport=tcp     # udp（默认）或 tcp；截断应答无论选哪个都会重试到 TCP
 ```
 
 **跑分前先确认机器是空的**：`uptime`。本工程的教训是——同机并行跑两份 benchmark 时，load 会从 7 冲到 65，
@@ -273,7 +274,9 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     用 Go 节点的手写应答做真 UDP 解析，并用节点日志（只一条应答）证明第二次询问来自缓存；
     数据面两端都通：UDP:53 在入栈前被认领后**本地自答**，TCP accept 时用 `domain_of` 把伪地址**还原成域名**
     （即作者的 `isFakeIp(dst)` → `domainOfAddress:` → `isDomain=1`），保留地址（黑洞/网关/DNS）按引擎那样拒绝。
-    出货二进制也会装它：tun 段写 `tun_dns=<host:port>`（JSON 用 `"dns"`），启动时打印 `dns hijack on/off`。
+    上游传输：**UDP 与 TCP 都通**（`dns_tunnel::Transport`），**截断应答按 RFC 1035 §4.2.2 用同一服务器的 TCP 再问一次**
+    —— 这正是作者 `fallbackTransportForQuery:` 的做法，也是"UDP 能跑"与"大应答拿得到"的区别。
+    出货二进制也会装它：tun 段写 `tun_dns=<host:port>`（JSON 用 `"dns"`），`tun_dns_transport=udp|tcp`，启动时打印 `dns hijack on/off`。
   - **U6**（UDP）：决策 `udp::decide` → 报文编解码 `udp_packet` → 每流 socket `udp_relay` → 执行层
     `udp_entry` → `Tunnel::poll` 每趟 `entry.service()` + `net.flush_claim()`，已接通并有端到端测试。
 - **性能收口**：入站中继抽出 `io_util::Relay`（`4e32152`）后做共用事件循环（`8740402`），**受控 A/B 测出它更慢**
@@ -328,7 +331,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   这比"猜是负载"值钱得多——它一次性排除了 TLS / cipher / 握手阻塞这些方向。重现脚本见 `core/target/repro-flake.sh`（调试辅助，已 gitignore）。
 - **“同一配置重复跑”可以差 3.8 倍**：16 连接那一格，一次 RUNS=3 跑出 276.9 MB/s / 11.66 CPU-s/GB，紧接着 RUNS=1 跑出 453.6 / 3.07；连 `direct` 基线都在 1238↔1591 之间摆。⇒ 只引用**同运行内的排名**；看到“比上次差一倍”先查机器负载（`uptime`），别先改代码。
 - **写 A/B 之前先证明量具自己有分辨率**：新量具 `scripts/bench-ab.sh`（交替两臂 + 逐轮打印）一跑就看出**逐轮吞吐离散 ±40%**，于是“比两个构建形状的吞吐”在这台 VM 上不成立；能落地的只有 CPU-s/GB 与 RSS。**先看逐轮序列，再谈中位数**。
-- 完整清单（约 47 条）见 `SUPER_HANDOVER.md §9` —— **接手前请通读那一节**。
+- **测试过滤器“撞名”可以故意利用，但要把数量断言上**：`cargo test <substr>` 同时命中 `..._go_dns_node` 与 `..._go_dns_node_over_tcp`，于是一次环境变量、一个节点就驱动两种传输；代价是“只命中一个”也显示绿——所以 `interop.sh` 里配了 `grep -q '2 passed'`。
+- 完整清单（约 48 条）见 `SUPER_HANDOVER.md §9` —— **接手前请通读那一节**。
 
 ---
 

@@ -140,8 +140,22 @@ impl<D: TunDevice> Tunnel<D> {
     /// other test here was written against: a datagram goes to the stack the way it always
     /// did.
     pub fn intercept_udp(&mut self, upstream: std::net::SocketAddr, dns_port: u16) {
+        self.intercept_udp_over(upstream, dns_port, crate::dns_tunnel::Transport::Udp);
+    }
+
+    /// Let UDP be intercepted, with the upstream asked over a particular transport.
+    ///
+    /// UDP and TCP carry the same DNS message and differ only in framing, so this only
+    /// decides which one the *first* query goes out on: a reply that comes back truncated
+    /// is retried over TCP either way, because that is what its TC bit asks for.
+    pub fn intercept_udp_over(
+        &mut self,
+        upstream: std::net::SocketAddr,
+        dns_port: u16,
+        transport: crate::dns_tunnel::Transport,
+    ) {
         let mut upstreams = Upstreams::new();
-        upstreams.push(Pool::System, upstream);
+        upstreams.push_over(Pool::System, upstream, transport);
         // The engine's own default range. A range that cannot be parsed would be a
         // compile-time constant changing, not a runtime condition.
         let pool = FakeIp::default_range().expect("the default fake-IP range parses");

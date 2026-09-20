@@ -292,7 +292,10 @@ ShadowCore/                       # ★ 自研内核
         - 口径：域名型 target 本来就已被各后端支持（SS 的 ATYP=3 域名字段就是 interop 在用的那条路），`direct` 则靠 `TcpStream::connect` 自己解析——所以这里不需要新的传输层能力。
       - ✅ **🌟 出货二进制真的会装它**（本轮修的一个接线缺口）：`intercept_udp` 此前**除 tunnel 自己的测试外没有任何调用者**——U3/U6 整条 fake-IP 数据面只在测试里可达，而每个门禁都是绿的。（教训：**门禁绿 ≠ 功能可达**；要专门查"这个入口有没有 caller"。）现在 `-config` 的 tun 段可写 `tun_dns=<host:port>`（JSON 用 `"dns":"1.1.1.1:53"`），启动时 `install_dns()` 装上并打印 `dns hijack on: upstream …, fake-IP 198.18.0.0/15`；不开就打印 `off` + 怎么开，而不是静默。
         - 验收（免 root）：`main.rs` 的 `dns_wiring::the_hijack_is_installed_only_when_a_resolver_is_configured`——内存设备对上建 Tunnel，断言装了/没装 UDP entry，并断言那行字。
-      - ⏭ **U3 仍未做**：DoT/DoH/DoQ（截断应答需 TCP 重试，代码明确报"未实现"）、ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录按 `RData::Other` 原样保留）。
+      - ✅ **🌟 DNS 传输：UDP + TCP，外加截断重试**（本轮）：`dns_tunnel::Transport{Udp,Tcp}` + `Upstreams::push_over`，**传输跟着服务器走池序**（不会被悄悄改回 UDP，有测试钉住）。**截断应答现在按 RFC 1035 §4.2.2 / 引擎的 `fallbackTransportForQuery:` 用同一个服务器的 TCP 再问一次**——以前这里直接报"TCP 重试未实现"，后果是大应答（恰恰是重要的那些）拿不到答案；而 TCP 上再截断才算错（没有下一层可退）。
+        - 验收：`a_truncated_answer_is_asked_for_again_over_tcp`（UDP 回 TC=1、同端口 TCP 回全量，断言拿到**完整**应答）；`a_tcp_upstream_is_asked_over_tcp`（stub 只绑 TCP，走 UDP 就不可能成功）；`interop.sh` 的 dns 段现在**故意用一个过滤器同时跑 UDP 与 TCP 两个测试**（Go 节点本来就同端口同时提供 UDP/TCP），并断言日志里是 `2 passed`——过滤器少命中一个也会红。
+        - 出货可达：`tun_dns_transport=udp|tcp`（JSON `"dns_transport"`，默认 udp），`Tunnel::intercept_udp_over` 接上，启动行会打印 `over Udp/Tcp`。
+      - ⏭ **U3 仍未做**：DoT/DoH/DoQ、ECH（`resolveECH:`/`lookupECH:`，SVCB/HTTPS 记录按 `RData::Other` 原样保留）。**DoT/DoH/DoQ 的拦路石已不是协议而是信任决策**：它们跑在 TLS 里，而全项目现在是"钉住 CA"，要连公共解析器得先决定换真实信任库（即待拍板的那条）。
       - ⏭ 仍未做：中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；UoT。
     **性能（§6d + 本轮复测）**：单连接已达/略优于 Xray 且 CPU/GB 更低。**16 连接、同一次运行内、同 cipher（aes-256-gcm）**：
       - `scripts/bench.sh` RUNS=1：direct 1591 / **ShadowCore 453.6（3.07 CPU-s/GB）** / Xray 518.9（2.80）/ sing-box 405.1（3.75）。
@@ -344,6 +347,7 @@ ShadowCore/                       # ★ 自研内核
 - **门禁绿 ≠ 功能可达**：`Tunnel::intercept_udp` 曾经**除了 tunnel 自己的测试外没有任何调用者**（`grep -rn intercept_udp src/` 只有定义与测试），于是 DNS 劫持 + fake-IP + TCP 反查整条数据面只在测试里活着，而四个门禁全绿。**接手一个"已经实现"的模块时，先查它的入口有没有 caller**；现在这条由 `main.rs` 的 `install_dns()` 接上，并有免 root 的验收测试。
 - **"同一配置重复跑"在 16 连接那一格可以差 3.8 倍**：一次 RUNS=3 跑出 ShadowCore 276.9 MB/s 且 **11.66 CPU-s/GB**，紧接着 RUNS=1 跑出 453.6 MB/s 且 **3.07**；连 `direct` 基线都在 1238↔1591 之间摆。⇒ ① **只引用同运行内的排名**，跨运行的绝对值（含 CPU/GB）一概不可用；② 看到"某行比上次差一倍"先怀疑机器（`uptime` + 对方会话的负载），别先怀疑代码；③ 想把这种噪声写进报告时，直接说明"本轮量具分辨率不足"比给一个漂亮数字更可信。
 - **写 A/B 之前先证明量具自己有分辨率**：新量具 `scripts/bench-ab.sh`（同一运行内交替两臂 + 逐轮打印）一跑就看出**逐轮吞吐离散 ±40%**，于是"对比两个构建形状的吞吐"这件事在这台 VM 上根本不成立；能落地的结论只能来自离散小的指标（CPU-s/GB、RSS）。**先看逐轮序列，再谈中位数**——只看中位数会把噪声当成结论（也正好解释了为什么 `bench_relay_shapes` 当初要交替两臂）。
+- **测试过滤器"撞名"可以故意利用，但必须把数量断言上**：`cargo test <substr>` 会同时命中 `..._go_dns_node` 与 `..._go_dns_node_over_tcp`，于是一次环境变量、一个节点就驱动了两种传输；代价是"只命中一个"也会显示绿——所以 `interop.sh` 里配了 `grep -q '2 passed'`，命中数不对就红。（这条与 §9 里"过滤串会互相撞名"是同一个机制，这里是把撞名变成目的。）
 - 用 `read_line` 读没有换行的握手横幅会**永久阻塞**（bufio/BufReader 都一样）→ 定长 `read_exact`。
 - `cargo test` 的过滤参数**只接受一个**；多个过滤串要么用不带空格的单一子串，要么改写测试名。
 - RustCrypto 新版 API：`aead::Aead` 是 alloc 版（自带 `Payload{msg,aad}`，tag 后置）、`Nonce/Tag/Key` 都是 `Array` 别名，构造要用 `<&Nonce<C>>::try_from(slice)`（**turbofish 指定引用**，否则推断成按值复制）；`encrypt_in_place_detached` 已 deprecated。

@@ -42,6 +42,21 @@ pub struct TunConfig {
     /// turns a working device into one that resolves nothing.
     #[serde(default)]
     pub dns: Option<SocketAddr>,
+    /// How that upstream is asked. The engine keeps one socket per transport
+    /// (`dnsSockets[]`) and chooses per query; UDP and TCP carry the same message and
+    /// differ in framing, and a truncated UDP answer is retried over TCP whichever of the
+    /// two is configured here.
+    #[serde(default)]
+    pub dns_transport: DnsTransport,
+}
+
+/// The transports the DNS hijack can put its query on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsTransport {
+    #[default]
+    Udp,
+    Tcp,
 }
 
 fn default_prefix() -> u8 {
@@ -168,6 +183,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     port: default_tun_port(),
                     unit: 0,
                     dns: None,
+                    dns_transport: DnsTransport::Udp,
                 });
                 tun.address = address;
                 tun.prefix = prefix;
@@ -205,6 +221,23 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "tun_dns needs a tun= line first".to_string())?;
                 tun.dns = Some(upstream);
+                cfg.tun = Some(tun);
+            }
+            // udp (default) or tcp.
+            "tun_dns_transport" => {
+                let transport = match v.trim() {
+                    "udp" => DnsTransport::Udp,
+                    "tcp" => DnsTransport::Tcp,
+                    other => {
+                        return Err(format!(
+                            "bad tun_dns_transport {other:?}: expected udp or tcp"
+                        ))
+                    }
+                };
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tun_dns_transport needs a tun= line first".to_string())?;
+                tun.dns_transport = transport;
                 cfg.tun = Some(tun);
             }
             other => return Err(format!("unknown key: {other}")),
@@ -428,6 +461,26 @@ mod tests {
         let e = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1\n").err().expect("refused");
         assert!(e.contains("tun_dns"), "got: {e}");
         assert!(parse("tun_dns=1.1.1.1:53\n").is_err());
+
+        // The transport defaults to UDP, is settable, and a typo is reported rather than
+        // silently falling back to something else.
+        assert_eq!(
+            parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1:53\n")
+                .unwrap()
+                .tun
+                .expect("tun")
+                .dns_transport,
+            DnsTransport::Udp
+        );
+        assert_eq!(
+            parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1:53\ntun_dns_transport=tcp\n")
+                .unwrap()
+                .tun
+                .expect("tun")
+                .dns_transport,
+            DnsTransport::Tcp
+        );
+        assert!(parse("tun=10.9.0.2/24\ntun_dns_transport=quic\n").is_err());
     }
 
     #[test]

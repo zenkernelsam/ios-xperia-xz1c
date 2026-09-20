@@ -196,7 +196,10 @@ fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> !
         tunnel::Tunnel::new(dev, tun_cfg.address, tun_cfg.prefix, backend, tun_cfg.port);
     // Names are answered locally with a fake address, and the *name* behind that address is
     // what an outbound flow is dialled with, so the exit node does the resolving.
-    println!("  {}", install_dns(&mut tunnel, tun_cfg.dns));
+    println!(
+        "  {}",
+        install_dns(&mut tunnel, tun_cfg.dns, tun_cfg.dns_transport)
+    );
     loop {
         tunnel.poll();
         // Wait on the device *and* every flow's far side. Waiting on the device
@@ -337,15 +340,22 @@ fn run(prog: &str, args: &[&str]) -> bool {
 fn install_dns<D: tun::TunDevice>(
     tunnel: &mut tunnel::Tunnel<D>,
     dns: Option<std::net::SocketAddr>,
+    transport: config::DnsTransport,
 ) -> String {
     match dns {
         Some(upstream) => {
-            tunnel.intercept_udp(upstream, DNS_PORT);
+            let over = match transport {
+                config::DnsTransport::Udp => dns_tunnel::Transport::Udp,
+                config::DnsTransport::Tcp => dns_tunnel::Transport::Tcp,
+            };
+            tunnel.intercept_udp_over(upstream, DNS_PORT, over);
             let (base, prefix_len) = {
                 let entry = tunnel.udp().expect("just installed").lock().expect("lock");
                 (entry.pool().base(), entry.pool().prefix_len())
             };
-            format!("dns hijack on: upstream {upstream}, fake-IP {base}/{prefix_len}")
+            format!(
+                "dns hijack on: upstream {upstream} over {over:?}, fake-IP {base}/{prefix_len}"
+            )
         }
         None => "dns hijack off: set tun_dns=<host:port> to answer names locally".to_string(),
     }
@@ -387,7 +397,11 @@ mod dns_wiring {
     #[test]
     fn the_hijack_is_installed_only_when_a_resolver_is_configured() {
         let (_host, mut tunnel) = tunnel_with(80);
-        let line = install_dns(&mut tunnel, Some("1.1.1.1:53".parse().expect("an address")));
+        let line = install_dns(
+            &mut tunnel,
+            Some("1.1.1.1:53".parse().expect("an address")),
+            config::DnsTransport::Udp,
+        );
         assert!(tunnel.udp().is_some(), "the entry is installed: {line}");
         assert!(
             line.contains("1.1.1.1:53"),
@@ -397,9 +411,20 @@ mod dns_wiring {
             line.contains("198.18.0.0/15"),
             "and the range it answers from: {line}"
         );
+        assert!(line.contains("Udp"), "and the transport: {line}");
+
+        // The chosen transport reaches the pool rather than being decoration: it is the
+        // one the first query goes out on (interop.sh is what proves the wire part).
+        let (_host, mut tunnel) = tunnel_with(80);
+        let line = install_dns(
+            &mut tunnel,
+            Some("1.1.1.1:53".parse().expect("an address")),
+            config::DnsTransport::Tcp,
+        );
+        assert!(line.contains("Tcp"), "the line says which way: {line}");
 
         let (_host, mut tunnel) = tunnel_with(80);
-        let line = install_dns(&mut tunnel, None);
+        let line = install_dns(&mut tunnel, None, config::DnsTransport::Udp);
         assert!(tunnel.udp().is_none(), "no resolver, no pool, no hijack");
         assert!(
             line.contains("off") && line.contains("tun_dns"),
