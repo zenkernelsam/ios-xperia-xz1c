@@ -350,6 +350,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   - 修复：`drain()` 排空到不再有进展（就绪后 + 认领时）；回归测试 `a_buffering_end_is_drained_not_left_holding`
     **在无修复时必失败**（只收到第一个字节，第二个 `WouldBlock`）。
   - 量化：修复前 pool **2/25**（另有历史 1/6、1/20），同一量具下 poll_pipe **0/8**；**修复后 pool 0/25**（同一量具、同一参数）。
+- **HTTP/2 的帧与 HPACK（本轮，尚未接线）**：`core/src/h2.rs`（前置 + SETTINGS + 单流请求/响应 + HPACK），两张表由 `core/scripts/gen_hpack_tables.py` 从 RFC 7541 生成注入（脚本可对下载的 RFC 重跑），验证用 RFC 自己的向量（C.1/C.2/C.3.1+3.2 动态表/C.4.1/C.6.1）共 8 条。
+  当前**没有调用方**（`#[allow(dead_code)]` + 说明）：下一步是 resolver 的 DoH 改成**每条上游一条长连接** + ALPN `h2` + 不支持时退 HTTP/1.1。未做：server push（拒）、优先级、超窗口请求体（报错）。
 - **U7 控制通道 + 流量统计（本轮）**：信封/分派在 `core/src/control.rs`（`version/action/messageId/payload/error`，校验 `version==1`+id+action，`stats.read` 答计数器，其余四个 action 回引擎自己的 `unsupported action`），计数器在 `core/src/usage.rs`
   （§6.25 的五个：`directInBytes/directOutBytes/proxyInBytes/proxyOutBytes/reject`，原子量，累加在 `Tunnel::service` 真正过字节的地方与 `refuse()`）。入口用的是早就有的“网关地址 :80”分支（§3.3）。
   **默认关门**：引擎的控制报文经 `dlw_decryptedNetworkData` 加密，而规范未描述该层，所以报文会被拒并说明原因；本实现自己的开关 `tun_control=plain` 才能打开（仅用于测试/同机对端）。
