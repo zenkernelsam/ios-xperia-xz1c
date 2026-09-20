@@ -16,6 +16,11 @@ mod control;
 mod dns;
 mod dns_tunnel;
 mod fakeip;
+// §6.20's groups are modelled and tested here; the rules path still resolves a group's name to the
+// configured proxy, and wiring `pick()` into it is the next step. Until then nothing outside the tests
+// reads this module, which is what the attribute says.
+#[allow(dead_code)]
+mod group;
 mod h2;
 mod inbound;
 mod io_util;
