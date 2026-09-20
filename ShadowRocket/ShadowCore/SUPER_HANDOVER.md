@@ -81,6 +81,10 @@ ShadowCore/                       # ★ 自研内核
 - `f662ddf` perf(core): move AEAD to ring, and measure why that was the right call（§6d，AES **2.4×**）
 - `d00cc5f` perf(core): one poll loop per connection instead of three threads（16 连接 +25%）
 - `5747b38` chore(bench): report peak RSS, where the compactness actually shows（1 连接 **2.7 MiB**）
+- `a33a3a3` docs(core): say why aes-192-gcm is missing instead of calling it a stub
+- `ea479c4` style(core): rustfmt the crate, kept apart from the changes it followed
+- `e6a0da2` perf(core): wait on the flows as well as the device（去掉"每响应 10ms 延迟地板"）
+- `4e32152` refactor(core): lift the poll relay out of poll_pipe into a Relay（共用事件循环**第一步**，纯重构）
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
@@ -100,7 +104,7 @@ ShadowCore/                       # ★ 自研内核
   - 同 cipher 比三家是公平的（libsodium 在 M 系列走 armcrypto 汇编，我们走 RustCrypto，须记录差异）；
   - 外挂只能做**归因微基准**（作者自己的 SS AEAD 封装 `sub_10010EA00/EC78` 零外部依赖，可单独调用），整进程外挂不可行（NSExtensionMain + 系统给 utun fd + 厂商 entitlement）。
 
-## 6. ShadowCore v2（Rust）— F1~F8 完成，F9 部分完成
+## 6. ShadowCore v2（Rust）— F1~F9 与 U1/U2 完成，性能收口中（见 §6d）
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
@@ -140,7 +144,7 @@ ShadowCore/                       # ★ 自研内核
     - ✅ 属性测试：200 个确定性随机种子 × 随机分片/随机 sink 接受量，验证 `pendingLength`/`remainWriteData` 两条保留路径**不重排、不丢字节**（该测试抓出并修掉了真实的乱序缺陷：尾巴没排空就写新数据）。
     - ✅ 一键 `make test` / `make bench`，bench 出数见上。
     - ❌ **未做**：三内核（ShadowCore/Xray/sing-box）**真 TUN 流量**对比——需要 root 建接口 + 两个内核二进制。目前只有 Go 原型 loopback 三方数据（§5）。
-- 下一步：U2（Trojan/VMess/VLESS），或先补 F9 的真 TUN 对比（需 root）。
+- 下一步：见 §8（当前优先 = 共用事件循环的**第二步** worker pool）；F9 的真 TUN 对比与 `-tun-selftest` 仍需 root，由用户手动跑。
 - ⚠️ 仍未做：`inbound/http.rs` 只支持 CONNECT（明文代理不在范围）；`-tun-selftest` 真机分支未被非 root 会话执行过。
 
 ## 6a. 数据面装配（Tunnel）— 两半已接通 ✅
@@ -222,6 +226,8 @@ ShadowCore/                       # ★ 自研内核
   → **内存是压倒性优势：1 连接比 Xray 小 ~10×、比 sing-box 小 ~15×；16 连接仍小 5~7×**。这正是"compact"这条要求目前最硬的证据（无 GC + 每连接仅一个 32KiB 栈缓冲，见 §6a/§F4）。
   → 吞吐：**1 连接已是三家第一**；16 连接仍次于 Xray（386 vs 432）。CPU/GB 在 16 连接这一格三次运行读数波动大（10.65 / 12.09 / 17.12），**只能同运行内比较，且该格尚未定论**。
 - ⚠️ **下一步（已定位）**：真正的解法不是"每连接一个 poll 线程"，而是**所有连接共用的事件循环**（一个线程轮询全部连接）——即作者"每组件串行队列"的做法，也是 KERNEL_PLAN §4.8 的"合并定时器"该用上的地方。当前 `poll_pipe` 仍是"一连接一循环"，所以线程数虽降仍随连接数增长。
+  - ✅ **第一步已完成**（`4e32152`）：中继状态机抽成 `io_util::Relay`（`new`/`advance`/`poll_set`/`done`，非阻塞态回收放进 `Drop`），`poll_pipe` 变成"Relay + 循环"的薄包装。**纯重构、行为不变**：cargo 84 passed / 0 failed / 10 ignored，smoke·tun·interop 全 ALL PASS，release 零 warning。
+  - ⏭ **第二步待做**：worker pool —— 一个 worker 用**一份** poll 集合驱动多个 `Relay`（唤醒靠一对 UnixStream 写一字节；`pollfd` 向量复用不重建；`done()` 的 relay 用 `swap_remove` 回收）。`poll_set` 之所以"每个 relay 固定占两个 slot（哪怕只有一侧有兴趣）"，正是为了让共享集合的槽位能反查回 relay —— 这是第一步刻意保留的行为，见 `4e32152` 的 commit body。
 - ⚠️ 数字受机器负载影响明显（同一配置两次跑，Xray 单连接出现过 482 与 669 两个值），**只可在同一次运行内横向比较**，不可跨运行比绝对值。
 
 ## 7. 关键设计决策
@@ -250,6 +256,9 @@ ShadowCore/                       # ★ 自研内核
     余下 U 层：VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
     **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
     → **下一步优先**：把"每连接一个 poll 线程"升级为**所有连接共用的事件循环**（一个线程轮询全部连接），这才是 F6/§4.8 的本意，也是剩余扩展差距的收口点。
+      - ✅ **第一步（纯重构）已完成**（`4e32152`）：`io_util::Relay` 从 `poll_pipe` 里抽出状态机（`new`/`advance`/`poll_set`/`done`），`poll_pipe` 成为薄包装。验收：`make test` 四门禁全绿（cargo **84 passed / 0 failed / 10 ignored** + smoke + tun + interop ALL PASS），`cargo build --release` 零 warning。
+      - ⏭ **第二步（待做）**：新增 worker pool（每 worker 一对 UnixStream 做唤醒管道；`submit(Relay)` 轮询投递 + 写一字节；worker 循环 = `poll(唤醒端 + 各 relay fd, timeout)` → 排空投递队列 → advance 就绪的 relay → 回收 `done()`）。`inbound::relay` 在"两端都有 fd"时把中继交给 pool，否则保留现路径（`pipe` 或精确拒绝）。
+        验收：`make test` 全绿；`SIZE_MB=64 RUNS=3 bash scripts/bench.sh` 的 **16 连接行吞吐 ≥ 430 MB/s 且 CPU-s/GB ≤ 11**（同一次运行内与 Xray 比）；`git status` 干净。
     可立刻做的收尾：把 `cipher.rs` 里 `pending()` 的算法补齐（aez/lea/rabbit/deoxys/内部变体；aes-192 见 §6b，卡在 ring 没有 192 位 GCM）。
     ⚠️ 修正一条旧说法：**Tunnel 早已接进 CLI**（`-config` 带 tun 段 → `run_tun()` 建真 utun 并跑 Tunnel 循环），不需要再"接"。真正待补的是**root 下的一次真机验收**（`sudo target/debug/shadowcore -config <含 tun 段的配置>` 或 `-tun-selftest`），以及由它才能得出的三内核真 TUN 对比。
 - 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
@@ -301,6 +310,6 @@ ShadowCore/                       # ★ 自研内核
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo 53 passed + smoke ALL PASS + tun ALL PASS）
+**接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo **84 passed / 0 failed / 10 ignored** + smoke + tun + interop 全部 ALL PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest`（用户手动跑一次即可补上该证据）。
