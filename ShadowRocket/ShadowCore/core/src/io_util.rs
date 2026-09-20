@@ -11,6 +11,14 @@ use std::thread;
 
 const CHUNK: usize = 4096;
 
+/// The poll relay's per-connection scratch buffer, sized to `pump`'s 32 KiB so
+/// both shapes move the same chunks: the poll loop pays a `poll` and a
+/// would-block read per pass, so the fewer passes a chunk takes the better,
+/// while the buffer stays small enough that thousands of connections can each
+/// hold one.
+#[cfg(unix)]
+const RELAY_BUF: usize = 32 * 1024;
+
 /// A bidirectional byte stream a backend returns. `dup` lets the copy loop
 /// split it into two directions without unsafe.
 pub trait Stream: Read + Write + Send {
@@ -375,6 +383,104 @@ fn interest(src: &Half, sink: &Half, s: &dyn Stream) -> libc::c_short {
     e
 }
 
+/// A pair of streams being relayed on one thread.
+///
+/// This state used to live inline in `poll_pipe`; it is a type of its own so the
+/// same machine can be driven by something other than its own loop - a worker
+/// servicing many connections at once, which is the shape that stops the thread
+/// count from growing with the connection count.
+#[cfg(unix)]
+pub struct Relay {
+    a: Box<dyn Stream>,
+    b: Box<dyn Stream>,
+    fd_a: std::os::fd::RawFd,
+    fd_b: std::os::fd::RawFd,
+    /// a -> b.
+    fwd: Half,
+    /// b -> a.
+    back: Half,
+    buf: [u8; RELAY_BUF],
+}
+
+#[cfg(unix)]
+impl Relay {
+    /// Take ownership of a pair whose two ends both expose a descriptor.
+    ///
+    /// Both ends go non-blocking for as long as the relay lives, and `Drop`
+    /// puts them back, so a stream handed to a caller that assumes blocking
+    /// behaves predictably. A stream with no descriptor is refused here rather
+    /// than half-driven.
+    pub fn new(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<Relay> {
+        let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
+        let fd_a = a.raw_fd().ok_or_else(unsupported)?;
+        let fd_b = b.raw_fd().ok_or_else(unsupported)?;
+        a.set_nonblocking(true)?;
+        b.set_nonblocking(true)?;
+        Ok(Relay {
+            a,
+            b,
+            fd_a,
+            fd_b,
+            fwd: Half::new(),
+            back: Half::new(),
+            buf: [0u8; RELAY_BUF],
+        })
+    }
+
+    /// Move whatever each direction can move without waiting, and let each end
+    /// flush what it holds. Returns whether anything changed - bytes moved, or
+    /// the end of a direction observed - because that is the signal that
+    /// another pass is worth making before waiting.
+    pub fn advance(&mut self) -> bool {
+        let fwd = step(&mut *self.a, &mut *self.b, &mut self.fwd, &mut self.buf);
+        let back = step(&mut *self.b, &mut *self.a, &mut self.back, &mut self.buf);
+        // A session may hold output the socket would not take; give it another
+        // chance, and wait for writability only if it still holds some.
+        let _ = self.a.flush();
+        let _ = self.b.flush();
+        fwd | back
+    }
+
+    /// Both directions have ended and both ends were told about it.
+    pub fn done(&self) -> bool {
+        self.fwd.ended && self.back.ended
+    }
+
+    /// Append the descriptors this relay waits on, returning whether anything
+    /// is left to wait for: `false` means neither direction can make progress,
+    /// so the caller must finish this relay instead of polling.
+    ///
+    /// Both descriptors are appended even when only one has interest, so a
+    /// relay always occupies the same slots in the caller's set.
+    pub fn poll_set(&mut self, out: &mut Vec<libc::pollfd>) -> bool {
+        let events_a = interest(&self.fwd, &self.back, &*self.a);
+        let events_b = interest(&self.back, &self.fwd, &*self.b);
+        if events_a == 0 && events_b == 0 {
+            return false;
+        }
+        out.push(libc::pollfd {
+            fd: self.fd_a,
+            events: events_a,
+            revents: 0,
+        });
+        out.push(libc::pollfd {
+            fd: self.fd_b,
+            events: events_b,
+            revents: 0,
+        });
+        true
+    }
+}
+
+/// Put both ends back to blocking, so a finished relay leaves nothing behind.
+#[cfg(unix)]
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = self.a.set_nonblocking(false);
+        let _ = self.b.set_nonblocking(false);
+    }
+}
+
 /// Relay two streams on one thread, alternating between the directions.
 ///
 /// `pipe` is the fast shape - one blocking thread per direction - but it cannot
@@ -387,59 +493,30 @@ fn interest(src: &Half, sink: &Half, s: &dyn Stream) -> libc::c_short {
 /// caller that assumes blocking behaves predictably.
 #[cfg(unix)]
 pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
-    use std::os::fd::RawFd;
-
-    let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
-    let fd_a: RawFd = a.raw_fd().ok_or_else(unsupported)?;
-    let fd_b: RawFd = b.raw_fd().ok_or_else(unsupported)?;
-    a.set_nonblocking(true)?;
-    b.set_nonblocking(true)?;
-
-    let (mut a, mut b) = (a, b);
-    let mut fwd = Half::new(); // a -> b
-    let mut back = Half::new(); // b -> a
-    // Sized to `pump`'s buffer: the poll loop pays a `poll` and a would-block
-    // read per pass, so the fewer passes a chunk takes the better, while the
-    // buffer stays small enough that thousands of connections can each hold one.
-    let mut buf = [0u8; 32 * 1024];
+    let mut relay = Relay::new(a, b)?;
+    // Reused across passes rather than rebuilt, so a steady-state relay stops
+    // allocating once it has run its first pass.
+    let mut fds: Vec<libc::pollfd> = Vec::with_capacity(2);
 
     loop {
-        let moved = step(&mut *a, &mut *b, &mut fwd, &mut buf)
-            | step(&mut *b, &mut *a, &mut back, &mut buf);
-        if fwd.ended && back.ended {
+        let moved = relay.advance();
+        if relay.done() {
             break;
         }
-        // A session may hold output the socket would not take; give it another
-        // chance, and wait for writability only if it still holds some.
-        let _ = a.flush();
-        let _ = b.flush();
         if moved {
             continue;
         }
 
-        let mut fds = [
-            libc::pollfd {
-                fd: fd_a,
-                events: interest(&fwd, &back, &*a),
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: fd_b,
-                events: interest(&back, &fwd, &*b),
-                revents: 0,
-            },
-        ];
-        if fds[0].events == 0 && fds[1].events == 0 {
+        fds.clear();
+        if !relay.poll_set(&mut fds) {
             // Neither direction can make progress, so nothing will change.
             break;
         }
         // A timeout rather than an infinite wait, so a peer that dies without
         // closing cannot pin this thread to a dead descriptor for good.
-        let _ = unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) };
+        let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
     }
 
-    let _ = a.set_nonblocking(false);
-    let _ = b.set_nonblocking(false);
     Ok(())
 }
 
