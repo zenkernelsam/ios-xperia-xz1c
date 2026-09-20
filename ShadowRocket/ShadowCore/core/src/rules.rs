@@ -144,6 +144,19 @@ impl Rules {
         self.lines.iter().find(|rule| matches(rule, request))
     }
 
+    /// Whether any rule here could match an address that has to be looked up first.
+    ///
+    /// `no-resolve` is the spec's name for "do not trigger DNS", which makes its absence a
+    /// statement that a lookup is allowed: an address rule without the flag is asking to be
+    /// matched against the address its name resolves to. A caller uses this to decide whether a
+    /// second pass with an address is worth making, instead of resolving for rules that could
+    /// not use the answer.
+    pub fn needs_resolve(&self) -> bool {
+        self.lines
+            .iter()
+            .any(|rule| !rule.no_resolve && matches!(rule.kind, Kind::DestIp | Kind::IpCidr6))
+    }
+
     /// The rules this kernel cannot honour, each with the reason and the line. Reported
     /// rather than dropped: a config that depends on one of them must not look matched.
     pub fn unsupported(&self) -> Vec<String> {
@@ -531,8 +544,9 @@ SCRIPT,%@,PROXY
         );
     }
 
-    /// `extended-matching` is kept on the rule and never applied, which is a fact the caller
-    /// can report instead of a silent difference in behaviour.
+    /// `no-resolve` is kept as a statement about how an address is obtained, and its absence is
+    /// what makes a lookup allowed - which `needs_resolve` reports for a caller that would
+    /// otherwise have to guess.
     #[test]
     fn a_flag_with_no_recorded_meaning_is_kept_and_not_applied() {
         let rules = Rules::parse("DOMAIN,example.com,DIRECT,extended-matching\n").unwrap();
@@ -541,6 +555,28 @@ SCRIPT,%@,PROXY
             .expect("matched");
         assert!(rule.extended_matching, "the flag is kept");
         assert!(rule.no_resolve == false, "and is not confused with the other flag");
+    }
+
+    /// `no-resolve` is the flag that decides whether a lookup may happen, so it has to be
+    /// visible to the caller that would make one.
+    #[test]
+    fn an_address_rule_is_the_only_thing_that_asks_for_a_lookup() {
+        assert!(Rules::parse("IP-CIDR,203.0.113.0/24,DIRECT\n")
+            .unwrap()
+            .needs_resolve());
+        assert!(!Rules::parse("IP-CIDR,203.0.113.0/24,DIRECT,no-resolve\n")
+            .unwrap()
+            .needs_resolve());
+        assert!(!Rules::parse("IP-CIDR6,2001:db8::/32,PROXY,no-resolve\nIP-CIDR,10.0.0.0/8,PROXY,no-resolve\n")
+            .unwrap()
+            .needs_resolve());
+        // A domain rule never needs one: the name is what it matches on.
+        assert!(!Rules::parse("DOMAIN-SUFFIX,example.com,DIRECT\n")
+            .unwrap()
+            .needs_resolve());
+        // And one that cannot be honoured must not drag a lookup along with it.
+        assert!(!Rules::parse("GEOIP,CN,DIRECT\n").unwrap().needs_resolve());
+        assert!(!Rules::parse("DEST-PORT,443,DIRECT\n").unwrap().needs_resolve());
     }
 
     /// A malformed line is an error that says which one, and a config whose *meaning* is

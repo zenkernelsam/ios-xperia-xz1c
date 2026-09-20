@@ -157,6 +157,24 @@ impl Entry {
             .map(|name| name.to_string())
     }
 
+    /// Resolve a name to an address, for a rule that has to be matched against one.
+    ///
+    /// This is the lookup `no-resolve` is about: the same resolver the DNS side uses, so a rule
+    /// sees the answer the device would have given - and the answer names its addresses on the
+    /// way through, so the connection that follows is still known by its name.
+    pub fn resolve_address(&mut self, name: &str, now: u64) -> Result<IpAddr, String> {
+        let Some(resolver) = self.resolver.as_mut() else {
+            return Err("no resolver is configured".into());
+        };
+        let response = resolver.resolve(name, dns::TYPE_A, now)?;
+        let addr = response
+            .addresses()
+            .first()
+            .copied()
+            .ok_or_else(|| format!("{name} resolved to no address"))?;
+        Ok(IpAddr::V4(addr))
+    }
+
     pub fn flows(&self) -> usize {
         self.relay.len()
     }

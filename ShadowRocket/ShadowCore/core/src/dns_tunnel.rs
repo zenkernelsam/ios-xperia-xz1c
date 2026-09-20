@@ -265,6 +265,11 @@ impl Resolver {
             match self.ask(server, transport, name, qtype) {
                 Ok(response) => {
                     let ttl = shortest_ttl(&response);
+                    // Every answer names its addresses, whether it is one this device made up or
+                    // one it was told: the engine's own context does the same (`saveDNSResult:`),
+                    // and it is what lets a connection that arrives carrying an address still be
+                    // matched against a rule written against a name.
+                    self.remember(&response, now);
                     self.cache.insert(
                         key,
                         Cached {

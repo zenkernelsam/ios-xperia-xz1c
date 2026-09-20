@@ -284,7 +284,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   - **U4**（规则）：行语法按规范（`TYPE,ARG[,policy][,no-resolve][,extended-matching]`）的**匹配半边**已实现，
     并接进 TCP accept 路径（验收：一个 IP 规则把流直连出去、一个域名规则走代理、一个规则拒绝）。
     **规则也决定 DNS：`DIRECT` 的名字不进 fake-IP 池，而是转发上游用真应答**，并把真应答的**地址→名字**
-    记下来（否则名字一旦真解析，写在名字上的规则会默默失效）。
+    记下来（否则名字一旦真解析，写在名字上的规则会默默失效）。`no-resolve` 按规范就是"不触发 DNS"——
+    **不带它的地址规则会先查一次名字再匹配**（测试成对断言：stub 计数 >0 与 =0）。
     **规范记了但没定义的一律“记录 + 上报”而不是猜**（GeoIP/IP-ASN 要 MMDB、USER-AGENT/URL-REGEX 要 HTTP 层、
     RULE-SET/DOMAIN-SET/SCRIPT 要加载、`extended-matching` 语义未知）：启动时会把不能执行的行逐条打印出来。
 - **性能收口**：入站中继抽出 `io_util::Relay`（`4e32152`）后做共用事件循环（`8740402`），**受控 A/B 测出它更慢**
@@ -381,4 +382,7 @@ cargo build --release      # 0 warning
 cd .. && SIZE_MB=64 RUNS=3 bash scripts/bench.sh   # 三家对比（先看 uptime 确认机器是空的）
 ```
 
-**体积这一栏要对等比较**：`shadowcore` release 约 2.6 MiB；Homebrew 的 `xray` 是 163 字节的 shell 包装脚本（真身需看 `/opt/homebrew/Cellar/xray/*/libexec/`），sing-box 约 79.9 MiB。**别直接拿 2.6 MiB 去比 163 字节**，先把三者的真实 payload 路径测准再说（见 `SUPER_HANDOVER.md §8` 里"二进制体积未测准"那条）。
+**体积这一栏要对等比较（已量准）**：`shadowcore` release **2.48 MiB**（LTO）；`xray` 的真身是
+`/opt/homebrew/Cellar/xray/26.3.27/libexec/xray` = **28.4 MiB**（`/opt/homebrew/bin/xray` 只是 163B 的 bash 包装，别拿它比）；
+`sing-box` **79.9 MiB**。即我们分别是 1/11.5 与 1/32。口径两点：Xray 另带 `geoip.dat` 19M + `geosite.dat` 10M 数据文件，
+而**我们零数据文件**（GeoIP/ASN 本就未做）；16 连接时 RSS **5.2 MiB vs 34.6 / 45.6 MiB**。

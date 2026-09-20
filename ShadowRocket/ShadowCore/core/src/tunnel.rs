@@ -281,6 +281,62 @@ impl<D: TunDevice> Tunnel<D> {
         }
     }
 
+    /// The rules' second look, when the first one had no address to work with.
+    ///
+    /// `no-resolve` is the spec's name for "do not trigger DNS", so a rule that carries it is not
+    /// allowed a lookup and a rule that does not is asking for one. A name that matched nothing
+    /// therefore gets one more pass with the address it resolves to - and only when the rules
+    /// contain an address rule that could use the answer, so a name no rule can match is not
+    /// looked up for nothing.
+    fn decision_with_a_lookup(
+        &mut self,
+        request: &mut crate::rules::Request<'_>,
+        lookup: &Lookup,
+    ) -> Option<crate::rules::Rule> {
+        let name = lookup.name.clone()?;
+        if lookup.real.is_some()
+            || !self
+                .rules
+                .as_ref()
+                .is_some_and(crate::rules::Rules::needs_resolve)
+        {
+            return None;
+        }
+        request.ip = Some(self.resolve_for_rules(&name)?);
+        self.rules
+            .as_ref()
+            .and_then(|rules| rules.decide(request))
+            .cloned()
+    }
+
+    /// The address a name resolves to, for a rule that has to be matched against one.
+    ///
+    /// The entry's resolver is the same one the DNS side uses, so a rule sees the answer the
+    /// device would have given rather than a second opinion - and that answer names its
+    /// addresses on the way through, so the flow is still known by its name afterwards.
+    fn resolve_for_rules(&mut self, name: &str) -> Option<IpAddr> {
+        let shared = Arc::clone(self.udp.as_ref()?);
+        let resolved = {
+            let mut entry = match shared.lock() {
+                Ok(entry) => entry,
+                Err(_) => return None,
+            };
+            let now = entry.now();
+            entry.resolve_address(name, now)
+        };
+        match resolved {
+            Ok(addr) => Some(addr),
+            Err(why) => {
+                // A rule that wanted an address did not get one. That is a refusal with a reason,
+                // not a silent fall-through to the default route.
+                self.refuse(format!(
+                    "{name} had to be resolved for a rule and could not be: {why}"
+                ));
+                None
+            }
+        }
+    }
+
     /// The stack underneath, for tests.
     pub fn net(&mut self) -> &mut Net<D> {
         &mut self.net
@@ -482,7 +538,7 @@ impl<D: TunDevice> Tunnel<D> {
         // offers an address only when that address is real: offering a fake one would let an
         // IP rule match somewhere that exists nowhere, which is exactly the question
         // `no-resolve` is about.
-        let request = crate::rules::Request {
+        let mut request = crate::rules::Request {
             domain: lookup.name.as_deref(),
             ip: lookup.real,
             src: self.net.tcp(handle).remote_endpoint().map(|ep| match ep.addr {
@@ -492,11 +548,18 @@ impl<D: TunDevice> Tunnel<D> {
             port,
             network: crate::rules::Network::Tcp,
         };
-        let decision = self
+        let decision = match self
             .rules
             .as_ref()
             .and_then(|rules| rules.decide(&request))
-            .cloned();
+            .cloned()
+        {
+            Some(rule) => Some(rule),
+            // Nothing matched with the name alone. An address rule without `no-resolve` is
+            // allowed to ask for a lookup, so this is where one happens - once, and only if the
+            // rules contain such a rule.
+            None => self.decision_with_a_lookup(&mut request, &lookup),
+        };
         let backend = match decision {
             Some(ref rule) if rule.policy == crate::rules::Policy::Reject => {
                 self.refuse(format!("{target} matches {:?}, which rejects it", rule.line));
@@ -689,6 +752,7 @@ mod tests {
     use crate::tun::loopback;
     use std::io::Write as _;
     use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -1666,13 +1730,17 @@ mod tests {
     }
 
     /// An upstream that answers every A query with one fixed address, written by hand so the
-    /// test is not asking the codec under test to produce what it then reads.
-    fn spawn_dns_stub(addr: [u8; 4], ttl: u32) -> SocketAddr {
+    /// test is not asking the codec under test to produce what it then reads. It counts the
+    /// queries it is asked, because "no lookup happened" is a claim a test has to be able to make.
+    fn spawn_dns_stub(addr: [u8; 4], ttl: u32) -> (SocketAddr, Arc<AtomicUsize>) {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
         let at = sock.local_addr().expect("addr");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
         std::thread::spawn(move || {
             let mut buf = [0u8; 1024];
             while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                counter.fetch_add(1, Ordering::Relaxed);
                 let query = &buf[..n];
                 let mut reply = Vec::new();
                 reply.extend_from_slice(&query[..2]);
@@ -1690,7 +1758,7 @@ mod tests {
                 let _ = sock.send_to(&reply, from);
             }
         });
-        at
+        (at, asked)
     }
 
     /// A rule can send a name out for real, and a connection that arrives carrying the address
@@ -1709,7 +1777,7 @@ mod tests {
         // An upstream whose answer is an address nothing here can reach, so the only thing that
         // can happen to a flow sent there is the direct backend failing on the *name* - which is
         // what makes the refusal reason evidence rather than decoration.
-        let upstream = spawn_dns_stub([198, 51, 100, 7], 60);
+        let upstream = spawn_dns_stub([198, 51, 100, 7], 60).0;
 
         let (mut peer, kernel_dev) = loopback::pair();
         peer.set_nonblocking(true).expect("non-blocking peer");
@@ -1787,6 +1855,127 @@ mod tests {
             recorder.targets().is_empty(),
             "and the proxy was not used: {:?}",
             recorder.targets()
+        );
+    }
+
+    /// An address rule without `no-resolve` may look the name up, and it matches the address the
+    /// name resolves to.
+    #[test]
+    fn an_address_rule_that_may_resolve_matches_a_name_by_its_address() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_BYIP");
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+        let (upstream, asked) = spawn_dns_stub([203, 0, 113, 5], 60);
+
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        tunnel.intercept_udp(upstream, 53);
+        tunnel.set_rules(
+            crate::rules::Rules::parse("IP-CIDR,203.0.113.0/24,REJECT\n").expect("rules"),
+        );
+        let fake = {
+            let mut entry = tunnel.udp().expect("installed").lock().expect("lock");
+            let now = entry.now();
+            entry
+                .pool_mut()
+                .assign("byip.example", 60, now)
+                .expect("room")
+        };
+
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let _flow = host.connect(40001, SocketAddr::from((fake, origin_port)));
+        for _ in 0..400 {
+            tunnel.poll();
+            host.poll();
+            if tunnel
+                .refusals()
+                .iter()
+                .any(|r| r.contains("IP-CIDR,203.0.113.0/24,REJECT"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(
+            asked.load(Ordering::Relaxed) > 0,
+            "a rule that does not say no-resolve is asking for a lookup"
+        );
+        assert!(
+            tunnel
+                .refusals()
+                .iter()
+                .any(|r| r.contains("IP-CIDR,203.0.113.0/24,REJECT")),
+            "and the address rule is what refused: {:?}",
+            tunnel.refusals()
+        );
+        assert!(recorder.targets().is_empty(), "nothing was dialled");
+    }
+
+    /// The same rule with `no-resolve` may not cause a lookup: the name is not one it can decide,
+    /// so the flow takes the default route and the upstream is never asked.
+    #[test]
+    fn an_address_rule_that_says_no_resolve_does_not_look_the_name_up() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_NORESOLVE");
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+        let (upstream, asked) = spawn_dns_stub([203, 0, 113, 5], 60);
+
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        tunnel.intercept_udp(upstream, 53);
+        tunnel.set_rules(
+            crate::rules::Rules::parse("IP-CIDR,203.0.113.0/24,REJECT,no-resolve\n").expect("rules"),
+        );
+        let fake = {
+            let mut entry = tunnel.udp().expect("installed").lock().expect("lock");
+            let now = entry.now();
+            entry
+                .pool_mut()
+                .assign("byip.example", 60, now)
+                .expect("room")
+        };
+
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let flow = host.connect(40001, SocketAddr::from((fake, origin_port)));
+        drive_until_accepted(&mut tunnel, &mut host, 1, flow);
+        for _ in 0..50 {
+            tunnel.poll();
+            host.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            0,
+            "the flag says the lookup may not happen, so it does not"
+        );
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("byip.example:{origin_port}")],
+            "and the flow took the default route, by name"
         );
     }
 
