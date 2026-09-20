@@ -16,6 +16,8 @@ mod inbound;
 mod io_util;
 mod net;
 mod queue;
+#[cfg(unix)]
+mod relay_pool;
 mod socks;
 mod stream;
 mod tls;

@@ -6,6 +6,8 @@ pub mod socks5;
 
 use crate::backend::Backend;
 use crate::io_util::{pipe, poll_pipe, Conn, Stream};
+#[cfg(unix)]
+use crate::relay_pool;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
@@ -68,15 +70,29 @@ fn handle(c: TcpStream, backend: Arc<dyn Backend>, mode: Mode) -> std::io::Resul
 
 /// Move bytes both ways with the cheapest shape the pair allows.
 ///
-/// One thread running a poll loop is the default: it costs one thread per
-/// connection where the two-thread copy costs three (the connection's own
-/// thread plus one per direction), and it is the only shape that can drive a
-/// stream owning both directions, which is what a TLS session is. The
-/// two-thread copy stays as the fallback for a stream with no descriptor to
-/// wait on, which the in-memory devices in tests are.
+/// One thread running `poll_pipe` is the default, and that is a measured choice
+/// rather than an inherited one. A worker pool driving many relays in one poll
+/// set (`relay_pool`) is the shape that stops the thread count from growing with
+/// the connection count, but head to head it is 19% slower with one connection
+/// and 29% slower with sixteen: a worker pays a fixed cost per pass - draining
+/// its wakeup socket, taking the submission queue, and polling even when the
+/// relay it is about to advance was already known to be ready - and one loop per
+/// connection avoids all three by advancing its single relay and skipping the
+/// poll while bytes are moving. The numbers and the relay A/B that produced
+/// them live in `relay_pool`; until that cost is paid off the pool is reachable
+/// by setting `SHADOWCORE_RELAY_POOL`, so the comparison can be repeated
+/// against the shipping binary instead of by editing this file.
+///
+/// `pipe` stays as the fallback for a stream with no descriptor to wait on,
+/// which the in-memory devices in tests are.
 fn relay(client: Box<dyn Stream>, remote: Box<dyn Stream>) -> Result<(), String> {
     #[cfg(unix)]
     if client.raw_fd().is_some() && remote.raw_fd().is_some() {
+        if relay_pool::enabled() {
+            if let Some(pool) = relay_pool::RelayPool::global() {
+                return pool.submit(client, remote).map_err(|e| e.to_string());
+            }
+        }
         return poll_pipe(client, remote).map_err(|e| e.to_string());
     }
     if !remote.shareable_across_threads() {
