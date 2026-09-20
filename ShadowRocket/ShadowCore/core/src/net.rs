@@ -331,6 +331,22 @@ impl<D: TunDevice> Net<D> {
         self.link.set_claim(claim);
     }
 
+    /// Send whatever the claim hook has built since the last time.
+    ///
+    /// The hook's answers are normally flushed as the ingress path runs, but a flow's
+    /// reply arrives whenever its upstream decides to send it - which is not when a
+    /// packet arrives - so a caller that drives the hook outside ingress needs a way to
+    /// push that reply out.
+    pub fn flush_claim(&mut self) {
+        let TunLink {
+            dev,
+            claim,
+            refused,
+            ..
+        } = &mut self.link;
+        flush_replies(dev, claim, refused);
+    }
+
     /// Run one ingress/egress pass. Cheap when idle: returns false if there
     /// was nothing to do, so callers can park until the device is readable.
     pub fn poll(&mut self) -> bool {
@@ -835,6 +851,40 @@ mod tests {
         }
         assert_eq!(got.len(), 1, "one packet came back: {got:?}");
         assert_eq!(got[0], answer, "and it is the hook's answer, not the stack's");
+    }
+
+    /// A claimed packet is answered, and the answer goes out through the device.
+    #[test]
+    fn a_claimed_packet_is_answered_through_the_device() {
+        let (mut far, dev) = loopback::pair();
+        far.set_nonblocking(true).expect("non-blocking far side");
+        let mut net = Net::new(dev, Ipv4Addr::new(10, 0, 0, 1), 24);
+        net.set_claim(Box::new(Answers {
+            expect_port: 53,
+            reply: crate::udp_packet::reply(
+                Ipv4Addr::new(198, 18, 0, 2),
+                53,
+                Ipv4Addr::new(10, 0, 0, 2),
+                40000,
+                b"answer",
+            ),
+            out: Vec::new(),
+        }));
+
+        far.send(&crate::udp_packet::reply(
+            Ipv4Addr::new(10, 0, 0, 2),
+            40000,
+            Ipv4Addr::new(198, 18, 0, 2),
+            53,
+            b"query",
+        ))
+        .expect("inject the query");
+        net.poll();
+        net.flush_claim();
+
+        let mut buf = [0u8; 2048];
+        let n = far.recv_into(&mut buf).expect("the answer came back");
+        assert_eq!(crate::udp_packet::parse(&buf[..n]).expect("parse").payload, b"answer");
     }
 
     /// A hook that declines a packet has to leave it for the stack. An ICMP echo is not

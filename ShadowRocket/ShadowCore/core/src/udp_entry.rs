@@ -1,0 +1,450 @@
+//! U6: the entry that acts on what `handlePacket:` decided.
+//!
+//! `udp::decide` is the decision; this is the doing. A datagram it says to answer is
+//! built and queued for the link; one it says to send opens or reuses a flow; a DNS
+//! query is answered from the fake-IP pool; and anything refused is remembered so the
+//! client's next identical datagram costs nothing.
+//!
+//! Two defaults are taken here without the rule manager that would otherwise decide them
+//! (U4), and both are named rather than left implicit:
+//!
+//! A name is answered locally with a fake address. That is fake-IP mode, and it is what
+//! the engine does when a rule says so; with no rules, every name takes that path rather
+//! than none, because an answered query is more useful to the caller than a forwarded
+//! one whose answer can no longer be recognised on the way back.
+//!
+//! A name that has to be *reached* - a datagram to a fake address - needs the resolver,
+//! which the caller may or may not have. Without one it is refused with a reason rather
+//! than dropped: "no resolver is configured" is a fact a caller can act on, and "the
+//! datagram vanished" is not.
+//!
+//! The clock is this module's own. The entry is called from the ingress path, which has
+//! no clock to pass, and every timeout here is in seconds.
+
+use crate::dns;
+use crate::dns_tunnel::{self, Resolver};
+use crate::fakeip::FakeIp;
+use crate::net::Claim;
+use crate::udp::{self, Action, Destination, PortFilter, RejectCache, Sessions};
+use crate::udp_packet;
+use crate::udp_relay::Relay;
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Instant;
+
+/// The TTL a locally answered name is given. The spec does not record one; this is what
+/// a fake-IP answer usually carries, short enough that the pool does not fill with names
+/// nobody asked for twice.
+const FAKE_TTL: u32 = 60;
+
+/// How long a flow may sit idle before its socket is closed. UDP has no FIN, so this is
+/// the only thing that closes one.
+const FLOW_TIMEOUT: u64 = 30;
+
+/// How long a refusal is remembered.
+const REJECT_TTL: u64 = 60;
+
+/// How many refusal reasons are kept, so the list cannot grow without bound.
+const MAX_REFUSALS: usize = 16;
+
+/// What a reply on one flow has to look like.
+///
+/// It is kept separately from the flow table because the flow key is the engine's -
+/// host, destination port and the *client's port* - and none of those is the client's
+/// address, which is the one thing a reply cannot be sent without. Two flows to the same
+/// destination from one port of two different clients would share a key and need two
+/// answers, and only this shape can tell them apart.
+#[derive(Clone, Debug)]
+struct Reply {
+    /// Who to send it to.
+    client: Ipv4Addr,
+    client_port: u16,
+    /// What it should appear to come from, which is what the client sent to - the fake
+    /// address in one case and the real one in the other, with no branch needed.
+    from: Ipv4Addr,
+    from_port: u16,
+}
+
+/// The UDP side of the tunnel: what it decided, what it opened, and what a client's
+/// datagram turned into.
+pub struct Entry {
+    pool: FakeIp,
+    filter: PortFilter,
+    rejects: RejectCache,
+    sessions: Sessions,
+    replies: HashMap<String, Reply>,
+    relay: Relay,
+    /// Present when a name can be resolved. A datagram to an address does not need it.
+    resolver: Option<Resolver>,
+    dns_port: u16,
+    /// Packets to send towards the client, drained by the link.
+    out: Vec<Vec<u8>>,
+    started: Instant,
+    /// Why the last few datagrams could not be carried, so a caller sees a reason
+    /// instead of only the absence of an answer.
+    refusals: Vec<String>,
+}
+
+impl Entry {
+    pub fn new(pool: FakeIp, dns_port: u16, resolver: Option<Resolver>) -> Entry {
+        Entry {
+            pool,
+            filter: PortFilter::open(),
+            rejects: RejectCache::new(REJECT_TTL),
+            sessions: Sessions::new(FLOW_TIMEOUT),
+            replies: HashMap::new(),
+            relay: Relay::new(FLOW_TIMEOUT),
+            resolver,
+            dns_port,
+            out: Vec::new(),
+            started: Instant::now(),
+            refusals: Vec::new(),
+        }
+    }
+
+    /// Restrict the ports that may go out. An empty filter allows everything, which is
+    /// what a device with no configured ports looks like.
+    pub fn filter_mut(&mut self) -> &mut PortFilter {
+        &mut self.filter
+    }
+
+    pub fn pool(&self) -> &FakeIp {
+        &self.pool
+    }
+
+    pub fn flows(&self) -> usize {
+        self.relay.len()
+    }
+
+    pub fn refusals(&self) -> &[String] {
+        &self.refusals
+    }
+
+    fn now(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    fn refuse(&mut self, reason: String) {
+        if self.refusals.len() >= MAX_REFUSALS {
+            self.refusals.remove(0);
+        }
+        self.refusals.push(reason);
+    }
+
+    /// Answer a query from the pool, the way `dummyIpRecordForName:type:` does, and wrap
+    /// it as a datagram from the engine's own DNS address back to the client.
+    fn answer_from_pool(&mut self, query: &[u8], to: Ipv4Addr, to_port: u16) -> Option<Vec<u8>> {
+        let now = self.now();
+        match dns_tunnel::dummy_answer(&mut self.pool, query, FAKE_TTL, now) {
+            Ok((answer, _)) => {
+                let dns = self.pool.dns_address();
+                Some(udp_packet::reply(dns, self.dns_port, to, to_port, &answer))
+            }
+            Err(e) => {
+                self.refuse(format!("the query could not be answered: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Open or reuse a flow for a datagram and hand it the payload.
+    fn send(&mut self, dest: Destination, payload: &[u8], reply: Reply) {
+        let at = match self.address_for(&dest) {
+            Ok(at) => at,
+            Err(e) => {
+                self.refuse(e);
+                return;
+            }
+        };
+        let now = self.now();
+        let key = dest.key();
+        match self.relay.send_to(dest.clone(), at, payload, now) {
+            Ok(_) => {
+                self.sessions.touch(dest, now);
+                self.replies.insert(key, reply);
+            }
+            Err(e) => self.refuse(e),
+        }
+    }
+
+    /// Where a destination actually is: an address directly, or a name resolved first.
+    fn address_for(&mut self, dest: &Destination) -> Result<SocketAddr, String> {
+        if !dest.is_domain {
+            return format!("{}:{}", dest.host, dest.port)
+                .parse()
+                .map_err(|_| format!("{} is not an address", dest.host));
+        }
+        // Read the clock before borrowing the resolver: the borrow lasts for the call.
+        let now = self.now();
+        let Some(resolver) = self.resolver.as_mut() else {
+            return Err(format!(
+                "{} has to be resolved and no resolver is configured",
+                dest.host
+            ));
+        };
+        let response = resolver.resolve(&dest.host, dns::TYPE_A, now)?;
+        let addr = response
+            .addresses()
+            .first()
+            .copied()
+            .ok_or_else(|| format!("{} resolved to no address", dest.host))?;
+        Ok(SocketAddr::from((addr, dest.port)))
+    }
+
+    /// Read whatever the flows have and turn it into datagrams for the client.
+    ///
+    /// Called from the poll loop rather than from ingress: an upstream's reply arrives
+    /// when it arrives, not when the client next happens to send something.
+    pub fn service(&mut self) -> bool {
+        let now = self.now();
+        let mut worked = false;
+        let mut buf = [0u8; 2048];
+        for key in self.relay.keys() {
+            // A flow with no reply shape cannot be answered, which cannot happen: both
+            // are written in the same step that opens the flow.
+            let Some(reply) = self.replies.get(&key).cloned() else {
+                continue;
+            };
+            loop {
+                match self.relay.recv_from(&key, &mut buf, now) {
+                    Ok(Some(n)) => {
+                        self.out.push(udp_packet::reply(
+                            reply.from,
+                            reply.from_port,
+                            reply.client,
+                            reply.client_port,
+                            &buf[..n],
+                        ));
+                        worked = true;
+                    }
+                    Ok(None) => break,
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        worked |= self.reap();
+        worked
+    }
+
+    /// Close what has gone idle, and forget the reply shape with it, so neither table
+    /// grows with every destination a client has ever touched.
+    pub fn reap(&mut self) -> bool {
+        let now = self.now();
+        let closed = self.relay.reap(now);
+        self.sessions.reap(now);
+        let live: Vec<String> = self.relay.keys();
+        self.replies.retain(|key, _| live.contains(key));
+        closed > 0
+    }
+}
+
+impl Claim for Entry {
+    fn claim(&mut self, packet: &[u8]) -> bool {
+        let Ok(datagram) = udp_packet::parse(packet) else {
+            // Not a datagram this path can carry. Whether the stack wants it is the
+            // stack's business, so it is declined rather than swallowed.
+            return false;
+        };
+        let now = self.now();
+        let (client, client_port) = (datagram.src, datagram.sport);
+        let (from, from_port) = (datagram.dst, datagram.dport);
+        match udp::decide(
+            &datagram,
+            &mut self.pool,
+            &self.filter,
+            &mut self.rejects,
+            self.dns_port,
+            now,
+        ) {
+            Action::Answer(bytes) => {
+                self.out.push(bytes);
+                true
+            }
+            Action::Dns { payload, .. } => {
+                if let Some(answer) = self.answer_from_pool(&payload, client, client_port) {
+                    self.out.push(answer);
+                }
+                true
+            }
+            Action::Send(dest) => {
+                let payload = datagram.payload.to_vec();
+                self.send(
+                    dest,
+                    &payload,
+                    Reply {
+                        client,
+                        client_port,
+                        from,
+                        from_port,
+                    },
+                );
+                true
+            }
+            Action::Reject { key, reason } => {
+                if !key.is_empty() {
+                    self.rejects.insert(&key, now);
+                }
+                self.refuse(reason.to_string());
+                true
+            }
+        }
+    }
+
+    fn take_replies(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.out)
+    }
+}
+
+/// Unused today, kept because a reply that came from a fake address is the case the
+/// reverse lookup exists for and a caller may want to ask.
+pub fn name_behind(pool: &FakeIp, at: SocketAddr, now: u64) -> Option<String> {
+    match at.ip() {
+        IpAddr::V4(v4) => pool.domain_of(v4, now).map(|s| s.to_string()),
+        IpAddr::V6(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+    use std::thread;
+    use std::time::Duration;
+
+    /// A datagram from a client to `dst:port` carrying `payload`.
+    fn from_client(dst: Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
+        udp_packet::reply(Ipv4Addr::new(10, 0, 0, 2), 40000, dst, port, payload)
+    }
+
+    /// An entry with no resolver, which is what a device with no upstream DNS configured
+    /// has.
+    fn entry() -> Entry {
+        Entry::new(FakeIp::default_range().expect("default"), 53, None)
+    }
+
+    /// A query is answered from the pool, and what the client gets back is a datagram
+    /// from the engine's own DNS address carrying an address the reverse lookup already
+    /// knows - which is the whole point of answering rather than forwarding.
+    #[test]
+    fn a_query_is_answered_from_the_pool() {
+        let mut e = entry();
+        let dns_ip = e.pool().dns_address();
+        let query = dns::query_a(0x1234, "ads.example").expect("query");
+
+        assert!(
+            e.claim(&from_client(dns_ip, 53, &query)),
+            "the entry took the datagram"
+        );
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "one answer, from the pool");
+
+        let d = udp_packet::parse(&replies[0]).expect("parse the answer");
+        assert_eq!(d.src, dns_ip, "it comes from the DNS address");
+        assert_eq!(d.dst, Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(d.sport, 53);
+        assert_eq!(d.dport, 40000, "and goes back to the port that asked");
+
+        let response = dns::parse(d.payload).expect("the payload is a DNS answer");
+        assert_eq!(response.id, 0x1234, "the query's id came back");
+        assert_eq!(response.question, "ads.example");
+        let addr = response.addresses()[0];
+        assert!(e.pool().contains(addr), "the address is from the pool");
+        assert_eq!(
+            e.pool().domain_of(addr, 0),
+            Some("ads.example"),
+            "and the name is reversable, which is what a later connection needs"
+        );
+    }
+
+    /// A datagram this path cannot carry is still consumed - the stack must not see a
+    /// packet the entry took - and the reason is kept rather than only the silence.
+    #[test]
+    fn a_refused_datagram_is_consumed_and_explained() {
+        let mut e = entry();
+        let black_hole = e.pool().black_hole_address();
+        assert!(e.claim(&from_client(black_hole, 80, b"x")));
+        assert!(e.take_replies().is_empty(), "nothing goes back");
+        assert!(
+            e.refusals().iter().any(|r| r.contains("reserved")),
+            "the reason is kept: {:?}",
+            e.refusals()
+        );
+    }
+
+    /// A name that has to be reached, with no resolver to reach it: refused with a
+    /// reason, and no flow opened. "No resolver is configured" is something a caller can
+    /// act on; a datagram that vanished is not.
+    #[test]
+    fn a_name_without_a_resolver_is_refused_with_a_reason() {
+        let mut pool = FakeIp::default_range().expect("default");
+        let addr = pool.assign("needs.resolving", 60, 0).expect("assign");
+        let mut e = Entry::new(pool, 53, None);
+
+        assert!(e.claim(&from_client(addr, 443, b"x")));
+        assert!(
+            e.refusals().iter().any(|r| r.contains("no resolver")),
+            "got: {:?}",
+            e.refusals()
+        );
+        assert_eq!(e.flows(), 0, "and nothing was opened");
+    }
+
+    /// A responder that answers every A query with one fixed address, built by hand so
+    /// the test does not lean on the codec under test to produce what it then reads.
+    fn resolver_answering(addr: [u8; 4]) -> (Resolver, thread::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let at = sock.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            sock.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let q = &buf[..n];
+                let mut end = 12;
+                while end < q.len() && q[end] != 0 {
+                    end += q[end] as usize + 1;
+                }
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&q[..2]);
+                reply.extend_from_slice(&0x8180u16.to_be_bytes());
+                reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0]);
+                reply.extend_from_slice(&q[12..end + 5]);
+                reply.extend_from_slice(&[0xC0, 0x0C]);
+                reply.extend_from_slice(&[0, 1, 0, 1]);
+                reply.extend_from_slice(&60u32.to_be_bytes());
+                reply.extend_from_slice(&[0, 4]);
+                reply.extend_from_slice(&addr);
+                let _ = sock.send_to(&reply, from);
+            }
+        });
+        let mut ups = crate::dns_tunnel::Upstreams::new();
+        ups.push(crate::dns_tunnel::Pool::System, at);
+        (Resolver::new(ups), handle)
+    }
+
+    /// And with a resolver, the name is resolved and a flow opens - which is the whole
+    /// path for a datagram to a fake address.
+    #[test]
+    fn a_name_with_a_resolver_opens_a_flow() {
+        let mut pool = FakeIp::default_range().expect("default");
+        let fake = pool.assign("api.example", 60, 0).expect("assign");
+        let (resolver, handle) = resolver_answering([203, 0, 113, 7]);
+        let mut e = Entry::new(pool, 53, Some(resolver));
+
+        assert!(e.claim(&from_client(fake, 443, b"hello")));
+        assert_eq!(e.flows(), 1, "a flow was opened for the name");
+        // The flow went to the address the name resolved to, not to the fake address,
+        // which means nothing outside this device.
+        let key = Destination {
+            host: "api.example".into(),
+            port: 443,
+            sport: 40000,
+            is_domain: true,
+        }
+        .key();
+        let at = e.relay.destination_of(&key).expect("the flow knows where it goes");
+        assert_eq!(at.to_string(), "203.0.113.7:443");
+        handle.join().expect("resolver stub");
+    }
+}
