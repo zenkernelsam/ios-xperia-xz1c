@@ -16,6 +16,8 @@
 //! and writing replies back. That is the next step, and the handover says so rather
 //! than implying a UDP path already runs.
 
+use crate::fakeip::{Derived, FakeIp};
+use crate::udp_packet::{self, Datagram};
 use std::collections::{BTreeSet, HashMap};
 use std::net::Ipv4Addr;
 
@@ -269,6 +271,139 @@ pub fn xor_mapped_address(response: &[u8]) -> Option<(Ipv4Addr, u16)> {
     Some((Ipv4Addr::from(raw), port))
 }
 
+/// What `handlePacket:` decided to do with one datagram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Write these bytes back to the client as a datagram. The engine answered this one
+    /// itself, without anything leaving the device.
+    Answer(Vec<u8>),
+    /// This needs a flow. `destination.host` is a name when the client had reached a
+    /// fake address, so whoever opens the flow may have to resolve it first.
+    Send(Destination),
+    /// A query for the engine's own DNS address. What to do with it - answer from the
+    /// fake-IP pool or forward it - is the DNS layer's decision, which is why it is
+    /// handed up rather than guessed at here.
+    Dns {
+        src: Ipv4Addr,
+        sport: u16,
+        payload: Vec<u8>,
+    },
+    /// Drop it, and remember the destination so a client that keeps sending does not
+    /// cost another decision each time. An empty key means nothing is remembered, which
+    /// is the case for a refusal that is already cheap to re-decide.
+    Reject { key: String, reason: &'static str },
+}
+
+/// The entry, in the order the engine's `handlePacket:` runs its checks.
+///
+/// The order matters and is not arbitrary: STUN is answered before anything else
+/// because a probe that gets a real reply has learned something about the device;
+/// the port filter comes next because a port that is not allowed out should not have
+/// its destination looked up; and a destination in the reject cache is refused without
+/// being matched again.
+///
+/// `dns_port` is a parameter rather than a constant because the DNS address is
+/// recognised *together with* the port, which is what the spec records: a packet to
+/// that address on another port is not a DNS query.
+pub fn decide(
+    datagram: &Datagram<'_>,
+    pool: &mut FakeIp,
+    filter: &PortFilter,
+    rejects: &mut RejectCache,
+    dns_port: u16,
+    now: u64,
+) -> Action {
+    // A probe is answered with a mapping that is not the device's. The port claimed is
+    // the client's own, because a real server would report that - it is the address
+    // that is the lie, and the spec records only that a fake IP is used.
+    if is_stun_probe(datagram.payload) {
+        if let Some(answer) = fake_stun_response(datagram.payload, datagram.dst, datagram.sport) {
+            return Action::Answer(answer);
+        }
+    }
+
+    if !filter.allows(datagram.dport) {
+        return Action::Reject {
+            key: String::new(),
+            reason: "the destination port is not allowed out",
+        };
+    }
+
+    let key = Destination {
+        host: datagram.dst.to_string(),
+        port: datagram.dport,
+        sport: datagram.sport,
+        is_domain: false,
+    }
+    .key();
+    if rejects.contains(&key, now) {
+        return Action::Reject {
+            key,
+            reason: "refused before, and still refused",
+        };
+    }
+
+    // The engine's own addresses come first: they are inside the pool's range but are
+    // not names.
+    match pool.derived(datagram.dst) {
+        Some(Derived::Dns) if datagram.dport == dns_port => {
+            return Action::Dns {
+                src: datagram.src,
+                sport: datagram.sport,
+                payload: datagram.payload.to_vec(),
+            };
+        }
+        Some(Derived::Gateway) => {
+            return Action::Reject {
+                key,
+                reason: "the control channel is not implemented yet",
+            };
+        }
+        Some(_) => {
+            // The DNS address on a port that is not DNS, the unnamed derived address,
+            // and the black hole: none of them is a destination, so no flow is opened
+            // for them.
+            return Action::Reject {
+                key,
+                reason: "a reserved address in the fake range",
+            };
+        }
+        None => {}
+    }
+
+    // A fake address stands for a name, and the name is what the flow has to reach.
+    if pool.contains(datagram.dst) {
+        let name = pool.domain_of(datagram.dst, now).map(|s| s.to_string());
+        return match name {
+            Some(name) => Action::Send(Destination {
+                host: name,
+                port: datagram.dport,
+                sport: datagram.sport,
+                is_domain: true,
+            }),
+            // In the range but never handed out: not a name, and not an address worth
+            // reaching either.
+            None => Action::Reject {
+                key,
+                reason: "a fake address that stands for nothing",
+            },
+        };
+    }
+
+    Action::Send(Destination {
+        host: datagram.dst.to_string(),
+        port: datagram.dport,
+        sport: datagram.sport,
+        is_domain: false,
+    })
+}
+
+/// The client seen in a datagram, and the datagram's payload, for a caller that has to
+/// build a reply.
+pub fn parse(packet: &[u8]) -> Result<Datagram<'_>, udp_packet::Unusable> {
+    udp_packet::parse(packet)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,5 +561,209 @@ mod tests {
     fn a_payload_that_is_not_a_probe_gets_no_fabricated_answer() {
         assert!(fake_stun_response(b"hello", Ipv4Addr::new(1, 2, 3, 4), 1).is_none());
         assert!(xor_mapped_address(&[0u8; 32]).is_none(), "no attribute there");
+    }
+
+    /// A packet carrying `payload` from the client to somewhere.
+    fn packet(dst: Ipv4Addr, dport: u16, sport: u16, payload: &[u8]) -> Vec<u8> {
+        udp_packet::reply(
+            Ipv4Addr::new(192, 168, 1, 100),
+            sport,
+            dst,
+            dport,
+            payload,
+        )
+    }
+
+    fn pool() -> FakeIp {
+        FakeIp::default_range().expect("default")
+    }
+
+    /// A probe is answered before anything else looks at the packet - including a port
+    /// filter that would refuse it. A probe that gets a real answer has learned
+    /// something about the device, so the order is the point.
+    #[test]
+    fn a_stun_probe_is_answered_before_anything_else() {
+        let mut pool = pool();
+        let mut filter = PortFilter::open();
+        filter.allow(443); // and nothing else, so 3478 is not allowed out
+        let mut rejects = RejectCache::new(60);
+
+        let bytes = packet(
+            Ipv4Addr::new(203, 0, 113, 9),
+            3478,
+            40000,
+            &probe(),
+        );
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+            Action::Answer(answer) => {
+                let (addr, port) = xor_mapped_address(&answer).expect("a mapped address");
+                assert_eq!(addr, Ipv4Addr::new(203, 0, 113, 9), "the address is the lie");
+                assert_eq!(port, 40000, "the port is the client's own");
+            }
+            other => panic!("expected an answer, got {other:?}"),
+        }
+    }
+
+    /// A port that is not allowed out is refused before the destination is looked at,
+    /// and that refusal is not remembered: the filter decides it again for free.
+    #[test]
+    fn the_port_filter_decides_before_the_destination_is_looked_up() {
+        let mut pool = pool();
+        let mut filter = PortFilter::open();
+        filter.allow(443);
+        let mut rejects = RejectCache::new(60);
+
+        let bytes = packet(Ipv4Addr::new(1, 2, 3, 4), 80, 40000, b"x");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+            Action::Reject { key, reason } => {
+                assert!(reason.contains("not allowed"), "got: {reason}");
+                assert!(key.is_empty(), "nothing to remember");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(rejects.len(), 0);
+    }
+
+    /// A real destination becomes a flow to that address, with no name to resolve.
+    #[test]
+    fn a_real_address_becomes_a_flow_to_that_address() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut rejects = RejectCache::new(60);
+
+        let bytes = packet(Ipv4Addr::new(1, 1, 1, 1), 53, 40000, b"query");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+            Action::Send(dest) => {
+                assert_eq!(dest.host, "1.1.1.1");
+                assert_eq!(dest.port, 53);
+                assert_eq!(dest.sport, 40000);
+                assert!(!dest.is_domain, "an address needs no resolving");
+                assert_eq!(dest.key(), "1.1.1.1:53:40000");
+            }
+            other => panic!("expected a flow, got {other:?}"),
+        }
+    }
+
+    /// A fake address stands for a name, and the flow is to the name - not to the fake
+    /// address, which means nothing outside this device.
+    #[test]
+    fn a_fake_address_becomes_a_flow_to_the_name() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut rejects = RejectCache::new(60);
+        let addr = pool.assign("api.example", 300, 0).expect("assign");
+
+        let bytes = packet(addr, 443, 40000, b"hello");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+            Action::Send(dest) => {
+                assert_eq!(dest.host, "api.example", "the name, not the address");
+                assert!(dest.is_domain, "so it has to be resolved");
+                assert_eq!(dest.port, 443);
+            }
+            other => panic!("expected a flow, got {other:?}"),
+        }
+    }
+
+    /// The engine's DNS address on the DNS port is a query, and it is handed up rather
+    /// than answered or forwarded here - which layer decides is not this one's business.
+    #[test]
+    fn the_dns_address_on_the_dns_port_is_handed_up() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut rejects = RejectCache::new(60);
+        let dns = pool.dns_address();
+
+        let bytes = packet(dns, 53, 40000, b"a query");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+            Action::Dns {
+                src,
+                sport,
+                payload,
+            } => {
+                assert_eq!(src, Ipv4Addr::new(192, 168, 1, 100), "the client");
+                assert_eq!(sport, 40000);
+                assert_eq!(payload, b"a query");
+            }
+            other => panic!("expected a DNS handoff, got {other:?}"),
+        }
+
+        // The same address on another port is not a query, and not a destination
+        // either.
+        let bytes = packet(dns, 443, 40000, b"not dns");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+            Action::Reject { reason, .. } => assert!(reason.contains("reserved"), "got: {reason}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// The gateway and the black hole are reserved for the engine, and the refusal says
+    /// which of them it was.
+    #[test]
+    fn the_gateway_and_the_black_hole_are_refused_and_named() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut rejects = RejectCache::new(60);
+
+        let gateway = pool.gateway_address();
+        let bytes = packet(gateway, 80, 40000, b"");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+            Action::Reject { reason, .. } => {
+                assert!(reason.contains("control channel"), "got: {reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        let black_hole = pool.black_hole_address();
+        let bytes = packet(black_hole, 80, 40000, b"");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+            Action::Reject { reason, .. } => assert!(reason.contains("reserved"), "got: {reason}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// An address inside the range that was never handed out stands for nothing, and
+    /// relaying it would mean sending a name that does not exist.
+    #[test]
+    fn a_fake_address_that_stands_for_nothing_is_refused() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut rejects = RejectCache::new(60);
+        let never = Ipv4Addr::new(198, 18, 0, 100);
+
+        let bytes = packet(never, 443, 40000, b"x");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+            Action::Reject { reason, .. } => {
+                assert!(reason.contains("stands for nothing"), "got: {reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// A destination the cache already refused is refused again without another look,
+    /// which is the whole reason the cache exists.
+    #[test]
+    fn a_destination_already_refused_is_refused_without_a_second_look() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut rejects = RejectCache::new(60);
+        rejects.insert("1.2.3.4:443:40000", 0);
+
+        let bytes = packet(Ipv4Addr::new(1, 2, 3, 4), 443, 40000, b"x");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, 1) {
+            Action::Reject { reason, .. } => {
+                assert!(reason.contains("refused before"), "got: {reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 }
