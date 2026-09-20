@@ -137,6 +137,39 @@ bundle id → `ai.piebald.desktop.patched` → ad-hoc 重签（**显式路径，
 - [ ] 实机测试：登录 → 排队 / 继续回复 / 中断 / regenerate / Save&Regenerate / 订阅页
 - [ ] x86_64 slice 二轮分析
 
+## 与 Windows 侧交叉验证（0.6.2 / 0.6.3 报告对读）
+
+时间线闭环——两个平台走的是同一条演化路径，错相位：
+
+| 事件 | Windows | macOS |
+|---|---|---|
+| Status 枚举重构（新变体簇出现） | **0.6.2**（active/paused/blocked/usage_limited/budget_limited/…） | 0.7.0（新簇在 `0x10375A3E9` 相邻排列，但 JSON 序列化仍用旧名） |
+| SubscriptionData 偏移 +0x10 | **0.6.3**（status +0x32→+0x42, plan +0x30→+0x40） | **0.7.0**（同款平移） |
+| L1 序列化器形态 | 0.6.3 Status×2 | 0.7.0 五形态（vec_u8/value/RawValueEmitter） |
+| 门控收敛 | 0.6.2（L2 8→6） | 0.7.0（L2 7形态→3实例） |
+
+数值语义跨版本稳定（本版已验证）：
+- L2 validate：disc==0 → Ok；==1 → trial 过期检查；==3 → Ok；其余 → genericSecurity
+- is_pro：disc==3 → **false**（支付失败=非Pro，与 L2 相反）
+- L1 Status case 0 → `"active"`（6 字符，指向 `0x103775063` 旧池；case 1 → `"trial"` 5 字符）
+- None 判定 `==2` 不变
+
+**方法论同步升级**（源自 Windows 0.6.3 教训，已在本次 mac 轮应用）：
+新版本先做偏移指纹扫描再假设布局；旧偏移签名零命中时首先怀疑结构体漂移。
+
+## 实测预警：上游 Send-now bug（与补丁无关）
+
+Windows 0.6.2/0.6.3 三版本 100% 复现的上游 bug（mac 大概率同源）：
+在生成（尤其工具调用）进行中排队消息后，点击 **"Send this queued message
+now"** 可能报 `Failed to resolve parent: [bug] cannot walk forward from stale
+hint`，该条排队消息永久卡死（只能删除重排）。根因是入队时持久化的 parent
+hint 在树前进后失效——0.5.2 原版即存在，与 patch 无关（门在失败点之前且已通过）。
+
+实测注意事项：
+- **排队功能本身**（工具调用期间发送、自动送达）✅ 正常路径，请优先验证
+- **Send now** 请在生成完全结束后再点（hint 新鲜、树稳定）
+- 如遇 stale-hint 报错，属上游 bug，勿归因补丁；顺手可提交给官方复现步骤
+
 ## 免责声明
 
 本文档仅用于授权红队评估与防御加固参考。请勿用于未经授权的软件破解。
