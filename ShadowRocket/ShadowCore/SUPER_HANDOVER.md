@@ -85,6 +85,7 @@ ShadowCore/                       # ★ 自研内核
 - `ea479c4` style(core): rustfmt the crate, kept apart from the changes it followed
 - `e6a0da2` perf(core): wait on the flows as well as the device（去掉"每响应 10ms 延迟地板"）
 - `4e32152` refactor(core): lift the poll relay out of poll_pipe into a Relay（共用事件循环**第一步**，纯重构）
+- `8740402` feat(core): a shared event loop for relays, off by default and said so（worker pool；A/B 实测比 `poll_pipe` 慢 19%/29%，故**不做默认**）
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
@@ -227,7 +228,9 @@ ShadowCore/                       # ★ 自研内核
   → 吞吐：**1 连接已是三家第一**；16 连接仍次于 Xray（386 vs 432）。CPU/GB 在 16 连接这一格三次运行读数波动大（10.65 / 12.09 / 17.12），**只能同运行内比较，且该格尚未定论**。
 - ⚠️ **下一步（已定位）**：真正的解法不是"每连接一个 poll 线程"，而是**所有连接共用的事件循环**（一个线程轮询全部连接）——即作者"每组件串行队列"的做法，也是 KERNEL_PLAN §4.8 的"合并定时器"该用上的地方。当前 `poll_pipe` 仍是"一连接一循环"，所以线程数虽降仍随连接数增长。
   - ✅ **第一步已完成**（`4e32152`）：中继状态机抽成 `io_util::Relay`（`new`/`advance`/`poll_set`/`done`，非阻塞态回收放进 `Drop`），`poll_pipe` 变成"Relay + 循环"的薄包装。**纯重构、行为不变**：cargo 84 passed / 0 failed / 10 ignored，smoke·tun·interop 全 ALL PASS，release 零 warning。
-  - ⏭ **第二步待做**：worker pool —— 一个 worker 用**一份** poll 集合驱动多个 `Relay`（唤醒靠一对 UnixStream 写一字节；`pollfd` 向量复用不重建；`done()` 的 relay 用 `swap_remove` 回收）。`poll_set` 之所以"每个 relay 固定占两个 slot（哪怕只有一侧有兴趣）"，正是为了让共享集合的槽位能反查回 relay —— 这是第一步刻意保留的行为，见 `4e32152` 的 commit body。
+  - ✅ **第二步已做，并给出了结论**（`8740402`）：worker pool 落成 `core/src/relay_pool.rs`——`RelayPool::{new,global,submit}`，每 worker 一对 UnixStream 做唤醒管道，投递 = 轮询选 worker + 压队列 + 写一字节；worker 只 advance `poll` 报就绪的 relay，**另加"被领养时先无条件走一趟"**（这不是优化：握手把请求留在客户端预读队列里，那个 fd 在客户端再次发言前永远不会可读，等事件就是死等）。
+  - ❌ **结论：pool 不做默认路径。** 新增受控 A/B（`bench_relay_shapes`，同一进程内交替两臂、报告跨度）：**pool/poll_pipe = 0.81（1 连接）、0.71（16 连接）**，即慢 19% / 29%。亏在**每个 relay 每趟的固定成本**：多一次唤醒管道 read、取一次队列锁、以及每趟都要 poll（而 `poll_pipe` 用 `moved → continue` 直接跳过 poll）。单连接也慢 19% 恰恰说明这不是并发争用问题。故 `inbound::relay` 默认仍走 `poll_pipe`，pool 用 `SHADOWCORE_RELAY_POOL=1` 打开（开关存在就是为了下次能拿**出货二进制**重跑对比，而不是改代码）。
+  - ⏭ **因此"16 连接落后"的收口点不在线程数**（至少不在这两个形态之差）：同一次 A/B 里，16 连接下 16 条 `poll_pipe` 线程比 4 个 pool worker 快 41%。下一步该查别处，候选见 §8。
 - ⚠️ 数字受机器负载影响明显（同一配置两次跑，Xray 单连接出现过 482 与 669 两个值），**只可在同一次运行内横向比较**，不可跨运行比绝对值。
 
 ## 7. 关键设计决策
@@ -255,10 +258,12 @@ ShadowCore/                       # ★ 自研内核
     U2：Trojan 帧 + **TLS** 已完成（§6c，含入站 poll 中继）；VMess/VLESS 未做。
     余下 U 层：VMess/VLESS → U3 DNS/Fake-IP → U4 规则四源 → U5 链式传输 → U6 UDP → U7 控制通道 → U8 Lua。
     **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
-    → **下一步优先**：把"每连接一个 poll 线程"升级为**所有连接共用的事件循环**（一个线程轮询全部连接），这才是 F6/§4.8 的本意，也是剩余扩展差距的收口点。
-      - ✅ **第一步（纯重构）已完成**（`4e32152`）：`io_util::Relay` 从 `poll_pipe` 里抽出状态机（`new`/`advance`/`poll_set`/`done`），`poll_pipe` 成为薄包装。验收：`make test` 四门禁全绿（cargo **84 passed / 0 failed / 10 ignored** + smoke + tun + interop ALL PASS），`cargo build --release` 零 warning。
-      - ⏭ **第二步（待做）**：新增 worker pool（每 worker 一对 UnixStream 做唤醒管道；`submit(Relay)` 轮询投递 + 写一字节；worker 循环 = `poll(唤醒端 + 各 relay fd, timeout)` → 排空投递队列 → advance 就绪的 relay → 回收 `done()`）。`inbound::relay` 在"两端都有 fd"时把中继交给 pool，否则保留现路径（`pipe` 或精确拒绝）。
-        验收：`make test` 全绿；`SIZE_MB=64 RUNS=3 bash scripts/bench.sh` 的 **16 连接行吞吐 ≥ 430 MB/s 且 CPU-s/GB ≤ 11**（同一次运行内与 Xray 比）；`git status` 干净。
+    → **下一步优先：共用事件循环 —— 已做完并测出"此路不通"**（`4e32152` + `8740402`）。
+      - ✅ 第一步（纯重构，`4e32152`）：`io_util::Relay` 从 `poll_pipe` 里抽出状态机（`new`/`advance`/`poll_set`/`done`），`poll_pipe` 成为薄包装。
+      - ✅ 第二步（worker pool，`8740402`）：`core/src/relay_pool.rs`，含 3 个单测与受控 A/B `bench_relay_shapes`。
+      - ❌ **验收不达标，且原因已定位**：要求是 16 连接行 **≥ 430 MB/s 且 CPU-s/GB ≤ 11**；实际 A/B 里 pool 比 `poll_pipe` **慢 29%（16 连接）/ 19%（1 连接）**——不仅不更快，还更慢。故 `poll_pipe` 仍是默认，pool 收在 `SHADOWCORE_RELAY_POOL=1` 后面。
+      - ⏭ **要翻案，先打掉这三个每趟固定成本**（每个都是可数的）：① 唤醒管道的 `read` 每趟都做 → 改成只在 `poll` 报唤醒 slot 就绪时才排空；② 每趟都要抢一把 `Mutex` 取队列 → 换成 `AtomicUsize` 计数先探（只在非零时加锁）；③ 每趟都要 `poll` → 恢复"上一趟动过就跳过 poll"的快路，但加一个趟数上限以免热 relay 饿死同 worker 的其它连接。打完再用 `bench_relay_shapes` 判：**pool/pipe ≥ 1.0 才把它接回默认**。
+      - ⏭ **若不再攻 pool，则 16 连接的真收口点要换方向**：A/B 已否掉"线程数是瓶颈"这个前提，值得查的是 ① `SsStream::read` 每趟只返回一条记录（≤16383B），所以每趟至多挪 16KiB——瓶颈可能是**每趟的字节数**而不是线程；② 单连接 TTFB（作者引擎里对应的是握手路径，目前仍是每连接一个短命线程）；③ 三方跑分本身的量具（见 §9 新增条）。
     可立刻做的收尾：把 `cipher.rs` 里 `pending()` 的算法补齐（aez/lea/rabbit/deoxys/内部变体；aes-192 见 §6b，卡在 ring 没有 192 位 GCM）。
     ⚠️ 修正一条旧说法：**Tunnel 早已接进 CLI**（`-config` 带 tun 段 → `run_tun()` 建真 utun 并跑 Tunnel 循环），不需要再"接"。真正待补的是**root 下的一次真机验收**（`sudo target/debug/shadowcore -config <含 tun 段的配置>` 或 `-tun-selftest`），以及由它才能得出的三内核真 TUN 对比。
 - 每步收尾动作：`make test` 全绿（cargo test + smoke + tun）→ 英文 commit（只 `git add ShadowRocket/` 路径）→ 更新本文件 §4/§6/§8。
@@ -295,6 +300,11 @@ ShadowCore/                       # ★ 自研内核
   同形状的回归护栏：`stress_small_responses_through_the_go_node`（已并入 interop 门禁，单轮 60 请求 × 5 轮 = **300 个响应全部完整、且所有流都正常回收（finished == rounds）**）。staged-packet 修复后该形状未再出现，但真正的收口是上面那条退出条件。
 - RustCrypto 0.6 系 API 仍在变：`decrypt_in_place_detached` 属于 **`AeadInPlace` trait**，不 `use` 进作用域会报"no method named ..."；`encrypt_in_place_detached` 已 deprecated（用 `#[allow(deprecated)]` + 注释说明为何仍用它）。改这类代码时用**精确 Edit**，别用脆弱的字符串批量替换（本会话为此空转数轮）。
 - 用 `cargo test <filter>` 跑**需要特定测试装置**的用例时，filter 必须只命中该装置能服务的用例：用 echo 节点跑"relay 才有意义"的用例，失败原因是正确的（但浪费时间）。
+- **同机并行跑两份 benchmark，两份都作废**：本工程跑 `bench.sh` 时有另一个会话在同一台机器跑 `run.sh bench`，load 从 7 冲到 65，于是 A/B 里能跑 ~900 MB/s 的内核在三方跑分里只有 **21 MB/s** —— 看上去像"改动引入了 20 倍回归"。而且 `bench.sh` 是**逐行顺序**跑各家，尖峰永远砸在**第一行**上，恰好 `direct`/`ShadowCore` 总排最前，看起来永远最差。判据：先看 `uptime` 前后负载再决定这组数能不能用；要么改用**同进程内交替两臂**的 A/B（`bench_relay_shapes`），要么等机器静下来。
+- **跑分前先确认没有另一份跑分在跑**：`pgrep -fl 'bench|sing-box|xray|shadowcore'` + `uptime`。这比事后解释便宜得多。
+- **共享工作区被他人改到编译不过时，用 `git archive` 做隔离验证**：`git archive HEAD <crate> | tar -x -C core/target/verify`，再把**自己的文件**覆盖进去（`cp` 三份），在副本里 `make test`。好处有三：不碰对方在飞的改动、不动工作区、且**提交后的树本身就是验证过的那棵树**（HEAD + 我的文件）。本次 `cipher.rs` 被并行会话改成编译不过，`8740402` 就是这样验出来的。
+- **两个会话共用一个 shell 会互相抢终端**：`is_background` 起的命令会被另一个会话的命令整条替换，回显看到的不是自己的输出；`/tmp` 里的日志会随重启或对方清理而消失。结论：长任务的日志写进工程内 `core/target/`（已 gitignore），并且**用文件校验结果，不要靠终端回显**。
+- **`#[cfg(unix)]` 下的 `pub fn` 分两类，调用路径不同**：关联函数是 `relay_pool::RelayPool::global()`，模块级函数是 `relay_pool::enabled()`。把后者写进 `impl` 里，调用点会报 `cannot find function`（本次为此白编译两轮）。写之前先想它属于"某个 pool 实例"还是"要不要用 pool"。
 - 小工具：本机无 `timeout`（macOS），用 `python3 -c 'subprocess.run(..., timeout=...)'` 兜底；`cargo test` 的过滤参数只接受一个位置参数，多过滤串要写成不带空格的多参数形式。
 - Go 侧拉 `golang.org/x/crypto` **可以联网**（proxy.golang.org 通），因此 ChaCha20-Poly1305 也能找到独立 oracle；Go 的 `%q` 打印 `[]byte` **不是**合法 Rust 字面量（`\a`/`\v`/裸 UTF-8），KAT 生成器要输出 hex。
 - **别把"每方向一线程"当成通用中继**：`pipe()` 需要 `dup()` 出两个可独立阻塞的流，而 TLS 会话是**一个对象 + 一把锁**，一线程阻塞读会持锁让另一线程写不进去 → 死锁（现象是握手后 0 字节、不报错）。判据是"能不能被两个线程各持一半"，不是"是不是 socket"。
