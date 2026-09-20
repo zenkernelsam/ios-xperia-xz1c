@@ -20,6 +20,11 @@ See PIEBALD_PRO_BYPASS_REPORT_V070_MACOS.md.
   - Sync gates: 3x Context::is_pro (0x138) + 2 domain gates + 2 inlined
     sites (big Context fn + get_projects handler). No CCMP-fused gates
     this round.
+  - ROUND-2 (live-test finding): 0.7.0 added a FOURTH gate layer -
+    store_subscription_state (3 instances) computes has_active_subscription
+    for the SubscriptionStateChangedEvent from internal copies +0x98/+0x9A.
+    The frontend trusts this bool; without patching it, Pro stays locked in
+    the UI even with all backend gates bypassed. 6 additional patches.
 
 Usage:
   python3 patch_piebald_070_macos.py --dry-run
@@ -89,6 +94,16 @@ ARM64_PATCHES += [
     ("bigfn_ctx-inl planCBZ->NOP", 0x1014B17A0, "4a010034", "1f2003d5"),
     ("getproj-inl disc->active",   0x100175FD8, "e90a4139", "09008052"),
     ("getproj-inl planCBZ->NOP",   0x100175FE8, "0a020034", "1f2003d5"),
+    # ---- L4: store_subscription_state has_active_subscription bool chain ----
+    # (computed from internal copies +0x98/+0x9A, feeds SubscriptionStateChangedEvent
+    #  to the frontend; None check preserved. Round-2 fix after live test showed
+    #  Pro still locked - frontend trusted this bool, not the backend gates.)
+    ("STORE#1 status3 B.EQ->NOP", 0x1000D46DC, "80010054", "1f2003d5"),
+    ("STORE#1 plan CBZ->NOP",     0x1000D46E4, "4b010034", "1f2003d5"),
+    ("STORE#2 status3 B.EQ->NOP", 0x10055CF98, "80010054", "1f2003d5"),
+    ("STORE#2 plan CBZ->NOP",     0x10055CFA0, "4b010034", "1f2003d5"),
+    ("STORE#3 status3 B.EQ->NOP", 0x1014B1558, "80010054", "1f2003d5"),
+    ("STORE#3 plan CBZ->NOP",     0x1014B1560, "4b010034", "1f2003d5"),
 ]
 
 X86_PATCHES = []

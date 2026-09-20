@@ -137,6 +137,41 @@ bundle id → `ai.piebald.desktop.patched` → ad-hoc 重签（**显式路径，
 - [ ] 实机测试：登录 → 排队 / 继续回复 / 中断 / regenerate / Save&Regenerate / 订阅页
 - [ ] x86_64 slice 二轮分析
 
+## Round-2 修正（实机反馈驱动的关键发现）：第四层门 = 前端布尔预计算
+
+**实机现象**：33 处前，所有后端门（L2/L3/is_pro/域门/内联）均已放行，但 UI 依然
+锁定 Pro。根因：0.7.0 新增 `SubscriptionStateChangedEvent` 事件推送，其
+`has_active_subscription` 布尔由 **`store_subscription_state`（3 个实例）在
+事件构造时预计算**——从内部副本 `+0x98(plan)/+0x9A(status)` 读取（**不是**
+`[Xn,#0x40/0x42]` 直接读），因此所有基于 disc 读取地址的扫描全部漏过。
+
+布尔链语义（每实例同构）：
+```
+None → false（未登录，保留）
+status==3 → false   ← NOP（past_due 不再否决）
+plan==0  → false    ← NOP（basic 不再否决，免费账号死点）
+trial → 过期比较（保留真实语义）
+其他 → true @ …4CD4/…D294 (MOV W9,#1)
+→ STRB [X8,#0x719] = has_active_subscription
+```
+
+**+6 处补丁**（B.EQ `80 01 00 54`→NOP、CBZ `4B 01 00 34`→NOP）：
+
+| 实例 | status3 B.EQ | plan CBZ |
+|---|---|---|
+| store#1 `0x1000D4518` (0x181C) | `0x1000D46DC` | `0x1000D46E4` |
+| store#2 `0x10055CE0C` (0x514) | `0x10055CF98` | `0x10055CFA0` |
+| store#3 `0x1014B1360` (0x2520，兼有内联 is_pro) | `0x1014B1558` | `0x1014B1560` |
+
+None 检查保留（未登录必须仍为 false——登录流铁律）。trial 过期语义保留。
+
+**方法论新增**：0.7.0 起，普查必须增加"**预计算布尔链**"维度——事件推送架构下，
+前端信任的是事件构造时的快照布尔，而非后端门的实时判定。检测特征：
+`LDRB [Xn,#0x9A] + CMP #3 + B.EQ + LDRB [Xn,#0x98] + CBZ` 近距共现。
+这解释了"防御性增强"的真实来源：不是门变硬，是**门的输出被缓存进事件**。
+
+**最终补丁数：33 处**（27 + 6）。
+
 ## 与 Windows 侧交叉验证（0.6.2 / 0.6.3 报告对读）
 
 时间线闭环——两个平台走的是同一条演化路径，错相位：
