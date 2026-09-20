@@ -31,6 +31,9 @@ oes_local_sync.py
 变更记录:
   2026-09-17 ciscohe 首次实现: 多级发现(状态缓存 / 现有 hosts / mDNS 组播 / 单播 mDNS
                扫描 / TCP 端口并发扫描) + HTTP 指纹校验 + 幂等维护 /etc/hosts + 刷新 DNS 缓存。
+  2026-09-20 ciscohe 增加 DoH 端点黑洞: 由符号表与字符串定位到飞牛同步的 sync_resolver.rs,
+               它先用 DoH 问 dns.alidns.com、仅在 DoH 失败时回退系统 DNS, 而阿里 DoH 对本地
+               名字会正常返回 NXDOMAIN 故永不回退。将 dns.alidns.com 指向 127.0.0.1 逼其回退。
 """
 
 import argparse
@@ -61,6 +64,14 @@ HTTP_TIMEOUT = 3.0
 
 # NAS 首页标题指纹, 用于把"端口开放"和"确实是这台飞牛 NAS"区分开, 避免误判到别的设备。
 FINGERPRINT = "飞牛 fnOS"
+
+# 飞牛同步的加密 DNS(DoH) 端点。
+# 该应用实现了一个 reqwest::dns::Resolve, 逻辑是"先用 DoH 问 dns.alidns.com, 只有 DoH 失败
+# 才回退到系统 DNS"。而阿里 DoH 对本地名字会正常返回 NXDOMAIN —— 这是成功应答、不算失败,
+# 于是它永远不回退, /etc/hosts 与本地 DNS 全部轮不到。把该域名指向 127.0.0.1 让连接立刻被拒,
+# 就能逼它回退, 回退时才走系统解析(会读 /etc/hosts)。
+DOH_ENDPOINT = "dns.alidns.com"
+DOH_BLACKHOLE_IP = "127.0.0.1"
 
 # 系统 hosts 文件与托管标记块。
 HOSTS_PATH = "/etc/hosts"
@@ -290,6 +301,8 @@ def writeHosts(ip):
         MARK_BEGIN,
         "%s\t%s" % (ip, HOSTNAME),
         "::ffff:%s\t%s" % (ip, HOSTNAME),
+        "# 黑洞掉飞牛同步的 DoH 端点(见 DOH_ENDPOINT 注释), 逼它回退到系统 DNS:",
+        "%s\t%s" % (DOH_BLACKHOLE_IP, DOH_ENDPOINT),
         MARK_END,
     ])
     try:

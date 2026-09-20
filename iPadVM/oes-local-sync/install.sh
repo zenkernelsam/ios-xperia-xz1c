@@ -77,13 +77,24 @@ launchctl kickstart -k "system/${DNS_LABEL}"
 sleep 2
 
 echo
-echo "==== 自检 2/5: 本地 DNS 是否权威回答 oes.local ===="
-LOCAL_ANSWER="$(dig +time=2 +tries=1 @127.0.0.1 oes.local +short 2>/dev/null | head -1 || true)"
-if [ -z "${LOCAL_ANSWER}" ]; then
-    echo "本地 DNS 未作答, 已中止且未修改系统 DNS, 请看 ${DNS_LOG}" >&2
+echo "==== 自检 2/5: 本地 DNS 应答 oes.local(必须 status: NOERROR) ===="
+# 不能用 dig +short 验收: 它不检查 RCODE, 会把 FORMERR 当成成功(曾因此漏掉一个致命 bug)。
+LOCAL_REPLY="$(dig +time=2 +tries=1 @127.0.0.1 oes.local 2>/dev/null || true)"
+LOCAL_STATUS="$(echo "${LOCAL_REPLY}" | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1)"
+LOCAL_ANSWER="$(echo "${LOCAL_REPLY}" | sed -n '/ANSWER SECTION/,/^$/p' | grep -E '^oes\.local' | awk '{print $NF}' | head -1)"
+if [ "${LOCAL_STATUS}" != "NOERROR" ] || [ -z "${LOCAL_ANSWER}" ]; then
+    echo "本地 DNS 应答异常(status=${LOCAL_STATUS:-空}, answer=${LOCAL_ANSWER:-空}), 已中止且未修改系统 DNS, 请看 ${DNS_LOG}" >&2
     exit 1
 fi
-echo "127.0.0.1:53 -> oes.local = ${LOCAL_ANSWER}"
+echo "127.0.0.1:53 -> oes.local = ${LOCAL_ANSWER} (status: ${LOCAL_STATUS})"
+
+# DoH 黑洞必须生效, 否则飞牛同步会一直走 DoH 解析而轮不到本地名字
+BLACKHOLE_ANSWER="$(dig +time=2 +tries=1 @127.0.0.1 dns.alidns.com +short 2>/dev/null | head -1 || true)"
+if [ "${BLACKHOLE_ANSWER}" != "127.0.0.1" ]; then
+    echo "警告: DoH 端点黑洞未生效(得到 ${BLACKHOLE_ANSWER:-空}), 飞牛同步可能仍走 DoH 而解析不到本地名字" >&2
+else
+    echo "dns.alidns.com -> 127.0.0.1 (DoH 黑洞生效)"
+fi
 
 echo
 echo "==== 自检 3/5: 本地 DNS 转发公网域名是否正常 ===="

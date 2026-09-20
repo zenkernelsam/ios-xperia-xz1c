@@ -32,6 +32,13 @@ oes_local_dns.py
   2026-09-17 ciscohe 补充 mDNS(5353) 应答: 实测飞牛同步把 .local 后缀单独交给 mDNS 组播
                解析(它自己持有 5353 套接字), 组播在 NAT 下出不去, 单播 DNS 收不到查询,
                因此必须在 5353 上直接应答它的组播查询, .local 才能在应用内生效。
+  2026-09-20 ciscohe 增加 DoH 端点黑洞: 由符号表与字符串定位到 sync_resolver.rs, 该应用先用
+               DoH 问 dns.alidns.com、仅失败才回退系统 DNS, 而阿里 DoH 对本地名字会正常返回
+               NXDOMAIN(算成功应答)故永不回退。把该域名解析到 127.0.0.1 以逼它回退。
+  2026-09-20 ciscohe 修复致命缺陷: RD 位提取错误(将 1 直接或入 flags)导致应答 RCODE 被置为
+               1(FORMERR), 所有客户端都会丢弃本服务应答并改问 8.8.8.8 得 NXDomain, 使
+               oes.local 永远解析不到, DoH 黑洞也连带失效。排查教训: 不能用 dig +short 验收,
+               必须看 status 字段。
 """
 
 import argparse
@@ -61,6 +68,13 @@ RESOLV_CONF = "/etc/resolv.conf"
 # 本服务负责权威回答的名字(末尾带根点)。多给两个别名, 以防某些解析器拒绝对 .local
 # 走单播 DNS —— 那种情况下可以改用别名注册。
 ZONE = {"oes.local.", "oes.", "oes.lan."}
+
+# 需要打到黑洞的名字: 飞牛同步的 DoH 端点。该应用仅在 DoH 失败时才回退系统 DNS, 而阿里
+# DoH 对本地名字会正常返回 NXDOMAIN(算成功应答), 于是永不回退。把这个域名解析到本机,
+# 连接会立即被拒 → DoH 判定失败 → 回退到系统解析(读 /etc/hosts)。
+# 在这里一并兜底, 是防止应用改用 127.0.0.1:53 查这个域名时被我们转发到上游拿到真地址。
+BLACKHOLE = {"dns.alidns.com."}
+BLACKHOLE_IP = "127.0.0.1"
 
 # 记录 TTL 故意取短值, 让 NAS 换 IP 后能快速生效。
 RECORD_TTL = 30
@@ -153,7 +167,11 @@ def decodeName(rawName):
 def buildAnswer(query, question, qtype, ip):
     """按查询构造权威应答(A 用真实 IPv4, AAAA 用 v4-mapped)。"""
     queryId = query[0:2]
-    recursionDesired = query[2] & 0x01
+    # RD 是标志字的第 8 位, 标志值 0x0100, 在字节流里落在 query[2] 的最低位上。
+    # 切勿把 query[2] & 0x01 的结果(值 1) 直接或进 flags —— 那会覆盖 RCODE 低 4 位,
+    # 把应答变成 RCODE=1(FORMERR), 客户端会全部丢弃并转问下一个 NS(实测就是 8.8.8.8),
+    # 导致本地名字永远解析不到。曾因此隐性失败很久, 不要再改回去。
+    recursionDesired = 0x0100 if (query[2] & 0x01) else 0
     # QR | AA | RA | 原样回显 RD
     flags = 0x8000 | 0x0400 | 0x0080 | recursionDesired
     answers = b""
@@ -207,6 +225,15 @@ def forward(query, overTcp):
         return None
 
 
+def resolveTarget(name):
+    """返回本服务应权威回答的地址; 不属于本服务管辖的名字返回 None。"""
+    if name in ZONE:
+        return knownIp()
+    if name in BLACKHOLE:
+        return BLACKHOLE_IP
+    return None
+
+
 def handle(query, overTcp):
     if len(query) < 12:
         return None
@@ -220,10 +247,10 @@ def handle(query, overTcp):
     qtype = struct.unpack("!H", query[offset:offset + 2])[0]
     name = decodeName(rawName)
 
-    if name in ZONE:
-        ip = knownIp()
-        if ip:
-            return buildAnswer(query, question, qtype, ip)
+    target = resolveTarget(name)
+    if target is not None:
+        return buildAnswer(query, question, qtype, target)
+    if name in ZONE or name in BLACKHOLE:
         log("收到 %s 查询但暂无 NAS 地址, 回 SERVFAIL" % name)
         return buildServfail(query, question)
     return forward(query, overTcp)
