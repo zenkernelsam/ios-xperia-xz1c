@@ -1,10 +1,17 @@
-.PHONY: all test bench bench-tunnel smoke tun interop check clean
+.PHONY: all test lint check smoke tun interop bench bench-tunnel clean
 
 # F9: one command for the gates, one for the numbers.
 all: test
 
 # Everything that must be green before a commit.
-test: check smoke tun interop
+test: lint check smoke tun interop
+
+# F1 gate: the compiler's own opinions at the same bar as the tests. `fmt --check`
+# rather than `fmt`, so a gate never rewrites the tree it is judging; the formatting
+# is a commit of its own when it changes (see the handover's note on rustfmt).
+lint:
+	cargo fmt --check
+	cargo clippy --all-targets -- -D warnings
 
 # Compile + unit/integration/property tests.
 check:

@@ -153,9 +153,12 @@ ShadowRocket/
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-make test          # = cargo test + scripts/smoke.sh + scripts/tun.sh + scripts/interop.sh
+make test          # = lint（fmt --check + clippy -D warnings） + cargo test + smoke + tun + interop
 cargo build --release   # 应为 0 warning
 ```
+
+形式与静态检查也是门禁的一部分（F1 的验收里就写着 fmt/clippy/test）：`cargo fmt --check` 与
+`cargo clippy --all-targets -- -D warnings` **在 Windows 上同样适用**（它们是跨平台的，不依赖 Linux）。
 
 没有 `make` 时，四条等价命令（**这就是 `make test` 的全部内容**）：
 

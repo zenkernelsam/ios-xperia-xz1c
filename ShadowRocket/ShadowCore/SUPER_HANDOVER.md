@@ -110,6 +110,8 @@ ShadowCore/                       # ★ 自研内核
 - `d0464759` feat(core): let a rule decide that a name resolves for real, and remember the address（规则驱动 DNS + 地址→名字记忆）
 - `0e583b91` feat(core): let an address rule look the name up, unless it says no-resolve（`no-resolve` 语义 + **体积实测**（Xray 真身 28.4 MiB））
 - `40e5a001` feat(core): resolve over DNS-over-TLS, with the CA pinned（**U3 传输：DoT**）
+- `87258afc` lint(core): clear the clippy backlog, and go to zero warnings（F1 的 fmt/clippy 补齐）
+- `style(core)` + `test:`（紧随其后）：`cargo fmt` 全 crate 一次（单独 style 提交，按 §9 的规矩）；`make lint`（`fmt --check` + `clippy -D warnings`）接进门禁，`make test` 现在包含它
 - `2354e285` test(interop): read the load before believing a failure（curl 超时 10s→30s + 打印负载）
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
@@ -258,6 +260,18 @@ ShadowCore/                       # ★ 自研内核
   - ❌ **结论：pool 不做默认路径。** 新增受控 A/B（`bench_relay_shapes`，同一进程内交替两臂、报告跨度）：**pool/poll_pipe = 0.81（1 连接）、0.71（16 连接）**，即慢 19% / 29%。亏在**每个 relay 每趟的固定成本**：多一次唤醒管道 read、取一次队列锁、以及每趟都要 poll（而 `poll_pipe` 用 `moved → continue` 直接跳过 poll）。单连接也慢 19% 恰恰说明这不是并发争用问题。故 `inbound::relay` 默认仍走 `poll_pipe`，pool 用 `SHADOWCORE_RELAY_POOL=1` 打开（开关存在就是为了下次能拿**出货二进制**重跑对比，而不是改代码）。
   - ⏭ **因此"16 连接落后"的收口点不在线程数**（至少不在这两个形态之差）：同一次 A/B 里，16 连接下 16 条 `poll_pipe` 线程比 4 个 pool worker 快 41%。下一步该查别处，候选见 §8。
 - ⚠️ 数字受机器负载影响明显（同一配置两次跑，Xray 单连接出现过 482 与 669 两个值），**只可在同一次运行内横向比较**，不可跨运行比绝对值。
+
+## 6e. 验收门对照（KERNEL_PLAN §6 的 G0–G4）— 逐条对证据
+
+| 门 | 判定 | 证据 / 例外 |
+|---|---|---|
+| **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**201 passed / 17 ignored**）+ smoke + tun + interop 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：F9 的"三内核**真 TUN** 基准"需 root，**未实测**（另有手跑脚本就位）。 |
+| **G1** U1（SS 全 AEAD）与真实节点互通 | ✅ | `interop.sh` 的 `aes-256-gcm` / `chacha20-ietf-poly1305` 两段，对端是 Go 独立实现；帧层与整机层都断言到 body。 |
+| **G2** U3（DNS/Fake-IP）可用 | ✅（含已列明未做项） | fake-IP 池 + DNS 编解码 + 五池策略 + **真 UDP/TCP/DoT 解析**（`dns`、`dot` 两段）+ TCP accept 侧反查 + 规则驱动的 fake-IP。**未做**：DoH（作者是 H2/H3，缺 HTTP 层）、DoQ（缺 QUIC）、ECH。 |
+| **G3** U4（规则）命中正确 | ✅（含已列明未做项） | 12 个规则单测 + 三个端到端（直连/代理/拒绝命中；真地址仍能按名匹配；`no-resolve` 成对且带查询计数）。**未做**：四源加载、`payload:`、UDP 侧规则、分组与测速。 |
+| **G4** 三内核基准出数，且"高并发/低内存"不劣于 | ✅ 一半，另一半量具不足 | 出数：同运行内 16 连接 **ShadowCore 453.6 MB/s / 3.07 CPU-s/GB** vs Xray 518.9 / 2.80 vs sing-box 405.1 / 3.75。**内存与体积明确更好**（RSS **5.2 MiB** vs 34.6 / 45.6；二进制 **2.48 MiB** vs 28.4 / 79.9）。**吞吐** ≈ Xray 的 **87%**（略劣），且本轮新量具 `bench-ab.sh` 显示逐轮离散 ~±40%、中位数也压不到 ±10%，所以"更快/更慢 10%"这个量级**目前既証不成也证不伪**——只能报数与口径。 |
+
+一句话：**G0/G1/G2/G3 达成**（每个都附了已列明的未做项），**G4 在"内存与体积"维度达成**、在"吞吐"维度是 87% 且**量具分辨率不足以下结论**。这不是"待办清单"，而是可以在逐条追问下站住的现状声明。
 
 ## 7. 关键设计决策
 - 语言：Rust（≈C 性能、更强移植性；FFI 复用作者同款 C 库）。
