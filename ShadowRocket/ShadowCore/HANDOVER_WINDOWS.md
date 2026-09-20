@@ -301,6 +301,13 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     `rule_file=<路径>`（对应作者的 `loadWithFileName:`；先内联后文件、先到者先赢，文件读不到就带名字拒绝启动）。
     **规范记了但没定义的一律“记录 + 上报”而不是猜**（GeoIP/IP-ASN 要 MMDB、USER-AGENT/URL-REGEX 要 HTTP 层、
     RULE-SET/DOMAIN-SET/SCRIPT 要加载、`extended-matching` 语义未知）：启动时会把不能执行的行逐条打印出来。
+- **U3 的 ECH：DNS 半边已完成，TLS 半边未接。** `dns` 按 RFC 9460 §2.2 把 HTTPS/SVCB 记录读成结构
+    （优先级 / 未压缩 target / `key,length,value`），`Https::ech()` 交出 `ech`（key 5）的原始字节、`alpn()` 交出 ALPN，
+    其余参数原样保留；`Resolver::resolve_ech()` 就是作者的 `resolveECH:`（同一套上游池/缓存/截断重试），`None` = 没发布或问不到，
+    那就照常连。读不动的记录退回原始字节，不让整条应答失败。**独立互证**：Go 节点手写一条带 ECH 的 HTTPS 记录，
+    Rust 侧逐字节读回（`make interop` 里的 `the HTTPS record's ECH config and ALPN crossed intact`）。
+    TLS 那半在 rustls 0.23.45 上是现成的（`EchConfig::new(EchConfigListBytes)` / `EchMode` / `EchStatus`），
+    没接的原因是它要回答"配置从哪来、属于谁"（后端 `dial` 只拿 target、手里没有 resolver），属单独一步。`ipv6Probe` 未做。
 - **性能收口**：入站中继抽出 `io_util::Relay`（`4e32152`）后做共用事件循环（`8740402`），**受控 A/B 测出它更慢**
   （同进程内交替两臂：**pool/poll_pipe = 0.81（1 连接）/ 0.71（16 连接）**）。
 - **16 连接的真实位置（同一次运行内、aes-256-gcm）**：干净一跑是 **ShadowCore 453.6 MB/s / 3.07 CPU-s/GB**，

@@ -23,6 +23,14 @@ pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
 pub const TYPE_SVCB: u16 = 64;
 pub const TYPE_HTTPS: u16 = 65;
+
+/// The two SvcParamKeys this kernel reads (RFC 9460 §14.3.2 and the HTTPS record's registry).
+///
+/// The names are the RFC's, not the engine's: the spec records that an HTTPS record is read
+/// (`+[DLWDNSHTTPSRecord responseWithRData:length:]`) and that ECH is carried, and the layout is
+/// the standard's - so the standard is where the keys come from.
+pub const SVC_PARAM_ALPN: u16 = 1;
+pub const SVC_PARAM_ECH: u16 = 5;
 pub const CLASS_IN: u16 = 1;
 
 /// The only flag the engine sets on a query: recursion desired.
@@ -54,9 +62,99 @@ pub struct Answer {
 pub enum RData {
     A(Ipv4Addr),
     Aaaa(Ipv6Addr),
+    /// An HTTPS or SVCB record, which is where a name publishes its ECH config.
+    Https(Https),
     /// Anything this codec does not model yet, kept so a caller can still see the
     /// record was there rather than silently losing it.
     Other(Vec<u8>),
+}
+
+/// An HTTPS or SVCB record's payload (RFC 9460 §2.2).
+///
+/// The spec names the reader (`+[DLWDNSHTTPSRecord responseWithRData:length:]`) and that ECH is
+/// one of the transports (`resolveECH:` / `lookupECH:`), and the layout is the standard's: a
+/// priority, an uncompressed target name, then parameters as `key, length, value` in increasing
+/// key order. Only the two parameters a caller here can act on are interpreted; the rest are
+/// kept exactly as they arrived, because a record is evidence and dropping the parts this
+/// version does not understand is how a later reader ends up with a half-truth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Https {
+    pub priority: u16,
+    pub target: String,
+    pub params: Vec<(u16, Vec<u8>)>,
+}
+
+impl Https {
+    /// The `ech` parameter: a TLS-encoded `ECHConfigList`.
+    ///
+    /// It is handed out as it arrived because that is what a TLS client wants - `rustls`'s
+    /// `EchConfig::new` documents taking exactly these bytes - so no re-encoding happens here.
+    pub fn ech(&self) -> Option<&[u8]> {
+        self.params
+            .iter()
+            .find(|(key, _)| *key == SVC_PARAM_ECH)
+            .map(|(_, value)| value.as_slice())
+    }
+
+    /// The `alpn` parameter, as the protocol names it lists.
+    pub fn alpn(&self) -> Vec<&str> {
+        self.params
+            .iter()
+            .find(|(key, _)| *key == SVC_PARAM_ALPN)
+            .map(|(_, value)| {
+                let mut out = Vec::new();
+                let mut at = 0;
+                while at < value.len() {
+                    let len = value[at] as usize;
+                    at += 1;
+                    if at + len > value.len() {
+                        break;
+                    }
+                    if let Ok(name) = std::str::from_utf8(&value[at..at + len]) {
+                        out.push(name);
+                    }
+                    at += len;
+                }
+                out
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Read an HTTPS/SVCB payload, or `None` when it is not one this reader can walk.
+///
+/// `None` is not a failure of the response: one record this version cannot follow should not cost
+/// the caller the answers beside it, so the caller keeps it as raw bytes instead.
+fn parse_https(rdata: &[u8]) -> Option<Https> {
+    if rdata.len() < 3 {
+        return None;
+    }
+    let priority = be16(rdata, 0);
+    // The RFC forbids compression in this field, so a pointer here is a record this reader will
+    // not guess at - and the offset the decoder returns is what says where the parameters start.
+    if rdata[2] & 0xC0 != 0 {
+        return None;
+    }
+    let (target, mut at) = decode_name(rdata, 2).ok()?;
+    let mut params = Vec::new();
+    while at < rdata.len() {
+        if at + 4 > rdata.len() {
+            return None;
+        }
+        let key = be16(rdata, at);
+        let len = be16(rdata, at + 2) as usize;
+        at += 4;
+        if at + len > rdata.len() {
+            return None;
+        }
+        params.push((key, rdata[at..at + len].to_vec()));
+        at += len;
+    }
+    Some(Https {
+        priority,
+        target,
+        params,
+    })
 }
 
 /// A parsed response.
@@ -265,6 +363,13 @@ pub fn parse(buf: &[u8]) -> Result<Response, String> {
                 octets.copy_from_slice(rdata);
                 RData::Aaaa(Ipv6Addr::from(octets))
             }
+            // An HTTPS or SVCB record is read rather than kept whole, because the ECH config
+            // inside it is unusable without being walked out. A record this reader cannot follow
+            // falls back to the raw bytes rather than failing the response.
+            (TYPE_HTTPS | TYPE_SVCB, _) => match parse_https(rdata) {
+                Some(https) => RData::Https(https),
+                None => RData::Other(rdata.to_vec()),
+            },
             _ => RData::Other(rdata.to_vec()),
         };
         answers.push(Answer {
@@ -537,6 +642,84 @@ mod tests {
         let mut cut = vec![0u8; 12];
         cut.extend_from_slice(&[9, b'a']);
         assert!(decode_name(&cut, 12).is_err());
+    }
+
+    /// An HTTPS record is read out of its RDATA, which is where a name publishes its ECH config.
+    ///
+    /// Written the way the RFC lays it out: priority, an uncompressed root target, then `alpn`
+    /// (key 1) and `ech` (key 5). The bytes are pinned rather than round-tripped through a
+    /// builder, so the test says what a real record looks like instead of what this codec happens
+    /// to produce.
+    #[test]
+    fn an_https_record_carries_its_ech_config_out() {
+        let ech = [0x00, 0x01, 0x02, 0x03];
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // priority
+        rdata.push(0); // target: the root, which is what an HTTPS answer for this name uses
+        rdata.extend_from_slice(&SVC_PARAM_ALPN.to_be_bytes());
+        rdata.extend_from_slice(&3u16.to_be_bytes());
+        rdata.extend_from_slice(&[2, b'h', b'2']);
+        rdata.extend_from_slice(&SVC_PARAM_ECH.to_be_bytes());
+        rdata.extend_from_slice(&(ech.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(&ech);
+
+        let https = parse_https(&rdata).expect("a record this reader can walk");
+        assert_eq!(https.priority, 1);
+        assert_eq!(https.target, "");
+        assert_eq!(https.alpn(), vec!["h2"]);
+        assert_eq!(https.ech(), Some(&ech[..]));
+        assert_eq!(https.params.len(), 2, "nothing else was invented");
+
+        // And it comes out of a whole response, not only out of the helper.
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        msg.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0]);
+        msg.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
+        msg.extend_from_slice(&CLASS_IN.to_be_bytes());
+        msg.extend_from_slice(&[0xC0, 0x0C]);
+        msg.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
+        msg.extend_from_slice(&CLASS_IN.to_be_bytes());
+        msg.extend_from_slice(&300u32.to_be_bytes());
+        msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&rdata);
+        let parsed = parse(&msg).expect("parses");
+        match &parsed.answers[0].rdata {
+            RData::Https(https) => assert_eq!(https.ech(), Some(&ech[..])),
+            other => panic!("expected an HTTPS record, got {other:?}"),
+        }
+    }
+
+    /// A record this reader cannot walk is kept whole rather than guessed at, and that does not
+    /// cost the caller the rest of the response.
+    #[test]
+    fn an_https_record_that_cannot_be_walked_is_kept_as_it_arrived() {
+        assert!(
+            parse_https(&[0xAA, 0xBB, 0xCC]).is_none(),
+            "a name that runs off the end"
+        );
+        assert!(parse_https(&[]).is_none());
+        // A parameter whose length runs off the end.
+        assert!(parse_https(&[0, 1, 0, 0, 5, 0]).is_none());
+        // A compressed target name, which the RFC forbids in this field.
+        assert!(parse_https(&[0, 1, 0xC0, 0x0C]).is_none());
+
+        // And the response keeps it: the fallback is raw bytes, not an error.
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        msg.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0]);
+        msg.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
+        msg.extend_from_slice(&CLASS_IN.to_be_bytes());
+        msg.extend_from_slice(&[0xC0, 0x0C]);
+        msg.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
+        msg.extend_from_slice(&CLASS_IN.to_be_bytes());
+        msg.extend_from_slice(&60u32.to_be_bytes());
+        msg.extend_from_slice(&3u16.to_be_bytes());
+        msg.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        let parsed = parse(&msg).expect("the response itself still parses");
+        assert_eq!(
+            parsed.answers[0].rdata,
+            RData::Other(vec![0xAA, 0xBB, 0xCC])
+        );
     }
 
     /// The record the engine writes itself: the query's id and question echoed, the

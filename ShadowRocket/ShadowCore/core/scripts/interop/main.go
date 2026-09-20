@@ -604,6 +604,41 @@ func serveDNS(port string, tlsCert string) error {
 	}
 }
 
+// dnsTestECH is what the node publishes in its HTTPS record: an ECHConfigList, which is what an
+// `ech` SvcParam carries. The bytes are made up and are not a config any TLS stack would accept -
+// that is deliberate. The question here is whether the bytes cross the wire and are read out by
+// the RFC 9460 layout, and a made-up value answers it, while a real one would only add a reason for
+// the test to depend on something else. The Rust side pins the same bytes.
+var dnsTestECH = []byte{
+	0x00, 0x0E, 0xFE, 0x0D, 0x00, 0x0A, 'S', 'H', 'A', 'D', 'O', 'W', 'C', 'O', 'R', 'E',
+}
+
+// dnsHTTPSAnswer answers an HTTPS query with one HTTPS record: priority, the root target, then
+// `alpn` (key 1) and `ech` (key 5) as key/length/value in increasing key order, per RFC 9460 §2.2.
+// Hand-written, so the Rust reader is checking the layout against a second implementation of it
+// rather than against itself.
+func dnsHTTPSAnswer(query []byte, qend int) []byte {
+	params := []byte{
+		0x00, 0x01, 0x00, 0x03, 0x02, 'h', '2', // alpn = ["h2"]
+	}
+	params = append(params, 0x00, 0x05, 0x00, byte(len(dnsTestECH))) // ech
+	params = append(params, dnsTestECH...)
+	rdata := append([]byte{0x00, 0x01, 0x00}, params...) // priority 1, target root
+
+	reply := make([]byte, 0, qend+len(rdata)+16)
+	reply = append(reply, query[0], query[1]) // the id
+	reply = append(reply, 0x81, 0x80)         // QR, RD echoed, RA
+	reply = append(reply, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+	reply = append(reply, query[12:qend]...)      // the question, unchanged
+	reply = append(reply, 0xC0, 0x0C)             // the answer's name points at it
+	reply = append(reply, 0x00, 0x41, 0x00, 0x01) // HTTPS, IN
+	reply = append(reply, 0x00, 0x00, 0x00, 0x3C) // a TTL of sixty seconds
+	reply = append(reply, byte(len(rdata)>>8), byte(len(rdata)))
+	reply = append(reply, rdata...)
+	fmt.Printf("dns: answered a %d-byte query with an HTTPS record of %d bytes\n", len(query), len(reply))
+	return reply
+}
+
 // dnsAnswer echoes the query's id and its question verbatim, then appends one A
 // record whose name is a compression pointer at that question - which is what a
 // resolver does and what a parser has to be able to walk.
@@ -623,6 +658,12 @@ func dnsAnswer(query []byte) []byte {
 		return nil
 	}
 	qend := at + 5
+	// The type asked for decides what comes back: an HTTPS query gets the record that carries
+	// the ECH config, everything else gets the address the rest of the suite is about.
+	qtype := int(query[at+1])<<8 | int(query[at+2])
+	if qtype == 65 {
+		return dnsHTTPSAnswer(query, qend)
+	}
 	reply := make([]byte, 0, qend+16)
 	reply = append(reply, query[0], query[1]) // the id
 	reply = append(reply, 0x81, 0x80)         // QR, RD echoed, RA

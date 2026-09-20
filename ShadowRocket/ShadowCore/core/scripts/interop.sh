@@ -322,6 +322,19 @@ if wait_port "$DPORT"; then
     fi
     echo "  PASS: a name resolved through the Go node over UDP and over TCP"
     grep -E 'dns:' "$TMP/dns.log" | sed 's/^/    node: /' || true
+
+    # And the ECH config the node publishes in its HTTPS record. A separate filter, so neither
+    # invocation can look green by having matched the other's tests.
+    if SHADOWCORE_DNS_INTEROP="127.0.0.1:$DPORT" SHADOWCORE_DNS_NAME="shadowcore.test" \
+       cargo test --quiet -- --ignored --nocapture comes_through_the_go_dns_node \
+         >"$TMP/dns-ech.log" 2>&1 && grep -q '1 passed' "$TMP/dns-ech.log"; then
+      grep -E '^test result' "$TMP/dns-ech.log" | sed 's/^/  /' || true
+      echo "  PASS: the HTTPS record's ECH config and ALPN crossed intact"
+    else
+      echo "  FAIL: reading the node's HTTPS record"
+      cat "$TMP/dns-ech.log" "$TMP/dns.log"
+      fail=1
+    fi
   else
     echo "  FAIL: DNS resolution against the Go node"
     cat "$TMP/dns-test.log" "$TMP/dns.log"

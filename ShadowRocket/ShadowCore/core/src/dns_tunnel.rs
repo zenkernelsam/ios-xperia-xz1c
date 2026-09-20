@@ -333,6 +333,27 @@ impl Resolver {
         Err(format!("every upstream refused: {last}"))
     }
 
+    /// The ECH config a name publishes, read from its HTTPS record.
+    ///
+    /// This is the spec's `resolveECH:`: the config is fetched from DNS rather than configured,
+    /// which is the point - it keeps working when a site rotates its keys, and it needs nothing
+    /// from the caller but the name it was already going to use as SNI.
+    ///
+    /// `None` covers both "the name published none" and "the question could not be asked": a
+    /// caller that has no config simply connects without one, so there is no decision hiding in
+    /// here. If the resolution itself is broken, the address lookup for the same name is saying
+    /// so already.
+    pub fn resolve_ech(&mut self, name: &str, now: u64) -> Option<Vec<u8>> {
+        let response = self.resolve(name, dns::TYPE_HTTPS, now).ok()?;
+        response
+            .answers
+            .iter()
+            .find_map(|answer| match &answer.rdata {
+                dns::RData::Https(https) => https.ech().map(<[u8]>::to_vec),
+                _ => None,
+            })
+    }
+
     fn ask(&self, upstream: &Upstream, name: &str, qtype: u16) -> Result<Response, String> {
         let id = dns::random_id();
         let query = dns::query(id, name, qtype)?;
@@ -525,6 +546,84 @@ mod tests {
         reply.extend_from_slice(&4u16.to_be_bytes());
         reply.extend_from_slice(&addr);
         reply
+    }
+
+    /// The reply a stub sends to an HTTPS query: the query echoed, then one HTTPS record carrying
+    /// `ech`. Built by hand for the same reason `answer` is.
+    fn https_answer(query: &[u8], ech: &[u8], ttl: u32) -> Vec<u8> {
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // priority
+        rdata.push(0); // target: the root
+        rdata.extend_from_slice(&dns::SVC_PARAM_ECH.to_be_bytes());
+        rdata.extend_from_slice(&(ech.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(ech);
+
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&query[..2]);
+        reply.extend_from_slice(&0x8180u16.to_be_bytes());
+        reply.extend_from_slice(&1u16.to_be_bytes());
+        reply.extend_from_slice(&1u16.to_be_bytes());
+        reply.extend_from_slice(&[0u8; 4]);
+        reply.extend_from_slice(&query[12..]);
+        reply.extend_from_slice(&[0xC0, 0x0C]);
+        reply.extend_from_slice(&dns::TYPE_HTTPS.to_be_bytes());
+        reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+        reply.extend_from_slice(&ttl.to_be_bytes());
+        reply.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        reply.extend_from_slice(&rdata);
+        reply
+    }
+
+    /// A stub upstream that answers one HTTPS query and then closes.
+    fn https_stub(ech: Vec<u8>, ttl: u32) -> (SocketAddr, thread::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        let at = sock.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                return;
+            };
+            let reply = https_answer(&buf[..n], &ech, ttl);
+            let _ = sock.send_to(&reply, from);
+        });
+        (at, handle)
+    }
+
+    /// The ECH config is read out of the name's HTTPS record, a second ask is served from the
+    /// cache, and a name that publishes none is not an error.
+    #[test]
+    fn the_ech_config_comes_from_the_names_https_record() {
+        let ech = vec![0xFE, 0x0D, 0x00, 0x20, 0xAA];
+        let (at, handle) = https_stub(ech.clone(), 60);
+        let mut ups = Upstreams::new();
+        ups.push_over(Pool::System, at, Transport::Udp);
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+
+        assert_eq!(r.resolve_ech("secure.example", 1_000), Some(ech.clone()));
+        assert_eq!(
+            r.resolve_ech("secure.example", 1_030),
+            Some(ech.clone()),
+            "the stub answered once; this one came from the cache"
+        );
+        // Past the record's own TTL the cache may not answer, and the stub is gone - so the
+        // answer is gone too. The first version of this test asked at 1_100 with a 60 second
+        // record and blamed the cache; "fresh" is what the record said, not what the caller
+        // wanted.
+        assert_eq!(r.resolve_ech("secure.example", 1_100), None);
+        handle.join().expect("stub");
+
+        // A name whose answer is an address publishes no ECH - which is a `None` and not a
+        // failure, because connecting without a config is the ordinary path.
+        let (at, handle) = stub(1, 0, [1, 2, 3, 4], 60);
+        let mut ups = Upstreams::new();
+        ups.push_over(Pool::System, at, Transport::Udp);
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+        assert_eq!(r.resolve_ech("plain.example", 1_000), None);
+        handle.join().expect("stub");
+
+        // And no upstream at all is also just `None`: there is nothing to connect to anyway.
+        let mut r = Resolver::new(Upstreams::new());
+        assert_eq!(r.resolve_ech("secure.example", 1_000), None);
     }
 
     /// A stub upstream that answers exactly `serves` queries and then closes.
@@ -933,6 +1032,40 @@ mod tests {
             "the root has no name"
         );
         assert_eq!(pool.live(), 0, "and nothing was allocated trying");
+    }
+
+    /// The ECH config a name publishes crosses from the Go node's hand-written HTTPS record into
+    /// this reader, with the ALPN list beside it: two implementations of the RFC 9460 layout
+    /// agreeing on the same bytes, neither of them the codec alone.
+    #[test]
+    #[ignore = "needs the Go DNS node: run scripts/interop.sh"]
+    fn the_ech_config_comes_through_the_go_dns_node() {
+        let addr = std::env::var("SHADOWCORE_DNS_INTEROP").expect("set host:port");
+        let name = std::env::var("SHADOWCORE_DNS_NAME").expect("set a name to ask for");
+        let at: SocketAddr = addr.parse().expect("host:port");
+        let mut ups = Upstreams::new();
+        ups.push_over(Pool::System, at, Transport::Udp);
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(500));
+
+        // The bytes the Go node publishes, pinned here rather than handed over in the environment:
+        // a variable read from both sides could agree on a wrong value and still pass.
+        let want = [
+            0x00, 0x0E, 0xFE, 0x0D, 0x00, 0x0A, b'S', b'H', b'A', b'D', b'O', b'W', b'C', b'O',
+            b'R', b'E',
+        ];
+        let got = r.resolve_ech(&name, 0).expect("the node published one");
+        assert_eq!(got, want, "byte for byte, as the node wrote it");
+
+        // And the ALPN list came along in the record, so the parameters beside `ech` were walked
+        // rather than skipped over to.
+        let response = r.resolve(&name, dns::TYPE_HTTPS, 0).expect("the record");
+        match &response.answers[0].rdata {
+            dns::RData::Https(https) => {
+                assert_eq!(https.priority, 1);
+                assert_eq!(https.alpn(), vec!["h2"]);
+            }
+            other => panic!("expected an HTTPS record, got {other:?}"),
+        }
     }
 
     /// The U3 gate: a real resolution over a real socket, against a resolver written in
