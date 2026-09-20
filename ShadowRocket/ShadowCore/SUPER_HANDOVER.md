@@ -96,6 +96,8 @@ ShadowCore/                       # ★ 自研内核
 - `30d45c0` feat(core): a real DNS resolution through the Go node, and the gate for it
 - `173b27d` feat(core): the UDP path's bookkeeping - sessions, rejects and the STUN answer（**U6 起步**）
 - `503ca072` feat(core): one connected, non-blocking UDP socket per flow
+- `bdf3a430` feat(core): the IPv4 and UDP headers, read and written by hand
+- `f426bcfa` feat(core): the UDP entry, in the order the engine runs its checks
 - `2354e285` test(interop): read the load before believing a failure（curl 超时 10s→30s + 打印负载）
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
@@ -278,7 +280,9 @@ ShadowCore/                       # ★ 自研内核
       - ✅ 会话表 `src/udp.rs`：键 = `host:port:sport`（与作者的 `relayKeyWithHost:port:sport:` 一致：**含客户端源端口，不含客户端地址**，因为隧道后面只有一个客户端）+ 空闲超时回收；`rejectCache`（带 TTL 的记忆，避免客户端重试时每包重复匹配规则）；端口白名单（`allowPorts` 那一半，规则管理器那半属 U4）。
       - ✅ **伪造 STUN 应答**：`proto == 0x2112A442` 且 `type == 7168` → 回一个 Binding Success，mapped address 给**伪地址**（XOR 后上线），让探测者拿不到真实地址——这是作者防 NAT 探测的做法。
       - ✅ 每流一个 **connected + 非阻塞** 的 UDP socket `src/udp_relay.rs`：connected 让内核替我们丢掉其他来源的数据报（UDP 没有握手，这是它唯一能白拿的过滤）；非阻塞 + 暴露 `raw_fd` 让**同一个 poll 循环**既能驱动 UDP 也能驱动 TCP；由会话表按空闲超时关闭（UDP 没有 FIN，没人会替我们关）。
-      - ⏭ **U6 尚未做**：① **接进数据面**（从 smoltcp 取 UDP 包 → fake-IP 反查域名 → 查会话/开流 → 把回包写成回客户端的 UDP 包）——这是 U3 数据面集成的前提；② 中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；③ UoT。
+      - ✅ **IPv4/UDP 报文编解码** `src/udp_packet.rs`：解析（含 **IHL>5 的选项头**、头部校验和验证）与**回包构造**；两个校验和都钉在用 Python 算出的向量上（本地永不会发现写错的校验和——包发得出去，但一路上每个接收方都默默丢掉）。**分片被明确拒绝**（枚举变体命名，而不是把第一片当整包转发）。
+      - ✅ **入口决策** `udp::decide`：按 `handlePacket:` 的**顺序**——STUN 先于一切 → 端口过滤先于目的查询 → 拒绝缓存先于二次查询 → 引擎自己的地址（DNS/网关/黑洞）先于池里的名字 → 真实地址直连 / 伪地址还原成名字。纯函数，顺序由测试钉住。
+      - ⏭ **U6 尚未做**：① **接进数据面**（在入口处截 UDP：需要在 `TunLink` 读设备后、交 smoltcp 前拿到包（“认领”钩子），再用 smoltcp 的 TxToken 把回包写回。这是 U3 数据面集成的前提）；② 中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；③ UoT。
     **性能（§6d）**：单连接已达/略优于 Xray 且 CPU/GB 更低；16 连接经"入站改单线程 poll 中继"后升到 Xray 的 ~83%（301→378 MB/s），CPU/GB 略高。
     → **下一步优先：共用事件循环 —— 已做完并测出"此路不通"**（`4e32152` + `8740402`）。
       - ✅ 第一步（纯重构，`4e32152`）：`io_util::Relay` 从 `poll_pipe` 里抽出状态机（`new`/`advance`/`poll_set`/`done`），`poll_pipe` 成为薄包装。
