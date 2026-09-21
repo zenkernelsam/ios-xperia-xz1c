@@ -112,11 +112,11 @@ type ssConn struct {
 	master []byte
 	keyLen int
 
-	wOnce   sync.Once
-	wErr    error
-	wSub    []byte
-	wAEAD   cipher.AEAD
-	wNonce  [12]byte
+	wOnce  sync.Once
+	wErr   error
+	wSub   []byte
+	wAEAD  cipher.AEAD
+	wNonce [12]byte
 
 	rSub   []byte
 	rAEAD  cipher.AEAD

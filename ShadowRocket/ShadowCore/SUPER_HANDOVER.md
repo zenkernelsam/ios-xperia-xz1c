@@ -391,7 +391,7 @@ ShadowCore/                       # ★ 自研内核
         - 验收（真线）：`interop.sh` 新增 `=== dot ===` 段——节点自己签一份证书、把 DER 写出来供钉住，Rust 侧用 `push_dot` 在内里跑一次解析。节点日志一条应答 + `1 passed`（该段独立断言计数，不搭 UDP/TCP 段的“2 passed”便车）。
         - 出货可达：`tun_dns_transport=dot` + **`tun_dns_sni`** + **`tun_dns_cert`**（缺失或只写一半就**拒绝启动**并说明缺哪个，而不是把查询明文发出去）；`Tunnel::intercept_dot`。单元测试还钉住了“没 SNI 没 CA 就在开 socket 之前就报错”。
       - ⏭ **U3 仍未做（这一条经复核只省一件事）**：SVCB/HTTPS 记录里除 ECH 以外的参数仍按 `RData::Other` 原样保留（没有解析 service-mode/port/ipv4hint 等）；DoH/DoQ/ECH 本体已做（见上一行与 G2）。
-      - ⏭ 仍未做：中继形态的 UDP（`backendXUDPPacket`，走代理的 UDP 需要后端封装，是另一层）；UoT。
+      - ✅ **中继形态的 UDP / UoT 已接进数据面（本轮）**：不再是“仍未做”。`core/src/uot.rs` 是帧层（v1/v2 的写与读 + `Writer` 首帧状态机），`udp_relay.rs` 的 `Carrier::{Socket,Uot}` 把“一条流载若干数据报”做成载体（写队列 + 收侧切帧 + 多数据报排队），`udp_entry.rs` 的 `UdpPolicy::Proxy` → `send_proxied` 负责开流（`backend.dial("sp[.v2].udp-over-tcp.arpa:0")`，端口 0 由帧里的地址说话）与续帧，`uot=` 选 v1/v2（两种帧法不兼容，`off` 就是不走）。验收：整条回路测试（帧出、回帧→客户端数据报）+ 两条拒绝路径（无节点 / 有节点但 uot=off）。**仍未做**：XUDP（给 VMess/VLESS 用，与 Xray `common/xudp` 逐字节一致，等 VLESS-Enc 落地再接）。
     **U4 进度（本轮）**：规则引擎的**匹配半边** `src/rules.rs`（§3.1 + §6.17），并已**接进 accept 路径**（M4 的验收口径：按规则直连/代理/拒绝命中）。
       - ✅ 行语法按规范：`TYPE,ARG[,policy][,no-resolve][,extended-matching]`，policy = `DIRECT`/`PROXY`/`REJECT` 或**分组名**（`Policy::Named` 保留原名，不折叠成 PROXY——不把"我不知道的组"伪装成"走代理"）；别名按规范给的来（`IP-CIDR6`=`IP6-CIDR`、`DEST-IP`=`DST-IP`、`DEST-PORT`=`DST-PORT`、`HOST-SUFFIX`/`HOST-KEYWORD`）；`PROTOCOL` 与 `NETWORK` 是同一件事（TCP/UDP）。
       - ✅ 匹配语义：**第一条命中即答案**（顺序就是语义）；`DOMAIN-SUFFIX` **按标签边界**匹配（`example.com` 命中 `a.example.com`、**不**命中 `notexample.com`——裸 `ends_with` 正好会错在这里）；`DOMAIN-WILDCARD` 的 glob 覆盖整名（规范只记了关键字没记语义，所以把读法写进注释/文档/测试，而不是留给人猜）；CIDR 双栈（缺 `/len` 按 /32 或 /128）。

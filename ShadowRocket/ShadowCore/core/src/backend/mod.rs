@@ -88,6 +88,13 @@ pub struct Server {
     /// what makes it reachable. `direct` ignores it, because a direct connection has no node to reach.
     #[serde(default)]
     pub front: Option<front::Front>,
+    /// Which UDP-over-TCP framing the node wants (`uot=1|2`; the engine's `server.uot`).
+    ///
+    /// Zero means the node is not asked for datagrams at all: the two framing are not compatible
+    /// (`isUoTVersion2` is `isDatagram && uot == 2`), so a caller that guessed would send frames the
+    /// node reads as something else. `analysis/FORMATS_RECOVERED.md` §8 has both layouts.
+    #[serde(default)]
+    pub uot: u8,
 }
 
 impl Default for Server {
@@ -109,6 +116,7 @@ impl Default for Server {
             path: String::new(),
             ech: String::new(),
             front: None,
+            uot: 0,
         }
     }
 }

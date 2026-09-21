@@ -328,6 +328,24 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .ok_or_else(|| "ech needs a server= line first".to_string())?;
                 s.ech = v.trim().to_string();
             }
+            // uot=1|2 - which UDP-over-TCP framing this node wants (the engine's `server.uot`).
+            "uot" => {
+                let s = cfg
+                    .servers
+                    .last_mut()
+                    .ok_or_else(|| "uot needs a server= line first".to_string())?;
+                s.uot = match v.trim() {
+                    "0" | "off" => 0,
+                    "1" => 1,
+                    "2" => 2,
+                    other => {
+                        return Err(format!(
+                            "bad uot {other:?}: expected 1, 2 or off (the framings are not \
+                             interchangeable)"
+                        ))
+                    }
+                };
+            }
             // proxy=<host>:<port> - the hop every node is reached through.
             "proxy" => {
                 let (host, port) = v
@@ -805,6 +823,7 @@ mod tests {
                     path: String::new(),
                     ech: String::new(),
                     front: None,
+                    uot: 0,
                 },
             ],
         };

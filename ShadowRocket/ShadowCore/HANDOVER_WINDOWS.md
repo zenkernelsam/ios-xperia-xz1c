@@ -235,6 +235,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 #   rule=IP-CIDR,10.0.0.0/8,REJECT
 #   rule_file=extra.conf                     # 规则文件（相对配置文件解析），可 重复；先内联后文件
 #   # 节点级（每条作用于上面那条 server=）：node_name= / user= / obfs= / obfs_host= / path= / sni= / cert=
+#   uot=2                        # 这条节点的 UDP-over-TCP 帧法：1（默认，每帧带地址）/ 2（首帧带地址）；off = 不走 UoT
 #   # 分组（§6.20）：group=<名>,<类型>[,url=…] 与 member=<组>,<节点名>
 ```
 

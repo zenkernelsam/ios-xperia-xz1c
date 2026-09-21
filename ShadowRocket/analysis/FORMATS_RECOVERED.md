@@ -241,6 +241,6 @@ status：1 New / 2 Keep / 3（收到）/ 4 KeepAlive；metaLen 上限 0x200
 - **每会话一条 TCP 流**，没有 streamId 多路复用（只有 XUDP 带那个固定为 0 的 16-bit Mux Session ID）。
 - 当时查不到的：v1 头（0/1/2）的公开规范；`common/uot/uot.go` 已 404。引擎里另有 `isTrustTunnel` 分支（固定 36B 头、data@+37）未展开。
 
-**状态**：帧层已在 ShadowCore 实现（`core/src/uot.rs`：v1/v2 的写与读 + `Writer` 的首帧状态机，4 条单测钉字节布局、v2 的不对称、类型与长度拒绝）；**接进 UDP 数据面（每流一条 UoT 流 + fd 注册）尚未做**，所以现在“规则要求走代理的 UDP”仍是明确拒绝。
+**状态**：帧层已在 ShadowCore 实现（`core/src/uot.rs`：v1/v2 的写与读 + `Writer` 的首帧状态机，4 条单测钉字节布局、v2 的不对称、类型与长度拒绝）；**并已接进 UDP 数据面**（`udp_relay.rs` 的 `Carrier::Uot` 载每条流，`udp_entry.rs` 的 `send_proxied` 负责开流与续帧，`uot=` 选 v1/v2），所以“规则要求走代理的 UDP”现在**可用**而不是拒绝。
 
 *本节来自第三次以「只读、只汇报」为约束的 IDA 取证任务。*

@@ -179,6 +179,7 @@ fn main() {
             }),
             &cfg.named_servers(),
             backend,
+            srv.uot,
         );
     }
 
@@ -199,7 +200,8 @@ fn main() {
 }
 
 /// Run as a TUN proxy: packets arrive on the device, smoltcp terminates TCP,
-/// and each flow is relayed through the configured backend.
+/// and each flow is relayed through the configured backend. `uot` is the node's UDP-over-TCP
+/// framing, which a datagram a rule sends to the proxy is wrapped in.
 ///
 /// Never returns: the loop owns the device until the process is stopped.
 fn run_tun(
@@ -208,6 +210,8 @@ fn run_tun(
     groups: Vec<crate::group::Group>,
     nodes: &[(String, backend::Server)],
     backend: Arc<dyn backend::Backend>,
+    // The node's UDP-over-TCP framing, which a datagram a rule sends to the proxy is wrapped in.
+    uot: u8,
 ) -> ! {
     let dev = match tun::open(tun_cfg.unit) {
         Ok(d) => d,
@@ -285,6 +289,14 @@ fn run_tun(
             "control key {}: {e} - encrypted control messages will be refused",
             key_path.display()
         ),
+    }
+
+    // The node's UDP-over-TCP framing: what a datagram a rule sends to the proxy is wrapped in
+    // (`Server.uot`, and the layouts are in `analysis/FORMATS_RECOVERED.md` §8). Zero means the node
+    // was never asked for datagrams, and a proxied datagram is refused with that as the reason.
+    tunnel.set_uot(uot);
+    if uot != 0 {
+        println!("  udp over tcp: version {uot}");
     }
 
     if tun_cfg.control_plain {

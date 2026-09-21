@@ -49,6 +49,12 @@ const REJECT_TTL: u64 = 60;
 /// How many refusal reasons are kept, so the list cannot grow without bound.
 const MAX_REFUSALS: usize = 16;
 
+/// How long the first datagram of a proxied flow waits for its node.
+///
+/// Shorter than the TCP path's ten seconds on purpose: this dial happens on the tunnel's own thread, so
+/// a node that accepts and then says nothing would hold the rest of the stack's work with it. A datagram
+/// that cannot open its carrier is dropped anyway - UDP has nobody to tell.
+const UOT_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// What a reply on one flow has to look like.
 ///
 /// It is kept separately from the flow table because the flow key is the engine's -
@@ -100,13 +106,22 @@ pub struct Entry {
     /// test or a peer on this device. `tun_control=plain` is this kernel's own switch for saying so -
     /// the spec has no such field - and it is the only way an unencrypted message is acted on.
     plain_control: bool,
-    /// The channel key, when this device has one.
+    /// The control channel's key, when this device has one.
     ///
     /// The engine always has one (it makes it the first time it is needed and keeps it), so this is
     /// `Some` on a device whose key file exists and `None` only when the file could not be read or
     /// made - in which case a message in the envelope is refused with *that* reason rather than being
     /// answered from an unauthenticated guess.
     control_key: Option<Vec<u8>>,
+    /// The node a datagram goes through when a rule asks for the proxy.
+    ///
+    /// `None` on an entry nobody gave one, which is what a test without a node wants: a proxied
+    /// datagram is then refused with *that* as the reason instead of being sent direct, because a
+    /// direct send under a rule that says PROXY is a leak that looks like a working connection.
+    backend: Option<std::sync::Arc<dyn crate::backend::Backend>>,
+    /// Which UDP-over-TCP framing that node wants (`Server.uot`). Zero means it was never asked for
+    /// datagrams, so a proxied flow is refused by name rather than framed by a guess.
+    uot: u8,
     /// Why the last few datagrams could not be carried, so a caller sees a reason
     /// instead of only the absence of an answer.
     refusals: Vec<String>,
@@ -121,6 +136,10 @@ pub(crate) enum UdpPolicy {
     Direct,
     /// Nowhere, with the reason - which quotes the rule when a rule is what said so.
     Refuse(String),
+    /// Through the node, with the rule that said so. The datagram travels as a framed one over a
+    /// stream the node was asked for by name (`uot`), which is the shape §2.5's `backendXUDPPacket`
+    /// is about; what the reason carries is which rule wanted it, for a report.
+    Proxy(String),
 }
 
 impl Entry {
@@ -140,6 +159,8 @@ impl Entry {
             counters: std::sync::Arc::new(crate::usage::Counters::new()),
             plain_control: false,
             control_key: None,
+            backend: None,
+            uot: 0,
             refusals: Vec::new(),
         }
     }
@@ -159,6 +180,12 @@ impl Entry {
     /// field's note for what a missing key means.
     pub fn set_control_key(&mut self, key: Option<Vec<u8>>) {
         self.control_key = key;
+    }
+
+    /// Hand this entry the node a proxied datagram goes through, and the framing that node wants.
+    pub fn set_backend(&mut self, backend: std::sync::Arc<dyn crate::backend::Backend>, uot: u8) {
+        self.backend = Some(backend);
+        self.uot = uot;
     }
 
     /// Restrict the ports that may go out. An empty filter allows everything, which is
@@ -266,12 +293,75 @@ impl Entry {
                     "{} refused a UDP flow to {}:{}",
                     rule.line, dest.host, dest.port
                 )),
-                _ => UdpPolicy::Refuse(format!(
-                    "{} wants a UDP flow to {}:{} to go through the proxy, and no backend carries \
-                     UDP yet (a direct send would be sending it where the rule did not ask)",
+                // A rule wants this datagram to go through the proxy, so it needs a carrier: the node
+                // is asked for UDP over TCP by name (`uot::Version::address`, port zero - the engine's
+                // own way, §8.1) and the flow table frames every datagram after that.
+                _ => UdpPolicy::Proxy(format!(
+                    "{} sent a UDP flow to {}:{}",
                     rule.line, dest.host, dest.port
                 )),
             },
+        }
+    }
+
+    /// Send one datagram through the node, opening a UoT flow on first use.
+    ///
+    /// This is what a rule that says PROXY gets instead of a refusal. The node is asked for datagrams
+    /// the engine's own way: dial with the magic name and port zero (`FORMATS_RECOVERED.md` §8.1), then
+    /// every datagram is a frame on that stream. Two things are refused rather than guessed at - a node
+    /// that was never asked for UDP (`uot == 0`) and an entry with no node - because the framings are
+    /// not compatible and a direct send under a PROXY rule is the leak this path exists to avoid.
+    fn send_proxied(&mut self, dest: Destination, payload: &[u8], reply: Reply, rule: &str) {
+        // The order matters for the report: with no node at all, "there is no node" is the honest
+        // answer, and only a device that *has* one can be told its node was never asked for UDP.
+        let Some(backend) = self.backend.clone() else {
+            self.refuse(format!(
+                "{rule}, and this device has no node to carry it through"
+            ));
+            return;
+        };
+        if self.uot == 0 {
+            self.refuse(format!(
+                "{rule}, and this node was not asked for UDP (`uot=0`): the two framings are not \
+                 compatible, so framing one anyway would send bytes the node reads as something else"
+            ));
+            return;
+        }
+        let version = crate::uot::Version::from_setting(self.uot);
+        let now = self.now();
+        let key = dest.key();
+
+        // An open flow takes the datagram as it is: the stream is already there and the writer is the
+        // one that has to decide whether version two's first frame has gone out yet.
+        if self.relay.get(&key).is_some() {
+            match self.relay.send_frame(&key, payload, now) {
+                Ok(()) => {
+                    self.sessions.touch(dest, now);
+                    self.replies.insert(key, reply);
+                }
+                Err(e) => self.refuse(format!("{rule}: {e}")),
+            }
+            return;
+        }
+
+        // The first datagram for this flow: dial the node. The bound is short on purpose - this runs on
+        // the tunnel's own thread, so a node that accepts and says nothing would hold the stack's other
+        // work with it.
+        let target = format!("{}:{}", version.address(), crate::uot::PORT);
+        match backend.dial(&target, UOT_DIAL_TIMEOUT) {
+            Ok(stream) => match self
+                .relay
+                .send_through(dest.clone(), version, stream, payload, now)
+            {
+                Ok(_) => {
+                    self.sessions.touch(dest, now);
+                    self.replies.insert(key, reply);
+                }
+                Err(e) => self.refuse(format!("{rule}: {e}")),
+            },
+            Err(e) => self.refuse(format!(
+                "{rule}, and the node could not be reached for UDP: {e}"
+            )),
         }
     }
 
@@ -507,6 +597,19 @@ impl Claim for Entry {
                         // refused destination.
                         self.rejects.insert(&dest.key(), now);
                         self.refuse(reason);
+                    }
+                    UdpPolicy::Proxy(rule) => {
+                        self.send_proxied(
+                            dest,
+                            &payload,
+                            Reply {
+                                client,
+                                client_port,
+                                from,
+                                from_port,
+                            },
+                            &rule,
+                        );
                     }
                 }
                 true
@@ -810,13 +913,16 @@ mod tests {
         );
     }
 
-    /// A rule that wants a flow to go through the proxy is refused rather than sent direct.
+    /// A rule that wants a flow to go through the proxy is carried by the node as UoT - and when there
+    /// is no way to carry it, it is refused rather than sent direct.
     ///
-    /// This is the case that must not be "handled" by falling back: sending direct what a rule
-    /// said to proxy is a leak, and it looks exactly like a working connection. There is no UDP
-    /// transport behind a proxy here, so the honest answer is to say so.
+    /// This is the case that must not be "handled" by falling back: sending direct what a rule said to
+    /// proxy is a leak, and it looks exactly like a working connection. Both halves are pinned here -
+    /// a device with no node refuses and names the rule, and a node with no framing asked for refuses
+    /// too, because the two UoT framings are not interchangeable and guessing one sends bytes the node
+    /// reads as something else.
     #[test]
-    fn a_udp_flow_a_rule_wants_proxied_is_refused_rather_than_sent_direct() {
+    fn a_proxied_udp_flow_never_falls_back_to_direct() {
         let mut pool = FakeIp::default_range().expect("default");
         let addr = pool.assign("through.example", 60, 0).expect("assign");
         let mut e = Entry::new(pool, 53, None);
@@ -827,8 +933,126 @@ mod tests {
         let reason = e.refusals().join(" ");
         assert!(
             reason.contains("DOMAIN,through.example,PROXY")
-                && reason.contains("no backend carries"),
-            "the refusal names the rule and the missing transport: {reason}"
+                && reason.contains("no node to carry it through"),
+            "the refusal names the rule and what is missing: {reason}"
+        );
+
+        // With a node, but one that was never asked for UDP: refused by name rather than framed by a
+        // guess, and still nothing sent direct.
+        let backend = crate::backend::Registry::builtin()
+            .build(&crate::backend::Server {
+                kind: "direct".into(),
+                ..Default::default()
+            })
+            .expect("a backend");
+        let mut pool2 = FakeIp::default_range().expect("default");
+        let addr2 = pool2
+            .assign("through.example", 60, 0)
+            .expect("assign in this pool");
+        let mut e2 = Entry::new(pool2, 53, None);
+        e2.set_rules(crate::rules::Rules::parse("DOMAIN,through.example,PROXY\n").expect("rules"));
+        e2.set_backend(std::sync::Arc::from(backend), 0);
+        assert!(e2.claim(&from_client(addr2, 443, b"quic")));
+        assert_eq!(e2.flows(), 0, "still nothing sent");
+        assert!(
+            e2.refusals().iter().any(|r| r.contains("uot=0")),
+            "got: {:?}",
+            e2.refusals()
+        );
+    }
+
+    /// A backend that answers with a stream to a local listener, so the proxied path can be driven
+    /// without a node: what it is asked for is the magic name, and what it returns is the connection.
+    struct FakeNode {
+        at: std::net::SocketAddr,
+    }
+
+    impl crate::backend::Backend for FakeNode {
+        fn name(&self) -> &str {
+            "fake-uoT-node"
+        }
+        fn dial(
+            &self,
+            _target: &str,
+            timeout: std::time::Duration,
+        ) -> std::io::Result<Box<dyn crate::io_util::Stream>> {
+            let socket = std::net::TcpStream::connect_timeout(&self.at, timeout)?;
+            Ok(Box::new(crate::io_util::TcpStreamBox(socket)))
+        }
+    }
+
+    /// A datagram a rule sends to the proxy goes out as a UoT frame, and the frame that comes back
+    /// becomes a datagram to the client.
+    ///
+    /// The whole proxied path in one test: the entry asks the node for UDP over TCP by name (which is
+    /// what the fake asserts, byte for byte), frames the datagram, and turns the node's reply frame into
+    /// a datagram addressed back to the client's own port.
+    #[test]
+    fn a_proxied_datagram_is_framed_and_its_reply_becomes_a_datagram() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let at = listener.local_addr().expect("addr");
+        let node = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("the entry dials");
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("timeout");
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 128];
+            let n = sock.read(&mut buf).expect("the first frame");
+            seen.extend_from_slice(&buf[..n]);
+            // Answer with one version-two frame.
+            sock.write_all(&[0x00, 0x04, b'p', b'o', b'n', b'g'])
+                .expect("write");
+            sock.flush().expect("flush");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            seen
+        });
+
+        let mut pool = FakeIp::default_range().expect("default");
+        let addr = pool.assign("through.example", 60, 0).expect("assign");
+        let mut e = Entry::new(pool, 53, None);
+        e.set_rules(crate::rules::Rules::parse("DOMAIN,through.example,PROXY\n").expect("rules"));
+        e.set_backend(std::sync::Arc::new(FakeNode { at }), 2);
+
+        assert!(e.claim(&from_client(addr, 443, b"ping")));
+        assert_eq!(e.flows(), 1, "the flow is open");
+        assert!(
+            e.refusals().is_empty(),
+            "a proxied datagram is carried, not refused: {:?}",
+            e.refusals()
+        );
+
+        // What the node saw: version two's first frame, with the destination's own name and port.
+        let seen = node.join().expect("the node thread");
+        assert_eq!(seen[0], 0x01, "the version-two marker");
+        assert_eq!(&seen[1..3], &[0x03, 15], "a name of fifteen bytes");
+        assert_eq!(&seen[3..18], b"through.example");
+        assert_eq!(
+            &seen[18..20],
+            &443u16.to_be_bytes(),
+            "the port the client asked for"
+        );
+        assert_eq!(
+            &seen[20..],
+            &[0x00, 0x04, b'p', b'i', b'n', b'g'],
+            "and the datagram"
+        );
+
+        // What came back became a datagram to the client, on the port it came from.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut replies = Vec::new();
+        while replies.is_empty() && std::time::Instant::now() < deadline {
+            e.service();
+            replies = e.take_replies();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(replies.len(), 1, "one datagram back");
+        let parsed = udp_packet::parse(&replies[0]).expect("a datagram");
+        assert_eq!(parsed.payload, b"pong");
+        assert_eq!(
+            parsed.dport, 40000,
+            "back to the client's own source port, not the destination's"
         );
     }
 

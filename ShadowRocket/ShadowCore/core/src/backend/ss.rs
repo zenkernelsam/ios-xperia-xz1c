@@ -637,6 +637,7 @@ mod tests {
             path: String::new(),
             ech: String::new(),
             front: None,
+            uot: 0,
         }
     }
 
