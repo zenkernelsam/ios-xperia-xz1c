@@ -16,7 +16,7 @@ use super::{Backend, Server};
 use crate::backend::vless_enc;
 use crate::io_util::{Stream, TcpStreamBox};
 use crate::tls;
-use crate::vmess::{self, Chunked, Keys, RESP_LEN_RECORD};
+use crate::vmess::{self, Chunked, Keys, CMD_MUX, CMD_TCP, RESP_LEN_RECORD};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +48,16 @@ fn now_secs() -> i64 {
 /// it. TLS is opened here rather than later so the handshake is complete before
 /// the relay can hand the stream to a poll loop, which is the same contract the
 /// Trojan backend keeps.
+/// Whether a dial target is the XUDP name rather than a destination.
+///
+/// A datagram flow is asked for by dialling `v1.mux.cool:666` (`crate::xudp`), which is the same trick the
+/// UoT framings use with their own name: the caller says what it wants by the name it dials, and the
+/// backend is what has to notice. What differs is the command byte - `Mux` rather than `TCP` - and
+/// without that the node would try to open a *connection* to a name that is not an address.
+fn xudp_target(target: &str) -> bool {
+    target.starts_with(crate::xudp::MAGIC)
+}
+
 fn open_socket(srv: &Server, timeout: Duration) -> io::Result<Box<dyn Stream>> {
     let tcp = crate::backend::connect_to_node(srv.front.as_ref(), &srv.host, srv.port, timeout)?;
     tcp.set_nodelay(true).ok();
@@ -166,8 +176,13 @@ impl Backend for Vmess {
     }
 
     fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>> {
+        let command = if xudp_target(target) {
+            CMD_MUX
+        } else {
+            CMD_TCP
+        };
         let (head, keys) =
-            vmess::request_header(&self.uuid, target, now_secs()).map_err(invalid)?;
+            vmess::request_header_with(&self.uuid, target, now_secs(), command).map_err(invalid)?;
         let mut inner = open_socket(&self.srv, timeout)?;
         // The header is the first thing on the wire, and the body's first chunk
         // follows it without a gap - which is what the author's
@@ -194,7 +209,12 @@ impl Backend for Vless {
     }
 
     fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>> {
-        let head = crate::vless::request_head(&self.uuid, target).map_err(invalid)?;
+        let command = if xudp_target(target) {
+            CMD_MUX
+        } else {
+            CMD_TCP
+        };
+        let head = crate::vless::request_head_with(&self.uuid, target, command).map_err(invalid)?;
         let inner = open_socket(&self.srv, timeout)?;
         // The encryption handshake runs *before* the VLESS head, which is the whole point of the
         // layer: what the head carries - the uuid and the target - is what it hides.

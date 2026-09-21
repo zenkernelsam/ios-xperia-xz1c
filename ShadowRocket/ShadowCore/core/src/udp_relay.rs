@@ -11,13 +11,11 @@
 //! they are non-blocking with a descriptor to hand out, so the same poll loop that
 //! drives a flow's TCP side can drive this side too instead of blocking on one flow
 //! while the rest of the tunnel waits.
-//!
-//! What is not here: the relay framing **was** the gap this file documented, and it is half closed. The
-//! framings a node expects were recovered (`analysis/FORMATS_RECOVERED.md` §8) and implemented in
-//! `crate::uot`; a flow whose rule sends it to a proxy therefore carries framed datagrams over a
-//! *stream* instead of a socket, which is what `Carrier::Uot` is. What is still missing is the other
-//! end: `udp_entry` refuses a proxied flow, because dialling a node for it is the caller's job and it
-//! has no backend to dial with yet.
+//! What is not here: nothing about the framings themselves - both of the engine's answers to "UDP to a
+//! node" are carried here. A flow whose rule sends it to a proxy carries framed datagrams over a
+//! *stream* instead of a socket: the UoT framings that SS, AnyTLS and HTTP2 use, or XUDP, which VMess
+//! and VLESS use (`analysis/FORMATS_RECOVERED.md` §8). They differ in every byte and in nothing this
+//! file does, which is why `Carrier::Framed` holds a [`Framer`] rather than a version.
 
 use crate::io_util::Stream;
 use crate::udp::Destination;
@@ -36,12 +34,67 @@ use std::os::fd::AsRawFd;
 /// framings in `FORMATS_RECOVERED.md` §8) - and a stream needs three things a socket does not: a
 /// queue for what it would not take yet, a buffer for what has been read and not parsed, and the
 /// writer that remembers whether version two's odd first frame has gone out.
-enum Carrier {
-    Socket(UdpSocket),
+/// Which framing a framed carrier speaks.
+///
+/// Two, because the engine has two answers to "UDP to a node": the UoT framings, and XUDP. They differ
+/// in every byte and in nothing the flow table cares about, which is why the carrier holds a framer
+/// rather than a version.
+pub enum Framer {
     Uot {
-        stream: Box<dyn Stream>,
         version: crate::uot::Version,
         writer: crate::uot::Writer,
+    },
+    Xudp {
+        writer: crate::xudp::Writer,
+    },
+}
+
+impl Framer {
+    /// One datagram, framed. `target` is the UoT arm's - every frame there carries the address - while
+    /// the XUDP arm's writer already holds it, because that framing names a destination once.
+    fn frame(&mut self, target: &crate::uot::Target, payload: &[u8]) -> Result<Vec<u8>, String> {
+        match self {
+            Framer::Uot { writer, .. } => writer.frame(target, payload),
+            Framer::Xudp { writer } => writer.frame(payload),
+        }
+    }
+
+    /// Every whole datagram in `bytes`, and how many bytes they took.
+    fn parse(&mut self, bytes: &[u8]) -> Result<(Vec<Vec<u8>>, usize), String> {
+        match self {
+            Framer::Uot { version, .. } => {
+                let mut datagrams = Vec::new();
+                let mut at = 0usize;
+                loop {
+                    let parsed = match version {
+                        crate::uot::Version::V1 => crate::uot::parse_v1(&bytes[at..]),
+                        crate::uot::Version::V2 => crate::uot::parse_v2(&bytes[at..]),
+                    }?;
+                    match parsed {
+                        crate::uot::Parsed::NeedMore => return Ok((datagrams, at)),
+                        crate::uot::Parsed::Frame(datagram, used) => {
+                            datagrams.push(datagram.payload);
+                            at += used;
+                        }
+                    }
+                }
+            }
+            Framer::Xudp { .. } => {
+                let (frames, used) = crate::xudp::parse_all(bytes)?;
+                Ok((
+                    frames.into_iter().map(|frame| frame.payload).collect(),
+                    used,
+                ))
+            }
+        }
+    }
+}
+
+enum Carrier {
+    Socket(UdpSocket),
+    Framed {
+        stream: Box<dyn Stream>,
+        framer: Framer,
         /// Framed bytes the stream has not taken yet.
         out: Vec<u8>,
         out_off: usize,
@@ -118,9 +171,9 @@ impl Relay {
                     .send(payload)
                     .map_err(|e| format!("cannot send to {at}: {e}"))?;
             }
-            // A datagram to a UoT flow that has not opened one is a caller error rather than
+            // A datagram to a framed flow that has not opened one is a caller error rather than
             // something to guess at: the stream is what decides the framing and the destination.
-            Carrier::Uot { .. } => {
+            Carrier::Framed { .. } => {
                 return Err(format!(
                     "the flow to {at} carries framed datagrams; send through its stream"
                 ))
@@ -139,7 +192,7 @@ impl Relay {
     pub fn send_through(
         &mut self,
         destination: Destination,
-        version: crate::uot::Version,
+        framer: Framer,
         stream: Box<dyn Stream>,
         payload: &[u8],
         now: u64,
@@ -150,14 +203,12 @@ impl Relay {
             stream
                 .set_nonblocking(true)
                 .map_err(|e| format!("cannot make the flow's stream non-blocking: {e}"))?;
-            let target = crate::uot::Target::new(&destination.host, destination.port);
             self.flows.insert(
                 key.clone(),
                 Flow {
-                    carrier: Carrier::Uot {
+                    carrier: Carrier::Framed {
                         stream,
-                        version,
-                        writer: crate::uot::Writer::new(version, target),
+                        framer,
                         out: Vec::new(),
                         out_off: 0,
                         inbox: Vec::new(),
@@ -175,15 +226,15 @@ impl Relay {
         let port = flow.destination.port;
         let target = crate::uot::Target::new(&host, port);
         let frame = {
-            let Carrier::Uot { writer, .. } = &mut flow.carrier else {
-                return Err(format!("the flow to {key} is not a UoT flow"));
+            let Carrier::Framed { framer, .. } = &mut flow.carrier else {
+                return Err(format!("the flow to {key} is not a framed flow"));
             };
-            writer.frame(&target, payload)?
+            framer.frame(&target, payload)?
         };
-        if let Carrier::Uot { out, .. } = &mut flow.carrier {
+        if let Carrier::Framed { out, .. } = &mut flow.carrier {
             out.extend_from_slice(&frame);
         }
-        Self::flush_uot(&mut flow.carrier)?;
+        Self::flush_framed(&mut flow.carrier)?;
         Ok(opened)
     }
 
@@ -200,20 +251,20 @@ impl Relay {
         let port = flow.destination.port;
         let target = crate::uot::Target::new(&host, port);
         let frame = {
-            let Carrier::Uot { writer, .. } = &mut flow.carrier else {
-                return Err(format!("the flow to {key} is not a UoT flow"));
+            let Carrier::Framed { framer, .. } = &mut flow.carrier else {
+                return Err(format!("the flow to {key} is not a framed flow"));
             };
-            writer.frame(&target, payload)?
+            framer.frame(&target, payload)?
         };
-        if let Carrier::Uot { out, .. } = &mut flow.carrier {
+        if let Carrier::Framed { out, .. } = &mut flow.carrier {
             out.extend_from_slice(&frame);
         }
-        Self::flush_uot(&mut flow.carrier)
+        Self::flush_framed(&mut flow.carrier)
     }
 
     /// Push whatever the stream would not take last time.
-    fn flush_uot(carrier: &mut Carrier) -> Result<(), String> {
-        let Carrier::Uot {
+    fn flush_framed(carrier: &mut Carrier) -> Result<(), String> {
+        let Carrier::Framed {
             stream,
             out,
             out_off,
@@ -250,8 +301,8 @@ impl Relay {
                 flow.last_active = now;
                 Ok(Some(n))
             }
-            Carrier::Uot { .. } => {
-                let datagram = Self::next_uot(&mut flow.carrier)?;
+            Carrier::Framed { .. } => {
+                let datagram = Self::next_framed(&mut flow.carrier)?;
                 let Some(datagram) = datagram else {
                     // Nothing whole yet: the caller's poll loop waits for more, which is what
                     // `WouldBlock` means here - the same answer a socket with an empty queue gives.
@@ -274,13 +325,13 @@ impl Relay {
         }
     }
 
-    /// The next whole datagram out of a UoT flow, reading more from the stream when the inbox has no
+    /// The next whole datagram out of a framed flow, reading more from the stream when the inbox has no
     /// whole frame in it.
-    fn next_uot(carrier: &mut Carrier) -> io::Result<Option<Vec<u8>>> {
-        Self::flush_uot(carrier).map_err(io::Error::other)?;
-        let Carrier::Uot {
+    fn next_framed(carrier: &mut Carrier) -> io::Result<Option<Vec<u8>>> {
+        Self::flush_framed(carrier).map_err(io::Error::other)?;
+        let Carrier::Framed {
             stream,
-            version,
+            framer,
             inbox,
             ready,
             ..
@@ -292,28 +343,17 @@ impl Relay {
             if let Some(datagram) = ready.pop_front() {
                 return Ok(Some(datagram));
             }
-            // Parse everything the buffer already holds before asking the stream for more: one read
-            // can carry several datagrams, and they all belong to this flow.
-            let mut at = 0usize;
-            loop {
-                let parsed = match version {
-                    crate::uot::Version::V1 => crate::uot::parse_v1(&inbox[at..]),
-                    crate::uot::Version::V2 => crate::uot::parse_v2(&inbox[at..]),
-                }
+            // Parse everything the buffer already holds before asking the stream for more: one read can
+            // carry several datagrams, and they all belong to this flow.
+            let (datagrams, used) = framer
+                .parse(inbox)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                match parsed {
-                    crate::uot::Parsed::NeedMore => break,
-                    crate::uot::Parsed::Frame(datagram, used) => {
-                        ready.push_back(datagram.payload);
-                        at += used;
-                    }
-                }
+            if used > 0 {
+                inbox.drain(..used);
             }
-            if at > 0 {
-                inbox.drain(..at);
-                if let Some(datagram) = ready.pop_front() {
-                    return Ok(Some(datagram));
-                }
+            ready.extend(datagrams);
+            if let Some(datagram) = ready.pop_front() {
+                return Ok(Some(datagram));
             }
             let mut chunk = [0u8; 8192];
             match stream.read(&mut chunk) {
@@ -342,7 +382,7 @@ impl Relay {
         let flow = self.flows.get(key)?;
         match &flow.carrier {
             Carrier::Socket(socket) => Some(socket.as_raw_fd()),
-            Carrier::Uot { stream, .. } => stream.raw_fd(),
+            Carrier::Framed { stream, .. } => stream.raw_fd(),
         }
     }
 
@@ -533,7 +573,13 @@ mod tests {
             relay
                 .send_through(
                     d.clone(),
-                    crate::uot::Version::V2,
+                    crate::udp_relay::Framer::Uot {
+                        version: crate::uot::Version::V2,
+                        writer: crate::uot::Writer::new(
+                            crate::uot::Version::V2,
+                            crate::uot::Target::new("dns.example", 53),
+                        ),
+                    },
                     Box::new(crate::io_util::TcpStreamBox(client)),
                     b"one",
                     0,
@@ -562,7 +608,13 @@ mod tests {
             !relay
                 .send_through(
                     d.clone(),
-                    crate::uot::Version::V2,
+                    crate::udp_relay::Framer::Uot {
+                        version: crate::uot::Version::V2,
+                        writer: crate::uot::Writer::new(
+                            crate::uot::Version::V2,
+                            crate::uot::Target::new("dns.example", 53),
+                        ),
+                    },
                     Box::new(crate::io_util::TcpStreamBox(
                         std::net::TcpStream::connect(at).expect("connect")
                     )),

@@ -237,6 +237,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 #   rule_file=extra.conf                     # 规则文件（相对配置文件解析），可 重复；先内联后文件
 #   # 节点级（每条作用于上面那条 server=）：node_name= / user= / obfs= / obfs_host= / path= / sni= / cert=
 #   uot=2                        # 这条节点的 UDP-over-TCP 帧法：1（默认，每帧带地址）/ 2（首帧带地址）；off = 不走 UoT
+#   udp=3                        # XUDP（VMess/VLESS 的 datagram，由 `core/src/xudp.rs` 编码；节点用 `v1.mux.cool:666` + `Mux` 命令被要求）；JSON 名 "udp"；只允许 VLESS/Vmess
 #   encryption=mlkem768x25519plus.native.1rtt.<key>   # VLESS Encryption（§6.2 更正版）；JSON 名 "encryption"；空 = 明文 VLESS
 #   script=/path/backend.lua     # type=Lua：协议由这个脚本实现（§3.5），由 `core/src/backend/lua_backend.rs` 驱动五个 wa_lua_* 钩子；JSON 名 "script"
 #   # 分组（§6.20）：group=<名>,<类型>[,url=…] 与 member=<组>,<节点名>

@@ -104,6 +104,12 @@ pub struct Server {
     /// is refused where the backend is built rather than at the first byte of a flow.
     #[serde(default)]
     pub encryption: String,
+    /// Which datagram framing the node was asked for (`udp=3` is XUDP, the engine's `supportsXudp`).
+    ///
+    /// Zero means it was never asked for datagrams at all: the framings are not interchangeable, so a
+    /// caller that guessed would write bytes the node reads as something else.
+    #[serde(default)]
+    pub udp: u8,
     /// The Lua script that implements this node's protocol (`script=`, `type=Lua`).
     ///
     /// The engine keeps the same thing on its own node description and reaches `DLWLuaBackend` through
@@ -135,6 +141,7 @@ impl Default for Server {
             front: None,
             uot: 0,
             encryption: String::new(),
+            udp: 0,
             script: String::new(),
         }
     }

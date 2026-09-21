@@ -168,6 +168,8 @@ pub struct Tunnel<D: TunDevice> {
     /// Which UDP-over-TCP framing the node wants (`Server.uot`), for the datagrams a rule sends to the
     /// proxy. Zero means the node was never asked for datagrams, and a proxied datagram is refused.
     uot: u8,
+    /// Which datagram framing the node was asked for (`Server.udp`; 3 is XUDP).
+    datagram: u8,
     /// The rules, once a caller has loaded them.
     ///
     /// The engine consults `DLWRuleManager` per connection and per query; this path makes one
@@ -210,6 +212,7 @@ impl<D: TunDevice> Tunnel<D> {
             plain_control: false,
             control_key: None,
             uot: 0,
+            datagram: 0,
             rules: None,
             direct: crate::backend::Registry::builtin()
                 .build(&crate::backend::Server {
@@ -313,7 +316,7 @@ impl<D: TunDevice> Tunnel<D> {
             entry.set_control_key(self.control_key.clone());
             // The UDP entry needs the node too: a datagram a rule sends to the proxy travels as UoT
             // frames on a stream from that node (`udp_entry::Entry::set_backend`).
-            entry.set_backend(Arc::clone(&self.backend), self.uot);
+            entry.set_backend(Arc::clone(&self.backend), self.uot, self.datagram);
         }
         self.net
             .set_claim(Box::new(SharedEntry(std::sync::Arc::clone(&shared))));
@@ -500,11 +503,12 @@ impl<D: TunDevice> Tunnel<D> {
     /// The node's UDP-over-TCP framing (`Server.uot`), which is what a datagram a rule sends to the
     /// proxy is framed with. Set before the UDP entry is installed or after; either way it is the same
     /// entry that reads it.
-    pub fn set_uot(&mut self, uot: u8) {
+    pub fn set_uot(&mut self, uot: u8, udp: u8) {
         self.uot = uot;
-        if let Some(udp) = self.udp.as_ref() {
-            if let Ok(mut entry) = udp.lock() {
-                entry.set_backend(Arc::clone(&self.backend), uot);
+        self.datagram = udp;
+        if let Some(holder) = self.udp.as_ref() {
+            if let Ok(mut entry) = holder.lock() {
+                entry.set_backend(Arc::clone(&self.backend), uot, udp);
             }
         }
     }
@@ -1338,6 +1342,7 @@ mod tests {
                     front: None,
                     uot: 0,
                     encryption: String::new(),
+                    udp: 0,
                     script: String::new(),
                 })
                 .expect("Shadowsocks backend"),
@@ -1440,6 +1445,7 @@ mod tests {
                             front: None,
                             uot: 0,
                             encryption: String::new(),
+                            udp: 0,
                             script: String::new(),
                         })
                         .expect("Shadowsocks backend"),
@@ -1606,6 +1612,7 @@ mod tests {
                             front: None,
                             uot: 0,
                             encryption: String::new(),
+                            udp: 0,
                             script: String::new(),
                         })
                         .expect("Shadowsocks backend"),
@@ -1740,6 +1747,7 @@ mod tests {
                     front: None,
                     uot: 0,
                     encryption: String::new(),
+                    udp: 0,
                     script: String::new(),
                 })
                 .expect("Shadowsocks backend"),

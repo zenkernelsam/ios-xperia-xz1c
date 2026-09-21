@@ -639,6 +639,7 @@ mod tests {
             front: None,
             uot: 0,
             encryption: String::new(),
+            udp: 0,
             script: String::new(),
         }
     }

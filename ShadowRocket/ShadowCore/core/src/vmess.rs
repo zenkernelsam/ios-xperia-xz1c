@@ -44,6 +44,10 @@ pub mod salt {
 pub const VERSION: u8 = 1;
 /// The command byte both protocols use for a TCP flow.
 pub const CMD_TCP: u8 = 0x01;
+
+/// `Mux`: the command a datagram flow is asked for with. Xray's `RequestCommandMux`, which is what a
+/// request for `v1.mux.cool:666` carries - see `crate::xudp`.
+pub const CMD_MUX: u8 = 0x03;
 /// Security numbering for the header's low nibble.
 pub const SEC_AES128_GCM: u8 = 3;
 /// Option bit 0: chunk-stream framing. The bits that ask for length masking and
@@ -314,6 +318,16 @@ pub fn request_header(
     target: &str,
     unix_secs: i64,
 ) -> Result<(Vec<u8>, Keys), String> {
+    request_header_with(uuid, target, unix_secs, CMD_TCP)
+}
+
+/// The same header with the command chosen: `Mux` asks for datagrams rather than a connection.
+pub fn request_header_with(
+    uuid: &[u8; 16],
+    target: &str,
+    unix_secs: i64,
+    command: u8,
+) -> Result<(Vec<u8>, Keys), String> {
     let (addr, port) = addr_and_port(target)?;
 
     let mut body_iv = [0u8; 16];
@@ -337,7 +351,7 @@ pub fn request_header(
     plain.push(OPT_CHUNK_STREAM);
     plain.push(((pad_len as u8) << 4) | SEC_AES128_GCM);
     plain.push(0);
-    plain.push(CMD_TCP);
+    plain.push(command);
     // Port before address, as the format's own field table lists it. Getting this
     // backwards does not fail loudly: the node reads two bytes as a port, finds an
     // address family it does not know, and the checksum window lands two bytes off,

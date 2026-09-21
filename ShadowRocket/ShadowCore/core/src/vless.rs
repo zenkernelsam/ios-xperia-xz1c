@@ -27,12 +27,18 @@ pub const VERSION: u8 = 0;
 /// first thing an independent node rejected here, which is why the two halves come
 /// back separated from the shared encoder rather than as one blob.
 pub fn request_head(uuid: &[u8; 16], target: &str) -> Result<Vec<u8>, String> {
+    request_head_with(uuid, target, CMD_TCP)
+}
+
+/// The same head with the command chosen: `Mux` is what asks a node for datagrams (`crate::xudp`), and
+/// it is the only other command this kernel writes.
+pub fn request_head_with(uuid: &[u8; 16], target: &str, command: u8) -> Result<Vec<u8>, String> {
     let (addr, port) = addr_and_port(target)?;
     let mut out = Vec::with_capacity(1 + 16 + 1 + 1 + 2 + addr.len());
     out.push(VERSION);
     out.extend_from_slice(uuid);
     out.push(0); // the addons block is empty, which is what the length byte says
-    out.push(CMD_TCP);
+    out.push(command);
     out.extend_from_slice(&port);
     out.extend_from_slice(&addr);
     Ok(out)
@@ -48,6 +54,25 @@ pub fn response_head_len(addons_len: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The other command this head can carry: `Mux` is how a datagram flow is asked for (`crate::xudp`),
+    /// and it is the only byte that differs from a connection's head - which is what makes the name and
+    /// the command together the request rather than either alone.
+    #[test]
+    fn a_datagram_head_carries_the_mux_command() {
+        let head =
+            request_head_with(&UUID, "v1.mux.cool:666", crate::vmess::CMD_MUX).expect("head");
+        assert_eq!(head[18], crate::vmess::CMD_MUX);
+        assert_eq!(&head[19..21], &[0x02, 0x9a], "666, before the address");
+        assert_eq!(head[21], 2, "a domain is 2 here");
+        assert_eq!(head[22], 11);
+        assert_eq!(&head[23..34], b"v1.mux.cool");
+        assert_eq!(
+            request_head(&UUID, "example.com:443").expect("head")[18],
+            CMD_TCP,
+            "and a connection's head is unchanged"
+        );
+    }
 
     const UUID: [u8; 16] = [
         0xde, 0x30, 0x5d, 0x54, 0x75, 0xb4, 0x43, 0x1b, 0xad, 0xb2, 0xeb, 0x6b, 0x9e, 0x54, 0x60,

@@ -99,6 +99,9 @@
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
   `analysis/FORMATS_RECOVERED.md` §8——顺带挖到 **XUDP 与 Xray 的 `common/xudp` 逐字节一致**），
+  ✅ **XUDP 已实现并接进数据面（本轮）**：`core/src/xudp.rs`（session id/status/option/network/**端口在地址之前**/New 才带的 globalId/长度，8 条单测）；
+  载体与 UoT 共用（`Carrier::Framed` + `Framer{Uot,Xudp}`），选择在 `udp_entry::datagram_framing`；节点用 `v1.mux.cool:666` + `Mux` 命令被要求，
+  配置 `udp=3` 并在读配置时拉上引擎的谓词（`supportsXudp = udp==3 && type∈{VLESS,Vmess}`）。⚠️ 仍未验：与真实 Xray 的 XUDP 互通段。
   载体是 `udp_relay.rs` 的 `Carrier::{Socket,Uot}`（每流一条流，写队列 + 收侧切帧 + 多数据报排队），
   规则要求走代理的 UDP 因此从“明确拒绝”变成**可用**：`udp_entry.rs` 的 `UdpPolicy::Proxy` → `send_proxied`
   先查已开流再 `backend.dial("sp[.v2].udp-over-tcp.arpa:0")`，握手换名 + `uot=` 决定 v1/v2（两种帧法不兼容）。

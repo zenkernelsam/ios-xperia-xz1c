@@ -122,6 +122,12 @@ pub struct Entry {
     /// Which UDP-over-TCP framing that node wants (`Server.uot`). Zero means it was never asked for
     /// datagrams, so a proxied flow is refused by name rather than framed by a guess.
     uot: u8,
+    /// Which datagram framing the node was asked for (`Server.udp`; 3 is XUDP, the engine's
+    /// `supportsXudp`). Zero means UoT is the only thing it could be, and `uot == 0` then refuses.
+    udp: u8,
+    /// The engine's global counter for the id a XUDP `New` frame carries: monotone, and not a hash of
+    /// anything, which is what its own writer uses.
+    global_ids: u64,
     /// Why the last few datagrams could not be carried, so a caller sees a reason
     /// instead of only the absence of an answer.
     refusals: Vec<String>,
@@ -161,6 +167,8 @@ impl Entry {
             control_key: None,
             backend: None,
             uot: 0,
+            udp: 0,
+            global_ids: 0,
             refusals: Vec::new(),
         }
     }
@@ -183,9 +191,15 @@ impl Entry {
     }
 
     /// Hand this entry the node a proxied datagram goes through, and the framing that node wants.
-    pub fn set_backend(&mut self, backend: std::sync::Arc<dyn crate::backend::Backend>, uot: u8) {
+    pub fn set_backend(
+        &mut self,
+        backend: std::sync::Arc<dyn crate::backend::Backend>,
+        uot: u8,
+        udp: u8,
+    ) {
         self.backend = Some(backend);
         self.uot = uot;
+        self.udp = udp;
     }
 
     /// Restrict the ports that may go out. An empty filter allows everything, which is
@@ -311,6 +325,39 @@ impl Entry {
     /// every datagram is a frame on that stream. Two things are refused rather than guessed at - a node
     /// that was never asked for UDP (`uot == 0`) and an entry with no node - because the framings are
     /// not compatible and a direct send under a PROXY rule is the leak this path exists to avoid.
+    /// Which name to ask the node for, and which framing to write to it.
+    ///
+    /// The node's own settings decide, exactly as the engine's do: `udp == 3` is XUDP (and a config only
+    /// allows that on VLESS or Vmess), otherwise `uot` picks one of the two UoT framings.
+    fn datagram_framing(&mut self, dest: &Destination) -> (String, crate::udp_relay::Framer) {
+        if self.udp == 3 {
+            // `v1.mux.cool` and port 666 are what ask for XUDP rather than a connection: the port is the
+            // discriminator, and the id is the engine's own monotone counter rather than a hash.
+            self.global_ids = self.global_ids.wrapping_add(1);
+            (
+                format!("{}:{}", crate::xudp::MAGIC, crate::xudp::MAGIC_PORT),
+                crate::udp_relay::Framer::Xudp {
+                    writer: crate::xudp::Writer::new(
+                        crate::xudp::Target::new(&dest.host, dest.port),
+                        self.global_ids,
+                    ),
+                },
+            )
+        } else {
+            let version = crate::uot::Version::from_setting(self.uot);
+            (
+                format!("{}:{}", version.address(), crate::uot::PORT),
+                crate::udp_relay::Framer::Uot {
+                    version,
+                    writer: crate::uot::Writer::new(
+                        version,
+                        crate::uot::Target::new(&dest.host, dest.port),
+                    ),
+                },
+            )
+        }
+    }
+
     fn send_proxied(&mut self, dest: Destination, payload: &[u8], reply: Reply, rule: &str) {
         // The order matters for the report: with no node at all, "there is no node" is the honest
         // answer, and only a device that *has* one can be told its node was never asked for UDP.
@@ -320,14 +367,15 @@ impl Entry {
             ));
             return;
         };
-        if self.uot == 0 {
+        if self.uot == 0 && self.udp != 3 {
             self.refuse(format!(
-                "{rule}, and this node was not asked for UDP (`uot=0`): the two framings are not \
-                 compatible, so framing one anyway would send bytes the node reads as something else"
+                "{rule}, and this node was not asked for UDP (neither `uot=` nor `udp=3`): the framings \
+                 are not compatible, so writing one anyway would send bytes the node reads as something \
+                 else"
             ));
             return;
         }
-        let version = crate::uot::Version::from_setting(self.uot);
+        let (target, framer) = self.datagram_framing(&dest);
         let now = self.now();
         let key = dest.key();
 
@@ -347,11 +395,10 @@ impl Entry {
         // The first datagram for this flow: dial the node. The bound is short on purpose - this runs on
         // the tunnel's own thread, so a node that accepts and says nothing would hold the stack's other
         // work with it.
-        let target = format!("{}:{}", version.address(), crate::uot::PORT);
         match backend.dial(&target, UOT_DIAL_TIMEOUT) {
             Ok(stream) => match self
                 .relay
-                .send_through(dest.clone(), version, stream, payload, now)
+                .send_through(dest.clone(), framer, stream, payload, now)
             {
                 Ok(_) => {
                     self.sessions.touch(dest, now);
@@ -951,11 +998,11 @@ mod tests {
             .expect("assign in this pool");
         let mut e2 = Entry::new(pool2, 53, None);
         e2.set_rules(crate::rules::Rules::parse("DOMAIN,through.example,PROXY\n").expect("rules"));
-        e2.set_backend(std::sync::Arc::from(backend), 0);
+        e2.set_backend(std::sync::Arc::from(backend), 0, 0);
         assert!(e2.claim(&from_client(addr2, 443, b"quic")));
         assert_eq!(e2.flows(), 0, "still nothing sent");
         assert!(
-            e2.refusals().iter().any(|r| r.contains("uot=0")),
+            e2.refusals().iter().any(|r| r.contains("uot=")),
             "got: {:?}",
             e2.refusals()
         );
@@ -1013,7 +1060,7 @@ mod tests {
         let addr = pool.assign("through.example", 60, 0).expect("assign");
         let mut e = Entry::new(pool, 53, None);
         e.set_rules(crate::rules::Rules::parse("DOMAIN,through.example,PROXY\n").expect("rules"));
-        e.set_backend(std::sync::Arc::new(FakeNode { at }), 2);
+        e.set_backend(std::sync::Arc::new(FakeNode { at }), 2, 0);
 
         assert!(e.claim(&from_client(addr, 443, b"ping")));
         assert_eq!(e.flows(), 1, "the flow is open");

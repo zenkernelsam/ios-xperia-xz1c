@@ -346,6 +346,33 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     }
                 };
             }
+            // udp=3 - XUDP, the engine's `server.udp` value that makes `supportsXudp` true, and
+            // `supportsXudp` is `udp == 3 && type in {VLESS, Vmess}` - so the type is checked here
+            // rather than left for a node to discover on the wire.
+            "udp" => {
+                let s = cfg
+                    .servers
+                    .last_mut()
+                    .ok_or_else(|| "udp needs a server= line first".to_string())?;
+                let value: u8 = match v.trim() {
+                    "0" | "off" => 0,
+                    "3" => 3,
+                    other => {
+                        return Err(format!(
+                            "bad udp {other:?}: 3 is XUDP and off is the way to say no; the other \
+                             values the engine has are not framings this kernel carries"
+                        ))
+                    }
+                };
+                if value == 3 && s.kind != "VLESS" && s.kind != "Vmess" {
+                    return Err(format!(
+                        "udp=3 is XUDP, which the engine allows only on VLESS and Vmess; this node is \
+                         a {}",
+                        s.kind
+                    ));
+                }
+                s.udp = value;
+            }
             // encryption=<spec> - VLESS Encryption (§6.2 corrected): `mlkem768x25519plus.<mode>.<rtt>.<key>`.
             "encryption" => {
                 let s = cfg
@@ -708,6 +735,29 @@ fn parse_server(v: &str) -> Server {
 mod tests {
     use super::*;
 
+    /// `udp=3` is XUDP, and the engine allows it only where `supportsXudp` says so - `udp == 3 && type in
+    /// {VLESS, Vmess}`. The type is checked where the config is read rather than left for a node to
+    /// discover on the wire, and the other values the engine's own `udp` field has are not framings this
+    /// kernel carries.
+    #[test]
+    fn xudp_is_only_allowed_where_the_engine_allows_it() {
+        let vless = parse("server=VLESS,127.0.0.1,443,uuid\nudp=3\n").expect("a VLESS node");
+        assert_eq!(vless.servers[0].udp, 3);
+        let vmess = parse("server=Vmess,127.0.0.1,443,uuid\nudp=3\n").expect("a Vmess node");
+        assert_eq!(vmess.servers[0].udp, 3);
+
+        let e = parse("server=Shadowsocks,127.0.0.1,8388,pw,aes-256-gcm\nudp=3\n")
+            .expect_err("a refusal");
+        assert!(e.contains("VLESS and Vmess"), "got: {e}");
+        let e = parse("server=VLESS,127.0.0.1,443,uuid\nudp=2\n").expect_err("a refusal");
+        assert!(e.contains("bad udp"), "got: {e}");
+        let off = parse("server=VLESS,127.0.0.1,443,uuid\nudp=off\n").expect("off");
+        assert_eq!(
+            off.servers[0].udp, 0,
+            "off is how a node says it was never asked"
+        );
+    }
+
     /// A Lua node is reachable from a configuration: the type, the script and the JSON name all line up,
     /// and the registry builds it rather than reporting a known-but-missing type.
     ///
@@ -872,6 +922,7 @@ mod tests {
                     front: None,
                     uot: 0,
                     encryption: String::new(),
+                    udp: 0,
                     script: String::new(),
                 },
             ],

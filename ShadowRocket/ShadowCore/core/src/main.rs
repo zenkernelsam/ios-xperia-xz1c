@@ -43,6 +43,7 @@ mod usage;
 mod vless;
 mod vmess;
 mod ws;
+mod xudp;
 
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -180,6 +181,7 @@ fn main() {
             &cfg.named_servers(),
             backend,
             srv.uot,
+            srv.udp,
         );
     }
 
@@ -212,6 +214,8 @@ fn run_tun(
     backend: Arc<dyn backend::Backend>,
     // The node's UDP-over-TCP framing, which a datagram a rule sends to the proxy is wrapped in.
     uot: u8,
+    // And its XUDP setting, which is the other framing a VMess or VLESS node can be asked for.
+    udp: u8,
 ) -> ! {
     let dev = match tun::open(tun_cfg.unit) {
         Ok(d) => d,
@@ -294,7 +298,7 @@ fn run_tun(
     // The node's UDP-over-TCP framing: what a datagram a rule sends to the proxy is wrapped in
     // (`Server.uot`, and the layouts are in `analysis/FORMATS_RECOVERED.md` §8). Zero means the node
     // was never asked for datagrams, and a proxied datagram is refused with that as the reason.
-    tunnel.set_uot(uot);
+    tunnel.set_uot(uot, udp);
     if uot != 0 {
         println!("  udp over tcp: version {uot}");
     }
