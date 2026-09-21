@@ -751,6 +751,21 @@ paired 16 conns sing-box   / Xray  throughput 0.934 +-0.158   CPU/byte 1.086 +-0
 - **16 连接：什么都判不了**（带宽 ±0.146 / ±0.457）——不是“差不多快”，而是本轮的机器噪声不允许下结论，要么加轮数要么等机器静下来；
 - 与上一轮配对跑（0.860 / 1.083）对照：**方向一致**（从落后 14%/多花 8% → 打平/少花 10%），但两轮的比值仍是不同运行的数，**强证据是那两次同运行 A/B（+15.9%、+6.9%），这里只是“现在的位置”**。
 
+### 8b-12. 把同一纪律搬到 TUN 路径：**失败，已撤回**（而且失败得很有信息）
+
+想法：`tunnel.rs::service()` 也是每趟无条件去读远端，与 §8b-7 修掉的那个 SOCKS 同类。做法：给`Flow`加`remote_readable`，`wait()`把`poll`报过的`POLLIN`记到对应 flow（顺便抽出`wait_set()`把 fd→flow 的映射做在一处），`service`据此门控；测试与 bench 的驱动补上`wait(0)`（非阻塞可读性查询）以保持与真循环一致。单测 298 全绿 ✓。
+
+**量法**：两份测试二进制交替跑`bench_tunnel_throughput`（内存 TUN 对，无需 root），各 3 次：
+
+```
+base  269 / 303 / 293 MiB/s     cand 258 / 260 / 251 MiB/s   → 中位数 293 → 258（-12%）
+```
+
+**一律更慢，已撤回。** 机制（这是本轮最值钱的一句）：**隧道的循环是“`poll()` 到无活可干才 `wait()`”** —— 只要设备侧一直有活，`wait`就**不会**被调到，于是`readable`被`EAGAIN`清掉后**再也没人置回**，远端读被**饿死** ✗。
+对比：SOCKS 中继的同一套能成功，是因为`poll_pipe`是“**每趟都 poll**”（`advance → !moved → poll → note_poll`）——**可读性信号每趟都刷新** ✓✓。两种循环结构下，同一优化一个 +15.9%、一个 -12%。
+
+剩下的可能（未做，有待计数）：把可读性查询改成**每趟一次非阻塞`poll(0)`** —— 它会用 1 个 syscall 换掉 N 个流的白读，因此在 **N 大**时可能为正、N=1 时为负。而 F9 的 bench 正是 1 连接，所以没追。
+
 ## 9. 已踩过的坑（避免重犯）
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
 - SS `AEAD.Seal` 的 dst 与 plaintext **重叠用法不规范** → 用 `Seal(nil/独立buf,...)`。
