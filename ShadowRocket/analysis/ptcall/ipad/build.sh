@@ -3,6 +3,7 @@
 #
 #   bash build.sh app     # 只出 iOS 二进制（三种构建方式见下）
 #   bash build.sh deb     # 出 deb（staging 双布局 + control/postinst + trustcache + dpkg-deb）
+#   bash build.sh publish # 推到飞牛同步目录, 并**清掉那里的旧版本**（DRY_RUN=1 只看不删）
 #   bash build.sh all     # app + deb
 #   bash build.sh run     # 在**本机(macOS)** 先搬一遍口径, 确认引擎与 harness 都是活的
 #
@@ -265,9 +266,69 @@ run_local() {
         --size-mb "${SIZE_MB:-32}" --runs "${RUNS:-3}" --conns "${CONNS:-1 8}"
 }
 
+# publish: 把 deb 推到飞牛同步目录, 并**把该目录里的旧版本清掉**（用户明确要求:
+# 那个同步夹不要堆旧包）。做法照搬 WitchOnTheHolyNight_iOS/tools/publish.sh 的约定:
+#   * 同步目录优先取 $SYNC_DIR, 否则自动探测 ~/Library/CloudStorage/飞牛同步-*
+#     （名字被改过几次, 不能写死）;
+#   * 只删自己这一族(ShadowBench_*.deb), 绝不动目录里别人的文件;
+#   * 本机 build/ 里的旧包也一并清（同他们连 dist 一起清的做法）。
+# DRY_RUN=1 只看不删。保持最新几份用 KEEP=<n>, 默认 1。
+publish() {
+    local deb="${1:-}"
+    if [[ -z "$deb" ]]; then
+        deb="$(ls -t "$OUT"/ShadowBench_*.deb 2>/dev/null | head -1)"
+    fi
+    [[ -n "$deb" && -f "$deb" ]] || { echo "no deb to publish (run 'build.sh deb' first)" >&2; return 1; }
+
+    local sync="${SYNC_DIR:-}"
+    if [[ -z "$sync" ]]; then
+        sync="$(ls -dt "$HOME"/Library/CloudStorage/飞牛同步-* 2>/dev/null | head -1)"
+    fi
+    [[ -n "$sync" && -d "$sync" ]] || { echo "sync dir not found (set SYNC_DIR)" >&2; return 1; }
+
+    local keep="${KEEP:-1}" base dry="${DRY_RUN:-0}"
+    base="$(basename "$deb")"
+    if [[ "$dry" != "1" ]]; then
+        cp -f "$deb" "$sync/$base" || return 1
+    fi
+    printf '  published %s -> %s (%s)\n' "$base" "$sync" "$(du -h "$deb" | awk '{print $1}')"
+
+    # 同步夹: 同类只留最新 $keep 份
+    local n=0 old
+    while IFS= read -r old; do
+        n=$((n + 1))
+        [[ $n -le $keep ]] && continue
+        if [[ "$dry" == "1" ]]; then
+            printf '  would remove %s\n' "$(basename "$old")"
+        else
+            rm -f "$old" && printf '  removed old (sync) %s\n' "$(basename "$old")"
+        fi
+    done < <(ls -t "$sync"/ShadowBench_*.deb 2>/dev/null)
+
+    # 本机 build/: 同样只留最新 $keep 份
+    n=0
+    while IFS= read -r old; do
+        n=$((n + 1))
+        [[ $n -le $keep ]] && continue
+        [[ "$(dirname "$old")" == "$OUT" && "$(basename "$old")" == "$base" ]] && continue
+        if [[ "$dry" == "1" ]]; then
+            printf '  would remove (local) %s\n' "$(basename "$old")"
+        else
+            rm -f "$old" && printf '  removed old (local) %s\n' "$(basename "$old")"
+        fi
+    done < <(ls -t "$OUT"/ShadowBench_*.deb 2>/dev/null)
+
+    if [[ "$dry" != "1" ]]; then
+        echo "  sha256 $(shasum -a 256 "$sync/$base" | awk '{print $1}')"
+    fi
+    echo "== sync dir now:"
+    ls -la "$sync"/ShadowBench_*.deb 2>/dev/null | awk '{print "  ", $5, $9}'
+}
+
 case "${1:-all}" in
     app) build_app "${2:-}" ;;
     deb) build_deb ;;
+    publish) publish "${2:-}" ;;
     run) run_local ;;
     all) build_app && build_deb ;;
     *)   sed -n '2,7p' "$0"; exit 2 ;;

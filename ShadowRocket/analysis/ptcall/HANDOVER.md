@@ -869,6 +869,27 @@ virtualization / IOSurface 那些只属于 VirtualMac 的项。签名用
 
 ---
 
+### 12.8 发布规范：推同步夹的同时清掉旧版（用户明确要求）
+
+```sh
+bash build.sh deb        # 出包
+bash build.sh publish    # 推到飞牛同步夹, 并把那里的旧版清掉
+DRY_RUN=1 bash build.sh publish   # 只看会删什么; KEEP=<n> 可改保留份数(默认 1)
+```
+
+约定与 `WitchOnTheHolyNight_iOS/tools/publish.sh` **保持一致**（同一用户、同一习惯）：
+
+- 同步目录优先取 `$SYNC_DIR`，否则自动探测 `~/Library/CloudStorage/飞牛同步-*`
+  （名字被改过几次，不能写死）；
+- **只删自己这一族**（`ShadowBench_*.deb`），其他文件一律不动；
+- 同步夹与本机 `build/` **都**只留最新 `KEEP` 份（本机 dist 一起清也是他们的做法）；
+- 删除用 `rm -f`（永久删除，不进回收站）——如果要改成进回收站，得用 `osascript` 或 `trash` 命令。
+
+删逻辑已在临时目录里先验过（DRY_RUN 不删、真删时无关文件不受影响）才碰的真目录——这是既有规矩
+（“删除操作需先在临时环境测试”）。
+
+---
+
 ## 附：本会话中与本任务无关但已落盘的内容
 
 - `ShadowRocket/analysis/` 与 `ShadowRocket/ShadowCore/` 的其他改动由**隔壁 Agent** 产生，不在本交接范围。
