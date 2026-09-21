@@ -1185,6 +1185,100 @@ mod tests {
         assert_eq!(got, PAYLOAD, "and the peer managed to write all of them");
     }
 
+    /// Several streams at once, interleaved, each with its own bytes: the thing a mux is *for*, and the
+    /// shape where a per-stream mix-up hides.
+    ///
+    /// One stream's test cannot see it. A session that kept one queue for all of them would hand stream
+    /// 1's bytes to whoever asked first, and a session whose ids were off by one would hand them to the
+    /// wrong stream - both of which pass every single-stream test ever written.
+    #[test]
+    fn several_streams_carry_their_own_bytes_at_the_same_time() {
+        const STREAMS: u32 = 4;
+        const PER_STREAM: usize = 256 * 1024;
+        let (client, node) = sessions();
+
+        // Four streams, each opened by the client with its own target.
+        let mut apps: Vec<(u32, Box<dyn Stream>)> = Vec::new();
+        for id in 1..=STREAMS {
+            let data = mux_data(&format!("host{id}.example:80"), false).expect("the header");
+            let out = client.open_with_id(id, &data).expect("open");
+            apps.push((id, out));
+        }
+        // The peer takes each one, and checks the address it was asked for - which is the other half of
+        // "the ids are not off by one".
+        let mut peers: Vec<(u32, UnixStream)> = Vec::new();
+        for _ in 1..=STREAMS {
+            let (id, target, inbound) = wait("the node to see each stream", || node.next_opened());
+            let target = target.expect("an address");
+            assert_eq!(
+                target.host,
+                format!("host{id}.example"),
+                "the id and the target it was opened for have to agree"
+            );
+            peers.push((id, inbound));
+        }
+
+        // Everyone writes at once, in small pieces, while everyone reads: the session has to keep four
+        // streams' bytes apart while they are all moving.
+        let mut writers = Vec::new();
+        for (id, mut inbound) in peers {
+            writers.push(std::thread::spawn(move || {
+                let piece = vec![id as u8; 1024];
+                let mut sent = 0usize;
+                while sent < PER_STREAM {
+                    match inbound.write(&piece) {
+                        Ok(0) => break,
+                        Ok(n) => sent += n,
+                        Err(_) => break,
+                    }
+                }
+                sent
+            }));
+        }
+
+        let mut got = vec![0usize; STREAMS as usize + 1];
+        let mut buf = vec![0u8; 16 * 1024];
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while got[1..].iter().any(|n| *n < PER_STREAM) && std::time::Instant::now() < deadline {
+            let mut moved = false;
+            for (id, out) in apps.iter_mut() {
+                if got[*id as usize] >= PER_STREAM {
+                    continue;
+                }
+                match out.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        assert!(
+                            buf[..n].iter().all(|b| *b == *id as u8),
+                            "stream {id} received a byte that belongs to another stream"
+                        );
+                        got[*id as usize] += n;
+                        moved = true;
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("stream {id}: read: {e}"),
+                }
+            }
+            if !moved {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        for writer in writers {
+            let sent = writer.join().expect("the peer's thread");
+            assert_eq!(sent, PER_STREAM, "the peer wrote all of its own stream");
+        }
+        for id in 1..=STREAMS {
+            assert_eq!(
+                got[id as usize], PER_STREAM,
+                "stream {id} did not receive all of its bytes"
+            );
+        }
+        assert!(
+            client.queued_bytes() <= QUEUE_LIMIT + MAX_PAYLOAD,
+            "and the session stayed inside the window it applies to the peer"
+        );
+    }
+
     /// The reason a pool exists: the second stream costs no dial, and the reuse limit is what makes a
     /// new session at all.
     #[test]

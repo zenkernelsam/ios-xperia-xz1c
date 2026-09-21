@@ -1511,6 +1511,21 @@ the session queued 1433600 bytes while the application was not reading, and the 
 大流量路径也过了一遍：0x2000 分帧、部分写、跨帧的余量。
 
 
+### 8b-40. 四条流同时跑：每流一个队列这件事，要有测试钉住
+
+上一格把"对端比读者快"修好了。这一格问的是另一个问题：**四条流同时在跑时，字节会不会串**。
+单流的测试看不见这个：把四条流塞进一个队列的实现会让第一个来读的拿到别人的字节，而 id 差一的实现
+会把数据交给错的那条流——**这两种都能通过所有单流测试**。
+
+`mux_pool::tests::several_streams_carry_their_own_bytes_at_the_same_time`：四条流、各有自己的
+目标名字（所以"帧上的 id"与"它被开了什么地址"必须对得上）、每流 256 KiB、四个写线程同时以小片写、
+读侧逐流校验**每个字节都是本流那条的 const**。结果一次就过（共 1 MiB），且会话始终在它给对端开的那
+个窗口内。
+
+这条与上一格合起来是那种最值得写的测试：**它们不是去确认代码做了什么，而是去确认一个假实现在哪里会
+露馅**。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
