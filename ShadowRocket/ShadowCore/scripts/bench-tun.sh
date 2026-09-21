@@ -31,6 +31,8 @@
 # Usage (needs root: a utun and a route):
 #   sudo SIZE_MB=64 RUNS=5 KERNELS="shadowcore singbox xray" bash scripts/bench-tun.sh
 #   DRY_RUN=1 bash scripts/bench-tun.sh        # print the plan, touch nothing
+#   KERNELS=direct bash scripts/bench-tun.sh   # the baseline only: no root, no route, no kernel
+#   PREFLIGHT=1 bash scripts/bench-tun.sh      # check the three configs; also no root (make preflight)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -123,8 +125,13 @@ drop_route_and_device() {
 echo "[bench-tun] payload ${SIZE_MB}MB, ${RUNS} rounds, cipher ${CIPHER}, kernels [${KERNELS}]"
 echo "[bench-tun] fake pool ${FAKE_CIDR} -> utun, tun pair ${TUN_HOST_IP} <-> ${TUN_KERNEL_IP}/${TUN_PREFIX}"
 if [ "$DRY_RUN" != 1 ] && [ "$PREFLIGHT" != 1 ] && [ "$(id -u)" -ne 0 ]; then
-  echo "[bench-tun] needs root (utun + route). Re-run: sudo bash scripts/bench-tun.sh"
-  exit 1
+  # `direct` is the one entry that needs nothing: it is this host fetching from the origin, which is
+  # the ceiling the tunnel's number is read against.
+  case " $KERNELS " in
+    *" shadowcore "*|*" singbox "*|*" xray "*)
+      echo "[bench-tun] needs root (utun + route). Re-run: sudo bash scripts/bench-tun.sh"
+      exit 1 ;;
+  esac
 fi
 
 # ------------------------------------------------------------------ per-kernel adapters
@@ -183,6 +190,7 @@ start_kernel() { # $1 name -> pid (or empty when unimplemented)
     shadowcore) start_shadowcore ;;
     singbox) start_singbox ;;
     xray) start_xray ;;
+    direct) echo "direct" ;;   # no kernel: the baseline is this host talking to the origin
     *) echo "" ;;
   esac
 }
@@ -278,6 +286,22 @@ SS_PID=$!; PIDS+=($SS_PID)
 if ! wait_port "$SS_PORT" "$SS_PID"; then echo "[bench-tun] ss exit failed to start:"; tail -5 "$TMP/ss_node.log"; exit 1; fi
 echo "  exit      interop node :$SS_PORT -> always dials 127.0.0.1:$ORIGIN_PORT"
 
+# The baseline: no tunnel, no proxy, just this host fetching the same blob from the same origin. It is
+# the ceiling a tunnel's number is read against, and it is also the only entry here that runs without
+# root - which is what makes the whole measurement and reporting path testable before anyone sudoes.
+measure_direct() {
+  echo "  direct: no tunnel, straight to the origin on 127.0.0.1:$ORIGIN_PORT"
+  local speeds=() ttfb="" out
+  for r in $(seq 1 "$RUNS"); do
+    out=$(curl -s -o /dev/null --max-time 120 -w '%{speed_download} %{time_starttransfer}' \
+      "http://127.0.0.1:$ORIGIN_PORT/blob.bin")
+    speeds+=("$(python3 -c "print(${out%% *} * 8 / 1048576)")")
+    ttfb=${out##* }
+  done
+  printf '  %-11s %8.1f MiB/s   TTFB %7.1f ms   (ceiling: no kernel in the path)\n' \
+    direct "$(median "${speeds[@]}")" "$(python3 -c "print(round($ttfb * 1000, 1))")"
+}
+
 # ------------------------------------------------------------------ one kernel, one measurement
 measure() { # $1 name $2 kernel pid
   local name=$1 pid=$2
@@ -342,6 +366,7 @@ measure() { # $1 name $2 kernel pid
 
 echo "[bench-tun] measure (${RUNS} rounds, median; one connection)"
 for k in $KERNELS; do
+  if [ "$k" = direct ]; then measure_direct; continue; fi
   DEVS_BEFORE=$(ifconfig -l)
   pid=$(start_kernel "$k")
   DEVICE=""
