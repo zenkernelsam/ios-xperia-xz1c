@@ -1,13 +1,17 @@
 // shadowbench-dev: 在 iPad(越狱) 上跑的设备基准探针.
 //
 // 两个用途:
-//  1) 验证整条交付链路: Go(darwin/arm64) -> vtool 改平台号 -> 重签名 -> deb -> dpkg -i -> 执行.
+//  1. 验证整条交付链路: Go(darwin/arm64) -> vtool 改平台号 -> 重签名 -> deb -> dpkg -i -> 执行.
 //     它只要能跑起来, 就说明"引擎进 deb 上真机测"这条路是通的.
-//  2) 顺手给出目标机的硬件基线: 同机 Go 标准库 AES-256-GCM 的吞吐/CPU-s-per-GiB,
+//  2. 顺手给出目标机的硬件基线: 同机 Go 标准库 AES-256-GCM 的吞吐/CPU-s-per-GiB,
 //     用来和 VM 里那台(1348 MB/s)以及原版引擎(248 MB/s)对照.
 //
 // 口径与 analysis/ptcall/pttool 对齐: 16 KiB 记录、空 AAD、5 轮取中位、
-// 同时报 ns/record + MiB/s + CPU-s/GiB (在越狱机上 MB/s 会漂, CPU-s 才是稳的那个).
+// 同时报 ns/record + MiB/s + MB/s + CPU-s/GiB (在越狱机上 MB/s 会漂, CPU-s 才是稳的那个).
+//
+// 这里为什么两个单位都报: pttool 那边(原版 appex) 用的是十进制 MB/s, 而这个工具一直用 MiB/s。
+// 同一台机器上两者差 4.9%, 不写清楚就会把 1285.7 MiB/s 直接当成 1285.7 MB/s 去和原版的
+// 352.6 MB/s 对比, 得出 3.65× 而真值是 3.82×。
 package main
 
 import (
@@ -22,6 +26,11 @@ import (
 	"syscall"
 	"time"
 )
+
+// 两个单位都报的原因见文件头注释(原版那边用十进制 MB/s, 这里一直是 MiB/s)。
+func fmtBoth(mib float64) string {
+	return fmt.Sprintf("%8.1f MiB/s = %8.1f MB/s", mib, mib*1048576/1e6)
+}
 
 const (
 	recordSize = 16384
@@ -125,7 +134,7 @@ func main() {
 
 	medNS, mib, cpuPerGiB := perRecord()
 	fmt.Printf("aes-256-gcm 16 KiB, per-record key schedule, median of %d\n", runs)
-	fmt.Printf("  %9.0f ns/record   %8.1f MiB/s   %.2f CPU-s/GiB\n", medNS, mib, cpuPerGiB)
+	fmt.Printf("  %9.0f ns/record   %s   %.2f CPU-s/GiB\n", medNS, fmtBoth(mib), cpuPerGiB)
 
 	// 复用 AEAD 的口径(密钥调度只做一次), 便于和 ring/RustCrypto 的 "reuse" 行并列.
 	ns := make([]float64, 0, runs)
@@ -140,6 +149,6 @@ func main() {
 		ns = append(ns, time.Since(t0).Seconds()/float64(iters)*1e9)
 	}
 	sort.Float64s(ns)
-	fmt.Printf("  %9.0f ns/record   %8.1f MiB/s   (reuse)\n",
-		ns[runs/2], float64(recordSize)/(ns[runs/2]/1e9)/1048576.0)
+	fmt.Printf("  %9.0f ns/record   %s   (reuse)\n",
+		ns[runs/2], fmtBoth(float64(recordSize)/(ns[runs/2]/1e9)/1048576.0))
 }

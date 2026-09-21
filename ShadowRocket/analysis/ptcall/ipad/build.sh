@@ -448,7 +448,7 @@ sudo dpkg -i /var/mobile/Documents/ShadowBench_$v.deb
 /var/jb/usr/bin/shadowbench-report
 它依次做四件事并把全部输出写进一个文件：
   1) 环境/二进制/平台/签名/加载能力自检
-  2) 设备硬件基线（Go AES-256-GCM，与 pttool 同口径，用来分离"机器差"与"引擎差"）
+  2) 设备硬件基线（Go 标准库 AES-256-GCM，用来回答"这台机器的 AEAD 上限大约多少"）
   3) 四引擎对照：aes-256-gcm，64 MiB，5 轮取中位，并发 1 与 8
   4) 原版 appex 的每记录 AEAD（若已把 PacketTunnel 放好）
 想分开跑：shadowbench-selftest / shadowbench-dev / shadowbench-all / shadowbench-original
@@ -485,6 +485,11 @@ sudo dpkg -r com.shadowbench.engines
 - 所有行都在同一个进程内量，共用同一对 origin/SS 服务端，所以只有同一份报告内部的行间可比。
 - 主口径是 CPU-s/GiB（每 GiB 吞吐耗多少秒 CPU），它比 MB/s 跨窗口稳。
 - 原版那一行是**组件级外挂**（直接调 appex 里的纯计算函数），与三个 SOCKS 行不是同一层次。
+- 第 2 节（Go AES-GCM）与第 4 节（原版 appex）**指标形状相同**（16 KiB、每记录密钥调度、
+  取中位）但**实现不同**：Go 是 8 块并行 + aese/pmull，原版 libsodium 是单块串行。
+  所以同一台机器上两者就相差好几倍（VM 上实测 352.6 MB/s 对 ~1300 MB/s）。
+  第 2 节的用途是给出**这台机器的上限**，不是预测原版应该跑多少。
+- 单位区别：第 2 节同时给出 MiB/s 与 MB/s（两者差 4.9%）；原版那条梯子用的是十进制 MB/s。
 EOS
     echo "  readme $f"
 }
