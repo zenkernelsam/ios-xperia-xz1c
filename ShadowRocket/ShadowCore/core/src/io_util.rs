@@ -339,11 +339,12 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
 
     if h.readable && !h.eof && h.leftover() < buf.len() {
         h.reads += 1;
+        let mut n = 0usize;
         match src.read(buf) {
             Ok(0) => h.eof = true,
-            Ok(n) => {
-                h.bytes += n as u64;
-                h.pending.extend_from_slice(&buf[..n]);
+            Ok(got) => {
+                h.bytes += got as u64;
+                n = got;
                 moved = true;
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => h.readable = false,
@@ -351,6 +352,35 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
             // A broken source is an end of direction, not something to retry
             // forever; the sink still needs its half-close.
             Err(_) => h.eof = true,
+        }
+        if n > 0 {
+            if h.leftover() == 0 {
+                // Nothing queued, so the bytes can go straight from the scratch buffer the read landed
+                // in, and only what the sink would not take is queued. The old shape copied every byte
+                // into `pending` first and wrote from there - one memcpy per byte that this path does
+                // not need, since a sink on the fast side takes the whole buffer. This is the shape
+                // `io.Copy` has, which is what the comparison against the other kernels is about.
+                let mut off = 0;
+                while off < n {
+                    h.writes += 1;
+                    match dst.write(&buf[off..n]) {
+                        Ok(0) => break,
+                        Ok(w) => off += w,
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            h.eof = true;
+                            break;
+                        }
+                    }
+                }
+                if off < n {
+                    h.pending.extend_from_slice(&buf[off..n]);
+                }
+            } else {
+                // Bytes are already queued, and they have to reach the sink first.
+                h.pending.extend_from_slice(&buf[..n]);
+            }
         }
     }
 
@@ -551,7 +581,7 @@ impl Drop for Relay {
         if std::env::var_os("SHADOWCORE_RELAY_STATS").is_some() {
             let line = |name: &str, h: &Half| {
                 let kib = h.bytes / 1024;
-                let avg = if h.reads > 0 { h.bytes / h.reads } else { 0 };
+                let avg = h.bytes.checked_div(h.reads).unwrap_or(0);
                 let per_mib = if h.bytes > 0 {
                     (h.reads + h.writes) as f64 / (h.bytes as f64 / 1048576.0)
                 } else {
