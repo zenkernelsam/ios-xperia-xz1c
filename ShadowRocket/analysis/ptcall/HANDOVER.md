@@ -938,19 +938,38 @@ virtualization / IOSurface 那些只属于 VirtualMac 的项。签名用
 `codesign -f -s - --entitlements <file> --generate-entitlement-der`（与他们的 helper 同做法）；
 `build.sh` 会断言 entitlements 真的写进去了，缺了就构建失败而不是到设备上才挂。
 
-### 12.7 下一步（按依赖排序）【v0.4.320.3 更新】
+**trustcache：`jbctl` 收的是 CDHash，不是路径（我们一开始写错了）**
+
+`postinst` 原来写的是 `jbctl trustcache add <二进制路径>`。参照 `VirtualMacOniPad` 里**五处**
+jbctl 用法（`deploy-ipad-smoke.sh` / `deploy-vmm-compat.sh` / `probe-ipad-videotoolbox.sh` /
+`deploy-springboard-tweak.sh` / `compare-hid-event-layouts.sh`），传的都是 **CDHash**；而且设备上
+**不一定有 `ldid`** 来现算。所以安装脚本现在直接读**包自带**的 `trustcache.txt`（就是打包时用
+`ldid -h` 算好的那份，格式 `hash\t/绝对路径`，与他们 `build-ipad-deb.sh` 同），逐个
+`jbctl trustcache add <hash>`；`jbctl` 位置也按他们的写法两处都试
+（`/var/jb/usr/bin/jbctl` 与 `/var/jb/basebin/jbctl`）。
+
+**安装时就验证能不能执行**：`postinst` 末尾会真的跑一次 `sbench`（无参 → 打 usage 退 2）。
+`2` 说明能跑；`137`（SIGKILL）就是没进 trustcache，安装输出里会直接给出补救命令。
+这样这个问题在 `dpkg -i` 时就暴露，而不是等到开跑分才撞墙。
+
+### 12.7 下一步（按依赖排序）【v1.0.381 更新】
 
 **到这一步，本机侧能做的都做完了，剩下的必须用真实 iPad。**
 已证伪的一条捷径：以为能从 VM 自己装包——**不行**。实测：`iproxy` 走 USB（VM 在 iPad 内部，拿不到 USB），
 而扫 `192.168.68.0/24` 只有 NAS(`.73`) 开着 22 端口、网关 `192.168.64.1:22` 直接 ECONNREFUSED
 ⇒ iPad 的 sshd 在局域网不可达（他们整套用的是 `iproxy` 走 USB）。
 
-1. **用户在 iPad 上**（零依赖）：
-   `sudo dpkg -i ShadowBench_0.4.320.3.deb` → `shadowbench-selftest` → `shadowbench-dev`
-   → `shadowbench-all` →（拷 `PacketTunnel` 后）`shadowbench-original`，把输出贴回。
+1. **用户在 iPad 上（一条命令就够）**：
+   ```sh
+   sudo dpkg -i /var/mobile/Documents/ShadowBench_1.0.381.deb
+   shadowbench-report        # 自检 + 硬件基线 + 四引擎 + 原版行, 全汇总成一个文件
+   ```
+   然后把 `/var/jb/usr/share/shadowbench/shadowbench-report.txt` 丢进飞牛同步夹即可回传。
+   安装时会自己验证能不能执行（见 §12.6.3），`dpkg` 输出里就能看到结果。
 2. 拿到设备数字后与 §0.4 的 VM 数字并列（两者不是同一 harness，只能看设备内部的行间关系）。
-3. 可选刷新：隔壁的 `core/src/dns_tunnel.rs` 能编过之后跑 `bash build.sh all`，把最新 Rust 内核换进包。
+3. 可选刷新：隔壁每次推送后跑 `bash build.sh all` 就能把最新 Rust 内核换进包（约 4 分钟，已限流）。
 4. 若想要 App Store 装的真 App 作为黑盒行（真 TUN），那是另一条线；NE entitlement 在越狱自签下**未验证**，不要与 pttool 那一行混为一谈。
+5. 卸载：`sudo dpkg -r com.shadowbench.engines`（详见 §12.3.4）。
 
 ---
 
