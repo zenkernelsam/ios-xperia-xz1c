@@ -234,10 +234,17 @@ EOS
 # 调试用: SB_BIN_DIR=<目录> 可换掉二进制目录。
 BIN_DIR="${SB_BIN_DIR:-/var/jb/usr/bin}"
 [ -x "$BIN_DIR/sbench" ] || BIN_DIR="${SB_BIN_DIR:-/var/root/ShadowBench}"
+# 内核把它的一堆临时文件放在 std::env::temp_dir()(规则库 .db、lua 脚本、roots der、quic 目录)。
+# ssh 进来的 shell 里 TMPDIR 不一定是 root 可写的, 所以显式给一个并导出——否则引擎可能
+# 在启动阶段就因写不了规则库而挂, 而且报错点看起来很偏。
+TMPDIR="${SB_TMPDIR:-/var/mobile/tmp}"
+mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=/tmp
+export TMPDIR
 # 注意 Rust 内核用 sc 模板(顶层 listen), Go 原型用 go 模板(inbounds[]), 两者 schema 不同
 # 参数用 set -- / "$@" 拼: 不能先拼成字符串再展开 —— sing-box 的 args 是 "run -c",
 # 带空格, 展开时会被拆成两个词, sbench 收到 5 段就会报 usage（已踩过）。
-set -- --size-mb "${SIZE_MB:-64}" --runs "${RUNS:-5}" --conns "${CONNS:-1 8}"
+set -- --size-mb "${SIZE_MB:-64}" --runs "${RUNS:-5}" --conns "${CONNS:-1 8}" \
+    --cipher "${CIPHER:-aes-256-gcm}"
 rows=0
 if [ -x "$BIN_DIR/shadowcore" ]; then
     set -- "$@" --row "ShadowCore|$BIN_DIR/shadowcore|-config|sc"; rows=$((rows+1))
@@ -271,8 +278,13 @@ EOS
 #!/bin/sh
 # 在 iPad 上跑: direct 基线 + ShadowCore(Rust 内核, 回落到 Go 原型)。
 #   SIZE_MB=64 RUNS=5 CONNS="1 8" shadowbench-run
-BIN_DIR=/var/jb/usr/bin
-[ -x "$BIN_DIR/sbench" ] || BIN_DIR=/var/root/ShadowBench
+# 调试用: SB_BIN_DIR=<目录> 可换掉二进制目录。
+BIN_DIR="${SB_BIN_DIR:-/var/jb/usr/bin}"
+[ -x "$BIN_DIR/sbench" ] || BIN_DIR="${SB_BIN_DIR:-/var/root/ShadowBench}"
+# 与 shadowbench-all 同理: 内核的临时文件走 std::env::temp_dir(), 显式给一个可写目录
+TMPDIR="${SB_TMPDIR:-/var/mobile/tmp}"
+mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=/tmp
+export TMPDIR
 ENG="$BIN_DIR/shadowcore"          # Rust 内核
 [ -x "$ENG" ] || ENG="$BIN_DIR/shadowcore-go"
 if [ ! -x "$ENG" ]; then echo "no engine binary in $BIN_DIR" >&2; exit 1; fi
@@ -281,6 +293,7 @@ exec "$BIN_DIR/sbench" run \
     --engine-bin "$ENG" \
     --engine-args -config \
     --engine-config sc \
+    --cipher "${CIPHER:-aes-256-gcm}" \
     --size-mb "${SIZE_MB:-64}" --runs "${RUNS:-5}" --conns "${CONNS:-1 8}"
 EOS
     chmod 755 "$STAGE/var/jb/usr/bin/shadowbench-run"
@@ -295,6 +308,9 @@ EOS
 PT="${1:-${SB_PACKETTUNNEL:-/var/jb/usr/share/shadowbench/PacketTunnel}}"
 BIN_DIR="${SB_BIN_DIR:-/var/jb/usr/bin}"
 [ -x "$BIN_DIR/pttool" ] || BIN_DIR="${SB_BIN_DIR:-/var/root/ShadowBench}"
+TMPDIR="${SB_TMPDIR:-/var/mobile/tmp}"
+mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=/tmp
+export TMPDIR
 KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 NONCE=a0a1a2a3a4a5a6a7a8a9aaab
 if [ ! -f "$PT" ]; then
