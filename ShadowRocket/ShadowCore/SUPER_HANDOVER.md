@@ -1225,6 +1225,37 @@ UPLOAD=1,  1 连接、6 轮： A 261.4 MB/s / 2.88 CPU-s/GB / 2.8 MiB   B 217.2 
 16 连接吞吐对 Xray **RESOLVED 快 36.9%**，每字节 CPU 与 Xray 持平、比 sing-box 低 26%。
 §8b-27 把“每趟问一次内核”定为常态，这一节说明它不是：**它是我们那个循环的行为，不是 TCP 的行为。**
 
+### 8b-29. mux 连接池：管理器、组、会话、每个流一个 socket
+
+U5 里最后一个未做的大件。结构是 IDA 拆出来的（`DLWMuxManager` 及其邻居）：
+
+| 引擎 | 职责 | 本内核 |
+|---|---|---|
+| `DLWMuxManager`（单例）| `nextStreamId`（`u16`，从 1 起，**按连接**递增，不是按会话）、`connections` 字典 | `mux_pool::Pool` 的 `next` |
+| `DLWMuxSessionGroup` | 以 `server.uuid` 为键的会话表 + `reuseTimes`/`maxReuseTimes` + 空闲回收 | `Pool::sessions`、`with_reuse`、`IDLE` |
+| `DLWMuxSession` | 一条节点连接 + smux；`-[DLWMuxSessionGroup sessionWithServer:]` 选一个 | `mux_pool::Session` |
+| `DLWMuxSocket` | 每个流一个**长成 socket 形状**的对象，`connectWithAddress:` 只分配一个流 id | `MuxStream`（`UnixStream::pair()` 给 relay 一个真 fd）|
+
+**两处用 IDA 纠正过来的细节，都不是猜的：**
+
+1. **地址在流的头几个字节上，不在 `SYN` 里。** `-[DLWTrojanBackend generateMuxData]` 造的是
+   `[0x01|0x03] + wa_address`（`sub_1000C1C14` 写 `wa_address`，datagram 时首字节是 `"\x03"`，
+   否则 `"\x01"`）；而它唯一的调用者是 `-[DLWTrojanBackend backendHandshake]`，那里
+   `server.supportsMux` 且 `server.mux` 时它**替代** `generateAuthData`——也就是成为**流的首批数据**。
+   帧层正好也这么认为：`mux::parse` 对带载荷的 `SYN` 直接报错。
+2. **`-[DLWMuxConnection connectWithServer:address:]` 只把会话 id 设成 `server.uuid`**，然后回调
+   `muxConnection:didReadAddress:server:` 让管理器去组里挑会话——所以 “挑哪条会话” 是**组**的事，
+   与流本身无关，这也是本内核把 `Pool` 和 `Session` 分开的理由。
+
+**验收**（`core/src/mux_pool.rs`，3 个单测）：两条会话在一条真 TCP 连接上，一条流按地址开出去、
+双向收发、半关闭接到 EOF；池对两条流只拨一次、到 `maxReuseTimes` 才拨第二次（用**拨号计数**证，
+不是计时）；地址块的 IPv4/域名/IPv6/datagram 四种形状往返。
+
+⚠️ **仍未接**：配置到节点的那一步（`server.mux` → 包着后端工厂的 mux 后端，外层用
+`v1.mux.cool:666` 拨），以及 `isSingleMode`/`isPoolMode`（AnyTLS/Snell）与 HTTP/2 版同一管理器。
+`kcp.rs`/`mux_session.rs`/`snappy.rs` 依旧没有生产调用方：它们等的是 kcptun 插件那条路
+（`DLWKcpSession`），而不是普通 mux。
+
 
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。

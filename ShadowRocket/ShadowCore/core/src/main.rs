@@ -24,6 +24,8 @@ mod io_util;
 mod kcp;
 mod lua;
 mod mux;
+#[cfg(unix)]
+mod mux_pool;
 mod mux_session;
 mod net;
 mod queue;
