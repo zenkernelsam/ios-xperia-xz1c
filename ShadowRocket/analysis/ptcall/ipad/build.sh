@@ -69,8 +69,13 @@ fi
 VERSION="${VERSION:-1.0.$(git -C "$REPO/.." rev-list --count HEAD 2>/dev/null || echo 0)}"
 # 包内内核的版本: 取"**最后一次改动 ShadowCore 的提交**"而不是仓库 HEAD —— 后者会被我自己
 # 那些 harness/文档提交推着走, 写出来会让人以为内核变了(两者在不同的树里, 很容易搞混)。
-KERNEL_REV="$(git -C "$REPO/.." log -1 --format=%h -- ShadowCore 2>/dev/null || echo unknown)"
-KERNEL_DATE="$(git -C "$REPO/.." log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M' -- ShadowCore 2>/dev/null || echo unknown)"
+# 注意 pathspec 是**相对仓库根**的: 仓库里是 ShadowRocket/ShadowCore, 写成 ShadowCore 会取到空
+# (已踩过: 那个版本包内 Kernel-Revision 字段是空的)。取不到就回退到该目录的 HEAD。
+KERNEL_PATH="$(basename "$REPO")/ShadowCore"
+KERNEL_REV="$(git -C "$REPO/.." log -1 --format=%h -- "$KERNEL_PATH" 2>/dev/null)"
+[[ -n "$KERNEL_REV" ]] || KERNEL_REV="$(git -C "$REPO/ShadowCore" rev-parse --short HEAD 2>/dev/null)"
+[[ -n "$KERNEL_REV" ]] || KERNEL_REV=unknown
+KERNEL_DATE="$(git -C "$REPO/.." log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M' -- "$KERNEL_PATH" 2>/dev/null)"
 PKG_NAME="com.shadowbench.engines"
 ARCH="iphoneos-arm64"
 
