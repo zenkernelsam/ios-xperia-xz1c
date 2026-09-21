@@ -107,6 +107,9 @@ pub struct Doq {
 impl Doq {
     /// Build the endpoint, with `doq` as the only protocol offered.
     pub fn new(ca: &str) -> Result<Doq, String> {
+        // The crypt provider has to be named before any rustls config is built, and this crate has two
+        // of them in the build (see `tls::ring_provider`).
+        crate::tls::ring_provider();
         let roots = crate::tls::pinned_roots(ca).map_err(|e| e.to_string())?;
         let mut config = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
@@ -445,6 +448,7 @@ mod tests {
     /// known protocol`, which is what a DoQ client looks like to anything that is not a DoQ
     /// resolver.
     fn server_config(leaf: &str, key: &str) -> quinn::ServerConfig {
+        crate::tls::ring_provider();
         let cert = std::fs::read(leaf).expect("the test's certificate");
         let key = std::fs::read(key).expect("the test's key");
         let key = rustls::pki_types::PrivateKeyDer::try_from(key).expect("a key");

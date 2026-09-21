@@ -50,6 +50,51 @@ const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// The header this reader will take before deciding a handshake is not coming.
 const MAX_HANDSHAKE: usize = 16 * 1024;
 
+/// The reverse, for the one place a *config* carries base64: an ECH config list arrives as the `ech`
+/// parameter of an HTTPS record, which is base64 because a DNS record is text (see `tls::ech_config`).
+///
+/// Padding is accepted and not required (the record may have had it stripped), whitespace is refused
+/// rather than skipped - a value with a stray newline in it is a config that means something else -
+/// and anything that is not the alphabet is an error rather than a byte quietly dropped.
+pub fn unbase64(text: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut bits = 0u32;
+    let mut have = 0u32;
+    let mut seen_padding = false;
+    for byte in text.bytes() {
+        if byte == b'=' {
+            seen_padding = true;
+            continue;
+        }
+        if seen_padding {
+            return Err("base64 has data after its padding".into());
+        }
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            other => {
+                return Err(format!(
+                    "base64 carries {other:?}, which is not in the alphabet (whitespace is not skipped)"
+                ))
+            }
+        };
+        bits = (bits << 6) | u32::from(value);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+        }
+    }
+    // A trailing group of fewer than two characters cannot encode a byte: `A` alone is not a value.
+    if have >= 6 {
+        return Err("base64 ends in a character that carries no whole byte".into());
+    }
+    Ok(out)
+}
+
 /// base64 (RFC 4648 §4), because the handshake's key and answer are base64 and the alternative is a
 /// dependency for twenty-eight characters.
 pub fn base64(input: &[u8]) -> String {

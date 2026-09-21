@@ -528,6 +528,7 @@ mod tests {
             obfs: String::new(),
             obfs_host: String::new(),
             path: String::new(),
+            ech: String::new(),
         }
     }
 

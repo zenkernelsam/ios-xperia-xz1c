@@ -48,9 +48,9 @@
 - **U3 DNS + Fake-IP**：UDP/TCP/DoT/DoH/DoQ + ECH；fake-ip 池与反查（对应 §2.6/§6.15）。
   ✅ 伪 IP 池 + 反查；UDP/TCP（含 RFC 1035 §4.2.2 截断重试）/DoT/DoH(H1 + H2)/**DoQ（RFC 9250）** 均完成，
   五个传输在 `interop.sh` 里**各自有独立对端**（Go 节点 / Xray / quic-go），DoQ 的客户端保留一条连接并按查询加流（§5.5.1）。
-  ⚠️ **ECH 只有 DNS 半边**（`resolve_ech` 从 HTTPS/SVCB 里取出 ECHConfigList）；握手半边需要 HPKE，
-  而 rustls 里`Hpke` **只在 aws-lc-rs provider 实现**（ring 下没有 `hpke.rs`）——要上就得换整个 TLS provider，
-  代价是推翻已实测并记录的 ring 选择。**这是需要拍板的事，不是待写的代码。**
+  ✅ **ECH 握手半边也做了**（本轮）：`Server.ech`（base64）+ `ech=` + `tls::connect_ech`；两个 provider 同构、按配置选
+  （`tls::ring_provider()` 把 ring 钉成默认，只有 ECH 那条走 aws-lc-rs 的 HPKE）；代价实测 **+2.03 MiB**（现 7.46 MiB）。
+  证据：从 ClientHello 字节里断言扩展 `0xfe0d` 在、且**外层 SNI = 配置里的 public_name**（对照组两者都无）。
 - **U4 规则引擎**：四源自适应（内存 Trie / SQLite 后缀走查 / dastrie / MMDB）（对应 §3.1/§6.17）。
   ✅ 匹配半边 + 接线；**四源实现了两源**：小集内存（索引）/ 大集 SQLite（`hostCount <= 1023` 是规范阈值，
   后缀走查逐标签去首），并有**阈值两侧的差分测试**（40×300×40，两源必须答案一致）。

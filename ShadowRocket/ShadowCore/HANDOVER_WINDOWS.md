@@ -11,7 +11,7 @@
 
 | 能力 | Windows 原生 | 说明 |
 |---|---|---|
-| `cargo test`（实测 **295 passed / 0 failed / 26 ignored**） | ⚠️ 需先改五处 | 纯 Rust + ring/rustls；但**当前有 5 处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败（另有 2 处只挂 `cargo test`），见下一节 |
+| `cargo test`（实测 **298 passed / 0 failed / 26 ignored**） | ⚠️ 需先改五处 | 纯 Rust + ring/rustls；但**当前有 5 处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败（另有 2 处只挂 `cargo test`），见下一节 |
 | `scripts/smoke.sh`（SOCKS5 + HTTP CONNECT） | ✅ 需要 UNIX shell | 脚本要 `bash` + `python3`；用 WSL2 或 Git Bash |
 | `scripts/tun.sh`（TUN 合同 + 内存 loopback） | ⚠️ 只有 loopback 段 | `tun::open()` 在非 macOS/iOS/Linux/Android 上**明确返回 `Unsupported`**，不是假装成功 |
 | `scripts/interop.sh` 的 SS / 明文 Trojan 段 | ✅ 需要 UNIX shell | 走 `pipe`（见下） |
@@ -178,7 +178,7 @@ cargo build --release   # 应为 0 warning
 cd ShadowRocket/ShadowCore/core
 cargo fmt --check           # 期望：无输出（lint 的第一半）
 cargo clippy --all-targets -- -D warnings   # 期望：无 warning（lint 的第二半）
-cargo test                  # 期望：295 passed / 0 failed / 26 ignored（数字随测试增减而变）
+cargo test                  # 期望：298 passed / 0 failed / 26 ignored（数字随测试增减而变）
 bash scripts/smoke.sh       # 期望：[smoke] ALL PASS
 bash scripts/tun.sh         # 期望：[tun] ALL PASS（非 root 只跑免权限段）
 bash scripts/interop.sh     # 期望：[interop] ALL PASS（Windows 上 TLS 与 SS-over-WS 段会 FAIL，见第 0 节）
@@ -321,8 +321,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
     `content-type`/`accept: application/dns-message`、以及 §4.1.1 的“**DNS ID 用 0**”（回包再把调用方 id 装上，
     而校验仍对着线上那个值做）；chunked 与重定向都明确拒绝。`=== doh ===` 段由 **Go 节点侧校验**：
     只在形状合 RFC 时才回答，日志里的 `answered a ... POST to /dns-query with id 0` 被脚本断言。
-    **仍未做：ECH 的握手半边**（需要 HPKE，而 rustls 里只有 aws-lc-rs provider 有——要上就得换整个 TLS provider），以及 **DoH 之外还有 DoQ 已做**（见下）。
-    两者已做：DoQ 的客户端用 **quinn**（`rustls-ring`，不拖 aws-lc）+ **tokio**（只开 `rt`/`net`/`time`），**保留一条连接、每查询加一条流**（RFC 9250 §5.5.1，也是引擎的形状）；外部对端是节点里的 **quic-go**。**Windows 注意两点**：① Go 侧多了一个模块依赖（`github.com/quic-go/quic-go`，`go build` 会自己拉）；② Rust 侧的 release 因此又大 **+0.93 MiB**（现在 5.43 MiB，含 SQLite 的 +1.74）。
+    **U3 的两件“剩下的事”都已做**（见下）：**DoQ** 与 **ECH 的握手半边**。
+    **二者都已做**：DoQ 的客户端用 **quinn**（`rustls-ring`，不拖 aws-lc）+ **tokio**（只开 `rt`/`net`/`time`），**保留一条连接、每查询加一条流**（RFC 9250 §5.5.1，也是引擎的形状）；外部对端是节点里的 **quic-go**。**ECH 的握手半边也做了**：节点配置可写 `ech=<base64 ECHConfigList>`（与 `tls=` 同用），两个 provider 同构、**ring 仍是进程默认**，只有 ECH 那条走 aws-lc-rs。**Windows 注意三点**：① Go 侧多了一个模块依赖（`github.com/quic-go/quic-go`，`go build` 会自己拉）；② Rust 侧多了 **aws-lc-rs**（带 C/汇编构建，首次编译慢），release 又大 **+2.03 MiB**；③ 两个 provider feature 同时开时 rustls 不再自己挑默认 provider，代码里已用 `tls::ring_provider()` 显式安装——**别把那一句删了**，否则第一条普通握手就 panic。
     出货二进制也会装它：tun 段写 `tun_dns=<host:port>`（JSON 用 `"dns"`），启动时打印 `dns hijack on/off`；
     DoQ 还需 `tun_dns_transport=doq` + `tun_dns_sni` + `tun_dns_cert`（缺一就拒绝启动）。
   - **U6**（UDP）：决策 `udp::decide` → 报文编解码 `udp_packet` → 每流 socket `udp_relay` → 执行层
@@ -439,8 +439,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-make test          # 期望：cargo 295 passed / 0 failed / 26 ignored + smoke / tun / interop（12 段）全 ALL PASS
-cargo build --release   # 期望 0 warning（二进制现在 **5.43 MiB**：SQLite +1.74、quinn/tokio +0.93）
+make test          # 期望：cargo 298 passed / 0 failed / 26 ignored + smoke / tun / interop（12 段）全 ALL PASS
+cargo build --release   # 期望 0 warning（二进制现在 **7.46 MiB**：SQLite +1.74、quinn/tokio +0.93、aws-lc-rs +2.03）
 ```
 
 然后按 `SUPER_HANDOVER.md §8` 继续。**接手第一件事建议是性能收口**：那个偶发挂死已定性修复（见第 8 节），

@@ -44,7 +44,11 @@ quinn = { version = "0.11", default-features = false, features = ["rustls-ring",
 # store is the same one the engine uses rather than a lookalike. `bundled` because the alternative
 # is whichever SQLite the host happens to have, and a rule lookup cannot depend on that.
 rusqlite = { version = "0.37", features = ["bundled"] }
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Two providers, on purpose, and which one is used is decided per configuration rather than by a
+# feature flag: the data path and every ordinary handshake stay on **ring** (the provider §6d's
+# measurements were taken with), and only a node that asks for ECH builds its client config with
+# `aws_lc_rs` - because rustls implements HPKE, which ECH needs, only for that provider.
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "aws_lc_rs", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha1 = "0.11.0"

@@ -73,6 +73,12 @@ pub struct Server {
     /// The path the obfuscation asks for, which is the spec's `path`.
     #[serde(default)]
     pub path: String,
+    /// The ECH config list to ask with, base64, exactly as an HTTPS record carries it (RFC 9460 §7.5).
+    ///
+    /// The engine's node dictionary has the same field (`ech`/`rawECH`); empty means the handshake is
+    /// an ordinary one, and a value that does not parse is refused at build time rather than dropped.
+    #[serde(default)]
+    pub ech: String,
 }
 
 impl Default for Server {
@@ -92,6 +98,7 @@ impl Default for Server {
             obfs: String::new(),
             obfs_host: String::new(),
             path: String::new(),
+            ech: String::new(),
         }
     }
 }

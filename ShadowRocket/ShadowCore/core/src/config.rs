@@ -301,6 +301,15 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .ok_or_else(|| "path needs a server= line first".to_string())?;
                 s.path = v.trim().to_string();
             }
+            // The ECH config list, base64 as a DNS HTTPS record carries it. It is a line of its own for
+            // the same reason `sni=` and `cert=` are: it describes the node just given, and it is long.
+            "ech" => {
+                let s = cfg
+                    .servers
+                    .last_mut()
+                    .ok_or_else(|| "ech needs a server= line first".to_string())?;
+                s.ech = v.trim().to_string();
+            }
             // tun=<address>/<prefix>
             "tun" => {
                 let (addr, prefix) = v.trim().split_once('/').unwrap_or((v.trim(), "24"));
@@ -716,6 +725,7 @@ mod tests {
                     obfs: String::new(),
                     obfs_host: String::new(),
                     path: String::new(),
+                    ech: String::new(),
                 },
             ],
         };

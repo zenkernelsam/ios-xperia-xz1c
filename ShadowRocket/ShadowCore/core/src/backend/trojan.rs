@@ -58,6 +58,9 @@ struct Trojan {
     /// expects. The anchor is pinned rather than taken from a bundled root
     /// store, so a self-signed node can be used deliberately.
     tls: Option<(String, String)>,
+    /// The ECH config list to ask with, when the node has one. Kept as the config wrote it (base64,
+    /// as a DNS record carries it) and handed to the TLS layer at dial time.
+    ech: String,
 }
 
 /// Registry entry: build from a node description.
@@ -85,11 +88,20 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     } else {
         None
     };
+    // An ECH list is parsed here, not at dial time, and it needs a TLS handshake to apply to: a node
+    // that carries one without `tls` is a config that cannot mean what it says.
+    if !srv.ech.is_empty() {
+        if tls.is_none() {
+            return Err("ech needs tls= (ECH rides inside the TLS handshake)".into());
+        }
+        crate::tls::ech_config(&srv.ech).map_err(|e| format!("Trojan ech: {e}"))?;
+    }
     Ok(Box::new(Trojan {
         host: srv.host.clone(),
         port: srv.port,
         password: srv.password.clone(),
         tls,
+        ech: srv.ech.clone(),
     }))
 }
 
@@ -117,7 +129,13 @@ impl Backend for Trojan {
         let mut out: Box<dyn Stream> = match &self.tls {
             Some((sni, cert)) => {
                 let roots = Arc::new(tls::pinned_roots(cert)?);
-                Box::new(tls::connect(stream, sni, roots)?)
+                if self.ech.is_empty() {
+                    Box::new(tls::connect(stream, sni, roots)?)
+                } else {
+                    // The `sni` here is the **inner** name - the node - and the outer one comes from the
+                    // config list's own `public_name`, which is what the middlebox sees.
+                    Box::new(tls::connect_ech(stream, sni, roots, &[], &self.ech)?)
+                }
             }
             None => Box::new(TcpStreamBox(stream)),
         };
@@ -147,6 +165,7 @@ mod tests {
             obfs: String::new(),
             obfs_host: String::new(),
             path: String::new(),
+            ech: String::new(),
         }
     }
 
@@ -284,5 +303,30 @@ mod tests {
         // With an anchor it builds, and the anchor is checked when dialling.
         s.cert = "/nonexistent/node.der".into();
         assert!(new(&s).is_ok());
+    }
+
+    /// An ECH list is a TLS property: it has to parse where the **config** is read, and it needs a TLS
+    /// handshake to ride inside. Both are config errors rather than dial-time surprises, which is what
+    /// keeps a node that asked for ECH off a plain connection.
+    #[test]
+    fn an_ech_list_is_checked_where_the_config_is_read() {
+        let list = crate::tls::ech_config_list("front.example");
+
+        let mut s = node("127.0.0.1", 443);
+        s.tls = true;
+        s.cert = "/nonexistent/node.der".into();
+        s.ech = list.clone();
+        assert!(new(&s).is_ok(), "a list plus an anchor builds");
+
+        // A list that is not one is refused here, not dropped quietly at dial time.
+        s.ech = "not base64!".into();
+        let e = new(&s).err().expect("refused");
+        assert!(e.contains("ech"), "got: {e}");
+
+        // And ECH without TLS has nowhere to ride, which is the same class of config mistake.
+        let mut plain = node("127.0.0.1", 443);
+        plain.ech = list;
+        let e = new(&plain).err().expect("refused");
+        assert!(e.contains("tls="), "got: {e}");
     }
 }
