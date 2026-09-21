@@ -20,6 +20,7 @@
 
 use crate::kcp::{Session as Kcp, Tune};
 use crate::mux;
+use crate::snappy;
 use std::collections::{HashMap, VecDeque};
 
 /// The largest frame KCP will carry, which is the largest message a session hands back.
@@ -28,6 +29,13 @@ const MAX_FRAME: usize = 64 * 1024;
 /// One mux session: frames on KCP, and the queue of frames that have arrived.
 pub struct Session {
     kcp: Kcp,
+    /// The compression, when the node's KCP settings ask for it. `None` is `nocomp`, and then a frame
+    /// is one message; with it, the frames are a *byte stream* inside snappy chunks, which is why
+    /// `inbox` exists at all.
+    encoder: Option<snappy::Encoder>,
+    decoder: Option<snappy::Decoder>,
+    /// Bytes decoded out of the compression that are not a whole frame yet.
+    inbox: Vec<u8>,
     /// The payloads that have arrived for each stream, in order.
     ///
     /// Per stream rather than one queue, because a session carries many streams at once and their frames
@@ -47,8 +55,12 @@ pub struct Session {
 impl Session {
     /// A session for `conv`, which both ends must agree on - it is the transport's own conversation id.
     pub fn new(conv: u32, tune: Tune) -> Result<Session, String> {
+        let compressing = tune.compress;
         Ok(Session {
             kcp: Kcp::new(conv, tune)?,
+            encoder: compressing.then(snappy::Encoder::new),
+            decoder: compressing.then(snappy::Decoder::new),
+            inbox: Vec::new(),
             arrived: HashMap::new(),
             control: VecDeque::new(),
             closed: Vec::new(),
@@ -117,12 +129,33 @@ impl Session {
         self.kcp.update(now_ms)?;
         let mut buf = vec![0u8; MAX_FRAME];
         while let Some(n) = self.kcp.recv(&mut buf)? {
-            let (frames, used) = mux::parse_all(&buf[..n])?;
-            if used != n {
-                return Err(format!(
-                    "a message of {n} bytes held {used} bytes of whole frames; the transport is \
-                     message-oriented, so a partial frame here means the peer wrote something else"
-                ));
+            // With compression on, a message is part of a byte stream and the frames have to be cut
+            // out of it: chunks do not line up with messages, and one message can hold half a frame or
+            // three. Without it, a message is a frame.
+            let bytes = match self.decoder.as_mut() {
+                Some(decoder) => {
+                    decoder.feed(&buf[..n])?;
+                    let decoded = decoder.take();
+                    if decoded.is_empty() {
+                        continue;
+                    }
+                    self.inbox.extend_from_slice(&decoded);
+                    std::mem::take(&mut self.inbox)
+                }
+                None => buf[..n].to_vec(),
+            };
+            let (frames, used) = mux::parse_all(&bytes)?;
+            if used != bytes.len() {
+                if self.decoder.is_none() {
+                    return Err(format!(
+                        "a message of {} bytes held {used} bytes of whole frames; the transport is \
+                         message-oriented with compression off, so a partial frame here means the peer \
+                         wrote something else",
+                        bytes.len()
+                    ));
+                }
+                // Compression on: the rest is the front of the next frame, so keep it.
+                self.inbox = bytes[used..].to_vec();
             }
             for frame in frames {
                 match frame.command {
@@ -165,7 +198,12 @@ impl Session {
     }
 
     fn send(&mut self, frame: &mux::Frame) -> Result<(), String> {
-        self.kcp.send(&frame.encode())?;
+        let encoded = frame.encode();
+        let message = match self.encoder.as_mut() {
+            Some(encoder) => encoder.encode(&encoded),
+            None => encoded,
+        };
+        self.kcp.send(&message)?;
         Ok(())
     }
 }
@@ -224,6 +262,52 @@ mod tests {
         b.payload(back, b"a reply").expect("payload");
         pump(&mut a, &mut b, 64, &mut now);
         assert_eq!(a.read(back), b"a reply");
+    }
+
+    /// The compressed path: the same stream, with snappy in between. It is a different shape on the
+    /// wire - the frames are a byte stream inside chunks rather than one message each - so it gets its
+    /// own test rather than being assumed to follow from the uncompressed one.
+    #[test]
+    fn a_stream_crosses_with_compression_on() {
+        let tune = Tune::default();
+        assert!(
+            tune.compress,
+            "and that is the default: `nocomp` is what has to be asked for"
+        );
+
+        let mut a = Session::new(21, tune).expect("a");
+        let mut b = Session::new(21, tune).expect("b");
+        let id = a.open().expect("open");
+        // Big enough to span several KCP segments at this MTU, and compressible.
+        let body: Vec<u8> = (0..30_000u32).map(|i| (i % 97) as u8).collect();
+        a.payload(id, &body).expect("payload");
+        a.fin(id).expect("fin");
+
+        let mut now = 0u32;
+        pump(&mut a, &mut b, 400, &mut now);
+        assert_eq!(
+            b.read(id),
+            body,
+            "and it comes back whole out of the chunks"
+        );
+        assert!(b.is_closed(id));
+
+        // The other switch, on the same payload: `nocomp` is a setting rather than an assumption.
+        let plain = Tune {
+            compress: false,
+            ..Tune::default()
+        };
+        let mut c = Session::new(22, plain).expect("c");
+        let mut d = Session::new(22, plain).expect("d");
+        let id = c.open().expect("open");
+        c.payload(id, &body).expect("payload");
+        let mut now = 0u32;
+        pump(&mut c, &mut d, 400, &mut now);
+        assert_eq!(
+            d.read(id),
+            body,
+            "and it works with the compression off as well"
+        );
     }
 
     /// Frames for other streams and frames of other kinds are not mixed into a stream's bytes: a session
@@ -289,8 +373,15 @@ mod tests {
     /// message that is not the frames it claims to be.
     #[test]
     fn a_message_that_is_not_frames_is_refused() {
-        let mut sender = Session::new(13, Tune::default()).expect("sender");
-        let mut receiver = Session::new(13, Tune::default()).expect("receiver");
+        // Without compression, which is the shape this checks: with it on, a message is part of a byte
+        // stream and a few stray bytes are simply not a chunk yet - the decoder waits, correctly, and
+        // there is nothing to refuse.
+        let plain = Tune {
+            compress: false,
+            ..Tune::default()
+        };
+        let mut sender = Session::new(13, plain).expect("sender");
+        let mut receiver = Session::new(13, plain).expect("receiver");
         assert_eq!(receiver.conv(), 13);
         assert!(receiver.next_control().is_none(), "nothing has arrived");
         assert_eq!(receiver.read(1), b"", "and nothing for a stream");

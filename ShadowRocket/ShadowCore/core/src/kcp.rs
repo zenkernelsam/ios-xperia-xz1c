@@ -38,6 +38,9 @@ pub struct Tune {
     pub mtu: usize,
     pub sndwnd: u16,
     pub rcvwnd: u16,
+    /// Whether the frames are run through snappy (v2ray's `nocomp`, inverted, and **on by default**:
+    /// `nocomp: false` is what its field means).
+    pub compress: bool,
 }
 
 impl Default for Tune {
@@ -78,6 +81,7 @@ impl Tune {
             mtu,
             sndwnd: window,
             rcvwnd: window,
+            compress: true,
         })
     }
 }

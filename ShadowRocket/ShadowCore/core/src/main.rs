@@ -31,6 +31,7 @@ mod quic;
 #[cfg(unix)]
 mod relay_pool;
 mod rules;
+mod snappy;
 mod socks;
 mod stream;
 mod tls;
