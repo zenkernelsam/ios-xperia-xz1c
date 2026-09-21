@@ -952,7 +952,24 @@ jbctl 用法（`deploy-ipad-smoke.sh` / `deploy-vmm-compat.sh` / `probe-ipad-vid
 `2` 说明能跑；`137`（SIGKILL）就是没进 trustcache，安装输出里会直接给出补救命令。
 这样这个问题在 `dpkg -i` 时就暴露，而不是等到开跑分才撞墙。
 
-### 12.7 下一步（按依赖排序）【v1.0.381 更新】
+#### 12.6.4 上机前的静态可加载性预检（已全部通过）
+
+iOS 拒绝一个二进制的方式很多，而且报错点常常离真因很远。所以把"能不能被加载"拆成可静态验的几项
+（这些检查现在都做进了 `sbench selftest`，本机与设备跑的是同一份代码）：
+
+| 检查 | 依据 | 结果 |
+|---|---|---|
+| 平台号 = iOS | `LC_BUILD_VERSION` 或 `LC_VERSION_MIN_IPHONEOS` | 7/7 `iOS 14.0`（链接时统一了 `-target arm64-apple-ios14.0`，Rust 内核原来报的是 10.0） |
+| CPU = arm64 | Mach-O header `cputype` | 7/7 |
+| 有代码签名 | `LC_CODE_SIGNATURE` + entitlements 内含 `dynamic-codesigning` | 7/7 |
+| **`cryptid == 0`** | `LC_ENCRYPTION_INFO_64` 的第 3 个 u32 | `shadowcore`/`pttool` 带该命令但 `cryptid=0`（声明成加密的话 iOS 会试着解密，直接失败）；其余无该命令 |
+| **段按 16K 对齐** | 自己解析 `LC_SEGMENT_64`：`vmaddr % 16384` 与 `fileoff % 16384` | 全部 ok（两个二进制里 `pttool` 的 `__DATA` 是 fileoff=0/filesize=0 的零填段，正常） |
+| 依赖库在 iOS 上存在 | `otool -L` | 只有 `libSystem/libresolv/CoreFoundation/Security/libiconv`（这正是 homebrew 版 sing-box 不可用的原因——它链了 iOS 上不存在的 `IOUSBHost`） |
+
+一个自踩的坑记录：第一版检查我把 `filesize % 16384` 也当成必需，于是所有 Go 二进制都报"未页对齐"。
+`filesize` **不必**是页的整数倍（dyld 自己向上取整），真正要的是 `vmaddr` 与 `fileoff` 对齐。
+
+### 12.7 下一步（按依赖排序）【v1.0.383 更新】
 
 **到这一步，本机侧能做的都做完了，剩下的必须用真实 iPad。**
 已证伪的一条捷径：以为能从 VM 自己装包——**不行**。实测：`iproxy` 走 USB（VM 在 iPad 内部，拿不到 USB），
@@ -961,7 +978,7 @@ jbctl 用法（`deploy-ipad-smoke.sh` / `deploy-vmm-compat.sh` / `probe-ipad-vid
 
 1. **用户在 iPad 上（一条命令就够）**：
    ```sh
-   sudo dpkg -i /var/mobile/Documents/ShadowBench_1.0.381.deb
+   sudo dpkg -i /var/mobile/Documents/ShadowBench_1.0.383.deb
    shadowbench-report        # 自检 + 硬件基线 + 四引擎 + 原版行, 全汇总成一个文件
    ```
    然后把 `/var/jb/usr/share/shadowbench/shadowbench-report.txt` 丢进飞牛同步夹即可回传。

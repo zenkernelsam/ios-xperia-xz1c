@@ -4,7 +4,7 @@
 // curl(客户端)、ps(CPU 采样). 越狱 iPad 上这些不一定齐, 而且"逐行换成设备上的等价物"本身
 // 就是新变量. 所以这里把四件事都做进同一个纯 Go 二进制:
 //
-//   origin(内存 blob HTTP 服务) + Shadowsocks 服务端(SIP004 AEAD) + SOCKS5 客户端 + 计量
+//	origin(内存 blob HTTP 服务) + Shadowsocks 服务端(SIP004 AEAD) + SOCKS5 客户端 + 计量
 //
 // 口径与 bench.sh 对齐的地方: 同一个 SS 密码/加密套件; 客户端走 SOCKS5 全量 GET 一个
 // blob; 吞吐 = 一轮内所有连接的总字节 / 最慢连接的墙钟; TTFB 只在单连接时report;
@@ -14,13 +14,15 @@
 // 会偏高; 但所有 contestant 都是同一条基线, 排序与相对关系不受影响.
 //
 // 子命令:
-//   sbench serve --origin-port P --ss-port Q [--size-mb N] [--cipher C] [--password W]
-//   sbench run   --engine-bin PATH [--engine-name N] [--engine-config sc|sb|xr|FILE]
-//                [--conns "1 8"] [--runs 5] [--size-mb 64] [--engine-arg -config]
+//
+//	sbench serve --origin-port P --ss-port Q [--size-mb N] [--cipher C] [--password W]
+//	sbench run   --engine-bin PATH [--engine-name N] [--engine-config sc|sb|xr|FILE]
+//	             [--conns "1 8"] [--runs 5] [--size-mb 64] [--engine-arg -config]
 //
 // SS 线格式按 shadowcore-go(internal/backend/ss.go, 即原版 DLWSSBackend 的格式)实现:
-//   master = EVP_BytesToKey(MD5, salt=nil, 1 iter)  -> subkey = HKDF-SHA1(master, salt, "ss-subkey")
-//   上行 [salt][AEAD(len BE16)][AEAD(payload)]..., 非逐字节自增 nonce; 首段 payload 是目标地址.
+//
+//	master = EVP_BytesToKey(MD5, salt=nil, 1 iter)  -> subkey = HKDF-SHA1(master, salt, "ss-subkey")
+//	上行 [salt][AEAD(len BE16)][AEAD(payload)]..., 非逐字节自增 nonce; 首段 payload 是目标地址.
 package main
 
 import (
@@ -116,10 +118,10 @@ func newAEADFor(cipherName string, k []byte) (cipher.AEAD, error) {
 }
 
 var keyLenFor = map[string]int{
-	"aes-128-gcm":             16,
-	"aes-256-gcm":             32,
-	"chacha20-ietf-poly1305":  32,
-	"chacha20-poly1305":       32,
+	"aes-128-gcm":            16,
+	"aes-256-gcm":            32,
+	"chacha20-ietf-poly1305": 32,
+	"chacha20-poly1305":      32,
 }
 
 // ssReader 解密一条 SS 上行流(客户端 -> 服务端方向).
@@ -474,9 +476,11 @@ func waitPort(port int, timeout time.Duration) bool {
 // ---------------- 引擎配置模板(与 bench.sh 同名同参数) ----------------
 //
 // 注意: sc 与 go 是**两个不同的 schema**, 不能互用 —
-//   sc  = Rust 内核(core/src/main.rs)的顶层 {"listen": "host:port", "servers": [...]}
-//         (与 ShadowCore/scripts/bench.sh 里的 sc.json 一致, 保证口径可比)
-//   go  = Go 原型(cmd/shadowcore)的 {"inbounds": [{...}], "servers": [...]}
+//
+//	sc  = Rust 内核(core/src/main.rs)的顶层 {"listen": "host:port", "servers": [...]}
+//	      (与 ShadowCore/scripts/bench.sh 里的 sc.json 一致, 保证口径可比)
+//	go  = Go 原型(cmd/shadowcore)的 {"inbounds": [{...}], "servers": [...]}
+//
 // 把 sc 模板喂给 Go 原型时, 它不报错也不听你给的端口, 而是静默回落到默认的 127.0.0.1:1080
 // (internal/config 里只有 inbounds/servers 两个顶层键), 于是 waitPort 等不到端口、整行 FAIL.
 const tmplSC = `{"listen": "127.0.0.1:@PORT@",
@@ -856,16 +860,20 @@ func serve(args []string) int {
 // 所以 Mach-O 的检查由本程序自己解析(darwin 平台上没问题的纯 Go 逻辑)。
 
 const (
-	lcBuildVersion      = 0x32
+	lcBuildVersion = 0x32
 	// 注意: 0x24 是 LC_VERSION_MIN_MACOSX, 0x25 才是 LC_VERSION_MIN_IPHONEOS。
 	// 这两个极易写反(自己就踩过), 写反的后果是把 iOS 二进制报成 macOS 或反之。
-	lcVersionMinMacOSX  = 0x24
-	lcVersionMinIPhone  = 0x25
-	lcCodeSignature     = 0x1d
-	platformMacOS       = 1
-	platformIOS         = 2
-	cputypeArm64        = 0x0100000C
-	machMagic64         = 0xFEEDFACF
+	lcVersionMinMacOSX = 0x24
+	lcVersionMinIPhone = 0x25
+	lcCodeSignature    = 0x1d
+	lcSegment64        = 0x19
+	lcEncryptionInfo64 = 0x2c
+	platformMacOS      = 1
+	platformIOS        = 2
+	cputypeArm64       = 0x0100000C
+	machMagic64        = 0xFEEDFACF
+	// iOS arm64 的页大小。段的 vmaddr/fileoff 必须按它对齐, 否则 dyld 映射段时会失败。
+	darwinPageSize = 16384
 )
 
 type machInfo struct {
@@ -877,6 +885,8 @@ type machInfo struct {
 	signed      bool
 	minos       string
 	size        int64
+	cryptid     uint32   // LC_ENCRYPTION_INFO_64 的 cryptid; 非 0 表示声明成加密的, iOS 会试图解密而失败
+	badAlign    []string // 未按页对齐的段
 }
 
 func parseMach(path string) machInfo {
@@ -917,6 +927,23 @@ func parseMach(path string) machInfo {
 			return machInfo{err: "load commands 截断", size: st.Size()}
 		}
 		switch cmd {
+		case lcSegment64:
+			// 只检查"会不会妨碍 iOS 加载"的两项: 段地址与文件偏移的页对齐。
+			// (filesize 不必是页的整数倍 —— dyld 自己会向上取整; 一开始我判错了这一点。)
+			if len(rest) >= 48 {
+				segname := strings.TrimRight(string(rest[0:16]), "\x00")
+				vmaddr := binary.LittleEndian.Uint64(rest[16:24])
+				fileoff := binary.LittleEndian.Uint64(rest[32:40])
+				if segname != "__PAGEZERO" &&
+					(vmaddr%darwinPageSize != 0 || fileoff%darwinPageSize != 0) {
+					m.badAlign = append(m.badAlign, fmt.Sprintf("%s(vm%%16K=%#x,fo%%16K=%#x)",
+						segname, vmaddr%darwinPageSize, fileoff%darwinPageSize))
+				}
+			}
+		case lcEncryptionInfo64:
+			if len(rest) >= 12 {
+				m.cryptid = binary.LittleEndian.Uint32(rest[8:12])
+			}
 		case lcBuildVersion:
 			if len(rest) >= 8 {
 				plat := binary.LittleEndian.Uint32(rest[0:4])
@@ -982,7 +1009,7 @@ var selftestBins = []struct {
 	name  string
 	probe []string
 }{
-	{"sbench", nil},                    // 无参 -> 打印 usage 并返回 2, 能跑就说明可执行
+	{"sbench", nil}, // 无参 -> 打印 usage 并返回 2, 能跑就说明可执行
 	{"shadowbench-dev", nil},
 	{"shadowcore", []string{"-version"}},
 	{"shadowcore-go", []string{"-version"}},
@@ -1048,6 +1075,19 @@ func selftest(args []string) int {
 		}
 		fmt.Printf("  %-16s %8.1fM  %s minos=%s\n", b.name, float64(m.size)/1048576,
 			map[bool]string{true: "arm64/iOS", false: "?"}[m.cpuOK && m.isIOS], m.minos)
+		if m.ok {
+			// 能不能被 iOS 加载: 平台/码签在下面判, 这里先把"加密标志"与"页对齐"报出来
+			load := "load:ok"
+			if m.cryptid != 0 {
+				load = fmt.Sprintf("load:!cryptid=%d(iOS 会尝试解密而失败)", m.cryptid)
+				fail++
+			}
+			if len(m.badAlign) > 0 {
+				load += " !未页对齐:" + strings.Join(m.badAlign, ",")
+				fail++
+			}
+			fmt.Printf("      %s\n", load)
+		}
 		if status != "" {
 			fmt.Printf("      %s\n", strings.TrimRight(status, " ;"))
 		}
