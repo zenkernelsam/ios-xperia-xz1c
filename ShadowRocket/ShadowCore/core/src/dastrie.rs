@@ -42,6 +42,12 @@ const TAIL: u32 = 0x4C49_4154; // 'T','A','I','L'
 /// table maps is zero: the tail compare then asks for a NUL, which is what the leaf stores.
 const TERMINATOR: u8 = 0;
 
+/// How deep `entries` will descend before giving up on a key.
+///
+/// A bound on the search and not on the format: a unit graph that points in a circle would otherwise
+/// be searched forever, and no name a rule can carry is this long.
+const MAX_KEY: usize = 1024;
+
 /// A parsed `rule.trie`: the table, the units and the tails, borrowed from the file.
 #[derive(Debug)]
 pub struct Trie {
@@ -176,6 +182,98 @@ impl Trie {
             return None;
         }
         self.value_at((-(offset as i64)) as usize, &[])
+    }
+
+    /// Every key in the trie, with its value - which is what makes a compiled file loadable rather
+    /// than only queryable.
+    ///
+    /// The walk cannot go backwards, so this is a depth-first search over the units: a unit's children
+    /// are the slots `label + base + 1` for every label, and a negative offset means the key ends here
+    /// (with the rest of it in the tail). The search is what the engine's writer knows for free and a
+    /// reader does not: the file is a set of keys, and without this a reader could only ask about names
+    /// it already had.
+    pub fn entries(&self) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        let Some(root) = self.offset(1) else {
+            return out;
+        };
+        if root < 0 {
+            return out;
+        }
+        let mut path = Vec::new();
+        self.walk(root, &mut path, &mut out);
+        out
+    }
+
+    /// The children of the unit whose base is `base`, in unit order, following each one.
+    fn walk(&self, base: i32, path: &mut Vec<u8>, out: &mut Vec<(String, u64)>) {
+        if path.len() > MAX_KEY {
+            // A file that walks in circles is a file that would not terminate; the bound is on the
+            // search, not on the format.
+            return;
+        }
+        for unit in 0..self.unit_count() {
+            let Some(label) = self.label(unit) else {
+                continue;
+            };
+            // A unit belongs to this base when its slot is `label + base + 1`.
+            if (label as i64 + base as i64 + 1) as usize != unit {
+                continue;
+            }
+            let Some(offset) = self.offset(unit) else {
+                continue;
+            };
+            if label == 0 && offset == 0 {
+                // A slot nothing was placed in: a writer reserves slots it ends up not using, and those
+                // are written as a zero unit. So is the root - which is why this also stops the search
+                // from walking into itself, since the arithmetic would make it its own child.
+                continue;
+            }
+            if label == self.table[TERMINATOR as usize] {
+                // The terminator is not part of a name: whatever it holds belongs to the path so far.
+                if let Some((rest, value)) = self.leaf_at((-offset) as usize) {
+                    if rest.is_empty() {
+                        if let Ok(key) = String::from_utf8(path.clone()) {
+                            out.push((key, value));
+                        }
+                    }
+                }
+                continue;
+            }
+            // A real byte: which one maps to this label. The table is a permutation in every file a
+            // writer with statistics produces, so this is one byte or none.
+            let Some(byte) = (0..=255u8).find(|b| self.table[*b as usize] == label) else {
+                continue;
+            };
+            // The step into this byte is what makes it part of the key, whether the unit is a leaf or
+            // leads further in: leaving it out of the leaf case is a key one byte short.
+            path.push(byte);
+            if offset < 0 {
+                if let Some((rest, value)) = self.leaf_at((-(offset as i64)) as usize) {
+                    let mut key = path.clone();
+                    key.extend_from_slice(rest);
+                    if let Ok(key) = String::from_utf8(key) {
+                        out.push((key, value));
+                    }
+                }
+            } else {
+                self.walk(offset, path, out);
+            }
+            path.pop();
+        }
+    }
+
+    /// The tail at `at`: the rest of the key up to a NUL, then the value.
+    fn leaf_at(&self, at: usize) -> Option<(&[u8], u64)> {
+        let end = self.tail[at..].iter().position(|b| *b == 0)? + at;
+        let rest = &self.tail[at..end];
+        let value_at = end + 1;
+        let bytes = self.tail.get(value_at..value_at + self.value_len)?;
+        let mut value = 0u64;
+        for (i, byte) in bytes.iter().enumerate() {
+            value |= (*byte as u64) << (8 * i);
+        }
+        Some((rest, value))
     }
 
     /// One step of the walk: the label's slot under `base`, if the unit there is really that label.
@@ -612,6 +710,36 @@ mod tests {
         no_units.extend_from_slice(&chunk(TBLU, &identity()));
         let e = Trie::parse(&no_units).expect_err("no units");
         assert!(e.contains("units"), "got: {e}");
+    }
+
+    #[test]
+    fn every_key_can_be_read_back_without_knowing_it_first() {
+        let mut b = Builder::new();
+        b.insert("a.example", 11);
+        b.insert("b.example", 22);
+        b.insert("a.example.com", 33);
+        b.insert(".suffix", 44);
+        b.insert("*SIZE", 4);
+        let bytes = b.save();
+        let trie = Trie::parse(&bytes).expect("parse");
+
+        let mut got = trie.entries();
+        got.sort();
+        let mut want = vec![
+            ("a.example".to_string(), 11),
+            ("b.example".to_string(), 22),
+            ("a.example.com".to_string(), 33),
+            (".suffix".to_string(), 44),
+            ("*SIZE".to_string(), 4),
+        ];
+        want.sort();
+        assert_eq!(got, want, "enumeration has to agree with what was inserted");
+
+        // Every key the search returns is one the walk finds, which is the property that matters:
+        // enumeration and lookup have to disagree about nothing.
+        for (key, value) in &got {
+            assert_eq!(trie.lookup(key), Some(*value), "{key} is in the file");
+        }
     }
 
     fn identity() -> [u8; TABLE_LEN] {
