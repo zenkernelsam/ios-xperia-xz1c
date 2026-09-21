@@ -748,6 +748,37 @@ shadowbench-original <PacketTunnel>   # 原版每记录 AEAD（对拍 + 中位�
   `CombinedOutput` 会一直等（**改过平台号的 Go 二进制在 macOS 上会被启动却不退出**，实测）。
   因此 `selftest` 在 macOS 上跑要加 `--skip-exec`。
 
+#### 12.3.2 三条设备命令在上机前就已“以出厂形态”跑过
+
+三个脚本都支持用 `SB_BIN_DIR` 换掉二进制目录，所以能在 macOS 上用**同名**的 macOS 产物把
+它们原样跑一遍（测的就是 deb 里那份脚本本身，不是另写一份）：
+
+```sh
+FB=<放好 sbench/shadowcore/shadowcore-go/sing-box/xray/pttool 的目录>
+SB_BIN_DIR=$FB sh shadowbench-selftest --skip-exec   # 结构体检(在 macOS 上应报"平台不是 iOS"，正好证明判定有效)
+SB_BIN_DIR=$FB SB_OUT=$TD/result.txt SIZE_MB=8 RUNS=1 CONNS=1 sh shadowbench-all
+SB_BIN_DIR=$FB SB_PACKETTUNNEL=<PacketTunnel> RUNS=3 sh shadowbench-original
+```
+
+实测结果（2026-09-21，本机 macOS，仅供确认“能跑”，不是设备数字）：
+
+| 命令 | 结果 |
+|---|---|
+| `-selftest --skip-exec` | 7 个二进制逐个报结构；macOS 产物被正确判为 `✗ 平台不是 iOS` |
+| `-all` | 一行 `direct 642.9` + **ShadowCore 474.8 / ShadowCore-go 538.6 / Xray 592.8 / sing-box 349.7 MB/s**，结果文件也写出来了 |
+| `-original` | 对拍复现（`ret=80`，ct/tag 与 Go 库一致）+ 中位 **282.3 MB/s / 3.80 CPU-s per GiB**（spread 7.2%） |
+
+修掉的一个 shell 坑：脚本里**不能先把参数拼成字符串再展开** —— `sing-box` 的 args 是
+`run -c`（带空格），展开时被拆成两个词，`sbench` 收到 5 段就报 usage。改用
+`set -- "$@" --row "..."` + `"$@"` 传递。
+
+#### 12.3.3 结果回传：丢进同步夹就能自动回到 VM
+
+`shadowbench-all` 除打屏还会 `tee` 一份到 `SB_OUT`（默认 `/var/mobile/Documents/shadowbench-result.txt`）。
+飞牛同步是**双向**的：把这个文件在 iPad 上丢进它的同步目录，它会同步到 NAS，**再出现在 VM 的
+`~/Library/CloudStorage/飞牛同步-HomeNAS/` 里**，我就能直接读，不必手抄屏幕。
+（不想要就 `SB_OUT=none`。）
+
 `PacketTunnel`（砸壳 appex，~9 MB）**不入包**：那是用户的 app 代码，不适合随 harness 分发；
 飞牛同步目录里已经有一份，拷到 `/var/jb/usr/share/shadowbench/` 即可。
 

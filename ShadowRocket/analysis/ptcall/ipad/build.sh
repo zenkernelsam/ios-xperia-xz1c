@@ -216,8 +216,9 @@ build_deb() {
 # 跑分前先跑这个。它会自己解析 Mach-O(确认 arm64/iOS/已签名)、真的 exec 一次每个
 # 二进制(这是唯一能验证 trustcache/entitlements 生效的办法), 并报 PacketTunnel 在不在。
 # 想只看结构不跑二进制: shadowbench-selftest --skip-exec
-BIN_DIR=/var/jb/usr/bin
-[ -x "$BIN_DIR/sbench" ] || BIN_DIR=/var/root/ShadowBench
+# 调试用: SB_BIN_DIR=<目录> 可换掉二进制目录(本机用 macOS 产物先于跑一遍)
+BIN_DIR="${SB_BIN_DIR:-/var/jb/usr/bin}"
+[ -x "$BIN_DIR/sbench" ] || BIN_DIR="${SB_BIN_DIR:-/var/root/ShadowBench}"
 exec "$BIN_DIR/sbench" selftest --bin-dir "$BIN_DIR" "$@"
 EOS
     chmod 755 "$STAGE/var/jb/usr/bin/shadowbench-selftest"
@@ -227,19 +228,41 @@ EOS
 #!/bin/sh
 # 四引擎对照(全在同一进程内量, 共用同一对 origin/SS 服务端):
 #   SIZE_MB=64 RUNS=5 CONNS="1 8" shadowbench-all
-BIN_DIR=/var/jb/usr/bin
-[ -x "$BIN_DIR/sbench" ] || BIN_DIR=/var/root/ShadowBench
-ROWS=""
-add_row() { [ -x "$BIN_DIR/$1" ] || return 0; ROWS="$ROWS --row $2"; }
+# 输出同时落一份到 SB_OUT(默认 /var/mobile/Documents/shadowbench-result.txt),
+# 方便把结果直接丢进飞牛同步夹再回传(不必手抄屏幕):
+#   SB_OUT=/var/mobile/Documents/x.txt shadowbench-all
+# 调试用: SB_BIN_DIR=<目录> 可换掉二进制目录。
+BIN_DIR="${SB_BIN_DIR:-/var/jb/usr/bin}"
+[ -x "$BIN_DIR/sbench" ] || BIN_DIR="${SB_BIN_DIR:-/var/root/ShadowBench}"
 # 注意 Rust 内核用 sc 模板(顶层 listen), Go 原型用 go 模板(inbounds[]), 两者 schema 不同
-add_row shadowcore    "ShadowCore|$BIN_DIR/shadowcore|-config|sc"
-add_row shadowcore-go "ShadowCore-go|$BIN_DIR/shadowcore-go|-config|go"
-add_row xray          "Xray|$BIN_DIR/xray|-c|xr"
-add_row sing-box      "sing-box|$BIN_DIR/sing-box|run -c|sb"
-if [ -z "$ROWS" ]; then echo "no engine binary in $BIN_DIR" >&2; exit 1; fi
-# shellcheck disable=SC2086
-exec "$BIN_DIR/sbench" run $ROWS \
-    --size-mb "${SIZE_MB:-64}" --runs "${RUNS:-5}" --conns "${CONNS:-1 8}"
+# 参数用 set -- / "$@" 拼: 不能先拼成字符串再展开 —— sing-box 的 args 是 "run -c",
+# 带空格, 展开时会被拆成两个词, sbench 收到 5 段就会报 usage（已踩过）。
+set -- --size-mb "${SIZE_MB:-64}" --runs "${RUNS:-5}" --conns "${CONNS:-1 8}"
+rows=0
+if [ -x "$BIN_DIR/shadowcore" ]; then
+    set -- "$@" --row "ShadowCore|$BIN_DIR/shadowcore|-config|sc"; rows=$((rows+1))
+fi
+if [ -x "$BIN_DIR/shadowcore-go" ]; then
+    set -- "$@" --row "ShadowCore-go|$BIN_DIR/shadowcore-go|-config|go"; rows=$((rows+1))
+fi
+if [ -x "$BIN_DIR/xray" ]; then
+    set -- "$@" --row "Xray|$BIN_DIR/xray|-c|xr"; rows=$((rows+1))
+fi
+if [ -x "$BIN_DIR/sing-box" ]; then
+    set -- "$@" --row "sing-box|$BIN_DIR/sing-box|run -c|sb"; rows=$((rows+1))
+fi
+if [ "$rows" -eq 0 ]; then echo "no engine binary in $BIN_DIR" >&2; exit 1; fi
+SB_OUT="${SB_OUT:-/var/mobile/Documents/shadowbench-result.txt}"
+out=""
+case "$SB_OUT" in ""|"none") ;; *) out="$SB_OUT";; esac
+if [ -n "$out" ]; then
+    mkdir -p "$(dirname "$out")" 2>/dev/null || true
+    echo "[shadowbench] $rows row(s), result also -> $out"
+    "$BIN_DIR/sbench" run "$@" | tee "$out"
+    exit $?
+fi
+"$BIN_DIR/sbench" run "$@"
+exit $?
 EOS
     chmod 755 "$STAGE/var/jb/usr/bin/shadowbench-all"
 
@@ -268,9 +291,10 @@ EOS
 #!/bin/sh
 # 量原版引擎的每记录 AEAD（组件级外挂, 不需要 App/NE）。
 #   ./shadowbench-original [PacketTunnel 路径]
-PT="${1:-/var/jb/usr/share/shadowbench/PacketTunnel}"
-BIN_DIR=/var/jb/usr/bin
-[ -x "$BIN_DIR/pttool" ] || BIN_DIR=/var/root/ShadowBench
+# 调试用: SB_BIN_DIR=<目录> 可换掉二进制目录。
+PT="${1:-${SB_PACKETTUNNEL:-/var/jb/usr/share/shadowbench/PacketTunnel}}"
+BIN_DIR="${SB_BIN_DIR:-/var/jb/usr/bin}"
+[ -x "$BIN_DIR/pttool" ] || BIN_DIR="${SB_BIN_DIR:-/var/root/ShadowBench}"
 KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 NONCE=a0a1a2a3a4a5a6a7a8a9aaab
 if [ ! -f "$PT" ]; then
