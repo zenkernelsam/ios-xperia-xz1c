@@ -196,7 +196,10 @@ hosts 是纯 ObjC 的 `DLWDomainTrie`：`insertDomain:data:head:` 小写化、`*
 **状态**：已在 ShadowCore 实现（`ShadowCore/core/src/backend/vless_enc.rs`，配置键 `encryption=`）：两段 BLAKE3 的 derive-key、
 AES-256-GCM/ChaCha20-Poly1305、nonce 先增后用、固定 nonce 的 pfs 应答、分段带间隔的 hello、`random` 只搔 5 字节头 + 跳过计数。
 KDF 另用 **Go 侧（`lukechampine.com/blake3`）生成的 KAT** 钉住，因为 Rust 的 `blake3` crate 只接受 `&str` context。
-**未验**：与 Xray 的真实互通段（`interop.sh` 未加）。
+**已验**：`interop.sh` 的 `=== vless encryption (peer: Xray) ===` 段——客户端与**真实 Xray 互通**（完整握手 + 0-RTT 票据复用各一轮，origin 两条 `200`），
+密钥对由 `ShadowCore/core/scripts/enc-keypair.go` 生成（服务端 64B seed / 客户端 1184B 封装公钥）。
+当场拓出的两个实现细节：读/写两个方向的 AEAD **不是同一个**（写侧 ctx = 客户端自己发的公钥，读侧 ctx = 服务端那条固定 nonce 的应答），
+以及**票据句柄是明文的前 16 字节而不是密文**（引用是原地解密后再取）。
 
 *本节三处（§5/§6/§7）来自第二次以「只读、只汇报」为约束的 IDA 取证任务（同一 MCP，`py_eval`/`decompile`/`xrefs_to`）。*
 

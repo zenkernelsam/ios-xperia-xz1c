@@ -59,7 +59,12 @@
   AEAD = AES-256-GCM / ChaCha20-Poly1305，nonce 先增后用，数据帧 = `17 03 03 <u16 BE>` 且**头自身即 AAD**；
   握手记录（交换/票据/padding）**不带**那个五字节头。验收：10 条单测（含 NIST SP 800-38A 的 AES-256-CTR 向量、
   Go 的四组 KAT、用自己持私钥的 X25519 NFS 密钥把客户端 hello 逐记录开出来、两向 records 一趟 20000 字节且分段读）。
-  ⚠️ **未做**：与 Xray 的真实互通段（`scripts/interop.sh` 里还没有 vless-enc 一节），以及引用实现里 “0-RTT 票据被拒时自动重拨” 那条（本层在 dial 之下，改成清缓存 + 报错）。
+  ✅ **与真实 Xray 互通（已验）**：`scripts/interop.sh` 新增 `=== vless encryption (peer: Xray) ===` 段，密钥对由 `scripts/enc-keypair.go` 现场生成
+  （Xray 的 inbound 收 64 字节 ML-KEM-768 seed，客户端收 1184 字节封装公钥），测试**故意拨两次**：第一条跑完整前向保密握手并拿到票据，
+  第二条复用它（读的是节点随机半而不是 padding——另一条读路径）。证据：`vless_enc_carries_a_body_both_ways_through_a_node` 一次通过，
+  origin 日志两条 `GET / HTTP/1.0 200`。这条测试当场拓回两个真 bug：读侧的 peer AEAD 没交接、写侧用了对端的 ctx（两边都不是彼此的）；
+  以及票据句柄取错了——引用是在**原地**解密后取前 16 字节，所以发回去的是明文而不是密文。
+  ⚠️ 仍未做：引用实现里 “0-RTT 票据被拒时自动重拨” 那条（本层在 dial 之下，改成清缓存 + 报错）。
 - **U3 DNS + Fake-IP**：UDP/TCP/DoT/DoH/DoQ + ECH；fake-ip 池与反查（对应 §2.6/§6.15）。
   ✅ 伪 IP 池 + 反查；UDP/TCP（含 RFC 1035 §4.2.2 截断重试）/DoT/DoH(H1 + H2)/**DoQ（RFC 9250）** 均完成，
   五个传输在 `interop.sh` 里**各自有独立对端**（Go 节点 / Xray / quic-go），DoQ 的客户端保留一条连接并按查询加流（§5.5.1）。

@@ -850,7 +850,9 @@ impl Client {
         stream.flush().ok();
         Ok(Conn::new(
             stream,
-            Reader::owed(united.clone(), self.use_aes, Owe::Random(16)),
+            // A resumed session has no peer key yet: the node's first sixteen bytes are what it is
+            // derived from, which is why this stage exists at all.
+            Reader::owed(united.clone(), self.use_aes, Owe::Random(16), None),
             Writer::new(aead, united, self.use_aes),
             scramble,
         ))
@@ -946,15 +948,18 @@ impl Client {
         let mut united = pfs_key.clone();
         united.extend_from_slice(&nfs_key);
 
-        let mut peer = Aead::new(&body_bytes[..PFS_REPLY - TAG], &united, self.use_aes)?;
+        let mut reader = Aead::new(&body_bytes[..PFS_REPLY - TAG], &united, self.use_aes)?;
+        let writer = Aead::new(&pfs_public, &united, self.use_aes)?;
 
         // The ticket: sixteen bytes the node sealed, of which the first two say how long it is good
-        // for. It is what a resumed session sends back.
+        // for. It is what a resumed session sends back - and what is sent back is the *plaintext*,
+        // not the sealed form, because the reference opens it in place and then takes the first
+        // sixteen bytes of that same buffer.
         let mut sealed_ticket = vec![0u8; handle_size()];
         read_exact(&mut *stream, &mut sealed_ticket)
             .map_err(|e| format!("the ticket failed: {e}"))?;
-        let ticket_for_auth = sealed_ticket.clone();
-        peer.open(&mut sealed_ticket, &[])?;
+        reader.open(&mut sealed_ticket, &[])?;
+        let handle = sealed_ticket.clone();
         let seconds = decode_length(&sealed_ticket);
 
         // Then the padding's length, and the padding itself, which is read on the first read rather
@@ -963,7 +968,7 @@ impl Client {
         let mut sealed_length = vec![0u8; 18];
         read_exact(&mut *stream, &mut sealed_length)
             .map_err(|e| format!("the padding length failed: {e}"))?;
-        peer.open(&mut sealed_length, &[])?;
+        reader.open(&mut sealed_length, &[])?;
         let owed = decode_length(&sealed_length) as usize;
         if owed < TAG {
             return Err(format!(
@@ -975,17 +980,15 @@ impl Client {
             let mut held = self.ticket.lock().expect("the ticket");
             *held = Some(Ticket {
                 pfs_key,
-                handle: ticket_for_auth[..16].to_vec(),
+                // Cloned because the scrambling below still needs the handle as a counter's iv.
+                handle: handle.clone(),
                 expires: Instant::now() + Duration::from_secs(u64::from(seconds)),
             });
         }
         let scramble = match self.spec.xor {
             Xor::Random => Some(Scramble {
                 out: Ctr::new(&derive_key(CTR_CONTEXT, &united), &iv)?,
-                peer: Some(Ctr::new(
-                    &derive_key(CTR_CONTEXT, &united),
-                    &ticket_for_auth[..16],
-                )?),
+                peer: Some(Ctr::new(&derive_key(CTR_CONTEXT, &united), &handle)?),
                 out_skip: 0,
                 out_partial: Vec::with_capacity(HEADER),
                 in_skip: owed,
@@ -995,8 +998,17 @@ impl Client {
         };
         Ok(Conn::new(
             stream,
-            Reader::owed(united.clone(), self.use_aes, Owe::Padding(owed)),
-            Writer::new(peer, united.clone(), self.use_aes),
+            // Two keys, one per direction, and they are not each other's: the writer's context is
+            // the public key this client sent, and the reader's is the answer the node sealed under
+            // the fixed nonce. The reader keeps the one the handshake already counted two nonces on,
+            // because the padding it owes is the third.
+            Reader::owed(
+                united.clone(),
+                self.use_aes,
+                Owe::Padding(owed),
+                Some(reader),
+            ),
+            Writer::new(writer, united.clone(), self.use_aes),
             scramble,
         ))
     }
@@ -1174,13 +1186,13 @@ struct Reader {
 }
 
 impl Reader {
-    fn owed(united: Vec<u8>, use_aes: bool, owe: Owe) -> Reader {
+    fn owed(united: Vec<u8>, use_aes: bool, owe: Owe, peer: Option<Aead>) -> Reader {
         let (stage, want) = match owe {
             Owe::Random(n) => (Stage::Key, vec![0u8; n]),
             Owe::Padding(n) => (Stage::Padding, vec![0u8; n]),
         };
         Reader {
-            peer: None,
+            peer,
             united,
             use_aes,
             stage,

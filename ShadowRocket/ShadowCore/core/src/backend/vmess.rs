@@ -679,6 +679,58 @@ mod tests {
         reaches_through("Vmess", "SHADOWCORE_VMESS_INTEROP");
     }
 
+    /// VLESS Encryption against Xray - the implementation the construction comes from, so this is
+    /// the only thing that can say whether §6.2's corrected form was built right.
+    ///
+    /// Two rounds on purpose. The first does the full forward-secrecy handshake and earns a ticket;
+    /// the second is asked to resume from it, which reads the node's random half where the first
+    /// read its padding. One round would leave that whole path unexercised, and it is the one path a
+    /// client keeps using after its first connection.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vless_enc_carries_a_body_both_ways_through_a_node() {
+        let addr = std::env::var("SHADOWCORE_VLESS_ENC_INTEROP").expect("set it to host:port");
+        let key = std::env::var("SHADOWCORE_VLESS_ENC_KEY").expect("set the client's key");
+        let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
+        let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("set the origin address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+
+        let mut srv = node("VLESS");
+        srv.host = host.into();
+        srv.port = port.parse().expect("port");
+        srv.password = uuid;
+        srv.encryption = format!("{}.native.0rtt.{key}", crate::backend::vless_enc::PREFIX);
+        let backend = new(&srv).expect("backend");
+
+        for round in 1..=2 {
+            let mut conn = backend
+                .dial(&target, Duration::from_secs(10))
+                .expect("dial");
+            conn.write_all(format!("GET / HTTP/1.0\r\nHost: {target}\r\n\r\n").as_bytes())
+                .expect("request");
+            conn.flush().expect("flush");
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match conn.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got.extend_from_slice(&buf[..n]);
+                        if got.windows(MARKER.len()).any(|w| w == MARKER) {
+                            break;
+                        }
+                    }
+                    Err(e) => panic!("round {round}: read through the encrypted node: {e}"),
+                }
+            }
+            assert!(
+                got.windows(MARKER.len()).any(|w| w == MARKER),
+                "round {round}: the body never arrived; {} bytes came back",
+                got.len()
+            );
+        }
+    }
+
     /// Both type strings are served by this one builder, which is the registry's
     /// aliasing claim made concrete.
     #[test]

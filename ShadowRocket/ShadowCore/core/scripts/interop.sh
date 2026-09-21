@@ -683,6 +683,55 @@ else
 fi
 kill $H2PID 2>/dev/null; H2PID=
 
+# ---- U2: VLESS Encryption, against the implementation the construction is from ----
+#
+# §6.2's prose said "x25519 + HKDF" and the binary says otherwise (`FORMATS_RECOVERED.md` §7): the
+# key exchange is X25519 *and* ML-KEM-768, the schedule is BLAKE3's derive-key mode, and a data
+# record is a TLS 1.3 record whose header is its own AAD. None of that can be checked against a
+# second implementation written from the same notes, so the peer here is Xray, whose construction
+# this is. The test dials twice on purpose: the first handshake earns a ticket and the second
+# resumes from it, which is a different read path on both an implementation and the peer's side.
+#
+# The pair is minted by a Go helper because one half of it can only be expressed there: Xray's
+# inbound takes the 64-byte ML-KEM-768 seed, and the client takes the 1184-byte encapsulation key
+# derived from it, so the same process has to produce both.
+echo "[interop] === vless encryption (peer: Xray) ==="
+if command -v xray >/dev/null; then
+  UUID="de305d54-75b4-431b-adb2-eb6b9e546014"
+  NPORT=$(freeport)
+  PAIR=$(go run scripts/enc-keypair.go 2>/dev/null) || PAIR=
+  SEED=$(printf '%s\n' "$PAIR" | sed -n 's/^seed=//p')
+  PUB=$(printf '%s\n' "$PAIR" | sed -n 's/^pub=//p')
+  if [ -z "$SEED" ] || [ -z "$PUB" ]; then
+    echo "  FAIL: the ML-KEM-768 key pair generator said nothing"
+    fail=1
+  else
+    printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"vless","settings":{"clients":[{"id":"%s"}],"decryption":"mlkem768x25519plus.native.600s.%s"}}],"outbounds":[{"protocol":"freedom"}]}\n' \
+      "$NPORT" "$UUID" "$SEED" > "$TMP/xr-enc.json"
+    xray -c "$TMP/xr-enc.json" >"$TMP/xr-enc.log" 2>&1 & XRPID=$!
+    if wait_port "$NPORT"; then
+      if env SHADOWCORE_VLESS_ENC_INTEROP="127.0.0.1:$NPORT" SHADOWCORE_VLESS_ENC_KEY="$PUB" \
+             SHADOWCORE_INTEROP_UUID="$UUID" SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+             cargo test --quiet -- --ignored --nocapture vless_enc_carries \
+               >"$TMP/enc-test.log" 2>&1; then
+        grep -E '^test result' "$TMP/enc-test.log" | sed 's/^/  /' || true
+        echo "  PASS: a VLESS-encrypted request went up and a body came back through Xray, twice: handshake, then resumption"
+      else
+        echo "  FAIL: VLESS Encryption against Xray"
+        cat "$TMP/enc-test.log" "$TMP/xr-enc.log"
+        fail=1
+      fi
+    else
+      echo "  FAIL: the xray vless-enc inbound did not start"
+      tail -5 "$TMP/xr-enc.log"
+      fail=1
+    fi
+    kill $XRPID 2>/dev/null; XRPID=
+  fi
+else
+  echo "  SKIP: xray is not installed - VLESS Encryption interop is NOT verified"
+fi
+
 if [ $fail -eq 0 ]; then
   echo "[interop] ALL PASS"
 else
