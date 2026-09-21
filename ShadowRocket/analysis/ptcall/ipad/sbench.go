@@ -680,6 +680,19 @@ func runRowOne(r rowSpec, conns, originPort, ssPort int, password, cipherName st
 	_ = cmd.Wait()
 	logFile.Close()
 	report(r.name, cpuChildrenSeconds()-cpuBefore, conns, sizeMB, rounds)
+	// 不往 TMPDIR 里积垃圾: 配置每次都不同(端口随机), 用完即删。
+	// 日志只在"这一行跑出了数"时删 —— 失败时留着, 便于按提示看 log tail。
+	_ = os.Remove(cfgPath)
+	success := false
+	for _, st := range rounds {
+		if st.bytes > 0 {
+			success = true
+			break
+		}
+	}
+	if success {
+		_ = os.Remove(logPath)
+	}
 }
 
 // ---------------- run ----------------

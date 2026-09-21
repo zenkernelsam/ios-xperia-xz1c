@@ -4,6 +4,7 @@
 #   bash build.sh app     # 只出 iOS 二进制（三种构建方式见下）
 #   bash build.sh deb     # 出 deb（staging 双布局 + control/postinst + trustcache + dpkg-deb）
 #   bash build.sh publish # 推到飞牛同步目录, 并**清掉那里的旧版本**（DRY_RUN=1 只看不删）
+#   bash build.sh clean   # 回收本工程自己的中间产物（clean all 连 rust 缓存与源码一起清）
 #   bash build.sh all     # app + deb
 #   bash build.sh run     # 在**本机(macOS)** 先搬一遍口径, 确认引擎与 harness 都是活的
 #
@@ -202,6 +203,7 @@ build_deb() {
     mkdir -p "$STAGE/DEBIAN" \
              "$STAGE/var/jb/usr/bin" \
              "$STAGE/var/jb/usr/share/shadowbench" \
+             "$STAGE/var/jb/usr/share/shadowbench/tmp" \
              "$STAGE/var/root/ShadowBench"
 
     for spec in "${BINS[@]}"; do
@@ -216,16 +218,18 @@ build_deb() {
 # 只能跑一个命令时用这个。它把下面四件事依次做完, 全部写进一个文件:
 #   1) selftest(环境/二进制/签名/能不能跑)  2) 设备硬件基线
 #   3) 四引擎对照(aes-256-gcm, conns 1 与 8)  4) 原版 appex 的每记录 AEAD(若已放好)
-# 输出: $SB_OUT (默认 /var/mobile/Documents/shadowbench-report.txt)
+# 输出: $SB_OUT (默认 /var/jb/usr/share/shadowbench/shadowbench-report.txt)
 # 在 iPad 上把这个文件丢进飞牛同步目录, 它会自动同步回 VM。
 # 参数: SIZE_MB / RUNS / CONNS / SB_BIN_DIR / SB_PACKETTUNNEL 均可覆盖。
+# 不往别人的地盘写东西: 临时文件与报告都放在包自己拥有的目录里, 卸载时 dpkg 一并收走。
 BIN_DIR="${SB_BIN_DIR:-/var/jb/usr/bin}"
 [ -x "$BIN_DIR/sbench" ] || BIN_DIR="${SB_BIN_DIR:-/var/root/ShadowBench}"
-TMPDIR="${SB_TMPDIR:-/var/mobile/tmp}"
+TMPDIR="${SB_TMPDIR:-/var/jb/usr/share/shadowbench/tmp}"
 mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=/tmp
 export TMPDIR
-OUT="${SB_OUT:-/var/mobile/Documents/shadowbench-report.txt}"
-mkdir -p "$(dirname "$OUT")" 2>/dev/null || true
+OUT="${SB_OUT:-/var/jb/usr/share/shadowbench/shadowbench-report.txt}"
+# 写不了就退到我们的临时目录, 而不是默默失败(tee 会报错但屏幕上还是有输出)
+if ! mkdir -p "$(dirname "$OUT")" 2>/dev/null; then OUT="$TMPDIR/shadowbench-report.txt"; fi
 SZ="${SIZE_MB:-64}"; RN="${RUNS:-5}"; CN="${CONNS:-1 8}"
 {
     echo "== shadowbench report"
@@ -277,16 +281,16 @@ EOS
 #!/bin/sh
 # 四引擎对照(全在同一进程内量, 共用同一对 origin/SS 服务端):
 #   SIZE_MB=64 RUNS=5 CONNS="1 8" shadowbench-all
-# 输出同时落一份到 SB_OUT(默认 /var/mobile/Documents/shadowbench-result.txt),
+# 输出同时落一份到 SB_OUT(默认包自己目录下的 shadowbench-report.txt),
 # 方便把结果直接丢进飞牛同步夹再回传(不必手抄屏幕):
-#   SB_OUT=/var/mobile/Documents/x.txt shadowbench-all
+#   SB_OUT=/var/jb/usr/share/shadowbench/x.txt shadowbench-all
 # 调试用: SB_BIN_DIR=<目录> 可换掉二进制目录。
 BIN_DIR="${SB_BIN_DIR:-/var/jb/usr/bin}"
 [ -x "$BIN_DIR/sbench" ] || BIN_DIR="${SB_BIN_DIR:-/var/root/ShadowBench}"
 # 内核把它的一堆临时文件放在 std::env::temp_dir()(规则库 .db、lua 脚本、roots der、quic 目录)。
 # ssh 进来的 shell 里 TMPDIR 不一定是 root 可写的, 所以显式给一个并导出——否则引擎可能
 # 在启动阶段就因写不了规则库而挂, 而且报错点看起来很偏。
-TMPDIR="${SB_TMPDIR:-/var/mobile/tmp}"
+TMPDIR="${SB_TMPDIR:-/var/jb/usr/share/shadowbench/tmp}"
 mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=/tmp
 export TMPDIR
 # 注意 Rust 内核用 sc 模板(顶层 listen), Go 原型用 go 模板(inbounds[]), 两者 schema 不同
@@ -308,7 +312,7 @@ if [ -x "$BIN_DIR/sing-box" ]; then
     set -- "$@" --row "sing-box|$BIN_DIR/sing-box|run -c|sb"; rows=$((rows+1))
 fi
 if [ "$rows" -eq 0 ]; then echo "no engine binary in $BIN_DIR" >&2; exit 1; fi
-SB_OUT="${SB_OUT:-/var/mobile/Documents/shadowbench-result.txt}"
+SB_OUT="${SB_OUT:-/var/jb/usr/share/shadowbench/shadowbench-report.txt}"
 out=""
 case "$SB_OUT" in ""|"none") ;; *) out="$SB_OUT";; esac
 if [ -n "$out" ]; then
@@ -331,7 +335,7 @@ EOS
 BIN_DIR="${SB_BIN_DIR:-/var/jb/usr/bin}"
 [ -x "$BIN_DIR/sbench" ] || BIN_DIR="${SB_BIN_DIR:-/var/root/ShadowBench}"
 # 与 shadowbench-all 同理: 内核的临时文件走 std::env::temp_dir(), 显式给一个可写目录
-TMPDIR="${SB_TMPDIR:-/var/mobile/tmp}"
+TMPDIR="${SB_TMPDIR:-/var/jb/usr/share/shadowbench/tmp}"
 mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=/tmp
 export TMPDIR
 ENG="$BIN_DIR/shadowcore"          # Rust 内核
@@ -357,7 +361,7 @@ EOS
 PT="${1:-${SB_PACKETTUNNEL:-/var/jb/usr/share/shadowbench/PacketTunnel}}"
 BIN_DIR="${SB_BIN_DIR:-/var/jb/usr/bin}"
 [ -x "$BIN_DIR/pttool" ] || BIN_DIR="${SB_BIN_DIR:-/var/root/ShadowBench}"
-TMPDIR="${SB_TMPDIR:-/var/mobile/tmp}"
+TMPDIR="${SB_TMPDIR:-/var/jb/usr/share/shadowbench/tmp}"
 mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=/tmp
 export TMPDIR
 KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
@@ -384,8 +388,9 @@ EOS
         printf '%s\t/%s\n' "$h" "${f#"$STAGE/"}" >> "$tc"
     done < <(find "$STAGE" -type f -print0)
 
-    cp "$DIR/deb/DEBIAN/control" "$DIR/deb/DEBIAN/postinst" "$DIR/deb/DEBIAN/prerm" "$STAGE/DEBIAN/"
-    chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm"
+    cp "$DIR/deb/DEBIAN/control" "$DIR/deb/DEBIAN/postinst" "$DIR/deb/DEBIAN/prerm" \
+        "$DIR/deb/DEBIAN/postrm" "$STAGE/DEBIAN/"
+    chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"
     sed -i '' -e "s/@VERSION@/$VERSION/g" \
         -e "s/@MIN_IOS@/$MIN_IOS/g" \
         -e "s/@INSTALLED_SIZE@/$(du -sk "$STAGE" | awk '{print $1}')/g" \
@@ -474,10 +479,31 @@ publish() {
     ls -la "$sync"/ShadowBench_*.deb 2>/dev/null | awk '{print "  ", $5, $9}'
 }
 
+# clean: 回收本工程自己的中间产物。这台机子磁盘不富余, 而且用户明确要求"不要乱拉屎",
+# 所以把"哪些可以删、删了会失去什么"固定成一个命令, 而不是让人去猜。
+#   bash build.sh clean        清测试草稿/日志/中间拷贝, 保留: 克隆的源码、rust 缓存、build/ 产物
+#   bash build.sh clean all    再清 rust 缓存(915MB)与克隆源码与 build/, 下次构建要重新下源码
+clean() {
+    local mode="${1:-soft}"
+    rm -f "$WORK"/*.log "$WORK"/blob.bin "$WORK"/sb*.json "$WORK"/thr*.sh "$WORK"/throttle_test.sh \
+          "$WORK"/*.txt 2>/dev/null
+    rm -rf "$WORK/macprobe" 2>/dev/null
+    if [[ "$mode" == "all" ]]; then
+        rm -rf "$WORK/rust-ios-target" "$WORK/src" "$OUT" 2>/dev/null
+    fi
+    echo "== after clean (\"$mode\"):"
+    du -sh "$WORK" "$OUT" 2>/dev/null
+    if [[ "$mode" != "all" ]]; then
+        echo "  kept: work/src (cloned engines), work/rust-ios-target (~915M, saves ~4min/rebuild), build/"
+        echo "  drop those too with: bash build.sh clean all"
+    fi
+}
+
 case "${1:-all}" in
     app) build_app "${2:-}" ;;
     deb) build_deb ;;
     publish) publish "${2:-}" ;;
+    clean) clean "${2:-}" ;;
     run) run_local ;;
     all) build_app && build_deb ;;
     *)   sed -n '2,7p' "$0"; exit 2 ;;

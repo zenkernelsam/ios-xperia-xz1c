@@ -1,0 +1,21 @@
+#!/bin/sh
+# postrm: dpkg 已经把包内文件删了 —— 包括 /var/jb/usr/share/shadowbench/ 下的
+# trustcache.txt 与 tmp/(内核的临时文件、sbench 的临时 config 都放在那里)。
+# 这里只交代**不属于包**的东西, 不替用户做决定:
+#
+#   1) trustcache 条目: rootless 下是 postinst 用 `jbctl trustcache add` 加的, 指向的二进制
+#      已经不存在了。留着无害(重启后也会失效), 想立刻清掉就自己跑 jbctl(子命令名以你的
+#      版本为准, 我们不去猜)。
+#   2) 用户自己的文件: 放在 /var/jb/usr/share/shadowbench/ 的砸壳 PacketTunnel、以及
+#      你自己拷出来的 report 副本, 都不是包的资产, 不会被删。
+set -e
+case "${1:-}" in
+    remove|purge)
+        echo "shadowbench: package files removed (including its own tmp dir)."
+        echo "  left behind on purpose:"
+        echo "    /var/jb/usr/share/shadowbench/PacketTunnel   (only if you put one there)"
+        echo "  trustcache entries added by postinst may still point at the removed binaries;"
+        echo "  they are harmless and expire on reboot."
+        ;;
+esac
+exit 0

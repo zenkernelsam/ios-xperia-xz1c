@@ -1,5 +1,14 @@
 #!/bin/sh
-# prerm: 只回收 postinst 自己造的东西; 包内文件由 dpkg 处理.
+# prerm: 只回收 postinst 自己造的东西; 包内文件由 dpkg 处理。
+#
+# 注意这里**不能只删一个名字**: postinst 会给整套命令都建 /usr/local/bin 软链
+# (rootful 布局下方便直接敲命令), 卸载时要全部回收。用"指向 /var/root/ShadowBench 的
+# 软链"来判定, 比硬列名字稳 —— 以后加命令不用再改这里, 也绝不会碰到别人的文件。
 set -e
-rm -f /usr/local/bin/shadowbench-dev 2>/dev/null || true
+for link in /usr/local/bin/*; do
+    [ -L "$link" ] || continue
+    case "$(readlink "$link" 2>/dev/null)" in
+        /var/root/ShadowBench/*) rm -f "$link" ;;
+    esac
+done
 exit 0

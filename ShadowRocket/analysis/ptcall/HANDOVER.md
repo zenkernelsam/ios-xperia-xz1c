@@ -973,6 +973,43 @@ DRY_RUN=1 bash build.sh publish   # 只看会删什么; KEEP=<n> 可改保留份
 删逻辑已在临时目录里先验过（DRY_RUN 不删、真删时无关文件不受影响）才碰的真目录——这是既有规矩
 （“删除操作需先在临时环境测试”）。
 
+### 12.3.4 卸载与清理（用户要求："千万不要乱拉屎"）
+
+**卸载（iPad）**
+
+```sh
+dpkg -r com.shadowbench.engines     # 删包
+dpkg -P com.shadowbench.engines     # 连配置一起 purge
+```
+Sileo/Zebra 里搜 `ShadowBench` → Remove；**Filza 只能装不能卸**（它调的是 dpkg -i）。
+
+**包会自动收走什么**（dpkg 拥有）：
+
+| 路径 | 卸载时 |
+|---|---|
+| `/var/jb/usr/bin/*`（11 个二进制 + 5 个脚本） | 删 |
+| `/var/root/ShadowBench/*`（rootful 副本） | 删 |
+| `/var/jb/usr/share/shadowbench/{trustcache.txt,tmp/}` | 删（tmp 里是内核的临时文件与 sbench 的临时 config） |
+| `/usr/local/bin/*` 软链 | 由 `prerm` 删（见下方修正记录） |
+
+**故意留下**（不是包的资产，不替用户决定）：用户自己放进去的 `PacketTunnel`、以及用户拷出去的
+report 副本；还有 `postinst` 加的 **trustcache 条目**（指向已删二进制，无害，重启后失效）。
+
+**本机侧清理**：`bash build.sh clean`（清草稿/日志/中间拷贝）与 `bash build.sh clean all`
+（再清 rust 缓存 ~915M + 克隆源码 + `build/`，下次构建要重新下源码）。实测 `work/` 980M、`build/` 194M，
+其中 915M 是 Rust 的 target 缓存（留着换每次重编省 ~4 分钟）。
+
+**这一轮因为"别乱拉屎"而修的三处**：
+
+1. `prerm` 原来只删 `/usr/local/bin/shadowbench-dev` 一个软链，而 `postinst` 已经会给整套
+   命令建链 → 卸载后留下 10 个死链。现在改成"删所有指向 `/var/root/ShadowBench/` 的软链"，
+   既不漏也不误伤别人（临时目录里验过：普通文件与非本包的软链都不动）。
+2. 临时目录原来指向 `/var/mobile/tmp` —— 那是 iOS 上本来没有、由我们新建的目录，引擎的规则库与
+lua 临时文件会积在里面。现在改成包自己拥有的 `/var/jb/usr/share/shadowbench/tmp`（payload 里带空目录，
+dpkg 卸载时一并删）。
+3. 报告默认写到 `/var/mobile/Documents/`（卸载不会被清）；改到包目录，并在写不进去时退到临时目录；
+   同时 `sbench` 现在会回收自己的临时 config/日志（失败时保留日志便于排查）。
+
 ---
 
 ## 附：本会话中与本任务无关但已落盘的内容
