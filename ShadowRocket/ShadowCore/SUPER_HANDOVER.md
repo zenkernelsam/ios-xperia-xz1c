@@ -532,7 +532,32 @@ ShadowCore/                       # ★ 自研内核
 2. **16 连接：两两差值 9~18%，但行的散布 ±9~27% 更大 → 全不可判**。所以“16 连接下谁快”在这个环境下不是“没测”，而是“测了但分辨不出来”。
 3. **同一行的绝对值跨轮不可比**：`direct` 天花板 2158 → 1484 MB/s（±36.9%），ShadowCore 16 连接 414 → 298。**环境（含 VM NAT）的漂移比要判定的差值还大** —— 因此脚本自己的旧提醒（只比同一次运行内的行）现在有了数字依据。
 
-边界（未做）：此量具不报 ACK/包数，也没有并发尺度曲线（`CONNS_LIST` 能扫，但还没作为一项固定产出）；1 连接那一行 A 轮的 Xray ±79% 说明**单行也会脏**，要下结论得先看散布。
+### 8b-2. 修正与升级：半 IQR 判据 + 判出真实的 9.3%（本轮稍后）
+
+上面第 3 条与“**±散布**”本身有毛病：用 (max−min)/2 当散布，**样本越多极差越宽**，于是“多跑几轮”反而会让结论更难成立。改成**半四分位距**（IQR/2，n≥4 时）后重测：
+
+- **`direct` 天花板稳定在 2962~3017 MB/s（±2%）** → 之前那句“跳轮 2158→1484、漂移 ±36.9%”**是 n=3 用极差的采样假象**，特此更正。
+- 其他同口径运行（n∈{3,4,8,9}）的 median：Xray 518.9 / 457.6 / 566.8 / **560.9**，ShadowCore 453.6 / 394.9 / 523.4 / **508.5**，sing-box 405.1 / 390.7 / 455.9 / **493.0**。
+
+**判出真差（n=9、64 MiB、1 连接、半 IQR）：**
+```
+ 1 conns: Xray 560.9 vs ShadowCore 508.5  ( 9.3% apart, reach +-43.4) -> RESOLVED
+ 1 conns: Xray 560.9 vs sing-box   493.0  (12.1% apart, reach +-41.8) -> RESOLVED
+ 1 conns: ShadowCore 508.5 vs sing-box 493.0 ( 3.0% apart, reach +-57.6) -> NOT RESOLVED
+CPU-s/GB: ShadowCore 1.92 vs Xray 1.92     ( 0.0% apart)             -> NOT RESOLVED
+CPU-s/GB: ShadowCore 1.92 vs sing-box 2.56 ( 25% apart，我们更省)  -> RESOLVED
+```
+**这个组合本身就是诊断**：我们与 Xray 的**每字节工作量完全相同（1.92 CPU-s/GB）**，却少 9.3% 吞吐 → 差距在**每趟搬多少 / 串行化**，不在拷贝次数也不在密码（原版的数据面已核实为**原地 AEAD + 按 method id 的跳转表**，见 §8b-3）。下一步就是沿这个假设改：让一趟多排空几条记录，再用同一口径重测（能不能把 9.3% 拿回来，或者证明它不在这里）。
+
+### 8b-3. 原版数据面（IDA 语料核实，不是推测）
+
+语料位置 `analysis/.ida-mcp/raw/`（20,093 个函数级的 `.c`）。这次为找“为什么快”而看的：
+- **数据面不用 OpenSSL**：整个语料里 `EVP_*` 零命中；SS 的 AEAD 是 **libsodium**（`crypto_aead_aes256gcm_*` / `crypto_stream_chacha20` / `crypto_onetimeauth_poly1305`）。
+- **两处真正的 SS-GCM 调用点**（`sub_10010EC78` / `sub_10010EA00`，其余命中都是 libsodium 内部）：形式都是
+  `crypto_aead_aes256gcm_encrypt(dst, &len, src, len, 0, 0)` 且 **`dst == src`** —— **原地加解密、tag 接在密文后、零额外拷贝**；其它算法（lea/aez/deoxys/rabbit等）走一张函数指针表，调用形状同样 `fn(dst, dst+len, 16, src, len, …)`。
+- **密码派发是一张按 method id 的跳转表**（`switch (*(a1+16)+112)`）—— 与我们 `cipher.rs` 的派发同构。
+- lwIP 的窗口/缓冲宏（`TCP_WND` / `TCP_SND_BUF` / `PBUF_POOL_SIZE`）在语料里**查不到**（它们是编译期常量，不会成为符号），所以“原版 lwIP 调了什么值”这个问题**当前无法回答**，需要 IDA 在线（MCP 13337）或语料之外的产物。
+- 结论：**密码层不是那 9.3% 的来源**（形式同构），所以调查方向转向每趟字节数/等待结构。
 
 ## 9. 已踩过的坑（避免重犯）
 - SS `AEAD.Seal` 的 dst 与 plaintext **重叠用法不规范** → 用 `Seal(nil/独立buf,...)`。

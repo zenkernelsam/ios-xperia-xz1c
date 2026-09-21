@@ -194,7 +194,7 @@ report_row() { # $1 name  $2 cpu_s  $3 rss_kib  $4 conns  $5..n round files
 import os, statistics, sys
 name, cpu_s, rss, conns = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
 size_mb = float(sys.argv[5])
-speeds, ttfbs = [], []
+speeds, ttfbs, cpus = [], [], []
 for path in sys.argv[6:]:
     rows = [l.split() for l in open(path) if l.strip()]
     if not rows:
@@ -205,18 +205,49 @@ for path in sys.argv[6:]:
     speeds.append(total_bytes / wall / 1048576 if wall else 0.0)
     if conns == 1:
         ttfbs.append(float(rows[0][1]) * 1000)
+    try:
+        cpus.append(float(open(path + ".cpu").read().strip()))
+    except (OSError, ValueError):
+        pass
 mb = statistics.median(speeds) if speeds else 0.0
 lo = min(speeds) if speeds else 0.0
 hi = max(speeds) if speeds else 0.0
-spread = (hi - lo) / 2 / mb * 100 if mb else float("nan")
+
+def half_spread(xs):
+    """Half the interquartile range, falling back to the range for tiny samples.
+
+    Why not (max-min)/2: the extremes grow with the number of rounds, so the same data judged with more
+    rounds would look *less* conclusive - the opposite of what more samples should do. The IQR is
+    robust to the one slow round every measurement has, and does not move with n.
+    """
+    xs = sorted(xs)
+    if len(xs) >= 4:
+        q1, q3 = statistics.quantiles(xs, n=4)[0], statistics.quantiles(xs, n=4)[2]
+        return (q3 - q1) / 2
+    return (xs[-1] - xs[0]) / 2 if xs else 0.0
+
+half = half_spread(speeds)
+spread = half / mb * 100 if mb else float("nan")
 gb = size_mb * conns / 1024
 cpu_per_gb = cpu_s / gb if gb else float("nan")
+# Per-round efficiency, with the spread of the rounds that produced it.
+if cpus and gb:
+    per_gb = sorted(c / gb for c in cpus)
+    c_med = statistics.median(per_gb)
+    c_half = half_spread(per_gb)
+    c_spread = c_half / c_med * 100 if c_med else float("nan")
+    cpu_col = "%6.2f CPU-s/GB (+-%4.1f%%, n=%d)" % (c_med, c_spread, len(per_gb))
+else:
+    c_med = c_half = float("nan")
+    cpu_col = "%6.2f CPU-s/GB (whole run)" % cpu_per_gb
 ttfb = "  TTFB %6.1f ms" % statistics.median(ttfbs) if ttfbs else ""
 rss_col = "%6.1f MiB RSS" % (rss / 1024) if rss else "no client"
-print("  %-11s %8.1f MB/s  (min %6.1f max %6.1f, spread +-%4.1f%%)%s   %7.2f CPU-s/GB   %s"
-      % (name, mb, lo, hi, spread, ttfb, cpu_per_gb, rss_col))
+# min/max are shown for the reader; the band the verdict uses is the robust one (median +- half IQR).
+print("  %-11s %8.1f MB/s  (rounds %6.1f..%6.1f, band +-%4.1f%%)%s   %s   %s"
+      % (name, mb, lo, hi, spread, ttfb, cpu_col, rss_col))
 with open(os.environ["RESULTS"], "a") as out:
-    out.write("%d\t%s\t%f\t%f\t%f\n" % (conns, name, mb, lo, hi))
+    out.write("%d\t%s\t%f\t%f\t%f\t%f\t%f\t%f\n"
+              % (conns, name, mb, mb - half, mb + half, c_med, c_med - c_half, c_med + c_half))
 PY
 }
 
@@ -228,37 +259,62 @@ verdict() {
 import collections, sys
 rows = collections.defaultdict(dict)
 for line in open(sys.argv[1]):
-    conns, name, med, lo, hi = line.split("\t")
-    rows[int(conns)][name] = (float(med), float(lo), float(hi))
-print()
-print("[bench] can the rows be told apart? (the difference must exceed both rows' spreads)")
-for conns in sorted(rows):
-    seen = rows[conns]
-    names = sorted(seen, key=lambda n: seen[n][0], reverse=True)
-    if len(names) < 2:
-        continue
-    # Every pair, not just each row against the fastest: the interesting question is often between the
-    # two rows in the middle, and a pair the run cannot separate should be stated as such.
+    f = line.split("\t")
+    rows[int(f[0])][f[1]] = tuple(float(x) for x in f[2:8])
+
+def apart(seen, conns, index, lower_is_better):
+    """Pairs that this run can tell apart, for one column of the record."""
+    col = 0 if index == 1 else 3          # the median of throughput, then of cpu-s/GB
+    names = sorted(seen, key=lambda n: seen[n][col], reverse=not lower_is_better)
+    out = []
     for i in range(len(names)):
         for j in range(i + 1, len(names)):
             a, b = names[i], names[j]
-            (m1, l1, h1), (m2, l2, h2) = seen[a], seen[b]
+            va, vb = seen[a], seen[b]
+            if index == 1:            # throughput: (med, lo, hi) at 0..2
+                (m1, l1, h1), (m2, l2, h2) = va[0:3], vb[0:3]
+            else:                     # cpu-s/GB: (med, lo, hi) at 3..5
+                (m1, l1, h1), (m2, l2, h2) = va[3:6], vb[3:6]
+            if any(x != x for x in (m1, m2)):
+                continue
             diff = abs(m1 - m2)
             reach = (h1 - l1) / 2 + (h2 - l2) / 2
-            rel = diff / max(m1, m2) * 100
+            rel = diff / max(abs(m1), abs(m2)) * 100 if max(abs(m1), abs(m2)) else 0.0
             state = "RESOLVED" if diff > reach else "NOT RESOLVED at this sample size"
-            print("  %3d conns: %-11s %7.1f  vs %-11s %7.1f   (%4.1f%% apart, reach +-%.1f)  -> %s"
-                  % (conns, a, m1, b, m2, rel, reach, state))
+            out.append((a, m1, b, m2, rel, reach, state))
+    return out
+
+print()
+print("[bench] throughput: can the rows be told apart? (the difference must exceed both rows' spreads)")
+for conns in sorted(rows):
+    seen = rows[conns]
+    for a, m1, b, m2, rel, reach, state in apart(seen, conns, 1, False):
+        print("  %3d conns: %-11s %7.1f  vs %-11s %7.1f   (%4.1f%% apart, reach +-%.1f)  -> %s"
+              % (conns, a, m1, b, m2, rel, reach, state))
+
+print()
+print("[bench] work per byte: CPU-s/GB, lower is better (same test, per-round samples)")
+for conns in sorted(rows):
+    seen = rows[conns]
+    for a, m1, b, m2, rel, reach, state in apart(seen, conns, 2, True):
+        print("  %3d conns: %-11s %6.2f  vs %-11s %6.2f   (%4.1f%% apart, reach +-%.2f)  -> %s"
+              % (conns, a, m1, b, m2, rel, reach, state))
 PY
 }
 
 # bench_client <name> <socks port> <pid> <conns>
 bench_client() {
-  local name=$1 port=$2 pid=$3 conns=$4 r files=() before after f rss=0 now=0
+  local name=$1 port=$2 pid=$3 conns=$4 r files=() before after f rss=0 now=0 c0 c1
   before=$(cpu_seconds "$pid")
   for r in $(seq 1 "$RUNS"); do
     f="$TMP/round_${name}_${conns}_${r}.txt"
+    # CPU per **round**, not just for the whole run: throughput moves with the environment (the NAT
+    # alone drifts ~30% between runs) while work per byte does not, so the per-round sample is what
+    # makes "who does less work" answerable. It is also the only way that column can have a spread.
+    c0=$(cpu_seconds "$pid")
     round "$f" "$port" "$conns"
+    c1=$(cpu_seconds "$pid")
+    python3 -c "print($c1 - $c0)" > "$f.cpu"
     files+=("$f")
     # Sample after each round and keep the peak: memory that grows with
     # connections shows up here even when throughput looks fine.
@@ -357,7 +413,38 @@ for conns in $CONNS_LIST; do
   done
 done
 
+# The scaling curve, from the same records: how each kernel moves as connections pile up. A curve is
+# read for its **shape** (where scaling stops), which is why the spread is printed beside each point but
+# no point is compared with another - a 10% gap between two points is inside these spreads.
+curve() {
+  python3 - "$RESULTS" <<'PY'
+import collections, sys
+rows = collections.defaultdict(dict)
+order = []
+for line in open(sys.argv[1]):
+    f = line.split("\t")
+    conns, name, med, lo, hi = f[0], f[1], float(f[2]), float(f[3]), float(f[4])
+    rows[int(conns)][name] = (med, lo, hi)
+    if name not in order:
+        order.append(name)
+print()
+print("[bench] scaling curve (median MB/s, and the half-spread that produced it)")
+print("   conns  " + "".join("%-21s" % n for n in order))
+for conns in sorted(rows):
+    cells = []
+    for name in order:
+        if name in rows[conns]:
+            med, lo, hi = rows[conns][name]
+            spread = (hi - lo) / 2 / med * 100 if med else 0.0
+            cells.append("%7.1f +-%4.1f%%     " % (med, spread))
+        else:
+            cells.append("%-21s" % "-")
+    print("   %5d  " % conns + "".join(cells))
+PY
+}
+
 verdict
+curve
 
 echo
 echo "[bench] done. Notes:"
