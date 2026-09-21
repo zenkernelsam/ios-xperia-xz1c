@@ -33,14 +33,21 @@ pub fn request_head(uuid: &[u8; 16], target: &str) -> Result<Vec<u8>, String> {
 /// The same head with the command chosen: `Mux` is what asks a node for datagrams (`crate::xudp`), and
 /// it is the only other command this kernel writes.
 pub fn request_head_with(uuid: &[u8; 16], target: &str, command: u8) -> Result<Vec<u8>, String> {
-    let (addr, port) = addr_and_port(target)?;
-    let mut out = Vec::with_capacity(1 + 16 + 1 + 1 + 2 + addr.len());
+    let mut out = Vec::with_capacity(1 + 16 + 1 + 1 + 2 + 32);
     out.push(VERSION);
     out.extend_from_slice(uuid);
     out.push(0); // the addons block is empty, which is what the length byte says
     out.push(command);
-    out.extend_from_slice(&port);
-    out.extend_from_slice(&addr);
+    // A mux request carries **no address**: the node reads the command and makes the destination up
+    // (`net.DomainAddress("v1.mux.cool")` in `DecodeRequestHeader`), so what it reads next is the first
+    // mux frame. Writing one here is not a harmless extra - the port's two bytes land where a frame's
+    // metadata length is read, and the peer answers `invalid metalen 666`, which is exactly how this
+    // was found.
+    if command != crate::vmess::CMD_MUX {
+        let (addr, port) = addr_and_port(target)?;
+        out.extend_from_slice(&port);
+        out.extend_from_slice(&addr);
+    }
     Ok(out)
 }
 
@@ -55,18 +62,23 @@ pub fn response_head_len(addons_len: u8) -> usize {
 mod tests {
     use super::*;
 
-    /// The other command this head can carry: `Mux` is how a datagram flow is asked for (`crate::xudp`),
-    /// and it is the only byte that differs from a connection's head - which is what makes the name and
-    /// the command together the request rather than either alone.
+    /// The other command this head can carry: `Mux` is how a datagram flow and a mux session are asked
+    /// for (`crate::xudp`, `crate::mux_pool`), and what it changes is more than one byte - a mux head
+    /// carries **no address at all**, because the node makes the destination up from the command.
+    ///
+    /// That "no address" is not a detail: an address here puts the port's two bytes where the node reads
+    /// the first mux frame's metadata length, and a peer answers `invalid metalen 666` and closes. This
+    /// test is what pins the head, and it is the reason the interop section exists.
     #[test]
-    fn a_datagram_head_carries_the_mux_command() {
+    fn a_datagram_head_carries_the_mux_command_and_no_address() {
         let head =
             request_head_with(&UUID, "v1.mux.cool:666", crate::vmess::CMD_MUX).expect("head");
         assert_eq!(head[18], crate::vmess::CMD_MUX);
-        assert_eq!(&head[19..21], &[0x02, 0x9a], "666, before the address");
-        assert_eq!(head[21], 2, "a domain is 2 here");
-        assert_eq!(head[22], 11);
-        assert_eq!(&head[23..34], b"v1.mux.cool");
+        assert_eq!(
+            head.len(),
+            19,
+            "the command is the last byte: nothing after it, not even a port"
+        );
         assert_eq!(
             request_head(&UUID, "example.com:443").expect("head")[18],
             CMD_TCP,

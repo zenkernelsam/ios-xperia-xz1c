@@ -340,6 +340,50 @@ else
   echo "  SKIP: xray is not installed - VMess/VLESS interop is NOT verified"
 fi
 
+# ---- U5: mux, one connection for every flow (peer: Xray) ---------------------
+#
+# The mux session is the piece that has no way to check itself: two halves of this
+# repository agreeing on a framing is exactly what a shared misunderstanding looks
+# like. Xray is the peer here, and it is the implementation the shape was read out
+# of - `common/mux` on the server, `common/mux/frame.go` for the layout.
+#
+# What this caught the first time it ran, and what the design now says because of
+# it: a mux request carries **no address** in the protocol head (the node makes
+# `v1.mux.cool` up from the command, so an address there is read as the first
+# frame's metadata length - Xray answered `invalid metalen 666`), and a frame with
+# nothing to say has **no payload section** (the option byte is what says one
+# follows). Both are pinned by the test that runs here.
+echo "[interop] === mux (peer: Xray) ==="
+if command -v xray >/dev/null; then
+  MUUID="de305d54-75b4-431b-adb2-eb6b9e546014"
+  MPORT=$(freeport)
+  printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"vless","settings":{"clients":[{"id":"%s"}],"decryption":"none"}}],"outbounds":[{"protocol":"freedom"}]}\n' \
+    "$MPORT" "$MUUID" > "$TMP/xr-mux.json"
+  xray -c "$TMP/xr-mux.json" >"$TMP/xr-mux.log" 2>&1 & XRPID=$!
+  if wait_port "$MPORT"; then
+    # Two rounds inside the test: the second flow is the one that says the pool reused
+    # the session instead of dialling again, which a one-flow test could not tell.
+    if env SHADOWCORE_MUX_INTEROP=127.0.0.1:$MPORT SHADOWCORE_INTEROP_UUID="$MUUID" \
+           SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+           cargo test --quiet -- --ignored --nocapture mux_carries \
+             >"$TMP/mux-test.log" 2>&1; then
+      grep -E '^test result' "$TMP/mux-test.log" | sed 's/^/  /' || true
+      echo "  PASS: two flows were streams on one mux session, and the body came back"
+    else
+      echo "  FAIL: mux against Xray"
+      cat "$TMP/mux-test.log" "$TMP/xr-mux.log"
+      fail=1
+    fi
+  else
+    echo "  FAIL: the xray vless inbound did not start"
+    tail -5 "$TMP/xr-mux.log"
+    fail=1
+  fi
+  kill $XRPID 2>/dev/null; XRPID=
+else
+  echo "  SKIP: xray is not installed - mux interop is NOT verified"
+fi
+
 # ---- U2: the SOCKS5 outbound backend (peer: Xray) ---------------------------
 #
 # Here the kernel is a SOCKS5 *client* and Xray is the server, which is the

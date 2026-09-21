@@ -28,12 +28,16 @@ use crate::vmess::addr_and_port;
 pub const MAGIC: &str = "v1.mux.cool";
 pub const MAGIC_PORT: u16 = 666;
 
-/// The session id every frame carries, which is zero because a UoT-style flow is one session.
+/// The session id every frame carries when it is a datagram flow, which is zero because a UoT-style flow
+/// is one session. A *stream* on a mux session carries its own id here instead - that is the difference
+/// between the two uses of this frame, and the only one.
 pub const MUX_SESSION_ID: u16 = 0;
 /// The option byte: bit 0 set is `OptionData`, which is what says a payload follows.
 pub const OPTION_DATA: u8 = 1;
-/// The network byte that says the address in this frame is for UDP, which is the only kind here.
+/// The network byte that says the address in this frame is for UDP.
 pub const NETWORK_UDP: u8 = 2;
+/// The network byte for a connection, which a mux stream's `New` frame carries instead.
+pub const NETWORK_TCP: u8 = 1;
 /// What a frame's metadata may hold, from Xray's own reader (`l < 4` is an end of stream).
 pub const MAX_METADATA: usize = 0x200;
 
@@ -97,19 +101,65 @@ impl Target {
 }
 
 /// One frame.
+///
+/// The same frame carries a datagram flow and a mux stream: what differs is the session id (zero for the
+/// one flow a datagram session is, the stream's own id on a mux session) and the network byte. The
+/// engine's own `DLWV2rayFrame` is this one object with both, and `marshal` is where the layout below was
+/// read out of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
+    /// Which flow or stream this is. Zero on every frame the datagram path writes.
+    pub session_id: u16,
     pub status: Status,
-    /// Present when the frame carries one, which is every `New` frame and no `Keep` frame this client
-    /// writes (the node already knows where the data is going).
+    /// Present when the frame carries one: every `New` frame, and a `Keep` frame in cone mode (where the
+    /// node is told where the datagram goes).
     pub target: Option<Target>,
+    /// [`NETWORK_TCP`] or [`NETWORK_UDP`], which is what the target is *for* and what the node dispatches
+    /// on. Written whenever there is a target.
+    pub network: u8,
     /// The eight bytes a `New` frame carries so a node can tell two sources apart. Xray's server reads it
-    /// only for a `New` frame with the data option set, which is exactly where this writes it.
+    /// only for a `New` frame with a target, which is exactly where this writes it.
     pub global_id: Option<u64>,
     pub payload: Vec<u8>,
 }
 
 impl Frame {
+    /// A frame with nothing set but what every frame needs, for the tests and the two constructors below.
+    pub fn blank(session_id: u16, status: Status) -> Frame {
+        Frame {
+            session_id,
+            status,
+            target: None,
+            network: NETWORK_TCP,
+            global_id: None,
+            payload: Vec::new(),
+        }
+    }
+
+    /// The frame that opens a stream or a datagram flow: the address rides here.
+    pub fn opening(session_id: u16, target: Target, network: u8, global_id: Option<u64>) -> Frame {
+        Frame {
+            session_id,
+            status: Status::New,
+            target: Some(target),
+            network,
+            global_id,
+            payload: Vec::new(),
+        }
+    }
+
+    /// A frame carrying bytes for a flow that has already been opened.
+    pub fn carrying(session_id: u16, payload: &[u8]) -> Frame {
+        Frame {
+            session_id,
+            status: Status::Keep,
+            target: None,
+            network: NETWORK_TCP,
+            global_id: None,
+            payload: payload.to_vec(),
+        }
+    }
+
     /// The bytes this frame goes out as.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         if self.payload.len() > u16::MAX as usize {
@@ -119,14 +169,20 @@ impl Frame {
             ));
         }
         let mut metadata = Vec::with_capacity(32);
-        metadata.extend_from_slice(&MUX_SESSION_ID.to_be_bytes());
+        metadata.extend_from_slice(&self.session_id.to_be_bytes());
         metadata.push(self.status.code());
-        metadata.push(OPTION_DATA);
+        // The engine writes the option byte as zero and then sets it to one when a payload follows
+        // (`marshal`'s `v9[5] = 1`), which is what this says too rather than "the option is always data".
+        metadata.push(if self.payload.is_empty() {
+            0
+        } else {
+            OPTION_DATA
+        });
         if let Some(target) = &self.target {
-            metadata.push(NETWORK_UDP);
+            metadata.push(self.network);
             let (address, port) = addr_and_port(&format!("{}:{}", target.host, target.port))?;
             // The port first: this is the one field order that differs from every other address this
-            // project writes, and it is what the node's own parser expects.
+            // project writes, and it is what the node's own parser expects (`PortThenAddress`).
             metadata.extend_from_slice(&port);
             metadata.extend_from_slice(&address);
         }
@@ -144,8 +200,15 @@ impl Frame {
         let mut out = Vec::with_capacity(2 + metadata.len() + 2 + self.payload.len());
         out.extend_from_slice(&(metadata.len() as u16).to_be_bytes());
         out.extend_from_slice(&metadata);
-        out.extend_from_slice(&(self.payload.len() as u16).to_be_bytes());
-        out.extend_from_slice(&self.payload);
+        // The payload is a chunked section that is simply **absent** when there is nothing to send. The
+        // option byte above is what says so, and a reader acts on it: Xray reads the payload only when
+        // the option has data (`meta.Option.Has(OptionData)`), so a zero-length length field here would
+        // be read as the *next* frame's metadata length - which is how a mux session closes itself with
+        // nothing but an error about a metadata length of zero.
+        if !self.payload.is_empty() {
+            out.extend_from_slice(&(self.payload.len() as u16).to_be_bytes());
+            out.extend_from_slice(&self.payload);
+        }
         Ok(out)
     }
 }
@@ -161,8 +224,28 @@ pub enum Parsed {
 ///
 /// This is the *client's* reader, so it reads what a node sends - `Keep`, `End` and `KeepAlive` - and a
 /// `New` frame is refused rather than silently accepted, because a `New` on this side means the peer is
-/// answering a question nobody asked.
+/// answering a question nobody asked. A session reads both directions and calls [`parse_any`].
 pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
+    match parse_any(bytes)? {
+        Parsed::NeedMore => Ok(Parsed::NeedMore),
+        Parsed::Frame(frame, used) => {
+            if frame.status == Status::New {
+                return Err(
+                    "a New frame on this side means the node is opening a flow, and nothing here asks a \
+                     node to open one"
+                        .into(),
+                );
+            }
+            Ok(Parsed::Frame(frame, used))
+        }
+    }
+}
+
+/// Parse one frame, in either direction - what a session needs.
+///
+/// The difference from [`parse`] is only the `New` frame: a session's peer opens streams and datagram
+/// flows, so `New` (and the address a cone-mode `Keep` may carry) is read here rather than refused.
+pub fn parse_any(bytes: &[u8]) -> Result<Parsed, String> {
     if bytes.len() < 2 {
         return Ok(Parsed::NeedMore);
     }
@@ -182,33 +265,59 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
         return Ok(Parsed::NeedMore);
     }
     let metadata = &bytes[2..2 + metadata_len];
+    let session_id = u16::from_be_bytes([metadata[0], metadata[1]]);
     let status = Status::from_code(metadata[2])?;
 
+    // A target is present when the metadata says more than the four bytes every frame has, and the
+    // network byte in front of it says what it is for: one byte the engine's `marshal` always writes
+    // before an address.
     let mut target = None;
-    if metadata.len() > 4 && metadata[4] == NETWORK_UDP {
-        let Some((parsed, _)) = read_target(&metadata[5..])? else {
+    let mut network = NETWORK_TCP;
+    let mut at = 4usize;
+    if metadata.len() > at {
+        network = metadata[at];
+        at += 1;
+        let Some((parsed, used)) = read_target(&metadata[at..])? else {
             return Ok(Parsed::NeedMore);
         };
+        at += used;
         target = Some(parsed);
     }
+    // The eight bytes a New frame carries behind its address, when they are all there.
+    let global_id = if status == Status::New && target.is_some() && metadata.len() >= at + 8 {
+        Some(u64::from_be_bytes(
+            metadata[at..at + 8].try_into().expect("eight bytes"),
+        ))
+    } else {
+        None
+    };
 
     let length_at = 2 + metadata_len;
-    if bytes.len() < length_at + 2 {
-        return Ok(Parsed::NeedMore);
-    }
-    let length = u16::from_be_bytes([bytes[length_at], bytes[length_at + 1]]) as usize;
-    let total = length_at + 2 + length;
-    if bytes.len() < total {
-        return Ok(Parsed::NeedMore);
+    // The payload is there when the option says so, and absent when it does not: a frame with nothing to
+    // say (`option` zero) ends at its metadata. Reading a length field the peer did not write would take
+    // the next frame's metadata as this one's payload.
+    let has_payload = metadata[3] & OPTION_DATA != 0;
+    let mut payload = Vec::new();
+    let mut total = length_at;
+    if has_payload {
+        if bytes.len() < length_at + 2 {
+            return Ok(Parsed::NeedMore);
+        }
+        let length = u16::from_be_bytes([bytes[length_at], bytes[length_at + 1]]) as usize;
+        total = length_at + 2 + length;
+        if bytes.len() < total {
+            return Ok(Parsed::NeedMore);
+        }
+        payload = bytes[length_at + 2..total].to_vec();
     }
     Ok(Parsed::Frame(
         Frame {
+            session_id,
             status,
             target,
-            // A New frame is the only one with a session id's worth of global id on it, and this side
-            // never reads a New frame: the node answered where the client asked.
-            global_id: None,
-            payload: bytes[length_at + 2..total].to_vec(),
+            network,
+            global_id,
+            payload,
         },
         total,
     ))
@@ -216,10 +325,24 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
 
 /// Every whole frame in `bytes`.
 pub fn parse_all(bytes: &[u8]) -> Result<(Vec<Frame>, usize), String> {
+    parse_all_with(bytes, false)
+}
+
+/// Every whole frame in `bytes`, in either direction - what a session reads.
+pub fn parse_all_any(bytes: &[u8]) -> Result<(Vec<Frame>, usize), String> {
+    parse_all_with(bytes, true)
+}
+
+fn parse_all_with(bytes: &[u8], any: bool) -> Result<(Vec<Frame>, usize), String> {
     let mut frames = Vec::new();
     let mut at = 0usize;
     loop {
-        match parse(&bytes[at..])? {
+        let parsed = if any {
+            parse_any(&bytes[at..])?
+        } else {
+            parse(&bytes[at..])?
+        };
+        match parsed {
             Parsed::NeedMore => return Ok((frames, at)),
             Parsed::Frame(frame, used) => {
                 frames.push(frame);
@@ -299,6 +422,8 @@ impl Writer {
     pub fn frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
         let frame = if self.sent {
             Frame {
+                session_id: MUX_SESSION_ID,
+                network: NETWORK_TCP,
                 status: Status::Keep,
                 target: None,
                 global_id: None,
@@ -307,6 +432,8 @@ impl Writer {
         } else {
             self.sent = true;
             Frame {
+                session_id: MUX_SESSION_ID,
+                network: NETWORK_UDP,
                 status: Status::New,
                 target: Some(self.first.clone()),
                 global_id: Some(self.global_id),
@@ -332,6 +459,8 @@ mod tests {
     #[test]
     fn a_new_frame_is_the_bytes_the_node_reads() {
         let frame = Frame {
+            session_id: MUX_SESSION_ID,
+            network: NETWORK_UDP,
             status: Status::New,
             target: Some(Target::new("example.com", 53)),
             global_id: Some(0x0102_0304_0506_0708),
@@ -366,6 +495,8 @@ mod tests {
     #[test]
     fn a_keep_frame_has_no_address_and_no_network_byte() {
         let frame = Frame {
+            session_id: MUX_SESSION_ID,
+            network: NETWORK_TCP,
             status: Status::Keep,
             target: None,
             global_id: None,
@@ -386,6 +517,8 @@ mod tests {
     #[test]
     fn the_address_is_the_port_then_the_type() {
         let ipv4 = Frame {
+            session_id: MUX_SESSION_ID,
+            network: NETWORK_UDP,
             status: Status::New,
             target: Some(Target::new("1.2.3.4", 443)),
             global_id: None,
@@ -398,6 +531,8 @@ mod tests {
         assert_eq!(&ipv4[10..14], &[1, 2, 3, 4]);
 
         let ipv6 = Frame {
+            session_id: MUX_SESSION_ID,
+            network: NETWORK_UDP,
             status: Status::New,
             target: Some(Target::new("::1", 53)),
             global_id: None,
@@ -412,8 +547,9 @@ mod tests {
         );
         assert_eq!(
             ipv6.len(),
-            2 + 5 + 2 + 1 + 16 + 8 + 2,
-            "the global id rides even when it is zero"
+            2 + 5 + 2 + 1 + 16 + 8,
+            "the global id rides even when it is zero, and **no** payload section follows: a frame with\
+             nothing to say ends at its metadata, which is what the option byte says"
         );
     }
 
@@ -421,6 +557,8 @@ mod tests {
     #[test]
     fn a_node_s_keep_frame_is_read_back() {
         let reply = Frame {
+            session_id: MUX_SESSION_ID,
+            network: NETWORK_UDP,
             status: Status::Keep,
             target: Some(Target::new("127.0.0.1", 40000)),
             global_id: None,
@@ -434,6 +572,8 @@ mod tests {
         );
 
         let alive = Frame {
+            session_id: MUX_SESSION_ID,
+            network: NETWORK_TCP,
             status: Status::KeepAlive,
             target: None,
             global_id: None,
@@ -447,6 +587,8 @@ mod tests {
     #[test]
     fn frames_are_cut_out_of_a_stream_and_a_partial_one_waits() {
         let first = Frame {
+            session_id: MUX_SESSION_ID,
+            network: NETWORK_TCP,
             status: Status::Keep,
             target: None,
             global_id: None,
@@ -455,6 +597,8 @@ mod tests {
         .encode()
         .expect("encode");
         let second = Frame {
+            session_id: MUX_SESSION_ID,
+            network: NETWORK_TCP,
             status: Status::End,
             target: None,
             global_id: None,
@@ -488,6 +632,8 @@ mod tests {
         assert!(Status::from_code(0).is_err());
 
         let mut bad_type = Frame {
+            session_id: MUX_SESSION_ID,
+            network: NETWORK_UDP,
             status: Status::Keep,
             target: Some(Target::new("example.com", 53)),
             global_id: None,
@@ -534,9 +680,12 @@ mod tests {
     fn parse_written(bytes: &[u8]) -> Frame {
         let metadata_len = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
         let metadata = &bytes[2..2 + metadata_len];
+        let session_id = u16::from_be_bytes([metadata[0], metadata[1]]);
         let status = Status::from_code(metadata[2]).expect("a status");
         let mut global_id = None;
-        let target = if metadata.len() > 4 && metadata[4] == NETWORK_UDP {
+        let mut network = NETWORK_TCP;
+        let target = if metadata.len() > 4 {
+            network = metadata[4];
             let (target, used) = read_target(&metadata[5..])
                 .expect("a target")
                 .expect("all of it");
@@ -553,8 +702,10 @@ mod tests {
         let length_at = 2 + metadata_len;
         let length = u16::from_be_bytes([bytes[length_at], bytes[length_at + 1]]) as usize;
         Frame {
+            session_id,
             status,
             target,
+            network,
             global_id,
             payload: bytes[length_at + 2..length_at + 2 + length].to_vec(),
         }

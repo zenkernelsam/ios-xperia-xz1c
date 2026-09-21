@@ -1324,6 +1324,42 @@ U7 最后一个空着的输入。引擎那边没有选择：`-[DLWRuleManager al
 设备自己的解析器、`tsnet.read` 如实点名缺 Tailscale）。
 
 
+### 8b-33. mux 对真实 Xray：一个会话两条流，以及对出来的三个真 bug
+
+§8b-29/§8b-30 把池和配置做完了，但它一直是**自己和自己对**——同一个仓库的两半在同一个帧布局上达成
+一致，正是“共同误解”看起来的样子。这一段把它对到真对端上：`scripts/interop.sh` 新增
+`=== mux (peer: Xray) ===`（复用 `vless` inbound + freedom outbound），测试拨**两次**：第二次只应是
+同一个会话上的新 session id。
+
+**第一次跑就抓到三个真 bug，三个都是“自己和自己跑会过”的那种：**
+
+1. **帧层用错了。** 池用的是 `crate::mux`（smux：`[ver][cmd][len][sid]` + `UPD` 窗口），而那是引擎
+   **KCP 那一路**的帧（`DLWKcpConfig.smuxver`）。VLESS/VMess 的 mux 帧是 `DLWV2rayFrame`：
+   `-[DLWV2rayFrame marshal]` 逐字段写的是 `[u16 metaLen][u16 sessionId][u8 status][u8 option]`，
+   `status == New` 时再 `[u8 network][port 2B][ATYP][addr]`，`xudp` 时再 8 字节 globalID，然后
+   `[u16 载荷长][载荷]`；`-[DLWV2rayFrame appendTodata:offset:length:]` 把载荷按 **0x2000** 分片，
+   每片自带一个 4 字节元数据的头。与 Xray 的 `common/mux/frame.go` 逐字段相同。所以池改成了这个帧层
+   （`crate::xudp` 就是它，`Frame` 现在带 `session_id`/`network`）。
+2. **mux 请求头不带地址。** Xray 的 `EncodeRequestHeader` 对 `RequestCommandMux` **不写地址**，而
+   `DecodeRequestHeader` 看到这个命令就自己把目标设成 `v1.mux.cool`。我们原来把 magic 名字写在头里，
+   于是节点把端口那两个字节（666）当成第一帧的元数据长度，日志回 `common/mux: invalid metalen 666`
+   并关连接。VLESS 与 VMess 两处头部都改了，并用一条单测钉住“mux 头就是 19 字节、后面什么都没有”。
+3. **空载荷的帧不带长度字段。** Xray 只在 option 位说“有数据”时才去读那段载荷（`meta.Option.Has(
+   OptionData)`），所以一个没有载荷的帧（比如 `New`）**到此为止**；我们多写的那个 `0x0000` 被读成
+   下一帧的元数据长度（0）——同样是关连接。编解码两侧都按 option 位对称改了。
+
+还有一个只能在对端上看到的现象：对一个 **TCP** mux 流，Xray 会在连接**建立时**先发两个字节的
+响应头，而我们的 `VlessStream` 本来就等着那两个字节，所以它们被驱动线程吞掉、恰好对了。反之，
+分片、半关闭与驱动循环的细节也修了两处：`End` 帧不能一到就 `shutdown` 应用端（它常常与最后一批
+载荷在同一次读里到，先关就把那几个字节剪掉了）；`New` 帧的地址在**元数据**里而不再是流上的头几个
+字节，所以 `next_opened` 现在返回帧上的 target。
+
+**验收**：`interop.sh` 的这一段——两轮 HTTP 请求都拿到 body（第二轮用的是同一个会话上的 id=2），
+Xray 的日志只有 `accepted tcp:127.0.0.1:<origin>`，没有 `metalen` 错误。单测层面：`mux_pool` 的
+3 条（两会话一跳一收 + 半关闭、池复用/到限新建、地址块四种形状）、`backend/mux.rs` 的 4 条、
+`xudp` 的 9 条（含新钉住的“空载荷无长度字段”）。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。

@@ -302,4 +302,65 @@ mod tests {
         assert!(crate::backend::vmess::xudp_target(&magic_address()));
         assert!(!crate::backend::vmess::xudp_target("example.com:443"));
     }
+
+    /// The one thing this file cannot check against itself: **whether Xray agrees** that our mux session
+    /// is a mux session.
+    ///
+    /// A server built from the same notes as the client would agree with a shared misunderstanding, so
+    /// the peer is Xray - the implementation the shape was read out of, and one nobody here wrote. Two
+    /// flows on purpose: the second is what says the pool is doing its job, because a wrapper that dialled
+    /// a fresh session per flow would pass a one-flow test just as well.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn mux_carries_a_body_both_ways_through_a_node() {
+        const MARKER: &[u8] = b"SHADOWCORE_SS_OK";
+        let addr =
+            std::env::var("SHADOWCORE_MUX_INTEROP").expect("set SHADOWCORE_MUX_INTEROP=host:port");
+        let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
+        let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("set the origin address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let srv = Server {
+            kind: "VLESS".into(),
+            host: host.into(),
+            port: port.parse().expect("port"),
+            password: uuid,
+            mux: true,
+            ..Server::default()
+        };
+        let backend = crate::backend::Registry::builtin()
+            .build(&srv)
+            .expect("a mux backend");
+        assert_eq!(backend.name(), "Mux");
+
+        for round in 1..=2 {
+            let mut conn = backend
+                .dial(&target, Duration::from_secs(10))
+                .expect("dial");
+            conn.write_all(format!("GET / HTTP/1.0\r\nHost: {target}\r\n\r\n").as_bytes())
+                .expect("request");
+            conn.flush().expect("flush");
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match conn.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got.extend_from_slice(&buf[..n]);
+                        if got.windows(MARKER.len()).any(|w| w == MARKER) {
+                            break;
+                        }
+                    }
+                    Err(e) => panic!("round {round}: read through the mux node: {e}"),
+                }
+            }
+            assert!(
+                got.windows(MARKER.len()).any(|w| w == MARKER),
+                "round {round}: the body never arrived; {} bytes came back: {}",
+                got.len(),
+                String::from_utf8_lossy(&got)
+            );
+        }
+        // And the two flows really were one session: a pool that dialled per flow would leave two.
+        assert_eq!(pool_count(), 1, "one node, one pool, however many flows");
+    }
 }

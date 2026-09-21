@@ -328,8 +328,6 @@ pub fn request_header_with(
     unix_secs: i64,
     command: u8,
 ) -> Result<(Vec<u8>, Keys), String> {
-    let (addr, port) = addr_and_port(target)?;
-
     let mut body_iv = [0u8; 16];
     let mut body_key = [0u8; 16];
     let mut auth_byte = [0u8; 1];
@@ -343,7 +341,7 @@ pub fn request_header_with(
     // having the same length.
     let pad_len = (pad_len_byte[0] & 0x0f) as usize;
 
-    let mut plain = Vec::with_capacity(38 + 2 + addr.len() + pad_len);
+    let mut plain = Vec::with_capacity(38 + 2 + 32 + pad_len);
     plain.push(VERSION);
     plain.extend_from_slice(&body_iv);
     plain.extend_from_slice(&body_key);
@@ -356,8 +354,15 @@ pub fn request_header_with(
     // backwards does not fail loudly: the node reads two bytes as a port, finds an
     // address family it does not know, and the checksum window lands two bytes off,
     // which the node reports as an invalid checksum.
-    plain.extend_from_slice(&port);
-    plain.extend_from_slice(&addr);
+    //
+    // A mux request writes **neither**: Xray's own encoder skips both for `RequestCommandMux`, because
+    // the node makes the destination up from the command. Writing them puts the port's bytes where the
+    // first mux frame is read, which the peer reports as a bad metadata length.
+    if command != CMD_MUX {
+        let (addr, port) = addr_and_port(target)?;
+        plain.extend_from_slice(&port);
+        plain.extend_from_slice(&addr);
+    }
     if pad_len > 0 {
         let mut pad = vec![0u8; pad_len];
         getrandom::fill(&mut pad).map_err(|e| e.to_string())?;

@@ -35,7 +35,7 @@
 //! socket-shaped object per stream, over a shared session), and it is why this module has a thread in it.
 
 use crate::io_util::Stream;
-use crate::mux::{self, Command, Frame, WINDOW_CAP};
+use crate::xudp::{self, Frame, Status, NETWORK_TCP, NETWORK_UDP};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
@@ -52,8 +52,12 @@ use std::time::{Duration, Instant};
 pub const MAGIC: &str = "v1.mux.cool";
 pub const MAGIC_PORT: u16 = 666;
 
-/// The most one `PSH` carries, which is the frame's own length field rather than a tuning choice.
-const MAX_PAYLOAD: usize = u16::MAX as usize;
+/// The most one frame carries.
+///
+/// The frame's own length field would take 65535, but the engine chunks at 0x2000 (`marshal`'s
+/// `appendTodata:offset:length:` loop) and Xray's writer refuses anything whose length plus its overhead
+/// does not fit an 8192-byte buffer - so this is what a peer sends, and what this sends back.
+const MAX_PAYLOAD: usize = 0x2000;
 
 /// How long the driver waits when there is nothing to do, before it looks at its own clock.
 const TICK: Duration = Duration::from_millis(200);
@@ -236,32 +240,18 @@ struct StreamState {
     /// Payload the application has not taken yet.
     to_app: Vec<u8>,
     to_app_off: usize,
-    /// Bytes framed from the application, and where the peer's allowance is measured from.
-    sent: i64,
-    /// The application has closed its write side, which is this stream's FIN.
+    /// The application has closed its write side, which is this stream's `End` frame.
     from_app_ended: bool,
     sent_fin: bool,
+    /// The peer has ended its side, and whether its end has been passed on yet.
+    ///
+    /// Held rather than acted on at once: an `End` frame can arrive in the same read as the last bytes
+    /// before it, so shutting the application's end here would cut those bytes off. The half-close
+    /// happens once everything read has been handed over.
+    peer_ended: bool,
+    peer_shut: bool,
     /// The application's end is gone, so the stream is finished and can be dropped.
     gone: bool,
-    /// Bytes handed to the application, and the last figure the peer was told about.
-    consumed: u64,
-    reported: u64,
-    /// What the peer will still take, and what it had taken when it said so. The two together are the
-    /// allowance, because a window update is "what is left" rather than "how much may ever be sent".
-    remote_window: i64,
-    remote_consumed: i64,
-}
-
-impl StreamState {
-    /// How much this stream may still hand the peer.
-    ///
-    /// Not clamped to the window alone: the peer's figure is a window, so what has gone out since it
-    /// was computed has to come off it. Like the engine's own `u32` counters this wraps on a stream
-    /// that moves more than four gigabytes, which is a known limit of the format rather than of this
-    /// arithmetic.
-    fn allowance(&self) -> i64 {
-        self.remote_window - (self.sent - self.remote_consumed)
-    }
 }
 
 /// One mux session: a node connection, the streams running on it, and a thread driving both.
@@ -270,12 +260,11 @@ pub struct Session {
     streams: Mutex<HashMap<u32, StreamState>>,
     /// Bytes read from the peer that are not a whole frame yet.
     inbox: Mutex<Vec<u8>>,
-    /// Streams the peer opened - id, and the application's end of the socketpair - for a caller that
-    /// accepts streams. The address the opener wanted is the first bytes on that end, because that is
-    /// where the engine's own mux data goes. The end is dropped by whoever takes it, and a session whose
-    /// opener never takes one sees that stream end, which is the right answer for a mux with no inbound
-    /// side.
-    opened: Mutex<VecDeque<(u32, UnixStream)>>,
+    /// Streams the peer opened - id, the address it was for (the `New` frame's target), and the
+    /// application's end of the socketpair - for a caller that accepts streams. The end is dropped by
+    /// whoever takes it, and a session whose opener never takes one sees that stream end, which is the
+    /// right answer for a mux with no inbound side.
+    opened: Mutex<VecDeque<(u32, Option<xudp::Target>, UnixStream)>>,
     /// This session's own stream counter, for a caller with one session rather than a pool.
     local_next: Mutex<u32>,
     driver: Mutex<Option<JoinHandle<()>>>,
@@ -420,23 +409,23 @@ impl Session {
         Ok(session)
     }
 
-    /// Open one stream, with `data` as the first bytes it carries and `id` as its id.
+    /// Open one stream, with `data` as the address block it opens to and `id` as its id.
     ///
-    /// `data` is the target address the stream is for, and it goes out as a `PSH` right behind the
-    /// `SYN`: the frame layer refuses a `SYN` with a payload, and the engine sends its mux data the same
-    /// way (`backendHandshake` uses it in place of the protocol's own target header).
+    /// `data` is what `-[DLWTrojanBackend generateMuxData]` builds - the tag byte and then the address -
+    /// and it becomes the `New` frame's **metadata**: the engine copies the address out of it
+    /// (`marshal` reads the type at offset 2 and copies the block) and sends whatever follows as the
+    /// frame's payload, which is why the address is not a payload here either.
     ///
     /// The application's end of a socketpair is returned; the driver keeps the other. The id is the
     /// caller's to allocate because the counter belongs to the pool rather than to this session.
     pub fn open_with_id(&self, id: u32, data: &[u8]) -> io::Result<Box<dyn Stream>> {
+        let (host, port, datagram) = mux_target(data).map_err(invalid)?;
+        let network = if datagram { NETWORK_UDP } else { NETWORK_TCP };
         let (app, mine) = UnixStream::pair()?;
         mine.set_nonblocking(true)?;
         self.take_stream(id, mine)?;
-        self.send_frame(&Frame::syn(id))?;
-        if !data.is_empty() {
-            let frame = Frame::psh(id, data).map_err(invalid)?;
-            self.send_frame(&frame)?;
-        }
+        let frame = Frame::opening(id as u16, xudp::Target::new(&host, port), network, None);
+        self.send_frame(&frame)?;
         Ok(Box::new(MuxStream {
             app,
             shared: Arc::clone(&self.shared),
@@ -467,9 +456,8 @@ impl Session {
         self.finished.load(Ordering::Acquire)
     }
 
-    /// The next stream the peer opened: its id, and the application's end of it. The address it was for
-    /// is the first bytes on that end.
-    pub fn next_opened(&self) -> Option<(u32, UnixStream)> {
+    /// The next stream the peer opened: its id, the address it was for, and the application's end of it.
+    pub fn next_opened(&self) -> Option<(u32, Option<xudp::Target>, UnixStream)> {
         self.opened.lock().expect("the opens").pop_front()
     }
 
@@ -488,7 +476,7 @@ impl Session {
     }
 
     fn send_frame(&self, frame: &Frame) -> io::Result<()> {
-        let bytes = frame.encode();
+        let bytes = frame.encode().map_err(invalid)?;
         let mut send = self.shared.send.lock().expect("the send side");
         if !send.running {
             return Err(io::Error::new(
@@ -527,7 +515,9 @@ impl Session {
     fn ingest(&self, bytes: &[u8]) -> Result<(), String> {
         let mut inbox = self.inbox.lock().expect("the inbox");
         inbox.extend_from_slice(bytes);
-        let (frames, used) = mux::parse_all(&inbox)?;
+        // `parse_all_any` rather than `parse_all`: a session's peer opens streams, and the client-side
+        // reader refuses a `New` frame on principle.
+        let (frames, used) = xudp::parse_all_any(&inbox)?;
         if used > 0 {
             inbox.drain(..used);
         }
@@ -539,46 +529,53 @@ impl Session {
     }
 
     fn frame(&self, frame: Frame) -> Result<(), String> {
-        let id = frame.stream_id;
-        match frame.command {
-            Command::Syn => {
-                // The application's end goes to whoever accepts the stream; the driver keeps its own
-                // and starts moving bytes at once, so nothing sent after the `SYN` is lost while a
-                // caller is deciding what to do with it. The address behind it arrives as data.
+        let id = u32::from(frame.session_id);
+        match frame.status {
+            Status::New => {
+                // The application's end goes to whoever accepts the stream; the driver keeps its own and
+                // starts moving bytes at once, so nothing sent after the `New` is lost while a caller is
+                // deciding what to do with it. The address it was for is the frame's target.
                 let (app, mine) = UnixStream::pair().map_err(|e| e.to_string())?;
                 let _ = mine.set_nonblocking(true);
                 self.take_stream(id, mine).map_err(|e| e.to_string())?;
-                self.opened.lock().expect("the opens").push_back((id, app));
+                self.opened
+                    .lock()
+                    .expect("the opens")
+                    .push_back((id, frame.target, app));
                 Ok(())
             }
-            Command::Psh => {
+            Status::Keep | Status::KeepAlive => {
                 let mut streams = self.streams.lock().expect("the streams");
                 if let Some(state) = streams.get_mut(&id) {
                     state.to_app.extend_from_slice(&frame.payload);
                 }
                 Ok(())
             }
-            Command::Upd => {
-                let (consumed, window) = frame
-                    .update_parts()
-                    .ok_or("a window update without its two numbers")?;
+            Status::End => {
                 let mut streams = self.streams.lock().expect("the streams");
                 if let Some(state) = streams.get_mut(&id) {
-                    state.remote_window = i64::from(window);
-                    state.remote_consumed = i64::from(consumed);
+                    state.peer_ended = true;
                 }
                 Ok(())
             }
-            Command::Fin => {
-                let mut streams = self.streams.lock().expect("the streams");
-                if let Some(state) = streams.get_mut(&id) {
-                    // Half-close the application's end, so its next read sees the end rather than
-                    // waiting for bytes that are not coming.
-                    let _ = state.mine.shutdown(std::net::Shutdown::Write);
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+        }
+    }
+
+    /// Pass the peer's end on to the application, once everything read has been handed over.
+    ///
+    /// In its own step because of the ordering: the last bytes and the `End` that follows them arrive in
+    /// one read, so a half-close taken when the frame is seen would arrive before the bytes it belongs
+    /// behind - and the application would read them as gone.
+    fn settle_peer(&self, id: u32) {
+        let mut streams = self.streams.lock().expect("the streams");
+        let Some(state) = streams.get_mut(&id) else {
+            return;
+        };
+        if state.peer_ended && !state.peer_shut && state.to_app_off == state.to_app.len() {
+            state.peer_shut = true;
+            // Half-close the application's end, so its next read sees the end rather than waiting for
+            // bytes that are not coming.
+            let _ = state.mine.shutdown(std::net::Shutdown::Write);
         }
     }
 
@@ -623,6 +620,19 @@ impl Session {
                 }
             }
         }
+        // The peer's end goes on after its bytes have, for **every** stream and not only the ones this
+        // pass had something to do for: an `End` can arrive on a quiet stream, and waiting for that
+        // stream's own descriptor to say something is waiting forever.
+        let ids: Vec<u32> = self
+            .streams
+            .lock()
+            .expect("the streams")
+            .keys()
+            .copied()
+            .collect();
+        for id in ids {
+            self.settle_peer(id);
+        }
         self.reap();
         moved
     }
@@ -660,9 +670,10 @@ impl Session {
         }
         let streams = self.streams.lock().expect("the streams");
         for (id, state) in streams.iter() {
-            // Readable only while the peer will still take what a read would produce: that is the
-            // window, and asking past it is how a sender ends up holding bytes it may not send.
-            let readable = !state.from_app_ended && state.allowance() > 0;
+            // Readable while the application has not ended its side. There is no window to respect: this
+            // frame has no flow control at all, which is the whole difference from the KCP carriage's
+            // smux frames - the transport's own back-pressure is the only limit.
+            let readable = !state.from_app_ended;
             let writable = state.to_app_off < state.to_app.len();
             if !readable && !writable {
                 continue;
@@ -721,47 +732,35 @@ impl Session {
         true
     }
 
-    /// Hand the application its bytes, which is also where the peer is told they were taken.
+    /// Hand the application its bytes.
+    ///
+    /// No `UPD` goes back: this frame layer has no window for one to open. What a peer knows about this
+    /// side's consumption is what the transport tells it, which is what the engine's own mux session has
+    /// to work with too.
     fn push_to_app(&self, id: u32) -> bool {
-        let (moved, report) = {
-            let mut streams = self.streams.lock().expect("the streams");
-            let Some(state) = streams.get_mut(&id) else {
-                return false;
-            };
-            let mut moved = false;
-            while state.to_app_off < state.to_app.len() {
-                match state.mine.write(&state.to_app[state.to_app_off..]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        state.to_app_off += n;
-                        state.consumed += n as u64;
-                        moved = true;
-                    }
-                    Err(ref e) if would_block(e) => break,
-                    Err(_) => {
-                        // The application's end is gone, so the stream is finished.
-                        state.gone = true;
-                        break;
-                    }
+        let mut streams = self.streams.lock().expect("the streams");
+        let Some(state) = streams.get_mut(&id) else {
+            return false;
+        };
+        let mut moved = false;
+        while state.to_app_off < state.to_app.len() {
+            match state.mine.write(&state.to_app[state.to_app_off..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    state.to_app_off += n;
+                    moved = true;
+                }
+                Err(ref e) if would_block(e) => break,
+                Err(_) => {
+                    // The application's end is gone, so the stream is finished.
+                    state.gone = true;
+                    break;
                 }
             }
-            if state.to_app_off == state.to_app.len() {
-                state.to_app.clear();
-                state.to_app_off = 0;
-            }
-            let report = if state.consumed > state.reported {
-                state.reported = state.consumed;
-                Some(state.consumed as u32)
-            } else {
-                None
-            };
-            (moved, report)
-        };
-        if let Some(consumed) = report {
-            // The peer keeps its window open on the word of this frame: what has been taken, and what
-            // will still be taken, which is the whole window again. Waiting for a batch before sending
-            // it would be the same trade as a small window - the sender stalls - so it goes at once.
-            let _ = self.send_frame(&Frame::update(id, consumed, WINDOW_CAP));
+        }
+        if state.to_app_off == state.to_app.len() {
+            state.to_app.clear();
+            state.to_app_off = 0;
         }
         moved
     }
@@ -776,36 +775,29 @@ impl Session {
             if state.from_app_ended {
                 (Vec::new(), false)
             } else {
-                // Never read more than the peer will take: the window is the back-pressure, so bytes
-                // it cannot accept stay in the application's socket rather than in a queue here.
-                let room = state.allowance().clamp(0, MAX_PAYLOAD as i64) as usize;
-                if room == 0 {
-                    (Vec::new(), false)
-                } else {
-                    let mut buf = vec![0u8; room];
-                    match state.mine.read(&mut buf) {
-                        Ok(0) => {
-                            state.from_app_ended = true;
-                            (Vec::new(), true)
-                        }
-                        Ok(n) => {
-                            buf.truncate(n);
-                            state.sent += n as i64;
-                            (buf, false)
-                        }
-                        Err(ref e) if would_block(e) => (Vec::new(), false),
-                        Err(_) => {
-                            state.gone = true;
-                            (Vec::new(), true)
-                        }
+                let mut buf = vec![0u8; MAX_PAYLOAD];
+                match state.mine.read(&mut buf) {
+                    Ok(0) => {
+                        state.from_app_ended = true;
+                        (Vec::new(), true)
+                    }
+                    Ok(n) => {
+                        buf.truncate(n);
+                        (buf, false)
+                    }
+                    Err(ref e) if would_block(e) => (Vec::new(), false),
+                    Err(_) => {
+                        state.gone = true;
+                        (Vec::new(), true)
                     }
                 }
             }
         };
         let mut moved = false;
         if !payload.is_empty() {
-            match Frame::psh(id, &payload) {
-                Ok(frame) => {
+            let frame = Frame::carrying(id as u16, &payload);
+            match frame.encode() {
+                Ok(_) => {
                     let _ = self.send_frame(&frame);
                     moved = true;
                 }
@@ -818,6 +810,7 @@ impl Session {
         moved
     }
 
+    /// Tell the peer this stream is done.
     fn send_fin(&self, id: u32) -> bool {
         let mut streams = self.streams.lock().expect("the streams");
         let Some(state) = streams.get_mut(&id) else {
@@ -828,7 +821,8 @@ impl Session {
         }
         state.sent_fin = true;
         drop(streams);
-        let _ = self.send_frame(&Frame::fin(id));
+        let end = Frame::blank(id as u16, Status::End);
+        let _ = self.send_frame(&end);
         true
     }
 
@@ -889,14 +883,11 @@ impl StreamState {
             mine,
             to_app: Vec::new(),
             to_app_off: 0,
-            sent: 0,
             from_app_ended: false,
             sent_fin: false,
+            peer_ended: false,
+            peer_shut: false,
             gone: false,
-            consumed: 0,
-            reported: 0,
-            remote_window: i64::from(WINDOW_CAP),
-            remote_consumed: 0,
         }
     }
 }
@@ -1032,14 +1023,14 @@ mod tests {
         let mut out = client.open_with_id(1, &data).expect("open");
 
         // The peer sees the stream, which is what makes one connection serve many targets.
-        let (id, mut inbound) = wait("the node to see the stream", || node.next_opened());
+        let (id, target, mut inbound) = wait("the node to see the stream", || node.next_opened());
         assert_eq!(id, 1, "the id the opener allocated");
-        // And where it was for: the address is the stream's first bytes, which is where the engine's
-        // own mux data goes rather than into the `SYN`.
-        let said = read_exactly(&mut inbound, data.len());
+        // And where it was for: the address rides the `New` frame's metadata, which is where the engine's
+        // own `marshal` copies it to (`payload[2]` is the type it reads).
         assert_eq!(
-            mux_target(&said).expect("an address"),
-            ("example.com".to_string(), 80, false)
+            target,
+            Some(xudp::Target::new("example.com", 80)),
+            "the opener's target, read off the frame"
         );
 
         // Up, then down: each direction is the other one's hand-off.
