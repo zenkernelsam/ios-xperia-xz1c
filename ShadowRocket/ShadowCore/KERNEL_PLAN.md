@@ -73,7 +73,9 @@
   ⚠️ 中继形态的 UDP（`backendXUDPPacket`）与 UoT 未做。
 - **U7 控制通道**：UDP + JSON message（对应 §3.3）。
   ✅ JSON 信封 + 三项校验 + 四个 action（`stats.read` 等）+ §6.25 的四个字节计数器。
-  ⚠️ 加密与其余 action 未做。
+  ✅ **信道加密已实现**（IDA 挖清后）：`DLWENC1` + 16B 随机 iv + AES-256-CBC/PKCS7 + 设备 32B 密钥
+  （配置旁边 `control.key`，`tun_control_key=<路径>` 可改），未加密的报文仍需 `tun_control=plain`。
+  ⚠️ `group.read`/`tsnet.read`/`dns.lookup` 的**应答 payload** 未挖到 ⇒ 仍回 `unsupported action`。
 - **U8 Lua 5.4 脚本层**：backend 模块 15 API，ABI `f(self,data)->(code,data)`（对应 §3.5）。
   ✅ VM 初始化序列 + 调用 ABI（含“返回值字节相同则复用原缓冲”）+ `backend` 13 函数 + 四枚举 + `network`。
   ⚠️ `crypto`/`http` 两个模块（规范只给函数名、没说算什么）与 8 个 backend 钩子（方法名未记录）未做。

@@ -93,13 +93,20 @@ pub struct Entry {
     /// The tunnel owns the counters and hands them over; an entry built on its own keeps its own set,
     /// which is what a test wants.
     counters: std::sync::Arc<crate::usage::Counters>,
-    /// Whether a control message is accepted without the channel's encryption.
+    /// Whether a control message that is *not* in the channel's envelope is accepted.
     ///
-    /// Off, because the engine's channel is encrypted (`dlw_decryptedNetworkData`) and the spec records
-    /// nothing about that layer - no key, no framing. An unauthenticated message would let anything that
-    /// can send a datagram into the tunnel ask for this device's numbers, so the door stays shut unless a
-    /// caller has said, in its own config (`tun_control=plain`), that this channel is a local one.
+    /// Off, and it stays off now that the envelope is implemented (`crate::control::envelope`): the
+    /// engine's channel puts every message in `DLWENC1`/AES-256-CBC, so an unencrypted one is either a
+    /// test or a peer on this device. `tun_control=plain` is this kernel's own switch for saying so -
+    /// the spec has no such field - and it is the only way an unencrypted message is acted on.
     plain_control: bool,
+    /// The channel key, when this device has one.
+    ///
+    /// The engine always has one (it makes it the first time it is needed and keeps it), so this is
+    /// `Some` on a device whose key file exists and `None` only when the file could not be read or
+    /// made - in which case a message in the envelope is refused with *that* reason rather than being
+    /// answered from an unauthenticated guess.
+    control_key: Option<Vec<u8>>,
     /// Why the last few datagrams could not be carried, so a caller sees a reason
     /// instead of only the absence of an answer.
     refusals: Vec<String>,
@@ -132,6 +139,7 @@ impl Entry {
             started: Instant::now(),
             counters: std::sync::Arc::new(crate::usage::Counters::new()),
             plain_control: false,
+            control_key: None,
             refusals: Vec::new(),
         }
     }
@@ -145,6 +153,12 @@ impl Entry {
     /// Accept control messages without the channel's encryption. See the field's note.
     pub fn accept_plain_control(&mut self, on: bool) {
         self.plain_control = on;
+    }
+
+    /// Hand this entry the channel key, so a message that arrives in the envelope can be opened. See the
+    /// field's note for what a missing key means.
+    pub fn set_control_key(&mut self, key: Option<Vec<u8>>) {
+        self.control_key = key;
     }
 
     /// Restrict the ports that may go out. An empty filter allows everything, which is
@@ -502,20 +516,39 @@ impl Claim for Entry {
                 sport,
                 payload,
             } => {
-                // The engine decrypts the message before the dispatcher sees it
-                // (`dlw_decryptedNetworkData`), and the spec records nothing about that layer. Without
-                // it a message cannot be authenticated - so unless a caller has said this channel is a
-                // local one, the message is refused and the reason says why, rather than being acted on.
-                if !self.plain_control {
+                // The engine opens the message before the dispatcher sees it (`dlw_decryptedNetworkData`),
+                // and that layer is implemented here: `control::envelope` is `"DLWENC1"`, a fresh iv, and
+                // AES-256-CBC/PKCS7 under the device's own key. A message that arrives in the envelope is
+                // opened with that key; one that does not is plain, which stays opt-in.
+                let plain = if crate::control::envelope::is_encrypted(&payload) {
+                    match self.control_key.as_ref() {
+                        Some(key) => match crate::control::envelope::open(key, &payload) {
+                            Ok(opened) => opened,
+                            Err(e) => {
+                                self.refuse(format!("control: {e}"));
+                                return true;
+                            }
+                        },
+                        None => {
+                            self.refuse(
+                                "a control message arrived in the channel's envelope and this device has \
+                                 no key for it, so it cannot be read"
+                                    .to_string(),
+                            );
+                            return true;
+                        }
+                    }
+                } else if self.plain_control {
+                    payload.clone()
+                } else {
                     self.refuse(
-                        "a control message arrived, and the channel's encryption \
-                         (dlw_decryptedNetworkData) is not implemented, so it cannot be \
-                         authenticated"
+                        "a control message arrived unencrypted, and `tun_control=plain` is not set: the \
+                         engine's channel puts every message in its envelope"
                             .to_string(),
                     );
                     return true;
-                }
-                match crate::control::handle(&payload, &self.counters) {
+                };
+                match crate::control::handle(&plain, &self.counters) {
                     Ok(reply) => {
                         let gateway = self.pool.gateway_address();
                         self.out.push(udp_packet::reply(
@@ -657,10 +690,8 @@ mod tests {
         assert!(e.claim(&from_client(gateway, 80, &bytes)));
         assert!(e.take_replies().is_empty(), "nothing goes back");
         assert!(
-            e.refusals()
-                .iter()
-                .any(|r| r.contains("dlw_decryptedNetworkData")),
-            "the reason names the layer that is missing: {:?}",
+            e.refusals().iter().any(|r| r.contains("tun_control=plain")),
+            "an unencrypted message is refused by default, and the reason names the switch: {:?}",
             e.refusals()
         );
 
@@ -678,6 +709,41 @@ mod tests {
         let stats: crate::usage::Stats =
             serde_json::from_value(answer.payload().expect("a payload").clone()).expect("stats");
         assert_eq!(stats.proxy_out_bytes, 4096, "the device's own counters");
+    }
+
+    /// The channel's own shape: a message in the envelope is opened with the device's key and answered,
+    /// and the same datagram without a key is refused with the reason that names the key rather than the
+    /// message.
+    #[test]
+    fn a_sealed_control_message_needs_the_key() {
+        let pool = FakeIp::default_range().expect("default");
+        let gateway = pool.gateway_address();
+        let mut e = Entry::new(pool, 53, None);
+        let key = vec![0x5au8; crate::control::envelope::KEY_LEN];
+        let request = crate::control::Message::request(crate::control::STATS_READ, None, "id-9");
+        let sealed =
+            crate::control::envelope::seal(&key, &request.bytes().expect("bytes")).expect("seal");
+
+        // No key: the envelope cannot be opened, and the reason says which of the two is missing.
+        assert!(e.claim(&from_client(gateway, 80, &sealed)));
+        assert!(e.take_replies().is_empty(), "nothing goes back");
+        assert!(
+            e.refusals().iter().any(|r| r.contains("no key")),
+            "got: {:?}",
+            e.refusals()
+        );
+
+        // With the device's key: the same datagram is opened and answered.
+        e.set_control_key(Some(key));
+        assert!(e.claim(&from_client(gateway, 80, &sealed)));
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "one answer");
+        let parsed = udp_packet::parse(&replies[0]).expect("a datagram");
+        assert_eq!(parsed.src, gateway);
+        assert_eq!(parsed.sport, udp::CONTROL_PORT);
+        let answer = crate::control::Message::parse(parsed.payload).expect("a control message");
+        assert_eq!(answer.action(), crate::control::STATS_READ);
+        assert_eq!(answer.message_id(), "id-9", "the id is echoed");
     }
 
     /// A datagram this path cannot carry is still consumed - the stack must not see a

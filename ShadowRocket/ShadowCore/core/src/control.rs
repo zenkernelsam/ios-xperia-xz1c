@@ -169,6 +169,202 @@ pub fn dispatch(message: &Message, counters: &Counters) -> Message {
     }
 }
 
+/// The channel's envelope: `dlw_encryptedNetworkData` / `dlw_decryptedNetworkData`.
+///
+/// A control message does not travel as JSON on the wire. It goes out as
+/// `"DLWENC1" || iv(16) || AES-256-CBC/PKCS7(json)`: the magic is the first seven bytes, the iv is
+/// what the decrypting call reads at `bytes+7`, and the ciphertext is `bytes+23` for `len-23` bytes.
+/// The key is thirty-two bytes the device keeps to itself and makes on first use
+/// (`dlw_networkDataEncryptionKey`, `SecRandomCopyBytes`).
+///
+/// **There is no MAC.** The engine's call is `CCCrypt(..., kCCOptionPKCS7Padding, ...)` - AES-CBC with
+/// padding and nothing else - so this layer is confidentiality only, and a message that arrives is not
+/// *authenticated* by it: a wrong key is usually caught by the padding (255 times in 256, not always),
+/// and a tampered one is not caught at all. That is kept rather than improved on, because a peer that
+/// speaks this channel has to be able to read what this kernel sends. What the datagram path does with
+/// that property is in `udp_entry.rs`: the key decides who can talk to the tunnel, and `tun_control=plain`
+/// remains the explicit door for a local caller.
+pub mod envelope {
+    /// `dlw_isEncryptedNetworkData`'s test: seven bytes of magic, and nothing else.
+    pub const MAGIC: &[u8; 7] = b"DLWENC1";
+    /// The iv the engine writes at offset 7 and reads back.
+    pub const IV_LEN: usize = 16;
+    /// One AES block, and therefore the unit the padding works in.
+    pub const BLOCK: usize = 16;
+    /// The key the engine generates and keeps.
+    pub const KEY_LEN: usize = 32;
+
+    /// Whether these bytes are the channel's envelope rather than plain JSON.
+    pub fn is_encrypted(data: &[u8]) -> bool {
+        data.len() >= MAGIC.len() && data[..MAGIC.len()] == MAGIC[..]
+    }
+
+    /// Seal a message with a fresh random iv, which is what the engine does per message.
+    pub fn seal(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let mut iv = [0u8; IV_LEN];
+        getrandom::fill(&mut iv).map_err(|e| format!("no randomness for the iv: {e}"))?;
+        seal_with_iv(key, &iv, plaintext)
+    }
+
+    /// Seal with an iv the caller chose.
+    ///
+    /// The engine never reuses an iv; this exists so a known-answer test can hold the iv still and
+    /// compare the bytes with an implementation that shares no code with this one.
+    pub fn seal_with_iv(
+        key: &[u8],
+        iv: &[u8; IV_LEN],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        check_key(key)?;
+        let mut out = Vec::with_capacity(MAGIC.len() + IV_LEN + plaintext.len() + BLOCK);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(iv);
+        out.extend_from_slice(&cbc_encrypt(key, iv, plaintext)?);
+        Ok(out)
+    }
+
+    /// `dlw_decryptedNetworkData`: what is not encrypted comes back as it is, which is how the
+    /// engine's own dispatcher can be fed plain JSON at all.
+    pub fn open(key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+        if !is_encrypted(data) {
+            return Ok(data.to_vec());
+        }
+        if data.len() < MAGIC.len() + IV_LEN + BLOCK {
+            return Err("the envelope is shorter than its iv and one block".into());
+        }
+        check_key(key)?;
+        let iv: [u8; IV_LEN] = data[MAGIC.len()..MAGIC.len() + IV_LEN]
+            .try_into()
+            .expect("sixteen bytes");
+        cbc_decrypt(key, &iv, &data[MAGIC.len() + IV_LEN..])
+    }
+
+    fn check_key(key: &[u8]) -> Result<(), String> {
+        if key.len() != KEY_LEN {
+            return Err(format!(
+                "the channel key is {} bytes and this envelope is {KEY_LEN}",
+                key.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn cipher(key: &[u8]) -> Result<aes::Aes256, String> {
+        use aes::cipher::KeyInit;
+        aes::Aes256::new_from_slice(key)
+            .map_err(|_| "the channel key is not an aes-256 key".to_string())
+    }
+
+    /// AES-256-CBC with PKCS7 padding: `kCCOptionPKCS7Padding` and nothing else.
+    fn cbc_encrypt(key: &[u8], iv: &[u8; IV_LEN], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        use aes::cipher::{Block, BlockCipherEncrypt};
+        let cipher = cipher(key)?;
+        let mut padded = plaintext.to_vec();
+        // PKCS7 always adds: a plaintext that is already a whole number of blocks gets sixteen bytes.
+        let pad = BLOCK - padded.len() % BLOCK;
+        padded.resize(padded.len() + pad, pad as u8);
+        let mut prev = *iv;
+        let mut out = Vec::with_capacity(padded.len());
+        for chunk in padded.chunks(BLOCK) {
+            let mut block = [0u8; BLOCK];
+            for (i, byte) in chunk.iter().enumerate() {
+                block[i] = byte ^ prev[i];
+            }
+            let mut b =
+                Block::<aes::Aes256>::try_from(&block[..]).map_err(|_| "a block".to_string())?;
+            cipher.encrypt_block(&mut b);
+            prev.copy_from_slice(&b);
+            out.extend_from_slice(&b);
+        }
+        Ok(out)
+    }
+
+    fn cbc_decrypt(key: &[u8], iv: &[u8; IV_LEN], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        use aes::cipher::{Block, BlockCipherDecrypt};
+        if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(BLOCK) {
+            return Err(format!(
+                "the ciphertext is {} bytes, which is not whole blocks",
+                ciphertext.len()
+            ));
+        }
+        let cipher = cipher(key)?;
+        let mut prev = *iv;
+        let mut out = Vec::with_capacity(ciphertext.len());
+        for chunk in ciphertext.chunks(BLOCK) {
+            let mut b = Block::<aes::Aes256>::try_from(chunk).map_err(|_| "a block".to_string())?;
+            cipher.decrypt_block(&mut b);
+            for i in 0..BLOCK {
+                out.push(b[i] ^ prev[i]);
+            }
+            // The chain runs on the ciphertext, which `chunk` still is: `b` was decrypted in place.
+            prev.copy_from_slice(chunk);
+        }
+        unpad_pkcs7(&mut out)?;
+        Ok(out)
+    }
+
+    /// Take the padding off, and say so when it is not padding.
+    ///
+    /// This is not authentication - there is no MAC to check - so it is the only thing standing between
+    /// a wrong key and a wrong plaintext, and it catches the wrong key 255 times in 256 rather than
+    /// always. The error says which check failed instead of claiming the message was authentic.
+    fn unpad_pkcs7(out: &mut Vec<u8>) -> Result<(), String> {
+        let n = *out.last().ok_or("the plaintext is empty")? as usize;
+        if n == 0
+            || n > BLOCK
+            || n > out.len()
+            || !out[out.len() - n..].iter().all(|b| *b as usize == n)
+        {
+            return Err("the padding is not pkcs7, so the key or the message is wrong".into());
+        }
+        out.truncate(out.len() - n);
+        Ok(())
+    }
+}
+
+/// The channel key: thirty-two bytes this device keeps to itself.
+///
+/// The engine keeps it in the preferences suite it shares with the app
+/// (`group.com.liguangming.NetworkDataEncryptionKey.v1`) and makes one with `SecRandomCopyBytes` the
+/// first time it is needed. A shared preferences suite is an iOS mechanism, so here the same value
+/// lives in a file beside the configuration, written `0600` the moment it is made: the difference is
+/// where it is kept, not who can read it.
+pub fn load_or_create_key(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.len() == envelope::KEY_LEN => return Ok(bytes),
+        Ok(bytes) => {
+            return Err(format!(
+                "{} carries {} bytes and the channel key is {}",
+                path.display(),
+                bytes.len(),
+                envelope::KEY_LEN
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    let mut key = vec![0u8; envelope::KEY_LEN];
+    getrandom::fill(&mut key).map_err(|e| format!("no randomness for the channel key: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // The mode is set at creation, so the key is never readable by anyone else, not even between
+        // the write and a later `chmod`.
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        f.write_all(&key)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, &key).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +487,162 @@ mod tests {
     fn a_missing_id_does_not_parse() {
         let e = Message::parse(br#"{"version":1,"action":"stats.read"}"#).expect_err("no id");
         assert!(e.contains("messageId"), "got: {e}");
+    }
+
+    /// The fixed bytes the envelope tests work with.
+    fn kat_key() -> Vec<u8> {
+        (0..32u8).collect()
+    }
+
+    fn kat_iv() -> [u8; envelope::IV_LEN] {
+        (0x20..0x30u8).collect::<Vec<u8>>().try_into().expect("16")
+    }
+
+    const KAT_REQUEST: &str = r#"{"version":1,"action":"stats.read","messageId":"id-1"}"#;
+
+    /// Known answer: the bytes this kernel seals are the bytes an independent AES-256-CBC/PKCS7
+    /// implementation produces for the same key, iv and message.
+    ///
+    /// The vector comes from `openssl enc -aes-256-cbc -K <key> -iv <iv> -nosalt`, which is the same
+    /// construction as the engine's `CCCrypt(..., kCCOptionPKCS7Padding, ...)`. It is here because the
+    /// envelope is the one place in this kernel that *must* match another implementation byte for byte:
+    /// a message the app cannot read is a feature that is not there.
+    #[test]
+    fn the_envelope_is_the_bytes_an_independent_implementation_makes() {
+        // 54 bytes of json, padded to 4 blocks of 16.
+        assert_eq!(KAT_REQUEST.len(), 54);
+        const WANT: &str = "45eeeaa64863100e0c2a615d218f40c4\
+                           4d36bf93e553b8bb12d6f5b9d0449bad\
+                           755392191423b6db4fcc01f6c23758f5\
+                           da2767c4a838e50c49b41a7aaacd4f9d";
+        let want = WANT.replace(['\n', ' '], "");
+        let sealed =
+            envelope::seal_with_iv(&kat_key(), &kat_iv(), KAT_REQUEST.as_bytes()).expect("seal");
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(envelope::MAGIC);
+        expected.extend_from_slice(&kat_iv());
+        for i in (0..want.len()).step_by(2) {
+            expected.push(u8::from_str_radix(&want[i..i + 2], 16).expect("hex"));
+        }
+
+        assert_eq!(
+            sealed, expected,
+            "the envelope and CCCrypt must agree byte for byte"
+        );
+        assert_eq!(
+            sealed.len(),
+            7 + 16 + 64,
+            "magic, iv, and four padded blocks"
+        );
+        assert!(envelope::is_encrypted(&sealed));
+    }
+
+    /// A sealed message opens again, and what is *not* sealed is handed back untouched - which is how
+    /// the engine's own dispatcher can be fed plain JSON at all.
+    #[test]
+    fn a_sealed_message_opens_again_and_plain_json_is_already_open() {
+        let key = kat_key();
+        let sealed = envelope::seal(&key, KAT_REQUEST.as_bytes()).expect("seal");
+        assert!(envelope::is_encrypted(&sealed));
+        assert_eq!(
+            envelope::open(&key, &sealed).expect("open"),
+            KAT_REQUEST.as_bytes(),
+            "a round trip has to give the message back"
+        );
+
+        let plain = KAT_REQUEST.as_bytes();
+        assert!(!envelope::is_encrypted(plain));
+        assert_eq!(envelope::open(&key, plain).expect("pass through"), plain);
+
+        // And the message that comes out of the envelope is one the dispatcher answers.
+        let opened = envelope::open(&key, &sealed).expect("open");
+        let answer = handle(&opened, &counters_with_data()).expect("handle");
+        let answer = Message::parse(&answer).expect("parse");
+        assert_eq!(answer.action(), STATS_READ);
+    }
+
+    /// Every message gets its own iv: the engine makes a fresh one per message, and reusing one across
+    /// messages is the mistake CBC with a fixed iv makes possible.
+    #[test]
+    fn two_messages_do_not_share_an_iv() {
+        let key = kat_key();
+        let a = envelope::seal(&key, KAT_REQUEST.as_bytes()).expect("seal");
+        let b = envelope::seal(&key, KAT_REQUEST.as_bytes()).expect("seal");
+        assert_ne!(a, b, "the iv has to be fresh per message");
+        let ivs = (a[7..23].to_vec(), b[7..23].to_vec());
+        assert_ne!(ivs.0, ivs.1);
+        assert_eq!(
+            envelope::open(&key, &a).expect("open a"),
+            envelope::open(&key, &b).expect("open b")
+        );
+    }
+
+    /// What the envelope does *not* do, asserted rather than assumed: it has no MAC, so a wrong key is
+    /// caught by the padding rather than by authentication, and an envelope that is only magic is a
+    /// shape error instead of a decode of nothing.
+    #[test]
+    fn there_is_no_mac_and_a_bad_shape_is_refused() {
+        let sealed = envelope::seal(&kat_key(), KAT_REQUEST.as_bytes()).expect("seal");
+        let wrong: Vec<u8> = (0x40..0x60u8).collect();
+        match envelope::open(&wrong, &sealed) {
+            // 255 times in 256 the padding says so; the one time it does not, the plaintext is garbage
+            // rather than the message, which is the property being pinned here.
+            Err(e) => assert!(e.contains("pkcs7"), "got: {e}"),
+            Ok(opened) => assert_ne!(
+                opened,
+                KAT_REQUEST.as_bytes(),
+                "a wrong key cannot give the message"
+            ),
+        }
+
+        let short = &sealed[..envelope::MAGIC.len() + 4];
+        let e = envelope::open(&kat_key(), short).expect_err("half an envelope");
+        assert!(e.contains("shorter"), "got: {e}");
+
+        let mut odd = sealed.clone();
+        // Long enough to have an iv and a block, but the ciphertext is not a whole number of blocks.
+        odd.truncate(envelope::MAGIC.len() + envelope::IV_LEN + 17);
+        let e = envelope::open(&kat_key(), &odd).expect_err("not whole blocks");
+        assert!(e.contains("whole blocks"), "got: {e}");
+
+        let e = envelope::open(&[0u8; 8], &sealed).expect_err("an 8-byte key");
+        assert!(e.contains("32"), "got: {e}");
+    }
+
+    /// The key file is made once, is thirty-two bytes, is not readable by anyone else, and is read
+    /// back unchanged the next time - which is what makes the channel work across restarts.
+    #[test]
+    fn the_channel_key_is_made_once_and_kept() {
+        let dir = std::env::temp_dir().join(format!("shadowcore-control-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("control.key");
+        let _ = std::fs::remove_file(&path);
+
+        let first = load_or_create_key(&path).expect("make one");
+        assert_eq!(first.len(), envelope::KEY_LEN);
+        assert_eq!(
+            std::fs::metadata(&path).expect("metadata").len() as usize,
+            envelope::KEY_LEN
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "the key is this device's alone");
+        }
+
+        let second = load_or_create_key(&path).expect("read it back");
+        assert_eq!(first, second, "a restart must find the same key");
+
+        std::fs::write(&path, b"too short").expect("write");
+        let e = load_or_create_key(&path).expect_err("the wrong size");
+        assert!(e.contains("9 bytes"), "got: {e}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

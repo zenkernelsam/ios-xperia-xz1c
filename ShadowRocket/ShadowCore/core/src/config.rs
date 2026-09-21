@@ -72,13 +72,21 @@ pub struct TunConfig {
     pub rule_file: Vec<String>,
     /// Accept control messages without the channel's encryption (`tun_control=plain`).
     ///
-    /// Off, and it is this kernel's own switch rather than a field the engine has: the engine's control
-    /// channel is encrypted with `dlw_decryptedNetworkData`, which the spec names without describing -
-    /// no key, no framing. Turning this on says the channel is a local one, which is what a test or a
-    /// peer on the same device can be; without it a message is refused because it cannot be
-    /// authenticated.
+    /// Off, and it stays off now that the envelope is implemented (`crate::control::envelope`): the
+    /// engine's control channel puts every message in `DLWENC1`/AES-256-CBC, so an unencrypted message
+    /// is either a test or a peer on this device. Turning this on says the channel is a local one, which
+    /// is what a test or a peer on the same device can be; without it an unencrypted message is refused
+    /// and the reason says so. It is this kernel's own switch - the spec has no such field.
     #[serde(default)]
     pub control_plain: bool,
+    /// Where the channel key lives (`tun_control_key=<path>`), if not beside the configuration.
+    ///
+    /// The engine keeps this key in the preferences suite it shares with the app and makes one on first
+    /// use; the equivalent here is a file next to the config, which is what this defaults to when the
+    /// line is absent. The key itself is never read from the config: a key in a file that is also a
+    /// configuration is a key in a log.
+    #[serde(default)]
+    pub control_key: Option<String>,
 }
 
 /// The transports the DNS hijack can put its query on.
@@ -331,6 +339,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     rules: Vec::new(),
                     rule_file: Vec::new(),
                     control_plain: false,
+                    control_key: None,
                 });
                 tun.address = address;
                 tun.prefix = prefix;
@@ -420,8 +429,9 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                 tun.rule_file.push(v.trim().to_string());
                 cfg.tun = Some(tun);
             }
-            // Whether the control channel accepts a message it cannot authenticate. Off unless asked
-            // for, because the engine's channel is encrypted and this kernel has no key for it.
+            // Whether the control channel accepts a message it is not in the envelope. Off unless asked
+            // for: the engine's channel encrypts every message, so an unencrypted one is local by
+            // definition.
             "tun_control" => {
                 let mut tun = cfg
                     .tun
@@ -433,6 +443,17 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                         return Err(format!("bad tun_control {other:?}: expected plain or off"))
                     }
                 };
+                cfg.tun = Some(tun);
+            }
+            // Where the channel key lives. Absent means beside the configuration.
+            "tun_control_key" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tun_control_key needs a tun= line first".to_string())?;
+                if v.trim().is_empty() {
+                    return Err("tun_control_key needs a path".into());
+                }
+                tun.control_key = Some(v.trim().to_string());
                 cfg.tun = Some(tun);
             }
             other => return Err(format!("unknown key: {other}")),

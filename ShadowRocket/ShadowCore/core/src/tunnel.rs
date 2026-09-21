@@ -160,9 +160,11 @@ pub struct Tunnel<D: TunDevice> {
     /// that there is one: without it a node that accepts and then says nothing holds a flow until the
     /// operating system gives up.
     dial_timeout: Duration,
-    /// Whether the control channel accepts messages without the engine's encryption. See
+    /// Whether the control channel accepts messages that are not in the channel's envelope. See
     /// `udp_entry::Entry::accept_plain_control` for why it is off.
     plain_control: bool,
+    /// The control channel's key, when the device has one. See `udp_entry::Entry::set_control_key`.
+    control_key: Option<Vec<u8>>,
     /// The rules, once a caller has loaded them.
     ///
     /// The engine consults `DLWRuleManager` per connection and per query; this path makes one
@@ -203,6 +205,7 @@ impl<D: TunDevice> Tunnel<D> {
             started: Instant::now(),
             dial_timeout: Duration::from_secs(10),
             plain_control: false,
+            control_key: None,
             rules: None,
             direct: crate::backend::Registry::builtin()
                 .build(&crate::backend::Server {
@@ -303,6 +306,7 @@ impl<D: TunDevice> Tunnel<D> {
             let mut entry = shared.lock().expect("the entry is fresh");
             entry.set_counters(Arc::clone(&self.counters));
             entry.accept_plain_control(self.plain_control);
+            entry.set_control_key(self.control_key.clone());
         }
         self.net
             .set_claim(Box::new(SharedEntry(std::sync::Arc::clone(&shared))));
@@ -472,6 +476,16 @@ impl<D: TunDevice> Tunnel<D> {
         if let Some(udp) = self.udp.as_ref() {
             if let Ok(mut entry) = udp.lock() {
                 entry.accept_plain_control(on);
+            }
+        }
+    }
+
+    /// The device's control-channel key, so a message in the envelope can be opened.
+    pub fn set_control_key(&mut self, key: Option<Vec<u8>>) {
+        self.control_key = key;
+        if let Some(udp) = self.udp.as_ref() {
+            if let Ok(mut entry) = udp.lock() {
+                entry.set_control_key(self.control_key.clone());
             }
         }
     }

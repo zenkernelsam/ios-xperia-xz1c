@@ -149,3 +149,48 @@ hosts 是纯 ObjC 的 `DLWDomainTrie`：`insertDomain:data:head:` 小写化、`*
 **抽验记录**（这份文档里被独立复核过的两处）：`0x1006c860b` 的字符串 = `b'XDAT'`；`sub_1004C08AC` 含 `a2[2] != 16` 的 header_len 判断。其余结论按其标注的确证/推断等级使用。
 
 *来源：一次以「只读、只汇报」为约束的分析任务（IDA MCP + 语料），结论已按上表分标注记。*
+
+---
+
+## 5. 控制通道的信封（U7 的"未记录 层"，现已确证并在 ShadowCore 实现）
+
+`dlw_encryptedNetworkData` @0x10000E3A4 · `dlw_decryptedNetworkData` @0x10000E4FC · `dlw_isEncryptedNetworkData` @0x10000E1FC · 密钥 `dlw_networkDataEncryptionKey` @0x10000E1CC → once-block `sub_10000E5C0` @0x10000E5C0 · `CCCrypt` 包装 `sub_10000E25C`
+
+| 偏移 | 长度 | 字段 | 证据 |
+|---|---|---|---|
+| 0 | 7 | magic `"DLWENC1"`（写入端写 `0x454C5744`+`0x31434E45`） | `dlw_isEncryptedNetworkData` 用同两常量判 ≥7B |
+| 7 | 16 | **每次随机**的 iv | `*(_OWORD *)(v6 + 7) = iv` |
+| 23 | len−23 | AES-256-CBC/PKCS7 密文 | `CCCrypt(op, alg=0, options=1(PKCS7), key, 32, iv, in, n−23, ...)`；输出缓冲 = len+16 |
+
+- 密钥 = **设备本地 32B**：`NSUserDefaults dataForKey:@"group.com.liguangming.NetworkDataEncryptionKey.v1"`，长度≠32 时 `SecRandomCopyBytes(32)` 生成并回写；与服务器无关。
+- **没有 MAC**（只 `kCCOptionPKCS7Padding`）：机密性层，不是认证层。
+- 明文通过：`messageWithData:` 先调 `dlw_decryptedNetworkData`，非信封数据原样返回 —— 所以明文 JSON 也能进分派器。
+- 消息本身是**紧凑 JSON**：请求 `{"version":1,"id":<UUID>,"action":"...","payload":{...}?}`；应答 `{"version":1,...,"ok":1,"payload":...}`；错误 `"ok":0,"error":"..."`；缺 `ok` **默认成功**。action：`stats.read` / `group.read`（无 payload） / `tsnet.read`（`{"refreshRTT":bool}`） / `dns.lookup`（`{"host":str,"preferIPv6":bool}`）；未知 action 回 `unsupported action`。**应答 payload 的字段未挖到。**
+- 承载：`DLWTunnelControlChannel`（UDP） + `pendingRequests` + 超时；入口就是隧道收到 UDP:80 到网关地址。
+
+**状态**：已在 ShadowCore 实现（`core/src/control.rs` 的 `envelope` 模块 + `load_or_create_key`，KAT 对着 openssl 的 `enc -aes-256-cbc`；接线在 `udp_entry.rs`）。
+
+## 6. 多跳链头：**没有链专用线格式**（更正"未记录格式卡住"）
+
+`-[DLWChainSocket writeChainConnectData]` @0x100085A48 · `writeChainAuthData` @0x1000859BC · `buildAuthWithUser:password:` @0x1001C2D54 · 状态机 `tcpSocket:didReadData:withTag:` @0x1000851F4 · 常量表 0x10055F11C..0x10055F12E
+
+- `writeChainConnectData` = **标准 SOCKS5 CONNECT**：`05 01 00` + `ATYP` + addr + `u16 port(BE)`（常量：`0x10055F125`=`05 01 00 04`、`0x10055F12A`=`05 01 00 01`、host 回退 = `05 01 00 03` + u8 hostLen + host）；无版本/魔数/长度字段，二进制。
+- `writeChainAuthData`：SOCKS5 → **RFC1929** `01 ulen user plen pass`；非 SOCKS5 → `base64("user:pass")` 文本。hello = `05 01 00`（无认证）或 `05 01 02`，tag `-2/-3/-4/-6` 状态机与 `maybeStartTLS`。
+- 目标：`connectToAddress:withTimeout:error:` 把**最终目标**写进去，却去连 `ChainServer.host:port`；参数来自 app-group `ChainProxy{Enabled,Address,Port,Type,User,Password}`（`-[DLWChainServer reload]` @0x1001C2ADC）。
+- **多跳 = 逐跳嵌套**（`DLWChainBackend` forward/depth≤5，每个 hop 各跑一遍上述握手）：所以"链"就是前置代理 + 嵌套，不是另一种线协议。
+
+**含义**：Rust 侧要做的不是"推猜链头字节"，而是开一个 SOCKS5/HTTP 前置跳并嵌套；ShadowCore 里已经有 SOCKS5 出站后端（`backend/socks5.rs`，RFC1928/1929 + 测试）。
+
+## 7. VLESS-Enc（§6.2）：**规范里那句 x25519+HKDF 是错的**
+
+`vless_enc_parse_key` @0x1004CB750 · hello `sub_1004CA1B0` @0x1004CA1B0 · 数据面 `VLESS_ENC_write` @0x1004CB184 · KDF `vless_enc_aead_new` @0x1004C8EC0 · nonce `vless_enc_aead_increase_nonce` @0x1004CBD10
+
+- 配置串 `mlkem768x25519plus.<native|xorpub|random>.<1rtt|0rtt>.<base64url key>...`；密钥可 32B（x25519 公钥）或 1184B（**ML-KEM-768** 公钥）。
+- KDF = **BLAKE3 derive_key**（不是 HKDF）；AEAD = AES-256-GCM **或** ChaCha20-Poly1305；nonce = 12B **小端计数器递增**；`native` 走 x25519 ECDH、`xorpub` 额外做 CTR-XOR 混淆、`random` **不握手**。
+- 数据帧 = TLS 形 **`17 03 03 <u16 BE len>` 5 字节头（该头自身即 AAD）**，线长 = 明文 + 21；`mode` 还会对 5B 头再做一次 CTR-XOR（`a1+848`）。
+- **UUID 与 enc 解耦**：uuid 只当 VLESS 内层明文头（在密文里），enc 只由配置串派生。
+- **它就 是 Xray-core 2025 的 VLESS Encryption**（`mlkem768x25519plus.` 是原字符串）：要写对齐实现，应照 Go 的 `encryption.Client`，不要按 §6.2 那句旧描述写。
+
+**置信度**：帧头/KDF/AEAD/布局 = 确证；ML-KEM/X25519 原语的具体函数 = 推断（高，依据尺寸与帧长）。
+
+*本节三处（§5/§6/§7）来自第二次以「只读、只汇报」为约束的 IDA 取证任务（同一 MCP，`py_eval`/`decompile`/`xrefs_to`）。*

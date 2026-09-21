@@ -44,6 +44,10 @@ mod ws;
 use std::net::TcpListener;
 use std::sync::Arc;
 
+/// The file the control channel's key lives in when the config does not name one. It sits beside the
+/// configuration, which is where a device that carries both keeps it.
+const CONTROL_KEY_FILE: &str = "control.key";
+
 const VERSION: &str = "0.2.0 (Rust, foundation)";
 
 /// The port the DNS hijack answers on, which is also the port a client queries.
@@ -257,11 +261,31 @@ fn run_tun(
         }
     }
 
+    // The control channel's key: the engine makes one the first time it is needed and keeps it, and
+    // this is where the same value lives here (see `control::load_or_create_key` for why it is a file
+    // rather than a preferences suite). Without one an encrypted control message is refused with that
+    // as the reason, which is the honest outcome: the alternative is answering a message this device
+    // cannot read.
+    let key_path = match tun_cfg.control_key.as_deref() {
+        Some(p) => std::path::PathBuf::from(p),
+        None => std::path::Path::new(cfg_path).with_file_name(CONTROL_KEY_FILE),
+    };
+    match control::load_or_create_key(&key_path) {
+        Ok(key) => {
+            tunnel.set_control_key(Some(key));
+            println!("  control channel: key {}", key_path.display());
+        }
+        Err(e) => eprintln!(
+            "control key {}: {e} - encrypted control messages will be refused",
+            key_path.display()
+        ),
+    }
+
     if tun_cfg.control_plain {
         tunnel.set_plain_control(true);
         println!(
             "  control channel: plain messages accepted (this kernel's own switch; the engine's \
-             channel is encrypted with a layer the spec does not describe)"
+             channel puts every message in its envelope)"
         );
     }
 

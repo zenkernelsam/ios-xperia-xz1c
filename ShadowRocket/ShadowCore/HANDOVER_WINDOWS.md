@@ -221,6 +221,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 #   tun_port=80
 #   tun_unit=3                    # 接口单元；0 = 让系统挑下一个空闲的
 #   tun_control=plain             # 控制通道（§3.3）在本内核里的形态；JSON 名是 "control_plain"
+#   tun_control_key=/path/key     # 信道密钥文件的位置；不写就在配置旁边找 `control.key`（JSON 名 "control_key"）
 #   tun_dns=1.1.1.1:53            # JSON 里 tun 段的字段："address"/"prefix"/"port"/"unit"/"dns"
 #   tun_dns_transport=tcp     # udp（默认）/ tcp / dot / doh / doq；截断应答无论选哪个都会重试到 TCP
 #   # dot / doh / doq 还要两样（缺一就拒绝启动）：证书上的名字，以及要钉住的 CA
@@ -383,8 +384,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
   ⚠ 坑：**rustls 不把 ALPN 协商成功当作握手成功条件** —— 服务器不回 ALPN 时握手照样通过，所以必须读回 `alpn_protocol()` 再决定协议（第一版回退从未发生，因为把 h2 前言发给了 HTTP/1.1 服务器）。未做：server push（拒）、优先级、超窗口请求体（报错）。
 - **U7 控制通道 + 流量统计（本轮）**：信封/分派在 `core/src/control.rs`（`version/action/messageId/payload/error`，校验 `version==1`+id+action，`stats.read` 答计数器，其余四个 action 回引擎自己的 `unsupported action`），计数器在 `core/src/usage.rs`
   （§6.25 的五个：`directInBytes/directOutBytes/proxyInBytes/proxyOutBytes/reject`，原子量，累加在 `Tunnel::service` 真正过字节的地方与 `refuse()`）。入口用的是早就有的“网关地址 :80”分支（§3.3）。
-  **默认关门**：引擎的控制报文经 `dlw_decryptedNetworkData` 加密，而规范未描述该层，所以报文会被拒并说明原因；本实现自己的开关 `tun_control=plain` 才能打开（仅用于测试/同机对端）。
-  未做：加密本身、`group.read`/`tsnet.read`/`dns.lookup` 的 payload、§6.25 的 SQLite 落库与 wifi/cellular 拆列。
+  **信道加密已实现**：信封是 `"DLWENC1"`（7B 魔数）+ 16B 每次随机的 iv + AES-256-CBC/PKCS7（与引擎的 `CCCrypt(..., kCCOptionPKCS7Padding, ...)` 同构造，**没有 MAC**），密钥是设备自己的 32 字节（配置旁边的 `control.key`，创建即 `0600`；`tun_control_key` 可改位置）。默认行为：**信封里的报文用钥匙打开后回答，没钥匙就拒并说明缺的是钥匙**；未加密的报文仍需本实现自己的开关 `tun_control=plain`。
+  未做：`group.read`/`tsnet.read`/`dns.lookup` 的**应答 payload**（请求字段已确证，应答没挖到 ⇒ 仍回 `unsupported action`）、§6.25 的 SQLite 落库与 wifi/cellular 拆列。
 - **dial 的超时（本轮）**：规范 §2.9 的 `connectToHost:onPort:withTimeout:error:` 就是它 —— `Backend::dial(target, timeout)`，各实现用在“连接+握手”上（TLS 三个后端在握手前设 read/write 超时，因为 `complete_io` 会读）；隧道默认 10s（`set_dial_timeout` 可改，引擎传什么未记录），**组成员探测用组自己的 `timeout`**。
   证据：沉默节点（接受后一字不发）+ 真钉 CA → 该成员不可达，且断言带**时间窗口**（>700ms 且 <6s）—— 只断言“不可达”会放过“瞬间失败”的实现。
   边界：**超时不约束域名解析**（系统解析器照旧阻塞，引擎的 dial 同形）；要真正解决得动接口。
