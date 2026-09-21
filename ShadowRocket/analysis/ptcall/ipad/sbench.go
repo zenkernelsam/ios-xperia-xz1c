@@ -46,6 +46,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 // ---------------- SS: SIP004 AEAD ----------------
@@ -98,7 +100,27 @@ func newAEAD(k []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(blk)
 }
 
-var keyLenFor = map[string]int{"aes-128-gcm": 16, "aes-256-gcm": 32}
+// newAEADFor 按 cipher 名造 AEAD。SIP004 的帧格式与子密钥派生对两种 cipher 是一样的
+// (salt 长度 = 密钥长度, subkey = HKDF-SHA1(master, salt, "ss-subkey")), 只有 AEAD 本体不同:
+// aes-*-gcm 用 AES-GCM, chacha20-ietf-poly1305 用 ChaCha20-Poly1305。
+// 加它是因为 bench.sh 本来就有 CIPHER 开关, 而"原版 AES-GCM 单块串行"这个发现正好需要
+// 两套 cipher 并列才看得出是算法还是实现问题。
+func newAEADFor(cipherName string, k []byte) (cipher.AEAD, error) {
+	switch cipherName {
+	case "aes-128-gcm", "aes-256-gcm", "":
+		return newAEAD(k)
+	case "chacha20-ietf-poly1305", "chacha20-poly1305":
+		return chacha20poly1305.New(k)
+	}
+	return nil, fmt.Errorf("unsupported cipher %q", cipherName)
+}
+
+var keyLenFor = map[string]int{
+	"aes-128-gcm":             16,
+	"aes-256-gcm":             32,
+	"chacha20-ietf-poly1305":  32,
+	"chacha20-poly1305":       32,
+}
 
 // ssReader 解密一条 SS 上行流(客户端 -> 服务端方向).
 type ssReader struct {
@@ -109,12 +131,12 @@ type ssReader struct {
 	opened bool
 }
 
-func newSSReader(c net.Conn, password string, keyLen int) (*ssReader, error) {
+func newSSReader(c net.Conn, password string, keyLen int, cipherName string) (*ssReader, error) {
 	salt := make([]byte, keyLen)
 	if _, err := io.ReadFull(c, salt); err != nil {
 		return nil, err
 	}
-	aead, err := newAEAD(hkdfSHA1(evpBytesToKey(password, keyLen), salt, "ss-subkey", keyLen))
+	aead, err := newAEADFor(cipherName, hkdfSHA1(evpBytesToKey(password, keyLen), salt, "ss-subkey", keyLen))
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +175,7 @@ type ssWriter struct {
 	c      net.Conn
 	master []byte
 	keyLen int
+	cipher string
 	once   bool
 	aead   cipher.AEAD
 	nonce  [12]byte
@@ -165,7 +188,7 @@ func (w *ssWriter) Write(p []byte) (int, error) {
 		if _, err := rand.Read(salt); err != nil {
 			return 0, err
 		}
-		aead, err := newAEAD(hkdfSHA1(w.master, salt, "ss-subkey", w.keyLen))
+		aead, err := newAEADFor(w.cipher, hkdfSHA1(w.master, salt, "ss-subkey", w.keyLen))
 		if err != nil {
 			return 0, err
 		}
@@ -265,7 +288,7 @@ func startSSServer(port int, password, cipherName string) (net.Listener, error) 
 			go func(c net.Conn) {
 				defer c.Close()
 				defer func() { _ = recover() }()
-				sr, err := newSSReader(c, password, keyLen)
+				sr, err := newSSReader(c, password, keyLen, cipherName)
 				if err != nil {
 					return
 				}
@@ -278,7 +301,7 @@ func startSSServer(port int, password, cipherName string) (net.Listener, error) 
 					return
 				}
 				defer up.Close()
-				down := &ssWriter{c: c, master: master, keyLen: keyLen}
+				down := &ssWriter{c: c, master: master, keyLen: keyLen, cipher: cipherName}
 				done := make(chan struct{}, 2)
 				go func() { _, _ = io.Copy(up, sr); done <- struct{}{} }()
 				go func() { _, _ = io.Copy(down, up); done <- struct{}{} }()
@@ -666,7 +689,7 @@ func run(args []string) int {
 	sizeMB := fs.Int("size-mb", 64, "payload size in MiB")
 	runs := fs.Int("runs", 5, "rounds per row, median is reported")
 	connsList := fs.String("conns", "1 8", "concurrent connections per round")
-	cipherName := fs.String("cipher", "aes-256-gcm", "AEAD cipher")
+	cipherName := fs.String("cipher", "aes-256-gcm", "AEAD cipher (aes-256-gcm | aes-128-gcm | chacha20-ietf-poly1305)")
 	password := fs.String("password", "shadowcore-bench", "Shadowsocks password")
 	engName := fs.String("engine-name", "engine", "row label (single-row mode)")
 	engBin := fs.String("engine-bin", "", "engine binary (single-row mode; empty = only direct)")
@@ -797,7 +820,7 @@ func serve(args []string) int {
 	originPort := fs.Int("origin-port", 0, "origin port")
 	ssPort := fs.Int("ss-port", 0, "shadowsocks port")
 	sizeMB := fs.Int("size-mb", 64, "blob size in MiB")
-	cipherName := fs.String("cipher", "aes-256-gcm", "AEAD cipher")
+	cipherName := fs.String("cipher", "aes-256-gcm", "AEAD cipher (aes-256-gcm | aes-128-gcm | chacha20-ietf-poly1305)")
 	password := fs.String("password", "shadowcore-bench", "Shadowsocks password")
 	if err := fs.Parse(args); err != nil {
 		return 2

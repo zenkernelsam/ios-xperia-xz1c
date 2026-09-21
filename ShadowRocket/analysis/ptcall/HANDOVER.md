@@ -698,10 +698,10 @@ build-ipad-deb.sh` + `packaging/DEBIAN/` + `vz/stamp_ios.py` + trustcache 生成
    所以 `build.sh run` 模式只跑未改平台的 `.macos` 产物做本地干跑。
 4. staging 目录必须 `chmod 755`（`mktemp` 给 0700，dpkg 会把它当**根目录权限**）。
 
-### 12.3 包内东西与怎么跑（v1.0.367）
+### 12.3 包内东西与怎么跑（v1.0.370）
 
-交付物：`ShadowBench_1.0.367.deb`（41 MB，sha256 `8c633b0d0d8d86b8935e566559af24745a287fce6b7d51529b60dc4f1a886c0e`）。
-历史版本（已被取代）：0.2.320 / 0.3.320 / 0.3.320.1 / 0.4.320.1 / 0.4.320.2 / 0.4.320.3 / 0.3.367。
+交付物：`ShadowBench_1.0.370.deb`（41 MB，sha256 `68a5bfe36a5fe8a7a1671d4403960bb146ba95f5969181fa84d46d5ff36f7dd9`）。
+历史版本（已被取代）：0.2.320 / 0.3.320 / 0.3.320.1 / 0.4.320.1~0.4.320.3 / 0.3.367 / 1.0.367 / 1.0.369。
 > `shadowcore`（8.2 M）是**从最新的能编过的源码**重编的：隔壁已把内核推到 24.6k 行，
 > 新增 QUIC(quinn)、SQLite(rusqlite bundled)、Lua(mlua vendored)、aws-lc，所以体积从 2.5 M
 > 涨到 8.2 M；链接时需要手动带 `libclang_rt.ios.a`（见 §12.6.1）。
@@ -723,13 +723,17 @@ build-ipad-deb.sh` + `packaging/DEBIAN/` + `vz/stamp_ios.py` + trustcache 生成
 | `shadowbench-original` | — | — | 原版对拍 + 每记录 AEAD |
 
 ```sh
-sudo dpkg -i /var/mobile/Documents/ShadowBench_1.0.367.deb
+sudo dpkg -i /var/mobile/Documents/ShadowBench_1.0.370.deb
 shadowbench-selftest                  # 0) 先自检（每项给"能/不能 + 原因"）
 shadowbench-dev                       # iPad 硬件基线
 shadowbench-all                       # 四引擎对照（SIZE_MB=64 RUNS=5 CONNS="1 8" 可覆盖）
 shadowbench-original <PacketTunnel>   # 原版每记录 AEAD（对拍 + 中位数）
 # exec 被拒(Killed: 9) 时: /var/jb/usr/bin/jbctl trustcache add <那个二进制>
 ```
+
+`shadowbench-all` 还支持两套 cipher（`sbench run --cipher ...`）：`aes-256-gcm`（默认，与
+bench.sh 一致）与 `chacha20-ietf-poly1305`。设备脚本里没把这个开关暴露出来——要跑 chacha
+那一列就直接调 `sbench`（下方 §12.4.2 说明这一列为什么值得跑）。
 
 #### 12.3.1 `shadowbench-selftest` 是什么
 
@@ -811,6 +815,27 @@ SB_BIN_DIR=$FB SB_PACKETTUNNEL=<PacketTunnel> RUNS=3 sh shadowbench-original
 
 教训（写 bench 客户端时通用）：HTTP/1.1 下拿到 `Content-Length` 就按它停；把"等对端关连接"
 当成结束条件，会把那些关闭较迟的实现的数字压低一个数量级，而且现象看起来像"这个引擎就是慢"。
+
+#### 12.4.2 【新增】两套 cipher 对照：arm64 上 chacha20 反而全线慢一倍以上
+
+给 harness 加上 `--cipher chacha20-ietf-poly1305`（SIP004 的帧格式与子密钥派生对两种 cipher
+一样，只是 AEAD 本体不同）后的实测（同一进程、1 连接）：
+
+| 行 | aes-256-gcm | chacha20-ietf-poly1305 |
+|---|---|---|
+| direct 基线 | 1563–1886 MB/s | 1208–1563 MB/s |
+| ShadowCore（Rust） | **474.8** | 112.8–189.0 |
+| Xray | **592.8** | 143.2–187.8 |
+| sing-box | **349.7** | 135.9–199.4 |
+| ShadowCore-go | 538.6 | **FAIL**（它的 SS 后端只实现了 aes-128/256-gcm，日志直说） |
+
+先怀疑自己的服务端，于是用 `--ss-external` 把 SS 服务端换成 sing-box 重跑：数字**没有变好**
+（112–143），所以瓶颈在**引擎的 chacha20 路径**，不在 harness。
+
+与一个实现事实一致：`golang.org/x/crypto/chacha20poly1305` 在 v0.54 只有 **amd64** 的汇编
+（`_amd64.go`/`_amd64.s` + `_noasm.go`），arm64 回退通用实现；Rust 侧也没有走 NEON。所以
+**这一列测的是“各构建在 arm64 上有没有加速的 ChaCha20”**，而不是算法优劣——与 §0.2 同构：
+在这类对比里“实现选择”往往比“算法选择”影响更大。
 
 **副产品（比数字更重要）**：这个自足 SS 服务端被**四个彼此独立的实现**互通验证过——
 shadowcore-go、ShadowCore-Rust、sing-box、Xray 都能跟它跑通，说明 SIP004 帧格式/密钥派生
