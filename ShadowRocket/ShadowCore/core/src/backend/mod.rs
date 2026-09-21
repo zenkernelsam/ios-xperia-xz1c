@@ -16,6 +16,7 @@ pub mod front;
 pub mod socks5;
 pub mod ss;
 pub mod trojan;
+pub mod vless_enc;
 pub mod vmess;
 
 use crate::io_util::Stream;
@@ -95,6 +96,13 @@ pub struct Server {
     /// node reads as something else. `analysis/FORMATS_RECOVERED.md` §8 has both layouts.
     #[serde(default)]
     pub uot: u8,
+    /// VLESS Encryption (`encryption=`, §6.2 corrected), for a node that expects it.
+    ///
+    /// A node is asked in the clear or encrypted, never both: the value is the whole setting
+    /// (`mlkem768x25519plus.<mode>.<rtt>.<key>`), empty means a plain VLESS head, and anything else
+    /// is refused where the backend is built rather than at the first byte of a flow.
+    #[serde(default)]
+    pub encryption: String,
 }
 
 impl Default for Server {
@@ -117,6 +125,7 @@ impl Default for Server {
             ech: String::new(),
             front: None,
             uot: 0,
+            encryption: String::new(),
         }
     }
 }

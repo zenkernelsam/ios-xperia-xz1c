@@ -193,6 +193,11 @@ hosts 是纯 ObjC 的 `DLWDomainTrie`：`insertDomain:data:head:` 小写化、`*
 
 **置信度**：帧头/KDF/AEAD/布局 = 确证；ML-KEM/X25519 原语的具体函数 = 推断（高，依据尺寸与帧长）。
 
+**状态**：已在 ShadowCore 实现（`ShadowCore/core/src/backend/vless_enc.rs`，配置键 `encryption=`）：两段 BLAKE3 的 derive-key、
+AES-256-GCM/ChaCha20-Poly1305、nonce 先增后用、固定 nonce 的 pfs 应答、分段带间隔的 hello、`random` 只搔 5 字节头 + 跳过计数。
+KDF 另用 **Go 侧（`lukechampine.com/blake3`）生成的 KAT** 钉住，因为 Rust 的 `blake3` crate 只接受 `&str` context。
+**未验**：与 Xray 的真实互通段（`interop.sh` 未加）。
+
 *本节三处（§5/§6/§7）来自第二次以「只读、只汇报」为约束的 IDA 取证任务（同一 MCP，`py_eval`/`decompile`/`xrefs_to`）。*
 
 ---

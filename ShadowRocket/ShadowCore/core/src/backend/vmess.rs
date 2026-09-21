@@ -13,6 +13,7 @@
 //! and it is what lets `poll_pipe` drive one of these.
 
 use super::{Backend, Server};
+use crate::backend::vless_enc;
 use crate::io_util::{Stream, TcpStreamBox};
 use crate::tls;
 use crate::vmess::{self, Chunked, Keys, RESP_LEN_RECORD};
@@ -134,10 +135,20 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
                 uuid,
             }))
         }
-        "VLESS" => Ok(Box::new(Vless {
-            srv: srv.clone(),
-            uuid,
-        })),
+        "VLESS" => {
+            // The encryption layer is built once per node and not once per flow: a ticket it earns is
+            // the node's, and a fresh one per dial would spend a handshake on every request.
+            let enc = if srv.encryption.trim().is_empty() {
+                None
+            } else {
+                Some(Arc::new(vless_enc::Client::new(&srv.encryption)?))
+            };
+            Ok(Box::new(Vless {
+                srv: srv.clone(),
+                uuid,
+                enc,
+            }))
+        }
         other => Err(format!(
             "{other} is not one of the two protocols this backend serves"
         )),
@@ -170,6 +181,11 @@ impl Backend for Vmess {
 struct Vless {
     srv: Server,
     uuid: [u8; 16],
+    /// The encryption layer, when the configuration names one (VLESS Encryption, §6.2 corrected).
+    ///
+    /// Shared rather than owned because the ticket it caches belongs to the node, so every flow
+    /// through the node reaches the same instance even though `Backend` is not cloneable.
+    enc: Option<Arc<vless_enc::Client>>,
 }
 
 impl Backend for Vless {
@@ -179,10 +195,16 @@ impl Backend for Vless {
 
     fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>> {
         let head = crate::vless::request_head(&self.uuid, target).map_err(invalid)?;
-        let mut inner = open_socket(&self.srv, timeout)?;
-        inner.write_all(&head)?;
-        inner.flush()?;
-        Ok(Box::new(VlessStream::new(inner)))
+        let inner = open_socket(&self.srv, timeout)?;
+        // The encryption handshake runs *before* the VLESS head, which is the whole point of the
+        // layer: what the head carries - the uuid and the target - is what it hides.
+        let mut out: Box<dyn Stream> = match &self.enc {
+            Some(enc) => Box::new(enc.handshake(inner)?),
+            None => inner,
+        };
+        out.write_all(&head)?;
+        out.flush()?;
+        Ok(Box::new(VlessStream::new(out)))
     }
 }
 

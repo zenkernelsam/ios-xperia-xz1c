@@ -346,6 +346,17 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     }
                 };
             }
+            // encryption=<spec> - VLESS Encryption (§6.2 corrected): `mlkem768x25519plus.<mode>.<rtt>.<key>`.
+            "encryption" => {
+                let s = cfg
+                    .servers
+                    .last_mut()
+                    .ok_or_else(|| "encryption needs a server= line first".to_string())?;
+                // Parsed here rather than at the backend's first flow, so a setting that does not
+                // parse stops the start-up instead of the traffic it would have carried.
+                crate::backend::vless_enc::Spec::parse(v)?;
+                s.encryption = v.trim().to_string();
+            }
             // proxy=<host>:<port> - the hop every node is reached through.
             "proxy" => {
                 let (host, port) = v
@@ -824,6 +835,7 @@ mod tests {
                     ech: String::new(),
                     front: None,
                     uot: 0,
+                    encryption: String::new(),
                 },
             ],
         };

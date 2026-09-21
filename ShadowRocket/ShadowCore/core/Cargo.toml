@@ -58,6 +58,11 @@ smoltcp = "0.14.0"
 # driver: without it the runtime has no reactor to register the UDP socket with, and quinn's first
 # `connect` panics with "there is no reactor running".
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
+blake3 = "1.8.7"
+# ML-KEM-768, which VLESS Encryption's key exchange is built on. It is already in the tree (rustls pulls it
+# in for ECH's HPKE), so naming it adds no build; `kem` is the module §6.2's corrected form needs, and
+# ring has no post-quantum KEM at all.
+aws-lc-rs = { version = "1.18.1", default-features = false }
 
 [dev-dependencies]
 # The DoQ test needs a QUIC server and therefore a certificate. Minting one at run time keeps a

@@ -52,7 +52,14 @@
   ⚠️ AES-CFB 系列未做（引擎的 `method->id` 表里是 AEAD 与自研变体，CFB 不在已记录的那几条上）。
 - **U2 Trojan / VMess / VLESS(+VLESS-Enc)**。
   ✅ Trojan（含 TLS，CA 钉住）、VMess、VLESS 均已与 **Xray** 双向互通；另外补了 **SOCKS5 出站**（RFC 1928/1929）。
-  ⚠️ VLESS-Enc（§6.2）未做：规范只给了目录形状与几个函数名。
+  ✅ **VLESS-Enc 已实现**（`core/src/backend/vless_enc.rs`；§6.2 那句 “x25519+HKDF” 是错的，按 `analysis/FORMATS_RECOVERED.md` §7 确证的真构造写）：
+  配置串 `mlkem768x25519plus.<native|xorpub|random>.<1rtt|0rtt>[.<padding>].<key>...`（`encryption=`）；
+  KEX = X25519 + ML-KEM-768，KDF = **BLAKE3 的 derive-key 模式**（`derive_key` 要裸字节 context，Rust 那个 crate 只收 `&str`，
+  所以这里把两段 BLAKE3 写出来了，并用两套证据钉住：crate 对文本 context、**Go 实现（lukechampine/blake3）对裸 context 的向量**），
+  AEAD = AES-256-GCM / ChaCha20-Poly1305，nonce 先增后用，数据帧 = `17 03 03 <u16 BE>` 且**头自身即 AAD**；
+  握手记录（交换/票据/padding）**不带**那个五字节头。验收：10 条单测（含 NIST SP 800-38A 的 AES-256-CTR 向量、
+  Go 的四组 KAT、用自己持私钥的 X25519 NFS 密钥把客户端 hello 逐记录开出来、两向 records 一趟 20000 字节且分段读）。
+  ⚠️ **未做**：与 Xray 的真实互通段（`scripts/interop.sh` 里还没有 vless-enc 一节），以及引用实现里 “0-RTT 票据被拒时自动重拨” 那条（本层在 dial 之下，改成清缓存 + 报错）。
 - **U3 DNS + Fake-IP**：UDP/TCP/DoT/DoH/DoQ + ECH；fake-ip 池与反查（对应 §2.6/§6.15）。
   ✅ 伪 IP 池 + 反查；UDP/TCP（含 RFC 1035 §4.2.2 截断重试）/DoT/DoH(H1 + H2)/**DoQ（RFC 9250）** 均完成，
   五个传输在 `interop.sh` 里**各自有独立对端**（Go 节点 / Xray / quic-go），DoQ 的客户端保留一条连接并按查询加流（§5.5.1）。
