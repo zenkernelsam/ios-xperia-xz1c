@@ -107,14 +107,17 @@
   会话上的一个流；池按**节点身份**（type/host/port/凭据/method/tls/obfs）归档，同一条节点共享一个
   池（引擎的 `server.uuid` 这里没有这个字段）。不给能接的节点（`Shadowsocks`、`Trojan`）就**按名字拒**，
   不静默降级。4 个单测（第二条流不重拨、配置开关与拒绝词、池按节点键、magic 地址一致）。
-  ✅ **与真实 Xray 互通（已验）**（§8b-33）：`scripts/interop.sh` 新增 `=== mux (peer: Xray) ===` 段，
-  两条流走同一个 mux 会话（第二次只花了一个新 session id，没有再拨），origin 的 body 回来。
+  ✅ **与真实 Xray 互通（已验）**（§8b-33/§8b-35）：`scripts/interop.sh` 新增 `=== mux (peer: Xray) ===` 段，
+  **VLESS 与 Trojan 两种**各跑一次，两条流走同一个 mux 会话（第二次只花了一个新 session id，没有再拨），
+  origin 的 body 回来。
   **这一段当场拓回三个真 bug**：帧层用错了（拿 KCP 那套 smux 去跑 VLESS mux，而引擎与 Xray 的
   mux 帧是 `DLWV2rayFrame`/`common/mux` 那套：`[metaLen][sessionId][status][option][net][port][addr]`）、
   **mux 请求头不带地址**（写了地址就是让节点把端口的两个字节当成第一帧的元数据长度，Xray 回
   `invalid metalen 666`）、以及**空载荷的帧不带长度字段**（option 字节才是“后面有载荷”的根据）。
-  ⚠️ **仍未做**：Trojan 自己的 mux 头（`backendHandshake` 用 `generateMuxData` 替掉 `generateAuthData`
-  的那个头还没还原）、`isSingleMode`/`isPoolMode`（AnyTLS/Snell）、HTTP/2 版同一管理器。
+  ✅ **Trojan 的 mux 也通了**（§8b-35）：不需要另一个头——“要一条 mux 连接”就是**拨那个 magic 名字**，
+  而 Trojan 本来就是用 `CONNECT` + 目标地址拨的，所以 `mux=1` 的 Trojan 节点自然走通（Xray 的同一个
+  interop 段对 Trojan 也 PASS）。
+  ⚠️ **仍未做**：`isSingleMode`/`isPoolMode`（AnyTLS/Snell）、HTTP/2 版同一管理器。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

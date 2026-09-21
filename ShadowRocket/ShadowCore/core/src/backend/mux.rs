@@ -42,13 +42,13 @@ pub fn magic_address() -> String {
 
 /// Whether the backend for this type knows how to ask a node for a mux connection.
 ///
-/// Only the v2ray family is true, and that is not a limitation of the *protocol*: it is the two backends
-/// whose `dial` already turns the magic address into `command = Mux` (`xudp_target` in
-/// `backend/vmess.rs`). Trojan's own mux head is not settled in the corpus - `-[DLWTrojanBackend
-/// backendHandshake]` swaps `generateMuxData` in for `generateAuthData` when the node asks for mux,
-/// which is a different head from the one this kernel writes - and Shadowsocks has no mux at all.
+/// What it takes is a backend whose `dial` turns the magic name into "open a mux stream" rather than
+/// "reach that host", and the two here are the v2ray family - which ask with `command = Mux` - and
+/// Trojan, which asks by *dialling the magic name* in a head it already writes with a real target. That
+/// is not a guess: Xray's dispatcher hands a request whose destination is `v1.mux.cool` to its mux server
+/// whatever protocol carried it, so a Trojan CONNECT to that name is a mux connection to it.
 pub fn supports_mux(kind: &str) -> bool {
-    matches!(kind, "Vmess" | "VLESS")
+    matches!(kind, "Vmess" | "VLESS" | "Trojan")
 }
 
 /// Why a node that asks for mux is not given one, per type.
@@ -316,14 +316,19 @@ mod tests {
         const MARKER: &[u8] = b"SHADOWCORE_SS_OK";
         let addr =
             std::env::var("SHADOWCORE_MUX_INTEROP").expect("set SHADOWCORE_MUX_INTEROP=host:port");
-        let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
+        let kind = std::env::var("SHADOWCORE_MUX_KIND").unwrap_or_else(|_| "VLESS".into());
+        // The credential is the kind's own: a uuid for the v2ray family, a password for Trojan. What
+        // this test is about is the mux connection, and both kinds ask for one by dialling the magic
+        // name - the protocol is only how the name is spelled.
+        let credential =
+            std::env::var("SHADOWCORE_MUX_PASSWORD").expect("set the node's credential");
         let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("set the origin address");
         let (host, port) = addr.split_once(':').expect("host:port");
         let srv = Server {
-            kind: "VLESS".into(),
+            kind: kind.clone(),
             host: host.into(),
             port: port.parse().expect("port"),
-            password: uuid,
+            password: credential,
             mux: true,
             ..Server::default()
         };
@@ -350,12 +355,12 @@ mod tests {
                             break;
                         }
                     }
-                    Err(e) => panic!("round {round}: read through the mux node: {e}"),
+                    Err(e) => panic!("{kind} round {round}: read through the mux node: {e}"),
                 }
             }
             assert!(
                 got.windows(MARKER.len()).any(|w| w == MARKER),
-                "round {round}: the body never arrived; {} bytes came back: {}",
+                "{kind} round {round}: the body never arrived; {} bytes came back: {}",
                 got.len(),
                 String::from_utf8_lossy(&got)
             );

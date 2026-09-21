@@ -356,30 +356,44 @@ fi
 echo "[interop] === mux (peer: Xray) ==="
 if command -v xray >/dev/null; then
   MUUID="de305d54-75b4-431b-adb2-eb6b9e546014"
-  MPORT=$(freeport)
-  printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"vless","settings":{"clients":[{"id":"%s"}],"decryption":"none"}}],"outbounds":[{"protocol":"freedom"}]}\n' \
-    "$MPORT" "$MUUID" > "$TMP/xr-mux.json"
-  xray -c "$TMP/xr-mux.json" >"$TMP/xr-mux.log" 2>&1 & XRPID=$!
-  if wait_port "$MPORT"; then
+  MPW="shadowcore-mux"
+  # Both kinds, because what asks for a mux connection is *dialling the magic name*, and
+  # that is the protocol's own business: VLESS says it with `command=Mux`, Trojan with a
+  # CONNECT to the same name. One test, two heads - and if only one of them worked, the
+  # difference would be exactly the thing under test.
+  for MKIND in VLESS Trojan; do
+    MPORT=$(freeport)
+    if [ "$MKIND" = "VLESS" ]; then
+      MSETTINGS="{\"clients\":[{\"id\":\"$MUUID\"}],\"decryption\":\"none\"}"
+      MCRED="$MUUID"
+    else
+      MSETTINGS="{\"clients\":[{\"password\":\"$MPW\"}]}"
+      MCRED="$MPW"
+    fi
+    printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"%s","settings":%s}],"outbounds":[{"protocol":"freedom"}]}\n' \
+      "$MPORT" "$MKIND" "$MSETTINGS" > "$TMP/xr-mux.json"
+    xray -c "$TMP/xr-mux.json" >"$TMP/xr-mux.log" 2>&1 & XRPID=$!
+    if wait_port "$MPORT"; then
     # Two rounds inside the test: the second flow is the one that says the pool reused
     # the session instead of dialling again, which a one-flow test could not tell.
-    if env SHADOWCORE_MUX_INTEROP=127.0.0.1:$MPORT SHADOWCORE_INTEROP_UUID="$MUUID" \
-           SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
-           cargo test --quiet -- --ignored --nocapture mux_carries \
-             >"$TMP/mux-test.log" 2>&1; then
-      grep -E '^test result' "$TMP/mux-test.log" | sed 's/^/  /' || true
-      echo "  PASS: two flows were streams on one mux session, and the body came back"
+      if env SHADOWCORE_MUX_INTEROP=127.0.0.1:$MPORT SHADOWCORE_MUX_KIND="$MKIND" \
+             SHADOWCORE_MUX_PASSWORD="$MCRED" SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+             cargo test --quiet -- --ignored --nocapture mux_carries \
+               >"$TMP/mux-test.log" 2>&1; then
+        grep -E '^test result' "$TMP/mux-test.log" | sed 's/^/  /' || true
+        echo "  PASS: two $MKIND flows were streams on one mux session, and the body came back"
+      else
+        echo "  FAIL: mux over $MKIND against Xray"
+        cat "$TMP/mux-test.log" "$TMP/xr-mux.log"
+        fail=1
+      fi
     else
-      echo "  FAIL: mux against Xray"
-      cat "$TMP/mux-test.log" "$TMP/xr-mux.log"
+      echo "  FAIL: the xray $MKIND inbound did not start"
+      tail -5 "$TMP/xr-mux.log"
       fail=1
     fi
-  else
-    echo "  FAIL: the xray vless inbound did not start"
-    tail -5 "$TMP/xr-mux.log"
-    fail=1
-  fi
-  kill $XRPID 2>/dev/null; XRPID=
+    kill $XRPID 2>/dev/null; XRPID=
+  done
 else
   echo "  SKIP: xray is not installed - mux interop is NOT verified"
 fi

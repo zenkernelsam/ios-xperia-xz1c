@@ -1382,6 +1382,31 @@ U6 里最后一个“未验”项。它的形状与 §8b-33 的 mux 段完全一
 `xudp_carries_a_datagram_both_ways_through_a_node`（`#[ignore]`，由这一段驱动）与 `xudp.rs` 的 9 条。
 
 
+### 8b-35. Trojan 的 mux：不需要另一个头，因为“要 mux”就是拨那个名字
+
+上一次把 Trojan 列在“仍未做”里，理由是 IDA 那边只看到 `-[DLWTrojanBackend backendHandshake]`
+在 `server.mux` 时拿 `generateMuxData` 替掉 `generateAuthData`，而那个头的外层认证部分不在语料里——
+**不想猜**。这一轮把它当假设去验，结果假设不成立：根本不需要那个头。
+
+理由是 Xray 自己给出来的：mux 服务是在**目的地地址**上分支的
+（`common/mux/server.go` 的 `Dispatch`：`if dest.Address != muxCoolAddress { 给普通 dispatcher }`），
+而与协议无关。所以“要一条 mux 连接”就是**拨 `v1.mux.cool`**：VLESS 用 `command=Mux` 说，Trojan 用
+一个普通的 `CONNECT` 说。本内核的 `Mux::dial` 本来就是拿 magic 名字去调下层后端的，Trojan 的 `dial`
+又本来就是 `CONNECT + 目标`——两者一遇就对了，一行代码没改。
+
+改动只有两处声明：`supports_mux` 把 Trojan 加进去（并重写了那句注释：不是“列表里有谁”，而是
+“这个后端会不会把 magic 名字变成开一条 mux 流”）；interop 段改成对 **VLESS 与 Trojan 各跑一遍**
+同一个测试（凭据从环境变量来，因为一个是 uuid、一个是 password）。
+
+**验收**（对真实 Xray，两种都 PASS）：
+`PASS: two VLESS flows were streams on one mux session, and the body came back`、
+`PASS: two Trojan flows were streams on one mux session, and the body came back`。
+
+教训写下来：上一轮把“语料里没看到外层认证”当成了“这条路可能不对劲”，但那条路的判据在**对端的代码**里
+（一行 `dest.Address != muxCoolAddress`），不在我们那份反编译里。**“没看到证据”与“有反面证据”是两回事**，
+前者应该拿去用真对端验一验，而不是直接标成未做。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
