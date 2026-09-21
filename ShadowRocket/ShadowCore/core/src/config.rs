@@ -708,6 +708,34 @@ fn parse_server(v: &str) -> Server {
 mod tests {
     use super::*;
 
+    /// A Lua node is reachable from a configuration: the type, the script and the JSON name all line up,
+    /// and the registry builds it rather than reporting a known-but-missing type.
+    ///
+    /// This is a test because of the lesson U6 taught twice: a finished module is not a reachable one, and
+    /// "the registry has an entry" is not the same claim as "a config can name it".
+    #[test]
+    fn a_lua_node_is_built_from_a_config() {
+        let text = "server=Lua,127.0.0.1,8080,bob\nscript=/tmp/shadowcore-nonexistent.lua\n";
+        let cfg = parse(text).expect("the key=value form");
+        assert_eq!(cfg.servers[0].kind, "Lua");
+        assert_eq!(cfg.servers[0].script, "/tmp/shadowcore-nonexistent.lua");
+        assert_eq!(cfg.servers[0].host, "127.0.0.1");
+        assert_eq!(cfg.servers[0].port, 8080);
+
+        // The refusal names the file, which means the node type was found and the script was looked for:
+        // "unknown type" and "the script is missing" are different answers and this is the second.
+        let e = crate::backend::Registry::builtin()
+            .build(&cfg.servers[0])
+            .err()
+            .expect("a refusal");
+        assert!(e.contains("shadowcore-nonexistent.lua"), "got: {e}");
+
+        // And the JSON form names the same field.
+        let cfg = parse(r#"{"servers":[{"type":"Lua","host":"h","port":1,"script":"a.lua"}]}"#)
+            .expect("the JSON form");
+        assert_eq!(cfg.servers[0].script, "a.lua");
+    }
+
     fn write_tmp(name: &str, body: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("sc_cfg_{}_{name}", std::process::id()));
         fs::write(&p, body).unwrap();
