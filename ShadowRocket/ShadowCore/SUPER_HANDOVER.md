@@ -1300,6 +1300,30 @@ U7 剩下那两个 ⚠️ 里的一个。`Entry` 本来就有一个 `Resolver`�
 `Group::current()` 从隧道带到设备（`self.groups` 在 `tunnel.rs` 只有 5 处），而“活句柄”才是引擎的形状。
 
 
+### 8b-32. `group.read` 接上活的分组（而不是快照）
+
+U7 最后一个空着的输入。引擎那边没有选择：`-[DLWRuleManager allPolicyGroupResults]` 是在**消息到达时**
+读那些组对象的，所以“build 时拍个快照”从一开始就不是同一个东西——第一轮测速之后它就是旧闻。
+
+改法是把所有权换成句柄：`Tunnel.groups` 从 `Vec<Group>` 变成 `Arc<Mutex<Vec<Group>>>`（它就是
+`tunnel.rs` 里那 5 处），设备通过 `Entry::set_group_source` 拿到同一个 `Arc`，归约（`Group::current()`
+→ `{组名大写: 成员}`，没解出的组不写）发生在 `answer_control` 里，也就是消息到达那一刻。
+
+两个借用上的坑，都写进了注释：
+
+- `Tunnel` 里那些需要 `&mut self` 的方法（`probe_once`/`start_round`/`member_for`/`due`）先
+  `Arc::clone` 再 `lock`，否则守卫借的是 `self`，后面那句 `&mut self` 就不成立。
+- `Entry::answer_control` 里先读组再 `&mut self.resolver`，`&self` 与字段可变借用不能同时活着。
+
+**验收**（`udp_entry::tests::a_group_read_answers_with_the_groups_as_they_are_now`）：一条真的
+`group.read` 走 `Entry::claim`，先回 `PROXY=node-a`；把共享的 vec 换成另一个组之后**不重建设备**
+再问一次，回 `OTHER=node-c` 且 `PROXY` 不再出现；没有组的设备回空字典而不是报错。第三条正是快照
+实现会漏掉的那一条。
+
+至此 U7 的四个 action 都在数据面上有真输入（`stats.read` 计数器、`group.read` 活分组、`dns.lookup`
+设备自己的解析器、`tsnet.read` 如实点名缺 Tailscale）。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。

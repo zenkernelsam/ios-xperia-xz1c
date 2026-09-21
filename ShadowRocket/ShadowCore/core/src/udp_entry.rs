@@ -131,6 +131,12 @@ pub struct Entry {
     /// Why the last few datagrams could not be carried, so a caller sees a reason
     /// instead of only the absence of an answer.
     refusals: Vec<String>,
+    /// The policy groups, shared with the tunnel that owns them (`tunnel::Tunnel::set_groups`).
+    ///
+    /// A handle rather than a copy: `group.read` asks what each group resolved to **now**, which is what
+    /// the engine's `-[DLWRuleManager allPolicyGroupResults]` answers with, and a copy taken when this
+    /// device was built would be stale from the first round of probing on.
+    group_source: Option<std::sync::Arc<std::sync::Mutex<Vec<crate::group::Group>>>>,
 }
 
 /// Why a destination could not be reached.
@@ -170,6 +176,7 @@ impl Entry {
             udp: 0,
             global_ids: 0,
             refusals: Vec::new(),
+            group_source: None,
         }
     }
 
@@ -188,6 +195,15 @@ impl Entry {
     /// field's note for what a missing key means.
     pub fn set_control_key(&mut self, key: Option<Vec<u8>>) {
         self.control_key = key;
+    }
+
+    /// Hand this entry the tunnel's policy groups, so a `group.read` can answer with what they have
+    /// resolved to at that moment rather than with what they had resolved to when this was built.
+    pub fn set_group_source(
+        &mut self,
+        groups: std::sync::Arc<std::sync::Mutex<Vec<crate::group::Group>>>,
+    ) {
+        self.group_source = Some(groups);
     }
 
     /// Hand this entry the node a proxied datagram goes through, and the framing that node wants.
@@ -522,8 +538,10 @@ impl Entry {
     /// guess.
     fn answer_control(&mut self, plain: &[u8]) -> Result<Vec<u8>, String> {
         // The clock and the field borrows are taken before the closure, so only the resolver is held
-        // mutably for the call.
+        // mutably for the call - and the groups are read before that borrow too, because a `&self` call
+        // and a `&mut self.resolver` cannot be alive at once.
         let now = self.now();
+        let groups = self.group_results();
         let counters = &self.counters;
         let resolver = &mut self.resolver;
         let mut ask = |host: &str, prefer_ipv6: bool| -> Result<Vec<String>, String> {
@@ -545,10 +563,28 @@ impl Entry {
             Ok(ips)
         };
         let mut world = crate::control::World {
-            groups: Vec::new(),
+            groups,
             resolve: Some(&mut ask),
         };
         crate::control::handle_with(plain, counters, &mut world)
+    }
+
+    /// What each policy group has resolved to, in the engine's own reduction: the group's name and the
+    /// member it is using, with a group that has resolved to nothing left out (the reply's dictionary is
+    /// keyed by name, and an empty value would be a group the engine never writes).
+    fn group_results(&self) -> Vec<(String, String)> {
+        let Some(source) = self.group_source.as_ref() else {
+            return Vec::new();
+        };
+        let groups = source.lock().expect("the groups");
+        groups
+            .iter()
+            .filter_map(|group| {
+                group
+                    .current()
+                    .map(|member| (group.name.clone(), member.to_string()))
+            })
+            .collect()
     }
 
     /// Where a destination actually is: an address directly, or a name resolved first.
@@ -1007,6 +1043,67 @@ mod tests {
         );
         assert!(ips.contains(&"93.184.216.34".to_string()), "got {ips:?}");
         let _ = stub.join();
+    }
+
+    /// A `group.read` answered from the groups **as they are when the message arrives**, which is the
+    /// only shape the engine has (`-[DLWRuleManager allPolicyGroupResults]` reads the live objects). The
+    /// proof is that the answer changes when the groups do, without the device being rebuilt: a snapshot
+    /// handed over at build time would keep answering with the first one.
+    #[test]
+    fn a_group_read_answers_with_the_groups_as_they_are_now() {
+        let pool = FakeIp::default_range().expect("default");
+        let gateway = pool.gateway_address();
+        let mut e = Entry::new(pool, 53, None);
+        e.accept_plain_control(true);
+        let groups = std::sync::Arc::new(std::sync::Mutex::new(vec![crate::group::Group::new(
+            "Proxy",
+            crate::group::Strategy::Fallback,
+            &["node-a", "node-b"],
+        )]));
+        e.set_group_source(std::sync::Arc::clone(&groups));
+
+        let first = group_reply(&mut e, gateway);
+        assert_eq!(
+            first["PROXY"], "node-a",
+            "a group that has not been tested offers its first"
+        );
+
+        // The groups change the way a round would change them - by being replaced with what the tunnel
+        // holds now - and the next answer is the new one.
+        *groups.lock().expect("the groups") = vec![crate::group::Group::new(
+            "Other",
+            crate::group::Strategy::Select,
+            &["node-c"],
+        )];
+        let second = group_reply(&mut e, gateway);
+        assert_eq!(second["OTHER"], "node-c");
+        assert!(
+            second.get("PROXY").is_none(),
+            "the group that is gone is not still reported: {second}"
+        );
+
+        // And a device with no groups answers with an empty dictionary rather than failing.
+        let barren = Entry::new(FakeIp::default_range().expect("default"), 53, None);
+        let gateway = barren.pool.gateway_address();
+        let mut barren = barren;
+        barren.accept_plain_control(true);
+        assert_eq!(group_reply(&mut barren, gateway), serde_json::json!({}));
+    }
+
+    /// One `group.read` through the device, and the payload it answers with.
+    fn group_reply(e: &mut Entry, gateway: Ipv4Addr) -> serde_json::Value {
+        let request = crate::control::Message::request(crate::control::GROUP_READ, None, "id-3");
+        let bytes = request.bytes().expect("bytes");
+        assert!(e.claim(&from_client(gateway, 80, &bytes)));
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "one answer");
+        let parsed = udp_packet::parse(&replies[0]).expect("a datagram");
+        let answer = crate::control::Message::parse(parsed.payload).expect("a control message");
+        let raw = String::from_utf8_lossy(parsed.payload).to_string();
+        answer
+            .payload()
+            .cloned()
+            .unwrap_or_else(|| panic!("the answer carries no payload: {raw}"))
     }
 
     /// The channel's own shape: a message in the envelope is opened with the device's key and answered,

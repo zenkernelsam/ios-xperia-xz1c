@@ -263,7 +263,7 @@ fn run_tun(
     if !groups.is_empty() {
         match tunnel.set_groups(groups, nodes) {
             Ok(()) => {
-                for group in tunnel.groups() {
+                for group in tunnel.groups().iter() {
                     println!(
                         "  group {}: {} over {} member(s) ({})",
                         group.name,

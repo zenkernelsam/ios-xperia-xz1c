@@ -132,9 +132,10 @@
   （就是 `resolve_address` 用的那个）包成 `World::resolve`，所以控制通道回的地址就是这台设备会发
   数据报去的地址；`Resolver` 是 `FnMut`（它**会写缓存**，这正是它的作用），A/AAAA 都问，顺序就是
   `preferIPv6` 表达的意思。端到端单测：控制报文 → 设备 → 本地 stub 上游 → 回包带真地址（IPv6 在前）。
-  ⚠️ **`group.read` 的输入还是空的**：引擎是在消息到达时读 `allPolicyGroupResults`，而组是**隧道**的、
-  `Entry` 没有它们的句柄；快照会在一轮测速后就变旧，所以宁肯回空字典也不猜。要接的话就是把
-  `Group::current()` 的结果从隧道带到设备（`self.groups` 在 `tunnel.rs` 只出现在 5 处，是个小改动）。
+  ✅ **`group.read` 也已接上**（§8b-32）：`tunnel.rs` 的 `groups` 改成 `Arc<Mutex<Vec<Group>>>`，设备
+  拿到的是**同一个句柄**（`Entry::set_group_source`），所以消息到达时才做那次归约（`Group::current()`
+  → `{组名大写: 该组成员}`），而不是在 build 时拍快照；端到端单测把两句都证了：先回 `PROXY=node-a`，
+  把共享 vec 换成另一个组之后**不重建设备**再问一次，回的是 `OTHER=node-c` 且 `PROXY` 不见了。
   `state` 是引擎应答里的一个无符号整数，它的编号不在已还原的证据里（只知道键与类型），所以成功时报 0。
 - **U8 Lua 5.4 脚本层**：backend 模块 15 API，ABI `f(self,data)->(code,data)`（对应 §3.5）。
   ✅ VM 初始化序列 + 调用 ABI（含“返回值字节相同则复用原缓冲”）+ `backend` 13 函数 + 四枚举 + `network`。

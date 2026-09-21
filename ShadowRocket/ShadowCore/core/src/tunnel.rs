@@ -140,7 +140,13 @@ pub struct Tunnel<D: TunDevice> {
     ///
     /// A rule whose policy is a group's name goes to whichever member the group is using, which is what
     /// the engine's `lookupMatchedPolicy:group:` does with the same two pieces.
-    groups: Vec<Group>,
+    ///
+    /// Shared behind a mutex rather than owned, because the `group.read` control action asks what each
+    /// group resolved to **at the moment the message arrives** (the engine's
+    /// `-[DLWRuleManager allPolicyGroupResults]`), and the object that answers it is the datagram entry,
+    /// which is not this one. A snapshot handed over when the device was built would be stale after the
+    /// first round of probing.
+    groups: Arc<std::sync::Mutex<Vec<Group>>>,
     /// One backend per named node, built once: a group hands out a member per flow, and a node's setup
     /// belongs to the node rather than to every connection through it.
     members: HashMap<String, Arc<dyn Backend>>,
@@ -204,7 +210,7 @@ impl<D: TunDevice> Tunnel<D> {
             udp: None,
             refusals: Vec::new(),
             counters: Arc::new(Counters::new()),
-            groups: Vec::new(),
+            groups: Arc::new(std::sync::Mutex::new(Vec::new())),
             members: HashMap::new(),
             probe: None,
             started: Instant::now(),
@@ -317,6 +323,10 @@ impl<D: TunDevice> Tunnel<D> {
             // The UDP entry needs the node too: a datagram a rule sends to the proxy travels as UoT
             // frames on a stream from that node (`udp_entry::Entry::set_backend`).
             entry.set_backend(Arc::clone(&self.backend), self.uot, self.datagram);
+            // The groups are handed over as the shared handle rather than as a copy: `group.read` asks
+            // what they resolved to when the message arrives, and a copy would answer with what they had
+            // resolved to when the device was built.
+            entry.set_group_source(Arc::clone(&self.groups));
         }
         self.net
             .set_claim(Box::new(SharedEntry(std::sync::Arc::clone(&shared))));
@@ -352,13 +362,17 @@ impl<D: TunDevice> Tunnel<D> {
             }
         }
         self.members = built;
-        self.groups = groups;
+        *self.groups.lock().expect("the groups") = groups;
         Ok(())
     }
 
     /// The groups installed, for a caller that wants to report or inspect them.
-    pub fn groups(&self) -> &[Group] {
-        &self.groups
+    ///
+    /// A guard rather than a slice: the groups are shared with the datagram device (they are read at the
+    /// moment a `group.read` arrives), so there is no `&[Group]` to hand back - and pretending otherwise
+    /// would be the snapshot this sharing exists to avoid.
+    pub fn groups(&self) -> std::sync::MutexGuard<'_, Vec<Group>> {
+        self.groups.lock().expect("the groups")
     }
 
     /// How long a flow's dial may take. See the field's note for where the number comes from.
@@ -382,7 +396,11 @@ impl<D: TunDevice> Tunnel<D> {
                 Ok((name, results)) => {
                     self.probe = None;
                     let now = self.now();
-                    if let Some(group) = self.groups.iter_mut().find(|group| group.name == name) {
+                    // The Arc is cloned so the guard borrows the clone rather than the tunnel: what follows
+                    // needs `&mut self`, and a guard taken off `self` would hold it.
+                    let groups = Arc::clone(&self.groups);
+                    let mut groups = groups.lock().expect("the groups");
+                    if let Some(group) = groups.iter_mut().find(|group| group.name == name) {
                         group.finish(now, &results);
                     }
                     return true;
@@ -397,10 +415,12 @@ impl<D: TunDevice> Tunnel<D> {
             }
         }
         let now = self.now();
-        let due = self
-            .groups
+        let groups = Arc::clone(&self.groups);
+        let groups = groups.lock().expect("the groups");
+        let due = groups
             .iter()
             .position(|group| group.due(now) && crate::group::target(&group.url).is_some());
+        drop(groups);
         match due {
             Some(at) => {
                 self.start_round(at);
@@ -417,7 +437,9 @@ impl<D: TunDevice> Tunnel<D> {
     /// as the operating system takes to give up; the round is not on the data path, and a number that comes
     /// back over the group's timeout is thrown away by `group::measured`.
     fn start_round(&mut self, at: usize) {
-        let group = &self.groups[at];
+        let groups = Arc::clone(&self.groups);
+        let groups = groups.lock().expect("the groups");
+        let group = &groups[at];
         let Some(target) = crate::group::target(&group.url) else {
             return;
         };
@@ -462,7 +484,9 @@ impl<D: TunDevice> Tunnel<D> {
     /// `None` when the name is not a group's, which is what a policy group's name meant before there were
     /// groups: the configured proxy.
     fn member_for(&mut self, name: &str) -> Option<Arc<dyn Backend>> {
-        let group = self.groups.iter_mut().find(|group| group.name == name)?;
+        let groups = Arc::clone(&self.groups);
+        let mut groups = groups.lock().expect("the groups");
+        let group = groups.iter_mut().find(|group| group.name == name)?;
         let member = group.pick()?;
         let backend = self.members.get(&member).cloned();
         if backend.is_none() {
@@ -2172,19 +2196,28 @@ mod tests {
             tunnel.poll();
             std::thread::sleep(Duration::from_millis(2));
         }
-        let group = &tunnel.groups()[0];
+        // Read the group's state out before the mutable calls below: the groups are behind a mutex now,
+        // and a guard held across `&mut tunnel` is a borrow the tunnel cannot afford.
+        let (live, dead, current) = {
+            let groups = tunnel.groups();
+            let group = &groups[0];
+            (
+                group.measured("live"),
+                group.measured("dead"),
+                group.current().map(str::to_string),
+            )
+        };
         assert!(
-            matches!(group.measured("live"), Some(Measured::Took(_))),
-            "the member that answers has a number: {:?}",
-            group.measured("live")
+            matches!(live, Some(Measured::Took(_))),
+            "the member that answers has a number: {live:?}"
         );
         assert_eq!(
-            group.measured("dead"),
+            dead,
             Some(Measured::Unreachable),
             "and the one that does not is counted as not answering"
         );
         assert_eq!(
-            group.current(),
+            current.as_deref(),
             Some("live"),
             "the measurement decided, not the order the config listed"
         );
