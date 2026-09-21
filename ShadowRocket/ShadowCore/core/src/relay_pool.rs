@@ -65,6 +65,11 @@ use std::thread;
 /// with fewer cores gets fewer workers rather than oversubscription, and
 /// `SHADOWCORE_RELAY_WORKERS` overrides both - which is how the benchmark
 /// decides whether more would help.
+///
+/// That last sentence has now been answered, and the answer is no: at sixteen connections, eight
+/// workers against these four measured a throughput ratio of **1.005** and a CPU-s/GB ratio of
+/// **1.000** - a wash, inside this machine's own noise. So the count is not what the sixteen-
+/// connection deficit is made of, and the ceiling stays where the per-pass cost was argued for it.
 const WORKERS: usize = 4;
 
 /// Ceiling for the override. Past this the duplicated poll sets and the extra
