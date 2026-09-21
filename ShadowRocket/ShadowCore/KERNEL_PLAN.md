@@ -82,7 +82,7 @@
   配置：`proxy=<host>:<port>` / `proxy_type=socks5|http` / `proxy_user=<名>` / `proxy_pass=<密码>`（JSON 名 `front`），
   随节点描述（`Server.front`）传到每个后端，所有“拨节点”都过 `connect_to_node`（`direct` 故意不过：直连没有节点可达）。
   验收：7 条单测（两套握手的字节级断言 + 拒绝路径 + base64 已知值 + **两跳端到端**：echo 源 + 两层转发跳，节点设在第二跳）。
-  ⚠️ mux 帧格式已还原但**待实现**；连接池仍未做。
+  ⚠️ mux：**帧层已实现**（`core/src/mux.rs`：8 字节小端头 + 五个命令 + `UPD` 的 `[u32 consumed][u32 window=0x200000]`，6 条单测含字节级布局、部分帧等待、版本/命令/长度不合法就拒、以及“Gost 的 `wrapPayload` 不是 smux”那条陷阱）；**承载层（KCP + snappy）未做，所以它还没有调用方** —— 不把它当成可用的 mux 会话。连接池仍未做。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ⚠️ 中继形态的 UDP（`backendXUDPPacket`）与 UoT 未做。

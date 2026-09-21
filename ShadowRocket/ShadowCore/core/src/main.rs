@@ -22,6 +22,7 @@ mod h2;
 mod inbound;
 mod io_util;
 mod lua;
+mod mux;
 mod net;
 mod queue;
 mod quic;
