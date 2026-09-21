@@ -110,7 +110,15 @@
   ⚠️ `group.read`/`tsnet.read`/`dns.lookup` 的**应答 payload** 未挖到 ⇒ 仍回 `unsupported action`。
 - **U8 Lua 5.4 脚本层**：backend 模块 15 API，ABI `f(self,data)->(code,data)`（对应 §3.5）。
   ✅ VM 初始化序列 + 调用 ABI（含“返回值字节相同则复用原缓冲”）+ `backend` 13 函数 + 四枚举 + `network`。
-  ⚠️ `crypto`/`http` 两个模块（规范只给函数名、没说算什么）与 8 个 backend 钩子（方法名未记录）未做。
+  ✅ **两个“未记录”项已逐条取证（`analysis/FORMATS_RECOVERED.md` §9）**，不再是“名字没抓到”：
+  - **`backend` 的钩子其实只有 4 个，不是 8 个**（另 4 个方法经确证完全不碰 Lua）：`wa_lua_on_flags_cb`（`backendSupportsWithContext:`，`f(self)->int`）、
+    `wa_lua_on_handshake_cb`（`backendHandshake`，`f(self)->bool`）、`wa_lua_on_read_cb`（`backendReadData:state:`）、`wa_lua_on_write_cb`（`backendWriteData:`），
+    后两个是项目已用的 `f(self,data)->(code,data)`；它们是**脚本侧定义的全局**，由 C 侧 `lua_getglobal` 调用。
+  - **`crypto` 不是什么自研模块，就是 LuaCrypto 0.3.1 的绑定**（
+    `_VERSION` 指纹 + 完整的 digest/encrypt/decrypt/sign/verify/hmac/pkey/x509/rand 函数表与 OpenSSL 原语对照）；
+    **`http` 只有一个函数 `is_http_request`**（只校验 HTTP/1.x 请求行）——这**推翻了**规范里“请求/响应构造解析”那句。
+  ⚠️ 仍**未实现**：上表四项确实已可开工（名字 + 三个触发位置 + ABI 都已有），但本轮只取证未落代码；另 `rand.status`、`rand.write/cleanup`
+  与`sub_1002D3C88`（Sign/Verify init 无法区分）在 §9.7 里列为未确定。
 
 ## 4. 性能方法论清单（地基必须内建，来自 §4.10）
 
