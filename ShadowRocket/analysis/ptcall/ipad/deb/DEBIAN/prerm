@@ -1,0 +1,5 @@
+#!/bin/sh
+# prerm: 只回收 postinst 自己造的东西; 包内文件由 dpkg 处理.
+set -e
+rm -f /usr/local/bin/shadowbench-dev 2>/dev/null || true
+exit 0

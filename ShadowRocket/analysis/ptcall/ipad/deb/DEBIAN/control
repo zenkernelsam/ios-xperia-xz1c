@@ -1,0 +1,24 @@
+Package: com.shadowbench.engines
+Name: ShadowBench
+Version: @VERSION@
+Architecture: iphoneos-arm64
+Description: 把 ShadowRocket/ShadowCore 的跑分口径搬到真机(iPad)上跑.
+ 目的是消除虚拟机噪声: 同一份 harness 在 VM 里 MB/s 会漂 ±20%、排序都会翻转,
+ 而 iPad 上是真实 CPU/内存子系统. 包内:
+  * shadowbench-dev — 设备基准探针(Go 标准库 AES-256-GCM 同口径), 给硬件基线
+  * sbench — 自足跑分器: origin 内存 blob + Shadowsocks 服务端(SIP004) + SOCKS 客户端
+    + 计量全在一个进程里, 不依赖设备上是否有 python3/sing-box/curl/ps
+  * shadowcore — ShadowCore 的 Rust 内核(core/)
+  * shadowcore-go — ShadowCore 的 Go 原型(仓库内 cmd/shadowcore)
+  * sing-box / xray — 另两个待对照的引擎(源码浅克隆到 v1.14.1 / v26.3.27, 纯 Go 编
+    为 iOS)
+  * pttool — 组件级外挂: 直接在宿主进程里跑**原版 appex**的纯计算函数
+    (原版那条不需要 App/NE; 需用户自己把砸壳 PacketTunnel 放到约定位置)
+ 三条命令: shadowbench-all(四引擎对照) / shadowbench-run(只看 ShadowCore)
+ / shadowbench-original(原版每记录 AEAD)
+Maintainer: shadowrocket-ptcall
+Section: Utilities
+Priority: optional
+Installed-Size: @INSTALLED_SIZE@
+Depends: firmware (>= @MIN_IOS@)
+Tag: role::enduser

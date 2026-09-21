@@ -1,0 +1,274 @@
+#!/bin/bash
+# build.sh -- 把"引擎 + 自足 harness"做成可装的越狱 deb.
+#
+#   bash build.sh app     # 只出 iOS 二进制（三种构建方式见下）
+#   bash build.sh deb     # 出 deb（staging 双布局 + control/postinst + trustcache + dpkg-deb）
+#   bash build.sh all     # app + deb
+#   bash build.sh run     # 在**本机(macOS)** 先搬一遍口径, 确认引擎与 harness 都是活的
+#
+# 交付到 iPad：产物在 build/ 下，拷到飞牛同步目录就会被送到 NAS，iPad 侧再拉过去
+# （和 VirtualMac 那个 deb 同一条路）：
+#   cp build/ShadowBench_*.deb "$HOME/Library/CloudStorage/飞牛同步-HomeNAS/"
+# 目标机是 Dopamine(rootless)：包内以 /var/jb 为主布局，postinst 会调 jbctl trustcache add。
+#
+# == 包内东西与各自角色 ==
+#   shadowbench-dev  设备基准探针(Go 标准库 AES-GCM 同口径): 验证链路 + 给硬件基线
+#   sbench           自足跑分器: origin + Shadowsocks 服务端 + SOCKS 客户端 + 计量同进程
+#                    (bench.sh 依赖 python3/sing-box/curl/ps, iPad 上不一定有)
+#   shadowcore-go    ShadowCore 的 Go 原型(仓库内 cmd/shadowcore)
+#   shadowcore       ShadowCore 的 Rust 内核(core/), 用户真正想知道的那一个
+#   pttool           组件级外挂 harness: 直接在宿主进程里跑**原版 appex**的纯计算函数
+#                    (原版那条行不靠 App/NE, 见 HANDOVER §12.6)
+#
+# == 三种构建方式(为什么不是一个) ==
+#   go   : Go 的 GOOS=ios 强制 cgo; 本机可以走 cgo, 但为了不引变量仍用 GOOS=darwin 纯 Go
+#          + vtool 把 LC_BUILD_VERSION 平台号从 macOS(1) 改成 iOS(2), 再重签名。
+#          改平台号必须重签, 否则内核直接 KILL; 不要用 ldid -S(它会重建 LINKEDIT,
+#          对带 LC_DYLD_CHAINED_FIXUPS 的二进制会把那条命令丢掉 --
+#          VirtualMacOniPad/vz/stamp_ios.py 的注释专门警告过)。
+#   c    : 用 Xcode 的 iPhoneOS SDK 直接编(本机 /Applications/Xcode.app 里有; 注意
+#          xcrun 默认指向 CommandLineTools, 所以必须显式导出 DEVELOPER_DIR)。
+#   rust : 本机 rustc 是 homebrew 的, 没有 rustup 也没有 aarch64-apple-ios 的 std,
+#          所以用 -Z build-std=std 从 rust-src 现场编 std(配合 RUSTC_BOOTSTRAP=1),
+#          链接器交给 Xcode 的 clang + -isysroot。target 目录用独立的, 免得和隔壁
+#          Agent 的 cargo 抢文件锁。
+#   改过平台号的二进制**不能在 macOS 上预跑**(实测 zsh: killed), 第一次运行只能在 iPad 上;
+#   所以 run 模式只跑未改平台的 .macos 产物。
+set -uo pipefail
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$DIR/../../.." && pwd)"                 # ShadowRocket/
+OUT="${OUT:-$DIR/build}"
+WORK="${WORK:-$DIR/work}"
+MIN_IOS="${MIN_IOS:-14.0}"
+SDK_VER="${SDK_VER:-17.0}"
+VERSION="${VERSION:-0.3.$(git -C "$REPO/.." rev-list --count HEAD 2>/dev/null || echo 0)}"
+
+# name : kind : 模块目录 : 目标
+# sing-box / xray-core 的源码拉到 $WORK/src 下(浅克隆, 版本与已装的 macOS 版同 tag),
+# 这个目录已经被 .gitignore 盖住(analysis/ptcall/ipad/work/), 不会污染仓库。
+BINS=(shadowbench-dev:go:"$DIR":devbench.go
+      sbench:go:"$DIR":sbench.go
+      shadowcore-go:go:"$REPO/ShadowCore":./cmd/shadowcore
+      shadowcore:rust:"$REPO/ShadowCore/core":shadowcore
+      pttool:c:"$DIR/..":pttool.c
+      sing-box:go:"$WORK/src/sing-box":./cmd/sing-box
+      xray:go:"$WORK/src/xray-core":./main)
+
+mkdir -p "$OUT" "$WORK"
+need() { command -v "$1" >/dev/null || { echo "missing: $1" >&2; exit 1; }; }
+
+# Xcode 环境: 三个变量导出后 c/rust 都用它; 缺 Xcode 就明确报错而不是悄悄降级
+xcode_env() {
+    if [[ ! -d /Applications/Xcode.app ]]; then
+        echo "Xcode.app not found -- c/rust 目标编不了(c 需要 iPhoneOS SDK)" >&2
+        return 1
+    fi
+    export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+    SDK="$(xcrun --sdk iphoneos --show-sdk-path)" || return 1
+    TC="$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+    [[ -x "$TC/clang" ]] || { echo "no clang in Xcode toolchain" >&2; return 1; }
+}
+
+platform_of() { dyld_info -platform "$1" 2>/dev/null | awk '/iOS|macOS/{print $1, $2}'; }
+
+sign_and_check() { # $1 = binary
+    # 带 entitlements 签名: pttool 要 RX 映射(dynamic-codesigning), 其余要绕沙箱/容器。
+    # 参照 VirtualMacOniPad 在设备上验证过的做法(codesign --entitlements + --generate-entitlement-der)。
+    codesign -f -s - --entitlements "$DIR/ents/shadowbench.ents.xml" \
+        --generate-entitlement-der "$1" >/dev/null 2>&1 || return 1
+    dyld_info -platform "$1" | grep -q "iOS" || {
+        echo "$(basename "$1"): platform is not iOS after build" >&2; return 1; }
+    # 确认 entitlements 真的写进去了(否则设备上会因为缺 dynamic-codesigning 在 mprotect 处挂)
+    codesign -d --entitlements - "$1" 2>/dev/null | grep -q "dynamic-codesigning" || {
+        echo "$(basename "$1"): entitlements missing" >&2; return 1; }
+    printf '     %-16s %s   %s\n' "$(basename "$1")" "$(platform_of "$1")" "$(du -h "$1" | awk '{print $1}')"
+}
+
+build_one() { # $1 name $2 kind $3 dir $4 target
+    local name=$1 kind=$2 dir=$3 target=$4
+    echo "  -- $name ($kind)"
+    case $kind in
+    go)
+        # 先出 macOS 版留着做本地干跑(run 模式), 再改平台号出 iOS 版
+        ( cd "$dir" && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 \
+            go build -trimpath -ldflags "-s -w" -o "$OUT/$name.macos" "$target" ) || return 1
+        vtool -set-build-version ios "$MIN_IOS" "$SDK_VER" -replace \
+            -output "$OUT/$name" "$OUT/$name.macos" || return 1
+        ;;
+    c)
+        xcode_env || return 1
+        "$TC/clang" -target "arm64-apple-ios$MIN_IOS" -isysroot "$SDK" -O2 \
+            -I "$REPO/analysis/ptcall" -o "$OUT/$name" "$dir/$target" || return 1
+        ;;
+    rust)
+        xcode_env || return 1
+        ( cd "$dir" && \
+          CARGO_TARGET_DIR="$WORK/rust-ios-target" RUSTC_BOOTSTRAP=1 \
+          CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$TC/clang" \
+          CC_aarch64_apple_ios="$TC/clang" CXX_aarch64_apple_ios="$TC/clang++" \
+          CFLAGS_aarch64_apple_ios="-isysroot $SDK -target arm64-apple-ios$MIN_IOS" \
+          CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-isysroot -C link-arg=$SDK" \
+          cargo build --release --target aarch64-apple-ios -Z build-std=std ) || return 1
+        cp "$WORK/rust-ios-target/aarch64-apple-ios/release/$target" "$OUT/$name" || return 1
+        ;;
+    *) echo "unknown kind: $kind" >&2; return 1 ;;
+    esac
+    sign_and_check "$OUT/$name"
+}
+
+build_app() { # 可选的 $1: 只编这个名字(隔壁 Agent 的 WIP 弄坏某个目标时用得上)
+    local only=${1:-}
+    need go; need vtool; need codesign; need dyld_info
+    echo "== build iOS binaries${only:+ (only: $only)}"
+    for spec in "${BINS[@]}"; do
+        IFS=: read -r n kind dir target <<<"$spec"
+        [[ -n "$only" && "$n" != "$only" ]] && continue
+        build_one "$n" "$kind" "$dir" "$target" || return 1
+    done
+}
+
+build_deb() {
+    need dpkg-deb; need ldid
+    for spec in "${BINS[@]}"; do
+        [[ -f "$OUT/${spec%%:*}" ]] || { echo "run 'build.sh app' first (missing ${spec%%:*})" >&2; return 1; }
+    done
+
+    STAGE="$(mktemp -d -t shadowbench-deb.XXXXXX)"
+    trap 'rm -rf "$STAGE"' EXIT
+    # mktemp 给 0700；deb 里 './' 的权限会被 dpkg 当成根目录权限，必须先放开
+    chmod 755 "$STAGE"
+    mkdir -p "$STAGE/DEBIAN" \
+             "$STAGE/var/jb/usr/bin" \
+             "$STAGE/var/jb/usr/share/shadowbench" \
+             "$STAGE/var/root/ShadowBench"
+
+    for spec in "${BINS[@]}"; do
+        name=${spec%%:*}
+        install -m 755 "$OUT/$name" "$STAGE/var/jb/usr/bin/$name"
+        install -m 755 "$OUT/$name" "$STAGE/var/root/ShadowBench/$name"
+    done
+
+    # 上机自检: 跑分之前先把"环境/二进制/原版 appex"每一环验一遍
+    cat > "$STAGE/var/jb/usr/bin/shadowbench-selftest" <<'EOS'
+#!/bin/sh
+# 跑分前先跑这个。它会自己解析 Mach-O(确认 arm64/iOS/已签名)、真的 exec 一次每个
+# 二进制(这是唯一能验证 trustcache/entitlements 生效的办法), 并报 PacketTunnel 在不在。
+# 想只看结构不跑二进制: shadowbench-selftest --skip-exec
+BIN_DIR=/var/jb/usr/bin
+[ -x "$BIN_DIR/sbench" ] || BIN_DIR=/var/root/ShadowBench
+exec "$BIN_DIR/sbench" selftest --bin-dir "$BIN_DIR" "$@"
+EOS
+    chmod 755 "$STAGE/var/jb/usr/bin/shadowbench-selftest"
+
+    # 四行一次跑完: 一个进程、共用同一个 origin + SS 服务端实例, 所以行间可直接互比。
+    cat > "$STAGE/var/jb/usr/bin/shadowbench-all" <<'EOS'
+#!/bin/sh
+# 四引擎对照(全在同一进程内量, 共用同一对 origin/SS 服务端):
+#   SIZE_MB=64 RUNS=5 CONNS="1 8" shadowbench-all
+BIN_DIR=/var/jb/usr/bin
+[ -x "$BIN_DIR/sbench" ] || BIN_DIR=/var/root/ShadowBench
+ROWS=""
+add_row() { [ -x "$BIN_DIR/$1" ] || return 0; ROWS="$ROWS --row $2"; }
+# 注意 Rust 内核用 sc 模板(顶层 listen), Go 原型用 go 模板(inbounds[]), 两者 schema 不同
+add_row shadowcore    "ShadowCore|$BIN_DIR/shadowcore|-config|sc"
+add_row shadowcore-go "ShadowCore-go|$BIN_DIR/shadowcore-go|-config|go"
+add_row xray          "Xray|$BIN_DIR/xray|-c|xr"
+add_row sing-box      "sing-box|$BIN_DIR/sing-box|run -c|sb"
+if [ -z "$ROWS" ]; then echo "no engine binary in $BIN_DIR" >&2; exit 1; fi
+# shellcheck disable=SC2086
+exec "$BIN_DIR/sbench" run $ROWS \
+    --size-mb "${SIZE_MB:-64}" --runs "${RUNS:-5}" --conns "${CONNS:-1 8}"
+EOS
+    chmod 755 "$STAGE/var/jb/usr/bin/shadowbench-all"
+
+    # 设备上一条命令跑完整口径（direct 基线 + ShadowCore 两行）
+    cat > "$STAGE/var/jb/usr/bin/shadowbench-run" <<'EOS'
+#!/bin/sh
+# 在 iPad 上跑: direct 基线 + ShadowCore(Rust 内核, 回落到 Go 原型)。
+#   SIZE_MB=64 RUNS=5 CONNS="1 8" shadowbench-run
+BIN_DIR=/var/jb/usr/bin
+[ -x "$BIN_DIR/sbench" ] || BIN_DIR=/var/root/ShadowBench
+ENG="$BIN_DIR/shadowcore"          # Rust 内核
+[ -x "$ENG" ] || ENG="$BIN_DIR/shadowcore-go"
+if [ ! -x "$ENG" ]; then echo "no engine binary in $BIN_DIR" >&2; exit 1; fi
+exec "$BIN_DIR/sbench" run \
+    --engine-name ShadowCore \
+    --engine-bin "$ENG" \
+    --engine-args -config \
+    --engine-config sc \
+    --size-mb "${SIZE_MB:-64}" --runs "${RUNS:-5}" --conns "${CONNS:-1 8}"
+EOS
+    chmod 755 "$STAGE/var/jb/usr/bin/shadowbench-run"
+
+    # 原版那一行：pttool 不打包 PacketTunnel(那是用户的 app 代码), 让用户把砸壳 appex
+    # 放到约定位置, 脚本负责对拍 + 出数。同步目录里已经有 PacketTunnel, 直接拷过来即可。
+    cat > "$STAGE/var/jb/usr/bin/shadowbench-original" <<'EOS'
+#!/bin/sh
+# 量原版引擎的每记录 AEAD（组件级外挂, 不需要 App/NE）。
+#   ./shadowbench-original [PacketTunnel 路径]
+PT="${1:-/var/jb/usr/share/shadowbench/PacketTunnel}"
+BIN_DIR=/var/jb/usr/bin
+[ -x "$BIN_DIR/pttool" ] || BIN_DIR=/var/root/ShadowBench
+KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+NONCE=a0a1a2a3a4a5a6a7a8a9aaab
+if [ ! -f "$PT" ]; then
+    echo "put the decrypted appex at $PT (or pass a path)" >&2; exit 2
+fi
+echo "== byte-exact check (ct/tag 应与 Go 标准库一致)"
+"$BIN_DIR/pttool" "$PT" "$KEY" "$NONCE" --dispatch 0x10010ea00 \
+    --pt 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+echo "== per-record AEAD (16 KiB, median of ${RUNS:-5})"
+"$BIN_DIR/pttool" "$PT" "$KEY" "$NONCE" --dispatch 0x10010ea00 \
+    --bench 20000 --size 16384 --runs "${RUNS:-5}"
+EOS
+    chmod 755 "$STAGE/var/jb/usr/bin/shadowbench-original"
+
+    # trustcache 清单：rootful 越狱要它才肯 exec 自签二进制；rootless 走 jbctl。
+    tc="$STAGE/var/jb/usr/share/shadowbench/trustcache.txt"
+    : > "$tc"
+    while IFS= read -r -d '' f; do
+        file "$f" | grep -q 'Mach-O' || continue
+        h="$(ldid -h "$f" | sed -n 's/^CDHash=//p')"
+        [[ -n "$h" ]] || { echo "no CDHash: $f" >&2; return 1; }
+        printf '%s\t/%s\n' "$h" "${f#"$STAGE/"}" >> "$tc"
+    done < <(find "$STAGE" -type f -print0)
+
+    cp "$DIR/deb/DEBIAN/control" "$DIR/deb/DEBIAN/postinst" "$DIR/deb/DEBIAN/prerm" "$STAGE/DEBIAN/"
+    chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm"
+    sed -i '' -e "s/@VERSION@/$VERSION/g" \
+        -e "s/@MIN_IOS@/$MIN_IOS/g" \
+        -e "s/@INSTALLED_SIZE@/$(du -sk "$STAGE" | awk '{print $1}')/g" \
+        "$STAGE/DEBIAN/control"
+
+    find "$STAGE" -type f \( -name .DS_Store -o -name '._*' \) -delete
+    xattr -cr "$STAGE" 2>/dev/null || true
+
+    DEB="$OUT/ShadowBench_${VERSION}.deb"
+    dpkg-deb --root-owner-group --build "$STAGE" "$DEB" || return 1
+    dpkg-deb --info "$DEB" | sed -n '1,12p'
+    echo "== payload"
+    dpkg-deb --contents "$DEB" | awk '{print $1, $6}'
+    echo "built: $DEB"
+}
+
+# run: 先在本机(macOS) 把口径搬一遍(只跑 go 那三件未改平台的 .macos 产物)
+run_local() {
+    need go
+    echo "== local dry run (macOS binaries, same code that goes to the iPad)"
+    ( cd "$DIR" && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o "$OUT/sbench.macos" sbench.go ) || return 1
+    ( cd "$REPO/ShadowCore" && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 \
+        go build -o "$OUT/shadowcore-go.macos" ./cmd/shadowcore ) || return 1
+    "$OUT/sbench.macos" run \
+        --engine-name ShadowCore --engine-bin "$OUT/shadowcore-go.macos" \
+        --engine-args -config --engine-config go \
+        --size-mb "${SIZE_MB:-32}" --runs "${RUNS:-3}" --conns "${CONNS:-1 8}"
+}
+
+case "${1:-all}" in
+    app) build_app "${2:-}" ;;
+    deb) build_deb ;;
+    run) run_local ;;
+    all) build_app && build_deb ;;
+    *)   sed -n '2,7p' "$0"; exit 2 ;;
+esac

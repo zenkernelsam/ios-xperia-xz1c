@@ -10,6 +10,10 @@ unpacked/
 # pttool harness: regenerable artifacts (keep the sources + run.sh).
 analysis/ptcall/pttool
 analysis/ptcall/pt_slots.h
+# iPad 构建输出（二进制 / deb / 临时 staging）
+analysis/ptcall/ipad/build/
+analysis/ptcall/ipad/work/
+analysis/ptcall/_iosprobe/
 
 # Junk / regenerable
 __pycache__/

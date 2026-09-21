@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  ShadowBench 一组工具在越狱机上需要的 entitlements。
+  参照 ~/Desktop/VirtualMacOniPad 里已经在设备上加载成功的那两份
+  (vz/host/VirtualMac.entitlements 与 vz/patches/vmm.ents.xml), 只保留这条工具链真正用到的:
+   * platform-application / no-sandbox / no-container —— 以 root CLI 身份不受容器与沙箱限制,
+     否则连 /var/jb 下的 appex 都不一定能读。
+   * can-execute-cdhash —— 允许按 CDHash 执行自签二进制(他们就是靠这条让自签 VMM 起得来)。
+   * dynamic-codesigning —— pttool 必须的: 它要 mprotect 自己的匿名映射为 R+X 才能跑 appex 的代码。
+     iOS 上对匿名内存做可执行映射会被拦, 没有这条 pttool 会在 mprotect 处失败。
+   * increased-memory-limit —— pttool 要同时持有 9 MB appex 副本 + blob, 给点余量。
+  未列出的 hypervisor / virtualization / IOSurface 那些是 VirtualMac 自己的需求, 这里不需要。
+-->
+<dict>
+    <key>platform-application</key>
+    <true/>
+    <key>com.apple.private.security.no-sandbox</key>
+    <true/>
+    <key>com.apple.private.security.no-container</key>
+    <true/>
+    <key>com.apple.private.amfi.can-execute-cdhash</key>
+    <true/>
+    <key>dynamic-codesigning</key>
+    <true/>
+    <key>com.apple.developer.kernel.increased-memory-limit</key>
+    <true/>
+</dict>
+</plist>

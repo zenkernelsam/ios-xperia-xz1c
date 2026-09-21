@@ -663,6 +663,212 @@ ctx 布局: *(*ctx+16) -> params（method byte @params+112；params+100 / params
 
 ---
 
+## 12. 【v3 新增】把同一套口径搬到越狱 iPad 上跑
+
+### 12.1 为什么要搬
+
+§0.4.0 已经量化过：VM 里 MB/s 跨窗口漂 ±20%、三内核排序在负载不同时会翻转。iPad 是真实
+CPU/内存子系统，是这条对比线真正该去的地方。用户 iPad 已越狱（**Dopamine / rootless**）。
+
+### 12.2 交付链路（已实跑，产物已交付）
+
+```
+Go(darwin/arm64 纯 Go) -> vtool 改 LC_BUILD_VERSION 平台号 -> codesign 重签 -> dpkg-deb 打包
+  -> 飞牛同步(is ~/Library/CloudStorage/飞牛同步-HomeNAS/) -> iPad 侧 dpkg -i
+```
+
+产物：`ShadowRocket/analysis/ptcall/ipad/build/ShadowBench_0.2.320.deb`
+（sha256 `a9132b2ccca76144a0dc43dc7858a5826f93a744e85fdca9b66bd850038be58a`，4.6 MB）。
+构建脚本：`ipad/build.sh`（`app` / `deb` / `run` / `all`）；DEBIAN 模板在 `ipad/deb/DEBIAN/`。
+
+这个流程是照搬 `~/Desktop/VirtualMacOniPad` 那套**已经验证过能装**的做法（`VirtualMac/scripts/
+build-ipad-deb.sh` + `packaging/DEBIAN/` + `vz/stamp_ios.py` + trustcache 生成 + 双布局），
+不是自己发明的。
+
+四个已踩实的坑：
+
+1. `GOOS=ios` 在 Go 里**强制 cgo**，cgo 又要 iOS SDK（本 VM 只有 macOS SDK）→ 编不了。
+   改用 `GOOS=darwin` 纯 Go，再用 `vtool -set-build-version ios 14.0 17.0 -replace` 把平台号
+   从 macOS(1) 改成 iOS(2)（实测成功）。
+2. 改平台号会**让签名失效**，不重签会被内核直接 KILL → 必须 `codesign -f -s -`。
+   **不要用 `ldid -S`**：它会重建 LINKEDIT，把 `LC_DYLD_CHAINED_FIXUPS` 丢掉
+   （`VirtualMacOniPad/vz/stamp_ios.py` 注释里专门警告过）。`ldid -S<file>` 是“带 entitlements”，
+   裸 `ldid -S` 才是 ad-hoc——搞混的表现是 `Failed to parse plist`。
+3. 改过平台的二进制**不能在 macOS 上预跑**（实测 `zsh: killed`）→ 第一次运行只能在 iPad 上；
+   所以 `build.sh run` 模式只跑未改平台的 `.macos` 产物做本地干跑。
+4. staging 目录必须 `chmod 755`（`mktemp` 给 0700，dpkg 会把它当**根目录权限**）。
+
+### 12.3 包内东西与怎么跑（v0.4.320.3）
+
+交付物：`ShadowBench_0.4.320.3.deb`（39.08 MB，sha256 `f3fdead7a3f59e6396ad0149a7ca07573e5963caf52e0c6f00d5b5401536ff0f`）。
+历史版本（已被取代）：0.2.320 / 0.3.320 / 0.3.320.1 / 0.4.320.1 / 0.4.320.2。
+> 注意：包里的 `shadowcore` 是**上一次成功构建**的产物——重编时隔壁 Agent 的
+> `core/src/dns_tunnel.rs` 正处于编辑中（`Transport::Doh` 未覆盖，E0004/E0425/E0599），
+> `build.sh app` 会直接返回失败（不会静默）；他们改完后跑 `bash build.sh all` 刷新即可。
+> 也可以只重编单个目标：`bash build.sh app sbench`。
+
+| 文件 | 平台号 | 大小 | 作用 |
+|---|---|---|---|
+| **`shadowcore`** | iOS 10.0 | 2.5 M | **ShadowCore 的 Rust 内核**（`core/`，-Z build-std 编出） |
+| `shadowcore-go` | iOS 14.0 | 5.1 M | ShadowCore 的 Go 原型（`cmd/shadowcore`） |
+| **`sing-box`** | iOS 14.0 | 31 M | 对照引擎，源码浅克隆 v1.14.1 |
+| **`xray`** | iOS 14.0 | 29 M | 对照引擎，源码浅克隆 v26.3.27 |
+| **`pttool`** | iOS 14.0 | 184 K | **原版那一行**：组件级外挂，直接在宿主进程里跑砸壳 appex |
+| `sbench` | iOS 14.0 | 5.9 M | 自足跑分器（origin + SS 服务端 + SOCKS 客户端 + 计量同进程） |
+| `shadowbench-dev` | iOS 14.0 | 1.8 M | 设备硬件基线（Go 标准库 AES-GCM，与 pttool 同口径） |
+| `shadowbench-selftest` | — | — | **跑分前先跑这个**：环境/二进制/原版 appex 逐项体检 |
+| `shadowbench-all` | — | — | **四引擎一次跑完**（Rust / Go 原型 / Xray / sing-box），共用同一对 origin+SS 服务端 |
+| `shadowbench-run` | — | — | 只看 ShadowCore（优先 Rust 内核） |
+| `shadowbench-original` | — | — | 原版对拍 + 每记录 AEAD |
+
+```sh
+sudo dpkg -i /var/mobile/Documents/ShadowBench_0.4.320.3.deb
+shadowbench-selftest                  # 0) 先自检（每项给"能/不能 + 原因"）
+shadowbench-dev                       # iPad 硬件基线
+shadowbench-all                       # 四引擎对照（SIZE_MB=64 RUNS=5 CONNS="1 8" 可覆盖）
+shadowbench-original <PacketTunnel>   # 原版每记录 AEAD（对拍 + 中位数）
+# exec 被拒(Killed: 9) 时: /var/jb/usr/bin/jbctl trustcache add <那个二进制>
+```
+
+#### 12.3.1 `shadowbench-selftest` 是什么
+
+它把"上机后才发现问题"的环节提到前面：
+
+1. **越狱环境**：有没有 `jbctl`（rootless）还是得靠 trustcache 清单（rootful）；
+2. **每个二进制**：自己解析 Mach-O 确认 `arm64` + 平台号为 iOS + 有 `LC_CODE_SIGNATURE`，
+   然后**真的 exec 一次**（这是唯一能验证 trustcache/entitlements 生效的办法），
+   失败时直接给出 `jbctl trustcache add <path>`；
+3. **原版行前置**：`/var/jb/usr/share/shadowbench/PacketTunnel` 在不在、是不是 arm64/iOS。
+
+两个实现细节（都是踩过的）：
+- **`LC_VERSION_MIN_IPHONEOS` 是 `0x25`，`0x24` 是 `LC_VERSION_MIN_MACOSX`**；写反会把
+  iOS 二进制报成 macOS（Rust 内核用的就是 `LC_VERSION_MIN_IPHONEOS`，所以这个坑一开始就暴露了）。
+- `exec.CommandContext` 必须配 `cmd.WaitDelay`：被 kill 的子进程如果留着管道没关，
+  `CombinedOutput` 会一直等（**改过平台号的 Go 二进制在 macOS 上会被启动却不退出**，实测）。
+  因此 `selftest` 在 macOS 上跑要加 `--skip-exec`。
+
+`PacketTunnel`（砸壳 appex，~9 MB）**不入包**：那是用户的 app 代码，不适合随 harness 分发；
+飞牛同步目录里已经有一份，拷到 `/var/jb/usr/share/shadowbench/` 即可。
+
+为什么 `sbench` 要自足：`ShadowCore/scripts/bench.sh` 依赖 `python3`(origin)、`sing-box`(SS 服务端)、
+`curl`(客户端)、`ps`(CPU 采样)，iPad 上不一定齐；逐行换等价物本身就是新变量。
+
+### 12.4 本机（macOS）干跑结果——先把口径验证完了再上机
+
+**修好一个会让整张表失真的 bug 后的四行对照**（同一进程、共用同一对 origin/SS 服务端；
+机器上同时有隔壁的构建任务，所以绝对值仍有偏，但行间关系可信）：
+
+| 行 | 1 连接 | 8 连接 | CPU-s/GiB (1/8) |
+|---|---|---|---|
+| direct 基线 | 1886.0 MB/s | - | - |
+| **ShadowCore（Rust 内核）** | **533.4 MB/s** / TTFB 2.3 ms | **714.0 MB/s** | **7.87** / 10.75 |
+| Xray | 641.2 MB/s / 3.0 ms | 681.0 MB/s | 10.86 / 11.40 |
+| sing-box | 527.8 MB/s / 2.5 ms | 791.6 MB/s | 18.18 / 9.62 |
+
+#### 12.4.1 【重要】压测客户端必须按 `Content-Length` 停，不要等 EOF
+
+一开始 Xray 那一行只有 **15 MB/s**（而 `bench.sh` 用 curl 时是 459 MB/s）。依次排除了：
+
+1. 不是我的 SS 服务端 —— 换成 sing-box 当 SS 服务端，Xray 仍然 15.2 MB/s；
+2. 同一实例下 curl 能跑 70–340 MB/s ⇒ 问题在我的客户端；
+3. 16 MiB→64 MiB 吞吐从 15.5 升到 56.8 MB/s，近似 4 倍 ⇒ **每个连接有固定约 1 秒的尾部开销**。
+
+真因：**Xray 最后一个字节与 FIN 之间隔了约 1 秒**，而我的客户端用 `io.Copy` 读到 EOF 才返回，
+把那一秒算进了墙钟；**curl 是按 `Content-Length` 停的**，所以它不受影响。改成
+`io.CopyN(io.Discard, br, contentLength)` 后，Xray 从 15 升到 641 MB/s。
+
+教训（写 bench 客户端时通用）：HTTP/1.1 下拿到 `Content-Length` 就按它停；把"等对端关连接"
+当成结束条件，会把那些关闭较迟的实现的数字压低一个数量级，而且现象看起来像"这个引擎就是慢"。
+
+**副产品（比数字更重要）**：这个自足 SS 服务端被**四个彼此独立的实现**互通验证过——
+shadowcore-go、ShadowCore-Rust、sing-box、Xray 都能跟它跑通，说明 SIP004 帧格式/密钥派生
+（EVP_BytesToKey + HKDF-SHA1 + 每段 nonce 自增）实现正确。
+
+两个待处理：
+
+- **口径不可跨 harness 比较**：`sbench` 的绝对值与 `bench.sh` 不同（客户端是原始 SOCKS+手写
+  HTTP/1.1，而 bench.sh 用 curl；origin 是内存 blob 而非 python 磁盘服务）。要比较只能用**同一个
+  sbench** 跑出来的行。
+- **Xray 1 连接异常偏低**（30 MB/s vs 8 连接 182 MB/s；bench.sh 里 Xray 1 连接是 459 MB/s）：
+  已加 warm-up 轮仍如此，怀疑与我的客户端 half-close/EOF 语义有关，待查；不影响设备上的 ShadowCore 行。
+
+### 12.5 顺带纠正一个 bench.sh 里的隐患
+
+`bench.sh` 的 `sc.json` 模板（顶层 `{"listen": "127.0.0.1:PORT", "servers": [...]}`）只适用于
+**Rust 内核**；Go 原型（`cmd/shadowcore`）的 schema 是 `{"inbounds": [{"type":"mixed",
+"listen":"127.0.0.1","port":N}], "servers":[...]}`。把前者喂给 Go 原型时它**不报错、也不听
+指定端口**，而是静默回落到默认 `127.0.0.1:1080`（`internal/config` 只认 `inbounds`/`servers`），
+于是 `wait_port` 等不到端口、整行 FAIL。`sbench` 因此把两者分成两个模板：`--engine-config sc`(Rust)
+与 `--engine-config go`(原型)。
+
+### 12.6 还不能进包的部分（卡点）【v0.3 更新】
+
+| 要进包的东西 | 状态 |
+|---|---|
+| ShadowCore **Rust** 内核 | ✅ **已进包**。靠 `-Z build-std=std`（rust-src + RUSTC_BOOTSTRAP=1）+ Xcode clang 做链接器；85 个 crate（含 ring 的 C 交叉编译），3m50s 出 2.5 MB 二进制 |
+| ShadowCore **Go** 原型 | ✅ 已进包（备用行 / 对照行） |
+| **pttool**（原版组件级外挂） | ✅ **已进包**。C 直接拿 iPhoneOS SDK 编（0 报错，连 `getloadavg` 在 iOS 上也可用） |
+| **sing-box / Xray** | ✅ **已进包**。源码浅克隆到与已装 macOS 版同 tag（sing-box `v1.14.1`、Xray-core `v26.3.27`），纯 Go（CGO_ENABLED=0）+ 改平台号 + 重签，分别 31 M / 29 M |
+| **原版 Shadowrocket（作为引擎）** | ❌ **不可行**：NE appex 只能被 `nesessionmanager` 拉起，前提是 Apple 签发的 `packet-tunnel-provider` entitlement；deb 只能投递文件。→ 用 pttool 的组件级外挂代替这一行（不需 App/NE） |
+
+#### 12.6.1 三个构建方式的配方（都实测跑通）
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer   # 必须显式导出!
+SDK=$(xcrun --sdk iphoneos --show-sdk-path)                       # iPhoneOS26.2.sdk
+TC=$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin
+
+# C (pttool)
+$TC/clang -target arm64-apple-ios14.0 -isysroot "$SDK" -O2 -o pttool.ios pttool.c
+
+# Go (shadowbench-dev / sbench / shadowcore-go): 纯 Go + 改平台号 + 重签
+GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o x.macos ...
+vtool -set-build-version ios 14.0 17.0 -replace -output x x.macos && codesign -f -s - x
+
+# Rust (shadowcore): homebrew rustc 没有 ios std, 从源码现编
+RUSTC_BOOTSTRAP=1 CC_aarch64_apple_ios="$TC/clang" \
+CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$TC/clang" \
+CFLAGS_aarch64_apple_ios="-isysroot $SDK -target arm64-apple-ios14.0" \
+CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-isysroot -C link-arg=$SDK" \
+CARGO_TARGET_DIR=<独立目录> cargo build --release --target aarch64-apple-ios -Z build-std=std
+```
+
+两个注意点：`xcrun` 默认指向 CommandLineTools（不给 `DEVELOPER_DIR` 就会报 SDK 找不到）；
+Rust 的 target 目录要**独立**，否则会和隔壁 Agent 的 cargo 抢 build 目录文件锁（实测卡在
+"Blocking waiting for file lock"）。
+
+#### 12.6.2 二进制必须带 entitlements 签名（尤其 pttool）
+
+iOS 会拦自签二进制的匿名内存可执行映射，而 `pttool` 正是靠 `mprotect(R+X)` 才能跑 appex 的代码；
+不给 `dynamic-codesigning` 就会在 mprotect 处失败。所以 `ipad/ents/shadowbench.ents.xml` 里给了：
+
+- `dynamic-codesigning` —— pttool 的 RX 映射（必须）
+- `platform-application` + `no-sandbox` + `no-container` —— 以 root CLI 不受容器/沙箱限制
+- `com.apple.private.amfi.can-execute-cdhash` —— 允许按 CDHash 执行自签二进制
+- `increased-memory-limit` —— pttool 同时持有 9 MB appex 副本 + blob
+
+这套名字是从 `VirtualMacOniPad` 里**已经在设备上加载成功**的那两份 entitlements
+（`vz/host/VirtualMac.entitlements`、`vz/patches/vmm.ents.xml`）里挑出来的，去掉了 hypervisor /
+virtualization / IOSurface 那些只属于 VirtualMac 的项。签名用
+`codesign -f -s - --entitlements <file> --generate-entitlement-der`（与他们的 helper 同做法）；
+`build.sh` 会断言 entitlements 真的写进去了，缺了就构建失败而不是到设备上才挂。
+
+### 12.7 下一步（按依赖排序）【v0.4.320.3 更新】
+
+**到这一步，本机侧能做的都做完了，剩下的必须用真实 iPad。**
+已证伪的一条捷径：以为能从 VM 自己装包——**不行**。实测：`iproxy` 走 USB（VM 在 iPad 内部，拿不到 USB），
+而扫 `192.168.68.0/24` 只有 NAS(`.73`) 开着 22 端口、网关 `192.168.64.1:22` 直接 ECONNREFUSED
+⇒ iPad 的 sshd 在局域网不可达（他们整套用的是 `iproxy` 走 USB）。
+
+1. **用户在 iPad 上**（零依赖）：
+   `sudo dpkg -i ShadowBench_0.4.320.3.deb` → `shadowbench-selftest` → `shadowbench-dev`
+   → `shadowbench-all` →（拷 `PacketTunnel` 后）`shadowbench-original`，把输出贴回。
+2. 拿到设备数字后与 §0.4 的 VM 数字并列（两者不是同一 harness，只能看设备内部的行间关系）。
+3. 可选刷新：隔壁的 `core/src/dns_tunnel.rs` 能编过之后跑 `bash build.sh all`，把最新 Rust 内核换进包。
+4. 若想要 App Store 装的真 App 作为黑盒行（真 TUN），那是另一条线；NE entitlement 在越狱自签下**未验证**，不要与 pttool 那一行混为一谈。
+
+---
+
 ## 附：本会话中与本任务无关但已落盘的内容
 
 - `ShadowRocket/analysis/` 与 `ShadowRocket/ShadowCore/` 的其他改动由**隔壁 Agent** 产生，不在本交接范围。

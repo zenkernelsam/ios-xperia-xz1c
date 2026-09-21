@@ -1,0 +1,38 @@
+#!/bin/sh
+# postinst: 只做三件必须做的事, 其余交给用户手动跑.
+# 约定: 维护脚本一律不 respring (Sileo 会自己提示重启 SpringBoard).
+set -e
+
+BIN_DIR=/var/jb/usr/bin
+ROOTFUL_DIR=/var/root/ShadowBench
+BINS="shadowbench-dev sbench shadowcore-go shadowcore pttool sing-box xray shadowbench-run shadowbench-original shadowbench-all shadowbench-selftest"
+MACHO="shadowbench-dev sbench shadowcore-go shadowcore pttool sing-box xray"
+
+# 1) 确保可执行位(有些归档/解包路径会丢掉它)
+for b in $BINS; do
+    [ -e "$BIN_DIR/$b" ] && chmod 755 "$BIN_DIR/$b"
+    [ -e "$ROOTFUL_DIR/$b" ] && chmod 755 "$ROOTFUL_DIR/$b"
+done
+
+# 2) rootless(Dopamine/Sileo): 自签二进制要进 trustcache 才肯 exec.
+#    以 jbctl 是否存在判断越狱形态, 与 VirtualMacOniPad 的判定方式一致.
+if [ -x /var/jb/usr/bin/jbctl ]; then
+    for b in $MACHO; do
+        [ -e "$BIN_DIR/$b" ] || continue
+        /var/jb/usr/bin/jbctl trustcache add "$BIN_DIR/$b" >/dev/null 2>&1 || true
+    done
+fi
+
+# 3) rootful(Taurine): 二进制放在 /var/root 下, 链一个到 /usr/local/bin 方便直接跑.
+#    只碰 /usr/local/bin, 绝不碰 Apple 的 /usr/bin 与 /usr/libexec.
+if [ -d /usr/local/bin ]; then
+    for b in $BINS; do
+        [ -x "$ROOTFUL_DIR/$b" ] && ln -sf "$ROOTFUL_DIR/$b" "/usr/local/bin/$b" || true
+    done
+fi
+
+# 打印 trustcache 清单位置, 便于排查"装了但 exec 被拒"的情况
+[ -f /var/jb/usr/share/shadowbench/trustcache.txt ] &&
+    echo "shadowbench: trustcache list at /var/jb/usr/share/shadowbench/trustcache.txt"
+echo "shadowbench: 1) shadowbench-selftest  2) shadowbench-dev  3) shadowbench-all  4) shadowbench-original"
+exit 0
