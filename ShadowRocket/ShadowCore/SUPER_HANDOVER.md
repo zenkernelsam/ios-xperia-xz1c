@@ -789,6 +789,19 @@ paired  sing-box   / Xray  throughput 0.863 +-0.086 / CPU 1.253 +-0.151  -> RESO
 **当前完整位置（同轮配对口径）**：1 连接 **打平**（0.993，每字节省 10%）；16 连接 **慢 13%、每字节多花 42%**；内存 **4~10× 更小**（2.7~7 MiB vs 29~42）。
 **剩下的是结构性差异**（每连接一线程 vs 共享 netpoller），不是某个可以抹掉的常数；而 **§8b-7/8b-10 两次优化只作用于 SOCKS 入站中继，不碰 TUN 路径**（`tunnel.rs::service()` 早已是“读进目标缓冲、不做二次排队”的形状）——F9 的真机 TUN 数不会因为这两次而变。
 
+### 8b-14. 口径发现：内存 TUN 基座**不适合**用来量内核吞吐（大载荷时）
+
+意图：给 TUN 路径做“自己有没有白跑 syscall”的画像。所以先给基座加了一个旋钮 `SHADOWCORE_BENCH_MIB`（默认仍 16 MiB）✓，然后用它跑大载荷：
+
+```
+SHADOWCORE_BENCH_MIB=16  → 314 MiB/s
+SHADOWCORE_BENCH_MIB=768 → 136 MiB/s      ← 载荷越大数越低
+```
+
+原因不在内核，而在**测试自己**：这个基座逐字节校验 ramp（`for b in &buf[..n] { if *b != body[received] … }`），O(n) 带边界检查的逐字节循环在载荷变大后占主导 ✓；`sample` 抓到的热帧也多是测试自己的循环与 smoltcp 的包发射（`emit_payload` → `tcp Repr::emit` → `memmove`）。
+
+**所以**：① 这个基座适合当**正确性**回归（它就在 `make test` 里 ✓），**不要**拿它的“MiB/s”当内核速率（它在大载荷下量的是校验开销）；② 想量 TUN 路径的速率，可信口径只有 **F9 的真机 utun**（需 root）——这也是它一直在等用户跑的原因；③ `SHADOWCORE_BENCH_MIB` 旋钮保留（它让 profiling 有东西可采样 ✓），但用它下结论前先回想这一段。
+
 ## 9. 已踩过的坑（避免重犯）
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
 - SS `AEAD.Seal` 的 dst 与 plaintext **重叠用法不规范** → 用 `Seal(nil/独立buf,...)`。

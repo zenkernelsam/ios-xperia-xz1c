@@ -1363,9 +1363,16 @@ mod tests {
     #[ignore = "benchmark; run with --release --ignored"]
     fn bench_tunnel_throughput() {
         const TOTAL: usize = 16 * 1024 * 1024;
+        // `SHADOWCORE_BENCH_MIB` raises the payload so a profiler has something to sample: at 16 MiB the
+        // whole transfer is ~50 ms, which is shorter than `sample` can attach to.
+        let total = std::env::var("SHADOWCORE_BENCH_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|mib| mib * 1024 * 1024)
+            .unwrap_or(TOTAL);
         // A body of ramp bytes, so a wrong byte would show up as well as a
         // missing one.
-        let body: Vec<u8> = (0..TOTAL).map(|i| (i * 7) as u8).collect();
+        let body: Vec<u8> = (0..total).map(|i| (i * 7) as u8).collect();
         let (origin, origin_port) = spawn_raw_origin(body.clone());
 
         // The backend is the encrypted one when the interop harness provides a
@@ -1434,16 +1441,16 @@ mod tests {
         let mut buf = vec![0u8; 64 * 1024];
         let start = Instant::now();
         let deadline = start + Duration::from_secs(120);
-        while received < TOTAL {
+        while received < total {
             assert!(
                 Instant::now() < deadline,
-                "stalled at {received} of {TOTAL}"
+                "stalled at {received} of {total}"
             );
             tunnel.poll();
             host.poll();
             if let Ok(n) = host.tcp(cli).recv_slice(&mut buf) {
                 for b in &buf[..n] {
-                    if received < TOTAL {
+                    if received < total {
                         if *b != body[received] {
                             body_ok = false;
                         }
@@ -1452,7 +1459,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(received, TOTAL, "the origin's bytes did not all arrive");
+        assert_eq!(received, total, "the origin's bytes did not all arrive");
         assert!(body_ok, "a payload byte differed");
         let secs = start.elapsed().as_secs_f64();
         let mb = received as f64 / (1024.0 * 1024.0);
