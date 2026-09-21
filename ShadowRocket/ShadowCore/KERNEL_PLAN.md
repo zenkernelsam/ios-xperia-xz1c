@@ -62,10 +62,11 @@
 - **U4 规则引擎**：四源自适应（内存 Trie / SQLite 后缀走查 / dastrie / MMDB）（对应 §3.1/§6.17）。
   ✅ 匹配半边 + 接线；**四源实现了两源**：小集内存（索引）/ 大集 SQLite（`hostCount <= 1023` 是规范阈值，
   后缀走查逐标签去首），并有**阈值两侧的差分测试**（40×300×40，两源必须答案一致）。
-  ⚠️ dastrie（预编译格式未记录）、MMDB（不随内核发数据库）仍未做，且是**具名拒绝**而非静默跳过。
+  ⚠️ **格式已还原、待实现**：`analysis/FORMATS_RECOVERED.md` 里有 dastrie（`rule.trie` 容器/unit/走查）与 `payload:`/`RULE-SET`/`DOMAIN-SET`（**文本**行语法）的逐字段规格 —— 它们不再是“不能做”。MMDB 仍未做。
+  注：那项分析还**改写了**本项目当时对类型位的猜测（不是节点存 1/2 位，而是 key 前缀 + 值低 4 位掩码）。
 - **U5 传输抽象**：Chain/Socket（TLS/mux/HTTP2/连接池/多跳）（对应 §2.9/§6.16）。
   ✅ TLS 包装、HTTP/2 层（帧 + HPACK）、**WebSocket obfs**（RFC 6455，作为 SS 的内层传输）。
-  ⚠️ 多跳（链头字节布局未记录）、mux（§6.7 只记了 smux 帧的四个字段名）与连接池仍为具名未做。
+  ⚠️ **mux 的帧格式也已还原**（`analysis/FORMATS_RECOVERED.md`：8 字节头 + 五个命令 + 窗口上限 + KCP/snappy 承载）→ **待实现**；多跳与连接池仍未做。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ⚠️ 中继形态的 UDP（`backendXUDPPacket`）与 UoT 未做。

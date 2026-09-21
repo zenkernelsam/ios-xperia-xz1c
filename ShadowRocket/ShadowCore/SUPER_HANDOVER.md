@@ -303,7 +303,7 @@ ShadowCore/                       # ★ 自研内核
 | **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**298 passed / 26 ignored**）+ smoke + tun + interop + `docs` 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：**F9 的“三内核真 TUN 对比”未做**，而它缺的是 harness 而非能力：内核侧 `-config` + tun 段已能打开真 utun 并跑 Tunnel 循环，但 `scripts/bench.sh` 只实现了 **socks 口径**（它自己的头部就把 tun 口径标成 `not implemented`）。**而 F2 的真机读包已于 2026-09-21 在 root 下跑通**（`PASS - read 84 bytes (ipv4, proto 1)`，见 §6 末条）——之前那句“另有手跑脚本就位”是错的，已改掉。 |
 | **G1** U1（SS 全 AEAD）与真实节点互通 | ✅ | `interop.sh` 的 `aes-256-gcm` / `chacha20-ietf-poly1305` 两段，对端是 Go 独立实现；帧层与整机层都断言到 body。 |
 | **G2** U3（DNS/Fake-IP）可用 | ✅（含已列明未做项） | fake-IP 池 + DNS 编解码 + 五池策略 + **真 UDP/TCP/DoT/DoH(H1+H2)/DoQ 解析**（`dns`、`dot`、`doh`、`doh-h2`、`doq` 五段，各自有独立对端）+ TCP accept 侧反查 + 规则驱动的 fake-IP + **ECH 的握手半边**（`ech=` + `tls::connect_ech`，线上证据见 §8）。 |
-| **G3** U4（规则）命中正确 | ✅（含已列明未做项） | 规则单测 + 三个端到端（直连/代理/拒绝命中；真地址仍能按名匹配；`no-resolve` 成对且带查询计数）+ **四源里的两源**（小集内存 / 大集 SQLite，阈值左右各一遍差分测试）+ 分组与测速。**未做**：dastrie（预编译格式未记录）、MMDB（无数据库可并发）、`payload:`/`RULE-SET`/`DOMAIN-SET`（行格式未记录）、UDP 侧规则。 |
+| **G3** U4（规则）命中正确 | ✅（含已列明未做项） | 规则单测 + 三个端到端（直连/代理/拒绝命中；真地址仍能按名匹配；`no-resolve` 成对且带查询计数）+ **四源里的两源**（小集内存 / 大集 SQLite，阈值左右各一遍差分测试）+ 分组与测速。**格式已还原、待实现**：dastrie（`rule.trie` 容器/unit/走查）、`payload:`/`RULE-SET`/`DOMAIN-SET`（文本行语法）——见 `analysis/FORMATS_RECOVERED.md`。**仍未做**：MMDB（不随内核发数据库）、UDP 侧规则。 |
 | **G4** 三内核基准出数，且"高并发/低内存"不劣于 | **一半**：“低内存”达成✓（4~10×），“高并发”未达成✗ | **当前同轮配对口径（§8b-11/8b-13，轮转+配对+IQR）**：**1 连接打平**（我们/Xray = **0.993 ±0.076**，且**每字节 CPU 少 10%**：0.900 ±0.108）；**16 连接慢 13%**（0.870 ±0.068）且**每字节 CPU 多花 42%**（1.424 ±0.131）✓ 两者都已判定。**内存**：RSS **2.7~7.0 MiB** vs Xray 29~42 / sing-box 40~47 ✓✓；release 二进制 **7.46 MiB** vs 28.4 / 79.9 ✓。所以这一门是**“内存达成、高并发未达成”**：16 连接的差距是结构性的（每连接一线程 vs 共享 netpoller），而**共享 poll 集的 worker 池不是答案**（§8b-13 里实测过：1 连接慢 19%、8 连接慢 29%）；探因已做（计数器 + `sample`：并发下仍 80% 在等，忙的部分里 syscall 是 AEAD 的 2.5 倍）。两条实际得到验证的提速就在这条线上：**+15.9%（只读 poll 报过的方向）与 +6.9%（读进的缓冲直接写）**，详见 §8b-7/8b-10。**上传方向（§8b-15）比 Xray 快 25%（CPU/字节相同）**，但对 sing-box 慢 26%——所以“不劣于”是分引擎、分方向的。 |
 
 一句话：**G0/G1/G2/G3 达成**（每个都附了已列明的未做项），**G4 是“内存与体积达成、高并发未达成”**：1 连接与 Xray 打平（且每字节省 10% CPU），16 连接慢 13%、每字节多花 42%（结构性差异，已带归因），而内存在任何并发下都是 4~10× 更小。这不是“待办清单”，而是可以在逐条追问下站住的现状声明。
@@ -395,7 +395,7 @@ ShadowCore/                       # ★ 自研内核
     **U4 进度（本轮）**：规则引擎的**匹配半边** `src/rules.rs`（§3.1 + §6.17），并已**接进 accept 路径**（M4 的验收口径：按规则直连/代理/拒绝命中）。
       - ✅ 行语法按规范：`TYPE,ARG[,policy][,no-resolve][,extended-matching]`，policy = `DIRECT`/`PROXY`/`REJECT` 或**分组名**（`Policy::Named` 保留原名，不折叠成 PROXY——不把"我不知道的组"伪装成"走代理"）；别名按规范给的来（`IP-CIDR6`=`IP6-CIDR`、`DEST-IP`=`DST-IP`、`DEST-PORT`=`DST-PORT`、`HOST-SUFFIX`/`HOST-KEYWORD`）；`PROTOCOL` 与 `NETWORK` 是同一件事（TCP/UDP）。
       - ✅ 匹配语义：**第一条命中即答案**（顺序就是语义）；`DOMAIN-SUFFIX` **按标签边界**匹配（`example.com` 命中 `a.example.com`、**不**命中 `notexample.com`——裸 `ends_with` 正好会错在这里）；`DOMAIN-WILDCARD` 的 glob 覆盖整名（规范只记了关键字没记语义，所以把读法写进注释/文档/测试，而不是留给人猜）；CIDR 双栈（缺 `/len` 按 /32 或 /128）。
-      - ✅ 四源索引**刻意未做**：§3.1 的两源需要本项目不携带的产物（预编译 dastrie、MMDB），而"用内存表实现同一语义"才是可检查的那一半。
+      - ✅ 四源索引**当时刻意未做**：§3.1 里那两源需要本项目不携带的产物（预编译 dastrie、MMDB）——**其中 dastrie 的格式已被还原**（`analysis/FORMATS_RECOVERED.md`：`rule.trie` 容器/unit/走查/TBLU/元数据键），所以它现在是**待实现**而不是“不能做”；MMDB 仍需数据库产物。这句“用内存表实现同一语义”仍是可检查的那一半（差分测试就是它）。
       - ✅ **规范记了但没定义的东西一律"记录 + 上报"，不猜**：`GEOIP`/`IP-ASN`（要 MMDB）、`USER-AGENT`/`URL-REGEX`（要 HTTP 层）、`RULE-SET`/`DOMAIN-SET`/`SCRIPT`（要加载；`payload:` 的行格式规范没说，所以不发明）、`extended-matching`（规范只说是个标志、没说改什么 → 保留在规则上但**不应用**）；另加两个"值写不出来"的情况（端口区间、非 TCP/UDP 的协议名）。`Rules::unsupported()` 给出行+原因，CLI 启动时逐条打印。**这是刻意的**：一个永不匹配的规则与一个"没命中"的规则长得一模一样，静默就等于撒谎。
       - ✅ 出货可达：tun 段 `rule=<行>`（可重复、按序；JSON `"rules":[...]`），启动打印 `rules: N loaded` 与不能执行的行；**行本身写错则拒绝启动**（不让设备"无规则地"跑起来）。
       - 验收：`rules.rs` 12 个单测（顺序/标签边界/通配/双栈/端口与网络/组名不折叠/不支持上报/坏行报行号）+ `tunnel::tests::rules_decide_direct_proxy_and_reject_before_anything_is_dialled`——**一个 IP 规则把流直连出去**（记录型 backend 发现自己完全没被用）、**一个域名规则走代理**（记录到的 target 是**域名**而不是伪地址）、**一个规则拒绝**（不拨号、原因里带规则行）。
@@ -440,6 +440,7 @@ ShadowCore/                       # ★ 自研内核
         - 验收：11 条测试用**真脚本**跑通 ABI 两侧（两参两返回、code 原样、复用与不复用、`settings` 注入、`backend` 读上下文/写 bytes/记 debug/写 flags 与 counter 被读回、枚举值断言、`network` 字节序、缺方法报错、非函数报错、语法错在建 VM 时带文件名拒绝、脚本抛错、未注册模块报 nil）✓。
         - 代价：`mlua`（vendored Lua 5.4）使 release 二进制 **2.49 → 2.62 MiB（+137 KiB）** —— 作者引擎本身带 Lua 后端，所以这是对等比较而不是额外开销。
       - ✅ **U5 链式：一处文档更正（本轮查证）**：交接里“`build_chain`（深度 9）”容易被读成“多跳可用”，实测 `Chain` 只是**透传**（`dial` 直接调内层，只带深度上限与 `forward` 标志的检查 ✓）。真正的多跳需要**链头**（`writeChainConnectData`/`writeChainAuthData`），而规范**只给了这两个名字、没给字节布局** —— 所以多跳属“未记录格式卡住”，如实标为未做，不再含糊。
+      - ✅ **mux 的帧格式也已还原**（同日、`analysis/FORMATS_RECOVERED.md`）：8 字节小端头 `version/cmd/u16 len/u32 streamId`、cmd 0/1/2/3/4 = SYN/FIN/PSH/NOP/UPD（UPD 载荷 `[u32 consumed][u32 window=0x200000]`）、挂在 KCP 上且 `nocomp` 时先过 snappy；并标出一条容易混的：Gost 的 `wrapPayload` 不是 smux。**所以 mux 也是“待实现”而不是“卡住”。**
       - ✅ **HTTP/2 的帧与 HPACK（上一轮）**：这是上一轮推迟过的“重东西”，规范里对应 `DLWHTTP2UpstreamConnection` / `DLWHTTP2H1ConnectionWrapper` / `DLWMuxSession`（§6.7/§6.16），它同时服务两件事 —— DoH 的推荐形态（RFC 8484 §5.2 的论据就是并行与头压缩）与 U5 的 mux 底座。本轮先把**层本身**做出来：`h2.rs` = 连接前言 + SETTINGS 交换（含 ACK）+ 单流请求/响应（HEADERS/DATA/CONTINUATION/WINDOW_UPDATE/PING/GOAWAY/RST_STREAM，补白与优先级字段都处理）+ HPACK（RFC 7541）。
         - **两张表不是手抄的**：61 条静态表与 257 条 Huffman 码由 `scripts/gen_hpack_tables.py` 从 RFC 7541 正文（附录 A/B）**生成后注入 `h2.rs` 的标记区**，脚本留在仓库里、可对下载来的 RFC 重跑；脚本的自检用的就是 RFC 正文里用文字给过的两条（`/` = 0x18/6 位、EOS = 0x3fffffff/30 位）。
         - **证据是 RFC 自己的向量**：C.1.1–C.1.3（整数编码，含前缀跨界）、C.2.1–C.2.4（indexed / with indexing / without indexing / never indexed）、**C.3.1 与 C.3.2**（第二条用 `0xbe` 指向第一条填进去的动态表项 —— 所以它证明动态表在两条之间真的活着）、**C.4.1**（Huffman 请求）与 **C.6.1**（Huffman 响应，动态表长到 4 条）。9 条测试里 8 条是这些外部向量；唯一自己写的编码往返测试一上来就拓出一个真 bug（名字用索引时多写了一个占位字节），已修。
@@ -826,6 +827,28 @@ paired  sing-box   / Xray  throughput 1.555 +-0.156 / CPU 0.857 +-0.144 -> RESOL
 所以“不劣于”是**分引擎、分方向**的命题：对 Xray——下载打平/高并发略输、**上传胜**、内存胜；对 sing-box——下载打平、**上传输**、内存胜。把一句话写完，比一个“87%”有用得多。
 
 ⚠️ **一个基准陷阱（已写进 §9）**：`curl -T` 对大于 1 KiB 的 PUT 会发 `Expect: 100-continue` 并等 1 秒；python 的 `BaseHTTPRequestHandler` 默认说 HTTP/1.0、从不应答 100，于是初始版本量出 **TTFB 1012 ms / 7.9 MB/s** 的假数✗。sink 改成 `protocol_version = "HTTP/1.1"` + `Content-Length: 0` 后 TTFB 回到 1.4~4.0 ms ✓。
+
+### 8b-16. 写侧的镜像门控：**syscall 少了 2.8×，却慢 8.9%**（已撤回）
+
+线索：上传方向的计数器给出一个异常比值——**每 32 KiB 读 → 8.4 次写**（64 MiB 上传 = 2052 次读 / **17326 次写**，平均每次只进去 3.9 KiB）。读代码后原因清楚：`SsStream::write` 一条记录一次调用，而队列里有残余时每趟都会再试一次排空（socket 不可写时即 `EAGAIN`）。
+
+改法：给 `Half` 加与 `readable` 对称的 **`writable`**（`EAGAIN`/`Ok(0)` 清位，`poll` 报 `POLLOUT` 或写进了字节则保持），写侧两条循环（直写与排空）都据此门控。
+
+⚠️ **自己先踩了一个方向映射的坑**：`POLLOUT` 的归属是反的——**fd a 可写 = 能往 a 写 = `back` 方向**。第一版写成 `fwd.writable`，结果上传直接**完全卡死**（计数器里一条 relay 记录都没有，`relays=0`）。修完才跑出数。
+
+计数器验证（N=1 上传）：写调用 **17326 → 6146**（2.8× 更少）✓。
+
+**A/B（`UPLOAD=1`，32 MiB、6 轮、1 连接；`bench-ab.sh` 本轮为它加了上传模式）**：
+
+```
+  A(原样)    142.8 MB/s  4.00 CPU-s/GB
+  B(写门控)  130.1 MB/s  3.84 CPU-s/GB
+  B/A: throughput 0.911   CPU-s/GB 0.960   逐轮 3 胜 3 负
+```
+
+**慢 8.9%，已撤回**（回到 HEAD，298 测试绿）。
+
+**教训（比结果重要）**：**syscall 少了不等于快了。** 读侧那次是**纯浪费**（10257 次读、0 字节 ✓），而写侧的“重试”**是在喂管道** —— 不等 poll 再写才能把对端的接受窗口填满。计数器只能告诉你“调用了多少次”，**分不清“白跑”与“有进展的重试”**；要分清楚只能靠 A/B。这条与 §8b-12（同一优化在两种循环结构下一个 +15.9%、一个 −12%）合起来就是本轮的方法论：**计数找热区，A/B 定好坏**。
 
 ## 9. 已踩过的坑（避免重犯）
 - **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。

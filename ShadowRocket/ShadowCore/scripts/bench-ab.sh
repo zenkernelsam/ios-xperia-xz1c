@@ -28,6 +28,10 @@ cd "$(dirname "$0")/.."
 A=${A:?usage: A=<binary> B=<binary> bash scripts/bench-ab.sh}
 B=${B:?usage: A=<binary> B=<binary> bash scripts/bench-ab.sh}
 SIZE_MB=${SIZE_MB:-64}
+# UPLOAD=1 runs the other direction (the arm sends the blob to a sink). The two directions are not mirror
+# images in a proxy - different sockets, different wakeups - and an A/B that only downloads would not see
+# a change to the write path at all.
+UPLOAD=${UPLOAD:-0}
 RUNS=${RUNS:-6}
 CONNS=${CONNS:-16}
 CIPHER=${CIPHER:-aes-256-gcm}
@@ -80,7 +84,34 @@ echo "[ab] machines noise lands on both arms because the order alternates"
 ORIGIN_PORT=$(freeport)
 mkdir -p "$TMP/www"
 head -c $((SIZE_MB * 1024 * 1024)) /dev/urandom > "$TMP/www/blob.bin"
-( cd "$TMP/www" && exec python3 -m http.server "$ORIGIN_PORT" ) >/dev/null 2>&1 &
+if [ "$UPLOAD" = 1 ]; then
+  # The sink has to speak HTTP/1.1: curl awaits `100 Continue` for a large PUT and python's default
+  # (1.0) never sends it, which costs the client its one-second wait before the first byte.
+  cat > "$TMP/sink.py" <<PY
+import http.server, socketserver
+
+class Sink(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def _sink(self):
+        left = int(self.headers.get('Content-Length') or 0)
+        while left > 0:
+            chunk = self.rfile.read(min(65536, left))
+            if not chunk:
+                break
+            left -= len(chunk)
+        self.send_response(200); self.send_header('Content-Length', '0'); self.end_headers()
+    do_PUT = do_POST = _sink
+    def log_message(self, *a):
+        pass
+
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.ThreadingTCPServer(('127.0.0.1', $ORIGIN_PORT), Sink) as srv:
+    srv.serve_forever()
+PY
+  python3 "$TMP/sink.py" >/dev/null 2>&1 &
+else
+  ( cd "$TMP/www" && exec python3 -m http.server "$ORIGIN_PORT" ) >/dev/null 2>&1 &
+fi
 PIDS+=($!)
 wait_port "$ORIGIN_PORT" "$!" || { echo "[ab] origin did not start"; exit 1; }
 
@@ -123,9 +154,15 @@ run_round() { # $1 arm name, $2 binary, $3 port, $4 outfile
   : > "$out"
   local pids=() i
   for i in $(seq 1 "$CONNS"); do
-    curl -s -o /dev/null --max-time 120 --socks5-hostname "127.0.0.1:$port" \
-      -w '%{size_download} %{time_total}\n' \
-      "http://127.0.0.1:$ORIGIN_PORT/blob.bin" >>"$out" 2>/dev/null &
+    if [ "$UPLOAD" = 1 ]; then
+      curl -s -o /dev/null --max-time 120 --socks5-hostname "127.0.0.1:$port" \
+        -T "$TMP/www/blob.bin" -w '%{size_upload} %{time_total}\n' \
+        "http://127.0.0.1:$ORIGIN_PORT/blob.bin" >>"$out" 2>/dev/null &
+    else
+      curl -s -o /dev/null --max-time 120 --socks5-hostname "127.0.0.1:$port" \
+        -w '%{size_download} %{time_total}\n' \
+        "http://127.0.0.1:$ORIGIN_PORT/blob.bin" >>"$out" 2>/dev/null &
+    fi
     pids+=($!)
   done
   wait "${pids[@]}"
