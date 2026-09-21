@@ -169,6 +169,7 @@ ShadowCore/                       # ★ 自研内核
   **未验边界**：三个 adapter（ShadowCore 的 `tun` 段 / sing-box 的 `tun` inbound / Xray 的 `proxy/tun`）**都还没在 root 下真跑过**；`DRY_RUN=1` 可先把计划打出来审。
   但它们的**配置已经被工具自己验过**，而且这件事已固定进门禁（`make preflight`，即 `PREFLIGHT=1 bash scripts/bench-tun.sh`，非 root 才能跑）：`shadowcore -config` 解到权限边界就停（`Operation not permitted`）、`sing-box check` exit 0、`xray -test` 解到“建接口需 root”。
   这个 preflight 当场抓到一个真错：Xray 的 tun 名字**必须是 `utunN`（带数字）**，`utun-xray-bench` 会被拒（`interface name must be utunN, where N is a number`）——改完才从“配置错”变成“权限错”。
+    另有一个**非 root 可跑的上限基线** `KERNELS=direct`（不建 tun、不走代理，本机取同一个 blob）：实测 **19787 MiB/s / TTFB 1.5 ms**。它既是跑分要对照的天花板，也让**整套测量与报告路径**在 root 之前就跑通过一遍（否则第一次 sudo 就要同时怀疑三件东西）。
 - **并且“提交的那棵树”单独验证过**（更早那轮）：`git archive HEAD ShadowRocket/ShadowCore | tar -x -C core/target/verify` 后在**隔离副本里从零构建**跑同一条 `make test` → exit 0（当时的数是 295 passed / 0 failed / 25 ignored、interop 11 段；本节第一行已是 12 段，因为之后又添了 `doq`）。为什么多这一步：并行会话一直把工作区弄脏（`.gitignore`、`internal/backend/ss.go`、`ptcall/`），而**工作区绿不等于提交绿**；这个方法保留在手上。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
