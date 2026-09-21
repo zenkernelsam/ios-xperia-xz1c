@@ -87,7 +87,12 @@
   节点共用 base，但那样一次走查会落到别的节点的同标签槽上）、尾部 0 号字节不可寻址（`-offset` 的负号）。
   ⏭ **为什么没接成源**：trie 不带策略文本，而本内核的语义是“**第一条命中**”——顺序在 trie 里只能靠
   **优先级打包**表达，而还原里那一段（值 bits16-31 = 优先级）只有**中等置信度**（`FORMATS_RECOVERED.md` §1.5/§1.7）。
-  编一个能解析却无意义的编码，不如把这条留在“待确证”。MMDB 仍未做（需数据库产物）。
+  编一个能解析却无意义的编码，不如把这条留在“待确证”。MMDB 仍未做，**但“需数据库产物”这条不再成立**（§8b-41）：
+  引擎自己的 `GeoLite2-Country.mmdb` / `GeoLite2-ASN.mmdb` 就在 `PacketTunnel.appex/` 里（9.7 / 10.9 MiB），
+  契约是 `+[MMDB country]`/`+[MMDB asn]` → `mmdbWithName:` → `-[MMDB loadAtPath:]`（用 `success` 判成功），
+  由 `-[DLWRuleManager setupMmdb]` 装载、`lookupGeoCode:` 在 `ruleOfHost:resolved:` 里问；
+  独立 oracle（`oschwald/maxminddb-golang@v1.13.1`）也在 Go 模块缓存里，所以差分验证离线可做。
+  本内核目前对这两类规则是**硬拒**（`rules.rs` 的 `Kind::Unsupported("…needs an MMDB…")`）。
   注：那项分析还**改写了**本项目当时对类型位的猜测（不是节点存 1/2 位，而是 key 前缀 + 值低 4 位掩码）。
 - **U5 传输抽象**：Chain/Socket（TLS/mux/HTTP2/连接池/多跳）（对应 §2.9/§6.16）。
   ✅ TLS 包装、HTTP/2 层（帧 + HPACK）、**WebSocket obfs**（RFC 6455，作为 SS 的内层传输）。
@@ -208,7 +213,8 @@
       → `queue.rs`（F6）：10k 任务单线程串行 + 10k kick 合并；“延迟析构”落在池化缓冲的 `Drop` 回收（`buf.rs` 的 `recycle`），
         没有单独的延后销毁队列（引擎的 `releaseQueue` 形状未在规范里给出）。
 - [~] 自适应数据结构（小集内存/大集落库/编译 trie/MMDB）。
-      → 内存 + SQLite 两源已实现并由**规范阈值**选源（见 U4 条）；编译 trie（dastrie）与 MMDB 具名未做。
+      → 内存 + SQLite 两源已实现并由**规范阈值**选源（见 U4 条）；编译 trie（dastrie）与 MMDB 具名未做，
+        而 MMDB 的**产物与独立 oracle 均已就位**（U4 条末、§8b-41），所以它是下一格最划算的。
 
 
 ## 5. 基准方法（能证伪"更快"）
@@ -244,6 +250,9 @@
   两条都 RESOLVED），吞吐从 16 连接“输 31%”到与两个对手持平；每 MiB 系统调用 **230 → 34**
   （地板 32，写/读 = 1.05）。同一构建下下载 16 连接吞吐对 Xray **RESOLVED 快 36.9%**、
   每字节 CPU 2.80 → 2.38。两个形状同时成立是验收条件，见 §8b-28。
+  第一次把并发推高到 **64 连接**（§8b-41）：吞吐我们 256.7 MB/s 在 Xray 200.5 与 sing-box 187.8 之前，
+  配对判定 sing-box 那一对 RESOLVED（0.779 ±0.121），而对 Xray **CANNOT TELL**（1.122 ±0.530，带宽碰到 1.0）；
+  逐轮散布 ±61%，所以这一趟**没能力**判定 64 连接的差异——要判定得上 `bench-ab.sh` 的同运行交替口径。
 
 ## 6. 里程碑与验收门
 - G0：F1–F9 全绿（地基完成）。

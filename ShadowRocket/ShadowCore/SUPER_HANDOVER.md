@@ -1526,6 +1526,46 @@ the session queued 1433600 bytes while the application was not reading, and the 
 露馅**。
 
 
+### 8b-41. 停手前的审计：还差什么，以及两条改变“下一步有多贵”的新证据
+
+这一格没有改代码：用户要求收拢到一个干净的停点（工作区已干净、HEAD 已推送）。所以这里记的是
+**现状的账**——量到哪、查到哪、下一步贵在哪——而不是一次改动。
+
+**64 连接那一格（第一次量）**：`SIZE_MB=16 RUNS=3 CONNS_LIST="64"`。同一趟里 direct 934.5 MB/s；
+ShadowCore 256.7（2.35 CPU-s/GB、15.3 MiB RSS）、Xray 200.5（2.17、40.9）、sing-box 187.8（3.00、48.9）。
+配对判定：sing-box/ShadowCore 吞吐 **0.779 ±0.121 = RESOLVED（我们更快）**，而 Xray/ShadowCore
+**1.122 ±0.530 → CANNOT TELL**（带宽碰到 1.0）。但逐轮散布是 178.7..492.2，**±61.1%** —— 也就是说
+这一趟**没有能力**判定 64 连接上的差异，行级中位数不能当结论用；能判的是 `bench-ab.sh`（同一运行内
+交替两臂、只信比值）。所以“高并发那一格”的现状是：**吞吐在两个对手之前，每字节 CPU 与 Xray 未判定**，
+不是“已知的退步”，也不是“已证的好”。（同一台机器上 direct 只有 934 MB/s，本身也说明这是 VM NAT 口径。）
+
+**覆盖面的账（IDA 取证）**：引擎的 backend 类有 **27** 个（`DLWAnyTLS/ Brook/ Chain/ GFWPress/ Gost/ HTTP2/
+HTTP/ Hysteria2/ Hysteria/ Lua/ Masque/ Mieru/ OpenConnect/ Snell/ Socks/ SS/ SSH/ SSR/ Sudoku/ TLS/ Trojan/
+TrustTunnel/ TUIC/ UoT/ Vmess/ WireGuard/ WS Backend`），本内核有 **9** 个（`direct/front(chain)/lua/mux/ss/
+socks5/trojan/vless(+enc)/vmess`，另有 TLS/WS/H2 作为内层传输）。这不是“遗漏”，而是**范围**：多数
+缺的那些要么需要本机没有的对端（Snell/Mieru/Sudoku/GFWPress/TrustTunnel/Gost/Brook 的私有或半私有线格式）、
+要么需要一整条新栈（SSH/WireGuard/QUIC 三件套 Hysteria2/TUIC/Masque/OpenConnect）。要接哪一条，
+判据应当是“本机有没有权威对端”，而不是“引擎有没有这个类”。
+
+**两条新证据，改变了“下一步多贵”**：
+
+1. **MMDB 的产物就在 bundle 里**：`PacketTunnel.appex/GeoLite2-Country.mmdb`（9.7 MiB）与
+   `GeoLite2-ASN.mmdb`（10.9 MiB）。所以 U4 那条“需数据库产物”**不再成立**——产物是现成的，而且是
+   引擎自己用的那一份。引擎的契约（取证）：`+[MMDB country]` / `+[MMDB asn]` 各自 `mmdbWithName:`，
+   `-[MMDB loadAtPath:]` 之后用 `-[MMDB success]` 判成功（失败就去 `mainBundle`/`packetTunnelPath` 再试一次），
+   装载在 `-[DLWRuleManager setupMmdb]`（另有 `updateMmdb`），查询是 `-[DLWRuleManager lookupGeoCode:]`，
+   从 `-[DLWRuleManager ruleOfHost:resolved:]` 进。本内核现在对这两类规则是**硬拒**：
+   `rules.rs` 的 `"GEOIP"`/`"IP-ASN"` 都回 `Kind::Unsupported("...needs an MMDB, which this kernel does not ship")`。
+2. **独立对端也在本机**：`~/go/pkg/mod/github.com/oschwald/maxminddb-golang@v1.13.1` 已在 Go 模块缓存里，
+   所以“我们的读取器 vs 人家的读取器”这种差分测试是**离线可做**的——与 `scripts/mkcp-peer` 同一个形状，
+   也正是本项目一贯的验收口径（自己写两份、对同一批字节）。
+
+合起来：**MMDB 是本轮之后最划算的一格**——产物有、oracle 有、契约已取到，而现在的结局是一个硬编码的拒绝。
+余下两格的代价也已量清：mKCP 的可靠层是“新写一个可靠传输 + 混淆头（`DLWMkcpObfs`/`DNS`/`DTLS`/`SRTP`）
++ kcptun 块密码（20 个 `DLWKcp*BlockCrypt`）”，`isSingleMode`/`isPoolMode` 则**卡在它服务的后端上**
+（AnyTLS/Snell 本内核没有，所以那一格现在无处落地）。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
@@ -1624,6 +1664,10 @@ the session queued 1433600 bytes while the application was not reading, and the 
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo **288 passed / 0 failed / 25 ignored** + fmt/clippy 0 + smoke + tun + interop + docs 全部 ALL PASS）
+**接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo **405 passed / 0 failed / 30 ignored** + fmt/clippy 0 + smoke + tun + preflight + **17 段 interop（34 条 PASS）** + docs 全部 PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
+**停手前实测（§8b-41，2026-09-22）**：`make test` exit=0 —— cargo **405 / 0 / 30**（debug + release 两遍各 405），
+interop **17 段 34 PASS**，docs PASS。**下一格建议是 MMDB**（产物与 oracle 都已就位，现在的结局是一个硬编码的拒绝；
+见 §8b-41）：新写一个 `mmdb.rs` 读器 + `rules.rs` 把 `GEOIP`/`IP-ASN` 从 `Kind::Unsupported` 改成真匹配，
+验收用 `scripts/mmdb-peer`（Go 的 `oschwald/maxminddb-golang`，已在模块缓存）对同一批 IP 差分。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest` —— ✅ **2026-09-21 已跑**（用户手动跑，root），输出 `tun-selftest: PASS - read 84 bytes (ipv4, proto 1)`。下一次需要 root 的是 F9 的 TUN 三内核对比（先要有 harness）。
