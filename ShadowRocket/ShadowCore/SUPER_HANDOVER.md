@@ -897,6 +897,22 @@ paired  sing-box   / Xray  throughput 1.555 +-0.156 / CPU 0.857 +-0.144 -> RESOL
 - **没有真实 socket 的 `TCP_NODELAY`**：全库 `setsockopt(TCP_NODELAY)` 0 命中；Nagle 是在 pretend-TCP 的 pcb 上关的（`acceptTcp:`/`connectPcb:` 都做 `pcb->var13 |= 0x40`，同表 0x80 = `TF_NAGLEMEMERR`）。真实 socket 只设 `SO_REUSEADDR`/`SO_NOSIGPIPE`/`SO_LINGER`，**没有** `SO_SNDBUF`/`SO_RCVBUF`。
 - 含义：我们是**每连接一线程**（`poll_pipe`），16 连接下的结构性差距在这里；而原版用串行队列 + lwIP 回调，**每趟没有 poll 系统调用**。§8b-13 已实测过“共享 poll 集的 worker 池”不是答案（每趟固定开销），所以下一轮要问的是**“能不能不 poll”**（回调/超时驱动），而不是“换谁 poll”。
 
+### 8b-18. 第三个方向（**Nagle**）：没赢，已撤回
+
+线索是“与参考实现的不对称”：**Go 的 `net` 给每条连接都设 `TCP_NODELAY`**（Xray/sing-box 因此默认关 Nagle），而 Rust 的 `std::net` 不设，我们的中继也**从未设过**（`grep -rn set_nodelay core/src/` 0 命中）；原版引擎则在其 pretend-TCP 的 pcb 上带 `TF_NODELAY`（§8b-17）。代理的一趟可能以“半段写”结束，而 Nagle 会把那段尾巴压到对端 ACK 之后 —— 按这个理由，在 `Relay::new` 里给两端各设一次（设在与 TLS/WS 层同一张 TCP socket 的 raw fd 上）。
+
+A/B（16 连接、32 MiB、6 轮；A = 上一版 HEAD、B = 加 Nagle）：
+
+```
+  A   366(4.48) 335(5.34) 383(5.22) 376(5.42) 363(5.00) 345(3.40)  -> 364.2 MB/s, 5.11 CPU-s/GB, 6.7 MiB
+  B   367(4.80) 355(5.66) 351(5.58) 326(5.48) 351(5.46) 395(4.82)  -> 353.3 MB/s, 5.47 CPU-s/GB, 6.7 MiB
+  B/A: throughput 0.970   CPU-s/GB 1.070   逐轮 3 胜 3 负（比值中位 ~0.985）
+```
+
+**没赢（略负、按门限未判定），已撤回**（`io_util.rs` 回到 HEAD）。这与本量具的分辨率一致：我们一次写大多是整段（32 KiB 级），尾巴很快被下一趟写推走，Nagle 在这条链上几乎没有机会咬人；而它确实能给**小写**场景省一个 RTT —— 所以这不是“Nagle 无用”，而是“在这条链上量不出来”。
+
+**顺带记一个环境坑（省下下一轮的半小时）**：这台机器上 `getsockopt(IPPROTO_TCP, TCP_NODELAY)` **读回来是 4**（刚设成 1 的 socket 也一样；连 python 的 `socket` 模块都给同样的答案 ⇒ 是平台/VM 的回答，不是调用写错）。所以“设了再读回来断言”的测试在这里测的是 VM 而不是代码 —— 这条改动只能靠 A/B 判，探针留在过程里、**没有留成一个假绿测试**。
+
 
 ## 9. 已踩过的坑（避免重犯）
 - **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
