@@ -1091,6 +1091,39 @@ iOS 拒绝一个二进制的方式很多，而且报错点常常离真因很远�
 **包内 trustcache.txt 里 shadowcore 的 hash 与它逐位一致**（`c86ded03…`）—— 说明
 「清单生成」与「jbctl 消费」用的是同一个值，中间没有失配。
 
+#### 12.4.6 【新增】同一算法、三个实现：libsodium / Go / Rust，同一口径对照
+
+“谁快”这个问题在密码层可以问得很干净：同样是 AES-256-GCM、16 KiB 记录、空 AAD、取中位，
+三个实现背对背置在同一张表里（均在 VM，除 libsodium 那行来自 §12.4.5 的同一次测量）：
+
+| 实现 | 每记录重建密钥 | CPU-s/GiB | 備考 |
+|---|---|---|---|
+| 原版 appex（libsodium，单块串行） | **336 MiB/s**（352.6 MB/s） | 3.03 | §12.4.5 |
+| Go 标准库（`shadowbench-dev`） | **1911 MiB/s** | 0.53 | 同窗口 |
+| ShadowCore（`shipped` = aws-lc） | **1830 MiB/s** | 0.56 | 见下 |
+| ShadowCore（RustCrypto 回退路径） | 1478 MiB/s | 0.69 | 见下 |
+
+→ 原版的密码基元比两个现代实现**慢约 5.4×**，与 §0.2 的结论一致（单块串行 vs 并行/硬件）。
+
+跑法（隔壁 crate 里那个按 pttool 口径写的 ignored 测试）：
+```sh
+cd ShadowRocket/ShadowCore/core
+cargo test --release bench_aead_ptcall_metric -- --ignored --nocapture
+```
+
+它同时暴露了一个**之前不知道的差异**：内核里 AES-GCM/ChaCha20 有两条路，
+`shipped`（aws-lc）明显优于 `rustcrypto` 回退：
+
+| cipher | shipped(aws-lc) | rustcrypto | 倍率 |
+|---|---|---|---|
+| aes-256-gcm 16 KiB 每记录 | 1829.7 MiB/s | 1477.5 MiB/s | 1.24× |
+| **chacha20 16 KiB** | **588.0 MiB/s** | 266.3 MiB/s | **2.21×** |
+| chacha20 1364 B | 466.2 MiB/s | 194.4 MiB/s | 2.4× |
+
+这正好解释了 §12.4.2 chacha20 那一列为何全线掉下去：**Go 的 x/crypto 在 arm64 只有通用回退**
+（×/crypto 只有 amd64 汇编），而 Rust 侧还有一个带汇编的 aws-lc 可用。也就是说那一列里
+三个引擎的差距，很大一部分是“谁链了加速库”的差距——与“谁的本体写得好”是两件事。
+
 ### 12.7 下一步（按依赖排序）【v1.0.396 更新】
 
 **到这一步，本机侧能做的都做完了，剩下的必须用真实 iPad。**
