@@ -217,11 +217,18 @@ impl Script {
             .map_err(|e| format!("{method}: {e}"))?;
 
         // Two returns, read the way the engine reads them: the integer first, then the string, and the
-        // stack is left as it was found.
+        // stack is left as it was found. A hook that returns only the code (`wa_lua_on_flags_cb`,
+        // `wa_lua_on_handshake_cb`, `wa_lua_on_close_cb` do) is not an error: the engine's own call is
+        // `lua_pcall(.., 2, 2, ..)`, which pads the second slot with nil, and what nil means there is
+        // "no data" - which is how it is read here.
         let mut returned = returned.into_iter();
         let code = match returned.next() {
             Some(Value::Integer(code)) => code,
             Some(Value::Number(code)) => code as i64,
+            // A hook may answer in booleans where a method answers in `RESULT` codes: the shipped
+            // `wa_lua_on_handshake_cb` returns `true`/`false`, and the scripts are the ground truth for
+            // the contract. Read as 1/0 rather than refused.
+            Some(Value::Boolean(value)) => i64::from(value),
             other => {
                 return Err(format!(
                     "{method} returned {other:?} where a code was expected"
@@ -230,6 +237,7 @@ impl Script {
         };
         let bytes = match returned.next() {
             Some(Value::String(text)) => text.as_bytes().to_vec(),
+            Some(Value::Nil) | None => Vec::new(),
             other => {
                 return Err(format!(
                     "{method} returned {other:?} where data was expected"
@@ -251,7 +259,15 @@ impl Script {
     }
 }
 
-/// Register the two modules this kernel can register honestly, with the enumerations beside them.
+/// Register the modules, the way the engine's own factory does.
+///
+/// `analysis/FORMATS_RECOVERED.md` §9 has the address of that factory: `sub_1000AF358` calls
+/// `luaL_requiref(L, name, openf, 1)` once per module, and that last argument is `glb = 1` - it sets the
+/// **global** *and* leaves the module in `package.loaded`. Setting only the global is what this used to
+/// do, and the consequence was invisible until a real script was loaded: every script in the appex
+/// opens with `local backend = require 'backend'`, so `require` returned nil and the script died on its
+/// first line. The shipped scripts are the ground truth for this contract, which is how the bug was
+/// found - see the tests that load them out of the appex when it is present.
 fn register(vm: &Vm) -> Result<(), String> {
     let backend = vm.create_table().map_err(|e| e.to_string())?;
     module(&backend, backend_functions(vm)?).map_err(|e| e.to_string())?;
@@ -305,16 +321,49 @@ fn register(vm: &Vm) -> Result<(), String> {
             ("DIRECT", result::DIRECT),
         ],
     )?;
-    vm.globals()
-        .set("backend", backend)
-        .map_err(|e| e.to_string())?;
+    requiref(vm, "backend", &backend)?;
 
     let network = vm.create_table().map_err(|e| e.to_string())?;
     module(&network, network_functions(vm)?).map_err(|e| e.to_string())?;
-    vm.globals()
-        .set("network", network)
-        .map_err(|e| e.to_string())?;
+    requiref(vm, "network", &network)?;
+
+    // `http`: one function, and both shipped scripts `require` it. §9 read it out of the binary: it
+    // answers "is this line an HTTP/1.x request line" and nothing else, so there is no request builder
+    // here to get wrong.
+    let http = vm.create_table().map_err(|e| e.to_string())?;
+    module(&http, http_functions(vm)?).map_err(|e| e.to_string())?;
+    requiref(vm, "http", &http)?;
+
+    // `crypto`: what the scripts reach for, which §9 identified as a LuaCrypto 0.3.1 binding. Only the
+    // digest half is here - see the module note for what is deliberately not.
+    let crypto = vm.create_table().map_err(|e| e.to_string())?;
+    // `crypto.digest` is a *table* of functions, not a function: the script says
+    // `crypto.digest.new(...)`, so a function here would be indexed and refused.
+    let digest = vm.create_table().map_err(|e| e.to_string())?;
+    crypto_functions(vm, &digest)?;
+    crypto.set("digest", digest).map_err(|e| e.to_string())?;
+    requiref(vm, "crypto", &crypto)?;
     Ok(())
+}
+
+/// `luaL_requiref(L, name, openf, 1)`: the module goes into `package.loaded` **and** into the globals.
+///
+/// Both halves matter, and for different callers: `require` is how a script written for this engine asks
+/// for its modules, and the global is what a script that just says `backend.get_uuid` gets.
+fn requiref(vm: &Vm, name: &str, module: &Table) -> Result<(), String> {
+    let package = vm
+        .globals()
+        .get::<Table>("package")
+        .map_err(|e| format!("lua package: {e}"))?;
+    let loaded = package
+        .get::<Table>("loaded")
+        .map_err(|e| format!("lua package.loaded: {e}"))?;
+    loaded
+        .set(name, module)
+        .map_err(|e| format!("lua package.loaded.{name}: {e}"))?;
+    vm.globals()
+        .set(name, module)
+        .map_err(|e| format!("lua {name}: {e}"))
 }
 
 fn table(vm: &Vm, into: &Table, name: &str, values: &[(&str, i64)]) -> Result<(), String> {
@@ -442,8 +491,25 @@ fn backend_functions(vm: &Vm) -> Result<Vec<(&'static str, mlua::Function)>, Str
         ),
         (
             "debug",
-            vm.create_function(|_, (self_ptr, text): (LightUserData, String)| {
-                context(&self_ptr).logged.push(text);
+            vm.create_function(|_, (first, second): (Value, Option<String>)| {
+                match (first, second) {
+                    // `backend.debug(ctx, text)`, the shape the module's other functions take.
+                    (Value::LightUserData(pointer), Some(text)) => {
+                        context(&pointer).logged.push(text)
+                    }
+                    // `backend.debug(text)`: both shipped scripts log this way, without naming the
+                    // context - so there is nothing per-connection to attach it to, and it goes to the
+                    // process's own log, which is where a diagnostic belongs when the script did not
+                    // say which connection it was about.
+                    (Value::String(text), _) => {
+                        eprintln!("[lua] {}", String::from_utf8_lossy(&text.as_bytes()));
+                    }
+                    (other, _) => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "backend.debug was given {other:?}"
+                        )))
+                    }
+                }
                 Ok(())
             })
             .map_err(error)?,
@@ -451,36 +517,431 @@ fn backend_functions(vm: &Vm) -> Result<Vec<(&'static str, mlua::Function)>, Str
     ])
 }
 
-/// The `network` module: the four byte-order helpers §3.5 lists, which are unambiguous.
+/// The `network` module: the four byte-order helpers §3.5 lists.
+///
+/// `htons`/`htonl` return a **two- or four-byte string**, not a number, and the author's own
+/// `trojan-backend.lua` is the evidence: it builds its head by concatenation (`res .. htons(port) ..`),
+/// and a number there would be appended as its decimal digits - which is exactly what happened before
+/// this was fixed, turning port 443 into the five bytes `"47873"`. `ntohs`/`ntohl` go the other way: a
+/// wire value in, an integer out. A number is still accepted by the `n` forms, because "read a number off
+/// the wire and swap it" is the same operation.
 fn network_functions(vm: &Vm) -> Result<Vec<(&'static str, mlua::Function)>, String> {
     let error = |e: mlua::Error| e.to_string();
     Ok(vec![
         (
             "htons",
-            vm.create_function(|_, value: i64| Ok(((value as u16).to_be() as i64) & 0xffff))
+            vm.create_function(|vm, value: i64| vm.create_string((value as u16).to_be_bytes()))
                 .map_err(error)?,
         ),
         (
             "htonl",
-            vm.create_function(|_, value: i64| Ok(((value as u32).to_be() as i64) & 0xffff_ffff))
+            vm.create_function(|vm, value: i64| vm.create_string((value as u32).to_be_bytes()))
                 .map_err(error)?,
         ),
         (
             "ntohs",
-            vm.create_function(|_, value: i64| Ok(((value as u16).to_be() as i64) & 0xffff))
+            vm.create_function(|_, value: Value| Ok(from_wire(&value, 2)))
                 .map_err(error)?,
         ),
         (
             "ntohl",
-            vm.create_function(|_, value: i64| Ok(((value as u32).to_be() as i64) & 0xffff_ffff))
+            vm.create_function(|_, value: Value| Ok(from_wire(&value, 4)))
                 .map_err(error)?,
         ),
     ])
 }
 
+/// A big-endian integer read off the wire: `width` bytes from a string, or the byte-swapped value of a
+/// number. Shorter input than `width` is taken as zero-extended rather than refused, because a script
+/// that passes the wrong width has a bug it will see immediately.
+fn from_wire(value: &Value, width: usize) -> i64 {
+    // The two input shapes mean different things, and only one of them is a swap: a *string* is already
+    // in network order, so reading it big-endian is the whole operation (`ntohs("\x00\x50")` is 80); a
+    // *number* is a host value someone wants swapped (`ntohs(0x0050)` is 0x5000). Treating them the same
+    // way round would collapse a round trip into a no-op. Short input is zero-extended rather than
+    // refused: a script passing the wrong width has a bug it will see immediately.
+    let mut bytes = [0u8; 4];
+    let number = match value {
+        Value::String(text) => {
+            for (index, byte) in text.as_bytes().iter().take(width).enumerate() {
+                bytes[index] = *byte;
+            }
+            let raw = u32::from_be_bytes(bytes);
+            // Read at the field's own width: a two-byte value sitting in the *high* half of a u32 is not
+            // the number those two bytes mean.
+            return match width {
+                2 => u16::from_be_bytes([bytes[0], bytes[1]]) as i64,
+                _ => raw as i64,
+            };
+        }
+        Value::Integer(value) => *value as u32,
+        Value::Number(value) => *value as u32,
+        _ => 0,
+    };
+    match width {
+        2 => ((number as u16).to_be()) as i64,
+        _ => (number.to_be()) as i64,
+    }
+}
+
+/// `http`: the seven methods §9 read out of the binary, and the check it makes around them.
+///
+/// The method strings carry their trailing space in the binary (`"GET "`, `"POST "`, ...), which is why
+/// they are written that way here: matching `"GET"` and then looking for a space would also accept
+/// `"GETTING"`. After the method it requires a request target, whitespace, and `HTTP/1.0` or `HTTP/1.1`
+/// followed by CRLF - so this answers exactly one question and does not look at the body.
+const HTTP_METHODS: [&str; 7] = [
+    "GET ", "POST ", "HEAD ", "OPTIONS ", "TRACE ", "PUT ", "DELETE ",
+];
+
+/// Whether `line` is an HTTP/1.x request line, the way the engine's `is_http_request` decides it.
+pub fn is_http_request(line: &[u8]) -> bool {
+    let Some(method) = HTTP_METHODS
+        .iter()
+        .find(|method| line.starts_with(method.as_bytes()))
+    else {
+        return false;
+    };
+    let mut at = method.len();
+    // The request target: at least one byte that is not a space.
+    let target = at;
+    while at < line.len() && line[at] != b' ' {
+        at += 1;
+    }
+    if at == target || at == line.len() {
+        return false;
+    }
+    // Whitespace, then the version and the CRLF that ends the line.
+    while at < line.len() && line[at] == b' ' {
+        at += 1;
+    }
+    let rest = &line[at..];
+    rest.starts_with(b"HTTP/1.0\r\n") || rest.starts_with(b"HTTP/1.1\r\n")
+}
+
+fn http_functions(vm: &Vm) -> Result<Vec<(&'static str, mlua::Function)>, String> {
+    let error = |e: mlua::Error| e.to_string();
+    Ok(vec![(
+        "is_http_request",
+        vm.create_function(|_, text: mlua::LuaString| Ok(is_http_request(&text.as_bytes())))
+            .map_err(error)?,
+    )])
+}
+
+/// The digest half of LuaCrypto, which is the half the shipped scripts use.
+///
+/// `trojan-backend.lua` builds its head from `crypto.digest.new('SHA224')`; nothing in the appex reaches
+/// for the rest of LuaCrypto (encrypt/decrypt/sign/verify/hmac/pkey/x509/rand), and those would mean
+/// carrying an OpenSSL-shaped surface - the same trade this project already declined for REALITY. What
+/// is here is `digest.new(name)` returning an object with `update` and `final`, which is the shape the
+/// script uses; `final` returns the raw digest, which is what LuaCrypto documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Digest {
+    Md5,
+    Sha1,
+    Sha224,
+    Sha256,
+    Sha512,
+}
+
+impl Digest {
+    pub fn by_name(name: &str) -> Option<Digest> {
+        match name.trim().to_ascii_uppercase().replace('-', "").as_str() {
+            "MD5" => Some(Digest::Md5),
+            "SHA1" => Some(Digest::Sha1),
+            "SHA224" => Some(Digest::Sha224),
+            "SHA256" => Some(Digest::Sha256),
+            "SHA512" => Some(Digest::Sha512),
+            _ => None,
+        }
+    }
+
+    pub fn hasher(self) -> Hasher {
+        // One import covers all five: every RustCrypto hash here implements the same `Digest` trait,
+        // which is where `new` comes from.
+        use sha2::Digest as _;
+        match self {
+            Digest::Md5 => Hasher::Md5(md5::Md5::new()),
+            Digest::Sha1 => Hasher::Sha1(sha1::Sha1::new()),
+            Digest::Sha224 => Hasher::Sha224(sha2::Sha224::new()),
+            Digest::Sha256 => Hasher::Sha256(sha2::Sha256::new()),
+            Digest::Sha512 => Hasher::Sha512(sha2::Sha512::new()),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Digest::Md5 => "MD5",
+            Digest::Sha1 => "SHA1",
+            Digest::Sha224 => "SHA224",
+            Digest::Sha256 => "SHA256",
+            Digest::Sha512 => "SHA512",
+        }
+    }
+}
+
+/// A digest in progress. The five the scripts could name, and the crates this tree already has them in.
+pub enum Hasher {
+    Md5(md5::Md5),
+    Sha1(sha1::Sha1),
+    Sha224(sha2::Sha224),
+    Sha256(sha2::Sha256),
+    Sha512(sha2::Sha512),
+}
+
+impl Hasher {
+    pub fn update(&mut self, data: &[u8]) {
+        use sha2::Digest as _;
+        match self {
+            Hasher::Md5(hasher) => hasher.update(data),
+            Hasher::Sha1(hasher) => hasher.update(data),
+            Hasher::Sha224(hasher) => hasher.update(data),
+            Hasher::Sha256(hasher) => hasher.update(data),
+            Hasher::Sha512(hasher) => hasher.update(data),
+        }
+    }
+
+    /// Consume the digest, which is what `final` does in LuaCrypto: the object afterwards is spent.
+    pub fn finalize(self) -> Vec<u8> {
+        use sha2::Digest as _;
+        match self {
+            Hasher::Md5(hasher) => hasher.finalize().to_vec(),
+            Hasher::Sha1(hasher) => hasher.finalize().to_vec(),
+            Hasher::Sha224(hasher) => hasher.finalize().to_vec(),
+            Hasher::Sha256(hasher) => hasher.finalize().to_vec(),
+            Hasher::Sha512(hasher) => hasher.finalize().to_vec(),
+        }
+    }
+}
+
+/// The members of `crypto.digest`, set on the table `crypto.digest` will be.
+fn crypto_functions(vm: &Vm, digest: &Table) -> Result<(), String> {
+    let error = |e: mlua::Error| e.to_string();
+    let list = vm
+        .create_function(|vm, ()| {
+            let names = vm.create_table()?;
+            for (index, digest) in [
+                Digest::Md5,
+                Digest::Sha1,
+                Digest::Sha224,
+                Digest::Sha256,
+                Digest::Sha512,
+            ]
+            .iter()
+            .enumerate()
+            {
+                names.set(index + 1, digest.name())?;
+            }
+            Ok(names)
+        })
+        .map_err(error)?;
+
+    let new_digest = vm
+        .create_function(|vm, name: String| {
+            let digest = Digest::by_name(&name)
+                .ok_or_else(|| mlua::Error::RuntimeError(format!("no digest named {name:?}")))?;
+            // `crypto.digest.new` hands back an *object* with methods, and the script keeps it across
+            // calls (`sha224:update(..)` then `sha224:final()`), so the state lives behind a mutex the
+            // closures share rather than in a Lua value.
+            let state = std::sync::Arc::new(std::sync::Mutex::new(Some(digest.hasher())));
+            let object = vm.create_table()?;
+            let updater = std::sync::Arc::clone(&state);
+            object.set(
+                "update",
+                vm.create_function(move |_, (_this, data): (mlua::Value, mlua::LuaString)| {
+                    let mut held = updater.lock().expect("the digest");
+                    let hasher = held.as_mut().ok_or_else(|| {
+                        mlua::Error::RuntimeError("final() was already called".into())
+                    })?;
+                    hasher.update(&data.as_bytes());
+                    Ok(())
+                })?,
+            )?;
+            let finisher = std::sync::Arc::clone(&state);
+            object.set(
+                "final",
+                vm.create_function(move |vm, _this: mlua::Value| {
+                    let mut held = finisher.lock().expect("the digest");
+                    let hasher = held.take().ok_or_else(|| {
+                        mlua::Error::RuntimeError("final() was already called".into())
+                    })?;
+                    vm.create_string(hasher.finalize())
+                })?,
+            )?;
+            Ok(object)
+        })
+        .map_err(error)?;
+
+    digest.set("new", new_digest).map_err(error)?;
+    digest.set("list", list).map_err(error)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The appex that ships the author's own scripts. It is a vendor artifact rather than part of this
+    /// tree, so a test that needs it says so and returns instead of failing: what it is for is running a
+    /// script *nobody here wrote*, which is the only way to check this layer's contract.
+    const APPEX: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../unpacked/Payload/Shadowrocket.app/PlugIns/PacketTunnel.appex"
+    );
+
+    fn appex_script(name: &str) -> Option<String> {
+        let path = format!("{APPEX}/{name}");
+        std::path::Path::new(&path).exists().then_some(path)
+    }
+
+    /// `is_http_request` and nothing else: the seven methods the binary carries (with their trailing
+    /// spaces), a request target, whitespace, and `HTTP/1.0`/`HTTP/1.1` plus CRLF.
+    #[test]
+    fn the_http_module_only_answers_whether_a_line_is_a_request() {
+        for method in ["GET", "POST", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"] {
+            let line = format!("{method} /index.html HTTP/1.1\r\n");
+            assert!(is_http_request(line.as_bytes()), "{method}");
+        }
+        assert!(is_http_request(b"GET / HTTP/1.0\r\n"));
+        for bad in [
+            &b"GETTING / HTTP/1.1\r\n"[..], // the method strings carry their space
+            b"connect example.com:443 HTTP/1.1\r\n",
+            b"GET / HTTP/2\r\n",
+            b"GET /HTTP/1.1\r\n", // no whitespace after the target
+            b"GET  HTTP/1.1\r\n", // no target at all
+            b"GET / HTTP/1.1\n",  // not CRLF
+            b"",
+        ] {
+            assert!(!is_http_request(bad), "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// The `crypto` module, against a published vector rather than against itself: FIPS 180-4's
+    /// SHA-224 of `abc`. It goes through the same path a script uses - `crypto.digest.new`, `update`,
+    /// `final` - because the point is the binding, not the hash.
+    #[test]
+    fn the_crypto_module_hashes_through_the_path_a_script_uses() {
+        let path = script(
+            "crypto",
+            "local digest = crypto.digest\n\
+             local d = digest.new('SHA224')\n\
+             d:update('a')\n\
+             d:update('bc')\n\
+             local sum = d:final()\n\
+             function wa_lua_check(ctx, buf)\n\
+               return 0, sum\n\
+             end\n",
+        );
+        let mut script = Script::load(&path, "u", "p", "m").expect("load");
+        let mut context = Context::naming("example.com", 443, "u");
+        let reply = script
+            .call("wa_lua_check", &mut context, b"")
+            .expect("call");
+        let got: String = match reply.data {
+            Returned::Changed(bytes) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+            Returned::Same => panic!("the script returned the input it was given"),
+        };
+        assert_eq!(
+            got,
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+    }
+
+    /// The engine's own `trojan-backend.lua`, loaded and driven hook by hook.
+    ///
+    /// This is the contract test the layer did not have, and it is the reason `require` had to be fixed:
+    /// the script opens with `require 'backend'`, `require 'network'` and `require 'http'`, and uses
+    /// `crypto` as a global. The head it writes is asserted byte for byte, with the hash taken from the
+    /// same published vector as above.
+    #[test]
+    fn the_author_s_trojan_script_writes_the_head_it_is_supposed_to() {
+        let Some(path) = appex_script("trojan-backend.lua") else {
+            return;
+        };
+        let mut script = Script::load(&path, "user", "abc", "sha224").expect("the script loads");
+        let mut context = Context::naming("example.com", 443, "a-uuid");
+
+        // `wa_lua_on_flags_cb` returns 0x01, which is SUPPORT.TLS: this script expects the transport to
+        // be TLS, and the caller is what has to provide it.
+        let flags = script
+            .call("wa_lua_on_flags_cb", &mut context, b"")
+            .expect("flags");
+        assert_eq!(flags.code, support::TLS);
+
+        // And the head: the digest, the marker, the address type, the name, the port, the marker.
+        let done = script
+            .call("wa_lua_on_handshake_cb", &mut context, b"")
+            .expect("handshake");
+        assert_eq!(done.code, 1, "true: the head is the whole handshake");
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[
+            0x23, 0x09, 0x7d, 0x22, 0x34, 0x05, 0xd8, 0x22, 0x86, 0x42, 0xa4, 0x77, 0xbd, 0xa2,
+            0x55, 0xb3, 0x2a, 0xad, 0xbc, 0xe4, 0xbd, 0xa0, 0xb3, 0xf7, 0xe3, 0x6c, 0x9d, 0xa7,
+        ]);
+        expected.extend_from_slice(&[0x0d, 0x0a, 0x01, address::DOMAIN as u8]);
+        expected.push(11);
+        expected.extend_from_slice(b"example.com");
+        expected.extend_from_slice(&[0x01, 0xbb]);
+        expected.extend_from_slice(&[0x0d, 0x0a]);
+        assert_eq!(context.written, expected);
+
+        // A close hook exists and frees the context, which is the fifth hook the scripts define.
+        let closed = script
+            .call("wa_lua_on_close_cb", &mut context, b"")
+            .expect("close");
+        assert_eq!(closed.code, result::SUCCESS);
+    }
+
+    /// The other shipped script, which is the one that exercises the read side: it writes a CONNECT, eats
+    /// the response header, and then says what to do with everything after it.
+    #[test]
+    fn the_author_s_http_script_drives_a_connect_and_then_passes_bytes_through() {
+        let Some(path) = appex_script("http-backend.lua") else {
+            return;
+        };
+        let mut script = Script::load(&path, "", "", "").expect("the script loads");
+        let mut context = Context::naming("example.com", 443, "a-uuid");
+
+        let done = script
+            .call("wa_lua_on_handshake_cb", &mut context, b"")
+            .expect("handshake");
+        assert_eq!(done.code, 0, "false: the response has not arrived yet");
+        assert_eq!(
+            context.written,
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Connection: \
+              Keep-Alive\r\n\r\n"
+        );
+
+        // The response header arrives: the script consumes it and says the handshake is still going.
+        let header = script
+            .call(
+                "wa_lua_on_read_cb",
+                &mut context,
+                b"HTTP/1.1 200 Connection established\r\n\r\n",
+            )
+            .expect("read");
+        assert_eq!(header.code, result::HANDSHAKE);
+        let done = script
+            .call("wa_lua_on_handshake_cb", &mut context, b"")
+            .expect("handshake again");
+        assert_eq!(done.code, 1, "true, now that the header has been seen");
+
+        // After that the bytes are the caller's: `DIRECT` and the buffer it was handed.
+        let body = script
+            .call("wa_lua_on_read_cb", &mut context, b"a body")
+            .expect("read");
+        assert_eq!(body.code, result::DIRECT);
+        assert_eq!(
+            body.data,
+            Returned::Same,
+            "the script passes it straight back"
+        );
+        let written = script
+            .call("wa_lua_on_write_cb", &mut context, b"request bytes")
+            .expect("write");
+        assert_eq!(written.code, result::DIRECT);
+        assert_eq!(written.data, Returned::Same);
+    }
 
     /// Write a script to a temp file, so the loader is exercised rather than the parser.
     fn script(name: &str, body: &str) -> String {
@@ -613,16 +1074,22 @@ mod tests {
                local n = network.htons(80)\n\
                local l = network.htonl(16909060)\n\
                local back = network.ntohs(n)\n\
-               return backend.RESULT.SUCCESS, string.format('%d %d %d', n, l, back)\n\
+               local same = (n == string.char(0x00, 0x50)) and 'yes' or 'no'\n\
+               return backend.RESULT.SUCCESS,\n\
+                 string.format('%d %d %d %d %s', #n, #l, back, network.ntohl(l), same)\n\
              end\n",
         );
         let mut script = Script::load(&path, "u", "p", "m").expect("load");
         let mut context = Context::naming("example.test", 443, "uid-6");
         let reply = script.call("order", &mut context, b"").expect("call");
-        // 80 is 0x0050, which is 0x5000 read the other way; 16909060 is 0x01020304, which is 0x04030201
-        // - 67305985 - read the other way. The first version of this expected the unswapped value and was
-        // wrong about the code rather than the other way round.
-        assert_eq!(reply.data, Returned::Changed(b"20480 67305985 80".to_vec()));
+        // `htons`/`htonl` hand back *bytes* - two and four of them - because that is what a script can
+        // concatenate into a head, which is how `trojan-backend.lua` uses them. `ntohs`/`ntohl` are the
+        // other direction: a wire value in, the integer out, so 80 goes out as 00 50 and comes back as
+        // 80. This test asserted numbers in both directions until the author's script settled it.
+        assert_eq!(
+            reply.data,
+            Returned::Changed(b"2 4 80 16909060 yes".to_vec())
+        );
     }
 
     /// A method the script does not have is an error, which is what the engine reports rather than
@@ -652,17 +1119,20 @@ mod tests {
     /// A script that asks for one of the modules this kernel does not register fails loudly on a nil,
     /// which is the honest half of not having it.
     #[test]
-    fn the_modules_that_are_not_here_fail_loudly() {
+    fn the_half_of_crypto_that_is_not_here_fails_loudly() {
+        // LuaCrypto also carries encrypt/decrypt/sign/verify/hmac/pkey/x509 over OpenSSL, and this tree
+        // does not: the digest half is what the shipped scripts use. The point of this test is that the
+        // absent half fails where it is called instead of looking like it worked.
         let path = script(
             "nocrpyto",
-            "function use(self, data)\n  return 0, crypto.bytes(data)\nend\n",
+            "function use(self, data)\n  return 0, crypto.pkey(data)\nend\n",
         );
         let mut script = Script::load(&path, "u", "p", "m").expect("load");
         let mut context = Context::naming("example.test", 443, "uid-8");
         let e = script
             .call("use", &mut context, b"x")
-            .expect_err("crypto is not registered");
-        assert!(e.contains("crypto"), "got: {e}");
+            .expect_err("crypto.pkey is not registered");
+        assert!(e.contains("pkey"), "got: {e}");
     }
 
     /// A script that does not compile is refused at load, with the file named.
