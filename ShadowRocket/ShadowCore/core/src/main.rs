@@ -38,6 +38,7 @@ mod udp;
 mod udp_entry;
 mod udp_packet;
 mod udp_relay;
+mod uot;
 mod usage;
 mod vless;
 mod vmess;

@@ -194,3 +194,53 @@ hosts 是纯 ObjC 的 `DLWDomainTrie`：`insertDomain:data:head:` 小写化、`*
 **置信度**：帧头/KDF/AEAD/布局 = 确证；ML-KEM/X25519 原语的具体函数 = 推断（高，依据尺寸与帧长）。
 
 *本节三处（§5/§6/§7）来自第二次以「只读、只汇报」为约束的 IDA 取证任务（同一 MCP，`py_eval`/`decompile`/`xrefs_to`）。*
+
+---
+
+## 8. UDP-over-TCP：三套帧（PORT_SPEC 只记到地址串，这里把线格式补齐）
+
+`-[DLWUoTBackend …]` · `-[DLWUoTPacketParser forwardBuffer:payload:]` @0x100110ECC · `parseWithBytes:length:` @0x100111158 · `sub_1000C1CF4`(v1 地址) · `sub_1000C1C14`(v2 首帧地址) · `-[DLWSSBackend handshakeBuffer:]` @0x1001BC858 · `-[DLWAnyTLSBackend backendHandshake]` @0x1001A3C60 · `-[DLWVmessBackend backendXUDPPacketWithBuffer:data:]` @0x1000D0D50 · `parseXUDPBuffer:length:` @0x1000CE004
+
+### 8.1 怎么要 UoT：换地址、端口写 0
+
+`datagram` 模式下，握手里的目标地址换成魔名：`sp.udp-over-tcp.arpa`（v1）或 `sp.v2.udp-over-tcp.arpa`（v2），**端口写 0**（`sub_1000C1BA8(&addr, magic, 0)`）。版本来自节点自己的设置：`isUoTVersion2 = isDatagram && server.uot == 2`。分散点：SS 会判 `isUoTVersion2` 选串；**AnyTLS 恒选 v2**（不判）；VMess/VLESS 的 datagram 走另一套（XUDP，见 8.4）。
+
+### 8.2 v1（每一帧都带地址）
+
+```
+[type][address][port u16 BE][length u16 BE][payload]
+  type：0 = IPv4（4B）、1 = IPv6（16B）、2 = 域名（先 u8 长度）
+```
+
+⚠️ **type 的 0/1/2 不是 SOCKS5 的 1/4/3**，照 SOCKS5 写会当场错。**[确证]**
+
+### 8.3 v2（首帧带一次地址，之后只有长度）
+
+```
+首帧：\x01 [ATYP][address][port u16 BE]   后接 [u16 BE length][payload]
+之后：        [u16 BE length][payload]      — 地址不再重复
+```
+
+**收发不对称**：发侧首帧带地址（`\x01` + SOCKS5 形式），收侧从**裸长度**开始切帧（`parseWithBytes:length:` 的 state0/1 拼 `u16 BE`）。发/读不能共用同一个编解码器。**[确证：布局与分派；首帧方向为高置信推测]**
+
+### 8.4 XUDP（VMess/VLESS 的 datagram，**与 Xray 逐字节一致**）
+
+```
+[u16 BE metaLen][u16 MuxSessID=0x0000][u8 status][u8 option=1][u8 UDP=2]
+[u16 BE port][ATYP][address]                 ← 注意：端口在地址之前
+[u64 BE globalId]                            ← 仅 status==1（New）帧
+[u16 BE dataLen][payload]
+status：1 New / 2 Keep / 3（收到）/ 4 KeepAlive；metaLen 上限 0x200
+```
+
+**对照：`github.com/XTLS/Xray-core/common/xudp/xudp.go` 逐字节一致**（`PortThenAddress()`、`{0,0}` MuxID、status 集合、仅 New 带 GlobalID、`l=Len()-2` 回填）。Xray 读端 `default: io.EOF` 只收 Keep/KeepAlive，所以本二进制的读状态机不跳那 8 字节 globalId 是对的（New 只在 C→S）。**[确证]**
+
+### 8.5 挂载范围与边界
+
+- UoT（v1/v2）挂在 **SS / AnyTLS / HTTP2** 的 datagram 模式（三者都继承 `DLWUoTBackend`）；XUDP 挂在 **VMess/VLESS**（`supportsXudp` = `udp==3 && type∈{VLESS,Vmess}`）。
+- **每会话一条 TCP 流**，没有 streamId 多路复用（只有 XUDP 带那个固定为 0 的 16-bit Mux Session ID）。
+- 当时查不到的：v1 头（0/1/2）的公开规范；`common/uot/uot.go` 已 404。引擎里另有 `isTrustTunnel` 分支（固定 36B 头、data@+37）未展开。
+
+**状态**：帧层已在 ShadowCore 实现（`core/src/uot.rs`：v1/v2 的写与读 + `Writer` 的首帧状态机，4 条单测钉字节布局、v2 的不对称、类型与长度拒绝）；**接进 UDP 数据面（每流一条 UoT 流 + fd 注册）尚未做**，所以现在“规则要求走代理的 UDP”仍是明确拒绝。
+
+*本节来自第三次以「只读、只汇报」为约束的 IDA 取证任务。*

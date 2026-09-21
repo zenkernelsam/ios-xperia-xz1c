@@ -85,7 +85,9 @@
   ⚠️ mux：**帧层已实现**（`core/src/mux.rs`：8 字节小端头 + 五个命令 + `UPD` 的 `[u32 consumed][u32 window=0x200000]`，6 条单测含字节级布局、部分帧等待、版本/命令/长度不合法就拒、以及“Gost 的 `wrapPayload` 不是 smux”那条陷阱）；**承载层（KCP + snappy）未做，所以它还没有调用方** —— 不把它当成可用的 mux 会话。连接池仍未做。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
-  ⚠️ 中继形态的 UDP（`backendXUDPPacket`）与 UoT 未做。
+  ⚠️ 中继形态的 UDP：**帧层已实现**（`core/src/uot.rs`：UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
+  `analysis/FORMATS_RECOVERED.md` §8——顺带挖到 **XUDP 与 Xray 的 `common/xudp` 逐字节一致**）；
+  **接进 UDP 数据面（每流一条 UoT 流 + 把它注册进 poll 集）尚未做** —— 所以“规则要求走代理的 UDP”现在仍是明确拒绝。UoT 的另一半未做。
 - **U7 控制通道**：UDP + JSON message（对应 §3.3）。
   ✅ JSON 信封 + 三项校验 + 四个 action（`stats.read` 等）+ §6.25 的四个字节计数器。
   ✅ **信道加密已实现**（IDA 挖清后）：`DLWENC1` + 16B 随机 iv + AES-256-CBC/PKCS7 + 设备 32B 密钥
