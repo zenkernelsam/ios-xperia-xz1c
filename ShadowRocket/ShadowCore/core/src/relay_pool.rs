@@ -13,13 +13,13 @@
 //! queue, and polling even when the relay about to be advanced was already known
 //! to be ready. Two of those three are now gone - the queue is gated by an atomic
 //! count instead of a lock per pass, and the wakeup socket is drained only when
-//! `poll` reports that descriptor - and the same head-to-head now reads **1.01 /
-//! 1.00** (one run) and **1.07 / 0.85** (another, noisier), i.e. par rather than
-//! behind, with a visibly smaller round-to-round spread. Par is not a reason to
-//! move the default: the pool's own claim is about connection counts well above
-//! the sixteen measured here, and that point cannot be judged yet because the
-//! benchmark's fixture breaks at sixty-four (it panics with `ConnectionReset` /
-//! `BrokenPipe`, so the harness, not the pool, is the thing to fix first).
+//! `poll` reports that descriptor - and the same head-to-head now reads **1.01 / 1.00**,
+//! **1.07 / 0.85** and **1.16 / 1.03 / 1.03** across runs, i.e. par rather than behind, with a
+//! visibly smaller round-to-round spread. The sixty-four connection point - where this shape's
+//! claim actually lives - is now measured too: **1.03** (pool 550-702 MB/s against pipe 485-620),
+//! so the claim is *not* confirmed. The pool does not win above sixteen; it stops losing, and it is
+//! steadier. Par is therefore not a reason to move the default, and flipping it on a criterion that
+//! is merely met would repeat the mistake the polarity bug was (see `enabled_from`).
 //! Unset, the per-connection loop stays; `SHADOWCORE_RELAY_POOL=1` reaches this
 //! one.
 //!
@@ -642,10 +642,15 @@ mod tests {
                     .unwrap();
                 }
                 None => relay_threads.push(thread::spawn(move || {
-                    let _ = poll_pipe(
+                    // Reported rather than swallowed: a pair the relay refuses closes both sockets at
+                    // once, which the far ends see as `BrokenPipe` - a failure that looks like the
+                    // fixture until the reason is printed.
+                    if let Err(e) = poll_pipe(
                         Box::new(TcpStreamBox(client_side)),
                         Box::new(TcpStreamBox(origin_side)),
-                    );
+                    ) {
+                        eprintln!("[relay] poll_pipe stopped early: {e}");
+                    }
                 })),
             }
             far.push((client_far, origin_far));
@@ -661,7 +666,12 @@ mod tests {
                 let mut left = size;
                 while left > 0 {
                     let n = left.min(chunk.len());
-                    w.write_all(&chunk[..n]).unwrap();
+                    // Say which connection and how much was left: a `BrokenPipe` here means the
+                    // relay end is gone, and with the count it is possible to tell one wedged pair
+                    // from a limit that hits every pair at once.
+                    if let Err(e) = w.write_all(&chunk[..n]) {
+                        panic!("writer: {e} after {} of {size} bytes", size - left);
+                    }
                     left -= n;
                 }
                 w.shutdown(Shutdown::Write).unwrap();
@@ -696,6 +706,33 @@ mod tests {
         (conns * size) as f64 / 1048576.0 / elapsed
     }
 
+    /// Raise this process's descriptor limit before a large arm.
+    ///
+    /// The fixture needs four sockets per connection - the relay's two ends plus the two far ends
+    /// the bench writes to and reads from - so sixty-four connections ask for more descriptors than
+    /// the 256 a process gets by default. Without this the run breaks at that count instead of
+    /// measuring it (a socket that cannot be made, or a writer whose relay end is already gone), and
+    /// the pool would be judged at the one count where its claim does not live.
+    #[cfg(unix)]
+    fn raise_fd_limit() {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls read/write one `rlimit` of two integers, and the soft limit is only
+        // ever raised towards the hard limit the process already has.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+                return;
+            }
+            let want = 4096u64.min(lim.rlim_max);
+            if lim.rlim_cur < want {
+                lim.rlim_cur = want;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+            }
+        }
+    }
+
     fn median(xs: &[f64]) -> f64 {
         let mut v = xs.to_vec();
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -728,15 +765,20 @@ mod tests {
         const ROUNDS: usize = 5;
         let workers = default_workers();
         println!(
-            "[relay] {} MiB per connection, {ROUNDS} rounds, {workers} workers",
-            SIZE / 1048576
+            "[relay] {} MiB per connection, {ROUNDS} rounds, {workers} workers (the highest count uses {} MiB each, so the VM's buffer pool can hold it)",
+            SIZE / 1048576,
+            SIZE / 8 / 1048576
         );
 
-        // One and sixteen only. Sixty-four was added to see where the pool's claim actually lives, and
-        // the fixture itself broke there: the client threads panicked with `ConnectionReset` /
-        // `BrokenPipe`, i.e. this harness (which joins every writer) does not survive that many pairs.
-        // Fixing that is the prerequisite for judging the pool above sixteen connections.
-        for conns in [1usize, 16] {
+        // One, sixteen and sixty-four. The first two are what the three-way benchmark measures and
+        // what the per-pass fixed costs used to decide; sixty-four is where a thread per connection
+        // should start to cost more than a shared loop, which is the claim the pool rests on, so it
+        // is measured rather than asserted. It needs the descriptor limit raised first (see
+        // `raise_fd_limit`), and the earlier "the fixture breaks there" turned out to be exactly
+        // that limit rather than anything about either shape.
+        #[cfg(unix)]
+        raise_fd_limit();
+        for conns in [1usize, 16, 64] {
             let (mut pipe, mut pool) = (Vec::new(), Vec::new());
             for round in 0..ROUNDS {
                 // Whichever arm runs first is the one that eats a load spike,
@@ -747,7 +789,13 @@ mod tests {
                     [Shape::Pool, Shape::Pipe]
                 };
                 for shape in order {
-                    let mbps = drive(shape, conns, SIZE);
+                    // A smaller payload at the highest count. Eight MiB per connection asks for 512 MiB
+                    // of socket buffering in flight, and on this machine `write_all` fails with
+                    // `ENOBUFS (55)` before that arm finishes - the VM's buffer pool, not the relay.
+                    // One MiB each keeps the shape being compared (many connections, one stream each)
+                    // with an eighth of the buffering, and the ratio is taken within a size anyway.
+                    let size = if conns > 16 { SIZE / 8 } else { SIZE };
+                    let mbps = drive(shape, conns, size);
                     println!("  {conns:>2} conns, {shape:?}: {mbps:8.1} MB/s");
                     match shape {
                         Shape::Pipe => pipe.push(mbps),
