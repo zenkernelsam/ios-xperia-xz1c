@@ -766,6 +766,29 @@ base  269 / 303 / 293 MiB/s     cand 258 / 260 / 251 MiB/s   → 中位数 293 �
 
 剩下的可能（未做，有待计数）：把可读性查询改成**每趟一次非阻塞`poll(0)`** —— 它会用 1 个 syscall 换掉 N 个流的白读，因此在 **N 大**时可能为正、N=1 时为负。而 F9 的 bench 正是 1 连接，所以没追。
 
+### 8b-13. 16 连接这点：**判出来了，我们慢 13%、每字节多花 42%**（并存下证据）
+
+同口径（`SIZE_MB=16 RUNS=15 CONNS_LIST=16 PAIR_WITH=Xray`，轮转 + 配对）：
+
+```
+   conns  direct             ShadowCore           Xray                sing-box
+      16   1972.9 +-25.5%    502.1 +-11.6%       543.6 +- 7.9%       461.9 +- 6.9%
+
+paired  ShadowCore / Xray  throughput 0.870 +-0.068  -> RESOLVED   （慢 13%）
+paired  ShadowCore / Xray  CPU/byte   1.424 +-0.131  -> RESOLVED   （每字节多花 42%）
+paired  sing-box   / Xray  throughput 0.863 +-0.086 / CPU 1.253 +-0.151  -> RESOLVED
+```
+
+注：同一轮里我们 1 连接的 CPU/byte 是 0.900（比 Xray 省），16 连接是 1.424（多花 42%）——**每字节 CPU 随并发变差**，而 Xray 相反（1.11 → 0.70）。
+
+**用计数器 + `sample` 找原因（两步都做了，都不支持最初的猜想）**：
+1. `SHADOWCORE_RELAY_STATS` 聚合对比（N=1 vs N=16）：`passes/MiB` 77.9 → 84.4（+8%），而 **`polls/MiB` 1.6 → 12.7（+8×）**——但并不大（~6k 次/s，相比几十万次 read/write 可忽略）；真正变化的是**每连接的常驻开销**（线程 + 私有 8 MiB 栈 + 每流 poll 集）。
+2. 16 连接下 `sample`（2926 样本）：**仍然 80% 在 `poll` 等**（不是 CPU 瓶颈），忙的部分里 **写 socket ~9% + 读 ~3.5% ≈ 2.5 倍于 AEAD 解密（~5%）**——并发下我们的 CPU 主要花在**系统调用**上。
+3. ❗ **“线程数是瓶颈”这个猜想已被否过**：`relay_pool`（共享 poll 集的 worker 池）文档里就有实测——**1 连接慢 19%、16 连接慢 29%**（worker 每趟固定开销：排空唤醒 socket、取提交队列、明知已就绪还要 poll）。所以改池不是答案，这条差点重走。
+
+**当前完整位置（同轮配对口径）**：1 连接 **打平**（0.993，每字节省 10%）；16 连接 **慢 13%、每字节多花 42%**；内存 **4~10× 更小**（2.7~7 MiB vs 29~42）。
+**剩下的是结构性差异**（每连接一线程 vs 共享 netpoller），不是某个可以抹掉的常数；而 **§8b-7/8b-10 两次优化只作用于 SOCKS 入站中继，不碰 TUN 路径**（`tunnel.rs::service()` 早已是“读进目标缓冲、不做二次排队”的形状）——F9 的真机 TUN 数不会因为这两次而变。
+
 ## 9. 已踩过的坑（避免重犯）
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
 - SS `AEAD.Seal` 的 dst 与 plaintext **重叠用法不规范** → 用 `Seal(nil/独立buf,...)`。
