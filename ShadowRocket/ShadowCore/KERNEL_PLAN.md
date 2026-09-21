@@ -76,7 +76,13 @@
   注：那项分析还**改写了**本项目当时对类型位的猜测（不是节点存 1/2 位，而是 key 前缀 + 值低 4 位掩码）。
 - **U5 传输抽象**：Chain/Socket（TLS/mux/HTTP2/连接池/多跳）（对应 §2.9/§6.16）。
   ✅ TLS 包装、HTTP/2 层（帧 + HPACK）、**WebSocket obfs**（RFC 6455，作为 SS 的内层传输）。
-  ⚠️ **mux 的帧格式也已还原**（`analysis/FORMATS_RECOVERED.md`：8 字节头 + 五个命令 + 窗口上限 + KCP/snappy 承载）→ **待实现**；多跳与连接池仍未做。
+  ✅ **多跳已实现**（ID 挖清后，不再是“未记录格式卡住”）：`core/src/backend/front.rs` 是**前置跳**——对代理做标准
+  **SOCKS5 CONNECT**（RFC 1928：`05 01 00` + ATYP + addr + u16 port(BE)）/ **RFC 1929** 口令，或 **HTTP CONNECT**
+  （口令是 `Basic base64(user:pass)`，base64 编码器也就是为此而加）——**逐跳嵌套就是多跳**（引擎的 `DLWChainBackend`）。
+  配置：`proxy=<host>:<port>` / `proxy_type=socks5|http` / `proxy_user=<名>` / `proxy_pass=<密码>`（JSON 名 `front`），
+  随节点描述（`Server.front`）传到每个后端，所有“拨节点”都过 `connect_to_node`（`direct` 故意不过：直连没有节点可达）。
+  验收：7 条单测（两套握手的字节级断言 + 拒绝路径 + base64 已知值 + **两跳端到端**：echo 源 + 两层转发跳，节点设在第二跳）。
+  ⚠️ mux 帧格式已还原但**待实现**；连接池仍未做。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ⚠️ 中继形态的 UDP（`backendXUDPPacket`）与 UoT 未做。

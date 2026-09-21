@@ -153,7 +153,10 @@ fn main() {
         }
     };
 
-    let srv = cfg.servers.first().cloned().unwrap_or_default();
+    let mut srv = cfg.servers.first().cloned().unwrap_or_default();
+    // The front hop travels on the node description, which is where every backend looks for it: the
+    // engine's chain proxy is one setting for all nodes, and this is that shape.
+    srv.front = cfg.front.clone();
     let backend: Arc<dyn backend::Backend> = match backend::Registry::builtin().build_chain(&srv, 0)
     {
         Ok(b) => Arc::from(b),

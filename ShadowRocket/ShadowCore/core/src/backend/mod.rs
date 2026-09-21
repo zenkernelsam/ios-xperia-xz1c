@@ -12,6 +12,7 @@
 //! changes, which is the F7 acceptance.
 
 pub mod direct;
+pub mod front;
 pub mod socks5;
 pub mod ss;
 pub mod trojan;
@@ -79,6 +80,14 @@ pub struct Server {
     /// an ordinary one, and a value that does not parse is refused at build time rather than dropped.
     #[serde(default)]
     pub ech: String,
+    /// The front proxy to reach this node through (`front::Front`), when the configuration names one.
+    ///
+    /// The engine's chain proxy is one setting that applies to every node (`ChainProxy` in its app
+    /// group), and multi-hop is that hop nested - which is why this travels on the node description
+    /// rather than being a layer each backend knows about: a backend asks for the node, and the front is
+    /// what makes it reachable. `direct` ignores it, because a direct connection has no node to reach.
+    #[serde(default)]
+    pub front: Option<front::Front>,
 }
 
 impl Default for Server {
@@ -99,6 +108,7 @@ impl Default for Server {
             obfs_host: String::new(),
             path: String::new(),
             ech: String::new(),
+            front: None,
         }
     }
 }
@@ -117,6 +127,23 @@ pub trait Backend: Send + Sync {
 
 /// Builds a backend from its server description.
 pub type Builder = fn(&Server) -> Result<Box<dyn Backend>, String>;
+
+/// Connect to a node, through the front proxy when the configuration names one.
+///
+/// Every backend that reaches a *node* dials through here, so a configured front is used by all of them
+/// rather than by whichever one remembered. The engine's shape is the same: the chain proxy is a
+/// property of how nodes are reached, and `DLWChainBackend` nests one hop per level.
+pub fn connect_to_node(
+    front: Option<&front::Front>,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    match front {
+        Some(front) => Ok(front.dial(host, port, timeout)?.0),
+        None => connect_within(&format!("{host}:{port}"), timeout),
+    }
+}
 
 /// Connect to `host:port`, giving up after `timeout`.
 ///

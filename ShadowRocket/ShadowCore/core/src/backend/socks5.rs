@@ -122,7 +122,7 @@ fn silent(timeout: Duration, e: io::Error) -> io::Error {
 }
 
 /// Read the greeting's answer: version then the chosen method.
-fn read_method(stream: &mut dyn Stream, timeout: Duration) -> io::Result<u8> {
+pub(crate) fn read_method(stream: &mut dyn Stream, timeout: Duration) -> io::Result<u8> {
     let mut reply = [0u8; 2];
     stream
         .read_exact(&mut reply)
@@ -137,7 +137,7 @@ fn read_method(stream: &mut dyn Stream, timeout: Duration) -> io::Result<u8> {
 }
 
 /// Read RFC 1929's answer: version then a status byte.
-fn read_auth_status(stream: &mut dyn Stream, timeout: Duration) -> io::Result<()> {
+pub(crate) fn read_auth_status(stream: &mut dyn Stream, timeout: Duration) -> io::Result<()> {
     let mut reply = [0u8; 2];
     stream
         .read_exact(&mut reply)
@@ -165,7 +165,7 @@ fn read_auth_status(stream: &mut dyn Stream, timeout: Duration) -> io::Result<()
 ///
 /// The reserved byte is not checked: the RFC reserves it, which means a client that rejected a
 /// non-zero value would break against a node that used it for something.
-fn read_reply(stream: &mut dyn Stream, timeout: Duration) -> io::Result<()> {
+pub(crate) fn read_reply(stream: &mut dyn Stream, timeout: Duration) -> io::Result<()> {
     let mut head = [0u8; 4];
     stream
         .read_exact(&mut head)
@@ -215,6 +215,9 @@ struct Socks5 {
     /// carries a pair, and inventing the other half would be guessing at somebody's node.
     user: Option<String>,
     password: String,
+    /// The hop this node is reached through, when the configuration names one: a SOCKS5 node behind
+    /// another proxy is a chain, and the hop is what makes it reachable at all.
+    front: Option<super::front::Front>,
 }
 
 /// Registry entry: build from a node description.
@@ -250,6 +253,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         port: srv.port,
         user,
         password: srv.password.clone(),
+        front: srv.front.clone(),
     }))
 }
 
@@ -261,8 +265,8 @@ impl Backend for Socks5 {
     fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>> {
         let request =
             connect_request(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let at = format!("{}:{}", self.host, self.port);
-        let tcp = crate::backend::connect_within(&at, timeout)?;
+        let tcp =
+            crate::backend::connect_to_node(self.front.as_ref(), &self.host, self.port, timeout)?;
         tcp.set_nodelay(true).ok();
         // Both allowances are set before the handshake: a node that accepts and then says nothing has
         // to fail here, not pin the flow for as long as the operating system's patience lasts.

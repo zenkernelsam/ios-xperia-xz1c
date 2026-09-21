@@ -48,8 +48,7 @@ fn now_secs() -> i64 {
 /// the relay can hand the stream to a poll loop, which is the same contract the
 /// Trojan backend keeps.
 fn open_socket(srv: &Server, timeout: Duration) -> io::Result<Box<dyn Stream>> {
-    let at = format!("{}:{}", srv.host, srv.port);
-    let tcp = crate::backend::connect_within(&at, timeout)?;
+    let tcp = crate::backend::connect_to_node(srv.front.as_ref(), &srv.host, srv.port, timeout)?;
     tcp.set_nodelay(true).ok();
     // The handshake is completed here, so both timeouts are set first: a node that accepts and then says
     // nothing fails here rather than holding the caller.

@@ -1316,6 +1316,7 @@ mod tests {
                     obfs_host: String::new(),
                     path: String::new(),
                     ech: String::new(),
+                    front: None,
                 })
                 .expect("Shadowsocks backend"),
         );
@@ -1414,6 +1415,7 @@ mod tests {
                             obfs_host: String::new(),
                             path: String::new(),
                             ech: String::new(),
+                            front: None,
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -1576,6 +1578,7 @@ mod tests {
                             obfs_host: String::new(),
                             path: String::new(),
                             ech: String::new(),
+                            front: None,
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -1706,6 +1709,7 @@ mod tests {
                     obfs_host: String::new(),
                     path: String::new(),
                     ech: String::new(),
+                    front: None,
                 })
                 .expect("Shadowsocks backend"),
         );

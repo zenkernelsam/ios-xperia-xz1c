@@ -222,6 +222,10 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 #   tun_unit=3                    # 接口单元；0 = 让系统挑下一个空闲的
 #   tun_control=plain             # 控制通道（§3.3）在本内核里的形态；JSON 名是 "control_plain"
 #   tun_control_key=/path/key     # 信道密钥文件的位置；不写就在配置旁边找 `control.key`（JSON 名 "control_key"）
+#   proxy=1.2.3.4:1080           # 前置跳：所有节点都经由它到达（§2.9 的链）；JSON 名 "front"
+#   proxy_type=socks5            # socks5（默认）/ http；http 用 `CONNECT` + Basic 口令
+#   proxy_user=name              # 前置跳要口令时；`proxy_pass` 是同一行的另一半（multi-hop = 逐层嵌套）
+#   proxy_pass=secret            # JSON 里 front 的字段："kind"/"host"/"port"/"user"/"password"
 #   tun_dns=1.1.1.1:53            # JSON 里 tun 段的字段："address"/"prefix"/"port"/"unit"/"dns"
 #   tun_dns_transport=tcp     # udp（默认）/ tcp / dot / doh / doq；截断应答无论选哪个都会重试到 TCP
 #   # dot / doh / doq 还要两样（缺一就拒绝启动）：证书上的名字，以及要钉住的 CA

@@ -129,6 +129,8 @@ struct Shadowsocks {
     method: String,
     key_len: usize,
     obfs: Option<Obfs>,
+    /// The hop this node is reached through, when the configuration names one.
+    front: Option<super::front::Front>,
 }
 
 /// The obfuscation the node asked for.
@@ -217,6 +219,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         method,
         key_len,
         obfs,
+        front: srv.front.clone(),
     }))
 }
 
@@ -235,8 +238,8 @@ impl Backend for Shadowsocks {
         // Still blocking here: the tunnel switches the socket to non-blocking
         // once the header is on its way, so a slow node does not stall the poll
         // loop during the handshake.
-        let at = format!("{}:{}", self.host, self.port);
-        let tcp = crate::backend::connect_within(&at, timeout)?;
+        let tcp =
+            crate::backend::connect_to_node(self.front.as_ref(), &self.host, self.port, timeout)?;
         tcp.set_nodelay(true).ok();
         tcp.set_write_timeout(Some(timeout)).ok();
         // The WebSocket upgrade reads while the socket is still blocking, so the allowance has to
@@ -633,6 +636,7 @@ mod tests {
             obfs_host: String::new(),
             path: String::new(),
             ech: String::new(),
+            front: None,
         }
     }
 

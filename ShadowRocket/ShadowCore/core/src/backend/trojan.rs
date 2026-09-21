@@ -54,6 +54,8 @@ struct Trojan {
     host: String,
     port: u16,
     password: String,
+    /// The hop this node is reached through, when the configuration names one.
+    front: Option<super::front::Front>,
     /// When set, the request is spoken inside TLS, which is what a real node
     /// expects. The anchor is pinned rather than taken from a bundled root
     /// store, so a self-signed node can be used deliberately.
@@ -100,6 +102,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         host: srv.host.clone(),
         port: srv.port,
         password: srv.password.clone(),
+        front: srv.front.clone(),
         tls,
         ech: srv.ech.clone(),
     }))
@@ -113,8 +116,8 @@ impl Backend for Trojan {
     fn dial(&self, target: &str, timeout: Duration) -> io::Result<Box<dyn Stream>> {
         let head = request_head(&self.password, CMD_CONNECT, target)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let at = format!("{}:{}", self.host, self.port);
-        let stream = crate::backend::connect_within(&at, timeout)?;
+        let stream =
+            crate::backend::connect_to_node(self.front.as_ref(), &self.host, self.port, timeout)?;
         stream.set_nodelay(true).ok();
         // Both timeouts are set before the handshake: a node that accepts and then says nothing must fail
         // here rather than hold the caller until the operating system gives up. `complete_io` reads and
@@ -166,6 +169,7 @@ mod tests {
             obfs_host: String::new(),
             path: String::new(),
             ech: String::new(),
+            front: None,
         }
     }
 

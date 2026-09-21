@@ -129,6 +129,15 @@ pub struct Config {
     /// When set, run as a TUN proxy instead of a listening proxy.
     #[serde(default)]
     pub tun: Option<TunConfig>,
+    /// The front proxy every node is reached through (`proxy=` / `proxy_type=` / `proxy_user=` /
+    /// `proxy_pass=`; JSON: a `front` object).
+    ///
+    /// The engine's chain proxy is one setting for all nodes (`ChainProxy` in its app group), and this
+    /// is that shape: it is not a property of one server, because the point of a front hop is that the
+    /// nodes behind it are otherwise unreachable. Multi-hop is this hop nested; the depth cap is
+    /// [`crate::backend::MAX_DEPTH`]'s, which is the factory's own.
+    #[serde(default)]
+    pub front: Option<crate::backend::front::Front>,
 }
 
 /// One policy group as a config writes it: the spec's `DLWGroup` fields, under its own names.
@@ -166,6 +175,7 @@ impl Default for Config {
             servers: vec![Server::default()],
             groups: Vec::new(),
             tun: None,
+            front: None,
         }
     }
 }
@@ -317,6 +327,52 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .last_mut()
                     .ok_or_else(|| "ech needs a server= line first".to_string())?;
                 s.ech = v.trim().to_string();
+            }
+            // proxy=<host>:<port> - the hop every node is reached through.
+            "proxy" => {
+                let (host, port) = v
+                    .trim()
+                    .rsplit_once(':')
+                    .ok_or_else(|| format!("bad proxy {v:?}: expected host:port"))?;
+                let port: u16 = port
+                    .parse()
+                    .map_err(|_| format!("bad proxy port {port:?}"))?;
+                if host.is_empty() || port == 0 {
+                    return Err(format!("bad proxy {v:?}: expected host:port"));
+                }
+                let mut front = cfg.front.unwrap_or(crate::backend::front::Front {
+                    kind: crate::backend::front::Kind::Socks5,
+                    host: String::new(),
+                    port: 0,
+                    user: None,
+                    password: String::new(),
+                });
+                front.host = host.to_string();
+                front.port = port;
+                cfg.front = Some(front);
+            }
+            // proxy_type=socks5|http - which handshake that hop speaks.
+            "proxy_type" => {
+                let mut front = cfg
+                    .front
+                    .ok_or_else(|| "proxy_type needs a proxy= line first".to_string())?;
+                front.kind = crate::backend::front::Kind::parse(v)?;
+                cfg.front = Some(front);
+            }
+            // proxy_user=<name> / proxy_pass=<password> - the credential the hop wants, if any.
+            "proxy_user" | "proxy_pass" => {
+                let mut front = cfg
+                    .front
+                    .ok_or_else(|| format!("{k} needs a proxy= line first"))?;
+                if k == "proxy_user" {
+                    if v.trim().is_empty() {
+                        return Err("proxy_user needs a name".into());
+                    }
+                    front.user = Some(v.trim().to_string());
+                } else {
+                    front.password = v.to_string();
+                }
+                cfg.front = Some(front);
             }
             // tun=<address>/<prefix>
             "tun" => {
@@ -729,6 +785,7 @@ mod tests {
             groups: Vec::new(),
             listen: "127.0.0.1:1080".into(),
             tun: None,
+            front: None,
             servers: vec![
                 Server::default(),
                 Server {
@@ -747,6 +804,7 @@ mod tests {
                     obfs_host: String::new(),
                     path: String::new(),
                     ech: String::new(),
+                    front: None,
                 },
             ],
         };
