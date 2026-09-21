@@ -98,7 +98,13 @@
   随节点描述（`Server.front`）传到每个后端，所有“拨节点”都过 `connect_to_node`（`direct` 故意不过：直连没有节点可达）。
   验收：7 条单测（两套握手的字节级断言 + 拒绝路径 + base64 已知值 + **两跳端到端**：echo 源 + 两层转发跳，节点设在第二跳）。
   ✅ mux：**帧层已实现**（`core/src/mux.rs`：8 字节小端头 + 五个命令 + `UPD` 的 `[u32 consumed][u32 window=0x200000]`，6 条单测含字节级布局、部分帧等待、版本/命令/长度不合法就拒、以及“Gost 的 `wrapPayload` 不是 smux”那条陷阱）；**承载层已做一半**：`core/src/kcp.rs`（KCP 传输：模式表就是引擎的 fast/normal/fast2/fast3、MTU 与窗口、消息边界；5 条单测含两会话互通与丢包重传）与 `core/src/mux_session.rs`（帧跑在 KCP 上：开流/载荷/FIN/窗口，按流分发；4 条单测含多流并发与丢帧重传）；**snappy 已实现**（`core/src/snappy.rs`，7 条单测）：IDA 取证的 `-[DLWSnappyStreamReader input:length:]` 状态机证明它是 snappy 的 **framed stream**（`[chunkid][u24 LE len][masked crc32c][body]`，`0xff` 标识符无校验和），引擎的 `wroteStreamHeader` 说明标识符一 条流只写一次；所以帧是**包在 snappy 字节流里的**（`mux_session` 的 `inbox` 就是为此而设），`nocomp` 是开关且默认开启（v2ray 的字段含义） —— 不把它当成可用的 mux 会话。
-  ⚠️ **KCP 那个形状仍没有调用方，而且它的对端是 kcptun 不是 Xray**（§8b-37）：`kcp.rs` 用的是
+  ⚠️ **KCP 那个形状仍没有可靠层，但它的段编解码已实现并对过对端**（§8b-38）：`kcp.rs` 用的是
+  ikcp 的线格式（u32 conv、小端），而 Xray/v2ray 的 mKCP 是**另一套** —— 所以新加了
+  `core/src/mkcp.rs`（三 种段的编解码，5 条单测）与 `core/scripts/mkcp-peer`（一个导入
+  `transport/internet/kcp` 的 Go 程序）：interop 段 `=== mkcp segments (peer: Xray's own code) ===`
+  把我们的字节交给 Xray 自己的 `Serialize`/`ReadSegment`，双向都过。**缺的是它下面的可靠层**
+  （发送队列/接收窗口/重传/输出循环/拥塞，即 Xray 的 `kcp.go`/`sending.go`/`receiving.go`）、
+  混淆头（`DLWMkcpObfs`）与 kcptun 的块密码（`DLWKcpBlockCrypt`）。
   ikcp 的线格式（u32 conv、小端），而 Xray/v2ray 的 mKCP 是**另一套**：`[conv u16 BE][cmd][opt]
   [ts u32 BE][number u32 BE][sendingNext u32 BE][len u16 BE][载荷]`（18 字节开销，引擎的
   `DLWMkcpDataSegment` 逐字段相同）。要接 Xray 的 `network=kcp` 得先把 v2ray 那套 KCP 实现出来，

@@ -340,6 +340,37 @@ else
   echo "  SKIP: xray is not installed - VMess/VLESS interop is NOT verified"
 fi
 
+# ---- mKCP: the segment codec, against Xray's own code -----------------------
+#
+# Not a peer over a socket: the peer's *code*. `core/src/mkcp.rs` claims to write
+# v2ray's segment format - `[conv u16 BE][cmd][opt]`, everything after it big endian,
+# eighteen bytes of overhead - and its unit tests check that against bytes written by
+# hand from Xray's source, which is one author reading one file twice.
+# `core/scripts/mkcp-peer` imports `transport/internet/kcp` and answers with the
+# peer's own `Serialize` and `ReadSegment`, so a layout mistake has to survive both.
+echo "[interop] === mkcp segments (peer: Xray's own code) ==="
+if command -v go >/dev/null; then
+  # This script runs from `core` (it cd's to the repo's parent itself), so the peer is a relative path.
+  if ( cd scripts/mkcp-peer && go build -o "$TMP/mkcp-peer" . ) >"$TMP/mkcp-build.log" 2>&1; then
+    if env SHADOWCORE_MKCP_PEER="$TMP/mkcp-peer" \
+           cargo test --quiet -- --ignored --nocapture the_peers_own_code \
+             >"$TMP/mkcp-test.log" 2>&1; then
+      grep -E '^test result' "$TMP/mkcp-test.log" | sed 's/^/  /' || true
+      echo "  PASS: both implementations write the same segments, and each reads the other's"
+    else
+      echo "  FAIL: the mKCP segment codec against Xray's own"
+      cat "$TMP/mkcp-test.log"
+      fail=1
+    fi
+  else
+    echo "  FAIL: the mkcp peer did not build"
+    tail -5 "$TMP/mkcp-build.log"
+    fail=1
+  fi
+else
+  echo "  SKIP: go is not installed - the mKCP codec is NOT verified against the peer's code"
+fi
+
 # ---- U5: mux, one connection for every flow (peer: Xray) ---------------------
 #
 # The mux session is the piece that has no way to check itself: two halves of this

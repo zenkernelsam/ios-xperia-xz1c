@@ -1465,6 +1465,29 @@ Xray 的 mKCP（`streamSettings.network=kcp`）？答案是**不能**，而且�
 即“要 mux 就是拨 magic 名字”这个判据对 v2ray 家族两种问法与 Trojan 的 CONNECT 都成立。
 
 
+### 8b-38. mKCP：先把它段编解码写出来，并拿 Xray 自己的代码对一遍
+
+§8b-37 把 KCP 那两条路摸清了（本内核的 `kcp.rs` 是 ikcp，Xray/v2ray 的 mKCP 是另一套）。这一轮做那条路
+的第一步，也是其中唯一能独立验收的一步：**段编解码**。
+
+新模块 `core/src/mkcp.rs`：Data / Ack / CmdOnly 三种段的 encode 与 parse，常量就是 Xray 的
+（数据 18 字节开销、cmd-only 16、ack 至少 13+4n、一个 ack 最多 128 个编号）。5 条单测里有一条当场
+拓回一个真错：cmd-only 我一开始写成 18（照数据段抄的），而 Xray 的 `CmdOnlySegment.ByteSize` 是
+2+1+1+4+4+4=16——**手写字节的测试就是为这个存在的**。
+
+但“手写期望字节”与“去读 Xray 的源码”是同一个作者做两遍。所以新增 `core/scripts/mkcp-peer`：一个
+导入 `transport/internet/kcp` 的 Go 程序，能 `encode data/ack/cmd ...`（走 Xray 的 `Serialize`）与
+`decode <hex>`（走 Xray 的 `ReadSegment`）；interop 段 `=== mkcp segments (peer: Xray's own code) ===`
+把它编出来并驱动 `mkcp::tests::the_peers_own_code_agrees_with_our_segments`：
+
+- 我们的字节 → Xray 读：“`data 2989 20`”（conv 与总长都对）；
+- Xray 的字节 → 我们读：三种段的字节**完全相同**（不只是能解读），否则“两半各自自洽”也会过。
+
+**这一格能说明什么、不能说明什么**：能说明段层没有歧义了；不能说明 mKCP 可用——它下面还缺可靠层
+（发送队列/接收窗口/重传/输出循环/拥塞，Xray 的 `kcp.go`/`sending.go`/`receiving.go` 就是它的大小），
+以及混淆头 `DLWMkcpObfs`（none/srtp/utp/wechat/dtls）。这些都是下一轮的，计划里写明了。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。

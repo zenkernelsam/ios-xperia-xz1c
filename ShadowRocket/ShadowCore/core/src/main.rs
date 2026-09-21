@@ -23,6 +23,8 @@ mod inbound;
 mod io_util;
 mod kcp;
 mod lua;
+/// mKCP's segments: v2ray's KCP wire format, which is not ikcp's (`crate::kcp`).
+mod mkcp;
 mod mux;
 #[cfg(unix)]
 mod mux_pool;
