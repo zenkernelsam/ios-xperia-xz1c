@@ -135,7 +135,7 @@ pub fn new_message_id() -> String {
 /// not a reply: the engine has nothing to answer to - no id to echo, or an action it cannot name -
 /// and neither has this.
 pub fn handle(data: &[u8], counters: &Counters) -> Result<Vec<u8>, String> {
-    handle_with(data, counters, &World::default())
+    handle_with(data, counters, &mut World::default())
 }
 
 /// What the actions ask about beyond the counters.
@@ -153,7 +153,7 @@ pub struct World<'a> {
     /// with none - which is why an unresolved group is absent from the reply rather than empty in it.
     pub groups: Vec<(String, String)>,
     /// The resolver, which is the tunnel's own when there is a tunnel to ask.
-    pub resolve: Option<&'a Resolver<'a>>,
+    pub resolve: Option<&'a mut Resolver<'a>>,
 }
 
 /// The tunnel's resolver: `(host, prefer ipv6) -> the addresses`.
@@ -161,10 +161,15 @@ pub struct World<'a> {
 /// A trait object rather than a generic, because a caller holds a [`World`] that may or may not have
 /// one and the two actions that use it do not want to be two code paths - and named rather than spelled
 /// out, because the closure is long enough that the linter calls it a type nobody can read.
-pub type Resolver<'a> = dyn Fn(&str, bool) -> Result<Vec<String>, String> + Send + Sync + 'a;
+///
+/// `FnMut` rather than `Fn`: the resolver behind it is the tunnel's own, and that one **caches** - a
+/// lookup is what fills the cache the device answers its own clients from (`dns_tunnel::Resolver`), so
+/// the call is a mutation even though the wire sees only a question. A `Fn` here would have made the
+/// caller hide that behind a lock, which is the same mutation with worse plumbing.
+pub type Resolver<'a> = dyn FnMut(&str, bool) -> Result<Vec<String>, String> + 'a;
 
 /// `handle` with a world, which is what a caller that has groups or a resolver uses.
-pub fn handle_with(data: &[u8], counters: &Counters, world: &World) -> Result<Vec<u8>, String> {
+pub fn handle_with(data: &[u8], counters: &Counters, world: &mut World) -> Result<Vec<u8>, String> {
     let message = Message::parse(data)?;
     if message.version != VERSION {
         return Err(format!(
@@ -183,11 +188,11 @@ pub fn handle_with(data: &[u8], counters: &Counters, world: &World) -> Result<Ve
 
 /// The dispatch table on its own, for a caller with nothing to say about groups or names.
 pub fn dispatch(message: &Message, counters: &Counters) -> Message {
-    dispatch_with(message, counters, &World::default())
+    dispatch_with(message, counters, &mut World::default())
 }
 
 /// The dispatch table, with the engine's own answer to an action it does not handle.
-pub fn dispatch_with(message: &Message, counters: &Counters, world: &World) -> Message {
+pub fn dispatch_with(message: &Message, counters: &Counters, world: &mut World) -> Message {
     match message.action() {
         STATS_READ => {
             let stats = Stats::from(counters.snapshot());
@@ -231,7 +236,7 @@ pub fn dispatch_with(message: &Message, counters: &Counters, world: &World) -> M
                 .and_then(|p| p.get("preferIPv6"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let Some(resolve) = world.resolve else {
+            let Some(resolve) = world.resolve.as_mut() else {
                 return Message::failure(DNS_LOOKUP, message.message_id(), "dns lookup failed");
             };
             match resolve(host, prefer_ipv6) {
@@ -492,7 +497,7 @@ mod tests {
     #[test]
     fn group_read_answers_with_what_each_group_resolved_to() {
         let counters = Counters::new();
-        let world = World {
+        let mut world = World {
             groups: vec![
                 ("Proxy".into(), "node-a".into()),
                 // A group that has resolved to nothing: the engine skips it, so it is absent rather
@@ -501,7 +506,11 @@ mod tests {
             ],
             resolve: None,
         };
-        let json = reply_json(&dispatch_with(&ask(GROUP_READ, None), &counters, &world));
+        let json = reply_json(&dispatch_with(
+            &ask(GROUP_READ, None),
+            &counters,
+            &mut world,
+        ));
         assert!(json["error"].is_null(), "got: {json}");
         assert_eq!(json["payload"]["PROXY"], "node-a", "the name in capitals");
         assert!(json["payload"].get("AUTO").is_none(), "got: {json}");
@@ -516,16 +525,21 @@ mod tests {
     #[test]
     fn dns_lookup_answers_the_shape_the_engine_builds() {
         let counters = Counters::new();
-        let resolve = |_host: &str, prefer: bool| -> Result<Vec<String>, String> {
-            Ok(if prefer {
-                vec!["::1".into(), "1.2.3.4".into()]
-            } else {
-                vec!["1.2.3.4".into(), "::1".into()]
-            })
+        // A resolver with a memory, which is what the tunnel's own is: the second lookup sees the
+        // first one's state, and that is why `World::resolve` is an `FnMut`.
+        let mut asked = 0usize;
+        let mut resolve = |_host: &str, prefer: bool| -> Result<Vec<String>, String> {
+            asked += 1;
+            let mut ips = Vec::new();
+            if prefer {
+                ips.push("::1".into());
+            }
+            ips.push(format!("1.2.3.{asked}"));
+            Ok(ips)
         };
-        let world = World {
+        let mut world = World {
             groups: Vec::new(),
-            resolve: Some(&resolve),
+            resolve: Some(&mut resolve),
         };
         let json = reply_json(&dispatch_with(
             &ask(
@@ -533,7 +547,7 @@ mod tests {
                 Some(r#"{"host":"example.com","preferIPv6":true}"#),
             ),
             &counters,
-            &world,
+            &mut world,
         ));
         assert!(json["error"].is_null(), "got: {json}");
         assert_eq!(json["payload"]["host"], "example.com");
@@ -547,30 +561,40 @@ mod tests {
             "an unsigned int in the engine's reply"
         );
 
+        // The same world again: the resolver was asked a second time, and its own count is in the
+        // answer - which is the difference between an `FnMut` here and a closure a caller would have
+        // had to hide a lock behind.
+        let json = reply_json(&dispatch_with(
+            &ask(DNS_LOOKUP, Some(r#"{"host":"example.com"}"#)),
+            &counters,
+            &mut world,
+        ));
+        assert_eq!(json["payload"]["ips"][0], "1.2.3.2", "the save is kept");
+
         // The two failures, in the engine's own words.
         let json = reply_json(&dispatch_with(
             &ask(DNS_LOOKUP, Some(r#"{"host":""}"#)),
             &counters,
-            &world,
+            &mut world,
         ));
         assert_eq!(json["error"], "missing host");
 
-        let failing = |_host: &str, _prefer: bool| -> Result<Vec<String>, String> {
+        let mut failing = |_host: &str, _prefer: bool| -> Result<Vec<String>, String> {
             Err("nothing answered".into())
         };
-        let world = World {
+        let mut world = World {
             groups: Vec::new(),
-            resolve: Some(&failing),
+            resolve: Some(&mut failing),
         };
         let json = reply_json(&dispatch_with(
             &ask(DNS_LOOKUP, Some(r#"{"host":"example.com"}"#)),
             &counters,
-            &world,
+            &mut world,
         ));
         assert_eq!(json["error"], "dns lookup failed");
 
-        // And with no resolver at all, which is this kernel until the tunnel's own resolve is wired in:
-        // the same word the engine uses when its lookup does not answer.
+        // And with no resolver at all, for a device that has none: the same word the engine uses when
+        // its lookup does not answer.
         let json = reply_json(&dispatch(
             &ask(DNS_LOOKUP, Some(r#"{"host":"example.com"}"#)),
             &counters,

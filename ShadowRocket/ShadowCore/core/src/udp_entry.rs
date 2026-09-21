@@ -507,6 +507,50 @@ impl Entry {
         }
     }
 
+    /// Answer a control message with the device's own world.
+    ///
+    /// `stats.read` needs only the counters, and `dns.lookup` needs the resolver this device already
+    /// has - the same one `resolve_address` uses to turn a name into a datagram's destination, so the
+    /// answer a control message gets is the answer the device itself would have used rather than a
+    /// second opinion. The resolver is `FnMut` because it caches (`crate::control::Resolver`).
+    ///
+    /// The group half of the world is empty here, and deliberately: the engine reads
+    /// `allPolicyGroupResults` at the moment the message arrives, and the groups are the *tunnel's* -
+    /// `Entry` has no handle on them, so a snapshot taken when the device was built would go stale the
+    /// first time a round ran. `Group::current()` is what would go in this field once that handle
+    /// exists; until then a `group.read` here answers with an empty dictionary rather than with a
+    /// guess.
+    fn answer_control(&mut self, plain: &[u8]) -> Result<Vec<u8>, String> {
+        // The clock and the field borrows are taken before the closure, so only the resolver is held
+        // mutably for the call.
+        let now = self.now();
+        let counters = &self.counters;
+        let resolver = &mut self.resolver;
+        let mut ask = |host: &str, prefer_ipv6: bool| -> Result<Vec<String>, String> {
+            let resolver = resolver
+                .as_mut()
+                .ok_or_else(|| "no resolver is configured".to_string())?;
+            // The engine appends ip4 and ip6 as it finds them and reports the order in `preferIPv6`,
+            // so the preference is answered by ordering rather than by filtering anything out.
+            let mut ips: Vec<String> = Vec::new();
+            if prefer_ipv6 {
+                let answer = resolver.resolve(host, dns::TYPE_AAAA, now)?;
+                ips.extend(answer.addresses_v6().iter().map(|a| a.to_string()));
+            }
+            let answer = resolver.resolve(host, dns::TYPE_A, now)?;
+            ips.extend(answer.addresses().iter().map(|a| a.to_string()));
+            if ips.is_empty() {
+                return Err(format!("{host} resolved to no address"));
+            }
+            Ok(ips)
+        };
+        let mut world = crate::control::World {
+            groups: Vec::new(),
+            resolve: Some(&mut ask),
+        };
+        crate::control::handle_with(plain, counters, &mut world)
+    }
+
     /// Where a destination actually is: an address directly, or a name resolved first.
     fn address_for(&mut self, dest: &Destination) -> Result<SocketAddr, String> {
         if !dest.is_domain {
@@ -698,7 +742,7 @@ impl Claim for Entry {
                     );
                     return true;
                 };
-                match crate::control::handle(&plain, &self.counters) {
+                match self.answer_control(&plain) {
                     Ok(reply) => {
                         let gateway = self.pool.gateway_address();
                         self.out.push(udp_packet::reply(
@@ -859,6 +903,110 @@ mod tests {
         let stats: crate::usage::Stats =
             serde_json::from_value(answer.payload().expect("a payload").clone()).expect("stats");
         assert_eq!(stats.proxy_out_bytes, 4096, "the device's own counters");
+    }
+
+    /// A stub upstream that answers one address query, so a lookup can succeed without a real DNS
+    /// server. The reply is the query echoed with one answer record appended - the shape
+    /// `dns_tunnel`'s own tests build - and the type answers are what this test reads back.
+    fn address_stub() -> (SocketAddr, thread::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        let at = sock.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            // Until the questions stop rather than a fixed count: a resolver may retry, and a stub that
+            // answered once and left would look exactly like a name that does not resolve.
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+            loop {
+                let mut buf = [0u8; 1024];
+                let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                    return;
+                };
+                if n < 12 {
+                    return;
+                }
+                let query = &buf[..n];
+                let qtype = u16::from_be_bytes([query[n - 4], query[n - 3]]);
+                let rdata: Vec<u8> = if qtype == dns::TYPE_AAAA {
+                    // 2001:db8::1, the example range.
+                    let mut v6 = vec![0x20, 0x01, 0x0d, 0xb8];
+                    v6.extend_from_slice(&[0u8; 11]);
+                    v6.push(1);
+                    v6
+                } else {
+                    vec![93, 184, 216, 34]
+                };
+                let mut reply = Vec::with_capacity(64);
+                reply.extend_from_slice(&query[..2]);
+                reply.extend_from_slice(&[0x81, 0x80]);
+                reply.extend_from_slice(&query[4..6]);
+                reply.extend_from_slice(&[0, 1]);
+                // nscount and arcount, four bytes between them: the header is twelve bytes, and a
+                // reply whose header is a different length is parsed as a different message.
+                reply.extend_from_slice(&[0u8; 4]);
+                reply.extend_from_slice(&query[12..]);
+                reply.extend_from_slice(&[0xC0, 0x0C]);
+                reply.extend_from_slice(&qtype.to_be_bytes());
+                reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+                reply.extend_from_slice(&60u32.to_be_bytes());
+                reply.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                reply.extend_from_slice(&rdata);
+                let _ = sock.send_to(&reply, from);
+            }
+        });
+        (at, handle)
+    }
+
+    /// The seam this commit is about: a `dns.lookup` that arrives on the control channel is answered by
+    /// the device's **own** resolver, so the addresses a caller gets are the ones this device would send
+    /// a datagram to. Nothing but a real answer distinguishes it from a refusal - both come back as an
+    /// answer message - so the assertion is on the addresses the stub upstream was told to give.
+    #[test]
+    fn a_control_lookup_is_answered_by_the_devices_own_resolver() {
+        let (at, stub) = address_stub();
+        let mut upstreams = crate::dns_tunnel::Upstreams::new();
+        upstreams.push_over(
+            crate::dns_tunnel::Pool::System,
+            at,
+            crate::dns_tunnel::Transport::Udp,
+        );
+        let resolver = crate::dns_tunnel::Resolver::new(upstreams)
+            .with_timeout(std::time::Duration::from_millis(500));
+        let pool = FakeIp::default_range().expect("default");
+        let gateway = pool.gateway_address();
+        let mut e = Entry::new(pool, 53, Some(resolver));
+        e.accept_plain_control(true);
+
+        let request = crate::control::Message::request(
+            crate::control::DNS_LOOKUP,
+            Some(serde_json::json!({"host": "example.com", "preferIPv6": true})),
+            "id-2",
+        );
+        let bytes = request.bytes().expect("bytes");
+        assert!(e.claim(&from_client(gateway, 80, &bytes)));
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "one answer");
+        let parsed = udp_packet::parse(&replies[0]).expect("a datagram");
+        let answer = crate::control::Message::parse(parsed.payload).expect("a control message");
+        assert_eq!(answer.action(), crate::control::DNS_LOOKUP);
+        let raw = String::from_utf8_lossy(parsed.payload).to_string();
+        let payload = answer
+            .payload()
+            .unwrap_or_else(|| panic!("the answer carries no payload: {raw}"));
+        assert_eq!(payload["host"], "example.com");
+        assert_eq!(payload["preferIPv6"], true);
+        assert_eq!(payload["state"], 0, "an unsigned int in the engine's reply");
+        let ips: Vec<String> = payload["ips"]
+            .as_array()
+            .expect("the addresses")
+            .iter()
+            .map(|v| v.as_str().expect("an address").to_string())
+            .collect();
+        assert_eq!(
+            ips.first().map(String::as_str),
+            Some("2001:db8::1"),
+            "the preference is answered by ordering, got {ips:?}"
+        );
+        assert!(ips.contains(&"93.184.216.34".to_string()), "got {ips:?}");
+        let _ = stub.join();
     }
 
     /// The channel's own shape: a message in the envelope is opened with the device's key and answered,

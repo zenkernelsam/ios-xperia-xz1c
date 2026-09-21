@@ -128,7 +128,13 @@
   `group.read` 回 `-[DLWRuleManager allPolicyGroupResults]` = **`{组名大写: 该组解出的 policy}`**（没解出的组**不出现在字典里**，`-[DLWPolicyGroup policy]` 是 tester 的 pick 或 selectedItem）；
   `dns.lookup` 请求 `{host,preferIPv6}`、回 **`{host,ips,preferIPv6,state}`**，失败词是引擎自己的 `missing host` / `dns lookup failed`；
   `tsnet.read` 回的是 **Tailscale 状态快照**（`tailscaleStatusSnapshotRefreshingRTT:`）——本内核没有 Tailscale，所以如实拒并**点名缺的是那一半**（不再说“未知 action”）。
-  ⚠️ 仍未接：`World.resolve`（`dns.lookup` 的解析器）还没由隧道自己的解析器填上——**没有解析器时回的就是引擎在解析失败时回的那句话**；
+  ✅ **`dns.lookup` 已接上设备自己的解析器**（§8b-31）：`Entry::answer_control` 把 `self.resolver`
+  （就是 `resolve_address` 用的那个）包成 `World::resolve`，所以控制通道回的地址就是这台设备会发
+  数据报去的地址；`Resolver` 是 `FnMut`（它**会写缓存**，这正是它的作用），A/AAAA 都问，顺序就是
+  `preferIPv6` 表达的意思。端到端单测：控制报文 → 设备 → 本地 stub 上游 → 回包带真地址（IPv6 在前）。
+  ⚠️ **`group.read` 的输入还是空的**：引擎是在消息到达时读 `allPolicyGroupResults`，而组是**隧道**的、
+  `Entry` 没有它们的句柄；快照会在一轮测速后就变旧，所以宁肯回空字典也不猜。要接的话就是把
+  `Group::current()` 的结果从隧道带到设备（`self.groups` 在 `tunnel.rs` 只出现在 5 处，是个小改动）。
   `state` 是引擎应答里的一个无符号整数，它的编号不在已还原的证据里（只知道键与类型），所以成功时报 0。
 - **U8 Lua 5.4 脚本层**：backend 模块 15 API，ABI `f(self,data)->(code,data)`（对应 §3.5）。
   ✅ VM 初始化序列 + 调用 ABI（含“返回值字节相同则复用原缓冲”）+ `backend` 13 函数 + 四枚举 + `network`。

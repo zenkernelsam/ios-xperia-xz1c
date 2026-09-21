@@ -1274,6 +1274,32 @@ U5 里最后一个未做的大件。结构是 IDA 拆出来的（`DLWMuxManager`
 的那个头还没还原）、`isSingleMode`/`isPoolMode`（AnyTLS/Snell）、HTTP/2 版同一管理器。
 
 
+### 8b-31. `dns.lookup` 接上设备自己的解析器（而 `group.read` 的输入为什么还是空的）
+
+U7 剩下那两个 ⚠️ 里的一个。`Entry` 本来就有一个 `Resolver`（`resolve_address` 用它把名字变成数据报的
+目的地），所以接起来只要把它包成 `World::resolve`：
+
+- **`World::resolve` 改成了 `FnMut`。** 原来写的是 `Fn + Send + Sync`，但那个解析器**会写缓存**——
+  解析一次就为设备自己的客户端填一条答案（`dns_tunnel::Resolver::resolve` 最后是 `cache.insert`），
+  所以“问一个名字”本来就是一次变更。用 `Fn` 只能让调用方去藏一把锁，是同一件事更差的接法。
+  为此 `handle_with`/`dispatch_with` 收 `&mut World`。
+- **A 与 AAAA 都问，顺序就是 `preferIPv6` 的意思。** 引擎是把 ip4 与 ip6 “找到就追加”并把用了哪种
+  顺序写在回包里，所以这里也用排序而不是过滤回答偏好。（曾经想过两个闭包 A/AAAA，那就把“偏好”
+  丢给了调用方。）
+- **验收是端到端的**：`udp_entry::tests::a_control_lookup_is_answered_by_the_devices_own_resolver`
+  ——一条真的 `dns.lookup` 控制报文走 `Entry::claim`，设备用自己的解析器问一个**本地 stub 上游**，
+  回包里带真地址且 IPv6 在前。为什么必须真答一次：拒绝与答对在回包形状上完全一样（都是 answer
+  消息），只有地址能把两者分开。控制层另有一条单测证 `FnMut` 的状态确实跟到了第二次查询。
+
+写这个测试时踩到的：stub 回包的头部多写了两个字节（`nscount`+`arcount` 是 4 字节），解析器于是在
+偏移 16 而不是 12 读问题，报“the label length 0x61 at 17 is not a length”——一个字节数错了会把
+“答案不对”伪装成“名字不合法”。
+
+⚠️ **仍未接**：`group.read` 的输入。引擎在消息到达时读 `allPolicyGroupResults`，而组是**隧道**的，
+`Entry` 没有句柄；build 时拍个快照会在第一轮测速后就变旧。所以现在宁可回空字典。要接就是把
+`Group::current()` 从隧道带到设备（`self.groups` 在 `tunnel.rs` 只有 5 处），而“活句柄”才是引擎的形状。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
