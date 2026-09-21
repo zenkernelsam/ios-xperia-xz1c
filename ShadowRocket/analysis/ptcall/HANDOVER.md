@@ -861,6 +861,11 @@ SB_BIN_DIR=$FB SB_PACKETTUNNEL=<PacketTunnel> RUNS=3 sh shadowbench-original
 若以后真的需要两表可比，得把客户端统一（例如让 sbench 也调 curl、或让 bench.sh 用同一个 origin），
 而不是事后归一化。
 
+**那 VM vs 设备该怎么比？** 用**同一个 harness 两边都跑**：`sbench` 是自足的（VM、iPad 都能跑），
+所以 VM 侧的可比基线应当是 **sbench 在 VM 上跑出来的那组**（§12.4 的表里就有：16 MiB/1 连接下
+ShadowCore 474.8–489.4 MB/s），而不是 bench.sh 的那张表。"合格比较"靠的是这一点，不是靠把两套客户端
+的数字摆在一起。
+
 **副产品（比数字更重要）**：这个自足 SS 服务端被**四个彼此独立的实现**互通验证过——
 shadowcore-go、ShadowCore-Rust、sing-box、Xray 都能跟它跑通，说明 SIP004 帧格式/密钥派生
 （EVP_BytesToKey + HKDF-SHA1 + 每段 nonce 自增）实现正确。
