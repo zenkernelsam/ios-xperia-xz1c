@@ -185,6 +185,18 @@ impl Script {
         &self.path
     }
 
+    /// Whether the script defines a hook at all.
+    ///
+    /// Not every script defines every hook: the engine's `trojan-backend.lua` has no read or write hook,
+    /// and a missing one there means the bytes pass through untouched. Asking first is how the caller
+    /// gets that instead of an error naming a function the script never claimed to have.
+    pub fn has(&self, method: &str) -> bool {
+        matches!(
+            self.vm.globals().get::<Value>(method),
+            Ok(Value::Function(_))
+        )
+    }
+
     /// `backendExecuteMethod:context:data:code:`: look the method up, pass two arguments, take two back.
     ///
     /// The pointer in the light userdata is to `context`, borrowed for the length of this call and

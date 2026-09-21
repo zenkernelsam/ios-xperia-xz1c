@@ -357,6 +357,14 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                 crate::backend::vless_enc::Spec::parse(v)?;
                 s.encryption = v.trim().to_string();
             }
+            // script=<path> - the Lua script that implements a `type=Lua` node's protocol (§3.5).
+            "script" => {
+                let s = cfg
+                    .servers
+                    .last_mut()
+                    .ok_or_else(|| "script needs a server= line first".to_string())?;
+                s.script = v.trim().to_string();
+            }
             // proxy=<host>:<port> - the hop every node is reached through.
             "proxy" => {
                 let (host, port) = v
@@ -836,6 +844,7 @@ mod tests {
                     front: None,
                     uot: 0,
                     encryption: String::new(),
+                    script: String::new(),
                 },
             ],
         };

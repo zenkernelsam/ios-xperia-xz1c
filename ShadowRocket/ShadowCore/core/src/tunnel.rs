@@ -1338,6 +1338,7 @@ mod tests {
                     front: None,
                     uot: 0,
                     encryption: String::new(),
+                    script: String::new(),
                 })
                 .expect("Shadowsocks backend"),
         );
@@ -1439,6 +1440,7 @@ mod tests {
                             front: None,
                             uot: 0,
                             encryption: String::new(),
+                            script: String::new(),
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -1604,6 +1606,7 @@ mod tests {
                             front: None,
                             uot: 0,
                             encryption: String::new(),
+                            script: String::new(),
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -1737,6 +1740,7 @@ mod tests {
                     front: None,
                     uot: 0,
                     encryption: String::new(),
+                    script: String::new(),
                 })
                 .expect("Shadowsocks backend"),
         );

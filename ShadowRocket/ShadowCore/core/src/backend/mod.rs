@@ -13,6 +13,7 @@
 
 pub mod direct;
 pub mod front;
+pub mod lua_backend;
 pub mod socks5;
 pub mod ss;
 pub mod trojan;
@@ -103,6 +104,14 @@ pub struct Server {
     /// is refused where the backend is built rather than at the first byte of a flow.
     #[serde(default)]
     pub encryption: String,
+    /// The Lua script that implements this node's protocol (`script=`, `type=Lua`).
+    ///
+    /// The engine keeps the same thing on its own node description and reaches `DLWLuaBackend` through
+    /// it; here it is a path, and the file is what writes the handshake and decides what to do with the
+    /// bytes in each direction. Empty means this is not a Lua node, and a `Lua` node without one is
+    /// refused where it is built.
+    #[serde(default)]
+    pub script: String,
 }
 
 impl Default for Server {
@@ -126,6 +135,7 @@ impl Default for Server {
             front: None,
             uot: 0,
             encryption: String::new(),
+            script: String::new(),
         }
     }
 }
@@ -209,6 +219,13 @@ static BUILTIN: &[Entry] = &[
         kind: "DIRECT",
         class: "direct",
         build: Some(direct::new),
+    },
+    Entry {
+        // A node whose protocol is a Lua script (the engine's `DLWLuaBackend`): `script=` names it, and
+        // `analysis/FORMATS_RECOVERED.md` §9 plus the appex's own scripts define the contract it keeps.
+        kind: "Lua",
+        class: "DLWLuaBackend",
+        build: Some(lua_backend::new),
     },
     Entry {
         kind: "Shadowsocks",

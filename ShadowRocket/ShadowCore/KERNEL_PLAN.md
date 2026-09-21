@@ -125,9 +125,14 @@
   ⑤ `htons`/`htonl` 返回**字节串**而不是数字（trojan 脚本把它们拼进头里）——这一点用**作者脚本**才拓得出来。
   验收（五条测试，其中三条直接加载作者脚本）：trojan 的头逐字节对上（SHA-224("abc") 用 FIPS 180-4 的向量），
   http 脚本的 CONNECT、握手转换与透传都逐条断言。
-  ⚠️ 仍**未实现**：**驱动这些钩子的\(Lua\) 节点类型**（`Backend`：一条连接 = 一个 `Context` + 五个钩子的循环）——现在脚本能加载、钩子能被调、字节已对，
-  但还没有配置能从它构造出节点（“Lua 节点类型无法从它们构造出来”这条仍然成立于**接线**层面）；另 LuaCrypto 的 OpenSSL 半边
-  （encrypt/decrypt/sign/verify/hmac/pkey/x509）**故意不做**：它要求的是一整套 x509/pkey 栈，与 REALITY/ECH 同一笔交易。
+  ✅ **驱动钩子的 Lua 节点类型已实现（本轮）**：`core/src/backend/lua_backend.rs`（`type=Lua` + `script=<file>`，JSON 名 `script`）——
+  一条连接 = 一个 Context + 五个钩子的循环：`on_flags_cb` 先问（**在连 socket 之前**：脚本要 TLS 而节点没配 TLS 就拒绝，而不是先连再报“connection refused”），
+  然后 `on_handshake_cb` 循环（脚本用 `backend.write` 写的头直接上 socket，回来的字节过 `on_read_cb`），数据期每个方向的字节都过 `on_read_cb`/`on_write_cb`，
+  流销毁时调 `on_close_cb`。**脚本没定义的钩子 = 恒等**（这是 `trojan-backend.lua` 没有读写钩子仍然能用的原因，不是特例）。验收 5 条：
+  其中一条把**作者的 `http-backend.lua`**当节点跑通（写 CONNECT → 服务端 200 → 双向 echo，并断言头逐字节），另四条覆盖：缺钩子=恒等（写钩子真的被调）、
+  缺 `script=` 拒绝、脚本不合法在启动时就拒、脚本要 TLS 而节点没有时拒绝。
+  ⚠️ 仍**未做**：LuaCrypto 的 OpenSSL 半边（encrypt/decrypt/sign/verify/hmac/pkey/x509）**故意不做**（要一整套 x509/pkey 栈，与 REALITY/ECH 同一笔交易）；
+  另与引擎的一个差异已写明：**每流一个 VM**（引擎的 VM 生命周期语料没给，脚本都按 uuid 记状态，而 `Backend` 要 `Send + Sync`）。
 
 ## 4. 性能方法论清单（地基必须内建，来自 §4.10）
 
