@@ -538,14 +538,26 @@ impl Write for SsStream {
             w.out.extend_from_slice(&salt);
             w.salt_sent = true;
         }
-        let n = buf.len().min(MAX_RECORD);
-        // Sealed straight into the queue, so a record costs no allocation.
-        w.sealer
-            .seal_record_into(&buf[..n], &mut w.out)
-            .map_err(invalid)?;
+        // Seal **every** record the caller handed over, then push them together. A record is capped
+        // at `MAX_RECORD` by the cipher, so a 64 KiB write is four records - and sealing one record
+        // per call meant four pushes for one read, each of which could stop at the send buffer's
+        // edge and leave the rest queued. The counters at sixteen connections say what that cost:
+        // 230 write syscalls per MiB against six at one connection. The bytes on the wire are the
+        // same four records either way; what changes is how many `write`s carry them.
+        //
+        // Sealed straight into the queue, so a record costs no allocation, and the cap keeps the
+        // queue bounded by what the caller was willing to give up in one go.
+        let mut off = 0;
+        while off < buf.len() {
+            let n = (buf.len() - off).min(MAX_RECORD);
+            w.sealer
+                .seal_record_into(&buf[off..off + n], &mut w.out)
+                .map_err(invalid)?;
+            off += n;
+        }
         write_pending(&mut *self.transport, &mut w.out, &mut w.out_off)?;
         // The plaintext is ours now: the ciphertext is queued or already gone.
-        Ok(n)
+        Ok(off)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -878,6 +890,65 @@ mod tests {
             got.extend_from_slice(&piece[..n]);
         }
         assert_eq!(&got[..], &body[..]);
+    }
+
+    /// A write larger than one record goes out as several whole records, and is pushed once.
+    ///
+    /// That is the unit the author's write path works in - `ceil(len / 0x3FFF)` records for the bytes it
+    /// was handed ("§8b-4") - and it is what the relay depends on: a 64 KiB read is one hand-off, not
+    /// one per record. The record count is read off the wire length, because every record costs the same
+    /// 34 bytes of framing (two sealed bytes of length and two 16-byte tags), so three records is the
+    /// only split that produces this length. And the bytes are then fed back through a reader built from
+    /// the same key, which makes this a round trip rather than an arithmetic claim.
+    #[test]
+    fn a_write_bigger_than_a_record_goes_out_as_whole_records() {
+        let body: Vec<u8> = (0..40 * 1024).map(|i| (i % 251) as u8).collect();
+        // 16383 + 16383 + 8194, which is what 40 KiB splits into at the chunk limit.
+        let records = 3;
+        let framed_len = body.len() + records * (2 + 16 + 16);
+
+        let (mut writer, mut peer, _) = stream_with(&[]);
+        assert_eq!(
+            writer.write(&body).expect("write"),
+            body.len(),
+            "one write takes the whole buffer, however many records it becomes"
+        );
+        writer.flush().expect("flush");
+
+        let mut framed = Vec::new();
+        let mut piece = [0u8; 4096];
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while framed.len() < framed_len {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the peer's frames never arrived"
+            );
+            match peer.read(&mut piece) {
+                Ok(0) => break,
+                Ok(n) => framed.extend_from_slice(&piece[..n]),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        assert_eq!(
+            framed.len(),
+            framed_len,
+            "{records} whole records on the wire"
+        );
+
+        let (mut reader, mut sink, _) = stream_with(&[]);
+        // `stream_with` has already put its own salt on this socket, and it is the same one the writer
+        // above sealed under - so what goes in after it is the framed records and nothing else.
+        sink.write_all(&framed).expect("hand it over");
+        sink.flush().expect("flush");
+        let mut got = vec![0u8; body.len()];
+        let mut filled = 0;
+        while filled < got.len() {
+            filled += read_waiting(&mut reader, &mut got[filled..]);
+        }
+        assert_eq!(got, body, "every byte back, in order");
     }
 
     /// The U5 gate: the WebSocket obfs in front of a real node, with the peer being Xray's own WS

@@ -314,6 +314,15 @@ struct Half {
     /// download did 10257 reads on the idle direction for 0 bytes - one wasted syscall per pass, about
     /// half of all syscalls the relay made.
     readable: bool,
+    /// Whether it is worth trying to write this direction, which is the same idea as `readable` and
+    /// was missing for longer.
+    ///
+    /// Cleared when the sink takes nothing - a full socket says `EAGAIN`, a session with its own
+    /// queue says `Ok(0)` - and set again by `poll` reporting `POLLOUT`. Without it every pass paid a
+    /// write syscall to rediscover that the socket was still full, and an upload at sixteen
+    /// connections is where that shows: 230 write syscalls per MiB against six at one connection,
+    /// with the sink accepting about seven KiB per writable event.
+    writable: bool,
 }
 
 impl Half {
@@ -327,6 +336,9 @@ impl Half {
             reads: 0,
             writes: 0,
             readable: true,
+            // Optimistic for the same reason `readable` is: the first pass has no `poll` behind it,
+            // and a direction that has never been tried is not a direction known to be blocked.
+            writable: true,
         }
     }
 
@@ -375,7 +387,7 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
             }
         }
         if n > 0 {
-            if h.leftover() == 0 {
+            if h.leftover() == 0 && h.writable {
                 // Nothing queued, so the bytes can go straight from the scratch buffer the read landed
                 // in, and only what the sink would not take is queued. The old shape copied every byte
                 // into `pending` first and wrote from there - one memcpy per byte that this path does
@@ -385,9 +397,17 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
                 while off < n {
                     h.writes += 1;
                     match dst.write(&buf[off..n]) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            // The sink is full. Wait for writability rather than asking again next
+                            // pass: asking again is what a write syscall per pass was spent on.
+                            h.writable = false;
+                            break;
+                        }
                         Ok(w) => off += w,
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            h.writable = false;
+                            break;
+                        }
                         Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => {
                             h.eof = true;
@@ -405,17 +425,23 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
         }
     }
 
-    while h.leftover() > 0 {
+    while h.leftover() > 0 && h.writable {
         h.writes += 1;
         match dst.write(&h.pending[h.off..]) {
             // Not an error: a session whose own buffer is full accepts nothing
             // rather than reporting would-block (see `TlsStream::write`).
-            Ok(0) => break,
+            Ok(0) => {
+                h.writable = false;
+                break;
+            }
             Ok(n) => {
                 h.off += n;
                 moved = true;
             }
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                h.writable = false;
+                break;
+            }
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
                 h.pending.clear();
@@ -441,13 +467,19 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
     moved
 }
 
-/// Events worth waiting for on one descriptor: readable until the direction
-/// reading from it has ended, writable while the direction writing to it still
-/// holds bytes.
+/// Events worth waiting for on one descriptor: readable while the direction reading from it can still
+/// take more, writable while the direction writing to it still holds bytes.
+///
+/// The readability half is the same condition `step` reads on, and it has to be: asking for `POLLIN`
+/// on a direction whose queue is already full is asking to be woken for a byte that cannot be taken.
+/// A descriptor reported readable every time makes the caller's `poll` return immediately, every
+/// time, with nothing moved - and an upload at sixteen connections is where that showed, 26000 polls
+/// to move 64 MiB. What has to wake that loop instead is the *sink* becoming writable, which is the
+/// other half of this set.
 #[cfg(unix)]
 fn interest(src: &Half, sink: &Half, s: &dyn Stream) -> libc::c_short {
     let mut e: libc::c_short = 0;
-    if !src.eof {
+    if !src.eof && src.leftover() < RELAY_BUF {
         e |= libc::POLLIN;
     }
     if sink.leftover() > 0 || s.wants_write() {
@@ -513,10 +545,17 @@ impl Relay {
             if a.revents & libc::POLLIN != 0 {
                 self.fwd.readable = true;
             }
+            // `a` is where the `back` direction writes, so its writability is that direction's.
+            if a.revents & libc::POLLOUT != 0 {
+                self.back.writable = true;
+            }
         }
         if let Some(b) = it.next() {
             if b.revents & libc::POLLIN != 0 {
                 self.back.readable = true;
+            }
+            if b.revents & libc::POLLOUT != 0 {
+                self.fwd.writable = true;
             }
         }
     }
@@ -530,9 +569,17 @@ impl Relay {
         let fwd = step(&mut *self.a, &mut *self.b, &mut self.fwd, &mut self.buf);
         let back = step(&mut *self.b, &mut *self.a, &mut self.back, &mut self.buf);
         // A session may hold output the socket would not take; give it another
-        // chance, and wait for writability only if it still holds some.
-        let _ = self.a.flush();
-        let _ = self.b.flush();
+        // chance, and wait for writability only if it still holds some. Gated on
+        // that writability for the same reason `step` is: a flush that the
+        // socket has no room for is a syscall spent to learn what `poll` would
+        // have said - and `poll` is asked for `POLLOUT` while a session wants
+        // to write, so waiting for it costs nothing.
+        if self.back.writable {
+            let _ = self.a.flush();
+        }
+        if self.fwd.writable {
+            let _ = self.b.flush();
+        }
         fwd | back
     }
 
