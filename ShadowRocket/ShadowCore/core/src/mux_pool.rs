@@ -62,6 +62,19 @@ const MAX_PAYLOAD: usize = 0x2000;
 /// How long the driver waits when there is nothing to do, before it looks at its own clock.
 const TICK: Duration = Duration::from_millis(200);
 
+/// How much the applications may owe before this session stops reading the node connection.
+///
+/// The receive window this session applies to the peer, and the one thing a mux has to do that a socket
+/// does for free: with nothing here, a peer that talks faster than the applications read piles the whole
+/// transfer up in memory - measured, it reaches whatever the peer can push rather than stopping. Past
+/// this mark the node connection is simply not read, so the data waits in the transport's own buffers
+/// and the peer's TCP window closes the way it would with any slow reader.
+///
+/// 256 KiB is about four of the engine's frames' worth of read-ahead, which is enough that an application
+/// pausing to think does not stall the session, and small enough that fifty streams are not fifty
+/// megabytes.
+const QUEUE_LIMIT: usize = 256 * 1024;
+
 /// How long a session with nothing on it is kept, which is the engine's idle cleanup.
 const IDLE: Duration = Duration::from_secs(30);
 
@@ -456,6 +469,26 @@ impl Session {
         self.finished.load(Ordering::Acquire)
     }
 
+    /// Bytes read from the peer that have not reached the applications yet.
+    ///
+    /// The instrument for the one thing a mux session has to get right about flow control: this side
+    /// reads the node connection *whenever* it has room, so with nothing to stop it a peer that talks
+    /// faster than the applications read can pile the whole transfer up here. A socket would apply
+    /// back-pressure; this session has to do it itself.
+    pub fn queued_bytes(&self) -> usize {
+        self.backlog()
+    }
+
+    /// The same number, without the public name, for the driver's own pass.
+    fn backlog(&self) -> usize {
+        let streams = self.streams.lock().expect("the streams");
+        let pending: usize = streams
+            .values()
+            .map(|state| state.to_app.len() - state.to_app_off)
+            .sum();
+        pending + self.inbox.lock().expect("the inbox").len()
+    }
+
     /// The next stream the peer opened: its id, the address it was for, and the application's end of it.
     pub fn next_opened(&self) -> Option<(u32, Option<xudp::Target>, UnixStream)> {
         self.opened.lock().expect("the opens").pop_front()
@@ -643,6 +676,10 @@ impl Session {
             let send = self.shared.send.lock().expect("the send side");
             !send.out.is_empty() || !send.running
         };
+        // Read the node connection only while the applications are keeping up: this is the back-pressure
+        // the session owes (see [`QUEUE_LIMIT`]). The descriptors are rebuilt every pass, so the moment
+        // the queue drains the read comes back.
+        let backed_up = self.backlog() >= QUEUE_LIMIT;
         let mut fds = Vec::with_capacity(self.stream_count() as usize + 2);
         let mut roles = Vec::with_capacity(fds.capacity());
         fds.push(libc::pollfd {
@@ -661,9 +698,13 @@ impl Session {
             .outer
             .raw_fd()
         {
+            let mut events = if queued { libc::POLLOUT } else { 0 };
+            if !backed_up {
+                events |= libc::POLLIN;
+            }
             fds.push(libc::pollfd {
                 fd,
-                events: libc::POLLIN | if queued { libc::POLLOUT } else { 0 },
+                events,
                 revents: 0,
             });
             roles.push(Role::Outer);
@@ -1066,6 +1107,82 @@ mod tests {
             ended,
             "the FIN has to reach the application as an end of file"
         );
+    }
+
+    /// A peer that talks faster than the application reads must not be able to grow a queue here.
+    ///
+    /// This is the flow control a mux session owes: the node connection is read whenever it has room, so
+    /// without a limit the whole of a fast peer's transfer piles up in memory instead of waiting in the
+    /// transport's own buffers. A socket does this for free; this has to do it on purpose.
+    ///
+    /// Both halves are asserted, because either one alone is easy to pass by doing nothing: the queue
+    /// stays bounded *while* the data is arriving, and every byte of it arrives intact afterwards.
+    #[test]
+    fn a_peer_that_outruns_the_application_cannot_grow_an_unbounded_queue() {
+        const PAYLOAD: usize = 8 * 1024 * 1024;
+        /// Well under what the peer offers, and well over one frame: a bound, not a measurement.
+        const BOUND: usize = 1024 * 1024;
+
+        let (client, node) = sessions();
+        let data = mux_data("example.com:80", false).expect("the header");
+        let mut out = client.open_with_id(1, &data).expect("open");
+        let (_id, _target, mut inbound) = wait("the node to see the stream", || node.next_opened());
+
+        // The peer writes eight megabytes and the application reads nothing for a while.
+        let writer = std::thread::spawn(move || {
+            let chunk = vec![0xABu8; 64 * 1024];
+            let mut sent = 0usize;
+            while sent < PAYLOAD {
+                match inbound.write(&chunk) {
+                    Ok(0) => break,
+                    Ok(n) => sent += n,
+                    Err(_) => break,
+                }
+            }
+            sent
+        });
+
+        // Let it move as much as it can, watching the queue rather than the clock.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut peak = 0usize;
+        while std::time::Instant::now() < deadline {
+            peak = peak.max(client.queued_bytes());
+            if peak > BOUND {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            peak <= BOUND,
+            "the session queued {peak} bytes while the application was not reading, and the bound is \
+             {BOUND}: a peer that talks faster than the reader has to wait in the transport, not here"
+        );
+
+        // And now read it all: the transfer still has to be intact, which is the other half of not
+        // dropping what the bound keeps out.
+        let mut got = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while got < PAYLOAD && std::time::Instant::now() < deadline {
+            match out.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    assert!(
+                        buf[..n].iter().all(|b| *b == 0xAB),
+                        "byte {} of the stream is not the peer's",
+                        got + n
+                    );
+                    got += n;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        let offered = writer.join().expect("the peer's thread");
+        assert_eq!(got, offered, "every byte the peer managed to write arrived");
+        assert_eq!(got, PAYLOAD, "and the peer managed to write all of them");
     }
 
     /// The reason a pool exists: the second stream costs no dial, and the reuse limit is what makes a

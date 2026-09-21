@@ -1488,6 +1488,29 @@ Xray 的 mKCP（`streamSettings.network=kcp`）？答案是**不能**，而且�
 以及混淆头 `DLWMkcpObfs`（none/srtp/utp/wechat/dtls）。这些都是下一轮的，计划里写明了。
 
 
+### 8b-39. mux 的背压：一个对端跑得比读者快，会把内存吃掉
+
+这是给上一轮那套池子做的一次对抗性测试，而它拓回的东西比预期严重：
+
+**先测，再改。** 新加的 `mux_pool::tests::a_peer_that_outruns_the_application_cannot_grow_an_unbounded_queue`
+做了一件事：让对端往一条流里写 **8 MiB**，而应用侧**先不读**，同时盯着 `Session::queued_bytes()`
+（新加的仪表，就是各流 `to_app` 的欠账加 `inbox`）。改之前它当场失败：
+
+```
+the session queued 1433600 bytes while the application was not reading, and the bound is 1048576
+```
+
+—— 而且它与 8 MiB 无关，只被对端自己的 socket 缓冲限制：**这边读节点连接从来没有条件，对端能推多少
+就堆多少**。socket 免费得到的东西（拥塞的读者会让发送方的窗口关上），这层必须自己给。
+
+**改法**：`QUEUE_LIMIT = 256 KiB`，超过它就不再在节点连接上要 `POLLIN`（`poll_set` 每趟重建
+描述符，所以队列一降下来读就回来）。数据于是等在传输层自己的缓冲里，与任何慢读者一样。
+
+**验收**（同一条测试的两半）：队列在传输期间始终 ≤ 1 MiB（实际贴着 256 KiB 上限），**且**那 8 MiB
+一个字节不少、内容全对地到达——后半句同样重要，因为“不丢”与“不限”很容易各拿一半。这条顺便把
+大流量路径也过了一遍：0x2000 分帧、部分写、跨帧的余量。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
