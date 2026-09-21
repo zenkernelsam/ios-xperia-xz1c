@@ -52,6 +52,9 @@ PASSWORD="shadowcore-bench"
 # The address plan. 198.18.0.0/15 is the kernel's default fake-IP pool (RFC 2544 space, so it cannot
 # collide with anything real), and the /30 pair is what `-tun-selftest` uses.
 FAKE_CIDR=${FAKE_CIDR:-198.18.0.0/15}
+# The address plan_check probes to see whether the pool is already routed. A knob so the check itself
+# can be tested both ways (a routed probe must be refused).
+FAKE_PROBE=${FAKE_PROBE:-198.18.0.1}
 TUN_HOST_IP=10.9.0.1
 TUN_KERNEL_IP=10.9.0.2
 TUN_PREFIX=30
@@ -302,11 +305,60 @@ measure_direct() {
     direct "$(median "${speeds[@]}")" "$(python3 -c "print(round($ttfb * 1000, 1))")"
 }
 
+# diagnostics <name>: what to look at when a kernel produced no number. A run that fails once under
+# sudo should not need a second one to find out why, so this dumps the four things that would differ:
+# the interface, the route, the kernel's own log and the exit's.
+diagnostics() {
+  local name=$1
+  echo "    --- this run's state ---"
+  if [ -n "$DEVICE" ]; then ifconfig "$DEVICE" 2>/dev/null | sed 's/^/    ifconfig: /' || true; fi
+  route -n get "${fake:-$FAKE_PROBE}" 2>&1 | sed 's/^/    route: /' || true
+  echo "    --- $name ---"; tail -5 "$TMP/$name.log" 2>/dev/null | sed 's/^/    /' || true
+  echo "    --- the exit ---"; tail -5 "$TMP/ss_node.log" 2>/dev/null | sed 's/^/    /' || true
+}
+
+# plan_check: refuse to touch a machine that is not in the state this script needs, and say what to
+# do about it. The two things worth checking are both leftovers: a route for the fake pool that
+# already exists (this script will not take over a route it did not add) and a 10.9.0.x still assigned
+# to an interface from an aborted run.
+plan_check() {
+  local fail=0
+  # Ask the routing table for the probe address and look at what the *destination* of the matching
+  # entry is. On macOS everything resolves through the default route (`destination: default`,
+  # `interface: en0`), so "is it routed" alone is true for every address and would refuse to run
+  # anywhere. A real conflict is a destination that is not `default` - either the pool itself or a more
+  # specific route inside it - and this form of the check does not care what the mask looks like.
+  local dest mask
+  dest=$(route -n get "$FAKE_PROBE" 2>/dev/null | awk '/^ *destination:/{print $2}')
+  mask=$(route -n get "$FAKE_PROBE" 2>/dev/null | awk '/^ *mask:/{print $2}')
+  if [ -n "$dest" ] && [ "$dest" != "default" ]; then
+    echo "  FAIL: $FAKE_PROBE already matches a real route: $dest/$mask"
+    echo "        this script would take over $FAKE_CIDR; clean it up first:"
+    echo "        sudo route -n delete -net $FAKE_CIDR"
+    fail=1
+  fi
+  for d in $(ifconfig -l); do
+    if ifconfig "$d" 2>/dev/null | grep -qE "inet $TUN_HOST_IP |inet $TUN_KERNEL_IP "; then
+      echo "  FAIL: $TUN_HOST_IP/$TUN_KERNEL_IP are already on $d (an aborted run?)"
+      echo "        clean it up first: sudo ifconfig $d down"
+      fail=1
+    fi
+  done
+  if ifconfig -l | tr ' ' '\n' | grep -qx "${XRAY_DEV:-utun21}"; then
+    echo "  FAIL: ${XRAY_DEV:-utun21} already exists, and Xray needs exactly that name"
+    echo "        pick another: XRAY_DEV=utun22 sudo ... bash scripts/bench-tun.sh"
+    fail=1
+  fi
+  return $fail
+}
+
 # ------------------------------------------------------------------ one kernel, one measurement
 measure() { # $1 name $2 kernel pid
   local name=$1 pid=$2
   if [ -z "$pid" ]; then echo "  $name: SKIP (no adapter yet)"; return 1; fi
-  if [ -z "$DEVICE" ]; then
+  # In a dry run nothing is ever started, so there is no interface to find: the plan is printed instead
+  # (and the surrounding sections already say which kernel would be run).
+  if [ "$DRY_RUN" != 1 ] && [ -z "$DEVICE" ]; then
     echo "  $name: FAIL no interface appeared (log: $TMP/$name.log)"
     tail -3 "$TMP/$name.log" 2>/dev/null | sed 's/^/    /'
     return 1
@@ -328,7 +380,7 @@ measure() { # $1 name $2 kernel pid
   fi
   if [ -z "$fake" ]; then
     echo "  $name: FAIL no fake address for $ORIGIN_NAME (is the DNS hijack on?)"
-    tail -3 "$TMP/$name.log" 2>/dev/null | sed 's/^/    /'
+    diagnostics "$name"
     return 1
   fi
   echo "    $ORIGIN_NAME -> $fake (asked the kernel itself)"
@@ -342,15 +394,26 @@ measure() { # $1 name $2 kernel pid
     return 0
   fi
   before=$(cpu_seconds "$pid")
+  local got=0
   for r in $(seq 1 "$RUNS"); do
     local out
     out=$(curl -s -o /dev/null --max-time 120 \
       --resolve "$ORIGIN_NAME:$PROXY_PORT:$fake" \
       -w '%{speed_download} %{time_starttransfer}' \
-      "http://$ORIGIN_NAME:$PROXY_PORT/blob.bin")
+      "http://$ORIGIN_NAME:$PROXY_PORT/blob.bin" 2>/dev/null || true)
+    # An empty write-out means curl never got far enough to measure: counted, not recorded as 0 MiB/s,
+    # because a run of zeroes in the table reads like "the kernel is infinitely slow" rather than
+    # "nothing arrived".
+    if [ -z "$out" ]; then continue; fi
     speeds+=("$(python3 -c "print(${out%% *} * 8 / 1048576)")")   # MiB/s of payload
     ttfb=${out##* }
+    got=$((got + 1))
   done
+  if [ "$got" = 0 ]; then
+    echo "  $name: FAIL none of the $RUNS rounds completed"
+    diagnostics "$name"
+    return 1
+  fi
   after=$(cpu_seconds "$pid")
   rss=$(ps -o rss= -p "$pid" 2>/dev/null | awk '{printf "%.1f", $1/1024}')
   cpu=$(python3 -c "print(round($after - $before, 2))")
@@ -365,6 +428,12 @@ measure() { # $1 name $2 kernel pid
 }
 
 echo "[bench-tun] measure (${RUNS} rounds, median; one connection)"
+if [ "$DRY_RUN" != 1 ] && [ "$PREFLIGHT" != 1 ]; then
+  # Defined above the loop that uses it, because a function called before its definition is a runtime
+  # error that `bash -n` cannot see.
+  echo "[bench-tun] plan check"
+  if ! plan_check; then echo "[bench-tun] refusing to run: fix the above first"; exit 1; fi
+fi
 for k in $KERNELS; do
   if [ "$k" = direct ]; then measure_direct; continue; fi
   DEVS_BEFORE=$(ifconfig -l)
