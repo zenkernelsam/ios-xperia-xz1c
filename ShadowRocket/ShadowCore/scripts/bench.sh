@@ -60,6 +60,10 @@ PASSWORD="shadowcore-bench"
 
 TMP=$(mktemp -d)
 PIDS=()
+# One machine-readable line per row, for the verdict at the end. It is written by report_row and read
+# once, after every row exists.
+RESULTS="$TMP/results.tsv"
+: > "$RESULTS"
 cleanup() {
   for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null; done
   wait 2>/dev/null
@@ -182,9 +186,12 @@ rss_kib() {
 }
 
 report_row() { # $1 name  $2 cpu_s  $3 rss_kib  $4 conns  $5..n round files
+  # The median **and the spread it came from**. The plan's metric list has "能证伪更快" as its point and
+  # a bare median cannot do that: one round of this ran with ~±40% between rounds, so a row without its
+  # spread reads like a fact when it is a sample. Each row also appends a line for the verdict below.
   local name=$1 cpu_s=$2 rss=$3 conns=$4; shift 4
-  python3 - "$name" "$cpu_s" "$rss" "$conns" "$SIZE_MB" "$@" <<'PY'
-import statistics, sys
+  RESULTS="$RESULTS" python3 - "$name" "$cpu_s" "$rss" "$conns" "$SIZE_MB" "$@" <<'PY'
+import os, statistics, sys
 name, cpu_s, rss, conns = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
 size_mb = float(sys.argv[5])
 speeds, ttfbs = [], []
@@ -199,11 +206,49 @@ for path in sys.argv[6:]:
     if conns == 1:
         ttfbs.append(float(rows[0][1]) * 1000)
 mb = statistics.median(speeds) if speeds else 0.0
+lo = min(speeds) if speeds else 0.0
+hi = max(speeds) if speeds else 0.0
+spread = (hi - lo) / 2 / mb * 100 if mb else float("nan")
 gb = size_mb * conns / 1024
 cpu_per_gb = cpu_s / gb if gb else float("nan")
-ttfb = "  %8.1f ms" % statistics.median(ttfbs) if ttfbs else "         -"
-rss_col = "%6.1f MiB RSS" % (rss / 1024) if rss else "           -"
-print("  %-11s %8.1f MB/s%s   %7.2f CPU-s/GB   %s" % (name, mb, ttfb, cpu_per_gb, rss_col))
+ttfb = "  TTFB %6.1f ms" % statistics.median(ttfbs) if ttfbs else ""
+rss_col = "%6.1f MiB RSS" % (rss / 1024) if rss else "no client"
+print("  %-11s %8.1f MB/s  (min %6.1f max %6.1f, spread +-%4.1f%%)%s   %7.2f CPU-s/GB   %s"
+      % (name, mb, lo, hi, spread, ttfb, cpu_per_gb, rss_col))
+with open(os.environ["RESULTS"], "a") as out:
+    out.write("%d\t%s\t%f\t%f\t%f\n" % (conns, name, mb, lo, hi))
+PY
+}
+
+# The verdict: a difference smaller than the spreads it came from is not a difference this instrument
+# can see. Saying so is more useful than a ranking, because a ranking invites a conclusion the data
+# does not support.
+verdict() {
+  python3 - "$RESULTS" <<'PY'
+import collections, sys
+rows = collections.defaultdict(dict)
+for line in open(sys.argv[1]):
+    conns, name, med, lo, hi = line.split("\t")
+    rows[int(conns)][name] = (float(med), float(lo), float(hi))
+print()
+print("[bench] can the rows be told apart? (the difference must exceed both rows' spreads)")
+for conns in sorted(rows):
+    seen = rows[conns]
+    names = sorted(seen, key=lambda n: seen[n][0], reverse=True)
+    if len(names) < 2:
+        continue
+    # Every pair, not just each row against the fastest: the interesting question is often between the
+    # two rows in the middle, and a pair the run cannot separate should be stated as such.
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            a, b = names[i], names[j]
+            (m1, l1, h1), (m2, l2, h2) = seen[a], seen[b]
+            diff = abs(m1 - m2)
+            reach = (h1 - l1) / 2 + (h2 - l2) / 2
+            rel = diff / max(m1, m2) * 100
+            state = "RESOLVED" if diff > reach else "NOT RESOLVED at this sample size"
+            print("  %3d conns: %-11s %7.1f  vs %-11s %7.1f   (%4.1f%% apart, reach +-%.1f)  -> %s"
+                  % (conns, a, m1, b, m2, rel, reach, state))
 PY
 }
 
@@ -312,10 +357,11 @@ for conns in $CONNS_LIST; do
   done
 done
 
+verdict
+
 echo
 echo "[bench] done. Notes:"
-echo "  - throughput is a median of ${RUNS} rounds; a VM NAT caps it well below"
-echo "    what the kernels can do, so treat the ranking as more informative than"
-echo "    the absolute value, and compare only rows measured in this same run."
+echo "  - throughput is a median of ${RUNS} rounds **with the spread it came from**; when two rows' spreads overlap, the difference is not resolved by this run and the verdict line says so."
+echo "  - a VM NAT caps throughput well below what the kernels can do, so compare only rows from this same run."
 echo "  - CPU-s/GB is the client process only (the 'direct' row has no client)."
 echo "  - Shadowrocket has no row here; see the header for why and what it needs."
