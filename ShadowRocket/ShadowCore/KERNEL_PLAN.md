@@ -117,8 +117,17 @@
   - **`crypto` 不是什么自研模块，就是 LuaCrypto 0.3.1 的绑定**（
     `_VERSION` 指纹 + 完整的 digest/encrypt/decrypt/sign/verify/hmac/pkey/x509/rand 函数表与 OpenSSL 原语对照）；
     **`http` 只有一个函数 `is_http_request`**（只校验 HTTP/1.x 请求行）——这**推翻了**规范里“请求/响应构造解析”那句。
-  ⚠️ 仍**未实现**：上表四项确实已可开工（名字 + 三个触发位置 + ABI 都已有），但本轮只取证未落代码；另 `rand.status`、`rand.write/cleanup`
-  与`sub_1002D3C88`（Sign/Verify init 无法区分）在 §9.7 里列为未确定。
+  ✅ **脚本层现在真的能加载脚本了（本轮）**：`unpacked/.../PacketTunnel.appex/` 里三份**作者自己的**脚本（`trojan-backend.lua` / `http-backend.lua` / `lightsword-backend.lua`）
+  比反编译更能定契约，已经用它们把 U8 的契约跑通，并据此改正五处（详见 `analysis/FORMATS_RECOVERED.md` §9）：
+  ① 模块必须能用 `require` 拿到（`luaL_requiref(...,glb=1)` 同时进 `package.loaded`），否则每份脚本第一行就死；
+  ② 钩子是**五个**（`wa_lua_on_close_cb` 是第五个，§9 原先写四个）；③ `http` 模块必须注册（两份脚本都 `require` 它）；
+  ④ `crypto.digest` 是表、`digest.new(name)` 返回带 `update`/`final` 方法的对象；
+  ⑤ `htons`/`htonl` 返回**字节串**而不是数字（trojan 脚本把它们拼进头里）——这一点用**作者脚本**才拓得出来。
+  验收（五条测试，其中三条直接加载作者脚本）：trojan 的头逐字节对上（SHA-224("abc") 用 FIPS 180-4 的向量），
+  http 脚本的 CONNECT、握手转换与透传都逐条断言。
+  ⚠️ 仍**未实现**：**驱动这些钩子的\(Lua\) 节点类型**（`Backend`：一条连接 = 一个 `Context` + 五个钩子的循环）——现在脚本能加载、钩子能被调、字节已对，
+  但还没有配置能从它构造出节点（“Lua 节点类型无法从它们构造出来”这条仍然成立于**接线**层面）；另 LuaCrypto 的 OpenSSL 半边
+  （encrypt/decrypt/sign/verify/hmac/pkey/x509）**故意不做**：它要求的是一整套 x509/pkey 栈，与 REALITY/ECH 同一笔交易。
 
 ## 4. 性能方法论清单（地基必须内建，来自 §4.10）
 

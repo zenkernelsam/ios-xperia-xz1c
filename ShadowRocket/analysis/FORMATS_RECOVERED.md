@@ -257,7 +257,14 @@ status：1 New / 2 Keep / 3（收到）/ 4 KeepAlive；metaLen 上限 0x200
 
 ## 9. Lua 脚本层：`backend` 的钩子与 `crypto`/`http` 两个模块
 
-*本节来自第四次以「只读、只汇报」为约束的 IDA 取证任务（在线 IDA MCP + 反编译语料 `analysis/.ida-mcp/raw/`）。**核心更正**：`PORT_SPEC.md §3.5` 记的「8 个 backend 钩子（方法名未记录）」要拆开看——`backend` 模块的 `luaL_Reg` 注册表里**只有已实现的 13 个**，没有第 14 个；真正被脚本约定的只有 **4 个全局回调 `wa_lua_on_*_cb`**，另外 4 个方法根本不调用 Lua。`crypto` 模块 = **LuaCrypto 0.3.1**；`http` 模块只有 **1 个函数** `is_http_request`，不是「请求/响应构造解析」。*
+*本节来自第四次以「只读、只汇报」为约束的 IDA 取证任务（在线 IDA MCP + 反编译语料 `analysis/.ida-mcp/raw/`）。**核心更正**：`PORT_SPEC.md §3.5` 记的「8 个 backend 钩子（方法名未记录）」要拆开看——`backend` 模块的 `luaL_Reg` 注册表里**只有已实现的 13 个**，没有第 14 个；真正被脚本约定的是**五个全局回调**（本节原先写四个，那是只看 C 侧调用点的结果；appex 里三份脚本自身就是反例）：
+`wa_lua_on_flags_cb` / `wa_lua_on_handshake_cb` / `wa_lua_on_read_cb` / `wa_lua_on_write_cb` / **`wa_lua_on_close_cb`**；
+另外 4 个方法根本不调用 Lua。**[已用脚本复核]**
+
+> 补充（把脚本本身当证据之后）：三份脚本都在 `unpacked/Payload/Shadowrocket.app/PlugIns/PacketTunnel.appex/`（`trojan-backend.lua` 57 行、`http-backend.lua` 79 行、`lightsword-backend.lua` 186 行），
+> 它们比反编译更能定契约，已据此修正四处：模块必须能用 `require` 拿到（`luaL_requiref` 的 `glb=1` 既设全局也进 `package.loaded`）；
+> `crypto.digest` 是**表**且 `digest.new(name)` 返回带 `update`/`final` 方法的对象；`htons`/`htonl` 返回**字节串**而不是数字（trojan 脚本把它们拼进头里）；
+> `wa_lua_on_handshake_cb` 返回**布尔**而不是 `RESULT` 码。`crypto` 模块 = **LuaCrypto 0.3.1**；`http` 模块只有 **1 个函数** `is_http_request`，不是「请求/响应构造解析」。*
 
 ### 9.1 装载点（四个模块的 luaopen）
 
