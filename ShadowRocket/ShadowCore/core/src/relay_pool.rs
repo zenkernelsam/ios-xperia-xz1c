@@ -7,15 +7,21 @@
 //!
 //! It is not the default, and the reason is measured rather than assumed. Head
 //! to head against `poll_pipe`, alternating the two arms inside one run
-//! (`bench_relay_shapes`), it is 19% slower with one connection and 29% slower
-//! with sixteen. The gap is a fixed cost per pass that one loop per connection
-//! does not pay: draining the wakeup socket, taking the submission queue, and
-//! polling even when the relay about to be advanced was already known to be
-//! ready - where `poll_pipe` advances its single relay and skips the poll
-//! entirely while bytes are moving. The loop-per-connection shape is therefore
-//! kept for the traffic this kernel actually sees, and this one is kept, tested
-//! and reachable behind `SHADOWCORE_RELAY_POOL` for the connection counts that
-//! need it - well above the sixteen the benchmark uses.
+//! (`bench_relay_shapes`), it *used to be* 19% slower with one connection and
+//! 29% slower with sixteen. The gap was a fixed cost per pass that one loop per
+//! connection does not pay: draining the wakeup socket, taking the submission
+//! queue, and polling even when the relay about to be advanced was already known
+//! to be ready. Two of those three are now gone - the queue is gated by an atomic
+//! count instead of a lock per pass, and the wakeup socket is drained only when
+//! `poll` reports that descriptor - and the same head-to-head now reads **1.01 /
+//! 1.00** (one run) and **1.07 / 0.85** (another, noisier), i.e. par rather than
+//! behind, with a visibly smaller round-to-round spread. Par is not a reason to
+//! move the default: the pool's own claim is about connection counts well above
+//! the sixteen measured here, and that point cannot be judged yet because the
+//! benchmark's fixture breaks at sixty-four (it panics with `ConnectionReset` /
+//! `BrokenPipe`, so the harness, not the pool, is the thing to fix first).
+//! Unset, the per-connection loop stays; `SHADOWCORE_RELAY_POOL=1` reaches this
+//! one.
 //!
 //! A connection is handed over as a `Relay`, the state machine `poll_pipe`
 //! already used. Submission is round-robin into the chosen worker's queue,
@@ -70,6 +76,11 @@ const MAX_WORKERS: usize = 16;
 struct Worker {
     /// Relays waiting to be adopted. The worker takes all of them at once.
     queue: Arc<Mutex<Vec<Relay>>>,
+    /// How many relays are in `queue`, so a worker with nothing to do does not take the lock every
+    /// pass. It is a hint, not a count anyone depends on for correctness: an acquire load of zero
+    /// only says "probably nothing", and the pass that adopts relays re-checks the queue under the
+    /// lock anyway.
+    pending: Arc<AtomicUsize>,
     /// The write end of the worker's wakeup socket. The read end lives in the
     /// thread and is the only descriptor that thread polls when it holds no
     /// relays, so this is also the handle that tells the thread to stop: when
@@ -98,10 +109,16 @@ impl RelayPool {
             wake.set_nonblocking(true)?;
             let queue = Arc::new(Mutex::new(Vec::new()));
             let adopted = Arc::clone(&queue);
+            let pending = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&pending);
             thread::Builder::new()
                 .name("shadowcore-relay".into())
-                .spawn(move || worker(adopted, rx))?;
-            ws.push(Worker { queue, wake });
+                .spawn(move || worker(adopted, counted, rx))?;
+            ws.push(Worker {
+                queue,
+                pending,
+                wake,
+            });
         }
         Ok(RelayPool {
             workers: ws,
@@ -130,6 +147,9 @@ impl RelayPool {
         let k = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         let w = &self.workers[k];
         w.queue.lock().unwrap().push(relay);
+        // Count it before the wakeup byte, so a worker that reads the counter first cannot see "there
+        // is nothing" and then wait for a byte that is already lying in the socket.
+        w.pending.fetch_add(1, Ordering::Release);
         // Either the byte lands, or the socket is full - and a full socket means
         // the worker has bytes it has not drained yet, so it is already on its
         // way back into this queue and the byte is not needed.
@@ -205,7 +225,7 @@ fn drain(relay: &mut Relay) -> bool {
 }
 
 /// Adopt what is queued, move what `poll` reported ready, then wait again.
-fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
+fn worker(queue: Arc<Mutex<Vec<Relay>>>, pending: Arc<AtomicUsize>, wake: UnixStream) {
     let wake_fd = wake.as_raw_fd();
     let mut relays: Vec<Relay> = Vec::new();
     // Reused across passes: the whole point of a shared loop is that these
@@ -229,23 +249,18 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
     let mut idle_since = std::time::Instant::now();
 
     loop {
-        // Clear the wakeup bytes before doing anything else. A byte already
-        // consumed must not make the next poll return immediately, or the
-        // worker spins instead of waiting. A clean end of socket means the pool
-        // that owned this worker is gone, so there is nothing left to serve.
-        loop {
-            match (&wake).read(&mut wake_bytes) {
-                Ok(0) => return,
-                Ok(_) => continue,
-                Err(_) => break,
-            }
-        }
         let mut moved = false;
-        {
+        // Take the queue only when the counter says there may be something in it. Locking every pass
+        // was one of the two fixed costs that made this loop lose to `poll_pipe`; an acquire load is
+        // free next to a lock, and the pass that adopts still re-checks the queue under the lock, so
+        // a load that misses a submission only costs a pass.
+        if pending.load(Ordering::Acquire) > 0 {
             let mut q = queue.lock().unwrap();
             if !q.is_empty() {
                 let first = relays.len();
+                let taken = q.len();
                 relays.append(&mut q);
+                pending.fetch_sub(taken, Ordering::AcqRel);
                 // New relays get one pass unasked. Readiness cannot be relied on
                 // for them: the handshake leaves the request sitting in the
                 // client's read-ahead, and that descriptor stays quiet until
@@ -312,6 +327,21 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
         };
 
         ready.clear();
+        // The wakeup byte is cleared only when the poll said the wake slot has something (a byte, or
+        // the pool's end). Draining the pipe every pass was the other fixed cost: one syscall per pass
+        // for a byte that is usually not there. A submission still cannot be missed, because it takes
+        // the counter *and* writes the byte, and the next pass reads the counter.
+        if fds[0].revents != 0 {
+            loop {
+                match (&wake).read(&mut wake_bytes) {
+                    // A clean end of socket means the pool that owned this worker is gone, so there is
+                    // nothing left to serve.
+                    Ok(0) => return,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
         for (k, slot) in fds[1..].chunks(2).enumerate() {
             if slot[0].revents != 0 || slot[1].revents != 0 {
                 // Hand the readiness to the relay, the same way `poll_pipe` does: without it a
@@ -702,6 +732,10 @@ mod tests {
             SIZE / 1048576
         );
 
+        // One and sixteen only. Sixty-four was added to see where the pool's claim actually lives, and
+        // the fixture itself broke there: the client threads panicked with `ConnectionReset` /
+        // `BrokenPipe`, i.e. this harness (which joins every writer) does not survive that many pairs.
+        // Fixing that is the prerequisite for judging the pool above sixteen connections.
         for conns in [1usize, 16] {
             let (mut pipe, mut pool) = (Vec::new(), Vec::new());
             for round in 0..ROUNDS {
