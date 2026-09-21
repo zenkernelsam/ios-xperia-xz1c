@@ -639,6 +639,24 @@ CPU-s/GB  Xray 1.28  vs sing-box 1.60      (20.0% apart, reach +-0.20) -> RESOLV
 
 **下一步（具体）**：找那多出来的 11%。`io_util::step` 的安排是 `read → buf → extend_from_slice → pending → write`，即**每字节多一次 `memcpy`**；直接读进 `pending` 的尾部就能去掉它。这是 SOCKS 入站路径，而 `bench-ab.sh` **正好能测它**（两臂 = 改前/改后），所以下一个改动就用 A/B 判。
 
+### 8b-6. 下一个假设也试了：“去掉每字节多出的那次拷贝”——A/B 判为**退步**，已撤回
+
+假设（从 §8b-5 推的）：`io_util::step` 的 `read → buf → extend_from_slice → pending → write` 里那次 `memcpy` 就是那 11%。做法：直接读进 `pending` 尾部，并顺手删掉 `Relay` 里那个 32 KiB 的 scratch 字段（它只当长度用了）。单测全绿 ✓。
+
+A/B（64 MiB、6 轮、1 连接，同运行内交替）：
+
+```
+  A(原样)  654.5 MB/s  1.52 CPU-s/GB  2.7 MiB
+  B(直读)  624.5 MB/s  1.60 CPU-s/GB  2.8 MiB
+  B/A: throughput 0.954   CPU-s/GB 1.053   RSS 1.017
+```
+
+**结论：慢 4.6%、每字节多花 5.3% → 退步，已撤回**（回到 HEAD，298 测全绿）。
+**原因是可解释的、而且反直觉**：`h.pending.resize(start + RELAY_BUF, 0)` 每趟把 32 KiB **清零**一次；而旧写法里的 `buf` 是**复用、只清零一次**的，只拷贝 `n` 字节。所以在 macOS 上，“每次 memset 32 KiB”比“每字节拷一次”更贵。
+（要真去掉这次拷贝，得用 `set_len` + 读进未初始化内存那类 unsafe 手法——但那要么引入 unsafe，要么换个不同的缓冲管理；本轮的证据不支持为它冒这个险。）
+
+**这一步关闭了“拷贝”这条分支（且带理由）**：那 11%（CPU-s/GB：我们 1.44 vs Xray 1.28）仍然未解释。下一步得做**每字节 CPU 归因**：给中继加上轻量计数器（每条方向搬迁的字节数、`read`/`write` 调用次数、解出的记录数、`advance`/`poll` 趟数）在退出时打印—— 这是无 root 就能拿到“我们到底多做在哪”的唯一可靠办法（`dtrace` 要 root）。
+
 ## 9. 已踩过的坑（避免重犯）
 - SS `AEAD.Seal` 的 dst 与 plaintext **重叠用法不规范** → 用 `Seal(nil/独立buf,...)`。
 - SS 假服务器**响应方向漏写 salt**。
