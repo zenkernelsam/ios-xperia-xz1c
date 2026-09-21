@@ -5,14 +5,14 @@
 //! they came from. Three things about it are worth naming before the code:
 //!
 //! - **The byte table is part of the file.** `TBLU` maps a key byte to the label the walk compares,
-//! and the engine's writer orders it by key-byte frequency, so a reader that hardcodes the identity
-//! table reads a different trie than the one on disk. The identity table is only what a builder with
-//! no statistics would write.
+//!   and the engine's writer orders it by key-byte frequency, so a reader that hardcodes the identity
+//!   table reads a different trie than the one on disk. The identity table is only what a builder with
+//!   no statistics would write.
 //! - **A leaf is a negative offset**, and its tail holds the rest of the key followed by a NUL and
-//! then the value. So the walk's last step is what decides whether a key is *there*: not being able
-//! to take the next step is a miss, and arriving at a negative offset is where the tail is compared.
+//!   then the value. So the walk's last step is what decides whether a key is *there*: not being able
+//!   to take the next step is a miss, and arriving at a negative offset is where the tail is compared.
 //! - **The value width comes from the magic**: `XDAT` files carry a `u64` per key and anything else
-//! (`SDAT`) a `u32`. Both are little-endian, like the offset.
+//!   (`SDAT`) a `u32`. Both are little-endian, like the offset.
 //!
 //! What is *not* here is the engine's type-bit packing (the `@`/`$`/`%` key prefixes and the low four
 //! bits of the value, §1.5). That belongs to the rule layer, which reads a value and asks "is this
@@ -382,11 +382,12 @@ impl Layout {
         for (byte, child) in &node.children {
             let label = self.table[*byte as usize];
             let slot = (label as i32 + base + 1) as usize;
-            if child.children.is_empty() && child.value.is_some() {
-                // A leaf: the tail holds whatever is left of the key - nothing, when a builder spells
-                // the key out byte by byte - then a NUL, then the value.
-                let value = child.value.expect("a leaf carries a value");
-                self.leaf(slot, label, &[], value);
+            if child.children.is_empty() {
+                if let Some(value) = child.value {
+                    // A leaf: the tail holds whatever is left of the key - nothing, when a builder
+                    // spells the key out byte by byte - then a NUL, then the value.
+                    self.leaf(slot, label, &[], value);
+                }
             } else {
                 self.place(slot, child);
             }
@@ -541,8 +542,8 @@ mod tests {
         let leaf_tail = 1i32;
         let mut units = vec![(0i32, 0u8); 100]; // unit 0 unused, unit 1 is the root
         units[1] = (0, 0);
-        let slot = table[b'a' as usize] as i32 + 0 + 1;
-        units[slot as usize] = (-leaf_tail, table[b'a' as usize]);
+        let slot = (table[b'a' as usize] as i32 + 1) as usize;
+        units[slot] = (-leaf_tail, table[b'a' as usize]);
         let units: Vec<u8> = units
             .iter()
             .flat_map(|(offset, label)| {
