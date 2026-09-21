@@ -231,6 +231,15 @@ export TMPDIR
 OUT="${SB_OUT:-/var/jb/usr/share/shadowbench/shadowbench-report.txt}"
 # 写不了就退到我们的临时目录, 而不是默默失败(tee 会报错但屏幕上还是有输出)
 if ! mkdir -p "$(dirname "$OUT")" 2>/dev/null; then OUT="$TMPDIR/shadowbench-report.txt"; fi
+# 子脚本优先从 BIN_DIR 找, 找不到就退回"本脚本所在目录"。
+# 设备上两者是同一个目录, 但换布局(或用 SB_BIN_DIR 只指一组二进制)时,
+# 硬只认 BIN_DIR 会让第 3/4 节静默失败 —— 已实际撞到过(整份报告 3.3 秒就跑完了)。
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+pick_script() {
+    if [ -x "$BIN_DIR/$1" ]; then echo "$BIN_DIR/$1"; else echo "$SELF_DIR/$1"; fi
+}
+SC_ALL="$(pick_script shadowbench-all)"
+SC_ORIG="$(pick_script shadowbench-original)"
 SZ="${SIZE_MB:-64}"; RN="${RUNS:-5}"; CN="${CONNS:-1 8}"
 {
     echo "== shadowbench report"
@@ -245,13 +254,17 @@ SZ="${SIZE_MB:-64}"; RN="${RUNS:-5}"; CN="${CONNS:-1 8}"
     "$BIN_DIR/shadowbench-dev" 2>&1
     echo
     echo "== 3) four engines, aes-256-gcm, size ${SZ} MiB, runs ${RN}, conns [${CN}]"
-    SIZE_MB="$SZ" RUNS="$RN" CONNS="$CN" SB_BIN_DIR="$BIN_DIR" SB_OUT=none \
-        "$BIN_DIR/shadowbench-all" 2>&1
-    if [ -x "$BIN_DIR/pttool" ] && [ -f "${SB_PACKETTUNNEL:-/var/jb/usr/share/shadowbench/PacketTunnel}" ]; then
+    if [ ! -x "$SC_ALL" ]; then
+        echo "  MISSING: $SC_ALL (check the install)"
+    else
+        SIZE_MB="$SZ" RUNS="$RN" CONNS="$CN" SB_BIN_DIR="$BIN_DIR" SB_OUT=none \
+            "$SC_ALL" 2>&1
+    fi
+    if [ -x "$BIN_DIR/pttool" ] && [ -x "$SC_ORIG" ] && [ -f "${SB_PACKETTUNNEL:-/var/jb/usr/share/shadowbench/PacketTunnel}" ]; then
         echo
         echo "== 4) original engine (component-level, per-record AEAD)"
         RUNS="$RN" SB_BIN_DIR="$BIN_DIR" \
-            "$BIN_DIR/shadowbench-original" "${SB_PACKETTUNNEL:-/var/jb/usr/share/shadowbench/PacketTunnel}" 2>&1
+            "$SC_ORIG" "${SB_PACKETTUNNEL:-/var/jb/usr/share/shadowbench/PacketTunnel}" 2>&1
     else
         echo
         echo "== 4) original engine: SKIPPED (put the decrypted appex at"
@@ -443,8 +456,8 @@ sudo dpkg -i /var/mobile/Documents/ShadowBench_$v.deb
   exec check OK           -> 可以跑
   KILLED (exit 137)       -> 自签没进 trustcache，见下面"常见问题"
 
-跑（一条命令就够，约 3-6 分钟）
-------------------------------
+跑（一条命令就够；装在 VM 上实测 30 秒，iPad 更慢）
+-----------------------------------------------
 /var/jb/usr/bin/shadowbench-report
 它依次做四件事并把全部输出写进一个文件：
   1) 环境/二进制/平台/签名/加载能力自检
@@ -490,6 +503,8 @@ sudo dpkg -r com.shadowbench.engines
   所以同一台机器上两者就相差好几倍（VM 上实测 352.6 MB/s 对 ~1300 MB/s）。
   第 2 节的用途是给出**这台机器的上限**，不是预测原版应该跑多少。
 - 单位区别：第 2 节同时给出 MiB/s 与 MB/s（两者差 4.9%）；原版那条梯子用的是十进制 MB/s。
+- 同一份报告内部的 MB/s 也可能因为机器忙而整体漂（实测同参数两次差 1.5×）。看到
+  数字偏小先看 CPU-s/GiB 与 spread，不要直接当成引擎变差/变好了。
 EOS
     echo "  readme $f"
 }
