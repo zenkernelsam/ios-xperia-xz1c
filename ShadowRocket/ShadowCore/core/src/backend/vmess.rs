@@ -54,7 +54,12 @@ fn now_secs() -> i64 {
 /// UoT framings use with their own name: the caller says what it wants by the name it dials, and the
 /// backend is what has to notice. What differs is the command byte - `Mux` rather than `TCP` - and
 /// without that the node would try to open a *connection* to a name that is not an address.
-fn xudp_target(target: &str) -> bool {
+/// Whether this dial is asking for a mux connection rather than for a host.
+///
+/// The name is the discriminator both Xray and v2ray use, and the port is what a server switches on, so
+/// a target that starts with the magic name is a stream to open on the node's own mux session - which is
+/// what `backend/mux.rs` dials when a node is configured with `mux=1`.
+pub fn xudp_target(target: &str) -> bool {
     target.starts_with(crate::xudp::MAGIC)
 }
 

@@ -14,6 +14,9 @@
 pub mod direct;
 pub mod front;
 pub mod lua_backend;
+/// The mux backend: one node connection, every flow a stream on it (`DLWServer mux`, `mux_pool`).
+#[cfg(unix)]
+pub mod mux;
 pub mod socks5;
 pub mod ss;
 pub mod trojan;
@@ -118,6 +121,16 @@ pub struct Server {
     /// refused where it is built.
     #[serde(default)]
     pub script: String,
+    /// Whether every flow through this node is a stream on one shared mux connection (`mux=`, the
+    /// engine's `-[DLWServer mux]`).
+    ///
+    /// The engine reads it in `-[DLWServer supportsMux]`, and the branch that matters here is the one
+    /// that turns this flag on: with it set, every type except a `Snell` with `proto == 2` reports the
+    /// capability, so what a mux node is refused for is not support but *this kernel not having the
+    /// head for it* - see `mux::supports_mux`. The two fields that corner needs (`xtls`, `proto`) are
+    /// not fields this kernel's node carries, which is why the refusal is stated per type here.
+    #[serde(default)]
+    pub mux: bool,
 }
 
 impl Default for Server {
@@ -143,6 +156,7 @@ impl Default for Server {
             encryption: String::new(),
             udp: 0,
             script: String::new(),
+            mux: false,
         }
     }
 }
@@ -421,7 +435,19 @@ impl Registry {
             }) => Err(format!(
                 "backend type {kind:?} is known but not implemented yet"
             )),
-            Some(Entry { build: Some(f), .. }) => f(srv),
+            Some(Entry { build: Some(f), .. }) => {
+                let backend = f(srv)?;
+                // A mux node is one connection carrying every flow, which is a property of how the node
+                // is reached rather than of the protocol: the wrapper dials the magic address through the
+                // backend underneath and hands each flow a stream on the session it gets back.
+                if !srv.mux {
+                    return Ok(backend);
+                }
+                if !mux::supports_mux(&srv.kind) {
+                    return Err(mux::not_here(&srv.kind));
+                }
+                Ok(Box::new(mux::Mux::new(backend, mux::pool_for(srv))))
+            }
         }
     }
 

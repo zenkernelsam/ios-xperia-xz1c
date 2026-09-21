@@ -102,8 +102,13 @@
   而 `-[DLWTrojanBackend backendHandshake]` 把 `generateMuxData` 当**协议自己的目标头**发出去）、
   `PSH`/`FIN`/`UPD` 与按窗口的发送配额、`maxReuseTimes` 与 30 s 空闲回收、4 个单测（两条会话跨流
   双向收发 + 半关闭、池复用/到限新建、地址块各种形状往返）。
-  ⚠️ **仍未接**：从配置到节点的那一步（`server.mux` 选出一个包着后端工厂的 mux 后端，外层用
-  `v1.mux.cool:666` 拨）、以及 `isSingleMode`/`isPoolMode`（AnyTLS/Snell）与 HTTP/2 版同一管理器。
+  ✅ **已接进配置**（`core/src/backend/mux.rs`，§8b-30）：`mux=1` 在节点上就把后端包起来——外层用
+  `v1.mux.cool:666` 拨（`Vmess`/`VLESS` 自己的 `dial` 把这个名字变成 `command=Mux`），每条流拿到
+  会话上的一个流；池按**节点身份**（type/host/port/凭据/method/tls/obfs）归档，同一条节点共享一个
+  池（引擎的 `server.uuid` 这里没有这个字段）。不给能接的节点（`Shadowsocks`、`Trojan`）就**按名字拒**，
+  不静默降级。4 个单测（第二条流不重拨、配置开关与拒绝词、池按节点键、magic 地址一致）。
+  ⚠️ **仍未做**：Trojan 自己的 mux 头（`backendHandshake` 用 `generateMuxData` 替掉 `generateAuthData`
+  的那个头还没还原）、`isSingleMode`/`isPoolMode`（AnyTLS/Snell）、HTTP/2 版同一管理器。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

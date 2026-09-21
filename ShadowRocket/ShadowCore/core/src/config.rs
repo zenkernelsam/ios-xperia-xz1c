@@ -924,6 +924,7 @@ mod tests {
                     encryption: String::new(),
                     udp: 0,
                     script: String::new(),
+                    mux: false,
                 },
             ],
         };

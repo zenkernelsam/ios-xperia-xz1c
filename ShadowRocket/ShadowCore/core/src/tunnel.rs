@@ -1344,6 +1344,7 @@ mod tests {
                     encryption: String::new(),
                     udp: 0,
                     script: String::new(),
+                    mux: false,
                 })
                 .expect("Shadowsocks backend"),
         );
@@ -1447,6 +1448,7 @@ mod tests {
                             encryption: String::new(),
                             udp: 0,
                             script: String::new(),
+                            mux: false,
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -1614,6 +1616,7 @@ mod tests {
                             encryption: String::new(),
                             udp: 0,
                             script: String::new(),
+                            mux: false,
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -1749,6 +1752,7 @@ mod tests {
                     encryption: String::new(),
                     udp: 0,
                     script: String::new(),
+                    mux: false,
                 })
                 .expect("Shadowsocks backend"),
         );

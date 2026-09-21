@@ -240,6 +240,9 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 #   udp=3                        # XUDP（VMess/VLESS 的 datagram，由 `core/src/xudp.rs` 编码；节点用 `v1.mux.cool:666` + `Mux` 命令被要求）；JSON 名 "udp"；只允许 VLESS/Vmess
 #   encryption=mlkem768x25519plus.native.1rtt.<key>   # VLESS Encryption（§6.2 更正版）；JSON 名 "encryption"；空 = 明文 VLESS
 #   script=/path/backend.lua     # type=Lua：协议由这个脚本实现（§3.5），由 `core/src/backend/lua_backend.rs` 驱动五个 wa_lua_* 钩子；JSON 名 "script"
+#   mux=1                        # 这条节点的每条流都是同一个 mux 连接上的一个流（引擎的 `-[DLWServer mux]`）；JSON 名 "mux"；
+#                                #   由 `core/src/backend/mux.rs` 包住后端（外层拨 `v1.mux.cool:666`），会话是 `core/src/mux_pool.rs`；
+#                                #   目前只允许 Vmess/VLESS（它们的 `dial` 会把 magic 名字变成 `command=Mux`），别的类型按名字拒绝
 #   # 分组（§6.20）：group=<名>,<类型>[,url=…] 与 member=<组>,<节点名>
 ```
 

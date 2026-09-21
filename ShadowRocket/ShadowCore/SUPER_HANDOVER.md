@@ -1251,10 +1251,27 @@ U5 里最后一个未做的大件。结构是 IDA 拆出来的（`DLWMuxManager`
 双向收发、半关闭接到 EOF；池对两条流只拨一次、到 `maxReuseTimes` 才拨第二次（用**拨号计数**证，
 不是计时）；地址块的 IPv4/域名/IPv6/datagram 四种形状往返。
 
-⚠️ **仍未接**：配置到节点的那一步（`server.mux` → 包着后端工厂的 mux 后端，外层用
-`v1.mux.cool:666` 拨），以及 `isSingleMode`/`isPoolMode`（AnyTLS/Snell）与 HTTP/2 版同一管理器。
-`kcp.rs`/`mux_session.rs`/`snappy.rs` 依旧没有生产调用方：它们等的是 kcptun 插件那条路
-（`DLWKcpSession`），而不是普通 mux。
+### 8b-30. mux 接进配置：`mux=1` 一个池，不能接的按名字拒
+
+`core/src/backend/mux.rs` 把 §8b-29 的机制接到配置文件上，三层东西：
+
+1. **一个节点一个池，而且是全局的。** 引擎的 `+[DLWMuxManager sharedInstance]` 是单例，`groups` 按
+   `server.uuid` 归档；本内核的节点没有 uuid 字段，所以键由“能区分是哪个节点”的字段拼成
+   （`type|host|port|凭据|method|tls|obfs`），`pool_for` 就是那个字典。两个配置项写上同一个节点 ⇒ 共用一个池。
+2. **magic 地址是“要一条 mux 连接”的说法。** 包装层只是用 `v1.mux.cool:666` 去调下层后端——
+   `backend/vmess.rs` 的 `xudp_target` 把这个名字变成 `command=Mux`（`Vmess` 与 `VLESS` 共用它，
+   所以把它改成 `pub` 并加了注释），协议怎么拼由后端自己决定，不是这个文件。
+3. **哪些节点能被包装**取自 `-[DLWServer supportsMux]`，但只回答本内核能兼现的那个窄问题：
+   这个类型的后端会不会把 magic 变成 `command=Mux`。引擎的谓词里还有 `xtls`/`proto` 两个字段
+   （那个 `Snell`+`proto==2` 的例外）本内核的节点描述没有，而其它类型（Trojan/SS/AnyTLS…）
+   在这里也没有 mux **头**，所以一律 `not_here` **按名字拒**（静默降级会看起来像成功了）。
+
+**验收**（`backend/mux.rs`，4 个单测）：包装层下第二条流不再拨后端（拨次计数）；`Registry::build`
+在 `mux=1` 的 VLESS 上给出 `Mux` 后端、在 `Shadowsocks` 上给出含类型名的拒绝、并不给被拒的节点建池；
+池键看“是不是同一个节点”（名字不算、端口算，`pool_for` 两次是同一个 `Arc`）；magic 地址与后端读的那个一致。
+
+⚠️ **仍未做**：Trojan 自己的 mux 头（`backendHandshake` 用 `generateMuxData` 替掉 `generateAuthData`
+的那个头还没还原）、`isSingleMode`/`isPoolMode`（AnyTLS/Snell）、HTTP/2 版同一管理器。
 
 
 ## 9. 已踩过的坑（避免重犯）
