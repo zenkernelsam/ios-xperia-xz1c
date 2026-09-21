@@ -1360,6 +1360,28 @@ Xray 的日志只有 `accepted tcp:127.0.0.1:<origin>`，没有 `metalen` 错误
 `xudp` 的 9 条（含新钉住的“空载荷无长度字段”）。
 
 
+### 8b-34. XUDP 对真实 Xray：一次就过，因为上一格已经把帧层碰对了
+
+U6 里最后一个“未验”项。它的形状与 §8b-33 的 mux 段完全一样（Xray 当对端），但意义不同：mux 段是
+**新代码**，而 XUDP 是**早期写好、单测自己对自己过**的那一路——所以它到底是“对的”还是“两半共享同一个
+误解”，只有真对端能说。
+
+`interop.sh` 新增 `=== xudp (peer: Xray) ===`：一个 python UDP echo 做源，规则
+`IP-CIDR,127.0.0.1/32,PROXY` 把它的**地址**（不是名字，免得把 DNS 混进来）指给 PROXY，节点用
+`udp=3` 配成 XUDP，测试发一条 `ping`、等 `pong` 回来。
+
+**结果一次就过**——不是运气，而是因为 U6 与 U5 共用**同一个帧层**（`crate::xudp` 就是 `DLWV2rayFrame`
+的普通形式），而那个帧层在 §8b-33 里已经被 Xray 碰对了三处（头部不带地址、空载荷无长度字段、
+`[metaLen][sessionId][status][option][net][port][addr]` 的字段顺序）。XUDP 只是同一个帧在
+`session_id = 0` + 8 字节 globalID 下的特例，`New` 帧带地址的那一条也早就写对了。
+
+这也是一个值得记下的方法学结果：**一个格式只实现一次、两个调用方共用它，一次对端验证就交了两次学费**。
+如果当初把“数据报帧”和“mux 帧”写成两份，这里会又踩一遍那三个坑。
+
+**验收**：`interop.sh` 的 `=== xudp (peer: Xray) ===` 段（PASS）；单测层面 `udp_entry` 的
+`xudp_carries_a_datagram_both_ways_through_a_node`（`#[ignore]`，由这一段驱动）与 `xudp.rs` 的 9 条。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。

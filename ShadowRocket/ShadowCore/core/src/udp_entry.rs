@@ -1106,6 +1106,66 @@ mod tests {
             .unwrap_or_else(|| panic!("the answer carries no payload: {raw}"))
     }
 
+    /// XUDP against Xray: the datagram framing this kernel writes is the one the peer reads.
+    ///
+    /// The unit tests next door check the frames against our own reader, which is exactly what a shared
+    /// misunderstanding looks like when it passes. Xray is the implementation the layout came from
+    /// (`common/xudp`, and the engine's `DLWV2rayFrame`), and it is also the only one that can say whether
+    /// a `New` frame really is what makes a node dispatch a UDP flow.
+    ///
+    /// The rule says PROXY for the origin's own address rather than a name, because a name would have to
+    /// resolve on the far side and this test is about the framing, not about DNS.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn xudp_carries_a_datagram_both_ways_through_a_node() {
+        let addr = std::env::var("SHADOWCORE_XUDP_INTEROP").expect("set it to host:port");
+        let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
+        let target = std::env::var("SHADOWCORE_XUDP_TARGET").expect("set the UDP origin address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let (thost, tport) = target.split_once(':').expect("host:port");
+        let tport: u16 = tport.parse().expect("a port");
+        let srv = crate::backend::Server {
+            kind: "VLESS".into(),
+            host: host.into(),
+            port: port.parse().expect("a port"),
+            password: uuid,
+            udp: 3,
+            ..crate::backend::Server::default()
+        };
+        let backend = std::sync::Arc::from(
+            crate::backend::Registry::builtin()
+                .build(&srv)
+                .expect("a vless node"),
+        );
+        let mut e = Entry::new(FakeIp::default_range().expect("default"), 53, None);
+        e.set_rules(crate::rules::Rules::parse("IP-CIDR,127.0.0.1/32,PROXY\n").expect("rules"));
+        // `uot` zero and `udp` three is the XUDP framing: the two are not interchangeable, so a node
+        // that was never asked for datagrams refuses rather than being framed by a guess.
+        e.set_backend(backend, 0, 3);
+
+        let dst: Ipv4Addr = thost.parse().expect("an address");
+        assert!(e.claim(&from_client(dst, tport, b"ping")));
+        assert!(
+            e.refusals().is_empty(),
+            "an XUDP datagram is carried, not refused: {:?}",
+            e.refusals()
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut replies = Vec::new();
+        while replies.is_empty() && std::time::Instant::now() < deadline {
+            e.service();
+            replies = e.take_replies();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(replies.len(), 1, "one datagram back");
+        let parsed = udp_packet::parse(&replies[0]).expect("a datagram");
+        assert_eq!(
+            parsed.payload, b"pong",
+            "the echo has to come back through the node: {parsed:?}"
+        );
+    }
+
     /// The channel's own shape: a message in the envelope is opened with the device's key and answered,
     /// and the same datagram without a key is refused with the reason that names the key rather than the
     /// message.

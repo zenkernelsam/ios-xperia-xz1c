@@ -384,6 +384,55 @@ else
   echo "  SKIP: xray is not installed - mux interop is NOT verified"
 fi
 
+# ---- U6: XUDP, datagrams in the mux frames (peer: Xray) ---------------------
+#
+# The last unverified piece of U6, and the same argument as the section above:
+# our own reader agreeing with our own writer is what a shared misunderstanding
+# looks like. Xray's `common/xudp` is where the layout came from, and its server is
+# what has to turn a `New` frame with a global id into a UDP flow.
+#
+# The origin here is a UDP echo rather than the HTTP server: what is being checked
+# is a datagram in each direction, and an echo is the smallest thing that can say
+# one arrived. A rule sends the echo's own address to the proxy, so nothing has to
+# be resolved on the far side - this is about the framing, not about DNS.
+echo "[interop] === xudp (peer: Xray) ==="
+if command -v xray >/dev/null; then
+  XUUID="de305d54-75b4-431b-adb2-eb6b9e546014"
+  XPORT=$(freeport)
+  UPORT=$(freeport)
+  python3 -c "
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((\"127.0.0.1\", $UPORT))
+while True:
+    d, a = s.recvfrom(2048)
+    s.sendto(b'pong', a)
+" >"$TMP/udp-echo.log" 2>&1 & ECHOPID=$!
+  printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"vless","settings":{"clients":[{"id":"%s"}],"decryption":"none"}}],"outbounds":[{"protocol":"freedom"}]}\n' \
+    "$XPORT" "$XUUID" > "$TMP/xr-xudp.json"
+  xray -c "$TMP/xr-xudp.json" >"$TMP/xr-xudp.log" 2>&1 & XRPID=$!
+  if wait_port "$XPORT"; then
+    if env SHADOWCORE_XUDP_INTEROP=127.0.0.1:$XPORT SHADOWCORE_INTEROP_UUID="$XUUID" \
+           SHADOWCORE_XUDP_TARGET=127.0.0.1:$UPORT \
+           cargo test --quiet -- --ignored --nocapture xudp_carries \
+             >"$TMP/xudp-test.log" 2>&1; then
+      grep -E '^test result' "$TMP/xudp-test.log" | sed 's/^/  /' || true
+      echo "  PASS: a datagram went up in a XUDP frame and the echo came back"
+    else
+      echo "  FAIL: XUDP against Xray"
+      cat "$TMP/xudp-test.log" "$TMP/xr-xudp.log"
+      fail=1
+    fi
+  else
+    echo "  FAIL: the xray vless inbound did not start"
+    tail -5 "$TMP/xr-xudp.log"
+    fail=1
+  fi
+  kill $XRPID $ECHOPID 2>/dev/null; XRPID= ECHOPID=
+else
+  echo "  SKIP: xray is not installed - XUDP interop is NOT verified"
+fi
+
 # ---- U2: the SOCKS5 outbound backend (peer: Xray) ---------------------------
 #
 # Here the kernel is a SOCKS5 *client* and Xray is the server, which is the
