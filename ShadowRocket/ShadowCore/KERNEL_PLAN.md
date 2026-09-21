@@ -47,7 +47,7 @@
   ⚠️ VLESS-Enc（§6.2）未做：规范只给了目录形状与几个函数名。
 - **U3 DNS + Fake-IP**：UDP/TCP/DoT/DoH/DoQ + ECH；fake-ip 池与反查（对应 §2.6/§6.15）。
   ✅ 伪 IP 池 + 反查；UDP/TCP（含 RFC 1035 §4.2.2 截断重试）/DoT/DoH(H1 + H2)/**DoQ（RFC 9250）** 均完成，
-  四个传输在 `interop.sh` 里有独立对端，DoQ 跑在 quinn（第三方 QUIC 实现）的服务端上。
+  五个传输在 `interop.sh` 里**各自有独立对端**（Go 节点 / Xray / quic-go），DoQ 的客户端保留一条连接并按查询加流（§5.5.1）。
   ⚠️ **ECH 只有 DNS 半边**（`resolve_ech` 从 HTTPS/SVCB 里取出 ECHConfigList）；握手半边需要 HPKE，
   而 rustls 里`Hpke` **只在 aws-lc-rs provider 实现**（ring 下没有 `hpke.rs`）——要上就得换整个 TLS provider，
   代价是推翻已实测并记录的 ring 选择。**这是需要拍板的事，不是待写的代码。**

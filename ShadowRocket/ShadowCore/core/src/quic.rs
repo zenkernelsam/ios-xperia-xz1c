@@ -28,7 +28,8 @@
 //! wait the DoT and DoH exchanges already make - they open a socket and block on it.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The ALPN token a DoQ connection selects (§4.1.1).
@@ -93,6 +94,14 @@ pub struct Doq {
     /// the fix and not a style choice.
     endpoint: quinn::Endpoint,
     rt: tokio::runtime::Runtime,
+    /// The connection this resolver is kept on, once one has been opened.
+    ///
+    /// RFC 9250 §5.5.1 expects a client to keep a connection and add a stream per query; a handshake
+    /// per query is correct and slower, which is what this did before this field existed.
+    kept: Mutex<Option<quinn::Connection>>,
+    /// How many handshakes have been made, so "one connection, many queries" can be asserted rather
+    /// than believed.
+    handshakes: AtomicUsize,
 }
 
 impl Doq {
@@ -120,10 +129,20 @@ impl Doq {
         // Without this the handshake would have no ALPN to offer and no anchor to check against -
         // which is the whole of what the config above is for.
         endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
-        Ok(Doq { endpoint, rt })
+        Ok(Doq {
+            endpoint,
+            rt,
+            kept: Mutex::new(None),
+            handshakes: AtomicUsize::new(0),
+        })
     }
 
     /// One query, on a stream of its own, run to completion.
+    ///
+    /// The connection is kept: RFC 9250 §5.5.1 expects a client to hold one and add a stream per
+    /// query, and the engine's QUIC stack does exactly that. That is why this asks
+    /// `kept_connection` rather than dialling - and why a query that fails on a kept connection
+    /// forgets it, so the next one dials again instead of writing into a connection that is gone.
     pub fn ask(
         &self,
         at: SocketAddr,
@@ -132,18 +151,27 @@ impl Doq {
         timeout: Duration,
     ) -> Result<Vec<u8>, String> {
         let framed = frame(query)?;
-        self.rt.block_on(async {
-            let connecting = self
-                .endpoint
-                .connect(at, sni)
-                .map_err(|e| format!("{at}: {e}"))?;
-            let conn = tokio::time::timeout(timeout, connecting)
-                .await
-                .map_err(|_| format!("the QUIC handshake with {at} took longer than {timeout:?}"))?
-                .map_err(|e| format!("{at}: {e}"))?;
+        let conn = self.kept_connection(at, sni, timeout)?;
+        let outcome = self.stream_query(&conn, &framed, at, timeout);
+        if outcome.is_err() {
+            // A failed stream is not always a dead connection, but the distinction costs a round trip
+            // to make and keeping a connection that *is* dead is how a resolver stays broken.
+            self.forget();
+        }
+        outcome
+    }
 
+    /// The transaction on a fresh stream: the query out with a FIN, the answer read to the FIN.
+    fn stream_query(
+        &self,
+        conn: &quinn::Connection,
+        framed: &[u8],
+        at: SocketAddr,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        self.rt.block_on(async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
-            send.write_all(&framed).await.map_err(|e| e.to_string())?;
+            send.write_all(framed).await.map_err(|e| e.to_string())?;
             // §4.2: the FIN says no further data will be sent on this stream, which is the client's
             // half of the transaction.
             send.finish().map_err(|e| e.to_string())?;
@@ -163,12 +191,7 @@ impl Doq {
                 Ok(())
             })
             .await;
-            // The connection is this query's, so it goes now - a stream left open would keep the
-            // endpoint's task alive past the answer. The close is awaited (bounded) rather than
-            // merely started: a connection left in the closing state keeps this runtime's driver
-            // waiting for its timer, which is thirty seconds of someone else's idle timeout.
-            conn.close(0u32.into(), b"done");
-            let _ = tokio::time::timeout(Duration::from_millis(200), conn.closed()).await;
+            // The stream is finished either way; the connection is the caller's and outlives this.
             match read {
                 Err(_) => return Err(format!("{at} did not answer within {timeout:?}")),
                 Ok(Err(e)) => return Err(format!("{at}: {e}")),
@@ -188,15 +211,72 @@ impl Doq {
             Ok(message)
         })
     }
+
+    /// The connection to ask on: the kept one while it is alive, a fresh one otherwise.
+    fn kept_connection(
+        &self,
+        at: SocketAddr,
+        sni: &str,
+        timeout: Duration,
+    ) -> Result<quinn::Connection, String> {
+        {
+            let kept = self
+                .kept
+                .lock()
+                .map_err(|_| "the connection lock".to_string())?;
+            if let Some(conn) = kept.as_ref() {
+                if conn.close_reason().is_none() {
+                    return Ok(conn.clone());
+                }
+            }
+        }
+        let conn = self.rt.block_on(async {
+            let connecting = self
+                .endpoint
+                .connect(at, sni)
+                .map_err(|e| format!("{at}: {e}"))?;
+            tokio::time::timeout(timeout, connecting)
+                .await
+                .map_err(|_| format!("the QUIC handshake with {at} took longer than {timeout:?}"))?
+                .map_err(|e| format!("{at}: {e}"))
+        })?;
+        self.handshakes.fetch_add(1, Ordering::Relaxed);
+        *self
+            .kept
+            .lock()
+            .map_err(|_| "the connection lock".to_string())? = Some(conn.clone());
+        Ok(conn)
+    }
+
+    /// Forget the kept connection, so the next query dials again.
+    fn forget(&self) {
+        if let Ok(mut kept) = self.kept.lock() {
+            *kept = None;
+        }
+    }
+
+    /// How many handshakes this resolver has made: one is the shape the RFC expects for many queries,
+    /// and the count is how a test says so instead of trusting it.
+    pub fn handshakes(&self) -> usize {
+        self.handshakes.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for Doq {
-    /// Shut the endpoint down while the runtime is still here.
+    /// Shut the connection and the endpoint down while the runtime is still here.
     ///
     /// The endpoint's driver is a task *on* that runtime, so a runtime dropped first waits for a task
     /// that is waiting on a timer nothing will cancel - measured at quinn's idle timeout, thirty
     /// seconds per endpoint, which is where it showed up (a test suite that passed slowly).
     fn drop(&mut self) {
+        if let Ok(mut kept) = self.kept.lock() {
+            if let Some(conn) = kept.take() {
+                conn.close(0u32.into(), b"done");
+                let _ = self.rt.block_on(async {
+                    tokio::time::timeout(Duration::from_millis(200), conn.closed()).await
+                });
+            }
+        }
         self.endpoint.close(0u32.into(), b"done");
         // Bounded, because a connection abandoned mid-handshake (a resolver that never answered)
         // keeps the endpoint from going idle until QUIC's own idle timeout - and a destructor that
@@ -261,12 +341,18 @@ mod tests {
         assert_eq!(ALPN, "doq");
     }
 
-    /// A QUIC server for the test: quinn's own server side, told to answer one DoQ query.
+    /// A QUIC server for the test: quinn's own server side, told to answer **two** DoQ queries.
     ///
     /// The peer is a third-party implementation of the transport (quinn), and the DNS message inside
     /// is the same shape the Go node already validates in `interop.sh`, so a pass here says the
-    /// framing, the ALPN and the stream lifecycle are what another implementation expects.
-    fn serve_once(cert: &Minted, answer: &[u8]) -> (SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+    /// framing, the ALPN and the stream lifecycle are what another implementation expects. Two
+    /// streams rather than one, because the connection is kept (RFC 9250 §5.5.1) and that is the half
+    /// a single query cannot show.
+    fn serve_queries(
+        cert: &Minted,
+        answer: &[u8],
+        queries: usize,
+    ) -> (SocketAddr, std::thread::JoinHandle<usize>) {
         use std::sync::Mutex;
         let asked: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&asked);
@@ -289,7 +375,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let accepted = rt.block_on(endpoint.accept());
             let Some(incoming) = accepted else {
-                return Vec::new();
+                return 0;
             };
             // `Incoming::accept` has to be called **inside** the runtime context: it is what builds
             // the connection, and quinn spawns that connection's driver with `tokio::spawn`, which
@@ -303,32 +389,42 @@ mod tests {
                     connecting.await.map_err(|e| e.to_string())
                 })
                 .expect("the QUIC handshake completes against a pinned CA");
-            let got = rt.block_on(async {
-                let (mut send, mut recv) = conn.accept_bi().await.expect("one stream");
-                let mut wire = Vec::new();
-                loop {
-                    let mut chunk = [0u8; 4096];
-                    match recv.read(&mut chunk).await {
-                        Ok(Some(n)) if n > 0 => wire.extend_from_slice(&chunk[..n]),
-                        Ok(_) => break,
-                        Err(_) => break,
+            // One stream per query, on the one connection: what a client that keeps its connection
+            // looks like from the server side, and what the client's handshake count is checked
+            // against.
+            let mut messages: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..queries {
+                let got = rt.block_on(async {
+                    let (mut send, mut recv) = conn.accept_bi().await.expect("a stream per query");
+                    let mut wire = Vec::new();
+                    loop {
+                        let mut chunk = [0u8; 4096];
+                        match recv.read(&mut chunk).await {
+                            Ok(Some(n)) if n > 0 => wire.extend_from_slice(&chunk[..n]),
+                            Ok(_) => break,
+                            Err(_) => break,
+                        }
                     }
-                }
-                // The answer goes back on the same stream, framed the same way (§4.2), and the FIN
-                // says the response is complete.
-                send.write_all(&frame(&answer).expect("fits"))
-                    .await
-                    .expect("write");
-                send.finish().expect("finish");
-                // The client closes the connection once it has the answer (see `Doq::ask`), so waiting
-                // for that is what keeps the stream from being cut before it is drained. A sleep here
-                // would be a race dressed up as patience - and a *blocking* sleep would be worse: it
-                // would starve this runtime's own driver, so the bytes would never leave.
-                let _ = conn.closed().await;
-                wire
-            });
-            let (message, _) = take_message(&got).expect("framed").expect("a message");
-            seen.lock().expect("the record").extend_from_slice(&message);
+                    // The answer goes back on the same stream, framed the same way (§4.2), and the FIN
+                    // says the response is complete.
+                    send.write_all(&frame(&answer).expect("fits"))
+                        .await
+                        .expect("write");
+                    send.finish().expect("finish");
+                    wire
+                });
+                let (message, _) = take_message(&got).expect("framed").expect("a message");
+                messages.push(message);
+            }
+            let count = messages.len();
+            for message in messages {
+                seen.lock().expect("the record").extend_from_slice(&message);
+            }
+            // The client keeps the connection, so the end of the answers is not the end of the
+            // connection: this waits for the client to close it (which the test does by dropping its
+            // `Doq`). Closing the endpoint here instead would cut the second answer in flight - the
+            // failure was `connection lost` on exactly the second query.
+            let _ = rt.block_on(conn.closed());
             // Shut the endpoint down while the runtime is still here, and drop it explicitly for the
             // same reason `Doq` declares its fields in the order it does. Both waits are bounded:
             // an endpoint that is waiting on a peer's timer must not hold the test thread for the
@@ -338,7 +434,7 @@ mod tests {
                 tokio::time::timeout(Duration::from_millis(200), endpoint.wait_idle()).await
             });
             drop(endpoint);
-            answer.clone()
+            count
         });
         (local, handle)
     }
@@ -430,16 +526,29 @@ mod tests {
         answer.extend_from_slice(&4u16.to_be_bytes());
         answer.extend_from_slice(&[203, 0, 113, 9]);
 
-        let (addr, server) = serve_once(&cert, &answer);
+        let (addr, server) = serve_queries(&cert, &answer, 2);
         let doq = Doq::new(&cert.ca).expect("an endpoint");
-        let got = doq
+        let first = doq
             .ask(addr, "localhost", &a_query(), Duration::from_secs(5))
             .expect("an answer");
-        assert_eq!(got, answer, "the answer is the message the server framed");
+        let second = doq
+            .ask(addr, "localhost", &a_query(), Duration::from_secs(5))
+            .expect("a second answer");
+        assert_eq!(first, answer, "the answer is the message the server framed");
+        assert_eq!(second, answer, "and so is the second one");
+        // §5.5.1's shape, stated as a count: two queries, one handshake. A resolver that dialled per
+        // query would pass the two assertions above and fail this one.
+        assert_eq!(
+            doq.handshakes(),
+            1,
+            "two queries went out on one connection, not one connection each"
+        );
+        // The connection is the client's to end, and the server is waiting for exactly that.
+        drop(doq);
         assert_eq!(
             server.join().expect("the server thread"),
-            answer,
-            "and the server kept what it was asked"
+            2,
+            "and the node saw two streams on that connection"
         );
     }
 
@@ -470,7 +579,7 @@ mod tests {
         let other = mint_certificate("other");
         let mut answer = a_query();
         answer[2] = 0x81;
-        let (addr, _server) = serve_once(&cert, &answer);
+        let (addr, _server) = serve_queries(&cert, &answer, 1);
         let doq = Doq::new(&other.ca).expect("an endpoint");
         let e = doq
             .ask(addr, "localhost", &a_query(), Duration::from_secs(3))

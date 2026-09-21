@@ -20,7 +20,7 @@ cd "$(dirname "$0")/.."
 TMP=$(mktemp -d)
 BIN="$TMP/ss_server"
 cleanup() {
-  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} ${XRPID:-} ${DNSPID:-} ${DOTPID:-} 2>/dev/null
+  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} ${XRPID:-} ${DNSPID:-} ${DOTPID:-} ${DOQPID:-} 2>/dev/null
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -380,6 +380,56 @@ if command -v xray >/dev/null; then
 else
   echo "  SKIP: xray is not installed - WebSocket interop is NOT verified"
 fi
+
+# ---- U3: the same answers over QUIC (peer: quic-go) ---------------------------
+#
+# The node is the UDP/TCP node's answers on a QUIC stack nobody here wrote, so a pass says the ALPN
+# token, the stream-per-query and the two-octet framing were understood by a second implementation of
+# §4.2 - while the DNS message itself is the one the `dns` segment already judged.
+#
+# Readiness cannot be `wait_port`: QUIC listens on UDP, and the shell's check is a TCP connect. So the
+# script waits for the line the node prints, which is a fact rather than a guess.
+#
+# The other half of the evidence is on the node's side: the test asks two names, and the section then
+# requires the node to have seen **one** connection for them - connection reuse is §5.5.1, and a client
+# that dialled per query would pass the test and fail this count.
+echo "[interop] === doq ==="
+QDER="$TMP/doq.der"
+QPORT=$(freeport)
+"$BIN" -dns -doq -tls-cert "$QDER" "$QPORT" >"$TMP/doq.log" 2>&1 & DOQPID=$!
+for _ in $(seq 1 60); do
+  if [ -s "$QDER" ] && grep -q "doq listening" "$TMP/doq.log"; then break; fi
+  sleep 0.1
+done
+if grep -q "doq listening" "$TMP/doq.log" && [ -s "$QDER" ]; then
+  if SHADOWCORE_DNS_INTEROP="127.0.0.1:$QPORT" SHADOWCORE_DNS_NAME="shadowcore.test" \
+     SHADOWCORE_DNS_ANSWER="203.0.113.9" SHADOWCORE_DNS_DOQ_CERT="$QDER" \
+     cargo test --quiet -- --ignored --nocapture resolves_over_doq_through_the_go_node \
+       >"$TMP/doq-test.log" 2>&1; then
+    grep -E '^test result' "$TMP/doq-test.log" | sed 's/^/  /' || true
+    if ! grep -q '1 passed' "$TMP/doq-test.log"; then
+      echo "  FAIL: the QUIC transport test did not run"
+      cat "$TMP/doq-test.log"
+      fail=1
+    elif [ "$(grep -c 'connection .* opened' "$TMP/doq.log")" != "1" ]; then
+      echo "  FAIL: the node saw more than one connection for two queries"
+      cat "$TMP/doq.log"
+      fail=1
+    else
+      echo "  PASS: two names resolved over DNS-over-QUIC, both on one connection"
+      grep -E 'doq:' "$TMP/doq.log" | sed 's/^/    node: /' || true
+    fi
+  else
+    echo "  FAIL: DoQ against the Go node"
+    cat "$TMP/doq-test.log" "$TMP/doq.log"
+    fail=1
+  fi
+else
+  echo "  FAIL: the doq node did not start"
+  tail -5 "$TMP/doq.log"
+  fail=1
+fi
+kill $DOQPID 2>/dev/null; DOQPID=
 
 # ---- U3: a real DNS resolution, against the Go node -------------------------
 #

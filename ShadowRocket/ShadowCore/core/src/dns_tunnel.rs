@@ -225,6 +225,12 @@ pub struct Resolver {
     /// connection per query would cost an extra round trip and compress nothing, which is why this is
     /// kept here rather than opened inside the exchange.
     doh: HashMap<SocketAddr, Kept>,
+    /// The QUIC connections that are kept, one per upstream.
+    ///
+    /// RFC 9250 §5.5.1 expects exactly this: a client keeps its connection and adds a stream per
+    /// query, which is also what the engine's QUIC stack does. A connection per query would be
+    /// correct and a handshake slower, and the count is exposed for a test rather than trusted.
+    doq: HashMap<SocketAddr, crate::quic::Doq>,
     /// address -> the name a real answer resolved it for.
     ///
     /// The engine keeps a DNS result context (`resultForDomain:` / `saveDNSResult:`) and
@@ -243,6 +249,7 @@ impl Resolver {
             upstreams,
             cache: HashMap::new(),
             doh: HashMap::new(),
+            doq: HashMap::new(),
             by_addr: HashMap::new(),
             timeout: Duration::from_secs(5),
         }
@@ -295,7 +302,7 @@ impl Resolver {
                 Transport::Tcp => exchange_tcp(upstream.at, &attempt, self.timeout),
                 Transport::Tls => exchange_tls(&upstream, &attempt, self.timeout),
                 Transport::Doh => self.doh_exchange(&upstream, &attempt),
-                Transport::Doq => exchange_doq(&upstream, &attempt, self.timeout),
+                Transport::Doq => self.doq_exchange(&upstream, &attempt),
             };
             match reply {
                 Ok(mut reply) => {
@@ -397,6 +404,13 @@ impl Resolver {
         self.doh.len()
     }
 
+    /// How many QUIC connections are kept, so "one connection, many queries" is a count a test can
+    /// read rather than a shape it has to trust.
+    #[cfg(test)]
+    pub fn doq_connections(&self) -> usize {
+        self.doq.len()
+    }
+
     /// A DoH query, preferring HTTP/2 the way RFC 8484 §5.2 does.
     ///
     /// HTTP/2 first, on a connection that is kept between queries. A server that does not speak it
@@ -479,6 +493,36 @@ impl Resolver {
             })
     }
 
+    /// One query over the connection this resolver keeps for that upstream.
+    ///
+    /// The upstream's pinned CA and the name its certificate must carry are required here rather than
+    /// at the call site, so a config that names a QUIC resolver without them is refused instead of
+    /// being dialled without a check.
+    fn doq_exchange(&mut self, upstream: &Upstream, query: &[u8]) -> io::Result<Vec<u8>> {
+        let ca = upstream.ca.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a QUIC upstream needs the CA to pin",
+            )
+        })?;
+        if upstream.sni.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a QUIC upstream needs the name its certificate must carry",
+            ));
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.doq.entry(upstream.at) {
+            let doq = crate::quic::Doq::new(&ca).map_err(io::Error::other)?;
+            slot.insert(doq);
+        }
+        let timeout = self.timeout;
+        let doq = self
+            .doq
+            .get(&upstream.at)
+            .ok_or_else(|| io::Error::other("the QUIC connection went missing"))?;
+        exchange_doq(doq, upstream, query, timeout)
+    }
+
     fn ask(&mut self, upstream: &Upstream, name: &str, qtype: u16) -> Result<Response, String> {
         let id = dns::random_id();
         let mut query = dns::query(id, name, qtype)?;
@@ -496,7 +540,7 @@ impl Resolver {
             Transport::Tcp => exchange_tcp(upstream.at, &query, self.timeout),
             Transport::Tls => exchange_tls(upstream, &query, self.timeout),
             Transport::Doh => self.doh_exchange(upstream, &query),
-            Transport::Doq => exchange_doq(upstream, &query, self.timeout),
+            Transport::Doq => self.doq_exchange(upstream, &query),
         }
         .map_err(|e| e.to_string())?;
         let mut response = dns::parse(&answer)?;
@@ -569,25 +613,17 @@ fn exchange_tls(upstream: &Upstream, query: &[u8], timeout: Duration) -> io::Res
     framed(&mut stream, query)
 }
 
-/// One query over QUIC, on a stream of its own (RFC 9250 §4.2).
+/// One query over QUIC, on a connection the resolver keeps (RFC 9250 §5.5.1).
 ///
-/// The endpoint is built per query, which is where this differs from the RFC's expectation that a
-/// connection is kept and streams are added to it: correct, one handshake slower, and the place a
-/// cache goes (see `quic.rs`).
-fn exchange_doq(upstream: &Upstream, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
-    let ca = upstream.ca.as_deref().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a QUIC upstream needs the CA to pin",
-        )
-    })?;
-    if upstream.sni.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a QUIC upstream needs the name its certificate must carry",
-        ));
-    }
-    let doq = crate::quic::Doq::new(ca).map_err(io::Error::other)?;
+/// The connection is opened on the first query to an upstream and reused after that, which is the
+/// engine's shape and the RFC's; `Doq::ask` is the one place that knows how a stream carries a
+/// query.
+fn exchange_doq(
+    doq: &crate::quic::Doq,
+    upstream: &Upstream,
+    query: &[u8],
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
     doq.ask(upstream.at, &upstream.sni, query, timeout)
         .map_err(io::Error::other)
 }
@@ -1355,6 +1391,52 @@ mod tests {
             response.addresses(),
             vec![want],
             "the Go node's answer inside TLS"
+        );
+    }
+
+    /// The DoQ path against the Go node, whose peer is quic-go - a QUIC stack nobody here wrote.
+    ///
+    /// Two names, one connection: RFC 9250 §5.5.1's shape is what the count asserts on this side, and
+    /// the node's own log is the other half of the evidence (one connection, a stream per query). Two
+    /// *different* names on purpose, because the resolver caches answers and a repeat would never
+    /// reach the wire.
+    #[test]
+    #[ignore = "needs the Go DNS node: run scripts/interop.sh"]
+    fn a_name_resolves_over_doq_through_the_go_node() {
+        let addr = std::env::var("SHADOWCORE_DNS_INTEROP").expect("set host:port");
+        let name = std::env::var("SHADOWCORE_DNS_NAME").expect("set a name to ask for");
+        let want: Ipv4Addr = std::env::var("SHADOWCORE_DNS_ANSWER")
+            .expect("set the address the node answers with")
+            .parse()
+            .expect("address");
+        let ca = std::env::var("SHADOWCORE_DNS_DOQ_CERT").expect("set the CA to pin");
+
+        let server: SocketAddr = addr.parse().expect("host:port");
+        let mut ups = Upstreams::new();
+        ups.push_doq(Pool::System, server, "shadowcore.test", &ca);
+        let mut r = Resolver::new(ups);
+
+        for (round, asked) in [format!("one.{name}"), format!("two.{name}")]
+            .iter()
+            .enumerate()
+        {
+            let response = r
+                .resolve(asked, dns::TYPE_A, 0)
+                .unwrap_or_else(|e| panic!("round {round} over quic: {e}"));
+            assert_eq!(
+                response.question, *asked,
+                "round {round}: the question came back"
+            );
+            assert_eq!(
+                response.addresses(),
+                vec![want],
+                "round {round}: the Go node's answer inside QUIC"
+            );
+        }
+        assert_eq!(
+            r.doq_connections(),
+            1,
+            "two queries were asked on one kept QUIC connection, which is §5.5.1's shape"
         );
     }
 

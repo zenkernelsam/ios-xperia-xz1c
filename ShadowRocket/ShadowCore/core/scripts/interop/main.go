@@ -16,6 +16,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdsa"
@@ -43,6 +44,9 @@ import (
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
+	// A QUIC implementation nobody wrote here: the DoQ node's peer, so the ALPN token, the stream
+	// per query and the two-octet framing are judged by a second implementation of the same RFCs.
+	"github.com/quic-go/quic-go"
 )
 
 // A Trojan node, for verifying the request framing the Rust side builds:
@@ -438,6 +442,7 @@ func main() {
 	trojan := false
 	dns := false
 	h2 := false
+	doq := false
 	tlsCertPath := ""
 	args := os.Args[1:]
 	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' {
@@ -453,6 +458,10 @@ func main() {
 			trojan = true
 		case "-dns":
 			dns = true
+		case "-doq":
+			// DNS over QUIC (RFC 9250) instead of the UDP/TCP listener, so the peer is a QUIC stack
+			// nobody here wrote (quic-go) and the framing is judged by it.
+			doq = true
 		case "-h2":
 			h2 = true
 		case "-relay":
@@ -471,8 +480,17 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: ss_server [-relay] [-method <name>] [-trojan] [-dns|-h2] <port>")
+		fmt.Fprintln(os.Stderr, "usage: ss_server [-relay] [-method <name>] [-trojan] [-dns|-doq|-h2] <port>")
 		os.Exit(2)
+	}
+	// The same DNS answers as the UDP/TCP node, but reached over QUIC: the peer for the Rust side's
+	// RFC 9250 client is quic-go, which is a different implementation of both QUIC and the framing.
+	if doq {
+		if err := serveDoQ(args[0], tlsCertPath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 	// A real HTTP/2 server, which is what says the Rust side's frames and HPACK interoperate with
 	// something that is not itself. Go's standard library turns HTTP/2 on for a TLS listener by itself,
@@ -549,6 +567,94 @@ const dnsTestAddress = "203.0.113.9"
 // It deliberately shares no code with the kernel's DNS codec: a pass then means the
 // wire format matched a second implementation, which is the only kind of check that
 // can tell a shared misunderstanding from a correct one.
+// serveDoQ answers DNS over QUIC (RFC 9250), and its shape is the RFC's: a query and its answer on a
+// **client-initiated bidirectional stream of their own**, each carrying the same two-octet length
+// prefix the TCP framing uses (§4.2), with the client's FIN ending the query and the server's ending
+// the response. One connection carries as many streams as the client opens, which is what the
+// connection-reuse case is and what the Rust side's test counts.
+//
+// The peer is quic-go rather than anything written here, and the answers come from `dnsAnswer`, the
+// same function the UDP/TCP node answers with - so a pass says the QUIC layer and the framing were
+// understood by a second implementation, while the DNS message itself is the one that node has
+// already been judged on.
+func serveDoQ(port string, tlsCert string) error {
+	host := "shadowcore.test"
+	cert, der, err := selfSignedCert(host)
+	if err != nil {
+		return err
+	}
+	if tlsCert != "" {
+		if err := os.WriteFile(tlsCert, der, 0o600); err != nil {
+			return err
+		}
+	}
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		// ECH never applies here: this node has no ECH keys, so a client that offered ECH would see
+		// its inner hello refused rather than decrypted.
+		NextProtos: []string{"doq"},
+	}
+	quicConfig := &quic.Config{}
+
+	addr, err := net.ResolveUDPAddr("udp", "127.0.0.1:"+port)
+	if err != nil {
+		return err
+	}
+	ln, err := quic.ListenAddr(addr.String(), tlsConfig, quicConfig)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+
+	connections := 0
+	streams := 0
+	// The readiness line the harness waits for: a QUIC listener is UDP, so the shell's TCP port check
+	// cannot see it, and saying so out loud beats a sleep that guesses.
+	fmt.Printf("doq listening %s (cert %s, answering %s)\n", ln.Addr().String(), host, dnsTestAddress)
+
+	for {
+		conn, err := ln.Accept(context.Background())
+		if err != nil {
+			return err
+		}
+		connections++
+		fmt.Printf("doq: connection %d opened (alpn %s)\n", connections, conn.ConnectionState().TLS.NegotiatedProtocol)
+		go func(conn *quic.Conn) {
+			for {
+				stream, err := conn.AcceptStream(context.Background())
+				if err != nil {
+					return
+				}
+				streams++
+				go func(stream *quic.Stream) {
+					defer stream.Close()
+					var lenBuf [2]byte
+					if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
+						return
+					}
+					query := make([]byte, int(lenBuf[0])<<8|int(lenBuf[1]))
+					if _, err := io.ReadFull(stream, query); err != nil {
+						return
+					}
+					reply := dnsAnswer(query)
+					if reply == nil {
+						return
+					}
+					fmt.Printf("doq: stream %d asked %d bytes, answering %d\n", streams, len(query), len(reply))
+					framed := make([]byte, 2, 2+len(reply))
+					framed[0] = byte(len(reply) >> 8)
+					framed[1] = byte(len(reply))
+					framed = append(framed, reply...)
+					_, _ = stream.Write(framed)
+					// §4.2: the FIN says the response is complete, so a client reads to the end of the
+					// stream rather than to a byte count.
+					_ = stream.Close()
+				}(stream)
+			}
+		}(conn)
+	}
+}
+
 func serveDNS(port string, tlsCert string) error {
 	udpAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:"+port)
 	if err != nil {
