@@ -3,6 +3,7 @@
 #
 #   bash build.sh app     # 只出 iOS 二进制（三种构建方式见下）
 #   bash build.sh deb     # 出 deb（staging 双布局 + control/postinst + trustcache + dpkg-deb）
+#   bash build.sh readme  # 生成 ShadowBench-README.txt（发布时会自动生成）
 #   bash build.sh publish # 推到飞牛同步目录, 并**清掉那里的旧版本**（DRY_RUN=1 只看不删）
 #   bash build.sh clean   # 回收本工程自己的中间产物（clean all 连 rust 缓存与源码一起清）
 #   bash build.sh all     # app + deb
@@ -420,6 +421,74 @@ run_local() {
         --size-mb "${SIZE_MB:-32}" --runs "${RUNS:-3}" --conns "${CONNS:-1 8}"
 }
 
+# write_readme: 生成与当前版本对应的说明书。用户已经问过两次"Filza 怎么装""怎么删"，
+# 所以把该说的话写在 deb 旁边，而不是只活在聊天里。发布时自动生成。
+write_readme() {
+    # 版本号默认取当前 VERSION, 但发布时会把**那个 deb 自己的版本**传进来 —— 否则
+    # README 写 1.0.390 而包叫 1.0.383（构建后又有新提交就会这样, 已经出现过一次）。
+    local v="${1:-$VERSION}"
+    local f="$OUT/ShadowBench-README.txt"
+    cat > "$f" <<EOS
+ShadowBench $v -- 越狱 iPad 上的四个引擎对照
+================================================
+
+这是一份自足的跑分包：引擎（ShadowCore 的 Rust 内核与 Go 原型、Xray、sing-box、以及
+量原版 Shadowrocket 的那个 pttool）、本机 SS 服务端与 SOCKS 客户端、计量逻辑全在里面，
+不依赖 python/curl/ps（越狱设备上不一定有）。
+
+装（Filza 里点安装也行，就是走 dpkg）
+------------------------------------
+sudo dpkg -i /var/mobile/Documents/ShadowBench_$v.deb
+装完 dpkg 会自己跑一次可执行性检查并打印结果：
+  exec check OK           -> 可以跑
+  KILLED (exit 137)       -> 自签没进 trustcache，见下面"常见问题"
+
+跑（一条命令就够，约 3-6 分钟）
+------------------------------
+/var/jb/usr/bin/shadowbench-report
+它依次做四件事并把全部输出写进一个文件：
+  1) 环境/二进制/平台/签名/加载能力自检
+  2) 设备硬件基线（Go AES-256-GCM，与 pttool 同口径，用来分离"机器差"与"引擎差"）
+  3) 四引擎对照：aes-256-gcm，64 MiB，5 轮取中位，并发 1 与 8
+  4) 原版 appex 的每记录 AEAD（若已把 PacketTunnel 放好）
+想分开跑：shadowbench-selftest / shadowbench-dev / shadowbench-all / shadowbench-original
+
+回传结果（不用手抄）
+------------------
+把 /var/jb/usr/share/shadowbench/shadowbench-report.txt
+丢进 iPad 上飞牛同步的目录，它就会同步到 NAS，再出现在小机器（VM）的同步夹里，我直接读。
+
+原版那一行（可选）
+----------------
+把砸壳的 PacketTunnel（约 9 MB，同步夹里已有一份）放到
+  /var/jb/usr/share/shadowbench/PacketTunnel
+再跑一次 shadowbench-report 就会多出这一行。
+
+卸载（一点不剩地删）
+-------------------
+sudo dpkg -r com.shadowbench.engines
+包内文件（含它自己的临时目录）都会被删；只有你放进去的 PacketTunnel
+与你自己拷出去的 report 副本不属包内资产，会被留下。
+
+常见问题
+--------
+- exec check 报 KILLED (exit 137)：自签二进制没进 trustcache。补救：
+    awk '{print \$1}' /var/jb/usr/share/shadowbench/trustcache.txt   # 列出 CDHash
+    jbctl trustcache add <每个 hash>
+- 某一行 FAIL to start：下面会跟着一段日志尾巴，把那段回传即可。
+- 想换 payload/轮数/并发：SIZE_MB=128 RUNS=7 CONNS="1 8 16" /var/jb/usr/bin/shadowbench-report
+- 想跑第二套 cipher：/var/jb/usr/bin/sbench run --cipher chacha20-ietf-poly1305 ...
+  （注意 ShadowCore-go 的 SS 后端只支持 aes-128/256-gcm，那一行会直接 FAIL）
+
+口径与注意事项
+------------
+- 所有行都在同一个进程内量，共用同一对 origin/SS 服务端，所以只有同一份报告内部的行间可比。
+- 主口径是 CPU-s/GiB（每 GiB 吞吐耗多少秒 CPU），它比 MB/s 跨窗口稳。
+- 原版那一行是**组件级外挂**（直接调 appex 里的纯计算函数），与三个 SOCKS 行不是同一层次。
+EOS
+    echo "  readme $f"
+}
+
 # publish: 把 deb 推到飞牛同步目录, 并**把该目录里的旧版本清掉**（用户明确要求:
 # 那个同步夹不要堆旧包）。做法照搬 WitchOnTheHolyNight_iOS/tools/publish.sh 的约定:
 #   * 同步目录优先取 $SYNC_DIR, 否则自动探测 ~/Library/CloudStorage/飞牛同步-*
@@ -442,8 +511,12 @@ publish() {
 
     local keep="${KEEP:-1}" base dry="${DRY_RUN:-0}"
     base="$(basename "$deb")"
+    local readme="$OUT/ShadowBench-README.txt"
+    # README 按**即将发布的这个包**重新生成, 保证写的版本号与命令里的包名一致
+    write_readme "$(basename "$deb" .deb | sed 's/^ShadowBench_//')" >/dev/null
     if [[ "$dry" != "1" ]]; then
         cp -f "$deb" "$sync/$base" || return 1
+        cp -f "$readme" "$sync/ShadowBench-README.txt" || return 1
     fi
     printf '  published %s -> %s (%s)\n' "$base" "$sync" "$(du -h "$deb" | awk '{print $1}')"
 
@@ -503,6 +576,7 @@ case "${1:-all}" in
     app) build_app "${2:-}" ;;
     deb) build_deb ;;
     publish) publish "${2:-}" ;;
+    readme) write_readme ;;
     clean) clean "${2:-}" ;;
     run) run_local ;;
     all) build_app && build_deb ;;
