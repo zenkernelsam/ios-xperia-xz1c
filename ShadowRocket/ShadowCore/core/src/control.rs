@@ -135,6 +135,36 @@ pub fn new_message_id() -> String {
 /// not a reply: the engine has nothing to answer to - no id to echo, or an action it cannot name -
 /// and neither has this.
 pub fn handle(data: &[u8], counters: &Counters) -> Result<Vec<u8>, String> {
+    handle_with(data, counters, &World::default())
+}
+
+/// What the actions ask about beyond the counters.
+///
+/// `stats.read` needs nothing else, which is why it was the one action this kernel could answer for so
+/// long. The other two do: `group.read` asks what each policy group resolved to, and `dns.lookup` asks
+/// the tunnel to resolve a name. A caller with neither passes [`World::default`] and gets an engine with
+/// no groups and a lookup that fails - which is the same answer the engine gives in those cases.
+#[derive(Default)]
+pub struct World<'a> {
+    /// `<NAME uppercased> -> the member the group resolved to`.
+    ///
+    /// The engine builds this by walking its groups and reading each one's `policy`
+    /// (`-[DLWPolicyGroup policy]`, which is the tester's pick or the selected item), skipping any group
+    /// with none - which is why an unresolved group is absent from the reply rather than empty in it.
+    pub groups: Vec<(String, String)>,
+    /// The resolver, which is the tunnel's own when there is a tunnel to ask.
+    pub resolve: Option<&'a Resolver<'a>>,
+}
+
+/// The tunnel's resolver: `(host, prefer ipv6) -> the addresses`.
+///
+/// A trait object rather than a generic, because a caller holds a [`World`] that may or may not have
+/// one and the two actions that use it do not want to be two code paths - and named rather than spelled
+/// out, because the closure is long enough that the linter calls it a type nobody can read.
+pub type Resolver<'a> = dyn Fn(&str, bool) -> Result<Vec<String>, String> + Send + Sync + 'a;
+
+/// `handle` with a world, which is what a caller that has groups or a resolver uses.
+pub fn handle_with(data: &[u8], counters: &Counters, world: &World) -> Result<Vec<u8>, String> {
     let message = Message::parse(data)?;
     if message.version != VERSION {
         return Err(format!(
@@ -148,11 +178,16 @@ pub fn handle(data: &[u8], counters: &Counters) -> Result<Vec<u8>, String> {
     if message.action.is_empty() {
         return Err("the message asks for nothing".into());
     }
-    dispatch(&message, counters).bytes()
+    dispatch_with(&message, counters, world).bytes()
+}
+
+/// The dispatch table on its own, for a caller with nothing to say about groups or names.
+pub fn dispatch(message: &Message, counters: &Counters) -> Message {
+    dispatch_with(message, counters, &World::default())
 }
 
 /// The dispatch table, with the engine's own answer to an action it does not handle.
-pub fn dispatch(message: &Message, counters: &Counters) -> Message {
+pub fn dispatch_with(message: &Message, counters: &Counters, world: &World) -> Message {
     match message.action() {
         STATS_READ => {
             let stats = Stats::from(counters.snapshot());
@@ -163,8 +198,74 @@ pub fn dispatch(message: &Message, counters: &Counters) -> Message {
                 Err(e) => Message::failure(STATS_READ, message.message_id(), &e.to_string()),
             }
         }
-        // The three whose payloads the spec does not describe, and everything else: the engine's own
-        // answer, so a caller sees the same word it would from the engine.
+        GROUP_READ => {
+            // `allPolicyGroupResults`: a dictionary keyed by each group's name in capitals, whose value
+            // is what that group resolved to. A group that has resolved to nothing is left out.
+            let mut payload = serde_json::Map::new();
+            for (name, policy) in &world.groups {
+                if !policy.is_empty() {
+                    payload.insert(name.to_uppercase(), serde_json::Value::from(policy.clone()));
+                }
+            }
+            Message::response(
+                GROUP_READ,
+                message.message_id(),
+                Some(serde_json::Value::Object(payload)),
+            )
+        }
+        DNS_LOOKUP => {
+            // The request is `{host, preferIPv6}` and the answer is
+            // `{host, ips, preferIPv6, state}`. The two error strings are the engine's own, and they
+            // are what a caller switches on.
+            let payload = message.payload();
+            let host = payload
+                .as_ref()
+                .and_then(|p| p.get("host"))
+                .and_then(|h| h.as_str())
+                .filter(|h| !h.is_empty());
+            let Some(host) = host else {
+                return Message::failure(DNS_LOOKUP, message.message_id(), "missing host");
+            };
+            let prefer_ipv6 = payload
+                .as_ref()
+                .and_then(|p| p.get("preferIPv6"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let Some(resolve) = world.resolve else {
+                return Message::failure(DNS_LOOKUP, message.message_id(), "dns lookup failed");
+            };
+            match resolve(host, prefer_ipv6) {
+                Ok(ips) => {
+                    let answer = serde_json::json!({
+                        "host": host,
+                        // Ordered by preference, which is what `preferIPv6` in the reply is there to
+                        // explain: the engine appends ip4 and ip6 as it finds them.
+                        "ips": ips,
+                        "preferIPv6": prefer_ipv6,
+                        // An unsigned int in the engine's reply. Its numbering is not in the recovered
+                        // evidence - only that the key carries one - so this reports the value a
+                        // successful lookup has: zero.
+                        "state": 0,
+                    });
+                    Message::response(DNS_LOOKUP, message.message_id(), Some(answer))
+                }
+                // The engine's own word for a lookup that did not answer.
+                Err(_) => Message::failure(DNS_LOOKUP, message.message_id(), "dns lookup failed"),
+            }
+        }
+        TSNET_READ => {
+            // The engine answers with `-[DLWTailscaleTunnel tailscaleStatusSnapshotRefreshingRTT:]` - a
+            // Tailscale status snapshot. This kernel has no Tailscale at all (the engine embeds
+            // wireguard-go, magicsock and derp), so there is nothing to snapshot and the honest answer
+            // is the refusal, saying which half is missing rather than that the action is unknown.
+            Message::failure(
+                TSNET_READ,
+                message.message_id(),
+                "no tailscale tunnel in this kernel",
+            )
+        }
+        // Anything the engine has no action for either: its own word, so a caller sees what it would
+        // see from the engine.
         other => Message::failure(other, message.message_id(), UNSUPPORTED),
     }
 }
@@ -368,6 +469,130 @@ pub fn load_or_create_key(path: &std::path::Path) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The three actions the spec did not describe, whose payloads the IDA dig settled:
+    /// `-[DLWTunnelControlDispatcher handleGroupRequest:packet:]` answers with
+    /// `-[DLWRuleManager allPolicyGroupResults]`, and `handleDNSLookupRequest:packet:` with
+    /// `{host, ips, preferIPv6, state}` - with `missing host` and `dns lookup failed` as its own words
+    /// for the two ways it can fail.
+    fn reply_json(reply: &Message) -> serde_json::Value {
+        serde_json::from_slice(&reply.bytes().expect("a reply serialises")).expect("json")
+    }
+
+    fn ask(action: &str, payload: Option<&str>) -> Message {
+        let text = match payload {
+            Some(payload) => format!(
+                r#"{{"version":1,"action":"{action}","messageId":"m","payload":{payload}}}"#
+            ),
+            None => format!(r#"{{"version":1,"action":"{action}","messageId":"m"}}"#),
+        };
+        Message::parse(text.as_bytes()).expect("a request")
+    }
+
+    #[test]
+    fn group_read_answers_with_what_each_group_resolved_to() {
+        let counters = Counters::new();
+        let world = World {
+            groups: vec![
+                ("Proxy".into(), "node-a".into()),
+                // A group that has resolved to nothing: the engine skips it, so it is absent rather
+                // than present and empty.
+                ("auto".into(), String::new()),
+            ],
+            resolve: None,
+        };
+        let json = reply_json(&dispatch_with(&ask(GROUP_READ, None), &counters, &world));
+        assert!(json["error"].is_null(), "got: {json}");
+        assert_eq!(json["payload"]["PROXY"], "node-a", "the name in capitals");
+        assert!(json["payload"].get("AUTO").is_none(), "got: {json}");
+
+        // A world with no groups answers with an empty dictionary, which is what an engine with no
+        // groups has to say.
+        let json = reply_json(&dispatch(&ask(GROUP_READ, None), &counters));
+        assert!(json["error"].is_null(), "got: {json}");
+        assert_eq!(json["payload"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn dns_lookup_answers_the_shape_the_engine_builds() {
+        let counters = Counters::new();
+        let resolve = |_host: &str, prefer: bool| -> Result<Vec<String>, String> {
+            Ok(if prefer {
+                vec!["::1".into(), "1.2.3.4".into()]
+            } else {
+                vec!["1.2.3.4".into(), "::1".into()]
+            })
+        };
+        let world = World {
+            groups: Vec::new(),
+            resolve: Some(&resolve),
+        };
+        let json = reply_json(&dispatch_with(
+            &ask(
+                DNS_LOOKUP,
+                Some(r#"{"host":"example.com","preferIPv6":true}"#),
+            ),
+            &counters,
+            &world,
+        ));
+        assert!(json["error"].is_null(), "got: {json}");
+        assert_eq!(json["payload"]["host"], "example.com");
+        assert_eq!(json["payload"]["preferIPv6"], true);
+        assert_eq!(
+            json["payload"]["ips"][0], "::1",
+            "preference is the resolver's order"
+        );
+        assert_eq!(
+            json["payload"]["state"], 0,
+            "an unsigned int in the engine's reply"
+        );
+
+        // The two failures, in the engine's own words.
+        let json = reply_json(&dispatch_with(
+            &ask(DNS_LOOKUP, Some(r#"{"host":""}"#)),
+            &counters,
+            &world,
+        ));
+        assert_eq!(json["error"], "missing host");
+
+        let failing = |_host: &str, _prefer: bool| -> Result<Vec<String>, String> {
+            Err("nothing answered".into())
+        };
+        let world = World {
+            groups: Vec::new(),
+            resolve: Some(&failing),
+        };
+        let json = reply_json(&dispatch_with(
+            &ask(DNS_LOOKUP, Some(r#"{"host":"example.com"}"#)),
+            &counters,
+            &world,
+        ));
+        assert_eq!(json["error"], "dns lookup failed");
+
+        // And with no resolver at all, which is this kernel until the tunnel's own resolve is wired in:
+        // the same word the engine uses when its lookup does not answer.
+        let json = reply_json(&dispatch(
+            &ask(DNS_LOOKUP, Some(r#"{"host":"example.com"}"#)),
+            &counters,
+        ));
+        assert_eq!(json["error"], "dns lookup failed");
+    }
+
+    #[test]
+    fn the_tailscale_action_says_which_half_is_missing() {
+        let counters = Counters::new();
+        // The engine answers with a Tailscale status snapshot. This kernel has no Tailscale, so the
+        // refusal names that rather than pretending the action is unknown - and an action the engine
+        // does not have still gets the engine's own word.
+        let json = reply_json(&dispatch(
+            &ask(TSNET_READ, Some(r#"{"refreshRTT":true}"#)),
+            &counters,
+        ));
+        assert_eq!(json["error"], "no tailscale tunnel in this kernel");
+
+        let json = reply_json(&dispatch(&ask("something.else", None), &counters));
+        assert_eq!(json["error"], UNSUPPORTED);
+    }
     use crate::usage::{Direction, Route};
 
     fn counters_with_data() -> Counters {
@@ -432,25 +657,20 @@ mod tests {
         assert_eq!(stats.reject, 1);
     }
 
-    /// The actions whose payloads the spec does not describe answer with the engine's own word, and
-    /// so does an action that is not in the table at all.
+    /// An action the engine has no handler for either gets the engine's own word. The three that used
+    /// to answer with it now answer with their own payloads, so this is the *unknown* case only.
     #[test]
-    fn the_other_actions_are_refused_with_the_engines_word() {
+    fn an_action_nothing_handles_gets_the_engines_word() {
         let counters = Counters::new();
-        for action in [GROUP_READ, TSNET_READ, DNS_LOOKUP, "something.else"] {
-            let request = Message::request(action, None, "id-2");
-            let reply = Message::parse(
-                &handle(&request.bytes().expect("bytes"), &counters).expect("an answer"),
-            )
-            .expect("the reply parses");
-            assert_eq!(
-                reply.action(),
-                action,
-                "the reply names the action it answers"
+        let json = reply_json(&dispatch(&ask("stats.write", None), &counters));
+        assert_eq!(json["error"], UNSUPPORTED);
+
+        for action in [GROUP_READ, DNS_LOOKUP, TSNET_READ] {
+            let json = reply_json(&dispatch(&ask(action, None), &counters));
+            assert_ne!(
+                json["error"], UNSUPPORTED,
+                "{action} answers for itself now: {json}"
             );
-            assert_eq!(reply.error.as_deref(), Some(UNSUPPORTED));
-            assert!(!reply.is_success());
-            assert_eq!(reply.payload(), None);
         }
     }
 

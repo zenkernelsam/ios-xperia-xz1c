@@ -110,7 +110,12 @@
   ✅ JSON 信封 + 三项校验 + 四个 action（`stats.read` 等）+ §6.25 的四个字节计数器。
   ✅ **信道加密已实现**（IDA 挖清后）：`DLWENC1` + 16B 随机 iv + AES-256-CBC/PKCS7 + 设备 32B 密钥
   （配置旁边 `control.key`，`tun_control_key=<路径>` 可改），未加密的报文仍需 `tun_control=plain`。
-  ⚠️ `group.read`/`tsnet.read`/`dns.lookup` 的**应答 payload** 未挖到 ⇒ 仍回 `unsupported action`。
+  ⚠️ `group.read`/`tsnet.read`/`dns.lookup` 的**应答 payload 已挖到并实现**：三处分派都在 `-[DLWTunnelControlDispatcher handlePacket:]`（`stats.read`/`group.read`/`tsnet.read`/`dns.lookup` 四个分支）——
+  `group.read` 回 `-[DLWRuleManager allPolicyGroupResults]` = **`{组名大写: 该组解出的 policy}`**（没解出的组**不出现在字典里**，`-[DLWPolicyGroup policy]` 是 tester 的 pick 或 selectedItem）；
+  `dns.lookup` 请求 `{host,preferIPv6}`、回 **`{host,ips,preferIPv6,state}`**，失败词是引擎自己的 `missing host` / `dns lookup failed`；
+  `tsnet.read` 回的是 **Tailscale 状态快照**（`tailscaleStatusSnapshotRefreshingRTT:`）——本内核没有 Tailscale，所以如实拒并**点名缺的是那一半**（不再说“未知 action”）。
+  ⚠️ 仍未接：`World.resolve`（`dns.lookup` 的解析器）还没由隧道自己的解析器填上——**没有解析器时回的就是引擎在解析失败时回的那句话**；
+  `state` 是引擎应答里的一个无符号整数，它的编号不在已还原的证据里（只知道键与类型），所以成功时报 0。
 - **U8 Lua 5.4 脚本层**：backend 模块 15 API，ABI `f(self,data)->(code,data)`（对应 §3.5）。
   ✅ VM 初始化序列 + 调用 ABI（含“返回值字节相同则复用原缓冲”）+ `backend` 13 函数 + 四枚举 + `network`。
   ✅ **两个“未记录”项已逐条取证（`analysis/FORMATS_RECOVERED.md` §9）**，不再是“名字没抓到”：
