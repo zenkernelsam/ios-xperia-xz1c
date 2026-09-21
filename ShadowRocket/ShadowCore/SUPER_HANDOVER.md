@@ -1407,6 +1407,31 @@ U6 里最后一个“未验”项。它的形状与 §8b-33 的 mux 段完全一
 前者应该拿去用真对端验一验，而不是直接标成未做。
 
 
+### 8b-36. VLESS-Enc：被拒的票据不再被重试——而这件事只能在第一次读做
+
+计划里最后一条 VLESS-Enc 的缺口是引用实现的“0-RTT 票据被拒就重拨”。先把假设写清楚：票据被拒会表现在
+`handshake()` 上，于是“在 dial 里重试一次”就行。**去量了一下，假设不成立**：
+
+`resume()` 把 hello（iv + relay 段 + 两张封好的票据记录）写出去就返回 `Conn`，什么也不读——节点的
+应答——那 16 字节的事件——是**第一次读**才到的（`Reader::owed(..., Owe::Random(16), ...)`，即
+`Stage::Key`）。所以 dial 时刻**根本看不到拒绝**，也没有东西可重拨。
+
+所以那件事落到了它唯一能落的地方：第一次读失败且当时还在 `Stage::Key` 时，把共享的票据格清空
+（`Client.ticket` 现在是 `Arc<Mutex<Option<Ticket>>>`，恢复出来的 `Conn` 拿着它的一个克隆）。
+效果与引用一致：**下一次 dial 是完整握手**，而不是拿一张节点已经不认的票据反复失败。为此没有
+在 dial 里加重试循环（那只能重试“写 hello 失败”，与票据无关），“被拒”的错误标记也一并删了——
+**写不出触发条件的代码就是死代码**。
+
+**验收**（`backend/vless_enc.rs` 的 11 条单测里的两条新例）：
+
+- `a_resumption_that_fails_its_first_read_drops_the_ticket`：种一张票据 → 对一个从不应答的 sink 做
+  `handshake`（**成功**——那只是写）→ `has_ticket()` 仍为真 → 第一次读失败 → `has_ticket()` 变假。
+  这条同时把“handshake 看不到拒绝”这个岔路口钉住了。
+- `an_expired_ticket_is_not_resumed_from`：过期票据当场丢弃，随后的握手在 **handshake 里就失败**
+  （完整握手要读 padding 长度）——而恢复的握手永远不会在那时失败，所以“有没有在这里出错”就是
+  “用没用票据”的判据。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。

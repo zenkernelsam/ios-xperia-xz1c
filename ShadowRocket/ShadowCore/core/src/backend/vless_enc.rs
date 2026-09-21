@@ -673,7 +673,12 @@ pub struct Client {
     /// The relay section's length: every key's worth, less the last one's trailing digest.
     relays: usize,
     use_aes: bool,
-    ticket: Mutex<Option<Ticket>>,
+    /// A ticket cache, so a second dial can resume instead of paying for the exchange again.
+    ///
+    /// An `Arc` because the connection shares it: a resumption is not finished when the handshake returns
+    /// (the node's half lands on the first read), and that is where a ticket it will not honour is seen -
+    /// [`Conn::read`] takes it out of this very cell.
+    ticket: Arc<Mutex<Option<Ticket>>>,
 }
 
 impl Client {
@@ -705,7 +710,7 @@ impl Client {
             keys,
             relays,
             use_aes: aes_hardware(),
-            ticket: Mutex::new(None),
+            ticket: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -807,6 +812,35 @@ impl Client {
         self.fresh(stream, hello, iv, nfs_key, nfs, &mut lens, &gaps, rng)
     }
 
+    /// Forget the cached ticket, if there is one.
+    ///
+    /// Not just for a refusal: a caller that knows the node restarted (a different node behind the same
+    /// name) has the same reason, and the cache is the only thing that has to change.
+    pub fn drop_ticket(&self) {
+        let mut held = self.ticket.lock().expect("the ticket");
+        *held = None;
+    }
+
+    /// Whether a ticket is cached, which is what says the next dial will try to resume.
+    pub fn has_ticket(&self) -> bool {
+        let held = self.ticket.lock().expect("the ticket");
+        matches!(held.as_ref(), Some(t) if t.expires > Instant::now())
+    }
+
+    /// A ticket the node has to be asked for again, seeded for a test that has no node to ask.
+    ///
+    /// The policy this exists for - a refusal clears the cache - is not something a server would produce
+    /// on request, so the test starts from a ticket and lets the *refusal* be the thing under test.
+    #[cfg(test)]
+    pub(crate) fn seed_ticket(&self, expires_in: Duration) {
+        let mut held = self.ticket.lock().expect("the ticket");
+        *held = Some(Ticket {
+            pfs_key: vec![0x11u8; 32],
+            handle: vec![0x22u8; handle_size()],
+            expires: Instant::now() + expires_in,
+        });
+    }
+
     /// A resumed session: the node's ticket goes back with a fresh relay section, and the answer
     /// starts with the sixteen bytes the peer's counter and AEAD are derived from.
     #[allow(clippy::too_many_arguments)]
@@ -848,14 +882,19 @@ impl Client {
             .write_all(&hello[..sent])
             .map_err(|e| format!("the hello could not be sent: {e}"))?;
         stream.flush().ok();
-        Ok(Conn::new(
+        let mut conn = Conn::new(
             stream,
             // A resumed session has no peer key yet: the node's first sixteen bytes are what it is
             // derived from, which is why this stage exists at all.
             Reader::owed(united.clone(), self.use_aes, Owe::Random(16), None),
             Writer::new(aead, united, self.use_aes),
             scramble,
-        ))
+        );
+        // The connection carries the cache it was resumed from, because the resumption is not finished
+        // yet: the node's half lands on the first read, and that is where a ticket it will not honour
+        // can be seen (`Conn::read` clears the cache there).
+        conn.ticket = Some(Arc::clone(&self.ticket));
+        Ok(conn)
     }
 
     /// A fresh session: the forward-secrecy exchange goes out in fragments, and the node answers.
@@ -1204,6 +1243,12 @@ impl Reader {
         }
     }
 
+    /// Whether the peer's half of the key exchange is still owed - the state a resumed session starts in,
+    /// and the only state in which a failed read means the ticket.
+    fn awaiting_peer_key(&self) -> bool {
+        self.stage == Stage::Key
+    }
+
     /// A reader whose peer key is already known, which is what a test needs and what the handshake
     /// paths reach through the two stages above.
     fn with_peer(united: Vec<u8>, use_aes: bool, peer: Aead) -> Reader {
@@ -1415,6 +1460,9 @@ pub struct Conn {
     read: Arc<Mutex<Reader>>,
     write: Arc<Mutex<Writer>>,
     scramble: Arc<Mutex<Option<Scramble>>>,
+    /// The ticket cache this connection was resumed from, when it was - held so that a resumption that
+    /// fails can take the ticket out of it.
+    ticket: Option<Arc<Mutex<Option<Ticket>>>>,
 }
 
 impl Conn {
@@ -1429,6 +1477,7 @@ impl Conn {
             read: Arc::new(Mutex::new(read)),
             write: Arc::new(Mutex::new(write)),
             scramble: Arc::new(Mutex::new(scramble)),
+            ticket: None,
         }
     }
 }
@@ -1438,7 +1487,22 @@ impl Read for Conn {
         let mut read = self.read.lock().expect("the reader");
         let mut scramble = self.scramble.lock().expect("the scrambling");
         let mut inner = self.inner.lock().expect("the socket");
-        read.read(&mut **inner, scramble.as_mut(), out)
+        // A resumed session's first read is where the node's half of the ticket exchange arrives, and so
+        // the first place a ticket it will not honour can be *seen* - the handshake writes the hello and
+        // returns (`resume`), so a dial has nothing to judge. That is why the cache is cleared here: a
+        // ticket that failed is worse than none, and clearing it is what makes the next dial a full
+        // handshake instead of a repeat of the same failure.
+        let awaiting = read.awaiting_peer_key();
+        let out_read = read.read(&mut **inner, scramble.as_mut(), out);
+        if awaiting && out_read.is_err() {
+            drop(read);
+            if let Some(ticket) = self.ticket.as_ref() {
+                if let Ok(mut held) = ticket.lock() {
+                    *held = None;
+                }
+            }
+        }
+        out_read
     }
 }
 
@@ -1467,6 +1531,9 @@ impl Stream for Conn {
             read: Arc::clone(&self.read),
             write: Arc::clone(&self.write),
             scramble: Arc::clone(&self.scramble),
+            // A half of a resumed session is still that session: the ticket it might have to drop is the
+            // same cell, and the reader's stage is shared with the other half as well.
+            ticket: self.ticket.as_ref().map(Arc::clone),
         }))
     }
 
@@ -1942,6 +2009,81 @@ mod tests {
                 .expect("the reply comes back");
         }
         assert_eq!(&reply, b"a reply");
+    }
+
+    /// The reference's answer to a ticket the node has stopped honouring: forget it, so the next dial is a
+    /// full handshake rather than a repeat of something that cannot succeed.
+    ///
+    /// Where it happens is the finding this test records. The handshake of a resumed session writes the
+    /// hello and returns (`resume`): the node's half of the exchange lands on the **first read**, so a
+    /// dial has nothing to judge and nothing to redial in. The cache is therefore cleared at that first
+    /// read, which is the only point at which the ticket can be known to have failed.
+    #[test]
+    fn a_resumption_that_fails_its_first_read_drops_the_ticket() {
+        let rng = ring::rand::SystemRandom::new();
+        let node_private =
+            ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::X25519, &rng)
+                .expect("a node key");
+        let node_public = node_private
+            .compute_public_key()
+            .expect("its public half")
+            .as_ref()
+            .to_vec();
+        let spec = format!("{PREFIX}.native.1rtt.100-40-40.{}", b64url(&node_public));
+        let client = Client::new(&spec).expect("a client");
+        client.seed_ticket(Duration::from_secs(60));
+        assert!(client.has_ticket(), "seeded, so the next dial resumes");
+
+        // The node is a sink that never answers. The *handshake* still succeeds - it is a write - which
+        // is exactly why the refusal cannot be noticed there.
+        let mut conn = client
+            .handshake(Box::new(Sink {
+                written: Arc::new(Mutex::new(Vec::new())),
+            }))
+            .expect("the hello itself goes out");
+        assert!(client.has_ticket(), "nothing has failed yet");
+
+        let mut out = [0u8; 64];
+        assert!(
+            conn.read(&mut out).is_err(),
+            "the node's half never arrives, so the first read fails"
+        );
+        assert!(
+            !client.has_ticket(),
+            "and that is where the ticket goes: the next dial will be a full handshake"
+        );
+    }
+
+    /// An expired ticket is dropped on sight rather than being sent to a node that will refuse it, and the
+    /// dial that follows is the fresh one - which is what its error says.
+    #[test]
+    fn an_expired_ticket_is_not_resumed_from() {
+        let rng = ring::rand::SystemRandom::new();
+        let node_private =
+            ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::X25519, &rng)
+                .expect("a node key");
+        let node_public = node_private
+            .compute_public_key()
+            .expect("its public half")
+            .as_ref()
+            .to_vec();
+        let spec = format!("{PREFIX}.native.1rtt.100-40-40.{}", b64url(&node_public));
+        let client = Client::new(&spec).expect("a client");
+        client.seed_ticket(Duration::from_secs(0));
+        assert!(!client.has_ticket(), "zero seconds is already gone");
+        // The fresh path reads the padding length *during* the handshake, so a silent node fails here. That
+        // `expect` is the whole assertion: a **resumed** handshake writes its hello and returns whatever
+        // the node does - it never fails at this point - so an error here says the ticket was not used.
+        let e = client
+            .handshake(Box::new(Sink {
+                written: Arc::new(Mutex::new(Vec::new())),
+            }))
+            .err()
+            .expect("a silent node fails the fresh handshake");
+        assert!(
+            e.to_string().contains("handshake"),
+            "and it is the handshake that failed, which a resumption would not have: {e}"
+        );
     }
 
     /// The hello, byte for byte, against an X25519 NFS key whose private half the test holds: that is
