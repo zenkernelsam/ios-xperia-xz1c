@@ -302,27 +302,46 @@ for conns in sorted(rows):
 PY
 }
 
-# bench_client <name> <socks port> <pid> <conns>
-bench_client() {
-  local name=$1 port=$2 pid=$3 conns=$4 r files=() before after f rss=0 now=0 c0 c1
-  before=$(cpu_seconds "$pid")
-  for r in $(seq 1 "$RUNS"); do
-    f="$TMP/round_${name}_${conns}_${r}.txt"
-    # CPU per **round**, not just for the whole run: throughput moves with the environment (the NAT
-    # alone drifts ~30% between runs) while work per byte does not, so the per-round sample is what
-    # makes "who does less work" answerable. It is also the only way that column can have a spread.
-    c0=$(cpu_seconds "$pid")
-    round "$f" "$port" "$conns"
-    c1=$(cpu_seconds "$pid")
-    python3 -c "print($c1 - $c0)" > "$f.cpu"
-    files+=("$f")
-    # Sample after each round and keep the peak: memory that grows with
-    # connections shows up here even when throughput looks fine.
-    now=$(rss_kib "$pid"); now=${now:-0}
-    [ "$now" -gt "$rss" ] && rss=$now
-  done
-  after=$(cpu_seconds "$pid")
-  report_row "$name" "$(python3 -c "print($after - $before)")" "$rss" "$conns" "${files[@]}"
+# bench_round <name> <socks port> <pid> <conns> <round>: one round of one arm.
+#
+# Round and reporting are separate because the arms are **interleaved**: a fixed order (all of one
+# kernel's rounds, then the next kernel's) lets a drift inside the run land on whichever row happened to
+# be measuring during it. `bench-ab.sh` alternates its two arms for exactly this reason; the three-way
+# comparison has to do the same or its ranking is not trustworthy.
+bench_round() {
+  local name=$1 port=$2 pid=$3 conns=$4 r=$5 f c0 c1 now
+  f="$TMP/round_${name}_${conns}_${r}.txt"
+  # CPU per **round**, not just for the whole run: throughput moves with the environment while work per
+  # byte does not, so the per-round sample is what makes "who does less work" answerable - and it is the
+  # only way that column can have a spread.
+  c0=$(cpu_seconds "$pid")
+  round "$f" "$port" "$conns"
+  c1=$(cpu_seconds "$pid")
+  python3 -c "print($c1 - $c0)" > "$f.cpu"
+  # Peak RSS across the run's rounds, kept per arm in a file for the same reason.
+  now=$(rss_kib "$pid"); now=${now:-0}
+  echo "$now" >> "$TMP/rss_${name}_${conns}.txt"
+}
+
+# report_arm <name> <conns>: the row for one arm, out of the rounds it already ran.
+report_arm() {
+  local name=$1 conns=$2 r files=() rss=0 now
+  for r in $(seq 1 "$RUNS"); do files+=("$TMP/round_${name}_${conns}_${r}.txt"); done
+  while read -r now; do [ "${now:-0}" -gt "$rss" ] && rss=$now; done < "$TMP/rss_${name}_${conns}.txt"
+  report_row "$name" 0 "$rss" "$conns" "${files[@]}"
+}
+
+# rotate_order <round>: the kernel list, rotated by round-1.
+#
+# Interleaving the arms is not enough if the *first* arm is always the same one: with a fixed order the
+# machine's warm-up (or the first arm paying for a cold page cache) lands on the same row every round
+# instead of spreading over all three. Rotating moves that cost around.
+rotate_order() {
+  case $(( ($1 - 1) % 3 )) in
+    0) echo "ShadowCore Xray sing-box" ;;
+    1) echo "Xray sing-box ShadowCore" ;;
+    2) echo "sing-box ShadowCore Xray" ;;
+  esac
 }
 
 # started_ok <name> <pid> <port> <launcher>: a contestant that was installed but
@@ -395,21 +414,34 @@ for conns in $CONNS_LIST; do
     report_row "direct" 0 0 "$conns" "${files[@]}" | sed 's|CPU-s/GB|CPU-s/GB (no client)|'
   fi
 
+  # One round per arm per iteration, order rotated: see `bench_round` and `rotate_order` for why the
+  # three-way comparison cannot use "all rounds of one kernel, then the next".
+  for r in $(seq 1 "$RUNS"); do
+    for core in $(rotate_order "$r"); do
+      case $core in
+        ShadowCore) if [ -z "$SC_BIN" ]; then continue; fi
+                    startfn=start_shadowcore; tag=sc ;;
+        Xray)       if [ "$have_xray" -eq 0 ]; then continue; fi
+                    startfn=start_xray; tag=xr ;;
+        sing-box)   startfn=start_singbox; tag=sb ;;
+      esac
+      PORT=$(freeport)
+      PID=$($startfn "$PORT")
+      PIDS+=("$PID")
+      if started_ok "$core" "$PID" "$PORT" "$TMP/${tag}_$PORT.log"; then
+        bench_round "$core" "$PORT" "$PID" "$conns" "$r"
+      fi
+      kill "$PID" 2>/dev/null
+    done
+  done
+
   for core in ShadowCore Xray sing-box; do
     case $core in
-      ShadowCore) if [ -z "$SC_BIN" ]; then echo "  ShadowCore: SKIP (not built)"; continue; fi
-                  startfn=start_shadowcore; tag=sc ;;
-      Xray)       if [ "$have_xray" -eq 0 ]; then echo "  Xray:       SKIP (not installed)"; continue; fi
-                  startfn=start_xray; tag=xr ;;
-      sing-box)   startfn=start_singbox; tag=sb ;;
+      ShadowCore) if [ -z "$SC_BIN" ]; then continue; fi ;;
+      Xray)       if [ "$have_xray" -eq 0 ]; then continue; fi ;;
     esac
-    PORT=$(freeport)
-    PID=$($startfn "$PORT")
-    PIDS+=("$PID")
-    if started_ok "$core" "$PID" "$PORT" "$TMP/${tag}_$PORT.log"; then
-      bench_client "$core" "$PORT" "$PID" "$conns"
-    fi
-    kill "$PID" 2>/dev/null
+    [ -f "$TMP/rss_${core}_${conns}.txt" ] || continue
+    report_arm "$core" "$conns"
   done
 done
 
