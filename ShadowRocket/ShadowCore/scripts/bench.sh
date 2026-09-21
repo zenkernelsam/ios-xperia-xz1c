@@ -194,21 +194,27 @@ report_row() { # $1 name  $2 cpu_s  $3 rss_kib  $4 conns  $5..n round files
 import os, statistics, sys
 name, cpu_s, rss, conns = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
 size_mb = float(sys.argv[5])
-speeds, ttfbs, cpus = [], [], []
-for path in sys.argv[6:]:
+speeds, ttfbs, cpus, per_round = [], [], [], []
+for r, path in enumerate(sys.argv[6:], start=1):
     rows = [l.split() for l in open(path) if l.strip()]
     if not rows:
         continue
     # A round's aggregate: total bytes over the slowest stream's wall time.
     total_bytes = sum(float(r[0]) for r in rows)
     wall = max(float(r[2]) for r in rows)
-    speeds.append(total_bytes / wall / 1048576 if wall else 0.0)
+    speed = total_bytes / wall / 1048576 if wall else 0.0
+    speeds.append(speed)
     if conns == 1:
         ttfbs.append(float(rows[0][1]) * 1000)
+    cpu_r = float("nan")
     try:
-        cpus.append(float(open(path + ".cpu").read().strip()))
+        cpu_r = float(open(path + ".cpu").read().strip())
+        cpus.append(cpu_r)
     except (OSError, ValueError):
         pass
+    # Kept with its round number: the round file list can have gaps, and a gap that shifted the
+    # numbering would silently pair the wrong rounds in the paired report.
+    per_round.append((r, speed, cpu_r))
 mb = statistics.median(speeds) if speeds else 0.0
 lo = min(speeds) if speeds else 0.0
 hi = max(speeds) if speeds else 0.0
@@ -248,6 +254,14 @@ print("  %-11s %8.1f MB/s  (rounds %6.1f..%6.1f, band +-%4.1f%%)%s   %s   %s"
 with open(os.environ["RESULTS"], "a") as out:
     out.write("%d\t%s\t%f\t%f\t%f\t%f\t%f\t%f\n"
               % (conns, name, mb, mb - half, mb + half, c_med, c_med - c_half, c_med + c_half))
+# And the rounds themselves, for the paired report: a median with a spread still leaves two rows
+# unresolvable when the machine is noisy, while the **ratio inside the same round** has that noise
+# largely cancelled - the two arms shared the machine state. That is the whole reason `bench-ab.sh`
+# alternates instead of comparing two runs.
+with open(os.environ["RESULTS"] + ".rounds", "a") as out:
+    for r, speed, cpu_r in per_round:
+        per_gb = cpu_r / gb if gb else float("nan")
+        out.write("%d\t%s\t%d\t%f\t%f\n" % (conns, name, r, speed, per_gb))
 PY
 }
 
@@ -475,7 +489,64 @@ for conns in sorted(rows):
 PY
 }
 
+# The paired report: per connection count, each row against the one with the best median, computed
+# **round by round** so machine drift cancels into the ratio. A ratio whose IQR touches 1.0 is not a
+# difference this run can see, however far apart the two medians happen to be.
+pairs() {
+  python3 - "$RESULTS" <<'PY'
+import collections, statistics, sys, os
+med = collections.defaultdict(dict)
+rounds = collections.defaultdict(dict)   # (conns, round) -> name -> (speed, cpu_per_gb)
+for line in open(sys.argv[1]):
+    f = line.split("\t")
+    med[int(f[0])][f[1]] = float(f[2])
+try:
+    per_round = open(sys.argv[1] + ".rounds")
+except OSError:
+    per_round = []
+for line in per_round:
+    conns, name, r, speed, cpu = line.split("\t")
+    rounds[(int(conns), int(r))][name] = (float(speed), float(cpu))
+print()
+print("[bench] paired: ratio inside each round (median, +- half IQR), against the fastest contestant")
+want = os.environ.get("PAIR_WITH", "")
+for conns in sorted(med):
+    # `direct` is the ceiling, not a contestant: pairing against it would answer "how far below the
+    # host's own loopback are we", which is a different question from "how do the kernels compare".
+    peers = [n for n in med[conns] if n != "direct"]
+    if not peers:
+        continue
+    ref = want if want in peers else max(peers, key=lambda n: med[conns][n])
+    for name in sorted(med[conns]):
+        if name == ref:
+            continue
+        ratios, cpus_ratio = [], []
+        for (c, _r), seen in rounds.items():
+            if c != conns or name not in seen or ref not in seen:
+                continue
+            if seen[ref][0] > 0:
+                ratios.append(seen[name][0] / seen[ref][0])
+            if seen[name][1] > 0 and seen[ref][1] > 0:
+                cpus_ratio.append(seen[name][1] / seen[ref][1])
+        if not ratios:
+            continue
+        def band(xs):
+            xs = sorted(xs)
+            m = statistics.median(xs)
+            if len(xs) >= 4:
+                q1, q3 = statistics.quantiles(xs, n=4)[0], statistics.quantiles(xs, n=4)[2]
+                return m, (q3 - q1) / 2
+            return m, (xs[-1] - xs[0]) / 2
+        m, half = band(ratios)
+        cm, chalf = band(cpus_ratio) if cpus_ratio else (float("nan"), float("nan"))
+        state = "CANNOT TELL (band touches 1.0)" if abs(m - 1.0) <= half else "RESOLVED"
+        print("  %3d conns: %-11s / %-11s  throughput %.3f +-%.3f   CPU/byte %.3f +-%.3f   -> %s"
+              % (conns, name, ref, m, half, cm, chalf, state))
+PY
+}
+
 verdict
+pairs
 curve
 
 echo
