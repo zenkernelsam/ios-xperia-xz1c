@@ -698,18 +698,19 @@ build-ipad-deb.sh` + `packaging/DEBIAN/` + `vz/stamp_ios.py` + trustcache 生成
    所以 `build.sh run` 模式只跑未改平台的 `.macos` 产物做本地干跑。
 4. staging 目录必须 `chmod 755`（`mktemp` 给 0700，dpkg 会把它当**根目录权限**）。
 
-### 12.3 包内东西与怎么跑（v0.4.320.3）
+### 12.3 包内东西与怎么跑（v1.0.367）
 
-交付物：`ShadowBench_0.4.320.3.deb`（39.08 MB，sha256 `f3fdead7a3f59e6396ad0149a7ca07573e5963caf52e0c6f00d5b5401536ff0f`）。
-历史版本（已被取代）：0.2.320 / 0.3.320 / 0.3.320.1 / 0.4.320.1 / 0.4.320.2。
-> 注意：包里的 `shadowcore` 是**上一次成功构建**的产物——重编时隔壁 Agent 的
-> `core/src/dns_tunnel.rs` 正处于编辑中（`Transport::Doh` 未覆盖，E0004/E0425/E0599），
-> `build.sh app` 会直接返回失败（不会静默）；他们改完后跑 `bash build.sh all` 刷新即可。
-> 也可以只重编单个目标：`bash build.sh app sbench`。
+交付物：`ShadowBench_1.0.367.deb`（41 MB，sha256 `8c633b0d0d8d86b8935e566559af24745a287fce6b7d51529b60dc4f1a886c0e`）。
+历史版本（已被取代）：0.2.320 / 0.3.320 / 0.3.320.1 / 0.4.320.1 / 0.4.320.2 / 0.4.320.3 / 0.3.367。
+> `shadowcore`（8.2 M）是**从最新的能编过的源码**重编的：隔壁已把内核推到 24.6k 行，
+> 新增 QUIC(quinn)、SQLite(rusqlite bundled)、Lua(mlua vendored)、aws-lc，所以体积从 2.5 M
+> 涨到 8.2 M；链接时需要手动带 `libclang_rt.ios.a`（见 §12.6.1）。
+> 版本号规则：`1.0.<提交数>`（单调递增）。旧写法 `0.3.<提交数>` 会被提交数追上而
+> **低于**已发布的 `0.4.320.x`（Debian 分段数值比较：4 > 3），dpkg/apt 会当成降级。
 
 | 文件 | 平台号 | 大小 | 作用 |
 |---|---|---|---|
-| **`shadowcore`** | iOS 10.0 | 2.5 M | **ShadowCore 的 Rust 内核**（`core/`，-Z build-std 编出） |
+| **`shadowcore`** | iOS 14.0 | 8.2 M | **ShadowCore 的 Rust 内核**（最新源码，含 QUIC/SQLite/Lua/aws-lc） |
 | `shadowcore-go` | iOS 14.0 | 5.1 M | ShadowCore 的 Go 原型（`cmd/shadowcore`） |
 | **`sing-box`** | iOS 14.0 | 31 M | 对照引擎，源码浅克隆 v1.14.1 |
 | **`xray`** | iOS 14.0 | 29 M | 对照引擎，源码浅克隆 v26.3.27 |
@@ -722,7 +723,7 @@ build-ipad-deb.sh` + `packaging/DEBIAN/` + `vz/stamp_ios.py` + trustcache 生成
 | `shadowbench-original` | — | — | 原版对拍 + 每记录 AEAD |
 
 ```sh
-sudo dpkg -i /var/mobile/Documents/ShadowBench_0.4.320.3.deb
+sudo dpkg -i /var/mobile/Documents/ShadowBench_1.0.367.deb
 shadowbench-selftest                  # 0) 先自检（每项给"能/不能 + 原因"）
 shadowbench-dev                       # iPad 硬件基线
 shadowbench-all                       # 四引擎对照（SIZE_MB=64 RUNS=5 CONNS="1 8" 可覆盖）
@@ -817,6 +818,7 @@ shadowcore-go、ShadowCore-Rust、sing-box、Xray 都能跟它跑通，说明 SI
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer   # 必须显式导出!
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)                       # iPhoneOS26.2.sdk
 TC=$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin
+RT=$(ls -d "$DEVELOPER_DIR"/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/*/lib/darwin | head -1)
 
 # C (pttool)
 $TC/clang -target arm64-apple-ios14.0 -isysroot "$SDK" -O2 -o pttool.ios pttool.c
@@ -829,15 +831,42 @@ vtool -set-build-version ios 14.0 17.0 -replace -output x x.macos && codesign -f
 RUSTC_BOOTSTRAP=1 CC_aarch64_apple_ios="$TC/clang" \
 CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$TC/clang" \
 CFLAGS_aarch64_apple_ios="-isysroot $SDK -target arm64-apple-ios14.0" \
-CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-isysroot -C link-arg=$SDK" \
+CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-isysroot -C link-arg=$SDK \\
+  -C link-arg=-target -C link-arg=arm64-apple-ios14.0 \\
+  -C link-arg=-L$RT -C link-arg=-lclang_rt.ios" \\
 CARGO_TARGET_DIR=<独立目录> cargo build --release --target aarch64-apple-ios -Z build-std=std
 ```
 
-两个注意点：`xcrun` 默认指向 CommandLineTools（不给 `DEVELOPER_DIR` 就会报 SDK 找不到）；
+三个注意点：`xcrun` 默认指向 CommandLineTools（不给 `DEVELOPER_DIR` 就会报 SDK 找不到）；
 Rust 的 target 目录要**独立**，否则会和隔壁 Agent 的 cargo 抢 build 目录文件锁（实测卡在
-"Blocking waiting for file lock"）。
+"Blocking waiting for file lock"）；**必须显式带 `-target arm64-apple-ios14.0` 与
+`-lclang_rt.ios`** —— rustc 链接时带 `-nodefaultlibs`，不会自动带上 compiler-rt，而
+aws-lc 的目标文件引用 `___chkstk_darwin`（大栈帧的栈探测），缺了就是
+`Undefined symbols: ___chkstk_darwin`；同时 C 对象是按 iOS 14.0 编的，不统一目标版本还能看到
+一堆 "was built for newer iOS version than being linked" 警告。
 
-#### 12.6.2 二进制必须带 entitlements 签名（尤其 pttool）
+#### 12.6.2 编译限流（宿主是 iPad，机器弱，用户明确要求别吃满 CPU）
+
+```sh
+bash build.sh all                      # 默认: JOBS = ncpu 的 70%（8 核 → 5）
+JOBS=3 bash build.sh all               # 再保守一点
+THROTTLE=70 bash build.sh all          # 整棵构建进程树按占空比跑到 ~70%
+QOS=background bash build.sh all       # taskpolicy -b 降到后台优先级
+NO_LIMIT=1 bash build.sh all           # 想吃满时
+```
+
+三层机制与**实测值**：
+
+| 机制 | 作用 | 实测 |
+|---|---|---|
+| `JOBS` | cargo `-j`、go `-p`，并用 `NUM_JOBS`/`CMAKE_BUILD_PARALLEL_LEVEL` 把 C 子构建（ring / aws-lc-sys / libsqlite3-sys / mlua vendored）也限住 | 默认 5（8 核），实跑观测 ≈2.4 核 ≈ **30% 整机** |
+| `THROTTLE=<pct>` | 作业控制(`set -m`)让后台任务自成进程组，再用 `kill -STOP/-CONT -$pgid` 按占空比整组停走 | 同一固定工作量：不限 1.25s → `70` 1.98s → `50` 3.17s，即**实际占空比比请求值更保守**（约低 10 个点） |
+| `QOS=background` | `taskpolicy -b` | 未单独量化，作为辅助 |
+
+两个实现要点：macOS **没有 `setsid`**，所以靠 `set -m` 拿进程组；**不限 C 子构建的并行就等于没限**（一条 `make -j` 能把核吃回去）。
+测占空比时必须用**固定工作量**的任务——第一次我用「墙钟 2 秒自停」的 burn 任务，结果限流看起来“无效”，是测试写错了。
+
+#### 12.6.3 二进制必须带 entitlements 签名（尤其 pttool）
 
 iOS 会拦自签二进制的匿名内存可执行映射，而 `pttool` 正是靠 `mprotect(R+X)` 才能跑 appex 的代码；
 不给 `dynamic-codesigning` 就会在 mprotect 处失败。所以 `ipad/ents/shadowbench.ents.xml` 里给了：

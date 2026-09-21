@@ -7,6 +7,11 @@
 #   bash build.sh all     # app + deb
 #   bash build.sh run     # 在**本机(macOS)** 先搬一遍口径, 确认引擎与 harness 都是活的
 #
+# CPU 限流（宿主是 iPad, 机器弱）:
+#   JOBS=3 THROTTLE=70 bash build.sh all   # 并行 3 个任务 + 整个进程树占空比 70%
+#   QOS=background bash build.sh all       # 降到后台优先级
+#   NO_LIMIT=1 bash build.sh all           # 想吃满 CPU 时用这个
+#
 # 交付到 iPad：产物在 build/ 下，拷到飞牛同步目录就会被送到 NAS，iPad 侧再拉过去
 # （和 VirtualMac 那个 deb 同一条路）：
 #   cp build/ShadowBench_*.deb "$HOME/Library/CloudStorage/飞牛同步-HomeNAS/"
@@ -43,7 +48,23 @@ OUT="${OUT:-$DIR/build}"
 WORK="${WORK:-$DIR/work}"
 MIN_IOS="${MIN_IOS:-14.0}"
 SDK_VER="${SDK_VER:-17.0}"
-VERSION="${VERSION:-0.3.$(git -C "$REPO/.." rev-list --count HEAD 2>/dev/null || echo 0)}"
+# 这台机子(宿主是 iPad)性能弱, 默认不吃满 CPU:
+#   JOBS     —— 并行编译任务数, 默认 ncpu 的 70%（8 核 → 5）
+#   THROTTLE —— 硬占空比限流(百分比), 例 THROTTLE=70 让整个编译进程树平均只占 70%;
+#                并行度只能"少占几个核", 占空比才能把单核也限住(单文件的 cc1/rustc 能吃满一核)
+#   QOS=background —— 用 taskpolicy -b 把构建降到后台优先级
+#   NO_LIMIT=1 —— 想吃满时用这个
+NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+if [[ "${NO_LIMIT:-0}" == "1" ]]; then
+    JOBS="${JOBS:-$NCPU}"
+else
+    JOBS="${JOBS:-$(( NCPU * 7 / 10 ))}"
+    [[ "$JOBS" -lt 2 ]] && JOBS=2
+fi
+# 版本号必须单调递增。之前写成 "0.3.$(提交数)" —— 前缀写死后被提交数追上, 就会出现
+# 0.3.367 **低于** 旧包 0.4.320.3（Debian 比版本是分段数值比较: 4 > 3）, dpkg/apt 会把它
+# 当成降级。现在直接用 1.0.<提交数>: 1.0 高于所有旧版, 且提交数只增不减。
+VERSION="${VERSION:-1.0.$(git -C "$REPO/.." rev-list --count HEAD 2>/dev/null || echo 0)}"
 
 # name : kind : 模块目录 : 目标
 # sing-box / xray-core 的源码拉到 $WORK/src 下(浅克隆, 版本与已装的 macOS 版同 tag),
@@ -69,6 +90,12 @@ xcode_env() {
     SDK="$(xcrun --sdk iphoneos --show-sdk-path)" || return 1
     TC="$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin"
     [[ -x "$TC/clang" ]] || { echo "no clang in Xcode toolchain" >&2; return 1; }
+    # compiler-rt: aws-lc 的目标文件引用 ___chkstk_darwin(大栈帧的栈探测), 它由 libclang_rt.ios.a
+    # 提供。而 rustc 链接时带 -nodefaultlibs, 不会自动带上它 → 必须手动 -L + -lclang_rt.ios,
+    # 否则表现为 "Undefined symbols: ___chkstk_darwin"。
+    CLANG_RT="$(ls -d "$DEVELOPER_DIR"/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/*/lib/darwin 2>/dev/null | head -1)"
+    [[ -n "$CLANG_RT" && -f "$CLANG_RT/libclang_rt.ios.a" ]] || {
+        echo "libclang_rt.ios.a not found under $CLANG_RT" >&2; return 1; }
 }
 
 platform_of() { dyld_info -platform "$1" 2>/dev/null | awk '/iOS|macOS/{print $1, $2}'; }
@@ -86,6 +113,36 @@ sign_and_check() { # $1 = binary
     printf '     %-16s %s   %s\n' "$(basename "$1")" "$(platform_of "$1")" "$(du -h "$1" | awk '{print $1}')"
 }
 
+# throttle_run <pct> <cmd...>: 按占空比限流整棵构建进程树。
+# macOS 没有 setsid, 所以用 bash 的作业控制(set -m)让后台任务自成进程组,
+# 再用 kill -STOP/-CONT 带走负号(=整组)信号。pct 空或 ≥100 则直接跑。
+throttle_run() {
+    local pct=$1; shift
+    if [[ -z "$pct" || "$pct" -ge 100 ]]; then "$@"; return $?; fi
+    local cycle=0.20 on off
+    on=$(awk -v p="$pct" -v c="$cycle" 'BEGIN{printf "%.3f", c*p/100}')
+    off=$(awk -v p="$pct" -v c="$cycle" 'BEGIN{printf "%.3f", c*(100-p)/100}')
+    set -m
+    "$@" & local pid=$!
+    set +m
+    while kill -0 "$pid" 2>/dev/null; do
+        kill -CONT -"$pid" 2>/dev/null || true
+        sleep "$on"
+        kill -STOP -"$pid" 2>/dev/null || true
+        sleep "$off"
+    done
+    wait "$pid"
+}
+
+# build_cmd <cmd...>: 按 QOS/THROTTLE 设置包一层再跑
+build_cmd() {
+    if [[ "${QOS:-}" == "background" ]]; then
+        throttle_run "${THROTTLE:-}" taskpolicy -b "$@"
+    else
+        throttle_run "${THROTTLE:-}" "$@"
+    fi
+}
+
 build_one() { # $1 name $2 kind $3 dir $4 target
     local name=$1 kind=$2 dir=$3 target=$4
     echo "  -- $name ($kind)"
@@ -93,7 +150,7 @@ build_one() { # $1 name $2 kind $3 dir $4 target
     go)
         # 先出 macOS 版留着做本地干跑(run 模式), 再改平台号出 iOS 版
         ( cd "$dir" && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 \
-            go build -trimpath -ldflags "-s -w" -o "$OUT/$name.macos" "$target" ) || return 1
+            build_cmd go build -p "$JOBS" -trimpath -ldflags "-s -w" -o "$OUT/$name.macos" "$target" ) || return 1
         vtool -set-build-version ios "$MIN_IOS" "$SDK_VER" -replace \
             -output "$OUT/$name" "$OUT/$name.macos" || return 1
         ;;
@@ -104,13 +161,16 @@ build_one() { # $1 name $2 kind $3 dir $4 target
         ;;
     rust)
         xcode_env || return 1
+        # NUM_JOBS / CMAKE_BUILD_PARALLEL_LEVEL 是给 C 子构建(ring, aws-lc-sys, libsqlite3-sys,
+        # mlua vendored)用的 —— 它们自己会按这两个变量开并行 make, 不限它们就等于没限。
         ( cd "$dir" && \
           CARGO_TARGET_DIR="$WORK/rust-ios-target" RUSTC_BOOTSTRAP=1 \
+          NUM_JOBS="$JOBS" CMAKE_BUILD_PARALLEL_LEVEL="$JOBS" \
           CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$TC/clang" \
           CC_aarch64_apple_ios="$TC/clang" CXX_aarch64_apple_ios="$TC/clang++" \
           CFLAGS_aarch64_apple_ios="-isysroot $SDK -target arm64-apple-ios$MIN_IOS" \
-          CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-isysroot -C link-arg=$SDK" \
-          cargo build --release --target aarch64-apple-ios -Z build-std=std ) || return 1
+          CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-isysroot -C link-arg=$SDK -C link-arg=-target -C link-arg=arm64-apple-ios$MIN_IOS -C link-arg=-L$CLANG_RT -C link-arg=-lclang_rt.ios" \
+          build_cmd cargo build --release -j "$JOBS" --target aarch64-apple-ios -Z build-std=std ) || return 1
         cp "$WORK/rust-ios-target/aarch64-apple-ios/release/$target" "$OUT/$name" || return 1
         ;;
     *) echo "unknown kind: $kind" >&2; return 1 ;;
