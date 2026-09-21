@@ -62,7 +62,8 @@
 - **U4 规则引擎**：四源自适应（内存 Trie / SQLite 后缀走查 / dastrie / MMDB）（对应 §3.1/§6.17）。
   ✅ 匹配半边 + 接线；**四源实现了两源**：小集内存（索引）/ 大集 SQLite（`hostCount <= 1023` 是规范阈值，
   后缀走查逐标签去首），并有**阈值两侧的差分测试**（40×300×40，两源必须答案一致）。
-  ⚠️ **格式已还原、待实现**：`analysis/FORMATS_RECOVERED.md` 里有 dastrie（`rule.trie` 容器/unit/走查）与 `payload:`/`RULE-SET`/`DOMAIN-SET`（**文本**行语法）的逐字段规格 —— 它们不再是“不能做”。MMDB 仍未做。
+  ✅ **`RULE-SET`/`DOMAIN-SET` 文本加载已实现**（按 `analysis/FORMATS_RECOVERED.md` §3 的还原读法，**原地展开**以保住“第一条命中”的顺序）。
+  ⚠️ **格式已还原、待实现**：dastrie（`rule.trie` 容器/unit/走查）—— 不再是“不能做”。MMDB 仍未做。
   注：那项分析还**改写了**本项目当时对类型位的猜测（不是节点存 1/2 位，而是 key 前缀 + 值低 4 位掩码）。
 - **U5 传输抽象**：Chain/Socket（TLS/mux/HTTP2/连接池/多跳）（对应 §2.9/§6.16）。
   ✅ TLS 包装、HTTP/2 层（帧 + HPACK）、**WebSocket obfs**（RFC 6455，作为 SS 的内层传输）。

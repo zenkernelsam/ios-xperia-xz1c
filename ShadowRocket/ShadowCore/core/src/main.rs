@@ -417,16 +417,29 @@ fn run(prog: &str, args: &[&str]) -> bool {
 /// stops the run with the file named: a device that started anyway would be running with fewer
 /// rules than its config asked for, which is the failure that looks like success.
 fn load_rules(tun_cfg: &config::TunConfig, cfg_path: &str) -> Result<rules::Rules, String> {
-    let mut rules = rules::Rules::parse(&tun_cfg.rules.join("\n"))?;
     // Relative to the config, because that is where a path in the config is read from.
     let dir = std::path::Path::new(cfg_path)
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_default();
+    // `RULE-SET`/`DOMAIN-SET` are pulled in **before** parsing, in place: the rules a set holds take
+    // the position of the line that names it, because in this list order is the semantics. Paths are
+    // relative to the config, like `rule_file=` above.
+    let read_set = |path: &str| -> Result<String, String> {
+        let at = dir.join(path);
+        std::fs::read_to_string(&at).map_err(|e| format!("{e}"))
+    };
+    let mut read_for_rules = read_set;
+    let explicit = rules::Rules::expand_sets(&tun_cfg.rules.join("\n"), &mut read_for_rules)?;
+    let mut rules = rules::Rules::parse(&explicit)?;
     for file in &tun_cfg.rule_file {
         let at = dir.join(file);
         let text = std::fs::read_to_string(&at).map_err(|e| format!("{}: {e}", at.display()))?;
-        let from_file = rules::Rules::parse(&text).map_err(|e| format!("{}: {e}", at.display()))?;
+        let mut read_for_file = read_set;
+        let expanded = rules::Rules::expand_sets(&text, &mut read_for_file)
+            .map_err(|e| format!("{}: {e}", at.display()))?;
+        let from_file =
+            rules::Rules::parse(&expanded).map_err(|e| format!("{}: {e}", at.display()))?;
         println!("  rule_file {}: {} rule(s)", at.display(), from_file.len());
         // A document that cannot be planned is a document that cannot be loaded, and half a rule list
         // is worse than a refusal: say which file, and stop.

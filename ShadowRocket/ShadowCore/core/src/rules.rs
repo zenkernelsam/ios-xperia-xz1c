@@ -17,9 +17,12 @@
 //!
 //! - **`GEOIP`, `IP-ASN`** need an MMDB. Parsed and recorded as unsupported, and the rule
 //!   is reported at load: a config that leans on them must not look like it matched.
-//! - **`RULE-SET`, `DOMAIN-SET`, `SCRIPT`** need loading, and the spec records `payload:` as
-//!   "the RULE-SET content section" without saying what its lines look like. Unsupported
-//!   and reported, rather than an invented format.
+//! - **`RULE-SET`, `DOMAIN-SET`** are loaded: the line names a file and its rules are spliced in at
+//!   that position (the mapping is the one recovered from the engine - `payload:` marks the bare-value
+//!   section, `/` means `IP-CIDR`, `+.` means `DOMAIN-SUFFIX`; see `analysis/FORMATS_RECOVERED.md` §3).
+//!   The only way they end up unsupported is a file that could not be read, which stops the load.
+//! - **`SCRIPT`** rules need the scripting engine wired to the matcher: parsed, kept, and reported
+//!   as unsupported rather than an invented format.
 //! - **`extended-matching`** is recorded as a flag with no description of what it changes.
 //!   Parsed, kept on the rule, and reported as not applied - silently matching as if it were
 //!   off would be a wrong answer that looks like a right one.
@@ -496,6 +499,66 @@ fn mask(ip: IpAddr, len: u8) -> Option<IpAddr> {
 }
 
 impl Rules {
+    /// Expand `RULE-SET,<path>,<policy>` and `DOMAIN-SET,<path>,<policy>` lines into the rules their
+    /// files hold, **in place**, and hand back the text `parse` can read.
+    ///
+    /// In place, because the order is the semantics: a set's rules take the position of the line that
+    /// pulled them in, so "first match wins" still means what was written.
+    ///
+    /// The mapping is the one recovered from the engine (`analysis/FORMATS_RECOVERED.md` §3) rather
+    /// than invented:
+    ///
+    /// * `DOMAIN-SET`: a line starting with `.` is a `DOMAIN-SUFFIX` (the dot is notation for "this and
+    ///   below", so it is not part of the argument); anything else is a `DOMAIN`.
+    /// * `RULE-SET`: `payload:` marks the section whose lines are bare values - one with a `/` is an
+    ///   `IP-CIDR`, one starting `+.` is a `DOMAIN-SUFFIX`, anything else is a `DOMAIN`. Lines *before*
+    ///   the marker are already `TYPE,ARG` rules and are passed through as they are.
+    /// * Both kinds skip blank lines and comments (`;`, `#`, `//`), and the policy (and `no-resolve`) the
+    ///   set line carried applies to everything it expanded to - unless a line inside the file names its
+    ///   own.
+    pub fn expand_sets(
+        text: &str,
+        read: &mut dyn FnMut(&str) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let mut out = String::new();
+        for (i, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                out.push_str(raw);
+                out.push('\n');
+                continue;
+            }
+            let mut fields = line.split(',').map(str::trim);
+            let first = fields.next().unwrap_or_default().to_ascii_uppercase();
+            if first != "RULE-SET" && first != "DOMAIN-SET" {
+                out.push_str(raw);
+                out.push('\n');
+                continue;
+            }
+            let mut rest: Vec<&str> = fields.collect();
+            let path = rest
+                .first()
+                .copied()
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| format!("line {}: {first} needs a file", i + 1))?;
+            rest.remove(0);
+            // What the set line carried, for every rule the file turns into.
+            let suffix = if rest.is_empty() {
+                String::new()
+            } else {
+                format!(",{}", rest.join(","))
+            };
+            let body = read(path).map_err(|e| format!("line {}: {first} {path}: {e}", i + 1))?;
+            let expanded = if first == "DOMAIN-SET" {
+                expand_domain_set(&body, &suffix)
+            } else {
+                expand_rule_set(&body, &suffix)
+            };
+            out.push_str(&expanded);
+        }
+        Ok(out)
+    }
+
     /// Parse a rule document.
     ///
     /// Only a malformed *line* is an error (an unknown type, or a rule with nothing to match
@@ -780,12 +843,74 @@ fn kind_of(name: &str) -> Option<Kind> {
             Kind::Unsupported("matching needs the request's HTTP layer, which is not here")
         }
         "URL-REGEX" => Kind::Unsupported("matching needs the request's URL, which is not here"),
-        "RULE-SET" => Kind::Unsupported("loading a rule set is not implemented"),
-        "DOMAIN-SET" => Kind::Unsupported("loading a domain set is not implemented"),
+        "RULE-SET" => {
+            Kind::Unsupported("a rule set that was not expanded (its file could not be read)")
+        }
+        "DOMAIN-SET" => {
+            Kind::Unsupported("a domain set that was not expanded (its file could not be read)")
+        }
         "SCRIPT" => Kind::Unsupported("script rules are not implemented"),
         _ => return None,
     };
     Some(kind)
+}
+
+/// `DOMAIN-SET`: one value per line, a leading `.` meaning "this and below".
+fn expand_domain_set(body: &str, suffix: &str) -> String {
+    let mut out = String::new();
+    for raw in body.lines() {
+        let line = raw.trim();
+        if set_line_skipped(line) {
+            continue;
+        }
+        match line.strip_prefix('.') {
+            Some(rest) if !rest.is_empty() => {
+                out.push_str(&format!("DOMAIN-SUFFIX,{rest}{suffix}\n"));
+            }
+            _ => out.push_str(&format!("DOMAIN,{line}{suffix}\n")),
+        }
+    }
+    out
+}
+
+/// A line no set file can mean: blank, a comment, or shorter than two characters (the engine's own
+/// `len < 2` rule).
+fn set_line_skipped(line: &str) -> bool {
+    line.len() < 2 || line.starts_with(';') || line.starts_with('#') || line.starts_with("//")
+}
+
+/// `RULE-SET`: `payload:` marks the section whose lines are bare values; before it, a line is already a
+/// rule and is passed through.
+fn expand_rule_set(body: &str, suffix: &str) -> String {
+    let mut out = String::new();
+    let mut in_payload = false;
+    for raw in body.lines() {
+        let line = raw.trim();
+        if set_line_skipped(line) {
+            continue;
+        }
+        if !in_payload {
+            if line == "payload:" {
+                in_payload = true;
+                continue;
+            }
+            // Already a `TYPE,ARG[,policy]`. A policy it named itself wins over the set's.
+            if line.split(',').count() > 2 {
+                out.push_str(&format!("{line}\n"));
+            } else {
+                out.push_str(&format!("{line}{suffix}\n"));
+            }
+            continue;
+        }
+        if line.contains('/') {
+            out.push_str(&format!("IP-CIDR,{line}{suffix}\n"));
+        } else if let Some(rest) = line.strip_prefix("+.") {
+            out.push_str(&format!("DOMAIN-SUFFIX,{rest}{suffix}\n"));
+        } else {
+            out.push_str(&format!("DOMAIN,{line}{suffix}\n"));
+        }
+    }
+    out
 }
 
 fn parse_line(line: &str) -> Result<Rule, String> {
@@ -1845,5 +1970,76 @@ SCRIPT,%@,PROXY
                 .len(),
             0
         );
+    }
+
+    /// `DOMAIN-SET`: the mapping recovered from the engine (`analysis/FORMATS_RECOVERED.md` §3).
+    #[test]
+    fn a_domain_set_expands_the_way_the_engine_reads_it() {
+        let mut read = |_p: &str| {
+            Ok(
+                ".example.com\nplain.test\n; comment\n# comment\n// comment\n\n.deep.test\n"
+                    .to_string(),
+            )
+        };
+        let out = Rules::expand_sets("DOMAIN-SET,sets/domains.txt,PROXY\n", &mut read).unwrap();
+        assert_eq!(
+            out,
+            "DOMAIN-SUFFIX,example.com,PROXY\nDOMAIN,plain.test,PROXY\nDOMAIN-SUFFIX,deep.test,PROXY\n"
+        );
+    }
+
+    /// `RULE-SET`: `payload:` marks the bare-value section; before it a line is a rule already.
+    #[test]
+    fn a_rule_set_payload_section_is_classified_by_shape() {
+        let mut read =
+            |_p: &str| Ok("payload:\n+.suffix.test\nplain.test\n10.0.0.0/8\n".to_string());
+        let out = Rules::expand_sets("RULE-SET,list.txt,DIRECT\n", &mut read).unwrap();
+        assert_eq!(
+            out,
+            "DOMAIN-SUFFIX,suffix.test,DIRECT\nDOMAIN,plain.test,DIRECT\nIP-CIDR,10.0.0.0/8,DIRECT\n"
+        );
+
+        // Before the marker: a rule that names its own policy keeps it; one that does not gets the
+        // set line's.
+        let mut read2 = |_p: &str| {
+            Ok("DOMAIN,own.test,REJECT\nGEOIP,CN\npayload:\nfrom.payload.test\n".to_string())
+        };
+        let out2 = Rules::expand_sets("RULE-SET,list2.txt,PROXY\n", &mut read2).unwrap();
+        assert_eq!(
+            out2,
+            "DOMAIN,own.test,REJECT\nGEOIP,CN,PROXY\nDOMAIN,from.payload.test,PROXY\n"
+        );
+    }
+
+    /// The order is the semantics, so a set's rules land where the line that named it was.
+    #[test]
+    fn a_set_takes_the_position_of_the_line_that_named_it() {
+        let mut read = |_p: &str| Ok("payload:\nfrom.set.test\n".to_string());
+        let doc = "DOMAIN,before.test,DIRECT\nRULE-SET,set.txt,PROXY\nDOMAIN,after.test,DIRECT\n";
+        let out = Rules::expand_sets(doc, &mut read).unwrap();
+        assert_eq!(
+            out,
+            "DOMAIN,before.test,DIRECT\nDOMAIN,from.set.test,PROXY\nDOMAIN,after.test,DIRECT\n"
+        );
+        // And it parses, with the set's rule in the middle where it was written.
+        let parsed = Rules::parse(&out).expect("the expanded document parses");
+        assert_eq!(parsed.len(), 3);
+        assert!(
+            parsed.unsupported().is_empty(),
+            "nothing is unsupported once the set is expanded"
+        );
+    }
+
+    /// A set that cannot be read stops the load and says which line and which path.
+    #[test]
+    fn a_set_file_that_cannot_be_read_names_the_line_and_the_path() {
+        let mut read = |p: &str| Err(format!("{p}: no such file"));
+        let e = Rules::expand_sets(
+            "DOMAIN,a.test,DIRECT\nRULE-SET,missing.txt,PROXY\n",
+            &mut read,
+        )
+        .expect_err("refused");
+        assert!(e.contains("line 2"), "got: {e}");
+        assert!(e.contains("missing.txt"), "got: {e}");
     }
 }

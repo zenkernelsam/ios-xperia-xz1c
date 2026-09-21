@@ -135,6 +135,8 @@ hosts 是纯 ObjC 的 `DLWDomainTrie`：`insertDomain:data:head:` 小写化、`*
 
 **所以 `payload:` 是 RULE-SET 文本文件里的段落标记；payload 是文本、不是二进制。**
 
+> 状态：本节已在 ShadowCore 实现（`Rules::expand_sets`，含 4 条单测；见 `ShadowCore/SUPER_HANDOVER.md` 的 U4 条）。
+
 ---
 
 ## 4. 复现清单（地址与文件）
