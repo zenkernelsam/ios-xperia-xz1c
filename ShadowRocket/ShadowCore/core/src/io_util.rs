@@ -11,13 +11,17 @@ use std::thread;
 
 const CHUNK: usize = 4096;
 
-/// The poll relay's per-connection scratch buffer, sized to `pump`'s 32 KiB so
-/// both shapes move the same chunks: the poll loop pays a `poll` and a
-/// would-block read per pass, so the fewer passes a chunk takes the better,
-/// while the buffer stays small enough that thousands of connections can each
-/// hold one.
+/// The poll relay's per-connection scratch buffer, sized to the receive window the author's engine
+/// gives each flow rather than to `pump`'s 32 KiB.
+///
+/// That window is `0xFFFF` (64 KiB): lwIP's `_tcp_alloc` initialises `rcv_wnd` to it and `tcp_recved`
+/// caps it there (see `analysis/.ida-mcp/raw/`, and `SUPER_HANDOVER.md` §8b-17). It matters here
+/// because a pass now reads until the socket would-block, so this buffer is what caps how much one
+/// pass can carry: at 32 KiB a pass could hold two records, at 64 KiB up to four. The cost is one
+/// buffer per connection, which is the axis this kernel is furthest ahead on (RSS 2.7-7.0 MiB
+/// against 29-42 for the reference kernels).
 #[cfg(unix)]
-const RELAY_BUF: usize = 32 * 1024;
+const RELAY_BUF: usize = 64 * 1024;
 
 /// A bidirectional byte stream a backend returns. `dup` lets the copy loop
 /// split it into two directions without unsafe.
