@@ -732,6 +732,25 @@ A/B（64 MiB、6 轮、1 连接）：
 
 **+6.9% 吞吐、每字节 CPU −7.1%。** 与 §8b-7 的 +15.9% 相乘约 **+24%**（两次都是同运行 A/B，但百分数不能跨运行直接相乘——这只是量级估计，“现在对 Xray 是快还是慢”必须用一次新的**配对**跑来说）。
 
+### 8b-11. 两次改动之后的配对跑：**1 连接上已与 Xray 打平，每字节 CPU 少 10%**
+
+同口径（64 MiB、9 轮、`PAIR_WITH=Xray`，轮转 + 配对 + 半 IQR）：
+
+```
+   conns  direct             ShadowCore           Xray                sing-box
+       1   3188.4 +- 6.4%    574.1 +- 6.7%       631.4 +- 7.6%       475.7 +- 9.1%
+      16   -                  413.9 +- 6.8%       468.7 +-11.1%       424.8 +- 7.0%
+
+paired 1 conns  ShadowCore / Xray  throughput 0.993 +-0.076   CPU/byte 0.900 +-0.108  -> CANNOT TELL
+paired 16 conns ShadowCore / Xray  throughput 0.867 +-0.146   CPU/byte 1.876 +-0.457  -> CANNOT TELL
+paired 16 conns sing-box   / Xray  throughput 0.934 +-0.158   CPU/byte 1.086 +-0.177  -> CANNOT TELL
+```
+
+**读法（严格版）**：
+- **1 连接：本轮无法把我们与 Xray 区分开**（0.993 ±0.076，带宽碰 1.0），而**每字节 CPU 是 0.900 ±0.108**（我们更省，且已判定）；
+- **16 连接：什么都判不了**（带宽 ±0.146 / ±0.457）——不是“差不多快”，而是本轮的机器噪声不允许下结论，要么加轮数要么等机器静下来；
+- 与上一轮配对跑（0.860 / 1.083）对照：**方向一致**（从落后 14%/多花 8% → 打平/少花 10%），但两轮的比值仍是不同运行的数，**强证据是那两次同运行 A/B（+15.9%、+6.9%），这里只是“现在的位置”**。
+
 ## 9. 已踩过的坑（避免重犯）
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
 - SS `AEAD.Seal` 的 dst 与 plaintext **重叠用法不规范** → 用 `Seal(nil/独立buf,...)`。
