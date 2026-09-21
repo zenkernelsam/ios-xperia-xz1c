@@ -14,14 +14,22 @@ for b in $BINS; do
     [ -e "$ROOTFUL_DIR/$b" ] && chmod 755 "$ROOTFUL_DIR/$b"
 done
 
-# 2) rootless(Dopamine/Sileo): 自签二进制要进 trustcache 才肯 exec.
-#    以 jbctl 是否存在判断越狱形态, 与 VirtualMacOniPad 的判定方式一致.
-if [ -x /var/jb/usr/bin/jbctl ]; then
-    for b in $MACHO; do
-        [ -e "$BIN_DIR/$b" ] || continue
-        /var/jb/usr/bin/jbctl trustcache add "$BIN_DIR/$b" >/dev/null 2>&1 || true
-    done
-fi
+# 2) rootless(Dopamine/Sileo): 自签二进制要进 trustcache 才肯 exec。
+#    两个容易搞错的点（前一个我们真的搞错过）：
+#      a) jbctl 收的是 **CDHash**，不是路径 —— 见 VirtualMacOniPad 里五处用法都是 hash；
+#      b) 设备上不一定有 ldid 来现算 hash —— 所以直接用打包时写好的 trustcache.txt
+#         (格式 hash<TAB>/路径，与他们 build-ipad-deb.sh 一致)。
+#    jbctl 的位置也按他们的写法两处都试。
+TC_LIST=/var/jb/usr/share/shadowbench/trustcache.txt
+for jbctl in /var/jb/usr/bin/jbctl /var/jb/basebin/jbctl; do
+    [ -x "$jbctl" ] || continue
+    [ -f "$TC_LIST" ] || break
+    while read -r h _p; do
+        [ -n "$h" ] || continue
+        "$jbctl" trustcache add "$h" >/dev/null 2>&1 || true
+    done < "$TC_LIST"
+    break
+done
 
 # 3) rootful(Taurine): 二进制放在 /var/root 下, 链一个到 /usr/local/bin 方便直接跑.
 #    只碰 /usr/local/bin, 绝不碰 Apple 的 /usr/bin 与 /usr/libexec.
@@ -34,5 +42,15 @@ fi
 # 打印 trustcache 清单位置, 便于排查"装了但 exec 被拒"的情况
 [ -f /var/jb/usr/share/shadowbench/trustcache.txt ] &&
     echo "shadowbench: trustcache list at /var/jb/usr/share/shadowbench/trustcache.txt"
+# 4) 真的跑一次(唯一可信的验证): sbench 无参会打 usage 并退 2。
+#    137 = 被 SIGKILL, 典型就是没进 trustcache —— 安装时就把话说清楚, 而不是等跑分时才撞墙。
+"$BIN_DIR/sbench" >/dev/null 2>&1
+rc=$?
+case "$rc" in
+    0|1|2|64) echo "shadowbench: exec check OK (sbench exit $rc)" ;;
+    137|*137)  echo "shadowbench: !! sbench was KILLED (exit $rc) -- not in the trustcache."
+            echo "           try: jbctl trustcache add \$(cat /var/jb/usr/share/shadowbench/trustcache.txt | awk '{print \$1}' | tr '\\n' ' ')" ;;
+    *)      echo "shadowbench: !! sbench exited $rc (unexpected); run shadowbench-selftest for details" ;;
+esac
 echo "shadowbench: shadowbench-report (全跑并汇总一个文件) / -selftest / -dev / -all / -original"
 exit 0
