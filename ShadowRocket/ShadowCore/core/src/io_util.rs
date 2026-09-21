@@ -338,20 +338,37 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
     let mut moved = false;
 
     if h.readable && !h.eof && h.leftover() < buf.len() {
-        h.reads += 1;
+        // Fill the buffer rather than take one read per pass, and hand the sink one `write` for
+        // whatever came home. The counters at 16 connections say why: 2209 reads averaging 15189 B
+        // over 2213 passes - one record per pass - so every pass paid a read *and* a write syscall
+        // for one record. The loop ends on the first would-block, so it never waits for data that has
+        // not arrived; `readable` is cleared there, which is what keeps the next pass from trying a
+        // read the poll did not report.
         let mut n = 0usize;
-        match src.read(buf) {
-            Ok(0) => h.eof = true,
-            Ok(got) => {
-                h.bytes += got as u64;
-                n = got;
-                moved = true;
+        while n < buf.len() {
+            h.reads += 1;
+            match src.read(&mut buf[n..]) {
+                Ok(0) => {
+                    h.eof = true;
+                    break;
+                }
+                Ok(got) => {
+                    h.bytes += got as u64;
+                    n += got;
+                    moved = true;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    h.readable = false;
+                    break;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // A broken source is an end of direction, not something to retry
+                // forever; the sink still needs its half-close.
+                Err(_) => {
+                    h.eof = true;
+                    break;
+                }
             }
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => h.readable = false,
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => h.readable = false,
-            // A broken source is an end of direction, not something to retry
-            // forever; the sink still needs its half-close.
-            Err(_) => h.eof = true,
         }
         if n > 0 {
             if h.leftover() == 0 {
@@ -847,5 +864,99 @@ mod tests {
 
         let e = poll_pipe(Box::new(NoFd), Box::new(NoFd)).expect_err("no descriptor");
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// A source that hands back one prepared chunk per read, then would-blocks: the shape a socket
+    /// has when two records have already arrived and no third one has.
+    struct Chunks(Vec<Vec<u8>>);
+
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.first() {
+                Some(chunk) => {
+                    let n = chunk.len();
+                    buf[..n].copy_from_slice(chunk);
+                    self.0.remove(0);
+                    Ok(n)
+                }
+                None => Err(io::ErrorKind::WouldBlock.into()),
+            }
+        }
+    }
+
+    impl Stream for Chunks {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            Ok(Box::new(Chunks(self.0.clone())))
+        }
+    }
+
+    /// The other half of `Stream`: this direction is read from, never written to.
+    impl Write for Chunks {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A sink that takes everything it is given, and counts the calls that took it.
+    struct Counting {
+        data: Vec<u8>,
+        writes: usize,
+    }
+
+    impl Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Stream for Counting {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            Ok(Box::new(Counting {
+                data: Vec::new(),
+                writes: 0,
+            }))
+        }
+    }
+
+    /// The other half of `Stream`: nothing is ever read from a sink that has no data of its own.
+    impl Read for Counting {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    /// Records already in hand go to the sink in one write.
+    ///
+    /// The relay counters at 16 connections measured one read (15189 B on average) and one write per
+    /// pass, i.e. a write syscall per record, while a sink takes whole buffers. Asking the source
+    /// until it would-blocks is therefore one syscall fewer per pass - and it is *not* a wait for
+    /// more data, which is what the would-block terminating the loop shows.
+    #[test]
+    fn records_already_in_hand_go_out_in_one_write() {
+        let one = vec![b'a'; 15000];
+        let two = vec![b'b'; 15000];
+        let mut src = Chunks(vec![one.clone(), two.clone()]);
+        let mut sink = Counting {
+            data: Vec::new(),
+            writes: 0,
+        };
+        let mut h = Half::new();
+        let mut buf = [0u8; RELAY_BUF];
+
+        assert!(step(&mut src, &mut sink, &mut h, &mut buf), "bytes moved");
+        assert_eq!(sink.writes, 1, "one write for both records");
+        assert_eq!(sink.data.len(), one.len() + two.len());
+        assert_eq!(&sink.data[..one.len()], &one[..]);
+        assert_eq!(&sink.data[one.len()..], &two[..]);
+        assert_eq!(h.reads, 3, "two reads with data, then the one that blocked");
+        assert!(!h.readable, "the would-block cleared the gate");
     }
 }

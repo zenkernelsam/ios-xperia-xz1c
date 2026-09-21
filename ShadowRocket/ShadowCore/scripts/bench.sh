@@ -49,6 +49,9 @@
 #   RUNS=5                  rounds per row; the median is reported
 #   CONNS_LIST="1 16"       concurrent connections per round, one table each
 #   CIPHER=aes-256-gcm      also accepts chacha20-ietf-poly1305
+#   TMP=<dir>               where the run's own logs and configs go (each kernel's stdout/stderr is
+#                           kept as $TMP/<name>_<conns>.log); set it with KEEP_TMP=1 to read what a
+#                           kernel printed while it was measured, e.g. SHADOWCORE_RELAY_STATS=1
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -62,7 +65,11 @@ CONNS_LIST=${CONNS_LIST:-"1 16"}
 CIPHER=${CIPHER:-aes-256-gcm}
 PASSWORD="shadowcore-bench"
 
-TMP=$(mktemp -d)
+TMP=${TMP:-$(mktemp -d)}
+# Setting TMP is how a run's own logs are kept (each kernel's stdout/stderr lands in `$TMP/<name>_<conns>.log`),
+# so a probe can read what the kernel said while it was being measured - the relay counters, say.
+# KEEP_TMP=1 leaves that directory in place at the end; without it the logs go with the temp dir.
+KEEP_TMP=${KEEP_TMP:-0}
 PIDS=()
 # One machine-readable line per row, for the verdict at the end. It is written by report_row and read
 # once, after every row exists.
@@ -71,7 +78,7 @@ RESULTS="$TMP/results.tsv"
 cleanup() {
   for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null; done
   wait 2>/dev/null
-  rm -rf "$TMP"
+  [ "$KEEP_TMP" = 1 ] || rm -rf "$TMP"
 }
 trap cleanup EXIT
 
