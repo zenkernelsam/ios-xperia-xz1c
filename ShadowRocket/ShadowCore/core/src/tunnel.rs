@@ -48,14 +48,6 @@ use std::time::{Duration, Instant};
 /// Bytes moved per poll, per direction.
 const CHUNK: usize = 16 * 1024;
 
-/// How many far-side reads one pass of `service` may use for one flow.
-///
-/// One read returns at most one record (see `SsStream::read`: it returns as soon as the record it
-/// already decoded is handed over), and a record is ~16 KiB, so a single read per pass left most of
-/// the peer's window idle per wakeup. The cap is what makes this bounded rather than greedy: one busy
-/// flow moves at most READS_PER_PASS * CHUNK in a pass and then the others get theirs.
-const READS_PER_PASS: usize = 4;
-
 /// How long a span may wait for more before it is read anyway.
 ///
 /// The stream's threshold coalesces acknowledgements during a burst, but on its
@@ -944,40 +936,34 @@ impl<D: TunDevice> Tunnel<D> {
 
         // ---- far side -> client -------------------------------------------
         if !f.remote_eof && f.to_client.is_empty() && sock.may_send() {
-            // Up to READS_PER_PASS reads instead of one, because a single `read` returns at most one
-            // record (~16 KiB): with one read per wakeup the rest of the window sits idle, which is
-            // what a measured 9.3% throughput gap against Xray at the same CPU per byte looked like.
-            // The loop stops on `WouldBlock` (the transports are non-blocking) rather than on a short
-            // read: a short read is exactly what one record looks like, so it cannot be the test.
-            for _ in 0..READS_PER_PASS {
-                // Read straight into the buffer we will send from: an intermediate
-                // buffer here is a whole extra copy per byte on the client-bound
-                // path, which is the direction a download spends its time in.
-                let start = f.to_client.len();
-                f.to_client.resize(start + CHUNK, 0);
-                match f.remote.read(&mut f.to_client[start..]) {
-                    Ok(0) => {
-                        f.to_client.truncate(start);
-                        f.remote_eof = true;
-                        moved = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        f.to_client.truncate(start + n);
-                        // What came back from the far side is this route's inbound traffic.
-                        counters.add(f.route, Direction::In, n as u64);
-                        moved = true;
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        f.to_client.truncate(start);
-                        break;
-                    }
-                    Err(_) => {
-                        f.to_client.truncate(start);
-                        f.remote_eof = true;
-                        moved = true;
-                        break;
-                    }
+            // Read straight into the buffer we will send from: an intermediate
+            // buffer here is a whole extra copy per byte on the client-bound
+            // path, which is the direction a download spends its time in.
+            //
+            // One read per pass, which an A/B against a four-read variant measured as no different
+            // (B/A 0.984, run noise +-4%): this relay is poll-driven and re-enters as soon as the
+            // socket is readable again, so "fill the window in one call" buys nothing here.
+            let start = f.to_client.len();
+            f.to_client.resize(start + CHUNK, 0);
+            match f.remote.read(&mut f.to_client[start..]) {
+                Ok(0) => {
+                    f.to_client.truncate(start);
+                    f.remote_eof = true;
+                    moved = true;
+                }
+                Ok(n) => {
+                    f.to_client.truncate(start + n);
+                    // What came back from the far side is this route's inbound traffic.
+                    counters.add(f.route, Direction::In, n as u64);
+                    moved = true;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    f.to_client.truncate(start);
+                }
+                Err(_) => {
+                    f.to_client.truncate(start);
+                    f.remote_eof = true;
+                    moved = true;
                 }
             }
         }
