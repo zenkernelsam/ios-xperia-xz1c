@@ -308,10 +308,21 @@ func writeRecord(w io.Writer, g cipher.AEAD, nonce []byte, payload []byte) error
 // client's HTTP hop (or anything else) is carried end to end. Half-close is
 // honoured in both directions: a clean client end closes the target's write
 // side and lets the reply finish.
+//
+// `originOverride`, when set, replaces the requested address but not the log line
+// that names it. The benchmark needs that: the kernel reaches this node with a
+// **name** (it turned the fake address back into one) and a name only exists in the
+// tunnel's world, so dialling it would need DNS that no test has - while the
+// request's own name is exactly the evidence worth keeping.
 func relayTo(conn net.Conn, initial []byte, host string, port uint16, rAEAD, wAEAD cipher.AEAD, rNonce, wNonce []byte) error {
-	up, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	if originOverride != "" {
+		fmt.Printf("asked for %s:%d, dialling %s instead\n", host, port, originOverride)
+		target = originOverride
+	}
+	up, err := net.Dial("tcp", target)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "dial %s:%d: %v\n", host, port, err)
+		fmt.Fprintf(os.Stderr, "dial %s: %v\n", target, err)
 		return nil
 	}
 	defer up.Close()
@@ -437,6 +448,10 @@ func handle(conn net.Conn, master []byte, relay bool) error {
 	}
 }
 
+// originOverride is the `-origin` flag: a fixed address for relay mode, so a
+// benchmark's origin does not have to be resolvable from inside a tunnel.
+var originOverride string
+
 func main() {
 	relay := false
 	trojan := false
@@ -466,6 +481,13 @@ func main() {
 			h2 = true
 		case "-relay":
 			relay = true
+		case "-origin":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-origin needs host:port")
+				os.Exit(2)
+			}
+			originOverride = args[1]
+			args = args[1:]
 		case "-method":
 			if len(args) < 2 {
 				fmt.Fprintln(os.Stderr, "-method needs a value")
@@ -480,7 +502,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: ss_server [-relay] [-method <name>] [-trojan] [-dns|-doq|-h2] <port>")
+		fmt.Fprintln(os.Stderr, "usage: ss_server [-relay] [-origin host:port] [-method <name>] [-trojan] [-dns|-doq|-h2] <port>")
 		os.Exit(2)
 	}
 	// The same DNS answers as the UDP/TCP node, but reached over QUIC: the peer for the Rust side's

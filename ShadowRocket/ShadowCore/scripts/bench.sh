@@ -12,7 +12,8 @@
 #   tun (not implemented) - a transparent TUN case is the one that would let
 #     Shadowrocket appear, and it needs two things that do not exist yet: root
 #     (utun plus a route that keeps the server address out of the tunnel), and
-#     this script's own tun case. The *kernel* side is no longer the missing
+#     this script's own tun case, which now lives in scripts/bench-tun.sh. The *kernel*
+#     side is no longer the missing
 #     piece: `-config` with a `tun` section now calls `run_tun()`, which opens a
 #     real utun (`tun::open`) and drives the Tunnel loop over it, and
 #     `-tun-selftest` has been run under root on macOS (2026-09-21:

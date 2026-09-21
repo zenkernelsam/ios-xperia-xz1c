@@ -36,9 +36,10 @@
 - **F8 配置与 CLI**：加载 JSON（对齐 DLWServer 子集）；`-config/-gen-config/-version`。验收：配置驱动起停。
 - **F9 测试/基座**：单元 + 属性/模糊测试 + 集成（TUN 环回）+ **三内核基准**（ShadowCore/Xray/sing-box，真实 TUN 流量）。验收：一键 `make test bench` 出数。
   ✅ `make test` / `make bench` / `make bench-tunnel` 已有；**三内核的 socks 口径已出数**（§G4）。
-  ⚠️ **真实 TUN 口径未实现**：`ShadowCore/scripts/bench.sh` 自己的头部就把 tun 口径标成 `not implemented`。
-  **前置不是一个内核模式而是 harness**：`-config` + tun 段 → `run_tun()` → `tun::open()` 已能在真 utun 上跑流通（F2 已证明能收包）。
-  要写的是：绕开服务器地址的路由、把 Xray/sing-box 也放进同一个 TUN 口径、以及脚本化的采集。
+  🚧 **真 TUN 口径在建**：`ShadowRocket/ShadowCore/scripts/bench-tun.sh`（客户端 → fake-IP 路由 → utun → 内核 → SS 出口 → origin；
+  **只加一条 fake-IP 路由，不碰默认路由**，靠点对点 tun + `adopt()` 接受任意目的地址）。已有 `DRY_RUN=1` 可先审阅计划。
+  三个内核各自的 tun adapter 都在脚本里（ShadowCore 的 `tun` 段 / sing-box 的 `tun` inbound / Xray 的 `proxy/tun`），**尚未在 root 下跑过**。
+  ⚠️ 注意口径差异：三个内核在真 TUN 下都是“客户端 → 设备 → 用户态栈 → AEAD 出站”，但进入设备的方式不同（我们是配置的监听端口 + 任意目的地址）。
 
 ## 3. 上层阶段（U，地基达标后）
 
@@ -97,7 +98,8 @@
 - 场景：本机 TUN 全栈（Linux）/ 环回；本地 origin 大文件。
 - 指标：吞吐、TTFB、CPU%、RSS、**并发连接数扩展曲线**、ACK/包数量。
 - 对比：ShadowCore vs Xray-core vs sing-box，**相同用例**（SOCKS/透明 TUN 两种），
-  每项 3+ 次取中位；脚本化（复用 `scripts/bench.sh` 思路；**TUN 模式尚未实现**，见 F9 那条）。
+  每项 3+ 次取中位；脚本化：socks 口径见 `scripts/bench.sh`，**真 TUN 口径见 `scripts/bench-tun.sh`**
+  （未 root 实跑前先看它的 `DRY_RUN=1` 计划）。
 
 ## 6. 里程碑与验收门
 - G0：F1–F9 全绿（地基完成）。

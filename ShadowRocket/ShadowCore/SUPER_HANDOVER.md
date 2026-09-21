@@ -153,7 +153,7 @@ ShadowCore/                       # ★ 自研内核
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
-- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **298 passed / 0 failed / 26 ignored**；`make test` = `lint` + `check` + `smoke` + `tun` + `interop`（**12 段全 ALL PASS**：`aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `doq（对端 quic-go）` / `dns` / `dot` / `doh` / `doh-h2`）+ **`docs`**（`scripts/check_docs.py`：两份交接与计划互相核对）；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **7.46 MiB**（Lua ~137 KiB + bundled SQLite **+1.74** + quinn/tokio **+0.93** + **aws-lc-rs +2.03**，三个代价见 §8）。
+- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **298 passed / 0 failed / 26 ignored**；`make test` = `lint` + `check` + `smoke` + `tun` + `interop`（**13 段全 ALL PASS**：`aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `doq（对端 quic-go）` / **`origin override（负向检查）`** / `dns` / `dot` / `doh` / `doh-h2`）+ **`docs`**（`scripts/check_docs.py`：两份交接与计划互相核对）；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **7.46 MiB**（Lua ~137 KiB + bundled SQLite **+1.74** + quinn/tokio **+0.93** + **aws-lc-rs +2.03**，三个代价见 §8）。
 - **真机 TUN 已验收（2026-09-21，root，用户手动跑）**：这是 F2 一直悬着的那一项，现在有数了：
   ```
   $ sudo ./target/debug/shadowcore -tun-selftest
@@ -163,6 +163,10 @@ ShadowCore/                       # ★ 自研内核
   ```
   为什么 84 这个数值得看：`20(IPv4 头) + 8(ICMP 头) + 56(ping 默认载荷) = 84`，而 `proto 1` 就是 ICMP —— 也就是说**宿主机 ping 的回显请求确实通过 utun 落到了我们手里**，不是读到了别的佯帧。它闭合的是：macOS utun 的建接口路径（`tun::open`）、以太头剥离后的裸 IP 包读取、以及“有了权限就真能收到包”这三件事。
   仍然分开看待的是 **F9 的三内核真 TUN 对比**：那是跑分口径的事，不是 F2 的“能不能收包”（见 §6e 的 G0 行）。
+- **F9 的真 TUN 口径在建（本轮）**：`ShadowCore/scripts/bench-tun.sh`，与 `bench.sh` 同口径（同一个 SS AEAD、同一个 blob、多轮取中位 + CPU-s）。三个硬点都是为了**不动默认路由**：① tun 是点对点（`ifconfig utunN inet 10.9.0.1 10.9.0.2`，peer 路由自带）；② 只加**一条** fake-IP 段路由（`198.18.0.0/15`），`trap` 里按加过的 CIDR 逐条删；③ 客户端先向内核 `dig` 拿 fake 地址，再 `curl --resolve <name>:<port>:<fake>` —— 这是引擎自己的路径（`isFakeIp` → `domainOfAddress:` → `isDomain=1`），不是 harness 的取巧。
+  出口用 interop 的 Go 节点而不是 sing-box，因为它新加了 `-origin`：隧道里的客户端到出口时带的是**名字**（我们）或 fake 地址（Xray/sing-box），两者在外面都不可解析，所以出口必须被告知 origin 在哪。
+  **证据（非 root 就能拿）**：`interop.sh` 新增 `=== origin override ===` 段，判据是**负向的** —— 被请求的 origin 命中数 **2 → 2 没动**、被指定的 origin 命中 **1**、body 仍为 `SHADOWCORE_SS_OK`、节点日志 `asked for …, dialling … instead`。
+  **未验边界**：三个 adapter（ShadowCore 的 `tun` 段 / sing-box 的 `tun` inbound / Xray 的 `proxy/tun`）**都还没在 root 下真跑过**；`DRY_RUN=1` 可先把计划打出来审。
 - **并且“提交的那棵树”单独验证过**（更早那轮）：`git archive HEAD ShadowRocket/ShadowCore | tar -x -C core/target/verify` 后在**隔离副本里从零构建**跑同一条 `make test` → exit 0（当时的数是 295 passed / 0 failed / 25 ignored、interop 11 段；本节第一行已是 12 段，因为之后又添了 `doq`）。为什么多这一步：并行会话一直把工作区弄脏（`.gitignore`、`internal/backend/ss.go`、`ptcall/`），而**工作区绿不等于提交绿**；这个方法保留在手上。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`

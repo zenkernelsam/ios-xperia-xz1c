@@ -20,7 +20,7 @@ cd "$(dirname "$0")/.."
 TMP=$(mktemp -d)
 BIN="$TMP/ss_server"
 cleanup() {
-  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} ${XRPID:-} ${DNSPID:-} ${DOTPID:-} ${DOQPID:-} 2>/dev/null
+  kill ${SRV:-} ${RELAY:-} ${SC:-} ${HTTP:-} ${TROJAN:-} ${TROJAN_RELAY:-} ${TSC_PID:-} ${TROJAN_TLS:-} ${TTLS_PID:-} ${TTLS_RELAY:-} ${XRPID:-} ${DNSPID:-} ${DOTPID:-} ${DOQPID:-} ${HTTP2:-} ${OVERRIDE_PID:-} 2>/dev/null
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -47,7 +47,9 @@ cargo build --quiet || { echo "  FAIL: cargo build"; exit 1; }
 
 ORIGIN=$(freeport)
 mkdir -p "$TMP/www"; echo "SHADOWCORE_SS_OK" > "$TMP/www/index.html"
-( cd "$TMP/www" && exec python3 -m http.server "$ORIGIN" >/dev/null 2>&1 ) & HTTP=$!
+# The origin's own log is kept: one line per request is what lets the override segment below say
+# "the origin that was *asked for* was not touched" rather than only asserting a body.
+( cd "$TMP/www" && exec python3 -m http.server "$ORIGIN" >"$TMP/origin1.log" 2>&1 ) & HTTP=$!
 wait_port "$ORIGIN" || { echo "  FAIL: origin did not start"; exit 1; }
 
 fail=0
@@ -120,6 +122,53 @@ for METHOD in aes-256-gcm chacha20-ietf-poly1305; do
   fi
   kill $RELAY_PID $SC 2>/dev/null; RELAY_PID=; SC=
 done
+
+# ---- U2/F9: the exit's -origin override -----------------------------------
+#
+# Its own segment because the check that means something is a *negative*: the request names one origin
+# and the node is told to dial another. Both serve the same marker, so the response body proves
+# nothing here - what proves the override is that the second origin's log gained a hit while the
+# first one's did not move.
+#
+# It exists for the TUN benchmark: a client inside a tunnel reaches the exit with a name (ShadowCore
+# turns the fake address back into one) or with the fake address itself (Xray, sing-box), and neither
+# can be resolved from outside the tunnel, so the exit has to be told where the origin is.
+echo "[interop] === origin override ==="
+ORIGIN2=$(freeport)
+mkdir -p "$TMP/www2"; echo "SHADOWCORE_SS_OK" > "$TMP/www2/index.html"
+( cd "$TMP/www2" && exec python3 -m http.server "$ORIGIN2" >"$TMP/origin2.log" 2>&1 ) & HTTP2=$!
+if ! wait_port "$ORIGIN2"; then echo "  FAIL: the second origin did not start"; fail=1; fi
+
+OVERRIDE=$(freeport)
+"$BIN" -relay -origin "127.0.0.1:$ORIGIN2" -method aes-256-gcm "$OVERRIDE" >"$TMP/override.log" 2>&1 & OVERRIDE_PID=$!
+if ! wait_port "$OVERRIDE"; then echo "  FAIL: the override node did not start"; cat "$TMP/override.log"; fail=1; fi
+
+if [ "$fail" = 0 ]; then
+  OVSC=$(freeport)
+  printf 'listen=127.0.0.1:%s\nserver=Shadowsocks,127.0.0.1,%s,shadowcore-interop,aes-256-gcm\n' \
+    "$OVSC" "$OVERRIDE" > "$TMP/sc-override.txt"
+  target/debug/shadowcore -config "$TMP/sc-override.txt" >"$TMP/sc-override.log" 2>&1 & SC=$!
+  if wait_port "$OVSC"; then
+    BEFORE1=$(wc -l < "$TMP/origin1.log" | tr -d ' ')
+    BODY=$(curl -sS --max-time 30 --socks5-hostname "127.0.0.1:$OVSC" "http://127.0.0.1:$ORIGIN/" 2>&1)
+    AFTER1=$(wc -l < "$TMP/origin1.log" | tr -d ' ')
+    HIT2=$(grep -c 'GET /' "$TMP/origin2.log" 2>/dev/null || true)
+    if [ "$BODY" = "SHADOWCORE_SS_OK" ] && [ "$BEFORE1" = "$AFTER1" ] && [ "${HIT2:-0}" -ge 1 ]; then
+      echo "  PASS: the node dialled the origin it was told to, not the one it was asked for"
+      echo "        asked 127.0.0.1:$ORIGIN (hits $BEFORE1 -> $AFTER1), dialled 127.0.0.1:$ORIGIN2 (hits $HIT2)"
+      grep -E 'asked for|dialling' "$TMP/override.log" | sed 's/^/    node: /' || true
+    else
+      echo "  FAIL: the override was not proven (body '$BODY'; origin1 $BEFORE1 -> $AFTER1; origin2 hits ${HIT2:-0})"
+      cat "$TMP/override.log" "$TMP/origin2.log"
+      fail=1
+    fi
+  else
+    echo "  FAIL: shadowcore did not start for the override segment"
+    cat "$TMP/sc-override.log"
+    fail=1
+  fi
+fi
+kill $OVERRIDE_PID $SC $HTTP2 2>/dev/null; OVERRIDE_PID=; SC=; HTTP2=
 
 # ---- U2: the Trojan request framing ---------------------------------------
 echo "[interop] === trojan ==="

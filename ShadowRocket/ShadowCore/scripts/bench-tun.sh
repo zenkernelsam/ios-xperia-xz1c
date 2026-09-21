@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# F9's transparent case: throughput through a **real utun**, one kernel at a time.
+#
+# Why this is a separate script from bench.sh: that one measures the SOCKS path, which the plan
+# itself calls the wrong base ("基准必须是真实数据路径（TUN→lwIP→流→AEAD→出站）"). Here the client's
+# bytes go into a utun device, are terminated by the kernel's own user-space TCP, and leave through
+# a real Shadowsocks AEAD outbound - the path F2-F5 live on. bench.sh's tun case was never
+# implemented (its own header says so); this is that case.
+#
+# The shape, and why it needs one route and no more:
+#
+#   client (this host)  --route 198.18.0.0/15-->  utunN  --read-->  kernel under test
+#                                                                   |  dials <name or fake ip>
+#                                                                   v
+#                                                       ss exit (our Go node, -origin)
+#                                                                   |
+#                                                                   v
+#                                                       origin (python3 http.server, blob.bin)
+#
+#   * The utun is point-to-point (`ifconfig utunN inet 10.9.0.1 10.9.0.2`), so the *default route is
+#     never touched* and a failure cannot take the machine's network away. The single route added is
+#     the kernel's fake-IP pool, and cleanup deletes exactly the routes it added.
+#   * The client asks the kernel for a fake address first (`dig @<kernel> -p 53`) because that is the
+#     engine's own path: the address stands for a name, the kernel relays the *name*
+#     (`isFakeIp` -> `domainOfAddress:` -> `isDomain = 1`), and the exit resolves it. ShadowCore turns
+#     the fake address back into `edge.test` by itself; Xray and sing-box dial the fake address, which
+#     is why the exit takes `-origin` and dials the real origin either way.
+#   * One connection at a time, like bench.sh's `1` in CONNS_LIST: this case is about the tunnel's own
+#     cost, and the concurrency scaling curve is a separate measurement.
+#
+# Usage (needs root: a utun and a route):
+#   sudo SIZE_MB=64 RUNS=5 KERNELS="shadowcore singbox xray" bash scripts/bench-tun.sh
+#   DRY_RUN=1 bash scripts/bench-tun.sh        # print the plan, touch nothing
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+SIZE_MB=${SIZE_MB:-64}
+RUNS=${RUNS:-5}
+CIPHER=${CIPHER:-aes-256-gcm}
+KERNELS=${KERNELS:-"shadowcore singbox xray"}
+DRY_RUN=${DRY_RUN:-0}
+PASSWORD="shadowcore-bench"
+
+# The address plan. 198.18.0.0/15 is the kernel's default fake-IP pool (RFC 2544 space, so it cannot
+# collide with anything real), and the /30 pair is what `-tun-selftest` uses.
+FAKE_CIDR=${FAKE_CIDR:-198.18.0.0/15}
+TUN_HOST_IP=10.9.0.1
+TUN_KERNEL_IP=10.9.0.2
+TUN_PREFIX=30
+ORIGIN_NAME="edge.test"
+PROXY_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+ORIGIN_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+SS_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+
+TMP=$(mktemp -d)
+PIDS=()
+ROUTES=()
+DEVICE=""
+
+# Everything this script changed, undone in reverse. Routes are deleted by the exact destination that
+# was added, so a route this script did not add cannot be removed by it.
+cleanup() {
+  for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null; done
+  wait 2>/dev/null
+  for r in "${ROUTES[@]:-}"; do route -n delete -net "$r" >/dev/null 2>&1; done
+  if [ -n "$DEVICE" ]; then ifconfig "$DEVICE" down >/dev/null 2>&1; fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT INT TERM
+
+freeport() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
+wait_port() {
+  for _ in $(seq 1 100); do
+    python3 -c 'import socket,sys;s=socket.socket();sys.exit(0 if s.connect_ex(("127.0.0.1",int(sys.argv[1])))==0 else 1)' "$1" && return 0
+    kill -0 "$2" 2>/dev/null || return 1
+    sleep 0.1
+  done
+  return 1
+}
+cpu_seconds() {
+  ps -o time= -p "$1" 2>/dev/null | python3 -c '
+import sys
+t = sys.stdin.read().strip()
+if not t: print(0.0); raise SystemExit
+d, _, frac = t.replace("-", ":").rpartition(".")
+parts = [float(x) for x in d.split(":")]
+print(sum(v * 60 ** i for i, v in enumerate(reversed(parts))) + float("0." + (frac or "0")))'
+}
+median() { python3 -c '
+import statistics, sys
+xs = [float(x) for x in sys.argv[1:]]
+print(statistics.median(xs) if xs else float("nan"))' "$@"; }
+
+# run <cmd...>: in a dry run it is printed instead of executed, which is how the plan is reviewable
+# without root.
+run() {
+  if [ "$DRY_RUN" = 1 ]; then printf '  would run: %s\n' "$*"; return 0; fi
+  "$@"
+}
+
+add_route() { # $1 cidr
+  # Delete first, then add: the route is added once per kernel, and a leftover route for a device that
+  # no longer exists makes the next kernel's `route add` fail with "File exists" rather than measure.
+  run route -n delete -net "$1" >/dev/null 2>&1
+  run route -n add -net "$1" -interface "$DEVICE" || { echo "  FAIL: could not route $1 into $DEVICE"; return 1; }
+  ROUTES+=("$1")
+}
+
+# Between kernels: the route and the device are per-kernel state, not a property of the machine.
+drop_route_and_device() {
+  [ -n "$DEVICE" ] || return 0
+  run route -n delete -net "$FAKE_CIDR" >/dev/null 2>&1
+  run ifconfig "$DEVICE" down >/dev/null 2>&1
+  DEVICE=""
+}
+
+echo "[bench-tun] payload ${SIZE_MB}MB, ${RUNS} rounds, cipher ${CIPHER}, kernels [${KERNELS}]"
+echo "[bench-tun] fake pool ${FAKE_CIDR} -> utun, tun pair ${TUN_HOST_IP} <-> ${TUN_KERNEL_IP}/${TUN_PREFIX}"
+if [ "$DRY_RUN" != 1 ] && [ "$(id -u)" -ne 0 ]; then
+  echo "[bench-tun] needs root (utun + route). Re-run: sudo bash scripts/bench-tun.sh"
+  exit 1
+fi
+
+# ------------------------------------------------------------------ the origin and the exit
+echo "[bench-tun] prepare"
+mkdir -p "$TMP/www"
+head -c $((SIZE_MB * 1024 * 1024)) /dev/urandom > "$TMP/www/blob.bin"
+( cd "$TMP/www" && exec python3 -m http.server "$ORIGIN_PORT" ) >/dev/null 2>&1 &
+ORIGIN_PID=$!; PIDS+=($ORIGIN_PID)
+if ! wait_port "$ORIGIN_PORT" "$ORIGIN_PID"; then echo "[bench-tun] origin failed to start"; exit 1; fi
+echo "  origin    python3 http.server :$ORIGIN_PORT ($(du -m "$TMP/www/blob.bin" | cut -f1) MiB of urandom)"
+
+# The kernel under test is the thin-LTO release build bench.sh also uses; building here means a
+# number can never come from a stale binary by accident.
+if [ "$DRY_RUN" != 1 ]; then
+  ( cd core && cargo build --release --quiet ) || { echo "[bench-tun] the release build failed"; exit 1; }
+fi
+echo "  shadowcore core/target/release/shadowcore (release, thin LTO)"
+
+# The exit is the interop node rather than sing-box, because it takes `-origin`: the kernel reaches it
+# with a *name* (ShadowCore) or with the fake address (Xray/sing-box), and neither is resolvable from
+# here. Its log line names what was asked for, which is the evidence that the name survived the trip.
+(cd core/scripts/interop && go build -o "$TMP/ss_node" .) || { echo "[bench-tun] the interop node did not build"; exit 1; }
+"$TMP/ss_node" -relay -origin "127.0.0.1:$ORIGIN_PORT" -method "$CIPHER" "$SS_PORT" >"$TMP/ss_node.log" 2>&1 &
+SS_PID=$!; PIDS+=($SS_PID)
+if ! wait_port "$SS_PORT" "$SS_PID"; then echo "[bench-tun] ss exit failed to start:"; tail -5 "$TMP/ss_node.log"; exit 1; fi
+echo "  exit      interop node :$SS_PORT -> always dials 127.0.0.1:$ORIGIN_PORT"
+
+# ------------------------------------------------------------------ per-kernel adapters
+# Each adapter starts the kernel, echoes its pid, and leaves $DEVICE set to the utun it made. Writing
+# the harness's route is the caller's job, after the device name is known.
+
+start_shadowcore() { # -> pid; sets DEVICE from the kernel's own log line
+  local cfg="$TMP/sc_tun.json"
+  cat > "$cfg" <<EOF
+{"servers": [{"type": "Shadowsocks", "host": "127.0.0.1", "port": $SS_PORT,
+              "password": "$PASSWORD", "method": "$CIPHER"}],
+ "tun": {"address": "$TUN_KERNEL_IP", "prefix": $TUN_PREFIX, "port": $PROXY_PORT, "unit": 0,
+         "dns": "127.0.0.1:53"}}
+EOF
+  # No rules unless one is given: the default is PROXY (see config.rs), which is what this measures.
+  run core/target/release/shadowcore -config "$cfg" >"$TMP/sc_tun.log" 2>&1 &
+  local pid=$!
+  for _ in $(seq 1 50); do
+    DEVICE=$(grep -oE 'tun [a-z0-9]+ =' "$TMP/sc_tun.log" 2>/dev/null | awk '{print $2}')
+    [ -n "$DEVICE" ] && break
+    sleep 0.1
+  done
+  echo "$pid"
+}
+
+start_singbox() { # -> pid; sing-box makes its own utun, so the name comes from the config
+  DEVICE="utun-sb-bench"
+  cat > "$TMP/sb_tun.json" <<EOF
+{
+  "log": {"level": "error"},
+  "inbounds": [{"type": "tun", "interface_name": "$DEVICE", "address": ["$TUN_KERNEL_IP/$TUN_PREFIX"],
+                "auto_route": false, "stack": "gvisor", "mtu": 1500}],
+  "outbounds": [{"type": "shadowsocks", "server": "127.0.0.1", "server_port": $SS_PORT,
+                 "method": "$CIPHER", "password": "$PASSWORD"}]
+}
+EOF
+  run sing-box run -c "$TMP/sb_tun.json" >"$TMP/sb_tun.log" 2>&1 &
+  echo $!
+}
+
+start_xray() { # -> pid; Xray's tun takes only a name and an MTU (proxy/tun/config.proto: name, MTU, user_level)
+  DEVICE="${XRAY_DEV:-utun-xray-bench}"
+  cat > "$TMP/xr_tun.json" <<EOF
+{
+  "log": {"loglevel": "error"},
+  "inbounds": [{"protocol": "tun", "tag": "tun-in",
+                "settings": {"name": "$DEVICE", "MTU": 1500}}],
+  "outbounds": [{"protocol": "shadowsocks", "settings": {"servers": [{
+                  "address": "127.0.0.1", "port": $SS_PORT,
+                  "method": "$CIPHER", "password": "$PASSWORD"}]}}]
+}
+EOF
+  run xray -c "$TMP/xr_tun.json" >"$TMP/xray.log" 2>&1 &
+  echo $!
+}
+
+start_kernel() { # $1 name -> pid (or empty when unimplemented)
+  case "$1" in
+    shadowcore) start_shadowcore ;;
+    singbox) start_singbox ;;
+    xray) start_xray ;;
+    *) echo "" ;;
+  esac
+}
+
+# ------------------------------------------------------------------ one kernel, one measurement
+measure() { # $1 name $2 kernel pid
+  local name=$1 pid=$2
+  if [ -z "$pid" ]; then echo "  $name: SKIP (no adapter yet)"; return 1; fi
+  # No apostrophe in the `${DEVICE:-...}` word: a word inside `${VAR:-...}` is parsed as code, so a
+  # quote character there opens a string even though the whole thing sits inside double quotes
+  # (`unexpected EOF while looking for matching`).
+  echo "  $name: utun ${DEVICE:-unknown}"
+  run ifconfig "$DEVICE" inet "$TUN_HOST_IP" "$TUN_KERNEL_IP" up || { echo "  $name: FAIL ifconfig"; return 1; }
+  add_route "$FAKE_CIDR" || return 1
+
+  # The name -> fake address step: a DNS query into the tunnel. This is what makes the flow reachable
+  # at all, and it is the engine's own mechanism rather than a harness convenience.
+  local fake
+  if [ "$DRY_RUN" = 1 ]; then
+    fake="198.18.0.x"; echo "  would run: dig +short @$TUN_KERNEL_IP -p 53 $ORIGIN_NAME"
+  else
+    fake=$(dig +short +time=2 +tries=2 "@$TUN_KERNEL_IP" -p 53 "$ORIGIN_NAME" | tail -1)
+  fi
+  if [ -z "$fake" ]; then
+    echo "  $name: FAIL no fake address for $ORIGIN_NAME (is the DNS hijack on?)"
+    tail -3 "$TMP/$name.log" 2>/dev/null | sed 's/^/    /'
+    return 1
+  fi
+  echo "    $ORIGIN_NAME -> $fake (asked the kernel itself)"
+
+  local before after cpu rss speeds=() ttfb=""
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '  %-11s %s\n' "$name" "would measure ${RUNS} rounds of:"
+    printf '              curl --resolve %s:%s:%s http://%s:%s/blob.bin\n' \
+      "$ORIGIN_NAME" "$PROXY_PORT" "198.18.0.x" "$ORIGIN_NAME" "$PROXY_PORT"
+    grep -E 'asked for|relay ' "$TMP/ss_node.log" 2>/dev/null | tail -1 | sed 's/^/    exit so far: /'
+    return 0
+  fi
+  before=$(cpu_seconds "$pid")
+  for r in $(seq 1 "$RUNS"); do
+    local out
+    out=$(curl -s -o /dev/null --max-time 120 \
+      --resolve "$ORIGIN_NAME:$PROXY_PORT:$fake" \
+      -w '%{speed_download} %{time_starttransfer}' \
+      "http://$ORIGIN_NAME:$PROXY_PORT/blob.bin")
+    speeds+=("$(python3 -c "print(${out%% *} * 8 / 1048576)")")   # MiB/s of payload
+    ttfb=${out##* }
+  done
+  after=$(cpu_seconds "$pid")
+  rss=$(ps -o rss= -p "$pid" 2>/dev/null | awk '{printf "%.1f", $1/1024}')
+  cpu=$(python3 -c "print(round($after - $before, 2))")
+  local thr
+  thr=$(median "${speeds[@]}")
+  local per_gb
+  per_gb=$(python3 -c "print(round($cpu / ($SIZE_MB / 1024), 3))")
+  printf '  %-11s %8.1f MiB/s   TTFB %7.1f ms   CPU %6.2f s   CPU-s/GiB %6.3f   RSS %6s MiB\n' \
+    "$name" "$thr" "$(python3 -c "print(round($ttfb * 1000, 1))")" "$cpu" "$per_gb" "$rss"
+  # The exit's own log is the second half of the evidence: it names what the kernel asked for.
+  grep -E 'asked for|relay ' "$TMP/ss_node.log" | tail -2 | sed 's/^/    exit: /'
+}
+
+echo "[bench-tun] measure (${RUNS} rounds, median; one connection)"
+for k in $KERNELS; do
+  pid=$(start_kernel "$k")
+  measure "$k" "$pid"
+  drop_route_and_device
+done
+
+echo "[bench-tun] done - routes added and removed by this run: ${ROUTES[*]:-none}"

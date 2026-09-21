@@ -15,7 +15,7 @@
 | `scripts/smoke.sh`（SOCKS5 + HTTP CONNECT） | ✅ 需要 UNIX shell | 脚本要 `bash` + `python3`；用 WSL2 或 Git Bash |
 | `scripts/tun.sh`（TUN 合同 + 内存 loopback） | ⚠️ 只有 loopback 段 | `tun::open()` 在非 macOS/iOS/Linux/Android 上**明确返回 `Unsupported`**，不是假装成功 |
 | `scripts/interop.sh` 的 SS / 明文 Trojan 段 | ✅ 需要 UNIX shell | 走 `pipe`（见下） |
-| `scripts/interop.sh` 的 **VMess / VLESS / SOCKS5 / SS-over-WS / DoQ / DNS** 段 | ✅ 需要 UNIX shell |  对端是 **Xray**、Go 独立节点与 **quic-go**（只作 peer，内核不链接不导入）；同样走 `pipe`（DoQ 与所有传输一样是普通 socket，不走 `poll_pipe`，所以这一形态在 Windows 上也能跑） |
+| `scripts/interop.sh` 的 **VMess / VLESS / SOCKS5 / SS-over-WS / DoQ / origin override / DNS** 段 | ✅ 需要 UNIX shell |  对端是 **Xray**、Go 独立节点与 **quic-go**（只作 peer，内核不链接不导入）；同样走 `pipe`（DoQ 与所有传输一样是普通 socket，不走 `poll_pipe`，所以这一形态在 Windows 上也能跑） |
 | `scripts/interop.sh` 的 **Trojan over TLS** 段 | ❌ **Windows 上会失败** | `poll_pipe` / `RelayPool` 都是 `#[cfg(unix)]`；Windows 上没有 `raw_fd`，TLS 会话又不能一线程一个方向（会死锁）→ `inbound::relay` 走"精确拒绝"分支。要修就得加 Windows 版 `WSAPoll` 中继 |
 | 真 TUN 代理（透明代理） | ❌ 未实现 | 需要新增 **Wintun** 后端；`src/tun.rs` 已留好位置与 `Unsupported` 兜底 |
 | 三方跑分（ShadowCore / Xray / sing-box） | ✅ | 三者在 Windows 上都能跑 SOCKS 口径；`direct` 基线同法 |
@@ -439,7 +439,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-make test          # 期望：cargo 298 passed / 0 failed / 26 ignored + smoke / tun / interop（12 段）全 ALL PASS
+make test          # 期望：cargo 298 passed / 0 failed / 26 ignored + smoke / tun / interop（13 段）全 ALL PASS
 cargo build --release   # 期望 0 warning（二进制现在 **7.46 MiB**：SQLite +1.74、quinn/tokio +0.93、aws-lc-rs +2.03）
 ```
 
