@@ -295,6 +295,21 @@ struct Half {
     eof: bool,
     /// The sink was already told about that end (FIN or close_notify).
     ended: bool,
+    /// What this direction did, for `SHADOWCORE_RELAY_STATS`. Counters rather than a wall-clock
+    /// profile: throughput on this machine moves by tens of percent between runs, but "how many
+    /// syscalls per megabyte did we make" does not - and that is the question a gap against another
+    /// kernel has to be answered with.
+    bytes: u64,
+    reads: u64,
+    writes: u64,
+    /// Whether it is worth trying to read this direction.
+    ///
+    /// Cleared when a read comes back empty (`EAGAIN`), set again by `poll` when the descriptor says
+    /// readable, or by a read that moved bytes. Without this the loop tried a read on **every pass**,
+    /// on the direction a download does not use: counted in `SHADOWCORE_RELAY_STATS`, a 128 MiB
+    /// download did 10257 reads on the idle direction for 0 bytes - one wasted syscall per pass, about
+    /// half of all syscalls the relay made.
+    readable: bool,
 }
 
 impl Half {
@@ -304,6 +319,10 @@ impl Half {
             off: 0,
             eof: false,
             ended: false,
+            bytes: 0,
+            reads: 0,
+            writes: 0,
+            readable: true,
         }
     }
 
@@ -318,15 +337,17 @@ impl Half {
 fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]) -> bool {
     let mut moved = false;
 
-    if !h.eof && h.leftover() < buf.len() {
+    if h.readable && !h.eof && h.leftover() < buf.len() {
+        h.reads += 1;
         match src.read(buf) {
             Ok(0) => h.eof = true,
             Ok(n) => {
+                h.bytes += n as u64;
                 h.pending.extend_from_slice(&buf[..n]);
                 moved = true;
             }
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => h.readable = false,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => h.readable = false,
             // A broken source is an end of direction, not something to retry
             // forever; the sink still needs its half-close.
             Err(_) => h.eof = true,
@@ -334,6 +355,7 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
     }
 
     while h.leftover() > 0 {
+        h.writes += 1;
         match dst.write(&h.pending[h.off..]) {
             // Not an error: a session whose own buffer is full accepts nothing
             // rather than reporting would-block (see `TlsStream::write`).
@@ -400,6 +422,9 @@ pub struct Relay {
     /// b -> a.
     back: Half,
     buf: [u8; RELAY_BUF],
+    /// Passes through `advance` and waits in `poll`, for the report `Drop` can print.
+    passes: u64,
+    polls: u64,
 }
 
 #[cfg(unix)]
@@ -424,7 +449,25 @@ impl Relay {
             fwd: Half::new(),
             back: Half::new(),
             buf: [0u8; RELAY_BUF],
+            passes: 0,
+            polls: 0,
         })
+    }
+
+    /// Take the readiness `poll` just reported, so a direction that was quiet is tried again and one
+    /// that was not stays quiet. Called with the same vector `poll_set` filled, in the same order.
+    pub fn note_poll(&mut self, fds: &[libc::pollfd]) {
+        let mut it = fds.iter();
+        if let Some(a) = it.next() {
+            if a.revents & libc::POLLIN != 0 {
+                self.fwd.readable = true;
+            }
+        }
+        if let Some(b) = it.next() {
+            if b.revents & libc::POLLIN != 0 {
+                self.back.readable = true;
+            }
+        }
     }
 
     /// Move whatever each direction can move without waiting, and let each end
@@ -432,6 +475,7 @@ impl Relay {
     /// the end of a direction observed - because that is the signal that
     /// another pass is worth making before waiting.
     pub fn advance(&mut self) -> bool {
+        self.passes += 1;
         let fwd = step(&mut *self.a, &mut *self.b, &mut self.fwd, &mut self.buf);
         let back = step(&mut *self.b, &mut *self.a, &mut self.back, &mut self.buf);
         // A session may hold output the socket would not take; give it another
@@ -502,6 +546,30 @@ impl Drop for Relay {
     fn drop(&mut self) {
         let _ = self.a.set_nonblocking(false);
         let _ = self.b.set_nonblocking(false);
+        // Off unless asked for: the counters cost a few adds per syscall, but the print would land in
+        // the logs of every connection a normal run makes.
+        if std::env::var_os("SHADOWCORE_RELAY_STATS").is_some() {
+            let line = |name: &str, h: &Half| {
+                let kib = h.bytes / 1024;
+                let avg = if h.reads > 0 { h.bytes / h.reads } else { 0 };
+                let per_mib = if h.bytes > 0 {
+                    (h.reads + h.writes) as f64 / (h.bytes as f64 / 1048576.0)
+                } else {
+                    0.0
+                };
+                format!(
+                    "{name} {kib} KiB, {} reads (avg {avg} B), {} writes => {per_mib:.1} syscalls/MiB",
+                    h.reads, h.writes
+                )
+            };
+            eprintln!(
+                "[relay] {} | {} | {} passes, {} polls",
+                line("a->b", &self.fwd),
+                line("b->a", &self.back),
+                self.passes,
+                self.polls
+            );
+        }
     }
 }
 
@@ -538,7 +606,9 @@ pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
         }
         // A timeout rather than an infinite wait, so a peer that dies without
         // closing cannot pin this thread to a dead descriptor for good.
+        relay.polls += 1;
         let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
+        relay.note_poll(&fds);
     }
 
     Ok(())

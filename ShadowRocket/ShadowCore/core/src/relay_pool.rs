@@ -314,6 +314,10 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
         ready.clear();
         for (k, slot) in fds[1..].chunks(2).enumerate() {
             if slot[0].revents != 0 || slot[1].revents != 0 {
+                // Hand the readiness to the relay, the same way `poll_pipe` does: without it a
+                // direction that was quiet would still be read once per pass, and the counters show
+                // that as about half of all the syscalls a download makes.
+                relays[k].note_poll(slot);
                 ready.push(k);
             }
         }
