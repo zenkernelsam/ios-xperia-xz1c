@@ -1076,7 +1076,22 @@ iOS 拒绝一个二进制的方式很多，而且报错点常常离真因很远�
 § 另外：AEGIS-128L 那一行在 appex 里只有 9 MB/s 且 spread 70%，看着就不像真在用 AEGIS
 （与 §0.2 的"方法表里钉的是 soft 变体"一致），本来就只是个参考行，不要当性能数字引用。
 
-### 12.7 下一步（按依赖排序）【v1.0.395 更新】
+#### 12.6.5 包内溯源（BUILD-INFO.txt）与报告第 0 节
+
+设备数字回来时，如果不知道它对应**哪一版内核**，这份测量就不能归因——而隔壁一晚就推了 6 个
+性能提交（缓冲窗口、批量写、就地解码、池化队列）。所以把溯源做进包里：
+
+- `build.sh deb` 会写 `/var/jb/usr/share/shadowbench/BUILD-INFO.txt`（包自己的目录, 卸载时一并删）：
+  包名/版本/构建时间/构建机、**内核 git rev**、harness rev、以及每个二进制的 `size / CDHash / sha256 前 8`。
+- `control` 里加了 `Kernel-Revision:` 字段，在 Sileo/Filza 里直接能看到量的是哪一版。
+- `shadowbench-report` 把它作为**第 0 节**打在报告最前面，所以回传的那份文件自带“量的是哪版代码”。
+- 路径可用 `SB_BUILD_INFO` 覆盖（与其他路径一致），本机就能验这一节。
+
+顺带一个自查：`ldid -h` 的 `CDHash=` 在第 8 行（前面是 `CandidateCDHash`），而
+**包内 trustcache.txt 里 shadowcore 的 hash 与它逐位一致**（`c86ded03…`）—— 说明
+「清单生成」与「jbctl 消费」用的是同一个值，中间没有失配。
+
+### 12.7 下一步（按依赖排序）【v1.0.396 更新】
 
 **到这一步，本机侧能做的都做完了，剩下的必须用真实 iPad。**
 已证伪的一条捷径：以为能从 VM 自己装包——**不行**。实测：`iproxy` 走 USB（VM 在 iPad 内部，拿不到 USB），
@@ -1085,7 +1100,7 @@ iOS 拒绝一个二进制的方式很多，而且报错点常常离真因很远�
 
 1. **用户在 iPad 上（一条命令就够）**：
    ```sh
-   sudo dpkg -i /var/mobile/Documents/ShadowBench_1.0.395.deb   # 版本以同步夹里那个为准
+   sudo dpkg -i /var/mobile/Documents/ShadowBench_1.0.396.deb   # 版本以同步夹里那个为准
    shadowbench-report        # 自检 + 硬件基线 + 四引擎 + 原版行, 全汇总成一个文件
    ```
    然后把 `/var/jb/usr/share/shadowbench/shadowbench-report.txt` 丢进飞牛同步夹即可回传。

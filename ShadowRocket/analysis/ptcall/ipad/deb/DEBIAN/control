@@ -2,6 +2,7 @@ Package: com.shadowbench.engines
 Name: ShadowBench
 Version: @VERSION@
 Architecture: iphoneos-arm64
+Kernel-Revision: @KERNEL_REV@
 Description: 把 ShadowRocket/ShadowCore 的跑分口径搬到真机(iPad)上跑.
  目的是消除虚拟机噪声: 同一份 harness 在 VM 里 MB/s 会漂 ±20%、排序都会翻转,
  而 iPad 上是真实 CPU/内存子系统. 包内:

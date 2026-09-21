@@ -67,6 +67,13 @@ fi
 # 0.3.367 **低于** 旧包 0.4.320.3（Debian 比版本是分段数值比较: 4 > 3）, dpkg/apt 会把它
 # 当成降级。现在直接用 1.0.<提交数>: 1.0 高于所有旧版, 且提交数只增不减。
 VERSION="${VERSION:-1.0.$(git -C "$REPO/.." rev-list --count HEAD 2>/dev/null || echo 0)}"
+# 包内内核的版本(写在包里的 BUILD-INFO 与控制字段里): 否则设备数字回来时不知道量的是哪版内核。
+KERNEL_REV="$(git -C "$REPO/ShadowCore" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+PKG_NAME="com.shadowbench.engines"
+ARCH="iphoneos-arm64"
+
+# hash_of <file>: CDHash(与 trustcache 用的是同一个值)。
+hash_of() { ldid -h "$1" 2>/dev/null | sed -n 's/^CDHash=//p' | head -1; }
 
 # name : kind : 模块目录 : 目标
 # sing-box / xray-core 的源码拉到 $WORK/src 下(浅克隆, 版本与已装的 macOS 版同 tag),
@@ -247,6 +254,15 @@ SZ="${SIZE_MB:-64}"; RN="${RUNS:-5}"; CN="${CONNS:-1 8}"
     sysctl -n hw.model 2>/dev/null || true
     sysctl -n kern.osversion 2>/dev/null || true
     echo
+    echo "== 0) 这份报告量的是哪一版（否则数字无法归因）"
+    BI="${SB_BUILD_INFO:-/var/jb/usr/share/shadowbench/BUILD-INFO.txt}"
+    if [ -f "$BI" ]; then
+        cat "$BI"
+    else
+        echo "  BUILD-INFO.txt missing ($BI)"
+        echo "  WARNING: 无法确认这份数字对应哪版内核, 回传时请一并说明"
+    fi
+    echo
     echo "== 1) selftest"
     "$BIN_DIR/sbench" selftest --bin-dir "$BIN_DIR" 2>&1
     echo
@@ -402,11 +418,37 @@ EOS
         printf '%s\t/%s\n' "$h" "${f#"$STAGE/"}" >> "$tc"
     done < <(find "$STAGE" -type f -print0)
 
+    # 溯源：数字回来时必须知道量的是**哪一版内核**，否则这份测量没有意义。
+    # 写进包自己的目录(卸载时一并删)，并由 shadowbench-report 打在最前面。
+    local info="$STAGE/var/jb/usr/share/shadowbench/BUILD-INFO.txt"
+    {
+        echo "package        $PKG_NAME $VERSION ($ARCH)"
+        echo "built          $(date '+%Y-%m-%d %H:%M:%S %z')"
+        echo "built on       $(uname -s -m) / $(sw_vers -productVersion 2>/dev/null || echo unknown)"
+        echo "shadowcore rev $KERNEL_REV (git, ShadowRocket/ShadowCore)"
+        echo "harness rev    $(git -C "$REPO/.." rev-parse --short HEAD 2>/dev/null || echo unknown) (git, Patch repo)"
+        echo
+        printf '%-16s %12s  %-44s %8s\n' name size cdhash sha256
+        for b in "${BINS[@]}"; do
+            local f="$STAGE/var/jb/usr/bin/${b%%:*}"
+            [[ -f "$f" ]] || continue
+            printf '%-16s %12s  %-44s %8s\n' "$(basename "$f")" "$(stat -f%z "$f")" \
+                "$(hash_of "$f")" "$(shasum -a 256 "$f" | cut -c1-8)"
+        done
+        for b in shadowbench-run shadowbench-original shadowbench-all shadowbench-selftest shadowbench-report; do
+            local f="$STAGE/var/jb/usr/bin/$b"
+            [[ -f "$f" ]] && printf '%-16s %12s  %-44s %8s\n' "$b" "$(stat -f%z "$f")" "(script)" \
+                "$(shasum -a 256 "$f" | cut -c1-8)"
+        done
+    } > "$info"
+    echo "  info  $info"
+
     cp "$DIR/deb/DEBIAN/control" "$DIR/deb/DEBIAN/postinst" "$DIR/deb/DEBIAN/prerm" \
         "$DIR/deb/DEBIAN/postrm" "$STAGE/DEBIAN/"
     chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"
     sed -i '' -e "s/@VERSION@/$VERSION/g" \
         -e "s/@MIN_IOS@/$MIN_IOS/g" \
+        -e "s/@KERNEL_REV@/$KERNEL_REV/g" \
         -e "s/@INSTALLED_SIZE@/$(du -sk "$STAGE" | awk '{print $1}')/g" \
         "$STAGE/DEBIAN/control"
 
