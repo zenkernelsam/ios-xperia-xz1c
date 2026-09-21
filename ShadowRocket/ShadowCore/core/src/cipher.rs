@@ -959,6 +959,18 @@ pub mod ss {
                 None => Ok(false),
             }
         }
+
+        /// The slice form of `payload_in_place`: `buf` is `payload || tag` and the plaintext is left
+        /// at its front, of length `n`.
+        ///
+        /// It exists so a record can be decrypted where the caller wants it to end up. The stream
+        /// copies the ciphertext into the buffer it is about to hand back and decrypts it there, so a
+        /// byte is written once on the way out instead of twice (into a scratch buffer, then out of
+        /// it). That is the shape of the author's call (`crypto_aead_aes256gcm_decrypt(dst, .., src,
+        /// ..)` with `dst == src`, `analysis/.ida-mcp/raw/sub_10010EF0C.c`).
+        pub fn payload_in_place_slice(&mut self, buf: &mut [u8]) -> Result<Option<usize>, String> {
+            self.dispatch.open_in_place(buf)
+        }
     }
 }
 
