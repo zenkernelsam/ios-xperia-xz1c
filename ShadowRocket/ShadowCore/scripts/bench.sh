@@ -53,6 +53,10 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 SIZE_MB=${SIZE_MB:-64}
+# UPLOAD=1 measures the other direction: the client sends the blob to a sink instead of fetching it.
+# The two directions are not mirror images in a proxy (they exercise different buffers and wakeups),
+# and everything below - rotation, pairing, the counters - is reused as is.
+UPLOAD=${UPLOAD:-0}
 RUNS=${RUNS:-5}
 CONNS_LIST=${CONNS_LIST:-"1 16"}
 CIPHER=${CIPHER:-aes-256-gcm}
@@ -135,11 +139,45 @@ fi
 ORIGIN_PORT=$(freeport)
 mkdir -p "$TMP/www"
 head -c $((SIZE_MB * 1024 * 1024)) /dev/urandom > "$TMP/www/blob.bin"
-( cd "$TMP/www" && exec python3 -m http.server "$ORIGIN_PORT" ) >/dev/null 2>&1 &
+if [ "$UPLOAD" = 1 ]; then
+  # A sink, because `http.server` answers a PUT with 501: this one reads the body and discards it, so
+  # what is measured is the transfer and not the storing.
+  cat > "$TMP/sink.py" <<PY
+import http.server, socketserver, sys
+
+class Sink(http.server.BaseHTTPRequestHandler):
+    # HTTP/1.1, because curl awaits `100 Continue` for a large PUT and the default (1.0) never sends it:
+    # the client would sit out its one-second wait before sending a byte, which showed up as a 1012 ms
+    # first-byte time and 8 MB/s on a loopback upload.
+    protocol_version = 'HTTP/1.1'
+
+    def _sink(self):
+        left = int(self.headers.get('Content-Length') or 0)
+        if left == 0:
+            self.send_response(411); self.send_header('Content-Length', '0'); self.end_headers(); return
+        while left > 0:
+            chunk = self.rfile.read(min(65536, left))
+            if not chunk:
+                break
+            left -= len(chunk)
+        self.send_response(200)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+    do_PUT = do_POST = _sink
+    def log_message(self, *a):
+        pass
+
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.ThreadingTCPServer(('127.0.0.1', $ORIGIN_PORT), Sink) as srv:
+    srv.serve_forever()
+PY
+  python3 "$TMP/sink.py" >/dev/null 2>&1 &
+else
+  ( cd "$TMP/www" && exec python3 -m http.server "$ORIGIN_PORT" ) >/dev/null 2>&1 &
+fi
 PIDS+=($!)
 wait_port "$ORIGIN_PORT" "$!" || { echo "[bench] origin did not start"; exit 1; }
-echo "[bench] origin :$ORIGIN_PORT"
-
+echo "[bench] origin :$ORIGIN_PORT ($([ "$UPLOAD" = 1 ] && echo sink || echo http.server))"
 # ------------------------------------------- the Shadowsocks server (sing-box)
 # An implementation none of the contestants share code with, so a number here
 # means the wire format and the AEAD path were both exercised.
@@ -167,13 +205,37 @@ echo "[bench] Shadowsocks server :$SS_PORT (${CIPHER}, sing-box)"
 # --------------------------------------------------------------- measurement
 # One round of curl through a SOCKS proxy, CONNS connections in flight.
 # Writes "<bytes> <ttfb_s> <total_s>" per connection to $1.
+# One transfer, and the three fields every consumer below reads: bytes, first-byte time, total. `$1`
+# is the SOCKS port, empty for the direct row. UPLOAD=1 sends the blob with `-T` (a PUT, which streams
+# the file rather than loading it) and reports `size_upload`, so the numbers mean the same thing in both
+# directions and the aggregation does not have to know which one it is looking at.
+curl_one() { # $1 socks port (may be empty)
+  if [ -n "$1" ]; then
+    if [ "$UPLOAD" = 1 ]; then
+      curl -s -o /dev/null --max-time 120 --socks5-hostname "127.0.0.1:$1" \
+        -T "$TMP/www/blob.bin" -w '%{size_upload} %{time_starttransfer} %{time_total}\n' \
+        "http://127.0.0.1:$ORIGIN_PORT/blob.bin"
+    else
+      curl -s -o /dev/null --max-time 120 --socks5-hostname "127.0.0.1:$1" \
+        -w '%{size_download} %{time_starttransfer} %{time_total}\n' \
+        "http://127.0.0.1:$ORIGIN_PORT/blob.bin"
+    fi
+  elif [ "$UPLOAD" = 1 ]; then
+    curl -s -o /dev/null --max-time 120 -T "$TMP/www/blob.bin" \
+      -w '%{size_upload} %{time_starttransfer} %{time_total}\n' \
+      "http://127.0.0.1:$ORIGIN_PORT/blob.bin"
+  else
+    curl -s -o /dev/null --max-time 120 \
+      -w '%{size_download} %{time_starttransfer} %{time_total}\n' \
+      "http://127.0.0.1:$ORIGIN_PORT/blob.bin"
+  fi
+}
+
 round() { # $1 outfile  $2 socks port  $3 conns
   : > "$1"
   local pids=() i
   for i in $(seq 1 "$3"); do
-    curl -s -o /dev/null --max-time 120 --socks5-hostname "127.0.0.1:$2" \
-      -w '%{size_download} %{time_starttransfer} %{time_total}\n' \
-      "http://127.0.0.1:$ORIGIN_PORT/blob.bin" >>"$1" 2>/dev/null &
+    curl_one "$2" >>"$1" 2>/dev/null &
     pids+=($!)
   done
   # Only the curls: a bare `wait` would also block on the servers.
@@ -417,9 +479,7 @@ for conns in $CONNS_LIST; do
       : > "$f"
       pids=()
       for i in $(seq 1 "$conns"); do
-        curl -s -o /dev/null --max-time 120 \
-          -w '%{size_download} %{time_starttransfer} %{time_total}\n' \
-          "http://127.0.0.1:$ORIGIN_PORT/blob.bin" >>"$f" 2>/dev/null &
+        curl_one "" >>"$f" 2>/dev/null &
         pids+=($!)
       done
       wait "${pids[@]}"
