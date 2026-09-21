@@ -25,7 +25,9 @@
 > 每个 F 项均可独立验收，且被上层复用。**F 未达标不进入 U**。
 
 - **F1 工程骨架**：workspace、CI（fmt/clippy/test）、交叉编译脚本、错误/日志基建。验收：`cargo build --target …` 全绿。
-- **F2 TUN/收发包抽象**：`trait TunDevice`（Linux `/dev/net/tun`、Android `VpnService` fd、macOS `utun`）。验收：三平台各跑通"读到一个 IP 包"。
+- **F2 TUN/收发包抽象**：`trait TunDevice`（Linux `/dev/net/tun`、Android `VpnService` fd、macOS `utun`）。验收：三平台各跑通“读到一个 IP 包”。
+  ✅ **macOS 真机已收（2026-09-21，root）**：`sudo target/debug/shadowcore -tun-selftest` → `tun-selftest: PASS - read 84 bytes (ipv4, proto 1)`
+  （84 = 20+8+56，即宿主机 ping 的回显请求；不是杂帧）。Linux/Android 两平台仍未在真机跑过。
 - **F3 用户态 TCP/IP 接入**：smoltcp(或 lwIP FFI) 建 netif；`input(pkt)`/`output(pkt)` 回调。验收：能应答 ping（ICMP）与 TCP SYN-ACK。
 - **F4 零拷贝缓冲层**：池化 `Buf`；pbuf/ByteBuffer ↔ 池化缓冲**无 memcpy**交接（对应 §2.2/§4.10）。验收：基准显示零拷贝路径无额外分配。
 - **F5 TCP 流 FSM**：位掩码状态 + 流控（`remainWriteData`）+ 延迟 ACK 合并 + `tag=(gen<<32|len)`（对应 §2.4）。验收：单流大文件下载正确且 ACK 数与内核栈相当或更少。
@@ -33,6 +35,10 @@
 - **F7 后端契约 + 注册表 + cipher 统一派发**：`trait Backend` + `registry[type]` + 单函数 cipher 跳转表（对应 §2.7/§2.8）。验收：新增后端/加密零改动核心。
 - **F8 配置与 CLI**：加载 JSON（对齐 DLWServer 子集）；`-config/-gen-config/-version`。验收：配置驱动起停。
 - **F9 测试/基座**：单元 + 属性/模糊测试 + 集成（TUN 环回）+ **三内核基准**（ShadowCore/Xray/sing-box，真实 TUN 流量）。验收：一键 `make test bench` 出数。
+  ✅ `make test` / `make bench` / `make bench-tunnel` 已有；**三内核的 socks 口径已出数**（§G4）。
+  ⚠️ **真实 TUN 口径未实现**：`ShadowCore/scripts/bench.sh` 自己的头部就把 tun 口径标成 `not implemented`。
+  **前置不是一个内核模式而是 harness**：`-config` + tun 段 → `run_tun()` → `tun::open()` 已能在真 utun 上跑流通（F2 已证明能收包）。
+  要写的是：绕开服务器地址的路由、把 Xray/sing-box 也放进同一个 TUN 口径、以及脚本化的采集。
 
 ## 3. 上层阶段（U，地基达标后）
 
@@ -91,7 +97,7 @@
 - 场景：本机 TUN 全栈（Linux）/ 环回；本地 origin 大文件。
 - 指标：吞吐、TTFB、CPU%、RSS、**并发连接数扩展曲线**、ACK/包数量。
 - 对比：ShadowCore vs Xray-core vs sing-box，**相同用例**（SOCKS/透明 TUN 两种），
-  每项 3+ 次取中位；脚本化（复用 `scripts/bench.sh` 思路，扩展为 TUN 模式）。
+  每项 3+ 次取中位；脚本化（复用 `scripts/bench.sh` 思路；**TUN 模式尚未实现**，见 F9 那条）。
 
 ## 6. 里程碑与验收门
 - G0：F1–F9 全绿（地基完成）。

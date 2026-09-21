@@ -154,7 +154,16 @@ ShadowCore/                       # ★ 自研内核
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
 - **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **298 passed / 0 failed / 26 ignored**；`make test` = `lint` + `check` + `smoke` + `tun` + `interop`（**12 段全 ALL PASS**：`aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `doq（对端 quic-go）` / `dns` / `dot` / `doh` / `doh-h2`）+ **`docs`**（`scripts/check_docs.py`：两份交接与计划互相核对）；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **7.46 MiB**（Lua ~137 KiB + bundled SQLite **+1.74** + quinn/tokio **+0.93** + **aws-lc-rs +2.03**，三个代价见 §8）。
-- **并且“提交的那棵树”单独验证过**（收尾那轮）：`git archive HEAD ShadowRocket/ShadowCore | tar -x -C core/target/verify` 后在**隔离副本里从零构建**跑同一条 `make test` → exit 0（当时的数是 295 passed / 0 failed / 25 ignored、interop 11 段；本节第一行的 12 段是之后又添了 `doq` 段）。为什么多这一步：并行会话一直把工作区弄脏（`.gitignore`、`internal/backend/ss.go`、`ptcall/`），而**工作区绿不等于提交绿**；这个方法保留在手上。
+- **真机 TUN 已验收（2026-09-21，root，用户手动跑）**：这是 F2 一直悬着的那一项，现在有数了：
+  ```
+  $ sudo ./target/debug/shadowcore -tun-selftest
+  tun-selftest: utun4 is up
+  tun-selftest: utun4 = 10.9.0.1 -> 10.9.0.2, generating traffic
+  tun-selftest: PASS - read 84 bytes (ipv4, proto 1)
+  ```
+  为什么 84 这个数值得看：`20(IPv4 头) + 8(ICMP 头) + 56(ping 默认载荷) = 84`，而 `proto 1` 就是 ICMP —— 也就是说**宿主机 ping 的回显请求确实通过 utun 落到了我们手里**，不是读到了别的佯帧。它闭合的是：macOS utun 的建接口路径（`tun::open`）、以太头剥离后的裸 IP 包读取、以及“有了权限就真能收到包”这三件事。
+  仍然分开看待的是 **F9 的三内核真 TUN 对比**：那是跑分口径的事，不是 F2 的“能不能收包”（见 §6e 的 G0 行）。
+- **并且“提交的那棵树”单独验证过**（更早那轮）：`git archive HEAD ShadowRocket/ShadowCore | tar -x -C core/target/verify` 后在**隔离副本里从零构建**跑同一条 `make test` → exit 0（当时的数是 295 passed / 0 failed / 25 ignored、interop 11 段；本节第一行已是 12 段，因为之后又添了 `doq`）。为什么多这一步：并行会话一直把工作区弄脏（`.gitignore`、`internal/backend/ss.go`、`ptcall/`），而**工作区绿不等于提交绿**；这个方法保留在手上。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
@@ -166,7 +175,7 @@ ShadowCore/                       # ★ 自研内核
     - macOS/iOS：`PF_SYSTEM` 控制套接字 → `com.apple.net.utun_control`；`recv_into` 用 **readv** 把 4 字节家族头与载荷分开读，`send` 用 **writev** 拼头，均无中转拷贝。
     - Linux/Android：`/dev/net/tun` + `IFF_TUN|IFF_NO_PI`；`from_fd()` 收 Android `VpnService` 交来的 fd。ifreq 按字节布局（16 字节名字 + offset 16 的标志）以免受字长影响。
     - `loopback`：内存 TUN 对（Condvar 队列），**无需 root** 即可跑通全数据面测试。
-    - 验收：`bash scripts/tun.sh`。真机 `sudo target/debug/shadowcore -tun-selftest`（建接口→ifconfig→ping→读到包）；非 root 时 EPERM 与 C 参考实现一致，证明只差权限。
+    - 验收：`bash scripts/tun.sh`。真机 `sudo target/debug/shadowcore -tun-selftest`（建接口→ifconfig→ping→读到包）**已于 2026-09-21 在 root 下跑通**（`PASS - read 84 bytes (ipv4, proto 1)`，见 §6 末条）；非 root 时 EPERM 与 C 参考实现一致，证明只差权限。
   - **F3 用户态 TCP/IP** `src/net.rs`
     - `TunLink` 把 `TunDevice` 接成 smoltcp 的 link；`Net` 封装 `Interface`+地址+`SocketSet`，提供 `listen/connect/poll/tcp`。固定 random_seed 保证 ISN/端口可复现。
     - 验收：ICMP echo 有应答；两个栈完成真实三次握手并双向传数据（均免 root，走内存 TUN 对）。
@@ -191,8 +200,8 @@ ShadowCore/                       # ★ 自研内核
     - ✅ 属性测试：200 个确定性随机种子 × 随机分片/随机 sink 接受量，验证 `pendingLength`/`remainWriteData` 两条保留路径**不重排、不丢字节**（该测试抓出并修掉了真实的乱序缺陷：尾巴没排空就写新数据）。
     - ✅ 一键 `make test` / `make bench`，bench 出数见上。
     - ❌ **未做**：三内核（ShadowCore/Xray/sing-box）**真 TUN 流量**对比——需要 root 建接口 + 两个内核二进制。目前只有 Go 原型 loopback 三方数据（§5）。
-- 下一步：见 §8（当前优先 = 共用事件循环的**第二步** worker pool）；F9 的真 TUN 对比与 `-tun-selftest` 仍需 root，由用户手动跑。
-- ⚠️ 仍未做：`inbound/http.rs` 只支持 CONNECT（明文代理不在范围）；`-tun-selftest` 真机分支未被非 root 会话执行过。
+- 下一步：见 §8。**F2 的真机读包已收（2026-09-21）**；剩下的 root 项只有 **F9 的三内核真 TUN 对比**，它需要的是一个**跑分脚本**（不是内核能力）：内核侧 `-config` 带 tun 段 → `run_tun()` 打开真 utun 并跑 Tunnel 循环**已经存在**，缺的是把三个内核都放进同一个 TUN 口径的 harness（见 §6e G0 行）。
+- ⚠️ 仍未做：`inbound/http.rs` 只支持 CONNECT（明文代理不在范围）；**F9 的 tun 口径在 `scripts/bench.sh` 里是 `not implemented`**（脚本头部自己写着），而它的注释里“Rust 内核还没有 TUN relay 模式”那条已陈旧（`-config` 已能跑真 utun）。
 
 ## 6a. 数据面装配（Tunnel）— 两半已接通 ✅
 - `src/tunnel.rs`：**一次 poll 驱动**——TUN 收包 → smoltcp 终结 TCP → 每条流经 F5 流 FSM 转到后端（`Backend`），交接走 F4 池块。
@@ -283,7 +292,7 @@ ShadowCore/                       # ★ 自研内核
 
 | 门 | 判定 | 证据 / 例外 |
 |---|---|---|
-| **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**298 passed / 26 ignored**）+ smoke + tun + interop + `docs` 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：F9 的"三内核**真 TUN** 基准"需 root，**未实测**（另有手跑脚本就位）。 |
+| **G0** F1–F9 全绿 | ✅ 除一项 | `make test` = `lint` + `cargo test`（**298 passed / 26 ignored**）+ smoke + tun + interop + `docs` 全 ALL PASS。F1 里写的"CI（fmt/clippy/test）"本轮补齐：`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` **均为 0**，而且已接进门禁（`make lint`，`test` 依赖它）。**例外**：**F9 的“三内核真 TUN 对比”未做**，而它缺的是 harness 而非能力：内核侧 `-config` + tun 段已能打开真 utun 并跑 Tunnel 循环，但 `scripts/bench.sh` 只实现了 **socks 口径**（它自己的头部就把 tun 口径标成 `not implemented`）。**而 F2 的真机读包已于 2026-09-21 在 root 下跑通**（`PASS - read 84 bytes (ipv4, proto 1)`，见 §6 末条）——之前那句“另有手跑脚本就位”是错的，已改掉。 |
 | **G1** U1（SS 全 AEAD）与真实节点互通 | ✅ | `interop.sh` 的 `aes-256-gcm` / `chacha20-ietf-poly1305` 两段，对端是 Go 独立实现；帧层与整机层都断言到 body。 |
 | **G2** U3（DNS/Fake-IP）可用 | ✅（含已列明未做项） | fake-IP 池 + DNS 编解码 + 五池策略 + **真 UDP/TCP/DoT/DoH(H1+H2)/DoQ 解析**（`dns`、`dot`、`doh`、`doh-h2`、`doq` 五段，各自有独立对端）+ TCP accept 侧反查 + 规则驱动的 fake-IP + **ECH 的握手半边**（`ech=` + `tls::connect_ech`，线上证据见 §8）。 |
 | **G3** U4（规则）命中正确 | ✅（含已列明未做项） | 规则单测 + 三个端到端（直连/代理/拒绝命中；真地址仍能按名匹配；`no-resolve` 成对且带查询计数）+ **四源里的两源**（小集内存 / 大集 SQLite，阈值左右各一遍差分测试）+ 分组与测速。**未做**：dastrie（预编译格式未记录）、MMDB（无数据库可并发）、`payload:`/`RULE-SET`/`DOMAIN-SET`（行格式未记录）、UDP 侧规则。 |
@@ -299,7 +308,7 @@ ShadowCore/                       # ★ 自研内核
 
 ## 8. 下一步（严格按 KERNEL_PLAN.md）
 1. ~~**F1 收尾**~~：✅ `455f438`，`scripts/smoke.sh` ALL PASS。
-2. ~~**F2** TUN 抽象~~：✅ `00aec74`，`scripts/tun.sh`；真机读包需 `sudo`。
+2. **F2** TUN 抽象 ✅ `00aec74`，`scripts/tun.sh`；**真机读包 2026-09-21 已收**（`sudo -tun-selftest` → `PASS - read 84 bytes (ipv4, proto 1)`）。
 3. ~~**F3** 用户态 TCP/IP（smoltcp）~~：✅ `0d451f5`，ICMP + 三次握手 + 双向数据。
 4. ~~**F4** 零拷贝缓冲~~：✅ `59e90b0`，稳态零分配已测量。
 5. ~~**F5** TCP 流 FSM~~：✅ `cfd38ad`，位掩码/tag/remain/延迟 ACK + 单流 256KiB 正确。
@@ -488,7 +497,7 @@ ShadowCore/                       # ★ 自研内核
       - ⏭ **要翻案，先打掉这三个每趟固定成本**（每个都是可数的）：① 唤醒管道的 `read` 每趟都做 → 改成只在 `poll` 报唤醒 slot 就绪时才排空；② 每趟都要抢一把 `Mutex` 取队列 → 换成 `AtomicUsize` 计数先探（只在非零时加锁）；③ 每趟都要 `poll` → 恢复"上一趟动过就跳过 poll"的快路，但加一个趟数上限以免热 relay 饿死同 worker 的其它连接。打完再用 `bench_relay_shapes` 判：**pool/pipe ≥ 1.0 才把它接回默认**。
       - ⏭ **若不再攻 pool，则 16 连接的真收口点要换方向**：A/B 已否掉"线程数是瓶颈"这个前提，值得查的是 ① `SsStream::read` 每趟只返回一条记录（≤16383B），所以每趟至多挪 16KiB——瓶颈可能是**每趟的字节数**而不是线程；② 单连接 TTFB（作者引擎里对应的是握手路径，目前仍是每连接一个短命线程）；③ 三方跑分本身的量具（见 §9 新增条）。
     可立刻做的收尾：把 `cipher.rs` 里 `pending()` 的算法补齐（aez/lea/rabbit/deoxys/内部变体；aes-192 见 §6b，卡在 ring 没有 192 位 GCM）。
-    ⚠️ 修正一条旧说法：**Tunnel 早已接进 CLI**（`-config` 带 tun 段 → `run_tun()` 建真 utun 并跑 Tunnel 循环），不需要再"接"。真正待补的是**root 下的一次真机验收**（`sudo target/debug/shadowcore -config <含 tun 段的配置>` 或 `-tun-selftest`），以及由它才能得出的三内核真 TUN 对比。
+    ⚠️ 修正一条旧说法：**Tunnel 早已接进 CLI**（`-config` 带 tun 段 → `run_tun()` 建真 utun 并跑 Tunnel 循环），不需要再"接"。**root 下的一次真机验收已于 2026-09-21 完成**（`-tun-selftest` 的 `PASS - read 84 bytes`）；剩下的是**三内核真 TUN 对比**，它的前置是 harness（`bench.sh` 的 tun 口径未实现），不是内核模式。
     ✅ **已定性并修复（pool：2/25；poll_pipe：0/8）**：`interop.sh` 的 SOCKS 整机路径偶发挂死，根因在 **`relay_pool` 的事件循环"每个就绪只推进一趟"**，不是 cipher、不是握手、也不是负载。
       - 现象：`curl: (28) ... with 0 out of 17 bytes received`（**注意：这句话意味着响应头已到达**，与"什么都没收到"的 `with 0 bytes received` 不同——已用本地阴性对照确认）；Go 节点日志里那句 `client salt: EOF` 是 curl 超时的**后果**。
       - 定位：`sample` 显示 4 个 `relay_pool::worker` 全停在 `poll`；新加的 `SHADOWCORE_RELAY_TRACE` 探针显示等待集正确（两个 fd 都注册了 POLLIN）、两方向都活着且自身无残留 → 排除了"等错 fd / 方向已结束 / 半关闭未传播"。
@@ -593,4 +602,4 @@ ShadowCore/                       # ★ 自研内核
 ---
 **接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo **288 passed / 0 failed / 25 ignored** + fmt/clippy 0 + smoke + tun + interop + docs 全部 ALL PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
-需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest`（用户手动跑一次即可补上该证据）。
+需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest` —— ✅ **2026-09-21 已跑**（用户手动跑，root），输出 `tun-selftest: PASS - read 84 bytes (ipv4, proto 1)`。下一次需要 root 的是 F9 的 TUN 三内核对比（先要有 harness）。

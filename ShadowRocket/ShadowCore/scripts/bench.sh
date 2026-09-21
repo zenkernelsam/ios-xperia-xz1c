@@ -10,10 +10,18 @@
 #     NE packet tunnel with no SOCKS/HTTP inbound (verified in PacketTunnel).
 #
 #   tun (not implemented) - a transparent TUN case is the one that would let
-#     Shadowrocket appear, but it needs two things that do not exist yet: root
+#     Shadowrocket appear, and it needs two things that do not exist yet: root
 #     (utun plus a route that keeps the server address out of the tunnel), and
-#     a TUN relay mode in the Rust kernel (src/main.rs today has -tun-selftest
-#     and -tun-loopback only). Until both exist there is nothing to compare.
+#     this script's own tun case. The *kernel* side is no longer the missing
+#     piece: `-config` with a `tun` section now calls `run_tun()`, which opens a
+#     real utun (`tun::open`) and drives the Tunnel loop over it, and
+#     `-tun-selftest` has been run under root on macOS (2026-09-21:
+#     `PASS - read 84 bytes (ipv4, proto 1)`), so packets from the host really do
+#     arrive. What is missing here is the case itself: bringing up a route that
+#     leaves the server address out, and doing the same for Xray and sing-box so
+#     all three are measured through the same kind of interface.
+#     (This note used to say the Rust kernel had no TUN relay mode at all; that
+#     was true when it was written and is not true now - corrected 2026-09-21.)
 #
 # Why the payload is HTTP over SOCKS and not HTTP through a tunnel: in the
 # author's engine HTTP takes a proxy path (NEProxySettings -> DLWProxyTunnel)
