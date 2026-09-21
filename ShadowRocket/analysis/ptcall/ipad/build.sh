@@ -210,6 +210,55 @@ build_deb() {
         install -m 755 "$OUT/$name" "$STAGE/var/root/ShadowBench/$name"
     done
 
+    # 一条命令跑完全部体检+基线+四引擎+原版行, 并汇总成一个文件(丢进同步夹就能回传)
+    cat > "$STAGE/var/jb/usr/bin/shadowbench-report" <<'EOS'
+#!/bin/sh
+# 只能跑一个命令时用这个。它把下面四件事依次做完, 全部写进一个文件:
+#   1) selftest(环境/二进制/签名/能不能跑)  2) 设备硬件基线
+#   3) 四引擎对照(aes-256-gcm, conns 1 与 8)  4) 原版 appex 的每记录 AEAD(若已放好)
+# 输出: $SB_OUT (默认 /var/mobile/Documents/shadowbench-report.txt)
+# 在 iPad 上把这个文件丢进飞牛同步目录, 它会自动同步回 VM。
+# 参数: SIZE_MB / RUNS / CONNS / SB_BIN_DIR / SB_PACKETTUNNEL 均可覆盖。
+BIN_DIR="${SB_BIN_DIR:-/var/jb/usr/bin}"
+[ -x "$BIN_DIR/sbench" ] || BIN_DIR="${SB_BIN_DIR:-/var/root/ShadowBench}"
+TMPDIR="${SB_TMPDIR:-/var/mobile/tmp}"
+mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=/tmp
+export TMPDIR
+OUT="${SB_OUT:-/var/mobile/Documents/shadowbench-report.txt}"
+mkdir -p "$(dirname "$OUT")" 2>/dev/null || true
+SZ="${SIZE_MB:-64}"; RN="${RUNS:-5}"; CN="${CONNS:-1 8}"
+{
+    echo "== shadowbench report"
+    date 2>/dev/null || true
+    sysctl -n hw.model 2>/dev/null || true
+    sysctl -n kern.osversion 2>/dev/null || true
+    echo
+    echo "== 1) selftest"
+    "$BIN_DIR/sbench" selftest --bin-dir "$BIN_DIR" 2>&1
+    echo
+    echo "== 2) device baseline (Go AES-256-GCM, same metric as pttool)"
+    "$BIN_DIR/shadowbench-dev" 2>&1
+    echo
+    echo "== 3) four engines, aes-256-gcm, size ${SZ} MiB, runs ${RN}, conns [${CN}]"
+    SIZE_MB="$SZ" RUNS="$RN" CONNS="$CN" SB_BIN_DIR="$BIN_DIR" SB_OUT=none \
+        "$BIN_DIR/shadowbench-all" 2>&1
+    if [ -x "$BIN_DIR/pttool" ] && [ -f "${SB_PACKETTUNNEL:-/var/jb/usr/share/shadowbench/PacketTunnel}" ]; then
+        echo
+        echo "== 4) original engine (component-level, per-record AEAD)"
+        RUNS="$RN" SB_BIN_DIR="$BIN_DIR" \
+            "$BIN_DIR/shadowbench-original" "${SB_PACKETTUNNEL:-/var/jb/usr/share/shadowbench/PacketTunnel}" 2>&1
+    else
+        echo
+        echo "== 4) original engine: SKIPPED (put the decrypted appex at"
+        echo "   /var/jb/usr/share/shadowbench/PacketTunnel to include this row)"
+    fi
+} | tee "$OUT"
+echo
+echo "[shadowbench] report written to: $OUT"
+echo "[shadowbench] move that file into the 飞牛同步 folder on this device to bring it back to the VM"
+EOS
+    chmod 755 "$STAGE/var/jb/usr/bin/shadowbench-report"
+
     # 上机自检: 跑分之前先把"环境/二进制/原版 appex"每一环验一遍
     cat > "$STAGE/var/jb/usr/bin/shadowbench-selftest" <<'EOS'
 #!/bin/sh

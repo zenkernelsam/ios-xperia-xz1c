@@ -5,7 +5,7 @@ set -e
 
 BIN_DIR=/var/jb/usr/bin
 ROOTFUL_DIR=/var/root/ShadowBench
-BINS="shadowbench-dev sbench shadowcore-go shadowcore pttool sing-box xray shadowbench-run shadowbench-original shadowbench-all shadowbench-selftest"
+BINS="shadowbench-dev sbench shadowcore-go shadowcore pttool sing-box xray shadowbench-run shadowbench-original shadowbench-all shadowbench-selftest shadowbench-report"
 MACHO="shadowbench-dev sbench shadowcore-go shadowcore pttool sing-box xray"
 
 # 1) 确保可执行位(有些归档/解包路径会丢掉它)
@@ -34,5 +34,5 @@ fi
 # 打印 trustcache 清单位置, 便于排查"装了但 exec 被拒"的情况
 [ -f /var/jb/usr/share/shadowbench/trustcache.txt ] &&
     echo "shadowbench: trustcache list at /var/jb/usr/share/shadowbench/trustcache.txt"
-echo "shadowbench: 1) shadowbench-selftest  2) shadowbench-dev  3) shadowbench-all  4) shadowbench-original"
+echo "shadowbench: shadowbench-report (全跑并汇总一个文件) / -selftest / -dev / -all / -original"
 exit 0
