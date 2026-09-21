@@ -837,6 +837,30 @@ SB_BIN_DIR=$FB SB_PACKETTUNNEL=<PacketTunnel> RUNS=3 sh shadowbench-original
 **这一列测的是“各构建在 arm64 上有没有加速的 ChaCha20”**，而不是算法优劣——与 §0.2 同构：
 在这类对比里“实现选择”往往比“算法选择”影响更大。
 
+#### 12.4.3 【新增】跨 harness 对拍：sbench 与 bench.sh 的数字不能混表（已量化）
+
+同一台机器、同一批引擎、同一 payload（16 MiB）、同 3 轮取中位、1 连接，先后各跑一遍：
+`bench.sh`（curl 客户端 + python 磁盘 origin）与 `sbench`（我自己的 SOCKS 客户端 + 内存 origin）。
+
+| 行 | bench.sh | sbench | sbench/bench.sh |
+|---|---|---|---|
+| direct 基线 | 1020.7 MB/s | 1676.4–1836.7 | **1.64–1.80×** |
+| ShadowCore（Rust） | **423.5** | 489.4 | 1.16× |
+| Xray | 363.8 | 509.2 | 1.40× |
+| sing-box | 388.0 | 514.4 | 1.33× |
+
+两点结论（都可引用）：
+
+1. **绝对值系统性偏高 16–40%**（direct 因内存 origin 偏高更多）。差异来自两处：客户端实现
+   （curl vs 手写 SOCKS+HTTP/1.1）与 origin（磁盘 vs 内存）。
+2. **连排名都不一致**：bench.sh 里 ShadowCore 第一（423.5 > 388.0 > 363.8），sbench 里
+   sing-box/Xray 略高于 ShadowCore（514.4/509.2 对 489.4）——而 bench.sh 自己这次的成对判定
+   也说 Xray/ShadowCore “CANNOT TELL”（比值 1.116±0.344，带宽碰到 1.0）。
+
+→ **设备上跑出来的表只能用 sbench 内部互比；要与 §11/bench.sh 的 VM 表并列时必须另标“不同 harness”。**
+若以后真的需要两表可比，得把客户端统一（例如让 sbench 也调 curl、或让 bench.sh 用同一个 origin），
+而不是事后归一化。
+
 **副产品（比数字更重要）**：这个自足 SS 服务端被**四个彼此独立的实现**互通验证过——
 shadowcore-go、ShadowCore-Rust、sing-box、Xray 都能跟它跑通，说明 SIP004 帧格式/密钥派生
 （EVP_BytesToKey + HKDF-SHA1 + 每段 nonce 自增）实现正确。
