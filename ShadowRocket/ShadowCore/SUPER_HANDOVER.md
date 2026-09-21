@@ -1432,6 +1432,39 @@ U6 里最后一个“未验”项。它的形状与 §8b-33 的 mux 段完全一
   “用没用票据”的判据。
 
 
+### 8b-37. KCP：两套不能互通的线格式，而本内核写的是 kcptun 那一套
+
+上一轮把 kcptun 记为“缺块密码所以故意不做”。这一轮先问了一个更靠前的问题：`kcp.rs` 到底能不能对
+Xray 的 mKCP（`streamSettings.network=kcp`）？答案是**不能**，而且原因比缺一个密码严重得多：
+
+| | ikcp（`kcp` crate，本内核 `kcp.rs`） | v2ray / Xray mKCP（Xray `transport/internet/kcp/segment.go`）|
+|---|---|---|
+| conv | u32，**小端** | **u16，大端** |
+| 字段 | `conv cmd frg wnd ts sn una len`，全部小端 | `conv cmd opt ts number sendingNext len`，除 cmd/opt 外全部**大端** |
+| 开销 | 24 字节 | **18 字节**（`DataSegmentOverhead`）|
+| 命令 | cmd 字节直接进格式 | cmd 字节在**偏移 2**，0=ACK / 1=DATA / 其他=CmdOnly |
+
+最后一行是引擎自己的证据：`+[DLWMkcpSegment segmentWithData:]` 就是取 `getBytes:range:,&v10,2,1`
+（偏移 2 一个字节）再决定 `DLWMkcpDataSegment`/`DLWMkcpAckSegment`/`DLWMkcpCmdOnlySegment` 的
+——**与 Xray 的 `[conv u16 BE][cmd][opt]` 逐字段一致**。也就是说引擎的 mKCP 是 v2ray 那套，而本内核
+的 `kcp.rs`（`kcp` crate = ikcp）写的是**另一套**；两者之间没有接线可做，说话得新写一个 v2ray 式的 KCP
+（接收窗口/拥塞/重传/输出全都自己来，Xray 的 `kcp.go`/`sending.go`/`receiving.go` 就是它的大小）。
+
+所以“KCP 那条路”实际上是两条，都不是小活：
+
+1. **对 Xray**：实现 v2ray 式 KCP（上面的 18 字节段 + 它自己的可靠层）。好处是有真对端可验
+   （`network: kcp` + 可选的 obfs 头 none/srtp/utp/wechat/dtls），但 `kcp.rs` 现有的东西几乎用不上。
+2. **对 kcptun**：本内核的 `kcp.rs` + `snappy.rs`（nocomp）+ `mux_session.rs`（smux，引擎的
+   `DLWKcpConfig.smuxver` 就是 kcptun 的 `--smuxver`）正是 kcptun 的形状，缺的只是它的块密码
+   （`+[DLWKcpBlockCrypt blockWithCryptor:password:]`）与 FEC；但这台机器上没装 kcptun，验不了。
+
+两条都写进计划里了，选哪条是下一轮的事（要取证就先从 `DLWKcpBlockCrypt` 的 cryptor 表开始）。
+
+**这一轮顺带补的一项验证**：mux 的 interop 段现在对 **VLESS / Vmess / Trojan 三种**各跑一遍，
+三种都 `PASS: two <KIND> flows were streams on one mux session, and the body came back`——
+即“要 mux 就是拨 magic 名字”这个判据对 v2ray 家族两种问法与 Trojan 的 CONNECT 都成立。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。

@@ -361,10 +361,13 @@ if command -v xray >/dev/null; then
   # that is the protocol's own business: VLESS says it with `command=Mux`, Trojan with a
   # CONNECT to the same name. One test, two heads - and if only one of them worked, the
   # difference would be exactly the thing under test.
-  for MKIND in VLESS Trojan; do
+  for MKIND in VLESS Vmess Trojan; do
     MPORT=$(freeport)
     if [ "$MKIND" = "VLESS" ]; then
       MSETTINGS="{\"clients\":[{\"id\":\"$MUUID\"}],\"decryption\":\"none\"}"
+      MCRED="$MUUID"
+    elif [ "$MKIND" = "Vmess" ]; then
+      MSETTINGS="{\"clients\":[{\"id\":\"$MUUID\",\"alterId\":0}]}"
       MCRED="$MUUID"
     else
       MSETTINGS="{\"clients\":[{\"password\":\"$MPW\"}]}"
