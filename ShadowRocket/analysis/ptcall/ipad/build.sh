@@ -67,8 +67,10 @@ fi
 # 0.3.367 **低于** 旧包 0.4.320.3（Debian 比版本是分段数值比较: 4 > 3）, dpkg/apt 会把它
 # 当成降级。现在直接用 1.0.<提交数>: 1.0 高于所有旧版, 且提交数只增不减。
 VERSION="${VERSION:-1.0.$(git -C "$REPO/.." rev-list --count HEAD 2>/dev/null || echo 0)}"
-# 包内内核的版本(写在包里的 BUILD-INFO 与控制字段里): 否则设备数字回来时不知道量的是哪版内核。
-KERNEL_REV="$(git -C "$REPO/ShadowCore" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+# 包内内核的版本: 取"**最后一次改动 ShadowCore 的提交**"而不是仓库 HEAD —— 后者会被我自己
+# 那些 harness/文档提交推着走, 写出来会让人以为内核变了(两者在不同的树里, 很容易搞混)。
+KERNEL_REV="$(git -C "$REPO/.." log -1 --format=%h -- ShadowCore 2>/dev/null || echo unknown)"
+KERNEL_DATE="$(git -C "$REPO/.." log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M' -- ShadowCore 2>/dev/null || echo unknown)"
 PKG_NAME="com.shadowbench.engines"
 ARCH="iphoneos-arm64"
 
@@ -425,7 +427,7 @@ EOS
         echo "package        $PKG_NAME $VERSION ($ARCH)"
         echo "built          $(date '+%Y-%m-%d %H:%M:%S %z')"
         echo "built on       $(uname -s -m) / $(sw_vers -productVersion 2>/dev/null || echo unknown)"
-        echo "shadowcore rev $KERNEL_REV (git, ShadowRocket/ShadowCore)"
+        echo "shadowcore rev $KERNEL_REV  (last commit touching ShadowCore, $KERNEL_DATE)"
         echo "harness rev    $(git -C "$REPO/.." rev-parse --short HEAD 2>/dev/null || echo unknown) (git, Patch repo)"
         echo
         printf '%-16s %12s  %-44s %8s\n' name size cdhash sha256
