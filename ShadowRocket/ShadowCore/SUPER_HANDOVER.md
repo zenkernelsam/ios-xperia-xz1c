@@ -153,7 +153,7 @@ ShadowCore/                       # ★ 自研内核
 - 设计：**地基优先**（KERNEL_PLAN.md）。语言选 **Rust**（无 GC/零拷贝友好/交叉编译强/可 FFI lwIP·libsodium）。
 - 依赖：`libc`（TUN 系统调用）、`smoltcp 0.14`（用户态 TCP/IP）、`serde`/`serde_json`（配置）。`cargo build` 秒级增量。
 - 一条命令跑门禁 / 出数：`make test`（cargo test + smoke.sh + tun.sh）· `make bench`（16 MiB 过用户态栈：**约 670~830 MiB/s**，随机器状态波动；池 0 增长）。
-- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **298 passed / 0 failed / 26 ignored**；`make test` = `lint` + `check` + `smoke` + `tun` + `interop`（**13 段全 ALL PASS**：`aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `doq（对端 quic-go）` / **`origin override（负向检查）`** / `dns` / `dot` / `doh` / `doh-h2`）+ **`docs`**（`scripts/check_docs.py`：两份交接与计划互相核对）；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **7.46 MiB**（Lua ~137 KiB + bundled SQLite **+1.74** + quinn/tokio **+0.93** + **aws-lc-rs +2.03**，三个代价见 §8）。
+- **最后一次全门禁（写这一节时现场跑的）**：`cargo test` **298 passed / 0 failed / 26 ignored**；`make test` = `lint` + `check` + `smoke` + `tun` + **`preflight`** + `interop`（**13 段全 ALL PASS**：`aes-256-gcm` / `chacha20-ietf-poly1305` / `trojan` / `trojan over TLS` / `vmess·vless（对端 Xray）` / `socks5（对端 Xray）` / `shadowsocks over websocket（对端 Xray）` / `doq（对端 quic-go）` / **`origin override（负向检查）`** / `dns` / `dot` / `doh` / `doh-h2`）+ **`docs`**（`scripts/check_docs.py`：两份交接与计划互相核对）；`cargo fmt --check` 与 `clippy -D warnings` 均 0；`cargo build --release` **0 warning**；release 二进制 **7.46 MiB**（Lua ~137 KiB + bundled SQLite **+1.74** + quinn/tokio **+0.93** + **aws-lc-rs +2.03**，三个代价见 §8）。
 - **真机 TUN 已验收（2026-09-21，root，用户手动跑）**：这是 F2 一直悬着的那一项，现在有数了：
   ```
   $ sudo ./target/debug/shadowcore -tun-selftest
@@ -167,6 +167,8 @@ ShadowCore/                       # ★ 自研内核
   出口用 interop 的 Go 节点而不是 sing-box，因为它新加了 `-origin`：隧道里的客户端到出口时带的是**名字**（我们）或 fake 地址（Xray/sing-box），两者在外面都不可解析，所以出口必须被告知 origin 在哪。
   **证据（非 root 就能拿）**：`interop.sh` 新增 `=== origin override ===` 段，判据是**负向的** —— 被请求的 origin 命中数 **2 → 2 没动**、被指定的 origin 命中 **1**、body 仍为 `SHADOWCORE_SS_OK`、节点日志 `asked for …, dialling … instead`。
   **未验边界**：三个 adapter（ShadowCore 的 `tun` 段 / sing-box 的 `tun` inbound / Xray 的 `proxy/tun`）**都还没在 root 下真跑过**；`DRY_RUN=1` 可先把计划打出来审。
+  但它们的**配置已经被工具自己验过**，而且这件事已固定进门禁（`make preflight`，即 `PREFLIGHT=1 bash scripts/bench-tun.sh`，非 root 才能跑）：`shadowcore -config` 解到权限边界就停（`Operation not permitted`）、`sing-box check` exit 0、`xray -test` 解到“建接口需 root”。
+  这个 preflight 当场抓到一个真错：Xray 的 tun 名字**必须是 `utunN`（带数字）**，`utun-xray-bench` 会被拒（`interface name must be utunN, where N is a number`）——改完才从“配置错”变成“权限错”。
 - **并且“提交的那棵树”单独验证过**（更早那轮）：`git archive HEAD ShadowRocket/ShadowCore | tar -x -C core/target/verify` 后在**隔离副本里从零构建**跑同一条 `make test` → exit 0（当时的数是 295 passed / 0 failed / 25 ignored、interop 11 段；本节第一行已是 12 段，因为之后又添了 `doq`）。为什么多这一步：并行会话一直把工作区弄脏（`.gitignore`、`internal/backend/ss.go`、`ptcall/`），而**工作区绿不等于提交绿**；这个方法保留在手上。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`

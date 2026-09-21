@@ -39,6 +39,12 @@ RUNS=${RUNS:-5}
 CIPHER=${CIPHER:-aes-256-gcm}
 KERNELS=${KERNELS:-"shadowcore singbox xray"}
 DRY_RUN=${DRY_RUN:-0}
+# KEEP=1 leaves the generated configs and logs behind instead of deleting them, which is how an
+# adapter's schema is checked with `sing-box check` / `xray -test` before anyone runs this as root.
+KEEP=${KEEP:-0}
+# PREFLIGHT=1 checks the three adapters' configs against the tools that own their schemas and stops
+# before any of it is run as root: it is the only part of this script that a gate can run.
+PREFLIGHT=${PREFLIGHT:-0}
 PASSWORD="shadowcore-bench"
 
 # The address plan. 198.18.0.0/15 is the kernel's default fake-IP pool (RFC 2544 space, so it cannot
@@ -64,7 +70,7 @@ cleanup() {
   wait 2>/dev/null
   for r in "${ROUTES[@]:-}"; do route -n delete -net "$r" >/dev/null 2>&1; done
   if [ -n "$DEVICE" ]; then ifconfig "$DEVICE" down >/dev/null 2>&1; fi
-  rm -rf "$TMP"
+  if [ "$KEEP" = 1 ]; then echo "[bench-tun] kept $TMP (KEEP=1)"; else rm -rf "$TMP"; fi
 }
 trap cleanup EXIT INT TERM
 
@@ -116,9 +122,135 @@ drop_route_and_device() {
 
 echo "[bench-tun] payload ${SIZE_MB}MB, ${RUNS} rounds, cipher ${CIPHER}, kernels [${KERNELS}]"
 echo "[bench-tun] fake pool ${FAKE_CIDR} -> utun, tun pair ${TUN_HOST_IP} <-> ${TUN_KERNEL_IP}/${TUN_PREFIX}"
-if [ "$DRY_RUN" != 1 ] && [ "$(id -u)" -ne 0 ]; then
+if [ "$DRY_RUN" != 1 ] && [ "$PREFLIGHT" != 1 ] && [ "$(id -u)" -ne 0 ]; then
   echo "[bench-tun] needs root (utun + route). Re-run: sudo bash scripts/bench-tun.sh"
   exit 1
+fi
+
+# ------------------------------------------------------------------ per-kernel adapters
+# Each adapter starts the kernel, echoes its pid, and leaves $DEVICE set to the utun it made. Writing
+# the harness's route is the caller's job, after the device name is known.
+
+start_shadowcore() { # -> pid
+  local cfg="$TMP/sc_tun.json"
+  cat > "$cfg" <<EOF
+{"servers": [{"type": "Shadowsocks", "host": "127.0.0.1", "port": $SS_PORT,
+              "password": "$PASSWORD", "method": "$CIPHER"}],
+ "tun": {"address": "$TUN_KERNEL_IP", "prefix": $TUN_PREFIX, "port": $PROXY_PORT, "unit": 0,
+         "dns": "127.0.0.1:53"}}
+EOF
+  # No rules unless one is given: the default is PROXY (see config.rs), which is what this measures.
+  run core/target/release/shadowcore -config "$cfg" >"$TMP/sc_tun.log" 2>&1 &
+  echo $!
+}
+
+start_singbox() { # -> pid
+  # No interface_name: sing-box allocates its own utun on macOS, and the harness finds it by diffing
+  # `ifconfig -l`, so no name has to be guessed here.
+  cat > "$TMP/sb_tun.json" <<EOF
+{
+  "log": {"level": "error"},
+  "inbounds": [{"type": "tun", "address": ["$TUN_KERNEL_IP/$TUN_PREFIX"],
+                "auto_route": false, "stack": "gvisor", "mtu": 1500}],
+  "outbounds": [{"type": "shadowsocks", "server": "127.0.0.1", "server_port": $SS_PORT,
+                 "method": "$CIPHER", "password": "$PASSWORD"}]
+}
+EOF
+  run sing-box run -c "$TMP/sb_tun.json" >"$TMP/sb_tun.log" 2>&1 &
+  echo $!
+}
+
+start_xray() { # -> pid
+  # Xray's tun takes a name and an MTU (proxy/tun/config.proto: name, MTU, user_level), and the name
+  # must be `utunN` with a number: `xray -test` refuses anything else with "interface name must be
+  # utunN, where N is a number" - which is how this line was found, before any root run.
+  cat > "$TMP/xr_tun.json" <<EOF
+{
+  "log": {"loglevel": "error"},
+  "inbounds": [{"protocol": "tun", "tag": "tun-in",
+                "settings": {"name": "${XRAY_DEV:-utun21}", "MTU": 1500}}],
+  "outbounds": [{"protocol": "shadowsocks", "settings": {"servers": [{
+                  "address": "127.0.0.1", "port": $SS_PORT,
+                  "method": "$CIPHER", "password": "$PASSWORD"}]}}]
+}
+EOF
+  run xray -c "$TMP/xr_tun.json" >"$TMP/xray.log" 2>&1 &
+  echo $!
+}
+
+start_kernel() { # $1 name -> pid (or empty when unimplemented)
+  case "$1" in
+    shadowcore) start_shadowcore ;;
+    singbox) start_singbox ;;
+    xray) start_xray ;;
+    *) echo "" ;;
+  esac
+}
+
+# new_device <before>: the first interface in `ifconfig -l` that the given list did not have. One
+# mechanism for all three kernels, because their logs name the device differently (or not at all) and
+# none of them takes a name from this script any more.
+new_device() {
+  for d in $(ifconfig -l); do
+    case " $1 " in *" $d "*) ;; *) echo "$d"; return 0 ;; esac
+  done
+  echo ""
+}
+
+# ------------------------------------------------------------------ preflight
+#
+# Each kernel's config is validated by the thing that owns the schema, because a config this script
+# wrote is otherwise first tried on a machine with root - where a typo costs a full run. Two of the
+# three tools print a permission error as their *last* failure when they are unprivileged, and that is
+# taken as a pass: it means the config parsed and the next step is the one that needs root. A version
+# that changes the wording fails loudly with its output shown, which is the direction a check should
+# break in.
+#
+# It must not run as root: unprivileged is the point (as root our own binary would open a real utun).
+if [ "$PREFLIGHT" = 1 ]; then
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "[bench-tun] preflight skipped: it validates the unprivileged path, so it does not run as root"
+    exit 0
+  fi
+  echo "[bench-tun] preflight (configs only: no device, no route)"
+  pf_fail=0
+  for k in $KERNELS; do
+    case "$k" in shadowcore|singbox|xray) "start_$k" >/dev/null 2>&1 ;; *) continue ;; esac
+    sleep 0.2
+    case "$k" in
+      shadowcore)
+        out=$(core/target/release/shadowcore -config "$TMP/sc_tun.json" 2>&1)
+        case "$out" in
+          *"Operation not permitted"*) echo "  PASS shadowcore: the tun section parses; the open needs root, as expected" ;;
+          *) echo "  FAIL shadowcore: $out"; pf_fail=1 ;;
+        esac ;;
+      singbox)
+        if command -v sing-box >/dev/null; then
+          if sing-box check -c "$TMP/sb_tun.json" >"$TMP/pf_sb.log" 2>&1; then
+            echo "  PASS singbox: sing-box check accepted the tun inbound and the shadowsocks outbound"
+          else
+            echo "  FAIL singbox: sing-box check"; sed 's/^/    /' "$TMP/pf_sb.log"; pf_fail=1
+          fi
+        else
+          echo "  SKIP singbox: sing-box is not installed - its adapter is NOT verified"
+        fi ;;
+      xray)
+        if command -v xray >/dev/null; then
+          out=$(xray -test -c "$TMP/xr_tun.json" 2>&1)
+          case "$out" in
+            *"Operation not permitted"*|*"operation not permitted"*)
+              echo "  PASS xray: the tun inbound passed validation; creating it needs root, as expected" ;;
+            *"interface name must be"*)
+              echo "  FAIL xray: the interface name was refused"; echo "$out" | tail -2 | sed 's/^/    /'; pf_fail=1 ;;
+            *) echo "  FAIL xray: xray -test"; echo "$out" | tail -3 | sed 's/^/    /'; pf_fail=1 ;;
+          esac
+        else
+          echo "  SKIP xray: xray is not installed - its adapter is NOT verified"
+        fi ;;
+    esac
+  done
+  [ "$pf_fail" = 0 ] && echo "[bench-tun] preflight PASS" || echo "[bench-tun] preflight FAILURES"
+  exit "$pf_fail"
 fi
 
 # ------------------------------------------------------------------ the origin and the exit
@@ -146,73 +278,15 @@ SS_PID=$!; PIDS+=($SS_PID)
 if ! wait_port "$SS_PORT" "$SS_PID"; then echo "[bench-tun] ss exit failed to start:"; tail -5 "$TMP/ss_node.log"; exit 1; fi
 echo "  exit      interop node :$SS_PORT -> always dials 127.0.0.1:$ORIGIN_PORT"
 
-# ------------------------------------------------------------------ per-kernel adapters
-# Each adapter starts the kernel, echoes its pid, and leaves $DEVICE set to the utun it made. Writing
-# the harness's route is the caller's job, after the device name is known.
-
-start_shadowcore() { # -> pid; sets DEVICE from the kernel's own log line
-  local cfg="$TMP/sc_tun.json"
-  cat > "$cfg" <<EOF
-{"servers": [{"type": "Shadowsocks", "host": "127.0.0.1", "port": $SS_PORT,
-              "password": "$PASSWORD", "method": "$CIPHER"}],
- "tun": {"address": "$TUN_KERNEL_IP", "prefix": $TUN_PREFIX, "port": $PROXY_PORT, "unit": 0,
-         "dns": "127.0.0.1:53"}}
-EOF
-  # No rules unless one is given: the default is PROXY (see config.rs), which is what this measures.
-  run core/target/release/shadowcore -config "$cfg" >"$TMP/sc_tun.log" 2>&1 &
-  local pid=$!
-  for _ in $(seq 1 50); do
-    DEVICE=$(grep -oE 'tun [a-z0-9]+ =' "$TMP/sc_tun.log" 2>/dev/null | awk '{print $2}')
-    [ -n "$DEVICE" ] && break
-    sleep 0.1
-  done
-  echo "$pid"
-}
-
-start_singbox() { # -> pid; sing-box makes its own utun, so the name comes from the config
-  DEVICE="utun-sb-bench"
-  cat > "$TMP/sb_tun.json" <<EOF
-{
-  "log": {"level": "error"},
-  "inbounds": [{"type": "tun", "interface_name": "$DEVICE", "address": ["$TUN_KERNEL_IP/$TUN_PREFIX"],
-                "auto_route": false, "stack": "gvisor", "mtu": 1500}],
-  "outbounds": [{"type": "shadowsocks", "server": "127.0.0.1", "server_port": $SS_PORT,
-                 "method": "$CIPHER", "password": "$PASSWORD"}]
-}
-EOF
-  run sing-box run -c "$TMP/sb_tun.json" >"$TMP/sb_tun.log" 2>&1 &
-  echo $!
-}
-
-start_xray() { # -> pid; Xray's tun takes only a name and an MTU (proxy/tun/config.proto: name, MTU, user_level)
-  DEVICE="${XRAY_DEV:-utun-xray-bench}"
-  cat > "$TMP/xr_tun.json" <<EOF
-{
-  "log": {"loglevel": "error"},
-  "inbounds": [{"protocol": "tun", "tag": "tun-in",
-                "settings": {"name": "$DEVICE", "MTU": 1500}}],
-  "outbounds": [{"protocol": "shadowsocks", "settings": {"servers": [{
-                  "address": "127.0.0.1", "port": $SS_PORT,
-                  "method": "$CIPHER", "password": "$PASSWORD"}]}}]
-}
-EOF
-  run xray -c "$TMP/xr_tun.json" >"$TMP/xray.log" 2>&1 &
-  echo $!
-}
-
-start_kernel() { # $1 name -> pid (or empty when unimplemented)
-  case "$1" in
-    shadowcore) start_shadowcore ;;
-    singbox) start_singbox ;;
-    xray) start_xray ;;
-    *) echo "" ;;
-  esac
-}
-
 # ------------------------------------------------------------------ one kernel, one measurement
 measure() { # $1 name $2 kernel pid
   local name=$1 pid=$2
   if [ -z "$pid" ]; then echo "  $name: SKIP (no adapter yet)"; return 1; fi
+  if [ -z "$DEVICE" ]; then
+    echo "  $name: FAIL no interface appeared (log: $TMP/$name.log)"
+    tail -3 "$TMP/$name.log" 2>/dev/null | sed 's/^/    /'
+    return 1
+  fi
   # No apostrophe in the `${DEVICE:-...}` word: a word inside `${VAR:-...}` is parsed as code, so a
   # quote character there opens a string even though the whole thing sits inside double quotes
   # (`unexpected EOF while looking for matching`).
@@ -268,9 +342,17 @@ measure() { # $1 name $2 kernel pid
 
 echo "[bench-tun] measure (${RUNS} rounds, median; one connection)"
 for k in $KERNELS; do
+  DEVS_BEFORE=$(ifconfig -l)
   pid=$(start_kernel "$k")
+  DEVICE=""
+  for _ in $(seq 1 50); do
+    DEVICE=$(new_device "$DEVS_BEFORE")
+    [ -n "$DEVICE" ] && break
+    sleep 0.1
+  done
   measure "$k" "$pid"
   drop_route_and_device
 done
 
 echo "[bench-tun] done - routes added and removed by this run: ${ROUTES[*]:-none}"
+echo "[bench-tun] configs: ${TMP}/sc_tun.json ${TMP}/sb_tun.json ${TMP}/xr_tun.json (kept when KEEP=1)"

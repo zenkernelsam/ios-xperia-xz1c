@@ -1,10 +1,10 @@
-.PHONY: all test lint docs check smoke tun interop bench bench-tunnel clean
+.PHONY: all test lint docs check smoke tun preflight interop bench bench-tunnel clean
 
 # F9: one command for the gates, one for the numbers.
 all: test
 
 # Everything that must be green before a commit.
-test: lint check smoke tun interop docs
+test: lint check smoke tun preflight interop docs
 
 # F1 gate: the compiler's own opinions at the same bar as the tests. `fmt --check`
 # rather than `fmt`, so a gate never rewrites the tree it is judging; the formatting
@@ -31,6 +31,14 @@ smoke:
 # without privilege; run `sudo target/debug/shadowcore -tun-selftest` to cover it).
 tun:
 	bash scripts/tun.sh
+
+# F9 gate: the three TUN adapters' configs checked by the tools that own their schemas
+# (`shadowcore` parses it and stops at the privilege boundary, `sing-box check`, `xray -test`).
+# Unprivileged on purpose: this is the half of ../scripts/bench-tun.sh that needs no root, which is
+# what makes it a gate at all. The script re-cds to ShadowCore/ itself, so the paths hold here.
+preflight:
+	cargo build --release --quiet
+	PREFLIGHT=1 bash ../scripts/bench-tun.sh
 
 # U1 gate: interop with an independent Shadowsocks implementation, including the
 # whole path (curl -> SOCKS5 -> SS AEAD -> a Go node -> origin).

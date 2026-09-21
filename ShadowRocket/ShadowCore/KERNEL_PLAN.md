@@ -38,7 +38,8 @@
   ✅ `make test` / `make bench` / `make bench-tunnel` 已有；**三内核的 socks 口径已出数**（§G4）。
   🚧 **真 TUN 口径在建**：`ShadowRocket/ShadowCore/scripts/bench-tun.sh`（客户端 → fake-IP 路由 → utun → 内核 → SS 出口 → origin；
   **只加一条 fake-IP 路由，不碰默认路由**，靠点对点 tun + `adopt()` 接受任意目的地址）。已有 `DRY_RUN=1` 可先审阅计划。
-  三个内核各自的 tun adapter 都在脚本里（ShadowCore 的 `tun` 段 / sing-box 的 `tun` inbound / Xray 的 `proxy/tun`），**尚未在 root 下跑过**。
+  三个内核各自的 tun adapter 都在脚本里（ShadowCore 的 `tun` 段 / sing-box 的 `tun` inbound / Xray 的 `proxy/tun`），**尚未在 root 下跑过**；
+  但三份配置已由各自的工具验过并**固定进门禁**：`make preflight`（= `PREFLIGHT=1 bash scripts/bench-tun.sh`，非 root 才能跑）→ shadowcore 解到权限边界、`sing-box check` exit 0、`xray -test` 解到需 root。
   ⚠️ 注意口径差异：三个内核在真 TUN 下都是“客户端 → 设备 → 用户态栈 → AEAD 出站”，但进入设备的方式不同（我们是配置的监听端口 + 任意目的地址）。
 
 ## 3. 上层阶段（U，地基达标后）

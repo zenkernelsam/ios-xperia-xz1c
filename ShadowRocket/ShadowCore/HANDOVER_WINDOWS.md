@@ -439,7 +439,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 ```bash
 cd ShadowRocket/ShadowCore/core
-make test          # 期望：cargo 298 passed / 0 failed / 26 ignored + smoke / tun / interop（13 段）全 ALL PASS
+make test          # 期望：cargo 298 passed / 0 failed / 26 ignored + smoke / tun / preflight / interop（13 段）全 ALL PASS
 cargo build --release   # 期望 0 warning（二进制现在 **7.46 MiB**：SQLite +1.74、quinn/tokio +0.93、aws-lc-rs +2.03）
 ```
 
