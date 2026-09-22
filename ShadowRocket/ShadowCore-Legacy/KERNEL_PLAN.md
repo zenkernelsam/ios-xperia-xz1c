@@ -222,8 +222,11 @@
   `IdleOptions` + `set_idle_option`（引擎的 `"检查间隔,超时,保底"` 串与其自身归一化）+ `observe()`
   打空闲戳 + `perform_idle_cleanup(now)` / `remove_idle_before(cutoff)`（判据即引擎的
   `total == 0 && 0 < idleSince <= cutoff`）。**仍未做**：`DLWDispatchTimer` 那个定时线程（现在靠调用方
-  按 `check` 间隔调 `perform_idle_cleanup`，故比引擎最多晚一个间隔）、`minIdleSession` 的消费处（语料里
-  `performIdleCleanup` 与 `removeIdleSessionsBefore:` 都不读它，读它的地方没找到）、与 HTTP/2 版管理器。
+  按 `check` 间隔调 `perform_idle_cleanup`，故比引擎最多晚一个间隔）、与 HTTP/2 版管理器。
+  `minIdleSession`（选项串第三个数字）已查清：二进制里它只被 `setIdleOptionWithString:` 写、被
+  `-minIdleSession` 读，而该 getter 的 xrefs **只有一条 data 引用（0x1007564a0），没有代码引用**；语料里
+  `performIdleCleanup` 与 `removeIdleSessionsBefore:` 也都不读。所以本实现「解析并保留、不应用」与现有证据
+  一致——唯一不能排除的是 ObjC 选择器那条动态路径（语料未导出调用者）。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
