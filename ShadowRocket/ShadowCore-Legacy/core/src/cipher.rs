@@ -720,6 +720,50 @@ impl Dispatch {
         }
     }
 
+    /// Encrypt one message with associated data and advance the nonce.
+    ///
+    /// `seal`/`open` bind a record to nothing but its own bytes, which is what
+    /// Shadowsocks and VMess want. Snell v6's shaped mode does not: the prefix in
+    /// front of a record's header is that header's associated data, and the
+    /// padding beside a payload is the payload's (`sub_100159D54`).
+    pub fn seal_aad(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let mut buf = plaintext.to_vec();
+        let mut tag = vec![0u8; self.tag_len];
+        self.aead
+            .seal_detached(&self.nonce, aad, &mut buf, &mut tag)?;
+        ss::inc_nonce(&mut self.nonce);
+        self.counter = self.counter.wrapping_add(1);
+        buf.extend_from_slice(&tag);
+        Ok(buf)
+    }
+
+    /// Decrypt `ciphertext || tag` in place with associated data, returning the
+    /// plaintext length, and advancing the nonce only when it authenticated.
+    pub fn open_in_place_aad(
+        &mut self,
+        aad: &[u8],
+        record: &mut [u8],
+    ) -> Result<Option<usize>, String> {
+        if record.len() < self.tag_len {
+            return Err(format!(
+                "a record is {} bytes, shorter than the {} byte tag",
+                record.len(),
+                self.tag_len
+            ));
+        }
+        let body_len = record.len() - self.tag_len;
+        let (body, tag) = record.split_at_mut(body_len);
+        let tag = tag.to_vec();
+        match self.aead.open_detached(&self.nonce, aad, body, &tag)? {
+            true => {
+                ss::inc_nonce(&mut self.nonce);
+                self.counter = self.counter.wrapping_add(1);
+                Ok(Some(body_len))
+            }
+            false => Ok(None),
+        }
+    }
+
     /// Decrypt one message and advance the nonce. `None` means a bad tag.
     ///
     /// The nonce only moves for a record that authenticated: a tampered or

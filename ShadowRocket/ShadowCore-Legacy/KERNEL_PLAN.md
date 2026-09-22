@@ -27,9 +27,31 @@
 > **引擎优先的取证已做完**（IDA：`sub_1001585CC` 的上下文布局、BLAKE2b 的 24 字节 seed、`sub_10015A1EC`/
 > `sub_10015A34C` 的 splitmix64 常数、7 个命名空间、salt 洗牌与掩码、三种 mix 规则、7 字节头），
 > 与 `sing-snell/snellv6` 的逐常数对照表在 `ENGINE_FIRST.md` §4。
-> 仍按名拒的：`proto=1`、v6 的 **`default`（shaped）**、`mux=1`、mKCP、TLS——其中 shaped 是下一格，
-> 按引擎的形状做（随机字节填充 + 固定 0x3FFF 分帧，而不是 sing-box 后来加的 generator/递增），
-> 理由写在 `ENGINE_FIRST.md`。取证见 `SUPER_HANDOVER.md` §8b-53。
+> 仍按名拒的：`proto=1`、v6 的 **`default`（shaped）**、`mux=1`、mKCP、TLS。
+>
+> **滚动账（3）：v6 shaped 的 profile 半部。** `src/snell_v6_profile.rs` 按引擎口径落地：BLAKE2b(种子 ‖ psk)
+> → 七个命名空间 → padMin/padMax、记录前缀、mix（mode/rounds/stride/offset/block）、写入目标（writeSeq/
+> writeBuckets/jitter/pct）与 salt 块（洗牌 + 掩码），以及三种 mix 的搬运规则。**引擎没有的就不做**：
+> 无 padding generator（引擎写随机字节）、无 chunk 递增、无 firstRecordPadding（见 `ENGINE_FIRST.md` §4）。
+> **滚动账（4）：v6 shaped 的记录层半部已落地。** `src/snell_v6_shaped.rs` 按引擎的 `sub_1001591C4`（写）
+> 与 `sub_1001597C0`（读）落地：salt 块（随机块 + 洗牌掩码藏 16 字节真 salt）、每记录的随机前缀（作
+> 密封头的 AAD）、随机 padding（作载荷的 AAD）、固定 0x3FFF 分帧、写侧把 padding 与载荷密文做 mix、
+> 读侧先 mix 再开；密钥仍是 v5 的 `Argon2id(psk, salt)`。`cipher::Dispatch` 为此加了 `seal_aad` /
+> `open_in_place_aad`（此前 AAD 恒为空串）。
+>
+> **两处本次取证修正了旧结论**：① mix **没有** handshake 变体（`sub_10015A02C(ctx, seq, padding,
+> padLen, payloadCipher, len)`，mode/rounds/block/stride/offsetBase 各一，来自 ctx 的 `+151..+155`）
+> —— 旧实现按 handshake 另取 rounds/stride 是我自研的错；② 引擎 mode 2 里 XOR 的 `0xDAA66D2C7DDF743F`
+> 正是 `3 * goldenGamma`，即一条 label 3、命名空间为 mix 的 PRF，与 `mixing.go` 完全一致；同理 salt
+> 掩码的 PRF 以 `0x51A7`（mixHandshakeDomain）为 `a`、以 index 为 `b`。
+>
+> **一处引擎自相矛盾的裁决**：零载荷（EOF）记录，写侧只发密封头、却把头里的 padding 域留在算出的长度上，
+> 而引擎自己的读侧在「无载荷却声称有 padding」时报错（`padLen != 0` → 返回 0）；对端读侧则会去丢
+> `padLen` 个字节。两边只有 `padLen = 0` 且不带 padding 时才都接受，所以 end 记录按此发。读侧仍宽容
+> 丢弃对端可能带来的 padding。
+>
+> **仍欠**：`Server.v6_mode=default` 的接线（`Seal`/`Open` 各加一支）与 shaped 的 interop 段。
+> 取证见 `SUPER_HANDOVER.md` §8b-53，模块对账见 `ENGINE_FIRST.md` §3/§4。
 
 ## 0. Fidelity 口径
 - 可达成：架构等价 + 线协议互通 + 性能特征对齐。
