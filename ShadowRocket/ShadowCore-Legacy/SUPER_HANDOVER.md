@@ -1960,6 +1960,9 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
 - `Relay` 里那两个字段也从 `fd_a/fd_b` 改成 `socket_a/socket_b`（诊断行一起改），
   因为它们的类型已经是一个平台句柄而不是一个 fd。
 
+**一个与另一棵树的收敛点**：它的 `coordination/MIGRATION_NOTES.md` 自己写过“不能照搬 Unix raw_fd”，
+也就是这个改名正是它当时被迫要做的事——所以这一步不是两边分叉，而是把两边各自不得不做的事合成一次。
+
 **验收**：`cargo test` **434 passed / 0 failed / 33 ignored**——**与改名前完全一样**：
 这是一次纯改名与类型收敛，不是行为改动；clippy 0；fmt 干净。下一格（地基）是 `tun/` 目录化
 （Windows 树已经是 `tun.rs` + `tun/wintun.rs` 的形状）、`mmap`、`UnixStream::pair`、workspace 成员化。
@@ -2065,7 +2068,8 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
 ---
 **接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **434 passed / 0 failed / 33 ignored** + fmt/clippy 0 + smoke + tun + preflight + **19 段 interop（36 条 PASS）** + docs 全部 PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
-**停手前实测（§8b-50，2026-09-22 晚）**：`make test` 待跑（本格 cargo test **434 / 0 / 33**、clippy 0、fmt 干净）。
+**停手前实测（§8b-50，2026-09-22 晚）**：`make test` exit=0 —— cargo **434 / 0 / 33**，
+interop **19 段 36 PASS**，docs PASS。
 **已做完的最近七格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
 **逻辑规则 `AND`/`OR`/`NOT`**（§8b-47）、**mKCP 可靠层**（§8b-48）、**mKCP 接线 + 对 Xray interop**（§8b-49）、
 **句柄类型**（§8b-50）。
