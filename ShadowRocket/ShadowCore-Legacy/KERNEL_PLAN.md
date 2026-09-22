@@ -16,11 +16,13 @@
 - 工作区：**`cargo workspace`，已落地**（§8b-52/§8b-53）：根在 `core/`，成员是内核库（`shadowcore-legacy`）、
   前端（`shadowcore-cli`，二进制仍叫 `shadowcore`）与平台成员（`shadowcore-platform`：`poller`+`tun`）。内核里没有 `argv`/stdout/`exit`，应用层 `src/app.rs` 把
   「配置→运行中的内核」做成公开 API（`start`/`load_rules`/`install_dns`）——第二个前端＝一个新成员。
-  ✅ **多平台地基（§8b-45…§8b-53）**：bin-only → lib + 瘦 bin → 前端独立成员 → 平台成员（`shadowcore-platform`）；
-  等待、句柄、设备都已成缝（`poller` 与 Windows 树逐字节相同；`Stream::socket`/`tun::Handle`；`tun/` 目录化为
-  `mod.rs`+`utun.rs`+`linux.rs`；§8b-53 把 `poller`+`tun` 抽成 `platform` 成员 crate，内核里不再有一行 OS）；
+  ✅ **多平台地基（§8b-45…§8b-54）**：bin-only → lib + 瘦 bin → 前端独立成员 → 平台成员（`shadowcore-platform`）；
+  等待、句柄、设备、日志都已成缝（`poller` 与 Windows 树逐字节相同；`Stream::socket`/`tun::Handle`；`tun/` 目录化为
+  `mod.rs`+`utun.rs`+`linux.rs`；§8b-53 把 `poller`+`tun` 抽成 `platform` 成员 crate，内核里不再有一行 OS；§8b-54 把
+  运行时打印收进 `src/log.rs` 的进程级 sink，前端用 `app::Note` 接，内核生产路径里不再有一处 `println!`/`eprintln!`）；
   `mmap` 有诚实的退化分支。
-  **仍欠**：① 内核其余打印点收进日志缝（F1「日志基建」）。
+  **仍欠**：① `mux_pool`/`relay_pool` 仍整体 `#[cfg(unix)]`（Windows 上需另写后端）；② `platform` 的 windows
+  一半未在本树验证（由 Windows 树自己的构建提供）；③ 内核仍带 `#![allow(dead_code)]`，等 U2–U8 接上再摘。
 - 关键依赖（候选，按需引入）：
   - 用户态 TCP/IP：**smoltcp**（纯 Rust，易零拷贝）或 **FFI lwIP**（最忠实原版）。
   - 加密：**ring** / **RustCrypto**（AES-GCM、ChaCha20-Poly1305、SHA-224）/ **libsodium-sys**（FFI）。

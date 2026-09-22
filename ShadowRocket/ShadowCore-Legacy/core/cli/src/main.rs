@@ -72,6 +72,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
 }
 
 fn main() {
+    // Run-time lines from the kernel - a refusal for one connection, a relay trace, a script's
+    // `print` - reach this process's terminal through the sink installed here; the kernel itself
+    // prints nothing (`shadowcore_legacy::log`). Startup lines go to `app::start` directly and land
+    // in the same `print_note`, so a line reads the same however it was decided.
+    shadowcore_legacy::log::install(print_note);
     let args: Vec<String> = std::env::args().collect();
     match parse(&args) {
         Ok(Command::Version) => println!("shadowcore-legacy {VERSION}"),
@@ -80,6 +85,17 @@ fn main() {
         Ok(Command::TunLoopback) => selftest::loopback(),
         Ok(Command::Run { config }) => serve(config.as_deref()),
         Err(e) => eprintln!("{e}"),
+    }
+}
+
+/// Where a line goes in this frontend: an informational line on stdout, a warning on stderr. That
+/// choice is the whole reason the kernel hands out a level instead of printing, and it is made in
+/// one place: this frontend installs it as the run-time sink in `main`, and `run.rs` reuses it for
+/// the startup lines `app::start` emits.
+pub(crate) fn print_note(note: shadowcore_legacy::log::Note) {
+    match note.level {
+        shadowcore_legacy::log::Level::Info => println!("{}", note.text),
+        shadowcore_legacy::log::Level::Warning => eprintln!("{}", note.text),
     }
 }
 

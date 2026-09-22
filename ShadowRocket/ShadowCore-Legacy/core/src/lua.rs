@@ -514,7 +514,10 @@ fn backend_functions(vm: &Vm) -> Result<Vec<(&'static str, mlua::Function)>, Str
                     // process's own log, which is where a diagnostic belongs when the script did not
                     // say which connection it was about.
                     (Value::String(text), _) => {
-                        eprintln!("[lua] {}", String::from_utf8_lossy(&text.as_bytes()));
+                        crate::log::info(format!(
+                            "[lua] {}",
+                            String::from_utf8_lossy(&text.as_bytes())
+                        ));
                     }
                     (other, _) => {
                         return Err(mlua::Error::RuntimeError(format!(

@@ -20,7 +20,9 @@
 //! trait for the socket handle and the `#[cfg]` gates beside them. Everything above those is
 //! platform-independent by construction, and the modules that are only meaningful on unix
 //! (`mux_pool`, `relay_pool`) say so in their declarations below - the kernel itself no longer
-//! contains a line that names the OS (`SUPER_HANDOVER.md` §8b-53).
+//! contains a line that names the OS (`SUPER_HANDOVER.md` §8b-53). Where nothing here writes: a line
+//! the kernel decides at run time is a [`log::Note`] handed to a sink the frontend installed, which
+//! is how "nothing here writes to stdout" stays true (`SUPER_HANDOVER.md` §8b-54).
 
 // The foundation is built ahead of its users: the cipher dispatch helpers, the
 // serial queue and its timer, the pool's statistics and the host-app entry
@@ -44,6 +46,7 @@ pub mod h2;
 pub mod inbound;
 pub mod io_util;
 pub mod kcp;
+pub mod log;
 pub mod lua;
 /// mKCP's segments: v2ray's KCP wire format, which is not ikcp's (`crate::kcp`).
 pub mod mkcp;

@@ -48,36 +48,14 @@ const CONTROL_KEY_FILE: &str = "control.key";
 /// The port the DNS hijack answers on, which is also the port a client queries.
 const DNS_PORT: u16 = 53;
 
-/// Whether a line is something that happened or something that went wrong but did not stop the run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level {
-    Info,
-    Warning,
-}
-
-/// One line the kernel decided while starting up, for the frontend to log where it logs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Note {
-    pub level: Level,
-    /// The line as it should read, indentation included - see this module's note on why.
-    pub text: String,
-}
-
-impl Note {
-    fn info(text: impl Into<String>) -> Note {
-        Note {
-            level: Level::Info,
-            text: text.into(),
-        }
-    }
-
-    fn warning(text: impl Into<String>) -> Note {
-        Note {
-            level: Level::Warning,
-            text: text.into(),
-        }
-    }
-}
+/// The vocabulary a startup line is written in, re-exported from [`crate::log`] so a caller of
+/// [`start`] keeps naming `app::Note` and `app::Level` exactly as before.
+///
+/// The types themselves live in `crate::log` now: a startup line (handed to `start`'s parameter, on
+/// the caller's own thread) and a run-time line (handed to the process-wide sink, on a worker
+/// thread) are the same [`Note`], and only *where it goes* differs. `SUPER_HANDOVER.md` §8b-54 says
+/// why the two carriers are one type.
+pub use crate::log::{Level, Note};
 
 /// A start that did not finish, and which decision it was.
 ///

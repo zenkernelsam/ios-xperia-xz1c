@@ -41,6 +41,7 @@ ShadowCore-Legacy/                # ★ 自研内核（2026-09-22 从 ShadowCore
     src/config.rs                 # JSON + key=value；Config/TunConfig/GroupSpec；obfs= / sni= / cert= / user=
     src/cipher.rs                 # AEAD trait、ring 引擎、SS 记录封装、派发表、KAT
     src/io_util.rs                # Stream/Conn/pipe/poll_pipe + Relay（中继状态机）
+    src/log.rs                    # F1：平台无关日志缝：Level/Note + 进程级 sink（§8b-54）
     src/relay_pool.rs             # 多连接共用事件循环（**默认关**；SHADOWCORE_RELAY_POOL=1 开）
     src/tls.rs                    # rustls 封装（钉 CA、ALPN、同步握手）
     src/net.rs buf.rs stream.rs queue.rs tunnel.rs   # 地基 F2–F6 + 装配 TUN→smoltcp→F5→backend
@@ -2069,6 +2070,21 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
 **为什么这是「多平台地基」的收口，而不是又一次搬家**：现在这台内核里**没有一行代码知道它跑在哪个 OS 上**——`poller`/`tun` 由成员提供，其余按构造与平台无关。接一个新平台 ＝ 在 `platform/src/tun/` 里加一个 backend 文件 + 一行 `cfg`，内核与前端**一个字都不用改**（`HANDOVER_WINDOWS.md` §6 的 Wintun 后端现在就落在这里，而不是内核里）。这与 v2ray-core / Xray-core / sing-box / mihomo 的形状一致：内核与平台适配分属不同 crate/crate 组，新平台是新增而不是改动。
 
 **仍然不在这里（点名）**：① 内核里还有**直接打印**的地方（`inbound/mod.rs` 的拒答日志、`relay_pool.rs` 的 `poll_pipe stopped early`、`lua.rs` 的 `print` 钩子）——平台无关的日志缝（F1「日志基建」）还没做，这一格没做；② `mux_pool`/`relay_pool` 整体 `#[cfg(unix)]`，Windows 上它们不存在（不是耦合，是「需要时另写一个后端」，见 §8b-51(c)）；③ 本机没有 Windows target 的 std，`platform` 的 windows 一半（`poller::DeviceWait`）仍未在本树验证，那半的可验证性由 Windows 树自己的构建提供。
+
+
+### 8b-54. 日志缝：内核不再打印，「一行去哪」由前端决定
+
+§8b-53 点名留了它的第 ① 项：内核里还有**直接打印**（`inbound/mod.rs` 的拒答、`relay_pool.rs` 的 `[relay-trace]`、`lua.rs` 的 `print` 钩子、`io_util.rs` 的 `[relay]` 统计）。难点不在「换个函数名字」，而在**生命周期**：这些行发生在**工作线程**上，而 `app::start` 的 log 参数是**启动时**借给调用者的闭包，二者不能共用一条路。所以需要的是一条**进程级**的缝，而不是把 `eprintln!` 换成 `log(...)`。这一格把它做完（F1「日志基建」）。
+
+**（a）新模块 `src/log.rs`。** `Level{Info,Warning}` 与 `Note{level,text}` 从 `app.rs` **搬**到这里（`app.rs` 那 30 行定义只剩一行 `pub use crate::log::{Level, Note};`，于是调用者写的 `app::Note`/`app::Level` 与前端全都一字不变）；再加一条进程级 sink：`static SINK: OnceLock<Box<dyn Fn(Note) + Send + Sync>>` 配 `install` / `emit` / `info` / `warn`。`install` 是**首个生效、之后的被忽略**（不是 last-wins）：同一进程里没人能悄悄替掉别人装的 sink，第二次 install 是一个**该被看见的形状**，不是一件该被顺从的事。**没装 sink 就丢弃**——这是库唯一诚实的默认值，想要行的进程自己装一个（命令行就在 `main` 开头装）。`emit` 只读一次 `OnceLock`，因此它能在 relay 的每遍热路径上跑。
+
+**（b）两个载体，一个类型。** 启动行仍走 `app::start` 的**参数**（同步、调用者自己的线程，测试因此能把它们收在本地）；运行时的行走**全局 sink**（在工作线程上定，晚于那次对闭包的借用）。两边的类型是同一个 `Note`，只是「谁接」不同；把载体分开，是为了让测试仍能同步收集启动行，而不是把同一件事写两遍。
+
+**（c）7 处运行时打印全收进缝**（保留各自的 `[tag]` 前缀，字面量不变；分布在 5 个文件）：`inbound/mod.rs:62,65`（拒答 / 拨号失败 → `warn`）、`relay_pool.rs` 的 `[relay-trace]` 两行（→ `warn`：poll 反复 ready 却不动，正是「值得打印」的可疑态）、`lua.rs` 的 `backend.debug`（→ `info`）、`backend/lua_backend.rs` 的 close 钩子异码（→ `warn`）、`io_util.rs` 的 `[relay]` 统计（→ `info`）。前端 `cli/src/main.rs` 在 `main` 首装 sink，并给出唯一落点 `print_note`（Info→stdout / Warning→stderr）；`cli/src/run.rs` 的启动行改为 `&mut print_note` 复用同一函数，删掉自带的 `fn log`——「行去哪」现在只写在**一处**。
+
+**验收**：`cargo test --workspace` = 内核 **430**（§8b-53 的 428 + `log.rs` 的 2）+ 平台 **6** = **436 / 0 / 33** + 前端 **4 / 0 / 0**；`cargo clippy --workspace --all-targets -- -D warnings` 0；`cargo fmt --all --check` 干净；`check_docs.py` PASS。摘完这一格，内核**生产路径里已没有一处 `println!`/`eprintln!`**：`grep -rn "println!|eprintln!" src` 剩下的命中全部落在各自的 `mod tests` 之内（`tunnel`/`net`/`stream`/`rules`/`cipher`/`relay_pool` 的基准与诊断输出）。
+
+**仍然不在这里**：② `mux_pool`/`relay_pool` 整体 `#[cfg(unix)]`（同 §8b-53）；③ `platform` 的 windows 一半仍未在本树验证（同 §8b-53）；④ 内核整体仍带 `#![allow(dead_code)]`，等 U2–U8 的调用层接上再摘。
 
 
 ## 9. 已踩过的坑（避免重犯）

@@ -59,13 +59,16 @@ fn handle(c: TcpStream, backend: Arc<dyn Backend>, mode: Mode) -> std::io::Resul
         Ok(remote) => {
             let client = conn.into_stream();
             if let Err(e) = relay(client, remote) {
-                eprintln!("[shadowcore] {} cannot relay {target}: {e}", backend.name());
+                crate::log::warn(format!(
+                    "[shadowcore] {} cannot relay {target}: {e}",
+                    backend.name()
+                ));
             }
         }
-        Err(e) => eprintln!(
+        Err(e) => crate::log::warn(format!(
             "[shadowcore] dial {target} via {} failed: {e}",
             backend.name()
-        ),
+        )),
     }
     Ok(())
 }

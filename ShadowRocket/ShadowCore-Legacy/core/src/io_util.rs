@@ -696,13 +696,13 @@ impl Drop for Relay {
                     h.reads, h.writes
                 )
             };
-            eprintln!(
+            crate::log::info(format!(
                 "[relay] {} | {} | {} passes, {} polls",
                 line("a->b", &self.fwd),
                 line("b->a", &self.back),
                 self.passes,
                 self.polls
-            );
+            ));
         }
     }
 }

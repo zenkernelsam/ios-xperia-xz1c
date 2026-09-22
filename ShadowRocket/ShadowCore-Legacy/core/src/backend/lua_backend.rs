@@ -430,10 +430,10 @@ impl Drop for LuaStream {
             .call("wa_lua_on_close_cb", &mut self.context, b"")
         {
             if reply.code != result::SUCCESS {
-                eprintln!(
+                crate::log::warn(format!(
                     "[lua] wa_lua_on_close_cb answered {} rather than SUCCESS",
                     reply.code
-                );
+                ));
             }
         }
         // Nothing is written after a close: the socket may already be gone.

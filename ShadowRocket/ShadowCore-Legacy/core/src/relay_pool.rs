@@ -369,13 +369,13 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, pending: Arc<AtomicUsize>, wake: UnixSt
                 .iter()
                 .map(|p| format!("{}/r{}/e{}", p.fd, p.revents, p.events))
                 .collect();
-            eprintln!(
+            crate::log::warn(format!(
                 "[relay-trace] worker={wake_fd} relays={} timeout={timeout} poll={ret} err={err:?} fd/rev/ev=[{}]",
                 relays.len(),
                 set.join(" ")
-            );
+            ));
             for (k, r) in relays.iter().enumerate() {
-                eprintln!("[relay-trace]   relay {k}: {}", r.state());
+                crate::log::warn(format!("[relay-trace]   relay {k}: {}", r.state()));
             }
             idle_since = std::time::Instant::now();
         }
