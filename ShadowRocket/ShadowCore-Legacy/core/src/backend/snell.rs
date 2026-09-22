@@ -738,7 +738,11 @@ mod tests {
             conn.flush().expect("flush");
             let mut got = Vec::new();
             let mut buf = [0u8; 4096];
-            let marker = b"SHADOWCORE_SNELL_OK";
+            // The origin's body, which the harness passes in: every section asserts the same marker,
+            // so a body from another section cannot be mistaken for this one's.
+            let mark = std::env::var("SHADOWCORE_INTEROP_MARK")
+                .unwrap_or_else(|_| "SHADOWCORE_SS_OK".to_string());
+            let marker = mark.as_bytes();
             loop {
                 match conn.read(&mut buf) {
                     Ok(0) => break,

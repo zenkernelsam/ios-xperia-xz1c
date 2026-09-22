@@ -427,6 +427,7 @@ if command -v sing-box >/dev/null; then
   # A TCP inbound, so a connect is what says it is up.
   if wait_port "$SPORT"; then
     if env SHADOWCORE_SNELL_INTEROP="127.0.0.1:$SPORT" SHADOWCORE_SNELL_PSK="$SPSK" \
+           SHADOWCORE_INTEROP_MARK="SHADOWCORE_SS_OK" \
            SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
            cargo test --quiet -- --ignored --nocapture snell_carries \
              >"$TMP/snell-test.log" 2>&1; then
