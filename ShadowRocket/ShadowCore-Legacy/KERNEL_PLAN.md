@@ -13,11 +13,14 @@
 ## 1. 语言与工程决策
 - 语言：**Rust**（无 GC、零拷贝友好、交叉编译强、可与 C 库 FFI）。
 - 替代：C/C++（最忠实原版，性能上限最高，维护成本高）；Go（已用于 v0.1 原型，保留作逻辑参照）。
-- 工作区：`cargo workspace`，核心 crate 与协议 crate 分离，便于单独基准与复用。
-  🚧 **多平台地基已开始**（§8b-45…§8b-51）：本 crate 已从 bin-only 拆成 **lib + 瘦 bin**（`lib.rs`/`cli.rs`/`main.rs`，
-  内核从此可被别的前端/平台依赖）；等待、句柄、设备都已成缝（`poller.rs` 与 Windows 树逐字节相同；
-  `Stream::socket`/`tun::Handle`；`tun/` 已目录化为 `mod.rs`+`utun.rs`+`linux.rs`）；`mmap` 有诚实的退化分支。
-  仍欠：**workspace 成员化**（内核库 / 前端 / 平台适配各自成为成员，而不是一个 crate 里的目录约定）。
+- 工作区：**`cargo workspace`，已落地**（§8b-52）：根在 `core/`，成员是内核库（`shadowcore-legacy`）与前端
+  （`shadowcore-cli`，二进制仍叫 `shadowcore`）。内核里没有 `argv`/stdout/`exit`，应用层 `src/app.rs` 把
+  「配置→运行中的内核」做成公开 API（`start`/`load_rules`/`install_dns`）——第二个前端＝一个新成员。
+  ✅ **多平台地基（§8b-45…§8b-52）**：bin-only → lib + 瘦 bin → 前端独立成员；等待、句柄、设备都已成缝
+  （`poller.rs` 与 Windows 树逐字节相同；`Stream::socket`/`tun::Handle`；`tun/` 目录化为 `mod.rs`+`utun.rs`+`linux.rs`）；
+  `mmap` 有诚实的退化分支。
+  **仍欠**：① 内核其余打印点收进日志缝（F1「日志基建」）；② 平台适配成为成员（`tun`/`poller` 从 `#[cfg]` 模块
+  变成 crate，即 sing-box 的 `sing-tun` 位置）。
 - 关键依赖（候选，按需引入）：
   - 用户态 TCP/IP：**smoltcp**（纯 Rust，易零拷贝）或 **FFI lwIP**（最忠实原版）。
   - 加密：**ring** / **RustCrypto**（AES-GCM、ChaCha20-Poly1305、SHA-224）/ **libsodium-sys**（FFI）。

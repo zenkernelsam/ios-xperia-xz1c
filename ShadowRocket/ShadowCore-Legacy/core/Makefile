@@ -9,13 +9,15 @@ test: lint check smoke tun preflight interop docs
 # F1 gate: the compiler's own opinions at the same bar as the tests. `fmt --check`
 # rather than `fmt`, so a gate never rewrites the tree it is judging; the formatting
 # is a commit of its own when it changes (see the handover's note on rustfmt).
+# `--all`/`--workspace` rather than the defaults: the workspace's members are the kernel and the
+# frontend, and a gate that judged only the package in this directory would let the other one drift.
 lint:
-	cargo fmt --check
-	cargo clippy --all-targets -- -D warnings
+	cargo fmt --all --check
+	cargo clippy --workspace --all-targets -- -D warnings
 
 # Compile + unit/integration/property tests.
 check:
-	cargo test
+	cargo test --workspace
 
 # r7 gate: the two handovers must describe the tree that is here - every module, every path they
 # name, every interop section and every config key. A stale file list reads exactly like a current

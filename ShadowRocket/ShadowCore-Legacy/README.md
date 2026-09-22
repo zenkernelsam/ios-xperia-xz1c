@@ -1,9 +1,11 @@
 # ShadowCore-Legacy
 
-> **2026-09-22 改名**：这个目录原来叫 `ShadowCore`，现在叫 `ShadowCore-Legacy`（Cargo 包名 `shadowcore-legacy`，
-> 二进制仍叫 `shadowcore`，所以 `scripts/` 里所有的 `target/{debug,release}/shadowcore` 都没变）。改名是
-> 为了把“平台”从内核里拆出去：现在的形状是**一个内核、多个平台/前端**（同 v2ray-core / Xray-core / sing-box / mihomo），
-> 已有的工作区 + 平台缝（`poller`、`tun/`）在 `SUPER_HANDOVER.md` §8b-45 里逐条对过账。
+> **2026-09-22 改名 + 形状**：这个目录原来叫 `ShadowCore`，现在叫 `ShadowCore-Legacy`（Cargo 包名 `shadowcore-legacy`，
+> 二进制仍叫 `shadowcore`，所以 `scripts/` 里所有的 `target/{debug,release}/shadowcore` 都没变）。改名是为了把
+> “平台”从内核里拆出去：现在的形状是**一个内核、多个平台/前端**（同 v2ray-core / Xray-core / sing-box / mihomo）——
+> `core/` 是 cargo workspace 根，`core/src/` 是内核库（不读 `argv`、不打印、不 `exit`），`core/cli/` 是命令前端成员，
+> 两者之间是**公开 API**（`app::start` 把一份配置变成一个在运行的 `Tunnel`）。逐条对账在 `SUPER_HANDOVER.md`
+> §8b-45…§8b-52。
 > 并行会话的 Windows 树（`../ShadowCore-Windows`）不在本目录内，**本目录不改它**；它的文档里对
 > `../ShadowCore` 的只读引用需要它自己改成新名（这是它的作者自己的文件）。
 
@@ -21,7 +23,7 @@
 
 ## 快速开始
 ```bash
-cd ShadowCore
+cd ShadowCore-Legacy
 go build -o shadowcore ./cmd/shadowcore
 ./shadowcore -gen-config            # 生成 config.json 示例
 ./shadowcore -config config.json    # 启动（默认 mixed 127.0.0.1:1080）

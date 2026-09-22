@@ -11,7 +11,9 @@ mentions.
 What it checks, and what it deliberately does not:
 
 1. **Every module on disk is named in a handover.** The direction that catches drift: a new
-   `src/*.rs` that nobody wrote down is a module the next reader has to find by listing.
+   `src/*.rs` that nobody wrote down is a module the next reader has to find by listing. Every root
+   is checked the same way, the frontend crate's included - a workspace member that no document
+   mentions is exactly the drift this is for.
 2. **Every path a handover names exists**, brace lists (`src/{a.rs,b.rs}`) expanded first, and a path
    is allowed to be relative to the crate or to the handover's own directory - the docs write both.
 3. **Every interop section is named in a handover** (by its first word), because that list is how the
@@ -59,7 +61,7 @@ def expand(token):
 
 def check_modules_are_named(docs):
     """1. Every source file the crate builds from is mentioned somewhere."""
-    for root in ("src", "scripts"):
+    for root in ("src", "scripts", "cli/src"):
         for base, _dirs, files in os.walk(root):
             for name in sorted(files):
                 if not name.endswith((".rs", ".sh", ".py", ".go", ".tsv")):
@@ -75,7 +77,9 @@ ILLUSTRATIVE = ("例如", "例：", "e.g.")
 
 def check_named_paths_exist(docs):
     """2. Every path-looking token exists (relative to the crate or to ShadowCore/)."""
-    token = re.compile(r"(?:core/)?(?:src|scripts)/[A-Za-z0-9_./{},-]+")
+    # The three roots the module walk covers, so a path in a handover is checked in the crate that
+    # owns it: the kernel's `src/`, the harness's `scripts/`, and the frontend's `cli/src/`.
+    token = re.compile(r"(?:core/)?(?:(?:cli/)?src|scripts)/[A-Za-z0-9_./{},-]+")
     seen = set()
     for path, text in docs.items():
         for line in text.splitlines():

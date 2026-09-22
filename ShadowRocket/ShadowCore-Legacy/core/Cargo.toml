@@ -9,6 +9,20 @@ version = "0.2.0"
 edition = "2021"
 description = "ShadowCore-Legacy - a from-scratch Rust proxy kernel (logic-equivalent to the ShadowRocket PacketTunnel engine)"
 
+[workspace]
+# The kernel is this root package, and everything that is *not* the kernel is a member: `cli` is the
+# command line, and a platform's adapter becomes a third entry the same way (the reasoning is in
+# `SUPER_HANDOVER.md` §8b-52). Both of the settings below are load-bearing rather than taste:
+#
+# - `default-members` includes `cli`, because a plain `cargo build --release` from this directory is
+#   what every script in this repository runs, and it has to produce `target/release/shadowcore` the
+#   way it always has.
+# - the workspace root is this directory, so artifacts stay in `core/target/`, which is the path the
+#   scripts, the benchmark rows and the handovers already name.
+members = ["cli"]
+default-members = [".", "cli"]
+resolver = "2"
+
 # Release build shape. Performance and size are acceptance dimensions here, so the
 # two settings that buy both are on: thin LTO lets the cipher/relay/buffer layers
 # inline across the crate boundary they are split along, and one codegen unit gives
@@ -23,10 +37,6 @@ description = "ShadowCore-Legacy - a from-scratch Rust proxy kernel (logic-equiv
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-[[bin]]
-name = "shadowcore"
-path = "src/main.rs"
 
 [dependencies]
 # Raw AES-128, for VMess's auth id: the protocol uses the block cipher with no

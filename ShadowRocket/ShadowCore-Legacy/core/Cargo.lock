@@ -1037,6 +1037,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shadowcore-cli"
+version = "0.2.0"
+dependencies = [
+ "shadowcore-legacy",
+]
+
+[[package]]
 name = "shadowcore-legacy"
 version = "0.2.0"
 dependencies = [

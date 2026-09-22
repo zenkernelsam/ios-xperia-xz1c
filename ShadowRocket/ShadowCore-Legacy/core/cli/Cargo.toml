@@ -1,0 +1,20 @@
+[package]
+# The frontend, as its own crate: the kernel next door (`..`) does not contain a command line, and a
+# platform that links it never compiles one. This is the workspace's second member and the shape a
+# third one follows (`SUPER_HANDOVER.md` §8b-52).
+#
+# The *binary* is `shadowcore`, not `shadowcore-cli`: every script, benchmark row and handover in
+# this repository names `target/{debug,release}/shadowcore`, and the artifact is what they mean.
+name = "shadowcore-cli"
+version = "0.2.0"
+edition = "2021"
+description = "ShadowCore-Legacy's command line: one frontend over the `shadowcore-legacy` kernel"
+# A binary that ships with the kernel, not a library: publishing it would only publish a `main`.
+publish = false
+
+[[bin]]
+name = "shadowcore"
+path = "src/main.rs"
+
+[dependencies]
+shadowcore-legacy = { path = ".." }

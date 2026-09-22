@@ -26,21 +26,25 @@ analysis/                         # 逆向规格（已完成，证据链）
   CLASSES.md / EXEC_SUMMARY.md / README.md / HANDOVER.md / notes.md
   .ida-mcp/raw/                   # 语料库 20093 函数（83MB，勿提交）
   .ida-mcp/{idamcp_client.py,worker.py,run_inida*.py,inida_*.py,loop.log}
-ShadowCore/                       # ★ 自研内核
+ShadowCore-Legacy/                # ★ 自研内核（2026-09-22 从 ShadowCore 改名，见 §8b-45）
   PLAN.md                         # v0 路线图
   KERNEL_PLAN.md                  # ★ v2(Rust) 地基优先计划（F1-F9 / U1-U8 / 验收门）
   README.md  docs/{ARCHITECTURE.md,V2RAYN.md}
   go.mod  cmd/ internal/ scripts/{smoke.sh,bench.sh}   # v0.1 (Go) 已跑通
-  core/                           # ★ v2 (Rust) crate（bin: shadowcore；36 个 src 文件）
-    Cargo.toml                    # □ 依赖表，每条最多两行说明为何是它
+  core/                           # ★ v2 (Rust) **workspace 根**：内核 lib + 前端成员（§8b-52）
+    Cargo.toml                    # 依赖表 + [workspace]（members = cli；default-members 保 target/ 不搬家）
     Makefile                      # make test = lint + check + smoke + tun + interop + docs
-    src/main.rs                   # CLI：-version / -gen-config / -config / -tun-selftest / -tun-loopback；规则装载
+    src/app.rs                    # ★ 应用层：配置→运行中的内核（start/load_rules/install_dns；不打印、不循环）
+    cli/src/main.rs               # 前端成员（bin 仍叫 shadowcore）：参数解析 / 退出码 / serve
+    cli/src/run.rs                # TUN 模式：开设备 + 驱动循环
+    cli/src/selftest.rs           # 两个设备自检（-tun-selftest / -tun-loopback）
     src/config.rs                 # JSON + key=value；Config/TunConfig/GroupSpec；obfs= / sni= / cert= / user=
     src/cipher.rs                 # AEAD trait、ring 引擎、SS 记录封装、派发表、KAT
     src/io_util.rs                # Stream/Conn/pipe/poll_pipe + Relay（中继状态机）
     src/relay_pool.rs             # 多连接共用事件循环（**默认关**；SHADOWCORE_RELAY_POOL=1 开）
     src/tls.rs                    # rustls 封装（钉 CA、ALPN、同步握手）
-    src/net.rs buf.rs stream.rs queue.rs tun.rs tunnel.rs   # 地基 F2–F6 + 装配 TUN→smoltcp→F5→backend
+    src/net.rs buf.rs stream.rs queue.rs tunnel.rs   # 地基 F2–F6 + 装配 TUN→smoltcp→F5→backend
+    src/tun/{mod.rs,utun.rs,linux.rs}  src/poller.rs   # 平台缝：设备（macOS/iOS、Linux/Android）与等待
     src/inbound/{mod.rs,socks5.rs,http.rs}  src/socks.rs    # 入站握手 + ATYP 编码
     src/backend/{mod.rs,direct.rs,ss.rs,trojan.rs,vmess.rs,socks5.rs}  # 28 类型注册表（已实现 5 类 / 8 行）
     src/vmess.rs vless.rs         # U2：VMess AEAD 帧 / VLESS 帧
@@ -1988,8 +1992,66 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
 根本不存在，不是“需要适配”而是“需要时另写一个后端”。记下来是因为“列在待做清单上的东西”也应该可以被删掉。
 
 **验收**：`cargo test` **434 / 0 / 33**（与上一格相同：两个都是没有行为改动的形状调整）、clippy 0、fmt 干净。
-**剩下的一项地基是 workspace 成员化**（内核库 / 前端 / 平台适配各自成为 workspace 成员，而不是一个 crate 里
-的目录约定）——它比前三项都大，因为它动的是构建布局。
+**剩下的一项地基是 workspace 成员化**——§8b-52 做了它。
+
+
+### 8b-52. workspace 成员化：「配置→内核」的接线从 CLI 里搬出来，前端成为独立成员
+
+§8b-51 把这条留成「最后一项地基」，并说它「比前三项都大，因为它动的是构建布局」。做完发现：**真正的耦合不在
+目录，而在 API**——先修 API 再动布局，改动反而变小。
+
+**先量的是耦合，不是形状。** `grep -rn "crate::cli\|shadowcore_legacy::cli" src/` 只有一个调用者（瘦 bin 的
+那一行），所以「前端在内核里」这件事看起来很轻。但真问题是**谁拥有那段可复用的逻辑**：`load_rules`（配置里的
+规则行 + `rule_file=` + `RULE-SET`/`DOMAIN-SET` 展开 + `GEOIP`/`IP-ASN` 按名加载数据库）与 `install_dns`
+（五种 DNS 传输 → `tunnel.intercept_*`）都是 `cli.rs` 里的**私有 `fn`**。于是第二个前端（iOS 的
+`NEPacketTunnelProvider`、Windows 服务、GUI）**拿不到**这两步——只能抄一份，或者去驱动二进制的命令行再读回
+输出。那才是耦合；它同时解释了 §9 那条旧账（「门禁绿 ≠ 功能可达」：`intercept_udp` 曾经没有 caller）。
+
+**（a）`src/app.rs`：应用层。** 接线搬进内核库，并把「谁负责打印」拆开：
+
+- `pub fn load_rules(tun_cfg, cfg_path, log) -> Result<Rules, String>`；
+- `pub fn install_dns(tunnel, dns, transport, sni, cert, log) -> Result<(), String>`；
+- `pub struct Run<'a>`：一次运行所需的全部输入（`tun` 配置段、配置文件路径、分组、节点表、`uot`/`udp`）；
+- `pub fn start(dev, run, log) -> Result<Tunnel<D>, Failed>`：按依赖顺序装 DNS → 分组 → 控制密钥 →
+  `uot`/`udp` → 规则，返回一个装好的 `Tunnel`，并且**在循环之前停下**（循环是前端的）；
+- `enum Level { Info, Warning }` + `struct Note { level, text }` + `struct Failed { what, why }`：**内核不打印**，
+  每一行在产生的**当下**交给调用方的 sink（`&mut dyn FnMut(Note)`），所以一个中途失败的启动仍然带着解释它的
+  那些行；`Failed` 让内核说**哪一步**失败、前端决定怎么写（CLI 的 `Display` 就是 `dns: <why>`，与老输出逐字相同）。
+- `Run` 是结构体而不是九个位置参数，理由不是风格：`uot` 与 `udp` **都是 `u8`**，在调用点写反不会编译失败，
+  只会把数据报封错——具名字段把这个坑关掉。
+
+**（b）`cli/`：前端成为成员。** 原来的 `cli.rs` 一分为三，都在 `cli/src/` 下：`main.rs`（入口：参数、退出码、
+`-gen-config`、`serve`）、`run.rs`（TUN 模式：开设备 + 循环）、`selftest.rs`（两个需要终端的设备自检）。参数解析
+抽成**纯函数** `parse(&[String]) -> Result<Command, String>`，于是命令行的契约第一次可以被测试钉住（4 条：所有
+接受的拼写；`-config` 后面没路径＝默认配置；后出现的 `-config` 赢、且「立即返回」的命令在任何位置赢；未知参数
+报错）。**一条故意不改的行为**：未知参数仍是「打印到 stderr + 退出码 0」——这是它一直以来的行为，
+`scripts/tun.sh` 与 `scripts/smoke.sh` 是对着它写的，改退出码是一个没有证据支持的行为改动（已写进测试注释）。
+
+**（c）构建布局：workspace 根放在 `core/`**（不是仓库根）。这是**被既有路径钉住的**决定，不是偏好：
+`core/scripts/` 里写的是 `target/debug/shadowcore`，仓库根 `scripts/bench.sh`/`bench-tun.sh` 里写的是
+`core/target/release/shadowcore`，文档里的手工命令是 `sudo target/debug/shadowcore -tun-selftest`——根放到仓库根
+会让 `target/` 搬家，上面每一处都要改。所以 `core/Cargo.toml` 同时是根包与 workspace 清单，`cli/` 是成员，两条
+**承重**设置：`default-members = [".", "cli"]`（`cd core && cargo build --release` 必须仍产出
+`target/release/shadowcore`，每个脚本都这么跑——这一条实测过：删前后的 mtime 与新二进制）与 `resolver = "2"`。
+门禁相应改成 `cargo test --workspace`、`cargo clippy --workspace --all-targets`、`cargo fmt --all --check`：
+**只判根包的旧门禁会让新成员悄悄漂走**。`scripts/check_docs.py` 也扩到 `cli/src`——它的整份价值就是让清单与树
+互相对账，一个不被 walk 的成员就是下一个「没人写下来的模块」。
+
+**验收**：内核与前端 `cargo test --workspace` = **434 / 0 / 33**（与上一格**完全相同**：接线测试跟着代码搬进
+`app.rs`，没有少一条）+ **4 / 0 / 0**（新前端 crate 的参数契约）、clippy 0、`fmt --all --check` 干净、
+`check_docs.py` PASS；`cd core && cargo build --release` 仍产出刚生成的 `target/release/shadowcore`
+（`-version` → `shadowcore-legacy 0.2.0 (Rust, foundation)`、`-tun-loopback` → PASS）。
+整道门禁实测：**`make test` exit 0**（lint + check + smoke ALL PASS + tun ALL PASS + preflight + **19 段 interop
+全绿** + docs PASS）——即“workspace 根放在 `core/`”这个决定在真实脚本上验过了，不只是“理论上没改路径”。
+
+**为什么这不是一次搬家**：第二个前端要做的现在只有「拿到一个设备 + 一份 `Config` → 调 `app::start` → 自己的
+循环 + 自己的日志」，而这条路上的每一步都是**库的公开 API**，不是某份 `main.rs` 里的私有函数。
+
+**仍然不在这里（点名）**：① 内核里还有**直接打印**的地方（`inbound/mod.rs` 的拒答日志、`relay_pool.rs` 的
+`poll_pipe stopped early`、`lua.rs` 的 `print` 钩子）——都不是启动路径，但一个真正平台无关的日志缝（F1 的
+「日志基建」）应该把它们也收进来，这一格没做。② 平台适配**还不是**成员：`tun/` 与 `poller` 仍是内核里的
+`#[cfg]` 模块（这正是 sing-box 的 `sing-tun` 那个位置），抽成成员的价值是「新平台＝新成员」，代价是
+`tun::loopback` 这个测试设备要被内核自己的测试用到——留给下一格。
 
 
 ## 9. 已踩过的坑（避免重犯）
@@ -2092,15 +2154,16 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **434 passed / 0 failed / 33 ignored** + fmt/clippy 0 + smoke + tun + preflight + **19 段 interop（36 条 PASS）** + docs 全部 PASS）
+**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 `cargo test --workspace` = 内核 **434 passed / 0 failed / 33 ignored** + 前端 **4 passed**，fmt/clippy 0 + smoke + tun + preflight + **19 段 interop 全绿（含 `PASS` 的行 31 条）** + docs 全部 PASS；§8b-52 那一轮整体 `make test` **exit 0**）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
-**停手前实测（§8b-51，2026-09-22 晚）**：`make test` 待跑（本格 cargo test **434 / 0 / 33**、clippy 0、fmt 干净）。
-**已做完的最近八格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
+**停手前实测（§8b-52，2026-09-22 晚）**：内核+前端 `cargo test --workspace` = **434 / 0 / 33** + **4 / 0 / 0**、clippy 0、`fmt --all --check` 干净、`check_docs.py` PASS。
+**已做完的最近九格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
 **逻辑规则 `AND`/`OR`/`NOT`**（§8b-47）、**mKCP 可靠层**（§8b-48）、**mKCP 接线 + 对 Xray interop**（§8b-49）、
-**句柄类型**（§8b-50）、**`tun/` 目录化与 `mmap` 分支**（§8b-51）。
+**句柄类型**（§8b-50）、**`tun/` 目录化与 `mmap` 分支**（§8b-51）、**workspace 成员化 + 应用层**（§8b-52）。
 **下一格（功能）**：mKCP 剩余那几层（obfs 头 / AES / FEC / `seed` / kcptun 块密码）；
 引擎还有 22 个后端类型是按名拒的（§8b-41 有全表，逐个需要本机有对端才算真做完）。
-**下一格（地基）**：**workspace 成员化**（最后一项）。
+**下一格（地基）**：① 内核其余打印点收进一个日志缝（F1 的「日志基建」）；② 平台适配成为成员（`tun`/`poller`
+从 `#[cfg]` 模块变成 crate，即 sing-box 的 `sing-tun` 位置）。
 一个尚未定位的偶发：门禁里 `tun.sh` 的**第二次**整套测试曾挂过一次（不占 CPU、>9 分钟），
 单线程 416/0/32 全过（11.69s）、并行再跑两次也全过、重跑整个门禁 exit=0——没有现场，**不写成结论**。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest` —— ✅ **2026-09-21 已跑**（用户手动跑，root），输出 `tun-selftest: PASS - read 84 bytes (ipv4, proto 1)`。下一次需要 root 的是 F9 的 TUN 三内核对比（先要有 harness）。

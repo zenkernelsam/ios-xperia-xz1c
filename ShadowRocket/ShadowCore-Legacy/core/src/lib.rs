@@ -1,18 +1,19 @@
 //! ShadowCore-Legacy: the kernel, as a library.
 //!
-//! This crate is the kernel and nothing else: the inbound, the backends, the ciphers, the rule
-//! engine, the DNS/fake-IP device, the TUN stack and the relay. The command line, the GUI and a
-//! mobile binding are *frontends* that build on it - `cli.rs` in this same crate is the one that
-//! ships today, and it is deliberately thin: it decides arguments, loads a config and exit codes,
-//! and it calls into these modules rather than owning them.
+//! This crate is the kernel: the inbound, the backends, the ciphers, the rule engine, the DNS/fake-IP
+//! device, the TUN stack and the relay, plus the application layer (`app`) that turns a parsed
+//! configuration into a running tunnel. Nothing here reads `argv`, writes to stdout or calls `exit`:
+//! a frontend owns all of that, which is what lets this be linked by a platform whose frontend is a
+//! system framework rather than a process.
 //!
-//! That split is the point of the shape (it is the shape v2ray-core, Xray-core, sing-box and
-//! mihomo all have, and the reason a new frontend or a new platform is a new crate rather than a
-//! fork of the kernel): a second platform adds an adapter, and a second frontend adds a binary.
-//! Before this file existed the whole program was one binary crate, so anything else - a Windows
-//! frontend, an iOS framework, a benchmark harness that wanted to call the kernel directly - had
-//! to either copy it or drive the binary through its command line. `SUPER_HANDOVER.md` §8b-45
-//! records what is left of that coupling and what was done about it.
+//! The frontends are other crates in this workspace - `cli/` is the one that ships today - and that
+//! is the point of the shape (it is the shape v2ray-core, Xray-core, sing-box and mihomo all have:
+//! the thing a platform links does not contain a command line): a second platform adds an adapter,
+//! and a second frontend adds a member. Before `lib.rs` existed the whole program was one binary
+//! crate, and before the `cli` crate existed the kernel's own inventory still contained a command
+//! line, so anything else - a Windows frontend, an iOS framework, a benchmark harness that wanted to
+//! call the kernel directly - had to either copy it or drive the binary through its command line.
+//! `SUPER_HANDOVER.md` §8b-45 and §8b-52 record what was done about that.
 //!
 //! Where the platform boundary is: `poller` for readiness, `tun` for the device, `io_util`'s
 //! stream trait for the socket handle, and the `#[cfg]` gates beside them. Everything above those
@@ -26,10 +27,10 @@
 // *real* one visible; delete this attribute once those layers are wired.
 #![allow(dead_code)]
 
+pub mod app;
 pub mod backend;
 pub mod buf;
 pub mod cipher;
-pub mod cli;
 pub mod config;
 pub mod control;
 pub mod dastrie;

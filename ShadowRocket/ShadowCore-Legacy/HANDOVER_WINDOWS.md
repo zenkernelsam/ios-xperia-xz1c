@@ -17,7 +17,7 @@
 | `scripts/interop.sh` 的 SS / 明文 Trojan 段 | ✅ 需要 UNIX shell | 走 `pipe`（见下） |
 | `scripts/interop.sh` 的 **VMess / VLESS / SOCKS5 / SS-over-WS / DoQ / origin override / DNS** 段 | ✅ 需要 UNIX shell |  对端是 **Xray**、Go 独立节点与 **quic-go**（只作 peer，内核不链接不导入）；同样走 `pipe`（DoQ 与所有传输一样是普通 socket，不走 `poll_pipe`，所以这一形态在 Windows 上也能跑） |
 | `scripts/interop.sh` 的 **VLESS Encryption** 段 | ✅ 需要 UNIX shell | 对端还是 Xray，密钥对由 `scripts/enc-keypair.go` 现场生成：Xray 的 inbound 收 **ML-KEM-768 的 64 字节 seed**，客户端收由它导出的 **1184 字节封装公钥**，所以两端不能是同一串字节 |
-| `scripts/interop.sh` 的 **Trojan over TLS** 段 | ❌ **Windows 上会失败** | `poll_pipe` / `RelayPool` 都是 `#[cfg(unix)]`；Windows 上没有 `raw_fd`，TLS 会话又不能一线程一个方向（会死锁）→ `inbound::relay` 走"精确拒绝"分支。要修就得加 Windows 版 `WSAPoll` 中继 |
+| `scripts/interop.sh` 的 **Trojan over TLS** 段 | ❌ **Windows 上会失败** | `poll_pipe` / `RelayPool` 都是 `#[cfg(unix)]`；Windows 上没有 `Stream::socket`，TLS 会话又不能一线程一个方向（会死锁）→ `inbound::relay` 走"精确拒绝"分支。要修就得加 Windows 版 `WSAPoll` 中继 |
 | 真 TUN 代理（透明代理） | ❌ 未实现 | 需要新增 **Wintun** 后端；`src/tun/mod.rs` 已留好位置与 `Unsupported` 兜底 |
 | 三方跑分（ShadowCore / Xray / sing-box） | ✅ | 三者在 Windows 上都能跑 SOCKS 口径；`direct` 基线同法 |
 
@@ -31,7 +31,7 @@
 判据：`std::os::fd::RawFd` / `AsRawFd` / `libc` 只在 Unix 目标上存在，Windows 要用
 `std::os::windows::io::{RawHandle, AsRawHandle}`，所以**没有 `#[cfg(unix)]`（或 `cfg(target_os = ...)`）保护的用法就是编译错误**。
 
-下面这份已按**当前源码逐处重校**一遍（r7 收尾那轮：数目仍是 7 个，但行号又漂了——`Tunnel::raw_fd` 370→**613**、`main.rs` 的 `tunnel.wait(10)` 238→**290**）。所以**以符号名为准，行号只是方便定位**；接手时请自己重跑，**并看候选行的上一行有没有 `#[cfg(unix)]`**：
+下面这份已按**当前源码逐处重校**一遍（r7 收尾那轮：数目仍是 7 个，但行号又漂 了——`Tunnel::handle` 370→**613**、`cli/src/run.rs` 的 `tunnel.wait(10)` 238→**290**）。所以**以符号名为准，行号只是方便定位**；接手时请自己重跑，** 并看候选行的上一行有没有 `#[cfg(unix)]`：
 
 ```bash
 cd ShadowRocket/ShadowCore-Legacy/core
@@ -42,11 +42,11 @@ grep -rn "RawFd\|libc::" src/ | grep -v "cfg(unix)"
 
 | # | 符号（当前行号） | 问题 | 修法 |
 |---|---|---|---|
-| 1 | `tun.rs` 的 `use std::os::fd::RawFd;`（13） | **无条件导入** | 改成 `#[cfg(unix)]` 导入 + 一个 `cfg(windows)` 别名 |
-| 2 | `tun.rs` 的 `trait TunDevice::raw_fd`（41）、`impl TunDevice for Box<dyn TunDevice>`（130）、两个测试实现（303/419） | trait 方法无条件 | trait 方法本身要分平台：Windows 应返回**可进等待集的句柄**（Wintun 的读等待事件），而不是 fd |
-| 3 | `net.rs` 的 `Net::raw_fd`（100）、`TunLink::raw_fd`（392） | 未 gated | 同上（跟着 trait 走） |
-| 4 | `tunnel.rs` 的 `Tunnel::raw_fd`（613） | 未 gated（它的 `poll_set`/`wait` 在 624/661 是有 `#[cfg(unix)]` 的） | 同上 |
-| 5 | `main.rs` 的 `tunnel.wait(10)` 调用点（290） | `wait` / `poll_set` 是 `#[cfg(unix)]`，**调用点却无条件** | 给 `wait` 加一个非 unix 兜底（`thread::sleep` 或 WaitForSingleObject），或把主循环也 gated |
+| 1 | `tun/mod.rs` 的 `use std::os::fd::RawFd;`（13） | **无条件导入** | 改成 `#[cfg(unix)]` 导入 + 一个 `cfg(windows)` 别名 |
+| 2 | `tun/mod.rs` 的 `trait TunDevice::handle`（41）、`impl TunDevice for Box<dyn TunDevice>`（130）、两个测试实现（303/419） | trait 方法无条件 | trait 方法本 身要分平台：Windows 应返回**可进等待集的句柄**（Wintun 的读等待事件），而不是 fd |
+| 3 | `net.rs` 的 `Net::handle`（100）、`TunLink::handle`（392） | 未 gated | 同上（跟着 trait 走） |
+| 4 | `tunnel.rs` 的 `Tunnel::handle`（613） | 未 gated（它的 `poll_set`/`wait` 在 624/661 是有 `#[cfg(unix)]` 的） | 同上 |
+| 5 | `cli/src/run.rs` 的 `tunnel.wait(10)` 调用点（290） | `wait` / `poll_set` 是 `#[cfg(unix)]`，**调用点却无条件** | 给 `wait` 加一个非 unix 兜底（`thread::sleep` 或 WaitForSingleObject），或把主循环也 gated |
 
 第 5 处是最容易漏的一类：**只 gated 了定义、漏了调用点，一样编不过**。
 
@@ -61,7 +61,7 @@ grep -rn "RawFd\|libc::" src/ | grep -v "cfg(unix)"
 
 ### C. 已经做对的地方（改的时候不要改坏）
 
-`io_util.rs` 的 `Stream::raw_fd` / `Relay` / `poll_pipe` / `RELAY_BUF` / `interest` / `Relay::state`、`inbound/mod.rs` 的中继分支、`relay_pool.rs` 整个模块（`main.rs:22` gated）、`tls.rs`、`udp_relay.rs`、`backend/{ss,vmess}.rs` 的 `raw_fd`、`tun.rs` 的 `set_nonblocking(fd, on)` —— 这些**都已经带了 `#[cfg(unix)]`**。
+`io_util.rs` 的 `Stream::socket` / `Relay` / `poll_pipe` / `RELAY_BUF` / `interest` / `Relay::state`、`inbound/mod.rs` 的中继分支、`relay_pool.rs` 整个模块（内核的 `lib.rs` 里 gated）、`tls.rs`、`udp_relay.rs`、`backend/{ss,vmess}.rs` 的 `socket`、`tun/mod.rs` 的 `set_nonblocking(fd, on)` —— 这些**都已经带了 `#[cfg(unix)]`**。
 
 **本轮的 U3/U4 新模块没有加重这项**：`rules.rs` / `dns_tunnel.rs` / `udp_entry.rs` 里 `RawFd`/`libc::` 出现 **0 次**（只用了 `TcpStream`/`UdpSocket`/`HashMap` 这类跨平台东西），所以阻塞点数目没有随着工作增加。
 
@@ -120,15 +120,16 @@ ShadowRocket/
     PORT_SPEC.md                 # ★ §2 数据面 / §3 控制面 / §4 常量 / §6 深水协议
     PORT_CHECKLIST.md  BACKENDS.md  CLASSES.md  EXEC_SUMMARY.md
     .ida-mcp/                    # 语料（不入库）
-  ShadowCore/
+  ShadowCore-Legacy/
     SUPER_HANDOVER.md            # ★ 权威滚动交接（§4 commit 清单 / §6 阶段状态 / §8 下一步 / §9 坑）
     KERNEL_PLAN.md               # ★ F1–F9（地基）+ U1–U8（上层）+ 验收门 G0–G4
     HANDOVER_WINDOWS.md          # ← 本文件
     scripts/bench.sh             # 三内核跑分（ShadowCore / Xray / sing-box）
-    core/                        # ★ Rust crate（bin: shadowcore；36 个 src 文件）
+    core/                        # ★ Rust **workspace 根**：内核 lib（shadowcore-legacy）+ 前端成员 cli/（§8b-52）
       Makefile                   # make test = lint + check + smoke + tun + interop + docs
-      src/
-        main.rs      CLI：-version / -gen-config / -config / -tun-selftest / -tun-loopback；规则装载
+      src/         # 内核库的模块：app.rs 是应用层（配置→运行中的内核）
+        cli/src/main.rs   CLI：-version / -gen-config / -config / -tun-selftest / -tun-loopback
+        cli/src/run.rs    TUN 模式的开设备 + 驱动循环（接线在 src/app.rs）
         config.rs    JSON + key=value；Config/TunConfig/GroupSpec；obfs= / sni= / cert= / user=
         cipher.rs    AEAD trait、ring 引擎、SS 记录封装、派发表、KAT
         io_util.rs   Stream/Conn/pipe/poll_pipe + Relay（中继状态机）
@@ -138,7 +139,7 @@ ShadowRocket/
         stream.rs    F5 流 FSM（位掩码、gen-tag、延迟 ACK）
         buf.rs       F4 池化引用计数缓冲
         queue.rs     F6 串行队列 + 合并定时器
-        tun.rs       F2 TUN 抽象（macOS utun / Linux tun / 其他平台 → Unsupported）
+        tun/         F2 TUN 抽象：mod.rs（派发）+ utun.rs（macOS/iOS）+ linux.rs（Linux/Android）
         tunnel.rs    TUN→smoltcp→F5→backend 装配 + 等待集 + UDP 入口接线
         socks.rs     ATYP 地址编码（SS/Trojan/SOCKS5 共用）
         inbound/     mod.rs / socks5.rs / http.rs
@@ -278,10 +279,10 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 - 现有 gating：`cfg(any(macos, ios))` → utun；`cfg(any(linux, android))` → `/dev/net/tun`；
   `cfg(not(any(macos, ios, linux, android)))` → `open()` 返回 `Unsupported`（把 Windows 从这个兜底里移出去）。
-- 需要实现 `trait TunDevice`：`name` / `recv` / `recv_into` / `send` / `raw_fd` / `set_nonblocking`。
+- 需要实现 `trait TunDevice`：`name` / `recv` / `recv_into` / `send` / `handle` / `set_nonblocking`。
 - 依赖 `wintun.dll`（与架构匹配）与 `WintunCreateAdapter` / `WintunStartSession` /
   `WintunReceivePacket` / `WintunSendPacket` / `WintunAllocateSendPacket` / `WintunReleaseReceivePacket`。
-- `raw_fd` 要返回一个能进等待集的句柄（Wintun 会话的 `WintunGetReadWaitEvent`），否则 `tunnel.rs` 的等待集
+- `handle` 要返回一个能进等待集的句柄（Wintun 会话的 `WintunGetReadWaitEvent`），否则 `tunnel.rs` 的等待集
   就只剩超时可用——这正是 macOS 那一侧花了一整个提交（`e6a0da2`）才去掉的"每响应 10ms 延迟地板"。
 - 路由：必须保证**出站服务器地址不进隧道**，否则会自环。macOS/Linux 侧同样的问题，本工程尚未做真机验收。
 - Windows 上 `send` 同样会因为队列满而失败：**绝不能吞掉 `send` 的错误**（`TxToken` 一旦给出，
@@ -289,7 +290,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 同时若想让 **Trojan over TLS 在 Windows 上也能用**，需要补一个基于 `WSAPoll` 的"共享/单线程中继"：
 `io_util.rs` 里的 `poll_pipe` / `Relay` / `relay_pool.rs` 目前整体是 `#[cfg(unix)]`，Windows 上没有
-`Stream::raw_fd`，`inbound::relay` 会走"精确拒绝"那条分支（宁可明确报错也不装作成功）。
+`Stream::socket`，`inbound::relay` 会走"精确拒绝"那条分支（宁可明确报错也不装作 成功）。
 
 ---
 
