@@ -1809,6 +1809,52 @@ Wintun 事件放进同一次 wait）是那棵树的成果，它的可验证性�
 `mmap` 与 `UnixStream::pair`，最后是 workspace 拆分。
 
 
+### 8b-47. 逻辑规则 `AND`/`OR`/`NOT`：从“整份配置停跑”到能跑
+
+在这之前，这三个名字对 `kind_of` 是未知类型 → `Rules::parse` 报 `unknown rule type "AND"` →
+`load_rules` 返回错误 → **进程退出**。而真实配置里这三类很常见，所以这不是“少个功能”，是“跑不起来”。
+规格在 §8b-44（算子全表 + 语法 + 求值），这一格把它实现了。
+
+**语法**（定义本身是引擎的 `-description` 的三个格式串）：叶子 `(TYPE,value)`，非叶子 `OP,(child,child)`，
+即 `AND,((DOMAIN-SUFFIX,example.com),(DEST-PORT,443)),PROXY`。两处实现细节：
+
+- 行切分必须**认出括号**（`split_fields`）：一个天真的 `split(',')` 会把 `((DOMAIN,a),(DEST-PORT,443))`
+  拆成六个“字段”。括号不成对是**错误**，不是去猜——两类的测试都写了（`DOMAIN,a(test` 与 `AND,(DOMAIN,a.test))`）。
+- 子项可以**嵌套**（`AND,((OR,((DOMAIN,a),(DOMAIN,b))),(DEST-PORT,443))`），因为引擎的扫描器对
+  `AND/OR/NOT` 名字的 token 会递归回 `ruleWithString:`。实现上就是 `parse_rule` 递归调用。
+
+**求值**（逐行读过 `matchWithMeta:resolved:`）：`AND` 遇假即假（空 → 真），`OR` 遇真即真（空 → 假），
+而 `NOT` **不是它那组的反**，这是本轮最值得记的一条：
+
+- `NOT` 只从**第一个**子项得答案（那个循环无论哪一支都在第一圈就 return）；
+- 子项**命中** → 假；子项**未命中** → `!resolved(child)`；空组 → 真。
+- `resolved` 就是 `-parseResolved`：只有地址类（`IP-CIDR`/`IP-CIDR6`/`IP6-CIDR`/`IP-ASN`/`GEOIP`）会被调用，
+  先置 1，带 `no-resolve` 才置 0；其余类从没被调用 → 零值 0。所以
+  `NOT,((IP-CIDR,10.0.0.0/8))` 对一个 **10/8 之外**的地址也是**假**（名字解析后可能变），
+  写 `no-resolve` 才是真；而 `NOT,((DOMAIN-SUFFIX,x))` 就是“名字不在 x 下”。
+  实现上这恰好是本内核早就有的那个谓词（`resolved(rule)`，`needs_resolve` 也用同一个），所以两处不会讲两种故事。
+
+**两处故意的不一致（两者都比照搬好，代码里写了理由）**：
+
+1. **子项里写 policy 会被拒**（`AND,((DOMAIN,a.test,PROXY))` 报错并停）。引擎会把 `PROXY` **默默归入值**：
+   `-prepareDomainRule` 从第一个逗号后面取到的不是 `extended-matching` 就丢掉两者、取前面那段——也就是那个子规则变成
+   `a.com` 而后面的 `PROXY` 无声无息。一个说了格式没定义的东西的行，值得被听见。
+2. **空组被报告**（`Kind::Unsupported`）而不是被悄悄扔掉：引擎对空组**不建对象**（`ruleWithString:` 在扫描结果为空时返 nil），
+   所以它在那里等于“这行不存在”；而它的形状（`NOT,()`）在本内核里会是**恒真**——那就必须说出来。
+
+**子项拿的是外层那行的 policy**：子项从不单独决定，但既然它按规则构造，就带上承载它的那行的 policy，
+这样就不用发明一个（`Rule::children` 的 doc 写了这条）。`unsupported()` 与 `needs_resolve()` 现在是**递归**的：
+一个组与它的子项一样可用/一样需要解析。
+
+**验收**：`cargo test` **423 / 0 / 32**（**+5**：`a_logical_group_combines_its_children`、
+`not_is_the_engines_not`（含“只问第一个子项”与 `no-resolve` 两侧）、
+`a_groups_children_nest_and_may_not_carry_policies`、`an_empty_logical_group_is_reported`、
+`a_group_needs_resolving_when_a_child_does`）；clippy 0；规则模块 32 条全过。
+
+**一个已知差异（写在 `split_fields` 的 doc 里）**：引擎的扫描器还认得引号 `'`/`"`（值里可以带逗号），
+本实现只认括号；本项目的配置从没携带过带逗号的值，所以没为它加一条路径。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
@@ -1907,13 +1953,13 @@ Wintun 事件放进同一次 wait）是那棵树的成果，它的可验证性�
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **418 passed / 0 failed / 32 ignored** + fmt/clippy 0 + smoke + tun + preflight + **18 段 interop（35 条 PASS）** + docs 全部 PASS）
+**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **423 passed / 0 failed / 32 ignored** + fmt/clippy 0 + smoke + tun + preflight + **18 段 interop（35 条 PASS）** + docs 全部 PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
-**停手前实测（§8b-46，2026-09-22 晚）**：`make test` exit=0 —— cargo **418 / 0 / 32**，
-interop **18 段 35 PASS**，docs PASS。**已做完的最近三格**：改名 + lib/瘦 bin（§8b-45）、
-**`poller` 缝**（§8b-46，全树再无直接 `libc::poll`）。**下一格**：句柄类型（`Stream::raw_fd` →
-`poller::socket`，50 处站点），之后是 `tun/` 目录化、`mmap`/`UnixStream::pair`、workspace 成员化；
-**功能侧仍未做完的**：逻辑规则 `AND`/`OR`/`NOT`（规格 §8b-44，现状会让整份配置停跑）与 mKCP 可靠层。
+**停手前实测（§8b-47，2026-09-22 晚）**：`make test` exit=0 —— cargo **423 / 0 / 32**，
+interop **18 段 35 PASS**，docs PASS。**已做完的最近四格**：改名 + lib/瘦 bin（§8b-45）、
+**`poller` 缝**（§8b-46）、**逻辑规则 `AND`/`OR`/`NOT`**（§8b-47）。
+**下一格（地基）**：句柄类型（`Stream::raw_fd` → `poller::socket`，50 处站点），之后 `tun/` 目录化、
+`mmap`/`UnixStream::pair`、workspace 成员化；**下一格（功能）**：mKCP 可靠层（§8b-37/38 已把两套 KCP 格式量清）。
 一个尚未定位的偶发：门禁里 `tun.sh` 的**第二次**整套测试曾挂过一次（不占 CPU、>9 分钟），
 单线程 416/0/32 全过（11.69s）、并行再跑两次也全过、重跑整个门禁 exit=0——没有现场，**不写成结论**。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest` —— ✅ **2026-09-21 已跑**（用户手动跑，root），输出 `tun-selftest: PASS - read 84 bytes (ipv4, proto 1)`。下一次需要 root 的是 F9 的 TUN 三内核对比（先要有 harness）。

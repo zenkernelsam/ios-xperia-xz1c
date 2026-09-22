@@ -118,8 +118,29 @@ pub enum Kind {
     Geoip,
     /// `IP-ASN`: the autonomous system number of that address, from an MMDB.
     Asn,
+    /// `AND`, `OR`, `NOT`: the operators that combine sub-rules (`-[DLWLogicalRule]` numbers them
+    /// 20, 21 and 22), whose text form is `OP,(child,child)`.
+    Logical(Logical),
     /// Recorded in the spec, unusable from what the spec says, with the reason.
     Unsupported(&'static str),
+}
+
+/// The three operators that combine sub-rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Logical {
+    And,
+    Or,
+    Not,
+}
+
+impl Logical {
+    fn name(self) -> &'static str {
+        match self {
+            Logical::And => "AND",
+            Logical::Or => "OR",
+            Logical::Not => "NOT",
+        }
+    }
 }
 
 /// A rule's argument, in the form the comparison wants it.
@@ -162,6 +183,12 @@ pub struct Rule {
     pub extended_matching: bool,
     /// The line as it was written, so a report can quote it.
     pub line: String,
+    /// The sub-rules of a logical rule, in the order they were written.
+    ///
+    /// Empty for every other kind. A child is built like a rule - it has a kind, an argument and a
+    /// prepared matcher - but it never decides: `logical_matches` reduces them to one answer, and
+    /// the policy they carry is the enclosing line's so that nothing has to invent one.
+    pub children: Vec<Rule>,
     /// Where the rule was written. The list is stored with the rules that have to be walked first
     /// (see `partition`), so "the first rule that matches" is a question about this number and not
     /// about the order they happen to sit in.
@@ -846,44 +873,23 @@ impl Rules {
     /// second pass with an address is worth making, instead of resolving for rules that could
     /// not use the answer.
     pub fn needs_resolve(&self) -> bool {
-        self.lines.iter().any(|rule| {
-            !rule.no_resolve
-                && matches!(
-                    rule.kind,
-                    Kind::DestIp | Kind::IpCidr6 | Kind::Geoip | Kind::Asn
-                )
-        })
+        self.lines.iter().any(needs_resolve)
     }
 
     /// The rules this kernel cannot honour, each with the reason and the line. Reported
     /// rather than dropped: a config that depends on one of them must not look matched.
     pub fn unsupported(&self) -> Vec<String> {
-        let mut reported: Vec<&Rule> = self
+        let mut reported: Vec<(&Rule, String)> = self
             .lines
             .iter()
-            .filter(|rule| {
-                // A `GEOIP` or `IP-ASN` line is only unusable when no database was loaded: the
-                // kernel can honour it, and saying which key it needs is what stops a config from
-                // looking applied. This is the engine's own behaviour too - a lookup with no
-                // database answers nothing.
-                matches!(rule.kind, Kind::Unsupported(_))
-                    || (self.geo.is_none() && matches!(rule.kind, Kind::Geoip | Kind::Asn))
-            })
+            .filter_map(|rule| unhonoured(rule, self.geo.is_none()).map(|why| (rule, why)))
             .collect();
         // Sorted by where they were written: the report is about the file, and the file's order is
         // not the order the rules are stored in.
-        reported.sort_by_key(|rule| rule.ordinal);
+        reported.sort_by_key(|(rule, _)| rule.ordinal);
         reported
             .into_iter()
-            .map(|rule| match rule.kind {
-                Kind::Unsupported(why) => format!("{}: {why}", rule.line),
-                Kind::Geoip | Kind::Asn => format!(
-                    "{}: needs a GeoIP database (geoip=<path> and asn=<path>, or the two files \
-                     beside the config)",
-                    rule.line
-                ),
-                _ => unreachable!("only unsupported rules were filtered"),
-            })
+            .map(|(rule, why)| format!("{}: {why}", rule.line))
             .collect()
     }
 }
@@ -904,6 +910,11 @@ fn kind_of(name: &str) -> Option<Kind> {
         "PROTOCOL" | "NETWORK" => Kind::Network,
         "GEOIP" => Kind::Geoip,
         "IP-ASN" => Kind::Asn,
+        // The three that combine sub-rules. They are rules like any other in the list, and the
+        // engine's own table numbers them 20, 21 and 22.
+        "AND" => Kind::Logical(Logical::And),
+        "OR" => Kind::Logical(Logical::Or),
+        "NOT" => Kind::Logical(Logical::Not),
         "USER-AGENT" => {
             Kind::Unsupported("matching needs the request's HTTP layer, which is not here")
         }
@@ -978,20 +989,99 @@ fn expand_rule_set(body: &str, suffix: &str) -> String {
     out
 }
 
+/// Split a rule line on the commas that are **not** inside parentheses.
+///
+/// A logical rule's argument is `((DOMAIN,a),(DEST-PORT,443))`, so a plain `split(',')` would take
+/// it apart into pieces that are not fields. Parentheses are the only nesting the format has; the
+/// engine's scanner also honours quotes, which this does not - a value carrying a comma is not
+/// something a config here has ever carried - and an unbalanced one is refused rather than guessed.
+fn split_fields(line: &str) -> Result<Vec<&str>, String> {
+    let mut fields = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (at, ch) in line.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| format!("unbalanced `)` in {line:?}"))?;
+            }
+            ',' if depth == 0 => {
+                fields.push(&line[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(format!("unbalanced `(` in {line:?}"));
+    }
+    fields.push(&line[start..]);
+    Ok(fields)
+}
+
+/// The sub-rules inside a logical rule's argument.
+///
+/// The format is the engine's: the argument is one parenthesised list and every item in it is
+/// itself parenthesised - `((DOMAIN,a),(DEST-PORT,443))`. An item whose name is `AND`/`OR`/`NOT` is
+/// another logical rule, because that is what the engine's scanner does with one (it recurses on
+/// `ruleWithString:`); everything else is a leaf. `inherited` is the policy of the line that
+/// carries the group, which every child counts as its own - see `Rule::children`.
+fn parse_children(argument: &str, inherited: &Policy) -> Result<Vec<Rule>, String> {
+    let inner = argument
+        .trim()
+        .strip_prefix('(')
+        .and_then(|text| text.strip_suffix(')'))
+        .ok_or_else(|| {
+            format!(
+                "a logical group's argument is a parenthesised list of parenthesised rules, and \
+                 {argument:?} is not"
+            )
+        })?;
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut children = Vec::new();
+    for item in split_fields(inner)? {
+        let item = item.trim();
+        let body = item
+            .strip_prefix('(')
+            .and_then(|text| text.strip_suffix(')'))
+            .ok_or_else(|| {
+                format!("every rule in a logical group is parenthesised, and {item:?} is not")
+            })?;
+        children.push(parse_rule(body, Some(inherited.clone()))?);
+    }
+    Ok(children)
+}
+
 fn parse_line(line: &str) -> Result<Rule, String> {
-    let mut fields = line.split(',').map(|f| f.trim());
-    let name = fields.next().unwrap_or_default();
+    parse_rule(line, None)
+}
+
+/// One rule line.
+///
+/// `inherited` is the policy a *child* of a logical group runs under: a child is a matcher, so it
+/// carries the policy of the line the group is written on and may not write one of its own (the
+/// engine keeps the policy on the outer rule too). `None` is a line, and a line has to carry one.
+fn parse_rule(line: &str, inherited: Option<Policy>) -> Result<Rule, String> {
+    let fields = split_fields(line)?;
+    let name = fields.first().copied().unwrap_or_default().trim();
     let kind = kind_of(name).ok_or_else(|| format!("unknown rule type {name:?}"))?;
     let arg = fields
-        .next()
-        .filter(|a| !a.is_empty())
+        .get(1)
+        .map(|field| field.trim())
+        .filter(|field| !field.is_empty())
         .ok_or_else(|| format!("{name} needs an argument"))?
         .to_string();
 
-    let mut policy = None;
+    let mut found = None;
     let mut no_resolve = false;
     let mut extended_matching = false;
-    for field in fields {
+    for field in fields.iter().skip(2) {
+        let field = field.trim();
         let upper = field.to_ascii_uppercase();
         match upper.as_str() {
             // The flags are named in the spec; accepting them in any position costs nothing
@@ -1000,10 +1090,21 @@ fn parse_line(line: &str) -> Result<Rule, String> {
             "EXTENDED-MATCHING" => extended_matching = true,
             "" => {}
             _ => {
-                if policy.is_some() {
+                // A policy inside a group is refused instead of being read as part of the value,
+                // which is what the engine's scanner does with one: `(DOMAIN-SUFFIX,a.com,PROXY)`
+                // becomes a suffix rule for `a.com` there, silently, because only a value's own
+                // prepare looks past its first comma. A line that says something the format does
+                // not define is worth hearing about.
+                if inherited.is_some() {
+                    return Err(format!(
+                        "{name} inside a logical group carries {field:?}; a group's policy is on \
+                         the line that carries the group"
+                    ));
+                }
+                if found.is_some() {
                     return Err(format!("{name} carries two policies ({field:?} again)"));
                 }
-                policy = Some(match upper.as_str() {
+                found = Some(match upper.as_str() {
                     "DIRECT" => Policy::Direct,
                     "PROXY" => Policy::Proxy,
                     "REJECT" => Policy::Reject,
@@ -1014,11 +1115,17 @@ fn parse_line(line: &str) -> Result<Rule, String> {
             }
         }
     }
-    let policy = policy.ok_or_else(|| format!("{name} has no policy, so it decides nothing"))?;
+    let policy = match (found, inherited) {
+        (Some(policy), _) => policy,
+        // A child: the group's line carries the policy, and this is that one.
+        (None, Some(policy)) => policy,
+        (None, None) => return Err(format!("{name} has no policy, so it decides nothing")),
+    };
 
     // An argument the spec's format does not spell out is *reported* rather than rejected or
     // silently unmatched: this line is well formed, and a rule that can never match looks
     // exactly like a rule that simply did not.
+    let mut children = Vec::new();
     let kind = match kind {
         Kind::Network => match arg.to_ascii_uppercase().as_str() {
             "TCP" | "UDP" => Kind::Network,
@@ -1039,6 +1146,17 @@ fn parse_line(line: &str) -> Result<Rule, String> {
             "an ASN argument is a number, `a-b`, `>=`/`>`/`<=`/`<`, or several of those separated \
              by `/`; the engine reads anything else as 0",
         ),
+        Kind::Logical(op) => {
+            children = parse_children(&arg, &policy)?;
+            if children.is_empty() {
+                // `ruleWithString:` builds nothing when the scan produced no arguments, so an empty
+                // group is a line the engine drops - which would look here like a rule that simply
+                // did not match.
+                Kind::Unsupported("an empty logical group: the engine builds no rule for one")
+            } else {
+                Kind::Logical(op)
+            }
+        }
         other => other,
     };
 
@@ -1078,6 +1196,7 @@ fn parse_line(line: &str) -> Result<Rule, String> {
         kind,
         arg,
         matcher,
+        children,
         // Handed out by `parse`, which is the only place that knows the file's order.
         ordinal: 0,
         policy,
@@ -1139,8 +1258,97 @@ fn matches(rule: &Rule, probe: &Probe<'_>, geo: Option<&Geo>) -> bool {
             .ip
             .and_then(|ip| geo.map(|geo| geo.asn.asn(ip)))
             .is_some_and(|asn| ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&asn))),
+        (Kind::Logical(op), _) => logical_matches(*op, &rule.children, probe, geo),
         _ => false,
     }
+}
+
+/// Whether a logical rule matches, which is the engine's own evaluation
+/// (`-[DLWLogicalRule matchWithMeta:resolved:]`, read line by line).
+///
+/// `AND` answers at the first child that does not match and is true when none does; `OR` answers at
+/// the first that does and is false when none does.
+///
+/// `NOT` is the one worth naming twice over, because it is not the complement of its group. It
+/// answers from its **first child** (the loop returns on the first iteration either way, so the rest
+/// are never asked), and a child that does not match makes the answer `!resolved(child)`, where
+/// `resolved` means "this child's verdict depends on a name that has not been resolved". So
+/// `NOT,((IP-CIDR,10.0.0.0/8))` is false for an address outside `10/8` until the rule says
+/// `no-resolve` - the address it should have been asked about is a name's - while
+/// `NOT,((DOMAIN-SUFFIX,example.com))` is simply true when the name is not under it. That flag is
+/// the engine's `-parseResolved`, which sets 1 unless `no-resolve` is present and is called by the
+/// address kinds only.
+fn logical_matches(op: Logical, children: &[Rule], probe: &Probe<'_>, geo: Option<&Geo>) -> bool {
+    match op {
+        Logical::And => {
+            for child in children {
+                if !matches(child, probe, geo) {
+                    return false;
+                }
+            }
+            true
+        }
+        Logical::Or => {
+            for child in children {
+                if matches(child, probe, geo) {
+                    return true;
+                }
+            }
+            false
+        }
+        Logical::Not => match children.first() {
+            Some(child) if matches(child, probe, geo) => false,
+            Some(child) => !resolved(child),
+            // No children at all is true, which is the engine's own default for the operator - and
+            // exactly why an empty group is refused when the line is parsed rather than honoured:
+            // `NOT,()` would be a rule that matches everything.
+            None => true,
+        },
+    }
+}
+
+/// Whether a rule could match an address that has to be looked up first: the address kinds, and -
+/// because a group is only as needy as its children - anything with children that need one.
+fn needs_resolve(rule: &Rule) -> bool {
+    resolved(rule) || rule.children.iter().any(needs_resolve)
+}
+
+/// Why a line cannot be honoured, if it cannot.
+///
+/// Recursive, because a logical rule is only as usable as its children: a group holding a rule this
+/// kernel cannot match cannot match either, and the line a reader has to fix is the whole line.
+fn unhonoured(rule: &Rule, no_database: bool) -> Option<String> {
+    match rule.kind {
+        Kind::Unsupported(why) => return Some(why.to_string()),
+        // A `GEOIP` or `IP-ASN` line is only unusable when no database was loaded: the kernel can
+        // honour it, and saying which key it needs is what stops a config from looking applied.
+        // This is the engine's own behaviour too - a lookup with no database answers nothing.
+        Kind::Geoip | Kind::Asn if no_database => {
+            return Some(
+                "needs a GeoIP database (geoip=<path> and asn=<path>, or the two files beside the \
+                 config)"
+                    .to_string(),
+            )
+        }
+        _ => {}
+    }
+    rule.children
+        .iter()
+        .find_map(|child| unhonoured(child, no_database))
+}
+
+/// The engine's `resolved` flag for one rule: 1 for the address kinds unless the rule says
+/// `no-resolve`, and 0 for everything else (`-parseResolved` is called by `prepareIpCidr`,
+/// `prepareIpAsn` and `prepareGeoip` and by nobody else, so every other kind keeps the zero value).
+///
+/// It says "this rule's verdict may change once a name is resolved", which is what `NOT` needs and
+/// what a caller deciding whether to resolve is asking.
+fn resolved(rule: &Rule) -> bool {
+    !rule.no_resolve
+        && matches!(
+            rule.kind,
+            Kind::DestIp | Kind::IpCidr6 | Kind::Geoip | Kind::Asn
+        )
 }
 
 /// The earlier of two line numbers, either of which may be absent.
@@ -1444,6 +1652,165 @@ mod tests {
         rules.set_geo(geo());
         assert_eq!(decided(&rules, "223.5.5.5"), "IP-ASN,45000-46000,REJECT");
         assert_eq!(decided(&rules, "8.8.8.8"), "none");
+    }
+
+    /// The three operators that combine sub-rules, in the form the engine's own `-description`
+    /// defines: `OP,(child,child)`, every child parenthesised, a leaf as `(TYPE,value)`.
+    ///
+    /// What is asserted is which *line* decided, because that is what a rule list means.
+    #[test]
+    fn a_logical_group_combines_its_children() {
+        let rules = Rules::parse(
+            "AND,((DOMAIN-SUFFIX,example.com),(DEST-PORT,443)),PROXY\n\
+             DOMAIN,other.test,DIRECT\n",
+        )
+        .expect("parses");
+        assert!(rules.unsupported().is_empty(), "{:?}", rules.unsupported());
+
+        let decided = |domain: &str, port: u16| -> Option<String> {
+            let mut r = request(Some(domain), None);
+            r.port = port;
+            rules.decide(&r).map(|rule| rule.line.clone())
+        };
+        // Both children hold, so the group is the answer.
+        assert_eq!(
+            decided("a.example.com", 443).as_deref(),
+            Some("AND,((DOMAIN-SUFFIX,example.com),(DEST-PORT,443)),PROXY")
+        );
+        // One child missing is enough for `AND` to be false, so the next line decides - and for a
+        // name no line matches, nothing does.
+        assert_eq!(decided("a.example.com", 80).as_deref(), None);
+        assert_eq!(
+            decided("other.test", 443).as_deref(),
+            Some("DOMAIN,other.test,DIRECT")
+        );
+
+        // `OR` is the mirror: one child is enough.
+        let rules = Rules::parse("OR,((DOMAIN,a.test),(DOMAIN,b.test)),PROXY\n").expect("parses");
+        let matched = |domain: &str| rules.decide(&request(Some(domain), None)).is_some();
+        assert!(matched("b.test"));
+        assert!(!matched("c.test"));
+    }
+
+    /// `NOT` is the engine's own rule rather than the complement of its group, and the difference
+    /// is `resolved`: a child whose verdict could change once a name is resolved makes `NOT` false.
+    ///
+    /// The engine answers from the **first** child (its loop returns on the first iteration either
+    /// way), so a group with several children is decided by the first one - which is what the first
+    /// assertion pair below pins: the second child is never consulted.
+    #[test]
+    fn not_is_the_engines_not() {
+        let matched = |text: &str, domain: Option<&str>, ip: Option<&str>| -> bool {
+            let rules = Rules::parse(text).expect("parses");
+            rules
+                .decide(&request(
+                    domain,
+                    ip.map(|ip| ip.parse().expect("an address")),
+                ))
+                .is_some()
+        };
+        // A domain child never needs resolving, so `NOT` of one is "it is not under x".
+        assert!(matched(
+            "NOT,((DOMAIN-SUFFIX,example.com)),DIRECT\n",
+            Some("other.test"),
+            None
+        ));
+        assert!(!matched(
+            "NOT,((DOMAIN-SUFFIX,example.com)),DIRECT\n",
+            Some("a.example.com"),
+            None
+        ));
+        // An address child without `no-resolve` could match once the name behind the address is
+        // known, so the engine will not conclude: `NOT` is false whether or not it matches.
+        for ip in ["192.0.2.1", "10.1.2.3"] {
+            assert!(
+                !matched("NOT,((IP-CIDR,10.0.0.0/8)),DIRECT\n", None, Some(ip)),
+                "{ip} without no-resolve"
+            );
+        }
+        // With `no-resolve` the verdict is final, and `NOT` answers.
+        assert!(matched(
+            "NOT,((IP-CIDR,10.0.0.0/8,no-resolve)),DIRECT\n",
+            None,
+            Some("192.0.2.1")
+        ));
+        assert!(!matched(
+            "NOT,((IP-CIDR,10.0.0.0/8,no-resolve)),DIRECT\n",
+            None,
+            Some("10.1.2.3")
+        ));
+        // And the first child is the one that answers: `10.1.2.3` is outside the *first* CIDR, so
+        // the verdict is the same as if the second child were not there.
+        assert!(matched(
+            "NOT,((IP-CIDR,10.0.0.0/8,no-resolve),(IP-CIDR,0.0.0.0/0,no-resolve)),DIRECT\n",
+            None,
+            Some("192.0.2.1")
+        ));
+    }
+
+    /// A group's children are rules too: they nest, they carry their own flags, and what they may
+    /// not carry is a policy - the engine would read one as part of a value, silently, and a line
+    /// that says something the format does not define is worth hearing about.
+    #[test]
+    fn a_groups_children_nest_and_may_not_carry_policies() {
+        let rules =
+            Rules::parse("AND,((OR,((DOMAIN,a.test),(DOMAIN,b.test))),(DEST-PORT,443)),PROXY\n")
+                .expect("parses");
+        let decided = |domain: &str, port: u16| -> bool {
+            let mut r = request(Some(domain), None);
+            r.port = port;
+            rules.decide(&r).is_some()
+        };
+        assert!(
+            decided("b.test", 443),
+            "the nested OR holds and so does the port"
+        );
+        assert!(!decided("c.test", 443), "no domain child matches");
+        assert!(!decided("b.test", 80), "the port child does not");
+
+        let why = match Rules::parse("AND,((DOMAIN,a.test,PROXY)),DIRECT\n") {
+            Ok(_) => panic!("a policy inside a child has to be refused"),
+            Err(why) => why,
+        };
+        assert!(why.contains("inside a logical group"), "{why}");
+
+        // A child this kernel cannot honour makes the whole line unhonourable, named by the line.
+        let rules = Rules::parse("OR,((SCRIPT,%@),(DOMAIN,a.test)),DIRECT\n").expect("parses");
+        let unsupported = rules.unsupported();
+        assert_eq!(unsupported.len(), 1, "{unsupported:?}");
+        assert!(unsupported[0].contains("OR,((SCRIPT"), "{unsupported:?}");
+    }
+
+    /// An empty group is refused rather than honoured: the engine builds no rule for one, and the
+    /// shape it would have is one that matches everything (`NOT` of nothing is true).
+    #[test]
+    fn an_empty_logical_group_is_reported() {
+        let rules = Rules::parse("AND,(),DIRECT\n").expect("the line is well formed");
+        let unsupported = rules.unsupported();
+        assert_eq!(unsupported.len(), 1, "{unsupported:?}");
+        assert!(
+            unsupported[0].contains("empty logical group"),
+            "{unsupported:?}"
+        );
+        assert!(rules.decide(&request(Some("a.test"), None)).is_none());
+
+        // Parentheses that do not pair up are a line that cannot be read, not one to guess at.
+        assert!(Rules::parse("DOMAIN,a(test,DIRECT\n").is_err());
+        assert!(Rules::parse("AND,(DOMAIN,a.test)),DIRECT\n").is_err());
+    }
+
+    /// A group is as needy as its children, which is what a caller asks before resolving a name.
+    #[test]
+    fn a_group_needs_resolving_when_a_child_does() {
+        let needs = |text: &str| Rules::parse(text).unwrap().needs_resolve();
+        assert!(needs("AND,((IP-CIDR,10.0.0.0/8),(DEST-PORT,443)),DIRECT\n"));
+        assert!(needs(
+            "AND,((OR,((GEOIP,CN),(DOMAIN,a.test))),(DEST-PORT,443)),DIRECT\n"
+        ));
+        assert!(!needs(
+            "AND,((IP-CIDR,10.0.0.0/8,no-resolve),(DEST-PORT,443)),DIRECT\n"
+        ));
+        assert!(!needs("AND,((DOMAIN,a.test),(DEST-PORT,443)),DIRECT\n"));
     }
 
     fn request<'a>(domain: Option<&'a str>, ip: Option<IpAddr>) -> Request<'a> {
