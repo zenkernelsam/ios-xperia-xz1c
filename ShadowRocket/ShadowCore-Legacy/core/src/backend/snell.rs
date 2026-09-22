@@ -553,10 +553,7 @@ mod tests {
     /// opens the request, and answers behind a salt and a key of its own. What it is for is the half
     /// a peer cannot reach in a unit test - the reply byte, the reply direction's own salt, and the
     /// end record - which are this *stream's* business rather than the layer's.
-    fn node_speaking_snell(
-        psk: &str,
-        answer: &[u8],
-    ) -> (u16, std::thread::JoinHandle<NodeResult>) {
+    fn node_speaking_snell(psk: &str, answer: &[u8]) -> (u16, std::thread::JoinHandle<NodeResult>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let psk = psk.to_string();
