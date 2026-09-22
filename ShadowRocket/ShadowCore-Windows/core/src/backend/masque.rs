@@ -928,6 +928,7 @@ impl H3Dev {
             return Ok(());
         }
         while let Some(id) = self.q.accept_uni() {
+            eprintln!("[masque] accepted uni stream id={}", u64::from(id));
             self.fresh_uni.push_back(id);
         }
         // Classify fresh peer uni streams by their leading type varint.
@@ -993,6 +994,7 @@ impl H3Dev {
         }
         // Control stream frames: SETTINGS gates CONNECT submission.
         while let Some((typ, payload)) = h3::pop_frame(&mut self.ctrl_buf) {
+            eprintln!("[masque] ctrl frame typ={} len={}", typ, payload.len());
             if typ == h3::FRAME_SETTINGS {
                 self.settings_seen = true;
                 let _ = h3::parse_settings(&payload);

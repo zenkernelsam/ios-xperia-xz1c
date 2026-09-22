@@ -5215,7 +5215,7 @@ func mqCapsule(typ uint64, payload []byte) []byte {
 
 // masquePumpTun reads netstack outbound packets and hands them to `emit`.
 func masquePumpTun(tun tunDevice, emit func(pkt []byte)) {
-	buf := make([][]byte{make([]byte, 2048)})
+	buf := [][]byte{make([]byte, 2048)}
 	sizes := make([]int, 1)
 	for {
 		n, err := tun.Read(buf, sizes, 0)
@@ -5364,8 +5364,7 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
 		if fl != nil {
 			fl.Flush()
 		}
-		fmt.Fprintf(os.Stderr, "masque h2: connect from %s
-", r.RemoteAddr)
+		fmt.Fprintf(os.Stderr, "masque h2: connect from %s\n", r.RemoteAddr)
 		done := make(chan struct{})
 		// tun -> capsule(0, pkt) as DATA + flush.
 		go func() {
@@ -5387,8 +5386,7 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
 					if typ == 0 {
 						tundev.Write([][]byte{payload}, 0)
 					} else if typ == 3 {
-						fmt.Fprintf(os.Stderr, "masque h2: route-advertisement %d bytes
-", len(payload))
+						fmt.Fprintf(os.Stderr, "masque h2: route-advertisement %d bytes\n", len(payload))
 					}
 				})
 			}
@@ -5400,8 +5398,7 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
 	})
 	srv := &http.Server{Handler: mux}
 	http2.ConfigureServer(srv, &http2.Server{})
-	fmt.Printf("masque h2 peer listening tcp:%s ip=%s masque-spki=%s
-", port, ip, base64.StdEncoding.EncodeToString(spki))
+	fmt.Printf("masque h2 peer listening tcp:%s ip=%s masque-spki=%s\n", port, ip, base64.StdEncoding.EncodeToString(spki))
 	return srv.Serve(tlsLn)
 }
 
