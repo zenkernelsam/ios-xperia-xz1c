@@ -215,7 +215,12 @@
   ✅ **Trojan 的 mux 也通了**（§8b-35）：不需要另一个头——“要一条 mux 连接”就是**拨那个 magic 名字**，
   而 Trojan 本来就是用 `CONNECT` + 目标地址拨的，所以 `mux=1` 的 Trojan 节点自然走通（Xray 的同一个
   interop 段对 Trojan 也 PASS）。
-  ⚠️ **仍未做**：`isSingleMode`/`isPoolMode`（AnyTLS/Snell）、HTTP/2 版同一管理器。
+  ✅ `isSingleMode`/`isPoolMode` 已落地为 `mux_pool::Mode`（2026-09-22，引擎取证：
+  `-[DLWMuxSessionGroup addSession:]` 里的 `setObject:forKey:tail:_isPoolMode`、`bringSessionToHead:`、
+  以及 `isSingleMode` 下只看 `_session` 不入 map）：`Single` = 一条会话；`Group{pool}` 决定新会话装尾
+  （池：先挑最旧）还是装头（否则：先挑最新），用完 `prefer()` 提到队首。**仍未做**：
+  `startIdleCleanupWithQueue:` / `removeIdleSessionsBefore:` 的空闲清理（需会话的 last-used 时间戳）
+  与 HTTP/2 版同一管理器。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

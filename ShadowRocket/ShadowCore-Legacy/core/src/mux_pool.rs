@@ -23,10 +23,11 @@
 //!   `generateMuxData` (the address block) *replaces* the protocol's own handshake data, so it is the
 //!   first thing the stream carries rather than something the connection's header does.
 //!
-//! What is not here: the `isSingleMode`/`isPoolMode` split (`AnyTLS` and `Snell` get an idle cleanup
-//! timer and a `keepalive`-derived option) and the HTTP/2 variant of the same manager
-//! (`addHTTP2SessionWithSocket:queue:completion:`). Both are in `PORT_SPEC`; neither is a shape this
-//! kernel's configuration can select yet.
+//! What is not here: the idle cleanup timer (`-[DLWMuxSessionGroup
+//! startIdleCleanupWithQueue:]` / `removeIdleSessionsBefore:`, which needs a last-used stamp on a
+//! session) and the HTTP/2 variant of the same manager (`addHTTP2SessionWithSocket:queue:completion:`).
+//! The `isSingleMode`/`isPoolMode` split **is** here, as [`Mode`]: those two flags are what the
+//! engine's `-addSession:` reads to decide where a new session goes and whether there is a map at all.
 //!
 //! **A stream has to look like a socket to the relay.** `poll_pipe` drives a pair of `Stream`s by
 //! descriptor, and a mux stream has no descriptor of its own - so each one is given one: `UnixStream::
@@ -285,6 +286,20 @@ pub struct Session {
     finished: Arc<AtomicBool>,
 }
 
+/// One server's group policy, which is the engine's `isSingleMode`/`isPoolMode` pair.
+///
+/// `-[DLWMuxSessionGroup addSession:]` reads both in one expression: in single mode the group keeps
+/// one session and replaces it, and otherwise it puts the new one in its ordered map
+/// (`setObject:forKey:tail:`), where the `tail` argument *is* `isPoolMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// `isSingleMode`: one session, no map, no group ids - a replacement rather than an addition.
+    Single,
+    /// The map, with `isPoolMode` deciding where a new session goes: the tail of a pool (so the
+    /// oldest is picked next) or the head of a plain group (so the newest is).
+    Group { pool: bool },
+}
+
 /// One engine for one server: the stream-id counter and the sessions that can be reused.
 pub struct Pool {
     /// Which server this pool belongs to - the group's key, which is `server.uuid` in the engine.
@@ -292,25 +307,39 @@ pub struct Pool {
     /// The manager's `nextStreamId`: a `u16` from 1, **not** per session, because the peer's dictionary
     /// of streams is keyed by it and two sessions of one server must not hand out the same id.
     next: Mutex<u32>,
+    /// The group's sessions **in the order it prefers them**: the front is picked first, which is what
+    /// makes [`Mode::Group::pool`] mean "the oldest goes first" without a second data structure.
     sessions: Mutex<Vec<Arc<Session>>>,
     /// Streams one session may carry before a new one is made, which is `maxReuseTimes`. Zero is no
     /// limit, which is what a group without a reuse policy has.
     max_reuse: u32,
+    mode: Mode,
 }
 
 impl Pool {
     pub fn new(key: &str) -> Pool {
-        Pool::with_reuse(key, 0)
+        Pool::with_mode(key, Mode::Group { pool: false }, 0)
     }
 
     /// A pool whose sessions are replaced after `max_reuse` streams each, or never when it is zero.
     pub fn with_reuse(key: &str, max_reuse: u32) -> Pool {
+        Pool::with_mode(key, Mode::Group { pool: false }, max_reuse)
+    }
+
+    /// A pool with the group policy spelled out, which is what a server that asks for one gets.
+    pub fn with_mode(key: &str, mode: Mode, max_reuse: u32) -> Pool {
         Pool {
             key: key.to_string(),
             next: Mutex::new(1),
             sessions: Mutex::new(Vec::new()),
             max_reuse,
+            mode,
         }
+    }
+
+    /// This pool's group policy.
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     pub fn key(&self) -> &str {
@@ -328,15 +357,79 @@ impl Pool {
         id
     }
 
-    /// The sessions that have room, newest first, so a stream joins one that is already going.
+    /// The sessions that have room, in the group's preference order: the front is tried first.
     fn candidates(&self) -> Vec<Arc<Session>> {
         let guard = self.sessions.lock().expect("the sessions");
-        guard
+        let mut out: Vec<Arc<Session>> = guard
             .iter()
-            .rev()
             .filter(|s| !s.finished.load(Ordering::Acquire))
             .filter(|s| self.max_reuse == 0 || s.stream_count() < self.max_reuse)
             .cloned()
+            .collect();
+        // Single mode holds one session, so there is never more than one to try.
+        if self.mode == Mode::Single {
+            out.truncate(1);
+        }
+        out
+    }
+
+    /// Take a session that was just made into the group, which is `-addSession:`: it prunes what has
+    /// ended, then puts the new session where this mode says.
+    fn admit(&self, session: Arc<Session>) {
+        let mut sessions = self.sessions.lock().expect("the sessions");
+        sessions.retain(|s| !s.finished.load(Ordering::Acquire));
+        match self.mode {
+            // One session's slot, so the new one takes it. The old one is only ended here if it had
+            // already gone: a session with live streams is left to its streams rather than cut off.
+            Mode::Single => {
+                for old in sessions.drain(..) {
+                    if old.finished.load(Ordering::Acquire) {
+                        old.close();
+                    }
+                }
+                sessions.push(session);
+            }
+            Mode::Group { pool: true } => sessions.push(session),
+            Mode::Group { pool: false } => sessions.insert(0, session),
+        }
+    }
+
+    /// Move a session to the front of the order after a stream joined it, which is
+    /// `-[DLWMuxSessionGroup bringSessionToHead:]` - and it is skipped in single mode, where the
+    /// engine has no map to move anything in.
+    fn prefer(&self, session: &Arc<Session>) {
+        if self.mode == Mode::Single {
+            return;
+        }
+        let mut sessions = self.sessions.lock().expect("the sessions");
+        if let Some(at) = sessions.iter().position(|s| Arc::ptr_eq(s, session)) {
+            let used = sessions.remove(at);
+            sessions.insert(0, used);
+        }
+    }
+
+    /// Drop a session from the group, saying whether it was there. This is what an idle sweep and a
+    /// session that ended both bottom out in.
+    fn forget(&self, session: &Arc<Session>) -> bool {
+        let mut sessions = self.sessions.lock().expect("the sessions");
+        match sessions.iter().position(|s| Arc::ptr_eq(s, session)) {
+            Some(at) => {
+                sessions.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The order the group would try its sessions in, for a test that needs to see it - the engine's
+    /// map is keyed by a group id and has no other observable.
+    #[cfg(test)]
+    fn order(&self) -> Vec<usize> {
+        self.sessions
+            .lock()
+            .expect("the sessions")
+            .iter()
+            .map(|s| Arc::as_ptr(s) as usize)
             .collect()
     }
 
@@ -354,7 +447,10 @@ impl Pool {
         for session in self.candidates() {
             let id = self.take_stream_id();
             match session.open_with_id(id, &data) {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    self.prefer(&session);
+                    return Ok(stream);
+                }
                 // The session died between the filter and here, or the id was already in flight: try
                 // the next, and make a new session when there is none left.
                 Err(_) => continue,
@@ -363,17 +459,19 @@ impl Pool {
         let session = Session::spawn(outer()?)?;
         let id = self.take_stream_id();
         let stream = session.open_with_id(id, &data)?;
-        let mut sessions = self.sessions.lock().expect("the sessions");
-        sessions.retain(|s| !s.finished.load(Ordering::Acquire));
-        sessions.push(session);
+        self.admit(session);
         Ok(stream)
     }
 
     /// How many sessions are alive, for a caller that reports the pool rather than guessing at it.
     pub fn live_sessions(&self) -> usize {
-        let mut sessions = self.sessions.lock().expect("the sessions");
-        sessions.retain(|s| !s.finished.load(Ordering::Acquire));
-        sessions.len()
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().expect("the sessions").clone();
+        for session in &sessions {
+            if session.finished.load(Ordering::Acquire) {
+                self.forget(session);
+            }
+        }
+        self.sessions.lock().expect("the sessions").len()
     }
 
     /// Drop every session, which ends the node connections under them.
@@ -1272,6 +1370,46 @@ mod tests {
             client.queued_bytes() <= QUEUE_LIMIT + MAX_PAYLOAD,
             "and the session stayed inside the window it applies to the peer"
         );
+    }
+
+    /// The engine's `isPoolMode` decides *where a session that was just made goes*, and
+    /// `bringSessionToHead:` decides where a session that was just used goes. Both are one line in the
+    /// group, and both are all a caller can see of its order.
+    #[test]
+    fn a_new_session_goes_to_the_tail_of_a_pool_and_the_head_of_a_group() {
+        let (a, b) = sessions();
+        let at = |s: &Arc<Session>| Arc::as_ptr(s) as usize;
+
+        // A plain group: the newest is preferred, which is what this module did before either mode
+        // existed - and what putting a new session at the head buys.
+        let group = Pool::with_mode("a node", Mode::Group { pool: false }, 0);
+        group.admit(Arc::clone(&a));
+        group.admit(Arc::clone(&b));
+        assert_eq!(group.order(), vec![at(&b), at(&a)], "the newest is first");
+
+        // A pool: the oldest is preferred, so its sessions fill in the order they were made.
+        let pool = Pool::with_mode("a node", Mode::Group { pool: true }, 0);
+        pool.admit(Arc::clone(&a));
+        pool.admit(Arc::clone(&b));
+        assert_eq!(pool.order(), vec![at(&a), at(&b)], "the oldest is first");
+
+        // Using one moves it to the front of either order.
+        pool.prefer(&b);
+        assert_eq!(pool.order(), vec![at(&b), at(&a)]);
+        group.prefer(&a);
+        assert_eq!(group.order(), vec![at(&a), at(&b)]);
+
+        // Single mode has one slot: a second session replaces the first rather than joining an order.
+        let single = Pool::with_mode("a node", Mode::Single, 0);
+        single.admit(Arc::clone(&a));
+        single.admit(Arc::clone(&b));
+        assert_eq!(single.order(), vec![at(&b)]);
+        single.prefer(&b);
+        assert_eq!(single.order(), vec![at(&b)], "there is no order to move in");
+        assert!(single.forget(&b));
+        assert!(!single.forget(&b), "and it is gone only once");
+        assert_eq!(single.mode(), Mode::Single);
+        assert_eq!(group.mode(), Mode::Group { pool: false });
     }
 
     /// The reason a pool exists: the second stream costs no dial, and the reuse limit is what makes a
