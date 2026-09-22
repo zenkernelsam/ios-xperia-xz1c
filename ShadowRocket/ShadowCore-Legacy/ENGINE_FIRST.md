@@ -51,12 +51,17 @@ DNS 设备与传输）、`group.rs`、`control.rs`、`usage.rs`、`lua.rs`（引
   以及 seed→convId——四者在协议里都是配置打开的可选项，默认关闭，所以默认路径与引擎一致。
 - 纯 RFC 传输（`tls.rs`/`ws.rs`/`h2.rs`/`quic.rs`）：语义来自 RFC，引擎只贡献配置形状 ✅ 不需回炉。
 
-**对端优先 ⚠️（仍待回炉）**：
-- `mux_session.rs` / `kcp.rs`：自研/smux 形状，引擎的 mux 契约未逐条取证。**回炉动作**：取
-  `-[DLWMuxSession …]`（`DLWMuxManager_sharedInstance`、`DLWMuxSession_sessionWithDelegate:…`、
-  `isSingleMux`/`usesNativeMuxForServer`/`generateMuxData`）的判定，再决定是否对齐。
-- `kcp.rs` 还欠与 `mkcp.rs` 的关系交代：引擎的 smux-over-KCP 走的是 kcptun 那一套，而 `mkcp.rs` 是
-  v2ray 的——两者不能互通，这是已知且已写在 `mkcp_conn.rs` 顶部的事实。
+**已回炉 ✅（2026-09-22，第二批）——结论：语义不必改，缺的是能力与接线**：
+- `mux_session.rs` / `kcp.rs`：算法语义**本来就是引擎那一个**（`kcp.rs` 顶部自己写着引擎链的是 `ikcp`，
+  这里是同一算法的移植），所以没有「语义对不上」要改。真正的事有两件：
+  ① **可达性**：`kcp::`/`mux_session::` 在 `src/` 里**除自身没有任何调用者**（grep 到的 `mkcp::` 是另一个
+  模块），即这条 smux-over-KCP 路目前只有测试能走 —— 与 `mux_pool` 的空闲清理同属「门禁绿 ≠ 功能可达」；
+  ② **缺的层**：`kcp.rs` 自己声明缺块密码（引擎的 `crypt`/`key`，默认 aes）与 FEC，而引擎确实有
+  （`ReedSolomon` + `FEC::New/Input(fecPacket&)/MarkData/MarkFEC`），Xray 也有 —— 这两层落地前，
+  这条路不与引擎/native mux 互通。
+- 引擎侧的 mux 契约已按 `-[DLWMuxSessionGroup initWithServer:manager:]` 取完并落地：
+  `isSingleMode = [server isSingleMux]`、`isPoolMode` 仅 `AnyTLS`/`Snell`、空闲选项串取
+  `[server keepalive]`、`startIdleCleanupWithQueue:` 是重复定时器 + 对 group 弱引用。
 
 **回炉的门槛**：只有当引擎的语义与现实现对不上（线格式、顺序、判定、常数）才改代码；仅仅是「手法
 不同」的不动——那正是准则第 3 条允许的。
