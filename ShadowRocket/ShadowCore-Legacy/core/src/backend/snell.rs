@@ -13,11 +13,13 @@
 //!   v4/v5/v6 and no more), so a node that does not say which version it speaks is refused instead of
 //!   guessed at. `proto=4` and `proto=5` are the ones that work, and v5 is the one with a peer;
 //! - `proto=6`: its records are shaped by a profile this kernel has not taken apart yet;
-//! - `obfs=http`/`obfs=tls`: the obfuscation in front of the records;
 //! - `mux=1`: the engine turns the record layer *off* for a mux node, which is not sing-box's reuse
 //!   and is not something this kernel speaks either way;
 //! - UDP (the `0x06` command) and TLS: Snell has its own obfuscation, and a node that asks for TLS on
 //!   top is asking for a layer the protocol does not have.
+//!
+//! `obfs=http` and `obfs=tls` *are* here (`snell_obfs`), as a wrapper under this one; a mode that is
+//! neither is refused, because only those two exist.
 //!
 //! The peer this was written against is sing-box 1.14.1's `snell` inbound (version 5, no obfs), which
 //! is what `scripts/interop.sh`'s snell section runs.
@@ -27,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::front::Front;
+use super::snell_obfs::{self, Obfs};
 use super::{Backend, Server};
 use crate::io_util::{Stream, TcpStreamBox};
 use crate::snell;
@@ -47,6 +50,8 @@ pub struct Snell {
     front: Option<Front>,
     /// The version the node was configured with, already checked against [`SUPPORTED_VERSIONS`].
     version: u8,
+    /// The obfuscation the node asked for, if any: a wrapper under this layer, applied in `dial`.
+    obfs: Option<snell_obfs::Mode>,
 }
 
 /// The version a node asks for, as the engine reads it: `proto` is a *string*, and the reference
@@ -94,18 +99,14 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
                 .to_string(),
         );
     }
-    let obfs = srv.obfs.trim().to_ascii_lowercase();
-    if !obfs.is_empty() && obfs != "none" {
-        return Err(format!(
-            "Snell obfs={obfs} is not implemented: only the un-obfuscated records are here"
-        ));
-    }
+    let obfs = snell_obfs::mode_of(srv)?;
     Ok(Box::new(Snell {
         host: srv.host.clone(),
         port: srv.port,
         password: srv.password.clone(),
         front: srv.front.clone(),
         version,
+        obfs,
     }))
 }
 
@@ -124,7 +125,13 @@ impl Backend for Snell {
         // rather than holding the caller until the operating system gives up.
         stream.set_read_timeout(Some(timeout)).ok();
         stream.set_write_timeout(Some(timeout)).ok();
-        let mut transport: Box<dyn Stream> = Box::new(TcpStreamBox(stream));
+        // The obfuscation, when the node asked for one. It wraps the transport rather than being a
+        // layer of its own: the salt and every record travel *inside* it, which is the order the
+        // reference client builds too.
+        let mut transport: Box<dyn Stream> = match &self.obfs {
+            Some(mode) => Box::new(Obfs::new(Box::new(TcpStreamBox(stream)), mode.clone())),
+            None => Box::new(TcpStreamBox(stream)),
+        };
 
         // The handshake is one record: a fresh salt, the key derived from it, and the request behind
         // the connection's padding. It goes out blocking - there is nobody to poll yet - and the
@@ -538,8 +545,14 @@ mod tests {
         mux.mux = true;
         assert!(super::new(&mux).is_err(), "mux is not the record layer");
         let mut obfs = node("5", "psk");
-        obfs.obfs = "tls".into();
-        assert!(super::new(&obfs).is_err(), "obfs sits above this layer");
+        obfs.obfs = "http".into();
+        assert!(super::new(&obfs).is_ok(), "http obfs is here");
+        let mut tls_obfs = node("5", "psk");
+        tls_obfs.obfs = "tls".into();
+        assert!(super::new(&tls_obfs).is_ok(), "and so is the tls one");
+        let mut wrong = node("5", "psk");
+        wrong.obfs = "quic".into();
+        assert!(super::new(&wrong).is_err(), "but there are only two modes");
         let mut kcp = node("5", "psk");
         kcp.kcp = true;
         assert!(super::new(&kcp).is_err(), "mKCP is a transport, not this");
@@ -717,12 +730,15 @@ mod tests {
         let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("set the origin address");
         let (host, port) = addr.split_once(':').expect("host:port");
 
+        // The harness runs this per obfs mode; the plain one is the default.
+        let obfs = std::env::var("SHADOWCORE_SNELL_OBFS").unwrap_or_else(|_| "none".to_string());
         let backend = super::new(&Server {
             kind: "Snell".into(),
             host: host.into(),
             port: port.parse().expect("port"),
             password: psk,
             proto: "5".into(),
+            obfs,
             ..Server::default()
         })
         .expect("the backend builds");

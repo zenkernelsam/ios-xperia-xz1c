@@ -20,6 +20,8 @@ pub mod mkcp;
 #[cfg(unix)]
 pub mod mux;
 pub mod snell;
+/// Snell's obfuscation (`obfs=http|tls`), which is a transport wrapper rather than a record layer.
+pub(crate) mod snell_obfs;
 pub mod socks5;
 pub mod ss;
 pub mod trojan;

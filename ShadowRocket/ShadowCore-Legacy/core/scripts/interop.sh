@@ -415,35 +415,39 @@ fi
 # `backend/snell.rs` speaks the record layer of `snell.rs`, and its unit tests drive a node written
 # in this repository - which is one author reading the same notes twice. What settles whether two
 # implementations of these records are the *same* records is a node nobody here wrote: sing-box's
-# `snell` inbound, version 5, no obfs. Nothing in this crate links or imports it; it is a peer, the
-# way Xray is the peer for mKCP.
-echo "[interop] === snell (peer: sing-box) ==="
+# `snell` inbound, version 5, once per obfuscation mode - the plain records, the WebSocket upgrade and
+# the TLS handshake. Nothing in this crate links or imports it; it is a peer, the way Xray is the peer
+# for mKCP.
 if command -v sing-box >/dev/null; then
-  SPORT=$(freeport)
-  SPSK="shadowcore-interop"
-  printf '{"log":{"level":"error"},"inbounds":[{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":%s,"version":5,"psk":"%s","obfs_mode":"none"}],"outbounds":[{"type":"direct"}]}\n' \
-    "$SPORT" "$SPSK" > "$TMP/sb-snell.json"
-  sing-box run -c "$TMP/sb-snell.json" >"$TMP/sb-snell.log" 2>&1 & SBPID=$!
-  # A TCP inbound, so a connect is what says it is up.
-  if wait_port "$SPORT"; then
-    if env SHADOWCORE_SNELL_INTEROP="127.0.0.1:$SPORT" SHADOWCORE_SNELL_PSK="$SPSK" \
-           SHADOWCORE_INTEROP_MARK="SHADOWCORE_SS_OK" \
-           SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
-           cargo test --quiet -- --ignored --nocapture snell_carries \
-             >"$TMP/snell-test.log" 2>&1; then
-      grep -E '^test result' "$TMP/snell-test.log" | sed 's/^/  /' || true
-      echo "  PASS: two requests went up over Snell and both bodies came back"
+  for SOBFS in none http tls; do
+    echo "[interop] === snell obfs $SOBFS (peer: sing-box) ==="
+    SPORT=$(freeport)
+    SPSK="shadowcore-interop"
+    printf '{"log":{"level":"error"},"inbounds":[{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":%s,"version":5,"psk":"%s","obfs_mode":"%s"}],"outbounds":[{"type":"direct"}]}\n' \
+      "$SPORT" "$SPSK" "$SOBFS" > "$TMP/sb-snell.json"
+    sing-box run -c "$TMP/sb-snell.json" >"$TMP/sb-snell.log" 2>&1 & SBPID=$!
+    # A TCP inbound, so a connect is what says it is up.
+    if wait_port "$SPORT"; then
+      if env SHADOWCORE_SNELL_INTEROP="127.0.0.1:$SPORT" SHADOWCORE_SNELL_PSK="$SPSK" \
+             SHADOWCORE_SNELL_OBFS="$SOBFS" \
+             SHADOWCORE_INTEROP_MARK="SHADOWCORE_SS_OK" \
+             SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+             cargo test --quiet -- --ignored --nocapture snell_carries \
+               >"$TMP/snell-test.log" 2>&1; then
+        grep -E '^test result' "$TMP/snell-test.log" | sed 's/^/  /' || true
+        echo "  PASS: two requests went up over Snell ($SOBFS) and both bodies came back"
+      else
+        echo "  FAIL: Snell ($SOBFS) against sing-box"
+        cat "$TMP/snell-test.log" "$TMP/sb-snell.log"
+        fail=1
+      fi
     else
-      echo "  FAIL: Snell against sing-box"
-      cat "$TMP/snell-test.log" "$TMP/sb-snell.log"
+      echo "  FAIL: the sing-box snell inbound ($SOBFS) did not start"
+      tail -5 "$TMP/sb-snell.log"
       fail=1
     fi
-  else
-    echo "  FAIL: the sing-box snell inbound did not start"
-    tail -5 "$TMP/sb-snell.log"
-    fail=1
-  fi
-  kill $SBPID 2>/dev/null; SBPID=
+    kill $SBPID 2>/dev/null; SBPID=
+  done
 else
   echo "  SKIP: sing-box is not installed - Snell interop is NOT verified"
 fi
