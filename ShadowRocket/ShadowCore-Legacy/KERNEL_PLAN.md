@@ -5,6 +5,11 @@
 > 依据：`../analysis/PORT_SPEC.md`（尤其 §2.4/§2.8/§4.10）与 `../analysis/PORT_CHECKLIST.md`。
 > 策略：**先把地基做到最好，再上上层协议**。本文只描述决策与验收，不含实现。
 
+> **实现准则（硬性，用户写死）**：**引擎优先**。语义来源是 PacketTunnel（Shadowrocket 引擎）：
+> 先用 IDA Pro MCP（`py_val`/`decompile`）与语料 `analysis/.ida-mcp/raw/` 把引擎的源码学明白，
+> 再用我们认为更好的手法实现；**对端（Xray/sing-box/Go 节点）只作互通证据**。允许在实现手法上
+> 改进，不允许在未取证时改语义。规则全文、固定流程与「机制/模块逐项对账」在 `ENGINE_FIRST.md`。
+
 > **滚动账（2026-09-22）：Snell 的记录层已落地。** `src/snell.rs` 是 v4/v5 共用的同一条记录层
 > （AEAD 记录 + 成帧包络 + padding 的置位密度伪装），契约由两侧逐字节对出来：引擎的
 > `-DLWSnellBackend backendHandshake`/`sub_100157E34`/`sub_100157C30`，与独立实现
@@ -14,8 +19,17 @@
 > **接线已落地**：`backend/` 下的 `snell.rs`（`Stream` + `Server.proto`（`4|5`））、`backend/` 下的
 > `snell_obfs.rs`（`obfs=http|tls`，传输层包裹：WebSocket 升级 / 假 ClientHello）+ 注册表那一行；
 > `scripts/interop.sh` 的 Snell 段对 sing-box 1.14.1 的 snell v5 入站**按三种 obfs 模式各跑一轮**，
-> 全部通过（`snell_carries_a_body_both_ways_through_a_node`）。仍按名拒的：`proto=1`（参考实现自己的默认值）、
-> `proto=6`、`mux=1`、mKCP、TLS——每一条都是本内核没有的一层。取证见 `SUPER_HANDOVER.md` §8b-53。
+> 全部通过（`snell_carries_a_body_both_ways_through_a_node`）。
+>
+> **滚动账（2）：Snell v6。** `src/snell_v6.rs` 是 v6 记录层里**不塑形**的两种模式（`unshaped`：salt +
+> 密封头 + 载荷，长度域可用满 0xffff；`unsafe-raw`：明文头 + 明文载荷、无密钥），接线用 `Server.v6_mode`
+> 加 `backend/snell.rs` 里的 `Seal`/`Open` 两个枚举（流不再知道自己跑在哪一版上）。
+> **引擎优先的取证已做完**（IDA：`sub_1001585CC` 的上下文布局、BLAKE2b 的 24 字节 seed、`sub_10015A1EC`/
+> `sub_10015A34C` 的 splitmix64 常数、7 个命名空间、salt 洗牌与掩码、三种 mix 规则、7 字节头），
+> 与 `sing-snell/snellv6` 的逐常数对照表在 `ENGINE_FIRST.md` §4。
+> 仍按名拒的：`proto=1`、v6 的 **`default`（shaped）**、`mux=1`、mKCP、TLS——其中 shaped 是下一格，
+> 按引擎的形状做（随机字节填充 + 固定 0x3FFF 分帧，而不是 sing-box 后来加的 generator/递增），
+> 理由写在 `ENGINE_FIRST.md`。取证见 `SUPER_HANDOVER.md` §8b-53。
 
 ## 0. Fidelity 口径
 - 可达成：架构等价 + 线协议互通 + 性能特征对齐。
