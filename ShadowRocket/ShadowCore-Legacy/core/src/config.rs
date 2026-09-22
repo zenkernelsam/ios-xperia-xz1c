@@ -942,6 +942,7 @@ mod tests {
                     port: 443,
                     user: String::new(),
                     password: "pw".into(),
+                    proto: String::new(),
                     method: String::new(),
                     forward: true,
                     tls: false,

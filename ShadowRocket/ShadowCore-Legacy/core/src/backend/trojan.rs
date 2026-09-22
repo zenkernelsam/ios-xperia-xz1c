@@ -160,6 +160,7 @@ mod tests {
             port,
             user: String::new(),
             password: "shadowcore-trojan".into(),
+            proto: String::new(),
             method: String::new(),
             forward: false,
             tls: false,

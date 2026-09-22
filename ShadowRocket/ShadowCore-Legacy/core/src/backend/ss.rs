@@ -639,6 +639,7 @@ mod tests {
             user: String::new(),
             password: "shadowcore-interop".into(),
             // The script runs this per cipher family.
+            proto: String::new(),
             method: std::env::var("SHADOWCORE_SS_METHOD").unwrap_or_else(|_| "aes-256-gcm".into()),
             forward: false,
             tls: false,

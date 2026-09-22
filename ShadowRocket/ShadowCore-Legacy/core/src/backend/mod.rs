@@ -19,6 +19,7 @@ pub mod mkcp;
 /// The mux backend: one node connection, every flow a stream on it (`DLWServer mux`, `mux_pool`).
 #[cfg(unix)]
 pub mod mux;
+pub mod snell;
 pub mod socks5;
 pub mod ss;
 pub mod trojan;
@@ -55,6 +56,12 @@ pub struct Server {
     pub user: String,
     #[serde(default)]
     pub password: String,
+    /// The version a node speaks where the protocol has several (`proto=`, as the engine's own client
+    /// reads it: a *string*, and it defaults to `"1"` for Snell). Empty means the node said nothing,
+    /// which a backend whose versions are not interchangeable has to refuse rather than guess - Snell's
+    /// v1-v3 path is a different cipher stack from v4's, and `backend::snell` says so by name.
+    #[serde(default)]
+    pub proto: String,
     #[serde(default)]
     pub method: String,
     /// Route through this node's own outbound, i.e. chain instead of direct.
@@ -126,11 +133,9 @@ pub struct Server {
     /// Whether every flow through this node is a stream on one shared mux connection (`mux=`, the
     /// engine's `-[DLWServer mux]`).
     ///
-    /// The engine reads it in `-[DLWServer supportsMux]`, and the branch that matters here is the one
-    /// that turns this flag on: with it set, every type except a `Snell` with `proto == 2` reports the
-    /// capability, so what a mux node is refused for is not support but *this kernel not having the
-    /// head for it* - see `mux::supports_mux`. The two fields that corner needs (`xtls`, `proto`) are
-    /// not fields this kernel's node carries, which is why the refusal is stated per type here.
+    /// How a mux node is reached, and which types report the capability: a `Snell` whose `proto` is 2
+    /// without `xtls` is the one the engine excludes, and `xtls` is not a field this kernel's node
+    /// carries, so the refusal is stated per type here instead.
     #[serde(default)]
     pub mux: bool,
     /// Whether this node is reached over mKCP (`kcp=1`, Xray's `network: "kcp"`).
@@ -152,6 +157,7 @@ impl Default for Server {
             port: 0,
             user: String::new(),
             password: String::new(),
+            proto: String::new(),
             method: String::new(),
             forward: false,
             tls: false,
@@ -327,7 +333,7 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "Snell",
         class: "DLWSnellBackend",
-        build: None,
+        build: Some(snell::new),
     },
     Entry {
         kind: "Relay",
@@ -588,7 +594,7 @@ mod tests {
 
         let unknown = r.build(&srv("Nonesuch")).err().expect("unknown type");
         assert!(unknown.contains("not supported"), "got: {unknown}");
-        let pending = r.build(&srv("Snell")).err().expect("pending type");
+        let pending = r.build(&srv("Mieru")).err().expect("pending type");
         assert!(pending.contains("not implemented"), "got: {pending}");
     }
 

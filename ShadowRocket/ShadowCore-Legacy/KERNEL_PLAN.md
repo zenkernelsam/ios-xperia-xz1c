@@ -11,8 +11,10 @@
 > `github.com/sagernet/sing-snell`；KDF 用 **Argon2id(psk, salt, 3, 8 KiB, 1)**，AEAD 用 AES-128-GCM，
 > 对端选本机 **sing-box 1.14.1 的 `snell` 入站**（`sing-box check` 已验）。四个向量（key/header/body/request）
 > 由独立的 `scripts/snell-peer`（Go 标准库 + 官方 `golang.org/x/crypto/argon2`，不导入 sing-snell）钉住。
-> **接线（`backend/` 下的 `snell.rs` + `proto=` 键 + interop 段）是下一格**；取证与验收在
-> `SUPER_HANDOVER.md` §8b-53（该节未随本次提交落地：同一份文件上还有另一个会话的在途编辑）。
+> **接线已落地**：`backend/` 下的 `snell.rs`（`Stream` + `Server.proto`（`4|5`））+ 注册表那一行 + 
+> `scripts/interop.sh` 的 `=== snell (peer: sing-box) ===`；对端是 sing-box 1.14.1 的 snell v5 入站，
+> 两轮整机通过（`snell_carries_a_body_both_ways_through_a_node`）。仍按名拒的：`proto=1`（参考实现自己的默认值）、
+> `proto=6`、`obfs=http|tls`、`mux=1`、mKCP、TLS——每一条都是本内核没有的一层。取证见 `SUPER_HANDOVER.md` §8b-53。
 
 ## 0. Fidelity 口径
 - 可达成：架构等价 + 线协议互通 + 性能特征对齐。
