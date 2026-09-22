@@ -55,6 +55,9 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
+	apis "github.com/SUDOKU-ASCII/sudoku/apis"
+	"github.com/SUDOKU-ASCII/sudoku/pkg/connutil"
+	sudokuobfs "github.com/SUDOKU-ASCII/sudoku/pkg/obfs/sudoku"
 	awgconn "github.com/amnezia-vpn/amneziawg-go/conn"
 	awgdevice "github.com/amnezia-vpn/amneziawg-go/device"
 	awgnetstack "github.com/amnezia-vpn/amneziawg-go/tun/netstack"
@@ -2254,6 +2257,17 @@ func main() {
 	masqueH2 := false
 	masqueIP := "10.66.0.1"
 	masqueDNS := ""
+	sudokuMode := false
+	sudokuMux := false
+	sudokuKey := "sudoku-interop-key"
+	sudokuMethod := "chacha20-poly1305"
+	sudokuTable := "prefer_entropy"
+	sudokuCustom := ""
+	sudokuPure := true
+	sudokuMask := "off"
+	sudokuPathRoot := ""
+	sudokuPadMin := 10
+	sudokuPadMax := 30
 	tlsCertPath := ""
 	args := os.Args[1:]
 	// Standalone certificate mint: `-mint-cert host cert.pem key.pem ca.der`
@@ -2501,6 +2515,80 @@ func main() {
 			}
 			masqueDNS = args[1]
 			args = args[1:]
+		case "-sudoku":
+			sudokuMode = true
+		case "-sudoku-mux":
+			sudokuMux = true
+		case "-sudoku-key":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-sudoku-key needs a value")
+				os.Exit(2)
+			}
+			sudokuKey = args[1]
+			args = args[1:]
+		case "-sudoku-method":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-sudoku-method needs a value")
+				os.Exit(2)
+			}
+			sudokuMethod = args[1]
+			args = args[1:]
+		case "-sudoku-table":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-sudoku-table needs a value")
+				os.Exit(2)
+			}
+			sudokuTable = args[1]
+			args = args[1:]
+		case "-sudoku-custom":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-sudoku-custom needs a value")
+				os.Exit(2)
+			}
+			sudokuCustom = args[1]
+			args = args[1:]
+		case "-sudoku-pure":
+			sudokuPure = true
+		case "-sudoku-packed":
+			sudokuPure = false
+		case "-sudoku-mask":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-sudoku-mask needs a value")
+				os.Exit(2)
+			}
+			sudokuMask = args[1]
+			args = args[1:]
+		case "-sudoku-pathroot":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-sudoku-pathroot needs a value")
+				os.Exit(2)
+			}
+			sudokuPathRoot = args[1]
+			args = args[1:]
+		case "-sudoku-padmin":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-sudoku-padmin needs a value")
+				os.Exit(2)
+			}
+			n, err := strconv.Atoi(args[1])
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "-sudoku-padmin needs an integer")
+				os.Exit(2)
+			}
+			sudokuPadMin = n
+			args = args[1:]
+		case "-sudoku-padmax":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-sudoku-padmax needs a value")
+				os.Exit(2)
+			}
+			n, err := strconv.Atoi(args[1])
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "-sudoku-padmax needs an integer")
+				os.Exit(2)
+			}
+			sudokuPadMax = n
+			args = args[1:]
 		case "-eof":
 			eof = true
 		case "-first-record-len":
@@ -2632,6 +2720,28 @@ func main() {
 	}
 	if masqueH2 {
 		if err := serveMasqueH2(args[0], masqueIP, masqueDNS); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if sudokuMode || sudokuMux {
+		scfg, err := sudokuPeerConfig(sudokuPeerOpts{
+			key:      sudokuKey,
+			method:   sudokuMethod,
+			table:    sudokuTable,
+			custom:   sudokuCustom,
+			pure:     sudokuPure,
+			mask:     sudokuMask,
+			pathRoot: sudokuPathRoot,
+			padMin:   sudokuPadMin,
+			padMax:   sudokuPadMax,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "sudoku:", err)
+			os.Exit(1)
+		}
+		if err := serveSudoku(args[0], scfg, sudokuMux); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -5413,4 +5523,236 @@ func mustPort(s string) int {
 		panic(err)
 	}
 	return n
+}
+
+// --- sudoku ------------------------------------------------------------------
+// The peer is the upstream SUDOKU-ASCII/sudoku server stack (apis +
+// pkg/obfs/sudoku): its own table builder, obfs codec, record layer, KIP and
+// httpmask transports — nothing is shared with the Rust side. Only the
+// post-handshake intent dispatch (KIP type → open/mux/uot) and the
+// SOCKS-style target decode are reimplemented here, because upstream keeps
+// them under internal/.
+
+type sudokuPeerOpts struct {
+	key, method, table, custom, mask, pathRoot string
+	pure                                       bool
+	padMin, padMax                             int
+}
+
+func sudokuPeerConfig(o sudokuPeerOpts) (*apis.ProtocolConfig, error) {
+	cfg := &apis.ProtocolConfig{
+		Key:                     o.key,
+		AEADMethod:              o.method,
+		PaddingMin:              o.padMin,
+		PaddingMax:              o.padMax,
+		EnablePureDownlink:      o.pure,
+		HandshakeTimeoutSeconds: 10,
+		HTTPMaskPathRoot:        o.pathRoot,
+	}
+	if o.custom != "" {
+		var pats []string
+		for _, p := range strings.Split(o.custom, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				pats = append(pats, p)
+			}
+		}
+		ts, err := sudokuobfs.NewTableSet(o.key, o.table, pats)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Tables = ts.Tables
+	} else {
+		cfg.Table = sudokuobfs.NewTable(o.key, o.table)
+		if cfg.Table == nil {
+			return nil, fmt.Errorf("sudoku: bad table mode %q", o.table)
+		}
+	}
+	switch o.mask {
+	case "off", "":
+		cfg.DisableHTTPMask = true
+	case "legacy":
+		// DisableHTTPMask stays false and HTTPMaskMode is not a tunnel
+		// transport, so NewHTTPMaskTunnelServer delegates to
+		// ServerHandshakeAuto, which auto-detects the one-shot header.
+	case "ws", "stream", "poll", "auto":
+		cfg.HTTPMaskMode = o.mask
+	default:
+		return nil, fmt.Errorf("sudoku: unknown -sudoku-mask %q", o.mask)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// sudokuReadKIP parses one KIP control message off a tunnel conn:
+// "kip" ‖ type:u8 ‖ BE16(len) ‖ payload. KeepAlive frames are skipped, like
+// upstream's readFirstSessionMessage. Dispatch glue only — the crypto below
+// it is all upstream.
+func sudokuReadKIP(r io.Reader) (byte, []byte, error) {
+	var hdr [6]byte
+	for {
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return 0, nil, err
+		}
+		if string(hdr[:3]) != "kip" {
+			return 0, nil, fmt.Errorf("sudoku: bad kip magic")
+		}
+		n := int(binary.BigEndian.Uint16(hdr[4:6]))
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return 0, nil, err
+		}
+		if hdr[3] == 0x14 { // KeepAlive
+			continue
+		}
+		return hdr[3], payload, nil
+	}
+}
+
+// sudokuReadAddr decodes a SOCKS5-style address: atyp ‖ addr ‖ BE16(port).
+func sudokuReadAddr(p []byte) (string, error) {
+	if len(p) < 1 {
+		return "", fmt.Errorf("sudoku: short address")
+	}
+	var host string
+	rest := p[1:]
+	switch p[0] {
+	case 1:
+		if len(rest) < 4 {
+			return "", fmt.Errorf("sudoku: short ipv4")
+		}
+		host = net.IP(rest[:4]).String()
+		rest = rest[4:]
+	case 3:
+		if len(rest) < 1 || len(rest) < 1+int(rest[0]) {
+			return "", fmt.Errorf("sudoku: short domain")
+		}
+		host = string(rest[1 : 1+int(rest[0])])
+		rest = rest[1+int(rest[0]):]
+	case 4:
+		if len(rest) < 16 {
+			return "", fmt.Errorf("sudoku: short ipv6")
+		}
+		host = "[" + net.IP(rest[:16]).String() + "]"
+		rest = rest[16:]
+	default:
+		return "", fmt.Errorf("sudoku: bad atyp %d", p[0])
+	}
+	if len(rest) < 2 {
+		return "", fmt.Errorf("sudoku: short port")
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(rest[:2])))), nil
+}
+
+// sudokuProxy is upstream's connutil.PipeConn: each direction CloseWrites
+// its destination and CloseReads its source when it ends, which is what lets
+// a Connection:close exchange terminate the tunnel cleanly.
+func sudokuProxy(tunnel net.Conn, target net.Conn) {
+	connutil.PipeConn(tunnel, target)
+}
+
+func serveSudoku(port string, cfg *apis.ProtocolConfig, muxMode bool) error {
+	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		return err
+	}
+	srv := apis.NewHTTPMaskTunnelServer(cfg)
+	fmt.Printf("sudoku peer listening %s method=%s mask=%s mux=%v\n",
+		port, cfg.AEADMethod, cfg.HTTPMaskMode, muxMode)
+	for {
+		raw, err := ln.Accept()
+		if err != nil {
+			return err
+		}
+		if muxMode {
+			go serveSudokuMuxConn(raw, cfg)
+		} else {
+			go serveSudokuAutoConn(raw, srv)
+		}
+	}
+}
+
+// The non-mux path: HandleConnAuto covers legacy-mask auto-detect and the ws
+// transport, and returns either a TCP target (relay it) or a UoT session.
+func serveSudokuAutoConn(raw net.Conn, srv *apis.HTTPMaskTunnelServer) {
+	conn, target, isUoT, handled, err := srv.HandleConnAuto(raw)
+	if err != nil || !handled || conn == nil {
+		if conn != nil {
+			conn.Close()
+		} else {
+			raw.Close()
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sudoku: %v\n", err)
+		}
+		return
+	}
+	if isUoT {
+		if err := apis.HandleUoT(conn); err != nil {
+			fmt.Fprintf(os.Stderr, "sudoku uot: %v\n", err)
+		}
+		conn.Close()
+		return
+	}
+	up, err := net.DialTimeout("tcp", target, 10*time.Second)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sudoku dial %s: %v\n", target, err)
+		conn.Close()
+		return
+	}
+	sudokuProxy(conn, up)
+}
+
+// The mux path: upstream has no public auto dispatcher for KIPTypeStartMux,
+// so the intent byte is read here (sudokuReadKIP) and the session handed to
+// apis.HandleMuxServer, which decodes each Open's target itself.
+func serveSudokuMuxConn(raw net.Conn, cfg *apis.ProtocolConfig) {
+	conn, _, err := apis.ServerHandshakeFlexible(raw, cfg)
+	if err != nil {
+		raw.Close()
+		fmt.Fprintf(os.Stderr, "sudoku mux handshake: %v\n", err)
+		return
+	}
+	typ, payload, err := sudokuReadKIP(conn)
+	if err != nil {
+		conn.Close()
+		return
+	}
+	switch typ {
+	case 0x11: // KIPTypeStartMux
+		onOpen := func(addr string) {
+			fmt.Fprintf(os.Stderr, "sudoku mux open %s\n", addr)
+		}
+		dial := func(addr string) (net.Conn, error) {
+			c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "sudoku mux dial %s: %v\n", addr, err)
+			}
+			return c, err
+		}
+		if err := apis.HandleMuxWithDialer(conn, onOpen, dial); err != nil {
+			fmt.Fprintf(os.Stderr, "sudoku mux: %v\n", err)
+		}
+		conn.Close()
+	case 0x10: // KIPTypeOpenTCP — a mux-mode peer still serves plain opens.
+		target, err := sudokuReadAddr(payload)
+		if err != nil {
+			conn.Close()
+			return
+		}
+		up, err := net.DialTimeout("tcp", target, 10*time.Second)
+		if err != nil {
+			conn.Close()
+			return
+		}
+		sudokuProxy(conn, up)
+	case 0x12: // KIPTypeStartUoT
+		if err := apis.HandleUoT(conn); err != nil {
+			fmt.Fprintf(os.Stderr, "sudoku uot: %v\n", err)
+		}
+		conn.Close()
+	default:
+		conn.Close()
+	}
 }

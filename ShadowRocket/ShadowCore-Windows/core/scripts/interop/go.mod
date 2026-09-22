@@ -3,6 +3,7 @@ module shadowcore/interop
 go 1.27
 
 require (
+	github.com/SUDOKU-ASCII/sudoku v0.3.8
 	github.com/amnezia-vpn/amneziawg-go v1.0.4
 	github.com/quic-go/quic-go v0.63.0
 	golang.org/x/crypto v0.57.0
@@ -11,11 +12,14 @@ require (
 )
 
 require (
+	filippo.io/edwards25519 v1.2.0 // indirect
+	github.com/coder/websocket v1.8.14 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/tevino/abool v1.2.0 // indirect
 	go.uber.org/atomic v1.11.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
+	golang.org/x/term v0.46.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 	golang.org/x/time v0.9.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect

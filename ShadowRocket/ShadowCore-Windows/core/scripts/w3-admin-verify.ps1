@@ -30,7 +30,10 @@ param(
     [switch]$HarnessSelfTest,   # privilege-free: watchdog/cleanup self-check
     [int]$HarnessTimeoutSec = 3,
     [switch]$DryRun,            # run the elevated body unprivileged, legs stubbed
-    [string]$InjectFault = ''   # 'precondition' | 'hash' | 'child' (DryRun only)
+    [string]$InjectFault = '',  # 'precondition' | 'hash' | 'child' (DryRun only)
+    # 'Name=PnpId;Name=PnpId' - injected adapter list for DryRun preflight
+    # fixtures; keeps the privilege-free path free of real device queries.
+    [string]$FixtureAdapters = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -175,9 +178,38 @@ if ($HarnessSelfTest) {
         }
     }
 
+    # 2c) Preflight fixtures (R011-F01): any pre-existing adapter carrying a
+    #     test name - Wintun or not - must block the run BEFORE legs, DLL
+    #     copy, or windows-env. Fixtures feed the DryRun path so no real
+    #     devices are queried.
+    $blockCases = @(
+        @{ Label = 'pre-existing ShadowCore (wintun)';  Fx = 'ShadowCore=SWD\Wintun\{AAAA-0000}' },
+        @{ Label = 'pre-existing ShadowCore7 (wintun)'; Fx = 'ShadowCore7=SWD\Wintun\{BBBB-1111}' },
+        @{ Label = 'same-name non-wintun';              Fx = 'ShadowCore=ROOT\NET\0009' },
+        @{ Label = 'both names pre-existing';           Fx = 'ShadowCore=ROOT\Wintun\0007;ShadowCore7=SWD\Wintun\{CCCC-2222}' }
+    )
+    foreach ($c in $blockCases) {
+        $blog = Join-Path $out ('selftest-block-{0}.log' -f ($blockCases.IndexOf($c)))
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath `
+            -DryRun -FixtureAdapters $c.Fx *> $blog
+        $code = $LASTEXITCODE
+        $body = Get-Content $blog -Raw
+        if ($code -eq 0) {
+            Write-Host "FAIL: $($c.Label) was not blocked (exit 0)"; $ok = $false
+        }
+        if ($body -notmatch 'BLOCKED') {
+            Write-Host "FAIL: $($c.Label) produced no BLOCKED line"; $ok = $false
+        }
+        if ($body -notmatch 'mutation journal: copy=0 remove=0 env=0 pnp=0 leg=0 devicequery=0') {
+            Write-Host "FAIL: $($c.Label) mutated before blocking"; $ok = $false
+        }
+    }
+
     # 3) Fault injection: every class of try-block failure must exit nonzero
-    #    while the cleanup branch still runs. Each child gets its own log so
-    #    the transcript shows cleanup executing after the failure.
+    #    while the cleanup branch still runs, and a DryRun must leave a
+    #    zeroed mutation journal even when it fails (R011-F02). Each child
+    #    gets its own log so the transcript shows cleanup executing after
+    #    the failure.
     foreach ($fault in 'precondition', 'hash', 'child') {
         $flog = Join-Path $out "selftest-fault-$fault.log"
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath `
@@ -190,16 +222,24 @@ if ($HarnessSelfTest) {
         if ($body -notmatch '-- cleanup --') {
             Write-Host "FAIL: injected '$fault' skipped the cleanup branch"; $ok = $false
         }
+        if ($body -notmatch 'mutation journal: copy=0 remove=0 env=0 pnp=0 leg=0 devicequery=0') {
+            Write-Host "FAIL: injected '$fault' performed a real mutation"; $ok = $false
+        }
     }
 
-    # 4) Happy-path dry run: no fault must end PASS with cleanup still run.
+    # 4) Happy-path dry run: no fault must end PASS with cleanup still run
+    #    and a fully zeroed mutation journal.
     $hlog = Join-Path $out 'selftest-dryrun-clean.log'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -DryRun *> $hlog
     if ($LASTEXITCODE -ne 0) {
         Write-Host "FAIL: clean dry run returned $LASTEXITCODE"; $ok = $false
     }
-    if ((Get-Content $hlog -Raw) -notmatch 'W3-ADMIN: PASS') {
+    $hbody = Get-Content $hlog -Raw
+    if ($hbody -notmatch 'W3-ADMIN: PASS') {
         Write-Host 'FAIL: clean dry run did not print PASS'; $ok = $false
+    }
+    if ($hbody -notmatch 'mutation journal: copy=0 remove=0 env=0 pnp=0 leg=0 devicequery=0') {
+        Write-Host 'FAIL: clean dry run performed a real mutation'; $ok = $false
     }
 
     if ($ok) { Write-Host 'W3-HARNESS-SELFTEST: PASS'; exit 0 }
@@ -244,6 +284,32 @@ $primaryErr = $null
 $beforeIds = @{ ShadowCore = @{}; ShadowCore7 = @{} }
 $beforeTaken = $false
 
+# Mutation journal (R011-F02): every file/env/device/process side effect is
+# counted here. A -DryRun must finish with every counter at zero - the PASS
+# line prints the journal so the harness can assert no call slipped through.
+$Mut = [ordered]@{ Copy = 0; Remove = 0; Env = 0; Pnp = 0; Leg = 0; DeviceQuery = 0 }
+
+# Test-named adapters (ShadowCore/ShadowCore7), whatever the enumerator.
+# -DryRun answers from -FixtureAdapters so the privilege-free plan path
+# performs zero real device queries; the elevated path queries the machine.
+function Get-TestNamedAdapters {
+    if ($DryRun) {
+        $list = @()
+        foreach ($pair in ($FixtureAdapters -split ';')) {
+            if ($pair -match '^\s*([^=]+)=(.*\S)\s*$') {
+                $list += [pscustomobject]@{ Name = $Matches[1].Trim(); PnpId = $Matches[2].Trim() }
+            }
+        }
+        return $list
+    }
+    $list = @()
+    foreach ($n in 'ShadowCore', 'ShadowCore7') {
+        $Mut.DeviceQuery++
+        $list += @(Get-NamedAdapter -Name $n)
+    }
+    return $list
+}
+
 try {
     Write-Host "== W3-001 admin verification$(if ($DryRun) { ' [DRY RUN]' }) =="
     Write-Host "whoami: $(whoami)"
@@ -262,60 +328,86 @@ try {
     Write-Host "sha256  : $hash"
     if ($hash -ne $expected) { throw 'wintun.dll hash mismatch - refusing an unverified DLL' }
 
-    $before = @(Get-AdapterNames)
-    Write-Host "adapters before: $($before -join ', ')"
-
-    # Identity snapshot of the two test-named adapters BEFORE any leg runs.
-    # Cleanup removes only PnPDeviceIDs absent here - a pre-existing adapter
-    # with the same name is never deleted (R010-F01).
-    foreach ($n in 'ShadowCore', 'ShadowCore7') {
-        foreach ($a in (Get-NamedAdapter -Name $n)) {
-            $beforeIds[$n][$a.PnpId] = $true
-            Write-Host "pre-existing ${n}: $($a.PnpId)"
+    # R011-F01 fail-closed preflight: BEFORE the DLL copy, before any leg,
+    # before windows-env - the two test names are queried exactly and ANY
+    # pre-existing adapter (Wintun or not) aborts the run. Nothing under the
+    # machine's control is touched first, so a foreign same-named adapter can
+    # never be opened, reconfigured, or have its traffic redirected. In
+    # -DryRun the answer comes from -FixtureAdapters: zero device queries.
+    $found = @(Get-TestNamedAdapters)
+    if ($found.Count -gt 0) {
+        foreach ($a in $found) {
+            Write-Host "BLOCKED: pre-existing adapter '$($a.Name)' ($($a.PnpId)) - refusing to touch DLL/env/devices"
         }
+        throw "$($found.Count) test-named adapter(s) already exist - remove them before running this verification"
     }
-    $beforeTaken = $true
+    Write-Host 'preflight: no ShadowCore/ShadowCore7 adapter exists - legs may proceed'
 
-    # Leg 1: beside-the-exe deployment shape (default load path). A
-    # pre-existing different DLL is backed up first and restored in finally -
-    # an unknown original is never silently overwritten.
-    Write-Host "`n-- leg 1: -tun-selftest with wintun.dll beside the exe --"
-    if ($dllWasThere) {
-        $existingHash = (Get-FileHash $dllBesideExe -Algorithm SHA256).Hash
-        if ($existingHash -ne $expected) {
-            $dllBackup = "$dllBesideExe.prew3-backup"
-            Copy-Item $dllBesideExe $dllBackup -Force
-            Write-Host "pre-existing beside-exe DLL backed up ($existingHash)"
-        }
-    }
-    Copy-Item $dll $dllBesideExe -Force
-    Remove-Item Env:\SHADOWCORE_WINTUN_DLL -ErrorAction SilentlyContinue
     if ($DryRun) {
-        Write-Host '[dry-run] leg1 stubbed'
-        $r1 = [pscustomobject]@{ Exit = 0; Timeout = $false; Pid = 0 }
+        # Pure plan (R011-F02): no Copy-Item, no env mutation, no
+        # windows-env dot-source, no pnputil, no device queries, no child
+        # processes. The only reads were in-project file hash/existence
+        # checks above; the journal printed in finally proves zero mutations.
+        Write-Host "`n[dry-run] plan only - no file/env/device/process side effects:"
+        Write-Host '  leg1   : copy verified wintun.dll beside the exe; run -tun-selftest'
+        Write-Host '  leg2   : windows-env + SHADOWCORE_WINTUN_DLL; cargo test round-trip'
+        Write-Host '  cleanup: pnputil-remove only PnP IDs this run created; restore DLL/env'
+        if ($InjectFault -eq 'child') { throw 'injected child-start failure' }
     } else {
+        $Mut.DeviceQuery++
+        $before = @(Get-AdapterNames)
+        Write-Host "adapters before: $($before -join ', ')"
+
+        # Identity snapshot of the two test-named adapters BEFORE any leg
+        # runs. Cleanup removes only PnPDeviceIDs absent here - a
+        # pre-existing adapter with the same name is never deleted
+        # (R010-F01). The preflight above already proved there are none, so
+        # this snapshot records the empty baseline.
+        foreach ($n in 'ShadowCore', 'ShadowCore7') {
+            $Mut.DeviceQuery++
+            foreach ($a in (Get-NamedAdapter -Name $n)) {
+                $beforeIds[$n][$a.PnpId] = $true
+                Write-Host "pre-existing ${n}: $($a.PnpId)"
+            }
+        }
+        $beforeTaken = $true
+
+        # Leg 1: beside-the-exe deployment shape (default load path). A
+        # pre-existing different DLL is backed up first and restored in
+        # finally - an unknown original is never silently overwritten.
+        Write-Host "`n-- leg 1: -tun-selftest with wintun.dll beside the exe --"
+        if ($dllWasThere) {
+            $existingHash = (Get-FileHash $dllBesideExe -Algorithm SHA256).Hash
+            if ($existingHash -ne $expected) {
+                $dllBackup = "$dllBesideExe.prew3-backup"
+                $Mut.Copy++
+                Copy-Item $dllBesideExe $dllBackup -Force
+                Write-Host "pre-existing beside-exe DLL backed up ($existingHash)"
+            }
+        }
+        $Mut.Copy++
+        Copy-Item $dll $dllBesideExe -Force
+        $Mut.Env++
+        Remove-Item Env:\SHADOWCORE_WINTUN_DLL -ErrorAction SilentlyContinue
+        $Mut.Leg++
         $r1 = Invoke-Watched -Name 'tun-selftest' -File $exe -CmdArgs @('-tun-selftest') `
             -TimeoutSec 180 -WorkDir $root -LogFile (Join-Path $out 'leg1-selftest.out')
-    }
-    if ($r1.Timeout -or $r1.Exit -ne 0) { $fail++; Write-Host "leg1 FAIL (timeout=$($r1.Timeout) exit=$($r1.Exit))" }
+        if ($r1.Timeout -or $r1.Exit -ne 0) { $fail++; Write-Host "leg1 FAIL (timeout=$($r1.Timeout) exit=$($r1.Exit))" }
 
-    # Leg 2: SHADOWCORE_WINTUN_DLL override + bidirectional ignored test.
-    Write-Host "`n-- leg 2: bidirectional round-trip via cargo test --"
-    . (Join-Path $root 'core\scripts\windows-env.ps1')
-    $env:SHADOWCORE_WINTUN_DLL = $dll
-    $cargo = Join-Path $root '.tools\cargo\bin\cargo.exe'
-    if ($DryRun) {
-        if ($InjectFault -eq 'child') { throw 'injected child-start failure' }
-        Write-Host '[dry-run] leg2 stubbed'
-        $r2 = [pscustomobject]@{ Exit = 0; Timeout = $false; Pid = 0 }
-    } else {
+        # Leg 2: SHADOWCORE_WINTUN_DLL override + bidirectional ignored test.
+        Write-Host "`n-- leg 2: bidirectional round-trip via cargo test --"
+        . (Join-Path $root 'core\scripts\windows-env.ps1')
+        $Mut.Env++
+        $env:SHADOWCORE_WINTUN_DLL = $dll
+        $cargo = Join-Path $root '.tools\cargo\bin\cargo.exe'
+        $Mut.Leg++
         $r2 = Invoke-Watched -Name 'wintun-roundtrip' -File $cargo `
             -CmdArgs @('test', '--quiet', '--', '--ignored',
                        'a_real_wintun_adapter_round_trips_traffic', '--nocapture') `
             -TimeoutSec 600 -WorkDir (Join-Path $root 'core') `
             -LogFile (Join-Path $out 'leg2-roundtrip.out')
+        if ($r2.Timeout -or $r2.Exit -ne 0) { $fail++; Write-Host "leg2 FAIL (timeout=$($r2.Timeout) exit=$($r2.Exit))" }
     }
-    if ($r2.Timeout -or $r2.Exit -ne 0) { $fail++; Write-Host "leg2 FAIL (timeout=$($r2.Timeout) exit=$($r2.Exit))" }
 }
 catch {
     # The primary failure is recorded here; finally can only add cleanup
@@ -328,6 +420,12 @@ catch {
 finally {
     # ---- cleanup always runs, bounded like the legs ------------------------
     Write-Host "`n-- cleanup --"
+    if ($DryRun) {
+        # R011-F02: the plan path performed zero mutations, so cleanup is a
+        # statement, not an action - no adapter queries, no pnputil, no file
+        # or env ops. The journal line below proves it.
+        Write-Host '[dry-run] cleanup is plan-only: nothing was copied, set, or removed'
+    } else {
     try {
         # 1) Remove only the two test-named adapters. wintun 0.14.1 cannot
         #    delete an opened adapter (open() nulls DevInfo, close() removes
@@ -339,6 +437,7 @@ finally {
             Write-Host 'cleanup skipped: pnputil.exe missing'
         } else {
             foreach ($n in 'ShadowCore', 'ShadowCore7') {
+                $Mut.DeviceQuery++
                 $targets = @(Get-NamedAdapter -Name $n)
                 if (-not $targets) { Write-Host "cleanup-${n}: nothing to remove" }
                 foreach ($a in $targets) {
@@ -356,6 +455,7 @@ finally {
                         $fail++
                         continue
                     }
+                    $Mut.Pnp++
                     $rc = Invoke-Watched -Name "remove-$n" -File $pnputil `
                         -CmdArgs @('/remove-device', "`"$($a.PnpId)`"") `
                         -TimeoutSec 60 -WorkDir $root -LogFile (Join-Path $out "cleanup-$n.log")
@@ -372,16 +472,19 @@ finally {
         # 2) Beside-exe DLL: restore a backed-up original byte-for-byte, or
         #    delete the copy only when this run placed it.
         if ($dllBackup -and (Test-Path $dllBackup)) {
+            $Mut.Copy++; $Mut.Remove++
             Copy-Item $dllBackup $dllBesideExe -Force
             Remove-Item $dllBackup -Force
             Write-Host 'restored the pre-existing beside-exe DLL'
         } elseif (-not $dllWasThere -and (Test-Path $dllBesideExe)) {
+            $Mut.Remove++
             Remove-Item $dllBesideExe -Force
             Write-Host 'removed the DLL copy placed beside the exe'
         }
 
         # 3) Restore the env vars this run touched (windows-env.ps1 may have
         #    rewritten PATH for the cargo leg).
+        $Mut.Env++
         if ($null -eq $envBackup) {
             Remove-Item Env:\SHADOWCORE_WINTUN_DLL -ErrorAction SilentlyContinue
         } else {
@@ -390,6 +493,7 @@ finally {
         $env:PATH = $pathBackup
 
         # 4) Adapter diff after cleanup: the test names must be gone.
+        $Mut.DeviceQuery++
         $after = @(Get-AdapterNames)
         Write-Host "adapters after : $($after -join ', ')"
         $leftover = @('ShadowCore', 'ShadowCore7') | Where-Object { $after -contains $_ }
@@ -404,6 +508,13 @@ finally {
         $fail++
         Write-Host "CLEANUP FAILURE: $($_.Exception.Message)"
     }
+    }
+
+    # R011-F02 journal: in -DryRun every counter must be zero - the plan path
+    # makes no file/env/device/process calls at all. In an elevated run the
+    # counts describe exactly what this run touched.
+    Write-Host ("mutation journal: copy={0} remove={1} env={2} pnp={3} leg={4} devicequery={5}" -f
+        $Mut.Copy, $Mut.Remove, $Mut.Env, $Mut.Pnp, $Mut.Leg, $Mut.DeviceQuery)
 
     # The exit code combines primary-leg failure and cleanup failure. An
     # exception in try is already counted via $primaryErr -> $fail++.
