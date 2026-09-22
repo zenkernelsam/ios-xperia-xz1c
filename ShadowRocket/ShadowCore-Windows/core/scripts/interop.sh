@@ -859,6 +859,43 @@ else
 fi
 
 # --- trojan -----------------------------------------------------------------
+# --- masque (cf-connect-ip) --------------------------------------------------
+# Cloudflare-style CONNECT-IP clone: H3 extended CONNECT (:protocol
+# cf-connect-ip, capsule-protocol ?1, ROUTE_ADVERTISEMENT capsule, IP packets
+# in QUIC DATAGRAMs) with an H2 fallback (CONNECT + cf-connect-proto, capsules
+# in DATA). The peer is our own interop-peer -masque / -masque-h2 mode —
+# quic-go http3 / Go http2 + gVisor netstack, a fully independent codebase.
+# The SPKI pin is per-run: the peer generates an ephemeral cert and prints
+# masque-spki= on startup; each leg is handed the pin it was started with.
+echo "[interop-w2] === masque ==="
+MQP1=$(freeport); MQP2=$(freeport)
+spawn "$BIN" -masque -masque-ip 10.66.0.1 -masque-dns-name dns.test "$MQP1" >"$WORK/masque-h3.log" 2>&1
+spawn "$BIN" -masque-h2 -masque-ip 10.66.0.1 -masque-dns-name dns.test "$MQP2" >"$WORK/masque-h2.log" 2>&1
+sleep 1
+MQ_H3_PIN=$(grep -o 'masque-spki=[^ ]*' "$WORK/masque-h3.log" | cut -d= -f2)
+MQ_H2_PIN=$(grep -o 'masque-spki=[^ ]*' "$WORK/masque-h2.log" | cut -d= -f2)
+if [ -n "$MQ_H3_PIN" ] && [ -n "$MQ_H2_PIN" ]; then
+  MQENV=(SHADOWCORE_MASQUE_DNS=10.66.0.1 SHADOWCORE_MASQUE_DNS_NAME=dns.test \
+         MSYS_NO_PATHCONV=1)
+  ENV_OVERRIDES=("${MQENV[@]}" SHADOWCORE_MASQUE_ENDPOINT="127.0.0.1:$MQP1" \
+                 SHADOWCORE_MASQUE_PIN="$MQ_H3_PIN")
+  run_ignored "masque h3 cf-connect-ip tcp vs quic-go" 1 masque_h3_tcp
+  run_ignored "masque h3 ip datagrams (udp echo) vs quic-go" 1 masque_h3_udp
+  run_ignored "masque h3 in-tunnel dns vs quic-go" 1 masque_h3_dns
+  run_ignored "masque h3 wrong spki pin rejected" 1 masque_h3_bad_pin
+  run_ignored "masque h3 dead endpoint fails" 1 masque_h3_dead_endpoint
+  run_ignored "masque h3 8MiB ramp throughput vs quic-go" 1 masque_h3_perf
+  ENV_OVERRIDES=("${MQENV[@]}" SHADOWCORE_MASQUE_H2_ENDPOINT="127.0.0.1:$MQP2" \
+                 SHADOWCORE_MASQUE_PIN="$MQ_H2_PIN")
+  run_ignored "masque h2 cf-connect-ip tcp vs go http2" 1 masque_h2_tcp
+  run_ignored "masque h2 udp capsules vs go http2" 1 masque_h2_udp
+  run_ignored "masque h2 8MiB ramp throughput vs go http2" 1 masque_h2_perf
+else
+  bad "masque: Go peer did not start"; cat "$WORK/masque-h3.log" "$WORK/masque-h2.log" 2>/dev/null
+fi
+killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+
 echo "[interop-w2] === trojan ==="
 TPORT=$(freeport)
 spawn "$BIN" -trojan "$TPORT" >"$WORK/trojan.log" 2>&1

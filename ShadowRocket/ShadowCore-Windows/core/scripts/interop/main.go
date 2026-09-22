@@ -41,7 +41,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -5234,29 +5233,6 @@ type tunDevice interface {
 	Write(buf [][]byte, offset int) (int, error)
 }
 
-// masqueEmit is the packet sink for the live CONNECT-IP session. The shared
-// tun pump dispatches to whatever session registered last; stale conns must
-// never read the tun (a dead reader would steal packets and blackhole them).
-type masqueEmit struct{ f func(pkt []byte) }
-
-var masqueEmitDead = &masqueEmit{}
-
-// masquePumpShared starts the single tun->conn pump; per-conn code calls the
-// returned register to become the sink and must defer the returned unregister.
-func masquePumpShared(tun tunDevice) func(f func(pkt []byte)) func() {
-	var cur atomic.Value
-	cur.Store(masqueEmitDead)
-	go masquePumpTun(tun, func(pkt []byte) {
-		if e, _ := cur.Load().(*masqueEmit); e != nil && e.f != nil {
-			e.f(pkt)
-		}
-	})
-	return func(f func(pkt []byte)) func() {
-		me := &masqueEmit{f: f}
-		cur.Store(me)
-		return func() { cur.CompareAndSwap(me, masqueEmitDead) }
-	}
-}
 
 // serveMasqueH3 is the HTTP/3 peer: extended CONNECT `cf-connect-ip` with
 // capsule-protocol and H3 datagrams carrying raw IP packets to netstack.
@@ -5265,12 +5241,6 @@ func serveMasqueH3(port, ipCIDR, dnsName string) error {
 	if err != nil {
 		return fmt.Errorf("masque: bad -masque-ip: %w", err)
 	}
-	tundev, nstack, err := netstack.CreateNetTUN([]netip.Addr{ip}, nil, 1400)
-	if err != nil {
-		return fmt.Errorf("masque: netstack: %w", err)
-	}
-	masqueTunServices(nstack, ip, dnsName)
-	register := masquePumpShared(tundev)
 	cert, spki := masqueCert()
 	udpLn, err := net.ListenUDP("udp", &net.UDPAddr{Port: mustPort(port)})
 	if err != nil {
@@ -5305,29 +5275,33 @@ func serveMasqueH3(port, ipCIDR, dnsName string) error {
 		}
 		s := str.HTTPStream()
 		fmt.Fprintf(os.Stderr, "masque h3: connect from %s path=%s\n", r.RemoteAddr, r.URL.Path)
-		go serveMasqueH3Conn(s, tundev, register)
+		go serveMasqueH3Conn(s, ip, dnsName)
 	})
 	srv := &http3.Server{Handler: mux, EnableDatagrams: true}
 	fmt.Printf("masque h3 peer listening udp:%s ip=%s masque-spki=%s\n", port, ip, base64.StdEncoding.EncodeToString(spki))
 	return srv.ServeListener(qln)
 }
 
-func serveMasqueH3Conn(s *http3.Stream, tun tunDevice, register func(func([]byte)) func()) {
+func serveMasqueH3Conn(s *http3.Stream, ip netip.Addr, dnsName string) {
 	ctx := context.Background()
+	// One netstack per conn: parallel sessions must not share a tun reader.
+	tun, nstack, err := netstack.CreateNetTUN([]netip.Addr{ip}, nil, 1400)
+	if err != nil {
+		return
+	}
+	defer tun.Close()
+	masqueTunServices(nstack, ip, dnsName)
 	var qsid uint64 = ^uint64(0)
 	// tun -> datagram.
-	unregister := register(func(pkt []byte) {
+	go masquePumpTun(tun, func(pkt []byte) {
 		q := qsid
 		if q == ^uint64(0) {
 			q = 0 // client bidi stream 0 -> quarter id 0
 		}
 		if err := s.SendDatagram(mqDatagram(q, pkt)); err != nil {
 			fmt.Fprintf(os.Stderr, "masque h3: send datagram %dB: %v\n", len(pkt), err)
-		} else {
-			fmt.Fprintf(os.Stderr, "masque h3: sent datagram %dB qsid=%d\n", len(pkt), q)
 		}
 	})
-	defer unregister()
 	// stream DATA -> capsules (route advertisement, etc.).
 	go func() {
 		buf := make([]byte, 4096)
@@ -5356,7 +5330,6 @@ func serveMasqueH3Conn(s *http3.Stream, tun tunDevice, register func(func([]byte
 			return
 		}
 		if pkt := mqDatagramPayload(&qsid, d); pkt != nil {
-			fmt.Fprintf(os.Stderr, "masque h3: recv datagram %dB\n", len(pkt))
 			tun.Write([][]byte{pkt}, 0)
 		} else {
 			fmt.Fprintf(os.Stderr, "masque h3: dropped datagram %dB\n", len(d))
@@ -5371,12 +5344,6 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
 	if err != nil {
 		return fmt.Errorf("masque: bad -masque-ip: %w", err)
 	}
-	tundev, nstack, err := netstack.CreateNetTUN([]netip.Addr{ip}, nil, 1400)
-	if err != nil {
-		return fmt.Errorf("masque: netstack: %w", err)
-	}
-	masqueTunServices(nstack, ip, dnsName)
-	register := masquePumpShared(tundev)
 	cert, spki := masqueCert()
 	tcpLn, err := net.Listen("tcp", ":"+port)
 	if err != nil {
@@ -5401,13 +5368,19 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
 			fl.Flush()
 		}
 		fmt.Fprintf(os.Stderr, "masque h2: connect from %s\n", r.RemoteAddr)
+		// One netstack per conn: parallel sessions must not share a reader.
+		tundev, nstack, err := netstack.CreateNetTUN([]netip.Addr{ip}, nil, 1400)
+		if err != nil {
+			return
+		}
+		defer tundev.Close()
+		masqueTunServices(nstack, ip, dnsName)
 		// tun -> capsule(0, pkt) as DATA + flush.
-		unregister := register(func(pkt []byte) {
+		go masquePumpTun(tundev, func(pkt []byte) {
 			if _, err := w.Write(mqCapsule(0, pkt)); err == nil && fl != nil {
 				fl.Flush()
 			}
 		})
-		defer unregister()
 		// DATA -> capsules -> tun.
 		buf := make([]byte, 4096)
 		var cap []byte

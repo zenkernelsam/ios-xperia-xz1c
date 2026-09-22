@@ -1,7 +1,6 @@
 //! MASQUE unit tests — each case names the PacketTunnel function it clones.
 
 use super::*;
-use crate::h3;
 
 fn srv() -> Server {
     let mut s = Server::default();
