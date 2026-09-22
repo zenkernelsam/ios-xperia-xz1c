@@ -554,22 +554,31 @@ fn date(epoch: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// The file, mapped read-only.
+/// The file's bytes, mapped read-only where the platform has `mmap`.
 ///
 /// `MMDB_open` does `open` / `fstat` / `mmap(PROT_READ, MAP_SHARED)` and closes the descriptor
-/// straight after, so the records are read out of the page cache and the file's size does not
-/// become resident memory until it is touched.
-struct Mapping {
-    ptr: *mut libc::c_void,
-    len: usize,
+/// straight after, so the records are read out of the page cache and the file's size does not become
+/// resident memory until it is touched. Unix does the same thing here.
+///
+/// A platform without `mmap` reads the file instead. That is a **degradation, not a missing
+/// capability**: the same bytes, the same answers, and only the residency differs (which is why this
+/// is a branch in the file that owns the format rather than a stub that refuses to load a database).
+enum Mapping {
+    /// Mapped, so the bytes are read out of the page cache on demand.
+    #[cfg(unix)]
+    Mapped { ptr: *mut libc::c_void, len: usize },
+    /// Read, so the bytes are resident from the moment the database is loaded.
+    #[cfg(not(unix))]
+    Read(Vec<u8>),
 }
 
-// The mapping is read-only and nothing hands out a mutable view of it, so sharing one between
+// The bytes are read-only and nothing hands out a mutable view of them, so sharing one between
 // threads is what it is for: a database is loaded once and asked from every connection.
 unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
+    #[cfg(unix)]
     fn open(path: &Path) -> Result<Mapping, String> {
         use std::os::unix::ffi::OsStrExt;
 
@@ -612,21 +621,45 @@ impl Mapping {
             if ptr == libc::MAP_FAILED {
                 return Err(format!("{}: cannot be mapped", path.display()));
             }
-            Ok(Mapping { ptr, len })
+            Ok(Mapping::Mapped { ptr, len })
         }
     }
 
+    #[cfg(not(unix))]
+    fn open(path: &Path) -> Result<Mapping, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if bytes.is_empty() {
+            return Err(format!("{}: the file is empty", path.display()));
+        }
+        Ok(Mapping::Read(bytes))
+    }
+
     fn bytes(&self) -> &[u8] {
-        // SAFETY: the mapping is `len` readable bytes and lives until `drop`.
-        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+        match self {
+            // SAFETY: the mapping is `len` readable bytes and lives until `drop`.
+            #[cfg(unix)]
+            Mapping::Mapped { ptr, len } => unsafe {
+                std::slice::from_raw_parts(*ptr as *const u8, *len)
+            },
+            #[cfg(not(unix))]
+            Mapping::Read(bytes) => bytes,
+        }
     }
 }
 
 impl Drop for Mapping {
+    #[allow(
+        irrefutable_let_patterns,
+        reason = "on Unix there is one variant, and the pattern is written for the platform where \
+                  there are two: it says which variant owns the mapping rather than guessing"
+    )]
     fn drop(&mut self) {
-        // SAFETY: the pointer and length are the ones `mmap` returned.
-        unsafe {
-            libc::munmap(self.ptr, self.len);
+        #[cfg(unix)]
+        if let Mapping::Mapped { ptr, len } = self {
+            // SAFETY: the pointer and length are the ones `mmap` returned.
+            unsafe {
+                libc::munmap(*ptr, *len);
+            }
         }
     }
 }

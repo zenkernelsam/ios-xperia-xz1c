@@ -178,7 +178,7 @@ ShadowCore/                       # ★ 自研内核
     - `pipe()` 双向 pump，EOF 转 SHUT_WR 半关闭（否则先结束的一方等不到 FIN 而死等）。
     - `encode_addr` 支持 `[::1]:port`；单测覆盖 config/socks/io_util。
     - 验收：`bash scripts/smoke.sh`（SOCKS5 + **流水线 CONNECT** + cargo test）ALL PASS。
-  - **F2 TUN 抽象** `src/tun.rs`
+  - **F2 TUN 抽象** `src/tun/{mod.rs,utun.rs,linux.rs}`
     - `trait TunDevice { recv, recv_into, send, raw_fd, set_nonblocking }`。
     - macOS/iOS：`PF_SYSTEM` 控制套接字 → `com.apple.net.utun_control`；`recv_into` 用 **readv** 把 4 字节家族头与载荷分开读，`send` 用 **writev** 拼头，均无中转拷贝。
     - Linux/Android：`/dev/net/tun` + `IFF_TUN|IFF_NO_PI`；`from_fd()` 收 Android `VpnService` 交来的 fd。ifreq 按字节布局（16 字节名字 + offset 16 的标志）以免受字长影响。
@@ -1968,6 +1968,30 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
 （Windows 树已经是 `tun.rs` + `tun/wintun.rs` 的形状）、`mmap`、`UnixStream::pair`、workspace 成员化。
 
 
+### 8b-51. 平台缝的两处收尾，以及一条“已不再需要做”的更正
+
+§8b-45 列的剩下四项里，这一格做了两项、核对掉一项。
+
+**（a）`tun.rs` → `tun/mod.rs` + `tun/utun.rs` + `tun/linux.rs`**：它内部本来就已经按平台分成两个
+内联的 `#[cfg]` 模块（`mod utun` / `mod linux`），这一格只是把它们抽成文件——也就是 Windows 树已经是的那个形状
+（`tun.rs` + `tun/wintun.rs`）。所以一个端口的工作是“新增一个平台文件 + 一行 cfg”，而不是在一个 600 行文件里
+找自己的目标块；对**没有后端**的平台，`mod.rs` 里本来就有一个诚实的 `open` 返回
+`"no TUN backend for this platform"`，这个形状保留。
+
+**（b）`mmdb.rs` 的映射**：原来是直接 `libc::open`/`fstat`/`mmap`，现在是一个枚举：unix 走 `Mapped`
+（与 `MMDB_open` 同一形状），其它平台走 `Read`（`std::fs::read`）。写清它为什么是一个**分支**而不是一个**桩**：
+两者字节相同、答案相同，只有**驻留方式**不同——它是退化，不是缺失的能力，所以“拒绝加载数据库”会是错的形状。
+（同一个道理在 `poller` 里反过来：那里 windows 分支是**实现**，不是退化。）
+
+**（c）一条更正（不做）**：§8b-45/46 把“`UnixStream::pair` 在 Windows 上没有等价物”列为待做项——
+核对发现它**本来就已经在门外**：`mux_pool` 整个模块在 `lib.rs` 里就是 `#[cfg(unix)]`，所以它在 Windows 上
+根本不存在，不是“需要适配”而是“需要时另写一个后端”。记下来是因为“列在待做清单上的东西”也应该可以被删掉。
+
+**验收**：`cargo test` **434 / 0 / 33**（与上一格相同：两个都是没有行为改动的形状调整）、clippy 0、fmt 干净。
+**剩下的一项地基是 workspace 成员化**（内核库 / 前端 / 平台适配各自成为 workspace 成员，而不是一个 crate 里
+的目录约定）——它比前三项都大，因为它动的是构建布局。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
@@ -2068,13 +2092,13 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
 ---
 **接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **434 passed / 0 failed / 33 ignored** + fmt/clippy 0 + smoke + tun + preflight + **19 段 interop（36 条 PASS）** + docs 全部 PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
-**停手前实测（§8b-50，2026-09-22 晚）**：`make test` exit=0 —— cargo **434 / 0 / 33**，
-interop **19 段 36 PASS**，docs PASS。
-**已做完的最近七格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
+**停手前实测（§8b-51，2026-09-22 晚）**：`make test` 待跑（本格 cargo test **434 / 0 / 33**、clippy 0、fmt 干净）。
+**已做完的最近八格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
 **逻辑规则 `AND`/`OR`/`NOT`**（§8b-47）、**mKCP 可靠层**（§8b-48）、**mKCP 接线 + 对 Xray interop**（§8b-49）、
-**句柄类型**（§8b-50）。
-**下一格（功能）**：mKCP 剩余那几层（obfs 头 / AES / FEC / `seed` / kcptun 块密码）。
-**下一格（地基）**：`tun/` 目录化 → `mmap`/`UnixStream::pair` → workspace 成员化。
+**句柄类型**（§8b-50）、**`tun/` 目录化与 `mmap` 分支**（§8b-51）。
+**下一格（功能）**：mKCP 剩余那几层（obfs 头 / AES / FEC / `seed` / kcptun 块密码）；
+引擎还有 22 个后端类型是按名拒的（§8b-41 有全表，逐个需要本机有对端才算真做完）。
+**下一格（地基）**：**workspace 成员化**（最后一项）。
 一个尚未定位的偶发：门禁里 `tun.sh` 的**第二次**整套测试曾挂过一次（不占 CPU、>9 分钟），
 单线程 416/0/32 全过（11.69s）、并行再跑两次也全过、重跑整个门禁 exit=0——没有现场，**不写成结论**。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest` —— ✅ **2026-09-21 已跑**（用户手动跑，root），输出 `tun-selftest: PASS - read 84 bytes (ipv4, proto 1)`。下一次需要 root 的是 F9 的 TUN 三内核对比（先要有 harness）。

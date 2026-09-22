@@ -18,7 +18,7 @@
 | `scripts/interop.sh` 的 **VMess / VLESS / SOCKS5 / SS-over-WS / DoQ / origin override / DNS** 段 | ✅ 需要 UNIX shell |  对端是 **Xray**、Go 独立节点与 **quic-go**（只作 peer，内核不链接不导入）；同样走 `pipe`（DoQ 与所有传输一样是普通 socket，不走 `poll_pipe`，所以这一形态在 Windows 上也能跑） |
 | `scripts/interop.sh` 的 **VLESS Encryption** 段 | ✅ 需要 UNIX shell | 对端还是 Xray，密钥对由 `scripts/enc-keypair.go` 现场生成：Xray 的 inbound 收 **ML-KEM-768 的 64 字节 seed**，客户端收由它导出的 **1184 字节封装公钥**，所以两端不能是同一串字节 |
 | `scripts/interop.sh` 的 **Trojan over TLS** 段 | ❌ **Windows 上会失败** | `poll_pipe` / `RelayPool` 都是 `#[cfg(unix)]`；Windows 上没有 `raw_fd`，TLS 会话又不能一线程一个方向（会死锁）→ `inbound::relay` 走"精确拒绝"分支。要修就得加 Windows 版 `WSAPoll` 中继 |
-| 真 TUN 代理（透明代理） | ❌ 未实现 | 需要新增 **Wintun** 后端；`src/tun.rs` 已留好位置与 `Unsupported` 兜底 |
+| 真 TUN 代理（透明代理） | ❌ 未实现 | 需要新增 **Wintun** 后端；`src/tun/mod.rs` 已留好位置与 `Unsupported` 兜底 |
 | 三方跑分（ShadowCore / Xray / sing-box） | ✅ | 三者在 Windows 上都能跑 SOCKS 口径；`direct` 基线同法 |
 
 一句话：**Windows 是"能编译 + 能跑 SOCKS 侧"的宿主，不是 ShadowCore 的目标平台**（目标平台是 macOS / iOS / Linux / Android）。
@@ -273,7 +273,8 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 
 ## 6. 若要在 Windows 上做真 TUN 代理：补一个 Wintun 后端
 
-`src/tun.rs` 已经按平台分好了位置，新增一个 `cfg(windows)` 模块即可，不要改现有三个平台的分支：
+`src/tun/` 已经按平台分好了文件（`mod.rs` 的派发 + `utun.rs` + `linux.rs`），新增一个平台文件（`tun/wintun.rs`）
+再加一行 `cfg(windows)` 的声明即可，不要改现有的平台文件：
 
 - 现有 gating：`cfg(any(macos, ios))` → utun；`cfg(any(linux, android))` → `/dev/net/tun`；
   `cfg(not(any(macos, ios, linux, android)))` → `open()` 返回 `Unsupported`（把 Windows 从这个兜底里移出去）。
