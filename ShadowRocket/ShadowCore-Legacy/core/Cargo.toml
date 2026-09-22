@@ -50,6 +50,10 @@ shadowcore-platform = { path = "platform" }
 # already in the tree under aes-gcm, and that one is the test oracle.
 aes = "0.9"
 aes-gcm = "0.11.1"
+# Snell's key derivation is Argon2id, the one KDF in this tree that is memory-hard by design. These
+# parameters are Surge's own - three passes, eight KiB, one lane - so what this crate computes is
+# checkable against Go's reference implementation (`scripts/snell-peer`).
+argon2 = "0.5"
 chacha20poly1305 = "0.11.0"
 getrandom = "0.4.3"
 hkdf = "0.13.0"

@@ -63,6 +63,9 @@ pub mod quic;
 pub mod relay_pool;
 pub mod rules;
 pub mod snappy;
+/// Snell's record layer: the AEAD framing under a Snell tunnel (v4 and v5), which is not Shadowsocks'
+/// (`cipher::ss`) even though both are chunked AEAD records.
+pub mod snell;
 pub mod socks;
 pub mod stream;
 pub mod tls;

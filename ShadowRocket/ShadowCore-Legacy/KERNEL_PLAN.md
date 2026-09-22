@@ -5,6 +5,15 @@
 > 依据：`../analysis/PORT_SPEC.md`（尤其 §2.4/§2.8/§4.10）与 `../analysis/PORT_CHECKLIST.md`。
 > 策略：**先把地基做到最好，再上上层协议**。本文只描述决策与验收，不含实现。
 
+> **滚动账（2026-09-22）：Snell 的记录层已落地。** `src/snell.rs` 是 v4/v5 共用的同一条记录层
+> （AEAD 记录 + 成帧包络 + padding 的置位密度伪装），契约由两侧逐字节对出来：引擎的
+> `-DLWSnellBackend backendHandshake`/`sub_100157E34`/`sub_100157C30`，与独立实现
+> `github.com/sagernet/sing-snell`；KDF 用 **Argon2id(psk, salt, 3, 8 KiB, 1)**，AEAD 用 AES-128-GCM，
+> 对端选本机 **sing-box 1.14.1 的 `snell` 入站**（`sing-box check` 已验）。四个向量（key/header/body/request）
+> 由独立的 `scripts/snell-peer`（Go 标准库 + 官方 `golang.org/x/crypto/argon2`，不导入 sing-snell）钉住。
+> **接线（`backend/` 下的 `snell.rs` + `proto=` 键 + interop 段）是下一格**；取证与验收在
+> `SUPER_HANDOVER.md` §8b-53（该节未随本次提交落地：同一份文件上还有另一个会话的在途编辑）。
+
 ## 0. Fidelity 口径
 - 可达成：架构等价 + 线协议互通 + 性能特征对齐。
 - 不追求：逐行代码一致、复刻私有常数。
