@@ -33,11 +33,13 @@ use super::snell_obfs::{self, Obfs};
 use super::{Backend, Server};
 use crate::io_util::{Stream, TcpStreamBox};
 use crate::snell;
+use crate::snell_v6;
 
-/// The versions the record layer in `crate::snell` serves. v4 and v5 share it down to the constants;
-/// v5 is the one with a peer (`snellv4` has no server in `sing-snell`, so nothing here can be checked
-/// against a v4 node).
-const SUPPORTED_VERSIONS: [u8; 2] = [4, 5];
+/// The versions this backend serves: v4 and v5 through `crate::snell` (they share that layer down to
+/// the constants), and v6 through `crate::snell_v6` in the two modes that do not shape. v5 and v6 are
+/// the ones with a peer; `snellv4` has no server in `sing-snell`, so v4's evidence is the layer it
+/// shares with v5.
+const SUPPORTED_VERSIONS: [u8; 3] = [4, 5, 6];
 
 /// How much one read pulls off the socket. Records are at most `MAX_PAYLOAD` + overhead, and a waking
 /// that finds several of them queued should take them all.
@@ -50,6 +52,9 @@ pub struct Snell {
     front: Option<Front>,
     /// The version the node was configured with, already checked against [`SUPPORTED_VERSIONS`].
     version: u8,
+    /// The v6 mode, when the node is a v6 one: `unshaped` and `unsafe-raw` are the two that do not
+    /// shape, and the shaped default never gets this far (it is refused where the node is built).
+    v6: Option<snell_v6::Mode>,
     /// The obfuscation the node asked for, if any: a wrapper under this layer, applied in `dial`.
     obfs: Option<snell_obfs::Mode>,
 }
@@ -84,6 +89,12 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         return Err("Snell needs password=<psk>: it is the whole credential".to_string());
     }
     let version = version_of(srv)?;
+    // v6 has a setting of its own, and its own reason for each refusal: the shaped default is a layer
+    // over the records, and that mode is the one its profile belongs to.
+    let v6 = match version {
+        6 => Some(snell_v6::Mode::parse(&srv.v6_mode)?),
+        _ => None,
+    };
     if srv.tls {
         return Err(
             "Snell over TLS is not a thing: the protocol carries its own obfuscation".to_string(),
@@ -99,6 +110,13 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
                 .to_string(),
         );
     }
+    if version == 6 && !srv.obfs.trim().is_empty() && srv.obfs.trim() != "none" {
+        return Err(
+            "Snell v6 has no obfs: its records carry their own shape, and the two modes this kernel \
+             speaks are not obfuscated"
+                .to_string(),
+        );
+    }
     let obfs = snell_obfs::mode_of(srv)?;
     Ok(Box::new(Snell {
         host: srv.host.clone(),
@@ -106,6 +124,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         password: srv.password.clone(),
         front: srv.front.clone(),
         version,
+        v6,
         obfs,
     }))
 }
@@ -138,18 +157,41 @@ impl Backend for Snell {
         // stream goes non-blocking afterwards, because the relay drives it from a poll loop.
         let mut salt = [0u8; snell::SALT];
         getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
-        let key = snell::derive_key(self.password.as_bytes(), &salt)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let padding = snell::draw_initial_padding().map_err(|e| io::Error::other(e.to_string()))?;
-        let mut seed = [0u8; 8];
-        getrandom::fill(&mut seed).map_err(|e| io::Error::other(e.to_string()))?;
-        let mut sealer = snell::Sealer::new(&key, padding, u64::from_le_bytes(seed))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        // No opener yet: the reply direction's key is derived from the salt the *server* sends in
-        // front of its first record, so it is built on the first read (see `ReadSide`).
+        let mut seal = match self.v6 {
+            // `unsafe-raw` has no key at all, so there is nothing to derive for it and nothing to
+            // hide behind a salt either.
+            Some(snell_v6::Mode::UnsafeRaw) => Seal::V6(Box::new(
+                snell_v6::Writer::new(snell_v6::Mode::UnsafeRaw, &[0u8; 16]).map_err(invalid)?,
+            )),
+            v6 => {
+                let key = snell::derive_key(self.password.as_bytes(), &salt)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                match v6 {
+                    Some(mode) => Seal::V6(Box::new(
+                        snell_v6::Writer::new(mode, &key).map_err(invalid)?,
+                    )),
+                    None => {
+                        let padding = snell::draw_initial_padding()
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                        let mut seed = [0u8; 8];
+                        getrandom::fill(&mut seed).map_err(|e| io::Error::other(e.to_string()))?;
+                        Seal::V5(Box::new(
+                            snell::Sealer::new(&key, padding, u64::from_le_bytes(seed))
+                                .map_err(invalid)?,
+                        ))
+                    }
+                }
+            }
+        };
+        // The reply direction's reader is built on the first read, from the salt the peer sends - and
+        // not at all for `unsafe-raw`, which sends none.
+        let kind = match self.v6 {
+            Some(mode) => OpenKind::V6(mode),
+            None => OpenKind::V5,
+        };
 
         let mut wire = Vec::with_capacity(snell::SALT + 512 + request.len());
-        sealer.seal_first(&mut wire, &salt, &request, now_secs());
+        seal.seal_first(&mut wire, &salt, &request, now_secs());
         transport.write_all(&wire)?;
         transport.flush()?;
         transport.set_nonblocking(true)?;
@@ -157,15 +199,22 @@ impl Backend for Snell {
         Ok(Box::new(SnellStream {
             transport,
             w: Arc::new(Mutex::new(WriteSide {
-                sealer,
+                seal,
                 out: Vec::new(),
                 out_off: 0,
                 ended: false,
             })),
             r: Arc::new(Mutex::new(ReadSide {
-                opener: None,
+                // Nothing to open with until the peer's salt arrives - except in `unsafe-raw`, whose
+                // records are in clear and whose reader needs no key at all.
+                opener: if kind.needs_salt() {
+                    None
+                } else {
+                    Some(kind.build(&[0u8; 16]).map_err(invalid)?)
+                },
+                kind,
                 psk: self.password.clone().into_bytes(),
-                salt_seen: false,
+                salt_pending: kind.needs_salt(),
                 buf: Vec::new(),
                 filled: 0,
                 plain: Vec::new(),
@@ -177,9 +226,125 @@ impl Backend for Snell {
     }
 }
 
+/// The record layer a stream runs. A node's version changes the records and not how they are carried,
+/// so the stream above asks this rather than knowing which version it is.
+enum Seal {
+    V5(Box<snell::Sealer>),
+    V6(Box<snell_v6::Writer>),
+}
+
+impl Seal {
+    /// Whether the first record is preceded by a salt of this side's own.
+    fn needs_salt(&self) -> bool {
+        match self {
+            Seal::V5(_) => true,
+            Seal::V6(writer) => writer.needs_salt(),
+        }
+    }
+
+    fn seal_first(
+        &mut self,
+        out: &mut Vec<u8>,
+        salt: &[u8; snell::SALT],
+        payload: &[u8],
+        now: u64,
+    ) {
+        match self {
+            Seal::V5(sealer) => sealer.seal_first(out, salt, payload, now),
+            Seal::V6(writer) => writer.seal_first(out, salt, payload, now),
+        }
+    }
+
+    fn seal(&mut self, out: &mut Vec<u8>, payload: &[u8], now: u64) {
+        match self {
+            Seal::V5(sealer) => sealer.seal(out, payload, now),
+            Seal::V6(writer) => writer.seal(out, payload, now),
+        }
+    }
+
+    fn seal_end(&mut self, out: &mut Vec<u8>, now: u64) {
+        match self {
+            Seal::V5(sealer) => sealer.seal_end(out, now),
+            Seal::V6(writer) => writer.seal_end(out, now),
+        }
+    }
+}
+
+/// One record's shape, as the reader above needs it: how many bytes it takes, and how much of that is
+/// payload (zero being the peer's end of the stream).
+enum Shape {
+    V5(snell::Record),
+    V6(snell_v6::Record, bool),
+}
+
+impl Shape {
+    fn total(&self) -> usize {
+        match self {
+            Shape::V5(record) => record.total(),
+            Shape::V6(record, sealed) => record.total(*sealed),
+        }
+    }
+}
+
+/// The reading half's records, and how to build them once the reply's key is in hand.
+#[derive(Clone, Copy)]
+enum OpenKind {
+    V5,
+    V6(snell_v6::Mode),
+}
+
+impl OpenKind {
+    /// Whether the reply direction carries a salt of its own - every mode but `unsafe-raw` does.
+    fn needs_salt(&self) -> bool {
+        match self {
+            OpenKind::V5 => true,
+            OpenKind::V6(mode) => mode.sealed(),
+        }
+    }
+
+    fn build(&self, key: &[u8; 16]) -> Result<Open, String> {
+        match self {
+            OpenKind::V5 => Ok(Open::V5(Box::new(snell::Opener::new(key)?))),
+            OpenKind::V6(mode) => match mode {
+                snell_v6::Mode::Unshaped => Ok(Open::V6(snell_v6::Reader::unshaped(key)?)),
+                snell_v6::Mode::UnsafeRaw => Ok(Open::V6(snell_v6::Reader::raw())),
+            },
+        }
+    }
+}
+
+/// The reading half: whichever layer the version put under it.
+enum Open {
+    /// Boxed: this variant is an order of magnitude larger than the other one, and the enum travels
+    /// through the read path on every record.
+    V5(Box<snell::Opener>),
+    V6(snell_v6::Reader),
+}
+
+impl Open {
+    fn peek(&mut self, buf: &[u8]) -> Result<Option<Shape>, String> {
+        match self {
+            Open::V5(opener) => Ok(opener.peek(buf)?.map(Shape::V5)),
+            Open::V6(reader) => {
+                let sealed = reader.mode().sealed();
+                Ok(reader.peek(buf)?.map(|record| Shape::V6(record, sealed)))
+            }
+        }
+    }
+
+    fn open(&mut self, buf: &mut [u8], shape: Shape) -> Result<std::ops::Range<usize>, String> {
+        match (self, shape) {
+            (Open::V5(opener), Shape::V5(record)) => opener.open(buf, record),
+            (Open::V6(reader), Shape::V6(record, _)) => reader.open(buf, record),
+            // The shape came from this same reader, so this cannot happen; saying so beats a panic.
+            _ => Err("snell: a record was described by another layer".to_string()),
+        }
+    }
+}
+
 /// One direction's sending state.
 struct WriteSide {
-    sealer: snell::Sealer,
+    seal: Seal,
     /// Ciphertext the socket would not take yet, and how much of it is gone.
     out: Vec<u8>,
     out_off: usize,
@@ -198,11 +363,14 @@ enum Reply {
 /// The receiving side: the opener for the reply direction, the bytes on the wire, and the plaintext
 /// that has not been handed over yet.
 struct ReadSide {
-    /// Built on the first read, from the salt the server sends: **the two directions do not share a
+    /// Built on the first read, from the salt the peer sends: **the two directions do not share a
     /// key** - each derives its own from a salt it generates and carries in front of its first record.
-    opener: Option<snell::Opener>,
+    opener: Option<Open>,
+    kind: OpenKind,
     psk: Vec<u8>,
-    salt_seen: bool,
+    /// Whether the peer's salt is still to be taken off the wire - false for `unsafe-raw`, which has
+    /// none to send.
+    salt_pending: bool,
     buf: Vec<u8>,
     filled: usize,
     plain: Vec<u8>,
@@ -235,18 +403,17 @@ impl Read for SnellStream {
             }
             // The reply direction's salt comes first, and the key that opens the reply is derived
             // from it.
-            if !r.salt_seen {
-                if r.filled >= snell::SALT {
-                    let mut salt = [0u8; snell::SALT];
-                    salt.copy_from_slice(&r.buf[..snell::SALT]);
-                    r.buf.copy_within(snell::SALT..r.filled, 0);
-                    r.filled -= snell::SALT;
-                    let key = snell::derive_key(&r.psk, &salt).map_err(invalid)?;
-                    r.opener = Some(snell::Opener::new(&key).map_err(invalid)?);
-                    r.salt_seen = true;
-                    continue;
-                }
-            } else {
+            if r.salt_pending && r.filled >= snell::SALT {
+                let mut salt = [0u8; snell::SALT];
+                salt.copy_from_slice(&r.buf[..snell::SALT]);
+                r.buf.copy_within(snell::SALT..r.filled, 0);
+                r.filled -= snell::SALT;
+                let key = snell::derive_key(&r.psk, &salt).map_err(invalid)?;
+                r.opener = Some(r.kind.build(&key).map_err(invalid)?);
+                r.salt_pending = false;
+                continue;
+            }
+            if !r.salt_pending {
                 // A whole record in hand is opened here, and its plaintext is what goes back.
                 let record = r
                     .opener
@@ -255,8 +422,8 @@ impl Read for SnellStream {
                     .peek(&r.buf[..r.filled])
                     .map_err(invalid)?;
                 if let Some(record) = record {
-                    if r.filled >= record.total() {
-                        let total = record.total();
+                    let total = record.total();
+                    if r.filled >= total {
                         let opener = r.opener.as_mut().expect("the salt was taken off");
                         let range = opener.open(&mut r.buf[..total], record).map_err(invalid)?;
                         let mut payload = r.buf[range].to_vec();
@@ -382,7 +549,7 @@ impl Write for SnellStream {
         // not the caller's: the envelope decides how much a record may carry at this point in the
         // connection.
         let now = now_secs();
-        w.sealer.seal(&mut w.out, buf, now);
+        w.seal.seal(&mut w.out, buf, now);
         write_pending(&mut *self.transport, &mut w.out, &mut w.out_off)?;
         Ok(buf.len())
     }
@@ -436,7 +603,7 @@ impl Stream for SnellStream {
             let w: &mut WriteSide = &mut guard;
             if !w.ended {
                 let now = now_secs();
-                w.sealer.seal_end(&mut w.out, now);
+                w.seal.seal_end(&mut w.out, now);
                 w.ended = true;
             }
             if let Ok(mut transport) = self.transport.dup() {

@@ -66,6 +66,9 @@ pub mod snappy;
 /// Snell's record layer: the AEAD framing under a Snell tunnel (v4 and v5), which is not Shadowsocks'
 /// (`cipher::ss`) even though both are chunked AEAD records.
 pub mod snell;
+/// Snell v6's records in the two modes that do not shape (`unshaped` and `unsafe-raw`), which are
+/// v5's primitives under a wider length field - not the `default` mode's profile.
+pub mod snell_v6;
 pub mod socks;
 pub mod stream;
 pub mod tls;

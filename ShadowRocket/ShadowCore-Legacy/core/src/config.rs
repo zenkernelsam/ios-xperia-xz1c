@@ -943,6 +943,7 @@ mod tests {
                     user: String::new(),
                     password: "pw".into(),
                     proto: String::new(),
+                    v6_mode: String::new(),
                     method: String::new(),
                     forward: true,
                     tls: false,
