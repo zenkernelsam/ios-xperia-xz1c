@@ -1,88 +1,514 @@
+diff --git a/ShadowRocket/ShadowCore-Windows/core/scripts/interop/go.mod b/ShadowRocket/ShadowCore-Windows/core/scripts/interop/go.mod
+index 8e353276564f31a33353218f09b7a121fdc3b198..42a2999a10d09c0ce4656daf18cebd77f5e2da5a 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/scripts/interop/go.mod
++++ b/ShadowRocket/ShadowCore-Windows/core/scripts/interop/go.mod
+@@ -4,6 +4,7 @@ go 1.27
+ 
+ require (
+ 	github.com/amnezia-vpn/amneziawg-go v1.0.4
++	github.com/quic-go/quic-go v0.63.0
+ 	golang.org/x/crypto v0.57.0
+ 	golang.org/x/net v0.58.0
+ 	golang.zx2c4.com/wireguard v0.0.0-20260522210424-ecfc5a8d5446
+@@ -11,6 +12,7 @@ require (
+ 
+ require (
+ 	github.com/google/btree v1.1.3 // indirect
++	github.com/quic-go/qpack v0.6.0 // indirect
+ 	github.com/tevino/abool v1.2.0 // indirect
+ 	go.uber.org/atomic v1.11.0 // indirect
+ 	golang.org/x/sys v0.48.0 // indirect
+diff --git a/ShadowRocket/ShadowCore-Windows/core/scripts/interop/go.sum b/ShadowRocket/ShadowCore-Windows/core/scripts/interop/go.sum
+index 4303e64d629f3de3d729d018b2cba0e49ce3e81a..2b003c208e64f3bcf1aa532b3f2bdd6f84314f49 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/scripts/interop/go.sum
++++ b/ShadowRocket/ShadowCore-Windows/core/scripts/interop/go.sum
+@@ -1,23 +1,31 @@
+ github.com/amnezia-vpn/amneziawg-go v1.0.4 h1:hyS3dEY+znvfGVZznYdLWaKGPBwJzGqJLuO/9s3sTok=
+ github.com/amnezia-vpn/amneziawg-go v1.0.4/go.mod h1:uD0Cz0XbnhE0k1vpJZiUq47YDP5vne9FtV9Bc1lQJEs=
+-github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
+-github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+ github.com/google/btree v1.1.3 h1:CVpQJjYgC4VbzxeGVHfvZrv1ctoYCAI8vbl07Fcxlyg=
+ github.com/google/btree v1.1.3/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
+-github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
+-github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
+-github.com/stretchr/testify v1.10.0 h1:Xv5erBjTwe/5IxqUQTdXv5kgmIvbHo3QQyRwhJsOfJA=
+-github.com/stretchr/testify v1.10.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=
++github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4TzM7MFjy0=
++github.com/quic-go/go-ossfuzz-seeds v0.1.0/go.mod h1:3IOHRbJIc+L6YKMwfDtJAM9Vj9k0YY4muhuyUYk5tbk=
++github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
++github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
++github.com/quic-go/quic-go v0.63.0 h1:LIFGHI4PFUhhw2dDD1ARHdCff143ffMHwZtbnbuJ78A=
++github.com/quic-go/quic-go v0.63.0/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
++github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
++github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
+ github.com/tevino/abool v1.2.0 h1:heAkClL8H6w+mK5md9dzsuohKeXHUpY7Vw0ZCKW+huA=
+ github.com/tevino/abool v1.2.0/go.mod h1:qc66Pna1RiIsPa7O4Egxxs9OqkuxDX55zznh9K07Tzg=
+ go.uber.org/atomic v1.11.0 h1:ZvwS0R+56ePWxUNi+Atn9dWONBPp/AUETXlHW0DxSjE=
+ go.uber.org/atomic v1.11.0/go.mod h1:LUxbIzbOniOlMKjJjyPfpl4v+PKK2cNJn91OQbhoJI0=
++go.uber.org/mock v0.5.2 h1:LbtPTcP8A5k9WPXj54PPPbjcI4Y6lhyOZXn+VS7wNko=
++go.uber.org/mock v0.5.2/go.mod h1:wLlUxC2vVTPTaE3UD51E0BGOAElKrILxhVSDYQLld5o=
++go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
++go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
+ golang.org/x/crypto v0.57.0 h1:3ZVCjf8Ggz7zneR/EHRVx68Ctf+2pmIMP2UFhh9cC6M=
+ golang.org/x/crypto v0.57.0/go.mod h1:Fdz0i5U6CoizGwLda9DttjSk6qlZo25zYNtR+ycvuZA=
+ golang.org/x/net v0.58.0 h1:ynWG7rqYi4ccpTEuPZ2QGWHktVEM9DMCj9yzDE0Q7To=
+ golang.org/x/net v0.58.0/go.mod h1:YwCddHnFlT7eLQqVprV19OnhLGtc5xOKgE0RyqgfWAU=
+ golang.org/x/sys v0.48.0 h1:bbX/i/6MgT9BVLM9RT1thmxL04yeTAhbEz4SyadbXoo=
+ golang.org/x/sys v0.48.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
++golang.org/x/term v0.46.0 h1:3+OXuTbaKDgwk8jTi3aSLHRlmWqHEUDUtxnbFigO4YE=
++golang.org/x/term v0.46.0/go.mod h1:+K02xbkittuwc0Am4abfA3Fc+XRGXkvBXNO88NCXPoc=
+ golang.org/x/text v0.42.0 h1:JbOZXgfeCPU9gacVtYliJqOhD+zhrEqK4LfdpmlUZqI=
+ golang.org/x/text v0.42.0/go.mod h1:ojzP1Z+2QtioaF8DTtO8K5q7JWVVYwZKenzujK0Zd0E=
+ golang.org/x/time v0.9.0 h1:EsRrnYcQiGH+5FfbgvV4AP7qEZstoyrHB0DzarOQ4ZY=
+@@ -26,7 +34,5 @@ golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 h1:B82qJJgjvYKsXS9jeu
+ golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2/go.mod h1:deeaetjYA+DHMHg+sMSMI58GrEteJUUzzw7en6TJQcI=
+ golang.zx2c4.com/wireguard v0.0.0-20260522210424-ecfc5a8d5446 h1:cqHQ3AycTHvM2R7ikgyX57D+XvtcSnGylsLkOVhta/w=
+ golang.zx2c4.com/wireguard v0.0.0-20260522210424-ecfc5a8d5446/go.mod h1:rpwXGsirqLqN2L0JDJQlwOboGHmptD5ZD6T2VmcqhTw=
+-gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
+-gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+ gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c h1:m/r7OM+Y2Ty1sgBQ7Qb27VgIMBW8ZZhT4gLnUyDIhzI=
+ gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c/go.mod h1:3r5CMtNQMKIvBlrmM9xWUNamjKBYPOWyXOjmg5Kts3g=
+diff --git a/ShadowRocket/ShadowCore-Windows/core/scripts/interop/main.go b/ShadowRocket/ShadowCore-Windows/core/scripts/interop/main.go
+index dd5556d3afe20ea1192e301c543cf1d2d99e472c..5974c2110b2ae6c32f46340337185e3b3bc5f632 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/scripts/interop/main.go
++++ b/ShadowRocket/ShadowCore-Windows/core/scripts/interop/main.go
+@@ -51,6 +51,10 @@ import (
+ 	"golang.org/x/crypto/chacha20poly1305"
+ 
+ 	"net/netip"
++	"context"
++	"github.com/quic-go/quic-go"
++	"github.com/quic-go/quic-go/http3"
++	"github.com/quic-go/quic-go/quicvarint"
+ 	awgconn "github.com/amnezia-vpn/amneziawg-go/conn"
+ 	awgdevice "github.com/amnezia-vpn/amneziawg-go/device"
+ 	awgnetstack "github.com/amnezia-vpn/amneziawg-go/tun/netstack"
+@@ -2246,6 +2250,10 @@ func main() {
+ 	sshPass := "secret"
+ 	sshPubFile := ""
+ 	sshGW := ""
++	masque := false
++	masqueH2 := false
++	masqueIP := "10.66.0.1"
++	masqueDNS := ""
+ 	tlsCertPath := ""
+ 	args := os.Args[1:]
+ 	// Standalone certificate mint: `-mint-cert host cert.pem key.pem ca.der`
+@@ -2475,6 +2483,24 @@ func main() {
+ 			}
+ 			sshGW = args[1]
+ 			args = args[1:]
++		case "-masque":
++			masque = true
++		case "-masque-h2":
++			masqueH2 = true
++		case "-masque-ip":
++			if len(args) < 2 {
++				fmt.Fprintln(os.Stderr, "-masque-ip needs a value")
++				os.Exit(2)
++			}
++			masqueIP = args[1]
++			args = args[1:]
++		case "-masque-dns-name":
++			if len(args) < 2 {
++				fmt.Fprintln(os.Stderr, "-masque-dns-name needs a value")
++				os.Exit(2)
++			}
++			masqueDNS = args[1]
++			args = args[1:]
+ 		case "-eof":
+ 			eof = true
+ 		case "-first-record-len":
+@@ -2597,7 +2623,21 @@ func main() {
+ 		}
+ 		return
+ 	}
+-	if sshMode {
++		if masque {
++		if err := serveMasqueH3(args[0], masqueIP, masqueDNS); err != nil {
++			fmt.Fprintln(os.Stderr, err)
++			os.Exit(1)
++		}
++		return
++	}
++	if masqueH2 {
++		if err := serveMasqueH2(args[0], masqueIP, masqueDNS); err != nil {
++			fmt.Fprintln(os.Stderr, err)
++			os.Exit(1)
++		}
++		return
++	}
++if sshMode {
+ 		if err := serveSSH(args[0], sshUser, sshPass, sshPubFile, sshGW); err != nil {
+ 			fmt.Fprintln(os.Stderr, err)
+ 			os.Exit(1)
+@@ -5025,3 +5065,350 @@ func sshDNSAnswer(query []byte, ip net.IP) []byte {
+ 	out = append(out, ip.To4()...)
+ 	return out
+ }
++
++
++// ---------------------------------------------------------------------------
++// MASQUE CONNECT-IP peer — quic-go HTTP/3 (extended CONNECT +
++// `:protocol: cf-connect-ip` + capsule-protocol + RFC 9297 datagrams) and an
++// x/net/http2 fallback (CONNECT + `cf-connect-proto` + capsule DATA). The IP
++// side is gVisor netstack — a real TCP/IP stack we did not write, so replies
++// carry genuine sequence/checksum correctness.
++// ---------------------------------------------------------------------------
++
++// masqueTunServices stands up the tunnel-side endpoints on the netstack host:
++// the same origin marker, UDP echo, and DNS responder the WG peer serves.
++func masqueTunServices(nstack *netstack.Net, ip netip.Addr, dnsName string) {
++	go func() {
++		ln, err := nstack.ListenTCP(&net.TCPAddr{IP: ip.AsSlice(), Port: 80})
++		if err != nil {
++			fmt.Fprintf(os.Stderr, "masque: origin listen: %v\n", err)
++			return
++		}
++		mux := http.NewServeMux()
++		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
++			io.WriteString(w, "SHADOWCORE-ORIGIN-OK\n")
++		})
++		mux.HandleFunc("/big", func(w http.ResponseWriter, r *http.Request) {
++			w.Header().Set("Content-Length", "8388608")
++			blk := make([]byte, 251*4)
++			for i := range blk {
++				blk[i] = byte(i % 251)
++			}
++			for written := 0; written < 8*1024*1024; written += len(blk) {
++				w.Write(blk)
++			}
++		})
++		http.Serve(ln, mux)
++	}()
++	go func() {
++		uc, err := nstack.ListenUDP(&net.UDPAddr{IP: ip.AsSlice(), Port: 15353})
++		if err != nil {
++			return
++		}
++		buf := make([]byte, 2048)
++		for {
++			n, raddr, err := uc.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			uc.WriteTo(buf[:n], raddr)
++		}
++	}()
++	if dnsName != "" {
++		go func() {
++			dc, err := nstack.ListenUDP(&net.UDPAddr{IP: ip.AsSlice(), Port: 53})
++			if err != nil {
++				return
++			}
++			buf := make([]byte, 2048)
++			for {
++				n, raddr, err := dc.ReadFrom(buf)
++				if err != nil {
++					return
++				}
++				if resp := wgDNSAnswer(buf[:n], dnsName, ip); resp != nil {
++					dc.WriteTo(resp, raddr)
++				}
++			}
++		}()
++	}
++}
++
++// masqueCert mints the peer's TLS identity and prints its SPKI as base64 —
++// the value the client's `publicKey` pin compares (`masque_tls_verify_peer_public_key`).
++func masqueCert() (tls.Certificate, []byte) {
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		panic(err)
++	}
++	tpl := &x509.Certificate{
++		SerialNumber:          big.NewInt(1),
++		Subject:               pkix.Name{CommonName: "masque-peer"},
++		NotBefore:             time.Now().Add(-time.Hour),
++		NotAfter:              time.Now().Add(24 * time.Hour),
++		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
++		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++		BasicConstraintsValid: true,
++		IsCA:                  true,
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
++	if err != nil {
++		panic(err)
++	}
++	leaf, _ := x509.ParseCertificate(der)
++	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf},
++		leaf.RawSubjectPublicKeyInfo
++}
++
++// mqDatagram encodes `varint(qsid) || varint(0) || pkt` — RFC 9297 + RFC 9484.
++func mqDatagram(qsid uint64, pkt []byte) []byte {
++	d := quicvarint.Append(nil, qsid)
++	d = quicvarint.Append(d, 0)
++	return append(d, pkt...)
++}
++
++// mqDatagramPayload strips the qsid+context prefix; -1 qsid accepts any
++// stream (we record the client's chosen qsid on the first datagram).
++func mqDatagramPayload(wantQsid *uint64, d []byte) []byte {
++	qsid, n1, err := quicvarint.Parse(d)
++	if err != nil {
++		return nil
++	}
++	if *wantQsid == ^uint64(0) {
++		*wantQsid = qsid
++	} else if qsid != *wantQsid {
++		return nil
++	}
++	ctx, n2, err := quicvarint.Parse(d[n1:])
++	if err != nil || ctx != 0 {
++		return nil
++	}
++	return d[n1+n2:]
++}
++
++// mqCapsules pops complete `[varint type][varint len][payload]` capsules off
++// buf, keeping residue — mirrors `sub_100448A1C`.
++func mqCapsules(buf *[]byte, fn func(typ uint64, payload []byte)) {
++	for {
++		typ, n1, err := quicvarint.Parse(*buf)
++		if err != nil {
++			return
++		}
++		l, n2, err := quicvarint.Parse((*buf)[n1:])
++		if err != nil {
++			return
++		}
++		end := n1 + n2 + int(l)
++		if len(*buf) < end {
++			return
++		}
++		fn(typ, (*buf)[n1+n2:end])
++		*buf = (*buf)[end:]
++	}
++}
++
++func mqCapsule(typ uint64, payload []byte) []byte {
++	c := quicvarint.Append(nil, typ)
++	c = quicvarint.Append(c, uint64(len(payload)))
++	return append(c, payload...)
++}
++
++// masquePumpTun reads netstack outbound packets and hands them to `emit`.
++func masquePumpTun(tun tunDevice, emit func(pkt []byte)) {
++	buf := make([][]byte{make([]byte, 2048)})
++	sizes := make([]int, 1)
++	for {
++		n, err := tun.Read(buf, sizes, 0)
++		if err != nil {
++			return
++		}
++		for i := 0; i < n; i++ {
++			emit(buf[i][:sizes[i]])
++		}
++	}
++}
++
++type tunDevice interface {
++	Read(buf [][]byte, sizes []int, offset int) (int, error)
++	Write(buf [][]byte, offset int) (int, error)
++}
++
++// serveMasqueH3 is the HTTP/3 peer: extended CONNECT `cf-connect-ip` with
++// capsule-protocol and H3 datagrams carrying raw IP packets to netstack.
++func serveMasqueH3(port, ipCIDR, dnsName string) error {
++	ip, err := netip.ParseAddr(ipCIDR)
++	if err != nil {
++		return fmt.Errorf("masque: bad -masque-ip: %w", err)
++	}
++	tundev, nstack, err := netstack.CreateNetTUN([]netip.Addr{ip}, nil, 1400)
++	if err != nil {
++		return fmt.Errorf("masque: netstack: %w", err)
++	}
++	masqueTunServices(nstack, ip, dnsName)
++	cert, spki := masqueCert()
++	udpLn, err := net.ListenUDP("udp", &net.UDPAddr{Port: mustPort(port)})
++	if err != nil {
++		return err
++	}
++	tlsConf := &tls.Config{
++		Certificates: []tls.Certificate{cert},
++		NextProtos:   []string{"h3"},
++		ClientAuth:   tls.RequestClientCert, // exercise the client's mTLS path
++	}
++	qln, err := quic.ListenEarly(udpLn, tlsConf, &quic.Config{EnableDatagrams: true})
++	if err != nil {
++		return err
++	}
++	mux := http.NewServeMux()
++	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
++		// The binary's contract: CONNECT + :protocol cf-connect-ip +
++		// Capsule-Protocol ?1. Anything else gets refused.
++		if r.Method != http.MethodConnect || r.Proto != "cf-connect-ip" {
++			w.WriteHeader(http.StatusMethodNotAllowed)
++			return
++		}
++		if r.Header.Get(http3.CapsuleProtocolHeader) != "?1" {
++			w.WriteHeader(http.StatusBadRequest)
++			return
++		}
++		w.Header().Set(http3.CapsuleProtocolHeader, "?1")
++		w.WriteHeader(http.StatusOK)
++		str, ok := w.(http3.HTTPStreamer)
++		if !ok {
++			return
++		}
++		s := str.HTTPStream()
++		fmt.Fprintf(os.Stderr, "masque h3: connect from %s path=%s\n", r.RemoteAddr, r.URL.Path)
++		go serveMasqueH3Conn(s, tundev)
++	})
++	srv := &http3.Server{Handler: mux, EnableDatagrams: true}
++	fmt.Printf("masque h3 peer listening udp:%s ip=%s masque-spki=%s\n", port, ip, base64.StdEncoding.EncodeToString(spki))
++	return srv.ServeListener(qln)
++}
++
++func serveMasqueH3Conn(s *http3.Stream, tun tunDevice) {
++	ctx := context.Background()
++	var qsid uint64 = ^uint64(0)
++	// tun -> datagram.
++	go masquePumpTun(tun, func(pkt []byte) {
++		q := qsid
++		if q == ^uint64(0) {
++			q = 0 // client bidi stream 0 -> quarter id 0
++		}
++		s.SendDatagram(mqDatagram(q, pkt))
++	})
++	// stream DATA -> capsules (route advertisement, etc.).
++	go func() {
++		buf := make([]byte, 4096)
++		var cap []byte
++		for {
++			n, err := s.Read(buf)
++			if n > 0 {
++				cap = append(cap, buf[:n]...)
++				mqCapsules(&cap, func(typ uint64, payload []byte) {
++					if typ == 3 {
++						fmt.Fprintf(os.Stderr, "masque h3: route-advertisement %d bytes\n", len(payload))
++					} else if typ == 0 {
++						tun.Write([][]byte{payload}, 0)
++					}
++				})
++			}
++			if err != nil {
++				return
++			}
++		}
++	}()
++	// datagram -> tun.
++	for {
++		d, err := s.ReceiveDatagram(ctx)
++		if err != nil {
++			return
++		}
++		if pkt := mqDatagramPayload(&qsid, d); pkt != nil {
++			tun.Write([][]byte{pkt}, 0)
++		}
++	}
++}
++
++// serveMasqueH2 is the HTTP/2 fallback peer: CONNECT +
++// `cf-connect-proto: cf-connect-ip`, DATA frames carry type-0 capsules.
++func serveMasqueH2(port, ipCIDR, dnsName string) error {
++	ip, err := netip.ParseAddr(ipCIDR)
++	if err != nil {
++		return fmt.Errorf("masque: bad -masque-ip: %w", err)
++	}
++	tundev, nstack, err := netstack.CreateNetTUN([]netip.Addr{ip}, nil, 1400)
++	if err != nil {
++		return fmt.Errorf("masque: netstack: %w", err)
++	}
++	masqueTunServices(nstack, ip, dnsName)
++	cert, spki := masqueCert()
++	tcpLn, err := net.Listen("tcp", ":"+port)
++	if err != nil {
++		return err
++	}
++	tlsLn := tls.NewListener(tcpLn, &tls.Config{
++		Certificates: []tls.Certificate{cert},
++		NextProtos:   []string{"h2"},
++		ClientAuth:   tls.RequestClientCert,
++	})
++	mux := http.NewServeMux()
++	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodConnect || r.ProtoMajor != 2 ||
++			r.Header.Get("Cf-Connect-Proto") != "cf-connect-ip" {
++			w.WriteHeader(http.StatusMethodNotAllowed)
++			return
++		}
++		w.WriteHeader(http.StatusOK)
++		fl, _ := w.(http.Flusher)
++		if fl != nil {
++			fl.Flush()
++		}
++		fmt.Fprintf(os.Stderr, "masque h2: connect from %s
++", r.RemoteAddr)
++		done := make(chan struct{})
++		// tun -> capsule(0, pkt) as DATA + flush.
++		go func() {
++			defer close(done)
++			masquePumpTun(tundev, func(pkt []byte) {
++				if _, err := w.Write(mqCapsule(0, pkt)); err == nil && fl != nil {
++					fl.Flush()
++				}
++			})
++		}()
++		// DATA -> capsules -> tun.
++		buf := make([]byte, 4096)
++		var cap []byte
++		for {
++			n, err := r.Body.Read(buf)
++			if n > 0 {
++				cap = append(cap, buf[:n]...)
++				mqCapsules(&cap, func(typ uint64, payload []byte) {
++					if typ == 0 {
++						tundev.Write([][]byte{payload}, 0)
++					} else if typ == 3 {
++						fmt.Fprintf(os.Stderr, "masque h2: route-advertisement %d bytes
++", len(payload))
++					}
++				})
++			}
++			if err != nil {
++				break
++			}
++		}
++		<-done
++	})
++	srv := &http.Server{Handler: mux}
++	http2.ConfigureServer(srv, &http2.Server{})
++	fmt.Printf("masque h2 peer listening tcp:%s ip=%s masque-spki=%s
++", port, ip, base64.StdEncoding.EncodeToString(spki))
++	return srv.Serve(tlsLn)
++}
++
++func mustPort(s string) int {
++	n, err := strconv.Atoi(s)
++	if err != nil {
++		panic(err)
++	}
++	return n
++}
 diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/masque.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/masque.rs
-index 5d2b594f76b881fa43a3cd16adc9117570b5c267..26c691638aad7cacba924dc9d8a3533d11b8324e 100644
+index 26c691638aad7cacba924dc9d8a3533d11b8324e..56c8a127c22b8338bab94803d4cc5bfbee0536e3 100644
 --- a/ShadowRocket/ShadowCore-Windows/core/src/backend/masque.rs
 +++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/masque.rs
-@@ -52,12 +52,11 @@ use crate::poller::Socket;
- use crate::quic::{self, Quic};
- use crate::tls;
- use crate::tun::TunDevice;
--use num_bigint::BigUint;
- use quinn_proto::StreamId;
- use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
- use smoltcp::iface::SocketHandle;
--use smoltcp::socket::{dns, udp};
--use smoltcp::wire::{IpAddress, IpEndpoint, UdpMetadata};
-+use smoltcp::socket::{dns, udp::UdpMetadata};
-+use smoltcp::wire::{IpAddress, IpEndpoint};
- use std::collections::VecDeque;
- use std::io::{self, Read, Write};
- use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-@@ -580,7 +579,7 @@ fn spki_of_cert(cert_der: &[u8]) -> Option<Vec<u8>> {
- /// Sniff the DER private-key container for rustls — PKCS8 wraps an
- /// AlgorithmIdentifier SEQ, SEC1's second element is an OCTET STRING, and
- /// PKCS1's is the modulus INTEGER.
--fn key_der_variant(der: &[u8]) -> io::Result<PrivateKeyDer> {
-+fn key_der_variant(der: &[u8]) -> io::Result<PrivateKeyDer<'static>> {
-     fn tlv(b: &[u8]) -> Option<(u8, usize, usize)> {
-         if b.len() < 2 {
-             return None;
-@@ -733,10 +732,11 @@ fn cfg_from(srv: &Server) -> io::Result<MasqueCfg> {
-     // has no brutal controller; it degrades to BBR.
-     let cc = if srv.proto.eq_ignore_ascii_case("reno") {
-         "reno"
--    } else if srv.proto.eq_ignore_ascii_case("cubic") {
--        "cubic"
--    } else {
-+    } else if srv.proto.eq_ignore_ascii_case("bbr") || srv.proto.eq_ignore_ascii_case("brutal") {
-         "bbr"
-+    } else {
-+        // Empty/cubic/unknown -> the config_init default (cubic = 1).
-+        "cubic"
-     };
-     let key_der = decode_key64(&srv.private_key)
-         .ok_or_else(|| invalid("masque: invalid private key"))?;
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/masque/tests.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/masque/tests.rs
-index a41de892e956e346bca659527c20c5b68e48dfd5..88bfdd4ebb2dcd2410ddf173f8a23e1e8037549e 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/backend/masque/tests.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/masque/tests.rs
-@@ -246,12 +246,10 @@ fn h2_authority_cases() {
- fn key64_decode() {
-     let der = b"\x30\x82\x01\x02rawder";
-     assert_eq!(decode_key64(&b64(der)).unwrap(), der);
--    // base64url fallback: bytes producing - and _.
-+    // base64url fallback: [fb ff fe fd] -> "-__-_Q" (std form "+//+/Q==").
-     let raw = [0xfb, 0xff, 0xfe, 0xfd];
--    let url = "___-_Q"; // 0xfb 0xff 0xfe 0xfd in base64url
--    assert_eq!(decode_key64(url).unwrap(), raw);
--    // Standard form of the same bytes must fail to decode as url.
--    assert!(decode_key64("+/+//===").is_none() || decode_key64("+/+//===").is_some());
-+    assert_eq!(decode_key64("-__-_Q").unwrap(), raw);
-+    assert_eq!(decode_key64("+//+/Q==").unwrap(), raw);
-     assert!(decode_key64("!!!").is_none());
-     assert!(decode_key64("").is_none());
-     assert!(decode_key64("   ").is_none());
-@@ -345,7 +343,7 @@ fn self_signed_ed25519_roundtrip() {
-     let spki = spki_of_cert(&cert).unwrap();
-     assert_eq!(spki, spki_der(&key));
-     // CN=masque-client present (UTF8String body).
--    assert!(cert.windows(14).any(|w| w == b"masque-client"));
-+    assert!(cert.windows(13).any(|w| w == b"masque-client"));
-     // Signature verifies: cert = {tbs, alg, bits}; sig over tbs with pub.
-     fn tlv(b: &[u8]) -> (usize, usize) {
-         let mut len = b[1] as usize;
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/ssh/mod.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/ssh/mod.rs
-index 84e28cc8d0cf079206a20f06f638a65fe413313a..0591dbb1dcbc6989fa8ae0c8bdb358c47db4157b 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/backend/ssh/mod.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/ssh/mod.rs
-@@ -8,9 +8,9 @@
- //! `Arc<Mutex<Session>>` under each stream handle.
- 
- mod cipher;
--mod ec;
-+pub(crate) mod ec;
- mod kex;
--mod keys;
-+pub(crate) mod keys;
- mod session;
- mod udpgw;
- mod wire;
+@@ -1064,10 +1064,13 @@ impl H3Dev {
+             self.submit_connect()?;
+         }
+         // `masque_h3_advertise_default_routes` once, right after connected.
++        // Stream writes go through nghttp3, which wraps the capsule bytes in
++        // a DATA frame — `[0][len][capsule]` on the wire.
+         if self.connected && !self.routes_sent {
+             if let Some(sid) = self.sid {
+                 let cap = route_advertisement_capsule();
+-                self.write_all(sid, &cap)?;
++                let frame = h3::frame(h3::FRAME_DATA, &cap);
++                self.write_all(sid, &frame)?;
+                 self.routes_sent = true;
+             }
+         }

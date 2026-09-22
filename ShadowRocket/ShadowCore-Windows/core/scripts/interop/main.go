@@ -51,6 +51,10 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 
 	"net/netip"
+	"context"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+	"github.com/quic-go/quic-go/quicvarint"
 	awgconn "github.com/amnezia-vpn/amneziawg-go/conn"
 	awgdevice "github.com/amnezia-vpn/amneziawg-go/device"
 	awgnetstack "github.com/amnezia-vpn/amneziawg-go/tun/netstack"
@@ -2246,6 +2250,10 @@ func main() {
 	sshPass := "secret"
 	sshPubFile := ""
 	sshGW := ""
+	masque := false
+	masqueH2 := false
+	masqueIP := "10.66.0.1"
+	masqueDNS := ""
 	tlsCertPath := ""
 	args := os.Args[1:]
 	// Standalone certificate mint: `-mint-cert host cert.pem key.pem ca.der`
@@ -2475,6 +2483,24 @@ func main() {
 			}
 			sshGW = args[1]
 			args = args[1:]
+		case "-masque":
+			masque = true
+		case "-masque-h2":
+			masqueH2 = true
+		case "-masque-ip":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-masque-ip needs a value")
+				os.Exit(2)
+			}
+			masqueIP = args[1]
+			args = args[1:]
+		case "-masque-dns-name":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-masque-dns-name needs a value")
+				os.Exit(2)
+			}
+			masqueDNS = args[1]
+			args = args[1:]
 		case "-eof":
 			eof = true
 		case "-first-record-len":
@@ -2597,7 +2623,21 @@ func main() {
 		}
 		return
 	}
-	if sshMode {
+		if masque {
+		if err := serveMasqueH3(args[0], masqueIP, masqueDNS); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if masqueH2 {
+		if err := serveMasqueH2(args[0], masqueIP, masqueDNS); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+if sshMode {
 		if err := serveSSH(args[0], sshUser, sshPass, sshPubFile, sshGW); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -5024,4 +5064,351 @@ func sshDNSAnswer(query []byte, ip net.IP) []byte {
 	out = append(out, 0, 4)
 	out = append(out, ip.To4()...)
 	return out
+}
+
+
+// ---------------------------------------------------------------------------
+// MASQUE CONNECT-IP peer — quic-go HTTP/3 (extended CONNECT +
+// `:protocol: cf-connect-ip` + capsule-protocol + RFC 9297 datagrams) and an
+// x/net/http2 fallback (CONNECT + `cf-connect-proto` + capsule DATA). The IP
+// side is gVisor netstack — a real TCP/IP stack we did not write, so replies
+// carry genuine sequence/checksum correctness.
+// ---------------------------------------------------------------------------
+
+// masqueTunServices stands up the tunnel-side endpoints on the netstack host:
+// the same origin marker, UDP echo, and DNS responder the WG peer serves.
+func masqueTunServices(nstack *netstack.Net, ip netip.Addr, dnsName string) {
+	go func() {
+		ln, err := nstack.ListenTCP(&net.TCPAddr{IP: ip.AsSlice(), Port: 80})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "masque: origin listen: %v\n", err)
+			return
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, "SHADOWCORE-ORIGIN-OK\n")
+		})
+		mux.HandleFunc("/big", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "8388608")
+			blk := make([]byte, 251*4)
+			for i := range blk {
+				blk[i] = byte(i % 251)
+			}
+			for written := 0; written < 8*1024*1024; written += len(blk) {
+				w.Write(blk)
+			}
+		})
+		http.Serve(ln, mux)
+	}()
+	go func() {
+		uc, err := nstack.ListenUDP(&net.UDPAddr{IP: ip.AsSlice(), Port: 15353})
+		if err != nil {
+			return
+		}
+		buf := make([]byte, 2048)
+		for {
+			n, raddr, err := uc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			uc.WriteTo(buf[:n], raddr)
+		}
+	}()
+	if dnsName != "" {
+		go func() {
+			dc, err := nstack.ListenUDP(&net.UDPAddr{IP: ip.AsSlice(), Port: 53})
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 2048)
+			for {
+				n, raddr, err := dc.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				if resp := wgDNSAnswer(buf[:n], dnsName, ip); resp != nil {
+					dc.WriteTo(resp, raddr)
+				}
+			}
+		}()
+	}
+}
+
+// masqueCert mints the peer's TLS identity and prints its SPKI as base64 —
+// the value the client's `publicKey` pin compares (`masque_tls_verify_peer_public_key`).
+func masqueCert() (tls.Certificate, []byte) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	tpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "masque-peer"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+	if err != nil {
+		panic(err)
+	}
+	leaf, _ := x509.ParseCertificate(der)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf},
+		leaf.RawSubjectPublicKeyInfo
+}
+
+// mqDatagram encodes `varint(qsid) || varint(0) || pkt` — RFC 9297 + RFC 9484.
+func mqDatagram(qsid uint64, pkt []byte) []byte {
+	d := quicvarint.Append(nil, qsid)
+	d = quicvarint.Append(d, 0)
+	return append(d, pkt...)
+}
+
+// mqDatagramPayload strips the qsid+context prefix; -1 qsid accepts any
+// stream (we record the client's chosen qsid on the first datagram).
+func mqDatagramPayload(wantQsid *uint64, d []byte) []byte {
+	qsid, n1, err := quicvarint.Parse(d)
+	if err != nil {
+		return nil
+	}
+	if *wantQsid == ^uint64(0) {
+		*wantQsid = qsid
+	} else if qsid != *wantQsid {
+		return nil
+	}
+	ctx, n2, err := quicvarint.Parse(d[n1:])
+	if err != nil || ctx != 0 {
+		return nil
+	}
+	return d[n1+n2:]
+}
+
+// mqCapsules pops complete `[varint type][varint len][payload]` capsules off
+// buf, keeping residue — mirrors `sub_100448A1C`.
+func mqCapsules(buf *[]byte, fn func(typ uint64, payload []byte)) {
+	for {
+		typ, n1, err := quicvarint.Parse(*buf)
+		if err != nil {
+			return
+		}
+		l, n2, err := quicvarint.Parse((*buf)[n1:])
+		if err != nil {
+			return
+		}
+		end := n1 + n2 + int(l)
+		if len(*buf) < end {
+			return
+		}
+		fn(typ, (*buf)[n1+n2:end])
+		*buf = (*buf)[end:]
+	}
+}
+
+func mqCapsule(typ uint64, payload []byte) []byte {
+	c := quicvarint.Append(nil, typ)
+	c = quicvarint.Append(c, uint64(len(payload)))
+	return append(c, payload...)
+}
+
+// masquePumpTun reads netstack outbound packets and hands them to `emit`.
+func masquePumpTun(tun tunDevice, emit func(pkt []byte)) {
+	buf := make([][]byte{make([]byte, 2048)})
+	sizes := make([]int, 1)
+	for {
+		n, err := tun.Read(buf, sizes, 0)
+		if err != nil {
+			return
+		}
+		for i := 0; i < n; i++ {
+			emit(buf[i][:sizes[i]])
+		}
+	}
+}
+
+type tunDevice interface {
+	Read(buf [][]byte, sizes []int, offset int) (int, error)
+	Write(buf [][]byte, offset int) (int, error)
+}
+
+// serveMasqueH3 is the HTTP/3 peer: extended CONNECT `cf-connect-ip` with
+// capsule-protocol and H3 datagrams carrying raw IP packets to netstack.
+func serveMasqueH3(port, ipCIDR, dnsName string) error {
+	ip, err := netip.ParseAddr(ipCIDR)
+	if err != nil {
+		return fmt.Errorf("masque: bad -masque-ip: %w", err)
+	}
+	tundev, nstack, err := netstack.CreateNetTUN([]netip.Addr{ip}, nil, 1400)
+	if err != nil {
+		return fmt.Errorf("masque: netstack: %w", err)
+	}
+	masqueTunServices(nstack, ip, dnsName)
+	cert, spki := masqueCert()
+	udpLn, err := net.ListenUDP("udp", &net.UDPAddr{Port: mustPort(port)})
+	if err != nil {
+		return err
+	}
+	tlsConf := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h3"},
+		ClientAuth:   tls.RequestClientCert, // exercise the client's mTLS path
+	}
+	qln, err := quic.ListenEarly(udpLn, tlsConf, &quic.Config{EnableDatagrams: true})
+	if err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		// The binary's contract: CONNECT + :protocol cf-connect-ip +
+		// Capsule-Protocol ?1. Anything else gets refused.
+		if r.Method != http.MethodConnect || r.Proto != "cf-connect-ip" {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Header.Get(http3.CapsuleProtocolHeader) != "?1" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set(http3.CapsuleProtocolHeader, "?1")
+		w.WriteHeader(http.StatusOK)
+		str, ok := w.(http3.HTTPStreamer)
+		if !ok {
+			return
+		}
+		s := str.HTTPStream()
+		fmt.Fprintf(os.Stderr, "masque h3: connect from %s path=%s\n", r.RemoteAddr, r.URL.Path)
+		go serveMasqueH3Conn(s, tundev)
+	})
+	srv := &http3.Server{Handler: mux, EnableDatagrams: true}
+	fmt.Printf("masque h3 peer listening udp:%s ip=%s masque-spki=%s\n", port, ip, base64.StdEncoding.EncodeToString(spki))
+	return srv.ServeListener(qln)
+}
+
+func serveMasqueH3Conn(s *http3.Stream, tun tunDevice) {
+	ctx := context.Background()
+	var qsid uint64 = ^uint64(0)
+	// tun -> datagram.
+	go masquePumpTun(tun, func(pkt []byte) {
+		q := qsid
+		if q == ^uint64(0) {
+			q = 0 // client bidi stream 0 -> quarter id 0
+		}
+		s.SendDatagram(mqDatagram(q, pkt))
+	})
+	// stream DATA -> capsules (route advertisement, etc.).
+	go func() {
+		buf := make([]byte, 4096)
+		var cap []byte
+		for {
+			n, err := s.Read(buf)
+			if n > 0 {
+				cap = append(cap, buf[:n]...)
+				mqCapsules(&cap, func(typ uint64, payload []byte) {
+					if typ == 3 {
+						fmt.Fprintf(os.Stderr, "masque h3: route-advertisement %d bytes\n", len(payload))
+					} else if typ == 0 {
+						tun.Write([][]byte{payload}, 0)
+					}
+				})
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	// datagram -> tun.
+	for {
+		d, err := s.ReceiveDatagram(ctx)
+		if err != nil {
+			return
+		}
+		if pkt := mqDatagramPayload(&qsid, d); pkt != nil {
+			tun.Write([][]byte{pkt}, 0)
+		}
+	}
+}
+
+// serveMasqueH2 is the HTTP/2 fallback peer: CONNECT +
+// `cf-connect-proto: cf-connect-ip`, DATA frames carry type-0 capsules.
+func serveMasqueH2(port, ipCIDR, dnsName string) error {
+	ip, err := netip.ParseAddr(ipCIDR)
+	if err != nil {
+		return fmt.Errorf("masque: bad -masque-ip: %w", err)
+	}
+	tundev, nstack, err := netstack.CreateNetTUN([]netip.Addr{ip}, nil, 1400)
+	if err != nil {
+		return fmt.Errorf("masque: netstack: %w", err)
+	}
+	masqueTunServices(nstack, ip, dnsName)
+	cert, spki := masqueCert()
+	tcpLn, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		return err
+	}
+	tlsLn := tls.NewListener(tcpLn, &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2"},
+		ClientAuth:   tls.RequestClientCert,
+	})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.ProtoMajor != 2 ||
+			r.Header.Get("Cf-Connect-Proto") != "cf-connect-ip" {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		if fl != nil {
+			fl.Flush()
+		}
+		fmt.Fprintf(os.Stderr, "masque h2: connect from %s
+", r.RemoteAddr)
+		done := make(chan struct{})
+		// tun -> capsule(0, pkt) as DATA + flush.
+		go func() {
+			defer close(done)
+			masquePumpTun(tundev, func(pkt []byte) {
+				if _, err := w.Write(mqCapsule(0, pkt)); err == nil && fl != nil {
+					fl.Flush()
+				}
+			})
+		}()
+		// DATA -> capsules -> tun.
+		buf := make([]byte, 4096)
+		var cap []byte
+		for {
+			n, err := r.Body.Read(buf)
+			if n > 0 {
+				cap = append(cap, buf[:n]...)
+				mqCapsules(&cap, func(typ uint64, payload []byte) {
+					if typ == 0 {
+						tundev.Write([][]byte{payload}, 0)
+					} else if typ == 3 {
+						fmt.Fprintf(os.Stderr, "masque h2: route-advertisement %d bytes
+", len(payload))
+					}
+				})
+			}
+			if err != nil {
+				break
+			}
+		}
+		<-done
+	})
+	srv := &http.Server{Handler: mux}
+	http2.ConfigureServer(srv, &http2.Server{})
+	fmt.Printf("masque h2 peer listening tcp:%s ip=%s masque-spki=%s
+", port, ip, base64.StdEncoding.EncodeToString(spki))
+	return srv.Serve(tlsLn)
+}
+
+func mustPort(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		panic(err)
+	}
+	return n
 }

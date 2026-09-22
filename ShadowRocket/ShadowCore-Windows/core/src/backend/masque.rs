@@ -1064,10 +1064,13 @@ impl H3Dev {
             self.submit_connect()?;
         }
         // `masque_h3_advertise_default_routes` once, right after connected.
+        // Stream writes go through nghttp3, which wraps the capsule bytes in
+        // a DATA frame — `[0][len][capsule]` on the wire.
         if self.connected && !self.routes_sent {
             if let Some(sid) = self.sid {
                 let cap = route_advertisement_capsule();
-                self.write_all(sid, &cap)?;
+                let frame = h3::frame(h3::FRAME_DATA, &cap);
+                self.write_all(sid, &frame)?;
                 self.routes_sent = true;
             }
         }
