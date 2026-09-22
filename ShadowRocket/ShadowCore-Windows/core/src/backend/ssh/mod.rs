@@ -71,9 +71,7 @@ impl SshBackend {
         let mut key = None;
         if !self.srv.path.is_empty() {
             if let Ok(data) = std::fs::read(&self.srv.path) {
-                if let Ok(k) =
-                    keys::parse_private_key(&data, self.srv.password.as_bytes())
-                {
+                if let Ok(k) = keys::parse_private_key(&data, self.srv.password.as_bytes()) {
                     key = Some(k);
                 }
             }
@@ -302,7 +300,10 @@ impl Datagrams for SshUdp {
             buf[..n].copy_from_slice(&p[..n]);
             Ok(n)
         } else {
-            Err(io::Error::new(io::ErrorKind::WouldBlock, "ssh: no datagram"))
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "ssh: no datagram",
+            ))
         }
     }
 

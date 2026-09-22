@@ -464,8 +464,8 @@ fn sign_tbs(key: &PrivKey, tbs: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
         PrivKey::Rsa { n, d, .. } => {
             let digest = sha2::Sha256::digest(tbs);
             let em_len = ((n.bits() + 7) / 8) as usize;
-            let em = keys::rsa_emsa("sha256", &digest, em_len)
-                .ok_or_else(|| bad("masque: rsa pad"))?;
+            let em =
+                keys::rsa_emsa("sha256", &digest, em_len).ok_or_else(|| bad("masque: rsa pad"))?;
             let sig = keys::rsa_crypt(d, n, &em);
             Ok((der_seq(&[&der_oid(OID_SHA256_WITH_RSA), &der_null()]), sig))
         }
@@ -605,8 +605,7 @@ fn key_der_variant(der: &[u8]) -> io::Result<PrivateKeyDer<'static>> {
     }
     let rest = &der[hl..hl + len];
     let (_, hl2, len2) = tlv(rest).ok_or_else(|| invalid("masque: bad key DER"))?;
-    let (t2, _, _) =
-        tlv(&rest[hl2 + len2..]).ok_or_else(|| invalid("masque: bad key DER"))?;
+    let (t2, _, _) = tlv(&rest[hl2 + len2..]).ok_or_else(|| invalid("masque: bad key DER"))?;
     let v = der.to_vec();
     Ok(match t2 {
         0x30 => PrivateKeyDer::Pkcs8(v.into()),
@@ -738,8 +737,8 @@ fn cfg_from(srv: &Server) -> io::Result<MasqueCfg> {
         // Empty/cubic/unknown -> the config_init default (cubic = 1).
         "cubic"
     };
-    let key_der = decode_key64(&srv.private_key)
-        .ok_or_else(|| invalid("masque: invalid private key"))?;
+    let key_der =
+        decode_key64(&srv.private_key).ok_or_else(|| invalid("masque: invalid private key"))?;
     let pin = if srv.allow_insecure {
         None
     } else {
@@ -772,7 +771,9 @@ fn rustls_config(cfg: &MasqueCfg, alpn: &[u8]) -> io::Result<rustls::ClientConfi
     let key_der = key_der_variant(&cfg.key_der)?;
     let mut c = rustls::ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SpkiPin { pin: cfg.pin.clone() }))
+        .with_custom_certificate_verifier(Arc::new(SpkiPin {
+            pin: cfg.pin.clone(),
+        }))
         .with_client_auth_cert(vec![CertificateDer::from(cert)], key_der)
         .map_err(|e| invalid(format!("masque: client cert: {e}")))?;
     c.alpn_protocols = vec![alpn.to_vec()];
@@ -964,10 +965,7 @@ impl H3Dev {
             }
         }
         // Drain classified uni streams.
-        for (sid, buf_is_ctrl) in [
-            (self.ctrl_stream, true),
-            (self.enc_stream, false),
-        ] {
+        for (sid, buf_is_ctrl) in [(self.ctrl_stream, true), (self.enc_stream, false)] {
             if let Some(id) = sid {
                 let mut tmp = [0u8; 8192];
                 loop {
@@ -1035,8 +1033,7 @@ impl H3Dev {
                                         }
                                     }
                                     Err(_) => {
-                                        self.dead =
-                                            Some("masque h3: bad response headers".into());
+                                        self.dead = Some("masque h3: bad response headers".into());
                                     }
                                 }
                             }
@@ -1298,7 +1295,10 @@ impl Inner {
         // CONNECT-IP assigns addresses out of band (`server.ip`); absent, the
         // interface runs unnumbered — smoltcp still needs a source address and
         // any_ip accepts the replies (same placeholder as openconnect).
-        let addrs = vec![(IpAddress::from(std::net::Ipv4Addr::new(10, 200, 200, 200)), 32)];
+        let addrs = vec![(
+            IpAddress::from(std::net::Ipv4Addr::new(10, 200, 200, 200)),
+            32,
+        )];
         let mut net = Net::with_addrs(dev, &addrs, link_mtu);
         net.add_default_route(smoltcp::wire::Ipv4Address::new(10, 200, 200, 200));
         Ok(Inner { net, dns })
@@ -1356,7 +1356,14 @@ impl MasqueBackend {
     fn session(&self) -> io::Result<Arc<Mutex<Inner>>> {
         let mut slot = self.inner.lock().expect("masque session slot");
         if let Some(inner) = slot.as_ref() {
-            if inner.lock().expect("masque inner").net.dev_mut().dead().is_none() {
+            if inner
+                .lock()
+                .expect("masque inner")
+                .net
+                .dev_mut()
+                .dead()
+                .is_none()
+            {
                 return Ok(inner.clone());
             }
             *slot = None;
@@ -1397,7 +1404,10 @@ impl MasqueBackend {
                 }
             }
             if StdInstant::now() > deadline {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "masque: connect timeout"));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "masque: connect timeout",
+                ));
             }
             std::thread::sleep(Duration::from_millis(4));
         }
@@ -1498,7 +1508,10 @@ impl Write for MqStream {
         }
         let s = g.net.tcp(self.handle);
         if !s.may_send() {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "masque: flow closed"));
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "masque: flow closed",
+            ));
         }
         let n = s.send_slice(buf).unwrap_or(0);
         self.wants_write.store(n < buf.len(), Ordering::Relaxed);

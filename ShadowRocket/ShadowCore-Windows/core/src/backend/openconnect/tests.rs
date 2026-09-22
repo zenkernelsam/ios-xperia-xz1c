@@ -148,7 +148,7 @@ fn reply_xml_emission_rules() {
     let xml = reply_xml(&st, &srv2, &[], false);
     assert!(xml.contains("<group-select>all</group-select>"));
     assert!(!xml.contains("<password>")); // empty password never emitted
-    // Explicit group_list select → emitted even with a nonempty field set.
+                                          // Explicit group_list select → emitted even with a nonempty field set.
     let xml = reply_xml(&st, &srv, &["username".to_string()], true);
     assert!(xml.contains("<group-select>engineering</group-select>"));
 }
@@ -186,7 +186,9 @@ fn cookie_filter_is_webvpn_only() {
 fn post_request_shape() {
     let st = AuthState::new();
     let req = String::from_utf8(post_request(&st, "vpn.test", "<x/>")).unwrap();
-    assert!(req.starts_with("POST / HTTP/1.1\r\nHost: vpn.test\r\nUser-Agent: AnyConnect Apple 4.10.06079\r\n"));
+    assert!(req.starts_with(
+        "POST / HTTP/1.1\r\nHost: vpn.test\r\nUser-Agent: AnyConnect Apple 4.10.06079\r\n"
+    ));
     assert!(req.contains("X-CSTP-Version: 1\r\nX-Transcend-Version: 1\r\nX-Aggregate-Auth: 1\r\nX-AnyConnect-Platform: ios\r\nX-Cisco-No-Cache: 1\r\n"));
     assert!(req.contains("Content-Length: 4\r\nContent-Type: application/xml\r\n\r\n<x/>"));
     // Redirected auth path lands on the request line.
@@ -253,8 +255,7 @@ mod interop {
         s.host = host.to_string();
         s.port = port.parse().expect("port");
         s.user = std::env::var("SHADOWCORE_OC_USER").unwrap_or_else(|_| "alice".into());
-        s.password =
-            std::env::var("SHADOWCORE_OC_PASSWORD").unwrap_or_else(|_| "secret".into());
+        s.password = std::env::var("SHADOWCORE_OC_PASSWORD").unwrap_or_else(|_| "secret".into());
         s.cert = std::env::var("SHADOWCORE_OC_CERT").unwrap_or_default();
         s.sni = std::env::var("SHADOWCORE_OC_SNI").unwrap_or_default();
         s.uuid = std::env::var("SHADOWCORE_OC_UUID").unwrap_or_else(|_| "test-device".into());
@@ -347,7 +348,8 @@ mod interop {
         let backend = new(&s).expect("backend");
         // The ocserv config points DNS at the WSL host's resolver; dial a
         // name the test rig answers (dns.test → the echo's origin).
-        let target = std::env::var("SHADOWCORE_OC_DNS_TARGET").expect("set SHADOWCORE_OC_DNS_TARGET");
+        let target =
+            std::env::var("SHADOWCORE_OC_DNS_TARGET").expect("set SHADOWCORE_OC_DNS_TARGET");
         let mut conn = backend.dial(&target).expect("dial by name");
         conn.write_all(b"GET / HTTP/1.1\r\nHost: dns.test\r\nConnection: close\r\n\r\n")
             .expect("write");
@@ -368,10 +370,7 @@ mod interop {
         let backend = new(&s).expect("backend");
         let target =
             std::env::var("SHADOWCORE_OC_TARGET").expect("set SHADOWCORE_OC_TARGET=host:port");
-        let err = backend
-            .dial(&target)
-            .err()
-            .expect("bad password must fail");
+        let err = backend.dial(&target).err().expect("bad password must fail");
         let msg = err.to_string();
         assert!(
             msg.contains("auth") || msg.contains("openconnect"),
@@ -393,10 +392,7 @@ mod interop {
         let backend = new(&s).expect("backend");
         let target =
             std::env::var("SHADOWCORE_OC_TARGET").expect("set SHADOWCORE_OC_TARGET=host:port");
-        let err = backend
-            .dial(&target)
-            .err()
-            .expect("wrong CA pin must fail");
+        let err = backend.dial(&target).err().expect("wrong CA pin must fail");
         let msg = err.to_string();
         assert!(
             msg.contains("certificate") || msg.contains("tls") || msg.contains("openconnect"),

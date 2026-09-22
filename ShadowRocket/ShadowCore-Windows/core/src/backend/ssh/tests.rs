@@ -28,7 +28,10 @@ fn wire_roundtrip() {
     let mut r = R::new(&buf);
     assert_eq!(r.u8(), Some(0x2a));
     assert_eq!(r.u32(), Some(0xdeadbeef));
-    assert_eq!(r.take(8), Some(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88][..]));
+    assert_eq!(
+        r.take(8),
+        Some(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88][..])
+    );
     assert_eq!(r.str(), Some(&b"hello"[..]));
     assert_eq!(r.str(), Some(&b""[..]));
     assert_eq!(r.str(), Some(&b"a,b,z"[..]));
@@ -147,7 +150,10 @@ fn derive_key_letters_differ_and_extend() {
     let long = kex::derive_key(&k, h, b'C', sid, kex::HashId::Sha256, 80);
     assert_eq!(long.len(), 80);
     // Prefix property: K1 sits at the head of the expanded stream.
-    assert_eq!(&long[..32], &kex::derive_key(&k, h, b'C', sid, kex::HashId::Sha256, 32)[..]);
+    assert_eq!(
+        &long[..32],
+        &kex::derive_key(&k, h, b'C', sid, kex::HashId::Sha256, 32)[..]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -155,13 +161,22 @@ fn derive_key_letters_differ_and_extend() {
 // ---------------------------------------------------------------------------
 
 fn key_material(n: usize, seed: u8) -> Vec<u8> {
-    (0..n).map(|i| seed.wrapping_add(i as u8).wrapping_mul(37)).collect()
+    (0..n)
+        .map(|i| seed.wrapping_add(i as u8).wrapping_mul(37))
+        .collect()
 }
 
 fn roundtrip(cipher: CipherKind, mac: MacKind) {
     let key = key_material(cipher.key_len(), 0x11);
     // GCM wants a 12-byte IV; other kinds take exactly their iv_len.
-    let iv = key_material(if cipher.is_aead() { 12 } else { cipher.iv_len() }, 0x22);
+    let iv = key_material(
+        if cipher.is_aead() {
+            12
+        } else {
+            cipher.iv_len()
+        },
+        0x22,
+    );
     let mk = key_material(mac.key_len(), 0x33);
     let mut enc = Dir::new(cipher, mac, &key, &iv, &mk, true).unwrap();
     let mut dec = Dir::new(cipher, mac, &key, &iv, &mk, false).unwrap();
@@ -184,7 +199,12 @@ fn roundtrip(cipher: CipherKind, mac: MacKind) {
 
 #[test]
 fn packet_roundtrip_all_ciphers() {
-    for mac in [MacKind::None, MacKind::Sha1, MacKind::Sha256Etm, MacKind::Sha1_96] {
+    for mac in [
+        MacKind::None,
+        MacKind::Sha1,
+        MacKind::Sha256Etm,
+        MacKind::Sha1_96,
+    ] {
         for &name in CipherKind::NAMES {
             let c = CipherKind::from_name(name).unwrap();
             roundtrip(c, mac);
@@ -202,7 +222,14 @@ fn packet_tamper_detected() {
         (CipherKind::Aes128Cbc, MacKind::Sha1),
     ] {
         let key = key_material(cipher.key_len(), 7);
-        let iv = key_material(if cipher.is_aead() { 12 } else { cipher.iv_len() }, 8);
+        let iv = key_material(
+            if cipher.is_aead() {
+                12
+            } else {
+                cipher.iv_len()
+            },
+            8,
+        );
         let mk = key_material(mac.key_len(), 9);
         let mut enc = Dir::new(cipher, mac, &key, &iv, &mk, true).unwrap();
         let mut dec = Dir::new(cipher, mac, &key, &iv, &mk, false).unwrap();
@@ -221,8 +248,24 @@ fn packet_len_streaming() {
     // packet_len on a prefix, open on the full wire — the real split.
     let key = key_material(16, 3);
     let iv = key_material(16, 4); // aes128-ctr: 16-byte IV
-    let mut enc = Dir::new(CipherKind::Aes128Ctr, MacKind::Sha256, &key, &iv, &key, true).unwrap();
-    let mut dec = Dir::new(CipherKind::Aes128Ctr, MacKind::Sha256, &key, &iv, &key, false).unwrap();
+    let mut enc = Dir::new(
+        CipherKind::Aes128Ctr,
+        MacKind::Sha256,
+        &key,
+        &iv,
+        &key,
+        true,
+    )
+    .unwrap();
+    let mut dec = Dir::new(
+        CipherKind::Aes128Ctr,
+        MacKind::Sha256,
+        &key,
+        &iv,
+        &key,
+        false,
+    )
+    .unwrap();
     let mut wire = Vec::new();
     enc.seal(&vec![0x5eu8; 400], &mut wire).unwrap();
     let probe = dec.probe_len();
@@ -340,7 +383,9 @@ fn parse_rsa_pkcs1_pem() {
 #[test]
 fn parse_ed25519_openssh() {
     // The fixture file holds two PEM blocks; slice to the OpenSSH one.
-    let start = TESTKEYS_PEM.find("-----BEGIN OPENSSH PRIVATE KEY-----").unwrap();
+    let start = TESTKEYS_PEM
+        .find("-----BEGIN OPENSSH PRIVATE KEY-----")
+        .unwrap();
     let k = keys::parse_private_key(TESTKEYS_PEM[start..].as_bytes(), b"").unwrap();
     match &k {
         keys::PrivKey::Ed25519 { pub_, .. } => {
@@ -368,7 +413,12 @@ fn ecdsa_p521_sign_verify() {
     assert_eq!(alg, "ecdsa-sha2-nistp521");
     let data = b"userauth-payload";
     let sig = k.sign(data).unwrap();
-    assert!(keys::verify_signature("ecdsa-sha2-nistp521", &hk, data, &sig));
+    assert!(keys::verify_signature(
+        "ecdsa-sha2-nistp521",
+        &hk,
+        data,
+        &sig
+    ));
 }
 
 #[test]
@@ -395,11 +445,21 @@ fn base64(b: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();
     for c in b.chunks(3) {
-        let v = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | *c.get(2).unwrap_or(&0) as u32;
+        let v = ((c[0] as u32) << 16)
+            | ((*c.get(1).unwrap_or(&0) as u32) << 8)
+            | *c.get(2).unwrap_or(&0) as u32;
         s.push(T[(v >> 18) as usize & 63] as char);
         s.push(T[(v >> 12) as usize & 63] as char);
-        s.push(if c.len() > 1 { T[(v >> 6) as usize & 63] as char } else { '=' });
-        s.push(if c.len() > 2 { T[v as usize & 63] as char } else { '=' });
+        s.push(if c.len() > 1 {
+            T[(v >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        s.push(if c.len() > 2 {
+            T[v as usize & 63] as char
+        } else {
+            '='
+        });
     }
     s
 }
@@ -544,8 +604,7 @@ mod interop {
         s.host = host.to_string();
         s.port = port.parse().expect("port");
         s.user = std::env::var("SHADOWCORE_SSH_USER").unwrap_or_else(|_| "alice".into());
-        s.password =
-            std::env::var("SHADOWCORE_SSH_PASSWORD").unwrap_or_else(|_| "secret".into());
+        s.password = std::env::var("SHADOWCORE_SSH_PASSWORD").unwrap_or_else(|_| "secret".into());
         s.path = std::env::var("SHADOWCORE_SSH_KEYFILE").unwrap_or_default();
         s.udp = udp;
         s
@@ -578,8 +637,8 @@ mod interop {
     #[ignore = "needs the Go ssh peer: run scripts/interop.sh"]
     fn ssh_interop_tcp_password() {
         let s = srv(0);
-        let target = std::env::var("SHADOWCORE_SSH_TARGET")
-            .expect("set SHADOWCORE_SSH_TARGET=host:port");
+        let target =
+            std::env::var("SHADOWCORE_SSH_TARGET").expect("set SHADOWCORE_SSH_TARGET=host:port");
         let backend = new(&s).expect("backend");
         let mut conn = backend.dial(&target).expect("dial");
         conn.write_all(b"GET / HTTP/1.1\r\nHost: ssh.test\r\nConnection: close\r\n\r\n")
@@ -601,8 +660,8 @@ mod interop {
         if s.path.is_empty() {
             panic!("set SHADOWCORE_SSH_KEYFILE to an OpenSSH private key");
         }
-        let target = std::env::var("SHADOWCORE_SSH_TARGET")
-            .expect("set SHADOWCORE_SSH_TARGET=host:port");
+        let target =
+            std::env::var("SHADOWCORE_SSH_TARGET").expect("set SHADOWCORE_SSH_TARGET=host:port");
         let backend = new(&s).expect("backend");
         let mut conn = backend.dial(&target).expect("dial");
         conn.write_all(b"GET / HTTP/1.1\r\nHost: ssh.test\r\nConnection: close\r\n\r\n")
@@ -702,8 +761,8 @@ mod interop {
     #[ignore = "needs the Go ssh peer: run scripts/interop.sh"]
     fn ssh_interop_perf() {
         let s = srv(0);
-        let target = std::env::var("SHADOWCORE_SSH_TARGET")
-            .expect("set SHADOWCORE_SSH_TARGET=host:port");
+        let target =
+            std::env::var("SHADOWCORE_SSH_TARGET").expect("set SHADOWCORE_SSH_TARGET=host:port");
         let backend = new(&s).expect("backend");
         let t0 = StdInstant::now();
         let mut conn = backend.dial(&target).expect("dial");
@@ -739,10 +798,7 @@ mod interop {
             .map(|i| i + 4)
             .unwrap_or(0);
         let body = &got[body_at..];
-        let ok = body
-            .iter()
-            .enumerate()
-            .all(|(i, b)| *b == (i % 251) as u8);
+        let ok = body.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8);
         eprintln!(
             "ssh perf: {} bytes body in {:.2}s = {:.2} MB/s, dial={:.1}ms, ttfb={:?}, ramp_ok={}",
             body.len(),
@@ -765,16 +821,18 @@ mod interop {
             .expect("set SHADOWCORE_SSH_HPKP to the peer's printed pin");
         let mut s = srv(0);
         s.hpkp = pin;
-        let target = std::env::var("SHADOWCORE_SSH_TARGET")
-            .expect("set SHADOWCORE_SSH_TARGET=host:port");
+        let target =
+            std::env::var("SHADOWCORE_SSH_TARGET").expect("set SHADOWCORE_SSH_TARGET=host:port");
         let backend = new(&s).expect("backend");
         let mut conn = backend.dial(&target).expect("dial with correct pin");
-        conn.write_all(b"GET / HTTP/1.1
+        conn.write_all(
+            b"GET / HTTP/1.1
 Host: ssh.test
 Connection: close
 
-")
-            .expect("write");
+",
+        )
+        .expect("write");
         conn.flush().expect("flush");
         let got = read_to_marker(conn.as_mut(), b"SHADOWCORE-ORIGIN-OK");
         assert!(

@@ -210,9 +210,7 @@ pub(crate) fn install_keys(
     out_seq: u32,
     in_seq: u32,
 ) -> io::Result<(Dir, Dir)> {
-    let dk = |letter: u8, len: usize| {
-        derive_key(k, h, letter, session_id, algos.hash_id(), len)
-    };
+    let dk = |letter: u8, len: usize| derive_key(k, h, letter, session_id, algos.hash_id(), len);
     let iv_c = dk(b'A', algos.c_out.iv_len());
     let iv_s = dk(b'B', algos.c_in.iv_len());
     let k_c = dk(b'C', algos.c_out.key_len());
@@ -282,14 +280,10 @@ pub(crate) fn kex_new(name: &str) -> io::Result<(Kex, Vec<u8>)> {
     match name {
         "curve25519-sha256" | "curve25519-sha256@libssh.org" => {
             let rng = ring::rand::SystemRandom::new();
-            let priv_ = ring::agreement::EphemeralPrivateKey::generate(
-                &ring::agreement::X25519,
-                &rng,
-            )
-            .map_err(|_| bad("x25519 keygen"))?;
-            let pub_ = priv_
-                .compute_public_key()
-                .map_err(|_| bad("x25519 pub"))?;
+            let priv_ =
+                ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::X25519, &rng)
+                    .map_err(|_| bad("x25519 keygen"))?;
+            let pub_ = priv_.compute_public_key().map_err(|_| bad("x25519 pub"))?;
             let mut e = [0u8; 32];
             e.copy_from_slice(pub_.as_ref());
             Ok((Kex::X25519 { priv_, pub_: e }, e.to_vec()))
@@ -302,27 +296,38 @@ pub(crate) fn kex_new(name: &str) -> io::Result<(Kex, Vec<u8>)> {
             };
             let _ = p521;
             let rng = ring::rand::SystemRandom::new();
-            let priv_ =
-                ring::agreement::EphemeralPrivateKey::generate(alg, &rng)
-                    .map_err(|_| bad("ecdh keygen"))?;
+            let priv_ = ring::agreement::EphemeralPrivateKey::generate(alg, &rng)
+                .map_err(|_| bad("ecdh keygen"))?;
             let pub_ = priv_.compute_public_key().map_err(|_| bad("ecdh pub"))?;
             let e = pub_.as_ref().to_vec();
             let kx = if name.ends_with("p256") {
-                Kex::EcdhP256 { priv_, pub_: e.clone() }
+                Kex::EcdhP256 {
+                    priv_,
+                    pub_: e.clone(),
+                }
             } else {
-                Kex::EcdhP384 { priv_, pub_: e.clone() }
+                Kex::EcdhP384 {
+                    priv_,
+                    pub_: e.clone(),
+                }
             };
             Ok((kx, e))
         }
         "ecdh-sha2-nistp521" => {
             let c = super::ec::p521c();
             let d = random_scalar(528) % &c.n;
-            let q = super::ec::scalar_mul(c, &d, &c.g())
-                .ok_or_else(|| bad("p521 pubkey"))?;
+            let q = super::ec::scalar_mul(c, &d, &c.g()).ok_or_else(|| bad("p521 pubkey"))?;
             let e = super::ec::encode_point(c, &q);
-            Ok((Kex::EcdhP521 { priv_: d, pub_: e.clone() }, e))
+            Ok((
+                Kex::EcdhP521 {
+                    priv_: d,
+                    pub_: e.clone(),
+                },
+                e,
+            ))
         }
-        "diffie-hellman-group16-sha512" | "diffie-hellman-group14-sha256"
+        "diffie-hellman-group16-sha512"
+        | "diffie-hellman-group14-sha256"
         | "diffie-hellman-group14-sha1" => {
             let (p, g) = if name.contains("group16") {
                 (group16(), BigUint::from(2u32))
@@ -332,7 +337,12 @@ pub(crate) fn kex_new(name: &str) -> io::Result<(Kex, Vec<u8>)> {
             let x = random_scalar(256);
             let e = g.modpow(&x, &p);
             Ok((
-                Kex::Dh { p, g, x, e: e.clone() },
+                Kex::Dh {
+                    p,
+                    g,
+                    x,
+                    e: e.clone(),
+                },
                 e.to_bytes_be(),
             ))
         }
@@ -347,13 +357,10 @@ pub(crate) fn kex_finish(kx: Kex, f: &[u8]) -> io::Result<BigUint> {
             if f.len() != 32 {
                 return Err(bad("x25519 reply len"));
             }
-            let peer = ring::agreement::UnparsedPublicKey::new(
-                &ring::agreement::X25519,
-                f.to_vec(),
-            );
-            let secret: Vec<u8> =
-                ring::agreement::agree_ephemeral(priv_, &peer, |k| k.to_vec())
-                    .map_err(|_| bad("x25519 agree"))?;
+            let peer =
+                ring::agreement::UnparsedPublicKey::new(&ring::agreement::X25519, f.to_vec());
+            let secret: Vec<u8> = ring::agreement::agree_ephemeral(priv_, &peer, |k| k.to_vec())
+                .map_err(|_| bad("x25519 agree"))?;
             Ok(BigUint::from_bytes_be(&secret))
         }
         Kex::EcdhP256 { priv_, .. } | Kex::EcdhP384 { priv_, .. } => {
@@ -364,17 +371,14 @@ pub(crate) fn kex_finish(kx: Kex, f: &[u8]) -> io::Result<BigUint> {
                 &ring::agreement::ECDH_P384
             };
             let peer = ring::agreement::UnparsedPublicKey::new(alg, f.to_vec());
-            let secret: Vec<u8> =
-                ring::agreement::agree_ephemeral(priv_, &peer, |k| k.to_vec())
-                    .map_err(|_| bad("ecdh agree"))?;
+            let secret: Vec<u8> = ring::agreement::agree_ephemeral(priv_, &peer, |k| k.to_vec())
+                .map_err(|_| bad("ecdh agree"))?;
             Ok(BigUint::from_bytes_be(&secret))
         }
         Kex::EcdhP521 { priv_, .. } => {
             let c = super::ec::p521c();
-            let q = super::ec::decode_point(c, f)
-                .ok_or_else(|| bad("p521 peer point"))?;
-            let s = super::ec::scalar_mul(c, &priv_, &q)
-                .ok_or_else(|| bad("p521 mul"))?;
+            let q = super::ec::decode_point(c, f).ok_or_else(|| bad("p521 peer point"))?;
+            let s = super::ec::scalar_mul(c, &priv_, &q).ok_or_else(|| bad("p521 mul"))?;
             if s.inf {
                 return Err(bad("p521 infinity"));
             }
@@ -406,8 +410,7 @@ pub(crate) fn kex_e_field(w: &mut W, e: &[u8], is_dh: bool) {
 // ---------------------------------------------------------------------------
 
 fn group14() -> BigUint {
-    BigUint::from_bytes_be(&hex(
-        "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1\
+    BigUint::from_bytes_be(&hex("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1\
          29024E088A67CC74020BBEA63B139B22514A08798E3404DD\
          EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C2\
          45E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406\
@@ -417,13 +420,11 @@ fn group14() -> BigUint {
          077096966D670C354E4ABC9804F1746C08CA18217C3290\
          5E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5\
          C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE5\
-         15D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF",
-    ))
+         15D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF"))
 }
 
 fn group16() -> BigUint {
-    BigUint::from_bytes_be(&hex(
-        "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1\
+    BigUint::from_bytes_be(&hex("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1\
          29024E088A67CC74020BBEA63B139B22514A08798E3404DD\
          EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C2\
          45E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406\
@@ -445,8 +446,7 @@ fn group16() -> BigUint {
          5D99B2964FA090C3A2233BA186515BE7ED1F612970CEE2\
          D7AFB81BDD762170481CD0069127D5B05AA993B4EA988D\
          8FDDC186FFB7DC90A6C08F4DF435C934063199FFFFFFFF\
-         FFFFFFFF",
-    ))
+         FFFFFFFF"))
 }
 
 #[cfg(test)]

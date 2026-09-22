@@ -26,9 +26,17 @@ use super::wire::{bad, R, W};
 // ---------------------------------------------------------------------------
 
 pub(crate) enum HostKey {
-    Rsa { e: BigUint, n: BigUint },
-    Ecdsa { curve: &'static super::ec::Curve, q: super::ec::Point },
-    Ed25519 { key: [u8; 32] },
+    Rsa {
+        e: BigUint,
+        n: BigUint,
+    },
+    Ecdsa {
+        curve: &'static super::ec::Curve,
+        q: super::ec::Point,
+    },
+    Ed25519 {
+        key: [u8; 32],
+    },
 }
 
 /// Parse the server's host-key blob (the `K_S` string).
@@ -94,12 +102,12 @@ const DER_SHA1: &[u8] = &[
     0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
 ];
 const DER_SHA256: &[u8] = &[
-    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
-    0x05, 0x00, 0x04, 0x20,
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
 ];
 const DER_SHA512: &[u8] = &[
-    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03,
-    0x05, 0x00, 0x04, 0x40,
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+    0x00, 0x04, 0x40,
 ];
 
 pub(crate) fn rsa_emsa(hash_name: &str, digest: &[u8], em_len: usize) -> Option<Vec<u8>> {
@@ -201,13 +209,20 @@ pub(crate) fn verify_signature(
 // ---------------------------------------------------------------------------
 
 pub(crate) enum PrivKey {
-    Ed25519 { seed: [u8; 32], pub_: [u8; 32] },
+    Ed25519 {
+        seed: [u8; 32],
+        pub_: [u8; 32],
+    },
     Ecdsa {
         curve: &'static super::ec::Curve,
         d: BigUint,
         q: super::ec::Point,
     },
-    Rsa { n: BigUint, e: BigUint, d: BigUint },
+    Rsa {
+        n: BigUint,
+        e: BigUint,
+        d: BigUint,
+    },
 }
 
 impl PrivKey {
@@ -265,8 +280,8 @@ impl PrivKey {
                     "nistp384" => sha2::Sha384::digest(data).to_vec(),
                     _ => sha2::Sha512::digest(data).to_vec(),
                 };
-                let (r, s) = super::ec::ecdsa_sign(curve, d, &digest)
-                    .ok_or_else(|| bad("ecdsa sign"))?;
+                let (r, s) =
+                    super::ec::ecdsa_sign(curve, d, &digest).ok_or_else(|| bad("ecdsa sign"))?;
                 let mut inner = W::new();
                 inner.mpint(&r).mpint(&s);
                 let mut sig = W::new();
@@ -390,10 +405,7 @@ fn parse_openssh(blob: &[u8], passphrase: &[u8]) -> io::Result<PrivKey> {
         return Err(bad("multi-key file"));
     }
     r.str().ok_or_else(|| bad("pubkey"))?; // public blob, ignored
-    let mut priv_section = r
-        .str()
-        .ok_or_else(|| bad("priv section"))?
-        .to_vec();
+    let mut priv_section = r.str().ok_or_else(|| bad("priv section"))?.to_vec();
 
     if cipher != "none" {
         if kdf != "bcrypt" {
@@ -619,14 +631,7 @@ fn ctr04(key: &[u8], iv: &[u8]) -> io::Result<Box<dyn FnMut(&mut [u8]) + Send>> 
         24 => super::cipher::CipherKind::Aes192Ctr,
         _ => super::cipher::CipherKind::Aes256Ctr,
     };
-    let mut dir = super::cipher::Dir::new(
-        kind,
-        super::cipher::MacKind::None,
-        key,
-        iv,
-        &[],
-        true,
-    )?;
+    let mut dir = super::cipher::Dir::new(kind, super::cipher::MacKind::None, key, iv, &[], true)?;
     Ok(Box::new(move |b: &mut [u8]| dir.apply_raw(b)))
 }
 
@@ -636,13 +641,6 @@ fn cbc_dec(key: &[u8], iv: &[u8]) -> io::Result<Box<dyn FnMut(&mut [u8]) + Send>
         24 => super::cipher::CipherKind::Aes192Cbc,
         _ => super::cipher::CipherKind::Aes256Cbc,
     };
-    let mut dir = super::cipher::Dir::new(
-        kind,
-        super::cipher::MacKind::None,
-        key,
-        iv,
-        &[],
-        false,
-    )?;
+    let mut dir = super::cipher::Dir::new(kind, super::cipher::MacKind::None, key, iv, &[], false)?;
     Ok(Box::new(move |b: &mut [u8]| dir.apply_raw(b)))
 }

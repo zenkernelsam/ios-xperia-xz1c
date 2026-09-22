@@ -2352,7 +2352,6 @@ mod tests {
         );
     }
 
-
     /// Throughput/latency probe: 8 MiB ramp through the node, byte-verified.
     /// Prints MB/s and time-to-first-byte so the perf step leaves evidence.
     #[test]
@@ -2397,10 +2396,7 @@ mod tests {
             .map(|i| i + 4)
             .unwrap_or(0);
         let body = &got[body_at..];
-        let ok = body
-            .iter()
-            .enumerate()
-            .all(|(i, b)| *b == (i % 251) as u8);
+        let ok = body.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8);
         eprintln!(
             "mieru perf: {} bytes body in {:.2}s = {:.2} MB/s, dial={:.1}ms, ttfb={:?}, ramp_ok={}",
             body.len(),

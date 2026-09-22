@@ -240,18 +240,18 @@ impl SshMac {
     pub fn new(kind: MacKind, key: &[u8]) -> SshMac {
         let core = match kind {
             MacKind::None => None,
-            MacKind::Sha256 | MacKind::Sha256Etm => {
-                Some(MacCore::Sha256(Hmac::<sha2::Sha256>::new_from_slice(key).expect("hmac")))
-            }
-            MacKind::Sha512 | MacKind::Sha512Etm => {
-                Some(MacCore::Sha512(Hmac::<sha2::Sha512>::new_from_slice(key).expect("hmac")))
-            }
-            MacKind::Sha1 | MacKind::Sha1Etm | MacKind::Sha1_96 => {
-                Some(MacCore::Sha1(Hmac::<sha1::Sha1>::new_from_slice(key).expect("hmac")))
-            }
-            MacKind::Md5 | MacKind::Md5_96 => {
-                Some(MacCore::Md5(Hmac::<md5::Md5>::new_from_slice(key).expect("hmac")))
-            }
+            MacKind::Sha256 | MacKind::Sha256Etm => Some(MacCore::Sha256(
+                Hmac::<sha2::Sha256>::new_from_slice(key).expect("hmac"),
+            )),
+            MacKind::Sha512 | MacKind::Sha512Etm => Some(MacCore::Sha512(
+                Hmac::<sha2::Sha512>::new_from_slice(key).expect("hmac"),
+            )),
+            MacKind::Sha1 | MacKind::Sha1Etm | MacKind::Sha1_96 => Some(MacCore::Sha1(
+                Hmac::<sha1::Sha1>::new_from_slice(key).expect("hmac"),
+            )),
+            MacKind::Md5 | MacKind::Md5_96 => Some(MacCore::Md5(
+                Hmac::<md5::Md5>::new_from_slice(key).expect("hmac"),
+            )),
             MacKind::Ripemd160 | MacKind::Ripemd160Openssh => Some(MacCore::Ripemd160(
                 Hmac::<ripemd::Ripemd160>::new_from_slice(key).expect("hmac"),
             )),
@@ -399,7 +399,10 @@ where
                 self.next_block();
             }
             let n = (bs - self.ks_off).min(data.len() - off);
-            for (b, k) in data[off..off + n].iter_mut().zip(&self.ks[self.ks_off..self.ks_off + n]) {
+            for (b, k) in data[off..off + n]
+                .iter_mut()
+                .zip(&self.ks[self.ks_off..self.ks_off + n])
+            {
                 *b ^= *k;
             }
             off += n;
@@ -436,8 +439,7 @@ impl Bulk for Rc4 {
             self.i = self.i.wrapping_add(1);
             self.j = self.j.wrapping_add(self.s[self.i as usize]);
             self.s.swap(self.i as usize, self.j as usize);
-            *b ^= self.s
-                [(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
+            *b ^= self.s[(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
         }
     }
 }
@@ -624,7 +626,7 @@ impl Dir {
                 macro_rules! mk {
                     ($t:ty) => {
                         Box::new(Ctr::<$t>::new(key, iv)?) as Box<dyn Bulk>
-                    }
+                    };
                 }
                 let c = match kind {
                     CipherKind::Aes128Ctr => mk!(aes04::Aes128),
@@ -642,7 +644,7 @@ impl Dir {
                 macro_rules! mk {
                     ($t:ty) => {
                         Box::new(Cbc::<$t>::new(key, iv, encrypt)?) as Box<dyn Bulk>
-                    }
+                    };
                 }
                 let c: Box<dyn Bulk> = match kind {
                     CipherKind::Aes128Cbc => mk!(aes04::Aes128),
@@ -890,7 +892,8 @@ impl Dir {
                     }
                     Self::strip_pad(&plain)
                 } else {
-                    let mut plain = head.unwrap_or_else(|| ct[..ct.len().min(self.unit())].to_vec());
+                    let mut plain =
+                        head.unwrap_or_else(|| ct[..ct.len().min(self.unit())].to_vec());
                     let mut rest = ct[plain.len()..].to_vec();
                     if let Some(c) = self.bulk.as_mut() {
                         c.apply(&mut rest);

@@ -19,8 +19,16 @@ fn b64(data: &[u8]) -> String {
             | (if n > 2 { c[2] as u32 } else { 0 });
         out.push(T[(v >> 18) as usize & 63] as char);
         out.push(T[(v >> 12) as usize & 63] as char);
-        out.push(if n > 1 { T[(v >> 6) as usize & 63] as char } else { '=' });
-        out.push(if n > 2 { T[v as usize & 63] as char } else { '=' });
+        out.push(if n > 1 {
+            T[(v >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if n > 2 {
+            T[v as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -152,11 +160,7 @@ fn prepare_outbound_v6_and_reject() {
 fn h3_datagram_layout() {
     // `masque_quic_send_datagram` — varint(sid.index()) || varint(0) || pkt.
     // Client bidi stream 0 -> index 0 -> two zero bytes of prefix.
-    let sid = StreamId::new(
-        quinn_proto::Side::Client,
-        quinn_proto::Dir::Bi,
-        0,
-    );
+    let sid = StreamId::new(quinn_proto::Side::Client, quinn_proto::Dir::Bi, 0);
     let pkt = v4_packet(64);
     let d = h3_datagram(sid, &pkt);
     assert_eq!(&d[..2], &[0x00, 0x00]);
@@ -228,7 +232,10 @@ fn uri_split_cases() {
         uri_split(""),
         ("cloudflareaccess.com".to_string(), "/".to_string())
     );
-    assert_eq!(uri_split("hostonly"), ("hostonly".to_string(), "/".to_string()));
+    assert_eq!(
+        uri_split("hostonly"),
+        ("hostonly".to_string(), "/".to_string())
+    );
 }
 
 #[test]
@@ -237,7 +244,10 @@ fn h2_authority_cases() {
     assert_eq!(h2_authority("example.com", 443), "example.com:443");
     assert_eq!(h2_authority("example.com:8443", 443), "example.com:8443");
     assert_eq!(h2_authority("[2001:db8::1]", 443), "[2001:db8::1]:443");
-    assert_eq!(h2_authority("[2001:db8::1]:8443", 443), "[2001:db8::1]:8443");
+    assert_eq!(
+        h2_authority("[2001:db8::1]:8443", 443),
+        "[2001:db8::1]:8443"
+    );
     assert_eq!(h2_authority("2001:db8::1", 443), "2001:db8::1");
 }
 
@@ -293,7 +303,13 @@ fn cfg_clamps_and_modes() {
     s.peer = "real.example".into();
     assert_eq!(cfg_from(&s).unwrap().sni, "real.example");
     // proto mapping.
-    for (p, want) in [("reno", "reno"), ("cubic", "cubic"), ("bbr", "bbr"), ("brutal", "bbr"), ("", "cubic")] {
+    for (p, want) in [
+        ("reno", "reno"),
+        ("cubic", "cubic"),
+        ("bbr", "bbr"),
+        ("brutal", "bbr"),
+        ("", "cubic"),
+    ] {
         s.proto = p.into();
         assert_eq!(cfg_from(&s).unwrap().cc, want);
     }
@@ -310,21 +326,28 @@ fn cfg_clamps_and_modes() {
 #[test]
 fn spki_of_cert_extracts() {
     // Build a cert-shaped DER and pull the SPKI back out.
-    let spki = der_seq(&[
-        &der_seq(&[&der_oid(OID_ED25519)]),
-        &der_bits(&[0xaa; 32]),
-    ]);
-    let name = der_seq(&[&der_tlv(0x31, &der_seq(&[&der_oid(OID_CN), &der_utf8("x")]))]);
+    let spki = der_seq(&[&der_seq(&[&der_oid(OID_ED25519)]), &der_bits(&[0xaa; 32])]);
+    let name = der_seq(&[&der_tlv(
+        0x31,
+        &der_seq(&[&der_oid(OID_CN), &der_utf8("x")]),
+    )]);
     let tbs = der_seq(&[
         &der_exp0(&der_int_be(&[2])),
         &der_int_be(&[1]),
         &der_seq(&[&der_oid(OID_ED25519)]),
         &name,
-        &der_seq(&[&der_utc(std::time::UNIX_EPOCH), &der_utc(std::time::UNIX_EPOCH)]),
+        &der_seq(&[
+            &der_utc(std::time::UNIX_EPOCH),
+            &der_utc(std::time::UNIX_EPOCH),
+        ]),
         &name,
         &spki,
     ]);
-    let cert = der_seq(&[&tbs, &der_seq(&[&der_oid(OID_ED25519)]), &der_bits(&[0x11; 64])]);
+    let cert = der_seq(&[
+        &tbs,
+        &der_seq(&[&der_oid(OID_ED25519)]),
+        &der_bits(&[0x11; 64]),
+    ]);
     assert_eq!(spki_of_cert(&cert).unwrap(), spki);
     assert!(spki_of_cert(&[0x30, 0x00]).is_none());
     assert!(spki_of_cert(&[]).is_none());
@@ -366,7 +389,7 @@ fn self_signed_ed25519_roundtrip() {
     let sig_tlv = &rest[hl2 + len2..];
     let (hl3, len3) = tlv(sig_tlv);
     let sig = &sig_tlv[hl3 + 1..hl3 + len3]; // skip bitstring unused-bits byte
-    // Ed25519 pub key = last 32 bytes of the SPKI bitstring.
+                                             // Ed25519 pub key = last 32 bytes of the SPKI bitstring.
     let (sh, sl) = tlv(&spki);
     let spki_body = &spki[sh..sh + sl];
     let (_ah, al) = tlv(spki_body);
@@ -383,21 +406,28 @@ fn self_signed_ed25519_roundtrip() {
 #[test]
 fn spki_pin_verifier() {
     use rustls::client::danger::ServerCertVerifier;
-    let spki = der_seq(&[
-        &der_seq(&[&der_oid(OID_ED25519)]),
-        &der_bits(&[0xaa; 32]),
-    ]);
-    let name = der_seq(&[&der_tlv(0x31, &der_seq(&[&der_oid(OID_CN), &der_utf8("x")]))]);
+    let spki = der_seq(&[&der_seq(&[&der_oid(OID_ED25519)]), &der_bits(&[0xaa; 32])]);
+    let name = der_seq(&[&der_tlv(
+        0x31,
+        &der_seq(&[&der_oid(OID_CN), &der_utf8("x")]),
+    )]);
     let tbs = der_seq(&[
         &der_exp0(&der_int_be(&[2])),
         &der_int_be(&[1]),
         &der_seq(&[&der_oid(OID_ED25519)]),
         &name,
-        &der_seq(&[&der_utc(std::time::UNIX_EPOCH), &der_utc(std::time::UNIX_EPOCH)]),
+        &der_seq(&[
+            &der_utc(std::time::UNIX_EPOCH),
+            &der_utc(std::time::UNIX_EPOCH),
+        ]),
         &name,
         &spki,
     ]);
-    let cert = der_seq(&[&tbs, &der_seq(&[&der_oid(OID_ED25519)]), &der_bits(&[0x11; 64])]);
+    let cert = der_seq(&[
+        &tbs,
+        &der_seq(&[&der_oid(OID_ED25519)]),
+        &der_bits(&[0x11; 64]),
+    ]);
     let cert = CertificateDer::from(cert);
     let name = ServerName::try_from("example.com").unwrap();
     // No pin -> accept anything.
@@ -460,8 +490,7 @@ mod interop {
     use std::time::{Duration, Instant as StdInstant};
 
     fn b64(data: &[u8]) -> String {
-        const T: &[u8] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();
         for c in data.chunks(3) {
             let n = c.len();
@@ -470,8 +499,16 @@ mod interop {
                 | (if n > 2 { c[2] as u32 } else { 0 });
             out.push(T[(v >> 18) as usize & 63] as char);
             out.push(T[(v >> 12) as usize & 63] as char);
-            out.push(if n > 1 { T[(v >> 6) as usize & 63] as char } else { '=' });
-            out.push(if n > 2 { T[v as usize & 63] as char } else { '=' });
+            out.push(if n > 1 {
+                T[(v >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            out.push(if n > 2 {
+                T[v as usize & 63] as char
+            } else {
+                '='
+            });
         }
         out
     }
@@ -492,8 +529,7 @@ mod interop {
         s.port = port.parse().expect("port");
         s.peer = "masque.test".into();
         s.private_key = client_key();
-        s.public_key =
-            std::env::var("SHADOWCORE_MASQUE_PIN").expect("set SHADOWCORE_MASQUE_PIN");
+        s.public_key = std::env::var("SHADOWCORE_MASQUE_PIN").expect("set SHADOWCORE_MASQUE_PIN");
         s.dns = std::env::var("SHADOWCORE_MASQUE_DNS").unwrap_or_default();
         s
     }
@@ -507,8 +543,7 @@ mod interop {
         s.port = port.parse().expect("port");
         s.peer = "masque.test".into();
         s.private_key = client_key();
-        s.public_key =
-            std::env::var("SHADOWCORE_MASQUE_PIN").expect("set SHADOWCORE_MASQUE_PIN");
+        s.public_key = std::env::var("SHADOWCORE_MASQUE_PIN").expect("set SHADOWCORE_MASQUE_PIN");
         s.dns = std::env::var("SHADOWCORE_MASQUE_DNS").unwrap_or_default();
         s.h2 = true;
         s
@@ -571,8 +606,8 @@ mod interop {
     #[ignore = "needs the quic-go peer: scripts/interop.sh"]
     fn masque_h3_tcp() {
         let s = srv();
-        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-            .unwrap_or_else(|_| "10.66.0.1:80".into());
+        let target =
+            std::env::var("SHADOWCORE_MASQUE_TARGET").unwrap_or_else(|_| "10.66.0.1:80".into());
         let backend = new(&s).expect("backend");
         let mut conn = backend.dial(&target).expect("dial through tunnel");
         conn.write_all(b"GET / HTTP/1.1\r\nHost: masque.test\r\nConnection: close\r\n\r\n")
@@ -601,11 +636,11 @@ mod interop {
     #[ignore = "needs the quic-go peer: scripts/interop.sh"]
     fn masque_h3_dns() {
         let s = srv();
-        let name = std::env::var("SHADOWCORE_MASQUE_DNS_NAME")
-            .unwrap_or_else(|_| "dns.test".into());
+        let name =
+            std::env::var("SHADOWCORE_MASQUE_DNS_NAME").unwrap_or_else(|_| "dns.test".into());
         let backend = new(&s).expect("backend");
-        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-            .unwrap_or_else(|_| "10.66.0.1:80".into());
+        let target =
+            std::env::var("SHADOWCORE_MASQUE_TARGET").unwrap_or_else(|_| "10.66.0.1:80".into());
         let host = target.split(':').next().unwrap().to_string();
         // dial by name -> resolve via tunnel dns -> TCP
         let _ = host;
@@ -624,8 +659,8 @@ mod interop {
     #[ignore = "needs the quic-go peer: scripts/interop.sh"]
     fn masque_h3_perf() {
         let s = srv();
-        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-            .unwrap_or_else(|_| "10.66.0.1:80".into());
+        let target =
+            std::env::var("SHADOWCORE_MASQUE_TARGET").unwrap_or_else(|_| "10.66.0.1:80".into());
         let backend = new(&s).expect("backend");
         let start = StdInstant::now();
         let mut conn = backend.dial(&target).expect("dial");
@@ -685,8 +720,8 @@ mod interop {
         let mut s = srv();
         s.public_key = b64(&[0x30u8; 91]); // valid b64, wrong SPKI
         let backend = new(&s).expect("backend");
-        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-            .unwrap_or_else(|_| "10.66.0.1:80".into());
+        let target =
+            std::env::var("SHADOWCORE_MASQUE_TARGET").unwrap_or_else(|_| "10.66.0.1:80".into());
         assert!(backend.dial(&target).is_err(), "bad pin must not connect");
     }
 
@@ -710,8 +745,8 @@ mod interop {
     #[ignore = "needs the h2 peer: scripts/interop.sh"]
     fn masque_h2_tcp() {
         let s = srv_h2();
-        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-            .unwrap_or_else(|_| "10.66.0.1:80".into());
+        let target =
+            std::env::var("SHADOWCORE_MASQUE_TARGET").unwrap_or_else(|_| "10.66.0.1:80".into());
         let backend = new(&s).expect("backend");
         let mut conn = backend.dial(&target).expect("dial through h2 tunnel");
         conn.write_all(b"GET / HTTP/1.1\r\nHost: masque.test\r\nConnection: close\r\n\r\n")
@@ -740,8 +775,8 @@ mod interop {
     #[ignore = "needs the h2 peer: scripts/interop.sh"]
     fn masque_h2_perf() {
         let s = srv_h2();
-        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-            .unwrap_or_else(|_| "10.66.0.1:80".into());
+        let target =
+            std::env::var("SHADOWCORE_MASQUE_TARGET").unwrap_or_else(|_| "10.66.0.1:80".into());
         let backend = new(&s).expect("backend");
         let start = StdInstant::now();
         let mut conn = backend.dial(&target).expect("dial");

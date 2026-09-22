@@ -35,15 +35,7 @@ fn u(s: &str) -> BigUint {
     BigUint::from_bytes_be(&h(s))
 }
 
-fn curve(
-    name: &'static str,
-    p: &str,
-    b: &str,
-    n: &str,
-    gx: &str,
-    gy: &str,
-    len: usize,
-) -> Curve {
+fn curve(name: &'static str, p: &str, b: &str, n: &str, gx: &str, gy: &str, len: usize) -> Curve {
     Curve {
         name,
         algo: match name {
@@ -213,11 +205,7 @@ fn dbl(c: &Curve, pt: &Point) -> Point {
     let den = finv(&c.p, &fmul(c, &BigUint::from(2u32), &pt.y));
     let lam = fmul(c, &num, &den);
     let x3 = fsub(c, &fsub(c, &fmul(c, &lam, &lam), &pt.x), &pt.x);
-    let y3 = fsub(
-        c,
-        &fmul(c, &lam, &fsub(c, &pt.x, &x3)),
-        &pt.y,
-    );
+    let y3 = fsub(c, &fmul(c, &lam, &fsub(c, &pt.x, &x3)), &pt.y);
     Point {
         x: x3,
         y: y3,
@@ -242,7 +230,11 @@ fn add(c: &Curve, p1: &Point, p2: &Point) -> Point {
         }
         return dbl(c, p1);
     }
-    let lam = fmul(c, &fsub(c, &p2.y, &p1.y), &finv(&c.p, &fsub(c, &p2.x, &p1.x)));
+    let lam = fmul(
+        c,
+        &fsub(c, &p2.y, &p1.y),
+        &finv(&c.p, &fsub(c, &p2.x, &p1.x)),
+    );
     let x3 = fsub(c, &fsub(c, &fmul(c, &lam, &lam), &p1.x), &p2.x);
     let y3 = fsub(c, &fmul(c, &lam, &fsub(c, &p1.x, &x3)), &p1.y);
     Point {
@@ -296,29 +288,17 @@ pub(crate) fn decode_point(c: &Curve, data: &[u8]) -> Option<Point> {
     // on-curve check: y^2 == x^3 - 3x + b
     let lhs = fmul(c, &y, &y);
     let x3 = fmul(c, &fmul(c, &x, &x), &x);
-    let rhs = fadd(
-        c,
-        &fsub(c, &x3, &fmul(c, &BigUint::from(3u32), &x)),
-        &c.b,
-    );
+    let rhs = fadd(c, &fsub(c, &x3, &fmul(c, &BigUint::from(3u32), &x)), &c.b);
     if lhs != rhs {
         return None;
     }
-    Some(Point {
-        x,
-        y,
-        inf: false,
-    })
+    Some(Point { x, y, inf: false })
 }
 
 // --- ECDSA ------------------------------------------------------------------
 
 /// RFC 6979-free signing — random k, matching the binary's RNG-driven signer.
-pub(crate) fn ecdsa_sign(
-    c: &Curve,
-    d: &BigUint,
-    digest: &[u8],
-) -> Option<(BigUint, BigUint)> {
+pub(crate) fn ecdsa_sign(c: &Curve, d: &BigUint, digest: &[u8]) -> Option<(BigUint, BigUint)> {
     loop {
         let mut kb = vec![0u8; c.len];
         let _ = getrandom::fill(&mut kb);
@@ -346,13 +326,7 @@ pub(crate) fn ecdsa_sign(
     }
 }
 
-pub(crate) fn ecdsa_verify(
-    c: &Curve,
-    q: &Point,
-    digest: &[u8],
-    r: &BigUint,
-    s: &BigUint,
-) -> bool {
+pub(crate) fn ecdsa_verify(c: &Curve, q: &Point, digest: &[u8], r: &BigUint, s: &BigUint) -> bool {
     if r.is_zero() || s.is_zero() || r >= &c.n || s >= &c.n {
         return false;
     }

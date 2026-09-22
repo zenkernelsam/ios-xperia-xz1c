@@ -179,7 +179,9 @@ impl Session {
     }
 
     pub fn error(&self) -> Option<io::Error> {
-        self.error.as_ref().map(|e| io::Error::new(e.kind(), e.to_string()))
+        self.error
+            .as_ref()
+            .map(|e| io::Error::new(e.kind(), e.to_string()))
     }
 
     /// Queue one sealed packet (payload including the message byte).
@@ -329,8 +331,7 @@ impl Session {
                     // NEWKEYS packet itself consumed a seq under the old
                     // direction; carry it over for non-strict KEX.
                     if let Some(mut d) = self.recv_pending.take() {
-                        let strict =
-                            self.algos.as_ref().map(|a| a.strict).unwrap_or(false);
+                        let strict = self.algos.as_ref().map(|a| a.strict).unwrap_or(false);
                         if !strict {
                             d.seq = self.recv_dir.seq;
                         }
@@ -584,10 +585,7 @@ impl Session {
                 }
             }
             96 => {
-                if let Some(c) = self
-                    .channels
-                    .get_mut(&r.u32().ok_or_else(|| bad("eof"))?)
-                {
+                if let Some(c) = self.channels.get_mut(&r.u32().ok_or_else(|| bad("eof"))?) {
                     c.eof = true;
                 }
             }
@@ -790,7 +788,10 @@ impl Session {
                 return Ok(());
             }
             if Instant::now() > deadline {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "ssh: handshake timeout"));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ssh: handshake timeout",
+                ));
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -807,7 +808,10 @@ impl Session {
                 Err(e) => return Err(e),
             }
             if Instant::now() > deadline {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "ssh: channel timeout"));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ssh: channel timeout",
+                ));
             }
             std::thread::sleep(Duration::from_millis(2));
         }

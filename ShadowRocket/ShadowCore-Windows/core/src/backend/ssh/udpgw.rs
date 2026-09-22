@@ -67,11 +67,7 @@ pub(crate) fn frame(
 ) -> Option<Vec<u8>> {
     let (addr_bytes, flags, atyp) = match addr {
         Addr::V4(a) => (a.to_vec(), 0u8, 1u8),
-        Addr::V6(a) => (
-            a.to_vec(),
-            if d == Dialect::V1 { 8 } else { 0 },
-            4u8,
-        ),
+        Addr::V6(a) => (a.to_vec(), if d == Dialect::V1 { 8 } else { 0 }, 4u8),
         Addr::Domain(h) => {
             if d == Dialect::V1 {
                 return None;
@@ -227,10 +223,7 @@ impl GwParser {
                     // (16-bit NOT, i.e. -(b+1)), then headerLength += b - 1.
                     self.state = 7;
                     self.chunk_len = self.chunk_len.wrapping_add(!(b as u16));
-                    self.header_len = self
-                        .header_len
-                        .wrapping_add(b)
-                        .wrapping_sub(1);
+                    self.header_len = self.header_len.wrapping_add(b).wrapping_sub(1);
                     data = &data[1..];
                     continue;
                 }
@@ -257,8 +250,7 @@ impl GwParser {
                     self.chunk_loc += n as u16;
                     if self.chunk_loc == self.chunk_len {
                         if !self.skip {
-                            self.packets
-                                .push_back(std::mem::take(&mut self.payload));
+                            self.packets.push_back(std::mem::take(&mut self.payload));
                         }
                         self.state = 0;
                         self.chunk_loc = 0;
@@ -305,7 +297,7 @@ pub(crate) fn build_dns_query(host: &str, connid: u16) -> Vec<u8> {
     q.push(0);
     q.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
     q.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
-    // Wrap in the v1 gateway frame: len LE, flags=4, connid=0 LE, 8.8.8.8, 53.
+                                              // Wrap in the v1 gateway frame: len LE, flags=4, connid=0 LE, 8.8.8.8, 53.
     let len = (3 + 4 + 2 + q.len()) as u16;
     let mut out = Vec::with_capacity(len as usize + 2);
     out.extend_from_slice(&len.to_le_bytes());

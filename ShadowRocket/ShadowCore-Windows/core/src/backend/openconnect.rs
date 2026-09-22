@@ -184,12 +184,13 @@ fn parse_tag(inner: &str) -> (&str, HashMap<String, String>) {
             let end = rest[1..].find('"').map(|e| e + 1).unwrap_or(rest.len() - 1);
             (&rest[1..end], &rest[(end + 1).min(rest.len())..])
         } else if rest.starts_with('\'') {
-            let end = rest[1..].find('\'').map(|e| e + 1).unwrap_or(rest.len() - 1);
+            let end = rest[1..]
+                .find('\'')
+                .map(|e| e + 1)
+                .unwrap_or(rest.len() - 1);
             (&rest[1..end], &rest[(end + 1).min(rest.len())..])
         } else {
-            let end = rest
-                .find(char::is_whitespace)
-                .unwrap_or(rest.len());
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             (&rest[..end], &rest[end..])
         };
         attrs.insert(key.to_string(), xml_unescape(val));
@@ -427,7 +428,8 @@ fn update_cookies(st: &mut AuthState, resp: &HttpResponse) {
     for v in resp.header_all("Set-Cookie") {
         if let Some((k, rest)) = v.split_once('=') {
             let val = rest.split(';').next().unwrap_or("");
-            st.cookies.insert(k.trim().to_string(), val.trim().to_string());
+            st.cookies
+                .insert(k.trim().to_string(), val.trim().to_string());
         }
     }
 }
@@ -489,28 +491,50 @@ fn reply_xml(
     if st.tunnel_group.is_some() || st.group_alias.is_some() {
         out.push_str("    <opaque is-for=\"sg\">\n");
         if let Some(g) = &st.tunnel_group {
-            out.push_str(&format!("        <tunnel-group>{}</tunnel-group>\n", xml_escape(g)));
+            out.push_str(&format!(
+                "        <tunnel-group>{}</tunnel-group>\n",
+                xml_escape(g)
+            ));
         }
         if let Some(g) = &st.group_alias {
-            out.push_str(&format!("        <group-alias>{}</group-alias>\n", xml_escape(g)));
+            out.push_str(&format!(
+                "        <group-alias>{}</group-alias>\n",
+                xml_escape(g)
+            ));
         }
         if let Some(h) = &st.config_hash {
-            out.push_str(&format!("        <config-hash>{}</config-hash>\n", xml_escape(h)));
+            out.push_str(&format!(
+                "        <config-hash>{}</config-hash>\n",
+                xml_escape(h)
+            ));
         }
         out.push_str("    </opaque>\n");
     }
     out.push_str("    <auth>\n");
     let want = |n: &str| fields.is_empty() || fields.iter().any(|f| f == n);
     if !srv.user.is_empty() && want("username") {
-        out.push_str(&format!("        <username>{}</username>\n", xml_escape(&srv.user)));
+        out.push_str(&format!(
+            "        <username>{}</username>\n",
+            xml_escape(&srv.user)
+        ));
     }
     if !srv.password.is_empty() && want("password") {
-        out.push_str(&format!("        <password>{}</password>\n", xml_escape(&srv.password)));
+        out.push_str(&format!(
+            "        <password>{}</password>\n",
+            xml_escape(&srv.password)
+        ));
     }
     out.push_str("    </auth>\n");
     if include_group_select || fields.is_empty() {
-        let group = if srv.path.is_empty() { "all" } else { srv.path.as_str() };
-        out.push_str(&format!("    <group-select>{}</group-select>\n", xml_escape(group)));
+        let group = if srv.path.is_empty() {
+            "all"
+        } else {
+            srv.path.as_str()
+        };
+        out.push_str(&format!(
+            "    <group-select>{}</group-select>\n",
+            xml_escape(group)
+        ));
     }
     out.push_str("</config-auth>");
     out
@@ -649,7 +673,11 @@ impl OcDevice {
         // nodes are self-signed in practice, so `insecure` is the
         // operator's `skip-cert-verify` escape (`tls=0` semantics do not
         // exist for this backend; OC is always TLS).
-        let sni = if srv.sni.is_empty() { host.clone() } else { srv.sni.clone() };
+        let sni = if srv.sni.is_empty() {
+            host.clone()
+        } else {
+            srv.sni.clone()
+        };
         let roots = if srv.cert.is_empty() {
             // No pin configured: refuse rather than silently trust nothing.
             // rustls with an empty RootCertStore rejects everything, which is
@@ -676,8 +704,8 @@ impl OcDevice {
             if resp.status != 200 {
                 return Err(bad(format!("openconnect: auth HTTP {}", resp.status)));
             }
-            let doc = parse_xml(&resp.body)
-                .ok_or_else(|| bad("openconnect: unparseable config-auth"))?;
+            let doc =
+                parse_xml(&resp.body).ok_or_else(|| bad("openconnect: unparseable config-auth"))?;
             let config_auth = if doc.name == "config-auth" {
                 doc
             } else {
@@ -703,8 +731,7 @@ impl OcDevice {
 
         // `generateConnectRequest` — 48-byte master secret, hex.
         let mut master = [0u8; 48];
-        getrandom::fill(&mut master)
-            .map_err(|e| invalid(format!("openconnect: rng: {e}")))?;
+        getrandom::fill(&mut master).map_err(|e| invalid(format!("openconnect: rng: {e}")))?;
         tls.write_all(connect_request(&st, &host, &master).as_bytes())?;
         tls.flush()?;
         let (resp, tail) = read_connect_response(&mut tls)?;
@@ -773,7 +800,9 @@ impl OcDevice {
     /// from the pump instead of dispatch timers.
     fn tick_timers(&mut self) {
         let now = StdInstant::now();
-        if self.keepalive_secs > 0 && now.duration_since(self.last_ka).as_secs() >= self.keepalive_secs {
+        if self.keepalive_secs > 0
+            && now.duration_since(self.last_ka).as_secs() >= self.keepalive_secs
+        {
             self.last_ka = now;
             self.txq.extend(cstp_frame(7, &[]));
         }
@@ -860,9 +889,7 @@ impl TunDevice for OcDevice {
             match self.sock.read(&mut tmp) {
                 Ok(0) => return Err(self.fail(dead_err("openconnect: eof"))),
                 Ok(n) => self.rxbuf.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return Err(would_block())
-                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(would_block()),
                 Err(e) => return Err(self.fail(e)),
             }
         }
@@ -902,7 +929,10 @@ impl Inner {
             // Servers that omit X-CSTP-Address get a link-local placeholder —
             // the binary leaves the interface unnumbered too; smoltcp needs
             // *something* to source packets, and any_ip accepts the replies.
-            vec![(IpAddress::from(std::net::Ipv4Addr::new(10, 200, 200, 200)), 32)]
+            vec![(
+                IpAddress::from(std::net::Ipv4Addr::new(10, 200, 200, 200)),
+                32,
+            )]
         } else {
             dev.addrs.clone()
         };
@@ -972,7 +1002,14 @@ impl OpenConnectBackend {
     fn session(&self) -> io::Result<Arc<Mutex<Inner>>> {
         let mut slot = self.inner.lock().expect("openconnect session slot");
         if let Some(inner) = slot.as_ref() {
-            if inner.lock().expect("openconnect inner").net.dev_mut().dead.is_none() {
+            if inner
+                .lock()
+                .expect("openconnect inner")
+                .net
+                .dev_mut()
+                .dead
+                .is_none()
+            {
                 return Ok(inner.clone());
             }
             *slot = None;
@@ -1004,7 +1041,10 @@ impl OpenConnectBackend {
                 }
             }
             if StdInstant::now() > deadline {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "openconnect: connect timeout"));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "openconnect: connect timeout",
+                ));
             }
             std::thread::sleep(Duration::from_millis(4));
         }
@@ -1105,7 +1145,10 @@ impl Write for OcStream {
         }
         let s = g.net.tcp(self.handle);
         if !s.may_send() {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "openconnect: flow closed"));
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "openconnect: flow closed",
+            ));
         }
         let n = s.send_slice(buf).unwrap_or(0);
         self.wants_write.store(n < buf.len(), Ordering::Relaxed);
