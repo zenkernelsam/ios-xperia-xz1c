@@ -87,6 +87,37 @@ pub fn connect_with(
     })
 }
 
+/// `connect` with a caller-supplied `ClientConfig` — MASQUE's `masque_tls_init`
+/// needs a custom verifier (SPKI pin) plus a client certificate, neither of
+/// which the fixed builders above express.
+pub fn connect_config(
+    sock: TcpStream,
+    server_name: &str,
+    config: ClientConfig,
+) -> io::Result<TlsStream> {
+    let name = ServerName::try_from(server_name.to_string()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bad server name {server_name:?}: {e}"),
+        )
+    })?;
+    let conn = ClientConnection::new(Arc::new(config), name)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let mut owned = StreamOwned::new(conn, sock);
+    while owned.conn.is_handshaking() {
+        owned
+            .conn
+            .complete_io(&mut owned.sock)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("handshake: {e}")))?;
+    }
+    Ok(TlsStream {
+        inner: Arc::new(Mutex::new(Session {
+            io: owned,
+            close_sent: false,
+        })),
+    })
+}
+
 /// `GCDAsyncSocketSSLAllowInsecure`: accept whatever certificate the peer sends.
 ///
 /// Used only when the server's fragment says `skip-cert-verify`; the signature

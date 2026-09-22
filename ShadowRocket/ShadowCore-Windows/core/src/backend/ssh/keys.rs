@@ -102,7 +102,7 @@ const DER_SHA512: &[u8] = &[
     0x05, 0x00, 0x04, 0x40,
 ];
 
-fn rsa_emsa(hash_name: &str, digest: &[u8], em_len: usize) -> Option<Vec<u8>> {
+pub(crate) fn rsa_emsa(hash_name: &str, digest: &[u8], em_len: usize) -> Option<Vec<u8>> {
     let prefix = match hash_name {
         "sha1" => DER_SHA1,
         "sha256" => DER_SHA256,
@@ -121,7 +121,7 @@ fn rsa_emsa(hash_name: &str, digest: &[u8], em_len: usize) -> Option<Vec<u8>> {
     Some(em)
 }
 
-fn rsa_crypt(e: &BigUint, n: &BigUint, block: &[u8]) -> Vec<u8> {
+pub(crate) fn rsa_crypt(e: &BigUint, n: &BigUint, block: &[u8]) -> Vec<u8> {
     let m = BigUint::from_bytes_be(block);
     let c = m.modpow(e, n);
     let em_len = ((n.bits() + 7) / 8) as usize;
@@ -365,6 +365,15 @@ pub(crate) fn parse_private_key(data: &[u8], passphrase: &[u8]) -> io::Result<Pr
         }
     }
     Err(bad("no private key found"))
+}
+
+/// Raw DER private key (MASQUE's base64-decoded key — sniff the
+/// container: PKCS8 wraps an AlgorithmIdentifier SEQ, SEC1 follows the
+/// version INTEGER with an OCTET STRING, PKCS1 with the modulus INTEGER.
+pub(crate) fn parse_private_key_der(der: &[u8]) -> Option<PrivKey> {
+    parse_pkcs8(der)
+        .or_else(|| parse_ec_sec1(der))
+        .or_else(|| parse_rsa_pkcs1(der))
 }
 
 /// openssh-key-v1 container.
