@@ -696,7 +696,7 @@ impl Session {
             .lock()
             .expect("the send side")
             .outer
-            .raw_fd()
+            .socket()
         {
             let mut events = if queued { poller::POLLOUT } else { 0 };
             if !backed_up {
@@ -970,7 +970,7 @@ impl Stream for MuxStream {
         true
     }
 
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+    fn socket(&self) -> Option<crate::poller::Socket> {
         Some(self.app.as_raw_fd())
     }
 

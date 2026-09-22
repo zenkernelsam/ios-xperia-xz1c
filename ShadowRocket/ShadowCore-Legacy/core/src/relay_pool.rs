@@ -465,7 +465,7 @@ mod tests {
         fn dup(&self) -> io::Result<Box<dyn Stream>> {
             Ok(Box::new(Dribble::new(self.inner.try_clone()?)))
         }
-        fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        fn socket(&self) -> Option<crate::poller::Socket> {
             Some(self.inner.as_raw_fd())
         }
         fn set_nonblocking(&self, on: bool) -> io::Result<()> {

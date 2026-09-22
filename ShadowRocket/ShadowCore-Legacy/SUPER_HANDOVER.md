@@ -1939,6 +1939,32 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
 把字符串变成 conv 的 `seed`、kcptun 的块密码，以及上面那个 mKCP+TLS 的层次。
 
 
+### 8b-50. 句柄类型：`raw_fd` 这个名字与这个类型，在 Windows 上都是谎
+
+§8b-45/46 把这一条列为“下一格”，它做完了：全树 **50 处、16 个文件**。
+
+**问题是什么**：`Stream::raw_fd() -> Option<RawFd>` 有两个毛病，而 `poller` 缝的存在就是为了它们：
+① **类型**：Windows 的 `SOCKET` 是**指针宽**，当成 `i32` 就是真实的截断；
+② **声明的形状**：它带着 `#[cfg(unix)]`，也就是说“能不能被 poll 驱动”这件事在 Windows 上的答案是“没这个方法”，
+而不是“它给你们平台的句柄”。
+
+**现在是什么**：
+
+- `Stream::socket() -> Option<poller::Socket>`，**不带 `#[cfg]`**：类型由平台选（`poller` 的两个分支），
+  声明本身平台无关——这才是可移植的形状；`#[cfg]` 下移到**每个实现**（每个实现造自己平台的句柄：
+  unix 的 `as_raw_fd`，Windows 的 `as_raw_socket`），不会用的平台就吃默认的 `None`。
+- **设备句柄从 socket 里分出来了**：`TunDevice::raw_fd` → `handle()`，类型是新的 `tun::Handle`
+  （unix 是 fd、Windows 是 `HANDLE`）。这不是洁癖：Windows 上**设备句柄根本不是 socket**，
+  而 `poller` 的 Windows 那一半（`DeviceWait`）要的就是把两种内核对象放进同一次等待。
+  `Net::handle` / `Tunnel::handle` 跟着改。
+- `Relay` 里那两个字段也从 `fd_a/fd_b` 改成 `socket_a/socket_b`（诊断行一起改），
+  因为它们的类型已经是一个平台句柄而不是一个 fd。
+
+**验收**：`cargo test` **434 passed / 0 failed / 33 ignored**——**与改名前完全一样**：
+这是一次纯改名与类型收敛，不是行为改动；clippy 0；fmt 干净。下一格（地基）是 `tun/` 目录化
+（Windows 树已经是 `tun.rs` + `tun/wintun.rs` 的形状）、`mmap`、`UnixStream::pair`、workspace 成员化。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
@@ -2039,14 +2065,12 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
 ---
 **接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **434 passed / 0 failed / 33 ignored** + fmt/clippy 0 + smoke + tun + preflight + **19 段 interop（36 条 PASS）** + docs 全部 PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
-**停手前实测（§8b-49，2026-09-22 晚）**：`make test` exit=0 —— cargo **434 / 0 / 33**，
-interop **19 段 36 PASS**（新增 `=== mkcp (peer: Xray) ===`），docs PASS。
-**已做完的最近六格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
-**逻辑规则 `AND`/`OR`/`NOT`**（§8b-47）、**mKCP 可靠层**（§8b-48）、**mKCP 接线 + 对 Xray interop**（§8b-49）。
-**下一格（功能）**：mKCP 剩余的那几层（obfs 头 / AES / FEC / `seed` / kcptun 块密码），
-以及 §8b-44 里点名的故意不做项。
-**下一格（地基）**：句柄类型（`Stream::raw_fd` → `poller::socket`，50 处），之后 `tun/` 目录化、
-`mmap`/`UnixStream::pair`、workspace 成员化。
+**停手前实测（§8b-50，2026-09-22 晚）**：`make test` 待跑（本格 cargo test **434 / 0 / 33**、clippy 0、fmt 干净）。
+**已做完的最近七格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
+**逻辑规则 `AND`/`OR`/`NOT`**（§8b-47）、**mKCP 可靠层**（§8b-48）、**mKCP 接线 + 对 Xray interop**（§8b-49）、
+**句柄类型**（§8b-50）。
+**下一格（功能）**：mKCP 剩余那几层（obfs 头 / AES / FEC / `seed` / kcptun 块密码）。
+**下一格（地基）**：`tun/` 目录化 → `mmap`/`UnixStream::pair` → workspace 成员化。
 一个尚未定位的偶发：门禁里 `tun.sh` 的**第二次**整套测试曾挂过一次（不占 CPU、>9 分钟），
 单线程 416/0/32 全过（11.69s）、并行再跑两次也全过、重跑整个门禁 exit=0——没有现场，**不写成结论**。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest` —— ✅ **2026-09-21 已跑**（用户手动跑，root），输出 `tun-selftest: PASS - read 84 bytes (ipv4, proto 1)`。下一次需要 root 的是 F9 的 TUN 三内核对比（先要有 harness）。

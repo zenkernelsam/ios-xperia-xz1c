@@ -409,8 +409,8 @@ impl Stream for LuaStream {
     }
 
     #[cfg(unix)]
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        self.stream.raw_fd()
+    fn socket(&self) -> Option<crate::poller::Socket> {
+        self.stream.socket()
     }
 
     fn wants_write(&self) -> bool {

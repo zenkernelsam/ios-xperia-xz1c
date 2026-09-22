@@ -378,11 +378,11 @@ impl Relay {
     /// A descriptor a poll loop can wait on, so a tunnel waits on its UDP flows and
     /// its TCP flows the same way.
     #[cfg(unix)]
-    pub fn raw_fd(&self, key: &str) -> Option<std::os::fd::RawFd> {
+    pub fn socket(&self, key: &str) -> Option<crate::poller::Socket> {
         let flow = self.flows.get(key)?;
         match &flow.carrier {
             Carrier::Socket(socket) => Some(socket.as_raw_fd()),
-            Carrier::Framed { stream, .. } => stream.raw_fd(),
+            Carrier::Framed { stream, .. } => stream.socket(),
         }
     }
 
@@ -506,7 +506,7 @@ mod tests {
         let other_key = other.key();
         assert!(relay.send_to(other, server, b"three", 1).expect("send"));
         assert_eq!(relay.len(), 2, "two keys, two sockets");
-        assert!(relay.raw_fd(&key).is_some());
+        assert!(relay.socket(&key).is_some());
 
         // Each flow reads its own reply, which is what proves the two sockets are
         // separate rather than one socket with two keys on it.
@@ -662,7 +662,7 @@ mod tests {
         assert_eq!(relay.reap(17), 0, "nine seconds after the last datagram");
         assert_eq!(relay.reap(18), 1, "ten seconds after it");
         assert!(relay.is_empty());
-        assert!(relay.raw_fd(&key).is_none());
+        assert!(relay.socket(&key).is_none());
 
         drop(relay);
         let _ = handle.join();

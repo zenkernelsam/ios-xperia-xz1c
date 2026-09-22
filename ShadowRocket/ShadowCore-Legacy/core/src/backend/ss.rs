@@ -588,10 +588,10 @@ impl Stream for SsStream {
     }
 
     #[cfg(unix)]
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+    fn socket(&self) -> Option<crate::poller::Socket> {
         // The framing is ours; the descriptor is whichever layer sits on the node's socket, and
         // that is what a poll loop has to watch.
-        self.transport.raw_fd()
+        self.transport.socket()
     }
 
     fn wants_write(&self) -> bool {
@@ -860,7 +860,7 @@ mod tests {
     fn a_read_hands_back_every_record_that_has_already_arrived() {
         let body = vec![b'a'; 8000];
         let (mut stream, _peer, framed) = stream_with(&[&body, b"tail"]);
-        let fd = stream.transport.raw_fd().expect("a real socket");
+        let fd = stream.transport.socket().expect("a real socket");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while delivered(fd) < framed {
             assert!(

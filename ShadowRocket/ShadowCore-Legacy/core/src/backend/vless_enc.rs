@@ -1559,8 +1559,8 @@ impl Stream for Conn {
     }
 
     #[cfg(unix)]
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        self.inner.lock().expect("the socket").raw_fd()
+    fn socket(&self) -> Option<crate::poller::Socket> {
+        self.inner.lock().expect("the socket").socket()
     }
 
     fn wants_write(&self) -> bool {

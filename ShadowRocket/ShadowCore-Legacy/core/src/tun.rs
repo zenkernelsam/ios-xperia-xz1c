@@ -12,6 +12,16 @@
 use std::io;
 use std::os::fd::RawFd;
 
+/// The device's own handle: what a caller waits on for "the device has a packet".
+///
+/// A Unix descriptor and a Windows `HANDLE` are different kinds of kernel object, and the poll seam
+/// has a separate type for a socket for the same reason - on Windows the device handle is not a
+/// socket at all, which is what `poller`'s Windows half has to wait on alongside them.
+#[cfg(unix)]
+pub type Handle = std::os::fd::RawFd;
+#[cfg(windows)]
+pub type Handle = std::os::windows::io::RawHandle;
+
 /// Upper bound for one L3 datagram (largest possible IPv4/IPv6 packet).
 pub const MAX_PACKET: usize = 65_535;
 
@@ -38,7 +48,7 @@ pub trait TunDevice: Send {
     fn send(&mut self, pkt: &[u8]) -> io::Result<()>;
 
     /// Descriptor for the event loop (F6); `None` for in-memory devices.
-    fn raw_fd(&self) -> Option<RawFd> {
+    fn handle(&self) -> Option<Handle> {
         None
     }
 
@@ -127,8 +137,8 @@ impl TunDevice for Box<dyn TunDevice> {
     fn send(&mut self, pkt: &[u8]) -> io::Result<()> {
         (**self).send(pkt)
     }
-    fn raw_fd(&self) -> Option<RawFd> {
-        (**self).raw_fd()
+    fn handle(&self) -> Option<Handle> {
+        (**self).handle()
     }
     fn set_nonblocking(&mut self, on: bool) -> io::Result<()> {
         (**self).set_nonblocking(on)
@@ -300,7 +310,7 @@ mod utun {
             Ok(n - 4)
         }
 
-        fn raw_fd(&self) -> Option<RawFd> {
+        fn handle(&self) -> Option<super::Handle> {
             Some(self.fd)
         }
 
@@ -416,7 +426,7 @@ mod linux {
             Ok(n as usize)
         }
 
-        fn raw_fd(&self) -> Option<RawFd> {
+        fn handle(&self) -> Option<super::Handle> {
             Some(self.fd)
         }
 

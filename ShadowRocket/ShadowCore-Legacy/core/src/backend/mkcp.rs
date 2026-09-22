@@ -194,7 +194,7 @@ impl Stream for MkcpStream {
     }
 
     #[cfg(unix)]
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+    fn socket(&self) -> Option<crate::poller::Socket> {
         use std::os::fd::AsRawFd;
         Some(self.socket.as_raw_fd())
     }

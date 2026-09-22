@@ -8,7 +8,7 @@
 //! the bitmask FSM once the data path is measured).
 
 use crate::buf::{Buf, Pool, DEFAULT_BLOCK};
-use crate::tun::TunDevice;
+use crate::tun::{Handle, TunDevice};
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, SocketBuffer};
@@ -97,8 +97,8 @@ impl<D: TunDevice> TunLink<D> {
     }
 
     /// The device's descriptor, so a caller can wait on it rather than spin.
-    pub fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        self.dev.raw_fd()
+    pub fn handle(&self) -> Option<Handle> {
+        self.dev.handle()
     }
 }
 
@@ -389,8 +389,8 @@ impl<D: TunDevice> Net<D> {
     }
 
     /// `None` when the device has no descriptor (the in-memory pair).
-    pub fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        self.link.dev.raw_fd()
+    pub fn handle(&self) -> Option<Handle> {
+        self.link.dev.handle()
     }
 }
 

@@ -496,10 +496,10 @@ impl Stream for VmessStream {
     }
 
     #[cfg(unix)]
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+    fn socket(&self) -> Option<crate::poller::Socket> {
         // The framing is ours; the descriptor is the node's socket (or the TLS
         // session's), and that is what a poll loop has to watch.
-        self.inner.raw_fd()
+        self.inner.socket()
     }
 
     fn wants_write(&self) -> bool {
@@ -646,8 +646,8 @@ impl Stream for VlessStream {
     }
 
     #[cfg(unix)]
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        self.inner.raw_fd()
+    fn socket(&self) -> Option<crate::poller::Socket> {
+        self.inner.socket()
     }
 
     fn wants_write(&self) -> bool {

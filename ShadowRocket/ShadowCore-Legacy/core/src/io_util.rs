@@ -54,13 +54,17 @@ pub trait Stream: Read + Write + Send {
         true
     }
 
-    /// A descriptor `poll` can watch, when the stream has one.
+    /// The handle `poll` can watch, when the stream has one.
     ///
-    /// `poll_pipe` needs this to know when a direction has something to do.
-    /// `None` means the stream cannot be driven that way, and the caller must
-    /// not pretend otherwise.
-    #[cfg(unix)]
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+    /// `poll_pipe` needs this to know when a direction has something to do. `None` means the stream
+    /// cannot be driven that way, and the caller must not pretend otherwise.
+    ///
+    /// The type is the platform's (`poller::Socket`), not a Unix descriptor: a Windows `SOCKET` is
+    /// pointer-sized, and an accessor called `fd` returning an `i32` would be a lie that a port pays
+    /// for by truncating a handle. An implementation that can only work on Unix leaves this at
+    /// `None` there and fills it in on the platform it knows - which is what the `#[cfg]` in each
+    /// implementation is for, rather than a `#[cfg]` around this declaration.
+    fn socket(&self) -> Option<crate::poller::Socket> {
         None
     }
 
@@ -120,7 +124,7 @@ impl Stream for TcpStreamBox {
         self.0.set_nonblocking(on)
     }
     #[cfg(unix)]
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+    fn socket(&self) -> Option<crate::poller::Socket> {
         use std::os::fd::AsRawFd;
         Some(self.0.as_raw_fd())
     }
@@ -269,7 +273,7 @@ impl Stream for Conn {
         self.stream.set_nonblocking(on)
     }
     #[cfg(unix)]
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+    fn socket(&self) -> Option<crate::poller::Socket> {
         use std::os::fd::AsRawFd;
         Some(self.stream.as_raw_fd())
     }
@@ -521,8 +525,8 @@ fn interest(src: &Half, sink: &Half, s: &dyn Stream) -> i16 {
 pub struct Relay {
     a: Box<dyn Stream>,
     b: Box<dyn Stream>,
-    fd_a: poller::Socket,
-    fd_b: poller::Socket,
+    socket_a: poller::Socket,
+    socket_b: poller::Socket,
     /// a -> b.
     fwd: Half,
     /// b -> a.
@@ -543,15 +547,15 @@ impl Relay {
     /// than half-driven.
     pub fn new(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<Relay> {
         let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
-        let fd_a = a.raw_fd().ok_or_else(unsupported)?;
-        let fd_b = b.raw_fd().ok_or_else(unsupported)?;
+        let socket_a = a.socket().ok_or_else(unsupported)?;
+        let socket_b = b.socket().ok_or_else(unsupported)?;
         a.set_nonblocking(true)?;
         b.set_nonblocking(true)?;
         Ok(Relay {
             a,
             b,
-            fd_a,
-            fd_b,
+            socket_a,
+            socket_b,
             fwd: Half::new(),
             back: Half::new(),
             buf: [0u8; RELAY_BUF],
@@ -638,9 +642,9 @@ impl Relay {
     /// reproduction instead of argued about.
     pub fn state(&self) -> String {
         format!(
-            "fd_a={} fd_b={} fwd{{eof={} ended={} left={}}} back{{eof={} ended={} left={}}} a_wants={} b_wants={}",
-            self.fd_a,
-            self.fd_b,
+            "socket_a={} socket_b={} fwd{{eof={} ended={} left={}}} back{{eof={} ended={} left={}}} a_wants={} b_wants={}",
+            self.socket_a,
+            self.socket_b,
             self.fwd.eof,
             self.fwd.ended,
             self.fwd.leftover(),
@@ -664,8 +668,8 @@ impl Relay {
         if events_a == 0 && events_b == 0 {
             return false;
         }
-        out.push(PollFd::new(self.fd_a, events_a));
-        out.push(PollFd::new(self.fd_b, events_b));
+        out.push(PollFd::new(self.socket_a, events_a));
+        out.push(PollFd::new(self.socket_b, events_b));
         true
     }
 }

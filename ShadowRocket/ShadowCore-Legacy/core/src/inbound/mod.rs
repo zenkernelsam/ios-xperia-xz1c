@@ -89,7 +89,7 @@ fn handle(c: TcpStream, backend: Arc<dyn Backend>, mode: Mode) -> std::io::Resul
 /// which the in-memory devices in tests are.
 fn relay(client: Box<dyn Stream>, remote: Box<dyn Stream>) -> Result<(), String> {
     #[cfg(unix)]
-    if client.raw_fd().is_some() && remote.raw_fd().is_some() {
+    if client.socket().is_some() && remote.socket().is_some() {
         if relay_pool::enabled() {
             if let Some(pool) = relay_pool::RelayPool::global() {
                 return pool.submit(client, remote).map_err(|e| e.to_string());

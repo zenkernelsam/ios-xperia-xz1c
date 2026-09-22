@@ -609,8 +609,8 @@ impl Stream for WsStream {
     }
 
     #[cfg(unix)]
-    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        self.shared.lock().expect("websocket").inner.raw_fd()
+    fn socket(&self) -> Option<crate::poller::Socket> {
+        self.shared.lock().expect("websocket").inner.socket()
     }
 
     fn wants_write(&self) -> bool {
@@ -1063,7 +1063,7 @@ mod tests {
         let twin = ws.dup().expect("dup shares the session");
         assert!(!twin.shareable_across_threads());
         assert!(
-            ws.raw_fd().is_some(),
+            ws.socket().is_some(),
             "the descriptor is the inner transport's"
         );
         drop(twin);

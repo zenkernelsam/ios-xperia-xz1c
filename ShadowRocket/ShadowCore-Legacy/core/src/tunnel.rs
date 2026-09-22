@@ -34,7 +34,7 @@ use crate::io_util::Stream;
 use crate::net::Net;
 use crate::poller::{self, PollFd};
 use crate::stream::Stream as StreamFsm;
-use crate::tun::TunDevice;
+use crate::tun::{Handle, TunDevice};
 use crate::udp_entry::{Entry, SharedEntry};
 use crate::usage::{Counters, Direction, Route};
 use smoltcp::iface::SocketHandle;
@@ -686,10 +686,11 @@ impl<D: TunDevice> Tunnel<D> {
         &mut self.net
     }
 
-    /// The TUN device's descriptor, so the caller can block on it instead of
-    /// polling in a spin. `None` for the in-memory devices tests use.
-    pub fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        self.net.raw_fd()
+    /// The TUN device's own handle, so the caller can block on it instead of polling in a spin.
+    /// `None` for the in-memory devices tests use. It is the device's, not a socket: on Windows they
+    /// are different kinds of kernel object (`tun::Handle` says which).
+    pub fn handle(&self) -> Option<Handle> {
+        self.net.handle()
     }
 
     /// Everything one turn of the loop should wait on: the device, plus each
@@ -702,11 +703,11 @@ impl<D: TunDevice> Tunnel<D> {
     #[cfg(unix)]
     pub fn poll_set(&self) -> Vec<PollFd> {
         let mut fds = Vec::with_capacity(1 + self.flows.len());
-        if let Some(fd) = self.net.raw_fd() {
+        if let Some(fd) = self.net.handle() {
             fds.push(PollFd::new(fd, poller::POLLIN));
         }
         for flow in &self.flows {
-            if let Some(fd) = flow.remote.raw_fd() {
+            if let Some(fd) = flow.remote.socket() {
                 let mut events: i16 = 0;
                 if !flow.remote_eof {
                     events |= poller::POLLIN;
