@@ -5160,10 +5160,11 @@ func masqueCert() (tls.Certificate, []byte) {
 		leaf.RawSubjectPublicKeyInfo
 }
 
-// mqDatagram encodes `varint(qsid) || varint(0) || pkt` — RFC 9297 + RFC 9484.
+// mqDatagram encodes `varint(0) || pkt` — quic-go's sendDatagram prepends
+// the quarter-stream id itself, so the caller supplies context+payload only.
 func mqDatagram(qsid uint64, pkt []byte) []byte {
-	d := quicvarint.Append(nil, qsid)
-	d = quicvarint.Append(d, 0)
+	_ = qsid
+	d := quicvarint.Append(nil, 0)
 	return append(d, pkt...)
 }
 

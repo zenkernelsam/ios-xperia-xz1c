@@ -1,8 +1,8 @@
 {
-  "created_at": "20260922T113508.264135Z",
-  "base_commit": "216362818e250f7b419b5465852e805105d4aaf8",
-  "windows_digest": "ef3b80db2b3b10c2be4ce985e1988a0e89010c37e8bb2894d5462cd5bfd005cc",
-  "patch_sha256": "92600cc38d8dc6507abec4a3649c3b2a961725dbfb4a913b8bc91cf55cf1c577",
+  "created_at": "20260922T114113.139288Z",
+  "base_commit": "eb9c25e94c3bb43b2e33bae7850726cc17363702",
+  "windows_digest": "dcde0762dabf509ba92c0682fb899fb82c6b6b5f6adec2360915ad7a85529ea6",
+  "patch_sha256": "5ff9ca99315c2bdc669600abb98a87d54db3d4b753b55458adc333b18d893035",
   "file_hashes": {
     "ShadowRocket/ShadowCore-Windows/.gitignore": "c6acfcc41b423354cdc191889a3eada6e624a88972b6f5e9439a940cd4656402",
     "ShadowRocket/ShadowCore-Windows/AGENTS.md": "1c04d8d8dabe40bb349d2b792bc63d0406b1dde2fdf0020b143acea02d7c58c7",
@@ -32,8 +32,8 @@
     "ShadowRocket/ShadowCore-Windows/core/scripts/interop.sh": "99b53b5b98a0be40a61ba86917188c8cb05275fd8d82e33fdd313814a700465f",
     "ShadowRocket/ShadowCore-Windows/core/scripts/interop/go.mod": "786f12ded08e5d35906978209f1c5e1b1301ecf395df18cb4bb8641dc0fe2884",
     "ShadowRocket/ShadowCore-Windows/core/scripts/interop/go.sum": "12f684759473b973d5238e6d91cf6874d906e8a0687fd71156a89c921e44dc17",
-    "ShadowRocket/ShadowCore-Windows/core/scripts/interop/interop-peer.exe~": "61e533574b90b7ea797eebd2f525af25d80add9252f1bfabab80a0e4d1c67dbf",
-    "ShadowRocket/ShadowCore-Windows/core/scripts/interop/main.go": "831c4f3c3cdbc1ee3976cb9ea47205444dccc7bf888dd45c132fd11997832650",
+    "ShadowRocket/ShadowCore-Windows/core/scripts/interop/interop-peer.exe~": "2fcf0f9a7318568d11bc0e4ffa6d3efb90e67d96532142a54c3a09db18bd6e8b",
+    "ShadowRocket/ShadowCore-Windows/core/scripts/interop/main.go": "a49479b965c4eba495ef0f7bf4f65e1cf2f2241c6f1fae057897c86e9b1c215c",
     "ShadowRocket/ShadowCore-Windows/core/scripts/interop/w2client.py": "7fac1e9d08a72a9d35ab92fb249c60884c40c554c6f008cccaedf6eda347d0df",
     "ShadowRocket/ShadowCore-Windows/core/scripts/kat/go.mod": "404c40a5ad824089b0f8d119968447efa896b8613b7a53d41cc1f40ddbd45949",
     "ShadowRocket/ShadowCore-Windows/core/scripts/kat/main.go": "9b6c754cee90ecfd9dc98eb0700393c7a1f378a585267ff5ea747e7857961318",
