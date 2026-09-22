@@ -19,6 +19,7 @@ pub mod gost;
 pub mod http;
 pub mod http2;
 pub mod hysteria;
+pub mod lua;
 pub mod masque;
 pub mod mieru;
 pub mod obfs;
@@ -28,6 +29,7 @@ pub mod socks5;
 pub mod ss;
 pub mod ssh;
 pub mod ssr;
+pub mod sudoku;
 pub mod trojan;
 pub mod tuic;
 pub mod vmess;
@@ -383,7 +385,7 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "Lua",
         class: "DLWLuaBackend",
-        build: None,
+        build: Some(lua::new),
     },
     Entry {
         kind: "Snell",
@@ -458,7 +460,7 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "Sudoku",
         class: "DLWSudokuBackend",
-        build: None,
+        build: Some(sudoku::new),
     },
 ];
 
@@ -651,8 +653,16 @@ mod tests {
 
         let unknown = r.build(&srv("Nonesuch")).err().expect("unknown type");
         assert!(unknown.contains("not supported"), "got: {unknown}");
-        let pending = r.build(&srv("Sudoku")).err().expect("pending type");
-        assert!(pending.contains("not implemented"), "got: {pending}");
+        // Lua builds whenever a script path is configured; an empty path is
+        // the config error the binary surfaces as "lua needs a script".
+        assert!(r.build(&srv("Lua")).is_err());
+        let mut lu = srv("Lua");
+        lu.path = "nosuch-script".into();
+        assert_eq!(r.build(&lu).unwrap().name(), "DLWLuaBackend");
+        let mut ss = srv("Sudoku");
+        ss.password = "pw".into();
+        let sudoku = r.build(&ss).expect("sudoku builds");
+        assert_eq!(sudoku.name(), "sudoku");
     }
 
     #[test]

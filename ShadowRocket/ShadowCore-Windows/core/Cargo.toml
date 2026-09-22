@@ -60,6 +60,7 @@ ripemd = "0.2"
 blowfish = "0.9"
 cast5 = "0.11"
 des = "0.8"
+mlua = { version = "0.12.1", features = ["lua53", "vendored", "send"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Security"] }

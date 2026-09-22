@@ -1,13 +1,62 @@
 # Devin 交付状态
 
-status: READY_FOR_REVIEW
-iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A31（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs / Socks5·SSocks5·HTTP·HTTPS / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证）
-candidate_head: 4ccd328cd0498de88ad228ea45813b30e1b1ac9b
-candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e02f74fd
-feedback_seen: R010
-updated_at: 2026-09-22
+status: WORKING
+iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A33（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs / Socks5·SSocks5·HTTP·HTTPS / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证 / **Sudoku**：KIP+record AEAD+数独混淆+HTTP mask 全克隆，官方 Go peer 十矩阵实证 / **Lua**：DLWLuaBackend 全克隆——vendored Lua 5.3 VM + http/crypto/network/backend 四模块 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
+candidate_head: UNSET
+candidate_fingerprint: UNSET
+feedback_seen: R011
+updated_at: 2026-09-23
 
-> **审核者已回归（R010）→ 恢复评审协议**：R010-F01（cleanup 会删运行前已存在的同名 Wintun adapter）与 R010-F02（候选 fmt 不 clean）均已修复——见下方「R010 修订」；真实 UAC 管理员腿仍待用户择机执行。
+> **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
+
+## A33 自主包 — Lua（DLWLuaBackend 全克隆：vendored Lua 5.3 VM + http/crypto/network/backend 四 vendored 模块 + settings 全局 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
+
+**证据链（IDA/PacketTunnel：VM 初始化 `sub_1000AF358`（luaL_newstate→openlibs→requiref×4 glb=1→settings→luaL_loadfilex+pcall）、backend 注册器 `sub_100151084` + `off_10071C738` luaL_Reg 表、`backendExecuteMethod` `0x10014403C`、flags/handshake/read/write 回调 `0x10014437C/0x100144630/0x100144848/0x1001449C4`、`backendReadData` 状态映射、`backendConnectWithHost` SUPPORT 测试、`backendTlsSettings`、`-[DLWServer luaFile]` `0x1000638E4`、network 注册器 `0x10014D540`、HTTP 检测器 `0x10005BBC0` 七方法表、crypto 注册器 `0x1000D2300` 全子表、`crypto.list` `off_10071B3C8`、"Lua 5.3" 版本串、`DLWTcpRelaySocket` state 解释层）**：
+
+- **VM**：每 server 一个共享 `lua_State`（锁守护，VM 缓存键=脚本路径+user/password/method）；`luaL_requiref` glb=1 → 四模块同时进 `package.loaded` 与 `_G`；`settings={user,password,method}` 先于脚本建立；`luaFile` 解析=`<stem>.lua`→`lua/<path>`→原样；loadfile 错误仅记录，已定义全局保留。
+- **回调契约**：`wa_lua_on_flags_cb(ctx)`→支持掩码；`wa_lua_on_handshake_cb(ctx)`→Lua 真值（缺函数/出错=放行）；`wa_lua_on_read/write_cb(ctx, data)`→`(code:int, data:string)` 双返回，data 与输入逐字节相同→Passthrough，空/nil→无数据。
+- **SUPPORT**：`on_flags` **每次读写重查**；`&1` TLS→内部 flag 0x10 并在 connect 时包 TLS（sni/cert/allow_insecure 走 server TLS dict）；`&2` DIRECT_WRITE、`&4` DIRECT_READ→数据回调整体短路。
+- **RESULT→state**：`-1`→state2 关；`0`→state0 透数据；`1`→state1 透数据；`2`→state2 透数据后关；`3`→state4 弃数据重跑握手；`4`→state0 + 闩 DIRECT_READ(0x4)。写侧 `4`→闩 DIRECT_WRITE(0x2)。
+- **backend 模块**（15 函数+4 枚举表）：set/get_flags、set/get_counter、get_uuid、get_proxy_type(恒3)、get_address_type/bytes/host/port、get_method_bytes、get_password_bytes、write(data[,cb])（向对端注入队列，回调以 ctx 调起）、free、debug。
+- **http/network**：`is_http_request`=七方法前缀+空白+`HTTP/1.[01]\r\n`；`htons/htonl`→网络序 Lua string、`ntohs/ntohl`→整数。
+- **crypto**：`list("ciphers"|"digests")`、`hex`；`digest(name,data,raw?)` 一次性（默认小写 hex）+ 对象 `update/final/reset/clone`（update 返回 self 可链）；`hmac.new(name,key?)` 同构；`encrypt/decrypt.new(cipher,key≤64B,iv?,pad=true)` + 一次性 `encrypt(cipher,data,key,iv,pad)`；EVP 语义——CFB/OFB/CTR 块级反馈（非 CFB8）、CBC 默认 PKCS#7 填充；`rand.bytes/pseudo_bytes/add/seed/status/load/write/cleanup`。
+
+**Rust 实现（`backend/lua.rs`，~2400 行 + 测试）**：`mlua 0.12.1 lua53+vendored+send`；`LuaBackend{srv, vm}`→`dial` 建 ctx（uuid/host/port/method/password/inject 队列）→TCP→on_flags→TLS 包裹→handshake→`LuaStream`（out 队列+fin）；crypto 对象经 `impl UserData`（`add_function` 提供 (ud,args) 签名，方法居 `__index`）；注册 `Lua → DLWLuaBackend → build: Some(lua::new)`。
+
+**修复×4（编译/测试驱动）**：① `set_metatable` 非公开 API → 全部改 `UserData::add_methods`；② 回调/模块函数返回 `Vec<u8>` 在 Lua 侧成 table → 统一 `create_string`；③ CFB/OFB/CTR 初版按字节移位=CFB8 → 改块级反馈+keystream 位置（NIST CFB128-AES128 向量锁定）；④ `-1/2` 曾作 io::Error → 按 `state&2` 语义改为交付数据后 EOF。
+
+**验证**：
+
+- 单测 `cargo test backend::lua`：**22 passed / 0 failed**——`_VERSION=="Lua 5.3"`+四模块 glb/package.loaded 双注册、七方法 HTTP 检测、settings/脚本全局、回调派发（缺函数=透传、错误=透传、(code,data) 双返回、空串→nil）、backend 访问器全项、flags/counter 双态、DIRECT_WRITE+DIRECT_READ 回调旁路（含 cb 会 error 的否定断言）、CLOSE 交付后 EOF、DIRECT 闩锁后 raw、`<stem>.lua`+原样路径加载、digest 一次性/对象链/raw、HMAC KAT、AES-128-CBC 回环、AES-128-CTR、NIST **CFB128-AES128** 向量、rand.bytes/伪随机/错误面。
+- 注册表测试更新：Lua 空 path→config error、有 path→`DLWLuaBackend` 构建成功。
+- 全套 `cargo test`：**708 passed / 0 failed / 121 ignored**；`cargo fmt --check` clean。
+- **如实记录**：VM 每 server 共享（engine 语义），不同 server 不同 VM；脚本语法错误仅记录不回传（同 engine）；TLS 需 server.cert（pinned）或 allow_insecure，否则 dial 报错——engine 的 `backendTlsSettings` 依赖 server TLS dict，语义对齐；`backend.write` 经 inject 队列在回调后按序落 socket；x509/sign/verify/pkey 命名空间未实现（无脚本面证据需要时补）。
+
+## A32 自主包 — Sudoku（DLWSudokuBackend 全克隆：KIP 控制层 + record AEAD + 数独混淆 + HTTP mask，官方 SUDOKU-ASCII/sudoku Go peer 十配置矩阵实证）
+
+**证据链（IDA/PacketTunnel ~45 函数全解码：`wa_sudoku_client_new/start/encrypt/feed`、`record_init/set_method/encrypt/decrypt/rekey`、HKDF 派生器、`gorand` rngCooked 607 表 + Lemire int31n + Fisher-Yates、`obfs_new_with_table/encode/decode/decode_packed`、`table_mode_parse`、`build_intent`、`sendSessionIntent`、`sendNativeMuxTarget`、`backendReadData/unwrapHTTPData/decodeWebSocketFramesAppendingTo/parseUoTBytes`、`httpmask` 全部 wa_ 原语（legacy 头/WS 请求/帧编解码/响应校验/auth_token）、`settings_new`/`createSudokuSettings` 配置面；官方 `github.com/SUDOKU-ASCII/sudoku` v0.3.8 交叉对照）**：
+
+- **分层**：application → 可选原生 mux → KIP → record(AEAD) → 数独 obfs → 可选 HTTP mask。`client_new` 字段：+0=uhash 源串、+8=seed、+136=up obfs、+144=down obfs、feats 缺省 0x17、pad 区间 pmin≤100≤pmax。
+- **KIP**：`"kip"+type:1+len:2BE+payload`；hello 0x01（16B nonce‖uhash‖feats‖method‖hint?）、server hello 0x02（16B nonce‖32B X25519‖4B feats）、intent 0x10 TCP(带 SOCKS5 地址载荷)/0x11 mux/0x12 UoT/0x14 keepalive。
+- **record**：`[len:2BE][epoch:4][seq:8][AEAD]`，明文块上限 **32738**；epoch key=HMAC-SHA256(`"sudoku-record:"‖method‖epoch`)；server hello 触发 X25519 rekey → `HKDF-Extract(salt=SHA256(seed), ikm=shared‖nonce)` → expand `"sudoku-session-c2s"/"s2c"`；PSK 侧 `"sudoku-psk-c2s"/"s2c"`；方法 0=chacha20-poly1305(缺省)/1=none(裸记录)/2=aes-128-gcm。
+- **obfs**：Go `math/rand` 位精确克隆（rngCooked 607 表 + Lemire + FY shuffle）→ 种子锁定数独表；entropy/ascii 双 layout + ascii `\n` fixup（is_hint[10]=1,group=63）；normal 编码 4 符号排序查表、packed 6-bit 3-map 带宽优化；pad 阈值 Lemire `x·2³²/100`、splitmix 次序 M1 前 `x^x>>30`；packed 侧 pad 池剔除 marker，normal 侧含 marker 全池。
+- **HTTP mask**：`parseHTTPMask`——obfs 空或 `httpmask` 即启用 legacy；`http-mask`/嵌套 `httpmask.disable`/mode/path/host 覆盖。legacy=POST 四内置路径 + Safari UA + 随机大 Content-Length；ws=`GET <root>/ws?auth=<t>&ed=<b64>` 早期握手 + 二进制帧 masked；`auth_token`=SHA256(`"sudoku-httpmask-auth-v1:"‖key`)→`HMAC(md, mode‖0‖METHOD‖0‖path‖0‖BE64(ts))`，token=b64url(BE64ts‖mac[..16])。
+- **WS close 怪癖（逐指令锁定）**：opcode 8 → `*state=18` → `sudokuState|=0x10`（FAILED）且 `decodeWebSocketFramesAppendingTo` 返回 nil——**close 与该调用内已解码的 payload 一同丢弃**；对端 close 帧与尾窗数据合段时尾窗整体丢失是引擎原生行为，本克隆逐字复现（互通腿实测 ~28.8KB 尾窗丢弃、前缀逐字节完好）。
+- **config**：`enable-pure-downlink` 缺省 → `packedDownlink=0`（pure）；`table-type`/`custom-tables`（去重 ≤255）+ 多变体 table_hint；packed 下链须 AEAD（none+packed 官方 peer 亦拒，对齐）。
+- **mux**：`[type][sid:4][len:2][payload]`，Open 载荷=SOCKS5 地址；**UoT**=`[BE16 alen][BE16 plen][addr][payload]`，且官方实现对一条数据报分三条 record 写——读侧必须跨 record 持久缓冲重组（互通驱动的真实修复）。
+
+**Rust 实现（`backend/sudoku/{mod,client,config,crypto,gorand,httpmask,kip,mux,obfs,record,socks}.rs`，~5000 行 + 测试）**：`Client` 全状态机（hello→server-hello→rekey→双向数据 + KIP 分派 + WS 帧层 + 早期握手 ed 参数）；`SudokuBackend` 多变体均匀选取 + hint；`Inner` Arc<Mutex> 泵（obfs→record→KIP→mux/uot 重组）；注册 `Sudoku → build: Some(sudoku::new)`。
+
+**互通驱动的真实修复×3**（均为独立 peer 暴露、二进制证据复核确认）：① UoT 数据报跨 record 分片被逐条丢弃 → `mux_buf` 兼作持久解析缓冲；② mux `dial` 把空 target 同时喂 intent 与 Open 帧 → handshake 拆分 Open 载荷参数（单测未解码 Open 载荷所以漏网）；③ ws close 曾被改作 EOF → 二进制钉死为 `state|=0x10` 失败语义后回改。
+
+**验证**：
+
+- 单测 `cargo test sudoku`：**71 passed / 0 failed / 7 ignored**——Go rand 黄金向量、record 回环/replay/epoch、KIP 帧与校验、crypto KAT（含 uhash/user_hash 已知向量）、obfs 行列/决定论/双 codec 回环/自定义表 8 符号约束、httpmask 帧与响应机、config 解析面、全握手模拟（KIP→hello→rekey→双向×三方法+packed+自定义表+mux）。
+- **官方 Go peer 独立互通：7 腿测试 × 10 配置矩阵全绿**（peer 为 `SUDOKU-ASCII/sudoku@v0.3.8` `apis.NewHTTPMaskTunnelServer`/`HandleConnAuto`/`HandleUoT`/`HandleMuxServer`，零共享代码）：chacha/aes-128-gcm/none × pure/packed × mask off/legacy/ws × entropy/prefer_ascii/custom 单表/多变体双表 —— 每 cell 跑 TCP marker、4MiB ramp 逐字节、300KiB upload 对端 SHA256 回读、UoT echo、mux 双流、wrong-key 拒绝腿。
+- **性能（环回全链，逐字节校验）**：chacha20/packed/ws-mask **3.42 MB/s**（dial 9.2ms / ttfb 14.3ms，28.8KB 尾窗被 close 怪癖丢弃）；aes-128-gcm/packed **3.63 MB/s**（dial 5.3ms / ttfb 10.4ms，全量）；none/pure **2.45 MB/s**（dial 5.2ms / ttfb 11.0ms，全量）——pure 线字节更多故较慢，量级与协议固有分段相符。
+- `scripts/interop/main.go` 新增 `-sudoku` peer（~140 行调度 + 官方 apis 直连），`-origin/-udp-echo` 复用；relay 用官方 `connutil.PipeConn`（半关闭传播——原手写 proxy 不传播 close 致 ws 腿挂死，已修）。
+- 全套 `cargo test`：**686 passed / 0 failed / 120 ignored**；`cargo fmt --check` clean；Go peer `go build` OK。
+- **如实记录**：ws close 丢尾窗是引擎原生怪癖（非本实现缺陷）——逐字节证据在 `decodeWebSocketFramesAppendingTo` 的 `v23==8 → *a4=18, v28=0`；split-transport mask 模式（stream/poll/auto）按二进制同样拒绝（需独立 tunnel 传输路径）；`/big` 源站 n 上限 24bit 已对齐。
 
 ## A18 自主包 — AnyTLS（DLWAnyTLSBackend 全克隆：mux 帧 + padding scheme + UoT v2，sing-box 双腿实证）
 
@@ -344,6 +393,14 @@ candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e
 - **R010-F01（P1，cleanup 误删既有同名 adapter）**：`w3-admin-verify.ps1` 新增纯函数 `Test-OwnedAdapter`（PnpId ∉ 运行前快照集才可删）+ 腿前 `beforeIds` 快照（`Get-NamedAdapter` 按 NetConnectionID 精确取 PnpId 并写日志）+ cleanup 三重门（无快照→拒绝、快照内→保留、枚举器 guard 不变）；HarnessSelfTest 增 4 个 ownership fixtures。`powershell -File w3-admin-verify.ps1 -HarnessSelfTest` → **PASS**（watchdog 树杀 + 枚举器 fixtures + ownership fixtures + 三类注入故障全非零且 cleanup 仍执行 + 干净 dry-run PASS）。
 
 candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e02f74fd
+
+## R011 修订 — 预审闸 + DryRun 纯计划化
+
+- **R011-F01（P1，既有同名 adapter 会被腿复用/重配置）**：新增 fail-closed 预审——在 DLL 拷贝、任何腿、windows-env dot-source 之前精确查询 `ShadowCore`/`ShadowCore7`（`Get-NamedAdapter` 按 NetConnectionID，任意枚举器均命中，非 Wintun 同名片也拦）；命中即打印 `BLOCKED: pre-existing adapter '<name>' (<PnpId>)` 并 throw，DLL/env/device 零触碰。预审通过后 `beforeIds` 快照才记录（此刻必为空基线）。HarnessSelfTest 增 4 个 plan fixtures：既有 ShadowCore(SWD\Wintun) / ShadowCore7(SWD\Wintun) / 同名非 Wintun(ROOT\NET) / 双名并存 —— 全部必须非零退出 + `BLOCKED` + 零日志。
+- **R011-F02（P2，-DryRun 仍有真实副作用）**：DryRun 分流为纯 plan——只读校验项目内 exe/dll 存在性与 SHA256，不再执行 `Copy-Item`、`Remove-Item Env:`、windows-env dot-source、pnputil、`Invoke-Watched`、真实 adapter 枚举（预审走 `-FixtureAdapters` 注入）。新增 mutation journal 计数 `{copy,remove,env,pnp,leg,devicequery}`，finally 恒打印；真实腿内每个 Copy/Remove/Env/pnputil/leg/device-query 逐一计数。Harness 断言每条 DryRun 日志（含 3 类注入故障与 4 个 block fixtures）必须打印 `mutation journal: copy=0 remove=0 env=0 pnp=0 leg=0 devicequery=0`。
+- **验证**：`powershell -File w3-admin-verify.ps1 -HarnessSelfTest` → **PASS**（watchdog 树杀 + 枚举器 fixtures + ownership fixtures + 4 预审 block fixtures + 3 注入故障零日志 + 干净 dry-run PASS）；`-DryRun` 日志实证仅 hash 读取 + plan 文本 + 全零 journal；block fixture 日志实证 `BLOCKED` 先于一切副作用。
+
+candidate_fingerprint: 631f56cadf1ed58d979cb76fffd16f41e2319b2e9afc7dfb1ad5e4d68b445ace
 
 ## A17 自主包 — Shadowsocks UDP-over-TCP（UoT v1/v2，替换原生 UDP，sing-box 双腿实证）
 
