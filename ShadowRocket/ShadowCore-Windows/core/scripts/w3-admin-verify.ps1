@@ -48,6 +48,17 @@ function Test-Admin {
 # Pure guard: is this PnPDeviceID a Wintun adapter on any supported Windows?
 # Official api/adapter.h: WINTUN_ENUMERATOR = IsWindows7 ? "ROOT\Wintun"
 # : "SWD\Wintun". Exact enumerator prefix, case-insensitive; nothing else.
+# Ownership gate (R010-F01): a test-named adapter may only be removed when its
+# PnPDeviceID is absent from the pre-run snapshot. A same-name device that
+# predates this run is somebody else's and is left untouched.
+function Test-OwnedAdapter {
+    param(
+        [Parameter(Mandatory)][string]$PnpId,
+        [Parameter(Mandatory)][hashtable]$BeforeIds
+    )
+    return -not $BeforeIds.ContainsKey($PnpId)
+}
+
 function Test-WintunDeviceId {
     param([AllowEmptyString()][string]$Id)
     return $Id -match '^(?i)(SWD\\Wintun|ROOT\\Wintun)\\'
@@ -148,6 +159,22 @@ if ($HarnessSelfTest) {
         }
     }
 
+    # 2b) Ownership fixtures (R010-F01): a device whose PnPDeviceID was in the
+    #     pre-run snapshot is refused even when its name matches; only devices
+    #     this run created are removable. Pure function, no devices needed.
+    $ownCases = @(
+        @{ Before = @{ 'SWD\Wintun\{AAAA-0000}' = $true }; Id = 'SWD\Wintun\{AAAA-0000}'; Want = $false },
+        @{ Before = @{ 'SWD\Wintun\{AAAA-0000}' = $true }; Id = 'SWD\Wintun\{BBBB-1111}'; Want = $true },
+        @{ Before = @{};                                    Id = 'SWD\Wintun\{AAAA-0000}'; Want = $true },
+        @{ Before = @{ 'ROOT\Wintun\0007' = $true };        Id = 'ROOT\Wintun\0007';       Want = $false }
+    )
+    foreach ($c in $ownCases) {
+        $got = Test-OwnedAdapter -PnpId $c.Id -BeforeIds $c.Before
+        if ($got -ne $c.Want) {
+            Write-Host "FAIL: ownership($($c.Id)) = $got, want $($c.Want)"; $ok = $false
+        }
+    }
+
     # 3) Fault injection: every class of try-block failure must exit nonzero
     #    while the cleanup branch still runs. Each child gets its own log so
     #    the transcript shows cleanup executing after the failure.
@@ -211,6 +238,11 @@ $dllBackup = $null
 $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $fail = 0
 $primaryErr = $null
+# Pre-run device identity snapshot (R010-F01): cleanup may only remove a
+# test-named adapter whose PnPDeviceID was not already present. Empty until
+# the snapshot is taken - and if it never is, cleanup refuses removal.
+$beforeIds = @{ ShadowCore = @{}; ShadowCore7 = @{} }
+$beforeTaken = $false
 
 try {
     Write-Host "== W3-001 admin verification$(if ($DryRun) { ' [DRY RUN]' }) =="
@@ -232,6 +264,17 @@ try {
 
     $before = @(Get-AdapterNames)
     Write-Host "adapters before: $($before -join ', ')"
+
+    # Identity snapshot of the two test-named adapters BEFORE any leg runs.
+    # Cleanup removes only PnPDeviceIDs absent here - a pre-existing adapter
+    # with the same name is never deleted (R010-F01).
+    foreach ($n in 'ShadowCore', 'ShadowCore7') {
+        foreach ($a in (Get-NamedAdapter -Name $n)) {
+            $beforeIds[$n][$a.PnpId] = $true
+            Write-Host "pre-existing ${n}: $($a.PnpId)"
+        }
+    }
+    $beforeTaken = $true
 
     # Leg 1: beside-the-exe deployment shape (default load path). A
     # pre-existing different DLL is backed up first and restored in finally -
@@ -300,6 +343,14 @@ finally {
                 if (-not $targets) { Write-Host "cleanup-${n}: nothing to remove" }
                 foreach ($a in $targets) {
                     Write-Host "cleanup-${n}: candidate $($a.PnpId)"
+                    if (-not $beforeTaken) {
+                        Write-Host "cleanup-${n}: no pre-run snapshot - refusing to touch $($a.PnpId)"
+                        continue
+                    }
+                    if (-not (Test-OwnedAdapter -PnpId "$($a.PnpId)" -BeforeIds $beforeIds[$n])) {
+                        Write-Host "cleanup-${n}: $($a.PnpId) predates this run - leaving it alone"
+                        continue
+                    }
                     if (-not (Test-WintunDeviceId "$($a.PnpId)")) {
                         Write-Host "cleanup-${n}: '$($a.PnpId)' is not a Wintun device - refusing"
                         $fail++

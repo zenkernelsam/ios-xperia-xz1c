@@ -1,13 +1,13 @@
 # Devin 交付状态
 
 status: READY_FOR_REVIEW
-iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A30（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs / Socks5·SSocks5·HTTP·HTTPS / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证）
-candidate_head: 56e1fe06d513168b3cee8afe4441607566006d15
-candidate_fingerprint: 4b45fd8385cc90b32dcce9291436eb9685bd3cd96b36f93da3220b0a86c561e5
-feedback_seen: R009
+iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A31（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs / Socks5·SSocks5·HTTP·HTTPS / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证）
+candidate_head: 4ccd328cd0498de88ad228ea45813b30e1b1ac9b
+candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e02f74fd
+feedback_seen: R010
 updated_at: 2026-09-22
 
-> **审核者离线（gpt-5.6-sol 配额尽）→ 自主模式**（AGENTS.md「Mode switch」）：probe 巡检暂停，工作不停止。R009 修订候选 `261de189…` 仍挂起待签；下方 A1–A18 为**叠在其上的新自主包**，审核者回归后可按节复审或让我重新打指纹。
+> **审核者已回归（R010）→ 恢复评审协议**：R010-F01（cleanup 会删运行前已存在的同名 Wintun adapter）与 R010-F02（候选 fmt 不 clean）均已修复——见下方「R010 修订」；真实 UAC 管理员腿仍待用户择机执行。
 
 ## A18 自主包 — AnyTLS（DLWAnyTLSBackend 全克隆：mux 帧 + padding scheme + UoT v2，sing-box 双腿实证）
 
@@ -305,6 +305,45 @@ candidate_fingerprint: f55dfb68c5b70a8be58c1d11829bd0e5559871a19c748bafb9b1ac2d6
 - 全套 `cargo test`：**595 passed / 0 failed / 105 ignored**；`cargo check --tests` 无 warning；`bash -n interop.sh` clean。
 
 candidate_fingerprint: 4b45fd8385cc90b32dcce9291436eb9685bd3cd96b36f93da3220b0a86c561e5
+
+## A31 自主包 — MASQUE（DLWMasqueBackend 全克隆：Cloudflare 式 cf-connect-ip —— H3 extended CONNECT + QUIC DATAGRAM 承载 IP 包 + ROUTE_ADVERTISEMENT capsule + H2 fallback，quic-go http3 / Go http2 独立栈九腿实证）
+
+**证据链（IDA/PacketTunnel：vendored ngtcp2+nghttp3+nghttp2+BoringSSL 栈上的 `masque_*`/`h3_*`/`quic_*` 回调族 —— session 状态机 3(handshake)→4(h3 init)→5(CONNECT 2xx→advertise routes)→数据面；`masque_quic_send_datagram`/`sub_100449DF8`/`sub_100448A1C`/`sub_100448DBC` 等）**：
+
+- **H3 请求面**：extended CONNECT，`:protocol: cf-connect-ip` + `capsule-protocol: ?1` + `:scheme https` + `:authority`/`:path`；QPACK 编码头块经自研 h3/qpack 层提交。2xx → state 5；流关 → state 6（dead）。
+- **QUIC 传输参数**：idle 30s、RTT 333ms、keepalive 15s、拥塞控制默认 cubic（空 proto 映射 cubic 已验证）、`max_datagram_frame_size` 绑 MTU、MTU 钳位 [1200,65527]、空/off/nosni SNI 回落默认 `consumer-masque.cloudflareclient.com`。
+- **数据面（H3）**：RFC 9297+9484 —— `varint(quarter-stream-id) || varint(0 context) || IP 包`；入站亦收 stream 胶囊。
+- **数据面（H2 fallback）**：5 头 CONNECT（`:method`/`:authority`含端口/`cf-connect-proto: cf-connect-ip`/`pq-enabled: false`/`user-agent`），无 capsule-protocol 请求头；DATA 体内 `type0` capsule 载 IP 包。ALPN h2 缺席容忍（二进制同）。
+- **路由宣告**：44B capsule payload `03 2C | 04 0.0.0.0 FFFFFFFF 00 | 06 :: FF×16 00`（v4/v6 全路由 proto any），裹在 **H3 DATA 帧**内（nghttp3 语义——初版裸写被 peer 实测纠正）。
+- **TLS**：mTLS —— 客户端证书 CN=masque-client、由 `privateKey`（base64/base64url DER：PKCS8/SEC1/PKCS1 嗅探）自签；对端按 `publicKey` SPKI 钉扎（EVP_PKEY_eq 语义）；`allowInsecure` 旁路。
+- **隧道即 IP 链路**：复用 `TunDevice`+smoltcp `Net`（WireGuard/OpenConnect 同源）；出站 TTL 不递减（二进制 `+73` flag 恒置位已核实）。
+
+**Rust 实现（`backend/masque.rs` + `masque/tests.rs`，~1500 行）**：`H3Dev`（quinn-proto QUIC + 自研 h3/qpack；uni 流分类、控制流 SETTINGS 闸门、CONNECT 提交、datagram 编解码 `h3_datagram_encode/decode`）/ `H2Dev`（自研 h2 会话 CONNECT+capsule 收发）→ `Dev`→`Inner`(smoltcp)。`Server` 增 `h2`/`link`/`allowInsecure`；`ssh::keys::parse_private_key_der`（`pub(crate)`）、`tls::connect_config` 复用。注册 `MASQUE → Some(masque::new)`。
+
+**踩坑修复（独立 peer 实证驱动）**：
+
+- quic-go `ReceiveDatagram` 已剥离 quarter-stream-id → peer 侧 `mqDatagramPayload` 只解 ctx 前缀。
+- quic-go `SendDatagram` 自动前置 qsid → peer `mqDatagram` 只编码 ctx——双重前缀曾使我端 `valid_ip_packet` 拒收（pkt[0]=0x00）。
+- peer 每连接 `masquePumpTun` 抢读共享 tun → 死连接 goroutine 窃包致后续连接饿死 → 改**每连接独立 netstack**（并行测试套件复现并闭环）。
+- H3 控制流 SETTINGS 分片到达 → 分类后全量 drain（quinn `stream_read` WouldBlock≠FIN）。
+- Go ServeMux 不匹配 CONNECT authority-form（空 path）→ H2 peer 改裸 HandlerFunc。
+
+**验证**：
+
+- 单测 20/20（`cargo test masque::tests::`）：配置映射/MTU 钳位/SNI 回落/cc 映射、capsule 编解码往返、ROUTE_ADVERTISEMENT 字节、H3 datagram 帧式（qsid×4 语义）、v4/v6 出包准备、DER 三格式私钥嗅探、Ed25519 自签证书签名真验证、H2 五头形状。
+- **在线互通九腿全过**（`interop-peer.exe -masque/-masque-h2`，quic-go v0.63 http3 + Go http2 + gVisor netstack —— 零共享代码；每腿独立 ephemeral SPKI 钉扎）：H3 TCP/UDP/DNS/bad-pin/dead-endpoint/perf + H2 TCP/UDP/perf，**并行运行**亦全绿。
+- **性能**：H3 8MiB ramp **7.51 MB/s**（dial 129ms，逐字节校验）；H2 **13.57 MB/s**（dial 17ms）。
+- `interop.sh` 新增「masque」段（双 peer 自举 + 从日志提取每轮 SPKI + 9 腿 `run_ignored`）。
+- 全套 `cargo test`：**615 passed / 0 failed / 114 ignored**（其中两次并行负载下偶发 localhost-dial flake，单跑即过，与 masque 无关）；`cargo build --release` clean；`cargo fmt --check` clean。
+
+candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e02f74fd
+
+## R010 修订 — 审核者回归两项 findings
+
+- **R010-F02（P2，fmt 不 clean）**：`cargo fmt` 全树归一（ssh/*、masque、openconnect、mieru、mod 等 14 文件）；`cargo fmt --check` → clean；`cargo test` 615/615 回归通过。
+- **R010-F01（P1，cleanup 误删既有同名 adapter）**：`w3-admin-verify.ps1` 新增纯函数 `Test-OwnedAdapter`（PnpId ∉ 运行前快照集才可删）+ 腿前 `beforeIds` 快照（`Get-NamedAdapter` 按 NetConnectionID 精确取 PnpId 并写日志）+ cleanup 三重门（无快照→拒绝、快照内→保留、枚举器 guard 不变）；HarnessSelfTest 增 4 个 ownership fixtures。`powershell -File w3-admin-verify.ps1 -HarnessSelfTest` → **PASS**（watchdog 树杀 + 枚举器 fixtures + ownership fixtures + 三类注入故障全非零且 cleanup 仍执行 + 干净 dry-run PASS）。
+
+candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e02f74fd
 
 ## A17 自主包 — Shadowsocks UDP-over-TCP（UoT v1/v2，替换原生 UDP，sing-box 双腿实证）
 
