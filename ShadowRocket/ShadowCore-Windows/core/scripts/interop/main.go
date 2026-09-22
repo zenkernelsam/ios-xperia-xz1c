@@ -5170,20 +5170,11 @@ func mqDatagram(qsid uint64, pkt []byte) []byte {
 // mqDatagramPayload strips the qsid+context prefix; -1 qsid accepts any
 // stream (we record the client's chosen qsid on the first datagram).
 func mqDatagramPayload(wantQsid *uint64, d []byte) []byte {
-	qsid, n1, err := quicvarint.Parse(d)
-	if err != nil {
-		return nil
-	}
-	if *wantQsid == ^uint64(0) {
-		*wantQsid = qsid
-	} else if qsid != *wantQsid {
-		return nil
-	}
-	ctx, n2, err := quicvarint.Parse(d[n1:])
+	ctx, n, err := quicvarint.Parse(d)
 	if err != nil || ctx != 0 {
 		return nil
 	}
-	return d[n1+n2:]
+	return d[n:]
 }
 
 // mqCapsules pops complete `[varint type][varint len][payload]` capsules off
@@ -5295,7 +5286,11 @@ func serveMasqueH3Conn(s *http3.Stream, tun tunDevice) {
 		if q == ^uint64(0) {
 			q = 0 // client bidi stream 0 -> quarter id 0
 		}
-		s.SendDatagram(mqDatagram(q, pkt))
+		if err := s.SendDatagram(mqDatagram(q, pkt)); err != nil {
+			fmt.Fprintf(os.Stderr, "masque h3: send datagram %dB: %v\n", len(pkt), err)
+		} else {
+			fmt.Fprintf(os.Stderr, "masque h3: sent datagram %dB qsid=%d\n", len(pkt), q)
+		}
 	})
 	// stream DATA -> capsules (route advertisement, etc.).
 	go func() {
@@ -5325,7 +5320,10 @@ func serveMasqueH3Conn(s *http3.Stream, tun tunDevice) {
 			return
 		}
 		if pkt := mqDatagramPayload(&qsid, d); pkt != nil {
+			fmt.Fprintf(os.Stderr, "masque h3: recv datagram %dB\n", len(pkt))
 			tun.Write([][]byte{pkt}, 0)
+		} else {
+			fmt.Fprintf(os.Stderr, "masque h3: dropped datagram %dB\n", len(d))
 		}
 	}
 }

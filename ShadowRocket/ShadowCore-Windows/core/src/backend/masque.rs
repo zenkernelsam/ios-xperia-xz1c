@@ -1064,8 +1064,10 @@ impl H3Dev {
         }
         // `sub_100449DF8` — datagrams for the connect stream only.
         while let Some(d) = self.q.recv_datagram() {
+            eprintln!("[masque] dgram {}B sid={:?}", d.len(), self.sid.map(u64::from));
             let Some(sid) = self.sid else { break };
             if let Some(pkt) = h3_datagram_decode(sid, &d) {
+                eprintln!("[masque] rxq push {}B v{} {:02x?}", pkt.len(), pkt[0] >> 4, &pkt[..pkt.len().min(24)]);
                 self.rxq.push_back(pkt.to_vec());
             }
         }
@@ -1396,6 +1398,7 @@ impl MasqueBackend {
                 g.pump();
                 let dead = g.net.dev_mut().dead();
                 let s = g.net.tcp(handle);
+                eprintln!("[masque] tcp state={:?} may_send={} may_recv={}", s.state(), s.may_send(), s.may_recv());
                 if s.may_send() && s.may_recv() {
                     return Ok(());
                 }
