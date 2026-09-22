@@ -44,6 +44,7 @@ pub mod kcp;
 pub mod lua;
 /// mKCP's segments: v2ray's KCP wire format, which is not ikcp's (`crate::kcp`).
 pub mod mkcp;
+pub mod mkcp_conn;
 pub mod mmdb;
 pub mod mux;
 #[cfg(unix)]

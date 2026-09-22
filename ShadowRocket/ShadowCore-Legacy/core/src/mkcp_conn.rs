@@ -1,0 +1,982 @@
+//! mKCP's reliable layer: the part under the segments in `crate::mkcp`.
+//!
+//! `crate::mkcp` reads and writes v2ray's segment format and nothing else - it was implemented
+//! first, and checked against Xray's own `Serialize`/`ReadSegment` through `scripts/mkcp-peer`.
+//! This is what sits under it: the numbered, acknowledged, retransmitted stream that the segments
+//! carry. It is a port of Xray's `transport/internet/kcp`, read file by file:
+//!
+//! - `sending.go`: the unacknowledged window in number order, `Flush`'s "due" test
+//!   (`current - timeout` in wrapping arithmetic, so a deadline in the future is not due), the
+//!   congestion window multiplied by twenty, and the fast-ack rule that pulls a segment's deadline
+//!   back by `rto/3` when a later number is acknowledged.
+//! - `receiving.go`: the receive window keyed by number, the ack list that holds a number until its
+//!   own deadline so a lost ack is repeated without being re-reported, and `next` / `next + window`
+//!   as the advertisement a peer uses to size its sending.
+//! - `connection.go`: the RTT estimate (RFC 6298 with the `rto * 5 / 4` that Xray adds, capped at
+//!   ten seconds), the states a connection moves through, and `ProcessSegment`'s order of business
+//!   (the peer's window first, then the numbers).
+//!
+//! What is deliberately **not** here, because it is a layer above or beside this one:
+//!
+//! - the obfuscation header (`DLWMkcpObfs`'s DNS/DTLS/SRTP shapes) and Xray's `header`/`security`
+//!   (AES) - the plain path is the default on both sides;
+//! - FEC, the seed that turns a string into a conversation id, and the kcptun block crypts;
+//! - congestion control: the field is present and implemented (it is ten lines) but off by default,
+//!   which is what Xray's own protobuf default is;
+//! - the smux-over-KCP shape (`crate::mux_session` drives `crate::kcp` for that road, which is the
+//!   kcptun one and cannot interop with this).
+//!
+//! Time is a parameter, not a clock: every call that needs it takes `now` in milliseconds. That is
+//! what makes this testable without threads or sleeping, and it is why the module has no locks - one
+//! connection is driven by one thread, which is the relay's thread.
+
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
+
+use crate::mkcp::{self, Ack, CmdOnly, Command, Data, Option as SegmentOption, Parsed, Segment};
+
+/// The knobs Xray's `Config` carries, with its defaults (`transport/internet/kcp/config.go`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tune {
+    /// The datagram size the two ends agree on.
+    pub mtu: u32,
+    /// How often the connection flushes, in milliseconds.
+    pub tti: u32,
+    /// MiB/s the sender assumes it has, which sizes its in-flight window.
+    pub uplink: u32,
+    /// The same for the receiver, which sizes what it will hold out of order.
+    pub downlink: u32,
+    /// How many bytes may sit in the sending window.
+    pub write_buffer: u32,
+    /// Whether packet loss moves the congestion window. Off, which is Xray's default.
+    pub congestion: bool,
+}
+
+impl Default for Tune {
+    fn default() -> Self {
+        Tune {
+            mtu: 1350,
+            tti: 50,
+            uplink: 5,
+            downlink: 20,
+            write_buffer: 2 * 1024 * 1024,
+            congestion: false,
+        }
+    }
+}
+
+impl Tune {
+    /// How much of a datagram the payload may take: the MTU less a data segment's fixed part.
+    pub fn mss(&self) -> usize {
+        (self.mtu as usize).saturating_sub(mkcp::DATA_OVERHEAD)
+    }
+
+    /// How many segments may be in flight before an ack, which is what the peer's window is sized by.
+    pub fn sending_in_flight(&self) -> u32 {
+        let per_second = 1000 / self.tti.max(1);
+        (self.uplink * 1024 * 1024 / self.mtu / per_second).max(8)
+    }
+
+    /// How many segments may be held out of order, advertised as `next + this`.
+    pub fn receiving_in_flight(&self) -> u32 {
+        let per_second = 1000 / self.tti.max(1);
+        (self.downlink * 1024 * 1024 / self.mtu / per_second).max(8)
+    }
+
+    /// How many segments the sending window may hold at all.
+    pub fn sending_buffer(&self) -> u32 {
+        self.write_buffer / self.mtu
+    }
+}
+
+/// Where a connection is, which is a smaller set than Xray's: `Terminating` and its friends are the
+/// teardown handshake's states and this kernel ends a flow by closing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Active,
+    /// The application ended its side: segments go out with the close option until the peer answers.
+    ReadyToClose,
+    /// The peer ended its side.
+    PeerClosed,
+}
+
+/// One unacknowledged segment, which is what a retransmission is made of.
+struct Sent {
+    number: u32,
+    /// When it was last put on the wire, echoed back by the peer's ack for the RTT estimate.
+    timestamp: u32,
+    /// When it is worth sending again.
+    timeout: u32,
+    /// How many times it has been sent, which is what tells a loss from a first transmission.
+    transmit: u32,
+    payload: Vec<u8>,
+}
+
+/// One number waiting to be acknowledged, with the deadline that makes a lost ack repeat.
+struct Pending {
+    number: u32,
+    timestamp: u32,
+    /// Not before this time.
+    next_flush: u32,
+}
+
+/// One end of an mKCP connection.
+pub struct Conn {
+    conv: u16,
+    tune: Tune,
+    state: State,
+
+    /// The unacknowledged window, in number order: the front is `first_unacked`.
+    window: VecDeque<Sent>,
+    first_unacked: u32,
+    next_number: u32,
+    /// The number the peer said it expects next, which is the far edge of its window.
+    remote_next: u32,
+    /// The congestion window, in segments, when `congestion` is on.
+    control_window: u32,
+    /// How many segments have ever been sent from the window, for the loss rate Xray reports.
+    total_in_flight: u32,
+
+    /// Received segments the application has not taken yet, by number.
+    ///
+    /// The map, not a queue: a segment is held until the application reads it, because the number
+    /// the acks advertise has to be the *read* frontier rather than the received one. Xray does the
+    /// same thing from the other side (`nextNumber` advances in `ReadMultiBuffer`, not in
+    /// `ProcessSegment`), and it is what makes the receive window real back-pressure: an application
+    /// that stops reading stops the peer, instead of letting it fill memory the reader never takes.
+    received: BTreeMap<u32, Vec<u8>>,
+    /// What the application has read part of, `off` bytes into the first entry.
+    leftover: Option<(Vec<u8>, usize)>,
+    /// The number the application reads next, which is what `receiving_next` advertises.
+    next_recv: u32,
+    /// Numbers received and not yet acknowledged, each with its own retry deadline.
+    pending: VecDeque<Pending>,
+    /// What the application wrote and the window has not taken yet.
+    queued: VecDeque<Vec<u8>>,
+    /// Whether anything is waiting to be acknowledged at all, which is when an empty ack is worth
+    /// sending (Xray's `dirty`).
+    ack_dirty: bool,
+
+    /// RFC 6298's smoothed round trip and its variation, and the timeout they produce.
+    srtt: u32,
+    variation: u32,
+    rto: u32,
+    /// The peer's own timeout, which it sends on every command-only segment.
+    peer_rto: u32,
+
+    /// Whether the peer's window moved, which is what Xray answers with a ping: an ack-only stream
+    /// has nothing to carry a lost window update.
+    window_moved: bool,
+}
+
+impl Conn {
+    pub fn new(conv: u16, tune: Tune) -> Conn {
+        Conn {
+            conv,
+            tune,
+            state: State::Active,
+            window: VecDeque::new(),
+            first_unacked: 0,
+            next_number: 0,
+            // Xray starts this at 32 rather than 0: the peer's window is unknown until its first
+            // segment arrives, and starting at zero would refuse to send anything at all.
+            remote_next: 32,
+            control_window: tune.sending_in_flight(),
+            total_in_flight: 0,
+            received: BTreeMap::new(),
+            leftover: None,
+            next_recv: 0,
+            pending: VecDeque::new(),
+            queued: VecDeque::new(),
+            ack_dirty: false,
+            srtt: 0,
+            variation: 0,
+            rto: 0,
+            peer_rto: 0,
+            window_moved: false,
+        }
+    }
+
+    pub fn conv(&self) -> u16 {
+        self.conv
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn mss(&self) -> usize {
+        self.tune.mss()
+    }
+
+    /// The timeout in use: zero until an ack has been measured, which Xray treats as "no estimate".
+    pub fn rto(&self) -> u32 {
+        self.rto
+    }
+
+    pub fn srtt(&self) -> u32 {
+        self.srtt
+    }
+
+    /// Segments written but not acknowledged.
+    pub fn in_flight(&self) -> usize {
+        self.window.len()
+    }
+
+    /// Whether the application can write anything at all, which is unbounded for Xray's queue and
+    /// bounded here by the size of the sending window.
+    pub fn can_write(&self) -> bool {
+        (self.window.len() + self.queued.len()) as u32 <= self.tune.sending_buffer()
+    }
+
+    /// End the application's side. Everything already written is still sent (and retransmitted until
+    /// acknowledged), and each segment carries the close option so the peer learns why the stream is
+    /// finishing.
+    pub fn shutdown_write(&mut self) {
+        if self.state == State::Active {
+            self.state = State::ReadyToClose;
+        }
+    }
+
+    /// How long until something is due - a retransmission, a repeated ack, or a keepalive. `None`
+    /// when nothing is pending, which is the state an idle connection is in.
+    ///
+    /// A caller that owns the socket uses this to size its wait, so a retransmission is not late by
+    /// whatever a fixed poll timeout happens to be.
+    pub fn next_timeout(&self, now: u32) -> Option<u32> {
+        let soonest = |so_far: Option<u32>, when: u32| -> Option<u32> {
+            // A deadline in the past - or one more than half the clock away, which is a wrapped one -
+            // is due now.
+            let wait = if due(now, when) {
+                0
+            } else {
+                when.wrapping_sub(now)
+            };
+            Some(so_far.map_or(wait, |best| best.min(wait)))
+        };
+        let mut best = None;
+        for sent in &self.window {
+            best = soonest(best, sent.timeout);
+        }
+        for one in &self.pending {
+            best = soonest(best, one.next_flush);
+        }
+        best
+    }
+
+    /// Queue payload for the peer, in `mss` pieces, and return how many bytes were taken.
+    ///
+    /// Zero means the window is full: the caller should come back after [`Conn::flush`] has drained
+    /// it, which is the back-pressure this layer owes the relay above it.
+    pub fn write(&mut self, payload: &[u8]) -> usize {
+        if !self.can_write() {
+            return 0;
+        }
+        let mut taken = 0;
+        while taken < payload.len() {
+            let end = (taken + self.tune.mss()).min(payload.len());
+            self.queued.push_back(payload[taken..end].to_vec());
+            taken = end;
+        }
+        taken
+    }
+
+    /// Take whatever the peer has delivered, in order.
+    ///
+    /// This is what moves the advertised window: a segment is only ever counted as delivered here.
+    pub fn read(&mut self, out: &mut [u8]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        if let Some((buf, off)) = self.leftover.as_mut() {
+            let n = (buf.len() - *off).min(out.len());
+            out[..n].copy_from_slice(&buf[*off..*off + n]);
+            *off += n;
+            if *off >= buf.len() {
+                self.leftover = None;
+            }
+            return n;
+        }
+        let Some(front) = self.received.remove(&self.next_recv) else {
+            return 0;
+        };
+        self.next_recv = self.next_recv.wrapping_add(1);
+        let n = front.len().min(out.len());
+        out[..n].copy_from_slice(&front[..n]);
+        if n < front.len() {
+            self.leftover = Some((front, n));
+        }
+        n
+    }
+
+    /// Whether the application has something to read.
+    pub fn has_data(&self) -> bool {
+        self.leftover.is_some() || self.received.contains_key(&self.next_recv)
+    }
+
+    /// Whether the peer ended its side and everything it sent has been taken.
+    pub fn peer_ended(&self) -> bool {
+        self.state == State::PeerClosed && !self.has_data()
+    }
+
+    /// Take one datagram from the peer.
+    ///
+    /// One segment per datagram is what Xray's reader assumes (its writer emits one), and a segment
+    /// that does not parse is refused rather than guessed at: the datagram is the unit, so there is
+    /// nothing to resynchronise to.
+    pub fn recv(&mut self, datagram: &[u8], now: u32) -> Result<(), String> {
+        match mkcp::parse(datagram)? {
+            // A datagram that has not fully arrived is not an error; a keeper waits for the rest.
+            Parsed::NeedMore => Ok(()),
+            Parsed::Segment(segment, _) => {
+                if segment.conv() != self.conv {
+                    // Another conversation's datagram, which happens on a shared socket.
+                    return Ok(());
+                }
+                match segment {
+                    Segment::Data(data) => self.on_data(data, now),
+                    Segment::Ack(ack) => self.on_ack(ack, now),
+                    Segment::CmdOnly(cmd) => self.on_command(cmd, now),
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn on_data(&mut self, data: Data, now: u32) {
+        // The peer's sending-next is where its window starts, and clearing our ack list below that
+        // is how a lost ack stops being repeated: its own retransmission covers it.
+        self.clear_pending(data.sending_next);
+        let idx = data.number.wrapping_sub(self.next_recv);
+        if idx >= self.tune.receiving_in_flight() {
+            // Outside the window: not our number yet (or one we have moved past).
+            return;
+        }
+        self.pending.push_back(Pending {
+            number: data.number,
+            timestamp: data.timestamp,
+            next_flush: now,
+        });
+        self.ack_dirty = true;
+        // Held until the application reads it - and a duplicate is simply dropped, because the
+        // window is numbered rather than counted.
+        self.received.entry(data.number).or_insert(data.payload);
+    }
+
+    fn on_ack(&mut self, ack: Ack, now: u32) {
+        if self.remote_next < ack.receiving_window {
+            self.remote_next = ack.receiving_window;
+        }
+        self.clear_window(ack.receiving_next);
+        if ack.numbers.is_empty() {
+            return;
+        }
+        // Xray initialises this to zero and only moves it when a *larger* number is acknowledged, so
+        // segment zero - the first one any connection sends - never produces a measurement. That is
+        // what the estimate of a fresh connection stays unset until its second segment is acked.
+        let mut max_acked = 0u32;
+        let mut removed = false;
+        for number in &ack.numbers {
+            if self.remove_sent(*number) {
+                removed = true;
+            }
+            if max_acked < *number {
+                max_acked = *number;
+            }
+        }
+        if removed && max_acked > 0 {
+            self.fast_ack(max_acked);
+            // Xray keeps the measurement to a sane age rather than timing an ancient segment.
+            if now.wrapping_sub(ack.timestamp) < 10_000 {
+                self.update_rtt(now.wrapping_sub(ack.timestamp));
+            }
+        }
+    }
+
+    fn on_command(&mut self, cmd: CmdOnly, _now: u32) {
+        if cmd.peer_rto != 0 {
+            self.peer_rto = cmd.peer_rto;
+        }
+        // A terminate is the peer saying it is done: its side of the stream ends here. A ping (or
+        // anything else Xray may add) is answered by the next flush's own numbers.
+        if cmd.command == Command::Other(2) {
+            self.state = State::PeerClosed;
+        }
+    }
+
+    /// Drop the numbers below a sending-next, which is what an ack's `ReceivingNext` means.
+    fn clear_pending(&mut self, below: u32) {
+        self.pending.retain(|one| one.number >= below);
+    }
+
+    /// Drop the unacknowledged segments below the peer's `ReceivingNext`.
+    fn clear_window(&mut self, below: u32) {
+        while let Some(front) = self.window.front() {
+            if front.number >= below {
+                break;
+            }
+            self.window.pop_front();
+        }
+        self.find_first_unacked();
+    }
+
+    fn remove_sent(&mut self, number: u32) -> bool {
+        // Below the window base, or past what has been written: neither is in the window.
+        if number.wrapping_sub(self.first_unacked) > 0x7FFF_FFFF
+            || number.wrapping_sub(self.next_number) < 0x7FFF_FFFF
+        {
+            return false;
+        }
+        let Some(at) = self.window.iter().position(|sent| sent.number == number) else {
+            return false;
+        };
+        self.window.remove(at);
+        if self.total_in_flight > 0 {
+            self.total_in_flight -= 1;
+        }
+        self.find_first_unacked();
+        true
+    }
+
+    fn find_first_unacked(&mut self) {
+        let before = self.first_unacked;
+        self.first_unacked = match self.window.front() {
+            Some(sent) => sent.number,
+            None => self.next_number,
+        };
+        if before != self.first_unacked {
+            self.window_moved = true;
+        }
+    }
+
+    /// The fast-ack rule: a segment before the acknowledged number that has already been sent has
+    /// its deadline pulled back by a third of the timeout, so a gap is filled sooner than the
+    /// timeout would.
+    fn fast_ack(&mut self, number: u32) {
+        let rto = self.rto.max(1);
+        for sent in self.window.iter_mut() {
+            if sent.number >= number {
+                break;
+            }
+            if sent.transmit > 0 && sent.timeout > rto / 3 {
+                sent.timeout -= rto / 3;
+            }
+        }
+    }
+
+    /// RFC 6298's estimate, with the two things Xray adds: the timeout is `rto * 5 / 4` and it is
+    /// capped at ten seconds.
+    ///
+    /// Xray's `minRtt` field is never written by anything, so its branch (`srtt = minRtt` when the
+    /// estimate dips below it, and `+variation` rather than `+4 * variation`) always takes the
+    /// `minRtt == 0` side. That is why there is no such field here.
+    fn update_rtt(&mut self, rtt: u32) {
+        if rtt > 0x7FFF_FFFF {
+            return;
+        }
+        if self.srtt == 0 {
+            self.srtt = rtt;
+            self.variation = rtt / 2;
+        } else {
+            let delta = self.srtt.abs_diff(rtt);
+            self.variation = (3 * self.variation + delta) / 4;
+            self.srtt = (7 * self.srtt + rtt) / 8;
+        }
+        let rto = (self.srtt + 4 * self.variation).min(10_000);
+        self.rto = rto * 5 / 4;
+    }
+
+    /// Everything that should go on the wire now, as datagrams.
+    ///
+    /// A retransmission, a first transmission and an ack are all here, because Xray flushes them
+    /// from one place on one timer - and the caller sends what comes back without looking at it.
+    pub fn flush(&mut self, now: u32, out: &mut Vec<Vec<u8>>) {
+        self.flush_acks(now, out);
+        self.flush_sending(now, out);
+        if self.window_moved && !self.window.is_empty() {
+            // The window base moved: say so, because a lost ack would otherwise leave the peer
+            // waiting for a number that has been acknowledged.
+            self.window_moved = false;
+            out.push(self.command(Command::Other(3), false, now));
+        }
+    }
+
+    fn flush_acks(&mut self, now: u32, out: &mut Vec<Vec<u8>>) {
+        if self.pending.is_empty() && !self.ack_dirty {
+            return;
+        }
+        // Only the numbers whose own deadline has passed go out in this segment. Xray also repeats
+        // the not-yet-due ones when there is room in the segment, which fills a gap sooner; every
+        // number is answered either way, so this is left out rather than guessed at.
+        let rto = self.rto.max(1);
+        let mut numbers = Vec::new();
+        let mut latest = 0u32;
+        for one in self.pending.iter_mut() {
+            if !due(now, one.next_flush) {
+                continue;
+            }
+            if numbers.len() >= mkcp::ACK_NUMBERS {
+                break;
+            }
+            numbers.push(one.number);
+            latest = one.timestamp;
+            one.next_flush = now + (rto / 2).max(20);
+        }
+        if numbers.is_empty() && !self.ack_dirty {
+            return;
+        }
+        self.ack_dirty = false;
+        let ack = Ack {
+            conv: self.conv,
+            option: if self.state == State::ReadyToClose {
+                SegmentOption::Close
+            } else {
+                SegmentOption::None
+            },
+            receiving_window: self.next_recv.wrapping_add(self.tune.receiving_in_flight()),
+            receiving_next: self.next_recv,
+            timestamp: latest,
+            numbers,
+        };
+        out.push(Segment::Ack(ack).encode());
+    }
+
+    fn flush_sending(&mut self, now: u32, out: &mut Vec<Vec<u8>>) {
+        // Take what the application queued into the window, in order, as far as it goes.
+        while !self.queued.is_empty() {
+            if self.window.len() as u32 > self.tune.sending_buffer() {
+                break;
+            }
+            let payload = self.queued.pop_front().expect("the front is there");
+            self.window.push_back(Sent {
+                number: self.next_number,
+                timestamp: now,
+                // Due immediately: a first transmission has no deadline to wait for.
+                timeout: now,
+                transmit: 0,
+                payload,
+            });
+            self.next_number = self.next_number.wrapping_add(1);
+        }
+        if self.window.is_empty() {
+            return;
+        }
+        // Xray's window arithmetic: the in-flight size, the peer's window, and the congestion
+        // window, multiplied by twenty because the visit below spends one per segment.
+        let mut cwnd = self.tune.sending_in_flight();
+        let peer = self.remote_next.wrapping_sub(self.first_unacked);
+        if cwnd > peer {
+            cwnd = peer;
+        }
+        if self.tune.congestion && cwnd > self.control_window {
+            cwnd = self.control_window;
+        }
+        cwnd = cwnd.saturating_mul(20);
+
+        let rto = self.rto.max(1);
+        let mut lost = 0u32;
+        let mut sent_now = 0u32;
+        let mut datagrams = Vec::new();
+        for sent in self.window.iter_mut() {
+            if !due(now, sent.timeout) {
+                continue;
+            }
+            if sent.transmit == 0 {
+                self.total_in_flight += 1;
+            } else {
+                lost += 1;
+            }
+            sent.timeout = now.wrapping_add(rto);
+            sent.timestamp = now;
+            sent.transmit += 1;
+            datagrams.push(
+                Segment::Data(Data {
+                    conv: self.conv,
+                    option: if self.state == State::ReadyToClose {
+                        SegmentOption::Close
+                    } else {
+                        SegmentOption::None
+                    },
+                    timestamp: now,
+                    number: sent.number,
+                    sending_next: self.first_unacked,
+                    payload: sent.payload.clone(),
+                })
+                .encode(),
+            );
+            sent_now += 1;
+            if sent_now >= cwnd {
+                break;
+            }
+        }
+        if self.tune.congestion && !datagrams.is_empty() && self.total_in_flight > 0 && lost > 0 {
+            self.on_packet_loss(lost * 100 / self.total_in_flight);
+        }
+        out.extend(datagrams);
+    }
+
+    /// Xray's congestion response: a lossy pass shrinks the control window by a quarter, a clean
+    /// one grows it, and it never goes below sixteen segments or above twice the in-flight size.
+    fn on_packet_loss(&mut self, loss_rate: u32) {
+        if loss_rate >= 15 {
+            self.control_window = 3 * self.control_window / 4;
+        } else if loss_rate <= 5 {
+            self.control_window += self.control_window / 4;
+        }
+        self.control_window = self.control_window.max(16);
+        let cap = 2 * self.tune.sending_in_flight();
+        if self.control_window > cap {
+            self.control_window = cap;
+        }
+    }
+
+    fn command(&self, command: Command, close: bool, _now: u32) -> Vec<u8> {
+        Segment::CmdOnly(CmdOnly {
+            conv: self.conv,
+            command,
+            option: if close {
+                SegmentOption::Close
+            } else {
+                SegmentOption::None
+            },
+            sending_next: self.first_unacked,
+            receiving_next: self.next_recv,
+            peer_rto: self.rto,
+        })
+        .encode()
+    }
+
+    /// Tell the peer the connection is over, if it is.
+    pub fn shutdown(&mut self, now: u32, out: &mut Vec<Vec<u8>>) {
+        if self.state != State::ReadyToClose {
+            self.shutdown_write();
+        }
+        self.flush(now, out);
+        out.push(self.command(Command::Other(2), true, now));
+    }
+}
+
+/// Whether a deadline is in the past, in the wrapping arithmetic both ends use.
+fn due(now: u32, when: u32) -> bool {
+    now.wrapping_sub(when) < 0x7FFF_FFFF
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pair of connections and a clock, with datagrams carried by hand.
+    struct Link {
+        a: Conn,
+        b: Conn,
+        now: u32,
+    }
+
+    impl Link {
+        fn new() -> Link {
+            let tune = Tune::default();
+            Link {
+                a: Conn::new(1, tune),
+                b: Conn::new(1, tune),
+                now: 0,
+            }
+        }
+
+        /// Move everything either side wants to send, as many times as it takes for both to go
+        /// quiet, which is what a relay does over time.
+        fn settle(&mut self) -> usize {
+            let mut moved = 0;
+            for _ in 0..64 {
+                let mut out = Vec::new();
+                self.now += 1;
+                self.a.flush(self.now, &mut out);
+                for datagram in out {
+                    self.b.recv(&datagram, self.now).expect("b reads it");
+                    moved += 1;
+                }
+                let mut out = Vec::new();
+                self.b.flush(self.now, &mut out);
+                for datagram in out {
+                    self.a.recv(&datagram, self.now).expect("a reads it");
+                    moved += 1;
+                }
+                if self.a.in_flight() == 0 && self.b.in_flight() == 0 {
+                    break;
+                }
+            }
+            moved
+        }
+    }
+
+    /// A message has to cross, in order, however the datagrams fall.
+    #[test]
+    fn a_message_crosses_between_two_connections() {
+        let mut link = Link::new();
+        let body = b"the quick brown fox jumps over the lazy dog";
+        assert_eq!(link.a.write(body), body.len());
+        link.settle();
+
+        let mut got = [0u8; 128];
+        let n = link.b.read(&mut got);
+        assert_eq!(&got[..n], body);
+        assert_eq!(link.a.in_flight(), 0, "and the ack emptied the window");
+        // The first segment's ack is number zero, which the estimate does not move (see `on_ack`),
+        // so the round trip is still unmeasured at this point - which is Xray's own shape.
+        assert_eq!(link.a.rto(), 0);
+
+        // A second message, and now a number above zero is acknowledged - so this is where the
+        // estimate is finally made. The ack leaves thirty milliseconds after the segment did, and
+        // what the connection reports is that thirty.
+        assert_eq!(link.a.write(body), body.len());
+        let mut out = Vec::new();
+        link.now += 1;
+        link.a.flush(link.now, &mut out);
+        for datagram in &out {
+            link.b.recv(datagram, link.now).expect("b reads it");
+        }
+        link.now += 30;
+        let mut back = Vec::new();
+        link.b.flush(link.now, &mut back);
+        for datagram in &back {
+            link.a.recv(datagram, link.now).expect("a reads it");
+        }
+        assert_eq!(link.a.srtt(), 30, "the round trip that was measured");
+        assert!(
+            link.a.rto() > link.a.srtt(),
+            "and a timeout above it: {}",
+            link.a.rto()
+        );
+        let n = link.b.read(&mut got);
+        assert_eq!(&got[..n], body);
+    }
+
+    /// A message larger than a segment is carried as several, in order.
+    #[test]
+    fn a_message_bigger_than_a_segment_arrives_in_order() {
+        let mut link = Link::new();
+        let body: Vec<u8> = (0..(link.a.mss() * 3 + 7)).map(|i| i as u8).collect();
+        assert_eq!(link.a.write(&body), body.len());
+        link.settle();
+
+        let mut got = vec![0u8; body.len() + 16];
+        let mut filled = 0;
+        loop {
+            let n = link.b.read(&mut got[filled..]);
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        assert_eq!(filled, body.len());
+        assert_eq!(&got[..filled], &body[..]);
+    }
+
+    /// A datagram that is lost is sent again, and the stream is still in order.
+    #[test]
+    fn a_lost_datagram_is_sent_again() {
+        let mut link = Link::new();
+        let body = b"lost one datagram on the way";
+        assert_eq!(link.a.write(body), body.len());
+
+        // The first pass: everything a sends is dropped except the last datagram, so b sees a gap.
+        let mut out = Vec::new();
+        link.now += 1;
+        link.a.flush(link.now, &mut out);
+        assert!(!out.is_empty());
+        let dropped = out[0].clone();
+        for datagram in out.iter().skip(1) {
+            link.b.recv(datagram, link.now).expect("b reads it");
+        }
+        // b acknowledges what it got, and a is left with one segment outstanding.
+        let mut back = Vec::new();
+        link.b.flush(link.now, &mut back);
+        for datagram in &back {
+            link.a.recv(datagram, link.now).expect("a reads it");
+        }
+        assert_eq!(link.a.in_flight(), 1, "one segment is unacknowledged");
+
+        // The timeout passes, and a puts that segment on the wire again. The bytes differ from the
+        // first attempt - a retransmission carries its own timestamp - so what is compared is the
+        // number it carries, which is the identity that matters.
+        let rto = link.a.rto().max(1);
+        link.now += rto + 1;
+        let mut out = Vec::new();
+        link.a.flush(link.now, &mut out);
+        let resent = out.iter().any(|datagram| {
+            matches!(
+                mkcp::parse(datagram),
+                Ok(mkcp::Parsed::Segment(Segment::Data(data), _))
+                    if data.number == 0 && data.payload == body
+            )
+        });
+        assert!(resent, "the same number went out again: {out:?}");
+        assert!(
+            dropped.len() == out[0].len(),
+            "and it is the same size as the first attempt"
+        );
+        for datagram in out {
+            link.b.recv(&datagram, link.now).expect("b reads it");
+        }
+        let mut got = [0u8; 128];
+        let n = link.b.read(&mut got);
+        assert_eq!(&got[..n], body.as_slice());
+        // Another round of settling carries b's ack for the second copy back, which is what finally
+        // empties a's window.
+        link.settle();
+        assert_eq!(link.a.in_flight(), 0);
+    }
+
+    /// A duplicate is delivered once: the window is numbered, not counted.
+    #[test]
+    fn a_duplicate_segment_is_delivered_once() {
+        let mut link = Link::new();
+        assert_eq!(link.a.write(b"once"), 4);
+        let mut out = Vec::new();
+        link.now += 1;
+        link.a.flush(link.now, &mut out);
+        for datagram in &out {
+            link.b.recv(datagram, link.now).expect("first time");
+            link.b.recv(datagram, link.now).expect("and again");
+        }
+        let mut got = [0u8; 32];
+        let n = link.b.read(&mut got);
+        assert_eq!(&got[..n], b"once");
+        assert_eq!(link.b.read(&mut got), 0, "there was only one");
+    }
+
+    /// A segment that arrives early waits for the gap, and the ack says so: what is advertised is
+    /// how far the application has *read*, so the peer cannot run ahead of the reader.
+    #[test]
+    fn an_out_of_order_segment_waits_for_the_gap() {
+        let mut link = Link::new();
+        // Two segments, so the second can arrive first.
+        let body: Vec<u8> = vec![b'x'; link.a.mss() + 4];
+        assert_eq!(link.a.write(&body), body.len());
+        let mut out = Vec::new();
+        link.now += 1;
+        link.a.flush(link.now, &mut out);
+        assert_eq!(out.len(), 2, "two segments, one datagram each");
+        link.b
+            .recv(&out[1], link.now)
+            .expect("the second arrives first");
+        let mut got = vec![0u8; body.len()];
+        assert_eq!(link.b.read(&mut got), 0, "nothing in order yet");
+        // And the ack for that datagram advertises a window that starts where the reader is.
+        let mut back = Vec::new();
+        link.b.flush(link.now, &mut back);
+        let advertised = back
+            .iter()
+            .find_map(|datagram| match mkcp::parse(datagram) {
+                Ok(mkcp::Parsed::Segment(Segment::Ack(ack), _)) => Some(ack),
+                _ => None,
+            });
+        let advertised = advertised.expect("an ack went back");
+        assert_eq!(advertised.receiving_next, 0, "the reader has taken nothing");
+        assert_eq!(advertised.numbers, vec![1], "but number one did arrive");
+
+        link.b.recv(&out[0], link.now).expect("then the gap");
+        let mut filled = 0;
+        loop {
+            let n = link.b.read(&mut got[filled..]);
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        assert_eq!(filled, body.len());
+    }
+
+    /// An idle connection puts nothing on the wire, which is what an idle tunnel costs.
+    #[test]
+    fn an_idle_connection_writes_nothing() {
+        let mut link = Link::new();
+        link.settle();
+        let mut out = Vec::new();
+        link.now += 1000;
+        link.a.flush(link.now, &mut out);
+        link.b.flush(link.now, &mut out);
+        assert!(out.is_empty(), "an idle link sent {out:?}");
+        assert!(link.a.next_timeout(link.now).is_none());
+    }
+
+    /// The timeout follows the measurement, and Xray's two additions are in it: a quarter more, and
+    /// a ten second ceiling.
+    #[test]
+    fn the_timeout_follows_the_measured_round_trip() {
+        let mut conn = Conn::new(1, Tune::default());
+        conn.update_rtt(100);
+        assert_eq!(
+            conn.srtt(),
+            100,
+            "the first measurement is the smoothed one"
+        );
+        assert_eq!(
+            conn.rto(),
+            (100 + 4 * 50) * 5 / 4,
+            "rtt + 4 * rtt/2, plus a quarter"
+        );
+        // A later measurement moves the estimate towards it rather than jumping.
+        conn.update_rtt(200);
+        assert!(conn.srtt() > 100 && conn.srtt() < 200, "{}", conn.srtt());
+        // And the ceiling holds whatever the measurements say.
+        for _ in 0..50 {
+            conn.update_rtt(30_000);
+        }
+        assert_eq!(conn.rto(), 10_000 * 5 / 4);
+    }
+
+    /// A segment outside the receive window is not held: it is either old or too far ahead, and
+    /// holding either would grow memory for nothing.
+    #[test]
+    fn a_segment_beyond_the_receive_window_is_ignored() {
+        let mut conn = Conn::new(1, Tune::default());
+        let far = conn.tune.receiving_in_flight() + 10;
+        let datagram = Segment::Data(Data {
+            conv: 1,
+            option: SegmentOption::None,
+            timestamp: 0,
+            number: far,
+            sending_next: 0,
+            payload: b"ahead".to_vec(),
+        })
+        .encode();
+        conn.recv(&datagram, 0).expect("it parses");
+        assert!(!conn.has_data());
+        assert!(conn.received.is_empty(), "nothing was held for it");
+    }
+
+    /// Another conversation's datagram is not ours, which is what a shared socket needs.
+    #[test]
+    fn another_conversation_is_ignored() {
+        let mut conn = Conn::new(7, Tune::default());
+        let datagram = Segment::Data(Data {
+            conv: 8,
+            option: SegmentOption::None,
+            timestamp: 0,
+            number: 0,
+            sending_next: 0,
+            payload: b"not ours".to_vec(),
+        })
+        .encode();
+        conn.recv(&datagram, 0).expect("it parses");
+        assert!(!conn.has_data());
+    }
+
+    /// The peer saying it is done ends the read side, once what it sent has been taken.
+    #[test]
+    fn a_terminate_ends_the_stream_after_its_data() {
+        let mut link = Link::new();
+        assert_eq!(link.a.write(b"last words"), 10);
+        link.settle();
+        let mut got = [0u8; 32];
+        assert_eq!(link.b.read(&mut got), 10);
+        let mut out = Vec::new();
+        link.now += 1;
+        link.a.shutdown(link.now, &mut out);
+        for datagram in out {
+            link.b.recv(&datagram, link.now).expect("b reads it");
+        }
+        assert_eq!(link.b.state(), State::PeerClosed);
+        assert!(link.b.peer_ended());
+    }
+}

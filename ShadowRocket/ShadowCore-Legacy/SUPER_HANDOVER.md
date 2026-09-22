@@ -1855,6 +1855,57 @@ Wintun 事件放进同一次 wait）是那棵树的成果，它的可验证性�
 本实现只认括号；本项目的配置从没携带过带逗号的值，所以没为它加一条路径。
 
 
+### 8b-48. mKCP 的可靠层：段之下的那层（发送窗口/接收窗口/RTT/重传），单元测试先拓回两个真差异
+
+§8b-38 把段编解码做完并对过 Xray 自己的代码（`scripts/mkcp-peer`），缺的是它下面的可靠层。
+这一格就是那层，写在 `core/src/mkcp_conn.rs` 里，逐文件读 Xray 的 `transport/internet/kcp` 的
+`sending.go`/`receiving.go`/`connection.go` 照搬：
+
+- **发送窗口**：未确认段按编号排队，`Flush` 的“到期”判断用回绕算术（`now - timeout` 在半数时钟之外就是未到期），
+  一次 flush 最多走 `min(in_flight, 对端窗口, 拥塞窗口) * 20` 段——那个 **×20 是 Xray 自己的常数**；
+  首次发送与重传用 `transmit` 区分（也是丢包率的分子）。
+- **快重传（fast ack）**：一个更大的编号被确认时，前面“已发过”的段截止时间**提前 rto/3**，
+  所以缺口比等超时更早补上。
+- **ack 列表**：每个已收编号各自带一个重发截止时间（`max(rto/2, 20)`），所以丢掉的 ack 会被重报，
+  而不是被当成没收到；段里携带的是“最后确认的那个编号的时间戳”，对端用它算 RTT。
+- **RTT/RTO**：RFC 6298 再加上 Xray 的两样——`rto = (srtt + 4*variation) * 5/4`、上限 10 s。
+  它那个 `minRtt` 字段**从未被写入**（只有读），所以两个分支永远走 `minRtt == 0` 那一侧，
+  这里就没有这个字段（注释里写了原因）。
+- **拥塞**：`rate >= 15%` 降四分之一、`<= 5%` 涨四分之一、夹在 `[16, 2*in_flight]`——实现了但**默认关**，
+  因为 Xray 自己的 proto3 默认就是 false。
+
+**两个被单元测试拓回的差异（这是这一格最值钱的部分）**：
+
+1. **接收窗口必须是“应用读”驱动，不是“收到”驱动**。Xray 的 `-ReadMultiBuffer` 才推进 `nextNumber`，
+   所以 ack 里那个 `ReceivingNext` 是**读的边界**，不是**收的边界**。我第一版在收到时就把编号往前推
+   （并存在一个有界的 in_order 队列里），结果是：ack 提前放行、应用不读时窗口不会变小 → **对端不受限，
+   内存可以涨**。改成“段按编号存在 map 里、只有 `read()` 推进”后，
+   测试直接断言：收到编号 1 而应用未读时，ack 的 `receiving_next` 仍是 0、但 `numbers` 里已有 1。
+2. **编号 0 的 ack 不产生 RTT 测量**。Xray 的 `maxack` 初值就是 0，只有“更大的编号”才移动它，
+   所以 `0 < 0` 不成立——一个新连接在它的第二个段被确认之前**没有 RTT 估计**。这是它的形状，照搬，
+   并在测试里写清楚（第一段跑完 `rto == 0`，第二段才量到）。
+
+**默认参数（同样是 Xray 的 `Config`）**：MTU 1350、TTI 50 ms、上行 5 MiB/s、下行 20 MiB/s、写缓冲 2 MiB
+→ **mss = 1332**、发送 in-flight **194**、接收 in-flight **776**、发送缓冲 **1553** 段；
+对端窗口未知时初值 **32**。
+
+**形状**：时间是一个**参数**（每个需要它的调用都收 `now` 毫秒），所以这个模块没有锁、没有线程、测试里
+不睡眠；一条连接由一个线程驱动（中继的那个）。另外提供了 `next_timeout(now)`，
+它是“下件到期的事还有多久”，正是中继把重传当成固定 1 s 轮询之外的依据（接线在下一格）。
+
+**故意不在这里的（点名而非含糊）**：混淆头（`DLWMkcpObfs` 的 DNS/DTLS/SRTP 形状）与 Xray 的 `header`/`security`
+（AES）、FEC、把字符串变成 conv 的 seed、kcptun 的块密码，以及骑在 KCP 上的 smux（`crate::mux_session` 走的是
+`crate::kcp` 那条 kcptun 路，与 mKCP 不能互通）。
+
+**验收**：`cargo test` **433 / 0 / 32**（**+10**）：一条消息跨过去、大于一段的消息按序到达、丢一个数据报后重发且顺序不乱、
+重复段只交一次、乱序等待缺口（并断言 ack 的窗口是“读”边界）、空闲连接不发一个字节、RTT 测量与超时公式、
+超出接收窗口的段被丢弃、另一个会话的报文被忽略、对端的 terminate 在数据取完后结束流。clippy 0。
+
+**下一格（功能）**：把它接成一个 `Stream`（UDP socket + 定时 flush，并用 `next_timeout` 让中继按重传截止时间
+而非固定 1 s 唤起）+ `kcp=` 配置键 + **对 Xray 的 `network=kcp` 入站做 interop**——那一步才是“段/定时器/窗口
+真的与 Xray 一致”的端到端证据，也是目前唯一能证伪它的东西。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
@@ -1953,13 +2004,14 @@ Wintun 事件放进同一次 wait）是那棵树的成果，它的可验证性�
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **423 passed / 0 failed / 32 ignored** + fmt/clippy 0 + smoke + tun + preflight + **18 段 interop（35 条 PASS）** + docs 全部 PASS）
+**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **433 passed / 0 failed / 32 ignored** + fmt/clippy 0 + smoke + tun + preflight + **18 段 interop（35 条 PASS）** + docs 全部 PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
-**停手前实测（§8b-47，2026-09-22 晚）**：`make test` exit=0 —— cargo **423 / 0 / 32**，
-interop **18 段 35 PASS**，docs PASS。**已做完的最近四格**：改名 + lib/瘦 bin（§8b-45）、
-**`poller` 缝**（§8b-46）、**逻辑规则 `AND`/`OR`/`NOT`**（§8b-47）。
-**下一格（地基）**：句柄类型（`Stream::raw_fd` → `poller::socket`，50 处站点），之后 `tun/` 目录化、
-`mmap`/`UnixStream::pair`、workspace 成员化；**下一格（功能）**：mKCP 可靠层（§8b-37/38 已把两套 KCP 格式量清）。
+**停手前实测（§8b-48，2026-09-22 晚）**：`cargo test` **433 / 0 / 32**，clippy 0，fmt 干净。
+**已做完的最近五格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
+**逻辑规则 `AND`/`OR`/`NOT`**（§8b-47）、**mKCP 可靠层**（§8b-48，未接线）。
+**下一格（功能）**：mKCP 接成 `Stream` + `kcp=` 配置 + 对 Xray `network=kcp` 的 interop。
+**下一格（地基）**：句柄类型（`Stream::raw_fd` → `poller::socket`，50 处），之后 `tun/` 目录化、
+`mmap`/`UnixStream::pair`、workspace 成员化。
 一个尚未定位的偶发：门禁里 `tun.sh` 的**第二次**整套测试曾挂过一次（不占 CPU、>9 分钟），
 单线程 416/0/32 全过（11.69s）、并行再跑两次也全过、重跑整个门禁 exit=0——没有现场，**不写成结论**。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest` —— ✅ **2026-09-21 已跑**（用户手动跑，root），输出 `tun-selftest: PASS - read 84 bytes (ipv4, proto 1)`。下一次需要 root 的是 F9 的 TUN 三内核对比（先要有 harness）。
