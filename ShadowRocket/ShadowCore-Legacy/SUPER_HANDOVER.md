@@ -44,7 +44,7 @@ ShadowCore-Legacy/                # ★ 自研内核（2026-09-22 从 ShadowCore
     src/relay_pool.rs             # 多连接共用事件循环（**默认关**；SHADOWCORE_RELAY_POOL=1 开）
     src/tls.rs                    # rustls 封装（钉 CA、ALPN、同步握手）
     src/net.rs buf.rs stream.rs queue.rs tunnel.rs   # 地基 F2–F6 + 装配 TUN→smoltcp→F5→backend
-    src/tun/{mod.rs,utun.rs,linux.rs}  src/poller.rs   # 平台缝：设备（macOS/iOS、Linux/Android）与等待
+    platform/src/{lib.rs,poller.rs}  platform/src/tun/{mod.rs,utun.rs,linux.rs}   # 平台成员（§8b-53）：等待 poller + 设备（macOS/iOS、Linux/Android）
     src/inbound/{mod.rs,socks5.rs,http.rs}  src/socks.rs    # 入站握手 + ATYP 编码
     src/backend/{mod.rs,direct.rs,ss.rs,trojan.rs,vmess.rs,socks5.rs}  # 28 类型注册表（已实现 5 类 / 8 行）
     src/vmess.rs vless.rs         # U2：VMess AEAD 帧 / VLESS 帧
@@ -182,7 +182,7 @@ ShadowCore-Legacy/                # ★ 自研内核（2026-09-22 从 ShadowCore
     - `pipe()` 双向 pump，EOF 转 SHUT_WR 半关闭（否则先结束的一方等不到 FIN 而死等）。
     - `encode_addr` 支持 `[::1]:port`；单测覆盖 config/socks/io_util。
     - 验收：`bash scripts/smoke.sh`（SOCKS5 + **流水线 CONNECT** + cargo test）ALL PASS。
-  - **F2 TUN 抽象** `src/tun/{mod.rs,utun.rs,linux.rs}`
+  - **F2 TUN 抽象** `platform/src/tun/{mod.rs,utun.rs,linux.rs}`
     - `trait TunDevice { recv, recv_into, send, raw_fd, set_nonblocking }`。
     - macOS/iOS：`PF_SYSTEM` 控制套接字 → `com.apple.net.utun_control`；`recv_into` 用 **readv** 把 4 字节家族头与载荷分开读，`send` 用 **writev** 拼头，均无中转拷贝。
     - Linux/Android：`/dev/net/tun` + `IFF_TUN|IFF_NO_PI`；`from_fd()` 收 Android `VpnService` 交来的 fd。ifreq 按字节布局（16 字节名字 + offset 16 的标志）以免受字长影响。
@@ -1791,7 +1791,7 @@ resolve，脚本里也没有名字），所以改名不会打断它；但它自�
 否则传给系统调用的不是它以为的结构。这条不止写进注释——**有测试钉住**（`poller::tests::poll_layout_matches_the_native_abi`，
 逐个断言 size/align/两个字段的 offset；随文件一起来的，在本树跑的是 unix 那一支）。
 
-**这份文件是逐字节照搬 Windows 树的**（`../ShadowCore-Windows/core/src/poller.rs`，已 `diff` 确认），
+**这份文件与 Windows 树的副本逐字节相同**（那棵树放在它自己的 `core/src/` 下；本树现在放在 `platform/src/poller.rs`，见 §8b-53；已 `diff` 确认），
 只改了头部注释写清来源。这不是偷懒：两边同一份文件才是“一个内核、两个平台”从**重写**变成**合并**的前提。
 代价是 `Cargo.toml` 多一个 `[target.'cfg(windows)'.dependencies] windows-sys = 0.61`（版本与 feature 列表
 与那棵树完全一致）——非 windows 目标不构建它，本机的 unix 门禁不受影响（已验证）。
@@ -2052,6 +2052,23 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
 「日志基建」）应该把它们也收进来，这一格没做。② 平台适配**还不是**成员：`tun/` 与 `poller` 仍是内核里的
 `#[cfg]` 模块（这正是 sing-box 的 `sing-tun` 那个位置），抽成成员的价值是「新平台＝新成员」，代价是
 `tun::loopback` 这个测试设备要被内核自己的测试用到——留给下一格。
+
+
+### 8b-53. 平台适配成为成员：内核里不再有一行 OS
+
+§8b-52 把「平台适配还不是成员」留成最后一件地基，并点了名（「`tun`/`poller` 从 `#[cfg]` 模块变成 crate，即 sing-box 的 `sing-tun` 位置」）。这一格把它做完：`poller`（等待）与 `tun`（设备）从内核里的 `#[cfg]` 模块变成 **workspace 成员 crate** `shadowcore-platform`（`platform/`）。
+
+**先量的是耦合，不是形状。** `poller` 与 `tun/` 对内核是**零反向依赖**：`grep -rn "crate::" platform/src` → **空**，两者只用 `std` / `libc` / `windows-sys`。所以它们不是「被内核粘住」，而是**被内核包含**——一个可以整块搬走的干净边界。反过来看，内核里 `crate::poller`/`crate::tun` 的引用有 40 余处（`io_util`/`tunnel`/`udp_relay`/`tls`/`relay_pool`/`net`/`stream`/`queue`/`app` 等），所以搬的代价在**名字**，不在依赖。
+
+**（a）新成员 `platform/`。** `platform/Cargo.toml`（包名 `shadowcore-platform`）加 `platform/src/{lib.rs,poller.rs}` 与 `platform/src/tun/{mod.rs,utun.rs,linux.rs}`，`lib.rs` 只有两个 `pub mod`。依赖被精确到目标：`libc` 只在 `cfg(unix)`，`windows-sys` 只在 `cfg(windows)`——后者从内核的 `Cargo.toml` **搬**到它真正被使用的那个 crate（内核不再有 `[target.'cfg(windows)'.dependencies]`）。
+**（b）内核按名字 re-export，所以这是一次搬动而不是 40 处重写。** `src/lib.rs`：删掉 `pub mod poller;`/`pub mod tun;`，加一行 `pub use shadowcore_platform::{poller, tun};`。于是 `crate::poller::poll`、`crate::tun::TunDevice`、以及前端写的 `shadowcore_legacy::tun::open` / `tun::loopback::pair`（`cli/src/run.rs`、`cli/src/selftest.rs`）**全部不变**：名字留在内核（它是一个稳定的公开面），代码在成员里。
+**（c）门禁跟着长。** `scripts/check_docs.py` 的模块遍历从 `("src","scripts","cli/src")` 加到 `platform/src`，路径 token 正则也认 `platform/src/...`——否则「新成员没人写下来」正是这个脚本要抓的漂移；本文件与 `HANDOVER_WINDOWS.md` 里 4 处指向旧位置的路径已改。
+
+**验收**：`cargo test --workspace` = 内核 **428** + 平台 **6** = **434 / 0 / 33**（与上一格**逐位相同**：抽走的是位置，不是测试）+ 前端 **4 / 0 / 0**；`cargo clippy --workspace --all-targets -D warnings` 0；`cargo fmt --all --check` 干净；`check_docs.py` PASS；`cargo check --workspace --all-targets` 干净。
+
+**为什么这是「多平台地基」的收口，而不是又一次搬家**：现在这台内核里**没有一行代码知道它跑在哪个 OS 上**——`poller`/`tun` 由成员提供，其余按构造与平台无关。接一个新平台 ＝ 在 `platform/src/tun/` 里加一个 backend 文件 + 一行 `cfg`，内核与前端**一个字都不用改**（`HANDOVER_WINDOWS.md` §6 的 Wintun 后端现在就落在这里，而不是内核里）。这与 v2ray-core / Xray-core / sing-box / mihomo 的形状一致：内核与平台适配分属不同 crate/crate 组，新平台是新增而不是改动。
+
+**仍然不在这里（点名）**：① 内核里还有**直接打印**的地方（`inbound/mod.rs` 的拒答日志、`relay_pool.rs` 的 `poll_pipe stopped early`、`lua.rs` 的 `print` 钩子）——平台无关的日志缝（F1「日志基建」）还没做，这一格没做；② `mux_pool`/`relay_pool` 整体 `#[cfg(unix)]`，Windows 上它们不存在（不是耦合，是「需要时另写一个后端」，见 §8b-51(c)）；③ 本机没有 Windows target 的 std，`platform` 的 windows 一半（`poller::DeviceWait`）仍未在本树验证，那半的可验证性由 Windows 树自己的构建提供。
 
 
 ## 9. 已踩过的坑（避免重犯）

@@ -1068,9 +1068,17 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "shadowcore-platform",
  "smoltcp",
  "snap",
  "tokio",
+]
+
+[[package]]
+name = "shadowcore-platform"
+version = "0.2.0"
+dependencies = [
+ "libc",
  "windows-sys 0.61.2",
 ]
 

@@ -15,10 +15,12 @@
 //! call the kernel directly - had to either copy it or drive the binary through its command line.
 //! `SUPER_HANDOVER.md` §8b-45 and §8b-52 record what was done about that.
 //!
-//! Where the platform boundary is: `poller` for readiness, `tun` for the device, `io_util`'s
-//! stream trait for the socket handle, and the `#[cfg]` gates beside them. Everything above those
-//! is platform-independent by construction, and the modules that are only meaningful on unix
-//! (`mux_pool`, `relay_pool`) say so in their declarations below.
+//! Where the platform boundary is: `poller` for readiness and `tun` for the device, both of which
+//! now live in the `shadowcore-platform` member and are re-exported below, plus `io_util`'s stream
+//! trait for the socket handle and the `#[cfg]` gates beside them. Everything above those is
+//! platform-independent by construction, and the modules that are only meaningful on unix
+//! (`mux_pool`, `relay_pool`) say so in their declarations below - the kernel itself no longer
+//! contains a line that names the OS (`SUPER_HANDOVER.md` §8b-53).
 
 // The foundation is built ahead of its users: the cipher dispatch helpers, the
 // serial queue and its timer, the pool's statistics and the host-app entry
@@ -52,7 +54,6 @@ pub mod mux;
 pub mod mux_pool;
 pub mod mux_session;
 pub mod net;
-pub mod poller;
 pub mod queue;
 pub mod quic;
 #[cfg(unix)]
@@ -62,7 +63,6 @@ pub mod snappy;
 pub mod socks;
 pub mod stream;
 pub mod tls;
-pub mod tun;
 pub mod tunnel;
 pub mod udp;
 pub mod udp_entry;
@@ -74,3 +74,10 @@ pub mod vless;
 pub mod vmess;
 pub mod ws;
 pub mod xudp;
+
+// The platform seam, re-exported from the member that owns it: `poller` (readiness) and `tun` (the
+// device) are the only two modules that name the OS, and they live in `shadowcore-platform`. They
+// are named here so `crate::poller` / `crate::tun` - and `shadowcore_legacy::tun` from a frontend -
+// are unchanged, which is what makes this a move rather than a rewrite at 40+ call sites. Adding a
+// platform is a new backend in that crate; the kernel gains no `#[cfg]` for it.
+pub use shadowcore_platform::{poller, tun};

@@ -11,15 +11,16 @@ description = "ShadowCore-Legacy - a from-scratch Rust proxy kernel (logic-equiv
 
 [workspace]
 # The kernel is this root package, and everything that is *not* the kernel is a member: `cli` is the
-# command line, and a platform's adapter becomes a third entry the same way (the reasoning is in
-# `SUPER_HANDOVER.md` §8b-52). Both of the settings below are load-bearing rather than taste:
+# command line, and `platform` is the platform seam (readiness + the TUN device). A platform that is
+# not POSIX lands in that member, not in the kernel (the reasoning is in `SUPER_HANDOVER.md`
+# §8b-52/53). Both of the settings below are load-bearing rather than taste:
 #
 # - `default-members` includes `cli`, because a plain `cargo build --release` from this directory is
 #   what every script in this repository runs, and it has to produce `target/release/shadowcore` the
 #   way it always has.
 # - the workspace root is this directory, so artifacts stay in `core/target/`, which is the path the
 #   scripts, the benchmark rows and the handovers already name.
-members = ["cli"]
+members = ["cli", "platform"]
 default-members = [".", "cli"]
 resolver = "2"
 
@@ -39,6 +40,11 @@ lto = "thin"
 codegen-units = 1
 
 [dependencies]
+# The platform seam, as a workspace member of its own (`platform/`): `poller` and `tun` are the only
+# two modules that name the OS, so the kernel depends on the crate that owns them instead of
+# containing them. `src/lib.rs` re-exports both, so every call site keeps its name.
+shadowcore-platform = { path = "platform" }
+
 # Raw AES-128, for VMess's auth id: the protocol uses the block cipher with no
 # mode around it, which ring does not expose. Zero incremental cost - aes is
 # already in the tree under aes-gcm, and that one is the test oracle.
@@ -82,12 +88,9 @@ kcp = { version = "0.6.0", default-features = false }
 snap = "1.1.2"
 crc = "3.4.0"
 
-# The readiness seam (`src/poller.rs`) is one file for every platform, so the windows half of it
-# names the Winsock and Threading APIs directly. The same dependency, version and feature list as
-# the Windows tree's copy of that file, which is what keeps the two files identical; a target that
-# is not windows never builds it.
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Security"] }
+# (The readiness seam's windows half - and the `windows-sys` dependency it needs - moved to the
+# `platform` member beside the code that uses it: see `platform/Cargo.toml` and `SUPER_HANDOVER.md`
+# §8b-53. A target that is not windows never built it anyway.)
 
 [dev-dependencies]
 # The DoQ test needs a QUIC server and therefore a certificate. Minting one at run time keeps a

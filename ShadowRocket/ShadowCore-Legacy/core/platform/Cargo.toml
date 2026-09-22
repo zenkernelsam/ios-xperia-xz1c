@@ -1,0 +1,28 @@
+[package]
+# The platform adapter, as its own crate: the readiness seam (`poller`) and the TUN device (`tun`)
+# are the only two things in this kernel that name the OS, and a platform that is not POSIX becomes
+# a new *member* here rather than a `#[cfg]` branch inside the kernel. This is the shape sing-box
+# keeps `sing-tun` in, and it is what `SUPER_HANDOVER.md` §8b-53 records: a port adds a file beside
+# `utun.rs`/`linux.rs`, not a block inside a 600-line module.
+#
+# The *kernel* re-exports both modules (`pub use shadowcore_platform::{poller, tun};` in its
+# `lib.rs`), so a caller keeps saying `shadowcore_legacy::tun::open` / `crate::poller::poll`; the
+# code just lives here now, and the kernel no longer contains a single OS-specific line.
+name = "shadowcore-platform"
+version = "0.2.0"
+edition = "2021"
+description = "ShadowCore-Legacy's platform seam: readiness (poller) and the TUN device (tun)"
+# A library that ships inside the kernel's workspace, not a crate of its own: publishing it would
+# publish two modules and a set of target-gated dependencies.
+publish = false
+
+# `poller`'s unix half and both TUN backends (`utun` on Darwin, `/dev/net/tun` on Linux/Android)
+# are libc calls, and only those targets build this.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.189"
+
+# `poller`'s windows half names the Winsock and Threading APIs directly. The same dependency,
+# version and feature list as the Windows tree's copy of that file, which is what keeps the two
+# files identical; a target that is not windows never builds it.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Security"] }
