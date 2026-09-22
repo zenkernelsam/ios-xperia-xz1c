@@ -56,9 +56,12 @@
 > 现在 v5 按 obfs 跑三轮、**v6 按 mode 跑三轮**，六轮全过（sing-box 1.14.1）——`v6 default` 那一轮
 > 才是「两端各自从 psk 推出同一套 shaping」的证据，因为线上不发任何 profile 数值。
 >
-> **待补（如实记）**：harness 那个 psk 推出的 mix mode 是 **0**，所以 mode 1/2 的搬运规则目前只有本端
-> 自证（写→读回环 + 逐索引自逆），还没有对端证据；换一个 psk（如 `shadowcore-mix-8`，mode 2）重跑
-> 才算数。另欠：`mkcp`/`mux` 回炉未做。取证见 `SUPER_HANDOVER.md` §8b-53。
+> **滚动账（6）：三条 mix 规则都有对端了。** 一个 psk 只落到 mode 0/1/2 中的一个（从 key 推出），所以
+> harness 自己那把 key 只能验一条（它推出的是 mode 0）；`scripts/interop.sh` 现在额外跑
+> `shadowcore-mix-0`（mode 1）与 `shadowcore-mix-8`（mode 2），**八段 Snell 全过**（sing-box 1.14.1，
+> `ALL PASS`）。mode 2 那条最有分量：它的 PRF 是从引擎里读出来的（mix 命名空间下的 label 3，编译期
+> 把 `label * gamma` 折成了 `0xDAA66D2C7DDF743F`）。
+> 另欠：`mkcp`/`mux` 回炉未做。取证见 `SUPER_HANDOVER.md` §8b-53。
 
 ## 0. Fidelity 口径
 - 可达成：架构等价 + 线协议互通 + 性能特征对齐。

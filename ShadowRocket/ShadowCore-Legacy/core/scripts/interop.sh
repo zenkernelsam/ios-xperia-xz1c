@@ -426,18 +426,19 @@ if command -v sing-box >/dev/null; then
   SPSK="shadowcore-interop"
 
   # One case: the inbound is a JSON template with `__PORT__`/`__PSK__` in it, `$3`/`$4` are the
-  # version and v6 mode this side should speak, and `$1` is what the log line calls the run.
+  # version and v6 mode this side should speak, `$6` is the psk (the harness's own unless a case wants
+  # a key that selects something particular), and `$1` is what the log line calls the run.
   run_snell_case() {
-    SNAME=$1 SINBOUND=$2 SPROTO=$3 SV6=$4 SOBFS=$5
+    SNAME=$1 SINBOUND=$2 SPROTO=$3 SV6=$4 SOBFS=$5 SKEY=${6:-$SPSK}
     echo "[interop] === snell $SNAME (peer: sing-box) ==="
     SPORT=$(freeport)
     printf '{"log":{"level":"error"},"inbounds":[%s],"outbounds":[{"type":"direct"}]}\n' \
-      "$(printf '%s' "$SINBOUND" | sed "s/__PORT__/$SPORT/; s/__PSK__/$SPSK/")" \
+      "$(printf '%s' "$SINBOUND" | sed "s/__PORT__/$SPORT/; s/__PSK__/$SKEY/")" \
       > "$TMP/sb-snell.json"
     sing-box run -c "$TMP/sb-snell.json" >"$TMP/sb-snell.log" 2>&1 & SBPID=$!
     # A TCP inbound, so a connect is what says it is up.
     if wait_port "$SPORT"; then
-      if env SHADOWCORE_SNELL_INTEROP="127.0.0.1:$SPORT" SHADOWCORE_SNELL_PSK="$SPSK" \
+      if env SHADOWCORE_SNELL_INTEROP="127.0.0.1:$SPORT" SHADOWCORE_SNELL_PSK="$SKEY" \
              SHADOWCORE_SNELL_PROTO="$SPROTO" SHADOWCORE_SNELL_V6_MODE="$SV6" \
              SHADOWCORE_SNELL_OBFS="$SOBFS" \
              SHADOWCORE_INTEROP_MARK="SHADOWCORE_SS_OK" \
@@ -469,6 +470,16 @@ if command -v sing-box >/dev/null; then
     run_snell_case "v6 $SMODE" \
       "{\"type\":\"snell\",\"tag\":\"in\",\"listen\":\"127.0.0.1\",\"listen_port\":__PORT__,\"version\":6,\"psk\":\"__PSK__\",\"mode\":\"$SMODE\"}" \
       6 "$SMODE" none
+  done
+
+  # The shaped mode's *mix rule* is chosen by the psk: whether a connection gets mode 0, 1 or 2 is
+  # derived from the key alone, so the harness's own key reaches one of the three and the other two
+  # would go unverified. These two keys reach mode 1 and mode 2; mode 2 is the rule whose PRF was read
+  # out of the engine (a label-3 draw under the mix namespace), so it is the one most worth a peer.
+  for SKEY in shadowcore-mix-0 shadowcore-mix-8; do
+    run_snell_case "v6 default $SKEY" \
+      "{\"type\":\"snell\",\"tag\":\"in\",\"listen\":\"127.0.0.1\",\"listen_port\":__PORT__,\"version\":6,\"psk\":\"__PSK__\",\"mode\":\"default\"}" \
+      6 default none "$SKEY"
   done
 else
   echo "  SKIP: sing-box is not installed - Snell interop is NOT verified"
