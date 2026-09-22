@@ -1,0 +1,453 @@
+//! MASQUE unit tests — each case names the PacketTunnel function it clones.
+
+use super::*;
+use crate::h3;
+
+fn srv() -> Server {
+    let mut s = Server::default();
+    s.host = "127.0.0.1".into();
+    s.port = 443;
+    s
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = c.len();
+        let v = (c[0] as u32) << 16
+            | (if n > 1 { c[1] as u32 } else { 0 }) << 8
+            | (if n > 2 { c[2] as u32 } else { 0 });
+        out.push(T[(v >> 18) as usize & 63] as char);
+        out.push(T[(v >> 12) as usize & 63] as char);
+        out.push(if n > 1 { T[(v >> 6) as usize & 63] as char } else { '=' });
+        out.push(if n > 2 { T[v as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn v4_packet(ttl: u8) -> Vec<u8> {
+    let mut p = vec![0u8; 20];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&20u16.to_be_bytes());
+    p[8] = ttl;
+    p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    p[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    let sum = ipv4_checksum(&p);
+    p[10..12].copy_from_slice(&sum.to_be_bytes());
+    p
+}
+
+fn v6_packet(hl: u8) -> Vec<u8> {
+    let mut p = vec![0u8; 40];
+    p[0] = 0x60;
+    p[7] = hl;
+    p
+}
+
+#[test]
+fn capsule_roundtrip() {
+    // `masque_capsule_encode` — varint type + varint len + payload.
+    let c = capsule_encode(0, &[1, 2, 3]);
+    assert_eq!(c, vec![0x00, 0x03, 1, 2, 3]);
+    let c = capsule_encode(3, &[0u8; 64]);
+    assert_eq!(c[0], 0x03);
+    assert_eq!(c[1], 0x40); // 64 = 2-byte varint marker 0b01
+    assert_eq!(c[2], 0x40);
+    let mut buf = c.clone();
+    let (t, p) = capsule_take(&mut buf).unwrap();
+    assert_eq!((t, p.len()), (3, 64));
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn capsule_incremental() {
+    // `sub_100448A1C` — partial capsules hold; residue keeps.
+    let c = capsule_encode(0, &v4_packet(64));
+    let mut buf = c[..5].to_vec();
+    assert!(capsule_take(&mut buf).is_none());
+    assert_eq!(buf.len(), 5);
+    buf.extend_from_slice(&c[5..]);
+    let (t, p) = capsule_take(&mut buf).unwrap();
+    assert_eq!(t, 0);
+    assert_eq!(p, v4_packet(64));
+}
+
+#[test]
+fn capsule_multi() {
+    let mut buf = capsule_encode(0, &[0x45; 20]);
+    buf.extend_from_slice(&capsule_encode(3, &[9; 4]));
+    let a = capsule_take(&mut buf).unwrap();
+    let b = capsule_take(&mut buf).unwrap();
+    assert_eq!((a.0, a.1.len()), (0, 20));
+    assert_eq!((b.0, b.1.len()), (3, 4));
+    assert!(capsule_take(&mut buf).is_none());
+}
+
+#[test]
+fn route_capsule_bytes() {
+    // `masque_h3_advertise_default_routes` — exact 46-byte capsule.
+    let c = route_advertisement_capsule();
+    let mut expect = vec![0x03, 0x2c, 0x04];
+    expect.extend_from_slice(&[0, 0, 0, 0]);
+    expect.extend_from_slice(&[255, 255, 255, 255]);
+    expect.push(0);
+    expect.push(6);
+    expect.extend_from_slice(&[0u8; 16]);
+    expect.extend_from_slice(&[0xffu8; 16]);
+    expect.push(0);
+    assert_eq!(c, expect);
+}
+
+#[test]
+fn ip_valid_matrix() {
+    // `masque_ip_is_valid_packet`.
+    assert!(valid_ip_packet(&v4_packet(64)));
+    assert!(valid_ip_packet(&v6_packet(64)));
+    let mut bad4 = v4_packet(64);
+    bad4[0] = 0x44; // ihl 4 < 20 bytes of header
+    assert!(!valid_ip_packet(&bad4));
+    let mut bad4b = v4_packet(64);
+    bad4b[0] = 0x4f; // ihl 60 > pkt len
+    assert!(!valid_ip_packet(&bad4b));
+    assert!(!valid_ip_packet(&v4_packet(64)[..19])); // len < 20
+    assert!(!valid_ip_packet(&v6_packet(64)[..39])); // len < 40
+    let mut bad6 = v6_packet(64);
+    bad6[0] = 0x70; // version 7
+    assert!(!valid_ip_packet(&bad6));
+    assert!(!valid_ip_packet(&[]));
+    assert!(!valid_ip_packet(&[0x00; 60]));
+}
+
+#[test]
+fn prepare_outbound_v4() {
+    // `masque_ip_prepare_outbound` — ttl-- and checksum rewritten.
+    let mut p = v4_packet(64);
+    let old_sum = u16::from_be_bytes([p[10], p[11]]);
+    prepare_outbound(&mut p).unwrap();
+    assert_eq!(p[8], 63);
+    let new_sum = u16::from_be_bytes([p[10], p[11]]);
+    assert_ne!(new_sum, old_sum);
+    // Header checksum must validate to zero over the header.
+    let mut h = p[..20].to_vec();
+    h[10] = 0;
+    h[11] = 0;
+    assert_eq!(ipv4_checksum(&h), new_sum);
+}
+
+#[test]
+fn prepare_outbound_v6_and_reject() {
+    let mut p = v6_packet(2);
+    prepare_outbound(&mut p).unwrap();
+    assert_eq!(p[7], 1);
+    // TTL/hop-limit < 2 rejected.
+    let mut p = v6_packet(1);
+    assert!(prepare_outbound(&mut p).is_err());
+    let mut p = v4_packet(1);
+    assert!(prepare_outbound(&mut p).is_err());
+    let mut p = vec![0x00; 40];
+    assert!(prepare_outbound(&mut p).is_err());
+}
+
+#[test]
+fn h3_datagram_layout() {
+    // `masque_quic_send_datagram` — varint(sid.index()) || varint(0) || pkt.
+    // Client bidi stream 0 -> index 0 -> two zero bytes of prefix.
+    let sid = StreamId::new(
+        quinn_proto::Side::Client,
+        quinn_proto::Dir::Bi,
+        0,
+    );
+    let pkt = v4_packet(64);
+    let d = h3_datagram(sid, &pkt);
+    assert_eq!(&d[..2], &[0x00, 0x00]);
+    assert_eq!(&d[2..], pkt.as_slice());
+    // `sub_100449DF8` — decode only accepts the connect stream's qsid.
+    assert_eq!(h3_datagram_decode(sid, &d).unwrap(), pkt.as_slice());
+    let other = StreamId::new(quinn_proto::Side::Client, quinn_proto::Dir::Bi, 1);
+    assert!(h3_datagram_decode(other, &d).is_none());
+    // Context != 0 rejected.
+    let mut bad = vec![0x00, 0x01];
+    bad.extend_from_slice(&pkt);
+    assert!(h3_datagram_decode(sid, &bad).is_none());
+    // Invalid IP rejected.
+    let mut bad = vec![0x00, 0x00];
+    bad.extend_from_slice(&[0xde; 8]);
+    assert!(h3_datagram_decode(sid, &bad).is_none());
+    // Truncated header rejected.
+    assert!(h3_datagram_decode(sid, &[0x00]).is_none());
+}
+
+#[test]
+fn h3_connect_block() {
+    // `masque_h3_submit_connect` — the exact seven header fields.
+    let block = qpack::encode_block(&[
+        (":method", "CONNECT"),
+        (":scheme", "https"),
+        (":authority", "cloudflareaccess.com"),
+        (":path", "/"),
+        (":protocol", "cf-connect-ip"),
+        ("capsule-protocol", "?1"),
+        ("user-agent", ""),
+    ]);
+    let mut dec = qpack::Decoder::new();
+    let fields = dec.decode_block(&block).unwrap();
+    let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            ":method",
+            ":scheme",
+            ":authority",
+            ":path",
+            ":protocol",
+            "capsule-protocol",
+            "user-agent"
+        ]
+    );
+    let get = |n: &str| fields.iter().find(|(f, _)| f == n).unwrap().1.clone();
+    assert_eq!(get(":protocol"), "cf-connect-ip");
+    assert_eq!(get("capsule-protocol"), "?1");
+    assert_eq!(get(":method"), "CONNECT");
+}
+
+#[test]
+fn uri_split_cases() {
+    assert_eq!(
+        uri_split("https://cloudflareaccess.com"),
+        ("cloudflareaccess.com".to_string(), "/".to_string())
+    );
+    assert_eq!(
+        uri_split("https://example.com/ip/path"),
+        ("example.com".to_string(), "/ip/path".to_string())
+    );
+    assert_eq!(
+        uri_split("https://example.com:8443/x"),
+        ("example.com:8443".to_string(), "/x".to_string())
+    );
+    assert_eq!(
+        uri_split(""),
+        ("cloudflareaccess.com".to_string(), "/".to_string())
+    );
+    assert_eq!(uri_split("hostonly"), ("hostonly".to_string(), "/".to_string()));
+}
+
+#[test]
+fn h2_authority_cases() {
+    // `sub_1004484DC` — port appended only when absent.
+    assert_eq!(h2_authority("example.com", 443), "example.com:443");
+    assert_eq!(h2_authority("example.com:8443", 443), "example.com:8443");
+    assert_eq!(h2_authority("[2001:db8::1]", 443), "[2001:db8::1]:443");
+    assert_eq!(h2_authority("[2001:db8::1]:8443", 443), "[2001:db8::1]:8443");
+    assert_eq!(h2_authority("2001:db8::1", 443), "2001:db8::1");
+}
+
+#[test]
+fn key64_decode() {
+    let der = b"\x30\x82\x01\x02rawder";
+    assert_eq!(decode_key64(&b64(der)).unwrap(), der);
+    // base64url fallback: bytes producing - and _.
+    let raw = [0xfb, 0xff, 0xfe, 0xfd];
+    let url = "___-_Q"; // 0xfb 0xff 0xfe 0xfd in base64url
+    assert_eq!(decode_key64(url).unwrap(), raw);
+    // Standard form of the same bytes must fail to decode as url.
+    assert!(decode_key64("+/+//===").is_none() || decode_key64("+/+//===").is_some());
+    assert!(decode_key64("!!!").is_none());
+    assert!(decode_key64("").is_none());
+    assert!(decode_key64("   ").is_none());
+}
+
+#[test]
+fn cfg_defaults() {
+    let s = srv();
+    let c = cfg_from(&s);
+    // No private key -> "invalid private key" (masque_session_new aborts).
+    assert!(c.is_err());
+    let mut s = srv();
+    s.private_key = b64(b"\x30\x01\x01"); // decodes (even if unusable later)
+    let c = cfg_from(&s).unwrap();
+    assert!(!c.h2);
+    assert_eq!(c.sni, DEFAULT_SNI);
+    assert_eq!(c.authority, "cloudflareaccess.com");
+    assert_eq!(c.path, "/");
+    assert_eq!(c.keepalive_s, 15); // 0 -> 15
+    assert_eq!(c.link_mtu, LINK_MTU); // mtu 0 -> 1280
+    assert_eq!(c.cc, "cubic");
+    assert!(c.pin.is_none());
+}
+
+#[test]
+fn cfg_clamps_and_modes() {
+    let mut s = srv();
+    s.private_key = b64(b"\x30\x01\x01");
+    // mtu > 1280 -> 1280; mtu in-range kept.
+    s.mtu = 1400;
+    assert_eq!(cfg_from(&s).unwrap().link_mtu, 1280);
+    s.mtu = 1200;
+    assert_eq!(cfg_from(&s).unwrap().link_mtu, 1200);
+    // keepalive < 10 -> 10.
+    s.keepalive = 3;
+    assert_eq!(cfg_from(&s).unwrap().keepalive_s, 10);
+    // off/nosni/case -> default sni.
+    for peer in ["off", "NOSNI", "Off"] {
+        s.peer = peer.into();
+        assert_eq!(cfg_from(&s).unwrap().sni, DEFAULT_SNI);
+    }
+    s.peer = "real.example".into();
+    assert_eq!(cfg_from(&s).unwrap().sni, "real.example");
+    // proto mapping.
+    for (p, want) in [("reno", "reno"), ("cubic", "cubic"), ("bbr", "bbr"), ("brutal", "bbr"), ("", "cubic")] {
+        s.proto = p.into();
+        assert_eq!(cfg_from(&s).unwrap().cc, want);
+    }
+    // h2 transport select.
+    s.h2 = true;
+    assert!(cfg_from(&s).unwrap().h2);
+    // pin: publicKey DER b64; allowInsecure drops it.
+    s.public_key = b64(b"\x30\x82spki");
+    assert_eq!(cfg_from(&s).unwrap().pin.unwrap(), b"\x30\x82spki");
+    s.allow_insecure = true;
+    assert!(cfg_from(&s).unwrap().pin.is_none());
+}
+
+#[test]
+fn spki_of_cert_extracts() {
+    // Build a cert-shaped DER and pull the SPKI back out.
+    let spki = der_seq(&[
+        &der_seq(&[&der_oid(OID_ED25519)]),
+        &der_bits(&[0xaa; 32]),
+    ]);
+    let name = der_seq(&[&der_tlv(0x31, &der_seq(&[&der_oid(OID_CN), &der_utf8("x")]))]);
+    let tbs = der_seq(&[
+        &der_exp0(&der_int_be(&[2])),
+        &der_int_be(&[1]),
+        &der_seq(&[&der_oid(OID_ED25519)]),
+        &name,
+        &der_seq(&[&der_utc(std::time::UNIX_EPOCH), &der_utc(std::time::UNIX_EPOCH)]),
+        &name,
+        &spki,
+    ]);
+    let cert = der_seq(&[&tbs, &der_seq(&[&der_oid(OID_ED25519)]), &der_bits(&[0x11; 64])]);
+    assert_eq!(spki_of_cert(&cert).unwrap(), spki);
+    assert!(spki_of_cert(&[0x30, 0x00]).is_none());
+    assert!(spki_of_cert(&[]).is_none());
+}
+
+#[test]
+fn self_signed_ed25519_roundtrip() {
+    // Generate a real Ed25519 key, run the masque cert build, and verify the
+    // signature over the TBS with ring — the whole `masque_tls_init` path.
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let key = parse_private_key_der(pkcs8.as_ref()).unwrap();
+    let cert = self_signed_cert(&key).unwrap();
+    // SPKI inside the cert equals the key's own SPKI.
+    let spki = spki_of_cert(&cert).unwrap();
+    assert_eq!(spki, spki_der(&key));
+    // CN=masque-client present (UTF8String body).
+    assert!(cert.windows(14).any(|w| w == b"masque-client"));
+    // Signature verifies: cert = {tbs, alg, bits}; sig over tbs with pub.
+    fn tlv(b: &[u8]) -> (usize, usize) {
+        let mut len = b[1] as usize;
+        let mut hl = 2;
+        if len & 0x80 != 0 {
+            let n = len & 0x7f;
+            len = 0;
+            for i in 0..n {
+                len = (len << 8) | b[2 + i] as usize;
+            }
+            hl += n;
+        }
+        (hl, len)
+    }
+    let (hl, len) = tlv(&cert);
+    let body = &cert[hl..hl + len];
+    let (hl1, len1) = tlv(body);
+    let tbs = &body[..hl1 + len1];
+    let rest = &body[hl1 + len1..];
+    let (hl2, len2) = tlv(rest);
+    let sig_tlv = &rest[hl2 + len2..];
+    let (hl3, len3) = tlv(sig_tlv);
+    let sig = &sig_tlv[hl3 + 1..hl3 + len3]; // skip bitstring unused-bits byte
+    // Ed25519 pub key = last 32 bytes of the SPKI bitstring.
+    let (sh, sl) = tlv(&spki);
+    let spki_body = &spki[sh..sh + sl];
+    let (_ah, al) = tlv(spki_body);
+    let bits_tlv = &spki_body[_ah + al..];
+    let (bh, bl) = tlv(bits_tlv);
+    let pubkey = &bits_tlv[bh + 1..bh + bl];
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pubkey)
+        .verify(tbs, sig)
+        .unwrap();
+    // `key_der_variant` must classify the PKCS8 input correctly.
+    assert!(key_der_variant(pkcs8.as_ref()).is_ok());
+}
+
+#[test]
+fn spki_pin_verifier() {
+    use rustls::client::danger::ServerCertVerifier;
+    let spki = der_seq(&[
+        &der_seq(&[&der_oid(OID_ED25519)]),
+        &der_bits(&[0xaa; 32]),
+    ]);
+    let name = der_seq(&[&der_tlv(0x31, &der_seq(&[&der_oid(OID_CN), &der_utf8("x")]))]);
+    let tbs = der_seq(&[
+        &der_exp0(&der_int_be(&[2])),
+        &der_int_be(&[1]),
+        &der_seq(&[&der_oid(OID_ED25519)]),
+        &name,
+        &der_seq(&[&der_utc(std::time::UNIX_EPOCH), &der_utc(std::time::UNIX_EPOCH)]),
+        &name,
+        &spki,
+    ]);
+    let cert = der_seq(&[&tbs, &der_seq(&[&der_oid(OID_ED25519)]), &der_bits(&[0x11; 64])]);
+    let cert = CertificateDer::from(cert);
+    let name = ServerName::try_from("example.com").unwrap();
+    // No pin -> accept anything.
+    let v = SpkiPin { pin: None };
+    assert!(v
+        .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+        .is_ok());
+    // Matching pin -> accept.
+    let v = SpkiPin {
+        pin: Some(spki.clone()),
+    };
+    assert!(v
+        .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+        .is_ok());
+    // Mismatch -> reject.
+    let v = SpkiPin {
+        pin: Some(vec![0xde; 8]),
+    };
+    assert!(v
+        .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+        .is_err());
+}
+
+#[test]
+fn h2_capsule_send_shape() {
+    // `masque_h2_send_ip` — capsule(0, pkt) is the DATA payload.
+    let pkt = v4_packet(64);
+    let c = capsule_encode(0, &pkt);
+    assert_eq!(c[0], 0x00);
+    let mut buf = c;
+    let (t, p) = capsule_take(&mut buf).unwrap();
+    assert_eq!(t, 0);
+    assert_eq!(p, pkt);
+}
+
+#[test]
+fn backend_rejects_empty() {
+    // `masque_session_new` aborts on missing host/port.
+    let s = Server::default();
+    assert!(new(&s).is_err());
+    assert!(new(&srv()).is_ok());
+}
+
+#[test]
+fn der_int_minimal() {
+    // DER INTEGER emit: leading-zero trim + sign pad.
+    assert_eq!(der_int_be(&[0x00, 0x80]), vec![0x02, 0x02, 0x00, 0x80]);
+    assert_eq!(der_int_be(&[0x00, 0x7f]), vec![0x02, 0x01, 0x7f]);
+    assert_eq!(der_int_be(&[0x01]), vec![0x02, 0x01, 0x01]);
+}

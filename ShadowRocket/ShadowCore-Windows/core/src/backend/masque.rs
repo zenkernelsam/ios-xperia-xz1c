@@ -41,21 +41,23 @@
 //! * `masque_ip_is_valid_packet`: v4 len>=20 && ihl*4>=20 && ihl*4<=len;
 //!   v6 len>=40. Applied to inbound only.
 
-use crate::backend::ssh::keys::{parse_private_key_der, PrivKey};
-use crate::backend::ssh::{ec, keys};
+use crate::backend::ssh::ec;
+use crate::backend::ssh::keys::{self, parse_private_key_der, PrivKey};
 use crate::backend::{Backend, Datagrams, Server};
 use crate::h2 as h2wire;
 use crate::h3::{self, qpack};
 use crate::io_util::Stream;
-use crate::net::{IpAddress, Net};
+use crate::net::Net;
 use crate::poller::Socket;
 use crate::quic::{self, Quic};
 use crate::tls;
+use crate::tun::TunDevice;
 use num_bigint::BigUint;
-use quinn_proto::{Dir, StreamId, TransportConfig, VarInt};
+use quinn_proto::StreamId;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use smoltcp::socket::{dns, tcp, udp};
-use smoltcp::wire::{IpEndpoint, UdpMetadata};
+use smoltcp::iface::SocketHandle;
+use smoltcp::socket::{dns, udp};
+use smoltcp::wire::{IpAddress, IpEndpoint, UdpMetadata};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -74,11 +76,6 @@ const DEFAULT_URI: &str = "https://cloudflareaccess.com";
 const WIRE_MTU: usize = 1400;
 /// `clampMasqueMTU` — `0` or `>1280` clamps to 1280.
 const LINK_MTU: usize = 1280;
-/// `masque_session_tick` — the value the ngtcp2 transport params advertise:
-/// flow control 1 MiB streams / 10 MiB conn, 100+100 streams.
-const STREAM_WINDOW: u64 = 0x10_0000;
-const CONN_WINDOW: u64 = 0xA0_0000;
-const MAX_STREAMS: u32 = 100;
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
@@ -225,6 +222,36 @@ fn capsule_take(buf: &mut Vec<u8>) -> Option<(u64, Vec<u8>)> {
     Some((typ, payload))
 }
 
+/// `masque_quic_send_datagram`'s wire shape — `varint(sid>>2) || varint(0)
+/// || pkt`. The quarter-stream-id is exactly `StreamId::index()`.
+fn h3_datagram(sid: StreamId, pkt: &[u8]) -> Vec<u8> {
+    let mut d = Vec::with_capacity(pkt.len() + 16);
+    h3::put_varint(&mut d, sid.index());
+    h3::put_varint(&mut d, 0);
+    d.extend_from_slice(pkt);
+    d
+}
+
+/// `sub_100449DF8` — quarter-id must map back to the connect stream, the
+/// context varint must be 0, and the payload must be a valid IP packet.
+/// Returns the packet slice on success.
+fn h3_datagram_decode<'a>(connect_sid: StreamId, d: &'a [u8]) -> Option<&'a [u8]> {
+    let (qsid, n1) = h3::get_varint(d)?;
+    if 4 * qsid != u64::from(connect_sid) {
+        return None;
+    }
+    let (ctx, n2) = h3::get_varint(&d[n1..])?;
+    if ctx != 0 {
+        return None;
+    }
+    let pkt = &d[n1 + n2..];
+    if valid_ip_packet(pkt) {
+        Some(pkt)
+    } else {
+        None
+    }
+}
+
 /// `masque_ip_is_valid_packet` — v4 needs len>=20, version 4, ihl>=5 and
 /// ihl*4<=len; v6 needs len>=40.
 fn valid_ip_packet(p: &[u8]) -> bool {
@@ -364,9 +391,11 @@ fn der_utc(t: std::time::SystemTime) -> Vec<u8> {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    let yy = (y % 100) as u64;
     let s = format!(
-        "{yy:02}{m:02}{d:02}{:02}{:02}{:02}Z",
+        "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+        y % 100,
+        m,
+        d,
         tod / 3600,
         (tod % 3600) / 60,
         tod % 60
@@ -388,7 +417,7 @@ fn der_exp0(inner: &[u8]) -> Vec<u8> {
     der_tlv(0xa0, inner)
 }
 
-// OID byte strings (content octets).
+// OID content octets.
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
@@ -406,9 +435,9 @@ fn spki_alg(key: &PrivKey) -> Vec<u8> {
     match key {
         PrivKey::Rsa { .. } => der_seq(&[&der_oid(OID_RSA_ENCRYPTION), &der_null()]),
         PrivKey::Ecdsa { curve, .. } => {
-            let coid = match curve.name {
-                "nistp256" => OID_P256,
-                "nistp384" => OID_P384,
+            let coid = match curve.len {
+                32 => OID_P256,
+                48 => OID_P384,
                 _ => OID_P521,
             };
             der_seq(&[&der_oid(OID_EC_PUBLIC_KEY), &der_oid(coid)])
@@ -420,10 +449,9 @@ fn spki_alg(key: &PrivKey) -> Vec<u8> {
 /// SubjectPublicKeyInfo DER for the private key's public half.
 fn spki_der(key: &PrivKey) -> Vec<u8> {
     let bits = match key {
-        PrivKey::Rsa { n, e, .. } => der_seq(&[
-            &der_int_be(&n.to_bytes_be()),
-            &der_int_be(&e.to_bytes_be()),
-        ]),
+        PrivKey::Rsa { n, e, .. } => {
+            der_seq(&[&der_int_be(&n.to_bytes_be()), &der_int_be(&e.to_bytes_be())])
+        }
         PrivKey::Ecdsa { curve, q, .. } => ec::encode_point(curve, q),
         PrivKey::Ed25519 { pub_, .. } => pub_.to_vec(),
     };
@@ -467,31 +495,7 @@ fn sign_tbs(key: &PrivKey, tbs: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
 /// `masque_tls_init` — build the self-signed client cert:
 /// v3, serial 0, `CN=masque-client` subject=issuer, now..now+86400.
 fn self_signed_cert(key: &PrivKey) -> io::Result<Vec<u8>> {
-    let name = der_seq(&[&der_tlv(
-        0x31,
-        &der_seq(&[&der_oid(OID_CN), &der_utf8("masque-client")]),
-    )]);
-    let now = std::time::SystemTime::now();
-    let tbs = der_seq(&[
-        &der_exp0(&der_int_be(&[2])),
-        &der_int_be(&[0]),
-        &sign_tbs_alg_placeholder(key),
-        &name,
-        &der_seq(&[&der_utc(now), &der_utc(now + Duration::from_secs(86400))]),
-        &name,
-        &spki_der(key),
-    ]);
-    let (alg, sig) = sign_tbs(key, &tbs)?;
-    // The tbs carried the real alg — rebuild with it (they are identical;
-    // the placeholder already encodes the same identifier).
-    let _ = alg;
-    Ok(der_seq(&[&tbs, &sign_tbs_alg_placeholder(key), &der_bits(&sig)]))
-}
-
-/// The signature AlgorithmIdentifier embedded in TBS — same shape as the
-/// outer one produced by `sign_tbs`.
-fn sign_tbs_alg_placeholder(key: &PrivKey) -> Vec<u8> {
-    match key {
+    let alg = match key {
         PrivKey::Rsa { .. } => der_seq(&[&der_oid(OID_SHA256_WITH_RSA), &der_null()]),
         PrivKey::Ecdsa { curve, .. } => der_seq(&[
             &der_oid(match curve.len {
@@ -502,14 +506,30 @@ fn sign_tbs_alg_placeholder(key: &PrivKey) -> Vec<u8> {
             &der_null(),
         ]),
         PrivKey::Ed25519 { .. } => der_seq(&[&der_oid(OID_ED25519)]),
-    }
+    };
+    let name = der_seq(&[&der_tlv(
+        0x31,
+        &der_seq(&[&der_oid(OID_CN), &der_utf8("masque-client")]),
+    )]);
+    let now = std::time::SystemTime::now();
+    let tbs = der_seq(&[
+        &der_exp0(&der_int_be(&[2])),
+        &der_int_be(&[0]),
+        &alg,
+        &name,
+        &der_seq(&[&der_utc(now), &der_utc(now + Duration::from_secs(86400))]),
+        &name,
+        &spki_der(key),
+    ]);
+    let (_, sig) = sign_tbs(key, &tbs)?;
+    Ok(der_seq(&[&tbs, &alg, &der_bits(&sig)]))
 }
 
 /// SubjectPublicKeyInfo bytes out of a DER certificate — the value
 /// `EVP_PKEY_eq` compares (`X509_get_pubkey`).
 fn spki_of_cert(cert_der: &[u8]) -> Option<Vec<u8>> {
+    // (tag, header_len, body_len)
     fn tlv(b: &[u8]) -> Option<(u8, usize, usize)> {
-        // (tag, header_len, body_len)
         if b.len() < 2 {
             return None;
         }
@@ -540,18 +560,16 @@ fn spki_of_cert(cert_der: &[u8]) -> Option<Vec<u8>> {
     if t != 0x30 {
         return None;
     }
-    // Walk TBS children: [0] version, serial, sig alg, issuer, validity,
-    // subject — SPKI is next.
+    // TBS children: [0] version, serial, alg, issuer, validity, subject, SPKI.
     let mut rest = &tbs[hl..hl + len];
     let mut idx = 0;
     loop {
         let (tag, hl, len) = tlv(rest)?;
         let end = hl + len;
-        if idx == 0 {
-            if tag != 0xa0 {
-                return None;
-            }
-        } else if idx == 6 {
+        if idx == 0 && tag != 0xa0 {
+            return None;
+        }
+        if idx == 6 {
             return Some(rest[..end].to_vec());
         }
         idx += 1;
@@ -560,8 +578,8 @@ fn spki_of_cert(cert_der: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Sniff the DER private-key container for rustls — PKCS8 wraps an
-/// AlgorithmIdentifier, SEC1's second element is an OCTET STRING, PKCS1's is
-/// an INTEGER.
+/// AlgorithmIdentifier SEQ, SEC1's second element is an OCTET STRING, and
+/// PKCS1's is the modulus INTEGER.
 fn key_der_variant(der: &[u8]) -> io::Result<PrivateKeyDer> {
     fn tlv(b: &[u8]) -> Option<(u8, usize, usize)> {
         if b.len() < 2 {
@@ -586,22 +604,15 @@ fn key_der_variant(der: &[u8]) -> io::Result<PrivateKeyDer> {
     if t != 0x30 || hl + len > der.len() {
         return Err(invalid("masque: bad key DER"));
     }
-    let mut rest = &der[hl..hl + len];
+    let rest = &der[hl..hl + len];
     let (_, hl2, len2) = tlv(rest).ok_or_else(|| invalid("masque: bad key DER"))?;
-    rest = &rest[hl2 + len2..];
-    let (t2, _, _) = tlv(rest).ok_or_else(|| invalid("masque: bad key DER"))?;
-    let owned = PrivateKeyDer::from(match t2 {
-        // PKCS8: version INTEGER, then AlgorithmIdentifier SEQ.
-        0x30 => rustls::pki_types::PrivatePkcs8KeyDer::from(der.to_vec()).into(),
-        // SEC1: version INTEGER, OCTET STRING private key.
-        0x04 => rustls::pki_types::PrivateSec1KeyDer::from(der.to_vec()).into(),
-        // PKCS1: version INTEGER, modulus INTEGER.
-        _ => rustls::pki_types::PrivatePkcs1KeyDer::from(der.to_vec()).into(),
-    });
+    let (t2, _, _) =
+        tlv(&rest[hl2 + len2..]).ok_or_else(|| invalid("masque: bad key DER"))?;
+    let v = der.to_vec();
     Ok(match t2 {
-        0x30 => owned,
-        0x04 => owned,
-        _ => owned,
+        0x30 => PrivateKeyDer::Pkcs8(v.into()),
+        0x04 => PrivateKeyDer::Sec1(v.into()),
+        _ => PrivateKeyDer::Pkcs1(v.into()),
     })
 }
 
@@ -623,10 +634,9 @@ impl rustls::client::danger::ServerCertVerifier for SpkiPin {
         _now: UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         if let Some(pin) = &self.pin {
-            let spki = spki_of_cert(end_entity.as_ref())
-                .ok_or(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::BadEncoding,
-                ))?;
+            let spki = spki_of_cert(end_entity.as_ref()).ok_or(
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding),
+            )?;
             if &spki != pin {
                 // "masque tls: peer public key mismatch"
                 return Err(rustls::Error::InvalidCertificate(
@@ -723,10 +733,10 @@ fn cfg_from(srv: &Server) -> io::Result<MasqueCfg> {
     // has no brutal controller; it degrades to BBR.
     let cc = if srv.proto.eq_ignore_ascii_case("reno") {
         "reno"
-    } else if srv.proto.eq_ignore_ascii_case("bbr") || srv.proto.eq_ignore_ascii_case("brutal") {
-        "bbr"
-    } else {
+    } else if srv.proto.eq_ignore_ascii_case("cubic") {
         "cubic"
+    } else {
+        "bbr"
     };
     let key_der = decode_key64(&srv.private_key)
         .ok_or_else(|| invalid("masque: invalid private key"))?;
@@ -755,30 +765,6 @@ fn cfg_from(srv: &Server) -> io::Result<MasqueCfg> {
     })
 }
 
-/// The transport params `masque_quic_init` writes: 1 MiB/1 MiB/1 MiB stream
-/// windows, 10 MiB conn, 100+100 streams, mtu-sized datagram frames, ka and
-/// `2*ka` idle, `proto`-selected congestion.
-fn masque_transport(cfg: &MasqueCfg) -> Arc<TransportConfig> {
-    let mut tp = TransportConfig::default();
-    tp.stream_receive_window(VarInt::from_u64(STREAM_WINDOW).unwrap_or(VarInt::MAX));
-    tp.receive_window(VarInt::from_u64(CONN_WINDOW).unwrap_or(VarInt::MAX));
-    tp.send_window(CONN_WINDOW);
-    tp.max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS));
-    tp.max_concurrent_uni_streams(VarInt::from_u32(MAX_STREAMS));
-    tp.keep_alive_interval(Some(Duration::from_secs(cfg.keepalive_s)));
-    if let Ok(t) = quic::qp::IdleTimeout::try_from(Duration::from_secs(2 * cfg.keepalive_s)) {
-        tp.max_idle_timeout(Some(t));
-    }
-    tp.initial_mtu(1200);
-    tp.min_mtu(1200);
-    // `max_datagram_frame_size = mtu` — the 1400 wire cap.
-    tp.datagram_receive_buffer_size(Some(WIRE_MTU));
-    tp.datagram_send_buffer_size(1024 * 1024);
-    tp.congestion_controller_factory(quic::congestion_factory(cfg.cc));
-    tp.enable_segmentation_offload(false);
-    Arc::new(tp)
-}
-
 fn rustls_config(cfg: &MasqueCfg, alpn: &[u8]) -> io::Result<rustls::ClientConfig> {
     let key = parse_private_key_der(&cfg.key_der)
         .ok_or_else(|| invalid("masque: invalid private key"))?;
@@ -801,18 +787,26 @@ struct H3Dev {
     q: Quic,
     /// CONNECT bidi stream — `session+520`.
     sid: Option<StreamId>,
-    fresh_uni: Vec<StreamId>,
+    fresh_uni: VecDeque<StreamId>,
+    /// Classified peer uni streams.
+    ctrl_stream: Option<StreamId>,
+    enc_stream: Option<StreamId>,
     ctrl_buf: Vec<u8>,
     enc_buf: Vec<u8>,
-    /// HEADERS bytes accumulated on the connect stream.
+    /// HEADERS bytes accumulated on the connect stream (pre-connect).
     resp: Vec<u8>,
     qpack: qpack::Decoder,
     /// Peer SETTINGS seen (`*(a3+688)`) — gates `submit_connect`.
     settings_seen: bool,
     connected: bool,
     routes_sent: bool,
+    /// Packets staged while the session is still handshaking.
+    pendings: VecDeque<Vec<u8>>,
     rxq: VecDeque<Vec<u8>>,
     pkt: Vec<u8>,
+    /// `:authority`/`:path` for the delayed CONNECT submission.
+    cfg_auth: String,
+    cfg_path: String,
     dead: Option<String>,
 }
 
@@ -822,12 +816,15 @@ impl H3Dev {
     fn establish(cfg: &MasqueCfg) -> io::Result<H3Dev> {
         let remote = resolve(&cfg.host, cfg.port)?;
         let tls = rustls_config(cfg, b"h3")?;
-        let mut q = Quic::new(remote, &cfg.sni, Arc::new(tls), masque_transport(cfg))?;
+        let transport = quic::transport_config(cfg.keepalive_s, cfg.cc);
+        let mut q = Quic::new(remote, &cfg.sni, Arc::new(tls), transport)?;
         q.wait_connected(quic::HANDSHAKE_TIMEOUT)?;
         let mut d = H3Dev {
             q,
             sid: None,
-            fresh_uni: Vec::new(),
+            fresh_uni: VecDeque::new(),
+            ctrl_stream: None,
+            enc_stream: None,
             ctrl_buf: Vec::new(),
             enc_buf: Vec::new(),
             resp: Vec::new(),
@@ -835,8 +832,11 @@ impl H3Dev {
             settings_seen: false,
             connected: false,
             routes_sent: false,
+            pendings: VecDeque::new(),
             rxq: VecDeque::new(),
             pkt: Vec::new(),
+            cfg_auth: cfg.authority.clone(),
+            cfg_path: cfg.path.clone(),
             dead: None,
         };
         d.start_h3()?;
@@ -844,16 +844,13 @@ impl H3Dev {
         let deadline = StdInstant::now() + HANDSHAKE_TIMEOUT;
         while !d.connected {
             d.pump()?;
-            if d.dead.is_some() {
-                break;
+            if let Some(e) = &d.dead {
+                return Err(bad(e.clone()));
             }
             if StdInstant::now() > deadline {
                 return Err(bad("masque: CONNECT timed out"));
             }
             std::thread::sleep(Duration::from_millis(4));
-        }
-        if let Some(e) = &d.dead {
-            return Err(bad(e.clone()));
         }
         Ok(d)
     }
@@ -868,10 +865,7 @@ impl H3Dev {
         let mut head = Vec::new();
         h3::put_varint(&mut head, h3::STREAM_CONTROL);
         head.extend_from_slice(&h3::frame(h3::FRAME_SETTINGS, &h3::settings_payload()));
-        let mut off = 0;
-        while off < head.len() {
-            off += self.q.stream_write(ctrl, &head[off..])?;
-        }
+        self.write_all(ctrl, &head)?;
         for typ in [h3::STREAM_QPACK_ENC, h3::STREAM_QPACK_DEC] {
             let id = self
                 .q
@@ -879,9 +873,20 @@ impl H3Dev {
                 .ok_or_else(|| invalid("masque: no uni stream for qpack"))?;
             let mut t = Vec::new();
             h3::put_varint(&mut t, typ);
-            let mut off = 0;
-            while off < t.len() {
-                off += self.q.stream_write(id, &t[off..])?;
+            self.write_all(id, &t)?;
+        }
+        Ok(())
+    }
+
+    fn write_all(&mut self, id: StreamId, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            match self.q.stream_write(id, data) {
+                Ok(n) => data = &data[n..],
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.q.pump()?;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(())
@@ -893,25 +898,17 @@ impl H3Dev {
             .q
             .open_bidi()
             .ok_or_else(|| invalid("masque: no bidi stream for CONNECT"))?;
-        let fields: [(&str, &str); 7] = [
+        let block = qpack::encode_block(&[
             (":method", "CONNECT"),
             (":scheme", "https"),
-            (":authority", ""),
-            (":path", ""),
+            (":authority", self.cfg_auth.as_str()),
+            (":path", self.cfg_path.as_str()),
             (":protocol", "cf-connect-ip"),
             ("capsule-protocol", "?1"),
             ("user-agent", ""),
-        ];
-        let owned: Vec<(String, String)> = fields
-            .iter()
-            .map(|&(n, v)| (n.to_string(), v.to_string()))
-            .collect();
-        let block = qpack::encode_block_owned(&owned);
+        ]);
         let head = h3::frame(h3::FRAME_HEADERS, &block);
-        let mut off = 0;
-        while off < head.len() {
-            off += self.q.stream_write(sid, &head[off..])?;
-        }
+        self.write_all(sid, &head)?;
         self.sid = Some(sid);
         Ok(())
     }
@@ -922,48 +919,79 @@ impl H3Dev {
         if self.dead.is_some() {
             return Ok(());
         }
-        self.q.pump()?;
+        if let Err(e) = self.q.pump() {
+            self.dead = Some(format!("masque quic: {e}"));
+            return Ok(());
+        }
         if let Some(l) = self.q.lost() {
             self.dead = Some(l.to_string());
             return Ok(());
         }
         while let Some(id) = self.q.accept_uni() {
-            self.fresh_uni.push(id);
+            self.fresh_uni.push_back(id);
         }
-        // Classify fresh peer uni streams by their type varint.
-        let mut i = 0;
-        while i < self.fresh_uni.len() {
-            let id = self.fresh_uni[i];
+        // Classify fresh peer uni streams by their leading type varint.
+        while let Some(&id) = self.fresh_uni.front() {
             let mut t = [0u8; 8];
             match self.q.stream_read(id, &mut t) {
-                Ok(n) if n >= 1 => {
-                    let (typ, used) = h3::get_varint(&t[..n]).unwrap_or((u64::MAX, 0));
-                    if used != 0 && used <= n {
-                        if typ == h3::STREAM_CONTROL {
-                            // Control stream: keep the remainder for frames.
-                            if used < n {
-                                self.ctrl_buf.extend_from_slice(&t[used..n]);
+                Ok(0) => {
+                    self.fresh_uni.pop_front();
+                }
+                Ok(n) => {
+                    match h3::get_varint(&t[..n]) {
+                        Some((typ, used)) if used <= n => {
+                            match typ {
+                                t if t == h3::STREAM_CONTROL => self.ctrl_stream = Some(id),
+                                t if t == h3::STREAM_QPACK_ENC => self.enc_stream = Some(id),
+                                _ => {}
                             }
-                        } else if typ == h3::STREAM_QPACK_ENC && used < n {
-                            self.enc_buf.extend_from_slice(&t[used..n]);
+                            if used < n {
+                                if self.ctrl_stream == Some(id) {
+                                    self.ctrl_buf.extend_from_slice(&t[used..n]);
+                                } else if self.enc_stream == Some(id) {
+                                    self.enc_buf.extend_from_slice(&t[used..n]);
+                                }
+                            }
                         }
-                        self.fresh_uni.remove(i);
-                    } else {
-                        self.fresh_uni.remove(i);
+                        _ => {}
                     }
+                    self.fresh_uni.pop_front();
                 }
-                Ok(_) => {
-                    self.fresh_uni.remove(i);
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => i += 1,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(_) => {
-                    self.fresh_uni.remove(i);
+                    self.fresh_uni.pop_front();
                 }
             }
         }
-        // Drain control + encoder streams; SETTINGS sets `settings_seen`.
-        self.drain_uni(h3::STREAM_CONTROL)?;
-        self.drain_uni(h3::STREAM_QPACK_ENC)?;
+        // Drain classified uni streams.
+        for (sid, buf_is_ctrl) in [
+            (self.ctrl_stream, true),
+            (self.enc_stream, false),
+        ] {
+            if let Some(id) = sid {
+                let mut tmp = [0u8; 8192];
+                loop {
+                    match self.q.stream_read(id, &mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if buf_is_ctrl {
+                                self.ctrl_buf.extend_from_slice(&tmp[..n]);
+                            } else {
+                                self.enc_buf.extend_from_slice(&tmp[..n]);
+                            }
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        // QPACK encoder instructions feed the decoder's dynamic table.
+        if !self.enc_buf.is_empty() {
+            let used = self.qpack.feed_encoder(&self.enc_buf).unwrap_or(0);
+            self.enc_buf.drain(..used.min(self.enc_buf.len()));
+        }
+        // Control stream frames: SETTINGS gates CONNECT submission.
         while let Some((typ, payload)) = h3::pop_frame(&mut self.ctrl_buf) {
             if typ == h3::FRAME_SETTINGS {
                 self.settings_seen = true;
@@ -985,30 +1013,30 @@ impl H3Dev {
                         if !self.connected {
                             self.resp.extend_from_slice(&buf[..n]);
                             while let Some((typ, payload)) = h3::pop_frame(&mut self.resp) {
-                                if typ == h3::FRAME_HEADERS {
-                                    match self.qpack.decode_block(&payload) {
-                                        Ok(fields) => {
-                                            if let Some((_, st)) = fields
-                                                .iter()
-                                                .find(|(n, _)| n == ":status")
+                                if typ != h3::FRAME_HEADERS {
+                                    continue;
+                                }
+                                match self.qpack.decode_block(&payload) {
+                                    Ok(fields) => {
+                                        if let Some((_, st)) =
+                                            fields.iter().find(|(n, _)| n == ":status")
+                                        {
+                                            if st
+                                                .parse::<u16>()
+                                                .map(|s| (200..300).contains(&s))
+                                                .unwrap_or(false)
                                             {
-                                                let ok = st
-                                                    .parse::<u16>()
-                                                    .map(|s| (200..300).contains(&s))
-                                                    .unwrap_or(false);
-                                                if ok {
-                                                    self.connected = true;
-                                                } else {
-                                                    self.dead = Some(format!(
-                                                        "masque h3: connect failed with status {st}"
-                                                    ));
-                                                }
+                                                self.connected = true;
+                                            } else {
+                                                self.dead = Some(format!(
+                                                    "masque h3: connect failed with status {st}"
+                                                ));
                                             }
                                         }
-                                        Err(_) => {
-                                            self.dead =
-                                                Some("masque h3: bad response headers".into());
-                                        }
+                                    }
+                                    Err(_) => {
+                                        self.dead =
+                                            Some("masque h3: bad response headers".into());
                                     }
                                 }
                             }
@@ -1026,28 +1054,12 @@ impl H3Dev {
         }
         // `sub_100449DF8` — datagrams for the connect stream only.
         while let Some(d) = self.q.recv_datagram() {
-            let Some((qsid, n1)) = h3::get_varint(&d) else {
-                continue;
-            };
-            if let Some(sid) = self.sid {
-                let sid64 = stream_id_u64(sid);
-                if 4 * qsid != sid64 {
-                    continue;
-                }
-                let rest = &d[n1..];
-                let Some((ctx, n2)) = h3::get_varint(rest) else {
-                    continue;
-                };
-                if ctx != 0 {
-                    continue;
-                }
-                let pkt = &rest[n2..];
-                if valid_ip_packet(pkt) {
-                    self.rxq.push_back(pkt.to_vec());
-                }
+            let Some(sid) = self.sid else { break };
+            if let Some(pkt) = h3_datagram_decode(sid, &d) {
+                self.rxq.push_back(pkt.to_vec());
             }
         }
-        // Submit once the peer's SETTINGS arrived (`*(a3+688)` gate).
+        // SETTINGS-gated CONNECT submission (state 4 -> 5 gate).
         if self.settings_seen && self.sid.is_none() {
             self.submit_connect()?;
         }
@@ -1055,65 +1067,49 @@ impl H3Dev {
         if self.connected && !self.routes_sent {
             if let Some(sid) = self.sid {
                 let cap = route_advertisement_capsule();
-                let mut off = 0;
-                while off < cap.len() {
-                    match self.q.stream_write(sid, &cap[off..]) {
-                        Ok(n) => off += n,
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(e),
-                    }
-                }
-                if off == cap.len() {
-                    self.routes_sent = true;
-                }
+                self.write_all(sid, &cap)?;
+                self.routes_sent = true;
             }
         }
         Ok(())
     }
 
-    fn drain_uni(&mut self, want: u64) -> io::Result<()> {
-        // Read whatever is buffered on classified uni streams. The role is
-        // tracked implicitly: control bytes went to ctrl_buf on classify;
-        // subsequent reads append there. We re-derive the stream ids by
-        // re-reading type byte — simpler: keep lists.
-        let _ = want;
-        Ok(())
-    }
-
     /// `masque_session_send_ip` — flag +73 is always set in PacketTunnel:
-    /// no TTL/checksum mutation, the packet goes out verbatim.
+    /// no TTL/checksum mutation, the packet goes out verbatim. Pre-connect
+    /// packets stage in `pendings` like the binary's queue.
     fn send_ip(&mut self, pkt: &[u8]) -> io::Result<()> {
         if !self.connected {
+            self.pendings.push_back(pkt.to_vec());
             return Ok(());
         }
+        while let Some(p) = self.pendings.pop_front() {
+            self.emit_datagram(&p)?;
+        }
+        self.emit_datagram(pkt)
+    }
+
+    /// `masque_quic_send_datagram` — `varint(qsid) || varint(0) || pkt`,
+    /// capped at the 1400 wire MTU; oversize drops like the binary.
+    fn emit_datagram(&mut self, pkt: &[u8]) -> io::Result<()> {
         let Some(sid) = self.sid else {
             return Ok(());
         };
-        let qsid = stream_id_u64(sid) >> 2;
-        let head_len = h3::varint_len(qsid) + h3::varint_len(0);
-        if head_len + pkt.len() > WIRE_MTU {
+        let d = h3_datagram(sid, pkt);
+        if d.len() > WIRE_MTU {
             // "masque quic: datagram too large" — logged and dropped.
             return Ok(());
         }
-        let mut d = Vec::with_capacity(head_len + pkt.len());
-        h3::put_varint(&mut d, qsid);
-        h3::put_varint(&mut d, 0);
-        d.extend_from_slice(pkt);
         match self.q.send_datagram(&d) {
             Ok(()) => Ok(()),
             Err(e) => {
+                // `send_ip` maps -9/-230 (would-block) to a silent drop;
+                // quinn's drop=true already absorbs those, so an Err here is
+                // terminal (peer disabled datagrams / conn dead).
                 self.dead = Some(format!("masque quic: {e}"));
                 Err(dead_err("masque: send"))
             }
         }
     }
-}
-
-/// quinn `StreamId` → the wire id (its index encoding).
-fn stream_id_u64(id: StreamId) -> u64 {
-    // quinn-proto encodes StreamId as index*4 + dir|initiator bits; the wire
-    // value is `u64::from(id.into())` via `id.0`.
-    u64::from(id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,19 +1129,26 @@ impl H2Dev {
     fn establish(cfg: &MasqueCfg) -> io::Result<H2Dev> {
         let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port))?;
         tcp.set_nodelay(true).ok();
-        tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        let mut tls = tls::connect_masque(tcp, &cfg.sni, cfg.pin.clone(), &[b"h2".to_vec()], cfg)?;
+        let config = rustls_config(cfg, b"h2")?;
+        let tls = tls::connect_config(tcp, &cfg.sni, config)?;
+        // `masque_tls_init`'s ALPN check: absent tolerated, wrong rejected.
+        if let Some(alpn) = tls.alpn() {
+            if alpn != b"h2" {
+                return Err(bad(format!("masque h2: unexpected alpn {alpn:?}")));
+            }
+        }
         // `sub_1004484DC` — 5 headers, no :path/:scheme.
         let authority = h2_authority(&cfg.authority, cfg.port);
-        let fields: [(&str, &str); 5] = [
-            (":method", "CONNECT"),
-            (":authority", authority.as_str()),
-            ("cf-connect-proto", "cf-connect-ip"),
-            ("pq-enabled", "false"),
-            ("user-agent", ""),
-        ];
-        let mut h2 = h2wire::Session::open_fields(Box::new(tls.clone_stream()?), &fields)?;
+        let h2 = h2wire::Session::open_fields(
+            Box::new(tls),
+            &[
+                (":method", "CONNECT"),
+                (":authority", authority.as_str()),
+                ("cf-connect-proto", "cf-connect-ip"),
+                ("pq-enabled", "false"),
+                ("user-agent", ""),
+            ],
+        )?;
         h2.set_nonblocking(true)?;
         let mut d = H2Dev {
             h2,
@@ -1177,7 +1180,7 @@ impl H2Dev {
         if self.dead.is_some() {
             return Ok(());
         }
-        self.h2.flush()?;
+        self.h2.flush().ok();
         let mut buf = [0u8; 16384];
         loop {
             match self.h2.read(&mut buf) {
@@ -1207,8 +1210,8 @@ impl H2Dev {
     fn send_ip(&mut self, pkt: &[u8]) -> io::Result<()> {
         self.h2.queue_data(&capsule_encode(0, pkt), false);
         match self.h2.flush() {
-            Ok(()) | Err(_) if self.h2.wants_write() => Ok(()),
-            Err(e) => Err(e),
+            Ok(()) => Ok(()),
+            Err(e) => Err(dead_err(format!("masque h2: {e}"))),
         }
     }
 }
@@ -1237,24 +1240,10 @@ impl Dev {
         }
     }
 
-    fn send_ip(&mut self, pkt: &[u8]) -> io::Result<()> {
-        match self {
-            Dev::H3(d) => d.send_ip(pkt),
-            Dev::H2(d) => d.send_ip(pkt),
-        }
-    }
-
     fn pump(&mut self) -> io::Result<()> {
         match self {
             Dev::H3(d) => d.pump(),
             Dev::H2(d) => d.pump(),
-        }
-    }
-
-    fn pop(&mut self) -> Option<Vec<u8>> {
-        match self {
-            Dev::H3(d) => d.rxq.pop_front(),
-            Dev::H2(d) => d.rxq.pop_front(),
         }
     }
 }
@@ -1266,13 +1255,17 @@ impl TunDevice for Dev {
 
     fn recv(&mut self) -> io::Result<&[u8]> {
         self.pump()?;
-        match self.pop() {
-            Some(p) => {
+        let p = match self {
+            Dev::H3(d) => d.rxq.pop_front(),
+            Dev::H2(d) => d.rxq.pop_front(),
+        };
+        match p {
+            Some(pkt) => {
                 let slot = match self {
                     Dev::H3(d) => &mut d.pkt,
                     Dev::H2(d) => &mut d.pkt,
                 };
-                *slot = p;
+                *slot = pkt;
                 Ok(slot)
             }
             None => {
@@ -1285,25 +1278,27 @@ impl TunDevice for Dev {
     }
 
     fn send(&mut self, pkt: &[u8]) -> io::Result<()> {
-        self.send_ip(pkt)
+        match self {
+            Dev::H3(d) => d.send_ip(pkt),
+            Dev::H2(d) => d.send_ip(pkt),
+        }
     }
 }
 
-use crate::tun::TunDevice;
-
 struct Inner {
     net: Net<Dev>,
+    dns: Vec<IpAddress>,
 }
 
 impl Inner {
     fn new(dev: Dev, link_mtu: usize, dns: Vec<IpAddress>) -> io::Result<Inner> {
         // CONNECT-IP assigns addresses out of band (`server.ip`); absent, the
-        // interface runs unnumbered — the stack's any_ip accepts replies.
+        // interface runs unnumbered — smoltcp still needs a source address and
+        // any_ip accepts the replies (same placeholder as openconnect).
         let addrs = vec![(IpAddress::from(std::net::Ipv4Addr::new(10, 200, 200, 200)), 32)];
         let mut net = Net::with_addrs(dev, &addrs, link_mtu);
         net.add_default_route(smoltcp::wire::Ipv4Address::new(10, 200, 200, 200));
-        net.dev_mut().dns_hint(dns);
-        Ok(Inner { net })
+        Ok(Inner { net, dns })
     }
 
     fn pump(&mut self) {
@@ -1320,13 +1315,12 @@ impl Inner {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(ip);
         }
-        let servers = self.net.dev_mut().dns.clone();
-        if servers.is_empty() {
+        if self.dns.is_empty() {
             return Err(invalid(format!(
                 "masque: {host} needs resolution but the server declares no dns"
             )));
         }
-        let sh = self.net.dns_open(&servers);
+        let sh = self.net.dns_open(&self.dns);
         let qh = self
             .net
             .dns_query(sh, host)
@@ -1573,6 +1567,9 @@ impl Datagrams for MqUdp {
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut g = self.inner.lock().expect("masque inner");
         g.pump();
+        if let Some(d) = g.net.dev_mut().dead() {
+            return Err(bad(d));
+        }
         let s = g.net.udp(self.handle);
         match s.recv_slice(buf) {
             Ok((n, _meta)) => Ok(n),

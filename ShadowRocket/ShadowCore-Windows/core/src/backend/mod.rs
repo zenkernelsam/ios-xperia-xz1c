@@ -19,6 +19,7 @@ pub mod gost;
 pub mod http;
 pub mod http2;
 pub mod hysteria;
+pub mod masque;
 pub mod mieru;
 pub mod obfs;
 pub mod openconnect;
@@ -452,7 +453,7 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "MASQUE",
         class: "DLWMasqueBackend",
-        build: None,
+        build: Some(masque::new),
     },
     Entry {
         kind: "Sudoku",
