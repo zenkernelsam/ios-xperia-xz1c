@@ -928,7 +928,6 @@ impl H3Dev {
             return Ok(());
         }
         while let Some(id) = self.q.accept_uni() {
-            eprintln!("[masque] accepted uni stream id={}", u64::from(id));
             self.fresh_uni.push_back(id);
         }
         // Classify fresh peer uni streams by their leading type varint.
@@ -941,7 +940,6 @@ impl H3Dev {
                 Ok(n) => {
                     match h3::get_varint(&t[..n]) {
                         Some((typ, used)) if used <= n => {
-                            eprintln!("[masque] uni id={} typ={} n={}", u64::from(id), typ, n);
                             match typ {
                                 t if t == h3::STREAM_CONTROL => self.ctrl_stream = Some(id),
                                 t if t == h3::STREAM_QPACK_ENC => self.enc_stream = Some(id),
@@ -976,7 +974,6 @@ impl H3Dev {
                     match self.q.stream_read(id, &mut tmp) {
                         Ok(0) => break,
                         Ok(n) => {
-                            eprintln!("[masque] drain id={} n={}", u64::from(id), n);
                             if buf_is_ctrl {
                                 self.ctrl_buf.extend_from_slice(&tmp[..n]);
                             } else {
@@ -984,16 +981,10 @@ impl H3Dev {
                             }
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => {
-                            eprintln!("[masque] drain id={} err={e}", u64::from(id));
-                            break;
-                        }
+                        Err(_) => break,
                     }
                 }
             }
-        }
-        if !self.ctrl_buf.is_empty() {
-            eprintln!("[masque] ctrl_buf={}B {:02x?}", self.ctrl_buf.len(), &self.ctrl_buf[..self.ctrl_buf.len().min(24)]);
         }
         // QPACK encoder instructions feed the decoder's dynamic table.
         if !self.enc_buf.is_empty() {
@@ -1002,7 +993,6 @@ impl H3Dev {
         }
         // Control stream frames: SETTINGS gates CONNECT submission.
         while let Some((typ, payload)) = h3::pop_frame(&mut self.ctrl_buf) {
-            eprintln!("[masque] ctrl frame typ={} len={}", typ, payload.len());
             if typ == h3::FRAME_SETTINGS {
                 self.settings_seen = true;
                 let _ = h3::parse_settings(&payload);
@@ -1064,10 +1054,8 @@ impl H3Dev {
         }
         // `sub_100449DF8` — datagrams for the connect stream only.
         while let Some(d) = self.q.recv_datagram() {
-            eprintln!("[masque] dgram {}B sid={:?}", d.len(), self.sid.map(u64::from));
             let Some(sid) = self.sid else { break };
             if let Some(pkt) = h3_datagram_decode(sid, &d) {
-                eprintln!("[masque] rxq push {}B v{} {:02x?}", pkt.len(), pkt[0] >> 4, &pkt[..pkt.len().min(24)]);
                 self.rxq.push_back(pkt.to_vec());
             }
         }
@@ -1398,7 +1386,6 @@ impl MasqueBackend {
                 g.pump();
                 let dead = g.net.dev_mut().dead();
                 let s = g.net.tcp(handle);
-                eprintln!("[masque] tcp state={:?} may_send={} may_recv={}", s.state(), s.may_send(), s.may_recv());
                 if s.may_send() && s.may_recv() {
                     return Ok(());
                 }

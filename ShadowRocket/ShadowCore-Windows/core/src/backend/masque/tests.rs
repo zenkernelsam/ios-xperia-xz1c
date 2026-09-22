@@ -503,10 +503,15 @@ mod interop {
         let ep = std::env::var("SHADOWCORE_MASQUE_H2_ENDPOINT")
             .expect("set SHADOWCORE_MASQUE_H2_ENDPOINT=host:port");
         let (host, port) = ep.rsplit_once(':').expect("host:port");
-        let mut s = srv();
-        s.h2 = true;
+        let mut s = Server::default();
         s.host = host.to_string();
         s.port = port.parse().expect("port");
+        s.peer = "masque.test".into();
+        s.private_key = client_key();
+        s.public_key =
+            std::env::var("SHADOWCORE_MASQUE_PIN").expect("set SHADOWCORE_MASQUE_PIN");
+        s.dns = std::env::var("SHADOWCORE_MASQUE_DNS").unwrap_or_default();
+        s.h2 = true;
         s
     }
 

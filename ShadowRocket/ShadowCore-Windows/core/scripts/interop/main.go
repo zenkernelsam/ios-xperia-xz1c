@@ -5387,8 +5387,9 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
 		NextProtos:   []string{"h2"},
 		ClientAuth:   tls.RequestClientCert,
 	})
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	// CONNECT authority-form has an empty URL path — a ServeMux never matches
+	// it, so the check runs in a bare HandlerFunc instead.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect || r.ProtoMajor != 2 ||
 			r.Header.Get("Cf-Connect-Proto") != "cf-connect-ip" {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -5400,8 +5401,6 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
 			fl.Flush()
 		}
 		fmt.Fprintf(os.Stderr, "masque h2: connect from %s\n", r.RemoteAddr)
-		done := make(chan struct{})
-		defer close(done)
 		// tun -> capsule(0, pkt) as DATA + flush.
 		unregister := register(func(pkt []byte) {
 			if _, err := w.Write(mqCapsule(0, pkt)); err == nil && fl != nil {
@@ -5429,7 +5428,7 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
 			}
 		}
 	})
-	srv := &http.Server{Handler: mux}
+	srv := &http.Server{Handler: handler}
 	http2.ConfigureServer(srv, &http2.Server{})
 	fmt.Printf("masque h2 peer listening tcp:%s ip=%s masque-spki=%s\n", port, ip, base64.StdEncoding.EncodeToString(spki))
 	return srv.Serve(tlsLn)
