@@ -175,6 +175,18 @@ pub struct Server {
     /// OpenConnect sends as `<device-id unique-id>` in config-auth bodies.
     #[serde(default)]
     pub uuid: String,
+    /// `h2` in the original's server description — MASQUE's transport
+    /// selector: unset rides HTTP/3 over QUIC, set rides HTTP/2 over TCP+TLS.
+    #[serde(default)]
+    pub h2: bool,
+    /// `link` in the original's server description — MASQUE's CONNECT-IP
+    /// request URI (`https://cloudflareaccess.com` when empty).
+    #[serde(default)]
+    pub link: String,
+    /// `allowInsecure` in the original's server description — skips the
+    /// peer public-key pin check (MASQUE) or certificate validation.
+    #[serde(default, rename = "allowInsecure")]
+    pub allow_insecure: bool,
 }
 
 impl Default for Server {
@@ -216,6 +228,9 @@ impl Default for Server {
             ota: false,
             hpkp: String::new(),
             uuid: String::new(),
+            h2: false,
+            link: String::new(),
+            allow_insecure: false,
         }
     }
 }

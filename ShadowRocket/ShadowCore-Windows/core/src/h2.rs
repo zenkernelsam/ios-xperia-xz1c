@@ -130,6 +130,26 @@ impl Session {
         user_agent: &str,
         padding: Option<&str>,
     ) -> io::Result<Session> {
+        let mut fields: Vec<(&str, &str)> = vec![
+            (":method", "CONNECT"),
+            (":authority", authority),
+            ("accept-encoding", "identity"),
+            ("user-agent", user_agent),
+        ];
+        if let Some(a) = auth {
+            fields.push(("proxy-authorization", a));
+        }
+        if let Some(p) = padding {
+            fields.push(("padding", p));
+        }
+        Self::open_fields(io, &fields)
+    }
+
+    /// `open` with a caller-chosen header block — MASQUE's H2 CONNECT sends a
+    /// different field set (`cf-connect-proto`, `pq-enabled`) than the plain
+    /// HTTP CONNECT proxy, and nghttp2's `submit_request` takes the caller's
+    /// nva verbatim the same way.
+    pub fn open_fields(io: Box<dyn Stream>, fields: &[(&str, &str)]) -> io::Result<Session> {
         let mut s = Session {
             io,
             sid: 1,
@@ -159,19 +179,7 @@ impl Session {
         }
         hello.extend_from_slice(&frame(SETTINGS, 0, 0, &iv));
         hello.extend_from_slice(&frame(WINDOW_UPDATE, 0, 0, &CONN_WINDOW_BUMP.to_be_bytes()));
-        let mut fields: Vec<(&str, &str)> = vec![
-            (":method", "CONNECT"),
-            (":authority", authority),
-            ("accept-encoding", "identity"),
-            ("user-agent", user_agent),
-        ];
-        if let Some(a) = auth {
-            fields.push(("proxy-authorization", a));
-        }
-        if let Some(p) = padding {
-            fields.push(("padding", p));
-        }
-        let block = hpack::encode(&fields);
+        let block = hpack::encode(fields);
         hello.extend_from_slice(&frame(HEADERS, FLAG_END_HEADERS, s.sid, &block));
         s.io.write_all(&hello)?;
         s.io.flush()?;
