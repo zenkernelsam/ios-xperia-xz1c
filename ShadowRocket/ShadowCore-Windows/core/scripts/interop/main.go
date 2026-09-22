@@ -41,6 +41,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -5094,8 +5095,16 @@ func masqueTunServices(nstack *netstack.Net, ip netip.Addr, dnsName string) {
 			for i := range blk {
 				blk[i] = byte(i % 251)
 			}
-			for written := 0; written < 8*1024*1024; written += len(blk) {
-				w.Write(blk)
+			for written := 0; written < 8*1024*1024; {
+				n := len(blk)
+				if rem := 8*1024*1024 - written; rem < n {
+					n = rem
+				}
+				m, err := w.Write(blk[:n])
+				written += m
+				if err != nil {
+					return
+				}
 			}
 		})
 		http.Serve(ln, mux)
@@ -5225,6 +5234,30 @@ type tunDevice interface {
 	Write(buf [][]byte, offset int) (int, error)
 }
 
+// masqueEmit is the packet sink for the live CONNECT-IP session. The shared
+// tun pump dispatches to whatever session registered last; stale conns must
+// never read the tun (a dead reader would steal packets and blackhole them).
+type masqueEmit struct{ f func(pkt []byte) }
+
+var masqueEmitDead = &masqueEmit{}
+
+// masquePumpShared starts the single tun->conn pump; per-conn code calls the
+// returned register to become the sink and must defer the returned unregister.
+func masquePumpShared(tun tunDevice) func(f func(pkt []byte)) func() {
+	var cur atomic.Value
+	cur.Store(masqueEmitDead)
+	go masquePumpTun(tun, func(pkt []byte) {
+		if e, _ := cur.Load().(*masqueEmit); e != nil && e.f != nil {
+			e.f(pkt)
+		}
+	})
+	return func(f func(pkt []byte)) func() {
+		me := &masqueEmit{f: f}
+		cur.Store(me)
+		return func() { cur.CompareAndSwap(me, masqueEmitDead) }
+	}
+}
+
 // serveMasqueH3 is the HTTP/3 peer: extended CONNECT `cf-connect-ip` with
 // capsule-protocol and H3 datagrams carrying raw IP packets to netstack.
 func serveMasqueH3(port, ipCIDR, dnsName string) error {
@@ -5237,6 +5270,7 @@ func serveMasqueH3(port, ipCIDR, dnsName string) error {
 		return fmt.Errorf("masque: netstack: %w", err)
 	}
 	masqueTunServices(nstack, ip, dnsName)
+	register := masquePumpShared(tundev)
 	cert, spki := masqueCert()
 	udpLn, err := net.ListenUDP("udp", &net.UDPAddr{Port: mustPort(port)})
 	if err != nil {
@@ -5271,18 +5305,18 @@ func serveMasqueH3(port, ipCIDR, dnsName string) error {
 		}
 		s := str.HTTPStream()
 		fmt.Fprintf(os.Stderr, "masque h3: connect from %s path=%s\n", r.RemoteAddr, r.URL.Path)
-		go serveMasqueH3Conn(s, tundev)
+		go serveMasqueH3Conn(s, tundev, register)
 	})
 	srv := &http3.Server{Handler: mux, EnableDatagrams: true}
 	fmt.Printf("masque h3 peer listening udp:%s ip=%s masque-spki=%s\n", port, ip, base64.StdEncoding.EncodeToString(spki))
 	return srv.ServeListener(qln)
 }
 
-func serveMasqueH3Conn(s *http3.Stream, tun tunDevice) {
+func serveMasqueH3Conn(s *http3.Stream, tun tunDevice, register func(func([]byte)) func()) {
 	ctx := context.Background()
 	var qsid uint64 = ^uint64(0)
 	// tun -> datagram.
-	go masquePumpTun(tun, func(pkt []byte) {
+	unregister := register(func(pkt []byte) {
 		q := qsid
 		if q == ^uint64(0) {
 			q = 0 // client bidi stream 0 -> quarter id 0
@@ -5293,6 +5327,7 @@ func serveMasqueH3Conn(s *http3.Stream, tun tunDevice) {
 			fmt.Fprintf(os.Stderr, "masque h3: sent datagram %dB qsid=%d\n", len(pkt), q)
 		}
 	})
+	defer unregister()
 	// stream DATA -> capsules (route advertisement, etc.).
 	go func() {
 		buf := make([]byte, 4096)
@@ -5341,6 +5376,7 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
 		return fmt.Errorf("masque: netstack: %w", err)
 	}
 	masqueTunServices(nstack, ip, dnsName)
+	register := masquePumpShared(tundev)
 	cert, spki := masqueCert()
 	tcpLn, err := net.Listen("tcp", ":"+port)
 	if err != nil {
@@ -5365,15 +5401,14 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
 		}
 		fmt.Fprintf(os.Stderr, "masque h2: connect from %s\n", r.RemoteAddr)
 		done := make(chan struct{})
+		defer close(done)
 		// tun -> capsule(0, pkt) as DATA + flush.
-		go func() {
-			defer close(done)
-			masquePumpTun(tundev, func(pkt []byte) {
-				if _, err := w.Write(mqCapsule(0, pkt)); err == nil && fl != nil {
-					fl.Flush()
-				}
-			})
-		}()
+		unregister := register(func(pkt []byte) {
+			if _, err := w.Write(mqCapsule(0, pkt)); err == nil && fl != nil {
+				fl.Flush()
+			}
+		})
+		defer unregister()
 		// DATA -> capsules -> tun.
 		buf := make([]byte, 4096)
 		var cap []byte
@@ -5393,7 +5428,6 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
 				break
 			}
 		}
-		<-done
 	})
 	srv := &http.Server{Handler: mux}
 	http2.ConfigureServer(srv, &http2.Server{})
