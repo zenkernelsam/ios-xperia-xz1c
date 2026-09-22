@@ -1813,10 +1813,14 @@ token 名是 `AND`/`OR`/`NOT` 时**递归**（`ruleWithString:` @`0x1001757d4`�
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo **405 passed / 0 failed / 30 ignored** + fmt/clippy 0 + smoke + tun + preflight + **17 段 interop（34 条 PASS）** + docs 全部 PASS）
+**接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo **416 passed / 0 failed / 32 ignored** + fmt/clippy 0 + smoke + tun + preflight + **18 段 interop（35 条 PASS）** + docs 全部 PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
-**停手前实测（§8b-41，2026-09-22）**：`make test` exit=0 —— cargo **405 / 0 / 30**（debug + release 两遍各 405），
-interop **17 段 34 PASS**，docs PASS。**下一格建议是 MMDB**（产物与 oracle 都已就位，现在的结局是一个硬编码的拒绝；
-见 §8b-41）：新写一个 `mmdb.rs` 读器 + `rules.rs` 把 `GEOIP`/`IP-ASN` 从 `Kind::Unsupported` 改成真匹配，
-验收用 `scripts/mmdb-peer`（Go 的 `oschwald/maxminddb-golang`，已在模块缓存）对同一批 IP 差分。
+**停手前实测（§8b-43，2026-09-22 13:36）**：`make test` exit=0 —— cargo **416 / 0 / 32**，
+interop **18 段 35 PASS**（新增 `=== mmdb (peer: MaxMind's own reader) ===`），docs PASS。
+**下一格建议是逻辑规则 `AND`/`OR`/`NOT`**（规格在 §8b-44：算子全表 + 语法 + 短路求值 + `NOT` 对
+`resolved` 的含义，已逐字取证；现状是 `kind_of` 不认 → `unknown rule type` → **整份配置停跑**）。
+**已做完的两格是 MMDB**（§8b-42，`GEOIP`/`IP-ASN` 现在真匹配，验收是 `scripts/mmdb-peer` 对引擎自己那两份库差分 517 个地址）
+**与 `DEST-PORT` 的 index set**（§8b-43）。
+一个尚未定位的偶发：门禁里 `tun.sh` 的**第二次**整套测试曾挂过一次（不占 CPU、>9 分钟），
+单线程 416/0/32 全过（11.69s）、并行再跑两次也全过、重跑整个门禁 exit=0——没有现场，**不写成结论**。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest` —— ✅ **2026-09-21 已跑**（用户手动跑，root），输出 `tun-selftest: PASS - read 84 bytes (ipv4, proto 1)`。下一次需要 root 的是 F9 的 TUN 三内核对比（先要有 harness）。
