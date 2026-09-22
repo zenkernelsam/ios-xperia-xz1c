@@ -44,6 +44,9 @@ pub mod salt {
 pub const VERSION: u8 = 1;
 /// The command byte both protocols use for a TCP flow.
 pub const CMD_TCP: u8 = 0x01;
+/// `backendEncodePacketWithBuffer:`'s other command: the body is then a
+/// sequence of chunks each carrying exactly one datagram.
+pub const CMD_UDP: u8 = 0x02;
 /// Security numbering for the header's low nibble.
 pub const SEC_AES128_GCM: u8 = 3;
 /// Option bit 0: chunk-stream framing. The bits that ask for length masking and
@@ -178,7 +181,11 @@ fn gcm(key: &[u8; 16]) -> Result<LessSafeKey, String> {
 fn seal(key: &[u8; 16], nonce: [u8; 12], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = plain.to_vec();
     gcm(key)?
-        .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut out)
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad),
+            &mut out,
+        )
         .map_err(|_| "seal failed".to_string())?;
     Ok(out)
 }
@@ -186,7 +193,11 @@ fn seal(key: &[u8; 16], nonce: [u8; 12], aad: &[u8], plain: &[u8]) -> Result<Vec
 fn open(key: &[u8; 16], nonce: [u8; 12], aad: &[u8], ct: &[u8]) -> Result<Vec<u8>, String> {
     let mut buf = ct.to_vec();
     let plain = gcm(key)?
-        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf)
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad),
+            &mut buf,
+        )
         .map_err(|_| "authentication failed".to_string())?;
     Ok(plain.to_vec())
 }
@@ -304,6 +315,7 @@ pub struct Keys {
 pub fn request_header(
     uuid: &[u8; 16],
     target: &str,
+    cmd: u8,
     unix_secs: i64,
 ) -> Result<(Vec<u8>, Keys), String> {
     let (addr, port) = addr_and_port(target)?;
@@ -329,7 +341,7 @@ pub fn request_header(
     plain.push(OPT_CHUNK_STREAM);
     plain.push(((pad_len as u8) << 4) | SEC_AES128_GCM);
     plain.push(0);
-    plain.push(CMD_TCP);
+    plain.push(cmd);
     // Port before address, as the format's own field table lists it. Getting this
     // backwards does not fail loudly: the node reads two bytes as a port, finds an
     // address family it does not know, and the checksum window lands two bytes off,
@@ -353,18 +365,17 @@ pub fn request_header(
 
     let mut len_nonce = [0u8; 12];
     len_nonce.copy_from_slice(&kdf(&key, &len_path)[..12]);
-    let len_key = kdf16(
-        &key,
-        &[salt::HEADER_LEN_KEY.as_bytes(), &auth, &nonce],
-    );
-    let sealed_len = seal(&len_key, len_nonce, &auth, &(plain.len() as u16).to_be_bytes())?;
+    let len_key = kdf16(&key, &[salt::HEADER_LEN_KEY.as_bytes(), &auth, &nonce]);
+    let sealed_len = seal(
+        &len_key,
+        len_nonce,
+        &auth,
+        &(plain.len() as u16).to_be_bytes(),
+    )?;
 
     let mut body_nonce = [0u8; 12];
     body_nonce.copy_from_slice(&kdf(&key, &payload_path)[..12]);
-    let body_header_key = kdf16(
-        &key,
-        &[salt::HEADER_PAYLOAD_KEY.as_bytes(), &auth, &nonce],
-    );
+    let body_header_key = kdf16(&key, &[salt::HEADER_PAYLOAD_KEY.as_bytes(), &auth, &nonce]);
     let sealed_header = seal(&body_header_key, body_nonce, &auth, &plain)?;
 
     let mut wire = Vec::with_capacity(16 + sealed_len.len() + 8 + sealed_header.len());
@@ -494,7 +505,10 @@ pub fn open_response_head(keys: &Keys, sealed: &[u8]) -> Result<usize, String> {
     nonce.copy_from_slice(&kdf(&keys.resp_iv, &[salt::RESP_PAYLOAD_IV.as_bytes()])[..12]);
     let plain = open(&key, nonce, &[], sealed)?;
     if plain.len() < RESP_HEAD_BYTES {
-        return Err(format!("the response header opened to {} bytes", plain.len()));
+        return Err(format!(
+            "the response header opened to {} bytes",
+            plain.len()
+        ));
     }
     if plain[0] != keys.response_auth {
         return Err(format!(
@@ -572,13 +586,26 @@ mod tests {
         let uuid = seq16(0x00);
         let cases = [
             ("AES Auth ID Encryption", "9fa4289c41650861a45b34aeab3879fe"),
-            ("VMess Header AEAD Key_Length", "bfe170fd22c38b5b9f83e4d441768d40"),
-            ("VMess Header AEAD Nonce_Length", "d96beac4d44598a62e77f4bdf5f5bd1e"),
+            (
+                "VMess Header AEAD Key_Length",
+                "bfe170fd22c38b5b9f83e4d441768d40",
+            ),
+            (
+                "VMess Header AEAD Nonce_Length",
+                "d96beac4d44598a62e77f4bdf5f5bd1e",
+            ),
             ("VMess Header AEAD Key", "90391d0416ca9c23cc981d19276771be"),
-            ("VMess Header AEAD Nonce", "36ae01be8c7e4b23a8bfcf900c07ebcc"),
+            (
+                "VMess Header AEAD Nonce",
+                "36ae01be8c7e4b23a8bfcf900c07ebcc",
+            ),
         ];
         for (path, want) in cases {
-            assert_eq!(kdf16(&uuid, &[path.as_bytes()]).to_vec(), hex(want), "{path}");
+            assert_eq!(
+                kdf16(&uuid, &[path.as_bytes()]).to_vec(),
+                hex(want),
+                "{path}"
+            );
         }
 
         // The same chain with binary path elements, which is the case that must not
@@ -588,11 +615,7 @@ mod tests {
         assert_eq!(
             kdf16(
                 &uuid,
-                &[
-                    salt::HEADER_LEN_KEY.as_bytes(),
-                    &auth[..],
-                    &nonce[..]
-                ]
+                &[salt::HEADER_LEN_KEY.as_bytes(), &auth[..], &nonce[..]]
             )
             .to_vec(),
             hex("ef88906c0ec110e512518bdda283393d")
@@ -600,11 +623,7 @@ mod tests {
         assert_eq!(
             kdf(
                 &uuid,
-                &[
-                    salt::HEADER_LEN_IV.as_bytes(),
-                    &auth[..],
-                    &nonce[..]
-                ]
+                &[salt::HEADER_LEN_IV.as_bytes(), &auth[..], &nonce[..]]
             )[..12]
                 .to_vec(),
             hex("acddcb7ce09cc0cfc2f64953")
@@ -723,11 +742,12 @@ mod tests {
     fn the_request_head_has_the_sealed_shape() {
         let uuid = seq16(0x00);
         let (wire, keys) =
-            request_header(&uuid, "example.com:443", 1_700_000_000).expect("header");
+            request_header(&uuid, "example.com:443", CMD_TCP, 1_700_000_000).expect("header");
 
         // The auth id leads, and it is not a fixed value even for one second: its
         // tail is random so two headers never match.
-        let (again, _) = request_header(&uuid, "example.com:443", 1_700_000_000).expect("again");
+        let (again, _) =
+            request_header(&uuid, "example.com:443", CMD_TCP, 1_700_000_000).expect("again");
         assert_ne!(wire[..16], again[..16]);
 
         // Fixed prefix plus the plaintext header: the fixed thirty-eight bytes, the
@@ -742,7 +762,10 @@ mod tests {
             base + 15
         );
 
-        assert_ne!(keys.resp_key, keys.body_key, "the response is keyed by a hash");
+        assert_ne!(
+            keys.resp_key, keys.body_key,
+            "the response is keyed by a hash"
+        );
         assert_ne!(keys.resp_iv, keys.body_iv);
     }
 }

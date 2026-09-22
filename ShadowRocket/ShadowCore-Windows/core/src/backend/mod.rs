@@ -11,10 +11,27 @@
 //! landed yet. Adding a backend is one row plus its file; nothing in the core
 //! changes, which is the F7 acceptance.
 
+pub mod anytls;
+pub mod brook;
 pub mod direct;
+pub mod gfwpress;
+pub mod gost;
+pub mod http;
+pub mod http2;
+pub mod hysteria;
+pub mod mieru;
+pub mod obfs;
+pub mod openconnect;
+pub mod snell;
+pub mod socks5;
+pub mod ssh;
 pub mod ss;
+pub mod ssr;
 pub mod trojan;
+pub mod tuic;
 pub mod vmess;
+pub mod wireguard;
+pub mod ws;
 
 use crate::io_util::Stream;
 use std::io;
@@ -33,6 +50,9 @@ pub struct Server {
     pub port: u16,
     #[serde(default)]
     pub password: String,
+    /// Auth username (Socks5/HTTP credentials, `user` in the original).
+    #[serde(default)]
+    pub user: String,
     #[serde(default)]
     pub method: String,
     /// Route through this node's own outbound, i.e. chain instead of direct.
@@ -48,6 +68,113 @@ pub struct Server {
     /// Empty means no pin, which is refused rather than silently made insecure.
     #[serde(default)]
     pub cert: String,
+    /// Protocol version — `proto` in the original's server description
+    /// (Snell's dialect selector). 0 means 1.
+    #[serde(default)]
+    pub version: u8,
+    /// obfs plugin name (`obfs=http|tls` on the original's servers).
+    #[serde(default)]
+    pub obfs: String,
+    /// Shape mode (`mode=unshaped|raw|unsafe-raw`, Snell v6's selector).
+    #[serde(default)]
+    pub mode: String,
+    /// UDP relay mode (`udp`; 2 makes Snell v5 QUIC-proxy eligible).
+    #[serde(default)]
+    pub udp: u8,
+    /// `padding` in the original's server description — the HTTP backend's
+    /// fake-response/`Padding:` gate and a CONNECT-mode force.
+    #[serde(default)]
+    pub padding: bool,
+    /// `reuse=true` in the original's config (`mux` internally) — Snell
+    /// session streams on v2 always and on v4–v6 when set.
+    #[serde(default)]
+    pub mux: bool,
+    /// HTTP obfs request path (`path` in the original; `/` when empty).
+    #[serde(default)]
+    pub path: String,
+    /// `peer` in the original's server description — the obfs layer's
+    /// fallback Host header when no random-host list exists.
+    #[serde(default)]
+    pub peer: String,
+    /// Random-host list for the obfs Host header (`randomhost` in the
+    /// original, comma-separated in ours).
+    #[serde(default)]
+    pub random_hosts: Vec<String>,
+    /// Raw `obfs-param` value — a JSON dict carrying `headers`/`host`/
+    /// `options` (`DLWServerObfsParameters` in the original).
+    #[serde(default)]
+    pub obfs_param: String,
+    /// `uot` in the original's server description — the UDP-over-TCP
+    /// dialect: `isUoTVersion2` is `uot == 2`, anything else is the
+    /// per-packet-address form.
+    #[serde(default)]
+    pub uot: u8,
+    /// `proto` in the original's server description — the SSR protocol
+    /// plugin (`verify_simple`/`auth_sha1_v4`/`auth_chain_a`…). Empty means
+    /// `origin`.
+    #[serde(default)]
+    pub proto: String,
+    /// `proto_param` in the original's server description — the auth
+    /// family's `uid:key` user token.
+    #[serde(default)]
+    pub proto_param: String,
+    /// `alpns` in the original's server description — the QUIC/TLS ALPN
+    /// protocol list, comma-separated in ours. TUIC defaults to `h3`.
+    #[serde(default)]
+    pub alpn: String,
+    /// `keepalive` in the original's server description — the QUIC
+    /// keep-alive period in seconds (`< 5` falls back to 30).
+    #[serde(default)]
+    pub keepalive: u64,
+    /// `upmbps` in the original's server description — the upload rate
+    /// string Hysteria sends as `hysteria-cc-rx`'s sibling and uses for CC
+    /// selection (`auto` or `<n>[b|k|m|g|p|t]`, run through
+    /// `hy_conv_bandwidth`).
+    #[serde(default)]
+    pub upmbps: String,
+    /// `downmbps` in the original's server description — the download rate
+    /// string Hysteria2 sends as the `hysteria-cc-rx` auth header.
+    #[serde(default)]
+    pub downmbps: String,
+    /// `ip` in the original's server description — the tunnel interface's own
+    /// addresses, comma-separated (WireGuard `Address`, one v4 and/or v6).
+    #[serde(default)]
+    pub ip: String,
+    /// `dns` in the original's server description — nameservers reachable
+    /// through the tunnel (WireGuard `DNS`), comma-separated.
+    #[serde(default)]
+    pub dns: String,
+    /// `mtu` in the original's server description — the tunnel link MTU;
+    /// 0 leaves the transport default (WireGuard 1420).
+    #[serde(default)]
+    pub mtu: u16,
+    /// `publicKey` in the original's server description — the WireGuard
+    /// peer's base64 x25519 public key.
+    #[serde(default)]
+    pub public_key: String,
+    /// `privateKey` in the original's server description — our base64 x25519
+    /// static private key.
+    #[serde(default)]
+    pub private_key: String,
+    /// `reserved` in the original's server description — either `0x…` reserved
+    /// bytes stamped into bytes 1–3 of every WireGuard packet, or a 9-field
+    /// AmneziaWG parameter string.
+    #[serde(default)]
+    pub reserved: String,
+    /// `ota` in the original's server description — Mieru's
+    /// `userHintIsMandatory`: stamp `SHA256(user ‖ nonce[0..16])[0..4]` into
+    /// nonce[20..24].
+    #[serde(default)]
+    pub ota: bool,
+    /// `hpkp` in the original's server description — the SSH host-key pin:
+    /// base64 of the expected SHA-256 fingerprint of the wire host-key blob.
+    /// Only checked when the decoded length is exactly 32 bytes.
+    #[serde(default)]
+    pub hpkp: String,
+    /// `uuid` in the original's server description — the per-node identifier
+    /// OpenConnect sends as `<device-id unique-id>` in config-auth bodies.
+    #[serde(default)]
+    pub uuid: String,
 }
 
 impl Default for Server {
@@ -62,6 +189,33 @@ impl Default for Server {
             tls: false,
             sni: String::new(),
             cert: String::new(),
+            version: 0,
+            obfs: String::new(),
+            mode: String::new(),
+            udp: 0,
+            user: String::new(),
+            padding: false,
+            mux: false,
+            path: String::new(),
+            peer: String::new(),
+            random_hosts: Vec::new(),
+            obfs_param: String::new(),
+            uot: 0,
+            proto: String::new(),
+            proto_param: String::new(),
+            alpn: String::new(),
+            keepalive: 0,
+            upmbps: String::new(),
+            downmbps: String::new(),
+            ip: String::new(),
+            dns: String::new(),
+            mtu: 0,
+            public_key: String::new(),
+            private_key: String::new(),
+            reserved: String::new(),
+            ota: false,
+            hpkp: String::new(),
+            uuid: String::new(),
         }
     }
 }
@@ -70,6 +224,53 @@ impl Default for Server {
 pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>>;
+    /// Whether `dial_udp` can produce a channel at all. The associate path
+    /// refuses up front when this is false, rather than dropping every
+    /// datagram after claiming success.
+    fn udp_capable(&self) -> bool {
+        false
+    }
+    /// Open the datagram path to one destination - the original's
+    /// `relaySockets` entry keyed `host:port`. `atyp` is the address type the
+    /// client spelled the destination with, so a backend that carries domains
+    /// forwards them unresolved while a direct channel resolves locally.
+    /// `quic_matched` is the meta's sniffed-QUIC flag, stamped on the relay
+    /// socket at creation (`setQuicMatched:`) — backends with a QUIC proxy
+    /// mode (Snell's `usesQUICProxy`) read it to pick the transport.
+    fn dial_udp(
+        &self,
+        _host: &str,
+        _port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "backend carries no UDP",
+        ))
+    }
+}
+
+/// One datagram channel to one destination: a per-association UDP relay
+/// socket (the original's `DLWUdpRelaySocket`/`writePayload:host:port:`).
+/// The destination is fixed at open time, so `send`/`recv` move bare payload.
+pub trait Datagrams: Send {
+    /// Queue one payload for this channel's destination.
+    fn send(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Read one inbound payload into `buf`, returning its length.
+    /// `WouldBlock` means nothing arrived yet.
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    /// The descriptor a poll loop watches, when the channel has one.
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        None
+    }
+    /// Whether the channel holds queued output a poll loop should wake for —
+    /// the datagram equivalent of `Stream::wants_write`. A real datagram
+    /// socket queues in the kernel and never needs this; a channel that is a
+    /// stream underneath (Trojan's UDP associate, VMess's chunk stream) does.
+    fn wants_write(&self) -> bool {
+        false
+    }
 }
 
 /// Builds a backend from its server description.
@@ -111,7 +312,7 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "ShadowsocksR",
         class: "DLWSSRBackend",
-        build: None,
+        build: Some(ssr::new),
     },
     Entry {
         kind: "Vmess",
@@ -126,32 +327,32 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "HTTP",
         class: "DLWHTTPBackend",
-        build: None,
+        build: Some(http::new),
     },
     Entry {
         kind: "HTTPS",
         class: "DLWHTTPBackend",
-        build: None,
+        build: Some(http::new),
     },
     Entry {
         kind: "HTTP2",
         class: "DLWHTTP2Backend",
-        build: None,
+        build: Some(http2::new),
     },
     Entry {
         kind: "HTTP3",
         class: "DLWHTTP2Backend",
-        build: None,
+        build: Some(http2::new),
     },
     Entry {
         kind: "Socks5",
         class: "DLWSocksBackend",
-        build: None,
+        build: Some(socks5::new),
     },
     Entry {
         kind: "SSocks5",
         class: "DLWSocksBackend",
-        build: None,
+        build: Some(socks5::new),
     },
     Entry {
         kind: "Trojan",
@@ -161,7 +362,7 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "GFW.Press",
         class: "DLWGFWPressBackend",
-        build: None,
+        build: Some(gfwpress::new),
     },
     Entry {
         kind: "Lua",
@@ -171,67 +372,67 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "Snell",
         class: "DLWSnellBackend",
-        build: None,
+        build: Some(snell::new),
     },
     Entry {
         kind: "Relay",
         class: "DLWGostBackend",
-        build: None,
+        build: Some(gost::new),
     },
     Entry {
         kind: "Brook",
         class: "DLWBrookBackend",
-        build: None,
+        build: Some(brook::new),
     },
     Entry {
         kind: "Hysteria",
         class: "DLWHysteriaBackend",
-        build: None,
+        build: Some(hysteria::new),
     },
     Entry {
         kind: "Hysteria2",
         class: "DLWHysteria2Backend",
-        build: None,
+        build: Some(hysteria::new),
     },
     Entry {
         kind: "TUIC",
         class: "DLWTUICBackend",
-        build: None,
+        build: Some(tuic::new),
     },
     Entry {
         kind: "Juicity",
         class: "DLWTUICBackend",
-        build: None,
+        build: Some(tuic::new),
     },
     Entry {
         kind: "Mieru",
         class: "DLWMieruBackend",
-        build: None,
+        build: Some(mieru::new),
     },
     Entry {
         kind: "WireGuard",
         class: "DLWWireGuardBackend",
-        build: None,
+        build: Some(wireguard::new),
     },
     Entry {
         kind: "SSH",
         class: "DLWSSHBackend",
-        build: None,
+        build: Some(ssh::new),
     },
     Entry {
         kind: "AnyTLS",
         class: "DLWAnyTLSBackend",
-        build: None,
+        build: Some(anytls::new),
     },
     Entry {
         kind: "OpenConnect",
         class: "DLWOpenConnectBackend",
-        build: None,
+        build: Some(openconnect::new),
     },
     Entry {
         kind: "TrustTunnel",
         class: "DLWTrustTunnelBackend",
-        build: None,
+        build: Some(http2::new),
     },
     Entry {
         kind: "MASQUE",
@@ -330,6 +531,20 @@ impl Backend for Chain {
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
         self.inner.dial(target)
     }
+
+    fn udp_capable(&self) -> bool {
+        self.inner.udp_capable()
+    }
+
+    fn dial_udp(
+        &self,
+        host: &str,
+        port: u16,
+        atyp: u8,
+        quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        self.inner.dial_udp(host, port, atyp, quic_matched)
+    }
 }
 
 #[cfg(test)]
@@ -420,7 +635,7 @@ mod tests {
 
         let unknown = r.build(&srv("Nonesuch")).err().expect("unknown type");
         assert!(unknown.contains("not supported"), "got: {unknown}");
-        let pending = r.build(&srv("Snell")).err().expect("pending type");
+        let pending = r.build(&srv("Sudoku")).err().expect("pending type");
         assert!(pending.contains("not implemented"), "got: {pending}");
     }
 

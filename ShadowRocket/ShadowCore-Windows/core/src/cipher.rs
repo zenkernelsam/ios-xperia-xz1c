@@ -773,6 +773,23 @@ pub mod ss {
         Ok(okm)
     }
 
+    /// Brook's per-connection subkey: HKDF-SHA256 keyed by the raw password,
+    /// salted by the 12-byte wire salt, with `info` as the derivation label —
+    /// the author's `sub_10010FBF0` mode-8 branch, `HKDF(ikm=password,
+    /// salt=salt, info="brook")`.
+    pub fn subkey_sha256(
+        master: &[u8],
+        salt: &[u8],
+        info: &[u8],
+        key_len: usize,
+    ) -> Result<Vec<u8>, String> {
+        let hk = Hkdf::<sha2::Sha256>::new(Some(salt), master);
+        let mut okm = vec![0u8; key_len];
+        hk.expand(info, &mut okm)
+            .map_err(|_| format!("hkdf expand to {key_len} bytes failed"))?;
+        Ok(okm)
+    }
+
     /// Little-endian nonce counter, the increment the author applies after
     /// every operation.
     pub fn inc_nonce(nonce: &mut [u8]) {
@@ -794,11 +811,33 @@ pub mod ss {
         /// Salt sent once, before the first record. Writing it is the caller's
         /// job: only the caller knows when the socket is ready for it.
         salt: Vec<u8>,
+        /// Largest plaintext one record may carry. Shadowsocks uses
+        /// `MAX_CHUNK`; Brook's stream splits at 2014 (`sub_100110228`'s
+        /// settings-mode-8 branch).
+        cap: usize,
     }
 
     impl Sealer {
         pub fn new(dispatch: Dispatch, salt: Vec<u8>) -> Sealer {
-            Sealer { dispatch, salt }
+            Sealer {
+                dispatch,
+                salt,
+                cap: MAX_CHUNK,
+            }
+        }
+
+        /// Same sealer, different record cap — Brook's 2014-byte chunks.
+        pub fn with_cap(dispatch: Dispatch, salt: Vec<u8>, cap: usize) -> Sealer {
+            Sealer {
+                dispatch,
+                salt,
+                cap,
+            }
+        }
+
+        /// The plaintext limit one record carries.
+        pub fn cap(&self) -> usize {
+            self.cap
         }
 
         /// The salt that must precede the first record. Each direction has its
@@ -822,10 +861,11 @@ pub mod ss {
         /// Wrap one plaintext record: `enc(len) || enc(payload)`, both sealed,
         /// with the nonce advanced after each.
         pub fn seal_record(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
-            if payload.len() > MAX_CHUNK {
+            if payload.len() > self.cap {
                 return Err(format!(
-                    "record of {} bytes exceeds the {MAX_CHUNK}-byte chunk limit",
-                    payload.len()
+                    "record of {} bytes exceeds the {}-byte chunk limit",
+                    payload.len(),
+                    self.cap
                 ));
             }
             let mut out = Vec::with_capacity(self.record_len(payload.len()));
@@ -843,10 +883,11 @@ pub mod ss {
             payload: &[u8],
             out: &mut Vec<u8>,
         ) -> Result<(), String> {
-            if payload.len() > MAX_CHUNK {
+            if payload.len() > self.cap {
                 return Err(format!(
-                    "record of {} bytes exceeds the {MAX_CHUNK}-byte chunk limit",
-                    payload.len()
+                    "record of {} bytes exceeds the {}-byte chunk limit",
+                    payload.len(),
+                    self.cap
                 ));
             }
             let tag_len = self.dispatch.tag_len();
@@ -885,11 +926,23 @@ pub mod ss {
     /// The decrypting half of an AEAD connection.
     pub struct Opener {
         dispatch: Dispatch,
+        /// Largest declared payload accepted. A safety bound only — the wire
+        /// field is a u16, so `u16::MAX` accepts anything the format can say.
+        cap: usize,
     }
 
     impl Opener {
         pub fn new(dispatch: Dispatch) -> Opener {
-            Opener { dispatch }
+            Opener {
+                dispatch,
+                cap: MAX_CHUNK,
+            }
+        }
+
+        /// Same opener, different payload bound — Brook reads accept any
+        /// authenticated length, so its cap is the u16 field's own maximum.
+        pub fn with_cap(dispatch: Dispatch, cap: usize) -> Opener {
+            Opener { dispatch, cap }
         }
 
         /// Bytes of the length record: 2 plaintext bytes plus the tag.
@@ -919,6 +972,16 @@ pub mod ss {
                     let n = u16::from_be_bytes([plain[0], plain[1]]) as usize;
                     if n == 0 {
                         return Ok(Record::Eof);
+                    }
+                    // The length authenticated, so an over-limit payload is a
+                    // non-conforming peer rather than corruption: the writer's
+                    // chunk boundary holds on this side too, and the payload
+                    // buffer is never sized beyond it.
+                    if n > self.cap {
+                        return Err(format!(
+                            "record of {n} bytes exceeds the {}-byte chunk limit",
+                            self.cap
+                        ));
                     }
                     Ok(Record::Payload(n))
                 }
@@ -1389,6 +1452,40 @@ mod tests {
         assert!(opener.payload(rest).is_err());
     }
 
+    /// The writer refuses a payload over MAX_CHUNK; the reader must enforce
+    /// the same boundary, or a conforming-looking peer could push an
+    /// arbitrarily large allocation through an authentic record.
+    #[test]
+    fn an_over_limit_length_record_is_refused() {
+        let key = vec![7u8; 32];
+        let subkey = ss::subkey(&key, &[5u8; 32], 32).unwrap();
+
+        // Seal a length record by hand: `Sealer` itself refuses to produce
+        // one, which is the boundary this test checks from the other side.
+        // The tag is authentic, so a refusal is about the limit, not tampering.
+        let mut enc = Dispatch::by_name("aes-256-gcm", &subkey).unwrap();
+        let mut len = ((ss::MAX_CHUNK + 1) as u16).to_be_bytes();
+        let mut tag = [0u8; 16];
+        enc.seal_detached(&mut len, &mut tag).unwrap();
+        let mut len_rec = len.to_vec();
+        len_rec.extend_from_slice(&tag);
+        let mut opener = ss::Opener::new(Dispatch::by_name("aes-256-gcm", &subkey).unwrap());
+        assert!(opener.payload_len(&len_rec).is_err());
+
+        // The largest in-boundary length still parses.
+        let mut enc = Dispatch::by_name("aes-256-gcm", &subkey).unwrap();
+        let mut len = (ss::MAX_CHUNK as u16).to_be_bytes();
+        let mut tag = [0u8; 16];
+        enc.seal_detached(&mut len, &mut tag).unwrap();
+        let mut len_rec = len.to_vec();
+        len_rec.extend_from_slice(&tag);
+        let mut opener = ss::Opener::new(Dispatch::by_name("aes-256-gcm", &subkey).unwrap());
+        assert_eq!(
+            opener.payload_len(&len_rec).unwrap(),
+            ss::Record::Payload(ss::MAX_CHUNK)
+        );
+    }
+
     #[test]
     fn a_wrong_password_cannot_decrypt() {
         let right = ss::subkey(&ss::evp_bytes_to_key(b"right", 32), &[0u8; 32], 32).unwrap();
@@ -1669,10 +1766,26 @@ mod tests {
         fn cpu_seconds() -> f64 {
             use windows_sys::Win32::Foundation::FILETIME;
             use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-            let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let zero = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
             let (mut created, mut ended, mut kernel, mut user) = (zero, zero, zero, zero);
-            let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut ended, &mut kernel, &mut user) };
-            assert_ne!(ok, 0, "GetProcessTimes: {}", std::io::Error::last_os_error());
+            let ok = unsafe {
+                GetProcessTimes(
+                    GetCurrentProcess(),
+                    &mut created,
+                    &mut ended,
+                    &mut kernel,
+                    &mut user,
+                )
+            };
+            assert_ne!(
+                ok,
+                0,
+                "GetProcessTimes: {}",
+                std::io::Error::last_os_error()
+            );
             let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
             (ticks(kernel) + ticks(user)) as f64 / 10_000_000.0
         }
@@ -1718,14 +1831,22 @@ mod tests {
             let rows: [(&str, fn(&[u8]) -> Result<Box<dyn Aead>, String>, bool); 6] = [
                 ("shipped    aes-256-gcm reuse", aes256gcm_new, false),
                 ("shipped    aes-256-gcm per-record", aes256gcm_new, true),
-                ("rustcrypto aes-256-gcm reuse", rustcrypto::Aes256GcmCipher::new, false),
+                (
+                    "rustcrypto aes-256-gcm reuse",
+                    rustcrypto::Aes256GcmCipher::new,
+                    false,
+                ),
                 (
                     "rustcrypto aes-256-gcm per-record",
                     rustcrypto::Aes256GcmCipher::new,
                     true,
                 ),
                 ("shipped    chacha20    reuse", chacha20_new, false),
-                ("rustcrypto chacha20    reuse", rustcrypto::ChaCha20Cipher::new, false),
+                (
+                    "rustcrypto chacha20    reuse",
+                    rustcrypto::ChaCha20Cipher::new,
+                    false,
+                ),
             ];
             for (name, ctor, rebuild) in rows {
                 let Ok(cipher) = ctor(&key) else { continue };

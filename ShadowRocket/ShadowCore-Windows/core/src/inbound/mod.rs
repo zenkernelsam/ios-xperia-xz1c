@@ -4,13 +4,18 @@
 pub mod http;
 pub mod socks5;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, Datagrams};
 use crate::io_util::{pipe, poll_pipe, Conn, Stream};
+use crate::poller::{self, PollFd, POLLIN};
 #[cfg(unix)]
 use crate::relay_pool;
-use std::net::{TcpListener, TcpStream};
+use crate::socks::{decode_addr, encode_addr_parts};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub enum Mode {
@@ -19,23 +24,176 @@ pub enum Mode {
     Mixed,
 }
 
-type Handshake = fn(&mut Conn) -> Result<String, String>;
+/// Bound on the client while it is still handshaking: a connection that opens
+/// and then says nothing must not hold its thread forever. The bound lifts
+/// once the request is parsed and the relay takes over.
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(30);
 
-pub fn serve(listener: TcpListener, backend: Arc<dyn Backend>, mode: Mode) {
+/// A parsed inbound request: the target the client asked for, plus which
+/// protocol's reply shape to use once the dial answers.
+pub struct Request {
+    /// `host:port` as the backends expect it.
+    pub target: String,
+    reply: Reply,
+}
+
+/// The answer shape a parsed request expects.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Reply {
+    Socks5,
+    Socks5Udp,
+    HttpConnect,
+}
+
+impl Request {
+    pub(crate) fn socks5(target: String) -> Request {
+        Request {
+            target,
+            reply: Reply::Socks5,
+        }
+    }
+
+    /// UDP ASSOCIATE: `target` is the client's hint address, kept for the
+    /// log; the association binds its own socket and never dials it.
+    pub(crate) fn socks5_udp(target: String) -> Request {
+        Request {
+            target,
+            reply: Reply::Socks5Udp,
+        }
+    }
+
+    pub(crate) fn http(target: String) -> Request {
+        Request {
+            target,
+            reply: Reply::HttpConnect,
+        }
+    }
+
+    /// Report success to the client. Sent only once the far side answered:
+    /// a node that never connected must surface as a refusal, not as a
+    /// 200/0x00 followed by silence. The original sends these from
+    /// `sendPendingData`, i.e. after the upstream connected.
+    fn accept(&self, c: &mut Conn) -> std::io::Result<()> {
+        match self.reply {
+            // [ver, rep=0, rsv, atyp, bnd.addr, bnd.port]: the original fills
+            // BND from the socket's localAddress - the endpoint the client
+            // reached us on.
+            Reply::Socks5 | Reply::Socks5Udp => {
+                let mut rep = [0u8; 22];
+                let n = match c.local_addr() {
+                    Ok(std::net::SocketAddr::V4(a)) => {
+                        rep[3] = 0x01;
+                        rep[4..8].copy_from_slice(&a.ip().octets());
+                        rep[8..10].copy_from_slice(&a.port().to_be_bytes());
+                        10
+                    }
+                    Ok(std::net::SocketAddr::V6(a)) => {
+                        rep[3] = 0x04;
+                        rep[4..20].copy_from_slice(&a.ip().octets());
+                        rep[20..22].copy_from_slice(&a.port().to_be_bytes());
+                        22
+                    }
+                    Err(_) => {
+                        rep[3] = 0x01;
+                        rep[8..10].copy_from_slice(&0u16.to_be_bytes());
+                        10
+                    }
+                };
+                rep[0] = 0x05;
+                c.write_all(&rep[..n])
+            }
+            Reply::HttpConnect => c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n"),
+        }
+    }
+
+    /// The protocol's refusal, sent when the dial failed so the client can
+    /// report the real cause instead of an abrupt close. The original's
+    /// `sendCloseMessage` answers 0x01 for SOCKS5 and 503 for HTTP - any
+    /// connect failure is the same generic status to the client.
+    fn refuse(&self, c: &mut Conn) {
+        match self.reply {
+            Reply::Socks5 | Reply::Socks5Udp => {
+                let _ = c.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+            }
+            Reply::HttpConnect => {
+                let _ = c.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    }
+}
+
+type Handshake = fn(&mut Conn) -> Result<Request, String>;
+
+/// What a proxy stream needs to answer a rule question the way
+/// `lookupWithPendingData:result:` asks it: the manager, a resolver for the
+/// `needsResolve` detour `asyncLookupHost:` takes, the backend a DIRECT
+/// answer is carried on, and the fake-IP pool the associate path reverse-
+/// looks-up names through — `DLWDNSContext sharedInstance`, shared with the
+/// tunnel's DNS hijack when one runs.
+pub struct Consult {
+    pub rules: Arc<crate::rules::Rules>,
+    pub resolver: Option<std::sync::Mutex<crate::dns_tunnel::Resolver>>,
+    pub direct: Option<Arc<dyn Backend>>,
+    pub pool: Option<crate::udp_entry::SharedPool>,
+    started: std::time::Instant,
+}
+
+impl Consult {
+    pub fn new(
+        rules: Arc<crate::rules::Rules>,
+        resolver: Option<crate::dns_tunnel::Resolver>,
+        direct: Option<Arc<dyn Backend>>,
+    ) -> Consult {
+        Consult {
+            rules,
+            resolver: resolver.map(std::sync::Mutex::new),
+            direct,
+            pool: None,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// Wire the shared fake-IP pool (`DLWDNSContext sharedInstance`).
+    pub fn with_pool(mut self, pool: crate::udp_entry::SharedPool) -> Consult {
+        self.pool = Some(pool);
+        self
+    }
+
+    fn now(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+}
+
+pub fn serve(
+    listener: TcpListener,
+    backend: Arc<dyn Backend>,
+    mode: Mode,
+    consult: Option<Arc<Consult>>,
+) {
     for conn in listener.incoming() {
         let c = match conn {
             Ok(c) => c,
             Err(_) => continue,
         };
         let backend = Arc::clone(&backend);
+        let consult = consult.clone();
         thread::spawn(move || {
-            let _ = handle(c, backend, mode);
+            let _ = handle(c, backend, mode, consult);
         });
     }
 }
 
-fn handle(c: TcpStream, backend: Arc<dyn Backend>, mode: Mode) -> std::io::Result<()> {
+fn handle(
+    c: TcpStream,
+    backend: Arc<dyn Backend>,
+    mode: Mode,
+    consult: Option<Arc<Consult>>,
+) -> std::io::Result<()> {
     c.set_nodelay(true).ok();
+    c.set_read_timeout(Some(HANDSHAKE_WAIT)).ok();
+    c.set_write_timeout(Some(HANDSHAKE_WAIT)).ok();
     let (mut conn, hs) = match mode {
         // Sniff the first byte: 0x05 is SOCKS5, anything else goes to HTTP.
         Mode::Mixed => {
@@ -49,21 +207,627 @@ fn handle(c: TcpStream, backend: Arc<dyn Backend>, mode: Mode) -> std::io::Resul
         Mode::Socks5 => (Conn::new(c, None), socks5::handshake as Handshake),
         Mode::Http => (Conn::new(c, None), http::handshake as Handshake),
     };
-    let target = match hs(&mut conn) {
-        Ok(t) => t,
+    let req = match hs(&mut conn) {
+        Ok(r) => r,
         Err(_) => return Ok(()),
     };
-    match backend.dial(&target) {
-        Ok(remote) => {
-            let client = conn.into_stream();
-            if let Err(e) = relay(client, remote) {
-                eprintln!("[shadowcore] {} cannot relay {target}: {e}", backend.name());
+    if req.reply == Reply::Socks5Udp {
+        // The association owns this connection's thread until the client
+        // closes; the TCP side carries no further data.
+        return udp_associate(&mut conn, &backend, &req, consult);
+    }
+    // `lookupWithPendingData:result:` — the rule question is asked about the
+    // name; a `needsResolve` answer sends it through the resolver and the
+    // question is asked again by address, and the settled answer picks the
+    // carrier before anything is dialled.
+    let mut carrier = Arc::clone(&backend);
+    let mut was_direct = false;
+    let mut final_rule = false;
+    if let Some(consult) = &consult {
+        match decide(&req.target, consult) {
+            Pick::Reject { silent } => {
+                if !silent {
+                    // `rejectNoneData`: an HTTP 404 the original writes to
+                    // whatever asked, SOCKS5 included.
+                    let _ = conn.write_all(http_response(404).as_bytes());
+                } else {
+                    // REJECT-DROP answers with nothing and keeps reading -
+                    // the client's data is swallowed until it gives up.
+                    let mut sink = [0u8; 4096];
+                    loop {
+                        match conn.read(&mut sink) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Pick::Direct { backend, is_final } => {
+                carrier = backend;
+                was_direct = true;
+                final_rule = is_final;
+            }
+            Pick::Proxy => {}
+        }
+    }
+    let remote = match carrier.dial(&req.target) {
+        Ok(remote) => Some(remote),
+        Err(e) => {
+            // `switchToProxyWithHost:port:state:0` — a dial whose *lookup*
+            // failed answers `dns-direct-fallback-proxy` by adopting the
+            // FINAL rule: when that settles to a proxy the name rides the
+            // backend and resolves remotely; anything else closes. A refused
+            // or timed-out connect is not a lookup failure - the name is
+            // probed once more through the resolver the match used (or the
+            // system resolver when none is wired) to tell the two apart.
+            let (host, _) = split_target(&req.target);
+            let target_is_name = host.parse::<std::net::IpAddr>().is_err();
+            let fallback = consult
+                .filter(|_| was_direct && target_is_name)
+                .filter(|c| c.rules.dns_direct_fallback_proxy)
+                .and_then(|c| {
+                    let resolves = match &c.resolver {
+                        Some(r) => r
+                            .lock()
+                            .ok()
+                            .and_then(|mut r| r.resolve(host, crate::dns::TYPE_A, c.now()).ok())
+                            .is_some_and(|resp| !resp.addresses().is_empty()),
+                        None => {
+                            use std::net::ToSocketAddrs;
+                            format!("{host}:0").to_socket_addrs().is_ok()
+                        }
+                    };
+                    if resolves || final_rule {
+                        return None;
+                    }
+                    let mut f = c.rules.rule_of_final();
+                    let bound = f
+                        .name
+                        .as_deref()
+                        .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
+                    c.rules.settle(&mut f, bound);
+                    f.is_vpn().then_some(())
+                });
+            match fallback {
+                Some(()) => match backend.dial(&req.target) {
+                    Ok(remote) => {
+                        eprintln!("[shadowcore] resolve {host} failed and use proxy");
+                        Some(remote)
+                    }
+                    Err(e) => {
+                        req.refuse(&mut conn);
+                        eprintln!(
+                            "[shadowcore] dial {} via {} failed: {e}",
+                            req.target,
+                            backend.name()
+                        );
+                        None
+                    }
+                },
+                None => {
+                    req.refuse(&mut conn);
+                    eprintln!(
+                        "[shadowcore] dial {} via {} failed: {e}",
+                        req.target,
+                        carrier.name()
+                    );
+                    None
+                }
             }
         }
-        Err(e) => eprintln!(
-            "[shadowcore] dial {target} via {} failed: {e}",
-            backend.name()
-        ),
+    };
+    let Some(remote) = remote else { return Ok(()) };
+    // Only now is success reported: the client learns the answer the
+    // node gave, not the answer we hoped for. The handshake bound is
+    // lifted before the relay owns the socket.
+    let _ = conn.clear_timeouts();
+    if req.accept(&mut conn).is_err() {
+        return Ok(());
+    }
+    let client = conn.into_stream();
+    if let Err(e) = relay(client, remote) {
+        eprintln!(
+            "[shadowcore] {} cannot relay {}: {e}",
+            backend.name(),
+            req.target
+        );
+    }
+    Ok(())
+}
+
+/// The carrier a rule decision picks for a request.
+enum Pick {
+    /// REJECT - `silent` is the drop subtype's nothing-back shape.
+    Reject { silent: bool },
+    /// DIRECT - carried by the consult's direct backend when one is wired.
+    /// `is_final` is the answer's `isFinalRule`: the dns-direct-fallback
+    /// consult keeps a final answer rather than asking `ruleOfFinal` again.
+    Direct {
+        backend: Arc<dyn Backend>,
+        is_final: bool,
+    },
+    /// Everything else - the configured backend.
+    Proxy,
+}
+
+/// `lookupWithPendingData:result:` reduced to the fields a socket request
+/// carries: a name, or an address, plus a port.
+fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
+    let rules = &consult.rules;
+    let (host, port) = split_target(target);
+    let literal = host.parse::<std::net::IpAddr>().ok();
+    let literal_s = literal.as_ref().map(|ip| ip.to_string());
+    let mut d = rules.routing_rule_of_domain_ip_port(
+        if literal.is_none() { Some(host) } else { None },
+        literal_s.as_deref(),
+        port,
+    );
+    // `needsResolve`: `asyncLookupHost:` resolves the name, then the question
+    // is asked again as `routingRuleOfIp:resolved:YES`. A failed attempt still
+    // marks the answer resolved - a proxy carries the name regardless, and a
+    // direct one fails at dial exactly where `lookupHost:` fails.
+    let mut resolved_ip = literal_s.clone();
+    if d.needs_resolve() && literal.is_none() {
+        let answer = consult.resolver.as_ref().and_then(|r| {
+            r.lock().ok().and_then(|mut resolver| {
+                resolver
+                    .resolve(host, crate::dns::TYPE_A, consult.now())
+                    .ok()
+                    .and_then(|resp| resp.addresses().first().copied())
+            })
+        });
+        match answer {
+            Some(ip) => {
+                resolved_ip = Some(ip.to_string());
+                let mut r = rules.routing_rule_of_ip_resolved_port(&ip.to_string(), true, port);
+                r.mark_resolved();
+                d = r;
+            }
+            None => d.mark_resolved(),
+        }
+    }
+    // `asyncMatchRuleWithResult:` — the logical layer runs against the meta
+    // the request carried, skipped for routing-mode and url-rule answers. A
+    // needs-resolve leaf takes the same resolver detour the base consult did,
+    // and `destIP` carries whatever the resolution landed.
+    if !d.is_routing_rule() && !d.is_url_rule() {
+        let mut meta = crate::rules::Meta {
+            domain: if literal.is_none() {
+                Some(host.to_string())
+            } else {
+                None
+            },
+            host: Some(host.to_string()),
+            dest_ip: resolved_ip,
+            port,
+            protocol: Some("TCP".to_string()),
+            ..Default::default()
+        };
+        rules.match_logical(&mut meta, &mut d, &mut |m| {
+            m.final_host().and_then(|h| {
+                consult.resolver.as_ref().and_then(|r| {
+                    r.lock().ok().and_then(|mut resolver| {
+                        resolver
+                            .resolve(h, crate::dns::TYPE_A, consult.now())
+                            .ok()
+                            .and_then(|resp| resp.addresses().first().copied())
+                            .map(|ip| ip.to_string())
+                    })
+                })
+            })
+        });
+    }
+    // `maybeVpnWithHost:` - the single configured backend claims PROXY and
+    // unnamed vpn policies; anything else shadows the way the original's
+    // missing server does.
+    let bound = d
+        .name
+        .as_deref()
+        .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
+    rules.settle(&mut d, bound);
+    if d.is_reject() {
+        return Pick::Reject {
+            silent: d.is_reject_drop(),
+        };
+    }
+    if d.is_direct() {
+        if let Some(direct) = &consult.direct {
+            return Pick::Direct {
+                backend: Arc::clone(direct),
+                is_final: d.is_final_rule(),
+            };
+        }
+    }
+    Pick::Proxy
+}
+
+/// `-[NSString isFakeIp]`'s parse: a v4 literal, or a v6 whose first eight
+/// bytes are zero and bytes 8-11 spell one of the two mapped forms the
+/// binary accepts (`00 00 FF FF` — the standard `::ffff:` mapping — or its
+/// `FF FF 00 00` variant). The answer is the v4 tail the pool can test.
+fn fake_v4_of(host: &str) -> Option<Ipv4Addr> {
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        return Some(v4);
+    }
+    let v6: std::net::Ipv6Addr = host.parse().ok()?;
+    let oct = v6.octets();
+    if oct[..8] != [0; 8] {
+        return None;
+    }
+    if oct[8..12] != [0, 0, 0xFF, 0xFF] && oct[8..12] != [0xFF, 0xFF, 0, 0] {
+        return None;
+    }
+    Some(Ipv4Addr::new(oct[12], oct[13], oct[14], oct[15]))
+}
+
+/// `host:port` with the brackets an IPv6 literal wears.
+fn split_target(target: &str) -> (&str, u16) {
+    let (host, port) = target.rsplit_once(':').unwrap_or((target, "0"));
+    (
+        host.trim_matches(|c| c == '[' || c == ']'),
+        port.parse().unwrap_or(0),
+    )
+}
+
+/// `httpResponseWithCode:contentType:body:contentLength:` reduced to the one
+/// shape a reject writes: a 404 with no body and the html content type, Date
+/// in the GMT form the original formats.
+fn http_response(code: u16) -> String {
+    let reason = match code {
+        404 => "404 Not Found",
+        405 => "405 Not Allowed",
+        _ => "200 OK",
+    };
+    format!(
+        "HTTP/1.1 {reason}\r\nContent-Length: 0\r\nContent-Type: text/html; charset=UTF-8\r\nDate: {}\r\nConnection: close\r\n\r\n",
+        http_date()
+    )
+}
+
+/// RFC 1123 GMT date (`Mon, 21 Sep 2026 10:00:00 GMT`) from the system clock -
+/// the form `httpResponseWithCode:` writes, computed without a date library.
+fn http_date() -> String {
+    const WDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = secs / 86400;
+    let tod = secs % 86400;
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!(
+        "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
+        WDAYS[(days % 7) as usize],
+        day,
+        MONTHS[(month - 1) as usize],
+        year,
+        tod / 3600,
+        tod % 3600 / 60,
+        tod % 60
+    )
+}
+
+/// UDP ASSOCIATE (cmd 0x03): bind a datagram socket for the client, answer
+/// with its endpoint, then move datagrams between it and one backend channel
+/// per destination - the original's `relaySockets` map, keyed `host:port`.
+///
+/// The association lives while the TCP connection does (a client close ends
+/// it). The first datagram's source becomes the one client address, and
+/// foreign senders are dropped: that is `udpSocket:didReceiveData:`'s
+/// `socks5Address` learning plus its "receive data error address" drop.
+///
+/// Per new destination the original runs the rule question —
+/// `socks5LookupHost:port:type:data:` consults `routingRuleOfDomain:port:`
+/// (ATYP 3) or `routingRuleOfHost:port:` (literal, or a name recovered from
+/// a fake address) and settles with `maybeVpnWithHost:`; a reject drops the
+/// datagram silently, a `needsResolve` takes the DNS detour, and
+/// `socks5SendHost:` opens a `DLWRelaySocket` on the result's server — nil
+/// for DIRECT, and nil too when the vpn server cannot relay
+/// (`supportsFinalRelay`), which is a per-destination direct fallback rather
+/// than a refused association.
+fn udp_associate(
+    conn: &mut Conn,
+    backend: &Arc<dyn Backend>,
+    req: &Request,
+    consult: Option<Arc<Consult>>,
+) -> std::io::Result<()> {
+    // `socks5RelayWithRequest:` binds and accepts unconditionally — a UDP-
+    // incapable backend is handled per destination, where the socket the
+    // flow gets is simply a direct one.
+    // The reply's BND.ADDR is the TCP socket's local address, BND.PORT the
+    // UDP socket's - what `socks5RelayWithRequest:` builds from
+    // `localAddress` + `udpSocket.localPort`.
+    let local_ip = conn.local_addr()?.ip();
+    let udp = match UdpSocket::bind((local_ip, 0)) {
+        Ok(u) => u,
+        Err(e) => {
+            req.refuse(conn);
+            return Err(e);
+        }
+    };
+    udp.set_nonblocking(true)?;
+    let udp_port = udp.local_addr()?.port();
+    let mut rep = Vec::with_capacity(24);
+    rep.extend_from_slice(&[0x05, 0x00, 0x00]);
+    match local_ip {
+        IpAddr::V4(a) => {
+            rep.push(1);
+            rep.extend_from_slice(&a.octets());
+        }
+        IpAddr::V6(a) => {
+            rep.push(4);
+            rep.extend_from_slice(&a.octets());
+        }
+    }
+    rep.extend_from_slice(&udp_port.to_be_bytes());
+    conn.write_all(&rep)?;
+    conn.flush()?;
+    // The handshake bound is spent; the poll loop owns both sockets now.
+    let _ = conn.clear_timeouts();
+    conn.set_nonblocking(true)?;
+
+    /// One destination's channel plus its reply header, precomputed.
+    struct Relay {
+        chan: Box<dyn Datagrams>,
+        /// `[00 00 00 atyp addr port]` prepended to replies: the original
+        /// rebuilds it from the relay's key (`socketId`), not from the
+        /// packet, so it is fixed when the channel opens.
+        header: Vec<u8>,
+        last: Instant,
+    }
+    /// A runaway client cannot grow the destination map without bound.
+    const MAX_RELAYS: usize = 512;
+    /// A silent channel is dropped; a fresh packet re-dials it.
+    const IDLE: Duration = Duration::from_secs(180);
+    /// The poll timeout doubles as the idle-sweep cadence.
+    const SWEEP_MS: i32 = 30_000;
+
+    let mut client: Option<SocketAddr> = None;
+    let mut relays: HashMap<(String, u16), Relay> = HashMap::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        // [client udp, tcp, one per relay channel] - rebuilt each pass as
+        // destinations appear and idle out.
+        let mut keys: Vec<(String, u16)> = Vec::with_capacity(relays.len());
+        let mut fds: Vec<PollFd> = Vec::with_capacity(2 + relays.len());
+        fds.push(PollFd::new(poller::socket(&udp), POLLIN));
+        let tcp_fd = conn.poll_socket().unwrap_or(poller::INVALID_SOCKET);
+        fds.push(PollFd::new(tcp_fd, POLLIN));
+        for (k, r) in relays.iter() {
+            let Some(fd) = r.chan.poll_socket() else {
+                continue;
+            };
+            keys.push(k.clone());
+            fds.push(PollFd::new(fd, POLLIN));
+        }
+        poller::poll(&mut fds, SWEEP_MS)?;
+
+        // Any TCP event means either stray bytes (discarded) or the close
+        // that ends the association.
+        if fds[1].revents != 0 {
+            match conn.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+
+        // Client datagrams: learn the source once, drop other senders, parse
+        // the header at offset 3 (RSV/FRAG are not validated - they are not
+        // in the original either), forward the payload.
+        if fds[0].revents & POLLIN != 0 {
+            loop {
+                let (n, src) = match udp.recv_from(&mut buf) {
+                    Ok(v) => v,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Ok(()),
+                };
+                match client {
+                    None => client = Some(src),
+                    Some(known) if known != src => continue,
+                    _ => {}
+                }
+                if n < 4 {
+                    continue;
+                }
+                let Some((host, port, atyp, used)) = decode_addr(&buf[3..n]) else {
+                    continue;
+                };
+                // `host.isFakeIp` → `domainOfAddress:` — a fake address is
+                // replaced by the name it was assigned for; a pool member
+                // with no live mapping is an "invalid dummy ip" and earns
+                // the TCP-side status-2 `socks5Reject` (the datagram is
+                // dropped either way).
+                let mut host = host;
+                if let Some(consult) = &consult {
+                    if let Some(pool) = &consult.pool {
+                        if let Some(v4) = fake_v4_of(&host) {
+                            let guard = match pool.lock() {
+                                Ok(g) => g,
+                                Err(_) => continue,
+                            };
+                            if guard.contains(v4) {
+                                match guard.domain_of(v4, consult.now()) {
+                                    Some(name) => {
+                                        let name = name.to_string();
+                                        drop(guard);
+                                        host = name;
+                                    }
+                                    None => {
+                                        drop(guard);
+                                        // invalid dummy ip =>
+                                        // socks5ResponseConnectWithStatus:2
+                                        let _ = conn
+                                            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                                        let _ = conn.flush();
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let payload = buf[3 + used..n].to_vec();
+                let key = (host.clone(), port);
+                let now = Instant::now();
+                if let Some(r) = relays.get_mut(&key) {
+                    if r.chan.send(&payload).is_ok() {
+                        r.last = now;
+                    }
+                    continue;
+                }
+                if relays.len() >= MAX_RELAYS {
+                    continue;
+                }
+                // `socks5LookupHost:port:type:data:` — one rule consult per
+                // new destination key. ATYP 3 asks the domain question, a
+                // literal (or a name recovered from a fake address, whose
+                // type byte is unchanged) asks the host one. Reject drops
+                // silently; needsResolve on a name takes the DNS detour and
+                // the question is asked again by resolved address.
+                let mut want_proxy = true;
+                if let Some(consult) = &consult {
+                    let rules = &consult.rules;
+                    let mut d = if atyp == 3 {
+                        rules.routing_rule_of_domain_ip_port(Some(&host), None, port)
+                    } else {
+                        rules.routing_rule_of_host_port(&host, port)
+                    };
+                    let mut bound = d
+                        .name
+                        .as_deref()
+                        .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
+                    rules.settle(&mut d, bound);
+                    if d.is_reject() {
+                        continue;
+                    }
+                    // The DNS detour applies to whatever the consult returns:
+                    // a name is resolvable whether the client spelled it
+                    // ATYP 3 or a fake address recovered it; a literal is not.
+                    if d.needs_resolve() && host.parse::<IpAddr>().is_err() {
+                        let answer = consult.resolver.as_ref().and_then(|r| {
+                            r.lock().ok().and_then(|mut resolver| {
+                                resolver
+                                    .resolve(&host, crate::dns::TYPE_A, consult.now())
+                                    .ok()
+                                    .and_then(|resp| resp.addresses().first().copied())
+                            })
+                        });
+                        match answer {
+                            Some(ip) => {
+                                let mut r = rules.routing_rule_of_ip_resolved_port(
+                                    &ip.to_string(),
+                                    true,
+                                    port,
+                                );
+                                r.mark_resolved();
+                                d = r;
+                            }
+                            None => d.mark_resolved(),
+                        }
+                        bound = d
+                            .name
+                            .as_deref()
+                            .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
+                        rules.settle(&mut d, bound);
+                        if d.is_reject() {
+                            continue;
+                        }
+                    }
+                    want_proxy = !d.is_direct();
+                }
+                // A direct answer, or a vpn server that cannot relay
+                // (`supportsFinalRelay` -> nil server): the socket the flow
+                // gets is the direct one either way.
+                let carrier: Arc<dyn Backend> = if !want_proxy || !backend.udp_capable() {
+                    match consult.as_ref().and_then(|c| c.direct.clone()) {
+                        Some(direct) => direct,
+                        None => {
+                            match crate::backend::direct::new(&crate::backend::Server::default()) {
+                                Ok(direct) => Arc::from(direct),
+                                Err(_) => Arc::clone(backend),
+                            }
+                        }
+                    }
+                } else {
+                    Arc::clone(backend)
+                };
+                // quicMatched 0 — the associate path has no UDP-rule meta,
+                // so the binary's sniffer never runs here.
+                match carrier.dial_udp(&host, port, atyp, false) {
+                    Ok(mut chan) => {
+                        let _ = chan.send(&payload);
+                        let header = match encode_addr_parts(&host, port) {
+                            Ok(a) => {
+                                let mut h = vec![0, 0, 0];
+                                h.extend_from_slice(&a);
+                                h
+                            }
+                            Err(_) => continue,
+                        };
+                        relays.insert(
+                            key,
+                            Relay {
+                                chan,
+                                header,
+                                last: now,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[shadowcore] udp {} via {} failed: {e}",
+                            req.target,
+                            backend.name()
+                        );
+                    }
+                }
+            }
+        }
+
+        // Backend replies: wrap the payload in this destination's header and
+        // return it to the one client address (`relaySocket:didReceiveData:`).
+        for i in 2..fds.len() {
+            if fds[i].revents & POLLIN == 0 {
+                continue;
+            }
+            let Some(r) = relays.get_mut(&keys[i - 2]) else {
+                continue;
+            };
+            loop {
+                match r.chan.recv(&mut buf) {
+                    Ok(n) => {
+                        r.last = Instant::now();
+                        if let Some(c) = client {
+                            let mut out = Vec::with_capacity(r.header.len() + n);
+                            out.extend_from_slice(&r.header);
+                            out.extend_from_slice(&buf[..n]);
+                            let _ = udp.send_to(&out, c);
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        relays.retain(|_, r| r.last.elapsed() < IDLE);
     }
     Ok(())
 }
@@ -102,4 +866,1016 @@ fn relay(client: Box<dyn Stream>, remote: Box<dyn Stream>) -> Result<(), String>
     }
     pipe(client, remote);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io_util::TcpStreamBox;
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    /// A backend that ignores the requested target and dials a fixed local
+    /// address - an echo server the relay can be checked against.
+    struct DialTo(std::net::SocketAddr);
+    impl Backend for DialTo {
+        fn name(&self) -> &str {
+            "dial-to"
+        }
+        fn dial(&self, _: &str) -> std::io::Result<Box<dyn Stream>> {
+            Ok(Box::new(TcpStreamBox(TcpStream::connect(self.0)?)))
+        }
+    }
+
+    /// A backend whose dial always fails, so the refusal path is observable.
+    struct Refuse;
+    impl Backend for Refuse {
+        fn name(&self) -> &str {
+            "refuse"
+        }
+        fn dial(&self, _: &str) -> std::io::Result<Box<dyn Stream>> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "no node",
+            ))
+        }
+    }
+
+    fn echo_server() -> std::net::SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut s) = c else { break };
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 4096];
+                    loop {
+                        match s.read(&mut b) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&b[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        let c = TcpStream::connect(a).unwrap();
+        let (s, _) = l.accept().unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        (c, s)
+    }
+
+    /// A client that does not offer no-auth gets 0xff, not a claimed method.
+    #[test]
+    fn socks5_refuses_a_client_without_no_auth() {
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None));
+        c.write_all(&[0x05, 0x01, 0x02]).unwrap(); // offers only user/pass
+        let mut reply = [0u8; 2];
+        c.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [0x05, 0xff], "must refuse, not pick a method");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// The request reply must carry the dial's result: the original's
+    /// `sendCloseMessage` answers 0x01 (general failure) for a refused node,
+    /// not 0x00 "succeeded".
+    #[test]
+    fn socks5_reports_the_dial_result_not_a_premature_success() {
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None));
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut r = [0u8; 2];
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r, [0x05, 0x00]);
+        // CONNECT 1.2.3.4:80
+        c.write_all(&[0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0, 80])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[0], 0x05);
+        assert_eq!(rep[1], 0x01, "a refused dial must not claim success");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// Success arrives only after the dial, and then the path relays.
+    #[test]
+    fn socks5_success_waits_for_the_dial_then_relays() {
+        let echo = echo_server();
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None));
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut r = [0u8; 2];
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r, [0x05, 0x00]);
+        c.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..2], &[0x05, 0x00], "success after the dial");
+        c.write_all(b"ping").unwrap();
+        let mut p = [0u8; 4];
+        c.read_exact(&mut p).unwrap();
+        assert_eq!(&p, b"ping", "the accepted request must relay");
+        drop(c);
+        let _ = h.join();
+    }
+
+    /// A CONNECT whose target cannot be reached answers 503, not 200 - the
+    /// exact reply the original's `sendCloseMessage` writes.
+    #[test]
+    fn http_connect_reports_503_when_the_dial_fails() {
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None));
+        c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "got: {text}"
+        );
+        h.join().unwrap().unwrap();
+    }
+
+    /// And on success the 200 is followed by a live relay.
+    #[test]
+    fn http_connect_answers_200_then_relays() {
+        let echo = echo_server();
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Http, None));
+        c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 512];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c.read(&mut buf).unwrap();
+            assert!(n > 0, "connection closed before the 200");
+            resp.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200"), "got: {text}");
+        c.write_all(b"ping").unwrap();
+        let mut p = [0u8; 4];
+        c.read_exact(&mut p).unwrap();
+        assert_eq!(&p, b"ping");
+        drop(c);
+        let _ = h.join();
+    }
+
+    /// A header block that never terminates cannot grow the read queue
+    /// without bound; the connection is refused rather than parked.
+    #[test]
+    fn a_connect_header_past_the_bound_is_refused() {
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None));
+        c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n")
+            .unwrap();
+        // One header line far beyond the bound, no terminator in sight.
+        c.write_all(&vec![b'a'; 80 * 1024]).unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut resp = Vec::new();
+        let _ = c.read_to_end(&mut resp);
+        assert!(
+            resp.is_empty(),
+            "an unbounded header must be refused, got: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        h.join().unwrap().ok();
+    }
+
+    /// F09: the wire owes nobody one-read-per-phase. A greeting and request
+    /// dribbled in mid-field must parse exactly like a contiguous one.
+    #[test]
+    fn socks5_parses_a_handshake_split_mid_field() {
+        let echo = echo_server();
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None));
+        for b in [0x05u8, 0x01, 0x00] {
+            c.write_all(&[b]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut r = [0u8; 2];
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r, [0x05, 0x00]);
+        // The CONNECT request splits inside the address field.
+        let req = [0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80];
+        c.write_all(&req[..4]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        c.write_all(&req[4..]).unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..2], &[0x05, 0x00]);
+        c.write_all(b"split-ok").unwrap();
+        let mut p = [0u8; 8];
+        c.read_exact(&mut p).unwrap();
+        assert_eq!(&p, b"split-ok");
+        drop(c);
+        let _ = h.join();
+    }
+
+    /// F09: a pipelined client writes greeting, request and first payload in
+    /// one segment. The handshake must not eat the payload - the bytes
+    /// read-ahead during parsing are replayed into the relay.
+    #[test]
+    fn socks5_replays_payload_sent_with_the_request() {
+        let echo = echo_server();
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None));
+        let mut wire = vec![
+            0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80,
+        ];
+        wire.extend_from_slice(b"early-bird");
+        c.write_all(&wire).unwrap();
+        let mut rep = [0u8; 12]; // 2-byte greeting + 10-byte connect reply
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..2], &[0x05, 0x00]);
+        assert_eq!(rep[3], 0x00, "connect succeeded");
+        let mut p = [0u8; 10];
+        c.read_exact(&mut p).unwrap();
+        assert_eq!(&p, b"early-bird", "pre-read payload must reach the relay");
+        drop(c);
+        let _ = h.join();
+    }
+
+    /// F09 (mixed listener): the protocol sniff is a peek - the byte that
+    /// picked the parser still belongs to the handshake, for both shapes.
+    #[test]
+    fn mixed_mode_sniffs_without_eating_the_first_byte() {
+        let echo = echo_server();
+        // SOCKS5 on a mixed listener: the peeked 0x05 must still reach the
+        // greeting parse, or the method count would be read as 0x01.
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Mixed, None));
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut r = [0u8; 2];
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r, [0x05, 0x00], "the sniffed 0x05 must reach the greeting");
+        c.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..2], &[0x05, 0x00]);
+        drop(c);
+        let _ = h.join();
+
+        // HTTP on the same listener: a leading 'C' picks the CONNECT parser.
+        let (mut c2, s2) = pair();
+        let h2 = thread::spawn(move || handle(s2, Arc::new(DialTo(echo)), Mode::Mixed, None));
+        c2.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 512];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c2.read(&mut buf).unwrap();
+            assert!(n > 0, "connection closed before the 200");
+            resp.extend_from_slice(&buf[..n]);
+        }
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
+        drop(c2);
+        let _ = h2.join();
+    }
+
+    fn udp_echo() -> UdpSocket {
+        let e = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv = e.try_clone().unwrap();
+        thread::spawn(move || {
+            let mut b = [0u8; 2048];
+            while let Ok((n, src)) = srv.recv_from(&mut b) {
+                if srv.send_to(&b[..n], src).is_err() {
+                    break;
+                }
+            }
+        });
+        e
+    }
+
+    fn socks5_greeting(c: &mut TcpStream) {
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut r = [0u8; 2];
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r, [0x05, 0x00]);
+    }
+
+    /// UDP ASSOCIATE end to end: the reply carries the bound UDP endpoint,
+    /// a `[00 00 00 ATYP dst]` datagram to it comes back wrapped in the
+    /// responder's address, and closing the TCP side ends the association.
+    #[test]
+    fn socks5_udp_associate_relays_a_datagram() {
+        let echo = udp_echo();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_ip: Vec<u8> = match echo_addr.ip() {
+            IpAddr::V4(a) => a.octets().to_vec(),
+            _ => panic!("v4 echo expected"),
+        };
+        let (mut c, s) = pair();
+        let backend = crate::backend::direct::new(&crate::backend::Server::default()).unwrap();
+        let h = thread::spawn(move || handle(s, Arc::from(backend), Mode::Socks5, None));
+
+        socks5_greeting(&mut c);
+        // ASSOCIATE with the conventional empty hint 0.0.0.0:0.
+        c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..4], &[0x05, 0x00, 0x00, 0x01], "associate refused");
+        let bnd = u16::from_be_bytes([rep[8], rep[9]]);
+        assert_ne!(bnd, 0, "the relay port must be bound");
+
+        let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
+        cu.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut pkt = vec![0, 0, 0, 1];
+        pkt.extend_from_slice(&echo_ip);
+        pkt.extend_from_slice(&echo_addr.port().to_be_bytes());
+        pkt.extend_from_slice(b"ping");
+        cu.send_to(&pkt, ("127.0.0.1", bnd)).unwrap();
+
+        let mut rb = [0u8; 512];
+        let (n, _) = cu.recv_from(&mut rb).unwrap();
+        // [00 00 00 01 <echo ip> <echo port>] + payload, header rebuilt from
+        // the relay's destination key.
+        assert_eq!(&rb[..3], &[0, 0, 0]);
+        assert_eq!(rb[3], 1);
+        assert_eq!(&rb[4..8], &echo_ip[..]);
+        assert_eq!(
+            u16::from_be_bytes([rb[8], rb[9]]),
+            echo_addr.port(),
+            "reply source must be the destination"
+        );
+        assert_eq!(&rb[10..n], b"ping");
+
+        // A foreign sender is dropped, not answered.
+        let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        stranger
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        let mut bad = vec![0, 0, 0, 1];
+        bad.extend_from_slice(&echo_ip);
+        bad.extend_from_slice(&echo_addr.port().to_be_bytes());
+        bad.extend_from_slice(b"spoof");
+        stranger.send_to(&bad, ("127.0.0.1", bnd)).unwrap();
+        let mut sb = [0u8; 64];
+        assert!(
+            stranger.recv_from(&mut sb).is_err(),
+            "a datagram from another address must be dropped"
+        );
+
+        // Closing the TCP side ends the association: the UDP port stops
+        // answering.
+        drop(c);
+        h.join().unwrap().unwrap();
+        cu.send_to(&pkt, ("127.0.0.1", bnd)).unwrap();
+        let mut zb = [0u8; 64];
+        assert!(
+            cu.recv_from(&mut zb).is_err(),
+            "the association should die with its TCP connection"
+        );
+    }
+
+    /// ASSOCIATE to a backend without a datagram path is still accepted —
+    /// `socks5RelayWithRequest:` has no capability check — and each
+    /// destination that would have ridden the proxy simply gets a direct
+    /// socket instead (`supportsFinalRelay` -> nil server).
+    #[test]
+    fn socks5_udp_associate_falls_back_to_direct_when_the_backend_cannot_relay() {
+        let echo = udp_echo();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_ip: Vec<u8> = match echo_addr.ip() {
+            IpAddr::V4(a) => a.octets().to_vec(),
+            _ => panic!("v4 echo expected"),
+        };
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None));
+        socks5_greeting(&mut c);
+        c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..4], &[0x05, 0x00, 0x00, 0x01], "associate accepted");
+        let bnd = u16::from_be_bytes([rep[8], rep[9]]);
+        assert_ne!(bnd, 0);
+
+        // The backend cannot relay (Refuse), so the datagram rides a direct
+        // socket — the echo still comes back.
+        let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
+        cu.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut pkt = vec![0, 0, 0, 1];
+        pkt.extend_from_slice(&echo_ip);
+        pkt.extend_from_slice(&echo_addr.port().to_be_bytes());
+        pkt.extend_from_slice(b"ping");
+        cu.send_to(&pkt, ("127.0.0.1", bnd)).unwrap();
+        let mut rb = [0u8; 512];
+        let (n, _) = cu.recv_from(&mut rb).unwrap();
+        assert_eq!(&rb[..3], &[0, 0, 0]);
+        assert_eq!(&rb[10..n], b"ping", "the direct fallback must relay");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A domain destination is carried to the backend unresolved: the dial
+    /// sees the name, not a local lookup result.
+    #[test]
+    fn socks5_udp_associate_carries_domains_to_the_backend() {
+        struct Rec(std::sync::Mutex<Vec<(String, u16)>>);
+        struct DomainBackend(Arc<Rec>);
+        impl Backend for DomainBackend {
+            fn name(&self) -> &str {
+                "domain"
+            }
+            fn dial(&self, _: &str) -> std::io::Result<Box<dyn Stream>> {
+                unreachable!()
+            }
+            fn udp_capable(&self) -> bool {
+                true
+            }
+            fn dial_udp(
+                &self,
+                host: &str,
+                port: u16,
+                _atyp: u8,
+                _quic_matched: bool,
+            ) -> std::io::Result<Box<dyn Datagrams>> {
+                self.0 .0.lock().unwrap().push((host.to_string(), port));
+                struct Silent;
+                impl Datagrams for Silent {
+                    fn send(&mut self, _: &[u8]) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                    fn recv(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                        Err(std::io::ErrorKind::WouldBlock.into())
+                    }
+                }
+                Ok(Box::new(Silent))
+            }
+        }
+        let seen = Arc::new(Rec(std::sync::Mutex::new(Vec::new())));
+        let (mut c, s) = pair();
+        let b = DomainBackend(Arc::clone(&seen));
+        let h = thread::spawn(move || handle(s, Arc::new(b), Mode::Socks5, None));
+        socks5_greeting(&mut c);
+        c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[1], 0x00);
+        let bnd = u16::from_be_bytes([rep[8], rep[9]]);
+        let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut pkt = vec![0, 0, 0, 3, 11];
+        pkt.extend_from_slice(b"example.com");
+        pkt.extend_from_slice(&53u16.to_be_bytes());
+        pkt.extend_from_slice(b"query");
+        cu.send_to(&pkt, ("127.0.0.1", bnd)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            {
+                let v = seen.0.lock().unwrap();
+                if !v.is_empty() {
+                    assert_eq!(v[0], ("example.com".to_string(), 53));
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "backend never saw the domain");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A UDP-capable backend that records every `(host, port, atyp)` it was
+    /// asked to relay, so the associate path's per-destination consult and
+    /// fake-IP recovery are observable. Replies never arrive (`poll_socket`
+    /// is absent, so the channel simply has nothing to say).
+    struct UdpTargets(Arc<std::sync::Mutex<Vec<(String, u16, u8)>>>);
+    impl Backend for UdpTargets {
+        fn name(&self) -> &str {
+            "udp-targets"
+        }
+        fn dial(&self, _: &str) -> std::io::Result<Box<dyn Stream>> {
+            unreachable!("the associate path only opens datagrams")
+        }
+        fn udp_capable(&self) -> bool {
+            true
+        }
+        fn dial_udp(
+            &self,
+            host: &str,
+            port: u16,
+            atyp: u8,
+            _quic_matched: bool,
+        ) -> std::io::Result<Box<dyn Datagrams>> {
+            self.0.lock().unwrap().push((host.to_string(), port, atyp));
+            struct Silent;
+            impl Datagrams for Silent {
+                fn send(&mut self, _: &[u8]) -> std::io::Result<()> {
+                    Ok(())
+                }
+                fn recv(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                }
+            }
+            Ok(Box::new(Silent))
+        }
+    }
+
+    /// SOCKS5 greeting + `UDP ASSOCIATE`, returning the bound relay port.
+    fn socks5_udp(c: &mut TcpStream) -> u16 {
+        socks5_greeting(c);
+        c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..4], &[0x05, 0x00, 0x00, 0x01], "associate accepted");
+        let bnd = u16::from_be_bytes([rep[8], rep[9]]);
+        assert_ne!(bnd, 0, "the relay port must be bound");
+        bnd
+    }
+
+    /// One `[00 00 00 ATYP dst port]` datagram to the associate's bound port.
+    /// `addr` is the encoded `ATYP | addr | port` tail.
+    fn udp_send(cu: &UdpSocket, bnd: u16, addr: &[u8], payload: &[u8]) {
+        let mut pkt = vec![0u8, 0, 0];
+        pkt.extend_from_slice(addr);
+        pkt.extend_from_slice(payload);
+        cu.send_to(&pkt, ("127.0.0.1", bnd)).unwrap();
+    }
+
+    /// A fake-IP pool in the shape `DLWDNSContext` shares it, with one name
+    /// assigned. TTL 3600 so a slow test machine cannot outlive the lease.
+    fn shared_pool(name: &str) -> (crate::udp_entry::SharedPool, Ipv4Addr) {
+        let pool: crate::udp_entry::SharedPool = Arc::new(std::sync::Mutex::new(
+            crate::fakeip::FakeIp::default_range().expect("the default range"),
+        ));
+        let addr = pool
+            .lock()
+            .unwrap()
+            .assign(name, 3600, 0)
+            .expect("the pool has room");
+        (pool, addr)
+    }
+
+    /// A consult wired to a shared pool (the `DLWDNSContext sharedInstance`
+    /// shape), no resolver or direct override.
+    fn consult_pool(text: &str, pool: crate::udp_entry::SharedPool) -> Arc<Consult> {
+        let rules = crate::rules::load(text).expect("rules");
+        Arc::new(Consult::new(Arc::new(rules), None, None).with_pool(pool))
+    }
+
+    /// Poll a recorder until it has `n` entries or the deadline passes.
+    fn recorded(
+        seen: &Arc<std::sync::Mutex<Vec<(String, u16, u8)>>>,
+        n: usize,
+    ) -> Vec<(String, u16, u8)> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let v = seen.lock().unwrap().clone();
+            if v.len() >= n || Instant::now() >= deadline {
+                return v;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// `host.isFakeIp` -> `domainOfAddress:` — a fake IPv4 destination is
+    /// replaced by the name the DNS hijack assigned it for, and *that* name
+    /// is what the rule consult and the backend dial see. The client's ATYP
+    /// byte is unchanged, so the consult is the host question rather than
+    /// the domain one.
+    #[test]
+    fn socks5_udp_associate_recovers_the_name_behind_a_fake_v4() {
+        let (pool, fake) = shared_pool("api.example");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = UdpTargets(Arc::clone(&seen));
+        let consult = consult_pool("FINAL,PROXY", pool);
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let bnd = socks5_udp(&mut c);
+
+        let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut addr = vec![1u8];
+        addr.extend_from_slice(&fake.octets());
+        addr.extend_from_slice(&443u16.to_be_bytes());
+        udp_send(&cu, bnd, &addr, b"ping");
+
+        assert_eq!(
+            recorded(&seen, 1),
+            vec![("api.example".to_string(), 443, 1u8)],
+            "the fake address becomes its name; the client's ATYP survives"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// The pseudo-IPv6 forms are fake addresses too: both the standard
+    /// `::ffff:` mapping and the binary's `ff ff 00 00` variant recover the
+    /// same name — and because the name keys the relay, both spellings share
+    /// one channel (one dial).
+    #[test]
+    fn socks5_udp_associate_recovers_pseudo_v6_forms_into_one_channel() {
+        let (pool, fake) = shared_pool("v6.example");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = UdpTargets(Arc::clone(&seen));
+        let consult = consult_pool("FINAL,PROXY", pool);
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let bnd = socks5_udp(&mut c);
+
+        let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // `::ffff:a.b.c.d` — oct[8..12] = 00 00 FF FF.
+        let mut mapped = vec![4u8];
+        mapped.extend_from_slice(&[0u8; 8]);
+        mapped.extend_from_slice(&[0, 0, 0xFF, 0xFF]);
+        mapped.extend_from_slice(&fake.octets());
+        mapped.extend_from_slice(&443u16.to_be_bytes());
+        udp_send(&cu, bnd, &mapped, b"one");
+        // `::ffff:0:hi:lo` — the `ff ff 00 00` variant `pseudo_v6` writes.
+        let mut variant = vec![4u8];
+        variant.extend_from_slice(&[0u8; 8]);
+        variant.extend_from_slice(&[0xFF, 0xFF, 0, 0]);
+        variant.extend_from_slice(&fake.octets());
+        variant.extend_from_slice(&443u16.to_be_bytes());
+        udp_send(&cu, bnd, &variant, b"two");
+
+        assert_eq!(
+            recorded(&seen, 1),
+            vec![("v6.example".to_string(), 443, 4u8)],
+            "both spellings recover the one name and share its channel"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A pool member with no live mapping is an "invalid dummy ip": the
+    /// datagram is dropped and the TCP side gets the status-2 reject.
+    #[test]
+    fn socks5_udp_associate_rejects_an_unmapped_pool_address() {
+        let (pool, _) = shared_pool("kept.example");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = UdpTargets(Arc::clone(&seen));
+        let consult = consult_pool("FINAL,PROXY", pool);
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let bnd = socks5_udp(&mut c);
+
+        // Inside 198.18.0.0/15 but never assigned.
+        let unmapped = Ipv4Addr::new(198, 18, 9, 9);
+        let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut addr = vec![1u8];
+        addr.extend_from_slice(&unmapped.octets());
+        addr.extend_from_slice(&443u16.to_be_bytes());
+        udp_send(&cu, bnd, &addr, b"ping");
+
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut rej = [0u8; 10];
+        c.read_exact(&mut rej).unwrap();
+        assert_eq!(
+            &rej[..4],
+            &[0x05, 0x02, 0x00, 0x01],
+            "an unmapped fake address earns the status-2 reject"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "and nothing was relayed");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A rule reject on the recovered name drops the datagram silently — the
+    /// association itself survives to serve the next destination.
+    #[test]
+    fn socks5_udp_associate_drops_a_rejected_destination() {
+        let (pool, fake) = shared_pool("bad.example");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = UdpTargets(Arc::clone(&seen));
+        let consult = consult_pool("DOMAIN,bad.example,REJECT\nFINAL,PROXY", pool);
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let bnd = socks5_udp(&mut c);
+
+        let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut addr = vec![1u8];
+        addr.extend_from_slice(&fake.octets());
+        addr.extend_from_slice(&443u16.to_be_bytes());
+        udp_send(&cu, bnd, &addr, b"drop me");
+
+        // Give the drop time to happen, then prove the association lives:
+        // a second destination still relays.
+        std::thread::sleep(Duration::from_millis(200));
+        let mut good = vec![3u8, 9];
+        good.extend_from_slice(b"ok.domain");
+        good.extend_from_slice(&53u16.to_be_bytes());
+        udp_send(&cu, bnd, &good, b"keep me");
+
+        assert_eq!(
+            recorded(&seen, 1),
+            vec![("ok.domain".to_string(), 53, 3u8)],
+            "the rejected destination never dials; the next one does"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A resolve-gated rule takes the DNS detour on the associate path too:
+    /// `socks5LookupHost:` resolves the name and asks the question again by
+    /// address, which flips this FINAL,DIRECT to the CIDR's PROXY.
+    #[test]
+    fn socks5_udp_associate_reconsults_after_the_dns_detour() {
+        let (dns_at, dns_h) = dns_stub([203, 0, 113, 7]);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = UdpTargets(Arc::clone(&seen));
+        let rules =
+            crate::rules::load("IP-CIDR,203.0.113.7/32,PROXY\nFINAL,DIRECT").expect("rules");
+        let resolver = {
+            let mut ups = crate::dns_tunnel::Upstreams::new();
+            ups.push(
+                crate::dns_tunnel::Pool::System,
+                crate::dns_server::DnsServer::udp(dns_at),
+            );
+            crate::dns_tunnel::Resolver::new(ups)
+        };
+        let consult = Arc::new(Consult::new(Arc::new(rules), Some(resolver), None));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let bnd = socks5_udp(&mut c);
+
+        let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut addr = vec![3u8, 16];
+        addr.extend_from_slice(b"resolved.example");
+        addr.extend_from_slice(&443u16.to_be_bytes());
+        udp_send(&cu, bnd, &addr, b"query");
+
+        assert_eq!(
+            recorded(&seen, 1),
+            vec![("resolved.example".to_string(), 443, 3u8)],
+            "the resolved IP hit the CIDR: PROXY carries the name"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        dns_h.join().unwrap();
+    }
+
+    /// A backend that records every target it was asked for, so which carrier
+    /// a rule decision took can be read back.
+    struct Targets(Arc<std::sync::Mutex<Vec<String>>>);
+    impl Backend for Targets {
+        fn name(&self) -> &str {
+            "targets"
+        }
+        fn dial(&self, target: &str) -> std::io::Result<Box<dyn Stream>> {
+            self.0.lock().unwrap().push(target.to_string());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "no upstream",
+            ))
+        }
+    }
+
+    fn consult(
+        text: &str,
+        resolver: Option<SocketAddr>,
+        direct: Option<Arc<dyn Backend>>,
+    ) -> Arc<Consult> {
+        let rules = crate::rules::load(text).expect("rules");
+        let resolver = resolver.map(|server| {
+            let mut ups = crate::dns_tunnel::Upstreams::new();
+            ups.push(
+                crate::dns_tunnel::Pool::System,
+                crate::dns_server::DnsServer::udp(server),
+            );
+            crate::dns_tunnel::Resolver::new(ups)
+        });
+        Arc::new(Consult::new(Arc::new(rules), resolver, direct))
+    }
+
+    fn socks5_connect(c: &mut TcpStream, host: &str, port: u16) {
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut m = [0u8; 2];
+        c.read_exact(&mut m).unwrap();
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+        req.extend_from_slice(host.as_bytes());
+        req.extend_from_slice(&port.to_be_bytes());
+        c.write_all(&req).unwrap();
+    }
+
+    /// A DNS responder that answers every A query with one fixed address, for
+    /// the `needsResolve` detour a resolve-gated rule sends a name through.
+    fn dns_stub(addr: [u8; 4]) -> (SocketAddr, thread::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = sock.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let q = &buf[..n];
+                let mut end = 12;
+                while end < q.len() && q[end] != 0 {
+                    end += q[end] as usize + 1;
+                }
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&q[..2]);
+                reply.extend_from_slice(&0x8180u16.to_be_bytes());
+                reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0]);
+                reply.extend_from_slice(&q[12..end + 5]);
+                reply.extend_from_slice(&[0xC0, 0x0C]);
+                reply.extend_from_slice(&[0, 1, 0, 1]);
+                reply.extend_from_slice(&60u32.to_be_bytes());
+                reply.extend_from_slice(&[0, 4]);
+                reply.extend_from_slice(&addr);
+                let _ = sock.send_to(&reply, from);
+            }
+        });
+        (at, handle)
+    }
+
+    /// `rejectWithResult:` on a SOCKS5 stream writes `rejectNoneData` - an
+    /// HTTP 404 even to a client that asked in SOCKS - and nothing is dialled.
+    #[test]
+    fn a_reject_rule_answers_404_without_dialling() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Targets(Arc::clone(&seen));
+        let consult = consult("DOMAIN,bad.example,REJECT\nFINAL,PROXY", None, None);
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        socks5_connect(&mut c, "bad.example", 80);
+        let mut rep = Vec::new();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !rep.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut b = [0u8; 512];
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => rep.extend_from_slice(&b[..n]),
+                Err(_) => break,
+            }
+            assert!(Instant::now() < deadline, "no reject reply arrived");
+        }
+        assert!(
+            rep.starts_with(b"HTTP/1.1 404 Not Found\r\n"),
+            "the 404 shape: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing was dialled");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// REJECT-DROP's subtype is the silent shape: no reply at all, and the
+    /// connection is kept while the client's bytes are swallowed.
+    #[test]
+    fn a_reject_drop_answers_nothing_and_swallows() {
+        let consult = consult("DOMAIN,drop.example,REJECT-DROP\nFINAL,PROXY", None, None);
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, Some(consult)));
+        socks5_connect(&mut c, "drop.example", 80);
+        c.write_all(b"more bytes for the sink").unwrap();
+        c.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut b = [0u8; 64];
+        let err = c.read(&mut b).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "silent means silent, not a reply and not a close: {err:?}"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `needsResolve`: a name under a resolve-gated FINAL is resolved first and
+    /// the question asked again by address - the re-ask flips FINAL,DIRECT to
+    /// a PROXY CIDR here, and the proxy backend is what dials the name.
+    #[test]
+    fn a_resolve_gated_name_is_asked_again_by_address() {
+        let (dns_at, dns_h) = dns_stub([203, 0, 113, 7]);
+        let proxy_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let consult = consult(
+            "IP-CIDR,203.0.113.7/32,PROXY\nFINAL,DIRECT",
+            Some(dns_at),
+            Some(Arc::new(Targets(Arc::clone(&direct_seen)))),
+        );
+        let (mut c, s) = pair();
+        let backend = Targets(Arc::clone(&proxy_seen));
+        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        socks5_connect(&mut c, "resolved.example", 443);
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[1], 0x01, "the proxy dial is refused, but it was asked");
+        assert_eq!(
+            proxy_seen.lock().unwrap().as_slice(),
+            &["resolved.example:443".to_string()],
+            "the re-asked answer says proxy"
+        );
+        assert!(direct_seen.lock().unwrap().is_empty());
+        drop(c);
+        h.join().unwrap().unwrap();
+        dns_h.join().unwrap();
+    }
+
+    /// A DIRECT decision rides the consult's direct backend, not the
+    /// configured one - the recorders show which side was asked.
+    #[test]
+    fn a_direct_decision_rides_the_direct_backend() {
+        let proxy_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let consult = consult(
+            "DOMAIN,ok.example,DIRECT\nFINAL,PROXY",
+            None,
+            Some(Arc::new(Targets(Arc::clone(&direct_seen)))),
+        );
+        let (mut c, s) = pair();
+        let backend = Targets(Arc::clone(&proxy_seen));
+        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        socks5_connect(&mut c, "ok.example", 443);
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[1], 0x01);
+        assert_eq!(
+            direct_seen.lock().unwrap().as_slice(),
+            &["ok.example:443".to_string()]
+        );
+        assert!(proxy_seen.lock().unwrap().is_empty());
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// R000-F08, end to end: a client writes its request and half-closes,
+    /// and the origin answers only after the request's EOF arrives. The
+    /// relay must flush every pending byte before the FIN it forwards - a
+    /// relay that lets the EOF overtake the tail hands the origin a short
+    /// request, and one that never forwards it leaves the origin waiting
+    /// forever. The request is larger than a socket buffer on purpose, so
+    /// the tail is genuinely pending when the half-close is asked for.
+    #[test]
+    fn relay_flushes_the_request_before_the_eof_the_origin_waits_for() {
+        use std::net::Shutdown;
+
+        // The origin blocks on EOF, then answers: the response's existence
+        // is itself proof the FIN arrived, and `got` proves nothing ahead
+        // of it was lost.
+        let ol = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = ol.local_addr().unwrap();
+        let origin_thread = thread::spawn(move || {
+            let (mut s, _) = ol.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut got = Vec::new();
+            let mut b = [0u8; 8192];
+            loop {
+                match s.read(&mut b) {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&b[..n]),
+                    Err(e) => panic!("origin read: {e}"),
+                }
+            }
+            s.write_all(b"SHADOWCORE_REPLY").unwrap();
+            got
+        });
+
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, Arc::new(DialTo(origin_addr)), Mode::Socks5, None));
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut r = [0u8; 2];
+        c.read_exact(&mut r).unwrap();
+        c.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..2], &[0x05, 0x00]);
+
+        // One shot, then the half-close: the tail is still in flight when
+        // the FIN is asked for, which is the ordering under test.
+        let request: Vec<u8> = (0..262_144u32).map(|i| (i % 251) as u8).collect();
+        c.write_all(&request).unwrap();
+        c.shutdown(Shutdown::Write).unwrap();
+
+        let mut back = Vec::new();
+        let mut b = [0u8; 8192];
+        loop {
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => back.extend_from_slice(&b[..n]),
+                Err(e) => panic!("client read: {e}"),
+            }
+        }
+        let got = origin_thread.join().unwrap();
+        assert_eq!(
+            got.len(),
+            request.len(),
+            "the EOF must not overtake pending request bytes"
+        );
+        assert_eq!(got, request);
+        assert_eq!(back, b"SHADOWCORE_REPLY");
+        let _ = h.join();
+    }
 }

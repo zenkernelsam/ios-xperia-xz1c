@@ -14,10 +14,21 @@ path = "src/main.rs"
 # already in the tree under aes-gcm, and that one is the test oracle.
 aes = "0.9"
 aes-gcm = "0.11.1"
+# Argon2id for Snell v4/v5: PacketTunnel derives the record key with libsodium
+# crypto_pwhash(psk, salt=iv, ops=3, mem=8KiB, ALG_ARGON2ID13) and keeps 16B.
+argon2 = "0.5.3"
+# BLAKE2b-256 (libsodium crypto_generichash, unkeyed) seeds the Snell v6
+# shaped-mode distribution tables — already in the tree under argon2.
+blake2 = "0.10.6"
+# AES-CBC with PKCS#7 for the gw:80 control channel: PacketTunnel's
+# `dlw_encryptedNetworkData` is CCCrypt AES-256-CBC/PKCS7 behind a 7-byte magic.
+cbc = "0.2"
 chacha20poly1305 = "0.11.0"
 getrandom = "0.4.3"
 hkdf = "0.13.0"
 libc = "0.2.189"
+maxminddb = "0.28.1"
+regex = "1.12"
 md-5 = "0.11.0"
 ring = "0.17.14"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -26,6 +37,29 @@ serde_json = "1.0.151"
 sha1 = "0.11.0"
 sha2 = "0.11.0"
 smoltcp = "0.14.0"
+webpki-roots = "1.0.9"
+cfb-mode = "0.8.2"
+salsa20 = "0.10.2"
+cfb8 = "0.8.1"
+ctr = "0.10.1"
+hmac = "0.13.0"
+cipher04 = { version = "0.4", package = "cipher" }
+cipher05 = { version = "0.5", package = "cipher", features = ["alloc", "block-padding"] }
+chacha20 = { version = "0.10.2", features = ["legacy"] }
+aes04 = { version = "0.8", package = "aes" }
+quinn-proto = "0.11"
+blake3 = "1.8"
+bytes = "1"
+boringtun = { version = "0.7.1", default-features = false }
+num-bigint = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+poly1305 = "0.8"
+bcrypt-pbkdf = "0.10"
+ripemd = "0.2"
+blowfish = "0.9"
+cast5 = "0.11"
+des = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Security"] }

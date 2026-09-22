@@ -24,6 +24,7 @@
 use crate::dns;
 use crate::dns_tunnel::{self, Resolver};
 use crate::fakeip::FakeIp;
+use crate::icmp::{self, Icmp};
 use crate::net::Claim;
 use crate::udp::{self, Action, Destination, PortFilter, RejectCache, Sessions};
 use crate::udp_packet;
@@ -67,20 +68,52 @@ struct Reply {
     from_port: u16,
 }
 
+/// One proxied UDP flow: the backend's datagram channel plus the bookkeeping
+/// a direct flow keeps in `Relay`.
+struct ProxyFlow {
+    chan: Box<dyn crate::backend::Datagrams>,
+    last_active: u64,
+    /// `quicMatched` — stamped on the channel at dial the way the original
+    /// stamps it on the relay socket; a backend with a QUIC proxy mode
+    /// (`usesQUICProxy`) already consumed it inside `dial_udp`.
+    #[allow(dead_code)]
+    quic_matched: bool,
+}
+
+/// The pool as the binary shares it: `DLWDNSContext sharedInstance` is a
+/// process-global, so the TUN entry and the SOCKS5 associate path look fake
+/// addresses up in the *same* structure.
+pub type SharedPool = Arc<Mutex<FakeIp>>;
+
 /// The UDP side of the tunnel: what it decided, what it opened, and what a client's
 /// datagram turned into.
 pub struct Entry {
-    pool: FakeIp,
+    pool: SharedPool,
     filter: PortFilter,
     rejects: RejectCache,
     sessions: Sessions,
     replies: HashMap<String, Reply>,
     relay: Relay,
+    /// Proxied flows, keyed like `relay`'s — the `backendXUDPPacket` layer the
+    /// direct relay documented as missing.
+    proxy_flows: HashMap<String, ProxyFlow>,
     /// Present when a name can be resolved. A datagram to an address does not need it.
     resolver: Option<Resolver>,
     dns_port: u16,
+    /// The demux-level `[General]` knobs - STUN answers, `block-quic`, `hijack-dns`.
+    gates: udp::Gates,
+    /// The rule set each destination is matched against
+    /// (`routingRuleOfDomain:ip:port:`), and the backend a proxy decision
+    /// carries the datagrams on.
+    rules: Option<Arc<crate::rules::Rules>>,
+    backend: Option<Arc<dyn crate::backend::Backend>>,
     /// Packets to send towards the client, drained by the link.
     out: Vec<Vec<u8>>,
+    /// `DLWTunnelControlDispatcher` — installed with the entry whenever a
+    /// control key exists, which in the original is always.
+    control: Option<crate::control::Dispatcher>,
+    /// `DLWNetworkStats` — the counters `stats.read` snapshots.
+    stats: Arc<Mutex<crate::control::Stats>>,
     started: Instant,
     /// Why the last few datagrams could not be carried, so a caller sees a reason
     /// instead of only the absence of an answer.
@@ -90,9 +123,25 @@ pub struct Entry {
 impl Entry {
     pub fn poll_set(&self, out: &mut Vec<crate::poller::PollFd>) {
         self.relay.poll_set(out);
+        for flow in self.proxy_flows.values() {
+            if let Some(sock) = flow.chan.poll_socket() {
+                let mut events = crate::poller::POLLIN;
+                if flow.chan.wants_write() {
+                    events |= crate::poller::POLLOUT;
+                }
+                out.push(crate::poller::PollFd::new(sock, events));
+            }
+        }
     }
 
     pub fn new(pool: FakeIp, dns_port: u16, resolver: Option<Resolver>) -> Entry {
+        Entry::with_shared_pool(Arc::new(Mutex::new(pool)), dns_port, resolver)
+    }
+
+    /// The constructor the tunnel's installer uses when the pool is shared —
+    /// the SOCKS5 associate path reverse-looks-up names the DNS hijack
+    /// assigned, which is only possible against one shared pool.
+    pub fn with_shared_pool(pool: SharedPool, dns_port: u16, resolver: Option<Resolver>) -> Entry {
         Entry {
             pool,
             filter: PortFilter::open(),
@@ -100,9 +149,15 @@ impl Entry {
             sessions: Sessions::new(FLOW_TIMEOUT),
             replies: HashMap::new(),
             relay: Relay::new(FLOW_TIMEOUT),
+            proxy_flows: HashMap::new(),
             resolver,
             dns_port,
+            gates: udp::Gates::default(),
+            rules: None,
+            backend: None,
             out: Vec::new(),
+            control: None,
+            stats: Arc::new(Mutex::new(crate::control::Stats::new())),
             started: Instant::now(),
             refusals: Vec::new(),
         }
@@ -114,8 +169,61 @@ impl Entry {
         &mut self.filter
     }
 
-    pub fn pool(&self) -> &FakeIp {
-        &self.pool
+    /// Give the entry its rule set and the backend proxy decisions are
+    /// carried on. Without rules every destination keeps the direct-relay
+    /// behaviour the entry had before it could ask.
+    pub fn set_rules(
+        &mut self,
+        rules: Option<Arc<crate::rules::Rules>>,
+        backend: Option<Arc<dyn crate::backend::Backend>>,
+    ) {
+        self.rules = rules;
+        self.backend = backend;
+    }
+
+    /// The `[General]` demux knobs, for the caller that wires the config in.
+    pub fn gates_mut(&mut self) -> &mut udp::Gates {
+        &mut self.gates
+    }
+
+    /// Install the control dispatcher — `initWithProvider:`'s always-on
+    /// `DLWTunnelControlDispatcher`, keyed with the provisioned 32-byte
+    /// network-data key.
+    pub fn set_control(&mut self, key: [u8; 32]) {
+        self.control = Some(crate::control::Dispatcher::new(
+            key,
+            Arc::clone(&self.stats),
+        ));
+    }
+
+    /// The shared counters, for a caller that reports traffic the entry never
+    /// sees — the TCP side, when it grows accounting of its own.
+    pub fn stats_handle(&self) -> Arc<Mutex<crate::control::Stats>> {
+        Arc::clone(&self.stats)
+    }
+
+    /// The pool's lock, for read access. `MutexGuard` derefs to `FakeIp`, so
+    /// `entry.pool().dns_address()` reads the way it always did.
+    pub fn pool(&self) -> std::sync::MutexGuard<'_, FakeIp> {
+        self.pool.lock().expect("pool")
+    }
+
+    /// The shared handle itself — the `DLWDNSContext` singleton's mapping,
+    /// for the inbound path that reverse-looks-up fake addresses it did not
+    /// assign.
+    pub fn pool_handle(&self) -> SharedPool {
+        Arc::clone(&self.pool)
+    }
+
+    /// The pool, for a caller that has to write a mapping itself.
+    ///
+    /// The DNS path writes through `dns_tunnel::dummy_answer`, which is the only writer in
+    /// service; this exists for the same reason `filter_mut` does - the entry owns the pool,
+    /// and the components that need to touch it live elsewhere. A rule manager (U4) will be
+    /// one of them, and a test that needs a name in the pool without a whole UDP exchange is
+    /// another.
+    pub fn pool_mut(&mut self) -> std::sync::MutexGuard<'_, FakeIp> {
+        self.pool.lock().expect("pool")
     }
 
     pub fn flows(&self) -> usize {
@@ -126,7 +234,12 @@ impl Entry {
         &self.refusals
     }
 
-    fn now(&self) -> u64 {
+    /// The entry's clock, in seconds since it started.
+    ///
+    /// Exposed because a name's TTL is measured on it: a caller that asks the pool about an
+    /// address from outside has to pass the same clock, or an expiry test it did not mean to
+    /// make would fail against it.
+    pub fn now(&self) -> u64 {
         self.started.elapsed().as_secs()
     }
 
@@ -141,11 +254,16 @@ impl Entry {
     /// it as a datagram from the engine's own DNS address back to the client.
     fn answer_from_pool(&mut self, query: &[u8], to: Ipv4Addr, to_port: u16) -> Option<Vec<u8>> {
         let now = self.now();
-        match dns_tunnel::dummy_answer(&mut self.pool, query, FAKE_TTL, now) {
-            Ok((answer, _)) => {
-                let dns = self.pool.dns_address();
-                Some(udp_packet::reply(dns, self.dns_port, to, to_port, &answer))
-            }
+        // The guard cannot outlive the match arms — `refuse` needs `self`
+        // mutable, so the pool's answer is computed in a scoped block first.
+        // Locking the field (not `self.pool()`) keeps the borrow disjoint.
+        let answered = {
+            let mut pool = self.pool.lock().expect("pool");
+            dns_tunnel::dummy_answer(&mut pool, query, FAKE_TTL, now)
+                .map(|(answer, _)| (answer, pool.dns_address()))
+        };
+        match answered {
+            Ok((answer, dns)) => Some(udp_packet::reply(dns, self.dns_port, to, to_port, &answer)),
             Err(e) => {
                 self.refuse(format!("the query could not be answered: {e}"));
                 None
@@ -153,8 +271,179 @@ impl Entry {
         }
     }
 
+    /// `rejectRelayPacket:meta:result:reason:` — log the refusal, cache the
+    /// key when the reason is a rule reject, and answer the client with the
+    /// ICMP port-unreachable the original writes for every refused datagram.
+    fn refuse_relay(&mut self, packet: &[u8], dest: &Destination, cache: bool, reason: &str) {
+        if cache {
+            let now = self.now();
+            self.rejects.insert(&dest.key(), now);
+        }
+        self.stats.lock().expect("stats").note_reject();
+        self.refuse(reason.to_string());
+        if let Some(answer) = icmp::reject(packet, false) {
+            self.out.push(answer);
+        }
+    }
+
     /// Open or reuse a flow for a datagram and hand it the payload.
-    fn send(&mut self, dest: Destination, payload: &[u8], reply: Reply) {
+    ///
+    /// The decision follows `forwardPacket:withRuleMeta:`: the name and the
+    /// address are matched the way `routingRuleOfDomain:ip:port:` asks,
+    /// `maybeVpnWithHost:` settles the answer against the server table, and
+    /// only what survives is carried — reject refused, DIRECT on the entry's
+    /// own relay, the rest on the backend's datagram channel. `packet` is the
+    /// original datagram a refusal echoes back inside its ICMP.
+    fn send(&mut self, dest: Destination, packet: &[u8], payload: &[u8], reply: Reply) {
+        let key = dest.key();
+        // `prepareRelayPacket:` — a live socket just takes the packet, a
+        // reject-cache key is answered refused again; only a new flow ever
+        // reaches the rule consult.
+        if let Some(at) = self.relay.destination_of(&key) {
+            let now = self.now();
+            match self.relay.send_to(dest.clone(), at, payload, now) {
+                Ok(_) => {
+                    self.sessions.touch(dest, now);
+                    self.replies.insert(key, reply);
+                    self.stats
+                        .lock()
+                        .expect("stats")
+                        .note_direct_out(payload.len() as u64, false);
+                }
+                Err(e) => self.refuse(e),
+            }
+            return;
+        }
+        if self.proxy_flows.contains_key(&key) {
+            // An existing channel keeps the flag it was dialled with —
+            // `send_via_backend` will not re-dial, so the argument is
+            // unused there.
+            self.send_via_backend(dest, payload, reply, false);
+            return;
+        }
+        if self.rejects.contains(&key, self.now()) {
+            // A cached refusal still answers with the ICMP — the cache only
+            // skips the rule consult, not the answer.
+            self.refuse("refused before, and still refused".to_string());
+            if let Some(answer) = icmp::reject(packet, false) {
+                self.out.push(answer);
+            }
+            return;
+        }
+        if let Some(rules) = self.rules.clone() {
+            // `asyncMatchRuleWithMeta:block:` — the meta carries `destIP`
+            // only for an IP-destined packet; a domain destination leaves it
+            // nil so the base consult and the logical leaves see what the
+            // original sees (`initWithDestination:` files the name under
+            // `_domain`). The `domain` getter is a lazy QUIC SNI sniffer —
+            // the consult reads it first, so a sniffed name joins the base
+            // answer alongside the literal destination.
+            let dst_ip = dest.dst_ip.to_string();
+            let mut meta = crate::rules::Meta {
+                domain: if dest.is_domain {
+                    Some(dest.host.clone())
+                } else {
+                    None
+                },
+                host: Some(dest.host.clone()),
+                dest_ip: if dest.is_domain {
+                    None
+                } else {
+                    Some(dst_ip.clone())
+                },
+                port: dest.port,
+                protocol: Some("UDP".to_string()),
+                ..Default::default()
+            };
+            crate::quic_sni::sniff(&mut meta, payload);
+            let mut d = rules.routing_rule_of_domain_ip_port(
+                meta.domain.as_deref(),
+                meta.dest_ip.as_deref(),
+                dest.port,
+            );
+            // `matchWithRules:meta:result:block:` — the logical layer overlays
+            // the base answer unless it is a routing-mode or url-rule result
+            // (`asyncMatchRuleWithResult:` skips those). A `needsResolve` leaf
+            // takes one DNS detour through the entry's resolver; a detour that
+            // ran marks the surviving result `resolved`.
+            if !d.is_routing_rule() && !d.is_url_rule() {
+                rules.match_logical(&mut meta, &mut d, &mut |m| {
+                    m.final_host()
+                        .and_then(|h| self.resolve_addr(h, 0).ok())
+                        .map(|a| a.ip().to_string())
+                });
+            }
+            // maybeVpnWithHost:: only PROXY-unnamed or literally-PROXY policy
+            // names resolve to our single backend; anything else no server
+            // claims shadows direct — or reject for REJECT-named policies.
+            let bound = self.backend.is_some()
+                && d.name
+                    .as_deref()
+                    .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
+            rules.settle(&mut d, bound);
+            // `forwardPacket:withRuleMeta:` — QUIC policy reject first, then
+            // the dns-resolve-failed fallback, then vpn/direct dispatch. Only
+            // a "rule reject" populates the reject cache; the other refusals
+            // let a later datagram retry the flow.
+            if d.is_udp_reject_with_quic(meta.quic_matched, rules.quic_blocking_policy) {
+                if meta.quic_matched && !d.is_reject() {
+                    d.mark_quic_blocked();
+                }
+                self.refuse_relay(packet, &dest, true, "rule reject");
+                return;
+            }
+            if d.is_direct() && d.is_resolved() && meta.dest_ip.is_none() {
+                // A detour ran and the answer never landed — the direct send
+                // has nothing to aim at.
+                if !rules.dns_direct_fallback_proxy {
+                    self.refuse_relay(packet, &dest, false, "dns resolve failed");
+                    return;
+                }
+                // `dns-direct-fallback-proxy`: the FINAL rule takes over; it
+                // must resolve to a proxy or the packet is refused.
+                d = rules.rule_of_final();
+                let bound = self.backend.is_some()
+                    && d.name
+                        .as_deref()
+                        .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
+                rules.settle(&mut d, bound);
+                if !d.is_vpn() {
+                    self.refuse_relay(packet, &dest, false, "fallback final not proxy");
+                    return;
+                }
+            }
+            if !d.is_direct() {
+                // `isVpn` — `supportsFinalRelay` in the original is the
+                // server capability our `dial_udp` answers: when the channel
+                // cannot open, `udp-policy-not-supported-behaviour` decides —
+                // "REJECT" refuses, anything else falls through to a direct
+                // send (the default is "DIRECT").
+                if self.send_via_backend(dest.clone(), payload, reply.clone(), meta.quic_matched) {
+                    return;
+                }
+                if self
+                    .rules
+                    .as_ref()
+                    .is_some_and(|r| r.udp_policy_not_supported == "REJECT")
+                {
+                    self.refuse_relay(packet, &dest, false, "udp relay unsupported");
+                    return;
+                }
+            }
+            // The direct tail: a resolved `destIP` wins over a fresh lookup
+            // (`sendPacket:host:ip:`), a detoured-but-unresolved domain is a
+            // "dns resolve failed" reject, and anything else resolves at send
+            // time — `sendPacket:domain:port:sport:`.
+            if dest.is_domain {
+                if let Some(ip) = meta.dest_ip.clone() {
+                    return self.direct_send(&dest, payload, reply, ip);
+                }
+                if d.is_resolved() {
+                    self.refuse_relay(packet, &dest, false, "dns resolve failed");
+                    return;
+                }
+            }
+        }
         let at = match self.address_for(&dest) {
             Ok(at) => at,
             Err(e) => {
@@ -164,13 +453,97 @@ impl Entry {
         };
         let now = self.now();
         let key = dest.key();
+        let new_flow = !self.replies.contains_key(&key);
         match self.relay.send_to(dest.clone(), at, payload, now) {
             Ok(_) => {
                 self.sessions.touch(dest, now);
                 self.replies.insert(key, reply);
+                self.stats
+                    .lock()
+                    .expect("stats")
+                    .note_direct_out(payload.len() as u64, new_flow);
             }
             Err(e) => self.refuse(e),
         }
+    }
+
+    /// `sendPacket:host:ip:port:sport:` — the direct-send to a concrete
+    /// address string, used for the resolved `destIP` the logical detour
+    /// stamped.
+    fn direct_send(&mut self, dest: &Destination, payload: &[u8], reply: Reply, ip: String) {
+        let at = match format!("{ip}:{}", dest.port).parse() {
+            Ok(at) => at,
+            Err(_) => {
+                self.refuse(format!("{ip} is not an address"));
+                return;
+            }
+        };
+        let now = self.now();
+        let key = dest.key();
+        let new_flow = !self.replies.contains_key(&key);
+        match self.relay.send_to(dest.clone(), at, payload, now) {
+            Ok(_) => {
+                self.sessions.touch(dest.clone(), now);
+                self.replies.insert(key, reply);
+                self.stats
+                    .lock()
+                    .expect("stats")
+                    .note_direct_out(payload.len() as u64, new_flow);
+            }
+            Err(e) => self.refuse(e),
+        }
+    }
+
+    /// Carry a datagram on the backend's channel to this destination — one
+    /// `dial_udp` channel per flow key, the way the original keeps
+    /// `relaySockets` per `host:port`. Answers whether the packet was taken;
+    /// a missing backend or a failed dial answers false so the caller can
+    /// apply `udp-policy-not-supported-behaviour`.
+    fn send_via_backend(
+        &mut self,
+        dest: Destination,
+        payload: &[u8],
+        reply: Reply,
+        quic: bool,
+    ) -> bool {
+        let Some(backend) = self.backend.clone() else {
+            return false;
+        };
+        let now = self.now();
+        let key = dest.key();
+        let new_flow = !self.proxy_flows.contains_key(&key);
+        if new_flow {
+            // Address type 3 for a name, 1 for a v4 literal — the spelling the
+            // backend's `dial_udp` takes.
+            let atyp = if dest.is_domain { 3 } else { 1 };
+            match backend.dial_udp(&dest.host, dest.port, atyp, quic) {
+                Ok(chan) => {
+                    self.proxy_flows.insert(
+                        key.clone(),
+                        ProxyFlow {
+                            chan,
+                            last_active: now,
+                            quic_matched: quic,
+                        },
+                    );
+                }
+                Err(_) => return false,
+            }
+        }
+        let flow = self.proxy_flows.get_mut(&key).expect("just inserted");
+        flow.last_active = now;
+        match flow.chan.send(payload) {
+            Ok(()) => {
+                self.sessions.touch(dest, now);
+                self.replies.insert(key, reply);
+                self.stats
+                    .lock()
+                    .expect("stats")
+                    .note_proxy_out(payload.len() as u64, new_flow);
+            }
+            Err(e) => self.refuse(format!("cannot send to {key}: {e}")),
+        }
+        true
     }
 
     /// Where a destination actually is: an address directly, or a name resolved first.
@@ -180,21 +553,27 @@ impl Entry {
                 .parse()
                 .map_err(|_| format!("{} is not an address", dest.host));
         }
+        self.resolve_addr(&dest.host, dest.port)
+    }
+
+    /// Resolve a bare name through the upstream resolver — the synchronous
+    /// equivalent of the lookup `asyncLookupHost:` runs when a rule answer
+    /// says `needsResolve`.
+    pub fn resolve_addr(&mut self, host: &str, port: u16) -> Result<SocketAddr, String> {
         // Read the clock before borrowing the resolver: the borrow lasts for the call.
         let now = self.now();
         let Some(resolver) = self.resolver.as_mut() else {
             return Err(format!(
-                "{} has to be resolved and no resolver is configured",
-                dest.host
+                "{host} has to be resolved and no resolver is configured"
             ));
         };
-        let response = resolver.resolve(&dest.host, dns::TYPE_A, now)?;
+        let response = resolver.resolve(host, dns::TYPE_A, now)?;
         let addr = response
             .addresses()
             .first()
             .copied()
-            .ok_or_else(|| format!("{} resolved to no address", dest.host))?;
-        Ok(SocketAddr::from((addr, dest.port)))
+            .ok_or_else(|| format!("{host} resolved to no address"))?;
+        Ok(SocketAddr::from((addr, port)))
     }
 
     /// Read whatever the flows have and turn it into datagrams for the client.
@@ -221,11 +600,46 @@ impl Entry {
                             reply.client_port,
                             &buf[..n],
                         ));
+                        self.stats.lock().expect("stats").note_direct_in(n as u64);
                         worked = true;
                     }
                     Ok(None) => break,
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
+                }
+            }
+        }
+        // The proxied flows, same pump: a channel's inbound payload becomes a
+        // datagram with the shape the client sent to.
+        let keys: Vec<String> = self.proxy_flows.keys().cloned().collect();
+        for key in keys {
+            let Some(reply) = self.replies.get(&key).cloned() else {
+                continue;
+            };
+            loop {
+                let flow = match self.proxy_flows.get_mut(&key) {
+                    Some(f) => f,
+                    None => break,
+                };
+                match flow.chan.recv(&mut buf) {
+                    Ok(n) => {
+                        flow.last_active = now;
+                        self.out.push(udp_packet::reply(
+                            reply.from,
+                            reply.from_port,
+                            reply.client,
+                            reply.client_port,
+                            &buf[..n],
+                        ));
+                        self.stats.lock().expect("stats").note_proxy_in(n as u64);
+                        worked = true;
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        self.proxy_flows.remove(&key);
+                        self.replies.remove(&key);
+                        break;
+                    }
                 }
             }
         }
@@ -238,31 +652,67 @@ impl Entry {
     pub fn reap(&mut self) -> bool {
         let now = self.now();
         let closed = self.relay.reap(now);
+        self.proxy_flows
+            .retain(|_, f| now - f.last_active <= FLOW_TIMEOUT);
         self.sessions.reap(now);
-        let live: Vec<String> = self.relay.keys();
+        let mut live: Vec<String> = self.relay.keys();
+        live.extend(self.proxy_flows.keys().cloned());
         self.replies.retain(|key, _| live.contains(key));
         closed > 0
+    }
+
+    /// `closeSocketForKey:timeout:` with the timeout the original always passes: 0.
+    ///
+    /// An ICMP unreachable names a flow whose reply the client's stack refused;
+    /// everything filed under its key is over - the relay socket, a proxy channel,
+    /// the remembered reply shape, and the session entry - whether the flow was
+    /// direct or proxied. A key nothing lives under is not an error: the flow may
+    /// already be gone.
+    fn close_flow(&mut self, key: &str) -> bool {
+        let mut closed = self.relay.remove(key);
+        closed |= self.proxy_flows.remove(key).is_some();
+        closed |= self.replies.remove(key).is_some();
+        closed |= self.sessions.remove(key);
+        closed
     }
 }
 
 impl Claim for Entry {
     fn claim(&mut self, packet: &[u8]) -> bool {
         let Ok(datagram) = udp_packet::parse(packet) else {
-            // Not a datagram this path can carry. Whether the stack wants it is the
-            // stack's business, so it is declined rather than swallowed.
-            return false;
+            // Not a datagram this path can carry. An ICMP destination-unreachable
+            // is this path's business though - `icmpPacket:`: the client's stack
+            // refused a delivered reply, and the flow it belonged to is closed at
+            // once. Anything else is declined so the stack can have it.
+            let verdict = {
+                let pool = self.pool.lock().expect("pool");
+                icmp::inspect(packet, &pool, self.now())
+            };
+            return match verdict {
+                Icmp::TearDown(key) => {
+                    self.close_flow(&key);
+                    true
+                }
+                Icmp::Consumed => true,
+                Icmp::Foreign => false,
+            };
         };
         let now = self.now();
         let (client, client_port) = (datagram.src, datagram.sport);
         let (from, from_port) = (datagram.dst, datagram.dport);
-        match udp::decide(
-            &datagram,
-            &mut self.pool,
-            &self.filter,
-            &mut self.rejects,
-            self.dns_port,
-            now,
-        ) {
+        let action = {
+            let mut pool = self.pool.lock().expect("pool");
+            udp::decide(
+                &datagram,
+                &mut pool,
+                &self.filter,
+                &mut self.rejects,
+                self.dns_port,
+                &self.gates,
+                now,
+            )
+        };
+        match action {
             Action::Answer(bytes) => {
                 self.out.push(bytes);
                 true
@@ -273,10 +723,45 @@ impl Claim for Entry {
                 }
                 true
             }
+            Action::Control { payload } => {
+                // `handlePacket:` — the dispatcher answers what it can, and a
+                // datagram that never parsed is consumed without a response,
+                // which is the same `return YES` the original ends on. With no
+                // dispatcher installed the claim is still consumed: the
+                // gateway:80 address belongs to the channel either way.
+                if let Some(control) = self.control.as_mut() {
+                    if let Some(bytes) = control.handle(self.resolver.as_mut(), now, &payload) {
+                        self.out.push(udp_packet::reply(
+                            from,
+                            from_port,
+                            client,
+                            client_port,
+                            &bytes,
+                        ));
+                    }
+                }
+                true
+            }
             Action::Send(dest) => {
+                // `allowUdpPort:` — a configured `udp-whitelist` turns away
+                // every port not in the set, before the flow is even opened.
+                if let Some(rules) = self.rules.clone() {
+                    if !rules.allow_udp_port(dest.port) {
+                        self.stats.lock().expect("stats").note_reject();
+                        self.refuse(format!(
+                            "udp tunnel disallow host => {} port => {}",
+                            dest.host, dest.port
+                        ));
+                        if let Some(answer) = icmp::reject(packet, false) {
+                            self.out.push(answer);
+                        }
+                        return true;
+                    }
+                }
                 let payload = datagram.payload.to_vec();
                 self.send(
                     dest,
+                    packet,
                     &payload,
                     Reply {
                         client,
@@ -287,11 +772,16 @@ impl Claim for Entry {
                 );
                 true
             }
-            Action::Reject { key, reason } => {
-                if !key.is_empty() {
-                    self.rejects.insert(&key, now);
-                }
+            Action::Reject { reason, .. } => {
+                // Demux-level refuses never populate the reject cache — the
+                // cache is only for "rule reject" inside `rejectRelayPacket`.
+                self.stats.lock().expect("stats").note_reject();
                 self.refuse(reason.to_string());
+                // `rejectPacket:type:` — a refused datagram answers the client
+                // with the ICMP port-unreachable.
+                if let Some(answer) = icmp::reject(packet, false) {
+                    self.out.push(answer);
+                }
                 true
             }
         }
@@ -396,9 +886,17 @@ mod tests {
         let mut e = entry();
         let black_hole = e.pool().black_hole_address();
         assert!(e.claim(&from_client(black_hole, 80, b"x")));
-        assert!(e.take_replies().is_empty(), "nothing goes back");
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "the refusal goes back as an ICMP");
+        let answer = &replies[0];
+        assert_eq!(answer[9], 1, "the answer is ICMP");
+        assert_eq!(
+            (answer[20], answer[21]),
+            (3, 3),
+            "destination-unreachable / port-unreachable"
+        );
         assert!(
-            e.refusals().iter().any(|r| r.contains("reserved")),
+            e.refusals().iter().any(|r| r.contains("black-hole")),
             "the reason is kept: {:?}",
             e.refusals()
         );
@@ -429,7 +927,8 @@ mod tests {
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
-            sock.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            sock.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
             if let Ok((n, from)) = sock.recv_from(&mut buf) {
                 let q = &buf[..n];
                 let mut end = 12;
@@ -450,7 +949,10 @@ mod tests {
             }
         });
         let mut ups = crate::dns_tunnel::Upstreams::new();
-        ups.push(crate::dns_tunnel::Pool::System, at);
+        ups.push(
+            crate::dns_tunnel::Pool::System,
+            crate::dns_server::DnsServer::udp(at),
+        );
         (Resolver::new(ups), handle)
     }
 
@@ -472,10 +974,648 @@ mod tests {
             port: 443,
             sport: 40000,
             is_domain: true,
+            dst_ip: fake,
         }
         .key();
-        let at = e.relay.destination_of(&key).expect("the flow knows where it goes");
+        let at = e
+            .relay
+            .destination_of(&key)
+            .expect("the flow knows where it goes");
         assert_eq!(at.to_string(), "203.0.113.7:443");
         handle.join().expect("resolver stub");
+    }
+
+    /// A backend whose `dial_udp` records the destination it was opened for
+    /// and the payloads it carried, so a proxied flow can be observed without
+    /// a network.
+    struct UdpRecorder {
+        dials: Mutex<Vec<String>>,
+        payloads: Mutex<Vec<Vec<u8>>>,
+        quic_dials: Mutex<Vec<bool>>,
+    }
+
+    struct RecordedChan {
+        payloads: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl crate::backend::Backend for UdpRecorder {
+        fn name(&self) -> &str {
+            "udp-recorder"
+        }
+        fn dial(&self, _target: &str) -> io::Result<Box<dyn crate::io_util::Stream>> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "udp only"))
+        }
+        fn udp_capable(&self) -> bool {
+            true
+        }
+        fn dial_udp(
+            &self,
+            host: &str,
+            port: u16,
+            _atyp: u8,
+            quic_matched: bool,
+        ) -> io::Result<Box<dyn crate::backend::Datagrams>> {
+            self.dials
+                .lock()
+                .expect("dials")
+                .push(format!("{host}:{port}"));
+            self.quic_dials
+                .lock()
+                .expect("quic_dials")
+                .push(quic_matched);
+            Ok(Box::new(RecordedChan {
+                payloads: Arc::new(Mutex::new(Vec::new())),
+            }))
+        }
+    }
+
+    impl crate::backend::Datagrams for RecordedChan {
+        fn send(&mut self, data: &[u8]) -> io::Result<()> {
+            self.payloads.lock().expect("payloads").push(data.to_vec());
+            Ok(())
+        }
+        fn recv(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "nothing"))
+        }
+    }
+
+    /// `routingRuleOfDomain:ip:port:` says REJECT for the destination: the
+    /// datagram is refused and remembered, and no flow of either kind opens.
+    #[test]
+    fn a_reject_rule_drops_the_datagram() {
+        let mut e = entry();
+        let rules = crate::rules::load("IP-CIDR,9.9.9.9/32,REJECT\nFINAL,DIRECT").expect("rules");
+        e.set_rules(Some(Arc::new(rules)), None);
+
+        assert!(e.claim(&from_client(
+            "9.9.9.9".parse().expect("an address"),
+            443,
+            b"x"
+        )));
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "the refusal goes back as an ICMP");
+        assert_eq!(
+            (replies[0][20], replies[0][21]),
+            (3, 3),
+            "destination-unreachable / port-unreachable"
+        );
+        assert!(
+            e.refusals().iter().any(|r| r.contains("rule reject")),
+            "the reason names the rule: {:?}",
+            e.refusals()
+        );
+        assert_eq!(e.flows(), 0);
+        // `rejectCache` — the next datagram to the same key is refused from
+        // the cache, before the rule consult runs again.
+        assert!(e.claim(&from_client(
+            "9.9.9.9".parse().expect("an address"),
+            443,
+            b"y"
+        )));
+        assert!(
+            e.refusals().iter().any(|r| r.contains("refused before")),
+            "the cache answered the second: {:?}",
+            e.refusals()
+        );
+    }
+
+    /// A proxy decision opens a backend datagram channel keyed on the
+    /// destination - the `relaySockets` entry the original keeps.
+    #[test]
+    fn a_proxy_rule_opens_a_backend_channel() {
+        let mut e = entry();
+        let rules = crate::rules::load("IP-CIDR,9.9.9.9/32,PROXY\nFINAL,DIRECT").expect("rules");
+        let backend = Arc::new(UdpRecorder {
+            dials: Mutex::new(Vec::new()),
+            payloads: Mutex::new(Vec::new()),
+            quic_dials: Mutex::new(Vec::new()),
+        });
+        e.set_rules(
+            Some(Arc::new(rules)),
+            Some(Arc::clone(&backend) as Arc<dyn crate::backend::Backend>),
+        );
+
+        assert!(e.claim(&from_client(
+            "9.9.9.9".parse().expect("an address"),
+            443,
+            b"ping"
+        )));
+        assert_eq!(
+            backend.dials.lock().expect("dials").as_slice(),
+            &["9.9.9.9:443"],
+            "the channel was opened for the destination"
+        );
+        assert_eq!(e.flows(), 0, "no direct flow was opened");
+    }
+
+    /// The meta carries no `destIP` when the destination is a fake address —
+    /// `initWithDestination:` files the recovered name under `_domain` and
+    /// leaves the address nil. A CIDR rule over the pool range never sees the
+    /// pool member; only the recovered name is matched.
+    #[test]
+    fn the_fake_address_itself_never_goes_through_cidr_matching() {
+        let mut pool = FakeIp::default_range().expect("default");
+        let fake = pool.assign("x.example", 60, 0).expect("assign");
+        let mut e = Entry::new(pool, 53, None);
+        let base = e.pool().base();
+        let rules =
+            crate::rules::load(&format!("IP-CIDR,{base}/15,REJECT\nFINAL,DIRECT")).expect("rules");
+        e.set_rules(Some(Arc::new(rules)), None);
+
+        assert!(e.claim(&from_client(fake, 443, b"x")));
+        assert!(
+            !e.refusals().iter().any(|r| r.contains("rule reject")),
+            "the pool member's own CIDR rule never sees it: {:?}",
+            e.refusals()
+        );
+        // The recovered name falls through to DIRECT, which needs a resolver
+        // the entry does not have.
+        assert!(
+            e.refusals().iter().any(|r| r.contains("resolver")),
+            "the domain decision drove it instead: {:?}",
+            e.refusals()
+        );
+        assert_eq!(e.flows(), 0);
+    }
+
+    /// A logical rule rejects by the recovered name — the overlay substitutes
+    /// REJECT for the base answer, `rejectRelayPacket` caches the key and the
+    /// ICMP goes back, and a second datagram is refused from the cache.
+    #[test]
+    fn a_logical_rule_rejects_a_udp_flow() {
+        let mut pool = FakeIp::default_range().expect("default");
+        let fake = pool.assign("x.example", 60, 0).expect("assign");
+        let mut e = Entry::new(pool, 53, None);
+        let rules = crate::rules::load(
+            "AND,((DOMAIN-SUFFIX,example),(DEST-PORT,443)),REJECT\nFINAL,DIRECT",
+        )
+        .expect("rules");
+        e.set_rules(Some(Arc::new(rules)), None);
+
+        assert!(e.claim(&from_client(fake, 443, b"x")));
+        assert!(
+            e.refusals().iter().any(|r| r.contains("rule reject")),
+            "the logical overlay substituted REJECT: {:?}",
+            e.refusals()
+        );
+        assert_eq!(e.take_replies().len(), 1, "the ICMP went back");
+        // The same name on another port passes the AND's port leaf.
+        assert!(e.claim(&from_client(fake, 80, b"x")));
+        assert!(
+            !e.refusals()
+                .iter()
+                .skip(1)
+                .any(|r| r.contains("rule reject")),
+            "port 80 slips the AND: {:?}",
+            e.refusals()
+        );
+    }
+
+    /// ...while a DOMAIN rule on the recovered name still decides — the name
+    /// is exactly what the meta carries.
+    #[test]
+    fn a_domain_rule_decides_a_fake_address_by_its_name() {
+        let mut pool = FakeIp::default_range().expect("default");
+        let fake = pool.assign("x.example", 60, 0).expect("assign");
+        let mut e = Entry::new(pool, 53, None);
+        let rules = crate::rules::load("DOMAIN,x.example,REJECT\nFINAL,DIRECT").expect("rules");
+        e.set_rules(Some(Arc::new(rules)), None);
+
+        assert!(e.claim(&from_client(fake, 443, b"x")));
+        assert!(
+            e.refusals().iter().any(|r| r.contains("rule reject")),
+            "the recovered name matched: {:?}",
+            e.refusals()
+        );
+        assert_eq!(e.flows(), 0);
+    }
+
+    /// `-[DLWUdpRuleMeta domain]` is a lazy sniffer: a literal-IP packet to
+    /// port 443 carrying a QUIC Initial gets its ClientHello SNI read before
+    /// the base consult — `routingRuleOfDomain:ip:port:` sees the recovered
+    /// name, and a DOMAIN-SUFFIX rule rejects a flow the literal address
+    /// alone never named.
+    #[test]
+    fn a_sniffed_sni_decides_a_literal_ip_flow() {
+        let mut e = entry();
+        let rules =
+            crate::rules::load("DOMAIN-SUFFIX,blocked.test,REJECT\nFINAL,DIRECT").expect("rules");
+        e.set_rules(Some(Arc::new(rules)), None);
+
+        let ch = crate::quic_sni::test_client_hello(b"quic.blocked.test");
+        let pkt = crate::quic_sni::test_initial_packet(&ch, b"\x01\x02\x03\x04\x05\x06\x07\x08");
+        assert!(e.claim(&from_client(
+            "203.0.113.9".parse().expect("an address"),
+            443,
+            &pkt
+        )));
+        assert!(
+            e.refusals().iter().any(|r| r.contains("rule reject")),
+            "the sniffed name matched the suffix rule: {:?}",
+            e.refusals()
+        );
+        assert_eq!(e.take_replies().len(), 1, "the ICMP went back");
+        assert_eq!(e.flows(), 0);
+    }
+
+    /// A sniffed name steers the rules but never retargets the flow —
+    /// `initWithDestination:` keeps `isDomain` false on a literal-IP packet,
+    /// so an unmatched name falls through to DIRECT and the datagram still
+    /// rides a relay bound to the literal address.
+    #[test]
+    fn a_sniffed_sni_never_retargets_the_literal_destination() {
+        let echo = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let at = echo.local_addr().expect("addr");
+        let mut e = entry();
+        let rules = crate::rules::load("FINAL,DIRECT").expect("rules");
+        e.set_rules(Some(Arc::new(rules)), None);
+
+        let ch = crate::quic_sni::test_client_hello(b"plain.example");
+        let pkt = crate::quic_sni::test_initial_packet(&ch, b"\x08\x07\x06\x05\x04\x03\x02\x01");
+        let dst: Ipv4Addr = at.ip().to_string().parse().expect("v4");
+        assert!(e.claim(&from_client(dst, at.port(), &pkt)));
+        assert_eq!(e.flows(), 1, "a direct flow opened");
+        let key = Destination {
+            host: dst.to_string(),
+            port: at.port(),
+            sport: 40000,
+            is_domain: false,
+            dst_ip: dst,
+        }
+        .key();
+        let to = e
+            .relay
+            .destination_of(&key)
+            .expect("the flow knows where it goes");
+        assert_eq!(to, at, "the literal address, not the sniffed name");
+    }
+
+    /// `block-quic = all-proxy` rejects a QUIC-matched flow only when the
+    /// rule answer is vpn; a DIRECT answer to the same packet is carried.
+    #[test]
+    fn all_proxy_policy_rejects_only_vpn_bound_quic() {
+        let pkt = {
+            let ch = crate::quic_sni::test_client_hello(b"quic.example");
+            crate::quic_sni::test_initial_packet(&ch, b"\x01\x01\x01\x01\x01\x01\x01\x01")
+        };
+
+        let mut e = entry();
+        let rules = crate::rules::load("[General]\nblock-quic = all-proxy\n[Rule]\nFINAL,DIRECT")
+            .expect("rules");
+        e.set_rules(Some(Arc::new(rules)), None);
+        assert!(e.claim(&from_client(
+            "203.0.113.9".parse().expect("an address"),
+            443,
+            &pkt
+        )));
+        assert!(
+            !e.refusals().iter().any(|r| r.contains("rule reject")),
+            "a direct answer is not rejected under all-proxy: {:?}",
+            e.refusals()
+        );
+
+        let mut e = entry();
+        let rules = crate::rules::load("[General]\nblock-quic = all-proxy\n[Rule]\nFINAL,PROXY")
+            .expect("rules");
+        let backend = Arc::new(UdpRecorder {
+            dials: Mutex::new(Vec::new()),
+            payloads: Mutex::new(Vec::new()),
+            quic_dials: Mutex::new(Vec::new()),
+        });
+        e.set_rules(
+            Some(Arc::new(rules)),
+            Some(Arc::clone(&backend) as Arc<dyn crate::backend::Backend>),
+        );
+        assert!(e.claim(&from_client(
+            "203.0.113.9".parse().expect("an address"),
+            443,
+            &pkt
+        )));
+        assert!(
+            e.refusals().iter().any(|r| r.contains("rule reject")),
+            "the vpn answer was rejected: {:?}",
+            e.refusals()
+        );
+        assert!(
+            backend.dials.lock().expect("dials").is_empty(),
+            "no channel opened"
+        );
+    }
+
+    /// `setQuicMatched:` on socket creation — a sniffed-QUIC packet bound
+    /// for PROXY dials its backend channel with the flag set; a plain
+    /// packet to the same destination shape does not.
+    #[test]
+    fn the_quic_flag_reaches_the_backend_channel_at_dial() {
+        let mut e = entry();
+        let rules = crate::rules::load("FINAL,PROXY").expect("rules");
+        let backend = Arc::new(UdpRecorder {
+            dials: Mutex::new(Vec::new()),
+            payloads: Mutex::new(Vec::new()),
+            quic_dials: Mutex::new(Vec::new()),
+        });
+        e.set_rules(
+            Some(Arc::new(rules)),
+            Some(Arc::clone(&backend) as Arc<dyn crate::backend::Backend>),
+        );
+
+        let ch = crate::quic_sni::test_client_hello(b"quic.example");
+        let pkt = crate::quic_sni::test_initial_packet(&ch, b"\x01\x01\x01\x01\x01\x01\x01\x01");
+        assert!(e.claim(&from_client(
+            "203.0.113.9".parse().expect("an address"),
+            443,
+            &pkt
+        )));
+        assert!(e.claim(&from_client(
+            "203.0.113.10".parse().expect("an address"),
+            443,
+            b"plain"
+        )));
+        assert_eq!(
+            backend.quic_dials.lock().expect("quic_dials").as_slice(),
+            &[true, false],
+            "QUIC-marked then unmarked, in dial order"
+        );
+    }
+
+    /// `maybeVpnWithHost:` with no server to claim the name: a vpn answer
+    /// shadows to direct rather than being refused, and the datagram rides
+    /// the local relay.
+    #[test]
+    fn an_unbound_proxy_answer_shadows_to_direct() {
+        let echo = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let at = echo.local_addr().expect("addr");
+        let mut e = entry();
+        let rules = crate::rules::load("FINAL,PROXY").expect("rules");
+        e.set_rules(Some(Arc::new(rules)), None);
+
+        let dst: Ipv4Addr = at.ip().to_string().parse().expect("v4");
+        assert!(e.claim(&from_client(dst, at.port(), b"ping")));
+        assert_eq!(e.flows(), 1, "the local relay owns the flow anyway");
+        assert!(e.refusals().is_empty(), "nothing was refused");
+    }
+
+    /// A DIRECT decision keeps the local relay even when a backend is wired:
+    /// the channel table stays empty and the datagram goes straight out.
+    #[test]
+    fn a_direct_rule_keeps_the_local_relay() {
+        let echo = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let at = echo.local_addr().expect("addr");
+        let mut e = entry();
+        let rules = crate::rules::load("IP-CIDR,0.0.0.0/0,DIRECT").expect("rules");
+        let backend = Arc::new(UdpRecorder {
+            dials: Mutex::new(Vec::new()),
+            payloads: Mutex::new(Vec::new()),
+            quic_dials: Mutex::new(Vec::new()),
+        });
+        e.set_rules(
+            Some(Arc::new(rules)),
+            Some(Arc::clone(&backend) as Arc<dyn crate::backend::Backend>),
+        );
+
+        let dst: Ipv4Addr = at.ip().to_string().parse().expect("v4");
+        assert!(e.claim(&from_client(dst, at.port(), b"ping")));
+        assert_eq!(e.flows(), 1, "the local relay owns the flow");
+        assert!(
+            backend.dials.lock().expect("dials").is_empty(),
+            "and the backend was not asked"
+        );
+    }
+
+    /// The ICMPv4 unreachable the client's stack emits when it refuses a delivered
+    /// reply: embedded is the remote-to-client datagram that was refused.
+    fn unreachable(remote: Ipv4Addr, port: u16, sport: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 20 + 8 + 20 + 16];
+        p[0] = 0x45;
+        p[9] = 1;
+        p[20] = 3;
+        let e = 28;
+        p[e] = 0x45;
+        p[e + 9] = 17;
+        p[e + 12..e + 16].copy_from_slice(&remote.octets());
+        p[e + 16..e + 20].copy_from_slice(&Ipv4Addr::new(10, 0, 0, 2).octets());
+        p[e + 20..e + 22].copy_from_slice(&port.to_be_bytes());
+        p[e + 22..e + 24].copy_from_slice(&sport.to_be_bytes());
+        p
+    }
+
+    /// `icmpPacket:` end to end: a claimed datagram opens the flow, then the
+    /// unreachable naming it is consumed and the flow is closed at once - so the
+    /// next identical datagram opens a fresh one rather than finding a dead socket.
+    #[test]
+    fn an_unreachable_closes_the_flow_it_names() {
+        let echo = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let at = echo.local_addr().expect("addr");
+        let dst: Ipv4Addr = at.ip().to_string().parse().expect("v4");
+        let mut e = entry();
+
+        assert!(e.claim(&from_client(dst, at.port(), b"ping")));
+        assert_eq!(e.flows(), 1, "the datagram opened a flow");
+
+        assert!(
+            e.claim(&unreachable(dst, at.port(), 40000)),
+            "the unreachable is this layer's packet"
+        );
+        assert_eq!(e.flows(), 0, "and the flow it named is closed");
+
+        assert!(e.claim(&from_client(dst, at.port(), b"ping")));
+        assert_eq!(e.flows(), 1, "the next datagram opens a fresh flow");
+    }
+
+    /// An unreachable that names nothing still gets consumed - the flow it meant
+    /// is already gone - and a fake remote names the domain-keyed flow it stood for.
+    #[test]
+    fn an_unreachable_names_domain_flows_and_forgives_missing_ones() {
+        let mut e = entry();
+        let now = e.now();
+        let fake = e.pool_mut().assign("gone.test", 60, now).expect("a lease");
+        assert!(e.sessions.touch(
+            Destination {
+                host: "gone.test".to_string(),
+                port: 443,
+                sport: 40000,
+                is_domain: true,
+                dst_ip: fake,
+            },
+            now
+        ));
+
+        assert!(e.claim(&unreachable(fake, 443, 40000)));
+        assert!(
+            e.sessions.get("gone.test:443:40000").is_none(),
+            "the domain-keyed flow is closed"
+        );
+        assert!(
+            e.claim(&unreachable(Ipv4Addr::new(93, 184, 216, 34), 443, 40000)),
+            "an unreachable naming nothing is still consumed"
+        );
+    }
+
+    /// The whole channel end to end: a framed `stats.read` to gateway:80 comes
+    /// back as the reverse datagram, its payload opening to the ok-envelope the
+    /// app's channel would read.
+    #[test]
+    fn a_control_request_is_answered_on_the_reverse_datagram() {
+        const KEY: [u8; 32] = [0x5A; 32];
+        let mut e = entry();
+        e.set_control(KEY);
+        let gateway = e.pool().gateway_address();
+
+        // A request built exactly the way the app's channel builds one —
+        // message JSON under the same AES-256-CBC/PKCS7 frame.
+        let request = {
+            let json = serde_json::json!({
+                "version": 1,
+                "id": "E2E-1",
+                "action": "stats.read",
+                "payload": {},
+            });
+            let mut iv = [0u8; 16];
+            getrandom::fill(&mut iv).expect("random");
+            use cbc::cipher::block_padding::Pkcs7;
+            use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
+            let ct = cbc::Encryptor::<aes::Aes256>::new(&KEY.into(), &iv.into())
+                .encrypt_padded_vec::<Pkcs7>(json.to_string().as_bytes());
+            let mut wire = b"DLWENC1".to_vec();
+            wire.extend_from_slice(&iv);
+            wire.extend_from_slice(&ct);
+            wire
+        };
+
+        assert!(e.claim(&from_client(gateway, 80, &request)));
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "one answer packet");
+
+        let d = udp_packet::parse(&replies[0]).expect("the answer is a datagram");
+        assert_eq!((d.src, d.sport), (gateway, 80), "from the gateway's port");
+        assert_eq!(
+            (d.dst, d.dport),
+            (Ipv4Addr::new(10, 0, 0, 2), 40000),
+            "back to the client that asked"
+        );
+
+        let plain = {
+            assert_eq!(&d.payload[..7], b"DLWENC1");
+            let mut iv = [0u8; 16];
+            iv.copy_from_slice(&d.payload[7..23]);
+            use cbc::cipher::block_padding::Pkcs7;
+            use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
+            cbc::Decryptor::<aes::Aes256>::new(&KEY.into(), &iv.into())
+                .decrypt_padded_vec::<Pkcs7>(&d.payload[23..])
+                .expect("the response opens")
+        };
+        let resp: serde_json::Value = serde_json::from_slice(&plain).expect("json");
+        assert_eq!(resp["version"], 1);
+        assert_eq!(resp["id"], "E2E-1");
+        assert_eq!(resp["action"], "stats.read");
+        assert_eq!(resp["ok"], true);
+        assert!(resp["payload"]["startTime"].as_f64().unwrap() > 0.0);
+    }
+
+    /// Without a dispatcher the gateway claim is still consumed — the channel
+    /// owns the address — it just answers nothing.
+    #[test]
+    fn a_control_request_without_a_dispatcher_is_consumed() {
+        let mut e = entry();
+        let gateway = e.pool().gateway_address();
+        assert!(e.claim(&from_client(gateway, 80, b"anything")));
+        assert!(e.take_replies().is_empty(), "nothing answered");
+    }
+
+    /// `dns.lookup` against a live upstream: `preferIPv6` picks the family the
+    /// way the original's options 6/4 did, and `ips` carries the answer.
+    #[test]
+    fn dns_lookup_resolves_through_the_configured_resolver() {
+        const KEY: [u8; 32] = [0x5A; 32];
+        // A stub that answers whatever family the query asks — A or AAAA —
+        // with a fixed address per family.
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        let at = sock.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            for _ in 0..2 {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                    return;
+                };
+                let query = &buf[..n];
+                let qtype = u16::from_be_bytes([query[n - 4], query[n - 3]]);
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&query[0..2]);
+                reply.extend_from_slice(&0x8180u16.to_be_bytes());
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&[0u8; 4]);
+                reply.extend_from_slice(&query[12..]);
+                reply.extend_from_slice(&[0xC0, 0x0C]);
+                reply.extend_from_slice(&qtype.to_be_bytes());
+                reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+                reply.extend_from_slice(&60u32.to_be_bytes());
+                let rdata: &[u8] = if qtype == dns::TYPE_AAAA {
+                    reply.extend_from_slice(&16u16.to_be_bytes());
+                    &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]
+                } else {
+                    reply.extend_from_slice(&4u16.to_be_bytes());
+                    &[203, 0, 113, 9]
+                };
+                reply.extend_from_slice(rdata);
+                let _ = sock.send_to(&reply, from);
+            }
+        });
+
+        let mut upstreams = dns_tunnel::Upstreams::new();
+        upstreams.push(
+            dns_tunnel::Pool::System,
+            crate::dns_server::DnsServer::udp(at),
+        );
+        let mut e = Entry::new(
+            FakeIp::default_range().expect("default"),
+            53,
+            Some(Resolver::new(upstreams)),
+        );
+        e.set_control(KEY);
+        let gateway = e.pool().gateway_address();
+
+        for (prefer, want) in [
+            (serde_json::json!(false), "203.0.113.9"),
+            (serde_json::json!(true), "2001:db8::9"),
+        ] {
+            let request = {
+                let json = serde_json::json!({
+                    "version": 1, "id": "DNS-1", "action": "dns.lookup",
+                    "payload": {"host": "example.test", "preferIPv6": prefer},
+                });
+                let mut iv = [0u8; 16];
+                getrandom::fill(&mut iv).expect("random");
+                use cbc::cipher::block_padding::Pkcs7;
+                use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
+                let ct = cbc::Encryptor::<aes::Aes256>::new(&KEY.into(), &iv.into())
+                    .encrypt_padded_vec::<Pkcs7>(json.to_string().as_bytes());
+                let mut wire = b"DLWENC1".to_vec();
+                wire.extend_from_slice(&iv);
+                wire.extend_from_slice(&ct);
+                wire
+            };
+            assert!(e.claim(&from_client(gateway, 80, &request)));
+            let replies = e.take_replies();
+            assert_eq!(replies.len(), 1);
+            let d = udp_packet::parse(&replies[0]).expect("datagram");
+            let plain = {
+                let mut iv = [0u8; 16];
+                iv.copy_from_slice(&d.payload[7..23]);
+                use cbc::cipher::block_padding::Pkcs7;
+                use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
+                cbc::Decryptor::<aes::Aes256>::new(&KEY.into(), &iv.into())
+                    .decrypt_padded_vec::<Pkcs7>(&d.payload[23..])
+                    .expect("opens")
+            };
+            let resp: serde_json::Value = serde_json::from_slice(&plain).expect("json");
+            assert_eq!(resp["ok"], true, "{resp}");
+            let p = &resp["payload"];
+            assert_eq!(p["host"], "example.test");
+            assert_eq!(p["ips"], serde_json::json!([want]), "{p}");
+            assert_eq!(p["preferIPv6"], prefer);
+            assert_eq!(p["state"], 0);
+        }
+        handle.join().expect("stub");
     }
 }

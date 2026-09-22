@@ -12,7 +12,7 @@
 //! socket is non-blocking on purpose. That is the same contract `SsStream` keeps,
 //! and it is what lets `poll_pipe` drive one of these.
 
-use super::{Backend, Server};
+use super::{obfs, ws, Backend, Datagrams, Server};
 use crate::io_util::{Stream, TcpStreamBox};
 use crate::tls;
 use crate::vmess::{self, Chunked, Keys, RESP_LEN_RECORD};
@@ -62,6 +62,68 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
     Ok(Box::new(tls::connect(tcp, &sni, roots)?))
 }
 
+/// The obfs dispatch `backendConnectWithHost`/`backendHandshake` encodes in
+/// the flags: `websocket` → 0x20 → `DLWWSBackend` (real WS frames);
+/// `httpupgrade` → 0x40000 → the shared fake upgrade prefix. With an `ed=`
+/// early-data channel the request head rides the handshake base64url'd and
+/// is never written on the stream — `earlyDataToStringWithMaxLength:` plus
+/// flags|2 ("request sent"). The head the caller built goes out on the
+/// transport in every other case, exactly like `backendWriteRequest` after
+/// the prologue.
+fn open_obfs(srv: &Server, head: &[u8]) -> io::Result<Box<dyn Stream>> {
+    let io = open_socket(srv)?;
+    match srv.obfs.as_str() {
+        "" => {
+            let mut io = io;
+            io.write_all(head)?;
+            io.flush()?;
+            Ok(io)
+        }
+        "websocket" => {
+            let cfg = ws::Cfg::for_server(srv, srv.tls);
+            let arg = (cfg.early.via != 0).then(|| obfs::base64url_nopad(head));
+            let mut io = ws::WsStream::over(io, &cfg, arg.as_deref())?;
+            if arg.is_none() {
+                io.write_all(head)?;
+                io.flush()?;
+            }
+            Ok(Box::new(io))
+        }
+        "httpupgrade" => {
+            // `isKindOfClass DLWVmessBackend` makes the response status a
+            // pass-whatever — both protocols ride this class.
+            let (io, tail) = obfs::handshake(io, srv, srv.tls, true)?;
+            let mut io = obfs::SeedStream::new(tail, io);
+            io.write_all(head)?;
+            io.flush()?;
+            Ok(Box::new(io))
+        }
+        "http" => {
+            // flag 0x10: `backendHandshake` runs `backendWriteRequest`
+            // straight through — the head rides as the GET body under
+            // `Content-Length` (the wrap's `httpRequstWrap:&buf` form) and
+            // flag 2 ("request sent") lands at once: no response is waited
+            // for here. The response headers arrive prepended to the first
+            // upstream bytes, so the read side strips them lazily — the
+            // `flags & 8 && !(flags & 4)` `httpResponseParse` pass in
+            // `backendParseData`.
+            let mut wrap = obfs::request_wrap(srv, srv.tls, false, Some(head.len()));
+            wrap.extend_from_slice(head);
+            let mut io = io;
+            io.write_all(&wrap)?;
+            io.flush()?;
+            Ok(Box::new(obfs::ResponseStrip::new(io, true)))
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{other}: not one of the obfs transports this backend speaks \
+                 (websocket, httpupgrade and http are)"
+            ),
+        )),
+    }
+}
+
 /// Push queued ciphertext. A partial write keeps the tail rather than losing a
 /// record that only half fits.
 fn write_pending(inner: &mut dyn Stream, out: &mut Vec<u8>, off: &mut usize) -> io::Result<()> {
@@ -105,6 +167,19 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
              bundled yet",
             srv.kind
         ));
+    }
+    // The obfs names `backendConnectWithHost` maps for this class: websocket,
+    // httpupgrade and http are implemented; the others (mkcp, h2, grpc,
+    // quic) are their own transports.
+    match srv.obfs.as_str() {
+        "" | "websocket" | "httpupgrade" | "http" => {}
+        other => {
+            return Err(format!(
+                "{other}: not one of the obfs transports {} speaks \
+                 (websocket, httpupgrade and http are)",
+                srv.kind
+            ))
+        }
     }
     // A uuid is this backend's credential, and this subset of DLWServer has one
     // credential field, so it lives where the other backends keep theirs. A real
@@ -151,15 +226,41 @@ impl Backend for Vmess {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        let (head, keys) =
-            vmess::request_header(&self.uuid, target, now_secs()).map_err(invalid)?;
-        let mut inner = open_socket(&self.srv)?;
+        let (head, keys) = vmess::request_header(&self.uuid, target, vmess::CMD_TCP, now_secs())
+            .map_err(invalid)?;
+        let inner = open_obfs(&self.srv, &head)?;
         // The header is the first thing on the wire, and the body's first chunk
         // follows it without a gap - which is what the author's
-        // `backendEncodePacketWithBuffer:` plus `backendWriteVmessData` produce.
-        inner.write_all(&head)?;
-        inner.flush()?;
+        // `backendEncodePacketWithBuffer:` plus `backendWriteVmessData` produce
+        // (or the handshake carries it whole when `?ed=` embeds early data).
         Ok(Box::new(VmessStream::new(inner, keys).map_err(invalid)?))
+    }
+
+    fn udp_capable(&self) -> bool {
+        true
+    }
+
+    fn dial_udp(
+        &self,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        // The UDP command runs on the same connection the stream dial would
+        // open; only the header's command byte and the body's per-chunk
+        // datagram boundary differ.
+        let target = format!("{host}:{port}");
+        let (head, keys) = vmess::request_header(&self.uuid, &target, vmess::CMD_UDP, now_secs())
+            .map_err(invalid)?;
+        let inner = open_obfs(&self.srv, &head)?;
+        // The datagram channel runs non-blocking like the relay sockets it
+        // stands in for: `recv` reports WouldBlock when no packet arrived, and
+        // `send` keeps the caller's plaintext on a full queue.
+        inner.set_nonblocking(true)?;
+        Ok(Box::new(VmessUdp {
+            stream: VmessStream::new(inner, keys).map_err(invalid)?,
+        }))
     }
 }
 
@@ -174,11 +275,155 @@ impl Backend for Vless {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        let head = crate::vless::request_head(&self.uuid, target).map_err(invalid)?;
-        let mut inner = open_socket(&self.srv)?;
-        inner.write_all(&head)?;
-        inner.flush()?;
+        let head =
+            crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target).map_err(invalid)?;
+        let inner = open_obfs(&self.srv, &head)?;
         Ok(Box::new(VlessStream::new(inner)))
+    }
+
+    fn udp_capable(&self) -> bool {
+        true
+    }
+
+    fn dial_udp(
+        &self,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        // UDP over TCP: the destination goes in the head with cmd 0x02, and
+        // every datagram after it is `[len(2)][payload]` — no address per
+        // packet, one destination per channel.
+        let target = format!("{host}:{port}");
+        let head =
+            crate::vless::request_head(&self.uuid, vmess::CMD_UDP, &target).map_err(invalid)?;
+        let inner = open_obfs(&self.srv, &head)?;
+        inner.set_nonblocking(true)?;
+        Ok(Box::new(VlessUdp {
+            stream: VlessStream::new(inner),
+            out: Vec::new(),
+            out_off: 0,
+            wire: Vec::new(),
+            wire_off: 0,
+        }))
+    }
+}
+
+/// A VLESS UDP-over-TCP channel on top of `VlessStream`: the response head is
+/// stripped by the stream, and the datagram framing is a two-byte length then
+/// the payload, in each direction.
+struct VlessUdp {
+    stream: VlessStream,
+    /// The queued `[len][payload]` frame, owned by the channel once the
+    /// caller's plaintext has been encoded — the same contract `TrojanUdp`
+    /// keeps: a partially flushed frame is committed, `wants_write` asks the
+    /// poll loop to keep waking.
+    out: Vec<u8>,
+    out_off: usize,
+    wire: Vec<u8>,
+    wire_off: usize,
+}
+
+impl VlessUdp {
+    fn flush_pending(&mut self) -> io::Result<()> {
+        while self.out_off < self.out.len() {
+            match self.stream.write(&self.out[self.out_off..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => self.out_off += n,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.out.clear();
+        self.out_off = 0;
+        Ok(())
+    }
+
+    /// One whole `[len][payload]` frame off the wire buffer, or `None` while
+    /// the length or payload is still in flight. An oversized payload is
+    /// truncated to `buf`, matching the datagram backends.
+    fn take_packet(&mut self, buf: &mut [u8]) -> Option<usize> {
+        let avail = &self.wire[self.wire_off..];
+        if avail.len() < 2 {
+            return None;
+        }
+        let len = u16::from_be_bytes([avail[0], avail[1]]) as usize;
+        if avail.len() < 2 + len {
+            return None;
+        }
+        let payload = &avail[2..2 + len];
+        let n = payload.len().min(buf.len());
+        buf[..n].copy_from_slice(&payload[..n]);
+        self.wire_off += 2 + len;
+        if self.wire_off == self.wire.len() {
+            self.wire.clear();
+            self.wire_off = 0;
+        } else if self.wire_off > 65536 {
+            self.wire.drain(..self.wire_off);
+            self.wire_off = 0;
+        }
+        Some(n)
+    }
+}
+
+impl Datagrams for VlessUdp {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vless uot datagram exceeds the two-byte length field",
+            ));
+        }
+        match self.flush_pending() {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::ErrorKind::WouldBlock.into())
+            }
+            other => other?,
+        }
+        self.out
+            .extend_from_slice(&(data.len() as u16).to_be_bytes());
+        self.out.extend_from_slice(data);
+        match self.flush_pending() {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            other => other,
+        }
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.flush_pending() {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            other => other?,
+        }
+        loop {
+            if let Some(n) = self.take_packet(buf) {
+                return Ok(n);
+            }
+            let mut tmp = [0u8; 16384];
+            match self.stream.read(&mut tmp) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the vless uot channel closed",
+                    ))
+                }
+                Ok(n) => self.wire.extend_from_slice(&tmp[..n]),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.stream.poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        !self.out.is_empty() || self.stream.wants_write()
     }
 }
 
@@ -292,10 +537,8 @@ fn try_decode(r: &mut ReadSide) -> Result<Decoded, String> {
                             compact(&mut r.wire, &mut r.wire_off);
                             return Ok(Decoded::Need);
                         }
-                        let n = u16::from_be_bytes([
-                            r.wire[r.wire_off],
-                            r.wire[r.wire_off + 1],
-                        ]) as usize;
+                        let n = u16::from_be_bytes([r.wire[r.wire_off], r.wire[r.wire_off + 1]])
+                            as usize;
                         r.wire_off += 2;
                         r.awaiting = Some(n);
                         n
@@ -355,6 +598,43 @@ impl Read for VmessStream {
                 Ok(0) => {
                     // Clean only if nothing is half-read; a record that stops
                     // mid-way is a cut stream, not an end.
+                    if r.wire.len() == r.wire_off {
+                        return Ok(0);
+                    }
+                    return Err(invalid("stream ended inside a record".into()));
+                }
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl VmessStream {
+    /// One body chunk, whole — the UDP command's datagram boundary. The chunk
+    /// stream already frames each packet, so a datagram is exactly one decoded
+    /// `plain`; a buffer smaller than the packet truncates it the way a short
+    /// UDP receive does.
+    fn read_chunk(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let mut r = self.r.lock().expect("read side");
+        loop {
+            if r.off < r.plain.len() {
+                let n = out.len().min(r.plain.len() - r.off);
+                out[..n].copy_from_slice(&r.plain[r.off..r.off + n]);
+                // Whatever did not fit is this datagram's tail: dropped, not
+                // carried into the next read the way a stream would carry it.
+                r.off = r.plain.len();
+                return Ok(n);
+            }
+            match try_decode(&mut r).map_err(invalid)? {
+                Decoded::Plain => continue,
+                Decoded::Need => {}
+            }
+            match fill(&mut r, &mut *self.inner) {
+                Ok(0) => {
                     if r.wire.len() == r.wire_off {
                         return Ok(0);
                     }
@@ -431,13 +711,72 @@ impl Stream for VmessStream {
         // Half-close is the end of the body here: the protocol has no end marker
         // for a stream transfer, so the FIN is what says the request is over. The
         // queue is pushed first, or the peer would see a cut mid-chunk.
-        if let Ok(mut guard) = self.w.lock() {
+        {
+            let mut guard = self
+                .w
+                .lock()
+                .map_err(|_| io::Error::other("vmess write side poisoned"))?;
             let w: &mut WriteSide = &mut guard;
-            if let Ok(mut same) = self.inner.dup() {
-                let _ = write_pending(&mut *same, &mut w.out, &mut w.out_off);
+            // `inner` may be a TLS session whose write side is shared with the
+            // read half; a duplicate handle drives the same queue without
+            // borrowing self.inner across the lock. A dead socket (BrokenPipe,
+            // reset) or a failed duplicate is a real error, not backpressure:
+            // it must surface rather than masquerade as WouldBlock, or the
+            // relay retries a corpse forever.
+            let mut same = self.inner.dup()?;
+            write_pending(&mut *same, &mut w.out, &mut w.out_off)?;
+            if !w.out.is_empty() {
+                // The FIN must not overtake queued ciphertext: report
+                // WouldBlock so the relay retries once the socket drains it.
+                return Err(io::ErrorKind::WouldBlock.into());
             }
         }
         self.inner.shutdown_write()
+    }
+}
+
+/// The UDP command's channel: the same `VmessStream` machinery, but `send`
+/// seals exactly one chunk per datagram — the protocol's packet boundary —
+/// and `recv` reads exactly one chunk back.
+struct VmessUdp {
+    stream: VmessStream,
+}
+
+impl Datagrams for VmessUdp {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() > MAX_CHUNK {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a datagram cannot straddle chunks",
+            ));
+        }
+        // `write` seals the whole buffer into one chunk, so a datagram maps to
+        // one wire record. A partial accept means backpressure kept it queued;
+        // the plaintext stays the caller's to retry, like the stream's own
+        // contract.
+        let n = self.stream.write(data)?;
+        if n != data.len() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.stream.flush()
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Queued ciphertext drains on any servicing, not only on send: a
+        // channel whose queue filled is still owed its earlier datagrams.
+        match self.stream.flush() {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            other => other?,
+        }
+        self.stream.read_chunk(buf)
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.stream.poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        self.stream.wants_write()
     }
 }
 
@@ -579,8 +918,9 @@ impl Stream for VlessStream {
 mod tests {
     use super::*;
 
-    /// The body the origin serves, asserted on rather than counted.
-    const MARKER: &[u8] = b"SHADOWCORE_SS_OK";
+    /// The body the origin serves, asserted on rather than counted. The Go
+    /// peer's `-origin` mode writes it; a python http.server does not.
+    const MARKER: &[u8] = b"SHADOWCORE-ORIGIN-OK";
 
     fn node(kind: &str) -> Server {
         Server {
@@ -601,6 +941,13 @@ mod tests {
     /// nobody here wrote, and it is a peer rather than a dependency - nothing under
     /// `core/` links or imports it.
     fn reaches_through(kind: &str, env_var: &str) {
+        reaches_with(kind, env_var, "", "");
+    }
+
+    /// `reaches_through` behind an obfs transport: `obfs` is the server
+    /// field's value (`websocket`, `httpupgrade`), `path` the configured
+    /// request path — including any `ed=` early-data token.
+    fn reaches_with(kind: &str, env_var: &str, obfs: &str, path: &str) {
         let addr = std::env::var(env_var).unwrap_or_else(|_| panic!("set {env_var}=host:port"));
         let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
         let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("set the origin address");
@@ -610,6 +957,8 @@ mod tests {
         srv.host = host.into();
         srv.port = port.parse().expect("port");
         srv.password = uuid;
+        srv.obfs = obfs.into();
+        srv.path = path.into();
         let backend = new(&srv).expect("backend");
 
         let mut conn = backend.dial(&target).expect("dial");
@@ -620,6 +969,10 @@ mod tests {
         // Exit on the marker, never on a byte count: a count once reported a lost
         // packet that had not been lost, because the response head is longer than
         // the body it was counting.
+        // A peer that accepts the request and then stalls must fail the test,
+        // not park it: non-blocking reads plus an outer deadline.
+        conn.set_nonblocking(true).expect("nonblocking");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
@@ -630,6 +983,13 @@ mod tests {
                     if got.windows(MARKER.len()).any(|w| w == MARKER) {
                         break;
                     }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{kind}: node stalled; the body never arrived within the deadline"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 Err(e) => panic!("{kind}: read through the node: {e}"),
             }
@@ -651,6 +1011,163 @@ mod tests {
     #[ignore = "needs a node: run scripts/interop.sh"]
     fn vmess_carries_a_body_both_ways_through_a_node() {
         reaches_through("Vmess", "SHADOWCORE_VMESS_INTEROP");
+    }
+
+    /// `obfs=websocket` — the flag-0x20 `DLWWSBackend` path: upgrade
+    /// handshake, then every vmess byte inside masked binary frames. The peer
+    /// is Xray's `ws` transport.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vmess_over_websocket_reaches_through_a_node() {
+        let path = std::env::var("SHADOWCORE_INTEROP_PATH").unwrap_or_else(|_| "/ws".into());
+        reaches_with("Vmess", "SHADOWCORE_VMESS_WS_INTEROP", "websocket", &path);
+    }
+
+    /// `obfs=websocket` with `?ed=2048` — the request head leaves the stream
+    /// entirely and rides the handshake's `Sec-WebSocket-Protocol` header,
+    /// base64url'd, exactly like `earlyDataToStringWithMaxLength:` produces.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vmess_over_websocket_early_data_reaches_through_a_node() {
+        let path =
+            std::env::var("SHADOWCORE_INTEROP_PATH").unwrap_or_else(|_| "/ws?ed=2048".into());
+        reaches_with("Vmess", "SHADOWCORE_VMESS_WSED_INTEROP", "websocket", &path);
+    }
+
+    /// `obfs=http` — flag 0x10: the head rides as the GET body under
+    /// `Content-Length`, upgrade block included; the response parses
+    /// accept-any on this class, then the stream is raw.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vmess_over_http_reaches_through_a_node() {
+        let path = std::env::var("SHADOWCORE_INTEROP_PATH").unwrap_or_else(|_| "/".into());
+        reaches_with("Vmess", "SHADOWCORE_VMESS_HTTP_INTEROP", "http", &path);
+    }
+
+    /// `obfs=httpupgrade` — flag 0x40000: the fake upgrade prefix then the
+    /// raw vmess stream. The peer is Xray's `httpupgrade` transport.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vmess_over_httpupgrade_reaches_through_a_node() {
+        let path = std::env::var("SHADOWCORE_INTEROP_PATH").unwrap_or_else(|_| "/hu".into());
+        reaches_with("Vmess", "SHADOWCORE_VMESS_HU_INTEROP", "httpupgrade", &path);
+    }
+
+    /// `obfs=http` on VLESS — the same class, so the same flag-0x10
+    /// contract: head as GET body, lazy response strip, raw stream after.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vless_over_http_reaches_through_a_node() {
+        let path = std::env::var("SHADOWCORE_INTEROP_PATH").unwrap_or_else(|_| "/".into());
+        reaches_with("VLESS", "SHADOWCORE_VLESS_HTTP_INTEROP", "http", &path);
+    }
+
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vless_over_websocket_reaches_through_a_node() {
+        let path = std::env::var("SHADOWCORE_INTEROP_PATH").unwrap_or_else(|_| "/ws".into());
+        reaches_with("VLESS", "SHADOWCORE_VLESS_WS_INTEROP", "websocket", &path);
+    }
+
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vless_over_httpupgrade_reaches_through_a_node() {
+        let path = std::env::var("SHADOWCORE_INTEROP_PATH").unwrap_or_else(|_| "/hu".into());
+        reaches_with("VLESS", "SHADOWCORE_VLESS_HU_INTEROP", "httpupgrade", &path);
+    }
+
+    /// One datagram up the UDP command's chunk stream and the echo back down,
+    /// through a node this project did not write — the same independence
+    /// argument `reaches_through` makes for TCP.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vmess_udp_carries_a_datagram_both_ways_through_a_node() {
+        let addr = std::env::var("SHADOWCORE_VMESS_INTEROP")
+            .unwrap_or_else(|_| panic!("set SHADOWCORE_VMESS_INTEROP=host:port"));
+        let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
+        let target =
+            std::env::var("SHADOWCORE_INTEROP_UDP_TARGET").expect("set the udp echo address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let (thost, tport) = target.split_once(':').expect("host:port");
+
+        let mut srv = node("Vmess");
+        srv.host = host.into();
+        srv.port = port.parse().expect("port");
+        srv.password = uuid;
+        let backend = new(&srv).expect("backend");
+        assert!(backend.udp_capable(), "the backend advertises UDP");
+
+        let mut chan = backend
+            .dial_udp(thost, tport.parse().expect("port"), 1, false)
+            .expect("dial_udp");
+        const MSG: &[u8] = b"SHADOWCORE-UDP-ECHO";
+        chan.send(MSG).expect("send the datagram");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut buf = [0u8; 2048];
+        loop {
+            match chan.recv(&mut buf) {
+                Ok(n) => {
+                    assert_eq!(&buf[..n], MSG, "the echo returns the same datagram");
+                    break;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "vmess udp: node stalled; the echo never arrived within the deadline"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("vmess udp: read through the node: {e}"),
+            }
+        }
+    }
+
+    /// The VLESS UDP-over-TCP leg through the same independent nodes: cmd
+    /// 0x02 in the head, then `[len][payload]` frames — asserted against a
+    /// UDP echo so the round trip is end to end.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vless_udp_carries_a_datagram_both_ways_through_a_node() {
+        let addr = std::env::var("SHADOWCORE_VLESS_INTEROP")
+            .unwrap_or_else(|_| panic!("set SHADOWCORE_VLESS_INTEROP=host:port"));
+        let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
+        let target =
+            std::env::var("SHADOWCORE_INTEROP_UDP_TARGET").expect("set the udp echo address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let (thost, tport) = target.split_once(':').expect("host:port");
+
+        let mut srv = node("VLESS");
+        srv.host = host.into();
+        srv.port = port.parse().expect("port");
+        srv.password = uuid;
+        let backend = new(&srv).expect("backend");
+        assert!(backend.udp_capable(), "the backend advertises UDP");
+
+        let mut chan = backend
+            .dial_udp(thost, tport.parse().expect("port"), 1, false)
+            .expect("dial_udp");
+        const MSG: &[u8] = b"SHADOWCORE-VLESS-UOT";
+        chan.send(MSG).expect("send the datagram");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut buf = [0u8; 2048];
+        loop {
+            match chan.recv(&mut buf) {
+                Ok(n) => {
+                    assert_eq!(&buf[..n], MSG, "the echo returns the same datagram");
+                    break;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "vless uot: node stalled; the echo never arrived within the deadline"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("vless uot: read through the node: {e}"),
+            }
+        }
     }
 
     /// Both type strings are served by this one builder, which is the registry's
@@ -713,5 +1230,320 @@ mod tests {
         assert!(e.contains("pinned certificate"), "got: {e}");
         s.cert = "/nonexistent/node.der".into();
         assert!(new(&s).is_ok());
+    }
+
+    /// R000-F05: a transport whose writes are wedged, then dead. `write`
+    /// accepts nothing so ciphertext stays queued; `dup` hands back a copy
+    /// that reports `kind` once `dead` is set — which is what a reset peer
+    /// looks like to the shutdown flush.
+    struct Gated {
+        dead: Arc<std::sync::atomic::AtomicBool>,
+        kind: io::ErrorKind,
+        fin: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Read for Gated {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    impl Write for Gated {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            if self.dead.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(io::Error::from(self.kind))
+            } else {
+                Ok(0) // full buffer: the queue stays parked
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Stream for Gated {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            Ok(Box::new(Gated {
+                dead: Arc::clone(&self.dead),
+                kind: self.kind,
+                fin: Arc::clone(&self.fin),
+            }))
+        }
+        fn shutdown_write(&self) -> io::Result<()> {
+            self.fin.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn gated_vmess(
+        kind: io::ErrorKind,
+    ) -> (
+        VmessStream,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fin = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let keys = Keys {
+            body_key: [1; 16],
+            body_iv: [2; 16],
+            resp_key: [3; 16],
+            resp_iv: [4; 16],
+            response_auth: 5,
+        };
+        let s = VmessStream::new(
+            Box::new(Gated {
+                dead: Arc::clone(&dead),
+                kind,
+                fin: Arc::clone(&fin),
+            }),
+            keys,
+        )
+        .expect("stream");
+        (s, dead, fin)
+    }
+
+    /// A dead socket mid-shutdown is a fatal error, not backpressure: the old
+    /// code swallowed it into WouldBlock and the relay retried a corpse
+    /// forever. The queued ciphertext stays queued, the error surfaces as
+    /// itself, and no FIN is claimed.
+    #[test]
+    fn shutdown_write_surfaces_a_dead_transport() {
+        use std::sync::atomic::Ordering;
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset] {
+            let (mut s, dead, fin) = gated_vmess(kind);
+            s.write_all(b"GET / HTTP/1.0\r\n\r\n").expect("queued");
+            dead.store(true, Ordering::SeqCst);
+            let e = s.shutdown_write().expect_err("a dead peer must fail");
+            assert_eq!(
+                e.kind(),
+                kind,
+                "the transport's own error must surface unchanged"
+            );
+            assert_ne!(
+                e.kind(),
+                io::ErrorKind::WouldBlock,
+                "a fatal error relabelled backpressure is an infinite retry"
+            );
+            assert!(!fin.load(Ordering::SeqCst), "no FIN may be claimed");
+        }
+    }
+
+    /// The two other branches of the same contract: a parked tail answers
+    /// WouldBlock (the relay retries once the socket drains it), and a queue
+    /// that drains reaches the real FIN on the transport.
+    #[test]
+    fn shutdown_write_reports_backpressure_only_while_a_tail_is_parked() {
+        use std::sync::atomic::Ordering;
+        let (mut s, _dead, fin) = gated_vmess(io::ErrorKind::BrokenPipe);
+        s.write_all(b"data").expect("queued");
+        let e = s.shutdown_write().expect_err("still queued");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        assert!(!fin.load(Ordering::SeqCst));
+
+        // A transport that takes everything drains the queue; shutdown then
+        // reaches the real FIN.
+        struct Drain {
+            fin: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Read for Drain {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl Write for Drain {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Drain {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Ok(Box::new(Drain {
+                    fin: Arc::clone(&self.fin),
+                }))
+            }
+            fn shutdown_write(&self) -> io::Result<()> {
+                self.fin.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let fin2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let keys = Keys {
+            body_key: [1; 16],
+            body_iv: [2; 16],
+            resp_key: [3; 16],
+            resp_iv: [4; 16],
+            response_auth: 5,
+        };
+        let mut s2 = VmessStream::new(
+            Box::new(Drain {
+                fin: Arc::clone(&fin2),
+            }),
+            keys,
+        )
+        .expect("stream");
+        s2.write_all(b"data").expect("written");
+        s2.shutdown_write().expect("clean FIN");
+        assert!(fin2.load(Ordering::SeqCst));
+    }
+
+    /// A scriptable transport for the UoT channel: writes are recorded (or
+    /// refused while `writable` is false), reads replay a script then answer
+    /// WouldBlock — or EOF once `closed` is set. The test keeps a handle.
+    #[derive(Default)]
+    struct PipeState {
+        written: Vec<u8>,
+        reads: std::collections::VecDeque<Vec<u8>>,
+        writable: bool,
+        closed: bool,
+    }
+
+    struct Pipe {
+        state: Arc<std::sync::Mutex<PipeState>>,
+    }
+
+    impl Read for Pipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut st = self.state.lock().unwrap();
+            if let Some(chunk) = st.reads.pop_front() {
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                Ok(n)
+            } else if st.closed {
+                Ok(0)
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+    }
+
+    impl Write for Pipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut st = self.state.lock().unwrap();
+            if !st.writable {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            st.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Stream for Pipe {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            unimplemented!()
+        }
+        fn shutdown_write(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A channel whose peer has already sent its two-byte response head
+    /// (`version, addons-len 0`) followed by the scripted frames.
+    fn uot_channel(reads: &[&[u8]]) -> (VlessUdp, Arc<std::sync::Mutex<PipeState>>) {
+        let state = Arc::new(std::sync::Mutex::new(PipeState {
+            written: Vec::new(),
+            reads: reads.iter().map(|c| c.to_vec()).collect(),
+            writable: true,
+            closed: false,
+        }));
+        let chan = VlessUdp {
+            stream: VlessStream::new(Box::new(Pipe {
+                state: Arc::clone(&state),
+            })),
+            out: Vec::new(),
+            out_off: 0,
+            wire: Vec::new(),
+            wire_off: 0,
+        };
+        (chan, state)
+    }
+
+    /// Each datagram is `[len(2)][payload]` — the UoT frame carries no
+    /// address because the head already fixed the destination.
+    #[test]
+    fn uot_send_frames_length_then_payload() {
+        let (mut chan, st) = uot_channel(&[]);
+        chan.send(b"hello").expect("send");
+        assert_eq!(
+            st.lock().unwrap().written,
+            &[0, 5, b'h', b'e', b'l', b'l', b'o'][..]
+        );
+    }
+
+    /// The same backpressure contract every stream channel keeps: a full
+    /// socket queues the frame (send reports success — the plaintext is
+    /// already encoded and owned), the next send answers WouldBlock, and the
+    /// queue drains in order once the socket takes bytes again.
+    #[test]
+    fn uot_a_busy_socket_queues_the_frame_instead_of_dropping_it() {
+        let (mut chan, st) = uot_channel(&[]);
+        st.lock().unwrap().writable = false;
+        chan.send(b"one").expect("queued, not dropped");
+        assert!(chan.wants_write());
+        let e = chan.send(b"two").expect_err("the second send cannot queue");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+
+        st.lock().unwrap().writable = true;
+        chan.send(b"two").expect("first drains, second queues");
+        assert_eq!(
+            st.lock().unwrap().written,
+            &[0, 3, b'o', b'n', b'e', 0, 3, b't', b'w', b'o'][..]
+        );
+        assert!(!chan.wants_write());
+    }
+
+    /// The response head is consumed before the first frame: `[0,0]` then
+    /// `[len][payload]` yields exactly the payload, and a frame split across
+    /// reads is backpressure, not corruption.
+    #[test]
+    fn uot_recv_strips_the_response_head_and_reassembles_frames() {
+        let (mut chan, st) = uot_channel(&[&[0, 0, 0, 4, b'p'], &[b'i', b'n', b'g']]);
+        let mut buf = [0u8; 64];
+        // The first call drains head + first chunk + second chunk until the
+        // frame is whole — one recv returns the payload.
+        assert_eq!(chan.recv(&mut buf).expect("frame"), 4);
+        assert_eq!(&buf[..4], b"ping");
+
+        // A frame whose length alone has not fully arrived answers
+        // WouldBlock and completes when the rest lands.
+        st.lock().unwrap().reads.push_back(vec![0]);
+        let e = chan.recv(&mut buf).expect_err("half a length byte");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        st.lock()
+            .unwrap()
+            .reads
+            .push_back(vec![3, b'a', b'b', b'c']);
+        assert_eq!(chan.recv(&mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"abc");
+    }
+
+    /// The channel closing ends the flow. Which error surfaces depends on
+    /// where the close lands: before the response head it is the stream's own
+    /// "peer closed" InvalidData; after the head it is the channel's
+    /// UnexpectedEof — either way an Err, and the proxy flow tears down.
+    #[test]
+    fn uot_a_closed_channel_is_an_error_not_a_retry() {
+        let (mut chan, st) = uot_channel(&[]);
+        st.lock().unwrap().closed = true;
+        let mut buf = [0u8; 16];
+        let e = chan.recv(&mut buf).expect_err("closed before the head");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        let (mut chan, st) = uot_channel(&[&[0, 0]]);
+        assert_eq!(
+            chan.recv(&mut buf)
+                .expect_err("only the head arrived")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        st.lock().unwrap().closed = true;
+        let e = chan.recv(&mut buf).expect_err("closed after the head");
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

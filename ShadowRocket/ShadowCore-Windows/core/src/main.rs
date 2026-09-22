@@ -12,17 +12,28 @@ mod backend;
 mod buf;
 mod cipher;
 mod config;
+mod control;
 mod dns;
+mod dns_server;
 mod dns_tunnel;
+mod doh;
 mod fakeip;
+mod h2;
+mod h3;
+mod icmp;
 mod inbound;
 mod io_util;
 mod net;
 mod poller;
 mod queue;
+mod quic;
+mod quic_sni;
 #[cfg(unix)]
 mod relay_pool;
+mod rules;
+mod snell;
 mod socks;
+mod ssr;
 mod stream;
 mod tls;
 mod tun;
@@ -38,6 +49,9 @@ use std::net::TcpListener;
 use std::sync::Arc;
 
 const VERSION: &str = "0.2.0 (Rust, foundation)";
+
+/// The port the DNS hijack answers on, which is also the port a client queries.
+const DNS_PORT: u16 = 53;
 
 /// Test-only allocation counter. The F4 gate is "the zero-copy path performs
 /// no extra allocation", which can only be checked by counting allocations
@@ -148,9 +162,32 @@ fn main() {
         }
     };
 
-    // TUN mode: intercept a port on a device instead of listening on a socket.
+    // The decision engine's rule set: inline text plus the rule file, loaded
+    // once and shared with the tunnel when it runs.
+    let rule_set = match load_rules(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rules: {e}");
+            return;
+        }
+    };
+
+    // The fake-IP pool is process-global in the original (`DLWDNSContext
+    // sharedInstance`): the DNS hijack assigns names from it and the SOCKS5
+    // associate reverse-looks-up the same table.
+    let pool: udp_entry::SharedPool = Arc::new(std::sync::Mutex::new(
+        fakeip::FakeIp::default_range().expect("the default fake-IP range parses"),
+    ));
+
+    // TUN mode runs *alongside* the listener — `startAllTunnels` brings the
+    // proxy and the packet tunnels up together, so the packet side gets a
+    // thread and the listener keeps this one.
     if let Some(tun_cfg) = cfg.tun.clone() {
-        run_tun(&tun_cfg, backend);
+        let backend = Arc::clone(&backend);
+        let rule_set = rule_set.clone();
+        let pool = Arc::clone(&pool);
+        let control_key = cfg.control_key.clone();
+        std::thread::spawn(move || run_tun(tun_cfg, backend, rule_set, pool, control_key));
     }
 
     let mode = inbound::Mode::Mixed;
@@ -166,19 +203,99 @@ fn main() {
         cfg.listen,
         backend.name()
     );
-    inbound::serve(listener, backend, mode);
+    // The proxy stream's rule surface: the manager, the resolver a
+    // `needsResolve` answer sends a name through (`dns-server`), and the
+    // direct backend a DIRECT decision is carried on.
+    let consult = rule_set.map(|rules| {
+        let resolver = {
+            let mut upstreams = dns_tunnel::Upstreams::new();
+            // `parseDnsServers:` per pool: dns-server is the main list, the rest
+            // are the named pools the engine falls back through.
+            for (pool, list) in [
+                (dns_tunnel::Pool::System, &cfg.dns_server),
+                (dns_tunnel::Pool::Direct, &cfg.direct_dns_server),
+                (dns_tunnel::Pool::Fallback, &cfg.fallback_dns_server),
+                (dns_tunnel::Pool::Proxy, &cfg.proxy_dns_server),
+            ] {
+                for entry in crate::dns_server::parse_list(&list.join(",")) {
+                    match entry {
+                        Ok(server) => upstreams.push(pool, server),
+                        Err(why) => eprintln!("dns server skipped: {why}"),
+                    }
+                }
+            }
+            (!upstreams.is_empty()).then(|| dns_tunnel::Resolver::new(upstreams))
+        };
+        let direct = crate::backend::direct::new(&crate::backend::Server::default())
+            .expect("the direct backend builds");
+        Arc::new(
+            inbound::Consult::new(
+                rules,
+                resolver,
+                Some(Arc::from(direct) as Arc<dyn backend::Backend>),
+            )
+            .with_pool(pool),
+        )
+    });
+    inbound::serve(listener, backend, mode, consult);
+}
+
+/// Compile the config's rule set: inline text first, the rule file appended,
+/// so one engine sees one ordered list. `None` means no rules were configured
+/// at all, which is a different thing from an empty file - the original's
+/// routing types make that distinction load-bearing.
+fn load_rules(cfg: &config::Config) -> Result<Option<Arc<rules::Rules>>, String> {
+    let mut text = String::new();
+    if let Some(inline) = &cfg.rules {
+        text.push_str(inline);
+        text.push('\n');
+    }
+    if let Some(path) = &cfg.rule_file {
+        let body = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+        text.push_str(&body);
+    }
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut rules = rules::load(&text)?;
+    // `mmdbWithName:` searches the rules directory first — the two fixed
+    // names beside `rule_file` bind their tiers when present; explicit
+    // `geoip-mmdb`/`asn-mmdb` keys override either.
+    if let Some(dir) = cfg
+        .rule_file
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).parent())
+    {
+        rules.load_mmdb_dir(dir);
+    }
+    if let Some(p) = &cfg.geoip_mmdb {
+        rules.set_geoip_mmdb(std::path::Path::new(p))?;
+    }
+    if let Some(p) = &cfg.asn_mmdb {
+        rules.set_asn_mmdb(std::path::Path::new(p))?;
+    }
+    Ok(Some(Arc::new(rules)))
 }
 
 /// Run as a TUN proxy: packets arrive on the device, smoltcp terminates TCP,
 /// and each flow is relayed through the configured backend.
 ///
 /// Never returns: the loop owns the device until the process is stopped.
-fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> ! {
+fn run_tun(
+    tun_cfg: config::TunConfig,
+    backend: Arc<dyn backend::Backend>,
+    rule_set: Option<Arc<rules::Rules>>,
+    pool: udp_entry::SharedPool,
+    control_key: Option<String>,
+) -> ! {
     let dev = match tun::open(tun_cfg.unit) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("tun-selftest: open failed: {e}");
+            eprintln!("run-tun: open failed: {e}");
+            #[cfg(unix)]
             eprintln!("hint: creating a TUN interface requires root (or a VpnService fd), retry with sudo");
+            #[cfg(windows)]
+            eprintln!("hint: run elevated, and place wintun.dll beside the executable");
             std::process::exit(1);
         }
     };
@@ -192,6 +309,17 @@ fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> !
     );
     let mut tunnel =
         tunnel::Tunnel::new(dev, tun_cfg.address, tun_cfg.prefix, backend, tun_cfg.port);
+    // The rule set goes in before the DNS hijack so the entry it installs is
+    // born matching rules too.
+    if let Some(rules) = rule_set {
+        tunnel.set_rules(rules);
+    }
+    // Names are answered locally with a fake address, and the *name* behind that address is
+    // what an outbound flow is dialled with, so the exit node does the resolving.
+    println!(
+        "  {}",
+        install_dns(&mut tunnel, &tun_cfg, &pool, control_key)
+    );
     loop {
         tunnel.poll();
         // Wait on the device *and* every flow's far side. Waiting on the device
@@ -203,15 +331,19 @@ fn run_tun(tun_cfg: &config::TunConfig, backend: Arc<dyn backend::Backend>) -> !
 }
 
 /// F2 acceptance: bring up a TUN device and read one IP packet.
-/// Creating an interface needs root, so report the exact remedy when it fails.
+/// Creating an interface needs elevation, so report the exact remedy when it
+/// fails.
 fn tun_selftest() {
     let mut dev = match tun::open(0) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("tun-selftest: open failed: {e}");
+            #[cfg(unix)]
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 eprintln!("hint: creating a TUN interface requires root, retry with sudo");
             }
+            #[cfg(windows)]
+            eprintln!("hint: run elevated, and place wintun.dll beside the executable");
             std::process::exit(1);
         }
     };
@@ -220,19 +352,9 @@ fn tun_selftest() {
 
     // Point-to-point /30 so the peer address exists to ping at.
     let (local, peer) = ("10.9.0.1", "10.9.0.2");
-    if !run("ifconfig", &[&ifname, "inet", local, peer, "up"]) {
-        eprintln!("hint: configure it manually, then rerun:");
-        eprintln!("  sudo ifconfig {ifname} inet {local} {peer} up");
-        std::process::exit(1);
-    }
+    selftest_configure(&ifname, local, peer);
     println!("tun-selftest: {ifname} = {local} -> {peer}, generating traffic");
-
-    // The ping leaves through the tun, so we should read its echo request.
-    let _ping = std::process::Command::new("ping")
-        .args(["-c", "1", "-t", "3", peer])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    selftest_ping(peer);
 
     dev.set_nonblocking(true).ok();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -252,7 +374,7 @@ fn tun_selftest() {
             }
         }
     }
-    run("ifconfig", &[&ifname, "down"]);
+    selftest_teardown(&ifname);
 
     match seen {
         Some((len, ver, proto)) => {
@@ -263,6 +385,70 @@ fn tun_selftest() {
             std::process::exit(1);
         }
     }
+}
+
+/// Give the interface its test addresses. Wintun adapters have no address of
+/// their own, so `netsh` assigns the /30; on Unix the ifconfig call both
+/// numbers the link and brings it up.
+#[cfg(windows)]
+fn selftest_configure(ifname: &str, local: &str, _peer: &str) {
+    if !run(
+        "netsh",
+        &[
+            "interface",
+            "ipv4",
+            "set",
+            "address",
+            &format!("name={ifname}"),
+            "source=static",
+            &format!("address={local}"),
+            "mask=255.255.255.252",
+            "gateway=none",
+        ],
+    ) {
+        eprintln!("hint: configure it manually, then rerun:");
+        eprintln!("  netsh interface ipv4 set address name=\"{ifname}\" source=static address={local} mask=255.255.255.252 gateway=none");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(unix)]
+fn selftest_configure(ifname: &str, local: &str, peer: &str) {
+    if !run("ifconfig", &[ifname, "inet", local, peer, "up"]) {
+        eprintln!("hint: configure it manually, then rerun:");
+        eprintln!("  sudo ifconfig {ifname} inet {local} {peer} up");
+        std::process::exit(1);
+    }
+}
+
+/// One echo request towards the peer; it leaves through the tunnel so the
+/// device should read it.
+#[cfg(windows)]
+fn selftest_ping(peer: &str) {
+    let _ping = std::process::Command::new("ping")
+        .args(["-n", "1", "-w", "3000", peer])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+#[cfg(unix)]
+fn selftest_ping(peer: &str) {
+    let _ping = std::process::Command::new("ping")
+        .args(["-c", "1", "-t", "3", peer])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Put the interface back. A Wintun adapter created without a GUID is
+/// temporary - it disappears when our handle drops, so nothing else is owed.
+#[cfg(windows)]
+fn selftest_teardown(_ifname: &str) {}
+
+#[cfg(unix)]
+fn selftest_teardown(ifname: &str) {
+    run("ifconfig", &[ifname, "down"]);
 }
 
 /// Root-free half of the F2 gate: exercises the same `TunDevice` contract
@@ -317,4 +503,130 @@ fn run(prog: &str, args: &[&str]) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Install the DNS hijack when the config carries an upstream, and say which way it went.
+///
+/// Split out of `run_tun` so it can be exercised without elevation: creating the interface is
+/// the only part that needs privileges, and this is the part that decides whether the fake-IP
+/// path - answering names locally and dialling the name that an address stands for - is
+/// reachable from the binary at all.
+///
+/// It stays off unless asked for, and that is deliberate: fake-IP mode without a resolver
+/// answers every name with an address nothing can reach, which is worse than leaving DNS
+/// alone (`tunnel::intercept_udp` documents the same reasoning).
+fn install_dns<D: tun::TunDevice>(
+    tunnel: &mut tunnel::Tunnel<D>,
+    tun: &config::TunConfig,
+    pool: &udp_entry::SharedPool,
+    control_key: Option<String>,
+) -> String {
+    match tun.dns {
+        Some(upstream) => {
+            let gates = udp::Gates {
+                stun_response: tun.stun_response_ip,
+                disable_stun: tun.disable_stun,
+                block_quic: tun.block_quic,
+                hijack_dns: tun.hijack_dns.clone(),
+            };
+            // `dlw_networkDataEncryptionKey`: the provisioned 32-byte key, or a
+            // freshly generated one — the first-run path of an empty app-group
+            // store. A generated key is printed so it can be provisioned next
+            // run, the way the original's generated key is readable once.
+            let (key, key_note) = match control_key {
+                Some(text) => (
+                    control::parse_key(&text).expect("config normalise validated the hex"),
+                    "provisioned".to_string(),
+                ),
+                None => {
+                    let mut key = [0u8; 32];
+                    getrandom::fill(&mut key).expect("system randomness");
+                    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+                    (key, format!("generated {hex}"))
+                }
+            };
+            tunnel.intercept_udp(upstream, DNS_PORT, gates, Some(Arc::clone(pool)), Some(key));
+            let (base, prefix_len) = {
+                let entry = tunnel.udp().expect("just installed").lock().expect("lock");
+                let pool = entry.pool();
+                (pool.base(), pool.prefix_len())
+            };
+            format!(
+                "dns hijack on: upstream {upstream}, fake-IP {base}/{prefix_len}, control channel key {key_note}"
+            )
+        }
+        None => "dns hijack off: set tun_dns=<host:port> to answer names locally".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod dns_wiring {
+    use super::*;
+    use crate::tun::loopback;
+
+    /// A tunnel over the in-memory device pair, with a direct backend and no privileges:
+    /// what is under test is the wiring, not the device.
+    fn tunnel_with(port: u16) -> (loopback::Endpoint, tunnel::Tunnel<loopback::Endpoint>) {
+        let backend: Arc<dyn backend::Backend> = Arc::from(
+            backend::Registry::builtin()
+                .build(&backend::Server {
+                    kind: "direct".into(),
+                    ..backend::Server::default()
+                })
+                .expect("direct backend"),
+        );
+        let (host_dev, kernel_dev) = loopback::pair();
+        let tunnel = tunnel::Tunnel::new(
+            kernel_dev,
+            std::net::Ipv4Addr::new(10, 9, 0, 2),
+            24,
+            backend,
+            port,
+        );
+        (host_dev, tunnel)
+    }
+
+    /// The hijack goes in exactly when the config asks for one, and the line says which way
+    /// it went.
+    ///
+    /// This is the acceptance for a gap that nothing else could see: `intercept_udp` had no
+    /// caller at all outside the tunnel's own tests, so the whole fake-IP path was unreachable
+    /// from the binary while every gate stayed green.
+    #[test]
+    fn the_hijack_is_installed_only_when_a_resolver_is_configured() {
+        let (_host, mut tunnel) = tunnel_with(80);
+        let pool: udp_entry::SharedPool = Arc::new(std::sync::Mutex::new(
+            fakeip::FakeIp::default_range().expect("the default range"),
+        ));
+        let mut tun = config::TunConfig {
+            address: "10.9.0.2".parse().expect("an address"),
+            prefix: 24,
+            port: 80,
+            unit: 0,
+            dns: Some("1.1.1.1:53".parse().expect("an address")),
+            stun_response_ip: None,
+            disable_stun: false,
+            block_quic: false,
+            hijack_dns: udp::HijackDns::default(),
+        };
+        let line = install_dns(&mut tunnel, &tun, &pool, None);
+        assert!(tunnel.udp().is_some(), "the entry is installed: {line}");
+        assert!(
+            line.contains("1.1.1.1:53"),
+            "and the line names the upstream: {line}"
+        );
+        assert!(
+            line.contains("198.18.0.0/15"),
+            "and the range it answers from: {line}"
+        );
+
+        tun.dns = None;
+        let (_host, mut tunnel) = tunnel_with(80);
+        let line = install_dns(&mut tunnel, &tun, &pool, None);
+        assert!(tunnel.udp().is_none(), "no resolver, no pool, no hijack");
+        assert!(
+            line.contains("off") && line.contains("tun_dns"),
+            "and the line says how to turn it on: {line}"
+        );
+    }
 }

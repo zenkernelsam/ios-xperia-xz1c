@@ -1,0 +1,502 @@
+//! One upstream DNS address and what it means: `DLWDNSServer`.
+//!
+//! A `dns-server` value is more than a socket address: the scheme picks the
+//! transport (`udp://`/`tcp://`/`tls://`/`dot://`/`https://`/`h2://`/`h3://`/
+//! `quic://`/`doq://`/`sdns://`, or a bare `host[:port]` for UDP), and a
+//! `#fragment` carries a key=value dictionary (`sni`, `server-name`,
+//! `skip-cert-verify`, `idle`, `keepalive`, `proxy`/`p`, `ecs`/`subnet`, …).
+//! A bare `host:853` is DoT even without a scheme, because `isDoT` is
+//! `type == 2 || (type == 0 && port == 853)`.
+//!
+//! The transports this tree speaks today are UDP, TCP, and TLS; DoH, DoQ and
+//! DNSCrypt parse — so a config naming one is understood — but resolving
+//! through one is refused by name rather than silently sent over UDP.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// The `type` field's values, in the order the original numbers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Plain DNS over UDP. `type == 0`.
+    Udp,
+    /// Length-prefixed DNS over TCP. `type == 1`.
+    Tcp,
+    /// Length-prefixed DNS over TLS. `type == 2`.
+    Tls,
+    /// DNS over HTTPS. `type == 3`; the `h3` scheme marks the HTTP/3 variant.
+    Https,
+    /// DNS over QUIC. `type == 4`.
+    Quic,
+    /// DNSCrypt, from an `sdns://` stamp. `type == 5`.
+    DnsCrypt,
+}
+
+/// A parsed upstream: host, port, transport, and the fragment dictionary.
+#[derive(Clone, Debug)]
+pub struct DnsServer {
+    /// The string as configured, `#fragment` included.
+    address: String,
+    pub host: String,
+    pub port: u16,
+    pub kind: Kind,
+    /// The full URL for DoH servers, which carry a path and authority.
+    url: Option<String>,
+    dict: HashMap<String, String>,
+    /// The host parsed as a literal address.
+    pub is_ipv4: bool,
+    pub is_ipv6: bool,
+}
+
+impl DnsServer {
+    /// `initWithAddress:` — split off the `#fragment`, then pick the transport by
+    /// scheme exactly the way `parseAddress:` does.
+    pub fn parse(address: &str) -> Result<DnsServer, String> {
+        let (head, dict) = match address.find('#') {
+            Some(i) => (&address[..i], parse_fragment(&address[i + 1..])),
+            None => (address, HashMap::new()),
+        };
+        let mut server = DnsServer {
+            address: address.to_string(),
+            host: String::new(),
+            port: 53,
+            kind: Kind::Udp,
+            url: None,
+            dict,
+            is_ipv4: false,
+            is_ipv6: false,
+        };
+        if head.starts_with("https://") || head.starts_with("h3://") || head.starts_with("h2://") {
+            server.kind = Kind::Https;
+            server.port = 443;
+            server.url = Some(head.to_string());
+            let authority = head[head.find("://").expect("scheme") + 3..]
+                .split('/')
+                .next()
+                .unwrap_or("");
+            let (host, port) = split_host_port(authority);
+            server.host = host.trim_matches(&['[', ']'][..]).to_string();
+            if let Some(port) = port {
+                server.port = port;
+            }
+        } else if let Some(rest) = head.strip_prefix("tcp://") {
+            server.kind = Kind::Tcp;
+            let (host, port) = split_host_port(rest);
+            server.host = host.trim_matches(&['[', ']'][..]).to_string();
+            if let Some(port) = port {
+                server.port = port;
+            }
+        } else if head.starts_with("tls://") || head.starts_with("dot://") {
+            server.kind = Kind::Tls;
+            server.port = 853;
+            let rest = &head[head.find("://").expect("scheme") + 3..];
+            let (host, port) = split_host_port(rest);
+            server.host = host.trim_matches(&['[', ']'][..]).to_string();
+            if let Some(port) = port {
+                server.port = port;
+            }
+        } else if head.starts_with("quic://") || head.starts_with("doq://") {
+            server.kind = Kind::Quic;
+            server.port = 853;
+            let rest = &head[head.find("://").expect("scheme") + 3..];
+            let (host, port) = split_host_port(rest);
+            server.host = host.trim_matches(&['[', ']'][..]).to_string();
+            if let Some(port) = port {
+                server.port = port;
+            }
+        } else if head.starts_with("sdns://") {
+            // The stamp carries host/port/keys; the transport itself is not
+            // implemented, so only the kind is claimed from it.
+            server.kind = Kind::DnsCrypt;
+        } else if head.starts_with('[') {
+            // `[v6]` or `[v6]:port`, both UDP.
+            let after = &head[1..];
+            match after.find(']') {
+                Some(i) => {
+                    server.host = after[..i].to_string();
+                    let tail = &after[i + 1..];
+                    if let Some(port) = tail.strip_prefix(':').and_then(|p| p.parse().ok()) {
+                        server.port = port;
+                    }
+                }
+                None => server.host = head.to_string(),
+            }
+        } else {
+            // `udp://` is only a prefix; what follows is the bare form.
+            let rest = head.strip_prefix("udp://").unwrap_or(head);
+            // The last colon splits host from port — unless the whole thing is
+            // itself an IPv6 literal, which has colons but no port to split off.
+            if rest.parse::<Ipv6Addr>().is_ok() {
+                server.host = rest.to_string();
+            } else {
+                let (host, port) = split_host_port(rest);
+                server.host = host.to_string();
+                if let Some(port) = port {
+                    server.port = port;
+                }
+            }
+        }
+        server.is_ipv4 = server.host.parse::<Ipv4Addr>().is_ok();
+        server.is_ipv6 = server.host.parse::<Ipv6Addr>().is_ok();
+        if !server.is_valid() {
+            return Err(format!("bad dns server {address:?}: no host"));
+        }
+        Ok(server)
+    }
+
+    /// A UDP server for a literal socket address — the shape a `host:port`
+    /// value parses to, for callers that already hold one.
+    pub fn udp(addr: SocketAddr) -> DnsServer {
+        let host = addr.ip().to_string();
+        DnsServer {
+            address: format!("{host}:{}", addr.port()),
+            is_ipv4: addr.is_ipv4(),
+            is_ipv6: addr.is_ipv6(),
+            host,
+            port: addr.port(),
+            kind: Kind::Udp,
+            url: None,
+            dict: HashMap::new(),
+        }
+    }
+
+    /// `isValid`: a URL-backed server or one with a host. A DNSCrypt stamp is the
+    /// address itself — the host lives inside it — so its presence counts.
+    pub fn is_valid(&self) -> bool {
+        self.url.is_some() || !self.host.is_empty() || self.kind == Kind::DnsCrypt
+    }
+
+    /// `isDoT` — type 2, or a type-0 server that happens to sit on 853.
+    pub fn is_dot(&self) -> bool {
+        self.kind == Kind::Tls || (self.kind == Kind::Udp && self.port == 853)
+    }
+
+    /// `isTCP`.
+    pub fn is_tcp(&self) -> bool {
+        self.kind == Kind::Tcp
+    }
+
+    /// `isPlain`: TCP counts as plain here (the same socket speaks it, just
+    /// without TLS); otherwise UDP off 853.
+    pub fn is_plain(&self) -> bool {
+        self.is_tcp() || (self.kind == Kind::Udp && self.port != 853)
+    }
+
+    pub fn is_doh(&self) -> bool {
+        self.kind == Kind::Https
+    }
+
+    /// `isDoH3`: DoH whose URL scheme is `h3`.
+    pub fn is_doh3(&self) -> bool {
+        self.is_doh() && self.address.starts_with("h3://")
+    }
+
+    pub fn is_doq(&self) -> bool {
+        self.kind == Kind::Quic
+    }
+
+    pub fn is_dnscrypt(&self) -> bool {
+        self.kind == Kind::DnsCrypt
+    }
+
+    /// `needsResolve`: UDP and IPv6 literals need no lookup; a stream server
+    /// whose host is a name does (the TCP/TLS connect wants an address, where a
+    /// UDP send lets the kernel resolve).
+    pub fn needs_resolve(&self) -> bool {
+        if (!self.is_tcp() && self.is_plain()) || self.is_ipv6 {
+            false
+        } else {
+            !self.is_ipv4
+        }
+    }
+
+    /// `peer`: the TLS peer name — `server-name`, then `sni`, then the host.
+    pub fn peer(&self) -> &str {
+        self.dict
+            .get("server-name")
+            .or_else(|| self.dict.get("sni"))
+            .map(String::as_str)
+            .unwrap_or(&self.host)
+    }
+
+    /// `skipCertVerify` — `skip-cert-verify` in the fragment.
+    pub fn skip_cert_verify(&self) -> bool {
+        self.dict
+            .get("skip-cert-verify")
+            .is_some_and(|v| v == "true")
+    }
+
+    /// `isPOST` — `post` in the fragment; DoH over HTTP/2 submits GET unless
+    /// this is `true` (the HTTP/1.1 path posts unconditionally).
+    pub fn is_post(&self) -> bool {
+        self.dict.get("post").is_some_and(|v| v == "true")
+    }
+
+    /// `idleTimeout` — `idle` seconds, default 60.
+    pub fn idle_timeout(&self) -> u64 {
+        self.dict
+            .get("idle")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(60)
+    }
+
+    /// `keepAliveTimeout` — `keepalive` seconds, default 0.
+    pub fn keep_alive_timeout(&self) -> u64 {
+        self.dict
+            .get("keepalive")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    /// The `proxy` policy the fragment names, `p` being its alias.
+    pub fn proxy(&self) -> Option<&str> {
+        self.dict.get("proxy").map(String::as_str)
+    }
+
+    /// `ECS`/`subnet`: the EDNS client-subnet the fragment pins, if any.
+    pub fn ecs(&self) -> Option<&str> {
+        self.dict
+            .get("ecs")
+            .or_else(|| self.dict.get("subnet"))
+            .map(String::as_str)
+    }
+
+    /// `path`: the DoH request path, `/dns-query` when the URL carries none.
+    pub fn path(&self) -> &str {
+        self.url
+            .as_deref()
+            .and_then(|u| {
+                u.find("://")
+                    .and_then(|i| u[i + 3..].find('/').map(|p| &u[i + 3 + p..]))
+            })
+            .unwrap_or("/dns-query")
+    }
+
+    /// `authority`: `peer`, bracketed when IPv6, with the port unless it is 443.
+    pub fn authority(&self) -> String {
+        let peer = self.peer();
+        let v6 = peer.parse::<Ipv6Addr>().is_ok();
+        let port = self.port;
+        match (v6, port == 443) {
+            (true, false) => format!("[{peer}]:{port}"),
+            (true, true) => format!("[{peer}]"),
+            (false, false) if port != 443 => format!("{peer}:{port}"),
+            _ => peer.to_string(),
+        }
+    }
+}
+
+/// `host[:port]` where the host may be `[v6]`-bracketed; the port splits at the
+/// colon after the bracket, or at the last colon for a bare host.
+fn split_host_port(authority: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(i) = rest.find(']') {
+            let host = &rest[..i];
+            let port = rest[i + 1..].strip_prefix(':').and_then(|p| p.parse().ok());
+            return (host, port);
+        }
+    }
+    match authority.rfind(':') {
+        Some(i) => {
+            let (host, port) = (&authority[..i], &authority[i + 1..]);
+            match port.parse::<u16>() {
+                Ok(p) => (host, Some(p)),
+                Err(_) => (authority, None),
+            }
+        }
+        None => (authority, None),
+    }
+}
+
+/// `parseFragment:` — `&`-separated `key=value`, each side trimmed,
+/// percent-decoded when it carries an escape or a `+`, and lowercased. A bare
+/// `proxy` key means the value `proxy`; any other bare key means `true`. `p`
+/// is `proxy` under a shorter name.
+fn parse_fragment(fragment: &str) -> HashMap<String, String> {
+    let mut dict = HashMap::new();
+    for piece in fragment.split('&') {
+        match piece.find('=') {
+            None => {
+                let key = parse_key_or_value(piece);
+                let value = if key == "proxy" { "proxy" } else { "true" };
+                dict.insert(key, value.to_string());
+            }
+            Some(i) => {
+                dict.insert(
+                    parse_key_or_value(&piece[..i]),
+                    parse_key_or_value(&piece[i + 1..]),
+                );
+            }
+        }
+    }
+    if let Some(p) = dict.get("p").cloned() {
+        dict.entry("proxy".to_string()).or_insert(p);
+    }
+    dict
+}
+
+/// `parseKeyOrValue:` — trim, percent-decode when the string carries an escape
+/// or a `+`, then lowercase. A `+` is not a space: `stringByRemovingPercentEncoding`
+/// leaves it alone, and so does this.
+fn parse_key_or_value(s: &str) -> String {
+    let trimmed = s.trim();
+    let needs_decode = trimmed.contains('+') || {
+        let b = trimmed.as_bytes();
+        b.windows(3)
+            .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+    };
+    let decoded = if needs_decode {
+        percent_decode(trimmed)
+    } else {
+        trimmed.to_string()
+    };
+    decoded.to_lowercase()
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && b[i + 1].is_ascii_hexdigit()
+            && b[i + 2].is_ascii_hexdigit()
+        {
+            let hi = (b[i + 1] as char).to_digit(16).expect("hex") as u8;
+            let lo = (b[i + 2] as char).to_digit(16).expect("hex") as u8;
+            out.push(hi << 4 | lo);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `parseDnsServers:` — the `[General]` value is a comma-separated list; each
+/// entry is stripped and deduplicated.
+pub fn parse_list(value: &str) -> Vec<Result<DnsServer, String>> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(DnsServer::parse)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_host_is_udp_53() {
+        let s = DnsServer::parse("8.8.8.8").expect("parses");
+        assert_eq!(
+            (s.host.as_str(), s.port, s.kind),
+            ("8.8.8.8", 53, Kind::Udp)
+        );
+        assert!(s.is_plain() && s.is_ipv4);
+        let s = DnsServer::parse("8.8.8.8:5353").expect("parses");
+        assert_eq!((s.port, s.kind, s.is_dot()), (5353, Kind::Udp, false));
+    }
+
+    #[test]
+    fn port_853_is_dot_even_without_a_scheme() {
+        let s = DnsServer::parse("1.1.1.1:853").expect("parses");
+        assert_eq!(s.kind, Kind::Udp, "the type stays 0");
+        assert!(s.is_dot(), "but the transport is DoT");
+        assert!(!s.is_plain());
+    }
+
+    #[test]
+    fn schemes_pick_the_transport() {
+        for (addr, kind, port) in [
+            ("tcp://9.9.9.9", Kind::Tcp, 53),
+            ("tcp://9.9.9.9:9953", Kind::Tcp, 9953),
+            ("tls://1.1.1.1", Kind::Tls, 853),
+            ("dot://dns.example:8853", Kind::Tls, 8853),
+            ("https://dns.example/dns-query", Kind::Https, 443),
+            ("h3://dns.example", Kind::Https, 443),
+            ("h2://dns.example:8443/dns-query", Kind::Https, 8443),
+            ("quic://dns.example", Kind::Quic, 853),
+            ("doq://dns.example:784", Kind::Quic, 784),
+            ("sdns://AQcA", Kind::DnsCrypt, 53),
+        ] {
+            let s = DnsServer::parse(addr).expect(addr);
+            assert_eq!((s.kind, s.port), (kind, port), "{addr}");
+        }
+        assert!(DnsServer::parse("h3://dns.example").expect("h3").is_doh3());
+        assert!(!DnsServer::parse("h2://dns.example").expect("h2").is_doh3());
+    }
+
+    #[test]
+    fn bracketed_v6_and_bare_v6_both_parse() {
+        let s = DnsServer::parse("[2606:4700::1111]").expect("v6");
+        assert_eq!((s.host.as_str(), s.port), ("2606:4700::1111", 53));
+        assert!(s.is_ipv6);
+        let s = DnsServer::parse("[2606:4700::1111]:5353").expect("v6+port");
+        assert_eq!((s.host.as_str(), s.port), ("2606:4700::1111", 5353));
+        let s = DnsServer::parse("2606:4700::1111").expect("bare v6");
+        assert_eq!(
+            s.host, "2606:4700::1111",
+            "a v6 literal is not split at ':'"
+        );
+        let s = DnsServer::parse("udp://8.8.4.4:5353").expect("udp://");
+        assert_eq!(
+            (s.host.as_str(), s.port, s.kind),
+            ("8.8.4.4", 5353, Kind::Udp)
+        );
+    }
+
+    #[test]
+    fn the_fragment_is_a_decoded_lowercased_dict() {
+        let s = DnsServer::parse(
+            "tls://1.1.1.1#sni=cloudflare-dns.com&skip-cert-verify=true&idle=30&keepalive=10",
+        )
+        .expect("parses");
+        assert_eq!(s.peer(), "cloudflare-dns.com");
+        assert!(s.skip_cert_verify());
+        assert_eq!((s.idle_timeout(), s.keep_alive_timeout()), (30, 10));
+
+        let s = DnsServer::parse("tls://1.1.1.1").expect("parses");
+        assert_eq!(s.peer(), "1.1.1.1", "peer falls back to host");
+        assert!(!s.skip_cert_verify());
+        assert_eq!((s.idle_timeout(), s.keep_alive_timeout()), (60, 0));
+
+        let s = DnsServer::parse("tls://1.1.1.1#p=WARP").expect("parses");
+        assert_eq!(s.proxy(), Some("warp"), "p aliases proxy, lowercased");
+        let s = DnsServer::parse("tls://1.1.1.1#proxy").expect("parses");
+        assert_eq!(s.proxy(), Some("proxy"), "a bare proxy key means proxy");
+        let s = DnsServer::parse("tls://1.1.1.1#SNI=Example.COM").expect("parses");
+        assert_eq!(s.peer(), "example.com", "keys and values lowercase");
+    }
+
+    #[test]
+    fn needs_resolve_only_for_name_hosted_streams() {
+        assert!(!DnsServer::parse("8.8.8.8").expect("p").needs_resolve());
+        assert!(
+            !DnsServer::parse("tcp://1.1.1.1")
+                .expect("p")
+                .needs_resolve(),
+            "tcp literal: isTCP is plain"
+        );
+        assert!(DnsServer::parse("tls://dns.example")
+            .expect("p")
+            .needs_resolve());
+        assert!(!DnsServer::parse("[::1]").expect("p").needs_resolve());
+        assert!(
+            !DnsServer::parse("dns.example").expect("p").needs_resolve(),
+            "udp name: kernel resolves"
+        );
+    }
+
+    #[test]
+    fn lists_parse_and_invalid_entries_are_named() {
+        let list = parse_list("8.8.8.8, tls://1.1.1.1#sni=cloudflare-dns.com ,tcp://");
+        assert_eq!(list.len(), 3);
+        assert!(list[0].is_ok() && list[1].is_ok() && list[2].is_err());
+    }
+}

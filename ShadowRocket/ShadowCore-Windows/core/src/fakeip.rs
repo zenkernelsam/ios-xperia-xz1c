@@ -88,16 +88,9 @@ impl FakeIp {
             .trim()
             .parse()
             .map_err(|_| format!("{bits:?} is not a prefix length"))?;
-        if prefix_len > 32 {
-            return Err(format!("a prefix length of {prefix_len} is longer than 32"));
-        }
-        // A /29 is the smallest range that still has room: its eight addresses are
-        // the base, the four derived ones, and three that can be handed out. Anything
-        // shorter is refused here rather than accepted and then unable to allocate.
-        if prefix_len > 29 {
-            return Err(format!(
-                "a /{prefix_len} is too small for the four reserved addresses and the pool"
-            ));
+        // `sub_100045D50` refuses anything longer than a /16 outright.
+        if prefix_len > 16 {
+            return Err(format!("a prefix length of {prefix_len} is longer than 16"));
         }
         let mask = if prefix_len == 0 {
             0
@@ -105,23 +98,44 @@ impl FakeIp {
             u32::MAX << (32 - prefix_len)
         };
         let base_raw = u32::from(base) & mask;
-        let last = base_raw | !mask;
-        // +1..+4 are derived, so the pool opens at +5. A range whose mask leaves
-        // less than that is caught by the prefix check above.
-        let first = base_raw + 5;
-        if first > last {
-            return Err(format!("{range:?} has no room past its reserved addresses"));
+        // ...whose first byte may not be zero,
+        if base_raw >> 24 == 0 {
+            return Err(format!("{range:?} starts inside 0.0.0.0/8"));
         }
-        Ok(FakeIp {
-            base: base_raw,
+        let last = base_raw | !mask;
+        // ...and which may not overlap any of the six reserved ranges the parser
+        // carries: the tun's own 10.7.0.1, CGNAT, loopback, multicast, class E, and
+        // the broadcast address.
+        const RESERVED: [(u32, u32); 6] = [
+            (0x0A07_0001, 0xFFFF_FFFF), // 10.7.0.1/32
+            (0x6440_0000, 0xFFC0_0000), // 100.64.0.0/10
+            (0x7F00_0000, 0xFF00_0000), // 127.0.0.0/8
+            (0xE000_0000, 0xF000_0000), // 224.0.0.0/4
+            (0xF000_0000, 0xFF00_0000), // 240.0.0.0/8
+            (0xFFFF_FFFF, 0xFFFF_FFFF), // 255.255.255.255/32
+        ];
+        for &(lo, m) in &RESERVED {
+            if !(last < lo || (lo | !m) < base_raw) {
+                return Err(format!("{range:?} overlaps a reserved range"));
+            }
+        }
+        // +1..+4 are derived, so the pool opens at +5. A /16 always has room past
+        // them, so nothing further needs checking here.
+        Ok(FakeIp::from_parts(base_raw, mask, prefix_len))
+    }
+
+    /// The constructor underneath the range rules.
+    fn from_parts(base: u32, mask: u32, prefix_len: u8) -> FakeIp {
+        FakeIp {
+            base,
             mask,
             prefix_len,
-            first,
-            last,
-            cursor: first,
+            first: base + 5,
+            last: base | !mask,
+            cursor: base + 5,
             by_name: HashMap::new(),
             by_addr: HashMap::new(),
-        })
+        }
     }
 
     pub fn prefix_len(&self) -> u8 {
@@ -307,7 +321,11 @@ mod tests {
         assert_eq!(pool.derived(ip("198.18.0.3")), Some(Derived::Gateway));
         assert_eq!(pool.derived(ip("198.18.0.4")), Some(Derived::BlackHole));
         assert_eq!(pool.derived(ip("198.18.0.5")), None, "the pool starts here");
-        assert_eq!(pool.derived(ip("203.0.113.1")), None, "not in the range at all");
+        assert_eq!(
+            pool.derived(ip("203.0.113.1")),
+            None,
+            "not in the range at all"
+        );
 
         assert_eq!(pool.dns_address(), ip("198.18.0.2"));
         assert_eq!(pool.gateway_address(), ip("198.18.0.3"));
@@ -315,7 +333,9 @@ mod tests {
 
         // And the allocator walks past all four, whatever order it is asked in.
         for i in 0..40 {
-            let got = pool.assign(&format!("host{i}.test"), 60, 0).expect("assign");
+            let got = pool
+                .assign(&format!("host{i}.test"), 60, 0)
+                .expect("assign");
             assert_eq!(pool.derived(got), None, "{got} is a reserved address");
         }
     }
@@ -346,19 +366,37 @@ mod tests {
             assert_eq!(pool.domain_of(addr, 0), Some(*name));
             assert_eq!(u32::from(addr), u32::from(pool.base()) + 5 + i as u32);
         }
-        assert_eq!(pool.domain_of(ip("198.18.9.9"), 0), None, "never handed out");
-        assert_eq!(pool.domain_of(ip("203.0.113.1"), 0), None, "not ours at all");
+        assert_eq!(
+            pool.domain_of(ip("198.18.9.9"), 0),
+            None,
+            "never handed out"
+        );
+        assert_eq!(
+            pool.domain_of(ip("203.0.113.1"), 0),
+            None,
+            "not ours at all"
+        );
     }
 
     /// Recycling: a TTL that has passed stops answering, and the slot comes back -
     /// including without being asked to, because an allocation that has to scan for a
-    /// free slot may as well take one that has run out rather than give up. A /29 is
-    /// used so a pool of three is observable instead of a pool of 131 000, and the
+    /// A pool smaller than the parser would accept: the binary never ships a /29,
+    /// but the allocator's mechanics are the same at any size, and a pool of three
+    /// makes reuse observable instead of needing 131 000 names.
+    fn for_test(range: &str) -> FakeIp {
+        let (addr, bits) = range.split_once('/').expect("a.b.c.d/n");
+        let base: Ipv4Addr = addr.parse().expect("address");
+        let prefix_len: u8 = bits.parse().expect("prefix");
+        let mask = u32::MAX << (32 - prefix_len);
+        FakeIp::from_parts(u32::from(base) & mask, mask, prefix_len)
+    }
+
+    /// free slot may as well take one that has run out rather than give up. The
     /// assertions are about addresses being reusable rather than about which slot a
     /// cursor happens to reach next.
     #[test]
     fn an_expired_mapping_stops_answering_and_its_address_comes_back() {
-        let mut pool = FakeIp::parse("198.18.0.0/29").expect("range");
+        let mut pool = for_test("198.18.0.0/29");
         for i in 0..3 {
             pool.assign(&format!("h{i}.test"), 10, 0).expect("assign");
         }
@@ -384,7 +422,7 @@ mod tests {
     /// may be using. A /28 holds eleven addresses past the four derived ones.
     #[test]
     fn a_full_pool_is_refused_rather_than_evicting_a_live_mapping() {
-        let mut pool = FakeIp::parse("198.18.0.0/28").expect("range");
+        let mut pool = for_test("198.18.0.0/28");
         let mut handed = Vec::new();
         for i in 0..11 {
             handed.push(pool.assign(&format!("h{i}.test"), 600, 0).expect("assign"));
@@ -400,19 +438,32 @@ mod tests {
         assert!(pool.assign("now.there.is.room", 600, 601).is_ok());
     }
 
-    /// A range that cannot hold the four derived addresses and a pool is refused at
-    /// parse time rather than accepted and then unable to allocate. /29 is the
-    /// boundary and it still works, so the check is pinned on both sides of it.
+    /// `sub_100045D50`'s rules, all of them: a real mask, never longer than a /16,
+    /// a nonzero first byte, and no overlap with the six reserved ranges.
     #[test]
-    fn a_range_with_no_room_is_refused() {
-        assert!(FakeIp::parse("198.18.0.0/24").is_ok());
-        assert!(FakeIp::parse("198.18.0.0/29").is_ok(), "three allocatable");
-        for bad in ["198.18.0.0/33", "198.18.0.0/31", "198.18.0.0/30"] {
-            let e = FakeIp::parse(bad).err().unwrap_or_else(|| panic!("{bad} accepted"));
-            assert!(!e.is_empty());
+    fn a_range_the_parser_would_refuse_is_refused() {
+        assert!(FakeIp::parse("198.18.0.0/15").is_ok());
+        assert!(FakeIp::parse("198.18.0.0/16").is_ok(), "the boundary");
+        for bad in [
+            "198.18.0.0/17", // longer than a /16
+            "198.18.0.0/24",
+            "198.18.0.0/33", // not a mask at all
+            "0.18.0.0/15",   // first byte is zero
+            "10.6.0.0/15",   // contains the tun's own 10.7.0.1
+            "100.64.0.0/10", // CGNAT, entirely reserved
+            "100.0.0.0/7",   // overlaps the CGNAT range
+            "127.0.0.0/8",   // loopback
+            "224.0.0.0/4",   // multicast
+            "240.0.0.0/8",   // class E
+            "255.0.0.0/8",   // reaches the broadcast address
+        ] {
+            let e = FakeIp::parse(bad)
+                .err()
+                .unwrap_or_else(|| panic!("{bad} accepted"));
+            assert!(!e.is_empty(), "{bad}");
         }
         assert!(FakeIp::parse("198.18.0.0").is_err(), "no prefix length");
-        assert!(FakeIp::parse("not-an-address/24").is_err());
+        assert!(FakeIp::parse("not-an-address/15").is_err());
         assert!(FakeIp::parse("198.18.0.0/x").is_err());
     }
 
@@ -446,7 +497,10 @@ mod tests {
         assert!(!is_shadowrocket_v6(&dst), "the tail byte is part of it");
         dst[12] = V6_PREFIX_TAIL;
         dst[11] = b'X';
-        assert!(!is_shadowrocket_v6(&dst), "so is every letter of the prefix");
+        assert!(
+            !is_shadowrocket_v6(&dst),
+            "so is every letter of the prefix"
+        );
         assert!(!is_shadowrocket_v6(&dst[..12]), "and it needs all thirteen");
     }
 }

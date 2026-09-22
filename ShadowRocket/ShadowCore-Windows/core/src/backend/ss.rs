@@ -13,20 +13,60 @@
 //! cannot desynchronise the frame, and ciphertext that does not fit the send
 //! buffer is queued rather than lost or re-sealed.
 
-use super::{Backend, Server};
+use super::{Backend, Datagrams, Server};
 use crate::cipher::{self, ss, Dispatch};
-use crate::io_util::Stream;
-use crate::socks::encode_addr;
+use crate::io_util::{Stream, TcpStreamBox};
+use crate::socks::{encode_addr, encode_addr_parts};
+use crate::tls;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 
-/// Plaintext one record carries: one maximum-size segment, so a record never
-/// spans two segments.
-const MAX_RECORD: usize = ss::MAX_CHUNK;
-
 /// How much one read may pull off the socket.
 const READ_CHUNK: usize = 16 * 1024;
+
+/// Which HKDF recipe derives the per-connection subkey — the two label/hash
+/// pairs `sub_10010FBF0` picks between on its settings mode byte.
+#[derive(Clone, Copy)]
+pub(crate) enum Subkey {
+    /// HKDF-SHA1, info `ss-subkey` — Shadowsocks and everything that borrows
+    /// its record layer.
+    Ss,
+    /// HKDF-SHA256, info `brook` — Brook's mode-8 branch.
+    Brook,
+}
+
+/// Key-derivation and framing knobs the two directions of one stream share.
+/// Plain SS fills these with defaults; Brook widens the salt/subkey/cap
+/// parameters without touching the machinery.
+pub(crate) struct Params {
+    /// Key input to the HKDF — EVP_BytesToKey(password) for SS, the raw
+    /// password for Brook.
+    pub master: Vec<u8>,
+    pub method: String,
+    /// Cipher key length — also the subkey length.
+    pub key_len: usize,
+    /// Wire salt length — the key length for SS, 12 bytes for Brook.
+    pub salt_len: usize,
+    /// Largest plaintext one written record carries — `MAX_CHUNK` for SS,
+    /// 2014 for Brook.
+    pub cap: usize,
+    /// Largest declared payload the read side accepts — the chunk bound
+    /// for SS (`sub_100110978` bounds by the writer's chunk size), any
+    /// authenticated u16 length for Brook.
+    pub read_cap: usize,
+    pub subkey: Subkey,
+}
+
+impl Params {
+    /// Derive a direction's subkey from its wire salt.
+    fn subkey(&self, salt: &[u8]) -> Result<Vec<u8>, String> {
+        match self.subkey {
+            Subkey::Ss => ss::subkey(&self.master, salt, self.key_len),
+            Subkey::Brook => ss::subkey_sha256(&self.master, salt, b"brook", self.key_len),
+        }
+    }
+}
 
 /// The write direction: a sealer, whether its salt has gone out, and the
 /// ciphertext that has not reached the socket yet.
@@ -35,15 +75,16 @@ struct WriteSide {
     salt_sent: bool,
     out: Vec<u8>,
     out_off: usize,
+    /// Set once the zero-length eof record has been sealed into `out`, so a
+    /// retried `shutdown_write` does not queue a second end marker.
+    eof_sent: bool,
 }
 
 /// The read direction. The opener cannot be built until the peer's salt
-/// arrives, so the master key and method are kept until then - each direction
+/// arrives, so the derivation parameters are kept until then - each direction
 /// is keyed by its own salt.
 struct ReadSide {
-    master: Vec<u8>,
-    method: String,
-    key_len: usize,
+    params: Params,
     opener: Option<ss::Opener>,
     /// Bytes read but not yet consumed as a whole record.
     wire: Vec<u8>,
@@ -64,9 +105,161 @@ pub struct SsStream {
     r: Arc<Mutex<ReadSide>>,
 }
 
+impl SsStream {
+    /// Open the node socket and key both directions, without writing the
+    /// request head — Snell v1–3 reuses this stream with its own handshake as
+    /// the first plaintext, so the head is the caller's job.
+    pub(crate) fn open(
+        host: &str,
+        port: u16,
+        master: Vec<u8>,
+        method: String,
+        key_len: usize,
+    ) -> io::Result<SsStream> {
+        SsStream::open_with(
+            host,
+            port,
+            Params {
+                master,
+                method,
+                key_len,
+                salt_len: key_len,
+                cap: ss::MAX_CHUNK,
+                read_cap: ss::MAX_CHUNK,
+                subkey: Subkey::Ss,
+            },
+        )
+    }
+
+    /// Same stream with explicit derivation/framing parameters — Brook's
+    /// 12-byte salt, HKDF-SHA256 subkey and 2014-byte chunks come through
+    /// here.
+    pub(crate) fn open_with(host: &str, port: u16, params: Params) -> io::Result<SsStream> {
+        // Still blocking here: the tunnel switches the socket to non-blocking
+        // once the header is on its way, so a slow node does not stall the poll
+        // loop during the handshake.
+        let tcp = TcpStream::connect((host, port))?;
+        tcp.set_nodelay(true).ok();
+        SsStream::with_tcp(tcp, params)
+    }
+
+    /// The construction shared by `open_with` and callers that already hold
+    /// the socket — an obfs layer that must speak its handshake on the bare
+    /// socket before the record layer takes over (Brook `ws`).
+    pub(crate) fn with_tcp(tcp: TcpStream, params: Params) -> io::Result<SsStream> {
+        // A fresh salt per connection; the key is derived from it.
+        let mut salt = vec![0u8; params.salt_len];
+        getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
+        let subkey = params.subkey(&salt).map_err(invalid)?;
+        let sealer = ss::Sealer::with_cap(
+            Dispatch::by_name(&params.method, &subkey).map_err(invalid)?,
+            salt,
+            params.cap,
+        );
+
+        Ok(SsStream {
+            tcp,
+            w: Arc::new(Mutex::new(WriteSide {
+                sealer,
+                salt_sent: false,
+                out: Vec::new(),
+                out_off: 0,
+                eof_sent: false,
+            })),
+            r: Arc::new(Mutex::new(ReadSide {
+                params,
+                opener: None,
+                wire: Vec::new(),
+                wire_off: 0,
+                awaiting: None,
+                plain: Vec::new(),
+                off: 0,
+            })),
+        })
+    }
+
+    /// Push already-received bytes into the read side's wire buffer — the
+    /// tail an obfs layer's HTTP response left in the same packet as the
+    /// first encrypted record, which the decryptor still owns.
+    pub(crate) fn seed_read(&mut self, bytes: &[u8]) {
+        let mut r = self.r.lock().expect("read side");
+        r.wire.extend_from_slice(bytes);
+    }
+
+    /// Queue one datagram's worth of records — Brook's UDP-over-TCP send.
+    ///
+    /// The plaintext is consumed atomically: ciphertext that cannot drain yet
+    /// stays queued for `wants_write` to flush, exactly as `backendWriteData`
+    /// leaves output buffered for the delegate. A datagram larger than the
+    /// chunk cap splits across records — the author's sealer does the same.
+    pub(crate) fn send_datagram(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut guard = self.w.lock().expect("write side");
+        let w: &mut WriteSide = &mut guard;
+        write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)?;
+        if !w.salt_sent {
+            let salt = w.sealer.salt().to_vec();
+            w.out.extend_from_slice(&salt);
+            w.salt_sent = true;
+        }
+        if data.is_empty() {
+            w.sealer
+                .seal_record_into(&[], &mut w.out)
+                .map_err(invalid)?;
+        } else {
+            for chunk in data.chunks(w.sealer.cap()) {
+                w.sealer
+                    .seal_record_into(chunk, &mut w.out)
+                    .map_err(invalid)?;
+            }
+        }
+        write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)
+    }
+
+    /// Read exactly one record's plaintext — the datagram-facing entry point.
+    /// Brook rides UDP over the same chunked stream, so a `recv` must hand
+    /// back whole records rather than an arbitrary byte window.
+    ///
+    /// Returns `Ok(0)` on a clean record-layer EOF. A record larger than `out`
+    /// is an error: a datagram that does not fit cannot be half-delivered.
+    pub(crate) fn next_record(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let mut r = self.r.lock().expect("read side");
+        loop {
+            match try_decode(&mut r).map_err(invalid)? {
+                Some(true) => {
+                    let n = r.plain.len() - r.off;
+                    if n > out.len() {
+                        r.awaiting = None;
+                        return Err(invalid(format!(
+                            "record of {n} bytes does not fit the {}-byte datagram buffer",
+                            out.len()
+                        )));
+                    }
+                    out[..n].copy_from_slice(&r.plain[r.off..]);
+                    r.off = r.plain.len();
+                    return Ok(n);
+                }
+                Some(false) => return Ok(0),
+                None => {}
+            }
+            match fill(&mut r, &mut self.tcp) {
+                Ok(0) => {
+                    if r.wire.len() == r.wire_off {
+                        return Ok(0);
+                    }
+                    return Err(invalid("stream ended inside a record".into()));
+                }
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 struct Shadowsocks {
-    host: String,
-    port: u16,
+    srv: Server,
     master: Vec<u8>,
     method: String,
     key_len: usize,
@@ -84,9 +277,29 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     if srv.host.is_empty() || srv.port == 0 {
         return Err("Shadowsocks needs a host and a port".into());
     }
+    // `backendConnectWithHost`'s obfs table: http|cdn → 4, httpupgrade →
+    // 4|0x200, h1 → 4|0x40 (the 0x40 bit is set but never tested — h1 is
+    // the http disguise verbatim), tls → 8, websocket|ws → 0x20,
+    // wss → 0x80|0x20, ssl → 0x80.
+    match srv.obfs.as_str() {
+        "" | "http" | "cdn" | "h1" | "httpupgrade" | "tls" | "websocket" | "ws" | "wss" | "ssl" => {
+        }
+        other => {
+            return Err(format!(
+                "{other}: not one of the obfs transports Shadowsocks speaks \
+                 (http, cdn, h1, httpupgrade, tls, websocket, ws, wss and ssl are)"
+            ))
+        }
+    }
+    if matches!(srv.obfs.as_str(), "wss" | "ssl") && srv.cert.is_empty() {
+        return Err(format!(
+            "Shadowsocks obfs {} needs a pinned certificate (cert= or \"cert\"); \
+             public roots are not bundled yet",
+            srv.obfs
+        ));
+    }
     Ok(Box::new(Shadowsocks {
-        host: srv.host.clone(),
-        port: srv.port,
+        srv: srv.clone(),
         master: ss::evp_bytes_to_key(srv.password.as_bytes(), key_len),
         method,
         key_len,
@@ -97,6 +310,83 @@ fn invalid(e: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
+impl Shadowsocks {
+    /// The key/framing parameters every direction of this node shares.
+    fn params(&self) -> Params {
+        Params {
+            master: self.master.clone(),
+            method: self.method.clone(),
+            key_len: self.key_len,
+            salt_len: self.key_len,
+            cap: ss::MAX_CHUNK,
+            read_cap: ss::MAX_CHUNK,
+            subkey: Subkey::Ss,
+        }
+    }
+
+    /// The transport+obfs chain `backendConnectWithHost` builds — the
+    /// flags table as a stream stack. TLS modes use the pinned roots the
+    /// rest of the backends keep.
+    fn open_obfs(&self) -> io::Result<Box<dyn Stream>> {
+        let srv = &self.srv;
+        let tcp = TcpStream::connect((srv.host.as_str(), srv.port))?;
+        tcp.set_nodelay(true).ok();
+        let tls_io = |tcp: TcpStream| -> io::Result<Box<dyn Stream>> {
+            let sni = if srv.sni.is_empty() {
+                srv.host.clone()
+            } else {
+                srv.sni.clone()
+            };
+            let roots = Arc::new(tls::pinned_roots(&srv.cert)?);
+            Ok(Box::new(tls::connect(tcp, &sni, roots)?))
+        };
+        match srv.obfs.as_str() {
+            "" => Ok(Box::new(TcpStreamBox(tcp))),
+            // flag 4: first ciphertext rides as the GET body, then raw —
+            // `backendWriteData` has no http branch.
+            "http" | "cdn" | "h1" => Ok(Box::new(super::obfs::HttpWrap::new(
+                Box::new(TcpStreamBox(tcp)),
+                srv,
+                false,
+                false,
+            ))),
+            // flag 4|0x200: the bare upgrade request first, the handshake
+            // buffer only after the response parses (flag 1) — the shared
+            // blocking handshake.
+            "httpupgrade" => {
+                let (io, tail) =
+                    super::obfs::handshake(Box::new(TcpStreamBox(tcp)), srv, false, false)?;
+                Ok(Box::new(super::obfs::SeedStream::new(tail, io)))
+            }
+            // flag 8: the wa_obfs_s TLS disguise — `randomHost` becomes
+            // the server_name in the fake ClientHello.
+            "tls" => Ok(Box::new(super::obfs::TlsObfs::new(
+                Box::new(TcpStreamBox(tcp)),
+                super::obfs::random_host(srv),
+            ))),
+            // flag 0x20: real RFC6455 client frames over TCP.
+            "websocket" | "ws" => {
+                let cfg = super::ws::Cfg::for_server(srv, false);
+                let io = super::ws::WsStream::over(Box::new(TcpStreamBox(tcp)), &cfg, None)?;
+                Ok(Box::new(io))
+            }
+            // flag 0x80|0x20: the same frames inside a TLS session.
+            "wss" => {
+                let io = tls_io(tcp)?;
+                let cfg = super::ws::Cfg::for_server(srv, true);
+                let io = super::ws::WsStream::over(io, &cfg, None)?;
+                Ok(Box::new(io))
+            }
+            // flag 0x80: a plain TLS session, no obfs framing.
+            "ssl" => tls_io(tcp),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{other}: not one of the obfs transports Shadowsocks speaks"),
+            )),
+        }
+    }
+}
+
 impl Backend for Shadowsocks {
     fn name(&self) -> &str {
         "Shadowsocks"
@@ -105,46 +395,268 @@ impl Backend for Shadowsocks {
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
         let header =
             encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        // Still blocking here: the tunnel switches the socket to non-blocking
-        // once the header is on its way, so a slow node does not stall the poll
-        // loop during the handshake.
-        let tcp = TcpStream::connect((self.host.as_str(), self.port))?;
-        tcp.set_nodelay(true).ok();
-
-        // A fresh salt per connection; the key is derived from it.
-        let mut salt = vec![0u8; self.key_len];
-        getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
-        let subkey = ss::subkey(&self.master, &salt, self.key_len).map_err(invalid)?;
-        let sealer = ss::Sealer::new(
-            Dispatch::by_name(&self.method, &subkey).map_err(invalid)?,
-            salt,
-        );
-
-        let mut stream = SsStream {
-            tcp,
-            w: Arc::new(Mutex::new(WriteSide {
-                sealer,
-                salt_sent: false,
-                out: Vec::new(),
-                out_off: 0,
-            })),
-            r: Arc::new(Mutex::new(ReadSide {
-                master: self.master.clone(),
-                method: self.method.clone(),
-                key_len: self.key_len,
-                opener: None,
-                wire: Vec::new(),
-                wire_off: 0,
-                awaiting: None,
-                plain: Vec::new(),
-                off: 0,
-            })),
-        };
-        // The address header rides in the first record, which is how SS
-        // carries the request line.
+        if self.srv.obfs.is_empty() {
+            let mut stream = SsStream::open(
+                &self.srv.host,
+                self.srv.port,
+                self.master.clone(),
+                self.method.clone(),
+                self.key_len,
+            )?;
+            // The address header rides in the first record, which is how SS
+            // carries the request line.
+            stream.write_all(&header)?;
+            stream.flush()?;
+            return Ok(Box::new(stream));
+        }
+        // An obfs transport needs a `Stream`-typed carrier: the same record
+        // layer over the disguise — `RecordStream` is `SsStream`'s sides
+        // unchanged, only the socket differs.
+        let io = self.open_obfs()?;
+        let mut stream = RecordStream::over(io, self.params())?;
         stream.write_all(&header)?;
         stream.flush()?;
         Ok(Box::new(stream))
+    }
+
+    fn udp_capable(&self) -> bool {
+        true
+    }
+
+    fn dial_udp(
+        &self,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        // `DLWSSBackend` carries no native UDP: `backendWriteData:` routes
+        // every datagram through `-[DLWUoTBackend forwardBuffer:payload:]`,
+        // a UoT frame on the same stream the TCP path dials — which is why
+        // the obfs flags reach datagrams identically. The request head
+        // targets the magic host `sp.udp-over-tcp.arpa` (port 0), or
+        // `sp.v2.udp-over-tcp.arpa` when `server.uot == 2`.
+        let v2 = self.srv.uot == 2;
+        let head = encode_addr_parts(
+            if v2 {
+                "sp.v2.udp-over-tcp.arpa"
+            } else {
+                "sp.udp-over-tcp.arpa"
+            },
+            0,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let addr = if v2 {
+            encode_addr_parts(host, port)
+        } else {
+            uot_addr(host, port)
+        }
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let s: Box<dyn Stream> = if self.srv.obfs.is_empty() {
+            let mut st = SsStream::open(
+                &self.srv.host,
+                self.srv.port,
+                self.master.clone(),
+                self.method.clone(),
+                self.key_len,
+            )?;
+            st.write_all(&head)?;
+            st.flush()?;
+            Box::new(st)
+        } else {
+            let mut st = RecordStream::over(self.open_obfs()?, self.params())?;
+            st.write_all(&head)?;
+            st.flush()?;
+            Box::new(st)
+        };
+        s.set_nonblocking(true)?;
+        Ok(Box::new(SsUoT {
+            s,
+            v2,
+            addr,
+            request_sent: false,
+            out: Vec::new(),
+            out_off: 0,
+            state: if v2 { 0 } else { 3 },
+            first_state: if v2 { 0 } else { 3 },
+            chunk_len: 0,
+            chunk_off: 0,
+            addr_skip: 0,
+            chunk: Vec::new(),
+            packets: std::collections::VecDeque::new(),
+        }))
+    }
+}
+
+/// `sub_1000C1CF4`: the per-datagram address in the v1 UoT frame —
+/// `[tag 0=v4 | 1=v6 | 2=dom][addr | domlen+dom][port:2 BE]`. The
+/// `wa_address_s.var2` numbering (1/4/dom) is remapped, not copied.
+fn uot_addr(host: &str, port: u16) -> Result<Vec<u8>, String> {
+    let mut a = Vec::new();
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            a.push(0u8);
+            a.extend_from_slice(&ip.octets());
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            a.push(1u8);
+            a.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            if host.len() > 255 {
+                return Err(format!("udp destination {host:?} is too long"));
+            }
+            a.push(2u8);
+            a.push(host.len() as u8);
+            a.extend_from_slice(host.as_bytes());
+        }
+    }
+    a.extend_from_slice(&port.to_be_bytes());
+    Ok(a)
+}
+
+/// The `DLWUoTBackend` datagram channel: UoT frames on the stream the TCP
+/// path built. Writes are `[addr][len:2][payload]` on v1 — the address
+/// rides every packet — and `[01][std-addr][len:2][payload]` once then
+/// `[len:2][payload]` on v2 (`isUoTRequest` latches). Reads run the
+/// `DLWUoTPacketParser` byte machine: v1 first strips the tagged reply
+/// address (states 3/4/5), both then take `len:2 + payload` (states 0/1/2).
+struct SsUoT {
+    s: Box<dyn Stream>,
+    v2: bool,
+    addr: Vec<u8>,
+    /// `isUoTRequest` — set once the v2 address has been emitted.
+    request_sent: bool,
+    out: Vec<u8>,
+    out_off: usize,
+    state: u8,
+    first_state: u8,
+    chunk_len: u32,
+    chunk_off: usize,
+    addr_skip: usize,
+    chunk: Vec<u8>,
+    packets: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl SsUoT {
+    /// `parseWithBytes:length:` — feed stream bytes through the packet
+    /// state machine; completed payloads queue for `recv`.
+    fn feed(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut i = 0;
+        while i < data.len() {
+            let b = data[i];
+            match self.state {
+                0 => {
+                    self.chunk_off = 0;
+                    self.chunk_len = (b as u32) << 8;
+                    self.state = 1;
+                    i += 1;
+                }
+                1 => {
+                    self.chunk_len |= b as u32;
+                    self.chunk = Vec::with_capacity(self.chunk_len as usize);
+                    self.state = 2;
+                    i += 1;
+                }
+                2 => {
+                    let take = (self.chunk_len as usize - self.chunk_off).min(data.len() - i);
+                    self.chunk.extend_from_slice(&data[i..i + take]);
+                    self.chunk_off += take;
+                    i += take;
+                    if self.chunk_off == self.chunk_len as usize {
+                        self.packets.push_back(std::mem::take(&mut self.chunk));
+                        self.state = self.first_state;
+                    }
+                }
+                // v1 reply address: `0`→IPv4 (4+2), `1`→IPv6 (16+2),
+                // `2`→domain (length byte next). Any other tag byte is
+                // consumed one at a time — the original's resync scan.
+                3 => {
+                    match b {
+                        0 => {
+                            self.addr_skip = 6;
+                            self.state = 5;
+                        }
+                        1 => {
+                            self.addr_skip = 18;
+                            self.state = 5;
+                        }
+                        2 => self.state = 4,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                4 => {
+                    self.addr_skip = b as usize + 2;
+                    self.state = 5;
+                    i += 1;
+                }
+                5 => {
+                    let take = self.addr_skip.min(data.len() - i);
+                    self.addr_skip -= take;
+                    i += take;
+                    if self.addr_skip == 0 {
+                        self.state = 0;
+                    }
+                }
+                _ => return Err(invalid("ss uot: parser state".into())),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Datagrams for SsUoT {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        // The frame is appended whole before draining — a partial flush
+        // leaves the tail queued, never a torn packet.
+        if self.v2 {
+            if !self.request_sent {
+                self.request_sent = true;
+                self.out.push(0x01);
+                self.out.extend_from_slice(&self.addr);
+            }
+        } else {
+            self.out.extend_from_slice(&self.addr);
+        }
+        self.out
+            .extend_from_slice(&(data.len() as u16).to_be_bytes());
+        self.out.extend_from_slice(data);
+        write_pending(&mut *self.s, &mut self.out, &mut self.out_off)
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(pkt) = self.packets.pop_front() {
+                if pkt.len() > buf.len() {
+                    return Err(invalid("udp reply larger than the caller's buffer".into()));
+                }
+                buf[..pkt.len()].copy_from_slice(&pkt);
+                return Ok(pkt.len());
+            }
+            let mut tmp = [0u8; 16384];
+            match self.s.read(&mut tmp) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "ss uot channel closed",
+                    ))
+                }
+                Ok(n) => self.feed(&tmp[..n])?,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.s.poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        !self.out.is_empty() || self.s.wants_write()
     }
 }
 
@@ -161,8 +673,10 @@ fn compact(r: &mut ReadSide) {
     r.wire_off = 0;
 }
 
-/// Pull one chunk from the socket into `wire`. Returns bytes read, 0 at EOF.
-fn fill(r: &mut ReadSide, tcp: &mut TcpStream) -> io::Result<usize> {
+/// Pull one chunk from the transport into `wire`. Returns bytes read, 0 at
+/// EOF. Generic over the read half — TCP for plain nodes, TLS streams for
+/// backends whose record layer rides inside TLS (Brook wss).
+fn fill<Rd: Read + ?Sized>(r: &mut ReadSide, tcp: &mut Rd) -> io::Result<usize> {
     // Only compact when no half-decoded record is in flight, or the compact
     // would move bytes still needed.
     if r.awaiting.is_none() {
@@ -180,13 +694,20 @@ fn fill(r: &mut ReadSide, tcp: &mut TcpStream) -> io::Result<usize> {
 /// clean end of stream, `Ok(None)` needs more bytes.
 fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
     if r.opener.is_none() {
-        if r.wire.len() - r.wire_off < r.key_len {
+        if r.wire.len() - r.wire_off < r.params.salt_len {
             return Ok(None);
         }
-        let salt = r.wire[r.wire_off..r.wire_off + r.key_len].to_vec();
-        r.wire_off += r.key_len;
-        let subkey = ss::subkey(&r.master, &salt, r.key_len)?;
-        r.opener = Some(ss::Opener::new(Dispatch::by_name(&r.method, &subkey)?));
+        let salt = r.wire[r.wire_off..r.wire_off + r.params.salt_len].to_vec();
+        r.wire_off += r.params.salt_len;
+        let subkey = r.params.subkey(&salt)?;
+        // The declared-length bound is the family's read cap: SS refuses a
+        // peer record larger than a chunk, while Brook's decryptor
+        // (`sub_100110978`) accepts any authenticated length.
+        let read_cap = r.params.read_cap;
+        r.opener = Some(ss::Opener::with_cap(
+            Dispatch::by_name(&r.params.method, &subkey)?,
+            read_cap,
+        ));
     }
     let opener = r.opener.as_mut().expect("opener just built");
 
@@ -274,8 +795,14 @@ impl Read for SsStream {
 }
 
 /// Push queued ciphertext. A partial write keeps the tail rather than losing a
-/// record that only half fits.
-fn write_pending(tcp: &mut TcpStream, out: &mut Vec<u8>, off: &mut usize) -> io::Result<()> {
+/// record that only half fits. Generic over `Write` so `&TcpStream` - which
+/// implements `Write` - can be used from `&self` methods without cloning the
+/// socket.
+fn write_pending<W: Write + ?Sized>(
+    tcp: &mut W,
+    out: &mut Vec<u8>,
+    off: &mut usize,
+) -> io::Result<()> {
     while *off < out.len() {
         match tcp.write(&out[*off..]) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "peer closed")),
@@ -311,7 +838,7 @@ impl Write for SsStream {
             w.out.extend_from_slice(&salt);
             w.salt_sent = true;
         }
-        let n = buf.len().min(MAX_RECORD);
+        let n = buf.len().min(w.sealer.cap());
         // Sealed straight into the queue, so a record costs no allocation.
         w.sealer
             .seal_record_into(&buf[..n], &mut w.out)
@@ -359,27 +886,267 @@ impl Stream for SsStream {
     fn shutdown_write(&self) -> io::Result<()> {
         // Tell the peer this is a clean end rather than a cut: a zero-length
         // record, then the FIN. Only if the salt went out, or the peer would
-        // read a record before the key that decrypts it.
-        if let Ok(mut guard) = self.w.lock() {
-            let w: &mut WriteSide = &mut guard;
-            if w.salt_sent {
-                if let Ok(eof) = w.sealer.seal_eof() {
-                    w.out.extend_from_slice(&eof);
-                }
-                if let Ok(mut tcp) = self.tcp.try_clone() {
-                    let _ = write_pending(&mut tcp, &mut w.out, &mut w.out_off);
-                }
+        // read a record before the key that decrypts it. The record is queued
+        // once; a retried call drains rather than re-sealing.
+        let mut guard = self
+            .w
+            .lock()
+            .map_err(|_| io::Error::other("ss write side poisoned"))?;
+        let w: &mut WriteSide = &mut guard;
+        if w.salt_sent && !w.eof_sent {
+            let eof = w.sealer.seal_eof().map_err(invalid)?;
+            w.out.extend_from_slice(&eof);
+            w.eof_sent = true;
+        }
+        write_pending(&mut &self.tcp, &mut w.out, &mut w.out_off)?;
+        if !w.out.is_empty() {
+            // Ciphertext (possibly the eof record itself) is still queued.
+            // The FIN must not pass it: report WouldBlock so the poll loop
+            // retries once writability drains the queue.
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        // The socket stays in the event loop's non-blocking mode; shutdown is
+        // a pure control operation and works in either mode.
+        self.tcp.shutdown(Shutdown::Write)
+    }
+}
+
+/// The same record layer over an arbitrary `Stream` transport — a TLS session
+/// for backends whose obfs wraps the stream inside TLS (Brook `wss`), where
+/// `SsStream`'s bare `TcpStream` cannot reach. The sides, queue, and decoder
+/// are `SsStream`'s unchanged; only the carrier differs.
+pub(crate) struct RecordStream {
+    /// The transport is mutex-guarded: `Stream`'s `&self` methods (dup,
+    /// shutdown, nonblocking) reach it through the lock, the same way
+    /// `SsStream`'s directions share one `TcpStream` handle.
+    io: Arc<Mutex<Box<dyn Stream>>>,
+    w: Arc<Mutex<WriteSide>>,
+    r: Arc<Mutex<ReadSide>>,
+}
+
+impl RecordStream {
+    /// Key both directions of an already-connected transport. The fresh salt
+    /// is generated here, exactly as `SsStream::open_with` does after its
+    /// connect.
+    pub(crate) fn over(io: Box<dyn Stream>, params: Params) -> io::Result<RecordStream> {
+        let mut salt = vec![0u8; params.salt_len];
+        getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
+        let subkey = params.subkey(&salt).map_err(invalid)?;
+        let sealer = ss::Sealer::with_cap(
+            Dispatch::by_name(&params.method, &subkey).map_err(invalid)?,
+            salt,
+            params.cap,
+        );
+        Ok(RecordStream {
+            io: Arc::new(Mutex::new(io)),
+            w: Arc::new(Mutex::new(WriteSide {
+                sealer,
+                salt_sent: false,
+                out: Vec::new(),
+                out_off: 0,
+                eof_sent: false,
+            })),
+            r: Arc::new(Mutex::new(ReadSide {
+                params,
+                opener: None,
+                wire: Vec::new(),
+                wire_off: 0,
+                awaiting: None,
+                plain: Vec::new(),
+                off: 0,
+            })),
+        })
+    }
+
+    /// Push already-received bytes into the read side — see `SsStream::seed_read`.
+    pub(crate) fn seed_read(&mut self, bytes: &[u8]) {
+        let mut r = self.r.lock().expect("read side");
+        r.wire.extend_from_slice(bytes);
+    }
+
+    /// `SsStream::send_datagram` on this transport.
+    pub(crate) fn send_datagram(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut guard = self.w.lock().expect("write side");
+        let w: &mut WriteSide = &mut guard;
+        let mut io = self.io.lock().expect("transport");
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
+        if !w.salt_sent {
+            let salt = w.sealer.salt().to_vec();
+            w.out.extend_from_slice(&salt);
+            w.salt_sent = true;
+        }
+        if data.is_empty() {
+            w.sealer
+                .seal_record_into(&[], &mut w.out)
+                .map_err(invalid)?;
+        } else {
+            for chunk in data.chunks(w.sealer.cap()) {
+                w.sealer
+                    .seal_record_into(chunk, &mut w.out)
+                    .map_err(invalid)?;
             }
         }
-        // Blocking for the shutdown, so the end marker is not left queued.
-        let _ = self.tcp.set_nonblocking(false);
-        self.tcp.shutdown(Shutdown::Write)
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)
+    }
+
+    /// `SsStream::next_record` on this transport.
+    pub(crate) fn next_record(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let mut r = self.r.lock().expect("read side");
+        let mut io = self.io.lock().expect("transport");
+        loop {
+            match try_decode(&mut r).map_err(invalid)? {
+                Some(true) => {
+                    let n = r.plain.len() - r.off;
+                    if n > out.len() {
+                        r.awaiting = None;
+                        return Err(invalid(format!(
+                            "record of {n} bytes does not fit the {}-byte datagram buffer",
+                            out.len()
+                        )));
+                    }
+                    out[..n].copy_from_slice(&r.plain[r.off..]);
+                    r.off = r.plain.len();
+                    return Ok(n);
+                }
+                Some(false) => return Ok(0),
+                None => {}
+            }
+            match fill(&mut r, &mut **io) {
+                Ok(0) => {
+                    if r.wire.len() == r.wire_off {
+                        return Ok(0);
+                    }
+                    return Err(invalid("stream ended inside a record".into()));
+                }
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Read for RecordStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut r = self.r.lock().expect("read side");
+        let mut io = self.io.lock().expect("transport");
+        loop {
+            if r.off < r.plain.len() {
+                let n = out.len().min(r.plain.len() - r.off);
+                out[..n].copy_from_slice(&r.plain[r.off..r.off + n]);
+                r.off += n;
+                return Ok(n);
+            }
+            match try_decode(&mut r).map_err(invalid)? {
+                Some(true) => continue,
+                Some(false) => return Ok(0),
+                None => {}
+            }
+            match fill(&mut r, &mut **io) {
+                Ok(0) => {
+                    if r.wire.len() == r.wire_off {
+                        return Ok(0);
+                    }
+                    return Err(invalid("stream ended inside a record".into()));
+                }
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Write for RecordStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.w.lock().expect("write side");
+        let w: &mut WriteSide = &mut guard;
+        let mut io = self.io.lock().expect("transport");
+        if !w.out.is_empty() {
+            write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
+            if !w.out.is_empty() {
+                return Ok(0);
+            }
+        }
+        if !w.salt_sent {
+            let salt = w.sealer.salt().to_vec();
+            w.out.extend_from_slice(&salt);
+            w.salt_sent = true;
+        }
+        let n = buf.len().min(w.sealer.cap());
+        w.sealer
+            .seal_record_into(&buf[..n], &mut w.out)
+            .map_err(invalid)?;
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut guard = self.w.lock().expect("write side");
+        let w: &mut WriteSide = &mut guard;
+        let mut io = self.io.lock().expect("transport");
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)
+    }
+}
+
+impl Stream for RecordStream {
+    fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(RecordStream {
+            io: Arc::new(Mutex::new(self.io.lock().expect("transport").dup()?)),
+            w: Arc::clone(&self.w),
+            r: Arc::clone(&self.r),
+        }))
+    }
+
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.io.lock().expect("transport").set_nonblocking(on)
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.io.lock().expect("transport").poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        match self.w.lock() {
+            Ok(w) => !w.out.is_empty(),
+            Err(_) => false,
+        }
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        let mut guard = self
+            .w
+            .lock()
+            .map_err(|_| io::Error::other("record write side poisoned"))?;
+        let w: &mut WriteSide = &mut guard;
+        if w.salt_sent && !w.eof_sent {
+            let eof = w.sealer.seal_eof().map_err(invalid)?;
+            w.out.extend_from_slice(&eof);
+            w.eof_sent = true;
+        }
+        let mut io = self.io.lock().expect("transport");
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
+        if !w.out.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        io.shutdown_write()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::socks::decode_addr;
     use std::net::{SocketAddr, TcpListener};
     use std::time::Duration;
 
@@ -395,6 +1162,7 @@ mod tests {
             tls: false,
             sni: String::new(),
             cert: String::new(),
+            ..Default::default()
         }
     }
 
@@ -416,6 +1184,28 @@ mod tests {
         let mut s = node("127.0.0.1", 8388);
         s.method = String::new();
         assert!(new(&s).is_ok());
+    }
+
+    /// The obfs table from `backendConnectWithHost`: the recognized names
+    /// build, anything else is a configuration error, and the TLS names
+    /// refuse without a pinned certificate.
+    #[test]
+    fn the_registry_validates_the_obfs_name() {
+        for obfs in ["http", "cdn", "h1", "httpupgrade", "tls", "websocket", "ws"] {
+            let mut s = node("127.0.0.1", 8388);
+            s.obfs = obfs.into();
+            assert!(new(&s).is_ok(), "{obfs} must build");
+        }
+        let mut s = node("127.0.0.1", 8388);
+        s.obfs = "mptcp".into();
+        assert!(new(&s).err().expect("refused").contains("obfs"));
+
+        for obfs in ["wss", "ssl"] {
+            let mut s = node("127.0.0.1", 8388);
+            s.obfs = obfs.into();
+            let e = new(&s).err().expect("refused");
+            assert!(e.contains("certificate"), "{obfs}: {e}");
+        }
     }
 
     fn connected_pair() -> (TcpStream, TcpStream) {
@@ -455,9 +1245,15 @@ mod tests {
         });
 
         let mut r = ReadSide {
-            master: key,
-            method: "aes-256-gcm".into(),
-            key_len: 32,
+            params: Params {
+                master: key,
+                method: "aes-256-gcm".into(),
+                key_len: 32,
+                salt_len: 32,
+                cap: ss::MAX_CHUNK,
+                read_cap: ss::MAX_CHUNK,
+                subkey: Subkey::Ss,
+            },
             opener: None,
             wire: Vec::new(),
             wire_off: 0,
@@ -492,6 +1288,182 @@ mod tests {
         feeder.join().unwrap();
     }
 
+    /// A stream for tests: a real socket to `peer`, with the write side keyed
+    /// by `salt` and the read side waiting for the peer's salt.
+    fn test_stream(key: &[u8], salt: &[u8], peer: TcpStream) -> SsStream {
+        let key_len = key.len();
+        let subkey = ss::subkey(key, salt, key_len).unwrap();
+        SsStream {
+            tcp: peer,
+            w: Arc::new(Mutex::new(WriteSide {
+                sealer: ss::Sealer::new(
+                    Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+                    salt.to_vec(),
+                ),
+                salt_sent: false,
+                out: Vec::new(),
+                out_off: 0,
+                eof_sent: false,
+            })),
+            r: Arc::new(Mutex::new(ReadSide {
+                params: Params {
+                    master: key.to_vec(),
+                    method: "aes-256-gcm".into(),
+                    key_len,
+                    salt_len: key_len,
+                    cap: ss::MAX_CHUNK,
+                    read_cap: ss::MAX_CHUNK,
+                    subkey: Subkey::Ss,
+                },
+                opener: None,
+                wire: Vec::new(),
+                wire_off: 0,
+                awaiting: None,
+                plain: Vec::new(),
+                off: 0,
+            })),
+        }
+    }
+
+    /// F05: the end of the write direction is a sealed eof record followed by
+    /// the FIN, in that order, and asking twice must not queue the record
+    /// twice. Verified on the wire: the ciphertext is byte-identical to a
+    /// reference sealer run through the same sequence.
+    #[test]
+    fn shutdown_write_sends_one_eof_record_then_fin() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let key = vec![7u8; 32];
+        let salt = vec![3u8; 32];
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let (mut peer, _) = l.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut s = test_stream(&key, &salt, tcp);
+
+        s.write_all(b"hi").unwrap();
+        s.flush().unwrap();
+        // The relay may retry shutdown while the queue drains; asking twice
+        // must be a no-op, not a second eof record.
+        s.shutdown_write().unwrap();
+        s.shutdown_write().unwrap();
+
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).unwrap();
+
+        // Reference wire bytes: salt, one sealed record for "hi", one eof.
+        let subkey = ss::subkey(&key, &salt, 32).unwrap();
+        let mut ref_sealer = ss::Sealer::new(
+            Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+            salt.clone(),
+        );
+        let mut expected = salt;
+        expected.extend_from_slice(&ref_sealer.seal_record(b"hi").unwrap());
+        expected.extend_from_slice(&ref_sealer.seal_eof().unwrap());
+        assert_eq!(wire, expected, "wire bytes differ from the reference run");
+    }
+
+    /// F05, the event-loop half: with the send buffer choked, the eof record
+    /// queues behind undrained ciphertext and `shutdown_write` must report
+    /// WouldBlock - retryable - rather than firing the FIN early. Once the
+    /// peer drains, the retry completes and the FIN follows the record on the
+    /// wire. The socket's non-blocking mode must survive the whole exchange.
+    #[test]
+    fn shutdown_write_waits_for_the_queue_not_the_socket_mode() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let key = vec![9u8; 32];
+        let salt = vec![5u8; 32];
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let (mut peer, _) = l.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut s = test_stream(&key, &salt, tcp);
+        s.tcp.set_nonblocking(true).unwrap();
+
+        // Choke the kernel send buffer, so the sealed bytes cannot all go out
+        // at once. The filler is raw socket bytes; the sealed queue starts
+        // after it.
+        let filler = vec![0x55u8; 8 * 1024 * 1024];
+        for _ in 0..64 {
+            match (&s.tcp).write(&filler) {
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("fill: {e}"),
+            }
+        }
+
+        // A record that cannot be pushed is accepted into the queue.
+        s.write_all(b"hi").unwrap();
+        s.flush().unwrap();
+
+        // The eof record rides behind the queued ciphertext: the shutdown must
+        // say WouldBlock rather than cut it off with a FIN.
+        let e = s.shutdown_write().expect_err("queue still draining");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        // A second ask while still choked is still WouldBlock, not a FIN and
+        // not a duplicate record.
+        assert_eq!(
+            s.shutdown_write().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // Drive the drain the way the relay does: keep flushing and retrying
+        // the shutdown on another thread while the peer reads everything.
+        let closer = std::thread::spawn(move || {
+            loop {
+                let _ = s.flush();
+                match s.shutdown_write() {
+                    Ok(()) => break,
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("shutdown: {e}"),
+                }
+            }
+            s
+        });
+
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).unwrap();
+        let s = closer.join().unwrap();
+
+        // Wire order: filler bytes, then salt + record + eof, then the FIN
+        // (which is what ended the read). The tail must match a reference run
+        // exactly - a doubled or reordered eof record would differ.
+        let subkey = ss::subkey(&key, &salt, 32).unwrap();
+        let mut ref_sealer = ss::Sealer::new(
+            Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+            salt.clone(),
+        );
+        let mut tail = salt;
+        tail.extend_from_slice(&ref_sealer.seal_record(b"hi").unwrap());
+        tail.extend_from_slice(&ref_sealer.seal_eof().unwrap());
+        assert!(
+            wire.len() >= tail.len() && wire.ends_with(&tail),
+            "the sealed tail did not arrive intact before the FIN"
+        );
+        assert!(
+            wire[..wire.len() - tail.len()].iter().all(|&b| b == 0x55),
+            "filler bytes were corrupted"
+        );
+
+        // Still non-blocking: a flipped socket would make this read wait out
+        // the timeout instead of answering WouldBlock.
+        s.tcp
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        match (&s.tcp).read(&mut buf) {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(ref e) if e.kind() == io::ErrorKind::TimedOut => {
+                panic!("the socket was switched back to blocking")
+            }
+            other => panic!("expected WouldBlock, got {other:?}"),
+        }
+    }
+
     /// The U1 gate that needs no real node: our backend, with its own salt
     /// generation, subkey derivation, framing and address header, against a
     /// server written in Go. Run by scripts/interop.sh.
@@ -518,5 +1490,440 @@ mod tests {
         let mut echo = [0u8; 4];
         conn.read_exact(&mut echo).expect("echo");
         assert_eq!(&echo, b"ping");
+    }
+
+    /// The obfs transports from `backendConnectWithHost`'s flag table,
+    /// exercised against the Go node's own implementations of them —
+    /// `SHADOWCORE_SS_OBFS` picks the disguise, `SHADOWCORE_SS_CERT` pins
+    /// the certificate wss/ssl need. The echo protocol underneath is the
+    /// plain leg's unchanged: banner then echo, so a pass means the
+    /// disguise round-tripped on two independent implementations.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn ss_over_obfs_reaches_the_go_server() {
+        let addr = std::env::var("SHADOWCORE_SS_INTEROP")
+            .expect("set SHADOWCORE_SS_INTEROP=host:port (scripts/interop.sh does)");
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let mut s = node(host, port.parse().expect("port"));
+        s.obfs = std::env::var("SHADOWCORE_SS_OBFS").unwrap_or_default();
+        if let Ok(cert) = std::env::var("SHADOWCORE_SS_CERT") {
+            s.cert = cert;
+        }
+        if let Ok(sni) = std::env::var("SHADOWCORE_SS_SNI") {
+            s.sni = sni;
+        }
+        if let Ok(path) = std::env::var("SHADOWCORE_SS_PATH") {
+            s.path = path;
+        }
+        let backend = new(&s).expect("backend");
+
+        // `SHADOWCORE_SS_TARGET` switches the leg from the Go echoer to a
+        // real relay (Xray, sing-box): dial the origin it names and expect
+        // the marker its HTTP body carries. Unset keeps the echo contract.
+        let (target, probe, want): (String, &[u8], &[u8]) =
+            match std::env::var("SHADOWCORE_SS_TARGET") {
+                Ok(t) => (
+                    t,
+                    b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+                    b"SHADOWCORE-ORIGIN-OK",
+                ),
+                Err(_) => ("example.com:443".into(), b"ping", b"SHADOWCORE-SS-OKping"),
+            };
+        let mut conn = backend.dial(&target).expect("dial");
+        conn.write_all(probe).expect("write");
+        conn.flush().expect("flush");
+
+        // A broken disguise stalls rather than answers, so this borrows
+        // the boundary leg's nonblocking read + deadline.
+        conn.set_nonblocking(true).expect("nonblocking");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut got = Vec::with_capacity(64);
+        let mut buf = [0u8; 1024];
+        loop {
+            match conn.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got.extend_from_slice(&buf[..n]);
+                    if got.windows(want.len()).any(|w| w == want) {
+                        break;
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "peer stalled: nothing arrived within the deadline"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        assert!(
+            got.windows(want.len()).any(|w| w == want),
+            "missing marker in {got:?}"
+        );
+    }
+
+    /// The record-length boundary is the channel's own contract: an AEAD
+    /// payload record may carry at most 0x3FFF bytes. The Go node pads its
+    /// first reply record to whatever size it is started with and does not
+    /// share the limit, so a 0x3FFF record must arrive whole and a 0x4000
+    /// record must be refused - not truncated, not buffered past the cap.
+    ///
+    /// scripts/interop.sh runs this twice: `SHADOWCORE_SS_FIRST_LEN=0x3FFF
+    /// SHADOWCORE_SS_EXPECT=accept`, then `0x4000` / `refuse`.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn the_record_length_boundary_is_enforced() {
+        let addr = std::env::var("SHADOWCORE_SS_INTEROP")
+            .expect("set SHADOWCORE_SS_INTEROP=host:port (scripts/interop.sh does)");
+        let want_len: usize = std::env::var("SHADOWCORE_SS_FIRST_LEN")
+            .expect("set the record size the peer sends")
+            .parse()
+            .expect("a byte count");
+        let refuse =
+            std::env::var("SHADOWCORE_SS_EXPECT").unwrap_or_else(|_| "accept".into()) == "refuse";
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let backend = new(&node(host, port.parse().expect("port"))).expect("backend");
+
+        let mut conn = backend.dial("example.com:443").expect("dial");
+        conn.write_all(b"ping").expect("write");
+        conn.flush().expect("flush");
+
+        const BANNER: &[u8] = b"SHADOWCORE-SS-OK";
+        // The peer may stall instead of answering: a non-blocking read plus an
+        // outer deadline makes that a failure here rather than a hang the
+        // harness's watchdog has to clean up.
+        conn.set_nonblocking(true).expect("nonblocking");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut got = Vec::with_capacity(want_len);
+        let mut buf = [0u8; 16384];
+        let mut refused = false;
+        while got.len() < want_len {
+            match conn.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "peer stalled: nothing arrived within the deadline"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        if refuse {
+            assert!(
+                refused,
+                "a {want_len:#x}-byte payload record must be refused, not delivered"
+            );
+            return;
+        }
+        assert!(!refused, "a {want_len:#x}-byte record must be accepted");
+        assert_eq!(got.len(), want_len, "the record must arrive whole");
+        assert_eq!(&got[..BANNER.len()], BANNER, "the record's own payload");
+    }
+
+    /// The UoT channel against a real node: `SHADOWCORE_SS_UOT` picks the
+    /// version sing-box speaks for its magic host (`sp.udp-over-tcp.arpa`
+    /// for anything but 2, `sp.v2.udp-over-tcp.arpa` for 2), and the echo
+    /// proves the datagram survives both directions.
+    #[test]
+    #[ignore = "needs a UoT-capable node: run scripts/interop.sh"]
+    fn ss_uot_carries_a_datagram_both_ways_through_a_node() {
+        let addr = std::env::var("SHADOWCORE_SS_INTEROP")
+            .expect("set SHADOWCORE_SS_INTEROP=host:port (scripts/interop.sh does)");
+        let target =
+            std::env::var("SHADOWCORE_INTEROP_UDP_TARGET").expect("set the udp echo address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let (thost, tport) = target.split_once(':').expect("host:port");
+
+        let mut s = node(host, port.parse().expect("port"));
+        s.uot = std::env::var("SHADOWCORE_SS_UOT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if let Ok(obfs) = std::env::var("SHADOWCORE_SS_OBFS") {
+            s.obfs = obfs;
+        }
+        if let Ok(cert) = std::env::var("SHADOWCORE_SS_CERT") {
+            s.cert = cert;
+        }
+        if let Ok(sni) = std::env::var("SHADOWCORE_SS_SNI") {
+            s.sni = sni;
+        }
+        if let Ok(path) = std::env::var("SHADOWCORE_SS_PATH") {
+            s.path = path;
+        }
+        let backend = new(&s).expect("backend");
+        assert!(backend.udp_capable(), "the backend advertises UDP");
+        let mut chan = backend
+            .dial_udp(thost, tport.parse().expect("port"), 1, false)
+            .expect("dial_udp");
+
+        const MSG: &[u8] = b"SHADOWCORE-SS-UOT";
+        chan.send(MSG).expect("send the datagram");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut buf = [0u8; 2048];
+        loop {
+            match chan.recv(&mut buf) {
+                Ok(n) => {
+                    assert_eq!(&buf[..n], MSG, "the echo returns the same datagram");
+                    break;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "uot: node stalled; the echo never arrived within the deadline"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("uot: read through the node: {e}"),
+            }
+        }
+    }
+
+    /// One record off the wire: `[sealed len:2][sealed payload]`.
+    fn read_record(c: &mut TcpStream, rd: &mut ss::Opener) -> Vec<u8> {
+        let mut lr = vec![0u8; rd.length_record_len()];
+        c.read_exact(&mut lr).expect("length record");
+        let n = match rd.payload_len(&lr).expect("length") {
+            cipher::ss::Record::Payload(n) => n,
+            cipher::ss::Record::Eof => panic!("eof record"),
+        };
+        let mut pr = vec![0u8; rd.payload_record_len(n)];
+        c.read_exact(&mut pr).expect("payload record");
+        rd.payload(&pr).expect("payload")
+    }
+
+    /// The reference UoT node: accepts the stream, reads the salt, then
+    /// `[sealed len][sealed payload]` records — first plaintext is the
+    /// `sp.udp-over-tcp.arpa` head, then the v1 `[tag-addr][len][payload]`
+    /// datagrams, each echoed back under the same frame shape.
+    fn uot_peer() -> (u16, std::thread::JoinHandle<Vec<u8>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let master = ss::evp_bytes_to_key(b"shadowcore-interop", 32);
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut salt = vec![0u8; 32];
+            c.read_exact(&mut salt).unwrap();
+            let mut rd = ss::Opener::new(
+                Dispatch::by_name("aes-256-gcm", &ss::subkey(&master, &salt, 32).unwrap()).unwrap(),
+            );
+            let mut wr_salt = vec![0xAAu8; 32];
+            let mut wr = ss::Sealer::new(
+                Dispatch::by_name("aes-256-gcm", &ss::subkey(&master, &wr_salt, 32).unwrap())
+                    .unwrap(),
+                std::mem::take(&mut wr_salt),
+            );
+            c.write_all(wr.salt()).unwrap();
+            let head = read_record(&mut c, &mut rd);
+            let (h, p, atyp, _) = decode_addr(&head).expect("uot head");
+            assert_eq!((h.as_str(), p, atyp), ("sp.udp-over-tcp.arpa", 0, 3));
+            // One datagram: v1 `[tag-addr][len:2][payload]` — parse, echo.
+            let d = read_record(&mut c, &mut rd);
+            let reply = {
+                let k = match d[0] {
+                    0 => 7,
+                    1 => 19,
+                    2 => 2 + d[1] as usize + 2,
+                    t => panic!("uot tag {t}"),
+                };
+                let n = u16::from_be_bytes([d[k], d[k + 1]]) as usize;
+                assert_eq!(&d[k + 2..k + 2 + n], b"hi");
+                let mut r = d[..k].to_vec();
+                r.extend_from_slice(&(4u16).to_be_bytes());
+                r.extend_from_slice(b"pong");
+                r
+            };
+            let rec = wr.seal_record(&reply).unwrap();
+            c.write_all(&rec).unwrap();
+            d
+        });
+        (port, h)
+    }
+
+    /// The SS datagram channel is UoT-over-TCP: head to the magic host,
+    /// then `[tag 0|1|2 + addr + port][len][payload]` frames inside the
+    /// same AEAD stream — verified against a peer implementing the wire
+    /// contract from scratch.
+    #[test]
+    fn uot_packets_round_trip_through_a_reference_peer() {
+        let (port, peer) = uot_peer();
+        let backend = new(&node("127.0.0.1", port)).expect("backend");
+        assert!(backend.udp_capable());
+        let mut chan = backend.dial_udp("1.2.3.4", 53, 1, false).expect("dial_udp");
+        chan.send(b"hi").expect("send");
+
+        let mut out = [0u8; 512];
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match chan.recv(&mut out) {
+                Ok(n) => {
+                    assert_eq!(&out[..n], b"pong", "decrypted reply payload");
+                    break;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "no reply");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("recv: {e}"),
+            }
+        }
+        let d = peer.join().unwrap();
+        // The v1 frame the peer captured: tag 0, IPv4, port, len, payload.
+        assert_eq!(d[0], 0, "v1 tag for IPv4");
+        assert_eq!(&d[1..5], &[1, 2, 3, 4]);
+        assert_eq!(&d[5..7], &53u16.to_be_bytes());
+        assert_eq!(&d[7..9], &2u16.to_be_bytes());
+        assert_eq!(&d[9..], b"hi");
+    }
+
+    /// The v2 form: first datagram carries `01 || std-addr`, every later
+    /// one is `[len][payload]` only (`isUoTRequest` latches); replies are
+    /// `[len][payload]` with no address at all.
+    #[test]
+    fn uot_v2_writes_the_address_once() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let master = ss::evp_bytes_to_key(b"shadowcore-interop", 32);
+        let peer = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut salt = vec![0u8; 32];
+            c.read_exact(&mut salt).unwrap();
+            let mut rd = ss::Opener::new(
+                Dispatch::by_name("aes-256-gcm", &ss::subkey(&master, &salt, 32).unwrap()).unwrap(),
+            );
+            let mut wr_salt = vec![0xBBu8; 32];
+            let mut wr = ss::Sealer::new(
+                Dispatch::by_name("aes-256-gcm", &ss::subkey(&master, &wr_salt, 32).unwrap())
+                    .unwrap(),
+                std::mem::take(&mut wr_salt),
+            );
+            c.write_all(wr.salt()).unwrap();
+            let head = read_record(&mut c, &mut rd);
+            let (h, p, atyp, _) = decode_addr(&head).expect("v2 head");
+            assert_eq!((h.as_str(), p, atyp), ("sp.v2.udp-over-tcp.arpa", 0, 3));
+            let d1 = read_record(&mut c, &mut rd);
+            let d2 = read_record(&mut c, &mut rd);
+            let mut reply = Vec::new();
+            reply.extend_from_slice(&(4u16).to_be_bytes());
+            reply.extend_from_slice(b"pong");
+            let rec = wr.seal_record(&reply).unwrap();
+            c.write_all(&rec).unwrap();
+            (d1, d2)
+        });
+
+        let mut n = node("127.0.0.1", port);
+        n.uot = 2;
+        let backend = new(&n).expect("backend");
+        let mut chan = backend.dial_udp("1.2.3.4", 53, 1, false).expect("dial_udp");
+        chan.send(b"hi").expect("send 1");
+        chan.send(b"hi2").expect("send 2");
+        let (d1, d2) = peer.join().unwrap();
+        // First: `01 || [01][1.2.3.4][00 35] || len || payload`.
+        assert_eq!(d1[0], 1, "v2 request marker");
+        assert_eq!(d1[1], 1, "std-form IPv4 tag");
+        assert_eq!(&d1[2..6], &[1, 2, 3, 4]);
+        assert_eq!(&d1[6..8], &53u16.to_be_bytes());
+        assert_eq!(&d1[8..10], &2u16.to_be_bytes());
+        assert_eq!(&d1[10..], b"hi");
+        // Later datagrams are bare `[len][payload]`.
+        assert_eq!(&d2[..2], &3u16.to_be_bytes());
+        assert_eq!(&d2[2..], b"hi2");
+
+        let mut out = [0u8; 512];
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match chan.recv(&mut out) {
+                Ok(n) => {
+                    assert_eq!(&out[..n], b"pong", "v2 reply payload");
+                    break;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "no reply");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("recv: {e}"),
+            }
+        }
+    }
+
+    /// The v1 reply parser's resync: a tag byte ≥3 is skipped one at a
+    /// time in state 3, so garbage ahead of a valid frame costs the
+    /// garbage only — the frame still decodes.
+    #[test]
+    fn uot_recv_resyncs_past_garbage_bytes() {
+        let mut u = SsUoT {
+            s: Box::new(crate::io_util::TcpStreamBox(connected_pair().0)),
+            v2: false,
+            addr: Vec::new(),
+            request_sent: false,
+            out: Vec::new(),
+            out_off: 0,
+            state: 3,
+            first_state: 3,
+            chunk_len: 0,
+            chunk_off: 0,
+            addr_skip: 0,
+            chunk: Vec::new(),
+            packets: std::collections::VecDeque::new(),
+        };
+        // 0xEE,0x09 are not address tags; then a full v1 reply frame.
+        let mut wire = vec![0xEEu8, 0x09];
+        wire.extend_from_slice(&[0x00, 1, 2, 3, 4]); // tag 0 + IPv4
+        wire.extend_from_slice(&53u16.to_be_bytes());
+        wire.extend_from_slice(&4u16.to_be_bytes());
+        wire.extend_from_slice(b"pong");
+        u.feed(&wire).unwrap();
+        let pkt = u.packets.pop_front().expect("one packet parsed");
+        assert_eq!(pkt, b"pong");
+    }
+
+    /// A closed channel reports the end, not a hang and not silence.
+    #[test]
+    fn uot_recv_reports_channel_close() {
+        let (client, server) = connected_pair();
+        drop(server);
+        client.set_nonblocking(true).unwrap();
+        let mut u = SsUoT {
+            s: Box::new(crate::io_util::TcpStreamBox(client)),
+            v2: false,
+            addr: Vec::new(),
+            request_sent: false,
+            out: Vec::new(),
+            out_off: 0,
+            state: 3,
+            first_state: 3,
+            chunk_len: 0,
+            chunk_off: 0,
+            addr_skip: 0,
+            chunk: Vec::new(),
+            packets: std::collections::VecDeque::new(),
+        };
+        client_close_then(&mut u);
+    }
+
+    fn client_close_then(u: &mut SsUoT) {
+        // The peer socket is already gone: the first read must surface
+        // the EOF as UnexpectedEof, not WouldBlock-forever.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match u.recv(&mut [0u8; 64]) {
+                Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => return,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "close never surfaced");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => panic!("expected UnexpectedEof, got {other:?}"),
+            }
+        }
     }
 }

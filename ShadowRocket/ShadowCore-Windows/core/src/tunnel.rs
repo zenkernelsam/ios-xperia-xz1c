@@ -28,15 +28,18 @@
 use crate::backend::Backend;
 use crate::buf::Buf;
 use crate::dns_tunnel::{Pool, Resolver, Upstreams};
-use crate::fakeip::FakeIp;
+use crate::fakeip::{Derived, FakeIp};
 use crate::io_util::Stream;
 use crate::net::Net;
 use crate::poller::{self, PollFd};
+use crate::rules;
 use crate::stream::Stream as StreamFsm;
 use crate::tun::TunDevice;
+use crate::udp;
 use crate::udp_entry::{Entry, SharedEntry};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
+use smoltcp::wire::IpAddress;
 use std::io::{self, Read};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -44,6 +47,10 @@ use std::time::{Duration, Instant};
 
 /// Bytes moved per poll, per direction.
 const CHUNK: usize = 16 * 1024;
+
+/// How many "why this flow could not be opened" reasons are kept, so the list cannot grow
+/// without bound.
+const MAX_REFUSALS: usize = 16;
 
 /// How long a span may wait for more before it is read anyway.
 ///
@@ -77,6 +84,10 @@ struct Flow {
     held_since: Option<Instant>,
     remote_eof: bool,
     client_eof: bool,
+    /// The far side's end marker left us. Kept separate from `client_eof`
+    /// because `shutdown_write` may have to retry while a queued eof record
+    /// or close_notify drains, and the FIN must not pass those bytes.
+    fin_sent: bool,
     done: bool,
 }
 
@@ -97,6 +108,17 @@ pub struct Tunnel<D: TunDevice> {
     /// answers every name with an address it cannot then reach - which turns a working
     /// device into one that resolves nothing, worse than not touching UDP at all.
     udp: Option<std::sync::Arc<std::sync::Mutex<Entry>>>,
+    /// The rule set every flow is matched against (`DLWRuleManager`'s composed
+    /// decision), and the backend a `DIRECT` answer is carried on.
+    rules: Option<std::sync::Arc<rules::Rules>>,
+    direct: Option<Arc<dyn Backend>>,
+    /// Why the last few flows could not be opened.
+    ///
+    /// A reset tells the client as much as the engine tells it, but it tells a *caller*
+    /// nothing: an address with no name behind it and a far side that refused the
+    /// connection look identical from outside. The UDP side keeps its reasons for the same
+    /// purpose.
+    refusals: Vec<String>,
     #[cfg(windows)]
     device_wait: poller::DeviceWait,
 }
@@ -120,6 +142,9 @@ impl<D: TunDevice> Tunnel<D> {
             accepted: 0,
             finished: 0,
             udp: None,
+            rules: None,
+            direct: None,
+            refusals: Vec::new(),
             #[cfg(windows)]
             device_wait: poller::DeviceWait::default(),
         }
@@ -131,22 +156,228 @@ impl<D: TunDevice> Tunnel<D> {
     /// Without this the tunnel does not touch UDP at all, which is the behaviour every
     /// other test here was written against: a datagram goes to the stack the way it always
     /// did.
-    pub fn intercept_udp(&mut self, upstream: std::net::SocketAddr, dns_port: u16) {
+    pub fn intercept_udp(
+        &mut self,
+        upstream: std::net::SocketAddr,
+        dns_port: u16,
+        gates: udp::Gates,
+        pool: Option<crate::udp_entry::SharedPool>,
+        control_key: Option<[u8; 32]>,
+    ) {
         let mut upstreams = Upstreams::new();
-        upstreams.push(Pool::System, upstream);
-        // The engine's own default range. A range that cannot be parsed would be a
-        // compile-time constant changing, not a runtime condition.
-        let pool = FakeIp::default_range().expect("the default fake-IP range parses");
-        let entry = Entry::new(pool, dns_port, Some(Resolver::new(upstreams)));
+        upstreams.push(Pool::System, crate::dns_server::DnsServer::udp(upstream));
+        // The engine's own default range, unless the caller is sharing one —
+        // `DLWDNSContext sharedInstance` is a process-global, so a process
+        // running the local proxy alongside the tunnel looks fake addresses
+        // up in the pool the DNS hijack actually wrote.
+        let mut entry = match pool {
+            Some(shared) => {
+                Entry::with_shared_pool(shared, dns_port, Some(Resolver::new(upstreams)))
+            }
+            None => Entry::new(
+                FakeIp::default_range().expect("the default fake-IP range parses"),
+                dns_port,
+                Some(Resolver::new(upstreams)),
+            ),
+        };
+        *entry.gates_mut() = gates;
+        // `initWithProvider:` installs the dispatcher unconditionally — the key
+        // always exists on that side because the app-group store generates one.
+        if let Some(key) = control_key {
+            entry.set_control(key);
+        }
+        // The UDP path answers to the same rules and the same backend as TCP:
+        // a DIRECT datagram is relayed by the entry itself, anything else
+        // rides the backend's datagram channel.
+        entry.set_rules(self.rules.clone(), Some(Arc::clone(&self.backend)));
         let shared = std::sync::Arc::new(std::sync::Mutex::new(entry));
         self.net
             .set_claim(Box::new(SharedEntry(std::sync::Arc::clone(&shared))));
         self.udp = Some(shared);
     }
 
+    /// Give every accepted flow a rule set to match against, and a direct
+    /// backend for the decisions that say DIRECT.
+    pub fn set_rules(&mut self, rules: std::sync::Arc<rules::Rules>) {
+        if self.direct.is_none() {
+            self.direct = crate::backend::direct::new(&crate::backend::Server::default())
+                .ok()
+                .map(Arc::from);
+        }
+        if let Some(udp) = &self.udp {
+            if let Ok(mut entry) = udp.lock() {
+                entry.set_rules(
+                    Some(std::sync::Arc::clone(&rules)),
+                    Some(Arc::clone(&self.backend)),
+                );
+            }
+        }
+        self.rules = Some(rules);
+    }
+
+    /// Which backend a `DIRECT` decision is carried on. The default is the
+    /// built-in direct backend; tests inject their own so the routing itself
+    /// is what is being observed.
+    pub fn set_direct_backend(&mut self, backend: Arc<dyn Backend>) {
+        self.direct = Some(backend);
+    }
+
     /// The UDP side, once it is installed.
     pub fn udp(&self) -> Option<&std::sync::Arc<std::sync::Mutex<Entry>>> {
         self.udp.as_ref()
+    }
+
+    /// Why the last few flows could not be opened.
+    pub fn refusals(&self) -> &[String] {
+        &self.refusals
+    }
+
+    fn refuse(&mut self, reason: String) {
+        if self.refusals.len() >= MAX_REFUSALS {
+            self.refusals.remove(0);
+        }
+        self.refusals.push(reason);
+    }
+
+    /// The outbound target for a destination, with a fake address turned back into the name
+    /// it stands for.
+    ///
+    /// `DLWTcpTunnel acceptTcp:error:` is the contract. A connection to a pool member is
+    /// `domainOfAddress:` on the way in: a recorded name starts the stream with that name
+    /// while the IP stays the flow's destination; an address with no name behind it is the
+    /// "invalid dummy ip" case and the pcb is closed - which is what refusing to dial is
+    /// here. That lookup is the only thing that makes a connection to `198.18.x.y` mean
+    /// anything at all: the exit node resolves the name, and the answer stays consistent
+    /// with what the client was told.
+    ///
+    /// Two pool addresses are decided before the lookup. TCP to the black hole is
+    /// `rejectTCPPacket4:` at the demux - refused outright. TCP to the gateway is the
+    /// control channel, the stream the original marks with flag 0x400: that protocol is
+    /// not implemented, so it is refused rather than dialled as if it were a host. The
+    /// DNS address is a UDP-only hijack - TCP to it is just another unnamed pool member
+    /// and dies in the same lookup.
+    /// The outbound decision for a destination: the target to dial and which
+    /// backend carries it.
+    ///
+    /// `DLWTcpTunnel acceptTcp:error:` is the contract. A connection to a pool member is
+    /// `domainOfAddress:` on the way in: a recorded name starts the stream with that name
+    /// while the IP stays the flow's destination; an address with no name behind it is the
+    /// "invalid dummy ip" case and the pcb is closed - which is what refusing to dial is
+    /// here. That lookup is the only thing that makes a connection to `198.18.x.y` mean
+    /// anything at all: the exit node resolves the name, and the answer stays consistent
+    /// with what the client was told.
+    ///
+    /// Two pool addresses are decided before the lookup. TCP to the black hole is
+    /// `rejectTCPPacket4:` at the demux - refused outright. TCP to the gateway is the
+    /// control channel, the stream the original marks with flag 0x400: that protocol is
+    /// not implemented, so it is refused rather than dialled as if it were a host. The
+    /// DNS address is a UDP-only hijack - TCP to it is just another unnamed pool member
+    /// and dies in the same lookup.
+    ///
+    /// What survives the pool check is then matched the way
+    /// `routingRuleOfDomain:ip:port:` matches it: the recovered name is the
+    /// domain argument and the destination the IP argument, and the answer
+    /// picks the backend - DIRECT on the direct backend, a reject refused
+    /// here, anything else on the configured one.
+    fn outbound_target(
+        &self,
+        dst: Ipv4Addr,
+        port: u16,
+    ) -> Result<(String, Arc<dyn Backend>), &'static str> {
+        // The pool lookup produces the dial string and, when it can, the name the
+        // address stands for - the pair `routingRuleOfDomain:ip:port:` is asked with.
+        let (host, domain): (String, Option<String>) = {
+            match self.udp.as_ref().and_then(|s| s.lock().ok()) {
+                None => (format!("{dst}"), None),
+                Some(entry) => {
+                    let pool = entry.pool();
+                    match pool.derived(dst) {
+                        Some(Derived::Gateway) => {
+                            return Err("the control channel is not implemented yet")
+                        }
+                        Some(Derived::BlackHole) => {
+                            return Err("the destination is the black-hole address")
+                        }
+                        _ => {
+                            if !pool.contains(dst) {
+                                (format!("{dst}"), None)
+                            } else {
+                                match pool.domain_of(dst, entry.now()) {
+                                    // In the range but never handed out: not a name,
+                                    // and not an address worth reaching either. The
+                                    // UDP path refuses this case the same way.
+                                    None => return Err("a fake address that stands for nothing"),
+                                    Some(name) => (name.to_string(), Some(name.to_string())),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(rules) = &self.rules {
+            // The pair the original asks with: `matchDomainRequest` consults
+            // `routingRuleOfDomain:port:` for a recovered name - the fake
+            // address itself is never the ip argument - and
+            // `matchIpDestination` asks `routingRuleOfDomain:ip:port:` with
+            // the real destination when no name stands behind it.
+            let dst_s = dst.to_string();
+            let mut d = rules.routing_rule_of_domain_ip_port(
+                domain.as_deref(),
+                if domain.is_some() { None } else { Some(&dst_s) },
+                port,
+            );
+            // `asyncMatchRuleWithResult:` — the logical layer, skipped for
+            // routing-mode and url-rule answers. `handleDNSWithMeta:`'s detour
+            // resolves `finalHost` through the UDP entry's resolver.
+            if !d.is_routing_rule() && !d.is_url_rule() {
+                let mut meta = crate::rules::Meta {
+                    domain: domain.clone(),
+                    host: Some(domain.clone().unwrap_or_else(|| dst.to_string())),
+                    // `initWithDestination:` semantics: `destIP` is nil for a
+                    // domain destination — the recovered name files under
+                    // `domain`, and only the DNS detour fills `destIP`.
+                    dest_ip: if domain.is_some() {
+                        None
+                    } else {
+                        Some(dst.to_string())
+                    },
+                    port,
+                    protocol: Some("TCP".to_string()),
+                    ..Default::default()
+                };
+                rules.match_logical(&mut meta, &mut d, &mut |m| {
+                    m.final_host().and_then(|h| {
+                        self.udp
+                            .as_ref()
+                            .and_then(|s| s.lock().ok())
+                            .and_then(|mut e| e.resolve_addr(h, 0).ok())
+                            .map(|a| a.ip().to_string())
+                    })
+                });
+            }
+            // `maybeVpnWithHost:` — the one backend claims PROXY and unnamed
+            // vpn names; anything else shadows direct or, for REJECT-named
+            // policies, reject.
+            let bound = d
+                .name
+                .as_deref()
+                .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
+            rules.settle(&mut d, bound);
+            if d.is_reject() {
+                return Err(if d.is_reject_drop() {
+                    "the rule says REJECT-DROP"
+                } else {
+                    "the rule says REJECT"
+                });
+            }
+            if d.is_direct() {
+                if let Some(direct) = &self.direct {
+                    return Ok((format!("{host}:{port}"), Arc::clone(direct)));
+                }
+            }
+        }
+        Ok((format!("{host}:{port}"), Arc::clone(&self.backend)))
     }
 
     /// The stack underneath, for tests.
@@ -302,14 +533,30 @@ impl<D: TunDevice> Tunnel<D> {
         // The destination the client asked for, not the client itself: our
         // stack accepts traffic for any address, so the local endpoint of the
         // accepted connection is the original destination.
-        let target = match self.net.tcp(handle).local_endpoint() {
-            Some(ep) => format!("{}:{}", ep.addr, ep.port),
+        let (dst, port) = match self.net.tcp(handle).local_endpoint() {
+            Some(ep) => (ep.addr, ep.port),
             None => {
                 self.net.tcp(handle).abort();
                 return;
             }
         };
-        match self.backend.dial(&target) {
+        // Only an IPv4 destination can stand for a name: the pool is IPv4, and the engine's
+        // IPv6 fake prefix is the low-level path (not implemented here). An IPv6 literal is
+        // dialled as written, in brackets so the port cannot be read as part of the address.
+        let (target, carrier) = match dst {
+            IpAddress::Ipv4(v4) => match self.outbound_target(v4, port) {
+                Ok(pair) => pair,
+                // A destination this device cannot mean: refused with a reason rather than
+                // dialled, with the same reset the engine sends for it.
+                Err(why) => {
+                    self.refuse(why.to_string());
+                    self.net.tcp(handle).abort();
+                    return;
+                }
+            },
+            IpAddress::Ipv6(v6) => (format!("[{v6}]:{port}"), Arc::clone(&self.backend)),
+        };
+        match carrier.dial(&target) {
             Ok(remote) => {
                 let _ = remote.set_nonblocking(true);
                 if let Some(rx) = self.net.pool().get(true) {
@@ -324,6 +571,7 @@ impl<D: TunDevice> Tunnel<D> {
                         held_since: None,
                         remote_eof: false,
                         client_eof: false,
+                        fin_sent: false,
                         done: false,
                     });
                     self.accepted += 1;
@@ -331,7 +579,10 @@ impl<D: TunDevice> Tunnel<D> {
             }
             // A node we cannot reach is this flow's problem, not the tunnel's:
             // reset it so the client sees a refusal rather than a hang.
-            Err(_) => self.net.tcp(handle).abort(),
+            Err(e) => {
+                self.refuse(format!("{target} could not be reached: {e}"));
+                self.net.tcp(handle).abort();
+            }
         }
     }
 
@@ -410,21 +661,25 @@ impl<D: TunDevice> Tunnel<D> {
                     None => return moved,
                 }
             }
-            // Track how long a span has been waiting, and read it anyway once
-            // the delay is up: coalescing must not become starvation.
-            let queued = sock.recv_queue();
-            if queued == 0 {
-                f.held_since = None;
-            } else if f.held_since.is_none() {
-                f.held_since = Some(Instant::now());
-            }
-            let waited = f.held_since.map_or(false, |t| t.elapsed() >= ACK_DELAY);
-            let read = if waited {
-                f.fsm.drain_client_now(sock, f.rx.window())
-            } else {
-                f.fsm.drain_client(sock, f.rx.window())
-            };
+            // Reading more client data is only safe while `rx` is writable. A
+            // block the stream still holds would have its retained tail
+            // overwritten, and the stack would ACK bytes that were never
+            // forwarded - the exact loss the hold flag exists to prevent.
             if !f.rx_holds && !f.done {
+                // Track how long a span has been waiting, and read it anyway
+                // once the delay is up: coalescing must not become starvation.
+                let queued = sock.recv_queue();
+                if queued == 0 {
+                    f.held_since = None;
+                } else if f.held_since.is_none() {
+                    f.held_since = Some(Instant::now());
+                }
+                let waited = f.held_since.map_or(false, |t| t.elapsed() >= ACK_DELAY);
+                let read = if waited {
+                    f.fsm.drain_client_now(sock, f.rx.window())
+                } else {
+                    f.fsm.drain_client(sock, f.rx.window())
+                };
                 match read {
                     Ok(Some(n)) => {
                         f.rx.set_len(n);
@@ -438,10 +693,16 @@ impl<D: TunDevice> Tunnel<D> {
                     Err(_) => f.done = true,
                 }
             }
-            // Whatever tail the stream still retains goes out too.
+            // Whatever tail the stream still retains goes out too, and the far
+            // side's own queue is driven as well: a backend that accepted
+            // plaintext but could not push the ciphertext (SS's sealed
+            // records, a TLS alert) otherwise stalls until the client next
+            // speaks. Progress there is real work; readiness interest via
+            // `wants_write` is what re-arms the wait.
             if f.fsm.flush_pending(&mut *f.remote).unwrap_or(0) > 0 {
                 moved = true;
             }
+            let _ = f.remote.flush();
         }
 
         // ---- teardown -----------------------------------------------------
@@ -450,8 +711,21 @@ impl<D: TunDevice> Tunnel<D> {
             // side can finish its reply without waiting for a close that will
             // not come (and without us dropping the read side).
             f.client_eof = true;
-            let _ = f.remote.shutdown_write();
-            moved = true;
+        }
+        if f.client_eof && !f.fin_sent {
+            // The end marker rides behind every queued byte: SS's eof record,
+            // TLS's close_notify. WouldBlock means it is still draining and
+            // the FIN must wait; anything else is terminal either way.
+            match f.remote.shutdown_write() {
+                Ok(()) => {
+                    f.fin_sent = true;
+                    moved = true;
+                }
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => f.fin_sent = true,
+            }
         }
         if f.remote_eof && f.to_client.is_empty() && f.fsm.pending_len() == 0 {
             // Nothing left in either direction.
@@ -470,9 +744,11 @@ impl<D: TunDevice> Tunnel<D> {
 mod tests {
     use super::*;
     use crate::backend::{Registry, Server};
+    use crate::io_util::TcpStreamBox;
     use crate::tun::loopback;
     use std::io::Write as _;
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     const FIRE: [u8; 4] = [10, 9, 0, 2];
@@ -557,6 +833,156 @@ mod tests {
             tunnel.accepted(),
             host.tcp(handle).state(),
             tunnel.listener_state()
+        );
+    }
+
+    /// A backend whose stream behaves like a session under socket
+    /// backpressure: `write` refuses while the gate is closed, and while open
+    /// it accepts into an internal queue that only half-drains - the rest
+    /// needs `flush`, which is exactly the drive the relay owes a backend.
+    struct GatedBackend {
+        state: Arc<std::sync::Mutex<GatedState>>,
+        open: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[derive(Default)]
+    struct GatedState {
+        /// Bytes that reached the "wire".
+        sink: Vec<u8>,
+        /// Accepted but not yet pushed, like sealed records waiting on a full
+        /// send buffer.
+        out: Vec<u8>,
+        fin: bool,
+    }
+
+    struct Gated {
+        state: Arc<std::sync::Mutex<GatedState>>,
+        open: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Backend for GatedBackend {
+        fn name(&self) -> &str {
+            "gated"
+        }
+        fn dial(&self, _: &str) -> io::Result<Box<dyn Stream>> {
+            Ok(Box::new(Gated {
+                state: Arc::clone(&self.state),
+                open: Arc::clone(&self.open),
+            }))
+        }
+    }
+
+    impl Read for Gated {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+    impl std::io::Write for Gated {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if !self.open.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let mut g = self.state.lock().unwrap();
+            g.out.extend_from_slice(b);
+            // Only part of the queue reaches the wire inside write; the rest
+            // is residue that flush() must push.
+            let drain = g.out.len() - g.out.len() / 2;
+            let tail: Vec<u8> = g.out.drain(..drain).collect();
+            g.sink.extend_from_slice(&tail);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.open.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut g = self.state.lock().unwrap();
+                let tail: Vec<u8> = g.out.drain(..).collect();
+                g.sink.extend_from_slice(&tail);
+            }
+            Ok(())
+        }
+    }
+    impl Stream for Gated {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            Ok(Box::new(Gated {
+                state: Arc::clone(&self.state),
+                open: Arc::clone(&self.open),
+            }))
+        }
+        fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+            Ok(())
+        }
+        fn wants_write(&self) -> bool {
+            !self.state.lock().unwrap().out.is_empty()
+        }
+        fn shutdown_write(&self) -> io::Result<()> {
+            self.state.lock().unwrap().fin = true;
+            Ok(())
+        }
+    }
+
+    /// F04: while the far side refuses writes, the tunnel must retain the
+    /// refused client block untouched - draining the next block into the same
+    /// pool block would corrupt the retained tail - and once the backend
+    /// recovers the bytes must arrive in order, including what sat in the
+    /// backend's own queue until a `flush` drove it out.
+    #[test]
+    fn a_refused_client_block_is_retained_and_replayed_in_order() {
+        use std::sync::atomic::Ordering;
+        let state = Arc::new(std::sync::Mutex::new(GatedState::default()));
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend: Arc<dyn Backend> = Arc::new(GatedBackend {
+            state: Arc::clone(&state),
+            open: Arc::clone(&open),
+        });
+
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            80,
+        );
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let cli = host.connect(40000, SocketAddr::from(([203, 0, 113, 7], 80)));
+        drive_until_accepted(&mut tunnel, &mut host, 1, cli);
+
+        // Two distinguishable blocks while the backend refuses everything.
+        host.tcp(cli).send_slice(b"AAAA").unwrap();
+        for _ in 0..50 {
+            tunnel.poll();
+            host.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        host.tcp(cli).send_slice(b"BBBB").unwrap();
+        for _ in 0..50 {
+            tunnel.poll();
+            host.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            state.lock().unwrap().sink.is_empty(),
+            "a refused backend must not see bytes early"
+        );
+
+        // Recovery: retained tail, then the held block, in order.
+        open.store(true, Ordering::Relaxed);
+        for _ in 0..200 {
+            tunnel.poll();
+            host.poll();
+            if state.lock().unwrap().sink.len() >= 8 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            state.lock().unwrap().sink,
+            b"AAAABBBB",
+            "the retained blocks must reach the backend in order"
         );
     }
 
@@ -695,6 +1121,7 @@ mod tests {
                     tls: false,
                     sni: String::new(),
                     cert: String::new(),
+                    ..Default::default()
                 })
                 .expect("Shadowsocks backend"),
         );
@@ -780,6 +1207,7 @@ mod tests {
                             tls: false,
                             sni: String::new(),
                             cert: String::new(),
+                            ..Default::default()
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -936,6 +1364,7 @@ mod tests {
                             tls: false,
                             sni: String::new(),
                             cert: String::new(),
+                            ..Default::default()
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -1060,6 +1489,7 @@ mod tests {
                     tls: false,
                     sni: String::new(),
                     cert: String::new(),
+                    ..Default::default()
                 })
                 .expect("Shadowsocks backend"),
         );
@@ -1245,7 +1675,13 @@ mod tests {
             // is only here because the tunnel always has one.
             1080,
         );
-        tunnel.intercept_udp("127.0.0.1:9".parse().expect("an address"), 53);
+        tunnel.intercept_udp(
+            "127.0.0.1:9".parse().expect("an address"),
+            53,
+            udp::Gates::default(),
+            None,
+            None,
+        );
 
         let dns_ip = tunnel
             .udp()
@@ -1297,6 +1733,292 @@ mod tests {
                 .pool()
                 .contains(addr),
             "the address is from the pool, so a later connection can be reversed"
+        );
+    }
+
+    /// A backend that records the target it was asked for, then connects to that port on the
+    /// loopback.
+    ///
+    /// The name cannot resolve here, and resolving it is not what these tests are about: what
+    /// the tunnel *asked for* is, and the port is enough to reach the origin either way.
+    struct Recorder {
+        targets: Mutex<Vec<String>>,
+    }
+
+    impl Recorder {
+        fn new() -> Arc<Recorder> {
+            Arc::new(Recorder {
+                targets: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn targets(&self) -> Vec<String> {
+            self.targets.lock().expect("targets").clone()
+        }
+    }
+
+    impl Backend for Recorder {
+        fn name(&self) -> &str {
+            "recorder"
+        }
+
+        fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+            self.targets
+                .lock()
+                .expect("targets")
+                .push(target.to_string());
+            let port: u16 = target
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse().ok())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "no port in the target")
+                })?;
+            let s = TcpStream::connect(("127.0.0.1", port))?;
+            s.set_nodelay(true).ok();
+            Ok(Box::new(TcpStreamBox(s)))
+        }
+    }
+
+    /// A fake address is handed back the name it stands for, and the name is what the
+    /// outbound dials: `isFakeIp` -> `domainOfAddress:` -> `isDomain = 1` on the accept
+    /// path, so the exit node resolves it and the answer a client sees stays
+    /// consistent with the name and the local resolver is never asked.
+    ///
+    /// The recording backend is what makes this testable. It only ever connects to the *port*
+    /// of the target it was handed, so the origin's body arriving at all proves the tunnel
+    /// dialled `name:port` - and the recorded string says which name.
+    #[test]
+    fn a_connection_to_a_fake_address_is_dialled_by_name() {
+        const BODY: &str = "SHADOWCORE_FAKEIP_TCP";
+        let (_origin, origin_port) = spawn_origin(BODY);
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        // The pool only exists once the UDP side is installed, which is also what puts the
+        // tunnel in fake-IP mode.
+        tunnel.intercept_udp(
+            "127.0.0.1:9".parse().expect("an address"),
+            53,
+            udp::Gates::default(),
+            None,
+            None,
+        );
+        let fake = {
+            let mut entry = tunnel.udp().expect("installed").lock().expect("lock");
+            let now = entry.now();
+            let assigned = entry
+                .pool_mut()
+                .assign("api.example", 60, now)
+                .expect("the pool has room");
+            assigned
+        };
+
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let a = host.connect(40001, SocketAddr::from((fake, origin_port)));
+        drive_until_accepted(&mut tunnel, &mut host, 1, a);
+        host.tcp(a)
+            .send_slice(b"GET / HTTP/1.0\r\nHost: api.example\r\n\r\n")
+            .expect("send the request");
+
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !got.ends_with(BODY.as_bytes()) {
+            assert!(
+                Instant::now() < deadline,
+                "stalled after {} bytes: client {:?}, refusals {:?}",
+                got.len(),
+                host.tcp(a).state(),
+                tunnel.refusals()
+            );
+            tunnel.poll();
+            host.poll();
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("api.example:{origin_port}")],
+            "the tunnel asked for the name the fake address stood for, not the address"
+        );
+    }
+
+    /// `routingRuleOfDomain:ip:port:` says REJECT for the destination, and the
+    /// flow dies before any dial - the same reset the unmapped fake address
+    /// gets, with the rule's name in the reason.
+    #[test]
+    fn a_reject_rule_refuses_the_flow_without_dialling() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_NEVER");
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        let banned: Ipv4Addr = "203.0.113.66".parse().expect("an address");
+        let rules =
+            crate::rules::load(&format!("IP-CIDR,{banned}/32,REJECT\nFINAL,PROXY")).expect("rules");
+        tunnel.set_rules(Arc::new(rules));
+
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let _a = host.connect(40001, SocketAddr::from((banned, origin_port)));
+        for _ in 0..50 {
+            tunnel.poll();
+            host.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            recorder.targets().is_empty(),
+            "nothing was dialled: {:?}",
+            recorder.targets()
+        );
+        assert!(
+            tunnel.refusals().iter().any(|r| r.contains("REJECT")),
+            "the reason names the rule: {:?}",
+            tunnel.refusals()
+        );
+    }
+
+    /// `routingRuleOfDomain:ip:port:` says DIRECT: the flow is carried by the
+    /// direct backend, not the configured one - and the recorders prove which
+    /// side was asked.
+    #[test]
+    fn a_direct_rule_is_carried_by_the_direct_backend() {
+        const BODY: &str = "SHADOWCORE_DIRECT";
+        let (_origin, origin_port) = spawn_origin(BODY);
+        let proxy_recorder = Recorder::new();
+        let direct_recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&proxy_recorder) as Arc<dyn Backend>;
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        let allowed: Ipv4Addr = "203.0.113.77".parse().expect("an address");
+        let rules = crate::rules::load(&format!("IP-CIDR,{allowed}/32,DIRECT\nFINAL,PROXY"))
+            .expect("rules");
+        tunnel.set_rules(Arc::new(rules));
+        tunnel.set_direct_backend(Arc::clone(&direct_recorder) as Arc<dyn Backend>);
+
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let a = host.connect(40001, SocketAddr::from((allowed, origin_port)));
+        drive_until_accepted(&mut tunnel, &mut host, 1, a);
+        host.tcp(a).send_slice(b"hi").expect("send");
+
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !got.ends_with(BODY.as_bytes()) {
+            assert!(
+                Instant::now() < deadline,
+                "stalled: {:?}",
+                tunnel.refusals()
+            );
+            tunnel.poll();
+            host.poll();
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            direct_recorder.targets(),
+            vec![format!("{allowed}:{origin_port}")],
+            "the direct backend was asked for the destination"
+        );
+        assert!(
+            proxy_recorder.targets().is_empty(),
+            "the configured backend was not: {:?}",
+            proxy_recorder.targets()
+        );
+    }
+
+    /// The device's own derived addresses are not names: the engine rejects a connection to
+    /// the black hole outright, and nothing is dialled for it.
+    #[test]
+    fn a_connection_to_the_black_hole_is_refused_without_dialling() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_NEVER");
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        tunnel.intercept_udp(
+            "127.0.0.1:9".parse().expect("an address"),
+            53,
+            udp::Gates::default(),
+            None,
+            None,
+        );
+        let black_hole = tunnel
+            .udp()
+            .expect("installed")
+            .lock()
+            .expect("lock")
+            .pool()
+            .black_hole_address();
+
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let _a = host.connect(40001, SocketAddr::from((black_hole, origin_port)));
+        for _ in 0..50 {
+            tunnel.poll();
+            host.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(
+            tunnel.accepted(),
+            0,
+            "no flow is opened for a reserved address"
+        );
+        assert!(recorder.targets().is_empty(), "and nothing is dialled");
+        assert!(
+            tunnel.refusals().iter().any(|r| r.contains("black-hole")),
+            "the reason is kept: {:?}",
+            tunnel.refusals()
         );
     }
 }

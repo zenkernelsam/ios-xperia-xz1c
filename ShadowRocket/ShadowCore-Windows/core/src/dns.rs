@@ -173,7 +173,9 @@ pub fn decode_name(buf: &[u8], at: usize) -> Result<(String, usize), String> {
             continue;
         }
         if len & 0xC0 != 0 {
-            return Err(format!("the label length {len:#04x} at {cursor} is not a length"));
+            return Err(format!(
+                "the label length {len:#04x} at {cursor} is not a length"
+            ));
         }
         cursor += 1;
         if len == 0 {
@@ -306,8 +308,8 @@ pub fn fake_answer(query: &[u8], addr: Ipv4Addr, ttl: u32) -> Result<Vec<u8>, St
 
     let mut out = Vec::with_capacity(question_end + 16);
     out.extend_from_slice(&head[..2]); // the same id
-    // QR set, recursion desired echoed, recursion available: this is an answer, and
-    // there is no upstream behind it to be asked.
+                                       // QR set, recursion desired echoed, recursion available: this is an answer, and
+                                       // there is no upstream behind it to be asked.
     let flags = FLAG_QR | FLAG_RD | FLAG_RA;
     out.extend_from_slice(&flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // one question
@@ -385,10 +387,8 @@ mod tests {
                 0x01, 0x00, // flags: RD, and nothing else
                 0x00, 0x01, // one question
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // no answers, authority, additional
-                7, b'e', b'x', b'a', b'm', b'p', b'l', b'e',
-                3, b'c', b'o', b'm',
-                0,
-                0x00, 0x01, // A
+                7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0x00,
+                0x01, // A
                 0x00, 0x01, // IN
             ]
         );
@@ -499,7 +499,10 @@ mod tests {
         let parsed = parse(&buf).expect("parse");
         assert_eq!(parsed.answers.len(), 1);
         assert_eq!(parsed.answers[0].rtype, TYPE_HTTPS);
-        assert_eq!(parsed.answers[0].rdata, RData::Other(vec![0xAA, 0xBB, 0xCC]));
+        assert_eq!(
+            parsed.answers[0].rdata,
+            RData::Other(vec![0xAA, 0xBB, 0xCC])
+        );
     }
 
     /// A pointer that points at itself is a loop, and the parser says so rather than
@@ -548,7 +551,10 @@ mod tests {
         assert_eq!(parsed.answers[0].name, "ads.example", "via the pointer");
         assert_eq!(parsed.answers[0].ttl, 120);
         assert_eq!(parsed.addresses(), vec![Ipv4Addr::new(198, 18, 0, 5)]);
-        assert!(parsed.recursion_available, "it is an answer, not a repeat query");
+        assert!(
+            parsed.recursion_available,
+            "it is an answer, not a repeat query"
+        );
 
         // The response bit is what tells a client this is an answer at all.
         assert_ne!(be16(&fake, 2) & FLAG_QR, 0);
@@ -576,6 +582,9 @@ mod tests {
     #[test]
     fn query_ids_vary() {
         let ids: Vec<u16> = (0..8).map(|_| random_id()).collect();
-        assert!(ids.windows(2).any(|w| w[0] != w[1]), "all eight were the same");
+        assert!(
+            ids.windows(2).any(|w| w[0] != w[1]),
+            "all eight were the same"
+        );
     }
 }

@@ -154,12 +154,24 @@ impl Conn {
     /// Read up to and including the next `\n`. Returns the line, or whatever
     /// remains at EOF (empty when the peer closed cleanly).
     pub fn read_line(&mut self) -> io::Result<Vec<u8>> {
+        self.read_line_bounded(usize::MAX)
+    }
+
+    /// `read_line` with a cap: a peer that never sends `\n` would otherwise
+    /// grow the read queue without bound during the handshake.
+    pub fn read_line_bounded(&mut self, max: usize) -> io::Result<Vec<u8>> {
         loop {
             if let Some(i) = self.buf[self.off..].iter().position(|&c| c == b'\n') {
                 let end = self.off + i + 1;
+                if i + 1 > max {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+                }
                 let line = self.buf[self.off..end].to_vec();
                 self.off = end;
                 return Ok(line);
+            }
+            if self.avail() >= max {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
             }
             if self.fill()? == 0 {
                 let line = self.buf[self.off..].to_vec();
@@ -187,6 +199,19 @@ impl Conn {
             return Ok(None);
         }
         Ok(Some(self.buf[self.off]))
+    }
+
+    /// Lift any read/write bound set for the handshake phase, so the relay
+    /// phase decides for itself how long an idle flow may sit.
+    pub fn clear_timeouts(&self) -> io::Result<()> {
+        self.stream.set_read_timeout(None)?;
+        self.stream.set_write_timeout(None)
+    }
+
+    /// The local endpoint the client connected to - the SOCKS5 reply carries
+    /// it as BND.ADDR, matching `GCDAsyncSocket localAddress` in the original.
+    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.stream.local_addr()
     }
 
     /// Give the socket back as a `Stream`, replaying any queued bytes first.
@@ -350,15 +375,34 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
     if h.off == h.pending.len() {
         h.pending.clear();
         h.off = 0;
+    } else if h.off >= 4096 && h.off * 2 >= h.pending.len() {
+        // Under sustained partial writes the consumed prefix would otherwise
+        // sit in front of the live tail forever, so the Vec grows without
+        // bound even though the logical backlog stays capped. Reclaim it once
+        // it is both meaningful in size and at least half the buffer.
+        h.pending.drain(..h.off);
+        h.off = 0;
     }
 
-    // Forward the end of a direction only once everything read has been written,
-    // so the peer sees the same byte stream before the FIN.
+    // Forward the end of a direction only once everything read has been
+    // written, so the peer sees the same byte stream before the FIN. A sink
+    // whose own queue still holds bytes (a pending SS eof record, a TLS
+    // close_notify) reports WouldBlock and the step is retried after the
+    // queue drains - marking the direction ended early would cut it off.
     if h.eof && !h.ended && h.leftover() == 0 {
         let _ = dst.flush();
-        let _ = dst.shutdown_write();
-        h.ended = true;
-        moved = true;
+        match dst.shutdown_write() {
+            Ok(()) => {
+                h.ended = true;
+                moved = true;
+            }
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::Interrupted => {}
+            // A sink that cannot take the end at all is already broken:
+            // stop retrying rather than spin, the connection is done.
+            Err(_) => h.ended = true,
+        }
     }
     moved
 }
@@ -439,6 +483,30 @@ impl Relay {
     /// Both directions have ended and both ends were told about it.
     pub fn done(&self) -> bool {
         self.fwd.ended && self.back.ended
+    }
+
+    /// One line of state, for the diagnostics a shared loop prints when it has
+    /// been idle while holding relays.
+    ///
+    /// A relay that is polled but silent is otherwise invisible: the worker
+    /// looks exactly like an idle one. The only way to tell "no descriptor has
+    /// anything" apart from "we are watching the wrong descriptor" is to print
+    /// what the relay actually holds, and this is what lets that be read off a
+    /// reproduction instead of argued about.
+    pub fn state(&self) -> String {
+        format!(
+            "fd_a={} fd_b={} fwd{{eof={} ended={} left={}}} back{{eof={} ended={} left={}}} a_wants={} b_wants={}",
+            self.fd_a,
+            self.fd_b,
+            self.fwd.eof,
+            self.fwd.ended,
+            self.fwd.leftover(),
+            self.back.eof,
+            self.back.ended,
+            self.back.leftover(),
+            self.a.wants_write(),
+            self.b.wants_write(),
+        )
     }
 
     /// Append the descriptors this relay waits on, returning whether anything
@@ -679,6 +747,300 @@ mod tests {
         assert_eq!(back, b"reply");
         drop(origin);
         h.join().unwrap().expect("poll relay");
+    }
+
+    /// A scripted source: serves each queued chunk once, then ends.
+    struct Source {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl Source {
+        fn of(chunks: &[&[u8]]) -> Source {
+            Source {
+                chunks: chunks.iter().map(|c| c.to_vec()).collect(),
+            }
+        }
+    }
+
+    impl Read for Source {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            match self.chunks.pop_front() {
+                None => Ok(0),
+                Some(c) => {
+                    let n = c.len().min(out.len());
+                    out[..n].copy_from_slice(&c[..n]);
+                    if n < c.len() {
+                        self.chunks.push_front(c[n..].to_vec());
+                    }
+                    Ok(n)
+                }
+            }
+        }
+    }
+    impl Write for Source {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Stream for Source {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// A sink that accepts into its own tail queue - the shape of an SS or TLS
+    /// session - and only pushes that queue to the wire while `open`. Its end
+    /// record rides the same queue, so a FIN before the queue drains would cut
+    /// it off, which is exactly the ordering this test pins down. The queue is
+    /// behind a RefCell because `shutdown_write` takes `&self`.
+    struct SessionSink {
+        inner: std::cell::RefCell<SessionInner>,
+    }
+
+    struct SessionInner {
+        got: Vec<u8>,
+        out: Vec<u8>,
+        fin: bool,
+        open: bool,
+        end_queued: bool,
+        shutdown_calls: usize,
+    }
+
+    impl SessionSink {
+        fn new() -> SessionSink {
+            SessionSink {
+                inner: std::cell::RefCell::new(SessionInner {
+                    got: Vec::new(),
+                    out: Vec::new(),
+                    fin: false,
+                    open: true,
+                    end_queued: false,
+                    shutdown_calls: 0,
+                }),
+            }
+        }
+    }
+
+    impl Read for SessionSink {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+    impl Write for SessionSink {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            let mut s = self.inner.borrow_mut();
+            s.out.extend_from_slice(b);
+            if s.open {
+                let mut out = std::mem::take(&mut s.out);
+                s.got.append(&mut out);
+            }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let mut s = self.inner.borrow_mut();
+            if s.open {
+                let mut out = std::mem::take(&mut s.out);
+                s.got.append(&mut out);
+            }
+            Ok(())
+        }
+    }
+    impl Stream for SessionSink {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn wants_write(&self) -> bool {
+            !self.inner.borrow().out.is_empty()
+        }
+        fn shutdown_write(&self) -> io::Result<()> {
+            let mut s = self.inner.borrow_mut();
+            s.shutdown_calls += 1;
+            if !s.end_queued {
+                s.out.extend_from_slice(b"END");
+                s.end_queued = true;
+            }
+            if s.open {
+                let mut out = std::mem::take(&mut s.out);
+                s.got.append(&mut out);
+            }
+            if !s.out.is_empty() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            s.fin = true;
+            Ok(())
+        }
+    }
+
+    /// F05: the end record must reach the wire before the FIN, and the
+    /// direction must not be marked ended while it is still queued. Drives
+    /// `step` directly so the retry passes are deterministic.
+    #[test]
+    fn end_marker_reaches_the_wire_before_the_fin() {
+        let mut src = Source::of(&[&b"data"[..]]);
+        let mut dst = SessionSink::new();
+        let mut h = Half::new();
+        let mut buf = [0u8; RELAY_BUF];
+
+        // First pass moves the data; the second observes EOF and lands the end
+        // marker on the wire with it.
+        assert!(step(&mut src, &mut dst, &mut h, &mut buf));
+        assert!(!h.eof, "the source's end is only visible on the next read");
+        step(&mut src, &mut dst, &mut h, &mut buf);
+        assert!(h.eof && h.ended);
+        assert_eq!(dst.inner.borrow().got, b"dataEND");
+        assert!(dst.inner.borrow().fin);
+
+        // Now the harder path: the sink's queue cannot drain. The end marker
+        // is queued but must not be followed by a FIN while it sits there.
+        let mut src = Source::of(&[&b"data"[..]]);
+        let mut dst = SessionSink::new();
+        let mut h = Half::new();
+        dst.inner.borrow_mut().open = false;
+        step(&mut src, &mut dst, &mut h, &mut buf);
+        step(&mut src, &mut dst, &mut h, &mut buf);
+        assert!(h.eof, "source ended");
+        assert!(!h.ended, "end marker is queued, not sent");
+        assert!(
+            !dst.inner.borrow().fin,
+            "FIN would cut the queued end marker"
+        );
+        assert!(dst.inner.borrow().got.is_empty());
+        assert!(dst.wants_write(), "the queued end must keep interest alive");
+
+        // Reopening lets the queued bytes out; only then may the FIN fire.
+        dst.inner.borrow_mut().open = true;
+        step(&mut src, &mut dst, &mut h, &mut buf);
+        assert!(h.ended);
+        let s = dst.inner.borrow();
+        assert_eq!(s.got, b"dataEND", "payload then end marker, in order");
+        assert!(s.fin);
+        assert!(
+            s.shutdown_calls >= 2,
+            "the refused shutdown was retried, not dropped"
+        );
+    }
+
+    /// F06: a consumed prefix must not accumulate in front of the live tail.
+    /// One large burst that the sink drains a slice at a time leaves
+    /// `pending` holding mostly dead bytes; the reclaim keeps its length
+    /// within a small multiple of what is actually still owed.
+    #[test]
+    fn consumed_prefixes_are_reclaimed() {
+        /// Accepts at most `budget` bytes per pass, then would-blocks; the test
+        /// resets the budget between steps, which models a socket that takes a
+        /// slice of the backlog each time it is polled.
+        struct Trickle {
+            got: Vec<u8>,
+            budget: usize,
+        }
+        impl Read for Trickle {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl Write for Trickle {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if self.budget == 0 {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let n = b.len().min(self.budget);
+                self.budget -= n;
+                self.got.extend_from_slice(&b[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Trickle {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+
+        let burst = vec![0xABu8; 24 * 1024];
+        let mut src = Source::of(&[&burst[..]]);
+        let mut dst = Trickle {
+            got: Vec::new(),
+            budget: 64,
+        };
+        let mut h = Half::new();
+        let mut buf = [0u8; RELAY_BUF];
+
+        let mut len_when_half_drained = None;
+        for _ in 0..2000 {
+            dst.budget = 64;
+            step(&mut src, &mut dst, &mut h, &mut buf);
+            if h.leftover() <= 12 * 1024 && len_when_half_drained.is_none() {
+                len_when_half_drained = Some(h.pending.len());
+            }
+            if h.leftover() == 0 && h.eof {
+                break;
+            }
+        }
+        assert_eq!(h.leftover(), 0, "the sink never finished the burst");
+        assert_eq!(dst.got, burst);
+        // Half the payload is already on the wire: without reclamation the Vec
+        // still holds the whole 24 KiB; with it the dead prefix is dropped and
+        // the buffer tracks the live tail.
+        let len = len_when_half_drained.expect("burst drained at all");
+        assert!(
+            len <= 16 * 1024,
+            "dead prefix kept the buffer at {len} bytes with half the data gone"
+        );
+    }
+
+    /// F03 at the relay layer: bytes refused by the sink are retried ahead of
+    /// newer input, so the stream on the wire is the stream that was read.
+    #[test]
+    fn refused_blocks_are_replayed_before_newer_input() {
+        struct Gate {
+            got: Vec<u8>,
+            open: bool,
+        }
+        impl Read for Gate {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl Write for Gate {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if !self.open {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.got.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Gate {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+
+        let mut src = Source::of(&[&b"first"[..], &b"second"[..], &b"third"[..]]);
+        let mut dst = Gate {
+            got: Vec::new(),
+            open: false,
+        };
+        let mut h = Half::new();
+        let mut buf = [0u8; RELAY_BUF];
+
+        // Two blocks arrive while the sink refuses: they must queue in order,
+        // not overwrite each other.
+        step(&mut src, &mut dst, &mut h, &mut buf);
+        step(&mut src, &mut dst, &mut h, &mut buf);
+        assert!(h.leftover() >= "firstsecond".len());
+        assert!(dst.got.is_empty());
+        dst.open = true;
+        step(&mut src, &mut dst, &mut h, &mut buf);
+        assert_eq!(dst.got, b"firstsecondthird");
     }
 
     /// A stream with no descriptor cannot be driven by the poll relay, and the

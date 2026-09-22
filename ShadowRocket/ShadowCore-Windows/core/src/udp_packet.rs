@@ -174,8 +174,8 @@ fn datagram_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp: &[u8]) -> u16 {
 }
 
 /// One's complement checksum: the sixteen-bit sum of sixteen-bit words, folded, and
-/// inverted.
-fn checksum(data: &[u8]) -> u16 {
+/// inverted. `pub(crate)` for the ICMP reject builder in `icmp.rs`.
+pub(crate) fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut chunks = data.chunks_exact(2);
     for pair in &mut chunks {
@@ -297,7 +297,11 @@ mod tests {
         assert_eq!(d.sport, 1234);
         assert_eq!(d.dport, 5678);
         assert_eq!(d.payload, b"x");
-        assert_eq!(packet.len(), 33, "twenty-four of header, eight of UDP, one byte");
+        assert_eq!(
+            packet.len(),
+            33,
+            "twenty-four of header, eight of UDP, one byte"
+        );
     }
 
     /// Every way a packet can be wrong is named, so a refusal says which - and a
@@ -343,7 +347,10 @@ mod tests {
         );
         let mut offset = good.clone();
         offset[6..8].copy_from_slice(&(FLAG_DF | 8).to_be_bytes());
-        assert_eq!(parse(&fix_checksum(offset)).unwrap_err(), Unusable::Fragmented);
+        assert_eq!(
+            parse(&fix_checksum(offset)).unwrap_err(),
+            Unusable::Fragmented
+        );
 
         let mut corrupt = good.clone();
         corrupt[12] ^= 0xff; // a different source address, same checksum
@@ -393,7 +400,11 @@ mod tests {
         pseudo.push(IPPROTO_UDP);
         pseudo.extend_from_slice(&(udp.len() as u16).to_be_bytes());
         pseudo.extend_from_slice(&cleared);
-        assert_eq!(checksum(&pseudo), written, "that sum is what went on the wire");
+        assert_eq!(
+            checksum(&pseudo),
+            written,
+            "that sum is what went on the wire"
+        );
 
         // The same bytes with the field back in place, which is what a receiver sums.
         const CHECKSUM_FIELD: usize = 12 + 6;

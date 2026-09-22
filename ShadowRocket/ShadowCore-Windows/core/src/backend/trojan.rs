@@ -14,17 +14,20 @@
 //! wrap is not wired yet - the handover records that gap rather than implying
 //! the backend works against a live server.
 
-use super::{Backend, Server};
+use super::{obfs, ws, Backend, Datagrams, Server};
 use crate::io_util::{Stream, TcpStreamBox};
-use crate::socks::encode_addr;
+use crate::socks::{decode_addr, encode_addr, encode_addr_parts};
 use crate::tls;
 use sha2::{Digest, Sha224};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 
-/// CONNECT, the only command implemented here. `0x03` is UDP ASSOCIATE.
+/// CONNECT.
 pub const CMD_CONNECT: u8 = 0x01;
+/// UDP ASSOCIATE: after the head the same stream carries datagrams framed
+/// `ATYP addr port len(2) CRLF payload`, per the spec §2.7 ports.
+pub const CMD_UDP_ASSOCIATE: u8 = 0x03;
 
 /// The credential a Trojan request carries: the lowercase hex SHA-224 of the
 /// password, 56 characters.
@@ -58,6 +61,9 @@ struct Trojan {
     /// expects. The anchor is pinned rather than taken from a bundled root
     /// store, so a self-signed node can be used deliberately.
     tls: Option<(String, String)>,
+    /// The node description — the obfs layers (`websocket`/`httpupgrade`)
+    /// draw their path/Host/headers from it.
+    srv: Server,
 }
 
 /// Registry entry: build from a node description.
@@ -67,6 +73,19 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     }
     if srv.password.is_empty() {
         return Err("Trojan needs a password: the request is authenticated by its hash".into());
+    }
+    // `backendConnectWithHost` maps exactly two obfs names to flags:
+    // "websocket" → 2 (the real DLWWSBackend frame layer) and
+    // "httpupgrade" → 0x20 (the shared httpRequstWrap prefix). Anything else
+    // sets no flag, which would silently run plain — a configured obfs must
+    // fail loudly instead.
+    match srv.obfs.as_str() {
+        "" | "websocket" | "httpupgrade" => {}
+        other => {
+            return Err(format!(
+                "Trojan obfs {other:?} is not a recognised obfs mode (websocket/httpupgrade)"
+            ));
+        }
     }
     let tls = if srv.tls {
         if srv.cert.is_empty() {
@@ -90,7 +109,190 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         port: srv.port,
         password: srv.password.clone(),
         tls,
+        srv: srv.clone(),
     }))
+}
+
+impl Trojan {
+    /// The node connection: TCP to the Trojan server, TLS-wrapped when the
+    /// node description pins a certificate, then the obfs layer the node's
+    /// flags select. The request head is written by the caller, so CONNECT
+    /// and UDP ASSOCIATE share this path.
+    fn connect(&self) -> io::Result<Box<dyn Stream>> {
+        let stream = TcpStream::connect((self.host.as_str(), self.port))?;
+        stream.set_nodelay(true).ok();
+        // Over TLS the handshake is completed during dial, so the poll loop
+        // only ever sees a session that is ready to carry records.
+        let base: Box<dyn Stream> = match &self.tls {
+            Some((sni, cert)) => {
+                let roots = Arc::new(tls::pinned_roots(cert)?);
+                Box::new(tls::connect(stream, sni, roots)?)
+            }
+            None => Box::new(TcpStreamBox(stream)),
+        };
+        match self.srv.obfs.as_str() {
+            "" => Ok(base),
+            // flag 2 — `DLWWSBackend` decorates the transport: upgrade
+            // handshake, then every trojan byte inside masked binary frames.
+            "websocket" => Ok(Box::new(ws::WsStream::over(
+                base,
+                &ws::Cfg::for_server(&self.srv, self.tls.is_some()),
+                None,
+            )?)),
+            // flag 0x20 — the shared fake HTTP upgrade prefix, then the raw
+            // trojan stream (any tail after the response stays on the wire).
+            _ => {
+                let (io, tail) = obfs::handshake(base, &self.srv, self.tls.is_some(), false)?;
+                Ok(Box::new(obfs::SeedStream::new(tail, io)))
+            }
+        }
+    }
+}
+
+/// The ceiling on a framed datagram's declared length field — `len` is two
+/// bytes, and a head that cannot decode inside the first 263 bytes (ATYP 3's
+/// maximum: 1 + 1 + 255 + 2, then len + CRLF) is malformed, not short.
+const MAX_UDP_HEAD: usize = 1 + 1 + 255 + 2 + 2 + 2;
+
+/// A UDP associate channel: datagrams framed on the request stream as
+/// `ATYP addr port len(2) CRLF payload`. The head's address field carries
+/// the requested destination; each packet then repeats its own address so a
+/// node could multiplex — replies are read the same way.
+struct TrojanUdp {
+    inner: Box<dyn Stream>,
+    /// `encode_addr_parts` of the destination this channel was dialed for.
+    addr: Vec<u8>,
+    /// The framed packet queue: a send that cannot fully write stays queued
+    /// here and drains under POLLOUT or the next servicing — the caller's
+    /// plaintext is already encoded, so a partially flushed frame is still
+    /// committed.
+    out: Vec<u8>,
+    out_off: usize,
+    /// Inbound bytes not yet assembled into a whole packet.
+    wire: Vec<u8>,
+    wire_off: usize,
+}
+
+impl TrojanUdp {
+    fn flush_pending(&mut self) -> io::Result<()> {
+        while self.out_off < self.out.len() {
+            match self.inner.write(&self.out[self.out_off..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => self.out_off += n,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.out.clear();
+        self.out_off = 0;
+        Ok(())
+    }
+
+    /// One complete packet off the wire buffer, or `None` while the head,
+    /// length, or payload has not fully arrived. A payload longer than `buf`
+    /// is truncated to it — the datagram-size convention the other backends
+    /// follow.
+    fn take_packet(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        let avail = &self.wire[self.wire_off..];
+        let Some((_host, _port, _atyp, head)) = decode_addr(avail) else {
+            if avail.len() > MAX_UDP_HEAD {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "trojan udp packet head is undecodable",
+                ));
+            }
+            return Ok(None);
+        };
+        if avail.len() < head + 4 {
+            return Ok(None);
+        }
+        let len = u16::from_be_bytes([avail[head], avail[head + 1]]) as usize;
+        if &avail[head + 2..head + 4] != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trojan udp packet is missing its CRLF",
+            ));
+        }
+        if avail.len() < head + 4 + len {
+            return Ok(None);
+        }
+        let payload = &avail[head + 4..head + 4 + len];
+        let n = payload.len().min(buf.len());
+        buf[..n].copy_from_slice(&payload[..n]);
+        self.wire_off += head + 4 + len;
+        if self.wire_off == self.wire.len() {
+            self.wire.clear();
+            self.wire_off = 0;
+        } else if self.wire_off > 65536 {
+            self.wire.drain(..self.wire_off);
+            self.wire_off = 0;
+        }
+        Ok(Some(n))
+    }
+}
+
+impl Datagrams for TrojanUdp {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "trojan udp datagram exceeds the two-byte length field",
+            ));
+        }
+        match self.flush_pending() {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::ErrorKind::WouldBlock.into())
+            }
+            other => other?,
+        }
+        self.out.extend_from_slice(&self.addr);
+        self.out
+            .extend_from_slice(&(data.len() as u16).to_be_bytes());
+        self.out.extend_from_slice(b"\r\n");
+        self.out.extend_from_slice(data);
+        // Whatever could not go immediately stays queued; wants_write tells
+        // the poll loop to keep waking for it.
+        match self.flush_pending() {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            other => other,
+        }
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.flush_pending() {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            other => other?,
+        }
+        loop {
+            if let Some(n) = self.take_packet(buf)? {
+                return Ok(n);
+            }
+            let mut tmp = [0u8; 16384];
+            match self.inner.read(&mut tmp) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the udp associate channel closed",
+                    ))
+                }
+                Ok(n) => self.wire.extend_from_slice(&tmp[..n]),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.inner.poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        !self.out.is_empty() || self.inner.wants_write()
+    }
 }
 
 impl Backend for Trojan {
@@ -101,23 +303,42 @@ impl Backend for Trojan {
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
         let head = request_head(&self.password, CMD_CONNECT, target)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let stream = TcpStream::connect((self.host.as_str(), self.port))?;
-        stream.set_nodelay(true).ok();
-
-        // The head goes first, and the relay's first write of payload follows it
-        // on the same stream, which is exactly the wire layout. Over TLS the
-        // handshake is completed during dial, so the poll loop only ever sees a
-        // session that is ready to carry records.
-        let mut out: Box<dyn Stream> = match &self.tls {
-            Some((sni, cert)) => {
-                let roots = Arc::new(tls::pinned_roots(cert)?);
-                Box::new(tls::connect(stream, sni, roots)?)
-            }
-            None => Box::new(TcpStreamBox(stream)),
-        };
+        // The head goes first, and the relay's first write of payload follows
+        // it on the same stream, which is exactly the wire layout.
+        let mut out = self.connect()?;
         out.write_all(&head)?;
         out.flush()?;
         Ok(out)
+    }
+
+    fn udp_capable(&self) -> bool {
+        true
+    }
+
+    fn dial_udp(
+        &self,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let target = format!("{host}:{port}");
+        let head = request_head(&self.password, CMD_UDP_ASSOCIATE, &target)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let addr = encode_addr_parts(host, port)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut inner = self.connect()?;
+        inner.write_all(&head)?;
+        inner.flush()?;
+        inner.set_nonblocking(true)?;
+        Ok(Box::new(TrojanUdp {
+            inner,
+            addr,
+            out: Vec::new(),
+            out_off: 0,
+            wire: Vec::new(),
+            wire_off: 0,
+        }))
     }
 }
 
@@ -136,6 +357,7 @@ mod tests {
             tls: false,
             sni: String::new(),
             cert: String::new(),
+            ..Default::default()
         }
     }
 
@@ -183,6 +405,307 @@ mod tests {
         assert_eq!(&addr[1..5], &[1, 2, 3, 4]);
         assert_eq!(&addr[5..7], &[0, 80]);
         assert_eq!(&addr[7..], b"\r\n");
+    }
+
+    /// A scriptable transport for the datagram channel: writes are recorded
+    /// (or refused with WouldBlock while `writable` is false), and reads
+    /// replay a script of chunks before answering WouldBlock — or EOF once
+    /// `closed` is set. The test keeps a handle on the shared state.
+    #[derive(Default)]
+    struct PipeState {
+        written: Vec<u8>,
+        reads: std::collections::VecDeque<Vec<u8>>,
+        writable: bool,
+        closed: bool,
+    }
+
+    struct Pipe {
+        state: std::sync::Arc<std::sync::Mutex<PipeState>>,
+    }
+
+    impl Read for Pipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut st = self.state.lock().unwrap();
+            if let Some(chunk) = st.reads.pop_front() {
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                Ok(n)
+            } else if st.closed {
+                Ok(0)
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+    }
+
+    impl Write for Pipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut st = self.state.lock().unwrap();
+            if !st.writable {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            st.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Stream for Pipe {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            unimplemented!()
+        }
+        fn shutdown_write(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn udp_channel(reads: &[&[u8]]) -> (TrojanUdp, std::sync::Arc<std::sync::Mutex<PipeState>>) {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(PipeState {
+            written: Vec::new(),
+            reads: reads.iter().map(|c| c.to_vec()).collect(),
+            writable: true,
+            closed: false,
+        }));
+        let chan = TrojanUdp {
+            inner: Box::new(Pipe {
+                state: std::sync::Arc::clone(&state),
+            }),
+            addr: encode_addr_parts("1.2.3.4", 53).unwrap(),
+            out: Vec::new(),
+            out_off: 0,
+            wire: Vec::new(),
+            wire_off: 0,
+        };
+        (chan, state)
+    }
+
+    /// The associate head is the same layout with cmd 0x03 and the dialed
+    /// target in the address field.
+    #[test]
+    fn the_associate_head_carries_command_three() {
+        let head = request_head("pw", CMD_UDP_ASSOCIATE, "1.2.3.4:53").unwrap();
+        assert_eq!(&head[56..58], b"\r\n");
+        assert_eq!(head[58], CMD_UDP_ASSOCIATE);
+        let addr = &head[59..];
+        assert_eq!(addr[0], 1);
+        assert_eq!(&addr[1..5], &[1, 2, 3, 4]);
+        assert_eq!(&addr[5..7], &[0, 53]);
+        assert_eq!(&addr[7..], b"\r\n");
+    }
+
+    /// Each datagram is `ATYP addr port len(2) CRLF payload` — the same
+    /// framing trojan-go and the reference implementation put on the wire.
+    #[test]
+    fn send_frames_a_datagram_with_address_length_and_crlf() {
+        let (mut chan, st) = udp_channel(&[]);
+        chan.send(b"hello").expect("send");
+        let written = st.lock().unwrap().written.clone();
+        assert_eq!(
+            written,
+            &[1, 1, 2, 3, 4, 0, 53, 0, 5, b'\r', b'\n', b'h', b'e', b'l', b'l', b'o'][..],
+            "addr | len | CRLF | payload"
+        );
+    }
+
+    /// A full socket queue must not drop the datagram: send queues the frame
+    /// internally and reports success, wants_write tells the poll loop to
+    /// keep waking, and a following send answers WouldBlock with the
+    /// caller's plaintext still unqueued. Once the socket drains, both
+    /// frames come out in order.
+    #[test]
+    fn a_busy_socket_queues_the_frame_instead_of_dropping_it() {
+        let (mut chan, st) = udp_channel(&[]);
+        st.lock().unwrap().writable = false;
+        chan.send(b"one").expect("queued, not dropped");
+        assert!(chan.wants_write(), "the poll loop must wake for the tail");
+        let e = chan.send(b"two").expect_err("the second send cannot queue");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+
+        st.lock().unwrap().writable = true;
+        chan.send(b"two").expect("first drains, second queues");
+        let frame1: &[u8] = &[1, 1, 2, 3, 4, 0, 53, 0, 3, b'\r', b'\n', b'o', b'n', b'e'];
+        let frame2: &[u8] = &[1, 1, 2, 3, 4, 0, 53, 0, 3, b'\r', b'\n', b't', b'w', b'o'];
+        let mut want = frame1.to_vec();
+        want.extend_from_slice(frame2);
+        assert_eq!(st.lock().unwrap().written, want, "frames drained in order");
+        assert!(!chan.wants_write());
+    }
+
+    /// A packet split across stream reads is backpressure, not corruption:
+    /// recv answers WouldBlock until the head, length, and payload have all
+    /// arrived, then hands back exactly the payload.
+    #[test]
+    fn recv_reassembles_a_frame_across_reads() {
+        let frame: &[u8] = &[
+            1, 9, 8, 7, 6, 0, 53, 0, 4, b'\r', b'\n', b'p', b'i', b'n', b'g',
+        ];
+        let (mut chan, st) = udp_channel(&[&frame[..6]]);
+        let mut buf = [0u8; 64];
+        let e = chan.recv(&mut buf).expect_err("half a head cannot parse");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        st.lock().unwrap().reads.push_back(frame[6..].to_vec());
+        assert_eq!(chan.recv(&mut buf).expect("now complete"), 4);
+        assert_eq!(&buf[..4], b"ping");
+    }
+
+    /// Two packets may arrive in one read: the first answers, the second
+    /// stays buffered for the next recv without another socket read.
+    #[test]
+    fn recv_serves_back_to_back_packets_from_one_read() {
+        let mut wire = vec![1, 1, 1, 1, 1, 0, 1, 0, 2, b'\r', b'\n', b'a', b'b'];
+        wire.extend_from_slice(&[1, 2, 2, 2, 2, 0, 2, 0, 3, b'\r', b'\n', b'x', b'y', b'z']);
+        let (mut chan, _st) = udp_channel(&[&wire]);
+        let mut buf = [0u8; 16];
+        assert_eq!(chan.recv(&mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"ab");
+        assert_eq!(chan.recv(&mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"xyz");
+    }
+
+    /// A datagram larger than the caller's buffer is truncated to it — the
+    /// same convention the datagram sockets follow — and the remainder is
+    /// consumed, not replayed.
+    #[test]
+    fn recv_truncates_an_oversized_payload() {
+        let frame: &[u8] = &[
+            1, 5, 6, 7, 8, 0, 9, 0, 6, b'\r', b'\n', b'1', b'2', b'3', b'4', b'5', b'6',
+        ];
+        let (mut chan, _st) = udp_channel(&[frame]);
+        let mut buf = [0u8; 4];
+        assert_eq!(chan.recv(&mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"1234");
+    }
+
+    /// A head that cannot decode inside its maximum size is malformed, not
+    /// still arriving; a frame whose CRLF is wrong is refused the same way.
+    #[test]
+    fn malformed_packets_are_invalid_data_not_backpressure() {
+        let bad_crlf: &[u8] = &[1, 1, 2, 3, 4, 0, 53, 0, 2, b'X', b'X', b'o', b'k'];
+        let (mut chan, _st) = udp_channel(&[bad_crlf]);
+        let mut buf = [0u8; 16];
+        let e = chan.recv(&mut buf).expect_err("bad CRLF");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        let (mut chan, _st) = udp_channel(&[&[0xff; MAX_UDP_HEAD + 1]]);
+        let e = chan.recv(&mut buf).expect_err("undecodable head");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// The associate channel closing is the end of the flow, not a retryable
+    /// pause: UnexpectedEof is what the proxy flow treats as teardown.
+    #[test]
+    fn a_closed_channel_is_unexpected_eof() {
+        let (mut chan, st) = udp_channel(&[]);
+        st.lock().unwrap().closed = true;
+        let mut buf = [0u8; 16];
+        let e = chan.recv(&mut buf).expect_err("closed");
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A queued frame also drains while the channel is being serviced for
+    /// reads — the poll loop does not depend on POLLOUT alone making
+    /// progress.
+    #[test]
+    fn recv_flushes_a_queued_frame_before_reading() {
+        let (mut chan, st) = udp_channel(&[]);
+        st.lock().unwrap().writable = false;
+        chan.send(b"queued").expect("queued");
+        st.lock().unwrap().writable = true;
+        let mut buf = [0u8; 16];
+        let e = chan.recv(&mut buf).expect_err("nothing to read yet");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            !st.lock().unwrap().written.is_empty(),
+            "the queued frame drained during recv"
+        );
+    }
+
+    /// The UDP associate leg: cmd 0x03 in the head, then framed datagrams —
+    /// proven against the independent Go node (scripts/interop.sh) which
+    /// routes each packet by its own address and frames replies back. A UDP
+    /// echo is the destination, so the round trip is asserted end to end.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn trojan_udp_carries_a_datagram_both_ways_through_a_node() {
+        let addr = std::env::var("SHADOWCORE_TROJAN_INTEROP")
+            .expect("set SHADOWCORE_TROJAN_INTEROP=host:port (scripts/interop.sh does)");
+        let target =
+            std::env::var("SHADOWCORE_INTEROP_UDP_TARGET").expect("set the udp echo address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let (thost, tport) = target.split_once(':').expect("host:port");
+
+        let backend = new(&node(host, port.parse().expect("port"))).expect("backend");
+        assert!(backend.udp_capable(), "the backend advertises UDP");
+        let mut chan = backend
+            .dial_udp(thost, tport.parse().expect("port"), 1, false)
+            .expect("dial_udp");
+
+        const MSG: &[u8] = b"SHADOWCORE-TROJAN-UDP";
+        chan.send(MSG).expect("send the datagram");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut buf = [0u8; 2048];
+        loop {
+            match chan.recv(&mut buf) {
+                Ok(n) => {
+                    assert_eq!(&buf[..n], MSG, "the echo returns the same datagram");
+                    break;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "trojan udp: node stalled; the echo never arrived within the deadline"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("trojan udp: read through the node: {e}"),
+            }
+        }
+    }
+
+    /// The associate over TLS: a real deployment never speaks Trojan in
+    /// plaintext, so the datagram framing must ride the pinned channel too.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn trojan_udp_over_tls_carries_a_datagram_both_ways() {
+        let addr = std::env::var("SHADOWCORE_TROJAN_TLS_INTEROP")
+            .expect("set SHADOWCORE_TROJAN_TLS_INTEROP=host:port (scripts/interop.sh does)");
+        let cert = std::env::var("SHADOWCORE_TROJAN_TLS_CERT").expect("cert path");
+        let target =
+            std::env::var("SHADOWCORE_INTEROP_UDP_TARGET").expect("set the udp echo address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let (thost, tport) = target.split_once(':').expect("host:port");
+
+        let mut s = node(host, port.parse().expect("port"));
+        s.tls = true;
+        s.cert = cert;
+        s.sni = "shadowcore.test".into();
+        let backend = new(&s).expect("backend");
+        let mut chan = backend
+            .dial_udp(thost, tport.parse().expect("port"), 1, false)
+            .expect("TLS dial_udp");
+
+        const MSG: &[u8] = b"SHADOWCORE-TROJAN-UDP-TLS";
+        chan.send(MSG).expect("send the datagram");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut buf = [0u8; 2048];
+        loop {
+            match chan.recv(&mut buf) {
+                Ok(n) => {
+                    assert_eq!(&buf[..n], MSG, "the echo returns the same datagram");
+                    break;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "trojan udp over TLS: node stalled; the echo never arrived"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("trojan udp over TLS: read through the node: {e}"),
+            }
+        }
     }
 
     /// The U2 gate for the framing: the request this backend builds, against a
@@ -243,6 +766,119 @@ mod tests {
         let mut echo = [0u8; 4];
         conn.read_exact(&mut echo).expect("echo over TLS");
         assert_eq!(&echo, b"ping");
+    }
+
+    /// `obfs=websocket` over TLS — flag 2: the real RFC 6455 layer carries
+    /// the trojan head and payload inside masked binary frames.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn trojan_websocket_over_tls_reaches_the_go_server() {
+        use std::io::Read;
+
+        let addr = std::env::var("SHADOWCORE_TROJAN_WS_INTEROP")
+            .expect("set SHADOWCORE_TROJAN_WS_INTEROP=host:port");
+        let cert = std::env::var("SHADOWCORE_TROJAN_WS_CERT").expect("cert path");
+        let (host, port) = addr.split_once(':').expect("host:port");
+
+        let mut s = node(host, port.parse().expect("port"));
+        s.tls = true;
+        s.cert = cert;
+        s.sni = "shadowcore.test".into();
+        s.obfs = "websocket".into();
+        let backend = new(&s).expect("backend");
+
+        let mut conn = backend.dial("example.com:443").expect("ws dial");
+        conn.write_all(b"ping").expect("write");
+        conn.flush().expect("flush");
+
+        const BANNER: &[u8] = b"SHADOWCORE-TROJAN-OK";
+        let mut banner = [0u8; BANNER.len()];
+        conn.read_exact(&mut banner).expect("banner over ws");
+        assert_eq!(&banner, BANNER);
+
+        let mut echo = [0u8; 4];
+        conn.read_exact(&mut echo).expect("echo over ws");
+        assert_eq!(&echo, b"ping");
+    }
+
+    /// `obfs=httpupgrade` over TLS — flag 0x20: the fake HTTP upgrade prefix,
+    /// then the raw trojan stream (no WebSocket frames).
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn trojan_httpupgrade_over_tls_reaches_the_go_server() {
+        use std::io::Read;
+
+        let addr = std::env::var("SHADOWCORE_TROJAN_HU_INTEROP")
+            .expect("set SHADOWCORE_TROJAN_HU_INTEROP=host:port");
+        let cert = std::env::var("SHADOWCORE_TROJAN_HU_CERT").expect("cert path");
+        let (host, port) = addr.split_once(':').expect("host:port");
+
+        let mut s = node(host, port.parse().expect("port"));
+        s.tls = true;
+        s.cert = cert;
+        s.sni = "shadowcore.test".into();
+        s.obfs = "httpupgrade".into();
+        let backend = new(&s).expect("backend");
+
+        let mut conn = backend.dial("example.com:443").expect("httpupgrade dial");
+        conn.write_all(b"ping").expect("write");
+        conn.flush().expect("flush");
+
+        const BANNER: &[u8] = b"SHADOWCORE-TROJAN-OK";
+        let mut banner = [0u8; BANNER.len()];
+        conn.read_exact(&mut banner)
+            .expect("banner over httpupgrade");
+        assert_eq!(&banner, BANNER);
+
+        let mut echo = [0u8; 4];
+        conn.read_exact(&mut echo).expect("echo over httpupgrade");
+        assert_eq!(&echo, b"ping");
+    }
+
+    /// The TLS leg must fail closed: pinning a certificate that is not the
+    /// node's issuer is a refusal, not a fallback to plaintext or an
+    /// untrusted accept. scripts/interop.sh points
+    /// `SHADOWCORE_TROJAN_TLS_CERT_FOREIGN` at a DER minted by a different CA.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn trojan_tls_refuses_an_unpinned_certificate() {
+        let addr = std::env::var("SHADOWCORE_TROJAN_TLS_INTEROP")
+            .expect("set SHADOWCORE_TROJAN_TLS_INTEROP=host:port (scripts/interop.sh does)");
+        let cert = std::env::var("SHADOWCORE_TROJAN_TLS_CERT_FOREIGN")
+            .expect("foreign cert path (scripts/interop.sh sets it)");
+        let (host, port) = addr.split_once(':').expect("host:port");
+
+        let mut s = node(host, port.parse().expect("port"));
+        s.tls = true;
+        s.cert = cert;
+        s.sni = "shadowcore.test".into();
+        let backend = new(&s).expect("backend");
+        assert!(
+            backend.dial("example.com:443").is_err(),
+            "a certificate from an unpinned issuer must refuse the dial"
+        );
+    }
+
+    /// And the pinned issuer cannot rescue a wrong name: a dial whose SNI is
+    /// not a name the certificate carries must refuse even when the chain
+    /// itself verifies.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn trojan_tls_refuses_a_mismatched_name() {
+        let addr = std::env::var("SHADOWCORE_TROJAN_TLS_INTEROP")
+            .expect("set SHADOWCORE_TROJAN_TLS_INTEROP=host:port (scripts/interop.sh does)");
+        let cert = std::env::var("SHADOWCORE_TROJAN_TLS_CERT").expect("cert path");
+        let (host, port) = addr.split_once(':').expect("host:port");
+
+        let mut s = node(host, port.parse().expect("port"));
+        s.tls = true;
+        s.cert = cert;
+        s.sni = "not-the-node.invalid".into();
+        let backend = new(&s).expect("backend");
+        assert!(
+            backend.dial("example.com:443").is_err(),
+            "an SNI the certificate does not carry must refuse the dial"
+        );
     }
 
     #[test]

@@ -23,8 +23,6 @@ use std::net::Ipv4Addr;
 
 /// The STUN magic cookie, which is the marker the engine looks for.
 pub const STUN_MAGIC: u32 = 0x2112_A442;
-/// The message type the engine treats as a probe, as the spec records the constant.
-pub const STUN_PROBE_TYPE: u16 = 7168;
 /// Binding success response, which is what the fabricated answer claims to be.
 const STUN_BINDING_SUCCESS: u16 = 0x0101;
 /// The attribute a client is really interested in.
@@ -48,6 +46,10 @@ pub struct Destination {
     /// The destination came from the fake-IP pool, so `host` is a name and has to be
     /// resolved on the way out rather than connected to.
     pub is_domain: bool,
+    /// The address the packet itself carried — `destIP` in the rule meta. For a
+    /// plain destination it is `host`; for a fake address it is the pool member,
+    /// and the rule question is still asked about it alongside the name.
+    pub dst_ip: Ipv4Addr,
 }
 
 impl Destination {
@@ -106,6 +108,11 @@ impl Sessions {
         self.entries.get(key).map(|l| &l.destination)
     }
 
+    /// Drop one flow by key, the way an ICMP unreachable asks for it.
+    pub fn remove(&mut self, key: &str) -> bool {
+        self.entries.remove(key).is_some()
+    }
+
     /// Drop flows that have been idle for longer than the timeout.
     ///
     /// An idle UDP flow is not closed by anyone - that is the protocol - so the table
@@ -147,7 +154,8 @@ impl RejectCache {
     }
 
     pub fn insert(&mut self, key: &str, now: u64) {
-        self.entries.insert(key.to_string(), now.saturating_add(self.ttl));
+        self.entries
+            .insert(key.to_string(), now.saturating_add(self.ttl));
     }
 
     /// Whether this destination is still refused, dropping the entry if it is not.
@@ -213,14 +221,71 @@ impl PortFilter {
 
 /// Whether a UDP payload is the probe the engine answers itself.
 ///
-/// The spec records the test as the `proto` field being `0x2112A442` and the type being
-/// `7168`. Those values sit exactly where a STUN header keeps its magic cookie and its
-/// message type, which is what makes the reading possible at all: the marker is at
-/// offset four and the type at offset zero.
+/// `DLWUdpTunnel handlePacket:` reads two fixed fields out of the packet: the UDP
+/// length word at IP offset 24 must equal 28 - an eight-byte header plus a twenty-byte
+/// payload - and the four bytes at payload offset four must be the magic cookie. The
+/// message type is never looked at: any twenty-byte datagram with the cookie at the
+/// right place is treated as a probe. On the datagram this is simply a length and a
+/// marker.
 pub fn is_stun_probe(payload: &[u8]) -> bool {
-    payload.len() >= 20
-        && payload[..2] == STUN_PROBE_TYPE.to_be_bytes()
-        && payload[4..8] == STUN_MAGIC.to_be_bytes()
+    payload.len() == 20 && payload[4..8] == STUN_MAGIC.to_be_bytes()
+}
+
+/// `DLWHijackDnsSet`: the `hijack-dns` rules, queried as
+/// `containsAddress:port:`/`hijackDNSWithAddress:port:`.
+///
+/// A rule is `address:port`. `*:port` goes into the port set and matches any address
+/// on that port; `addr:port` goes into the map, and a stored port of `0` - which is
+/// also what an unparseable port becomes - matches the address on any port.
+#[derive(Clone, Debug, Default)]
+pub struct HijackDns {
+    any_addr: BTreeSet<u16>,
+    by_addr: HashMap<Ipv4Addr, u16>,
+}
+
+impl HijackDns {
+    /// `addRule:` - a `*` address wildcards the port, a real address keys the map.
+    pub fn add(&mut self, addr: Option<Ipv4Addr>, port: u16) {
+        match addr {
+            None => {
+                self.any_addr.insert(port);
+            }
+            Some(ip) => {
+                self.by_addr.insert(ip, port);
+            }
+        }
+    }
+
+    /// `containsAddress:port:` - a wildcard port match, or the address is in the map
+    /// and its stored port is either `0` (any) or the queried one.
+    pub fn contains(&self, addr: Ipv4Addr, port: u16) -> bool {
+        if self.any_addr.contains(&port) {
+            return true;
+        }
+        matches!(self.by_addr.get(&addr), Some(&p) if p == 0 || p == port)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.any_addr.is_empty() && self.by_addr.is_empty()
+    }
+}
+
+/// The demux-level knobs `translateAndWritePacketObjects:` and `handlePacket:` read
+/// before and while a datagram is classified - all of them `[General]` settings.
+///
+/// `stun_response` is `stun-response-ip`, falling back to `stun-response-ip-if-reject`:
+/// when set, a probe is answered locally with that address as the XOR-mapped one.
+/// `disable_stun` is the app-group toggle the engine reads as `disableSTUN`: a probe
+/// is rejected outright. With neither, a probe is just another datagram and goes out.
+/// `block_quic` is `block-quic = all` (`isBlockAllQUIC`): UDP to port 443 is rejected
+/// at the demux, before `handlePacket:` ever sees it. `hijack_dns` is `hijack-dns`:
+/// destinations outside the pool whose queries are still answered locally.
+#[derive(Clone, Debug, Default)]
+pub struct Gates {
+    pub stun_response: Option<Ipv4Addr>,
+    pub disable_stun: bool,
+    pub block_quic: bool,
+    pub hijack_dns: HijackDns,
 }
 
 /// The answer the engine fabricates for a probe, instead of letting it reach whatever
@@ -244,8 +309,8 @@ pub fn fake_stun_response(probe: &[u8], fake: Ipv4Addr, mapped_port: u16) -> Opt
     out.extend_from_slice(&XOR_MAPPED_LEN.to_be_bytes());
     out.push(0); // reserved
     out.push(0x01); // IPv4
-    // Both halves are XORed with the cookie: the port with its top half, the address
-    // with the whole of it, which is what keeps a middlebox from rewriting them.
+                    // Both halves are XORed with the cookie: the port with its top half, the address
+                    // with the whole of it, which is what keeps a middlebox from rewriting them.
     let cookie = STUN_MAGIC;
     out.extend_from_slice(&(mapped_port ^ (cookie >> 16) as u16).to_be_bytes());
     let raw = u32::from(fake) ^ cookie;
@@ -288,37 +353,98 @@ pub enum Action {
         sport: u16,
         payload: Vec<u8>,
     },
+    /// The gateway address on port 80: `DLWTunnelControlDispatcher`'s channel.
+    /// The entry's dispatcher turns the payload into a framed answer; the
+    /// endpoints stay in the datagram, so only the payload is carried here.
+    Control { payload: Vec<u8> },
     /// Drop it, and remember the destination so a client that keeps sending does not
     /// cost another decision each time. An empty key means nothing is remembered, which
     /// is the case for a refusal that is already cheap to re-decide.
     Reject { key: String, reason: &'static str },
 }
 
-/// The entry, in the order the engine's `handlePacket:` runs its checks.
+/// The entry, in the order the original binary runs it.
 ///
-/// The order matters and is not arbitrary: STUN is answered before anything else
-/// because a probe that gets a real reply has learned something about the device;
-/// the port filter comes next because a port that is not allowed out should not have
-/// its destination looked up; and a destination in the reject cache is refused without
-/// being matched again.
+/// The packet loop's demux (`translateAndWritePacketObjects:`) runs first: the DNS
+/// address on `dns_port` goes to the DNS tunnel before anything else, the gateway on
+/// port 80 is the control channel, and the black hole - or UDP/443 while
+/// `block-quic = all` - is rejected there and never reaches `handlePacket:`.
 ///
-/// `dns_port` is a parameter rather than a constant because the DNS address is
-/// recognised *together with* the port, which is what the spec records: a packet to
-/// that address on another port is not a DNS query.
+/// `handlePacket:` then answers a STUN probe itself when `stun-response-ip` is
+/// configured, rejects it when `disableSTUN` is set, and otherwise treats it as an
+/// ordinary datagram. The allowed-port set comes next, then the fake-address reverse
+/// lookup: a pool member with no recorded name is the "invalid dummy ip" case and is
+/// rejected, whatever its address - the derived addresses that were not claimed by the
+/// demux land here too.
 pub fn decide(
     datagram: &Datagram<'_>,
     pool: &mut FakeIp,
     filter: &PortFilter,
-    rejects: &mut RejectCache,
+    _rejects: &mut RejectCache,
     dns_port: u16,
+    gates: &Gates,
     now: u64,
 ) -> Action {
-    // A probe is answered with a mapping that is not the device's. The port claimed is
-    // the client's own, because a real server would report that - it is the address
-    // that is the lie, and the spec records only that a fake IP is used.
+    let key = Destination {
+        host: datagram.dst.to_string(),
+        port: datagram.dport,
+        sport: datagram.sport,
+        is_domain: false,
+        dst_ip: datagram.dst,
+    }
+    .key();
+
+    // The demux: DNS claims come first - the pool's own DNS address on its
+    // port, or any configured hijack - then the engine's other addresses are
+    // claimed or refused before the packet reaches the tunnel's checks.
+    // `translateAndWritePackets:`'s order: dns|hijack -> gateway -> black-hole
+    // -> quic-all-443.
+    let pool_dns =
+        matches!(pool.derived(datagram.dst), Some(Derived::Dns)) && datagram.dport == dns_port;
+    if pool_dns || gates.hijack_dns.contains(datagram.dst, datagram.dport) {
+        return Action::Dns {
+            src: datagram.src,
+            sport: datagram.sport,
+            payload: datagram.payload.to_vec(),
+        };
+    }
+    match pool.derived(datagram.dst) {
+        Some(Derived::Gateway) if datagram.dport == 80 => {
+            // `dst == gateway && dport == 80` is claimed before anything else:
+            // the control dispatcher's `handlePacket:`.
+            return Action::Control {
+                payload: datagram.payload.to_vec(),
+            };
+        }
+        Some(Derived::BlackHole) => {
+            return Action::Reject {
+                key,
+                reason: "the destination is the black-hole address",
+            };
+        }
+        _ => {}
+    }
+    if gates.block_quic && datagram.dport == 443 {
+        return Action::Reject {
+            key,
+            reason: "block-quic = all refuses UDP to port 443",
+        };
+    }
+
+    // `handlePacket:` - a probe is answered or refused per the STUN settings, and a
+    // probe under neither setting is just another datagram. The mapped address is the
+    // configured response address, exactly what `fakeStunPacket:` writes.
     if is_stun_probe(datagram.payload) {
-        if let Some(answer) = fake_stun_response(datagram.payload, datagram.dst, datagram.sport) {
-            return Action::Answer(answer);
+        if let Some(fake) = gates.stun_response {
+            if let Some(answer) = fake_stun_response(datagram.payload, fake, datagram.sport) {
+                return Action::Answer(answer);
+            }
+        }
+        if gates.disable_stun {
+            return Action::Reject {
+                key,
+                reason: "stun probes are disabled",
+            };
         }
     }
 
@@ -327,48 +453,6 @@ pub fn decide(
             key: String::new(),
             reason: "the destination port is not allowed out",
         };
-    }
-
-    let key = Destination {
-        host: datagram.dst.to_string(),
-        port: datagram.dport,
-        sport: datagram.sport,
-        is_domain: false,
-    }
-    .key();
-    if rejects.contains(&key, now) {
-        return Action::Reject {
-            key,
-            reason: "refused before, and still refused",
-        };
-    }
-
-    // The engine's own addresses come first: they are inside the pool's range but are
-    // not names.
-    match pool.derived(datagram.dst) {
-        Some(Derived::Dns) if datagram.dport == dns_port => {
-            return Action::Dns {
-                src: datagram.src,
-                sport: datagram.sport,
-                payload: datagram.payload.to_vec(),
-            };
-        }
-        Some(Derived::Gateway) => {
-            return Action::Reject {
-                key,
-                reason: "the control channel is not implemented yet",
-            };
-        }
-        Some(_) => {
-            // The DNS address on a port that is not DNS, the unnamed derived address,
-            // and the black hole: none of them is a destination, so no flow is opened
-            // for them.
-            return Action::Reject {
-                key,
-                reason: "a reserved address in the fake range",
-            };
-        }
-        None => {}
     }
 
     // A fake address stands for a name, and the name is what the flow has to reach.
@@ -380,9 +464,12 @@ pub fn decide(
                 port: datagram.dport,
                 sport: datagram.sport,
                 is_domain: true,
+                dst_ip: datagram.dst,
             }),
             // In the range but never handed out: not a name, and not an address worth
-            // reaching either.
+            // reaching either. The derived addresses the demux passed on land here
+            // too - a packet to the gateway on another port, or the DNS address off
+            // `dns_port`, is the same "invalid dummy ip" case as any unnamed member.
             None => Action::Reject {
                 key,
                 reason: "a fake address that stands for nothing",
@@ -395,6 +482,7 @@ pub fn decide(
         port: datagram.dport,
         sport: datagram.sport,
         is_domain: false,
+        dst_ip: datagram.dst,
     })
 }
 
@@ -414,24 +502,34 @@ mod tests {
             port,
             sport,
             is_domain: false,
+            dst_ip: host.parse().unwrap_or(Ipv4Addr::UNSPECIFIED),
         }
     }
 
     /// A STUN binding request: the type, a length, the cookie and a transaction id.
+    /// The type is a real `0x0001` - the engine never looks at it, which is part of
+    /// what these tests pin down.
     fn probe() -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&STUN_PROBE_TYPE.to_be_bytes());
+        out.extend_from_slice(&0x0001u16.to_be_bytes());
         out.extend_from_slice(&0u16.to_be_bytes());
         out.extend_from_slice(&STUN_MAGIC.to_be_bytes());
         out.extend_from_slice(&[0xAA; 12]);
         out
     }
 
+    fn gates() -> Gates {
+        Gates::default()
+    }
+
     /// The key is the three fields the engine names, so two flows to one destination
     /// from different client ports are two flows.
     #[test]
     fn the_session_key_is_the_three_fields_the_engine_names() {
-        assert_eq!(dest("example.test", 443, 51000).key(), "example.test:443:51000");
+        assert_eq!(
+            dest("example.test", 443, 51000).key(),
+            "example.test:443:51000"
+        );
         assert_ne!(
             dest("example.test", 443, 51000).key(),
             dest("example.test", 443, 51001).key(),
@@ -451,8 +549,14 @@ mod tests {
     #[test]
     fn a_flow_is_opened_once_and_then_only_touched() {
         let mut sessions = Sessions::new(30);
-        assert!(sessions.touch(dest("a.test", 53, 4000), 0), "the first packet opens it");
-        assert!(!sessions.touch(dest("a.test", 53, 4000), 1), "the second does not");
+        assert!(
+            sessions.touch(dest("a.test", 53, 4000), 0),
+            "the first packet opens it"
+        );
+        assert!(
+            !sessions.touch(dest("a.test", 53, 4000), 1),
+            "the second does not"
+        );
         assert_eq!(sessions.len(), 1);
         assert!(sessions.get("a.test:53:4000").is_some());
         assert!(sessions.get("a.test:53:4001").is_none());
@@ -470,7 +574,11 @@ mod tests {
         // packet.
         sessions.touch(dest("long.test", 53, 4000), 8);
         assert_eq!(sessions.reap(17), 0, "nine seconds after the last packet");
-        assert_eq!(sessions.reap(18), 1, "ten seconds after it, which is the timeout");
+        assert_eq!(
+            sessions.reap(18),
+            1,
+            "ten seconds after it, which is the timeout"
+        );
         assert!(sessions.is_empty());
     }
 
@@ -512,25 +620,31 @@ mod tests {
         assert!(!filter.allows(80), "and now the list decides");
     }
 
-    /// The probe test is the marker and the type, in the places a STUN header keeps
-    /// them.
+    /// The probe test is exactly twenty bytes of payload with the cookie at offset
+    /// four - the original reads the UDP length word and the marker, and the message
+    /// type is not part of it.
     #[test]
-    fn a_probe_is_recognised_by_its_marker_and_its_type() {
+    fn a_probe_is_a_twenty_byte_datagram_with_the_cookie() {
         let good = probe();
         assert!(is_stun_probe(&good));
 
-        // 7168 is 0x1C00, so the low byte is already zero: flipping that one would
-        // change nothing at all. The high byte is where the type actually lives.
-        let mut wrong_type = good.clone();
-        wrong_type[0] ^= 0x01;
-        assert!(!is_stun_probe(&wrong_type), "the type is part of the test");
+        let mut any_type = good.clone();
+        any_type[0] ^= 0xFF;
+        any_type[1] ^= 0xFF;
+        assert!(
+            is_stun_probe(&any_type),
+            "the type field is never looked at"
+        );
 
         let mut wrong_cookie = good.clone();
         wrong_cookie[4] ^= 0x01;
-        assert!(!is_stun_probe(&wrong_cookie), "and so is the cookie");
+        assert!(!is_stun_probe(&wrong_cookie), "the cookie is");
 
-        assert!(!is_stun_probe(&good[..19]), "a probe is at least twenty bytes");
-        assert!(!is_stun_probe(b"not a stun packet at all"));
+        let mut longer = good.clone();
+        longer.extend_from_slice(&[0; 4]);
+        assert!(!is_stun_probe(&longer), "a longer payload is not a probe");
+        assert!(!is_stun_probe(&good[..19]), "and neither is a shorter one");
+        assert!(!is_stun_probe(b"not a stun packet at"));
     }
 
     /// The answer claims a binding succeeded and a mapped address that is not the
@@ -541,8 +655,16 @@ mod tests {
         let fake = Ipv4Addr::new(198, 18, 0, 5);
         let answer = fake_stun_response(&probe(), fake, 51000).expect("answer");
 
-        assert_eq!(answer[..2], STUN_BINDING_SUCCESS.to_be_bytes(), "a success response");
-        assert_eq!(answer[4..8], STUN_MAGIC.to_be_bytes(), "the cookie is echoed");
+        assert_eq!(
+            answer[..2],
+            STUN_BINDING_SUCCESS.to_be_bytes(),
+            "a success response"
+        );
+        assert_eq!(
+            answer[4..8],
+            STUN_MAGIC.to_be_bytes(),
+            "the cookie is echoed"
+        );
         assert_eq!(&answer[8..20], &[0xAA; 12], "and so is the transaction id");
         assert_eq!(answer.len(), 32, "a header and one eight-byte attribute");
 
@@ -560,48 +682,166 @@ mod tests {
     #[test]
     fn a_payload_that_is_not_a_probe_gets_no_fabricated_answer() {
         assert!(fake_stun_response(b"hello", Ipv4Addr::new(1, 2, 3, 4), 1).is_none());
-        assert!(xor_mapped_address(&[0u8; 32]).is_none(), "no attribute there");
+        assert!(
+            xor_mapped_address(&[0u8; 32]).is_none(),
+            "no attribute there"
+        );
     }
 
     /// A packet carrying `payload` from the client to somewhere.
     fn packet(dst: Ipv4Addr, dport: u16, sport: u16, payload: &[u8]) -> Vec<u8> {
-        udp_packet::reply(
-            Ipv4Addr::new(192, 168, 1, 100),
-            sport,
-            dst,
-            dport,
-            payload,
-        )
+        udp_packet::reply(Ipv4Addr::new(192, 168, 1, 100), sport, dst, dport, payload)
     }
 
     fn pool() -> FakeIp {
         FakeIp::default_range().expect("default")
     }
 
-    /// A probe is answered before anything else looks at the packet - including a port
-    /// filter that would refuse it. A probe that gets a real answer has learned
-    /// something about the device, so the order is the point.
+    /// A configured `stun-response-ip` is answered before the port checks - the mapped
+    /// address is the configured one, the port is the client's own, and a port filter
+    /// that would refuse the packet never sees it.
     #[test]
-    fn a_stun_probe_is_answered_before_anything_else() {
+    fn a_stun_probe_is_answered_with_the_configured_address() {
         let mut pool = pool();
         let mut filter = PortFilter::open();
         filter.allow(443); // and nothing else, so 3478 is not allowed out
         let mut rejects = RejectCache::new(60);
+        let mut gates = gates();
+        gates.stun_response = Some(Ipv4Addr::new(198, 51, 100, 7));
 
-        let bytes = packet(
-            Ipv4Addr::new(203, 0, 113, 9),
-            3478,
-            40000,
-            &probe(),
-        );
+        let bytes = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0) {
             Action::Answer(answer) => {
                 let (addr, port) = xor_mapped_address(&answer).expect("a mapped address");
-                assert_eq!(addr, Ipv4Addr::new(203, 0, 113, 9), "the address is the lie");
+                assert_eq!(addr, Ipv4Addr::new(198, 51, 100, 7), "the configured lie");
                 assert_eq!(port, 40000, "the port is the client's own");
             }
             other => panic!("expected an answer, got {other:?}"),
+        }
+    }
+
+    /// Neither STUN setting means a probe is just a datagram: it goes to its
+    /// destination like anything else.
+    #[test]
+    fn a_probe_with_no_configured_answer_is_an_ordinary_datagram() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut rejects = RejectCache::new(60);
+
+        let bytes = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 40000, &probe());
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+            Action::Send(dest) => {
+                assert_eq!(dest.host, "203.0.113.9");
+                assert_eq!(dest.port, 3478);
+            }
+            other => panic!("expected a flow, got {other:?}"),
+        }
+    }
+
+    /// `disableSTUN` refuses the probe where a configured answer would have replied.
+    #[test]
+    fn a_probe_is_rejected_when_stun_is_disabled() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut rejects = RejectCache::new(60);
+        let mut gates = gates();
+        gates.disable_stun = true;
+
+        let bytes = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 40000, &probe());
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0) {
+            Action::Reject { reason, .. } => assert!(reason.contains("disabled"), "got: {reason}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// The demux runs before the probe check: a probe-shaped packet to the black hole
+    /// is refused, not answered, and a probe-shaped query to the DNS address is still
+    /// a DNS query.
+    #[test]
+    fn the_demux_decides_before_the_probe_check() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut rejects = RejectCache::new(60);
+        let mut gates = gates();
+        gates.stun_response = Some(Ipv4Addr::new(198, 51, 100, 7));
+
+        let bytes = packet(pool.black_hole_address(), 3478, 40000, &probe());
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0) {
+            Action::Reject { reason, .. } => {
+                assert!(reason.contains("black-hole"), "got: {reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        let dns = pool.dns_address();
+        let bytes = packet(dns, 53, 40000, &probe());
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0) {
+            Action::Dns { payload, .. } => assert_eq!(payload, probe()),
+            other => panic!("expected a DNS handoff, got {other:?}"),
+        }
+    }
+
+    /// `block-quic = all` refuses UDP to 443 at the demux, before the packet is ever a
+    /// flow - and only there, so the setting is not a port filter.
+    #[test]
+    fn block_quic_refuses_udp_443_at_the_demux() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut rejects = RejectCache::new(60);
+        let mut gates = gates();
+        gates.block_quic = true;
+
+        let bytes = packet(Ipv4Addr::new(142, 250, 72, 14), 443, 40000, b"quic");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0) {
+            Action::Reject { reason, .. } => {
+                assert!(reason.contains("block-quic"), "got: {reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        // Off the demux port it is an ordinary destination.
+        let bytes = packet(Ipv4Addr::new(142, 250, 72, 14), 80, 40000, b"quic");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        assert!(matches!(
+            decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0),
+            Action::Send(_)
+        ));
+    }
+
+    /// `hijack-dns` hands a non-pool destination's query up: `*:port` wildcards the
+    /// address, `addr:port` is exact, and a stored port of 0 means any port.
+    #[test]
+    fn a_hijacked_dns_destination_is_handed_up() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut rejects = RejectCache::new(60);
+        let mut gates = gates();
+        gates.hijack_dns.add(None, 53); // *:53
+        gates.hijack_dns.add(Some(Ipv4Addr::new(1, 1, 1, 1)), 5353); // exact
+        gates.hijack_dns.add(Some(Ipv4Addr::new(9, 9, 9, 9)), 0); // any port
+
+        for (dst, port, hit) in [
+            (Ipv4Addr::new(8, 8, 8, 8), 53, true),
+            (Ipv4Addr::new(8, 8, 8, 8), 5353, false),
+            (Ipv4Addr::new(1, 1, 1, 1), 5353, true),
+            (Ipv4Addr::new(1, 1, 1, 1), 53, true), // *:53 covers it too
+            (Ipv4Addr::new(9, 9, 9, 9), 5353, true), // port 0 is any
+            (Ipv4Addr::new(9, 9, 9, 9), 53, true),
+        ] {
+            let bytes = packet(dst, port, 40000, b"query");
+            let d = udp_packet::parse(&bytes).expect("parse");
+            let action = decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0);
+            assert_eq!(
+                matches!(action, Action::Dns { .. }),
+                hit,
+                "{dst}:{port} -> {action:?}"
+            );
         }
     }
 
@@ -616,7 +856,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(1, 2, 3, 4), 80, 40000, b"x");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
             Action::Reject { key, reason } => {
                 assert!(reason.contains("not allowed"), "got: {reason}");
                 assert!(key.is_empty(), "nothing to remember");
@@ -635,7 +875,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(1, 1, 1, 1), 53, 40000, b"query");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
             Action::Send(dest) => {
                 assert_eq!(dest.host, "1.1.1.1");
                 assert_eq!(dest.port, 53);
@@ -658,7 +898,7 @@ mod tests {
 
         let bytes = packet(addr, 443, 40000, b"hello");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
             Action::Send(dest) => {
                 assert_eq!(dest.host, "api.example", "the name, not the address");
                 assert!(dest.is_domain, "so it has to be resolved");
@@ -679,7 +919,7 @@ mod tests {
 
         let bytes = packet(dns, 53, 40000, b"a query");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
             Action::Dns {
                 src,
                 sport,
@@ -693,17 +933,21 @@ mod tests {
         }
 
         // The same address on another port is not a query, and not a destination
-        // either.
+        // either - the lookup finds no name behind it, which is the "invalid dummy ip"
+        // case the original closes on.
         let bytes = packet(dns, 443, 40000, b"not dns");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
-            Action::Reject { reason, .. } => assert!(reason.contains("reserved"), "got: {reason}"),
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+            Action::Reject { reason, .. } => {
+                assert!(reason.contains("stands for nothing"), "got: {reason}")
+            }
             other => panic!("expected a refusal, got {other:?}"),
         }
     }
 
-    /// The gateway and the black hole are reserved for the engine, and the refusal says
-    /// which of them it was.
+    /// The gateway on its control port is the dispatcher's claim, the black
+    /// hole is refused by name, and the gateway on any other port is just an
+    /// unnamed address in the range.
     #[test]
     fn the_gateway_and_the_black_hole_are_refused_and_named() {
         let mut pool = pool();
@@ -711,11 +955,20 @@ mod tests {
         let mut rejects = RejectCache::new(60);
 
         let gateway = pool.gateway_address();
-        let bytes = packet(gateway, 80, 40000, b"");
+        let bytes = packet(gateway, 80, 40000, b"ping");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+            Action::Control { payload } => {
+                assert_eq!(payload, b"ping", "the dispatcher sees the payload")
+            }
+            other => panic!("expected the control claim, got {other:?}"),
+        }
+
+        let bytes = packet(gateway, 81, 40000, b"");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
             Action::Reject { reason, .. } => {
-                assert!(reason.contains("control channel"), "got: {reason}")
+                assert!(reason.contains("stands for nothing"), "got: {reason}")
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
@@ -723,8 +976,10 @@ mod tests {
         let black_hole = pool.black_hole_address();
         let bytes = packet(black_hole, 80, 40000, b"");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
-            Action::Reject { reason, .. } => assert!(reason.contains("reserved"), "got: {reason}"),
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+            Action::Reject { reason, .. } => {
+                assert!(reason.contains("black-hole"), "got: {reason}")
+            }
             other => panic!("expected a refusal, got {other:?}"),
         }
     }
@@ -740,28 +995,9 @@ mod tests {
 
         let bytes = packet(never, 443, 40000, b"x");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("stands for nothing"), "got: {reason}")
-            }
-            other => panic!("expected a refusal, got {other:?}"),
-        }
-    }
-
-    /// A destination the cache already refused is refused again without another look,
-    /// which is the whole reason the cache exists.
-    #[test]
-    fn a_destination_already_refused_is_refused_without_a_second_look() {
-        let mut pool = pool();
-        let filter = PortFilter::open();
-        let mut rejects = RejectCache::new(60);
-        rejects.insert("1.2.3.4:443:40000", 0);
-
-        let bytes = packet(Ipv4Addr::new(1, 2, 3, 4), 443, 40000, b"x");
-        let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, 1) {
-            Action::Reject { reason, .. } => {
-                assert!(reason.contains("refused before"), "got: {reason}")
             }
             other => panic!("expected a refusal, got {other:?}"),
         }

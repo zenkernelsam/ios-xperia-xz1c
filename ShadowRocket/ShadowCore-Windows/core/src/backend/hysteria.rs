@@ -1,0 +1,1733 @@
+//! `DLWHysteriaBackend`/`DLWHysteria2Backend` + `DLWHysteriaSession`: Hysteria
+//! v1 and Hysteria2 over QUIC, cloned from the PacketTunnel binary.
+//!
+//! Binary evidence (`DLWHysteriaSession_*`, `DLWHysteriaBackend_*`,
+//! `DLWHysteria2Backend_*`, plus the Hysteria 2 protocol spec which the
+//! decompiled constants match exactly):
+//!
+//! - `setup` — `type == "Hysteria2"` sets flag `0x400` (v2) and mtu 1252
+//!   (IPv4) / 1232 (IPv6); else 1200. `obfs == "xplus"` or `"salamander"` with
+//!   a nonempty `obfsParam` sets `0x10` (UDP-level obfs). `proto ==
+//!   "wechat-video"` sets `0x40` (13-byte fake prefix per datagram).
+//! - `setupQuicConnection` — QUIC/TLS with ALPN `server.alpns` else `h3` (v2)
+//!   / `hysteria` (v1), SNI `peer` else `host`. Congestion: `upmbps == "auto"`
+//!   -> BBR, else brutal at `upmbps` bps.
+//! - Post-handshake (`sub_10019FE7C`): v2 -> `setupHTTP3` (open control +
+//!   QPACK enc/dec uni streams) then `sendHyteria2AuthRequest`; v1 ->
+//!   `sendHyteriaClientHello`.
+//! - v2 auth (`sendHyteria2AuthRequest`): an HTTP/3 `POST /auth` request on a
+//!   bidi stream — `:method POST, :scheme https, :authority hysteria, :path
+//!   /auth, content-length: 0, user-agent: <NSURLSession default>,
+//!   hysteria-auth: <password>, hysteria-cc-rx: <downmbps>,
+//!   hysteria-padding: <256..2047 random alnum>`. The response (`recv_header`
+//!   / `sub_1001A34F8`) requires `:status == 233`; `hysteria-udp` /
+//!   `hysteria-cc-rx` / `hysteria-padding` are logged only.
+//! - v1 hello (`sendHyteriaClientHello`): `[0x03][upBps:8BE][downBps:8BE]
+//!   [pwLen:2BE][password]` on a bidi stream; the first response byte nonzero
+//!   completes the handshake (`notifyDidReceiveData` flag `0x4000`).
+//! - v2 TCP (`backendHandshake`): `[varint 0x401][varint addrlen]
+//!   ["host:port"][varint padlen][64..511 random pad]`. Response
+//!   (`backendReadData`): `[status:1][varint msglen][msg][varint padlen]
+//!   [pad]`; `status == 0` hands the remaining bytes to the payload relay.
+//! - v1 TCP (`DLWHysteriaBackend::backendHandshake`): `[0x00][hostLen:2BE]
+//!   [host][port:2BE]`; response `[ok:1][sessId:4BE][msgLen:2BE][msg]` — a
+//!   nonzero first byte carries the server-assigned session id and succeeds.
+//! - v2 UDP (`backendWriteData`): QUIC DATAGRAM `[sessId:4BE][msgId:2BE]
+//!   [fragId:u8][fragCount:u8][varint addrLen]["host:port"][frag]`; fragment
+//!   payload cap `1152 - (varintLen + addrLen)` so a datagram never exceeds
+//!   1160 bytes; `msgId = arc4random_uniform(0xFFFF) + 1` per packet.
+//! - v1 UDP: handshake sends `[01 00 00 00 00]`; packets
+//!   `[sessId:4BE][hostLen:2BE][host][port:2BE][msgId:2BE][fragId][fragCount]
+//!   [fragLen:2BE][frag]` with cap `1160 - (hostLen + 14)`.
+//! - UDP inbound (both): drop when len < 8, sessId mismatch, or
+//!   `fragCount <= fragId`; `fragCount == 1` delivers directly, else
+//!   reassemble by msgId/fragId and concatenate in index order.
+//! - `obfsBytes:length:encoded:` — outbound salt is `arc4random` bytes; mask
+//!   is `BLAKE2b-256(obfsParam + salt)` when `flags & 0x400` (v2 salamander,
+//!   8-byte salt) else `SHA256(obfsParam + salt)` (xplus/v1, 16-byte salt);
+//!   XORs `md[i & 31]` over the payload. `wechat-video` prepends
+//!   `[08 A1][seq:4BE][18 10 F5 00][22 30][30]` before the obfs layer.
+//! - `sendBytes` flag `0x80000000` routes to `writev_datagram` (QUIC
+//!   DATAGRAM); otherwise `writev_stream` on the proxy bidi stream.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use blake2::digest::consts::U32;
+use blake2::Blake2b;
+use quinn_proto::StreamId;
+// blake2 0.10 uses digest 0.10, sha2 0.11 digest 0.11 — two `Digest` traits.
+use blake2::Digest as Blake2Digest;
+use sha2::{Digest, Sha256};
+
+use crate::backend::{Backend, Datagrams, Server};
+use crate::h3::{self, qpack};
+use crate::io_util::Stream;
+use crate::quic::{self, Quic};
+use crate::ssr::rand_bytes;
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
+    (host, port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| invalid(format!("hysteria: cannot resolve {host}:{port}")))
+}
+
+/// `hy_conv_bandwidth`: parse `<num>[b|k|m|g|p|t]` — `b` divides by 8 (the
+/// value is already bytes/sec), `k`/`m`/`g`/`p`/`t` multiply by the bit-rate
+/// unit (125 / 125000 / 125000000 / 125000000000). Zero or unparsable ->
+/// `"auto"`.
+fn conv_bandwidth(s: &str) -> String {
+    let s = s.trim();
+    let digits: usize = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let num: u64 = s[..digits].parse().unwrap_or(0);
+    if num == 0 {
+        return "auto".to_string();
+    }
+    let mult: u64 = match s.as_bytes().get(digits).copied().unwrap_or(b'm') {
+        b'b' | b'B' => return (num >> 3).to_string(),
+        b'k' | b'K' => 125,
+        b'g' | b'G' => 125_000_000,
+        b'p' | b'P' | b't' | b'T' => 125_000_000_000,
+        _ => 125_000, // "m"/"mbps" and bare numbers are megabits
+    };
+    (num * mult).to_string()
+}
+
+/// The `arc4random_uniform(0x1C0) + 64` handshake padding length.
+fn pad_len() -> usize {
+    let mut b = [0u8; 2];
+    rand_bytes(&mut b);
+    (u16::from_be_bytes(b) % 0x1C0) as usize + 64
+}
+
+/// The auth `hysteria-padding` value — `arc4random_uniform(0x700) + 256`
+/// alphanumeric bytes (`aAbcdefghijklmn_5` table mapping).
+fn auth_padding() -> Vec<u8> {
+    const ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut b = [0u8; 2];
+    rand_bytes(&mut b);
+    let n = (u16::from_be_bytes(b) % 0x700) as usize + 256;
+    let mut pad = vec![0u8; n];
+    rand_bytes(&mut pad);
+    for c in &mut pad {
+        *c = ALNUM[(*c % 62) as usize];
+    }
+    pad
+}
+
+// ---------------------------------------------------------------------------
+// UDP-level obfuscation (`obfsBytes:length:encoded:` + the wechat-video head)
+// ---------------------------------------------------------------------------
+
+/// `flags & 0x10` (salt+XOR) and `flags & 0x40` (13-byte fake prefix). Both
+/// wrap every UDP packet the session sends — including QUIC handshake ones.
+struct HyObfs {
+    /// `server.obfsParam` — the XOR-mask key.
+    key: Vec<u8>,
+    /// `flags & 0x400` — v2 salamander: 8-byte salt + BLAKE2b-256; v1/xplus:
+    /// 16-byte salt + SHA256.
+    salamander: bool,
+    /// `server.proto == "wechat-video"` — the fixed 13-byte prefix.
+    wechat: bool,
+    /// `self->sn++` — the wechat-video sequence counter.
+    sn: u32,
+}
+
+impl HyObfs {
+    fn salt_len(&self) -> usize {
+        if self.salamander {
+            8
+        } else {
+            16
+        }
+    }
+
+    fn mask(&self, salt: &[u8]) -> [u8; 32] {
+        if self.salamander {
+            let mut h = Blake2b::<U32>::new();
+            h.update(&self.key);
+            h.update(salt);
+            h.finalize().into()
+        } else {
+            let mut h = Sha256::new();
+            h.update(&self.key);
+            h.update(salt);
+            h.finalize().into()
+        }
+    }
+}
+
+impl quic::DatagramObfs for HyObfs {
+    fn wrap(&mut self, pkt: &mut Vec<u8>) {
+        let mut out = Vec::with_capacity(pkt.len() + self.salt_len() + 13);
+        if self.wechat {
+            out.extend_from_slice(&[0x08, 0xA1]);
+            out.extend_from_slice(&self.sn.to_be_bytes());
+            self.sn = self.sn.wrapping_add(1);
+            out.extend_from_slice(&[0x18, 0x10, 0xF5, 0x00, 0x22, 0x30, 0x30]);
+        }
+        if !self.key.is_empty() {
+            let salt_len = self.salt_len();
+            let mut salt = vec![0u8; salt_len];
+            rand_bytes(&mut salt);
+            let mask = self.mask(&salt);
+            out.extend_from_slice(&salt);
+            out.extend(pkt.iter().enumerate().map(|(i, &b)| b ^ mask[i & 0x1F]));
+        } else {
+            out.extend_from_slice(pkt);
+        }
+        *pkt = out;
+    }
+
+    fn unwrap(&mut self, pkt: &mut Vec<u8>) -> bool {
+        if self.wechat {
+            if pkt.len() < 13 {
+                return false;
+            }
+            pkt.drain(..13);
+        }
+        if !self.key.is_empty() {
+            let salt_len = self.salt_len();
+            if pkt.len() <= salt_len {
+                return false;
+            }
+            let mask = self.mask(&pkt[..salt_len]);
+            for (i, b) in pkt[salt_len..].iter_mut().enumerate() {
+                *b ^= mask[i & 0x1F];
+            }
+            pkt.drain(..salt_len);
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire codecs (testable without a QUIC connection)
+// ---------------------------------------------------------------------------
+
+/// `host:port` — `addressData` (`-[DLWHysteria2Backend addressData]`): IPv6 is
+/// bracketed; the bytes are UTF-8. Returns the raw address string.
+fn addr_bytes(host: &str, port: u16) -> Vec<u8> {
+    let addr = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
+        _ => format!("{host}:{port}"),
+    };
+    addr.into_bytes()
+}
+
+/// The v2 TCP request — `-[DLWHysteria2Backend backendHandshake]`:
+/// `[varint 0x401][varint addrLen]["host:port"][varint padLen][rand pad]`.
+fn v2_tcp_request(addr: &[u8]) -> Vec<u8> {
+    let pad = pad_len();
+    let mut out = Vec::with_capacity(addr.len() + pad + 16);
+    h3::put_varint(&mut out, 0x401);
+    h3::put_varint(&mut out, addr.len() as u64);
+    out.extend_from_slice(addr);
+    h3::put_varint(&mut out, pad as u64);
+    let mut p = vec![0u8; pad];
+    rand_bytes(&mut p);
+    out.extend_from_slice(&p);
+    out
+}
+
+/// The v1 TCP request — `-[DLWHysteriaBackend backendHandshake]`:
+/// `[0x00][hostLen:2BE][host][port:2BE]` (no padding on v1).
+fn v1_tcp_request(host: &str, port: u16) -> Vec<u8> {
+    let host = host.as_bytes();
+    let mut out = Vec::with_capacity(host.len() + 5);
+    out.push(0x00);
+    out.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    out.extend_from_slice(host);
+    out.extend_from_slice(&port.to_be_bytes());
+    out
+}
+
+/// Incremental parse of the v2 TCP response —
+/// `[status][varint msgLen][msg][varint padLen][pad]`. Returns `Err` on a
+/// nonzero status (the message is the server's reason), `Ok(None)` while the
+/// buffer holds an incomplete response, and `Ok(Some(n))` once `status == 0`
+/// is fully consumed (`n` = bytes the response used; the rest is payload).
+fn v2_parse_response(buf: &[u8]) -> io::Result<Option<usize>> {
+    let Some(&status) = buf.first() else {
+        return Ok(None);
+    };
+    let Some((mlen, n1)) = h3::get_varint(&buf[1..]) else {
+        return Ok(None);
+    };
+    let mstart = 1 + n1;
+    let Some(mend) = mstart.checked_add(mlen as usize) else {
+        return Ok(None);
+    };
+    if buf.len() < mend {
+        return Ok(None);
+    }
+    let msg = &buf[mstart..mend];
+    let Some((plen, n2)) = h3::get_varint(&buf[mend..]) else {
+        return Ok(None);
+    };
+    let total = mend + n2 + plen as usize;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    if status != 0 {
+        return Err(invalid(format!(
+            "hysteria2: server refused (status {status}): {}",
+            String::from_utf8_lossy(msg)
+        )));
+    }
+    Ok(Some(total))
+}
+
+/// The v1 stream response — `[ok:1][sessId:4BE][msgLen:2BE][msg]`. A zero
+/// first byte is a refusal; nonzero carries the assigned session id and
+/// succeeds when `len == 7 + msgLen` exactly (`*a4 = 4` vs `= 2`).
+/// Returns `Ok(None)` while truncated.
+fn v1_parse_response(buf: &[u8]) -> io::Result<Option<(u32, usize)>> {
+    let Some(&ok) = buf.first() else {
+        return Ok(None);
+    };
+    if ok == 0 {
+        return Err(invalid("hysteria: server refused the stream"));
+    }
+    if buf.len() < 7 {
+        return Ok(None);
+    }
+    let sess = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let mlen = u16::from_be_bytes([buf[5], buf[6]]) as usize;
+    if buf.len() != 7 + mlen {
+        if buf.len() > 7 + mlen {
+            // The binary requires `msgLen + 7 == length` exactly.
+            return Err(invalid("hysteria: malformed server response length"));
+        }
+        return Ok(None);
+    }
+    Ok(Some((sess, 7 + mlen)))
+}
+
+/// The v2 UDPMessage codec — `backendWriteData`/`backendReadData` for
+/// `isDatagram` on `DLWHysteria2Backend`.
+struct V2Codec {
+    /// `self->super.sessionId` — the per-channel id echoed in every datagram.
+    session: u32,
+    /// `addressData` — the `host:port` bytes repeated in every fragment.
+    addr: Vec<u8>,
+    /// Fragment reassembly keyed by msgId (`self->frags`-style state).
+    msg_id: u16,
+    frag_msg: u16,
+    frags: HashMap<u8, Vec<u8>>,
+    frag_total: usize,
+    frag_count: u8,
+    inbound: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl V2Codec {
+    fn new(session: u32, addr: Vec<u8>) -> V2Codec {
+        V2Codec {
+            session,
+            addr,
+            msg_id: 0,
+            frag_msg: 0,
+            frags: HashMap::new(),
+            frag_total: 0,
+            frag_count: 0,
+            inbound: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// `backendWriteData` — fragment `data` into `count` datagram bodies.
+    /// `cap = 1152 - (varintLen(addrLen) + addrLen)` per fragment; every
+    /// fragment re-carries the full head + address.
+    fn encode(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        let head = h3::varint_len(self.addr.len() as u64) + self.addr.len() + 8;
+        let cap = 1152usize.saturating_sub(head - 8).max(1);
+        let count = if data.is_empty() {
+            0
+        } else {
+            data.len().div_ceil(cap) as u8
+        };
+        if count == 0 {
+            return Vec::new();
+        }
+        // `arc4random_uniform(0xFFFF) + 1` — a random nonzero message id.
+        let mut b = [0u8; 2];
+        rand_bytes(&mut b);
+        self.msg_id = u16::from_be_bytes(b) % 0xFFFF + 1;
+        let mut out = Vec::with_capacity(count as usize);
+        let mut off = 0usize;
+        let mut frag = 0u8;
+        while off < data.len() {
+            let n = (data.len() - off).min(cap);
+            let mut pkt = Vec::with_capacity(head + n);
+            pkt.extend_from_slice(&self.session.to_be_bytes());
+            pkt.extend_from_slice(&self.msg_id.to_be_bytes());
+            pkt.push(frag);
+            pkt.push(count);
+            h3::put_varint(&mut pkt, self.addr.len() as u64);
+            pkt.extend_from_slice(&self.addr);
+            pkt.extend_from_slice(&data[off..off + n]);
+            out.push(pkt);
+            off += n;
+            frag += 1;
+        }
+        out
+    }
+
+    /// `backendReadData` — validate and deliver one datagram payload.
+    fn feed(&mut self, d: &[u8]) {
+        // `< 8` drops, then session id, then `fragCount > fragId`.
+        if d.len() <= 8 {
+            return;
+        }
+        let sess = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+        if sess != self.session {
+            return;
+        }
+        let msg = u16::from_be_bytes([d[4], d[5]]);
+        let frag_id = d[6];
+        let frag_cnt = d[7];
+        if frag_cnt <= frag_id {
+            return;
+        }
+        let Some((alen, n)) = h3::get_varint(&d[8..]) else {
+            return;
+        };
+        let astart = 8 + n;
+        if d.len() < astart + alen as usize {
+            return;
+        }
+        let payload = &d[astart + alen as usize..];
+        if frag_cnt == 1 {
+            self.inbound.push_back(payload.to_vec());
+            return;
+        }
+        // New message id -> reset the assembly map (the binary starts a fresh
+        // map when the message id changes).
+        if msg != self.frag_msg || self.frag_count != frag_cnt {
+            self.frags.clear();
+            self.frag_msg = msg;
+            self.frag_count = frag_cnt;
+            self.frag_total = 0;
+        }
+        self.frags
+            .entry(frag_id)
+            .or_insert_with(|| payload.to_vec());
+        self.frag_total = self.frags.values().map(Vec::len).sum();
+        if self.frags.len() == frag_cnt as usize {
+            let mut data = Vec::with_capacity(self.frag_total);
+            for i in 0..frag_cnt {
+                if let Some(f) = self.frags.get(&i) {
+                    data.extend_from_slice(f);
+                }
+            }
+            self.frags.clear();
+            self.frag_total = 0;
+            self.inbound.push_back(data);
+        }
+    }
+}
+
+/// The v1 UDPMessage codec — `DLWHysteriaBackend`'s datagram branch:
+/// `[sessId:4BE][hostLen:2BE][host][port:2BE][msgId:2BE][fragId][fragCount]
+/// [fragLen:2BE][frag]`, cap `1160 - (hostLen + 14)` per fragment.
+struct V1Codec {
+    session: u32,
+    host: String,
+    port: u16,
+    msg_id: u16,
+    frag_msg: u16,
+    frags: HashMap<u8, Vec<u8>>,
+    frag_count: u8,
+    inbound: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl V1Codec {
+    fn new(session: u32, host: String, port: u16) -> V1Codec {
+        V1Codec {
+            session,
+            host,
+            port,
+            msg_id: 0,
+            frag_msg: 0,
+            frags: HashMap::new(),
+            frag_count: 0,
+            inbound: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn set_session(&mut self, session: u32) {
+        self.session = session;
+    }
+
+    fn encode(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        let host = self.host.as_bytes();
+        let head = host.len() + 14;
+        let cap = 1160usize.saturating_sub(head).max(1);
+        if data.is_empty() {
+            return Vec::new();
+        }
+        let count = data.len().div_ceil(cap) as u8;
+        let mut b = [0u8; 2];
+        rand_bytes(&mut b);
+        self.msg_id = u16::from_be_bytes(b) % 0xFFFF + 1;
+        let mut out = Vec::with_capacity(count as usize);
+        let mut off = 0usize;
+        let mut frag = 0u8;
+        while off < data.len() {
+            let n = (data.len() - off).min(cap);
+            let mut pkt = Vec::with_capacity(head + n);
+            pkt.extend_from_slice(&self.session.to_be_bytes());
+            pkt.extend_from_slice(&(host.len() as u16).to_be_bytes());
+            pkt.extend_from_slice(host);
+            pkt.extend_from_slice(&self.port.to_be_bytes());
+            pkt.extend_from_slice(&self.msg_id.to_be_bytes());
+            pkt.push(frag);
+            pkt.push(count);
+            pkt.extend_from_slice(&(n as u16).to_be_bytes());
+            pkt.extend_from_slice(&data[off..off + n]);
+            out.push(pkt);
+            off += n;
+            frag += 1;
+        }
+        out
+    }
+
+    fn feed(&mut self, d: &[u8]) {
+        if d.len() <= 9 {
+            return;
+        }
+        let sess = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+        if sess != self.session {
+            return;
+        }
+        let hlen = u16::from_be_bytes([d[4], d[5]]) as usize;
+        let fixed = 6 + hlen;
+        if d.len() < fixed + 8 {
+            return;
+        }
+        // port at fixed..fixed+2 (skipped), then msgId/fragId/fragCount.
+        let msg = u16::from_be_bytes([d[fixed + 2], d[fixed + 3]]);
+        let frag_id = d[fixed + 4];
+        let frag_cnt = d[fixed + 5];
+        let flen = u16::from_be_bytes([d[fixed + 6], d[fixed + 7]]) as usize;
+        let total = fixed + 8 + flen;
+        if frag_cnt <= frag_id || d.len() != total {
+            return;
+        }
+        let payload = &d[fixed + 8..];
+        if frag_cnt == 1 {
+            self.inbound.push_back(payload.to_vec());
+            return;
+        }
+        if msg != self.frag_msg || self.frag_count != frag_cnt {
+            self.frags.clear();
+            self.frag_msg = msg;
+            self.frag_count = frag_cnt;
+        }
+        self.frags
+            .entry(frag_id)
+            .or_insert_with(|| payload.to_vec());
+        if self.frags.len() == frag_cnt as usize {
+            let mut data = Vec::new();
+            for i in 0..frag_cnt {
+                if let Some(f) = self.frags.get(&i) {
+                    data.extend_from_slice(f);
+                }
+            }
+            self.frags.clear();
+            self.inbound.push_back(data);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The session — one QUIC connection per channel
+// ---------------------------------------------------------------------------
+
+/// Roles for remote-opened uni streams once their type byte arrives.
+#[derive(Clone, Copy, PartialEq)]
+enum UniRole {
+    Control,
+    QpackEnc,
+    QpackDec,
+    Unknown,
+}
+
+/// `DLWHysteriaSession` — QUIC + (v2: H3 control streams + auth request |
+/// v1: control-stream hello) + the proxy channel.
+struct Session {
+    q: Quic,
+    v2: bool,
+    dead: Option<String>,
+    /// H3 control streams we opened (v2): `[0x00]`+SETTINGS / `[0x02]` /
+    /// `[0x03]` prefixes already sent.
+    h3_started: bool,
+    /// The auth request stream (v2) and its buffered response bytes.
+    auth_stream: Option<StreamId>,
+    auth_buf: Vec<u8>,
+    /// Auth state: `None` pending, `Some(Err)` failed, `Some(Ok)` ready.
+    auth: Option<Result<(), String>>,
+    qpack_dec: qpack::Decoder,
+    /// Buffered bytes on the peer's control/qpack-encoder streams.
+    peer_ctrl_buf: Vec<u8>,
+    peer_enc_buf: Vec<u8>,
+    /// Accepted remote uni streams not yet classified + their role/buffer.
+    fresh_uni: Vec<StreamId>,
+    uni_role: HashMap<StreamId, UniRole>,
+    /// The v1 control stream and its single-byte hello response.
+    ctrl_stream: Option<StreamId>,
+    hello_done: bool,
+    /// The backend session id — v1: assigned by the server response; v2: a
+    /// random u32 minted at UDP channel creation.
+    session_id: u32,
+}
+
+impl Session {
+    /// `setupQuicConnection` + handshake + the post-handshake auth/hello.
+    fn connect(cfg: &Arc<Cfg>, udp: bool) -> io::Result<Session> {
+        let remote = resolve(&cfg.host, cfg.port)?;
+        let roots = if cfg.cert.is_empty() {
+            Arc::new(rustls::RootCertStore::from_iter(
+                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+            ))
+        } else {
+            Arc::new(crate::tls::pinned_roots(&cfg.cert)?)
+        };
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = if cfg.alpn.is_empty() {
+            // The binary's defaults: `02 68 33` ("h3") for v2, `08 "hysteria"`
+            // for v1 (`setupQuicConnection`'s literal fallbacks).
+            vec![if cfg.v2 {
+                b"h3".to_vec()
+            } else {
+                b"hysteria".to_vec()
+            }]
+        } else {
+            cfg.alpn
+                .split(',')
+                .map(|s| s.trim().as_bytes().to_vec())
+                .collect()
+        };
+        let mut q = if let Some(obfs) = cfg.obfs.as_ref().map(|o| o.build(cfg.v2)) {
+            Quic::new_obfs(
+                remote,
+                &cfg.sni,
+                Arc::new(tls),
+                quic::transport_config(cfg.keepalive, &cfg.cc),
+                obfs,
+            )?
+        } else {
+            Quic::new(
+                remote,
+                &cfg.sni,
+                Arc::new(tls),
+                quic::transport_config(cfg.keepalive, &cfg.cc),
+            )?
+        };
+        q.wait_connected(quic::HANDSHAKE_TIMEOUT)?;
+        let mut s = Session {
+            q,
+            v2: cfg.v2,
+            dead: None,
+            h3_started: false,
+            auth_stream: None,
+            auth_buf: Vec::new(),
+            auth: None,
+            qpack_dec: qpack::Decoder::new(),
+            peer_ctrl_buf: Vec::new(),
+            peer_enc_buf: Vec::new(),
+            fresh_uni: Vec::new(),
+            uni_role: HashMap::new(),
+            ctrl_stream: None,
+            hello_done: false,
+            session_id: 0,
+        };
+        if cfg.v2 {
+            s.start_h3()?;
+            s.send_auth(cfg)?;
+        } else {
+            s.send_hello(cfg)?;
+        }
+        // Wait for the auth/hello response before the channel is usable —
+        // the proxy request on a fresh stream would otherwise race it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            s.pump()?;
+            if let Some(reason) = s.q.lost() {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("hysteria: connection lost: {reason}"),
+                ));
+            }
+            if cfg.v2 {
+                match &s.auth {
+                    Some(Ok(())) => break,
+                    Some(Err(e)) => {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, e.clone()))
+                    }
+                    None => {}
+                }
+            } else if s.hello_done {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "hysteria: auth/hello timed out",
+                ));
+            }
+            s.q.poll_wait(Duration::from_millis(50))?;
+        }
+        if cfg.v2 && udp {
+            // v2 UDP session ids are client-minted (`initWithDelegate:…
+            // sessionId:` receives a random u32 per channel).
+            let mut b = [0u8; 4];
+            rand_bytes(&mut b);
+            s.session_id = u32::from_be_bytes(b);
+        }
+        Ok(s)
+    }
+
+    /// `setupHTTP3`: open the control + QPACK encoder/decoder uni streams and
+    /// write their type bytes (and the SETTINGS frame on control).
+    fn start_h3(&mut self) -> io::Result<()> {
+        let ctrl = self
+            .q
+            .open_uni()
+            .ok_or_else(|| invalid("hysteria2: no uni stream for control"))?;
+        let mut ctrl_head = Vec::new();
+        h3::put_varint(&mut ctrl_head, h3::STREAM_CONTROL);
+        ctrl_head.extend_from_slice(&h3::frame(h3::FRAME_SETTINGS, &h3::settings_payload()));
+        let mut off = 0;
+        while off < ctrl_head.len() {
+            off += self.q.stream_write(ctrl, &ctrl_head[off..])?;
+        }
+        for typ in [h3::STREAM_QPACK_ENC, h3::STREAM_QPACK_DEC] {
+            let id = self
+                .q
+                .open_uni()
+                .ok_or_else(|| invalid("hysteria2: no uni stream for qpack"))?;
+            let mut t = Vec::new();
+            h3::put_varint(&mut t, typ);
+            while !t.is_empty() {
+                let n = self.q.stream_write(id, &t)?;
+                t.drain(..n);
+            }
+        }
+        self.h3_started = true;
+        Ok(())
+    }
+
+    /// `sendHyteria2AuthRequest`: HEADERS(POST /auth …) + FIN on a bidi
+    /// stream. The header set is the binary's nv table verbatim.
+    fn send_auth(&mut self, cfg: &Cfg) -> io::Result<()> {
+        let id = self
+            .q
+            .open_bidi()
+            .ok_or_else(|| invalid("hysteria2: no bidi stream for auth"))?;
+        let pad = auth_padding();
+        let fields: Vec<(String, String)> = vec![
+            (":method".into(), "POST".into()),
+            (":scheme".into(), "https".into()),
+            (":authority".into(), "hysteria".into()),
+            (":path".into(), "/auth".into()),
+            ("content-length".into(), "0".into()),
+            ("user-agent".into(), cfg.ua.clone()),
+            ("hysteria-auth".into(), cfg.password.clone()),
+            ("hysteria-cc-rx".into(), cfg.down_bps.clone()),
+            (
+                "hysteria-padding".into(),
+                String::from_utf8_lossy(&pad).into_owned(),
+            ),
+        ];
+        let refs: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        let block = qpack::encode_block(&refs);
+        let head = h3::frame(h3::FRAME_HEADERS, &block);
+        let mut off = 0;
+        while off < head.len() {
+            off += self.q.stream_write(id, &head[off..])?;
+        }
+        self.q.stream_finish(id)?;
+        self.auth_stream = Some(id);
+        Ok(())
+    }
+
+    /// `sendHyteriaClientHello` (v1): `[0x03][up:8BE][down:8BE][pwLen:2BE][pw]`
+    /// on the control bidi stream.
+    fn send_hello(&mut self, cfg: &Cfg) -> io::Result<()> {
+        let id = self
+            .q
+            .open_bidi()
+            .ok_or_else(|| invalid("hysteria: no bidi stream for hello"))?;
+        let up: u64 = cfg.up_bps.parse().unwrap_or(12500000);
+        let down: u64 = cfg.down_bps.parse().unwrap_or(12500000);
+        let pw = cfg.password.as_bytes();
+        let mut msg = Vec::with_capacity(pw.len() + 19);
+        msg.push(0x03);
+        msg.extend_from_slice(&up.to_be_bytes());
+        msg.extend_from_slice(&down.to_be_bytes());
+        msg.extend_from_slice(&(pw.len() as u16).to_be_bytes());
+        msg.extend_from_slice(pw);
+        let mut off = 0;
+        while off < msg.len() {
+            off += self.q.stream_write(id, &msg[off..])?;
+        }
+        self.ctrl_stream = Some(id);
+        Ok(())
+    }
+
+    /// Pump the transport and feed the H3 control channels / auth response.
+    fn pump(&mut self) -> io::Result<()> {
+        if self.dead.is_some() {
+            return Ok(());
+        }
+        self.q.pump()?;
+        if let Some(reason) = self.q.lost() {
+            self.dead = Some(reason.to_string());
+            return Ok(());
+        }
+        // Classify freshly accepted remote uni streams by their type byte.
+        while let Some(id) = self.q.accept_uni() {
+            self.fresh_uni.push(id);
+        }
+        let mut i = 0;
+        while i < self.fresh_uni.len() {
+            let id = self.fresh_uni[i];
+            let mut t = [0u8; 1];
+            match self.q.stream_read(id, &mut t) {
+                Ok(1) => {
+                    let role = match t[0] {
+                        0x00 => UniRole::Control,
+                        0x02 => UniRole::QpackEnc,
+                        0x03 => UniRole::QpackDec,
+                        _ => UniRole::Unknown,
+                    };
+                    self.uni_role.insert(id, role);
+                    self.fresh_uni.remove(i);
+                }
+                Ok(_) => {
+                    self.fresh_uni.remove(i);
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => i += 1,
+                Err(_) => {
+                    self.fresh_uni.remove(i);
+                }
+            }
+        }
+        // Drain the classified control/encoder streams.
+        let roles: Vec<(StreamId, UniRole)> =
+            self.uni_role.iter().map(|(&id, &r)| (id, r)).collect();
+        for (id, role) in roles {
+            let mut buf = [0u8; 8192];
+            loop {
+                match self.q.stream_read(id, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => match role {
+                        UniRole::Control => {
+                            self.peer_ctrl_buf.extend_from_slice(&buf[..n]);
+                            while let Some((_t, _p)) = h3::pop_frame(&mut self.peer_ctrl_buf) {}
+                        }
+                        UniRole::QpackEnc => {
+                            self.peer_enc_buf.extend_from_slice(&buf[..n]);
+                            match self.qpack_dec.feed_encoder(&self.peer_enc_buf) {
+                                Ok(n) => {
+                                    self.peer_enc_buf.drain(..n);
+                                }
+                                Err(_) => {
+                                    self.peer_enc_buf.clear();
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        // The v2 auth response: HEADERS on our request stream.
+        if self.v2 && self.auth.is_none() {
+            if let Some(id) = self.auth_stream {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match self.q.stream_read(id, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            self.auth_buf.extend_from_slice(&buf[..n]);
+                            while let Some((typ, payload)) = h3::pop_frame(&mut self.auth_buf) {
+                                if typ == h3::FRAME_HEADERS {
+                                    match self.qpack_dec.decode_block(&payload) {
+                                        Ok(fields) => {
+                                            let status = fields
+                                                .iter()
+                                                .find(|(n, _)| n == ":status")
+                                                .map(|(_, v)| v.clone());
+                                            self.auth = Some(match status.as_deref() {
+                                                Some("233") => Ok(()),
+                                                other => Err(format!(
+                                                    "hysteria2: auth failed, status {other:?}"
+                                                )),
+                                            });
+                                        }
+                                        Err(e) => {
+                                            self.auth = Some(Err(format!(
+                                                "hysteria2: bad auth headers: {e}"
+                                            )))
+                                        }
+                                    }
+                                }
+                            }
+                            if self.auth.is_some() {
+                                break;
+                            }
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            self.auth = Some(Err("hysteria2: auth stream closed".into()));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // The v1 hello response: one byte on the control stream.
+        if !self.v2 && !self.hello_done {
+            if let Some(id) = self.ctrl_stream {
+                let mut b = [0u8; 1];
+                match self.q.stream_read(id, &mut b) {
+                    Ok(1) => {
+                        if b[0] == 0 {
+                            return Err(invalid("hysteria: server hello refused"));
+                        }
+                        self.hello_done = true;
+                    }
+                    Ok(_) => {}
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backend
+// ---------------------------------------------------------------------------
+
+/// Which UDP-level obfuscation the server configured (`-[DLWHysteriaSession
+/// setup]`'s flag decisions).
+struct ObfsCfg {
+    key: Vec<u8>,
+    salamander: bool,
+    wechat: bool,
+}
+
+impl ObfsCfg {
+    fn build(&self, v2: bool) -> Box<dyn quic::DatagramObfs> {
+        Box::new(HyObfs {
+            key: self.key.clone(),
+            // `flags & 0x400` (the v2 marker) selects 8-byte salt + BLAKE2b.
+            salamander: self.salamander && v2,
+            wechat: self.wechat,
+            sn: 0,
+        })
+    }
+}
+
+struct Cfg {
+    v2: bool,
+    host: String,
+    port: u16,
+    sni: String,
+    cert: String,
+    alpn: String,
+    password: String,
+    /// `upmbps`/`downmbps` run through `hy_conv_bandwidth` — the wire strings.
+    up_bps: String,
+    down_bps: String,
+    ua: String,
+    keepalive: u64,
+    /// Congestion selector — "auto" -> BBR, a rate -> brutal-style pacing.
+    cc: String,
+    obfs: Option<ObfsCfg>,
+    name: &'static str,
+}
+
+pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    let v2 = srv.kind.eq_ignore_ascii_case("Hysteria2");
+    let sni = if !srv.sni.is_empty() {
+        srv.sni.clone()
+    } else if !srv.peer.is_empty() {
+        srv.peer.clone()
+    } else {
+        srv.host.clone()
+    };
+    let obfs = {
+        let has_param = !srv.obfs_param.is_empty();
+        let (salt, wechat) = (
+            srv.obfs.eq_ignore_ascii_case("xplus") || srv.obfs.eq_ignore_ascii_case("salamander"),
+            srv.proto.eq_ignore_ascii_case("wechat-video"),
+        );
+        if !salt && !wechat {
+            None
+        } else {
+            Some(ObfsCfg {
+                key: if has_param {
+                    srv.obfs_param.clone().into_bytes()
+                } else {
+                    Vec::new()
+                },
+                salamander: srv.obfs.eq_ignore_ascii_case("salamander"),
+                wechat,
+            })
+        }
+    };
+    Ok(Box::new(Hysteria {
+        cfg: Arc::new(Cfg {
+            v2,
+            host: srv.host.clone(),
+            port: srv.port,
+            sni,
+            cert: srv.cert.clone(),
+            alpn: srv.alpn.clone(),
+            password: srv.password.clone(),
+            up_bps: conv_bandwidth(&srv.upmbps),
+            down_bps: conv_bandwidth(&srv.downmbps),
+            ua: "Shadowrocket/2.0 (iOS)".into(),
+            keepalive: if srv.keepalive < 5 { 30 } else { srv.keepalive },
+            // The binary picks BBR when `upmbps == "auto"` else its custom
+            // brutal pacer — quinn has no brutal controller, so BBR always.
+            cc: "bbr".into(),
+            obfs,
+            name: if v2 { "hysteria2" } else { "hysteria" },
+        }),
+    }))
+}
+
+impl Backend for Hysteria {
+    fn name(&self) -> &str {
+        self.cfg.name
+    }
+
+    /// TCP: fresh session, then the version's request on a bidi stream.
+    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        let (host, port) = target
+            .rsplit_once(':')
+            .ok_or_else(|| invalid(format!("hysteria: bad target {target:?}")))?;
+        let port: u16 = port.parse().map_err(|_| invalid("hysteria: bad port"))?;
+        let mut s = Session::connect(&self.cfg, false)?;
+        let sid =
+            s.q.open_bidi()
+                .ok_or_else(|| invalid("hysteria: no bidi stream available"))?;
+        let req = if self.cfg.v2 {
+            v2_tcp_request(&addr_bytes(host, port))
+        } else {
+            v1_tcp_request(host, port)
+        };
+        let mut off = 0;
+        while off < req.len() {
+            off += s.q.stream_write(sid, &req[off..])?;
+        }
+        // The response handshake is parsed incrementally before payload.
+        let mut buf = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let used = loop {
+            s.pump()?;
+            let mut tmp = [0u8; 8192];
+            match s.q.stream_read(sid, &mut tmp) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "hysteria: stream closed in handshake",
+                    ))
+                }
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+            let res = if self.cfg.v2 {
+                match v2_parse_response(&buf) {
+                    Ok(u) => u.map(|used| (0u32, used)),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                match v1_parse_response(&buf) {
+                    Ok(u) => u,
+                    Err(e) => return Err(e),
+                }
+            };
+            match res {
+                Some((sess, used)) => {
+                    if !self.cfg.v2 {
+                        s.session_id = sess;
+                    }
+                    break used;
+                }
+                None => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "hysteria: stream response timed out",
+                ));
+            }
+            s.q.poll_wait(Duration::from_millis(50))?;
+        };
+        buf.drain(..used);
+        Ok(Box::new(HyStream {
+            sess: Arc::new(Mutex::new(s)),
+            id: sid,
+            leftover: buf,
+            fin_sent: false,
+        }))
+    }
+
+    fn udp_capable(&self) -> bool {
+        true
+    }
+
+    /// UDP: fresh session + session id, then QUIC DATAGRAMs.
+    fn dial_udp(
+        &self,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let mut s = Session::connect(&self.cfg, true)?;
+        if self.cfg.v2 {
+            let codec = V2Codec::new(s.session_id, addr_bytes(host, port));
+            Ok(Box::new(HyUdp {
+                sess: Arc::new(Mutex::new(s)),
+                v2: Some(codec),
+                v1: None,
+                ctrl: None,
+            }))
+        } else {
+            // v1: the request rides a *bidi stream* — `[01][hostlen=0:2BE]
+            // [port=0:2BE]` (PacketTunnel sends no hint address) — and the
+            // response `[ok][sessId:4BE][msgLen:2BE][msg]` assigns the session
+            // id. The stream must stay open for the session's lifetime.
+            let ctrl = s
+                .q
+                .open_bidi()
+                .ok_or_else(|| invalid("hysteria: no bidi stream credit for the udp request"))?;
+            s.q.stream_write(ctrl, &[0x01, 0x00, 0x00, 0x00, 0x00])?;
+            let mut codec = V1Codec::new(0, host.to_string(), port);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut buf = Vec::new();
+            let mut done = false;
+            while !done {
+                s.pump()?;
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match s.q.stream_read(ctrl, &mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if let Some((sess, used)) = v1_parse_response(&buf)? {
+                    let _ = used;
+                    codec.set_session(sess);
+                    s.session_id = sess;
+                    done = true;
+                }
+                if done {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "hysteria: udp session assignment timed out",
+                    ));
+                }
+                s.q.poll_wait(Duration::from_millis(50))?;
+            }
+            Ok(Box::new(HyUdp {
+                sess: Arc::new(Mutex::new(s)),
+                v2: None,
+                v1: Some(codec),
+                ctrl: Some(ctrl),
+            }))
+        }
+    }
+}
+
+/// `Backend` impl marker — the concrete type behind `dyn Backend`.
+struct Hysteria {
+    cfg: Arc<Cfg>,
+}
+
+/// The TCP channel — one bidi stream on the session.
+struct HyStream {
+    sess: Arc<Mutex<Session>>,
+    id: StreamId,
+    /// Response bytes past the handshake — already-read payload.
+    leftover: Vec<u8>,
+    fin_sent: bool,
+}
+
+impl Read for HyStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.leftover.is_empty() {
+            let n = self.leftover.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.leftover[..n]);
+            self.leftover.drain(..n);
+            return Ok(n);
+        }
+        let mut s = self.sess.lock().expect("hysteria session");
+        if let Some(e) = s.dead.take() {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
+        }
+        s.pump()?;
+        s.q.stream_read(self.id, buf)
+    }
+}
+
+impl Write for HyStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut s = self.sess.lock().expect("hysteria session");
+        if let Some(e) = s.dead.take() {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
+        }
+        if self.fin_sent {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "hysteria: FIN sent",
+            ));
+        }
+        s.pump()?;
+        s.q.stream_write(self.id, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sess.lock().expect("hysteria session").pump()
+    }
+}
+
+impl Stream for HyStream {
+    fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(HyStream {
+            sess: Arc::clone(&self.sess),
+            id: self.id,
+            leftover: self.leftover.clone(),
+            fin_sent: self.fin_sent,
+        }))
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        let mut s = self.sess.lock().expect("hysteria session");
+        s.q.stream_finish(self.id)
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.sess.lock().expect("hysteria session").q.poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        self.sess.lock().expect("hysteria session").q.wants_write()
+    }
+}
+
+/// The UDP channel — QUIC DATAGRAMs through the version's codec.
+struct HyUdp {
+    sess: Arc<Mutex<Session>>,
+    v2: Option<V2Codec>,
+    v1: Option<V1Codec>,
+    /// The v1 control stream — spec: it must stay open while the session
+    /// lives; closing it terminates the UDP session.
+    ctrl: Option<StreamId>,
+}
+
+impl Datagrams for HyUdp {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut s = self.sess.lock().expect("hysteria session");
+        if let Some(e) = s.dead.take() {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
+        }
+        s.pump()?;
+        let frames = if let Some(c) = self.v2.as_mut() {
+            c.encode(data)
+        } else if let Some(c) = self.v1.as_mut() {
+            c.encode(data)
+        } else {
+            return Err(invalid("hysteria: udp channel uninitialised"));
+        };
+        for f in frames {
+            s.q.send_datagram(&f)?;
+        }
+        Ok(())
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut s = self.sess.lock().expect("hysteria session");
+        if let Some(e) = s.dead.take() {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
+        }
+        s.pump()?;
+        // Feed datagrams through the codec; deliver complete payloads.
+        while let Some(d) = s.q.recv_datagram() {
+            if let Some(c) = self.v2.as_mut() {
+                c.feed(&d);
+            } else if let Some(c) = self.v1.as_mut() {
+                c.feed(&d);
+            }
+        }
+        let ready = if let Some(c) = self.v2.as_mut() {
+            c.inbound.pop_front()
+        } else if let Some(c) = self.v1.as_mut() {
+            c.inbound.pop_front()
+        } else {
+            None
+        };
+        match ready {
+            Some(payload) => {
+                let n = payload.len().min(buf.len());
+                buf[..n].copy_from_slice(&payload[..n]);
+                Ok(n)
+            }
+            None if s.dead.is_some() => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                s.dead.take().unwrap_or_default(),
+            )),
+            None => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "hysteria: no datagram",
+            )),
+        }
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.sess.lock().expect("hysteria session").q.poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        self.sess.lock().expect("hysteria session").q.wants_write()
+    }
+}
+
+impl Drop for HyUdp {
+    /// Closing the v1 control stream signals the session's termination.
+    fn drop(&mut self) {
+        if let Some(ctrl) = self.ctrl {
+            if let Ok(mut s) = self.sess.lock() {
+                let _ = s.q.stream_finish(ctrl);
+                let _ = s.q.pump();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quic::DatagramObfs;
+
+    fn srv(kind: &str) -> Server {
+        Server {
+            kind: kind.into(),
+            host: "127.0.0.1".into(),
+            port: 443,
+            password: "pw".into(),
+            ..Default::default()
+        }
+    }
+
+    /// `[varint 0x401][varint addrlen]["host:port"][varint padlen][pad]` —
+    /// the head + lengths parse back; padding is random so only the frame is
+    /// asserted.
+    #[test]
+    fn v2_tcp_request_layout() {
+        let addr = addr_bytes("example.com", 443);
+        let req = v2_tcp_request(&addr);
+        let (id, n1) = h3::get_varint(&req).unwrap();
+        assert_eq!(id, 0x401);
+        let (alen, n2) = h3::get_varint(&req[n1..]).unwrap();
+        assert_eq!(alen as usize, addr.len());
+        let aend = n1 + n2 + addr.len();
+        assert_eq!(&req[n1 + n2..aend], &addr[..]);
+        let (plen, n3) = h3::get_varint(&req[aend..]).unwrap();
+        assert!((64..=511).contains(&plen));
+        assert_eq!(req.len(), aend + n3 + plen as usize);
+    }
+
+    #[test]
+    fn v1_tcp_request_layout() {
+        let req = v1_tcp_request("example.com", 443);
+        assert_eq!(req[0], 0x00);
+        let hlen = u16::from_be_bytes([req[1], req[2]]) as usize;
+        assert_eq!(hlen, 11);
+        assert_eq!(&req[3..14], b"example.com");
+        assert_eq!(&req[14..16], &443u16.to_be_bytes());
+    }
+
+    #[test]
+    fn v2_response_parse_ok_then_payload() {
+        // `[0x00][varint msglen=0][varint padlen=2][pad]` + payload byte.
+        let resp = [0x00, 0x00, 0x02, 0xAA, 0xBB, 0xCC];
+        assert_eq!(v2_parse_response(&resp).unwrap(), Some(5));
+    }
+
+    #[test]
+    fn v2_response_parse_refusal() {
+        // status 1 + msg "no".
+        let resp = [0x01, 0x02, b'n', b'o', 0x00];
+        let e = v2_parse_response(&resp).unwrap_err();
+        assert!(e.to_string().contains("status 1"));
+    }
+
+    #[test]
+    fn v2_response_incremental() {
+        // Truncated prefix — None until the whole response arrives.
+        let full = [0x00, 0x40, 0x00]; // status 0, varint msglen=0? no: 0x40 needs 2nd byte
+        assert!(v2_parse_response(&full[..2]).unwrap().is_none());
+        // `[status 0][msglen 2-byte varint = 1][msg][padlen 0]`
+        let r = [0x00, 0x40, 0x01, b'x', 0x00];
+        assert_eq!(v2_parse_response(&r).unwrap(), Some(5));
+    }
+
+    #[test]
+    fn v1_response_assigns_session() {
+        // `[ok=1][sessid 0x11223344][msglen 2]["hi"]`
+        let r = [0x01, 0x11, 0x22, 0x33, 0x44, 0x00, 0x02, b'h', b'i'];
+        assert_eq!(v1_parse_response(&r).unwrap(), Some((0x11223344, 9)));
+        assert!(v1_parse_response(&[0x00]).is_err());
+        assert!(v1_parse_response(&r[..4]).unwrap().is_none());
+    }
+
+    #[test]
+    fn v2_udp_round_trip() {
+        let mut enc = V2Codec::new(0xDEADBEEF, addr_bytes("10.0.0.1", 53));
+        let mut dec = V2Codec::new(0xDEADBEEF, addr_bytes("10.0.0.1", 53));
+        let payload = b"hello hysteria";
+        for pkt in enc.encode(payload) {
+            dec.feed(&pkt);
+        }
+        assert_eq!(dec.inbound.pop_front().unwrap(), payload.to_vec());
+    }
+
+    #[test]
+    fn v2_udp_fragments_and_reassembles() {
+        let mut enc = V2Codec::new(7, addr_bytes("example.com", 443));
+        let mut dec = V2Codec::new(7, addr_bytes("example.com", 443));
+        let payload = vec![0xABu8; 3000];
+        let frames = enc.encode(&payload);
+        assert!(frames.len() > 1);
+        assert!(frames.iter().all(|f| f.len() <= 1160));
+        // Out of order delivery reassembles in index order.
+        for f in frames.iter().rev() {
+            dec.feed(f);
+        }
+        assert_eq!(dec.inbound.pop_front().unwrap(), payload);
+    }
+
+    #[test]
+    fn v2_udp_rejects_wrong_session() {
+        let mut dec = V2Codec::new(7, addr_bytes("a", 1));
+        let mut enc = V2Codec::new(8, addr_bytes("a", 1));
+        for f in enc.encode(b"x") {
+            dec.feed(&f);
+        }
+        assert!(dec.inbound.is_empty());
+        // Too-short and frag_count<=frag_id drop silently.
+        dec.feed(&[0, 0, 0, 7, 0, 1, 3, 1, 0]); // fragid 3 > count 1 -> drop
+        assert!(dec.inbound.is_empty());
+    }
+
+    #[test]
+    fn v1_udp_round_trip() {
+        let mut enc = V1Codec::new(0x55, "example.com".into(), 443);
+        let mut dec = V1Codec::new(0x55, "example.com".into(), 443);
+        let payload = vec![7u8; 2500];
+        for f in enc.encode(&payload) {
+            assert!(f.len() <= 1160);
+            dec.feed(&f);
+        }
+        assert_eq!(dec.inbound.pop_front().unwrap(), payload);
+    }
+
+    #[test]
+    fn obfs_salamander_round_trip() {
+        let mut w = HyObfs {
+            key: b"secret".to_vec(),
+            salamander: true,
+            wechat: false,
+            sn: 0,
+        };
+        let mut r = HyObfs {
+            key: b"secret".to_vec(),
+            salamander: true,
+            wechat: false,
+            sn: 0,
+        };
+        let mut pkt = b"quic payload bytes".to_vec();
+        w.wrap(&mut pkt);
+        assert!(r.unwrap(&mut pkt));
+        assert_eq!(pkt, b"quic payload bytes");
+    }
+
+    #[test]
+    fn obfs_wechat_prefix_and_xplus() {
+        let mut w = HyObfs {
+            key: b"k".to_vec(),
+            salamander: false,
+            wechat: true,
+            sn: 0,
+        };
+        let mut r = HyObfs {
+            key: b"k".to_vec(),
+            salamander: false,
+            wechat: true,
+            sn: 0,
+        };
+        let mut pkt = b"data".to_vec();
+        w.wrap(&mut pkt);
+        // `[08 A1][sn:4BE=0][18 10 F5 00][22 30][30][salt:16][xored]`
+        assert_eq!(&pkt[..2], &[0x08, 0xA1]);
+        assert_eq!(&pkt[6..13], &[0x18, 0x10, 0xF5, 0x00, 0x22, 0x30, 0x30]);
+        assert!(r.unwrap(&mut pkt));
+        assert_eq!(pkt, b"data");
+    }
+
+    #[test]
+    fn bandwidth_conversion() {
+        assert_eq!(conv_bandwidth(""), "auto");
+        assert_eq!(conv_bandwidth("0"), "auto");
+        assert_eq!(conv_bandwidth("100"), "12500000"); // 100 Mbps in B/s
+        assert_eq!(conv_bandwidth("10m"), "1250000");
+        assert_eq!(conv_bandwidth("1g"), "125000000");
+        assert_eq!(conv_bandwidth("500k"), "62500");
+        assert_eq!(conv_bandwidth("8000b"), "1000"); // bits -> bytes
+    }
+
+    #[test]
+    fn registry_builds_both_versions() {
+        assert!(new(&srv("Hysteria")).is_ok());
+        assert!(new(&srv("Hysteria2")).is_ok());
+        let b = new(&srv("Hysteria2")).unwrap();
+        assert_eq!(b.name(), "hysteria2");
+        assert!(b.udp_capable());
+    }
+
+    /// Live leg: sing-box serves Hysteria2 — TCP CONNECT through the node.
+    /// Run by interop.sh with SHADOWCORE_HY2_* env vars.
+    #[test]
+    #[ignore]
+    fn hysteria2_reaches_the_origin_through_a_node() {
+        let port: u16 = std::env::var("SHADOWCORE_HY2_PORT")
+            .unwrap_or_else(|_| "14433".into())
+            .parse()
+            .unwrap();
+        let password = std::env::var("SHADOWCORE_HY2_PASSWORD").unwrap_or_else(|_| "hy2-pw".into());
+        let cert = std::env::var("SHADOWCORE_HY2_CERT")
+            .unwrap_or_else(|_| "core/artifacts/hy2-ca.der".into());
+        let target =
+            std::env::var("SHADOWCORE_HY2_TARGET").unwrap_or_else(|_| "127.0.0.1:18080".into());
+        let srv = Server {
+            kind: "Hysteria2".into(),
+            host: "127.0.0.1".into(),
+            port,
+            password,
+            sni: std::env::var("SHADOWCORE_HY2_SNI").unwrap_or_else(|_| "shadowcore.test".into()),
+            cert,
+            obfs: std::env::var("SHADOWCORE_HY2_OBFS").unwrap_or_default(),
+            obfs_param: std::env::var("SHADOWCORE_HY2_OBFSPW").unwrap_or_default(),
+            ..Default::default()
+        };
+        let backend = new(&srv).unwrap();
+        let mut conn = backend.dial(&target).expect("dial");
+        conn.write_all(b"GET /origin-marker HTTP/1.0\r\n\r\n")
+            .unwrap();
+        let mut resp = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match conn.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    resp.extend_from_slice(&tmp[..n]);
+                    if resp.windows(20).any(|w| w == b"SHADOWCORE-ORIGIN-OK") {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() > deadline {
+                        panic!("hysteria2: no response within the deadline");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("hysteria2 read: {e}"),
+            }
+            if Instant::now() > deadline {
+                panic!("hysteria2: no response within the deadline");
+            }
+        }
+        assert!(resp.windows(20).any(|w| w == b"SHADOWCORE-ORIGIN-OK"));
+    }
+
+    fn v1_server() -> Server {
+        let port: u16 = std::env::var("SHADOWCORE_HY1_PORT")
+            .unwrap_or_else(|_| "14434".into())
+            .parse()
+            .unwrap();
+        Server {
+            kind: "Hysteria".into(),
+            host: "127.0.0.1".into(),
+            port,
+            password: std::env::var("SHADOWCORE_HY1_PASSWORD").unwrap_or_else(|_| "hy1-pw".into()),
+            sni: std::env::var("SHADOWCORE_HY1_SNI").unwrap_or_else(|_| "shadowcore.test".into()),
+            cert: std::env::var("SHADOWCORE_HY1_CERT")
+                .unwrap_or_else(|_| "core/artifacts/hy2/ca.der".into()),
+            obfs: std::env::var("SHADOWCORE_HY1_OBFS").unwrap_or_default(),
+            obfs_param: std::env::var("SHADOWCORE_HY1_OBFSPW").unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
+    /// Live leg: sing-box serves Hysteria v1 — binary hello + TCP target.
+    #[test]
+    #[ignore]
+    fn hysteria1_reaches_the_origin_through_a_node() {
+        let srv = v1_server();
+        let target =
+            std::env::var("SHADOWCORE_HY1_TARGET").unwrap_or_else(|_| "127.0.0.1:18080".into());
+        let backend = new(&srv).unwrap();
+        let mut conn = backend.dial(&target).expect("dial");
+        conn.write_all(b"GET /origin-marker HTTP/1.0\r\n\r\n")
+            .unwrap();
+        let mut resp = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match conn.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    resp.extend_from_slice(&tmp[..n]);
+                    if resp.windows(20).any(|w| w == b"SHADOWCORE-ORIGIN-OK") {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() > deadline {
+                        panic!("hysteria v1: no response within the deadline");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("hysteria v1 read: {e}"),
+            }
+            if Instant::now() > deadline {
+                panic!("hysteria v1: no response within the deadline");
+            }
+        }
+        assert!(resp.windows(20).any(|w| w == b"SHADOWCORE-ORIGIN-OK"));
+    }
+
+    /// Live leg: sing-box serves Hysteria v1 — UDP associate + echo.
+    #[test]
+    #[ignore]
+    fn hysteria1_carries_a_datagram_both_ways_through_a_node() {
+        let srv = v1_server();
+        let echo: u16 = std::env::var("SHADOWCORE_HY1_ECHO")
+            .unwrap_or_else(|_| "15353".into())
+            .parse()
+            .unwrap();
+        let backend = new(&srv).unwrap();
+        let mut udp = backend
+            .dial_udp("127.0.0.1", echo, 0, false)
+            .expect("dial_udp");
+        udp.send(b"hy1-echo-payload").unwrap();
+        let mut buf = [0u8; 2048];
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match udp.recv(&mut buf) {
+                Ok(n) => {
+                    assert_eq!(&buf[..n], b"hy1-echo-payload");
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() > deadline {
+                        panic!("hysteria v1: no datagram within the deadline");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("hysteria v1 recv: {e}"),
+            }
+        }
+    }
+
+    /// Live leg: sing-box serves Hysteria2 — UDP datagram through the node.
+    #[test]
+    #[ignore]
+    fn hysteria2_carries_a_datagram_both_ways_through_a_node() {
+        let port: u16 = std::env::var("SHADOWCORE_HY2_PORT")
+            .unwrap_or_else(|_| "14433".into())
+            .parse()
+            .unwrap();
+        let password = std::env::var("SHADOWCORE_HY2_PASSWORD").unwrap_or_else(|_| "hy2-pw".into());
+        let cert = std::env::var("SHADOWCORE_HY2_CERT")
+            .unwrap_or_else(|_| "core/artifacts/hy2-ca.der".into());
+        let echo: u16 = std::env::var("SHADOWCORE_HY2_ECHO")
+            .unwrap_or_else(|_| "15353".into())
+            .parse()
+            .unwrap();
+        let srv = Server {
+            kind: "Hysteria2".into(),
+            host: "127.0.0.1".into(),
+            port,
+            password,
+            sni: std::env::var("SHADOWCORE_HY2_SNI").unwrap_or_else(|_| "shadowcore.test".into()),
+            cert,
+            obfs: std::env::var("SHADOWCORE_HY2_OBFS").unwrap_or_default(),
+            obfs_param: std::env::var("SHADOWCORE_HY2_OBFSPW").unwrap_or_default(),
+            ..Default::default()
+        };
+        let backend = new(&srv).unwrap();
+        let mut udp = backend
+            .dial_udp("127.0.0.1", echo, 0, false)
+            .expect("dial_udp");
+        // QUIC DATAGRAMs are unreliable by design — a packet that overtakes
+        // the server's session setup is dropped like any lost datagram, so
+        // the leg resends the payload on a timer (as a real app would).
+        udp.send(b"hy2-echo-payload").unwrap();
+        let mut buf = [0u8; 2048];
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut resend = Instant::now() + Duration::from_millis(600);
+        loop {
+            match udp.recv(&mut buf) {
+                Ok(n) => {
+                    assert_eq!(&buf[..n], b"hy2-echo-payload");
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() > deadline {
+                        panic!("hysteria2: no datagram within the deadline");
+                    }
+                    if Instant::now() > resend {
+                        udp.send(b"hy2-echo-payload").unwrap();
+                        resend = Instant::now() + Duration::from_millis(600);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("hysteria2 recv: {e}"),
+            }
+        }
+    }
+}

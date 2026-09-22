@@ -4,8 +4,12 @@
 //! stay fast, in the spec's own terms:
 //!
 //! - `tag = (writeGeneration << 32) | length` on every write handed to the
-//!   remote, with the generation guarding against a torn write and both the
-//!   length and the generation range-checked before the tag is built.
+//!   remote. The generation is an epoch, not a per-write counter: every write
+//!   in the same epoch shares the tag's high bits, and the epoch advances only
+//!   when `discard_pending_socket_writes` invalidates the outstanding writes
+//!   of a torn-down remote — the asynchronous `didWriteDataWithTag:` callback
+//!   contract the original encodes. Both the length and the generation are
+//!   range-checked before the tag is built.
 //! - `pendingLength` accounting: bytes the remote did not accept are retained
 //!   (as a shared reference, not a copy) and retried before anything newer,
 //!   and a full pending buffer raises backpressure instead of growing.
@@ -83,7 +87,9 @@ pub fn ack_chunks(n: u32) -> Vec<u32> {
 
 pub struct Stream {
     flags: u32,
-    /// Write generation, mixed into every remote write tag.
+    /// Write epoch, mixed into every remote write tag's high half. Advances
+    /// only in `discard_pending_socket_writes`, so late completions from a
+    /// discarded remote can be told apart from current writes.
     gen: u32,
     /// Remote-bound tail the sink would not accept last time.
     pending: Option<(Buf, usize)>,
@@ -183,15 +189,14 @@ impl Stream {
     /// Returns the write tag on acceptance, `None` when the stream is busy
     /// (the caller must queue the data and retry), or an error when the write
     /// tore the stream down. The tag is `(generation << 32) | length`, and an
-    /// ambiguous tag is refused before it is built.
+    /// ambiguous tag is refused before it is built. Accepting the write does
+    /// not advance the epoch: every tag in an epoch carries the same high
+    /// bits until `discard_pending_socket_writes` invalidates them.
     pub fn write_to_remote(
         &mut self,
         data: &Buf,
         sink: &mut dyn Write,
     ) -> std::io::Result<Option<u64>> {
-        if self.is(flags::PENDING_FULL) {
-            return Ok(None);
-        }
         if data.len() > MAX_TAG_LEN || self.gen & GEN_OVERFLOW != 0 {
             // The length or the generation no longer fits the tag: refuse
             // rather than hand the peer an ambiguous write.
@@ -214,36 +219,70 @@ impl Stream {
             return Ok(None);
         }
 
-        let n = sink.write(data.as_slice())?;
-        if n < data.len() {
-            // Retain the tail by reference: no copy of the packet is made.
-            self.pending = Some((data.share(), n));
-            self.pending_len = data.len() - n;
-            if self.pending_len > HIGH_WATER {
-                self.set(flags::PENDING_FULL);
+        match sink.write(data.as_slice()) {
+            Ok(n) => {
+                if n < data.len() {
+                    // Retain the tail by reference: no copy of the packet is made.
+                    self.pending = Some((data.share(), n));
+                    self.pending_len = data.len() - n;
+                    if self.pending_len > HIGH_WATER {
+                        self.set(flags::PENDING_FULL);
+                    }
+                }
             }
-        } else {
-            self.gen = self.gen.wrapping_add(1);
+            // A socket that takes nothing right now is not an error: the block
+            // is retained whole and the tag still reports the accepted write.
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                self.pending = Some((data.share(), 0));
+                self.pending_len = data.len();
+                if data.len() > HIGH_WATER {
+                    self.set(flags::PENDING_FULL);
+                }
+            }
+            Err(e) => return Err(e),
         }
         Ok(Some(tag))
     }
 
     /// Retry the retained remote-bound tail; returns the bytes drained.
+    ///
+    /// A refused retry keeps the buffer and its cursor: the bytes were already
+    /// accepted from the caller, so they stay this layer's responsibility until
+    /// the sink takes them. WouldBlock and Interrupted report `Ok(0)`.
     pub fn flush_pending(&mut self, sink: &mut dyn Write) -> std::io::Result<usize> {
         let Some((buf, off)) = self.pending.take() else {
             return Ok(0);
         };
         self.pending_len = 0;
         let total = buf.len();
-        let n = sink.write(&buf.as_slice()[off..])?;
-        if off + n < total {
-            self.pending = Some((buf, off + n));
-            self.pending_len = total - off - n;
-            self.set(flags::PENDING_FULL);
-        } else {
-            self.clear(flags::PENDING_FULL);
+        match sink.write(&buf.as_slice()[off..]) {
+            Ok(n) => {
+                if off + n < total {
+                    self.pending = Some((buf, off + n));
+                    self.pending_len = total - off - n;
+                    self.set(flags::PENDING_FULL);
+                } else {
+                    self.clear(flags::PENDING_FULL);
+                }
+                Ok(n)
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                self.pending = Some((buf, off));
+                self.pending_len = total - off;
+                Ok(0)
+            }
+            Err(e) => {
+                self.pending = Some((buf, off));
+                self.pending_len = total - off;
+                Err(e)
+            }
         }
-        Ok(n)
     }
 
     /// Bytes the remote refused, if any.
@@ -253,32 +292,87 @@ impl Stream {
             .map(|(buf, off)| &buf.as_slice()[*off..])
     }
 
+    /// `discardPendingSocketWrites`: the remote side is going away, so the
+    /// retained tail is dropped and the write epoch advances once, making
+    /// every tag already handed out stale. This is the only place the epoch
+    /// moves; an epoch that reaches the tag's guard bit finishes the stream,
+    /// matching the original's close on generation overflow. Once the guard
+    /// bit is set the epoch stops moving, so a repeated discard is inert.
+    pub fn discard_pending_socket_writes(&mut self) {
+        self.pending = None;
+        self.pending_len = 0;
+        self.clear(flags::PENDING_FULL);
+        if self.gen & GEN_OVERFLOW == 0 {
+            self.gen = self.gen.wrapping_add(1);
+            if self.gen & GEN_OVERFLOW != 0 {
+                self.set(flags::FINISHING);
+            }
+        }
+    }
+
     // ---- remote -> client (remainWriteData) -------------------------------
 
     /// Hand remote data to the client socket.
     ///
     /// A previous partial write is flushed first, exactly as
     /// `sendToClientWithBytes:` does with `remainWriteData`, so the client
-    /// never sees the tail of one packet after the head of the next.
+    /// never sees the tail of one packet after the head of the next. If that
+    /// tail is still held after the retry the call reports WouldBlock and the
+    /// caller keeps its data - writing now would let newer bytes pass the tail.
     pub fn write_to_client(&mut self, data: &Buf, sink: &mut dyn Write) -> std::io::Result<usize> {
         self.flush_remain(sink)?;
-        let n = sink.write(data.as_slice())?;
-        if n < data.len() {
-            self.remain = Some((data.share(), n));
+        if self.remain.is_some() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
         }
-        Ok(n)
+        match sink.write(data.as_slice()) {
+            Ok(n) => {
+                if n < data.len() {
+                    self.remain = Some((data.share(), n));
+                }
+                Ok(n)
+            }
+            // Nothing accepted: the block is retained whole rather than put
+            // back on the caller, matching appendRemainBytes queuing behind
+            // the tail.
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                self.remain = Some((data.share(), 0));
+                Ok(0)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Flush the retained client-bound tail; returns the bytes drained.
+    ///
+    /// Same retention contract as `flush_pending`: a refused or interrupted
+    /// retry puts the buffer and cursor back, never losing or reordering them.
     pub fn flush_remain(&mut self, sink: &mut dyn Write) -> std::io::Result<usize> {
         let Some((buf, off)) = self.remain.take() else {
             return Ok(0);
         };
-        let n = sink.write(&buf.as_slice()[off..])?;
-        if off + n < buf.len() {
-            self.remain = Some((buf, off + n));
+        let total = buf.len();
+        match sink.write(&buf.as_slice()[off..]) {
+            Ok(n) => {
+                if off + n < total {
+                    self.remain = Some((buf, off + n));
+                }
+                Ok(n)
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                self.remain = Some((buf, off));
+                Ok(0)
+            }
+            Err(e) => {
+                self.remain = Some((buf, off));
+                Err(e)
+            }
         }
-        Ok(n)
     }
 
     /// Bytes the client socket refused, if any.
@@ -356,8 +450,11 @@ impl Stream {
     // ---- teardown ---------------------------------------------------------
 
     /// The spec's close(): settle what is outstanding, then either release now
-    /// or set FINISHING so the tail can drain before release.
+    /// or set FINISHING so the tail can drain before release. The remote-bound
+    /// writes are discarded first, as the original does, so late completions
+    /// against them cannot be mistaken for current-epoch traffic.
     pub fn close(&mut self) -> CloseAction {
+        self.discard_pending_socket_writes();
         if self.deferred_ack > 0 {
             self.note_acked(self.deferred_ack);
             return CloseAction::Release;
@@ -408,7 +505,120 @@ mod tests {
         assert_eq!(tag >> 32, 0, "first write is generation 0");
         assert_eq!(tag & 0xffff_ffff, 5);
         assert_eq!(sink, b"hello");
-        assert_eq!(s.generation(), 1, "a clean write advances the generation");
+        assert_eq!(
+            s.generation(),
+            0,
+            "a clean write stays in the same epoch; only discard advances it"
+        );
+    }
+
+    /// The epoch is not a sequence number: every write the remote accepts in
+    /// one epoch carries the same high tag bits, so several outstanding writes
+    /// are indistinguishable until a discard invalidates them together.
+    #[test]
+    fn writes_in_one_epoch_share_the_tag_high_bits() {
+        let pool = Pool::new(4, 64);
+        let mut s = Stream::new();
+        let mut sink = Vec::new();
+        let a = buf_of(&pool, b"aa");
+        let b = buf_of(&pool, b"bbb");
+        let c = buf_of(&pool, b"c");
+        let t1 = s.write_to_remote(&a, &mut sink).unwrap().unwrap();
+        let t2 = s.write_to_remote(&b, &mut sink).unwrap().unwrap();
+        let t3 = s.write_to_remote(&c, &mut sink).unwrap().unwrap();
+        assert_eq!(t1 >> 32, 0);
+        assert_eq!(t1 >> 32, t2 >> 32);
+        assert_eq!(t2 >> 32, t3 >> 32);
+        assert_eq!(t1 & 0xffff_ffff, 2);
+        assert_eq!(t2 & 0xffff_ffff, 3);
+        assert_eq!(t3 & 0xffff_ffff, 1);
+        assert_eq!(s.generation(), 0, "three clean writes, still epoch 0");
+    }
+
+    /// A partial write and the flush that drains its tail live in the same
+    /// epoch as the writes around them.
+    #[test]
+    fn partial_flush_next_write_keeps_the_epoch() {
+        let pool = Pool::new(4, 64);
+        let mut s = Stream::new();
+        let mut sink = Trickle {
+            limit: 3,
+            written: Vec::new(),
+        };
+        let first = buf_of(&pool, b"hello");
+        let t1 = s.write_to_remote(&first, &mut sink).unwrap().unwrap();
+        assert!(s.pending_tail().is_some());
+        sink.limit = usize::MAX;
+        s.flush_pending(&mut sink).unwrap();
+        let second = buf_of(&pool, b"XY");
+        let t2 = s.write_to_remote(&second, &mut sink).unwrap().unwrap();
+        assert_eq!(t1 >> 32, t2 >> 32, "drain and rewrite stay in the epoch");
+        assert_eq!(s.generation(), 0);
+        assert_eq!(sink.written, b"helloXY");
+    }
+
+    /// Discarding abandons the retained tail, moves the epoch exactly once,
+    /// and makes every tag from the old epoch stale — the contract the
+    /// original's didWriteDataWithTag: epoch check encodes.
+    #[test]
+    fn discard_invalidates_outstanding_tags_once() {
+        let pool = Pool::new(4, 64);
+        let mut s = Stream::new();
+        let mut sink = Trickle {
+            limit: 2,
+            written: Vec::new(),
+        };
+        let a = buf_of(&pool, b"abcdef");
+        let old = s.write_to_remote(&a, &mut sink).unwrap().unwrap();
+        assert_eq!(s.pending_len(), 4);
+        s.set(flags::PENDING_FULL);
+
+        s.discard_pending_socket_writes();
+        assert_eq!(s.generation(), 1, "one discard, one epoch step");
+        assert_eq!(s.pending_len(), 0);
+        assert_eq!(s.pending_tail(), None);
+        assert!(!s.is(flags::PENDING_FULL));
+
+        // The next write belongs to the new epoch; the old tag no longer
+        // matches it, which is how late completions are recognised as stale.
+        let b = buf_of(&pool, b"n");
+        let new = s.write_to_remote(&b, &mut sink).unwrap().unwrap();
+        assert_eq!(new >> 32, 1);
+        assert_ne!(old >> 32, s.generation() as u64);
+
+        // Each discard steps the epoch once - no more, no less.
+        s.discard_pending_socket_writes();
+        assert_eq!(s.generation(), 2);
+    }
+
+    /// The guard bit is reached only through discards, never through ordinary
+    /// writes: a stream at the epoch's edge still writes normally, and the
+    /// discard that overflows it finishes the stream and freezes the epoch.
+    #[test]
+    fn overflow_comes_only_from_discard() {
+        let pool = Pool::new(4, 64);
+        let mut s = Stream::new();
+        let mut sink = Vec::new();
+        s.gen = GEN_OVERFLOW - 1;
+
+        // A complete write at the epoch's edge does not push it over.
+        let b = buf_of(&pool, b"hi");
+        let tag = s.write_to_remote(&b, &mut sink).unwrap().unwrap();
+        assert_eq!(tag >> 32, (GEN_OVERFLOW - 1) as u64);
+        assert_eq!(s.generation(), GEN_OVERFLOW - 1);
+        assert!(!s.is(flags::FINISHING));
+
+        // The discard that reaches the guard bit finishes the stream.
+        s.discard_pending_socket_writes();
+        assert_eq!(s.generation(), GEN_OVERFLOW);
+        assert!(s.is(flags::FINISHING));
+
+        // From here the epoch is frozen: further discards are inert and new
+        // writes are refused rather than given an ambiguous tag.
+        s.discard_pending_socket_writes();
+        assert_eq!(s.generation(), GEN_OVERFLOW);
+        let c = buf_of(&pool, b"x");
+        assert!(s.write_to_remote(&c, &mut sink).is_err());
     }
 
     #[test]
@@ -444,14 +654,19 @@ mod tests {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
                 Err(std::io::ErrorKind::WouldBlock.into())
             }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
 
         let pool = Pool::new(4, 64);
         let original = buf_of(&pool, b"abcdef");
         let newer = buf_of(&pool, b"NEW");
         let mut s = Stream::new();
-        let mut remote = Trickle { limit: 2, written: Vec::new() };
+        let mut remote = Trickle {
+            limit: 2,
+            written: Vec::new(),
+        };
         s.write_to_remote(&original, &mut remote).unwrap();
         assert_eq!(s.flush_pending(&mut Blocked).unwrap(), 0);
         assert_eq!(s.pending_tail(), Some(&b"cdef"[..]));
@@ -461,24 +676,113 @@ mod tests {
         s.write_to_remote(&newer, &mut remote).unwrap();
         assert_eq!(remote.written, b"abcdefNEW");
 
-        let mut client = Trickle { limit: 2, written: Vec::new() };
+        let mut client = Trickle {
+            limit: 2,
+            written: Vec::new(),
+        };
         s.write_to_client(&original, &mut client).unwrap();
         assert_eq!(s.flush_remain(&mut Blocked).unwrap(), 0);
         assert_eq!(s.remain_tail(), Some(&b"cdef"[..]));
-        assert_eq!(s.write_to_client(&newer, &mut Blocked).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            s.write_to_client(&newer, &mut Blocked).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         client.limit = usize::MAX;
         s.write_to_client(&newer, &mut client).unwrap();
         assert_eq!(client.written, b"abcdefNEW");
+    }
+
+    /// Interrupted is WouldBlock's quieter twin: the retry must keep the tail
+    /// in place rather than dropping or skipping it.
+    #[test]
+    fn interrupted_retries_preserve_the_tail() {
+        struct Flaky;
+        impl Write for Flaky {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::Interrupted.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let pool = Pool::new(4, 64);
+        let original = buf_of(&pool, b"abcdef");
+        let mut s = Stream::new();
+        let mut sink = Trickle {
+            limit: 2,
+            written: Vec::new(),
+        };
+        s.write_to_remote(&original, &mut sink).unwrap();
+        // An interrupted retry reports zero progress and loses nothing.
+        assert_eq!(s.flush_pending(&mut Flaky).unwrap(), 0);
+        assert_eq!(s.pending_tail(), Some(&b"cdef"[..]));
+        // Same contract on the client-bound tail.
+        let mut client = Trickle {
+            limit: 2,
+            written: Vec::new(),
+        };
+        s.write_to_client(&original, &mut client).unwrap();
+        assert_eq!(s.flush_remain(&mut Flaky).unwrap(), 0);
+        assert_eq!(s.remain_tail(), Some(&b"cdef"[..]));
+    }
+
+    /// F02/F03: refusal is not a one-off state to survive once - a stalled
+    /// socket refuses many passes in a row, and the tail plus its cursor
+    /// must be exactly as the first refusal left it, then recover in order.
+    #[test]
+    fn repeated_refusals_then_recovery_keep_byte_order() {
+        struct Blocked;
+        impl Write for Blocked {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let pool = Pool::new(4, 64);
+        let original = buf_of(&pool, b"abcdef");
+        let newer = buf_of(&pool, b"TAIL");
+        let mut s = Stream::new();
+        let mut sink = Trickle {
+            limit: 2,
+            written: Vec::new(),
+        };
+        s.write_to_remote(&original, &mut sink).unwrap();
+        assert_eq!(sink.written, b"ab" as &[u8]);
+        // Five consecutive refusals: each reports zero progress and leaves
+        // the retained tail and its cursor untouched.
+        for _ in 0..5 {
+            assert_eq!(s.flush_pending(&mut Blocked).unwrap(), 0);
+            assert_eq!(s.pending_tail(), Some(&b"cdef"[..]));
+            assert_eq!(s.pending_len(), 4);
+        }
+        // New data still cannot overtake the retained tail.
+        assert!(s.write_to_remote(&newer, &mut Blocked).unwrap().is_none());
+        // Recovery: the tail lands first, then the newer block, in order.
+        sink.limit = usize::MAX;
+        s.write_to_remote(&newer, &mut sink).unwrap();
+        assert_eq!(sink.written, b"abcdefTAIL" as &[u8]);
+        assert_eq!(s.pending_tail(), None);
     }
 
     #[test]
     fn a_partial_client_retry_cannot_overwrite_the_previous_tail() {
         let pool = Pool::new(4, 64);
         let mut s = Stream::new();
-        let mut client = Trickle { limit: 1, written: Vec::new() };
-        s.write_to_client(&buf_of(&pool, b"abcd"), &mut client).unwrap();
+        let mut client = Trickle {
+            limit: 1,
+            written: Vec::new(),
+        };
+        s.write_to_client(&buf_of(&pool, b"abcd"), &mut client)
+            .unwrap();
         let newer = buf_of(&pool, b"NEW");
-        assert_eq!(s.write_to_client(&newer, &mut client).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            s.write_to_client(&newer, &mut client).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         assert_eq!(client.written, b"ab");
         assert_eq!(s.remain_tail(), Some(&b"cd"[..]));
         client.limit = usize::MAX;

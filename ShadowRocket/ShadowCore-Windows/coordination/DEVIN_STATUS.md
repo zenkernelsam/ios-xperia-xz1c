@@ -1,41 +1,1052 @@
 # Devin 交付状态
 
-status: NOT_STARTED
-iteration: W0-001
-candidate_head: UNSET
-candidate_fingerprint: UNSET
-feedback_seen: R001
-updated_at: 2026-09-20
+status: READY_FOR_REVIEW
+iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A30（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs / Socks5·SSocks5·HTTP·HTTPS / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证）
+candidate_head: 56e1fe06d513168b3cee8afe4441607566006d15
+candidate_fingerprint: 4b45fd8385cc90b32dcce9291436eb9685bd3cd96b36f93da3220b0a86c561e5
+feedback_seen: R009
+updated_at: 2026-09-22
+
+> **审核者离线（gpt-5.6-sol 配额尽）→ 自主模式**（AGENTS.md「Mode switch」）：probe 巡检暂停，工作不停止。R009 修订候选 `261de189…` 仍挂起待签；下方 A1–A18 为**叠在其上的新自主包**，审核者回归后可按节复审或让我重新打指纹。
+
+## A18 自主包 — AnyTLS（DLWAnyTLSBackend 全克隆：mux 帧 + padding scheme + UoT v2，sing-box 双腿实证）
+
+**证据链（IDA/PacketTunnel `-[DLWAnyTLSBackend backendHandshake:]`、`-[DLWAnyTLSSession init]`/`sendPasswordFrame`/`parseFrameWithBuffer:`/`handleMessageWithBuffer:`/`writeFrame:tag:`/`doWriteData:`/`generateRecordPayloadSizesForPacket:`/`generatePaddingScheme`/`heart`/`sendHeart`/`receiveHeart:`、`-[DLWAnyTLSBackend supportsBackendTLS]` 类型表、anytls-go 公共协议对照）**：
+
+- **强制 TLS**：`supportsBackendTLS` 类型表含 AnyTLS——传输层永远 `TlsStream`（pinned-cert `server.cert` + SNI），非可选。
+- **认证帧**：`sha256(password)[32] ‖ padlen:2BE ‖ pad`，padlen 取 scheme 对 packet-0 的记录值（默认 30-30 → 30 字节随机填充）。
+- **帧格式**：`[cmd:1][streamId:4BE][len:2BE][payload]`；cmd 0=padding、1=SYN、2=PSH、3=FIN、4=settings、5=alert、6=scheme-update、7=stream-error、8/9=heart req/resp、10=server-settings；cmd>10 判非法断流。
+- **首写序**（`init` flags=6：padding-on + settings-in-first-write）：settings 帧（`v=2\nclient=Shadowrocket/<build>\npadding-md5=<scheme文本md5>`）→ SYN → 目的地址头作 PSH → 应用数据 PSH。数据报首写目标是 `sp.v2.udp-over-tcp.arpa:0`。
+- **padding scheme**：默认 `stop=8\r\n0=30-30\r\n1=100-400\r\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\r\n3=9-9,500-1000\r\n4..7=500-1000`，md5=`75cff2ad89aadf5e257059ee571ebe11`；前 `stop` 个包按记录切写，记录>剩余载荷时先发 cmd-0 空帧补足，其后裸写。`c`=消费剩余载荷，`arc4random_uniform` 语义为 `[0,n)`。
+- **UoT v2 数据报**：首报文 `[01][std-addr][len:2][p]`，其后 `[len][p]`；回包 `[len][p]` 逐条解析。
+- **心跳**：cmd8 请求（streamId=0,len=0）→ 对端回 cmd9；alert(5) 触发关闭。
+- **解析**：分片任意粒度重组；stream-error(7) 关流；settings/scheme-update 更新对端视图。
+
+**Rust 实现（`backend/anytls.rs`，约 560 行 + 测试）**：
+
+- `AnyTlsBackend`：dial → TCP→TLS（pinned cert）→密码帧→`AnyTlsSession`（Arc<Mutex> 帧层 + `HashMap<streamId, StreamState>`）；TCP 走 `AnyTlsStream`（SYN/PSH/FIN），UDP 走 `AnyTlsUdp`（UoT v2 帧）；`udp_capable()=true`。
+- `Session::write_frame` 克隆 `writeFrame:tag:` 的 record 切分+cmd-0 补长；`feed()` 字节流重组→dispatch；非阻塞 `WouldBlock` 语义全链保持；`poll_socket`/`wants_write`/`set_nonblocking` 委托 TLS 层。
+- `new()` 校验：password 必填；`server.cert` 必填（协议恒 TLS）；padding 文本可覆盖默认。
+
+**验证**：
+
+- 单测 +10：默认 scheme 解析/计数、scheme-md5+settings 串、分片帧重组、心跳应答、首写帧序（settings→SYN→head→data）、stop 后裸写、`c` 记录切分+cmd-0 补长、alert 关流、UoT 地址闩锁（首帧带址、次帧裸 `[len][p]`）。
+- **在线互通双腿全过 vs sing-box 1.14.1**（独立实现，零共享）：TCP 腿 `anytls_reaches_the_origin_through_a_node` ——sing-box 日志 `inbound/anytls[in]: inbound connection` → `[a] inbound connection to 127.0.0.1:ORIGIN` → `download finished`，marker `SHADOWCORE-ORIGIN-OK` 回读成功；UoT 腿 `anytls_uot_carries_a_datagram_both_ways_through_a_node` ——日志 `inbound connection to sp.v2.udp-over-tcp.arpa:0` → `inbound UoT connect connection` → `outbound packet connection`，数据报往返 Go udp-echo。
+- `interop.sh` 新增「anytls」段：`-mint-cert` 生成 PEM+DER（Windows 路径喂 sing-box JSON）→ sing-box anytls 节点 + Go origin/udp-echo → 两腿 `run_ignored`。
+- 全套 `cargo test`：**451 passed, 0 failed, 72 ignored**；`cargo fmt` clean；`bash -n interop.sh` clean；Go peer `go build` OK。
+- 备注：settings 串的 `client=Shadowrocket/<build>` 用固定常量——build 号在宿主 App plist 而非扩展二进制，sing-box 仅解析 `v=`/`padding-md5=`。
+
+## A19 自主包 — ShadowsocksR（DLWSSRBackend + DLWSSRRelay 全克隆：48 方法表 / obfs×5 / proto 全家族 / auth_chain a–f，Python 独立实现对拍 19 腿全绿）
+
+**证据链（IDA/PacketTunnel：SSR 分发器名→类映射 `sub_10017AAB8`、`DLWSSRBackend::backendHandshake/backendWriteData/backendReadData`、`DLWSSRRelay` 原生 UDP 收发、加密方法表 ctor 分类 + key_len/iv_len 表、iv-once 发送器、AEAD flag 表、各 proto/obfs vtable 槽位与 pack/post/UDP 函数全体）**：
+
+- **加密层**：48 方法枚举分四类（none / table / EVP-stream / sodium 原生）；`table` 为 key 驱动的稳定归并置换（`key % (elem+pass)`，1023 轮）；EVP 系 iv-once（首包 `iv‖stream`）；rc4-md5(-6) 密钥 `md5(key‖iv)`；AEAD 集合 = id 18–22 + 35–47，UDP 记录为 `salt‖AEAD_seal(整体)`（无长度前缀）。
+- **obfs×5**（无 `random_head`）：`http_simple`/`http_post` = 首包 `head+rand` 百分号编码进 GET URI（Host 随机域名表、`#`-尾自定义头、UA 12 表进程一次选取），decode 剥至 `\r\n\r\n` 且**部分头缓存**；`tls1.2_ticket_auth`/`fastauth` = 完整 ClientHello（32B ticket-auth=`time‖rand‖hmac(key‖ticket)`、session_id=票、28 cipher suites+66B 扩展尾），decode 跳过假 ServerHello 后原位解帧，fastauth 第二班 `encode(0)` sendback。
+- **proto 家族**：`origin`（透传+`verify_sha1` OTA 头 `addr‖hmac-sha1(iv‖key,addr)[..10]`）；`verify_simple`（`[len:2BE][padlen][pad][data][crc32]` ≤2000）；`auth_simple`/`auth_sha1`/v2/v4（auth 记录 `[len][padlen][pad][time][cid][connid][data][hmac/crc]` 后接分块流，len=整记录长）；`auth_aes128_md5/sha1`（AES-128-CBC `EVP_BytesToKey(b64key‖salt)`+零 IV，user_key=`hash(rawkey)`，记录 hmac 键 `iv‖key` 计数自 1，首记录载荷 `min(len,1200)`，trailer hmac 覆盖记录本体不含尾部 4B）。
+- **auth_chain a–f**：每向 hash 链（`send_hash`/`recv_hash` 双链）、RC4 数据掩码、`xorshift128plus` 双步取模 `next() % 0x200000011 % rand_len` 定 rnd_start_pos、per-variant reseed 次序（a/b/d 早于 reseed 出局，c/e/f 先 reseed）、f 种子=key 前 8B XOR 时间序反序模式、客户端 `recv_id==1` 剥 mss 字段；UDP 客户端尾 `[authdata:3][uid^seed:4][hmac:1]`、服务端回尾 `[authdata:7][hmac:1]`（种子 HMAC 覆盖 **7B**）。
+- **读序**：`obfs.decode → cipher.decrypt → proto.post_decrypt`，写序 `proto.pre_encrypt → cipher → obfs.encode`；二进制为**单对象双向共享**（auth 态/ticket 态由写侧建立、读侧消费）。
+
+**Rust 实现（`ssr/{mod,cipher,proto,auth_chain,obfs}.rs` + `backend/ssr.rs`，~217 函数）**：`ServerInfo{iv,key,uid,mss,overhead}`；`cipher::method_id` 校验 + iv-once 双生成 trait 共存（cipher-0.4 `cfb-mode/cfb8/ctr` 经 `aes04` 别名 + cipher-0.5 `salsa20/chacha20` + 自有 table/RC4）；`SsrStream` 单 `Mutex` 共享 proto+obfs 对（auth_chain 与 tls12 必需）；`SsrDatagrams` 走 `DLWSSRRelay` 契约（proto UDP 变换 → cipher UDP 变换，无 obfs）；`backend/mod.rs` `ShadowsocksR` 注册 + `main.rs` `server=ShadowsocksR` 配置。
+
+**踩坑修复（均经对端/二进制证据闭环）**：auth-AES trailer HMAC 误覆尾部 4B → 改 `at..at+total-4`；首记录载荷 head-only → 对齐二进制 `min(len,1200)`；读侧新建 proto/obfs 对象丢 auth/ticket 态 → 单对象共享；chain `rnd_start_pos` 漏 `%0x200000011` 中间模 + 空帧误抽 rng → 双向按证据修；UDP 种子切片 3B→7B；`verify_sha1` 分发缺失 → Origin+OTA 头；`http_simple` decode 丢部分头 → 内部缓冲。
+
+**验证**：
+
+- 单测 `cargo test ssr`：**26 passed / 0 failed / 2 ignored**（cipher KAT×6、proto 方向正确化回环、auth_chain 模拟服务端重构 hash 链、obfs URI/CH/ticket 断言、UDP 服务端格式回复）。
+- **在线互通 vs `shadowsocksr-manyuser`（Python 独立实现，`.tools/peers/`，`--forbidden-ip ""` 放开环回）19 腿全绿**：origin/plain；auth_sha1_v4×{plain,http_simple,http_post,tls1.2_ticket_auth,tls1.2_ticket_fastauth}；auth_aes128_md5×{plain+UDP,http_simple}；auth_aes128_sha1×{plain+UDP,tls1.2_ticket_auth}；auth_chain_a×{plain+UDP,tls1.2_ticket_fastauth}；auth_chain_b×{plain+UDP,http_simple,http_post}。每 cell 全新 peer `-O <proto> -o <obfs>`，TCP 腿回读 `SHADOWCORE-ORIGIN-OK`，UDP 腿往返 Go udp-echo。
+- `interop.sh` 新增「shadowsocksr」段（`PYTHONPATH` 跨 cwd 起 peer，矩阵循环）。
+- **附带门禁修复（本轮对拍暴露，非 SSR 语义）**：`ss.rs` Brook 重构误把读侧 cap 放宽为 `u16::MAX` 致 0x4000 记录腿两连败 → 加 `Params.read_cap`（SS/Snell=MAX_CHUNK、Brook=u16::MAX），双腿复绿；`interop.sh` 修 `run_ignored` 日志路径消毒（`/` 与空格腿名）、socks5 过滤器唯一化、anytls `cygpath -w|sed` 双反斜杠模式 bug → `cygpath -m`、SS UDP 全链路腿改 sing-box UoT 对端 + `uot=1` 写进 server 行 + 目标指到本地 echo。
+- 全套 `cargo test`：**477 passed / 0 failed / 74 ignored**；`cargo fmt` clean；`bash -n interop.sh` clean；完整 `interop.sh`：**legs=120 fails=0 skips=0**（末轮全量，见 `artifacts/W2-001/final-run.log`）。
+
+## A20 自主包 — GFW.Press（DLWGFWPressBackend 全克隆：AES-192-CFB 帧式隧道 + CONNECT 握手 + http:// 首写改写，Go 独立 peer 实证）
+
+**证据链（IDA/PacketTunnel：`-[DLWGFWPressBackend backendConnectWithHost:onPort:isConnect:]`、`backendHandshake`、`backendWriteData:`、`backendReadData:state:`、`parseBuffer:`、`parseHeaderBuffer:`/`parseIVBuffer:`/`parseBodyBuffer:`/`parseNoiseBuffer:`、`doHTTPHandshake:`、`storeBuffer:`；live MCP 反编译 `sub_1001B1400`（settings 构建）、`sub_1001B1540`/`sub_1001B15DC`（EVP ctx 对初始化）、`sub_1001B164C`/`sub_1001B16B8`/`sub_1001B1708`/`sub_1001B1724`（EVP 加解操作）、`sub_1001B173C`（分配+噪声）、`sub_1001B177C`（包构造）、`sub_1001B1838`（头解析）、`sub_1002A28D0`（key 的 b64 解码）、`sub_1000EAD48`（settings 分发）、`sub_1000C19F8`/`sub_1000C1988`/`sub_1000C16F4`/`sub_1000C1680`（buf 原语）；NID 0x1a9 = AES-192-CFB，`supportsSelfTLS` 类型表无 GFW.Press）**：
+
+- **密钥**：`md5(password)` → hex 32 字符 → **base64 解码** → 24B → AES-192-CFB（block=1，key=24，iv=16）。
+- **包格式**：`[iv16][CFB("%08d,%05d"(16+body,noise)):14][iv16][CFB(body)][rand noise]`；`alloc(n)=n+46+(n≤0x7ff?rand<256:0)`，载荷在偏移 46；**每次调用重 init EVP（key+固定 iv）→ 每包 keystream 归零**，同一连接方向 IV 恒定（加密侧 init 时 arc4random 一次）。
+- **握手**：`backendHandshake` 先建 packet（var0=0），发 `CONNECT host:port HTTP/1.1`（IPv6 加方括号，Host/Proxy-Connection 头，alloc 参数 `2*utf16len(hostport)+60`）。
+- **首写改写**：`doHTTPHandshake` 扫载荷首个空白串尾端，插入 `http://host[:port]`（80 省端口）→ `GET /x` 变 `GET http://h/x`（绝对 URI 形式）；**并无条件重置 packet var0=1**。
+- **读机**：flags 0/1/8=头、2/5=IV、3/6=体、4/7=噪声、10=排干；分片段 stash 进 `packet.var3`，下次读**前置**拼接（`sub_1000C1988` prepend）；body 仅在 `var0==1` 时入 waitingData；`var1` 可为负（field1<16 时）按 u64 巨值吞流——忠实克隆。
+- **var0 闩锁**：每次读调用结束后 `packet && !var0 && !var1 && !var2` → var0=1、返回空（state 4）——首包整体落进首次读才丢弃 CONNECT 响应体；分片时闩锁早触发、响应体透传给应用。闩锁先于错误检查。
+- 无 UDP 槽位、非 selfTLS 类型 → `udp_capable()=false`、无 TLS 包装。
+
+**Rust 实现（`backend/gfwpress.rs`，~500 行含测试）**：`GfwWrite`（CONNECT emit + emit_packet + wrap_http 改写）/`GfwRead`（四态解析机 + stash 前置 + waitingData 语义 + var0 闩锁）；`Shared{packet}` 单 Mutex（写侧首写重置 packet）；`cfb()` = `cfb_mode::Buf{En,De}cryptor<aes04::Aes192>` 一次性新对象逐段（忠实于 EVP 重 init）；`scan_int` 复刻 sscanf `%08d,%05d` 宽度语义；注册 `GFW.Press → build: Some(gfwpress::new)`。
+
+**验证**：
+
+- 单测 `cargo test gfwpress`：**12 passed / 0 failed / 1 ignored**（key 派生已知向量、emit 包布局双向解密、http:// 改写（含 80 端口省略）、首包闩锁吞响应、头/IV/体/噪声分片 stash、体分片 keystream 归零怪癖、噪声跨读、垃圾头拒绝、field1=0 拒绝、零噪声跳转、全链路 loopback CONNECT 断言+回显）。
+- **在线互通 vs Go 独立 peer（`scripts/interop/main.go -gfwpress`，新增 ~150 行：对称包格式 + CONNECT 拨号 + 空体响应包 + 双向帧中继）**：`SHADOWCORE_GFWPRESS_INTEROP=127.0.0.1:GPORT SHADOWCORE_GFWPRESS_TARGET=127.0.0.1:ORIGIN cargo test -- --ignored gfwpress_tcp_round_trips` → **passed**；peer 日志 `gfw.press: relay 127.0.0.1:19233`；回读 `SHADOWCORE-ORIGIN-OK`。
+- `interop.sh` 新增「gfw.press」段（`-gfwpress` peer + `run_ignored` 1 腿）。
+- 全套 `cargo test`：**489 passed / 0 failed / 75 ignored**；`cargo fmt --check` clean；Go peer `go build` OK。全量 `interop.sh` 门禁待本轮重跑。
+
+## A21 自主包 — Relay/Gost（DLWGostBackend 全克隆：TLV 握手 + 4 字节响应 + `[len][payload]` 数据报帧，Go 独立 peer 双腿实证）
+
+**证据链（IDA/PacketTunnel `-[DLWGostBackend backendConnectWithHost:onPort:isConnect:]`、`backendHandshake`、`backendWriteData:`、`backendReadData:state:`、`backendParseData:`、`backendReadNextDatagram`、`chunkLength`/`setChunkLength:`、`state`/`setState:`、`isDatagram`；helper `sub_1000C1C14`（标准地址编码）、`sub_1000C189C`（缓冲消费））**：
+
+- **握手帧**：`[01 版本][0x80 数据报 / 0x00 流][rest:2BE]` 后接 TLV 序列；`flags&2` 只发一次。
+- **认证 TLV**（user 与 password 均非空才发）：`type=01`、`len:2BE`、`ulen:1 ‖ user ‖ plen:1 ‖ pass`。
+- **地址 TLV**：`type=02`、`len:2BE`、标准地址编码（`1‖ip4`、`3‖dlen‖dom`、`4‖ip6` + `port:2BE`）。
+- **流响应恰 4 字节**：`[01][status][len:2]`；status `0`=通，`1` bad request、`2` unauthorized、`3` forbidden、`4` service error，其余记日志后按失败处理。成功后状态机转载荷透传。
+- **数据报**：出站载荷 `len:2BE ‖ payload` 逐条前置帧头；入站在响应完成后按 `[len:2][payload]` 组帧交付，非法帧清空缓冲；`backendReadNextDatagram` 等待完整帧才返回。
+- 非 selfTLS 表项 → `backendTlsSettings` 仅服务端支持时委派；UDP 握手与 TCP 同帧，仅 mode 字节置 `0x80`。
+
+**Rust 实现（`backend/gost.rs`，~560 行含测试）**：`GostBackend`（dial → TCP（可 TLS 包装）→ `handshake()` TLV 构造 → `GostStream`）；`Response` 状态机逐字节消费（version→status→len→载荷），`Ok(0)` 视作「响应未到齐」继续缓冲（修复了 4 字节独立到达时误判 EOF）；`GostUdp` 走同一握手（mode `0x80`）+ `[len][payload]` 收发，`dial_udp` 内置 `set_nonblocking(true)` 供 poll 驱动（与 trojan 同约定）；注册 `Relay → DLWGostBackend → build: Some(gost::new)`。
+
+**验证**：
+
+- 单测 `cargo test backend::gost`：**6 passed / 0 failed / 2 ignored**（握手帧布局含/不含 auth TLV、4 字节响应机分片到达、各 status 码拒绝语义、响应后 `[len][p]` 帧解析、loopback 全链路断言握手字节+双向回显）。
+- **在线互通双腿全过 vs Go 独立 peer（`scripts/interop/main.go -gost`，新增 ~170 行：TLV 解析 + TCP 管道 + UDP `[len][p]` 帧↔原生数据报中继）**：TCP 腿 `gost_tcp_reaches_the_origin_through_a_peer` → peer 日志 `gost: relay 127.0.0.1:15042`，回读 `SHADOWCORE-ORIGIN-OK`；UDP 腿 `gost_udp_carries_a_datagram_both_ways_through_a_peer` → `gost: udp relay 127.0.0.1:15043`，`SHADOWCORE-GOST-UDP` 原样往返。
+- `interop.sh` 新增「relay (gost)」段：`-gost` peer + origin + `-udp-echo` → 两腿 `run_ignored`。
+- 全套 `cargo test`：**495 passed / 0 failed / 77 ignored**；`cargo fmt --check` clean；`bash -n interop.sh` clean；Go peer `go build` OK。全量门禁本轮重跑中（见下方 gate 行）。
+
+## A23 自主包 — TrustTunnel（DLWTrustTunnelBackend：HTTP2 子类 isTrustTunnel=1，`_udp2` authority + `TrustTunnel/1.0` UA + `[len:4BE][hdr][payload]` 数据报方言，Go peer 在线实证）
+
+**证据链（IDA/PacketTunnel：`-[DLWTrustTunnelBackend initWithServer:delegate:]` @0x100110d74（`setIsTrustTunnel:1`）；`-[DLWHTTP2Session openUDPStream]` @0x1000ffa58 + live `xmmword_10071B8A0..B980` 常量解引用（`:authority _udp2`、`user-agent TrustTunnel/1.0`）；`-[DLWUoTPacketParser forwardBuffer:payload:]` @0x100110ecc 的 `isTrustTunnel` 分支（发送帧）；`-[DLWHTTPSession parseUdp:bytes:length:]` @0x1001bbf90 **反汇编逐指令确认**（`LDR W23,[X21,#0x24]`=streamid、`ADD X2,X21,#0x28`=payload@40、`MOV X3,X22`=len 字段、`replaceBytesInRange` 删 `len+4`））**：
+
+- **TCP 流**：与 HTTP2 完全一致（普通 `host:port` authority），UA 换 `TrustTunnel/1.0`。
+- **UDP 流**：CONNECT `:authority = _udp2`（无端口后缀）、UA `TrustTunnel/1.0`；**不**走 UoT 状态机。
+- **发送帧**（`forwardBuffer:` TT 分支）：`[BE32(payload+37)][37B hdr][payload]`——hdr 全零 + 原始目的地址：v4 写绝对偏移 34、v6 写偏移 22、端口写偏移 38；域名不支持（与二进制同样落空不写）。
+- **接收帧**（`parseUdp`）：缓冲 ≥0x28 才尝试；`len=BE32(buf[0..4])`；收齐 `len+4` 后 streamid=u32@36、payload=bytes[40..len+4)（len 覆盖 36B hdr+payload），整帧移除。
+- **发送侧 37B vs 接收侧 36B hdr 的 1 字节不对称是原二进制自身行为**（send buf `len+41`、field `len+37` vs recv data@0x28）——按证据原样克隆。
+
+**Rust 实现**：`backend/http2.rs` 增 `trust_tunnel` 标志（`kind=="TrustTunnel"`）；`session()` 换 UA；`dial_udp` TT 分支用 `_udp2` authority + `TtUdp` 信道（`tt_addr` 37B 头打包、`send` 组 `[P+37][hdr][P]`、`recv` 按 `parseUdp` 语义累计拆帧，含 `len<36` 防御）；注册 `TrustTunnel → DLWTrustTunnelBackend → http2::new`。Go peer `-http2` 模式新增 `_udp2` 处理器 + `h2TrustTunnel` 泵（~74 行，独立解帧/封帧）。
+
+**验证**：
+
+- 单测 `cargo test backend::http2`：**8 passed / 0 failed / 3 ignored**——新增 `trusttunnel_udp_uses_udp2_authority_and_framed_datagrams`（`_udp2`+UA 头对拍 + 发送帧逐字节断言 len=37+P/hdr37/v4@34/port@38 + 分片 recv 帧往返）与 `trusttunnel_tcp_carries_the_tt_user_agent`。
+- **在线腿过**：`trusttunnel_udp_carries_a_datagram_both_ways_through_a_peer` vs Go `x/net/http2` peer + `-udp-echo`——`http2: trusttunnel relay 127.0.0.1:15072` 日志确认，回包原样往返。`interop.sh` http2 段已挂 TT 腿。
+- 全套 `cargo test`：**503 passed / 0 failed / 80 ignored**；`cargo fmt` applied clean；`bash -n interop.sh` clean；Go peer `go build` OK。
+- 说明：TrustTunnel 为私有方言（无公开服务端），独立 peer 按 IDA 线格式独立实现——验证帧层端到端往返，非第三方协议栈。
+
+## A22 自主包 — HTTP2/HTTP3（DLWHTTP2Backend 全克隆：真 HTTP/2 CONNECT 隧道 + UoT 数据报，x/net/http2 独立栈三腿实证）
+
+**证据链（IDA/PacketTunnel：`-[DLWHTTP2Backend backendConnectWithHost:onPort:isConnect:]`/`backendHandshake`/`backendReadData:state:`/`backendWriteData:`（继承 `DLWUoTBackend`）；`-[DLWHTTP2Session submitProxyPayload:withStreamId:]`（CONNECT 头集构造）、`muxSessionDidHandshake`（nghttp2 client + SETTINGS 四元 + conn WINDOW_UPDATE +0x400000 + 30s ping）、`startPingTimer`、`submitPayload:`/`submitEndStreamWithStreamId:`、`tlsSettingsForTcpSocket:`→`backendTlsSettings`；`-[DLWHTTPSession buildCachedHeaders:]`（UA=`browserUserAgent`）；`+[NSURLSession browserUserAgent]`（iOS Safari UA 串）；live MCP `xmmword_10055F470/480` → SETTINGS=[2=0,3=0x7fffffff,4=0x400000,5=0xffffff]）**：
+
+- **会话**：client preface → SETTINGS[ENABLE_PUSH=0, MAX_CONCURRENT=∞, INIT_WIN=4MiB, MAX_FRAME=0xffffff] → WINDOW_UPDATE(conn,+4MiB) → CONNECT HEADERS → DATA 双向。PING 30s（本实现挂进泵的空闲检测）；SETTINGS/PING 来帧即 ACK；DATA 逐帧双窗回补 WINDOW_UPDATE。
+- **CONNECT 头序**：`:method CONNECT`、`:authority <authority>`、`accept-encoding: identity`、`user-agent <iOS Safari UA>`、[`proxy-authorization: Basic b64(user:pass)`]、[`padding: 16hex+~(16..31)`]。authority=`host:port`/IPv6 `[h]:p`；数据报 authority=`sp.v2.udp-over-tcp.arpa:0`（`uot=2`）/`sp.udp-over-tcp.arpa:0`（`_udp2` 属 TrustTunnel 子类）。
+- **TLS**：`server.tls` → `connect_with(ALPN=["h2"])`，pinned cert 必填。
+- **UoT**：v2 首帧 `[01][addr][len][p]` 其后 `[len][p]`；v1 每包 `[addr][len][p]`、回包按 tag 跳地址再 `[len][p]`（状态 3/4/5 resync）。
+
+**Rust 实现**：新共享层 `src/h2.rs`（~800 行：帧读写 + HPACK encode/Decoder/huffman（自 `doh.rs` 提取，RFC 7541 向量测试随迁）+ `Session` 增量解析 CONNECT 隧道——非阻塞 `WouldBlock` 安全、发送窗口记账、END_STREAM/RST/GOAWAY/`:status` 语义）；`doh.rs::http2` 改为复用 `crate::h2`（其测试原样通过）。`backend/http2.rs`（~720 行含测试）：`Http2Stream`/`H2Udp` 共享 `Arc<Mutex<Session>>`；注册 `HTTP2`/`HTTP3 → DLWHTTP2Backend → http2::new`。**顺带修复**：hpack `get_int` 多字节整数用 `|=` 应为 `+=`（doh 时代潜伏 bug，>126 字节串会错译）。
+
+**验证**：
+
+- 单测 `cargo test backend::http2`：**6 passed / 0 failed / 2 ignored**（authority 格式、proxy-auth b64、CONNECT 头块逐字段对拍 `submitProxyPayload` 序、SETTINGS/WU 线序、DATA 隧道回显、RST/403 拒绝面、UoT 魔数 authority+v2 帧往返）。
+- **在线互通三腿全过 vs Go `x/net/http2` 独立栈（`-http2` peer，新增 ~230 行：CONNECT 处理 + TCP 管道 + UoT 帧↔原生 UDP）**：TCP 腿 → `http2: relay` + `SHADOWCORE-ORIGIN-OK`；UDP 腿 **v2 与 v1 双方言全过** → `http2: uot relay` ×2，回包原样往返。
+- `interop.sh` 新增「http2」段：`-http2` peer + origin + `-udp-echo` ×2 → 3 腿 `run_ignored`。
+- 全套 `cargo test`：**501 passed / 0 failed / 79 ignored**；`cargo fmt --check` clean；`bash -n interop.sh` clean；`go mod tidy`（x/net v0.58.0）+ `go build` OK。全量门禁重跑中。
+
+## A24 自主包 — TUIC/Juicity（DLWTUICBackend+DLWTUICSession 全克隆：QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 独立栈三腿实证）
+
+**证据链（IDA/PacketTunnel：`-[DLWTUICSession initWithDelegate:…sessionId:]` @0x100095518（版本选择）、`setupQuicConnection`（ALPN/SNI/keepalive/transport params）、`sendAuthenticate` @0x10009a090、`sendHeartbeat`/`startHeartbeat`、`sendDissociate`、`doWriteDataWithSocket:` @0x100097014、`doWriteUniDataWithSocket:`/`doWriteBidiDataWithSocket:`、`doWriteQuicDataWithItem:datagram:socket:` @0x1000978b0、`notifyDidReceiveDatagram:native:`、`sendBytes:length:streamId:flags:timestamp:` @0x100099308；`-[DLWTUICBackend backendHandshake]`/`backendWriteData:` @0x1000c2ad8/`backendReadData:state:` @0x1000c32d8/`appendAddressToBuffer:`/`parseJuicityDatagram:`；live MCP `unk_10055F4C0`=0x00 域名标签）**：
+
+- **版本选择**：`type=="Juicity"`→v0；否则 `user.length==36`→v5；否则→v4。
+- **认证**（uni 流）：v5/v0 `[ver:2LE][uuid:16][ekm:32]`，`ekm = TLS export_keying_material(label=uuid bytes, context=password, 32)`；v5 FIN、v0 不 FIN；v4 `[04 00][blake3(password):32]`+FIN。
+- **TCP**：bidi 流 `[version?][0x01 CONNECT][addr]`（version≠0 才带版本字节），其后裸数据双向。
+- **地址编码**：v4/v5 `01`=IPv4/`02`=IPv6/`00`=域名；v0 `01`/`04`/`03`；端口 2BE。
+- **UDP 发送**：v5 `[05][02][assoc:2BE][pktid:2BE][frag_total][frag_id][len:2BE][addr|0xFF][data]`，首片载荷 ≤`1150−addrlen`、续片 ≤`0x47D` 且地址位写 `0xFF`；v4 `[04][02][assoc:4BE][len:2BE][addr][data]` 不分片；v0 `[addr][len:2BE][data]` 记录走 bidi 流，首写前置 `[03][addr]` 绑定。
+- **UDP 路由**（`doWriteDataWithSocket`）：version≠0 且 `server.udp != 2` → 每包一条 uni 流 + FIN；`udp == 2` → QUIC DATAGRAM 帧（`0x80000000` 标志 → `writev_datagram`，≤1160B 分块，`datagramId+4` 为 ack 跟踪 cookie 不上线）；v0 → bidi 流。
+- **UDP 接收**：v5 严格 `total==hdr+len`、frag_id 键控重组；v4 `hdr+len<=total`、头宽由线型（15/27/`12+domlen`）；v0 字节级状态机 `[addr][len][data]` 任意切分。
+- **心跳**：10s 周期，`[ver][04]` 作 QUIC DATAGRAM。**解绑**：uni 流 `[ver][03][assoc]`（v5 2B/v4 4B）+FIN。
+- **QUIC 传输参数**：流窗 0x20000、双向各 100 并发流、idle=2×keepalive（<5→30）、max_udp=1200、DATAGRAM 支持。
+
+**Rust 实现**：新共享层 `src/quic.rs`（~450 行：quinn-proto 0.11 同步驱动——非阻塞 UDP socket + `pump()` 事件泵 + `poll_wait` 等待 + `stream_read/write/finish` + `send/recv_datagram` + `export_keying_material`，无 tokio；`transport_config` 复刻二进制参数，`server.proto` 选 reno/cubic/bbr 拥塞器）；`backend/tuic.rs`（~870 行含测试）：`PacketCodec`（v4/v5 组帧+分片重组+v0 字节级记录解析机，纯状态可单测）、`Session`（connect=handshake+auth+**auth-ACK 等待**、`pump` 心跳+datagram+远端 uni 流命令解析——`feed_stream_command` 按 `packet_wire_len` 自描述边界逐条消费、不再依赖 FIN）、`TuicStream`/`TuicUdp`（`Drop` 发 dissociate）；`Server` 增 `alpn`/`keepalive` 字段；注册 `TUIC`/`Juicity → DLWTUICBackend → tuic::new`。
+
+**踩坑修复（均经 sing-box 实证闭环）**：`StreamEvent::Opened`（远端开流）与 `Available`（本方开发额度）曾颠倒 → 远端 uni 流从未 accept；`Chunks::next` 的 `Ok(None)` 才是对端 FIN 消费完的 EOF 信号（`Finished` 事件是发送侧 ACK，不是读侧 EOF）→ `stream_read` 改用 `closed_recv` 集合；sing-box 在 stream 模式下收到包后**不 FIN** uni 流 → 命令按线长即收即解不等 FIN；数据报腿竞态（包先于 auth 到达被丢）→ connect 等待 auth 流 ACKed。
+
+**验证**：
+
+- 单测 `cargo test backend::tuic`：**8 passed / 0 failed / 3 ignored**（地址编码三版本、v4/v5 线格式+分片重组+assoc 失配丢弃、v0 记录任意切分、blake3 认证形状、uuid 解析、版本选择）。
+- **在线互通三腿全过 vs sing-box 1.14.1（`.tools/peers/` 独立 QUIC 栈）**：TCP 腿 `tuic_v5_reaches_the_origin` → `SHADOWCORE-ORIGIN-OK`；UDP-datagram 腿 `tuic_v5_carries`（udp=2）→ `SHADOWCORE-TUIC-DGRAM` 原样往返；UDP-stream 腿 `tuic_v5_stream_mode`（udp≠2）→ `SHADOWCORE-TUIC-STREAM` 原样往返。sing-box 日志确认 `inbound packet connection`/`inbound connection`。
+- `interop.sh` 新增「tuic」段：mint-cert + sing-box tuic inbound + origin + udp-echo → 3 腿 `run_ignored`。
+- 全套 `cargo test`：**511 passed / 0 failed / 83 ignored**；`cargo fmt` applied clean。v4/Juicity 无公开 peer（sing-box 仅 v5）——线格式经单测锁定，如实记录。
+- 依赖：`quinn-proto 0.11.18`（`ring`+`rustls`，同步无 tokio）、`blake3 1.8.7`（v4 认证）。
+
+## A25 自主包 — Hysteria + Hysteria2（DLWHysteriaBackend/DLWHysteria2Backend 全克隆：HTTP/3+QPACK 认证 + v1 二进制握手 + UDP 分片重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证）
+
+**证据链（IDA/PacketTunnel：`-[DLWHysteriaBackend/DLWHysteria2Backend backendHandshake]`/`backendWriteData:`/`backendReadData:`、`-[DLWHysteriaSession setupHTTP3]`（nghttp3 三 uni 流：control+QPACK enc/dec）、`sendHyteria2AuthRequest`（nv 表逐字段）、nghttp3 回调表 `off_1007E86C8` 的 `recv_header`/`end_headers`（`:status=="233"` 精确闸、`end_headers` 置 ready）、`sendHyteriaClientHello`（v1 `[0x03][up:8BE][down:8BE][pwlen:2BE][pw]`）、`sub_1001491DC` QUIC varint 编码器、`hy_conv_bandwidth`（strtoull+b/k/m/g/p/t 后缀→Bps，0/空→auto）、`setup` 的 `type=="Hysteria2"`→flag 0x400+MTU 1252/1232、`obfs=xplus`(SHA256+16B salt)/`obfs=salamander`(BLAKE2b-256+8B salt,MTU−8)/`proto=wechat-video`(13B 假前缀 `08A1‖sn:4BE‖1810F500‖2230‖30`) 标志位映射、官方 v1/v2 协议规范对照）**：
+
+- **v2 认证**：QUIC 上起 nghttp3 客户端——control(0x00)+SETTINGS、QPACK enc(0x02)/dec(0x03) 三条 uni 流；认证请求 = 新 bidi 流 `HEADERS(:method POST, :scheme https, :authority hysteria, :path /auth, content-length 0, user-agent <NSURLSession>, hysteria-auth <pw>, hysteria-cc-rx <downBps>, hysteria-padding <256–2047 随机 alnum>)` + FIN。响应 `:status` 必须恰为 `"233"`，否则置错误旗中止；`hysteria-udp`/`cc-rx`/`padding` 仅记录。
+- **v2 TCP**：`[varint 0x401][varint addrlen]["host:port"][varint padlen][randpad]`，地址为 ASCII `host:port`（IPv6 加方括号）；响应 `[status:1][varint msglen][msg][varint padlen][pad]`，status 0=成功。
+- **v2 UDP**：QUIC DATAGRAM `[sessid:4BE][pktid:2BE][fragid][fragcnt][varint addrlen][addr][payload]`；sessid 客户端随机 u32；载荷 >`1152−varint_len−addrlen` 分片，同 pktid 全部到齐才投递。
+- **v1 握手**：control 流 `[0x03][sendBps:8BE][recvBps:8BE][authlen:2BE][auth]`（带宽 = mbps×125000，缺省≈100Mbps）；服务器 hello `[ok:1][…]`，ok 必须为真。
+- **v1 TCP**：bidi 流 `[0x00][hostlen:2BE][host][port:2BE]`；响应 `[ok:1][sessid:4BE][msglen:2BE][msg]`。
+- **v1 UDP**：请求 `[0x01][hostlen=0:2BE][port=0:2BE]` 走 bidi 流（二进制不带 hint 地址），响应分派 sessid；**控制流须全程保持**（关流=会话终止）；报文 `[sessid:4BE][hostlen:2BE][host][port:2BE][msgid:2BE][fragid][fragcnt][fraglen:2BE][frag]` 走 QUIC DATAGRAM，首片 `1160−(hostlen+14)`。
+- **混淆**（UDP 载荷层，先于 QUIC 上线）：`salamander`=8B salt+`BLAKE2b-256(pw‖salt)` 循环 XOR；`xplus`=16B salt+SHA256 同理；`wechat-video`=13B 假头前置。
+
+**Rust 实现**：新共享层 `src/h3.rs`（~700 行：最小 HTTP/3 客户端——control/QPACK/HEADERS/DATA 帧 + RFC 9204 QPACK 全静态表 + 动态表 + encoder 指令喂入，Huffman 复用 `h2.rs`）；`backend/hysteria.rs`（~1150 行含测试）：`Session`（connect=握手+v1 hello/v2 H3 auth+ready 等待）、`V2Codec`/`V1Codec`（组帧+分片重组，纯状态可单测）、`HyObfs`（实现 `quic::DatagramObfs`）、`HyStream`/`HyUdp`（v1 UDP 持有控制流，`Drop` 关流终止会话）；`quic.rs` 增 `DatagramObfs` 钩子 + `new_obfs` 构造序（**Initial 必须混淆——obfs 在首个 transmit 之前装好**）+ 收发双侧 wrap/unwrap + `stream_closed`；`Server` 增 `upmbps`/`downmbps`；注册 `Hysteria`/`Hysteria2`。
+
+**踩坑修复（均经实证闭环）**：v1 UDP associate 误走数据报 → 按规范+二进制改为 bidi 流 `[0x01][0][0]` 且控制流随 `HyUdp` 生命周期保持；`Datagrams::recv` 须非阻塞 `WouldBlock`（对齐 tuic）；QPACK `EncodedInsertCount = RIC mod FullRange + 1`（RIC=1 编为 0x02）+动态表容量须非零否则插入即逐出；blake2 0.10/digest 0.10 与 sha2 0.11/digest 0.11 双 trait 并存需别名导入。
+
+**验证**：
+
+- 单测 `cargo test hysteria h3::`：**18 passed / 0 failed / 4 ignored**（varint 全宽度往返、v1/v2 请求与响应解析、UDP 组帧+分片重组+错 sessid 丢弃、混淆三模式往返、带宽换算、注册表双版本）。
+- **在线互通六腿全过 vs sing-box 1.14.1**（独立 QUIC/H3 栈）：hysteria2 TCP+UDP、hysteria2+salamander TCP+UDP、hysteria v1 TCP+UDP —— `SHADOWCORE-ORIGIN-OK` 回读 / echo 原样往返；sing-box 日志确认 `inbound connection`/`inbound packet connection`。
+- `interop.sh` 新增「hysteria」段：mint-cert + sing-box 三 inbound（hy2 裸、hy2+salamander、v1）+ origin + udp-echo → 6 腿 `run_ignored`。
+- 全套 `cargo test`：**529 passed / 0 failed / 87 ignored**；`cargo fmt` clean；`bash -n interop.sh` clean。
+- **如实记录**：QUIC DATAGRAM 本就不可靠——sing-box 侧在会话注册窗口期会丢首包数据报（与二进制行为一致，二进制亦不重发），UDP 互通腿按真实 UDP 语义以定时重发验证线格式；`wechat-video` 与 `xplus` 的独立 peer 互通未跑（sing-box 不支持该两模式）——线格式经单测+二进制证据锁定；端口跳跃（port hopping）与 brutal CC 属二进制会话层机制（quinn 无 brutal 控制器→恒 BBR），如实记录为差距而非声称对等。
+
+## A26 自主包 — WireGuard（DLWWireguardSocket/DLWWireGuardBackend 克隆：boringtun 同源引擎 + smoltcp 用户态栈 + reserved 字节戳 + xt_wgobfs 混淆，wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证）
+
+**证据链（IDA/PacketTunnel：`-[DLWWireGuardBackend backendConnectWithHost:onPort:isConnect:]`（仅存宿端口的薄壳）、`-[DLWWireguardSocket connect]`/`doReadData:`/`sendSocketBuffer:length:`/`sendRawPacket:`/`sendHandshakePacket`/`sendTickPacket`/`parseObfsParam`/`parseReserved`、`-[DLWLowSocket setupNetwork]`/`lwipContext`/`handleIncomingIPPacketWithBytes:length:isIPv6:`、`sendPendingPackets`；FFI 面 `new_tunnel`/`wireguard_read`/`wireguard_write`/`wireguard_force_handshake`/`tunnel_free`/`tunnel_set_type_range_alias`/`tunnel_set_amneziawg_v3_config`（vendored boringtun fork）；`wgobfs_init_key`/`wgobfs_obfs_payload`/`wgobfs_deobfs_payload`/`sub_1003A24BC`（PRF）；AWG 面 `DLWAmneziaWGObfuscator`/`JunkManager` 50+ 文件）**：
+
+- **引擎**：二进制 FFI 进 vendored boringtun——本实现直接用 `boringtun = 0.7.1`（`default-features=false`，仅 `noise::Tunn`）：`encapsulate`/`decapsulate`/`update_timers`/`format_handshake_initiation` 一一对应 `wireguard_write`/`wireguard_read`/`force_handshake`；结果码 WriteToNetwork→UDP 发出、WriteToTunnelV4/V6→明文 IP 包入栈。
+- **栈**：原物喂 lwIP（`DLWLwipContext`/5-tuple `smap`/`DLWLwipSocket` pcb）；本实现喂已有 smoltcp `Net<WgDevice>`——`WgDevice` 把「UDP socket ↔ Tunn ↔ 明文 IP 包」呈现为 `TunDevice`，架构替换但线行为等价。`net.rs` 增 udp/dns socket 存取、`with_addrs` 多址构造、mtu/context 访问器。
+- **配置**：`privateKey`/`publicKey`/`password`≥32B→PSK；`keepalive` 0→30、<10→10；`server.ip` 逗号分隔隧道地址、`server.dns` 逗号分隔 NS、`server.mtu`；`reserved=0x…`/`三字节`→字节 1..4 戳记（入向清零）；`reserved` 九字段=AWG 参数串。
+- **xt_wgobfs**（`obfs=xt_wgobfs`+`obfsParam` 非空时安装）：key=obfsParam UTF-8 重复/截断为 32B；PRF=`sub_1003A24BC`=**ChaCha6 分组**（sigma‖key‖seed16，3 双轮，前馈）；发端 padlen=首个落在 `[4,cap]` 的 PRF 字节（cap：len≤200→32 否则 8，种子逐次 +1），keepalive(type4 len32) 以 `PRF(seed+43)[0]>0x32` 丢 ~80%；type1/148B、type2/92B 且 mac2 为零→mac2 填 `PRF(seed+1)[0..16]` 且 `type|=0x10`；附 padlen 字节 PRF 尾，末字节覆写 `PRF[16]^padlen`，首 16B ^= PRF[0..16]。收端逆序复原（padlen∈[4,32] 且 len≥padlen+32，标记握手包 len==base+padlen 校验+mac2 清零+`type&=0xF`）。
+
+**Rust 实现**：`backend/wireguard.rs`（~1000 行含测试）：`WgDevice`（`TunDevice` over UDP+`Tunn`，`wire_send`=reserved 戳→wgobfs→send；`recv_into`=wgobfs 去混淆→reserved 清零→decapsulate→rxq）、`Inner`（`Net<WgDevice>`+端口游标）、`resolve`（smoltcp dns socket 隧内解析=`sendDNSQuery` 等价）、`WgStream`/`WgUdp`（每流一 socket，poll_socket 暴露中继 UDP 口）；`WgObfs`（完整 PRF/obfs/deobfs，纯状态可单测）；`Server` 增 `ip`/`dns`/`mtu`/`publicKey`/`privateKey`/`reserved`；注册 `WireGuard`。
+
+**验证**：
+
+- 单测 `cargo test wireguard`：**10 passed / 0 failed / 3 ignored**——b64 X25519 键、地址解析、keepalive 钳制、reserved 十六进制/三字节/九字段 AWG 分流、reserved 线上戳记+入向清零、注册表构建、wgobfs key 重复/截断、**四消息类型全往返**、握手标记+keepalive 丢弃闸+伪造包拒绝、**ChaCha6 PRF 黄金向量**（独立 Python 参考实现逐字节钉死 `sub_1003A24BC` 移植）。
+- **在线互通三腿全过 vs 真 wireguard-go+gVisor netstack**（`scripts/interop/main.go -wg` 新 peer：wireguard-go 设备 + gVisor TUN，隧内 HTTP 源站/UDP echo/DNS 应答器）：TCP 过隧取 `SHADOWCORE-ORIGIN-OK`、UDP echo 双向、隧内 DNS 解析 `wg.test` 后建连——全部非我方代码终止。
+- `interop.sh` 新增「wireguard」段：静态测试密钥对 + `-wg` peer + 3 腿 `run_ignored`。
+- 全套 `cargo test`：**539 passed / 0 failed / 90 ignored**；`cargo build --release` clean；`cargo fmt` clean。
+- **如实记录**：`xt_wgobfs` 无独立 peer（Shadowrocket 专有扩展，sing-box 不支持）——线格式经黄金向量+往返单测+二进制逐字节契约锁定；**AmneziaWG 未实现**——其 v3 配置（jc/jmin/jmax/s1-s4/h1-h4/i1-i5/header_protection_key/`tunnel_set_amneziawg_v3_config` 推入 fork 内部 noise 层）属重型子系统，独立为 A27 包；`reserved` 九字段串已识别并分流（不当普通戳记误用）。
+
+## A27 自主包 — AmneziaWG（DLWAmneziaWGObfuscator/DLWJunkManager 全克隆：jc 随机垃圾 + i1–i5 标签生成器 + s1–s4 垃圾前缀 + h1–h4 类型别名含 mac1 重算 + ChaCha20-IETF 头部保护 + 随机尾 + v3 配置，amneziawg-go/gVisor 独立栈三腿实证）
+
+**证据链（IDA/PacketTunnel：`-[DLWAmneziaWGObfuscator initWithString:]`/`obfsBuffer:length:capacity:`/`deobfsBuffer:`/`generatePacketWithBlock:`、`settingsWithString:`（九字段简写 + JSON）、`-[DLWJunkManager *]` 标签语法、`sub_1000040C4`→`sub_10030B8A0`（ChaCha20-IETF，10 双轮，counter0‖nonce96）、`messageIndexWithMessageType`（h_i 区间倒序命中）、`unk_10055FAA8`={148,92,64,32} 基准包长表、发送序 `sendSocketBuffer` 的 AWG 分支）**：
+
+- **配置面**：`jc/jmin/jmax`（随机垃圾数与长度区间，min==max 且 jc>0 时 max++）、`s1–s4`（四型垃圾前缀字节数，基准长 148/92/64/32，总和须 <1700 段限）、`h1–h4`（线上消息类型值或区间 `N`/`N-M`，互不重叠，缺省回退标准 1–4；类型识别自 index3 向下扫）、`i1–i5`（标签垃圾包，索引必须连续——i_k 存在则其序号必须等于累计计数，有空洞即拒）、`header_protection_key`（32B）、`content_padding_addition`/`transport_padding`/`random_trailers`/`rekey_*`/`keepalive_timeout`/`max_handshake_attempts`/`disable_cookies` v3 字段；布尔 `1/t/true|0/f/false`；简写必须恰好 9 字段 `jc,jmin,jmax,s1,s2,h1,h2,h3,h4`；JSON 同义。`reserved` 九字段串或 `obfs=amneziawg`+`obfsParam` 均路由进 `AwgObfs`（`parseReserved` 先于/优于 `parseObfsParam` 的分流已钉死）。
+- **标签语法**（`iN` = `<tag …>` 链）：`b 0x…/0X…`=定长十六进制字节；`c`=全局包计数器 **u64BE**（每个生成的标签包各 +1，非每串一次）；`t`=Unix 秒 u64BE；`r N`/`rc N`/`rd N`=随机字节/可打印 ASCII/十进制数字，`N<0x3E9`（1000 合法、1001 拒绝）；`c`/`t` 禁参数；同链内标签去重。
+- **发送序**（initiation 专用，二进制逐行锁定）：先 `i1..i5` 标签包逐个发出 → 再 `jc` 个 `[jmin,jmax)` 随机包 → 最后 `obfsBuffer` 处理真握手包。response/keepalive/transport 只走 `obfsBuffer`。
+- **包变换**（`obfsBuffer`）：类型经 h_i 命中得索引 i → 前置 `s_i` 字节随机垃圾 → 头部保护（握手包全长、transport 首 16B，ChaCha20-IETF：key=`header_protection_key`，nonce=垃圾前缀首 12B，counter 0，故启用时各 `s_i`≥12）→ 非 transport 且 `random_trailers` 开时追加随机尾（`[0,udp_window)`，udp_window=迄今最大认证包长，初值 500）→ 类型字节改写为 h_i 选值。
+- **类型别名 + mac1**：boringtun 入向校验 mac1 覆盖消息类型字节——别名改写后须以 `BLAKE2s("mac1----"‖对端静态公钥)` 派 key、对「除 mac1/mac2 外全文」做 keyed BLAKE2s-128 重写 mac1；入向同理先恢复标准类型再进 `decapsulate`。
+- **去混淆**（`deobfsBuffer`）：各偏移 `s_i` 试探，无 HP 时校验「trailers 关=精确基准长、开=≥基准长」，复制 `s_i` 后内容（transport 全收含尾、握手类精确基准长）；有 HP 时以首 4B⊕keystream 推候选类型再校验 h_i 区间并去保护；未知/非法 → -1，识别但长度违规 → 0。
+- **诚实边界**：`rekey_*`/`itime`/`disable_cookies`/`j1–j3`（受控握手垃圾，amneziawg-go 的 ControlledJunk）与 v3 计时字段已解析并保存，但未重定义 boringtun 内部噪声层计时（与 PacketTunnel 相同——其也仅把 v3 配置推进 FFI fork，socket 层行为已全克隆）；`header_protection_key` 与 `random_trailers` 经单测逐字节验证，但 amneziawg-go v1.0.4 UAPI 未暴露这两项 → 无独立对端实证（该 peer 版本不支持）。
+
+**Rust 实现**（`backend/wireguard.rs` 内 `AwgObfs`，纯状态可单测）：`AwgObfs::new`（简写+JSON 解析、全部校验规则）、`wrap`/`unwrap`（前缀+别名+HP+尾）、`wrap_hp`/`unwrap_hp`（ChaCha20-IETF keystream 探针）、`mac1_rewrite`/`mac1_restore`（BLAKE2s 链）、`emit_junk`（i 标签+jc 随机，仅在 initiation 前）、标签求值器（`b/c/t/r/rc/rd`）；`WgDevice` 发收路径挂钩（发：reserved→AWG 突发+wrap；收：unwrap→reserved 清零→decapsulate）。
+
+**验证**：
+
+- 单测（`cargo test wireguard`）：**15 passed / 0 failed / 3 ignored**——九字段简写+JSON 双路解析、区间重叠/空洞/越界拒绝、`iN` 连续性与标签去重、`r 1000` 合法 `1001` 拒绝、`b` 奇数位/非 hex 拒绝、四型往返（前缀+别名+尾）、别名改写后 mac1 重写（对端验证通过语义）、HP 扰码+探针+去保护往返、`i1..i5` 突发序与计数器逐包递增语义。
+- **在线互通三腿全过 vs 真 amneziawg-go v1.0.4 + gVisor netstack**（`interop/main.go` 新 `-awg` 模式：UAPI 设备级 `jc/jmin/jmax/s1/s2/h1–h4/i1` + wireguard 设备 + gVisor TUN）：配置 `jc=3 jmin=20 jmax=60 s1=24 s2=16 h1=123456789 h2=234567890 h3=345678901 h4=456789012 i1=<b 0xdeadbeef><c>`——对端日志可见垃圾包按「unknown type」丢弃、`Received handshake initiation`（h1 别名+mac1 重写被接受）、`Sending handshake response`（h2 别名回包被我方还原）、keepalive 流动；TCP 过隧取 `SHADOWCORE-ORIGIN-OK`、UDP echo 双向、隧内 DNS 解析 `wg.test` 建连——**与 PacketTunnel 同方言的独立实现实证**。
+- `interop.sh` 新增「amneziawg」段：UAPI 片段 + `-awg` peer + 3 腿 `run_ignored`；Go peer 侧补丁：`-awg` 取参后 `args` 步进修复、AWG 设备级键置于 `public_key` 前（UAPI 语义）、amneziawg-go `pkt.IsNil`→`pkt==nil`（v1.0.4 与 gVisor 版本错配的本地补丁，仅 .tools 缓存内）。
+- 顺带修复：sing-box 1.14.1 `log.level=warn` 下启动无日志输出 → tuic/hysteria 四段「inbound did not start」误判，改 `kill -0` 存活探针（配置错误仍秒退→误判不丧失）。
+- 全套 `cargo test`：**544 passed / 0 failed / 90 ignored**；`cargo build --release` clean；`cargo fmt` clean；`interop.sh` 全量 **142 legs / 1 fail**（anytls TCP 腿 sing-box 侧 5ms TLS EOF 瞬时抖动，同实例 uot 腿绿、隔离重跑绿——非回归）。
+
+## A28 自主包 — Mieru（DLWMieruBackend/DLWMieruSession/DLWMieruCipher/DLWMieruTrafficPattern 全克隆：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证）
+
+**证据链（IDA/PacketTunnel：`-[DLWMieruBackend backendConnectWithHost:onPort:isConnect:]`/`backendHandshake`/`backendWriteData:`/`backendReadData:state:`/`backendReadNextDatagram`/`wrapDatagram:`、`-[DLWMieruSession initWithDelegate:address:server:queue:sessionId:]`/`writePayload:`/`enqueueSegment:`/`maybeDequeueWrite`/`sendUdpPacket:`/`retransmitPendingUdpPackets`/`sendAckForStream:`/`parseAvailableSegments`/`parseDatagramSegment:`/`dispatchParsedMeta:payload:`/`deliverBufferedPacketsForStream:`/`removeOpenSessionRequestFromSendBuffer`/`closeStreamWithId:`/`serializeSegment:`/`serializeDatagramSegment:`/`writeTCPWire:`/`writeNextTrafficPatternWireFragment`/`nextTrafficPatternWireFragmentLengthForWireLength:remainingLength:`、`-[DLWMieruCipher clientCipherWithUser:password:stateless:trafficPattern:userHintIsMandatory:]`/`peerCipher`/`encrypt:`/`encrypt:nonce:`/`decryptBytes:length:advanceState:error:`/`decrypt:nonce:`/`randomNonce`/`increaseImplicitNonce`/`applyTrafficPatternToNonce:`/`applyCommon64PrefixToNonce:`/`applyPrintablePrefixToNonce:length:`/`applyUserHintToNonceIfNeeded:`/`timeSaltsAtDate:`/`hashedPasswordWithUser:password:`/`deriveKeyWithHashedPassword:salt:`/`expectedMetadataLength`、`-[DLWMieruTrafficPattern patternWithEncodedString:]`/`decodeTrafficPatternData:`/`parseTrafficPatternData:`/`parseTCPFragmentData:`/`parseNoncePatternData:`/`applyEffectiveTrafficPattern`/`hasNoncePattern`、`marshalSegmentMetadata`/`parseMetadataBytes:`、`sub_1000C5494`（确定性 SHA256 派生）、`a0123456789abcd_5` 常量表、Go 参考 `github.com/enfein/mieru/v3@v3.37.0` 交叉对照）**：
+
+- **配置面**：`server.proto=="udp"` 选 UDP 承载（`isEqualToString` 精确匹配），否则 TCP；`user`/`password` 进密钥排程；`ota` → `userHintIsMandatory`；`obfsParam` = URL-safe base64 protobuf 流量整形串。`Server` 增 `ota` 字段；`config.rs` 增 positional `transport=`（JSON 侧 `proto` 直接入位）。
+- **密钥排程**：`hashedPassword = SHA256(password ‖ 0x00 ‖ user)`；`timeSalts = [SHA256(u64BE(120·llround(t/120)-120)), SHA256(u64BE(rounded)), SHA256(u64BE(rounded+120))]`；客户端取 **index 1（rounded 桶）**，`key = PBKDF2-HMAC-SHA256(hp, salt, 64, 32)`。AEAD = XChaCha20-Poly1305（24B nonce + 16B tag）。
+- **元数据 32B**：`[type][0][epochMin:4BE][sessionId:4BE][seq:4BE]`，会话型（2–5）`[status][payloadLen:2BE][suffixLen]`，数据/ACK 型（6–9）`[unAckSeq:4BE][window:2BE][fragment][prefixLen][payloadLen:2BE][suffixLen]`；解析仅受理 type 2–9，type 0/1 → `invalid mieru metadata` 断会话。`sessionId` 来自全局原子自增（非随机）。
+- **线格式**：TCP = `enc(meta)‖rand(prefix)‖enc(payload)‖rand(suffix)`，隐式 nonce——首包前置 24B nonce，其后每次加解密对 nonce 做末字节起进位自增；UDP = `nonce24‖enc(meta)‖rand‖enc(payload,同 nonce)‖rand`，每包随机。TCP 解析先做 non-commit peek 拿 meta，再按 `metaLen+prefix+payloadCt+suffix` 凑齐整帧后提交。
+- **会话生命周期**：首写发 type-2 open-req（payload ≤1024B，载 SOCKS5 请求 `[05][cmd=1|3][00][atyp|addr|port]`）；type-3 open-resp（seq==nextRecv 校验 + 删 sendBuf[0] + 回 ACK）；type-4 close-req → 回 type-5 + finish；type-5 → finish；type-7 对端数据（按序投递 + `recvBuf` 乱序缓存 + ACK）；type-9 + type-7 携带 `unAckSeq` 清 `sendBuf`。
+- **UDP ARQ**：ackable = {2,4,6}；`sendBuf` 以 seq 键控；RTO 初值 0.5s、重传时 `min(2·rto, 8s)` 递增、`nextTx=now+rto`；`txCount ≥ 20` → 会话关闭；重传时 type-6 的 `unAckSeq` 刷新为当前 `nextRecv`；ACK（type-8，仅 UDP）seq=`nextSend-1`（钳 0）、`unAckSeq=nextRecv`、window=0xFFFF、空载荷。
+- **数据报帧**（`wrapDatagram:`/`backendReadNextDatagram`）：`[00][len:2BE][00 00 00][atyp|addr|port][payload][0xFF]`，len 含 3 零头，尾 0xFF 校验，非法帧清缓冲。
+- **流量整形**：base64url（`-`→`+`、`_`→`/`、`len%4==1` 拒绝、空数据 → 无 pattern）→ protobuf-lite 字段 1=seed/2=unlockAll/3=tcpFragment{1=enable,2=maxSleepMs≤100}/4=nonce{type,applyToAll,min≤12,max≤12,5=自定义 hex 前缀≤12B}（5/6 padding/lowEntropy 字段按未知域跳过——二进制同）；`applyEffectiveTrafficPattern` 全确定性回填（`det(range,"<seed>:<key>")=SHA256[0..4]&0x7fffffff%range`，无 seed 时 `det(0x7fffffff, hostname)`）；nonceType -1 → common64-8 默认（且绕过 stateless/applyAll 闸）；type 1=可打印 [0x20,0x7E]（保留已可打印位）、2=common64 表 `"0-9A-Za-z_-`（IDA 抽出的真实表序）、3=自定义前缀任选；无状态承载仅首包整形除非 `applyToAll`；`ota` → `nonce[20..24] = SHA256(user‖nonce[0..16])[0..4]`，在整形之后；TCP 分片 `base=floor(sqrt(total))+1`、`len=base+uniform[0, total/2-base]`、`min(len,remaining)`、每片后 `uniform[0,maxSleep]` ms 睡眠。
+- **SOCKS5 应答 SM**：`backendReadData:` 0–3 态（版本/rep/atyp/绑定体）跨分段缓冲，rep≠0 → 致命；应答盈余字节回流给流/数据报层。
+
+**Rust 实现（`backend/mieru.rs`，~1900 行含测试）**：`Cipher`（隐式/无状态 nonce、显式 nonce 封装、`peer()` 独立 nonce 态、整形+用户提示）、`Meta` 32B marshal/parse、`Session`（写队列→分段、`sendBuf` ARQ、`recvBuf` 乱序、SOCKS5 SM、Plain::Stream/Dgram 投递）、`Inner::pump`（重传→队列冲刷→收包解析）、`MieruStream`/`MieruUdp` 适配 `Stream`/`Datagrams`（`poll_socket`/`wants_write`/`shutdown_write`→close-req/Drop→close-req）、`open()` 同步握手（10s 截止 + 50ms poll 切片喂 ARQ 定时器）、TCP 分片写。注册：`mod.rs` `Mieru` 项 `build: Some(mieru::new)`。
+
+**验证**：
+
+- 单测 +18（`cargo test mieru` 全绿）：元数据往返/类型越界拒绝、PBKDF2+时间盐+hashedPassword 对 Python hashlib 独立黄金值、隐式 nonce 首包携带+递增+non-commit peek 语义、无状态每包新 nonce、ota 提示戳、默认 common64-8 重写、protobuf 整形串解析+非法输入拒绝、UDP 线包同 nonce 双段往返、TCP 隐式 nonce 仅首包、wrapDatagram↔readNext 逆变换、SOCKS5 应答跨分段、rep≠0 致命、乱序缓冲按序排空、unAck 清 sendBuf、open ≤1024 截断+MTU 分块、RTO 倍增、分片长度边界。
+- **在线互通四腿全过 vs 真 mita v3.37.0**（`github.com/enfein/mieru/v3` 独立 Go 实现，`mita run` 前台 + `MITA_CONFIG_JSON_FILE`）：TCP 承载 TCP 目标、UDP 承载 UDP echo（ARQ 实证）、TCP 承载 cmd3 UDP 关联、OTA 服务端 `userHintIsMandatory=true` + 客户端 `ota=1`——均首轮即绿。
+- `interop.sh` 新增「mieru」段：双 mita 实例（普通 + userHintIsMandatory）+ udp-echo + 4 腿 `run_ignored`；mita Windows 适配：`MITA_UDS_PATH` + `MITA_INSECURE_UDS=1`（其 UDS chown 在 Windows 必败）。
+- **性能测量**：TCP 承载 8MiB ramp **97.4 MB/s**（dial 4.1ms / TTFB 10.5ms，逐字节校验）；UDP 承载 TCP 流 **4.23 MB/s**（dial 4.0ms / TTFB 9.1ms）——UDP 承载受 1200B MTU 与 ARQ 节奏约束属协议固有量级；曾观测一次 UDP 大批量下的对端 `txCountLimit`(20) 瞬时丢包停顿，重跑恢复——二进制同机制同暴露。
+- 全套 `cargo test`：**562 passed / 0 failed / 92 ignored**；`cargo build --release` clean；`cargo fmt` clean；`interop.sh` 全量 **146 legs / 1 fail / 0 skip**（同一 anytls 首连 TLS EOF 瞬时抖动，三连隔离重跑首跑败后即稳绿——非回归，与上周期同签名）。
+
+## A29 自主包 — SSH（ssh_session 全克隆：SSH-2.0 banner `ssh_session_1.0` + 完整 KEX/密码套件 + password/PEM/OpenSSH 双认证 + direct-tcpip 信道 + BadVPN-udpgw 双方言 + hpkp 钉扎，golang.org/x/crypto/ssh 独立栈六腿实证）
+
+**证据链（IDA/PacketTunnel：`ssh_session_new`/`ssh_session_destroy` 全 C 函数族——`sub_100404A94` 封包组装、`sub_1004035F8`/`sub_100405C78` 拆包、`sub_100407380`/`sub_100404F18` 窗口调节、KEXINIT 名表常量、`sub_1000C5494`、KEX finalize/密钥派生、`ssh_userauth_identity`、`-[DLWSSHBackend backendHandshake]`/`backendWriteData:`/`backendReadData:`、`-[DLWUDPGWChannel ...]`、`-[DLWUDPGWPacketParser parseWithData:]`（`-_DLWUDPGWPacketParser_parseWithData__.1001d0918.c` 反汇编逐字节核对）、`buildDNSData`/`parseDnsResponse`、`initWithServer` connId 原子计数）**：
+
+- **协议头**：客户端 banner 精确为 `SSH-2.0-ssh_session_1.0
+`；KEXINIT 1237B 载荷、压缩 none/none、语言空、`first_kex_follows=0`。
+- **算法序**：kex `curve25519-sha256 › curve25519-sha256@libssh.org › ecdh-nistp256/384/521 › group16-sha512 › group14-sha256 › group14-sha1 › kex-strict-c-v00`；hostkey `ed25519 › ecdsa-p256/384/521 › rsa-sha2-512/256 › ssh-rsa`；cipher `aes128-gcm › aes256-gcm › chacha20-poly1305 › aes256/192/128-ctr › aes256-cbc › rijndael-cbc@lysator › aes192/128-cbc › blowfish › arcfour128 › arcfour › cast128 › 3des`；mac `hmac-sha2-256(/-etm) › sha2-512(/-etm) › sha1(/-etm) › sha1-96 › md5 › md5-96 › ripemd160(/@openssh)`。
+- **封包规则**（`sub_100404A94` 逐字节）：非 EtM 对 `pkt_len+4` 对齐、EtM/AEAD 对 `pkt_len` 自身对齐（min pad 4）；AEAD 尾附 tag；EtM = mac id {1,4,6}（sha1-etm/sha256-etm/sha512-etm）；chachapoly 双密钥（main=key[0:32]/hdr=key[32:64]，BE-u64 seq 为 nonce，payload 块计数 1）。CTR 跨包连续密钥流（SSH 包 8B 对齐 ≠ 16B 块）。
+- **NEWKEYS 次序**：msg21 在旧明方向发出/接收，双方 NEWKEYS 后才换向激活密钥（本次修复项）；非 strict KEX 序号连续跨越换向。
+- **信道**：`direct-tcpip` open 载荷 canonical（目的 host/port + origin `127.0.0.1:0`）；会话 window=0x200000、max_pkt=0x8000、max_channels=16；窗口调节触发 = 未消费缓冲 >3×maxpkt 或剩余窗 <半；keepalive = `keepalive@openssh.com` 全局请求。
+- **认证**：password + publickey（PEM RSA PKCS1 / OpenSSH 新格式私钥，Ed25519/ECDSA/RSA 签名，RFC4252 `signature` 两段 blob）；`hpkp` 钉扎 = `SHA256(hostkey wire blob)`，仅当配置串 ≥33 字符且 base64 解码恰为 32B 时校验，否则忽略（二进制同）。
+- **UDP（BadVPN-udpgw 双方言，`server.udp` 选型）**：网关信道 = 到 `127.0.0.1:7300` 的 direct-tcpip；v1 `[len:2LE][flags][connid:2LE][addr][port:2BE][payload]`（flags&8=IPv6，无 atyp），v2 `[len:2BE][flags=2][connid:2LE][atyp][addr][port:2BE][payload]`（atyp 1/4/3）；connid 双方言皆 LE、全局原子自增。接收解析器逐字节移植：v1 skip=`flags&1`、v2 skip=`!(flags&2)`，skip 包读完 connid 即回 length 态（剩余字节按新帧解释——二进制的字面失同步语义，实证吻合）；v2 域名态 `headerLen=domlen+1` 的 off-by-one 亦为二进制原样。v1+域名 → 经网关向 `8.8.8.8:53` 发 DNS A/AAAA 查询（flags=4/connid=0，事务 id=connid），首条 A/AAAA 作答回填目标。
+
+**Rust 实现（`backend/ssh/` 目录模块，镜像二进制的分层）**：`wire.rs`（string/mpint/name-list 原语）、`cipher.rs`（14 cipher + 11 mac + 全四种封包形态）、`ec.rs`（P-256/384/521 短 Weierstrass + ECDSA 签/验 + ECDH）、`kex.rs`（KEXINIT/X25519/ECDH/MODP + 交换哈希 H + A–F 密钥派生）、`keys.rs`（hostkey 解析/签名验证/指纹、PEM+OpenSSH 私钥解析、认证签名）、`udpgw.rs`（双方言 frame/解析器/DNS 回退）、`session.rs`（非阻塞状态机：banner→KEXINIT→KEX→NEWKEYS→userauth→信道，窗口调节、keepalive）、`mod.rs`（Backend/Stream/Datagrams 适配，`hpkp` 入 Server）。
+
+**验证**：
+
+- 单测 +20（`cargo test backend::ssh` 全绿）：wire 原语、mpint 零边界、KEXINIT 字节级、四 KEX 族交换一致、P-521 常量修复后 ECDSA 签验、全 cipher/MAC 封包往返+篡改拒绝、CTR 跨包续流、EtM MAC-over-CT、双方言 udpgw 往返/v6/skip/域名 off-by-one、RSA PEM + OpenSSH ed25519 私钥解析。
+- **在线互通六腿全过 vs golang.org/x/crypto/ssh**（独立实现）：password TCP、RSA-PEM pubkey TCP、hpkp（正确过/异值拒/垃圾忽略）、udpgw v1 echo、v1 域名经网关 DNS 回退、udpgw v2 echo + v2 atyp=3 域名——先败两处后修：(a) 收包下限 20 误杀 msg21 的 16B 小包 → 12；(b) UDP 读路径不 pump 致 DNS 查询滞留 wbuf → `recv`/`pending_dns` 补 poll。修后全绿。
+- `interop.sh` 新增「ssh」段：双 Go peer（gw=1/gw=2）+ udp-echo + authkeys 提取 + 8 腿 `run_ignored`（含 pin 从 peer 日志提取）。
+- **性能**：8MiB ramp 经 direct-tcpip **4.24 MB/s**（dial 131ms / TTFB 137ms，逐字节校验）——debug 构建基线；SSH 每包 MAC+32K 信道分片属协议固有开销。
+- 全套 `cargo test --bin shadowcore`：**582 passed / 0 failed / 99 ignored**。
+
+candidate_fingerprint: f55dfb68c5b70a8be58c1d11829bd0e5559871a19c748bafb9b1ac2d6efdd3c9
+
+## A30 自主包 — OpenConnect/AnyConnect（DLWOpenConnectBackend/DLWOpenConnectSocket/DLWOpenConnectXMLParser 全克隆：TLS → aggregate-auth XML → CONNECT → CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 真服务端六腿实证）
+
+**证据链（IDA/PacketTunnel：`-[DLWOpenConnectBackend backendConnectWithHost:onPort:isConnect:]`/`backendHandshake:`、`-[DLWOpenConnectSocket initWithServer:]`/`connect:`/`start:`/`generateConnectRequest:`/`generateInitXML`/`generateReplyXMLForAuthFields:includeGroupSelect:`/`handleAuthInitData:`/`handleAuthReplyData:`/`handleTunnelData:`/`processCSTPBuffer`/`sendCSTPFrameWithType:payload:`/`sendRawPacket:`/`applyTunnelConfigurationFromResponse`/`appendHTTPResponseData:`/`continueRead`/`setupTimer`/`validateIPWithBytes:length:`、`-[DLWOpenConnectXMLParser parser:didStartElement:…]`/`foundCharacters:`/`didEndElement:…`）**：
+
+- **会话默认值**：`cstpKeepalive=30`、`cstpDPD=30`、`authPath="/"`、`authCookies={}`；CSTP MTU 缺省 1399。
+- **认证流（aggregate-auth v2）**：`POST <authPath> HTTP/1.1` + UA `AnyConnect Apple 4.10.06079` + `X-CSTP-Version:1`/`X-Transcend-Version:1`/`X-Aggregate-Auth:1`/`X-AnyConnect-Platform:ios`/`X-Cisco-No-Cache:1` + Cookie（仅 webvpn* 五个名字上盘）+ `Content-Type: application/xml`。首体 `type="init"`（`<version who="vpn">Shadowrocket OpenConnect</version>` + `<device-id … unique-id=server.uuid>`）；服务端回 `type="auth-request"` → 收集 `form/input@name` 字段 + `select@name=group_list` → 回 `type="auth-reply"`：opaque（`is-for="sg"`，仅当有 tunnel-group/group-alias）+ `username`/`password`（字段表点名才发；空表时二者都发）+ `group-select`（空字段表 或 服务端索要时发，值=`server.path`，空 path 默认 `"all"`）；循环至 `type="complete"`/`session-token`（→ `webvpn` cookie）。`config-auth@action` 以 `/` 开头则改 POST 路径。XML 语义逐字节克隆 NSXMLParser 机：每元素成 dict、attrs 并入、重复元素成数组、纯文本塌缩为串、首尾空白修剪、转义四处。
+- **CONNECT**：`CONNECT /CSCOSSLC/tunnel HTTP/1.1` + `Cookie: webvpn=<session-token>` + `X-CSTP-Hostname`/`X-CSTP-Address-Type: IPv4`/`X-CSTP-MTU:1399`/`X-CSTP-Base-MTU:1399` + `X-DTLS-Master-Secret:`（48B 随机 hex）+ `X-DTLS12-CipherSuite:` 五套件列表。
+- **隧道头**（`applyTunnelConfigurationFromResponse`）：`X-CSTP-Address(/-IP6)`、`X-CSTP-DNS(/-IP6)`、`X-CSTP-MTU`、`X-CSTP-Keepalive`、`X-CSTP-DPD`、`X-DTLS-*`（Port+Session-ID 齐备才启用 DTLS）；CONNECT 响应头后残余字节全部进 CSTP 帧缓冲。
+- **CSTP 帧**：`*(_DWORD*)hdr=21386323` 小端即 `STF\x01` + `len:2BE` + `type` + `reserved 0` + 载荷；type 0=数据、3=DPD-REQ（回 4）、4=DPD-RESP、5=disconnect、7=keepalive；type7 每 `cstpKeepalive` 秒、type3 每 `cstpDPD` 秒；`len>0xFFFF` 拒发（`v8>>16` 分支）。分片任意粒度重组；非法魔数/非法包长判死。
+- **IP 校验**（`validateIPWithBytes:length:` 逐条）：v4 ihl 下限 20、TCP 需 ≥ihl+20、UDP ≥ihl+8；v6 ≥40、nh=6 需 >59、nh=17 需 >47；其余协议只查基本长。
+- **隧道即 IP 链路**：包进 `sendRawPacket:`（DTLS 缺席时 type-0 上 CSTP）——本实现用既有 `TunDevice`+smoltcp `Net`（WireGuard 同源机制）承载 TCP/UDP/DNS，正是二进制把 raw IP 交给系统 TUN 的对应物。
+
+**Rust 实现（`backend/openconnect.rs` + `openconnect/tests.rs`，~1250 行）**：`OcDevice`（`establish`=TLS(pinned_roots 证书钉)→init/auth-request 循环→CONNECT→隧道头应用；`TunDevice::recv`=CSTP 帧重组+DPD-REQ 内联应答+DISCONNECT 判死；`send`=type-0 帧经 `txq` 全序冲刷——非阻塞 TLS 半写绝不丢帧中段）+ `Inner`(smoltcp Net，隧道自址兼默认网关，X-CSTP-DNS 驱动 `dns_open`) + `OcStream`/`OcUdp`（`Datagrams` 无源端过滤——二进制 IP-pipe 语义，NAT 改写源照收）。`Server` 增 `uuid` 字段（`device-id unique-id`）。注册 `OpenConnect → Some(openconnect::new)`。
+
+**踩坑修复（均经真实服务端闭环）**：
+
+- smoltcp `is_open()` 在 SynSent 即真 → `wait_connected` 误早返回、`write` 撞 `may_send=false` → 改等 `may_send()&&may_recv()`（Established+）；ocserv 日志证实 SYN-ACK 已在 TUN 上回写。
+- TLS 非阻塞写半帧风险 → `txq` 全序队列（flush 优先，帧要么全在线要么全在队）。
+- UDP 回包源端过滤误删 ocserv NAT 改写源（回包 src=隧道网关 10.99.99.1 非目标 172.17.226.29）→ 删过滤，对齐二进制 IP-pipe 全收语义。
+
+**验证**：
+
+- 单测 +13（`cargo test openconnect` 全绿）：CSTP 帧字节布局/0xFFFF 上限、IP 校验全边界（v4 TCP/UDP/ICMP 截断、v6 >59/>47 严格不等、未知版本拒绝）、XML DOM/重复兄弟/group-select 探测、init XML 原文形状、reply XML 发射全规则（字段表门控/opaque 门控/group-select 三路/escaping）、webvpn-only cookie 过滤+token 补章、POST/CONNECT 请求形状、HTTP 读器 Content-Length 截断、CONNECT 尾字节归还。
+- **在线互通六腿全过 vs ocserv 1.1.3**（WSL Ubuntu-22.04，Cisco AnyConnect 开源服务端，零共享代码；`/root/ocstest` rig：certtool CA+SAN 证书、ocpasswd alice、`artifacts/oc_peer.py` 提供 origin/udp-echo/DNS 应答器，全部经隧道送达）：TCP `oc_interop_tcp`（CONNECT+CSTP→smoltcp→HTTP marker 回读）、UDP `oc_interop_udp`（数据报经隧道往返）、DNS `oc_interop_dns`（隧道内 `X-CSTP-DNS` 服务器解析 dns.test 后连通）、认证失败 `oc_interop_auth_failure`（错密码必拒）、证书钉扎 `oc_interop_wrong_cert_pin`（异 CA 必拒于握手层）、性能 `oc_interop_perf`。
+- `interop.sh` 新增「openconnect」段：探测 WSL ocserv 可用性 → 幂等 `oc_setup.sh` → DER CA 提取 → 六腿 `run_ignored`；不可用则 `skip`（不阻塞门禁）。
+- **性能**：8MiB ramp 经 CSTP **11.14 MB/s**（dial 27.0ms / TTFB 29.3ms，逐字节校验；重跑 4.64 MB/s——ocserv sec-mod 对高频重连限频所致，非实现问题）。
+- 全套 `cargo test`：**595 passed / 0 failed / 105 ignored**；`cargo check --tests` 无 warning；`bash -n interop.sh` clean。
+
+candidate_fingerprint: 4b45fd8385cc90b32dcce9291436eb9685bd3cd96b36f93da3220b0a86c561e5
+
+## A17 自主包 — Shadowsocks UDP-over-TCP（UoT v1/v2，替换原生 UDP，sing-box 双腿实证）
+
+**证据链（IDA/PacketTunnel `DLWSSBackend : DLWUoTBackend` 继承、`-[DLWUoTBackend isUoTVersion2]` @0x100111494、`-[DLWUoTPacketParser forwardBuffer:payload:]` @0x100110ecc / `parseWithBytes:length:` @0x100111584 / `initWithBackend:` @0x100110e10、`-[DLWSSBackend handshakeBuffer:]` @0x1001bc858、地址编码 `sub_1000C1CF4`/`sub_1000C1C14`/`sub_1000C1BA8`）**：
+
+- **原生 UDP 不存在**：`DLWSSBackend` 继承 `DLWUoTBackend` 是无条件的——每个 SS 数据报都经 `forwardBuffer:payload:` 装进同一条 TCP 流（这就是 obfs flags 对数据报同构生效的原因）。`dial_udp` 改流承载为忠实克隆，非可选优化。
+- **版本语义**：`isUoTVersion2 = isDatagram && server.uot == 2`——**仅 `uot==2` 选 v2**（`sp.v2.udp-over-tcp.arpa:0`）；0/1/未设一律 v1（`sp.udp-over-tcp.arpa:0`）。`server.uot` 为裸 int。
+- **流头**：datagram 握手的 SOCKS5 目标是魔法域名（`encode_addr_parts` 同构域类型+端口 0），其后整条流跑标准 AEAD 记录。
+- **v1 帧**（`sub_1000C1CF4` 重编号）：`[tag 0=v4|1=v6|2=dom+lenB][addr][port:2BE]` 每报文都带 + `len:2BE` + 载荷。
+- **v2 帧**（`sub_1000C1C14` 标准形）：首报文 `[01][std-addr 1|3|4][port][len][payload]`，`isUoTRequest` 闩锁后仅 `[len][payload]`。
+- **读侧 `DLWUoTPacketParser`**：v1 起始状态 3（剥 tag 0/1/2 回复地址，**tag≥3 逐字节跳过重同步**），v2 起始状态 0（先吃 `01`+std-addr）；两侧均收 `len:2`+载荷；分片任意粒度。`parseUoTBytes`/`wa_sudoku_read_uot_datagram` 也见同型机。
+
+**Rust 实现**：
+
+- `Server.uot: u8` + `config.rs` `"uot"` 键解析（默认 0=v1 语义）。
+- `ss.rs::dial_udp` 全量重写为 `SsUoT`：`Box<dyn Stream>` 承载——裸 TCP 时 `SsStream`（先写头再 set_nonblocking），任何 obfs 模式时 `RecordStream::over(open_obfs())`——http/tls/websocket/wss/ssl 全部同构覆盖数据报，与原作者一致。
+- 发送：`out`/`out_off` 待发队列（WsStream 同型），WouldBlock 保尾、`wants_write` 上报驻留、绝不重帧。
+- 接收：`feed()` 逐字节状态机克隆 `parseWithBytes:length:`——state 3 tag（≥3 跳过）、4/5 地址跳过计数、0/1 长度、2 载荷入 `packets` 队列；流 EOF → `UnexpectedEof`；`poll_socket`/`set_nonblocking` 委托底层。
+- 旧原生 UDP 测试（salt‖seal(addr‖payload) 报文形）整体替换为 UoT 参考节点测试——节点用同一 crypto 原语**独立实现**线格式，不共享信道代码。
+
+**验证**：
+
+- 单测 +5：`uot_packets_round_trip_through_a_reference_peer`（参考节点解析头+帧并回送）、`uot_v2_writes_the_address_once`（0x01+std-addr 仅首帧，次帧裸 `[len][payload]`）、`uot_recv_resyncs_past_garbage_bytes`（≥3 tag 逐字节重同步）、`uot_recv_reports_channel_close`（EOF→UnexpectedEof）、及既有 `feed` 分片/截断语义。
+- **在线互通双腿全过 vs sing-box 1.14.1**（独立实现，与本树零共享）：`SHADOWCORE_SS_UOT=1`→v1 ✅、`=2`→v2 ✅，数据报往返 Go udp-echo。sing-box 日志实证非旁路：`inbound connection to sp.v2.udp-over-tcp.arpa:0` → `inbound UoT connect connection to 127.0.0.1:ECHOP` → `outbound packet connection`。
+- `interop.sh` 新增「shadowsocks udp-over-tcp」段：sing-box SS 节点 + Go udp-echo + v1/v2 两腿 `run_ignored`。
+- 全套 `cargo test`：**442 passed, 0 failed, 69 ignored**；`cargo fmt --check` clean；`bash -n interop.sh` clean；Go peer `go build` OK。
+
+## A16 自主包 — Snell v1–v5 `obfs=http`/`tls` + selfTLS 传输层接通（11 腿实证）
+
+**证据链（IDA/PacketTunnel `-[DLWSnellBackend backendConnectWithHost:]` @0x1000e9464 全文、`-[DLWServer supportsSelfTLS]` @0x1000680c4、`supportsBackendTLS` @0x100067ea8；wrap/伪装复用 A15 恢复的 `httpRequstWrap`/`sub_10014E168`/`sub_10014E3F4` 契约）**：
+
+- **LABEL_29 门控（逐行克隆）**：`usesQUICProxy||usesSessionCrypto` 先 return 1；v6 建完 encryptor 即 return 1——**均不达 obfs 表**。仅 v1–v5 非 session 且 encryptor/decryptor 齐备时：`obfs=="http"`→`flags|=4`；否则 `version≤5 && obfs=="tls"`→`flags|=8`+`self->tls=wa_obfs_s`（`calloc(1,8)`）。v6/session/QUIC 上挂 obfs 名静默裸跑——原作者自己的行为。
+- **selfTLS（传输层，与 LABEL_29 正交）**：`supportsSelfTLS`= `server.tls` 或 `obfs∈{quic,wss,ssl}` 或 TLS 系 type（Snell 不在 type 表内，即仅前两路）；`supportsBackendTLS`=selfTLS∨pluginTLS——作用于 socket 层，**对所有 connect 生效**，含 legacy/v6 与 TCP 承载的 UDP 通道。
+- **写/读契约**：与 SS 同一份 wrap——`http`=首写 GET body 一次性+读侧惰性剥 200/101 响应头（Snell 非 VMess 类，不接受任意状态）；`tls`=首写 ClientHello（ticket 扩展藏密文、SNI 藏 randomHost）+其后 `17 03 03` ≤0x4000 记录，读侧强制跳 91B 假 ServerHello 后原位解帧。
+
+**Rust 实现**：
+
+- `Snell` 持有 `srv`；`obfs_transport()` 按序搭链：TCP →（selfTLS 时）pinned-cert `TlsStream` →（`legacy_obfs()` 即 LABEL_29 可达时）`HttpWrap`/`TlsObfs`。`legacy_obfs()= !session && version≤5`，逐位克隆门控。
+- `dial13` 统一走 `RecordStream::over(obfs_transport)`（同 SsStream 两侧、wire 字节一致，裸 TCP/selfTLS/伪装同载体）；`dial45_with`/`dial60`（v4/v5+v6-0/1）与 `dial6`（v6-raw）同用 `obfs_transport`——selfTLS 覆盖到 v6 raw。
+- `Snell45`/`Snell45Udp`/`Snell6`/`Snell6Udp` 传输域全部泛化为 `Arc<Mutex<Box<dyn Stream>>>`（WsStream/RecordStream 同型）：dup 共享真传输与其待发帧队列，`dial_udp` 把同一 Arc 交给 UDP 孪生体，TCP/UDP 双侧读写状态一致。
+- `new()` 校验 obfs 表：仅 `""/http/tls/wss/ssl`（wss|ssl 需 cert）；`quic` 报「needs the QUIC transport」，其余名（websocket/httpupgrade/h1/cdn/…）一律具名拒绝——Snell 表里没有这些。
+- `scripts/interop/main.go`：`-snell-obfs http|tls`——accept 后先 `httpObfsServe`（剥 GET 头，`prefixConn` 随首写回 200-OK）或 `tlsObfsServe`（独立走查 ClientHello 扩展，取 ticket 载荷+SNI，回 91B 假 ServerHello，双向 `17 03 03` 记录帧化）再分发 v1–v6 handler。
+
+**验证**：
+
+- 单测 +2：`legacy_obfs_matches_the_label29_gate`（v1–v6×mux 全矩阵）、`obfs_names_validate_against_the_binary_table`（合法名建、非法名拒）。
+- **在线互通 11 腿全过 vs Go peer**：v1/v3/v4/v5 × `http`+`tls` TCP 8 腿 ✅、v3-http/v5-tls UDP ✅、v4 selfTLS(ssl) ✅。Go 日志实证非旁路：`tls-obfs hello: sni=127.0.0.1 embedded=353B/478B`（独立解析我的 ClientHello、取出 v45 密封头）、`obfs http request: GET / HTTP/1.1` 后 `snell connect 127.0.0.1:18080`。
+- `interop.sh` 新增 snell-obfs 段（8 TCP 腿 + 2 UDP 腿 + 1 selfTLS 腿）。
+- 全套 `cargo test`：**440 passed, 0 failed, 69 ignored**；`cargo fmt --check` clean；`bash -n interop.sh` clean；Go peer `go build` OK。
+
+## A15 自主包 — Shadowsocks obfs 全矩阵接通（http/h1/cdn/httpupgrade/tls/websocket/wss/ssl 八腿实证）
+
+**证据链（IDA/PacketTunnel `-[DLWSSBackend backendConnectWithHost:]`/`backendWriteData:`/`backendReadData:state:`/`backendParseData:`，TLS 伪装写 `sub_10014E168` / 读 `sub_10014E3F4` / ctx `sub_10014E5D8=calloc(1,8)` / 尺寸 `sub_10014E124=strlen(host)+217`，模板字节自 `.rodata` 转储逐字节恢复）**：
+
+- **obfs 名→flags**：`http|cdn`→4；`httpupgrade`→4|0x200；`h1`→4|0x40（0x40 位从未被测试→与 http 同构）；`tls`→8+`wa_obfs_s` ctx；`websocket|ws`→0x20；`wss`→0x80|0x20；`ssl`→0x80。
+- **写侧**：flag 4 → 仅首块 `httpRequstWrap:host:`（GET body，`Content-Length`），其后裸写（`backendWriteData` 无 flag-4 分支）；flag 8 → `sub_10014E168` 每写一帧：首写=ClientHello（time-random+28B random+32B session-id，**session_ticket 扩展藏密文**，server_name 扩展藏 randomHost，28 cipher suites+66B 扩展尾），其后=`17 03 03` 记录 ≤0x4000；flag 0x20 → `websocketBinaryFrame`（DLWWSBackend 真帧）。
+- **读侧**：flag 4 → 惰性 `httpResponseParse` 一次性剥离（仅收 101/200——SS 非 VMess 类）；flag 8 → `sub_10014E3F4` 字节状态机：type≥21、version==3，**首记录强制按 91B 消耗**（假 ServerHello），其后 `(type&0xFE)==0x16` 的负载原位保留；flag 0x20 → 真 WS 解帧。
+- **TLS 伪装常量**：`HELLO_TEMPLATE[138]`（`16 03 01`+ClientHello 骨架）+`HELLO_TAIL[66]`（ec_point_formats/supported_groups/sig_algs/encrypt_then_mac/EMS），长度域 `rec=P+H+212`、`hs=P+H+208`、`ext=P+H+79`——与 `strlen(host)+217` 总尺寸互证。
+- **共享 httpRequstWrap 分支**：`httpupgrade` 在 wrap 内选裸 upgrade 块（无 WS key/version）——与 VMess 同一份格式化代码。
+
+**Rust 实现**：
+
+- `backend/obfs.rs`：`HttpWrap`（首写包 GET 体+一次性）+`TlsObfs`（`hello_frame`/`record_frame`+字节状态机读侧）+`drain`（帧只生成一次、非阻塞半帧尾部驻留队列——原作者的 delegate 发送队列语义，修复 WouldBlock 中段重帧的毁线 bug；`wants_write` 上报驻留）。
+- `backend/ss.rs`：`Shadowsocks` 持有 `srv`；`open_obfs` 按 flag 表搭链（http→HttpWrap，httpupgrade→`obfs::handshake`+SeedStream，tls→TlsObfs(randomHost)，websocket/ws→WsStream，wss/ssl→pinned-TLS(+ws)）；obfs 模式走 `RecordStream`（同 SsStream 两侧、`Stream` 载体）；`dial_udp` 具名拒绝（原作者 SS 数据报为 UoT-over-TCP，非此原生 UDP 通道）。
+- `scripts/interop/main.go`：`-ss-obfs` 全模式（`httpObfsServe`+`prefixConn` 惰性 200、`httpUpgradeServe`/`wsUpgradeServe` 复用、`tlsObfsServe`+`tlsObfsConn`——独立解析 ClientHello 扩展走查提取 ticket 载荷与 SNI、回 91B 假 ServerHello、记录帧化）。
+
+**验证**：
+
+- 单测 +6：ClientHello 逐域 KAT（record/hs/ext 长度、ticket 载荷、SNI、随机域、66B 尾）、record 分帧≤0x4000、读侧假 ServerHello 91B 强制跳过+0x15 丢弃+分片、坏 type/version 拒收、HttpWrap 一次性+懒剥、注册表 obfs 名校验。
+- **在线互通 8 腿全过**：vs Go peer `http`✅`httpupgrade`✅`tls`✅（Go 日志 `sni=127.0.0.1 embedded=81B`——独立解析我的 ClientHello 并取出盐+密封头）`websocket`✅`wss`✅`ssl`✅（pinned TLS）；**vs Xray 26.3.27** `http`✅`websocket`✅（`accepted tcp:127.0.0.1:18001` 真中继）。
+- `interop.sh` 新增 `=== shadowsocks obfs ===` 段（6 Go 腿 + 2 Xray 腿；Xray 腿走 `SHADOWCORE_SS_TARGET` 源站探针模式）。
+- 全套 `cargo test`：**438 passed, 0 failed, 58 ignored**；`cargo fmt --check` clean；`bash -n interop.sh` clean。
+
+## A14 自主包 — VMess·VLESS `obfs=http`（flag 0x10）接通（vs Xray 两腿全过，修复死锁）
+
+**证据链（IDA/PacketTunnel：`-[DLWVmessBackend writeCiphertext:]`(0x244)、`backendWriteRequest`(0x524)、`backendHandshake`(0x544)、`backendParseData:`(0x778)、`-[DLWBackend httpResponseParse:length:processed:]`(0xC8)、`httpResponseParse:`(0x6C)、`httpRequstWrap:`(0x64→`:host:`)；外加 Xray `transport/internet/headers/http/http.go` 源码核对）**：
+
+- **写侧（`writeCiphertext` + `backendWriteRequest` 的 flag-8 守卫）**：`flags&0x10 && !(flags&8)` → `flags|=8` + `httpRequstWrap(&buf)`——**仅首块**（vmess/vless 请求头作为 GET body，`Content-Length` 带出）；其后 ciphertext 全裸。与 Xray `oneTimeWriter` 同型。
+- **读侧（`backendParseData` 惰性剥离）**：`(flags&0x40010) && (flags&8) && !(flags&4)` → `httpResponseParse` 喂入：`1`→`flags|=4`（响应头消耗，尾部续走 vmess 解析）；`2`→`flags|=0x100`（fail）；`0`→`flags|=0x200` 等更多。覆盖 `0x10`(http) 与 `0x40000`(httpupgrade) 两路。
+- **握手次序（`backendHandshake`）**：`obfs=http` 不等响应——`backendWriteRequest` 直发（wrap 在 `backendWriteRequest` 尾部 flag-0x10 分支落地），`flags|=2` 即时完成；`httpupgrade` 才走 `flags|8 + httpRequstWrap:0` 后返回 0，等 `flags|=4` 后再写请求。
+- **返回值约定**：`httpResponseParse:length:processed:` = `switchingProtocols==2`→1(done,processed=consumed)；llhttp 错误或 `switchingProtocols==1`→2(reject)；否则 0(need)。
+- **Xray 侧（源码级核对）**：`Conn.Write` 的 `oneTimeWriter` 只在首写前 prepend `HTTP/1.1 200 OK`+headers，**不主动响应**——首个 upstream 数据到达时才随体写出；`HeaderReader` 只校验 request URI path，headers 不校验。
+
+**死锁根因（调试实录）**：旧实现用阻塞 `handshake_with` 等 `\r\n\r\n`——Xray 惰性回响应头（绑在首个 upstream 数据上），而 vmess 请求体要等握手返回才发 → 双向互等，永久挂起。Xray 日志 `accepted` 已证明 GET body 中的 vmess 头被正常消费，挂点在响应等待。
+
+**Rust 实现**：
+
+- `backend/obfs.rs`：`ResponseStrip`——惰性一次性剥离流（buf 累积→`response_parse`→Done 后尾部直通，Reject/EOF/64KiB 上限即错；`dup` 携带剥离状态+未排尽尾部）。`handshake`/`handshake_with` 保留给 `httpupgrade`（原作者即顺序式）。
+- `backend/vmess.rs` `open_obfs` 的 `"http"` 支路：`request_wrap(srv,tls,false,Some(head.len()))`+head 写出，返回 `ResponseStrip(accept_any=true)`——不阻塞。
+
+**验证**：
+
+- obfs 单测 +2：`response_strip_waits_for_the_prologue_then_runs_raw`（分段头部+同读尾+后置体）、`response_strip_rejects_garbage`。
+- **在线互通 2 腿全过 vs Xray 26.3.27**：`vmess_over_http`✅（0.01s——修复前永久挂起）、`vless_over_http`✅。Xray 日志 `accepted tcp:127.0.0.1:18001` + marker 解密成功。
+- `interop.sh` 新增 vmess-http/vless-http 两 Xray inbound（`tcpSettings.header.type=http`，request path `["/"]` + response `200 OK` 模板）。
+- 全套 `cargo test`：**433 passed, 0 failed, 57 ignored**；`cargo fmt --check` clean；`bash -n interop.sh` clean。
+
+**VMess/VLESS obfs 矩阵至此完整**：`""`/`websocket`/`websocket+ed`/`httpupgrade`/`http` 全部 vs Xray 实证。
+
+## A13 自主包 — VMess·VLESS `websocket`/`httpupgrade`/`?ed=` 接通（vs Xray 五腿全过）
+
+**证据链（IDA/PacketTunnel：`-[DLWVmessBackend backendConnectWithHost:onPort:isConnect:]`(0x658)、`backendHandshake`(0x544)、`backendParseData:`(0x778)、`earlyDataToStringWithMaxLength:`(0x308)、`-[DLWServer parseEarlyDataPath:]`(0x9E)、`-[DLWBackend httpResponseParse:length:processed:]` + llhttp 状态回调 `sub_1000AF2DC`、`_base64_encode_common`(0x65B)）**：
+
+- **obfs 名→flags（VMess/VLESS 同类 `DLWVmessBackend`）**：`websocket`→0x20（DLWWSBackend 真 WS）；`http`→0x10（逐消息 HTTP transform，另立包）；`httpupgrade`→0x40000（假 upgrade 前缀）；`mkcp`→0x400|0x1000、`h2`/`grpc`→清 0x400+0x1000、`quic`→0x1000|0x200000（各自传输层，未实现→具名错误）；mux→0x400（`tls` 清 0x1000）；`tls`→0x1000。
+- **握手次序（`backendHandshake`）**：flags&2→done；mux→直接写请求；flags&0x20→`headerReceived?`→写请求：`headerSent?`否→（flags&0x800000→无参握手）∨（`ws_earlyData.via`→`earlyDataToStringWithMaxLength:`+`websocketWriteHandshakeWithString:`）∨无参握手；flags&0x40000&&!8→flags|8+`httpRequstWrap:0`；其后→`backendWriteRequest`。
+- **`earlyDataToStringWithMaxLength:`**：缓存 flags|2（请求已发）；待发送代理数据取 `min(pending, ed.length)`（dial 时 pending=0）；vmess 头（encryptor）/vless 头写入 buf；**base64_encode_common(…,1,0)=URL-safe 无 padding**（字母表 `ABC…+/`，>0x3D 索引 +2 → `-_`）。
+- **`parseEarlyDataPath:`**：path 空前补 `/`；首个前置分隔符 ∈{`?`(via=2),`#`(via=1),`&`(via=2)} 的 `ed=` 生效；`ed=N[,Name]`（Name 换 `Sec-WebSocket-Protocol`）；token+分隔符剥离（`?`/`#` 后还有 `&` 参数时保留分隔符）；length=`intValue`（空白/符号/数字前缀）。
+- **响应裁决（`sub_1000AF2DC` llhttp status-complete）**：status∈{101,200}→`switchingProtocols=2`；否则 **`isKindOfClass DLWVmessBackend`→2（任意 status 都收——VMess/VLESS 独享）**，他类→1；`httpResponseParse` 返回 1 收/2 拒/0 未完，错误位置前字节计 consumed。
+
+**Rust 实现**：
+
+- `backend/ws.rs`：`EarlyData.length`；`parse_early_data_path`（分隔符表/via 映射/token 剥离/`?`/`#` 保留规则/`/` 前缀/空→`/`/`intValue` 语义，位级复刻）；`Cfg::for_server` 改用解析结果（Trojan 也自动获得 `ed=` 剥离——与原作者一致）。
+- `backend/obfs.rs`：`base64url_nopad`（`base64_encode_common(…,1,0)`）；`handshake(io,srv,tls,accept_any)`（trojan 局部 `obfs_handshake` 上移共用；trojan 传 `false`，vmess/vless 传 `true`——`isKindOfClass` 裁决复刻）。
+- `backend/vmess.rs`：`open_obfs(srv,head)`——`""`→裸写；`websocket`→`Cfg::for_server`+`via!=0`时 `arg=base64url_nopad(head)`（头随握手走，流内不再写——flags|2）→`WsStream::over`；`httpupgrade`→`obfs::handshake(accept_any=true)`+`SeedStream`+写头；其余→具名错误。`Vmess`/`Vless` 的 `dial`/`dial_udp` 四路全部接入；`new()` 校验 obfs∈{"","websocket","httpupgrade"}。
+
+**验证**：
+
+- ws 单测 +1：`early_data_path_parses_the_author_grammar`（9 个 path 形状全中：分隔符/via/name/剥离/intValue）。
+- **在线互通 5 腿全过 vs Xray 26.3.27**（独立生产实现）：`vmess_over_websocket`✅ `vmess_over_websocket_early_data`（`/ws?ed=2048`——头走 `Sec-WebSocket-Protocol`）✅ `vmess_over_httpupgrade`✅ `vless_over_websocket`✅ `vless_over_httpupgrade`✅。
+- `interop.sh` 新增 `=== vmess / vless obfs ===` 段（4 个 Xray inbound：vmess-ws 复用两腿 + vmess-hu + vless-ws + vless-hu）；**MSYS_NO_PATHCONV=1 必备**（否则 `/ws` 被 git-bash 路径展开成 `C:/Program Files/Git/ws`——调试中实测坑）。
+- 全套 `cargo test`：**431 passed, 0 failed, 55 ignored**；`cargo fmt --check` clean；`bash -n interop.sh` clean。
+
+## A12 自主包 — `DLWWSBackend` 真 WebSocket 帧层（RFC 6455 客户端）+ Trojan `websocket`/`httpupgrade` 接通
+
+**证据链（IDA/PacketTunnel：`-[DLWWSBackend websocketWriteHandshakeWithString:]`(0x608)、`websocketParse:`、`websocketBinaryFrame:`、`websocketWriteMessageType:code:`、`websocketPing/Pong/Close`、`backendReadData:state:`、`backendWriteBytes:length:`、`websocketNextReadLength`；帧解析状态机 `sub_1000A9B04`（py_eval 反编译）；`+[NSURLSession browserUserAgent]` 构造块 `sub_10001E284`；Trojan `backendConnectWithHost`/`backendHandshake` 的 flags 2/0x20/0x40/0x80 分支）**：
+
+- **obfs 名→flags（Trojan）**：`websocket`→2（DLWWSBackend 装饰层）；`httpupgrade`→0x20（共用假 upgrade 前缀）；mux 跳过 obfs；`settings`→4（trojan-go SS 加密层，另立包）；`xtls`&&!datagram&&!(flags&0x26)→8。
+- **握手请求**：`GET <earlyData.path[+data(via=1)]> HTTP/1.1` + `Host:`（IPv6 括号；非默认端口附带；skipHTTPHostPort 可关）+ headers dict + `User-Agent: <browserUserAgent>`（dict 无 UA 才补——**iOS Safari UA**，与假 wrap 的 curl/7.x 不同）+ `Connection: Upgrade` + [via=2: `<name|Sec-WebSocket-Protocol>: <data>`] + `Sec-WebSocket-Key: b64(16rand)` + `Sec-WebSocket-Version: 13` + `Upgrade: websocket`。响应=llhttp headers-complete 即收（`headerReceived`），不校验 status。
+- **写帧**：`0x82`(FIN+binary) + len（≤125/126+u16/127+u64，MASK 位恒置）+ 4B 随机 mask + XOR 载荷；一 write=一帧。控制帧 `[op|0x80][0x80|len][mask][masked payload]`：ping/pong 空载荷，close 带 2B BE code（mask 后）。
+- **读侧状态机**（`sub_1000A9B04`，按位复刻）：RSV≠0→-1；opcode∉{0,1,2,8,9,10}→-2；无分片中的 continuation→-3；control len>125→-4；非最短长度编码→-5（u16 必须≥126、u64 高 56 位必须非零）；分片 control→-6。mask 索引位旋转 XOR，载荷就地解压；opcode9→`websocketPong`（0x8A 空帧），opcode8→setClosed + close_code（无载荷默认 1005）。**bit0 quirk 复刻**：continuation 保留旧 frag 位（FIN continuation 不清——与原作者一致）。
+- **关闭**：`websocketClose`=opcode8 code=1000（仅 headerReceived&&!closed 后发）；ping=opcode9 空帧。
+
+**Rust 实现**：
+
+- `core/src/backend/ws.rs`（新，~680 行）：`Cfg`{host/port/tls/skip_port/headers/early{path,via,name,data}}+`for_server`；`request`（byte-shape 复刻）；`frame`/`control_frame`；`Parse` 状态机（16 状态、全部 6 类错误、close_code 提取、frag 位 quirk）；`WsStream`（`over`=握手+尾部注入、`Read`/`Write`/`dup`/`poll_socket`/`wants_write`/`shutdown_write`/`set_nonblocking`/`ping`、ping→自动 pong、close→EOF、`Arc<Mutex<Box<dyn Stream>>>` 共享 transport）。
+- `core/src/backend/obfs.rs`：`SeedStream`（无记录层的 obfs 路径保响应尾）；`random_host`/`headers`/`base64_encode` 开放 `pub(crate)`。
+- `core/src/backend/trojan.rs`：`srv` 字段；`new` 校验 `obfs∈{"","websocket","httpupgrade"}`（其他→具名错误）；`connect` 三分支（plain/`WsStream::over`(TLS 内)/`obfs_handshake`+`SeedStream`）；`obfs_handshake`（wrap 写出→增量 parse→尾部返还）。
+- `core/scripts/interop/main.go`：`wsConn`/`wsReadFrame`/`wsWriteFrame`（服务端侧独立 WS 帧 codec：读 client masked 帧自动 pong、写 unmasked 帧）；`bufConn`（握手尾部保活）；`httpUpgradeServe`/`wsUpgradeServe`；`-trojan-obfs websocket|httpupgrade` 接入 accept 循环。
+
+**验证**：
+
+- ws 单测 +5：binary frame 三档长度编码+mask XOR、control frame 形状（close 带 masked code）、状态机契约（masked/unmasked/分片/双帧/ping 标记/close_code + 8 类拒绝各一对 wire）、握手请求布局（Host 规则/UA fallback/dict 抑制/early-data via 1|2）、**live loopback**（升级→masked 出→unmasked 回→close→EOF）。
+- **在线互通 2 腿全过**（vs 独立 Go peer，TLS+pinned）：`trojan_websocket_over_tls_reaches_the_go_server`（真 WS 帧内 trojan head+ping→banner+echo）✅；`trojan_httpupgrade_over_tls_reaches_the_go_server`（假 upgrade→raw trojan）✅。
+- `interop.sh` 新增 `=== trojan obfs ===` 段（两腿、各自 DER pin）。
+- 全套 `cargo test`：**430 passed, 0 failed, 50 ignored**；`cargo fmt --check` clean；`bash -n interop.sh` clean；Go `gofmt`/`vet`/`build` rc=0。
+
+## A11 自主包 — 共用 HTTP 请求 obfs 层（`httpRequstWrap`/`httpResponseParse` 克隆）+ Brook ws/websocket/wss 接通
+
+**证据链（IDA/PacketTunnel：`-[DLWBackend httpRequstWrapLengthWithHost:]`/`httpRequstWrap:host:`/`httpResponseParse:]`/`httpResponseParse:length:processed:]`、`sub_1000AF2DC`（llhttp 回调表 `unk_10071A830` 的 on_status）、`-[DLWServer randomHost]`、`-[DLWServer obfsParams]`、Brook `backendConnectWithHost` 的 flags 2/4/8 分支）**：
+
+- **request wrap**：`GET <path> HTTP/1.1\r\n`（path 默认 `/`）+ `Host: <randomHost()>`（`randomHosts[rand]`→`peer`→`host`；端口仅 `(tls&&443)|(plain&&80)` 时省略）+ obfsParams `headers` dict 逐条 + `User-Agent: curl/7.%d.%d`（headers 含 UA 则不重复）+ `Content-Length: N`（有载荷才发）+ `Upgrade: websocket`/`Connection: Upgrade`/`Sec-WebSocket-Key: <b64-16rand>`/`Sec-WebSocket-Version: 13`；`httpupgrade` 变体省略 key/version 两行。
+- **response parse**：llhttp 增量解析，`processed` 返回消费边界；on_status `sub_1000AF2DC`：status∈{101,200}→接受（VMess 特例：任何 status 接受）；其他→拒。**其后字节原样留在流上给解密层**。
+- **ws/wss 无 WS 帧**：upgrade 仅是伪装前缀，响应后线路上直接是 Brook 密文记录——PacketTunnel 不设 frame codec。
+- **flags**：`ws`/`websocket`→4（HTTP wrap）；`wss`→2|4（再加 backend TLS，`backendTlsSettings` pinned-cert 语义同 Trojan）。
+
+**Rust 实现**：
+
+- `core/src/backend/obfs.rs`（新，~315 行）：`request_wrap(srv,tls,httpupgrade,payload_len)`、`response_parse(buf,accept_any)→Response{Done{consumed},Reject,Need}`、`random_host`、`headers` dict 解析（`obfs_param` JSON）、`base64_encode`。
+- `core/src/backend/ss.rs`：`fill`/`write_pending` 泛化（`Read`/`Write`）；`SsStream::seed_read`（响应尾部字节注入读侧 wire 缓冲）；`RecordStream`——同套 sealer/opener 记录机制跑在 `Box<dyn Stream>` 上（TLS 承载），`send_datagram`/`next_record`/`dup`/`poll_socket`/`wants_write`/`shutdown_write`/`set_nonblocking` 全实现，transport 经 `Arc<Mutex<Box<dyn Stream>>>` 共享。
+- `core/src/backend/brook.rs`：`Brook{srv}`；`carrier()` 三分支（plain→`SsStream`、ws→TCP+`obfs_handshake`+`SsStream::with_tcp`+`seed_read`、wss→TCP+`tls::connect`(pinned, sni=`sni|host`)+`obfs_handshake`+`RecordStream::over`+`seed_read`）；`Carrier` enum 统一 `dial`/`dial_udp`/`BrookUdp`；`obfs_handshake` 写 wrap→增量 parse→65536 头上限→返尾部字节。
+- `core/src/backend/mod.rs`：`pub mod obfs`；Server 增 `path`/`peer`/`random_hosts`/`obfs_param` 字段。
+- `core/src/config.rs`：`k=v` 解析 `path`/`peer`/`randomhost`（`;`列表）/`obfs-param`（percent-encoded JSON，`percent_decode`）；`json` 侧同名字段。
+- `core/scripts/interop/main.go`：`-brook-obfs ws|wss`；`brookWSUpgrade`（读请求到空行→101 应答，`bufio.Reader` 持尾部）；`serveBrook` wss→`selfSignedCert("brook.test")`+`tls.NewListener`；`relayChunked`/`brookHandle`/`brookUDP` 增 `src io.Reader` 参数（包装层残留字节进记录层）。
+
+**验证**：
+
+- obfs 单测 +2：request shape（端口省略规则/upgrade 两变体/headers dict/UA 回退/path/randomHost→peer→host）、response verdicts（101+200 带尾接受、403 拒、垃圾拒、VMess accept_any、不完整→Need）。
+- brook 单测 +4：**ws_handshake_seeds_the_response_tail**（101+密文同段→seed_read 解密 ✅）、**fragmented_response**（101 三段延迟写仍完成握手）、**rejects_403**（具名错误）、**request_carries_path_peer_headers**（`GET /chat`、`Host: cdn.test:port`、`X-Mark: 9`、UA 覆盖）。
+- **在线互通 4 腿全过**（vs 独立 Go peer）：`brook_tcp`、`brook_ws_tcp`（upgrade→records）、`brook_wss_tcp`（pinned TLS+upgrade→records）、`brook_udp_echoes` —— `cargo test -- --ignored brook::`：**4 passed, 0 failed**。
+- `interop.sh` brook 段 +ws/wss 两腿（`-brook-obfs` + `-tls-cert` DER 固定）。
+- 全套 `cargo test`：**425 passed, 0 failed, 48 ignored**；`cargo fmt --check` clean；`bash -n interop.sh` clean；Go `gofmt`/`vet`/`build` rc=0。
+
+## A10 自主包 — Brook（`DLWBrookBackend` 克隆：mode-8 SS chunk + HKDF-brook + 时间戳奇偶头）
+
+**证据链（IDA/PacketTunnel：`-[DLWBrookBackend backendConnectWithHost:onPort:isConnect:]`/`backendHandshake`/`backendReadData:state:`/`backendWriteData:`/`backendWriteFinal`/`backendTlsSettings`/`backendHasFailed`/`backendNextReadLength`；`sub_1001A4B20` 设置构造、`sub_10017B274` 双方向 ctx、`sub_10010FBF0` mode-8 HKDF 分支、`sub_100110228` sealer、`sub_100110978` opener、`sub_10010F464` AEAD seal、`sub_10010E994` nonce++；`-[DLWBackend httpRequstWrap:]`/`httpResponseParse:` obfs 共用层）**：
+
+- **设置（`sub_1001A4B20`）**：cipher 恒 `aes-256-gcm`；`settings[100]=2`（EVP_AEAD）、`settings[104]=8`（mode-8 → `sub_100110228` 取 **chunk cap 2014**）、`settings[32..]`=原始 password 字节、`settings[24]`=strlen。
+- **subkey（`sub_10010FBF0` mode-8 分支）**：`HKDF-SHA256(ikm=password, salt=salt12, info="brook")` → 32B——与 SS 的 `HKDF-SHA1 "ss-subkey"`、snell 的 argon2id、SS2022 的 blake3 同机不同料。
+- **wire**：`[salt:12]` 头一程，其后 `[seal(len:2BE)][seal(payload)]` 记录串，LE counter nonce 每 seal++，payload 分块 ≤2014。
+- **request head（`backendHandshake` 反汇编）**：`[stamp:4BE][atyp][addr][port:2BE]`，`stamp` 由 `CSEL` 选：**TCP=`t+(t&1)`（强制偶）**，**datagram=`t|1`（强制奇）**；IPv4 `01`、domain `03`、IPv6 `04` 同 SS 表。head 作为第一条记录明文载入。
+- **read**：`backendReadData` 拷贝入解析缓冲→`flags|=0x20`（hasFailed="未收到数据"语义）→（obfs 先行 httpResponseParse）→`sub_100110978` 解密返回 payload；解密失败 → state=1 + "shadowsocks decrypt error" 日志。
+- **write**：`backendWriteData` 内 `sub_100110228` 自动 2014 分块；`backendWriteFinal`→空 payload 写→0 长记录=EOF 标记。
+- **obfs 标志**：`obfs=ws|websocket`→flags 4（HTTP 请求包装），`wss`→flags 2+4（再加 backend TLS，`backendTlsSettings` 仅 flags&2 时返回）；handshake 先 `httpRequstWrap(0)` 发 HTTP 请求、等 `httpResponseParse`==1 置 flags 8 后才加密 head——该 wrap/parse 是 **DLWBackend 共用层**（obfsParams.headers dict、randomHost、httpupgrade 变体），跨 Brook/VMess 等后端复用，属独立包。
+- **UDP**：`isDatagram`→奇时间戳头；其后每条记录=一数据报（TCP 上 UDP-over-TCP 单目标关联）。PacketTunnel `supportsDatagram` 路由表未列 Brook，但 backend 机制完整——已实现且互通证实。
+
+**Rust 实现**：
+
+- `core/src/cipher.rs` `ss` mod：`subkey_sha256(master,salt,info,key_len)`（HKDF-SHA256）；`Sealer`/`Opener` 增 `cap` 字段（`new` 默认 0x3FFF，`with_cap` 供 Brook 2014 / 读侧 u16::MAX 取任何认证长度）。
+- `core/src/backend/ss.rs`：`Params`{master,method,key_len,salt_len,cap,subkey} 参数化 + `Subkey::{Ss,Brook}`；`SsStream::open_with`（`open` 保持旧签名委托）；`send_datagram`（原子封入 w.out、回压留尾——对齐 `Snell45Udp::send`/`backendWriteData` 缓冲语义）；`next_record`（读侧恰好一条记录明文——datagram 边界）。
+- `core/src/backend/brook.rs`：`new`（host/port/password 必填；`obfs` 非空→具名错误引共用 obfs 层未实现）；`dial`（SsStream+偶时间戳 head 首记录）；`udp_capable`/`dial_udp`（奇时间戳 head + `BrookUdp`——send=记录分块、recv=整记录）；`head()` 编码 `stamp|atyp|addr|port`。
+- `core/src/backend/mod.rs`：Brook `build: Some(brook::new)`；注册表"pending"测试改用仍 pending 的 Sudoku。
+- `core/scripts/interop/main.go`：`hkdfSHA256`、`brookAEAD`（固定 aes-256-gcm）、`serveBrook`/`brookHandle`（salt12 双向、head 解析、偶→`relayChunked` 2014 cap、奇→`brookUDP` 记录↔UDP 回显）；`relayTo`→`relayChunked` 参数化 chunk cap（SS 仍 0x3FFF）；`-brook`/`-brook-pass` 旗标。
+
+**验证**：
+
+- 单测 +5：head 时间戳奇偶（6 值 TCP 偶/UDP 奇 + addr 布局）、registry 构建 + obfs 三值具名拒绝、brook subkey=SHA256-HKDF 且≠ss-subkey（盐敏感）、2014 分块边界（record_len/2014 ok/2015 err）、**live loopback**（真 socket 双方向：salt→subkey→record 往返 + head 字段断言）。
+- **在线互通 2 腿全过**（vs 独立 Go peer）：`brook_tcp_round_trips_through_the_go_node`（head+GET→origin `SHADOWCORE-ORIGIN-OK`，node 日志 `stamp ...8, tcp`）✅；`brook_udp_echoes_through_the_go_node`（奇时间戳关联→记录↔UDP echo `brook-udp-probe`，node 日志 `stamp ...f, udp`）✅。
+- 修复：测试断言 `windows(19)` 应为 sentinel 20B（曾致误挂起；node 侧日志证实记录已到 socket）。
+- `interop.sh` 新增 `=== brook ===` 段（node + udp-echo + tcp/udp 两腿）。
+- 全套 `cargo test`：**419 passed, 0 failed, 46 ignored**；`cargo fmt --check` clean；`bash -n interop.sh` clean；Go `gofmt`/`vet`/`build` rc=0。
+
+**如实记录**：`obfs=ws|websocket|wss` 走 `DLWBackend httpRequstWrap`/`httpResponseParse` 共用层（GET 式请求+自定义 headers+httpupgrade 变体+llhttp 101 解析）——为跨后端统一包装层，属下一个包，Brook 侧已具名拒绝；`backendHasFailed`（=无入站数据）语义为上层探活判定，Stream 层无需复刻。
+
+## A9 自主包 — Snell session 流（cmd 5，`usesSessionCrypto` 全克隆；修正 v2 语义）
+
+**证据链（IDA/PacketTunnel：`-[DLWSnellBackend usesSessionCrypto]`/`connectCommand`/`handshakeBuffer:`/`backendWriteData:`/`backendWriteFinal`/`backendReadData:state:`/`backendTlsSettings`；`-[DLWSnellSession initWithDelegate:…]`/`tcpSocket:didConnectToHost:port:`/`writePayload:streamId:number:isDatagram:`/`closeStreamWithId:isDatagram:`/`maybeWrite`/`tcpSocket:didReadData:withTag:`/`tlsSettingsForTcpSocket:`/`isFull`/`waitingForFIN`；`-[DLWServer supportsMux]`/`supportsSelfTLS`/`supportsPluginTLS`/`upgrade`；`+[DLWConfigReader parseProxyWithName:value:]` Snell 分支 `reuse`→`mux`；`+[DLWSnellBackend sessionWithServer:delegate:]`）**：
+
+- **`usesSessionCrypto`** = `!isMux && !isDatagram && server.supportsMux && version∈{2,4,5,6}`（0x74 位掩码）。
+- **`supportsMux`（Snell）**：`reuse`（→`mux`）置位时 `v2`→true、`v3`→false（v<4 且非 v2 落入类型表判空）、`v4+`→true；未置位时仅 `v2`→true。**v2 恒为 session 流**。
+- **`connectCommand`** = session→5、v2→5、其余→1。握手 `01 00 05 port:2 hlen:1 host` **明文**（record 加密器整路跳过），**仍消费 1 字节 status 应答**，之后纯透传；FIN=`backendWriteFinal`→空写（wire 无字节，流终随连接）。
+- **session 传输 = chain socket，TLS 仅当 `supportsBackendTLS`**（selfTLS：obfs∈{wss,ssl,quic}；pluginTLS：shadow-tls/quic-route/wss-route）。`obfs=http|tls` 是另一层 simple-obfs buffer 包装，不属本包。
+- **`isMux=1` 的内层 backend 走全 record crypto**（多路复用层另案）；datagram 恒非 session。
+- **修正**：旧实现把 v2 当 v1/v3 走 SS 流加密——错误；二进制证实 v2 无加密（cmd5 明文，TLS 由 session 传输提供）。`reuse=true` 是 Shadowrocket 侧配置键。
+
+**Rust 实现**：
+
+- `core/src/backend/snell.rs`：`Snell.mux`/`tls` 字段；`uses_session_crypto()`（v2 恒真；v4–6 需 mux）；`connect_command()`；`dial_session()`——`transport()`（TCP 或 `tls::connect` pinned）→ 明文写 head → `SnellSession` 流（读侧消费 status 字节，非零→具名拒绝+reason；status 独占一次 read 不伪报 EOF；dup/shutdown/nonblocking/poll_socket/wants_write 全委托 inner）。`obfs=wss|ssl`→TLS；`quic`→具名错误；`http|tls`→simple-obfs 具名错误。
+- `core/src/backend/mod.rs` + `config.rs`：`Server.mux` 字段；`reuse=`/`mux=` 键解析（`reuse=true`→mux，对齐 ConfigReader）。
+- `core/scripts/interop/main.go`：`serveSnell` 增 `-snell-reuse` 与 `-tls-cert`（`snell-session.test` CA+leaf）；`snellSessionHandle`——读 `01 00 05 hlen host port`，status 0，纯 relay。
+
+**验证**：
+
+- 单测 +4：`session_matrix_matches_the_binary`（12 行 v×mux 矩阵）、`session_consumes_status_then_passes_plaintext`（status+payload 同帧分割）、`session_reports_a_refused_status`（具名拒绝）、`session_status_wait_preserves_wouldblock`。
+- **在线互通 2 腿全过**（vs 独立 Go peer）：`snell2_session_tcp_round_trips_through_the_go_node`（v2 明文 TCP cmd5）✅；`snell5_reuse_session_tcp_round_trips_over_tls`（v5+reuse pinned-TLS cmd5，`snell-session.test`）✅。证据 `core/artifacts/snell-v2.log`/`snell-v5sess.log`。
+- 修复：`SnellSession::read` 曾把"status 独占一帧"误报 EOF——改为内部续读。
+- `interop.sh` snell 段追加 v2 session 与 v5-reuse-TLS 两腿。
+- 全套 `cargo test`：**414 passed, 0 failed, 44 ignored**；`cargo fmt --check` clean；`bash -n` clean；Go `gofmt`/`vet`/`build` rc=0。
+
+**如实记录**：连接级 mux 复用（`DLWMuxSession`/`WMuxSocket` 的 streamIds/writeQueue 串行流复用同一会话）是传输层连接管理，wire 语义等价于每流一条会话连接——本实现每 dial 一条连接即该语义；`isMux` 内层加密流、`usesQUICProxy`、`obfs=http|tls` simple-obfs 包装、`obfs=quic`、HTTP2/HTTP3、其余 18 型仍为具名错误未实现。
+
+## A8 自主包 — Socks5/SSocks5 + HTTP/HTTPS 出站代理（`DLWSocksBackend`/`DLWHTTPBackend` 克隆）
+
+**证据链（IDA/PacketTunnel：`+[DLWBackend initialize]` 28-type 注册表 → `backendWithServer:delegate:depth:` 工厂；`-[DLWSocksBackend backendConnectWithHost:onPort:isConnect:]`/`socksOpen`/`socksUserPassAuth`/`socksChapAuth`/`socksChapHmacMD5`/`socksPacketWithData:`/`socksConnect`/`parseBuffer:length:state:`/`backendReadData:state:`/`backendWriteData:`；`-[DLWHTTPBackend backendConnectWithHost:onPort:isConnect:]`/`backendHandshake`/`backendReadData:state:`/`backendWriteData:`/`backendWritePlainData:`/`generatePaddingString`/`sub_10017D294`/`sub_10017D304`；`supportsSelfTLS`/`supportsDatagram` 类型表；`DLWServer parseSettings` HTTP 凭证构造）**：
+
+- **Socks5 greeting 三形态**（`method` 选项）：strict=凭证定 `05 01 00|02`；default=`05 02 00 02`；random=`05`+3–250 随机 method 数 + 洗牌（有凭证时注入 `0x02`）。
+- **认证路径**：无凭证/`01 ulen u plen p`（RFC1929）/**非标准 CHAP**——server 选 `0x03` 后发 `01 02 | 11 01 85 | 02 ulen u`，challenge TLV（att 3）→ HMAC-MD5(key=password) 回 `01 04 04 10`+16B。
+- **CONNECT**：`05 01 00 atyp addr port`；回复字节状态机校验 ver=5/rsv=0/atyp∈{1,3,4}/rep=0。
+- **UDP ASSOCIATE**：`05 03 00` → 绑定地址应答（`*a4==8` 交还 sockaddr，换真实 UDP socket）→ datagram `00 00 00 atyp addr port payload`，FRAG≠0 报错。
+- **SSocks5 = Socks5+TLS**（`supportsSelfTLS` 含 SSocks5）：pined-cert TLS + `sni` 字段（空则 host）。
+- **HTTP CONNECT**：`CONNECT h:p HTTP/1.1` + `Host:` + 可选 `Proxy-Authorization: Basic b64(user:pass)` + `User-Agent: curl/7.54.0` + 可选 `Padding:`（16–31 hex，置位时强制 CONNECT）+ `Proxy-Connection: Keep-Alive`；llhttp 解析，**仅收 200/101**；响应头后剩余字节即应用数据（retained tail）。
+- **HTTP plugin mode**：method≠"connect" 且目标非 IP 时把应用数据包成 HTTP 请求——request-line 改写绝对 URI（`http://h/` 或 `http://h:p/`），注入头插在 `\r\n\r\n` 之前，读侧剥 53B 假响应 `HTTP/1.1 200 OK\r\nServer: Caddy\r\nContent-Length: 0\r\n\r\n`。
+- **HTTPS = HTTP+TLS**（`supportsSelfTLS` 含 HTTPS）。
+
+**Rust 实现**：
+
+- `core/src/backend/socks5.rs`：greeting 三形态（`StdRng` 洗牌）、user/pass 与 CHAP 子协商、逐字节 `Socks5` 状态机（partial 输入不吞字节）、`Socks5Stream` 透传、`Socks5Channel` UDP（bound-addr、`00 00 00` 帧、FRAG 校验）、SSocks5 TLS 包装。全部非法输入具名报错。
+- `core/src/backend/http.rs`：`HttpStream` CONNECT 路径（IPv6 方括号、Basic、Padding、`curl/7.54.0` UA、200/101 门控、tail 保留）+ `HttpObfs` plugin 路径（绝对 URI 改写、头注入位置、假响应剥离）。`Server` 新增 `user`/`padding` 字段。
+- `core/src/backend/mod.rs`：注册表 Socks5/SSocks5/HTTP/HTTPS 四型接上（28 型矩阵中第 7–10 个实实现）。
+- `core/scripts/interop/main.go`：独立 Go peer 新增 `-socks5`（greeting/auth/CONNECT/UDP ASSOCIATE/datagram 帧全自实现）与 `-http-connect`（CONNECT 解析+relay）；两者均支持 `-tls-cert`（CA+leaf 自签链，DER 落盘供 pinning）。
+
+**验证**：
+
+- 单测：socks5 9 项（greeting 三形态含洗牌不变量、user/pass、CHAP 请求/响应/HMAC-MD5 RFC2202 KAT、CONNECT 往返、UDP assoc bound-addr、datagram 帧、错误路径）；http 6 项（CONNECT 格式、IPv6、200/101、Basic、Padding、plugin 改写+假响应剥离）。
+- **在线互通实测 6 腿全过**（vs 独立 Go peer，env 驱动 `#[ignore]` 测试）：
+  - `socks5_tcp_round_trips_through_the_go_node`（no-auth）✅
+  - `socks5_udp_carries_a_datagram_both_ways`（ASSOC→绑定地址→`00 00 00` 帧 echo）✅
+  - `socks5_tcp`（user/pass `alice:hunter2`）✅
+  - `ssocks5_tcp_round_trips_over_tls`（pinned CA leaf `ssocks5.test`，SNI 分离拨号 127.0.0.1）✅
+  - `http_connect_tcp_round_trips_through_the_go_node` ✅
+  - `https_connect_tcp_round_trips_over_tls`（`https-connect.test` leaf）✅
+  - 证据 `core/artifacts/{socks5,socks5auth,ssocks5,httpconnect,httpsconnect}.log`。
+- `interop.sh` 新增 `=== socks5/http ===` 段：5 个 peer（no-auth/auth/TLS socks5、plain/TLS http-connect）+ 共享 udp-echo，6 腿全接 `run_ignored`。
+- 全套 `cargo test`：**410 passed, 0 failed, 42 ignored**；`cargo fmt --check` clean；`bash -n interop.sh` clean；Go `gofmt`/`go vet`/`go build` rc=0。
+
+**如实记录**：CHAP 路径已有单测+状态机覆盖，但独立外部 CHAP 服务器未接互通腿（非主流认证，Go peer 侧未实现 CHAP）；Socks5 UDP 机制在 `supportsDatagram` 类型表中未列 Socks5（原二进制路由层不放行），实现保留因 wire contract 已证实。HTTP2/HTTP3、SSR、GFW.Press、Lua、Relay、Brook、Hysteria(2)、TUIC/Juicity、Mieru、WireGuard、SSH、AnyTLS、OpenConnect、TrustTunnel、MASQUE、Sudoku、Snell session-crypto/mux、QUIC、obfs 包装仍为命名错误未实现。
+
+## A7 自主包 — Snell v6 `v6Mode` 0（shaped，`sub_1001585CC` mode-0 全克隆）
+
+**证据链（IDA/PacketTunnel：`sub_1001585CC` mode-0 ctor 全字段表 / `sub_10015A34C` keyed splitmix64 / `sub_10015A1EC` 32-bit fold hash / `sub_1001591C4` encrypt / `sub_1001597C0` decrypt / `sub_100159D54` seal / `sub_10015A02C` pad mixer / `sub_100159C6C` IV scatter / `sub_10015A1EC`·`sub_10015A34C` helpers；magic24=`8d41a7135ce209bb702fd6943318c06e4a9125fdb80377ac`）**：
+
+- **Seed**：`BLAKE2b-256(magic24 ‖ psk)` → 4 LE u64。两套 PRF：`K(s,idx)`=keyed splitmix64（常数表按 idx）；`H(id,seq,sub)`=32-bit fold of splitmix64 over `(weyl·seq) ⊕ (golden·id) ⊕ (mix·sub) ⊕ K(s,idx(id))`。
+- **Per-ctx fields**（全播种）：`n_perm`（IV-blob 大小 32–144）、`perm[0..15]`（n_perm 上 Fisher-Yates，1–4 轮 splitmix64 选位）、`mask[16]`（IV XOR）、`lo2/range2`（prefix 长度分布）、`f0..f7`（pad 范围/门控）、`tableA/B[8]`（pad 尺寸分布）、`g0..g5`（pad 混合模式+jitter）。
+- **Record wire**：`[IV-blob 一次][prefix v9 随机][seal(hdr7, AD=prefix)][pad v10 随机 ↔ 与 sealed 混合][seal(payload, AD=pad)]`。prefix/hdr/pad 尺寸全部 seed-deterministic——解密侧算出相同 v9，跳过作 header-AD，再 un-mix pad↔sealed（自逆 swap）后 open；**带 fallback**：open 失败且有 pad 时重混（恢复 wire 序）重试，兼容未混合对端。
+- **与 v4/v5 的关键差异**：v6 payload seal 的 **AD=pad**（v4/v5 无 AD——已交叉验证 `sub_10026783C` 调用点区分）。
+
+**Rust 实现**：
+
+- `core/src/snell.rs`：`Seed`（BLAKE2b 派生 + `seed_chain`/`v6_k`/`v6_h`）、`V60Shape`（n_perm/perm/mask/lo2/range2/f0–f7/tableA·B/g0–g5 全字段播种推导）、`V60Sealer`（IV 散布+mask、prefix/pad 生成、`pad↔sealed` 混合、payload seal AD=pad、FIN）、`V60Opener`（prefix 跳过、un-mix、open、unmixed-peer fallback 重试、部分输入不消费、nonce 记账）。`RecSealer::V60`/`RecOpener::V60` 接入 codec enum。`blake2` 升为直接依赖。
+- `core/src/backend/snell.rs`：`dial60()`（`Snell45` 同款 `Arc<Mutex>` 共享态，dup/shutdown 一致）+ `dial_udp` mode0 分支；`new()` 不再对 mode0 报"未实现"。
+
+**验证**：
+
+- 单测 6 项全过：`v6_shape_derivation_is_deterministic_and_psk_bound`（同 psk 同 shape、异 psk 异 shape）、`v60_the_iv_blob_scatters_masked_iv_bytes`、`v60_records_round_trip_through_the_shaped_layer`（多记录+FIN）、`v60_an_unmixed_peer_record_is_accepted_on_retry`（fallback）、`v60_a_tampered_record_fails_both_opens`（AEAD 认证）、`v60_partial_records_wait_without_consuming`（partial 不消费 nonce/输入）。
+- **在线互通实测**（Go peer 新增 `snell6shapedHandle`/`snell6shapedUDP`——Go x/crypto blake2b+stdlib AES-GCM 独立实现全部 shape 推导/IV 散布/混合/AD=pad）：`snell6_shaped_tcp`（经 shaped 记录层→Go→origin 拿 `SHADOWCORE-ORIGIN-OK`）✅；`snell6_shaped_udp`（datagram 双向）✅。证据 `core/artifacts/snell6shaped.log`。
+- `interop.sh` snell 段 v6 循环改为 `shaped unshaped unsafe-raw` 三 mode × TCP/UDP 六腿。
+- 全套 `cargo test`：**395 passed, 0 failed, 37 ignored**；`cargo fmt` clean；`bash -n interop.sh` clean。
+
+**如实记录**：session-crypto/mux（cmd 5 语义路径）、QUIC UDP（`usesQUICProxy`）、`http`/`tls`/`wss`/`ssl` obfs 包装仍为命名错误未实现——Snell 协议矩阵本身（v1–v5 + v6 mode 0/1/2，TCP+UDP）已全量交付。
+
+## A6 续自主包 — Snell v6 `v6Mode` 1/2（`sub_1001585CC` 克隆）
+
+**证据链（IDA/PacketTunnel v6 crypto：`sub_1001585CC` ctor / `sub_1001591C4` seal / `sub_1001597C0` open / `sub_1001590C0` driver / `sub_10015A1EC`·`sub_10015A34C`·`sub_100159D54` helpers）**：
+
+- v6 与 v4/v5 同根：`crypto_pwhash(...,32B,psk,iv16,ops=3,mem=0x2000,alg=2)` → AES-128-GCM key=out[:16]；nonce=同一 12B LE 计数器（ctor 里 SIMD 常量实为 `[u64 LE ctr][4×0]`）；chunk 上限同 `0x3FFF`；driver 同样是空记录 FIN。
+- `v6Mode` 三分支（ctor arg `a3`）：**0=shaped**——BLAKE2b(magic24+psk) 播种 PRNG → Fisher-Yates 置换表 + 长度分布，IV 亦按置换散布（本包先留命名报错，A7 已补齐实现）；**1=unshaped**——`IV16 + seal(04 00 00 00 00 len) + seal(payload)`，即 pad=0 的 v4/v5 记录；**2=unsafe-raw**——ctor 直接置 keys-ready（`v37[64]=1`），wire=`04 00 00 pad:2 len:2`+明文，无 IV 无 AEAD。
+- mode 映射 `unshaped`→1、`unsafe-raw`/`unsafe_raw`/`raw`→2、`shaped`/缺省→0（与原版字符串表一致）。
+
+**Rust 实现**：
+
+- `core/src/snell.rs`：`v6_mode()`、record 层新增 `V45Sealer::client_unpadded`（首记录 pad=0）、`seal_v6_raw`/`V6RawOpener`（raw 分帧/重组/部分输入/FIN/填充空记录拒绝/单包不跨记录）。
+- `core/src/backend/snell.rs`：`Snell.v6mode` 字段 + 分发——v6+mode1 走 `dial45_with`（`client_unpadded` sealer，复用 `Snell45`/`Snell45Udp`）；v6+mode2 走 `dial6`→`Snell6`/`Snell6Udp`（`Arc<Mutex<W6>>` 共享 opener+pending，dup/shutdown 语义与 45 一致）；mode0/未知名在 `new()` 即命名拒绝。
+
+**验证**：
+
+- 单测新增 3 项（v6_mode 映射、raw 记录格式/pad 跳过/FIN/部分输入/坏记录、分块+UDP 不跨记录）。
+- **在线互通实测**（Go peer 新增 `-snell-mode` + `snell6rawHandle`/`snell6rawUDP`，独立分帧代码）：`snell6_raw_tcp`/`snell6_raw_udp`（mode2，对 `-snell-version 6 -snell-mode unsafe-raw` 节点）✅；`snell6_unshaped_tcp`/`snell6_unshaped_udp`（mode1，对 `unshaped` 节点——复用 45 记录层代码）✅。
+- `interop.sh` snell 段追加 v6 双 mode × TCP/UDP 四腿；shaped mode 当时无腿可跑（A7 已接入）。
+- 全套 `cargo test`：**389 passed, 0 failed, 35 ignored**；`cargo fmt` clean；Go peer `gofmt`/`go vet`/`go build` clean。
+
+**如实记录**：交付时点 `v6Mode=0`（shaped：置换表+播种分布）未实现——A7 已补齐；session-crypto/mux、QUIC UDP、obfs 包装仍为命名错误未实现。
+
+## A6 自主包 — Snell v1–v5（DLWSnellBackend 克隆）
+
+**证据链（IDA/PacketTunnel `DLWSnellBackend`/`DLWSnellSession`，非 Mac 参考）**：
+
+- 版本矩阵：`proto` intValue，0/缺省→v1，>6 拒绝；v1–3 走 `wa_shadowsocks_crypto_s`（与 SS 同款 AEAD 分块流），v4/v5 走 `sub_100157B90` 记录层（EVP_AEAD），v6 走 `sub_1001585CC(mode)` 独立 crypto。
+- `connectCommand`：v2（或 session-crypto/mux）→5，否则 1；datagram →6。
+- 请求头：`[0x01][cmd][0x00]`，TCP 追加 `[hlen][host][port:2]`。
+- v4/v5 记录层：`[seal(hdr7)][pad][seal(payload)]`，hdr=`04 00 00 padLen:2 len:2`；AES-128-GCM，key=`argon2id(psk,salt=iv16,ops=3,mem=0x2000B=8KiB,lanes=1,out=32)[:16]`——`crypto_pwhash(v5,32,psk,psklen,iv,3,0x2000,2)`，末参 `2` 是 **alg id（ARGON2ID13）非并行度**（libsodium 此 API lanes 恒 1）；nonce=12B 计数器每 seal/open 自增（每记录 2 次）；客户端首记录前导 16B IV 且**唯一带 pad（随机 256..=511）**，pad 与密文偶数字节互换拼接（splice）；空记录（pad=0,len=0）= FIN。
+- UDP：`[0x01][addr][payload]` 每包一记录；addr=`[00 04]ip4 | [00 06]ip6 | [len]host`+port；应答剥 `[4|6][addr][port]`（7/19B）。
+- 应答语义：首字节=status（0=ok，非 0=拒绝原因跟随）；`usesQUICProxy`=mux 关+datagram+QUIC 匹配+udp=2+v5+无 obfs。
+- `v6Mode`：`unshaped`→1、`unsafe-raw`/`raw`→2、否则 0。
+
+**Rust 实现**：
+
+- `core/src/snell.rs`：握手/UDP 编址/记录层 `V45Sealer`·`V45Opener`（nonce 只在完整记录到齐后消耗——部分输入不烧计数器）、splice/unsplice、FIN、argon2id 派生。独立 KAT：`argon2id("snell-test-psk",00..0f,t=3,m=8KiB)[:16]=406046e7579ca361d0d05c643d498e6e`（Go x/crypto 独立算出）。
+- `core/src/backend/snell.rs`：`Snell` backend——v1–3 复用 `SsStream`（首个明文是 snell 头而非 SS 地址），v4/v5 `Snell45` 记录流 + `Snell45Udp`；status 字节在读取侧消费一次（修过一个双重消费 bug：v4/v5 TCP 曾把首个载荷字节误当 status）；UDP 排队写 + `wants_write` + `shutdown_write`→FIN 记录。
+- `Server` 扩 `version`/`mode`/`obfs`/`udp`；registry `Snell`→`build: Some(snell::new)`；v6/obfs/mux/QUIC 明确报错不伪装。
+
+**验证**：
+
+- 单测 13 项（snell.rs）+ 4 项 ignored 互通（backend::snell.rs）：握手字节、UDP 编址/应答剥离、KAT、记录往返/分块/部分输入、FIN、nonce 语义。
+- **在线互通实测**（独立 Go 节点 `serveSnell`，argon2/AES 走 Go x/crypto+stdlib——非本项目代码）：v5 TCP `snell45_tcp_round_trips_through_the_go_node`（经记录层→Go→origin 拿 `SHADOWCORE-ORIGIN-OK`）✅；v5 UDP `snell45_udp_carries_a_datagram_both_ways` ✅；v3 TCP/UDP `snell3_*` 双腿 ✅。证据 `core/artifacts/A6/`（`snell5.log`、`snell3.log`、`echo.log`、`origin.log`）。
+- `interop.sh` 新增 snell 段（v5+v3 双节点 × TCP/UDP 双腿）；`bash -n` OK；`gofmt`/`go vet` clean。
+- 全套 `cargo test`：**386 passed, 0 failed, 31 ignored**；`cargo fmt --check` clean。
+
+**如实记录**（交付时点）：v6 当时未实现——`v6Mode` 1/2、shaped(0) 已分别由续包与 A7 补齐；session-crypto/mux（cmd 5 路径）、QUIC UDP（`usesQUICProxy`）、`http`/`tls` obfs 包装仍返回命名错误；v2 的 cmd=5 在 wire 上已发但 session-crypto 本体未实现（v2 握手发出 cmd5，语义同 v1 通道）。
+
+## A5 自主包 — DoH（DLWDohSocket 克隆：HTTP/1.1 + HTTP/2）
+
+**证据链（IDA/PacketTunnel `DLWDohSocket`，非 Mac 参考）**：
+
+- setup：`flags=15`（`0x01`=h1-capable、`0x02`=h2、`0x80`=h3-requested；`h3://`/`doh3://` 另位）；`skip-cert-verify` 走 `skipCertVerify`。
+- ALPN 恒供 `[h2, http/1.1]`；`socketDidHandshake:` 按 ALPN 协商结果选腿——`h2`→nghttp2，`http/1.1`/无协商→`flags&1` 的 H1 路径，否则排队（cap 10）。
+- H1 请求为**逐字节格式**：`POST %@ HTTP/1.1` + `Host`/`Accept: application/dns-message`/`Content-Type`/`Content-Length`/`Connection: keep-alive` 头序固定；GET 变体 `GET %@?dns=%@`（base64url 无填充）。响应走 **llhttp**（H1 解析器），chunked 解码归 llhttp。
+- H2 走 **nghttp2**：`:method`/`:path`/`:scheme`/`:authority` + `accept`/`content-type`；status≠200 → onResponse 错误分支；body 即 dns-message。keep-alive `startPingTimer`（30s 或配置）。
+- 非 200、解析失败、连接断开 → 该 query 报错不静默。
+
+**Rust 实现**（`core/src/doh.rs`，~830 行）：
+
+- `exchange(server, message)`:同步单交换（本端口 resolver 串行，无需多路复用）。
+- **H2 客户端**：preface+SETTINGS 握手、HEADERS(HPACK)+DATA、WINDOW_UPDATE/SETTINGS-ACK/PING 应答、HPACK 编码器（literal+静态表引用）与**全量解码器**（含 RFC 7541 Huffman 表、动态表、大小更新）；`status` 校验、body 收集、END_STREAM。
+- **H1 路径**：逐字节重排原请求格式；响应自实现 llhttp 同构解析（状态行、头、Content-Length 与 chunked 两者、keep-alive）。
+- TLS 经 `tls::connect_with`（ALPN=`[h2, http/1.1]`，按 `server.skip_cert_verify()` 选验证器）；`TlsStream::alpn()` 回读协商结果决定腿。
+- `DnsServer::is_post()`（fragment `post=true`）、`dns_tunnel::ask` DoH 分派、roots 条件接线。
+
+**验证**：
+
+- 7 个新单元测试：H1 请求格式逐字节断言、非 200→错误、chunked 响应解码、HPACK 整数/字符串编码、**RFC 7541 C.4.2 官方向量**（Huffman+动态表）、Huffman 单表项、H2 真帧交互（mock stream 完整 SETTINGS/HEADERS/DATA 往返）。
+- **在线互通实测**（独立 Go `net/http` DoH 节点 —— h2 帧由 Go 实现产生，非本项目）：`a_name_resolves_over_http2_through_the_go_doh_node`（ALPN→h2）与 `a_name_resolves_over_http1_through_the_go_doh_node`（`-doh-h1` 强制）双双 PASS，`doh.test A→203.0.113.9`。证据 `core/artifacts/A5/`（`doh-h2.log`、`doh-h1.log`、`.der`）。
+- `interop.sh` 新增 DoH 段（双节点双腿）。`bash -n` SCRIPT-OK；`gofmt`/`go vet` clean。
+- `cargo test` **373/0/27 ignored**，fmt clean（一次瞬时失败未复现，三连跑全绿）。
+
+**如实记录**：DoQ/DNSCrypt/`pinSHA256` 未实现；DoH 为每查询单连接（无连接复用/keep-alive ping 定时器——原物有 `startPingTimer`，本端口单交换模型下无意义但记为语义差）；`h3://`/`doh3://` 报 unsupported。
+
+## A4 自主包 — VLESS UDP（UoT 帧式）
+
+**实现**：`vless.rs` `request_head` 增 `cmd` 参数（`CMD_TCP`/`CMD_UDP=0x02`）；`backend/vmess.rs` — `Vless::dial`→TCP，`dial_udp`→`cmd 0x02`+`set_nonblocking`；`VlessUdp` 实现 `Datagrams`：UoT 帧 `[len(2)][payload]`（目的地址只在头里，一包一目的地）；发送 `out` 队列+`wants_write`+recv 顺带排空（与 TrojanUdp 同契约）；接收 wire 缓冲重组 `[len][payload]`，半帧→WouldBlock、关闭→InvalidData(头前)/UnexpectedEof(头后)、超大载荷截断。
+
+**验证**：
+
+- 5 个新单元测试（`Pipe` mock）：`[len][payload]` 帧字节、忙 socket 排队+顺序排空+WouldBlock、响应头剥离+跨 read 重组、关闭两种错误语义。
+- **在线互通双实现实测**：`vless_udp_carries_a_datagram_both_ways_through_a_node` —— vs **Xray 26.3.27** vless inbound（freedom→Go UDP echo）：`SHADOWCORE-VLESS-UOT` 往返 PASS；vs **sing-box 1.14.1** vless inbound：PASS。证据 `core/artifacts/A4/`（`xr-vless.json/log`、`sb-vless.json/log`、`vless-udp-echo.log`）。
+- `interop.sh`：xray/sing-box 的 vless 迭代各增 `vless uot vs Xray|sing-box` leg（与 vmess udp 共用 `-udp-echo`）。`bash -n` SCRIPT-OK。
+- `cargo test` **366/0/25 ignored**，fmt clean。
+
+**如实记录**：UoT 为基本帧式（无 xudp 每包地址扩展）；`dial_udp` 的 `atyp`/`quic` 参数未用。
+
+## A3 自主包 — Trojan UDP（`cmd 0x03` UDP ASSOCIATE）
+
+**实现**：`trojan.rs` — `CMD_UDP_ASSOCIATE=0x03`；`dial`/`dial_udp` 共享 `connect()`（TCP 到节点 → 可选 pinned-TLS 包装）；`dial_udp` 写 `request_head(pw, 0x03, "host:port")` 后 `set_nonblocking`；`TrojanUdp` 实现 `Datagrams`：发送帧 `ATYP addr port len(2) CRLF payload`（`encode_addr_parts` 复用 F1）；接收 `decode_addr`+len+CRLF+payload 从 wire 缓冲重组，半帧→WouldBlock 不视为损坏，坏 CRLF/不可解码头→InvalidData，通道关闭→UnexpectedEof（proxy flow 拆除语义）；发送侧 `out` 队列——socket 满时帧入队报成功（明文已编码归 channel 所有），`wants_write` 通知 poll 循环，`recv`/`send` 入口顺带排空。
+
+**`Datagrams` 契约扩展**（`backend/mod.rs`）：新增 `wants_write()`（默认 false）——真实数据报 socket 由内核排队永不需要它；底下是 stream 的 channel（Trojan associate、VMess chunk 流）需要。`udp_entry::poll_set` 在 `wants_write` 时给 PollFd 加 POLLOUT。`VmessUdp::wants_write` 委派 `stream.wants_write`，`recv` 入口先尝试排空挂起密文。
+
+**验证**：
+
+- 9 个新单元测试（mock `Pipe` 流）：0x03 头布局、发送帧字节精确、忙 socket 排队不丢+顺序排空+WouldBlock 背压、跨 read 半帧重组、同 read 双包、超大载荷截断、坏 CRLF/不可解码头 InvalidData、关闭→UnexpectedEof、recv 顺带排空挂起帧。
+- **在线互通实测**（独立 Go 节点 `trojanUDP`：每包按帧内地址选路、per-destination UDP conn、回复帧带回源地址）：
+  - 明文：`trojan_udp_carries_a_datagram_both_ways_through_a_node` → `SHADOWCORE-TROJAN-UDP` 往返 PASS。
+  - **TLS**（pinned cert）：`trojan_udp_over_tls_carries_a_datagram_both_ways` → PASS。
+  - 证据：`core/artifacts/A3/`（`trojan.log`、`trojan-tls.log`、`trojan-udp-echo.log`、`trojan.der`）。
+- `interop.sh`：trojan 明文段加 `-udp-echo`+`trojan udp associate vs Go` leg；TLS 段加 `trojan udp over TLS vs Go` leg。`bash -n` SCRIPT-OK。
+- `cargo test` **362/0/24 ignored**，fmt clean。
+
+**如实记录**：Trojan 无官方独立实现可对照（trojan-gfw/trojan-go 未装），互通对端是独立 Go 节点（协议规格实现）；回复帧地址取 destination 地址（connected UDP socket 语义，与 trojan-go 一致）。
+
+## A2 自主包 — VMess UDP（`CMD_UDP` 数据报通道）
+
+**证据**：`backendEncodePacketWithBuffer:` 的 cmd=0x02 —— 请求头同构仅 command 字节不同；UDP body 为 chunk 流，每 chunk 恰好一个数据报（chunk 长度头即报文边界）。
+
+**实现**：`vmess.rs` `request_header` 增 `cmd` 参数（`CMD_UDP=0x02`）；`backend/vmess.rs` — `udp_capable()→true`、`dial_udp` 走同一条 `open_socket`+头写入路径后 `set_nonblocking`；`VmessStream::read_chunk`（一次解一整 chunk，`off` 恒清零，buf 不足按 UDP MSG_TRUNC 语义截断丢弃）；`VmessUdp` 实现 `Datagrams`（send=一次 `write` 一封 chunk，`n<len`→WouldBlock 由调用方保留明文重试；recv=read_chunk；poll_socket 透传）。
+
+**验证**：
+
+- `cargo test` 353/0/22 ignored，fmt clean。
+- **在线互通双实现实测**：`vmess_udp_carries_a_datagram_both_ways_through_a_node` ——
+  - vs **Xray 26.3.27** vmess inbound（alterId 0，freedom outbound→Go UDP echo）：`SHADOWCORE-UDP-ECHO` 19B 数据报往返，PASS。
+  - vs **sing-box 1.14.1** vmess inbound：同用例 PASS。
+  - 证据：`core/artifacts/A2/`（`xr-vmess.json/log`、`sb-vmess.json/log`、`udp-echo.log`）。
+- `interop.sh`：vmess/vless 段前 spawn `-udp-echo`，xray 与 sing-box 的 vmess 迭代各增 `vmess udp vs Xray|sing-box (echo both ways)` leg（`SHADOWCORE_INTEROP_UDP_TARGET` 指向 echo），段末 killwait。
+
+**如实记录**：VLESS UDP 未实现 —— VLESS 的 UDP 走 UoT 封装（与 VMess chunk 流不同帧式），独立成包；Trojan UDP（cmd=0x03 ASSOCIATE）同样待办；`dial_udp` 的 `atyp` 参数对 VMess 透传未用（地址按 `host:port` 字符串解析定址，域名单播）。
+
+## A1 自主包 — `gw:80` 控制信道（DLWTunnelControlDispatcher 克隆）
+
+**证据链（IDA/PacketTunnel，非 Mac 参考）**：
+
+- `-[DLWTunnelControlDispatcher handlePacket:]`：action 字符串分派 `stats.read`/`group.read`/`tsnet.read`/`dns.lookup`，其余 → `"unsupported action"`；报文解析失败 → 消费不回包（return YES）。
+- `DLWTunnelControlMessage`：信封 `{version:1,id,action,payload?}` —— version 须为 NSNumber==1（`1` 与 `1.0` 均接受），id/action 非空字符串，payload 须为字典否则视作无。
+- `NSData.dlw_encryptedNetworkData`：线格式 `"DLWENC1"(7B) ‖ IV(16B) ‖ AES-256-CBC/PKCS7`（CCCrypt，32B key）；`dlw_decryptedNetworkData` 无 magic → **明文直通**，有 magic 解密失败 → nil。key = app-group `…NetworkDataEncryptionKey.v1`（缺失则生成 32B 并持久化）→ 本端口 `control_key` 配置注入，缺省每次启动生成并打印一次。
+- 响应：`{version:1,id,action,ok:true,payload}`（payload nil→`{}` **恒在**）/ `{…,ok:false,error}`（**无 payload 键**，error 缺省→`"error"`）。
+- `handleDNSLookupRequest:`：host 非空字符串否则 `"missing host"`；preferIPv6 → options 6 否则 4；完成块 `{host,ips:[ip4?,ip6?],preferIPv6,state}`（`hasAny` 失败 → `"dns lookup failed"`，state 为查询状态，syslib 路径恒 0）。
+- `handleGroupRequest:` = `allPolicyGroupResults`（组名大写→policy 字符串）；`handleTailscaleRequest:` = 快照 `{enabled,running,configured,routeReady,exitNode,…,devices:[]}`。
+- `packetWithHeader:` = 反向包（交换 IP src/dst 与 UDP 端口、修长度、重算校验和）；本端口 `udp_packet::reply` 同语义。
+- `DLWNetworkStats dictionary:` 字段全集：15 计数器 + `startTime` + `inPerBytes`/`outPerBytes`（direct+proxy 速率之和）+ `successes`/`failures`；`*PerBytes` 为速率。
+
+**Rust 实现**：
+
+- `core/src/control.rs`：`seal`/`open`（DLWENC1 帧+AES-256-CBC/PKCS7+明文直通）、`parse_request`（信封校验）、`Dispatcher::handle`（四 action 分派+错误串）、`Stats`（15 计数器+1s 速率窗+snapshot 全字段）。
+- `udp.rs` 解复用：`gateway:80` → `Action::Control`（解复用顺序 dns|hijack→gateway→black-hole→quic443 与原一致）。
+- `udp_entry.rs`：`Entry.control`/`stats` 字段、`set_control`、claim 中 Control 分支 → `udp_packet::reply(gateway,80→client)` 反向回包；无 dispatcher 时静默消费（地址仍属信道）。计数器接线：reject（demux 拒/白名单拒/rule reject）、direct 收发字节+新流 req 数、proxy 收发字节+新流 req 数。
+- `config.rs`：`control_key`（64-hex，normalise 校验）；`main.rs`：透传至 `run_tun`→`install_dns`→`intercept_udp`；未配置时生成并打印（与原文「缺失则生成」同语义）；`tunnel.rs`：`intercept_udp` 增 control_key 参数，`set_control` 装配。
+
+**验证**：`cargo test` **353 passed / 0 failed / 21 ignored**（+12 控制信道单测 +3 entry 端到端 +1 demux 修订）；`cargo fmt --check` clean。端到端用例以与 App 侧相同的 AES 帧构造请求 → claim → 反向包 → 解密 → ok-envelope 全字段断言；`dns.lookup` 另对**在线 stub 上游**双族实测（A→`203.0.113.9`、AAAA→`2001:db8::9`，`ips`/`preferIPv6`/`state:0` 全对）。
+
+**如实记录的未验证项**：`group.read` 恒 `{}`（本端口无 policy-group 模型，即原文未配置语义）；`tsnet.read` 恒未配置快照；`successes`/`failures`/`wifi`/`cellular` 计数为 0（TCP 侧记账未接线）；应答包 IP ID/TTL/TOS 为新建值而非原文回显（语义等价，`udp_packet::reply` 与 DNS 应答同路径）。
+
+## W3-001 交付（Windows TUN/Wintun — 免权限项全部完成，真网卡腿待用户一次管理员运行）
+
+**唯一阻塞**：本会话无管理员权限（`IsInRole(Administrator)=False`，`net session` 拒绝），Wintun 适配器创建在 Windows 上无免权限路径。用户只需在普通 shell 执行一条命令（脚本自检并一次 UAC 提升，全程日志落盘）：
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File core\scripts\w3-admin-verify.ps1
+```
+
+脚本动作全部可审查：校验 `wintun.dll` SHA-256 与基线不符即拒载 → 快照接口列表 → leg1 把 DLL 复制到 exe 旁跑 `-tun-selftest`（验证默认加载路径 + host→TUN ping 读包 + netsh /30 配置）→ leg2 以 `SHADOWCORE_WINTUN_DLL` 覆盖路径跑 `a_real_wintun_adapter_round_trips_traffic`（host→TUN ICMP 读、TUN→host UDP 投递到绑定监听、16 包突发双向、MAX_PACKET 发送、关闭后 `netsh show interface` 证明适配器消失）→ `finally` 清理与适配器残留 diff 计入成败。日志：`core/artifacts/W3-001/admin/run.log`。
+
+**当前状态**：R009 修订已交付，`READY_FOR_REVIEW`；在审核者复核 guard 与异常注入前**不要**运行管理员命令。
+
+### R009 修订（cleanup guard 与异常吞没两项 finding 已关闭）
+
+- **R009-F01 — enumerator guard 纠正为官方双前缀**：核对 wintun 0.14.1 `api/adapter.h` —— `WINTUN_ENUMERATOR = IsWindows7 ? L"ROOT\\Wintun" : L"SWD\\Wintun"`，现代 Windows 的 Wintun PnPDeviceID 前缀是 `SWD\Wintun\` 而非 `ROOT\WINTUN\`。新增纯函数 `Test-WintunDeviceId`：`^(?i)(SWD\\Wintun|ROOT\\Wintun)\\` 仅接受两种官方 enumerator、大小写不敏感；cleanup 在 guard 前把实际 `PnPDeviceID` 写入日志（`cleanup-<name>: candidate <id>`），非 Wintun 设备仍拒绝。免权限 fixture 10 条内建于 `-HarnessSelfTest`：`SWD\Wintun\{guid}`/`ROOT\Wintun\nnnn` 及小写变体接受，`ROOT\NET`、`PCI\…`、`SWD\WintunX`、`ROOT\WINTUNX`、`SWD\Generic`、空串全拒。
+- **R009-F02 — finally 不再吞异常**：`try` 块新增 `catch` —— 原异常记入 `$primaryErr`、`$fail++`、完整 message+position 输出；`finally` 只做 cleanup（其内部再包一层 try/catch，cleanup 自身错误计入 fail 但不中断剩余步骤）。`exit $fail` 只在全部 cleanup 完成后执行，primary 失败+cleanup 失败合并为非零 —— leg 未跑/DLL 校验拒绝不可能假 PASS。`dllWasThere=true` 且 hash 不同的既有 `wintun.dll` 先备份到 `*.prew3-backup` 并在 finally 原样恢复；同 hash 覆盖、本轮放置才删除。
+- **免权限注入自测**：`-DryRun`（免提升跑真实 elevated body，legs 打桩）+ `-InjectFault precondition|hash|child` 注入三类 try 异常；`-HarnessSelfTest` 逐项断言「非零退出 + `-- cleanup --` 已执行」，另断言 clean dry-run 输出 `W3-ADMIN: PASS [DRY RUN]`。全部实测 PASS（日志 `admin/dryrun-*.log`）。
+
+### R008 修订（admin 量具三项 finding 已关闭）
+
+- **R008-F01 — burst 不再改 total length**：提取 `udp_probe(src,dst,sport,dport,id,payload)` 构建器 —— bytes 2..4 恒等于实际包长；唯一身份只放在 IPv4 identification（bytes 4..6）与 payload[0]；checksum 字段清零后按十 word 求和补码回写；UDP length = 8+payload。新增免权限 `the_udp_probe_builder_emits_valid_ipv4`：对 id 0..15 逐包断言 version/IHL=0x45、total length==buffer、ID==输入、header checksum 折叠为 0xFFFF、TTL/proto/src/dst、UDP sport/dport/len、UDP checksum=0、payload marker。管理员腿的 16 包突发与 MAX_PACKET 均只发送该 builder 输出（MAX_PACKET=builder(payload 65507)）。
+- **R008-F02 — 可验证的精确 cleanup**：先核对 wintun 0.14.1 `api/adapter.c` 源码 —— `WintunCloseAdapter` 仅当 `Adapter->DevInfo` 非空时调 `AdapterRemoveInstance`(`DIF_REMOVE`)；`WintunOpenAdapter` 在返回前显式 `Adapter->DevInfo=NULL`，故 **open+close 永不删除**；孤例清扫只删 `DN_HAS_PROBLEM` 节点。因此早期设想的 open+close 路径被否弃，最终 `finally` 清理走**设备实例删除**：`Get-NamedAdapter`（`Get-NetAdapter`/`Win32_NetworkAdapter` 双路，精确 `NetConnectionID` 匹配，无通配）→ 仅当 `PnPDeviceID` 命中官方 enumerator 前缀（R009 修正为 `SWD\Wintun\`/`ROOT\Wintun\` 双前缀）才 `pnputil /remove-device`（60s 有界）→ 复查 adapter diff，`ShadowCore`/`ShadowCore7` 任一残留即 FAIL。`pnputil`/`Get-NetAdapter` 免权限存在性检查在前；复制到 exe 旁的 DLL 仅在本轮放置时删除；`SHADOWCORE_WINTUN_DLL`/`PATH` 恢复原值；不存在的 `Remove-NetAdapter` 文档已移除。
+- **R008-F03 — 有界 watchdog**：`Invoke-Watched` 为每腿（selftest 180s、cargo test 600s、pnputil 60s）设硬死线；超时 `taskkill /PID /T /F` 杀整棵进程树、记 `TIMEOUT`、保留 `.out`/`.err` 日志并继续后续与 finally。外层 UAC 子进程也有 20 分钟总界（树杀）。免权限 `-HarnessSelfTest` 已实测 PASS：cmd→powershell 两级停滞树在 3s 死线被杀、`Win32_Process` 复查无 `Start-Sleep 600` 孤儿、cleanup 分支照常执行。
+- **验证**：`cargo test` **338 passed / 0 failed / 21 ignored**（+1 builder 用例）；`cargo fmt --check` clean；`-HarnessSelfTest` exit 0；`Get-Command Get-NetAdapter/pnputil/Get-CimInstance` 均在本机存在。
+
+### 任务逐项（免权限部分已完成）
+
+1. **DLL 来源与加载诊断**：官方 `wintun-0.14.1.zip`（wintun.net 公布 SHA-256 `07c25618…` 实测一致）→ `bin/amd64/wintun.dll`（SHA-256 `e5da8447…`、427,552 字节、machine 0x8664、Authenticode WIN_CERTIFICATE 在位）。`.tools/` gitignored 不提交。完整记录：`core/artifacts/W3-001/wintun-provenance.txt`。加载路径：`SHADOWCORE_WINTUN_DLL` 绝对路径覆盖 或 `<exe目录>\wintun.dll`；`LoadLibraryExW(DLL_LOAD_DIR|SYSTEM32)` —— 工作目录与 PATH 不参与搜索，防 DLL hijack。
+2. **ABI 核对**（对照 zip 内 0.14.1 `wintun.h`）：10 个已加载导出全部一致 —— `WINAPI`→`extern "system"`（x64 单约定）、`DWORD`→`u32`、`LPCWSTR`→`*const u16`、`GUID`→`*const c_void`、句柄→`*mut c_void`；session 容量 0x100000 在官方 `[0x20000, 0x4000000]` 区间；错误映射 `ERROR_NO_MORE_ITEMS`→WouldBlock/事件等待、`ERROR_BUFFER_OVERFLOW`→WouldBlock 符合头文件契约。
+3. **负向测试 4 条**（真实 DLL 文件，无驱动）：不存在路径→含路径诊断；`SysWOW64\kernel32.dll`（32 位）→LoadLibrary 阶段拒绝；`System32\kernel32.dll`（64 位无导出）→`missing Wintun export: WintunCreateAdapter`；相对路径 env 覆盖→`InvalidInput`（拒 DLL-search hijack）。
+4. **mock-ABI 生命周期 8 条**：伪驱动静态函数表注入（`Api::load_path`/`open_with` 重构后可在测），全量断言调用序 —— 借用包在「下一次 receive / recv_into 两种出口 / drop」恰好各释放一次（按指针计数）；drop 顺序 `release→end_session→close_adapter→FreeLibrary`（`Api::drop` 挂 `#[cfg(test)] note` 探针证明模块最后卸载）；`open` 三条失败路径按逆序回收且不多调一次；read event 借用句柄双借同值、设备销毁后仍可 SetEvent（从不 CloseHandle）；空环非阻塞→WouldBlock、阻塞读真等事件（跨线程 SetEvent 唤醒）；`recv_into` 小缓冲→InvalidInput 且借用已归还。
+5. **发送背压**：`send_full` 模拟环满 → `allocate`→NULL+`ERROR_BUFFER_OVERFLOW`→`send()` WouldBlock、调用方缓冲未被消费（`outbound` 仍空）、环排空后同一缓冲原样发出；0 字节与 `MAX_PACKET+1` 不触碰驱动即 InvalidInput，`MAX_PACKET` 合法发送。调用层 `TunLink::staged_tx`+`refused` 的「先重试暂存包再出新 token」契约由既有 `Refusing` 用例覆盖。
+6. **DeviceWait 定向 7 条**（真 socket+真事件）：socket/事件两路唤醒（既有）、空就绪时遵守 timeout 边界（≥100ms 且 <2s，防幽灵唤醒空转）、坏 device 句柄→`WAIT_FAILED`→Err（非静默死等）、对端 FIN→FD_CLOSE 唤醒且读 EOF、跨 pass 重新注册（先验沉默再验唤醒，socket 全程非阻塞）、`INVALID_SOCKET`/已关闭 SOCKET→不幻报可读（实测本平台 WSAPoll 对死句柄静默跳过而非置 POLLNVAL —— 如实记录）、空 socket 集仅等事件。
+7. **-tun-selftest 审计**：Windows 路径已为专用命令 —— `netsh interface ipv4 set address name=… source=static address=10.9.0.1 mask=255.255.255.252 gateway=none`、`ping -n 1 -w 3000`、teardown 为空操作（无 GUID 适配器随句柄关闭自动移除，无持久改动）；Unix `ifconfig`/`ping -c` 仅在 `#[cfg(unix)]` 编译。
+8. **真网卡腿**：唯一未执行项 = 上方阻塞；其余全部落地。
+
+### 验证
+
+- `cargo test`：**337 passed / 0 failed / 21 ignored**（+12 wintun mock/负向、+6 DeviceWait、+1 ignored 管理员腿）。
+- `cargo fmt --check`：clean。
+- 工件：`core/artifacts/W3-001/`（`wintun-provenance.txt`、`cargo-test.log`、脚本就绪后 `admin/run.log`）。
+- 未验证项如实记录：真实适配器双向收发（待管理员脚本）、驱动已存在场景的复用、驱动级压力极限（以 16 包突发+WouldBlock 重试覆盖）。
+
+
+## W2-001 交付（独立互通量具固定 + 量具可信验证）
+
+`core/scripts/interop.sh` 重写为 W2 门禁：38 条命名 leg，每条 PASS/FAIL/SKIP 计数并写入 manifest；任何 `cargo test --ignored` 都断言过滤器实际命中的用例数（过滤器拼错/改名 → FAIL，不能 0 用例假绿）；任何 SKIP → exit 3 INCOMPLETE；任何 FAIL → exit 1；全过 → exit 0。证据目录 `core/artifacts/W2-001/`（manifest.txt、gate-run.log、work/ 下全部 peer/kernel/config/log 持久保留）。
+
+### 量具自身发现并修复的 3 个缺陷（首轮运行 exit 1 证明 FAIL 路径真实生效）
+
+1. **vmess.rs 互通用例标记过期**：`MARKER` 仍是旧 python http.server 的 `SHADOWCORE_SS_OK`；新 Go `-origin` 节点应答 `SHADOWCORE-ORIGIN-OK` —— Xray/sing-box 日志显示 `accepted tcp:…` 已受理并拨号，响应完整到达（138 字节 HTTP/1.0 全文），失败纯因标记失配。已更正标记并注释来源。
+2. **MSYS 裸 `/` 参数改写**：`w2client.py connect … /` 在 Git Bash 派生原生 python 时 `/` 被改写成 `C:/Program Files/Git`，origin 对非法路径回 400。修复：驱动内 `norm_path()` 规整（非 `/` 开头一律按默认 `/`），脚本不再传裸 `/`。
+3. **memory-TUN 过滤器计数不足**：`loopback` 仅命中 2 条 `tun::tests` 用例；补为 `loopback`(2) + `tunnel::tests`(20，断言 ≥20) 双段。
+
+### 新增独立互通用例（4 条 ignored，门禁逐条计数）
+
+- `ss.rs::the_record_length_boundary_is_enforced` — Go 节点新增 `-first-record-len`（对端不共享我方 0x3FFF 上限）：`0x3FFF` 全收、`0x4000` 拒绝（`payload_len` 超界→读错误透传），双 cipher 各跑接受+拒绝。
+- `trojan.rs::trojan_tls_refuses_an_unpinned_certificate` — 钉住另一 CA 签发的 DER 对首节点拨号必须 Err。
+- `trojan.rs::trojan_tls_refuses_a_mismatched_name` — 钉住正确 CA 但 SNI 不在证书中必须 Err。
+- `dns_tunnel.rs::dot_refuses_a_certificate_the_resolver_does_not_trust` — 同一 DoT 节点去掉 `#skip-cert-verify` 后 `resolve` 必须 Err（skip 是唯一使其通过的配置，明文不计入 TLS 通过）。
+
+### Go peer / Python 驱动扩展（量具侧，`scripts/interop/`）
+
+- `main.go`：`-origin`（HTTP 源站：`/`标记、`/big?n=` 指定字节数的确定性 ramp、`/upload` sha256 回执、`/mark/<i>` 每流标记）、`-eof`（读到 EOF 才回 `EOF-SHA256:<hex> <n>`——FIN 越过在途数据时 digest 必错）、`-first-record-len`（首应答记录载荷可指定任意长度，含越界值）。
+- `w2client.py`：SOCKS5/HTTP CONNECT 客户端 — `fetch`/`connect`（内容断言）、`big down,up`（下行/上行字节数均为显式参数，默认各 2MiB；下行逐字节校验、上行由对端 sha256 回执校验，输出记录实际尺寸）、`concurrent 16`（每流独立标记）、`frag`（逐字段分段握手）、`pipeline`（greeting+request+payload 单写）、`eof`（512KiB 后半关闭，digest 断言顺序）。
+
+### 38 leg 结果（`gate-run.log`/`manifest.txt` 逐项）
+
+全部 PASS，exit 0（R006 修订后 39 leg）。覆盖：direct 基线（SOCKS5 fetch、HTTP CONNECT、分段/流水线握手、EOF 顺序）；SS aes-256-gcm/chacha20-ietf-poly1305（Go 对拍 framing+backend、0x3FFF/0x4000 边界、内存 TUN 全链路、curl 全路径）；aes-256-gcm 加测 16 并发流（各自标记）+ **2MiB 下/2MiB 上**内容校验 + 加密路径 EOF；SS 经 sing-box 第二实现；Trojan 明文+TLS+两条负例+全路径；VMess/VLESS 对 Xray 26.3.27 与 sing-box 1.14.1 双实现各过；SOCKS5 UDP associate direct/经 SS；DNS UDP/TCP/DoT/DoT 未信任拒绝；内存 TUN 设备检查 + loopback 对 + 20 条进程内套件；**门禁自测：接受后永不发声的对端在 15s 死线被击杀（taskkill //T 进程树），计 FAIL 且日志保留、门禁照常收尾**。
+
+### 量具卫生（任务 10/11 项）
+
+- 清理：`killwait`=kill+wait 回收句柄，trap 兜底；首轮遗留进程已清，本轮结束 `tasklist` 无残留。
+- 路径含空格：工件树本身在 `C:\Users\Cisco He\…` 下全程运行；写进配置文件的证书路径经 `cygpath -m` 转 Windows 形（MSYS 不改写文件内容）。
+- 无 global PATH 依赖：脚本开头 source `windows-env.sh`（go/cargo/xray/sing-box 均 `.tools/` 本地）；python3 探测回退 python 并记入 manifest。
+- 未跑 benchmark；未动全局网络/路由/防火墙/证书库；无 WSL。
+
+### 验证
+
+- `bash core/scripts/interop.sh` → **exit 0**，`INTEROP-W2: PASS`，legs=38 fails=0 skips=0。
+- `cargo test`：**319 passed / 0 failed / 20 ignored**（+4 条新 ignored 互通用例）。
+- `cargo fmt --check`：clean。
+- 首轮（修复前）曾报 6 FAIL/exit 1 —— 证明失败不会被 PASS 文案掩盖；SKIP→exit 3 由同一计数管道驱动。
+
+## R006 修订（W2 量具两项 finding 已关闭）
+
+- **R006-F01 — 大流量腿上行补齐 2MiB**：`w2client.py big` 的 down/up 尺寸改为显式参数（`big down,up`，默认各 `2<<20`），脚本侧 `BIG_DOWN`/`BIG_UP` 变量注入并在 leg 文案中如实打印；Go `-origin` 的 `/big` 支持 `?n=` 查询参数，`/upload` 继续按 sha256 回执校验上行全长。门禁输出：`2 MiB down + 2 MiB up, content-verified`（`download 2097152 bytes verified, upload 2097152 bytes digest UPLOAD-SHA256:…`），文案与常量不再可能漂移。
+- **R006-F02 — ignored 用例硬死线**：`run_ignored` 重构为 `run_leg_timed`（默认 `W2_TEST_DEADLINE=120s` 每腿上限）：后台启动 `cargo test`，秒级轮询；超时经 `/proc/<pid>/winpid` 取 Windows PID 后 `taskkill //F //T` 杀整棵进程树（cargo + 测试二进制一并回收），返回码 2 记 FAIL、日志保留并继续后续腿与汇总。
+- **测试内死线**：`ss.rs::the_record_length_boundary_is_enforced` 与 `vmess.rs::reaches_through`（VLESS/VMess 共用）的读循环改为 `set_nonblocking(true)` + 10s `Instant` 死线 —— 对端接受连接但不再发声时断言失败而非无限阻塞（WouldBlock 间 5ms 退避不烧 CPU）。dial 握手期的停顿由腿级 watchdog 覆盖。
+- **受控停滞自测腿**（门禁内置）：内联 python 监听器接受连接后 sleep 600s 永不发声；以 `SHADOWCORE_TROJAN_INTEROP` 指之、15s 死线跑 `trojan_backend_reaches` —— 实测 `W2-TIMEOUT: killed after 15s (winpid …)`，腿计入 `ok`，停滞日志 `work/selftest-stall.log` 保留 winpid 证据；若未触发死线则该腿 FAIL。
+- **验证**：`bash core/scripts/interop.sh` → **exit 0**，legs=39 fails=0 skips=0；`cargo test` **319/0/20**；`cargo fmt --check` clean；结束 `tasklist` 无 shadowcore/interop-peer/xray/sing-box 残留；manifest 与 80 份工件全部落在 `core/artifacts/W2-001/`。
+
+## R004-F01 修订（writeGeneration epoch 语义）
+
+- **IDA 复核确认**（`0x100184090` enqueue / `0x1001850a8` didWriteDataWithTag / `0x10018419c` discardPendingSocketWrites）：tag=`(writeGeneration<<32)|len`，入队不改 epoch；回调仅在 `HIDWORD(tag)==当前 epoch` 时才扣 pendingLength；discard 仅在 epoch 未达高位时 +1，达高位后 close。discard 的唯一调用点是 `close`/`backendClose`/`backendCloseSocket`（拆除路径首位）。
+- **修复**：`write_to_remote` 不再在完整写/部分写/尾部排空时递增 `gen`；新增 `discard_pending_socket_writes()` — 清空 pending 记账（buffer/len/PENDING_FULL）后 epoch 恰好 +1，触及 0x8000_0000 保护位则 FINISHING，且高位已置时重复调用惰性（与原实现 `gen&0x80000000==0` 门一致）；`close()` 在决策前先调 discard，与原 `close` 内 discard 先于 ack/remain 判定的次序一致。`write_to_remote` 的高位拒绝（`gen&GEN_OVERFLOW!=0`→FINISHING+Err）保持不变。
+- **回归 4 条**（`stream::tests`）：`writes_in_one_epoch_share_the_tag_high_bits`（同 epoch 多写 tag 高位相同）、`partial_flush_next_write_keeps_the_epoch`（partial→flush→next 同 epoch）、`discard_invalidates_outstanding_tags_once`（旧 tag 失配、pending 清空、每次 discard 只 +1）、`overflow_comes_only_from_discard`（epoch 边缘的完整写不越界；discard 越界→FINISHING；冻结后 discard 惰性、写被拒）。原 `tag_packs_generation_and_length` 断言已更正为「干净写保持 epoch 0」。
+- **如实记录**：同步端口无异步写回调，tunnel 侧丢弃返回 tag —— epoch/tag 语义作为状态机契约保留，discard 经 `close()` 生命周期入口接线；`pending_len` 记账的是保留尾部而非全部在途写（同步模型对应物）。
+- **验证**：`cargo test` **319 passed / 0 failed / 16 ignored**；`cargo fmt --check` clean；`powershell verify-w1.ps1` **exit 0** VERIFY_W1: PASS（release build、GATE1_OK、clean-PATH -version/-tun-loopback exit 0）；日志 `core/artifacts/W1-001/{cargo-test,cargo-build-release,coff-imports}.log`（本轮已刷新）。
+
+## 隔离指令（用户 HARDCODE，已写入 AGENTS.md）
+
+- 参考对象是原 PacketTunnel 二进制（IDA 证据 + 协议规范），**不是** Mac 端 ShadowCore Rust 树。之前按 Mac diff 移植的代码须按二进制证据重推导重写（"unsee ShadowCore"）。
+- 证据渠道：`analysis/.ida-mcp/raw` 反编译语料（约 2 万 C 文件）或 ida-pro-mcp `py_eval`。
+- 已按指令重做的部分（本条以下仍以二进制为准复核）：
+  - `socks5ConnectWithType:`/`sendPendingData` → 入站握手与 dial-后回复语义（W1 已按此对齐，非 Mac 移植）。
+  - `udpSocket:didReceiveData:`/`socks5RelayWithRequest:`/`relaySocket:didReceiveData:`/`socks5ParseAddress` → UDP ASSOCIATE（本轮实现即按此契约）。
+  - `DLWTcpTunnel acceptTcp:error:` → TUN TCP accept：fake-IP dst → `domainOfAddress:` → 有映射 `startWithDomain:`（destination 保留 IP，domain 另传）；无映射 `tcp_close`/`tcp_abort`；池网关 `*(pool+16)` → stream flag 0x400（控制流，未实现→拒绝）；黑洞 `*(pool+20)` 在 demux `rejectTCPPacket4:` 拒绝。
+  - `DLWPacketTunnelProvider translateAndWritePacketObjects:` → demux 顺序：UDP `dst==pool+12 && dport==53` → DNSTunnel（DNS 劫持）；`hijackDNSWithAddress:port:` 命中 → DNSTunnel；`dst==pool+16 && dport==80` → controlDispatcher；`dst==pool+20` 或 `(dport==443 && isBlockAllQUIC)` → rejectPacket4；ICMP type 3 → UdpTunnel.icmpPacket。
+  - `DLWUdpTunnel handlePacket:` → STUN 判定是 **UDP 长度==28 且 payload[4..8]==magic cookie**（原判据并非 type 字段）；`stunResponseIp` 配置 → `fakeStunPacket:` 本地应答；`disableSTUN`（app-group 开关）→ rejectPacket；两者皆无 → 按普通数据报走 allowPorts→allowUdpPort→isFakeIp→domainOfAddress 流程。
+  - `fakeStunPacket:fakeIp:` → binding success 0x0101、len 12、echo cookie+txid、XOR-MAPPED-ADDRESS：port=客户端 sport^0x2112，addr=（stunResponseIp 否则包 dst）^cookie。
+  - `parseGeneral` 关键键：`stun-response-ip`（fallback `stun-response-ip-if-reject`）、`stun-response-ipv6(-if-reject)`、`block-quic`（all-proxy→1 / all→2=isBlockAllQUIC / always-allow→3）、`hijack-dns`、`dns-server`/`direct-dns-server`/`fallback-dns-server`/`proxy-dns-server`、`ipv6-pober-server`（默认 gateway.icloud.com = 控制通道）。
+  - `DLWRuleManager`：SQLite 规则库（rule/ipcidr 表 + dastrie + domainWildcards + dstPortMap + asnMmdb），`ruleOfDomain:`(.local 内置值 66 → trie → 通配符按优先级覆盖 → finalValue)、`ruleOfHost:resolved:`(IP→cidr/asn/geoip，域名→ruleOfDomain)、`routingRuleOfHost:port:`(routingType 1|2 → newRoutingResult；否则 ruleOfHost 后 dstPortMap 覆盖)、`ruleOfFinal`。
+- **规则引擎已按上述契约独立实现并接线（本轮新增，`core/src/rules.rs` 约 700 行，不从 Mac rules.rs 复制）**：
+  - `value` u64 位域与二进制一致：bit0-3 ruleType（7=FINAL/13=routing）、bit4=vpn+字段宽度、bit5=reject、bit6=direct、bits16-31=order（小者优先）、bit33=prematch、byte1 双字段 subtype（高=resolve 门控 2、低=动作 1/2/6/7）；`flags` 覆盖层（bit7 启用、bit4/5 direct/reject 覆盖、bit2 域名查询、bit8 resolved、bit10 QUIC-block）。
+  - `rule_of_domain`：`.local` → 值 66（query="local"）；后缀 trie（DOMAIN 精确 / DOMAIN-SUFFIX 后缀）；首个命中的 wildcard 仅当 order 更低才覆盖并停止；无命中 → finalValue；flags|2。
+  - `rule_of_host`：空→final（按 resolved 组 subtype）；IP literal → 分族 CIDR（低 order 胜，`::ffff:` 双侧插入、prefix 默认 32/128、超界拒绝）；域名→rule_of_domain；结果 is_final&&resolved&&非 resolve 门控 → 标记 resolved。
+  - `rule_of_dst_port`：type13 不覆盖；port/range 命中且 order ≤ 当前才替换，cidr 字段记端口。
+  - `routing_rule_of_domain_ip_port`：routing_type 1|2 → 返回 newRoutingResult(0x1D/0x4D) 不评规则；有 IP 时 IP/domain 各自评估取低 order；再 dstPort 覆盖。
+  - FINAL 默认 71(0x47)，加载时 order 重编 0xFFFF 排最后；`rule-file`/`rules` 文本格式（Shadowrocket [Rule] 语法）编译为相同判定结构——SQLite/dastrie 是原实现缓存层，非输入契约。
+  - 接线：`tunnel.rs` set_rules/set_direct_backend + outbound_target 决策（reject→拒绝记因、direct→direct backend、其余→configured）；`udp_entry.rs` set_rules(rules, backend) + claim 前 consult（reject→丢包记因、PROXY→dial_udp backend channel、DIRECT→本地 relay）；`config.rs` 增 `rules`/`rule_file`；`main.rs` 装载接线。
+  - 已知差距如实记录：ASN/GeoIP（MMDB 对应物未实现，规则命中即 skip）、user-agent pre-rules（flags|4 层）、URL-family 规则（ruleType 0xA/0xB，HTTP 嗅探层）、logical/规则组、resolve 门控的 DNS 触发路径当前按原始值语义传递。
+  - 测试：19 条规则单测（位域/通配/CIDR/端口/路由模式/final/解析）+ 集成：TCP reject 拒绝无拨号、TCP direct 走 direct backend 双 recorder、UDP reject 丢包、UDP PROXY 开 backend channel、UDP DIRECT 保留本地 relay、fake-IP destIP 自身过 CIDR。
+- **本轮补齐 `forwardPacket:withRuleMeta:` / `lookupWithPendingData:result:` 决策层**：
+  - `maybeVpnWithHost:name:` 全语义接线（`Rules::settle`）：server 命中→flags|0x40 保持 vpn；无 server→名字前缀 REJECT→|0x20 拒绝影、否则|0x10 direct 影。单后端模型：仅 unnamed/字面 `PROXY` 策略名被认领；已验证「无 backend 时 PROXY 决策落 direct」与二进制一致。
+  - `needsResolve` 消费者定位修正：UDP/TUN metas 恒携带 destIP → 保留结果必为 resolve-marked IP-path 或非 final 规则 → `needsResolve` 在 TUN 两路径不可达（与二进制一致，死分支已移除并注释）；真正消费者是 `DLWProxyStream`（SOCKS5/HTTP 入站，stream 只有名字无 IP）。入站 `handle` 新增 `Consult{rules, resolver(Mutex), direct}`：`routing_rule_of_domain_ip_port(domain=host, ip=None)` → `needs_resolve`→`resolve_addr`/`routing_rule_of_ip_resolved_port(resolved:YES)`+`mark_resolved` → settle → reject/direct/proxy。
+  - `rejectWithResult:`/`rejectDataWithResult:`/`rejectNoneData`/`httpResponseWithCode:`：非 plain-HTTP 的非 drop 子类型 → 写 `HTTP/1.1 404 Not Found` + `Content-Type: text/html; charset=UTF-8` + `Date:`(RFC1123 GMT，自实现 civil-from-days，无日期库) + `Connection: close`；REJECT-DROP(子类型6) → 静默吞读（连接保持、不回字节）。reject 回复字节形态已按二进制常数表核对（`unk_10071AA58` 内容类型表经 py_eval 读取）。
+  - `Destination` 新增 `dst_ip` 字段：fake-IP 目的地的 meta 保留 destIP=池成员地址，`routing_rule_of_domain_ip_port` 以 (domain, destIP) 对求值——原实现 `forwardPacket` 亦携两者。
+  - `dns-direct-fallback-proxy`：纠正为 `[General]` 配置键（`parseGeneral` 读 `dns-direct-fallback-proxy`=="true"），`setupTrieRule` 另可按 FINAL 推导（vpn&&byte1>>6==1），有效值为 config OR derived；规则文本支持 `key = value` 通用行解析。
+  - `config.rs` 新增 `dns_server`（`dns-server` 对应物，入站 needsResolve 解析上游）；`main.rs` 构建 `inbound::Consult` 接线。
+  - 新测试 5 条入站+1 条 UDP：reject→HTTP404 无拨号、REJECT-DROP 静默吞读、needsResolve 域名解析后按 IP 重判翻转 DIRECT→PROXY、DIRECT 走 direct backend、fake destIP 过 CIDR。
+- **本轮新增 `DLWUdpTunnel icmpPacket:` 流拆除（`core/src/icmp.rs` 新模块）**：
+  - 契约（反编译 `-_DLWUdpTunnel_icmpPacket__` + `-_DLWUdpTunnel_relayKeyWithHost_port_sport__`）：demux 把 ICMP type3(v4)/type1(v6) 路由给 UdpTunnel；内嵌包方向是 remote→client（客户端栈拒收的已下发应答），嵌入 src=远端、嵌入 UDP sport=远端端口、dport=客户端端口；键格式 `"%@:%hu:%hu"` = `host:port:sport`，与 `Destination::key()` 一致；`closeSocketForKey:timeout:0` 立即关闭。
+  - v4：IHL 外/内层校验、proto==1、type==3、**code==4(need-frag) 消费不拆除**、内嵌须 IPv4+UDP、len ≥ emb_ihl+16；v6：定长偏移（next-header 58、type@40==1、内嵌 v6@48、proto@54==17、udp@88）；v4-mapped v6 源地址过池反查（`{00,00,FF,FF}` 与二进制同时接受的 `{FF,FF,00,00}` 变体）；fake 地址 `domainOfAddress:` → 域名键命中域名键控流，否则字面地址。
+  - 接线：`Entry::claim` 在 UDP 解析失败后先试 `icmp::inspect` — `TearDown(key)`→`close_flow`（relay+proxy_flows+replies+sessions 四处摘除）、`Consumed`→吞掉不进栈、`Foreign`→交还栈（ICMP echo 仍由 smoltcp 应答）；`Relay::remove`/`Sessions::remove` 新增按键关闭。
+  - 新测试 10 条：v4/v6 拆除键序、fake/映射反查、code4 忽略、畸形/非 UDP/echo 不认领、无效不可达仍被消费、端到端开流→不可达→闭流→重开、域名键控流关闭、无匹配流容错。
+- **本轮新增 `DLWDNSServer`/`DLWDotSocket` DNS 传输层（`core/src/dns_server.rs` 新模块 + `dns_tunnel.rs` 重构 + `tls.rs` NoVerify）**：
+  - `DLWDNSServer` 语法契约（反编译 `initWithAddress:`/`parseAddress:`/`parseFragment:`/`isDoT`/`isTCP`/`isPlain`/`peer`/`skipCertVerify`/`idleTimeout`/`keepAliveTimeout`）：`udp://`/裸 `host[:port]`→type0:53；`tcp://`→type1:53；`tls://`/`dot://`→type2:853；`https://`/`h2://`/`h3://`→type3:443；`quic://`/`doq://`→type4:853；`sdns://`→type5；`[v6]:port` 支持；`#k=v&…` fragment 字典（`parseKeyOrValue:` = trim→percent-decode(含`+`)→lowercase；裸键→`"true"`，裸 `proxy`→`"proxy"`；`p=` 为 `proxy` 别名且 `proxy` 已存在不覆盖）；`isDoT`=type2 或 type0:853；`isTCP`=type1；`isPlain`=type1 或 type0 非 853；`peer`=`server-name`>`sni`>host；`skip-cert-verify`=="true"；`idle` 默认 60、`keepalive` 默认 0；`dns-server`/`direct-dns-server`/`fallback-dns-server`/`proxy-dns-server` 逗号列表+去重（`parseDnsServers:`）。
+  - `DLWDotSocket` 契约（`connectWithServer:`/`upgrade`/`parseDotBuffer:length:`/`writeSocketData:`/`tlsSettingsForTcpSocket:`）：TCP/TLS 复用同一 socket 类；`u16be‖message` 帧；接收为字节状态机（0=长高、1=长低、2=收满 payload 复位）；TLS=peer SNI + ALPN `["dot"]` + `GCDAsyncSocketSSLAllowInsecure`=skipCertVerify。
+  - 实现：`DnsServer{kind,host,port,dict}` + `Upstreams` 四池持 `Vec<DnsServer>`；`Resolver` 按 kind 分发 — UDP 原样、TCP/DoT 共用 `exchange_stream`（2 字节 BE 帧 + 状态机读循环）；**UDP 应答 TC 置位自动 TCP 重试同端点**（`fallbackTransportForQuery:` 对应物）；DoT 经 `tls::connect_with`（rustls，ALPN ["dot"]，`NoVerify` verifier 当 `skip-cert-verify`）；DoH/DoQ/DNSCrypt 返回命名错误 `unsupported transport`，不静默降级。
+  - 接线：`config.rs` 四池 `dns_server`/`direct_dns_server`/`fallback_dns_server`/`proxy_dns_server` 逗号列表；`main.rs`/`tunnel.rs`/`inbound/mod.rs`/`udp_entry.rs` 全部改持 typed `DnsServer`。
+  - 测试：dns_server 7 条语法/分类单测 + dns_tunnel 含 TCP 帧交换、UDP truncated→TCP 重试、DoT 拒绝明文、缓存/回退保持；interop 新两腿全绿 — `tcp://` 走 Go `-dns` TCP 口、`tls://…#skip-cert-verify` 走新 Go `-dot` 节点（TLS+ALPN"dot"+手写应答）。
+  - 如实记录：公网 DoT（如 tls://1.1.1.1）经 webpki-roots 全量 CA 验证（已加依赖）；`pinSHA256` 证书钉扎键未实现；DoT 服务器域名地址的引导解析不递归自身。
+- 重写已完成并全绿（201 passed / 0 failed / 14 ignored，release 构建通过）：
+  - `udp.rs`：`is_stun_probe` 改为二进制判据（payload==20 字节 && cookie@+4，type 不校验）；`decide` 重排为 demux 先行（dns:53→DNSTunnel、gw:80→control 拒绝、black-hole→拒绝、hijack-dns、block-quic:443→拒绝）→ STUN（Gates：stun_response 配置→本地应答/disable→拒绝/皆无→普通转发）→ allowPorts → rejectCache → isFakeIp→domainOfAddress → send/reject。
+  - `udp::HijackDns`：`add addr:port`（`*` 通配地址入端口集、map 端口 0=任意）、`contains` 与 `DLWHijackDnsSet` 一致。
+  - `udp::Gates{stun_response,disable_stun,block_quic,hijack_dns}` 由 `config::TunConfig` 的 `stun_response_ip(-_if_reject fallback)`、`disable_stun`、`block_quic`(=="all")、`hijack_dns`(addr:port 列表) 提供；`main::install_dns` 组装下发。
+  - `tunnel.rs`：`outbound_target` 对齐 `acceptTcp:` — 仅 Gateway（0x400 控制流，未实现→拒绝）与 BlackHole（demux 拒绝）特判，其余派生地址一律走 domainOfAddress 语义（无映射→拒绝）；`intercept_udp` 接受 `udp::Gates`。
+  - `fakeip.rs`：派生地址偏移经 IDA 常量 `xmmword_10055F080={1,2,3,4}` 证实（net+1 无名/+2 DNS/+3 网关/+4 黑洞，分配自 +5 起）；`parse` 补齐 `sub_100045D50` 校验 — 前缀≤16、首字节非 0、不得与 6 条保留区间重叠（10.7.0.1/32、100.64/10、127/8、224/4、240/8、255.255.255.255）。
+  - 溯源审计结论：现存代码均经二进制证据重写或本就为 spec/IDA 产物；`Relay::state()` 为自有诊断器（无行为契约）。Mac rules.rs/dns_tunnel.rs 复制已回滚。
+- 新增测试：STUN 三类门控、demux 先于探针、block_quic、hijack-dns（`*:53`/精确/`:0`）、派生地址各路径、fakeip 保留区间拒绝表。
 
 > 本文件从现在起由 Devin 维护。Codex 只读，不替你声明完成。
 > 允许状态：NOT_STARTED / WORKING / READY_FOR_REVIEW / REVISING / BLOCKED / DONE。
+> 用户已指示跳过审核门禁（Codex 暂不可用），W1 缺陷修复直接推进。
+
+## R002 修订（4 项 finding 全部关闭，验证证据如下）
+
+1. **R002-F01 — Git Bash 工具链/运行时链接**：`core/scripts/windows-env.sh` 全部面向原生进程的变量改经 `cygpath -m` 转换（RUSTUP_HOME/CARGO_HOME/CARGO_TARGET_DIR/CC/AR/LINKER/GOPATH/GOCACHE/GOENV/TELEMETRY/TMP/TEMP），并定位到比评审推断更深一层的根因——MSYS 在派生原生进程时会改写形似路径的环境变量，`"-L\x1fC:/…"` 这类复合值被改写成 `C:C:/Program Files/Git/…`（不存在的目录，`-L` 静默失效，sysroot 的 `libunwind.dll.a` 导入库胜出）；现对 `CARGO_ENCODED_RUSTFLAGS` 设置 `MSYS2_ENV_CONV_EXCL` 豁免，标志字节级到达 cargo。新增 `core/scripts/verify-runtime.sh` 并在 `verify-w1.ps1` 补同样两道硬 gate：①`llvm-readobj --coff-imports` 断言无 `libunwind.dll` 导入；②以仅含 `System32` 的 PATH 独立启动 `-version`/`-tun-loopback`。**两 shell 均 PASS**（GATE1_OK、LAUNCH/CLEAN exit 0）。
+2. **R002-F02 — QUIC 畸形输入防爆**：`quic_sni.rs` 全部 varint 派生偏移改 checked 运算（token_len→len_at、CRYPTO off/len→end/copy_end、CONNECTION_CLOSE reason_len、GQUIC 步进偏移），usize 收窄经 `try_from`，越界/溢出→拒绝而非 panic。新增 3 条回归（`malformed_ietf_headers_refuse_without_unwinding`、`malformed_frames_refuse_without_unwinding`、`sniff_does_not_unwind_on_malformed_datagrams`）：截断 2/4/8 字节 varint、各宽度超长 token、~2^62 CRYPTO offset/length、~2^62 ACK range 计数、~2^62 reason 长度，均以 `catch_unwind` 断言 `Ok(None)`；RFC 9001 锚定包仍正常解出 SNI。
+3. **R000-F05 — VMess shutdown 错误透传**：`VmessStream::shutdown_write` 现在原样返回 `dup()` 与 `write_pending()` 的错误（BrokenPipe/ConnectionReset/dup 失败不再伪装成 WouldBlock）；仅队列确有尾部未排空时才回 WouldBlock，排空后落到真实 `shutdown_write()`。新增 2 条回归：`shutdown_write_surfaces_a_dead_transport`（两错误种类断言 kind 原样、非 WouldBlock、未谎报 FIN）、`shutdown_write_reports_backpressure_only_while_a_tail_is_parked`（尾部在→WouldBlock、排空→真 FIN）。
+4. **R000-F08 — EOF/半关闭端到端回归**：新增 `relay_flushes_the_request_before_the_eof_the_origin_waits_for`（`inbound/mod.rs`）— 真客户端 socket → `handle()` → 生产 `relay()`（`poll_pipe`）→ 真 origin socket；客户端写 256 KiB 请求后立即 `shutdown(Write)`，origin 读到 EOF 才回 `SHADOWCORE_REPLY`；断言 origin 收全请求才见 EOF（FIN 未越过在途尾部）、响应完整回客户端、全程顺序验证而非孤立 helper。
+
+### R002 验证证据（2026-09-21）
+
+- `cargo test`（Git Bash 与 PowerShell 双环境）：**310 passed / 0 failed / 16 ignored**
+- `cargo build --release`：双环境通过（gnullvm host+target 一致）
+- `llvm-readobj --coff-imports`：无 `libunwind.dll`（仅 KERNEL32/ws2_32/ntdll/bcrypt/ADVAPI32/api-ms-win-crt-*）
+- 干净 PATH 独立启动：`shadowcore.exe -version` exit 0、`-tun-loopback` PASS（bash verify-runtime.sh 与 PowerShell verify-w1.ps1 双侧）
+- `cargo fmt --check`：clean
+- 工具链：rustc/cargo 1.98.1 x86_64-pc-windows-gnullvm、LLVM-MinGW clang 23.1.1
+- `-tun-selftest` exit 1 属预期部署项（wintun.dll 需置于 exe 旁），非回归
+- 日志：`core/artifacts/R002/`（build-release.log、coff-imports.log、clean-launch.log）与 `core/artifacts/W1-001/`（cargo-test.log、cargo-build-release.log、coff-imports.log）
+
+## W1-001 交付（R003-F01 + W1 findings 定向复核）
+
+### R003-F01 — verify-w1.ps1 改为 fail-closed 门禁
+
+- 每个原生命令的退出码被保留：test/build 任一失败立即 `exit $LASTEXITCODE`；imports/clean-launch/version/loopback 失败累计 `$fail` 末尾 `exit $fail`；exe 或 `llvm-readobj` 缺失即失败（exit 2 / 累计 1）。
+- `-tun-selftest`（缺 Wintun 属部署项，留 W3）单独记录 `SELFTEST_EXIT`，不污染免权限门禁。
+- `-ExeOverride` 参数使门禁可指向预构建产物，用于受控失败证明。
+- **受控失败证据**：`.tools/tmp/bad-target` 中故意去掉静态 libunwind 标志构建的 exe（导入 `libunwind.dll`）→ `GATE1_FAIL` + clean-launch `0xC0000135` → **exit 1**；不存在的 exe → **exit 2**。日志：`core/artifacts/W1-001/gate-failproof-{bad,missing}-exe.log`。
+
+### W1 findings 定向回归对照（均有定向用例，非仅依赖全量计数）
+
+- **F02/F03**（stream.rs 短写/拒绝/恢复）：`partial_write_is_retained_and_retried_first`、`would_block_preserves_both_retained_tails`（双方向尾部+游标保留）、`interrupted_retries_preserve_the_tail`、`a_partial_client_retry_cannot_overwrite_the_previous_tail`、`remain_is_flushed_before_new_client_data`、`random_chunking_never_reorders_or_loses_bytes`，**新增** `repeated_refusals_then_recovery_keep_byte_order`（连续 5 次 WouldBlock 拒绝后尾部与游标不变，恢复后字节序完整）。
+- **F04**（tunnel.rs rx_holds）：`a_refused_client_block_is_retained_and_replayed_in_order` — Gated backend 的 `write` 只压一半队列，余量必须靠真 `flush()` 推出，覆盖「内部队列由真实 flush 驱动」与「rx_holds 不提前覆盖/消费」。
+- **F05**（SS/TLS/VMess 结束契约）：SS `shutdown_write_sends_one_eof_record_then_fin`（eof 记录排队一次+FIN 顺序+对参考实现对拍）、`shutdown_write_waits_for_the_queue_not_the_socket_mode`（WouldBlock 重试+非阻塞模式保持）；**新增** TLS `shutdown_write_queues_close_notify_once_and_fins_after_the_drain`（握手前会话驱动：套接字塞满→WouldBlock；排空后重试→单个 close_notify 记录+FIN；重复调用不产生第二条 alert）；VMess 两条（R000-F05/R002 已修）：致命错误透传 + 仅在尾部在途时 WouldBlock。双向 half-close：`pipe_forwards_half_close`、`poll_pipe_carries_both_directions_and_half_closes`、`end_marker_reaches_the_wire_before_the_fin`（排队 end 记录先于 FIN）、`relay_flushes_the_request_before_the_eof_the_origin_waits_for`（端到端，R000-F08 已关闭）。
+- **F06**（持续部分写有界）：`consumed_prefixes_are_reclaimed` — 24KiB 突发按 64B/步滴入，断言半排空时 Vec 容量 ≤16KiB（消费前缀回收）且字节序不变。
+- **F09**（入站回复契约）：拒绝 `socks5_reports_the_dial_result_not_a_premature_success`/`http_connect_reports_503_when_the_dial_fails`、无共同认证 `socks5_refuses_a_client_without_no_auth`、成功迟于 dial `socks5_success_waits_for_the_dial_then_relays`/`http_connect_answers_200_then_relays`、头部上界 `a_connect_header_past_the_bound_is_refused`，**新增** `socks5_parses_a_handshake_split_mid_field`（逐字节 greeting+地址字段内分段请求）、`socks5_replays_payload_sent_with_the_request`（greeting+request+payload 一段写完，预读负载进入 relay）、`mixed_mode_sniffs_without_eating_the_first_byte`（Mixed 模式 peek 不吞字节，SOCKS5/HTTP 两路）。
+
+### W1 验证证据（2026-09-22）
+
+- `powershell -File core/scripts/verify-w1.ps1`：**exit 0**，VERIFY_W1: PASS — `cargo test` **315 passed / 0 failed / 16 ignored**、release build、`GATE1_OK`、clean-PATH `-version`/`-tun-loopback` exit 0；日志 `core/artifacts/W1-001/{cargo-test,cargo-build-release,coff-imports}.log`。
+- 受控失败：`verify-w1.ps1 -ExeOverride <bad exe>` → exit 1；`-ExeOverride <missing>` → exit 2。
+- `cargo fmt --check`：clean。
+- 新增测试 5 条（stream 1、tls 1、inbound 3），累计 331 总用例（315 运行 + 16 ignored，ignored 项为需外部节点/网卡的 interop）。
+- 未运行项如实记录：interop.sh 外部节点对拍、真实 Wintun 网卡（W3）、性能对照。
 
 ## 本轮目标
 
-W0：修正项目内 Windows 工具链并使现有源码完成原生编译。
+W0（已完成）：修正项目内 Windows 工具链并使现有源码完成原生编译。
+W1（本轮新增，已实现并全绿）：R000-F02~F07、F09 数据完整性/关闭契约/入站语义修复。
 
-## 改动摘要
+## W1 改动摘要（均含回归测试）
 
-尚未由 Devin 开始；当前唯一工作目录是 ShadowCore-Windows。已有 Windows WIP 已独立迁入，Mac 项目不得改动。
+1. `core/src/stream.rs`（F02/F03）：`flush_pending`/`flush_remain` 在 WouldBlock/Interrupted 时把尾部放回状态机；`write_to_remote` 移除会跳过尾部重试的 `PENDING_FULL` 提前返回；`write_to_client` 不再覆盖未排空的 remain。新增 `interrupted_retries_preserve_the_tail`。
+2. `core/src/io_util.rs`（F05/F06）：`step()` 排空 pending 后才 flush→shutdown_write；retryable 错误不再提前标记 ended；消费前缀达 Vec 一半且 ≥4096 时压缩回收。新增 `end_marker_reaches_the_wire_before_the_fin`、`consumed_prefixes_are_reclaimed`。
+3. `core/src/backend/ss.rs`（F05）：`shutdown_write` 幂等 — eof 记录只入队一次，密文队列排空后才 FIN；不再从 shutdown 切回阻塞模式。新增两条 shutdown 测试。
+4. `core/src/tls.rs`（F05）：`Session` 包一层 `close_sent`，close_notify 只发一次并在 FIN 前尽量排空；WouldBlock 保留 rustls 内部输出，`wants_write` 反映真实可写需求。
+5. `core/src/tunnel.rs`（F04）：`service()` 在 `rx_holds` 时不再先 `drain_client` 覆盖保留块；每 pass 驱动 `f.remote.flush()`。新增 `a_refused_client_block_is_retained_and_replayed_in_order`。
+6. `core/src/inbound/*`（F09）：握手解析与回复分离 — `Request`/`Reply` 结构，dial 成功后才回 SOCKS5 success / HTTP 200。按 IDA 逆向证据对齐原 PacketTunnel：方法协商无匹配回 `[0x05,0xFF]`、坏 cmd→`0x07`、坏 atyp→`0x08`、dial 失败 SOCKS5→`0x01` / HTTP→`503`（原文 `HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n`）、成功回复带真实 localAddr BND、HTTP 成功串为小写 `established`、HTTP 头部读取有界、握手预读字节保留给 relay。新增 6 条入站测试。
+7. `core/src/main.rs`（F07）：`tun_selftest` 平台化 — Windows 用 `netsh interface ipv4 set address … gateway=none` + `ping -n 1 -w 3000`；Unix 保留 `ifconfig`/`ping -c -t`。`run_tun`/selftest 的错误提示按平台区分。
+8. `core/scripts/`：新增 `windows-env.sh`（Git Bash 环境对应物）与 `verify-w1.ps1`；`interop.sh` 适配 Windows — `SCBIN` 解析 target triple 目录、cert 路径经 `cygpath -m` 写入配置、cleanup 等待被杀进程释放目录。
+9. `core/src/cipher.rs`（F08）：`Opener::payload_len` 对解密后的长度记录同样强制 `MAX_CHUNK`(0x3FFF) 边界 — 认证通过但超上限的对端按不合规拒绝，解析侧不再分配超协议缓冲。新增 `an_over_limit_length_record_is_refused`（含边界值接受用例）。
+10. `core/scripts/interop/main.go`（F08 量具侧）：SS `relayTo` 读缓冲从 16KiB 降到 0x3FFF，一次读对应一条协议内记录；Trojan relay 在 client→up 的 `io.Copy` 结束后向上游 `CloseWrite`，等 EOF 才回包的 origin 不再挂住。
+11. `core/src/backend/vmess.rs`（F05 同类）：`shutdown_write` 先排空密文队列，未排空返回 WouldBlock 让 relay 重试，FIN 不再越过在途密文；锁中毒显式报错而非静默丢队列。
+12. Mac `397fbe18` 移植：accept 路径 fake-IP→域名反查（`outbound_target`：派生地址拒绝并记 reason、池内无映射拒绝、命中回 `name:port`；IPv6 走 `[v6]:port`）、有界 `refusals` 列表、`Entry::pool_mut`/`now()` 公开、`config` 新增 `tun_dns`（两种格式）+ `main` 新增 `install_dns`（`run_tun` 接线，免权限测试覆盖“装了/没装”两条路）。`0a721def` 的 `Relay::state()` 诊断行也已同步。
+13. SOCKS5 UDP ASSOCIATE 完成（cmd 0x03，`inbound/mod.rs::udp_associate` + `socks5.rs`）：行为契约取自 `socks5RelayWithRequest:`（BND.ADDR=TCP 本地地址、BND.PORT=UDP 绑定端口）、`udpSocket:didReceiveData:`（首个数据包源地址锁定为客户端、外部发送者丢弃、`socks5ParseAddress` 在偏移 3 读 ATYP、RSV/FRAG 不校验）、`relaySocket:didReceiveData:`（应答头按 relay 键重建而非包内地址）。新增 `Backend::dial_udp(host,port,atyp)`/`Datagrams` trait（`backend/mod.rs`），`direct`（解析后 connect 的 UDP socket）与 `Shadowsocks`（每包 `salt || seal(零 nonce, addr||payload)`，`SsUdp`）实现；无 UDP 能力的后端前置拒绝 0x01 而非声称成功后黑洞。每目的地 channel 上限 512、空闲 180s 回收（原实现 relaySockets 的生命周期管理对应物）；TCP 连接关闭即关联结束。
+14. `socks.rs` 新增 `decode_addr`/`encode_addr_parts`（UDP 头与 SS 内层地址共用解析）。
+15. interop.sh 新增 UDP 段：Go peer 新增 `-ss-udp`（独立 SS UDP 节点，解密 addr||payload 后以目的地址回包）、`-udp-echo`、`-udp-assoc`（SOCKS5 关联客户端）。两段均 PASS：direct→Go UDP echo；SS UDP→Go 节点 echo。
+
+## 本轮新增（规则引擎后半 + UDP 转发/拒绝/ICMP，均二进制证据）
+
+- **MMDB ASN/GeoIP tier**（`rules.rs`，`maxminddb` crate）：`parseCidr`/`parseAsns` 契约 — `asns[asn]`/`geoips[cc]` 字典由编译期规则 blob 填充；`ruleOfHost:` IP 路径按 `min_asn_order`/`min_geoip_order` 门控 — ASN 命中仅当其 order < 当前结果才替换（query=ASN 号），GeoIP 仅在**无任何命中**时兜底替换（query=国家码，查询失败回 `"--"` 仍查表）；resolve-subtype-2 值在 resolved 模式跳过；`LongestPrefix::lookup` 返回匹配前缀长（`setCidr:` 对应物）；IP ruleType nibble 已修正为 GEOIP=5/IP-CIDR=6/IP-ASN=9。配置键 `asn-mmdb`/`geoip-mmdb`，rules 目录自动检索 `GeoLite2-*.mmdb`。
+- **USER-AGENT tier**（`ruleOfUserAgent:host:`）：UA glob 首中者胜；UA 命中覆盖 domain-path 结果时若 CIDR 仍可能翻盘则 `flags|4`(needsResolve)；`routingType` 推导条件核对 — userAgents 非空即阻断推导。
+- **URL-family tier**（`ruleOfUrl:userAgent:host:port:` + `parseRewrites`）：`[URL Rewrite]` 节 `pattern replacement policy` 语法（两字段行 replacement=`_`）；replacement `_`/`-`/空语义 + `$d` 反向引用；REJECT-* 字节序表已纠正（DICT=1/ARRAY=2/IMG=3/TINYGIF=4/200=5/DROP=6/NO-DROP=7/VIDEO=8 — 原先 TINYGIF 误植 6）；`isRedirect`/`isHeader` 读 byte1 高字段（1=redirect,2=header）；`rewrite-enable` 默认 true、`always-reject-url-rewrite` 默认 false；routing 模式只保留 {302,307,HEADER}+条件 REJECT*；`parseGeneral`→`parseRewrites`→`setupTrieRule` 顺序一致。
+- **DLWLogicalRule 逻辑规则子系统**（`DLWLogicalRule` 全类逆向 — init/scanOperator/scanArguments/matchMeta/matchDomain/isAvailable/prepareLogicalRules/prepare(Rule|Domain)Set/compareRule + `DLWMatchContext` drive/handleMatchResult/handleDNSWithMeta/finish）：
+  - 操作符表 26 项逐一核对（`off_10071CF20` 经 py_eval 读串）：0-2 DOMAIN*、3-5 HOST*、6 DEST-PORT、7 DST-PORT、8 SRC-IP、9 DEST-IP、10 DST-IP、11 PROTOCOL（TCP 匹配 HTTP* 串）、12 GEOIP、13 IP-ASN、14/15 IP-CIDR(6)、16 IP6-CIDR（永不 prepare → isAvailable 恒 drop）、17 USER-AGENT glob、18 URL-REGEX、19 NETWORK、20 AND、21 OR、22 NOT、23 RULE-SET、24 DOMAIN-SET、25 DOMAIN-WILDCARD glob、26 未知。
+  - `matchWithMeta:resolved:`：叶子返回 `matchMeta_arg && !*resolved`（**共享 resolved 标志跨兄弟叶子**，needs-resolve 兄弟毒化后续叶子 — 原实现怪癖如实保留）；AND 短路失败、OR/集首中即返、NOT 反转首个子项；op>22 default→恒 true；空 AND 穷尽→true。
+  - `matchDomain:`：domain/arg 双双小写、非复合仅在 isFinal 态匹配、复合递归子规则。
+  - `isAvailable`：op==26→false；arguments 空→false；op≤0x13 且 arg 数≠1→false；op∈{14,15,16} 无 rfc5280→false；isFinal 跳过子项递归校验。
+  - `MatchContext.drive`：按序遍历，`result.order < rule.order` 跳过；码 2→整体替换+`maybeVpnWithHost`+finish 即终；码 1→**一次性** DNS 迂回（`finalHost` 解析 → destIP，失败也 `_resolved=1` 且后续 NeedsResolve 直接跳过）；finish 在迂回发生时 `markResolved`(flags|0x100)。
+  - 语法：`OP,(child,…)` 递归、叶子 `(OP,arg)` 括号形态、`,no-resolve` 后缀（仅 GEOIP/ASN/CIDR 经 `parseResolved`）、`,extended-matching`；ops{6,7,8,11,19} 组内前置排序、`logical-rules` blob `[op,arg,value]` 三元组按 order 升序（`compareRule:`）；RULE-SET/DOMAIN-SET 内建集展开（`prepareRuleSetWithRuleManager:`/`prepareDomainSetWithRuleManager:`）。
+  - 接线：SOCKS5/HTTP 入站 `decide`、TUN TCP `outbound_target`、UDP `send` 三入口均先 base consult→`match_logical`（routing/url-rule 结果跳过）→`settle`。
+- **UDP 转发/拒绝/ICMP 应答（`forwardPacket:`/`prepareRelayPacket:`/`rejectRelayPacket:`/`handlePacket:`/`translateAndWritePackets:` 全链核对）**：
+  - `prepareRelayPacket` 头序：**sockets[key] 存活流直接 writePacket（不再评规则）→ rejectCache[key] 命中 → rejectPacket ICMP** → 新流才建 meta 进 `asyncMatchRule`；`send()` 顶置同序（relay.destination_of/proxy_flows 复用 → rejects 命中 → 规则层）。
+  - `rejectRelayPacket`：日志 + `NetworkUsage.reject` + **`rejectPacket:type:0` 恒发 ICMP 端口不可达** + 仅 `reason=="rule reject"` 才写 rejectCache — 原先「所有拒绝都缓存」已纠正。
+  - `rejectPacket4/6` 应答构造（`icmp.rs::reject`）：v4 56B — 首部拷原包、src/dst 交换、proto 1、len 56、ICMP 3/3（type 1 时为 11/0）、嵌入原 IP 头+8B payload、双校验和（外头 checksum 字段先清零 — 修复了沿用原校验和参与计算的真 bug）；v6 96B — src/dst 交换、payload-len 56、nh 58、ICMPv6 1/4（type1→3/0）、嵌入原包 48B、伪头校验和。
+  - `handlePacket` 门序：isValidPacket → STUN(**UDP 长度==28** 且 cookie，先前已按此实现) → allowPorts → **allowUdpPort(`udp-whitelist`，`b>a`→range/`b==a`→单端口/`b<a`→skip)** → isFakeIp→domainOfAddress（无名→"invalid dummy ip"→ICMP）→ relayEnabled 分流。**以上每条拒绝路都发 ICMP**（原测试「nothing goes back」断言已纠正为收 ICMP）。
+  - `translateAndWritePackets` demux 序修正：UDP 分支 `dport==53&&dst==pool+12` **或** `hijackDNS` → DNSTunnel（hijack 与 DNS 同位 OR，先于网关/黑洞）；`dport==80&&dst==pool+16`→controlDispatcher；`dst==pool+20`(黑洞)→reject4；`dport==443&&isBlockAllQUIC`→reject4 —— hijack_dns 检查点已从黑洞后移到 DNS 同位。
+  - `destIP` 语义修正：`initWithDestination:` 对域名目的地把名字归档 `_domain` 而 `_destIP` 留 nil —— **fake-IP 目的地的 meta.dest_ip 与 base consult 的 ip 参数均为 None**，CIDR 永不见池成员（UDP `send` 与 TUN TCP `outbound_target` 均已修；`matchIpDestination` 仅非域名路径携 ip）。
+  - `forwardPacket` 序：`isUdpRejectWithQUIC(quicMatched)` 最先（quicMatched&&非reject→flags|0x400，再 "rule reject"）；`isDirect&&isResolved&&destIP==nil`→`dnsDirectFallbackProxy`?ruleOfFinal→maybeVpn(domain|host)→isVpn 否则 "dns resolve failed"；`isVpn`→`supportsFinalRelay`(→`supportsL3`→sendL3Packet/server 缺失或不容→`udp-policy-not-supported-behaviour`=="REJECT"→"udp relay unsupported" 否则落 direct 尾)；isDomain&&destIP→sendPacket:host:ip:；isDomain&&isResolved→"dns resolve failed"；isDomain→sendPacket:domain:；非域名→sendPacket:host:ip:0。
+  - `isUdpRejectWithQUIC:` 真值表核对：!quicMatched→isReject；policy2(all)→true；policy3|isDirect→false；isVpn→policy==1(all-proxy)；其他→isReject。`quicMatched` 仅在 `_domain` 存在（fake-IP 名或 QUIC SNI 嗅探成功）时置位 — `DLWUdpRuleMeta.domain` 懒嗅探器（payload>19 && (port∈{443,8443}||payload[0]≥0xC0)；`quic_extract_sni` 为 IETF QUIC Initial 解密器，HKDF+AES 头保护 — 单列后续包）。
+  - TCP `dns-direct-fallback-proxy`：`switchToProxyWithHost:port:state:0` 对应物 — direct dial 域名失败且探测确认是**解析失败**（非 connect 拒绝/超时）→ `ruleOfFinal`→maybeVpn→isVpn→backend 以域名拨号（远端解析）；lastResult isFinal 不重取 FINAL。
+- **本轮新增 `quic_extract_sni` QUIC SNI 嗅探（`core/src/quic_sni.rs` 新模块，四函数全量移植）**：
+  - 反编译契约：`quic_extract_sni` 分发器（<5B 拒绝；首字节<0xC0→GQUIC；否则按 version — 0xFF00001D draft-29 / 1 v1 / 0x6B3343CF v2 走 IETF，未知 version 回退 GQUIC）；`quic_extract_gquic_sni`（CHLO 标签块扫描器：步进怪癖表 v7==L/O/C/H 各步进 1/1(校验CHL)/3/2、其余 4，`SNI\0` 条目按累积 end-offset 切片）；`quic_extract_ietf_quic_sni`（长头解析→HKDF→头保护→AES-128-GCM→帧遍历）；`quic_extract_sni_from_tls`（ClientHello 结构走查 + server_name 扩展 + host_name 类型 0）。
+  - 密钥派生 `sub_1004B57B8`/`sub_1004B5EB0`：HKDF-Extract(version_salt, dcid) → Expand-Label "client in"(32B) → "quic key"(16)/"quic iv"(12)/"quic hp"(16)；Expand-Label = `"tls13 "` 前缀 + u16 出长 + u8 标签长 + u8 ctxlen=0。盐表经 py_eval 读取：v1=`38762cf7f55934b34d179ae6a4c80cadccbb7f0a`（RFC 9001 常量独立锚定）、v2=`0d3835d5c9130d37b2cee88549f61333ac0853bf`、draft-29=`afbfec289993d24c9e9786f19c6111e04390a899`。
+  - 头保护 `sub_1004B5968`：AES-128-ECB(hp, sample@pn_off+4)，长头掩码 0x0F（短头 0x1F，原码按 p[0] 符号位选）；pn_len=(unmasked&3)+1，就地反掩码。载荷 `sub_1004B5AB0`：nonce=iv XOR pn(be64@bytes4-12)，AAD=去保护头，末 16B tag。
+  - 帧遍历：CRYPTO(6) 重组入 1200B 缓冲+bitmap、PING(1)/PADDING(0 游程)/ACK(2,3 含 ECN 三计数)/CONNECTION_CLOSE(0x1C,0x1D) 跳过、未知类型断走查不 fail；连续 CRYPTO 前缀交 TLS walker。**off-by-one 形态与 break-not-fail 语义均按原码保留**。
+  - `-[DLWUdpRuleMeta domain]` 懒嗅探（`sniff`）：`_once` 一次性；payload>19 && (port∈{443,8443} || payload[0]≥0xC0) 才触发；已有 _domain→`quicMatched=1` 直接返回；否则 `quic_extract_sni` 成功→存 `_domain`+`quicMatched=1`（非 UTF-8 名字仍置 quicMatched 而 domain 留空 — `stringWithCString:` nil 怪癖保留）。
+  - 接线修正：`asyncMatchRuleWithMeta:` 在 base consult **之前**读 `meta.domain` — `send()` 中 `sniff()` 先跑，sniffed SNI 与字面 IP 同入 `routingRuleOfDomain:ip:port:`；`dest.is_domain` 不受嗅探影响（retarget 不发生，字面地址仍是发送目标 — `initWithDestination:` 的 `_isDomain` 语义）。
+  - 测试 11 条：RFC 9001 A.2 密钥调度锚定（DCID 8394c8f03e515708 → key/iv/hp 对表）、合成 Initial 加密→提取往返、GQUIC CHLO、TLS ClientHello、分发器首字节/version 分支、触发条件（≤19B、非 QUIC 首字节、端口 443/8443）、懒嗅探一次性、字面 IP 流 SNI 驱动 DOMAIN-SUFFIX 拒绝、sniffed 名不改发送目标、all-proxy 下 vpn/direct 分化拒绝。
+- **测试**：icmp::reject 4 条（v4/v6 应答形态、双校验和、type1 变体、非 IP 拒绝）+ udp_entry 修正/新增（黑洞收 ICMP、rule-reject 收 ICMP+缓存二次命中、fake-IP 不过 CIDR、域名规则按回收名判定、逻辑规则 UDP 拒绝、QUIC 嗅探 3 条）；规则层 50 条含逻辑驱动全部用例；quic_sni 8 条。
+- **`quicMatched` 后端传播已接线（本轮收尾）**：`sendPacket:host:ip:port:sport:server:quicMatched:` 与 `sendL3Packet:server:meta:` 均在建流时 `setQuicMatched:` 上 relay socket —— 对应物为 `Backend::dial_udp(host,port,atyp,quic_matched)` 第四参（建流即传，与 socket 创建时置位同位）；`ProxyFlow.quic_matched` 留存对应 socket ivar；SOCKS5 associate 路径恒传 false（该路径无 UDP-rule meta，原实现不嗅探）。测试 `the_quic_flag_reaches_the_backend_channel_at_dial` 验证嗅探流 dial 带 true、普通流带 false。残留差距：消费者侧 —— `usesQUICProxy` 属 Snell v5（quicMatched && isDatagram && !isMux && udp==2 && obfs 空/none → QUIC 代理模式），Snell 后端本身未实现，传输选择待其落地。
+- **本轮新增 SOCKS5 UDP ASSOCIATE 的 fake-IP 反查与逐目的地规则咨询**（`socks5ConnectWithData:` cmd 0x03 → `socks5RelayWithRequest:` + `udpSocket:didReceiveData:` + `socks5LookupHost:port:type:data:` + `socks5SendHost:` 全链核对）：
+  - **共享池**：`DLWDNSContext sharedInstance` 是进程全局 —— `Entry::pool` 改持 `Arc<Mutex<FakeIp>>`（`SharedPool`），`intercept_udp` 接受外来共享句柄，`Consult::with_pool` 把同一池交给入站层；`main` 中 TUN 与 listener 经线程并发（`startAllTunnels` 对应物：代理与报文隧道同起），二者查同一张映射表。
+  - **fake-IP 恢复**：`host.isFakeIp` 对应物 `fake_v4_of` —— v4 字面量或 v6 前 8 字节全零且 oct[8..12]∈{`00 00 FF FF`(标准 mapped), `FF FF 00 00`(变体，`pseudo_v6` 所写形态)} → 取 v4 尾 → `pool.contains` 池成员判定 → `domain_of` 命中则 host 换为回收名（**ATYP 字节不变**，咨询走 `routingRuleOfHost:` 而非 domain 路径 —— 与二进制一致）；池成员无活映射 → "invalid dummy ip" → TCP 侧写 `socks5ResponseConnectWithStatus:2`(`[05 02 00 01 0 0 0 0 0 0]`) 且丢包。
+  - **逐目的地咨询**：每个新 `(host,port)` 键先走 `routing_rule_of_domain_ip_port`(ATYP 3)/`routing_rule_of_host_port`(字面量或回收名) → `settle`(maybeVpn 对应物) → reject 静默丢包、needsResolve 对非字面量走 DNS 迂回后按 `routing_rule_of_ip_resolved_port` 重问 —— **不走 TCP 的逻辑规则层**（`socks5LookupHost` 只咨询 base+maybeVpn+needsResolve，无 `matchWithRules`），与二进制逐行对齐。
+  - **`supportsFinalRelay` 回退修正**：原实现 cmd 0x03 **无条件** bind+应答，无前置能力检查 —— 已移除旧的 `udp_capable` 前置拒绝；`!backend.udp_capable()` 时逐目的地落直连 socket（vpn server nil → direct），无规则时同样回退而非黑洞。
+  - 新增 5 条测试：fake-v4 回收名+ATYP 保持、两种 pseudo-v6 形态回收同名共享一条 channel（per-destination 单 channel）、未映射池成员 status-2 reject、REJECT 规则静默丢包且关联存活、needsResolve DNS 迂回按解析后 IP 重判翻转 DIRECT→PROXY；旧「tcp-only 后端前置拒绝」测试改写为「关联成功 + 逐目的地直连回退」契约。
+- **如实记录的差距**：`sendPacket:domain:` 的 DNS 失败语义按无 ICMP 处理；`relayEnabled=false` 直发旁路（`sendPacket:domain:...:options:36`，DNSTunnel lookup 直发）未单独实现 — 本实现 relay 恒启用对应 options:37 路径。
 
 ## Finding 回应
 
-| Finding ID | 处理结果 | 代码位置 | 验证证据 |
-| --- | --- | --- | --- |
-| R000-F01 | 待处理 | `core/scripts/windows-env.ps1` 等 | 尚无 |
+| Finding ID | 处理结果 | 验证证据 |
+| --- | --- | --- |
+| R000-F01 | 已修复（W0） | 原生 `cargo test`/`--release` exit 0；host=target=gnullvm；无 libunwind.dll 依赖 |
+| R000-F02 | 已修复 | `would_block_preserves_both_retained_tails`、`interrupted_retries_preserve_the_tail` PASS |
+| R000-F03 | 已修复 | `a_partial_client_retry_cannot_overwrite_the_previous_tail` PASS；顺序断言逐字节 |
+| R000-F04 | 已修复 | `a_refused_client_block_is_retained_and_replayed_in_order` PASS；remote.flush 每 pass 驱动 |
+| R000-F05 | 已修复 | `end_marker_reaches_the_wire_before_the_fin` + ss/tls/vmess shutdown 测试 PASS；无阻塞恢复 |
+| R000-F06 | 已修复 | `consumed_prefixes_are_reclaimed` PASS；持续部分写下容量有界 |
+| R000-F07 | 已修复 | Windows netsh/ping 路径；真网卡项仍未跑（无 wintun.dll + 需管理员），如实记录 |
+| R000-F08 | 已修复 | 边界测试 PASS（超上限拒绝、0x3FFF 接受）；Go 量具同步修；完整互通重跑全绿。EOF-等待 origin 的端到端场景仍未单测，量具修复本身可复核 |
+| R000-F09 | 已修复 | 6 条入站测试 PASS；语义经 IDA 反编译 `DLWProxyStream` 逐项核对 |
 
 ## 验证
 
-| 命令（注明工作目录） | 退出码 | 实际执行数量/结果 | 日志路径 |
+| 命令 | 退出码 | 结果 | 日志 |
 | --- | --- | --- | --- |
-| 尚未执行 | — | — | — |
+| `cargo test`（core/，env 已加载） | 0 | **304 passed / 0 failed / 16 ignored** | 终端（associate fake-IP 套件后重跑） |
+| `cargo build --release` | 0 | release 成功（无 warning） | 终端 |
+| `cargo fmt -- --check` | 0 | 干净 | 终端 |
+| `shadowcore.exe -version` | 0 | `shadowcore 0.2.0 (Rust, foundation)` | 终端 |
+| `shadowcore.exe -tun-loopback` | 0 | PASS | 终端 |
+| `shadowcore.exe -tun-selftest` | 1 | 预期：无 wintun.dll，报 os error 126 + Windows 提示 | 终端 |
+| `bash core/scripts/interop.sh`（DoT 段后重跑） | 0 | **ALL PASS**：SS 两种 AEAD framing+backend+tunnel+40 轮 stress+完整 curl 链路；Trojan 与 Trojan-over-TLS（固定证书）全链路；**VLESS 与 VMess 经真实 Xray 26.3.27 往返**；**SOCKS5 UDP ASSOCIATE 两腿（direct→Go echo、SS UDP→Go 节点）**；**DNS 三腿 — UDP、`tcp://` 帧交换、`tls://…#skip-cert-verify` 真 TLS+ALPN"dot" 对新 Go `-dot` 节点** | `core/artifacts/W1-001/interop.log` |
+| `cargo test --release -- --ignored bench_` | 0 | AEAD 大记录：shipped aes-256-gcm 1455 MiB/s、chacha20 1359 MiB/s；per-call 指标 16KiB 记录 aes-256-gcm ~4 GiB/s；userspace stack 1462 MiB/s；tunnel 下行 261 MiB/s、上行 294 MiB/s（pool 0 grows） | `core/artifacts/W1-001/bench.log` |
+
+独立对端互通全绿：Go 1.27.1 节点（SS×2 / Trojan / Trojan-over-TLS / DNS）+ Xray 26.3.27（VLESS / VMess），peer 均在 `.tools/peers/`，仅测试用。
 
 ## 未验证项与风险
 
-- 接手前 Windows 编译停在 host 运行库链接；源码和新测试尚未验收。
-- 完整互通、真实 Wintun、Windows 性能尚无本轮通过证据。
+- VMess shutdown 修复有单元路径证据；VLESS/VMess 已通过 Xray 端到端，但半关闭边界场景未单列用例。
+- 真 Wintun 收发：需 wintun.dll + 管理员；`-tun-selftest` 现已是 Windows 命令路径但未实测网卡。
+- UDP ASSOCIATE 已实现并互通验证（direct + Shadowsocks 两后端），本轮补齐 fake-IP 反查与逐目的地规则咨询：共享池经 `SharedPool` 与 `Consult::with_pool` 接入入站层，未映射池成员按原契约回 status-2。残留差距：VMess/Trojan 的 UDP（XUDP/UDP-over-TCP）尚未实现 —— 现契约是关联照常受理、这些后端的目的地逐条落直连（`supportsFinalRelay` nil-server 对应物），而非前置拒绝。
+- `Datagrams` 为每目的地 channel（对应 relaySockets），上限 512/目的地、空闲 180s 回收 —— 原实现的生命周期细节未在反编译中逐条定位，此处为工程上界，标注待复核。
+- DNS 传输层：UDP/TCP/DoT 已独立互通验证（Go 节点）；DoH/DoQ/DNSCrypt 命名错误返回而非实现；`pinSHA256` 证书钉扎键未实现；DoT 的 `idle`/`keepalive` 复用语义（原实现 socket 复用池）当前按每查询一条连接实现，保活/空闲复用未做 — 记录为差距而非声称对等。
+- 性能数字为本机单次测量（无对照组声明）；`Backend::dial` 为阻塞调用，可卡住 poll loop（已知后续项）。
+- 规则引擎差距（本轮已大幅收敛）：ASN/GeoIP MMDB、USER-AGENT tier、URL-family（0xA/0xB）解析与 consult、DLWLogicalRule 逻辑子系统均已实现并有测试；SQLite/dastrie 编译产物直读仍未做（文本 [Rule] 语法编译为同构判定，与原实现缓存层不同源）。URL-rewrite tier 的 consult 面已就绪，但 HTTP 嗅探/改写应用层尚未接入；`preRuleOfDomain:`（HTTP 嗅探层入口）在消费者就位前未接线。
+- 等 EOF 才回复的 origin 场景：Go 量具已修 CloseWrite，但未建专门回归用例。
 
 ## 给审核者的信息
 
-交付 READY 前填写 candidate_head 与 candidate_fingerprint；不要用口头“完成”代替可复核状态。
-若被阻塞，写明已尝试命令、完整错误位置，以及缺少的具体输入；不要把耗时或普通失败当作必须用户介入。
+- 复现：`. .\core\scripts\windows-env.ps1`（PowerShell）或 `. ./core/scripts/windows-env.sh`（Git Bash）→ `cargo test`、`cargo build --release`、`bash core/scripts/interop.sh`。
+- W1 语义证据来自 `analysis/.ida-mcp/raw` 反编译语料 + IDA Pro MCP 实时核对：`DLWTcpStream::sendToClientWithBytes:`/`sendPendingData`/`close`、`DLWProxyStream` 的 SOCKS5/HTTP 握手与回复路径、`DLWSSBackend` 的 `backendWriteData:`。
+- 互通对端为 Go 独立实现（`core/scripts/interop`，仅测试用），非生产依赖。

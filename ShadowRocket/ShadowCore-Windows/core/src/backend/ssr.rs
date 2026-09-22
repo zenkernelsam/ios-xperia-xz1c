@@ -1,0 +1,726 @@
+//! `DLWSSRBackend`/`DLWSSRRelay` — ShadowsocksR over TCP and native UDP.
+//!
+//! The TCP pipeline is `encryptBuffer:`/`backendReadData:state:` byte for
+//! byte:
+//!
+//! ```text
+//! write:  payload -> proto.client_pre_encrypt -> ss cipher -> obfs.client_encode -> wire
+//! read:   wire -> obfs.client_decode -> ss cipher -> proto.client_post_decrypt -> payload
+//! ```
+//!
+//! `backendHandshake` emits the head once (the `flags & 2` latch): the
+//! target `wa_address_s`, plus the `verify_sha1` OTA tag
+//! (`hmac-sha1(iv‖key, addr)[..10]`) for that one protocol, plus any
+//! proxy-pending payload — all through the same encryptBuffer. A decode that
+//! raises the sendback flag produces an immediate `client_encode(&[])` write
+//! (tls1.2_ticket_auth's second flight).
+//!
+//! UDP is `DLWSSRRelay`: native datagrams to the server, each
+//! `[atyp|addr|port][payload]` passed through `proto.client_udp_pre_encrypt`
+//! and the crypto object's UDP mode (`a1+25` — fresh random iv/salt per
+//! packet, `iv‖ct` / `salt‖record`). The obfs class never sees UDP.
+//! Protocols without UDP slots pass the address block straight to the
+//! cipher, matching the `v15` null-check in `encryptData:host:port:`.
+
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, UdpSocket};
+use std::sync::{Arc, Mutex};
+
+use crate::backend::{Backend, Datagrams, Server};
+use crate::io_util::Stream;
+use crate::socks::{decode_addr, encode_addr, encode_addr_parts};
+use crate::ssr::{cipher, hmac_sha1, obfs, proto, ServerInfo};
+
+/// The `ShadowsocksR` backend — one node config.
+pub struct Ssr {
+    srv: Server,
+}
+
+/// `g_tcp_mss` — the constant the relay init writes into `server_info`.
+const TCP_MSS: u16 = 1452;
+
+pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    if srv.host.is_empty() || srv.port == 0 {
+        return Err("ssr server needs host and port".into());
+    }
+    cipher::method_id(&srv.method).ok_or_else(|| format!("unknown ssr method {:?}", srv.method))?;
+    Ok(Box::new(Ssr { srv: srv.clone() }))
+}
+
+/// `server_info` as `backendHandshake`/`SSRRelay` fills it: host, params,
+/// master key, send iv, mss 1452; `overhead` stays 0 because nothing in the
+/// proto/obfs layer consumes the summed field before set_server_info.
+fn server_info(srv: &Server, iv: &[u8]) -> ServerInfo {
+    let id = cipher::method_id(&srv.method).expect("validated in new");
+    ServerInfo {
+        host: srv.host.clone(),
+        port: srv.port,
+        param: srv.proto_param.clone(),
+        obfs_param: srv.obfs_param.clone(),
+        key: cipher::bytes_to_key(srv.password.as_bytes(), cipher::key_len(id)),
+        iv: iv.to_vec(),
+        tcp_mss: TCP_MSS,
+        overhead: 0,
+    }
+}
+
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+impl Backend for Ssr {
+    fn name(&self) -> &str {
+        "shadowsocksr"
+    }
+
+    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+        tcp.set_nodelay(true).ok();
+        let mut enc = cipher::Encryptor::new(&self.srv.method, self.srv.password.as_bytes())
+            .map_err(invalid)?;
+        let dec = cipher::Decryptor::new(&self.srv.method, self.srv.password.as_bytes())
+            .map_err(invalid)?;
+        let info = server_info(&self.srv, enc.iv());
+        let mut proto = proto::new_protocol(&self.srv.proto, &info).map_err(invalid)?;
+        let mut obfs = obfs::new_obfs(&self.srv.obfs, &info).map_err(invalid)?;
+
+        // `backendHandshake`: head = addr [+ verify_sha1 OTA tag] through
+        // encryptBuffer. Pending proxy data (bytes the client wrote before
+        // connect finished) would append here; our Stream contract delivers
+        // them as ordinary writes — a distinct pre_encrypt call, which the
+        // wire format tolerates the same way the original tolerates an empty
+        // pending buffer.
+        let mut head = encode_addr(target).map_err(invalid)?;
+        if self.srv.proto.eq_ignore_ascii_case("verify_sha1") {
+            let mut hmkey = Vec::with_capacity(enc.iv().len() + info.key.len());
+            hmkey.extend_from_slice(enc.iv());
+            hmkey.extend_from_slice(&info.key);
+            let tag = hmac_sha1(&hmkey, &head);
+            head.extend_from_slice(&tag[..10]);
+        }
+        let mut wire = proto.pre_encrypt(&head).map_err(invalid)?;
+        wire = enc.encrypt(&wire).map_err(invalid)?;
+        wire = obfs.encode(&wire).map_err(invalid)?;
+        (&tcp).write_all(&wire)?;
+
+        let shared = Arc::new(Mutex::new(SsrShared { proto, obfs }));
+        Ok(Box::new(SsrStream {
+            tcp,
+            w: Arc::new(Mutex::new(SsrWrite {
+                shared: shared.clone(),
+                enc,
+                out: Vec::new(),
+                out_off: 0,
+            })),
+            r: Arc::new(Mutex::new(SsrRead {
+                shared,
+                dec,
+                wire: Vec::new(),
+                plain: Vec::new(),
+                off: 0,
+            })),
+        }))
+    }
+
+    fn udp_capable(&self) -> bool {
+        // DLWSSRRelay exists for every proto — classes without UDP slots
+        // pass the address block to the cipher untransformed.
+        true
+    }
+
+    fn dial_udp(
+        &self,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let udp = UdpSocket::bind(("0.0.0.0", 0))?;
+        udp.connect((self.srv.host.as_str(), self.srv.port))?;
+        let enc = cipher::Encryptor::new(&self.srv.method, self.srv.password.as_bytes())
+            .map_err(invalid)?;
+        let dec = cipher::Decryptor::new(&self.srv.method, self.srv.password.as_bytes())
+            .map_err(invalid)?;
+        let info = server_info(&self.srv, enc.iv());
+        let proto = proto::new_protocol(&self.srv.proto, &info).map_err(invalid)?;
+        let head = encode_addr_parts(host, port).map_err(invalid)?;
+        Ok(Box::new(SsrUdp {
+            udp,
+            proto,
+            enc,
+            dec,
+            head,
+        }))
+    }
+}
+
+/// The per-connection proto+obfs objects — ONE pair, like the binary's
+/// single `obfs_class`/`protocol` instances: `pre_encrypt` establishes
+/// auth-chain/rc4/hash state that `post_decrypt` needs, and `client_encode`
+/// stashes the tls1.2 ticket `client_decode` verifies. Splitting them into
+/// two objects loses that handshake state.
+struct SsrShared {
+    proto: Box<dyn proto::Protocol>,
+    obfs: Box<dyn obfs::Obfs>,
+}
+
+/// One direction's cipher plus the pending-wire queue — the pieces
+/// `encryptBuffer:` and `backendReadData:` keep on the backend.
+struct SsrWrite {
+    shared: Arc<Mutex<SsrShared>>,
+    enc: cipher::Encryptor,
+    out: Vec<u8>,
+    out_off: usize,
+}
+
+struct SsrRead {
+    shared: Arc<Mutex<SsrShared>>,
+    dec: cipher::Decryptor,
+    /// Undecoded wire tail — obfs/proto buffer partial frames internally,
+    /// this only holds bytes a `read` fetched past what the caller took.
+    wire: Vec<u8>,
+    plain: Vec<u8>,
+    off: usize,
+}
+
+/// `encryptBuffer:` — proto → cipher → obfs onto the wire queue.
+fn encrypt_buf(w: &mut SsrWrite, data: &[u8]) -> io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let wire = w
+        .shared
+        .lock()
+        .unwrap()
+        .proto
+        .pre_encrypt(data)
+        .map_err(invalid)?;
+    if wire.is_empty() {
+        return Ok(());
+    }
+    let wire = w.enc.encrypt(&wire).map_err(invalid)?;
+    if wire.is_empty() {
+        return Ok(());
+    }
+    let wire = w
+        .shared
+        .lock()
+        .unwrap()
+        .obfs
+        .encode(&wire)
+        .map_err(invalid)?;
+    w.out.extend_from_slice(&wire);
+    Ok(())
+}
+
+/// `sendDataToRemoteWithData:`'s drain — keep the tail on WouldBlock.
+fn write_pending<W: Write + ?Sized>(
+    tcp: &mut W,
+    out: &mut Vec<u8>,
+    off: &mut usize,
+) -> io::Result<()> {
+    while *off < out.len() {
+        match tcp.write(&out[*off..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "peer closed")),
+            Ok(n) => *off += n,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    out.clear();
+    *off = 0;
+    Ok(())
+}
+
+/// `backendReadData:` — obfs.decode (with the sendback `encode(&[])`),
+/// cipher.decrypt, proto.post_decrypt. `Ok(false)` = fatal flag 0x1000;
+/// `Ok(true)` = plaintext appended to `plain`.
+fn decrypt_buf<W: Write + ?Sized>(
+    r: &mut SsrRead,
+    w: &mut SsrWrite,
+    tcp: &mut W,
+) -> io::Result<bool> {
+    if r.wire.is_empty() {
+        return Ok(true);
+    }
+    let mut sh = r.shared.lock().unwrap();
+    let (decoded, sendback) = sh.obfs.decode(&r.wire).map_err(invalid)?;
+    r.wire.clear();
+    if sendback {
+        // `client_encode(&[])` second flight — queued onto the write side
+        // exactly like the delegate's `writeProxyWithData:startWriting:0`.
+        let extra = sh.obfs.encode(&[]).map_err(invalid)?;
+        drop(sh);
+        w.out.extend_from_slice(&extra);
+        write_pending(tcp, &mut w.out, &mut w.out_off)?;
+        sh = r.shared.lock().unwrap();
+    }
+    if decoded.is_empty() {
+        return Ok(true);
+    }
+    let plain = r.dec.decrypt(&decoded).map_err(invalid)?;
+    if plain.is_empty() {
+        return Ok(true);
+    }
+    let plain = sh.proto.post_decrypt(&plain).map_err(invalid)?;
+    drop(sh);
+    r.plain.extend_from_slice(&plain);
+    Ok(true)
+}
+
+pub struct SsrStream {
+    tcp: TcpStream,
+    w: Arc<Mutex<SsrWrite>>,
+    r: Arc<Mutex<SsrRead>>,
+}
+
+impl Read for SsrStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        // Decrypt under the read lock; the sendback write borrows the write
+        // lock for the same short section.
+        let mut r = self.r.lock().expect("ssr read side");
+        loop {
+            if r.off < r.plain.len() {
+                let n = out.len().min(r.plain.len() - r.off);
+                out[..n].copy_from_slice(&r.plain[r.off..r.off + n]);
+                r.off += n;
+                if r.off == r.plain.len() {
+                    r.plain.clear();
+                    r.off = 0;
+                }
+                return Ok(n);
+            }
+            if r.wire.is_empty() {
+                match (&self.tcp).read(out) {
+                    Ok(0) => return Ok(0),
+                    Ok(n) => {
+                        r.wire.extend_from_slice(&out[..n]);
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return Err(io::ErrorKind::WouldBlock.into())
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            // Fill may exceed one packet — decode what we have, keep reading
+            // only when everything consumed produced no plaintext.
+            {
+                let mut w = self.w.lock().expect("ssr write side");
+                decrypt_buf(&mut r, &mut w, &mut &self.tcp)?;
+            }
+        }
+    }
+}
+
+impl Write for SsrStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.w.lock().expect("ssr write side");
+        let w: &mut SsrWrite = &mut guard;
+        if !w.out.is_empty() {
+            write_pending(&mut &self.tcp, &mut w.out, &mut w.out_off)?;
+            if !w.out.is_empty() {
+                return Ok(0);
+            }
+        }
+        encrypt_buf(w, buf)?;
+        write_pending(&mut &self.tcp, &mut w.out, &mut w.out_off)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut guard = self.w.lock().expect("ssr write side");
+        let w: &mut SsrWrite = &mut guard;
+        write_pending(&mut &self.tcp, &mut w.out, &mut w.out_off)
+    }
+}
+
+impl Stream for SsrStream {
+    fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(SsrStream {
+            tcp: self.tcp.try_clone()?,
+            w: Arc::clone(&self.w),
+            r: Arc::clone(&self.r),
+        }))
+    }
+
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.tcp.set_nonblocking(on)
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        Some(crate::poller::socket(&self.tcp))
+    }
+
+    fn wants_write(&self) -> bool {
+        match self.w.lock() {
+            Ok(w) => !w.out.is_empty(),
+            Err(_) => false,
+        }
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        let mut guard = self.w.lock().expect("ssr write side");
+        let w: &mut SsrWrite = &mut guard;
+        write_pending(&mut &self.tcp, &mut w.out, &mut w.out_off)?;
+        if !w.out.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.tcp.shutdown(std::net::Shutdown::Write)
+    }
+}
+
+/// `DLWSSRRelay` — a connected UDP socket plus the per-datagram pipeline.
+pub struct SsrUdp {
+    udp: UdpSocket,
+    proto: Box<dyn proto::Protocol>,
+    enc: cipher::Encryptor,
+    dec: cipher::Decryptor,
+    /// `[atyp|addr|port]` prepended to every outbound datagram.
+    head: Vec<u8>,
+}
+
+impl Datagrams for SsrUdp {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut pkt = Vec::with_capacity(self.head.len() + data.len());
+        pkt.extend_from_slice(&self.head);
+        pkt.extend_from_slice(data);
+        let pkt = self.proto.udp_pre_encrypt(&pkt).map_err(invalid)?;
+        let wire = self.enc.encrypt_udp(&pkt).map_err(invalid)?;
+        self.udp.send(&wire).map(|_| ())
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut pkt = [0u8; 65536];
+        let n = self.udp.recv(&mut pkt)?;
+        let plain = self.dec.decrypt_udp(&pkt[..n]).map_err(invalid)?;
+        let plain = self.proto.udp_post_decrypt(&plain).map_err(invalid)?;
+        // `readAddressWithBuffer:` — the reply head names the source; the
+        // payload is what the caller gets.
+        let (_, _, _, used) = decode_addr(&plain)
+            .ok_or_else(|| invalid("ssr udp reply without an address head".into()))?;
+        let n = (plain.len() - used).min(buf.len());
+        buf[..n].copy_from_slice(&plain[used..used + n]);
+        Ok(n)
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        Some(crate::poller::socket(&self.udp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    fn srv(host: &str, port: u16) -> Server {
+        let mut s = Server::default();
+        s.kind = "ShadowsocksR".into();
+        s.host = host.into();
+        s.port = port;
+        s.password = "test-password".into();
+        s.method = "aes-128-cfb".into();
+        s.proto = "origin".into();
+        s.obfs = "plain".into();
+        s
+    }
+
+    /// The registry maps `ShadowsocksR`/`DLWSSRBackend` onto `ssr::new`.
+    #[test]
+    fn registry_builds() {
+        let b = new(&srv("127.0.0.1", 1)).unwrap();
+        assert_eq!(b.name(), "shadowsocksr");
+        assert!(b.udp_capable());
+    }
+
+    /// Fake SSR server: inverts the pipeline for `origin`/`verify_simple`
+    /// + `plain`/`http_simple`. Reads the head, then echoes replies as
+    /// server-direction frames (same chunk format for these protos).
+    fn spawn_tcp_server(
+        method: &'static str,
+        proto: &'static str,
+        obfs: &'static str,
+        reply: &'static [u8],
+    ) -> (u16, thread::JoinHandle<()>) {
+        let lis = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = lis.local_addr().unwrap().port();
+        let reply = reply.to_vec();
+        let h = thread::spawn(move || {
+            let (mut sock, _) = lis.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
+            let mut dec = cipher::Decryptor::new(method, b"test-password").unwrap();
+            let info = server_info(&srv("127.0.0.1", port), &[]);
+            let mut proto_dec = proto::new_protocol(proto, &info).unwrap();
+            let mut got_http = obfs != "http_simple" && obfs != "http_post";
+            let mut acc = Vec::new();
+            let mut plain = Vec::new();
+            // Read until the head parses and payload follows it. For
+            // http_simple the addr head rides the %-encoded GET path.
+            let mut buf = [0u8; 4096];
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if decode_addr(&plain).is_some_and(|(_, _, _, u)| plain.len() > u) {
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    break;
+                }
+                let n = sock.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                let mut chunk = &buf[..n];
+                let mut uri_cipher = Vec::new();
+                if !got_http {
+                    acc.extend_from_slice(chunk);
+                    if let Some(p) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                        got_http = true;
+                        // %-decode the request path — the URI head is
+                        // ciphertext and must ride the same decrypt pipe.
+                        let line_end = acc.windows(2).position(|w| w == b"\r\n").unwrap_or(0);
+                        let line = String::from_utf8_lossy(&acc[..line_end]);
+                        if let Some(path) = line.split_whitespace().nth(1) {
+                            let pb = path.as_bytes();
+                            let mut i = 1; // skip '/'
+                            while i < pb.len() {
+                                if pb[i] == b'%' && i + 2 < pb.len() {
+                                    if let Ok(v) = u8::from_str_radix(
+                                        std::str::from_utf8(&pb[i + 1..i + 3]).unwrap_or(""),
+                                        16,
+                                    ) {
+                                        uri_cipher.push(v);
+                                        i += 3;
+                                        continue;
+                                    }
+                                }
+                                uri_cipher.push(pb[i]);
+                                i += 1;
+                            }
+                        }
+                        chunk = &acc[p + 4..];
+                    } else {
+                        continue;
+                    }
+                }
+                if !uri_cipher.is_empty() {
+                    let d = dec.decrypt(&uri_cipher).unwrap();
+                    plain.extend_from_slice(&proto_dec.post_decrypt(&d).unwrap());
+                }
+                let dec_out = dec.decrypt(chunk).unwrap();
+                let post = proto_dec.post_decrypt(&dec_out).unwrap();
+                plain.extend_from_slice(&post);
+            }
+            let (_, _, _, used) = decode_addr(&plain).expect("client head");
+            let _payload = &plain[used..];
+            // Reply through the server-direction pipeline.
+            let mut out = Vec::new();
+            if !got_http && obfs != "plain" {
+                // shouldn't happen for these tests
+            }
+            if obfs == "http_simple" || obfs == "http_post" {
+                out.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+            let mut p2 = proto::new_protocol(proto, &info).unwrap();
+            let body = p2.pre_encrypt(&reply).unwrap();
+            let mut enc = cipher::Encryptor::new(method, b"test-password").unwrap();
+            out.extend_from_slice(&enc.encrypt(&body).unwrap());
+            sock.write_all(&out).unwrap();
+        });
+        (port, h)
+    }
+
+    /// Full client pipeline over a real socket: dial emits the head through
+    /// proto→cipher→obfs; read inverts obfs→cipher→proto.
+    #[test]
+    fn tcp_loopback_origin() {
+        let (port, h) = spawn_tcp_server("aes-128-cfb", "origin", "plain", b"pong");
+        let b = new(&srv("127.0.0.1", port)).unwrap();
+        let mut s = b.dial("127.0.0.1:80").unwrap();
+        s.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"pong");
+        h.join().unwrap();
+    }
+
+    /// Same over verify_simple + http_simple: frames and the HTTP disguise.
+    #[test]
+    fn tcp_loopback_framed_http() {
+        let (port, h) =
+            spawn_tcp_server("aes-128-cfb", "verify_simple", "http_simple", b"reply-body");
+        let mut sv = srv("127.0.0.1", port);
+        sv.proto = "verify_simple".into();
+        sv.obfs = "http_simple".into();
+        let b = new(&sv).unwrap();
+        let mut s = b.dial("127.0.0.1:80").unwrap();
+        s.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 128];
+        let n = s.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"reply-body");
+        h.join().unwrap();
+    }
+
+    /// `verify_sha1` dials and writes the OTA head — the fake server only
+    /// checks it connected and got bytes (auth protos need a full server).
+    #[test]
+    fn tcp_verify_sha1_dials() {
+        let (port, h) = spawn_tcp_server("aes-128-cfb", "origin", "plain", b"ok");
+        let mut sv = srv("127.0.0.1", port);
+        sv.proto = "verify_sha1".into();
+        let b = new(&sv).unwrap();
+        let mut s = b.dial("127.0.0.1:80").unwrap();
+        s.write_all(b"x").unwrap();
+        let mut buf = [0u8; 16];
+        let n = s.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ok");
+        h.join().unwrap();
+    }
+
+    /// UDP: the server echoes `head‖payload` back; recv strips the head.
+    #[test]
+    fn udp_loopback() {
+        let sock = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            let mut pkt = [0u8; 2048];
+            let (n, peer) = sock.recv_from(&mut pkt).unwrap();
+            let mut dec = cipher::Decryptor::new("aes-128-cfb", b"test-password").unwrap();
+            let plain = dec.decrypt_udp(&pkt[..n]).unwrap();
+            let (_, _, _, used) = decode_addr(&plain).expect("udp head");
+            assert_eq!(&plain[used..], b"ping-udp");
+            // Reply: same head ‖ payload, fresh iv.
+            let mut enc = cipher::Encryptor::new("aes-128-cfb", b"test-password").unwrap();
+            let mut out = plain[..used].to_vec();
+            out.extend_from_slice(b"pong-udp");
+            let wire = enc.encrypt_udp(&out).unwrap();
+            sock.send_to(&wire, peer).unwrap();
+        });
+        let mut sv = srv("127.0.0.1", port);
+        sv.proto = "origin".into();
+        let b = new(&sv).unwrap();
+        let mut dg = b.dial_udp("127.0.0.1", 8080, 1, false).unwrap();
+        dg.send(b"ping-udp").unwrap();
+        let mut buf = [0u8; 256];
+        let n = dg.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"pong-udp");
+        h.join().unwrap();
+    }
+
+    /// The live leg: `SHADOWCORE_SSR_INTEROP` names the python ssr peer,
+    /// `SHADOWCORE_SSR_TARGET` the origin it should reach, and
+    /// `SHADOWCORE_SSR_{METHOD,PROTO,OBFS,PASSWORD,PROTOPARAM,OBFSPARAM}`
+    /// the matrix cell. The peer relays to the origin; the marker proves
+    /// the whole proto→cipher→obfs stack round-tripped a foreign decoder.
+    #[test]
+    #[ignore = "needs an ssr peer: run scripts/interop.sh"]
+    fn ssr_tcp_reaches_the_origin_through_a_peer() {
+        let addr = std::env::var("SHADOWCORE_SSR_INTEROP")
+            .expect("set SHADOWCORE_SSR_INTEROP=host:port (scripts/interop.sh does)");
+        let target =
+            std::env::var("SHADOWCORE_SSR_TARGET").expect("set the origin address it should reach");
+        let (host, port) = addr.split_once(':').expect("host:port");
+
+        let mut s = srv(host, port.parse().expect("port"));
+        s.password = std::env::var("SHADOWCORE_SSR_PASSWORD")
+            .unwrap_or_else(|_| "shadowcore-interop".into());
+        s.method = std::env::var("SHADOWCORE_SSR_METHOD").unwrap_or_else(|_| "aes-128-cfb".into());
+        s.proto = std::env::var("SHADOWCORE_SSR_PROTO").unwrap_or_else(|_| "origin".into());
+        s.obfs = std::env::var("SHADOWCORE_SSR_OBFS").unwrap_or_else(|_| "plain".into());
+        s.proto_param = std::env::var("SHADOWCORE_SSR_PROTOPARAM").unwrap_or_default();
+        s.obfs_param = std::env::var("SHADOWCORE_SSR_OBFSPARAM").unwrap_or_default();
+
+        let backend = new(&s).expect("backend");
+        let mut conn = backend.dial(&target).expect("dial");
+        conn.write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
+            .expect("write");
+        conn.flush().expect("flush");
+
+        conn.set_nonblocking(true).expect("nonblocking");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut got = Vec::with_capacity(64);
+        let mut buf = [0u8; 2048];
+        loop {
+            match conn.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got.extend_from_slice(&buf[..n]);
+                    if got.windows(20).any(|w| w == b"SHADOWCORE-ORIGIN-OK") {
+                        break;
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "ssr: peer stalled; the origin marker never arrived"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("ssr: read through the peer: {e}"),
+            }
+        }
+        assert!(
+            got.windows(20).any(|w| w == b"SHADOWCORE-ORIGIN-OK"),
+            "missing marker in {got:?}"
+        );
+        s.password.clear();
+    }
+
+    /// The live datagram leg: `SHADOWCORE_INTEROP_UDP_TARGET` names the UDP
+    /// echo; the peer's udprelay proves `udp_pre_encrypt → cipher →
+    /// udp_post_decrypt` both directions (native SSR UDP — no obfs).
+    #[test]
+    #[ignore = "needs an ssr peer: run scripts/interop.sh"]
+    fn ssr_udp_carries_a_datagram_both_ways_through_a_peer() {
+        let addr = std::env::var("SHADOWCORE_SSR_INTEROP")
+            .expect("set SHADOWCORE_SSR_INTEROP=host:port (scripts/interop.sh does)");
+        let target =
+            std::env::var("SHADOWCORE_INTEROP_UDP_TARGET").expect("set the udp echo address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let (thost, tport) = target.split_once(':').expect("host:port");
+
+        let mut s = srv(host, port.parse().expect("port"));
+        s.password = std::env::var("SHADOWCORE_SSR_PASSWORD")
+            .unwrap_or_else(|_| "shadowcore-interop".into());
+        s.method = std::env::var("SHADOWCORE_SSR_METHOD").unwrap_or_else(|_| "aes-128-cfb".into());
+        s.proto = std::env::var("SHADOWCORE_SSR_PROTO").unwrap_or_else(|_| "origin".into());
+        s.obfs = std::env::var("SHADOWCORE_SSR_OBFS").unwrap_or_else(|_| "plain".into());
+        s.proto_param = std::env::var("SHADOWCORE_SSR_PROTOPARAM").unwrap_or_default();
+
+        let backend = new(&s).expect("backend");
+        assert!(backend.udp_capable(), "the backend advertises UDP");
+        let mut chan = backend
+            .dial_udp(thost, tport.parse().expect("port"), 1, false)
+            .expect("dial_udp");
+
+        const MSG: &[u8] = b"SHADOWCORE-SSR-UDP";
+        chan.send(MSG).expect("send the datagram");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut buf = [0u8; 2048];
+        loop {
+            match chan.recv(&mut buf) {
+                Ok(n) => {
+                    assert_eq!(&buf[..n], MSG, "the echo returns the same datagram");
+                    break;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "ssr udp: peer stalled; the echo never arrived within the deadline"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("ssr udp: read through the peer: {e}"),
+            }
+        }
+        s.password.clear();
+    }
+}

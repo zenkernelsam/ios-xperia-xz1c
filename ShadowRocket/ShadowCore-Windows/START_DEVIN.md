@@ -17,7 +17,7 @@ C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows
 留在现有 main，不创建分支/worktree；不要与 Codex 并行执行 stash、pull、commit、push、rebase 等 Git 写操作。
 Codex 每5分钟备份Windows patch、pull Mac更新、处理同步冲突、审核并push。备份提交不代表验收通过。Mac 的提交同步到仓库，不等于已经适配到 Windows 副本。
 
-开始时把 coordination/DEVIN_STATUS.md 标为 WORKING。完成当前工作包后记录命令、退出码、真实测试数量、日志与未验证项，运行 python coordination/probe.py，填写 candidate_head 和 candidate_fingerprint，最后标记 READY_FOR_REVIEW。
+每次醒来先运行 python coordination/next_action.py --role worker，并严格执行返回动作。开始实现用 python coordination/handoff.py working；收到新 finding 用 python coordination/handoff.py revising --feedback Rxxx。完成当前工作包后记录命令、退出码、真实测试数量、日志与未验证项，运行 python coordination/handoff.py ready 自动填写候选信息。
 保持候选源码稳定，定期查看 REVIEW_FEEDBACK.md 的 review_id。收到 CHANGES_REQUESTED 后按 finding ID 修复、回应并再次交付；通过阶段审核后读取新的 DEVIN_TASK.md 继续。常规实现与修复自行推进。
 
 现在开始 W0，完成可审核交付。

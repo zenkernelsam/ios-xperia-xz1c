@@ -12,6 +12,7 @@ use crate::tun::TunDevice;
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, SocketBuffer};
+use smoltcp::socket::udp;
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -38,6 +39,8 @@ const TCP_TX: usize = 256 * 1024;
 pub struct TunLink<D: TunDevice> {
     dev: D,
     pool: Arc<Pool>,
+    /// Advertised link MTU; TCP MSS is derived from it. Defaults to `MTU`.
+    mtu: usize,
     /// Receive block, kept between polls unless a later stage still holds it.
     rx: Option<Buf>,
     tx: Buf,
@@ -57,7 +60,11 @@ pub struct TunLink<D: TunDevice> {
 }
 
 /// A layer that may take a packet before the stack sees it.
-pub trait Claim {
+///
+/// `Send` because the stack — and so the hook inside it — can be shared
+/// across threads by transports like WireGuard, where many flows pump one
+/// device.
+pub trait Claim: Send {
     /// Return true if the packet is this layer's. A claimed packet never reaches the
     /// stack, so a hook that claims too much silently breaks TCP.
     fn claim(&mut self, packet: &[u8]) -> bool;
@@ -78,6 +85,7 @@ impl<D: TunDevice> TunLink<D> {
         TunLink {
             dev,
             pool,
+            mtu: MTU,
             rx: None,
             tx,
             staged_tx: Vec::new(),
@@ -117,6 +125,7 @@ impl<D: TunDevice> Device for TunLink<D> {
         let TunLink {
             dev,
             pool,
+            mtu: _,
             rx,
             tx,
             staged_tx,
@@ -202,7 +211,7 @@ impl<D: TunDevice> Device for TunLink<D> {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
-        caps.max_transmission_unit = MTU;
+        caps.max_transmission_unit = self.mtu;
         caps
     }
 }
@@ -286,15 +295,31 @@ impl<D: TunDevice> Net<D> {
 
     /// Same, with a caller-owned pool so its recycling can be observed.
     pub fn with_pool(dev: D, pool: Arc<Pool>, ip: Ipv4Addr, prefix_len: u8) -> Self {
+        Self::with_addrs_pool(dev, &[(IpAddress::Ipv4(ip.into()), prefix_len)], MTU, pool)
+    }
+
+    /// `with_pool` plus an explicit link MTU and arbitrary addresses — tunnel
+    /// transports like WireGuard carry IP datagrams smaller than the stack's
+    /// 1500 default (WG's own overhead eats 80 bytes, so 1420 is the usual
+    /// figure, and the original lets the server description pin `mtu`), and
+    /// a tunnel interface may own a v4, a v6, or both.
+    pub fn with_addrs(dev: D, addrs: &[(IpAddress, u8)], mtu: usize) -> Self {
+        Self::with_addrs_pool(dev, addrs, mtu, Pool::new(POOL_BLOCKS, DEFAULT_BLOCK))
+    }
+
+    fn with_addrs_pool(dev: D, addrs: &[(IpAddress, u8)], mtu: usize, pool: Arc<Pool>) -> Self {
         let mut link = TunLink::new(dev, pool);
+        link.mtu = mtu;
         let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
         // Fixed seed: the stack must behave identically across runs (ISN,
         // ephemeral port choice) so benchmarks and packet traces are
         // comparable.
         cfg.random_seed = 0x5c0f_ff1c_ea5e_ed01;
         let mut iface = Interface::new(cfg, &mut link, Instant::now());
-        iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip), prefix_len));
+        iface.update_ip_addrs(|list| {
+            for &(addr, prefix) in addrs {
+                let _ = list.push(IpCidr::new(addr, prefix));
+            }
         });
         // A transparent proxy is handed traffic for addresses it does not own:
         // the client asked for some site, not for us. Accepting any destination
@@ -387,6 +412,81 @@ impl<D: TunDevice> Net<D> {
     /// The TCP socket behind a handle.
     pub fn tcp(&mut self, handle: SocketHandle) -> &mut tcp::Socket<'static> {
         self.sockets.get_mut::<tcp::Socket>(handle)
+    }
+
+    /// Drop a socket — TCP `Drop` on our side aborts, matching the original's
+    /// per-flow pcb teardown.
+    pub fn remove(&mut self, handle: SocketHandle) {
+        self.sockets.remove(handle);
+    }
+
+    /// Open a UDP socket bound to `local_port` on the stack's address.
+    pub fn udp_bind(&mut self, local_port: u16) -> SocketHandle {
+        let mut s = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 16 * 2048]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 16 * 2048]),
+        );
+        s.bind(IpListenEndpoint {
+            addr: None,
+            port: local_port,
+        })
+        .expect("bind on a free port");
+        self.sockets.add(s)
+    }
+
+    /// The UDP socket behind a handle.
+    pub fn udp(&mut self, handle: SocketHandle) -> &mut udp::Socket<'static> {
+        self.sockets.get_mut::<udp::Socket>(handle)
+    }
+
+    /// A DNS resolver socket whose queries leave through this stack's device —
+    /// the original sends `DLWDNSQuery` packets into the tunnel the same way.
+    pub fn dns_open(&mut self, servers: &[IpAddress]) -> SocketHandle {
+        use smoltcp::socket::dns;
+        let s = dns::Socket::new(servers, vec![None, None, None, None]);
+        self.sockets.add(s)
+    }
+
+    /// The DNS socket behind a handle.
+    pub fn dns(&mut self, handle: SocketHandle) -> &mut smoltcp::socket::dns::Socket<'static> {
+        self.sockets.get_mut::<smoltcp::socket::dns::Socket>(handle)
+    }
+
+    /// Start an A/AAAA query on a DNS socket opened with `dns_open`. Both the
+    /// socket and the interface context live in this struct, so the borrow has
+    /// to happen here.
+    pub fn dns_query(
+        &mut self,
+        handle: SocketHandle,
+        name: &str,
+    ) -> Result<smoltcp::socket::dns::QueryHandle, smoltcp::socket::dns::StartQueryError> {
+        // A first, like a v4-capable client; AAAA only when the interface
+        // has no v4 address to answer for at all.
+        let use_v6 = !self
+            .iface
+            .ip_addrs()
+            .iter()
+            .any(|c| matches!(c.address(), IpAddress::Ipv4(_)));
+        let qtype = if use_v6 {
+            smoltcp::wire::DnsQueryType::Aaaa
+        } else {
+            smoltcp::wire::DnsQueryType::A
+        };
+        let cx = self.iface.context();
+        self.sockets
+            .get_mut::<smoltcp::socket::dns::Socket>(handle)
+            .start_query(cx, name, qtype)
+    }
+
+    /// The interface context sockets need for queries and connects.
+    pub fn context(&mut self) -> &mut smoltcp::iface::Context {
+        self.iface.context()
+    }
+
+    /// The underlying device — timer-driven transports (WireGuard handshake
+    /// retries, keepalives) are pumped from the stream's drive loop.
+    pub fn dev_mut(&mut self) -> &mut D {
+        &mut self.link.dev
     }
 
     /// `None` when the device has no descriptor (the in-memory pair).
@@ -857,7 +957,10 @@ mod tests {
             }
         }
         assert_eq!(got.len(), 1, "one packet came back: {got:?}");
-        assert_eq!(got[0], answer, "and it is the hook's answer, not the stack's");
+        assert_eq!(
+            got[0], answer,
+            "and it is the hook's answer, not the stack's"
+        );
     }
 
     /// A claimed packet is answered, and the answer goes out through the device.
@@ -891,7 +994,10 @@ mod tests {
 
         let mut buf = [0u8; 2048];
         let n = far.recv_into(&mut buf).expect("the answer came back");
-        assert_eq!(crate::udp_packet::parse(&buf[..n]).expect("parse").payload, b"answer");
+        assert_eq!(
+            crate::udp_packet::parse(&buf[..n]).expect("parse").payload,
+            b"answer"
+        );
     }
 
     /// A hook that declines a packet has to leave it for the stack. An ICMP echo is not

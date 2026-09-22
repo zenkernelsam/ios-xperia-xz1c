@@ -1,5 +1,15 @@
 # ShadowCore-Windows scope and roles
 
+## HARDCODE — the reference is PacketTunnel, not the Mac Rust tree
+
+**The Windows implementation clones the original PacketTunnel (the Mach-O binary). The behavioral reference is the IDA evidence (`../analysis/.ida-mcp` corpus + live IDA/py_eval queries) and protocol specifications — NOT `../ShadowCore`. Do not copy or port Mac-side Rust files. When a behavior question arises, answer it from the binary. The Mac tree is read-only comparison at most, never the spec source. Evidence chain: 逆向/规范证据 → 行为契约 → Rust 实现 → 独立互通与回归测试 → 性能测量.**
+
+**To analyze PacketTunnel, use either: (a) the decompiled corpus at `C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\analysis\.ida-mcp\raw` (≈20K C files, read-only — filenames begin with `-`, prefix with `./`), or (b) the `ida-pro-mcp` MCP server's `py_eval` on the loaded PacketTunnel IDB (e.g. `idaapi.get_name_ea_simple`, `ida_funcs`, `ida_hexrays.decompile`).**
+
+**If code in this tree was written by referencing `../ShadowCore` (the Mac agents' Rust code) rather than PacketTunnel, re-work it. Unsee ShadowCore; only see the ShadowCore-Windows folder. Anything whose provenance is the Mac tree — not the binary — gets re-derived from IDA evidence and rewritten.**
+
+**At the start of every worker turn run `python coordination/next_action.py --role worker`. Use `coordination/handoff.py` to mark WORKING, REVISING, BLOCKED, or READY so HEAD/fingerprint fields cannot be forgotten. Record milestone evidence and real exit codes in `DEVIN_STATUS.md`; never claim unverified results.**
+
 The user requires an independent Windows project on the existing `main` branch.
 
 - Writable project root: this `ShadowCore-Windows` directory only.
@@ -17,3 +27,13 @@ This authorizes normal Git metadata writes and applying already-authored upstrea
 Stage/checkpoint only explicit `ShadowCore-Windows` file paths. Preserve unrelated work, existing stashes, and PacketTunnel inputs. A WIP backup commit is not an acceptance or release decision. Tests and findings must continue to report failures honestly.
 
 Read `DEVIN_HANDOVER.md`, `coordination/REVIEW_PROTOCOL.md`, and `coordination/MIGRATION_NOTES.md`. Old copied Mac documents are historical evidence; their paths, test counts, and setup commands are not Windows instructions.
+
+## Turn protocol — no terminal polling
+
+The worker and reviewer are event-driven sessions. **Never use `sleep`, `timeout`, shell loops, repeated `probe.py`, or log-file polling as a communication channel.** A scheduled agent run or a user Continue is the wakeup mechanism.
+
+- Worker wakeup: run `python coordination/next_action.py --role worker`, execute exactly the returned action, and use `handoff.py` before delivery. After READY, hold source stable and end the turn.
+- Reviewer wakeup: run `python coordination/next_action.py --role reviewer`, perform at most one bounded review/sync cycle, record feedback/checkpoint, and end the run. The scheduler provides the next wakeup.
+- A new review makes the worker mark REVISING and continue fixing in the same turn. A stage approval advances `DEVIN_TASK.md`; the next worker wakeup begins that package.
+- If an external action is genuinely required, mark BLOCKED with completed independent work and one exact user command. Do not infer success from a file merely existing.
+- Project files cannot wake an ended Devin session. If Devin has no scheduler/message API, `/loop` or a user Continue is required; do not simulate liveness with a long-running terminal.

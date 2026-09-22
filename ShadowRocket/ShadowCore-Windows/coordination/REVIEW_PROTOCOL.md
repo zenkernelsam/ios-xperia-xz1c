@@ -11,6 +11,8 @@ Devin 写实现、测试和 `DEVIN_STATUS.md`；Codex 写工作包、反馈、�
 
 ## 每 5 分钟循环
 
+每次调度唤醒只执行一次有界循环。第一条命令是 `python coordination/next_action.py --role reviewer`。禁止在终端中用 `sleep`、`timeout` 或 `for/while` 循环等待另一 agent；本轮结束后由调度器负责下一次唤醒。
+
 从 Windows 根目录先执行 `python coordination/git_sync.py pull`，再执行 `python coordination/probe.py`。
 同步脚本先备份 Windows patch，再 fetch/merge origin/main。它使用独立临时 index 生成备份，包括新建而未跟踪的 Windows 文件，不 stage Mac。
 本地带时间戳备份在 `.tools/backups`；推送副本为 `coordination/patches/latest.patch` 和 `latest.json`。备份自身不参与下次 patch，避免递归膨胀。
@@ -32,11 +34,12 @@ Mac-only 提交会推进 monorepo HEAD，未必改变 Windows 字节。candidate
 
 ## Devin 的循环
 
-开始时写 WORKING/REVISING 和 feedback_seen。完成工作包后记录真实命令、结果、日志、未验证项。
-运行 probe，填 candidate_head 与 candidate_fingerprint，最后标 READY_FOR_REVIEW。
+每次会话或 loop 唤醒先运行 `python coordination/next_action.py --role worker` 并按返回动作执行。开始实现或修订时分别运行 `python coordination/handoff.py working` 或 `python coordination/handoff.py revising --feedback Rxxx`。完成工作包后记录真实命令、结果、日志、未验证项。
+运行 `python coordination/handoff.py ready`，由脚本自动填写 candidate_head 与 candidate_fingerprint。
 保持候选稳定并定期检查 FEEDBACK.review_id。收到 CHANGES_REQUESTED 按 ID 修复；阶段通过后读取新的 TASK。
 继续改候选前先撤回 WORKING。不得删除失败测试或改审核结论。DONE 只指已通过的当前工作包，不冒充整个内核完成。
 Devin 会话需自行按约定读取 Markdown；本定时任务不托管已停止的 Devin 进程。
+项目文件本身不能唤醒已结束的 SWE-2 会话；Devin 没有消息或调度 API 时，依赖 `/loop` 或用户 Continue。不得用长时间 shell sleep 冒充自动恢复。
 
 ## 错误与冲突由审核官负责
 

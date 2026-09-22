@@ -13,10 +13,15 @@
 //! optional `VLESS_STREAM_set_enc_ctx` binding (VLESS Encryption, §6.2) is a
 //! separate layer and is not implemented yet.
 
-use crate::vmess::{addr_and_port, CMD_TCP};
+use crate::vmess::addr_and_port;
 
 /// VLESS numbers its own version, and it is not VMess's.
 pub const VERSION: u8 = 0;
+
+/// UDP over TCP takes `cmd = 0x02` (`crate::vmess::CMD_UDP`) in the head,
+/// then every datagram is `[len(2)][payload]` on the stream — the
+/// destination lives in the head, so the packets carry no address of their
+/// own.
 
 /// The request head `vlessStreamHandshake` writes: version, credential, the
 /// addons block (empty here), the command, then the port and only then the address
@@ -26,13 +31,13 @@ pub const VERSION: u8 = 0;
 /// layout: VLESS configures its address parser to put the port first. It was the
 /// first thing an independent node rejected here, which is why the two halves come
 /// back separated from the shared encoder rather than as one blob.
-pub fn request_head(uuid: &[u8; 16], target: &str) -> Result<Vec<u8>, String> {
+pub fn request_head(uuid: &[u8; 16], cmd: u8, target: &str) -> Result<Vec<u8>, String> {
     let (addr, port) = addr_and_port(target)?;
     let mut out = Vec::with_capacity(1 + 16 + 1 + 1 + 2 + addr.len());
     out.push(VERSION);
     out.extend_from_slice(uuid);
     out.push(0); // the addons block is empty, which is what the length byte says
-    out.push(CMD_TCP);
+    out.push(cmd);
     out.extend_from_slice(&port);
     out.extend_from_slice(&addr);
     Ok(out)
@@ -48,6 +53,7 @@ pub fn response_head_len(addons_len: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vmess::CMD_TCP;
 
     const UUID: [u8; 16] = [
         0xde, 0x30, 0x5d, 0x54, 0x75, 0xb4, 0x43, 0x1b, 0xad, 0xb2, 0xeb, 0x6b, 0x9e, 0x54, 0x60,
@@ -60,7 +66,7 @@ mod tests {
     /// an independent node rejected when it was the other way round.
     #[test]
     fn the_request_head_is_the_wire_layout() {
-        let head = request_head(&UUID, "example.com:443").expect("head");
+        let head = request_head(&UUID, CMD_TCP, "example.com:443").expect("head");
         assert_eq!(head[0], VERSION);
         assert_eq!(&head[1..17], &UUID);
         assert_eq!(head[17], 0, "the addons block is empty");
@@ -75,7 +81,7 @@ mod tests {
 
     #[test]
     fn an_ipv4_target_uses_the_other_type_table() {
-        let head = request_head(&UUID, "1.2.3.4:80").expect("head");
+        let head = request_head(&UUID, CMD_TCP, "1.2.3.4:80").expect("head");
         assert_eq!(&head[19..21], &[0, 80]);
         let addr = &head[21..];
         assert_eq!(addr[0], 1, "IPv4 is 1 in both tables");

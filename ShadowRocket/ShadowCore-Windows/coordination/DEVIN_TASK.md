@@ -1,67 +1,50 @@
-# 当前工作包：W0 — Windows 构建打通
+# 当前工作包：W3 — Windows TUN 真实收发与系统集成
 
-task_id: W0-001
+task_id: W3-001
 owner: Devin
 branch: main
-status: ASSIGNED_NOT_STARTED
-review_reference: R001
+status: ASSIGNED
+review_reference: R007
 
-## 路径硬约束
+## 阶段状态
 
-唯一可写目录：`C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows`。
-`../ShadowCore` 是 Mac 项目；不得编辑、构建、格式化或安装依赖。所有工具/缓存放当前 `.tools`，产物放当前 `core/target` 与 `core/artifacts`。
+W0/W1/W2 已分别由 R003/R005/R007 通过。当前仅批准 Windows 构建、数据完整性/关闭契约和独立互通量具；真实 Wintun 网卡、系统路由与管理员场景尚未通过。
 
-## 目标
+## 硬约束
 
-在当前项目内修好原生 Windows 工具链，并使现有 Rust 源码和测试程序完成编译。
-先读 `../DEVIN_HANDOVER.md`，不要从头另写一套内核，也不要把 WIP 当作正确实现。
+唯一可写项目：`C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows`。不得编辑或构建 `../ShadowCore`。工具、DLL、缓存、临时文件放 `.tools`；构建放 `core/target`；日志放 `core/artifacts/W3-001`。
+
+不得修改用户的全局代理、默认路由、防火墙、证书库或永久系统配置。真实网卡实验只能操作明确命名的 Wintun 测试接口和专用测试前缀；每次运行必须保存实验前状态并在成功、失败、Ctrl-C 后恢复。禁止把出站节点重新路由进隧道。
+
+## 本轮目标
+
+验证 Wintun ABI、资源生命周期、socket+device 共同等待、发送背压和真实 Windows TUN 双向收发。免权限项先全部完成；只有确需管理员/DLL 的步骤才请求用户行动。
 
 ## 必做
 
-1. 把 `DEVIN_STATUS.md` 改为 WORKING，写入 `iteration: W0-001` 和 `feedback_seen: R001`。
-2. 复核 `core/artifacts/review-r000/build.log` 的 `-lgcc_eh/-lgcc` 错误。
-3. 修正 GNU host / gnullvm target / LLVM-MinGW 的组合。推荐在 `.tools/rustup` 安装完整 gnullvm host；更新 `windows-env.ps1`，不写系统 PATH。
-4. 核对 Cargo 的 build scripts 和 proc macros 也使用匹配的 host 运行库，不能只验证最终 target。
-5. 编译当前 WIP，修复真实出现的 Windows 类型、FFI、平台 gating、链接错误。不得通过删功能或忽略整个测试模块绕过错误。
-6. 记录 Rust/Cargo/Clang/Go 版本、host/target、所有缓存根、运行时 DLL 依赖。
-7. 编译成功后运行 `-version`、`-tun-loopback` 和新 `poller` 模块的免权限测试。
-8. 执行已加入的两条 `stream.rs` 背压回归测试，记录结果。这两条目前还没有对应修复，失败应交给下一阶段，不得删除或改成 ignored。
+1. 开始时将 `DEVIN_STATUS.md` 标为 `WORKING`，`iteration: W3-001`，`feedback_seen: R007`。
+2. 准备项目内、架构匹配的官方 `wintun.dll`，记录来源、版本、SHA-256 和 x64 检查；不得从系统 PATH 隐式加载。DLL/下载缓存留 `.tools`，按部署测试需要复制到隔离的测试输出，不提交二进制。
+3. 核对 `tun/wintun.rs` 全部公开 ABI：calling convention、指针/handle 宽度、ring capacity、错误码、LoadLibrary/GetProcAddress 失败诊断；缺导出、错误架构、缺 DLL 均有免权限负向测试。
+4. 证明资源顺序：借用 receive packet 在下一次 receive/recv_into/drop 时恰好释放一次；session 在 adapter 前结束；DLL 最后卸载；borrowed read event 永不 CloseHandle；错误/早退路径无双释放或泄漏。
+5. 证明发送队列满映射 WouldBlock，调用层保留完整 packet 并在可写/重试后发送；不得静默丢包或忙等。
+6. 复核 Windows `DeviceWait`：真实 socket READ/WRITE/CLOSE 与 Wintun/manual event 共同等待；注册、Reset、解除、重复 pass、wait failure、FD_CLOSE、POLLNVAL 都有定向测试，不丢唤醒、不无限空转。
+7. `-tun-selftest` 必须是 Windows 专用、可恢复、目标明确的测试步骤；配置命令、ping 参数、接口名、地址/前缀和恢复动作逐项记录。不得调用 Unix `ifconfig`/ping 参数。
+8. 在管理员条件可用时运行真实 Wintun：host→TUN、TUN→host、至少双向多包、最大允许 packet、队列背压/恢复、进程退出后接口/session 清理。记录命令、退出码、接口前后状态和日志。
+9. 如果当前会话没有管理员权限或合法 Wintun DLL：不要伪造 PASS。完成全部免权限项，生成项目内可审查的单次管理员验证脚本/说明，状态标 `BLOCKED`，明确用户只需执行的命令和预期恢复；不得要求关闭安全控制或改全局网络。
+10. 运行 probe，写准确 candidate HEAD/fingerprint；READY/BLOCKED 后保持源码稳定。
 
-可用的起始命令（在 ShadowCore-Windows 根目录）是：
+## 验收条件
 
-```powershell
-. .\core\scripts\windows-env.ps1
-rustc -Vv
-cargo -V
-cargo test --manifest-path .\core\Cargo.toml --no-run
-cargo build --manifest-path .\core\Cargo.toml --release
-```
-
-这些是待修复后通过的验收命令，当前会失败。完整安装 gnullvm host 时仍须先加载项目内环境。
-可用 `cargo +1.98.1-x86_64-pc-windows-gnullvm ...` 验证显式工具链，再把选择固化到项目内启动方式。
+- DLL 来源/哈希/架构与加载诊断可复核；运行时加载路径不受 DLL search hijack。
+- packet/session/adapter/event/module 生命周期和错误路径有定向测试。
+- socket+event 共同等待及背压无丢包、无阻塞翻转、无忙等。
+- 真网卡双向收发实际执行并恢复系统状态；若受权限阻塞，只有该项保持未验证且用户步骤具体、安全、可恢复。
+- 所有命令、exit code、执行数量、日志与未验证项写入 `DEVIN_STATUS.md` 和 `core/artifacts/W3-001/`。
 
 ## 范围
 
-允许改动：`core/Cargo.toml`、`Cargo.lock`、`core/scripts/` 的构建/验收配置和解决实际编译错误必需的 Windows 适配代码。
-例行编译修复直接执行，不反复询问用户。涉及架构替换、全局网络设置、扩展工作包的事项先写依据给审核者。
-
-不在本轮做：新协议、规则引擎、性能宣传、真网卡默认路由改动、整仓库格式化或新分支；Git 同步由 Codex 统一执行。
-W1 的缺陷先记录，避免把环境问题与大规模状态机修改揉成一个不可审核的改动。
-
-## W0 验收条件
-
-- 原生构建越过 build script 链接失败，并真正编译本项目源码。
-- `cargo test --no-run`、release 构建成功；不能把 WSL 构建作为证据。
-- `-version` 和免权限 loopback 可以运行；新 poller 测试有真实输出。
-- 新增/修改的代码告警已处理；既有告警逐项记录，不能加全局 allow 掩盖。
-- 全部新工具、依赖、缓存、临时文件都在项目内；没有要求用户额外安装系统 Rust。
-- 已知背压测试与其他残余失败如实列出，W0 通过不等于 W1 或整项目通过。
+只处理 Windows TUN/Wintun、共同等待和系统集成验证。不得顺手新增协议、规则、DNS 功能或性能优化；benchmark 留 W4。
 
 ## 交付
 
-将日志放 `core/artifacts/W0-001/`，在 `DEVIN_STATUS.md` 写摘要、命令、退出码和相对日志路径。
-运行 `python .\coordination\probe.py` 取得 `source_fingerprint`、HEAD 和分支；填入状态文件，最后写 `status: READY_FOR_REVIEW`。
-保持该候选源码稳定，等 `REVIEW_FEEDBACK.md` 的新 review_id；审核官会备份 patch、同步 main 并提交/推送 Windows 检查点；备份提交不代表验收通过。
-
-下一工作包预计是 W1（数据完整性和关闭契约），由审核者根据 W0 实际结果更新本文件。
-W1 前会核对远端 `0a721def` 和 `397fbe18` 的相关补丁；审核官定时拉取 Mac 提交；不要把 Mac 文件覆盖到 Windows 目录。
+按 ABI、生命周期、等待、背压、真实网卡五部分列证据。READY 时保持候选稳定等待审核；BLOCKED 时也必须提供已完成免权限结果、唯一阻塞和用户可执行步骤。

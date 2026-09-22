@@ -61,7 +61,8 @@ impl Relay {
         let key = destination.key();
         let opened = !self.flows.contains_key(&key);
         if opened {
-            let socket = bind_for(&at).map_err(|e| format!("cannot open a UDP flow to {at}: {e}"))?;
+            let socket =
+                bind_for(&at).map_err(|e| format!("cannot open a UDP flow to {at}: {e}"))?;
             // Connected, so only the destination's datagrams are ever delivered here.
             socket
                 .connect(at)
@@ -112,7 +113,9 @@ impl Relay {
     /// A descriptor a poll loop can wait on, so a tunnel waits on its UDP flows and
     /// its TCP flows the same way.
     pub fn poll_socket(&self, key: &str) -> Option<crate::poller::Socket> {
-        self.flows.get(key).map(|f| crate::poller::socket(&f.socket))
+        self.flows
+            .get(key)
+            .map(|f| crate::poller::socket(&f.socket))
     }
 
     pub fn poll_set(&self, out: &mut Vec<crate::poller::PollFd>) {
@@ -128,6 +131,14 @@ impl Relay {
     /// asking again.
     pub fn keys(&self) -> Vec<String> {
         self.flows.keys().cloned().collect()
+    }
+
+    /// Close one flow by key, the way an ICMP unreachable asks for it.
+    ///
+    /// Returns whether anything lived under the key: an unreachable can name a flow
+    /// that is already gone, and that is not an error.
+    pub fn remove(&mut self, key: &str) -> bool {
+        self.flows.remove(key).is_some()
     }
 
     /// Close flows that have been idle for longer than the timeout.
@@ -195,6 +206,7 @@ mod tests {
             port,
             sport,
             is_domain: false,
+            dst_ip: host.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
         }
     }
 
@@ -244,7 +256,7 @@ mod tests {
         let other_key = other.key();
         assert!(relay.send_to(other, server, b"three", 1).expect("send"));
         assert_eq!(relay.len(), 2, "two keys, two sockets");
-        assert!(relay.raw_fd(&key).is_some());
+        assert!(relay.poll_socket(&key).is_some());
 
         // Each flow reads its own reply, which is what proves the two sockets are
         // separate rather than one socket with two keys on it.
@@ -278,7 +290,10 @@ mod tests {
         );
 
         // A key nobody opened is not an error, it is an answer of "no such flow".
-        assert!(relay.recv_from("nobody:1:2", &mut buf, 0).expect("no flow").is_none());
+        assert!(relay
+            .recv_from("nobody:1:2", &mut buf, 0)
+            .expect("no flow")
+            .is_none());
         drop(relay);
         let _ = handle.join();
     }
@@ -297,7 +312,7 @@ mod tests {
         assert_eq!(relay.reap(17), 0, "nine seconds after the last datagram");
         assert_eq!(relay.reap(18), 1, "ten seconds after it");
         assert!(relay.is_empty());
-        assert!(relay.raw_fd(&key).is_none());
+        assert!(relay.poll_socket(&key).is_none());
 
         drop(relay);
         let _ = handle.join();
@@ -305,12 +320,7 @@ mod tests {
 
     /// Poll a flow until a datagram arrives or the deadline passes. The loop is the
     /// point: a reply from a real socket is not there the instant the request leaves.
-    fn wait_for(
-        relay: &mut Relay,
-        key: &str,
-        buf: &mut [u8],
-        millis: u64,
-    ) -> Option<usize> {
+    fn wait_for(relay: &mut Relay, key: &str, buf: &mut [u8], millis: u64) -> Option<usize> {
         let deadline = Instant::now() + Duration::from_millis(millis.max(1));
         while Instant::now() < deadline {
             match relay.recv_from(key, buf, 0) {

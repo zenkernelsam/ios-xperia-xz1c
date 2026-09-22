@@ -37,9 +37,32 @@ pub fn connect(
     server_name: &str,
     roots: Arc<RootCertStore>,
 ) -> io::Result<TlsStream> {
-    let config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    connect_with(sock, server_name, roots, &[], false)
+}
+
+/// `connect` with the knobs `tlsSettingsForTcpSocket:` carries: the ALPN list
+/// (`["dot"]` for DNS over TLS) and `SSLAllowInsecure`, the fragment's
+/// `skip-cert-verify`.
+///
+/// `allow_insecure` exists for the option the original exposes; it accepts any
+/// certificate and should only ever come from the operator's own config.
+pub fn connect_with(
+    sock: TcpStream,
+    server_name: &str,
+    roots: Arc<RootCertStore>,
+    alpn: &[Vec<u8>],
+    allow_insecure: bool,
+) -> io::Result<TlsStream> {
+    let builder = ClientConfig::builder();
+    let mut config = if allow_insecure {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth()
+    } else {
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+    config.alpn_protocols = alpn.to_vec();
     let name = ServerName::try_from(server_name.to_string()).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -57,15 +80,83 @@ pub fn connect(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("handshake: {e}")))?;
     }
     Ok(TlsStream {
-        inner: Arc::new(Mutex::new(owned)),
+        inner: Arc::new(Mutex::new(Session {
+            io: owned,
+            close_sent: false,
+        })),
     })
+}
+
+/// `GCDAsyncSocketSSLAllowInsecure`: accept whatever certificate the peer sends.
+///
+/// Used only when the server's fragment says `skip-cert-verify`; the signature
+/// checks still run through `supported_verify_schemes` so the handshake itself
+/// stays well-formed.
+#[derive(Debug)]
+struct NoVerify;
+
+impl rustls::client::danger::ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        use rustls::SignatureScheme::*;
+        vec![
+            ECDSA_NISTP256_SHA256,
+            ECDSA_NISTP384_SHA384,
+            ECDSA_NISTP521_SHA512,
+            ED25519,
+            RSA_PSS_SHA256,
+            RSA_PSS_SHA384,
+            RSA_PSS_SHA512,
+            RSA_PKCS1_SHA256,
+            RSA_PKCS1_SHA384,
+            RSA_PKCS1_SHA512,
+            ECDSA_SHA1_Legacy,
+            RSA_PKCS1_SHA1,
+        ]
+    }
+}
+
+/// The shared session state: the rustls stream plus whether close_notify has
+/// already been queued, so a retried `shutdown_write` does not send the alert
+/// twice (rustls would happily queue a duplicate).
+struct Session {
+    io: StreamOwned<ClientConnection, TcpStream>,
+    close_sent: bool,
 }
 
 /// A TLS stream usable as one end of a relay.
 pub struct TlsStream {
     /// Shared because a session cannot be cloned, and the relay uses each half
     /// in one direction only, so the lock is uncontended.
-    inner: Arc<Mutex<StreamOwned<ClientConnection, TcpStream>>>,
+    inner: Arc<Mutex<Session>>,
 }
 
 impl TlsStream {
@@ -74,8 +165,22 @@ impl TlsStream {
         self.inner
             .lock()
             .expect("tls session")
+            .io
             .conn
             .is_handshaking()
+    }
+
+    /// The ALPN protocol the peer picked, which is what decides between the
+    /// DoH socket's `h2` and `http/1.1` paths — `socketDidHandshake:` reads
+    /// exactly this bit of the handshake.
+    pub fn alpn(&self) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .expect("tls session")
+            .io
+            .conn
+            .alpn_protocol()
+            .map(|p| p.to_vec())
     }
 }
 
@@ -99,7 +204,7 @@ impl Read for TlsStream {
         let mut s = self.inner.lock().expect("tls session");
         // rustls keeps a partial record internally and reports WouldBlock, so a
         // short read here cannot desynchronise anything.
-        match s.read(out) {
+        match s.io.read(out) {
             Ok(n) => Ok(n),
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                 Err(io::ErrorKind::WouldBlock.into())
@@ -116,7 +221,7 @@ impl Write for TlsStream {
         }
         let mut s = self.inner.lock().expect("tls session");
         let n = {
-            let mut writer = s.conn.writer();
+            let mut writer = s.io.conn.writer();
             match writer.write(buf) {
                 Ok(n) => n,
                 // The session's own buffer is full: nothing was accepted, so the
@@ -128,13 +233,13 @@ impl Write for TlsStream {
         // A record now exists. Getting it onto the socket is our job, not the
         // caller's, so a would-block while flushing is not its error to handle -
         // reporting one here would make it resend plaintext we already took.
-        push(&mut s)?;
+        push(&mut s.io)?;
         Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         let mut s = self.inner.lock().expect("tls session");
-        push(&mut s).map(|_| ())
+        push(&mut s.io).map(|_| ())
     }
 }
 
@@ -149,6 +254,7 @@ impl Stream for TlsStream {
         self.inner
             .lock()
             .expect("tls session")
+            .io
             .sock
             .set_nonblocking(on)
     }
@@ -160,22 +266,39 @@ impl Stream for TlsStream {
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
-        Some(crate::poller::socket(&self.inner.lock().expect("tls session").sock))
+        Some(crate::poller::socket(
+            &self.inner.lock().expect("tls session").io.sock,
+        ))
     }
 
     fn wants_write(&self) -> bool {
         // The socket may have refused part of a record; without this the relay
         // would wait on readability alone and never retry the send.
-        self.inner.lock().expect("tls session").conn.wants_write()
+        self.inner
+            .lock()
+            .expect("tls session")
+            .io
+            .conn
+            .wants_write()
     }
 
     fn shutdown_write(&self) -> io::Result<()> {
         let mut s = self.inner.lock().expect("tls session");
         // Tell the peer this is a clean end, then flush the alert before the
-        // FIN so it is not cut off.
-        s.conn.send_close_notify();
-        let _ = push(&mut s);
-        s.sock.shutdown(std::net::Shutdown::Write)
+        // FIN so it is not cut off. Queued only once: a retried call drives
+        // the drain rather than emitting a second close_notify.
+        if !s.close_sent {
+            s.io.conn.send_close_notify();
+            s.close_sent = true;
+        }
+        push(&mut s.io)?;
+        if s.io.conn.wants_write() {
+            // The alert (or earlier records) is still queued; the FIN must not
+            // pass it. Report WouldBlock so the poll loop retries once
+            // writability drains the session.
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        s.io.sock.shutdown(std::net::Shutdown::Write)
     }
 }
 
@@ -200,5 +323,92 @@ mod tests {
             .err()
             .expect("missing");
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// F05 for the TLS wrapper: close_notify queues once, a session whose own
+    /// output is stuck reports WouldBlock instead of letting the FIN pass the
+    /// alert, and once the socket drains the FIN follows - a retried call
+    /// drives the drain rather than queuing a second alert. A session that
+    /// never completed the handshake still owns the alert path, which is what
+    /// lets this run without a TLS peer: rustls emits queued records
+    /// (ClientHello, then the alert) as cleartext.
+    #[test]
+    fn shutdown_write_queues_close_notify_once_and_fins_after_the_drain() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        let (mut peer, _) = l.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let config = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth();
+        let name = ServerName::try_from("example.test".to_string()).unwrap();
+        let conn = ClientConnection::new(Arc::new(config), name).unwrap();
+        let s = TlsStream {
+            inner: Arc::new(Mutex::new(Session {
+                io: StreamOwned::new(conn, tcp),
+                close_sent: false,
+            })),
+        };
+
+        // Choke the socket: non-blocking writes until the send buffer refuses,
+        // so the queued records cannot leave.
+        s.set_nonblocking(true).unwrap();
+        {
+            let mut sess = s.inner.lock().unwrap();
+            let filler = [0x5Au8; 8192];
+            loop {
+                match sess.io.sock.write(&filler) {
+                    Ok(_) => {}
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("fill: {e}"),
+                }
+            }
+        }
+        // Stuck queue -> backpressure, never a FIN ahead of the alert.
+        let e = s
+            .shutdown_write()
+            .expect_err("a stuck session must report WouldBlock");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+
+        // The peer drains; the retry pushes the queued records then the FIN.
+        let drain = std::thread::spawn(move || {
+            let mut wire = Vec::new();
+            let mut b = [0u8; 8192];
+            loop {
+                match peer.read(&mut b) {
+                    Ok(0) => break,
+                    Ok(n) => wire.extend_from_slice(&b[..n]),
+                    Err(e) => panic!("peer never saw the FIN: {e}"),
+                }
+            }
+            wire
+        });
+        s.set_nonblocking(false).unwrap();
+        s.shutdown_write().unwrap();
+        // A retried call must not queue a second close_notify.
+        s.shutdown_write().unwrap();
+        let wire = drain.join().unwrap();
+
+        // The last record on the wire is the alert: content type 0x15, a
+        // 2-byte payload whose description is close_notify (0) - then FIN,
+        // which the peer's read-to-EOF already proved arrived afterwards.
+        let tail = &wire[wire.len() - 7..];
+        assert_eq!(tail[0], 0x15, "alert record content type");
+        assert_eq!(u16::from_be_bytes([tail[3], tail[4]]) as usize, 2);
+        assert_eq!(tail[6], 0, "close_notify description");
+        // And the full alert record shape appears exactly once: a stray 0x15
+        // byte inside the ClientHello cannot fake the `00 02 <level> 00`
+        // trailer of a close_notify record.
+        let alert = wire
+            .windows(7)
+            .filter(|w| w[0] == 0x15 && w[3] == 0 && w[4] == 2 && w[6] == 0)
+            .count();
+        assert_eq!(alert, 1, "one close_notify, never two");
     }
 }

@@ -14,7 +14,7 @@
 
 use crate::backend::Server;
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 /// TUN mode: intercept traffic on a device instead of listening on a socket.
 ///
@@ -33,6 +33,35 @@ pub struct TunConfig {
     /// Interface unit; 0 lets the OS pick the next free one.
     #[serde(default)]
     pub unit: u32,
+    /// Upstream resolver for the DNS hijack: a query to port 53 is answered locally with a
+    /// fake address, and the name behind that address is what an outbound flow is dialled
+    /// with.
+    ///
+    /// Absent means no hijack at all, which is deliberate rather than a default: fake-IP mode
+    /// without a resolver answers every name with an address that nothing can reach, which
+    /// turns a working device into one that resolves nothing.
+    #[serde(default)]
+    pub dns: Option<SocketAddr>,
+    /// `stun-response-ip` (falling back to `stun-response-ip-if-reject` in the
+    /// original): when set, a STUN probe is answered locally claiming this as the
+    /// mapped address. Unset means probes travel like any other datagram, unless
+    /// `disable_stun` rejects them.
+    #[serde(default)]
+    pub stun_response_ip: Option<Ipv4Addr>,
+    /// The original's `disableSTUN` app-group toggle: a STUN probe is rejected
+    /// outright instead of being answered or forwarded.
+    #[serde(default)]
+    pub disable_stun: bool,
+    /// `block-quic = all` (`isBlockAllQUIC`): UDP to port 443 is rejected at the demux.
+    /// The other policies (`all-proxy`, `always-allow`) feed the rule engine and are
+    /// accepted but do not block here.
+    #[serde(default)]
+    pub block_quic: bool,
+    /// `hijack-dns`: destinations outside the fake-IP pool whose queries are still
+    /// answered locally - `addr:port` rules, `*` for the address, port `0` for any
+    /// (`udp::HijackDns` documents the original's rule shape).
+    #[serde(skip)]
+    pub hijack_dns: crate::udp::HijackDns,
 }
 
 fn default_prefix() -> u8 {
@@ -51,6 +80,46 @@ pub struct Config {
     /// When set, run as a TUN proxy instead of a listening proxy.
     #[serde(default)]
     pub tun: Option<TunConfig>,
+    /// Inline `[Rule]`-syntax rules for the decision engine (`rules::load`
+    /// documents the line format). The original keeps them compiled in a
+    /// trie; the text compiles to the same tables here.
+    #[serde(default)]
+    pub rules: Option<String>,
+    /// A file of rules in the same syntax, loaded after the inline ones so a
+    /// deployment can keep a static block and a managed file.
+    #[serde(default)]
+    pub rule_file: Option<String>,
+    /// The upstreams a resolve-gated rule detour asks — `dns-server` in the
+    /// original's `[General]`, a comma-separated list in the `DLWDNSServer`
+    /// grammar (`host[:port]`, `udp://`, `tcp://`, `tls://`/`dot://`, `https://`,
+    /// `quic://`/`doq://`, `sdns://`, each optionally `#key=value` tagged).
+    /// Without it a resolve-gated name resolves to nothing, the way a device
+    /// with no DNS configured does.
+    #[serde(default)]
+    pub dns_server: Vec<String>,
+    /// `direct-dns-server` — the pool asked through the direct route.
+    #[serde(default)]
+    pub direct_dns_server: Vec<String>,
+    /// `fallback-dns-server` — the last resort.
+    #[serde(default)]
+    pub fallback_dns_server: Vec<String>,
+    /// `proxy-dns-server` — the pool resolved through the proxy (parsed and
+    /// stored; the proxy route itself is not wired yet).
+    #[serde(default)]
+    pub proxy_dns_server: Vec<String>,
+    /// Explicit path to the country database (`GeoLite2-Country.mmdb` in the
+    /// original, found beside the rules). Overrides the rules-dir lookup.
+    #[serde(default)]
+    pub geoip_mmdb: Option<String>,
+    /// Explicit path to the ASN database (`GeoLite2-ASN.mmdb`). Same override.
+    #[serde(default)]
+    pub asn_mmdb: Option<String>,
+    /// `control_key` — the 32-byte network-data encryption key for the
+    /// gateway:80 control channel, as 64 hex characters. The original keeps it
+    /// in the app-group defaults and generates it on first run; here it is
+    /// provisioned, or generated per start and logged once when absent.
+    #[serde(default)]
+    pub control_key: Option<String>,
 }
 
 fn default_listen() -> String {
@@ -63,6 +132,15 @@ impl Default for Config {
             listen: default_listen(),
             servers: vec![Server::default()],
             tun: None,
+            rules: None,
+            rule_file: None,
+            dns_server: Vec::new(),
+            direct_dns_server: Vec::new(),
+            fallback_dns_server: Vec::new(),
+            proxy_dns_server: Vec::new(),
+            geoip_mmdb: None,
+            asn_mmdb: None,
+            control_key: None,
         }
     }
 }
@@ -87,6 +165,9 @@ impl Config {
             if tun.address.is_unspecified() {
                 return Err("tun needs a concrete address".into());
             }
+        }
+        if let Some(key) = &self.control_key {
+            crate::control::parse_key(key).map_err(|e| format!("control_key: {e}"))?;
         }
         Ok(())
     }
@@ -128,6 +209,29 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
         match k.trim() {
             "listen" => cfg.listen = v.trim().to_string(),
             "server" => cfg.servers.push(parse_server(v.trim())),
+            // The rule file for the decision engine; inline rules stay a
+            // JSON-only form because a `key=value` line cannot carry them.
+            "rule_file" => cfg.rule_file = Some(v.trim().to_string()),
+            // The MMDB databases the GEOIP/IP-ASN tiers read.
+            "geoip_mmdb" => cfg.geoip_mmdb = Some(v.trim().to_string()),
+            "asn_mmdb" => cfg.asn_mmdb = Some(v.trim().to_string()),
+            // `dns-server` and its sibling pools: comma-separated upstream lists
+            // in the `DLWDNSServer` grammar, parsed when the resolver is built.
+            "dns_server" => cfg
+                .dns_server
+                .extend(v.split(',').map(|s| s.trim().to_string())),
+            "direct_dns_server" => cfg
+                .direct_dns_server
+                .extend(v.split(',').map(|s| s.trim().to_string())),
+            "fallback_dns_server" => cfg
+                .fallback_dns_server
+                .extend(v.split(',').map(|s| s.trim().to_string())),
+            "proxy_dns_server" => cfg
+                .proxy_dns_server
+                .extend(v.split(',').map(|s| s.trim().to_string())),
+            // The 32-byte control-channel key, 64 hex characters — the
+            // app-group `NetworkDataEncryptionKey` provisioned directly.
+            "control_key" => cfg.control_key = Some(v.trim().to_string()),
             // Applies to the server just parsed, so the simple format can still
             // carry the two fields a JSON config sets directly.
             "sni" => {
@@ -158,6 +262,11 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     prefix,
                     port: default_tun_port(),
                     unit: 0,
+                    dns: None,
+                    stun_response_ip: None,
+                    disable_stun: false,
+                    block_quic: false,
+                    hijack_dns: crate::udp::HijackDns::default(),
                 });
                 tun.address = address;
                 tun.prefix = prefix;
@@ -183,6 +292,73 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "tun_unit needs a tun= line first".to_string())?;
                 tun.unit = unit;
+                cfg.tun = Some(tun);
+            }
+            // The upstream resolver for the DNS hijack, `host:port`.
+            "tun_dns" => {
+                let upstream: SocketAddr = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad tun_dns {v:?}: expected host:port"))?;
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tun_dns needs a tun= line first".to_string())?;
+                tun.dns = Some(upstream);
+                cfg.tun = Some(tun);
+            }
+            // `stun-response-ip`, with `stun-response-ip-if-reject` as its fallback
+            // exactly like the original reads them.
+            "stun_response_ip" | "stun_response_ip_if_reject" => {
+                let ip: Ipv4Addr = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad {k} {v:?}: expected an IPv4 address"))?;
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| format!("{k} needs a tun= line first"))?;
+                if k == "stun_response_ip" || tun.stun_response_ip.is_none() {
+                    tun.stun_response_ip = Some(ip);
+                }
+                cfg.tun = Some(tun);
+            }
+            "disable_stun" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "disable_stun needs a tun= line first".to_string())?;
+                tun.disable_stun = v.trim() == "true";
+                cfg.tun = Some(tun);
+            }
+            // `block-quic`: only `all` is `isBlockAllQUIC`; the rest parse and pass.
+            "block_quic" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "block_quic needs a tun= line first".to_string())?;
+                tun.block_quic = v.trim() == "all";
+                cfg.tun = Some(tun);
+            }
+            // `hijack-dns`: `addr:port` rules - `*` wildcards the address and a port
+            // that does not parse becomes 0, which is the any-port marker.
+            "hijack_dns" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "hijack_dns needs a tun= line first".to_string())?;
+                for part in v.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    // The original's `addRule:` only takes two-part rules; a bare
+                    // address is dropped, and this does the same.
+                    let Some((addr, port)) = part.rsplit_once(':') else {
+                        continue;
+                    };
+                    let port = port.parse::<u16>().unwrap_or(0);
+                    match addr {
+                        "*" => tun.hijack_dns.add(None, port),
+                        _ => {
+                            let ip: Ipv4Addr = addr
+                                .parse()
+                                .map_err(|_| format!("bad hijack_dns address {addr:?}"))?;
+                            tun.hijack_dns.add(Some(ip), port);
+                        }
+                    }
+                }
                 cfg.tun = Some(tun);
             }
             other => return Err(format!("unknown key: {other}")),
@@ -214,7 +390,76 @@ fn parse_server(v: &str) -> Server {
     if parts.len() > 6 {
         s.tls = matches!(parts[6], "tls" | "1" | "true");
     }
+    // `key=value` parts at position >= 4 carry the fields the positional
+    // form cannot reach (a cipher name never contains '='):
+    // `server=Snell,h,p,psk,,,version=4,obfs=http`.
+    for part in &parts[4.min(parts.len())..] {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "version" | "proto" => s.version = v.trim().parse().unwrap_or(0),
+            "obfs" => s.obfs = v.trim().to_string(),
+            "mode" => s.mode = v.trim().to_string(),
+            "udp" => s.udp = v.trim().parse().unwrap_or(0),
+            "uot" => s.uot = v.trim().parse().unwrap_or(0),
+            "user" => s.user = v.trim().to_string(),
+            "padding" => s.padding = matches!(v.trim(), "1" | "true"),
+            // `reuse=true` maps to `mux` in the original's config reader
+            // (`+[DLWConfigReader parseProxyWithName:value:]` Snell branch).
+            "reuse" | "mux" => s.mux = matches!(v.trim(), "1" | "true"),
+            "path" => s.path = v.trim().to_string(),
+            "peer" => s.peer = v.trim().to_string(),
+            // A ';'-separated list — commas are the positional separator.
+            "randomhost" | "randomhosts" => {
+                s.random_hosts = v
+                    .split(';')
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
+                    .collect()
+            }
+            // The original takes a JSON dict (`{"headers":{...}}`); commas
+            // cannot ride the positional syntax, so the value is
+            // percent-encoded and decoded here.
+            "obfs-param" | "obfsParam" => s.obfs_param = percent_decode(v.trim()),
+            // Mieru: `transport` picks "udp" (the JSON field is `proto`,
+            // which the positional form already uses for the Snell version).
+            "transport" => s.proto = v.trim().to_string(),
+            // Mieru `ota` — the user-hint nonce stamp.
+            "ota" => s.ota = matches!(v.trim(), "1" | "true"),
+            _ => {}
+        }
+    }
     s
+}
+
+/// `%XX` decoding for the `obfs-param` JSON, which cannot carry raw commas
+/// through the positional `k=v` split.
+fn percent_decode(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (|| {
+            if b[i] != b'%' || i + 2 >= b.len() {
+                return None;
+            }
+            let h = u8::from_str_radix(&v[i + 1..i + 2], 16).ok()?;
+            let l = u8::from_str_radix(&v[i + 2..i + 3], 16).ok()?;
+            Some(h << 4 | l)
+        })();
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -334,6 +579,15 @@ mod tests {
         let before = Config {
             listen: "127.0.0.1:1080".into(),
             tun: None,
+            rules: None,
+            rule_file: None,
+            dns_server: Vec::new(),
+            direct_dns_server: Vec::new(),
+            fallback_dns_server: Vec::new(),
+            proxy_dns_server: Vec::new(),
+            geoip_mmdb: None,
+            asn_mmdb: None,
+            control_key: None,
             servers: vec![
                 Server::default(),
                 Server {
@@ -346,6 +600,7 @@ mod tests {
                     tls: false,
                     sni: String::new(),
                     cert: String::new(),
+                    ..Default::default()
                 },
             ],
         };
@@ -384,6 +639,35 @@ mod tests {
         assert!(parse("tun=10.9.0.2/99\n").is_err());
         // A tun_port without a tun address has nothing to attach to.
         assert!(parse("tun_port=443\n").is_err());
+    }
+
+    /// The DNS hijack is opt-in through the config, because turning it on without an upstream
+    /// is worse than leaving DNS alone.
+    #[test]
+    fn the_dns_upstream_parses_from_both_formats() {
+        let c = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1:53\n").unwrap();
+        assert_eq!(
+            c.tun.expect("tun config").dns,
+            Some("1.1.1.1:53".parse().expect("an address"))
+        );
+        let c = parse(r#"{"tun":{"address":"10.9.0.2","dns":"9.9.9.9:53"}}"#).unwrap();
+        assert_eq!(
+            c.tun.expect("tun config from json").dns,
+            Some("9.9.9.9:53".parse().expect("an address"))
+        );
+        // Off unless asked for.
+        assert!(parse("tun=10.9.0.2/24\n")
+            .unwrap()
+            .tun
+            .expect("tun")
+            .dns
+            .is_none());
+        // A resolver without a port cannot be dialled, and is reported rather than dropped.
+        let e = parse("tun=10.9.0.2/24\ntun_dns=1.1.1.1\n")
+            .err()
+            .expect("refused");
+        assert!(e.contains("tun_dns"), "got: {e}");
+        assert!(parse("tun_dns=1.1.1.1:53\n").is_err());
     }
 
     #[test]

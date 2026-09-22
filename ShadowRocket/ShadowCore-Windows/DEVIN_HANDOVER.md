@@ -1,3 +1,7 @@
+**HARD CODE**
+**Remeber to fully "clone" PacketTunnel (Original ShadowCore), same performance, same speed, compact, as well as same stability and portability and migrability (i.e., port to Linux, macOS, android, HarmonyOS, etc), but in the advanced Rust language! Use as much IDA Pro MCP (py_val) to investigate as you can! DO SMART, PORT HARD!**
+**END OF HARD CODE**
+
 # ShadowCore-Windows — Devin 实施总交接
 
 > 2026-09-20；交付给直接访问本机工作目录的 Devin。
