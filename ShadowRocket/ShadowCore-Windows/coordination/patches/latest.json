@@ -1,8 +1,8 @@
 {
-  "created_at": "20260922T105104.640097Z",
-  "base_commit": "951f96d7fea62d9190e0b8db7f936f44bf87a957",
-  "windows_digest": "82be77da9a402ea87318611c3ccfc9352658e2f80741ca22dc5a0682418cae50",
-  "patch_sha256": "b06f8560632c76f92305dd4c8f842a90012586dc8d7c7bd1d5ea63c5dd80bdb3",
+  "created_at": "20260922T105635.490965Z",
+  "base_commit": "d7c738a078702d70a888f7727aead7a6101fe296",
+  "windows_digest": "93ec2ec0fa02e2f3dd079efe7e18311904082df6b81e8b0e1127d9d79a93d1b9",
+  "patch_sha256": "56bf01ad3df3792ac4a675b4e56bf7b2be11ffea557e2db430c10b85c2a31719",
   "file_hashes": {
     "ShadowRocket/ShadowCore-Windows/.gitignore": "c6acfcc41b423354cdc191889a3eada6e624a88972b6f5e9439a940cd4656402",
     "ShadowRocket/ShadowCore-Windows/AGENTS.md": "1c04d8d8dabe40bb349d2b792bc63d0406b1dde2fdf0020b143acea02d7c58c7",
@@ -54,6 +54,7 @@
     "ShadowRocket/ShadowCore-Windows/core/src/backend/http.rs": "8d90a27d3356e204bab0c0aed2b2d17338cccaa0c235296be465b50886944c20",
     "ShadowRocket/ShadowCore-Windows/core/src/backend/http2.rs": "8737d56bca47da109e301dcb6483e1d44a117d9685158cd3d4fd0102be296777",
     "ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs": "c3d6c3f825462350fff469eb19b972952de146da4addba09569189616b59e6f7",
+    "ShadowRocket/ShadowCore-Windows/core/src/backend/masque.rs": "b41e7098843b7d1f78f788d2c99e52ddb980ed8dca853b168d73c5f4d1a19c92",
     "ShadowRocket/ShadowCore-Windows/core/src/backend/mieru.rs": "e7bc4c913824af66789550a5a8675fe8e64e1583961c365604b607eb142fb30f",
     "ShadowRocket/ShadowCore-Windows/core/src/backend/mod.rs": "d79a0b8ddad709b5158c26652de05deb450d0a8e39dd0c775a6af391bd0dfc9f",
     "ShadowRocket/ShadowCore-Windows/core/src/backend/obfs.rs": "0000f339b48a8543c372558e00e60504fd2aab0c471341df6eb4b14b28217e30",
