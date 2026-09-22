@@ -2187,16 +2187,16 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 `cargo test --workspace` = 内核 **434 passed / 0 failed / 33 ignored** + 前端 **4 passed**，fmt/clippy 0 + smoke + tun + preflight + **19 段 interop 全绿（含 `PASS` 的行 31 条）** + docs 全部 PASS；§8b-52 那一轮整体 `make test` **exit 0**）
+**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 `cargo test --workspace` = 内核 **436 passed / 0 failed / 33 ignored** + 前端 **4 passed**，fmt/clippy 0 + smoke + tun + preflight + **19 段 interop 全绿（含 `PASS` 的行 31 条）** + docs 全部 PASS；§8b-52 那一轮整体 `make test` **exit 0**）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
-**停手前实测（§8b-52，2026-09-22 晚）**：内核+前端 `cargo test --workspace` = **434 / 0 / 33** + **4 / 0 / 0**、clippy 0、`fmt --all --check` 干净、`check_docs.py` PASS。
-**已做完的最近九格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
+**停手前实测（§8b-54，2026-09-22 晚）**：内核+前端 `cargo test --workspace` = **436 / 0 / 33** + **4 / 0 / 0**、clippy 0、`fmt --all --check` 干净、`check_docs.py` PASS、release build + `-version` + `-tun-loopback` + `scripts/smoke.sh` 均 PASS。（需 root 的全量 `make test`——interop/preflight——本轮未重跑，那个数字仍以 §8b-52 那次整体 exit 0 为凭。）
+**已做完的最近十一格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
 **逻辑规则 `AND`/`OR`/`NOT`**（§8b-47）、**mKCP 可靠层**（§8b-48）、**mKCP 接线 + 对 Xray interop**（§8b-49）、
-**句柄类型**（§8b-50）、**`tun/` 目录化与 `mmap` 分支**（§8b-51）、**workspace 成员化 + 应用层**（§8b-52）。
+**句柄类型**（§8b-50）、**`tun/` 目录化与 `mmap` 分支**（§8b-51）、**workspace 成员化 + 应用层**（§8b-52）、
+**平台适配成为成员**（§8b-53）、**日志缝**（§8b-54）。
 **下一格（功能）**：mKCP 剩余那几层（obfs 头 / AES / FEC / `seed` / kcptun 块密码）；
 引擎还有 22 个后端类型是按名拒的（§8b-41 有全表，逐个需要本机有对端才算真做完）。
-**下一格（地基）**：① 内核其余打印点收进一个日志缝（F1 的「日志基建」）；② 平台适配成为成员（`tun`/`poller`
-从 `#[cfg]` 模块变成 crate，即 sing-box 的 `sing-tun` 位置）。
+**地基**：§8b-45…§8b-54 已把这块收口（平台适配成为成员、日志缝都做完）；剩下未做的只有：① `mux_pool`/`relay_pool` 整体 `#[cfg(unix)]`（Windows 上需另写后端）；② `platform` 的 windows 一半未在本树验证（由 Windows 树自己的构建提供）；③ 内核整体仍带 `#![allow(dead_code)]`，等 U2–U8 的调用层接上再摘。
 一个尚未定位的偶发：门禁里 `tun.sh` 的**第二次**整套测试曾挂过一次（不占 CPU、>9 分钟），
 单线程 416/0/32 全过（11.69s）、并行再跑两次也全过、重跑整个门禁 exit=0——没有现场，**不写成结论**。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest` —— ✅ **2026-09-21 已跑**（用户手动跑，root），输出 `tun-selftest: PASS - read 84 bytes (ipv4, proto 1)`。下一次需要 root 的是 F9 的 TUN 三内核对比（先要有 harness）。

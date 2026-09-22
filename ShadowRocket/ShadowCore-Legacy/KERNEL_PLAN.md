@@ -87,9 +87,10 @@
   ✅ **四源里的第三个已做完：MMDB**（§8b-42）—— `GEOIP`/`IP-ASN` 不再被硬拒。
   ⏭ **逻辑规则 `AND`/`OR`/`NOT` 已做完**（§8b-47：语法 `OP,(child,child)`、嵌套、
   短路求值，以及 `NOT` 只问第一个子项 + `resolved`/`no-resolve` 的真语义）。
-  ⏭ **mKCP 可靠层已写完（未接线）**（§8b-48）：发送窗口/接收窗口/RTT-RTO/快重传/ack 列表全在 `mkcp_conn.rs`，
-  10 条单测，并拓回两个真差异（接收窗口由“应用读”驱动、编号 0 的 ack 不测量 RTT）。
-  ⏭ **下一格（功能）：把 mKCP 接成 `Stream` + `kcp=` 配置 + 对 Xray `network=kcp` 的 interop**。
+  ✅ **mKCP 可靠层（§8b-48）+ 接线（§8b-49）都已做完**：发送窗口/接收窗口/RTT-RTO/快重传/ack 列表全在 `mkcp_conn.rs`，
+  `backend/mkcp.rs` 的 `MkcpStream`（UDP socket + 定时 `flush` + `next_timeout` 做中继 poll 上限）把它变成可中继的流，
+  `config` 的 `kcp` 键 + `vmess::open_socket` 接上配置，`interop.sh` 有 `=== mkcp (peer: Xray) ===`。
+  ⏭ **仍欠（功能）**：mKCP 剩余几层——obfs 头 / AES / FEC / `seed` / kcptun 块密码。
   ✅ 匹配半边 + 接线；**四源实现了两源**：小集内存（索引）/ 大集 SQLite（`hostCount <= 1023` 是规范阈值，
   后缀走查逐标签去首），并有**阈值两侧的差分测试**（40×300×40，两源必须答案一致）。
   ✅ **`RULE-SET`/`DOMAIN-SET` 文本加载已实现**（按 `analysis/FORMATS_RECOVERED.md` §3 的还原读法，**原地展开**以保住“第一条命中”的顺序）。
