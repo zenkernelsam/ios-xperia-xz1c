@@ -25,6 +25,7 @@ mod kcp;
 mod lua;
 /// mKCP's segments: v2ray's KCP wire format, which is not ikcp's (`crate::kcp`).
 mod mkcp;
+mod mmdb;
 mod mux;
 #[cfg(unix)]
 mod mux_pool;
@@ -499,6 +500,48 @@ fn load_rules(tun_cfg: &config::TunConfig, cfg_path: &str) -> Result<rules::Rule
         rules
             .append(from_file)
             .map_err(|e| format!("{}: {e}", at.display()))?;
+    }
+
+    // The two databases `GEOIP` and `IP-ASN` match against, and only when a line asks for them:
+    // they are ten megabytes each, and mapping one nobody asks about is a cost with no answer.
+    if rules.needs_geo() {
+        // The engine looks a database up *by name* (`+[MMDB mmdbWithName:]` asks the framework for
+        // the resource and falls back to the packet tunnel's directory), so a config that names no
+        // path gets the same search: the name, next to the config.
+        let load =
+            |named: &Option<String>, default: &str| -> Result<Option<mmdb::Database>, String> {
+                let at = match named {
+                    Some(path) => dir.join(path),
+                    None => dir.join(default),
+                };
+                if !at.exists() {
+                    // A path that was written down has to be there; a default name is a convenience,
+                    // and its absence is reported by `rules.unsupported()` below with the line that
+                    // wants it - which is the honest answer, because a `GEOIP` rule that cannot look
+                    // anything up matches nothing at all.
+                    return match named {
+                        Some(_) => Err(format!("{}: not found", at.display())),
+                        None => Ok(None),
+                    };
+                }
+                mmdb::Database::open(&at).map(Some)
+            };
+        let country = load(&tun_cfg.geoip, "GeoLite2-Country.mmdb")?;
+        let asn = load(&tun_cfg.asn, "GeoLite2-ASN.mmdb")?;
+        match (country, asn) {
+            (Some(country), Some(asn)) => {
+                println!("  geoip: {}", country.describe());
+                println!("  geoip: {}", asn.describe());
+                rules.set_geo(rules::Geo { country, asn });
+            }
+            // One of the two: what loaded still answers for the lines that ask for it, and the
+            // others are reported below by name.
+            (country, asn) => {
+                for db in country.iter().chain(asn.iter()) {
+                    println!("  geoip: {}", db.describe());
+                }
+            }
+        }
     }
     Ok(rules)
 }

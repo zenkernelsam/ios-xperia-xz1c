@@ -371,6 +371,42 @@ else
   echo "  SKIP: go is not installed - the mKCP codec is NOT verified against the peer's code"
 fi
 
+# ---- GeoIP/ASN databases, and the reader MaxMind ships (peer: the engine's own files) ----
+#
+# `core/src/mmdb.rs` reads the MaxMind DB format itself, which is what `GEOIP` and `IP-ASN` are
+# matched against. Its unit tests check that against databases it builds by hand, which is one author
+# reading the specification twice. This hands the same addresses to the two databases the *app
+# itself ships* - the engine's own `GeoLite2-Country.mmdb` and `GeoLite2-ASN.mmdb` - through
+# `github.com/oschwald/maxminddb-golang`, and compares every answer. The filter is the two tests
+# whose names say "databases": the reader one (address by address, with a sweep) and the rules one
+# (which line a `GEOIP`/`IP-ASN` list decides on).
+echo "[interop] === mmdb (peer: MaxMind's own reader) ==="
+MMDB_DIR="../../unpacked/Payload/Shadowrocket.app/PlugIns/PacketTunnel.appex"
+if [ -f "$MMDB_DIR/GeoLite2-Country.mmdb" ] && [ -f "$MMDB_DIR/GeoLite2-ASN.mmdb" ]; then
+  if command -v go >/dev/null; then
+    # This script runs from `core` (it cd's to the repo's parent itself), so the peer is a relative path.
+    if ( cd scripts/mmdb-peer && go build -o "$TMP/mmdb-peer" . ) >"$TMP/mmdb-build.log" 2>&1; then
+      if env SHADOWCORE_MMDB_DIR="$MMDB_DIR" SHADOWCORE_MMDB_PEER="$TMP/mmdb-peer" \
+             cargo test --quiet -- --include-ignored databases >"$TMP/mmdb-test.log" 2>&1; then
+        grep -E '^test result' "$TMP/mmdb-test.log" | sed 's/^/  /' || true
+        echo "  PASS: every address read the same through the kernel and through MaxMind's own reader"
+      else
+        echo "  FAIL: the GeoIP databases against MaxMind's own reader"
+        cat "$TMP/mmdb-test.log"
+        fail=1
+      fi
+    else
+      echo "  FAIL: the mmdb peer did not build"
+      tail -5 "$TMP/mmdb-build.log"
+      fail=1
+    fi
+  else
+    echo "  SKIP: go is not installed - the databases are NOT verified against MaxMind's reader"
+  fi
+else
+  echo "  SKIP: the app's two databases are not unpacked here"
+fi
+
 # ---- U5: mux, one connection for every flow (peer: Xray) ---------------------
 #
 # The mux session is the piece that has no way to check itself: two halves of this

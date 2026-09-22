@@ -75,6 +75,7 @@
   （`tls::ring_provider()` 把 ring 钉成默认，只有 ECH 那条走 aws-lc-rs 的 HPKE）；代价实测 **+2.03 MiB**（现 7.46 MiB）。
   证据：从 ClientHello 字节里断言扩展 `0xfe0d` 在、且**外层 SNI = 配置里的 public_name**（对照组两者都无）。
 - **U4 规则引擎**：四源自适应（内存 Trie / SQLite 后缀走查 / dastrie / MMDB）（对应 §3.1/§6.17）。
+  ✅ **四源里的第三个已做完：MMDB**（§8b-42）—— `GEOIP`/`IP-ASN` 不再被硬拒。
   ✅ 匹配半边 + 接线；**四源实现了两源**：小集内存（索引）/ 大集 SQLite（`hostCount <= 1023` 是规范阈值，
   后缀走查逐标签去首），并有**阈值两侧的差分测试**（40×300×40，两源必须答案一致）。
   ✅ **`RULE-SET`/`DOMAIN-SET` 文本加载已实现**（按 `analysis/FORMATS_RECOVERED.md` §3 的还原读法，**原地展开**以保住“第一条命中”的顺序）。
@@ -87,12 +88,14 @@
   节点共用 base，但那样一次走查会落到别的节点的同标签槽上）、尾部 0 号字节不可寻址（`-offset` 的负号）。
   ⏭ **为什么没接成源**：trie 不带策略文本，而本内核的语义是“**第一条命中**”——顺序在 trie 里只能靠
   **优先级打包**表达，而还原里那一段（值 bits16-31 = 优先级）只有**中等置信度**（`FORMATS_RECOVERED.md` §1.5/§1.7）。
-  编一个能解析却无意义的编码，不如把这条留在“待确证”。MMDB 仍未做，**但“需数据库产物”这条不再成立**（§8b-41）：
-  引擎自己的 `GeoLite2-Country.mmdb` / `GeoLite2-ASN.mmdb` 就在 `PacketTunnel.appex/` 里（9.7 / 10.9 MiB），
-  契约是 `+[MMDB country]`/`+[MMDB asn]` → `mmdbWithName:` → `-[MMDB loadAtPath:]`（用 `success` 判成功），
-  由 `-[DLWRuleManager setupMmdb]` 装载、`lookupGeoCode:` 在 `ruleOfHost:resolved:` 里问；
-  独立 oracle（`oschwald/maxminddb-golang@v1.13.1`）也在 Go 模块缓存里，所以差分验证离线可做。
-  本内核目前对这两类规则是**硬拒**（`rules.rs` 的 `Kind::Unsupported("…needs an MMDB…")`）。
+  编一个能解析却无意义的编码，不如把这条留在“待确证”。**MMDB 这一条已做完**（§8b-42）：
+  `core/src/mmdb.rs` 自己读格式（按 `MMDB_open` 的方式 mmap），键路径就是引擎仅有的两条
+  （`country.iso_code` 与 `autonomous_system_number`，未命中是 `--`/`0`，**没有**回退）；
+  `GEOIP`/`IP-ASN` 由 `rules.rs` 匹配（`geoip=`/`asn=` 给路径，不给就在配置旁找那两个名字），
+  没装数据库时那两行仍由 `unsupported()` 报告。
+  验收：与 **MaxMind 官方读取器**（`scripts/mmdb-peer`，模块缓存里离线可建）对引擎自己的两份库
+  逐条差分 517 个地址（`=== mmdb (peer: MaxMind's own reader) ===`），外加规则层“哪一行命中”的断言。
+  这一格当场拓回一个真 bug（指针的结束宽度），并补了手搓单测钉住它。
   注：那项分析还**改写了**本项目当时对类型位的猜测（不是节点存 1/2 位，而是 key 前缀 + 值低 4 位掩码）。
 - **U5 传输抽象**：Chain/Socket（TLS/mux/HTTP2/连接池/多跳）（对应 §2.9/§6.16）。
   ✅ TLS 包装、HTTP/2 层（帧 + HPACK）、**WebSocket obfs**（RFC 6455，作为 SS 的内层传输）。
@@ -213,8 +216,8 @@
       → `queue.rs`（F6）：10k 任务单线程串行 + 10k kick 合并；“延迟析构”落在池化缓冲的 `Drop` 回收（`buf.rs` 的 `recycle`），
         没有单独的延后销毁队列（引擎的 `releaseQueue` 形状未在规范里给出）。
 - [~] 自适应数据结构（小集内存/大集落库/编译 trie/MMDB）。
-      → 内存 + SQLite 两源已实现并由**规范阈值**选源（见 U4 条）；编译 trie（dastrie）与 MMDB 具名未做，
-        而 MMDB 的**产物与独立 oracle 均已就位**（U4 条末、§8b-41），所以它是下一格最划算的。
+      → 内存 + SQLite 两源已实现并由**规范阈值**选源，**MMDB 也已实现**（U4 条与 §8b-42：三种记录宽度、
+        指针、元数据，用引擎自己的两份库对 MaxMind 官方读取器差分）；只剩编译 trie（dastrie）未接成源。
 
 
 ## 5. 基准方法（能证伪"更快"）

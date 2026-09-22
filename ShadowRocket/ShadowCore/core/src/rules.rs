@@ -15,8 +15,10 @@
 //! Three things the spec records but does not define, and what this does instead of
 //! guessing:
 //!
-//! - **`GEOIP`, `IP-ASN`** need an MMDB. Parsed and recorded as unsupported, and the rule
-//!   is reported at load: a config that leans on them must not look like it matched.
+//! - **`GEOIP`, `IP-ASN`** are matched against an MMDB (`crate::mmdb`), which is what the engine
+//!   does. The databases are attached with `set_geo`; a list whose lines need one and a run that
+//!   loaded none reports those lines at load time, because a config that leans on them must not
+//!   look like it matched.
 //! - **`RULE-SET`, `DOMAIN-SET`** are loaded: the line names a file and its rules are spliced in at
 //!   that position (the mapping is the one recovered from the engine - `payload:` marks the bare-value
 //!   section, `/` means `IP-CIDR`, `+.` means `DOMAIN-SUFFIX`; see `analysis/FORMATS_RECOVERED.md` §3).
@@ -108,6 +110,10 @@ pub enum Kind {
     DestPort,
     /// `PROTOCOL` and `NETWORK` are one rule: which of TCP and UDP the connection is.
     Network,
+    /// `GEOIP`: the country code of the address the connection is going to, from an MMDB.
+    Geoip,
+    /// `IP-ASN`: the autonomous system number of that address, from an MMDB.
+    Asn,
     /// Recorded in the spec, unusable from what the spec says, with the reason.
     Unsupported(&'static str),
 }
@@ -131,6 +137,11 @@ enum Matcher {
     Port(u16),
     /// Which of TCP and UDP.
     Network(Network),
+    /// The country code a `GEOIP` rule wants, upper-cased.
+    Country(String),
+    /// What an `IP-ASN` rule accepts, as inclusive ranges - the engine holds an `NSIndexSet` here
+    /// and asks it with `containsIndex:`.
+    Index(Vec<(u32, u32)>),
 }
 
 /// One parsed rule line.
@@ -169,6 +180,20 @@ pub struct Rules {
     /// holds what was written, not where the plan put it - so this turns that into a position. Built
     /// only when a store exists, because the small path does not need it.
     by_ordinal: Vec<usize>,
+    /// The two databases a `GEOIP` or `IP-ASN` rule is matched against, when they were loaded.
+    ///
+    /// The engine keeps them on the rule manager (`mmdb` and `asnMmdb`, set in `-setupMmdb`) and
+    /// looks them up per rule match, which is the same shape: the rules hold what was written and
+    /// the databases hold what is known. `Arc` because a rule list is cloned per device (the
+    /// tunnel hands each one the same rules) and a second mapping of ten megabytes is not what a
+    /// clone should cost.
+    geo: Option<Arc<Geo>>,
+}
+
+/// The country and ASN databases, as the rule engine needs them.
+pub struct Geo {
+    pub country: crate::mmdb::Database,
+    pub asn: crate::mmdb::Database,
 }
 
 /// The large-set half: the host rules in a SQLite table, answered one label at a time.
@@ -475,6 +500,7 @@ fn plan(lines: Vec<Rule>) -> Result<Rules, String> {
         index,
         store,
         by_ordinal,
+        geo: None,
     })
 }
 
@@ -619,6 +645,7 @@ impl Rules {
     /// have matched.
     pub fn decide(&self, request: &Request<'_>) -> Option<&Rule> {
         let probe = Probe::new(request);
+        let geo = self.geo.as_deref();
         if self.index.is_empty() && self.store.is_none() {
             return self.scan(&probe);
         }
@@ -659,7 +686,7 @@ impl Rules {
             if best.is_some_and(|p| self.lines[at].ordinal > self.lines[p].ordinal) {
                 break;
             }
-            if matches(&self.lines[at], &probe) {
+            if matches(&self.lines[at], &probe, geo) {
                 return Some(match best {
                     Some(p) if self.lines[p].ordinal < self.lines[at].ordinal => &self.lines[p],
                     _ => &self.lines[at],
@@ -670,7 +697,7 @@ impl Rules {
         // A line the index reached holds prepared values equal to the probe's, so it matches by
         // construction. It is checked anyway: a broken invariant should cost speed rather than
         // correctness, and `debug_assert` makes it fail loudly in tests instead of quietly.
-        if matches(&self.lines[at], &probe) {
+        if matches(&self.lines[at], &probe, geo) {
             return Some(&self.lines[at]);
         }
         debug_assert!(
@@ -731,7 +758,7 @@ impl Rules {
     fn scan(&self, probe: &Probe<'_>) -> Option<&Rule> {
         self.lines
             .iter()
-            .filter(|rule| matches(rule, probe))
+            .filter(|rule| matches(rule, probe, self.geo.as_deref()))
             .min_by_key(|rule| rule.ordinal)
     }
 
@@ -787,6 +814,26 @@ impl Rules {
         }
     }
 
+    /// Attach the databases `GEOIP` and `IP-ASN` are matched against.
+    ///
+    /// Separate from `parse` because it is the one part of a rule list that is not in the text: the
+    /// engine loads them the same way (`-setupMmdb` runs after the rules are read, and
+    /// `-lookupGeoCode:` goes through the manager that holds both). A list whose lines need them and
+    /// an engine that does not have them reports those lines through `unsupported` rather than
+    /// matching nothing quietly.
+    pub fn set_geo(&mut self, geo: Geo) {
+        self.geo = Some(Arc::new(geo));
+    }
+
+    /// Whether any line here needs a database, which is what tells a caller whether loading one is
+    /// worth the mapping. The engine keeps the same kind of count (`minGeoipValue`/`minAsnValue`) to
+    /// skip the lookup when no rule asks for it.
+    pub fn needs_geo(&self) -> bool {
+        self.lines
+            .iter()
+            .any(|rule| matches!(rule.kind, Kind::Geoip | Kind::Asn))
+    }
+
     /// Whether any rule here could match an address that has to be looked up first.
     ///
     /// `no-resolve` is the spec's name for "do not trigger DNS", which makes its absence a
@@ -795,9 +842,13 @@ impl Rules {
     /// second pass with an address is worth making, instead of resolving for rules that could
     /// not use the answer.
     pub fn needs_resolve(&self) -> bool {
-        self.lines
-            .iter()
-            .any(|rule| !rule.no_resolve && matches!(rule.kind, Kind::DestIp | Kind::IpCidr6))
+        self.lines.iter().any(|rule| {
+            !rule.no_resolve
+                && matches!(
+                    rule.kind,
+                    Kind::DestIp | Kind::IpCidr6 | Kind::Geoip | Kind::Asn
+                )
+        })
     }
 
     /// The rules this kernel cannot honour, each with the reason and the line. Reported
@@ -806,7 +857,14 @@ impl Rules {
         let mut reported: Vec<&Rule> = self
             .lines
             .iter()
-            .filter(|rule| matches!(rule.kind, Kind::Unsupported(_)))
+            .filter(|rule| {
+                // A `GEOIP` or `IP-ASN` line is only unusable when no database was loaded: the
+                // kernel can honour it, and saying which key it needs is what stops a config from
+                // looking applied. This is the engine's own behaviour too - a lookup with no
+                // database answers nothing.
+                matches!(rule.kind, Kind::Unsupported(_))
+                    || (self.geo.is_none() && matches!(rule.kind, Kind::Geoip | Kind::Asn))
+            })
             .collect();
         // Sorted by where they were written: the report is about the file, and the file's order is
         // not the order the rules are stored in.
@@ -815,6 +873,11 @@ impl Rules {
             .into_iter()
             .map(|rule| match rule.kind {
                 Kind::Unsupported(why) => format!("{}: {why}", rule.line),
+                Kind::Geoip | Kind::Asn => format!(
+                    "{}: needs a GeoIP database (geoip=<path> and asn=<path>, or the two files \
+                     beside the config)",
+                    rule.line
+                ),
                 _ => unreachable!("only unsupported rules were filtered"),
             })
             .collect()
@@ -835,10 +898,8 @@ fn kind_of(name: &str) -> Option<Kind> {
         "DEST-PORT" | "DST-PORT" => Kind::DestPort,
         // The spec lists both names for the same question: which of TCP and UDP this is.
         "PROTOCOL" | "NETWORK" => Kind::Network,
-        "GEOIP" => Kind::Unsupported("GeoIP needs an MMDB, which this kernel does not ship"),
-        "IP-ASN" => {
-            Kind::Unsupported("ASN matching needs an MMDB, which this kernel does not ship")
-        }
+        "GEOIP" => Kind::Geoip,
+        "IP-ASN" => Kind::Asn,
         "USER-AGENT" => {
             Kind::Unsupported("matching needs the request's HTTP layer, which is not here")
         }
@@ -964,6 +1025,13 @@ fn parse_line(line: &str) -> Result<Rule, String> {
         Kind::DestPort if arg.parse::<u16>().is_err() => Kind::Unsupported(
             "the spec's format spells out a single port, so a range is not guessed at",
         ),
+        // `[NSString intValue]` reads an argument with no digits as 0, which is also what a missed
+        // lookup gives - so the engine's own reading makes a typo match every address its database
+        // does not know. That reading is not copied: the line is reported, and matches nothing.
+        Kind::Asn if parse_index_set(&arg).is_none() => Kind::Unsupported(
+            "an ASN argument is a number, `a-b`, `>=`/`>`/`<=`/`<`, or several of those separated \
+             by `/`; the engine reads anything else as 0",
+        ),
         other => other,
     };
 
@@ -991,6 +1059,13 @@ fn parse_line(line: &str) -> Result<Rule, String> {
         } else {
             Network::Udp
         }),
+        // `GEOIP` compares the database's answer with the argument, upper-cased once - which is
+        // where the engine upper-cases it, in `-[DLWLogicalRule prepareGeoip]`.
+        Kind::Geoip => Matcher::Country(arg.to_ascii_uppercase()),
+        Kind::Asn => match parse_index_set(&arg) {
+            Some(ranges) => Matcher::Index(ranges),
+            None => Matcher::None,
+        },
         _ => Matcher::None,
     };
 
@@ -1011,8 +1086,9 @@ fn parse_line(line: &str) -> Result<Rule, String> {
 ///
 /// The kind says what the rule claims and the matcher holds what it was prepared into; a pair the
 /// parser does not build matches nothing rather than something else, because a rule whose argument
-/// could not be prepared must not quietly match everything.
-fn matches(rule: &Rule, probe: &Probe<'_>) -> bool {
+/// could not be prepared must not quietly match everything. The databases come in beside the probe
+/// because two of the kinds are only answerable by looking an address up.
+fn matches(rule: &Rule, probe: &Probe<'_>, geo: Option<&Geo>) -> bool {
     let request = probe.request;
     let arg = rule.arg.as_str();
     match (&rule.kind, &rule.matcher) {
@@ -1044,6 +1120,18 @@ fn matches(rule: &Rule, probe: &Probe<'_>) -> bool {
             .is_some_and(|ip| ip.is_ipv6() && cidr_matches(ip, *net, *len)),
         (Kind::DestPort, Matcher::Port(port)) => request.port == *port,
         (Kind::Network, Matcher::Network(net)) => request.network == *net,
+        // The engine's answer for an address the database does not know is the string `--`, and
+        // that is what an argument is compared with: `GEOIP,CN` on an unknown address is a miss
+        // because `--` is not `CN`, which is what the comparison below says without a special case.
+        (Kind::Geoip, Matcher::Country(wanted)) => request.ip.is_some_and(|ip| {
+            geo.is_some_and(|geo| geo.country.country(ip).unwrap_or("--") == wanted)
+        }),
+        // And a missed ASN lookup is 0, which an `IP-ASN,0` rule does match - the engine's own
+        // reading of an integer, kept here as the value the comparison is made against.
+        (Kind::Asn, Matcher::Index(ranges)) => request
+            .ip
+            .and_then(|ip| geo.map(|geo| geo.asn.asn(ip)))
+            .is_some_and(|asn| ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&asn))),
         _ => false,
     }
 }
@@ -1091,6 +1179,73 @@ impl<'a> Probe<'a> {
                 .as_ref()
         })
     }
+}
+
+/// What an `IP-ASN` argument accepts, as inclusive ranges.
+///
+/// The grammar is the engine's own: `-[DLWLogicalRule parseIndexSet:]` is what both `prepareIpAsn`
+/// and `prepareDestPort` call, so this is the shape its author wrote rather than one invented here.
+/// Three details are its arithmetic rather than a guess:
+///
+/// - an open-ended comparison is **65535 wide** (`addIndexesInRange:` is given a length of
+///   `0xFFFF`), so `>=500` stops somewhere above the ASN space rather than at its top;
+/// - `<=1` and `<2` add **nothing at all** (both arms are guarded by `n >= 2`), so they match
+///   nothing rather than the low numbers they appear to name;
+/// - `-` is looked for **before** `/`, and the branch it lands in wants exactly two parts - so a
+///   spec that uses both ("80/8000-9000") adds nothing there, and adds nothing here.
+///
+/// What is *not* copied is `[NSString intValue]`'s reading of an argument with no digits: it is 0,
+/// which is also what a missed lookup answers, so a typo would match every address the database does
+/// not know. That comes back as `None`, and the line is reported instead.
+fn parse_index_set(spec: &str) -> Option<Vec<(u32, u32)>> {
+    // The length the engine hands `addIndexesInRange:` for an open-ended comparison.
+    const OPEN: u32 = 65_535;
+
+    let number = |text: &str| -> Option<u32> { text.trim().parse::<u32>().ok() };
+    let spec = spec.trim();
+    if let Some(rest) = spec.strip_prefix(">=") {
+        let from = number(rest)?;
+        return Some(vec![(from, from.saturating_add(OPEN - 1))]);
+    }
+    if let Some(rest) = spec.strip_prefix('>') {
+        let from = number(rest)?.saturating_add(1);
+        return Some(vec![(from, from.saturating_add(OPEN - 1))]);
+    }
+    if let Some(rest) = spec.strip_prefix("<=") {
+        let to = number(rest)?;
+        return Some(if to >= 2 {
+            vec![(0, to - 1)]
+        } else {
+            Vec::new()
+        });
+    }
+    if let Some(rest) = spec.strip_prefix('<') {
+        let to = number(rest)?;
+        return Some(if to >= 2 {
+            vec![(0, to - 2)]
+        } else {
+            Vec::new()
+        });
+    }
+    if spec.contains('-') {
+        let mut parts = spec.split('-');
+        let ends = (parts.next().and_then(number), parts.next().and_then(number));
+        return Some(match (ends, parts.next()) {
+            ((Some(a), Some(b)), None) => vec![(a.min(b), a.max(b))],
+            // Three parts or more, or a part that is not a number: nothing is added.
+            _ => Vec::new(),
+        });
+    }
+    if spec.contains('/') {
+        let mut ranges = Vec::new();
+        for part in spec.split('/') {
+            let one = number(part)?;
+            ranges.push((one, one));
+        }
+        return Some(ranges);
+    }
+    let one = number(spec)?;
+    Some(vec![(one, one)])
 }
 
 /// `192.0.2.0/24` and `2001:db8::/32`, read once when the rule is parsed.
@@ -1172,6 +1327,117 @@ fn wildcard_matches(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// What an `IP-ASN` argument means, which is the engine's own index-set grammar rather than a
+    /// number with a range welded on: the same function is what `DEST-PORT` goes through there.
+    ///
+    /// The three shapes worth naming are the ones a reading of the source would get wrong: an
+    /// open-ended comparison covers 65535 values rather than the whole space, `<=1` covers nothing
+    /// at all, and a spec with both `-` and `/` covers nothing either.
+    #[test]
+    fn an_asn_argument_is_read_the_way_the_engine_reads_it() {
+        assert_eq!(parse_index_set("13335"), Some(vec![(13335, 13335)]));
+        assert_eq!(parse_index_set("100-200"), Some(vec![(100, 200)]));
+        assert_eq!(
+            parse_index_set("200-100"),
+            Some(vec![(100, 200)]),
+            "either way round"
+        );
+        assert_eq!(parse_index_set("1/2/3"), Some(vec![(1, 1), (2, 2), (3, 3)]));
+        assert_eq!(
+            parse_index_set(">=65536"),
+            Some(vec![(65536, 65536 + 65534)])
+        );
+        assert_eq!(parse_index_set(">7"), Some(vec![(8, 8 + 65534)]));
+        assert_eq!(parse_index_set("<=5"), Some(vec![(0, 4)]));
+        assert_eq!(
+            parse_index_set("<2"),
+            Some(vec![(0, 0)]),
+            "the guard is `n >= 2`"
+        );
+        // The two guarded arms: an argument below the guard adds nothing, so nothing is what it
+        // matches - not the low numbers it appears to name.
+        assert_eq!(parse_index_set("<=1"), Some(Vec::new()));
+        assert_eq!(parse_index_set("<1"), Some(Vec::new()));
+        // And the shapes that add nothing there, which must not start matching here.
+        assert_eq!(
+            parse_index_set("80/8000-9000"),
+            Some(Vec::new()),
+            "- is tried first"
+        );
+        assert_eq!(parse_index_set("1-2-3"), Some(Vec::new()), "three parts");
+        // An argument with no number in it is refused rather than read as 0, which is the one
+        // place this deliberately differs: `[NSString intValue]` would answer 0, and a rule that
+        // matches every address the database does not know is not what a typo should mean.
+        assert_eq!(parse_index_set("AS13335"), None);
+        assert_eq!(parse_index_set("abc"), None);
+        assert_eq!(parse_index_set("1/abc"), None);
+    }
+
+    /// The two rules against the engine's own databases, end to end - and the line that matched is
+    /// what is asserted, because "which rule applied" is the whole of what a rule list means.
+    ///
+    /// `scripts/interop.sh` runs this: it needs the two files the app ships, which are the only
+    /// authoritative databases on this machine.
+    #[test]
+    #[ignore = "needs the engine's databases: run scripts/interop.sh"]
+    fn geoip_and_asn_are_matched_against_the_engines_own_databases() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("SHADOWCORE_MMDB_DIR").expect("set it to PacketTunnel.appex"),
+        );
+        // A database is a mapping and is not `Clone`, so each rule list that needs one gets its own:
+        // what is being tested is the matching, and the load is the same call the kernel makes.
+        let geo = || Geo {
+            country: crate::mmdb::Database::open(&dir.join("GeoLite2-Country.mmdb"))
+                .expect("the country one"),
+            asn: crate::mmdb::Database::open(&dir.join("GeoLite2-ASN.mmdb")).expect("the ASN one"),
+        };
+
+        let decided = |rules: &Rules, ip: &str| -> String {
+            let ip: IpAddr = ip.parse().expect("an address");
+            rules
+                .decide(&request(None, Some(ip)))
+                .map_or("none".to_string(), |rule| rule.line.clone())
+        };
+
+        // Order is the semantics, so the two countries are two lines and the first one that matches
+        // is the answer.
+        let mut rules = Rules::parse("GEOIP,CN,DIRECT\nGEOIP,US,PROXY\n").expect("parse");
+        assert!(
+            rules.needs_geo(),
+            "a caller has to know a database is worth loading"
+        );
+        // Before one is attached, both lines are reported: a run with no database must not look
+        // like it applied them. Then the same list, with the databases, reports nothing and matches.
+        assert_eq!(rules.unsupported().len(), 2, "{:?}", rules.unsupported());
+        rules.set_geo(geo());
+        assert!(rules.unsupported().is_empty(), "{:?}", rules.unsupported());
+
+        assert_eq!(decided(&rules, "114.114.114.114"), "GEOIP,CN,DIRECT");
+        assert_eq!(decided(&rules, "8.8.8.8"), "GEOIP,US,PROXY");
+        // An address no version of the file knows: the lookup answers `--`, which is neither line.
+        assert_eq!(decided(&rules, "192.168.1.1"), "none");
+
+        // The same two files through `IP-ASN`, whose argument is an index set rather than a string:
+        // Cloudflare's number, Google's number, and an open-ended comparison that neither is in.
+        let mut rules =
+            Rules::parse("IP-ASN,13335,DIRECT\nIP-ASN,15169,REJECT\nIP-ASN,>=300000,PROXY\n")
+                .expect("parse");
+        rules.set_geo(geo());
+        assert_eq!(decided(&rules, "1.1.1.1"), "IP-ASN,13335,DIRECT");
+        assert_eq!(decided(&rules, "8.8.8.8"), "IP-ASN,15169,REJECT");
+        assert_eq!(
+            decided(&rules, "223.5.5.5"),
+            "none",
+            "this database has AS45102 there"
+        );
+        // A range, which is the part a single-number reading would miss: 45102 is inside it, and
+        // the address that is not (Google's 15169) is not.
+        let mut rules = Rules::parse("IP-ASN,45000-46000,REJECT\n").expect("parse");
+        rules.set_geo(geo());
+        assert_eq!(decided(&rules, "223.5.5.5"), "IP-ASN,45000-46000,REJECT");
+        assert_eq!(decided(&rules, "8.8.8.8"), "none");
+    }
 
     fn request<'a>(domain: Option<&'a str>, ip: Option<IpAddr>) -> Request<'a> {
         Request {
@@ -1358,11 +1624,17 @@ SCRIPT,%@,PROXY
 ";
         let rules = Rules::parse(text).expect("the file parses");
         assert_eq!(rules.len(), 5, "every line is kept");
+        // No database is attached here, and that is the case being tested: `GEOIP` and `IP-ASN` are
+        // matchable now, so what is reported is the missing database and the line that wants it -
+        // by name, so the config's own key is what the message points at.
         let unsupported = rules.unsupported();
         assert_eq!(unsupported.len(), 4, "got {unsupported:?}");
         assert!(unsupported
             .iter()
-            .any(|u| u.contains("GEOIP") && u.contains("MMDB")));
+            .any(|u| u.contains("GEOIP,CN") && u.contains("geoip=<path>")));
+        assert!(unsupported
+            .iter()
+            .any(|u| u.contains("IP-ASN,13335") && u.contains("geoip=<path>")));
         assert!(unsupported.iter().any(|u| u.contains("RULE-SET")));
         assert!(
             rules
@@ -1410,8 +1682,16 @@ SCRIPT,%@,PROXY
         assert!(!Rules::parse("DOMAIN-SUFFIX,example.com,DIRECT\n")
             .unwrap()
             .needs_resolve());
-        // And one that cannot be honoured must not drag a lookup along with it.
-        assert!(!Rules::parse("GEOIP,CN,DIRECT\n").unwrap().needs_resolve());
+        // And a rule that matches on the address does drag one along, `GEOIP` included: it is the
+        // destination address that is looked up, and a name has to be resolved before there is one.
+        assert!(Rules::parse("GEOIP,CN,DIRECT\n").unwrap().needs_resolve());
+        assert!(Rules::parse("IP-ASN,13335,DIRECT\n")
+            .unwrap()
+            .needs_resolve());
+        // `GEOIP,CN,DIRECT,no-resolve` is the way to say the opposite, which the flag is for.
+        assert!(!Rules::parse("GEOIP,CN,DIRECT,no-resolve\n")
+            .unwrap()
+            .needs_resolve());
         assert!(!Rules::parse("DEST-PORT,443,DIRECT\n")
             .unwrap()
             .needs_resolve());

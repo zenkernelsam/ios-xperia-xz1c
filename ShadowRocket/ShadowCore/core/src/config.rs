@@ -70,6 +70,18 @@ pub struct TunConfig {
     /// list is the semantics.
     #[serde(default)]
     pub rule_file: Vec<String>,
+    /// Where the `GEOIP` rule's database is (`geoip=<path>`, relative to this config), and where
+    /// the `IP-ASN` rule's is (`asn=<path>`).
+    ///
+    /// Absent means the two names are looked for next to this config, which is what the engine does
+    /// with names (`+[MMDB mmdbWithName:]` asks the framework for the named resource and falls back
+    /// to the packet tunnel's own directory). A path the config names has to be there; a default
+    /// that is absent leaves the two rules reported as unusable rather than silently unmatched,
+    /// because that is what the engine's own empty answer comes to.
+    #[serde(default)]
+    pub geoip: Option<String>,
+    #[serde(default)]
+    pub asn: Option<String>,
     /// Accept control messages without the channel's encryption (`tun_control=plain`).
     ///
     /// Off, and it stays off now that the envelope is implemented (`crate::control::envelope`): the
@@ -458,6 +470,8 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     dns_cert: None,
                     rules: Vec::new(),
                     rule_file: Vec::new(),
+                    geoip: None,
+                    asn: None,
                     control_plain: false,
                     control_key: None,
                 });
@@ -547,6 +561,19 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "rule_file needs a tun= line first".to_string())?;
                 tun.rule_file.push(v.trim().to_string());
+                cfg.tun = Some(tun);
+            }
+            // Where the two databases `GEOIP` and `IP-ASN` are, resolved next to this config file.
+            "geoip" | "asn" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| format!("{k} needs a tun= line first"))?;
+                let path = v.trim().to_string();
+                if k == "geoip" {
+                    tun.geoip = Some(path);
+                } else {
+                    tun.asn = Some(path);
+                }
                 cfg.tun = Some(tun);
             }
             // Whether the control channel accepts a message it is not in the envelope. Off unless asked
@@ -1048,6 +1075,31 @@ mod tests {
             bare.tun.expect("tun").dns_transport,
             DnsTransport::Doq,
             "parsed, to be refused later"
+        );
+    }
+
+    /// The two GeoIP databases are paths in the config, and like `rule_file` they belong to the
+    /// path that consults them: a `GEOIP` rule with nowhere to run is not a configuration.
+    #[test]
+    fn the_geoip_databases_are_paths_under_the_tun_path() {
+        let c = parse(
+            "tun=10.9.0.2/24\n\
+             geoip=GeoLite2-Country.mmdb\n\
+             asn=/tmp/GeoLite2-ASN.mmdb\n",
+        )
+        .unwrap();
+        let tun = c.tun.expect("tun config");
+        assert_eq!(tun.geoip.as_deref(), Some("GeoLite2-Country.mmdb"));
+        assert_eq!(tun.asn.as_deref(), Some("/tmp/GeoLite2-ASN.mmdb"));
+        // Absent is the normal case: the names are then looked for beside the config, which is what
+        // the engine's own `mmdbWithName:` does with a name rather than a path.
+        let c = parse("tun=10.9.0.2/24\n").unwrap();
+        let tun = c.tun.expect("tun config");
+        assert_eq!(tun.geoip, None);
+        assert_eq!(tun.asn, None);
+        assert!(
+            parse("geoip=GeoLite2-Country.mmdb\n").is_err(),
+            "needs the tun path"
         );
     }
 

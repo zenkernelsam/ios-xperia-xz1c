@@ -1566,6 +1566,65 @@ socks5/trojan/vless(+enc)/vmess`，另有 TLS/WS/H2 作为内层传输）。这�
 （AnyTLS/Snell 本内核没有，所以那一格现在无处落地）。
 
 
+### 8b-42. `GEOIP` 与 `IP-ASN`：一个不再成立的“缺产物”，和真实库拓回的指针宽度 bug
+
+§8b-41 把这一格定位成“最划算的下一格”：产物在、oracle 在、契约已取到，而现在的结局是一个硬编码的拒绝
+（`rules.rs` 的 `Kind::Unsupported("…needs an MMDB…")`）。这一格把它做完了。
+
+**引擎的契约（取证，不是猜）**：`+[MMDB country]`/`+[MMDB asn]` → `+[MMDB mmdbWithName:]`（找不到就去 `mainBundle`、
+再退到 `packetTunnelPath`）→ `MMDB_open`（`open`/`fstat`/`mmap(PROT_READ,MAP_SHARED)`/`close`）；
+两个键路径是**仅有的**两条：`-[MMDB lookupWithSocketAddress:]` 取 `country.iso_code`（字符串，**没有**
+`registered_country`/`represented_country` 回退——那两个字符串在二进制里根本不存在），
+`-[MMDB lookupWithSocketAddress:asn:aso:]` 取 `autonomous_system_number`（u32）。未命中不是空串：
+国家是 `"--"`（空串只出现在“没有装数据库”时），ASN 是 `0`。规则侧：`GEOIP`=operator 12，用
+`isEqualToString:` 比（参数在 `-prepareGeoip` 里大写一次）；`IP-ASN`=13，用 **`NSIndexSet containsIndex:`** 比，
+参数由 `-parseIndexSet:` 解析——**同一个函数也是 `DEST-PORT` 的**（见本节末的发现）。
+
+**读器（`core/src/mmdb.rs`）**：自己解格式，按 `MMDB_open` 的方式 mmap（`libc::open`/`fstat`/`mmap`/`close`，
+`munmap` 在 `Drop`），所以一条查询的答案是从映射里**借**出来的。三种记录宽度（24/28/32，28 位的两个记录
+共享中间那个字节的上下半字节）、指针（五位是“宽度选择 + 前缀”而不是长度）、控制字节的大小扩展（29/30/31）、
+map/array/bool/pointer 各自的步过方式、元数据在**最后**一个 `\xab\xcd\xefMaxMind.com` 之后。
+启动行用 `describe()` 报出数据库（类型、大小、节点数、构建日期——日期是十行民用历算法，不为一个日志拉依赖）。
+
+**真实数据拓回的那个 bug（这是本节最值得记的一条）**：手搓的单测 8 条全过，真实库却全返回 `None`。
+先把“树走到哪”单独对出来——我们的 `record(8.8.8.8)` 与 Go 的 `LookupOffset` **都是 1975**，两个库都对——
+所以问题在数据段解码。根因：**指针的“结束位置”**。`head()` 返回的 `next` 是指针**自己字节的起点**，
+而键后面跟的是值（Go 的 `decodePointer` 返回 `offset + pointerSize`），我把键的结束写成了 `next`，
+少了一个指针宽度。**为什么手搓测试看不见**：GeoLite2 里**每个键都是指针**（共享字符串），而我手搓的记录里
+键都是写死的字符串，`skip`/`string_at` 从来没跨过一个指针。修完加了一条手搓单测
+（`a_key_behind_a_pointer_is_stepped_over_as_wide_as_the_pointer`：指针把键放到 map 之后，
+跨不过去就找不到第二个键），**回退修复它就失败**。口径：这是“真实库拓回、然后用手搓数据钉住”的标准姿势，
+单测不可能自己拓回它。
+
+**差分验收（`scripts/mmdb-peer` + `=== mmdb (peer: MaxMind's own reader) ===`）**：一个 Go 程序
+（`github.com/oschwald/maxminddb-golang`，**已在模块缓存里，离线可建**）读**引擎自己那两份**
+（`PacketTunnel.appex/GeoLite2-Country.mmdb` 9.7 MiB、`GeoLite2-ASN.mmdb` 10.9 MiB），
+按引擎的两个键路径回答成 `--`/`0`；Rust 侧拿**同一批 517 个地址**（17 个固定的 + 400 个 v4 伪随机 + 100 个 v6）
+逐条比对，两个库都比。另有一条规则层的：`GEOIP,CN,DIRECT` / `GEOIP,US,PROXY` 对
+`114.114.114.114`（CN）、`8.8.8.8`（US）、`192.168.1.1`（`--`）各命中哪一行，以及
+`IP-ASN,13335` / `15169` / `45000-46000` / `>=300000` 的命中与不命中。两条都在 `interop.sh` 里 PASS。
+
+**接线**：`TunConfig` 的子键 `geoip=<path>` / `asn=<path>`（相对配置文件；不给就在配置文件旁找那两个名字，
+同引擎按名字找资源）；只在 `Rules::needs_geo()` 为真时才装载（十兆两个，没人问就不该映射）；
+`Rules::set_geo(Geo{countery,asn})` 与 `mmdb`/`asnMmdb` 同形；`Geo` 放在 `Arc` 里，因为 `Rules` 会按设备 clone
+（`tunnel.rs` 的 `set_rules(rules.clone())`），再映射一次十兆不是一次 clone 该付的代价；
+**没装数据库时那两行仍然走 `unsupported()` 报告**（“the kernel can honour it, and saying which key it needs is
+what stops a config from looking applied”）；`needs_resolve()` 现在把二者算进来（它们匹配的就是目的地址，
+和 `IP-CIDR` 同一件事，`no-resolve` 仍是否定它）。
+
+**故意的不一致（只有一条）**：`[NSString intValue]` 把“没有数字的参数”读成 **0**，而 0 也是未命中的答案——
+所以引擎里 `IP-ASN,abc` 会匹配**每一个它不认识的地址**。这一条没有照搬：参数解析不出就是 `None`，
+那一行按 `Unsupported` **报告**（不静默匹配）。其余三处是引擎的算术，都照搬了：开放比较是
+**65535 宽**（`addIndexesInRange:` 的长度是 `0xFFFF`）、`<=1` 与 `<1` **什么都不加**（两个分支都有 `n >= 2` 的闸）、
+`-` 比 `/` **先判**（所以同时含两者的 `80/8000-9000` 在那里什么都不加，这里也什么都不加）。
+
+**给下一格的发现（未做，有证据）**：`-parseIndexSet:` **同时是 `prepareDestPort` 调用的**
+（`-_DLWLogicalRule_prepareDestPort__.100173820.c`），也就是说引擎的 `DEST-PORT` 本来就支持
+`8000-9000` / `80/443` / `>=1024`，而本内核把它当成“规范只写了单个端口”而不匹配。
+这是同一套文法、已经有函数在手（`parse_index_set`），但改它会让**已经落地的行为**变（例如 `0443`
+在 `intValue` 下是 443），所以它自己是一格，不和 MMDB 混在一个提交里。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
