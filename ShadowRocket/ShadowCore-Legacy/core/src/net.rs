@@ -394,6 +394,57 @@ impl<D: TunDevice> Net<D> {
     }
 }
 
+/// Test-only allocation counter. The F4 gate is "the zero-copy path performs
+/// no extra allocation", which can only be checked by counting allocations
+/// rather than by reading the code.
+///
+/// The count is per-thread: the test harness runs tests in parallel, so a
+/// process-wide counter would attribute other tests' allocations to the
+/// measurement.
+///
+/// It lives beside the test that needs it rather than in the frontend it used to sit in
+/// (`cli.rs`, back when the whole program was one binary): the kernel must not depend on a
+/// frontend, not even in a test.
+#[cfg(test)]
+mod alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            bump();
+            System.alloc(l)
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            System.dealloc(p, l)
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            bump();
+            System.realloc(p, l, new)
+        }
+    }
+
+    /// Never panics: an allocator must not unwind, and TLS access can fail
+    /// while a thread is being torn down.
+    fn bump() {
+        let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// Allocations made by the calling thread.
+    pub fn count() -> usize {
+        COUNT.try_with(|c| c.get()).unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,12 +806,12 @@ mod tests {
         }
         let grows_before = pool.grows();
 
-        let before = crate::alloc_count::count();
+        let before = super::alloc_count::count();
         for _ in 0..256 {
             armed.store(true, Ordering::Relaxed);
             net.poll();
         }
-        let used = crate::alloc_count::count() - before;
+        let used = super::alloc_count::count() - before;
 
         assert_eq!(used, 0, "steady-state polling allocated {used} times");
         assert_eq!(

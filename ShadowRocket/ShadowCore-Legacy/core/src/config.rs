@@ -3,7 +3,7 @@
 //! - JSON, the shape a Shadowrocket config uses (the DLWServer subset):
 //!   `{"listen":"127.0.0.1:1080","servers":[{"type":"direct"}]}`
 //! - the terse `key=value` form the smoke tests and hand runs use:
-//!   ```
+//!   ```text
 //!   listen=127.0.0.1:1080
 //!   server=direct
 //!   server=Shadowsocks,1.2.3.4,8388,password,aes-256-gcm

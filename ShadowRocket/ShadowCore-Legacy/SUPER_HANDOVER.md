@@ -137,7 +137,7 @@ ShadowCore/                       # ★ 自研内核
 - 能力：SOCKS5/HTTP CONNECT(mixed) 入站；后端注册表；`direct/Shadowsocks(AES-GCM AEAD)/Trojan(SHA224+TLS)`。
 - 验证命令（全绿）：
   ```bash
-  cd ShadowRocket/ShadowCore
+  cd ShadowRocket/ShadowCore-Legacy
   go build ./... && go test ./...            # SS AEAD 往返通过
   bash scripts/smoke.sh                       # SOCKS5 + HTTP CONNECT + go test 全 PASS
   SIZE_MB=32 RUNS=3 bash scripts/bench.sh     # 三家对比
@@ -171,7 +171,7 @@ ShadowCore/                       # ★ 自研内核
   这个 preflight 当场抓到一个真错：Xray 的 tun 名字**必须是 `utunN`（带数字）**，`utun-xray-bench` 会被拒（`interface name must be utunN, where N is a number`）——改完才从“配置错”变成“权限错”。
     另有一个**非 root 可跑的上限基线** `KERNELS=direct`（不建 tun、不走代理，本机取同一个 blob）：实测 **19787 MiB/s / TTFB 1.5 ms**。它既是跑分要对照的天花板，也让**整套测量与报告路径**在 root 之前就跑通过一遍（否则第一次 sudo 就要同时怀疑三件东西）。
   真跑前还有一道 `plan_check`：**动手之前先看现场**（fake 网段是否已被真实路由占着、`10.9.0.x` 是否还挂在某个接口上、`utun21` 是否已被占用），命中就拒绝运行并给出清理命令——为的是不掩掉别人的路由。写这个检查时我自己先错了一次：用 `route -n get` 判“是否已路由”在 macOS 上对**任何**地址都返回默认路由的 `en0`，等于让每台机器都拒绝跑；改成看匹配条目的 `destination` 是不是 `default` 才对（已用本机 LAN 路由做过正向、反向两个方向）。
-- **并且“提交的那棵树”单独验证过**（更早那轮）：`git archive HEAD ShadowRocket/ShadowCore | tar -x -C core/target/verify` 后在**隔离副本里从零构建**跑同一条 `make test` → exit 0（当时的数是 295 passed / 0 failed / 25 ignored、interop 11 段；本节第一行已是 12 段，因为之后又添了 `doq`）。为什么多这一步：并行会话一直把工作区弄脏（`.gitignore`、`internal/backend/ss.go`、`ptcall/`），而**工作区绿不等于提交绿**；这个方法保留在手上。
+- **并且“提交的那棵树”单独验证过**（更早那轮）：`git archive HEAD ShadowRocket/ShadowCore-Legacy | tar -x -C core/target/verify` 后在**隔离副本里从零构建**跑同一条 `make test` → exit 0（当时的数是 295 passed / 0 failed / 25 ignored、interop 11 段；本节第一行已是 12 段，因为之后又添了 `doq`）。为什么多这一步：并行会话一直把工作区弄脏（`.gitignore`、`internal/backend/ss.go`、`ptcall/`），而**工作区绿不等于提交绿**；这个方法保留在手上。
 - 已完成并**逐项验收**（每项都有可复现脚本/测试，勿靠记忆）：
   - **F1 骨架** `src/{main,config,io_util,socks,backend,inbound/*}.rs`
     - `Conn` = 套接字 + 预读队列：握手只消费自己该消费的字节，早到字节保留并回放。
@@ -1715,6 +1715,63 @@ token 名是 `AND`/`OR`/`NOT` 时**递归**（`ruleWithString:` @`0x1001757d4`�
 不需要再猜；验收可以是“同一条逻辑规则对三组地址给出引擎会给出的那一个策略”。
 
 
+### 8b-45. 改名 ShadowCore-Legacy，并把内核从“一个程序”拆成一个库
+
+**触发**：用户要求把项目改名为 **ShadowCore-Legacy**，并把核**解耦到能多平台工作**（同 v2ray-core /
+Xray-core / sing-box / mihomo 那样），明确允许“如果发现耦合或只考虑了 macOS/iOS，现在就改地基”。
+
+**先说现场（取证，不是感觉）**：
+
+- 这个 crate 原本是 **bin-only**（没有 `lib.rs`，`main.rs` 822 行）。这一条比任何 `#[cfg]` 都重：
+  库不存在时，**别的前端、别的平台、甚至一个想直接调内核的基准都没东西可以依赖**，只能拷贝或走命令行。
+- 平台耦合的清单（`grep -rc "libc::|std::os::unix" src/*.rs`）：`tun.rs` 46 处、`mux_pool.rs` 16、
+  `io_util.rs` 14、`mmdb.rs` 12、`tunnel.rs` 9、`relay_pool.rs` 7、`cipher.rs` 2；`#[cfg(unix)]` 门已经存在于 8 个文件（`io_util` 11 处最多）。
+- **同一仓里已经有一个并行会话的 Windows 树**（`../ShadowCore-Windows`）：它是这份代码的**拷贝式分叉**
+  （它的 `coordination/MIGRATION_NOTES.md` 写了 77 个文件逐个 SHA-256 校验过），带自己的 Go 前端
+  （`cmd/shadowcore/main.go`），而且它**已经把两条平台缝抽出来了**：`poller.rs`（`Socket` 类型别名 +
+  `PollFd` + `poll/WSAPoll` + 事件常量，逐行都是 `#[cfg(unix)]`/`#[cfg(windows)]`）与 `tun/wintun.rs`
+  （两个文件都在它自己的 crate 里，本树还没有）。
+  换句话说：多平台能力存在，但是以**两份会不断漂移的树**存在的。
+
+**这一格做了什么**：
+
+1. **改名**：目录 → `ShadowCore-Legacy`；Cargo 包 → `shadowcore-legacy`；
+   **二进制仍叫 `shadowcore`**（故意：所有脚本、基准行名、另一个会话的笔记都写 `target/{debug,release}/shadowcore`，
+   改它只会产生噪音而不会改变改名真正关心的事——内核是库，不是某个平台的一个程序）。
+   本树里写死了旧路径的 4 份文档已更新（SUPER_HANDOVER / KERNEL_PLAN / HANDOVER_WINDOWS / docs/archive），
+   `README.md` 写了改了什么与为何；相对路径（`make`、`scripts/`、`check_docs`）都不用改——它们从自己所在位置解析，
+   这正是“改名而不是搞坏”的原因。
+2. **lib + 瘦 bin**：`lib.rs` 是内核的模块表（`pub mod`，`mux_pool`/`relay_pool` 仍带 `#[cfg(unix)]`），
+   `cli.rs` 是从前的整个程序（现为一个前端：参数、配置、退出码），`main.rs` 只剩六行——
+   调 `shadowcore_legacy::cli::main()`。前端对内核的依赖被写成一行**可读的 import**
+   （`use crate::{backend, config, control, dns_tunnel, inbound, mmdb, rules, tun, tunnel};`），而不是隐式同名。
+3. **把一个依赖方向拨正**：`alloc_count`（F4“稳态零分配”那个计数器）原来住在 `cli.rs`，而 `net.rs` 的测试用它——
+   也就是**内核的测试依赖前端**。现在它跟着用它那个测试搬到 `net.rs`。
+4. **修了一个只有 lib 才会碰到的错**：bin crate 不跑 doctest，lib 跑，而 `config.rs` 的 `key=value` 示例围栏没标语言
+   → 被当成 Rust 编译报错。标成 ```` ```text ````。
+
+**验收**：`cargo test` **416 passed / 0 failed / 32 ignored**（**与拆分前总数相同**：拆的是位置，不是测试）；
+`cargo test --doc` 0 failed；`./target/debug/shadowcore -version` → `shadowcore-legacy 0.2.0 (Rust, foundation)`；
+二进制路径未变，所以 smoke/tun/interop/bench 与另一会话的笔记全部继续有效（下面的门禁数字为证）。
+
+**还剩下的耦合（按“下一步该做什么”排序，都有落点）**：
+
+- **`poller` 缝**：把 `libc::poll`/`pollfd`/`POLL*` 收进一个模块，与 Windows 树已经抽出的 `poller.rs` 同形
+  （它是这次合并的实际入口：两边形状一样，合就不是重写）。现观：`io_util.rs`/`relay_pool.rs`/`tunnel.rs` 共 28 处直接用它。
+- **句柄类型**：`Stream::raw_fd() -> Option<RawFd>` 在 Windows 上是个谎（`SOCKET` 是指针宽），50 处站点；
+  收敛到 `poller::Socket` + `socket()` 才是可移植的。
+- **`tun/` 目录化**：Windows 树已经是 `tun.rs` + `tun/wintun.rs` 的形状，本树还是单文件里塞两种平台。
+- **`mmap`（`mmdb.rs`）与 `UnixStream::pair`（`mux_pool.rs`）**：各一个函数，前者可退化为 `read`，后者在
+  Windows 上要 `socketpair` 的等价物。
+- **workspace 拆分**（KERNEL_PLAN §1 本来就写了）：现在只有一个 crate；下一步是 workspace 成员——内核库、
+  前端、平台适配——这样“新平台=新成员”而不是“新拷贝”。
+
+**给另一个会话的协调事项（不替它改文件）**：它的自动化**不依赖**本目录名（`coordination/git_sync.py` 从自身位置
+resolve，脚本里也没有名字），所以改名不会打断它；但它自己的文档里 `../ShadowCore` 的只读引用现在是**陈旧**的
+（README/AGENTS/DEVIN_HANDOVER/HANDOVER_WINDOWS），那是它的作者要改的文件。真正使它受益的是上面那个 lib：
+有了库，它的前端才可能不靠拷贝而是靠依赖。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
@@ -1813,7 +1870,7 @@ token 名是 `AND`/`OR`/`NOT` 时**递归**（`ruleWithString:` @`0x1001757d4`�
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore/core && make test`（应 cargo **416 passed / 0 failed / 32 ignored** + fmt/clippy 0 + smoke + tun + preflight + **18 段 interop（35 条 PASS）** + docs 全部 PASS）
+**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **416 passed / 0 failed / 32 ignored** + fmt/clippy 0 + smoke + tun + preflight + **18 段 interop（35 条 PASS）** + docs 全部 PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
 **停手前实测（§8b-43，2026-09-22 13:36）**：`make test` exit=0 —— cargo **416 / 0 / 32**，
 interop **18 段 35 PASS**（新增 `=== mmdb (peer: MaxMind's own reader) ===`），docs PASS。
