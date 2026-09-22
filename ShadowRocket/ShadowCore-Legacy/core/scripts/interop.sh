@@ -415,34 +415,72 @@ fi
 # `backend/snell.rs` speaks the record layer of `snell.rs`, and its unit tests drive a node written
 # in this repository - which is one author reading the same notes twice. What settles whether two
 # implementations of these records are the *same* records is a node nobody here wrote: sing-box's
-# `snell` inbound, version 5, no obfs. Nothing in this crate links or imports it; it is a peer, the
-# way Xray is the peer for mKCP.
-echo "[interop] === snell (peer: sing-box) ==="
+# `snell` inbound. Nothing in this crate links or imports it; it is a peer, the way Xray is the peer
+# for mKCP.
+#
+# Version 5 goes once per obfuscation mode - the plain records, the WebSocket upgrade and the TLS
+# handshake. Version 6 goes once per mode of its own, the shaped `default` included, and those are
+# the runs that matter most: in all three, both ends derive the same shaping from the psk alone, and
+# nothing on the wire says what was derived, so only a peer can say the two derivations agree.
 if command -v sing-box >/dev/null; then
-  SPORT=$(freeport)
   SPSK="shadowcore-interop"
-  printf '{"log":{"level":"error"},"inbounds":[{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":%s,"version":5,"psk":"%s","obfs_mode":"none"}],"outbounds":[{"type":"direct"}]}\n' \
-    "$SPORT" "$SPSK" > "$TMP/sb-snell.json"
-  sing-box run -c "$TMP/sb-snell.json" >"$TMP/sb-snell.log" 2>&1 & SBPID=$!
-  # A TCP inbound, so a connect is what says it is up.
-  if wait_port "$SPORT"; then
-    if env SHADOWCORE_SNELL_INTEROP="127.0.0.1:$SPORT" SHADOWCORE_SNELL_PSK="$SPSK" \
-           SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
-           cargo test --quiet -- --ignored --nocapture snell_carries \
-             >"$TMP/snell-test.log" 2>&1; then
-      grep -E '^test result' "$TMP/snell-test.log" | sed 's/^/  /' || true
-      echo "  PASS: two requests went up over Snell and both bodies came back"
+
+  # One case: the inbound is a JSON template with `__PORT__`/`__PSK__` in it, `$3`/`$4` are the
+  # version and v6 mode this side should speak, `$6` is the psk (the harness's own unless a case wants
+  # a key that selects something particular), and `$1` is what the log line calls the run.
+  run_snell_case() {
+    SNAME=$1 SINBOUND=$2 SPROTO=$3 SV6=$4 SOBFS=$5 SKEY=${6:-$SPSK}
+    echo "[interop] === snell $SNAME (peer: sing-box) ==="
+    SPORT=$(freeport)
+    printf '{"log":{"level":"error"},"inbounds":[%s],"outbounds":[{"type":"direct"}]}\n' \
+      "$(printf '%s' "$SINBOUND" | sed "s/__PORT__/$SPORT/; s/__PSK__/$SKEY/")" \
+      > "$TMP/sb-snell.json"
+    sing-box run -c "$TMP/sb-snell.json" >"$TMP/sb-snell.log" 2>&1 & SBPID=$!
+    # A TCP inbound, so a connect is what says it is up.
+    if wait_port "$SPORT"; then
+      if env SHADOWCORE_SNELL_INTEROP="127.0.0.1:$SPORT" SHADOWCORE_SNELL_PSK="$SKEY" \
+             SHADOWCORE_SNELL_PROTO="$SPROTO" SHADOWCORE_SNELL_V6_MODE="$SV6" \
+             SHADOWCORE_SNELL_OBFS="$SOBFS" \
+             SHADOWCORE_INTEROP_MARK="SHADOWCORE_SS_OK" \
+             SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+             cargo test --quiet -- --ignored --nocapture snell_carries \
+               >"$TMP/snell-test.log" 2>&1; then
+        grep -E '^test result' "$TMP/snell-test.log" | sed 's/^/  /' || true
+        echo "  PASS: two requests went up over Snell ($SNAME) and both bodies came back"
+      else
+        echo "  FAIL: Snell ($SNAME) against sing-box"
+        cat "$TMP/snell-test.log" "$TMP/sb-snell.log"
+        fail=1
+      fi
     else
-      echo "  FAIL: Snell against sing-box"
-      cat "$TMP/snell-test.log" "$TMP/sb-snell.log"
+      echo "  FAIL: the sing-box snell inbound ($SNAME) did not start"
+      tail -5 "$TMP/sb-snell.log"
       fail=1
     fi
-  else
-    echo "  FAIL: the sing-box snell inbound did not start"
-    tail -5 "$TMP/sb-snell.log"
-    fail=1
-  fi
-  kill $SBPID 2>/dev/null; SBPID=
+    kill $SBPID 2>/dev/null; SBPID=
+  }
+
+  for SOBFS in none http tls; do
+    run_snell_case "obfs $SOBFS" \
+      "{\"type\":\"snell\",\"tag\":\"in\",\"listen\":\"127.0.0.1\",\"listen_port\":__PORT__,\"version\":5,\"psk\":\"__PSK__\",\"obfs_mode\":\"$SOBFS\"}" \
+      5 "" "$SOBFS"
+  done
+
+  for SMODE in default unshaped unsafe-raw; do
+    run_snell_case "v6 $SMODE" \
+      "{\"type\":\"snell\",\"tag\":\"in\",\"listen\":\"127.0.0.1\",\"listen_port\":__PORT__,\"version\":6,\"psk\":\"__PSK__\",\"mode\":\"$SMODE\"}" \
+      6 "$SMODE" none
+  done
+
+  # The shaped mode's *mix rule* is chosen by the psk: whether a connection gets mode 0, 1 or 2 is
+  # derived from the key alone, so the harness's own key reaches one of the three and the other two
+  # would go unverified. These two keys reach mode 1 and mode 2; mode 2 is the rule whose PRF was read
+  # out of the engine (a label-3 draw under the mix namespace), so it is the one most worth a peer.
+  for SKEY in shadowcore-mix-0 shadowcore-mix-8; do
+    run_snell_case "v6 default $SKEY" \
+      "{\"type\":\"snell\",\"tag\":\"in\",\"listen\":\"127.0.0.1\",\"listen_port\":__PORT__,\"version\":6,\"psk\":\"__PSK__\",\"mode\":\"default\"}" \
+      6 default none "$SKEY"
+  done
 else
   echo "  SKIP: sing-box is not installed - Snell interop is NOT verified"
 fi

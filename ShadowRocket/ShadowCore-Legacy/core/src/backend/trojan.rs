@@ -161,6 +161,7 @@ mod tests {
             user: String::new(),
             password: "shadowcore-trojan".into(),
             proto: String::new(),
+            v6_mode: String::new(),
             method: String::new(),
             forward: false,
             tls: false,

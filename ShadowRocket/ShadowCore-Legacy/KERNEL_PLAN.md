@@ -5,16 +5,63 @@
 > 依据：`../analysis/PORT_SPEC.md`（尤其 §2.4/§2.8/§4.10）与 `../analysis/PORT_CHECKLIST.md`。
 > 策略：**先把地基做到最好，再上上层协议**。本文只描述决策与验收，不含实现。
 
+> **实现准则（硬性，用户写死）**：**引擎优先**。语义来源是 PacketTunnel（Shadowrocket 引擎）：
+> 先用 IDA Pro MCP（`py_val`/`decompile`）与语料 `analysis/.ida-mcp/raw/` 把引擎的源码学明白，
+> 再用我们认为更好的手法实现；**对端（Xray/sing-box/Go 节点）只作互通证据**。允许在实现手法上
+> 改进，不允许在未取证时改语义。规则全文、固定流程与「机制/模块逐项对账」在 `ENGINE_FIRST.md`。
+
 > **滚动账（2026-09-22）：Snell 的记录层已落地。** `src/snell.rs` 是 v4/v5 共用的同一条记录层
 > （AEAD 记录 + 成帧包络 + padding 的置位密度伪装），契约由两侧逐字节对出来：引擎的
 > `-DLWSnellBackend backendHandshake`/`sub_100157E34`/`sub_100157C30`，与独立实现
 > `github.com/sagernet/sing-snell`；KDF 用 **Argon2id(psk, salt, 3, 8 KiB, 1)**，AEAD 用 AES-128-GCM，
 > 对端选本机 **sing-box 1.14.1 的 `snell` 入站**（`sing-box check` 已验）。四个向量（key/header/body/request）
 > 由独立的 `scripts/snell-peer`（Go 标准库 + 官方 `golang.org/x/crypto/argon2`，不导入 sing-snell）钉住。
-> **接线已落地**：`backend/` 下的 `snell.rs`（`Stream` + `Server.proto`（`4|5`））+ 注册表那一行 + 
-> `scripts/interop.sh` 的 `=== snell (peer: sing-box) ===`；对端是 sing-box 1.14.1 的 snell v5 入站，
-> 两轮整机通过（`snell_carries_a_body_both_ways_through_a_node`）。仍按名拒的：`proto=1`（参考实现自己的默认值）、
-> `proto=6`、`obfs=http|tls`、`mux=1`、mKCP、TLS——每一条都是本内核没有的一层。取证见 `SUPER_HANDOVER.md` §8b-53。
+> **接线已落地**：`backend/` 下的 `snell.rs`（`Stream` + `Server.proto`（`4|5`））、`backend/` 下的
+> `snell_obfs.rs`（`obfs=http|tls`，传输层包裹：WebSocket 升级 / 假 ClientHello）+ 注册表那一行；
+> `scripts/interop.sh` 的 Snell 段对 sing-box 1.14.1 的 snell v5 入站**按三种 obfs 模式各跑一轮**，
+> 全部通过（`snell_carries_a_body_both_ways_through_a_node`）。
+>
+> **滚动账（2）：Snell v6。** `src/snell_v6.rs` 是 v6 记录层里**不塑形**的两种模式（`unshaped`：salt +
+> 密封头 + 载荷，长度域可用满 0xffff；`unsafe-raw`：明文头 + 明文载荷、无密钥），接线用 `Server.v6_mode`
+> 加 `backend/snell.rs` 里的 `Seal`/`Open` 两个枚举（流不再知道自己跑在哪一版上）。
+> **引擎优先的取证已做完**（IDA：`sub_1001585CC` 的上下文布局、BLAKE2b 的 24 字节 seed、`sub_10015A1EC`/
+> `sub_10015A34C` 的 splitmix64 常数、7 个命名空间、salt 洗牌与掩码、三种 mix 规则、7 字节头），
+> 与 `sing-snell/snellv6` 的逐常数对照表在 `ENGINE_FIRST.md` §4。
+> 仍按名拒的：`proto=1`、v6 的 **`default`（shaped）**、`mux=1`、mKCP、TLS。
+>
+> **滚动账（3）：v6 shaped 的 profile 半部。** `src/snell_v6_profile.rs` 按引擎口径落地：BLAKE2b(种子 ‖ psk)
+> → 七个命名空间 → padMin/padMax、记录前缀、mix（mode/rounds/stride/offset/block）、写入目标（writeSeq/
+> writeBuckets/jitter/pct）与 salt 块（洗牌 + 掩码），以及三种 mix 的搬运规则。**引擎没有的就不做**：
+> 无 padding generator（引擎写随机字节）、无 chunk 递增、无 firstRecordPadding（见 `ENGINE_FIRST.md` §4）。
+> **滚动账（4）：v6 shaped 的记录层半部已落地。** `src/snell_v6_shaped.rs` 按引擎的 `sub_1001591C4`（写）
+> 与 `sub_1001597C0`（读）落地：salt 块（随机块 + 洗牌掩码藏 16 字节真 salt）、每记录的随机前缀（作
+> 密封头的 AAD）、随机 padding（作载荷的 AAD）、固定 0x3FFF 分帧、写侧把 padding 与载荷密文做 mix、
+> 读侧先 mix 再开；密钥仍是 v5 的 `Argon2id(psk, salt)`。`cipher::Dispatch` 为此加了 `seal_aad` /
+> `open_in_place_aad`（此前 AAD 恒为空串）。
+>
+> **两处本次取证修正了旧结论**：① mix **没有** handshake 变体（`sub_10015A02C(ctx, seq, padding,
+> padLen, payloadCipher, len)`，mode/rounds/block/stride/offsetBase 各一，来自 ctx 的 `+151..+155`）
+> —— 旧实现按 handshake 另取 rounds/stride 是我自研的错；② 引擎 mode 2 里 XOR 的 `0xDAA66D2C7DDF743F`
+> 正是 `3 * goldenGamma`，即一条 label 3、命名空间为 mix 的 PRF，与 `mixing.go` 完全一致；同理 salt
+> 掩码的 PRF 以 `0x51A7`（mixHandshakeDomain）为 `a`、以 index 为 `b`。
+>
+> **一处引擎自相矛盾的裁决**：零载荷（EOF）记录，写侧只发密封头、却把头里的 padding 域留在算出的长度上，
+> 而引擎自己的读侧在「无载荷却声称有 padding」时报错（`padLen != 0` → 返回 0）；对端读侧则会去丢
+> `padLen` 个字节。两边只有 `padLen = 0` 且不带 padding 时才都接受，所以 end 记录按此发。读侧仍宽容
+> 丢弃对端可能带来的 padding。
+>
+> **滚动账（5）：接线与对端证据。** `snell_v6::Mode::Shaped` 是第三种 mode；`Seal`/`Open`/`Shape`/
+> `OpenKind` 各加一支，`backend/snell.rs` 的 salt 步骤改成「问读者要多长」（shaped 的 salt 是个
+> **块**，长度只在 profile 里）；shaped 写侧用 psk + salt 构造，读侧只用 psk。`scripts/interop.sh`
+> 现在 v5 按 obfs 跑三轮、**v6 按 mode 跑三轮**，六轮全过（sing-box 1.14.1）——`v6 default` 那一轮
+> 才是「两端各自从 psk 推出同一套 shaping」的证据，因为线上不发任何 profile 数值。
+>
+> **滚动账（6）：三条 mix 规则都有对端了。** 一个 psk 只落到 mode 0/1/2 中的一个（从 key 推出），所以
+> harness 自己那把 key 只能验一条（它推出的是 mode 0）；`scripts/interop.sh` 现在额外跑
+> `shadowcore-mix-0`（mode 1）与 `shadowcore-mix-8`（mode 2），**八段 Snell 全过**（sing-box 1.14.1，
+> `ALL PASS`）。mode 2 那条最有分量：它的 PRF 是从引擎里读出来的（mix 命名空间下的 label 3，编译期
+> 把 `label * gamma` 折成了 `0xDAA66D2C7DDF743F`）。
+> 另欠：`mkcp`/`mux` 回炉未做。取证见 `SUPER_HANDOVER.md` §8b-53。
 
 ## 0. Fidelity 口径
 - 可达成：架构等价 + 线协议互通 + 性能特征对齐。
@@ -168,7 +215,18 @@
   ✅ **Trojan 的 mux 也通了**（§8b-35）：不需要另一个头——“要一条 mux 连接”就是**拨那个 magic 名字**，
   而 Trojan 本来就是用 `CONNECT` + 目标地址拨的，所以 `mux=1` 的 Trojan 节点自然走通（Xray 的同一个
   interop 段对 Trojan 也 PASS）。
-  ⚠️ **仍未做**：`isSingleMode`/`isPoolMode`（AnyTLS/Snell）、HTTP/2 版同一管理器。
+  ✅ `isSingleMode`/`isPoolMode` 已落地为 `mux_pool::Mode`（2026-09-22，引擎取证：
+  `-[DLWMuxSessionGroup addSession:]` 里的 `setObject:forKey:tail:_isPoolMode`、`bringSessionToHead:`、
+  以及 `isSingleMode` 下只看 `_session` 不入 map）：`Single` = 一条会话；`Group{pool}` 决定新会话装尾
+  （池：先挑最旧）还是装头（否则：先挑最新），用完 `prefer()` 提到队首。**空闲清理也已落地**：
+  `IdleOptions` + `set_idle_option`（引擎的 `"检查间隔,超时,保底"` 串与其自身归一化）+ `observe()`
+  打空闲戳 + `perform_idle_cleanup(now)` / `remove_idle_before(cutoff)`（判据即引擎的
+  `total == 0 && 0 < idleSince <= cutoff`）。**仍未做**：`DLWDispatchTimer` 那个定时线程（现在靠调用方
+  按 `check` 间隔调 `perform_idle_cleanup`，故比引擎最多晚一个间隔）、与 HTTP/2 版管理器。
+  `minIdleSession`（选项串第三个数字）已查清：二进制里它只被 `setIdleOptionWithString:` 写、被
+  `-minIdleSession` 读，而该 getter 的 xrefs **只有一条 data 引用（0x1007564a0），没有代码引用**；语料里
+  `performIdleCleanup` 与 `removeIdleSessionsBefore:` 也都不读。所以本实现「解析并保留、不应用」与现有证据
+  一致——唯一不能排除的是 ObjC 选择器那条动态路径（语料未导出调用者）。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

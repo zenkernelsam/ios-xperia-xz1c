@@ -66,6 +66,15 @@ pub mod snappy;
 /// Snell's record layer: the AEAD framing under a Snell tunnel (v4 and v5), which is not Shadowsocks'
 /// (`cipher::ss`) even though both are chunked AEAD records.
 pub mod snell;
+/// Snell v6's records in the two modes that do not shape (`unshaped` and `unsafe-raw`), which are
+/// v5's primitives under a wider length field - not the `default` mode's profile.
+pub mod snell_v6;
+/// Snell v6's shaped profile: the values both ends derive from the pre-shared key alone (BLAKE2b over
+/// Surge's own seed, then a SplitMix64 PRF under seven namespaces).
+pub mod snell_v6_profile;
+/// Snell v6's `default` mode: `snell_v6`'s records with `snell_v6_profile`'s shaping on top - the salt
+/// block, the per-record prefix, the padding, and the byte swap between the padding and the payload.
+pub mod snell_v6_shaped;
 pub mod socks;
 pub mod stream;
 pub mod tls;

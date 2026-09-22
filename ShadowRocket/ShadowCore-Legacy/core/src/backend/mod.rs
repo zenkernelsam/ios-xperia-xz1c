@@ -20,6 +20,8 @@ pub mod mkcp;
 #[cfg(unix)]
 pub mod mux;
 pub mod snell;
+/// Snell's obfuscation (`obfs=http|tls`), which is a transport wrapper rather than a record layer.
+pub(crate) mod snell_obfs;
 pub mod socks5;
 pub mod ss;
 pub mod trojan;
@@ -62,6 +64,11 @@ pub struct Server {
     /// v1-v3 path is a different cipher stack from v4's, and `backend::snell` says so by name.
     #[serde(default)]
     pub proto: String,
+    /// The mode a v6 node runs in (`v6_mode=`, the engine's `-[DLWSnellBackend v6Mode]`): `unshaped`
+    /// and `unsafe-raw` are the two that do not shape, and the shaped default is refused by name - an
+    /// empty value is that default, so it is refused with the reason rather than guessed at.
+    #[serde(default)]
+    pub v6_mode: String,
     #[serde(default)]
     pub method: String,
     /// Route through this node's own outbound, i.e. chain instead of direct.
@@ -158,6 +165,7 @@ impl Default for Server {
             user: String::new(),
             password: String::new(),
             proto: String::new(),
+            v6_mode: String::new(),
             method: String::new(),
             forward: false,
             tls: false,
