@@ -50,8 +50,15 @@
 > `padLen` 个字节。两边只有 `padLen = 0` 且不带 padding 时才都接受，所以 end 记录按此发。读侧仍宽容
 > 丢弃对端可能带来的 padding。
 >
-> **仍欠**：`Server.v6_mode=default` 的接线（`Seal`/`Open` 各加一支）与 shaped 的 interop 段。
-> 取证见 `SUPER_HANDOVER.md` §8b-53，模块对账见 `ENGINE_FIRST.md` §3/§4。
+> **滚动账（5）：接线与对端证据。** `snell_v6::Mode::Shaped` 是第三种 mode；`Seal`/`Open`/`Shape`/
+> `OpenKind` 各加一支，`backend/snell.rs` 的 salt 步骤改成「问读者要多长」（shaped 的 salt 是个
+> **块**，长度只在 profile 里）；shaped 写侧用 psk + salt 构造，读侧只用 psk。`scripts/interop.sh`
+> 现在 v5 按 obfs 跑三轮、**v6 按 mode 跑三轮**，六轮全过（sing-box 1.14.1）——`v6 default` 那一轮
+> 才是「两端各自从 psk 推出同一套 shaping」的证据，因为线上不发任何 profile 数值。
+>
+> **待补（如实记）**：harness 那个 psk 推出的 mix mode 是 **0**，所以 mode 1/2 的搬运规则目前只有本端
+> 自证（写→读回环 + 逐索引自逆），还没有对端证据；换一个 psk（如 `shadowcore-mix-8`，mode 2）重跑
+> 才算数。另欠：`mkcp`/`mux` 回炉未做。取证见 `SUPER_HANDOVER.md` §8b-53。
 
 ## 0. Fidelity 口径
 - 可达成：架构等价 + 线协议互通 + 性能特征对齐。

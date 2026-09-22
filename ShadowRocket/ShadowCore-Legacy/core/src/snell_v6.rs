@@ -18,9 +18,9 @@
 //! mode names. The peer is sing-box's `snell` inbound with `version: 6` and the matching `mode` (see
 //! `scripts/interop.sh`).
 //!
-//! Not here, and refused by name where a node asks for it: the `default` mode's profile. It is not a
-//! variation on these records but a second layer over them, and it is the reason this module says
-//! which mode it is rather than pretending v6 is one thing.
+//! Not here: the `default` mode's profile, which is not a variation on these records but a second
+//! layer over them. `Mode::Shaped` is its name and `crate::snell_v6_shaped` is where it lives; the
+//! writer and reader in this module refuse it by name rather than pretending v6 is one thing.
 
 use std::ops::Range;
 
@@ -39,9 +39,13 @@ const NONCE: usize = snell::NONCE;
 pub const SALT: usize = snell::SALT;
 const HEADER_VERSION: u8 = snell::HEADER_VERSION;
 
-/// The two modes of v6 that carry records rather than a shaped stream.
+/// The three modes of v6, which is what `v6_mode=` names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// The default: these records with the profile's shaping over them - a salt *block*, a per-record
+    /// prefix and padding, and the byte mix between the padding and the payload's ciphertext. It is
+    /// `crate::snell_v6_shaped`, and the layer below refuses to be built in this mode.
+    Shaped,
     /// Sealed records with a salt of their own, and no shaping at all.
     Unshaped,
     /// A clear header with a clear payload beside it, and no key: Surge's own name for it.
@@ -49,19 +53,16 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// The mode `v6_mode=` names, read the way the engine's `v6Mode` reads it: `unshaped`,
-    /// `unsafe-raw` (or `unsafe_raw`, or `raw`), and nothing else.
+    /// The mode `v6_mode=` names, read the way the engine's `v6Mode` and the peer's `ParseMode` read
+    /// it: nothing said or `default` is the shaped one, and the other two are `unshaped` and
+    /// `unsafe-raw` (or `unsafe_raw`, or `raw`).
     pub fn parse(name: &str) -> Result<Mode, String> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "" | "default" | "shaped" => Ok(Mode::Shaped),
             "unshaped" => Ok(Mode::Unshaped),
             "unsafe-raw" | "unsafe_raw" | "raw" => Ok(Mode::UnsafeRaw),
-            "" | "default" => Err(
-                "Snell v6's default mode is the shaped one, and that profile is not implemented: set \
-                 v6_mode=unshaped or v6_mode=unsafe-raw"
-                    .to_string(),
-            ),
             other => Err(format!(
-                "Snell v6 has no mode called {other:?}: the two that do not shape are unshaped and \
+                "Snell v6 has no mode called {other:?}: its modes are default (shaped), unshaped and \
                  unsafe-raw"
             )),
         }
@@ -69,6 +70,7 @@ impl Mode {
 
     pub fn name(&self) -> &'static str {
         match self {
+            Mode::Shaped => "default",
             Mode::Unshaped => "unshaped",
             Mode::UnsafeRaw => "unsafe-raw",
         }
@@ -77,7 +79,7 @@ impl Mode {
     /// Whether the records are sealed - which is also whether the connection carries a salt, and
     /// whether its payloads have a tag.
     pub fn sealed(&self) -> bool {
-        matches!(self, Mode::Unshaped)
+        !matches!(self, Mode::UnsafeRaw)
     }
 }
 
@@ -123,10 +125,16 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(mode: Mode, key: &[u8; 16]) -> Result<Writer, String> {
-        let cipher = match mode {
-            Mode::Unshaped => Some(Dispatch::by_name(snell::CIPHER, key)?),
-            Mode::UnsafeRaw => None,
-        };
+        let cipher =
+            match mode {
+                Mode::Shaped => return Err(
+                    "Snell v6's shaped mode is not this writer: it takes a psk and the salt block \
+                     rather than a key, and it is `snell_v6_shaped::ShapedWriter`"
+                        .to_string(),
+                ),
+                Mode::Unshaped => Some(Dispatch::by_name(snell::CIPHER, key)?),
+                Mode::UnsafeRaw => None,
+            };
         Ok(Writer {
             mode,
             cipher,
@@ -456,22 +464,31 @@ mod tests {
         );
     }
 
-    /// The two modes that do not shape are the two that are here; the shaped default is refused with
-    /// the reason, because it is a layer over these records rather than a variation on them.
+    /// The three modes are all named here, and the shaped one is named *pointedly*: it is a layer over
+    /// these records rather than a variation on them, and it is the one a node gets by saying nothing.
     #[test]
-    fn the_modes_are_the_two_that_do_not_shape() {
+    fn the_modes_are_all_three_and_the_shaped_one_is_the_default() {
         assert_eq!(Mode::parse("unshaped").expect("unshaped"), Mode::Unshaped);
         assert_eq!(Mode::parse("unsafe-raw").expect("raw"), Mode::UnsafeRaw);
         assert_eq!(Mode::parse("unsafe_raw").expect("raw"), Mode::UnsafeRaw);
         assert_eq!(Mode::parse("RAW").expect("raw"), Mode::UnsafeRaw);
-        for refused in ["", "default"] {
-            let e = Mode::parse(refused).expect_err("the shaped profile is not here");
-            assert!(e.contains("shaped"), "got: {e}");
+        for nothing in ["", "default", "shaped", "DEFAULT"] {
+            assert_eq!(
+                Mode::parse(nothing).expect("the shaped default"),
+                Mode::Shaped,
+                "{nothing:?} is the shaped one"
+            );
         }
         let e = Mode::parse("quic").expect_err("not a mode");
         assert!(e.contains("unshaped"), "got: {e}");
+        assert!(Mode::Shaped.sealed());
         assert!(Mode::Unshaped.sealed());
         assert!(!Mode::UnsafeRaw.sealed());
+        // And the layer below refuses to be built in the mode whose shaping is not its own.
+        let e = Writer::new(Mode::Shaped, &[0u8; 16])
+            .err()
+            .expect("not this writer");
+        assert!(e.contains("snell_v6_shaped"), "got: {e}");
     }
 
     /// A header this layer would never have written is refused rather than believed - the reserved

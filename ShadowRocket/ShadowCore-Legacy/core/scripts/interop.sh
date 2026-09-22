@@ -415,38 +415,60 @@ fi
 # `backend/snell.rs` speaks the record layer of `snell.rs`, and its unit tests drive a node written
 # in this repository - which is one author reading the same notes twice. What settles whether two
 # implementations of these records are the *same* records is a node nobody here wrote: sing-box's
-# `snell` inbound, version 5, once per obfuscation mode - the plain records, the WebSocket upgrade and
-# the TLS handshake. Nothing in this crate links or imports it; it is a peer, the way Xray is the peer
+# `snell` inbound. Nothing in this crate links or imports it; it is a peer, the way Xray is the peer
 # for mKCP.
+#
+# Version 5 goes once per obfuscation mode - the plain records, the WebSocket upgrade and the TLS
+# handshake. Version 6 goes once per mode of its own, the shaped `default` included, and those are
+# the runs that matter most: in all three, both ends derive the same shaping from the psk alone, and
+# nothing on the wire says what was derived, so only a peer can say the two derivations agree.
 if command -v sing-box >/dev/null; then
-  for SOBFS in none http tls; do
-    echo "[interop] === snell obfs $SOBFS (peer: sing-box) ==="
+  SPSK="shadowcore-interop"
+
+  # One case: the inbound is a JSON template with `__PORT__`/`__PSK__` in it, `$3`/`$4` are the
+  # version and v6 mode this side should speak, and `$1` is what the log line calls the run.
+  run_snell_case() {
+    SNAME=$1 SINBOUND=$2 SPROTO=$3 SV6=$4 SOBFS=$5
+    echo "[interop] === snell $SNAME (peer: sing-box) ==="
     SPORT=$(freeport)
-    SPSK="shadowcore-interop"
-    printf '{"log":{"level":"error"},"inbounds":[{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":%s,"version":5,"psk":"%s","obfs_mode":"%s"}],"outbounds":[{"type":"direct"}]}\n' \
-      "$SPORT" "$SPSK" "$SOBFS" > "$TMP/sb-snell.json"
+    printf '{"log":{"level":"error"},"inbounds":[%s],"outbounds":[{"type":"direct"}]}\n' \
+      "$(printf '%s' "$SINBOUND" | sed "s/__PORT__/$SPORT/; s/__PSK__/$SPSK/")" \
+      > "$TMP/sb-snell.json"
     sing-box run -c "$TMP/sb-snell.json" >"$TMP/sb-snell.log" 2>&1 & SBPID=$!
     # A TCP inbound, so a connect is what says it is up.
     if wait_port "$SPORT"; then
       if env SHADOWCORE_SNELL_INTEROP="127.0.0.1:$SPORT" SHADOWCORE_SNELL_PSK="$SPSK" \
+             SHADOWCORE_SNELL_PROTO="$SPROTO" SHADOWCORE_SNELL_V6_MODE="$SV6" \
              SHADOWCORE_SNELL_OBFS="$SOBFS" \
              SHADOWCORE_INTEROP_MARK="SHADOWCORE_SS_OK" \
              SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
              cargo test --quiet -- --ignored --nocapture snell_carries \
                >"$TMP/snell-test.log" 2>&1; then
         grep -E '^test result' "$TMP/snell-test.log" | sed 's/^/  /' || true
-        echo "  PASS: two requests went up over Snell ($SOBFS) and both bodies came back"
+        echo "  PASS: two requests went up over Snell ($SNAME) and both bodies came back"
       else
-        echo "  FAIL: Snell ($SOBFS) against sing-box"
+        echo "  FAIL: Snell ($SNAME) against sing-box"
         cat "$TMP/snell-test.log" "$TMP/sb-snell.log"
         fail=1
       fi
     else
-      echo "  FAIL: the sing-box snell inbound ($SOBFS) did not start"
+      echo "  FAIL: the sing-box snell inbound ($SNAME) did not start"
       tail -5 "$TMP/sb-snell.log"
       fail=1
     fi
     kill $SBPID 2>/dev/null; SBPID=
+  }
+
+  for SOBFS in none http tls; do
+    run_snell_case "obfs $SOBFS" \
+      "{\"type\":\"snell\",\"tag\":\"in\",\"listen\":\"127.0.0.1\",\"listen_port\":__PORT__,\"version\":5,\"psk\":\"__PSK__\",\"obfs_mode\":\"$SOBFS\"}" \
+      5 "" "$SOBFS"
+  done
+
+  for SMODE in default unshaped unsafe-raw; do
+    run_snell_case "v6 $SMODE" \
+      "{\"type\":\"snell\",\"tag\":\"in\",\"listen\":\"127.0.0.1\",\"listen_port\":__PORT__,\"version\":6,\"psk\":\"__PSK__\",\"mode\":\"$SMODE\"}" \
+      6 "$SMODE" none
   done
 else
   echo "  SKIP: sing-box is not installed - Snell interop is NOT verified"

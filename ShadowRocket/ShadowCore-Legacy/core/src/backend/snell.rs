@@ -12,7 +12,8 @@
 //!   kernel has neither an implementation of nor a peer to check one against (`sing-snell` implements
 //!   v4/v5/v6 and no more), so a node that does not say which version it speaks is refused instead of
 //!   guessed at. `proto=4` and `proto=5` are the ones that work, and v5 is the one with a peer;
-//! - `proto=6`: its records are shaped by a profile this kernel has not taken apart yet;
+//! - `proto=6`: all three of its modes are here - `unshaped` and `unsafe-raw` through `snell_v6`, and
+//!   the shaped `default` through `snell_v6_shaped`, which is the one a node gets by saying nothing;
 //! - `mux=1`: the engine turns the record layer *off* for a mux node, which is not sing-box's reuse
 //!   and is not something this kernel speaks either way;
 //! - UDP (the `0x06` command) and TLS: Snell has its own obfuscation, and a node that asks for TLS on
@@ -21,8 +22,9 @@
 //! `obfs=http` and `obfs=tls` *are* here (`snell_obfs`), as a wrapper under this one; a mode that is
 //! neither is refused, because only those two exist.
 //!
-//! The peer this was written against is sing-box 1.14.1's `snell` inbound (version 5, no obfs), which
-//! is what `scripts/interop.sh`'s snell section runs.
+//! The peer this was written against is sing-box 1.14.1's `snell` inbound, which is what
+//! `scripts/interop.sh`'s snell section runs: version 5 once per obfuscation mode, then version 6 once
+//! per mode of its own, the shaped default included.
 
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
@@ -34,6 +36,7 @@ use super::{Backend, Server};
 use crate::io_util::{Stream, TcpStreamBox};
 use crate::snell;
 use crate::snell_v6;
+use crate::snell_v6_shaped;
 
 /// The versions this backend serves: v4 and v5 through `crate::snell` (they share that layer down to
 /// the constants), and v6 through `crate::snell_v6` in the two modes that do not shape. v5 and v6 are
@@ -52,8 +55,7 @@ pub struct Snell {
     front: Option<Front>,
     /// The version the node was configured with, already checked against [`SUPPORTED_VERSIONS`].
     version: u8,
-    /// The v6 mode, when the node is a v6 one: `unshaped` and `unsafe-raw` are the two that do not
-    /// shape, and the shaped default never gets this far (it is refused where the node is built).
+    /// The v6 mode, when the node is a v6 one. All three are here, the shaped `default` included.
     v6: Option<snell_v6::Mode>,
     /// The obfuscation the node asked for, if any: a wrapper under this layer, applied in `dial`.
     obfs: Option<snell_obfs::Mode>,
@@ -89,8 +91,8 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         return Err("Snell needs password=<psk>: it is the whole credential".to_string());
     }
     let version = version_of(srv)?;
-    // v6 has a setting of its own, and its own reason for each refusal: the shaped default is a layer
-    // over the records, and that mode is the one its profile belongs to.
+    // v6 has a setting of its own, and its own reason for each refusal: nothing said is the shaped
+    // default, which is a layer over the records and the mode its profile belongs to.
     let v6 = match version {
         6 => Some(snell_v6::Mode::parse(&srv.v6_mode)?),
         _ => None,
@@ -112,8 +114,8 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     }
     if version == 6 && !srv.obfs.trim().is_empty() && srv.obfs.trim() != "none" {
         return Err(
-            "Snell v6 has no obfs: its records carry their own shape, and the two modes this kernel \
-             speaks are not obfuscated"
+            "Snell v6 has no obfs: its records carry their own shape, and none of its three modes \
+             obfuscates"
                 .to_string(),
         );
     }
@@ -163,6 +165,12 @@ impl Backend for Snell {
             Some(snell_v6::Mode::UnsafeRaw) => Seal::V6(Box::new(
                 snell_v6::Writer::new(snell_v6::Mode::UnsafeRaw, &[0u8; 16]).map_err(invalid)?,
             )),
+            // The shaped writer takes the *psk* and the salt: the block the salt hides in is shaped
+            // from the profile the psk derives, so it cannot be built from a key alone.
+            Some(snell_v6::Mode::Shaped) => Seal::V6Shaped(Box::new(
+                snell_v6_shaped::ShapedWriter::new(self.password.as_bytes(), &salt)
+                    .map_err(invalid)?,
+            )),
             v6 => {
                 let key = snell::derive_key(self.password.as_bytes(), &salt)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -186,12 +194,14 @@ impl Backend for Snell {
         // The reply direction's reader is built on the first read, from the salt the peer sends - and
         // not at all for `unsafe-raw`, which sends none.
         let kind = match self.v6 {
+            Some(snell_v6::Mode::Shaped) => OpenKind::V6Shaped,
             Some(mode) => OpenKind::V6(mode),
             None => OpenKind::V5,
         };
 
         let mut wire = Vec::with_capacity(snell::SALT + 512 + request.len());
-        seal.seal_first(&mut wire, &salt, &request, now_secs());
+        seal.seal_first(&mut wire, &salt, &request, now_secs())
+            .map_err(invalid)?;
         transport.write_all(&wire)?;
         transport.flush()?;
         transport.set_nonblocking(true)?;
@@ -205,12 +215,17 @@ impl Backend for Snell {
                 ended: false,
             })),
             r: Arc::new(Mutex::new(ReadSide {
-                // Nothing to open with until the peer's salt arrives - except in `unsafe-raw`, whose
-                // records are in clear and whose reader needs no key at all.
-                opener: if kind.needs_salt() {
-                    None
-                } else {
-                    Some(kind.build(&[0u8; 16]).map_err(invalid)?)
+                opener: match kind {
+                    // The shaped reader is built now rather than on the salt: what it needs is the
+                    // psk, and what it waits for is the *block* the salt hides in, whose length only
+                    // the profile knows - so it is asked, not told.
+                    OpenKind::V6Shaped => Some(Open::V6Shaped(Box::new(
+                        snell_v6_shaped::ShapedReader::new(self.password.as_bytes()),
+                    ))),
+                    // Nothing to open with until the peer's salt arrives - except in `unsafe-raw`,
+                    // whose records are in clear and whose reader needs no key at all.
+                    kind if kind.needs_salt() => None,
+                    kind => Some(kind.build(&[0u8; 16]).map_err(invalid)?),
                 },
                 kind,
                 psk: self.password.clone().into_bytes(),
@@ -231,6 +246,9 @@ impl Backend for Snell {
 enum Seal {
     V5(Box<snell::Sealer>),
     V6(Box<snell_v6::Writer>),
+    /// The shaped default. It carries its own salt (inside a block) and derives its own profile, so it
+    /// is built with the psk rather than the key the other arms are handed.
+    V6Shaped(Box<snell_v6_shaped::ShapedWriter>),
 }
 
 impl Seal {
@@ -239,6 +257,7 @@ impl Seal {
         match self {
             Seal::V5(_) => true,
             Seal::V6(writer) => writer.needs_salt(),
+            Seal::V6Shaped(writer) => writer.needs_salt(),
         }
     }
 
@@ -248,24 +267,47 @@ impl Seal {
         salt: &[u8; snell::SALT],
         payload: &[u8],
         now: u64,
-    ) {
+    ) -> Result<(), String> {
         match self {
-            Seal::V5(sealer) => sealer.seal_first(out, salt, payload, now),
-            Seal::V6(writer) => writer.seal_first(out, salt, payload, now),
+            Seal::V5(sealer) => {
+                sealer.seal_first(out, salt, payload, now);
+                Ok(())
+            }
+            Seal::V6(writer) => {
+                writer.seal_first(out, salt, payload, now);
+                Ok(())
+            }
+            // The salt is already this writer's own: it was handed it when it was built, because the
+            // profile it is hidden by comes from the same key.
+            Seal::V6Shaped(writer) => writer.seal(out, payload),
         }
     }
 
-    fn seal(&mut self, out: &mut Vec<u8>, payload: &[u8], now: u64) {
+    fn seal(&mut self, out: &mut Vec<u8>, payload: &[u8], now: u64) -> Result<(), String> {
         match self {
-            Seal::V5(sealer) => sealer.seal(out, payload, now),
-            Seal::V6(writer) => writer.seal(out, payload, now),
+            Seal::V5(sealer) => {
+                sealer.seal(out, payload, now);
+                Ok(())
+            }
+            Seal::V6(writer) => {
+                writer.seal(out, payload, now);
+                Ok(())
+            }
+            Seal::V6Shaped(writer) => writer.seal(out, payload),
         }
     }
 
-    fn seal_end(&mut self, out: &mut Vec<u8>, now: u64) {
+    fn seal_end(&mut self, out: &mut Vec<u8>, now: u64) -> Result<(), String> {
         match self {
-            Seal::V5(sealer) => sealer.seal_end(out, now),
-            Seal::V6(writer) => writer.seal_end(out, now),
+            Seal::V5(sealer) => {
+                sealer.seal_end(out, now);
+                Ok(())
+            }
+            Seal::V6(writer) => {
+                writer.seal_end(out, now);
+                Ok(())
+            }
+            Seal::V6Shaped(writer) => writer.seal_end(out),
         }
     }
 }
@@ -275,6 +317,7 @@ impl Seal {
 enum Shape {
     V5(snell::Record),
     V6(snell_v6::Record, bool),
+    V6Shaped(snell_v6_shaped::Record),
 }
 
 impl Shape {
@@ -282,6 +325,7 @@ impl Shape {
         match self {
             Shape::V5(record) => record.total(),
             Shape::V6(record, sealed) => record.total(*sealed),
+            Shape::V6Shaped(record) => record.total(),
         }
     }
 }
@@ -291,14 +335,18 @@ impl Shape {
 enum OpenKind {
     V5,
     V6(snell_v6::Mode),
+    /// The shaped default, whose reader is built with the psk instead of a key.
+    V6Shaped,
 }
 
 impl OpenKind {
-    /// Whether the reply direction carries a salt of its own - every mode but `unsafe-raw` does.
+    /// Whether the reply direction carries a salt of its own - every mode but `unsafe-raw` does, and
+    /// the shaped one's salt is a block rather than sixteen bytes.
     fn needs_salt(&self) -> bool {
         match self {
             OpenKind::V5 => true,
             OpenKind::V6(mode) => mode.sealed(),
+            OpenKind::V6Shaped => true,
         }
     }
 
@@ -308,7 +356,13 @@ impl OpenKind {
             OpenKind::V6(mode) => match mode {
                 snell_v6::Mode::Unshaped => Ok(Open::V6(snell_v6::Reader::unshaped(key)?)),
                 snell_v6::Mode::UnsafeRaw => Ok(Open::V6(snell_v6::Reader::raw())),
+                snell_v6::Mode::Shaped => {
+                    Err("snell: the shaped reader is built with the psk, not a key".to_string())
+                }
             },
+            OpenKind::V6Shaped => {
+                Err("snell: the shaped reader is built with the psk, not a key".to_string())
+            }
         }
     }
 }
@@ -319,6 +373,8 @@ enum Open {
     /// through the read path on every record.
     V5(Box<snell::Opener>),
     V6(snell_v6::Reader),
+    /// Boxed for the same reason, and it holds a whole profile.
+    V6Shaped(Box<snell_v6_shaped::ShapedReader>),
 }
 
 impl Open {
@@ -329,6 +385,7 @@ impl Open {
                 let sealed = reader.mode().sealed();
                 Ok(reader.peek(buf)?.map(|record| Shape::V6(record, sealed)))
             }
+            Open::V6Shaped(reader) => Ok(reader.peek(buf)?.map(Shape::V6Shaped)),
         }
     }
 
@@ -336,6 +393,7 @@ impl Open {
         match (self, shape) {
             (Open::V5(opener), Shape::V5(record)) => opener.open(buf, record),
             (Open::V6(reader), Shape::V6(record, _)) => reader.open(buf, record),
+            (Open::V6Shaped(reader), Shape::V6Shaped(record)) => reader.open(buf, record),
             // The shape came from this same reader, so this cannot happen; saying so beats a panic.
             _ => Err("snell: a record was described by another layer".to_string()),
         }
@@ -379,6 +437,23 @@ struct ReadSide {
     reply: Reply,
 }
 
+impl ReadSide {
+    /// How long the peer's salt is, while one is still to be taken off the wire.
+    ///
+    /// Sixteen bytes for every layer that derives its key from a salt, and a *block* for the shaped
+    /// one - whose length only the profile knows, so the reader that holds it is asked rather than the
+    /// number being written down here.
+    fn salt_len(&self) -> Option<usize> {
+        if !self.salt_pending {
+            return None;
+        }
+        match &self.opener {
+            Some(Open::V6Shaped(reader)) => Some(reader.salt_block_len()),
+            _ => Some(snell::SALT),
+        }
+    }
+}
+
 pub struct SnellStream {
     transport: Box<dyn Stream>,
     w: Arc<Mutex<WriteSide>>,
@@ -402,16 +477,27 @@ impl Read for SnellStream {
                 return Ok(n);
             }
             // The reply direction's salt comes first, and the key that opens the reply is derived
-            // from it.
-            if r.salt_pending && r.filled >= snell::SALT {
-                let mut salt = [0u8; snell::SALT];
-                salt.copy_from_slice(&r.buf[..snell::SALT]);
-                r.buf.copy_within(snell::SALT..r.filled, 0);
-                r.filled -= snell::SALT;
-                let key = snell::derive_key(&r.psk, &salt).map_err(invalid)?;
-                r.opener = Some(r.kind.build(&key).map_err(invalid)?);
-                r.salt_pending = false;
-                continue;
+            // from it - except in the shaped mode, where the block *is* the salt's carriage and the
+            // reader that is already here takes it.
+            if let Some(need) = r.salt_len() {
+                if r.filled >= need {
+                    let block = r.buf[..need].to_vec();
+                    r.buf.copy_within(need..r.filled, 0);
+                    r.filled -= need;
+                    match r.opener.as_mut() {
+                        Some(Open::V6Shaped(reader)) => {
+                            reader.begin(&r.psk, &block).map_err(invalid)?
+                        }
+                        _ => {
+                            let mut salt = [0u8; snell::SALT];
+                            salt.copy_from_slice(&block[..snell::SALT]);
+                            let key = snell::derive_key(&r.psk, &salt).map_err(invalid)?;
+                            r.opener = Some(r.kind.build(&key).map_err(invalid)?);
+                        }
+                    }
+                    r.salt_pending = false;
+                    continue;
+                }
             }
             if !r.salt_pending {
                 // A whole record in hand is opened here, and its plaintext is what goes back.
@@ -549,7 +635,7 @@ impl Write for SnellStream {
         // not the caller's: the envelope decides how much a record may carry at this point in the
         // connection.
         let now = now_secs();
-        w.seal.seal(&mut w.out, buf, now);
+        w.seal.seal(&mut w.out, buf, now).map_err(invalid)?;
         write_pending(&mut *self.transport, &mut w.out, &mut w.out_off)?;
         Ok(buf.len())
     }
@@ -603,7 +689,7 @@ impl Stream for SnellStream {
             let w: &mut WriteSide = &mut guard;
             if !w.ended {
                 let now = now_secs();
-                w.seal.seal_end(&mut w.out, now);
+                w.seal.seal_end(&mut w.out, now).map_err(invalid)?;
                 w.ended = true;
             }
             if let Ok(mut transport) = self.transport.dup() {
@@ -697,8 +783,26 @@ mod tests {
             "v1 is a different stack"
         );
         assert!(
-            super::new(&node("6", "psk")).is_err(),
-            "v6's shaping is not here"
+            super::new(&node("6", "psk")).is_ok(),
+            "v6 is here, and a node that says nothing gets its shaped default"
+        );
+        let mut shaped = node("6", "psk");
+        shaped.v6_mode = "default".into();
+        assert!(super::new(&shaped).is_ok(), "the shaped default is here");
+        let mut unshaped = node("6", "psk");
+        unshaped.v6_mode = "unshaped".into();
+        assert!(super::new(&unshaped).is_ok(), "and so is unshaped");
+        let mut raw = node("6", "psk");
+        raw.v6_mode = "unsafe-raw".into();
+        assert!(super::new(&raw).is_ok(), "and unsafe-raw");
+        let mut bad_mode = node("6", "psk");
+        bad_mode.v6_mode = "quic".into();
+        assert!(super::new(&bad_mode).is_err(), "but there are three modes");
+        let mut obfuscated = node("6", "psk");
+        obfuscated.obfs = "http".into();
+        assert!(
+            super::new(&obfuscated).is_err(),
+            "v6 shapes itself and does not obfuscate"
         );
         assert!(
             super::new(&node("5", "")).is_err(),
@@ -886,8 +990,11 @@ mod tests {
     ///
     /// The unit tests above drive a node written in this repository, which is one author reading the
     /// same notes twice. What settles whether two implementations of these records are the *same*
-    /// records is a node nobody here wrote: sing-box's `snell` inbound (version 5, no obfs). Nothing
-    /// in this crate links or imports it - it is a peer, the way Xray is the peer for mKCP.
+    /// records is a node nobody here wrote: sing-box's `snell` inbound. Nothing in this crate links or
+    /// imports it - it is a peer, the way Xray is the peer for mKCP.
+    ///
+    /// The harness runs this once per version and mode: `SHADOWCORE_SNELL_PROTO` and
+    /// `SHADOWCORE_SNELL_V6_MODE` are what it sets, and v5 with no v6 mode is what they default to.
     #[test]
     #[ignore = "needs a node: run scripts/interop.sh"]
     fn snell_carries_a_body_both_ways_through_a_node() {
@@ -897,14 +1004,17 @@ mod tests {
         let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("set the origin address");
         let (host, port) = addr.split_once(':').expect("host:port");
 
-        // The harness runs this per obfs mode; the plain one is the default.
+        // The harness runs this per version and mode; v5 with no obfs is the default.
+        let proto = std::env::var("SHADOWCORE_SNELL_PROTO").unwrap_or_else(|_| "5".to_string());
+        let v6_mode = std::env::var("SHADOWCORE_SNELL_V6_MODE").unwrap_or_default();
         let obfs = std::env::var("SHADOWCORE_SNELL_OBFS").unwrap_or_else(|_| "none".to_string());
         let backend = super::new(&Server {
             kind: "Snell".into(),
             host: host.into(),
             port: port.parse().expect("port"),
             password: psk,
-            proto: "5".into(),
+            proto,
+            v6_mode,
             obfs,
             ..Server::default()
         })
