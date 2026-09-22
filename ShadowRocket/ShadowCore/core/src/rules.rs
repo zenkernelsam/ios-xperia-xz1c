@@ -107,6 +107,10 @@ pub enum Kind {
     DestIp,
     IpCidr6,
     SrcIp,
+    /// `DEST-PORT` and `DST-PORT` are one rule: the port the connection is going to. What the
+    /// argument may be is the engine's own index-set grammar, not one port - `-[DLWLogicalRule
+    /// prepareDestPort]` calls `-parseIndexSet:`, the same function `IP-ASN` goes through, and
+    /// `-matchMeta:argument:resolved:` asks the set with `containsIndex: meta.port`.
     DestPort,
     /// `PROTOCOL` and `NETWORK` are one rule: which of TCP and UDP the connection is.
     Network,
@@ -139,8 +143,8 @@ enum Matcher {
     Network(Network),
     /// The country code a `GEOIP` rule wants, upper-cased.
     Country(String),
-    /// What an `IP-ASN` rule accepts, as inclusive ranges - the engine holds an `NSIndexSet` here
-    /// and asks it with `containsIndex:`.
+    /// What a `DEST-PORT` or `IP-ASN` rule accepts, as inclusive ranges - the engine holds an
+    /// `NSIndexSet` here and asks it with `containsIndex:`.
     Index(Vec<(u32, u32)>),
 }
 
@@ -1022,8 +1026,11 @@ fn parse_line(line: &str) -> Result<Rule, String> {
                 "the spec records TCP and UDP as the protocol names, and this is neither",
             ),
         },
-        Kind::DestPort if arg.parse::<u16>().is_err() => Kind::Unsupported(
-            "the spec's format spells out a single port, so a range is not guessed at",
+        // `0x444553542D504F5254` is "DEST-PORT" and its argument is an index set there too, so a
+        // range or a list is what the format means rather than something invented here.
+        Kind::DestPort if parse_index_set(&arg).is_none() => Kind::Unsupported(
+            "a port argument is a number, `a-b`, `>=`/`>`/`<=`/`<`, or several of those separated \
+             by `/`; the engine reads anything else as 0",
         ),
         // `[NSString intValue]` reads an argument with no digits as 0, which is also what a missed
         // lookup gives - so the engine's own reading makes a typo match every address its database
@@ -1047,11 +1054,9 @@ fn parse_line(line: &str) -> Result<Rule, String> {
             // would be a change in what a config means, so it is not made here.
             None => Matcher::None,
         },
-        // The comparison was against the port's own decimal form, so `0443` never matched a port
-        // and must not start matching now.
-        Kind::DestPort => match arg.parse::<u16>() {
-            Ok(port) if port.to_string() == arg => Matcher::Port(port),
-            _ => Matcher::None,
+        Kind::DestPort => match parse_index_set(&arg) {
+            Some(ranges) => Matcher::Index(ranges),
+            None => Matcher::None,
         },
         // `kind_of` and the check above have already kept only the two protocol names.
         Kind::Network => Matcher::Network(if arg.eq_ignore_ascii_case("TCP") {
@@ -1118,7 +1123,9 @@ fn matches(rule: &Rule, probe: &Probe<'_>, geo: Option<&Geo>) -> bool {
         (Kind::IpCidr6, Matcher::Cidr(net, len)) => request
             .ip
             .is_some_and(|ip| ip.is_ipv6() && cidr_matches(ip, *net, *len)),
-        (Kind::DestPort, Matcher::Port(port)) => request.port == *port,
+        (Kind::DestPort, Matcher::Index(ranges)) => ranges
+            .iter()
+            .any(|(lo, hi)| (*lo..=*hi).contains(&(request.port as u32))),
         (Kind::Network, Matcher::Network(net)) => request.network == *net,
         // The engine's answer for an address the database does not know is the string `--`, and
         // that is what an argument is compared with: `GEOIP,CN` on an unknown address is a miss
@@ -1181,7 +1188,7 @@ impl<'a> Probe<'a> {
     }
 }
 
-/// What an `IP-ASN` argument accepts, as inclusive ranges.
+/// What an `IP-ASN` or `DEST-PORT` argument accepts, as inclusive ranges.
 ///
 /// The grammar is the engine's own: `-[DLWLogicalRule parseIndexSet:]` is what both `prepareIpAsn`
 /// and `prepareDestPort` call, so this is the shape its author wrote rather than one invented here.
@@ -1591,12 +1598,49 @@ mod tests {
     /// looks exactly like a rule that did not.
     #[test]
     fn an_argument_the_format_does_not_spell_out_is_reported() {
-        let rules = Rules::parse("DEST-PORT,8000-8100,DIRECT\nPROTOCOL,QUIC,PROXY\n").unwrap();
+        let rules = Rules::parse("DEST-PORT,http,DIRECT\nPROTOCOL,QUIC,PROXY\n").unwrap();
         let unsupported = rules.unsupported();
         assert_eq!(unsupported.len(), 2, "got {unsupported:?}");
+        assert!(
+            unsupported.iter().any(|u| u.contains("DEST-PORT,http")),
+            "by the line, and with what a port argument may be: {unsupported:?}"
+        );
         let mut r = request(None, None);
-        r.port = 8050;
+        r.port = 80;
         assert!(rules.decide(&r).is_none(), "neither rule matched anything");
+    }
+
+    /// A `DEST-PORT` argument is the same index set `IP-ASN`'s is, because that is the one function
+    /// the engine's `-prepareDestPort` calls: a range, a list, an open-ended comparison - and a
+    /// number with leading zeros, which `[NSString intValue]` reads as that number.
+    ///
+    /// The last one reverses something this kernel used to do on purpose (a comment here said `0443`
+    /// would never match a port, and a test pinned it). What it was based on was the spec's prose;
+    /// what overrides it is the engine's own code, which is where the meaning of a config lives.
+    #[test]
+    fn a_port_argument_is_an_index_set_too() {
+        let port = |n: u16| {
+            let mut r = request(None, None);
+            r.port = n;
+            r
+        };
+        assert!(decide("DEST-PORT,8080,DIRECT\n", &port(8080)).is_some());
+        assert!(decide("DEST-PORT,8080,DIRECT\n", &port(8081)).is_none());
+        // A range, which is the shape the spec's prose does not spell out.
+        let (policy, _) = decide("DEST-PORT,8000-8100,DIRECT\n", &port(8050)).expect("inside");
+        assert_eq!(policy, Policy::Direct);
+        assert!(decide("DEST-PORT,8000-8100,DIRECT\n", &port(7999)).is_none());
+        // A list of single ports, and both aliases the spec records.
+        assert!(decide("DEST-PORT,80/443,DIRECT\n", &port(443)).is_some());
+        assert!(decide("DEST-PORT,80/443,DIRECT\n", &port(8443)).is_none());
+        assert!(decide("DST-PORT,80/443,DIRECT\n", &port(80)).is_some());
+        // An open-ended comparison, and the leading zero `intValue` accepts.
+        assert!(decide("DEST-PORT,>=1024,DIRECT\n", &port(65535)).is_some());
+        assert!(decide("DEST-PORT,>=1024,DIRECT\n", &port(1023)).is_none());
+        assert!(decide("DEST-PORT,0443,DIRECT\n", &port(443)).is_some());
+        // And the guarded arm, which adds nothing: `<=1` matches no port at all, not port 0 and 1.
+        assert!(decide("DEST-PORT,<=1,DIRECT\n", &port(1)).is_none());
+        assert!(decide("DEST-PORT,<=1,DIRECT\n", &port(0)).is_none());
     }
 
     /// A group's name is kept as a name: this kernel has no groups, and saying so beats

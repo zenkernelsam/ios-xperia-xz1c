@@ -476,7 +476,7 @@ ShadowCore/                       # ★ 自研内核
 
         - 读数：（a）**能被键命中的规则成本被拍平**——列表从 1k 到 100k 长 100 倍，索引侧几乎不动（~200 ns → ~2.8 µs），扫描侧从 ~7 µs 长到 ~1.9 ms，**差 300–750 倍**；（b）**只能走的规则一步都没变快**，但只走自己那段（对抗语料 100k 里走 33,332 条而非 100,000 条）→ 比扫描**快 1.4 倍**；全关键词语料两者持平（**不会更差**）。作者为何要有四个索引：这就是答案。
         - ⚠ **量具前提**：这组数是在机器 load **20.4**（并行会话在压）下跑的——空语料的“地板”从 9 ns 变 60 ns，同一语料的解析耗时在几次运行间从 52.5 ms 摆到 174 ms。**所以跳运行的旧/新对比全部作废**（第一版看似“100k 慢 27%”，纯属负载），量具因此改成**同一次运行内交替测 `decide` 与 `scan`**（`bench_rule_lookup` 每格打印 `索引\|扫描`）。引用时要说明：**比值可信，绝对值是在负载下取的**。
-      - ✅ **规则匹配的代价：量出来了，并修掉了重复解析（上一轮）**。原来每条规则在**每次比较**里都在做本可以只做一次的事：`DestIp`/`SrcIp` 每比较一次 `net.parse::<IpAddr>()`（`cidr_matches` 拿的是字符串）、关键词每规则两次 `to_ascii_lowercase()` 分配、端口每规则 `port.to_string()`、协议名每规则 `to_ascii_uppercase()`。修法是把参数**在解析时准备一次**（`Rule.matcher: Matcher::{None,Lower,Cidr,Port,Network}`），比较本身一个字节未改 —— **206 条测试一条都没改就全过**，这就是"纯优化"的证据。两处语义**刻意原样保留**：通配模式仍按**原样大小写**比较（大写通配对全小写名字永不命中，是该实现一直存在的怪癖，修它属于改配置含义）；`DEST-PORT` 仍只认十进制规范写法（`0443` 仍不匹配）。
+      - ✅ **规则匹配的代价：量出来了，并修掉了重复解析（上一轮）**。原来每条规则在**每次比较**里都在做本可以只做一次的事：`DestIp`/`SrcIp` 每比较一次 `net.parse::<IpAddr>()`（`cidr_matches` 拿的是字符串）、关键词每规则两次 `to_ascii_lowercase()` 分配、端口每规则 `port.to_string()`、协议名每规则 `to_ascii_uppercase()`。修法是把参数**在解析时准备一次**（`Rule.matcher: Matcher::{None,Lower,Cidr,Port,Network}`），比较本身一个字节未改 —— **206 条测试一条都没改就全过**，这就是"纯优化"的证据。两处语义**刻意原样保留**：通配模式仍按**原样大小写**比较（大写通配对全小写名字永不命中，是该实现一直存在的怪癖，修它属于改配置含义）；`DEST-PORT` 仍只认十进制规范写法（`0443` 仍不匹配）——**这一条在 §8b-43 被引擎自己的代码推翻了**（`-prepareDestPort` 走 `parseIndexSet:`），它现在按 index set 解析，`0443` 匹配 443。
         - 量化（`cargo test --release -- --ignored --nocapture bench_rule_lookup`；同一次运行内，ns/决策 = ns/连接，每格 ≥5 万次取均值；三列是三种走法：首行命中 / 末行命中 / 完全不命中）：
 
           | 规则数 | 首行命中 | 末行命中 | 不命中 |
@@ -1623,6 +1623,96 @@ what stops a config from looking applied”）；`needs_resolve()` 现在把二�
 `8000-9000` / `80/443` / `>=1024`，而本内核把它当成“规范只写了单个端口”而不匹配。
 这是同一套文法、已经有函数在手（`parse_index_set`），但改它会让**已经落地的行为**变（例如 `0443`
 在 `intValue` 下是 443），所以它自己是一格，不和 MMDB 混在一个提交里。
+
+
+### 8b-43. `DEST-PORT` 的参数本来就是 index set：推翻一条“当时按规范写、现在按引擎写”的决定
+
+§8b-42 末尾那个发现（`-parseIndexSet:` 也是 `prepareDestPort` 调的）在这一格做完了。
+
+**证据（三处连起来就是完整链路）**：`-[DLWLogicalRule prepareDestPort]` @`0x100173820` 就是
+`[[self first] → parseIndexSet:]`（`prepareIpAsn` 同形，只是换成 `parseResolved`）；运算符表里
+`0x524F502D54534544`（LE 读出来就是 `"DEST-POR"`）+ 尾字节 `'T'` = **6 = DEST-PORT**，
+`0x2D50535444000000` 那一路读出来是 **7 = DST-PORT**（两个别名各一个号，所以 `matchMeta` 里是 `case 6: case 7:`）；
+匹配就是 `-[NSIndexSet containsIndex:](indexSet, (unsigned int)[meta port])`——**和 `IP-ASN` 同一套**。
+
+**因此这一格改的是一个“已经落地的行为”**：本内核原先只认**一个十进制端口**，非十进制就按 `Unsupported` 报告，
+理由写在注释里（“规范只写了一个端口，不去猜一个范围”），还有一条测试把它钉住。现在改为：
+`DEST-PORT`/`DST-PORT` 的参数走**同一个 `parse_index_set`**（`8000-8100`、`80/443`、`>=1024`、`<=1`……）。
+**唯一真的行为变的是 `0443`**：`[NSString intValue]` 读它是 443，所以它现在匹配 443（以前不匹配）。
+这是“规范散文 vs 引擎自己的代码”相矛盾时选了后者——规则的含义是引擎定义的，散文只是抄本；
+旧的注释与结论在代码里被**显式写入注释保留在历史里**（说明为何被推翻），不是为了安静地改掉。
+
+**验收**：新增 `a_port_argument_is_an_index_set_too`——单值/范围/列表/别名/开放比较/前导零各一条，
+加上 `<=1` 对端口 0 和 1 都**不**匹配（引擎那个 `n >= 2` 的闸）；
+原来那条“写不出的参数要报告”的测试改用真正解不出的 `DEST-PORT,http`（并断言报告按行点名）；
+规则测试 27 条全过。
+
+**仍然故意保留的差异（与 8b-42 一致）**：`intValue` 把无数字的参数读成 0，而 `containsIndex:0` 对端口 0
+几乎等同于“不匹配任何真实连接”，但本内核仍选**报告而不是沉默匹配**，与 `IP-ASN` 同一口径。
+
+**顺手取到的旁证（未做）**：运算符 8 = `SRC-IP`（`0x49524353`+`'R'`… 即 `"SRC-I"`+`'P'`），
+而 `matchMeta` 里 `case 8` 取的是 `meta.srcIP`——本内核已有 `SRC-IP`；
+运算符 6/7 共用端口比较，说明引擎**没有单独的 `SRC-PORT`**，所以“源端口”这一格不存在，不必去补。
+
+
+### 8b-44. 规则算子的全表，与逻辑规则（`AND`/`OR`/`NOT`）的语法与语义（**取证完，实现未做**）
+
+这一格没有改行为：它是下一格的**规格**。理由是 `AND`/`OR`/`NOT` 在本内核里现在是一个**硬错误**
+（`kind_of` 不认 → `unknown rule type` → 整个配置停跑），而真实配置里这三类很常见。
+
+**算子全表（`-[DLWLogicalRule initWithOperator:arguments:]` @`0x100172118`，已成表）**：字符串先
+`uppercaseString`，再按 `length` switch，用整型常量比前 4/8 字节 + 尾字节。共 **0–25 有效，26 = 无效**
+（`-[DLWLogicalRule description]` 的字符串表 `off_10071CF20[operator]`，`> 0x19` 即 `"ERROR"`，旁证这个上限）：
+
+| 编号 | 规则 | 编号 | 规则 | 编号 | 规则 |
+|---|---|---|---|---|---|
+| 0 | `DOMAIN` | 9 | `DEST-IP` | 18 | `URL-REGEX` |
+| 1 | `DOMAIN-KEYWORD` | 10 | `DST-IP` | 19 | `NETWORK` |
+| 2 | `DOMAIN-SUFFIX` | 11 | `PROTOCOL` | **20** | **`AND`** |
+| 3 | `HOST` | 12 | `GEOIP` | **21** | **`OR`** |
+| 4 | `HOST-KEYWORD` | 13 | `IP-ASN` | **22** | **`NOT`** |
+| 5 | `HOST-SUFFIX` | 14 | `IP-CIDR` | 23 | `RULE-SET` |
+| 6 | `DEST-PORT` | 15 | `IP-CIDR6` | 24 | `DOMAIN-SET` |
+| 7 | `DST-PORT` | 16 | `IP6-CIDR` | 25 | `DOMAIN-WILDCARD` |
+| 8 | `SRC-IP` | 17 | `USER-AGENT` | 26 | （无效） |
+
+两个推论直接改掉了本项目的旧假设：① **`DEST-IP` 与 `DST-IP` 是两个不同编号**（不是别名），
+`DEST-PORT`/`DST-PORT` 同理——但行为上等价，所以本内核把两者归并仍然是安全的；
+② IP 类有**三个**编号（`IP-CIDR`=14、`IP-CIDR6`=15、`IP6-CIDR`=16），其中 15 的字符串是 `IP-CIDR6` 而
+不是 `IP6-CIDR`（名字容易拄），本内核 `kind_of` 把三个都映到同一类是对的。另外：**没有 `SRC-PORT`、
+`SCRIPT` 不是算子**（它是 `DLWLogicalRule` 上的一个 `script` 属性，由 `logical-rules` 的 `script-rules`
+构造成 `objc_opt_new` + `setScript:`，`description` 打印 `SCRIPT,%@`）。
+
+**语法（权威证据是 `-description` 的三个格式串，它们就是语法定义）**：叶子 = `(OP,value)`；
+非叶子 = `OP,(子1,子2,…)`；脚本 = `SCRIPT,name`。即配置文本形如
+`AND,((DOMAIN,a.com),(DOMAIN,b.com)),PROXY`。切分函数是
+`+[DLWLogicalRule scanArgumentsWithString:location:ruleset:]` @`0x1001751e4`：按字符维护括号深度，
+**只对外层那一层的 `)` 产出一个 token**，并特判引号 `'`/`"` 与反斜杠（所以值里可以含逗号）；
+token 名是 `AND`/`OR`/`NOT` 时**递归**（`ruleWithString:` @`0x1001757d4`，它先找第一个 `/`… 准确说是
+第一个逗号切出算子，再把后面交给扫描器）。两处与实现有关的细节：`AND` 是 **n 元**（`arguments` 是数组，
+`description` 用 `componentsJoinedByString:`）；外层括号由扫描器**剥掉**；空组 → 不建对象（
+`ruleWithString:` 里 `count == 0` 返回 `nil`，`isAvailable` 对 `count == 0` 也返回 0）。
+
+**求值（`-[DLWLogicalRule matchWithMeta:resolved:]` @`0x1001747f8`，逐行读过）**：遍历子项 + 短路。
+
+- `AND`（20）：任一子为假 → 假（`goto LABEL_28`）；全部为真 → 真（逆尽后 `0x5FFFFF >> 20 & 1`）。空 → 真。
+- `OR`（21）与 `RULE-SET`（23）/`DOMAIN-SET`（24）：任一为真 → 真；逆尽 → 假。空 → 假。
+- `NOT`（22）：子项**命中** → 假；子项**未命中** → 返回 `!resolved`，其中 `resolved` 是**那个子项**的
+  `resolved` 标志（`matchMeta:argument:resolved:` 的 `LABEL_36` 写出的）。而 `resolved` 的来源是
+  `-parseResolved` @`0x100172844`：先置 **1**，参数里带 `no-resolve` 才置 0；**只有** `IP-CIDR`/`IP-CIDR6`/
+  `IP6-CIDR`/`IP-ASN`/`GEOIP` 会调它（`prepareDestPort` 只取 `first`）。其余类（如 `DOMAIN-SUFFIX`、
+  `DEST-PORT`）从未调 `parseResolved`，ivar 就是零值 **0**。
+
+  所以可实现的、机械的语义是：**`NOT(a) = “a 不命中，且这个结论不依赖于一个还没解析的名字”**；
+  `NOT(IP-CIDR,x)` 当地址不在 x 里、而规则没写 `no-resolve` 时是**假**（名字解析后可能变），
+  `NOT(DOMAIN-SUFFIX,x)` 或 `NOT(IP-CIDR,x,no-resolve)` 才是真。空 → 真。
+
+- `RULE-SET`/`DOMAIN-SET` 的 `arguments` 在 `-[DLWLogicalRule prepareRuleSetWithRuleManager:]` @`0x100172bc0`
+  里被**换成逐行解析出的子规则**（`setOriginArguments:` 备份原件），此后按 OR 求值——也就是本内核
+  “原地展开”的那一套，只是引擎展开进对象树而本内核展开进文本（已实现，§U4）。
+
+**为什么这是下一格**：它能解开一个**硬错误**（现在 `AND` 让整份配置停跑），且语法/语义已被逐字取下，
+不需要再猜；验收可以是“同一条逻辑规则对三组地址给出引擎会给出的那一个策略”。
 
 
 ## 9. 已踩过的坑（避免重犯）
