@@ -34,7 +34,7 @@
 下面这份已按**当前源码逐处重校**一遍（r7 收尾那轮：数目仍是 7 个，但行号又漂了——`Tunnel::raw_fd` 370→**613**、`main.rs` 的 `tunnel.wait(10)` 238→**290**）。所以**以符号名为准，行号只是方便定位**；接手时请自己重跑，**并看候选行的上一行有没有 `#[cfg(unix)]`**：
 
 ```bash
-cd ShadowRocket/ShadowCore/core
+cd ShadowRocket/ShadowCore-Legacy/core
 grep -rn "RawFd\|libc::" src/ | grep -v "cfg(unix)"
 ```
 
@@ -165,7 +165,7 @@ ShadowRocket/
 有 `make` 时：
 
 ```bash
-cd ShadowRocket/ShadowCore/core
+cd ShadowRocket/ShadowCore-Legacy/core
 make test          # = lint（fmt --check + clippy -D warnings） + cargo test + smoke + tun + interop
 cargo build --release   # 应为 0 warning
 ```
@@ -176,7 +176,7 @@ cargo build --release   # 应为 0 warning
 没有 `make` 时，六条等价命令（**这就是 `make test` 的全部内容**）：
 
 ```bash
-cd ShadowRocket/ShadowCore/core
+cd ShadowRocket/ShadowCore-Legacy/core
 cargo fmt --check           # 期望：无输出（lint 的第一半）
 cargo clippy --all-targets -- -D warnings   # 期望：无 warning（lint 的第二半）
 cargo test                  # 期望：298 passed / 0 failed / 26 ignored（数字随测试增减而变）
@@ -196,7 +196,7 @@ python3 scripts/check_docs.py  # 期望：[docs] PASS（两份交接与代码互
 跑分（不需要 root）：
 
 ```bash
-cd ShadowRocket/ShadowCore
+cd ShadowRocket/ShadowCore-Legacy
 SIZE_MB=64 RUNS=3 bash scripts/bench.sh
 # 单格：SIZE_MB=64 RUNS=3 CONNS_LIST="16" CIPHER=aes-256-gcm bash scripts/bench.sh
 ```
@@ -451,7 +451,7 @@ sudo target/debug/shadowcore -config /path/to/config-with-tun-section
 ## 10. 接手第一步
 
 ```bash
-cd ShadowRocket/ShadowCore/core
+cd ShadowRocket/ShadowCore-Legacy/core
 make test          # 期望：cargo 298 passed / 0 failed / 26 ignored + smoke / tun / preflight / interop（13 段）全 ALL PASS
 cargo build --release   # 期望 0 warning（二进制现在 **7.46 MiB**：SQLite +1.74、quinn/tokio +0.93、aws-lc-rs +2.03）
 ```
@@ -476,7 +476,7 @@ cargo build --release   # 期望 0 warning（二进制现在 **7.46 MiB**：SQLi
 **交付前跑这三条并附上原始输出：**
 
 ```bash
-cd ShadowRocket/ShadowCore/core
+cd ShadowRocket/ShadowCore-Legacy/core
 make test                  # 四道门禁
 cargo build --release      # 0 warning
 cd .. && SIZE_MB=64 RUNS=3 bash scripts/bench.sh   # 三家对比（先看 uptime 确认机器是空的）

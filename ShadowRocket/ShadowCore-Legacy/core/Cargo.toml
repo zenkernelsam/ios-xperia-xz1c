@@ -1,8 +1,13 @@
 [package]
-name = "shadowcore"
+# Renamed from `shadowcore` on 2026-09-22 (the directory is `ShadowCore-Legacy` now). The *binary*
+# keeps the short name deliberately: every script, the bench rows and the other session's notes
+# refer to `target/{debug,release}/shadowcore`, and renaming the artifact would change all of them
+# for no gain in the thing the rename is about - which is that the *kernel* is a library the
+# platforms build on, not a single platform's program.
+name = "shadowcore-legacy"
 version = "0.2.0"
 edition = "2021"
-description = "ShadowCore v2 (Rust) - learning kernel; foundation-first"
+description = "ShadowCore-Legacy - a from-scratch Rust proxy kernel (logic-equivalent to the ShadowRocket PacketTunnel engine)"
 
 # Release build shape. Performance and size are acceptance dimensions here, so the
 # two settings that buy both are on: thin LTO lets the cipher/relay/buffer layers

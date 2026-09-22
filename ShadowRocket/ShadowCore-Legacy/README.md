@@ -1,4 +1,11 @@
-# ShadowCore
+# ShadowCore-Legacy
+
+> **2026-09-22 改名**：这个目录原来叫 `ShadowCore`，现在叫 `ShadowCore-Legacy`（Cargo 包名 `shadowcore-legacy`，
+> 二进制仍叫 `shadowcore`，所以 `scripts/` 里所有的 `target/{debug,release}/shadowcore` 都没变）。改名是
+> 为了把“平台”从内核里拆出去：现在的形状是**一个内核、多个平台/前端**（同 v2ray-core / Xray-core / sing-box / mihomo），
+> 已有的工作区 + 平台缝（`poller`、`tun/`）在 `SUPER_HANDOVER.md` §8b-45 里逐条对过账。
+> 并行会话的 Windows 树（`../ShadowCore-Windows`）不在本目录内，**本目录不改它**；它的文档里对
+> `../ShadowCore` 的只读引用需要它自己改成新名（这是它的作者自己的文件）。
 
 学习向、超快代理内核（自研）。基于对 ShadowRocket(PacketTunnel) 引擎的**架构级分析**从零实现，
 目标：**逻辑等价 + 线协议互通**，用于学习与跨平台移植研究。
