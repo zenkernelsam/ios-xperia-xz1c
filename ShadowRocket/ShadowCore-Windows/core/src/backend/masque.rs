@@ -933,7 +933,7 @@ impl H3Dev {
         }
         // Classify fresh peer uni streams by their leading type varint.
         while let Some(&id) = self.fresh_uni.front() {
-            let mut t = [0u8; 8];
+            let mut t = [0u8; 8192];
             match self.q.stream_read(id, &mut t) {
                 Ok(0) => {
                     self.fresh_uni.pop_front();
@@ -941,6 +941,7 @@ impl H3Dev {
                 Ok(n) => {
                     match h3::get_varint(&t[..n]) {
                         Some((typ, used)) if used <= n => {
+                            eprintln!("[masque] uni id={} typ={} n={}", u64::from(id), typ, n);
                             match typ {
                                 t if t == h3::STREAM_CONTROL => self.ctrl_stream = Some(id),
                                 t if t == h3::STREAM_QPACK_ENC => self.enc_stream = Some(id),
@@ -975,6 +976,7 @@ impl H3Dev {
                     match self.q.stream_read(id, &mut tmp) {
                         Ok(0) => break,
                         Ok(n) => {
+                            eprintln!("[masque] drain id={} n={}", u64::from(id), n);
                             if buf_is_ctrl {
                                 self.ctrl_buf.extend_from_slice(&tmp[..n]);
                             } else {
@@ -982,10 +984,16 @@ impl H3Dev {
                             }
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => break,
+                        Err(e) => {
+                            eprintln!("[masque] drain id={} err={e}", u64::from(id));
+                            break;
+                        }
                     }
                 }
             }
+        }
+        if !self.ctrl_buf.is_empty() {
+            eprintln!("[masque] ctrl_buf={}B {:02x?}", self.ctrl_buf.len(), &self.ctrl_buf[..self.ctrl_buf.len().min(24)]);
         }
         // QPACK encoder instructions feed the decoder's dynamic table.
         if !self.enc_buf.is_empty() {

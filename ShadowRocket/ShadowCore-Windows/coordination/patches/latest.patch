@@ -1,412 +1,48 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/core/scripts/interop/main.go b/ShadowRocket/ShadowCore-Windows/core/scripts/interop/main.go
-index 5974c2110b2ae6c32f46340337185e3b3bc5f632..cd300a402c10bc64c66781024b7007dd0fb6a02d 100644
---- a/ShadowRocket/ShadowCore-Windows/core/scripts/interop/main.go
-+++ b/ShadowRocket/ShadowCore-Windows/core/scripts/interop/main.go
-@@ -5215,7 +5215,7 @@ func mqCapsule(typ uint64, payload []byte) []byte {
- 
- // masquePumpTun reads netstack outbound packets and hands them to `emit`.
- func masquePumpTun(tun tunDevice, emit func(pkt []byte)) {
--	buf := make([][]byte{make([]byte, 2048)})
-+	buf := [][]byte{make([]byte, 2048)}
- 	sizes := make([]int, 1)
- 	for {
- 		n, err := tun.Read(buf, sizes, 0)
-@@ -5364,8 +5364,7 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
- 		if fl != nil {
- 			fl.Flush()
- 		}
--		fmt.Fprintf(os.Stderr, "masque h2: connect from %s
--", r.RemoteAddr)
-+		fmt.Fprintf(os.Stderr, "masque h2: connect from %s\n", r.RemoteAddr)
- 		done := make(chan struct{})
- 		// tun -> capsule(0, pkt) as DATA + flush.
- 		go func() {
-@@ -5387,8 +5386,7 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
- 					if typ == 0 {
- 						tundev.Write([][]byte{payload}, 0)
- 					} else if typ == 3 {
--						fmt.Fprintf(os.Stderr, "masque h2: route-advertisement %d bytes
--", len(payload))
-+						fmt.Fprintf(os.Stderr, "masque h2: route-advertisement %d bytes\n", len(payload))
- 					}
- 				})
- 			}
-@@ -5400,8 +5398,7 @@ func serveMasqueH2(port, ipCIDR, dnsName string) error {
- 	})
- 	srv := &http.Server{Handler: mux}
- 	http2.ConfigureServer(srv, &http2.Server{})
--	fmt.Printf("masque h2 peer listening tcp:%s ip=%s masque-spki=%s
--", port, ip, base64.StdEncoding.EncodeToString(spki))
-+	fmt.Printf("masque h2 peer listening tcp:%s ip=%s masque-spki=%s\n", port, ip, base64.StdEncoding.EncodeToString(spki))
- 	return srv.Serve(tlsLn)
- }
- 
 diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/masque.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/masque.rs
-index 56c8a127c22b8338bab94803d4cc5bfbee0536e3..5dbada00a3a5b269db0a2281ab95011e239a60d2 100644
+index 5dbada00a3a5b269db0a2281ab95011e239a60d2..2bf2a1e9ad428bb7fa51354a24b52780b7c9004e 100644
 --- a/ShadowRocket/ShadowCore-Windows/core/src/backend/masque.rs
 +++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/masque.rs
-@@ -928,6 +928,7 @@ impl H3Dev {
-             return Ok(());
-         }
-         while let Some(id) = self.q.accept_uni() {
-+            eprintln!("[masque] accepted uni stream id={}", u64::from(id));
-             self.fresh_uni.push_back(id);
+@@ -933,7 +933,7 @@ impl H3Dev {
          }
          // Classify fresh peer uni streams by their leading type varint.
-@@ -993,6 +994,7 @@ impl H3Dev {
+         while let Some(&id) = self.fresh_uni.front() {
+-            let mut t = [0u8; 8];
++            let mut t = [0u8; 8192];
+             match self.q.stream_read(id, &mut t) {
+                 Ok(0) => {
+                     self.fresh_uni.pop_front();
+@@ -941,6 +941,7 @@ impl H3Dev {
+                 Ok(n) => {
+                     match h3::get_varint(&t[..n]) {
+                         Some((typ, used)) if used <= n => {
++                            eprintln!("[masque] uni id={} typ={} n={}", u64::from(id), typ, n);
+                             match typ {
+                                 t if t == h3::STREAM_CONTROL => self.ctrl_stream = Some(id),
+                                 t if t == h3::STREAM_QPACK_ENC => self.enc_stream = Some(id),
+@@ -975,6 +976,7 @@ impl H3Dev {
+                     match self.q.stream_read(id, &mut tmp) {
+                         Ok(0) => break,
+                         Ok(n) => {
++                            eprintln!("[masque] drain id={} n={}", u64::from(id), n);
+                             if buf_is_ctrl {
+                                 self.ctrl_buf.extend_from_slice(&tmp[..n]);
+                             } else {
+@@ -982,11 +984,17 @@ impl H3Dev {
+                             }
+                         }
+                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+-                        Err(_) => break,
++                        Err(e) => {
++                            eprintln!("[masque] drain id={} err={e}", u64::from(id));
++                            break;
++                        }
+                     }
+                 }
+             }
          }
-         // Control stream frames: SETTINGS gates CONNECT submission.
-         while let Some((typ, payload)) = h3::pop_frame(&mut self.ctrl_buf) {
-+            eprintln!("[masque] ctrl frame typ={} len={}", typ, payload.len());
-             if typ == h3::FRAME_SETTINGS {
-                 self.settings_seen = true;
-                 let _ = h3::parse_settings(&payload);
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/masque/tests.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/masque/tests.rs
-index 88bfdd4ebb2dcd2410ddf173f8a23e1e8037549e..d260e89983cb756feffb5b8229a608f11b6ee50a 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/backend/masque/tests.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/masque/tests.rs
-@@ -449,3 +449,344 @@ fn der_int_minimal() {
-     assert_eq!(der_int_be(&[0x00, 0x7f]), vec![0x02, 0x01, 0x7f]);
-     assert_eq!(der_int_be(&[0x01]), vec![0x02, 0x01, 0x01]);
- }
-+
-+// ---------------------------------------------------------------------------
-+// Independent interop — quic-go http3 CONNECT-IP server + gVisor netstack
-+// (scripts/interop/main.go -masque / -masque-h2). Nothing shares our code.
-+// ---------------------------------------------------------------------------
-+
-+mod interop {
-+    use super::super::{new, Server};
-+    use std::io::{self, Read, Write};
-+    use std::time::{Duration, Instant as StdInstant};
-+
-+    fn b64(data: &[u8]) -> String {
-+        const T: &[u8] =
-+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-+        let mut out = String::new();
-+        for c in data.chunks(3) {
-+            let n = c.len();
-+            let v = (c[0] as u32) << 16
-+                | (if n > 1 { c[1] as u32 } else { 0 }) << 8
-+                | (if n > 2 { c[2] as u32 } else { 0 });
-+            out.push(T[(v >> 18) as usize & 63] as char);
-+            out.push(T[(v >> 12) as usize & 63] as char);
-+            out.push(if n > 1 { T[(v >> 6) as usize & 63] as char } else { '=' });
-+            out.push(if n > 2 { T[v as usize & 63] as char } else { '=' });
++        if !self.ctrl_buf.is_empty() {
++            eprintln!("[masque] ctrl_buf={}B {:02x?}", self.ctrl_buf.len(), &self.ctrl_buf[..self.ctrl_buf.len().min(24)]);
 +        }
-+        out
-+    }
-+
-+    /// The client's mandatory `privateKey` — a fresh Ed25519 PKCS8.
-+    fn client_key() -> String {
-+        let rng = ring::rand::SystemRandom::new();
-+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-+        b64(pkcs8.as_ref())
-+    }
-+
-+    fn srv() -> Server {
-+        let ep = std::env::var("SHADOWCORE_MASQUE_ENDPOINT")
-+            .expect("set SHADOWCORE_MASQUE_ENDPOINT=host:port (interop.sh does)");
-+        let (host, port) = ep.rsplit_once(':').expect("host:port");
-+        let mut s = Server::default();
-+        s.host = host.to_string();
-+        s.port = port.parse().expect("port");
-+        s.peer = "masque.test".into();
-+        s.private_key = client_key();
-+        s.public_key =
-+            std::env::var("SHADOWCORE_MASQUE_PIN").expect("set SHADOWCORE_MASQUE_PIN");
-+        s.dns = std::env::var("SHADOWCORE_MASQUE_DNS").unwrap_or_default();
-+        s
-+    }
-+
-+    fn srv_h2() -> Server {
-+        let ep = std::env::var("SHADOWCORE_MASQUE_H2_ENDPOINT")
-+            .expect("set SHADOWCORE_MASQUE_H2_ENDPOINT=host:port");
-+        let (host, port) = ep.rsplit_once(':').expect("host:port");
-+        let mut s = srv();
-+        s.h2 = true;
-+        s.host = host.to_string();
-+        s.port = port.parse().expect("port");
-+        s
-+    }
-+
-+    fn read_to_marker<S: Read>(mut s: S, marker: &[u8]) -> Vec<u8> {
-+        let deadline = StdInstant::now() + Duration::from_secs(20);
-+        let mut got = Vec::new();
-+        let mut buf = [0u8; 4096];
-+        while StdInstant::now() < deadline {
-+            match s.read(&mut buf) {
-+                Ok(0) => break,
-+                Ok(n) => {
-+                    got.extend_from_slice(&buf[..n]);
-+                    if got.windows(marker.len()).any(|w| w == marker) {
-+                        break;
-+                    }
-+                }
-+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-+                    std::thread::sleep(Duration::from_millis(5))
-+                }
-+                Err(e) => panic!("masque read: {e}"),
-+            }
-+        }
-+        got
-+    }
-+
-+    fn udp_echo(backend: &dyn crate::backend::Backend, target: &str) {
-+        let (thost, tport) = target.split_once(':').expect("host:port");
-+        assert!(backend.udp_capable());
-+        let mut chan = backend
-+            .dial_udp(thost, tport.parse().expect("port"), 1, false)
-+            .expect("dial_udp");
-+        const MSG: &[u8] = b"SHADOWCORE-MASQUE-DGRAM";
-+        chan.send(MSG).expect("send");
-+        let deadline = StdInstant::now() + Duration::from_secs(25);
-+        let mut resend = StdInstant::now() + Duration::from_millis(800);
-+        let mut buf = [0u8; 2048];
-+        loop {
-+            match chan.recv(&mut buf) {
-+                Ok(n) => {
-+                    assert_eq!(&buf[..n], MSG);
-+                    break;
-+                }
-+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-+                    assert!(StdInstant::now() < deadline, "no datagram by deadline");
-+                    if StdInstant::now() > resend {
-+                        let _ = chan.send(MSG);
-+                        resend = StdInstant::now() + Duration::from_millis(800);
-+                    }
-+                    std::thread::sleep(Duration::from_millis(15));
-+                }
-+                Err(e) => panic!("masque udp recv: {e}"),
-+            }
-+        }
-+    }
-+
-+    /// H3 extended CONNECT -> datagrams -> TCP through netstack.
-+    #[test]
-+    #[ignore = "needs the quic-go peer: scripts/interop.sh"]
-+    fn masque_h3_tcp() {
-+        let s = srv();
-+        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-+            .unwrap_or_else(|_| "10.66.0.1:80".into());
-+        let backend = new(&s).expect("backend");
-+        let mut conn = backend.dial(&target).expect("dial through tunnel");
-+        conn.write_all(b"GET / HTTP/1.1\r\nHost: masque.test\r\nConnection: close\r\n\r\n")
-+            .expect("write");
-+        conn.flush().expect("flush");
-+        let got = read_to_marker(conn.as_mut(), b"SHADOWCORE-ORIGIN-OK");
-+        assert!(
-+            got.windows(20).any(|w| w == b"SHADOWCORE-ORIGIN-OK"),
-+            "missing marker in {got:?}"
-+        );
-+    }
-+
-+    /// H3 datagrams carrying UDP packets.
-+    #[test]
-+    #[ignore = "needs the quic-go peer: scripts/interop.sh"]
-+    fn masque_h3_udp() {
-+        let s = srv();
-+        let backend = new(&s).expect("backend");
-+        let target = std::env::var("SHADOWCORE_MASQUE_UDP_TARGET")
-+            .unwrap_or_else(|_| "10.66.0.1:15353".into());
-+        udp_echo(backend.as_ref(), &target);
-+    }
-+
-+    /// DNS through the tunnel resolves the peer-side responder's name.
-+    #[test]
-+    #[ignore = "needs the quic-go peer: scripts/interop.sh"]
-+    fn masque_h3_dns() {
-+        let s = srv();
-+        let name = std::env::var("SHADOWCORE_MASQUE_DNS_NAME")
-+            .unwrap_or_else(|_| "dns.test".into());
-+        let backend = new(&s).expect("backend");
-+        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-+            .unwrap_or_else(|_| "10.66.0.1:80".into());
-+        let host = target.split(':').next().unwrap().to_string();
-+        // dial by name -> resolve via tunnel dns -> TCP
-+        let _ = host;
-+        let mut conn = backend
-+            .dial(&format!("{name}:80"))
-+            .expect("dial by dns name through tunnel");
-+        conn.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-+            .expect("write");
-+        conn.flush().expect("flush");
-+        let got = read_to_marker(conn.as_mut(), b"SHADOWCORE-ORIGIN-OK");
-+        assert!(got.windows(20).any(|w| w == b"SHADOWCORE-ORIGIN-OK"));
-+    }
-+
-+    /// 8 MiB ramp through H3 datagrams — byte-verified and timed.
-+    #[test]
-+    #[ignore = "needs the quic-go peer: scripts/interop.sh"]
-+    fn masque_h3_perf() {
-+        let s = srv();
-+        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-+            .unwrap_or_else(|_| "10.66.0.1:80".into());
-+        let backend = new(&s).expect("backend");
-+        let start = StdInstant::now();
-+        let mut conn = backend.dial(&target).expect("dial");
-+        let dial_ms = start.elapsed().as_millis();
-+        conn.write_all(b"GET /big HTTP/1.1\r\nHost: masque.test\r\nConnection: close\r\n\r\n")
-+            .expect("write");
-+        conn.flush().expect("flush");
-+        let deadline = StdInstant::now() + Duration::from_secs(120);
-+        let mut body = Vec::new();
-+        let mut buf = [0u8; 65536];
-+        let mut header_end = None;
-+        while StdInstant::now() < deadline && body.len() < 8 * 1024 * 1024 + 4096 {
-+            match conn.read(&mut buf) {
-+                Ok(0) => break,
-+                Ok(n) => {
-+                    body.extend_from_slice(&buf[..n]);
-+                    if header_end.is_none() {
-+                        header_end = body
-+                            .windows(4)
-+                            .position(|w| w == b"\r\n\r\n")
-+                            .map(|i| i + 4);
-+                    }
-+                }
-+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-+                    std::thread::sleep(Duration::from_millis(2))
-+                }
-+                Err(e) => panic!("masque perf read: {e}"),
-+            }
-+        }
-+        let he = header_end.expect("headers");
-+        let data = &body[he..];
-+        let secs = start.elapsed().as_secs_f64();
-+        let ramp_ok = data.len() >= 8 * 1024 * 1024
-+            && data[..8 * 1024 * 1024]
-+                .chunks(251)
-+                .enumerate()
-+                .all(|(i, c)| {
-+                    c.iter()
-+                        .enumerate()
-+                        .all(|(j, &b)| b == ((i * 251 + j) % 251) as u8)
-+                });
-+        eprintln!(
-+            "masque h3 perf: {} bytes in {:.2}s ({:.2} MB/s, dial {}ms, ramp_ok={})",
-+            data.len().min(8 * 1024 * 1024),
-+            secs,
-+            data.len().min(8 * 1024 * 1024) as f64 / 1e6 / secs,
-+            dial_ms,
-+            ramp_ok
-+        );
-+        assert!(ramp_ok, "ramp mismatch ({} bytes)", data.len());
-+    }
-+
-+    /// A wrong SPKI pin must fail the QUIC handshake — `EVP_PKEY_eq` gate.
-+    #[test]
-+    #[ignore = "needs the quic-go peer: scripts/interop.sh"]
-+    fn masque_h3_bad_pin() {
-+        let mut s = srv();
-+        s.public_key = b64(&[0x30u8; 91]); // valid b64, wrong SPKI
-+        let backend = new(&s).expect("backend");
-+        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-+            .unwrap_or_else(|_| "10.66.0.1:80".into());
-+        assert!(backend.dial(&target).is_err(), "bad pin must not connect");
-+    }
-+
-+    /// A dead UDP endpoint must fail the handshake.
-+    #[test]
-+    #[ignore = "needs nothing listening on the dead endpoint"]
-+    fn masque_h3_dead_endpoint() {
-+        let mut s = srv();
-+        s.port = 9;
-+        s.public_key = String::new();
-+        s.allow_insecure = true;
-+        let backend = new(&s).expect("backend");
-+        assert!(
-+            backend.dial("10.66.0.1:80").is_err(),
-+            "dead endpoint must fail"
-+        );
-+    }
-+
-+    /// H2 fallback — CONNECT + cf-connect-proto, capsules in DATA frames.
-+    #[test]
-+    #[ignore = "needs the h2 peer: scripts/interop.sh"]
-+    fn masque_h2_tcp() {
-+        let s = srv_h2();
-+        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-+            .unwrap_or_else(|_| "10.66.0.1:80".into());
-+        let backend = new(&s).expect("backend");
-+        let mut conn = backend.dial(&target).expect("dial through h2 tunnel");
-+        conn.write_all(b"GET / HTTP/1.1\r\nHost: masque.test\r\nConnection: close\r\n\r\n")
-+            .expect("write");
-+        conn.flush().expect("flush");
-+        let got = read_to_marker(conn.as_mut(), b"SHADOWCORE-ORIGIN-OK");
-+        assert!(
-+            got.windows(20).any(|w| w == b"SHADOWCORE-ORIGIN-OK"),
-+            "missing marker in {got:?}"
-+        );
-+    }
-+
-+    /// H2 capsule(0) carries UDP packets.
-+    #[test]
-+    #[ignore = "needs the h2 peer: scripts/interop.sh"]
-+    fn masque_h2_udp() {
-+        let s = srv_h2();
-+        let backend = new(&s).expect("backend");
-+        let target = std::env::var("SHADOWCORE_MASQUE_UDP_TARGET")
-+            .unwrap_or_else(|_| "10.66.0.1:15353".into());
-+        udp_echo(backend.as_ref(), &target);
-+    }
-+
-+    /// 8 MiB ramp through H2 capsules — byte-verified and timed.
-+    #[test]
-+    #[ignore = "needs the h2 peer: scripts/interop.sh"]
-+    fn masque_h2_perf() {
-+        let s = srv_h2();
-+        let target = std::env::var("SHADOWCORE_MASQUE_TARGET")
-+            .unwrap_or_else(|_| "10.66.0.1:80".into());
-+        let backend = new(&s).expect("backend");
-+        let start = StdInstant::now();
-+        let mut conn = backend.dial(&target).expect("dial");
-+        let dial_ms = start.elapsed().as_millis();
-+        conn.write_all(b"GET /big HTTP/1.1\r\nHost: masque.test\r\nConnection: close\r\n\r\n")
-+            .expect("write");
-+        conn.flush().expect("flush");
-+        let deadline = StdInstant::now() + Duration::from_secs(120);
-+        let mut body = Vec::new();
-+        let mut buf = [0u8; 65536];
-+        let mut header_end = None;
-+        while StdInstant::now() < deadline && body.len() < 8 * 1024 * 1024 + 4096 {
-+            match conn.read(&mut buf) {
-+                Ok(0) => break,
-+                Ok(n) => {
-+                    body.extend_from_slice(&buf[..n]);
-+                    if header_end.is_none() {
-+                        header_end = body
-+                            .windows(4)
-+                            .position(|w| w == b"\r\n\r\n")
-+                            .map(|i| i + 4);
-+                    }
-+                }
-+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-+                    std::thread::sleep(Duration::from_millis(2))
-+                }
-+                Err(e) => panic!("masque h2 perf read: {e}"),
-+            }
-+        }
-+        let he = header_end.expect("headers");
-+        let data = &body[he..];
-+        let secs = start.elapsed().as_secs_f64();
-+        let ramp_ok = data.len() >= 8 * 1024 * 1024
-+            && data[..8 * 1024 * 1024]
-+                .chunks(251)
-+                .enumerate()
-+                .all(|(i, c)| {
-+                    c.iter()
-+                        .enumerate()
-+                        .all(|(j, &b)| b == ((i * 251 + j) % 251) as u8)
-+                });
-+        eprintln!(
-+            "masque h2 perf: {} bytes in {:.2}s ({:.2} MB/s, dial {}ms, ramp_ok={})",
-+            data.len().min(8 * 1024 * 1024),
-+            secs,
-+            data.len().min(8 * 1024 * 1024) as f64 / 1e6 / secs,
-+            dial_ms,
-+            ramp_ok
-+        );
-+        assert!(ramp_ok, "ramp mismatch ({} bytes)", data.len());
-+    }
-+}
+         // QPACK encoder instructions feed the decoder's dynamic table.
+         if !self.enc_buf.is_empty() {
+             let used = self.qpack.feed_encoder(&self.enc_buf).unwrap_or(0);
