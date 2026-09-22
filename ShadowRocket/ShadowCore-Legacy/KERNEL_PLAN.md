@@ -218,9 +218,12 @@
   ✅ `isSingleMode`/`isPoolMode` 已落地为 `mux_pool::Mode`（2026-09-22，引擎取证：
   `-[DLWMuxSessionGroup addSession:]` 里的 `setObject:forKey:tail:_isPoolMode`、`bringSessionToHead:`、
   以及 `isSingleMode` 下只看 `_session` 不入 map）：`Single` = 一条会话；`Group{pool}` 决定新会话装尾
-  （池：先挑最旧）还是装头（否则：先挑最新），用完 `prefer()` 提到队首。**仍未做**：
-  `startIdleCleanupWithQueue:` / `removeIdleSessionsBefore:` 的空闲清理（需会话的 last-used 时间戳）
-  与 HTTP/2 版同一管理器。
+  （池：先挑最旧）还是装头（否则：先挑最新），用完 `prefer()` 提到队首。**空闲清理也已落地**：
+  `IdleOptions` + `set_idle_option`（引擎的 `"检查间隔,超时,保底"` 串与其自身归一化）+ `observe()`
+  打空闲戳 + `perform_idle_cleanup(now)` / `remove_idle_before(cutoff)`（判据即引擎的
+  `total == 0 && 0 < idleSince <= cutoff`）。**仍未做**：`DLWDispatchTimer` 那个定时线程（现在靠调用方
+  按 `check` 间隔调 `perform_idle_cleanup`，故比引擎最多晚一个间隔）、`minIdleSession` 的消费处（语料里
+  `performIdleCleanup` 与 `removeIdleSessionsBefore:` 都不读它，读它的地方没找到）、与 HTTP/2 版管理器。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

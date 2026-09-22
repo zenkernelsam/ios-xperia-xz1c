@@ -284,6 +284,10 @@ pub struct Session {
     local_next: Mutex<u32>,
     driver: Mutex<Option<JoinHandle<()>>>,
     finished: Arc<AtomicBool>,
+    /// When this session was first seen with no streams on it, which is `-[DLWMuxSession idleSince]`
+    /// as a poller can see it: the sweep stamps it and a stream opening clears it. `None` covers both
+    /// of the engine's non-idle cases - it has streams, or nobody has said it is idle.
+    idle_since: Mutex<Option<Instant>>,
 }
 
 /// One server's group policy, which is the engine's `isSingleMode`/`isPoolMode` pair.
@@ -300,6 +304,68 @@ pub enum Mode {
     Group { pool: bool },
 }
 
+/// The group's idle policy: the engine's `idleCheckInterval`, `idleSessionTimeout` and
+/// `minIdleSession`, which arrive as one comma-separated string in
+/// `-[DLWMuxSessionGroup setIdleOptionWithString:]` (the place a `keepalive`-derived option lands).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdleOptions {
+    /// How often the group looks. Zero means nobody has told it to, and there is no timer here to run.
+    pub check: Duration,
+    /// How long a session with nothing on it is kept.
+    pub timeout: Duration,
+    /// Parsed and kept, but **nothing here applies it**: the corpus has both `performIdleCleanup` and
+    /// `removeIdleSessionsBefore:` ignore it, and the place that reads it was not found.
+    pub min_idle: usize,
+}
+
+impl IdleOptions {
+    /// Nothing to do: no option string has been set, so there is no policy. (The engine would have
+    /// drawn a random interval by now - see [`IdleOptions::parse`] - because it always runs a timer.)
+    pub const OFF: IdleOptions = IdleOptions {
+        check: Duration::from_secs(0),
+        timeout: Duration::from_secs(0),
+        min_idle: 0,
+    };
+
+    /// Read the engine's `"check,timeout,min"` string with the engine's own normalisation: a check
+    /// under five seconds becomes a random fifteen to twenty-nine, the timeout falls back to the
+    /// check, and the floor to one.
+    pub fn parse(option: &str) -> IdleOptions {
+        let mut parts = option.split(',');
+        let field = |part: Option<&str>| {
+            part.and_then(|value| value.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+        };
+        let check = field(parts.next());
+        let timeout = field(parts.next());
+        let min_idle = field(parts.next());
+        let check = if check < 5 {
+            Duration::from_secs(15 + rand_below(15))
+        } else {
+            Duration::from_secs(check as u64)
+        };
+        let timeout = if timeout < 5 {
+            check
+        } else {
+            Duration::from_secs(timeout as u64)
+        };
+        IdleOptions {
+            check,
+            timeout,
+            min_idle: if min_idle <= 0 { 1 } else { min_idle as usize },
+        }
+    }
+}
+
+/// `arc4random_uniform`, which is what the engine draws its default check interval with.
+fn rand_below(n: u64) -> u64 {
+    let mut bytes = [0u8; 8];
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => u64::from_le_bytes(bytes) % n,
+        Err(_) => 0,
+    }
+}
+
 /// One engine for one server: the stream-id counter and the sessions that can be reused.
 pub struct Pool {
     /// Which server this pool belongs to - the group's key, which is `server.uuid` in the engine.
@@ -314,6 +380,8 @@ pub struct Pool {
     /// limit, which is what a group without a reuse policy has.
     max_reuse: u32,
     mode: Mode,
+    /// The idle policy, in a lock because it is set on a pool that is already shared.
+    idle: Mutex<IdleOptions>,
 }
 
 impl Pool {
@@ -334,6 +402,7 @@ impl Pool {
             sessions: Mutex::new(Vec::new()),
             max_reuse,
             mode,
+            idle: Mutex::new(IdleOptions::OFF),
         }
     }
 
@@ -419,6 +488,53 @@ impl Pool {
             }
             None => false,
         }
+    }
+
+    /// The group's idle policy.
+    pub fn idle_options(&self) -> IdleOptions {
+        *self.idle.lock().expect("the idle options")
+    }
+
+    /// Set it from the engine's option string, which is `-setIdleOptionWithString:`.
+    pub fn set_idle_option(&self, option: &str) {
+        *self.idle.lock().expect("the idle options") = IdleOptions::parse(option);
+    }
+
+    /// The group's own cleanup, `-[DLWMuxSessionGroup performIdleCleanup]`: note what has streams,
+    /// then take what has been idle past the timeout. A group with no policy does nothing, which is
+    /// where a pool with no timer sits.
+    pub fn perform_idle_cleanup(&self, now: Instant) -> usize {
+        let options = self.idle_options();
+        if options.check.is_zero() {
+            return 0;
+        }
+        for session in self.sessions.lock().expect("the sessions").iter() {
+            session.observe(now);
+        }
+        let cutoff = now.checked_sub(options.timeout).unwrap_or(now);
+        self.remove_idle_before(cutoff)
+    }
+
+    /// Remove the sessions that have been idle since at or before `cutoff`, which is
+    /// `-[DLWMuxSessionGroup removeIdleSessionsBefore:]`: one slot in single mode, the whole order
+    /// otherwise, and the engine's own predicate - a session with streams, or one nobody has said is
+    /// idle, is left alone.
+    pub fn remove_idle_before(&self, cutoff: Instant) -> usize {
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().expect("the sessions").clone();
+        let mut removed = 0;
+        for session in sessions {
+            if !session.idle_since().is_some_and(|since| since <= cutoff) {
+                continue;
+            }
+            session.close();
+            if self.forget(&session) {
+                removed += 1;
+            }
+            if self.mode == Mode::Single {
+                break;
+            }
+        }
+        removed
     }
 
     /// The order the group would try its sessions in, for a test that needs to see it - the engine's
@@ -511,6 +627,7 @@ impl Session {
             local_next: Mutex::new(1),
             driver: Mutex::new(None),
             finished: Arc::new(AtomicBool::new(false)),
+            idle_since: Mutex::new(None),
         });
         let me = Arc::clone(&session);
         let handle = std::thread::Builder::new()
@@ -561,6 +678,26 @@ impl Session {
     /// How many streams are running, which is what a reuse limit is about.
     pub fn stream_count(&self) -> u32 {
         self.streams.lock().expect("the streams").len() as u32
+    }
+
+    /// The moment this session became idle, which is `-[DLWMuxSession idleSince]`: `Some` only between
+    /// being seen empty and either a stream opening or a sweep taking it. `None` is the engine's
+    /// `idleSince <= 0`, and it is why a session nobody has looked at is never cleaned up.
+    pub fn idle_since(&self) -> Option<Instant> {
+        *self.idle_since.lock().expect("the idle stamp")
+    }
+
+    /// Take note of whether this session has streams, which is what starts and stops its idle clock.
+    /// The engine stamps `idleSince` at the session's own stream transition; a group that polls (its
+    /// cleanup *is* a timer, `-[DLWMuxSessionGroup performIdleCleanup]`) sees the same thing one check
+    /// interval later, so a session goes at most one interval after the engine would have taken it.
+    fn observe(&self, now: Instant) {
+        let mut stamp = self.idle_since.lock().expect("the idle stamp");
+        if self.stream_count() == 0 {
+            stamp.get_or_insert(now);
+        } else {
+            *stamp = None;
+        }
     }
 
     /// Whether the driver has given up: the peer went away, or the session was idle with nothing on it.
@@ -1370,6 +1507,59 @@ mod tests {
             client.queued_bytes() <= QUEUE_LIMIT + MAX_PAYLOAD,
             "and the session stayed inside the window it applies to the peer"
         );
+    }
+
+    /// The idle policy as the engine states it: the option string's three numbers with the engine's own
+    /// normalisation, and a sweep that takes a session only once something has said it *is* idle and
+    /// that was longer ago than the timeout.
+    #[test]
+    fn an_idle_session_goes_only_once_a_sweep_has_seen_it_idle_past_the_timeout() {
+        let (a, b) = sessions();
+        let pool = Pool::with_mode("a node", Mode::Group { pool: true }, 0);
+        pool.admit(Arc::clone(&a));
+        pool.admit(Arc::clone(&b));
+
+        // No policy: a pool nobody gave an option string to does nothing.
+        let now = Instant::now();
+        assert_eq!(pool.perform_idle_cleanup(now), 0);
+        assert_eq!(pool.live_sessions(), 2);
+
+        // The engine's string, and the engine's normalisation of it.
+        pool.set_idle_option("10,600,2");
+        let options = pool.idle_options();
+        assert_eq!(options.check, Duration::from_secs(10));
+        assert_eq!(options.timeout, Duration::from_secs(600));
+        assert_eq!(options.min_idle, 2);
+        // The short ends of the same string are replaced rather than believed.
+        let short = IdleOptions::parse("1,0,0");
+        assert!(short.check >= Duration::from_secs(15) && short.check < Duration::from_secs(30));
+        assert_eq!(short.timeout, short.check, "the timeout falls back");
+        assert_eq!(short.min_idle, 1);
+
+        // A session nobody has said is idle is not a candidate even with a cutoff in the future - the
+        // engine's `idleSince <= 0` branch, and the sweep is what stamps them.
+        assert_eq!(pool.remove_idle_before(now + Duration::from_secs(3600)), 0);
+        assert_eq!(
+            pool.perform_idle_cleanup(now),
+            0,
+            "600 seconds have not passed"
+        );
+        assert_eq!(pool.live_sessions(), 2);
+
+        // Once they have, each goes, and only once.
+        assert_eq!(pool.perform_idle_cleanup(now + Duration::from_secs(700)), 2);
+        assert_eq!(pool.live_sessions(), 0);
+
+        // Single mode has one slot, and the sweep takes it the same way.
+        let single = Pool::with_mode("a node", Mode::Single, 0);
+        single.set_idle_option("10,600,1");
+        single.admit(a);
+        assert_eq!(single.perform_idle_cleanup(now), 0);
+        assert_eq!(
+            single.perform_idle_cleanup(now + Duration::from_secs(700)),
+            1
+        );
+        assert_eq!(single.live_sessions(), 0);
     }
 
     /// The engine's `isPoolMode` decides *where a session that was just made goes*, and
