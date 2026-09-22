@@ -48,8 +48,8 @@
 //! the transfer starts.
 
 use crate::io_util::{Relay, Stream};
+use crate::poller::{self, PollFd};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -231,11 +231,11 @@ fn drain(relay: &mut Relay) -> bool {
 
 /// Adopt what is queued, move what `poll` reported ready, then wait again.
 fn worker(queue: Arc<Mutex<Vec<Relay>>>, pending: Arc<AtomicUsize>, wake: UnixStream) {
-    let wake_fd = wake.as_raw_fd();
+    let wake_fd = poller::socket(&wake);
     let mut relays: Vec<Relay> = Vec::new();
     // Reused across passes: the whole point of a shared loop is that these
     // allocations happen once per worker rather than once per connection.
-    let mut fds: Vec<libc::pollfd> = Vec::new();
+    let mut fds: Vec<PollFd> = Vec::new();
     // Relays `poll` flagged, to be advanced next pass. The indices stay valid
     // because nothing is removed between the poll that produced them and the
     // pass that consumes them.
@@ -291,11 +291,7 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, pending: Arc<AtomicUsize>, wake: UnixSt
         // which is what lets the poll results be read back per relay.
         loop {
             fds.clear();
-            fds.push(libc::pollfd {
-                fd: wake_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
+            fds.push(PollFd::new(wake_fd, poller::POLLIN));
             let mut stuck = None;
             for (k, r) in relays.iter_mut().enumerate() {
                 if !r.poll_set(&mut fds) {
@@ -323,12 +319,12 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, pending: Arc<AtomicUsize>, wake: UnixSt
         } else {
             1000
         };
-        let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
-        // Read the errno immediately: any later call would overwrite it.
-        let err = if ret < 0 {
-            Some(io::Error::last_os_error())
-        } else {
-            None
+        let waited = poller::poll(&mut fds, timeout);
+        // The errno is read immediately rather than through the Result: any later call would
+        // overwrite it.
+        let (ret, err) = match waited {
+            Ok(n) => (n as i64, None),
+            Err(e) => (-1i64, Some(e)),
         };
 
         ready.clear();
@@ -385,6 +381,8 @@ mod tests {
     use super::*;
     use crate::io_util::{poll_pipe, TcpStreamBox};
     use std::net::{Shutdown, TcpListener, TcpStream};
+    // The stand-in stream below reports its descriptor, which only the test needs.
+    use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
     /// The switch's polarity, pinned.

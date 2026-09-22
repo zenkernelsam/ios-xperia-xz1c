@@ -50,6 +50,7 @@ pub mod mux;
 pub mod mux_pool;
 pub mod mux_session;
 pub mod net;
+pub mod poller;
 pub mod queue;
 pub mod quic;
 #[cfg(unix)]

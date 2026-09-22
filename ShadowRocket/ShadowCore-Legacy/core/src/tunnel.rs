@@ -32,6 +32,7 @@ use crate::fakeip::{Derived, FakeIp};
 use crate::group::{Group, Measured};
 use crate::io_util::Stream;
 use crate::net::Net;
+use crate::poller::{self, PollFd};
 use crate::stream::Stream as StreamFsm;
 use crate::tun::TunDevice;
 use crate::udp_entry::{Entry, SharedEntry};
@@ -699,32 +700,24 @@ impl<D: TunDevice> Tunnel<D> {
     /// author's engine keeps one poll set per component, and this is the same
     /// idea: the descriptor is ready exactly when a flow has something to move.
     #[cfg(unix)]
-    pub fn poll_set(&self) -> Vec<libc::pollfd> {
+    pub fn poll_set(&self) -> Vec<PollFd> {
         let mut fds = Vec::with_capacity(1 + self.flows.len());
         if let Some(fd) = self.net.raw_fd() {
-            fds.push(libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
+            fds.push(PollFd::new(fd, poller::POLLIN));
         }
         for flow in &self.flows {
             if let Some(fd) = flow.remote.raw_fd() {
-                let mut events: libc::c_short = 0;
+                let mut events: i16 = 0;
                 if !flow.remote_eof {
-                    events |= libc::POLLIN;
+                    events |= poller::POLLIN;
                 }
                 // Writable is worth waiting for only when we owe the far side
                 // bytes; otherwise a nearly always-writable socket spins.
                 if flow.to_client_off < flow.to_client.len() || flow.remote.wants_write() {
-                    events |= libc::POLLOUT;
+                    events |= poller::POLLOUT;
                 }
                 if events != 0 {
-                    fds.push(libc::pollfd {
-                        fd,
-                        events,
-                        revents: 0,
-                    });
+                    fds.push(PollFd::new(fd, events));
                 }
             }
         }
@@ -743,9 +736,7 @@ impl<D: TunDevice> Tunnel<D> {
             return;
         }
         // A failure here only means the loop runs once more; it is not fatal.
-        unsafe {
-            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, max_ms);
-        }
+        let _ = poller::poll(&mut fds, max_ms);
     }
 
     /// Flows currently being relayed.
@@ -1291,7 +1282,7 @@ mod tests {
         }
         let set = tunnel.poll_set();
         assert!(
-            set.iter().any(|p| p.events & libc::POLLIN != 0),
+            set.iter().any(|p| p.events & poller::POLLIN != 0),
             "the flow's descriptor is missing: {set:?}"
         );
 

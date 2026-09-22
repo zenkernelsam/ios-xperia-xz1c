@@ -35,6 +35,7 @@
 //! socket-shaped object per stream, over a shared session), and it is why this module has a thread in it.
 
 use crate::io_util::Stream;
+use crate::poller::{self, PollFd};
 use crate::xudp::{self, Frame, Status, NETWORK_TCP, NETWORK_UDP};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -618,8 +619,8 @@ impl Session {
         if fds.is_empty() {
             return false;
         }
-        let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
-        if ret <= 0 {
+        let ret = poller::poll(&mut fds, wait);
+        if ret.unwrap_or(0) == 0 {
             return false;
         }
         let mut moved = false;
@@ -671,7 +672,7 @@ impl Session {
     }
 
     /// The descriptors this session waits on, and what each one is for.
-    fn poll_set(&self) -> (Vec<libc::pollfd>, Vec<Role>) {
+    fn poll_set(&self) -> (Vec<PollFd>, Vec<Role>) {
         let queued = {
             let send = self.shared.send.lock().expect("the send side");
             !send.out.is_empty() || !send.running
@@ -682,11 +683,10 @@ impl Session {
         let backed_up = self.backlog() >= QUEUE_LIMIT;
         let mut fds = Vec::with_capacity(self.stream_count() as usize + 2);
         let mut roles = Vec::with_capacity(fds.capacity());
-        fds.push(libc::pollfd {
-            fd: self.shared.wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
+        fds.push(PollFd::new(
+            poller::socket(&self.shared.wake),
+            poller::POLLIN,
+        ));
         roles.push(Role::Wake);
         // A connection that has failed is not waited on at all, which is what ends the session rather
         // than leaving it polling a dead descriptor.
@@ -698,15 +698,11 @@ impl Session {
             .outer
             .raw_fd()
         {
-            let mut events = if queued { libc::POLLOUT } else { 0 };
+            let mut events = if queued { poller::POLLOUT } else { 0 };
             if !backed_up {
-                events |= libc::POLLIN;
+                events |= poller::POLLIN;
             }
-            fds.push(libc::pollfd {
-                fd,
-                events,
-                revents: 0,
-            });
+            fds.push(PollFd::new(fd, events));
             roles.push(Role::Outer);
         }
         let streams = self.streams.lock().expect("the streams");
@@ -719,12 +715,11 @@ impl Session {
             if !readable && !writable {
                 continue;
             }
-            fds.push(libc::pollfd {
-                fd: state.mine.as_raw_fd(),
-                events: (if readable { libc::POLLIN } else { 0 })
-                    | if writable { libc::POLLOUT } else { 0 },
-                revents: 0,
-            });
+            fds.push(PollFd::new(
+                poller::socket(&state.mine),
+                (if readable { poller::POLLIN } else { 0 })
+                    | if writable { poller::POLLOUT } else { 0 },
+            ));
             roles.push(Role::App(*id));
         }
         (fds, roles)

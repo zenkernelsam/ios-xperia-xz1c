@@ -72,6 +72,13 @@ kcp = { version = "0.6.0", default-features = false }
 snap = "1.1.2"
 crc = "3.4.0"
 
+# The readiness seam (`src/poller.rs`) is one file for every platform, so the windows half of it
+# names the Winsock and Threading APIs directly. The same dependency, version and feature list as
+# the Windows tree's copy of that file, which is what keeps the two files identical; a target that
+# is not windows never builds it.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Security"] }
+
 [dev-dependencies]
 # The DoQ test needs a QUIC server and therefore a certificate. Minting one at run time keeps a
 # private key out of the repository, and this is test-only so it costs the shipping binary nothing.

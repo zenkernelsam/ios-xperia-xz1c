@@ -1,0 +1,484 @@
+//! Readiness, with the socket handle and the event bits chosen by the OS.
+//!
+//! This is the platform seam for "wait until one of these handles is ready": the rest of the
+//! kernel says `poller::PollFd` / `poller::poll` and stops caring whether the handle is a Unix fd
+//! or a Windows `SOCKET`, which is pointer-sized and must not be truncated to an `i32`. Everything
+//! that waits - the per-connection relay (`io_util::poll_pipe`), the shared pool (`relay_pool`) and
+//! the TUN loop (`tunnel`) - goes through here, so a port changes this file rather than those.
+//!
+//! It is deliberately **byte-identical to the Windows tree's copy**
+//! (`../ShadowCore-Windows/core/src/poller.rs`): that tree grew this seam first, and the two copies
+//! being the same file is what makes "one core, two platforms" a merge rather than a rewrite. The
+//! unix half is the one exercised in *this* tree; the windows half (including `DeviceWait`, which
+//! waits on a Winsock socket set and a Wintun event together) is that tree's.
+
+use std::io;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+pub type Socket = std::os::fd::RawFd;
+#[cfg(windows)]
+pub type Socket = windows_sys::Win32::Networking::WinSock::SOCKET;
+
+#[cfg(unix)]
+pub use libc::{POLLIN, POLLNVAL, POLLOUT};
+#[cfg(windows)]
+pub use windows_sys::Win32::Networking::WinSock::{POLLIN, POLLNVAL, POLLOUT};
+
+#[cfg(unix)]
+pub const INVALID_SOCKET: Socket = -1;
+#[cfg(windows)]
+pub const INVALID_SOCKET: Socket = windows_sys::Win32::Networking::WinSock::INVALID_SOCKET;
+
+/// ABI-compatible with pollfd on Unix and WSAPOLLFD on Windows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PollFd {
+    pub fd: Socket,
+    pub events: i16,
+    pub revents: i16,
+}
+
+impl PollFd {
+    pub fn new(fd: Socket, events: i16) -> Self {
+        Self {
+            // A completed read half must not wake the loop forever on HUP.
+            fd: if events == 0 { INVALID_SOCKET } else { fd },
+            events,
+            revents: 0,
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn socket(s: &impl std::os::fd::AsRawFd) -> Socket {
+    s.as_raw_fd()
+}
+
+#[cfg(windows)]
+pub fn socket(s: &impl std::os::windows::io::AsRawSocket) -> Socket {
+    s.as_raw_socket() as Socket
+}
+
+/// Wait without allocating. EINTR retries against the original deadline.
+pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
+    if fds.is_empty() {
+        if timeout_ms < 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+        return Ok(0);
+    }
+    let start = Instant::now();
+    let mut remaining = timeout_ms;
+    loop {
+        #[cfg(unix)]
+        let n = unsafe {
+            libc::poll(
+                fds.as_mut_ptr().cast(),
+                fds.len() as libc::nfds_t,
+                remaining,
+            )
+        };
+        #[cfg(windows)]
+        let n = unsafe {
+            windows_sys::Win32::Networking::WinSock::WSAPoll(
+                fds.as_mut_ptr().cast(),
+                fds.len()
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidInput)?,
+                remaining,
+            )
+        };
+        if n >= 0 {
+            // A slot with no interest is a placeholder (PollFd::new stores
+            // INVALID_SOCKET in it). WSAPoll reports POLLNVAL on that handle
+            // where poll() skips a negative fd and reports nothing; keep the
+            // disabled slot quiet on both, or the caller's error scan would
+            // read it as a dead socket.
+            for fd in fds.iter_mut() {
+                if fd.events == 0 {
+                    fd.revents = 0;
+                }
+            }
+            return Ok(n as usize);
+        }
+        #[cfg(unix)]
+        let err = io::Error::last_os_error();
+        #[cfg(windows)]
+        let err = io::Error::from_raw_os_error(unsafe {
+            windows_sys::Win32::Networking::WinSock::WSAGetLastError()
+        });
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+        if timeout_ms >= 0 {
+            remaining =
+                timeout_ms.saturating_sub(start.elapsed().as_millis().min(i32::MAX as u128) as i32);
+            if remaining == 0 {
+                return Ok(0);
+            }
+        }
+    }
+}
+
+/// Winsock sockets and Wintun's read event are different kernel objects.
+/// A shared Winsock notification event lets one wait cover both, without a
+/// timer polling the driver or a thread per socket. The event is reused.
+#[cfg(windows)]
+#[derive(Default)]
+pub struct DeviceWait {
+    event: std::cell::RefCell<Option<std::os::windows::io::OwnedHandle>>,
+}
+
+#[cfg(windows)]
+impl DeviceWait {
+    pub fn wait(
+        &self,
+        sockets: &mut [PollFd],
+        device: std::os::windows::io::RawHandle,
+        timeout_ms: i32,
+    ) -> io::Result<()> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
+        use windows_sys::Win32::Networking::WinSock::{
+            WSAEventSelect, WSAGetLastError, FD_CLOSE, FD_READ, FD_WRITE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CreateEventW, ResetEvent, WaitForMultipleObjects, WaitForSingleObject,
+        };
+
+        if poll(sockets, 0)? > 0 || unsafe { WaitForSingleObject(device, 0) } == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        if sockets.is_empty() {
+            let status = unsafe { WaitForSingleObject(device, timeout_ms.max(0) as u32) };
+            return if status == WAIT_FAILED {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            };
+        }
+        let mut cached = self.event.borrow_mut();
+        if cached.is_none() {
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            *cached = Some(unsafe { OwnedHandle::from_raw_handle(event) });
+        }
+        let event = cached.as_ref().unwrap().as_raw_handle();
+        if unsafe { ResetEvent(event) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Reset before registering. WSAEventSelect reports already-ready
+        // sockets on registration, so arrival between the probe and this wait
+        // is not lost. All these sockets are already non-blocking.
+        for (index, fd) in sockets.iter().enumerate() {
+            let mut events = FD_CLOSE;
+            if fd.events & POLLIN != 0 {
+                events |= FD_READ;
+            }
+            if fd.events & POLLOUT != 0 {
+                events |= FD_WRITE;
+            }
+            if unsafe { WSAEventSelect(fd.fd, event as _, events as i32) } != 0 {
+                let error = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+                for prior in &sockets[..index] {
+                    unsafe {
+                        WSAEventSelect(prior.fd, 0 as _, 0);
+                    }
+                }
+                return Err(error);
+            }
+        }
+        let events = [device, event];
+        let status =
+            unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, timeout_ms.max(0) as u32) };
+        let error = if status == WAIT_FAILED {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        for fd in sockets.iter() {
+            // Removing the event does not change the socket's non-blocking
+            // mode, and lets the next pass change the interest mask freely.
+            unsafe {
+                WSAEventSelect(fd.fd, 0 as _, 0);
+            }
+        }
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn native_poll_observes_readability_and_ignores_disabled_slots() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (conn, _) = listener.accept().unwrap();
+        let mut fds = [
+            PollFd::new(socket(&conn), POLLIN),
+            PollFd::new(socket(&peer), 0),
+        ];
+        assert_eq!(poll(&mut fds, 0).unwrap(), 0);
+        peer.write_all(b"ready").unwrap();
+        assert_eq!(poll(&mut fds, 2000).unwrap(), 1);
+        assert_ne!(fds[0].revents & POLLIN, 0);
+        assert_eq!(fds[1].revents, 0);
+    }
+
+    #[test]
+    fn poll_layout_matches_the_native_abi() {
+        #[cfg(unix)]
+        type Native = libc::pollfd;
+        #[cfg(windows)]
+        type Native = windows_sys::Win32::Networking::WinSock::WSAPOLLFD;
+        assert_eq!(std::mem::size_of::<PollFd>(), std::mem::size_of::<Native>());
+        assert_eq!(
+            std::mem::align_of::<PollFd>(),
+            std::mem::align_of::<Native>()
+        );
+        assert_eq!(
+            std::mem::offset_of!(PollFd, events),
+            std::mem::offset_of!(Native, events)
+        );
+        assert_eq!(
+            std::mem::offset_of!(PollFd, revents),
+            std::mem::offset_of!(Native, revents)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_wait_wakes_for_either_a_socket_or_the_tun_event() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::sync::Arc;
+        use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!raw.is_null());
+        let event = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) });
+        let waiter = DeviceWait::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_nonblocking(true).unwrap();
+        let mut fds = [PollFd::new(socket(&conn), POLLIN)];
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            peer.write_all(b"x").unwrap();
+            peer
+        });
+        let start = Instant::now();
+        waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "socket was missed"
+        );
+        let _peer = writer.join().unwrap();
+        let mut byte = [0];
+        std::io::Read::read_exact(&mut conn, &mut byte).unwrap();
+        assert_eq!(byte, [b'x']);
+
+        let signal = Arc::clone(&event);
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            assert_ne!(unsafe { SetEvent(signal.as_raw_handle()) }, 0);
+        });
+        let start = Instant::now();
+        waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "TUN event was missed"
+        );
+        sender.join().unwrap();
+        assert_ne!(unsafe { ResetEvent(event.as_raw_handle()) }, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_wait_honors_the_timeout_when_nothing_is_ready() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let waiter = DeviceWait::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_nonblocking(true).unwrap();
+        let mut fds = [PollFd::new(socket(&conn), POLLIN)];
+        let start = Instant::now();
+        waiter.wait(&mut fds, event.as_raw_handle(), 200).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "returned too early ({elapsed:?}): a phantom readiness would spin the loop"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout ignored ({elapsed:?})"
+        );
+        let _peer = peer;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_wait_reports_a_bad_device_handle() {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        let waiter = DeviceWait::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_nonblocking(true).unwrap();
+        let mut fds = [PollFd::new(socket(&conn), POLLIN)];
+        // An unusable handle must surface as an error, not a silent dead wait.
+        let err = waiter
+            .wait(&mut fds, INVALID_HANDLE_VALUE as _, 10)
+            .unwrap_err();
+        assert!(err.raw_os_error().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_wait_sees_a_graceful_close_as_readable() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let waiter = DeviceWait::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_nonblocking(true).unwrap();
+        let mut fds = [PollFd::new(socket(&conn), POLLIN)];
+        let mut conn = conn;
+        drop(peer); // FIN: FD_CLOSE must wake the wait, not poll forever.
+        let start = Instant::now();
+        waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "FD_CLOSE was not reported"
+        );
+        // The readable close reads as EOF.
+        let mut byte = [0u8; 1];
+        let n = std::io::Read::read(&mut conn, &mut byte).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_wait_reregisters_cleanly_across_passes() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let waiter = DeviceWait::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_nonblocking(true).unwrap();
+        let mut fds = [PollFd::new(socket(&conn), POLLIN)];
+        // Pass 1: data arrives, wait returns, we drain it.
+        peer.write_all(b"first").unwrap();
+        waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
+        let mut buf = [0u8; 5];
+        std::io::Read::read_exact(&mut conn, &mut buf).unwrap();
+        assert_eq!(&buf, b"first");
+        // Pass 2: a stale registration would fire without new data; give the
+        // kernel a beat, confirm silence, then new data must wake again.
+        std::thread::sleep(Duration::from_millis(30));
+        waiter.wait(&mut fds, event.as_raw_handle(), 50).unwrap();
+        peer.write_all(b"again").unwrap();
+        let start = Instant::now();
+        waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "re-registration lost the wakeup"
+        );
+        std::io::Read::read_exact(&mut conn, &mut buf).unwrap();
+        assert_eq!(&buf, b"again");
+        // The socket stays non-blocking the whole time.
+        assert_eq!(
+            std::io::Read::read(&mut conn, &mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn poll_reports_nval_or_silence_on_a_dead_socket_never_phantom_readiness() {
+        // A SOCKET value is only reliably dead if nothing can recycle it: all
+        // other sockets are created first, then the victim closes, then the
+        // poll runs with no socket() call in between.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer2 = TcpStream::connect(listener2.local_addr().unwrap()).unwrap();
+        let (conn2, _) = listener2.accept().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (conn, _) = listener.accept().unwrap();
+        let dead = socket(&conn);
+        drop(conn);
+        let mut fds = [
+            PollFd::new(dead, POLLIN),
+            PollFd::new(socket(&conn2), POLLIN),
+        ];
+        let start = Instant::now();
+        let n = poll(&mut fds, 500).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // The documented answer is POLLNVAL; this Windows build's WSAPoll may
+        // instead skip the dead handle silently. Either is acceptable - what
+        // must never happen is phantom readability on a dead socket, or the
+        // wait erroring out.
+        assert_eq!(
+            fds[0].revents & POLLIN,
+            0,
+            "dead socket claimed to be readable"
+        );
+        if n == 1 {
+            assert_ne!(fds[0].revents & POLLNVAL, 0, "the one report must be NVAL");
+        } else {
+            assert_eq!(n, 0, "only NVAL or silence is acceptable, got n={n}");
+        }
+        assert_eq!(fds[1].revents, 0, "quiet socket must stay quiet");
+        drop(peer2);
+        drop(conn2);
+        drop(_peer);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_wait_with_no_sockets_waits_on_the_event_alone() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::sync::Arc;
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let event = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) });
+        let waiter = DeviceWait::default();
+        let mut fds: [PollFd; 0] = [];
+        // Unsignalled: returns on timeout.
+        let start = Instant::now();
+        waiter.wait(&mut fds, event.as_raw_handle(), 100).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // Signalled from a thread: returns promptly.
+        let signal = Arc::clone(&event);
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            unsafe {
+                SetEvent(signal.as_raw_handle());
+            }
+        });
+        let start = Instant::now();
+        waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        sender.join().unwrap();
+    }
+}

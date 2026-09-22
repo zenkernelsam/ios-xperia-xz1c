@@ -5,6 +5,7 @@
 //! bytes of its request: anything the peer sent early stays queued and is
 //! replayed into the data path instead of being dropped.
 
+use crate::poller::{self, PollFd};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::thread;
@@ -477,13 +478,13 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
 /// to move 64 MiB. What has to wake that loop instead is the *sink* becoming writable, which is the
 /// other half of this set.
 #[cfg(unix)]
-fn interest(src: &Half, sink: &Half, s: &dyn Stream) -> libc::c_short {
-    let mut e: libc::c_short = 0;
+fn interest(src: &Half, sink: &Half, s: &dyn Stream) -> i16 {
+    let mut e: i16 = 0;
     if !src.eof && src.leftover() < RELAY_BUF {
-        e |= libc::POLLIN;
+        e |= poller::POLLIN;
     }
     if sink.leftover() > 0 || s.wants_write() {
-        e |= libc::POLLOUT;
+        e |= poller::POLLOUT;
     }
     e
 }
@@ -498,8 +499,8 @@ fn interest(src: &Half, sink: &Half, s: &dyn Stream) -> libc::c_short {
 pub struct Relay {
     a: Box<dyn Stream>,
     b: Box<dyn Stream>,
-    fd_a: std::os::fd::RawFd,
-    fd_b: std::os::fd::RawFd,
+    fd_a: poller::Socket,
+    fd_b: poller::Socket,
     /// a -> b.
     fwd: Half,
     /// b -> a.
@@ -539,22 +540,22 @@ impl Relay {
 
     /// Take the readiness `poll` just reported, so a direction that was quiet is tried again and one
     /// that was not stays quiet. Called with the same vector `poll_set` filled, in the same order.
-    pub fn note_poll(&mut self, fds: &[libc::pollfd]) {
+    pub fn note_poll(&mut self, fds: &[PollFd]) {
         let mut it = fds.iter();
         if let Some(a) = it.next() {
-            if a.revents & libc::POLLIN != 0 {
+            if a.revents & poller::POLLIN != 0 {
                 self.fwd.readable = true;
             }
             // `a` is where the `back` direction writes, so its writability is that direction's.
-            if a.revents & libc::POLLOUT != 0 {
+            if a.revents & poller::POLLOUT != 0 {
                 self.back.writable = true;
             }
         }
         if let Some(b) = it.next() {
-            if b.revents & libc::POLLIN != 0 {
+            if b.revents & poller::POLLIN != 0 {
                 self.back.readable = true;
             }
-            if b.revents & libc::POLLOUT != 0 {
+            if b.revents & poller::POLLOUT != 0 {
                 self.fwd.writable = true;
             }
         }
@@ -618,22 +619,14 @@ impl Relay {
     ///
     /// Both descriptors are appended even when only one has interest, so a
     /// relay always occupies the same slots in the caller's set.
-    pub fn poll_set(&mut self, out: &mut Vec<libc::pollfd>) -> bool {
+    pub fn poll_set(&mut self, out: &mut Vec<PollFd>) -> bool {
         let events_a = interest(&self.fwd, &self.back, &*self.a);
         let events_b = interest(&self.back, &self.fwd, &*self.b);
         if events_a == 0 && events_b == 0 {
             return false;
         }
-        out.push(libc::pollfd {
-            fd: self.fd_a,
-            events: events_a,
-            revents: 0,
-        });
-        out.push(libc::pollfd {
-            fd: self.fd_b,
-            events: events_b,
-            revents: 0,
-        });
+        out.push(PollFd::new(self.fd_a, events_a));
+        out.push(PollFd::new(self.fd_b, events_b));
         true
     }
 }
@@ -686,7 +679,7 @@ pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
     let mut relay = Relay::new(a, b)?;
     // Reused across passes rather than rebuilt, so a steady-state relay stops
     // allocating once it has run its first pass.
-    let mut fds: Vec<libc::pollfd> = Vec::with_capacity(2);
+    let mut fds: Vec<PollFd> = Vec::with_capacity(2);
 
     loop {
         let moved = relay.advance();
@@ -705,7 +698,7 @@ pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
         // A timeout rather than an infinite wait, so a peer that dies without
         // closing cannot pin this thread to a dead descriptor for good.
         relay.polls += 1;
-        let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
+        let _ = poller::poll(&mut fds, 1000);
         relay.note_poll(&fds);
     }
 

@@ -1772,6 +1772,43 @@ resolve，脚本里也没有名字），所以改名不会打断它；但它自�
 有了库，它的前端才可能不靠拷贝而是靠依赖。
 
 
+### 8b-46. `poller` 缝：等待这件事从此只在一个文件里
+
+§8b-45 把“下一步”的第一条列成了这个，它做完了。
+
+**做了什么**：新增 `poller.rs`，把“等一组句柄就绪”变成一条缝：`Socket` 类型别名、`PollFd`、
+事件位（`POLLIN`/`POLLOUT`/`POLLNVAL`）、`socket(&impl AsRawFd)`、`poll(fds, timeout_ms)`。
+四个等待者全部改走它：`io_util::poll_pipe`（每连接的中继）、`relay_pool`（共享池的 worker）、
+`tunnel::poll_set`/`wait`（设备 + 每条流的远端）、`mux_pool::serve`（会话驱动）。
+**证据**：`grep -rn "libc::poll\b\|libc::pollfd" src/ | grep -v poller.rs` → **空**。
+
+**为什么这比“看上去的整理”重要**：Windows 的 `SOCKET` 是**指针宽**的，把它当 `i32` 就是真实的
+移植 bug（把句柄截断）；而更重要的是 **ABI**：`PollFd` 必须与原生 `pollfd`/`WSAPOLLFD` 布局一致，
+否则传给系统调用的不是它以为的结构。这条不止写进注释——**有测试钉住**（`poller::tests::poll_layout_matches_the_native_abi`，
+逐个断言 size/align/两个字段的 offset；随文件一起来的，在本树跑的是 unix 那一支）。
+
+**这份文件是逐字节照搬 Windows 树的**（`../ShadowCore-Windows/core/src/poller.rs`，已 `diff` 确认），
+只改了头部注释写清来源。这不是偷懒：两边同一份文件才是“一个内核、两个平台”从**重写**变成**合并**的前提。
+代价是 `Cargo.toml` 多一个 `[target.'cfg(windows)'.dependencies] windows-sys = 0.61`（版本与 feature 列表
+与那棵树完全一致）——非 windows 目标不构建它，本机的 unix 门禁不受影响（已验证）。
+
+**一处真心变好的行为**：新的 `poll` 在**内部重试 EINTR**并对齐原 deadline（原实现是每个调用点各自收到
+`-1` 再当作“什么都没就绪”绕一圈）。另两处边界也是它定义的：空集合 + 无限超时是**错误**而不是默默
+sleep 到天亮；`events == 0` 的槽位被换成 `INVALID_SOCKET`（Windows 上 `WSAPoll` 会把它报成 `POLLNVAL`，
+而 unix 的 `poll` 会直接跳过负 fd——两个平台“静默”的含义不同，这一点被那个文件写下来了）。
+
+**验收**：`cargo test` **418 / 0 / 32**（**+2** 正是随文件来的两条 `poller` 测试：可读性/无效槽位、ABI 布局）；
+0 warning；`make test` 全绿（下方数字为证）。
+
+**只剩一件事要坦白**：本树**只验了 unix 那一半**——这台机器没有 Windows target 的 std（`rustup target` 不可用），
+无法 `cargo check --target x86_64-pc-windows-msvc`。windows 那一半（包括 `DeviceWait`：把 Winsock 套接字集与
+Wintun 事件放进同一次 wait）是那棵树的成果，它的可验证性应由它自己的构建提供。
+
+**这一缝还没收的下一件**：句柄类型本身——`Stream::raw_fd() -> Option<RawFd>`（50 处站点）应改成
+`poller::socket()` / `poller::Socket`，因为名字和类型在 Windows 上都是谎；随后是 `tun/` 目录化、
+`mmap` 与 `UnixStream::pair`，最后是 workspace 拆分。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
@@ -1870,14 +1907,13 @@ resolve，脚本里也没有名字），所以改名不会打断它；但它自�
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **416 passed / 0 failed / 32 ignored** + fmt/clippy 0 + smoke + tun + preflight + **18 段 interop（35 条 PASS）** + docs 全部 PASS）
+**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **418 passed / 0 failed / 32 ignored** + fmt/clippy 0 + smoke + tun + preflight + **18 段 interop（35 条 PASS）** + docs 全部 PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
-**停手前实测（§8b-43，2026-09-22 13:36）**：`make test` exit=0 —— cargo **416 / 0 / 32**，
-interop **18 段 35 PASS**（新增 `=== mmdb (peer: MaxMind's own reader) ===`），docs PASS。
-**下一格建议是逻辑规则 `AND`/`OR`/`NOT`**（规格在 §8b-44：算子全表 + 语法 + 短路求值 + `NOT` 对
-`resolved` 的含义，已逐字取证；现状是 `kind_of` 不认 → `unknown rule type` → **整份配置停跑**）。
-**已做完的两格是 MMDB**（§8b-42，`GEOIP`/`IP-ASN` 现在真匹配，验收是 `scripts/mmdb-peer` 对引擎自己那两份库差分 517 个地址）
-**与 `DEST-PORT` 的 index set**（§8b-43）。
+**停手前实测（§8b-46，2026-09-22 晚）**：`make test` exit=0 —— cargo **418 / 0 / 32**，
+interop **18 段 35 PASS**，docs PASS。**已做完的最近三格**：改名 + lib/瘦 bin（§8b-45）、
+**`poller` 缝**（§8b-46，全树再无直接 `libc::poll`）。**下一格**：句柄类型（`Stream::raw_fd` →
+`poller::socket`，50 处站点），之后是 `tun/` 目录化、`mmap`/`UnixStream::pair`、workspace 成员化；
+**功能侧仍未做完的**：逻辑规则 `AND`/`OR`/`NOT`（规格 §8b-44，现状会让整份配置停跑）与 mKCP 可靠层。
 一个尚未定位的偶发：门禁里 `tun.sh` 的**第二次**整套测试曾挂过一次（不占 CPU、>9 分钟），
 单线程 416/0/32 全过（11.69s）、并行再跑两次也全过、重跑整个门禁 exit=0——没有现场，**不写成结论**。
 需要 root 的 TUN 真机验收：`sudo target/debug/shadowcore -tun-selftest` —— ✅ **2026-09-21 已跑**（用户手动跑，root），输出 `tun-selftest: PASS - read 84 bytes (ipv4, proto 1)`。下一次需要 root 的是 F9 的 TUN 三内核对比（先要有 harness）。
