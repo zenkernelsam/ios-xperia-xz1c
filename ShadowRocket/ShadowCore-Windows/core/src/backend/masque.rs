@@ -52,12 +52,11 @@ use crate::poller::Socket;
 use crate::quic::{self, Quic};
 use crate::tls;
 use crate::tun::TunDevice;
-use num_bigint::BigUint;
 use quinn_proto::StreamId;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use smoltcp::iface::SocketHandle;
-use smoltcp::socket::{dns, udp};
-use smoltcp::wire::{IpAddress, IpEndpoint, UdpMetadata};
+use smoltcp::socket::{dns, udp::UdpMetadata};
+use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -580,7 +579,7 @@ fn spki_of_cert(cert_der: &[u8]) -> Option<Vec<u8>> {
 /// Sniff the DER private-key container for rustls — PKCS8 wraps an
 /// AlgorithmIdentifier SEQ, SEC1's second element is an OCTET STRING, and
 /// PKCS1's is the modulus INTEGER.
-fn key_der_variant(der: &[u8]) -> io::Result<PrivateKeyDer> {
+fn key_der_variant(der: &[u8]) -> io::Result<PrivateKeyDer<'static>> {
     fn tlv(b: &[u8]) -> Option<(u8, usize, usize)> {
         if b.len() < 2 {
             return None;
@@ -733,10 +732,11 @@ fn cfg_from(srv: &Server) -> io::Result<MasqueCfg> {
     // has no brutal controller; it degrades to BBR.
     let cc = if srv.proto.eq_ignore_ascii_case("reno") {
         "reno"
-    } else if srv.proto.eq_ignore_ascii_case("cubic") {
-        "cubic"
-    } else {
+    } else if srv.proto.eq_ignore_ascii_case("bbr") || srv.proto.eq_ignore_ascii_case("brutal") {
         "bbr"
+    } else {
+        // Empty/cubic/unknown -> the config_init default (cubic = 1).
+        "cubic"
     };
     let key_der = decode_key64(&srv.private_key)
         .ok_or_else(|| invalid("masque: invalid private key"))?;

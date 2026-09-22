@@ -246,12 +246,10 @@ fn h2_authority_cases() {
 fn key64_decode() {
     let der = b"\x30\x82\x01\x02rawder";
     assert_eq!(decode_key64(&b64(der)).unwrap(), der);
-    // base64url fallback: bytes producing - and _.
+    // base64url fallback: [fb ff fe fd] -> "-__-_Q" (std form "+//+/Q==").
     let raw = [0xfb, 0xff, 0xfe, 0xfd];
-    let url = "___-_Q"; // 0xfb 0xff 0xfe 0xfd in base64url
-    assert_eq!(decode_key64(url).unwrap(), raw);
-    // Standard form of the same bytes must fail to decode as url.
-    assert!(decode_key64("+/+//===").is_none() || decode_key64("+/+//===").is_some());
+    assert_eq!(decode_key64("-__-_Q").unwrap(), raw);
+    assert_eq!(decode_key64("+//+/Q==").unwrap(), raw);
     assert!(decode_key64("!!!").is_none());
     assert!(decode_key64("").is_none());
     assert!(decode_key64("   ").is_none());
@@ -345,7 +343,7 @@ fn self_signed_ed25519_roundtrip() {
     let spki = spki_of_cert(&cert).unwrap();
     assert_eq!(spki, spki_der(&key));
     // CN=masque-client present (UTF8String body).
-    assert!(cert.windows(14).any(|w| w == b"masque-client"));
+    assert!(cert.windows(13).any(|w| w == b"masque-client"));
     // Signature verifies: cert = {tbs, alg, bits}; sig over tbs with pub.
     fn tlv(b: &[u8]) -> (usize, usize) {
         let mut len = b[1] as usize;

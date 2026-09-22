@@ -8,9 +8,9 @@
 //! `Arc<Mutex<Session>>` under each stream handle.
 
 mod cipher;
-mod ec;
+pub(crate) mod ec;
 mod kex;
-mod keys;
+pub(crate) mod keys;
 mod session;
 mod udpgw;
 mod wire;
