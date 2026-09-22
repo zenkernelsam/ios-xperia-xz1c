@@ -26,7 +26,7 @@
 
 use super::{Backend, Server};
 use crate::io_util::Stream;
-use crate::mux_pool::Pool;
+use crate::mux_pool::{Mode, Pool};
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -93,20 +93,80 @@ fn pools() -> &'static Mutex<HashMap<String, Arc<Pool>>> {
     POOLS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The group policy a node's pool gets, read out of `-[DLWMuxSessionGroup initWithServer:manager:]`:
+///
+/// - `AnyTLS` and `Snell` are the two types that method sets `isPoolMode` for - and for nothing else -
+///   and they are the two it also gives an idle cleanup timer (`startIdleCleanupWithQueue:`);
+/// - everything else gets a plain group, whose map the engine still builds but never sweeps.
+///
+/// The second half of that method is `setIdleOptionWithString:[server keepalive]`. No field here carries
+/// a `keepalive` yet, so this passes the empty string - which is what the engine's own setter turns into
+/// its default: a random fifteen to twenty-nine second check, with the timeout falling back to it.
+fn group_policy(srv: &Server) -> (Mode, bool) {
+    match srv.kind.as_str() {
+        "AnyTLS" | "Snell" => (Mode::Group { pool: true }, true),
+        _ => (Mode::Group { pool: false }, false),
+    }
+}
+
 /// The pool for a node, made on first use.
 pub fn pool_for(srv: &Server) -> Arc<Pool> {
     let key = pool_key(srv);
     let mut pools = pools().lock().expect("the pools");
-    Arc::clone(
-        pools
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Pool::new(&key))),
-    )
+    match pools.get(&key) {
+        Some(pool) => Arc::clone(pool),
+        None => {
+            let (mode, idle_cleanup) = group_policy(srv);
+            let pool = Arc::new(Pool::with_mode(&key, mode, 0));
+            if idle_cleanup {
+                pool.set_idle_option("");
+                // The timer the engine starts in the same method. It holds the pool weakly, so it ends
+                // with the pool rather than keeping it alive.
+                let _ = pool.start_idle_cleanup();
+            }
+            pools.insert(key, Arc::clone(&pool));
+            pool
+        }
+    }
 }
 
 /// How many pools exist, for a report rather than a guess.
 pub fn pool_count() -> usize {
     pools().lock().expect("the pools").len()
+}
+
+/// The two types that get a pool *and* a timer, out of the same method `group_policy` reads - which is
+/// the whole of what makes the idle cleanup reachable: before this, `perform_idle_cleanup` had no
+/// caller outside its own tests, so a capability that every gate was green on was not running.
+#[cfg(test)]
+#[test]
+fn only_the_two_types_the_engine_pools_get_a_timer() {
+    for kind in ["AnyTLS", "Snell"] {
+        let pool = pool_for(&Server {
+            kind: kind.into(),
+            ..Server::default()
+        });
+        assert_eq!(pool.mode(), Mode::Group { pool: true }, "{kind} is pooled");
+        let options = pool.idle_options();
+        assert!(
+            options.check >= Duration::from_secs(15) && options.check < Duration::from_secs(30),
+            "{kind} got the engine's default check interval: {:?}",
+            options.check
+        );
+        assert_eq!(
+            options.timeout, options.check,
+            "and the timeout falls back to it"
+        );
+    }
+    let plain = pool_for(&Server {
+        kind: "Vmess".into(),
+        ..Server::default()
+    });
+    assert_eq!(plain.mode(), Mode::Group { pool: false });
+    assert!(
+        plain.idle_options().check.is_zero(),
+        "a type the engine does not pool gets no timer"
+    );
 }
 
 /// Whether this node has a pool, which is what says a `mux=1` node was accepted rather than refused.

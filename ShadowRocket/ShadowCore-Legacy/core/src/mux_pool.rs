@@ -44,7 +44,7 @@ use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -535,6 +535,44 @@ impl Pool {
             }
         }
         removed
+    }
+
+    /// One sweep with the clock read here, which is all the engine's timer handler does
+    /// (`sub_10000AD40` calls `performIdleCleanup` and nothing else). It is a second entry point so a
+    /// test can drive a tick without waiting for one.
+    pub fn idle_tick(&self) -> usize {
+        self.perform_idle_cleanup(Instant::now())
+    }
+
+    /// Start the group's cleanup timer, which is `-[DLWMuxSessionGroup startIdleCleanupWithQueue:]`: a
+    /// first sweep after one check interval and then every interval, with the engine's one second of
+    /// leeway, which for a thread that sleeps is the sleep itself.
+    ///
+    /// Two things that method does and this does too: it starts nothing at all unless both numbers are
+    /// set (its own guard, which is [`IdleOptions::OFF`] here), and it holds the group **weakly** -
+    /// the timer must not be what keeps a group alive, so the loop ends when the pool does. Call it
+    /// once per pool: the engine's guard is `if (!self->_idleCleanupTimer [...]`, and a caller that
+    /// builds one pool per node (as `backend::mux::pool_for` does) has that for free.
+    pub fn start_idle_cleanup(self: &Arc<Self>) -> Option<JoinHandle<()>> {
+        let check = self.idle_options().check;
+        if check.is_zero() {
+            return None;
+        }
+        let weak: Weak<Pool> = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("mux-idle".into())
+            .spawn(move || loop {
+                std::thread::sleep(check);
+                match weak.upgrade() {
+                    Some(pool) => {
+                        pool.idle_tick();
+                    }
+                    // The group is gone, so the timer has nothing to clean up: this is the engine's
+                    // weak reference, one way.
+                    None => return,
+                }
+            })
+            .ok()
     }
 
     /// The order the group would try its sessions in, for a test that needs to see it - the engine's
