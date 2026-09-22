@@ -317,7 +317,13 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, pending: Arc<AtomicUsize>, wake: UnixSt
         } else if active {
             0
         } else {
-            1000
+            // Never longer than the soonest timer any relay is waiting for: that is how a stream
+            // with a retransmission deadline (mKCP) is driven on time rather than on the second.
+            relays
+                .iter()
+                .filter_map(Relay::next_timer)
+                .min()
+                .map_or(1000, |ms| ms.min(1000)) as i32
         };
         let waited = poller::poll(&mut fds, timeout);
         // The errno is read immediately rather than through the Result: any later call would

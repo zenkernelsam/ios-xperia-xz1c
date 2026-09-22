@@ -14,6 +14,8 @@
 pub mod direct;
 pub mod front;
 pub mod lua_backend;
+/// mKCP as a transport: the node connection is a datagram socket (`Server.kcp`, Xray's `network: "kcp"`).
+pub mod mkcp;
 /// The mux backend: one node connection, every flow a stream on it (`DLWServer mux`, `mux_pool`).
 #[cfg(unix)]
 pub mod mux;
@@ -131,6 +133,14 @@ pub struct Server {
     /// not fields this kernel's node carries, which is why the refusal is stated per type here.
     #[serde(default)]
     pub mux: bool,
+    /// Whether this node is reached over mKCP (`kcp=1`, Xray's `network: "kcp"`).
+    ///
+    /// A datagram transport: the node is a UDP address, and what runs above it is
+    /// `backend::mkcp`'s stream. It takes the place of the TCP connect entirely, so a node that asks
+    /// for both mKCP and TLS is refused by name (`vmess.rs`'s `open_socket`) rather than having one
+    /// of the two quietly dropped.
+    #[serde(default)]
+    pub kcp: bool,
 }
 
 impl Default for Server {
@@ -157,6 +167,7 @@ impl Default for Server {
             udp: 0,
             script: String::new(),
             mux: false,
+            kcp: false,
         }
     }
 }

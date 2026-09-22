@@ -63,7 +63,40 @@ pub fn xudp_target(target: &str) -> bool {
     target.starts_with(crate::xudp::MAGIC)
 }
 
+/// A conversation id for one mKCP connection.
+///
+/// Xray does the same thing and for the same reason: the listener demultiplexes by this number
+/// (`listener.go` reads it off the first segment), so it only has to be different from the other
+/// connections a client has open at the same moment - a counter, truncated to the sixteen bits the
+/// field has. Xray's own client reaches it with `atomic.AddUint32(&globalConv, 1)`.
+fn next_conversation() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static CONV: AtomicU32 = AtomicU32::new(1);
+    (CONV.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16
+}
+
 fn open_socket(srv: &Server, timeout: Duration) -> io::Result<Box<dyn Stream>> {
+    // mKCP is a datagram transport: there is no TCP connect to make, and what the caller gets back
+    // is the reliable layer over a UDP socket. A node that asks for TLS *over* mKCP is refused by
+    // name rather than silently losing one of the two: `tls::connect` takes a socket, so the layer
+    // order would have to be mKCP below TLS rather than above it, and this kernel has no such shape
+    // yet. Xray writes it as `network: "kcp"` with `security: "tls"`.
+    if srv.kcp {
+        if srv.tls {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mKCP with TLS over it is not implemented: TLS would have to sit above this stream, \
+                 and the kernel has no transport chain that can do that yet",
+            ));
+        }
+        let conv = next_conversation();
+        return Ok(Box::new(crate::backend::mkcp::MkcpStream::connect(
+            &srv.host,
+            srv.port,
+            conv,
+            crate::mkcp_conn::Tune::default(),
+        )?));
+    }
     let tcp = crate::backend::connect_to_node(srv.front.as_ref(), &srv.host, srv.port, timeout)?;
     tcp.set_nodelay(true).ok();
     // The handshake is completed here, so both timeouts are set first: a node that accepts and then says

@@ -371,6 +371,45 @@ else
   echo "  SKIP: go is not installed - the mKCP codec is NOT verified against the peer's code"
 fi
 
+# ---- mKCP, end to end (peer: Xray's own network=kcp inbound) ------------------
+#
+# The section above checks the segment codec against Xray's own `Serialize`/`ReadSegment`, and the
+# reliable layer was ported from its source. What neither can say is whether the two *together*, over
+# a real datagram socket, are a connection Xray answers - and that is the only claim that matters on
+# a wire. Nothing here is shared with Xray: it is a node, not a library.
+#
+# The inbound is UDP, so `wait_port` (a TCP connect) cannot be used to tell whether it is up: the
+# process being alive is what is checked here, and the test itself is what proves it is listening.
+echo "[interop] === mkcp (peer: Xray) ==="
+if command -v xray >/dev/null; then
+  KPORT=$(freeport)
+  KUUID="de305d54-75b4-431b-adb2-eb6b9e546014"
+  printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"vless","settings":{"clients":[{"id":"%s"}],"decryption":"none"},"streamSettings":{"network":"kcp","kcpSettings":{"mtu":1350,"tti":50,"uplinkCapacity":5,"downlinkCapacity":20,"congestion":false,"readBufferSize":2,"writeBufferSize":2}}}],"outbounds":[{"protocol":"freedom"}]}\n' \
+    "$KPORT" "$KUUID" > "$TMP/xr-kcp.json"
+  xray -c "$TMP/xr-kcp.json" >"$TMP/xr-kcp.log" 2>&1 & XRPID=$!
+  sleep 1
+  if kill -0 $XRPID 2>/dev/null; then
+    if env SHADOWCORE_MKCP_INTEROP=127.0.0.1:$KPORT SHADOWCORE_INTEROP_UUID="$KUUID" \
+           SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+           cargo test --quiet -- --ignored --nocapture mkcp_carries \
+             >"$TMP/kcp-test.log" 2>&1; then
+      grep -E '^test result' "$TMP/kcp-test.log" | sed 's/^/  /' || true
+      echo "  PASS: two requests went up over mKCP and both bodies came back"
+    else
+      echo "  FAIL: mKCP against Xray"
+      cat "$TMP/kcp-test.log" "$TMP/xr-kcp.log"
+      fail=1
+    fi
+  else
+    echo "  FAIL: the xray kcp inbound did not start"
+    tail -5 "$TMP/xr-kcp.log"
+    fail=1
+  fi
+  kill $XRPID 2>/dev/null; XRPID=
+else
+  echo "  SKIP: xray is not installed - mKCP interop is NOT verified"
+fi
+
 # ---- GeoIP/ASN databases, and the reader MaxMind ships (peer: the engine's own files) ----
 #
 # `core/src/mmdb.rs` reads the MaxMind DB format itself, which is what `GEOIP` and `IP-ASN` are

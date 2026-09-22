@@ -175,6 +175,7 @@ mod tests {
             udp: 0,
             script: String::new(),
             mux: false,
+            kcp: false,
         }
     }
 

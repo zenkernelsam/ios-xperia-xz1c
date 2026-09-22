@@ -1906,6 +1906,39 @@ Wintun 事件放进同一次 wait）是那棵树的成果，它的可验证性�
 真的与 Xray 一致”的端到端证据，也是目前唯一能证伪它的东西。
 
 
+### 8b-49. mKCP 接线并对 Xray 的 `network=kcp` 入站：一次就过，并因此给 `Stream` 加了两条契约
+
+§8b-48 写完可靠层时把话说满了：它**没有对端**，所以对“与 Xray 一致”的声明只有段编解码被证过。
+这一格把它接成传输并对上真实节点，**一次就过**：
+
+- **接线**（`core/src/backend/mkcp.rs` + `vmess.rs` 的 `open_socket`）：`Server.kcp`（JSON 名 `kcp`，
+  短格式的第七个位置段也是它）→ `open_socket` 直接返回 `MkcpStream`（连 UDP + 非阻塞 + `mkcp_conn::Conn`），
+  VLESS 与 Vmess 因此同时得到它（两者共用这个拨号口）。
+- **conv**：Xray 自己的客户端用 `atomic.AddUint32(&globalConv, 1)`（它的监听器读第一个段的 conv 来分路），
+  这里就是同一个形状：一个计数器取低 16 位。
+- **TLS over mKCP 按名字拒**：`tls::connect` 收的是一个 socket，所以层次必须是 mKCP 在 TLS 之下，
+  而本内核还没有一条可组装的传输链——拒绝并把原因说出来，而不是默默丢掉两者之一。
+
+**这一格逼出 `Stream` 的两条新契约（都是这个传输的真问题，不是抽象洁癖）**：
+
+1. **`writable()`**：发送窗口满的时候，它的描述符（UDP）**依旧永远可写**，而 `poll` 对 `POLLOUT` 的回答就是“立刻可写”
+   → 中继会变成每趟一次系统调用的空转。所以“能不能收字节”由流自己回答，
+   `interest()` 把它算进去：窗口满时不要 `POLLOUT`，等对端的 ack（它也从同一个 fd 来）。
+2. **`next_timer()`**：重传没有描述符可以宣告，而中继自己的超时是 **1 秒**——那意味着每一个丢包都要等那么久。
+   流把“下件到期的事还有多久”交出来（`mkcp_conn::next_timeout`），中继用它做 poll 的上限：
+   `poll_pipe` 与共享池都取了 `min(1000, …)`。
+
+**验收（就是那个能把上一格的声明证伪的东西）**：`scripts/interop.sh` 新增
+`=== mkcp (peer: Xray) ===`——一个 Xray 的 VLESS 入站带 `"streamSettings":{"network":"kcp","kcpSettings":{…}}`，
+本机跑两次（第二轮跑在一个已经过完整轮次的窗口上），两次都拿到 origin 的 body，
+Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真实的 mKCP 对端回答自己。**
+段编解码（§8b-38，对 Xray 自己的代码）、可靠层（§8b-48，对它的源码）与这一段（对它的运行实例）
+合起来才是完整的证据链。
+
+**仍然不在的（点名）**：混淆头（`DLWMkcpObfs` 的 DNS/DTLS/SRTP）、Xray 的 `header`/`security`（AES）、FEC、
+把字符串变成 conv 的 `seed`、kcptun 的块密码，以及上面那个 mKCP+TLS 的层次。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`make test | tail` 的退出码是 `tail` 的**：本轮就这样把一次**红门禁**（clippy `identity_op`/`unnecessary_cast`/doc 缩进）当成通过并提交推送了 —— `cmd | tail -5 && git commit` 里 `$?` 属于 `tail`，所以整条链照常往下走。规矩：门禁要么直接跑（看 `make` 自己的退出码），要么 `cmd > log 2>&1; echo $?`，**不要**把 `make test` 放在管道左侧还依赖它的状态。提交推送之后才发现门禁红，只能再补一个修复提交，历史里就留下一个“带红门禁的提交”。\n- **写一个带 doc 列表的模块时，续行必须缩进**（clippy 的 `doc_lazy_continuation`/`doc_list_item_without_indentation`）：`- **要点**：…` 之后的继承行前要留 2~3 个空格，否则门禁会红；这类错误只有 `make test`（含 clippy）才会抓到，`cargo test` 抓不到。\n- **量上传时 curl 的 `Expect: 100-continue` 会吞掉整整一秒**：`curl -T <大于 1 KiB 的文件>` 先发 `Expect: 100-continue` 等服务端应答，超时（1s）后才开始发 body。python 的 `BaseHTTPRequestHandler` 默认 `protocol_version = 'HTTP/1.0'`，**不会**发 100——于是量出 TTFB 1012 ms、8 MB/s 这样的假数，看起来像“上传就是慢”。服务端改成 HTTP/1.1（并回 `Content-Length: 0`），或客户端加 `-H 'Expect:'`，两种都行；改完 TTFB 立刻回到毫秒级。
 - **改完后只跑 `cargo test`、没跑含 clippy 的 `make test` 就提交** → 新写的 `if h.reads > 0 { h.bytes / h.reads } else { 0 }` 被 `clippy::manual_checked_ops` 拦下（应写 `checked_div(..).unwrap_or(0)`），于是**已推送的提交带着一个红门禁**，下一次 `make test` 才暴露。规矩：**提交前一律 `make test`**（它包含 `lint` = fmt --check + clippy -D warnings），单项测试只能当作快反馈。
@@ -2004,12 +2037,14 @@ Wintun 事件放进同一次 wait）是那棵树的成果，它的可验证性�
   Backend 工厂：§2.7；cipher 热路径：§2.8；传输抽象：§2.9；Lua 桥：§3.5；性能方法论：§4.10。
 
 ---
-**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **433 passed / 0 failed / 32 ignored** + fmt/clippy 0 + smoke + tun + preflight + **18 段 interop（35 条 PASS）** + docs 全部 PASS）
+**接手第一步**：`cd ShadowRocket/ShadowCore-Legacy/core && make test`（应 cargo **434 passed / 0 failed / 33 ignored** + fmt/clippy 0 + smoke + tun + preflight + **19 段 interop（36 条 PASS）** + docs 全部 PASS）
 → `make bench`（应出 MiB/s 与池计数）→ 然后按 §8 从 **F9 待补项** 或 **U1** 继续。
-**停手前实测（§8b-48，2026-09-22 晚）**：`cargo test` **433 / 0 / 32**，clippy 0，fmt 干净。
-**已做完的最近五格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
-**逻辑规则 `AND`/`OR`/`NOT`**（§8b-47）、**mKCP 可靠层**（§8b-48，未接线）。
-**下一格（功能）**：mKCP 接成 `Stream` + `kcp=` 配置 + 对 Xray `network=kcp` 的 interop。
+**停手前实测（§8b-49，2026-09-22 晚）**：`make test` exit=0 —— cargo **434 / 0 / 33**，
+interop **19 段 36 PASS**（新增 `=== mkcp (peer: Xray) ===`），docs PASS。
+**已做完的最近六格**：改名 + lib/瘦 bin（§8b-45）、**`poller` 缝**（§8b-46）、
+**逻辑规则 `AND`/`OR`/`NOT`**（§8b-47）、**mKCP 可靠层**（§8b-48）、**mKCP 接线 + 对 Xray interop**（§8b-49）。
+**下一格（功能）**：mKCP 剩余的那几层（obfs 头 / AES / FEC / `seed` / kcptun 块密码），
+以及 §8b-44 里点名的故意不做项。
 **下一格（地基）**：句柄类型（`Stream::raw_fd` → `poller::socket`，50 处），之后 `tun/` 目录化、
 `mmap`/`UnixStream::pair`、workspace 成员化。
 一个尚未定位的偶发：门禁里 `tun.sh` 的**第二次**整套测试曾挂过一次（不占 CPU、>9 分钟），

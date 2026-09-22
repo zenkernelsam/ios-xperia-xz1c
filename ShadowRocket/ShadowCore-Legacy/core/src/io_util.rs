@@ -71,6 +71,26 @@ pub trait Stream: Read + Write + Send {
     fn wants_write(&self) -> bool {
         false
     }
+
+    /// Whether this stream can take more bytes right now.
+    ///
+    /// A socket says yes: a write that does not fit returns `WouldBlock`, and `POLLOUT` on the
+    /// descriptor is exactly how it says when to try again. A stream that owns a window of its own
+    /// (mKCP's, which is full until the peer acknowledges) says no while that window is full - its
+    /// descriptor would be reported writable the whole time, and waiting on that would spin the
+    /// loop instead of waiting for the acknowledgement that empties the window.
+    fn writable(&self) -> bool {
+        true
+    }
+
+    /// When this stream next needs to be driven even though nothing is ready, if it does.
+    ///
+    /// A retransmission timer is the case: no descriptor will report anything, and the relay's own
+    /// timeout is a second - which would make every lost datagram wait up to that long. `None` is
+    /// the ordinary stream, which only ever has something to do when a descriptor says so.
+    fn next_timer(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// Wrapper so a plain TcpStream participates in the Stream trait.
@@ -483,7 +503,9 @@ fn interest(src: &Half, sink: &Half, s: &dyn Stream) -> i16 {
     if !src.eof && src.leftover() < RELAY_BUF {
         e |= poller::POLLIN;
     }
-    if sink.leftover() > 0 || s.wants_write() {
+    // `s.writable()` is the half that is not about the socket: a stream whose own window is full
+    // cannot take the residue, and its descriptor would lie about that.
+    if (sink.leftover() > 0 && s.writable()) || s.wants_write() {
         e |= poller::POLLOUT;
     }
     e
@@ -582,6 +604,23 @@ impl Relay {
             let _ = self.b.flush();
         }
         fwd | back
+    }
+
+    /// Whether this relay wants to be driven before its own timeout: a stream with a timer (mKCP's
+    /// retransmissions) says how long, and the other stream in the pair may say nothing.
+    pub fn next_timer(&self) -> Option<u32> {
+        let a = self
+            .a
+            .next_timer()
+            .map(|d| d.as_millis().min(u32::MAX as u128) as u32);
+        let b = self
+            .b
+            .next_timer()
+            .map(|d| d.as_millis().min(u32::MAX as u128) as u32);
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (one, none) => one.or(none),
+        }
     }
 
     /// Both directions have ended and both ends were told about it.
@@ -696,9 +735,12 @@ pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
             break;
         }
         // A timeout rather than an infinite wait, so a peer that dies without
-        // closing cannot pin this thread to a dead descriptor for good.
+        // closing cannot pin this thread to a dead descriptor for good - and never longer than
+        // whatever the streams themselves are waiting for, which is how a retransmission timer gets
+        // its own deadline instead of the second below.
         relay.polls += 1;
-        let _ = poller::poll(&mut fds, 1000);
+        let wait = relay.next_timer().map_or(1000, |ms| ms.min(1000));
+        let _ = poller::poll(&mut fds, wait as i32);
         relay.note_poll(&fds);
     }
 

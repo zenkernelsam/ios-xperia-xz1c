@@ -755,6 +755,11 @@ fn parse_server(v: &str) -> Server {
     if parts.len() > 6 {
         s.tls = matches!(parts[6], "tls" | "1" | "true");
     }
+    if parts.len() > 7 {
+        // The terse form's last slot, for the same reason `tls` is a slot: a hand-run config wants it
+        // without writing JSON. The JSON name is `kcp` and it is what a real config uses.
+        s.kcp = matches!(parts[7], "kcp" | "1" | "true");
+    }
     s
 }
 
@@ -952,6 +957,7 @@ mod tests {
                     udp: 0,
                     script: String::new(),
                     mux: false,
+                    kcp: false,
                 },
             ],
         };

@@ -224,6 +224,7 @@ mod tests {
             // config spells `uuid` (§6.18) - see `backend/vmess.rs`.
             password: "0f9c1f7e-6ed0-4c4c-9f0a-1f2f8a2b3c4d".into(),
             mux: true,
+            kcp: false,
             ..Server::default()
         };
         let built = registry.build(&vless).expect("a mux node");
@@ -238,6 +239,7 @@ mod tests {
             password: "pw".into(),
             method: "aes-256-gcm".into(),
             mux: true,
+            kcp: false,
             ..Server::default()
         };
         let refused = match registry.build(&ss) {
@@ -259,6 +261,7 @@ mod tests {
         let plain = registry
             .build(&Server {
                 mux: false,
+                kcp: false,
                 ..vless.clone()
             })
             .expect("a plain node");
@@ -330,6 +333,7 @@ mod tests {
             port: port.parse().expect("port"),
             password: credential,
             mux: true,
+            kcp: false,
             ..Server::default()
         };
         let backend = crate::backend::Registry::builtin()
