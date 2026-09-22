@@ -38,13 +38,25 @@ DNS 设备与传输）、`group.rs`、`control.rs`、`usage.rs`、`lua.rs`（引
 分块长度）、`vless_enc.rs`、`uot.rs`/`xudp.rs`/`udp_*`、`snell.rs`、`snell_v6.rs`、`snell_obfs.rs`、
 `tun*`/`poller.rs`/`net.rs`/`stream.rs`（F2–F6 的引擎形状）。
 
-**对端优先 ⚠️（待回炉复核，不必重写）**：
-- `mkcp.rs` + `mkcp_conn.rs`：可靠层逐文件取自 **Xray** 的 `sending/receiving/connection.go`；段编解码对
-  Xray 自己的代码。**回炉动作**：用 IDA 核引擎自己的 KCP 路径（`DLWMkcpObfs`/`DLWKcp*BlockCrypt` 与
-  `DLWServer` 的 kcp 配置键）确认「引擎用的就是 v2ray 那一套」还是它自己的变体；只改语义不一致处。
-- `mux_session.rs` / `kcp.rs`：自研/smux 形状，引擎的 `DLWMuxBackend` 契约未逐条取证。**回炉动作**：
-  先取 `-[DLWMuxBackend …]` + `isSingleMode`/`isPoolMode` 的判定，再决定是否对齐。
+**已回炉 ✅（2026-09-22）**：
+- `mkcp.rs` + `mkcp_conn.rs`（逐文件取自 **Xray**）：引擎的 mKCP 就是 **stock ikcp + kcp-go 的 FEC +
+  kcptun 的 BlockCrypt + v2ray 的 obfs**，所以取自 Xray 的语义**不必重写**（准则第 3 条：手法不同不动）。
+  证据（`analysis/.ida-mcp/raw/`）：`ikcp_create/input/flush/recv/send/nodelay/wndsize/setmtu/check/
+  peeksize/parse_data/release/waitsnd` 原样在二进制里；`_ikcp_input` 里是 `>= 24`（IKCP_OVERHEAD）
+  与 cmd `81/82/83/84`（push/ack/wask/win），连日志串 `"input psh: sn=%lu ts=%lu"` 都是 stock；
+  旁边是 `ReedSolomon::New/Encode/Reconstruct`、`FEC::New(int,int,int)` / `Input(fecPacket&)` /
+  `MarkFEC` / `MarkData` / `Decode`、`DLWKcpBlockCrypt_blockWithCryptor:password:`、
+  `DLWMkcpObfs_obfsWithName:config:`、`DLWMkcpSegment_segmentWithData:`。
+  **真正的缺口不是语义而是能力**：FEC、obfs（`DLWMkcpObfs` 的 DNS/DTLS/SRTP 形状）、`security`/AES、
+  以及 seed→convId——四者在协议里都是配置打开的可选项，默认关闭，所以默认路径与引擎一致。
 - 纯 RFC 传输（`tls.rs`/`ws.rs`/`h2.rs`/`quic.rs`）：语义来自 RFC，引擎只贡献配置形状 ✅ 不需回炉。
+
+**对端优先 ⚠️（仍待回炉）**：
+- `mux_session.rs` / `kcp.rs`：自研/smux 形状，引擎的 mux 契约未逐条取证。**回炉动作**：取
+  `-[DLWMuxSession …]`（`DLWMuxManager_sharedInstance`、`DLWMuxSession_sessionWithDelegate:…`、
+  `isSingleMux`/`usesNativeMuxForServer`/`generateMuxData`）的判定，再决定是否对齐。
+- `kcp.rs` 还欠与 `mkcp.rs` 的关系交代：引擎的 smux-over-KCP 走的是 kcptun 那一套，而 `mkcp.rs` 是
+  v2ray 的——两者不能互通，这是已知且已写在 `mkcp_conn.rs` 顶部的事实。
 
 **回炉的门槛**：只有当引擎的语义与现实现对不上（线格式、顺序、判定、常数）才改代码；仅仅是「手法
 不同」的不动——那正是准则第 3 条允许的。
