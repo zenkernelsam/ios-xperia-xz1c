@@ -1803,7 +1803,21 @@ fn smux_pump(mut rd: SessRd, kick_rd: UdpSocket, core: Arc<SMux>) {
                     }
                 }
             }
-            Ok(SessUnit::Eof) => st.dead = Some("snell session EOF".into()),
+            Ok(SessUnit::Eof) => {
+                // `tcpSocketDidDisconnect` with err==nil — a clean end:
+                // every live member drains to EOF (`ended` precedes the
+                // `dead` check in `read`), while the session itself takes
+                // no new members.
+                for (_, slot) in st.streams.iter_mut() {
+                    slot.ended = true;
+                    let _ = slot.wake.send(&[0]);
+                }
+                for (_, slot) in st.detached.iter_mut() {
+                    slot.ended = true;
+                    let _ = slot.wake.send(&[0]);
+                }
+                st.dead = Some("snell session EOF".into());
+            }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if st.dead.is_some() {
                     return;
@@ -3255,6 +3269,221 @@ mod session_tests {
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         assert!(e.to_string().contains("refused (1)"), "{e}");
         assert!(e.to_string().contains("busy"), "{e}");
+    }
+
+    /// Peer-side record read — feed bytes into the opener until a unit
+    /// completes; `None` means the conn ended or a record failed.
+    fn peer_next(op: &mut snell::V45Opener, conn: &mut TcpStream) -> Option<snell::V45Record> {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            if let Ok(Some(r)) = op.next() {
+                return Some(r);
+            }
+            match conn.read(&mut buf) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => op.feed(&buf[..n]),
+            }
+        }
+    }
+
+    /// Peer-side record write.
+    fn peer_send(se: &mut snell::V45Sealer, conn: &mut TcpStream, data: &[u8]) {
+        let mut out = Vec::new();
+        se.seal(&mut out, data, false).expect("peer seal");
+        conn.write_all(&out).expect("peer write");
+    }
+
+    /// Consume the anchor head and answer one member head with `[00]`.
+    fn peer_accept_member(
+        conn: &mut TcpStream,
+        op: &mut snell::V45Opener,
+        se: &mut snell::V45Sealer,
+    ) {
+        let anchor = match peer_next(op, conn) {
+            Some(snell::V45Record::Data(d)) => d,
+            _ => panic!("anchor missing"),
+        };
+        assert!(
+            anchor.len() >= 6 && anchor[0] == 1 && anchor[1] == 1,
+            "anchor {anchor:02x?}"
+        );
+        let head = match peer_next(op, conn) {
+            Some(snell::V45Record::Data(d)) => d,
+            _ => panic!("member head missing"),
+        };
+        assert!(
+            head.len() >= 6 && head[0] == 1 && head[1] == 5,
+            "member head {head:02x?}"
+        );
+        peer_send(se, conn, &[0x00]);
+    }
+
+    /// `tcpSocketDidDisconnect` with err==nil — the server closed cleanly:
+    /// a live member drains its queue then reports `Ok(0)`, never a dead
+    /// error.
+    #[test]
+    fn snell_mux_clean_eof_drains_members_to_eof() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut conn = l.accept().unwrap().0;
+            let mut op = snell::V45Opener::client(b"snell-psk");
+            let mut se = snell::V45Sealer::client(b"snell-psk").unwrap();
+            peer_accept_member(&mut conn, &mut op, &mut se);
+            // One payload record, then a clean transport close.
+            if let Some(snell::V45Record::Data(d)) = peer_next(&mut op, &mut conn) {
+                peer_send(&mut se, &mut conn, &d);
+            }
+            drop(conn);
+        });
+        let backend = mux_backend(port);
+        let mut m = backend.mux_session("eof.test", 443).expect("member");
+        m.write_all(b"tail").unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match m.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => panic!("clean EOF must end the member, not fail it: {e}"),
+            }
+        }
+        assert_eq!(got, b"tail");
+        drop(m);
+    }
+
+    /// `waitingForFIN`: while member one's FIN is in flight the session is
+    /// still `isFull` — member two gets its own conn — and the peer's late
+    /// zero record still lands on member one, not member two.
+    #[test]
+    fn snell_mux_fin_in_flight_keeps_the_session_full() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (fin_tx, fin_rx) = std::sync::mpsc::channel::<()>();
+        let conns_t = conns.clone();
+        std::thread::spawn(move || {
+            let mut fin_rx = Some(fin_rx);
+            for conn in l.incoming() {
+                let mut conn = conn.unwrap();
+                let n = conns_t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Only conn one waits on the gate.
+                let gate = fin_rx.take();
+                std::thread::spawn(move || {
+                    let mut op = snell::V45Opener::client(b"snell-psk");
+                    let mut se = snell::V45Sealer::client(b"snell-psk").unwrap();
+                    peer_accept_member(&mut conn, &mut op, &mut se);
+                    loop {
+                        match peer_next(&mut op, &mut conn) {
+                            Some(snell::V45Record::Data(d)) => peer_send(&mut se, &mut conn, &d),
+                            Some(snell::V45Record::Fin) => {
+                                // Conn 1: hold the FIN answer until the
+                                // test opens member two — `waitingForFIN`
+                                // keeps the session full that long.
+                                if n == 0 {
+                                    if let Some(rx) = &gate {
+                                        rx.recv().ok();
+                                    }
+                                }
+                                let mut out = Vec::new();
+                                se.seal_fin(&mut out).unwrap();
+                                conn.write_all(&out).ok();
+                                return;
+                            }
+                            None => return,
+                        }
+                    }
+                });
+            }
+        });
+        let backend = mux_backend(port);
+        let mut m1 = backend.mux_session("one.test", 1).expect("member 1");
+        m1.write_all(b"first").unwrap();
+        assert_eq!(read_payload(&mut m1), b"first");
+        m1.shutdown_write().expect("m1 fin");
+        // The FIN is on the wire but the peer holds its answer — the
+        // session stays full, so member two must open conn two.
+        let mut m2 = backend.mux_session("two.test", 2).expect("member 2");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while conns.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "conn two never landed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        m2.write_all(b"second").unwrap();
+        assert_eq!(read_payload(&mut m2), b"second");
+        // Release conn one's FIN — member one drains to EOF.
+        fin_tx.send(()).ok();
+        let mut buf = [0u8; 64];
+        assert_eq!(m1.read(&mut buf).expect("m1 drains"), 0);
+        drop(m1);
+        drop(m2);
+    }
+
+    /// Two racing `mux_session` calls must not both attach to one idle
+    /// session — the binary serializes pick+attach on its queue, so the
+    /// pool does the same under one lock.
+    #[test]
+    fn snell_mux_concurrent_dials_never_double_attach() {
+        let peer = spawn_session_peer();
+        let backend = Arc::new(mux_backend(peer.port));
+        let mut joins = Vec::new();
+        for i in 0..2 {
+            let b = backend.clone();
+            joins.push(std::thread::spawn(move || {
+                let mut m = b
+                    .mux_session(&format!("t{i}.test"), i as u16)
+                    .expect("member");
+                m.write_all(format!("ping-{i}").as_bytes()).unwrap();
+                let mut buf = [0u8; 64];
+                let n = m.read(&mut buf).unwrap();
+                assert_eq!(&buf[..n], format!("ping-{i}").as_bytes());
+            }));
+        }
+        for j in joins {
+            j.join().unwrap();
+        }
+        assert_eq!(
+            peer.conns.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "racing dials must land on separate session conns"
+        );
+        assert!(peer.violations.lock().unwrap().is_empty());
+    }
+
+    /// A severed conn mid-member is `muxSessionDidDisconnect` with an
+    /// error — the member sees Err, not a clean EOF.
+    #[test]
+    fn snell_mux_broken_transport_is_an_error() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut conn = l.accept().unwrap().0;
+            let mut op = snell::V45Opener::client(b"snell-psk");
+            let mut se = snell::V45Sealer::client(b"snell-psk").unwrap();
+            peer_accept_member(&mut conn, &mut op, &mut se);
+            // Corrupt the record stream — a decrypt failure is the
+            // `backendReadData` state=2 path: `failWithReason`, not EOF.
+            conn.write_all(&[0xde, 0xad, 0xbe, 0xef, 0x00]).ok();
+            // Keep the conn open so the client reads the garbage.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        });
+        let backend = mux_backend(port);
+        let mut m = backend.mux_session("rst.test", 9).expect("member");
+        m.write_all(b"go").unwrap();
+        let mut buf = [0u8; 64];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match m.read(&mut buf) {
+                Ok(0) => panic!("a reset session is not a clean EOF"),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            assert!(std::time::Instant::now() < deadline, "reset never surfaced");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
 
