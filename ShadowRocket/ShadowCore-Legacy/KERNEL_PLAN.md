@@ -337,7 +337,11 @@
   `key`、`keepalive`、`smuxver`（另按前几次取证还有 `nocomp`/`acknodelay`/`rcvwnd`/`dscp`/`datashard`/`parityshard`）。
   ⇒ **接线规格**：节点给一个会话名，`kcptun` 时选这条路，并把上面这些键（`crate::kcp::Tune` 已有 `crypt`/`key`/
   `datashard`/`parityshard` 与 `by_mode` 的四种 mode）——✅ **已补 `keepalive`/`smuxver`**（含引擎的归一化：
-  `keepalive <= 4 → 5`、`smuxver != 2 → 1`，均有测试），`acknodelay`/`dscp` 待补（尚未取证到它们的默认值）。
+  `keepalive <= 4 → 5`、`smuxver != 2 → 1`，均有测试），**kcptun 路的键集已定死（取自 `DLWKcpConfig` 各 getter 的 dump，正好 12 个）**：
+  `crypt`/`key`/`mode`/`mtu`/`datashard`/`rcvwnd`/`parityshard`/`dscp`/`nocomp`/`acknodelay`/`keepalive`/`smuxver`
+  —— **没有** `tti`/`uplinkCapacity`/`downlinkCapacity`/`congestion`（那四个是 `DLWMkcpConfig` 那条 Xray 路的）。
+  其中 `kcp::Tune` 已有 9 个（`mode` 走 `by_mode`、`nocomp` 即 `compress` 取反），**只差 `dscp`/`acknodelay`**
+  （它们两在 `configWithDictionary:` 里没有被归一化，默认值待查）。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
