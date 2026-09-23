@@ -1364,6 +1364,11 @@ mod tests {
                     script: String::new(),
                     mux: false,
                     kcp: false,
+                    single_mux: false,
+                    keepalive: String::new(),
+                    datashard: 0,
+                    parityshard: 0,
+                    kcp_tune: crate::mkcp_conn::Tune::default(),
                 })
                 .expect("Shadowsocks backend"),
         );
@@ -1471,6 +1476,11 @@ mod tests {
                             script: String::new(),
                             mux: false,
                             kcp: false,
+                            single_mux: false,
+                            keepalive: String::new(),
+                            datashard: 0,
+                            parityshard: 0,
+                            kcp_tune: crate::mkcp_conn::Tune::default(),
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -1642,6 +1652,11 @@ mod tests {
                             script: String::new(),
                             mux: false,
                             kcp: false,
+                            single_mux: false,
+                            keepalive: String::new(),
+                            datashard: 0,
+                            parityshard: 0,
+                            kcp_tune: crate::mkcp_conn::Tune::default(),
                         })
                         .expect("Shadowsocks backend"),
                 )
@@ -1781,6 +1796,11 @@ mod tests {
                     script: String::new(),
                     mux: false,
                     kcp: false,
+                    single_mux: false,
+                    keepalive: String::new(),
+                    datashard: 0,
+                    parityshard: 0,
+                    kcp_tune: crate::mkcp_conn::Tune::default(),
                 })
                 .expect("Shadowsocks backend"),
         );

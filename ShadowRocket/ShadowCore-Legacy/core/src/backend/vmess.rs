@@ -90,11 +90,26 @@ fn open_socket(srv: &Server, timeout: Duration) -> io::Result<Box<dyn Stream>> {
             ));
         }
         let conv = next_conversation();
+        let tune = crate::mkcp_conn::Tune {
+            // The node's own `kcpSettings`, plus the two keys its FEC is asked for under.
+            datashard: srv.datashard,
+            parityshard: srv.parityshard,
+            ..srv.kcp_tune.clone()
+        };
+        // The shard counts the node asks for are checked here rather than ignored: `mkcp_fec` is the one
+        // answer to whether a pair can be made at all.
+        if let Some((data, parity)) = tune.shards() {
+            crate::mkcp_fec::Encoder::new(data, parity)
+                .and_then(|_| crate::mkcp_fec::Decoder::new(data, parity))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
+        // And so is the header's name: a shape this kernel has no obfuscation for is refused rather than
+        // leaving the connection bare, which is the failure that would matter - the peer would be looking
+        // for a header and find a KCP packet.
+        tune.obfs()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         return Ok(Box::new(crate::backend::mkcp::MkcpStream::connect(
-            &srv.host,
-            srv.port,
-            conv,
-            crate::mkcp_conn::Tune::default(),
+            &srv.host, srv.port, conv, tune,
         )?));
     }
     let tcp = crate::backend::connect_to_node(srv.front.as_ref(), &srv.host, srv.port, timeout)?;

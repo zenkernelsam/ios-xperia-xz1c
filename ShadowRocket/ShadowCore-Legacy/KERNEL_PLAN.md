@@ -227,6 +227,45 @@
   `-minIdleSession` 读，而该 getter 的 xrefs **只有一条 data 引用（0x1007564a0），没有代码引用**；语料里
   `performIdleCleanup` 与 `removeIdleSessionsBefore:` 也都不读。所以本实现「解析并保留、不应用」与现有证据
   一致——唯一不能排除的是 ObjC 选择器那条动态路径（语料未导出调用者）。
+  ✅ 那两个开关已成为节点字段：`single_mux`（引擎的 `isSingleMux`，选 `Mode::Single`）与 `keepalive`
+  （引擎的 `keepalive`，即 `"检查间隔,超时,保底"` 串，空串=引擎默认），按 JSON 读（同 `mux` 的写法），
+  且两者都进了 `pool_key`（一节点一池，差异不共享）。
+  ✅ **KCP 的 FEC 已落地（`core/src/mkcp_fec.rs`）**：线格式 `[seqid u32][type u16][SIZE u16][payload]`，
+  `typeData=0xF1` / `typeParity=0xF2`；一组 = `dataShards` 个数据包 + `parityShards` 个奇偶包、seqid 连号、
+  码字 = 偏移 6 到最长包（零填充）；GF(2^8)（多项式 `0x1d`）+ 系统式 Vandermonde（与
+  `klauspost/reedsolomon` 的 `buildMatrix` 同构），重建照抄对端的 `ReconstructData`（取最先到达的
+  `dataShards` 个分片求逆，逆矩阵第 i 行就是重建第 i 个缺失分片的系数）。
+  **证据**：KAT 与 `core/scripts/mkcp-fec-peer`（用 kcp-go 自己的 RS 库打印的向量）**逐字节相同**，含丢包
+  重建结果；另 4 条单测：不连续集不发奇偶但 seqid 仍进、分片不足不重建、类型与槽位不符被拒、重复包不算数。
+  一处**未定**并已写进模块头：引擎读侧按 `SIZE-2` 取段，这里按 kcp-go（跳过 8 字节、用包长）；引擎写侧不在
+  语料里，所以它往 SIZE 写什么没有取证。**已接线**：`Tune.datashard`/`Tune.parityshard`（引擎
+  `DLWKcpConfig` 的两个键名，节点上按 JSON 读 `datashard=` / `parityshard=`，`vmess.rs` 在拨号前用它建 Tune
+  并校验这两个数）→ `Conn::flush` 把每个段封成一个 FEC 包、`Conn::recv` 拆回来并把重建出的段喂回 KCP。
+  默认 `0/0` = 关，所以与 Xray 的互通不受影响——Xray 这一版的 mKCP 根本没有 FEC（v2ray v5 也移除了），
+  对端只有 kcptun/kcp-go 这一支。**端到端单测**：丢一个数据报由奇偶包恢复、**不需要重传**；连续性门限用
+  kcp-go/ikcp 的默认 RTO（`IKCP_RTO_DEF` = 200ms），否则未测量前 `rto = 0` 会让奇偶永不发出。
+  ✅ **节点侧的 mKCP 旋钮也接上了**：`Server.kcp_tune`（JSON `kcp_tune`），键名就是引擎
+  `-[DLWMkcpConfig initWithJSON:]` 读的那五个——`mtu`(1350) / `tti`(50) / `uplinkCapacity`(5) /
+  `downlinkCapacity`(20) / `congestion`(false) ——`vmess.rs` 用它建 Tune。同一方法还读 `header` 与 `seed`，
+  而内核没有 obfs/AES 这两层，所以用 `deny_unknown_fields` **按名报错**而不是静默丢弃。`write_buffer` 不是
+  `kcpSettings` 的键（引擎也不从那里读），所以保持内核默认。in-flight 公式已核实为引擎口径：
+  `capacity/mtu/(1000/tti)`、下限 8。
+  ✅ **`header`（obfs）也接上了（`core/src/mkcp_obfs.rs`）**：五种定长形状——srtp(4B) / utp(4B) /
+  wechat-video(13B) / dtls(13B) / wireguard(4B)——逐字节取自引擎的 `DLWMkcpObfsSRTP/UTP/Wechat/DTLS/
+  Wireguard` 的 `serializeBytes:`，并与对端 `finalmask/header/<name>/conn.go` **互为 byte-for-byte 对照**
+  （引擎的常数写成 native-LE 字面量，线上字节一致）。`Tune.header` 就是 `kcpSettings` 的那个键；头在
+  **最外层**（`flush` 最后加、`recv` 最先去），FEC 在它里面。读侧与两侧实现一样只跳过定长；计数器
+  srtp/utp/wechat/dtls 与对端一样从随机起步。**按名拒绝**：`dns`（一整个 DNS 应答）与 `custom`（调用方
+  提供的 mask）；`seed`（AES 安全层）仍未实现，也是报错而不是静默。
+  ⚠️ **它的活对端验证还没做成（2026-09-23 一次尝试，已回滚，未提交）**：Xray 这一版把 header 换成了
+  `streamSettings.udpmasks`（类型名 `header-srtp`/`header-utp`/`header-wechat`/`header-dtls`/`header-wireguard`，
+  还有 `header-dns`/`header-custom`，均已取证）；我按此把 interop 的 mKCP 段改成六种 header 各跑一轮，
+  但那次跑（含 `none`）**全部失败**：Xray 日志是反复 `kcp: Connection closed`、origin 一个请求都没收到。
+  两种要查的可能：① 我那一次性 harness 与 interop.sh 有差异（端口/目标/origin 目录）；② 测试里新加的
+  `kcp_tune` 字段导致的回归。**另有真 bug（优先修）**：忽略型用例 `mkcp_carries_a_body_both_ways_through_a_node`
+  的等待循环**没有截止时间**（只在读报错时 sleep 5ms 重试），所以节点不应答时它会无限自旋——本次它空转
+  了 19 分钟才被人工终止；同类里 Snell 的用例是有界循环（`for _ in 0..200`），这个应改成同样的写法 + 一个
+  deadline，让“连不上”快速失败而不是挂死。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

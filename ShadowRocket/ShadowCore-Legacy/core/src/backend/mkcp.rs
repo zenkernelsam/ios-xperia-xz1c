@@ -70,11 +70,13 @@ impl MkcpStream {
         // Non-blocking from the socket's very first use: the relay polls it, so a read that would
         // wait is a read that should have returned `WouldBlock`.
         socket.set_nonblocking(true)?;
+        // The datagram buffer is one MTU, which is what the tune says before it is moved in.
+        let buffer = tune.mtu as usize + 1;
         Ok(MkcpStream {
             socket,
             conn: Conn::new(conv, tune),
             started: Instant::now(),
-            buf: vec![0u8; tune.mtu as usize + 1],
+            buf: vec![0u8; buffer],
             out: Vec::new(),
             closing: std::cell::Cell::new(false),
         })
