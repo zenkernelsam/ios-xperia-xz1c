@@ -9,6 +9,25 @@ updated_at: 2026-09-23
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
+## A40 自主包 — VMess `obfs=quic`（isSingleQuic socket type 4：QUIC 传输 + 强制 none 安全 + SHAKE 掩码关闭，quic-go 独立 peer 腿绿）
+
+**证据链（IDA 逐函数 decompile：`sub_1001D1FBC` 加密设置构造、`sub_1001D19E0` SHAKE 掩码门、`sub_1001D30C0` QUIC 帧初始化、`-[DLWVmessBackend backendConnectWithHost:]` `0x1000cfb74`、`backendWriteVmessData:` `0x1000d0f18`、`sessionWithServer:delegate:` `0x1000ce470`）**：
+
+- `settings[115] = transport`：`0`=plain TCP、`1`=selfTLS、`2`=QUIC（`v28 = (obfs=="quic") ? 2 : supportsSelfTLS()`）。
+- **`a4==2` 时方法表解析整体跳过** → 安全停留在 calloc'd `0` = `none`——即使配置写了 `aes-128-gcm`。QUIC 自己的 TLS 就是机密层。
+- SHAKE 长度掩码由 `!settings[115]` 门控 → 只有 plain TCP 才掩码；QUIC 与 selfTLS 一样不掩。
+- `isSingleQuic`（`0x10006654c`）是通用谓词：`obfs=="quic"` 或 `v2ray-plugin`+`mode=quic` → socket type 4 `DLWQuicSocket`，对 Vmess/VLESS 同样成立。
+
+**Rust 实现**（`core/src/backend/vmess.rs`）：`open_socket` 在 `is_single_quic()` 时返回 `QuicStream`（rustls+quinn-proto，`sni`/pinned-cert/`allow_insecure`，`hq-29`/`h2` ALPN 默认）；`sec` 在 single-quic 下强制 `Sec::None_`；`masked()` = `!tls && !is_single_quic`；`open_obfs` 把 `quic` 当传输而非包装层（头直接写流）。`mux_route` 的 `socket_kind` 顺序 = 二进制的 `setServer:`（SingleQuic 先于 Mux 判定）。
+
+**验证（全部实测 exit 0）**：
+
+- **独立 Go peer 腿**（`scripts/interop/main.go` 新增 `-vmess-quic`/`serveVmessQuic`/`vmessQuicHandle`：quic-go Early listener，独立实现 auth-id CRC32 解密、嵌套 HMAC-SHA256 KDF、AES-128-GCM 封长/封头、FNV-1a 校验、AEAD 响应头、`none` 未掩 `[len:2BE][payload]` 双向 relay）：`vmess_over_quic_reaches_through_a_node` **绿**——peer 日志 `vmess-quic connect 127.0.0.1:19011 cmd=1`。
+- **单元回归 2 项**：`obfs_quic_forces_security_none`（所有 method 在 quic 下都停在 none）、`obfs_quic_disables_the_shake_masker`（quic/selfTLS 不掩、plain TCP 掩）。
+- `reaches_with` 增 `SHADOWCORE_INTEROP_CERT`/`SNI`/`INSECURE` 钩子；`interop.sh` 新增 vmess-quic 腿。
+- snell `broken_transport` 回归修订：5B 垃圾在 IV 阶段 pending、close 折成干净 EOF（与 `tcpSocketDidDisconnect` err==nil 一致）；改为 64B 凑齐 IV+整封头让 GCM 真正解密失败 → `decrypt failed`。
+- vmess 焦点 **31/0**；全量 `cargo test` **752/0/133**；`cargo fmt`/`gofmt` clean。提交 `a8e32023`。
+
 ## A39 自主包 — Snell `DLWSnellSession` 全克隆 + 记录帧会话 peer（独立互通六腿全绿）
 
 **证据链（IDA 逐函数 decompile：`-[DLWSnellSession initWithDelegate:…]`/`addStream:`/`isFull`/`waitingForFIN`/`closeStreamWithId:`/`requestSessionClose`/`writePayload:streamId:number:isDatagram:`/`writeProxyWithData:startWriting:`/`tcpSocket:didReadData:`/`backendReadData:state:`/`backendWriteFinal`/`removeStreamId:`、`-[DLWMuxSessionGroup sessionWithServer:]`/`addSession:`/`bringSessionToHead:`、`-[DLWMuxManager sessionForConnection:]`、`-[DLWSnellBackend backendConnectWithHost:onPort:isConnect:]`/`connectCommand`/`usesSessionCrypto`/`handshakeBuffer`/`backendHandshake`、`-[DLWVmessBackend backendWriteRequest]`（flags&0x400 成员头））**：
