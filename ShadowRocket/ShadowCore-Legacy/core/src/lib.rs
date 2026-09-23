@@ -54,6 +54,9 @@ pub mod mkcp_conn;
 /// KCP's forward error correction: the Reed-Solomon layer kcp-go wraps around the segments, and the
 /// engine's `FEC`/`ReedSolomon` under `-[DLWKcpSession update:length:]`.
 pub mod mkcp_fec;
+/// mKCP's header obfuscation: the fake protocol header (`srtp`, `utp`, `wechat-video`, `dtls`,
+/// `wireguard`) every datagram is wrapped in, which is the engine's `DLWMkcpObfs` family.
+pub mod mkcp_obfs;
 pub mod mmdb;
 pub mod mux;
 #[cfg(unix)]

@@ -35,16 +35,17 @@ use std::collections::VecDeque;
 
 use crate::mkcp::{self, Ack, CmdOnly, Command, Data, Option as SegmentOption, Parsed, Segment};
 use crate::mkcp_fec;
+use crate::mkcp_obfs;
 use serde::{Deserialize, Serialize};
 
 /// The knobs the mKCP configuration carries, with the engine's own JSON keys and defaults.
 ///
 /// `-[DLWMkcpConfig initWithJSON:]` reads exactly five of them from the node's `kcpSettings` - `mtu`
 /// (default 1350), `tti` (50), `uplinkCapacity` (5), `downlinkCapacity` (20) and `congestion` (false) -
-/// and the field names here are its own. Two more keys that method reads, `header` and `seed`, are the
-/// obfuscation and the security layer this kernel does not have, so they are **refused by name** rather
-/// than quietly dropped: a node that asks for one gets an error naming it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+/// and the field names here are its own. It also reads `header` (the fake protocol every datagram wears)
+/// and `seed` (a security layer this kernel does not have). `header` is here; `seed`, and any other key
+/// the engine does not read, is **refused by name** rather than quietly dropped.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tune {
     /// The datagram size the two ends agree on (`mtu`).
@@ -62,6 +63,10 @@ pub struct Tune {
     pub write_buffer: u32,
     /// Whether packet loss moves the congestion window (`congestion`; off is the engine's default too).
     pub congestion: bool,
+    /// The fake protocol every datagram wears (`header`), which is the engine's `DLWMkcpObfs` family:
+    /// nothing said, or `none`, is no obfuscation at all. Resolved by [`Tune::obfs`], which is where a
+    /// name this kernel has no shape for is refused.
+    pub header: String,
     /// The forward error correction's shard counts, which are **not** part of this object: the engine's
     /// mKCP config has no such property (`DLWMkcpConfig`), its FEC living on the kcptun config
     /// (`DLWKcpConfig`) instead - so these are the node's own two keys, filled in beside it.
@@ -80,6 +85,7 @@ impl Default for Tune {
             downlink: 20,
             write_buffer: 2 * 1024 * 1024,
             congestion: false,
+            header: String::new(),
             datashard: 0,
             parityshard: 0,
         }
@@ -87,6 +93,15 @@ impl Default for Tune {
 }
 
 impl Tune {
+    /// The fake protocol this node asks for, when it asks for one.
+    ///
+    /// A name the kernel has no shape for is refused here rather than silently leaving a connection
+    /// unobfuscated - which is the failure that would matter, since the peer would be looking for the
+    /// header and find a bare KCP packet.
+    pub fn obfs(&self) -> Result<Option<mkcp_obfs::Kind>, String> {
+        mkcp_obfs::Kind::parse(&self.header)
+    }
+
     /// The shard counts, when this connection carries FEC at all: both have to be positive, which is
     /// the engine's own condition for putting it on.
     pub fn shards(&self) -> Option<(usize, usize)> {
@@ -194,6 +209,9 @@ pub struct Conn {
     /// The forward error correction, when the tune asked for it: the encoder seals every segment on the
     /// way out, and the decoder rebuilds what the parity allows on the way in.
     fec: Option<(mkcp_fec::Encoder, mkcp_fec::Decoder)>,
+    /// The fake protocol header, when the tune asked for one. It wraps the whole datagram, so it is
+    /// applied last on the way out and taken off first on the way in.
+    obfs: Option<mkcp_obfs::Obfs>,
 
     /// Whether the peer's window moved, which is what Xray answers with a ping: an ack-only stream
     /// has nothing to carry a lost window update.
@@ -202,6 +220,22 @@ pub struct Conn {
 
 impl Conn {
     pub fn new(conv: u16, tune: Tune) -> Conn {
+        // Read what the tune says before it is moved in: the congestion window is its own field.
+        let control_window = tune.sending_in_flight();
+        // The two layers this connection may wear, built before the tune is moved in: each comes from
+        // what the tune says.
+        let fec = tune.shards().and_then(|(data, parity)| {
+            // The numbers are validated where the configuration is read (`mkcp_fec::Encoder::new` is the
+            // one answer to "can these shards be made at all"), so a pair that got through is a pair that
+            // works; anything else simply means no FEC.
+            Some((
+                mkcp_fec::Encoder::new(data, parity).ok()?,
+                mkcp_fec::Decoder::new(data, parity).ok()?,
+            ))
+        });
+        // The name is resolved where the configuration is read, so a shape that got this far is one this
+        // kernel has; anything else simply means no header.
+        let obfs = tune.obfs().ok().flatten().map(mkcp_obfs::Obfs::new);
         Conn {
             conv,
             tune,
@@ -212,7 +246,7 @@ impl Conn {
             // Xray starts this at 32 rather than 0: the peer's window is unknown until its first
             // segment arrives, and starting at zero would refuse to send anything at all.
             remote_next: 32,
-            control_window: tune.sending_in_flight(),
+            control_window,
             total_in_flight: 0,
             received: BTreeMap::new(),
             leftover: None,
@@ -225,15 +259,8 @@ impl Conn {
             rto: 0,
             peer_rto: 0,
             window_moved: false,
-            fec: tune.shards().and_then(|(data, parity)| {
-                // The numbers are validated where the configuration is read (`mkcp_fec::Encoder::new`
-                // is the one answer to "can these shards be made at all"), so a pair that got through
-                // is a pair that works; anything else simply means no FEC.
-                Some((
-                    mkcp_fec::Encoder::new(data, parity).ok()?,
-                    mkcp_fec::Decoder::new(data, parity).ok()?,
-                ))
-            }),
+            fec,
+            obfs,
         }
     }
 
@@ -247,6 +274,11 @@ impl Conn {
 
     pub fn mss(&self) -> usize {
         self.tune.mss()
+    }
+
+    /// The fake protocol this connection wears, for a caller that reports it rather than guessing.
+    pub fn obfs_kind(&self) -> Option<&'static str> {
+        self.obfs.as_ref().map(|obfs| obfs.kind().name())
     }
 
     /// The timeout in use: zero until an ack has been measured, which Xray treats as "no estimate".
@@ -365,6 +397,15 @@ impl Conn {
     /// that does not parse is refused rather than guessed at: the datagram is the unit, so there is
     /// nothing to resynchronise to.
     pub fn recv(&mut self, datagram: &[u8], now: u32) -> Result<(), String> {
+        // The header comes off first, whatever is inside it: it is the outermost layer on the wire.
+        let datagram = match &self.obfs {
+            Some(obfs) => match obfs.strip(datagram) {
+                Some(at) => &datagram[at..],
+                // Not even a header, so this is not one of this connection's datagrams.
+                None => return Ok(()),
+            },
+            None => datagram,
+        };
         if self.fec.is_some() {
             return self.recv_fec(datagram, now);
         }
@@ -588,6 +629,12 @@ impl Conn {
                 out.extend(encoder.seal(&segment, u64::from(now), rto));
             }
         }
+        if let Some(obfs) = self.obfs.as_mut() {
+            // Last on the way out: the header is what a filter sees first.
+            for datagram in out.iter_mut() {
+                obfs.wrap(datagram);
+            }
+        }
     }
 
     fn flush_acks(&mut self, now: u32, out: &mut Vec<Vec<u8>>) {
@@ -769,7 +816,20 @@ mod tests {
             ..Tune::default()
         };
         Link {
-            a: Conn::new(1, tune),
+            a: Conn::new(1, tune.clone()),
+            b: Conn::new(1, tune),
+            now: 0,
+        }
+    }
+
+    /// The same pair, with the tune asking for a header.
+    fn obfs_link(header: &str) -> Link {
+        let tune = Tune {
+            header: header.to_string(),
+            ..Tune::default()
+        };
+        Link {
+            a: Conn::new(1, tune.clone()),
             b: Conn::new(1, tune),
             now: 0,
         }
@@ -779,7 +839,7 @@ mod tests {
         fn new() -> Link {
             let tune = Tune::default();
             Link {
-                a: Conn::new(1, tune),
+                a: Conn::new(1, tune.clone()),
                 b: Conn::new(1, tune),
                 now: 0,
             }
@@ -809,6 +869,117 @@ mod tests {
             }
             moved
         }
+    }
+
+    /// A datagram wears the header the tune asked for, which is the outermost layer - and the receiver
+    /// takes it off before anything else.
+    #[test]
+    fn a_datagram_wears_the_header_the_tune_asked_for() {
+        let mut link = obfs_link("wireguard");
+        assert_eq!(link.a.write(b"a message"), 9);
+        let mut out = Vec::new();
+        link.now += 1;
+        link.a.flush(link.now, &mut out);
+        assert!(!out.is_empty());
+        assert_eq!(
+            &out[0][..4],
+            &[0x04, 0x00, 0x00, 0x00],
+            "the shape's own bytes"
+        );
+        assert!(
+            mkcp::parse(&out[0][4..]).is_ok(),
+            "with the segment behind the header"
+        );
+
+        for datagram in &out {
+            link.b.recv(datagram, link.now).expect("b reads it");
+        }
+        let mut got = [0u8; 32];
+        let n = link.b.read(&mut got);
+        assert_eq!(&got[..n], b"a message", "and it comes off on the way in");
+    }
+
+    /// The two layers are layers apart: the FEC packet sits inside the header, and a datagram that never
+    /// arrives is still rebuilt from the parity.
+    #[test]
+    fn the_header_and_the_parity_are_layers_apart() {
+        let tune = Tune {
+            header: "srtp".to_string(),
+            datashard: 4,
+            parityshard: 2,
+            ..Tune::default()
+        };
+        let mut link = Link {
+            a: Conn::new(1, tune.clone()),
+            b: Conn::new(1, tune),
+            now: 0,
+        };
+        let body = vec![b'z'; link.a.mss() * 4];
+        assert_eq!(link.a.write(&body), body.len());
+
+        let mut sent = Vec::new();
+        link.now += 1;
+        link.a.flush(link.now, &mut sent);
+        assert!(
+            sent.len() >= 6,
+            "four data packets and their parity, not {}",
+            sent.len()
+        );
+        // Header, then the FEC packet, then the segment.
+        assert_eq!(&sent[0][..2], &[0xb5, 0xe8], "srtp's header word first");
+        assert_eq!(
+            u16::from_le_bytes([sent[0][8], sent[0][9]]),
+            mkcp_fec::TYPE_DATA,
+            "then the FEC packet's type"
+        );
+        let dropped = sent
+            .iter()
+            .position(|datagram| {
+                u16::from_le_bytes([datagram[8], datagram[9]]) == mkcp_fec::TYPE_DATA
+                    && u32::from_le_bytes(datagram[4..8].try_into().expect("four bytes")) == 1
+            })
+            .expect("a data packet to lose");
+        for (at, datagram) in sent.iter().enumerate() {
+            if at == dropped {
+                continue;
+            }
+            link.b.recv(datagram, link.now).expect("b reads it");
+        }
+
+        let mut got = vec![0u8; body.len()];
+        let mut total = 0;
+        while total < body.len() {
+            let n = link.b.read(&mut got[total..]);
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        assert_eq!(
+            total,
+            body.len(),
+            "the lost datagram was rebuilt behind the header"
+        );
+        assert_eq!(&got[..total], &body[..]);
+    }
+
+    /// The tune's header name is resolved where it is used: a shape this kernel has is a shape, and one
+    /// it does not is an error.
+    #[test]
+    fn the_header_name_reaches_the_connection() {
+        assert_eq!(obfs_link("dtls").a.obfs_kind(), Some("dtls"));
+        assert_eq!(
+            Link::new().a.obfs_kind(),
+            None,
+            "nothing asked for, nothing worn"
+        );
+        let e = Tune {
+            header: "dns".to_string(),
+            ..Tune::default()
+        }
+        .obfs()
+        .expect_err("not a fixed header");
+        assert!(e.contains("not implemented"), "got: {e}");
     }
 
     /// The shard counts are the tune's, and FEC is on only when both of them are positive - the
@@ -869,10 +1040,19 @@ mod tests {
         );
         assert!(!empty.congestion);
 
-        // `header` and `seed` are keys that method reads and this kernel has no layer for, so they are
-        // refused by name rather than quietly dropped.
-        assert!(serde_json::from_str::<Tune>(r#"{"header":"srtp"}"#).is_err());
+        // `header` is a key that method reads and this kernel now has shapes for; `seed` is one it reads
+        // and this kernel has no layer for, so that one is refused by name rather than quietly dropped.
+        let header: Tune =
+            serde_json::from_str(r#"{"header":"wechat-video"}"#).expect("a shape it has");
+        assert_eq!(
+            header.obfs().expect("a shape"),
+            Some(mkcp_obfs::Kind::Wechat)
+        );
         assert!(serde_json::from_str::<Tune>(r#"{"seed":"a seed"}"#).is_err());
+        assert!(
+            serde_json::from_str::<Tune>(r#"{"obfs":"srtp"}"#).is_err(),
+            "and a key the engine does not read is not one either"
+        );
     }
 
     /// What FEC changes on the wire: without it a datagram is a bare KCP segment, with it every

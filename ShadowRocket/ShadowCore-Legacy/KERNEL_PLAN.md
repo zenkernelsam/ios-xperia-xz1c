@@ -250,6 +250,13 @@
   而内核没有 obfs/AES 这两层，所以用 `deny_unknown_fields` **按名报错**而不是静默丢弃。`write_buffer` 不是
   `kcpSettings` 的键（引擎也不从那里读），所以保持内核默认。in-flight 公式已核实为引擎口径：
   `capacity/mtu/(1000/tti)`、下限 8。
+  ✅ **`header`（obfs）也接上了（`core/src/mkcp_obfs.rs`）**：五种定长形状——srtp(4B) / utp(4B) /
+  wechat-video(13B) / dtls(13B) / wireguard(4B)——逐字节取自引擎的 `DLWMkcpObfsSRTP/UTP/Wechat/DTLS/
+  Wireguard` 的 `serializeBytes:`，并与对端 `finalmask/header/<name>/conn.go` **互为 byte-for-byte 对照**
+  （引擎的常数写成 native-LE 字面量，线上字节一致）。`Tune.header` 就是 `kcpSettings` 的那个键；头在
+  **最外层**（`flush` 最后加、`recv` 最先去），FEC 在它里面。读侧与两侧实现一样只跳过定长；计数器
+  srtp/utp/wechat/dtls 与对端一样从随机起步。**按名拒绝**：`dns`（一整个 DNS 应答）与 `custom`（调用方
+  提供的 mask）；`seed`（AES 安全层）仍未实现，也是报错而不是静默。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

@@ -94,7 +94,7 @@ fn open_socket(srv: &Server, timeout: Duration) -> io::Result<Box<dyn Stream>> {
             // The node's own `kcpSettings`, plus the two keys its FEC is asked for under.
             datashard: srv.datashard,
             parityshard: srv.parityshard,
-            ..srv.kcp_tune
+            ..srv.kcp_tune.clone()
         };
         // The shard counts the node asks for are checked here rather than ignored: `mkcp_fec` is the one
         // answer to whether a pair can be made at all.
@@ -103,6 +103,11 @@ fn open_socket(srv: &Server, timeout: Duration) -> io::Result<Box<dyn Stream>> {
                 .and_then(|_| crate::mkcp_fec::Decoder::new(data, parity))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
+        // And so is the header's name: a shape this kernel has no obfuscation for is refused rather than
+        // leaving the connection bare, which is the failure that would matter - the peer would be looking
+        // for a header and find a KCP packet.
+        tune.obfs()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         return Ok(Box::new(crate::backend::mkcp::MkcpStream::connect(
             &srv.host, srv.port, conv, tune,
         )?));
