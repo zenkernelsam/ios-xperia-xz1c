@@ -337,6 +337,15 @@ impl Parser {
 /// readers and a per-stream loopback wake pipe gives `poll_socket` callers a
 /// real descriptor, so one blocking read can never starve another stream the
 /// way a shared read mutex would.
+/// `-[DLWMuxSession window]` — 0xA00000 on iOS-on-Mac, 0x200000 on a
+/// modern OS, 0x20000 on older ones; the Windows port takes the modern
+/// value. Read flow control only: nothing goes on the wire for it.
+const WINDOW: usize = 0x200000;
+
+/// `-[DLWMuxSession maxReuseTimes]` — `xmmword_10055F460` low half; the
+/// `isFull`/`shouldRemove` reuse cap is therefore inert but ported anyway.
+const MAX_REUSE_TIMES: u64 = u64::MAX;
+
 struct Core {
     state: Mutex<State>,
     /// Signalled on every delivery, stream end and session death.
@@ -362,6 +371,14 @@ struct State {
     /// `markSessionIdle` — when the live-stream count dropped to zero.
     /// `None` while a stream is open or the session has just started.
     idle_since: Option<std::time::Instant>,
+    /// `consumed` — bytes delivered into stream queues but not yet read
+    /// by the app (`increaseConsumed:`/`ackWithConsumed:`).
+    consumed: usize,
+    /// `readsPaused` — the pump suspends the transport read while set.
+    reads_paused: bool,
+    /// `reuseTimes` — streams ever opened here; `isFull` compares it
+    /// against `maxReuseTimes` (u64::MAX, so the cap never fires).
+    reuse_times: u64,
 }
 
 struct WriteCore {
@@ -382,6 +399,17 @@ fn pump(mut io: Box<dyn Stream>, core: Arc<Core>) {
     let mut parser = Parser::new();
     let mut tmp = [0u8; 16 * 1024];
     loop {
+        // `readsPaused` — `setReadsPaused:` in the binary suspends the
+        // socket's read source; here the pump parks instead of reading.
+        {
+            let mut st = core.state.lock().unwrap();
+            while st.reads_paused && st.dead.is_none() {
+                st = core.avail.wait(st).unwrap();
+            }
+            if st.dead.is_some() {
+                return;
+            }
+        }
         let res = io.read(&mut tmp);
         let mut st = core.state.lock().unwrap();
         match res {
@@ -416,6 +444,7 @@ fn pump(mut io: Box<dyn Stream>, core: Arc<Core>) {
 fn route(st: &mut State, ev: Event) {
     match ev {
         Event::Data(sid, data) => {
+            let n = data.len();
             let delivered = if let Some(q) = st.dqueues.get_mut(&sid) {
                 q.push_back(data);
                 true
@@ -426,6 +455,12 @@ fn route(st: &mut State, ev: Event) {
                 false
             };
             if delivered {
+                // `increaseConsumed:` — the manager only counts a delivery
+                // that actually reached a connection's queue.
+                st.consumed += n;
+                if !st.reads_paused && st.consumed > WINDOW {
+                    st.reads_paused = true;
+                }
                 if let Some(w) = st.wakes.get(&sid) {
                     let _ = w.send(&[0]);
                 }
@@ -439,6 +474,15 @@ fn route(st: &mut State, ev: Event) {
                 }
             }
         }
+    }
+}
+
+/// `ackWithConsumed:` — the app drained `n` queued bytes; once the backlog
+/// falls below a quarter window (`window > 4 * consumed`) reads resume.
+fn ack_consumed(st: &mut State, n: usize) {
+    st.consumed = st.consumed.saturating_sub(n);
+    if st.reads_paused && WINDOW > 4 * st.consumed {
+        st.reads_paused = false;
     }
 }
 
@@ -471,6 +515,9 @@ impl MuxSession {
                     // A fresh session starts idle — `markSessionIdle` never
                     // ran, but the group's cleanup treats it the same.
                     idle_since: Some(std::time::Instant::now()),
+                    consumed: 0,
+                    reads_paused: false,
+                    reuse_times: 0,
                 }),
                 avail: Condvar::new(),
                 wr: Mutex::new(WriteCore { io, dead: false }),
@@ -530,6 +577,7 @@ impl MuxSession {
             }
             st.wakes.insert(sid, wake_wr);
             st.idle_since = None; // `markSessionActive`
+            st.reuse_times = st.reuse_times.saturating_add(1); // `addStream:`
         }
         if let Err(e) = self.write_frame(sid, STATUS_NEW, network, &meta) {
             let mut st = self.core.state.lock().unwrap();
@@ -566,6 +614,12 @@ impl MuxSession {
             Ok(()) => Ok(()),
             Err(e) => {
                 wr.dead = true;
+                // A failed transport write kills the session read side too
+                // (`prepareDisconnect`) — including a pump parked by
+                // `readsPaused`, which otherwise waits forever.
+                let mut st = self.core.state.lock().unwrap();
+                st.dead = Some(e.to_string());
+                self.core.avail.notify_all();
                 Err(e)
             }
         }
@@ -579,10 +633,13 @@ impl MuxSession {
         st.dqueues.remove(&sid);
         st.wakes.remove(&sid);
         st.ended.insert(sid);
-        // `removeStreamId:` — an emptied session marks itself idle and the
-        // group's idle timer resumes.
+        // `removeStreamId:` — an emptied session marks itself idle, resumes
+        // the group's idle timer, and force-clears `readsPaused` (the
+        // binary clears the flag on empty even if `consumed` is nonzero).
         if st.queues.is_empty() && st.dqueues.is_empty() {
             st.idle_since = Some(std::time::Instant::now());
+            st.reads_paused = false;
+            self.core.avail.notify_all();
         }
     }
 
@@ -592,10 +649,11 @@ impl MuxSession {
         st.queues.len() + st.dqueues.len()
     }
 
-    /// `-[DLWMuxSession isFull]` — `reuseTimes > maxReuseTimes` never fires
-    /// (`u64::MAX`), so fullness is just `total > 7`.
+    /// `-[DLWMuxSession isFull]` — `reuseTimes > maxReuseTimes || total > 7`;
+    /// the reuse half never fires (`u64::MAX`) but is checked anyway.
     pub fn is_full(&self) -> bool {
-        self.stream_count() > 7
+        let st = self.core.state.lock().unwrap();
+        st.reuse_times > MAX_REUSE_TIMES || st.queues.len() + st.dqueues.len() > 7
     }
 
     /// `shouldCleanupAfterIdleTimeout:` — the session has carried no stream
@@ -664,6 +722,8 @@ impl Read for MuxStream {
                         if q.is_empty() {
                             self.drain_wake();
                         }
+                        ack_consumed(&mut st, d.len());
+                        sh.sess.core.avail.notify_all();
                         return Ok(n);
                     }
                 }
@@ -676,6 +736,8 @@ impl Read for MuxStream {
                     if q.is_empty() {
                         self.drain_wake();
                     }
+                    ack_consumed(&mut st, n);
+                    sh.sess.core.avail.notify_all();
                     return Ok(n);
                 }
             }
@@ -1035,5 +1097,74 @@ mod tests {
         drop(streams);
         assert_eq!(sess.stream_count(), 0);
         assert!(sess.idle_expired(Duration::ZERO));
+    }
+
+    /// `increaseConsumed:`/`ackWithConsumed:` — deliveries count against
+    /// `window` until the app drains below a quarter of it.
+    #[test]
+    fn flow_control_pause_resume() {
+        let mut st = State {
+            queues: HashMap::from([(1u16, VecDeque::new())]),
+            dqueues: HashMap::new(),
+            wakes: HashMap::new(),
+            ended: HashSet::new(),
+            dead: None,
+            idle_since: None,
+            consumed: 0,
+            reads_paused: false,
+            reuse_times: 0,
+        };
+        route(&mut st, Event::Data(1, vec![0xAA; WINDOW]));
+        assert_eq!(st.consumed, WINDOW);
+        assert!(!st.reads_paused); // over the window, not at it
+        route(&mut st, Event::Data(1, vec![0xAA]));
+        assert!(st.reads_paused); // consumed = WINDOW + 1 → suspend
+                                  // Drain to exactly a quarter window — `window > 4*consumed` is
+                                  // strict, so the pause still holds.
+        ack_consumed(&mut st, WINDOW / 4 * 3 + 1);
+        assert_eq!(st.consumed, WINDOW / 4);
+        assert!(st.reads_paused);
+        ack_consumed(&mut st, 1);
+        assert!(!st.reads_paused); // one byte under a quarter → resume
+                                   // `removeStreamId:` on an emptied session force-clears the flag.
+        st.reads_paused = true;
+        st.consumed = WINDOW + 100;
+        let sess = MuxSession {
+            core: Arc::new(Core {
+                state: Mutex::new(st),
+                avail: Condvar::new(),
+                wr: Mutex::new(WriteCore {
+                    io: Box::new(Sink),
+                    dead: false,
+                }),
+                next_sid: Mutex::new(1),
+            }),
+        };
+        sess.end_stream(1);
+        let st = sess.core.state.lock().unwrap();
+        assert!(!st.reads_paused);
+        assert!(st.idle_since.is_some());
+    }
+
+    /// Discards writes, EOFs reads — enough `Stream` for `Core` plumbing.
+    struct Sink;
+
+    impl Read for Sink {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Stream for Sink {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            Ok(Box::new(Sink))
+        }
     }
 }
