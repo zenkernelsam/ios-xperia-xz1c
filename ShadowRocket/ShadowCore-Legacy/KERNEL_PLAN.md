@@ -256,7 +256,14 @@
   （引擎的常数写成 native-LE 字面量，线上字节一致）。`Tune.header` 就是 `kcpSettings` 的那个键；头在
   **最外层**（`flush` 最后加、`recv` 最先去），FEC 在它里面。读侧与两侧实现一样只跳过定长；计数器
   srtp/utp/wechat/dtls 与对端一样从随机起步。**按名拒绝**：`dns`（一整个 DNS 应答）与 `custom`（调用方
-  提供的 mask）；`seed`（AES 安全层）仍未实现，也是报错而不是静默。
+  提供的 mask）；`seed`（安全层）仍未实现，是**报错而不是静默**——但契约已取证（2026-09-23）：
+  `-[DLWMkcpConfig initWithJSON:]` 读到 `seed` 就 `[[DLWMkcpCrypt alloc] initWithSeed:seed]` 并 `setSecurity:`；
+  而 `-[DLWMkcpCrypt initWithSeed:]` 是 **AEAD**：`sub_1002EA1FC(seed, len, out32)` 先派生 **32 字节**，再
+  `EVP_EncryptInit_ex(ctx, cipher, NULL, key, NULL)`，随后 `EVP_CIPHER_CTX_ctrl(ctx, 9, 12, 0)`——ctrl 9 +
+  12 即 **12 字节 nonce** ⇒ 与 kcp-go 的 `aeadCrypt`（`Seal/Open/NonceSize/Overhead`，`DLWMkcpCrypt` 同名同形）
+  是同一个东西，即 **AES-GCM**，与 `crate::kcp_crypt` 现在只做的 CFB 形态是**兄弟分支**（也就是 `DLWKcpBlockCrypt`
+  里那个 `aeadMode`/`noceSize` 分支）。**待查（下一步用 IDA MCP `decompile 0x1002EA1FC`）**：那 32 字节是怎么
+  派生的（若只是 SHA-256(seed) 取前 16 字节，`seed` 这层就能在 `kcp_crypt` 里用现成的 `aes-gcm` 补齐）。
   ✅ **它的活对端验证做成了（2026-09-23）**：Xray 这一版把 header 换成了 `streamSettings.udpmasks`（类型名
   `header-srtp`/`header-utp`/`header-wechat`/`header-dtls`/`header-wireguard`，另有 `header-dns`/`header-custom`，
   均已取证）——但**这次没有把它固化成 interop 段**：我按此把 mKCP 段改成六种 header 各跑一轮，第一次（19:07）
