@@ -14,8 +14,10 @@
 //! cmd-5 session streams and the LABEL_29 obfs — `http` (flag 4, GET-body
 //! wrap) and `tls` (flag 8, ClientHello disguise) on the v1–v5 legacy
 //! paths, with selfTLS (`server.tls`/`obfs=wss|ssl`) wrapping the socket
-//! underneath everywhere. Still reported rather than faked: QUIC UDP
-//! (`usesQUICProxy`) and `obfs=quic`.
+//! underneath everywhere, and the `usesQUICProxy` UDP channel — a plain
+//! UDP socket to the server whose first datagram is a sealed v5 bind
+//! record and whose remaining traffic rides raw (`flags & 0x80`). Still
+//! reported rather than faked: `obfs=quic` (a real QUIC transport).
 
 use super::{Backend, Datagrams, Server};
 use crate::backend::ss::RecordStream;
@@ -24,7 +26,7 @@ use crate::io_util::{Stream, TcpStreamBox};
 use crate::snell;
 use crate::tls;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex};
 
 struct Snell {
@@ -356,11 +358,24 @@ impl Backend for Snell {
                 "snell udp needs version >= 3",
             ));
         }
-        if self.version == 5 && self.udp_mode == 2 && quic_matched {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "snell usesQUICProxy for this traffic - not implemented",
-            ));
+        // `-[DLWSnellBackend usesQUICProxy]`: `!mux && isDatagram &&
+        // quicMatched && server.udp==2 && version==5 && (obfs empty|"none")`.
+        // `usesUDPTransport` runs that channel over a plain UDP socket to
+        // the server (`DLWTcpRelaySocket` → `DLWUdpSocket`), not the
+        // TCP-backed datagram path below.
+        if quic_matched
+            && self.udp_mode == 2
+            && self.version == 5
+            && !self.mux
+            && matches!(self.srv.obfs.as_str(), "" | "none")
+        {
+            return Ok(Box::new(SnellQuicUdp::connect(
+                self.host.as_str(),
+                self.port,
+                &self.psk,
+                host,
+                port,
+            )?));
         }
         let addr = snell::udp_addr(host, port, atyp)?;
         let head = snell::handshake_udp();
@@ -703,6 +718,93 @@ impl Stream for Snell45 {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         io.shutdown_write()
+    }
+}
+
+/// The `usesQUICProxy` channel: a plain UDP socket to the server
+/// (`usesUDPTransport` swaps the relay's TCP socket for `DLWUdpSocket`).
+/// The first datagram is `sub_100157FEC`'s sealed bind — one v5 record
+/// whose plaintext is `01 01 00 ‖ hlen ‖ host ‖ port:2BE ‖ payload`,
+/// naming the UDP *target* (the relay's `-[DLWBackend host]/port`), not
+/// the server. Flag 0x80 latches on success so every later write is the
+/// raw payload, and `backendReadData` returns datagrams untouched — the
+/// "QUIC" is the sniffed client traffic this mode exists to carry, not a
+/// QUIC stack underneath.
+struct SnellQuicUdp {
+    udp: UdpSocket,
+    psk: String,
+    /// `01 01 00 ‖ hlen ‖ host ‖ port:2BE` — the bind prefix the first
+    /// `send` seals ahead of its payload.
+    head: Vec<u8>,
+    bound: bool,
+}
+
+impl SnellQuicUdp {
+    fn connect(
+        srv_host: &str,
+        srv_port: u16,
+        psk: &str,
+        host: &str,
+        port: u16,
+    ) -> io::Result<Self> {
+        let hb = host.as_bytes();
+        if hb.is_empty() || hb.len() > 0xFF {
+            return Err(invalid("snell quic host must be 1..=255 bytes".into()));
+        }
+        let addr = (srv_host, srv_port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{srv_host} resolved to nothing"),
+                )
+            })?;
+        let bind: &str = if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let udp = UdpSocket::bind(bind)?;
+        udp.connect(addr)?;
+        udp.set_nonblocking(true)?;
+        let mut head = Vec::with_capacity(6 + hb.len());
+        head.extend_from_slice(&[0x01, 0x01, 0x00]);
+        head.push(hb.len() as u8);
+        head.extend_from_slice(hb);
+        head.extend_from_slice(&port.to_be_bytes());
+        Ok(SnellQuicUdp {
+            udp,
+            psk: psk.to_string(),
+            head,
+            bound: false,
+        })
+    }
+}
+
+impl Datagrams for SnellQuicUdp {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.bound {
+            // `flags & 0x80` → LABEL_8: raw payload passthrough.
+            return self.udp.send(data).map(|_| ());
+        }
+        let mut pt = Vec::with_capacity(self.head.len() + data.len());
+        pt.extend_from_slice(&self.head);
+        pt.extend_from_slice(data);
+        // `sub_100157FEC` builds a fresh ctx — new IV, new derived key —
+        // on every call, so a failed send retries under a new derivation.
+        let mut sealed = Vec::with_capacity(pt.len() + 16 + snell::HEADER_SEALED + 16);
+        snell::V45Sealer::client_unpadded(self.psk.as_bytes())?.seal_once(&mut sealed, &pt)?;
+        self.udp.send(&sealed)?;
+        self.bound = true;
+        Ok(())
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // `backendReadData`'s usesQUICProxy branch returns data unchanged.
+        self.udp.recv(buf)
+    }
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        Some(crate::poller::socket(&self.udp))
     }
 }
 
@@ -1481,6 +1583,45 @@ mod tests {
         udp_obfs_round_trip(5, "tls");
     }
 
+    /// `usesQUICProxy` end to end: v5 + `udp=2` + a QUIC sniff takes the
+    /// raw-UDP channel — the Go peer's snell udp relay opens the sealed
+    /// bind record and echoes payloads back, proving the bind and the
+    /// flag-0x80 raw legs against an independent stack.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn snell5_quic_proxy_relay_round_trips() {
+        let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
+        let mut n = node(&host, port, 5);
+        n.udp = 2;
+        let (thost, tport) = env_addr("SHADOWCORE_INTEROP_UDP_TARGET");
+        let backend = new(&n).expect("backend");
+        let mut chan = backend.dial_udp(&thost, tport, 3, true).expect("dial_udp");
+        let mut buf = [0u8; 2048];
+        for msg in [
+            b"SHADOWCORE-SNELL-QUIC".as_slice(),
+            b"raw-second".as_slice(),
+        ] {
+            chan.send(msg).expect("send");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                match chan.recv(&mut buf) {
+                    Ok(got) => {
+                        assert_eq!(&buf[..got], msg, "quic udp: echo differs");
+                        break;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "quic udp: node stalled before the echo"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("quic udp: {e}"),
+                }
+            }
+        }
+    }
+
     /// selfTLS on a legacy path: `obfs=ssl` is not a LABEL_29 flag — it
     /// wraps the whole socket in pinned-cert TLS and the record layer
     /// rides inside, no obfs flag set.
@@ -1667,6 +1808,103 @@ mod session_tests {
         ] {
             assert_eq!(snell(v, mux).legacy_obfs(), expect, "v{v} mux={mux}");
         }
+    }
+
+    /// A `dial_udp`-shaped node: `Server::default()` for the obfs field,
+    /// loopback server address, and the knobs the QUIC predicate reads.
+    fn qnode(sport: u16, v: u8, udp: u8, mux: bool, obfs: &str) -> Snell {
+        Snell {
+            srv: Server {
+                obfs: obfs.into(),
+                ..Default::default()
+            },
+            host: "127.0.0.1".into(),
+            port: sport,
+            version: v,
+            psk: "snell-psk".into(),
+            method: "aes-256-gcm".into(),
+            udp_mode: udp,
+            v6mode: 0,
+            mux,
+            tls: None,
+        }
+    }
+
+    /// `usesQUICProxy`'s full predicate — every clause must hold, so each
+    /// leg that flips one clause falls through to the TCP-backed datagram
+    /// path and dies on a refused connect to a dead port, while the two
+    /// accepted obfs spellings ("" and "none") bind a live UDP channel.
+    #[test]
+    fn quic_proxy_predicate_matches_the_binary() {
+        for (v, udp, mux, obfs, matched) in [
+            (5u8, 2u8, true, "", true),  // isMux veto
+            (5, 1, false, "", true),     // udp != 2
+            (5, 2, false, "", false),    // !quicMatched
+            (4, 2, false, "", true),     // version != 5
+            (6, 2, false, "", true),     // version != 5
+            (5, 2, false, "http", true), // obfs nonempty, not "none"
+            (5, 2, false, "tls", true),  // same
+            (3, 2, false, "", true),     // v3 is too old for the channel
+        ] {
+            let b = qnode(1, v, udp, mux, obfs);
+            assert!(
+                b.dial_udp("target.example", 443, 3, matched).is_err(),
+                "v{v} udp={udp} mux={mux} obfs={obfs:?} matched={matched} must not take the quic channel"
+            );
+        }
+        // `obfs=""` and `obfs="none"` both take the channel; UDP connect
+        // succeeds against the dead port where every TCP leg refused.
+        for obfs in ["", "none"] {
+            qnode(1, 5, 2, false, obfs)
+                .dial_udp("target.example", 443, 3, true)
+                .unwrap_or_else(|e| panic!("obfs={obfs:?} must bind the quic channel: {e}"));
+        }
+    }
+
+    /// The channel itself: first `send` goes out as one sealed v5 record
+    /// whose plaintext is `01 01 00 ‖ hlen ‖ host ‖ port:2BE ‖ payload`,
+    /// every later `send` is the raw payload, and `recv` returns raw
+    /// datagrams — all on a plain UDP socket to the server.
+    #[test]
+    fn quic_proxy_binds_once_then_rides_raw() {
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind server");
+        let sport = server.local_addr().unwrap().port();
+        let b = qnode(sport, 5, 2, false, "");
+        let mut ch = b.dial_udp("quic.example", 443, 3, true).expect("dial_udp");
+
+        ch.send(b"ping").expect("bind datagram");
+        let mut buf = [0u8; 2048];
+        let (n, peer) = server.recv_from(&mut buf).expect("bind packet");
+        let mut opener = snell::V45Opener::client(b"snell-psk");
+        opener.feed(&buf[..n]);
+        let mut expected = vec![0x01, 0x01, 0x00, 0x0C];
+        expected.extend_from_slice(b"quic.example");
+        expected.extend_from_slice(&443u16.to_be_bytes());
+        expected.extend_from_slice(b"ping");
+        match opener.next().expect("open bind") {
+            Some(snell::V45Record::Data(pt)) => assert_eq!(pt, expected),
+            _ => panic!("bind packet is not a data record"),
+        }
+
+        // Flag 0x80 latched: the next datagram is raw payload.
+        ch.send(b"raw-dgram").expect("raw datagram");
+        let (n, _) = server.recv_from(&mut buf).expect("raw packet");
+        assert_eq!(&buf[..n], b"raw-dgram");
+
+        // Reads pass through untouched.
+        server.send_to(b"a-reply", peer).expect("reply");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let n = loop {
+            match ch.recv(&mut buf) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "reply never arrived");
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("recv: {e}"),
+            }
+        };
+        assert_eq!(&buf[..n], b"a-reply");
     }
 
     struct PipeState {

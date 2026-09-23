@@ -1,13 +1,31 @@
 # Devin 交付状态
 
 status: WORKING
-iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A33（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs / Socks5·SSocks5·HTTP·HTTPS / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证 / **Sudoku**：KIP+record AEAD+数独混淆+HTTP mask 全克隆，官方 Go peer 十矩阵实证 / **Lua**：DLWLuaBackend 全克隆——vendored Lua 5.3 VM + http/crypto/network/backend 四模块 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
+iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A35（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs + usesQUICProxy udp=2 通道 / Socks5·SSocks5·HTTP·HTTPS / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证 / **Sudoku**：KIP+record AEAD+数独混淆+HTTP mask 全克隆，官方 Go peer 十矩阵实证 / **Lua**：DLWLuaBackend 全克隆——vendored Lua 5.3 VM + http/crypto/network/backend 四模块 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
 candidate_head: UNSET
 candidate_fingerprint: UNSET
 feedback_seen: R011
 updated_at: 2026-09-23
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
+
+## A35 自主包 — Snell `usesQUICProxy` UDP 通道克隆（udp=2 QUIC 代理：首包密封绑定 + 后续裸 UDP 直通）
+
+**证据链（IDA/PacketTunnel 逐函数 decompile+反汇编核对：判定 `-[DLWSnellBackend usesQUICProxy]` `0x1000E97FC`、传输选择 `usesUDPTransport`/`-[DLWStreamRelaySocket initWithServer:…]` `0x1000F9E90`（UDP transport 后端被 stream relay 拒绝→经 `DLWTcpRelaySocket`→`DLWUdpSocket` 纯 UDP）、写路径 `backendWriteData:` `0x1000E9EE4`、绑定密封 `sub_100157FEC`+`sub_100157C30`+`sub_100157E34`、AEAD 原语 `sub_1001583B4`（EVP GCM：key=argon2id 输出截 16B、nonce12 大端自增）、读路径 `backendReadData` `0x1000EA37C`）**：
+
+- **判定（逐子句）**：`!isMux && isDatagram && quicMatched && server.udp==2 && version==5 && (obfs 空 | "none")`——先前实现缺 `!mux` 与 obfs 两子句，已按二进制收紧。
+- **通道**：非 QUIC 协议栈——`usesUDPTransport` 把 relay 的 TCP socket 换成 `DLWUdpSocket` 直连服务器；名字指被代理的 QUIC 流量。
+- **首包（bind）**：明文 `01 01 00 ‖ hlen:1 ‖ host ‖ port:2BE ‖ payload`（目标为 UDP 目的端，非服务器）→ `sub_100157FEC` 单条 v5 record（pad=0）→ 线上 `[iv16][sealed hdr7][sealed pt]`；host 必须 1..=255B，总长 <0x10000；写成功后 `flags|=0x80`。失败重发重建 ctx（新随机 IV/新派生密钥）——已克隆。
+- **后续/读**：`flags&0x80`→LABEL_8 裸载荷直通；`backendReadData` usesQUICProxy 分支原样返回数据报。
+- **写读不对称（照原样克隆）**：写侧 cap=0xFFFF（`sub_100157FEC` u16 检查），读侧 `sub_100158104` 以 `len>>14`/`pad>>14` 拒 >0x3FFF——超宽 bind 可发出但对端不可解。
+
+**Rust 实现**：`snell.rs` 增 `V45Sealer::seal_once`（u16 界单 record）；`backend/snell.rs` 增 `SnellQuicUdp{udp,psk,head,bound}`——`connect` 解析服务器地址→非阻塞 `UdpSocket::connect`，首 `send` 现场构造 `client_unpadded` sealer 密封 `head‖payload`（每次尝试新 IV），`bound` 闩后裸发，`recv` 直通，`poll_socket` 暴露 fd；`dial_udp` 按六子句精确判定后返回该通道。
+
+**验证（全部实测 exit 0）**：
+
+- 新单测 3 项：`the_quic_bind_record_is_one_u16_record`（≤0x3FFF 回环、>0x3FFF 可封不可解=不对称断言、≥0x10000 拒绝）；`quic_proxy_predicate_matches_the_binary`（8 负腿逐子句翻转→TCP 路径拒连 vs `""`/`"none"` 两正腿→UDP 通道建立）；`quic_proxy_binds_once_then_rides_raw`（真 UDP 对：首包经 `V45Opener` 解出 `01 01 00‖hlen‖host‖port‖payload` 逐字节断言、次包裸字节断言、`recv` 原样回传）。
+- **Go 独立 peer 互通腿**：`scripts/interop/main.go` 增 `-snell-udp`（`serveSnellUDP`——stdlib argon2/AES 独立实现服务器侧 bind 契约：首数据报解密封 record→解析目标→转发裸载荷双向），`#[ignore]` 测试 `snell5_quic_proxy_relay_round_trips` 双腿（绑定包载荷 echo + 裸包 echo）实测 **ok**。
+- 全套 `cargo test`：**725 passed / 0 failed / 123 ignored**；`cargo fmt` clean。
 
 ## A34 自主包 — VMess 安全矩阵全克隆（aes-128-gcm / chacha20-poly1305 / none / zero + SHAKE128 长度掩码 + 尾随随机垫）
 

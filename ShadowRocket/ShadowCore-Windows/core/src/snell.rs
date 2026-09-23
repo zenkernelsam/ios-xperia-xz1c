@@ -233,6 +233,17 @@ impl V45Sealer {
         Ok(())
     }
 
+    /// `sub_100157FEC`: the QUIC-proxy bind — exactly one record whose
+    /// plaintext may run to the wire header's `u16` (the call site rejects
+    /// `pt ≥ 0x10000`), not the stream layer's 0x3FFF chunk cap. The IV is
+    /// prepended by `seal_record` on this first (and only) record.
+    pub fn seal_once(&mut self, out: &mut Vec<u8>, pt: &[u8]) -> io::Result<()> {
+        if pt.len() > 0xFFFF {
+            return Err(invalid("snell: bind payload over 0xffff"));
+        }
+        self.seal_record(out, pt)
+    }
+
     fn seal_record(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
         let pad = if self.iv_sent { 0 } else { self.pad as usize };
         if !self.iv_sent {
@@ -1428,6 +1439,43 @@ mod tests {
         assert!(sealer
             .seal(&mut wire, &vec![0u8; MAX_RECORD + 1], true)
             .is_err());
+    }
+
+    /// `sub_100157FEC`: the QUIC-proxy bind is one unpadded record allowed
+    /// up to the u16 wire bound — beyond refuses. The write cap (0xFFFF)
+    /// is wider than the read cap (`len >> 14` in `sub_100158104`), the
+    /// original's own asymmetry: an oversized bind seals but no peer can
+    /// open it.
+    #[test]
+    fn the_quic_bind_record_is_one_u16_record() {
+        let mut sealer = V45Sealer::with_iv(b"psk", [9u8; 16], 0).unwrap();
+        assert!(sealer
+            .seal_once(&mut Vec::new(), &vec![0u8; 0x10000])
+            .is_err());
+
+        let pt = vec![0xABu8; 4000];
+        let mut wire = Vec::new();
+        sealer.seal_once(&mut wire, &pt).unwrap();
+        assert_eq!(wire.len(), 16 + HEADER_SEALED + pt.len() + TAG);
+        assert_eq!(&wire[..16], &[9u8; 16]);
+        let mut opener = V45Opener::client(b"psk");
+        opener.feed(&wire);
+        match opener.next().unwrap() {
+            Some(V45Record::Data(got)) => assert_eq!(got, pt),
+            _ => panic!("expected the bind record"),
+        }
+        assert!(opener.next().unwrap().is_none());
+
+        // Past the reader's 0x3FFF gate the record still seals — the
+        // write side's wider bound is faithfully wider.
+        let mut wide = Vec::new();
+        V45Sealer::with_iv(b"psk", [9u8; 16], 0)
+            .unwrap()
+            .seal_once(&mut wide, &vec![0u8; MAX_RECORD + 1])
+            .unwrap();
+        let mut opener = V45Opener::client(b"psk");
+        opener.feed(&wide);
+        assert!(opener.next().is_err());
     }
 
     // ==== v6 shaped ========================================================

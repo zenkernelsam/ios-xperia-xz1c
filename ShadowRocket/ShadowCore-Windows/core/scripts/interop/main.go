@@ -2228,6 +2228,7 @@ func main() {
 	snellMode := "shaped"
 	snellReuse := false
 	snellObfs := ""
+	snellUDP := false
 	ssUDP := false
 	udpEcho := false
 	udpAssoc := false
@@ -2385,6 +2386,8 @@ func main() {
 			}
 			snellObfs = args[1]
 			args = args[1:]
+		case "-snell-udp":
+			snellUDP = true
 		case "-ss-udp":
 			ssUDP = true
 		case "-udp-echo":
@@ -2692,6 +2695,13 @@ func main() {
 	}
 	if snell {
 		if err := serveSnell(args[0], snellPSK, snellVersion, snellMode, snellReuse, tlsCertPath, snellObfs); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if snellUDP {
+		if err := serveSnellUDP(args[0], snellPSK); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -3294,6 +3304,109 @@ func snellUDPReplyAddr(ip net.IP, port uint16) ([]byte, error) {
 		return binary.BigEndian.AppendUint16(out, port), nil
 	}
 	return nil, fmt.Errorf("snell reply addr not an ip")
+}
+
+// serveSnellUDP is the udp=2 server leg the client's QUIC-proxy channel
+// speaks to: the first datagram from a source is one sealed v5 record
+// `[iv16][sealed(hdr7)][sealed(pt)]` whose plaintext is
+// `01 01 00 ‖ hlen ‖ host ‖ port:2BE ‖ payload` — the bind that names the
+// target. Every later datagram from that source is the raw payload, and
+// upstream replies go back raw: after the bind the channel carries no
+// snell crypto at all. Written from the same decompiled contract, on Go's
+// stdlib argon2/AES.
+func serveSnellUDP(port string, psk string) error {
+	addr, err := net.ResolveUDPAddr("udp", "127.0.0.1:"+port)
+	if err != nil {
+		return err
+	}
+	sock, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("listening %s snell udp relay\n", sock.LocalAddr().String())
+	type flow struct{ up *net.UDPConn }
+	flows := map[string]flow{}
+	buf := make([]byte, 65535)
+	for {
+		n, src, err := sock.ReadFromUDP(buf)
+		if err != nil {
+			return err
+		}
+		pkt := append([]byte(nil), buf[:n]...)
+		key := src.String()
+		if f, ok := flows[key]; ok {
+			if _, err := f.up.Write(pkt); err != nil {
+				fmt.Fprintf(os.Stderr, "snell-udp: upstream write: %v\n", err)
+			}
+			continue
+		}
+		// Bind packet: `iv16 ‖ sealed(hdr7) ‖ sealed(pt)`. Non-conforming
+		// datagrams are dropped — the relay learns a flow only from a
+		// well-formed sealed bind.
+		if len(pkt) < 16+23+tagLen {
+			continue
+		}
+		g, err := snell45New(psk, pkt[:16])
+		if err != nil {
+			continue
+		}
+		nonce := make([]byte, 12)
+		hdr, err := g.Open(nil, nonce, pkt[16:39], nil)
+		if err != nil {
+			continue
+		}
+		incNonce(nonce)
+		if len(hdr) != 7 || hdr[0] != 4 {
+			continue
+		}
+		pad := int(binary.BigEndian.Uint16(hdr[3:5]))
+		plen := int(binary.BigEndian.Uint16(hdr[5:7]))
+		if pad != 0 || len(pkt) != 39+plen+tagLen {
+			continue
+		}
+		pt, err := g.Open(nil, nonce, pkt[39:], nil)
+		if err != nil {
+			continue
+		}
+		// pt = `01 01 00 ‖ hlen ‖ host ‖ port:2BE ‖ payload`.
+		if len(pt) < 6 || pt[0] != 0x01 || pt[1] != 0x01 || pt[2] != 0x00 {
+			continue
+		}
+		hl := int(pt[3])
+		if len(pt) < 6+hl {
+			continue
+		}
+		host := string(pt[4 : 4+hl])
+		dport := int(pt[4+hl])<<8 | int(pt[5+hl])
+		payload := pt[6+hl:]
+		ra, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(dport)))
+		if err != nil {
+			continue
+		}
+		up, err := net.DialUDP("udp", nil, ra)
+		if err != nil {
+			continue
+		}
+		flows[key] = flow{up: up}
+		go func(up *net.UDPConn, src *net.UDPAddr) {
+			rb := make([]byte, 65535)
+			for {
+				up.SetReadDeadline(time.Now().Add(120 * time.Second))
+				rn, err := up.Read(rb)
+				if err != nil {
+					return
+				}
+				if _, err := sock.WriteToUDP(rb[:rn], src); err != nil {
+					return
+				}
+			}
+		}(up, src)
+		if len(payload) > 0 {
+			if _, err := up.Write(payload); err != nil {
+				fmt.Fprintf(os.Stderr, "snell-udp: bind payload: %v\n", err)
+			}
+		}
+	}
 }
 
 // snellUDPConn is one UDP association inside a snell datagram session: the
