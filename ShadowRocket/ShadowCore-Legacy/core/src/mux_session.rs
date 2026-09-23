@@ -192,6 +192,12 @@ impl Session {
         self.kcp.drain()
     }
 
+    /// The same, still in datagrams - which is the only shape a caller may hand back to a peer that
+    /// wears a cipher, because a frame carries no length of its own to split a concatenation on.
+    pub fn drain_datagrams(&mut self) -> Vec<Vec<u8>> {
+        self.kcp.drain_datagrams()
+    }
+
     /// The conversation id, so a caller can tell two sessions apart.
     pub fn conv(&self) -> u32 {
         self.kcp.conv()
@@ -224,13 +230,11 @@ mod tests {
             *now += 10;
             a.update(*now).expect("a update");
             b.update(*now).expect("b update");
-            let to_b = a.drain();
-            if !to_b.is_empty() {
-                b.feed(&to_b).expect("b takes it");
+            for datagram in a.drain_datagrams() {
+                b.feed(&datagram).expect("b takes it");
             }
-            let to_a = b.drain();
-            if !to_a.is_empty() {
-                a.feed(&to_a).expect("a takes it");
+            for datagram in b.drain_datagrams() {
+                a.feed(&datagram).expect("a takes it");
             }
         }
     }
@@ -275,8 +279,8 @@ mod tests {
             "and that is the default: `nocomp` is what has to be asked for"
         );
 
-        let mut a = Session::new(21, tune).expect("a");
-        let mut b = Session::new(21, tune).expect("b");
+        let mut a = Session::new(21, tune.clone()).expect("a");
+        let mut b = Session::new(21, tune.clone()).expect("b");
         let id = a.open().expect("open");
         // Big enough to span several KCP segments at this MTU, and compressible.
         let body: Vec<u8> = (0..30_000u32).map(|i| (i % 97) as u8).collect();
@@ -297,8 +301,8 @@ mod tests {
             compress: false,
             ..Tune::default()
         };
-        let mut c = Session::new(22, plain).expect("c");
-        let mut d = Session::new(22, plain).expect("d");
+        let mut c = Session::new(22, plain.clone()).expect("c");
+        let mut d = Session::new(22, plain.clone()).expect("d");
         let id = c.open().expect("open");
         c.payload(id, &body).expect("payload");
         let mut now = 0u32;
@@ -346,18 +350,16 @@ mod tests {
             now += 10;
             a.update(now).expect("a update");
             b.update(now).expect("b update");
-            let to_b = a.drain();
-            if !to_b.is_empty() {
+            for datagram in a.drain_datagrams() {
                 // The first two datagrams are thrown away: nothing arrives, so KCP resends.
                 if dropped < 2 {
                     dropped += 1;
                 } else {
-                    b.feed(&to_b).expect("b takes it");
+                    b.feed(&datagram).expect("b takes it");
                 }
             }
-            let to_a = b.drain();
-            if !to_a.is_empty() {
-                a.feed(&to_a).expect("a takes the ack");
+            for datagram in b.drain_datagrams() {
+                a.feed(&datagram).expect("a takes the ack");
             }
             let bytes = b.read(id);
             if !bytes.is_empty() {
@@ -380,8 +382,8 @@ mod tests {
             compress: false,
             ..Tune::default()
         };
-        let mut sender = Session::new(13, plain).expect("sender");
-        let mut receiver = Session::new(13, plain).expect("receiver");
+        let mut sender = Session::new(13, plain.clone()).expect("sender");
+        let mut receiver = Session::new(13, plain.clone()).expect("receiver");
         assert_eq!(receiver.conv(), 13);
         assert!(receiver.next_control().is_none(), "nothing has arrived");
         assert_eq!(receiver.read(1), b"", "and nothing for a stream");
@@ -394,13 +396,11 @@ mod tests {
         for _ in 0..64 {
             now += 10;
             sender.update(now).expect("sender update");
-            let wire = sender.drain();
-            if !wire.is_empty() {
-                receiver.feed(&wire).expect("it takes it");
+            for datagram in sender.drain_datagrams() {
+                receiver.feed(&datagram).expect("it takes it");
             }
-            let back = receiver.drain();
-            if !back.is_empty() {
-                sender.feed(&back).expect("the ack");
+            for datagram in receiver.drain_datagrams() {
+                sender.feed(&datagram).expect("the ack");
             }
             if let Err(e) = receiver.update(now) {
                 failed = Some(e);
