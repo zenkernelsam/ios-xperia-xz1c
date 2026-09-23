@@ -1,9 +1,9 @@
 # Devin 交付状态
 
-status: WORKING
+status: READY_FOR_REVIEW
 iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A33（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs / Socks5·SSocks5·HTTP·HTTPS / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证 / **Sudoku**：KIP+record AEAD+数独混淆+HTTP mask 全克隆，官方 Go peer 十矩阵实证 / **Lua**：DLWLuaBackend 全克隆——vendored Lua 5.3 VM + http/crypto/network/backend 四模块 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
-candidate_head: UNSET
-candidate_fingerprint: UNSET
+candidate_head: c2b19a756e27c57bf0d5b4eb7e66431405e9944e
+candidate_fingerprint: 7ff801fef647f0abac0a1c72172e03a46bc921deaa7c9f865333d3ce237ece17
 feedback_seen: R011
 updated_at: 2026-09-23
 
@@ -109,6 +109,7 @@ updated_at: 2026-09-23
 - `interop.sh` 新增「shadowsocksr」段（`PYTHONPATH` 跨 cwd 起 peer，矩阵循环）。
 - **附带门禁修复（本轮对拍暴露，非 SSR 语义）**：`ss.rs` Brook 重构误把读侧 cap 放宽为 `u16::MAX` 致 0x4000 记录腿两连败 → 加 `Params.read_cap`（SS/Snell=MAX_CHUNK、Brook=u16::MAX），双腿复绿；`interop.sh` 修 `run_ignored` 日志路径消毒（`/` 与空格腿名）、socks5 过滤器唯一化、anytls `cygpath -w|sed` 双反斜杠模式 bug → `cygpath -m`、SS UDP 全链路腿改 sing-box UoT 对端 + `uot=1` 写进 server 行 + 目标指到本地 echo。
 - 全套 `cargo test`：**477 passed / 0 failed / 74 ignored**；`cargo fmt` clean；`bash -n interop.sh` clean；完整 `interop.sh`：**legs=120 fails=0 skips=0**（末轮全量，见 `artifacts/W2-001/final-run.log`）。
+- **性能测量（A19 收口，本轮补跑）**：新增 `#[ignore]` 测试 `ssr_tcp_perf_through_a_peer`——`GET /big?n=8388608` 8MiB ramp 经真 Python peer→Go origin，逐字节校验（`i%251`）。环回全链结果：`origin/plain` **29.11 MB/s**（dial 5.0ms / TTFB 28.2ms）、`auth_sha1_v4/http_simple` **28.57 MB/s**（dial 3.8ms / TTFB 31.2ms）、`auth_aes128_sha1/tls1.2_ticket_auth` **27.33 MB/s**（dial 3.9ms / TTFB 16.4ms）、`auth_chain_a/plain` **10.56 MB/s**（dial 3.6ms / TTFB 11.9ms）——chain 协议每块 HMAC+头加密固有更重，量级与协议分段相符；本机单次测量，无对照组声明。驱动脚本 `core/artifacts/ssr_perf.sh`，日志 `core/artifacts/ssr-perf/`。
 
 ## A20 自主包 — GFW.Press（DLWGFWPressBackend 全克隆：AES-192-CFB 帧式隧道 + CONNECT 握手 + http:// 首写改写，Go 独立 peer 实证）
 
@@ -401,7 +402,7 @@ candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e
 
 - **R011-F01（P1，既有同名 adapter 会被腿复用/重配置）**：新增 fail-closed 预审——在 DLL 拷贝、任何腿、windows-env dot-source 之前精确查询 `ShadowCore`/`ShadowCore7`（`Get-NamedAdapter` 按 NetConnectionID，任意枚举器均命中，非 Wintun 同名片也拦）；命中即打印 `BLOCKED: pre-existing adapter '<name>' (<PnpId>)` 并 throw，DLL/env/device 零触碰。预审通过后 `beforeIds` 快照才记录（此刻必为空基线）。HarnessSelfTest 增 4 个 plan fixtures：既有 ShadowCore(SWD\Wintun) / ShadowCore7(SWD\Wintun) / 同名非 Wintun(ROOT\NET) / 双名并存 —— 全部必须非零退出 + `BLOCKED` + 零日志。
 - **R011-F02（P2，-DryRun 仍有真实副作用）**：DryRun 分流为纯 plan——只读校验项目内 exe/dll 存在性与 SHA256，不再执行 `Copy-Item`、`Remove-Item Env:`、windows-env dot-source、pnputil、`Invoke-Watched`、真实 adapter 枚举（预审走 `-FixtureAdapters` 注入）。新增 mutation journal 计数 `{copy,remove,env,pnp,leg,devicequery}`，finally 恒打印；真实腿内每个 Copy/Remove/Env/pnputil/leg/device-query 逐一计数。Harness 断言每条 DryRun 日志（含 3 类注入故障与 4 个 block fixtures）必须打印 `mutation journal: copy=0 remove=0 env=0 pnp=0 leg=0 devicequery=0`。
-- **验证**：`powershell -File w3-admin-verify.ps1 -HarnessSelfTest` → **PASS**（watchdog 树杀 + 枚举器 fixtures + ownership fixtures + 4 预审 block fixtures + 3 注入故障零日志 + 干净 dry-run PASS）；`-DryRun` 日志实证仅 hash 读取 + plan 文本 + 全零 journal；block fixture 日志实证 `BLOCKED` 先于一切副作用。
+- **验证**：`powershell -File w3-admin-verify.ps1 -HarnessSelfTest` → **PASS**（watchdog 树杀 + 枚举器 fixtures + ownership fixtures + 4 预审 block fixtures + 3 注入故障零日志 + 干净 dry-run PASS）；`-DryRun` 日志实证仅 hash 读取 + plan 文本 + 全零 journal；block fixture 日志实证 `BLOCKED` 先于一切副作用。**HEAD c2b19a75 复跑（本轮）**：HarnessSelfTest exit 0 PASS、`-DryRun` exit 0 且 journal `copy=0 remove=0 env=0 pnp=0 leg=0 devicequery=0`、日志中无 beside-exe DLL 拷贝/删除痕迹（R011-F02 实测残留已闭合）。
 
 candidate_fingerprint: 631f56cadf1ed58d979cb76fffd16f41e2319b2e9afc7dfb1ad5e4d68b445ace
 

@@ -674,6 +674,84 @@ mod tests {
         s.password.clear();
     }
 
+    /// Throughput probe: 8 MiB ramp through the full proto→cipher→obfs
+    /// pipeline against the independent python peer, byte-verified.
+    #[test]
+    #[ignore = "needs an ssr peer: run scripts/interop.sh"]
+    fn ssr_tcp_perf_through_a_peer() {
+        let addr = std::env::var("SHADOWCORE_SSR_INTEROP")
+            .expect("set SHADOWCORE_SSR_INTEROP=host:port (scripts/interop.sh does)");
+        let target =
+            std::env::var("SHADOWCORE_SSR_TARGET").expect("set the origin address it should reach");
+        let (host, port) = addr.split_once(':').expect("host:port");
+
+        let mut s = srv(host, port.parse().expect("port"));
+        s.password = std::env::var("SHADOWCORE_SSR_PASSWORD")
+            .unwrap_or_else(|_| "shadowcore-interop".into());
+        s.method = std::env::var("SHADOWCORE_SSR_METHOD").unwrap_or_else(|_| "aes-128-cfb".into());
+        s.proto = std::env::var("SHADOWCORE_SSR_PROTO").unwrap_or_else(|_| "origin".into());
+        s.obfs = std::env::var("SHADOWCORE_SSR_OBFS").unwrap_or_else(|_| "plain".into());
+        s.proto_param = std::env::var("SHADOWCORE_SSR_PROTOPARAM").unwrap_or_default();
+        s.obfs_param = std::env::var("SHADOWCORE_SSR_OBFSPARAM").unwrap_or_default();
+
+        let backend = new(&s).expect("backend");
+        let t0 = std::time::Instant::now();
+        let mut conn = backend.dial(&target).expect("dial");
+        let dial_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        conn.write_all(
+            b"GET /big?n=8388608 HTTP/1.1\r\nHost: ssr.test\r\nConnection: close\r\n\r\n",
+        )
+        .expect("write");
+        conn.flush().expect("flush");
+
+        conn.set_nonblocking(true).expect("nonblocking");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut got = Vec::with_capacity(8 << 20);
+        let mut ttfb = None;
+        let mut buf = [0u8; 65536];
+        loop {
+            match conn.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if ttfb.is_none() {
+                        ttfb = Some(t0.elapsed());
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "ssr perf: peer stalled; the ramp never finished"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) => panic!("ssr perf read: {e}"),
+            }
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        let body_at = got
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| i + 4)
+            .unwrap_or(0);
+        let body = &got[body_at..];
+        let ok = body.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8);
+        eprintln!(
+            "ssr perf [{}/{}]: {} bytes body in {:.2}s = {:.2} MB/s, dial={:.1}ms, ttfb={:?}, ramp_ok={}",
+            s.proto,
+            s.obfs,
+            body.len(),
+            secs,
+            body.len() as f64 / secs / 1e6,
+            dial_ms,
+            ttfb,
+            ok
+        );
+        assert_eq!(body.len(), 8 << 20, "short body: {} bytes", body.len());
+        assert!(ok, "ramp content mismatch");
+        s.password.clear();
+    }
+
     /// The live datagram leg: `SHADOWCORE_INTEROP_UDP_TARGET` names the UDP
     /// echo; the peer's udprelay proves `udp_pre_encrypt → cipher →
     /// udp_post_decrypt` both directions (native SSR UDP — no obfs).
