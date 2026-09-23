@@ -193,10 +193,12 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             // `sub_1001D1FBC`'s method table: auto/empty/unrecognized →
             // aes-128-gcm, plus chacha20-poly1305, none and zero.
             sec: vmess::security(&srv.method),
+            mux_session: Mutex::new(None),
         })),
         "VLESS" => Ok(Box::new(Vless {
             srv: srv.clone(),
             uuid,
+            mux_session: Mutex::new(None),
         })),
         other => Err(format!(
             "{other} is not one of the two protocols this backend serves"
@@ -208,6 +210,11 @@ struct Vmess {
     srv: Server,
     uuid: [u8; 16],
     sec: Sec,
+    /// `DLWMuxSessionGroup` reduced to its single-session case: `mux=1` dials
+    /// share one VMess connection (cmd-3 head, no target) and each dial opens
+    /// a mux stream on it. A dead session is replaced on the next dial, which
+    /// is `sessionWithServer:`'s `shouldRemove` path.
+    mux_session: Mutex<Option<Arc<crate::mux_cool::MuxSession>>>,
 }
 
 impl Vmess {
@@ -217,6 +224,54 @@ impl Vmess {
     fn masked(&self) -> bool {
         !self.srv.tls
     }
+
+    /// `mux=1` dial: one mux stream on the shared session. The stream's first
+    /// write is `[port:2BE][atype][addr][data]` — `DLWV2rayFrame marshal`
+    /// lifts the prefix into the New frame's metadata.
+    fn dial_mux(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        let meta = mux_meta(target)?;
+        let sess = self.mux_conn()?;
+        Ok(Box::new(sess.open(meta, false)?))
+    }
+
+    /// The datagram twin: a network-2 mux stream on the same session, one
+    /// packet per frame (`MuxDatagrams` keeps the boundaries).
+    fn dial_udp_mux(&self, host: &str, port: u16) -> io::Result<Box<dyn Datagrams>> {
+        let meta = mux_meta(&format!("{host}:{port}"))?;
+        let sess = self.mux_conn()?;
+        Ok(Box::new(crate::mux_cool::MuxDatagrams::new(
+            sess.open(meta, true)?,
+        )?))
+    }
+
+    /// `sessionWithServer:` — reuse the live session or open a fresh VMess
+    /// connection with the `flags & 0x800` head (cmd 3, no destination).
+    fn mux_conn(&self) -> io::Result<Arc<crate::mux_cool::MuxSession>> {
+        let mut g = self.mux_session.lock().unwrap();
+        if let Some(s) = &*g {
+            if s.usable() {
+                return Ok(s.clone());
+            }
+        }
+        let (head, keys) =
+            vmess::request_header_mux(&self.uuid, now_secs(), self.sec, self.masked())
+                .map_err(invalid)?;
+        let inner = open_obfs(&self.srv, &head)?;
+        let io = VmessStream::new(inner, keys, self.sec, self.masked(), false).map_err(invalid)?;
+        let s = crate::mux_cool::MuxSession::new(Box::new(io))?;
+        *g = Some(s.clone());
+        Ok(s)
+    }
+}
+
+/// The New-frame metadata prefix: `[port:2BE][atype][addr]` in the v2ray
+/// address-type numbering (`addr_and_port` already remaps).
+fn mux_meta(target: &str) -> io::Result<Vec<u8>> {
+    let (addr, port) = vmess::addr_and_port(target).map_err(invalid)?;
+    let mut meta = Vec::with_capacity(2 + addr.len());
+    meta.extend_from_slice(&port);
+    meta.extend_from_slice(&addr);
+    Ok(meta)
 }
 
 impl Backend for Vmess {
@@ -225,6 +280,11 @@ impl Backend for Vmess {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        // `-[DLWServer supportsMux]`: `mux=1` makes every type mux-capable, so
+        // `DLWChainSocket` picks type 2 → `DLWMuxSocket` → `DLWV2raySession`.
+        if self.srv.mux {
+            return self.dial_mux(target);
+        }
         let (head, keys) = vmess::request_header(
             &self.uuid,
             target,
@@ -255,6 +315,11 @@ impl Backend for Vmess {
         _atyp: u8,
         _quic_matched: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
+        // `supportsMux` sends datagrams down the same mux socket too — a
+        // network-2 stream, not a cmd-2 head.
+        if self.srv.mux {
+            return self.dial_udp_mux(host, port);
+        }
         // The UDP command runs on the same connection the stream dial would
         // open; only the header's command byte and the body's per-chunk
         // datagram boundary differ.
@@ -282,6 +347,25 @@ impl Backend for Vmess {
 struct Vless {
     srv: Server,
     uuid: [u8; 16],
+    /// The same single-session group as `Vmess` — `sub_1001D3B20(a3=0)` writes
+    /// the cmd-3 no-target VLESS head the session rides on.
+    mux_session: Mutex<Option<Arc<crate::mux_cool::MuxSession>>>,
+}
+
+impl Vless {
+    fn mux_conn(&self) -> io::Result<Arc<crate::mux_cool::MuxSession>> {
+        let mut g = self.mux_session.lock().unwrap();
+        if let Some(s) = &*g {
+            if s.usable() {
+                return Ok(s.clone());
+            }
+        }
+        let head = crate::vless::request_head_mux(&self.uuid);
+        let inner = open_obfs(&self.srv, &head)?;
+        let s = crate::mux_cool::MuxSession::new(inner)?;
+        *g = Some(s.clone());
+        Ok(s)
+    }
 }
 
 impl Backend for Vless {
@@ -290,6 +374,10 @@ impl Backend for Vless {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        if self.srv.mux {
+            let meta = mux_meta(target)?;
+            return Ok(Box::new(self.mux_conn()?.open(meta, false)?));
+        }
         let head =
             crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target).map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head)?;
@@ -307,6 +395,12 @@ impl Backend for Vless {
         _atyp: u8,
         _quic: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
+        if self.srv.mux {
+            let meta = mux_meta(&format!("{host}:{port}"))?;
+            return Ok(Box::new(crate::mux_cool::MuxDatagrams::new(
+                self.mux_conn()?.open(meta, true)?,
+            )?));
+        }
         // UDP over TCP: the destination goes in the head with cmd 0x02, and
         // every datagram after it is `[len(2)][payload]` — no address per
         // packet, one destination per channel.
@@ -1118,6 +1212,111 @@ mod tests {
     fn vless_over_httpupgrade_reaches_through_a_node() {
         let path = std::env::var("SHADOWCORE_INTEROP_PATH").unwrap_or_else(|_| "/hu".into());
         reaches_with("VLESS", "SHADOWCORE_VLESS_HU_INTEROP", "httpupgrade", &path);
+    }
+
+    /// `mux=1` — the `DLWMuxSocket`/`DLWV2raySession` shape: both dials ride
+    /// one VMess connection whose head carries command 3 and no destination.
+    /// The peer is Xray's mux.cool server (`"mux":{"enabled":true}` on the
+    /// inbound); each stream's target travels in its New frame's metadata.
+    #[test]
+    #[ignore = "needs a mux-enabled node: run artifacts/a37_mux_interop.sh"]
+    fn vmess_mux_carries_two_streams_on_one_session() {
+        let addr = std::env::var("SHADOWCORE_VMESS_MUX_INTEROP")
+            .unwrap_or_else(|_| panic!("set SHADOWCORE_VMESS_MUX_INTEROP=host:port"));
+        let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
+        let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("set the origin address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+
+        let mut srv = node("Vmess");
+        srv.host = host.into();
+        srv.port = port.parse().expect("port");
+        srv.password = uuid;
+        srv.mux = true;
+        let backend = new(&srv).expect("backend");
+
+        // Two logical streams — `sessionWithServer:` makes them share one
+        // physical connection; interleave their writes and reads.
+        let mut c1 = backend.dial(&target).expect("dial 1");
+        let mut c2 = backend.dial(&target).expect("dial 2");
+        for (i, c) in [&mut c1, &mut c2].iter_mut().enumerate() {
+            c.write_all(format!("GET /s{i} HTTP/1.0\r\nHost: {target}\r\n\r\n").as_bytes())
+                .expect("request");
+            c.flush().expect("flush");
+        }
+        c1.set_nonblocking(true).expect("nonblocking 1");
+        c2.set_nonblocking(true).expect("nonblocking 2");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut got = [Vec::new(), Vec::new()];
+        let mut buf = [0u8; 4096];
+        loop {
+            for (i, c) in [&mut c1, &mut c2].iter_mut().enumerate() {
+                match c.read(&mut buf) {
+                    Ok(0) => {}
+                    Ok(n) => got[i].extend_from_slice(&buf[..n]),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("stream {i}: read through the node: {e}"),
+                }
+            }
+            if got
+                .iter()
+                .all(|g| g.windows(MARKER.len()).any(|w| w == MARKER))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mux: the bodies never arrived; {} and {} bytes came back",
+                got[0].len(),
+                got[1].len()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The datagram half of `mux=1` — a network-2 stream carrying one packet
+    /// per frame, muxed onto the same session the TCP streams would use.
+    #[test]
+    #[ignore = "needs a mux-enabled node: run artifacts/a37_mux_interop.sh"]
+    fn vmess_mux_udp_carries_a_datagram_through_a_node() {
+        let addr = std::env::var("SHADOWCORE_VMESS_MUX_INTEROP")
+            .unwrap_or_else(|_| panic!("set SHADOWCORE_VMESS_MUX_INTEROP=host:port"));
+        let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
+        let target =
+            std::env::var("SHADOWCORE_INTEROP_UDP_TARGET").expect("set the udp echo address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+        let (thost, tport) = target.split_once(':').expect("host:port");
+
+        let mut srv = node("Vmess");
+        srv.host = host.into();
+        srv.port = port.parse().expect("port");
+        srv.password = uuid;
+        srv.mux = true;
+        let backend = new(&srv).expect("backend");
+
+        let mut chan = backend
+            .dial_udp(thost, tport.parse().expect("port"), 0, false)
+            .expect("dial_udp");
+        chan.send(b"mux-udp-probe").expect("send");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut buf = [0u8; 2048];
+        loop {
+            match chan.recv(&mut buf) {
+                Ok(n) => {
+                    assert_eq!(&buf[..n], b"mux-udp-probe", "mux udp: echo body");
+                    break;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "mux udp: the echo never arrived"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("mux udp: recv: {e}"),
+            }
+        }
     }
 
     /// One datagram up the UDP command's chunk stream and the echo back down,

@@ -43,6 +43,18 @@ pub fn request_head(uuid: &[u8; 16], cmd: u8, target: &str) -> Result<Vec<u8>, S
     Ok(out)
 }
 
+/// The mux session's head: `sub_1001D3B20` with `a3 == 0` — command byte 3
+/// (`v14 = 3`) and no `[port][atype][addr]` section. Each mux stream then
+/// carries its own destination.
+pub fn request_head_mux(uuid: &[u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(19);
+    out.push(VERSION);
+    out.extend_from_slice(uuid);
+    out.push(0);
+    out.push(3);
+    out
+}
+
 /// The response head is `[version][addons length][addons]`, so the body starts at
 /// `2 + addons length`. Only the first two bytes are fixed, which is why the
 /// reader asks for the count rather than assuming it.

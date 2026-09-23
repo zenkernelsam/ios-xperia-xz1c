@@ -47,6 +47,11 @@ pub const CMD_TCP: u8 = 0x01;
 /// `backendEncodePacketWithBuffer:`'s other command: the body is then a
 /// sequence of chunks each carrying exactly one datagram.
 pub const CMD_UDP: u8 = 0x02;
+/// `sub_1001D2A88` writes 3 as the command when the head builder is called
+/// with a null target (`a3 == 0`) — the mux session's `flags & 0x800` head.
+/// The whole `[port][atype][addr]` section is skipped; destinations arrive in
+/// mux frames instead.
+pub const CMD_MUX: u8 = 0x03;
 /// Security numbering for the header's low nibble.
 pub const SEC_AES128_GCM: u8 = 3;
 /// Option bit 0: chunk-stream framing. On a bare-TCP stream PacketTunnel sets
@@ -478,7 +483,29 @@ pub fn request_header(
     masked: bool,
 ) -> Result<(Vec<u8>, Keys), String> {
     let (addr, port) = addr_and_port(target)?;
+    request_header_inner(uuid, Some((&addr, port)), cmd, unix_secs, sec, masked)
+}
 
+/// The mux session's head: `sub_1001D2A88` with `a3 == 0` — command 3 and no
+/// `[port][atype][addr]` section at all. The session's streams each carry
+/// their own destination inside mux frames.
+pub fn request_header_mux(
+    uuid: &[u8; 16],
+    unix_secs: i64,
+    sec: Sec,
+    masked: bool,
+) -> Result<(Vec<u8>, Keys), String> {
+    request_header_inner(uuid, None, CMD_MUX, unix_secs, sec, masked)
+}
+
+fn request_header_inner(
+    uuid: &[u8; 16],
+    addr_port: Option<(&[u8], [u8; 2])>,
+    cmd: u8,
+    unix_secs: i64,
+    sec: Sec,
+    masked: bool,
+) -> Result<(Vec<u8>, Keys), String> {
     let mut body_iv = [0u8; 16];
     let mut body_key = [0u8; 16];
     let mut auth_byte = [0u8; 1];
@@ -513,7 +540,8 @@ pub fn request_header(
         (Sec::Zero, _, false) => 0,
     };
 
-    let mut plain = Vec::with_capacity(38 + 2 + addr.len() + pad_len);
+    let mut plain =
+        Vec::with_capacity(38 + 2 + addr_port.map(|(a, _)| a.len()).unwrap_or(0) + pad_len);
     plain.push(VERSION);
     plain.extend_from_slice(&body_iv);
     plain.extend_from_slice(&body_key);
@@ -525,9 +553,12 @@ pub fn request_header(
     // Port before address, as the format's own field table lists it. Getting this
     // backwards does not fail loudly: the node reads two bytes as a port, finds an
     // address family it does not know, and the checksum window lands two bytes off,
-    // which the node reports as an invalid checksum.
-    plain.extend_from_slice(&port);
-    plain.extend_from_slice(&addr);
+    // which the node reports as an invalid checksum. For mux (`cmd` 3) the whole
+    // section is absent — `sub_1001D28B4` is only called when `a3 != 0`.
+    if let Some((addr, port)) = addr_port {
+        plain.extend_from_slice(&port);
+        plain.extend_from_slice(&addr);
+    }
     if pad_len > 0 {
         let mut pad = vec![0u8; pad_len];
         getrandom::fill(&mut pad).map_err(|e| e.to_string())?;

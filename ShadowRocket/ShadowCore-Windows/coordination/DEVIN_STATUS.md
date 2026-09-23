@@ -1,13 +1,38 @@
 # Devin 交付状态
 
 status: WORKING
-iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A36（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs + usesQUICProxy udp=2 通道 / Socks5·SSocks5·HTTP·HTTPS / **Snell obfs=quic**：isSingleQuic→DLWQuicSocket 真 QUIC v1 单流通道（rustls+quinn-proto），quic-go 独立 peer 双腿实证 / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证 / **Sudoku**：KIP+record AEAD+数独混淆+HTTP mask 全克隆，官方 Go peer 十矩阵实证 / **Lua**：DLWLuaBackend 全克隆——vendored Lua 5.3 VM + http/crypto/network/backend 四模块 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
+iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A37（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs + usesQUICProxy udp=2 通道 / Socks5·SSocks5·HTTP·HTTPS / **Snell obfs=quic** 真 QUIC 单流 / **VMess/VLESS `mux=1`**：DLWMux* 通用 mux 层之 mux.cool 方言全克隆——cmd-3 无目标会话头 + New/Keep/End 状态机 + `parseMuxBuffer:` 逐字节读 + pump 线程派发 + 逐流唤醒管 + 数据报重组，Xray mux 服务器 TCP 双流+UDP 数据报三腿实证 / Brook 全 obfs / SS·SSR 全谱 / AnyTLS / GFW.Press / Gost / HTTP2/3 / TrustTunnel / TUIC / Juicity / Hysteria1+2 / WireGuard / AmneziaWG / Mieru / SSH / OpenConnect / MASQUE / Sudoku / Lua）（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs + usesQUICProxy udp=2 通道 / Socks5·SSocks5·HTTP·HTTPS / **Snell obfs=quic**：isSingleQuic→DLWQuicSocket 真 QUIC v1 单流通道（rustls+quinn-proto），quic-go 独立 peer 双腿实证 / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证 / **Sudoku**：KIP+record AEAD+数独混淆+HTTP mask 全克隆，官方 Go peer 十矩阵实证 / **Lua**：DLWLuaBackend 全克隆——vendored Lua 5.3 VM + http/crypto/network/backend 四模块 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
 candidate_head: UNSET
 candidate_fingerprint: UNSET
 feedback_seen: R011
 updated_at: 2026-09-23
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
+
+## A37 自主包 — 通用 mux 层之 VMess/VLESS mux.cool 方言克隆（`supportsMux`→`DLWMuxSocket`→`DLWV2raySession`）
+
+**证据链（IDA/PacketTunnel 逐函数 decompile+反汇编核对：mux 判定 `-[DLWServer supportsMux]`（`mux=1` 使任意类型可 mux；否则固定类型表 + snell proto==2）、链插座 type=2→`DLWMuxSocket`、连接/会话分层 `DLWMuxConnection`/`DLWMuxManager`/`DLWMuxSessionGroup`（`sessionWithServer:` 按 server 复用活跃会话）、帧层 `-[DLWV2rayFrame marshal]` `0x1000A1754`/`unmarshal:` `0x1000A15F4`/`appendTodata:` `0x1000A1A34`、读状态机 `-[DLWV2raySession parseMuxBuffer:length:]` `0x100141D10`、写路径 `writePayload:streamId:number:isDatagram:` `0x1001413AC`、关流 `closeStreamWithId:isDatagram:` `0x100141880`、VMess 会话头 `-[DLWVmessBackend backendWriteRequest]` `0x1000D072C`（`flags&0x800`→`sub_1001D2A88(a3=0)`→cmd=3 且无地址段）、VLESS 头 `sub_1001D3B20`（`a3==0`→`v14=3`，同无地址））**：
+
+- **帧格式**：`[metaLen:2BE][streamId:2BE][status:1][option:1][meta][chunkLen:2BE][data]…`；metaLen 计自身之后至 chunk 前全部（固定 4B 头+元数据），上限 `>=0x201` 即杀会话；status {1 New,2 Keep,3 End,4 KeepAlive}（`parseMuxBuffer` 态4 只收 {1..4}，反汇编核实反编译器画反了分支）。
+- **New 帧元数据**：`[network:1][port:2BE][atype:1][addr]`——atype 1→7B、2→`4+len`、3→19B；`marshal` 从流首写 payload 头部切出元数据，剩余按 0x2000 分块，续块各带 `metaLen=0004` 四字节头+2B 块长。
+- **会话头**：VMess `flags&0x800` → cmd=3 且**整个** `[port][atype][addr]` 段缺席（`sub_1001D28B4` 只在 `a3!=0` 时调用）；VLESS 同构（`sub_1001D3B20` 的 `v14=3`）。物理连接目标 = 服务器自身，逻辑目标走 New 帧。
+- **读侧**：`parseMuxBuffer:` 逐字节 17 态机逐字节克隆（0 起读 metaLen→…→态15 消费 chunk）；数据报流 `network==2` 经 `fragPacket` 语义重组——跨 chunk 残片在 `dqueues` 聚合，整包才上交。
+- **关流**：`closeStreamWithId:` → status=3 空载帧；本地 Drop/`shutdown_write` 各发一次 End（幂等闩），读侧 End 先排干已投递数据再 EOF。
+- **xudp 尾**：`marshal` 的 xudp 位仍写死 false——`Server` 无 `supportsXudp` 配置面，与二进制对无此能力服务器的输出一致。
+
+**Rust 实现**（`core/src/mux_cool.rs` 新模块）：
+
+- `Parser`：`parseMuxBuffer:` 状态号逐对应，含态9 `status==1||b==2` 的 network 重读（UDP Keep 帧以 meta `[02][port][atype][addr]` 携带源地址）。
+- `MuxSession`：**pump 线程**独占传输读半（dup 后），`feed` 事件路由到 `queues`/`dqueues`，`Condvar` 唤醒阻塞读、**逐流 loopback UDP 唤醒管**给 `poll_socket` 真实描述符——`poll_pipe`/`pipe` 两种 relay 形态均可驱动，且阻塞读不再互饿（修正初版共享读锁缺陷）。
+- `MuxStream`：`write` 首写 `meta‖data`→New 帧、其后 Keep 帧（空写不发——meta-only New 无 chunk 尾会错位对端态12→6 读法，二进制同样不产生）；`Drop`/`shutdown_write` 发 End；`shareable_across_threads=true`。
+- `MuxDatagrams`：`Datagrams` 适配——`send`=一帧一包，`recv`=弹一整包，非阻塞 `WouldBlock`。
+- `Vmess`/`Vless` 各持 `mux_session: Mutex<Option<Arc<MuxSession>>>`——`sessionWithServer:` 的单会话组：`dial`/`dial_udp` 在 `srv.mux` 下复用活跃会话（`usable()` 判死即重建，对应 `shouldRemove`）。
+
+**验证（全部实测 exit 0）**：
+
+- 单测 9 项全绿：New/Keep/End 布局、续块切分、逐字节喂入、坏帧拒绝、UDP meta 帧与跨包重组、双流会话路由+回包+EOF。
+- **Xray 互通腿**（`artifacts/a37_mux_interop.sh`，独立实现 `"mux":{"enabled":true,"concurrency":8}` 入站）：`vmess_mux_carries_two_streams_on_one_session`（双流共享一条物理连接，交错写读各回 marker）与 `vmess_mux_udp_carries_a_datagram_through_a_node`（network-2 数据报经 mux 会话回环）**双腿 ok**。
+- 全套 `cargo test`：**736 passed / 0 failed / 127 ignored**；`cargo fmt` clean。
 
 ## A36 自主包 — Snell `obfs=quic` 真 QUIC 传输克隆（`isSingleQuic`→`DLWQuicSocket` 单流通道）
 
