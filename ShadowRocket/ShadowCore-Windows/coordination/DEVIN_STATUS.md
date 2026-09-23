@@ -2,8 +2,8 @@
 
 status: READY_FOR_REVIEW
 iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A33（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs / Socks5·SSocks5·HTTP·HTTPS / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证 / **Sudoku**：KIP+record AEAD+数独混淆+HTTP mask 全克隆，官方 Go peer 十矩阵实证 / **Lua**：DLWLuaBackend 全克隆——vendored Lua 5.3 VM + http/crypto/network/backend 四模块 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
-candidate_head: c2b19a756e27c57bf0d5b4eb7e66431405e9944e
-candidate_fingerprint: 7ff801fef647f0abac0a1c72172e03a46bc921deaa7c9f865333d3ce237ece17
+candidate_head: c27283aadff44b9e5831a446a04fdb10ebd5397e
+candidate_fingerprint: 68ceccdd0fc0b81a5acc5574b256c98c168e9974232eb46d99b4c3d3f781e93f
 feedback_seen: R011
 updated_at: 2026-09-23
 

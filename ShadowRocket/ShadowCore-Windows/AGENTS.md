@@ -37,3 +37,7 @@ The worker and reviewer are event-driven sessions. **Never use `sleep`, `timeout
 - A new review makes the worker mark REVISING and continue fixing in the same turn. A stage approval advances `DEVIN_TASK.md`; the next worker wakeup begins that package.
 - If an external action is genuinely required, mark BLOCKED with completed independent work and one exact user command. Do not infer success from a file merely existing.
 - Project files cannot wake an ended Devin session. If Devin has no scheduler/message API, `/loop` or a user Continue is required; do not simulate liveness with a long-running terminal.
+
+## NON-STOP — do not park after a milestone
+
+**The user has directed non-stop operation: completing a milestone, a fix, or a review round is NEVER a reason to end the turn.** After each `handoff.py ready`/`working` checkpoint, immediately resume the goal — pick the next deferred item, the next evidence-driven fidelity sweep, the next unimplemented PacketTunnel surface, or the next portability/migrability improvement — and keep going until the user explicitly stops the session. Keep commits small and atomic so each checkpoint stays reviewable; do not rewrite files that are under active review (per REVIEW_PROTOCOL). "Hold source stable after READY" means no churn on *delivered* code — it does not mean stop working: new work lands in new commits. Only a genuinely external blocker (credentials, hardware, UAC gate awaiting approval) may park a package, and even then continue other packages in the same turn.
