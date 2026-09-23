@@ -4557,6 +4557,9 @@ func snell6shapedHandle(conn net.Conn, psk string) error {
 }
 
 func serveSnell(port string, psk string, ver int, mode string, reuse bool, tlsCertPath string, obfs string) error {
+	if obfs == "quic" {
+		return serveSnellQuic(port, psk, ver, mode, reuse, tlsCertPath)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
 	if err != nil {
 		return err
@@ -4623,6 +4626,71 @@ func serveSnell(port string, psk string, ver int, mode string, reuse bool, tlsCe
 		default:
 			go snell3Handle(conn, evpBytesToKey(psk, keyLen))
 		}
+	}
+}
+
+// quicStreamConn adapts a quic-go stream to net.Conn so the snell handlers
+// run unchanged over QUIC — `DLWQuicSocket`'s server-side mirror: one bidi
+// stream carries the record layer's bytes unchanged.
+type quicStreamConn struct {
+	*quic.Stream
+	conn *quic.Conn
+}
+
+func (q *quicStreamConn) LocalAddr() net.Addr  { return q.conn.LocalAddr() }
+func (q *quicStreamConn) RemoteAddr() net.Addr { return q.conn.RemoteAddr() }
+
+// serveSnellQuic is the `obfs=quic` leg: the whole snell session — record
+// layer, handshake, relay — rides inside one bidirectional QUIC stream,
+// exactly the contract `isSingleQuic` -> `DLWQuicSocket` gives the client.
+func serveSnellQuic(port string, psk string, ver int, mode string, reuse bool, tlsCertPath string) error {
+	cert, der, err := selfSignedCert("snell-quic.test")
+	if err != nil {
+		return err
+	}
+	if tlsCertPath != "" {
+		if err := os.WriteFile(tlsCertPath, der, 0o600); err != nil {
+			return err
+		}
+	}
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: mustPort(port)})
+	if err != nil {
+		return err
+	}
+	qln, err := quic.ListenEarly(udp, &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"hq-29", "h2"},
+	}, &quic.Config{})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("listening %s snell v%d obfs=quic (cert snell-quic.test)\n", udp.LocalAddr(), ver)
+	ctx := context.Background()
+	for {
+		conn, err := qln.Accept(ctx)
+		if err != nil {
+			return err
+		}
+		go func() {
+			str, err := conn.AcceptStream(ctx)
+			if err != nil {
+				conn.CloseWithError(0, "")
+				return
+			}
+			c := &quicStreamConn{Stream: str, conn: conn}
+			switch {
+			case ver == 2 || (reuse && ver >= 4):
+				snellSessionHandle(c)
+			case ver == 6 && (mode == "raw" || mode == "unsafe-raw" || mode == "unsafe_raw"):
+				snell6rawHandle(c)
+			case ver == 6 && (mode == "shaped" || mode == "0" || mode == ""):
+				snell6shapedHandle(c, psk)
+			case ver >= 4:
+				snell45Handle(c, psk)
+			default:
+				snell3Handle(c, evpBytesToKey(psk, keyLen))
+			}
+		}()
 	}
 }
 

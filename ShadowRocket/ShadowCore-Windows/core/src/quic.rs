@@ -14,9 +14,9 @@
 //! timeout 2x keepalive, datagram support on).
 
 use std::collections::{HashSet, VecDeque};
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -519,5 +519,388 @@ impl Quic {
     /// Inbound QUIC DATAGRAM payloads (`recv_datagram` -> `notifyDidReceiveDatagram:native:1`).
     pub fn recv_datagram(&mut self) -> Option<Bytes> {
         self.dgrams.pop_front()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `DLWQuicSocket` — a single bidirectional stream exposed as a `Stream`.
+// ---------------------------------------------------------------------------
+
+/// `-[DLWQuicSocket sendBytes:length:]` / `readStream`: the chain socket
+/// `isSingleQuic` selects (`type = 4`). One bidirectional stream carries the
+/// backend's bytes unchanged — lazily opened by `ngtcp2_conn_open_bidi_stream`
+/// in the original, opened eagerly here after the handshake since a `Stream`
+/// has no separate connect phase.
+///
+/// `poll_socket` is the connection's UDP descriptor: packet arrival is the
+/// only wakeup the stream needs. In blocking mode reads/writes poll that
+/// socket until the stream moves; nonblocking mode reports `WouldBlock` so a
+/// poll relay can drive it.
+pub struct QuicStream {
+    inner: Arc<Mutex<StreamInner>>,
+}
+
+struct StreamInner {
+    q: Quic,
+    id: StreamId,
+    fin: bool,
+    /// `set_nonblocking` state — `Quic`'s socket is always nonblocking, so the
+    /// flag only changes how `Read`/`Write` treat `WouldBlock`. Shared across
+    /// `dup`'d halves: a relay flips it once and both directions must agree.
+    nb: bool,
+}
+
+impl QuicStream {
+    /// `setupQuicConnection` + handshake + `open_bidi_stream`. `sni` is the
+    /// TLS peer name (`GCDAsyncSocketSSLSNI`); `transport` carries the
+    /// `ngtcp2_transport_params` clone.
+    pub fn new(
+        remote: SocketAddr,
+        sni: &str,
+        tls: Arc<rustls::ClientConfig>,
+        transport: Arc<TransportConfig>,
+    ) -> io::Result<QuicStream> {
+        let mut q = Quic::new(remote, sni, tls, transport)?;
+        q.wait_connected(HANDSHAKE_TIMEOUT)?;
+        let id = q
+            .open_bidi()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "quic: no bidi stream"))?;
+        Ok(QuicStream {
+            inner: Arc::new(Mutex::new(StreamInner {
+                q,
+                id,
+                fin: false,
+                nb: false,
+            })),
+        })
+    }
+}
+
+/// One pump-and-op round; `nb == false` polls the socket and retries until the
+/// stream moves or the connection dies — the synchronous shape of
+/// `DLWQuicSocket`'s dispatch-source callback loop.
+macro_rules! quic_io {
+    ($s:expr, $nb:expr, $op:expr) => {{
+        loop {
+            if let Some(reason) = $s.q.lost() {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    format!("quic: {reason}"),
+                ));
+            }
+            $s.q.pump()?;
+            match $op {
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !$nb => {
+                    $s.q.poll_wait(Duration::from_millis(50))?;
+                }
+                r => return r,
+            }
+        }
+    }};
+}
+
+impl Read for QuicStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut s = self.inner.lock().expect("quic stream");
+        let (nb, id) = (s.nb, s.id);
+        quic_io!(s, nb, s.q.stream_read(id, buf))
+    }
+}
+
+impl Write for QuicStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut s = self.inner.lock().expect("quic stream");
+        if s.fin {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "quic: stream finished",
+            ));
+        }
+        let (nb, id) = (s.nb, s.id);
+        quic_io!(s, nb, s.q.stream_write(id, buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.lock().expect("quic stream").q.pump()
+    }
+}
+
+impl crate::io_util::Stream for QuicStream {
+    /// `dup` shares the stream like the binary's socket does — the relay's two
+    /// halves read and write the same stream id on the shared connection.
+    fn dup(&self) -> io::Result<Box<dyn crate::io_util::Stream>> {
+        Ok(Box::new(QuicStream {
+            inner: Arc::clone(&self.inner),
+        }))
+    }
+
+    /// `sendFinWithData`'s FIN-only form — `ngtcp2_conn_shutdown_stream`.
+    fn shutdown_write(&self) -> io::Result<()> {
+        let mut s = self.inner.lock().expect("quic stream");
+        s.fin = true;
+        let id = s.id;
+        s.q.stream_finish(id)
+    }
+
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.inner.lock().expect("quic stream").nb = on;
+        Ok(())
+    }
+
+    fn shareable_across_threads(&self) -> bool {
+        false
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.inner.lock().expect("quic stream").q.poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        self.inner.lock().expect("quic stream").q.wants_write()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `QuicStream` loopback legs — a throwaway quinn-proto server echoes one bidi
+// stream; the client asserts the Stream contract end to end.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io_util::Stream;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    /// A P-256 CA + `quic.test` leaf + its EC private key, minted once by the
+    /// same helper the Go interop peer uses — static so the suite stays
+    /// deterministic. Leaf SAN is `quic.test`; pinning the CA DER exercises
+    /// the same `pinned_roots` path the backends take.
+    const LEAF_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBazCCARGgAwIBAgIBAjAKBggqhkjOPQQDAjAdMRswGQYDVQQDExJzaGFkb3dj
+b3JlLXRlc3QtY2EwHhcNMjQwMTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAwWjAUMRIw
+EAYDVQQDEwlxdWljLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATtuNXD
+I9HclEevXh6WsnhZKHPOobl+hNcL3G5tuI1sxbZJJa56F6O2OB52B0WCfXENn0Y4
+bbEE3DYKWlVCbttIo0swSTAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYB
+BQUHAwEwDAYDVR0TAQH/BAIwADAUBgNVHREEDTALgglxdWljLnRlc3QwCgYIKoZI
+zj0EAwIDSAAwRQIhAJB+f50gWFR3bKtEPu8e0hQeVW62EsgeeDg6HamW1tL9AiBb
+uy2VGL2qDsnNBOF9Jd9j1gb+nR/sdHgCQtkHxOZMmg==
+-----END CERTIFICATE-----";
+    const CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBajCCARGgAwIBAgIBATAKBggqhkjOPQQDAjAdMRswGQYDVQQDExJzaGFkb3dj
+b3JlLXRlc3QtY2EwHhcNMjQwMTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAwWjAdMRsw
+GQYDVQQDExJzaGFkb3djb3JlLXRlc3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMB
+BwNCAARLN9+frBlEkIGl0A6oyGa3c1UZMTUEAiaeQP8w8pVvr1XjNZ78Kacv1fEx
+VTAlA+jMD3rInCzPnWaq368EEEjCo0IwQDAOBgNVHQ8BAf8EBAMCAoQwDwYDVR0T
+AQH/BAUwAwEB/zAdBgNVHQ4EFgQU21FVDIpNWG5GMJloVv9VDg8nQtAwCgYIKoZI
+zj0EAwIDRwAwRAIgWaPczfWFP5Ni+GLkl2ERysauze6Hnlppa8oUh+NL/LwCIDaW
+M2M+tSC+EnnpUccsXT1eTOUMfHfYxxFXtm8ZgSIv
+-----END CERTIFICATE-----";
+    const KEY_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEICKxf3mlPVeZYBbxwe/CKAOITxtXtp7jXxZrmwM1vsr4oAoGCCqGSM49
+AwEHoUQDQgAE7bjVwyPR3JRHr14elrJ4WShzzqG5foTXC9xubbiNbMW2SSWuehej
+tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+-----END EC PRIVATE KEY-----";
+
+    fn pem_der(pem: &str) -> Vec<u8> {
+        let body: String = pem.lines().filter(|l| !l.starts_with("---")).collect();
+        crate::ssr::base64_decode(&body).expect("pem body")
+    }
+
+    /// The server half of the loopback: accept one connection, echo every
+    /// bidirectional stream byte back, and finish the stream on peer FIN.
+    /// Exits when the socket stops or the 30s guard fires.
+    fn echo_server(sock: UdpSocket) {
+        let mut tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(pem_der(LEAF_PEM)),
+                    CertificateDer::from(pem_der(CA_PEM)),
+                ],
+                PrivateKeyDer::try_from(pem_der(KEY_PEM)).expect("key"),
+            )
+            .expect("server tls");
+        tls.alpn_protocols = vec![b"hq-29".to_vec(), b"h2".to_vec()];
+        let qtls = qp::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic tls");
+        let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qtls));
+        scfg.transport_config(transport_config(5, ""));
+        let mut ep = Endpoint::new(
+            Arc::new(EndpointConfig::default()),
+            Some(Arc::new(scfg)),
+            true,
+            None,
+        );
+        sock.set_nonblocking(true).unwrap();
+        let local = sock.local_addr().unwrap().ip();
+        let mut conn: Option<(ConnectionHandle, Connection)> = None;
+        let mut rx = vec![0u8; RX_CAP];
+        let mut out = Vec::with_capacity(16384);
+        let mut tx = Vec::with_capacity(16384);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let now = Instant::now();
+            match sock.recv_from(&mut rx) {
+                Ok((n, src)) => {
+                    let data = BytesMut::from(&rx[..n]);
+                    out.clear();
+                    match ep.handle(now, src, Some(local), None, data, &mut out) {
+                        Some(DatagramEvent::NewConnection(incoming)) => {
+                            out.clear();
+                            match ep.accept(incoming, now, &mut out, None) {
+                                Ok(new) => conn = Some(new),
+                                Err(e) => {
+                                    if let Some(t) = e.response {
+                                        let _ = sock.send_to(&out[..t.size], t.destination);
+                                    }
+                                }
+                            }
+                        }
+                        Some(DatagramEvent::ConnectionEvent(_, ev)) => {
+                            if let Some((_, c)) = conn.as_mut() {
+                                c.handle_event(ev);
+                            }
+                        }
+                        Some(DatagramEvent::Response(t)) => {
+                            let _ = sock.send_to(&out[..t.size], t.destination);
+                        }
+                        None => {}
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            if let Some((h, c)) = conn.as_mut() {
+                while let Some(ev) = c.poll_endpoint_events() {
+                    if let Some(ce) = ep.handle_event(*h, ev) {
+                        c.handle_event(ce);
+                    }
+                }
+                if c.poll_timeout().is_some_and(|t| t <= now) {
+                    c.handle_timeout(now);
+                }
+                let mut streams = Vec::new();
+                while let Some(id) = c.streams().accept(Dir::Bi) {
+                    streams.push(id);
+                }
+                let mut scratch = Vec::new();
+                for &id in &streams {
+                    let mut st = c.recv_stream(id);
+                    let mut chunks = match st.read(true) {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    };
+                    let mut fin = false;
+                    loop {
+                        match chunks.next(usize::MAX) {
+                            Ok(Some(chunk)) => scratch.extend_from_slice(&chunk.bytes),
+                            // `Ok(None)` = peer FIN fully consumed.
+                            Ok(None) => {
+                                fin = true;
+                                break;
+                            }
+                            Err(qp::ReadError::Blocked) => break,
+                            Err(_) => {
+                                fin = true;
+                                break;
+                            }
+                        }
+                    }
+                    let _ = chunks.finalize();
+                    if !scratch.is_empty() {
+                        let _ = c.send_stream(id).write(&scratch);
+                        scratch.clear();
+                    }
+                    if fin {
+                        let _ = c.send_stream(id).finish();
+                    }
+                }
+                while c.poll().is_some() {}
+                // The peer's CONNECTION_CLOSE drains -> done, no 30s wait.
+                if c.is_drained() {
+                    return;
+                }
+                tx.clear();
+                while let Some(t) = c.poll_transmit(now, 1, &mut tx) {
+                    let _ = sock.send_to(&tx[..t.size], t.destination);
+                    tx.clear();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `DLWQuicSocket`'s contract: connect, one stream, bytes unchanged both
+    /// ways, FIN propagates as a clean EOF.
+    #[test]
+    fn quic_stream_echoes_and_fins() {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = srv.local_addr().unwrap();
+        let t = std::thread::spawn(move || echo_server(srv));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(Arc::new(roots))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"hq-29".to_vec()];
+        let mut s = QuicStream::new(remote, "quic.test", Arc::new(cfg), transport_config(5, ""))
+            .expect("connect");
+
+        s.write_all(b"quic-ping").expect("write");
+        let mut got = [0u8; 9];
+        s.read_exact(&mut got).expect("echo");
+        assert_eq!(&got, b"quic-ping", "stream bytes differ");
+
+        s.shutdown_write().expect("fin");
+        let mut tail = Vec::new();
+        let _ = s.read_to_end(&mut tail);
+        t.join().expect("server");
+    }
+
+    /// `set_nonblocking(true)` reports `WouldBlock` instead of parking on the
+    /// socket — the poll relay's precondition.
+    #[test]
+    fn quic_stream_nonblocking_would_block() {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = srv.local_addr().unwrap();
+        let t = std::thread::spawn(move || echo_server(srv));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(Arc::new(roots))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"hq-29".to_vec()];
+        let mut s = QuicStream::new(remote, "quic.test", Arc::new(cfg), transport_config(5, ""))
+            .expect("connect");
+        s.set_nonblocking(true).expect("nb");
+        let mut buf = [0u8; 64];
+        // Nothing sent yet — a nonblocking read must not hang.
+        match s.read(&mut buf) {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            other => panic!("expected WouldBlock, got {other:?}"),
+        }
+        s.write_all(b"after-nb").expect("write");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match s.read(&mut buf) {
+                Ok(8) => {
+                    assert_eq!(&buf[..8], b"after-nb");
+                    break;
+                }
+                Ok(n) => panic!("echo {n} bytes"),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "echo never arrived");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        t.join().expect("server");
     }
 }

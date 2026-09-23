@@ -14,10 +14,11 @@
 //! cmd-5 session streams and the LABEL_29 obfs — `http` (flag 4, GET-body
 //! wrap) and `tls` (flag 8, ClientHello disguise) on the v1–v5 legacy
 //! paths, with selfTLS (`server.tls`/`obfs=wss|ssl`) wrapping the socket
-//! underneath everywhere, and the `usesQUICProxy` UDP channel — a plain
+//! underneath everywhere, the `usesQUICProxy` UDP channel — a plain
 //! UDP socket to the server whose first datagram is a sealed v5 bind
-//! record and whose remaining traffic rides raw (`flags & 0x80`). Still
-//! reported rather than faked: `obfs=quic` (a real QUIC transport).
+//! record and whose remaining traffic rides raw (`flags & 0x80`) — and
+//! `obfs=quic`, the `isSingleQuic` chain socket: `DLWQuicSocket`, QUIC v1
+//! with one bidirectional stream carrying the snell bytes unchanged.
 
 use super::{Backend, Datagrams, Server};
 use crate::backend::ss::RecordStream;
@@ -78,27 +79,28 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             Some(m) => v6mode = m,
         }
     }
-    // `supportsBackendTLS`: selfTLS covers `obfs=wss|ssl` (and `quic`, which
-    // needs the QUIC stack); pluginTLS covers shadow-tls/quic-route/wss-route.
+    // `supportsBackendTLS`: selfTLS covers `obfs=wss|ssl`; `quic` is the
+    // `isSingleQuic` chain socket (`DLWQuicSocket`) whose TLS lives inside
+    // QUIC itself. pluginTLS covers shadow-tls/quic-route/wss-route.
     // `obfs=http|tls` are the simple-obfs buffer wraps — flag 4/8 in
     // `backendConnectWithHost`'s LABEL_29, reached only on the v1–v5 legacy
     // (non-session, non-quic) path; v6 and session nodes run unwrapped even
     // when obfs is set, which is the original's own silent behavior.
     let wants_tls = srv.tls || matches!(srv.obfs.as_str(), "wss" | "ssl");
     match srv.obfs.as_str() {
-        "" | "wss" | "ssl" | "http" | "tls" => {}
-        "quic" => {
-            return Err("snell obfs=quic needs the QUIC transport - not implemented".into());
-        }
+        "" | "wss" | "ssl" | "http" | "tls" | "quic" => {}
         _ => {
             return Err(format!(
                 "snell obfs {:?} is not one of the names its table knows \
-                 (http, tls, wss, ssl)",
+                 (http, tls, wss, ssl, quic)",
                 srv.obfs
             ));
         }
     }
-    let tls = if wants_tls {
+    // `obfs=quic` carries TLS inside the QUIC transport (`backendTlsSettings`
+    // feeds `DLWQuicSocket` directly) — the selfTLS wrap does not apply and a
+    // pinned cert is not required there.
+    let tls = if wants_tls && srv.obfs != "quic" {
         if srv.cert.is_empty() {
             return Err("snell tls session needs a pinned certificate (cert=)".into());
         }
@@ -170,6 +172,73 @@ impl Snell {
         !self.uses_session_crypto() && self.version <= 5
     }
 
+    /// `DLWChainSocket` before LABEL_29 — the plain/selfTLS TCP, or for
+    /// `obfs=quic` the `DLWQuicSocket` transport (`isSingleQuic` sets the
+    /// chain socket type 4). QUIC carries its own TLS, so selfTLS does not
+    /// apply on it.
+    fn base_transport(&self) -> io::Result<Box<dyn Stream>> {
+        if self.srv.obfs == "quic" {
+            return self.quic_transport();
+        }
+        let tcp = self.tcp()?;
+        Ok(match &self.tls {
+            Some((sni, cert)) => {
+                let roots = std::sync::Arc::new(tls::pinned_roots(cert)?);
+                Box::new(tls::connect(tcp, sni, roots)?)
+            }
+            None => Box::new(TcpStreamBox(tcp)),
+        })
+    }
+
+    /// `-[DLWQuicSocket setupQuicConnection]`: QUIC v1 over UDP to the node,
+    /// one bidirectional stream carrying the snell bytes unchanged. The TLS
+    /// settings come from `backendTlsSettings` — `sni` (else the server
+    /// host) as the peer name, the pinned certificate or `allow_insecure`
+    /// for verification, and `alpns` else the `hq-29`/`h2` defaults.
+    fn quic_transport(&self) -> io::Result<Box<dyn Stream>> {
+        let remote = (self.host.as_str(), self.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("snell: cannot resolve {}:{}", self.host, self.port),
+                )
+            })?;
+        let mut cfg = if self.srv.allow_insecure {
+            tls::insecure_config()
+        } else {
+            let roots = if self.srv.cert.is_empty() {
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+            } else {
+                tls::pinned_roots(&self.srv.cert)?
+            };
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        };
+        cfg.alpn_protocols = if self.srv.alpn.is_empty() {
+            vec![b"hq-29".to_vec(), b"h2".to_vec()]
+        } else {
+            self.srv
+                .alpn
+                .split(',')
+                .map(|s| s.trim().as_bytes().to_vec())
+                .collect()
+        };
+        let sni = if self.srv.sni.is_empty() {
+            self.host.as_str()
+        } else {
+            self.srv.sni.as_str()
+        };
+        Ok(Box::new(crate::quic::QuicStream::new(
+            remote,
+            sni,
+            Arc::new(cfg),
+            crate::quic::transport_config(self.srv.keepalive, &self.srv.proto),
+        )?))
+    }
+
     /// The transport the record/handshake layers sit on. selfTLS
     /// (`server.tls`, or `obfs=wss|ssl` per `supportsSelfTLS`) is the
     /// socket layer — real TLS on the TCP before any write flag applies —
@@ -177,14 +246,7 @@ impl Snell {
     /// Snell is not the VMess class, so the response accepts only
     /// 101/200), `obfs=tls`→flag 8 (`TlsObfs` over `randomHost`).
     fn obfs_transport(&self) -> io::Result<Box<dyn Stream>> {
-        let tcp = self.tcp()?;
-        let mut io: Box<dyn Stream> = match &self.tls {
-            Some((sni, cert)) => {
-                let roots = std::sync::Arc::new(tls::pinned_roots(cert)?);
-                Box::new(tls::connect(tcp, sni, roots)?)
-            }
-            None => Box::new(TcpStreamBox(tcp)),
-        };
+        let mut io = self.base_transport()?;
         if self.legacy_obfs() {
             io = match self.srv.obfs.as_str() {
                 "http" => Box::new(super::obfs::HttpWrap::new(io, &self.srv, false, false)),
@@ -230,17 +292,11 @@ impl Snell {
         }))
     }
 
-    /// The session transport: plain TCP, or pinned-cert TLS when the node
-    /// says `obfs=wss|ssl`/`tls` — TLS *is* the session crypto.
+    /// The session transport: plain TCP, pinned-cert TLS when the node
+    /// says `obfs=wss|ssl`/`tls`, or the QUIC stream for `obfs=quic` — the
+    /// chain socket is `isSingleQuic`-driven for every connect command.
     fn transport(&self) -> io::Result<Box<dyn Stream>> {
-        let t = self.tcp()?;
-        match &self.tls {
-            None => Ok(Box::new(TcpStreamBox(t))),
-            Some((sni, cert)) => {
-                let roots = std::sync::Arc::new(tls::pinned_roots(cert)?);
-                Ok(Box::new(tls::connect(t, sni, roots)?))
-            }
-        }
+        self.base_transport()
     }
 
     /// The session connect (`cmd 5`): the handshake is plaintext inside the
@@ -1499,15 +1555,14 @@ mod tests {
             s.cert = "cert.der".into(); // selfTLS needs the pinned cert
             new(&s).unwrap_or_else(|e| panic!("obfs={name:?} should build: {e}"));
         }
-        for name in [
-            "quic",
-            "websocket",
-            "ws",
-            "httpupgrade",
-            "h1",
-            "cdn",
-            "bogus",
-        ] {
+        // `quic` is `isSingleQuic` — a transport, not a wrap; its TLS lives
+        // in QUIC itself so no pinned cert is demanded at build.
+        {
+            let mut s = node("h.test", 443, 4);
+            s.obfs = "quic".into();
+            new(&s).unwrap_or_else(|e| panic!("obfs=quic should build: {e}"));
+        }
+        for name in ["websocket", "ws", "httpupgrade", "h1", "cdn", "bogus"] {
             let mut s = node("h.test", 443, 4);
             s.obfs = name.into();
             assert!(new(&s).is_err(), "obfs={name:?} must not build");
@@ -1581,6 +1636,34 @@ mod tests {
     #[ignore = "needs the Go node: run scripts/interop.sh"]
     fn snell5_tls_udp_carries_a_datagram_both_ways() {
         udp_obfs_round_trip(5, "tls");
+    }
+
+    /// `obfs=quic` end to end: the whole v5 session — sealed handshake,
+    /// status record, relay — inside the single bidirectional QUIC stream
+    /// `isSingleQuic` selects, against the Go peer's independent QUIC node.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn snell5_quic_tcp_round_trips_through_the_go_node() {
+        let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
+        let mut n = node(&host, port, 5);
+        n.obfs = "quic".into();
+        n.cert = std::env::var("SHADOWCORE_SNELL_SESSION_CERT").unwrap_or_default();
+        n.sni = "snell-quic.test".into();
+        tcp_round_trip_node(n, "v5 obfs=quic");
+    }
+
+    /// The datagram channel on `obfs=quic` rides the same QUIC stream —
+    /// `usesQUICProxy` is false here (obfs is `quic`, not empty/`none`), so
+    /// the cmd-6 records stay inside the stream like the TCP path.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn snell5_quic_udp_carries_a_datagram_both_ways() {
+        let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
+        let mut n = node(&host, port, 5);
+        n.obfs = "quic".into();
+        n.cert = std::env::var("SHADOWCORE_SNELL_SESSION_CERT").unwrap_or_default();
+        n.sni = "snell-quic.test".into();
+        udp_round_trip_node(n, "v5 obfs=quic");
     }
 
     /// `usesQUICProxy` end to end: v5 + `udp=2` + a QUIC sniff takes the

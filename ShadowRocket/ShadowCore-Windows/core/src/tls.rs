@@ -87,6 +87,15 @@ pub fn connect_with(
     })
 }
 
+/// `connect_with(.., allow_insecure=true)` as a standalone `ClientConfig` —
+/// QUIC transports take a config (`Quic::new`), not a `TcpStream`.
+pub fn insecure_config() -> ClientConfig {
+    ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth()
+}
+
 /// `connect` with a caller-supplied `ClientConfig` — MASQUE's `masque_tls_init`
 /// needs a custom verifier (SPKI pin) plus a client certificate, neither of
 /// which the fixed builders above express.
