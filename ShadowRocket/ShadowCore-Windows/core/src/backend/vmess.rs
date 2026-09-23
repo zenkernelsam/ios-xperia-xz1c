@@ -224,16 +224,17 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         ));
     }
     // The obfs names `backendConnectWithHost` maps for this class: websocket,
-    // httpupgrade, http, h2 and grpc are implemented; mkcp is its own
+    // httpupgrade, http, h2, grpc and xhttp are implemented; mkcp is its own
     // transport this build does not carry.
     match srv.obfs.as_str() {
         // `quic` is `isSingleQuic` — the DLWQuicSocket transport; `h2`/`grpc`
-        // are `supportsHTTP2` — the DLWHTTP2Session mux transport.
-        "" | "websocket" | "httpupgrade" | "http" | "quic" | "h2" | "grpc" => {}
+        // are `supportsHTTP2` — the DLWHTTP2Session mux transport; `xhttp`
+        // is `supportsXHTTP` — the DLWXHTTPSession transport.
+        "" | "websocket" | "httpupgrade" | "http" | "quic" | "h2" | "grpc" | "xhttp" => {}
         other => {
             return Err(format!(
                 "{other}: not one of the obfs transports {} speaks \
-                 (websocket, httpupgrade, http, h2 and grpc are)",
+                 (websocket, httpupgrade, http, h2, grpc and xhttp are)",
                 srv.kind
             ))
         }
@@ -250,6 +251,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             uuid,
             mux_sessions: Mutex::new(Vec::new()),
             h2_sessions: Mutex::new(Vec::new()),
+            xhttp_sessions: Mutex::new(Vec::new()),
         })),
         other => Err(format!(
             "{other} is not one of the two protocols this backend serves"
@@ -272,6 +274,7 @@ fn vmess_backend(srv: &Server, uuid: [u8; 16]) -> Vmess {
         },
         mux_sessions: Mutex::new(Vec::new()),
         h2_sessions: Mutex::new(Vec::new()),
+        xhttp_sessions: Mutex::new(Vec::new()),
     }
 }
 
@@ -287,6 +290,9 @@ struct Vmess {
     mux_sessions: Mutex<Vec<Arc<crate::mux_cool::MuxSession>>>,
     /// The `DLWHTTP2Session` group — same reuse rule, h2/grpc obfs only.
     h2_sessions: Mutex<Vec<Arc<crate::h2mux::H2MuxSession>>>,
+    /// The `DLWXHTTPSession` group — `obfs=xhttp` members each get their
+    /// own `DLWXHTTP1Socket` conn pair inside the pooled session.
+    xhttp_sessions: Mutex<Vec<Arc<crate::xhttp::XhttpSession>>>,
 }
 
 impl Vmess {
@@ -363,6 +369,52 @@ impl Vmess {
         }))
     }
 
+    /// `obfs=xhttp` dial: a `DLWXHTTPSession` member — same layering as the
+    /// h2 arm (`backendConnectWithHost` clears 0x400/0x1000), except the
+    /// byte stream is a `DLWXHTTP1Socket` conn pair: packet-up sends each
+    /// write as a fresh sequenced POST, stream modes ride the chunked
+    /// upload channel.
+    fn dial_xhttp(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        let sess = self.xhttp_conn()?;
+        let mut member = sess.open()?;
+        let (head, keys) = vmess::request_header(
+            &self.uuid,
+            target,
+            vmess::CMD_TCP,
+            now_secs(),
+            self.sec,
+            self.masked(),
+        )
+        .map_err(invalid)?;
+        member.write_all(&head)?;
+        Ok(Box::new(
+            VmessStream::new(Box::new(member), keys, self.sec, self.masked(), false)
+                .map_err(invalid)?,
+        ))
+    }
+
+    /// The xhttp datagram twin: cmd-2 head as the member's first uplink
+    /// payload; datagrams keep vmess's per-chunk boundary framing.
+    fn dial_udp_xhttp(&self, host: &str, port: u16) -> io::Result<Box<dyn Datagrams>> {
+        let sess = self.xhttp_conn()?;
+        let mut member = sess.open()?;
+        let (head, keys) = vmess::request_header(
+            &self.uuid,
+            &format!("{host}:{port}"),
+            vmess::CMD_UDP,
+            now_secs(),
+            self.sec,
+            self.masked(),
+        )
+        .map_err(invalid)?;
+        member.write_all(&head)?;
+        member.set_nonblocking(true)?;
+        Ok(Box::new(VmessUdp {
+            stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
+                .map_err(invalid)?,
+        }))
+    }
+
     /// The `DLWHTTP2Session` pool — `sessionForConnection:`'s same
     /// reuse-first-usable pick; `isFull` is `reuseTimes > 16..31` or >7 live
     /// streams (`-[DLWHTTP2Session isFull]`).
@@ -372,6 +424,17 @@ impl Vmess {
             return Ok(s);
         }
         let s = crate::h2mux::H2MuxSession::connect(&self.srv)?;
+        g.push(s.clone());
+        Ok(s)
+    }
+
+    /// The `DLWXHTTPSession` pool — same pick rule.
+    fn xhttp_conn(&self) -> io::Result<Arc<crate::xhttp::XhttpSession>> {
+        let mut g = self.xhttp_sessions.lock().unwrap();
+        if let Some(s) = mux_pick(&mut g, mux_idle_timeout(&self.srv)) {
+            return Ok(s);
+        }
+        let s = crate::xhttp::XhttpSession::connect(&self.srv)?;
         g.push(s.clone());
         Ok(s)
     }
@@ -449,6 +512,21 @@ impl SessionPool for crate::h2mux::H2MuxSession {
     }
 }
 
+impl SessionPool for crate::xhttp::XhttpSession {
+    fn usable(&self) -> bool {
+        self.usable()
+    }
+    fn stream_count(&self) -> usize {
+        self.stream_count()
+    }
+    fn idle_expired(&self, timeout: std::time::Duration) -> bool {
+        self.idle_expired(timeout)
+    }
+    fn is_full(&self) -> bool {
+        self.is_full()
+    }
+}
+
 /// `sessionForConnection:` — evict dead sessions and idle-expired ones past
 /// `minIdleSession = 1`, then hand back the first that is not `isFull`
 /// (`total > 7`). `None` means the caller opens a fresh session.
@@ -474,13 +552,14 @@ fn mux_route(srv: &Server, datagram: bool) -> io::Result<Option<crate::backend::
     match srv.socket_kind(datagram) {
         crate::backend::SocketKind::Mux => match srv.mux_session_kind() {
             kind @ (crate::backend::MuxSessionKind::V2ray
-            | crate::backend::MuxSessionKind::Http2) => Ok(Some(kind)),
+            | crate::backend::MuxSessionKind::Http2
+            | crate::backend::MuxSessionKind::Xhttp) => Ok(Some(kind)),
             kind => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
                     "{}: mux session kind {kind:?} is the binary's choice but \
-                     only DLWV2raySession (mux.cool) and DLWHTTP2Session are \
-                     implemented",
+                     only DLWV2raySession (mux.cool), DLWHTTP2Session and \
+                     DLWXHTTPSession (h1 dialect) are implemented",
                     srv.kind
                 ),
             )),
@@ -513,6 +592,7 @@ impl Backend for Vmess {
         match mux_route(&self.srv, false)? {
             Some(crate::backend::MuxSessionKind::V2ray) => return self.dial_mux(target),
             Some(crate::backend::MuxSessionKind::Http2) => return self.dial_h2(target),
+            Some(crate::backend::MuxSessionKind::Xhttp) => return self.dial_xhttp(target),
             _ => {}
         }
         let (head, keys) = vmess::request_header(
@@ -550,6 +630,9 @@ impl Backend for Vmess {
         match mux_route(&self.srv, true)? {
             Some(crate::backend::MuxSessionKind::V2ray) => return self.dial_udp_mux(host, port),
             Some(crate::backend::MuxSessionKind::Http2) => return self.dial_udp_h2(host, port),
+            Some(crate::backend::MuxSessionKind::Xhttp) => {
+                return self.dial_udp_xhttp(host, port);
+            }
             _ => {}
         }
         // The UDP command runs on the same connection the stream dial would
@@ -585,6 +668,8 @@ struct Vless {
     /// The `DLWHTTP2Session` group — `obfs=h2|grpc` members each carry
     /// their own VLESS head + body on a stream.
     h2_sessions: Mutex<Vec<Arc<crate::h2mux::H2MuxSession>>>,
+    /// The `DLWXHTTPSession` group — `obfs=xhttp`.
+    xhttp_sessions: Mutex<Vec<Arc<crate::xhttp::XhttpSession>>>,
 }
 
 impl Vless {
@@ -611,6 +696,17 @@ impl Vless {
         g.push(s.clone());
         Ok(s)
     }
+
+    /// The `DLWXHTTPSession` pool — same pick rule.
+    fn xhttp_conn(&self) -> io::Result<Arc<crate::xhttp::XhttpSession>> {
+        let mut g = self.xhttp_sessions.lock().unwrap();
+        if let Some(s) = mux_pick(&mut g, mux_idle_timeout(&self.srv)) {
+            return Ok(s);
+        }
+        let s = crate::xhttp::XhttpSession::connect(&self.srv)?;
+        g.push(s.clone());
+        Ok(s)
+    }
 }
 
 impl Backend for Vless {
@@ -630,6 +726,15 @@ impl Backend for Vless {
                 // The member's first DATA is the whole VLESS request head —
                 // `submitRequestHeaders` + `submitPayload` on write #0.
                 let sess = self.h2_conn()?;
+                let mut member = sess.open()?;
+                let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target)
+                    .map_err(invalid)?;
+                member.write_all(&head)?;
+                return Ok(Box::new(VlessStream::new(Box::new(member))));
+            }
+            Some(crate::backend::MuxSessionKind::Xhttp) => {
+                // The xhttp member's first uplink payload is the VLESS head.
+                let sess = self.xhttp_conn()?;
                 let mut member = sess.open()?;
                 let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target)
                     .map_err(invalid)?;
@@ -666,6 +771,25 @@ impl Backend for Vless {
                 // cmd-2 head on the member's first DATA; per-packet
                 // `[len][payload]` framing rides the stream after it.
                 let sess = self.h2_conn()?;
+                let mut member = sess.open()?;
+                let head = crate::vless::request_head(
+                    &self.uuid,
+                    vmess::CMD_UDP,
+                    &format!("{host}:{port}"),
+                )
+                .map_err(invalid)?;
+                member.write_all(&head)?;
+                member.set_nonblocking(true)?;
+                return Ok(Box::new(VlessUdp {
+                    stream: VlessStream::new(Box::new(member)),
+                    out: Vec::new(),
+                    out_off: 0,
+                    wire: Vec::new(),
+                    wire_off: 0,
+                }));
+            }
+            Some(crate::backend::MuxSessionKind::Xhttp) => {
+                let sess = self.xhttp_conn()?;
                 let mut member = sess.open()?;
                 let head = crate::vless::request_head(
                     &self.uuid,
