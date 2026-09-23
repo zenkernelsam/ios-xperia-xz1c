@@ -345,7 +345,10 @@
   ⇒ 这条路的**配置面**至此完整。剩下的是**行为接线**（`dscp` 落到 UDP socket 的 TOS、`acknodelay` 落到 KCP 的 ack 处理；
   目前两者只是被携带）与**调用者**（会话名 `kcptun` ⇒ 选这条路）。**选择规则已实现**（`kcp::SessionKind::parse`）：空串或 `kcptun`
   ⇒ `SessionKind::Kcp`，其余**按名拒绝**并把引擎见过的名字写进错误里；测试覆盖大小写与两侧空格。
-  还差的只是把节点配置里的会话名接到这个 `parse` 上（`Server` 目前没有"会话名"这个维度，`Registry` 只按协议 `kind` 分派）。
+  **节点上的键名已取证：`plugin`** —— `-[DLWServer sessionClass]` 里 `supportsHTTP2` 先判，随后取
+  `v4 = [DLWServer plugin]` 再 `isEqualToString:@"kcptun"`（其后 `cloak`/`gost`/…）。
+  ⇒ 接线只剩：给 `Server` 加 `plugin`（缺省空串 ⇒ 不走这条路 ✓ 与 `SessionKind::parse("")` 一致），
+  非空时交给 `kcp::SessionKind::parse`，`Kcp` 就构造这条 KCP 路（配置面 12/12 已就绪）。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
