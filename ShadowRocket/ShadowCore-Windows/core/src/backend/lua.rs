@@ -291,7 +291,10 @@ fn http_module(lua: &Lua) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.set(
         "is_http_request",
-        lua.create_function(|_, s: mlua::LuaString| Ok(is_http_request(&s.as_bytes())))?,
+        // lua_tolstring(arg1): numbers coerce; missing/nil behaves like "".
+        lua.create_function(|_, args: MultiValue| {
+            Ok(is_http_request(&arg_bytes(args.get(0)).unwrap_or_default()))
+        })?,
     )?;
     Ok(t)
 }
@@ -313,22 +316,24 @@ fn network_module(lua: &Lua) -> mlua::Result<Table> {
     )?;
     t.set(
         "ntohs",
-        lua.create_function(|_, s: mlua::LuaString| {
-            let b = s.as_bytes();
-            if b.len() < 2 {
-                return Err(bad_arg("ntohs", "need 2 bytes"));
-            }
-            Ok(u16::from_be_bytes([b[0], b[1]]) as i64)
+        // checklstring + raw u16 load: no length check in the engine — Lua
+        // strings are NUL-terminated so a short read sees the '\0' tail.
+        lua.create_function(|_, args: MultiValue| {
+            let b = arg_bytes(args.get(0)).ok_or_else(|| bad_arg("ntohs", "string"))?;
+            let mut w = [0u8; 2];
+            let n = b.len().min(2);
+            w[..n].copy_from_slice(&b[..n]);
+            Ok(u16::from_be_bytes(w) as i64)
         })?,
     )?;
     t.set(
         "ntohl",
-        lua.create_function(|_, s: mlua::LuaString| {
-            let b = s.as_bytes();
-            if b.len() < 4 {
-                return Err(bad_arg("ntohl", "need 4 bytes"));
-            }
-            Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as i64)
+        lua.create_function(|_, args: MultiValue| {
+            let b = arg_bytes(args.get(0)).ok_or_else(|| bad_arg("ntohl", "string"))?;
+            let mut w = [0u8; 4];
+            let n = b.len().min(4);
+            w[..n].copy_from_slice(&b[..n]);
+            Ok(u32::from_be_bytes(w) as i64)
         })?,
     )?;
     Ok(t)
@@ -1222,7 +1227,9 @@ fn new_cipher(
         return Err("invalid encrypt/decrypt key".into());
     }
     if let Some(iv) = iv {
-        if iv.len() > ivlen.max(1) && ivlen > 0 {
+        // Engine: iv longer than EVP_CIPHER_iv_length -> argerror, even when
+        // the cipher takes no iv (ECB: any iv bytes is a length violation).
+        if iv.len() > ivlen {
             return Err("invalid iv length".into());
         }
     }
@@ -1335,6 +1342,9 @@ struct HmacObj {
     key: Vec<u8>,
     inner: Md,
     outer_pad: Vec<u8>,
+    /// Engine consumes the HMAC ctx in `final` (HMAC_Final is not a copy) —
+    /// update/final after it fail with (nil,err).
+    done: bool,
 }
 
 fn hmac_tostring(_: &Lua, ud: AnyUserData) -> mlua::Result<String> {
@@ -1343,28 +1353,38 @@ fn hmac_tostring(_: &Lua, ud: AnyUserData) -> mlua::Result<String> {
 
 impl mlua::UserData for HmacObj {
     fn add_methods<M: mlua::UserDataMethods<Self>>(m: &mut M) {
-        m.add_function("update", |_, (ud, data): (AnyUserData, mlua::LuaString)| {
-            let mut o = ud.borrow_mut::<HmacObj>()?;
-            o.inner.update(&data.as_bytes());
-            drop(o);
-            Ok(ud)
-        });
-        // final([data],[raw]) — clone so the ctx stays live like EVP.
+        m.add_function(
+            "update",
+            |lua, (ud, data): (AnyUserData, mlua::LuaString)| {
+                let mut o = ud.borrow_mut::<HmacObj>()?;
+                if o.done {
+                    return nil_err(lua, "hmac ctx already finalized");
+                }
+                o.inner.update(&data.as_bytes());
+                drop(o);
+                mv_val(Value::UserData(ud))
+            },
+        );
+        // final([data],[raw]) — HMAC_Final consumes the ctx (no copy like EVP).
         m.add_function("final", |lua, args: MultiValue| {
             let ud = match args.get(0) {
                 Some(Value::UserData(u)) => u.clone(),
                 _ => return Err(bad_arg("hmac.final", "userdata")),
             };
             let mut o = ud.borrow_mut::<HmacObj>()?;
+            if o.done {
+                return nil_err(lua, "hmac ctx already finalized");
+            }
             if let Some(d) = arg_bytes(args.get(1)) {
                 o.inner.update(&d);
             }
             let raw = lua_truthy(args.get(2));
             let out = o.clone().finish();
+            o.done = true;
             if raw {
-                Ok(Value::String(lua.create_string(&out)?))
+                mv_val(Value::String(lua.create_string(&out)?))
             } else {
-                Ok(Value::String(lua.create_string(hex_lower(&out))?))
+                mv_val(Value::String(lua.create_string(hex_lower(&out))?))
             }
         });
         // reset(): engine re-inits keeping the same key — 0 return values.
@@ -1382,6 +1402,7 @@ impl mlua::UserData for HmacObj {
                 key: o.key.clone(),
                 inner: o.inner.clone(),
                 outer_pad: o.outer_pad.clone(),
+                done: o.done,
             })
         });
         m.add_function("tostring", hmac_tostring);
@@ -1408,6 +1429,7 @@ impl HmacObj {
             key: key.to_vec(),
             inner: md,
             outer_pad: opad,
+            done: false,
         })
     }
     fn finish(&mut self) -> Vec<u8> {
@@ -1426,6 +1448,7 @@ impl Clone for HmacObj {
             key: self.key.clone(),
             inner: self.inner.clone(),
             outer_pad: self.outer_pad.clone(),
+            done: self.done,
         }
     }
 }
@@ -1678,6 +1701,15 @@ impl Pkey {
             Pkey::Rsa { .. } => "rsa",
             Pkey::Dsa { .. } => "dsa",
             Pkey::Ec { .. } => "ec",
+        }
+    }
+
+    /// EVP_PKEY_bits: RSA/DSA modulus (p for DSA) bit length, EC curve degree.
+    fn bits(&self) -> usize {
+        match self {
+            Pkey::Rsa { n, .. } => n.bits() as usize,
+            Pkey::Dsa { p, .. } => p.bits() as usize,
+            Pkey::Ec { c, .. } => c.len * 8,
         }
     }
 
@@ -2644,7 +2676,16 @@ struct PkeyObj {
 
 fn pkey_tostring(_: &Lua, ud: AnyUserData) -> mlua::Result<String> {
     let o = ud.borrow::<PkeyObj>()?;
-    Ok(format!("crypto.{} {:?}", o.key.kind(), ud.to_pointer()))
+    // "crypto.pkey %s %d %p" — label is "DSA" only for DSA keys, else "RSA"
+    // (EC prints RSA — engine quirk); ptr is the userdata address.
+    let label = if o.key.kind() == "dsa" { "DSA" } else { "RSA" };
+    Ok(format!(
+        "crypto.{} {} {} {:?}",
+        "pkey",
+        label,
+        o.key.bits(),
+        ud.to_pointer()
+    ))
 }
 
 impl mlua::UserData for PkeyObj {
@@ -2783,13 +2824,28 @@ fn crypto_module(lua: &Lua) -> mlua::Result<Table> {
     t.set(
         "list",
         lua.create_function(|_, args: MultiValue| {
-            // luaL_checkoption(arg1, def=0, {"ciphers","digests"}) — absent/nil
-            // defaults to "ciphers"; any other string raises.
-            let which = arg_bytes(args.get(0)).unwrap_or_else(|| b"ciphers".to_vec());
+            // luaL_checkoption(arg1, def=NULL, {"ciphers","digests"}) — the arg
+            // is required; absent or any other string raises.
+            let which = arg_bytes(args.get(0)).ok_or_else(|| mlua::Error::BadArgument {
+                to: Some("crypto.list".into()),
+                pos: 1,
+                name: None,
+                cause: Arc::new(mlua::Error::RuntimeError("invalid option 'nil'".into())),
+            })?;
             let names: &[&str] = match which.as_slice() {
                 b"ciphers" => CIPHER_NAMES,
                 b"digests" => DIGEST_NAMES,
-                _ => return Err(bad_arg("crypto.list", "invalid option")),
+                _ => {
+                    return Err(mlua::Error::BadArgument {
+                        to: Some("crypto.list".into()),
+                        pos: 1,
+                        name: None,
+                        cause: Arc::new(mlua::Error::RuntimeError(format!(
+                            "invalid option '{}'",
+                            String::from_utf8_lossy(&which)
+                        ))),
+                    })
+                }
             };
             Ok(names.iter().map(|s| s.to_string()).collect::<Vec<_>>())
         })?,
@@ -2797,7 +2853,8 @@ fn crypto_module(lua: &Lua) -> mlua::Result<Table> {
     t.set(
         "hex",
         lua.create_function(|_, args: MultiValue| {
-            let b = arg_bytes(args.get(0)).unwrap_or_default();
+            // luaL_checklstring(arg1) — required.
+            let b = arg_bytes(args.get(0)).ok_or_else(|| bad_arg("hex", "string"))?;
             Ok(hex_lower(&b))
         })?,
     )?;
@@ -2811,8 +2868,8 @@ fn crypto_module(lua: &Lua) -> mlua::Result<Table> {
             let name =
                 arg_bytes(args.get(0)).ok_or_else(|| bad_arg("digest.new", "digest name"))?;
             let name = String::from_utf8_lossy(&name).into_owned();
-            let md =
-                md_by_name(&name).ok_or_else(|| bad_arg("digest.new", "invalid digest type"))?;
+            let md = md_by_name(&name)
+                .ok_or_else(|| bad_arg("digest.new", "invalid digest/cipher type"))?;
             lua.create_userdata(DigestObj { md })
         })?,
     )?;
@@ -2827,10 +2884,10 @@ fn crypto_module(lua: &Lua) -> mlua::Result<Table> {
                 .unwrap_or(Value::Nil)]))?;
             let mt = ud.metatable()?;
             let index: Table = mt.get("__index")?;
-            if let Some(d) = arg_bytes(args.get(2)) {
-                let update: Function = index.get("update")?;
-                update.call::<AnyUserData>((ud.clone(), lua.create_string(&d)?))?;
-            }
+            // luaL_checklstring(arg3): data is required (crypto.digest(name,data,raw?)).
+            let d = arg_bytes(args.get(2)).ok_or_else(|| bad_arg("digest", "data"))?;
+            let update: Function = index.get("update")?;
+            update.call::<AnyUserData>((ud.clone(), lua.create_string(&d)?))?;
             let raw = args.get(3).cloned().unwrap_or(Value::Nil);
             let final_fn: Function = index.get("final")?;
             let out: Value = final_fn.call((ud, Value::Nil, raw))?;
@@ -2910,12 +2967,14 @@ fn crypto_module(lua: &Lua) -> mlua::Result<Table> {
         hmac.set(
             "digest",
             lua.create_function(|lua, args: MultiValue| {
-                // engine arg order: digest name, key, data, raw?
+                // engine arg order (sub_1000D34B8): digest name, DATA, KEY, raw?
+                // — data precedes key, unlike hmac.new(digest, key). All three
+                // are luaL_checklstring-required.
                 let name =
                     arg_bytes(args.get(0)).ok_or_else(|| bad_arg("hmac.digest", "digest name"))?;
                 let name = String::from_utf8_lossy(&name).into_owned();
-                let key = arg_bytes(args.get(1)).unwrap_or_default();
-                let data = arg_bytes(args.get(2)).unwrap_or_default();
+                let data = arg_bytes(args.get(1)).ok_or_else(|| bad_arg("hmac.digest", "data"))?;
+                let key = arg_bytes(args.get(2)).ok_or_else(|| bad_arg("hmac.digest", "key"))?;
                 let raw = lua_truthy(args.get(3));
                 let mut o = HmacObj::new(&name, &key).map_err(mlua::Error::RuntimeError)?;
                 o.inner.update(&data);
@@ -2943,26 +3002,30 @@ fn crypto_module(lua: &Lua) -> mlua::Result<Table> {
 
     // rand table.
     let rand = lua.create_table()?;
-    rand.set(
-        "bytes",
+    // bytes/pseudo_bytes: n <= 256 stack buf else malloc(n) — a negative n
+    // becomes a huge size_t and luaL_error("out of memory")s in the engine.
+    let mk_rand_bytes = |lua: &Lua| -> mlua::Result<Function> {
         lua.create_function(|lua, n: i64| {
-            let mut b = vec![0u8; n.max(0) as usize];
+            if n < 0 {
+                return Err(mlua::Error::RuntimeError("out of memory".into()));
+            }
+            let mut b = vec![0u8; n as usize];
             crate::ssr::rand_bytes(&mut b);
             lua.create_string(b)
-        })?,
-    )?;
-    rand.set(
-        "pseudo_bytes",
-        lua.create_function(|lua, n: i64| {
-            let mut b = vec![0u8; n.max(0) as usize];
-            crate::ssr::rand_bytes(&mut b);
-            lua.create_string(b)
-        })?,
-    )?;
+        })
+    };
+    rand.set("bytes", mk_rand_bytes(lua)?)?;
+    rand.set("pseudo_bytes", mk_rand_bytes(lua)?)?;
     rand.set("status", lua.create_function(|_, _: MultiValue| Ok(true))?)?;
-    // add/seed: RAND_add(buf,len[,num]) — consume args, return nothing.
+    // add/seed: RAND_add(buf,len[,num]) — buf (arg1) required, returns nothing.
     for n in ["add", "seed"] {
-        rand.set(n, lua.create_function(|_, _: MultiValue| Ok(()))?)?;
+        rand.set(
+            n,
+            lua.create_function(|_, args: MultiValue| {
+                arg_bytes(args.get(0)).ok_or_else(|| bad_arg("rand.add", "string"))?;
+                Ok(())
+            })?,
+        )?;
     }
     // load(path?) -> bytes-loaded integer, or nil,err. No system randfile:
     // report the file size we "consumed" when it exists.
@@ -3010,7 +3073,7 @@ fn crypto_module(lua: &Lua) -> mlua::Result<Table> {
                 let name = String::from_utf8_lossy(&name).into_owned();
                 let mut md =
                     md_by_name(&name).ok_or_else(|| bad_arg("sign", "invalid digest type"))?;
-                let data = arg_bytes(args.get(2)).unwrap_or_default();
+                let data = arg_bytes(args.get(2)).ok_or_else(|| bad_arg("sign", "data"))?;
                 let pk = match args.get(3) {
                     Some(Value::UserData(u)) => u.clone(),
                     _ => return Err(bad_arg("sign", "pkey userdata")),
@@ -3051,8 +3114,10 @@ fn crypto_module(lua: &Lua) -> mlua::Result<Table> {
                 let name = String::from_utf8_lossy(&name).into_owned();
                 let mut md =
                     md_by_name(&name).ok_or_else(|| bad_arg("verify", "invalid digest type"))?;
-                let data = arg_bytes(args.get(2)).unwrap_or_default();
-                let sig = arg_bytes(args.get(3)).unwrap_or_default();
+                // crypto.verify(digest, data, sig, pkey) — checklstring on
+                // data(arg3) and sig(arg4); pkey = crypto.pkey userdata.
+                let data = arg_bytes(args.get(2)).ok_or_else(|| bad_arg("verify", "data"))?;
+                let sig = arg_bytes(args.get(3)).ok_or_else(|| bad_arg("verify", "sig"))?;
                 let pk = match args.get(4) {
                     Some(Value::UserData(u)) => u.clone(),
                     _ => return Err(bad_arg("verify", "pkey userdata")),
@@ -3074,9 +3139,14 @@ fn crypto_module(lua: &Lua) -> mlua::Result<Table> {
         pkey.set(
             "generate",
             lua.create_function(|lua, args: MultiValue| {
-                // luaL_checkoption(arg1, def="rsa", {"rsa","dsa"}) +
-                // luaL_checkinteger(arg2) — bits is required.
-                let kind = arg_bytes(args.get(0)).unwrap_or_else(|| b"rsa".to_vec());
+                // luaL_checkoption(arg1, def=NULL, {"rsa","dsa"}) — required —
+                // plus luaL_checkinteger(arg2) bits.
+                let kind = arg_bytes(args.get(0)).ok_or_else(|| mlua::Error::BadArgument {
+                    to: Some("pkey.generate".into()),
+                    pos: 1,
+                    name: None,
+                    cause: Arc::new(mlua::Error::RuntimeError("invalid option 'nil'".into())),
+                })?;
                 let bits = match args.get(1) {
                     Some(Value::Integer(i)) => (*i).max(0) as usize,
                     Some(Value::Number(n)) => (*n).max(0.0) as usize,
@@ -3099,7 +3169,9 @@ fn crypto_module(lua: &Lua) -> mlua::Result<Table> {
                 // read(path, public?) — fopen miss raises "File not found";
                 // PEM_read_PrivateKey / PEM_read_PUBKEY (SPKI only) else.
                 let path = arg_bytes(args.get(0)).ok_or_else(|| bad_arg("pkey.read", "file"))?;
-                let pub_ = lua_truthy(args.get(1));
+                // Engine: public iff arg2 is literally a boolean true
+                // (lua_type==BOOLEAN && toboolean) — truthy numbers don't count.
+                let pub_ = matches!(args.get(1), Some(Value::Boolean(true)));
                 let data =
                     std::fs::read(String::from_utf8_lossy(&path).as_ref()).map_err(|_| {
                         mlua::Error::RuntimeError(format!(
@@ -3123,7 +3195,7 @@ fn crypto_module(lua: &Lua) -> mlua::Result<Table> {
                 // SPKI ("PUBLIC KEY") only — the engine can't re-read its own
                 // "RSA PUBLIC KEY" PKCS#1 output; mirror that.
                 let data = arg_bytes(args.get(0)).ok_or_else(|| bad_arg("pkey.from_pem", "pem"))?;
-                let pub_ = lua_truthy(args.get(1));
+                let pub_ = matches!(args.get(1), Some(Value::Boolean(true)));
                 let text = String::from_utf8_lossy(&data).into_owned();
                 let key =
                     pem_decode(&text).and_then(|(label, der)| parse_by_label(&label, &der, pub_));
@@ -3409,34 +3481,38 @@ impl Backend for LuaBackend {
             }
         }
 
-        // backendTlsSettings: flags&0x10 -> wrap with the server's TLS dict.
-        let mut sock: Box<dyn Stream> = if ctx.flags.load(Ordering::Relaxed) & 0x10 != 0 {
-            let sni = if self.srv.sni.is_empty() {
-                self.srv.host.clone()
-            } else {
-                self.srv.sni.clone()
-            };
-            if self.srv.allow_insecure {
-                Box::new(tls::connect_with(
-                    tcp,
-                    &sni,
-                    Arc::new(rustls::RootCertStore::empty()),
-                    &[],
-                    true,
-                )?)
-            } else {
-                if self.srv.cert.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "lua: script requested TLS but server has no pinned cert (cert=)",
-                    ));
+        // backendTlsSettings: flags&0x10 (script SUPPORT.TLS) OR the server's
+        // own supportsBackendTLS — for a Lua-typed node that's `tls` or
+        // obfs∈{quic,wss,ssl} (the type/plugin lists can't match).
+        let server_tls = self.srv.tls || matches!(self.srv.obfs.as_str(), "quic" | "wss" | "ssl");
+        let mut sock: Box<dyn Stream> =
+            if ctx.flags.load(Ordering::Relaxed) & 0x10 != 0 || server_tls {
+                let sni = if self.srv.sni.is_empty() {
+                    self.srv.host.clone()
+                } else {
+                    self.srv.sni.clone()
+                };
+                if self.srv.allow_insecure {
+                    Box::new(tls::connect_with(
+                        tcp,
+                        &sni,
+                        Arc::new(rustls::RootCertStore::empty()),
+                        &[],
+                        true,
+                    )?)
+                } else {
+                    if self.srv.cert.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "lua: script requested TLS but server has no pinned cert (cert=)",
+                        ));
+                    }
+                    let roots = Arc::new(tls::pinned_roots(&self.srv.cert)?);
+                    Box::new(tls::connect(tcp, &sni, roots)?)
                 }
-                let roots = Arc::new(tls::pinned_roots(&self.srv.cert)?);
-                Box::new(tls::connect(tcp, &sni, roots)?)
-            }
-        } else {
-            Box::new(TcpStreamBox(tcp))
-        };
+            } else {
+                Box::new(TcpStreamBox(tcp))
+            };
 
         // backendHandshake — runs over the (possibly TLS-wrapped) socket.
         let ok = {
@@ -4366,20 +4442,49 @@ Dx5SEcGbPJylklvlY7yP7tnXkH+NJvs5YVG15DOhtjep8SEbINSM72Go2GZmr25z
             hm:final()
             hm:reset()
             hm:update("x")
-            assert(hm:final() == crypto.hmac.digest("sha256", "K", "x"))
-            -- crypto.list defaults to ciphers
-            assert(type(crypto.list()) == "table")
+            assert(hm:final() == crypto.hmac.digest("sha256", "x", "K"))
+            -- crypto.list requires its option arg (luaL_checkoption, no def)
+            assert(not pcall(crypto.list))
+            assert(not pcall(crypto.list, "bogus"))
+            assert(type(crypto.list("ciphers")) == "table")
             assert(type(crypto.list("digests")) == "table")
             -- version strings
             assert(crypto._VERSION == "LuaCrypto 0.3.1")
             -- rand.write always returns nil,err (engine never calls write)
             local rw, rwe = crypto.rand.write("x")
             assert(rw == nil and rwe ~= nil)
-            -- generate: type optional (default rsa), bits required
+            -- generate: option AND bits both required (checkoption def=NULL)
             local ok0 = pcall(function() crypto.pkey.generate() end)
             gen_noarg = ok0
-            local gk = crypto.pkey.generate(nil, 512)
-            gen_nil = gk ~= nil
+            local okn = pcall(function() crypto.pkey.generate(nil, 512) end)
+            gen_nil = okn
+            -- hex/list/checklstring-required args raise
+            assert(not pcall(crypto.hex))
+            assert(crypto.hex("ab") == "6162")
+            -- hmac.digest(digest, data, key) — data precedes key (engine order)
+            assert(crypto.hmac.digest("sha256", "x", "K") ~= nil)
+            -- hmac ctx consumes on final: update/final afterwards -> nil,err
+            local h2 = crypto.hmac.new("sha256", "K")
+            h2:final()
+            local uf, ufe = h2:update("y")
+            assert(uf == nil and ufe ~= nil)
+            local ff, ffe = h2:final()
+            assert(ff == nil and ffe ~= nil)
+            -- rand.bytes(-1) -> "out of memory" error
+            local okb = pcall(function() crypto.rand.bytes(-1) end)
+            assert(not okb)
+            -- network: raw byte reads — short strings read the NUL tail
+            assert(network.ntohs("A") == 0x4100)
+            assert(network.ntohl("AB") == 0x41420000)
+            assert(network.htons(0x1234) == "\x12\x34")
+            -- http: non-string args behave like empty
+            assert(http.is_http_request() == 0)
+            assert(http.is_http_request(12345) == 0)
+            -- ecb cipher rejects any iv bytes
+            local oke = pcall(function()
+                crypto.encrypt.new("aes-128-ecb", "0123456789abcdef", "iv")
+            end)
+            assert(not oke)
             "#,
             LEAF_PEM.trim()
         ))
@@ -4388,9 +4493,12 @@ Dx5SEcGbPJylklvlY7yP7tnXkH+NJvs5YVG15DOhtjep8SEbINSM72Go2GZmr25z
         let g = vm.globals();
         assert!(
             !g.get::<bool>("gen_noarg").unwrap(),
-            "missing bits must raise"
+            "missing args must raise"
         );
-        assert!(g.get::<bool>("gen_nil").unwrap());
+        assert!(
+            !g.get::<bool>("gen_nil").unwrap(),
+            "nil option must raise (checkoption has no default)"
+        );
     }
 
     /// pkey:write(priv_path, pub_path) — arg2 private, arg3 public.
@@ -4456,8 +4564,8 @@ Dx5SEcGbPJylklvlY7yP7tnXkH+NJvs5YVG15DOhtjep8SEbINSM72Go2GZmr25z
         // RFC 4231 case 2: key "Jefe", data "what do ya want for nothing?"
         vm.load(
             r#"
-            h = crypto.hmac.digest("sha256", "Jefe", "what do ya want for nothing?")
-            hr = crypto.hmac.digest("sha256", "Jefe", "what do ya want for nothing?", true)
+            h = crypto.hmac.digest("sha256", "what do ya want for nothing?", "Jefe")
+            hr = crypto.hmac.digest("sha256", "what do ya want for nothing?", "Jefe", true)
             "#,
         )
         .exec()
