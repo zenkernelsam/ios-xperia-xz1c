@@ -20,6 +20,7 @@ package main
 
 import (
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -64,5 +65,36 @@ func main() {
 		opened := make([]byte, len(sealed))
 		crypt.Decrypt(opened, sealed)
 		show(fmt.Sprintf("opened%d", at), opened)
+	}
+
+	// The AEAD sibling, which is what a node's `seed` builds: `-[DLWMkcpCrypt initWithSeed:]` derives 32
+	// bytes (a SHA-256 context - its init writes the SHA-256 IV and its digest size is 32), takes the
+	// first 16 as the key, and asks for a 12 byte nonce.
+	//
+	// The frame this prints is `[nonce][ciphertext+tag]`, and it is the peer's own shape rather than this
+	// program's: `Seal` refuses a `dst` that is nil or that has no room left after its length, so the
+	// caller writes the nonce into a buffer and leaves the capacity for the seal.
+	digest := sha256.Sum256([]byte("a seed"))
+	gcm, err := kcp.NewAESGCMCrypt(digest[:16])
+	if err != nil {
+		panic(err)
+	}
+	sealer, ok := gcm.(interface {
+		Seal(dst, nonce, plaintext, additionalData []byte) []byte
+		NonceSize() int
+		Overhead() int
+	})
+	if !ok {
+		panic("the AEAD crypt does not seal")
+	}
+	fmt.Println("gcm nonce", sealer.NonceSize(), "overhead", sealer.Overhead(), "key", hex.EncodeToString(digest[:16]))
+	nonce := make([]byte, sealer.NonceSize())
+	for at, payload := range payloads {
+		// The nonce travels with the packet, so the peer reads it back off the wire instead of deriving
+		// it - which is why any rule that never repeats is allowed.
+		nonce[len(nonce)-1] = byte(at)
+		frame := make([]byte, len(nonce), len(nonce)+len(payload)+sealer.Overhead())
+		copy(frame, nonce)
+		show(fmt.Sprintf("gcm%d", at), sealer.Seal(frame, nonce, payload, nil))
 	}
 }
