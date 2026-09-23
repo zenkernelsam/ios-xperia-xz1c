@@ -230,6 +230,16 @@
   ✅ 那两个开关已成为节点字段：`single_mux`（引擎的 `isSingleMux`，选 `Mode::Single`）与 `keepalive`
   （引擎的 `keepalive`，即 `"检查间隔,超时,保底"` 串，空串=引擎默认），按 JSON 读（同 `mux` 的写法），
   且两者都进了 `pool_key`（一节点一池，差异不共享）。
+  ✅ **KCP 的 FEC 已落地（`core/src/mkcp_fec.rs`）**：线格式 `[seqid u32][type u16][SIZE u16][payload]`，
+  `typeData=0xF1` / `typeParity=0xF2`；一组 = `dataShards` 个数据包 + `parityShards` 个奇偶包、seqid 连号、
+  码字 = 偏移 6 到最长包（零填充）；GF(2^8)（多项式 `0x1d`）+ 系统式 Vandermonde（与
+  `klauspost/reedsolomon` 的 `buildMatrix` 同构），重建照抄对端的 `ReconstructData`（取最先到达的
+  `dataShards` 个分片求逆，逆矩阵第 i 行就是重建第 i 个缺失分片的系数）。
+  **证据**：KAT 与 `core/scripts/mkcp-fec-peer`（用 kcp-go 自己的 RS 库打印的向量）**逐字节相同**，含丢包
+  重建结果；另 4 条单测：不连续集不发奇偶但 seqid 仍进、分片不足不重建、类型与槽位不符被拒、重复包不算数。
+  一处**未定**并已写进模块头：引擎读侧按 `SIZE-2` 取段，这里按 kcp-go（跳过 8 字节、用包长）；引擎写侧不在
+  语料里，所以它往 SIZE 写什么没有取证。**尚未接线**：`mkcp_conn.rs` 还没按配置启用它，所以与 Xray 的互通
+  不受影响——Xray 这一版的 mKCP 根本没有 FEC（v2ray v5 也移除了），对端只有 kcptun/kcp-go 这一支。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

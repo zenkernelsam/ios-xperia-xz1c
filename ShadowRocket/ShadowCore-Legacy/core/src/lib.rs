@@ -51,6 +51,9 @@ pub mod lua;
 /// mKCP's segments: v2ray's KCP wire format, which is not ikcp's (`crate::kcp`).
 pub mod mkcp;
 pub mod mkcp_conn;
+/// KCP's forward error correction: the Reed-Solomon layer kcp-go wraps around the segments, and the
+/// engine's `FEC`/`ReedSolomon` under `-[DLWKcpSession update:length:]`.
+pub mod mkcp_fec;
 pub mod mmdb;
 pub mod mux;
 #[cfg(unix)]
