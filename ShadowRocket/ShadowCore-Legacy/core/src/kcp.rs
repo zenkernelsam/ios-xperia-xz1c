@@ -164,6 +164,29 @@ impl Tune {
     }
 }
 
+/// Which session a node's name asks for, which is what `-[DLWServer sessionClass]` decides: it looks at
+/// `supportsHTTP2` first and then reads the name, in the order `kcptun`, `cloak`, `gost` and the rest.
+///
+/// This kernel has one of those - the KCP road, which is this module - so the others are refused by name
+/// rather than quietly built as something else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    /// `kcptun`: KCP carrying mux frames.
+    Kcp,
+}
+
+impl SessionKind {
+    pub fn parse(name: &str) -> Result<SessionKind, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "" | "kcptun" => Ok(SessionKind::Kcp),
+            other => Err(format!(
+                "{other:?} is not a session this kernel has: the engine reads kcptun, cloak and gost \
+                 among others, and kcptun is the one here"
+            )),
+        }
+    }
+}
+
 /// What KCP hands to the wire: a queue, because KCP writes whenever it likes and the socket is written
 /// when the caller is ready - and, on the way in, the two layers that go around every segment.
 ///
@@ -737,5 +760,26 @@ mod tests {
             ..Tune::default()
         };
         assert_eq!((asked.dscp, asked.acknodelay), (46, true));
+    }
+
+    /// The engine's selector reads a session name, and this kernel has exactly one of them.
+    #[test]
+    fn the_session_names_the_engine_reads_and_the_one_that_is_here() {
+        assert_eq!(SessionKind::parse("kcptun"), Ok(SessionKind::Kcp));
+        assert_eq!(
+            SessionKind::parse("KCPTUN"),
+            Ok(SessionKind::Kcp),
+            "the name is not read case sensitively"
+        );
+        assert_eq!(
+            SessionKind::parse("  kcptun "),
+            Ok(SessionKind::Kcp),
+            "nor with spaces around it, which a config file invites"
+        );
+        let cloak = SessionKind::parse("cloak").expect_err("not a session here");
+        assert!(
+            cloak.contains("cloak"),
+            "and it names what it refuses: {cloak}"
+        );
     }
 }

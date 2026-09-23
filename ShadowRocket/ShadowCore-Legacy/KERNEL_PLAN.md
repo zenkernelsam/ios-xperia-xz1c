@@ -343,7 +343,9 @@
   其中 `kcp::Tune` 已有 9 个（`mode` 走 `by_mode`、`nocomp` 即 `compress` 取反），✅ **12/12 已齐**（最后补的 `dscp: u32` 与 `acknodelay: bool`；类型取自各自 getter 的 dump，
   这两者 `configWithDictionary:` **没有归一化** ⇒ 默认就是零值 0/false，与 kcptun 自身默认一致，均有测试）。
   ⇒ 这条路的**配置面**至此完整。剩下的是**行为接线**（`dscp` 落到 UDP socket 的 TOS、`acknodelay` 落到 KCP 的 ack 处理；
-  目前两者只是被携带）与**调用者**（会话名 `kcptun` ⇒ 选这条路）。
+  目前两者只是被携带）与**调用者**（会话名 `kcptun` ⇒ 选这条路）。**选择规则已实现**（`kcp::SessionKind::parse`）：空串或 `kcptun`
+  ⇒ `SessionKind::Kcp`，其余**按名拒绝**并把引擎见过的名字写进错误里；测试覆盖大小写与两侧空格。
+  还差的只是把节点配置里的会话名接到这个 `parse` 上（`Server` 目前没有"会话名"这个维度，`Registry` 只按协议 `kind` 分派）。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
