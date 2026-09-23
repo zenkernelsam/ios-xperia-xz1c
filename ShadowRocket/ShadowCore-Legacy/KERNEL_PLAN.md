@@ -262,8 +262,12 @@
   `EVP_EncryptInit_ex(ctx, cipher, NULL, key, NULL)`，随后 `EVP_CIPHER_CTX_ctrl(ctx, 9, 12, 0)`——ctrl 9 +
   12 即 **12 字节 nonce** ⇒ 与 kcp-go 的 `aeadCrypt`（`Seal/Open/NonceSize/Overhead`，`DLWMkcpCrypt` 同名同形）
   是同一个东西，即 **AES-GCM**，与 `crate::kcp_crypt` 现在只做的 CFB 形态是**兄弟分支**（也就是 `DLWKcpBlockCrypt`
-  里那个 `aeadMode`/`noceSize` 分支）。**待查（下一步用 IDA MCP `decompile 0x1002EA1FC`）**：那 32 字节是怎么
-  派生的（若只是 SHA-256(seed) 取前 16 字节，`seed` 这层就能在 `kcp_crypt` 里用现成的 `aes-gcm` 补齐）。
+  里那个 `aeadMode`/`noceSize` 分支）。**已查清（2026-09-23，用 IDA MCP `decompile` 直接读——语料里没有这个函数）**：`sub_1002EA1FC` 就是 **SHA-256**：
+  `sub_100270394` 写下的八个常量正是 SHA-256 的 IV（`0x6a09e667/0xbb67ae85/0x3c6ef372/0xa54ff53a/0x510e527f/0x9b05688c/0x1f83d9ab/0x5be0cd19`），
+  末尾 `a1[27] = 32`（摘要长度），另有 update / final 两支。⇒ **`seed` 的完整契约：`key = SHA-256(seed)[0..16]`**
+  （调用方的 `v16[16] = 0` 正是“取前 16 字节 + NUL”）→ **AES-128-GCM**（12 字节 nonce）⇒ 与 kcp-go 的 `aeadCrypt` 一致。
+  所以这层**只差实现**：在 `crate::kcp_crypt` 加 AEAD 兄弟（AES-128-GCM + 12 字节 nonce，nonce 随报走、两端从线上读它），
+  向量由 `core/scripts/kcp-crypt-peer` 用 `kcp.NewAESGCMCrypt` 产出（待加：kcp-go 的 aeadCrypt.Seal 要求 dst 预先按 nonce+明文+Overhead 分配，传 nil 会 panic）。
   ✅ **它的活对端验证做成了（2026-09-23）**：Xray 这一版把 header 换成了 `streamSettings.udpmasks`（类型名
   `header-srtp`/`header-utp`/`header-wechat`/`header-dtls`/`header-wireguard`，另有 `header-dns`/`header-custom`，
   均已取证）——但**这次没有把它固化成 interop 段**：我按此把 mKCP 段改成六种 header 各跑一轮，第一次（19:07）
