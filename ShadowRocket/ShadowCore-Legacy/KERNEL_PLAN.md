@@ -227,6 +227,9 @@
   `-minIdleSession` 读，而该 getter 的 xrefs **只有一条 data 引用（0x1007564a0），没有代码引用**；语料里
   `performIdleCleanup` 与 `removeIdleSessionsBefore:` 也都不读。所以本实现「解析并保留、不应用」与现有证据
   一致——唯一不能排除的是 ObjC 选择器那条动态路径（语料未导出调用者）。
+  ✅ 那两个开关已成为节点字段：`single_mux`（引擎的 `isSingleMux`，选 `Mode::Single`）与 `keepalive`
+  （引擎的 `keepalive`，即 `"检查间隔,超时,保底"` 串，空串=引擎默认），按 JSON 读（同 `mux` 的写法），
+  且两者都进了 `pool_key`（一节点一池，差异不共享）。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

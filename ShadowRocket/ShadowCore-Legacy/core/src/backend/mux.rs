@@ -82,8 +82,19 @@ pub fn not_here(kind: &str) -> String {
 /// rather than open one each.
 pub fn pool_key(srv: &Server) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
-        srv.kind, srv.host, srv.port, srv.user, srv.password, srv.method, srv.tls, srv.obfs
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        srv.kind,
+        srv.host,
+        srv.port,
+        srv.user,
+        srv.password,
+        srv.method,
+        srv.tls,
+        srv.obfs,
+        // The group policy is part of a node's identity too: two nodes that differ only in it must not
+        // share the pool the first one made.
+        srv.single_mux,
+        srv.keepalive
     )
 }
 
@@ -99,14 +110,18 @@ fn pools() -> &'static Mutex<HashMap<String, Arc<Pool>>> {
 ///   and they are the two it also gives an idle cleanup timer (`startIdleCleanupWithQueue:`);
 /// - everything else gets a plain group, whose map the engine still builds but never sweeps.
 ///
-/// The second half of that method is `setIdleOptionWithString:[server keepalive]`. No field here carries
-/// a `keepalive` yet, so this passes the empty string - which is what the engine's own setter turns into
-/// its default: a random fifteen to twenty-nine second check, with the timeout falling back to it.
-fn group_policy(srv: &Server) -> (Mode, bool) {
-    match srv.kind.as_str() {
-        "AnyTLS" | "Snell" => (Mode::Group { pool: true }, true),
-        _ => (Mode::Group { pool: false }, false),
-    }
+/// The second half of that method is `setIdleOptionWithString:[server keepalive]` plus
+/// `startIdleCleanupWithQueue:`, both for those two types and both regardless of the single flag: the
+/// string is the node's own, and a node without one gets the engine's own default (a random fifteen to
+/// twenty-nine second check, with the timeout falling back to it).
+fn group_policy(srv: &Server) -> (Mode, Option<&str>) {
+    let pooled = matches!(srv.kind.as_str(), "AnyTLS" | "Snell");
+    let mode = if srv.single_mux {
+        Mode::Single
+    } else {
+        Mode::Group { pool: pooled }
+    };
+    (mode, pooled.then_some(srv.keepalive.as_str()))
 }
 
 /// The pool for a node, made on first use.
@@ -116,10 +131,10 @@ pub fn pool_for(srv: &Server) -> Arc<Pool> {
     match pools.get(&key) {
         Some(pool) => Arc::clone(pool),
         None => {
-            let (mode, idle_cleanup) = group_policy(srv);
+            let (mode, keepalive) = group_policy(srv);
             let pool = Arc::new(Pool::with_mode(&key, mode, 0));
-            if idle_cleanup {
-                pool.set_idle_option("");
+            if let Some(keepalive) = keepalive {
+                pool.set_idle_option(keepalive);
                 // The timer the engine starts in the same method. It holds the pool weakly, so it ends
                 // with the pool rather than keeping it alive.
                 let _ = pool.start_idle_cleanup();
@@ -166,6 +181,30 @@ fn only_the_two_types_the_engine_pools_get_a_timer() {
     assert!(
         plain.idle_options().check.is_zero(),
         "a type the engine does not pool gets no timer"
+    );
+
+    // A node with a `keepalive` is read with the engine's own setter: the three numbers are the check,
+    // the timeout and the floor, in that order.
+    let tuned = pool_for(&Server {
+        kind: "AnyTLS".into(),
+        keepalive: "10,600,2".into(),
+        ..Server::default()
+    });
+    let options = tuned.idle_options();
+    assert_eq!(options.check, Duration::from_secs(10));
+    assert_eq!(options.timeout, Duration::from_secs(600));
+    assert_eq!(options.min_idle, 2);
+
+    // And `isSingleMux` selects the one-slot group - the flag that makes `Mode::Single` reachable.
+    let single = pool_for(&Server {
+        kind: "Snell".into(),
+        single_mux: true,
+        ..Server::default()
+    });
+    assert_eq!(single.mode(), Mode::Single);
+    assert!(
+        single.idle_options().check >= Duration::from_secs(15),
+        "a single-mux node still gets the timer"
     );
 }
 

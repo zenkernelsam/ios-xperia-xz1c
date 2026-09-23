@@ -657,6 +657,8 @@ mod tests {
             script: String::new(),
             mux: false,
             kcp: false,
+            single_mux: false,
+            keepalive: String::new(),
         }
     }
 

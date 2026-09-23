@@ -153,6 +153,25 @@ pub struct Server {
     /// of the two quietly dropped.
     #[serde(default)]
     pub kcp: bool,
+    /// Whether this node keeps **one** mux session rather than a group of them - the engine's
+    /// `-[DLWServer isSingleMux]`, and the first thing `-[DLWMuxSessionGroup initWithServer:manager:]`
+    /// reads.
+    ///
+    /// With it set, `crate::mux_pool::Mode::Single` is what a pool is built in: one session's slot,
+    /// replaced rather than added to, and no order for `bringSessionToHead:` to move anything in.
+    ///
+    /// Read under this name only: the engine's own JSON spelling for it is `isSingleMux`, and what that
+    /// key is called on the wire was not taken, so no alias is invented for it.
+    #[serde(default)]
+    pub single_mux: bool,
+    /// The idle option string a mux group is built with - the engine's `keepalive`, which that same
+    /// method passes straight to `setIdleOptionWithString:`.
+    ///
+    /// `"check,timeout,min"` in seconds, read with the engine's own normalisation (a check under five
+    /// seconds becomes a random fifteen to twenty-nine, the timeout falls back to the check, the floor
+    /// to one). Empty means the same as an absent one: that default.
+    #[serde(default)]
+    pub keepalive: String,
 }
 
 impl Default for Server {
@@ -182,6 +201,8 @@ impl Default for Server {
             script: String::new(),
             mux: false,
             kcp: false,
+            single_mux: false,
+            keepalive: String::new(),
         }
     }
 }
