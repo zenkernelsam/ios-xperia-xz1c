@@ -336,7 +336,8 @@
   `DLWKcpConfig` 的属性与默认（`configWithDictionary:` 的 CFSTR 直接读出）：`mode`(默认 `fast`)、`crypt`(默认 `aes`)、
   `key`、`keepalive`、`smuxver`（另按前几次取证还有 `nocomp`/`acknodelay`/`rcvwnd`/`dscp`/`datashard`/`parityshard`）。
   ⇒ **接线规格**：节点给一个会话名，`kcptun` 时选这条路，并把上面这些键（`crate::kcp::Tune` 已有 `crypt`/`key`/
-  `datashard`/`parityshard` 与 `by_mode` 的四种 mode）补上 `keepalive`/`smuxver`/`acknodelay`/`dscp` 即可。
+  `datashard`/`parityshard` 与 `by_mode` 的四种 mode）——✅ **已补 `keepalive`/`smuxver`**（含引擎的归一化：
+  `keepalive <= 4 → 5`、`smuxver != 2 → 1`，均有测试），`acknodelay`/`dscp` 待补（尚未取证到它们的默认值）。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

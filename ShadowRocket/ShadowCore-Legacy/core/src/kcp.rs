@@ -89,6 +89,10 @@ pub struct Tune {
     /// The FEC's shard counts (`datashard`/`parityshard`), zero for no FEC at all.
     pub datashard: u32,
     pub parityshard: u32,
+    /// How long an idle session is kept, in the engine's `keepalive`: its floor is five.
+    pub keepalive: u32,
+    /// The mux version (`smuxver`): two, or one for anything that is not two.
+    pub smuxver: u32,
 }
 
 impl Default for Tune {
@@ -135,7 +139,20 @@ impl Tune {
             key: "it's a secrect".to_string(),
             datashard: 0,
             parityshard: 0,
+            keepalive: 5,
+            smuxver: 1,
         })
+    }
+}
+
+impl Tune {
+    /// The engine's own floor and its one special case, both out of `+[DLWKcpConfig configWithDictionary:]`:
+    /// a `keepalive` of four or less becomes five, and `smuxver` is two only when it is two - anything else
+    /// is one. The values are the dictionary's; only the edges are the engine's.
+    pub fn with_keepalive(mut self, keepalive: u32, smuxver: u32) -> Tune {
+        self.keepalive = keepalive.max(5);
+        self.smuxver = if smuxver == 2 { 2 } else { 1 };
+        self
     }
 }
 
@@ -669,6 +686,31 @@ mod tests {
             session.peek().expect("peek"),
             0,
             "and nothing whole to read"
+        );
+    }
+
+    /// The engine's edges on the kcptun road's own settings: a keepalive under five is five, and a mux
+    /// version that is not two is one.
+    #[test]
+    fn the_keepalive_floor_and_the_one_mux_version_the_engine_keeps() {
+        let under = Tune::default().with_keepalive(0, 0);
+        assert_eq!(
+            (under.keepalive, under.smuxver),
+            (5, 1),
+            "zero is under the floor"
+        );
+        let four = Tune::default().with_keepalive(4, 3);
+        assert_eq!((four.keepalive, four.smuxver), (5, 1), "four is too");
+        let kept = Tune::default().with_keepalive(30, 2);
+        assert_eq!(
+            (kept.keepalive, kept.smuxver),
+            (30, 2),
+            "and the rest is the dictionary's"
+        );
+        assert_eq!(
+            (Tune::default().keepalive, Tune::default().smuxver),
+            (5, 1),
+            "which is what a tune with nothing said gets"
         );
     }
 }
