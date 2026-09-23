@@ -1475,10 +1475,7 @@ impl Inner {
             }
             Io::Udp(u) => {
                 u.send(wire).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("mieru udp send error => {e}"),
-                    )
+                    io::Error::new(io::ErrorKind::Other, format!("mieru udp send error => {e}"))
                 })?;
                 Ok(())
             }
@@ -1510,10 +1507,7 @@ impl Inner {
             let wire = self.sess.serialize(&seg)?;
             if let Io::Udp(u) = &self.io {
                 u.send(&wire).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("mieru udp send error => {e}"),
-                    )
+                    io::Error::new(io::ErrorKind::Other, format!("mieru udp send error => {e}"))
                 })?;
                 // `sendUdpPacket:` — ackable segments join send_buf.
                 if Session::ackable(seg.meta.ty) {
@@ -1618,8 +1612,7 @@ impl Inner {
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => {
-                            self.sess.dead =
-                                Some(format!("mieru udp recv error => {e}"));
+                            self.sess.dead = Some(format!("mieru udp recv error => {e}"));
                             return Err(io::Error::new(
                                 io::ErrorKind::Other,
                                 format!("mieru udp recv error => {e}"),

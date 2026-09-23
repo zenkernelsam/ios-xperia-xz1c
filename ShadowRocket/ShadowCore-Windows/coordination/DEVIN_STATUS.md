@@ -9,6 +9,28 @@ updated_at: 2026-09-23
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
+## A42 自主包 — VMess/VLESS `obfs=h2|grpc`（`DLWHTTP2Session` 多流会话引擎克隆 + Go 独立 peer 五腿实证）
+
+**证据链（IDA 逐函数 decompile：`-[DLWHTTP2Session initWithDelegate:]`/`submitRequestHeaders`/`submitProxyPayload`/`submitEndStream`/provider `sub_1000FDDB4`/`parseGrpc:`/`onStreamClose`/`tcpSocket:didReadData:`、`isSingleMux`/`supportsHTTP2` 谓词、`backendConnectWithHost` 的 flag 0x400/0x1000 清除、`-[DLWMuxManager sessionForConnection:]` 复用规则、`HTTP2Path`/`buildCachedHeaders`/`increaseConsumed:`）**：
+
+- `obfs=h2|grpc` → `supportsHTTP2` → `SocketKind::Mux` + `MuxSessionKind::Http2`；成员 conn 跑**完整** vmess/vless crypto+head 作为 h2 DATA 负载（flags 0x400/0x1000 被 obfs 清除）。
+- 每成员一条 h2 流：h2=`PUT`、grpc=`POST`+`application/grpc`+`te: trailers`；grpc DATA 包装 `00||len:4BE||0A||varint(len)||payload`（protobuf field-1 LEN，v2ray gun 方言）。
+- 连接级契约：preface + SETTINGS（ENABLE_PUSH=0 / MAX_CONCURRENT=0x7fffffff / INIT_WINDOW=0x400000 / MAX_FRAME=0xffffff）+ conn WINDOW_UPDATE 0x400000 + 30s ping。
+- authority 链：pluginParam.host → obfsHost → peer；`:status`≠200 → 该成员终结；RST/END_STREAM 只终结对应成员；会话 EOF 唤醒全部成员。
+- h2 入站 padding：前 8 块解 `[len:2][padlen:1][payload][rand]`，其后裸读。
+- 池化：`sessionForConnection:` 复用规则 — 活会话优先，>7 活流判满。
+
+**Rust 实现**（`core/src/h2mux.rs` 新增 ~1700 行 + `backend/vmess.rs` 路由）：自有 HTTP/2 帧解析/序列化 + HPACK 复用 `h2.rs`、流 ID 分配、逐流队列+唤醒管、poll 驱动 pump 线程、序列化写、双向流控（SETTINGS 初始窗/WINDOW_UPDATE/RST/END_STREAM/GOAWAY）、h2 padding 与 grpc 帧包装解包、`SessionPool` 实现。
+
+**关键修订**：入站 DATA 的 WINDOW_UPDATE 在 `n==0` 时不再发帧 — 0 增量是连接级 PROTOCOL_ERROR（RFC 7540 §6.9），Go peer 实测暴露。
+
+**验证（全部实测）**：
+
+- `cargo test h2mux` **25/0**；vmess 焦点 **33/0**；全量 `cargo test` **777 passed; 0 failed; 139 ignored**（exit 0）；`cargo fmt` clean。
+- **独立互通五腿全绿**（`scripts/interop/main.go` 新增 `-vmess-h2`/`-vmess-grpc`/`-vless-h2`/`-vless-grpc`：TLS ALPN-h2 server + `grpcBodyReader/Writer` 独立解包/包装 + vmess/vless QUIC 解码器复用）：`vmess_over_h2`、`vmess_over_grpc`、`vless_over_h2`、`vless_over_grpc`、`vmess_over_h2_two_members_share_the_session`（一 TLS 连接承载两成员流，peer 日志实证 `alpn="h2"` + 双 `connect` + `conn closed`，且 `h2_sessions.len()==1` 断言通过）。
+- `interop.sh` 新增 4 腿（vmess-h2 / vmess-grpc / vless-h2 / vless-grpc，cert pin + SNI `*-h2.test`）。
+- **peer 构建修复**：`amneziawg-go v1.0.4` 的 `pkt.IsNil()` 在任何已发布 gvisor 版本都不存在（fork API），且其 pin 的 gvisor 20250606 module zip 缺 bazel 生成文件无法 `go build`——vendored 至 `core/scripts/interop/third_party/amneziawg`（763K，`pkt.IsNil()`→`pkt == nil`），`go.mod` 增 `replace` 指向；`interop-peer.exe` 全量重建成功。
+
 ## A41 自主包 — 命名错误串全量对齐（`closeWithReason`/`failWithReason` 词汇表逐后端克隆）
 
 **方法**：从 decompile 语料穷举 `closeWithReason:", CFSTR(...)` 与 `failWithReason:` 字面量（58 个唯一串），逐条定位属主类，只对已实现后端落地；日志专用串（masque 的 amneziawg key 日志等 `log:format` 后 `return nil` 路径）不改——行为已一致。

@@ -2213,6 +2213,173 @@ func serveGost(port string) error {
 	}
 }
 
+// --- vmess/vless over h2|grpc (the DLWHTTP2Session dialect) ---------------
+//
+// `supportsHTTP2` routes the backend onto a shared HTTP/2 session: each
+// member conn is one request stream. `obfs=h2` sends `PUT` and raw DATA
+// payloads; `obfs=grpc` sends `POST` + `content-type: application/grpc` and
+// wraps every DATA payload as `00 || len:4BE || 0A || varint(len) || p`.
+// The vmess/vless head and body ride inside that stream, so the QUIC legs'
+// codecs serve them unchanged.
+type rwc struct {
+	io.Reader
+	io.Writer
+	io.Closer
+}
+
+// grpcBodyReader deparses `[0][mlen:4BE][0x0A][varint][payload]` messages
+// off the request body — the same contract `parseGrpc:` runs.
+type grpcBodyReader struct {
+	r   io.Reader
+	buf []byte
+}
+
+func (g *grpcBodyReader) Read(p []byte) (int, error) {
+	for len(g.buf) == 0 {
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(g.r, hdr); err != nil {
+			return 0, err
+		}
+		if hdr[0] != 0 {
+			return 0, fmt.Errorf("grpc: compression identifier %x", hdr[0])
+		}
+		mlen := binary.BigEndian.Uint32(hdr[1:])
+		msg := make([]byte, mlen)
+		if _, err := io.ReadFull(g.r, msg); err != nil {
+			return 0, err
+		}
+		if len(msg) == 0 || msg[0] != 0x0a {
+			return 0, fmt.Errorf("grpc: bad field tag")
+		}
+		plen, n := binary.Uvarint(msg[1:])
+		if n <= 0 || uint64(len(msg)) < uint64(1+n)+plen {
+			return 0, fmt.Errorf("grpc: chunk length less than payload length")
+		}
+		g.buf = msg[1+n : 1+n+int(plen)]
+	}
+	n := copy(p, g.buf)
+	g.buf = g.buf[n:]
+	return n, nil
+}
+
+// grpcBodyWriter wraps every write as one gRPC message and flushes so each
+// lands as its own DATA frame.
+type grpcBodyWriter struct {
+	w io.Writer
+	f http.Flusher
+}
+
+func (g *grpcBodyWriter) Write(p []byte) (int, error) {
+	var vi [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(vi[:], uint64(len(p)))
+	out := make([]byte, 0, 6+n+len(p))
+	out = append(out, 0)
+	var ml [4]byte
+	binary.BigEndian.PutUint32(ml[:], uint32(1+n+len(p)))
+	out = append(out, ml[:]...)
+	out = append(out, 0x0a)
+	out = append(out, vi[:n]...)
+	out = append(out, p...)
+	if _, err := g.w.Write(out); err != nil {
+		return 0, err
+	}
+	g.f.Flush()
+	return len(p), nil
+}
+
+// flushWriter keeps plain-h2 responses per-write flushed like the CONNECT
+// relay's upstream pump — a buffered write would coalesce into late DATA.
+type flushWriter struct {
+	w http.ResponseWriter
+}
+
+func (f flushWriter) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	f.w.(http.Flusher).Flush()
+	return n, err
+}
+
+// The h2 session server: TLS with the self-signed cert (ALPN `h2`), one
+// `PUT`/`POST` stream per member conn, vmess or vless codec underneath.
+func serveVmessH2(port string, uuidStr string, tlsCertPath string, grpcMode bool, vless bool) error {
+	uuidBytes, err := parseUUID(uuidStr)
+	if err != nil {
+		return err
+	}
+	name := "vmess-h2.test"
+	if vless {
+		name = "vless-h2.test"
+	}
+	cert, der, err := selfSignedCert(name)
+	if err != nil {
+		return err
+	}
+	if tlsCertPath != "" {
+		if err := os.WriteFile(tlsCertPath, der, 0o600); err != nil {
+			return err
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		return err
+	}
+	h2s := &http2.Server{}
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2"},
+	}
+	mode := "h2"
+	if grpcMode {
+		mode = "grpc"
+	}
+	kind := "vmess"
+	if vless {
+		kind = "vless"
+	}
+	fmt.Printf("listening %s %s obfs=%s (cert %s)\n", ln.Addr(), kind, mode, name)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		want := http.MethodPut
+		if grpcMode {
+			want = http.MethodPost
+		}
+		if r.Method != want {
+			w.WriteHeader(405)
+			return
+		}
+		var rd io.Reader = r.Body
+		var wr io.Writer = flushWriter{w}
+		if grpcMode {
+			rd = &grpcBodyReader{r: r.Body}
+			wr = &grpcBodyWriter{w: w, f: w.(http.Flusher)}
+		}
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		rw := rwc{rd, wr, r.Body}
+		if vless {
+			vlessQuicHandle(rw, uuidBytes)
+		} else {
+			vmessQuicHandle(rw, uuidBytes)
+		}
+	})
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return err
+		}
+		go func() {
+			tc := tls.Server(conn, tlsCfg)
+			if err := tc.Handshake(); err != nil {
+				fmt.Printf("vmess-h2: tls handshake: %v\n", err)
+				conn.Close()
+				return
+			}
+			fmt.Printf("vmess-h2: conn alpn=%q\n", tc.ConnectionState().NegotiatedProtocol)
+			h2s.ServeConn(tc, &http2.ServeConnOpts{Handler: handler})
+			fmt.Printf("vmess-h2: conn closed\n")
+		}()
+	}
+}
+
 func main() {
 	relay := false
 	trojan := false
@@ -2230,6 +2397,10 @@ func main() {
 	snellMode := "shaped"
 	vmessQuic := false
 	vlessQuic := false
+	vmessH2 := false
+	vmessGrpc := false
+	vlessH2 := false
+	vlessGrpc := false
 	vmessUUID := ""
 	snellReuse := false
 	snellObfs := ""
@@ -2388,6 +2559,14 @@ func main() {
 			vmessQuic = true
 		case "-vless-quic":
 			vlessQuic = true
+		case "-vmess-h2":
+			vmessH2 = true
+		case "-vmess-grpc":
+			vmessGrpc = true
+		case "-vless-h2":
+			vlessH2 = true
+		case "-vless-grpc":
+			vlessGrpc = true
 		case "-vmess-uuid":
 			if len(args) < 2 {
 				fmt.Fprintln(os.Stderr, "-vmess-uuid needs a value")
@@ -2718,6 +2897,13 @@ func main() {
 	}
 	if vlessQuic {
 		if err := serveVlessQuic(args[0], vmessUUID, tlsCertPath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if vmessH2 || vmessGrpc || vlessH2 || vlessGrpc {
+		if err := serveVmessH2(args[0], vmessUUID, tlsCertPath, vmessGrpc || vlessGrpc, vlessH2 || vlessGrpc); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -4767,7 +4953,7 @@ func serveVmessQuic(port string, uuidStr string, tlsCertPath string) error {
 	}
 }
 
-func vmessQuicHandle(c net.Conn, uuid [16]byte) error {
+func vmessQuicHandle(c io.ReadWriteCloser, uuid [16]byte) error {
 	defer c.Close()
 	ck := md5.Sum(append(append([]byte{}, uuid[:]...), []byte("c48619fe-8f02-49e0-b9e9-edf763e17e21")...))
 	cmdKey := ck[:]
@@ -4964,7 +5150,7 @@ func serveVlessQuic(port string, uuidStr string, tlsCertPath string) error {
 	}
 }
 
-func vlessQuicHandle(c net.Conn, uuid [16]byte) error {
+func vlessQuicHandle(c io.ReadWriteCloser, uuid [16]byte) error {
 	defer c.Close()
 	head := make([]byte, 19)
 	if _, err := io.ReadFull(c, head); err != nil {

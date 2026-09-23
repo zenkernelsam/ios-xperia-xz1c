@@ -817,8 +817,7 @@ impl H3Dev {
     fn establish(cfg: &MasqueCfg) -> io::Result<H3Dev> {
         // `setupSessionOnQueue` — `isValidSockaddrData:` gates the server
         // address before the session is created.
-        let remote = resolve(&cfg.host, cfg.port)
-            .map_err(|_| invalid("invalid server address"))?;
+        let remote = resolve(&cfg.host, cfg.port).map_err(|_| invalid("invalid server address"))?;
         let tls = rustls_config(cfg, b"h3")?;
         let transport = quic::transport_config(cfg.keepalive_s, cfg.cc);
         // `masque_session_create` failure → closeWithReason:@"failed to

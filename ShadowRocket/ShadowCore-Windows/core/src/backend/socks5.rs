@@ -255,7 +255,9 @@ impl Shake {
             // userpass reply: status
             3 => {
                 if b != 0 {
-                    return Err(refused("invalid status and connection must be closed".into()));
+                    return Err(refused(
+                        "invalid status and connection must be closed".into(),
+                    ));
                 }
                 self.state = 4;
                 return Ok(Step::Write(request(
@@ -273,7 +275,11 @@ impl Shake {
             // request reply: rep code
             5 => {
                 if b != 0 {
-                    return Err(refused(format!("invalid status => {} => {}", b, rep_str(b))));
+                    return Err(refused(format!(
+                        "invalid status => {} => {}",
+                        b,
+                        rep_str(b)
+                    )));
                 }
                 self.state = 6;
             }
@@ -294,7 +300,9 @@ impl Shake {
             // CHAP reply: attribute count
             8 => {
                 if b == 0 {
-                    return Err(refused("invalid status and connection must be closed".into()));
+                    return Err(refused(
+                        "invalid status and connection must be closed".into(),
+                    ));
                 }
                 self.natt = b;
                 self.state = 9;

@@ -19,6 +19,7 @@ mod dns_tunnel;
 mod doh;
 mod fakeip;
 mod h2;
+mod h2mux;
 mod h3;
 mod icmp;
 mod inbound;

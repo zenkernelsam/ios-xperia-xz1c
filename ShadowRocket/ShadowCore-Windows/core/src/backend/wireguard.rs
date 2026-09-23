@@ -1320,7 +1320,14 @@ impl WireGuardBackend {
     fn session(&self) -> io::Result<Arc<Mutex<Inner>>> {
         let mut slot = self.inner.lock().expect("wireguard session slot");
         if let Some(inner) = slot.as_ref() {
-            if inner.lock().expect("wireguard inner").net.dev_mut().dead.is_none() {
+            if inner
+                .lock()
+                .expect("wireguard inner")
+                .net
+                .dev_mut()
+                .dead
+                .is_none()
+            {
                 return Ok(inner.clone());
             }
             // Dead transport — rebuild the tunnel like `connect` does after

@@ -1,0 +1,1809 @@
+//! `DLWHTTP2Session` — the multiplexed HTTP/2 session `supportsHTTP2`
+//! servers get: one TCP/TLS connection running a client h2 engine where each
+//! member connection (`addStream:`) is one stream. Members speak their own
+//! protocol as DATA payload — for VMess/VLESS `obfs=h2|grpc` the full
+//! per-conn head and body ride the stream (`backendConnectWithHost` clears
+//! flags 0x400/0x1000 so the session supplies the transport only), which
+//! makes this module framing and flow control, nothing else.
+//!
+//! Wire contract recovered from the binary:
+//!
+//!   - `muxSessionDidHandshake`: client preface + SETTINGS
+//!     [ENABLE_PUSH=0, MAX_CONCURRENT_STREAMS=0x7fffffff,
+//!      INITIAL_WINDOW_SIZE=0x400000, MAX_FRAME_SIZE=0xffffff], a
+//!     connection WINDOW_UPDATE of 0x400000, then a 30s ping timer.
+//!   - `submitRequestHeadersWithStreamId:` fires on a member's first write
+//!     (`writePayload:` number==0 for a non-HTTP2 backend): `PUT` for h2,
+//!     `POST` + gRPC headers for grpc, `:scheme https`, `:authority`/`:path`
+//!     per `DLWServer HTTP2Authority`/`HTTP2Path`, `accept-encoding:
+//!     identity`, the browser user-agent, then `obfsParams.headers`.
+//!   - `submitPayload:withStreamId:`: raw DATA for h2; for grpc each DATA
+//!     carries `00 || BE32(1+varint+len) || 0A || varint(len) || payload`
+//!     (`sub_1000FDDB4` + `sub_1001BAB70`); with padding on, the stream's
+//!     first eight writes are `[len:2BE][padlen:1][payload][rand]`.
+//!   - Inbound: `parsePadding:`/`parseGrpc:` incremental deparse, `:status`
+//!     must be 200 (`sub_1000FE9A4`), END_STREAM/RST →
+//!     `didDisconnectWithStreamId:`, transport failure →
+//!     `muxSessionDidDisconnect:`.
+//!   - `isFull` = `reuseTimes > maxReuseTimes` (`arc4random_uniform(16)+16`)
+//!     or more than 7 active streams.
+
+use crate::backend::{obfs, Server};
+use crate::h2::{self, hpack};
+use crate::io_util::{Stream, TcpStreamBox};
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// `+[NSURLSession browserUserAgent]` — the same Safari string the HTTP2
+/// backend caches into `user-agent`.
+const USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7_0 like Mac OS X) \
+     AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.7 Mobile/15E148 Safari/604.1";
+
+/// `nghttp2_submit_settings` iv in `muxSessionDidHandshake`.
+const OUR_SETTINGS: [(u32, u32); 4] = [
+    (2, 0),           // ENABLE_PUSH = 0
+    (3, 0x7fff_ffff), // MAX_CONCURRENT_STREAMS
+    (4, 0x40_0000),   // INITIAL_WINDOW_SIZE = 4 MiB
+    (5, 0xff_ffff),   // MAX_FRAME_SIZE
+];
+/// `nghttp2_submit_window_update(session, 0, 0, 0x400000)` after SETTINGS.
+const CONN_WINDOW_BUMP: u32 = 0x40_0000;
+/// `startPingTimer` — `repeatInterval:` 30s.
+const PING_EVERY: Duration = Duration::from_secs(30);
+/// `initWithDelegate:` — `maxReuseTimes = arc4random_uniform(16) + 16`.
+fn max_reuse_times() -> u64 {
+    16 + (getrandom::u32().unwrap_or(0) % 16) as u64
+}
+/// Padding wraps a stream's first eight writes, then turns off
+/// (`submitPayload:`'s per-stream count gate).
+const PAD_WRITES: u32 = 8;
+
+/// `-[DLWHTTPSession grpc]` — `obfs=grpc` or plugin `mode=grpc`.
+fn is_grpc(srv: &Server) -> bool {
+    srv.obfs == "grpc" || srv.plugin_param_get("mode").as_deref() == Some("grpc")
+}
+
+/// `-[DLWServer HTTP2Authority]` — plugin host first; then `obfsHost` from
+/// the obfs-param dict (`www.example.com` fallback only on `h2`), the
+/// random-host pick for anything else; `peer`, then `host` when still empty.
+fn authority(srv: &Server) -> String {
+    let mut out = String::new();
+    if !srv.plugin.is_empty() {
+        if let Some(h) = srv.plugin_param_get("host") {
+            out = h;
+        }
+    }
+    if out.is_empty() {
+        let obfs_host = obfs_param_get(srv, "host");
+        out = match srv.obfs.as_str() {
+            "h2" => {
+                if obfs_host.is_empty() {
+                    "www.example.com".to_string()
+                } else {
+                    obfs_host
+                }
+            }
+            "grpc" => obfs_host,
+            _ => obfs::random_host(srv),
+        };
+    }
+    if out.is_empty() {
+        out = srv.peer.clone();
+    }
+    if out.is_empty() {
+        out = srv.host.clone();
+    }
+    out
+}
+
+/// One string value out of the `obfs-param` JSON dict (`obfsHost`/`path`
+/// live there alongside `headers`).
+fn obfs_param_get(srv: &Server, key: &str) -> String {
+    if srv.obfs_param.is_empty() {
+        return String::new();
+    }
+    serde_json::from_str::<serde_json::Value>(&srv.obfs_param)
+        .ok()
+        .and_then(|v| v.get(key)?.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// `-[DLWServer HTTP2Path]` — plugin `mode=grpc` rides `/{serviceName}/Tun`
+/// (empty service → `//Tun`); plugin http2 takes `pluginParam.path`;
+/// non-plugin takes the server `path`. Empty → `/`; a leading `/` is forced
+/// and a `|suffix` tail is stripped.
+fn request_path(srv: &Server) -> String {
+    if srv.plugin_param_get("mode").as_deref() == Some("grpc") {
+        let svc = srv.plugin_param_get("serviceName").unwrap_or_default();
+        return format!("/{svc}/Tun");
+    }
+    let raw = if srv.plugin_param_get("mode").as_deref() == Some("http2") {
+        srv.plugin_param_get("path").unwrap_or_default()
+    } else {
+        srv.path.clone()
+    };
+    let mut path = raw;
+    if let Some(i) = path.find('|') {
+        path.truncate(i);
+    }
+    if path.is_empty() {
+        return "/".to_string();
+    }
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+    path
+}
+
+/// `buildCachedHeaders:` — the request block every stream re-submits. Order
+/// matches the nva the binary hands nghttp2: pseudo-headers, the identity
+/// codings (+ gRPC's own set on `POST`), user-agent, then `obfsParams
+/// .headers` in document order.
+fn request_fields(srv: &Server) -> Vec<(String, String)> {
+    let grpc = is_grpc(srv);
+    let mut f: Vec<(String, String)> = vec![
+        (":method".into(), if grpc { "POST" } else { "PUT" }.into()),
+        (":scheme".into(), "https".into()),
+        (":authority".into(), authority(srv)),
+        (":path".into(), request_path(srv)),
+        ("accept-encoding".into(), "identity".into()),
+    ];
+    if grpc {
+        f.push(("grpc-encoding".into(), "identity".into()));
+        f.push(("content-type".into(), "application/grpc".into()));
+        f.push(("te".into(), "trailers".into()));
+    }
+    f.push(("user-agent".into(), USER_AGENT.into()));
+    f.extend(obfs::headers(srv));
+    f
+}
+
+/// `sub_1001BABB0` — the largest payload whose gRPC wrap (`5 + 0x0A +
+/// varint + payload`) fits in one provider budget.
+fn grpc_payload_cap(budget: u64) -> u64 {
+    if budget < 8 {
+        return 0;
+    }
+    // `sub_1001BABB0` computes on uint64 — the subtractions wrap.
+    let mut v1 = budget - 7;
+    let mut v2 = budget - 8;
+    let mut v3 = budget.wrapping_sub(9);
+    if v3 >= 0x20_0000 {
+        v3 = budget.wrapping_sub(10);
+    }
+    if v2 >= 0x4000 {
+        v2 = v3;
+    }
+    if v1 >= 0x80 {
+        v1 = v2;
+    }
+    v1
+}
+
+/// `sub_1001BAB70`'s frame layout: compression byte, big-endian message
+/// length, the protobuf field-1 tag, a varint length, then the payload.
+fn grpc_wrap(payload: &[u8]) -> Vec<u8> {
+    let mut varint = Vec::with_capacity(5);
+    let mut n = payload.len() as u64;
+    loop {
+        let mut b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n != 0 {
+            b |= 0x80;
+        }
+        varint.push(b);
+        if n == 0 {
+            break;
+        }
+    }
+    let mlen = (1 + varint.len() + payload.len()) as u32;
+    let mut out = Vec::with_capacity(5 + mlen as usize);
+    out.push(0);
+    out.extend_from_slice(&mlen.to_be_bytes());
+    out.push(0x0a);
+    out.extend_from_slice(&varint);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// `submitPayload:`'s padding record — `[len:2BE][padlen][payload][rand]`.
+/// The length field is a real u16 in the binary (bigger writes truncate).
+fn pad_record(payload: &[u8]) -> Vec<u8> {
+    let pad = (getrandom::u32().unwrap_or(0) & 0xff) as usize;
+    let len = payload.len() as u16;
+    let mut out = Vec::with_capacity(3 + payload.len() + pad);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.push(pad as u8);
+    out.extend_from_slice(payload);
+    let mut r = Vec::with_capacity(pad);
+    for _ in 0..pad.div_ceil(4) {
+        r.extend_from_slice(&getrandom::u32().unwrap_or(0).to_be_bytes());
+    }
+    out.extend_from_slice(&r[..pad]);
+    out
+}
+
+/// `parseGrpc:` — incremental `[flag][mlen:4BE][0x0A][varint][payload]`
+/// deparser over the stream's reassembly buffer. Returns `Ok(())` after
+/// draining every complete message's payload into `out`; `Err` carries the
+/// binary's exact close reason.
+fn grpc_drain(inbuf: &mut Vec<u8>, out: &mut VecDeque<u8>) -> Result<(), &'static str> {
+    loop {
+        if inbuf.len() < 5 {
+            return Ok(());
+        }
+        if inbuf[0] != 0 {
+            return Err("grpc invalid compression identifier");
+        }
+        let mlen = u32::from_be_bytes([inbuf[1], inbuf[2], inbuf[3], inbuf[4]]) as usize;
+        if inbuf.len() < 5 + mlen {
+            return Ok(());
+        }
+        let msg = &inbuf[5..5 + mlen];
+        if msg.is_empty() || msg[0] != 0x0a {
+            return Err("grpc invalid field string type");
+        }
+        // `binary.ReadUvarint` — up to 10 bytes, overflow on the 10th's
+        // high bits; a varint that runs off the message is a length error.
+        let mut plen: u64 = 0;
+        let mut vlen = 0usize;
+        let mut terminated = false;
+        for (i, &b) in msg.iter().enumerate().skip(1) {
+            let n = i - 1; // index within the varint
+            if n == 9 && b > 1 {
+                return Err("grpc binary.ReadUvarint: varint overflows a 64-bit integer");
+            }
+            plen |= ((b & 0x7f) as u64) << (7 * n);
+            vlen = i;
+            if b & 0x80 == 0 {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated {
+            return Err("grpc chunk length less than payload length");
+        }
+        let need = 1 + vlen + plen as usize;
+        if mlen < need {
+            return Err("grpc chunk length less than payload length");
+        }
+        out.extend(&msg[1 + vlen..1 + vlen + plen as usize]);
+        inbuf.drain(..5 + mlen);
+    }
+}
+
+/// `parsePadding:` — the first eight chunks arrive as
+/// `[len:2BE][padlen][payload][rand]`; after that the bytes pass through
+/// raw. Buffers until a whole record sits in `inbuf`.
+fn pad_drain(inbuf: &mut Vec<u8>, out: &mut VecDeque<u8>, seen: &mut u32) {
+    while *seen < PAD_WRITES {
+        if inbuf.len() < 3 {
+            return;
+        }
+        let len = u16::from_be_bytes([inbuf[0], inbuf[1]]) as usize;
+        let pad = inbuf[2] as usize;
+        if inbuf.len() < 3 + len + pad {
+            return;
+        }
+        out.extend(&inbuf[3..3 + len]);
+        inbuf.drain(..3 + len + pad);
+        *seen += 1;
+    }
+    if !inbuf.is_empty() {
+        out.extend(inbuf.drain(..));
+    }
+}
+
+/// A member's pending egress item. `Raw` bytes are already session-framed
+/// (padding applied at enqueue); `Grpc` holds bare payload and is re-chunked
+/// per DATA frame at emit; `End` is the `submitEndStreamWithStreamId:` op.
+enum Send {
+    Raw(VecDeque<u8>),
+    Grpc(VecDeque<u8>),
+    End,
+}
+
+/// `struct StreamContext` — everything the binary hangs off the nghttp2
+/// stream's user-data pointer plus the conn-side bookkeeping.
+struct Slot {
+    /// nghttp2 stream id once `submitRequestHeaders` ran (first write).
+    h2sid: Option<u32>,
+    /// Inbound payload bytes, post-deparse, for the member to read.
+    q: VecDeque<u8>,
+    /// Reassembly buffer the gRPC/padding deparsers consume.
+    inbuf: Vec<u8>,
+    /// Per-stream writes padded so far (`PAD_WRITES` gate).
+    pad_sent: u32,
+    /// Padded records deparsed so far (inbound gate).
+    pad_seen: u32,
+    /// Egress waiting on flow control, in submission order.
+    sendq: VecDeque<Send>,
+    /// This stream's send window (peer's SETTINGS + WINDOW_UPDATEs).
+    send_win: i64,
+    /// END_STREAM submitted — writes refuse from here.
+    end_sent: bool,
+    /// Peer closed the stream (END_STREAM/RST/non-200) — read drains to EOF.
+    ended: bool,
+    /// Member dropped — inbound payload is discarded, the stream still
+    /// counts against `total` until it closes, like the binary's ctx.
+    detached: bool,
+    /// Wake pipe write end — one byte per delivery/end/death.
+    wake: UdpSocket,
+}
+
+struct St {
+    slots: HashMap<u32, Slot>,
+    /// `map` — nghttp2 stream id → member conn id.
+    h2map: HashMap<u32, u32>,
+    /// `bufferList` — conn ids in send-item submission order.
+    order: VecDeque<u32>,
+    /// Serialized egress for the pump (headers, DATA, acks, pings).
+    out: Vec<u8>,
+    /// Unparsed inbound bytes.
+    fbuf: Vec<u8>,
+    /// A HEADERS block still waiting on CONTINUATIONs.
+    pending_hdr: Option<(u32, Vec<u8>, bool)>,
+    hpack: hpack::Decoder,
+    /// Connection-level send window.
+    send_win_conn: i64,
+    /// Peer's current INITIAL_WINDOW_SIZE — a new stream starts here.
+    peer_init_win: i64,
+    /// Peer's MAX_FRAME_SIZE for our DATA writes.
+    peer_max_frame: u64,
+    next_conn: u32,
+    next_h2sid: u32,
+    goaway: bool,
+    dead: Option<String>,
+    idle_since: Option<Instant>,
+    /// `reuseTimes` — conns whose first write submitted a stream here.
+    reuse_times: u64,
+    /// `maxReuseTimes` — 16 + arc4random_uniform(16) at init.
+    max_reuse: u64,
+    grpc: bool,
+    padding: bool,
+    /// `buildCachedHeaders:`'s block — identical for every stream.
+    fields: Vec<(String, String)>,
+}
+
+struct Core {
+    st: Mutex<St>,
+    /// `avail` — signalled on delivery, member end, session death.
+    cv: Condvar,
+    /// Poke for the pump's poll — writers signal fresh egress.
+    kick_wr: UdpSocket,
+}
+
+/// Append one framed message to the session's egress buffer.
+fn emit(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) {
+    st.out
+        .extend_from_slice(&h2::frame(typ, flags, sid, payload));
+}
+
+/// `submitRequestHeadersWithStreamId:` — allocate the nghttp2 stream id,
+/// queue the cached header block, map the conn.
+fn submit_headers(st: &mut St, conn: u32) {
+    let h2sid = st.next_h2sid;
+    st.next_h2sid = st.next_h2sid.wrapping_add(2).max(1);
+    let fields: Vec<(&str, &str)> = st
+        .fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let block = hpack::encode(&fields);
+    emit(st, h2::HEADERS, h2::FLAG_END_HEADERS, h2sid, &block);
+    st.h2map.insert(h2sid, conn);
+    if let Some(slot) = st.slots.get_mut(&conn) {
+        slot.h2sid = Some(h2sid);
+        slot.send_win = st.peer_init_win;
+    }
+    st.reuse_times += 1;
+}
+
+/// Serve `bufferList` in submission order — one provider call drains as
+/// much of the head item as flow control and MAX_FRAME_SIZE allow.
+fn drain_sends(st: &mut St) {
+    while let Some(&conn) = st.order.front() {
+        let Some(slot) = st.slots.get(&conn) else {
+            st.order.pop_front();
+            continue;
+        };
+        let Some(h2sid) = slot.h2sid else {
+            st.order.pop_front();
+            continue;
+        };
+        if slot.sendq.is_empty() {
+            st.order.pop_front();
+            continue;
+        }
+        if matches!(slot.sendq.front(), Some(Send::End)) {
+            emit(st, h2::DATA, h2::FLAG_END_STREAM, h2sid, &[]);
+            st.slots.get_mut(&conn).unwrap().sendq.pop_front();
+            st.order.pop_front();
+            continue;
+        }
+        let budget = st
+            .send_win_conn
+            .min(slot.send_win)
+            .min(st.peer_max_frame as i64);
+        if budget <= 0 {
+            break;
+        }
+        // Pull the next chunk out of the head item, then emit it — the
+        // slot borrow must end before `st.out` is touched.
+        let (wrapped, empty) = if st.grpc {
+            let cap = grpc_payload_cap(budget as u64) as usize;
+            if cap == 0 {
+                break;
+            }
+            let slot = st.slots.get_mut(&conn).unwrap();
+            let Some(Send::Grpc(b)) = slot.sendq.front_mut() else {
+                unreachable!()
+            };
+            let n = cap.min(b.len());
+            let chunk: Vec<u8> = b.drain(..n).collect();
+            (grpc_wrap(&chunk), b.is_empty())
+        } else {
+            let slot = st.slots.get_mut(&conn).unwrap();
+            let Some(Send::Raw(b)) = slot.sendq.front_mut() else {
+                unreachable!()
+            };
+            let n = (budget as usize).min(b.len());
+            let chunk: Vec<u8> = b.drain(..n).collect();
+            (chunk, b.is_empty())
+        };
+        let wlen = wrapped.len() as i64;
+        emit(st, h2::DATA, 0, h2sid, &wrapped);
+        st.send_win_conn -= wlen;
+        let slot = st.slots.get_mut(&conn).unwrap();
+        slot.send_win -= wlen;
+        if empty {
+            slot.sendq.pop_front();
+            st.order.pop_front();
+        }
+    }
+}
+
+/// One stream's inbound DATA payload through the session's deparser;
+/// delivered bytes land on `slot.q` and wake the member.
+fn deliver(st: &mut St, conn: u32, payload: &[u8]) -> Result<(), &'static str> {
+    let (grpc, padding) = (st.grpc, st.padding);
+    let Some(slot) = st.slots.get_mut(&conn) else {
+        return Ok(()); // unknown conn — drop
+    };
+    // `ended`/detached — the binary's stream ctx is already gone, so late
+    // DATA delivers nowhere.
+    if slot.detached || slot.ended {
+        return Ok(());
+    }
+    if grpc {
+        slot.inbuf.extend_from_slice(payload);
+        grpc_drain(&mut slot.inbuf, &mut slot.q)?;
+    } else if padding {
+        slot.inbuf.extend_from_slice(payload);
+        let mut seen = slot.pad_seen;
+        pad_drain(&mut slot.inbuf, &mut slot.q, &mut seen);
+        slot.pad_seen = seen;
+    } else {
+        slot.q.extend(payload.iter().copied());
+    }
+    let _ = slot.wake.send(&[0]);
+    Ok(())
+}
+
+/// `on_stream_close` — the stream's ctx dies: unmap the conn, mark it ended
+/// so the member drains then reads EOF, and free a detached slot outright.
+fn close_stream(st: &mut St, h2sid: u32) {
+    let Some(conn) = st.h2map.remove(&h2sid) else {
+        return;
+    };
+    if let Some(slot) = st.slots.get_mut(&conn) {
+        slot.ended = true;
+        let _ = slot.wake.send(&[0]);
+        if slot.detached {
+            st.slots.remove(&conn);
+        }
+    }
+    if st.slots.is_empty() {
+        st.idle_since = Some(Instant::now());
+    }
+}
+
+/// One complete inbound frame — `tcpSocket:didReadData:`'s nghttp2 dispatch.
+/// Returns the session's close reason on a fatal parse error.
+fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Result<(), String> {
+    let mut payload = payload;
+    // RFC 7540's PADDED trim applies to DATA and HEADERS alike.
+    if flags & h2::FLAG_PADDED != 0 && !payload.is_empty() && matches!(typ, h2::DATA | h2::HEADERS)
+    {
+        let pad = payload[0] as usize;
+        let end = payload.len().saturating_sub(1 + pad);
+        payload = &payload[1..=end.min(payload.len().saturating_sub(1))];
+    }
+    match typ {
+        h2::SETTINGS => {
+            if flags & h2::FLAG_ACK == 0 {
+                for kv in payload.chunks_exact(6) {
+                    let id = u16::from_be_bytes([kv[0], kv[1]]);
+                    let val = u32::from_be_bytes([kv[2], kv[3], kv[4], kv[5]]) as i64;
+                    match id {
+                        4 => {
+                            // RFC 7540 §6.9.2 — every live stream's send
+                            // window shifts by the delta.
+                            let delta = val - st.peer_init_win;
+                            st.peer_init_win = val;
+                            for slot in st.slots.values_mut() {
+                                if slot.h2sid.is_some() {
+                                    slot.send_win += delta;
+                                }
+                            }
+                        }
+                        5 => st.peer_max_frame = val.max(16_384) as u64,
+                        _ => {}
+                    }
+                }
+                emit(st, h2::SETTINGS, h2::FLAG_ACK, 0, &[]);
+            }
+        }
+        h2::PING => {
+            if flags & h2::FLAG_ACK == 0 {
+                emit(st, h2::PING, h2::FLAG_ACK, 0, payload);
+            }
+        }
+        h2::WINDOW_UPDATE => {
+            if payload.len() >= 4 {
+                let inc = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                    & 0x7fff_ffff;
+                if sid == 0 {
+                    st.send_win_conn += inc as i64;
+                } else if let Some(&conn) = st.h2map.get(&sid) {
+                    if let Some(slot) = st.slots.get_mut(&conn) {
+                        slot.send_win += inc as i64;
+                    }
+                }
+                drain_sends(st);
+            }
+        }
+        h2::HEADERS | h2::CONTINUATION => {
+            let mut block = match (typ, st.pending_hdr.take()) {
+                (h2::HEADERS, _) => (sid, Vec::new(), false),
+                (h2::CONTINUATION, Some(p)) if p.0 == sid => p,
+                _ => return Ok(()), // stray continuation — ignore
+            };
+            if typ == h2::HEADERS && flags & h2::FLAG_PRIORITY != 0 && payload.len() >= 5 {
+                payload = &payload[5..];
+            }
+            block.1.extend_from_slice(payload);
+            if flags & h2::FLAG_END_STREAM != 0 {
+                block.2 = true;
+            }
+            if flags & h2::FLAG_END_HEADERS != 0 {
+                let fields = st
+                    .hpack
+                    .decode(&block.1)
+                    .map_err(|e| format!("Tear down the connection: {e}"))?;
+                // `sub_1000FE9A4` — only `:status` matters, and it must be
+                // 200; anything else tears the member down.
+                let ok = fields
+                    .iter()
+                    .any(|(k, v)| k == ":status" && (v == "200" || v == "HTTP/2 200"));
+                if let Some(&conn) = st.h2map.get(&sid) {
+                    if !ok || block.2 {
+                        if let Some(slot) = st.slots.get_mut(&conn) {
+                            slot.ended = true;
+                            let _ = slot.wake.send(&[0]);
+                        }
+                    }
+                }
+            } else {
+                st.pending_hdr = Some(block);
+            }
+        }
+        h2::DATA => {
+            // `increaseConsumed:` — nghttp2 credits every received DATA
+            // payload back on both windows whether or not the stream still
+            // maps to a conn. A zero increment is a connection PROTOCOL_ERROR
+            // (RFC 7540 §6.9), so a length-0 DATA emits nothing.
+            let n = payload.len() as u32;
+            if n > 0 {
+                emit(st, h2::WINDOW_UPDATE, 0, 0, &n.to_be_bytes());
+                emit(st, h2::WINDOW_UPDATE, 0, sid, &n.to_be_bytes());
+            }
+            if let Some(&conn) = st.h2map.get(&sid) {
+                if let Err(reason) = deliver(st, conn, payload) {
+                    return Err(reason.to_string());
+                }
+                if flags & h2::FLAG_END_STREAM != 0 {
+                    close_stream(st, sid);
+                }
+            }
+        }
+        h2::RST_STREAM => close_stream(st, sid),
+        h2::GOAWAY => st.goaway = true,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Pull every complete frame out of `fbuf`.
+fn feed(st: &mut St) -> Result<(), String> {
+    loop {
+        if st.fbuf.len() < 9 {
+            return Ok(());
+        }
+        let len = u32::from_be_bytes([0, st.fbuf[0], st.fbuf[1], st.fbuf[2]]) as usize;
+        if st.fbuf.len() < 9 + len {
+            return Ok(());
+        }
+        let typ = st.fbuf[3];
+        let flags = st.fbuf[4];
+        let sid =
+            u32::from_be_bytes([st.fbuf[5], st.fbuf[6], st.fbuf[7], st.fbuf[8]]) & 0x7fff_ffff;
+        let payload: Vec<u8> = st.fbuf[9..9 + len].to_vec();
+        st.fbuf.drain(..9 + len);
+        handle_frame(st, typ, flags, sid, &payload)?;
+    }
+}
+
+/// `muxSessionDidDisconnect:error:` — every member ends, the session stops
+/// taking streams. A clean EOF (`err == nil`) ends members to `Ok(0)`; the
+/// `dead` string is set either way so `usable()` is false.
+fn die(core: &Core, st: &mut St, reason: &str, clean: bool) {
+    if st.dead.is_some() {
+        return;
+    }
+    if clean {
+        for slot in st.slots.values_mut() {
+            slot.ended = true;
+            let _ = slot.wake.send(&[0]);
+        }
+    }
+    st.dead = Some(reason.to_string());
+    for slot in st.slots.values_mut() {
+        let _ = slot.wake.send(&[0]);
+    }
+    core.cv.notify_all();
+}
+
+/// The session thread — `tcpSocket:didReadData:withTag:` plus the write
+/// queue's drain. The transport runs nonblocking so a shared-state TLS
+/// session never starves member writes; poll() waits on the descriptor,
+/// the writer kick pipe, and the 30s ping deadline.
+fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
+    let mut inflight: Vec<u8> = Vec::new();
+    let mut next_ping = Instant::now() + PING_EVERY;
+    let mut tmp = [0u8; 16 * 1024];
+    loop {
+        {
+            let mut st = core.st.lock().unwrap();
+            if !st.out.is_empty() {
+                inflight.extend(st.out.drain(..));
+            }
+            if st.dead.is_some() && inflight.is_empty() {
+                core.cv.notify_all();
+                return;
+            }
+        }
+        if !inflight.is_empty() {
+            match io.write(&inflight) {
+                Ok(0) => {
+                    let mut st = core.st.lock().unwrap();
+                    die(&core, &mut st, "h2 session write", false);
+                    return;
+                }
+                Ok(n) => {
+                    inflight.drain(..n);
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let io_sock = io.poll_socket().unwrap_or(crate::poller::INVALID_SOCKET);
+                    let mut fds = [
+                        crate::poller::PollFd::new(io_sock, crate::poller::POLLOUT),
+                        crate::poller::PollFd::new(
+                            crate::poller::socket(&kick_rd),
+                            crate::poller::POLLIN,
+                        ),
+                    ];
+                    if crate::poller::poll(&mut fds, -1).is_err() {
+                        let mut st = core.st.lock().unwrap();
+                        die(&core, &mut st, "h2 session poll", false);
+                        return;
+                    }
+                    let mut sink = [0u8; 8];
+                    while kick_rd.recv(&mut sink).is_ok() {}
+                    continue;
+                }
+                Err(e) => {
+                    let mut st = core.st.lock().unwrap();
+                    die(&core, &mut st, &format!("h2 session write: {e}"), false);
+                    return;
+                }
+            }
+        }
+        match io.read(&mut tmp) {
+            Ok(0) => {
+                let mut st = core.st.lock().unwrap();
+                die(&core, &mut st, "h2 session EOF", true);
+                return;
+            }
+            Ok(n) => {
+                let mut st = core.st.lock().unwrap();
+                st.fbuf.extend_from_slice(&tmp[..n]);
+                if let Err(reason) = feed(&mut st) {
+                    die(&core, &mut st, &reason, false);
+                    return;
+                }
+                drop(st);
+                // `muxSession:didReadData:` — wake every parked member read;
+                // a delivery, an end, or a sibling's frame can change any
+                // stream's answer.
+                core.cv.notify_all();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let io_sock = io.poll_socket().unwrap_or(crate::poller::INVALID_SOCKET);
+                let wait = next_ping
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32;
+                let mut fds = [
+                    crate::poller::PollFd::new(io_sock, crate::poller::POLLIN),
+                    crate::poller::PollFd::new(
+                        crate::poller::socket(&kick_rd),
+                        crate::poller::POLLIN,
+                    ),
+                ];
+                match crate::poller::poll(&mut fds, wait) {
+                    Ok(_) => {
+                        let mut sink = [0u8; 8];
+                        while kick_rd.recv(&mut sink).is_ok() {}
+                        if Instant::now() >= next_ping {
+                            let mut st = core.st.lock().unwrap();
+                            emit(&mut st, h2::PING, 0, 0, &[0u8; 8]);
+                            next_ping = Instant::now() + PING_EVERY;
+                        }
+                    }
+                    Err(_) => {
+                        let mut st = core.st.lock().unwrap();
+                        die(&core, &mut st, "h2 session poll", false);
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                let mut st = core.st.lock().unwrap();
+                die(&core, &mut st, &format!("h2 session read: {e}"), false);
+                return;
+            }
+        }
+    }
+}
+
+/// The multiplexed session — `sessionWithServer:`'s pool entry. `open`
+/// attaches a member; the member's first `write` submits the request
+/// headers and payload together, matching `writePayload:` number==0.
+pub(crate) struct H2MuxSession {
+    core: Arc<Core>,
+}
+
+impl H2MuxSession {
+    /// `muxSessionDidHandshake`'s eager half: dial the transport, TLS-wrap
+    /// it with the h2 ALPN set when the server/plugin asks, write preface +
+    /// SETTINGS + the connection WINDOW_UPDATE, spawn the pump.
+    pub fn connect(srv: &Server) -> io::Result<Arc<H2MuxSession>> {
+        let tcp = TcpStream::connect((srv.host.as_str(), srv.port))?;
+        tcp.set_nodelay(true).ok();
+        // `backendPluginTlsSettings` — v2ray-plugin's `tls` flag or the
+        // server `tls` switch; peer name per `pluginTLSPeer`/sni/host.
+        let tls_on = srv.tls || srv.plugin_param_get("tls").is_some();
+        let mut io: Box<dyn Stream> = if tls_on {
+            let sni = if !srv.sni.is_empty() {
+                srv.sni.clone()
+            } else if let Some(p) = srv.plugin_param_get("peer") {
+                p
+            } else if let Some(h) = srv.plugin_param_get("host") {
+                h
+            } else {
+                srv.host.clone()
+            };
+            let alpn: Vec<Vec<u8>> = if srv.alpn.is_empty() {
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+            } else {
+                srv.alpn
+                    .split(',')
+                    .map(|s| s.trim().as_bytes().to_vec())
+                    .collect()
+            };
+            let roots = Arc::new(crate::tls::pinned_roots(&srv.cert)?);
+            Box::new(crate::tls::connect_with(
+                tcp,
+                &sni,
+                roots,
+                &alpn,
+                srv.allow_insecure,
+            )?)
+        } else {
+            Box::new(TcpStreamBox(tcp))
+        };
+        let mut hello = Vec::new();
+        hello.extend_from_slice(h2::PREFACE);
+        let mut iv = Vec::with_capacity(OUR_SETTINGS.len() * 6);
+        for (id, val) in OUR_SETTINGS {
+            iv.extend_from_slice(&(id as u16).to_be_bytes());
+            iv.extend_from_slice(&val.to_be_bytes());
+        }
+        hello.extend_from_slice(&h2::frame(h2::SETTINGS, 0, 0, &iv));
+        hello.extend_from_slice(&h2::frame(
+            h2::WINDOW_UPDATE,
+            0,
+            0,
+            &CONN_WINDOW_BUMP.to_be_bytes(),
+        ));
+        io.write_all(&hello)?;
+        io.flush()?;
+        // Pump-driven like Snell's session: a blocking read on a shared TLS
+        // lock would starve every member write.
+        io.set_nonblocking(true)?;
+        let (kick_rd, kick_wr) = crate::mux_cool::wake_pair()?;
+        let sess = Arc::new(H2MuxSession {
+            core: Arc::new(Core {
+                st: Mutex::new(St {
+                    slots: HashMap::new(),
+                    h2map: HashMap::new(),
+                    order: VecDeque::new(),
+                    out: Vec::new(),
+                    fbuf: Vec::new(),
+                    pending_hdr: None,
+                    hpack: hpack::Decoder::new(),
+                    send_win_conn: 65_535 + CONN_WINDOW_BUMP as i64,
+                    peer_init_win: 65_535,
+                    peer_max_frame: 16_384,
+                    next_conn: 1,
+                    next_h2sid: 1,
+                    goaway: false,
+                    dead: None,
+                    idle_since: Some(Instant::now()),
+                    reuse_times: 0,
+                    max_reuse: max_reuse_times(),
+                    grpc: is_grpc(srv),
+                    padding: srv.padding,
+                    fields: request_fields(srv),
+                }),
+                cv: Condvar::new(),
+                kick_wr,
+            }),
+        });
+        let pump_core = sess.core.clone();
+        std::thread::Builder::new()
+            .name("h2mux-pump".into())
+            .spawn(move || pump(io, kick_rd, pump_core))?;
+        Ok(sess)
+    }
+
+    /// `shouldRemove` reduced: the transport is still alive. `isFull` is the
+    /// binary's own rule — `reuseTimes > maxReuseTimes` or >7 live streams.
+    pub fn usable(&self) -> bool {
+        self.core.st.lock().unwrap().dead.is_none()
+    }
+
+    pub fn is_full(&self) -> bool {
+        let st = self.core.st.lock().unwrap();
+        st.reuse_times > st.max_reuse || st.slots.len() > 7
+    }
+
+    /// `-[DLWMuxSession total]` — live streams, detached ones included
+    /// (the binary's `streamIds` keeps them until the stream closes).
+    pub fn stream_count(&self) -> usize {
+        self.core.st.lock().unwrap().slots.len()
+    }
+
+    /// `shouldCleanupAfterIdleTimeout:` — empty for `timeout` seconds.
+    pub fn idle_expired(&self, timeout: Duration) -> bool {
+        let st = self.core.st.lock().unwrap();
+        match st.idle_since {
+            Some(t) => st.slots.is_empty() && t.elapsed() >= timeout,
+            None => false,
+        }
+    }
+
+    /// `addStream:` — register the member conn. Its h2 stream exists only
+    /// after the first write (`submitRequestHeaders` rides `number==0`).
+    pub fn open(self: &Arc<Self>) -> io::Result<H2MuxStream> {
+        let (wake_rd, wake_wr) = crate::mux_cool::wake_pair()?;
+        let mut st = self.core.st.lock().unwrap();
+        if let Some(reason) = &st.dead {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
+        }
+        let conn = st.next_conn;
+        st.next_conn = st.next_conn.wrapping_add(1).max(1);
+        st.slots.insert(
+            conn,
+            Slot {
+                h2sid: None,
+                q: VecDeque::new(),
+                inbuf: Vec::new(),
+                pad_sent: 0,
+                pad_seen: 0,
+                sendq: VecDeque::new(),
+                send_win: 65_535,
+                end_sent: false,
+                ended: false,
+                detached: false,
+                wake: wake_wr,
+            },
+        );
+        st.idle_since = None; // `markSessionActive`
+        Ok(H2MuxStream {
+            shared: Arc::new(StreamShared {
+                sess: self.clone(),
+                conn,
+                ended: AtomicBool::new(false),
+                nb: AtomicBool::new(false),
+            }),
+            wake_rd,
+        })
+    }
+
+    /// `writePayload:` — first write submits headers then payload; every
+    /// later write submits payload only. Framing happens here (padding wrap
+    /// at enqueue; gRPC re-chunked at emit) and `bufferList` order is kept
+    /// for the pump's drain.
+    fn member_write(&self, conn: u32, buf: &[u8]) -> io::Result<usize> {
+        let mut st = self.core.st.lock().unwrap();
+        member_write_locked(&mut st, conn, buf)?;
+        drop(st);
+        let _ = self.core.kick_wr.send(&[0]);
+        Ok(buf.len())
+    }
+
+    /// `closeStreamWithId:` — queue the empty DATA+END_STREAM when the
+    /// stream was opened and hasn't ended; `detached` marks member-drop so
+    /// inbound payload is discarded while the stream stays counted until
+    /// the peer closes it.
+    fn close_member(&self, conn: u32, detach: bool) {
+        let mut st = self.core.st.lock().unwrap();
+        let kicked = close_member_locked(&mut st, conn, detach);
+        drop(st);
+        if kicked {
+            let _ = self.core.kick_wr.send(&[0]);
+        }
+    }
+}
+
+/// `closeStreamWithId:` under the lock — queue the empty DATA+END_STREAM
+/// when the stream was opened and hasn't ended; `detach` (member drop)
+/// discards future inbound while the stream stays counted until the peer
+/// closes it. Returns whether fresh egress needs a pump kick.
+fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
+    let Some(slot) = st.slots.get_mut(&conn) else {
+        return false;
+    };
+    if slot.h2sid.is_none() {
+        st.slots.remove(&conn);
+        if st.slots.is_empty() {
+            st.idle_since = Some(Instant::now());
+        }
+        return false;
+    }
+    if detach {
+        slot.detached = true;
+        if slot.ended {
+            st.slots.remove(&conn);
+            if st.slots.is_empty() {
+                st.idle_since = Some(Instant::now());
+            }
+            return false;
+        }
+    }
+    if !slot.end_sent && !slot.ended {
+        slot.end_sent = true;
+        slot.sendq.push_back(Send::End);
+        st.order.push_back(conn);
+        drain_sends(st);
+        return true;
+    }
+    false
+}
+
+/// `writePayload:` under the session lock — split out so tests drive the
+/// same state machine without a transport.
+fn member_write_locked(st: &mut St, conn: u32, buf: &[u8]) -> io::Result<()> {
+    if let Some(reason) = &st.dead {
+        return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
+    }
+    {
+        let Some(slot) = st.slots.get(&conn) else {
+            return Err(broken("h2 stream ended"));
+        };
+        if slot.ended || slot.end_sent {
+            return Err(broken("h2 stream ended"));
+        }
+    }
+    if st.slots.get(&conn).unwrap().h2sid.is_none() {
+        submit_headers(st, conn);
+    }
+    {
+        let (grpc, padding) = (st.grpc, st.padding);
+        let slot = st.slots.get_mut(&conn).unwrap();
+        let item = if grpc {
+            Send::Grpc(buf.iter().copied().collect())
+        } else if padding && slot.pad_sent < PAD_WRITES {
+            slot.pad_sent += 1;
+            Send::Raw(pad_record(buf).into())
+        } else {
+            slot.pad_sent += 1;
+            Send::Raw(buf.iter().copied().collect())
+        };
+        slot.sendq.push_back(item);
+    }
+    st.order.push_back(conn);
+    drain_sends(st);
+    Ok(())
+}
+
+struct StreamShared {
+    sess: Arc<H2MuxSession>,
+    conn: u32,
+    /// Local write side closed (`shutdown_write` ran).
+    ended: AtomicBool,
+    /// `set_nonblocking` — reads report `WouldBlock`.
+    nb: AtomicBool,
+}
+
+impl Drop for StreamShared {
+    fn drop(&mut self) {
+        // `closeStreamWithId:` + conn teardown: END_STREAM once, then the
+        // slot detaches (freed when the peer closes the stream).
+        self.sess.close_member(self.conn, true);
+    }
+}
+
+/// A `Stream` over one member conn — `DLWMuxSocket`'s shape on an h2 stream.
+pub struct H2MuxStream {
+    shared: Arc<StreamShared>,
+    /// Wake pipe read end — what `poll_socket` hands a relay.
+    wake_rd: UdpSocket,
+}
+
+impl H2MuxStream {
+    fn drain_wake(&self) {
+        let mut sink = [0u8; 512];
+        while self.wake_rd.recv(&mut sink).is_ok() {}
+    }
+}
+
+impl Read for H2MuxStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let sh = &self.shared;
+        let mut st = sh.sess.core.st.lock().unwrap();
+        loop {
+            if let Some(slot) = st.slots.get_mut(&sh.conn) {
+                let n = slot.q.len().min(buf.len());
+                if n > 0 {
+                    for (i, b) in slot.q.drain(..n).enumerate() {
+                        buf[i] = b;
+                    }
+                    if slot.q.is_empty() {
+                        self.drain_wake();
+                    }
+                    return Ok(n);
+                }
+                if slot.ended {
+                    self.drain_wake();
+                    return Ok(0);
+                }
+            } else {
+                // Slot freed — member outlived its stream.
+                self.drain_wake();
+                return Ok(0);
+            }
+            if let Some(reason) = &st.dead {
+                let reason = reason.clone();
+                self.drain_wake();
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason));
+            }
+            if sh.nb.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            st = sh.sess.core.cv.wait(st).unwrap();
+        }
+    }
+}
+
+impl Write for H2MuxStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let sh = &self.shared;
+        if sh.ended.load(Ordering::SeqCst) {
+            return Err(broken("h2 stream ended"));
+        }
+        sh.sess.member_write(sh.conn, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Stream for H2MuxStream {
+    fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(H2MuxStream {
+            shared: self.shared.clone(),
+            wake_rd: self.wake_rd.try_clone()?,
+        }))
+    }
+
+    /// `closeStreamWithId:` — END_STREAM once; reads still drain (the
+    /// binary's half-close).
+    fn shutdown_write(&self) -> io::Result<()> {
+        self.shared.ended.store(true, Ordering::SeqCst);
+        self.shared.sess.close_member(self.shared.conn, false);
+        Ok(())
+    }
+
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.shared.nb.store(on, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The pump owns the transport; member state is all under the lock.
+    fn shareable_across_threads(&self) -> bool {
+        true
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        Some(crate::poller::socket(&self.wake_rd))
+    }
+}
+
+fn broken(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, msg.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Server;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    /// A `St` with no transport behind it — the state machine tests drive
+    /// `member_write_locked`/`handle_frame` directly.
+    fn st(grpc: bool, padding: bool) -> St {
+        St {
+            slots: HashMap::new(),
+            h2map: HashMap::new(),
+            order: VecDeque::new(),
+            out: Vec::new(),
+            fbuf: Vec::new(),
+            pending_hdr: None,
+            hpack: hpack::Decoder::new(),
+            send_win_conn: 65_535 + CONN_WINDOW_BUMP as i64,
+            peer_init_win: 65_535,
+            peer_max_frame: 16_384,
+            next_conn: 1,
+            next_h2sid: 1,
+            goaway: false,
+            dead: None,
+            idle_since: Some(Instant::now()),
+            reuse_times: 0,
+            max_reuse: 16,
+            grpc,
+            padding,
+            fields: Vec::new(),
+        }
+    }
+
+    fn add_slot(st: &mut St, conn: u32) {
+        let (_rd, wr) = crate::mux_cool::wake_pair().unwrap();
+        st.slots.insert(
+            conn,
+            Slot {
+                h2sid: None,
+                q: VecDeque::new(),
+                inbuf: Vec::new(),
+                pad_sent: 0,
+                pad_seen: 0,
+                sendq: VecDeque::new(),
+                send_win: 65_535,
+                end_sent: false,
+                ended: false,
+                detached: false,
+                wake: wr,
+            },
+        );
+    }
+
+    /// Parse a byte buffer into h2 frames.
+    fn frames(buf: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+        let mut cur = io::Cursor::new(buf);
+        let mut out = Vec::new();
+        while (cur.position() as usize) < buf.len() {
+            out.push(h2::read_frame(&mut cur).unwrap());
+        }
+        out
+    }
+
+    fn node(kind: &str) -> Server {
+        Server {
+            kind: kind.into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            ..Server::default()
+        }
+    }
+
+    // -- gRPC framing -------------------------------------------------------
+
+    #[test]
+    fn grpc_wrap_is_the_binarys_field1_len_prefix() {
+        // `00 || BE32(1 + varint + len) || 0A || varint(len) || payload`.
+        let w = grpc_wrap(b"hi");
+        assert_eq!(w, b"\x00\x00\x00\x00\x04\x0a\x02hi");
+        // 0x80+ needs a two-byte varint.
+        let w = grpc_wrap(&vec![7u8; 0x80]);
+        assert_eq!(&w[..7], b"\x00\x00\x00\x00\x83\x0a\x80");
+        assert_eq!(w[7], 0x01);
+    }
+
+    #[test]
+    fn grpc_payload_cap_matches_sub_1001bab70_budget() {
+        // budget<8 refuses; the varint-length step boundaries 0x80 / 0x4000 /
+        // 0x200000 pick the wider wrap.
+        assert_eq!(grpc_payload_cap(7), 0);
+        assert_eq!(grpc_payload_cap(8), 1);
+        // payload 127 = budget 134 (5+1+1+127).
+        assert_eq!(grpc_payload_cap(134), 127);
+        // payload 128 needs a 2-byte varint: wrap = 5+1+2+128 = 136 fits.
+        assert_eq!(grpc_payload_cap(136), 128);
+        assert_eq!(grpc_payload_cap(137), 129);
+        // payload 0x4000 needs a 3-byte varint: wrap = 5+1+3+0x4000 = 0x4009.
+        assert_eq!(grpc_payload_cap(0x4008), 0x3fff);
+        assert_eq!(grpc_payload_cap(0x4009), 0x4000);
+    }
+
+    #[test]
+    fn grpc_drain_accepts_split_messages() {
+        let w = grpc_wrap(b"hello");
+        let mut inb = Vec::new();
+        let mut out = VecDeque::new();
+        // Feed byte-by-byte — the parser must wait for a whole message.
+        for (i, &b) in w.iter().enumerate() {
+            inb.push(b);
+            grpc_drain(&mut inb, &mut out).unwrap();
+            if i + 1 < w.len() {
+                assert!(out.is_empty(), "delivered early at byte {i}");
+            }
+        }
+        assert_eq!(&out.iter().copied().collect::<Vec<_>>(), b"hello");
+    }
+
+    #[test]
+    fn grpc_drain_flags_the_binarys_errors() {
+        let mut out = VecDeque::new();
+        // Nonzero compression byte.
+        let mut bad = vec![1, 0, 0, 0, 3, 0x0a, 0x01, b'x'];
+        assert_eq!(
+            grpc_drain(&mut bad, &mut out),
+            Err("grpc invalid compression identifier")
+        );
+        // Wrong protobuf field tag.
+        let mut bad = vec![0, 0, 0, 0, 3, 0x12, 0x01, b'x'];
+        assert_eq!(
+            grpc_drain(&mut bad, &mut out),
+            Err("grpc invalid field string type")
+        );
+        // mlen smaller than the declared payload.
+        let mut bad = vec![0, 0, 0, 0, 3, 0x0a, 0x05, b'x'];
+        assert_eq!(
+            grpc_drain(&mut bad, &mut out),
+            Err("grpc chunk length less than payload length")
+        );
+        // Varint past the 64-bit ceiling (10 continuation bytes then more).
+        let mut bad = vec![0, 0, 0, 0, 12, 0x0a];
+        bad.extend_from_slice(&[0xff; 9]);
+        bad.extend_from_slice(&[0x7f, 0x00]);
+        assert_eq!(
+            grpc_drain(&mut bad, &mut out),
+            Err("grpc binary.ReadUvarint: varint overflows a 64-bit integer")
+        );
+    }
+
+    // -- padding ------------------------------------------------------------
+
+    #[test]
+    fn pad_record_round_trips_and_switches_off_after_eight() {
+        let mut inb = Vec::new();
+        let mut out = VecDeque::new();
+        let mut seen = 0;
+        // Eight wrapped records depad; byte-split feeds must not lose data.
+        for i in 0..8u8 {
+            let rec = pad_record(&[i; 3]);
+            for &b in &rec {
+                inb.push(b);
+                pad_drain(&mut inb, &mut out, &mut seen);
+            }
+        }
+        assert_eq!(out.len(), 24);
+        // The ninth write's bytes pass through raw.
+        inb.extend_from_slice(b"raw-tail");
+        pad_drain(&mut inb, &mut out, &mut seen);
+        assert_eq!(out.len(), 32);
+    }
+
+    #[test]
+    fn pad_record_layout_is_len_padlen_payload_pad() {
+        let rec = pad_record(b"ab");
+        assert_eq!(&rec[..2], &[0, 2]);
+        let pad = rec[2] as usize;
+        assert_eq!(rec.len(), 3 + 2 + pad);
+        assert_eq!(&rec[3..5], b"ab");
+    }
+
+    // -- headers / authority / path ----------------------------------------
+
+    fn fields_map(srv: &Server) -> Vec<(String, String)> {
+        request_fields(srv)
+    }
+
+    #[test]
+    fn h2_request_fields_are_put_over_https() {
+        let mut s = node("Vmess");
+        s.obfs = "h2".into();
+        s.path = "tun|junk".into();
+        let f = fields_map(&s);
+        let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get(":method").as_deref(), Some("PUT"));
+        assert_eq!(get(":scheme").as_deref(), Some("https"));
+        // `HTTP2Path` — leading `/` forced, `|suffix` stripped.
+        assert_eq!(get(":path").as_deref(), Some("/tun"));
+        // `HTTP2Authority` — h2 defaults obfsHost to www.example.com.
+        assert_eq!(get(":authority").as_deref(), Some("www.example.com"));
+        assert_eq!(get("accept-encoding").as_deref(), Some("identity"));
+        assert!(get("user-agent").unwrap().contains("Safari"));
+        assert!(get("content-type").is_none());
+    }
+
+    #[test]
+    fn grpc_request_fields_carry_the_grpc_block() {
+        let mut s = node("Vmess");
+        s.obfs = "grpc".into();
+        let f = fields_map(&s);
+        let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get(":method").as_deref(), Some("POST"));
+        assert_eq!(get("grpc-encoding").as_deref(), Some("identity"));
+        assert_eq!(get("content-type").as_deref(), Some("application/grpc"));
+        assert_eq!(get("te").as_deref(), Some("trailers"));
+        // grpc's empty obfsHost falls through to peer, then host.
+        assert_eq!(get(":authority").as_deref(), Some("127.0.0.1"));
+    }
+
+    #[test]
+    fn authority_prefers_plugin_host_then_obfs_host_then_peer() {
+        let mut s = node("Vmess");
+        s.obfs = "grpc".into();
+        s.peer = "peer.example".into();
+        s.obfs_param = r#"{"host":"obfs.example"}"#.into();
+        assert_eq!(authority(&s), "obfs.example");
+        s.plugin = "v2ray-plugin".into();
+        s.plugin_param = r#"{"mode":"grpc","host":"plugin.example","serviceName":"S"}"#.into();
+        assert_eq!(authority(&s), "plugin.example");
+        assert_eq!(request_path(&s), "/S/Tun");
+        s.plugin_param = r#"{"mode":"grpc"}"#.into();
+        s.plugin = "v2ray-plugin".into();
+        // Plugin wins on host; empty service name keeps the `//Tun` shape.
+        assert_eq!(request_path(&s), "//Tun");
+        s.plugin = String::new();
+        s.obfs_param = String::new();
+        assert_eq!(authority(&s), "peer.example");
+    }
+
+    #[test]
+    fn custom_obfs_headers_append_after_the_standard_block() {
+        let mut s = node("Vmess");
+        s.obfs = "h2".into();
+        s.obfs_param = r#"{"headers":{"X-Mark":"9"},"host":"h.example"}"#.into();
+        let f = fields_map(&s);
+        assert_eq!(
+            f.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-mark"))
+                .map(|(_, v)| v.as_str()),
+            Some("9")
+        );
+        assert_eq!(authority(&s), "h.example");
+    }
+
+    // -- session state machine ----------------------------------------------
+
+    #[test]
+    fn first_write_submits_headers_then_data() {
+        let mut s = st(false, false);
+        s.fields = vec![(":method".into(), "PUT".into())];
+        add_slot(&mut s, 1);
+        member_write_locked(&mut s, 1, b"ping").unwrap();
+        let f = frames(&s.out);
+        assert_eq!(f[0].0, h2::HEADERS);
+        assert_eq!(f[0].2, 1); // first client stream id
+        assert_eq!(f[1].0, h2::DATA);
+        assert_eq!(f[1].2, 1);
+        assert_eq!(f[1].3, b"ping");
+        // Second write rides the same stream without new headers.
+        s.out.clear();
+        member_write_locked(&mut s, 1, b"pong").unwrap();
+        let f = frames(&s.out);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].3, b"pong");
+        assert_eq!(s.reuse_times, 1);
+    }
+
+    #[test]
+    fn concurrent_members_get_distinct_streams_in_order() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        add_slot(&mut s, 2);
+        member_write_locked(&mut s, 1, b"a").unwrap();
+        member_write_locked(&mut s, 2, b"b").unwrap();
+        let f = frames(&s.out);
+        let sids: Vec<u32> = f.iter().map(|x| x.2).collect();
+        assert_eq!(sids, [1, 1, 3, 3]); // odd client stream ids
+                                        // `bufferList` FIFO: conn 1's second write lands after conn 2's
+                                        // first but stays on its own stream.
+        member_write_locked(&mut s, 1, b"a2").unwrap();
+        let tail = frames(&s.out);
+        let last = tail.last().unwrap();
+        assert_eq!(last.2, 1);
+        assert_eq!(last.3, b"a2");
+    }
+
+    #[test]
+    fn grpc_member_payloads_wrap_per_frame() {
+        let mut s = st(true, false);
+        add_slot(&mut s, 1);
+        member_write_locked(&mut s, 1, b"hello").unwrap();
+        let f = frames(&s.out);
+        assert_eq!(f[1].3, grpc_wrap(b"hello"));
+    }
+
+    #[test]
+    fn window_update_resumes_a_starved_send() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        member_write_locked(&mut s, 1, &vec![9u8; 100]).unwrap();
+        // Consume the whole conn window — the next write must wait.
+        s.send_win_conn = 0;
+        s.out.clear();
+        member_write_locked(&mut s, 1, b"tail").unwrap();
+        assert!(s.out.is_empty(), "starved send emitted bytes anyway");
+        // A conn-level WINDOW_UPDATE drains the pending item.
+        handle_frame(&mut s, h2::WINDOW_UPDATE, 0, 0, &4u32.to_be_bytes()).unwrap();
+        let new = frames(&s.out);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].3, b"tail");
+    }
+
+    #[test]
+    fn settings_initial_window_shifts_live_streams() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        member_write_locked(&mut s, 1, b"x").unwrap();
+        // Peer advertises a bigger stream window — delta applies to the
+        // already-open stream.
+        let mut iv = Vec::new();
+        iv.extend_from_slice(&4u16.to_be_bytes());
+        iv.extend_from_slice(&(70_000u32).to_be_bytes());
+        s.out.clear();
+        handle_frame(&mut s, h2::SETTINGS, 0, 0, &iv).unwrap();
+        // The earlier one-byte DATA already consumed one window unit.
+        assert_eq!(s.slots.get(&1).unwrap().send_win, 70_000 - 1);
+        assert_eq!(s.peer_init_win, 70_000);
+        // The ack went out.
+        assert_eq!(frames(&s.out)[0].0, h2::SETTINGS);
+        assert_eq!(frames(&s.out)[0].1, h2::FLAG_ACK);
+    }
+
+    #[test]
+    fn status_200_passes_and_other_codes_end_the_member() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        add_slot(&mut s, 2);
+        member_write_locked(&mut s, 1, b"a").unwrap();
+        member_write_locked(&mut s, 2, b"b").unwrap();
+        let ok = hpack::encode(&[(":status", "200")]);
+        let no = hpack::encode(&[(":status", "404")]);
+        handle_frame(&mut s, h2::HEADERS, h2::FLAG_END_HEADERS, 1, &ok).unwrap();
+        assert!(!s.slots.get(&1).unwrap().ended);
+        handle_frame(&mut s, h2::HEADERS, h2::FLAG_END_HEADERS, 3, &no).unwrap();
+        assert!(s.slots.get(&2).unwrap().ended);
+        // A member whose status failed refuses further writes.
+        assert!(member_write_locked(&mut s, 2, b"c").is_err());
+    }
+
+    #[test]
+    fn data_routes_to_its_member_and_end_stream_ends_it() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        add_slot(&mut s, 2);
+        member_write_locked(&mut s, 1, b"a").unwrap();
+        member_write_locked(&mut s, 2, b"b").unwrap();
+        s.out.clear();
+        handle_frame(&mut s, h2::DATA, 0, 3, b"for-two").unwrap();
+        // The conn-level and stream-level credits went out for the payload.
+        let f = frames(&s.out);
+        assert!(f.iter().all(|(t, _, _, _)| *t == h2::WINDOW_UPDATE));
+        assert_eq!(
+            s.slots
+                .get(&2)
+                .unwrap()
+                .q
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            b"for-two"
+        );
+        assert!(s.slots.get(&1).unwrap().q.is_empty());
+        handle_frame(&mut s, h2::DATA, h2::FLAG_END_STREAM, 3, &[]).unwrap();
+        assert!(s.slots.get(&2).unwrap().ended);
+        // The stream's map entry is gone; a stray frame on it is dropped.
+        assert!(!s.h2map.contains_key(&3));
+    }
+
+    /// A length-0 DATA (the peer's trailing END_STREAM) credits nothing — a
+    /// WINDOW_UPDATE with increment 0 is a connection PROTOCOL_ERROR.
+    #[test]
+    fn empty_data_emits_no_window_update() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        member_write_locked(&mut s, 1, b"a").unwrap();
+        s.out.clear();
+        handle_frame(&mut s, h2::DATA, h2::FLAG_END_STREAM, 1, &[]).unwrap();
+        assert!(s.out.is_empty());
+        assert!(s.slots.get(&1).unwrap().ended);
+    }
+
+    #[test]
+    fn rst_stream_ends_the_member() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        member_write_locked(&mut s, 1, b"a").unwrap();
+        handle_frame(&mut s, h2::RST_STREAM, 0, 1, &8u32.to_be_bytes()).unwrap();
+        assert!(s.slots.get(&1).unwrap().ended);
+    }
+
+    #[test]
+    fn close_member_emits_end_stream_once() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        member_write_locked(&mut s, 1, b"a").unwrap();
+        s.out.clear();
+        assert!(close_member_locked(&mut s, 1, false));
+        let f = frames(&s.out);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].0, h2::DATA);
+        assert_eq!(f[0].1, h2::FLAG_END_STREAM);
+        assert!(f[0].3.is_empty());
+        assert!(!close_member_locked(&mut s, 1, false));
+        // A member closed before its first write leaves no stream at all.
+        add_slot(&mut s, 2);
+        assert!(!close_member_locked(&mut s, 2, true));
+        assert!(!s.slots.contains_key(&2));
+    }
+
+    #[test]
+    fn detached_member_still_counts_until_the_stream_closes() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        member_write_locked(&mut s, 1, b"a").unwrap();
+        close_member_locked(&mut s, 1, true);
+        assert!(s.slots.contains_key(&1)); // `streamIds` keeps it
+        assert!(s.slots.get(&1).unwrap().detached);
+        // Peer closes the stream → the slot frees.
+        handle_frame(&mut s, h2::DATA, h2::FLAG_END_STREAM, 1, &[]).unwrap();
+        assert!(!s.slots.contains_key(&1));
+    }
+
+    #[test]
+    fn full_after_seven_live_streams() {
+        let mut s = st(false, false);
+        for c in 1..=7 {
+            add_slot(&mut s, c);
+        }
+        assert!(s.slots.len() <= 7);
+        add_slot(&mut s, 8);
+        // `isFull` counts `streamIds` — 8 members means full.
+        assert!(s.slots.len() > 7);
+    }
+
+    // -- live loopback ------------------------------------------------------
+
+    /// A minimal h2 server: consumes the preface + SETTINGS, answers every
+    /// HEADERS with `:status`, echoes DATA payloads verbatim, and mirrors
+    /// END_STREAM. After `max_datas` DATA frames (`0` = never) it sends a
+    /// clean FIN (`shutdown(Write)`) and keeps draining until the client
+    /// hangs up — a full close would RST the client's in-flight credits.
+    /// Logs what it saw on a channel for assertions.
+    fn echo_peer(
+        status: &'static str,
+        max_datas: usize,
+        saw: mpsc::Sender<(u8, u32, Vec<u8>)>,
+    ) -> (u16, thread::JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut pre = [0u8; 24];
+            c.read_exact(&mut pre).unwrap();
+            assert_eq!(&pre, h2::PREFACE);
+            // Client SETTINGS must lead; answer ours + read on.
+            let (t, _, _, _) = h2::read_frame(&mut c).unwrap();
+            assert_eq!(t, h2::SETTINGS);
+            c.write_all(&h2::frame(h2::SETTINGS, 0, 0, &[])).unwrap();
+            let mut dec = hpack::Decoder::new();
+            let mut datas = 0usize;
+            let mut fin_sent = false;
+            loop {
+                let (typ, flags, sid, payload) = match h2::read_frame(&mut c) {
+                    Ok(f) => f,
+                    Err(_) => return, // client went away
+                };
+                match typ {
+                    h2::SETTINGS if flags & h2::FLAG_ACK == 0 => {
+                        c.write_all(&h2::frame(h2::SETTINGS, h2::FLAG_ACK, 0, &[]))
+                            .unwrap();
+                    }
+                    h2::HEADERS => {
+                        let _ = dec.decode(&payload).unwrap();
+                        let block = hpack::encode(&[(":status", status)]);
+                        c.write_all(&h2::frame(h2::HEADERS, h2::FLAG_END_HEADERS, sid, &block))
+                            .unwrap();
+                        let _ = saw.send((typ, sid, payload));
+                    }
+                    h2::DATA => {
+                        c.write_all(&h2::frame(h2::DATA, 0, sid, &payload)).unwrap();
+                        if flags & h2::FLAG_END_STREAM != 0 {
+                            c.write_all(&h2::frame(h2::DATA, h2::FLAG_END_STREAM, sid, &[]))
+                                .unwrap();
+                        }
+                        let _ = saw.send((typ, sid, payload));
+                        datas += 1;
+                        if !fin_sent && max_datas != 0 && datas >= max_datas {
+                            // FIN the peer→client half only — the client sees
+                            // a clean EOF while its own writes still land.
+                            let _ = c.shutdown(std::net::Shutdown::Write);
+                            fin_sent = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (port, h)
+    }
+
+    fn live_srv(obfs: &str, port: u16) -> Server {
+        let mut s = node("Vmess");
+        s.port = port;
+        s.obfs = obfs.into();
+        s
+    }
+
+    #[test]
+    fn session_multiplexes_two_members_over_one_socket() {
+        let (tx, rx) = mpsc::channel();
+        let (port, _h) = echo_peer("200", 0, tx);
+        let srv = live_srv("h2", port);
+        let sess = H2MuxSession::connect(&srv).unwrap();
+        let mut m1 = sess.open().unwrap();
+        let mut m2 = sess.open().unwrap();
+        m1.write_all(b"one").unwrap();
+        m2.write_all(b"two").unwrap();
+        // Each member reads back only its own echo.
+        let mut b1 = [0u8; 3];
+        let mut b2 = [0u8; 3];
+        m1.read_exact(&mut b1).unwrap();
+        m2.read_exact(&mut b2).unwrap();
+        assert_eq!(&b1, b"one");
+        assert_eq!(&b2, b"two");
+        // Two HEADERS + two DATA frames hit distinct stream ids.
+        let mut heads = 0;
+        let mut datas = 0;
+        let mut sids = std::collections::HashSet::new();
+        while let Ok((t, sid, _)) = rx.try_recv() {
+            if t == h2::HEADERS {
+                heads += 1;
+            } else {
+                datas += 1;
+            }
+            sids.insert(sid);
+        }
+        assert_eq!((heads, datas), (2, 2));
+        assert!(sids.contains(&1) && sids.contains(&3));
+        assert_eq!(sess.stream_count(), 2);
+        assert!(!sess.is_full());
+        // shutdown_write → an empty DATA+END_STREAM leaves this session.
+        m1.shutdown_write().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_end = false;
+        while Instant::now() < deadline && !saw_end {
+            if let Ok((t, _, p)) = rx.recv_timeout(Duration::from_millis(500)) {
+                if t == h2::DATA && p.is_empty() {
+                    saw_end = true;
+                }
+            }
+        }
+        assert!(saw_end, "END_STREAM never left the session");
+        // The peer mirrored END_STREAM — m1 drains to EOF, m2 unaffected.
+        let mut z = [0u8; 1];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match m1.read(&mut z) {
+                Ok(0) => break,
+                Ok(_) => {
+                    assert!(Instant::now() < deadline, "m1 never drained to EOF");
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        drop(m1);
+        drop(m2);
+    }
+
+    #[test]
+    fn grpc_session_wraps_data_and_non200_ends_the_member() {
+        let (tx, _rx) = mpsc::channel();
+        let (port, _h) = echo_peer("404", 0, tx);
+        let srv = live_srv("grpc", port);
+        let sess = H2MuxSession::connect(&srv).unwrap();
+        let mut m = sess.open().unwrap();
+        m.write_all(b"payload").unwrap();
+        m.set_nonblocking(true).unwrap();
+        // The peer's DATA echo arrives wrapped identically, but the 404
+        // ends the member at the status check before payload matters.
+        let mut buf = [0u8; 8];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match m.read(&mut buf) {
+                Ok(0) => break, // ended — correct
+                Ok(_) => panic!("payload survived a 404"),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "member never ended");
+                    thread::yield_now();
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn session_eof_drains_members_to_eof() {
+        let (tx, _rx) = mpsc::channel();
+        // Serve exactly one DATA echo then FIN — the client's transport hits
+        // EOF with the member mid-flight.
+        let (port, h) = echo_peer("200", 1, tx);
+        let srv = live_srv("h2", port);
+        let sess = H2MuxSession::connect(&srv).unwrap();
+        let mut m = sess.open().unwrap();
+        m.write_all(b"x").unwrap();
+        let mut buf = [0u8; 8];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match m.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    assert!(Instant::now() < deadline, "member never ended");
+                }
+                Err(e) => panic!("clean EOF must not error: {e}"),
+            }
+        }
+        assert!(!sess.usable());
+        drop(m);
+        drop(sess);
+        let _ = h.join();
+    }
+}

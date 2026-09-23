@@ -1246,6 +1246,69 @@ else
 fi
 killwait ${PIDS[-1]}; unset 'PIDS[-1]'
 
+# `obfs=h2`/`grpc` — the supportsHTTP2 session (DLWHTTP2Session): one TLS
+# transport (ALPN h2), each member conn a `PUT`/`POST` stream, the vmess or
+# vless head+body inside DATA — gRPC wraps every payload as
+# `00 || len:4BE || 0A || varint || bytes`. The peer is the Go harness's h2
+# server, which deparses that dialect and runs the same vmess/vless codecs
+# the QUIC legs use. security=none + tls keeps the body the plain
+# `[len][payload]` frame; the cert pin comes from -tls-cert.
+VH2=$(freeport)
+spawn "$BIN" -vmess-h2 -vmess-uuid "$UUID" \
+  -tls-cert "$WORK/vmessh2.der" "$VH2" >"$WORK/vmess-h2.log" 2>&1
+if wait_port "$VH2" && [ -f "$WORK/vmessh2.der" ]; then
+  ENV_OVERRIDES=(SHADOWCORE_VMESS_H2_INTEROP="127.0.0.1:$VH2" \
+                 SHADOWCORE_INTEROP_UUID="$UUID" \
+                 SHADOWCORE_INTEROP_CERT="$WORK/vmessh2.der" \
+                 SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN")
+  run_ignored "vmess obfs=h2 vs Go h2 node" 2 vmess_over_h2
+else
+  bad "vmess-h2: Go node did not start"; tail -5 "$WORK/vmess-h2.log"
+fi
+killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+
+VGRPC=$(freeport)
+spawn "$BIN" -vmess-grpc -vmess-uuid "$UUID" \
+  -tls-cert "$WORK/vmessgrpc.der" "$VGRPC" >"$WORK/vmess-grpc.log" 2>&1
+if wait_port "$VGRPC" && [ -f "$WORK/vmessgrpc.der" ]; then
+  ENV_OVERRIDES=(SHADOWCORE_VMESS_GRPC_INTEROP="127.0.0.1:$VGRPC" \
+                 SHADOWCORE_INTEROP_UUID="$UUID" \
+                 SHADOWCORE_INTEROP_CERT="$WORK/vmessgrpc.der" \
+                 SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN")
+  run_ignored "vmess obfs=grpc vs Go h2 node" 1 vmess_over_grpc
+else
+  bad "vmess-grpc: Go node did not start"; tail -5 "$WORK/vmess-grpc.log"
+fi
+killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+
+LH2=$(freeport)
+spawn "$BIN" -vless-h2 -vmess-uuid "$UUID" \
+  -tls-cert "$WORK/vlessh2.der" "$LH2" >"$WORK/vless-h2.log" 2>&1
+if wait_port "$LH2" && [ -f "$WORK/vlessh2.der" ]; then
+  ENV_OVERRIDES=(SHADOWCORE_VLESS_H2_INTEROP="127.0.0.1:$LH2" \
+                 SHADOWCORE_INTEROP_UUID="$UUID" \
+                 SHADOWCORE_INTEROP_CERT="$WORK/vlessh2.der" \
+                 SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN")
+  run_ignored "vless obfs=h2 vs Go h2 node" 1 vless_over_h2
+else
+  bad "vless-h2: Go node did not start"; tail -5 "$WORK/vless-h2.log"
+fi
+killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+
+LGRPC=$(freeport)
+spawn "$BIN" -vless-grpc -vmess-uuid "$UUID" \
+  -tls-cert "$WORK/vlessgrpc.der" "$LGRPC" >"$WORK/vless-grpc.log" 2>&1
+if wait_port "$LGRPC" && [ -f "$WORK/vlessgrpc.der" ]; then
+  ENV_OVERRIDES=(SHADOWCORE_VLESS_GRPC_INTEROP="127.0.0.1:$LGRPC" \
+                 SHADOWCORE_INTEROP_UUID="$UUID" \
+                 SHADOWCORE_INTEROP_CERT="$WORK/vlessgrpc.der" \
+                 SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN")
+  run_ignored "vless obfs=grpc vs Go h2 node" 1 vless_over_grpc
+else
+  bad "vless-grpc: Go node did not start"; tail -5 "$WORK/vless-grpc.log"
+fi
+killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+
 # --- socks5 udp associate ---------------------------------------------------
 # Two legs: the direct backend to a Go UDP echoer (address parsing, the
 # per-destination relay map, the reply-header rebuild), then the SS backend to

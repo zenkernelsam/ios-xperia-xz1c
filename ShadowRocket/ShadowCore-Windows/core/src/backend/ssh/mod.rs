@@ -66,9 +66,8 @@ impl SshBackend {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "resolve"))?,
         )
         .map_err(|e| io::Error::new(e.kind(), "connect error"))?;
-        sock.set_nonblocking(true).map_err(|e| {
-            io::Error::new(e.kind(), "error enabling non-blocking IO on socket")
-        })?;
+        sock.set_nonblocking(true)
+            .map_err(|e| io::Error::new(e.kind(), "error enabling non-blocking IO on socket"))?;
         sock.set_nodelay(true).ok();
 
         // Identity material comes from `path` (the binary's DLWIdentityFile):

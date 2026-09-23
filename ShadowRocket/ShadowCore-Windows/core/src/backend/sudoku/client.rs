@@ -540,8 +540,8 @@ impl Client {
     }
 
     pub fn send_mux_data(&mut self, sid: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
-        let frames = mux::write_data(sid, payload)
-            .ok_or_else(|| err("encode sudoku mux data failed"))?;
+        let frames =
+            mux::write_data(sid, payload).ok_or_else(|| err("encode sudoku mux data failed"))?;
         self.encrypt(&frames)
             .map_err(|_| err("sudoku mux encrypt failed"))
     }

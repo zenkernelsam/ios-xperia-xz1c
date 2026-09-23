@@ -224,15 +224,16 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         ));
     }
     // The obfs names `backendConnectWithHost` maps for this class: websocket,
-    // httpupgrade and http are implemented; the others (mkcp, h2, grpc,
-    // quic) are their own transports.
+    // httpupgrade, http, h2 and grpc are implemented; mkcp is its own
+    // transport this build does not carry.
     match srv.obfs.as_str() {
-        // `quic` is `isSingleQuic` — the DLWQuicSocket transport, not a wrap.
-        "" | "websocket" | "httpupgrade" | "http" | "quic" => {}
+        // `quic` is `isSingleQuic` — the DLWQuicSocket transport; `h2`/`grpc`
+        // are `supportsHTTP2` — the DLWHTTP2Session mux transport.
+        "" | "websocket" | "httpupgrade" | "http" | "quic" | "h2" | "grpc" => {}
         other => {
             return Err(format!(
                 "{other}: not one of the obfs transports {} speaks \
-                 (websocket, httpupgrade and http are)",
+                 (websocket, httpupgrade, http, h2 and grpc are)",
                 srv.kind
             ))
         }
@@ -248,6 +249,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             srv: srv.clone(),
             uuid,
             mux_sessions: Mutex::new(Vec::new()),
+            h2_sessions: Mutex::new(Vec::new()),
         })),
         other => Err(format!(
             "{other} is not one of the two protocols this backend serves"
@@ -269,6 +271,7 @@ fn vmess_backend(srv: &Server, uuid: [u8; 16]) -> Vmess {
             vmess::security(&srv.method)
         },
         mux_sessions: Mutex::new(Vec::new()),
+        h2_sessions: Mutex::new(Vec::new()),
     }
 }
 
@@ -282,6 +285,8 @@ struct Vmess {
     /// `isSingleMux` nor pool-mode (AnyTLS/Snell), so it lands on the
     /// default reuse-first-usable rule.
     mux_sessions: Mutex<Vec<Arc<crate::mux_cool::MuxSession>>>,
+    /// The `DLWHTTP2Session` group — same reuse rule, h2/grpc obfs only.
+    h2_sessions: Mutex<Vec<Arc<crate::h2mux::H2MuxSession>>>,
 }
 
 impl Vmess {
@@ -310,6 +315,65 @@ impl Vmess {
         Ok(Box::new(crate::mux_cool::MuxDatagrams::new(
             sess.open(meta, true)?,
         )?))
+    }
+
+    /// `obfs=h2|grpc` dial: one `DLWHTTP2Session` stream carries the whole
+    /// VMess exchange — `backendConnectWithHost` clears flags 0x400/0x1000 so
+    /// the member runs its own head + body crypto as stream DATA, and the
+    /// first write submits the request headers with it
+    /// (`writePayload:` number==0 → `submitRequestHeaders` + `submitPayload`).
+    fn dial_h2(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        let sess = self.h2_conn()?;
+        let mut member = sess.open()?;
+        let (head, keys) = vmess::request_header(
+            &self.uuid,
+            target,
+            vmess::CMD_TCP,
+            now_secs(),
+            self.sec,
+            self.masked(),
+        )
+        .map_err(invalid)?;
+        member.write_all(&head)?;
+        Ok(Box::new(
+            VmessStream::new(Box::new(member), keys, self.sec, self.masked(), false)
+                .map_err(invalid)?,
+        ))
+    }
+
+    /// The h2 datagram twin: a member stream whose first DATA carries the
+    /// cmd-2 head; the body keeps vmess's per-chunk datagram framing.
+    fn dial_udp_h2(&self, host: &str, port: u16) -> io::Result<Box<dyn Datagrams>> {
+        let sess = self.h2_conn()?;
+        let mut member = sess.open()?;
+        let (head, keys) = vmess::request_header(
+            &self.uuid,
+            &format!("{host}:{port}"),
+            vmess::CMD_UDP,
+            now_secs(),
+            self.sec,
+            self.masked(),
+        )
+        .map_err(invalid)?;
+        member.write_all(&head)?;
+        member.set_nonblocking(true)?;
+        Ok(Box::new(VmessUdp {
+            stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
+                .map_err(invalid)?,
+        }))
+    }
+
+    /// The `DLWHTTP2Session` pool — `sessionForConnection:`'s same
+    /// reuse-first-usable pick; `isFull` is `reuseTimes > 16..31` or >7 live
+    /// streams (`-[DLWHTTP2Session isFull]`).
+    fn h2_conn(&self) -> io::Result<Arc<crate::h2mux::H2MuxSession>> {
+        let mut g = self.h2_sessions.lock().unwrap();
+        if let Some(s) = mux_pick(&mut g, mux_idle_timeout(&self.srv)) {
+            return Ok(s);
+        }
+        let s = crate::h2mux::H2MuxSession::connect(&self.srv)?;
+        g.push(s.clone());
+        Ok(s)
     }
 
     /// `sessionWithServer:` — reuse the first live, non-full session or open
@@ -346,13 +410,49 @@ fn mux_idle_timeout(srv: &Server) -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// The session-pool contract `sessionForConnection:` needs — implemented by
+/// both `DLWV2raySession` (mux.cool) and `DLWHTTP2Session`.
+trait SessionPool {
+    fn usable(&self) -> bool;
+    fn stream_count(&self) -> usize;
+    fn idle_expired(&self, timeout: std::time::Duration) -> bool;
+    fn is_full(&self) -> bool;
+}
+
+impl SessionPool for crate::mux_cool::MuxSession {
+    fn usable(&self) -> bool {
+        self.usable()
+    }
+    fn stream_count(&self) -> usize {
+        self.stream_count()
+    }
+    fn idle_expired(&self, timeout: std::time::Duration) -> bool {
+        self.idle_expired(timeout)
+    }
+    fn is_full(&self) -> bool {
+        self.is_full()
+    }
+}
+
+impl SessionPool for crate::h2mux::H2MuxSession {
+    fn usable(&self) -> bool {
+        self.usable()
+    }
+    fn stream_count(&self) -> usize {
+        self.stream_count()
+    }
+    fn idle_expired(&self, timeout: std::time::Duration) -> bool {
+        self.idle_expired(timeout)
+    }
+    fn is_full(&self) -> bool {
+        self.is_full()
+    }
+}
+
 /// `sessionForConnection:` — evict dead sessions and idle-expired ones past
 /// `minIdleSession = 1`, then hand back the first that is not `isFull`
 /// (`total > 7`). `None` means the caller opens a fresh session.
-fn mux_pick(
-    pool: &mut Vec<Arc<crate::mux_cool::MuxSession>>,
-    idle: std::time::Duration,
-) -> Option<Arc<crate::mux_cool::MuxSession>> {
+fn mux_pick<S: SessionPool>(pool: &mut Vec<Arc<S>>, idle: std::time::Duration) -> Option<Arc<S>> {
     pool.retain(|s| s.usable());
     let mut kept_idle = 0usize;
     pool.retain(|s| {
@@ -367,25 +467,28 @@ fn mux_pick(
 }
 
 /// The mux branch of `-[DLWChainSocket setServer:]` for this class: socket
-/// type 2 with a `DLWV2raySession` is implemented; every other dialect the
-/// dispatch can name gets an honest refusal instead of the wrong framing.
-fn mux_route(srv: &Server, datagram: bool) -> io::Result<bool> {
+/// type 2 plus the `sessionClass` dialect — `DLWV2raySession` (mux.cool)
+/// and `DLWHTTP2Session` are implemented; every other dialect the dispatch
+/// can name gets an honest refusal instead of the wrong framing.
+fn mux_route(srv: &Server, datagram: bool) -> io::Result<Option<crate::backend::MuxSessionKind>> {
     match srv.socket_kind(datagram) {
         crate::backend::SocketKind::Mux => match srv.mux_session_kind() {
-            crate::backend::MuxSessionKind::V2ray => Ok(true),
+            kind @ (crate::backend::MuxSessionKind::V2ray
+            | crate::backend::MuxSessionKind::Http2) => Ok(Some(kind)),
             kind => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
                     "{}: mux session kind {kind:?} is the binary's choice but \
-                     only DLWV2raySession (mux.cool) is implemented",
+                     only DLWV2raySession (mux.cool) and DLWHTTP2Session are \
+                     implemented",
                     srv.kind
                 ),
             )),
         },
         // Socket type 4 — `open_socket` already swaps in the QUIC stream,
         // so this backend dials plain (not mux) over it.
-        crate::backend::SocketKind::SingleQuic => Ok(false),
-        _ => Ok(false),
+        crate::backend::SocketKind::SingleQuic => Ok(None),
+        _ => Ok(None),
     }
 }
 
@@ -405,10 +508,12 @@ impl Backend for Vmess {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        // `-[DLWChainSocket setServer:]` → `sessionClass` — mux.cool only
-        // when the binary would pick socket type 2 with `DLWV2raySession`.
-        if mux_route(&self.srv, false)? {
-            return self.dial_mux(target);
+        // `-[DLWChainSocket setServer:]` → `sessionClass` — the mux socket's
+        // dialect decides whether the conn rides mux.cool or HTTP/2.
+        match mux_route(&self.srv, false)? {
+            Some(crate::backend::MuxSessionKind::V2ray) => return self.dial_mux(target),
+            Some(crate::backend::MuxSessionKind::Http2) => return self.dial_h2(target),
+            _ => {}
         }
         let (head, keys) = vmess::request_header(
             &self.uuid,
@@ -442,8 +547,10 @@ impl Backend for Vmess {
     ) -> io::Result<Box<dyn Datagrams>> {
         // `setServer:` sends datagrams down the mux socket too (only Snell
         // is exempted) — a network-2 stream, not a cmd-2 head.
-        if mux_route(&self.srv, true)? {
-            return self.dial_udp_mux(host, port);
+        match mux_route(&self.srv, true)? {
+            Some(crate::backend::MuxSessionKind::V2ray) => return self.dial_udp_mux(host, port),
+            Some(crate::backend::MuxSessionKind::Http2) => return self.dial_udp_h2(host, port),
+            _ => {}
         }
         // The UDP command runs on the same connection the stream dial would
         // open; only the header's command byte and the body's per-chunk
@@ -475,6 +582,9 @@ struct Vless {
     /// The same session group as `Vmess` — `sub_1001D3B20(a3=0)` writes the
     /// cmd-3 no-target VLESS head each session rides on.
     mux_sessions: Mutex<Vec<Arc<crate::mux_cool::MuxSession>>>,
+    /// The `DLWHTTP2Session` group — `obfs=h2|grpc` members each carry
+    /// their own VLESS head + body on a stream.
+    h2_sessions: Mutex<Vec<Arc<crate::h2mux::H2MuxSession>>>,
 }
 
 impl Vless {
@@ -489,6 +599,18 @@ impl Vless {
         g.push(s.clone());
         Ok(s)
     }
+
+    /// The `DLWHTTP2Session` pool — same `sessionForConnection:` pick as
+    /// the mux.cool group.
+    fn h2_conn(&self) -> io::Result<Arc<crate::h2mux::H2MuxSession>> {
+        let mut g = self.h2_sessions.lock().unwrap();
+        if let Some(s) = mux_pick(&mut g, mux_idle_timeout(&self.srv)) {
+            return Ok(s);
+        }
+        let s = crate::h2mux::H2MuxSession::connect(&self.srv)?;
+        g.push(s.clone());
+        Ok(s)
+    }
 }
 
 impl Backend for Vless {
@@ -499,9 +621,22 @@ impl Backend for Vless {
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
         // Same `setServer:`/`sessionClass` gate as `Vmess` — VLESS shares
         // `DLWVmessBackend` in the binary.
-        if mux_route(&self.srv, false)? {
-            let meta = mux_meta(target)?;
-            return Ok(Box::new(self.mux_conn()?.open(meta, false)?));
+        match mux_route(&self.srv, false)? {
+            Some(crate::backend::MuxSessionKind::V2ray) => {
+                let meta = mux_meta(target)?;
+                return Ok(Box::new(self.mux_conn()?.open(meta, false)?));
+            }
+            Some(crate::backend::MuxSessionKind::Http2) => {
+                // The member's first DATA is the whole VLESS request head —
+                // `submitRequestHeaders` + `submitPayload` on write #0.
+                let sess = self.h2_conn()?;
+                let mut member = sess.open()?;
+                let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target)
+                    .map_err(invalid)?;
+                member.write_all(&head)?;
+                return Ok(Box::new(VlessStream::new(Box::new(member))));
+            }
+            _ => {}
         }
         let head =
             crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target).map_err(invalid)?;
@@ -520,11 +655,35 @@ impl Backend for Vless {
         _atyp: u8,
         _quic: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
-        if mux_route(&self.srv, true)? {
-            let meta = mux_meta(&format!("{host}:{port}"))?;
-            return Ok(Box::new(crate::mux_cool::MuxDatagrams::new(
-                self.mux_conn()?.open(meta, true)?,
-            )?));
+        match mux_route(&self.srv, true)? {
+            Some(crate::backend::MuxSessionKind::V2ray) => {
+                let meta = mux_meta(&format!("{host}:{port}"))?;
+                return Ok(Box::new(crate::mux_cool::MuxDatagrams::new(
+                    self.mux_conn()?.open(meta, true)?,
+                )?));
+            }
+            Some(crate::backend::MuxSessionKind::Http2) => {
+                // cmd-2 head on the member's first DATA; per-packet
+                // `[len][payload]` framing rides the stream after it.
+                let sess = self.h2_conn()?;
+                let mut member = sess.open()?;
+                let head = crate::vless::request_head(
+                    &self.uuid,
+                    vmess::CMD_UDP,
+                    &format!("{host}:{port}"),
+                )
+                .map_err(invalid)?;
+                member.write_all(&head)?;
+                member.set_nonblocking(true)?;
+                return Ok(Box::new(VlessUdp {
+                    stream: VlessStream::new(Box::new(member)),
+                    out: Vec::new(),
+                    out_off: 0,
+                    wire: Vec::new(),
+                    wire_off: 0,
+                }));
+            }
+            _ => {}
         }
         // UDP over TCP: the destination goes in the head with cmd 0x02, and
         // every datagram after it is `[len(2)][payload]` — no address per
@@ -1206,6 +1365,17 @@ mod tests {
     /// field's value (`websocket`, `httpupgrade`), `path` the configured
     /// request path — including any `ed=` early-data token.
     fn reaches_with(kind: &str, env_var: &str, obfs: &str, path: &str) {
+        reaches_opts(kind, env_var, obfs, path, false)
+    }
+
+    /// The h2/grpc session legs ride TLS with the peer's self-signed cert
+    /// (ALPN `h2`, SNI `<kind>-h2.test`); `security=none` keeps the body the
+    /// plain `[len][payload]` frame the peer's codec relays.
+    fn reaches_h2(kind: &str, env_var: &str, obfs: &str) {
+        reaches_opts(kind, env_var, obfs, "/", true)
+    }
+
+    fn reaches_opts(kind: &str, env_var: &str, obfs: &str, path: &str, tls: bool) {
         let addr = std::env::var(env_var).unwrap_or_else(|_| panic!("set {env_var}=host:port"));
         let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
         let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("set the origin address");
@@ -1217,6 +1387,11 @@ mod tests {
         srv.password = uuid;
         srv.obfs = obfs.into();
         srv.path = path.into();
+        if tls {
+            srv.tls = true;
+            srv.sni = format!("{}-h2.test", kind.to_lowercase());
+            srv.method = "none".into();
+        }
         // `SHADOWCORE_INTEROP_METHOD` selects the VMess security; the node
         // negotiates it from the request head's nibble.
         if let Ok(m) = std::env::var("SHADOWCORE_INTEROP_METHOD") {
@@ -1326,6 +1501,112 @@ mod tests {
     fn vmess_over_httpupgrade_reaches_through_a_node() {
         let path = std::env::var("SHADOWCORE_INTEROP_PATH").unwrap_or_else(|_| "/hu".into());
         reaches_with("Vmess", "SHADOWCORE_VMESS_HU_INTEROP", "httpupgrade", &path);
+    }
+
+    /// `obfs=h2` — `DLWHTTP2Session`: TLS (ALPN `h2`), one `PUT` stream per
+    /// member conn, the vmess head+body as DATA payloads. The peer is the Go
+    /// harness's h2 server, not this engine.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vmess_over_h2_reaches_through_a_node() {
+        reaches_h2("Vmess", "SHADOWCORE_VMESS_H2_INTEROP", "h2");
+    }
+
+    /// `obfs=grpc` — the same session in the gRPC dialect: `POST`,
+    /// `content-type: application/grpc`, and every DATA payload inside
+    /// `00 || len:4BE || 0A || varint || bytes` messages.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vmess_over_grpc_reaches_through_a_node() {
+        reaches_h2("Vmess", "SHADOWCORE_VMESS_GRPC_INTEROP", "grpc");
+    }
+
+    /// `obfs=h2` on VLESS — same shared session, the plaintext head and raw
+    /// stream inside DATA.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vless_over_h2_reaches_through_a_node() {
+        reaches_h2("VLESS", "SHADOWCORE_VLESS_H2_INTEROP", "h2");
+    }
+
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vless_over_grpc_reaches_through_a_node() {
+        reaches_h2("VLESS", "SHADOWCORE_VLESS_GRPC_INTEROP", "grpc");
+    }
+
+    /// Two member conns dialed through one backend land on the same HTTP/2
+    /// transport: the pool hands the second `dial` the live session, so the
+    /// members run as two streams over one TLS connection — the
+    /// `sessionForConnection:` reuse rule.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vmess_over_h2_two_members_share_the_session() {
+        let addr = std::env::var("SHADOWCORE_VMESS_H2_INTEROP")
+            .unwrap_or_else(|_| panic!("set SHADOWCORE_VMESS_H2_INTEROP=host:port"));
+        let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
+        let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("set the origin address");
+        let (host, port) = addr.split_once(':').expect("host:port");
+
+        let mut srv = node("Vmess");
+        srv.host = host.into();
+        srv.port = port.parse().expect("port");
+        srv.password = uuid;
+        srv.obfs = "h2".into();
+        srv.path = "/".into();
+        srv.tls = true;
+        srv.sni = "vmess-h2.test".into();
+        srv.method = "none".into();
+        if let Ok(c) = std::env::var("SHADOWCORE_INTEROP_CERT") {
+            srv.cert = c;
+        }
+        let backend = vmess_backend(&srv, vmess::parse_uuid(&srv.password).unwrap());
+
+        let marker_a = b"GET /a HTTP/1.0\r\n\r\n";
+        let marker_b = b"GET /b HTTP/1.0\r\n\r\n";
+        let mut a = backend.dial(&target).expect("dial a");
+        let mut b = backend.dial(&target).expect("dial b");
+        a.write_all(marker_a).expect("write a");
+        a.flush().expect("flush a");
+        b.write_all(marker_b).expect("write b");
+        b.flush().expect("flush b");
+
+        assert_eq!(
+            backend.h2_sessions.lock().unwrap().len(),
+            1,
+            "the two members must share one HTTP/2 session"
+        );
+
+        for (label, conn) in [("a", &mut a), ("b", &mut b)] {
+            conn.set_nonblocking(true).expect("nonblocking");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match conn.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got.extend_from_slice(&buf[..n]);
+                        if got.windows(MARKER.len()).any(|w| w == MARKER) {
+                            break;
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "member {label}: the body never arrived within the deadline"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("member {label}: read: {e}"),
+                }
+            }
+            assert!(
+                got.windows(MARKER.len()).any(|w| w == MARKER),
+                "member {label}: the body never arrived; {} bytes came back",
+                got.len()
+            );
+        }
     }
 
     /// `obfs=http` on VLESS — the same class, so the same flag-0x10
