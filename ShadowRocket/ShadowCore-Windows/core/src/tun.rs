@@ -390,7 +390,9 @@ mod linux {
             ifr[..nb.len()].copy_from_slice(nb);
             let flags: u16 = (libc::IFF_TUN | libc::IFF_NO_PI) as u16;
             ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
-            if unsafe { libc::ioctl(fd, libc::TUNSETIFF as libc::c_ulong, ifr.as_mut_ptr()) } < 0 {
+            // libc::Ioctl is c_ulong on gnu but c_int on musl — the alias
+            // keeps both targets compiling.
+            if unsafe { libc::ioctl(fd, libc::TUNSETIFF as libc::Ioctl, ifr.as_mut_ptr()) } < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())

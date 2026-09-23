@@ -113,6 +113,9 @@ struct GostRead {
     tcp: TcpStream,
     resp: Response,
     ready: bool,
+    /// Payload that coalesced with the response tail but did not fit the
+    /// caller's buffer — served before the socket on the next read.
+    pending: VecDeque<u8>,
 }
 
 struct GostStream {
@@ -141,6 +144,13 @@ impl Stream for GostStream {
 impl Read for GostStream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let mut r = self.r.lock().unwrap();
+        if !r.pending.is_empty() {
+            let m = r.pending.len().min(out.len());
+            for b in &mut out[..m] {
+                *b = r.pending.pop_front().unwrap();
+            }
+            return Ok(m);
+        }
         loop {
             if r.ready {
                 return r.tcp.read(out);
@@ -157,8 +167,10 @@ impl Read for GostStream {
                     if rest == 0 {
                         continue;
                     }
-                    out[..rest].copy_from_slice(&buf[consumed..n]);
-                    return Ok(rest);
+                    let m = rest.min(out.len());
+                    out[..m].copy_from_slice(&buf[consumed..consumed + m]);
+                    r.pending.extend(&buf[consumed + m..n]);
+                    return Ok(m);
                 }
                 None => continue,
             }
@@ -285,6 +297,7 @@ impl Backend for Gost {
                 tcp: tcp.try_clone()?,
                 resp: Response { state: 0 },
                 ready: false,
+                pending: VecDeque::new(),
             })),
             tcp,
         }))
@@ -428,11 +441,15 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
-            let mut head = [0u8; 64];
-            let n = s.read(&mut head).unwrap();
-            // verify handshake: 01 00 len | auth | addr
-            assert_eq!(head[0], 1);
-            assert_eq!(head[1], 0);
+            // Read exactly the handshake — 01 | flag | rest_len:2BE | rest —
+            // so a coalesced first payload segment is never swallowed.
+            let mut magic = [0u8; 4];
+            s.read_exact(&mut magic).unwrap();
+            assert_eq!(magic[0], 1);
+            let hlen = u16::from_be_bytes([magic[2], magic[3]]) as usize;
+            let mut head = vec![0u8; hlen];
+            s.read_exact(&mut head).unwrap();
+            let n = 4 + hlen;
             // reply 4-byte response then echo payload
             s.write_all(&[1, 0, 0, 0]).unwrap();
             let mut b = [0u8; 256];

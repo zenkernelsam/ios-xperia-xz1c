@@ -9,6 +9,16 @@ updated_at: 2026-09-23
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
+## P1 可移植性审计与实证（Linux/macOS/Android/HarmonyOS 迁移面）
+
+用户目标含 migrability——本轮实测而非声明：
+
+- **工具链**：`.tools/zig`（zig 0.14.0）+ `.tools/zigcc.exe`（Go 包装：剥掉 cc-rs 追加的 `--target=<rust-triple>`——zig 不解析该四段式——再转发 `zig cc -target <zig-triple>`）；8.3 短路径规避 `C:\Users\Cisco He` 空格断词。**WSL2 Ubuntu-22.04 原生工具链**（root：build-essential/gcc 11.4 + rustup stable 1.98.1）用于真实编译与测试。
+- **`cargo check` 跨编译（Windows 宿主机）**：`x86_64-unknown-linux-gnu` ✓ 0 错误；`aarch64-unknown-linux-musl` ✓；`aarch64-apple-darwin` ✓——zig 自带 glibc/musl/macOS sysroot。
+- **WSL 原生实证**：源码 rsync 至 `/root/shadowcore-linux`（不触碰 Windows target/）→ `cargo build` **成功产出 Linux ELF** → `cargo test --test-threads=4` **697 passed / 0 failed / 122 ignored / 21.07s**（少 17 项为 `cfg(windows)` 门控的 Wintun/DeviceWait 用例，属预期）。同轮 Windows `cargo test`：**714/0/122**，`cargo fmt --check` clean。
+- **发现并修复真 bug ×2**：① `tun.rs` `libc::ioctl(fd, TUNSETIFF as c_ulong, …)`——libc 0.2.189 的 `Ioctl` 在 gnu=c_ulong/musl=c_int，musl 目标编译失败 → 改 `as libc::Ioctl` 可移植别名；② `gost.rs` `GostStream::read` 在「响应尾+载荷合并且超出调用方缓冲」时 `out[..rest]` 越界 panic（Linux 时序才暴露；Windows 偶发掩盖）→ 增 `pending` 队列缓存盈余（对齐 engine `self->buf` 语义），配套修复测试侧假服务器盲读 64B 会吞并握手+载荷的聚合隐患（改按 `01|flag|rest_len:2BE|rest` 精确读）。
+- **Android/OHOS 状态如实记录**：`aarch64-linux-android` 卡在 C 层 sysroot（zig 不内置 bionic 头——需 NDK），Rust 源码层无阻塞证据；`aarch64-unknown-linux-ohos` 的 rust-std 已发布可装（tier-2），zig 识别 `ohos` 目标但缺 OHOS sysroot 实测未过——鸿蒙需官方 DevEco SDK 提供的 clang/sysroot。结论：**协议/加密/后端全栈 0 平台依赖阻塞；平台差异已收敛至 tun/poller 薄层**。
+
 ## A33 自主包 — Lua（DLWLuaBackend 全克隆：vendored Lua 5.3 VM + http/crypto/network/backend 四 vendored 模块 + settings 全局 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
 
 **证据链（IDA/PacketTunnel：VM 初始化 `sub_1000AF358`（luaL_newstate→openlibs→requiref×4 glb=1→settings→luaL_loadfilex+pcall）、backend 注册器 `sub_100151084` + `off_10071C738` luaL_Reg 表、`backendExecuteMethod` `0x10014403C`、flags/handshake/read/write 回调 `0x10014437C/0x100144630/0x100144848/0x1001449C4`、`backendReadData` 状态映射、`backendConnectWithHost` SUPPORT 测试、`backendTlsSettings`、`-[DLWServer luaFile]` `0x1000638E4`、network 注册器 `0x10014D540`、HTTP 检测器 `0x10005BBC0` 七方法表、crypto 注册器 `0x1000D2300` 全子表、`crypto.list` `off_10071B3C8`、"Lua 5.3" 版本串、`DLWTcpRelaySocket` state 解释层）**：
