@@ -22,6 +22,12 @@ pub use config::Cfg;
 use crate::backend::{Backend, Datagrams, Server};
 use crate::io_util::{Stream, TcpStreamBox};
 use crate::socks;
+
+/// The session's `closeWithReason:` vocabulary — `NSError` domain
+/// `DLWSudokuSessionError`, code 1, with these `localizedDescription`s.
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
 use obfs::Obfs;
 use record::Method;
 use std::collections::VecDeque;
@@ -154,7 +160,15 @@ impl SudokuBackend {
         mux_sid: Option<(u32, &[u8])>,
     ) -> io::Result<()> {
         sock.0.set_read_timeout(Some(Duration::from_secs(15))).ok();
-        let hello = client.send_hello()?;
+        // `tcpSocket:didConnectToHost:` — a handshake that cannot start is
+        // `closeWithReason:@"sudoku handshake start failed"`; an empty one is
+        // `writeProxyWithData:`'s `"sudoku backend produced empty handshake"`.
+        let hello = client
+            .send_hello()
+            .map_err(|_| invalid("sudoku handshake start failed"))?;
+        if hello.is_empty() {
+            return Err(invalid("sudoku backend produced empty handshake"));
+        }
         sock.write_all(&hello)?;
         let mut buf = [0u8; 65536];
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -172,12 +186,20 @@ impl SudokuBackend {
                     "sudoku: eof mid-handshake",
                 ));
             }
-            let (_plain, extra) = client.feed(&buf[..n])?;
+            // `backendReadData` state bit 2 → `closeWithReason:`'s decode
+            // failure vocabulary.
+            let (_plain, extra) = client
+                .feed(&buf[..n])
+                .map_err(|_| invalid("sudoku backend decode failed"))?;
             if !extra.is_empty() {
                 sock.write_all(&extra)?;
             }
         }
-        let wire = client.send_intent(intent, target)?;
+        // `backendHandshake` false with `backendHasFailed` → "sudoku StartMux
+        // failed" — the intent write is that handshake step.
+        let wire = client
+            .send_intent(intent, target)
+            .map_err(|_| invalid("sudoku StartMux failed"))?;
         if !wire.is_empty() {
             sock.write_all(&wire)?;
         }
@@ -356,15 +378,25 @@ impl Inner {
             at += f.consumed;
             match f.ftype {
                 mux::FTYPE_OPEN => {
-                    // Server tried to open — `resetUnexpectedStream`.
-                    if let Ok(reset) =
-                        self.client
-                            .send_mux_frame(mux::FTYPE_RESET, f.sid, b"unexpected open")
+                    // Server tried to open — `resetUnexpectedStream`. An
+                    // encode failure there is a session kill in the binary,
+                    // not a skipped reply.
+                    match self
+                        .client
+                        .send_mux_frame(mux::FTYPE_RESET, f.sid, b"unexpected open")
                     {
-                        self.tx.extend(reset.iter().copied());
+                        Ok(reset) => self.tx.extend(reset.iter().copied()),
+                        Err(_) => {
+                            self.dead = Some("encode sudoku mux reset failed".into());
+                            return Err(invalid("encode sudoku mux reset failed"));
+                        }
                     }
-                    if let Ok(close) = self.client.send_mux_frame(mux::FTYPE_CLOSE, f.sid, &[]) {
-                        self.tx.extend(close.iter().copied());
+                    match self.client.send_mux_frame(mux::FTYPE_CLOSE, f.sid, &[]) {
+                        Ok(close) => self.tx.extend(close.iter().copied()),
+                        Err(_) => {
+                            self.dead = Some("encode sudoku mux close failed".into());
+                            return Err(invalid("encode sudoku mux close failed"));
+                        }
                     }
                 }
                 mux::FTYPE_DATA => {
@@ -385,11 +417,10 @@ impl Inner {
                     }
                 }
                 _ => {
-                    self.dead = Some("sudoku: invalid mux frame".into());
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "sudoku: bad mux frame",
-                    ));
+                    // `parseMuxBytes` → `closeWithReason:@"invalid sudoku
+                    // mux frame"`.
+                    self.dead = Some("invalid sudoku mux frame".into());
+                    return Err(invalid("invalid sudoku mux frame"));
                 }
             }
         }
@@ -408,9 +439,10 @@ impl Inner {
             self.peer_fin = true;
             return Ok(());
         }
-        let (plain, extra) = self.client.feed(&buf[..n]).map_err(|e| {
-            self.dead = Some(e.to_string());
-            e
+        let (plain, extra) = self.client.feed(&buf[..n]).map_err(|_| {
+            // `didReadData` state bit 2 → `closeWithReason:`.
+            self.dead = Some("sudoku backend decode failed".into());
+            invalid("sudoku backend decode failed")
         })?;
         self.tx.extend(extra.iter().copied());
         match &mut self.kind {
@@ -479,8 +511,14 @@ impl Inner {
     fn close_write(&mut self) -> io::Result<()> {
         match &mut self.kind {
             Kind::Mux { sid, .. } => {
-                if let Ok(w) = self.client.send_mux_frame(mux::FTYPE_CLOSE, *sid, &[]) {
-                    self.tx.extend(w.iter().copied());
+                // `closeStreamWithId:isDatagram:` — a failed close-frame
+                // encode is `closeWithReason:`, not a skipped write.
+                match self.client.send_mux_frame(mux::FTYPE_CLOSE, *sid, &[]) {
+                    Ok(w) => self.tx.extend(w.iter().copied()),
+                    Err(_) => {
+                        self.dead = Some("encode sudoku mux close failed".into());
+                        return Err(invalid("encode sudoku mux close failed"));
+                    }
                 }
                 self.flush()
             }

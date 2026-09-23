@@ -724,7 +724,7 @@ impl OcDevice {
                 st.session_token = Some(t.to_string());
             }
             if st.session_token.is_none() && st.cookie_header(false).is_empty() {
-                return Err(bad("openconnect: failed to parse session token"));
+                return Err(bad("failed to parse session token"));
             }
             break;
         }
@@ -860,7 +860,7 @@ impl TunDevice for OcDevice {
         loop {
             while self.rxbuf.len() >= 8 {
                 if &self.rxbuf[..4] != b"STF\x01" {
-                    return Err(self.fail(bad("openconnect: invalid CSTP header")));
+                    return Err(self.fail(bad("invalid CSTP header")));
                 }
                 let len = u16::from_be_bytes([self.rxbuf[4], self.rxbuf[5]]) as usize;
                 let kind = self.rxbuf[6];
@@ -872,7 +872,7 @@ impl TunDevice for OcDevice {
                 match kind {
                     0 => {
                         if !valid_ip_packet(&payload) {
-                            return Err(self.fail(bad("openconnect: invalid DATA packet size")));
+                            return Err(self.fail(bad("invalid DATA packet size")));
                         }
                         self.pkt = payload;
                         return Ok(&self.pkt);
@@ -881,13 +881,13 @@ impl TunDevice for OcDevice {
                         // DPD-REQ → DPD-RESP.
                         self.queue_frame(4, &[]);
                     }
-                    5 => return Err(self.fail(dead_err("openconnect: received disconnect"))),
+                    5 => return Err(self.fail(dead_err("received disconnect"))),
                     _ => {}
                 }
             }
             let mut tmp = [0u8; 65536];
             match self.sock.read(&mut tmp) {
-                Ok(0) => return Err(self.fail(dead_err("openconnect: eof"))),
+                Ok(0) => return Err(self.fail(dead_err("receive eof or disconnect"))),
                 Ok(n) => self.rxbuf.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(would_block()),
                 Err(e) => return Err(self.fail(e)),

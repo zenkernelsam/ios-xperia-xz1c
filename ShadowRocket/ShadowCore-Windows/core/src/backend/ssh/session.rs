@@ -213,7 +213,9 @@ impl Session {
                 Ok(0) => return Err(self.fail(dead("eof"))),
                 Ok(n) => self.rbuf.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(self.fail(e)),
+                // `libssh_do_read` — a transport-level read failure is
+                // `closeWithReason:@"transport read error"`.
+                Err(_) => return Err(self.fail(dead("transport read error"))),
             }
         }
         self.drive()
@@ -635,9 +637,15 @@ impl Session {
     // -- public channel API used by the stream wrappers ------------------------
 
     /// `ssh_channel_direct_tcpip_build_open_request` + `send_open_channel`.
+    /// `doWriteData` names: a destination that cannot be encoded is
+    /// "invalid tcpip channel destination"; a build/send failure is
+    /// "tcpip channel open error".
     pub fn open_direct_tcpip(&mut self, host: &str, port: u16) -> io::Result<u32> {
+        if host.is_empty() || port == 0 {
+            return Err(dead("invalid tcpip channel destination"));
+        }
         if self.channels.len() >= MAX_CHANNELS {
-            return Err(dead("channel table full"));
+            return Err(dead("tcpip channel open error"));
         }
         let id = self.next_chan;
         self.next_chan += 1;
@@ -651,22 +659,28 @@ impl Session {
             .u32(port as u32)
             .str(b"127.0.0.1") // originator — the binary hardcodes this
             .u32(0);
-        self.send(&w.0)?;
+        self.send(&w.0)
+            .map_err(|_| dead("tcpip channel open error"))?;
         self.channels.insert(id, Channel::new());
         Ok(id)
     }
 
     /// Queue payload on an open channel; returns queued length.
+    /// `doWriteData` — a failed `ssh_channel_write` is "tcpip channel
+    /// write error".
     pub fn chan_write(&mut self, id: u32, data: &[u8]) -> io::Result<()> {
         if let Some(e) = self.error() {
             return Err(e);
         }
-        let c = self.channels.get_mut(&id).ok_or_else(|| dead("gone"))?;
+        let c = self
+            .channels
+            .get_mut(&id)
+            .ok_or_else(|| dead("tcpip channel write error"))?;
         if let Some(e) = &c.open_err {
             return Err(dead(e));
         }
         if c.eof_sent || c.close_sent {
-            return Err(dead("write on closing channel"));
+            return Err(dead("tcpip channel write error"));
         }
         c.txq.extend(data.iter().copied());
         self.flush_channel(id)

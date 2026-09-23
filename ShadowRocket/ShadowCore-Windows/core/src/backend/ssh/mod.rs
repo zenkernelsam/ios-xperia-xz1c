@@ -70,11 +70,17 @@ impl SshBackend {
         // passphrase for an encrypted key and the password-auth credential.
         let mut key = None;
         if !self.srv.path.is_empty() {
-            if let Ok(data) = std::fs::read(&self.srv.path) {
-                if let Ok(k) = keys::parse_private_key(&data, self.srv.password.as_bytes()) {
-                    key = Some(k);
-                }
-            }
+            // `libssh_prepare_identity` — a configured identity that is not
+            // available or yields no data is `closeWithReason:@"identity
+            // file invalid"`, not a password-auth fallback.
+            let data = std::fs::read(&self.srv.path).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "identity file invalid")
+            })?;
+            key = Some(
+                keys::parse_private_key(&data, self.srv.password.as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "identity file invalid")
+                })?,
+            );
         }
 
         let mut s = session::Session::new(

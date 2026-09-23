@@ -238,7 +238,7 @@ impl Shake {
                 }
                 3 => {
                     if ctx.user.is_empty() || ctx.password.is_empty() {
-                        return Err(refused("chap requires user+password".into()));
+                        return Err(refused("require user pass".into()));
                     }
                     self.state = 7;
                     return Ok(Step::Write(chap_req(&ctx.user)));
@@ -248,14 +248,14 @@ impl Shake {
             // userpass reply: sub-neg version
             2 => {
                 if b != 1 {
-                    return Err(refused("invalid user/password".into()));
+                    return Err(refused("invalid user or password".into()));
                 }
                 self.state = 3;
             }
             // userpass reply: status
             3 => {
                 if b != 0 {
-                    return Err(refused("userpass auth failed".into()));
+                    return Err(refused("invalid status and connection must be closed".into()));
                 }
                 self.state = 4;
                 return Ok(Step::Write(request(
@@ -273,14 +273,14 @@ impl Shake {
             // request reply: rep code
             5 => {
                 if b != 0 {
-                    return Err(refused(format!("connect refused: {}", rep_str(b))));
+                    return Err(refused(format!("invalid status => {} => {}", b, rep_str(b))));
                 }
                 self.state = 6;
             }
             // request reply: rsv
             6 => {
                 if b != 0 {
-                    return Err(invalid("invalid rsv"));
+                    return Err(invalid("invalid rsv value"));
                 }
                 self.state = 0xF;
             }
@@ -294,7 +294,7 @@ impl Shake {
             // CHAP reply: attribute count
             8 => {
                 if b == 0 {
-                    return Err(refused("chap closed".into()));
+                    return Err(refused("invalid status and connection must be closed".into()));
                 }
                 self.natt = b;
                 self.state = 9;
@@ -332,7 +332,7 @@ impl Shake {
                     // att 0: status byte — 0 ends CHAP and sends the request.
                     0 => {
                         if b != 0 {
-                            return Err(refused("chap auth failed".into()));
+                            return Err(refused("chap error auth".into()));
                         }
                         self.state = 4;
                         return Ok(Step::Write(request(
@@ -343,7 +343,7 @@ impl Shake {
                     // att 0x11: algorithms — last byte must be 0x85 (HMAC-MD5).
                     0x11 => {
                         if b != 0x85 {
-                            return Err(refused("chap algorithm not supported".into()));
+                            return Err(refused("chap not supported".into()));
                         }
                         self.state = 9;
                     }
@@ -365,7 +365,7 @@ impl Shake {
                     3 => {
                         if ctx.assoc {
                             // Datagram replies must carry a literal address.
-                            return Err(invalid("domain address in datagram"));
+                            return Err(invalid("address type error => domain address"));
                         }
                         self.state = 0x13;
                     }
@@ -594,14 +594,25 @@ impl Datagrams for SocksUdp {
         let mut pkt = vec![0u8; buf.len() + 24];
         let n = self.udp.recv(&mut pkt)?;
         pkt.truncate(n);
-        if pkt.len() < 4 || pkt[..3] != [0, 0, 0] {
-            return Err(invalid("bad udp head"));
+        // `parseBuffer` datagram head — rsv0/rsv1/frag are checked
+        // byte-wise in the binary.
+        if pkt.len() < 4 {
+            return Err(invalid("invalid udp rsv0"));
+        }
+        if pkt[0] != 0 {
+            return Err(invalid("invalid udp rsv0"));
+        }
+        if pkt[1] != 0 {
+            return Err(invalid("invalid udp rsv1"));
+        }
+        if pkt[2] != 0 {
+            return Err(invalid("invalid udp frag"));
         }
         let Some((_h, _p, atyp, used)) = decode_addr(&pkt[3..]) else {
-            return Err(invalid("bad udp address"));
+            return Err(invalid("invalid address type"));
         };
         if atyp == 3 {
-            return Err(invalid("domain address in datagram"));
+            return Err(invalid("address type error => domain address"));
         }
         let payload = &pkt[3 + used..];
         let n = payload.len().min(buf.len());

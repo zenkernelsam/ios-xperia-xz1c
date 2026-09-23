@@ -525,16 +525,25 @@ impl Client {
     }
 
     /// Mux helpers — `DLWSudokuSession`'s open/data/close/reset writes.
+    /// `writePayload:` names the frame-encode step per ftype; the seal step
+    /// is `writeMuxPlaintext:tag:` → "sudoku mux encrypt failed".
     pub fn send_mux_frame(&mut self, ftype: u8, sid: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
-        let frame = mux::write_frame(ftype, sid, payload)
-            .ok_or_else(|| err("sudoku: mux frame build failed"))?;
+        let what = match ftype {
+            mux::FTYPE_OPEN => "encode sudoku mux target failed",
+            mux::FTYPE_CLOSE => "encode sudoku mux close failed",
+            mux::FTYPE_RESET => "encode sudoku mux reset failed",
+            _ => "encode sudoku mux data failed",
+        };
+        let frame = mux::write_frame(ftype, sid, payload).ok_or_else(|| err(what))?;
         self.encrypt(&frame)
+            .map_err(|_| err("sudoku mux encrypt failed"))
     }
 
     pub fn send_mux_data(&mut self, sid: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
-        let frames =
-            mux::write_data(sid, payload).ok_or_else(|| err("sudoku: mux data build failed"))?;
+        let frames = mux::write_data(sid, payload)
+            .ok_or_else(|| err("encode sudoku mux data failed"))?;
         self.encrypt(&frames)
+            .map_err(|_| err("sudoku mux encrypt failed"))
     }
 }
 

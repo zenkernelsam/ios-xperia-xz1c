@@ -633,7 +633,10 @@ impl Session {
                 quic::transport_config(cfg.keepalive, &cfg.cc),
             )?
         };
-        q.wait_connected(quic::HANDSHAKE_TIMEOUT)?;
+        // `flags & 0x100` without a read error → `closeWithReason:@"handshake
+        // failed"` (doReceiveDataWithSocket).
+        q.wait_connected(quic::HANDSHAKE_TIMEOUT)
+            .map_err(|_| invalid("handshake failed"))?;
         let mut s = Session {
             q,
             v2: cfg.v2,

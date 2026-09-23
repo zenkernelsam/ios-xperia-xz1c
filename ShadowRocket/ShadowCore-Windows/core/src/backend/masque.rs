@@ -815,10 +815,16 @@ impl H3Dev {
     /// `setupSessionOnQueue` + `startMasqueSessionWithLocalAddress` —
     /// QUIC connect, H3 bootstrap, CONNECT, route advertisement.
     fn establish(cfg: &MasqueCfg) -> io::Result<H3Dev> {
-        let remote = resolve(&cfg.host, cfg.port)?;
+        // `setupSessionOnQueue` — `isValidSockaddrData:` gates the server
+        // address before the session is created.
+        let remote = resolve(&cfg.host, cfg.port)
+            .map_err(|_| invalid("invalid server address"))?;
         let tls = rustls_config(cfg, b"h3")?;
         let transport = quic::transport_config(cfg.keepalive_s, cfg.cc);
-        let mut q = Quic::new(remote, &cfg.sni, Arc::new(tls), transport)?;
+        // `masque_session_create` failure → closeWithReason:@"failed to
+        // create session" (relay socket + ngtcp2 session alloc).
+        let mut q = Quic::new(remote, &cfg.sni, Arc::new(tls), transport)
+            .map_err(|_| invalid("failed to create session"))?;
         q.wait_connected(quic::HANDSHAKE_TIMEOUT)?;
         let mut d = H3Dev {
             q,
@@ -921,7 +927,14 @@ impl H3Dev {
             return Ok(());
         }
         if let Err(e) = self.q.pump() {
-            self.dead = Some(format!("masque quic: {e}"));
+            // A raw OS error is the relay UDP socket dying —
+            // `relaySocketDidClose` → closeWithReason:@"relay socket
+            // closed"; QUIC-engine errors keep their detail.
+            self.dead = Some(if e.raw_os_error().is_some() {
+                "relay socket closed".into()
+            } else {
+                format!("masque quic: {e}")
+            });
             return Ok(());
         }
         if let Some(l) = self.q.lost() {

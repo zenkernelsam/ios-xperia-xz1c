@@ -618,7 +618,7 @@ impl Cipher {
     fn seal(&self, nonce: &[u8; NONCE_LEN], pt: &[u8]) -> io::Result<Vec<u8>> {
         self.aead
             .encrypt(&XNonce::try_from(&nonce[..]).expect("24-byte nonce"), pt)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "mieru encrypt failed"))
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "xchacha20 encrypt failed"))
     }
 
     /// `decryptBytes:length:advanceState:error:` — `commit=false` is the TCP
@@ -661,17 +661,29 @@ impl Cipher {
             n.copy_from_slice(&wire[..NONCE_LEN]);
             (n, &wire[NONCE_LEN..])
         };
+        if body.len() < TAG_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid mieru decrypt parameters",
+            ));
+        }
         self.aead
             .decrypt(&XNonce::try_from(&nonce[..]).expect("24-byte nonce"), body)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "mieru decrypt failed"))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xchacha20 decrypt failed"))
     }
 
     /// `decrypt:nonce:` — explicit-nonce open (UDP payload under the wire's
     /// own nonce).
     fn decrypt_with(&self, nonce: &[u8; NONCE_LEN], ct: &[u8]) -> io::Result<Vec<u8>> {
+        if ct.len() < TAG_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid mieru decrypt parameters",
+            ));
+        }
         self.aead
             .decrypt(&XNonce::try_from(&nonce[..]).expect("24-byte nonce"), ct)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "mieru decrypt failed"))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xchacha20 decrypt failed"))
     }
 
     /// `expectedMetadataLength` — 72 while the implicit nonce is not yet
@@ -1288,6 +1300,13 @@ impl Session {
                 self.serialize(&OutSeg {
                     meta,
                     payload: p.payload.clone(),
+                })
+                .map_err(|_| {
+                    self.dead = Some("mieru udp retransmit serialize failed".into());
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "mieru udp retransmit serialize failed",
+                    )
                 })?
             };
             {
@@ -1312,7 +1331,10 @@ impl Session {
             }
             // Peek at the metadata without committing the implicit nonce.
             let wire = self.in_buf[self.in_off..self.in_off + meta_len].to_vec();
-            let plain = self.recv_c.decrypt(&wire, false)?;
+            let plain = self.recv_c.decrypt(&wire, false).map_err(|_| {
+                self.dead = Some("mieru decrypt metadata failed".into());
+                io::Error::new(io::ErrorKind::InvalidData, "mieru decrypt metadata failed")
+            })?;
             let mut m32 = [0u8; META_LEN];
             if plain.len() != META_LEN {
                 return Err(io::Error::new(
@@ -1335,12 +1357,18 @@ impl Session {
             }
             // Commit the metadata decrypt, then the payload decrypt (next
             // implicit nonce each call — same as the sender).
-            let plain = self.recv_c.decrypt(&wire, true)?;
+            let plain = self.recv_c.decrypt(&wire, true).map_err(|_| {
+                self.dead = Some("mieru decrypt metadata failed".into());
+                io::Error::new(io::ErrorKind::InvalidData, "mieru decrypt metadata failed")
+            })?;
             debug_assert_eq!(plain.len(), META_LEN);
             let payload = if meta.payload_len > 0 {
                 let start = self.in_off + meta_len + meta.prefix as usize;
                 let ct = self.in_buf[start..start + payload_ct].to_vec();
-                self.recv_c.decrypt(&ct, true)?
+                self.recv_c.decrypt(&ct, true).map_err(|_| {
+                    self.dead = Some("mieru decrypt payload failed".into());
+                    io::Error::new(io::ErrorKind::InvalidData, "mieru decrypt payload failed")
+                })?
             } else {
                 Vec::new()
             };
@@ -1446,7 +1474,12 @@ impl Inner {
                 self.flush_pending()
             }
             Io::Udp(u) => {
-                let _ = u.send(wire)?;
+                u.send(wire).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("mieru udp send error => {e}"),
+                    )
+                })?;
                 Ok(())
             }
         }
@@ -1476,7 +1509,12 @@ impl Inner {
         while let Some(seg) = self.sess.wq.pop_front() {
             let wire = self.sess.serialize(&seg)?;
             if let Io::Udp(u) = &self.io {
-                let _ = u.send(&wire)?;
+                u.send(&wire).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("mieru udp send error => {e}"),
+                    )
+                })?;
                 // `sendUdpPacket:` — ackable segments join send_buf.
                 if Session::ackable(seg.meta.ty) {
                     let p = Pending {
@@ -1535,7 +1573,10 @@ impl Inner {
         self.sess.retransmit(&mut |wire| {
             if let Io::Udp(u) = &self.io {
                 if let Err(e) = u.send(wire) {
-                    send_err = Some(e);
+                    send_err = Some(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("mieru udp send error => {e}"),
+                    ));
                 }
             }
             Ok(())
@@ -1564,12 +1605,26 @@ impl Inner {
                 let mut tmp = [0u8; 65535];
                 loop {
                     match u.recv(&mut tmp) {
+                        Ok(0) => {
+                            self.sess.dead = Some("mieru udp receive eof".into());
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "mieru udp receive eof",
+                            ));
+                        }
                         Ok(n) => {
                             let d = tmp[..n].to_vec();
                             self.sess.parse_udp(&d)?;
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            self.sess.dead =
+                                Some(format!("mieru udp recv error => {e}"));
+                            return Err(io::Error::new(
+                                io::ErrorKind::Other,
+                                format!("mieru udp recv error => {e}"),
+                            ));
+                        }
                     }
                 }
             }

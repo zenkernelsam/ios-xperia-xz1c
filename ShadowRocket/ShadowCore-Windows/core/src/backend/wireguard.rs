@@ -980,7 +980,8 @@ struct WgDevice {
     /// Decrypted IP packets waiting for the stack to take them.
     rxq: VecDeque<Vec<u8>>,
     /// UDP socket became unusable (ICMP error, close) — fail fast.
-    dead: bool,
+    /// `closeWithReason:`'s string once the session is dead.
+    dead: Option<&'static str>,
 }
 
 impl WgDevice {
@@ -1014,11 +1015,13 @@ impl WgDevice {
             awg: cfg.awg.clone(),
             dns_servers: cfg.dns.clone(),
             rxq: VecDeque::new(),
-            dead: false,
+            dead: None,
         };
         // `sendHandshakePacket` → `wireguard_force_handshake`: the tunnel
         // always opens with an initiation instead of waiting for first data.
-        dev.force_handshake();
+        // A send failure here is the binary's "wireguard handshake error".
+        dev.force_handshake()
+            .map_err(|_| invalid("wireguard handshake error"))?;
         Ok(dev)
     }
 
@@ -1026,21 +1029,35 @@ impl WgDevice {
     /// AWG branch replaces reserved/wgobfs entirely (`if (self->awg)…else`);
     /// otherwise `reserved` stamp into bytes 1..4, then the `wgobfs`
     /// pad/scramble (which may elect to drop a keepalive), then the UDP send.
-    fn wire_send(&mut self, pkt: &[u8]) {
+    /// Failures are the binary's `closeWithReason:` strings verbatim.
+    fn wire_send(&mut self, pkt: &[u8]) -> io::Result<()> {
+        // `a4 >= 0x801` → "send output oversized".
+        if pkt.len() > 0x800 {
+            self.dead = Some("send output oversized");
+            return Err(invalid("send output oversized"));
+        }
         if let Some(awg) = &mut self.awg {
-            for d in awg.wrap(pkt) {
+            let ds = awg.wrap(pkt);
+            // `obfsBuffer:` returning negative (capacity guard or bad type)
+            // is "obfs output oversized" — a close, not a drop.
+            if ds.is_empty() {
+                self.dead = Some("obfs output oversized");
+                return Err(invalid("obfs output oversized"));
+            }
+            for d in ds {
                 if self.sock.send(&d).is_err() {
-                    self.dead = true;
-                    return;
+                    self.dead = Some("write error");
+                    return Err(invalid("write error"));
                 }
             }
-            return;
+            return Ok(());
         }
         if self.reserved.is_none() && self.wgobfs.is_none() {
             if self.sock.send(pkt).is_err() {
-                self.dead = true;
+                self.dead = Some("write error");
+                return Err(invalid("write error"));
             }
-            return;
+            return Ok(());
         }
         let mut buf = pkt.to_vec();
         if let Some(r) = self.reserved {
@@ -1052,55 +1069,72 @@ impl WgDevice {
         }
         if let Some(w) = &self.wgobfs {
             if !w.obfs(&mut buf) {
-                return; // keepalive lottery loss — silently dropped
+                return Ok(()); // keepalive lottery loss — silently dropped
             }
         }
-        if self.sock.send(&buf).is_err() {
-            self.dead = true;
+        // Post-obfs the binary caps at 0x821: over → "obfs output oversized".
+        if buf.len() >= 0x821 {
+            self.dead = Some("obfs output oversized");
+            return Err(invalid("obfs output oversized"));
         }
+        if self.sock.send(&buf).is_err() {
+            self.dead = Some("write error");
+            return Err(invalid("write error"));
+        }
+        Ok(())
     }
 
     /// `sendHandshakePacket` — emit an initiation even with nothing queued.
-    fn force_handshake(&mut self) {
+    fn force_handshake(&mut self) -> io::Result<()> {
         let mut out = [0u8; WG_BUF];
         if let TunnResult::WriteToNetwork(pkt) =
             self.tunn.format_handshake_initiation(&mut out, false)
         {
             let n = pkt.len();
-            self.wire_send(&mut out[..n]);
+            self.wire_send(&out[..n])?;
         }
+        Ok(())
     }
 
     /// Fold one `TunnResult` into the wire/queue sides. Returns true when the
     /// engine produced output and may have more.
-    fn handle_result(&mut self, res: TunnResult<'_>) -> bool {
+    fn handle_result(&mut self, res: TunnResult<'_>) -> io::Result<bool> {
         match res {
-            TunnResult::Done | TunnResult::Err(_) => false,
+            TunnResult::Done | TunnResult::Err(_) => Ok(false),
             TunnResult::WriteToNetwork(pkt) => {
-                self.wire_send(pkt);
-                true
+                self.wire_send(pkt)?;
+                Ok(true)
             }
             TunnResult::WriteToTunnelV4(pkt, _) | TunnResult::WriteToTunnelV6(pkt, _) => {
                 self.rxq.push_back(pkt.to_vec());
-                true
+                Ok(true)
             }
         }
     }
 
     /// Run the engine: queued-packet drain then the timer pass — this is the
-    /// binary's `tickTimer`/`sendTickPacket` folded into the poll path.
-    fn pump(&mut self) {
+    /// binary's `tickTimer`/`sendTickPacket` folded into the poll path. A
+    /// timer-pass failure is its "tick error".
+    fn pump(&mut self) -> io::Result<()> {
         let mut out = [0u8; WG_BUF];
         loop {
             // decapsulate with an empty datagram drains boringtun's internal
             // queue (packets that waited on the handshake completing).
             let res = self.tunn.decapsulate(None, &[], &mut out);
-            if !self.handle_result(res) {
+            if !self.handle_result(res)? {
                 break;
             }
         }
         let res = self.tunn.update_timers(&mut out);
-        self.handle_result(res);
+        // `sendTickPacket`: the tick itself failing → "tick error"; its
+        // output still travels `sendSocketBuffer:` so write/oversize keeps
+        // those reasons.
+        if let TunnResult::Err(_) = res {
+            self.dead = Some("tick error");
+            return Err(invalid("tick error"));
+        }
+        self.handle_result(res)?;
+        Ok(())
     }
 
     /// The descriptor a poll loop waits on — the relay socket.
@@ -1119,11 +1153,8 @@ impl TunDevice for WgDevice {
     }
 
     fn recv_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        if self.dead {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "wireguard: transport dead",
-            ));
+        if let Some(r) = self.dead {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, r));
         }
         let mut inb = [0u8; WG_BUF];
         let mut out = [0u8; WG_BUF];
@@ -1134,14 +1165,18 @@ impl TunDevice for WgDevice {
                 return Ok(n);
             }
             // Timers + the queued-packet drain.
-            self.pump();
+            self.pump()?;
             if let Some(p) = self.rxq.pop_front() {
                 let n = p.len().min(dst.len());
                 dst[..n].copy_from_slice(&p[..n]);
                 return Ok(n);
             }
             match self.sock.recv(&mut inb) {
-                Ok(0) => return Ok(0),
+                // `relaySocketDidClose` → `closeWithReason:@"receive eof"`.
+                Ok(0) => {
+                    self.dead = Some("receive eof");
+                    return Ok(0);
+                }
                 Ok(n) => {
                     // `doReadData:` — AWG `deobfsBuffer:` replaces the whole
                     // reserved/wgobfs path; otherwise wgobfs de-scrambles
@@ -1159,7 +1194,7 @@ impl TunDevice for WgDevice {
                             res,
                             TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..)
                         );
-                        self.handle_result(res);
+                        self.handle_result(res)?;
                         if produced && idx == 3 {
                             self.awg.as_mut().unwrap().bump_window(n as u64);
                         }
@@ -1178,13 +1213,15 @@ impl TunDevice for WgDevice {
                         inb[3] = 0;
                     }
                     let res = self.tunn.decapsulate(None, &inb[..n], &mut out);
-                    self.handle_result(res);
+                    self.handle_result(res)?;
                     // A handshake answer can unblock the queue — loop to the
                     // pump/drain head so a decrypted packet is returned now.
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
                 Err(e) => {
-                    self.dead = true;
+                    // Relay socket failure → `relaySocketDidClose` →
+                    // `closeWithReason:@"receive eof"`.
+                    self.dead = Some("receive eof");
                     return Err(e);
                 }
             }
@@ -1192,17 +1229,14 @@ impl TunDevice for WgDevice {
     }
 
     fn send(&mut self, pkt: &[u8]) -> io::Result<()> {
-        if self.dead {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "wireguard: transport dead",
-            ));
+        if let Some(r) = self.dead {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, r));
         }
         let mut out = [0u8; WG_BUF];
         // No session yet: boringtun queues the packet internally and the
         // result is the handshake initiation — `send` still has to ship it.
         if let TunnResult::WriteToNetwork(p) = self.tunn.encapsulate(pkt, &mut out) {
-            self.wire_send(p);
+            self.wire_send(p)?;
         }
         Ok(())
     }
@@ -1232,9 +1266,10 @@ impl Inner {
 
     /// `handleIncomingIPPacket…` + `sendRawPacket:` in one pass — pump the
     /// engine and the stack until both go quiet.
-    fn pump(&mut self) {
-        self.net.dev_mut().pump();
+    fn pump(&mut self) -> io::Result<()> {
+        self.net.dev_mut().pump()?;
         while self.net.poll() {}
+        Ok(())
     }
 
     /// `lookup:` → in-tunnel DNS. The binary pushes the query as an IP packet
@@ -1257,7 +1292,7 @@ impl Inner {
             .map_err(|_| invalid(format!("wireguard: dns query rejected for {host}")))?;
         let deadline = StdInstant::now() + DNS_TIMEOUT;
         let out = loop {
-            self.pump();
+            self.pump()?;
             match self.net.dns(sh).get_query_result(qh) {
                 Ok(addrs) => break addrs.first().map(|a| (*a).into()),
                 Err(GetQueryResultError::Pending) => {
@@ -1285,7 +1320,7 @@ impl WireGuardBackend {
     fn session(&self) -> io::Result<Arc<Mutex<Inner>>> {
         let mut slot = self.inner.lock().expect("wireguard session slot");
         if let Some(inner) = slot.as_ref() {
-            if !inner.lock().expect("wireguard inner").net.dev_mut().dead {
+            if inner.lock().expect("wireguard inner").net.dev_mut().dead.is_none() {
                 return Ok(inner.clone());
             }
             // Dead transport — rebuild the tunnel like `connect` does after
@@ -1307,7 +1342,7 @@ impl WireGuardBackend {
         loop {
             {
                 let mut g = inner.lock().expect("wireguard inner");
-                g.pump();
+                g.pump()?;
                 let s = g.net.tcp(handle);
                 match s.state() {
                     tcp::State::Established => return Ok(()),
@@ -1319,11 +1354,8 @@ impl WireGuardBackend {
                     }
                     _ => {}
                 }
-                if g.net.dev_mut().dead {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "wireguard: transport dead",
-                    ));
+                if let Some(r) = g.net.dev_mut().dead {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, r));
                 }
             }
             if StdInstant::now() >= deadline {
@@ -1390,7 +1422,7 @@ impl Backend for WireGuardBackend {
             (handle, IpEndpoint::new(IpAddress::from(ip), port))
         };
         // Flush the handshake so the first datagram does not wait behind it.
-        inner.lock().expect("wireguard inner").pump();
+        inner.lock().expect("wireguard inner").pump()?;
         Ok(Box::new(WgUdp { inner, handle, dst }))
     }
 }
@@ -1412,7 +1444,7 @@ impl WgStream {
 impl Read for WgStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut g = self.inner();
-        g.pump();
+        g.pump()?;
         let s = g.net.tcp(self.handle);
         if !s.may_recv() {
             // Remote FIN fully consumed → clean EOF, like `lwipTcpDidClose`.
@@ -1430,7 +1462,7 @@ impl Read for WgStream {
 impl Write for WgStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut g = self.inner();
-        g.pump();
+        g.pump()?;
         let s = g.net.tcp(self.handle);
         if !s.may_send() {
             return Err(io::Error::new(
@@ -1447,14 +1479,13 @@ impl Write for WgStream {
         if n == 0 && !buf.is_empty() {
             return Err(would_block());
         }
-        g.pump();
+        g.pump()?;
         Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         let mut g = self.inner();
-        g.pump();
-        Ok(())
+        g.pump()
     }
 }
 
@@ -1466,8 +1497,7 @@ impl Stream for WgStream {
     fn shutdown_write(&self) -> io::Result<()> {
         let mut g = self.inner();
         g.net.tcp(self.handle).close();
-        g.pump();
-        Ok(())
+        g.pump()
     }
 
     fn set_nonblocking(&self, _on: bool) -> io::Result<()> {
@@ -1493,7 +1523,7 @@ impl Drop for WgStream {
         let mut g = self.inner();
         g.net.tcp(self.handle).abort();
         g.net.remove(self.handle);
-        g.pump();
+        let _ = g.pump();
     }
 }
 
@@ -1508,17 +1538,16 @@ struct WgUdp {
 impl Datagrams for WgUdp {
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
         let mut g = self.inner.lock().expect("wireguard inner");
-        g.pump();
+        g.pump()?;
         let s = g.net.udp(self.handle);
         s.send_slice(data, UdpMetadata::from(self.dst))
             .map_err(|_| invalid("wireguard: udp send rejected"))?;
-        g.pump();
-        Ok(())
+        g.pump()
     }
 
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut g = self.inner.lock().expect("wireguard inner");
-        g.pump();
+        g.pump()?;
         let s = g.net.udp(self.handle);
         loop {
             match s.recv_slice(buf) {
@@ -1544,7 +1573,7 @@ impl Drop for WgUdp {
     fn drop(&mut self) {
         let mut g = self.inner.lock().expect("wireguard inner");
         g.net.remove(self.handle);
-        g.pump();
+        let _ = g.pump();
     }
 }
 

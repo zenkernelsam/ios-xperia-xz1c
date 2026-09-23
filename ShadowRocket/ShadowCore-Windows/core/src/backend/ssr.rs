@@ -194,11 +194,14 @@ fn encrypt_buf(w: &mut SsrWrite, data: &[u8]) -> io::Result<()> {
         .unwrap()
         .proto
         .pre_encrypt(data)
-        .map_err(invalid)?;
+        .map_err(|e| invalid(format!("ssr client pre encrypt error => {e}")))?;
     if wire.is_empty() {
         return Ok(());
     }
-    let wire = w.enc.encrypt(&wire).map_err(invalid)?;
+    let wire = w
+        .enc
+        .encrypt(&wire)
+        .map_err(|e| invalid(format!("ssr client encrypt error => {e}")))?;
     if wire.is_empty() {
         return Ok(());
     }
@@ -208,7 +211,7 @@ fn encrypt_buf(w: &mut SsrWrite, data: &[u8]) -> io::Result<()> {
         .unwrap()
         .obfs
         .encode(&wire)
-        .map_err(invalid)?;
+        .map_err(|e| invalid(format!("ssr client encode error => {e}")))?;
     w.out.extend_from_slice(&wire);
     Ok(())
 }
@@ -244,12 +247,18 @@ fn decrypt_buf<W: Write + ?Sized>(
         return Ok(true);
     }
     let mut sh = r.shared.lock().unwrap();
-    let (decoded, sendback) = sh.obfs.decode(&r.wire).map_err(invalid)?;
+    let (decoded, sendback) = sh
+        .obfs
+        .decode(&r.wire)
+        .map_err(|e| invalid(format!("ssr client decode error => {e}")))?;
     r.wire.clear();
     if sendback {
         // `client_encode(&[])` second flight — queued onto the write side
         // exactly like the delegate's `writeProxyWithData:startWriting:0`.
-        let extra = sh.obfs.encode(&[]).map_err(invalid)?;
+        let extra = sh
+            .obfs
+            .encode(&[])
+            .map_err(|e| invalid(format!("ssr client encode error => {e}")))?;
         drop(sh);
         w.out.extend_from_slice(&extra);
         write_pending(tcp, &mut w.out, &mut w.out_off)?;
@@ -258,11 +267,17 @@ fn decrypt_buf<W: Write + ?Sized>(
     if decoded.is_empty() {
         return Ok(true);
     }
-    let plain = r.dec.decrypt(&decoded).map_err(invalid)?;
+    let plain = r
+        .dec
+        .decrypt(&decoded)
+        .map_err(|e| invalid(format!("ssr client decrypt error => {e}")))?;
     if plain.is_empty() {
         return Ok(true);
     }
-    let plain = sh.proto.post_decrypt(&plain).map_err(invalid)?;
+    let plain = sh
+        .proto
+        .post_decrypt(&plain)
+        .map_err(|e| invalid(format!("ssr client post decrypt error => {e}")))?;
     drop(sh);
     r.plain.extend_from_slice(&plain);
     Ok(true)
