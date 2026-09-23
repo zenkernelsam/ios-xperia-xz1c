@@ -33,6 +33,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math/big"
 	"net"
@@ -2227,6 +2228,8 @@ func main() {
 	snellVersion := 4
 	snellPSK := "snell-psk"
 	snellMode := "shaped"
+	vmessQuic := false
+	vmessUUID := ""
 	snellReuse := false
 	snellObfs := ""
 	snellUDP := false
@@ -2380,6 +2383,15 @@ func main() {
 			args = args[1:]
 		case "-snell-reuse":
 			snellReuse = true
+		case "-vmess-quic":
+			vmessQuic = true
+		case "-vmess-uuid":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-vmess-uuid needs a value")
+				os.Exit(2)
+			}
+			vmessUUID = args[1]
+			args = args[1:]
 		case "-snell-obfs":
 			if len(args) < 2 {
 				fmt.Fprintln(os.Stderr, "-snell-obfs needs a value")
@@ -2689,6 +2701,13 @@ func main() {
 	}
 	if http2mode {
 		if err := serveHttp2(args[0]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if vmessQuic {
+		if err := serveVmessQuic(args[0], vmessUUID, tlsCertPath); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -4635,6 +4654,269 @@ func serveSnell(port string, psk string, ver int, mode string, reuse bool, tlsCe
 			go snell3Handle(conn, evpBytesToKey(psk, keyLen))
 		}
 	}
+}
+
+// --- vmess over single-QUIC (DLWQuicSocket for the Vmess class) -----------
+//
+// The client runs `isSingleQuic`: one QUIC conn, one bidi stream, and the
+// vmess AEAD head + `none`-security `[len:2][plain]` body frames on it —
+// `sub_1001D1FBC` forces security=0 when the settings carry transport=2, and
+// `sub_1001D19E0`'s `!settings[115]` gate keeps the SHAKE length masker off.
+
+func vmessSha256(d []byte) []byte { s := sha256.Sum256(d); return s[:] }
+
+// vmessMac is the `Hashing::Mac` level: HMAC keyed by k whose inner hash is
+// the previous level — the recursive chain `kdf` builds.
+func vmessMac(k []byte, inner func([]byte) []byte) func([]byte) []byte {
+	return func(data []byte) []byte {
+		var kk [64]byte
+		if len(k) > 64 {
+			copy(kk[:32], inner(k))
+		} else {
+			copy(kk[:], k)
+		}
+		var ipad, opad [64]byte
+		for i := 0; i < 64; i++ {
+			ipad[i] = 0x36 ^ kk[i]
+			opad[i] = 0x5c ^ kk[i]
+		}
+		ih := inner(append(ipad[:], data...))
+		return inner(append(opad[:], ih...))
+	}
+}
+
+func vmessKdf(key []byte, path ...[]byte) []byte {
+	inner := vmessMac([]byte("VMess AEAD KDF"), vmessSha256)
+	for _, p := range path {
+		inner = vmessMac(p, inner)
+	}
+	return inner(key)
+}
+
+func vmessKdf16(key []byte, path ...[]byte) []byte { return vmessKdf(key, path...)[:16] }
+
+func vmessGcm(key []byte) (cipher.AEAD, error) {
+	b, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(b)
+}
+
+func fnv1a(data []byte) uint32 {
+	h := uint32(0x811c9dc5)
+	for _, b := range data {
+		h ^= uint32(b)
+		h *= 0x01000193
+	}
+	return h
+}
+
+// serveVmessQuic listens for `obfs=quic` vmess conns. `tlsCertPath` gets the
+// self-signed DER so the client can pin it.
+func serveVmessQuic(port string, uuidStr string, tlsCertPath string) error {
+	uuidBytes, err := parseUUID(uuidStr)
+	if err != nil {
+		return err
+	}
+	cert, der, err := selfSignedCert("vmess-quic.test")
+	if err != nil {
+		return err
+	}
+	if tlsCertPath != "" {
+		if err := os.WriteFile(tlsCertPath, der, 0o600); err != nil {
+			return err
+		}
+	}
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: mustPort(port)})
+	if err != nil {
+		return err
+	}
+	qln, err := quic.ListenEarly(udp, &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"hq-29", "h2"},
+	}, &quic.Config{})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("listening %s vmess obfs=quic (cert vmess-quic.test)\n", udp.LocalAddr())
+	ctx := context.Background()
+	for {
+		conn, err := qln.Accept(ctx)
+		if err != nil {
+			return err
+		}
+		go func() {
+			str, err := conn.AcceptStream(ctx)
+			if err != nil {
+				conn.CloseWithError(0, "")
+				return
+			}
+			vmessQuicHandle(&quicStreamConn{Stream: str, conn: conn}, uuidBytes)
+		}()
+	}
+}
+
+func vmessQuicHandle(c net.Conn, uuid [16]byte) error {
+	defer c.Close()
+	ck := md5.Sum(append(append([]byte{}, uuid[:]...), []byte("c48619fe-8f02-49e0-b9e9-edf763e17e21")...))
+	cmdKey := ck[:]
+
+	// auth id — one AES-128-ECB block; the plaintext ends in a CRC32 over the
+	// timestamp+random prefix, which is how a wrong uuid is told apart.
+	auth := make([]byte, 16)
+	if _, err := io.ReadFull(c, auth); err != nil {
+		return err
+	}
+	ak, _ := aes.NewCipher(vmessKdf16(cmdKey, []byte("AES Auth ID Encryption")))
+	plain := make([]byte, 16)
+	ak.Decrypt(plain, auth)
+	if crc32.ChecksumIEEE(plain[:12]) != binary.BigEndian.Uint32(plain[12:16]) {
+		return fmt.Errorf("vmess-quic: auth id CRC mismatch (unknown user)")
+	}
+
+	// sealed length, then the nonce, then the sealed head.
+	sl := make([]byte, 18)
+	if _, err := io.ReadFull(c, sl); err != nil {
+		return err
+	}
+	nonce := make([]byte, 8)
+	if _, err := io.ReadFull(c, nonce); err != nil {
+		return err
+	}
+	lg, err := vmessGcm(vmessKdf16(cmdKey, []byte("VMess Header AEAD Key_Length"), auth, nonce))
+	if err != nil {
+		return err
+	}
+	lb, err := lg.Open(nil, vmessKdf(cmdKey, []byte("VMess Header AEAD Nonce_Length"), auth, nonce)[:12], sl, auth)
+	if err != nil {
+		return fmt.Errorf("vmess-quic: length seal: %w", err)
+	}
+	headLen := int(binary.BigEndian.Uint16(lb))
+	sh := make([]byte, headLen+16)
+	if _, err := io.ReadFull(c, sh); err != nil {
+		return err
+	}
+	hg, err := vmessGcm(vmessKdf16(cmdKey, []byte("VMess Header AEAD Key"), auth, nonce))
+	if err != nil {
+		return err
+	}
+	head, err := hg.Open(nil, vmessKdf(cmdKey, []byte("VMess Header AEAD Nonce"), auth, nonce)[:12], sh, auth)
+	if err != nil {
+		return fmt.Errorf("vmess-quic: head seal: %w", err)
+	}
+	if len(head) < 41 || fnv1a(head[:len(head)-4]) != binary.BigEndian.Uint32(head[len(head)-4:]) {
+		return fmt.Errorf("vmess-quic: head checksum failed")
+	}
+	bodyIV := head[1:17]
+	bodyKey := head[17:33]
+	respAuth := head[33]
+	padLen := int(head[35]) >> 4
+	cmd := head[37]
+	pos := 38
+	port := binary.BigEndian.Uint16(head[pos : pos+2])
+	pos += 2
+	var host string
+	switch head[pos] {
+	case 1:
+		pos++
+		host = net.IP(head[pos : pos+4]).String()
+		pos += 4
+	case 2:
+		pos++
+		dl := int(head[pos])
+		pos++
+		host = string(head[pos : pos+dl])
+		pos += dl
+	case 3:
+		pos++
+		host = net.IP(head[pos : pos+16]).String()
+		pos += 16
+	default:
+		return fmt.Errorf("vmess-quic: bad atyp %x", head[pos])
+	}
+	pos += padLen
+	fmt.Printf("vmess-quic connect %s:%d cmd=%d\n", host, port, cmd)
+
+	// Response: len record + 4-byte head, keyed on sha256(body_key/iv).
+	respKey := sha256.Sum256(bodyKey)
+	respIv := sha256.Sum256(bodyIV)
+	rk := respKey[:16]
+	ri := respIv[:16]
+	lg2, _ := vmessGcm(vmessKdf16(rk, []byte("AEAD Resp Header Len Key")))
+	lr := lg2.Seal(nil, vmessKdf(ri, []byte("AEAD Resp Header Len IV"))[:12], []byte{0, 4}, nil)
+	hg2, _ := vmessGcm(vmessKdf16(rk, []byte("AEAD Resp Header Key")))
+	hr := hg2.Seal(nil, vmessKdf(ri, []byte("AEAD Resp Header IV"))[:12], []byte{respAuth, 0, 0, 0}, nil)
+	if _, err := c.Write(append(lr, hr...)); err != nil {
+		return err
+	}
+
+	up, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))), 10*time.Second)
+	if err != nil {
+		return fmt.Errorf("vmess-quic: dial %s:%d: %w", host, port, err)
+	}
+	defer up.Close()
+
+	// `none` security on a QUIC transport: unmasked `[len:2BE][payload]`
+	// frames both ways — `settings[115]=2` keeps the shake masker off.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 16*1024)
+		for {
+			n, err := up.Read(buf)
+			if n > 0 {
+				off := 0
+				for off < n {
+					m := n - off
+					if m > 0xFFFE {
+						m = 0xFFFE
+					}
+					fr := make([]byte, 2+m)
+					binary.BigEndian.PutUint16(fr, uint16(m))
+					copy(fr[2:], buf[off:off+m])
+					if _, werr := c.Write(fr); werr != nil {
+						return
+					}
+					off += m
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	for {
+		lb2 := make([]byte, 2)
+		if _, err := io.ReadFull(c, lb2); err != nil {
+			if tc, ok := up.(*net.TCPConn); ok {
+				tc.CloseWrite()
+			}
+			<-done
+			return nil
+		}
+		pl := make([]byte, binary.BigEndian.Uint16(lb2))
+		if _, err := io.ReadFull(c, pl); err != nil {
+			return err
+		}
+		if _, err := up.Write(pl); err != nil {
+			return err
+		}
+	}
+}
+
+func parseUUID(s string) ([16]byte, error) {
+	var out [16]byte
+	hexStr := strings.ReplaceAll(s, "-", "")
+	if len(hexStr) != 32 {
+		return out, fmt.Errorf("uuid %q needs 32 hex digits", s)
+	}
+	b, err := hex.DecodeString(hexStr)
+	if err != nil {
+		return out, err
+	}
+	copy(out[:], b)
+	return out, nil
 }
 
 // quicStreamConn adapts a quic-go stream to net.Conn so the snell handlers

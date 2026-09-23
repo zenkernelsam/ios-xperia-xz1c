@@ -1516,12 +1516,9 @@ fn sess_open(io: &mut dyn Stream, opener: &mut dyn SnellOpener) -> io::Result<Se
             None => {}
         }
         match io.read(&mut buf) {
-            Ok(0) => {
-                if opener.pending() == 0 {
-                    return Ok(SessUnit::Eof);
-                }
-                return Err(invalid("snell: stream ended inside a record".into()));
-            }
+            // A close mid-record is indistinguishable from a clean end on
+            // the wire — `tcpSocketDidDisconnect` err==nil either way.
+            Ok(0) => return Ok(SessUnit::Eof),
             Ok(n) => opener.feed(&buf[..n]),
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -1850,7 +1847,14 @@ fn smux_pump(mut rd: SessRd, kick_rd: UdpSocket, core: Arc<SMux>) {
                 while kick_rd.recv(&mut sink).is_ok() {}
                 continue;
             }
-            Err(e) => st.dead = Some(format!("snell session read: {e}")),
+            Err(e) => {
+                st.dead = Some(if e.kind() == io::ErrorKind::InvalidData {
+                    // `backendReadData` state=2 → `failWithReason:`.
+                    "decrypt failed".into()
+                } else {
+                    format!("snell session read: {e}")
+                });
+            }
         }
         let dead = st.dead.is_some();
         if dead {
@@ -2072,7 +2076,11 @@ impl SnellMuxSession {
         if let Err(e) = self.core.wr.lock().unwrap().write_unit(&head) {
             let mut st = self.core.st.lock().unwrap();
             st.streams.remove(&sid);
-            st.dead = Some(format!("snell session write: {e}"));
+            st.dead = Some(if e.kind() == io::ErrorKind::InvalidData {
+                "encrypt failed".into()
+            } else {
+                format!("snell session write: {e}")
+            });
             core_wake_all(&self.core, &mut st);
             return Err(e);
         }
@@ -2146,7 +2154,11 @@ impl SMuxShared {
         if let Err(e) = wr.write_fin() {
             let mut st = self.core.st.lock().unwrap();
             if st.dead.is_none() {
-                st.dead = Some(format!("snell session fin: {e}"));
+                st.dead = Some(if e.kind() == io::ErrorKind::InvalidData {
+                    "encrypt failed".into()
+                } else {
+                    format!("snell session fin: {e}")
+                });
             }
             core_wake_all(&self.core, &mut st);
         }
@@ -2279,7 +2291,11 @@ impl Write for SnellMuxStream {
         if let Err(e) = wr.write_unit(buf) {
             let mut st = self.shared.core.st.lock().unwrap();
             if st.dead.is_none() {
-                st.dead = Some(format!("snell session write: {e}"));
+                st.dead = Some(if e.kind() == io::ErrorKind::InvalidData {
+                    "encrypt failed".into()
+                } else {
+                    format!("snell session write: {e}")
+                });
             }
             core_wake_all(&self.shared.core, &mut st);
             return Err(e);
@@ -3466,7 +3482,9 @@ mod session_tests {
             peer_accept_member(&mut conn, &mut op, &mut se);
             // Corrupt the record stream — a decrypt failure is the
             // `backendReadData` state=2 path: `failWithReason`, not EOF.
-            conn.write_all(&[0xde, 0xad, 0xbe, 0xef, 0x00]).ok();
+            // 64 bytes covers the IV + a full sealed header, so the opener
+            // reaches the GCM open and fails it rather than parking pending.
+            conn.write_all(&[0xdeu8; 64]).ok();
             // Keep the conn open so the client reads the garbage.
             std::thread::sleep(std::time::Duration::from_secs(3));
         });

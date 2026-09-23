@@ -17,7 +17,7 @@ use crate::io_util::{Stream, TcpStreamBox};
 use crate::tls;
 use crate::vmess::{self, Body, Keys, Sec, RESP_LEN_RECORD};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
 /// Plaintext one chunk carries. The format's length field is sixteen bits; 16 KiB
@@ -48,6 +48,12 @@ fn now_secs() -> i64 {
 /// the relay can hand the stream to a poll loop, which is the same contract the
 /// Trojan backend keeps.
 fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
+    if srv.is_single_quic() {
+        // `setServer:` socket type 4 — `DLWQuicSocket` carries this
+        // backend's bytes on one bidirectional stream; QUIC's TLS does the
+        // peer-name/pin work `selfTLS` would on TCP.
+        return quic_socket(srv);
+    }
     let tcp = TcpStream::connect((srv.host.as_str(), srv.port))?;
     tcp.set_nodelay(true).ok();
     if !srv.tls {
@@ -62,6 +68,53 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
     Ok(Box::new(tls::connect(tcp, &sni, roots)?))
 }
 
+/// `-[DLWQuicSocket setupQuicConnection]` for the non-Snell classes: QUIC
+/// v1 to the node, one bidi stream, `sni` (else host) as the peer name, the
+/// pinned cert/`allow_insecure` for verification, and `hq-29`/`h2` ALPN
+/// defaults — the same TLS-source contract `backendTlsSettings` encodes.
+fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
+    let remote = (srv.host.as_str(), srv.port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{}: cannot resolve {}:{}", srv.kind, srv.host, srv.port),
+            )
+        })?;
+    let mut cfg = if srv.allow_insecure {
+        tls::insecure_config()
+    } else {
+        let roots = if srv.cert.is_empty() {
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+        } else {
+            tls::pinned_roots(&srv.cert)?
+        };
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    cfg.alpn_protocols = if srv.alpn.is_empty() {
+        vec![b"hq-29".to_vec(), b"h2".to_vec()]
+    } else {
+        srv.alpn
+            .split(',')
+            .map(|s| s.trim().as_bytes().to_vec())
+            .collect()
+    };
+    let sni = if srv.sni.is_empty() {
+        &srv.host
+    } else {
+        &srv.sni
+    };
+    Ok(Box::new(crate::quic::QuicStream::new(
+        remote,
+        sni,
+        Arc::new(cfg),
+        crate::quic::transport_config(srv.keepalive, &srv.proto),
+    )?))
+}
+
 /// The obfs dispatch `backendConnectWithHost`/`backendHandshake` encodes in
 /// the flags: `websocket` → 0x20 → `DLWWSBackend` (real WS frames);
 /// `httpupgrade` → 0x40000 → the shared fake upgrade prefix. With an `ed=`
@@ -73,7 +126,9 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
 fn open_obfs(srv: &Server, head: &[u8]) -> io::Result<Box<dyn Stream>> {
     let io = open_socket(srv)?;
     match srv.obfs.as_str() {
-        "" => {
+        // `quic` never reaches a wrap — `isSingleQuic` already swapped the
+        // transport underneath, so the head writes like the plain arm.
+        "" | "quic" => {
             let mut io = io;
             io.write_all(head)?;
             io.flush()?;
@@ -172,7 +227,8 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     // httpupgrade and http are implemented; the others (mkcp, h2, grpc,
     // quic) are their own transports.
     match srv.obfs.as_str() {
-        "" | "websocket" | "httpupgrade" | "http" => {}
+        // `quic` is `isSingleQuic` — the DLWQuicSocket transport, not a wrap.
+        "" | "websocket" | "httpupgrade" | "http" | "quic" => {}
         other => {
             return Err(format!(
                 "{other}: not one of the obfs transports {} speaks \
@@ -187,14 +243,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     // change and is not smuggled in here.
     let uuid = vmess::parse_uuid(&srv.password)?;
     match srv.kind.as_str() {
-        "Vmess" => Ok(Box::new(Vmess {
-            srv: srv.clone(),
-            uuid,
-            // `sub_1001D1FBC`'s method table: auto/empty/unrecognized →
-            // aes-128-gcm, plus chacha20-poly1305, none and zero.
-            sec: vmess::security(&srv.method),
-            mux_sessions: Mutex::new(Vec::new()),
-        })),
+        "Vmess" => Ok(Box::new(vmess_backend(srv, uuid))),
         "VLESS" => Ok(Box::new(Vless {
             srv: srv.clone(),
             uuid,
@@ -203,6 +252,23 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         other => Err(format!(
             "{other} is not one of the two protocols this backend serves"
         )),
+    }
+}
+
+fn vmess_backend(srv: &Server, uuid: [u8; 16]) -> Vmess {
+    Vmess {
+        srv: srv.clone(),
+        uuid,
+        // `sub_1001D1FBC`'s method table: auto/empty/unrecognized →
+        // aes-128-gcm, plus chacha20-poly1305, none and zero — and for
+        // `isSingleQuic` (a4==2) the parse never runs, which leaves the
+        // security at the calloc'd 0 = none. QUIC carries its own TLS.
+        sec: if srv.is_single_quic() {
+            vmess::Sec::None_
+        } else {
+            vmess::security(&srv.method)
+        },
+        mux_sessions: Mutex::new(Vec::new()),
     }
 }
 
@@ -220,10 +286,11 @@ struct Vmess {
 
 impl Vmess {
     /// The binary's `var115` for this class: `tls || obfs in {quic,wss,ssl}`.
-    /// The obfs whitelist here has none of those, so it reduces to `tls`.
-    /// Length masking (`ShakeSizeParser`) runs only when it is clear.
+    /// The obfs whitelist here has none of those, so it reduces to `tls` —
+    /// and `isSingleQuic`, whose settings[115]=2 keeps the SHAKE masker off
+    /// exactly like selfTLS does (`sub_1001D19E0`'s `!a1[115]` gate).
     fn masked(&self) -> bool {
-        !self.srv.tls
+        !self.srv.tls && !self.srv.is_single_quic()
     }
 
     /// `mux=1` dial: one mux stream on the shared session. The stream's first
@@ -315,14 +382,9 @@ fn mux_route(srv: &Server, datagram: bool) -> io::Result<bool> {
                 ),
             )),
         },
-        crate::backend::SocketKind::SingleQuic => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "{}: obfs/plugin selects DLWQuicSocket (single QUIC); that \
-                 socket kind is not implemented for this backend",
-                srv.kind
-            ),
-        )),
+        // Socket type 4 — `open_socket` already swaps in the QUIC stream,
+        // so this backend dials plain (not mux) over it.
+        crate::backend::SocketKind::SingleQuic => Ok(false),
         _ => Ok(false),
     }
 }
@@ -1160,6 +1222,18 @@ mod tests {
         if let Ok(m) = std::env::var("SHADOWCORE_INTEROP_METHOD") {
             srv.method = m;
         }
+        // `SHADOWCORE_INTEROP_CERT` pins the node's DER for TLS/QUIC legs;
+        // `SHADOWCORE_INTEROP_INSECURE=1` skips verification instead, and
+        // `SHADOWCORE_INTEROP_SNI` overrides the peer name the cert carries.
+        if let Ok(c) = std::env::var("SHADOWCORE_INTEROP_CERT") {
+            srv.cert = c;
+        }
+        if let Ok(s) = std::env::var("SHADOWCORE_INTEROP_SNI") {
+            srv.sni = s;
+        }
+        if std::env::var("SHADOWCORE_INTEROP_INSECURE").as_deref() == Ok("1") {
+            srv.allow_insecure = true;
+        }
         let backend = new(&srv).expect("backend");
 
         let mut conn = backend.dial(&target).expect("dial");
@@ -1275,6 +1349,17 @@ mod tests {
     fn vless_over_httpupgrade_reaches_through_a_node() {
         let path = std::env::var("SHADOWCORE_INTEROP_PATH").unwrap_or_else(|_| "/hu".into());
         reaches_with("VLESS", "SHADOWCORE_VLESS_HU_INTEROP", "httpupgrade", &path);
+    }
+
+    /// `obfs=quic` — the `isSingleQuic` socket type: one QUIC conn, one bidi
+    /// stream, and the AEAD head + `none`-security unmasked frames on it.
+    /// `sub_1001D1FBC` forces security=0 when the settings' transport byte is
+    /// 2, and `sub_1001D19E0`'s `!settings[115]` gate keeps the SHAKE length
+    /// masker off — the peer is the Go quic-go leg that decodes exactly that.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vmess_over_quic_reaches_through_a_node() {
+        reaches_with("Vmess", "SHADOWCORE_VMESS_QUIC_INTEROP", "quic", "");
     }
 
     /// `mux=1` — the `DLWMuxSocket`/`DLWV2raySession` shape: both dials ride
@@ -1515,6 +1600,44 @@ mod tests {
             s.method = method.into();
             assert!(new(&s).is_ok(), "method {method:?} should build");
         }
+    }
+
+    /// `settings[115]=2` (isSingleQuic): `sub_1001D1FBC` never runs the method
+    /// parse, so the security stays at the calloc'd 0 = `none` — even when the
+    /// config names a cipher. QUIC's own TLS is the confidentiality layer.
+    #[test]
+    fn obfs_quic_forces_security_none() {
+        for method in ["", "auto", "aes-128-gcm", "chacha20-poly1305", "zero"] {
+            let mut s = node("Vmess");
+            s.obfs = "quic".into();
+            s.method = method.into();
+            let v = vmess_backend(&s, vmess::parse_uuid(&s.password).unwrap());
+            assert!(
+                matches!(v.sec, vmess::Sec::None_),
+                "obfs=quic + method {method:?} must stay security none"
+            );
+        }
+    }
+
+    /// `sub_1001D19E0` gates SHAKE length masking on `!settings[115]` — only
+    /// plain TCP (0) masks. `obfs=quic` (2) does not, exactly like selfTLS (1).
+    #[test]
+    fn obfs_quic_disables_the_shake_masker() {
+        let mut s = node("Vmess");
+        s.obfs = "quic".into();
+        let v = vmess_backend(&s, vmess::parse_uuid(&s.password).unwrap());
+        assert!(!v.masked(), "quic must not SHAKE-mask frame lengths");
+
+        let mut s = node("Vmess");
+        s.tls = true;
+        let v = vmess_backend(&s, vmess::parse_uuid(&s.password).unwrap());
+        assert!(!v.masked(), "selfTLS must not SHAKE-mask frame lengths");
+
+        let v = vmess_backend(
+            &node("Vmess"),
+            vmess::parse_uuid(&node("Vmess").password).unwrap(),
+        );
+        assert!(v.masked(), "plain TCP keeps the SHAKE masker");
     }
 
     #[test]

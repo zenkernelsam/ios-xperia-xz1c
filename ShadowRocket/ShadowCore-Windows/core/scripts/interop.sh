@@ -1209,6 +1209,26 @@ else
   skip "vmess/vless obfs vs Xray" "xray not installed"
 fi
 
+# `obfs=quic` — the isSingleQuic socket type (DLWQuicSocket): the vmess AEAD
+# head + `none`-security unmasked frames ride one QUIC bidi stream. The peer
+# is the Go quic-go leg, which decodes the head independently (auth-id CRC,
+# nested HMAC KDF, sealed length/head) and relays `none` frames both ways.
+# `settings[115]=2` forces security off and keeps the SHAKE masker off.
+VQUIC=$(freeport)
+spawn "$BIN" -vmess-quic -vmess-uuid "$UUID" \
+  -tls-cert "$WORK/vmessquic.der" "$VQUIC" >"$WORK/vmess-quic.log" 2>&1
+if wait_port "$VQUIC" && [ -f "$WORK/vmessquic.der" ]; then
+  ENV_OVERRIDES=(SHADOWCORE_VMESS_QUIC_INTEROP="127.0.0.1:$VQUIC" \
+                 SHADOWCORE_INTEROP_UUID="$UUID" \
+                 SHADOWCORE_INTEROP_CERT="$WORK/vmessquic.der" \
+                 SHADOWCORE_INTEROP_SNI="vmess-quic.test" \
+                 SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN")
+  run_ignored "vmess obfs=quic vs Go quic-go node" 1 vmess_over_quic_reaches
+else
+  bad "vmess-quic: Go node did not start"; tail -5 "$WORK/vmess-quic.log"
+fi
+killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+
 # --- socks5 udp associate ---------------------------------------------------
 # Two legs: the direct backend to a Go UDP echoer (address parsing, the
 # per-destination relay map, the reply-header rebuild), then the SS backend to
