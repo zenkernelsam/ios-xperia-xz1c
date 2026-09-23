@@ -283,8 +283,17 @@
   前半段、不动状态）；成帧是 `crc32(明文) BE(4B) ‖ 密文`，正是 `decrypt:length:` 读回并**先校验**的形状。
   KAT 由 `core/scripts/kcp-crypt-peer`（导入 kcp-go 自己的 `NewAESBlockCrypt` + kcptun 的派生）产出，覆盖
   整块/纯尾块/多块三种长度；4 条测试：密钥、三组密文与帧、错校验被拒、0..80 全长往返。
-  ⚠️ 未做：aes 之外的名字（blowfish/3des/xor/salsa20/…）、AEAD 形态（`aeadMode`/`noceSize` 那条分支），
-  以及 `kcp.rs` 那条路的接线（那里目前仍无调用者，见上条）。
+  ⏳ **接进 `kcp.rs` 那条路：已写、已验一半，但上一轮没落地（树已回滚到 `3fb085ea`）**。取证与控制流：
+  `-[DLWKcpSession update:length:]` 里 `if (!block) goto`，decrypt 在最前，随后校验 crc32（不过就只记一条
+  `invalid checksum` 并**不接收**），FEC 分支读的是 `&a3[self->overheadSize]`（跳过帧头）⇒ **crypt 最外、FEC 在内**，
+  与 kcp-go 自己的管线（`KCP output -> [FEC] -> [Encrypt]`）一致。写法：`Tune` 加 `crypt`/`key`（默认 `aes` +
+  kcptun 的 `"it's a secrect"`）与 `datashard`/`parityshard`；发在 `Wire::write`（KCP 每段调一次）里 FEC→crypt；
+  收在 `Session::feed` 里 crypt→FEC→KCP；新增 `drain_datagrams()`（因为分段边界不能丢）。
+  **`cargo test kcp::` 12 条全绿（KCP=0），但全库有 1 条红**：`mux_session::tests::a_stream_crosses_with_compression_on`
+  —— 它的测试把 `drain()` 的**拼接缓冲当一个数据报**喂回去；没密码器时 KCP 自己按段解析所以一直没暴露，
+  上了密码器就解不了帧了。**下次只需两步**：① 把 `mux_session` 测试改用 `drain_datagrams()` 逐报喂（这是真 bug，
+  不是权宜）；② 重新落 `kcp.rs` 接线 + 两条新测试（`recv` 需要推进时钟，同仓库其它会话测试的 pump 写法），
+  然后门禁+提交。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
