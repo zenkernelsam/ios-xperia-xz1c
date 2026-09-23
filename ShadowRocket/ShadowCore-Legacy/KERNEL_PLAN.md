@@ -340,8 +340,10 @@
   `keepalive <= 4 → 5`、`smuxver != 2 → 1`，均有测试），**kcptun 路的键集已定死（取自 `DLWKcpConfig` 各 getter 的 dump，正好 12 个）**：
   `crypt`/`key`/`mode`/`mtu`/`datashard`/`rcvwnd`/`parityshard`/`dscp`/`nocomp`/`acknodelay`/`keepalive`/`smuxver`
   —— **没有** `tti`/`uplinkCapacity`/`downlinkCapacity`/`congestion`（那四个是 `DLWMkcpConfig` 那条 Xray 路的）。
-  其中 `kcp::Tune` 已有 9 个（`mode` 走 `by_mode`、`nocomp` 即 `compress` 取反），**只差 `dscp`/`acknodelay`**
-  （它们两在 `configWithDictionary:` 里没有被归一化，默认值待查）。
+  其中 `kcp::Tune` 已有 9 个（`mode` 走 `by_mode`、`nocomp` 即 `compress` 取反），✅ **12/12 已齐**（最后补的 `dscp: u32` 与 `acknodelay: bool`；类型取自各自 getter 的 dump，
+  这两者 `configWithDictionary:` **没有归一化** ⇒ 默认就是零值 0/false，与 kcptun 自身默认一致，均有测试）。
+  ⇒ 这条路的**配置面**至此完整。剩下的是**行为接线**（`dscp` 落到 UDP socket 的 TOS、`acknodelay` 落到 KCP 的 ack 处理；
+  目前两者只是被携带）与**调用者**（会话名 `kcptun` ⇒ 选这条路）。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

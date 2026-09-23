@@ -93,6 +93,10 @@ pub struct Tune {
     pub keepalive: u32,
     /// The mux version (`smuxver`): two, or one for anything that is not two.
     pub smuxver: u32,
+    /// The socket's DSCP value (`dscp`), zero for whatever the socket already does.
+    pub dscp: u32,
+    /// Whether acknowledgements go out immediately (`acknodelay`): off in the engine's own dictionary.
+    pub acknodelay: bool,
 }
 
 impl Default for Tune {
@@ -141,6 +145,10 @@ impl Tune {
             parityshard: 0,
             keepalive: 5,
             smuxver: 1,
+            // Neither of these is normalised by `+[DLWKcpConfig configWithDictionary:]`, so what a tune
+            // with nothing said gets is what a zeroed object holds.
+            dscp: 0,
+            acknodelay: false,
         })
     }
 }
@@ -712,5 +720,22 @@ mod tests {
             (5, 1),
             "which is what a tune with nothing said gets"
         );
+    }
+
+    /// The last two of the kcptun road's twelve keys, and the fact that neither of them is normalised.
+    #[test]
+    fn the_dscp_and_acknodelay_are_carried_as_the_dictionary_holds_them() {
+        let plain = Tune::default();
+        assert_eq!(plain.dscp, 0, "a socket option nothing asked for");
+        assert!(
+            !plain.acknodelay,
+            "and acknowledgements are delayed by default"
+        );
+        let asked = Tune {
+            dscp: 46,
+            acknodelay: true,
+            ..Tune::default()
+        };
+        assert_eq!((asked.dscp, asked.acknodelay), (46, true));
     }
 }
