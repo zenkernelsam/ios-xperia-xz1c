@@ -231,6 +231,8 @@ mod tests {
         let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
         let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("set the origin address");
         let (host, port) = addr.split_once(':').expect("host:port");
+        // The harness runs this once per header the node wears; nothing said is a bare KCP packet.
+        let header = std::env::var("SHADOWCORE_MKCP_HEADER").unwrap_or_default();
 
         let srv = Server {
             kind: "VLESS".into(),
@@ -238,6 +240,10 @@ mod tests {
             port: port.parse().expect("port"),
             password: uuid,
             kcp: true,
+            kcp_tune: crate::mkcp_conn::Tune {
+                header,
+                ..Default::default()
+            },
             ..Server::default()
         };
         let backend = Registry::builtin().build(&srv).expect("the backend builds");
@@ -254,7 +260,11 @@ mod tests {
             let mut got = Vec::new();
             let mut buf = [0u8; 4096];
             let marker = b"SHADOWCORE_SS_OK";
-            loop {
+            // A deadline, because this test has no poll loop to end its wait: a node that never answers
+            // must fail the round rather than spin on would-blocks forever. (It did once: a broken
+            // configuration left this loop running for nineteen minutes.)
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
                 match conn.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
@@ -273,7 +283,7 @@ mod tests {
             }
             assert!(
                 got.windows(marker.len()).any(|w| w == marker),
-                "round {round}: the body never arrived; {} bytes came back",
+                "round {round}: the body never arrived within the deadline; {} bytes came back",
                 got.len()
             );
         }
