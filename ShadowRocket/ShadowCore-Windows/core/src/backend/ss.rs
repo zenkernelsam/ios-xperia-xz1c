@@ -1028,6 +1028,60 @@ impl RecordStream {
     }
 }
 
+/// `sub_157B80`-level granularity: `next_record` flattens a payload record,
+/// the empty-record FIN marker, and transport EOF into the same `Ok(0)` —
+/// the snell session pump has to tell them apart.
+pub(crate) enum RecordUnit {
+    /// A non-empty record's plaintext.
+    Data(Vec<u8>),
+    /// `ss::Record::Eof` — the zero-length record a member close emits.
+    Fin,
+    /// Transport EOF with no pending bytes.
+    Eof,
+}
+
+impl RecordStream {
+    /// `dup` without the `dyn` erasure — the snell session pump owns a
+    /// second socket handle that shares the ciphered `w`/`r` sides.
+    pub(crate) fn dup_inner(&self) -> io::Result<RecordStream> {
+        Ok(RecordStream {
+            io: Arc::new(Mutex::new(self.io.lock().expect("transport").dup()?)),
+            w: Arc::clone(&self.w),
+            r: Arc::clone(&self.r),
+        })
+    }
+
+    /// `next_record` with the three ends kept distinct for the session layer.
+    pub(crate) fn next_unit(&mut self) -> io::Result<RecordUnit> {
+        let mut r = self.r.lock().expect("read side");
+        let mut io = self.io.lock().expect("transport");
+        loop {
+            match try_decode(&mut r).map_err(invalid)? {
+                Some(true) => {
+                    let data = r.plain[r.off..].to_vec();
+                    r.off = r.plain.len();
+                    return Ok(RecordUnit::Data(data));
+                }
+                Some(false) => return Ok(RecordUnit::Fin),
+                None => {}
+            }
+            match fill(&mut r, &mut **io) {
+                Ok(0) => {
+                    if r.wire.len() == r.wire_off {
+                        return Ok(RecordUnit::Eof);
+                    }
+                    return Err(invalid("stream ended inside a record".into()));
+                }
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 impl Read for RecordStream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {

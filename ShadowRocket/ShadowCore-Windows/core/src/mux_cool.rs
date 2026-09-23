@@ -489,7 +489,7 @@ fn ack_consumed(st: &mut State, n: usize) {
 /// A loopback UDP socketpair — the portable wake pipe: the write end gets
 /// one byte per delivery, the read end is the `poll`able descriptor a
 /// `poll_pipe` relay watches.
-fn wake_pair() -> io::Result<(UdpSocket, UdpSocket)> {
+pub(crate) fn wake_pair() -> io::Result<(UdpSocket, UdpSocket)> {
     let rd = UdpSocket::bind("127.0.0.1:0")?;
     let wr = UdpSocket::bind("127.0.0.1:0")?;
     rd.connect(wr.local_addr()?)?;

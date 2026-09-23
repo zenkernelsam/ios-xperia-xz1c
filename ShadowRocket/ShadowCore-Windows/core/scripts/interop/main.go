@@ -15,9 +15,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
-	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
@@ -44,23 +44,24 @@ import (
 	"time"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/blake2b"
+	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/ed25519"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/net/http2"
-	"golang.org/x/crypto/blake2b"
-	"golang.org/x/crypto/chacha20poly1305"
 
-	"net/netip"
 	"context"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	"github.com/quic-go/quic-go/quicvarint"
+	"net/netip"
+
 	apis "github.com/SUDOKU-ASCII/sudoku/apis"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/connutil"
 	sudokuobfs "github.com/SUDOKU-ASCII/sudoku/pkg/obfs/sudoku"
 	awgconn "github.com/amnezia-vpn/amneziawg-go/conn"
 	awgdevice "github.com/amnezia-vpn/amneziawg-go/device"
 	awgnetstack "github.com/amnezia-vpn/amneziawg-go/tun/netstack"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+	"github.com/quic-go/quic-go/quicvarint"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun/netstack"
@@ -2721,7 +2722,7 @@ func main() {
 		}
 		return
 	}
-		if masque {
+	if masque {
 		if err := serveMasqueH3(args[0], masqueIP, masqueDNS); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -2757,7 +2758,7 @@ func main() {
 		}
 		return
 	}
-if sshMode {
+	if sshMode {
 		if err := serveSSH(args[0], sshUser, sshPass, sshPubFile, sshGW); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -4614,9 +4615,16 @@ func serveSnell(port string, psk string, ver int, mode string, reuse bool, tlsCe
 			fmt.Printf("snell obfs %q is not implemented by the peer\n", obfs)
 			continue
 		}
+		// Session routing mirrors PacketTunnel's `supportsMux`: v2 is always a
+		// record-framed session conn; v4-6 are session conns when reuse is
+		// on. The plaintext cmd-5 form only exists on the QUIC leg.
 		switch {
-		case ver == 2 || (reuse && ver >= 4):
-			go snellSessionHandle(conn)
+		case ver == 2:
+			go snell2MuxHandle(conn, evpBytesToKey(psk, keyLen), port)
+		case reuse && ver == 6:
+			go snell6MuxHandle(conn, psk, mode, port)
+		case reuse && ver >= 4:
+			go snell45MuxHandle(conn, psk, port)
 		case ver == 6 && (mode == "raw" || mode == "unsafe-raw" || mode == "unsafe_raw"):
 			go snell6rawHandle(conn)
 		case ver == 6 && (mode == "shaped" || mode == "0" || mode == ""):
@@ -4734,6 +4742,250 @@ func snellSessionHandle(conn net.Conn) error {
 	return nil
 }
 
+// snellRecIO abstracts the per-version record layer for a session conn —
+// one record in, one record out, plus the empty-record FIN.
+type snellRecIO struct {
+	read  func() (rec []byte, fin bool, err error)
+	write func(data []byte) error
+	fin   func() error
+}
+
+// snellMuxServe is the server side of `DLWSnellSession`: record #1 is a
+// CONNECT to the server itself — the session anchor (cmd 1 for v4-6, cmd 5
+// for v2) — which carries no status byte. Every later record opens a
+// member: a cmd-5 head, a one-record status, payload records, and an
+// empty-record FIN, strictly one member at a time.
+func snellMuxServe(rw snellRecIO, selfPort string) error {
+	rec, fin, err := rw.read()
+	if err != nil {
+		return err
+	}
+	if fin || len(rec) < 6 || rec[0] != 0x01 || rec[2] != 0x00 {
+		return fmt.Errorf("snell-mux: bad anchor %x", rec)
+	}
+	if rec[1] != 1 && rec[1] != 5 {
+		return fmt.Errorf("snell-mux: anchor cmd %d", rec[1])
+	}
+	hlen := int(rec[3])
+	if len(rec) < 4+hlen+2 {
+		return fmt.Errorf("snell-mux: short anchor")
+	}
+	host := string(rec[4 : 4+hlen])
+	port := binary.BigEndian.Uint16(rec[4+hlen : 4+hlen+2])
+	if strconv.Itoa(int(port)) != selfPort {
+		return fmt.Errorf("snell-mux: anchor %s:%d is not the server", host, port)
+	}
+	fmt.Printf("snell-mux session anchored on %s:%d\n", host, port)
+	for {
+		rec, fin, err := rw.read()
+		if err != nil {
+			return err
+		}
+		if fin {
+			continue
+		}
+		if len(rec) < 6 || rec[0] != 0x01 || rec[2] != 0x00 || rec[1] != 5 {
+			return fmt.Errorf("snell-mux: member head %x", rec)
+		}
+		hlen := int(rec[3])
+		if len(rec) < 4+hlen+2 {
+			return fmt.Errorf("snell-mux: short member head")
+		}
+		host := string(rec[4 : 4+hlen])
+		port := binary.BigEndian.Uint16(rec[4+hlen : 4+hlen+2])
+		up, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+		if err != nil {
+			// The refusal form: [code][reserved][reason].
+			msg := append([]byte{1, 0}, err.Error()...)
+			if werr := rw.write(msg); werr != nil {
+				return werr
+			}
+			continue
+		}
+		fmt.Printf("snell-mux connect %s:%d\n", host, port)
+		if err := rw.write([]byte{0}); err != nil {
+			up.Close()
+			return err
+		}
+		err = snellMuxRelay(rw, up)
+		up.Close()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// snellMuxRelay runs one member: upstream->client in a pump goroutine,
+// client->upstream on the caller until the empty-record FIN, then the
+// pump drains and the server answers with its own FIN record.
+func snellMuxRelay(rw snellRecIO, up net.Conn) error {
+	var wmu sync.Mutex
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 0x3FFF)
+		for {
+			n, err := up.Read(buf)
+			if n > 0 {
+				wmu.Lock()
+				werr := rw.write(buf[:n])
+				wmu.Unlock()
+				if werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	for {
+		rec, fin, err := rw.read()
+		if err != nil {
+			up.Close()
+			<-done
+			return err
+		}
+		if fin {
+			if tc, ok := up.(*net.TCPConn); ok {
+				tc.CloseWrite()
+			}
+			break
+		}
+		if _, err := up.Write(rec); err != nil {
+			up.Close()
+			<-done
+			return err
+		}
+	}
+	// The upstream tail still belongs to this member; bound the drain so a
+	// peer that never half-closes cannot park the session.
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		up.Close()
+		<-done
+	}
+	wmu.Lock()
+	defer wmu.Unlock()
+	return rw.fin()
+}
+
+// snell45MuxHandle is the v4/v5 (and v6 unshaped) session conn: the sealed
+// record layer around snellMuxServe.
+func snell45MuxHandle(conn net.Conn, psk string, selfPort string) error {
+	defer conn.Close()
+	iv := make([]byte, 16)
+	if _, err := io.ReadFull(conn, iv); err != nil {
+		return err
+	}
+	in, err := snell45New(psk, iv)
+	if err != nil {
+		return err
+	}
+	rN := make([]byte, 12)
+	outIV := make([]byte, 16)
+	if _, err := rand.Read(outIV); err != nil {
+		return err
+	}
+	out, err := snell45New(psk, outIV)
+	if err != nil {
+		return err
+	}
+	wN := make([]byte, 12)
+	if _, err := conn.Write(outIV); err != nil {
+		return err
+	}
+	return snellMuxServe(snellRecIO{
+		read:  func() ([]byte, bool, error) { return snell45ReadRecord(conn, in, rN) },
+		write: func(d []byte) error { return snell45WriteRecord(conn, out, wN, 0, d) },
+		fin:   func() error { return snell45WriteRecord(conn, out, wN, 0, nil) },
+	}, selfPort)
+}
+
+// snell2MuxHandle is the v2 session conn: a Shadowsocks record stream whose
+// empty chunk is the member FIN.
+func snell2MuxHandle(conn net.Conn, master []byte, selfPort string) error {
+	defer conn.Close()
+	salt := make([]byte, keyLen)
+	if _, err := io.ReadFull(conn, salt); err != nil {
+		return err
+	}
+	rAEAD, err := newAEAD(hkdfSHA1(master, salt, "ss-subkey", keyLen))
+	if err != nil {
+		return err
+	}
+	rNonce := make([]byte, rAEAD.NonceSize())
+	outSalt := make([]byte, keyLen)
+	if _, err := rand.Read(outSalt); err != nil {
+		return err
+	}
+	wAEAD, err := newAEAD(hkdfSHA1(master, outSalt, "ss-subkey", keyLen))
+	if err != nil {
+		return err
+	}
+	wNonce := make([]byte, wAEAD.NonceSize())
+	if _, err := conn.Write(outSalt); err != nil {
+		return err
+	}
+	return snellMuxServe(snellRecIO{
+		read: func() ([]byte, bool, error) {
+			rec, err := readRecord(conn, rAEAD, rNonce)
+			if err == io.EOF {
+				return nil, true, nil
+			}
+			return rec, false, err
+		},
+		write: func(d []byte) error { return writeRecord(conn, wAEAD, wNonce, d) },
+		fin:   func() error { return writeRecord(conn, wAEAD, wNonce, nil) },
+	}, selfPort)
+}
+
+// snell6MuxHandle is the v6 shaped session conn — the V60 record layer
+// around snellMuxServe. `mode` selects the codec exactly like the one-shot
+// handlers do: shaped is the V60 layer, unsafe-raw is plaintext records,
+// and anything else is the unpadded V45 layer.
+func snell6MuxHandle(conn net.Conn, psk string, mode string, selfPort string) error {
+	defer conn.Close()
+	if mode == "raw" || mode == "unsafe-raw" || mode == "unsafe_raw" {
+		return snellMuxServe(snellRecIO{
+			read:  func() ([]byte, bool, error) { return snell6rawRead(conn) },
+			write: func(d []byte) error { return snell6rawWrite(conn, d) },
+			fin:   func() error { return snell6rawWrite(conn, nil) },
+		}, selfPort)
+	}
+	if mode != "shaped" && mode != "0" && mode != "" {
+		return snell45MuxHandle(conn, psk, selfPort)
+	}
+	sh := v6Derive(psk)
+	iv, err := snell6ReadIV(conn, sh)
+	if err != nil {
+		return err
+	}
+	in, err := snell45New(psk, iv)
+	if err != nil {
+		return err
+	}
+	outIV := make([]byte, 16)
+	if _, err := rand.Read(outIV); err != nil {
+		return err
+	}
+	out, err := snell45New(psk, outIV)
+	if err != nil {
+		return err
+	}
+	if err := snell6WriteIV(conn, sh, outIV); err != nil {
+		return err
+	}
+	rN, wN := make([]byte, 12), make([]byte, 12)
+	rRec, wRec := uint32(0), uint32(0)
+	return snellMuxServe(snellRecIO{
+		read:  func() ([]byte, bool, error) { return snell6ReadRecord(conn, sh, in, rN, &rRec) },
+		write: func(d []byte) error { return snell6WriteRecord(conn, sh, out, wN, &wRec, true, d) },
+		fin:   func() error { return snell6WriteRecord(conn, sh, out, wN, &wRec, true, nil) },
+	}, selfPort)
+}
+
 // serveOrigin is a small HTTP origin the W2 gate drives through every TCP
 // transport. Bodies are content, not byte counts: a fixed marker, a
 // deterministic 2 MiB ramp, an upload digester, and per-request markers for
@@ -4820,7 +5072,6 @@ func serveEof(port string) error {
 		}()
 	}
 }
-
 
 // serveAmneziaWG is serveWireGuard over amneziawg-go — the independent AWG
 // peer. `awgConf` is a UAPI fragment of jc/jmin/jmax/s_i/h_i/i_i lines that
@@ -5031,20 +5282,19 @@ func wgDNSAnswer(query []byte, name string, ip netip.Addr) []byte {
 	}
 
 	var out []byte
-	out = append(out, query[:2]...)                       // id
-	out = append(out, 0x81, 0x80)                         // qr|ra, noerror
-	out = append(out, query[4], query[5], 0, 0)           // qd=1 an=0→1
-	out[7] = 1                                            // ancount=1
-	out = append(out, 0, 0, 0, 0)                         // ns=0 ar=0
-	out = append(out, query[12:qend]...)                  // question
-	out = append(out, 0xC0, 0x0C)                         // name ptr
-	out = append(out, 0, 1, 0, 1)                         // A IN
-	out = append(out, 0, 0, 0, 60)                        // ttl 60
-	out = append(out, 0, 4)                               // rdlen
-	out = append(out, ip.AsSlice()...)                    // rdata
+	out = append(out, query[:2]...)             // id
+	out = append(out, 0x81, 0x80)               // qr|ra, noerror
+	out = append(out, query[4], query[5], 0, 0) // qd=1 an=0→1
+	out[7] = 1                                  // ancount=1
+	out = append(out, 0, 0, 0, 0)               // ns=0 ar=0
+	out = append(out, query[12:qend]...)        // question
+	out = append(out, 0xC0, 0x0C)               // name ptr
+	out = append(out, 0, 1, 0, 1)               // A IN
+	out = append(out, 0, 0, 0, 60)              // ttl 60
+	out = append(out, 0, 4)                     // rdlen
+	out = append(out, ip.AsSlice()...)          // rdata
 	return out
 }
-
 
 // ---------------------------------------------------------------------------
 // SSH server peer (golang.org/x/crypto/ssh) — the independent counterpart for
@@ -5357,7 +5607,6 @@ func sshDNSAnswer(query []byte, ip net.IP) []byte {
 	return out
 }
 
-
 // ---------------------------------------------------------------------------
 // MASQUE CONNECT-IP peer — quic-go HTTP/3 (extended CONNECT +
 // `:protocol: cf-connect-ip` + capsule-protocol + RFC 9297 datagrams) and an
@@ -5523,7 +5772,6 @@ type tunDevice interface {
 	Read(buf [][]byte, sizes []int, offset int) (int, error)
 	Write(buf [][]byte, offset int) (int, error)
 }
-
 
 // serveMasqueH3 is the HTTP/3 peer: extended CONNECT `cf-connect-ip` with
 // capsule-protocol and H3 datagrams carrying raw IP packets to netstack.

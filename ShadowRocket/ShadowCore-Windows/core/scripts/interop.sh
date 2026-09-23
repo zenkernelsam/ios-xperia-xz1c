@@ -1436,8 +1436,10 @@ else
 fi
 killwait ${PIDS[-1]}; unset 'PIDS[-1]'
 
-# Snell sessions (`cmd 5`): v2 is always a plaintext session stream; v4–v6
-# become one under `reuse=true`, plaintext inside TLS when the node wants it.
+# Snell sessions (`DLWSnellSession`): v2 is always a record-framed session
+# conn (SS record stream); v4–v6 become one under `reuse=true` on their own
+# record layers. The anchor is a CONNECT to the server itself; members are
+# sequential cmd-5 records delimited by empty-record FINs.
 SNPORT=$(freeport)
 spawn "$BIN" -snell -snell-version 2 -snell-psk snell-psk "$SNPORT" \
   >"$WORK/snell-v2.log" 2>&1
@@ -1447,6 +1449,18 @@ if wait_port "$SNPORT"; then
   run_ignored "snell v2 session tcp vs Go node" 1 snell2_session
 else
   bad "snell v2: Go node did not start"; tail -5 "$WORK/snell-v2.log"
+fi
+killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+
+SNPORT=$(freeport)
+spawn "$BIN" -snell -snell-version 4 -snell-reuse -snell-psk snell-psk "$SNPORT" \
+  >"$WORK/snell-v4sess.log" 2>&1
+if wait_port "$SNPORT"; then
+  ENV_OVERRIDES=(SHADOWCORE_SNELL_INTEROP="127.0.0.1:$SNPORT" \
+                 SHADOWCORE_ORIGIN="127.0.0.1:$ORIGIN")
+  run_ignored "snell v4 reuse session tcp vs Go node" 1 snell4_reuse
+else
+  bad "snell v4 session: Go node did not start"; tail -5 "$WORK/snell-v4sess.log"
 fi
 killwait ${PIDS[-1]}; unset 'PIDS[-1]'
 
@@ -1462,6 +1476,22 @@ else
   bad "snell v5 session: Go node did not start"; tail -5 "$WORK/snell-v5sess.log"
 fi
 killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+
+for SMODE in shaped unshaped unsafe-raw; do
+  SNPORT=$(freeport)
+  spawn "$BIN" -snell -snell-version 6 -snell-reuse -snell-psk snell-psk \
+    -snell-mode "$SMODE" "$SNPORT" >"$WORK/snell-v6sess-$SMODE.log" 2>&1
+  if wait_port "$SNPORT"; then
+    TFILT="snell6_${SMODE%%-*}_reuse"; [ "$SMODE" = "unsafe-raw" ] && TFILT=snell6_raw_reuse
+    ENV_OVERRIDES=(SHADOWCORE_SNELL_INTEROP="127.0.0.1:$SNPORT" \
+                   SHADOWCORE_ORIGIN="127.0.0.1:$ORIGIN")
+    run_ignored "snell v6 $SMODE reuse session tcp vs Go node" 1 "$TFILT"
+  else
+    bad "snell v6 $SMODE session: Go node did not start"
+    tail -5 "$WORK/snell-v6sess-$SMODE.log"
+  fi
+  killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+done
 
 # Socks5/HTTP: the DLWSocksBackend/DLWHTTPBackend ports. The Go node is an
 # independent server - its own greeting/auth/reply codec - so a pass proves

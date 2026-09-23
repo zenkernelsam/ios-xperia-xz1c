@@ -52,6 +52,9 @@ struct Snell {
     /// TLS session transport — `supportsBackendTLS` (`obfs=wss|ssl`, or an
     /// explicit `tls` flag). Pinned-cert only, same as Trojan/SSocks5.
     tls: Option<(String, String)>,
+    /// `DLWMuxSessionGroup` for this node — `isPoolMode`: reuse the first
+    /// non-full session, open another conn when every session has a member.
+    mux_sessions: Mutex<Vec<Arc<SnellMuxSession>>>,
 }
 
 fn invalid(e: String) -> io::Error {
@@ -135,6 +138,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         v6mode,
         mux: srv.mux,
         tls,
+        mux_sessions: Mutex::new(Vec::new()),
     }))
 }
 
@@ -362,6 +366,32 @@ impl Snell {
     }
 }
 
+impl Snell {
+    /// `-[DLWMuxSessionGroup sessionWithServer:]` — Snell is `isPoolMode`:
+    /// iterate the map head→tail reaping dead sessions, and let the FIRST
+    /// live session decide — `isFull` (any member present) dials another
+    /// conn, idle reuses it. `addSession` tail-inserts. The whole pick and
+    /// the member attach run under the pool lock, the same serialization
+    /// the group's dispatch queue gives the original.
+    fn mux_session(&self, host: &str, port: u16) -> io::Result<SnellMuxStream> {
+        let mut pool = self.mux_sessions.lock().unwrap();
+        while !pool.is_empty() {
+            if !pool[0].usable() {
+                pool.remove(0);
+                continue;
+            }
+            if pool[0].is_full() {
+                break;
+            }
+            return pool[0].open(host, port);
+        }
+        let s = SnellMuxSession::connect(self)?;
+        let stream = s.open(host, port)?;
+        pool.push(s);
+        Ok(stream)
+    }
+}
+
 impl Backend for Snell {
     fn name(&self) -> &str {
         "Snell"
@@ -375,6 +405,13 @@ impl Backend for Snell {
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
         let host = host.trim_matches(|c| c == '[' || c == ']');
+        // `setServer:` socket dispatch — `isSingleQuic` wins over mux
+        // (`obfs=quic` conns each ride their own QUIC stream), then
+        // `supportsMux` picks the type-2 mux socket whose `sessionClass`
+        // for Snell is `DLWSnellSession`, never mux.cool.
+        if self.srv.supports_mux() && !self.srv.is_single_quic() {
+            return Ok(Box::new(self.mux_session(host, port)?));
+        }
         let head = snell::handshake(self.connect_command(), host, port)?;
         if self.uses_session_crypto() {
             return Ok(Box::new(self.dial_session(&head)?));
@@ -1389,6 +1426,888 @@ impl Stream for SnellSession {
     }
 }
 
+// ---------------------------------------------------------------------------
+// `DLWSnellSession` — the snell mux dialect, NOT the V2Ray mux.cool codec.
+// A pooled, record-ciphered session conn carries member streams strictly
+// serially:
+//
+// * init — `skipIdleTimer`/`closeWait`, a `DLWChainSocket` to the server,
+//   and a `DLWSnellBackend` (`isMux=1`, so `usesSessionCrypto` is 0 and the
+//   version's record cipher IS initialized) bound to `server.host:finalPort`.
+// * connect — `backendHandshake` emits the session head
+//   `[01][cmd][00][hlen][server][port]` (cmd is 5 on v2, else 1), sealed by
+//   the version cipher.
+// * member write #0 — the member's own head `[01][05][00][hlen][t][port]`
+//   plaintext, which the session's `backendWriteData` seals like payload.
+// * `writePayload` queues `DLWSnellWritePacket`s; `maybeWrite` flushes one
+//   at a time (`currentWrite` + `didWriteDataWithTag`); a `Mutex` plays that
+//   serializer here.
+// * `closeStreamWithId` sets `flags|=1` and queues a nil-data packet →
+//   `backendWriteFinal` — a sealed zero-length record — tag `-sid`.
+// * `didReadData` opens records and delivers plaintext to
+//   `streamIds.firstIndex`; `receivedFinal` (empty record) is
+//   `didFinishClosing`/`didDisconnectWithStreamId` on that sid and clears
+//   `flags&1`.
+// * `isFull` = any stream present — Snell groups are `isPoolMode`, so a
+//   busy session never gets a second stream and an idle one is reused.
+// ---------------------------------------------------------------------------
+
+/// One inbound unit off the session conn — `backendReadData` splits the
+/// record layer's three ends for `didReadData`.
+enum SessUnit {
+    Data(Vec<u8>),
+    /// `receivedFinal` — the zero-length record.
+    Fin,
+    /// Transport EOF.
+    Eof,
+}
+
+/// The session conn's read half (`decryptor.legacy`) plus its record
+/// opener; v2's cipher IS the SS record stream itself.
+enum SessRd {
+    /// v2 — `sub_110978` + `sub_157B80`: `RecordStream` records.
+    Legacy(RecordStream),
+    /// v4/v5/v6 — `sub_158104`/`sub_1597C0`: a `RecOpener` over the socket.
+    Rec {
+        io: Box<dyn Stream>,
+        opener: snell::RecOpener,
+    },
+    /// v6 `unsafe-raw` — plaintext records.
+    Raw6 {
+        io: Box<dyn Stream>,
+        opener: snell::V6RawOpener,
+    },
+}
+
+impl SessRd {
+    /// `backendReadData` — one unit off the wire: payload, the record FIN
+    /// (`receivedFinal`), or transport EOF. The socket is nonblocking, so a
+    /// starved read reports WouldBlock for the pump's poll loop.
+    fn next(&mut self) -> io::Result<SessUnit> {
+        match self {
+            SessRd::Legacy(rs) => Ok(match rs.next_unit()? {
+                super::ss::RecordUnit::Data(d) => SessUnit::Data(d),
+                super::ss::RecordUnit::Fin => SessUnit::Fin,
+                super::ss::RecordUnit::Eof => SessUnit::Eof,
+            }),
+            SessRd::Rec { io, opener } => sess_open(&mut **io, opener),
+            SessRd::Raw6 { io, opener } => sess_open(&mut **io, opener),
+        }
+    }
+
+    /// The descriptor the pump parks on between WouldBlock reads.
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        match self {
+            SessRd::Legacy(rs) => rs.poll_socket(),
+            SessRd::Rec { io, .. } | SessRd::Raw6 { io, .. } => io.poll_socket(),
+        }
+    }
+}
+
+/// `fill` + `opener.next()` loop shared by the two non-legacy read sides.
+/// WouldBlock propagates: the transport may share one lock with the writer
+/// (TLS/QUIC), so a blocking read here would starve every member write.
+fn sess_open(io: &mut dyn Stream, opener: &mut dyn SnellOpener) -> io::Result<SessUnit> {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match opener.next()? {
+            Some(snell::V45Record::Data(d)) => return Ok(SessUnit::Data(d)),
+            Some(snell::V45Record::Fin) => return Ok(SessUnit::Fin),
+            None => {}
+        }
+        match io.read(&mut buf) {
+            Ok(0) => {
+                if opener.pending() == 0 {
+                    return Ok(SessUnit::Eof);
+                }
+                return Err(invalid("snell: stream ended inside a record".into()));
+            }
+            Ok(n) => opener.feed(&buf[..n]),
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The common shape `RecOpener`/`V6RawOpener` already share.
+trait SnellOpener {
+    fn feed(&mut self, data: &[u8]);
+    fn pending(&self) -> usize;
+    fn next(&mut self) -> io::Result<Option<snell::V45Record>>;
+}
+impl SnellOpener for snell::RecOpener {
+    fn feed(&mut self, data: &[u8]) {
+        snell::RecOpener::feed(self, data)
+    }
+    fn pending(&self) -> usize {
+        snell::RecOpener::pending(self)
+    }
+    fn next(&mut self) -> io::Result<Option<snell::V45Record>> {
+        snell::RecOpener::next(self)
+    }
+}
+impl SnellOpener for snell::V6RawOpener {
+    fn feed(&mut self, data: &[u8]) {
+        snell::V6RawOpener::feed(self, data)
+    }
+    fn pending(&self) -> usize {
+        snell::V6RawOpener::pending(self)
+    }
+    fn next(&mut self) -> io::Result<Option<snell::V45Record>> {
+        snell::V6RawOpener::next(self)
+    }
+}
+
+/// The session conn's write half (`encryptor.legacy`) — `backendWriteData`
+/// seals each member packet, `backendWriteFinal` seals the empty record.
+/// `kick` is the writer's half of the close pipe: a parked POLLOUT wait
+/// must end when the session dies, or its `Arc` keeps the socket alive.
+enum SessWr {
+    /// v2 — `sub_110228`: write on the SS record stream; the empty datagram
+    /// is `backendWriteFinal`'s zero chunk.
+    Legacy { rs: RecordStream, kick: UdpSocket },
+    /// v4/v5/v6 — `sub_157D10`/`sub_1590C0`.
+    Rec {
+        io: Box<dyn Stream>,
+        sealer: snell::RecSealer,
+        out: Vec<u8>,
+        off: usize,
+        kick: UdpSocket,
+    },
+    /// v6 `unsafe-raw` — `seal_v6_raw`.
+    Raw6 {
+        io: Box<dyn Stream>,
+        out: Vec<u8>,
+        off: usize,
+        kick: UdpSocket,
+    },
+}
+
+impl SessWr {
+    /// `writePayload`/`backendWriteData` — seal one member packet and push
+    /// it out. The session socket is nonblocking so the read pump never
+    /// starves a writer behind a shared-session lock; what the socket
+    /// would not take is driven out under POLLOUT, the binary's
+    /// `maybeWrite`/`didWriteDataWithTag` loop.
+    fn write_unit(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            SessWr::Legacy { rs, kick } => {
+                // `sub_110228`: the record stream buffers what the socket
+                // refused — `Ok(0)` means only the backlog needs draining.
+                let mut done = 0;
+                while done < data.len() {
+                    match rs.write(&data[done..]) {
+                        Ok(0) => {}
+                        Ok(n) => done += n,
+                        Err(e) => return Err(e),
+                    }
+                    if done < data.len() {
+                        wait_writable(rs.poll_socket(), kick)?;
+                        rs.flush()?;
+                    }
+                }
+                while rs.wants_write() {
+                    wait_writable(rs.poll_socket(), kick)?;
+                    rs.flush()?;
+                }
+                Ok(())
+            }
+            SessWr::Rec {
+                io,
+                sealer,
+                out,
+                off,
+                kick,
+            } => {
+                sealer.seal(out, data, false)?;
+                drain_out(&mut **io, out, off, kick)
+            }
+            SessWr::Raw6 { io, out, off, kick } => {
+                snell::seal_v6_raw(out, data, false)?;
+                drain_out(&mut **io, out, off, kick)
+            }
+        }
+    }
+
+    /// `backendWriteFinal` — the sealed zero-length record.
+    fn write_fin(&mut self) -> io::Result<()> {
+        match self {
+            SessWr::Legacy { rs, kick } => {
+                rs.send_datagram(&[])?;
+                while rs.wants_write() {
+                    wait_writable(rs.poll_socket(), kick)?;
+                    rs.flush()?;
+                }
+                Ok(())
+            }
+            SessWr::Rec {
+                io,
+                sealer,
+                out,
+                off,
+                kick,
+            } => {
+                sealer.seal_fin(out)?;
+                drain_out(&mut **io, out, off, kick)
+            }
+            SessWr::Raw6 { io, out, off, kick } => {
+                snell::seal_v6_raw(out, &[], false)?;
+                drain_out(&mut **io, out, off, kick)
+            }
+        }
+    }
+}
+
+/// Wait for a session socket to take more output — the transport the writer
+/// shares with the pump may carry an internal plaintext queue (TLS), which
+/// `wants_write` reports separately. `kick` ends the wait on session close.
+fn wait_writable(sock: Option<crate::poller::Socket>, kick: &UdpSocket) -> io::Result<()> {
+    match sock {
+        Some(s) => {
+            let mut fds = [
+                crate::poller::PollFd::new(s, crate::poller::POLLOUT),
+                crate::poller::PollFd::new(crate::poller::socket(kick), crate::poller::POLLIN),
+            ];
+            crate::poller::poll(&mut fds, -1)?;
+            if fds[1].revents & crate::poller::POLLIN != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "snell session closed",
+                ));
+            }
+            Ok(())
+        }
+        None => {
+            std::thread::yield_now();
+            Ok(())
+        }
+    }
+}
+
+/// `maybeWrite` for the explicit record layers: flush `out`, then any
+/// transport-internal queue (`wants_write` — TLS ciphertext, QUIC frames).
+fn drain_out(
+    io: &mut dyn Stream,
+    out: &mut Vec<u8>,
+    off: &mut usize,
+    kick: &UdpSocket,
+) -> io::Result<()> {
+    loop {
+        write_pending(io, out, off)?;
+        if *off < out.len() {
+            wait_writable(io.poll_socket(), kick)?;
+            continue;
+        }
+        if !io.wants_write() {
+            return Ok(());
+        }
+        io.flush()?;
+        if !io.wants_write() {
+            return Ok(());
+        }
+        wait_writable(io.poll_socket(), kick)?;
+    }
+}
+
+/// `streamIds` slot — inbound plaintext queue plus its wake pipe.
+struct SessSlot {
+    q: std::collections::VecDeque<u8>,
+    /// `receivedFinal` delivered to this member (`ended` drains to EOF).
+    ended: bool,
+    /// The member backend's `flags & 0x20` — one status byte is consumed
+    /// from the first payload the conn sees.
+    status_seen: bool,
+    /// The last member handle is gone — once the peer's FIN lands the slot
+    /// is freed outright rather than parked in `detached` for a drain
+    /// nobody will read.
+    handle_gone: bool,
+    wake: UdpSocket,
+}
+
+struct SMuxSt {
+    /// `NSMutableIndexSet streamIds` — `firstIndex` (lowest sid) is the
+    /// active member; later sids only exist when `isFull` was bypassed.
+    streams: std::collections::BTreeMap<u16, SessSlot>,
+    /// Members past `removeStreamId`: the peer's zero record (or a local
+    /// teardown) freed the sid so `isFull` clears, but the conn object may
+    /// still drain queued payload until it is dropped.
+    detached: std::collections::BTreeMap<u16, SessSlot>,
+    next_sid: u16,
+    /// `flags & 1` — a member FIN is in flight or awaiting the peer's own
+    /// zero record (`waitingForFIN` is this plus a non-empty stream set).
+    fin_sent: bool,
+    /// `flags & 2` — `requestSessionClose` ran.
+    closing: bool,
+    dead: Option<String>,
+}
+
+impl SMuxSt {
+    /// A member's slot wherever it currently lives — active or detached.
+    fn slot_mut(&mut self, sid: u16) -> Option<&mut SessSlot> {
+        if self.streams.contains_key(&sid) {
+            self.streams.get_mut(&sid)
+        } else {
+            self.detached.get_mut(&sid)
+        }
+    }
+}
+
+struct SMux {
+    st: Mutex<SMuxSt>,
+    /// `avail` — signalled on delivery, member end, and session death.
+    cv: std::sync::Condvar,
+    /// `writeQueue`/`currentWrite`/`maybeWrite` — the one-at-a-time writer.
+    wr: Mutex<SessWr>,
+    /// The pump's second poll fd — `close` pokes it to end a parked read.
+    kick_wr: UdpSocket,
+    /// The writer-side pipe — a member parked on POLLOUT must die with the
+    /// session, since its own `Arc` is what keeps the socket open.
+    wr_kick_wr: UdpSocket,
+}
+
+/// `DLWSnellSession`. `open` attaches a member (`addStream:`), the pump
+/// thread plays `tcpSocket:didReadData:withTag:`.
+pub(crate) struct SnellMuxSession {
+    core: Arc<SMux>,
+}
+
+/// `tcpSocket:didReadData:withTag:` — open one unit, deliver to the lowest
+/// live sid, turn the record FIN into that member's end.
+fn smux_pump(mut rd: SessRd, kick_rd: UdpSocket, core: Arc<SMux>) {
+    loop {
+        let unit = rd.next();
+        let mut st = core.st.lock().unwrap();
+        match unit {
+            Ok(SessUnit::Data(d)) => {
+                // `muxSession:didReadData:withStreamId:firstIndex` — every
+                // payload goes to the lowest live stream id.
+                if let Some((_, slot)) = st.streams.iter_mut().next() {
+                    slot.q.extend(d);
+                    let _ = slot.wake.send(&[0]);
+                }
+            }
+            Ok(SessUnit::Fin) => {
+                // `receivedFinal`: `flags&1` chooses didFinishClosing vs
+                // didDisconnect; either way the lowest sid ends and the
+                // flag clears (`resetFinal`). The conn teardown then runs
+                // `removeStreamId` — the slot leaves `streamIds` so the
+                // session reports not-full again, while a live conn keeps
+                // its queued payload for a final drain.
+                st.fin_sent = false;
+                if let Some(&sid) = st.streams.keys().next() {
+                    let mut slot = st.streams.remove(&sid).unwrap();
+                    slot.ended = true;
+                    let _ = slot.wake.send(&[0]);
+                    if !slot.handle_gone {
+                        st.detached.insert(sid, slot);
+                    }
+                }
+            }
+            Ok(SessUnit::Eof) => st.dead = Some("snell session EOF".into()),
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if st.dead.is_some() {
+                    return;
+                }
+                drop(st);
+                // The socket is nonblocking — a `shareable_across_threads`
+                // transport (TLS, QUIC) holds one session lock, so a parked
+                // blocking read would starve every member write. Park on the
+                // descriptor plus the close pipe instead, like the binary's
+                // queue-driven socket.
+                let mut fds = [
+                    crate::poller::PollFd::new(
+                        rd.poll_socket().unwrap_or(crate::poller::INVALID_SOCKET),
+                        crate::poller::POLLIN,
+                    ),
+                    crate::poller::PollFd::new(
+                        crate::poller::socket(&kick_rd),
+                        crate::poller::POLLIN,
+                    ),
+                ];
+                if crate::poller::poll(&mut fds, -1).is_err() {
+                    let mut st = core.st.lock().unwrap();
+                    if st.dead.is_none() {
+                        st.dead = Some("snell session poll".into());
+                    }
+                    core_wake_all(&core, &mut st);
+                    return;
+                }
+                let mut sink = [0u8; 8];
+                while kick_rd.recv(&mut sink).is_ok() {}
+                continue;
+            }
+            Err(e) => st.dead = Some(format!("snell session read: {e}")),
+        }
+        let dead = st.dead.is_some();
+        if dead {
+            for (_, slot) in st.streams.iter_mut() {
+                let _ = slot.wake.send(&[0]);
+            }
+        }
+        core.cv.notify_all();
+        drop(st);
+        if dead {
+            return;
+        }
+    }
+}
+
+impl SnellMuxSession {
+    /// `initWithDelegate:address:server:queue:sessionId:` — dial the server,
+    /// install the version cipher, write the self-target session head, and
+    /// start the read pump.
+    fn connect(b: &Snell) -> io::Result<Arc<SnellMuxSession>> {
+        // The session backend is `isMux` → `usesSessionCrypto` is 0 → the
+        // record cipher initializes and the LABEL_29 obfs wraps apply for
+        // v1–v5 (v6 skips them). `legacy_obfs` on the *client* side is the
+        // same condition minus the mux flag.
+        let io = {
+            let mut t = b.base_transport()?;
+            if b.version <= 5 {
+                t = match b.srv.obfs.as_str() {
+                    "http" => Box::new(super::obfs::HttpWrap::new(t, &b.srv, false, false)),
+                    "tls" => Box::new(super::obfs::TlsObfs::new(
+                        t,
+                        super::obfs::random_host(&b.srv),
+                    )),
+                    _ => t,
+                };
+            }
+            // The session is pump-driven: a blocking read on a shared-state
+            // transport (TLS, QUIC) would hold its lock and starve writes.
+            t.set_nonblocking(true)?;
+            t
+        };
+        let psk = b.psk.as_bytes();
+        // Two close pipes: one parks the read pump's poll, one parks a
+        // writer's POLLOUT wait — a shared pipe would be drained by whoever
+        // polled first, leaving the other parked on a live socket.
+        let (kick_rd, kick_wr) = crate::mux_cool::wake_pair()?;
+        let (wr_kick_rd, wr_kick_wr) = crate::mux_cool::wake_pair()?;
+        let (rd, mut wr) = match b.version {
+            // `sub_157AC8` — the v1–3 Shadowsocks record stream; v2's mux
+            // sessions ride it unconditionally, v1/v3 reach it only through
+            // the `supportsMux` obfs overrides (`mkcp`/`xhttp`).
+            1..=3 => {
+                let key_len = cipher::key_len_for(&b.method).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unsupported snell method {:?}", b.method),
+                    )
+                })?;
+                let rs = RecordStream::over(
+                    io,
+                    super::ss::Params {
+                        master: ss::evp_bytes_to_key(psk, key_len),
+                        method: b.method.clone(),
+                        key_len,
+                        salt_len: key_len,
+                        cap: ss::MAX_CHUNK,
+                        read_cap: ss::MAX_CHUNK,
+                        subkey: super::ss::Subkey::Ss,
+                    },
+                )?;
+                let rd = rs.dup_inner()?;
+                (
+                    SessRd::Legacy(rd),
+                    SessWr::Legacy {
+                        rs,
+                        kick: wr_kick_rd,
+                    },
+                )
+            }
+            6 => match b.v6mode {
+                // `sub_1585CC` shaped → V60; `unshaped` → V45 pad-0;
+                // `unsafe-raw` → plaintext records.
+                0 => {
+                    let (rio, wio) = (io.dup()?, io);
+                    (
+                        SessRd::Rec {
+                            io: rio,
+                            opener: snell::RecOpener::V60(snell::V60Opener::client(psk)?),
+                        },
+                        SessWr::Rec {
+                            io: wio,
+                            sealer: snell::RecSealer::V60(snell::V60Sealer::client(psk)?),
+                            out: Vec::new(),
+                            off: 0,
+                            kick: wr_kick_rd,
+                        },
+                    )
+                }
+                1 => {
+                    let (rio, wio) = (io.dup()?, io);
+                    (
+                        SessRd::Rec {
+                            io: rio,
+                            opener: snell::RecOpener::V45(snell::V45Opener::client(psk)),
+                        },
+                        SessWr::Rec {
+                            io: wio,
+                            sealer: snell::RecSealer::V45(snell::V45Sealer::client_unpadded(psk)?),
+                            out: Vec::new(),
+                            off: 0,
+                            kick: wr_kick_rd,
+                        },
+                    )
+                }
+                _ => {
+                    let (rio, wio) = (io.dup()?, io);
+                    (
+                        SessRd::Raw6 {
+                            io: rio,
+                            opener: snell::V6RawOpener::new(),
+                        },
+                        SessWr::Raw6 {
+                            io: wio,
+                            out: Vec::new(),
+                            off: 0,
+                            kick: wr_kick_rd,
+                        },
+                    )
+                }
+            },
+            // v4/v5 — `sub_157B90`: the AES-128-GCM record layer.
+            _ => {
+                let (rio, wio) = (io.dup()?, io);
+                (
+                    SessRd::Rec {
+                        io: rio,
+                        opener: snell::RecOpener::V45(snell::V45Opener::client(psk)),
+                    },
+                    SessWr::Rec {
+                        io: wio,
+                        sealer: snell::RecSealer::V45(snell::V45Sealer::client(psk)?),
+                        out: Vec::new(),
+                        off: 0,
+                        kick: wr_kick_rd,
+                    },
+                )
+            }
+        };
+        // `backendHandshake` → `writeProxyWithData` — the connect-to-self
+        // session head, sealed like any other payload (`connectCommand` is
+        // 5 on v2 — `usesSessionCrypto` is 0 here — else 1).
+        let cmd = if b.version == 2 {
+            snell::CMD_CONNECT_SESSION
+        } else {
+            snell::CMD_CONNECT
+        };
+        let head = snell::handshake(cmd, &b.host, b.port)?;
+        wr.write_unit(&head)?;
+        let sess = Arc::new(SnellMuxSession {
+            core: Arc::new(SMux {
+                st: Mutex::new(SMuxSt {
+                    streams: std::collections::BTreeMap::new(),
+                    detached: std::collections::BTreeMap::new(),
+                    next_sid: 1,
+                    fin_sent: false,
+                    closing: false,
+                    dead: None,
+                }),
+                cv: std::sync::Condvar::new(),
+                wr: Mutex::new(wr),
+                kick_wr,
+                wr_kick_wr,
+            }),
+        });
+        let pump_core = sess.core.clone();
+        std::thread::Builder::new()
+            .name("snell-mux-pump".into())
+            .spawn(move || smux_pump(rd, kick_rd, pump_core))?;
+        Ok(sess)
+    }
+
+    /// `isFull` — `streamIds.count != 0`: a snell session takes one member
+    /// at a time; `isPoolMode` then opens a second conn for concurrency.
+    fn is_full(&self) -> bool {
+        !self.core.st.lock().unwrap().streams.is_empty()
+    }
+
+    /// The group's `shouldRemove` — a session is reusable while the conn
+    /// lives (`skipIdleTimer` means it never expires on its own).
+    fn usable(&self) -> bool {
+        let st = self.core.st.lock().unwrap();
+        st.dead.is_none() && !st.closing
+    }
+
+    /// `addStream:` + the member's write #0 — the plaintext
+    /// `[01][05][00][hlen][target][port]` head the session seals.
+    fn open(self: &Arc<Self>, host: &str, port: u16) -> io::Result<SnellMuxStream> {
+        let (wake_rd, wake_wr) = crate::mux_cool::wake_pair()?;
+        let head = snell::handshake(snell::CMD_CONNECT_SESSION, host, port)?;
+        let sid = {
+            let mut st = self.core.st.lock().unwrap();
+            if let Some(d) = &st.dead {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, d.clone()));
+            }
+            let sid = st.next_sid;
+            st.next_sid = st.next_sid.wrapping_add(1).max(1);
+            st.streams.insert(
+                sid,
+                SessSlot {
+                    q: std::collections::VecDeque::new(),
+                    ended: false,
+                    status_seen: false,
+                    handle_gone: false,
+                    wake: wake_wr,
+                },
+            );
+            sid
+        };
+        if let Err(e) = self.core.wr.lock().unwrap().write_unit(&head) {
+            let mut st = self.core.st.lock().unwrap();
+            st.streams.remove(&sid);
+            st.dead = Some(format!("snell session write: {e}"));
+            core_wake_all(&self.core, &mut st);
+            return Err(e);
+        }
+        Ok(SnellMuxStream {
+            shared: Arc::new(SMuxShared {
+                core: self.core.clone(),
+                sid,
+                nb: std::sync::atomic::AtomicBool::new(false),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            }),
+            wake_rd,
+        })
+    }
+
+    /// `requestSessionClose` — `flags|=2` then disconnect the transport.
+    /// The kick pipe ends the pump's parked poll.
+    fn close(&self) {
+        let mut st = self.core.st.lock().unwrap();
+        st.closing = true;
+        if st.dead.is_none() {
+            st.dead = Some("snell session closed".into());
+        }
+        core_wake_all(&self.core, &mut st);
+        drop(st);
+        let _ = self.core.kick_wr.send(&[0]);
+        let _ = self.core.wr_kick_wr.send(&[0]);
+    }
+}
+
+impl Drop for SnellMuxSession {
+    /// The last reference (pool entry + streams) went away — the binary's
+    /// `muxSessionDidDisconnect` teardown.
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Wake every parked reader and each stream's poll pipe on death.
+fn core_wake_all(core: &SMux, st: &mut SMuxSt) {
+    for (_, slot) in st.streams.iter_mut().chain(st.detached.iter_mut()) {
+        let _ = slot.wake.send(&[0]);
+    }
+    core.cv.notify_all();
+}
+
+/// The shared state every dup'd member handle points at — the conn object.
+struct SMuxShared {
+    core: Arc<SMux>,
+    sid: u16,
+    nb: std::sync::atomic::AtomicBool,
+    /// Whether `closeStreamWithId` already ran for this member.
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl SMuxShared {
+    /// `closeStreamWithId:` — `flags|=1` then queue the nil-data packet,
+    /// which `maybeWrite` turns into `backendWriteFinal` (a sealed empty
+    /// record, tag `-sid`).
+    fn close_member(&self) {
+        use std::sync::atomic::Ordering;
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut st = self.core.st.lock().unwrap();
+        if st.fin_sent || st.dead.is_some() || st.closing || !st.streams.contains_key(&self.sid) {
+            return;
+        }
+        st.fin_sent = true;
+        drop(st);
+        let mut wr = self.core.wr.lock().unwrap();
+        if let Err(e) = wr.write_fin() {
+            let mut st = self.core.st.lock().unwrap();
+            if st.dead.is_none() {
+                st.dead = Some(format!("snell session fin: {e}"));
+            }
+            core_wake_all(&self.core, &mut st);
+        }
+    }
+}
+
+impl Drop for SMuxShared {
+    /// Conn teardown is `closeStreamWithId` first — the member FIN — then
+    /// `removeStreamId` once the peer's zero record lands. A sid outside
+    /// `streamIds` only ever lingers in `detached`, which a dead conn
+    /// releases immediately.
+    fn drop(&mut self) {
+        self.close_member();
+        let mut st = self.core.st.lock().unwrap();
+        if let Some(slot) = st.slot_mut(self.sid) {
+            slot.handle_gone = true;
+        }
+        if st
+            .detached
+            .get(&self.sid)
+            .map(|s| s.handle_gone)
+            .unwrap_or(false)
+        {
+            st.detached.remove(&self.sid);
+        }
+        core_cv_notify(&self.core);
+        drop(st);
+    }
+}
+
+fn core_cv_notify(core: &SMux) {
+    core.cv.notify_all();
+}
+
+/// The member conn — a `Stream` over one snell session slot.
+pub(crate) struct SnellMuxStream {
+    shared: Arc<SMuxShared>,
+    wake_rd: UdpSocket,
+}
+
+impl SnellMuxStream {
+    /// Empty the wake pipe — called whenever the queue ran dry, so the next
+    /// delivery's poke is the only byte pending.
+    fn drain_wake(&self) {
+        let mut sink = [0u8; 64];
+        while self.wake_rd.recv(&mut sink).is_ok() {}
+    }
+}
+
+impl Read for SnellMuxStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        use std::sync::atomic::Ordering;
+        loop {
+            let mut st = self.shared.core.st.lock().unwrap();
+            let (q_len, ended, status_seen) = match st.slot_mut(self.shared.sid) {
+                Some(s) => (s.q.len(), s.ended, s.status_seen),
+                None => (0, true, true),
+            };
+            // The member backend's `flags & 0x20`: the first payload byte is
+            // the connect status — nonzero means refused (state=2).
+            if !status_seen && q_len > 0 {
+                let slot = st.slot_mut(self.shared.sid).unwrap();
+                let code = slot.q.pop_front().unwrap();
+                slot.status_seen = true;
+                if code != 0 {
+                    // `connect error => %.*s` — the reason sits at offset 2
+                    // (`v33+2`, `v32-2`): one reserved byte follows the code.
+                    slot.q.pop_front();
+                    let reason =
+                        String::from_utf8_lossy(&slot.q.iter().copied().collect::<Vec<u8>>())
+                            .into_owned();
+                    return Err(invalid(format!(
+                        "snell: connect refused ({code}): {reason}"
+                    )));
+                }
+                continue;
+            }
+            if q_len > 0 {
+                let slot = st.slot_mut(self.shared.sid).unwrap();
+                let n = out.len().min(q_len);
+                for b in out[..n].iter_mut() {
+                    *b = slot.q.pop_front().unwrap();
+                }
+                if slot.q.is_empty() {
+                    drop(st);
+                    self.drain_wake();
+                }
+                return Ok(n);
+            }
+            if ended {
+                return Ok(0);
+            }
+            if let Some(d) = &st.dead {
+                return Err(io::Error::new(io::ErrorKind::Other, d.clone()));
+            }
+            if self.shared.nb.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.drain_wake();
+            drop(self.shared.core.cv.wait(st).unwrap());
+        }
+    }
+}
+
+impl Write for SnellMuxStream {
+    /// `writeData:` → `writePayload` → `maybeWrite` — one sealed packet per
+    /// call, serialized by the write mutex.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        {
+            let st = self.shared.core.st.lock().unwrap();
+            if let Some(d) = &st.dead {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, d.clone()));
+            }
+            // A sid outside `streamIds` is a torn-down conn — the peer's
+            // zero record (`detached`) or `removeStreamId` ended it.
+            if !st.streams.contains_key(&self.shared.sid) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "snell member closed",
+                ));
+            }
+        }
+        let mut wr = self.shared.core.wr.lock().unwrap();
+        if let Err(e) = wr.write_unit(buf) {
+            let mut st = self.shared.core.st.lock().unwrap();
+            if st.dead.is_none() {
+                st.dead = Some(format!("snell session write: {e}"));
+            }
+            core_wake_all(&self.shared.core, &mut st);
+            return Err(e);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Stream for SnellMuxStream {
+    fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(SnellMuxStream {
+            shared: self.shared.clone(),
+            wake_rd: self.wake_rd.try_clone()?,
+        }))
+    }
+
+    /// The member's half-close — `closeStreamWithId` → `backendWriteFinal`.
+    fn shutdown_write(&self) -> io::Result<()> {
+        self.shared.close_member();
+        Ok(())
+    }
+
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.shared
+            .nb
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        Some(crate::poller::socket(&self.wake_rd))
+    }
+
+    fn wants_write(&self) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1850,6 +2769,7 @@ mod session_tests {
             v6mode: 0,
             mux,
             tls: None,
+            mux_sessions: Mutex::new(Vec::new()),
         }
     }
 
@@ -1921,6 +2841,7 @@ mod session_tests {
             v6mode: 0,
             mux,
             tls: None,
+            mux_sessions: Mutex::new(Vec::new()),
         }
     }
 
@@ -2080,6 +3001,261 @@ mod session_tests {
         let e = s.read(&mut [0u8; 16]).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
     }
+
+    // --- `DLWSnellSession` loopback harness -------------------------------
+    //
+    // A minimal snell-v4 session peer: one TCP conn whose record stream
+    // carries a self-target `cmd=1` session head then serial `cmd=5`
+    // member requests — head record, `[00]` status record, data echo,
+    // empty-record FIN both ways. `conns` counts accepted sockets so the
+    // tests observe the group's pool behavior; `violations` records any
+    // wire-shape breach the peer notices.
+    struct SessPeer {
+        port: u16,
+        conns: Arc<std::sync::atomic::AtomicUsize>,
+        violations: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn spawn_session_peer() -> SessPeer {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("peer bind");
+        let port = l.local_addr().unwrap().port();
+        let peer = SessPeer {
+            port,
+            conns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            violations: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (conns, violations) = (peer.conns.clone(), peer.violations.clone());
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let conn = match conn {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                conns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let v = violations.clone();
+                std::thread::spawn(move || session_peer_conn(conn, port, v));
+            }
+        });
+        peer
+    }
+
+    /// One accepted conn: `backendReadData`'s mirror — open records until
+    /// EOF, heads positionally (after the session head and after every FIN).
+    fn session_peer_conn(mut conn: TcpStream, self_port: u16, violations: Arc<Mutex<Vec<String>>>) {
+        let mut op = snell::V45Opener::client(b"snell-psk");
+        let mut se = snell::V45Sealer::client(b"snell-psk").expect("sealer");
+        let mut buf = [0u8; 16 * 1024];
+        // 1 = expect the session anchor head, 5 = expect a member head,
+        // 0 = relay records for the live member.
+        let mut expect_head = 1u8;
+        loop {
+            let unit = loop {
+                match op.next() {
+                    Ok(Some(r)) => break r,
+                    Ok(None) => {}
+                    Err(e) => {
+                        violations.lock().unwrap().push(format!("record open: {e}"));
+                        return;
+                    }
+                }
+                match conn.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => op.feed(&buf[..n]),
+                    Err(_) => return,
+                }
+            };
+            match unit {
+                snell::V45Record::Fin => {
+                    // Member FIN → answer the zero record and arm for the
+                    // next member head.
+                    let mut out = Vec::new();
+                    se.seal_fin(&mut out).expect("fin seal");
+                    if conn.write_all(&out).is_err() {
+                        return;
+                    }
+                    expect_head = 5;
+                }
+                snell::V45Record::Data(d) => {
+                    if expect_head == 0 {
+                        // Relay payload → echo it back.
+                        let mut out = Vec::new();
+                        if se.seal(&mut out, &d, false).is_err() || conn.write_all(&out).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    // A head record: `[01][cmd][00][hlen][host][port:2BE]`.
+                    let bad = d.len() < 6
+                        || d[0] != 0x01
+                        || d[1] != expect_head
+                        || d[2] != 0
+                        || d.len() != 4 + d[3] as usize + 2;
+                    if bad {
+                        violations
+                            .lock()
+                            .unwrap()
+                            .push(format!("bad head (want cmd {expect_head}): {d:02x?}"));
+                        return;
+                    }
+                    let hl = d[3] as usize;
+                    let host = String::from_utf8_lossy(&d[4..4 + hl]).into_owned();
+                    let port = u16::from_be_bytes([d[4 + hl], d[5 + hl]]);
+                    if expect_head == 1 {
+                        // The session anchor: `handshakeBuffer` targets the
+                        // server itself (`backendConnectWithHost` host:port).
+                        if host != "127.0.0.1" || port != self_port {
+                            violations.lock().unwrap().push(format!(
+                                "session head targets {host}:{port}, not self :{self_port}"
+                            ));
+                            return;
+                        }
+                        expect_head = 5;
+                    } else {
+                        // Member head → one `[00]` status record.
+                        let mut out = Vec::new();
+                        se.seal(&mut out, &[0x00], false).expect("status seal");
+                        if conn.write_all(&out).is_err() {
+                            return;
+                        }
+                        expect_head = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A v4 `reuse` node pointed at the loopback peer.
+    fn mux_backend(port: u16) -> Snell {
+        let n = Server {
+            kind: "Snell".into(),
+            host: "127.0.0.1".into(),
+            port,
+            password: "snell-psk".into(),
+            version: 4,
+            mux: true,
+            ..Default::default()
+        };
+        Snell {
+            host: n.host.clone(),
+            port: n.port,
+            version: 4,
+            psk: n.password.clone(),
+            method: String::new(),
+            udp_mode: 0,
+            v6mode: 0,
+            mux: true,
+            tls: None,
+            srv: n,
+            mux_sessions: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Read one payload through the status-byte consumption.
+    fn read_payload(s: &mut SnellMuxStream) -> Vec<u8> {
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).expect("member read");
+        buf[..n].to_vec()
+    }
+
+    /// The head/echo/status/FIN wire — `open`'s cmd-5 member head gets its
+    /// status byte stripped, payloads echo, `shutdown_write` sends the
+    /// empty record and the peer's FIN drains to `Ok(0)`. Then the pooled
+    /// conn takes member two on the same socket.
+    #[test]
+    fn snell_mux_members_share_one_conn_sequentially() {
+        let peer = spawn_session_peer();
+        let backend = mux_backend(peer.port);
+        let mut buf = [0u8; 4096];
+
+        let mut m1 = backend.mux_session("target.one", 443).expect("member 1");
+        m1.write_all(b"ping-one").expect("m1 write");
+        assert_eq!(read_payload(&mut m1), b"ping-one");
+        m1.shutdown_write().expect("m1 fin");
+        // The peer's zero record ends the member (`removeStreamId`) — the
+        // conn goes idle and the pool may reuse it.
+        assert_eq!(m1.read(&mut buf).expect("m1 fin read"), 0);
+        drop(m1);
+
+        let mut m2 = backend.mux_session("target.two", 8443).expect("member 2");
+        m2.write_all(b"ping-two").expect("m2 write");
+        assert_eq!(read_payload(&mut m2), b"ping-two");
+        drop(m2);
+
+        assert_eq!(
+            peer.conns.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "member 2 must reuse the pooled session conn"
+        );
+        assert!(peer.violations.lock().unwrap().is_empty());
+    }
+
+    /// `isFull` = any live member → a second `dial` while member one is
+    /// open dials a SECOND conn — the `isPoolMode` branch of
+    /// `sessionWithServer`.
+    #[test]
+    fn snell_mux_full_session_spawns_a_second_conn() {
+        let peer = spawn_session_peer();
+        let backend = mux_backend(peer.port);
+        let mut m1 = backend.mux_session("a.test", 1).expect("member 1");
+        let mut m2 = backend.mux_session("b.test", 2).expect("member 2");
+        // The sessions are independent conns; each echo comes back on the
+        // conn that carried the request.
+        m1.write_all(b"one").unwrap();
+        m2.write_all(b"two").unwrap();
+        assert_eq!(read_payload(&mut m1), b"one");
+        assert_eq!(read_payload(&mut m2), b"two");
+        drop(m1);
+        drop(m2);
+        assert_eq!(
+            peer.conns.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a busy session must not take a second member"
+        );
+        assert!(peer.violations.lock().unwrap().is_empty());
+    }
+
+    /// A nonzero member status is a named refusal — code at byte 0,
+    /// reserved byte, then the reason text.
+    #[test]
+    fn snell_mux_member_status_refusal() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut conn = l.accept().unwrap().0;
+            let mut op = snell::V45Opener::client(b"snell-psk");
+            let mut se = snell::V45Sealer::client(b"snell-psk").unwrap();
+            let mut buf = [0u8; 4096];
+            let mut heads = 0;
+            loop {
+                let unit = loop {
+                    match op.next() {
+                        Ok(Some(r)) => break r,
+                        _ => {}
+                    }
+                    match conn.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(n) => op.feed(&buf[..n]),
+                        Err(_) => return,
+                    }
+                };
+                if let snell::V45Record::Data(_) = unit {
+                    heads += 1;
+                    if heads == 2 {
+                        // member head → refusal status `[01][00]"busy"`.
+                        let mut out = Vec::new();
+                        se.seal(&mut out, b"\x01\x00busy", false).unwrap();
+                        conn.write_all(&out).unwrap();
+                    }
+                }
+            }
+        });
+        let backend = mux_backend(port);
+        let mut m = backend.mux_session("no.test", 9).expect("member");
+        let e = m.read(&mut [0u8; 32]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("refused (1)"), "{e}");
+        assert!(e.to_string().contains("busy"), "{e}");
+    }
 }
 
 #[cfg(test)]
@@ -2094,26 +3270,52 @@ mod session_interop {
         (h.to_string(), p.parse().unwrap())
     }
 
-    fn session_round_trip(version: u8, mux: bool, tls: bool) {
-        let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
-        let (thost, tport) = env_addr("SHADOWCORE_ORIGIN");
-        let backend = new(&Server {
+    fn node(host: &str, port: u16, version: u8) -> Server {
+        Server {
             kind: "Snell".into(),
             host: host.into(),
             port,
             password: "snell-psk".into(),
             version,
-            mux,
-            tls,
-            sni: if tls {
-                "snell-session.test".into()
-            } else {
-                String::new()
-            },
-            cert: std::env::var("SHADOWCORE_SNELL_SESSION_CERT").unwrap_or_default(),
             ..Default::default()
-        })
-        .expect("backend");
+        }
+    }
+
+    fn node6(host: &str, port: u16, mode: &str) -> Server {
+        let mut s = node(host, port, 6);
+        s.mode = mode.into();
+        s
+    }
+
+    fn session_round_trip(version: u8, mux: bool, tls: bool) {
+        let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
+        session_round_trip_server(
+            Server {
+                kind: "Snell".into(),
+                host: host.into(),
+                port,
+                password: "snell-psk".into(),
+                version,
+                mux,
+                tls,
+                sni: if tls {
+                    "snell-session.test".into()
+                } else {
+                    String::new()
+                },
+                cert: std::env::var("SHADOWCORE_SNELL_SESSION_CERT").unwrap_or_default(),
+                ..Default::default()
+            },
+            &format!("v{version}"),
+        );
+    }
+
+    /// One member of a `DLWSnellSession`: the dial writes the cmd-5 head
+    /// through the session conn, the status byte and reply come back as
+    /// records. The origin marker is the assertion.
+    fn session_round_trip_server(n: Server, tag: &str) {
+        let (thost, tport) = env_addr("SHADOWCORE_ORIGIN");
+        let backend = new(&n).expect("backend");
         let mut s = backend.dial(&format!("{thost}:{tport}")).expect("dial");
         s.write_all(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
             .expect("request");
@@ -2132,28 +3334,114 @@ mod session_interop {
                 Err(e) => {
                     assert!(
                         std::time::Instant::now() < deadline,
-                        "snell v{version} session tcp: stalled waiting for the origin: {e}"
+                        "snell {tag} session tcp: stalled waiting for the origin: {e}"
                     );
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
             }
         }
-        panic!("snell v{version} session tcp: origin never answered: {got:?}");
+        panic!("snell {tag} session tcp: origin never answered: {got:?}");
     }
 
-    /// v2 is always a session stream: plaintext `01 00 05` + status + raw
-    /// bytes on a plain TCP socket — the version with no record crypto.
+    /// v2 is always a `DLWSnellSession`: the SS record stream carries a
+    /// cmd-5 self-target anchor, then each member is a sealed cmd-5 head +
+    /// status record + payload records + an empty-record FIN.
     #[test]
     #[ignore = "needs the Go node: run scripts/interop.sh"]
     fn snell2_session_tcp_round_trips_through_the_go_node() {
         session_round_trip(2, false, false);
     }
 
-    /// `reuse=true` on v5: the same cmd-5 plaintext stream, inside pinned-cert
-    /// TLS — the session transport is what carries the confidentiality.
+    /// `reuse=true` on v5: the V45 record layer seals the self-target
+    /// anchor and each member's cmd-5 head — here inside pinned-cert TLS.
     #[test]
     #[ignore = "needs the Go node: run scripts/interop.sh"]
     fn snell5_reuse_session_tcp_round_trips_over_tls() {
         session_round_trip(5, true, true);
+    }
+
+    /// v4 + reuse on plain TCP: the bare record layer session.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn snell4_reuse_session_tcp_round_trips_through_the_go_node() {
+        session_round_trip(4, true, false);
+    }
+
+    /// v6 + reuse per mode: shaped is the V60 layer, unshaped is V45 with
+    /// pad 0, unsafe-raw is plaintext records — the session dialect is
+    /// identical around each.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn snell6_shaped_reuse_session_tcp_round_trips_through_the_go_node() {
+        let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
+        let mut n = node6(&host, port, "shaped");
+        n.mux = true;
+        session_round_trip_server(n, "v6 shaped");
+    }
+
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn snell6_unshaped_reuse_session_tcp_round_trips_through_the_go_node() {
+        let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
+        let mut n = node6(&host, port, "unshaped");
+        n.mux = true;
+        session_round_trip_server(n, "v6 unshaped");
+    }
+
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn snell6_raw_reuse_session_tcp_round_trips_through_the_go_node() {
+        let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
+        let mut n = node6(&host, port, "unsafe-raw");
+        n.mux = true;
+        session_round_trip_server(n, "v6 unsafe-raw");
+    }
+
+    /// The pooled session conn survives a member: `dial` #2 on the same
+    /// backend reuses the conn the first member's FIN freed — the Go peer
+    /// sees two sequential cmd-5 requests on one socket.
+    #[test]
+    #[ignore = "needs the Go node: run scripts/interop.sh"]
+    fn snell4_reuse_session_sequential_members_share_one_conn() {
+        let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
+        let (thost, tport) = env_addr("SHADOWCORE_ORIGIN");
+        let mut n = node(&host, port, 4);
+        n.mux = true;
+        let backend = new(&n).expect("backend");
+        for member in 0..2 {
+            let mut s = backend
+                .dial(&format!("{thost}:{tport}"))
+                .unwrap_or_else(|e| panic!("member {member} dial: {e}"));
+            s.write_all(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+                .expect("request");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got.extend_from_slice(&buf[..n]);
+                        if got.windows(20).any(|w| w == b"SHADOWCORE-ORIGIN-OK") {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "member {member}: stalled: {e}"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            }
+            assert!(
+                got.windows(20).any(|w| w == b"SHADOWCORE-ORIGIN-OK"),
+                "member {member}: origin never answered: {got:?}"
+            );
+            // The member's drop writes the FIN record; the session slot
+            // stays tracked until the peer's FIN lands.
+            drop(s);
+        }
     }
 }
