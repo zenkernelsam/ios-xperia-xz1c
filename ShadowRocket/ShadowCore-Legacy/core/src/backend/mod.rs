@@ -153,6 +153,11 @@ pub struct Server {
     /// of the two quietly dropped.
     #[serde(default)]
     pub kcp: bool,
+    /// The node's mKCP settings, in the engine's own JSON keys - `DLWMkcpConfig`'s `kcpSettings`:
+    /// `mtu`, `tti`, `uplinkCapacity`, `downlinkCapacity` and `congestion` - which is what the KCP
+    /// connection under an mKCP node is tuned with. Absent is the engine's own defaults.
+    #[serde(default)]
+    pub kcp_tune: crate::mkcp_conn::Tune,
     /// mKCP's forward error correction, as the engine's `DLWKcpConfig` carries it: `datashard` and
     /// `parityshard`. Zero means off, which is the engine's own gate (`parityShards > 0`), and with it
     /// on every datagram is one FEC packet rather than a bare KCP segment.
@@ -208,6 +213,7 @@ impl Default for Server {
             script: String::new(),
             mux: false,
             kcp: false,
+            kcp_tune: crate::mkcp_conn::Tune::default(),
             datashard: 0,
             parityshard: 0,
             single_mux: false,

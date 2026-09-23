@@ -91,9 +91,10 @@ fn open_socket(srv: &Server, timeout: Duration) -> io::Result<Box<dyn Stream>> {
         }
         let conv = next_conversation();
         let tune = crate::mkcp_conn::Tune {
+            // The node's own `kcpSettings`, plus the two keys its FEC is asked for under.
             datashard: srv.datashard,
             parityshard: srv.parityshard,
-            ..crate::mkcp_conn::Tune::default()
+            ..srv.kcp_tune
         };
         // The shard counts the node asks for are checked here rather than ignored: `mkcp_fec` is the one
         // answer to whether a pair can be made at all.

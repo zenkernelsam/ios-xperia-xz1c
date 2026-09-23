@@ -244,6 +244,12 @@
   默认 `0/0` = 关，所以与 Xray 的互通不受影响——Xray 这一版的 mKCP 根本没有 FEC（v2ray v5 也移除了），
   对端只有 kcptun/kcp-go 这一支。**端到端单测**：丢一个数据报由奇偶包恢复、**不需要重传**；连续性门限用
   kcp-go/ikcp 的默认 RTO（`IKCP_RTO_DEF` = 200ms），否则未测量前 `rto = 0` 会让奇偶永不发出。
+  ✅ **节点侧的 mKCP 旋钮也接上了**：`Server.kcp_tune`（JSON `kcp_tune`），键名就是引擎
+  `-[DLWMkcpConfig initWithJSON:]` 读的那五个——`mtu`(1350) / `tti`(50) / `uplinkCapacity`(5) /
+  `downlinkCapacity`(20) / `congestion`(false) ——`vmess.rs` 用它建 Tune。同一方法还读 `header` 与 `seed`，
+  而内核没有 obfs/AES 这两层，所以用 `deny_unknown_fields` **按名报错**而不是静默丢弃。`write_buffer` 不是
+  `kcpSettings` 的键（引擎也不从那里读），所以保持内核默认。in-flight 公式已核实为引擎口径：
+  `capacity/mtu/(1000/tti)`、下限 8。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

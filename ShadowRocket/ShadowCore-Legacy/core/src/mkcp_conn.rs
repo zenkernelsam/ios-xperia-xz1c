@@ -35,28 +35,39 @@ use std::collections::VecDeque;
 
 use crate::mkcp::{self, Ack, CmdOnly, Command, Data, Option as SegmentOption, Parsed, Segment};
 use crate::mkcp_fec;
+use serde::{Deserialize, Serialize};
 
-/// The knobs Xray's `Config` carries, with its defaults (`transport/internet/kcp/config.go`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The knobs the mKCP configuration carries, with the engine's own JSON keys and defaults.
+///
+/// `-[DLWMkcpConfig initWithJSON:]` reads exactly five of them from the node's `kcpSettings` - `mtu`
+/// (default 1350), `tti` (50), `uplinkCapacity` (5), `downlinkCapacity` (20) and `congestion` (false) -
+/// and the field names here are its own. Two more keys that method reads, `header` and `seed`, are the
+/// obfuscation and the security layer this kernel does not have, so they are **refused by name** rather
+/// than quietly dropped: a node that asks for one gets an error naming it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Tune {
-    /// The datagram size the two ends agree on.
+    /// The datagram size the two ends agree on (`mtu`).
     pub mtu: u32,
-    /// How often the connection flushes, in milliseconds.
+    /// How often the connection flushes, in milliseconds (`tti`).
     pub tti: u32,
-    /// MiB/s the sender assumes it has, which sizes its in-flight window.
+    /// MiB/s the sender assumes it has, which sizes its in-flight window (`uplinkCapacity`).
+    #[serde(rename = "uplinkCapacity")]
     pub uplink: u32,
-    /// The same for the receiver, which sizes what it will hold out of order.
+    /// The same for the receiver, which sizes what it will hold out of order (`downlinkCapacity`).
+    #[serde(rename = "downlinkCapacity")]
     pub downlink: u32,
-    /// How many bytes may sit in the sending window.
+    /// How many bytes may sit in the sending window. Not a `kcpSettings` key: the engine's own mKCP
+    /// config does not read one either, so this stays a kernel-side default.
     pub write_buffer: u32,
-    /// Whether packet loss moves the congestion window. Off, which is Xray's default.
+    /// Whether packet loss moves the congestion window (`congestion`; off is the engine's default too).
     pub congestion: bool,
-    /// The forward error correction's shard counts - the engine's `DLWKcpConfig` `datashard` and
-    /// `parityshard`, which is how its configuration spells them.
-    ///
-    /// Zero means off, which is the engine's own gate: it applies FEC only when `parityShards > 0`.
-    /// With it on, every datagram is one FEC packet rather than a bare segment.
+    /// The forward error correction's shard counts, which are **not** part of this object: the engine's
+    /// mKCP config has no such property (`DLWMkcpConfig`), its FEC living on the kcptun config
+    /// (`DLWKcpConfig`) instead - so these are the node's own two keys, filled in beside it.
+    #[serde(skip)]
     pub datashard: u32,
+    #[serde(skip)]
     pub parityshard: u32,
 }
 
@@ -832,6 +843,36 @@ mod tests {
             .shards(),
             Some((5, 3))
         );
+    }
+
+    /// The tune is what the node's `kcpSettings` says, read under the engine's own keys - and a key this
+    /// kernel has no layer for is refused rather than dropped.
+    #[test]
+    fn the_tune_is_read_under_the_engines_own_json_keys() {
+        let tune: Tune = serde_json::from_str(
+            r#"{"mtu":1300,"tti":20,"uplinkCapacity":3,"downlinkCapacity":9,"congestion":true}"#,
+        )
+        .expect("the engine's own keys");
+        assert_eq!(tune.mtu, 1300);
+        assert_eq!(tune.tti, 20);
+        assert_eq!(tune.uplink, 3);
+        assert_eq!(tune.downlink, 9);
+        assert!(tune.congestion);
+        assert_eq!(tune.write_buffer, Tune::default().write_buffer, "not a key");
+        assert_eq!(tune.shards(), None, "and FEC is not in this object");
+
+        // An empty object gives the engine's defaults, which is what `initWithJSON:` falls back to.
+        let empty: Tune = serde_json::from_str("{}").expect("defaults");
+        assert_eq!(
+            (empty.mtu, empty.tti, empty.uplink, empty.downlink),
+            (1350, 50, 5, 20)
+        );
+        assert!(!empty.congestion);
+
+        // `header` and `seed` are keys that method reads and this kernel has no layer for, so they are
+        // refused by name rather than quietly dropped.
+        assert!(serde_json::from_str::<Tune>(r#"{"header":"srtp"}"#).is_err());
+        assert!(serde_json::from_str::<Tune>(r#"{"seed":"a seed"}"#).is_err());
     }
 
     /// What FEC changes on the wire: without it a datagram is a bare KCP segment, with it every

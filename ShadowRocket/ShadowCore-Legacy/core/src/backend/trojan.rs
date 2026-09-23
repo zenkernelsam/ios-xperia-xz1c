@@ -182,6 +182,7 @@ mod tests {
             keepalive: String::new(),
             datashard: 0,
             parityshard: 0,
+            kcp_tune: crate::mkcp_conn::Tune::default(),
         }
     }
 
