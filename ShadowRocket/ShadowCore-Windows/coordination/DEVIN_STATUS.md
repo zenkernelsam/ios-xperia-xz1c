@@ -15,6 +15,7 @@ updated_at: 2026-09-23
 
 - **工具链**：`.tools/zig`（zig 0.14.0）+ `.tools/zigcc.exe`（Go 包装：剥掉 cc-rs 追加的 `--target=<rust-triple>`——zig 不解析该四段式——再转发 `zig cc -target <zig-triple>`）；8.3 短路径规避 `C:\Users\Cisco He` 空格断词。**WSL2 Ubuntu-22.04 原生工具链**（root：build-essential/gcc 11.4 + rustup stable 1.98.1）用于真实编译与测试。
 - **`cargo check` 跨编译（Windows 宿主机）**：`x86_64-unknown-linux-gnu` ✓ 0 错误；`aarch64-unknown-linux-musl` ✓；`aarch64-apple-darwin` ✓——zig 自带 glibc/musl/macOS sysroot。
+- **WSL 原生 release 构建**：`cargo build --release` 成功产出 11.7MB Linux ELF；`-version`/`-gen-config` 正常；**`-tun-selftest` 在 Linux 真实通过**——创建内核 TUN 设备 tun0、`ifconfig` 配置 10.9.0.1/30、生成流量并从设备读到真实报文（48B IPv6 内核报文），exit 0。设备回收 `ip link del tun0` 已验证清理。
 - **Android 实证**：`aarch64-linux-android` ✓ 0 错误——经 `.tools/androcc.exe`（Go 包装）调本机已装 NDK 28.2.13676358 真 clang `--target=aarch64-linux-android24`（剥 cc-rs 的 Rust triple 追加）。
 - **HarmonyOS 实证**：`aarch64-unknown-linux-ohos` ✓ 0 错误——rust-std 已发布（tier-2），经 `.tools/ohoscc.exe` 调本机 DevEco Studio OpenHarmony SDK `native/llvm/bin/clang.exe`（OHOS clang 15.0.4）+ `native/sysroot`。用户点名的全部五平台（Win/Linux/macOS/Android/OHOS）代码级可移植性逐一实证。
 - **WSL 原生实证**：源码 rsync 至 `/root/shadowcore-linux`（不触碰 Windows target/）→ `cargo build` **成功产出 Linux ELF** → `cargo test --test-threads=4` **697 passed / 0 failed / 122 ignored / 21.07s**（少 17 项为 `cfg(windows)` 门控的 Wintun/DeviceWait 用例，属预期）。同轮 Windows `cargo test`：**714/0/122**，`cargo fmt --check` clean。
