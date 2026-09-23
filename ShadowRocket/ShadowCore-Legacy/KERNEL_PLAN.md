@@ -327,6 +327,16 @@
   ① **数据分片当场就要送 KCP**（不管奇偶有没有重建出东西），② 重建出的码字是 `[SIZE][segment]`，要**跳过 2 字节**。
   补上后 `kcp::` 13 条与 `mux_session` 5 条全绿，全库门禁通过。下一步：给这条路接一个**调用者**，以及补其余
   密码名（blowfish/3des/xor/salsa20）与 AEAD 分支。
+- **kcptun 路（`core/src/kcp.rs` + `core/src/mux_session.rs`）的调用者：选定规则已取证（2026-09-23）**。
+  引擎的选择器是 `-[DLWServer sessionClass]`：先看 `supportsHTTP2` ⇒ **`DLWHTTP2Session`**；再看会话名，
+  **`"kcptun"` ⇒ `DLWKcpSession`**（其后依次 `"cloak"`⇒`DLWCloakSession`、`"gost"`⇒`DLWGostSession`…）。
+  另一条证据：引擎的 mKCP（`DLWMkcpConnection`）是挂在 **V2ray session 之下**的传输 ——
+  `-[DLWV2raySession writeData:withTimeout:streamId:]` 里走 `[self kcp]`，所以"Xray 路"就是 `DLWMkcpConfig` 那条，
+  与 `DLWKcpConfig`/`DLWKcpSession` 的 **kcptun 路是两条不同的路**。
+  `DLWKcpConfig` 的属性与默认（`configWithDictionary:` 的 CFSTR 直接读出）：`mode`(默认 `fast`)、`crypt`(默认 `aes`)、
+  `key`、`keepalive`、`smuxver`（另按前几次取证还有 `nocomp`/`acknodelay`/`rcvwnd`/`dscp`/`datashard`/`parityshard`）。
+  ⇒ **接线规格**：节点给一个会话名，`kcptun` 时选这条路，并把上面这些键（`crate::kcp::Tune` 已有 `crypt`/`key`/
+  `datashard`/`parityshard` 与 `by_mode` 的四种 mode）补上 `keepalive`/`smuxver`/`acknodelay`/`dscp` 即可。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
