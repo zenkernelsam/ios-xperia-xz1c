@@ -2229,6 +2229,7 @@ func main() {
 	snellPSK := "snell-psk"
 	snellMode := "shaped"
 	vmessQuic := false
+	vlessQuic := false
 	vmessUUID := ""
 	snellReuse := false
 	snellObfs := ""
@@ -2385,6 +2386,8 @@ func main() {
 			snellReuse = true
 		case "-vmess-quic":
 			vmessQuic = true
+		case "-vless-quic":
+			vlessQuic = true
 		case "-vmess-uuid":
 			if len(args) < 2 {
 				fmt.Fprintln(os.Stderr, "-vmess-uuid needs a value")
@@ -2708,6 +2711,13 @@ func main() {
 	}
 	if vmessQuic {
 		if err := serveVmessQuic(args[0], vmessUUID, tlsCertPath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if vlessQuic {
+		if err := serveVlessQuic(args[0], vmessUUID, tlsCertPath); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -4903,6 +4913,123 @@ func vmessQuicHandle(c net.Conn, uuid [16]byte) error {
 			return err
 		}
 	}
+}
+
+// --- vless over single-QUIC (same DLWQuicSocket path, VLESS class) --------
+//
+// The head is plaintext `[0][uuid:16][addonLen][addon][cmd][port:2BE][atyp]
+// [addr]` on the QUIC stream — `isSingleQuic` swaps the transport under the
+// same `DLWVmessBackend`, no crypto beyond QUIC's own TLS.
+
+func serveVlessQuic(port string, uuidStr string, tlsCertPath string) error {
+	uuidBytes, err := parseUUID(uuidStr)
+	if err != nil {
+		return err
+	}
+	cert, der, err := selfSignedCert("vless-quic.test")
+	if err != nil {
+		return err
+	}
+	if tlsCertPath != "" {
+		if err := os.WriteFile(tlsCertPath, der, 0o600); err != nil {
+			return err
+		}
+	}
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: mustPort(port)})
+	if err != nil {
+		return err
+	}
+	qln, err := quic.ListenEarly(udp, &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"hq-29", "h2"},
+	}, &quic.Config{})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("listening %s vless obfs=quic (cert vless-quic.test)\n", udp.LocalAddr())
+	ctx := context.Background()
+	for {
+		conn, err := qln.Accept(ctx)
+		if err != nil {
+			return err
+		}
+		go func() {
+			str, err := conn.AcceptStream(ctx)
+			if err != nil {
+				conn.CloseWithError(0, "")
+				return
+			}
+			vlessQuicHandle(&quicStreamConn{Stream: str, conn: conn}, uuidBytes)
+		}()
+	}
+}
+
+func vlessQuicHandle(c net.Conn, uuid [16]byte) error {
+	defer c.Close()
+	head := make([]byte, 19)
+	if _, err := io.ReadFull(c, head); err != nil {
+		return err
+	}
+	if head[0] != 0 || !bytes.Equal(head[1:17], uuid[:]) {
+		return fmt.Errorf("vless-quic: bad version/uuid")
+	}
+	pos := 17
+	addonLen := int(head[pos])
+	pos++
+	if addonLen > 0 {
+		if _, err := io.ReadFull(c, make([]byte, addonLen)); err != nil {
+			return err
+		}
+	}
+	cmd := head[pos]
+	pos++
+	pb := make([]byte, 2)
+	if _, err := io.ReadFull(c, pb); err != nil {
+		return err
+	}
+	port := binary.BigEndian.Uint16(pb)
+	ab := make([]byte, 1)
+	if _, err := io.ReadFull(c, ab); err != nil {
+		return err
+	}
+	var host string
+	switch ab[0] {
+	case 1:
+		a := make([]byte, 4)
+		io.ReadFull(c, a)
+		host = net.IP(a).String()
+	case 2:
+		dl := make([]byte, 1)
+		io.ReadFull(c, dl)
+		d := make([]byte, dl[0])
+		io.ReadFull(c, d)
+		host = string(d)
+	case 3:
+		a := make([]byte, 16)
+		io.ReadFull(c, a)
+		host = net.IP(a).String()
+	default:
+		return fmt.Errorf("vless-quic: bad atyp %x", ab[0])
+	}
+	fmt.Printf("vless-quic connect %s:%d cmd=%d\n", host, port, cmd)
+
+	up, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))), 10*time.Second)
+	if err != nil {
+		return fmt.Errorf("vless-quic: dial %s:%d: %w", host, port, err)
+	}
+	defer up.Close()
+	// Response head `[ver][addonLen]` then the raw stream, both ways.
+	if _, err := c.Write([]byte{0, 0}); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	go func() {
+		io.Copy(c, up)
+		close(done)
+	}()
+	io.Copy(up, c)
+	<-done
+	return nil
 }
 
 func parseUUID(s string) ([16]byte, error) {

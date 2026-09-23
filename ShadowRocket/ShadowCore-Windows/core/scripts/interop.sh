@@ -1229,6 +1229,23 @@ else
 fi
 killwait ${PIDS[-1]}; unset 'PIDS[-1]'
 
+# Same isSingleQuic socket for the VLESS class — plaintext head on the QUIC
+# stream, `[0][0]` response head, raw relay both ways.
+VQUIC=$(freeport)
+spawn "$BIN" -vless-quic -vmess-uuid "$UUID" \
+  -tls-cert "$WORK/vlessquic.der" "$VQUIC" >"$WORK/vless-quic.log" 2>&1
+if wait_port "$VQUIC" && [ -f "$WORK/vlessquic.der" ]; then
+  ENV_OVERRIDES=(SHADOWCORE_VLESS_QUIC_INTEROP="127.0.0.1:$VQUIC" \
+                 SHADOWCORE_INTEROP_UUID="$UUID" \
+                 SHADOWCORE_INTEROP_CERT="$WORK/vlessquic.der" \
+                 SHADOWCORE_INTEROP_SNI="vless-quic.test" \
+                 SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN")
+  run_ignored "vless obfs=quic vs Go quic-go node" 1 vless_over_quic_reaches
+else
+  bad "vless-quic: Go node did not start"; tail -5 "$WORK/vless-quic.log"
+fi
+killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+
 # --- socks5 udp associate ---------------------------------------------------
 # Two legs: the direct backend to a Go UDP echoer (address parsing, the
 # per-destination relay map, the reply-header rebuild), then the SS backend to

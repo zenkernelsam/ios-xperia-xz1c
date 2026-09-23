@@ -1362,6 +1362,15 @@ mod tests {
         reaches_with("Vmess", "SHADOWCORE_VMESS_QUIC_INTEROP", "quic", "");
     }
 
+    /// `obfs=quic` on VLESS — the same `isSingleQuic` socket swap, but the
+    /// head stays plaintext (`[0][uuid][0][cmd][port][atyp][addr]`) on the
+    /// QUIC stream; the peer is the Go quic-go leg that decodes it.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vless_over_quic_reaches_through_a_node() {
+        reaches_with("VLESS", "SHADOWCORE_VLESS_QUIC_INTEROP", "quic", "");
+    }
+
     /// `mux=1` — the `DLWMuxSocket`/`DLWV2raySession` shape: both dials ride
     /// one VMess connection whose head carries command 3 and no destination.
     /// The peer is Xray's mux.cool server (`"mux":{"enabled":true}` on the
