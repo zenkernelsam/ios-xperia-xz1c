@@ -257,6 +257,15 @@
   **最外层**（`flush` 最后加、`recv` 最先去），FEC 在它里面。读侧与两侧实现一样只跳过定长；计数器
   srtp/utp/wechat/dtls 与对端一样从随机起步。**按名拒绝**：`dns`（一整个 DNS 应答）与 `custom`（调用方
   提供的 mask）；`seed`（AES 安全层）仍未实现，也是报错而不是静默。
+  ⚠️ **它的活对端验证还没做成（2026-09-23 一次尝试，已回滚，未提交）**：Xray 这一版把 header 换成了
+  `streamSettings.udpmasks`（类型名 `header-srtp`/`header-utp`/`header-wechat`/`header-dtls`/`header-wireguard`，
+  还有 `header-dns`/`header-custom`，均已取证）；我按此把 interop 的 mKCP 段改成六种 header 各跑一轮，
+  但那次跑（含 `none`）**全部失败**：Xray 日志是反复 `kcp: Connection closed`、origin 一个请求都没收到。
+  两种要查的可能：① 我那一次性 harness 与 interop.sh 有差异（端口/目标/origin 目录）；② 测试里新加的
+  `kcp_tune` 字段导致的回归。**另有真 bug（优先修）**：忽略型用例 `mkcp_carries_a_body_both_ways_through_a_node`
+  的等待循环**没有截止时间**（只在读报错时 sleep 5ms 重试），所以节点不应答时它会无限自旋——本次它空转
+  了 19 分钟才被人工终止；同类里 Snell 的用例是有界循环（`for _ in 0..200`），这个应改成同样的写法 + 一个
+  deadline，让“连不上”快速失败而不是挂死。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
