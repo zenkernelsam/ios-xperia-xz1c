@@ -15,7 +15,7 @@
 use super::{obfs, ws, Backend, Datagrams, Server};
 use crate::io_util::{Stream, TcpStreamBox};
 use crate::tls;
-use crate::vmess::{self, Chunked, Keys, RESP_LEN_RECORD};
+use crate::vmess::{self, Body, Keys, Sec, RESP_LEN_RECORD};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
@@ -187,24 +187,13 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     // change and is not smuggled in here.
     let uuid = vmess::parse_uuid(&srv.password)?;
     match srv.kind.as_str() {
-        "Vmess" => {
-            let security = if srv.method.is_empty() {
-                "aes-128-gcm"
-            } else {
-                srv.method.as_str()
-            };
-            if security != "aes-128-gcm" {
-                return Err(format!(
-                    "VMess security {security:?} is not implemented; aes-128-gcm is, and the others \
-                     (chacha20-poly1305, none) each need their own chunk transform rather than a \
-                     different key"
-                ));
-            }
-            Ok(Box::new(Vmess {
-                srv: srv.clone(),
-                uuid,
-            }))
-        }
+        "Vmess" => Ok(Box::new(Vmess {
+            srv: srv.clone(),
+            uuid,
+            // `sub_1001D1FBC`'s method table: auto/empty/unrecognized →
+            // aes-128-gcm, plus chacha20-poly1305, none and zero.
+            sec: vmess::security(&srv.method),
+        })),
         "VLESS" => Ok(Box::new(Vless {
             srv: srv.clone(),
             uuid,
@@ -218,6 +207,16 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
 struct Vmess {
     srv: Server,
     uuid: [u8; 16],
+    sec: Sec,
+}
+
+impl Vmess {
+    /// The binary's `var115` for this class: `tls || obfs in {quic,wss,ssl}`.
+    /// The obfs whitelist here has none of those, so it reduces to `tls`.
+    /// Length masking (`ShakeSizeParser`) runs only when it is clear.
+    fn masked(&self) -> bool {
+        !self.srv.tls
+    }
 }
 
 impl Backend for Vmess {
@@ -226,14 +225,23 @@ impl Backend for Vmess {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        let (head, keys) = vmess::request_header(&self.uuid, target, vmess::CMD_TCP, now_secs())
-            .map_err(invalid)?;
+        let (head, keys) = vmess::request_header(
+            &self.uuid,
+            target,
+            vmess::CMD_TCP,
+            now_secs(),
+            self.sec,
+            self.masked(),
+        )
+        .map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head)?;
         // The header is the first thing on the wire, and the body's first chunk
         // follows it without a gap - which is what the author's
         // `backendEncodePacketWithBuffer:` plus `backendWriteVmessData` produce
         // (or the handshake carries it whole when `?ed=` embeds early data).
-        Ok(Box::new(VmessStream::new(inner, keys).map_err(invalid)?))
+        Ok(Box::new(
+            VmessStream::new(inner, keys, self.sec, self.masked(), false).map_err(invalid)?,
+        ))
     }
 
     fn udp_capable(&self) -> bool {
@@ -251,15 +259,22 @@ impl Backend for Vmess {
         // open; only the header's command byte and the body's per-chunk
         // datagram boundary differ.
         let target = format!("{host}:{port}");
-        let (head, keys) = vmess::request_header(&self.uuid, &target, vmess::CMD_UDP, now_secs())
-            .map_err(invalid)?;
+        let (head, keys) = vmess::request_header(
+            &self.uuid,
+            &target,
+            vmess::CMD_UDP,
+            now_secs(),
+            self.sec,
+            false,
+        )
+        .map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head)?;
         // The datagram channel runs non-blocking like the relay sockets it
         // stands in for: `recv` reports WouldBlock when no packet arrived, and
         // `send` keeps the caller's plaintext on a full queue.
         inner.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
-            stream: VmessStream::new(inner, keys).map_err(invalid)?,
+            stream: VmessStream::new(inner, keys, self.sec, false, true).map_err(invalid)?,
         }))
     }
 }
@@ -430,7 +445,7 @@ impl Datagrams for VlessUdp {
 /// The write direction: a chunk sender and the ciphertext that has not reached
 /// the socket yet.
 struct WriteSide {
-    sender: Chunked,
+    sender: Body,
     out: Vec<u8>,
     out_off: usize,
 }
@@ -447,7 +462,7 @@ enum In {
 struct ReadSide {
     keys: Keys,
     state: In,
-    receiver: Chunked,
+    receiver: Body,
     /// Bytes read but not yet consumed as a whole record.
     wire: Vec<u8>,
     wire_off: usize,
@@ -476,9 +491,15 @@ enum Decoded {
 }
 
 impl VmessStream {
-    fn new(inner: Box<dyn Stream>, keys: Keys) -> Result<VmessStream, String> {
-        let sender = Chunked::new(keys.body_key, keys.body_iv)?;
-        let receiver = Chunked::new(keys.resp_key, keys.resp_iv)?;
+    fn new(
+        inner: Box<dyn Stream>,
+        keys: Keys,
+        sec: Sec,
+        masked: bool,
+        datagram: bool,
+    ) -> Result<VmessStream, String> {
+        let sender = Body::new(sec, keys.body_key, keys.body_iv, masked, datagram)?;
+        let receiver = Body::new(sec, keys.resp_key, keys.resp_iv, masked, datagram)?;
         Ok(VmessStream {
             inner,
             w: Arc::new(Mutex::new(WriteSide {
@@ -530,6 +551,22 @@ fn try_decode(r: &mut ReadSide) -> Result<Decoded, String> {
                 compact(&mut r.wire, &mut r.wire_off);
             }
             In::Body => {
+                // `zero` on a stream carries no framing at all — the binary
+                // skips `sub_1001D20E8` for enum 2 when `+232 < 0x10`, so every
+                // byte that arrives is payload.
+                if r.receiver.passthrough() {
+                    let avail = r.wire.len() - r.wire_off;
+                    if avail == 0 {
+                        compact(&mut r.wire, &mut r.wire_off);
+                        return Ok(Decoded::Need);
+                    }
+                    r.plain.clear();
+                    r.plain.extend_from_slice(&r.wire[r.wire_off..]);
+                    r.wire_off = r.wire.len();
+                    r.off = 0;
+                    compact(&mut r.wire, &mut r.wire_off);
+                    return Ok(Decoded::Plain);
+                }
                 let len = match r.awaiting {
                     Some(n) => n,
                     None => {
@@ -537,15 +574,17 @@ fn try_decode(r: &mut ReadSide) -> Result<Decoded, String> {
                             compact(&mut r.wire, &mut r.wire_off);
                             return Ok(Decoded::Need);
                         }
-                        let n = u16::from_be_bytes([r.wire[r.wire_off], r.wire[r.wire_off + 1]])
-                            as usize;
+                        let field = [r.wire[r.wire_off], r.wire[r.wire_off + 1]];
                         r.wire_off += 2;
+                        // `sub_1001D3944`: the decoded value is the whole
+                        // record — ciphertext and tag plus the trailing pad —
+                        // and the shake bytes are spent exactly once, here at
+                        // the boundary, so a split payload never re-reads them.
+                        let n = r.receiver.read_len(field);
                         r.awaiting = Some(n);
                         n
                     }
                 };
-                // A body chunk's prefix already counts the tag, unlike the response
-                // head's length record, whose decrypted value counts the plaintext.
                 let need = len;
                 if r.wire.len() - r.wire_off < need {
                     compact(&mut r.wire, &mut r.wire_off);
@@ -554,7 +593,7 @@ fn try_decode(r: &mut ReadSide) -> Result<Decoded, String> {
                 let rec = r.wire[r.wire_off..r.wire_off + need].to_vec();
                 r.wire_off += need;
                 r.awaiting = None;
-                let plain = r.receiver.open(&rec)?;
+                let plain = r.receiver.open_frame(&rec)?;
                 r.plain.clear();
                 r.plain.extend_from_slice(&plain);
                 r.off = 0;
@@ -959,6 +998,11 @@ mod tests {
         srv.password = uuid;
         srv.obfs = obfs.into();
         srv.path = path.into();
+        // `SHADOWCORE_INTEROP_METHOD` selects the VMess security; the node
+        // negotiates it from the request head's nibble.
+        if let Ok(m) = std::env::var("SHADOWCORE_INTEROP_METHOD") {
+            srv.method = m;
+        }
         let backend = new(&srv).expect("backend");
 
         let mut conn = backend.dial(&target).expect("dial");
@@ -1191,20 +1235,24 @@ mod tests {
         assert!(new(&node("Vmess")).is_ok());
     }
 
-    /// A security this backend does not implement is named rather than silently
-    /// treated as the default, because a wrong byte here is a broken connection, not
-    /// a slower one.
+    /// Every method the engine's table knows builds a backend: `auto`, the
+    /// empty string and unrecognized names land on the AEAD default, while
+    /// `chacha20-poly1305`, `none` and `zero` select their own securities.
     #[test]
-    fn an_unimplemented_vmess_security_is_named() {
-        let mut s = node("Vmess");
-        s.method = "chacha20-poly1305".into();
-        let e = new(&s).err().expect("refused");
-        assert!(e.contains("chacha20-poly1305"), "got: {e}");
-
-        // An empty method means the modern default rather than an error.
-        let mut s = node("Vmess");
-        s.method = String::new();
-        assert!(new(&s).is_ok());
+    fn every_vmess_security_the_engine_knows_builds() {
+        for method in [
+            "",
+            "auto",
+            "aes-128-gcm",
+            "chacha20-poly1305",
+            "none",
+            "zero",
+            "unrecognized",
+        ] {
+            let mut s = node("Vmess");
+            s.method = method.into();
+            assert!(new(&s).is_ok(), "method {method:?} should build");
+        }
     }
 
     #[test]
@@ -1298,6 +1346,9 @@ mod tests {
                 fin: Arc::clone(&fin),
             }),
             keys,
+            Sec::AesGcm,
+            true,
+            false,
         )
         .expect("stream");
         (s, dead, fin)
@@ -1383,6 +1434,9 @@ mod tests {
                 fin: Arc::clone(&fin2),
             }),
             keys,
+            Sec::AesGcm,
+            true,
+            false,
         )
         .expect("stream");
         s2.write_all(b"data").expect("written");

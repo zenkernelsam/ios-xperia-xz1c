@@ -1,13 +1,32 @@
 # Devin 交付状态
 
-status: READY_FOR_REVIEW
+status: WORKING
 iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A33（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs / Socks5·SSocks5·HTTP·HTTPS / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证 / **Sudoku**：KIP+record AEAD+数独混淆+HTTP mask 全克隆，官方 Go peer 十矩阵实证 / **Lua**：DLWLuaBackend 全克隆——vendored Lua 5.3 VM + http/crypto/network/backend 四模块 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
-candidate_head: 3ff7db770620e03c6f1e57428ce26a630811e21f
-candidate_fingerprint: a5778e8958571990cabffa17f9fca54fa2ba5a1f286767d09f682868067559e4
+candidate_head: UNSET
+candidate_fingerprint: UNSET
 feedback_seen: R011
 updated_at: 2026-09-23
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
+
+## A34 自主包 — VMess 安全矩阵全克隆（aes-128-gcm / chacha20-poly1305 / none / zero + SHAKE128 长度掩码 + 尾随随机垫）
+
+**证据链（IDA/PacketTunnel 逐函数 decompile+反汇编核对：方法表 `sub_1001D1FBC`（strcasecmp）、头构造 `sub_1001D2A88`、chunk 分发 `sub_1001D20E8`/`sub_1001D217C`、GCM seal `sub_1001D31A0`、chacha seal `sub_1001D33C4`、长度帧 `sub_1001D3524`、解码 `sub_1001D3944`、nonce/密钥初始化 `sub_1001D30C0`、手抄 RFC8439 `sub_100004484`、EVP 包装 `sub_1002666DC/…76C/…C4C/…51C`、`backendWriteVmessData` `0x1000D10C8`、`backendEncodePacketWithBuffer:` `0x1000D0D4C`、prepend/append 原语 `sub_1000C1908/…C19F8/…C15A0`）**：
+
+- **方法→枚举**：`auto`/`aes-128-gcm`/空/未识别→20；`chacha20-poly1305`→37；`none`→0；`zero`→2。头低半字节：20→3、37→4、0/2→5（其他→1）；options：裸TCP GCM/chacha→13、none→5、zero→0；UDP/TLS→1；zero-UDP→1。头垫 nibble 仅 AEAD 随机 0..15。
+- **掩码帧（裸TCP，`var115==0 && +232<0x10`）**：SHAKE128(iv) 每记录读 2B→`pad=byte1&0x3F`（仅 sec≠0），再读 2B→mask；线上 `mask2 = be16(pad+sealed_len)^shake2`，布局 `[mask2][sealed(ct+tag)][pad 尾随随机]`。**`none` 只读 mask 对**（无 pad 对）：`be16(len)^shake2‖pt`。TLS/datagram 全为 `be16(len)` 明文无前述消耗。
+- **zero**：TCP 完全裸透传（`sub_1001D20E8` 被跳过）；datagram 保留 `be16(len)‖pt`。
+- **nonce**：`be16(ctr)‖iv[2:12]`，seal 后 ctr++（首帧 ctr=0）。**chacha 密钥扩展 `MD5(k)‖MD5(MD5(k))`→32B**。AEAD sealed=ct‖tag16（EVP GET_TAG 追加）。
+- **分块阈值**：AEAD `len≥16367(0x3FEF)`→4096/帧（`len-16367` 无符号比较技巧）；`none` 仅 `len+2>0xFFFE` 时 4096 重分块；`backendWriteVmessData` 单写否则整帧。
+- **响应头**：var114（alterId=0 AEAD）对全 sec 一致——resp_len/resp_head 盐串与既有实现相同。
+
+**Rust 实现**：`Sec` 四态 + vendored SHAKE128（Keccak-f1600，24 轮 RC/ROT 表）+ `Body{sec,cipher,iv,counter,shake,datagram,padlen}` 单方向变换（`seal_into`/`read_len`/`open_frame`/`passthrough`）；`request_header` 增 `(sec, masked)` 二参；backend `Vmess.sec = security(&srv.method)`、`masked = !srv.tls`、UDP `masked=false`+`datagram=true`；读路径 `try_decode` 改 `read_len`+`open_frame`+zero 直通分支。
+
+**验证（全部实测 exit 0）**：
+
+- 新增单测 9 项全绿：SHAKE128 FIPS-202 空串 KAT（`7f9c2ba4e88f…`）、MD5 扩展、方法表（含大小写/未知→GCM）、四 sec×masked/plain 双帧回环、掩码帧形状断言（`field=5+16+pad`、尾随垫）、none 掩码仅耗 mask 对+裸载荷、zero TCP 裸透/UDP 保帧、篡改拒绝、计数器推进语义。
+- **Xray 26.3.27 独立互通四腿全绿**：同一 vmess inbound（alterId=0）逐 method `auto`/`chacha20-poly1305`/`none`/`zero` 跑 `vmess_carries_a_body_both_ways_through_a_node`——掩码长度+尾随垫+逐 sec 头 nibble/options 被生产级实现对拍确认；另有 vmess UDP echo 腿绿。
+- 全套 `cargo test`：**722 passed / 0 failed / 122 ignored**（较上版 +8）；`cargo fmt` clean。
 
 ## P1 可移植性审计与实证（Linux/macOS/Android/HarmonyOS 迁移面）
 
