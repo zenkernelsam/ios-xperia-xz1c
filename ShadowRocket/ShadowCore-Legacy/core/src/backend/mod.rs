@@ -153,6 +153,13 @@ pub struct Server {
     /// of the two quietly dropped.
     #[serde(default)]
     pub kcp: bool,
+    /// mKCP's forward error correction, as the engine's `DLWKcpConfig` carries it: `datashard` and
+    /// `parityshard`. Zero means off, which is the engine's own gate (`parityShards > 0`), and with it
+    /// on every datagram is one FEC packet rather than a bare KCP segment.
+    #[serde(default)]
+    pub datashard: u32,
+    #[serde(default)]
+    pub parityshard: u32,
     /// Whether this node keeps **one** mux session rather than a group of them - the engine's
     /// `-[DLWServer isSingleMux]`, and the first thing `-[DLWMuxSessionGroup initWithServer:manager:]`
     /// reads.
@@ -201,6 +208,8 @@ impl Default for Server {
             script: String::new(),
             mux: false,
             kcp: false,
+            datashard: 0,
+            parityshard: 0,
             single_mux: false,
             keepalive: String::new(),
         }

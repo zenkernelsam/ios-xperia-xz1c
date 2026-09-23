@@ -160,7 +160,7 @@ fn invert(field: &Field, matrix: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
     for column in 0..n {
         let pivot = (column..n)
             .find(|row| work[*row][column] != 0)
-            .ok_or_else(|| "snell: a singular shard matrix".to_string())?;
+            .ok_or_else(|| "mkcp: a singular shard matrix".to_string())?;
         work.swap(column, pivot);
         inverse.swap(column, pivot);
         let divisor = work[column][column];
@@ -202,7 +202,7 @@ impl Encoder {
     pub fn new(data: usize, parity: usize) -> Result<Encoder, String> {
         if data == 0 || parity == 0 || data + parity > MAX_SHARDS {
             return Err(format!(
-                "snell: FEC needs a positive data and parity count totalling {MAX_SHARDS} or less, not \
+                "mkcp: FEC needs a positive data and parity count totalling {MAX_SHARDS} or less, not \
                  {data}+{parity}"
             ));
         }
@@ -315,7 +315,7 @@ impl Decoder {
     pub fn new(data: usize, parity: usize) -> Result<Decoder, String> {
         if data == 0 || parity == 0 || data + parity > MAX_SHARDS {
             return Err(format!(
-                "snell: FEC needs a positive data and parity count totalling {MAX_SHARDS} or less, not \
+                "mkcp: FEC needs a positive data and parity count totalling {MAX_SHARDS} or less, not \
                  {data}+{parity}"
             ));
         }

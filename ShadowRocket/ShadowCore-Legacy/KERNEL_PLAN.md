@@ -238,8 +238,12 @@
   **证据**：KAT 与 `core/scripts/mkcp-fec-peer`（用 kcp-go 自己的 RS 库打印的向量）**逐字节相同**，含丢包
   重建结果；另 4 条单测：不连续集不发奇偶但 seqid 仍进、分片不足不重建、类型与槽位不符被拒、重复包不算数。
   一处**未定**并已写进模块头：引擎读侧按 `SIZE-2` 取段，这里按 kcp-go（跳过 8 字节、用包长）；引擎写侧不在
-  语料里，所以它往 SIZE 写什么没有取证。**尚未接线**：`mkcp_conn.rs` 还没按配置启用它，所以与 Xray 的互通
-  不受影响——Xray 这一版的 mKCP 根本没有 FEC（v2ray v5 也移除了），对端只有 kcptun/kcp-go 这一支。
+  语料里，所以它往 SIZE 写什么没有取证。**已接线**：`Tune.datashard`/`Tune.parityshard`（引擎
+  `DLWKcpConfig` 的两个键名，节点上按 JSON 读 `datashard=` / `parityshard=`，`vmess.rs` 在拨号前用它建 Tune
+  并校验这两个数）→ `Conn::flush` 把每个段封成一个 FEC 包、`Conn::recv` 拆回来并把重建出的段喂回 KCP。
+  默认 `0/0` = 关，所以与 Xray 的互通不受影响——Xray 这一版的 mKCP 根本没有 FEC（v2ray v5 也移除了），
+  对端只有 kcptun/kcp-go 这一支。**端到端单测**：丢一个数据报由奇偶包恢复、**不需要重传**；连续性门限用
+  kcp-go/ikcp 的默认 RTO（`IKCP_RTO_DEF` = 200ms），否则未测量前 `rto = 0` 会让奇偶永不发出。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

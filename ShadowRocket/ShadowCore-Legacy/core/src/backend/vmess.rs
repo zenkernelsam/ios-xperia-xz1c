@@ -90,11 +90,20 @@ fn open_socket(srv: &Server, timeout: Duration) -> io::Result<Box<dyn Stream>> {
             ));
         }
         let conv = next_conversation();
+        let tune = crate::mkcp_conn::Tune {
+            datashard: srv.datashard,
+            parityshard: srv.parityshard,
+            ..crate::mkcp_conn::Tune::default()
+        };
+        // The shard counts the node asks for are checked here rather than ignored: `mkcp_fec` is the one
+        // answer to whether a pair can be made at all.
+        if let Some((data, parity)) = tune.shards() {
+            crate::mkcp_fec::Encoder::new(data, parity)
+                .and_then(|_| crate::mkcp_fec::Decoder::new(data, parity))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
         return Ok(Box::new(crate::backend::mkcp::MkcpStream::connect(
-            &srv.host,
-            srv.port,
-            conv,
-            crate::mkcp_conn::Tune::default(),
+            &srv.host, srv.port, conv, tune,
         )?));
     }
     let tcp = crate::backend::connect_to_node(srv.front.as_ref(), &srv.host, srv.port, timeout)?;

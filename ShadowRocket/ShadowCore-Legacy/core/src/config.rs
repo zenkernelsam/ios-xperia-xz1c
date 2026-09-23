@@ -962,6 +962,8 @@ mod tests {
                     kcp: false,
                     single_mux: false,
                     keepalive: String::new(),
+                    datashard: 0,
+                    parityshard: 0,
                 },
             ],
         };
