@@ -32,6 +32,13 @@ updated_at: 2026-09-23
 - **独立 Go peer 互通六腿全绿**：`snell2_session`（SS 记录流）、`snell4_reuse`（V45 明文 TCP）、`snell4_reuse_sequential`（同连接双成员串行——peer 日志同连接两次 `snell-mux connect`）、`snell5_reuse`（V45 over pinned-TLS——**此腿暴露了共享锁死锁并促成 poll 驱动修订**）、`snell6_{shaped,unshaped,raw}_reuse`（V60/V45-pad0/明文记录）。
 - 全套 `cargo test`：**746 passed / 0 failed / 132 ignored**；`cargo fmt` clean；Go peer `go build` ok。
 
+## A39b 收尾 — Snell 会话生命周期边界回归（`tcpSocketDidDisconnect` 语义定案）
+
+- **`tcpSocketDidDisconnect:withError:`（0x10004c7f4）定案**：err==nil（对端干净关闭）→ `muxSessionDidDisconnect:withError:nil` —— 成员 conn 正常排空，读侧得 EOF；err≠nil → 错误路径。实现修正：`SessUnit::Eof` 现在给每个存活/挂离槽位 `ended=true`+唤醒（`read` 中 `ended` 先于 `dead` 判定 → 排干后 `Ok(0)`），同时 `dead` 置位拒绝新成员；损坏传输仍走 `Err`。
+- **新增 4 条环回回归**（均 PASS）：`snell_mux_clean_eof_drains_members_to_eof`（干净 EOF 排干成员而非报错）、`snell_mux_fin_in_flight_keeps_the_session_full`（成员 FIN 在飞期间 `isFull` 保持 → 成员二开新连接；对端迟到的零记录仍落在成员一）、`snell_mux_concurrent_dials_never_double_attach`（并发 `mux_session` 原子选择+挂接，双连接）、`snell_mux_broken_transport_is_an_error`（记录流腐坏 → Err 而非假 EOF）。
+- **验证**：`session_tests` **14/0**；snell 全套 **38/0/31**；全量 `cargo test` **750/0/132**（一次 ssr loopback `tcp_verify_sha1_dials` ConnectionReset 抖动，单跑即绿）；`cargo fmt` clean。
+- **运维事件**：本轮中 Codex 5 分钟同步周期曾把工作区 `snell.rs` 回滚到 HEAD（未提交编辑被冲掉一次，已重打并即时提交 `21069dfc`）；此后工作正常。
+
 ## A38 自主包 — mux 路由谓词全克隆 + mux.cool 保真修订（`setServer:`/`sessionClass`/`supportsMux` 逐位移植）
 
 **证据链（IDA 逐函数 decompile：`supportsMux` `0x1000657BC`、`supportsL3` `0x100065670`、`supportsXudp` `0x100065594`、`supportsHTTP2` `0x10006854C`、`supportsPluginMux` `0x100065B6C`、`supportsTrojan` `0x1000684AC`、`isSingleQuic` `0x10006654C`、`isSingleMux` `0x1000662E8`、`usesNativeMuxForServer` `0x1001144F8`、`-[DLWChainSocket setServer:]` `0x100082F58`、`-[DLWServer sessionClass]` `0x1000BB1E8`、`-[DLWV2raySession writePayload:…]` 块 `sub_1001414B8`、`marshal` `0x1000A1754`、`appendTodata` `0x1000A1A34`、`parseMuxBuffer` `0x100141D10`、`sessionForConnection`/`isFull`/`total`/`shouldRemove`/`setIdleOptionWithString:`/`initWithServer:manager:` 组语义）**：
