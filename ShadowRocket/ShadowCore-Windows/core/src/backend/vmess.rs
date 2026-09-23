@@ -193,12 +193,12 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             // `sub_1001D1FBC`'s method table: auto/empty/unrecognized →
             // aes-128-gcm, plus chacha20-poly1305, none and zero.
             sec: vmess::security(&srv.method),
-            mux_session: Mutex::new(None),
+            mux_sessions: Mutex::new(Vec::new()),
         })),
         "VLESS" => Ok(Box::new(Vless {
             srv: srv.clone(),
             uuid,
-            mux_session: Mutex::new(None),
+            mux_sessions: Mutex::new(Vec::new()),
         })),
         other => Err(format!(
             "{other} is not one of the two protocols this backend serves"
@@ -210,11 +210,12 @@ struct Vmess {
     srv: Server,
     uuid: [u8; 16],
     sec: Sec,
-    /// `DLWMuxSessionGroup` reduced to its single-session case: `mux=1` dials
-    /// share one VMess connection (cmd-3 head, no target) and each dial opens
-    /// a mux stream on it. A dead session is replaced on the next dial, which
-    /// is `sessionWithServer:`'s `shouldRemove` path.
-    mux_session: Mutex<Option<Arc<crate::mux_cool::MuxSession>>>,
+    /// `DLWMuxSessionGroup`: the sessions this node keeps (cmd-3 head, no
+    /// target), reused until dead, full (`total > 7`), or idle-expired —
+    /// `sessionForConnection:`'s pool selection. Vmess is neither
+    /// `isSingleMux` nor pool-mode (AnyTLS/Snell), so it lands on the
+    /// default reuse-first-usable rule.
+    mux_sessions: Mutex<Vec<Arc<crate::mux_cool::MuxSession>>>,
 }
 
 impl Vmess {
@@ -244,14 +245,14 @@ impl Vmess {
         )?))
     }
 
-    /// `sessionWithServer:` — reuse the live session or open a fresh VMess
-    /// connection with the `flags & 0x800` head (cmd 3, no destination).
+    /// `sessionWithServer:` — reuse the first live, non-full session or open
+    /// a fresh VMess connection with the `flags & 0x800` head (cmd 3, no
+    /// destination). Dead and idle-expired sessions are evicted here, keeping
+    /// one idle session alive like `minIdleSession = 1`.
     fn mux_conn(&self) -> io::Result<Arc<crate::mux_cool::MuxSession>> {
-        let mut g = self.mux_session.lock().unwrap();
-        if let Some(s) = &*g {
-            if s.usable() {
-                return Ok(s.clone());
-            }
+        let mut g = self.mux_sessions.lock().unwrap();
+        if let Some(s) = mux_pick(&mut g, mux_idle_timeout(&self.srv)) {
+            return Ok(s);
         }
         let (head, keys) =
             vmess::request_header_mux(&self.uuid, now_secs(), self.sec, self.masked())
@@ -259,8 +260,70 @@ impl Vmess {
         let inner = open_obfs(&self.srv, &head)?;
         let io = VmessStream::new(inner, keys, self.sec, self.masked(), false).map_err(invalid)?;
         let s = crate::mux_cool::MuxSession::new(Box::new(io))?;
-        *g = Some(s.clone());
+        g.push(s.clone());
         Ok(s)
+    }
+}
+
+/// `-[DLWMuxSessionGroup setIdleOptionWithString:]` — the binary reads the
+/// `keepalive` "check,timeout,min" triple; our `keepalive` field carries the
+/// seconds, so `< 5` falls back to the binary's `15 + arc4random(15)` default.
+fn mux_idle_timeout(srv: &Server) -> std::time::Duration {
+    let secs = if srv.keepalive >= 5 {
+        srv.keepalive
+    } else {
+        let mut b = [0u8; 1];
+        let _ = getrandom::fill(&mut b);
+        15 + (b[0] % 15) as u64
+    };
+    std::time::Duration::from_secs(secs)
+}
+
+/// `sessionForConnection:` — evict dead sessions and idle-expired ones past
+/// `minIdleSession = 1`, then hand back the first that is not `isFull`
+/// (`total > 7`). `None` means the caller opens a fresh session.
+fn mux_pick(
+    pool: &mut Vec<Arc<crate::mux_cool::MuxSession>>,
+    idle: std::time::Duration,
+) -> Option<Arc<crate::mux_cool::MuxSession>> {
+    pool.retain(|s| s.usable());
+    let mut kept_idle = 0usize;
+    pool.retain(|s| {
+        if s.stream_count() == 0 && s.idle_expired(idle) {
+            kept_idle += 1;
+            kept_idle <= 1
+        } else {
+            true
+        }
+    });
+    pool.iter().find(|s| !s.is_full()).cloned()
+}
+
+/// The mux branch of `-[DLWChainSocket setServer:]` for this class: socket
+/// type 2 with a `DLWV2raySession` is implemented; every other dialect the
+/// dispatch can name gets an honest refusal instead of the wrong framing.
+fn mux_route(srv: &Server, datagram: bool) -> io::Result<bool> {
+    match srv.socket_kind(datagram) {
+        crate::backend::SocketKind::Mux => match srv.mux_session_kind() {
+            crate::backend::MuxSessionKind::V2ray => Ok(true),
+            kind => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{}: mux session kind {kind:?} is the binary's choice but \
+                     only DLWV2raySession (mux.cool) is implemented",
+                    srv.kind
+                ),
+            )),
+        },
+        crate::backend::SocketKind::SingleQuic => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{}: obfs/plugin selects DLWQuicSocket (single QUIC); that \
+                 socket kind is not implemented for this backend",
+                srv.kind
+            ),
+        )),
+        _ => Ok(false),
     }
 }
 
@@ -280,9 +343,9 @@ impl Backend for Vmess {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        // `-[DLWServer supportsMux]`: `mux=1` makes every type mux-capable, so
-        // `DLWChainSocket` picks type 2 → `DLWMuxSocket` → `DLWV2raySession`.
-        if self.srv.mux {
+        // `-[DLWChainSocket setServer:]` → `sessionClass` — mux.cool only
+        // when the binary would pick socket type 2 with `DLWV2raySession`.
+        if mux_route(&self.srv, false)? {
             return self.dial_mux(target);
         }
         let (head, keys) = vmess::request_header(
@@ -315,9 +378,9 @@ impl Backend for Vmess {
         _atyp: u8,
         _quic_matched: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
-        // `supportsMux` sends datagrams down the same mux socket too — a
-        // network-2 stream, not a cmd-2 head.
-        if self.srv.mux {
+        // `setServer:` sends datagrams down the mux socket too (only Snell
+        // is exempted) — a network-2 stream, not a cmd-2 head.
+        if mux_route(&self.srv, true)? {
             return self.dial_udp_mux(host, port);
         }
         // The UDP command runs on the same connection the stream dial would
@@ -347,23 +410,21 @@ impl Backend for Vmess {
 struct Vless {
     srv: Server,
     uuid: [u8; 16],
-    /// The same single-session group as `Vmess` — `sub_1001D3B20(a3=0)` writes
-    /// the cmd-3 no-target VLESS head the session rides on.
-    mux_session: Mutex<Option<Arc<crate::mux_cool::MuxSession>>>,
+    /// The same session group as `Vmess` — `sub_1001D3B20(a3=0)` writes the
+    /// cmd-3 no-target VLESS head each session rides on.
+    mux_sessions: Mutex<Vec<Arc<crate::mux_cool::MuxSession>>>,
 }
 
 impl Vless {
     fn mux_conn(&self) -> io::Result<Arc<crate::mux_cool::MuxSession>> {
-        let mut g = self.mux_session.lock().unwrap();
-        if let Some(s) = &*g {
-            if s.usable() {
-                return Ok(s.clone());
-            }
+        let mut g = self.mux_sessions.lock().unwrap();
+        if let Some(s) = mux_pick(&mut g, mux_idle_timeout(&self.srv)) {
+            return Ok(s);
         }
         let head = crate::vless::request_head_mux(&self.uuid);
         let inner = open_obfs(&self.srv, &head)?;
         let s = crate::mux_cool::MuxSession::new(inner)?;
-        *g = Some(s.clone());
+        g.push(s.clone());
         Ok(s)
     }
 }
@@ -374,7 +435,9 @@ impl Backend for Vless {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        if self.srv.mux {
+        // Same `setServer:`/`sessionClass` gate as `Vmess` — VLESS shares
+        // `DLWVmessBackend` in the binary.
+        if mux_route(&self.srv, false)? {
             let meta = mux_meta(target)?;
             return Ok(Box::new(self.mux_conn()?.open(meta, false)?));
         }
@@ -395,7 +458,7 @@ impl Backend for Vless {
         _atyp: u8,
         _quic: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
-        if self.srv.mux {
+        if mux_route(&self.srv, true)? {
             let meta = mux_meta(&format!("{host}:{port}"))?;
             return Ok(Box::new(crate::mux_cool::MuxDatagrams::new(
                 self.mux_conn()?.open(meta, true)?,

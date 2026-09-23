@@ -408,6 +408,13 @@ fn parse_server(v: &str) -> Server {
             // `reuse=true` maps to `mux` in the original's config reader
             // (`+[DLWConfigReader parseProxyWithName:value:]` Snell branch).
             "reuse" | "mux" => s.mux = matches!(v.trim(), "1" | "true"),
+            // `xtls=1` — the `supportsMux` gate that keeps VLESS XTLS off the
+            // mux socket.
+            "xtls" => s.xtls = matches!(v.trim(), "1" | "true"),
+            // `plugin=kcptun` / `pluginParam={...}` — the plugin name and its
+            // option dict (`supportsPluginMux`/`isSingleQuic` inputs).
+            "plugin" => s.plugin = v.trim().to_string(),
+            "plugin-param" | "pluginParam" => s.plugin_param = percent_decode(v.trim()),
             "path" => s.path = v.trim().to_string(),
             "peer" => s.peer = v.trim().to_string(),
             // A ';'-separated list — commas are the positional separator.

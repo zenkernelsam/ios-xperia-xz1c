@@ -139,13 +139,14 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
 }
 
 impl Snell {
-    /// `usesSessionCrypto` — `supportsMux && version ∈ {2,4,5,6}` with
-    /// `supportsMux` = `v2 always, v4–v6 only when reuse` for Snell. The
-    /// session's transport (TLS) provides the crypto, so the record layer
-    /// is skipped and the stream is plaintext inside it.
+    /// `usesSessionCrypto` — `supportsMux && version ∈ {2,4,5,6}` on a
+    /// standalone (non-mux, non-datagram) connection, which is what this
+    /// backend object models. `supports_mux` is the binary's exact gate:
+    /// Snell v2 always; v4–v6 only with `reuse`; v1/v3 plus the obfs/plugin
+    /// overrides (`mkcp`/`quic`/`xhttp`/`h2`/`grpc`, plugin mux) the type
+    /// list adds.
     fn uses_session_crypto(&self) -> bool {
-        let supports_mux = self.version == 2 || (self.mux && self.version >= 4);
-        supports_mux && matches!(self.version, 2 | 4 | 5 | 6)
+        self.srv.supports_mux() && matches!(self.version, 2 | 4 | 5 | 6)
     }
 
     /// `connectCommand`: 5 when `usesSessionCrypto` or version==2, else 1.
@@ -1832,7 +1833,14 @@ mod session_tests {
 
     fn snell(version: u8, mux: bool) -> Snell {
         Snell {
-            srv: Server::default(),
+            // `supports_mux` reads the server's own fields — the node a real
+            // config parse produces, not a bare default.
+            srv: Server {
+                kind: "Snell".into(),
+                version,
+                mux,
+                ..Server::default()
+            },
             host: "n.test".into(),
             port: 1,
             version,
@@ -1898,7 +1906,10 @@ mod session_tests {
     fn qnode(sport: u16, v: u8, udp: u8, mux: bool, obfs: &str) -> Snell {
         Snell {
             srv: Server {
+                kind: "Snell".into(),
                 obfs: obfs.into(),
+                version: v,
+                mux,
                 ..Default::default()
             },
             host: "127.0.0.1".into(),

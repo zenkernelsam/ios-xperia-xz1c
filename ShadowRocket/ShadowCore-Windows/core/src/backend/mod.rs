@@ -89,9 +89,23 @@ pub struct Server {
     #[serde(default)]
     pub padding: bool,
     /// `reuse=true` in the original's config (`mux` internally) — Snell
-    /// session streams on v2 always and on v4–v6 when set.
+    /// session streams on v2 always and on v4–v6 when set. It is only an
+    /// *input* to `supports_mux`/`mux_session_kind` — never mux on it alone.
     #[serde(default)]
     pub mux: bool,
+    /// `xtls` in the original's server description — VLESS XTLS flow. Set
+    /// nodes are excluded from the generic mux layer (`supportsMux`'s gate).
+    #[serde(default)]
+    pub xtls: bool,
+    /// `plugin` in the original's server description — the transport plugin
+    /// name (`kcptun`/`cloak`/`gost`/`v2ray-plugin`/`obfs-local`…).
+    #[serde(default)]
+    pub plugin: String,
+    /// `pluginParam` in the original's server description — a JSON dict of
+    /// plugin options (`route`, `mux`, `mode`, …). Positional configs spell
+    /// it `plugin-param` percent-encoded, like `obfs-param`.
+    #[serde(default, alias = "pluginParam", alias = "plugin-param")]
+    pub plugin_param: String,
     /// HTTP obfs request path (`path` in the original; `/` when empty).
     #[serde(default)]
     pub path: String,
@@ -211,6 +225,9 @@ impl Default for Server {
             user: String::new(),
             padding: false,
             mux: false,
+            xtls: false,
+            plugin: String::new(),
+            plugin_param: String::new(),
             path: String::new(),
             peer: String::new(),
             random_hosts: Vec::new(),
@@ -235,6 +252,243 @@ impl Default for Server {
             link: String::new(),
             allow_insecure: false,
         }
+    }
+}
+
+/// Which socket `-[DLWChainSocket setServer:]` (0x100082f58) selects for a
+/// connection, in the binary's exact precedence: L3 tunnel, Sudoku-datagram
+/// carve-out, single QUIC stream, generic mux, else plain TCP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketKind {
+    /// type 0 — one TCP connection per stream.
+    Plain,
+    /// type 2 — `DLWMuxSocket`; a session from `mux_session_kind` carries
+    /// every stream. Datagram Snell is excluded by the binary itself.
+    Mux,
+    /// type 3 — the L3 tunnel adapters (WireGuard/OpenConnect/MASQUE/
+    /// Tailscale).
+    L3,
+    /// type 4 — `DLWQuicSocket`: one QUIC connection per socket.
+    SingleQuic,
+}
+
+/// The `-[DLWServer sessionClass]` dispatch (0x1000bb1e8) — which
+/// `DLWMuxSession` dialect a mux socket creates. Each arm is an early return
+/// in the binary, so the order below is the precedence order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuxSessionKind {
+    Http2,
+    Kcp,
+    Cloak,
+    Gost,
+    Hysteria,
+    Http3,
+    Tuic,
+    Mieru,
+    Ssh,
+    AnyTls,
+    Sudoku,
+    Snell,
+    TrustTunnel,
+    TrustTunnel3,
+    Xhttp,
+    /// `DLWV2raySession` — mux.cool, the default for every unmatched type.
+    V2ray,
+}
+
+impl Server {
+    /// `-[DLWServer supportsL3]` (0x100065670) — types whose backend owns a
+    /// virtual interface rather than streams.
+    pub fn supports_l3(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "WireGuard" | "OpenConnect" | "MASQUE" | "Tailscale"
+        )
+    }
+
+    /// `-[DLWServer supportsXudp]` (0x100065594) — `udp=3` XUDP, VLESS/Vmess
+    /// only.
+    pub fn supports_xudp(&self) -> bool {
+        self.udp == 3 && matches!(self.kind.as_str(), "VLESS" | "Vmess")
+    }
+
+    /// `-[DLWServer supportsHTTP2]` (0x10006854c) — type HTTP2, a plugin
+    /// `mode` of http2/grpc, or obfs h2/grpc.
+    pub fn supports_http2(&self) -> bool {
+        self.kind == "HTTP2"
+            || matches!(
+                self.plugin_param_get("mode").as_deref(),
+                Some("http2") | Some("grpc")
+            )
+            || matches!(self.obfs.as_str(), "h2" | "grpc")
+    }
+
+    /// `-[DLWServer supportsPluginMux]` (0x100065b6c): kcptun and cloak
+    /// always; gost when `route` starts with `m` or is `quic`; v2ray-plugin
+    /// when `mux` is absent entirely, or set truthy, or `mode=quic`.
+    pub fn supports_plugin_mux(&self) -> bool {
+        match self.plugin.as_str() {
+            "kcptun" | "cloak" => true,
+            "gost" => match self.plugin_param_get("route") {
+                Some(r) => r.starts_with('m') || r == "quic",
+                None => false,
+            },
+            "v2ray-plugin" => match self.plugin_param_raw("mux") {
+                None => true,
+                Some(v) => {
+                    v.as_bool().unwrap_or(false)
+                        || self.plugin_param_get("mode").as_deref() == Some("quic")
+                }
+            },
+            _ => false,
+        }
+    }
+
+    /// `-[DLWServer supportsTrojan]` (0x1000684ac) — `mux && type=="Trojan"`,
+    /// which routes the connection through `DLWGostSession`.
+    pub fn supports_trojan(&self) -> bool {
+        self.mux && self.kind == "Trojan"
+    }
+
+    /// `-[DLWServer isSingleQuic]` (0x10006654c) — obfs `quic`, or
+    /// v2ray-plugin with `mode=quic`.
+    pub fn is_single_quic(&self) -> bool {
+        self.obfs == "quic"
+            || (self.plugin == "v2ray-plugin"
+                && self.plugin_param_get("mode").as_deref() == Some("quic"))
+    }
+
+    /// `-[DLWServer isSingleMux]` (0x1000662e8) — servers whose group keeps a
+    /// single shared session (kcptun/mkcp/xhttp/Hysteria*/HTTP2/TUIC/SSH/
+    /// Juicity/v2ray-plugin).
+    pub fn is_single_mux(&self) -> bool {
+        self.plugin == "kcptun"
+            || matches!(self.obfs.as_str(), "mkcp" | "xhttp")
+            || self.kind.starts_with("Hysteria")
+            || matches!(self.kind.as_str(), "HTTP2" | "TUIC" | "SSH" | "Juicity")
+            || self.plugin == "v2ray-plugin"
+    }
+
+    /// `-[DLWServer supportsMux]` (0x1000657bc), the gate for socket type 2.
+    ///
+    /// `mux=1` accepts everything except xtls and Snell v<4 — but Snell v2 is
+    /// accepted anyway. `mux=0` accepts Snell v2 plus the type/obfs/plugin
+    /// list below. The binary's `proto.integerValue` is our `version` field
+    /// (the Snell dialect); for non-Snell types `is_snell` makes it dead.
+    pub fn supports_mux(&self) -> bool {
+        let is_snell = self.kind == "Snell";
+        let version = self.version as i64;
+        if self.mux {
+            let gated = if self.xtls {
+                true
+            } else {
+                is_snell && version < 4
+            };
+            if !gated || (is_snell && version == 2) {
+                return true;
+            }
+        } else if is_snell && version == 2 {
+            return true;
+        }
+        self.kind.starts_with("Hysteria")
+            || matches!(
+                self.kind.as_str(),
+                "TUIC" | "Mieru" | "SSH" | "AnyTLS" | "Juicity" | "HTTP3" | "TrustTunnel"
+            )
+            || matches!(self.obfs.as_str(), "mkcp" | "quic" | "xhttp")
+            || self.supports_plugin_mux()
+            || self.supports_http2()
+    }
+
+    /// `+[DLWSudokuConfig usesNativeMuxForServer:]` (0x1001144f8) — Sudoku's
+    /// own stream dialect, gated out by every other mux capability.
+    fn sudoku_native_mux(&self) -> bool {
+        self.kind == "Sudoku"
+            && self.mux
+            && !self.xtls
+            && !self.is_single_mux()
+            && !self.is_single_quic()
+            && !self.supports_plugin_mux()
+            && !self.supports_http2()
+    }
+
+    /// `-[DLWServer sessionClass]` (0x1000bb1e8) — the mux dialect dispatch.
+    pub fn mux_session_kind(&self) -> MuxSessionKind {
+        use MuxSessionKind::*;
+        if self.supports_http2() {
+            Http2
+        } else if self.plugin == "kcptun" {
+            Kcp
+        } else if self.plugin == "cloak" {
+            Cloak
+        } else if self.plugin == "gost" || self.supports_trojan() {
+            Gost
+        } else if self.kind.starts_with("Hysteria") {
+            Hysteria
+        } else if self.kind == "HTTP3" {
+            Http3
+        } else if self.kind == "TUIC" || self.kind == "Juicity" {
+            Tuic
+        } else if self.kind == "Mieru" {
+            Mieru
+        } else if self.kind == "SSH" {
+            Ssh
+        } else if self.kind == "AnyTLS" {
+            AnyTls
+        } else if self.sudoku_native_mux() {
+            Sudoku
+        } else if self.kind == "Snell" {
+            Snell
+        } else if self.kind == "TrustTunnel" {
+            if self.alpn.split(',').any(|a| a.trim() == "h3") {
+                TrustTunnel3
+            } else {
+                TrustTunnel
+            }
+        } else if self.obfs == "xhttp" {
+            Xhttp
+        } else {
+            V2ray
+        }
+    }
+
+    /// `-[DLWChainSocket setServer:]` (0x100082f58) — the socket-type switch:
+    /// L3 first, Sudoku datagrams exempted, single QUIC, then mux (never for
+    /// a Snell datagram), else a plain socket.
+    pub fn socket_kind(&self, is_datagram: bool) -> SocketKind {
+        if self.supports_l3() {
+            return SocketKind::L3;
+        }
+        if !(is_datagram && self.kind == "Sudoku") {
+            if self.is_single_quic() {
+                return SocketKind::SingleQuic;
+            }
+            if self.supports_mux() && (!is_datagram || self.kind != "Snell") {
+                return SocketKind::Mux;
+            }
+        }
+        SocketKind::Plain
+    }
+
+    /// One string value out of the `pluginParam` JSON dict; missing or
+    /// non-string becomes `None`.
+    pub fn plugin_param_get(&self, key: &str) -> Option<String> {
+        match self.plugin_param_raw(key)? {
+            serde_json::Value::String(s) => Some(s),
+            v => Some(v.to_string().trim_matches('"').to_string()),
+        }
+    }
+
+    /// The raw JSON value for a `pluginParam` key (`mux` arrives as a bool,
+    /// not a string).
+    fn plugin_param_raw(&self, key: &str) -> Option<serde_json::Value> {
+        if self.plugin_param.is_empty() {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(&self.plugin_param)
+            .ok()?
+            .get(key)
+            .cloned()
     }
 }
 
@@ -716,5 +970,200 @@ mod tests {
         let built = r.build(&srv("Echo")).unwrap();
         assert_eq!(built.name(), "echo");
         assert_eq!(r.entry("Echo").unwrap().class, "TestEcho");
+    }
+}
+
+#[cfg(test)]
+mod mux_dispatch_tests {
+    use super::*;
+
+    fn s(kind: &str) -> Server {
+        Server {
+            kind: kind.into(),
+            ..Server::default()
+        }
+    }
+
+    /// `-[DLWServer supportsMux]` — the mux=1 gate: everything except xtls
+    /// and Snell v<4 (v2 exempted); mux=0 → the type/obfs/plugin list only.
+    #[test]
+    fn supports_mux_matches_the_binary_gate() {
+        // mux=1: every type is mux-capable...
+        for kind in ["Vmess", "VLESS", "Shadowsocks", "Brook", "Trojan", "HTTP"] {
+            let mut srv = s(kind);
+            srv.mux = true;
+            assert!(srv.supports_mux(), "{kind} mux=1");
+        }
+        // ...except xtls...
+        let mut srv = s("VLESS");
+        srv.mux = true;
+        srv.xtls = true;
+        assert!(!srv.supports_mux(), "xtls gates mux off");
+        // ...and Snell v<4 — except v2 which is exempted.
+        for (v, want) in [(1, false), (2, true), (3, false), (4, true), (5, true)] {
+            let mut srv = s("Snell");
+            srv.mux = true;
+            srv.version = v;
+            assert_eq!(srv.supports_mux(), want, "snell v{v} mux=1");
+        }
+        // mux=0: only Snell v2 and the fixed type list.
+        let mut srv = s("Snell");
+        srv.version = 2;
+        assert!(srv.supports_mux(), "snell v2 muxes without reuse");
+        for v in [1, 3, 4, 5] {
+            let mut srv = s("Snell");
+            srv.version = v;
+            assert!(!srv.supports_mux(), "snell v{v} without reuse");
+        }
+        for kind in [
+            "TUIC",
+            "Mieru",
+            "SSH",
+            "AnyTLS",
+            "Juicity",
+            "HTTP3",
+            "TrustTunnel",
+        ] {
+            assert!(s(kind).supports_mux(), "{kind} is always mux-capable");
+        }
+        let mut srv = s("Hysteria2");
+        assert!(srv.supports_mux(), "Hysteria* prefix");
+        srv = s("Hysteria");
+        assert!(srv.supports_mux());
+        // mux=0 on a non-listed type → no.
+        assert!(!s("Vmess").supports_mux());
+        assert!(!s("Shadowsocks").supports_mux());
+        // obfs list entries qualify even with mux=0.
+        for obfs in ["mkcp", "quic", "xhttp"] {
+            let mut srv = s("Vmess");
+            srv.obfs = obfs.into();
+            assert!(srv.supports_mux(), "obfs={obfs}");
+        }
+        let mut srv = s("Vmess");
+        srv.obfs = "h2".into();
+        assert!(srv.supports_mux(), "obfs=h2 via supportsHTTP2");
+        // plugin mux: kcptun/cloak unconditionally; v2ray-plugin's rules.
+        for plugin in ["kcptun", "cloak"] {
+            let mut srv = s("Shadowsocks");
+            srv.plugin = plugin.into();
+            assert!(srv.supports_mux(), "plugin={plugin}");
+        }
+        let mut srv = s("Shadowsocks");
+        srv.plugin = "v2ray-plugin".into();
+        assert!(srv.supports_mux(), "v2ray-plugin without a mux key");
+        srv.plugin_param = r#"{"mux":false}"#.into();
+        assert!(!srv.supports_mux(), "explicit mux=0 disables it");
+        srv.plugin_param = r#"{"mux":false,"mode":"quic"}"#.into();
+        assert!(srv.supports_mux(), "mode=quic still qualifies");
+        // gost: route m* or quic.
+        let mut srv = s("Shadowsocks");
+        srv.plugin = "gost".into();
+        srv.plugin_param = r#"{"route":"mwss"}"#.into();
+        assert!(srv.supports_mux());
+        srv.plugin_param = r#"{"route":"tls"}"#.into();
+        assert!(!srv.supports_mux());
+    }
+
+    /// `-[DLWChainSocket setServer:]` — the socket-type precedence.
+    #[test]
+    fn socket_kind_follows_set_server() {
+        // L3 wins outright.
+        for kind in ["WireGuard", "OpenConnect", "MASQUE", "Tailscale"] {
+            let mut srv = s(kind);
+            srv.mux = true;
+            assert_eq!(srv.socket_kind(false), SocketKind::L3, "{kind}");
+        }
+        // Sudoku datagrams are carved out of both QUIC and mux.
+        let mut srv = s("Sudoku");
+        srv.mux = true;
+        srv.obfs = "quic".into();
+        assert_eq!(srv.socket_kind(true), SocketKind::Plain);
+        assert_eq!(srv.socket_kind(false), SocketKind::SingleQuic);
+        // single QUIC beats mux.
+        let mut srv = s("Vmess");
+        srv.mux = true;
+        srv.obfs = "quic".into();
+        assert_eq!(srv.socket_kind(false), SocketKind::SingleQuic);
+        // mux — but never for a Snell datagram.
+        let mut srv = s("Vmess");
+        srv.mux = true;
+        assert_eq!(srv.socket_kind(false), SocketKind::Mux);
+        assert_eq!(srv.socket_kind(true), SocketKind::Mux);
+        let mut srv = s("Snell");
+        srv.mux = true;
+        srv.version = 4;
+        assert_eq!(srv.socket_kind(false), SocketKind::Mux);
+        assert_eq!(srv.socket_kind(true), SocketKind::Plain, "snell udp no mux");
+        // Plain fallback: no mux support at all.
+        assert_eq!(s("Vmess").socket_kind(false), SocketKind::Plain);
+        let mut srv = s("VLESS");
+        srv.mux = true;
+        srv.xtls = true;
+        assert_eq!(srv.socket_kind(false), SocketKind::Plain);
+    }
+
+    /// `-[DLWServer sessionClass]` — the dialect each mux socket spawns.
+    #[test]
+    fn mux_session_kind_matches_session_class() {
+        use MuxSessionKind::*;
+        let mut srv = s("Vmess");
+        srv.mux = true;
+        assert_eq!(srv.mux_session_kind(), V2ray);
+        srv.plugin = "kcptun".into();
+        assert_eq!(srv.mux_session_kind(), Kcp);
+        srv.plugin = "cloak".into();
+        assert_eq!(srv.mux_session_kind(), Cloak);
+        srv.plugin = "gost".into();
+        srv.plugin_param = r#"{"route":"mws"}"#.into();
+        assert_eq!(srv.mux_session_kind(), Gost);
+        let mut srv = s("Trojan");
+        srv.mux = true;
+        assert_eq!(srv.mux_session_kind(), Gost);
+        assert_eq!(s("TUIC").mux_session_kind(), Tuic);
+        assert_eq!(s("Juicity").mux_session_kind(), Tuic);
+        assert_eq!(s("Mieru").mux_session_kind(), Mieru);
+        assert_eq!(s("SSH").mux_session_kind(), Ssh);
+        assert_eq!(s("AnyTLS").mux_session_kind(), AnyTls);
+        assert_eq!(s("Hysteria2").mux_session_kind(), Hysteria);
+        assert_eq!(s("HTTP3").mux_session_kind(), Http3);
+        let mut srv = s("Snell");
+        srv.mux = true;
+        srv.version = 4;
+        assert_eq!(srv.mux_session_kind(), Snell);
+        // TrustTunnel splits on the h3 ALPN.
+        let mut srv = s("TrustTunnel");
+        assert_eq!(srv.mux_session_kind(), TrustTunnel);
+        srv.alpn = "h3,h2".into();
+        assert_eq!(srv.mux_session_kind(), TrustTunnel3);
+        // obfs=xhttp overrides the V2ray default; h2 picks HTTP2 first.
+        let mut srv = s("Shadowsocks");
+        srv.mux = true;
+        srv.obfs = "xhttp".into();
+        assert_eq!(srv.mux_session_kind(), Xhttp);
+        srv.obfs = "h2".into();
+        assert_eq!(srv.mux_session_kind(), Http2);
+        // Sudoku's native dialect needs the supportsMux path too.
+        let mut srv = s("Sudoku");
+        srv.mux = true;
+        assert_eq!(srv.mux_session_kind(), Sudoku);
+        srv.xtls = true;
+        assert_eq!(srv.mux_session_kind(), V2ray, "xtls defeats native mux");
+    }
+
+    /// `supportsXudp` is `udp=3` on VLESS/Vmess only.
+    #[test]
+    fn xudp_gate_is_udp3_on_v2_types() {
+        let mut srv = s("VLESS");
+        srv.udp = 3;
+        assert!(srv.supports_xudp());
+        let mut srv = s("Vmess");
+        srv.udp = 3;
+        assert!(srv.supports_xudp());
+        let mut srv = s("Trojan");
+        srv.udp = 3;
+        assert!(!srv.supports_xudp());
+        let mut srv = s("VLESS");
+        srv.udp = 2;
+        assert!(!srv.supports_xudp());
     }
 }

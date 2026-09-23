@@ -72,8 +72,19 @@ fn meta_len_of(payload: &[u8]) -> usize {
 ///
 /// `payload` is the whole stream payload; for a New frame it begins with
 /// `[port:2BE][atype:1][addr]`, which the marshaller lifts into the metadata
-/// section, chunking whatever remains at 0x2000.
-pub fn marshal(sid: u16, status: u8, network: u8, payload: &[u8], xudp: bool) -> Vec<u8> {
+/// section, chunking whatever remains at 0x2000. `xudp` and `loopback` are
+/// frame flags: the binary's `sub_1001414B8` sets them only on New frames
+/// (`xudp = session.xudp && isDatagram`, `loopback = backend==nil ||
+/// websocket`), but `marshal` emits their sections for any status — LABEL_13
+/// sits past the New branch — so this does too.
+pub fn marshal(
+    sid: u16,
+    status: u8,
+    network: u8,
+    payload: &[u8],
+    xudp: bool,
+    loopback: bool,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(6 + payload.len() + 16);
     out.extend_from_slice(&[0, 0]); // metaLen placeholder, patched below
     out.extend_from_slice(&sid.to_be_bytes());
@@ -82,14 +93,22 @@ pub fn marshal(sid: u16, status: u8, network: u8, payload: &[u8], xudp: bool) ->
     let mut off = 0usize;
     if status == STATUS_NEW {
         out.push(network);
-        let mlen = meta_len_of(payload).min(payload.len());
-        out.extend_from_slice(&payload[..mlen]);
-        off = mlen;
-        if xudp {
-            let b = (sid as u32).to_be_bytes();
-            out.extend_from_slice(&b);
-            out.extend_from_slice(&b);
+        if loopback {
+            // The binary's self-connect marker — `16777343` and `2130771968`
+            // laid down little-endian, verbatim.
+            out.extend_from_slice(&[0x01, 0x00, 0x00, 0x7F, 0xFF, 0xFF, 0x00]);
+        } else {
+            let mlen = meta_len_of(payload).min(payload.len());
+            out.extend_from_slice(&payload[..mlen]);
+            off = mlen;
         }
+    }
+    if xudp {
+        // LABEL_13: the session id twice, big-endian — reachable for every
+        // status when the flag is set.
+        let b = (sid as u32).to_be_bytes();
+        out.extend_from_slice(&b);
+        out.extend_from_slice(&b);
     }
     let metalen = (out.len() - 2) as u16;
     out[0..2].copy_from_slice(&metalen.to_be_bytes());
@@ -258,9 +277,13 @@ impl Parser {
                         self.addr_len -= left;
                         return Ok(events);
                     }
-                    self.state = 6;
                     i += self.addr_len as usize;
                     self.addr_len = 0;
+                    // The binary sets state 6 unconditionally — a meta-only
+                    // New frame (option 0, which its own marshaller emits for
+                    // the request write) would desync its reader. Deliberate
+                    // superset: option 0 ends the frame here instead.
+                    self.state = if self.option & 1 != 0 { 6 } else { 0 };
                     continue;
                 }
                 13 => self.state = 14,
@@ -336,6 +359,9 @@ struct State {
     /// Session-level EOF/error: every stream reports end from then on
     /// (`prepareDisconnect` / `muxSessionDidDisconnect`).
     dead: Option<String>,
+    /// `markSessionIdle` — when the live-stream count dropped to zero.
+    /// `None` while a stream is open or the session has just started.
+    idle_since: Option<std::time::Instant>,
 }
 
 struct WriteCore {
@@ -442,6 +468,9 @@ impl MuxSession {
                     wakes: HashMap::new(),
                     ended: HashSet::new(),
                     dead: None,
+                    // A fresh session starts idle — `markSessionIdle` never
+                    // ran, but the group's cleanup treats it the same.
+                    idle_since: Some(std::time::Instant::now()),
                 }),
                 avail: Condvar::new(),
                 wr: Mutex::new(WriteCore { io, dead: false }),
@@ -484,23 +513,36 @@ impl MuxSession {
     /// Open a mux stream. `meta` is `[port:2BE][atype:1][addr]` — the payload
     /// prefix `marshal` lifts into the New frame; `datagram` picks network 2
     /// and per-packet delivery.
+    ///
+    /// The member backend's `backendWriteRequest` emits the address head as
+    /// the connection's write #0, so the New frame goes out here — meta-only
+    /// (option 0) — and application writes are Keep frames from the start.
     pub fn open(self: &Arc<Self>, meta: Vec<u8>, datagram: bool) -> io::Result<MuxStream> {
         let sid = self.alloc_sid();
         let (wake_rd, wake_wr) = wake_pair()?;
-        let mut st = self.core.state.lock().unwrap();
-        if datagram {
-            st.dqueues.insert(sid, VecDeque::new());
-        } else {
-            st.queues.insert(sid, VecDeque::new());
+        let network = if datagram { NET_UDP } else { NET_TCP };
+        {
+            let mut st = self.core.state.lock().unwrap();
+            if datagram {
+                st.dqueues.insert(sid, VecDeque::new());
+            } else {
+                st.queues.insert(sid, VecDeque::new());
+            }
+            st.wakes.insert(sid, wake_wr);
+            st.idle_since = None; // `markSessionActive`
         }
-        st.wakes.insert(sid, wake_wr);
+        if let Err(e) = self.write_frame(sid, STATUS_NEW, network, &meta) {
+            let mut st = self.core.state.lock().unwrap();
+            st.queues.remove(&sid);
+            st.dqueues.remove(&sid);
+            st.wakes.remove(&sid);
+            return Err(e);
+        }
         Ok(MuxStream {
             shared: Arc::new(StreamShared {
                 sess: self.clone(),
                 sid,
-                meta,
                 datagram,
-                sent: AtomicBool::new(false),
                 ended: AtomicBool::new(false),
                 nb: AtomicBool::new(false),
             }),
@@ -511,7 +553,11 @@ impl MuxSession {
     /// `writeData:withTimeout:streamId:` — marshal then push through the
     /// transport's write half.
     fn write_frame(&self, sid: u16, status: u8, network: u8, payload: &[u8]) -> io::Result<()> {
-        let frame = marshal(sid, status, network, payload, false);
+        // `xudp`/`loopback` stay false here: `xudp` needs `supportsXudp`
+        // (udp=3) and `loopback` marks the backend-less/websocket generic
+        // sessions — neither applies to the V2Ray-session path this module
+        // currently serves.
+        let frame = marshal(sid, status, network, payload, false, false);
         let mut wr = self.core.wr.lock().unwrap();
         if wr.dead {
             return Err(broken("mux session closed"));
@@ -533,17 +579,41 @@ impl MuxSession {
         st.dqueues.remove(&sid);
         st.wakes.remove(&sid);
         st.ended.insert(sid);
+        // `removeStreamId:` — an emptied session marks itself idle and the
+        // group's idle timer resumes.
+        if st.queues.is_empty() && st.dqueues.is_empty() {
+            st.idle_since = Some(std::time::Instant::now());
+        }
+    }
+
+    /// `-[DLWMuxSession total]` — live streams on the session.
+    pub fn stream_count(&self) -> usize {
+        let st = self.core.state.lock().unwrap();
+        st.queues.len() + st.dqueues.len()
+    }
+
+    /// `-[DLWMuxSession isFull]` — `reuseTimes > maxReuseTimes` never fires
+    /// (`u64::MAX`), so fullness is just `total > 7`.
+    pub fn is_full(&self) -> bool {
+        self.stream_count() > 7
+    }
+
+    /// `shouldCleanupAfterIdleTimeout:` — the session has carried no stream
+    /// for `timeout` seconds. The group's `minIdleSession` (=1) floor is the
+    /// pool's business, not the session's.
+    pub fn idle_expired(&self, timeout: std::time::Duration) -> bool {
+        let st = self.core.state.lock().unwrap();
+        match st.idle_since {
+            Some(t) => st.queues.is_empty() && st.dqueues.is_empty() && t.elapsed() >= timeout,
+            None => false,
+        }
     }
 }
 
 struct StreamShared {
     sess: Arc<MuxSession>,
     sid: u16,
-    /// `[port:2BE][atype:1][addr]` — prepended to the first payload.
-    meta: Vec<u8>,
     datagram: bool,
-    /// `number != 0` — whether this stream already sent its New frame.
-    sent: AtomicBool,
     /// Local close: the End frame went out; further writes fail.
     ended: AtomicBool,
     /// `set_nonblocking` — reads report `WouldBlock` instead of waiting.
@@ -635,22 +705,10 @@ impl Write for MuxStream {
             return Err(broken("mux stream ended"));
         }
         let network = if sh.datagram { NET_UDP } else { NET_TCP };
-        // `writePayload:...number:` — number 0 sends the New frame whose
-        // payload is `meta || data`; later writes are Keep frames. An empty
-        // write sends nothing: a New frame with metadata but no chunk trailer
-        // would desync the peer's state 12→6 reader, and the binary's socket
-        // never issues one either.
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if !sh.sent.swap(true, Ordering::SeqCst) {
-            let mut payload = Vec::with_capacity(sh.meta.len() + buf.len());
-            payload.extend_from_slice(&sh.meta);
-            payload.extend_from_slice(buf);
-            sh.sess.write_frame(sh.sid, STATUS_NEW, network, &payload)?;
-        } else {
-            sh.sess.write_frame(sh.sid, STATUS_KEEP, network, buf)?;
-        }
+        // `writePayload:...number:` — number 0 was the New frame `open` sent;
+        // every write here is a Keep frame, including an empty one (marshal
+        // emits a bare `[00 04][sid][02][00]` for it, as does the binary).
+        sh.sess.write_frame(sh.sid, STATUS_KEEP, network, buf)?;
         Ok(buf.len())
     }
 
@@ -742,7 +800,7 @@ mod tests {
         payload.extend_from_slice(b"example.com");
         let meta_len = payload.len();
         payload.extend_from_slice(b"GET /");
-        let f = marshal(0x0102, STATUS_NEW, NET_TCP, &payload, false);
+        let f = marshal(0x0102, STATUS_NEW, NET_TCP, &payload, false, false);
         // metaLen = 4 (header) + 1 (network) + meta_len
         let ml = u16::from_be_bytes([f[0], f[1]]) as usize;
         assert_eq!(ml, 4 + 1 + meta_len);
@@ -760,7 +818,7 @@ mod tests {
     #[test]
     fn new_frame_meta_only() {
         let payload = vec![0, 80, 1, 1, 2, 3, 4]; // port 80, ipv4 1.2.3.4
-        let f = marshal(9, STATUS_NEW, NET_TCP, &payload, false);
+        let f = marshal(9, STATUS_NEW, NET_TCP, &payload, false, false);
         assert_eq!(u16::from_be_bytes([f[0], f[1]]), 4 + 1 + 7);
         assert_eq!(f[5], 0);
         assert_eq!(f.len(), 6 + 1 + 7);
@@ -769,10 +827,10 @@ mod tests {
     /// Keep and End frames: `metaLen = 4`, option reflects data presence.
     #[test]
     fn keep_and_end_frames() {
-        let k = marshal(7, STATUS_KEEP, NET_TCP, b"abc", false);
+        let k = marshal(7, STATUS_KEEP, NET_TCP, b"abc", false, false);
         assert_eq!(&k[..6], &[0, 4, 0, 7, 2, 1]);
         assert_eq!(&k[6..], &[0, 3, b'a', b'b', b'c']);
-        let e = marshal(7, STATUS_END, NET_TCP, &[], false);
+        let e = marshal(7, STATUS_END, NET_TCP, &[], false, false);
         assert_eq!(&e, &[0, 4, 0, 7, 3, 0]);
     }
 
@@ -781,7 +839,7 @@ mod tests {
     #[test]
     fn continuation_segments() {
         let data = vec![0xAAu8; CHUNK + 10];
-        let f = marshal(3, STATUS_KEEP, NET_TCP, &data, false);
+        let f = marshal(3, STATUS_KEEP, NET_TCP, &data, false, false);
         // seg 0: [00 04][sid][2][1][2000][data]
         assert_eq!(&f[..8], &[0, 4, 0, 3, 2, 1, 0x20, 0x00]);
         // seg 1 at 8+0x2000: [00 04][sid][2][1][000a][data]
@@ -796,9 +854,9 @@ mod tests {
         let mut p = Parser::new();
         let mut payload = vec![0, 80, 1, 127, 0, 0, 1];
         payload.extend_from_slice(b"hi");
-        let mut wire = marshal(4, STATUS_NEW, NET_TCP, &payload, false);
-        wire.extend_from_slice(&marshal(4, STATUS_KEEP, NET_TCP, b"yo", false));
-        wire.extend_from_slice(&marshal(4, STATUS_END, NET_TCP, &[], false));
+        let mut wire = marshal(4, STATUS_NEW, NET_TCP, &payload, false, false);
+        wire.extend_from_slice(&marshal(4, STATUS_KEEP, NET_TCP, b"yo", false, false));
+        wire.extend_from_slice(&marshal(4, STATUS_END, NET_TCP, &[], false, false));
         let ev = p.feed(&wire).unwrap();
         assert_eq!(
             ev,
@@ -816,7 +874,7 @@ mod tests {
         let mut p = Parser::new();
         let mut payload = vec![0, 80, 1, 127, 0, 0, 1];
         payload.extend_from_slice(b"xyz");
-        let wire = marshal(4, STATUS_NEW, NET_TCP, &payload, false);
+        let wire = marshal(4, STATUS_NEW, NET_TCP, &payload, false, false);
         let mut got = Vec::new();
         for b in &wire {
             for ev in p.feed(&[*b]).unwrap() {
@@ -847,7 +905,7 @@ mod tests {
         // trailer exists the way `marshal` always emits it for real writes.
         let mut payload = vec![0, 53, 2, 4, b'd', b'n', b's', b'x'];
         payload.push(b'.');
-        let new = marshal(8, STATUS_NEW, NET_UDP, &payload, false);
+        let new = marshal(8, STATUS_NEW, NET_UDP, &payload, false, false);
         assert_eq!(p.feed(&new).unwrap(), vec![Event::Data(8, b".".to_vec())]);
         // A datagram Keep's meta carries the source: `[2][port][atype][addr]`
         // — state 9's `byte == 2` branch re-arms network=2 for the frame.
@@ -876,8 +934,8 @@ mod tests {
             let (mut s, _) = l.accept().unwrap();
             let mut wire = Vec::new();
             let mut b = [0u8; 4096];
-            // two New frames carrying meta + "aa"/"bb" (18 bytes each)
-            while wire.len() < 36 {
+            // meta-only New ×2 (14 B each) then Keep "aa"/"bb" (10 B each)
+            while wire.len() < 48 {
                 let n = s.read(&mut b).unwrap();
                 if n == 0 {
                     break;
@@ -885,8 +943,8 @@ mod tests {
                 wire.extend_from_slice(&b[..n]);
             }
             // server answers: Keep(sid1 "z") then End(sid1)
-            let mut reply = marshal(1, STATUS_KEEP, NET_TCP, b"z", false);
-            reply.extend_from_slice(&marshal(1, STATUS_END, NET_TCP, &[], false));
+            let mut reply = marshal(1, STATUS_KEEP, NET_TCP, b"z", false, false);
+            reply.extend_from_slice(&marshal(1, STATUS_END, NET_TCP, &[], false, false));
             s.write_all(&reply).unwrap();
             wire
         });
@@ -902,18 +960,80 @@ mod tests {
         assert_eq!(b[0], b'z');
         assert_eq!(s1.read(&mut b).unwrap(), 0); // End → EOF
         let wire = srv.join().unwrap();
-        // s1 New: metaLen 12 (4+1+7), sid 1, status 1, opt 1, net 1, meta, "aa"
-        let exp1 = {
-            let mut p = vec![0, 80, 1, 10, 0, 0, 1];
-            p.extend_from_slice(b"aa");
-            marshal(1, STATUS_NEW, NET_TCP, &p, false)
-        };
-        let exp2 = {
-            let mut p = vec![1, 187, 1, 10, 0, 0, 2];
-            p.extend_from_slice(b"bb");
-            marshal(2, STATUS_NEW, NET_TCP, &p, false)
-        };
-        assert_eq!(wire[..exp1.len()], exp1[..]);
-        assert_eq!(wire[exp1.len()..], exp2[..]);
+        // `open` emits the meta-only New (the member backend's write #0);
+        // the payloads ride as Keep frames — `number==0 → New, else Keep`.
+        let exp1 = marshal(
+            1,
+            STATUS_NEW,
+            NET_TCP,
+            &[0, 80, 1, 10, 0, 0, 1],
+            false,
+            false,
+        );
+        let exp2 = marshal(
+            2,
+            STATUS_NEW,
+            NET_TCP,
+            &[1, 187, 1, 10, 0, 0, 2],
+            false,
+            false,
+        );
+        let exp3 = marshal(1, STATUS_KEEP, NET_TCP, b"aa", false, false);
+        let exp4 = marshal(2, STATUS_KEEP, NET_TCP, b"bb", false, false);
+        let exp: Vec<u8> = [exp1, exp2, exp3, exp4].concat();
+        assert_eq!(wire, exp);
+    }
+
+    /// A meta-only New frame parses to frame-end without a chunk trailer —
+    /// the deliberate superset of the binary's state-12 behaviour.
+    #[test]
+    fn parser_meta_only_new() {
+        let mut p = Parser::new();
+        let wire = marshal(
+            4,
+            STATUS_NEW,
+            NET_TCP,
+            &[0, 80, 1, 10, 0, 0, 1],
+            false,
+            false,
+        );
+        assert!(p.feed(&wire).unwrap().is_empty());
+        // The parser must be back at state 0 for the next frame.
+        let keep = marshal(4, STATUS_KEEP, NET_TCP, b"ok", false, false);
+        assert_eq!(p.feed(&keep).unwrap(), vec![Event::Data(4, b"ok".to_vec())]);
+    }
+
+    /// `isFull` fires past 8 live streams and the session reports idle once
+    /// the last stream is dropped (`removeStreamId:` → `markSessionIdle`).
+    #[test]
+    fn session_fullness_and_idle() {
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        use std::time::Duration;
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 4096];
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            while s.read(&mut b).map(|n| n > 0).unwrap_or(false) {}
+        });
+        let io = TcpStream::connect(addr).unwrap();
+        let sess = MuxSession::new(Box::new(crate::io_util::TcpStreamBox(io))).unwrap();
+        assert!(!sess.is_full());
+        assert!(sess.idle_expired(Duration::ZERO)); // fresh session is idle
+        let mut streams = Vec::new();
+        for _ in 0..7 {
+            streams.push(sess.open(vec![0, 80, 1, 10, 0, 0, 1], false).unwrap());
+        }
+        assert_eq!(sess.stream_count(), 7);
+        assert!(!sess.is_full()); // `total > 7` — 7 live is not yet full
+        assert!(!sess.idle_expired(Duration::ZERO));
+        streams.push(sess.open(vec![0, 80, 1, 10, 0, 0, 1], false).unwrap());
+        assert!(sess.is_full()); // the 8th stream tips `total > 7`
+        drop(streams);
+        assert_eq!(sess.stream_count(), 0);
+        assert!(sess.idle_expired(Duration::ZERO));
     }
 }
