@@ -275,6 +275,16 @@
   `SHADOWCORE_MKCP_HEADER`（缺省为空 = 无头），为下次重试留好了钩子。
   另有一条教训：中途把 14 分钟的**编译时间**、以及 `python3 -m http.server` 静默未监听（改用 `--bind 127.0.0.1`
   并用 curl 先证明它服务）都曾误当成“混淆层失败”，排查时先把环境变量钉死。
+- **kcptun 路的块密码（`core/src/kcp_crypt.rs`）**：引擎的 `DLWKcpBlockCrypt`。✅ 密钥派生、密码器与成帧已落地，
+  并与**对端的库逐字节对齐**：`-[DLWKcpBlockCrypt initWithPassword:keySize:]` 调
+  `CCKeyDerivationPBKDF(kCCPBKDF2, kCCPRFHmacAlgSHA1, "kcp-go", 4096, 32)` —— 即 kcptun 的
+  `pbkdf2(key, "kcp-go", 4096, 32, sha1)`；密码器取这 32 字节里的 `keySize` 字节（aes-128 取 16）；
+  密文是 kcp-go 的 CFB（固定 `initialVector`、**每次调用重播** ⇒ 逐包无状态；不足一块的尾巴只异或 keystream
+  前半段、不动状态）；成帧是 `crc32(明文) BE(4B) ‖ 密文`，正是 `decrypt:length:` 读回并**先校验**的形状。
+  KAT 由 `core/scripts/kcp-crypt-peer`（导入 kcp-go 自己的 `NewAESBlockCrypt` + kcptun 的派生）产出，覆盖
+  整块/纯尾块/多块三种长度；4 条测试：密钥、三组密文与帧、错校验被拒、0..80 全长往返。
+  ⚠️ 未做：aes 之外的名字（blowfish/3des/xor/salsa20/…）、AEAD 形态（`aeadMode`/`noceSize` 那条分支），
+  以及 `kcp.rs` 那条路的接线（那里目前仍无调用者，见上条）。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见

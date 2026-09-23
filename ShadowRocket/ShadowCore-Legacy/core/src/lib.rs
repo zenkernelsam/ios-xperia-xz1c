@@ -46,6 +46,7 @@ pub mod h2;
 pub mod inbound;
 pub mod io_util;
 pub mod kcp;
+pub mod kcp_crypt;
 pub mod log;
 pub mod lua;
 /// mKCP's segments: v2ray's KCP wire format, which is not ikcp's (`crate::kcp`).
