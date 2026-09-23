@@ -283,7 +283,7 @@
   前半段、不动状态）；成帧是 `crc32(明文) BE(4B) ‖ 密文`，正是 `decrypt:length:` 读回并**先校验**的形状。
   KAT 由 `core/scripts/kcp-crypt-peer`（导入 kcp-go 自己的 `NewAESBlockCrypt` + kcptun 的派生）产出，覆盖
   整块/纯尾块/多块三种长度；4 条测试：密钥、三组密文与帧、错校验被拒、0..80 全长往返。
-  ⏳ **接进 `kcp.rs` 那条路：已写、已验一半，但上一轮没落地（树已回滚到 `3fb085ea`）**。取证与控制流：
+  ✅ **已接进 `kcp.rs` 那条路（`fc0dcf88`，门禁全绿：`kcp::` 13 过、`mux_session` 5 过）**。以下保留取证与两次试错的记录：取证与控制流：
   `-[DLWKcpSession update:length:]` 里 `if (!block) goto`，decrypt 在最前，随后校验 crc32（不过就只记一条
   `invalid checksum` 并**不接收**），FEC 分支读的是 `&a3[self->overheadSize]`（跳过帧头）⇒ **crypt 最外、FEC 在内**，
   与 kcp-go 自己的管线（`KCP output -> [FEC] -> [Encrypt]`）一致。写法：`Tune` 加 `crypt`/`key`（默认 `aes` +
@@ -303,6 +303,10 @@
   即 `datagrams.len() >= 3` 已经过了（分片发得出去 ✓），剩下的红在 **FEC 解码/恢复那一段**（喂入“丢了第一个分片的
   两组分片 + 奇偶”时没能还原）。所以下次的两步是：① 保留 `nc: true`；② 查解码侧为何没恢复（先看 `mkcp_fec::Decoder::input`
   在“首个分片缺席”时的分组建立条件，必要时改成两个会话互相 pump 给真实 ack）。把这两步与接线合起来落地约需 2 轮。
+  **收尾（`fc0dcf88`）**：真因不是解码器，而是我在 `Session::feed` 里漏了 `mkcp_conn::recv_fec` 早已写明的两条约定——
+  ① **数据分片当场就要送 KCP**（不管奇偶有没有重建出东西），② 重建出的码字是 `[SIZE][segment]`，要**跳过 2 字节**。
+  补上后 `kcp::` 13 条与 `mux_session` 5 条全绿，全库门禁通过。下一步：给这条路接一个**调用者**，以及补其余
+  密码名（blowfish/3des/xor/salsa20）与 AEAD 分支。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
