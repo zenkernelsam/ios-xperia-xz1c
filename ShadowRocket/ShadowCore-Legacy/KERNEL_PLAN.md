@@ -256,7 +256,12 @@
   （引擎的常数写成 native-LE 字面量，线上字节一致）。`Tune.header` 就是 `kcpSettings` 的那个键；头在
   **最外层**（`flush` 最后加、`recv` 最先去），FEC 在它里面。读侧与两侧实现一样只跳过定长；计数器
   srtp/utp/wechat/dtls 与对端一样从随机起步。**按名拒绝**：`dns`（一整个 DNS 应答）与 `custom`（调用方
-  提供的 mask）；`seed`（安全层）仍未实现，是**报错而不是静默**——但契约已取证（2026-09-23）：
+  提供的 mask）；✅ **该层已落地**：`mkcp_conn::Tune` 新增 `seed`（serde 键与引擎同名），`Conn` 在 **obfs 之内**加
+  `crate::kcp_crypt::Aead`。顺序**取证而来**：`-[DLWMkcpConnection writeSegment:]` 先 `[config security]` 的
+  `seal:` 再 `[config obfs]` 的 `serialize:`，`doReadSegments` 先按 `[DLWMkcpObfs size]` 去头再 `[crypt open:]`；
+  这条 Xray 路上**没有 FEC**（与“Xray/v2ray v5 无 FEC”一致）。测试 `the_seed_seals_inside_the_header_and_only_the_pair_reads_it`
+  证明：头在最外、明文不在线上、同 seed 能读并回 ack、**错 seed 连 ack 都发不出**。以下为取证记录：
+  `seed`（安全层）仍未实现，是**报错而不是静默**——但契约已取证（2026-09-23）：
   `-[DLWMkcpConfig initWithJSON:]` 读到 `seed` 就 `[[DLWMkcpCrypt alloc] initWithSeed:seed]` 并 `setSecurity:`；
   而 `-[DLWMkcpCrypt initWithSeed:]` 是 **AEAD**：`sub_1002EA1FC(seed, len, out32)` 先派生 **32 字节**，再
   `EVP_EncryptInit_ex(ctx, cipher, NULL, key, NULL)`，随后 `EVP_CIPHER_CTX_ctrl(ctx, 9, 12, 0)`——ctrl 9 +

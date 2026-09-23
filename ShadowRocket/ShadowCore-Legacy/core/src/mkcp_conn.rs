@@ -74,6 +74,9 @@ pub struct Tune {
     pub datashard: u32,
     #[serde(skip)]
     pub parityshard: u32,
+    /// The security layer's seed (`seed`): the AEAD the engine derives from it, inside the
+    /// obfuscation.
+    pub seed: String,
 }
 
 impl Default for Tune {
@@ -88,6 +91,7 @@ impl Default for Tune {
             header: String::new(),
             datashard: 0,
             parityshard: 0,
+            seed: String::new(),
         }
     }
 }
@@ -211,6 +215,9 @@ pub struct Conn {
     fec: Option<(mkcp_fec::Encoder, mkcp_fec::Decoder)>,
     /// The fake protocol header, when the tune asked for one. It wraps the whole datagram, so it is
     /// applied last on the way out and taken off first on the way in.
+    security: Option<crate::kcp_crypt::Aead>,
+    /// This end's nonce: one per sealed datagram, and the peer reads it off the wire.
+    nonce: crate::kcp_crypt::Nonce,
     obfs: Option<mkcp_obfs::Obfs>,
 
     /// Whether the peer's window moved, which is what Xray answers with a ping: an ack-only stream
@@ -235,6 +242,13 @@ impl Conn {
         });
         // The name is resolved where the configuration is read, so a shape that got this far is one this
         // kernel has; anything else simply means no header.
+        // The security, which the engine builds from the seed: its reader opens it right after
+        // the obfuscation header comes off, and its writer seals before that header goes on.
+        let security = if tune.seed.is_empty() {
+            None
+        } else {
+            Some(crate::kcp_crypt::Aead::from_seed(&tune.seed))
+        };
         let obfs = tune.obfs().ok().flatten().map(mkcp_obfs::Obfs::new);
         Conn {
             conv,
@@ -261,6 +275,8 @@ impl Conn {
             window_moved: false,
             fec,
             obfs,
+            security,
+            nonce: crate::kcp_crypt::Nonce::default(),
         }
     }
 
@@ -406,10 +422,19 @@ impl Conn {
             },
             None => datagram,
         };
+        // Then the security, and a frame whose tag does not agree is dropped rather than parsed - which
+        // is what the engine's reader does too.
+        let opened: Vec<u8> = match &self.security {
+            Some(security) => match security.open(datagram) {
+                Ok(plaintext) => plaintext,
+                Err(_) => return Ok(()),
+            },
+            None => datagram.to_vec(),
+        };
         if self.fec.is_some() {
-            return self.recv_fec(datagram, now);
+            return self.recv_fec(&opened, now);
         }
-        self.recv_segment(datagram, now)
+        self.recv_segment(&opened, now)
     }
 
     /// With FEC on, a datagram is one FEC packet: a data packet's segment goes to the connection, and
@@ -629,6 +654,16 @@ impl Conn {
                 out.extend(encoder.seal(&segment, u64::from(now), rto));
             }
         }
+        if let Some(security) = self.security.as_ref() {
+            // `writeSegment:` seals and only then serialises the header, so what the header covers is
+            // the ciphertext rather than the other way round.
+            let mut sealed = Vec::with_capacity(out.len());
+            for datagram in out.drain(..) {
+                let nonce = self.nonce.advance();
+                sealed.push(security.seal(&nonce, &datagram));
+            }
+            *out = sealed;
+        }
         if let Some(obfs) = self.obfs.as_mut() {
             // Last on the way out: the header is what a filter sees first.
             for datagram in out.iter_mut() {
@@ -813,6 +848,19 @@ mod tests {
         let tune = Tune {
             datashard: data,
             parityshard: parity,
+            ..Tune::default()
+        };
+        Link {
+            a: Conn::new(1, tune.clone()),
+            b: Conn::new(1, tune),
+            now: 0,
+        }
+    }
+
+    /// The same pair, with the engine's `seed` on: the security layer, inside the obfuscation.
+    fn seeded_link(seed: &str) -> Link {
+        let tune = Tune {
+            seed: seed.to_string(),
             ..Tune::default()
         };
         Link {
@@ -1048,11 +1096,72 @@ mod tests {
             header.obfs().expect("a shape"),
             Some(mkcp_obfs::Kind::Wechat)
         );
-        assert!(serde_json::from_str::<Tune>(r#"{"seed":"a seed"}"#).is_err());
+        let seeded: Tune = serde_json::from_str(r#"{"seed":"a seed"}"#).expect("a key it reads");
+        assert_eq!(seeded.seed, "a seed", "which is what turns the security on");
         assert!(
             serde_json::from_str::<Tune>(r#"{"obfs":"srtp"}"#).is_err(),
             "and a key the engine does not read is not one either"
         );
+    }
+
+    /// The security is inside the obfuscation, which is where the engine has it: its writer seals and
+    /// only then serialises the header, and its reader takes the header off before it opens. The two
+    /// ends that share a seed read each other, and one that shares nothing gets nothing.
+    #[test]
+    fn the_seed_seals_inside_the_header_and_only_the_pair_reads_it() {
+        let tune = Tune {
+            header: "dtls".to_string(),
+            seed: "a seed".to_string(),
+            ..Tune::default()
+        };
+        let mut left = Conn::new(1, tune.clone());
+        let mut right = Conn::new(1, tune);
+        let mut wrong = Conn::new(
+            1,
+            Tune {
+                header: "dtls".to_string(),
+                seed: "another seed".to_string(),
+                ..Tune::default()
+            },
+        );
+
+        left.write(b"GET / HTTP/1.0");
+        let mut out = Vec::new();
+        left.flush(1, &mut out);
+        assert!(
+            !out.is_empty(),
+            "a connection with something to say says it"
+        );
+        for datagram in &out {
+            assert!(
+                datagram.len() > 13 + crate::kcp_crypt::NONCE_SIZE + crate::kcp_crypt::TAG_SIZE,
+                "the header, a nonce and a tag at least, got {} bytes",
+                datagram.len()
+            );
+            assert!(
+                !datagram.windows(13).any(|w| w == b"GET / HTTP/1.0"),
+                "the segment went out in the clear"
+            );
+        }
+
+        let mut answered = Vec::new();
+        let mut nothing = Vec::new();
+        for now in 2..40 {
+            right.recv(&out[0], now).expect("the pair reads it");
+            right.flush(now, &mut answered);
+            wrong
+                .recv(&out[0], now)
+                .expect("a frame that does not open is not an error");
+            wrong.flush(now, &mut nothing);
+            if !answered.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            !answered.is_empty(),
+            "the segment arrived, so there is an ack"
+        );
+        assert!(nothing.is_empty(), "the wrong seed has nothing to say");
     }
 
     /// What FEC changes on the wire: without it a datagram is a bare KCP segment, with it every
