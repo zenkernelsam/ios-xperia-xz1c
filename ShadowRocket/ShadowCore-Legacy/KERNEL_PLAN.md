@@ -266,8 +266,10 @@
   `sub_100270394` 写下的八个常量正是 SHA-256 的 IV（`0x6a09e667/0xbb67ae85/0x3c6ef372/0xa54ff53a/0x510e527f/0x9b05688c/0x1f83d9ab/0x5be0cd19`），
   末尾 `a1[27] = 32`（摘要长度），另有 update / final 两支。⇒ **`seed` 的完整契约：`key = SHA-256(seed)[0..16]`**
   （调用方的 `v16[16] = 0` 正是“取前 16 字节 + NUL”）→ **AES-128-GCM**（12 字节 nonce）⇒ 与 kcp-go 的 `aeadCrypt` 一致。
-  ⏳ **已写好并验过，但未落地**（`cargo test kcp_crypt` **7 绿**，含对端三条 KAT；`make test` 卡在 **lint**，
-  故源码已回滚保持树绿）。**一键重放：`python3 ../../analysis/install_kcp_aead.py && cargo fmt`，再跑门禁**。
+  ✅ **已落地（`5536006c`，门禁全绿）**。走过的坑：头一次 `make test` 卡在 **fmt**（跑 `cargo fmt` 即过），
+  第二次卡在 **clippy** —— `Nonce::next` 与 `Iterator::next` 撞名（`clippy::should_implement_trait`），
+  改名 `advance()` 后过；最后一次门禁全绿：`cargo test kcp_crypt` **7 绿**（含对端三条 KAT）。
+  若要重放/复核：`python3 ../../analysis/install_kcp_aead.py && cargo fmt`。
   内容：在 `crate::kcp_crypt` 加 AEAD 兄弟（`Aead`）（AES-128-GCM + 12 字节 nonce，nonce 随报走、两端从线上读它），
   向量由 `core/scripts/kcp-crypt-peer` 用 `kcp.NewAESGCMCrypt` 产出（**已产出**：三条 KAT 逐字节相同，含整块/纯尾块/多块；顺带记下对端行为——`kcp-go` 的 `aeadCrypt.Seal` 要求 `dst` 非 nil 且 `cap-len ≥ 明文+Overhead`，这是它自己的帧约定）。
   ✅ **它的活对端验证做成了（2026-09-23）**：Xray 这一版把 header 换成了 `streamSettings.udpmasks`（类型名
