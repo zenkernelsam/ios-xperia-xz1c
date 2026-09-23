@@ -263,8 +263,12 @@
   **六轮全过**，可随后用**同一份代码、同一份配置、同一个可用的 origin**（curl 先证明它服务）重跑，
   `none` 稳定通过而**五种 header 稳定失败**（30s deadline 到期，节点侧 Xray 反复 `kcp: Connection closed`、
   从未 `accepted tcp` 到 origin）。即：**一次通过不能当证据**，所以整段回滚，interop 仍只跑 `none` 基线。
-  **待查**：同一配置时而通时不通——优先怀疑 obfs 下首个数据报与服务端 udpmask 就绪的**启动竞争**
-  （Xray 的 udpmask 要等实例就绪，而我们的第一个包马上就走），下次先试“连接后先送一个探测包再发请求”来分辨。
+  **待查**：同一配置时而通时不通。**已排除两个猜测**：① 不是“启动竞争”——把 Xray 就绪等待从 1s 提到 4s，
+  两次重跑仍双双失败；② 不是测试调用方式（`--lib` 与否都失败）。**目前最有指向的观察**：失败时 Xray 日志里
+  **KCP 会话是建起来了的**（`connection ends > vless/inbound: unable to set read deadline`），说明我们的头
+  **被正确读到了**（opening 那层没问题），死在会话内部：节点约 10s 后关闭、从未 `accepted tcp` 到 origin。
+  结合当时宿主**网络不稳**、而 `none` 仍稳定通过，先怀疑“首个请求数据报/握手包丢失后会话超时”——下次带
+  `tcpdump -i lo0 udp` 抓一次失败的 `srtp` 会话，看两个方向的包是否都到了。
   ⚠️ 顺带修了一个真 bug（**已保留**）：忽略型用例 `mkcp_carries_a_body_both_ways_through_a_node` 的等待循环
   原本**没有截止时间**（只在 would-block 上 sleep 5ms 重试），节点不应答时会无限自旋——上一轮那次它空转了 19 分钟
   才被人工终止；现在加了 30 秒 deadline，上面这些失败都是靠它才“可观测”的。另：测试现在会读
