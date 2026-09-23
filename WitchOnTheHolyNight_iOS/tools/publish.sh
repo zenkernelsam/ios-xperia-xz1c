@@ -32,6 +32,11 @@ if [ -z "${SYNC_DIR:-}" ]; then
   SYNC_DIR="$(ls -dt "$HOME"/Library/CloudStorage/飞牛同步-* 2>/dev/null | head -1)"
   [ -n "$SYNC_DIR" ] || SYNC_DIR="$HOME/Documents/WitchOnTheHolyNight"
 fi
+# IPA 投放目录（用户要求）：同步夹下的 WitchOnTheHolyNight_iOS 子目录。
+#   · 新包一律放这里；删旧包也只在这个子目录里做；
+#   · 日志/截图仍从同步夹根目录取（手机导出习惯不变）。
+IPA_DIR="$SYNC_DIR/WitchOnTheHolyNight_iOS"
+mkdir -p "$IPA_DIR" 2>/dev/null
 OUT_LOG_DIR="$ROOT/work/phone"
 OUT_SHOT_DIR="$ROOT/work/phone/shots"
 
@@ -51,16 +56,16 @@ if [ "$DO_PUBLISH" = "yes" ]; then
   full="$(ls -t "$ROOT"/dist/WitchOnTheHolyNight_*.ipa 2>/dev/null | head -1)"
   lite="$(ls -t "$ROOT"/dist/WitchOnTheHolyNight-lite_*.ipa 2>/dev/null | head -1)"
   [ -n "$full" ] || { echo "dist/ 里没有完整包，先构建" >&2; exit 1; }
-  cp -f "$full" "$SYNC_DIR/" || exit 1
-  printf '  ✓ 已发布 %s (%s)\n' "$(basename "$full")" "$(du -h "$full" | cut -f1)"
+  cp -f "$full" "$IPA_DIR/" || exit 1
+  printf '  ✓ 已发布 %s (%s) → WitchOnTheHolyNight_iOS/\n' "$(basename "$full")" "$(du -h "$full" | cut -f1)"
   if [ -n "$lite" ]; then
-    cp -f "$lite" "$SYNC_DIR/" || exit 1
-    printf '  ✓ 已发布 %s (%s)\n' "$(basename "$lite")" "$(du -h "$lite" | cut -f1)"
+    cp -f "$lite" "$IPA_DIR/" || exit 1
+    printf '  ✓ 已发布 %s (%s) → WitchOnTheHolyNight_iOS/\n' "$(basename "$lite")" "$(du -h "$lite" | cut -f1)"
   fi
-  # 顺手清理：同一形态只留最新两份，避免同步夹越积越大
+  # 顺手清理：同一形态只留最新两份，避免同步夹越积越大（只动 IPA 子目录）
   for pat in "WitchOnTheHolyNight_*.ipa" "WitchOnTheHolyNight-lite_*.ipa"; do
     # shellcheck disable=SC2012
-    ls -t "$SYNC_DIR"/$pat 2>/dev/null | tail -n +3 | while IFS= read -r old; do
+    ls -t "$IPA_DIR"/$pat 2>/dev/null | tail -n +3 | while IFS= read -r old; do
       rm -f "$old" && printf '  · 清理旧包 %s\n' "$(basename "$old")"
     done
   done
@@ -83,12 +88,12 @@ if [ "$DO_PULL" = "yes" ]; then
     esac
     cp -f "$f" "$OUT_LOG_DIR/" && n=$((n + 1)) &&
       printf '  ✓ 取回日志 %s (%s)\n' "$(basename "$f")" "$(du -h "$f" | cut -f1)"
-  done < <(find "$SYNC_DIR" -maxdepth 1 -type f \( -iname "*WitchOnTheHolyNight*.log" -o -iname "*.log" \) 2>/dev/null)
+  done < <(find "$SYNC_DIR" -maxdepth 2 -type f \( -iname "*WitchOnTheHolyNight*.log" -o -iname "*.log" \) 2>/dev/null)
 
   while IFS= read -r f; do
     cp -f "$f" "$OUT_SHOT_DIR/" && n=$((n + 1)) &&
       printf '  ✓ 取回截图 %s\n' "$(basename "$f")"
-  done < <(find "$SYNC_DIR" -maxdepth 1 -type f \( -iname "*.png" -o -iname "*.jpg" -o -iname "*.jpeg" \) 2>/dev/null)
+  done < <(find "$SYNC_DIR" -maxdepth 2 -type f \( -iname "*.png" -o -iname "*.jpg" -o -iname "*.jpeg" \) 2>/dev/null)
 
   [ "$n" -gt 0 ] || echo "  （同步夹里暂时没有新日志/截图：${SYNC_DIR}）"
   printf '  → 存放位置：%s\n' "$OUT_LOG_DIR"
