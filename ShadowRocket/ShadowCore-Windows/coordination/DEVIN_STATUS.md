@@ -9,6 +9,27 @@ updated_at: 2026-09-23
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
+## A41 自主包 — 命名错误串全量对齐（`closeWithReason`/`failWithReason` 词汇表逐后端克隆）
+
+**方法**：从 decompile 语料穷举 `closeWithReason:", CFSTR(...)` 与 `failWithReason:` 字面量（58 个唯一串），逐条定位属主类，只对已实现后端落地；日志专用串（masque 的 amneziawg key 日志等 `log:format` 后 `return nil` 路径）不改——行为已一致。
+
+**落地（对应二进制站点）**：
+
+- **WireGuard**（`sendSocketBuffer:`/`handleResult`/tick/recv）：`dead` 由 bool 改为携带具名原因——`send output oversized`/`obfs output oversized`/`write error`/`tick error`/`receive eof`/`wireguard: transport dead`/`wireguard: flow refused`/`wireguard: connect timed out`；relaySocketDidClose = `receive eof`。
+- **Mieru**（`encrypt:nonce:error:` `0x1000c6f90`、`prepareDecryptBytes:` `0x1000c67b0`、`decryptBodyBytes:` `0x1000c69f8`）：`wire<24` → `ciphertext is smaller than nonce size`；`body<16` → `invalid mieru decrypt parameters`；AEAD → `xchacha20 decrypt/encrypt failed`；`invalid mieru metadata`/`mieru udp retransmit limit reached`/`mieru udp receive eof` 保持。
+- **SSR**（`backendReadData:state:` `0x100162c84`、`encryptBuffer:` `0x1001632d0`）：obfs.decode→`ssr client decode error`、sendback encode→`ssr client encode error`、cipher→`ssr client decrypt error`、proto.post_decrypt→`ssr client post decrypt error`、写路径 pre_encrypt/encrypt/encode 同名——`flags|=0x1000` 语义不变。
+- **Sudoku**（`writePayload:…isDatagram:` `0x1001158ec`、`writeMuxPlaintext:tag:` `0x100115bec`、`closeStreamWithId:`/`resetUnexpectedStream`/`parseMuxBytes:`）：帧编码按 ftype 命名（`encode sudoku mux target/data/close/reset failed`）；密封步 = `sudoku mux encrypt failed`；`invalid sudoku mux frame`/`sudoku handshake start failed`/`sudoku backend decode failed`/`sudoku StartMux failed`/`sudoku backend produced empty handshake` 保持。
+- **MASQUE**（`setupSessionOnQueue` `0x1000306c0`、`relaySocketDidClose` `0x1000322c4`）：`isValidSockaddrData` 失败→`invalid server address`；QUIC session 建失败→`failed to create session`；relay UDP socket 死（`raw_os_error` 判据）→`relay socket closed`。
+- **OpenConnect**（`tcpSocketDidDisconnect` `0x100120f50`、`handleAuthReplyData`、`processCSTPBuffer`）：剥掉自加的 `openconnect:` 前缀，对齐裸名——`failed to parse session token`/`invalid CSTP header`/`invalid DATA packet size`/`received disconnect`/`receive eof or disconnect`。
+- **SSH**（`finishSocketConnect` `0x1000e6648`、`libssh_do_read` `0x1000e8220`、`doWriteData` `0x1000e83b8`、`setupSocket`/`didConnect`）：配置 identity 不可用→`identity file invalid`（**行为修正**：原来静默退回密码认证，二进制是 closeWithReason）；socket connect→`connect error`；nonblocking→`error enabling non-blocking IO on socket`；传输读→`transport read error`；direct-tcpip 目标/建/写→`invalid tcpip channel destination`/`tcpip channel open error`/`tcpip channel write error`。
+- **Hysteria**（`doReceiveDataWithSocket` `0x10019d9ec`）：QUIC 握手败→`handshake failed`。
+- **Socks5**（`DLWSocksBackend parseBuffer:length:state:` `0x10018df8c` 逐状态）：`require user pass`（method 3 无凭据）/`invalid user or password`/`invalid status and connection must be closed`（userpass 状态 + CHAP natt==0 共享 LABEL_122）/`invalid status => %u => %s`（CONNECT rep）/`invalid rsv value`/`chap error auth`/`chap not supported`/`address type error => domain address`/`invalid udp rsv0|rsv1|frag`（逐字节拆检）/`invalid address type`。
+- **AnyTLS** `invalid command`（`flags&0x40`）、**mieru udp receive eof** 等已在位。
+
+**未覆盖串的归属**（全部是未移植模块，非 error-parity 缺口）：KCP/mkcp（`kcp receive eof`/`hop error`/`peer consumed more than sent`/`connect error`）、XHTTP 传输（`http response parse error`）、Tailscale 控制面（`control HTTP/2 *`/`nghttp2 *`/map/register 一串）、DoQ/DoH3 relay socket（`relay receive eof`/`proxy unavailable`）、DNSCrypt/DNSTunnel/lwip/SSH-udpgw 等。vmess `obfs=h2|grpc` 传输是特性缺口，列为下一包候选。
+
+**验证**：`cargo test` **752 passed; 0 failed; 134 ignored**（exit 0）。提交 `88065902`。
+
 ## A40 自主包 — VMess `obfs=quic`（isSingleQuic socket type 4：QUIC 传输 + 强制 none 安全 + SHAKE 掩码关闭，quic-go 独立 peer 腿绿）
 
 **证据链（IDA 逐函数 decompile：`sub_1001D1FBC` 加密设置构造、`sub_1001D19E0` SHAKE 掩码门、`sub_1001D30C0` QUIC 帧初始化、`-[DLWVmessBackend backendConnectWithHost:]` `0x1000cfb74`、`backendWriteVmessData:` `0x1000d0f18`、`sessionWithServer:delegate:` `0x1000ce470`）**：
