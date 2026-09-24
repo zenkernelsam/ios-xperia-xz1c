@@ -901,4 +901,55 @@ mod tests {
     fn a_name_resolves_over_http1_through_the_go_doh_node() {
         doh_leg("SHADOWCORE_DOH_H1");
     }
+
+    /// `createSocketWithServer:` — a `doq://` upstream lands on
+    /// `DLWDoqSocket`; the resolver must return its answer, id restored.
+    #[test]
+    fn a_name_resolves_over_doq_through_the_quic_peer() {
+        let (port, _rx) = crate::doq::tests::spawn_peer(vec![b"doq".to_vec()], 3);
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!("doq://127.0.0.1:{port}#skip-cert-verify=true"))
+                .expect("doq upstream"),
+        );
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(10));
+        let response = r.resolve("doq.test", dns::TYPE_A, 0).expect("resolve");
+        assert_eq!(response.question, "doq.test");
+        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 99)]);
+    }
+
+    /// `h3://` shares the socket but rides HTTP/3 — GET puts the query in
+    /// `?dns=`, POST in a DATA frame; both answer through the resolver.
+    #[test]
+    fn a_name_resolves_over_doh3_get_through_the_quic_peer() {
+        let (port, _rx) = crate::doq::tests::spawn_peer(vec![b"h3".to_vec()], 5);
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!(
+                "h3://127.0.0.1:{port}/dns-query#skip-cert-verify=true"
+            ))
+            .expect("doh3 upstream"),
+        );
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(10));
+        let response = r.resolve("doh3.test", dns::TYPE_A, 0).expect("resolve");
+        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 99)]);
+    }
+
+    #[test]
+    fn a_name_resolves_over_doh3_post_through_the_quic_peer() {
+        let (port, _rx) = crate::doq::tests::spawn_peer(vec![b"h3".to_vec()], 5);
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!(
+                "h3://127.0.0.1:{port}/dns-query#skip-cert-verify=true&post=true"
+            ))
+            .expect("doh3 upstream"),
+        );
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(10));
+        let response = r.resolve("doh3.test", dns::TYPE_A, 0).expect("resolve");
+        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 99)]);
+    }
 }

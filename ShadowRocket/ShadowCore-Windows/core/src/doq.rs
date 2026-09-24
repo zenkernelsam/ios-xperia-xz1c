@@ -865,7 +865,7 @@ fn transport_config_ka(server: &DnsServer, keep_alive: bool) -> Arc<TransportCon
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bytes::BytesMut;
     use quinn_proto::crypto::rustls::QuicServerConfig;
@@ -1115,7 +1115,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     /// The minted CA + `quic.test` leaf shared with the quic/http3 tests.
-    const LEAF_PEM: &str = "\
+    pub(crate) const LEAF_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBazCCARGgAwIBAgIBAjAKBggqhkjOPQQDAjAdMRswGQYDVQQDExJzaGFkb3dj
 b3JlLXRlc3QtY2EwHhcNMjQwMTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAwWjAUMRIw
@@ -1126,7 +1126,7 @@ BQUHAwEwDAYDVR0TAQH/BAIwADAUBgNVHREEDTALgglxdWljLnRlc3QwCgYIKoZI
 zj0EAwIDSAAwRQIhAJB+f50gWFR3bKtEPu8e0hQeVW62EsgeeDg6HamW1tL9AiBb
 uy2VGL2qDsnNBOF9Jd9j1gb+nR/sdHgCQtkHxOZMmg==
 -----END CERTIFICATE-----";
-    const CA_PEM: &str = "\
+    pub(crate) const CA_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBajCCARGgAwIBAgIBATAKBggqhkjOPQQDAjAdMRswGQYDVQQDExJzaGFkb3dj
 b3JlLXRlc3QtY2EwHhcNMjQwMTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAwWjAdMRsw
@@ -1137,19 +1137,19 @@ AQH/BAUwAwEB/zAdBgNVHQ4EFgQU21FVDIpNWG5GMJloVv9VDg8nQtAwCgYIKoZI
 zj0EAwIDRwAwRAIgWaPczfWFP5Ni+GLkl2ERysauze6Hnlppa8oUh+NL/LwCIDaW
 M2M+tSC+EnnpUccsXT1eTOUMfHfYxxFXtm8ZgSIv
 -----END CERTIFICATE-----";
-    const KEY_PEM: &str = "\
+    pub(crate) const KEY_PEM: &str = "\
 -----BEGIN EC PRIVATE KEY-----
 MHcCAQEEICKxf3mlPVeZYBbxwe/CKAOITxtXtp7jXxZrmwM1vsr4oAoGCCqGSM49
 AwEHoUQDQgAE7bjVwyPR3JRHr14elrJ4WShzzqG5foTXC9xubbiNbMW2SSWuehej
 tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
 -----END EC PRIVATE KEY-----";
 
-    fn pem_der(pem: &str) -> Vec<u8> {
+    pub(crate) fn pem_der(pem: &str) -> Vec<u8> {
         let body: String = pem.lines().filter(|l| !l.starts_with("---")).collect();
         crate::ssr::base64_decode(&body).expect("pem body")
     }
 
-    enum SrvMsg {
+    pub(crate) enum SrvMsg {
         Uni(StreamId, u64),
         Headers(StreamId, Vec<(String, String)>),
         Data(StreamId, Vec<u8>),
@@ -1159,7 +1159,12 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     /// A minimal QUIC peer: ALPN per mode; RFC 9250 answers
     /// `[len][resp]` with the wire id zeroed; draft echoes raw streams;
     /// h3 answers a DATA body after the request HEADERS.
-    fn doq_peer(sock: UdpSocket, alpns: Vec<Vec<u8>>, mode: u8, tx: mpsc::Sender<SrvMsg>) {
+    pub(crate) fn doq_peer(
+        sock: UdpSocket,
+        alpns: Vec<Vec<u8>>,
+        mode: u8,
+        tx: mpsc::Sender<SrvMsg>,
+    ) {
         let mut tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
@@ -1190,6 +1195,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut uni_sids: Vec<StreamId> = Vec::new();
         let mut reqs: HashMap<StreamId, Vec<u8>> = HashMap::new();
         let mut req_fin: HashSet<StreamId> = HashSet::new();
+        let mut post_wait: HashSet<StreamId> = HashSet::new();
         let mut dec = h3::qpack::Decoder::new();
         let mut h3_ctrl_written = false;
         let deadline = Instant::now() + Duration::from_secs(90);
@@ -1303,7 +1309,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 let buf = reqs.get(&sid).unwrap().clone();
                 match mode {
                     // RFC 9250 — [len:2BE][msg id=0]; answer with id 0 too.
-                    0 => {
+                    // RFC 9250 — [len:2BE][msg id=0]; mode 3 answers with a
+                    // real A record (`dns::fake_answer`), mode 0 echoes flags.
+                    0 | 3 => {
                         if buf.len() < 4 {
                             continue;
                         }
@@ -1314,9 +1322,19 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         let msg = &buf[2..2 + want];
                         assert_eq!(&msg[..2], &[0, 0], "wire id zeroed");
                         let _ = tx.send(SrvMsg::Query(sid, msg.to_vec()));
-                        let mut resp = msg.to_vec();
-                        resp[2] = 0x81;
-                        resp[3] = 0x80;
+                        let resp = if mode == 3 {
+                            crate::dns::fake_answer(
+                                msg,
+                                std::net::Ipv4Addr::new(198, 18, 0, 99),
+                                60,
+                            )
+                            .expect("answer")
+                        } else {
+                            let mut resp = msg.to_vec();
+                            resp[2] = 0x81;
+                            resp[3] = 0x80;
+                            resp
+                        };
                         let mut out = Vec::new();
                         out.extend_from_slice(&(resp.len() as u16).to_be_bytes());
                         out.extend_from_slice(&resp);
@@ -1350,21 +1368,58 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                             let payload = &b[hdr..hdr + flen];
                             if ft == h3::FRAME_HEADERS {
                                 let fields = dec.decode_block(payload).unwrap_or_default();
-                                let _ = tx.send(SrvMsg::Headers(sid, fields));
-                                // 9-byte dns-shaped body; the client
-                                // rewrites [0..2] to the query id.
-                                let body = [0xAA, 0xBB, 0x81, 0x80, 0, 1, 0, 0, 0];
-                                let block = h3::qpack::encode_block(&[
-                                    (":status", "200"),
-                                    ("content-length", "9"),
-                                ]);
-                                let mut out = h3::frame(h3::FRAME_HEADERS, &block);
-                                out.extend_from_slice(&h3::frame(h3::FRAME_DATA, &body));
-                                let _ = c.send_stream(sid).write(&out);
-                                let _ = c.send_stream(sid).finish();
-                                req_fin.insert(sid);
+                                let _ = tx.send(SrvMsg::Headers(sid, fields.clone()));
+                                if mode == 5 {
+                                    // Resolver leg: GET carries the query in
+                                    // `?dns=` (b64url), POST in a later DATA.
+                                    let path = fields
+                                        .iter()
+                                        .find(|(k, _)| k == ":path")
+                                        .map(|(_, v)| v.clone())
+                                        .unwrap_or_default();
+                                    if let Some((_, enc)) = path.split_once("?dns=") {
+                                        let mut b64 = enc.replace('-', "+").replace('_', "/");
+                                        while b64.len() % 4 != 0 {
+                                            b64.push('=');
+                                        }
+                                        let q = crate::ssr::base64_decode(&b64).expect("dns param");
+                                        let body = crate::dns::fake_answer(
+                                            &q,
+                                            std::net::Ipv4Addr::new(198, 18, 0, 99),
+                                            60,
+                                        )
+                                        .expect("answer");
+                                        h3_answer(c, sid, &body);
+                                        req_fin.insert(sid);
+                                    } else {
+                                        post_wait.insert(sid);
+                                    }
+                                } else {
+                                    // 9-byte dns-shaped body; the client
+                                    // rewrites [0..2] to the query id.
+                                    let body = [0xAA, 0xBB, 0x81, 0x80, 0, 1, 0, 0, 0];
+                                    let block = h3::qpack::encode_block(&[
+                                        (":status", "200"),
+                                        ("content-length", "9"),
+                                    ]);
+                                    let mut out = h3::frame(h3::FRAME_HEADERS, &block);
+                                    out.extend_from_slice(&h3::frame(h3::FRAME_DATA, &body));
+                                    let _ = c.send_stream(sid).write(&out);
+                                    let _ = c.send_stream(sid).finish();
+                                    req_fin.insert(sid);
+                                }
                             } else if ft == h3::FRAME_DATA {
                                 let _ = tx.send(SrvMsg::Data(sid, payload.to_vec()));
+                                if mode == 5 && post_wait.remove(&sid) {
+                                    let body = crate::dns::fake_answer(
+                                        payload,
+                                        std::net::Ipv4Addr::new(198, 18, 0, 99),
+                                        60,
+                                    )
+                                    .expect("answer");
+                                    h3_answer(c, sid, &body);
+                                    req_fin.insert(sid);
+                                }
                             }
                             b = &b[hdr + flen..];
                         }
@@ -1378,14 +1433,26 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
     }
 
+    /// HEADERS(200, content-length) + DATA + FIN — the DoH peer's answer.
+    fn h3_answer(c: &mut Connection, sid: StreamId, body: &[u8]) {
+        let block = h3::qpack::encode_block(&[
+            (":status", "200"),
+            ("content-length", &body.len().to_string()),
+        ]);
+        let mut out = h3::frame(h3::FRAME_HEADERS, &block);
+        out.extend_from_slice(&h3::frame(h3::FRAME_DATA, body));
+        let _ = c.send_stream(sid).write(&out);
+        let _ = c.send_stream(sid).finish();
+    }
+
     /// `[type][len]` varint pair → `(typ, payload_len, header_len)`.
-    fn frame_hdr(buf: &[u8]) -> Option<(u64, usize, usize)> {
+    pub(crate) fn frame_hdr(buf: &[u8]) -> Option<(u64, usize, usize)> {
         let (typ, n1) = h3::get_varint(buf)?;
         let (len, n2) = h3::get_varint(&buf[n1..])?;
         Some((typ, len as usize, n1 + n2))
     }
 
-    fn spawn_peer(alpns: Vec<Vec<u8>>, mode: u8) -> (u16, mpsc::Receiver<SrvMsg>) {
+    pub(crate) fn spawn_peer(alpns: Vec<Vec<u8>>, mode: u8) -> (u16, mpsc::Receiver<SrvMsg>) {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = sock.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
@@ -1393,7 +1460,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         (port, rx)
     }
 
-    fn wait_msg(rx: &mpsc::Receiver<SrvMsg>, dur: Duration) -> SrvMsg {
+    pub(crate) fn wait_msg(rx: &mpsc::Receiver<SrvMsg>, dur: Duration) -> SrvMsg {
         let deadline = Instant::now() + dur;
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -1406,7 +1473,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
     }
 
-    fn query_msg(id: u16) -> Vec<u8> {
+    pub(crate) fn query_msg(id: u16) -> Vec<u8> {
         // Minimal DNS-shaped query: id, flags, one question count.
         let mut q = Vec::new();
         q.extend_from_slice(&id.to_be_bytes());
