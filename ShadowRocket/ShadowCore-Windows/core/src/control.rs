@@ -40,7 +40,6 @@ use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use serde_json::{json, Map, Value};
 
-use crate::dns;
 use crate::dns_tunnel::Resolver;
 
 /// `dlw_isEncryptedNetworkData`'s seven-byte magic.
@@ -411,16 +410,23 @@ impl Dispatcher {
             .ok_or("missing host")?;
         let prefer = ns_bool(payload.and_then(|p| p.get("preferIPv6")));
         let resolver = resolver.ok_or("dns lookup failed")?;
-        let response = resolver
-            .resolve(host, if prefer { dns::TYPE_AAAA } else { dns::TYPE_A }, now)
+        let result = resolver
+            .resolve(
+                host,
+                &crate::dns_tunnel::ResolveOptions {
+                    prefer_ipv6: prefer,
+                    ..Default::default()
+                },
+                now,
+            )
             .map_err(|_| "dns lookup failed")?;
-        let (mut ip4, mut ip6) = (None, None);
-        if prefer {
-            ip6 = response.addresses_v6().first().map(|a| a.to_string());
-        } else {
-            ip4 = response.addresses().first().map(|a| a.to_string());
-        }
-        let ips: Vec<String> = [ip4, ip6].into_iter().flatten().collect();
+        let ips: Vec<String> = [
+            result.ip4.map(|a| a.to_string()),
+            result.ip6.map(|a| a.to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         if ips.is_empty() {
             return Err("dns lookup failed");
         }

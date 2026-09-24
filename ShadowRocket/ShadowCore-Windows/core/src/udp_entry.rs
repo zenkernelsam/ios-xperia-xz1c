@@ -21,6 +21,7 @@
 //! The clock is this module's own. The entry is called from the ingress path, which has
 //! no clock to pass, and every timeout here is in seconds.
 
+#[cfg(test)]
 use crate::dns;
 use crate::dns_tunnel::{self, Resolver};
 use crate::fakeip::FakeIp;
@@ -567,11 +568,9 @@ impl Entry {
                 "{host} has to be resolved and no resolver is configured"
             ));
         };
-        let response = resolver.resolve(host, dns::TYPE_A, now)?;
-        let addr = response
-            .addresses()
-            .first()
-            .copied()
+        let result = resolver.resolve(host, &dns_tunnel::ResolveOptions::default(), now)?;
+        let addr = result
+            .preferred_ip(false)
             .ok_or_else(|| format!("{host} resolved to no address"))?;
         Ok(SocketAddr::from((addr, port)))
     }
@@ -962,7 +961,7 @@ mod tests {
     fn a_name_with_a_resolver_opens_a_flow() {
         let mut pool = FakeIp::default_range().expect("default");
         let fake = pool.assign("api.example", 60, 0).expect("assign");
-        let (resolver, handle) = resolver_answering([203, 0, 113, 7]);
+        let (resolver, handle) = resolver_answering([93, 184, 216, 7]);
         let mut e = Entry::new(pool, 53, Some(resolver));
 
         assert!(e.claim(&from_client(fake, 443, b"hello")));
@@ -981,7 +980,7 @@ mod tests {
             .relay
             .destination_of(&key)
             .expect("the flow knows where it goes");
-        assert_eq!(at.to_string(), "203.0.113.7:443");
+        assert_eq!(at.to_string(), "93.184.216.7:443");
         handle.join().expect("resolver stub");
     }
 
@@ -1533,7 +1532,8 @@ mod tests {
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
-            for _ in 0..2 {
+            // Three sends: one A under the v4 leg, A+AAAA under the v6 one.
+            for _ in 0..3 {
                 let Ok((n, from)) = sock.recv_from(&mut buf) else {
                     return;
                 };
@@ -1552,10 +1552,14 @@ mod tests {
                 reply.extend_from_slice(&60u32.to_be_bytes());
                 let rdata: &[u8] = if qtype == dns::TYPE_AAAA {
                     reply.extend_from_slice(&16u16.to_be_bytes());
-                    &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]
+                    // 2001:4860:4860::8888 — public, so the reserved filter
+                    // a plain server carries does not drop it.
+                    &[
+                        0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88,
+                    ]
                 } else {
                     reply.extend_from_slice(&4u16.to_be_bytes());
-                    &[203, 0, 113, 9]
+                    &[93, 184, 216, 9]
                 };
                 reply.extend_from_slice(rdata);
                 let _ = sock.send_to(&reply, from);
@@ -1575,14 +1579,25 @@ mod tests {
         e.set_control(KEY);
         let gateway = e.pool().gateway_address();
 
-        for (prefer, want) in [
-            (serde_json::json!(false), "203.0.113.9"),
-            (serde_json::json!(true), "2001:db8::9"),
+        for (prefer, host, want) in [
+            // The A leg completes on the first answer; the v6 leg fans out
+            // both questions and the result carries both families, `ips`
+            // ordered ip4-then-ip6 the way `DLWDNSResult` lists them.
+            (
+                serde_json::json!(false),
+                "v4.example.test",
+                serde_json::json!(["93.184.216.9"]),
+            ),
+            (
+                serde_json::json!(true),
+                "v6.example.test",
+                serde_json::json!(["93.184.216.9", "2001:4860:4860::8888"]),
+            ),
         ] {
             let request = {
                 let json = serde_json::json!({
                     "version": 1, "id": "DNS-1", "action": "dns.lookup",
-                    "payload": {"host": "example.test", "preferIPv6": prefer},
+                    "payload": {"host": host, "preferIPv6": prefer},
                 });
                 let mut iv = [0u8; 16];
                 getrandom::fill(&mut iv).expect("random");
@@ -1611,8 +1626,8 @@ mod tests {
             let resp: serde_json::Value = serde_json::from_slice(&plain).expect("json");
             assert_eq!(resp["ok"], true, "{resp}");
             let p = &resp["payload"];
-            assert_eq!(p["host"], "example.test");
-            assert_eq!(p["ips"], serde_json::json!([want]), "{p}");
+            assert_eq!(p["host"], host);
+            assert_eq!(p["ips"], want, "{p}");
             assert_eq!(p["preferIPv6"], prefer);
             assert_eq!(p["state"], 0);
         }

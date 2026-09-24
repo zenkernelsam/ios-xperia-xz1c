@@ -1573,3 +1573,73 @@ dns_server stamp→host/port integration test.
   chacha20poly1305 + std only.
 
 Commits: `f60559cb` (module + wiring + 11 legs).
+
+## A47 — DLWDNSQuery/DLWDNSResult/DLWDNSContext resolver machine (decoded)
+
+`core/src/dns_tunnel.rs` restructures `Resolver::resolve` from a single-qtype
+serial lookup into the binary's fan-out query object:
+
+- **Wire ids** (`initWithType:host:`): a global counter steps +2 per query;
+  `queryId = counter+1` (odd) carries the A/HTTPS question, `otherId =
+  counter+2` (even) the AAAA question. `resolve_wire` (the client-packet path,
+  `sendDNSQuery:`) rewrites the payload's id to `queryId` upstream-side and the
+  answer's back to `otherId` — verified by a recording stub.
+- **Fan-out set** (`writeDNSQuery:type:0`): every pool's servers in pool order
+  except `assignServers`; empty set → `type:3` dispatch on `fallbackServers`.
+- **Wire forms** (`writeTo:`): `supportsHTTPS` → one type-65 question;
+  `supportsIPv6 || supportsIP4P` → A + AAAA; else A alone. The binary writes
+  AAAA first; the fold writes A first because under `!preferIPv6` an A answer
+  completes the query exactly like the binary's early finish — same observable
+  result, no pointless send.
+- **Completion matrix** (`didReceiveData:` → `processWithIp`): AAAA merge
+  finishes when `count==0 || preferIPv6 || !supportsIPv4`; A merge when
+  `count==0 || !preferIPv6`; HTTPS merges by whichever family its hints filled;
+  `echOnly && hasEch` finishes on any type. Verified unit-table + live legs.
+- **Answer walk** (`absorb`): first non-`0.0.0.0`/`::` record of the asked
+  type; plain-server (`Kind::Udp|Tcp`) reserved answers for non-local names go
+  to the `dummyIpRecordForName:` arm — `FakeIp` substitution (marked, not
+  saved) or dropped without a pool; `allowPrivateIp` takes them normally.
+  AAAA acceptance is `supportsIPv6 || isIP4P(rdata)` — the `2001:0000::/80`
+  shape mark — `supportsIP4P` only puts the question on the wire.
+- **HTTPS/SVCB** (`DLWDNSHTTPSRecord responseWithRData:`): priority, root-
+  terminated target, strictly-ordered key/len/value params — alpn LP-list,
+  noDefaultAlpn, port (2B), ipv4hint (%4), ech (opaque), ipv6hint (%16);
+  malformed value → record dropped, out-of-order key → break keeping prior.
+  Hints merge ip4/ip6/ech into the result and `saveDNSResult:` field-merges
+  into the context entry.
+- **Cache** (`DLWDNSContext`): keyed by lowercased host; `saveIp:` merges
+  family-wise and sets `expire = now + clamp(ttl)` with the decoded clamp
+  (<60→60, 60–299 kept, 300–600→300, >600→600); an expired entry is returned
+  anyway and becomes the timeout's merge candidate — `doQueryTimeout` prefers
+  a partial merge, then the expired entry's `preferredIp`, then fails.
+- **Deadline**: `nextRetryTime` = 2s (1.5s mDNS); a UDP send failure retries
+  the same wire id over the socket's fallback transport
+  (`writeFallbackDNSData:` → TCP) and re-arms the deadline by `delay` (+2s).
+- **Shortcuts**: `decodeInAddrArpa` answers `*.in-addr.arpa` from the name;
+  `isLocalFQDN` (bare label / `.local` / `.local.` / `.localhost`) routes to
+  `resolveLocal:` — the system resolver.
+- **Callers**: `udp_entry::resolve_addr` and `inbound` consults use
+  `preferred_ip(false)`; `dns.lookup` carries `preferIPv6` and reports
+  `DLWDNSResult`'s `ips` order (ip4 then ip6, each when present).
+
+### Tests — 17 new legs (32 dns_tunnel total)
+
+Fan-out merge + odd/even wire-id pair, early A-finish (AAAA never sent),
+HTTPS hints+ech merge + shared-context re-serve, SVCB parser (full set,
+out-of-order break, malformed drop), TTL-clamp table, local-FQDN predicate,
+in-addr.arpa self-answer, `localhost` via the system resolver, reserved-IP
+table (27 v4 + 7 v6 cases), reserved→pool substitution + unsaved-marking,
+pool-less drop, `allowPrivateIp`, IP4P shape gate both directions,
+completion-matrix table, packet-path id rewrite.
+
+- `cargo test dns_tunnel` → **32 passed / 0 failed / 6 ignored** (exit 0).
+- Full suite → **922 passed / 0 failed / 145 ignored** (exit 0, 40.56s).
+- `cargo fmt` clean. TC-bit detection lives in `exchange_wire_raw`
+  (`answer[2] & 0x02`) — fixed an off-by-one-byte TC check the new path
+  exposed.
+
+Not yet folded (documented divergences): the binary *races* sockets in
+parallel and the fold walks them in order (same completion outcome, serial
+timing); the `resolve:`-map dedup of concurrent identical queries has no
+synchronous analogue (one `resolve` in flight per `Resolver`, which `inbound`
+holds under a mutex anyway).

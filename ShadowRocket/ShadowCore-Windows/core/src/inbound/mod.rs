@@ -271,8 +271,15 @@ fn handle(
                         Some(r) => r
                             .lock()
                             .ok()
-                            .and_then(|mut r| r.resolve(host, crate::dns::TYPE_A, c.now()).ok())
-                            .is_some_and(|resp| !resp.addresses().is_empty()),
+                            .and_then(|mut r| {
+                                r.resolve(
+                                    host,
+                                    &crate::dns_tunnel::ResolveOptions::default(),
+                                    c.now(),
+                                )
+                                .ok()
+                            })
+                            .is_some_and(|resp| resp.has_any()),
                         None => {
                             use std::net::ToSocketAddrs;
                             format!("{host}:0").to_socket_addrs().is_ok()
@@ -372,9 +379,13 @@ fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
         let answer = consult.resolver.as_ref().and_then(|r| {
             r.lock().ok().and_then(|mut resolver| {
                 resolver
-                    .resolve(host, crate::dns::TYPE_A, consult.now())
+                    .resolve(
+                        host,
+                        &crate::dns_tunnel::ResolveOptions::default(),
+                        consult.now(),
+                    )
                     .ok()
-                    .and_then(|resp| resp.addresses().first().copied())
+                    .and_then(|resp| resp.preferred_ip(false))
             })
         });
         match answer {
@@ -409,9 +420,13 @@ fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
                 consult.resolver.as_ref().and_then(|r| {
                     r.lock().ok().and_then(|mut resolver| {
                         resolver
-                            .resolve(h, crate::dns::TYPE_A, consult.now())
+                            .resolve(
+                                h,
+                                &crate::dns_tunnel::ResolveOptions::default(),
+                                consult.now(),
+                            )
                             .ok()
-                            .and_then(|resp| resp.addresses().first().copied())
+                            .and_then(|resp| resp.preferred_ip(false))
                             .map(|ip| ip.to_string())
                     })
                 })
@@ -724,9 +739,13 @@ fn udp_associate(
                         let answer = consult.resolver.as_ref().and_then(|r| {
                             r.lock().ok().and_then(|mut resolver| {
                                 resolver
-                                    .resolve(&host, crate::dns::TYPE_A, consult.now())
+                                    .resolve(
+                                        &host,
+                                        &crate::dns_tunnel::ResolveOptions::default(),
+                                        consult.now(),
+                                    )
                                     .ok()
-                                    .and_then(|resp| resp.addresses().first().copied())
+                                    .and_then(|resp| resp.preferred_ip(false))
                             })
                         });
                         match answer {
@@ -1589,11 +1608,11 @@ mod tests {
     /// address, which flips this FINAL,DIRECT to the CIDR's PROXY.
     #[test]
     fn socks5_udp_associate_reconsults_after_the_dns_detour() {
-        let (dns_at, dns_h) = dns_stub([203, 0, 113, 7]);
+        let (dns_at, dns_h) = dns_stub([93, 184, 216, 7]);
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let backend = UdpTargets(Arc::clone(&seen));
         let rules =
-            crate::rules::load("IP-CIDR,203.0.113.7/32,PROXY\nFINAL,DIRECT").expect("rules");
+            crate::rules::load("IP-CIDR,93.184.216.7/32,PROXY\nFINAL,DIRECT").expect("rules");
         let resolver = {
             let mut ups = crate::dns_tunnel::Upstreams::new();
             ups.push(
@@ -1757,11 +1776,11 @@ mod tests {
     /// a PROXY CIDR here, and the proxy backend is what dials the name.
     #[test]
     fn a_resolve_gated_name_is_asked_again_by_address() {
-        let (dns_at, dns_h) = dns_stub([203, 0, 113, 7]);
+        let (dns_at, dns_h) = dns_stub([93, 184, 216, 7]);
         let proxy_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let direct_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let consult = consult(
-            "IP-CIDR,203.0.113.7/32,PROXY\nFINAL,DIRECT",
+            "IP-CIDR,93.184.216.7/32,PROXY\nFINAL,DIRECT",
             Some(dns_at),
             Some(Arc::new(Targets(Arc::clone(&direct_seen)))),
         );

@@ -1,34 +1,49 @@
-//! U3: the DNS tunnel's policy half (§2.6 of the port spec).
+//! U3: the DNS tunnel's policy half (§2.6 of the port spec), extended to the
+//! `DLWDNSQuery`/`DLWDNSResult`/`DLWDNSContext` machine.
 //!
 //! The engine's `DLWDNSTunnel` keeps five upstream pools - `systemServers`,
 //! `directServers`, `assignServers`, `alterServers`, `fallbackServers` - and
-//! `fallbackTransportForQuery:` chooses a transport per query. What is here is the
-//! part that decides *where* a query goes and what is kept from the answer: the pool
-//! order, one UDP transport, the cache, and the path where the engine answers a
-//! query itself instead of asking anyone.
+//! `writeDNSQuery:type:` fans one logical query out to every eligible socket at
+//! once. A host query carries two wire ids: `queryId` (odd, from a global
+//! counter stepping +2) for the A or HTTPS question and `otherId = queryId+1`
+//! (even) for the AAAA question; answers merge into one `DLWDNSResult` of
+//! `ip4`/`ip6`/`ech`, and the query completes on the first sufficient answer -
+//! AAAA early under `preferIPv6 || !supportsIPv4`, A early under
+//! `!preferIPv6`, otherwise when every outstanding send answered or the 2s
+//! deadline expired (mDNS: 1.5s).
 //!
-//! The self-answering path is the one fake-IP depends on. `dummyIpRecordForName:type:`
-//! builds a record for a name the engine has decided to answer locally, and
-//! `writePacket:ip:ttl:domain:direct:ruleManager:` writes it out - so the pool hands
-//! out an address and the answer never leaves the device.
+//! The synchronous fold walks the same fan-out set in order with the same
+//! completion matrix: each server gets both questions, each answer merges the
+//! way `dnsSocket:didReceiveData:` does - first non-`0.0.0.0`/`::` record,
+//! reserved addresses filtered for non-local names, HTTPS records parsed for
+//! `ipv4hint`/`ipv6hint`/`ech` - and a socket failure retries the same wire id
+//! over the socket's fallback transport (`writeFallbackDNSData:`: UDP falls to
+//! TCP) while the deadline re-arms by `delay` (+2s).
 //!
-//! DoT (`DLWDotSocket`) is here: `tls://`/`dot://` upstreams - and a bare server
-//! on port 853, which `isDoT` counts the same - run a TLS session carrying
-//! length-prefixed messages, and `tcp://` runs the same framing in clear TCP.
-//! A truncated UDP answer retries over TCP, the fallback the engine makes for
-//! it. DoH, DoQ and DNSCrypt are parsed but not spoken: a query routed to one
-//! is refused by name rather than sent over the wrong transport.
+//! `DLWDNSContext` is the shared result cache keyed by `cacheKey || host`:
+//! entries expire at `now + clamp(ttl)` where `saveIp:` clamps to
+//! `<60->60, 300-600->300, >600->600`, a stale window (`staleTTL`) still
+//! serves while a refresh runs, and an expired entry is still handed out as
+//! the timeout's merge candidate.
+//!
+//! The self-answering path fake-IP depends on is unchanged:
+//! `dummyIpRecordForName:type:` builds a record for a name the engine answers
+//! locally and `writePacket:ip:ttl:domain:` writes it out.
+//!
+//! Transports: UDP and TCP framing, DoT over TLS, DoH (h2 + h1), DoQ/DoH3
+//! (`DLWDoqSocket`), DNSCrypt (`DLWDNSCryptSocket`). A truncated UDP answer
+//! retries over TCP - the same `fallbackTransportForQuery:` the engine makes.
 
-use crate::dns::{self, Response};
+use crate::dns::{self, RData, Response};
 use crate::dns_server::{DnsServer, Kind};
 use crate::doh;
 use crate::fakeip::FakeIp;
 use crate::tls;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The pools the engine consults, in the order it declares them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,25 +108,136 @@ impl Upstreams {
         out
     }
 
+    /// One pool's servers, in configured order — `assignServers` and the rest
+    /// are addressed individually by the dispatch.
+    pub fn servers_of(&self, pool: Pool) -> Vec<&DnsServer> {
+        self.pools
+            .get(&pool)
+            .map(|s| s.iter().collect())
+            .unwrap_or_default()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.order().is_empty()
     }
 }
 
-/// One cached answer and when it stops being usable.
-struct Cached {
-    response: Response,
-    expires: u64,
+/// `DLWDNSResult`: the merged outcome of one query — a preferred address per
+/// family, the ECH blob a type-65 answer carried, and the expiry/stale window
+/// the shared context keeps for it.
+#[derive(Clone, Debug, Default)]
+pub struct DnsResult {
+    /// The chosen A answer — `setIp4:` keeps one address, not a list.
+    pub ip4: Option<Ipv4Addr>,
+    /// The chosen AAAA answer — `setIp6:` likewise.
+    pub ip6: Option<Ipv6Addr>,
+    /// The `ech` svcparam a type-65 answer carried.
+    pub ech: Option<Vec<u8>>,
+    /// `now`-clock second the entry stops being fresh at (`expire`).
+    pub expire: u64,
+    /// Seconds past `expire` the entry may still serve (`staleTTL`).
+    pub stale_ttl: u64,
 }
 
-/// A resolver: the pools it may ask, and what it already knows.
+impl DnsResult {
+    /// `hasAny` — either family answered.
+    pub fn has_any(&self) -> bool {
+        self.ip4.is_some() || self.ip6.is_some()
+    }
+
+    pub fn has_ipv4(&self) -> bool {
+        self.ip4.is_some()
+    }
+
+    pub fn has_ipv6(&self) -> bool {
+        self.ip6.is_some()
+    }
+
+    /// `hasBoth` — both families answered.
+    pub fn has_both(&self) -> bool {
+        self.ip4.is_some() && self.ip6.is_some()
+    }
+
+    /// `hasEch` — a type-65 answer carried an ECH blob.
+    pub fn has_ech(&self) -> bool {
+        self.ech.as_ref().is_some_and(|e| !e.is_empty())
+    }
+
+    /// `preferredIpWithIPv6:` — the asked family first, the other as fallback.
+    pub fn preferred_ip(&self, prefer_ipv6: bool) -> Option<IpAddr> {
+        if prefer_ipv6 {
+            self.ip6
+                .map(IpAddr::V6)
+                .or_else(|| self.ip4.map(IpAddr::V4))
+        } else {
+            self.ip4
+                .map(IpAddr::V4)
+                .or_else(|| self.ip6.map(IpAddr::V6))
+        }
+    }
+}
+
+/// `DLWDNSQuery`'s flag ivars folded into what a resolve call carries: the
+/// delegate-derived `supports*` bits, `preferIPv6`, `echOnly`, `mdns`, and the
+/// rule-manager's `allowPrivateIp`.
+#[derive(Clone, Copy, Debug)]
+pub struct ResolveOptions {
+    /// `preferIPv6` — AAAA completes the query early and wins `preferred_ip`.
+    pub prefer_ipv6: bool,
+    /// `supportsIPv4` — gates the completion matrix (the A question goes out
+    /// for a host query regardless, exactly like `writeTo:`).
+    pub supports_ipv4: bool,
+    /// `supportsIPv6` — the AAAA question goes out under `otherId`.
+    pub supports_ipv6: bool,
+    /// `supportsIP4P` — v4-shaped v6 answers (the binary's `rdata[0..8] ==
+    /// 0x120 && rdata[8..10] == 0` mark) count as the v6 side even without
+    /// `supports_ipv6`.
+    pub supports_ip4p: bool,
+    /// `supportsHTTPS` — the query is a single type-65 (HTTPS/SVCB) question;
+    /// `ipv4hint`/`ipv6hint`/`ech` feed the result the same way.
+    pub supports_https: bool,
+    /// `echOnly` — a result carrying only ECH still satisfies the query.
+    pub ech_only: bool,
+    /// `mdns` — the 1.5s deadline instead of the 2s one.
+    pub mdns: bool,
+    /// `allowPrivateIp` — reserved answers from plain servers are accepted for
+    /// non-local names (the rule-manager flag `isAllowedPrivateIp` reads).
+    pub allow_private_ip: bool,
+}
+
+impl Default for ResolveOptions {
+    fn default() -> Self {
+        ResolveOptions {
+            prefer_ipv6: false,
+            supports_ipv4: true,
+            supports_ipv6: true,
+            supports_ip4p: false,
+            supports_https: false,
+            ech_only: false,
+            mdns: false,
+            allow_private_ip: false,
+        }
+    }
+}
+
+/// A resolver: the pools it may ask, the shared `DLWDNSContext` result cache,
+/// the wire-id counter `DLWDNSQuery` draws from, and per-upstream socket state.
 pub struct Resolver {
     upstreams: Upstreams,
-    cache: HashMap<(String, u16), Cached>,
+    /// `DLWDNSContext.cacheMap` — merged results keyed by `cacheKey || host`.
+    context: HashMap<String, DnsResult>,
     /// One `DLWDNSCryptSocket` per `sdns://` upstream — the certificate and
     /// session keys outlive a single exchange, so the socket is kept across
     /// queries by the address it was configured with.
     dnscrypt: HashMap<String, crate::dnscrypt::Socket>,
+    /// `dword_100801528` — the id counter stepping +2 per query; a host
+    /// query's `queryId` is `counter+1` (odd) and `otherId` `counter+2` (even).
+    query_counter: u16,
+    /// The engine's fake-IP pool: a reserved answer on a plain server is
+    /// replaced with a pool address for a non-local name —
+    /// `dummyIpRecordForName:` — and that answer is marked rather than saved
+    /// into the context. Without a pool the reserved record is dropped.
+    fake_ip: Option<FakeIp>,
     timeout: Duration,
     /// The public roots a DoT server is verified against, built only when an
     /// upstream can need it: Mozilla's bundle, which travels with the binary
@@ -132,8 +258,10 @@ impl Resolver {
             });
         Resolver {
             upstreams,
-            cache: HashMap::new(),
+            context: HashMap::new(),
             dnscrypt: HashMap::new(),
+            query_counter: 0,
+            fake_ip: None,
             timeout: Duration::from_secs(5),
             roots,
         }
@@ -144,100 +272,484 @@ impl Resolver {
         self
     }
 
-    pub fn cached(&self) -> usize {
-        self.cache.len()
+    /// Hand the resolver the fake-IP pool `dummyIpRecordForName:` draws from —
+    /// the entry's pool, which is the same object `dummy_answer` uses.
+    pub fn with_fake_ip(mut self, pool: FakeIp) -> Resolver {
+        self.fake_ip = Some(pool);
+        self
     }
 
-    /// Ask for a name, from the cache when it is still good.
-    ///
-    /// A name is only cached as long as its shortest TTL says, because a response
-    /// carrying one record that expires in five seconds and another in a day is
-    /// wrong in a way the shorter one governs.
-    pub fn resolve(&mut self, name: &str, qtype: u16, now: u64) -> Result<Response, String> {
-        let key = (name.to_ascii_lowercase(), qtype);
-        if let Some(hit) = self.cache.get(&key) {
-            if hit.expires > now {
-                return Ok(hit.response.clone());
-            }
+    /// Entries the shared context currently holds.
+    pub fn cached(&self) -> usize {
+        self.context.len()
+    }
+
+    /// The id pair a host query draws: `queryId` odd, `otherId = queryId+1`
+    /// even. The counter wraps at 65534 the way the atomic does.
+    fn next_ids(&mut self) -> (u16, u16) {
+        self.query_counter = self.query_counter.wrapping_add(2);
+        if self.query_counter >= 65534 {
+            self.query_counter = 2;
         }
-        let servers: Vec<DnsServer> = self.upstreams.order().into_iter().cloned().collect();
-        if servers.is_empty() {
+        (
+            self.query_counter | 1,
+            (self.query_counter | 1).wrapping_add(1),
+        )
+    }
+
+    /// The fan-out set `writeDNSQuery:type:0` ("any") walks: every pool's
+    /// servers in pool order except `assignServers` — a rule-assigned server
+    /// only serves the explicit `assign` write, not the open race.
+    fn eligible(&self) -> Vec<&DnsServer> {
+        Pool::ORDER
+            .iter()
+            .filter(|p| **p != Pool::Assign)
+            .flat_map(|p| self.upstreams.servers_of(*p))
+            .collect()
+    }
+
+    /// Ask for a name — `resolve:options:` folded to a synchronous walk over
+    /// the fan-out set. The binary sends the AAAA question first and then A;
+    /// the fold sends A first because under `!preferIPv6` an A answer
+    /// completes the query exactly the way the binary's early finish does,
+    /// which lets it skip sends the binary would also never wait for. Under
+    /// `preferIPv6` an A answer never finishes, so the AAAA question still
+    /// goes out.
+    ///
+    /// Returns the merged `DLWDNSResult`: `preferred_ip(prefer_ipv6)` picks
+    /// the address a caller dials.
+    pub fn resolve(
+        &mut self,
+        host: &str,
+        opts: &ResolveOptions,
+        now: u64,
+    ) -> Result<DnsResult, String> {
+        let host = host.trim_end_matches('.');
+        if host.is_empty() {
+            return Err("a query with no name cannot be answered".into());
+        }
+        // `decodeInAddrArpa` — a `*.in-addr.arpa` name is answered from itself.
+        if let Some(v4) = decode_in_addr_arpa(host) {
+            return Ok(DnsResult {
+                ip4: Some(v4),
+                expire: now + 60,
+                ..Default::default()
+            });
+        }
+        // `isLocalFQDN` routes to `resolveLocal:` — the system resolver, the
+        // sync fold of `syslibResolve`.
+        if is_local_fqdn(host) {
+            return resolve_local(host, now);
+        }
+        let key = host.to_ascii_lowercase();
+        // `resultForDomain:expired:stale:` — a fresh entry answers; an expired
+        // one is kept as the timeout's merge candidate and still refreshed.
+        let mut prior: Option<DnsResult> = None;
+        if let Some(hit) = self.context.get(&key) {
+            if hit.expire > now {
+                return Ok(hit.clone());
+            }
+            prior = Some(hit.clone());
+        }
+        let (query_id, other_id) = self.next_ids();
+        // The wire forms `writeTo:` gives one server: type-65 alone when the
+        // query wants HTTPS records, else A, plus AAAA under `otherId` when the
+        // family is supported. A goes first — see the doc comment.
+        let forms: Vec<u16> = if opts.supports_https {
+            vec![dns::TYPE_HTTPS]
+        } else if opts.supports_ipv6 || opts.supports_ip4p {
+            vec![dns::TYPE_A, dns::TYPE_AAAA]
+        } else {
+            vec![dns::TYPE_A]
+        };
+        let servers: Vec<DnsServer> = self.eligible().into_iter().cloned().collect();
+        let fallback_pool: Vec<DnsServer> = self
+            .upstreams
+            .servers_of(Pool::Fallback)
+            .into_iter()
+            .cloned()
+            .collect();
+        let plan: Vec<DnsServer> = if servers.is_empty() {
+            fallback_pool
+        } else {
+            servers
+        };
+        if plan.is_empty() {
             return Err("no upstream server is configured".into());
         }
-        let mut last = String::new();
-        for server in &servers {
-            match self.ask(server, name, qtype) {
-                Ok(response) => {
-                    let ttl = shortest_ttl(&response);
-                    self.cache.insert(
-                        key,
-                        Cached {
-                            response: response.clone(),
-                            expires: now.saturating_add(ttl as u64),
-                        },
-                    );
-                    return Ok(response);
-                }
-                Err(e) => last = format!("{}:{}: {e}", server.host, server.port),
+        // The send plan: every (server, qtype) pair. `count` is the number of
+        // sends still outstanding, the way the binary's `_count` tracks the
+        // writes a completion must still wait for.
+        let mut plan_sends: Vec<(DnsServer, u16, u16)> = Vec::new(); // (server, qtype, id)
+        for server in &plan {
+            for &qtype in &forms {
+                let id = if qtype == dns::TYPE_AAAA {
+                    other_id
+                } else {
+                    query_id
+                };
+                plan_sends.push((server.clone(), qtype, id));
             }
         }
-        Err(format!("every upstream refused: {last}"))
+        let mut count = plan_sends.len();
+        let mut result = DnsResult::default();
+        // `startWithQueue:` arms `nextRetryTime` once — 2s, 1.5s for mDNS.
+        let mut deadline =
+            Instant::now() + Duration::from_millis(if opts.mdns { 1500 } else { 2000 });
+        let mut last_err = String::new();
+        for (server, qtype, id) in plan_sends {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let query = match dns::query(id, host, qtype) {
+                Ok(q) => q,
+                Err(e) => return Err(e),
+            };
+            match self.exchange_wire(&server, &query, id) {
+                Ok(resp) => {
+                    count = count.saturating_sub(1);
+                    if self.absorb(&mut result, &server, &resp, qtype, opts, host, &key, now)
+                        && query_satisfied(&result, qtype, count, opts)
+                    {
+                        return Ok(result);
+                    }
+                }
+                Err(e) => {
+                    last_err = e;
+                    count = count.saturating_sub(1);
+                    // `fallbackTransportForQuery:` — a UDP socket retries the
+                    // same wire id over TCP; `delay` re-arms the deadline.
+                    if server.kind == Kind::Udp {
+                        deadline = deadline.max(Instant::now() + Duration::from_secs(2));
+                        if Instant::now() < deadline {
+                            if let Ok(resp) = self.exchange_stream_checked(&server, &query, id) {
+                                if self.absorb(
+                                    &mut result,
+                                    &server,
+                                    &resp,
+                                    qtype,
+                                    opts,
+                                    host,
+                                    &key,
+                                    now,
+                                ) && query_satisfied(&result, qtype, count, opts)
+                                {
+                                    return Ok(result);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // `doQueryTimeout` — the deadline spent what it could: prefer a partial
+        // merge, then the expired cache entry, then fail.
+        if result.preferred_ip(opts.prefer_ipv6).is_none() {
+            if let Some(p) = &prior {
+                if let Some(ip) = p.preferred_ip(opts.prefer_ipv6) {
+                    match ip {
+                        IpAddr::V4(a) => result.ip4 = Some(a),
+                        IpAddr::V6(a) => result.ip6 = Some(a),
+                    }
+                }
+            }
+        }
+        if result.has_any() || (opts.ech_only && result.has_ech()) {
+            Ok(result)
+        } else {
+            Err(format!(
+                "every upstream refused or the query timed out{}",
+                if last_err.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {last_err}")
+                }
+            ))
+        }
     }
 
-    /// `createSocketWithServer:` reduced to the transport choice: DoT or TCP run
-    /// the stream framing (TLS iff `isDoT`), UDP runs one datagram and retries a
-    /// truncated answer over TCP, DoH3/DoQ share `DLWDoqSocket`, and `sdns://`
-    /// lands on `DLWDNSCryptSocket`.
-    fn ask(&mut self, server: &DnsServer, name: &str, qtype: u16) -> Result<Response, String> {
-        let id = dns::random_id();
-        let query = dns::query(id, name, qtype)?;
+    /// The packet path — `sendDNSQuery:` on a query that carries the client's
+    /// original packet: the wire id is rewritten to `queryId` upstream-side
+    /// and the answer's id rewritten back to `otherId` before it goes out.
+    pub fn resolve_wire(&mut self, packet: &[u8], _now: u64) -> Result<Vec<u8>, String> {
+        if packet.len() < 12 {
+            return Err("a query of fewer than twelve bytes is not a query".into());
+        }
+        let other_id = u16::from_be_bytes([packet[0], packet[1]]);
+        self.query_counter = self.query_counter.wrapping_add(2);
+        if self.query_counter >= 65534 {
+            self.query_counter = 2;
+        }
+        let query_id = self.query_counter;
+        let mut wire = packet.to_vec();
+        wire[..2].copy_from_slice(&query_id.to_be_bytes());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let servers: Vec<DnsServer> = self.eligible().into_iter().cloned().collect();
+        let mut last_err = String::new();
+        for server in &servers {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let outcome = self.exchange_wire_raw(server, &wire, query_id);
+            let resp = match outcome {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    last_err = e;
+                    if server.kind == Kind::Udp {
+                        self.exchange_stream_raw(server, &wire, query_id).ok()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(mut answer) = resp {
+                answer[..2].copy_from_slice(&other_id.to_be_bytes());
+                return Ok(answer);
+            }
+        }
+        Err(format!(
+            "every upstream refused or the query timed out: {last_err}"
+        ))
+    }
+
+    /// `dnsSocket:didReceiveData:`'s answer walk for one wire response: the
+    /// first record of the asked type that is not the unspecified address —
+    /// `0.0.0.0`/`::` never answer — with the plain-server reserved-IP filter
+    /// (`isAllowedPrivateIp && !isLocalFQDN`) and the `supportsIPv6`/IP4P
+    /// gates applied. Returns whether the merge produced a family.
+    fn absorb(
+        &mut self,
+        result: &mut DnsResult,
+        server: &DnsServer,
+        resp: &Response,
+        qtype: u16,
+        opts: &ResolveOptions,
+        host: &str,
+        key: &str,
+        now: u64,
+    ) -> bool {
+        let plain = matches!(server.kind, Kind::Udp | Kind::Tcp);
+        match qtype {
+            dns::TYPE_A => {
+                let Some((a, ttl)) = resp
+                    .answers
+                    .iter()
+                    .filter_map(|an| match &an.rdata {
+                        RData::A(a) if !a.is_unspecified() => Some((*a, an.ttl)),
+                        _ => None,
+                    })
+                    .next()
+                else {
+                    return false;
+                };
+                if plain
+                    && !opts.allow_private_ip
+                    && is_reserved_ip(IpAddr::V4(a))
+                    && !is_local_fqdn(host)
+                {
+                    // `dummyIpRecordForName:` — a reserved answer for a
+                    // non-local name is replaced with a pool address, and the
+                    // result is marked rather than saved into the context.
+                    if let Some(pool) = &mut self.fake_ip {
+                        if let Ok(fake) = pool.assign(host, ttl as u64, now) {
+                            result.ip4 = Some(fake);
+                            result.expire = now + clamp_ttl(ttl);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                result.ip4 = Some(a);
+                self.save_ip(key, IpAddr::V4(a), ttl, now);
+                true
+            }
+            dns::TYPE_AAAA => {
+                let Some((a, ttl)) = resp
+                    .answers
+                    .iter()
+                    .filter_map(|an| match &an.rdata {
+                        RData::Aaaa(a) if !a.is_unspecified() => Some((*a, an.ttl)),
+                        _ => None,
+                    })
+                    .next()
+                else {
+                    return false;
+                };
+                // The reserved arm drops a non-local v6 answer: the pool only
+                // carries A records, so there is no dummy substitution here.
+                if plain
+                    && !opts.allow_private_ip
+                    && is_reserved_ip(IpAddr::V6(a))
+                    && !is_local_fqdn(host)
+                {
+                    return false;
+                }
+                // `supportsIPv6 || is-IP4P-shaped` — a genuine v6 answer for a
+                // v6-less query is discarded as a state-8 skip. `supportsIP4P`
+                // only puts the question on the wire; acceptance is the shape.
+                if !opts.supports_ipv6 && !is_ip4p_shaped(&a) {
+                    return false;
+                }
+                result.ip6 = Some(a);
+                self.save_ip(key, IpAddr::V6(a), ttl, now);
+                true
+            }
+            dns::TYPE_HTTPS => {
+                let mut merged = false;
+                for an in &resp.answers {
+                    let RData::Other(rdata) = &an.rdata else {
+                        continue;
+                    };
+                    if an.rtype != dns::TYPE_HTTPS {
+                        continue;
+                    }
+                    if let Some(rec) = parse_svcb(rdata) {
+                        if result.ip4.is_none() {
+                            result.ip4 = rec.ipv4_hints.first().copied();
+                        }
+                        if result.ip6.is_none() {
+                            result.ip6 = rec.ipv6_hints.first().copied();
+                        }
+                        if result.ech.is_none() && !rec.ech.is_empty() {
+                            result.ech = Some(rec.ech.clone());
+                        }
+                        result.expire = now + clamp_ttl(an.ttl);
+                        merged = true;
+                    }
+                }
+                if merged {
+                    self.save_dns_result(key, result, now);
+                }
+                merged
+            }
+            _ => false,
+        }
+    }
+
+    /// `saveIp:domain:type:ttl:` — merge one address into the context entry;
+    /// the entry's expire moves to `now + clamp(ttl)` and its staleTTL comes
+    /// from the low-power rule (0 when unset).
+    fn save_ip(&mut self, key: &str, ip: IpAddr, ttl: u32, now: u64) {
+        let entry = self.context.entry(key.to_string()).or_default();
+        match ip {
+            IpAddr::V4(a) => entry.ip4 = Some(a),
+            IpAddr::V6(a) => entry.ip6 = Some(a),
+        }
+        entry.expire = now + clamp_ttl(ttl);
+        entry.stale_ttl = 0;
+    }
+
+    /// `saveDNSResult:forDomain:` — an HTTPS answer merges field-wise into the
+    /// cached entry: only fields the new result carries overwrite.
+    fn save_dns_result(&mut self, key: &str, result: &DnsResult, _now: u64) {
+        let stale_ttl = result.stale_ttl;
+        match self.context.get_mut(key) {
+            Some(entry) => {
+                if result.ech.is_some() {
+                    entry.ech = result.ech.clone();
+                }
+                if result.ip4.is_some() {
+                    entry.ip4 = result.ip4;
+                }
+                if result.ip6.is_some() {
+                    entry.ip6 = result.ip6;
+                }
+                entry.expire = result.expire;
+                entry.stale_ttl = stale_ttl;
+            }
+            None => {
+                self.context.insert(key.to_string(), result.clone());
+            }
+        }
+    }
+
+    /// `writeTo:` → one wire send through the server's own transport with the
+    /// answer's id checked against the question's — `createSocketWithServer:`'s
+    /// transport choice plus the truncated-UDP→TCP retry. The raw answer goes
+    /// back so the packet path can rewrite its id without a re-parse.
+    fn exchange_wire_raw(
+        &mut self,
+        server: &DnsServer,
+        query: &[u8],
+        id: u16,
+    ) -> Result<Vec<u8>, String> {
         let answer = if server.is_tcp() {
-            self.exchange_stream(server, &query, false)
+            self.exchange_stream(server, query, false)
         } else if server.is_dot() {
-            self.exchange_stream(server, &query, true)
+            self.exchange_stream(server, query, true)
         } else if server.is_doh3() || server.is_doq() {
             // `createSocketWithServer:` — isDoH3 and isDoQ both land on
             // `DLWDoqSocket`; the socket's own `0x40` flag picks the dialect.
-            self.exchange_doq(server, &query)
+            self.exchange_doq(server, query)
         } else if server.is_dnscrypt() {
             // `isDNSCrypt` lands on `DLWDNSCryptSocket`.
-            self.exchange_dnscrypt(server, &query)
+            self.exchange_dnscrypt(server, query)
         } else if server.is_doh() {
-            self.exchange_doh(server, &query)
+            self.exchange_doh(server, query)
         } else {
             match server.kind {
-                Kind::Udp => self.exchange_udp(server, &query),
+                Kind::Udp => self.exchange_udp(server, query),
                 other => Err(io::Error::other(format!(
                     "dns transport {other:?} is not implemented"
                 ))),
             }
         }
         .map_err(|e| e.to_string())?;
-        let response = dns::parse(&answer)?;
-        // A response that does not carry the question's id is not an answer to this
-        // question, and taking it would be how a forged reply gets into the cache.
-        if response.id != id {
+        // A response that does not carry the question's id is not an answer to
+        // this question — taking it is how a forged reply gets into the cache.
+        let got = u16::from_be_bytes([answer[0], answer[1]]);
+        if got != id {
             return Err(format!(
-                "the reply carried id {} and the query carried {id}",
-                response.id
+                "the reply carried id {got} and the query carried {id}"
             ));
         }
-        if response.truncated && server.kind == Kind::Udp && !server.is_dot() {
-            // The truncated UDP answer is retried over TCP to the same server -
-            // the fallback the engine makes for it.
-            let answer = self
-                .exchange_stream(server, &query, false)
-                .map_err(|e| e.to_string())?;
-            let response = dns::parse(&answer)?;
-            if response.id != id {
-                return Err(format!(
-                    "the TCP retry carried id {} and the query carried {id}",
-                    response.id
-                ));
-            }
-            return Ok(response);
+        // TC is bit 0x02 of the first flags byte — `0x0200` in the header
+        // word, which is `answer[2]` on the wire.
+        let truncated = answer.len() > 3 && answer[2] & 0x02 != 0;
+        if truncated && server.kind == Kind::Udp && !server.is_dot() {
+            return self.exchange_stream_raw(server, query, id);
         }
-        Ok(response)
+        Ok(answer)
+    }
+
+    /// The parsed form of `exchange_wire_raw` — what the merge walks.
+    fn exchange_wire(
+        &mut self,
+        server: &DnsServer,
+        query: &[u8],
+        id: u16,
+    ) -> Result<Response, String> {
+        dns::parse(&self.exchange_wire_raw(server, query, id)?)
+    }
+
+    /// `writeFallbackDNSData:` — the framed TCP re-send of a wire id with the
+    /// same id check the first send got.
+    fn exchange_stream_raw(
+        &mut self,
+        server: &DnsServer,
+        query: &[u8],
+        id: u16,
+    ) -> Result<Vec<u8>, String> {
+        let answer = self
+            .exchange_stream(server, query, false)
+            .map_err(|e| e.to_string())?;
+        let got = u16::from_be_bytes([answer[0], answer[1]]);
+        if got != id {
+            return Err(format!(
+                "the TCP retry carried id {got} and the query carried {id}"
+            ));
+        }
+        Ok(answer)
+    }
+
+    /// The parsed form of `exchange_stream_raw`.
+    fn exchange_stream_checked(
+        &mut self,
+        server: &DnsServer,
+        query: &[u8],
+        id: u16,
+    ) -> Result<Response, String> {
+        dns::parse(&self.exchange_stream_raw(server, query, id)?)
     }
 
     /// The address a server resolves to. `lookupHost:port:`: a literal is used
@@ -364,6 +876,256 @@ fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
 /// response may be kept. No answers means no reason to keep it at all.
 fn shortest_ttl(response: &Response) -> u32 {
     response.answers.iter().map(|a| a.ttl).min().unwrap_or(0)
+}
+
+/// `saveIp:domain:type:ttl:`'s clamp: under a minute is kept a minute, three
+/// hundred to six hundred is folded to three hundred, and nothing is held
+/// longer than ten minutes.
+fn clamp_ttl(ttl: u32) -> u64 {
+    let t = ttl as u64;
+    if t < 60 {
+        60
+    } else if t < 300 {
+        t
+    } else if t <= 600 {
+        300
+    } else {
+        600
+    }
+}
+
+/// `isLocalFQDN` — the names the local resolver owns: a bare label, or the
+/// `local`/`localhost` suffixes the predicate enumerates.
+fn is_local_fqdn(host: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    !h.contains('.') || h.ends_with(".local") || h.ends_with(".localhost")
+}
+
+/// `decodeInAddrArpa` — a `d.c.b.a.in-addr.arpa` name is its own answer, the
+/// octets read back in reverse.
+fn decode_in_addr_arpa(host: &str) -> Option<Ipv4Addr> {
+    let h = host.strip_suffix(".in-addr.arpa")?;
+    let mut octets = [0u8; 4];
+    let mut parts = h.split('.');
+    for slot in octets.iter_mut().rev() {
+        *slot = parts.next()?.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Ipv4Addr::from(octets))
+}
+
+/// `resolveLocal:` — the system resolver answers a local FQDN; the first
+/// address of each family it hands back fills the result.
+fn resolve_local(host: &str, now: u64) -> Result<DnsResult, String> {
+    let mut result = DnsResult {
+        expire: now + 60,
+        ..Default::default()
+    };
+    let addrs: Vec<SocketAddr> = (host, 0)
+        .to_socket_addrs()
+        .map_err(|e| format!("the local resolver had no answer for {host}: {e}"))?
+        .collect();
+    for a in addrs {
+        match a.ip() {
+            IpAddr::V4(v) if result.ip4.is_none() => result.ip4 = Some(v),
+            IpAddr::V6(v) if result.ip6.is_none() => result.ip6 = Some(v),
+            _ => {}
+        }
+    }
+    if result.has_any() {
+        Ok(result)
+    } else {
+        Err(format!("the local resolver had no answer for {host}"))
+    }
+}
+
+/// The binary's IP4P shape mark on a v6 answer: the Teredo/v4-carried form
+/// `2001:0000::/80` — `rdata[0..2] == 0x2001` and the next eight bytes zero.
+fn is_ip4p_shaped(a: &Ipv6Addr) -> bool {
+    let o = a.octets();
+    o[0] == 0x20 && o[1] == 0x01 && o[2..10].iter().all(|b| *b == 0)
+}
+
+/// `isReservedIP:` — the reserved ranges `isAllowedPrivateIp` consults before
+/// a private answer is accepted for a non-local name.
+fn is_reserved_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            match o[0] {
+                0 | 10 | 127 | 255 => true,
+                224..=254 => true,        // 224/4 multicast and 240/4 reserved
+                100 => o[1] & 0xC0 == 64, // 100.64/10
+                169 => o[1] == 254,       // 169.254/16
+                172 => o[1] & 0xF0 == 16, // 172.16/12
+                192 => match o[1] {
+                    0 => o[2] == 0 || o[2] == 2, // 192.0.0/24, 192.0.2/24
+                    168 => true,                 // 192.168/16
+                    _ => false,
+                },
+                198 => (o[1] & 0xFE) == 18 || (o[1] == 51 && o[2] == 100), // 198.18/15, 198.51.100/24
+                203 => o[1] == 0 && o[2] == 113,                           // 203.0.113/24
+                _ => false,
+            }
+        }
+        IpAddr::V6(a) => {
+            if a.is_unspecified() || a.is_loopback() || a.is_multicast() {
+                return true;
+            }
+            let s = a.segments();
+            s[0] & 0xFFC0 == 0xFE80          // fe80::/10 link-local
+                || s[0] & 0xFE00 == 0xFC00   // fc00::/7 unique-local
+                || (s[0] == 0x2001 && s[1] == 0x0DB8) // 2001:db8::/32 documentation
+                || a
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_reserved_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// `DLWDNSHTTPSRecord` — the fields of a type-65 (SVCB/HTTPS) rdata the result
+/// merge consumes: target, ALPN, port, address hints and the ECH blob.
+#[derive(Clone, Debug, Default)]
+struct SvcbRecord {
+    priority: u16,
+    target: String,
+    alpn: Vec<String>,
+    no_default_alpn: bool,
+    port: Option<u16>,
+    ipv4_hints: Vec<Ipv4Addr>,
+    ipv6_hints: Vec<Ipv6Addr>,
+    ech: Vec<u8>,
+}
+
+/// `responseWithRData:length:` — the SVCB wire form: priority, an
+/// uncompressed target name, then strictly-ordered `key/len/value` params.
+/// A malformed parameter value discards the record; an out-of-order key just
+/// stops the walk and keeps what was already parsed, which is what the
+/// binary's break-not-return does.
+fn parse_svcb(r: &[u8]) -> Option<SvcbRecord> {
+    if r.len() < 3 {
+        return None;
+    }
+    let priority = u16::from_be_bytes([r[0], r[1]]);
+    let mut pos = 2usize;
+    let mut target = String::new();
+    loop {
+        let l = *r.get(pos)? as usize;
+        pos += 1;
+        if l == 0 {
+            break;
+        }
+        if l & 0xC0 != 0 || pos + l > r.len() {
+            return None;
+        }
+        if !target.is_empty() {
+            target.push('.');
+        }
+        target.push_str(&String::from_utf8_lossy(&r[pos..pos + l]));
+        pos += l;
+    }
+    let mut rec = SvcbRecord {
+        priority,
+        target,
+        ..Default::default()
+    };
+    let mut last_key = 0u16;
+    let mut first = true;
+    while pos < r.len() {
+        if pos + 4 > r.len() {
+            return None;
+        }
+        let key = u16::from_be_bytes([r[pos], r[pos + 1]]);
+        let len = u16::from_be_bytes([r[pos + 2], r[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > r.len() {
+            return None;
+        }
+        let v = &r[pos..pos + len];
+        pos += len;
+        if !first && key <= last_key {
+            break;
+        }
+        first = false;
+        last_key = key;
+        match key {
+            1 => {
+                let mut i = 0usize;
+                while i < v.len() {
+                    let l = v[i] as usize;
+                    i += 1;
+                    if i + l > v.len() {
+                        return None;
+                    }
+                    rec.alpn
+                        .push(String::from_utf8_lossy(&v[i..i + l]).into_owned());
+                    i += l;
+                }
+            }
+            2 => rec.no_default_alpn = true,
+            3 => {
+                if v.len() != 2 {
+                    return None;
+                }
+                rec.port = Some(u16::from_be_bytes([v[0], v[1]]));
+            }
+            4 => {
+                if v.len() % 4 != 0 {
+                    return None;
+                }
+                rec.ipv4_hints = v
+                    .chunks_exact(4)
+                    .map(|c| Ipv4Addr::new(c[0], c[1], c[2], c[3]))
+                    .collect();
+            }
+            5 => rec.ech = v.to_vec(),
+            6 => {
+                if v.len() % 16 != 0 {
+                    return None;
+                }
+                rec.ipv6_hints = v
+                    .chunks_exact(16)
+                    .map(|c| {
+                        let mut o = [0u8; 16];
+                        o.copy_from_slice(c);
+                        Ipv6Addr::from(o)
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    Some(rec)
+}
+
+/// The completion matrix `dnsSocket:didReceiveData:` applies after a merge:
+/// `count` is sends still outstanding; an AAAA merge finishes early under
+/// `preferIPv6 || !supportsIPv4`, an A merge under `!preferIPv6`, and an
+/// HTTPS merge is treated by whichever family its hints filled — with the
+/// `echOnly && hasEch` gate applying to every type.
+fn query_satisfied(result: &DnsResult, qtype: u16, count: usize, opts: &ResolveOptions) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if opts.ech_only && result.has_ech() {
+        return true;
+    }
+    match qtype {
+        dns::TYPE_AAAA => opts.prefer_ipv6 || !opts.supports_ipv4,
+        dns::TYPE_A => !opts.prefer_ipv6,
+        dns::TYPE_HTTPS => {
+            if opts.prefer_ipv6 && result.has_ipv6() {
+                true
+            } else if !opts.prefer_ipv6 && result.has_ipv4() {
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// One UDP exchange: send the query, and read until the reply for it arrives.
@@ -578,11 +1340,12 @@ mod tests {
     /// and the address comes back.
     #[test]
     fn a_name_is_answered_over_a_real_udp_socket() {
-        let (at, handle) = stub(1, 0, [198, 18, 0, 5], 60);
+        let (at, handle) = stub(1, 0, [93, 184, 216, 5], 60);
         let mut r = resolver(at);
-        let response = r.resolve("example.test", dns::TYPE_A, 0).expect("resolve");
-        assert_eq!(response.question, "example.test");
-        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 5)]);
+        let response = r
+            .resolve("example.test", &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(response.ip4, Some(Ipv4Addr::new(93, 184, 216, 5)));
         assert_eq!(r.cached(), 1);
         handle.join().expect("stub");
     }
@@ -591,47 +1354,63 @@ mod tests {
     /// gone after the first query, so a second lookup could only fail.
     #[test]
     fn a_second_question_inside_the_ttl_is_answered_without_asking() {
-        let (at, handle) = stub(1, 0, [198, 18, 0, 6], 60);
+        let (at, handle) = stub(1, 0, [93, 184, 216, 6], 60);
         let mut r = resolver(at);
-        let first = r.resolve("cached.test", dns::TYPE_A, 0).expect("first");
+        let first = r
+            .resolve("cached.test", &ResolveOptions::default(), 0)
+            .expect("first");
         handle.join().expect("stub");
 
         let again = r
-            .resolve("cached.test", dns::TYPE_A, 59)
+            .resolve("cached.test", &ResolveOptions::default(), 59)
             .expect("from the cache");
-        assert_eq!(again.addresses(), first.addresses());
+        assert_eq!(again.ip4, first.ip4);
 
         // The same resolver cannot reach anything else, which is what proves the
         // second answer did not come off the network.
-        assert!(r.resolve("other.test", dns::TYPE_A, 59).is_err());
+        assert!(r
+            .resolve("other.test", &ResolveOptions::default(), 59)
+            .is_err());
     }
 
-    /// Past the TTL the cache stops answering and the lookup goes out again - and with
-    /// the stub gone, that is visible as an error rather than a stale address.
+    /// `saveIp:`'s clamp keeps a sub-minute TTL for a minute, and past the
+    /// expiry the stale entry is still what a failed refresh serves — the
+    /// `resultForDomain`/`doQueryTimeout` merge, not a hard error.
     #[test]
-    fn a_cached_answer_stops_being_used_after_its_shortest_ttl() {
-        let (at, handle) = stub(1, 0, [198, 18, 0, 7], 30);
+    fn a_cached_answer_is_clamped_then_served_stale() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 7], 30);
         let mut r = resolver(at);
-        r.resolve("brief.test", dns::TYPE_A, 0).expect("first");
+        let first = r
+            .resolve("brief.test", &ResolveOptions::default(), 0)
+            .expect("first");
         handle.join().expect("stub");
 
-        assert!(
-            r.resolve("brief.test", dns::TYPE_A, 30).is_err(),
-            "the TTL is up"
-        );
+        // TTL 30 clamps to 60: still cached at 59 where the unclamped TTL
+        // would already be gone.
+        let at_59 = r
+            .resolve("brief.test", &ResolveOptions::default(), 59)
+            .expect("inside the clamp");
+        assert_eq!(at_59.ip4, first.ip4);
+
+        // Past it the refresh fails (the stub is gone) and the expired entry
+        // is still the answer — the timeout's merge candidate.
+        let stale = r
+            .resolve("brief.test", &ResolveOptions::default(), 61)
+            .expect("stale merge");
+        assert_eq!(stale.ip4, first.ip4);
     }
 
     /// A reply whose id is not the query's is not an answer, and it must not reach the
     /// cache: that is the whole job of the id.
     #[test]
     fn a_reply_with_the_wrong_id_is_not_accepted() {
-        let (at, handle) = stub(1, 1234, [198, 18, 0, 8], 60);
+        let (at, handle) = stub(1, 1234, [93, 184, 216, 8], 60);
         let mut r = resolver(at);
-        let e = r
-            .resolve("forged.test", dns::TYPE_A, 0)
-            .err()
-            .expect("accepted");
-        assert!(e.contains("refused"), "got: {e}");
+        assert!(
+            r.resolve("forged.test", &ResolveOptions::default(), 0)
+                .is_err(),
+            "a wrong-id reply is never the answer"
+        );
         assert_eq!(r.cached(), 0, "nothing was cached from it");
         handle.join().expect("stub");
     }
@@ -640,12 +1419,14 @@ mod tests {
     /// so a name still resolves when only a later pool has anything in it.
     #[test]
     fn a_later_pool_is_used_when_the_earlier_ones_are_empty() {
-        let (at, handle) = stub(1, 0, [198, 18, 0, 9], 60);
+        let (at, handle) = stub(1, 0, [93, 184, 216, 9], 60);
         let mut ups = Upstreams::new();
         ups.push(Pool::Fallback, DnsServer::udp(at));
         let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
-        let response = r.resolve("fallback.test", dns::TYPE_A, 0).expect("resolve");
-        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 9)]);
+        let response = r
+            .resolve("fallback.test", &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(response.ip4, Some(Ipv4Addr::new(93, 184, 216, 9)));
         handle.join().expect("stub");
     }
 
@@ -653,7 +1434,7 @@ mod tests {
     fn having_no_upstream_at_all_is_an_error_rather_than_a_silent_answer() {
         let mut r = Resolver::new(Upstreams::new());
         let e = r
-            .resolve("nowhere.test", dns::TYPE_A, 0)
+            .resolve("nowhere.test", &ResolveOptions::default(), 0)
             .err()
             .expect("no upstream");
         assert!(e.contains("no upstream"), "got: {e}");
@@ -708,15 +1489,17 @@ mod tests {
     /// A `tcp://` upstream: the same framing `tls://` carries, without the TLS.
     #[test]
     fn a_tcp_server_answers_over_the_framed_stream() {
-        let (at, handle) = tcp_stub([198, 18, 0, 20], 60);
+        let (at, handle) = tcp_stub([93, 184, 216, 20], 60);
         let mut ups = Upstreams::new();
         ups.push(
             Pool::System,
             DnsServer::parse(&format!("tcp://127.0.0.1:{}", at.port())).expect("server"),
         );
         let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(2000));
-        let response = r.resolve("tcp.test", dns::TYPE_A, 0).expect("resolve");
-        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 20)]);
+        let response = r
+            .resolve("tcp.test", &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(response.ip4, Some(Ipv4Addr::new(93, 184, 216, 20)));
         handle.join().expect("stub");
     }
 
@@ -752,7 +1535,7 @@ mod tests {
             reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
             reply.extend_from_slice(&60u32.to_be_bytes());
             reply.extend_from_slice(&4u16.to_be_bytes());
-            reply.extend_from_slice(&[198, 18, 0, 21]);
+            reply.extend_from_slice(&[93, 184, 216, 21]);
             let mut frame = (reply.len() as u16).to_be_bytes().to_vec();
             frame.extend_from_slice(&reply);
             let _ = sock.write_all(&frame);
@@ -761,9 +1544,9 @@ mod tests {
         ups.push(Pool::System, DnsServer::udp(udp_at));
         let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(2000));
         let response = r
-            .resolve("wide.test", dns::TYPE_A, 0)
+            .resolve("wide.test", &ResolveOptions::default(), 0)
             .expect("resolve over TCP");
-        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 21)]);
+        assert_eq!(response.ip4, Some(Ipv4Addr::new(93, 184, 216, 21)));
         udp_handle.join().expect("udp stub");
         tcp_handle.join().expect("tcp stub");
     }
@@ -772,7 +1555,7 @@ mod tests {
     /// than falling back to cleartext — the transport is the server's own claim.
     #[test]
     fn a_dot_server_does_not_speak_cleartext() {
-        let (at, handle) = tcp_stub([198, 18, 0, 22], 60);
+        let (at, handle) = tcp_stub([93, 184, 216, 22], 60);
         let mut ups = Upstreams::new();
         ups.push(
             Pool::System,
@@ -780,7 +1563,8 @@ mod tests {
         );
         let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(2000));
         assert!(
-            r.resolve("dot.test", dns::TYPE_A, 0).is_err(),
+            r.resolve("dot.test", &ResolveOptions::default(), 0)
+                .is_err(),
             "a DoT handshake to a plaintext listener must fail"
         );
         handle.join().expect("stub");
@@ -803,15 +1587,17 @@ mod tests {
         ups.push(Pool::System, DnsServer::udp(server));
         let mut r = Resolver::new(ups);
 
-        let response = r.resolve(&name, dns::TYPE_A, 0).expect("resolve");
-        assert_eq!(response.question, name, "the question came back whole");
-        assert_eq!(response.addresses(), vec![want], "the Go node's answer");
-        assert!(response.recursion_available);
+        let response = r
+            .resolve(&name, &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(response.ip4, Some(want), "the Go node's answer");
 
         // A second ask inside the TTL is served from the cache: the node's log shows
         // one answered query rather than two.
-        let again = r.resolve(&name, dns::TYPE_A, 1).expect("from the cache");
-        assert_eq!(again.addresses(), vec![want]);
+        let again = r
+            .resolve(&name, &ResolveOptions::default(), 1)
+            .expect("from the cache");
+        assert_eq!(again.ip4, Some(want));
     }
 
     /// The same real resolution over the node's TCP socket, through the
@@ -835,8 +1621,10 @@ mod tests {
         ups.push(Pool::System, server);
         let mut r = Resolver::new(ups);
 
-        let response = r.resolve(&name, dns::TYPE_A, 0).expect("resolve");
-        assert_eq!(response.addresses(), vec![want], "the Go node's answer");
+        let response = r
+            .resolve(&name, &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(response.ip4, Some(want), "the Go node's answer");
     }
 
     /// The DoT leg: a real TLS handshake (ALPN "dot"), then the same framed
@@ -859,8 +1647,10 @@ mod tests {
         ups.push(Pool::System, server);
         let mut r = Resolver::new(ups);
 
-        let response = r.resolve(&name, dns::TYPE_A, 0).expect("resolve");
-        assert_eq!(response.addresses(), vec![want], "the Go node's answer");
+        let response = r
+            .resolve(&name, &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(response.ip4, Some(want), "the Go node's answer");
     }
 
     /// The same node without `skip-cert-verify`: its self-signed certificate
@@ -879,7 +1669,8 @@ mod tests {
         let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(2000));
 
         assert!(
-            r.resolve("dot.test", dns::TYPE_A, 0).is_err(),
+            r.resolve("dot.test", &ResolveOptions::default(), 0)
+                .is_err(),
             "an unanchored DoT certificate must refuse the exchange"
         );
     }
@@ -900,11 +1691,11 @@ mod tests {
         ups.push(Pool::System, server);
         let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(10));
         let response = r
-            .resolve("doh.test", dns::TYPE_A, 0)
+            .resolve("doh.test", &ResolveOptions::default(), 0)
             .expect("resolve through the Go DoH node");
         assert_eq!(
-            response.addresses(),
-            vec![Ipv4Addr::new(203, 0, 113, 9)],
+            response.ip4,
+            Some(Ipv4Addr::new(203, 0, 113, 9)),
             "the Go node's answer"
         );
     }
@@ -938,9 +1729,10 @@ mod tests {
                 .expect("doq upstream"),
         );
         let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(10));
-        let response = r.resolve("doq.test", dns::TYPE_A, 0).expect("resolve");
-        assert_eq!(response.question, "doq.test");
-        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 99)]);
+        let response = r
+            .resolve("doq.test", &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(response.ip4, Some(Ipv4Addr::new(198, 18, 0, 99)));
     }
 
     /// `h3://` shares the socket but rides HTTP/3 — GET puts the query in
@@ -957,8 +1749,10 @@ mod tests {
             .expect("doh3 upstream"),
         );
         let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(10));
-        let response = r.resolve("doh3.test", dns::TYPE_A, 0).expect("resolve");
-        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 99)]);
+        let response = r
+            .resolve("doh3.test", &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(response.ip4, Some(Ipv4Addr::new(198, 18, 0, 99)));
     }
 
     #[test]
@@ -973,7 +1767,489 @@ mod tests {
             .expect("doh3 upstream"),
         );
         let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(10));
-        let response = r.resolve("doh3.test", dns::TYPE_A, 0).expect("resolve");
-        assert_eq!(response.addresses(), vec![Ipv4Addr::new(198, 18, 0, 99)]);
+        let response = r
+            .resolve("doh3.test", &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(response.ip4, Some(Ipv4Addr::new(198, 18, 0, 99)));
+    }
+
+    // ---- A47: the DLWDNSQuery fan-out machine ----
+
+    const V6_PUBLIC: [u8; 16] = [
+        0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88,
+    ];
+
+    /// The SVCB rdata `responseWithRData:length:` decodes: priority, a root
+    /// target, then alpn/port/ipv4hint/ech/ipv6hint in key order.
+    fn svcb_rdata(v4: [u8; 4], v6: [u8; 16]) -> Vec<u8> {
+        let mut r = Vec::new();
+        r.extend_from_slice(&1u16.to_be_bytes()); // priority
+        r.push(0u8); // target: the root name
+        let alpn: &[u8] = &[2, b'h', b'3', 2, b'h', b'2'];
+        r.extend_from_slice(&1u16.to_be_bytes());
+        r.extend_from_slice(&(alpn.len() as u16).to_be_bytes());
+        r.extend_from_slice(alpn);
+        r.extend_from_slice(&3u16.to_be_bytes()); // port
+        r.extend_from_slice(&2u16.to_be_bytes());
+        r.extend_from_slice(&8530u16.to_be_bytes());
+        r.extend_from_slice(&4u16.to_be_bytes()); // ipv4hint
+        r.extend_from_slice(&4u16.to_be_bytes());
+        r.extend_from_slice(&v4);
+        r.extend_from_slice(&5u16.to_be_bytes()); // ech
+        r.extend_from_slice(&3u16.to_be_bytes());
+        r.extend_from_slice(b"ech");
+        r.extend_from_slice(&6u16.to_be_bytes()); // ipv6hint
+        r.extend_from_slice(&16u16.to_be_bytes());
+        r.extend_from_slice(&v6);
+        r
+    }
+
+    /// A stub answering A with `v4`, AAAA with `v6`, and type-65 with an SVCB
+    /// answer — recording every (id, qtype) it was asked. The socket's read
+    /// timeout keeps the join bounded once `serves` queries are done.
+    fn family_stub(
+        serves: usize,
+        v4: [u8; 4],
+        v6: [u8; 16],
+    ) -> (
+        SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<(u16, u16)>>>,
+        thread::JoinHandle<()>,
+    ) {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        let at = sock.local_addr().expect("addr");
+        sock.set_read_timeout(Some(Duration::from_millis(400)))
+            .expect("read timeout");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = std::sync::Arc::clone(&seen);
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            for _ in 0..serves {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                    return;
+                };
+                let query = &buf[..n];
+                let qtype = u16::from_be_bytes([query[n - 4], query[n - 3]]);
+                let id = u16::from_be_bytes([query[0], query[1]]);
+                seen2.lock().expect("seen").push((id, qtype));
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&query[0..2]);
+                reply.extend_from_slice(&0x8180u16.to_be_bytes());
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&[0u8; 4]);
+                reply.extend_from_slice(&query[12..]);
+                reply.extend_from_slice(&[0xC0, 0x0C]);
+                reply.extend_from_slice(&qtype.to_be_bytes());
+                reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+                reply.extend_from_slice(&60u32.to_be_bytes());
+                match qtype {
+                    dns::TYPE_A => {
+                        reply.extend_from_slice(&4u16.to_be_bytes());
+                        reply.extend_from_slice(&v4);
+                    }
+                    dns::TYPE_AAAA => {
+                        reply.extend_from_slice(&16u16.to_be_bytes());
+                        reply.extend_from_slice(&v6);
+                    }
+                    dns::TYPE_HTTPS => {
+                        let rdata = svcb_rdata(v4, v6);
+                        reply.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                        reply.extend_from_slice(&rdata);
+                    }
+                    _ => reply.extend_from_slice(&0u16.to_be_bytes()),
+                }
+                let _ = sock.send_to(&reply, from);
+            }
+        });
+        (at, seen, handle)
+    }
+
+    /// `writeTo:` sends the A question under the odd `queryId` and the AAAA
+    /// question under `otherId = queryId+1`; under a v6 preference the A
+    /// answer cannot finish, so both families merge into the one result.
+    #[test]
+    fn the_two_families_fan_out_and_merge_under_a_v6_preference() {
+        let (at, seen, handle) = family_stub(2, [93, 184, 216, 30], V6_PUBLIC);
+        let mut r = resolver(at);
+        let result = r
+            .resolve(
+                "both.test",
+                &ResolveOptions {
+                    prefer_ipv6: true,
+                    ..Default::default()
+                },
+                0,
+            )
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 30)));
+        assert_eq!(result.ip6, Some(Ipv6Addr::from(V6_PUBLIC)));
+        assert!(result.has_both());
+        let asked = seen.lock().expect("seen").clone();
+        assert_eq!(asked.len(), 2, "both questions went out: {asked:?}");
+        let (a_id, a_qt) = asked[0];
+        let (aaaa_id, aaaa_qt) = asked[1];
+        assert_eq!(a_qt, dns::TYPE_A);
+        assert_eq!(aaaa_qt, dns::TYPE_AAAA);
+        assert_eq!(a_id & 1, 1, "the A wire id is the odd queryId");
+        assert_eq!(aaaa_id, a_id.wrapping_add(1), "the AAAA id is queryId+1");
+        handle.join().expect("stub");
+    }
+
+    /// Under `!preferIPv6` the A answer completes the query — the AAAA send
+    /// the binary dispatches concurrently is one the fold can skip, the same
+    /// way the binary never waits for it.
+    #[test]
+    fn an_a_answer_finishes_the_query_before_aaaa_goes_out() {
+        let (at, seen, handle) = family_stub(2, [93, 184, 216, 31], V6_PUBLIC);
+        let mut r = resolver(at);
+        let result = r
+            .resolve("v4only.test", &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 31)));
+        assert!(result.ip6.is_none());
+        assert_eq!(
+            seen.lock().expect("seen").len(),
+            1,
+            "the AAAA question never went out"
+        );
+        handle.join().expect("stub");
+    }
+
+    /// `supportsHTTPS`: the query is a single type-65 question and the hints
+    /// merge into the result exactly like A/AAAA answers — plus the ECH blob.
+    #[test]
+    fn an_https_question_returns_hints_and_ech() {
+        let (at, seen, handle) = family_stub(1, [93, 184, 216, 32], V6_PUBLIC);
+        let mut r = resolver(at);
+        let result = r
+            .resolve(
+                "svc.test",
+                &ResolveOptions {
+                    supports_https: true,
+                    ech_only: true,
+                    ..Default::default()
+                },
+                0,
+            )
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 32)));
+        assert_eq!(result.ip6, Some(Ipv6Addr::from(V6_PUBLIC)));
+        assert_eq!(result.ech.as_deref(), Some(b"ech".as_slice()));
+        let asked = seen.lock().expect("seen").clone();
+        assert_eq!(asked, vec![(asked[0].0, dns::TYPE_HTTPS)]);
+        handle.join().expect("stub");
+
+        // The merged entry is in the shared context — a later A query for the
+        // same name is answered from it without asking again.
+        let again = r
+            .resolve("svc.test", &ResolveOptions::default(), 30)
+            .expect("from the context");
+        assert_eq!(again.ip4, result.ip4);
+        assert_eq!(again.ip6, result.ip6);
+    }
+
+    /// `responseWithRData:length:` — the full param set decodes field-wise.
+    #[test]
+    fn the_svcb_parser_decodes_the_full_param_set() {
+        let rec = parse_svcb(&svcb_rdata([93, 184, 216, 33], V6_PUBLIC)).expect("svcb");
+        assert_eq!(rec.priority, 1);
+        assert_eq!(rec.target, "");
+        assert_eq!(rec.alpn, vec!["h3".to_string(), "h2".to_string()]);
+        assert_eq!(rec.port, Some(8530));
+        assert_eq!(rec.ipv4_hints, vec![Ipv4Addr::new(93, 184, 216, 33)]);
+        assert_eq!(rec.ipv6_hints, vec![Ipv6Addr::from(V6_PUBLIC)]);
+        assert_eq!(rec.ech, b"ech");
+        assert!(!rec.no_default_alpn);
+    }
+
+    /// An out-of-order key stops the param walk but keeps what parsed — the
+    /// binary's break-not-return.
+    #[test]
+    fn the_svcb_parser_stops_on_an_out_of_order_key() {
+        let mut r = Vec::new();
+        r.extend_from_slice(&1u16.to_be_bytes());
+        r.push(0u8);
+        // key 4 (ipv4hint) then key 1 (alpn): the walk keeps only the hint.
+        r.extend_from_slice(&4u16.to_be_bytes());
+        r.extend_from_slice(&4u16.to_be_bytes());
+        r.extend_from_slice(&[93, 184, 216, 34]);
+        r.extend_from_slice(&1u16.to_be_bytes());
+        r.extend_from_slice(&3u16.to_be_bytes());
+        r.extend_from_slice(&[2, b'h', b'3']);
+        let rec = parse_svcb(&r).expect("svcb");
+        assert_eq!(rec.ipv4_hints, vec![Ipv4Addr::new(93, 184, 216, 34)]);
+        assert!(rec.alpn.is_empty(), "the out-of-order key was not read");
+    }
+
+    /// A malformed value — a port of the wrong length — discards the record.
+    #[test]
+    fn the_svcb_parser_drops_a_malformed_value() {
+        let mut r = Vec::new();
+        r.extend_from_slice(&1u16.to_be_bytes());
+        r.push(0u8);
+        r.extend_from_slice(&3u16.to_be_bytes());
+        r.extend_from_slice(&3u16.to_be_bytes()); // port must be exactly 2
+        r.extend_from_slice(&[1, 2, 3]);
+        assert!(parse_svcb(&r).is_none());
+        // And an rdata too short to hold a priority.
+        assert!(parse_svcb(&[0, 1]).is_none());
+    }
+
+    /// `saveIp:`'s TTL clamp: <60→60, 60–299 kept, 300–600→300, >600→600.
+    #[test]
+    fn the_ttl_clamp_is_the_binarys_table() {
+        assert_eq!(clamp_ttl(0), 60);
+        assert_eq!(clamp_ttl(30), 60);
+        assert_eq!(clamp_ttl(60), 60);
+        assert_eq!(clamp_ttl(250), 250);
+        assert_eq!(clamp_ttl(300), 300);
+        assert_eq!(clamp_ttl(400), 300);
+        assert_eq!(clamp_ttl(600), 300);
+        assert_eq!(clamp_ttl(601), 600);
+        assert_eq!(clamp_ttl(86400), 600);
+    }
+
+    /// `isLocalFQDN` — the names the local resolver owns.
+    #[test]
+    fn the_local_fqdn_predicate_covers_the_binarys_cases() {
+        assert!(is_local_fqdn("printer"));
+        assert!(is_local_fqdn("nas.local"));
+        assert!(is_local_fqdn("nas.local."));
+        assert!(is_local_fqdn("home.localhost"));
+        assert!(!is_local_fqdn("example.test"));
+        assert!(!is_local_fqdn("example.com"));
+    }
+
+    /// `decodeInAddrArpa` answers the name itself — no upstream needed.
+    #[test]
+    fn an_in_addr_arpa_name_is_its_own_answer() {
+        let mut r = Resolver::new(Upstreams::new());
+        let result = r
+            .resolve("4.3.2.1.in-addr.arpa", &ResolveOptions::default(), 0)
+            .expect("arpa");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(1, 2, 3, 4)));
+    }
+
+    /// `resolveLocal:` — a local FQDN is answered by the system resolver, not
+    /// by the upstreams. `localhost` is the one name every platform resolves.
+    #[test]
+    fn a_local_name_goes_to_the_system_resolver() {
+        let mut r = Resolver::new(Upstreams::new());
+        let result = r
+            .resolve("localhost", &ResolveOptions::default(), 0)
+            .expect("localhost resolves everywhere");
+        let ip = result.preferred_ip(false).expect("an address");
+        assert!(ip.is_loopback(), "localhost resolved to {ip}");
+    }
+
+    /// `isReservedIP:` — the table `isAllowedPrivateIp` consults.
+    #[test]
+    fn the_reserved_ip_table_matches_the_binarys() {
+        for (s, want) in [
+            ("0.1.2.3", true),
+            ("10.9.9.9", true),
+            ("100.63.0.1", false),
+            ("100.64.0.1", true),
+            ("100.127.255.255", true),
+            ("100.128.0.1", false),
+            ("127.0.0.1", true),
+            ("169.254.1.1", true),
+            ("172.15.0.1", false),
+            ("172.16.0.1", true),
+            ("172.31.255.255", true),
+            ("172.32.0.1", false),
+            ("192.0.0.1", true),
+            ("192.0.1.1", false),
+            ("192.0.2.1", true),
+            ("192.168.0.1", true),
+            ("198.17.255.255", false),
+            ("198.18.0.1", true),
+            ("198.19.255.255", true),
+            ("198.20.0.1", false),
+            ("198.51.100.1", true),
+            ("198.51.101.1", false),
+            ("203.0.113.1", true),
+            ("203.0.114.1", false),
+            ("224.0.0.1", true),
+            ("240.0.0.1", true),
+            ("255.255.255.255", true),
+            ("8.8.8.8", false),
+            ("93.184.216.34", false),
+        ] {
+            let ip: Ipv4Addr = s.parse().expect("addr");
+            assert_eq!(is_reserved_ip(IpAddr::V4(ip)), want, "{s}");
+        }
+        // v6: the special registries plus the mapped-v4 arm.
+        assert!(is_reserved_ip("::1".parse().unwrap()));
+        assert!(is_reserved_ip("::".parse().unwrap()));
+        assert!(is_reserved_ip("fe80::1".parse().unwrap()));
+        assert!(is_reserved_ip("fd00::1".parse().unwrap()));
+        assert!(is_reserved_ip("ff02::1".parse().unwrap()));
+        assert!(is_reserved_ip("2001:db8::1".parse().unwrap()));
+        assert!(is_reserved_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!is_reserved_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    /// `dummyIpRecordForName:` — a reserved answer on a plain server is
+    /// replaced by a pool address, and the answer is marked rather than saved.
+    #[test]
+    fn a_reserved_answer_on_a_plain_server_becomes_a_pool_address() {
+        let (at, handle) = stub(1, 0, [10, 0, 0, 8], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(at));
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(200))
+            .with_fake_ip(FakeIp::default_range().expect("pool"));
+        let result = r
+            .resolve("secret.test", &ResolveOptions::default(), 0)
+            .expect("the dummy answer still answers");
+        let fake = result.ip4.expect("a fake address");
+        assert_ne!(fake, Ipv4Addr::new(10, 0, 0, 8), "not the reserved answer");
+        assert_eq!(
+            name_for(r.fake_ip.as_ref().expect("pool"), IpAddr::V4(fake), 0).as_deref(),
+            Some("secret.test"),
+            "the pool reads the name back"
+        );
+        assert_eq!(r.cached(), 0, "the substituted answer was not saved");
+        handle.join().expect("stub");
+    }
+
+    /// Without a pool the reserved record is dropped — the query keeps going.
+    #[test]
+    fn a_reserved_answer_without_a_pool_is_dropped() {
+        let (at, handle) = stub(1, 0, [10, 0, 0, 8], 60);
+        let mut r = resolver(at);
+        assert!(
+            r.resolve("secret.test", &ResolveOptions::default(), 0)
+                .is_err(),
+            "no address survived the filter"
+        );
+        assert_eq!(r.cached(), 0);
+        handle.join().expect("stub");
+    }
+
+    /// `allowPrivateIp` turns the filter off — the reserved answer is taken
+    /// and cached like any other.
+    #[test]
+    fn allow_private_ip_accepts_the_reserved_answer() {
+        let (at, handle) = stub(1, 0, [10, 0, 0, 8], 60);
+        let mut r = resolver(at);
+        let result = r
+            .resolve(
+                "private.test",
+                &ResolveOptions {
+                    allow_private_ip: true,
+                    ..Default::default()
+                },
+                0,
+            )
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(10, 0, 0, 8)));
+        assert_eq!(r.cached(), 1, "and it was saved normally");
+        handle.join().expect("stub");
+    }
+
+    /// The IP4P arm: `supportsIP4P` lets a v4-carried v6 answer merge while a
+    /// genuine v6 answer is a state-8 skip for a v6-less query.
+    #[test]
+    fn the_ip4p_gate_accepts_only_v4_shaped_v6_answers() {
+        // Teredo-shaped: 2001:0000::/80 carrying v4 in the tail.
+        let shaped: [u8; 16] = [0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6];
+        assert!(is_ip4p_shaped(&Ipv6Addr::from(shaped)));
+        assert!(!is_ip4p_shaped(&Ipv6Addr::from(V6_PUBLIC)));
+
+        // preferIPv6 keeps the query open past the A answer so the AAAA
+        // response is what the gate decides on.
+        let opts = ResolveOptions {
+            prefer_ipv6: true,
+            supports_ipv6: false,
+            supports_ip4p: true,
+            ..Default::default()
+        };
+        // A genuine v6 answer does not merge for a v6-less query.
+        let (at, seen, handle) = family_stub(2, [93, 184, 216, 40], V6_PUBLIC);
+        let mut r = resolver(at);
+        let result = r.resolve("genuine.test", &opts, 0).expect("resolve");
+        assert!(result.ip6.is_none(), "a real v6 was a state-8 skip");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 40)));
+        assert_eq!(seen.lock().expect("seen").len(), 2, "both questions sent");
+        handle.join().expect("stub");
+
+        // A v4-shaped one does.
+        let (at, _seen, handle) = family_stub(2, [93, 184, 216, 41], shaped);
+        let mut r = resolver(at);
+        let result = r.resolve("carried.test", &opts, 0).expect("resolve");
+        assert_eq!(result.ip6, Some(Ipv6Addr::from(shaped)));
+        handle.join().expect("stub");
+    }
+
+    /// The completion matrix `didReceiveData:` applies after a merge.
+    #[test]
+    fn the_completion_matrix_is_the_binarys() {
+        let base = ResolveOptions::default();
+        let mut r = DnsResult {
+            ip4: Some(Ipv4Addr::new(1, 1, 1, 1)),
+            ..Default::default()
+        };
+        // count==0 always finishes.
+        assert!(query_satisfied(&r, dns::TYPE_AAAA, 0, &base));
+        // An A merge finishes early only under !preferIPv6.
+        assert!(query_satisfied(&r, dns::TYPE_A, 2, &base));
+        let prefer = ResolveOptions {
+            prefer_ipv6: true,
+            ..Default::default()
+        };
+        assert!(!query_satisfied(&r, dns::TYPE_A, 2, &prefer));
+        // An AAAA merge finishes under preferIPv6 or !supportsIPv4.
+        r.ip6 = Some(Ipv6Addr::from(V6_PUBLIC));
+        assert!(query_satisfied(&r, dns::TYPE_AAAA, 2, &prefer));
+        let no_v4 = ResolveOptions {
+            supports_ipv4: false,
+            ..Default::default()
+        };
+        assert!(query_satisfied(&r, dns::TYPE_AAAA, 2, &no_v4));
+        assert!(!query_satisfied(&r, dns::TYPE_AAAA, 2, &base));
+        // HTTPS merges by whichever family its hints filled.
+        assert!(query_satisfied(&r, dns::TYPE_HTTPS, 2, &prefer));
+        let only_v4 = DnsResult {
+            ip4: Some(Ipv4Addr::new(1, 1, 1, 1)),
+            ..Default::default()
+        };
+        assert!(query_satisfied(&only_v4, dns::TYPE_HTTPS, 2, &base));
+        assert!(!query_satisfied(&only_v4, dns::TYPE_HTTPS, 2, &prefer));
+        // echOnly completes on ECH alone.
+        let ech_only = ResolveOptions {
+            prefer_ipv6: true,
+            ech_only: true,
+            ..Default::default()
+        };
+        let ech = DnsResult {
+            ech: Some(b"e".to_vec()),
+            ..Default::default()
+        };
+        assert!(query_satisfied(&ech, dns::TYPE_HTTPS, 2, &ech_only));
+        assert!(!query_satisfied(&ech, dns::TYPE_HTTPS, 2, &prefer));
+    }
+
+    /// `sendDNSQuery:` on a client packet — the upstream sees the rewritten
+    /// `queryId` and the answer goes back carrying the client's own id.
+    #[test]
+    fn the_packet_path_rewrites_the_id_out_and_back() {
+        let (at, seen, handle) = family_stub(1, [93, 184, 216, 50], V6_PUBLIC);
+        let mut r = resolver(at);
+        let query = dns::query(0xBEEF, "wire.test", dns::TYPE_A).expect("query");
+        let answer = r.resolve_wire(&query, 0).expect("answer");
+        assert_eq!(
+            u16::from_be_bytes([answer[0], answer[1]]),
+            0xBEEF,
+            "the client's own id came back"
+        );
+        let asked = seen.lock().expect("seen").clone();
+        assert_eq!(asked.len(), 1);
+        assert_ne!(asked[0].0, 0xBEEF, "the wire id was rewritten upstream");
+        let parsed = dns::parse(&answer).expect("parse");
+        assert_eq!(parsed.addresses(), vec![Ipv4Addr::new(93, 184, 216, 50)]);
+        handle.join().expect("stub");
     }
 }
