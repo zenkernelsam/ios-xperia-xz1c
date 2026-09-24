@@ -47,6 +47,11 @@ pub struct DnsServer {
     /// The host parsed as a literal address.
     pub is_ipv4: bool,
     pub is_ipv6: bool,
+    /// `isSystem` — the server came from the OS-reported resolver list (a
+    /// `system` token in the configuration, or a configured address whose
+    /// host is one of those resolvers). In the binary this forces the
+    /// keep-alive socket kind and registers the server in `systemServers`.
+    pub is_system: bool,
     /// The `sdns://` stamp a DNSCrypt server carries — its host, port, and
     /// provider key all live inside it.
     dnscrypt_stamp: Option<crate::dnscrypt::Stamp>,
@@ -69,6 +74,7 @@ impl DnsServer {
             dict,
             is_ipv4: false,
             is_ipv6: false,
+            is_system: false,
             dnscrypt_stamp: None,
         };
         if head.starts_with("https://") || head.starts_with("h3://") || head.starts_with("h2://") {
@@ -170,6 +176,7 @@ impl DnsServer {
             kind: Kind::Udp,
             url: None,
             dict: HashMap::new(),
+            is_system: false,
             dnscrypt_stamp: None,
         }
     }
@@ -420,6 +427,68 @@ pub fn parse_list(value: &str) -> Vec<Result<DnsServer, String>> {
         .collect()
 }
 
+/// `mergeDNSServers:systemDNSServers:type:` — each configured entry is a
+/// `DLWDNSServer` address, or the literal `system`, which expands to every
+/// OS-discovered resolver. Entries deduplicate on their raw strings, a
+/// configured address whose host is one of the discovered resolvers is
+/// marked `is_system`, and the `addDNSAddress:` gate drops an entry that is
+/// neither resolvable nor a usable literal for the interface's v6 claim.
+pub fn merge_list(
+    value: &str,
+    system: &[SocketAddr],
+    supports_ipv6: bool,
+) -> Vec<Result<DnsServer, String>> {
+    let system_hosts: Vec<String> = system.iter().map(|a| a.ip().to_string()).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if entry == "system" {
+            for (i, addr) in system.iter().enumerate() {
+                if seen.insert(system_hosts[i].clone()) {
+                    let mut server = DnsServer::udp(*addr);
+                    server.is_system = true;
+                    out.push(Ok(server));
+                }
+            }
+            continue;
+        }
+        if !seen.insert(entry.to_string()) {
+            continue;
+        }
+        match DnsServer::parse(entry) {
+            Ok(mut server) => {
+                if !server.is_valid() {
+                    out.push(Err(format!("{entry} is not a usable dns server")));
+                } else if !server.needs_resolve() && !server.is_ipv4 && !supports_ipv6 {
+                    out.push(Err(format!(
+                        "{entry} is neither resolvable nor usable on this interface"
+                    )));
+                } else {
+                    if system_hosts.iter().any(|h| *h == server.host) {
+                        server.is_system = true;
+                    }
+                    out.push(Ok(server));
+                }
+            }
+            Err(why) => out.push(Err(why)),
+        }
+    }
+    out
+}
+
+/// The type-0 arm of the merge: a configured list that produced nothing is
+/// replaced by the OS-reported resolvers, each marked `is_system`.
+pub fn system_servers(system: &[SocketAddr]) -> Vec<DnsServer> {
+    system
+        .iter()
+        .map(|addr| {
+            let mut server = DnsServer::udp(*addr);
+            server.is_system = true;
+            server
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +640,79 @@ mod tests {
         let list = parse_list("8.8.8.8, tls://1.1.1.1#sni=cloudflare-dns.com ,tcp://");
         assert_eq!(list.len(), 3);
         assert!(list[0].is_ok() && list[1].is_ok() && list[2].is_err());
+    }
+
+    /// `mergeDNSServers:` — the `system` token expands to every OS resolver,
+    /// entries dedupe on their raw strings, a configured match is marked
+    /// `is_system`, and the v6 claim gates non-resolving v6 literals.
+    #[test]
+    fn the_system_token_expands_and_marks() {
+        let system = vec![
+            "8.8.8.8:53".parse().expect("addr"),
+            "1.1.1.1:53".parse().expect("addr"),
+            "[2001:4860:4860::8888]:53".parse().expect("addr"),
+        ];
+        let out = merge_list("system,9.9.9.9,9.9.9.9,8.8.8.8:53", &system, true);
+        let servers: Vec<DnsServer> = out.into_iter().map(|r| r.expect("ok")).collect();
+        let hosts: Vec<(&str, bool)> = servers
+            .iter()
+            .map(|s| (s.host.as_str(), s.is_system))
+            .collect();
+        assert_eq!(
+            hosts,
+            vec![
+                ("8.8.8.8", true),
+                ("1.1.1.1", true),
+                ("2001:4860:4860::8888", true),
+                ("9.9.9.9", false),
+                ("8.8.8.8", true) // "8.8.8.8:53" — new string, host matches
+            ]
+        );
+        // "9.9.9.9" twice dedupes to one — the string is the dedup key.
+        assert_eq!(servers.len(), 5);
+    }
+
+    /// A configured entry that repeats a `system` expansion is not added a
+    /// second time; a bare configured v6 literal dies without the v6 claim.
+    #[test]
+    fn merge_dedups_against_the_expansion_and_gates_v6() {
+        let system = vec!["8.8.8.8:53".parse().expect("addr")];
+        let out = merge_list("system,8.8.8.8", &system, true);
+        let servers: Vec<DnsServer> = out.into_iter().map(|r| r.expect("ok")).collect();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].host, "8.8.8.8");
+        // `!needsResolve && !isIPv4 && !supportsIPv6` → the entry is dropped.
+        let out = merge_list("[2001:4860:4860::8888]", &system, false);
+        assert!(out.iter().all(|r| r.is_err()));
+        // The same literal survives when the interface claims v6, or when the
+        // entry needs resolving anyway (a named DoT host).
+        let out = merge_list("[2001:4860:4860::8888]", &system, true);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_ok());
+        let out = merge_list("tls://dns.example", &system, false);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_ok(), "needsResolve keeps it: {:?}", out[0]);
+    }
+
+    /// The type-0 arm: a merged list that kept nothing is replaced by every
+    /// discovered resolver, each `is_system`.
+    #[test]
+    fn an_empty_merge_falls_back_to_the_os_list() {
+        let system = vec![
+            "8.8.8.8:53".parse().expect("addr"),
+            "1.1.1.1:53".parse().expect("addr"),
+        ];
+        let kept: Vec<DnsServer> = merge_list("", &system, true)
+            .into_iter()
+            .filter_map(|r| r.ok())
+            .collect();
+        let servers = if kept.is_empty() {
+            system_servers(&system)
+        } else {
+            kept
+        };
+        assert_eq!(servers.len(), 2);
+        assert!(servers.iter().all(|s| s.is_system));
+        assert_eq!(servers[0].host, "8.8.8.8");
     }
 }

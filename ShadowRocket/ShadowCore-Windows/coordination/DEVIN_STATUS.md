@@ -1775,3 +1775,38 @@ upstream address).
 `perf_resolve_rate` (release): **5540 q/s fresh** (0.181ms avg) vs A47's
 1135 q/s (0.881ms) — ~4.9× from eliminating the per-query bind/connect;
 cached **4.37M q/s** (unchanged order).
+
+## A50 — systemDNSServers + mergeDNSServers (committed)
+
+`DLWNetworkPath.systemDNSServers` folded into `core/src/sysdns.rs`:
+per-platform OS resolver discovery, socket addrs on port 53, order-preserved
+dedup — Windows `GetAdaptersAddresses` `FirstDnsServerAddress` chain
+(verified live: 7 resolvers incl. `fec0::` site-local), unix
+`/etc/resolv.conf` `nameserver` rows, Android resolv.conf + `getprop
+net.dns1..4` fallback. windows-sys gains `Win32_NetworkManagement_IpHelper`
++ `Ndis` features (no new crate deps).
+
+`mergeDNSServers:systemDNSServers:type:` folded into
+`dns_server::merge_list(value, system, supports_ipv6)` — the `system`
+literal expands to every discovered resolver; raw-string dedup across
+entries and expansion; a configured entry whose host matches a discovered
+resolver is marked `is_system` (new `DnsServer.is_system`); the
+`addDNSAddress:` gate drops entries neither resolvable nor a usable literal
+under the interface v6 claim. `system_servers()` is the type-0 arm: an
+empty merged `dns-server` is replaced by every OS resolver. `main.rs` runs
+the merge per pool with the OS list read once; the fallback arm applies
+only to `Pool::System`.
+
+### Tests — 4 new legs
+
+`sysdns` live discovery (port-53 invariant, real adapter list printed);
+`merge_list`: token expand + is_system mark + raw-string dedup (incl.
+`8.8.8.8:53` ≠ `8.8.8.8` dedup-key semantics), dedup against expansion +
+v6-claim gate (`needsResolve` survives, bare v6 literal dropped without
+the claim), empty-merge → OS-list fallback.
+
+- `cargo test dns_server` → **11 passed / 0 failed** (exit 0).
+- Full suite → **942 passed / 0 failed / 146 ignored** (exit 0, 39.94s).
+- `cargo fmt` clean.
+- Portability: linux-gnu ✓ musl ✓ darwin ✓ android ✓ (OHOS toolchain
+  absent this session; its arm is the shared resolv.conf path).

@@ -39,6 +39,7 @@ mod snell;
 mod socks;
 mod ssr;
 mod stream;
+mod sysdns;
 mod tls;
 mod tun;
 mod tunnel;
@@ -216,18 +217,31 @@ fn main() {
     let consult = rule_set.map(|rules| {
         let resolver = {
             let mut upstreams = dns_tunnel::Upstreams::new();
-            // `parseDnsServers:` per pool: dns-server is the main list, the rest
-            // are the named pools the engine falls back through.
+            // `DLWNetworkPath.systemDNSServers` — the OS-reported resolvers a
+            // `system` entry expands into. Read once for all four pools.
+            let system_dns = crate::sysdns::system_dns_servers();
+            // `mergeDNSServers:` per pool: dns-server is the main list, the
+            // rest are the named pools the engine falls back through.
             for (pool, list) in [
                 (dns_tunnel::Pool::System, &cfg.dns_server),
                 (dns_tunnel::Pool::Direct, &cfg.direct_dns_server),
                 (dns_tunnel::Pool::Fallback, &cfg.fallback_dns_server),
                 (dns_tunnel::Pool::Proxy, &cfg.proxy_dns_server),
             ] {
-                for entry in crate::dns_server::parse_list(&list.join(",")) {
+                let mut added = 0usize;
+                for entry in crate::dns_server::merge_list(&list.join(","), &system_dns, true) {
                     match entry {
-                        Ok(server) => upstreams.push(pool, server),
+                        Ok(server) => {
+                            upstreams.push(pool, server);
+                            added += 1;
+                        }
                         Err(why) => eprintln!("dns server skipped: {why}"),
+                    }
+                }
+                // The type-0 arm: an empty `dns-server` is every OS resolver.
+                if pool == dns_tunnel::Pool::System && added == 0 {
+                    for server in crate::dns_server::system_servers(&system_dns) {
+                        upstreams.push(pool, server);
                     }
                 }
             }
