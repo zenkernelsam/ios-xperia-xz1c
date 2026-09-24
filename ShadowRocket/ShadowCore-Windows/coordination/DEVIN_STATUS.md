@@ -1896,3 +1896,58 @@ gating it on the domain.
 - Full suite → **958 passed / 0 failed / 146 ignored** (exit 0, 40.89s).
 - `cargo fmt` clean.
 - Portability unchanged — all new code is std-only control flow.
+
+## A53 — clone isProxyOverHost / hasNewProxy / isDirect + the type-0 assignServers skip
+
+### Evidence
+
+- `-[DLWDNSServer isProxyOverHost:]` @ 0x100078bc8 — a server with
+  `hasNewProxy` refuses the query whose host equals the resolved proxy
+  server's own host (the self-resolution loop guard).
+- `-[DLWDNSServer hasNewProxy]` @ 0x100078a10 — `dict[proxy]` present,
+  `isDirect == 0`, and a lazily built `DLWDNSRulePolicy` whose `isVpn`
+  resolves (Tailscale or a `serverWithName:` hit); anything else does
+  not gate.
+- `-[DLWInterfaceManager addDNSAddress:to:type:]` @ 0x100038498 —
+  `type == 3` marks `isDirect` + `isAssigned`; `type == 1` marks
+  `isAssigned` only.
+- `-[DLWDNSTunnel writeDNSQuery:type:]` @ 0x1000e36e0 — type 0 walks
+  `dnsSockets` minus `assignServers` (which `createSystemSockets` fills
+  with the system uuids), skips unavailable non-system sockets, and
+  gates every write on `isProxyOverHost:`; type 1 writes
+  unconditionally; types 2/3 gate only on `isProxyOverHost:`.
+- `-[DLWDNSPlainSocket connectWithServer:]` @ 0x1001c1788 —
+  `hasNewProxy` selects `setupRelay` over `setupSocket` (the
+  DNS-through-proxy arm — transport side documented, not yet wired).
+
+### Implementation
+
+- `DnsServer.is_direct` — set by `Upstreams::push/set` for
+  `Pool::Direct`, the `addDNSAddress:to:type:3` fold.
+- `DnsServer::is_proxy_over_host(host, proxy_servers)` — `proxy=`
+  present + not direct + policy resolves + host match.
+- `Resolver.proxy_servers` + `with_proxy_servers` — the
+  `serverWithName:` registry; main.rs maps each node's host to itself
+  so `proxy=<host>` resolves.
+- `dispatch_named` now carries a per-entry gate flag — `$direct`
+  (type 2), type-0 eligible, and both fallback phases gate; `system`
+  (type 1), assigned/`mdns`/`syslib`, and the proxy arm write
+  unconditionally.
+- `eligible()` excludes `is_system`-marked servers — the binary's
+  `assignServers` contains the system uuids.
+- An all-gated query (`count` never left 0) completes with an empty
+  result, matching the binary's completion — attempted-then-failed
+  transports still report the Err.
+
+### Tests — 5 new legs
+
+proxy-bound server refuses its policy's host but answers others;
+direct pool marks `is_direct` + ignores the gate under `$direct`;
+OS-marked servers skip the open race and the fallback arm answers;
+unresolvable policy does not gate; the type-3 re-dispatch is gated too
+(all-gated => empty result).
+
+- `cargo test dns_tunnel` -> **69 passed / 0 failed / 7 ignored** (exit 0).
+- Full suite -> **963 passed / 0 failed / 146 ignored** (exit 0, 39.66s).
+- `cargo fmt` clean.
+- Portability unchanged — std-only control flow.

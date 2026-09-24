@@ -56,6 +56,10 @@ pub struct DnsServer {
     /// `parseAddress:` rewrites to the multicast group `224.0.0.251:5353`
     /// and `createSocketWithServer:` maps to `DLWMDNSSocket`.
     pub is_mdns: bool,
+    /// `isDirect` — `addDNSAddress:to:type:3` marks the direct pool; a
+    /// direct server never rides a `proxy=` policy (`hasNewProxy` reads
+    /// `!isDirect` as part of its guard).
+    pub is_direct: bool,
     /// The `sdns://` stamp a DNSCrypt server carries — its host, port, and
     /// provider key all live inside it.
     dnscrypt_stamp: Option<crate::dnscrypt::Stamp>,
@@ -80,6 +84,7 @@ impl DnsServer {
             is_ipv6: false,
             is_system: false,
             is_mdns: false,
+            is_direct: false,
             dnscrypt_stamp: None,
         };
         if head.starts_with("https://") || head.starts_with("h3://") || head.starts_with("h2://") {
@@ -190,6 +195,7 @@ impl DnsServer {
             dict: HashMap::new(),
             is_system: false,
             is_mdns: false,
+            is_direct: false,
             dnscrypt_stamp: None,
         }
     }
@@ -305,6 +311,22 @@ impl DnsServer {
     /// The `proxy` policy the fragment names, `p` being its alias.
     pub fn proxy(&self) -> Option<&str> {
         self.dict.get("proxy").map(String::as_str)
+    }
+
+    /// `isProxyOverHost:` — a proxy-bound server refuses to resolve the
+    /// proxy's own hostname, the self-resolution loop guard:
+    /// `hasNewProxy` (`proxy=` present, not a direct-pool server, and the
+    /// policy resolves to a server) *and* that server's host is the name.
+    /// `proxy_servers` is the policy name → host map `serverWithName:`
+    /// consults; an unresolvable policy is `isVpn == 0`, no skip.
+    pub fn is_proxy_over_host(&self, host: &str, proxy_servers: &HashMap<String, String>) -> bool {
+        if self.is_direct {
+            return false;
+        }
+        let Some(name) = self.proxy() else {
+            return false;
+        };
+        proxy_servers.get(name).is_some_and(|h| h == host)
     }
 
     /// `ECS`/`subnet`: the EDNS client-subnet the fragment pins, if any.

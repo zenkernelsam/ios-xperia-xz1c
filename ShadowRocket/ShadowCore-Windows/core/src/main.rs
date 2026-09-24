@@ -247,7 +247,16 @@ fn main() {
             }
             (!upstreams.is_empty()).then(|| {
                 let mut resolver = dns_tunnel::Resolver::new(upstreams)
-                    .with_dns_direct_system(cfg.dns_direct_system);
+                    .with_dns_direct_system(cfg.dns_direct_system)
+                    // The `serverWithName:` registry `isProxyOverHost`
+                    // consults — a node's host names it here, so a
+                    // `proxy=<host>` policy resolves to that host.
+                    .with_proxy_servers(
+                        cfg.servers
+                            .iter()
+                            .map(|s| (s.host.clone(), s.host.clone()))
+                            .collect(),
+                    );
                 // `ipv6-pober-server` → `DLWDNSIPv6Probe`; the probe runs at
                 // construction the way `updateIPv6Preference` does on the
                 // binary's config load.

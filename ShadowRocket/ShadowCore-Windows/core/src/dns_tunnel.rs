@@ -90,10 +90,25 @@ impl Upstreams {
     }
 
     pub fn set(&mut self, pool: Pool, servers: Vec<DnsServer>) {
+        // `addDNSAddress:to:type:3` — the direct pool marks `isDirect`.
+        let servers = if pool == Pool::Direct {
+            servers
+                .into_iter()
+                .map(|mut s| {
+                    s.is_direct = true;
+                    s
+                })
+                .collect()
+        } else {
+            servers
+        };
         self.pools.insert(pool, servers);
     }
 
-    pub fn push(&mut self, pool: Pool, server: DnsServer) {
+    pub fn push(&mut self, pool: Pool, mut server: DnsServer) {
+        if pool == Pool::Direct {
+            server.is_direct = true;
+        }
         self.pools.entry(pool).or_default().push(server);
     }
 
@@ -398,6 +413,10 @@ pub struct Resolver {
     /// `DLWRuleManager.isDNSDirectSystem` — the `dns-direct-system` config:
     /// the `resolve:` tail names `["system"]` when no pool was chosen.
     pub dns_direct_system: bool,
+    /// The `serverWithName:` registry `DLWDNSRulePolicy.lookup` consults:
+    /// policy name → proxy-server host. `isProxyOverHost` reads it — a
+    /// `proxy=` DNS server refuses the policy's own hostname.
+    pub proxy_servers: std::collections::HashMap<String, String>,
     /// `DLWDNSIPv6Probe` — the probe machine (cache, in-flight, generation).
     pub probe: Ipv6Probe,
 }
@@ -435,6 +454,7 @@ impl Resolver {
             ipv6_enabled: false,
             prefer_ipv6: false,
             dns_direct_system: false,
+            proxy_servers: std::collections::HashMap::new(),
             probe: Ipv6Probe::new(),
         }
     }
@@ -451,6 +471,16 @@ impl Resolver {
     /// `dns-direct-system` — `DLWRuleManager.isDNSDirectSystem`.
     pub fn with_dns_direct_system(mut self, on: bool) -> Resolver {
         self.dns_direct_system = on;
+        self
+    }
+
+    /// The `serverWithName:` registry — policy name → proxy-server host —
+    /// for `isProxyOverHost`.
+    pub fn with_proxy_servers(
+        mut self,
+        servers: std::collections::HashMap<String, String>,
+    ) -> Resolver {
+        self.proxy_servers = servers;
         self
     }
 
@@ -494,14 +524,16 @@ impl Resolver {
         )
     }
 
-    /// The fan-out set `writeDNSQuery:type:0` ("any") walks: every pool's
-    /// servers in pool order except `assignServers` — a rule-assigned server
-    /// only serves the explicit `assign` write, not the open race.
+    /// The fan-out set `writeDNSQuery:type:0` ("any") walks: `dnsSockets`
+    /// minus `assignServers`. The binary registers assigned *and* system
+    /// servers in `assignServers`, so the open race is every configured
+    /// pool except `Pool::Assign`, less the `is_system`-marked entries.
     fn eligible(&self) -> Vec<&DnsServer> {
         Pool::ORDER
             .iter()
             .filter(|p| **p != Pool::Assign)
             .flat_map(|p| self.upstreams.servers_of(*p))
+            .filter(|s| !s.is_system)
             .collect()
     }
 
@@ -712,24 +744,42 @@ impl Resolver {
     }
 
     /// The `servers:` walk — each name appends its targets in list order;
-    /// `mdns` names are skipped off a query that is not itself mDNS.
-    fn dispatch_named(&self, servers: &[&str], mdns: bool) -> Vec<DnsServer> {
-        let mut plan: Vec<DnsServer> = Vec::new();
+    /// `mdns` names are skipped off a query that is not itself mDNS. The
+    /// flag marks the entries `writeDNSQuery:type:` gates on
+    /// `isProxyOverHost:` — `$direct` (type 2) carries it; `system`
+    /// (type 1) and the direct `writeTo:` names (assigned, mdns, syslib)
+    /// write unconditionally.
+    fn dispatch_named(&self, servers: &[&str], mdns: bool) -> Vec<(DnsServer, bool)> {
+        let mut plan: Vec<(DnsServer, bool)> = Vec::new();
         for &name in servers {
             match name {
-                "system" => {
-                    plan.extend(self.upstreams.servers_of(Pool::System).into_iter().cloned())
-                }
-                "$direct" => {
-                    plan.extend(self.upstreams.servers_of(Pool::Direct).into_iter().cloned())
-                }
+                "system" => plan.extend(
+                    self.upstreams
+                        .servers_of(Pool::System)
+                        .into_iter()
+                        .cloned()
+                        .map(|s| (s, false)),
+                ),
+                "$direct" => plan.extend(
+                    self.upstreams
+                        .servers_of(Pool::Direct)
+                        .into_iter()
+                        .cloned()
+                        .map(|s| (s, true)),
+                ),
                 "mdns" if !mdns => {} // "dns assign skip mixed mdns server"
                 name => {
                     if let Ok(server) = DnsServer::parse(name) {
-                        plan.push(server);
+                        plan.push((server, false));
                     }
                     if name == "syslib" {
-                        plan.extend(self.upstreams.servers_of(Pool::System).into_iter().cloned());
+                        plan.extend(
+                            self.upstreams
+                                .servers_of(Pool::System)
+                                .into_iter()
+                                .cloned()
+                                .map(|s| (s, false)),
+                        );
                     }
                 }
             }
@@ -811,17 +861,24 @@ impl Resolver {
         } else {
             vec![dns::TYPE_A]
         };
-        let fallback_pool: Vec<DnsServer> = self
+        let fallback_pool: Vec<(DnsServer, bool)> = self
             .upstreams
             .servers_of(Pool::Fallback)
             .into_iter()
             .cloned()
+            .map(|s| (s, true))
             .collect();
-        let (mut plan, mut plan_was_fallback): (Vec<DnsServer>, bool) = match servers {
-            // type:0 — the eligible race; an empty fan-out is the binary's
-            // `sendDNSQuery:type:3` arm, so the fallback pool carries it.
+        let (mut plan, mut plan_was_fallback): (Vec<(DnsServer, bool)>, bool) = match servers {
+            // type:0 — the eligible race, `isProxyOverHost`-gated; an empty
+            // fan-out is the binary's `sendDNSQuery:type:3` arm, so the
+            // fallback pool carries it (also gated).
             None => {
-                let servers: Vec<DnsServer> = self.eligible().into_iter().cloned().collect();
+                let servers: Vec<(DnsServer, bool)> = self
+                    .eligible()
+                    .into_iter()
+                    .cloned()
+                    .map(|s| (s, true))
+                    .collect();
                 if servers.is_empty() {
                     (fallback_pool.clone(), true)
                 } else {
@@ -833,13 +890,15 @@ impl Resolver {
                     // `queryWithHost:`'s first arm — the proxy pool
                     // (`0x18`), with name-hosted servers skipped under
                     // `0x10`; nothing writable goes to `systemServers`
-                    // under `0x10` or the fallback arm otherwise.
-                    let proxies: Vec<DnsServer> = self
+                    // under `0x10` or the fallback arm otherwise. These
+                    // `writeTo:`s are ungated.
+                    let proxies: Vec<(DnsServer, bool)> = self
                         .upstreams
                         .servers_of(Pool::Proxy)
                         .into_iter()
                         .filter(|s| !opts.proxy || !s.needs_resolve())
                         .cloned()
+                        .map(|s| (s, false))
                         .collect();
                     if !proxies.is_empty() {
                         (proxies, false)
@@ -849,6 +908,7 @@ impl Resolver {
                                 .servers_of(Pool::System)
                                 .into_iter()
                                 .cloned()
+                                .map(|s| (s, false))
                                 .collect(),
                             false,
                         )
@@ -880,9 +940,15 @@ impl Resolver {
         // guards it). `count` is the outstanding sends of the phase in
         // play, the way the binary's `_count` tracks the writes a
         // completion must still wait for.
-        let build = |plan: &[DnsServer]| -> Vec<(DnsServer, u16, u16)> {
+        let proxy_servers = &self.proxy_servers;
+        let build = |plan: &[(DnsServer, bool)]| -> Vec<(DnsServer, u16, u16)> {
             let mut sends = Vec::new();
-            for server in plan {
+            for (server, gated) in plan {
+                // `isProxyOverHost:` — a `proxy=`-bound server never
+                // resolves the proxy's own hostname.
+                if *gated && server.is_proxy_over_host(host, proxy_servers) {
+                    continue;
+                }
                 for &qtype in &forms {
                     let id = if qtype == dns::TYPE_AAAA {
                         other_id
@@ -901,6 +967,9 @@ impl Resolver {
                 phases.push(fallback);
             }
         }
+        // `count` — the writes the query actually issued; a query gated to
+        // zero by `isProxyOverHost:` completes empty rather than failed.
+        let attempted: usize = phases.iter().map(|p| p.len()).sum();
         let mut result = DnsResult::default();
         // `startWithQueue:` arms `nextRetryTime` once — 2s, 1.5s for mDNS —
         // and the fallback phase rides the same query's arm.
@@ -968,7 +1037,7 @@ impl Resolver {
                 }
             }
         }
-        if result.has_any() || (opts.ech_only && result.has_ech()) {
+        if result.has_any() || (opts.ech_only && result.has_ech()) || attempted == 0 {
             Ok(result)
         } else {
             Err(format!(
@@ -3704,5 +3773,138 @@ mod tests {
             .expect("0x20 with a direct domain");
         assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 66)));
         sys_h.join().expect("system stub");
+    }
+
+    // ---- A53 — isProxyOverHost / isDirect / the type-0 system skip ----
+
+    /// `isProxyOverHost:` — a `proxy=`-bound server refuses to resolve the
+    /// proxy's own hostname on the gated writes; any other name rides it.
+    #[test]
+    fn a_proxy_bound_server_never_resolves_the_proxys_host() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 70], 60);
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!("{at}#proxy=node")).expect("parse"),
+        );
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(150))
+            .with_proxy_servers(HashMap::from([(
+                "node".to_string(),
+                "node.test".to_string(),
+            )]));
+        // The gated write skips the only server — an empty result, no error.
+        let res = r
+            .resolve("node.test", &ResolveOptions::default(), 1)
+            .expect("empty ok");
+        assert!(!res.has_any(), "the self-resolution is refused");
+        // A different host writes the same server normally.
+        let res = r
+            .resolve("other.test", &ResolveOptions::default(), 1)
+            .expect("resolved");
+        assert_eq!(res.ip4, Some(Ipv4Addr::new(93, 184, 216, 70)));
+        handle.join().expect("stub");
+    }
+
+    /// `addDNSAddress:to:type:3` marks the direct pool `isDirect`, and a
+    /// direct-marked server has `hasNewProxy == 0` — a `proxy=` fragment on
+    /// it never gates even though `$direct` writes carry the gate.
+    #[test]
+    fn the_direct_pool_marks_is_direct_and_ignores_the_proxy_gate() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 71], 60);
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::Direct,
+            DnsServer::parse(&format!("{at}#proxy=node")).expect("parse"),
+        );
+        assert!(
+            ups.servers_of(Pool::Direct)[0].is_direct,
+            "the direct pool marks isDirect"
+        );
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(150))
+            .with_proxy_servers(HashMap::from([(
+                "node".to_string(),
+                "node.test".to_string(),
+            )]));
+        let res = r
+            .resolve_query(
+                "node.test",
+                &["$direct"],
+                None,
+                &ResolveOptions::default(),
+                1,
+            )
+            .expect("resolved");
+        assert_eq!(res.ip4, Some(Ipv4Addr::new(93, 184, 216, 71)));
+        handle.join().expect("stub");
+    }
+
+    /// `writeDNSQuery:type:0` skips `assignServers` — which
+    /// `createSystemSockets` fills with the system uuids — so an
+    /// OS-resolver-marked server is invisible to the open race and the
+    /// query re-dispatches to the fallback pool instead.
+    #[test]
+    fn the_open_race_skips_system_marked_servers() {
+        let (sys_at, _sys_h) = stub(1, 0, [93, 184, 216, 72], 60); // never written
+        let (fb_at, fb_h) = stub(1, 0, [93, 184, 216, 73], 60);
+        let mut ups = Upstreams::new();
+        let mut sys = DnsServer::udp(sys_at);
+        sys.is_system = true;
+        ups.push(Pool::System, sys);
+        ups.push(Pool::Fallback, DnsServer::udp(fb_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let res = r
+            .resolve("a.test", &ResolveOptions::default(), 1)
+            .expect("resolved by fallback");
+        assert_eq!(res.ip4, Some(Ipv4Addr::new(93, 184, 216, 73)));
+        fb_h.join().expect("fallback stub");
+    }
+
+    /// An unresolvable `proxy=` policy is `isVpn == 0` — no gate.
+    #[test]
+    fn an_unresolvable_proxy_policy_does_not_gate() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 74], 60);
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!("{at}#proxy=ghost")).expect("parse"),
+        );
+        // No `with_proxy_servers` — `ghost` resolves to nothing.
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let res = r
+            .resolve("ghost.test", &ResolveOptions::default(), 1)
+            .expect("resolved");
+        assert_eq!(res.ip4, Some(Ipv4Addr::new(93, 184, 216, 74)));
+        handle.join().expect("stub");
+    }
+
+    /// The `sendDNSQuery:type:3` re-dispatch is gated too — the fallback
+    /// server bound to the name being resolved writes nothing even though
+    /// it would have answered, and the all-gated query completes empty.
+    #[test]
+    fn the_fallback_redispatch_carries_the_proxy_gate() {
+        // Both stubs would answer a write; the gate must reach both phases.
+        let (sys_at, _sys_h) = stub(1, 0, [93, 184, 216, 76], 60);
+        let (fb_at, _fb_h) = stub(1, 0, [93, 184, 216, 75], 60);
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!("{sys_at}#proxy=node")).expect("parse"),
+        );
+        ups.push(
+            Pool::Fallback,
+            DnsServer::parse(&format!("{fb_at}#proxy=node")).expect("parse"),
+        );
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(150))
+            .with_proxy_servers(HashMap::from([(
+                "node".to_string(),
+                "self.test".to_string(),
+            )]));
+        let res = r
+            .resolve("self.test", &ResolveOptions::default(), 1)
+            .expect("empty ok");
+        assert!(!res.has_any(), "the gated fallback server wrote nothing");
     }
 }
