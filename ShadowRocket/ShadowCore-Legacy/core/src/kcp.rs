@@ -113,9 +113,13 @@ impl Tune {
     /// wire format, which looks exactly like packet loss - so the mode is a setting rather than
     /// something inferred.
     pub fn by_mode(mode: &str, mtu: usize, window: u16) -> Result<Tune, String> {
+        // The engine's own table, read out of `-[DLWKcpSession setupKcp]`: all four of its modes turn
+        // the congestion window **off** (`nocongestion` is 1 in every one of them), and only `fast2` and
+        // `fast3` turn the delayed-ack flag on. Writing `false` for `normal` and `fast` was this
+        // kernel's own invention and cost a session every datagram it queued.
         let (nodelay, interval, resend, nc) = match mode.trim().to_ascii_lowercase().as_str() {
-            "normal" => (false, 40, 2, false),
-            "fast" => (false, 30, 2, false),
+            "normal" => (false, 40, 2, true),
+            "fast" => (false, 30, 2, true),
             "fast2" => (true, 20, 2, true),
             "fast3" => (true, 10, 2, true),
             other => {
@@ -572,6 +576,17 @@ mod tests {
             fast3.interval, 10,
             "and the mode is read case-insensitively"
         );
+
+        // The engine's table has `nocongestion` set in **all four** modes (`-[DLWKcpSession setupKcp]`),
+        // which is the column this kernel had the other way round: with the window on, a session that
+        // has no acknowledgement for its own data yet queues everything it is handed and sends none of
+        // it - and that is what a loopback session showed before this was fixed.
+        for name in ["normal", "fast", "fast2", "fast3"] {
+            assert!(
+                Tune::by_mode(name, MTU, WINDOW).expect(name).nc,
+                "{name} turns the congestion window off, as every mode the engine has does"
+            );
+        }
 
         assert!(Tune::by_mode("turbo", MTU, WINDOW).is_err());
         assert!(

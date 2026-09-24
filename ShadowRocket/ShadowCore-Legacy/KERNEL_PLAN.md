@@ -349,6 +349,22 @@
   `v4 = [DLWServer plugin]` 再 `isEqualToString:@"kcptun"`（其后 `cloak`/`gost`/…）。
   ⇒ 接线只剩：给 `Server` 加 `plugin`（缺省空串 ⇒ 不走这条路 ✓ 与 `SessionKind::parse("")` 一致），
   非空时交给 `kcp::SessionKind::parse`，`Kcp` 就构造这条 KCP 路（配置面 12/12 已就绪）。
+- **kcptun 路的调用者已落地（本提交）：`core/src/backend/kcptun.rs`**。`KcptunStream` 照 `MkcpStream` 的形状写
+  （连接好的非阻塞 UDP socket + `pump` + `Read/Write/Stream`，**定时器归流所有**），下层是 `mux_session`；
+  并按引擎取证：**自开 socket**（`createSocket` = `socket(family, SOCK_DGRAM, 0)` + 非阻塞 + `connect`）、
+  **conv 用随机**（`setupKcp` 首行 `arc4random`）、**乐观建流**（发 SYN 不等对端回包）。测试
+  `a_stream_crosses_a_kcptun_session_over_loopback` 用环路 UDP 的对端会话跑通了往返（crypt/FEC 关掉，专注接线）。
+  ⏳ 还差**从节点配置选中它**：`Server` 的 `plugin` 字段 + `open_socket` 里的分支（`vmess.rs` 的 `srv.kcp`
+  那一处就是样板，注意加字段会牵动所有结构体字面量，必须按编译器逐处改）。
+- **同时修掉一个真 bug（引擎优先的收获）**：`kcp::Tune::by_mode` 把 `nc`（关拥塞窗口）**写反了**。
+  `-[DLWKcpSession setupKcp]` 的表是：`fast` 0/30/2/**1**、`fast2` 1/20/2/**1**、`fast3` 1/10/2/**1**、
+  其余 0/40/2/**1**（另有 `custom` 取节点自己的四个数）——**四个 mode 全是 `nocongestion = 1`**，
+  而本内核给 `normal`/`fast` 写了 `false`。后果：会话**把自己排队的每个数据报都扣住不发**
+  （`cwnd` 从未放开，而它只在收到自己数据的 ack 时才长），是环路测试把它逼出来的；`custom` 仍未支持（按名拒绝）。
+- **`keepalive`/`smuxver`/`dscp` 的运行时用法（本轮取证，接线待做）**：`setupKcp` 把 `keepalive` 变成
+  `1000*keepalive` ms（<1 时 10000）；`kcpUpdate` 里空闲超过它就发 cmd3 NOP 且 `noops++`，`noops` 超限即
+  "kcp auto expire error"，`lastActive+5000` 报 "kcp connection timeout"；`smuxver` 只作帧头 ver 字节与
+  `parseMuxBuffer` 的校验（`== 2` 时额外做流级窗口记账）；`dscp` 落在 `createSocket` 的 socket 选项里。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
