@@ -1769,3 +1769,9 @@ upstream address).
 - `cargo fmt` clean. One unrelated `xhttp3::live_packet_up_get_and_post`
   flake mid-suite (peer-msg timeout under parallel load; green solo and on
   full re-run) — pre-existing QUIC timing, not A49.
+
+### A49 perf leg
+
+`perf_resolve_rate` (release): **5540 q/s fresh** (0.181ms avg) vs A47's
+1135 q/s (0.881ms) — ~4.9× from eliminating the per-query bind/connect;
+cached **4.37M q/s** (unchanged order).
