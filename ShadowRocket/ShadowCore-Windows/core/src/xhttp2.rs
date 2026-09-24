@@ -1202,10 +1202,10 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
         }
         if !inflight.is_empty() {
             match io.write(&inflight) {
-                Ok(0) => {
-                    sock.tcp_disconnect(None);
-                    return;
-                }
+                // `TlsStream` reports a full TLS plaintext queue as
+                // `Ok(0)` — the send-callback `none`/retry case, not a
+                // disconnect; inflight stays queued for the POLLOUT retry.
+                Ok(0) => {}
                 Ok(n) => {
                     inflight.drain(..n);
                     continue;
@@ -1221,6 +1221,11 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
                     return;
                 }
             }
+        } else if io.wants_write() {
+            // TLS-layer bytes the last `write` could not push onto the
+            // socket — `wants_write` keeps them draining once `inflight`
+            // is empty (the send callback's underlying socket queue).
+            let _ = io.flush();
         }
         if sock.closed.load(Ordering::SeqCst) {
             return;
@@ -1230,7 +1235,7 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
         let sock_fd = io.poll_socket();
         {
             let mut ev = crate::poller::POLLIN;
-            if !inflight.is_empty() {
+            if !inflight.is_empty() || io.wants_write() {
                 ev |= crate::poller::POLLOUT;
             }
             fds.push(crate::poller::PollFd::new(
@@ -1250,29 +1255,34 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
         check_ping(&sock);
 
         if fds[0].revents & crate::poller::POLLIN != 0 {
-            match io.read(&mut tmp) {
-                Ok(0) => {
-                    // `tcpSocketDidDisconnect:` — session-level death.
-                    sock.tcp_disconnect(None);
-                    return;
-                }
-                Ok(n) => {
-                    // `didReadData` — lastActive/lastIngressActive bump,
-                    // pingOutstanding clear, then nghttp2 consume.
-                    {
-                        let mut st = sock.st.lock().unwrap();
-                        st.last_ingress = Instant::now();
-                        st.ping_outstanding = false;
-                        st.fbuf.extend_from_slice(&tmp[..n]);
-                    }
-                    if parse_frames(&sock).is_err() {
+            // Drain until WouldBlock — a TLS session holds decrypted
+            // backlog past the point the kernel socket empties, so a
+            // single read per POLLIN would strand it.
+            loop {
+                match io.read(&mut tmp) {
+                    Ok(0) => {
+                        // `tcpSocketDidDisconnect:` — session-level death.
+                        sock.tcp_disconnect(None);
                         return;
                     }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => {
-                    sock.tcp_disconnect(Some(e.to_string()));
-                    return;
+                    Ok(n) => {
+                        // `didReadData` — lastActive/lastIngressActive
+                        // bump, pingOutstanding clear, nghttp2 consume.
+                        {
+                            let mut st = sock.st.lock().unwrap();
+                            st.last_ingress = Instant::now();
+                            st.ping_outstanding = false;
+                            st.fbuf.extend_from_slice(&tmp[..n]);
+                        }
+                        if parse_frames(&sock).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        sock.tcp_disconnect(Some(e.to_string()));
+                        return;
+                    }
                 }
             }
         }
@@ -2422,5 +2432,89 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let e = stream.read(&mut buf).unwrap_err();
         assert_eq!(e.to_string(), "test teardown");
         assert_eq!(sess.stream_count(), 0);
+    }
+
+    /// Perf leg (`--ignored`): 8 MiB up then 8 MiB echoed down through
+    /// the stream-one dialect on a live TLS+h2 peer. The server
+    /// advertises a large conn+stream window so the client's outbound
+    /// flows without stalling, then echoes each inbound DATA frame.
+    #[test]
+    #[ignore]
+    fn perf_stream_one_throughput() {
+        const TOTAL: usize = 8 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let s = loopback_srv(port, "stream-one");
+        let sess = XhttpSession::connect(&s).unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let mut peer = Peer::accept(&listener);
+            peer.setup();
+            // stream-one → one POST, no END_STREAM — both directions
+            // share the sid.
+            let (sid, flags, fields) = peer.read_headers();
+            assert!(fields.iter().any(|(k, v)| k == ":method" && v == "POST"));
+            assert_eq!(flags & h2::FLAG_END_STREAM, 0);
+            // Refill the client's outbound windows for the whole ramp.
+            peer.write_frame(h2::WINDOW_UPDATE, 0, 0, &(8 * 1024 * 1024u32).to_be_bytes());
+            peer.write_frame(
+                h2::WINDOW_UPDATE,
+                0,
+                sid,
+                &(8 * 1024 * 1024u32).to_be_bytes(),
+            );
+            peer.write_frame(h2::HEADERS, h2::FLAG_END_HEADERS, sid, &[0x88]);
+            let mut echoed = 0usize;
+            while echoed < TOTAL {
+                let (t, f, fsid, payload) = peer.read_frame();
+                match t {
+                    h2::DATA if fsid == sid => {
+                        let _ = f;
+                        peer.write_frame(h2::DATA, 0, sid, &payload);
+                        echoed += payload.len();
+                    }
+                    // Ack the client's keepalive ping; consume its
+                    // WINDOW_UPDATEs silently (we don't enforce window).
+                    h2::PING if f & h2::FLAG_ACK == 0 => {
+                        peer.write_frame(h2::PING, h2::FLAG_ACK, 0, &payload);
+                    }
+                    _ => {}
+                }
+            }
+            peer
+        });
+
+        let t0 = Instant::now();
+        let mut member = sess.open().unwrap();
+        let mut wr = member.dup().unwrap();
+        // `wr` rides back out of the thread — a member-stream Drop
+        // closes the shared member, so it must outlive the read loop.
+        let writer = std::thread::spawn(move || {
+            let buf = vec![0xcdu8; 32 * 1024];
+            let mut sent = 0usize;
+            while sent < TOTAL {
+                wr.write_all(&buf).unwrap();
+                sent += buf.len();
+            }
+            (sent, wr)
+        });
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut got = 0usize;
+        while got < TOTAL {
+            let n = member.read(&mut buf).unwrap();
+            assert!(n > 0, "member eof at {got}");
+            assert!(buf[..n].iter().all(|&b| b == 0xcd), "corrupt echo at {got}");
+            got += n;
+        }
+        let (sent, _wr) = writer.join().unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "xhttp h2 perf [stream-one]: {} up + {} down in {:.2}s = {:.2} MB/s",
+            sent,
+            got,
+            secs,
+            (sent + got) as f64 / secs / 1e6
+        );
+        let _peer = handle.join().unwrap();
     }
 }

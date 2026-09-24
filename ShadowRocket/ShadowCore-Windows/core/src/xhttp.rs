@@ -1853,10 +1853,9 @@ fn pump(
         }
         if !inflight.is_empty() && !core.st.lock().unwrap().upload_dead {
             match upload.write(&inflight) {
-                Ok(0) => {
-                    note_upload_dead(&core);
-                    inflight.clear();
-                }
+                // `TlsStream` reports a full TLS plaintext queue as
+                // `Ok(0)` — retry on the next POLLOUT, not upload death.
+                Ok(0) => {}
                 Ok(n) => {
                     inflight.drain(..n);
                     continue;
@@ -1867,6 +1866,10 @@ fn pump(
                     inflight.clear();
                 }
             }
+        } else if inflight.is_empty() && upload.wants_write() {
+            // TLS-layer bytes stranded after `inflight` drained — keep
+            // pushing until `wants_write` clears.
+            let _ = upload.flush();
         }
         // Poll: upload readable always (responses are parsed on
         // stream-one, drained otherwise), download readable when it
@@ -1875,7 +1878,7 @@ fn pump(
         let up_sock = upload.poll_socket();
         {
             let mut ev = crate::poller::POLLIN;
-            if !inflight.is_empty() {
+            if !inflight.is_empty() || upload.wants_write() {
                 ev |= crate::poller::POLLOUT;
             }
             fds.push(crate::poller::PollFd::new(
@@ -1907,44 +1910,58 @@ fn pump(
         let _ = crate::poller::poll(&mut fds, timeout);
         while kick_rd.recv(&mut tmp).is_ok() {}
         if fds[0].revents & crate::poller::POLLIN != 0 {
-            match upload.read(&mut tmp) {
-                Ok(0) => note_upload_dead(&core),
-                Ok(n) => {
-                    if core.sess.cfg.is_stream_one() {
-                        if parser.feed(&tmp[..n]).is_err() {
-                            core.sess.kill("http response parse error");
-                            return;
-                        }
-                        deliver(&core, &mut parser);
+            // Drain until WouldBlock — TLS keeps decrypted backlog past
+            // the point the kernel socket empties.
+            loop {
+                match upload.read(&mut tmp) {
+                    Ok(0) => {
+                        note_upload_dead(&core);
+                        break;
                     }
-                    // packet/stream-up: upload-conn bytes are drained
-                    // without parsing (`tcpSocket:didReadData:` skips
-                    // llhttp for the upload socket).
+                    Ok(n) => {
+                        if core.sess.cfg.is_stream_one() {
+                            if parser.feed(&tmp[..n]).is_err() {
+                                core.sess.kill("http response parse error");
+                                return;
+                            }
+                            deliver(&core, &mut parser);
+                        }
+                        // packet/stream-up: upload-conn bytes are drained
+                        // without parsing (`tcpSocket:didReadData:` skips
+                        // llhttp for the upload socket).
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        note_upload_dead(&core);
+                        break;
+                    }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(_) => note_upload_dead(&core),
             }
         }
         if let Some(dl) = download.as_mut() {
             if fds[1].revents & crate::poller::POLLIN != 0 {
-                match dl.read(&mut tmp) {
-                    Ok(0) => {
-                        // `tcpSocketDidDisconnect:` — download death is
-                        // member EOF.
-                        member_eof(&core);
-                        download = None;
-                    }
-                    Ok(n) => {
-                        if parser.feed(&tmp[..n]).is_err() {
-                            core.sess.kill("http response parse error");
-                            return;
+                loop {
+                    match dl.read(&mut tmp) {
+                        Ok(0) => {
+                            // `tcpSocketDidDisconnect:` — download death
+                            // is member EOF.
+                            member_eof(&core);
+                            download = None;
+                            break;
                         }
-                        deliver(&core, &mut parser);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => {
-                        member_eof(&core);
-                        download = None;
+                        Ok(n) => {
+                            if parser.feed(&tmp[..n]).is_err() {
+                                core.sess.kill("http response parse error");
+                                return;
+                            }
+                            deliver(&core, &mut parser);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            member_eof(&core);
+                            download = None;
+                            break;
+                        }
                     }
                 }
             }
@@ -2672,5 +2689,100 @@ mod tests {
         assert!(sess.idle_expired(Duration::from_millis(0)));
         sess.kill("test teardown");
         assert!(!sess.usable());
+    }
+
+    /// Pop one complete chunked-body chunk off `acc`.
+    fn take_chunk(acc: &mut Vec<u8>) -> Option<Vec<u8>> {
+        let eol = acc.iter().position(|&b| b == b'\n')?;
+        let hdr = std::str::from_utf8(&acc[..eol]).ok()?.trim().to_string();
+        let len = usize::from_str_radix(&hdr, 16).ok()?;
+        let total = eol + 1 + len + 2;
+        if acc.len() < total {
+            return None;
+        }
+        let body: Vec<u8> = acc[eol + 1..eol + 1 + len].to_vec();
+        acc.drain(..total);
+        Some(body)
+    }
+
+    /// Perf leg (`--ignored`): 8 MiB up then 8 MiB echoed down through
+    /// the stream-one chunked dialect on a live loopback peer.
+    #[test]
+    #[ignore]
+    fn perf_stream_one_throughput() {
+        const TOTAL: usize = 8 * 1024 * 1024;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut s = srv();
+        s.host = "127.0.0.1".into();
+        s.port = port;
+        s.mode = "stream-one".into();
+        s.obfs_param = r#"{"options":{"scMinPostsIntervalMs":0,"xPaddingBytes":0}}"#.into();
+        let sess = XhttpSession::connect(&s).unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_nodelay(true).ok();
+            let head = read_head(&mut conn);
+            assert!(String::from_utf8_lossy(&head).starts_with("POST "));
+            conn.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            let mut acc: Vec<u8> = Vec::new();
+            let mut echoed = 0usize;
+            let mut tmp = [0u8; 64 * 1024];
+            while echoed < TOTAL {
+                let n = conn.read(&mut tmp).unwrap();
+                assert!(n > 0, "request conn ended early at {echoed}");
+                acc.extend_from_slice(&tmp[..n]);
+                while let Some(body) = take_chunk(&mut acc) {
+                    if body.is_empty() {
+                        continue;
+                    }
+                    conn.write_all(&format!("{:x}\r\n", body.len()).into_bytes())
+                        .unwrap();
+                    conn.write_all(&body).unwrap();
+                    conn.write_all(b"\r\n").unwrap();
+                    echoed += body.len();
+                }
+            }
+            conn.write_all(b"0\r\n\r\n").unwrap();
+            conn.flush().unwrap();
+            conn
+        });
+
+        let t0 = Instant::now();
+        let mut member = sess.open().unwrap();
+        let mut wr = member.dup().unwrap();
+        // `wr` rides back out of the thread — a member-stream Drop
+        // closes the shared member, so it must outlive the read loop.
+        let writer = std::thread::spawn(move || {
+            let buf = vec![0xabu8; 32 * 1024];
+            let mut sent = 0usize;
+            while sent < TOTAL {
+                wr.write_all(&buf).unwrap();
+                sent += buf.len();
+            }
+            (sent, wr)
+        });
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut got = 0usize;
+        while got < TOTAL {
+            let n = member.read(&mut buf).unwrap();
+            assert!(n > 0, "member eof at {got}");
+            assert!(buf[..n].iter().all(|&b| b == 0xab), "corrupt echo at {got}");
+            got += n;
+        }
+        let (sent, _wr) = writer.join().unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "xhttp h1 perf [stream-one]: {} up + {} down in {:.2}s = {:.2} MB/s",
+            sent,
+            got,
+            secs,
+            (sent + got) as f64 / secs / 1e6
+        );
+        let _conn = handle.join().unwrap();
     }
 }

@@ -242,9 +242,25 @@ fn push(s: &mut StreamOwned<ClientConnection, TcpStream>) -> io::Result<usize> {
 impl Read for TlsStream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let mut s = self.inner.lock().expect("tls session");
+        // Inbound must never wait on outbound: `StreamOwned::read` runs
+        // `complete_io`, which flushes pending TLS writes before reading —
+        // under duplex backpressure (peer blocked writing, our kernel send
+        // buffer full) that gate deadlocks both directions. Drive
+        // `read_tls`/`process_new_packets`/`reader` directly instead; any
+        // outbound the packet processing produces is drained by `push` via
+        // `wants_write`/POLLOUT.
+        let io = &mut s.io;
+        match io.conn.read_tls(&mut io.sock) {
+            Ok(_) => {}
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        if let Err(e) = io.conn.process_new_packets() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+        }
         // rustls keeps a partial record internally and reports WouldBlock, so a
         // short read here cannot desynchronise anything.
-        match s.io.read(out) {
+        match io.conn.reader().read(out) {
             Ok(n) => Ok(n),
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                 Err(io::ErrorKind::WouldBlock.into())

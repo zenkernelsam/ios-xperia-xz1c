@@ -562,14 +562,18 @@ impl Quic {
         let mut got = 0usize;
         let mut blocked = false;
         loop {
-            match chunks.next(usize::MAX) {
+            // `next` pops whatever it returns — an oversized chunk's uncopied
+            // tail would be dropped by `finalize`, so cap each pull at the
+            // space left in `out` (the assembler splits chunks at max_length).
+            let room = out.len() - got;
+            if room == 0 {
+                break;
+            }
+            match chunks.next(room) {
                 Ok(Some(chunk)) => {
-                    let take = (out.len() - got).min(chunk.bytes.len());
-                    out[got..got + take].copy_from_slice(&chunk.bytes[..take]);
+                    let take = chunk.bytes.len();
+                    out[got..got + take].copy_from_slice(&chunk.bytes);
                     got += take;
-                    if got == out.len() {
-                        break;
-                    }
                 }
                 Ok(None) => break,
                 Err(qp::ReadError::Blocked) => {
@@ -587,6 +591,10 @@ impl Quic {
             }
         }
         let _fin = chunks.finalize();
+        // Consuming bytes queues MAX_STREAM_DATA/MAX_DATA credit on the conn;
+        // without a transmit now it would wait for the next inbound packet or
+        // a timer — starving a peer that is flow-control blocked on us.
+        self.flush_tx();
         if got > 0 {
             Ok(got)
         } else if !blocked {

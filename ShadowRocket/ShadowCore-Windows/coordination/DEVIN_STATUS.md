@@ -9,6 +9,24 @@ updated_at: 2026-09-24
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
+## A43e 自主包 — XHTTP 三方言性能测量腿 + 量具暴露的四项真传输缺陷修复
+
+**性能腿设计**（全部 `#[ignore]`，live loopback，非单元测试）：每条建立真 TLS/QUIC 连接 → `sess.open()` 成员流 → `member.dup()` 出并发写线程（dup 句柄随 writer join 返回——`Xh*MemberStream` Drop 会 `close_member`，不能先落）→ 8 MiB 32KiB 块上行 + 对端回显 + 读回 8 MiB，回显逐字节校验载荷花样（h1=0xab/h2=0xcd/h3=0xef——非仅计字节数）。peer 侧：h1=TCP chunked echo，h2=rustls TLS + 手写 h2 帧引擎（conn+stream WINDOW_UPDATE 8MiB、PING 应答、逐 DATA 回显），h3=`quinn-proto` Endpoint 服务端（echo_q 逐流积压，Blocked 余量下轮重试不丢字节）。
+
+**实测数字（exit 0，`cargo test -- --ignored perf_stream_one_throughput --test-threads 1`）**：**h1 stream-one 119.21 MB/s**（0.14s）/ **h2 stream-one 74.89 MB/s**（0.22s）/ **h3 stream-one 16.59 MB/s**（1.01s）——单向 8 MiB + 回显 8 MiB 合计吞吐，debug 构建。
+
+**量具暴露并修复的四项真缺陷**（均双向背压/缓冲链证据定位）：
+
+1. **`TlsStream::read` 双工死锁**（`tls.rs`）：`StreamOwned::read` 先跑 `complete_io` 刷出站再读——对端写满→我方内核发缓冲满→rustls `sendable_*` 队列满→读被出站刷出闸死→永不消费回显→对端仍堵→互锁（实测：peer 全发完、客户端 `conn_win=65535` 全闲却 ping 超时）。改为 `read_tls`+`process_new_packets`+`reader().read` 直驱，入站永不等出站；出站由 `wants_write`+POLLOUT/`poll_pipe` 的 `advance→flush` 独立推进。
+2. **`stream_read` 丢字节**（`quic.rs`，h3 断流根因）：`chunks.next(usize::MAX)` 返回的整块在 `out` 满时被 `finalize()` 连未拷贝尾一并消费——投递流穿孔，h3 帧走读在 ~16KiB scratch 边界处把载荷当帧头（实测 `cur=(0x2FEF…,0x2FEF…)` 于 consumed=16422）。`next(room)` 限额后汇编器按 max_length 切块，零丢失——perf 腿随之全绿。早前 live 腿载荷均 <16KiB 故未暴露。
+3. **TLS 出站饿杀**（h1/h2 pump）：`inflight` 清空即撤 POLLOUT，rustls 内部 `sendable_tls`/`sendable_plaintext` 余量滞留不发。现 `!inflight.is_empty() || io.wants_write()` 均布 POLLOUT，且 inflight 空而 `wants_write` 时主动 `flush()`。
+4. **`io.write` 的 `Ok(0)` 误判 FIN**（h1/h2 pump）：`TlsStream::write` 对满载明文队列返回 `Ok(0)`（=nghttp2 send_callback 的 none/retry 语义），原码当对端断连杀 socket——改判重试。
+5. **rustls 明文积压滞留**（h1/h2 pump）：每 POLLIN 只读一次时，`read_tls` 抽干内核缓冲后 rustls 仍持有已解密明文、socket 不再有 POLLIN——实测 8MiB 回显尾 ~1MiB 滞留。两侧读臂均改为循环至 `WouldBlock` 抽干。
+
+**附带修复**：`quic.rs::stream_read` 读消费后补 `flush_tx()`——MAX_STREAM_DATA/MAX_DATA 信用原本要等下一入站包或定时器才出站（实测信用饥饿致 h3 回显逐窗口跛行）；h3 测试服务端 echo 改逐流积压重试（原 `send_stream.write` Blocked 静默丢字节）。
+
+**验证（全部实测，exit 0）**：`cargo check --tests` clean；`cargo fmt` clean；三 perf 腿同上数字全过；全量 `cargo test` **856 passed; 0 failed; 142 ignored**（35s）。
+
 ## A43d 自主包 — XHTTP 命名错误串全量对齐（`closeWithReason` 词汇表逐站点克隆 + `<%@>`=server.uuid 插值 + sendmsg/cert/read_pkt 错误阶梯）
 
 **证据链（语料 `closeWithReason` 调用点逐站点 grep + IDA：`sub_1000BE81C` h2 ping 定时块、`error_callback2` `0x1000BE58C`、`-[DLWXHTTP3Socket handleSocketError]` `0x1001c67f4`、`doReceiveDataWithSocket:` `0x1001c8ec4`、`doReceiveEOFWithSocket:` `0x1001c91dc`、`reconnectWithReason:`/`reconnect`/`start` `0x1001c5e28/0x1001c5d74/0x1001c6b2c`、`-[DLWXHTTPSocket closeWithReason:]` `0x1000352a8` NSError 包装、`sessionId` 链 = `DLWMuxConnection.sessionId` ← `server.uuid`）**：

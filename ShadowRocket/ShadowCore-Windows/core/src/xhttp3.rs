@@ -2775,6 +2775,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut uni_role: HashMap<StreamId, u64> = HashMap::new();
         let mut reqs: HashMap<StreamId, SrvReqSt> = HashMap::new();
         let mut get_sid: Option<StreamId> = None;
+        // Lossless echo backlog — `send_stream.write` returns `Blocked`
+        // once the stream's send window is spent; the remainder retries
+        // every loop iteration instead of dropping bytes.
+        let mut echo_q: HashMap<StreamId, Vec<u8>> = HashMap::new();
         let mut dec = h3::qpack::Decoder::new();
         let mut npkts = 0u64;
         let deadline = Instant::now() + Duration::from_secs(90);
@@ -2930,7 +2934,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         let _ = tx.send(SrvMsg::Data(sid, d.clone(), fin && r.data_rem == 0));
                         if echo {
                             let resp = h3::frame(h3::FRAME_DATA, &d);
-                            let _ = c.send_stream(sid).write(&resp);
+                            echo_q.entry(sid).or_default().extend_from_slice(&resp);
                         }
                         continue;
                     }
@@ -2976,6 +2980,19 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     let _ = c.send_stream(gsid).write(&f);
                 }
             }
+            // Drain echo backlogs — partial writes keep the remainder.
+            for (sid, buf) in echo_q.iter_mut() {
+                while !buf.is_empty() {
+                    match c.send_stream(*sid).write(&buf[..]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.drain(..n);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            echo_q.retain(|_, buf| !buf.is_empty());
             // Flush transmits — `poll_transmit` appends to `buf`, so it
             // must be drained/cleared between iterations (debug quinn
             // panics on a nonempty buf otherwise).
@@ -3176,5 +3193,52 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 Err(e) => panic!("read: {e}"),
             }
         }
+    }
+
+    /// Perf leg (`--ignored`): 8 MiB up then 8 MiB echoed down through
+    /// the stream-one dialect on a live QUIC+H3 peer (echo mode).
+    #[test]
+    #[ignore]
+    fn perf_stream_one_throughput() {
+        const TOTAL: usize = 8 * 1024 * 1024;
+        let (port, rx, _gtx) = spawn_server(true, 200);
+        let s = srv(port, "stream-one");
+        let sess = XhttpSession::connect(&s).unwrap();
+
+        let t0 = Instant::now();
+        let mut member = sess.open().unwrap();
+        let mut wr = member.dup().unwrap();
+        // Wait for the request HEADERS to reach the peer so the timer
+        // measures the body exchange, not the QUIC handshake.
+        let _ = wait_msg(&rx, Duration::from_secs(15));
+        // `wr` rides back out of the thread — a member-stream Drop
+        // closes the shared member, so it must outlive the read loop.
+        let writer = std::thread::spawn(move || {
+            let buf = vec![0xefu8; 32 * 1024];
+            let mut sent = 0usize;
+            while sent < TOTAL {
+                wr.write_all(&buf).unwrap();
+                sent += buf.len();
+            }
+            (sent, wr)
+        });
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut got = 0usize;
+        while got < TOTAL {
+            let n = member.read(&mut buf).unwrap();
+            assert!(n > 0, "member eof at {got}");
+            assert!(buf[..n].iter().all(|&b| b == 0xef), "corrupt echo at {got}");
+            got += n;
+        }
+        let (sent, _wr) = writer.join().unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "xhttp h3 perf [stream-one]: {} up + {} down in {:.2}s = {:.2} MB/s",
+            sent,
+            got,
+            secs,
+            (sent + got) as f64 / secs / 1e6
+        );
+        sess.kill("test teardown");
     }
 }
