@@ -246,7 +246,8 @@ fn main() {
                 }
             }
             (!upstreams.is_empty()).then(|| {
-                let mut resolver = dns_tunnel::Resolver::new(upstreams);
+                let mut resolver = dns_tunnel::Resolver::new(upstreams)
+                    .with_dns_direct_system(cfg.dns_direct_system);
                 // `ipv6-pober-server` → `DLWDNSIPv6Probe`; the probe runs at
                 // construction the way `updateIPv6Preference` does on the
                 // binary's config load.

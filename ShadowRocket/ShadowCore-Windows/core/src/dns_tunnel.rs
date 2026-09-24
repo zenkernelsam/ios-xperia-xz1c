@@ -205,6 +205,20 @@ pub struct ResolveOptions {
     /// `proxyDNSServers` when no pool is named; name-hosted stream servers
     /// are skipped under it (the proxy resolves names itself).
     pub proxy: bool,
+    /// Options `0x01` — the shared context is not read: the query always
+    /// re-asks (the binary's `(options & 1) == 0` gate on
+    /// `resultForDomain:expired:stale:`).
+    pub force_renew: bool,
+    /// Options `0x04` — the `resolve:` tail names `["$direct"]` when a
+    /// direct pool exists, whatever the domain's route is.
+    pub direct: bool,
+    /// Options `0x20` — `["$direct"]` (and `system` under
+    /// `dns-direct-system`) only when the domain's routing rule is direct.
+    pub rule_direct: bool,
+    /// Options `0x80` — the resolve names `["system"]` outright; under
+    /// `queryWithHost:` it also supplies the default `["system"]` list when
+    /// none was given.
+    pub force_system: bool,
     /// `allowPrivateIp` — reserved answers from plain servers are accepted for
     /// non-local names (the rule-manager flag `isAllowedPrivateIp` reads).
     pub allow_private_ip: bool,
@@ -221,6 +235,10 @@ impl Default for ResolveOptions {
             ech_only: false,
             mdns: false,
             proxy: false,
+            force_renew: false,
+            direct: false,
+            rule_direct: false,
+            force_system: false,
             allow_private_ip: false,
         }
     }
@@ -377,6 +395,9 @@ pub struct Resolver {
     /// `DLWDNSTunnel.preferIPv6` — derived by `updateIPv6Preference`; a caller
     /// that does not name a preference reads it through `default_options`.
     pub prefer_ipv6: bool,
+    /// `DLWRuleManager.isDNSDirectSystem` — the `dns-direct-system` config:
+    /// the `resolve:` tail names `["system"]` when no pool was chosen.
+    pub dns_direct_system: bool,
     /// `DLWDNSIPv6Probe` — the probe machine (cache, in-flight, generation).
     pub probe: Ipv6Probe,
 }
@@ -413,6 +434,7 @@ impl Resolver {
             tunnel_supports_ipv6: true,
             ipv6_enabled: false,
             prefer_ipv6: false,
+            dns_direct_system: false,
             probe: Ipv6Probe::new(),
         }
     }
@@ -423,6 +445,12 @@ impl Resolver {
     pub fn with_ipv6_probe_server(mut self, host: impl Into<String>) -> Resolver {
         let host = host.into();
         self.probe.host = (!host.is_empty()).then_some(host);
+        self
+    }
+
+    /// `dns-direct-system` — `DLWRuleManager.isDNSDirectSystem`.
+    pub fn with_dns_direct_system(mut self, on: bool) -> Resolver {
+        self.dns_direct_system = on;
         self
     }
 
@@ -606,7 +634,7 @@ impl Resolver {
         opts: &ResolveOptions,
         now: u64,
     ) -> Result<DnsResult, String> {
-        self.resolve_routed(host, None, opts, now)
+        self.resolve_routed(host, None, None, opts, now)
     }
 
     /// `queryWithHost:servers:cacheKey:options:` — the dispatch the packet
@@ -626,7 +654,61 @@ impl Resolver {
         opts: &ResolveOptions,
         now: u64,
     ) -> Result<DnsResult, String> {
-        self.resolve_routed(host, Some(servers), opts, now)
+        self.resolve_routed(host, Some(servers), None, opts, now)
+    }
+
+    /// The same dispatch with the `cacheKey:` argument — a rule-supplied
+    /// cache namespace; `hostKey` is `cacheKey` verbatim when present and
+    /// the lowercased host otherwise.
+    pub fn resolve_query(
+        &mut self,
+        host: &str,
+        servers: &[&str],
+        cache_key: Option<&str>,
+        opts: &ResolveOptions,
+        now: u64,
+    ) -> Result<DnsResult, String> {
+        self.resolve_routed(host, Some(servers), cache_key, opts, now)
+    }
+
+    /// `resolve:options:`'s tail — the pool-name selection the plain
+    /// lookup drives when no rule supplied a list. `domain_direct` is the
+    /// caller's `routingRuleOfDomain(host).isDomainDirect` answer; a rule
+    /// layer that has none passes `false`, the default-rule outcome.
+    ///
+    /// `0x80` ⇒ `["system"]`; a direct pool under `0x04`, or `0x20` with a
+    /// direct domain ⇒ `["$direct"]`; `dns-direct-system` ⇒ `["system"]`
+    /// (`0x04` keeps it, `0x20` gates it on the domain, neither takes it);
+    /// anything else ⇒ an empty list, which inside `queryWithHost:` is the
+    /// `0x18` proxy arm or type-0.
+    pub fn resolve_auto(
+        &mut self,
+        host: &str,
+        domain_direct: bool,
+        opts: &ResolveOptions,
+        now: u64,
+    ) -> Result<DnsResult, String> {
+        let name: Option<&'static str> = if opts.force_system {
+            Some("system")
+        } else if !self.upstreams.servers_of(Pool::Direct).is_empty()
+            && (opts.direct || (opts.rule_direct && domain_direct))
+        {
+            Some("$direct")
+        } else if self.dns_direct_system {
+            if opts.direct {
+                Some("system")
+            } else if opts.rule_direct {
+                domain_direct.then_some("system")
+            } else {
+                Some("system")
+            }
+        } else {
+            None
+        };
+        match name {
+            Some(n) => self.resolve_routed(host, Some(&[n]), None, opts, now),
+            None => self.resolve_routed(host, Some(&[]), None, opts, now),
+        }
     }
 
     /// The `servers:` walk — each name appends its targets in list order;
@@ -663,6 +745,7 @@ impl Resolver {
         &mut self,
         host: &str,
         servers: Option<&[&str]>,
+        cache_key: Option<&str>,
         opts: &ResolveOptions,
         now: u64,
     ) -> Result<DnsResult, String> {
@@ -684,15 +767,28 @@ impl Resolver {
         if is_local_fqdn(host) {
             return resolve_local(host, now);
         }
-        let key = host.to_ascii_lowercase();
+        // `hostKey` — `cacheKey` verbatim when a rule supplied one, the
+        // lowercased host otherwise.
+        let key = match cache_key {
+            Some(k) => k.to_string(),
+            None => host.to_ascii_lowercase(),
+        };
         // `resultForDomain:expired:stale:` — a fresh entry answers; an expired
         // one is kept as the timeout's merge candidate and still refreshed.
+        // Options `0x01` skips the read entirely. Options `0x40` on a fresh
+        // hit without `ech` still refreshes — the binary serves the hit and
+        // re-asks in the background; the sync fold re-asks first and serves
+        // what comes back (the same cache outcome, fresh data).
         let mut prior: Option<DnsResult> = None;
-        if let Some(hit) = self.context.get(&key) {
-            if hit.expire > now {
-                return Ok(hit.clone());
+        if !opts.force_renew {
+            if let Some(hit) = self.context.get(&key) {
+                if hit.expire > now {
+                    if !(opts.supports_https && !hit.has_ech()) {
+                        return Ok(hit.clone());
+                    }
+                }
+                prior = Some(hit.clone());
             }
-            prior = Some(hit.clone());
         }
         // `testIPv6Enabled` re-fire, folded: the binary's probe is driven by
         // interface events; here a want-AAAA query that finds the 30s verdict
@@ -3475,5 +3571,138 @@ mod tests {
             assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 60)));
         }
         handle.join().expect("stub");
+    }
+    /// Options `0x01` — a cached answer is not read; the query re-asks.
+    #[test]
+    fn force_renew_skips_the_cache_read() {
+        let (at, handle) = stub(2, 0, [93, 184, 216, 61], 60);
+        let mut r = resolver(at);
+        let opts = ResolveOptions::default();
+        r.resolve("named.test", &opts, 0).expect("first resolve");
+        let renew = ResolveOptions {
+            force_renew: true,
+            ..Default::default()
+        };
+        let result = r.resolve("named.test", &renew, 1).expect("renewed");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 61)));
+        handle.join().expect("stub answered twice");
+    }
+
+    /// A fresh cache hit without `ech` under `0x40` still refreshes — the
+    /// binary serves the hit and re-asks in the background; the fold
+    /// re-asks and serves what comes back.
+    #[test]
+    fn an_https_query_refreshes_a_hit_without_ech() {
+        let (at, seen, handle) = family_stub(2, [93, 184, 216, 62], V6_PUBLIC);
+        let mut r = resolver(at);
+        r.resolve("named.test", &ResolveOptions::default(), 0)
+            .expect("seed the cache");
+        let https = ResolveOptions {
+            supports_https: true,
+            ..Default::default()
+        };
+        let result = r.resolve("named.test", &https, 1).expect("refresh");
+        assert!(result.has_ech(), "the refresh brought the ech");
+        assert_eq!(seen.lock().expect("seen").len(), 2, "re-asked");
+        handle.join().expect("stub");
+    }
+
+    /// `cacheKey` — a rule-supplied namespace: the same host under two keys
+    /// is two entries; two hosts under one key share an entry.
+    #[test]
+    fn the_cache_key_namespaces_the_entry() {
+        let (at, handle) = stub(2, 0, [93, 184, 216, 63], 60);
+        let mut r = resolver(at);
+        let opts = ResolveOptions::default();
+        r.resolve_query("named.test", &["system"], Some("key-a"), &opts, 0)
+            .expect("first");
+        // A different key on the same host re-asks.
+        r.resolve_query("named.test", &["system"], Some("key-b"), &opts, 0)
+            .expect("second key");
+        // The same key on a different host is the same entry — served
+        // without another send.
+        let result = r
+            .resolve_query("other.test", &["system"], Some("key-a"), &opts, 0)
+            .expect("shared key");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 63)));
+        handle.join().expect("stub answered exactly twice");
+    }
+
+    /// `resolve:`'s tail — `0x80` names `system` outright.
+    #[test]
+    fn force_system_names_the_system_pool() {
+        let (sys_at, sys_h) = stub(1, 0, [93, 184, 216, 64], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(sys_at));
+        ups.push(Pool::Direct, DnsServer::udp("127.0.0.1:1".parse().unwrap()));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let opts = ResolveOptions {
+            force_system: true,
+            ..Default::default()
+        };
+        let result = r
+            .resolve_auto("named.test", false, &opts, 0)
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 64)));
+        sys_h.join().expect("system stub");
+    }
+
+    /// `0x04` with a direct pool names `$direct` whatever the domain's
+    /// route is; `0x20` names it only for a direct domain.
+    #[test]
+    fn the_direct_bits_name_the_direct_pool() {
+        let (dir_at, dir_h) = stub(2, 0, [93, 184, 216, 65], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::Direct, DnsServer::udp(dir_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let direct = ResolveOptions {
+            direct: true,
+            ..Default::default()
+        };
+        let result = r
+            .resolve_auto("named.test", false, &direct, 0)
+            .expect("0x04 resolves over the direct pool");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 65)));
+        let ruled = ResolveOptions {
+            rule_direct: true,
+            ..Default::default()
+        };
+        let result = r
+            .resolve_auto("two.test", true, &ruled, 0)
+            .expect("0x20 with a direct domain");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 65)));
+        // A proxied domain under 0x20 does not take the direct pool.
+        let err = r.resolve_auto("three.test", false, &ruled, 0);
+        assert!(err.is_err(), "0x20 with a proxied domain names nothing");
+        dir_h.join().expect("direct stub");
+    }
+
+    /// `dns-direct-system` — the tail names `system`; `0x20` gates it on
+    /// the domain's route.
+    #[test]
+    fn dns_direct_system_names_system_and_the_rule_bit_gates_it() {
+        let (sys_at, sys_h) = stub(2, 0, [93, 184, 216, 66], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(sys_at));
+        let mut r = Resolver::new(ups)
+            .with_dns_direct_system(true)
+            .with_timeout(Duration::from_millis(150));
+        let result = r
+            .resolve_auto("named.test", false, &ResolveOptions::default(), 0)
+            .expect("system named by default");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 66)));
+        let ruled = ResolveOptions {
+            rule_direct: true,
+            ..Default::default()
+        };
+        // A proxied domain under 0x20 falls through to the empty list.
+        let err = r.resolve_auto("three.test", false, &ruled, 0);
+        assert!(err.is_err(), "0x20 with a proxied domain names nothing");
+        // A direct domain under 0x20 still names system.
+        let result = r
+            .resolve_auto("two.test", true, &ruled, 0)
+            .expect("0x20 with a direct domain");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 66)));
+        sys_h.join().expect("system stub");
     }
 }

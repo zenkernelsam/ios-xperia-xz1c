@@ -1855,3 +1855,44 @@ answers from a unicast socket (the responder's-address contract).
 - `cargo fmt` clean.
 - Portability: linux-gnu ✓ aarch64-musl ✓ darwin ✓ android ✓ (OHOS
   toolchain absent; all changes are std-only).
+
+## A52 — resolve: options bit-map + cacheKey + resolve_auto tail (committed)
+
+The `resolve:options:` + `queryWithHost:` option word fully decoded from
+the corpus and folded into `ResolveOptions`:
+
+- `0x01` → `force_renew`: `(options & 1) == 0` gates the
+  `resultForDomain:expired:stale:` read — set ⇒ the shared context is not
+  consulted.
+- `0x02` → `prefer_ipv6` (already fielded): result-level family
+  preference (`supportsIPv6 & (options>>1) | preferIPv6` in the isIP arm).
+- `0x04` → `direct`: `resolve:` tail names `["$direct"]` when a direct
+  pool exists, regardless of the domain's route.
+- `0x08`/`0x10`/`0x40` → `supports_ipv6`-probe/`proxy`/`supports_https`
+  (A47–A51).
+- `0x20` → `rule_direct`: `$direct` (and `system` under
+  `dns-direct-system`) only when `routingRuleOfDomain.isDomainDirect`.
+- `0x40` on a fresh cache hit without `ech` still refreshes — the binary
+  serves the hit and re-asks in background; the sync fold re-asks and
+  serves what comes back.
+- `0x80` → `force_system`: `["system"]` outright + the `v10 < 0`
+  default-server arm.
+- `cacheKey:` → `resolve_query(host, servers, Some(key), …)` —
+  `hostKey = cacheKey` verbatim, else the lowercased host.
+- `isDNSDirectSystem` → `dns-direct-system` config key →
+  `Resolver.dns_direct_system`; `resolve_auto(host, domain_direct, opts)`
+  is the tail's `["system"]`/`["$direct"]`/empty-list selection (empty ⇒
+  the `0x18` proxy arm inside `queryWithHost:`).
+
+### Tests — 6 new legs
+
+force-renew re-asks a cached name; fresh-noECH hit under `0x40` re-asks;
+`cacheKey` namespaces entries (same host×2 keys = 2 sends, shared key =
+served); `0x80`→system; `0x04`→$direct, `0x20`+direct-domain→$direct,
+`0x20`+proxied-domain→empty; `dns-direct-system`→system with `0x20`
+gating it on the domain.
+
+- `cargo test dns_tunnel` → **64 passed / 0 failed / 7 ignored** (exit 0).
+- Full suite → **958 passed / 0 failed / 146 ignored** (exit 0, 40.89s).
+- `cargo fmt` clean.
+- Portability unchanged — all new code is std-only control flow.

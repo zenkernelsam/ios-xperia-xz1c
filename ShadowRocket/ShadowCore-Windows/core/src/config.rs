@@ -112,6 +112,10 @@ pub struct Config {
     /// it the probe answers disabled and want-AAAA queries degrade to IP4P.
     #[serde(default)]
     pub ipv6_pober_server: Option<String>,
+    /// `dns-direct-system` — `DLWRuleManager.isDNSDirectSystem`: the
+    /// `resolve:` tail names the `system` pool when nothing else chose one.
+    #[serde(default)]
+    pub dns_direct_system: bool,
     /// Explicit path to the country database (`GeoLite2-Country.mmdb` in the
     /// original, found beside the rules). Overrides the rules-dir lookup.
     #[serde(default)]
@@ -144,6 +148,7 @@ impl Default for Config {
             fallback_dns_server: Vec::new(),
             proxy_dns_server: Vec::new(),
             ipv6_pober_server: None,
+            dns_direct_system: false,
             geoip_mmdb: None,
             asn_mmdb: None,
             control_key: None,
@@ -237,6 +242,8 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                 .extend(v.split(',').map(|s| s.trim().to_string())),
             // `ipv6-pober-server` — the IPv6 probe's resolve+connect host.
             "ipv6_pober_server" => cfg.ipv6_pober_server = Some(v.trim().to_string()),
+            // `dns-direct-system` — `isDNSDirectSystem`, `true` or absent.
+            "dns_direct_system" => cfg.dns_direct_system = v.trim() == "true",
             // The 32-byte control-channel key, 64 hex characters — the
             // app-group `NetworkDataEncryptionKey` provisioned directly.
             "control_key" => cfg.control_key = Some(v.trim().to_string()),
@@ -601,6 +608,7 @@ mod tests {
             fallback_dns_server: Vec::new(),
             proxy_dns_server: Vec::new(),
             ipv6_pober_server: None,
+            dns_direct_system: false,
             geoip_mmdb: None,
             asn_mmdb: None,
             control_key: None,
