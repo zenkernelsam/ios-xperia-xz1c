@@ -1727,3 +1727,45 @@ guard, `default_options` preference.
 - `cargo fmt` clean. One unrelated `tls::shutdown_write` flake observed
   mid-suite (timing window; green solo and on re-run) — pre-existing, not
   A48.
+
+## A49 — dnsSockets pool (committed)
+
+`DLWDNSTunnel.dnsSockets` folded into `Resolver::sockets`:
+`HashMap<String, Pooled>` keyed by the configured upstream address (the
+binary's server `uuid` role). `Pooled` variants mirror the socket classes
+`createSocketWithServer:` picks: `Udp{sock, fallback}` (PlainSocket + its
+lazy `DLWDotSocket` fallback stream on the socket), `Tcp`/`Tls` (DotSocket
+clear/TLS arms), `Doq` (one QUIC conn, streams per query — replaces the
+per-query connect), `Dnscrypt` (certificate/session persistence, the map
+folded in). DoH: `http/1.1` sockets pool and re-POST; an h2 session is
+per-exchange state so its socket stays fresh — the binary holds the h2
+session on the socket; the sync fold keeps the transport contract without
+an h2 session object (documented divergence).
+
+`dial_pooled` = `createSocketWithServer:` (class selection); `exchange_pooled`
+= `writeTo:` on a held socket with the `dnsSocketDidClose:` fold: a failed
+exchange evicts the socket and redials once in place (`upgrade`); a second
+failure leaves it out of `dnsSockets` so a dead transport cannot poison
+later queries. `exchange_udp_fallback` keeps the fallback TCP stream on the
+UDP entry across queries — the `writeFallbackDNSData:` transport the binary
+lazily creates. Response-id check and TC→TCP retry preserved byte-for-byte;
+send-failure fallback on the packet path unchanged.
+
+Fix mid-implementation: dispatch order — `is_doh3()` implies `is_doh()`, so
+h3:// upstreams must reach the DoQ pool before the TCP-DoH arm (was 10061).
+
+### Tests — 4 new legs (48 dns_tunnel total)
+
+`tcp_pool_stub`/`tcp_silent_stub` accept-loop fixtures with connection+query
+counters: pooled socket reuse across resolves (1 conn / 2 queries),
+keepAlive reconnect after peer close (evict→redial, 2 conns), failed-socket
+stays out (4 conns for A+AAAA × dial+redial; `sockets` empty after failure),
+UDP lazy fallback stream kept on the socket (1 TCP conn serving 2 TC-fallback
+queries — TCP bound on the UDP stub's port, as the binary dials the same
+upstream address).
+
+- `cargo test dns_tunnel` → **48 passed / 0 failed / 7 ignored** (exit 0).
+- Full suite → **938 passed / 0 failed / 146 ignored** (exit 0, 40.14s).
+- `cargo fmt` clean. One unrelated `xhttp3::live_packet_up_get_and_post`
+  flake mid-suite (peer-msg timeout under parallel load; green solo and on
+  full re-run) — pre-existing QUIC timing, not A49.

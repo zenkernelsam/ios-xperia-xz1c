@@ -307,16 +307,39 @@ impl Ipv6Probe {
     }
 }
 
+/// `dnsSockets[key]` — the live socket per upstream. The binary keys the
+/// dictionary by server `uuid`; the configured address is the stable key
+/// here. A pooled socket outlives one query the way `keepAlive` sockets do;
+/// a failed exchange evicts it and one reconnect is tried — `upgrade`'s
+/// fold. `Udp` carries its lazy TCP fallback on the socket, the way
+/// `DLWDNSPlainSocket` lazily creates a `DLWDotSocket`.
+enum Pooled {
+    Udp {
+        sock: UdpSocket,
+        /// The lazy `writeFallbackDNSData:` transport — a TCP stream the
+        /// socket keeps once a TC answer or send failure creates it.
+        fallback: Option<TcpStream>,
+    },
+    /// `DLWDotSocket` cleartext arm.
+    Tcp(TcpStream),
+    /// `DLWDotSocket` TLS arm, and `DLWDohSocket` when the negotiated ALPN
+    /// was `http/1.1` — h2 sessions are per-exchange state and stay fresh.
+    Tls(tls::TlsStream),
+    /// `DLWDoqSocket` — one QUIC connection, streams per query.
+    Doq(crate::doq::Socket),
+    /// `DLWDNSCryptSocket` — certificate and session keys outlive a query.
+    Dnscrypt(crate::dnscrypt::Socket),
+}
+
 /// A resolver: the pools it may ask, the shared `DLWDNSContext` result cache,
 /// the wire-id counter `DLWDNSQuery` draws from, and per-upstream socket state.
 pub struct Resolver {
     upstreams: Upstreams,
     /// `DLWDNSContext.cacheMap` — merged results keyed by `cacheKey || host`.
     context: HashMap<String, DnsResult>,
-    /// One `DLWDNSCryptSocket` per `sdns://` upstream — the certificate and
-    /// session keys outlive a single exchange, so the socket is kept across
-    /// queries by the address it was configured with.
-    dnscrypt: HashMap<String, crate::dnscrypt::Socket>,
+    /// `dnsSockets` — one live socket per upstream address, reused across
+    /// queries and re-dialed in place on failure.
+    sockets: HashMap<String, Pooled>,
     /// `dword_100801528` — the id counter stepping +2 per query; a host
     /// query's `queryId` is `counter+1` (odd) and `otherId` `counter+2` (even).
     query_counter: u16,
@@ -362,7 +385,7 @@ impl Resolver {
         Resolver {
             upstreams,
             context: HashMap::new(),
-            dnscrypt: HashMap::new(),
+            sockets: HashMap::new(),
             query_counter: 0,
             fake_ip: None,
             timeout: Duration::from_secs(5),
@@ -936,26 +959,13 @@ impl Resolver {
         query: &[u8],
         id: u16,
     ) -> Result<Vec<u8>, String> {
-        let answer = if server.is_tcp() {
-            self.exchange_stream(server, query, false)
-        } else if server.is_dot() {
-            self.exchange_stream(server, query, true)
-        } else if server.is_doh3() || server.is_doq() {
-            // `createSocketWithServer:` — isDoH3 and isDoQ both land on
-            // `DLWDoqSocket`; the socket's own `0x40` flag picks the dialect.
-            self.exchange_doq(server, query)
-        } else if server.is_dnscrypt() {
-            // `isDNSCrypt` lands on `DLWDNSCryptSocket`.
-            self.exchange_dnscrypt(server, query)
-        } else if server.is_doh() {
+        let answer = if server.is_doh() && !server.is_doh3() {
             self.exchange_doh(server, query)
         } else {
-            match server.kind {
-                Kind::Udp => self.exchange_udp(server, query),
-                other => Err(io::Error::other(format!(
-                    "dns transport {other:?} is not implemented"
-                ))),
-            }
+            // `createSocketWithServer:` — every other transport lands on its
+            // pooled socket: isTCP/isDoT → DotSocket, isDoH3/isDoQ →
+            // DoqSocket, isDNSCrypt → DNSCryptSocket, else → PlainSocket.
+            self.exchange_pooled(server, query)
         }
         .map_err(|e| e.to_string())?;
         // A response that does not carry the question's id is not an answer to
@@ -986,16 +996,20 @@ impl Resolver {
     }
 
     /// `writeFallbackDNSData:` — the framed TCP re-send of a wire id with the
-    /// same id check the first send got.
+    /// same id check the first send got. For a UDP server the stream is the
+    /// plain socket's lazily created fallback transport.
     fn exchange_stream_raw(
         &mut self,
         server: &DnsServer,
         query: &[u8],
         id: u16,
     ) -> Result<Vec<u8>, String> {
-        let answer = self
-            .exchange_stream(server, query, false)
-            .map_err(|e| e.to_string())?;
+        let answer = if server.kind == Kind::Udp {
+            self.exchange_udp_fallback(server, query)
+        } else {
+            self.exchange_pooled(server, query)
+        }
+        .map_err(|e| e.to_string())?;
         let got = u16::from_be_bytes([answer[0], answer[1]]);
         if got != id {
             return Err(format!(
@@ -1029,60 +1043,117 @@ impl Resolver {
             .ok_or_else(|| format!("{} resolved to nothing", server.host))
     }
 
-    /// One UDP exchange against `server`.
-    fn exchange_udp(&self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+    /// `createSocketWithServer:keepAlive:` — dial the socket class the server
+    /// claims, for `dnsSockets[key]` to hold. Every pooled server is the
+    /// keep-alive kind here (configured pools); ad-hoc dispatch is the
+    /// fallback transport the UDP entry carries.
+    fn dial_pooled(&mut self, server: &DnsServer) -> io::Result<Pooled> {
+        if server.is_dnscrypt() {
+            return crate::dnscrypt::Socket::connect(server, self.timeout)
+                .map(Pooled::Dnscrypt)
+                .map_err(io::Error::from);
+        }
         let addr = self.socket_addr(server).map_err(io::Error::other)?;
-        exchange_udp_addr(addr, query, self.timeout)
-    }
-
-    /// `writeSocketData:`/`parseDotBuffer:` over one connection: `u16be` length,
-    /// then the message, and the same frame read back. `use_tls` wraps the
-    /// socket in TLS with the server's peer name and ALPN `dot` - the
-    /// `tlsSettingsForTcpSocket:` contract - and `#skip-cert-verify` maps to
-    /// the insecure verifier it names.
-    fn exchange_stream(
-        &self,
-        server: &DnsServer,
-        query: &[u8],
-        use_tls: bool,
-    ) -> io::Result<Vec<u8>> {
-        let addr = self.socket_addr(server).map_err(io::Error::other)?;
-        let sock = TcpStream::connect_timeout(&addr, self.timeout)?;
-        sock.set_read_timeout(Some(self.timeout))?;
-        sock.set_write_timeout(Some(self.timeout))?;
-        let mut framed = Vec::with_capacity(query.len() + 2);
-        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
-        framed.extend_from_slice(query);
-        if use_tls {
+        if server.is_doh3() || server.is_doq() {
+            return crate::doq::Socket::connect(server, addr, self.roots.clone(), self.timeout)
+                .map(Pooled::Doq);
+        }
+        if server.is_dot() {
+            let sock = dial_tcp(addr, self.timeout)?;
             let roots = self
                 .roots
                 .clone()
                 .unwrap_or_else(|| Arc::new(rustls::RootCertStore::empty()));
-            let mut tls = tls::connect_with(
+            let tls = tls::connect_with(
                 sock,
                 server.peer(),
                 roots,
                 &[b"dot".to_vec()],
                 server.skip_cert_verify(),
             )?;
-            tls.write_all(&framed)?;
-            tls.flush()?;
-            read_frame(&mut tls)
-        } else {
-            let mut sock = sock;
-            sock.write_all(&framed)?;
-            read_frame(&mut sock)
+            return Ok(Pooled::Tls(tls));
+        }
+        if server.is_tcp() {
+            return dial_tcp(addr, self.timeout).map(Pooled::Tcp);
+        }
+        udp_dial(addr, self.timeout).map(|sock| Pooled::Udp {
+            sock,
+            fallback: None,
+        })
+    }
+
+    /// One exchange on the pooled socket — `writeTo:` on a socket the tunnel
+    /// already holds. A failure evicts the socket and redials once in place
+    /// (`dnsSocketDidClose:` → `upgrade`); a second failure leaves it out.
+    fn exchange_pooled(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+        let key = server.address().to_string();
+        if !self.sockets.contains_key(&key) {
+            let pooled = self.dial_pooled(server)?;
+            self.sockets.insert(key.clone(), pooled);
+        }
+        let timeout = self.timeout;
+        match run_pooled(
+            self.sockets.get_mut(&key).expect("pooled"),
+            server,
+            query,
+            timeout,
+        ) {
+            Ok(answer) => Ok(answer),
+            Err(_) => {
+                self.sockets.remove(&key);
+                let mut pooled = self.dial_pooled(server)?;
+                let again = run_pooled(&mut pooled, server, query, timeout);
+                if again.is_ok() {
+                    self.sockets.insert(key, pooled);
+                }
+                again
+            }
         }
     }
 
-    /// `DLWDohSocket`: TLS to the DoH peer with ALPN `["h2", "http/1.1"]`,
-    /// then whichever path the handshake left standing — the h2 session or
-    /// the verbatim HTTP/1.1 POST.
-    fn exchange_doh(&self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+    /// The plain socket's lazy fallback transport — `writeFallbackDNSData:`'s
+    /// TCP stream, kept on the UDP socket once created. A dead stream is
+    /// redialed once, the `upgrade` fold.
+    fn exchange_udp_fallback(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+        let key = server.address().to_string();
+        if !matches!(self.sockets.get(&key), Some(Pooled::Udp { .. })) {
+            let pooled = self.dial_pooled(server)?;
+            self.sockets.insert(key.clone(), pooled);
+        }
         let addr = self.socket_addr(server).map_err(io::Error::other)?;
-        let sock = TcpStream::connect_timeout(&addr, self.timeout)?;
-        sock.set_read_timeout(Some(self.timeout))?;
-        sock.set_write_timeout(Some(self.timeout))?;
+        let timeout = self.timeout;
+        let Pooled::Udp { fallback, .. } = self.sockets.get_mut(&key).expect("udp entry") else {
+            unreachable!()
+        };
+        if fallback.is_none() {
+            *fallback = Some(dial_tcp(addr, timeout)?);
+        }
+        match framed_exchange(fallback.as_mut().expect("fallback"), query) {
+            Ok(answer) => Ok(answer),
+            Err(_) => {
+                *fallback = Some(dial_tcp(addr, timeout)?);
+                framed_exchange(fallback.as_mut().expect("fallback"), query)
+            }
+        }
+    }
+
+    /// `DLWDohSocket`: TLS to the DoH peer with ALPN `["h2", "http/1.1"]`.
+    /// An `http/1.1` socket is pooled and its POST repeats per query; an h2
+    /// session is per-exchange state, so its socket stays fresh (the binary
+    /// holds the session on the socket — the sync fold keeps the transport
+    /// contract without the h2 session object).
+    fn exchange_doh(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+        let key = server.address().to_string();
+        if let Some(Pooled::Tls(tls)) = self.sockets.get_mut(&key) {
+            match doh::exchange(tls, false, server, query) {
+                Ok(answer) => return Ok(answer),
+                Err(_) => {
+                    self.sockets.remove(&key);
+                }
+            }
+        }
+        let addr = self.socket_addr(server).map_err(io::Error::other)?;
+        let sock = dial_tcp(addr, self.timeout)?;
         let roots = self
             .roots
             .clone()
@@ -1095,32 +1166,11 @@ impl Resolver {
             server.skip_cert_verify(),
         )?;
         let h2 = tls.alpn().as_deref() == Some(b"h2");
-        doh::exchange(&mut tls, h2, server, query)
-    }
-
-    /// `DLWDoqSocket`: QUIC to the upstream — ALPN `h3` for `h3://`
-    /// (DoH3) and `doq-i02/doq-i00/doq/dq` for `quic://`/`doq://`, with
-    /// the socket's `0x20` flag keying RFC 9250 framing off the
-    /// negotiated protocol.
-    fn exchange_doq(&self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
-        let addr = self.socket_addr(server).map_err(io::Error::other)?;
-        let mut sock = crate::doq::Socket::connect(server, addr, self.roots.clone(), self.timeout)?;
-        sock.query(query, self.timeout)
-    }
-
-    /// `DLWDNSCryptSocket`: the socket is keyed by the upstream's address so a
-    /// certificate fetched for one query serves the next. The exchange itself
-    /// is one datagram or one framed TCP request, whichever the session picks.
-    fn exchange_dnscrypt(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
-        if !self.dnscrypt.contains_key(server.address()) {
-            let sock = crate::dnscrypt::Socket::connect(server, self.timeout)?;
-            self.dnscrypt.insert(server.address().to_string(), sock);
+        let answer = doh::exchange(&mut tls, h2, server, query)?;
+        if !h2 {
+            self.sockets.insert(key, Pooled::Tls(tls));
         }
-        self.dnscrypt
-            .get_mut(server.address())
-            .expect("inserted")
-            .query(query)
-            .map_err(io::Error::from)
+        Ok(answer)
     }
 }
 
@@ -1392,11 +1442,11 @@ fn query_satisfied(result: &DnsResult, qtype: u16, count: usize, opts: &ResolveO
 }
 
 /// One UDP exchange: send the query, and read until the reply for it arrives.
-///
-/// The socket is connected before it is used, so a reply from anyone else is dropped
-/// by the kernel rather than parsed - an off-path forgery has to guess the port as
-/// well as the query id, and the port is what connecting fixes.
-fn exchange_udp_addr(server: SocketAddr, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+/// `DLWUdpSocket` setup: bound wildcard for the peer's family, timeouts, and
+/// `connect` so a reply from anyone else is dropped by the kernel rather
+/// than parsed — an off-path forgery has to guess the port as well as the
+/// query id, and the port is what connecting fixes.
+fn udp_dial(server: SocketAddr, timeout: Duration) -> io::Result<UdpSocket> {
     let bind: SocketAddr = if server.is_ipv4() {
         "0.0.0.0:0".parse().expect("v4 bind")
     } else {
@@ -1405,21 +1455,24 @@ fn exchange_udp_addr(server: SocketAddr, query: &[u8], timeout: Duration) -> io:
     let sock = UdpSocket::bind(bind)?;
     sock.set_read_timeout(Some(timeout))?;
     sock.set_write_timeout(Some(timeout))?;
-    // `DLWUdpSocket` kill literals: `connect error` on setup, `send error
-    // => %@:%hu, %s` on a datagram write failure, `recv error => %s` on a
-    // read failure (timeouts stay a bare timeout — the binary's EAGAIN arm
-    // is a resume, not a kill).
     sock.connect(server)
         .map_err(|_| io::Error::other("connect error"))?;
-    sock.send(query).map_err(|e| {
-        io::Error::other(format!(
-            "send error => {}:{}, {e}",
-            server.ip(),
-            server.port()
-        ))
-    })?;
+    Ok(sock)
+}
 
+/// One datagram out, the matching one back — `send error => %@:%hu, %s` /
+/// `recv error => %s` are `DLWUdpSocket`'s kill literals (timeouts stay a
+/// bare timeout — the binary's EAGAIN arm is a resume, not a kill). A reply
+/// whose id is not this query's is stray, not fatal.
+fn udp_exchange(sock: &UdpSocket, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    let peer = sock
+        .peer_addr()
+        .unwrap_or_else(|_| "0.0.0.0:0".parse().expect("placeholder"));
+    sock.send(query).map_err(|e| {
+        io::Error::other(format!("send error => {}:{}, {e}", peer.ip(), peer.port()))
+    })?;
     let mut buf = vec![0u8; 4096];
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         let n = match sock.recv(&mut buf) {
             Ok(n) => n,
@@ -1430,8 +1483,51 @@ fn exchange_udp_addr(server: SocketAddr, query: &[u8], timeout: Duration) -> io:
         if n >= 2 && buf[..2] == query[..2] {
             return Ok(buf[..n].to_vec());
         }
-        // Not this query's answer. Keep waiting rather than failing: a stray reply is
-        // not a broken upstream.
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "recv timed out"));
+        }
+        // Not this query's answer. Keep waiting rather than failing: a stray
+        // reply is not a broken upstream.
+    }
+}
+
+/// `DLWDotSocket`'s cleartext dial: connect under the timeout, then the same
+/// timeout on both directions of the stream.
+fn dial_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    let sock = TcpStream::connect_timeout(&addr, timeout)?;
+    sock.set_read_timeout(Some(timeout))?;
+    sock.set_write_timeout(Some(timeout))?;
+    Ok(sock)
+}
+
+/// `writeSocketData:`/`parseDotBuffer:` over a live stream: `u16be` length,
+/// then the message, and the same frame read back.
+fn framed_exchange<S: Read + Write>(s: &mut S, query: &[u8]) -> io::Result<Vec<u8>> {
+    let mut framed = Vec::with_capacity(query.len() + 2);
+    framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    framed.extend_from_slice(query);
+    s.write_all(&framed)?;
+    s.flush()?;
+    read_frame(s)
+}
+
+/// `writeTo:` on a pooled socket — the variant's own exchange shape: a
+/// datagram for the plain socket, a framed message for Dot/TCP and the
+/// lazy UDP fallback, an HTTP/1.1 POST for a pooled DoH socket, a QUIC
+/// stream for DoqSocket, and the session exchange for DNSCrypt.
+fn run_pooled(
+    p: &mut Pooled,
+    server: &DnsServer,
+    query: &[u8],
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    match p {
+        Pooled::Udp { sock, .. } => udp_exchange(sock, query, timeout),
+        Pooled::Tcp(sock) => framed_exchange(sock, query),
+        Pooled::Tls(tls) if server.is_doh() => doh::exchange(tls, false, server, query),
+        Pooled::Tls(tls) => framed_exchange(tls, query),
+        Pooled::Doq(sock) => sock.query(query, timeout),
+        Pooled::Dnscrypt(sock) => sock.query(query).map_err(io::Error::from),
     }
 }
 
@@ -2787,5 +2883,192 @@ mod tests {
         assert!(!r.default_options().prefer_ipv6);
         r.prefer_ipv6 = true;
         assert!(r.default_options().prefer_ipv6);
+    }
+
+    // ---- A49: the dnsSockets pool ----
+
+    /// A counting accept-loop TCP stub: every connection answers framed
+    /// queries until it has served `close_after`, then the connection is
+    /// closed and the listener keeps accepting — the shape a `keepAlive`
+    /// socket sees across a reconnect. `bind` pins the listener's address
+    /// so a test can share a port with a UDP stub.
+    fn tcp_pool_stub(
+        bind: &str,
+        addr: [u8; 4],
+        ttl: u32,
+        close_after: usize,
+    ) -> (
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind(bind).expect("bind");
+        let at = listener.local_addr().expect("addr");
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (conns_in, queries_in) = (conns.clone(), queries.clone());
+        let handle = thread::spawn(move || {
+            while let Ok((mut sock, _)) = listener.accept() {
+                conns_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let queries = queries_in.clone();
+                thread::spawn(move || {
+                    let mut len = [0u8; 2];
+                    let mut served = 0usize;
+                    while served < close_after && sock.read_exact(&mut len).is_ok() {
+                        let mut query = vec![0u8; u16::from_be_bytes(len) as usize];
+                        if sock.read_exact(&mut query).is_err() {
+                            return;
+                        }
+                        queries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut reply = Vec::new();
+                        reply.extend_from_slice(&query[..2]);
+                        reply.extend_from_slice(&0x8180u16.to_be_bytes());
+                        reply.extend_from_slice(&1u16.to_be_bytes());
+                        reply.extend_from_slice(&1u16.to_be_bytes());
+                        reply.extend_from_slice(&[0u8; 4]);
+                        reply.extend_from_slice(&query[12..]);
+                        reply.extend_from_slice(&[0xC0, 0x0C]);
+                        reply.extend_from_slice(&dns::TYPE_A.to_be_bytes());
+                        reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+                        reply.extend_from_slice(&ttl.to_be_bytes());
+                        reply.extend_from_slice(&4u16.to_be_bytes());
+                        reply.extend_from_slice(&addr);
+                        let mut frame = (reply.len() as u16).to_be_bytes().to_vec();
+                        frame.extend_from_slice(&reply);
+                        if sock.write_all(&frame).is_err() {
+                            return;
+                        }
+                        served += 1;
+                    }
+                });
+            }
+        });
+        (at, conns, queries, handle)
+    }
+
+    /// An accept-loop stub that takes the framed query and never answers —
+    /// the dead-socket case `dnsSocketDidClose:` walks.
+    fn tcp_silent_stub() -> (
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let at = listener.local_addr().expect("addr");
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conns_in = conns.clone();
+        let handle = thread::spawn(move || {
+            while let Ok((mut sock, _)) = listener.accept() {
+                conns_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = sock.read(&mut buf) {
+                        if n == 0 {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (at, conns, handle)
+    }
+
+    /// `dnsSockets[key]` outlives a query: a second lookup rides the same
+    /// accepted connection instead of dialing again.
+    #[test]
+    fn a_pooled_tcp_socket_serves_the_next_query() {
+        let (at, conns, queries, _h) =
+            tcp_pool_stub("127.0.0.1:0", [93, 184, 216, 7], 60, usize::MAX);
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!("tcp://{at}")).expect("server"),
+        );
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(2));
+        let opts = ResolveOptions::default();
+        r.resolve("one.test", &opts, 0).expect("first resolve");
+        r.resolve("two.test", &opts, 0).expect("second resolve");
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// `dnsSocketDidClose:` on a `keepAlive` socket: a dead pooled stream is
+    /// evicted and redialed in place (`upgrade`), so the second query lands
+    /// on a fresh connection without the caller seeing the failure.
+    #[test]
+    fn a_dead_pooled_socket_is_replaced_once() {
+        let (at, conns, queries, _h) = tcp_pool_stub("127.0.0.1:0", [93, 184, 216, 8], 60, 1);
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!("tcp://{at}")).expect("server"),
+        );
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(2));
+        let opts = ResolveOptions::default();
+        r.resolve("one.test", &opts, 0).expect("first resolve");
+        // The stub closed the connection after its one answer; the pool
+        // must notice on the next exchange, not hand back a corpse.
+        let response = r.resolve("two.test", &opts, 0).expect("second resolve");
+        assert_eq!(response.ip4, Some(Ipv4Addr::new(93, 184, 216, 8)));
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// `upgrade`'s failure arm: when the redial also fails the socket is not
+    /// reinserted — a broken transport must not poison `dnsSockets` for the
+    /// queries that come after.
+    #[test]
+    fn a_failed_socket_stays_out_of_the_pool() {
+        let (at, conns, _h) = tcp_silent_stub();
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!("tcp://{at}")).expect("server"),
+        );
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let opts = ResolveOptions::default();
+        r.resolve("one.test", &opts, 0)
+            .expect_err("a silent upstream cannot answer");
+        // Each send is evict + one in-place redial, and the fan-out carries
+        // two wire forms (A + AAAA): four accepted connections, and nothing
+        // left behind in the pool for a stale handle to claim.
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(r.sockets.is_empty());
+        r.resolve("two.test", &opts, 0).expect_err("still silent");
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 8);
+        assert!(r.sockets.is_empty());
+    }
+
+    /// `DLWDNSPlainSocket`'s lazy `DLWDotSocket`: the fallback stream the
+    /// first truncated answer creates stays on the UDP socket, so the next
+    /// truncated query rides it instead of connecting again.
+    #[test]
+    fn the_udp_fallback_stream_is_kept_on_the_socket() {
+        let (udp_at, _udp_h) = truncated_stub(2);
+        // TCP shares the port: the fallback transport dials the same
+        // upstream address the datagram went to.
+        let (_tcp_at, conns, queries, _tcp_h) = tcp_pool_stub(
+            &format!("127.0.0.1:{}", udp_at.port()),
+            [93, 184, 216, 9],
+            60,
+            usize::MAX,
+        );
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(udp_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(2));
+        let opts = ResolveOptions::default();
+        r.resolve("one.test", &opts, 0).expect("first resolve");
+        r.resolve("two.test", &opts, 0).expect("second resolve");
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let key = udp_at.to_string();
+        assert!(matches!(
+            r.sockets.get(&key),
+            Some(Pooled::Udp {
+                fallback: Some(_),
+                ..
+            })
+        ));
     }
 }
