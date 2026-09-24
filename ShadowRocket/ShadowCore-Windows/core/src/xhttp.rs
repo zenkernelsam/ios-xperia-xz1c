@@ -85,7 +85,7 @@ impl RangeCfg {
     }
 
     /// `-[DLWXHTTPRangeConfig rand]` — `from + arc4random_uniform(to-from+1)`.
-    fn rand(&self) -> u32 {
+    pub(crate) fn rand(&self) -> u32 {
         let span = self.to - self.from;
         if span == 0 {
             return self.from;
@@ -130,12 +130,12 @@ impl RangeCfg {
 
 #[derive(Clone, Debug)]
 pub(crate) struct XmuxCfg {
-    max_concurrency: RangeCfg,
-    max_connections: RangeCfg,
-    c_max_reuse_times: RangeCfg,
-    h_max_request_times: RangeCfg,
-    h_max_reusable_secs: RangeCfg,
-    h_keep_alive_period: u64,
+    pub max_concurrency: RangeCfg,
+    pub max_connections: RangeCfg,
+    pub c_max_reuse_times: RangeCfg,
+    pub h_max_request_times: RangeCfg,
+    pub h_max_reusable_secs: RangeCfg,
+    pub h_keep_alive_period: u64,
 }
 
 impl Default for XmuxCfg {
@@ -535,6 +535,14 @@ impl XhttpConfig {
         } else {
             self.authority()
         }
+    }
+
+    /// `hasDownloadEndpoint` (0x100147408) — any `download*` knob set.
+    pub fn has_download_endpoint(&self) -> bool {
+        !self.download_target_host.is_empty()
+            || self.download_target_port != 0
+            || !self.download_server_name.is_empty()
+            || !self.download_http_host.is_empty()
     }
 
     /// `isSafeSessionTable:` (0x100145b44) — every byte must be an
@@ -970,7 +978,7 @@ fn apply_padding(cfg: &XhttpConfig, path: &mut String, headers: &mut Vec<(Vec<u8
 }
 
 /// `requestWithMethod:sessionId:sequence:body:grpcHeader:` (0x100034790).
-fn request_with(
+pub(crate) fn request_with(
     cfg: &XhttpConfig,
     _method: &str,
     session_id: Option<&str>,
@@ -1271,36 +1279,45 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct XhttpSession {
-    cfg: Arc<XhttpConfig>,
-    srv: Server,
+    pub(crate) cfg: Arc<XhttpConfig>,
+    pub(crate) srv: Server,
     /// Resolved download dial target — `(host, port)` — when the session
     /// needs a distinct download conn (`isDownloadAddressResolved`
     /// semantics; the resolve runs eagerly here, at session connect,
     /// before any member socket exists — same ordering as
     /// `resolveDownloadAddressIfNeeded` gating `addStream:`).
-    download_addr: Option<(String, u16)>,
-    st: Mutex<SessSt>,
+    pub(crate) download_addr: Option<(String, u16)>,
+    pub(crate) st: Mutex<SessSt>,
 }
 
-struct SessSt {
-    map: HashMap<u32, Arc<Xhttp1Core>>,
-    next_id: u32,
-    dead: Option<String>,
-    idle_since: Option<Instant>,
-    reuse_times: u64,
-    max_reuse: u64,
+/// One member binding — an h1 socket pair or an h2 member stream set.
+pub(crate) enum Member {
+    H1(Arc<Xhttp1Core>),
+    H2(Arc<crate::xhttp2::Xh2Member>),
+}
+
+pub(crate) struct SessSt {
+    /// `map` — member id → member socket/member object.
+    pub map: HashMap<u32, Member>,
+    /// `lmap` + `queueStreamIds` + the member→socket binding, h2 only.
+    pub h2: Option<crate::xhttp2::H2Pool>,
+    pub next_id: u32,
+    pub dead: Option<String>,
+    pub idle_since: Option<Instant>,
+    pub reuse_times: u64,
+    pub max_reuse: u64,
 }
 
 impl XhttpSession {
     /// `sessionWithServer:` — config build + download-address resolution.
     pub fn connect(srv: &Server) -> io::Result<Arc<XhttpSession>> {
         let cfg = XhttpConfig::from_server(srv)?;
-        if cfg.http_version != 1 {
+        if cfg.http_version > 2 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "xhttp httpVersion {} resolves to DLWXHTTP{}Socket — only \
-                     the HTTP/1 dialect (DLWXHTTP1Socket) is implemented",
+                    "xhttp httpVersion {} resolves to DLWXHTTP{}Socket — \
+                     only HTTP/1 + HTTP/2 dialects are implemented",
                     cfg.http_version, cfg.http_version
                 ),
             ));
@@ -1327,11 +1344,12 @@ impl XhttpSession {
             Some((host, port))
         };
         Ok(Arc::new(XhttpSession {
-            cfg: Arc::new(cfg),
+            cfg: Arc::new(cfg.clone()),
             srv: srv.clone(),
             download_addr,
             st: Mutex::new(SessSt {
                 map: HashMap::new(),
+                h2: (cfg.http_version == 2).then(crate::xhttp2::H2Pool::new),
                 next_id: 1,
                 dead: None,
                 idle_since: Some(Instant::now()),
@@ -1341,10 +1359,14 @@ impl XhttpSession {
         }))
     }
 
-    /// `addStream:` → `addResolvedStreamWithId:` — a fresh
-    /// `DLWXHTTP1Socket` per member; `start` failure disconnects the
-    /// member before it ever runs.
-    pub fn open(self: &Arc<Self>) -> io::Result<Xhttp1Member> {
+    /// `addStream:` → `addResolvedStreamWithId:` — h1 spawns a fresh
+    /// `DLWXHTTP1Socket` per member; h2 binds the member to a shared
+    /// `DLWXHTTP2Socket` (queueing it until the transport handshakes).
+    /// `start` failure disconnects the member before it ever runs.
+    pub fn open(self: &Arc<Self>) -> io::Result<Box<dyn Stream>> {
+        if self.cfg.http_version == 2 {
+            return crate::xhttp2::open_member(self);
+        }
         let (wake_rd, wake_wr) = crate::mux_cool::wake_pair()?;
         let (kick_rd, kick_wr) = crate::mux_cool::wake_pair()?;
         let core = {
@@ -1369,21 +1391,36 @@ impl XhttpSession {
                 closed: AtomicBool::new(false),
                 nb: AtomicBool::new(false),
             });
-            st.map.insert(id, core.clone());
+            st.map.insert(id, Member::H1(core.clone()));
             core
         };
         if let Err(e) = xhttp1_start(&core, kick_rd) {
             self.st.lock().unwrap().map.remove(&core.stream_id);
             return Err(e);
         }
-        Ok(Xhttp1Member { core, wake_rd })
+        Ok(Box::new(Xhttp1Member { core, wake_rd }))
     }
 
     /// `closeStreamWithId:` — socket close + map removal.
-    fn close_member(&self, id: u32) {
-        let core = self.st.lock().unwrap().map.remove(&id);
-        if let Some(core) = core {
-            core.shutdown();
+    pub(crate) fn close_member(&self, id: u32) {
+        let (member, sock) = {
+            let mut st = self.st.lock().unwrap();
+            let member = st.map.remove(&id);
+            let sock = match &member {
+                Some(Member::H2(_)) => st.h2.as_mut().and_then(|p| p.sock_of.remove(&id)),
+                _ => None,
+            };
+            (member, sock)
+        };
+        match member {
+            Some(Member::H1(core)) => core.shutdown(),
+            Some(Member::H2(m)) => {
+                m.mark_closed();
+                if let Some(sock) = sock {
+                    sock.close_stream(id);
+                }
+            }
+            None => {}
         }
         let mut st = self.st.lock().unwrap();
         if st.map.is_empty() {
@@ -1392,13 +1429,40 @@ impl XhttpSession {
     }
 
     /// `closeWithReason:` → `muxSessionDidDisconnect:` — session kill.
-    fn kill(&self, reason: &str) {
+    pub(crate) fn kill(&self, reason: &str) {
         let mut st = self.st.lock().unwrap();
         if st.dead.is_none() {
             st.dead = Some(reason.to_string());
         }
-        for (_, core) in st.map.drain() {
-            core.fail(reason);
+        let mut socks = Vec::new();
+        if let Some(p) = st.h2.as_mut() {
+            socks.extend(p.sockets.drain(..));
+            for (_, s) in p.sock_of.drain() {
+                socks.push(s);
+            }
+            p.queued.clear();
+        }
+        for (_, m) in st.map.drain() {
+            match m {
+                Member::H1(c) => c.fail(reason),
+                Member::H2(m) => m.fail(reason),
+            }
+        }
+        drop(st);
+        for s in socks {
+            s.kill();
+        }
+    }
+
+    /// `socketDidDisconnect`-side bookkeeping — drop a dead transport
+    /// from `lmap`; its members were already failed by `kill` (the
+    /// binary routes socket death through `muxSessionDidDisconnect:`,
+    /// which is the session-level kill).
+    pub(crate) fn remove_socket(&self, sock: &crate::xhttp2::Xhttp2Socket) {
+        let mut st = self.st.lock().unwrap();
+        if let Some(p) = st.h2.as_mut() {
+            let want = sock as *const crate::xhttp2::Xhttp2Socket;
+            p.sockets.retain(|s| !std::ptr::eq(Arc::as_ptr(s), want));
         }
     }
 
@@ -1407,7 +1471,16 @@ impl XhttpSession {
     }
     pub fn is_full(&self) -> bool {
         let st = self.st.lock().unwrap();
-        st.reuse_times > st.max_reuse || st.map.len() > 7
+        if st.reuse_times > st.max_reuse {
+            return true;
+        }
+        // `total` — `lmap.count` (transport sockets) for h2/h3,
+        // `map.count` (member sockets) for h1.
+        let total = match &st.h2 {
+            Some(p) => p.sockets.len(),
+            None => st.map.len(),
+        };
+        total > 7
     }
     pub fn stream_count(&self) -> usize {
         self.st.lock().unwrap().map.len()
@@ -1447,7 +1520,7 @@ struct MemberSt {
     err: Option<String>,
 }
 
-struct Xhttp1Core {
+pub(crate) struct Xhttp1Core {
     sess: Arc<XhttpSession>,
     stream_id: u32,
     /// Per-socket request session id (`generateSessionId`).
@@ -1524,7 +1597,7 @@ impl Xhttp1Core {
 /// `packetBodiesForData:` (0x100034b24) — packet-up splits at
 /// `scMaxEachPostBytes.rand` (a 0 rand = 1e6 fallback); other modes
 /// produce a single body; empty data → no packets.
-fn packet_bodies(cfg: &XhttpConfig, data: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn packet_bodies(cfg: &XhttpConfig, data: &[u8]) -> Vec<Vec<u8>> {
     if !cfg.is_packet_up() {
         return vec![data.to_vec()];
     }
@@ -1648,7 +1721,12 @@ fn xhttp1_start(core: &Arc<Xhttp1Core>, kick_rd: std::net::UdpSocket) -> io::Res
 
 /// `connectToAddress:server:withTimeout:` — TCP(+TLS) connect;
 /// `dl_sni` is the download-conn `downloadServerName` override.
-fn dial(srv: &Server, host: &str, port: u16, dl_sni: Option<&str>) -> io::Result<Box<dyn Stream>> {
+pub(crate) fn dial(
+    srv: &Server,
+    host: &str,
+    port: u16,
+    dl_sni: Option<&str>,
+) -> io::Result<Box<dyn Stream>> {
     use std::net::ToSocketAddrs;
     let addr = (host, port)
         .to_socket_addrs()?

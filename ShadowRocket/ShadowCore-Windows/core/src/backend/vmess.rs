@@ -388,8 +388,7 @@ impl Vmess {
         .map_err(invalid)?;
         member.write_all(&head)?;
         Ok(Box::new(
-            VmessStream::new(Box::new(member), keys, self.sec, self.masked(), false)
-                .map_err(invalid)?,
+            VmessStream::new(member, keys, self.sec, self.masked(), false).map_err(invalid)?,
         ))
     }
 
@@ -410,7 +409,7 @@ impl Vmess {
         member.write_all(&head)?;
         member.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
-            stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
+            stream: VmessStream::new(member, keys, self.sec, self.masked(), true)
                 .map_err(invalid)?,
         }))
     }
@@ -739,7 +738,7 @@ impl Backend for Vless {
                 let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target)
                     .map_err(invalid)?;
                 member.write_all(&head)?;
-                return Ok(Box::new(VlessStream::new(Box::new(member))));
+                return Ok(Box::new(VlessStream::new(member)));
             }
             _ => {}
         }
@@ -800,7 +799,7 @@ impl Backend for Vless {
                 member.write_all(&head)?;
                 member.set_nonblocking(true)?;
                 return Ok(Box::new(VlessUdp {
-                    stream: VlessStream::new(Box::new(member)),
+                    stream: VlessStream::new(member),
                     out: Vec::new(),
                     out_off: 0,
                     wire: Vec::new(),

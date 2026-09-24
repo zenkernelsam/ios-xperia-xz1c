@@ -5,9 +5,48 @@ iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1�
 candidate_head: UNSET
 candidate_fingerprint: UNSET
 feedback_seen: R011
-updated_at: 2026-09-23
+updated_at: 2026-09-24
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
+
+## A43b 自主包 — XHTTP h2 方言（`DLWXHTTP2Socket` 全克隆 + 三模式真 TLS+h2 loopback 实证）
+
+**证据链（IDA 逐函数 decompile：`-[DLWXHTTP2Socket start]`/`didHandshake`/`openWithStreamId:`/`openPacket`/`openStream`/`submitDownloadRequestForEntry:`/`submitPacket:`/`submitPayload:`/`writeData:streamId:number:`/provider `send_data_callback`/`tcpSocket:didReadData:`/`tcpSocketDidDisconnect:`/`maybeHandshakeQueueStreams`/`resetDownloadStreamForEntry:`/`startPingTimer`/`isH2HealthyForReuse`/`isAvailable`/`closeWithStreamId:`、`-[DLWXHTTPMapEntry closeStreamId:]`、`-[DLWXHTTPSession socketWithStreamId:]`/`addResolvedStreamWithId:`/`handshakeQueueStreams`/write 派发块 `sub_10005D6FC`）**：
+
+- `httpVersion==2` → `DLWXHTTP2Socket`：一 TCP/TLS 连接承载全部成员的 upload+download h2 流（`lmap` 池化，`socketWithStreamId:` 取首个 `isAvailable`）；`hasDownloadEndpoint && !stream-one` 时分裂出 download-side 子连接，`setMap:` 共享 entry map。
+- `didHandshake`：preface + SETTINGS（ENABLE_PUSH=0/MAX_CONCURRENT=0x7fffffff/INIT_WINDOW=0x400000/MAX_FRAME=0xffffff）+ conn WINDOW_UPDATE 0x400000；30s ping 定时器（ingress 闲 ≥24s 发 ping，30s 未答杀 socket `"xhttp h2 session <%@> ping timeout"`）。
+- 成员开流：entry + `generateSessionId`；packet-up/stream-up 先在 download conn 发 GET END_STREAM（`:authority=downloadAuthority`，`sessionId=uuid`），stream-up/stream-one 再发 POST（stream-one 不带 sessionId/seq 且 `downloadId=uploadId`）；`queueStreamIds` 在双 conn `h2Ready` 后经 `handshakeQueueStreams` 开流。
+- 写侧：packet-up `packetBodiesForData:` 每 body 一独立 POST（HEADERS `content-length` + DATA END_STREAM，空 body END_STREAM 挂在 HEADERS）；stream 模式裸 DATA 于 `uploadId`（**无 h1 节拍队列**——h2 专属证据纠正早期计划）。
+- 入站：`:status` 必须恰为 `"200"` 否则断该成员；DATA 仅当 `downloadSide || downloadSocket==nil` 且 `sid==entry.downloadId` 才投递；`closeStreamId:`（downloadId 命中→downloadClosed，packet POST 计数归零且 closing→uploadClosed，uploadId 命中→uploadClosed）；`isClosed`→entry 摘除+成员断连；上传全闭且 downloadId≠uploadId→RST download 流（err 0）。
+- `isAvailable`：`count<maxConcurrency`（共享 map.count）+ `reuseTimes` 上限 + `hMaxReusableSecs`；packet-up 另要求双 conn `isH2HealthyForReuse`（ingress<24s 且无未答 ping）。任何传输死→`muxSessionDidDisconnect:` 全会话死。
+- 0 字节 DATA 不发 WINDOW_UPDATE（0 增量=连接级 PROTOCOL_ERROR，h2mux 同款教训）；HEADERS 块交错/游离 CONTINUATION=PROTOCOL_ERROR 杀 socket（nghttp2 `error_callback2` 等价）。
+
+**Rust 实现**（`core/src/xhttp2.rs` 新增 ~2400 行含测试）：`H2Pool`（lmap+sock_of+queueStreamIds+nextSocketId）、`Xhttp2Socket`（nghttp2 引擎态 `H2St`：bufferList FIFO + sid_member/stream_win/remote_conn_win + hpack Decoder + fbuf 帧走读）、`Xh2Member`/`Xh2MemberStream`（Condvar+唤醒管，握手前写缓冲 `pending` 于开流后按序重放——保 vmess/vless head 不丢）、pump 线程（poller+kick 管+ping 截止）。`xhttp.rs` 侧：`Member` 枚举（H1/H2）+ `SessSt.h2` 池 + `open`/`close_member`/`kill`/`remove_socket`/`total` 派发；vmess.rs `sess.open()` 收 `Box<dyn Stream>`。
+
+**自审修订（实测+复审证据）**：ping outstanding 时 poll 截止取 `timeout_fire`（`min` 会因已过 idle 点退化为 0ms 忙转）；HEADERS 中途新块/游离 CONTINUATION 由静默丢弃改判 PROTOCOL_ERROR；成员 `fail` 的 kill 原因在 `ended` 之前透出（否则读侧只见 EOF 不见原因）。
+
+**验证（全部实测）**：`cargo check` clean（exit 0）；`cargo test xhttp2` **21/0**——纯态引擎（伪头线序/HEADERS+CONTINUATION 分片/sid 分配与注册/窗口封顶续发/0 长 END_STREAM 标记/零流窗停摆/ping 截止/SETTINGS·PING·WINDOW_UPDATE 应用/200 门/下载 sid 投递/uploadCount 耗尽）+ **三条真 TLS+ALPN-h2 loopback 腿**（packet-up GET+独立 POST+DATA、stream-up GET+开放 POST、stream-one 单 POST 双流复用；peer 侧 rustls ServerConnection + 独立 HPACK 解码断言 `:method`/`:authority`/`content-length`/END_STREAM 位序，客户端经 `pinned_roots` 真验链）；全量 `cargo test` **835 passed; 0 failed; 139 ignored**（exit 0）；`cargo fmt` clean。
+
+**已知边界**：`httpVersion==3`（`DLWXHTTP3Socket`/QUIC）仍 `Unsupported` 诚实拒绝——下一包。
+
+## A43 自主包 — XHTTP h1 方言（`DLWXHTTPSession` + `DLWXHTTP1Socket` 全克隆 + VMess/VLESS `obfs=xhttp` 路由接通）
+
+**证据链（IDA 逐函数 decompile：`-[DLWXHTTPConfig initWithServer:]`/`parseOptions:`/`parseHeaders:`/`parsePath:`、`requestWithMethod:sessionId:sequence:body:grpcHeader:`、`applyMetaWithSessionId:…`、`applyUplinkPayload:…`、`applyPaddingToPath:…`、`http1HeaderDataForRequest:…`、`generateSessionId`/`normalizedSessionTable`/`isSafeSessionTable:`/预定义表 dispatch_once、`-[DLWXHTTP1Socket start]`/`didConnectToHost`/`didReadData`/`writeData:`/`maybeDequeueWrite`/`nextScheduledWriteTime`/`packetBodiesForData:`、`resolveDownloadAddressIfNeeded`、`addStream:`/`closeStreamWithId:`/`closeWithReason:`；行为契约存档 `core/artifacts/xhttp_h1_contract.md`）**：
+
+- `obfs=xhttp` → `MuxSessionKind::Xhttp`；VMess/VLESS `dial`/`dial_udp` 经 `sessionForConnection:` 同款复用规则入 `XhttpSession` 池（`SessionPool` 实现，vmess.rs 与 h2_sessions 并列）。
+- `DLWXHTTPConfig`：host 链 `obfsHost|peer|host`；httpVersion 门（tls&(alpn≠1|alpn[0]==h2)→2，rawPublicKey→2，alpn[0]==h3→3，else 1）；mode 0/1/2（packet-up 强制 noGRPCHeader；rawPublicKey 默认 stream-up）；~20 项 options 解析 + 归一化尾（stream 模式 uplink 数据 placement 强制回 auto、session/seq/data 默认键、stream-one 屏蔽 downloadTarget*）。
+- 会话 ID：默认 32 小写 hex；`sessionTable=uuid` → NSUUID v4 大写；命名/字面表须 RFC3986-unreserved 且 `Σ len^k ≥ 2^31+2`（9 张预定义表逐名克隆）。
+- 请求管线：`applyMeta`（obfs 模式按 placement 分发 query/header/cookie/path，非 obfs 纯 path 追加）→ 配置 query 合并 → `applyUplinkPayload`（仅 packet-up；body 原样、header→`X-Data-i`、cookie→`x_data_i`，base64url-nopad 分块 2048–3072/3000–4000）→ `applyPadding`（非 obfs：Referer `https://host/path?x_padding=…`；obfs：按 placement，tokenish 62 字符集 / repeat-x）→ `accept-encoding: identity` + 浏览器 UA + grpc CT。
+- `http1HeaderDataForRequest:` 线序：`{M} {path} HTTP/1.1` → `Host` → `Content-Length`? → `TE: chunked`? → `Connection`? → headers → CRLF。
+- `DLWXHTTP1Socket`：upload conn + download conn 双 TCP（stream-one 单 conn POST chunked）；握手 stream-one 写 chunked POST 头、其余在 download conn 写 GET（`Host: downloadAuthority`、`Connection: close`）；写侧 `scMinPostsIntervalMs`(30ms) 节拍队列 + `scMaxEachPostBytes` 分包（packet-up 每写一完整序列化请求）；入站 llhttp 式响应解析（status/Content-Length/chunked/ trailers），body 字节送成员，解析失败 `closeWithReason "http response parse error"` 杀全会话。
+- 断连语义：download conn 死 = 成员 EOF；upload conn 死仅摘除上传（stream-one 任一 conn 死即成员死）。
+- `downloadTargetHost/Port` 独立下载地址解析（`resolveDownloadAddressIfNeeded`：空 host → 同址换端口；host 相同 → 复用；否则直拨）。
+
+**Rust 实现**（`core/src/xhttp.rs` 新增 ~2400 行含测试）：`XhttpConfig`/`XmuxCfg`/`RangeCfg`、`XhttpRequest` 构建器、`Http1Reader`（Fixed/TillEof/Chunked/Trailers 状态机，`"http response parse error"` 字面量）、`XhttpSession`（成员 map + 复用计数 + idle 计时 + kill）、`Xhttp1Core`/`Xhttp1Member`（Condvar + 唤醒管读侧、写侧节拍队列）、pump 线程（poller 双 conn + kick 管 + 节拍超时）。
+
+**验证（全部实测）**：`cargo check` clean；`cargo test xhttp` **37/0**（含两条真实 loopback 腿——packet-up 双 conn GET/POST 分离 + stream-one 单 conn chunked POST，peer 侧断言 Host/Connection/Content-Length/TE 线序与分块帧）；全量 `cargo test` **814 passed; 0 failed; 139 ignored**（exit 0）；`cargo fmt` clean。commit `2e40a879`。
+
+**已知边界**：httpVersion 2/3 解析为 `DLWXHTTP2Socket`/`DLWXHTTP3Socket` 时 `connect()` 返回 `Unsupported`（诚实拒绝，不静默降级）；h2/h3 xhttp socket 为后续包。
 
 ## A42 自主包 — VMess/VLESS `obfs=h2|grpc`（`DLWHTTP2Session` 多流会话引擎克隆 + Go 独立 peer 五腿实证）
 

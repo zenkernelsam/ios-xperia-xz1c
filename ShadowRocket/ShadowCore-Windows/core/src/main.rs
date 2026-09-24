@@ -47,6 +47,7 @@ mod udp_relay;
 mod vless;
 mod vmess;
 mod xhttp;
+mod xhttp2;
 
 use std::net::TcpListener;
 use std::sync::Arc;
