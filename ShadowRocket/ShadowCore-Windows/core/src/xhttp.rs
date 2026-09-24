@@ -1290,10 +1290,11 @@ pub(crate) struct XhttpSession {
     pub(crate) st: Mutex<SessSt>,
 }
 
-/// One member binding — an h1 socket pair or an h2 member stream set.
+/// One member binding — an h1 socket pair or an h2/h3 member stream set.
 pub(crate) enum Member {
     H1(Arc<Xhttp1Core>),
     H2(Arc<crate::xhttp2::Xh2Member>),
+    H3(Arc<crate::xhttp3::Xh3Member>),
 }
 
 pub(crate) struct SessSt {
@@ -1301,6 +1302,8 @@ pub(crate) struct SessSt {
     pub map: HashMap<u32, Member>,
     /// `lmap` + `queueStreamIds` + the member→socket binding, h2 only.
     pub h2: Option<crate::xhttp2::H2Pool>,
+    /// `lmap` + `queueStreamIds` + the member→socket binding, h3 only.
+    pub h3: Option<crate::xhttp3::H3Pool>,
     pub next_id: u32,
     pub dead: Option<String>,
     pub idle_since: Option<Instant>,
@@ -1312,12 +1315,12 @@ impl XhttpSession {
     /// `sessionWithServer:` — config build + download-address resolution.
     pub fn connect(srv: &Server) -> io::Result<Arc<XhttpSession>> {
         let cfg = XhttpConfig::from_server(srv)?;
-        if cfg.http_version > 2 {
+        if cfg.http_version > 3 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
                     "xhttp httpVersion {} resolves to DLWXHTTP{}Socket — \
-                     only HTTP/1 + HTTP/2 dialects are implemented",
+                     only HTTP/1 + HTTP/2 + HTTP/3 dialects are implemented",
                     cfg.http_version, cfg.http_version
                 ),
             ));
@@ -1350,6 +1353,7 @@ impl XhttpSession {
             st: Mutex::new(SessSt {
                 map: HashMap::new(),
                 h2: (cfg.http_version == 2).then(crate::xhttp2::H2Pool::new),
+                h3: (cfg.http_version == 3).then(crate::xhttp3::H3Pool::new),
                 next_id: 1,
                 dead: None,
                 idle_since: Some(Instant::now()),
@@ -1366,6 +1370,9 @@ impl XhttpSession {
     pub fn open(self: &Arc<Self>) -> io::Result<Box<dyn Stream>> {
         if self.cfg.http_version == 2 {
             return crate::xhttp2::open_member(self);
+        }
+        if self.cfg.http_version == 3 {
+            return crate::xhttp3::open_member(self);
         }
         let (wake_rd, wake_wr) = crate::mux_cool::wake_pair()?;
         let (kick_rd, kick_wr) = crate::mux_cool::wake_pair()?;
@@ -1403,20 +1410,30 @@ impl XhttpSession {
 
     /// `closeStreamWithId:` — socket close + map removal.
     pub(crate) fn close_member(&self, id: u32) {
-        let (member, sock) = {
+        let (member, sock, sock3) = {
             let mut st = self.st.lock().unwrap();
             let member = st.map.remove(&id);
             let sock = match &member {
                 Some(Member::H2(_)) => st.h2.as_mut().and_then(|p| p.sock_of.remove(&id)),
                 _ => None,
             };
-            (member, sock)
+            let sock3 = match &member {
+                Some(Member::H3(_)) => st.h3.as_mut().and_then(|p| p.sock_of.remove(&id)),
+                _ => None,
+            };
+            (member, sock, sock3)
         };
         match member {
             Some(Member::H1(core)) => core.shutdown(),
             Some(Member::H2(m)) => {
                 m.mark_closed();
                 if let Some(sock) = sock {
+                    sock.close_stream(id);
+                }
+            }
+            Some(Member::H3(m)) => {
+                m.mark_closed();
+                if let Some(sock) = sock3 {
                     sock.close_stream(id);
                 }
             }
@@ -1442,14 +1459,26 @@ impl XhttpSession {
             }
             p.queued.clear();
         }
+        let mut socks3 = Vec::new();
+        if let Some(p) = st.h3.as_mut() {
+            socks3.extend(p.sockets.drain(..));
+            for (_, s) in p.sock_of.drain() {
+                socks3.push(s);
+            }
+            p.queued.clear();
+        }
         for (_, m) in st.map.drain() {
             match m {
                 Member::H1(c) => c.fail(reason),
                 Member::H2(m) => m.fail(reason),
+                Member::H3(m) => m.fail(reason),
             }
         }
         drop(st);
         for s in socks {
+            s.kill();
+        }
+        for s in socks3 {
             s.kill();
         }
     }
@@ -1466,6 +1495,15 @@ impl XhttpSession {
         }
     }
 
+    /// Same bookkeeping for a dead h3 transport.
+    pub(crate) fn remove_socket3(&self, sock: &crate::xhttp3::Xhttp3Socket) {
+        let mut st = self.st.lock().unwrap();
+        if let Some(p) = st.h3.as_mut() {
+            let want = sock as *const crate::xhttp3::Xhttp3Socket;
+            p.sockets.retain(|s| !std::ptr::eq(Arc::as_ptr(s), want));
+        }
+    }
+
     pub fn usable(&self) -> bool {
         self.st.lock().unwrap().dead.is_none()
     }
@@ -1476,9 +1514,12 @@ impl XhttpSession {
         }
         // `total` — `lmap.count` (transport sockets) for h2/h3,
         // `map.count` (member sockets) for h1.
-        let total = match &st.h2 {
-            Some(p) => p.sockets.len(),
-            None => st.map.len(),
+        let total = if let Some(p) = &st.h2 {
+            p.sockets.len()
+        } else if let Some(p) = &st.h3 {
+            p.sockets.len()
+        } else {
+            st.map.len()
         };
         total > 7
     }

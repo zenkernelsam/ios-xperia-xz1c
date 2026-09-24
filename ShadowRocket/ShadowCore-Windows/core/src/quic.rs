@@ -106,10 +106,21 @@ pub struct Quic {
     closed_recv: HashSet<StreamId>,
     /// Remote-opened uni streams accepted but not yet claimed.
     uni: VecDeque<StreamId>,
+    /// `StreamEvent::Readable` backlog — consumers drain with `take_readable`.
+    readable: VecDeque<StreamId>,
+    /// `StreamEvent::Writable` backlog — flow-control/`Stopped` resume hints.
+    writable: VecDeque<StreamId>,
+    /// `Finished` — send side fully ACKed, in arrival order.
+    finished: VecDeque<StreamId>,
+    /// `Stopped` — peer sent STOP_SENDING on our send side.
+    stopped: VecDeque<StreamId>,
     /// QUIC DATAGRAM payloads received, in order.
     dgrams: VecDeque<Bytes>,
     /// True while `conn.poll_transmit` has more queued — POLLOUT hint.
     pending_tx: bool,
+    /// Datagrams the socket has handed to the endpoint — the
+    /// `lastIngressActive` watermark for h3 keepalive health checks.
+    rx_count: u64,
     tx_scratch: Vec<u8>,
     rx_scratch: Vec<u8>,
     ep_scratch: Vec<u8>,
@@ -174,8 +185,13 @@ impl Quic {
             send_done: HashSet::new(),
             closed_recv: HashSet::new(),
             uni: VecDeque::new(),
+            readable: VecDeque::new(),
+            writable: VecDeque::new(),
+            finished: VecDeque::new(),
+            stopped: VecDeque::new(),
             dgrams: VecDeque::new(),
             pending_tx: false,
+            rx_count: 0,
             tx_scratch: Vec::with_capacity(16384),
             rx_scratch: vec![0u8; RX_CAP],
             ep_scratch: Vec::with_capacity(16384),
@@ -226,6 +242,7 @@ impl Quic {
             match self.sock.recv(&mut self.rx_scratch) {
                 Ok(0) => {}
                 Ok(n) => {
+                    self.rx_count += 1;
                     let mut raw = self.rx_scratch[..n].to_vec();
                     if let Some(obfs) = &mut self.obfs {
                         if !obfs.unwrap(&mut raw) {
@@ -277,8 +294,13 @@ impl Quic {
                     self.lost = Some(reason.to_string());
                 }
                 Event::Stream(se) => match se {
-                    StreamEvent::Finished { id } | StreamEvent::Stopped { id, .. } => {
+                    StreamEvent::Finished { id } => {
                         self.send_done.insert(id);
+                        self.finished.push_back(id);
+                    }
+                    StreamEvent::Stopped { id, .. } => {
+                        self.send_done.insert(id);
+                        self.stopped.push_back(id);
                     }
                     // `Opened` = the peer opened a stream — accept() drains it.
                     // `Available` is our own open credit, not an inbound stream.
@@ -287,9 +309,9 @@ impl Quic {
                             self.uni.push_back(id);
                         }
                     }
-                    StreamEvent::Available { .. }
-                    | StreamEvent::Readable { .. }
-                    | StreamEvent::Writable { .. } => {}
+                    StreamEvent::Readable { id } => self.readable.push_back(id),
+                    StreamEvent::Writable { id } => self.writable.push_back(id),
+                    StreamEvent::Available { .. } => {}
                 },
                 Event::DatagramReceived => {
                     while let Some(d) = self.conn.datagrams().recv() {
@@ -406,6 +428,60 @@ impl Quic {
     /// Next remote-opened uni stream (TUIC Packet commands in `quic` mode).
     pub fn accept_uni(&mut self) -> Option<StreamId> {
         self.uni.pop_front()
+    }
+
+    /// Streams the engine flagged readable since the last drain.
+    pub fn take_readable(&mut self) -> Option<StreamId> {
+        self.readable.pop_front()
+    }
+
+    /// Streams whose write side may have unblocked (window bump / stop).
+    pub fn take_writable(&mut self) -> Option<StreamId> {
+        self.writable.pop_front()
+    }
+
+    /// Send sides fully ACKed (`StreamEvent::Finished`), in order.
+    pub fn take_finished(&mut self) -> Option<StreamId> {
+        self.finished.pop_front()
+    }
+
+    /// Send sides the peer STOP_SENDING'd (`StreamEvent::Stopped`), in order.
+    pub fn take_stopped(&mut self) -> Option<StreamId> {
+        self.stopped.pop_front()
+    }
+
+    /// `ngtcp2_conn_get_expiry` — the next QUIC timer deadline, if any.
+    pub fn poll_timeout(&mut self) -> Option<Instant> {
+        self.conn.poll_timeout()
+    }
+
+    /// `lastIngressActive` — datagrams received since creation.
+    pub fn rx_count(&self) -> u64 {
+        self.rx_count
+    }
+
+    /// STOP_SENDING on the receive side — `ngtcp2_conn_shutdown_stream_read` /
+    /// `nghttp3_conn_close_stream`'s inbound half. `code` is the app error.
+    pub fn stream_stop(&mut self, id: StreamId, code: u64) -> io::Result<()> {
+        let code = VarInt::from_u64(code).unwrap_or(VarInt::MAX);
+        match self.conn.recv_stream(id).stop(code) {
+            Ok(()) | Err(qp::ClosedStream { .. }) => {
+                self.flush_tx();
+                Ok(())
+            }
+        }
+    }
+
+    /// RESET_STREAM on the send side — `ngtcp2_conn_shutdown_stream_write` /
+    /// `nghttp3_conn_close_stream`'s outbound half.
+    pub fn stream_reset(&mut self, id: StreamId, code: u64) -> io::Result<()> {
+        let code = VarInt::from_u64(code).unwrap_or(VarInt::MAX);
+        match self.conn.send_stream(id).reset(code) {
+            Ok(()) | Err(qp::ClosedStream { .. }) => {
+                self.flush_tx();
+                Ok(())
+            }
+        }
     }
 
     /// Write to a locally opened stream; returns how many bytes QUIC accepted.

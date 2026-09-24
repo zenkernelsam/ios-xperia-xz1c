@@ -9,6 +9,24 @@ updated_at: 2026-09-24
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
+## A43c 自主包 — XHTTP h3 方言（`DLWXHTTP3Socket` 全克隆 + 四条真 QUIC/H3 loopback 互通腿）
+
+**证据链（IDA 逐函数 decompile：`-[DLWXHTTP3Socket start]`/`setupQuic`/`didHandshake`/`openWithStreamId:`/`submitDownloadRequestForEntry:`/`doWriteData`/`writeData:streamId:number:`/`maybeDequeueWrite`/`closeWithStreamId:`/`isAvailable`/`isH3HealthyForReuse`/`maybeHandshakeQueueStreams`/`reconnectWithReason:`，nghttp3 回调表 `off_1007E8C48` + 五个 live 回调 `sub_*`、ngtcp2 `writeVecs`/`notifyDidHandshake`/`notifyDidAdjustWindow` 桥接）**：
+
+- `httpVersion==3` → `DLWXHTTP3Socket`：一 QUIC conn（`ALPN="h3"`，ngtcp2+nghttp3 内嵌栈；stream 窗口 `0x20000`、max_udp_payload=1200、keep-alive `hKeepAlivePeriod|30`s、SNI=`downloadServerName|peer|host`）承载全部成员；download-side 分裂规则同 h2（`hasDownloadEndpoint && !stream-one`）。
+- `setupHTTP3`：三条 uni 流——control（`0x00`+SETTINGS `QPACK_MAX_TABLE_CAPACITY=4096`/`QPACK_BLOCKED_STREAMS=100`）、QPACK encoder（`0x02`）、QPACK decoder（`0x03`）。
+- 成员开流：packet-up/stream-up 先 GET END_STREAM（downloadAuthority），stream-up POST 懒开到首写，stream-one 单 POST 共享 `downloadId=uploadId`；非 stream-one 每写按态 submit/resume；`queueStreamIds` 双 conn h3-ready 后 `handshakeQueueStreams` 派发；`flags|=0x100` 挂起（QUIC 流额度耗尽），stream-available 唤醒重投。
+- 写侧回压：`ackQueue` ≥0x41 阻塞成员写，降至 ≤0x3f 恢复（`Finished`/`Stopped` 事件退休 packet 项）；`isH3HealthyForReuse` = `rx_count`/`lastIngressActive` ingress 闲 < keepalive。
+- 入站：req 流逐帧走读 HEADERS/DATA；`:status`≠"200" 断成员；孤儿流（`uploadId==nil && downloadId!=sid`）摘 user data；QPACK 阻塞块暂存，encoder 流推进后重试；control/对端 settings 缺失、QPACK 流死 = conn 死；GOAWAY 拒复用。
+
+**Rust 实现**（`core/src/xhttp3.rs` 新增 ~2900 行含测试）：复用 `crate::h3` 的 QPACK+帧层与 `crate::quic` 的 quinn-proto 传输（为其补齐 `take_readable`/`take_writable`/`take_finished`/`take_stopped`/`accept_uni` 事件队列、`stream_reset`/`stream_stop`、`poll_timeout`、`rx_count`）；`Xhttp3Socket`（`H3St`：ops/retry/write_q/ack_q/send_bufs/req/sid_member/uni_pending/blocked 引擎态）、`Xh3Member`/`Xh3MemberStream`、`h3_pump`（poller+kick 管+QUIC 截止）。`xhttp.rs`：`Member::H3` + `SessSt.h3` 池 + 全派发点。
+
+**调试定位（实测证据链）**：互通初期症状为握手成功+uni 流到达但 req 流不到——逐段插桩证实 QUIC 层收发正常（`stream_write`+`send_to` 成功、服务端 `accept(Bi)`+`recv_stream` 读到 HEADERS），断点在客户端 `req_parse`：帧头解析后置 `data_rem`/`cur` 即以 `Wait` 返回，已齐帧的 DATA 滞留缓冲至下一次 readable 事件（永不再来）——改为 `Again` 续解析环后全链通。另修测试自锁：`apply_open_packet_up_get_only` 持 `entries`/`st` guard 再取同锁死锁。
+
+**验证（全部实测）**：`cargo check`+`check --tests` clean（exit 0）；`cargo test xhttp3` **21/0**——纯态（伪头序/QPACK/帧解析/entry 关闭簿记/孤立流摘取/404 断成员/下载 sid 投递门/0x41-0x3f 回压阈/挂起重放/keepalive 默认/stream-one·stream-up 态迁移）+ **四条真 QUIC+H3 loopback 腿**（`Endpoint` 服务端实证：uni 三流+SETTINGS 值、packet-up GET 独立流+POST seq 路径+DATA+服务端回 DATA 到成员、stream-one 单流双向、:status 403 断成员）；全量 `cargo test` **856 passed; 0 failed; 139 ignored**（exit 0）；`cargo fmt` clean。
+
+**附带修复（非本包代码）**：`backend::lua` 测试内嵌 CA/leaf 证书有效期仅 25h（`260923002232Z`→`260924012232Z`）已过期致 `crypto_x509_cert_and_ca` 恒败——openssl 重生成 RSA-2048 `CN=LuaCA`/`CN=leaf` 十年期并原位替换 `CA_PEM`/`LEAF_PEM`/`LEAF_KEY_PEM`，该测试复绿。
+
 ## A43b 自主包 — XHTTP h2 方言（`DLWXHTTP2Socket` 全克隆 + 三模式真 TLS+h2 loopback 实证）
 
 **证据链（IDA 逐函数 decompile：`-[DLWXHTTP2Socket start]`/`didHandshake`/`openWithStreamId:`/`openPacket`/`openStream`/`submitDownloadRequestForEntry:`/`submitPacket:`/`submitPayload:`/`writeData:streamId:number:`/provider `send_data_callback`/`tcpSocket:didReadData:`/`tcpSocketDidDisconnect:`/`maybeHandshakeQueueStreams`/`resetDownloadStreamForEntry:`/`startPingTimer`/`isH2HealthyForReuse`/`isAvailable`/`closeWithStreamId:`、`-[DLWXHTTPMapEntry closeStreamId:]`、`-[DLWXHTTPSession socketWithStreamId:]`/`addResolvedStreamWithId:`/`handshakeQueueStreams`/write 派发块 `sub_10005D6FC`）**：

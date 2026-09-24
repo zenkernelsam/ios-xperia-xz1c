@@ -527,6 +527,21 @@ pub mod qpack {
             Ok((req_ic, base, off))
         }
 
+        /// Decode a complete field section (HEADERS frame payload),
+        /// reporting `Ok(None)` when the section is blocked on encoder
+        /// inserts that haven't arrived yet (RFC 9204 §2.2.1 — stash the
+        /// block and retry after `feed_encoder` consumes more instructions).
+        pub fn decode_block_opt(
+            &mut self,
+            block: &[u8],
+        ) -> io::Result<Option<Vec<(String, String)>>> {
+            let (req_ic, _, _) = self.section_prefix(block)?;
+            if req_ic > self.insert_count {
+                return Ok(None);
+            }
+            self.decode_block(block).map(Some)
+        }
+
         /// Decode a complete field section (HEADERS frame payload).
         pub fn decode_block(&mut self, block: &[u8]) -> io::Result<Vec<(String, String)>> {
             let (req_ic, base, mut off) = self.section_prefix(block)?;
