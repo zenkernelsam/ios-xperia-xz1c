@@ -2496,6 +2496,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         /// envelope — the binary's server→client gRPC shape (client→server
         /// carries the bare `0x0A+uvarint` form).
         Grpc,
+        /// TrustTunnel `_udp2`: each DATA payload is one
+        /// `[BE32(37+payload)][37B hdr][payload]` datagram; the reply is
+        /// `[BE32(36+payload)][36B hdr][payload]` — one header byte shorter.
+        Tt,
     }
 
     /// A minimal HTTP/3 CONNECT peer: answers `:status 200` on every
@@ -2669,6 +2673,15 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                                 env.push(0u8);
                                 env.extend_from_slice(&(d.len() as u32).to_be_bytes());
                                 env.extend_from_slice(&d);
+                                env
+                            }
+                            SrvMode::Tt => {
+                                let l = u32::from_be_bytes(d[..4].try_into().unwrap()) as usize;
+                                assert_eq!(d.len(), 4 + l, "tt datagram split");
+                                let mut env = Vec::with_capacity(d.len());
+                                env.extend_from_slice(&((l - 1) as u32).to_be_bytes());
+                                env.extend_from_slice(&d[5..41]);
+                                env.extend_from_slice(&d[41..]);
                                 env
                             }
                         };
@@ -2941,6 +2954,85 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             }
         }
         assert_eq!(got, b"helloworld");
+    }
+
+    /// `DLWUoTBackend` v1 leg — `dial_udp` CONNECTs to
+    /// `sp.udp-over-tcp.arpa:0`; sends `[addr][len:2BE][payload]` and the
+    /// verbatim echo exercises the 0..5 recv state machine.
+    #[test]
+    fn live_uot_v1_datagram() {
+        let (port, rx) = spawn_server();
+        let backend = new(&srv(port)).unwrap();
+        let mut u = backend.dial_udp("8.8.8.8", 53, 0, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut got_auth = false;
+        while Instant::now() < deadline && !got_auth {
+            if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {
+                assert_eq!(field(&f, ":authority"), Some("sp.udp-over-tcp.arpa:0"));
+                got_auth = true;
+            }
+        }
+        assert!(got_auth, "UoT CONNECT not observed");
+        u.send(b"dnsquery").unwrap();
+        // Wire shape: [0][8.8.8.8][port:2BE][len:2BE][payload].
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut wire = None;
+        while Instant::now() < deadline && wire.is_none() {
+            if let SrvMsg::Data(_, d) = wait_msg(&rx, Duration::from_secs(4)) {
+                wire = Some(d);
+            }
+        }
+        let want = [&[0u8, 8, 8, 8, 8, 0, 53, 0, 8][..], b"dnsquery"].concat();
+        assert_eq!(wire.as_deref(), Some(&want[..]), "uot wire datagram");
+        let mut buf = [0u8; 64];
+        let n = u.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"dnsquery");
+    }
+
+    /// `DLWTrustTunnel3Session` `_udp2` leg — CONNECT authority `_udp2`,
+    /// `[BE32(37+payload)][37B hdr][payload]` out, the peer answers with
+    /// the 36-byte-header reply form.
+    #[test]
+    fn live_tt3_udp_datagram() {
+        let (port, rx) = spawn_server_mode(SrvMode::Tt);
+        let tt = Server {
+            kind: "TrustTunnel".into(),
+            host: "127.0.0.1".into(),
+            port,
+            peer: "quic.test".into(),
+            cert: ca_file(),
+            alpn: "h3".into(),
+            ..Server::default()
+        };
+        let backend = new(&tt).unwrap();
+        let mut u = backend.dial_udp("1.2.3.4", 9999, 0, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut got_auth = false;
+        while Instant::now() < deadline && !got_auth {
+            if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {
+                assert_eq!(field(&f, ":authority"), Some("_udp2"));
+                got_auth = true;
+            }
+        }
+        assert!(got_auth, "_udp2 CONNECT not observed");
+        u.send(b"pingdata").unwrap();
+        // Wire: [BE32(8+37)][37B hdr: ip@30..34, port@34..36][payload].
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut wire = None;
+        while Instant::now() < deadline && wire.is_none() {
+            if let SrvMsg::Data(_, d) = wait_msg(&rx, Duration::from_secs(4)) {
+                wire = Some(d);
+            }
+        }
+        let d = wire.expect("tt datagram on the wire");
+        assert_eq!(d.len(), 4 + 37 + 8);
+        assert_eq!(&d[..4], &(45u32).to_be_bytes());
+        assert_eq!(&d[4 + 30..4 + 34], &[1, 2, 3, 4]);
+        assert_eq!(&d[4 + 34..4 + 36], &9999u16.to_be_bytes());
+        assert_eq!(&d[41..], b"pingdata");
+        let mut buf = [0u8; 64];
+        let n = u.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"pingdata");
     }
 
     /// Perf leg — CONNECT member echo, 8 MiB up + 8 MiB down through the

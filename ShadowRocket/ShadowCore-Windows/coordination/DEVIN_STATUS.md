@@ -21,6 +21,8 @@ updated_at: 2026-09-24
 
 **测试（16 项，exit 0）**：proxy_blob 布局/authority/auth/padding 值形/grpc 发向前缀/首 8 包 padding 包装/`PadRx` 整帧+分片/`GrpcRx` 信封+分片+四杀因/`mux_session_kind` 分发/注册表 HTTP3+TT3 路由/**四条真 QUIC+H3 loopback 互通腿**——uni 流三件套+SETTINGS(4096,100)、CONNECT 头全字段核验+DATA 回环、单连接双流复用、TrustTunnel3 UA。全量 `cargo test` **871 passed; 0 failed; 142 ignored**（tls 一例并行时序 flake，单独重跑即绿）。
 
+**A44 尾项3（UoT/TT3 数据报 live 腿，exit 0）**：`live_uot_v1_datagram`——`dial_udp` 起 CONNECT `:authority=sp.udp-over-tcp.arpa:0`，线上核验 `[0][8.8.8.8][port:2BE][len:2BE][payload]` 布局并逐字节回环（0..5 收向状态机）；`live_tt3_udp_datagram`——TrustTunnel+h3-ALPN → `_udp2` authority、`[BE32(37+payload)][37B hdr ip@30 port@34][payload]` 线上核验，对端以 36B-头回复形态回环。http3 套件 **20 tests: 19 passed / 1 ignored(perf)**。
+
 **A44 尾项2（padding/grpc 收向 live 腿，exit 0）**：`live_padding_roundtrip`——`server.padding` 下 CONNECT 带 `padding` 头（16hex+`~` 形核验），前 8 包 `[len:2BE][padLen][payload][pad]` 双向包装、第 9+ 裸传，逐字节回环验证；`live_grpc_roundtrip`——`obfs=grpc` 下发向 `0x0A+uvarint`、收向 `[00][len:4BE]` 全信封经 `GrpcRx` 解包（对端量具按二进制非对称形态实现）。量具教训：勿把 client `0x0A+len` 再包一层 protobuf（双重包裹会被 `GrpcRx` 原样投递内层）。http3 套件 **18 tests: 17 passed / 1 ignored(perf)**。
 
 **A44 尾项（idle/池化语义 + 性能腿，exit 0）**：`alive()` 落地 `shouldRemove` 语义——`total>0` 清 `empty_since`；空载后 `idleTimeout`(10s) 内可续用、超时或 `reuseTimes>max` 且空载即摘出池；`empty_since` 初值=建连时刻（空会话受 idle 闸）。**perf leg**：`perf_connect_throughput`（`#[ignore]`）8MiB 上行+8MiB 回显、16KiB 块、逐字节校验回显花样——**14.06 MB/s**（16 MiB/1.14s，debug 构建），与 xhttp3 stream-one 16.59 MB/s 同量级（同引擎）。量具暴露的测试工件：writer 线程 `w` 提前 Drop → `closeStreamWithId:` 双向关流截断回显（忠实语义，量具改为 join 返回句柄）；修复后复测全量 **871/0/143**。
