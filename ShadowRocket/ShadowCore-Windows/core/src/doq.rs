@@ -1220,7 +1220,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         tls.alpn_protocols = alpns;
         let qtls = QuicServerConfig::try_from(tls).expect("quic tls");
         let mut scfg = ServerConfig::with_crypto(Arc::new(qtls));
-        scfg.transport_config(crate::quic::transport_config(30, ""));
+        // The peer advertises the same 0x400-stream grant the binary does,
+        // so long-lived query workloads never hit STREAM_ID_BLOCKED.
+        let srv_params = DnsServer::parse("doq://127.0.0.1").unwrap();
+        scfg.transport_config(transport_config(&srv_params));
         let mut ep = Endpoint::new(
             Arc::new(EndpointConfig::default()),
             Some(Arc::new(scfg)),
@@ -1594,6 +1597,33 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             }
         }
         assert!(got, "no HEADERS observed");
+    }
+
+    /// Query-rate benchmark — sequential RFC 9250 round-trips over one
+    /// connection (each query opens a fresh bidi stream, like the binary).
+    #[test]
+    #[ignore = "benchmark; run explicitly"]
+    fn perf_doq_query_rate() {
+        let (port, _rx) = spawn_peer(vec![b"doq".to_vec()], 0);
+        let server =
+            DnsServer::parse(&format!("doq://127.0.0.1:{port}#skip-cert-verify=true")).unwrap();
+        let remote: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut s = Socket::connect(&server, remote, None, Duration::from_secs(10)).unwrap();
+        const N: usize = 500;
+        let t0 = Instant::now();
+        for i in 0..N {
+            let id = 0x8000u16 + i as u16;
+            let resp = s.query(&query_msg(id), Duration::from_secs(8)).unwrap();
+            assert_eq!(&resp[..2], &id.to_be_bytes());
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        println!(
+            "[perf doq rfc9250] {:.0} q/s ({} queries in {:.2}s, {:.2}ms avg RTT)",
+            N as f64 / secs,
+            N,
+            secs,
+            secs * 1000.0 / N as f64
+        );
     }
 
     /// DoH3 POST — body delivered as DATA.

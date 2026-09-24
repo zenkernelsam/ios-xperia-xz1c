@@ -1498,4 +1498,7 @@ New `core/src/doq.rs` (~1530 lines): the binary's dual-mode DNS-over-QUIC socket
 - **Transport**: `0x400/0x14` stream limits, `0x20000` windows, MTU 1200, `setupQuic` keepalive formula `v22/v23/v24` extracted as `keepalive_params`.
 - **Resolver**: `dns_tunnel::exchange_doq` routes `is_doh3()||is_doq()`; roots predicate extended.
 - **Tests**: 8 unit (framing, parsers, headers, close-gate, keepalive formula) + 4 live loopback QUIC legs (RFC 9250, draft, DoH3 GET, DoH3 POST vs in-process quinn peer). `cargo test doq::` → 12/0. Full suite → **888 passed, 0 failed, 143 ignored** (exit 0, 37.52s).
+- **Portability re-check**: `doq.rs` cross-compiles clean on all 5 targets — `x86_64-unknown-linux-gnu` + `aarch64-unknown-linux-musl` (zig cc), `aarch64-apple-darwin` (zig cc), `aarch64-linux-android` (NDK clang via androcc), `aarch64-unknown-linux-ohos` (DevEco clang via ohoscc). Zero platform deps (quinn-proto + rustls + std).
+- **Resolver-level legs**: `a_name_resolves_over_{doq,doh3_get,doh3_post}` — Upstreams → `exchange_doq` → `Resolver::resolve` end-to-end with real A records (`dns::fake_answer` peer modes 3/5). **891/0/143**.
+- **QPACK-blocked retry leg**: `h3_blocked_headers_retry_after_encoder_progress` — enc_ic=2 section parks in `blocked`, encoder instructions retry it (RFC 9204 §2.2.1). **892/0/143**.
 
