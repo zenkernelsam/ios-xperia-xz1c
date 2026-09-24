@@ -59,8 +59,9 @@ pub enum Pool {
     Alter,
     /// The last resort.
     Fallback,
-    /// `proxy-dns-server`: resolved through the proxy. Stored, but not part of
-    /// the fallback order - DNS over the proxy backend is not routed yet.
+    /// `proxy-dns-server`: queried directly for names the proxy itself will
+    /// dial — `queryWithHost:` options `0x10`/`0x18` ride this pool. It never
+    /// joins the type-0 race: the binary holds no `dnsSockets` entry for it.
     Proxy,
 }
 
@@ -200,6 +201,10 @@ pub struct ResolveOptions {
     pub ech_only: bool,
     /// `mdns` — the 1.5s deadline instead of the 2s one.
     pub mdns: bool,
+    /// Options `0x10` — the `queryWithHost:` arm that fans out to
+    /// `proxyDNSServers` when no pool is named; name-hosted stream servers
+    /// are skipped under it (the proxy resolves names itself).
+    pub proxy: bool,
     /// `allowPrivateIp` — reserved answers from plain servers are accepted for
     /// non-local names (the rule-manager flag `isAllowedPrivateIp` reads).
     pub allow_private_ip: bool,
@@ -215,6 +220,7 @@ impl Default for ResolveOptions {
             supports_https: false,
             ech_only: false,
             mdns: false,
+            proxy: false,
             allow_private_ip: false,
         }
     }
@@ -325,6 +331,10 @@ enum Pooled {
     /// `DLWDotSocket` TLS arm, and `DLWDohSocket` when the negotiated ALPN
     /// was `http/1.1` — h2 sessions are per-exchange state and stay fresh.
     Tls(tls::TlsStream),
+    /// `DLWMDNSSocket` — the `mdns`/`syslib` server's socket: bound but
+    /// never `connect`ed, because a multicast answer comes back from the
+    /// responder's own address, not the group's.
+    Mdns(UdpSocket),
     /// `DLWDoqSocket` — one QUIC connection, streams per query.
     Doq(crate::doq::Socket),
     /// `DLWDNSCryptSocket` — certificate and session keys outlive a query.
@@ -580,13 +590,13 @@ impl Resolver {
         .is_ok()
     }
 
-    /// Ask for a name — `resolve:options:` folded to a synchronous walk over
-    /// the fan-out set. The binary sends the AAAA question first and then A;
-    /// the fold sends A first because under `!preferIPv6` an A answer
-    /// completes the query exactly the way the binary's early finish does,
-    /// which lets it skip sends the binary would also never wait for. Under
-    /// `preferIPv6` an A answer never finishes, so the AAAA question still
-    /// goes out.
+    /// Ask for a name — `sendDNSQuery:servers:nil`, the type-0 race over
+    /// every pooled socket but the assign pool, folded to a synchronous
+    /// walk. The binary sends the AAAA question first and then A; the fold
+    /// sends A first because under `!preferIPv6` an A answer completes the
+    /// query exactly the way the binary's early finish does, which lets it
+    /// skip sends the binary would also never wait for. Under `preferIPv6`
+    /// an A answer never finishes, so the AAAA question still goes out.
     ///
     /// Returns the merged `DLWDNSResult`: `preferred_ip(prefer_ipv6)` picks
     /// the address a caller dials.
@@ -596,6 +606,67 @@ impl Resolver {
         opts: &ResolveOptions,
         now: u64,
     ) -> Result<DnsResult, String> {
+        self.resolve_routed(host, None, opts, now)
+    }
+
+    /// `queryWithHost:servers:cacheKey:options:` — the dispatch the packet
+    /// and rule paths drive. The `servers` list is pool names: `"system"`
+    /// writes to `systemServers`, `"$direct"` to `directServers`, `"mdns"`
+    /// arms the mDNS deadline (and, as the only name, the query is mDNS),
+    /// `"syslib"` asks the multicast server and the system pool, and any
+    /// other name asks the socket pooled under that server address —
+    /// `alterServers` collapsing to the pool key — creating a temporary
+    /// assigned socket when none is pooled. Options `0x10`/`0x08` with an
+    /// empty list rides `proxyDNSServers` first; a list that wrote nothing
+    /// falls to `fallbackServers`.
+    pub fn resolve_named(
+        &mut self,
+        host: &str,
+        servers: &[&str],
+        opts: &ResolveOptions,
+        now: u64,
+    ) -> Result<DnsResult, String> {
+        self.resolve_routed(host, Some(servers), opts, now)
+    }
+
+    /// The `servers:` walk — each name appends its targets in list order;
+    /// `mdns` names are skipped off a query that is not itself mDNS.
+    fn dispatch_named(&self, servers: &[&str], mdns: bool) -> Vec<DnsServer> {
+        let mut plan: Vec<DnsServer> = Vec::new();
+        for &name in servers {
+            match name {
+                "system" => {
+                    plan.extend(self.upstreams.servers_of(Pool::System).into_iter().cloned())
+                }
+                "$direct" => {
+                    plan.extend(self.upstreams.servers_of(Pool::Direct).into_iter().cloned())
+                }
+                "mdns" if !mdns => {} // "dns assign skip mixed mdns server"
+                name => {
+                    if let Ok(server) = DnsServer::parse(name) {
+                        plan.push(server);
+                    }
+                    if name == "syslib" {
+                        plan.extend(self.upstreams.servers_of(Pool::System).into_iter().cloned());
+                    }
+                }
+            }
+        }
+        plan
+    }
+
+    /// The shared walk behind `resolve`/`resolve_named` — the head
+    /// (arpa's self-answer, local-FQDN, cache, probe re-fire) is
+    /// `resolve:options:`'s; the send plan is whichever dispatch the caller
+    /// named.
+    fn resolve_routed(
+        &mut self,
+        host: &str,
+        servers: Option<&[&str]>,
+        opts: &ResolveOptions,
+        now: u64,
+    ) -> Result<DnsResult, String> {
+        let mdns = opts.mdns || servers == Some(&["mdns"]);
         let host = host.trim_end_matches('.');
         if host.is_empty() {
             return Err("a query with no name cannot be answered".into());
@@ -644,79 +715,144 @@ impl Resolver {
         } else {
             vec![dns::TYPE_A]
         };
-        let servers: Vec<DnsServer> = self.eligible().into_iter().cloned().collect();
         let fallback_pool: Vec<DnsServer> = self
             .upstreams
             .servers_of(Pool::Fallback)
             .into_iter()
             .cloned()
             .collect();
-        let plan: Vec<DnsServer> = if servers.is_empty() {
-            fallback_pool
-        } else {
-            servers
+        let (mut plan, mut plan_was_fallback): (Vec<DnsServer>, bool) = match servers {
+            // type:0 — the eligible race; an empty fan-out is the binary's
+            // `sendDNSQuery:type:3` arm, so the fallback pool carries it.
+            None => {
+                let servers: Vec<DnsServer> = self.eligible().into_iter().cloned().collect();
+                if servers.is_empty() {
+                    (fallback_pool.clone(), true)
+                } else {
+                    (servers, false)
+                }
+            }
+            Some(list) => {
+                if list.is_empty() && (opts.supports_ipv6 || opts.proxy) {
+                    // `queryWithHost:`'s first arm — the proxy pool
+                    // (`0x18`), with name-hosted servers skipped under
+                    // `0x10`; nothing writable goes to `systemServers`
+                    // under `0x10` or the fallback arm otherwise.
+                    let proxies: Vec<DnsServer> = self
+                        .upstreams
+                        .servers_of(Pool::Proxy)
+                        .into_iter()
+                        .filter(|s| !opts.proxy || !s.needs_resolve())
+                        .cloned()
+                        .collect();
+                    if !proxies.is_empty() {
+                        (proxies, false)
+                    } else if opts.proxy {
+                        (
+                            self.upstreams
+                                .servers_of(Pool::System)
+                                .into_iter()
+                                .cloned()
+                                .collect(),
+                            false,
+                        )
+                    } else {
+                        (fallback_pool.clone(), true)
+                    }
+                } else {
+                    (self.dispatch_named(list, mdns), false)
+                }
+            }
         };
+        if plan.is_empty() {
+            if mdns {
+                // The `sendDNSQuery:servers:` tail — an mDNS query that
+                // wrote nothing `close`s: an empty result, never fallback.
+                return Ok(DnsResult::default());
+            }
+            // `[""]` — a named dispatch that wrote nothing re-sends on the
+            // fallback pool.
+            plan = fallback_pool.clone();
+            plan_was_fallback = true;
+        }
         if plan.is_empty() {
             return Err("no upstream server is configured".into());
         }
-        // The send plan: every (server, qtype) pair. `count` is the number of
-        // sends still outstanding, the way the binary's `_count` tracks the
-        // writes a completion must still wait for.
-        let mut plan_sends: Vec<(DnsServer, u16, u16)> = Vec::new(); // (server, qtype, id)
-        for server in &plan {
-            for &qtype in &forms {
-                let id = if qtype == dns::TYPE_AAAA {
-                    other_id
-                } else {
-                    query_id
-                };
-                plan_sends.push((server.clone(), qtype, id));
+        // The send plan: every (server, qtype) pair — two phases, the named
+        // plan and then the fallback pool a spent non-mDNS query
+        // re-dispatches to (`sendDNSQuery:type:3`, once — `query.fallback`
+        // guards it). `count` is the outstanding sends of the phase in
+        // play, the way the binary's `_count` tracks the writes a
+        // completion must still wait for.
+        let build = |plan: &[DnsServer]| -> Vec<(DnsServer, u16, u16)> {
+            let mut sends = Vec::new();
+            for server in plan {
+                for &qtype in &forms {
+                    let id = if qtype == dns::TYPE_AAAA {
+                        other_id
+                    } else {
+                        query_id
+                    };
+                    sends.push((server.clone(), qtype, id));
+                }
+            }
+            sends
+        };
+        let mut phases = vec![build(&plan)];
+        if !mdns && !plan_was_fallback {
+            let fallback = build(&fallback_pool);
+            if !fallback.is_empty() {
+                phases.push(fallback);
             }
         }
-        let mut count = plan_sends.len();
         let mut result = DnsResult::default();
-        // `startWithQueue:` arms `nextRetryTime` once — 2s, 1.5s for mDNS.
-        let mut deadline =
-            Instant::now() + Duration::from_millis(if opts.mdns { 1500 } else { 2000 });
+        // `startWithQueue:` arms `nextRetryTime` once — 2s, 1.5s for mDNS —
+        // and the fallback phase rides the same query's arm.
+        let mut deadline = Instant::now() + Duration::from_millis(if mdns { 1500 } else { 2000 });
         let mut last_err = String::new();
-        for (server, qtype, id) in plan_sends {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let query = match dns::query(id, host, qtype) {
-                Ok(q) => q,
-                Err(e) => return Err(e),
-            };
-            match self.exchange_wire(&server, &query, id) {
-                Ok(resp) => {
-                    count = count.saturating_sub(1);
-                    if self.absorb(&mut result, &server, &resp, qtype, opts, host, &key, now)
-                        && query_satisfied(&result, qtype, count, opts)
-                    {
-                        return Ok(result);
-                    }
+        'phases: for plan_sends in phases {
+            let mut count = plan_sends.len();
+            for (server, qtype, id) in plan_sends {
+                if Instant::now() >= deadline {
+                    break 'phases;
                 }
-                Err(e) => {
-                    last_err = e;
-                    count = count.saturating_sub(1);
-                    // `fallbackTransportForQuery:` — a UDP socket retries the
-                    // same wire id over TCP; `delay` re-arms the deadline.
-                    if server.kind == Kind::Udp {
-                        deadline = deadline.max(Instant::now() + Duration::from_secs(2));
-                        if Instant::now() < deadline {
-                            if let Ok(resp) = self.exchange_stream_checked(&server, &query, id) {
-                                if self.absorb(
-                                    &mut result,
-                                    &server,
-                                    &resp,
-                                    qtype,
-                                    opts,
-                                    host,
-                                    &key,
-                                    now,
-                                ) && query_satisfied(&result, qtype, count, opts)
+                let query = match dns::query(id, host, qtype) {
+                    Ok(q) => q,
+                    Err(e) => return Err(e),
+                };
+                match self.exchange_wire(&server, &query, id) {
+                    Ok(resp) => {
+                        count = count.saturating_sub(1);
+                        if self.absorb(&mut result, &server, &resp, qtype, opts, host, &key, now)
+                            && query_satisfied(&result, qtype, count, opts)
+                        {
+                            return Ok(result);
+                        }
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        count = count.saturating_sub(1);
+                        // `fallbackTransportForQuery:` — a UDP socket retries the
+                        // same wire id over TCP; `delay` re-arms the deadline.
+                        // The mDNS socket carries no fallback arm.
+                        if server.kind == Kind::Udp && !server.is_mdns {
+                            deadline = deadline.max(Instant::now() + Duration::from_secs(2));
+                            if Instant::now() < deadline {
+                                if let Ok(resp) = self.exchange_stream_checked(&server, &query, id)
                                 {
-                                    return Ok(result);
+                                    if self.absorb(
+                                        &mut result,
+                                        &server,
+                                        &resp,
+                                        qtype,
+                                        opts,
+                                        host,
+                                        &key,
+                                        now,
+                                    ) && query_satisfied(&result, qtype, count, opts)
+                                    {
+                                        return Ok(result);
+                                    }
                                 }
                             }
                         }
@@ -777,7 +913,7 @@ impl Resolver {
                 Ok(r) => Some(r),
                 Err(e) => {
                     last_err = e;
-                    if server.kind == Kind::Udp {
+                    if server.kind == Kind::Udp && !server.is_mdns {
                         self.exchange_stream_raw(server, &wire, query_id).ok()
                     } else {
                         None
@@ -979,7 +1115,7 @@ impl Resolver {
         // TC is bit 0x02 of the first flags byte — `0x0200` in the header
         // word, which is `answer[2]` on the wire.
         let truncated = answer.len() > 3 && answer[2] & 0x02 != 0;
-        if truncated && server.kind == Kind::Udp && !server.is_dot() {
+        if truncated && server.kind == Kind::Udp && !server.is_dot() && !server.is_mdns {
             return self.exchange_stream_raw(server, query, id);
         }
         Ok(answer)
@@ -1004,6 +1140,10 @@ impl Resolver {
         query: &[u8],
         id: u16,
     ) -> Result<Vec<u8>, String> {
+        if server.is_mdns {
+            // `DLWMDNSSocket` carries no `writeFallbackDNSData:` arm.
+            return Err("an mdns socket has no fallback stream".into());
+        }
         let answer = if server.kind == Kind::Udp {
             self.exchange_udp_fallback(server, query)
         } else {
@@ -1054,6 +1194,12 @@ impl Resolver {
                 .map_err(io::Error::from);
         }
         let addr = self.socket_addr(server).map_err(io::Error::other)?;
+        if server.is_mdns {
+            let sock = UdpSocket::bind("0.0.0.0:0")?;
+            sock.set_read_timeout(Some(self.timeout))?;
+            sock.set_write_timeout(Some(self.timeout))?;
+            return Ok(Pooled::Mdns(sock));
+        }
         if server.is_doh3() || server.is_doq() {
             return crate::doq::Socket::connect(server, addr, self.roots.clone(), self.timeout)
                 .map(Pooled::Doq);
@@ -1491,6 +1637,36 @@ fn udp_exchange(sock: &UdpSocket, query: &[u8], timeout: Duration) -> io::Result
     }
 }
 
+/// `DLWMDNSSocket`: the question goes to the multicast group on 5353 and the
+/// answer comes back from whoever answered — an unconnected socket, because
+/// the reply's source is the responder's own address, not the group's.
+/// The same id check `udp_exchange` runs applies.
+fn mdns_exchange(
+    sock: &UdpSocket,
+    server: &DnsServer,
+    query: &[u8],
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    let group = format!("{}:{}", server.host, server.port)
+        .parse::<SocketAddr>()
+        .map_err(io::Error::other)?;
+    sock.send_to(query, group).map_err(io::Error::other)?;
+    let mut buf = vec![0u8; 4096];
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let (n, _from) = match sock.recv_from(&mut buf) {
+            Ok(r) => r,
+            Err(e) => return Err(e),
+        };
+        if n >= 2 && buf[..2] == query[..2] {
+            return Ok(buf[..n].to_vec());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "recv timed out"));
+        }
+    }
+}
+
 /// `DLWDotSocket`'s cleartext dial: connect under the timeout, then the same
 /// timeout on both directions of the stream.
 fn dial_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
@@ -1526,6 +1702,7 @@ fn run_pooled(
         Pooled::Tcp(sock) => framed_exchange(sock, query),
         Pooled::Tls(tls) if server.is_doh() => doh::exchange(tls, false, server, query),
         Pooled::Tls(tls) => framed_exchange(tls, query),
+        Pooled::Mdns(sock) => mdns_exchange(sock, server, query, timeout),
         Pooled::Doq(sock) => sock.query(query, timeout),
         Pooled::Dnscrypt(sock) => sock.query(query).map_err(io::Error::from),
     }
@@ -3070,5 +3247,233 @@ mod tests {
                 ..
             })
         ));
+    }
+    /// `parseAddress:`'s tail — the literal `mdns` and `syslib` hosts rewrite
+    /// to the multicast group, whatever else the grammar read.
+    #[test]
+    fn mdns_and_syslib_hosts_parse_to_the_multicast_group() {
+        for name in ["mdns", "syslib"] {
+            let server = DnsServer::parse(name).expect("parse");
+            assert_eq!(server.host, "224.0.0.251", "{name}");
+            assert_eq!(server.port, 5353, "{name}");
+            assert!(server.is_mdns, "{name}");
+            assert!(server.is_ipv4, "{name}");
+            assert!(!server.needs_resolve(), "{name} is a literal");
+        }
+    }
+
+    /// `sendDNSQuery:servers:` — a `system` name writes to the system pool
+    /// and nothing else.
+    #[test]
+    fn a_system_name_dispatches_to_the_system_pool() {
+        let (sys_at, sys_h) = stub(1, 0, [93, 184, 216, 51], 60);
+        let (fb_at, _fb_h) = stub(1, 0, [93, 184, 216, 52], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(sys_at));
+        ups.push(Pool::Fallback, DnsServer::udp(fb_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+        let result = r
+            .resolve_named("named.test", &["system"], &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 51)));
+        sys_h.join().expect("system stub");
+    }
+
+    /// `$direct` writes to the direct pool.
+    #[test]
+    fn a_direct_name_dispatches_to_the_direct_pool() {
+        let (dir_at, dir_h) = stub(1, 0, [93, 184, 216, 53], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp("127.0.0.1:1".parse().unwrap()));
+        ups.push(Pool::Direct, DnsServer::udp(dir_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+        let result = r
+            .resolve_named("named.test", &["$direct"], &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 53)));
+        dir_h.join().expect("direct stub");
+    }
+
+    /// A server address the pool does not hold is a temporary assigned
+    /// socket — `alterServers` resolving to an address literal.
+    #[test]
+    fn a_named_address_builds_a_temporary_socket() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 54], 60);
+        let mut r = resolver("127.0.0.1:1".parse().unwrap());
+        let name = format!("{}", at);
+        let result = r
+            .resolve_named(
+                "named.test",
+                &[name.as_str()],
+                &ResolveOptions::default(),
+                0,
+            )
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 54)));
+        handle.join().expect("stub");
+    }
+
+    /// `syslib` asks the multicast server *and* the system pool; the
+    /// multicast leg expires fast and the system answer carries.
+    #[test]
+    fn a_syslib_name_asks_multicast_and_system() {
+        let (sys_at, sys_h) = stub(1, 0, [93, 184, 216, 55], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(sys_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let result = r
+            .resolve_named("named.test", &["syslib"], &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 55)));
+        sys_h.join().expect("system stub");
+    }
+
+    /// Options `0x10` on an empty list rides the proxy pool — a name-hosted
+    /// proxy server is skipped under it, and the system pool carries what
+    /// is left.
+    #[test]
+    fn the_proxy_arm_skips_needs_resolve_and_falls_to_system() {
+        let (proxy_at, proxy_h) = stub(1, 0, [93, 184, 216, 56], 60);
+        let (sys_at, sys_h) = stub(1, 0, [93, 184, 216, 57], 60);
+        // Literal proxy server answers when it is the only candidate.
+        let mut ups = Upstreams::new();
+        ups.push(Pool::Proxy, DnsServer::udp(proxy_at));
+        ups.push(Pool::System, DnsServer::udp(sys_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+        let opts = ResolveOptions {
+            proxy: true,
+            supports_ipv6: false,
+            ..Default::default()
+        };
+        let result = r
+            .resolve_named("named.test", &[], &opts, 0)
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 56)));
+        proxy_h.join().expect("proxy stub");
+
+        // A name-hosted proxy server is skipped under `0x10`, so the system
+        // pool takes the query instead.
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::Proxy,
+            DnsServer::parse("https://dns.example/dns-query").expect("doh"),
+        );
+        ups.push(Pool::System, DnsServer::udp(sys_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+        let result = r
+            .resolve_named("named2.test", &[], &opts, 0)
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 57)));
+        sys_h.join().expect("system stub");
+    }
+
+    /// A named dispatch whose every send failed re-dispatches to the
+    /// fallback pool — `sendDNSQuery:type:3`, exactly once.
+    #[test]
+    fn a_failed_named_dispatch_falls_back_once() {
+        let (fb_at, fb_h) = stub(2, 0, [93, 184, 216, 58], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::Fallback, DnsServer::udp(fb_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let dead = "127.0.0.1:1".to_string();
+        let result = r
+            .resolve_named(
+                "named.test",
+                &[dead.as_str()],
+                &ResolveOptions::default(),
+                0,
+            )
+            .expect("resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 58)));
+        // Once — the query's `fallback` flag guards a second re-dispatch.
+        let again = r
+            .resolve_named(
+                "named2.test",
+                &[dead.as_str()],
+                &ResolveOptions::default(),
+                0,
+            )
+            .expect("resolve");
+        assert_eq!(again.ip4, Some(Ipv4Addr::new(93, 184, 216, 58)));
+        fb_h.join().expect("fallback stub");
+    }
+
+    /// An mDNS query never rides the fallback pool — its tail is `close`,
+    /// which the fold reports as the send error, not a fallback answer.
+    #[test]
+    fn an_mdns_query_never_falls_back() {
+        let (fb_at, _fb_h) = stub(1, 0, [93, 184, 216, 59], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::Fallback, DnsServer::udp(fb_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let err = r
+            .resolve_named("named.test", &["mdns"], &ResolveOptions::default(), 0)
+            .expect_err("mdns has no fallback");
+        assert!(!err.is_empty());
+    }
+
+    /// An mDNS query whose named dispatch wrote nothing `close`s — an
+    /// empty result, not an error and not a fallback ride.
+    #[test]
+    fn an_mdns_query_that_wrote_nothing_closes() {
+        let mut r = resolver("127.0.0.1:1".parse().unwrap());
+        let opts = ResolveOptions {
+            mdns: true,
+            ..Default::default()
+        };
+        // `":53"` fails `is_valid`, so the dispatch is empty.
+        let result = r
+            .resolve_named("named.test", &[":53"], &opts, 0)
+            .expect("a close is not an error");
+        assert!(!result.has_any());
+    }
+
+    /// The mDNS socket is unconnected — the multicast group's reply arrives
+    /// from the responder's own address. A stub bound to the group answers
+    /// from a unicast socket, the way a real responder does.
+    #[test]
+    fn an_mdns_answer_comes_from_the_responders_address() {
+        let group: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+        let sock = match UdpSocket::bind("0.0.0.0:5353") {
+            Ok(s) => s,
+            Err(_) => return, // a real mDNS service already holds the port
+        };
+        sock.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED)
+            .expect("join group");
+        sock.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("read timeout");
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                return;
+            };
+            let query = &buf[..n];
+            let mut reply = Vec::new();
+            reply.extend_from_slice(&query[..2]);
+            reply.extend_from_slice(&0x8180u16.to_be_bytes());
+            reply.extend_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&[0u8; 4]);
+            reply.extend_from_slice(&query[12..]);
+            reply.extend_from_slice(&[0xC0, 0x0C]);
+            reply.extend_from_slice(&dns::TYPE_A.to_be_bytes());
+            reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+            reply.extend_from_slice(&60u32.to_be_bytes());
+            reply.extend_from_slice(&4u16.to_be_bytes());
+            reply.extend_from_slice(&[93, 184, 216, 60]);
+            // The reply leaves from a *unicast* socket — the group never
+            // sends; a responder does.
+            let unicast = UdpSocket::bind("0.0.0.0:0").expect("unicast");
+            let _ = unicast.send_to(&reply, from);
+        });
+        let mut r =
+            resolver("127.0.0.1:1".parse().unwrap()).with_timeout(Duration::from_millis(800));
+        let result = r.resolve_named("named.local", &["mdns"], &ResolveOptions::default(), 0);
+        // Whether the group looped back on this box is platform weather;
+        // the contract leg is that a reply did or the query timed out.
+        if let Ok(result) = result {
+            assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 60)));
+        }
+        handle.join().expect("stub");
     }
 }

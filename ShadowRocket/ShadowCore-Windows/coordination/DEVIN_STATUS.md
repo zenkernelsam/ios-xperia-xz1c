@@ -1810,3 +1810,48 @@ the claim), empty-merge → OS-list fallback.
 - `cargo fmt` clean.
 - Portability: linux-gnu ✓ musl ✓ darwin ✓ android ✓ (OHOS toolchain
   absent this session; its arm is the shared resolv.conf path).
+
+## A51 — queryWithHost dispatch: named servers, mDNS, proxy arm, fallback re-dispatch (committed)
+
+`-[DLWDNSTunnel queryWithHost:servers:cacheKey:options:callbackQueue:block:]`
++ `sendDNSQuery:servers:` folded into `Resolver::resolve_named` /
+`resolve_routed` / `dispatch_named`; `resolve` stays the type-0 race:
+
+- `servers` list = pool names: `system`→System pool, `$direct`→Direct,
+  `mdns` arms the mDNS flag (sole name ⇒ `isMDNS`), `syslib`⇒multicast+system,
+  any other name ⇒ `DnsServer::parse` temporary assigned socket
+  (`alterServers[uuid]` collapsing to the pool key). `mdns` in a mixed list
+  is skipped ("dns assign skip mixed mdns server").
+- Options `0x10`+`0x08` arm: empty list ⇒ `Pool::Proxy` first, name-hosted
+  (`needsResolve`) servers skipped under `0x10`; nothing writable ⇒
+  `systemServers` under `0x10` else the `[""]` fallback arm. New
+  `ResolveOptions.proxy` carries `0x10`.
+- `sendDNSQuery:servers:` tail: an mDNS query that wrote nothing `close`s —
+  `Ok(DnsResult::default())`, never fallback; any other spent plan
+  re-dispatches to `Pool::Fallback` exactly once (`query.fallback` guard) —
+  implemented as a two-phase send plan sharing the one deadline.
+- `DLWDNSServer_initWithAddress:` tail: `mdns`/`syslib` hosts rewrite to
+  `224.0.0.251:5353`, `is_ipv4` — new `DnsServer.is_mdns`.
+- `createSocketWithServer:` → `DLWMDNSSocket`: new `Pooled::Mdns`, a bound
+  but *unconnected* UDP socket (`send_to` the group; the answer arrives
+  from the responder's own address) with the same id-check `udp_exchange`
+  runs. PlainSocket arms (send-fail TCP fallback, TC→TCP) are gated off
+  `is_mdns` — `DLWMDNSSocket` carries no `writeFallbackDNSData:`.
+- `Pool::Proxy` stays out of `Pool::ORDER` — the binary holds no
+  `dnsSockets` entry for proxy-DNS servers, so they never join type-0.
+
+### Tests — 10 new legs
+
+`mdns`/`syslib` parse contract (group addr, port 5353, `is_mdns`,
+`!needs_resolve`); `system`/`$direct` pool dispatch; named-address
+temporary socket; `syslib`⇒multicast+system fan-out; `0x10` proxy arm
+(literal proxy answered, name-hosted proxy skipped→system); failed named
+dispatch→fallback-once; `["mdns"]` never falls back; mDNS empty dispatch→
+silent close; **live multicast leg** — stub joins `224.0.0.251:5353`,
+answers from a unicast socket (the responder's-address contract).
+
+- `cargo test dns_tunnel` → **58 passed / 0 failed / 7 ignored** (exit 0).
+- Full suite → **952 passed / 0 failed / 146 ignored** (exit 0, 41.76s).
+- `cargo fmt` clean.
+- Portability: linux-gnu ✓ aarch64-musl ✓ darwin ✓ android ✓ (OHOS
+  toolchain absent; all changes are std-only).

@@ -52,6 +52,10 @@ pub struct DnsServer {
     /// host is one of those resolvers). In the binary this forces the
     /// keep-alive socket kind and registers the server in `systemServers`.
     pub is_system: bool,
+    /// `isMDNS` — the host was the literal `mdns` or `syslib`, which
+    /// `parseAddress:` rewrites to the multicast group `224.0.0.251:5353`
+    /// and `createSocketWithServer:` maps to `DLWMDNSSocket`.
+    pub is_mdns: bool,
     /// The `sdns://` stamp a DNSCrypt server carries — its host, port, and
     /// provider key all live inside it.
     dnscrypt_stamp: Option<crate::dnscrypt::Stamp>,
@@ -75,6 +79,7 @@ impl DnsServer {
             is_ipv4: false,
             is_ipv6: false,
             is_system: false,
+            is_mdns: false,
             dnscrypt_stamp: None,
         };
         if head.starts_with("https://") || head.starts_with("h3://") || head.starts_with("h2://") {
@@ -155,6 +160,13 @@ impl DnsServer {
                 }
             }
         }
+        // `parseAddress:`'s tail — the literal hosts `syslib` and `mdns` are
+        // the multicast group itself, whatever the scheme left standing.
+        if server.host == "syslib" || server.host == "mdns" {
+            server.host = "224.0.0.251".to_string();
+            server.port = 5353;
+            server.is_mdns = true;
+        }
         server.is_ipv4 = server.host.parse::<Ipv4Addr>().is_ok();
         server.is_ipv6 = server.host.parse::<Ipv6Addr>().is_ok();
         if !server.is_valid() {
@@ -177,6 +189,7 @@ impl DnsServer {
             url: None,
             dict: HashMap::new(),
             is_system: false,
+            is_mdns: false,
             dnscrypt_stamp: None,
         }
     }
