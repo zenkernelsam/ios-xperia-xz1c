@@ -2487,9 +2487,20 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         responded: bool,
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum SrvMode {
+        /// Echo DATA payloads verbatim — correct for plain and padding
+        /// modes (the first-eight wrap is symmetric on the wire).
+        Plain,
+        /// Wrap each echoed payload in the `[00][len:4BE][0x0A][uvarint]`
+        /// envelope — the binary's server→client gRPC shape (client→server
+        /// carries the bare `0x0A+uvarint` form).
+        Grpc,
+    }
+
     /// A minimal HTTP/3 CONNECT peer: answers `:status 200` on every
     /// request stream, then echoes DATA back.
-    fn h3_server(sock: UdpSocket, tx: mpsc::Sender<SrvMsg>) {
+    fn h3_server(sock: UdpSocket, tx: mpsc::Sender<SrvMsg>, mode: SrvMode) {
         let mut tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
@@ -2649,7 +2660,19 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         let d: Vec<u8> = r.buf.drain(..n).collect();
                         r.data_rem -= n as u64;
                         let _ = tx.send(SrvMsg::Data(sid, d.clone()));
-                        let resp = h3::frame(h3::FRAME_DATA, &d);
+                        let body = match mode {
+                            SrvMode::Plain => d,
+                            // `d` already is the client's `0x0A+uvarint`
+                            // protobuf — the envelope frames it directly.
+                            SrvMode::Grpc => {
+                                let mut env = Vec::with_capacity(5 + d.len());
+                                env.push(0u8);
+                                env.extend_from_slice(&(d.len() as u32).to_be_bytes());
+                                env.extend_from_slice(&d);
+                                env
+                            }
+                        };
+                        let resp = h3::frame(h3::FRAME_DATA, &body);
                         echo_q.entry(sid).or_default().extend_from_slice(&resp);
                         continue;
                     }
@@ -2703,12 +2726,16 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
     }
 
-    fn spawn_server() -> (u16, mpsc::Receiver<SrvMsg>) {
+    fn spawn_server_mode(mode: SrvMode) -> (u16, mpsc::Receiver<SrvMsg>) {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = sock.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || h3_server(sock, tx));
+        std::thread::spawn(move || h3_server(sock, tx, mode));
         (port, rx)
+    }
+
+    fn spawn_server() -> (u16, mpsc::Receiver<SrvMsg>) {
+        spawn_server_mode(SrvMode::Plain)
     }
 
     fn wait_msg(rx: &mpsc::Receiver<SrvMsg>, dur: Duration) -> SrvMsg {
@@ -2845,6 +2872,75 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
         assert_eq!(&ra[..na.min(3)], b"AAA");
         assert_eq!(&rb[..nb.min(3)], b"bbb");
+    }
+
+    /// `parsePadding:` live leg — `padding = server.padding` wraps the
+    /// first eight payloads each direction; the verbatim echo returns the
+    /// wrap, `PadRx` unwraps the first eight and passes the ninth+ raw.
+    /// The CONNECT also carries the `padding` header (16 hex + `~`).
+    #[test]
+    fn live_padding_roundtrip() {
+        let (port, rx) = spawn_server();
+        let mut cfg = srv(port);
+        cfg.padding = true;
+        let backend = new(&cfg).unwrap();
+        let mut s = backend.dial("1.2.3.4:80").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut pad_hdr = false;
+        while Instant::now() < deadline && !pad_hdr {
+            if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {
+                let v = field(&f, "padding").expect("padding header");
+                assert!(v.len() >= 16 && v[..16].chars().all(|c| c.is_ascii_hexdigit()));
+                assert!(v[16..].chars().all(|c| c == '~'));
+                pad_hdr = true;
+            }
+        }
+        assert!(pad_hdr, "CONNECT HEADERS not observed");
+        // Ten 2-byte messages: first eight wrapped, nine+ raw.
+        let mut want = Vec::new();
+        for i in 0..10u8 {
+            let m = [b'm', b'0' + i];
+            want.extend_from_slice(&m);
+            s.write_all(&m).unwrap();
+        }
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while got.len() < want.len() && Instant::now() < deadline {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        assert_eq!(got, want, "padding round-trip mismatch");
+    }
+
+    /// `parseGrpc:` live leg — `grpc` mode sends `0x0A+uvarint` upstream;
+    /// the peer answers with full `[00][len:4BE]` envelopes, which
+    /// `GrpcRx` unwraps (tag + LEB128 length + payload).
+    #[test]
+    fn live_grpc_roundtrip() {
+        let (port, _rx) = spawn_server_mode(SrvMode::Grpc);
+        let mut cfg = srv(port);
+        cfg.obfs = "grpc".into();
+        let backend = new(&cfg).unwrap();
+        let mut s = backend.dial("1.2.3.4:80").unwrap();
+        s.write_all(b"hello").unwrap();
+        s.write_all(b"world").unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 32];
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while got.len() < 10 && Instant::now() < deadline {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        assert_eq!(got, b"helloworld");
     }
 
     /// Perf leg — CONNECT member echo, 8 MiB up + 8 MiB down through the
