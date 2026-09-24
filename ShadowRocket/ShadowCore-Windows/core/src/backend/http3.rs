@@ -125,7 +125,7 @@ use std::io::{self, Read, Write};
 use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// `notifyDidWriteData` — suspend member writes at `>= 0x41` ack-queued packets.
 const ACK_HIGH: usize = 0x41;
@@ -749,10 +749,16 @@ struct Session {
     reuse_times: AtomicU32,
     /// `maxReuseTimes` — `16 + arc4random_uniform(16)`.
     max_reuse: u32,
+    /// `idleSince` — set when `total` drops to zero; `shouldRemove` is
+    /// `idleTimeout` (10s) past this mark, or `reuseTimes > max && !total`.
+    empty_since: Mutex<Option<Instant>>,
     /// `setAcceptBytesEnabled`'s member-side wait.
     write_cv_mu: Mutex<()>,
     write_cv: Condvar,
 }
+
+/// `idleTimeout` — the binary's default ten seconds.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct MemberSt {
@@ -821,6 +827,7 @@ impl Session {
             tries: AtomicU32::new(0),
             reuse_times: AtomicU32::new(0),
             max_reuse: 16 + rand_u32() % 16,
+            empty_since: Mutex::new(Some(Instant::now())),
             write_cv_mu: Mutex::new(()),
             write_cv: Condvar::new(),
         });
@@ -863,12 +870,13 @@ impl Session {
         Ok(())
     }
 
-    /// `isFull` — `reuseTimes > maxReuseTimes || total > 7` (`total` =
-    /// live members + queued opens).
+    /// `isFull` — `reuseTimes > maxReuseTimes || total > 7`.
     fn is_full(&self) -> bool {
-        if self.reuse_times.load(Ordering::SeqCst) > self.max_reuse as u32 {
-            return true;
-        }
+        self.reuse_times.load(Ordering::SeqCst) > self.max_reuse || self.total() > 7
+    }
+
+    /// `total` — live members + queued opens (`streamIds | queueStreamIds`).
+    fn total(&self) -> usize {
         let live = self.members.lock().unwrap().len();
         let queued = self
             .st
@@ -878,12 +886,30 @@ impl Session {
             .iter()
             .filter(|o| matches!(o, Op::Open(..)))
             .count();
-        live + queued > 7
+        live + queued
     }
 
-    /// Pool-pick eligibility — `shouldRemove`/`closed`/`dead` gates.
+    /// Pool-pick eligibility — `closed`/`dead`/`shouldRemove` gates:
+    /// `idleTimeout` once empty, or `reuseTimes > max` with nothing live.
     fn alive(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst) && self.st.lock().unwrap().dead.is_none()
+        if self.closed.load(Ordering::SeqCst) || self.st.lock().unwrap().dead.is_some() {
+            return false;
+        }
+        if self.total() > 0 {
+            *self.empty_since.lock().unwrap() = None;
+            return true;
+        }
+        if self.reuse_times.load(Ordering::SeqCst) > self.max_reuse {
+            return false;
+        }
+        let mut since = self.empty_since.lock().unwrap();
+        match *since {
+            Some(t) => t.elapsed() < IDLE_TIMEOUT,
+            None => {
+                *since = Some(Instant::now());
+                true
+            }
+        }
     }
 
     fn kick(&self) {
@@ -2293,6 +2319,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             tries: AtomicU32::new(0),
             reuse_times: AtomicU32::new(0),
             max_reuse: 31,
+            empty_since: Mutex::new(None),
             write_cv_mu: Mutex::new(()),
             write_cv: Condvar::new(),
         };
@@ -2818,6 +2845,53 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
         assert_eq!(&ra[..na.min(3)], b"AAA");
         assert_eq!(&rb[..nb.min(3)], b"bbb");
+    }
+
+    /// Perf leg — CONNECT member echo, 8 MiB up + 8 MiB down through the
+    /// writeQueue/ackQueue engine (the ack gate paces the upload).
+    #[test]
+    #[ignore]
+    fn perf_connect_throughput() {
+        let (port, _rx) = spawn_server();
+        let backend = new(&srv(port)).unwrap();
+        let mut s = backend.dial("1.2.3.4:80").unwrap();
+        const TOTAL: usize = 8 << 20;
+        let t0 = Instant::now();
+        let mut w = s.dup().unwrap();
+        let writer = std::thread::spawn(move || {
+            let chunk = vec![0x5Au8; 16384];
+            let mut left = TOTAL;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                w.write_all(&chunk[..n]).unwrap();
+                left -= n;
+            }
+            // Returning `w` keeps the dup alive past join — its Drop closes
+            // the member stream (`closeStreamWithId:`) both directions.
+            w
+        });
+        let mut got = 0usize;
+        let mut buf = vec![0u8; 16384];
+        while got < TOTAL {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    assert!(buf[..n].iter().all(|&b| b == 0x5A), "echo corrupted");
+                    got += n;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        let _w = writer.join().unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        println!(
+            "[perf http3 connect] {:.2} MB/s ({:.0} MiB in {:.2}s)",
+            TOTAL as f64 * 2.0 / (1 << 20) as f64 / secs,
+            TOTAL as f64 * 2.0 / (1 << 20) as f64,
+            secs
+        );
+        assert!(got >= TOTAL, "got {got} of {TOTAL}");
     }
 
     #[test]

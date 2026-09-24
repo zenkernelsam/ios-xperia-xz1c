@@ -21,6 +21,8 @@ updated_at: 2026-09-24
 
 **测试（16 项，exit 0）**：proxy_blob 布局/authority/auth/padding 值形/grpc 发向前缀/首 8 包 padding 包装/`PadRx` 整帧+分片/`GrpcRx` 信封+分片+四杀因/`mux_session_kind` 分发/注册表 HTTP3+TT3 路由/**四条真 QUIC+H3 loopback 互通腿**——uni 流三件套+SETTINGS(4096,100)、CONNECT 头全字段核验+DATA 回环、单连接双流复用、TrustTunnel3 UA。全量 `cargo test` **871 passed; 0 failed; 142 ignored**（tls 一例并行时序 flake，单独重跑即绿）。
 
+**A44 尾项（idle/池化语义 + 性能腿，exit 0）**：`alive()` 落地 `shouldRemove` 语义——`total>0` 清 `empty_since`；空载后 `idleTimeout`(10s) 内可续用、超时或 `reuseTimes>max` 且空载即摘出池；`empty_since` 初值=建连时刻（空会话受 idle 闸）。**perf leg**：`perf_connect_throughput`（`#[ignore]`）8MiB 上行+8MiB 回显、16KiB 块、逐字节校验回显花样——**14.06 MB/s**（16 MiB/1.14s，debug 构建），与 xhttp3 stream-one 16.59 MB/s 同量级（同引擎）。量具暴露的测试工件：writer 线程 `w` 提前 Drop → `closeStreamWithId:` 双向关流截断回显（忠实语义，量具改为 join 返回句柄）；修复后复测全量 **871/0/143**。
+
 ## A37+ 自主包 — 命名错误串全量复审（跨后端 `closeWithReason`/`failWithReason` 词汇表 vs 语料逐站点核对）
 
 **方法**：对 ~20K 反编译 C 文件做 CFSTR 全量提取 → 以 `WithReason` 调用点 ±14 行回溯归属字面量 → 按文件名归 owner class → 区分杀因（`closeWithReason:`/`failWithReason:`/`otherError:`+`closeWithError:`）与 `log:format:` 专用串 → 逐字面量对 Rust 侧错误面做存在性核对 → 仅补有证据的串。
