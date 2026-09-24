@@ -47,6 +47,9 @@ pub struct DnsServer {
     /// The host parsed as a literal address.
     pub is_ipv4: bool,
     pub is_ipv6: bool,
+    /// The `sdns://` stamp a DNSCrypt server carries — its host, port, and
+    /// provider key all live inside it.
+    dnscrypt_stamp: Option<crate::dnscrypt::Stamp>,
 }
 
 impl DnsServer {
@@ -66,6 +69,7 @@ impl DnsServer {
             dict,
             is_ipv4: false,
             is_ipv6: false,
+            dnscrypt_stamp: None,
         };
         if head.starts_with("https://") || head.starts_with("h3://") || head.starts_with("h2://") {
             server.kind = Kind::Https;
@@ -106,9 +110,17 @@ impl DnsServer {
                 server.port = port;
             }
         } else if head.starts_with("sdns://") {
-            // The stamp carries host/port/keys; the transport itself is not
-            // implemented, so only the kind is claimed from it.
+            // `parseAddress:` — the stamp is parsed now, and the server's own
+            // fields come out of it: `setType:5`, then host/port/isIPv4/isIPv6
+            // all from the stamp.
+            let stamp = crate::dnscrypt::Stamp::parse(head)
+                .map_err(|e| format!("bad dns server {address:?}: {e}"))?;
             server.kind = Kind::DnsCrypt;
+            server.host = stamp.host.clone();
+            server.port = stamp.port;
+            server.is_ipv4 = stamp.is_ipv4;
+            server.is_ipv6 = stamp.is_ipv6;
+            server.dnscrypt_stamp = Some(stamp);
         } else if head.starts_with('[') {
             // `[v6]` or `[v6]:port`, both UDP.
             let after = &head[1..];
@@ -158,7 +170,14 @@ impl DnsServer {
             kind: Kind::Udp,
             url: None,
             dict: HashMap::new(),
+            dnscrypt_stamp: None,
         }
+    }
+
+    /// The configured address string, `#fragment` included — the key a pool
+    /// keeps a socket under.
+    pub fn address(&self) -> &str {
+        &self.address
     }
 
     /// `isValid`: a URL-backed server or one with a host. A DNSCrypt stamp is the
@@ -198,6 +217,19 @@ impl DnsServer {
 
     pub fn is_dnscrypt(&self) -> bool {
         self.kind == Kind::DnsCrypt
+    }
+
+    /// The stamp a DNSCrypt server parsed out of `sdns://`.
+    pub fn dnscrypt_stamp(&self) -> Option<&crate::dnscrypt::Stamp> {
+        self.dnscrypt_stamp.as_ref()
+    }
+
+    /// `-[DLWDNSServer DNSCryptTCP]` — DNSCrypt forced onto TCP by the
+    /// `tcp` or `force-tcp` fragment key.
+    pub fn dnscrypt_tcp(&self) -> bool {
+        self.is_dnscrypt()
+            && (self.dict.get("tcp").is_some_and(|v| v == "true")
+                || self.dict.get("force-tcp").is_some_and(|v| v == "true"))
     }
 
     /// `needsResolve`: UDP and IPv6 literals need no lookup; a stream server
@@ -424,13 +456,53 @@ mod tests {
             ("h2://dns.example:8443/dns-query", Kind::Https, 8443),
             ("quic://dns.example", Kind::Quic, 853),
             ("doq://dns.example:784", Kind::Quic, 784),
-            ("sdns://AQcA", Kind::DnsCrypt, 53),
         ] {
             let s = DnsServer::parse(addr).expect(addr);
             assert_eq!((s.kind, s.port), (kind, port), "{addr}");
         }
         assert!(DnsServer::parse("h3://dns.example").expect("h3").is_doh3());
         assert!(!DnsServer::parse("h2://dns.example").expect("h2").is_doh3());
+    }
+
+    #[test]
+    fn sdns_carries_its_own_host_and_port() {
+        // A real stamp: type 1, zeroed properties, addr LP, 32-byte key, name.
+        let mut raw = Vec::new();
+        raw.push(1u8);
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.push(16);
+        raw.extend_from_slice(b"185.22.33.44:443");
+        raw.push(32u8);
+        raw.extend_from_slice(&[7u8; 32]);
+        raw.push(12);
+        raw.extend_from_slice(b"provider.tld");
+        let b64 = crate::ssr::base64_encode(&raw);
+        let s = DnsServer::parse(&format!(
+            "sdns://{}",
+            b64.trim_end_matches('=')
+                .replace('+', "-")
+                .replace('/', "_")
+        ))
+        .expect("stamp parses");
+        assert_eq!(s.kind, Kind::DnsCrypt);
+        assert_eq!((s.host.as_str(), s.port), ("185.22.33.44", 443));
+        assert!(s.is_ipv4 && s.is_dnscrypt());
+        assert_eq!(
+            s.dnscrypt_stamp().expect("stamp").provider_name,
+            "provider.tld"
+        );
+        // `tcp`/`force-tcp` in the fragment force the TCP transport.
+        let t = DnsServer::parse(&format!(
+            "sdns://{}#force-tcp=true",
+            b64.trim_end_matches('=')
+                .replace('+', "-")
+                .replace('/', "_")
+        ))
+        .expect("stamp parses");
+        assert!(t.dnscrypt_tcp());
+        assert!(!s.dnscrypt_tcp());
+        // A short or non-IP stamp is a parse failure, not a UDP server.
+        assert!(DnsServer::parse("sdns://AQcA").is_err());
     }
 
     #[test]

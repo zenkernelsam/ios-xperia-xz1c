@@ -108,6 +108,10 @@ struct Cached {
 pub struct Resolver {
     upstreams: Upstreams,
     cache: HashMap<(String, u16), Cached>,
+    /// One `DLWDNSCryptSocket` per `sdns://` upstream — the certificate and
+    /// session keys outlive a single exchange, so the socket is kept across
+    /// queries by the address it was configured with.
+    dnscrypt: HashMap<String, crate::dnscrypt::Socket>,
     timeout: Duration,
     /// The public roots a DoT server is verified against, built only when an
     /// upstream can need it: Mozilla's bundle, which travels with the binary
@@ -129,6 +133,7 @@ impl Resolver {
         Resolver {
             upstreams,
             cache: HashMap::new(),
+            dnscrypt: HashMap::new(),
             timeout: Duration::from_secs(5),
             roots,
         }
@@ -155,12 +160,12 @@ impl Resolver {
                 return Ok(hit.response.clone());
             }
         }
-        let servers = self.upstreams.order();
+        let servers: Vec<DnsServer> = self.upstreams.order().into_iter().cloned().collect();
         if servers.is_empty() {
             return Err("no upstream server is configured".into());
         }
         let mut last = String::new();
-        for server in servers {
+        for server in &servers {
             match self.ask(server, name, qtype) {
                 Ok(response) => {
                     let ttl = shortest_ttl(&response);
@@ -181,8 +186,9 @@ impl Resolver {
 
     /// `createSocketWithServer:` reduced to the transport choice: DoT or TCP run
     /// the stream framing (TLS iff `isDoT`), UDP runs one datagram and retries a
-    /// truncated answer over TCP, and the rest are named rather than faked.
-    fn ask(&self, server: &DnsServer, name: &str, qtype: u16) -> Result<Response, String> {
+    /// truncated answer over TCP, DoH3/DoQ share `DLWDoqSocket`, and `sdns://`
+    /// lands on `DLWDNSCryptSocket`.
+    fn ask(&mut self, server: &DnsServer, name: &str, qtype: u16) -> Result<Response, String> {
         let id = dns::random_id();
         let query = dns::query(id, name, qtype)?;
         let answer = if server.is_tcp() {
@@ -193,6 +199,9 @@ impl Resolver {
             // `createSocketWithServer:` — isDoH3 and isDoQ both land on
             // `DLWDoqSocket`; the socket's own `0x40` flag picks the dialect.
             self.exchange_doq(server, &query)
+        } else if server.is_dnscrypt() {
+            // `isDNSCrypt` lands on `DLWDNSCryptSocket`.
+            self.exchange_dnscrypt(server, &query)
         } else if server.is_doh() {
             self.exchange_doh(server, &query)
         } else {
@@ -322,6 +331,21 @@ impl Resolver {
         let addr = self.socket_addr(server).map_err(io::Error::other)?;
         let mut sock = crate::doq::Socket::connect(server, addr, self.roots.clone(), self.timeout)?;
         sock.query(query, self.timeout)
+    }
+
+    /// `DLWDNSCryptSocket`: the socket is keyed by the upstream's address so a
+    /// certificate fetched for one query serves the next. The exchange itself
+    /// is one datagram or one framed TCP request, whichever the session picks.
+    fn exchange_dnscrypt(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+        if !self.dnscrypt.contains_key(server.address()) {
+            let sock = crate::dnscrypt::Socket::connect(server, self.timeout)?;
+            self.dnscrypt.insert(server.address().to_string(), sock);
+        }
+        self.dnscrypt
+            .get_mut(server.address())
+            .expect("inserted")
+            .query(query)
+            .map_err(io::Error::from)
     }
 }
 

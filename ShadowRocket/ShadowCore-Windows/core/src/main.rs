@@ -16,6 +16,7 @@ mod control;
 mod dns;
 mod dns_server;
 mod dns_tunnel;
+mod dnscrypt;
 mod doh;
 mod doq;
 mod fakeip;
