@@ -1502,3 +1502,74 @@ New `core/src/doq.rs` (~1530 lines): the binary's dual-mode DNS-over-QUIC socket
 - **Resolver-level legs**: `a_name_resolves_over_{doq,doh3_get,doh3_post}` — Upstreams → `exchange_doq` → `Resolver::resolve` end-to-end with real A records (`dns::fake_answer` peer modes 3/5). **891/0/143**.
 - **QPACK-blocked retry leg**: `h3_blocked_headers_retry_after_encoder_progress` — enc_ic=2 section parks in `blocked`, encoder instructions retry it (RFC 9204 §2.2.1). **892/0/143**.
 
+
+## A46 — `DLWDNSCryptSocket` clone (DNSCrypt) — WORKING checkpoint
+
+New `core/src/dnscrypt.rs` (~1700 lines): the binary's full DNSCrypt surface,
+decoded from `DLWDNSCryptSession`/`DLWDNSCryptSocket`/`DLWDNSCryptStamp` and the
+`sub_10007*` helpers — not from the Mac tree.
+
+- **Stamp** (`Stamp::parse` = `DLWDNSCryptStamp initWithString:`): `sdns://`
+  URL-safe base64 (`-`/`_`, `=` rejected then re-padded internally), `#fragment`
+  stripped; decoded `[0]=0x01`, properties u64 LE, LP address that must be an
+  IP literal (v4 `a.b.c.d[:port]`, v6 `[addr%zone]:port`, zone stripped, port
+  443 default, port 0/non-digit rejected), LP provider key (exactly 32B), LP
+  provider name that must be non-empty and consume the tail exactly. Errors all
+  carry the binary's code-1 messages.
+- **Session crypto** (`initWithProviderPublicKey:`/`encryptQuery:`/
+  `decryptResponse:`): reusable X25519 keypair (x25519-dalek — already in the
+  lock via boringtun; ring's EphemeralPrivateKey is single-use), construction 1
+  = NaCl XSalsa20-Poly1305 `crypto_box_easy_afternm`, construction 2 =
+  XChaCha20-Poly1305 — both built from `salsa20::hsalsa20`/`chacha20poly1305`
+  primitives matching libsodium's `curve25519x{salsa,chacha}20poly1305` boxes.
+  Wire = `[clientMagic 8][clientPK 32][clientNonce 12][box(padded)]` with the
+  24B nonce `client(12)||0(12)`; `0x80`-terminated padding to a 64B boundary;
+  `minUDP` 256 +64 per truncated response capped 1216; UDP gate
+  `len+69 >= 1217` → error 5 (requires TCP); TCP pads `(len+132)&~63` +
+  `rand(0..min((4096-p)/64,3))` extra blocks; query gates 1147/4027.
+  Response `[r6fnvWj8][clientNonce][serverNonce 12][box]` — magic, nonce echo,
+  auth and `0x80` unpad failures all error 7.
+- **Certificate** (`parseCertificate:`/`updateCertificateFromDNSResponse:`):
+  TXT answers via `dns::parse`; candidate layout es_version|serial|nbf|naf|
+  serverPK@72|clientMagic@104|Ed25519 sig over [72..len) verified with
+  `ring::signature::UnparsedPublicKey` against the provider key; best candidate
+  prefers higher serial then higher construction; rollback rejected once
+  ready; usable iff ready and `nbf <= now < naf`.
+- **Socket**: UDP cert fetch first (`cert_query` = `sub_10007A444`: random id,
+  RD, TXT question, EDNS OPT payload 1252), cert UDP timeout → TCP retry on the
+  plain TCP server (`DLWDotSocket` folded as `tcp_exchange`); pendings keyed by
+  the 12B client nonce; wrong-magic/wrong-nonce datagrams sifted out; TC bit →
+  `note_truncated` + TCP re-query; `dnscrypt_tcp` (from `tcp=`/`force-tcp=`
+  fragment) serves the whole exchange over TCP; error-4 mid-path re-fetches
+  once; a still-valid certificate survives a failed refresh; expired cert is
+  re-fetched lazily at the next query (the binary's refresh timer folded into
+  the synchronous per-query gate).
+- **dns_server**: `sdns://` populates `host`/`port`/`is_ipv4`/`is_ipv6` from
+  the stamp exactly like `parseAddress:`; `dnscrypt_tcp()` predicate; the
+  pre-A46 `sdns://AQcA` fixture updated (short stamp is now a real parse
+  failure as the binary does).
+- **dns_tunnel**: `Kind::DnsCrypt` routes through a cached `dnscrypt::Socket`.
+
+### Tests — 12 dnscrypt legs
+
+Stamp round-trip + 9 rejection cases, cert-query wire bytes, encrypt gates
+(4/5/6 codes, size ladders, both constructions), padding growth on truncation,
+cert install + Ed25519 verify + candidate ordering + rollback, and 5 live
+loopback legs: UDP round-trip on both constructions, TC→TCP fallback,
+cert-timeout→TCP, force-tcp-only, expired-cert lazy refetch. Plus one
+dns_server stamp→host/port integration test.
+
+- `cargo test dnscrypt` → **12 passed / 0 failed / 1 ignored** (exit 0).
+- `cargo fmt` clean (exit 0). `cargo check` clean (exit 0, 8.07s).
+- Full suite → **904 passed / 0 failed / 145 ignored** (exit 0, 40.48s).
+- **Perf leg** (release, `perf_query_rate --ignored`): **4304 q/s, 0.23 ms
+  avg RTT** over 500 encrypted round-trips incl. per-query seal/open.
+- **Portability matrix** — `cargo check` all 5 targets clean:
+  `x86_64-unknown-linux-gnu` (zig cc, 40.3s), `aarch64-unknown-linux-musl`
+  (zig cc, 27.5s), `aarch64-apple-darwin` (zig cc, 29.1s),
+  `aarch64-linux-android` (NDK clang via androcc, 28.5s),
+  `aarch64-unknown-linux-ohos` (DevEco clang via ohoscc, 23.7s). Zero
+  platform deps: ring + x25519-dalek + salsa20 + poly1305 +
+  chacha20poly1305 + std only.
+
+Commits: `f60559cb` (module + wiring + 11 legs).

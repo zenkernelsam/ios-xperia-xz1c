@@ -1682,6 +1682,68 @@ mod tests {
         );
     }
 
+    /// A certificate whose validity window lapses is re-fetched lazily by the
+    /// next query — the binary's refresh timer folded into the per-query gate.
+    #[test]
+    fn live_expired_certificate_is_refetched() {
+        let (provider, provider_pk) = TestProvider::new(1);
+        let provider: &'static TestProvider = Box::leak(Box::new(provider));
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = udp.local_addr().unwrap();
+        let certs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let certs = certs.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let (n, peer) = match udp.recv_from(&mut buf) {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    let pkt = &buf[..n];
+                    if pkt.len() >= 8 && &pkt[..8] == provider.client_magic {
+                        if let Some((nonce, plain)) = provider.open_query(pkt, 1) {
+                            let query = unpad(&plain).to_vec();
+                            let answer =
+                                dns::fake_answer(&query, Ipv4Addr::new(203, 0, 113, 10), 30)
+                                    .unwrap_or(query);
+                            let resp = provider.seal_response(
+                                &answer,
+                                &nonce,
+                                &pkt[8..40].try_into().unwrap(),
+                                1,
+                                &rand_bytes::<12>(),
+                            );
+                            let _ = udp.send_to(&resp, peer);
+                        }
+                        continue;
+                    }
+                    if pkt.len() >= 12 {
+                        let now = now_secs() as u32;
+                        // One second of validity — the next query after it
+                        // lapses must fetch a fresh certificate.
+                        let resp = provider.cert_response(pkt, 7, now - 60, now + 1);
+                        certs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = udp.send_to(&resp, peer);
+                    }
+                }
+            });
+        }
+        let server = test_server(addr, &provider_pk, "test.provider");
+        let mut sock = Socket::connect(&server, Duration::from_secs(5)).unwrap();
+        let q = dns::query(dns::random_id(), "example.com", 1).unwrap();
+        sock.query(&q).unwrap();
+        assert_eq!(certs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(1200));
+        let q2 = dns::query(dns::random_id(), "two.example", 1).unwrap();
+        sock.query(&q2).unwrap();
+        assert_eq!(
+            certs.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "an expired certificate is re-fetched before the next query"
+        );
+    }
+
     /// The query-rate leg — `cargo test ... -- --ignored perf` runs it.
     #[test]
     #[ignore]
