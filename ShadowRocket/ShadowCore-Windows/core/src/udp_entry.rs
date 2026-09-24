@@ -568,9 +568,9 @@ impl Entry {
                 "{host} has to be resolved and no resolver is configured"
             ));
         };
-        let result = resolver.resolve(host, &dns_tunnel::ResolveOptions::default(), now)?;
+        let result = resolver.resolve(host, &resolver.default_options(), now)?;
         let addr = result
-            .preferred_ip(false)
+            .preferred_ip(resolver.prefer_ipv6)
             .ok_or_else(|| format!("{host} resolved to no address"))?;
         Ok(SocketAddr::from((addr, port)))
     }
@@ -1571,10 +1571,14 @@ mod tests {
             dns_tunnel::Pool::System,
             crate::dns_server::DnsServer::udp(at),
         );
+        let mut resolver = Resolver::new(upstreams);
+        // A proven probe verdict — `isIPv6Enabled` — so a preferIPv6 lookup
+        // merges the real AAAA rather than gating it through IP4P.
+        resolver.ipv6_enabled = true;
         let mut e = Entry::new(
             FakeIp::default_range().expect("default"),
             53,
-            Some(Resolver::new(upstreams)),
+            Some(resolver),
         );
         e.set_control(KEY);
         let gateway = e.pool().gateway_address();

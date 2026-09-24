@@ -107,6 +107,11 @@ pub struct Config {
     /// stored; the proxy route itself is not wired yet).
     #[serde(default)]
     pub proxy_dns_server: Vec<String>,
+    /// `ipv6-pober-server` — the host `DLWDNSIPv6Probe` resolves (AAAA-only)
+    /// and then TCP-connects on :443 to prove a working IPv6 route. Without
+    /// it the probe answers disabled and want-AAAA queries degrade to IP4P.
+    #[serde(default)]
+    pub ipv6_pober_server: Option<String>,
     /// Explicit path to the country database (`GeoLite2-Country.mmdb` in the
     /// original, found beside the rules). Overrides the rules-dir lookup.
     #[serde(default)]
@@ -138,6 +143,7 @@ impl Default for Config {
             direct_dns_server: Vec::new(),
             fallback_dns_server: Vec::new(),
             proxy_dns_server: Vec::new(),
+            ipv6_pober_server: None,
             geoip_mmdb: None,
             asn_mmdb: None,
             control_key: None,
@@ -229,6 +235,8 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
             "proxy_dns_server" => cfg
                 .proxy_dns_server
                 .extend(v.split(',').map(|s| s.trim().to_string())),
+            // `ipv6-pober-server` — the IPv6 probe's resolve+connect host.
+            "ipv6_pober_server" => cfg.ipv6_pober_server = Some(v.trim().to_string()),
             // The 32-byte control-channel key, 64 hex characters — the
             // app-group `NetworkDataEncryptionKey` provisioned directly.
             "control_key" => cfg.control_key = Some(v.trim().to_string()),
@@ -592,6 +600,7 @@ mod tests {
             direct_dns_server: Vec::new(),
             fallback_dns_server: Vec::new(),
             proxy_dns_server: Vec::new(),
+            ipv6_pober_server: None,
             geoip_mmdb: None,
             asn_mmdb: None,
             control_key: None,

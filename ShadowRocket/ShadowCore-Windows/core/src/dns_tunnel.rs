@@ -220,6 +220,93 @@ impl Default for ResolveOptions {
     }
 }
 
+/// The `DLWInterfaceManager` fields `probeKeyWithHost:` reads — the OS-reported
+/// interface tuple a probe verdict stays valid for. A name/index change or a
+/// capability flip builds a different key and forces a re-probe.
+#[derive(Clone, Debug, Default)]
+pub struct IfaceState {
+    /// `interfaceName` — the primary outbound interface's name.
+    pub name: String,
+    /// `interfaceIndex`.
+    pub index: u32,
+    /// `supportsIPv4` — the interface claims working v4.
+    pub supports_ipv4: bool,
+    /// `supportsIPv6` — the interface claims working v6 (not yet proven).
+    pub supports_ipv6: bool,
+    /// `isIPv6Enabled` — the OS-level v6-enabled flag.
+    pub ipv6_enabled: bool,
+}
+
+/// `DLWDNSIPv6Probe` — the machine that turns an interface's *claimed* v6 into
+/// the tunnel's *proven* `isIPv6Enabled`: an AAAA-only `DLWDNSQuery` for
+/// `IPv6PoberServer` fanned out to the system servers, then a bare
+/// `socket(AF_INET6)` `connect(addr,443)` under a 5-second `SO_SNDTIMEO`.
+/// The verdict caches for 30 seconds under `probeKeyWithHost:`.
+pub struct Ipv6Probe {
+    /// `IPv6PoberServer` — the `ipv6-pober-server` config host. `None`/empty
+    /// answers `completion(0)` the way the binary's length check does.
+    pub host: Option<String>,
+    /// `cacheKey` — the probeKey the verdict was stored under.
+    cache_key: String,
+    /// `cacheResult`.
+    cache_result: bool,
+    /// `cacheValid` — set by `finishProbeWithKey:`, cleared on `cancel`.
+    cache_valid: bool,
+    /// `cacheExpireTime` — `now + 30` at finish.
+    cache_expire: u64,
+    /// `inFlightKey` — the key an unfinished probe is answering for.
+    in_flight: String,
+    /// `generation` — bumped per launched probe; stale finishes drop out.
+    generation: u64,
+    /// `activeQuery` presence — a probe is running.
+    active: bool,
+    /// The `socket/connect` syscall, injectable so tests can answer the
+    /// connect leg without a real dual-stack route. `None` performs the real
+    /// `TcpStream::connect_timeout([addr]:443, 5s)`.
+    connect_hook: Option<Box<dyn FnMut(&Ipv6Addr) -> bool + Send>>,
+}
+
+impl Ipv6Probe {
+    fn new() -> Ipv6Probe {
+        Ipv6Probe {
+            host: None,
+            cache_key: String::new(),
+            cache_result: false,
+            cache_valid: false,
+            cache_expire: 0,
+            in_flight: String::new(),
+            generation: 0,
+            active: false,
+            connect_hook: None,
+        }
+    }
+
+    /// `probeKeyWithHost:` — `"{host}|{ifaceName}|{ifIndex}|{v4}|{v6}|{enabled}"`.
+    fn key_for(host: &str, iface: &IfaceState) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            host,
+            iface.name,
+            iface.index,
+            iface.supports_ipv4 as u8,
+            iface.supports_ipv6 as u8,
+            iface.ipv6_enabled as u8
+        )
+    }
+
+    /// `isCurrentProbeWithKey:generation:` — the finish path's staleness gate.
+    fn is_current(&self, key: &str, generation: u64) -> bool {
+        self.generation == generation && self.in_flight == key
+    }
+
+    /// `cancelActiveQuery` + `cancel` — drop the running probe and its
+    /// verdict; the next probe call starts clean.
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.in_flight.clear();
+    }
+}
+
 /// A resolver: the pools it may ask, the shared `DLWDNSContext` result cache,
 /// the wire-id counter `DLWDNSQuery` draws from, and per-upstream socket state.
 pub struct Resolver {
@@ -243,6 +330,22 @@ pub struct Resolver {
     /// upstream can need it: Mozilla's bundle, which travels with the binary
     /// rather than depending on each platform's store.
     roots: Option<Arc<rustls::RootCertStore>>,
+    /// `DLWInterfaceManager`'s tuple — what the probe key and the
+    /// `updateIPv6Preference` tree read as the interface's claims.
+    pub iface: IfaceState,
+    /// `DLWDNSTunnel.supportsIPv6` — the claim a failed probe clears with
+    /// `setSupportsIPv6:0`. Starts from the interface claim.
+    pub tunnel_supports_ipv6: bool,
+    /// `DLWDNSTunnel.isIPv6Enabled` — the probe's verdict: v6 is proven
+    /// working (AAAA resolved *and* `[v6]:443` connected). A want-AAAA query
+    /// is native `supportsIPv6` only while this holds; otherwise it degrades
+    /// to `supportsIP4P` exactly like `queryWithHost:`.
+    pub ipv6_enabled: bool,
+    /// `DLWDNSTunnel.preferIPv6` — derived by `updateIPv6Preference`; a caller
+    /// that does not name a preference reads it through `default_options`.
+    pub prefer_ipv6: bool,
+    /// `DLWDNSIPv6Probe` — the probe machine (cache, in-flight, generation).
+    pub probe: Ipv6Probe,
 }
 
 impl Resolver {
@@ -264,6 +367,39 @@ impl Resolver {
             fake_ip: None,
             timeout: Duration::from_secs(5),
             roots,
+            // `DLWInterfaceManager` reports a dual-stack-capable interface
+            // until a caller narrows it; the probe verdict itself starts at
+            // `isIPv6Enabled == 0` — unproven, exactly like the binary.
+            iface: IfaceState {
+                name: String::new(),
+                index: 0,
+                supports_ipv4: true,
+                supports_ipv6: true,
+                ipv6_enabled: true,
+            },
+            tunnel_supports_ipv6: true,
+            ipv6_enabled: false,
+            prefer_ipv6: false,
+            probe: Ipv6Probe::new(),
+        }
+    }
+
+    /// `ipv6-pober-server` — the host the IPv6 probe resolves to prove a
+    /// working v6 route. Without it `updateIPv6Preference`'s probe answers
+    /// disabled, and the tunnel's `supportsIPv6` claim is cleared.
+    pub fn with_ipv6_probe_server(mut self, host: impl Into<String>) -> Resolver {
+        let host = host.into();
+        self.probe.host = (!host.is_empty()).then_some(host);
+        self
+    }
+
+    /// The `ResolveOptions` a caller gets when it does not name a preference —
+    /// `queryWithHost:`'s caller-independent defaults carrying the tunnel's
+    /// `preferIPv6`.
+    pub fn default_options(&self) -> ResolveOptions {
+        ResolveOptions {
+            prefer_ipv6: self.prefer_ipv6,
+            ..ResolveOptions::default()
         }
     }
 
@@ -308,6 +444,119 @@ impl Resolver {
             .collect()
     }
 
+    /// `updateIPv6Preference` — the tree the binary runs on interface/config
+    /// events. Sync fold: `testIPv6Enabled`'s probe runs inline and the
+    /// completion applies immediately — `enabled → setIsIPv6Enabled:1`,
+    /// `!enabled → setSupportsIPv6:0`. Call it on construction and whenever
+    /// the interface tuple changes; `resolve` re-fires it lazily when a
+    /// want-AAAA query meets an expired probe cache.
+    pub fn update_ipv6_preference(&mut self, now: u64) {
+        if self.iface.supports_ipv4 || !self.ipv6_enabled {
+            if self.tunnel_supports_ipv6 || self.ipv6_enabled {
+                // `testIPv6Enabled` → probe → completion.
+                if self.probe_ipv6(now) {
+                    self.ipv6_enabled = true;
+                } else {
+                    self.tunnel_supports_ipv6 = false;
+                }
+            } else {
+                self.probe.cancel();
+                self.prefer_ipv6 = false;
+            }
+        } else {
+            // No v4 claim and v6 already proven — the v6-only path.
+            self.probe.cancel();
+            self.prefer_ipv6 = true;
+        }
+    }
+
+    /// `probeWithSystemServers:dnsSockets:completion:` folded: cache check →
+    /// AAAA-only fan-out → `connectToIPv6Address:` → `finishProbeWithKey:`.
+    /// The in-flight dedup has no synchronous analogue — one probe runs at a
+    /// time and its completion list is the caller itself.
+    fn probe_ipv6(&mut self, now: u64) -> bool {
+        let Some(host) = self.probe.host.clone().filter(|h| !h.is_empty()) else {
+            return false; // empty IPv6PoberServer → completion(0)
+        };
+        let key = Ipv6Probe::key_for(&host, &self.iface);
+        if self.probe.cache_valid && self.probe.cache_key == key && now < self.probe.cache_expire {
+            return self.probe.cache_result; // "dns tunnel test ipv6 cache hit"
+        }
+        self.probe.cancel(); // cancelActiveQuery + drain
+        self.probe.in_flight = key.clone();
+        self.probe.generation += 1;
+        self.probe.active = true;
+        let generation = self.probe.generation;
+        // `supportsIPv4=0, supportsIPv6=1` — the probe's own query trusts
+        // native v6; it is what proves the flag.
+        let enabled = match self.resolve_probe_aaaa(&host) {
+            Some(v6) => self.probe_connect(&v6),
+            None => false,
+        };
+        self.finish_probe(&key, generation, enabled, now);
+        enabled
+    }
+
+    /// `finishProbeWithKey:generation:enabled:` — the generation+key gate,
+    /// the 30-second cache stamp, and the completion drain.
+    fn finish_probe(&mut self, key: &str, generation: u64, enabled: bool, now: u64) {
+        if !self.probe.is_current(key, generation) {
+            return;
+        }
+        self.probe.active = false;
+        self.probe.in_flight.clear();
+        self.probe.cache_key = key.to_string();
+        self.probe.cache_valid = true;
+        self.probe.cache_result = enabled;
+        self.probe.cache_expire = now + 30;
+    }
+
+    /// The probe's AAAA leg: `query.aaaaData` written to every socket in the
+    /// system set — here, the same `eligible()` plan `resolve` walks, because
+    /// the probe rides the tunnel's own upstreams. First usable v6 answer
+    /// wins; the plain-server reserved filter still applies.
+    fn resolve_probe_aaaa(&mut self, host: &str) -> Option<Ipv6Addr> {
+        let (_, other_id) = self.next_ids();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for server in self.eligible().into_iter().cloned().collect::<Vec<_>>() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Ok(query) = dns::query(other_id, host, dns::TYPE_AAAA) else {
+                continue;
+            };
+            let Ok(resp) = self.exchange_wire(&server, &query, other_id) else {
+                continue;
+            };
+            let plain = matches!(server.kind, Kind::Udp | Kind::Tcp);
+            for an in &resp.answers {
+                let RData::Aaaa(a) = &an.rdata else { continue };
+                if a.is_unspecified() {
+                    continue;
+                }
+                if plain && is_reserved_ip(IpAddr::V6(*a)) && !is_local_fqdn(host) {
+                    continue;
+                }
+                return Some(*a);
+            }
+        }
+        None
+    }
+
+    /// `connectToIPv6Address:` — `socket(AF_INET6, SOCK_STREAM)`, a 5-second
+    /// `SO_SNDTIMEO` (`timeval{5,0}` at `0x10055FDD0`), `connect(addr:443)`.
+    /// The hook replaces only the syscall so tests answer it deterministically.
+    fn probe_connect(&mut self, addr: &Ipv6Addr) -> bool {
+        if let Some(hook) = &mut self.probe.connect_hook {
+            return hook(addr);
+        }
+        TcpStream::connect_timeout(
+            &SocketAddr::new(IpAddr::V6(*addr), 443),
+            Duration::from_secs(5),
+        )
+        .is_ok()
+    }
+
     /// Ask for a name — `resolve:options:` folded to a synchronous walk over
     /// the fan-out set. The binary sends the AAAA question first and then A;
     /// the fold sends A first because under `!preferIPv6` an A answer
@@ -350,6 +599,16 @@ impl Resolver {
                 return Ok(hit.clone());
             }
             prior = Some(hit.clone());
+        }
+        // `testIPv6Enabled` re-fire, folded: the binary's probe is driven by
+        // interface events; here a want-AAAA query that finds the 30s verdict
+        // spent runs `updateIPv6Preference` first so the gate reads a fresh
+        // `isIPv6Enabled` instead of a stale one.
+        if (opts.supports_ipv6 || opts.supports_ip4p)
+            && self.probe.host.is_some()
+            && !(self.probe.cache_valid && now < self.probe.cache_expire)
+        {
+            self.update_ipv6_preference(now);
         }
         let (query_id, other_id) = self.next_ids();
         // The wire forms `writeTo:` gives one server: type-65 alone when the
@@ -584,10 +843,14 @@ impl Resolver {
                 {
                     return false;
                 }
-                // `supportsIPv6 || is-IP4P-shaped` — a genuine v6 answer for a
-                // v6-less query is discarded as a state-8 skip. `supportsIP4P`
-                // only puts the question on the wire; acceptance is the shape.
-                if !opts.supports_ipv6 && !is_ip4p_shaped(&a) {
+                // `queryWithHost:` — opt-0x08 picks `supportsIPv6` only while
+                // `isIPv6Enabled` (the probe verdict) holds; otherwise the
+                // query is `supportsIP4P` and only a v4-shaped v6 answer
+                // counts. `supportsIP4P` itself only puts the question on the
+                // wire; acceptance is the shape. A genuine v6 answer for a
+                // v6-less query is discarded as a state-8 skip.
+                let v6_native = opts.supports_ipv6 && !opts.supports_ip4p && self.ipv6_enabled;
+                if !v6_native && !is_ip4p_shaped(&a) {
                     return false;
                 }
                 result.ip6 = Some(a);
@@ -1872,6 +2135,9 @@ mod tests {
     fn the_two_families_fan_out_and_merge_under_a_v6_preference() {
         let (at, seen, handle) = family_stub(2, [93, 184, 216, 30], V6_PUBLIC);
         let mut r = resolver(at);
+        // A proven probe verdict — `isIPv6Enabled:1` — so opt-AAAA maps to
+        // `supportsIPv6` rather than `supportsIP4P`.
+        r.ipv6_enabled = true;
         let result = r
             .resolve(
                 "both.test",
@@ -2313,5 +2579,213 @@ mod tests {
         );
         drop(r);
         handle.join().expect("stub");
+    }
+
+    /// `probeKeyWithHost:` — the key is the probe host plus the interface
+    /// tuple, so an interface change alone forces a re-probe.
+    #[test]
+    fn the_probe_key_is_the_interface_tuple() {
+        let iface = IfaceState {
+            name: "en0".into(),
+            index: 7,
+            supports_ipv4: true,
+            supports_ipv6: true,
+            ipv6_enabled: false,
+        };
+        assert_eq!(
+            Ipv6Probe::key_for("v6probe.test", &iface),
+            "v6probe.test|en0|7|1|1|0"
+        );
+    }
+
+    /// No `IPv6PoberServer` — `completion(0)` — clears the tunnel's
+    /// `supportsIPv6` claim and never sets `isIPv6Enabled`.
+    #[test]
+    fn a_probe_with_no_server_answers_disabled_and_clears_the_claim() {
+        let mut r = resolver("9.9.9.9:53".parse().expect("addr"));
+        r.update_ipv6_preference(0);
+        assert!(!r.ipv6_enabled);
+        assert!(!r.tunnel_supports_ipv6);
+        assert!(!r.prefer_ipv6);
+    }
+
+    /// The happy path: the probe's query is AAAA-only, the v6 answer goes to
+    /// the connect leg, and a connectable address sets `isIPv6Enabled` — the
+    /// verdict caches for 30s so a second update makes no wire work.
+    #[test]
+    fn a_successful_probe_sets_ipv6_enabled_and_caches() {
+        let (at, seen, handle) = family_stub(2, [93, 184, 216, 60], V6_PUBLIC);
+        let mut r = resolver(at).with_ipv6_probe_server("v6probe.test");
+        let connects = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_connects = std::sync::Arc::clone(&connects);
+        r.probe.connect_hook = Some(Box::new(move |a: &Ipv6Addr| {
+            seen_connects.lock().expect("connects").push(*a);
+            true
+        }));
+        r.update_ipv6_preference(0);
+        assert!(r.ipv6_enabled);
+        assert!(r.tunnel_supports_ipv6);
+        // The probe asked exactly one question — AAAA for the probe host.
+        let asked = seen.lock().expect("seen").clone();
+        assert_eq!(asked, vec![(asked[0].0, dns::TYPE_AAAA)]);
+        // The resolved v6 is what the connect leg dialed.
+        assert_eq!(
+            connects.lock().expect("connects").as_slice(),
+            &[Ipv6Addr::from(V6_PUBLIC)]
+        );
+        // A second update inside the 30s cache is a cache hit — no wire work.
+        r.update_ipv6_preference(10);
+        assert_eq!(seen.lock().expect("seen").len(), 1);
+        handle.join().expect("stub");
+    }
+
+    /// An unconnectable answer finishes the probe disabled: `isIPv6Enabled`
+    /// stays clear, `supportsIPv6` is cleared, and the negative verdict
+    /// caches too — a repeat inside 30s is a hit.
+    #[test]
+    fn a_failed_connect_clears_the_claim_and_caches_negative() {
+        let (at, seen, handle) = family_stub(1, [93, 184, 216, 61], V6_PUBLIC);
+        let mut r = resolver(at).with_ipv6_probe_server("v6probe.test");
+        r.probe.connect_hook = Some(Box::new(|_: &Ipv6Addr| false));
+        r.update_ipv6_preference(0);
+        assert!(!r.ipv6_enabled);
+        assert!(!r.tunnel_supports_ipv6);
+        assert!(r.probe.cache_valid);
+        // Re-arming the claim inside the 30s window re-clears it from the
+        // cached negative verdict — still no new wire query.
+        r.tunnel_supports_ipv6 = true;
+        r.update_ipv6_preference(10);
+        assert!(!r.tunnel_supports_ipv6);
+        assert_eq!(seen.lock().expect("seen").len(), 1);
+        handle.join().expect("stub");
+    }
+
+    /// `finishProbe` stamps `now + 30`: inside the window the cache answers,
+    /// past it the probe re-runs its AAAA leg.
+    #[test]
+    fn the_probe_cache_lives_thirty_seconds() {
+        let (at, seen, handle) = family_stub(2, [93, 184, 216, 62], V6_PUBLIC);
+        let mut r = resolver(at).with_ipv6_probe_server("v6probe.test");
+        r.probe.connect_hook = Some(Box::new(|_: &Ipv6Addr| true));
+        r.update_ipv6_preference(0);
+        assert_eq!(seen.lock().expect("seen").len(), 1);
+        r.update_ipv6_preference(29); // still inside — cache hit
+        assert_eq!(seen.lock().expect("seen").len(), 1);
+        r.update_ipv6_preference(31); // expired — the AAAA leg runs again
+        assert_eq!(seen.lock().expect("seen").len(), 2);
+        handle.join().expect("stub");
+    }
+
+    /// An interface tuple change builds a different probe key — the cache
+    /// cannot answer for it even inside its 30s.
+    #[test]
+    fn an_iface_change_rekeys_the_probe() {
+        let (at, seen, handle) = family_stub(2, [93, 184, 216, 63], V6_PUBLIC);
+        let mut r = resolver(at).with_ipv6_probe_server("v6probe.test");
+        r.probe.connect_hook = Some(Box::new(|_: &Ipv6Addr| true));
+        r.update_ipv6_preference(0);
+        assert_eq!(seen.lock().expect("seen").len(), 1);
+        r.iface.name = "en1".into();
+        r.update_ipv6_preference(1);
+        assert_eq!(seen.lock().expect("seen").len(), 2, "new key, new probe");
+        handle.join().expect("stub");
+    }
+
+    /// `updateIPv6Preference`'s else branch: no v4 claim and v6 already
+    /// proven — the v6-only path — prefers v6 without touching the probe.
+    #[test]
+    fn the_v6_only_path_prefers_ipv6_without_probing() {
+        let mut r =
+            resolver("9.9.9.9:53".parse().expect("addr")).with_ipv6_probe_server("v6probe.test");
+        r.iface.supports_ipv4 = false;
+        r.ipv6_enabled = true;
+        r.update_ipv6_preference(0);
+        assert!(r.prefer_ipv6);
+    }
+
+    /// `supportsIPv4 || !isIPv6Enabled` with neither claim nor verdict —
+    /// the probe cancels and `preferIPv6` clears.
+    #[test]
+    fn the_no_v6_claim_path_cancels_and_clears_preference() {
+        let mut r = resolver("9.9.9.9:53".parse().expect("addr"));
+        r.tunnel_supports_ipv6 = false;
+        r.ipv6_enabled = false;
+        r.prefer_ipv6 = true; // a stale preference the update must drop
+        r.probe.in_flight = "key".into();
+        r.probe.active = true;
+        r.update_ipv6_preference(0);
+        assert!(!r.prefer_ipv6);
+        assert!(r.probe.in_flight.is_empty());
+        assert!(!r.probe.active);
+    }
+
+    /// `queryWithHost:`'s opt-0x08 fork, resolved: with `isIPv6Enabled` clear
+    /// the same answers that pass `supportsIPv6` fail the IP4P gate.
+    #[test]
+    fn an_unproven_want_aaaa_query_takes_the_ip4p_gate() {
+        let (at, _seen, handle) = family_stub(4, [93, 184, 216, 64], V6_PUBLIC);
+        let mut r = resolver(at); // no probe server → verdict stays unproven
+        let opts = ResolveOptions {
+            prefer_ipv6: true,
+            ..Default::default()
+        };
+        let first = r.resolve("unproven.test", &opts, 0).expect("resolve");
+        assert!(first.ip6.is_none(), "real v6 dropped by the IP4P gate");
+        assert_eq!(first.ip4, Some(Ipv4Addr::new(93, 184, 216, 64)));
+        // A proven verdict flips the same query to native `supportsIPv6`.
+        r.ipv6_enabled = true;
+        let proven = r.resolve("proven.test", &opts, 0).expect("resolve");
+        assert_eq!(proven.ip6, Some(Ipv6Addr::from(V6_PUBLIC)));
+        assert_eq!(proven.ip4, Some(Ipv4Addr::new(93, 184, 216, 64)));
+        handle.join().expect("stub");
+    }
+
+    /// The lazy re-fire: a want-AAAA resolve on an unprobed resolver runs the
+    /// probe first — the stub sees the probe's AAAA before the query's own.
+    #[test]
+    fn a_want_aaaa_resolve_fires_the_probe_first() {
+        let (at, seen, handle) = family_stub(3, [93, 184, 216, 65], V6_PUBLIC);
+        let mut r = resolver(at).with_ipv6_probe_server("v6probe.test");
+        r.probe.connect_hook = Some(Box::new(|_: &Ipv6Addr| true));
+        let result = r
+            .resolve(
+                "lazy.test",
+                &ResolveOptions {
+                    prefer_ipv6: true,
+                    ..Default::default()
+                },
+                0,
+            )
+            .expect("resolve");
+        assert!(r.ipv6_enabled);
+        assert_eq!(result.ip6, Some(Ipv6Addr::from(V6_PUBLIC)));
+        let asked = seen.lock().expect("seen").clone();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[0].1, dns::TYPE_AAAA, "the probe's AAAA went first");
+        handle.join().expect("stub");
+    }
+
+    /// `cancel` drops the in-flight probe — `isCurrent` fails against it.
+    #[test]
+    fn a_cancelled_probe_is_no_longer_current() {
+        let mut p = Ipv6Probe::new();
+        p.in_flight = "key".into();
+        p.generation = 3;
+        p.active = true;
+        assert!(p.is_current("key", 3));
+        p.cancel();
+        assert!(!p.is_current("key", 3));
+        // A bumped generation also fails the gate — stale finishes drop out.
+        p.in_flight = "key".into();
+        assert!(!p.is_current("key", 2));
+    }
+
+    /// `default_options` carries the tunnel's derived `preferIPv6`.
+    #[test]
+    fn default_options_carry_the_derived_preference() {
+        let mut r = resolver("9.9.9.9:53".parse().expect("addr"));
+        assert!(!r.default_options().prefer_ipv6);
+        r.prefer_ipv6 = true;
+        assert!(r.default_options().prefer_ipv6);
     }
 }

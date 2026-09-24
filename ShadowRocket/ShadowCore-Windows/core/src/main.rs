@@ -231,7 +231,20 @@ fn main() {
                     }
                 }
             }
-            (!upstreams.is_empty()).then(|| dns_tunnel::Resolver::new(upstreams))
+            (!upstreams.is_empty()).then(|| {
+                let mut resolver = dns_tunnel::Resolver::new(upstreams);
+                // `ipv6-pober-server` → `DLWDNSIPv6Probe`; the probe runs at
+                // construction the way `updateIPv6Preference` does on the
+                // binary's config load.
+                if let Some(host) = cfg.ipv6_pober_server.clone() {
+                    resolver = resolver.with_ipv6_probe_server(host);
+                    // `now` is the resolver clock's epoch — the verdict cache
+                    // stamps `now + 30` against the same base `Entry::now`
+                    // reports.
+                    resolver.update_ipv6_preference(0);
+                }
+                resolver
+            })
         };
         let direct = crate::backend::direct::new(&crate::backend::Server::default())
             .expect("the direct backend builds");

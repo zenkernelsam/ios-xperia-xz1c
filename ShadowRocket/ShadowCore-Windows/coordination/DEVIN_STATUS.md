@@ -1662,3 +1662,68 @@ holds under a mutex anyway).
     platform dependencies (pure `std` + `FakeIp`).
 - Full suite re-run post-perf-leg → **922 passed / 0 failed / 146 ignored**
   (exit 0, 39.43s). `cargo fmt` clean.
+
+## A48 — `DLWDNSIPv6Probe` + `updateIPv6Preference` (IPv6 probe machine)
+
+### Contract (corpus `raw/-_DLWDNSIPv6Probe_*`, `DLWDNSTunnel_updateIPv6Preference_`, block `0x1000DC568`)
+
+- `probeWithSystemServers:dnsSockets:completion:` — AAAA-only
+  `DLWDNSQuery` (`supportsIPv4=0, supportsIPv6=1`) for `IPv6PoberServer`
+  (`ipv6-pober-server` config), fanned out to every system-server socket;
+  in-flight dedup by probe key; generation guard on finishes.
+- `probeKeyWithHost:` = `"{host}|{ifaceName}|{ifIndex}|{v4}|{v6}|{enabled}"`
+  — the interface tuple re-keys the cache, so an interface change re-probes.
+- `handleDNSResult:` → v6 answer → `connectToIPv6Address:` —
+  `socket(AF_INET6)` + `connect([v6]:443)` under `SO_SNDTIMEO{5s}`
+  (`xmmword_10055FDD0` = `timeval{5,0}`) → `finishProbe` →
+  `cacheExpire = now + 30`.
+- Completion (`0x1000DC568`, sentinel-guarded): `enabled → setIsIPv6Enabled:1`;
+  `!enabled → setSupportsIPv6:0`.
+- `updateIPv6Preference` tree: `supportsIPv4 || !isIPv6Enabled` →
+  `(supportsIPv6 || isIPv6Enabled) ? probe : (cancel, preferIPv6=0)`;
+  else (`!supportsIPv4 && isIPv6Enabled`) → `preferIPv6=1`.
+- `queryWithHost:` opt-0x08 fork: `isIPv6Enabled ? supportsIPv6 : supportsIP4P`
+  — **the probe verdict is what turns a want-AAAA query into native-v6
+  acceptance**; unprobed resolvers take the IP4P shape gate.
+
+### Implementation (`core/src/dns_tunnel.rs`, `config.rs`, `main.rs`, `inbound/mod.rs`, `udp_entry.rs`)
+
+- `Ipv6Probe` (host/cache_key/cache_result/cache_valid/cache_expire=
+  now+30/in_flight/generation/active + `connect_hook` test seam replacing
+  only the `socket/connect` syscall), `IfaceState` (the probe-key tuple),
+  `Resolver::{iface, tunnel_supports_ipv6, ipv6_enabled, prefer_ipv6, probe}`.
+- `Resolver::update_ipv6_preference(now)` — the exact tree; `probe_ipv6`
+  sync-folds cache-hit → AAAA-only fan-out → `probe_connect` (real
+  `TcpStream::connect_timeout([v6]:443, 5s)` in production) → `finish_probe`
+  (generation+key gate, 30s stamp).
+- `resolve()` lazy re-fire: a want-AAAA query that finds the 30s verdict
+  spent (or never run) calls `update_ipv6_preference` first — the sync
+  equivalent of the binary's event-driven `testIPv6Enabled`.
+- The AAAA absorb gate is now probe-derived:
+  `v6_native = supports_ipv6 && !supports_ip4p && ipv6_enabled`; a failed
+  or absent probe downgrades want-AAAA acceptance to the IP4P shape —
+  **behavioral change vs A47** (`supports_ipv6:true` alone no longer
+  accepts real v6; `ipv6_enabled` must be proven or seeded).
+- `default_options()` carries the derived `preferIPv6`; `dns.lookup`'s
+  explicit `preferIPv6` still wins. `udp_entry::resolve_addr` and the four
+  `inbound` consult sites now pass `default_options()` and dial
+  `preferred_ip(resolver.prefer_ipv6)`.
+- Config: `ipv6_pober_server` (`ipv6-pober-server`) →
+  `with_ipv6_probe_server` + `update_ipv6_preference` at `main.rs`
+  construction (the binary's config-load trigger). TUN-entry resolver
+  carries no config — probe opt-in there (documented divergence).
+
+### Tests — 12 new legs (44 dns_tunnel total)
+
+probe-key format, no-server→claim cleared, happy path (AAAA-only query,
+connect addr asserted, `isIPv6Enabled`, 30s cache hit), negative verdict
+cached + claim re-clear, 30s expiry re-probe, iface re-key, v6-only→prefer,
+no-claim→cancel+prefer cleared, IP4P gate under unproven verdict,
+lazy re-fire ordering (probe AAAA before target query), cancel/generation
+guard, `default_options` preference.
+
+- `cargo test dns_tunnel` → **44 passed / 0 failed / 7 ignored** (exit 0).
+- Full suite → **934 passed / 0 failed / 146 ignored** (exit 0, 40.71s).
+- `cargo fmt` clean. One unrelated `tls::shutdown_write` flake observed
+  mid-suite (timing window; green solo and on re-run) — pre-existing, not
+  A48.

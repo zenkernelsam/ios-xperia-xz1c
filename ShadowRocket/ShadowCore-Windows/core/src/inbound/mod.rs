@@ -272,12 +272,8 @@ fn handle(
                             .lock()
                             .ok()
                             .and_then(|mut r| {
-                                r.resolve(
-                                    host,
-                                    &crate::dns_tunnel::ResolveOptions::default(),
-                                    c.now(),
-                                )
-                                .ok()
+                                let opts = r.default_options();
+                                r.resolve(host, &opts, c.now()).ok()
                             })
                             .is_some_and(|resp| resp.has_any()),
                         None => {
@@ -378,14 +374,12 @@ fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
     if d.needs_resolve() && literal.is_none() {
         let answer = consult.resolver.as_ref().and_then(|r| {
             r.lock().ok().and_then(|mut resolver| {
+                let opts = resolver.default_options();
+                let prefer = opts.prefer_ipv6;
                 resolver
-                    .resolve(
-                        host,
-                        &crate::dns_tunnel::ResolveOptions::default(),
-                        consult.now(),
-                    )
+                    .resolve(host, &opts, consult.now())
                     .ok()
-                    .and_then(|resp| resp.preferred_ip(false))
+                    .and_then(|resp| resp.preferred_ip(prefer))
             })
         });
         match answer {
@@ -419,14 +413,12 @@ fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
             m.final_host().and_then(|h| {
                 consult.resolver.as_ref().and_then(|r| {
                     r.lock().ok().and_then(|mut resolver| {
+                        let opts = resolver.default_options();
+                        let prefer = opts.prefer_ipv6;
                         resolver
-                            .resolve(
-                                h,
-                                &crate::dns_tunnel::ResolveOptions::default(),
-                                consult.now(),
-                            )
+                            .resolve(h, &opts, consult.now())
                             .ok()
-                            .and_then(|resp| resp.preferred_ip(false))
+                            .and_then(|resp| resp.preferred_ip(prefer))
                             .map(|ip| ip.to_string())
                     })
                 })
@@ -738,14 +730,12 @@ fn udp_associate(
                     if d.needs_resolve() && host.parse::<IpAddr>().is_err() {
                         let answer = consult.resolver.as_ref().and_then(|r| {
                             r.lock().ok().and_then(|mut resolver| {
+                                let opts = resolver.default_options();
+                                let prefer = opts.prefer_ipv6;
                                 resolver
-                                    .resolve(
-                                        &host,
-                                        &crate::dns_tunnel::ResolveOptions::default(),
-                                        consult.now(),
-                                    )
+                                    .resolve(&host, &opts, consult.now())
                                     .ok()
-                                    .and_then(|resp| resp.preferred_ip(false))
+                                    .and_then(|resp| resp.preferred_ip(prefer))
                             })
                         });
                         match answer {
