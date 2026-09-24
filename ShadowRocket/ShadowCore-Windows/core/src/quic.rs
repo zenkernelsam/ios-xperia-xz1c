@@ -459,6 +459,15 @@ impl Quic {
         self.closed_recv.contains(&id)
     }
 
+    /// `SSL_get0_alpn_selected` — the negotiated ALPN, once the handshake
+    /// has completed (`notifyDidHandshake` reads it to pick the DoQ mode).
+    pub fn alpn(&self) -> Option<Vec<u8>> {
+        let hd = self.conn.crypto_session().handshake_data()?;
+        hd.downcast::<qp::crypto::rustls::HandshakeData>()
+            .ok()?
+            .protocol
+    }
+
     /// TLS 1.3 exported keying material — `SSL_export_keying_material`, used by
     /// TUIC/Juicity authenticate (`label` = raw uuid, `context` = password).
     pub fn export_keying_material(

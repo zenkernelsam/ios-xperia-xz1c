@@ -51,7 +51,7 @@ pub fn exchange<S: Read + Write>(
 
 /// `base64UrlEncodedString` — URL-safe alphabet, no padding, which is what a
 /// DoH `?dns=` parameter carries.
-fn base64url(data: &[u8]) -> String {
+pub(crate) fn base64url(data: &[u8]) -> String {
     const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(data.len() * 4 / 3 + 4);
     for chunk in data.chunks(3) {

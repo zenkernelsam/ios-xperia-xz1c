@@ -1487,3 +1487,15 @@ W1（本轮新增，已实现并全绿）：R000-F02~F07、F09 数据完整性/�
 - 复现：`. .\core\scripts\windows-env.ps1`（PowerShell）或 `. ./core/scripts/windows-env.sh`（Git Bash）→ `cargo test`、`cargo build --release`、`bash core/scripts/interop.sh`。
 - W1 语义证据来自 `analysis/.ida-mcp/raw` 反编译语料 + IDA Pro MCP 实时核对：`DLWTcpStream::sendToClientWithBytes:`/`sendPendingData`/`close`、`DLWProxyStream` 的 SOCKS5/HTTP 握手与回复路径、`DLWSSBackend` 的 `backendWriteData:`。
 - 互通对端为 Go 独立实现（`core/scripts/interop`，仅测试用），非生产依赖。
+
+## A45 — `DLWDoqSocket` clone (DoQ + DoH3) — WORKING checkpoint
+
+New `core/src/doq.rs` (~1530 lines): the binary's dual-mode DNS-over-QUIC socket.
+
+- **ALPN matrix**: `h3://` offers `h3`; `quic://`/`doq://` offers `doq-i02, doq-i00, doq, dq` in the binary's order. `notifyDidHandshake`'s `SSL_get0_alpn_selected` is `Quic::alpn()` (new accessor in `quic.rs`); exact `doq` sets `flags |= 0x20` (RFC 9250 `[len:2BE]` framing + `doq_request_s` id-restore parser), draft ALPNs run unframed.
+- **Write path**: `DLWDoqWritePacket` flattened — RFC mode sends `[len][0x0000][dns[2..]]` (id zeroed on the wire per RFC 9250 §4.2.1), pendings/currentWrite queue semantics, `-230` retry re-arms the stream.
+- **DoH3**: control/QPACK uni streams, SETTINGS first-frame gate, GET (`?dns=base64url`, 6 headers incl. `content-type`) and POST (7th header + DATA body) wire formats; response machine delivers at `ok && len>=3 && (clen==0 || len==clen)` with id rewrite; QPACK-blocked sections retry on encoder progress.
+- **Transport**: `0x400/0x14` stream limits, `0x20000` windows, MTU 1200, `setupQuic` keepalive formula `v22/v23/v24` extracted as `keepalive_params`.
+- **Resolver**: `dns_tunnel::exchange_doq` routes `is_doh3()||is_doq()`; roots predicate extended.
+- **Tests**: 8 unit (framing, parsers, headers, close-gate, keepalive formula) + 4 live loopback QUIC legs (RFC 9250, draft, DoH3 GET, DoH3 POST vs in-process quinn peer). `cargo test doq::` → 12/0. Full suite → **888 passed, 0 failed, 143 ignored** (exit 0, 37.52s).
+

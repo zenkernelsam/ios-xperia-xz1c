@@ -8,9 +8,10 @@
 //! A bare `host:853` is DoT even without a scheme, because `isDoT` is
 //! `type == 2 || (type == 0 && port == 853)`.
 //!
-//! The transports this tree speaks today are UDP, TCP, and TLS; DoH, DoQ and
-//! DNSCrypt parse — so a config naming one is understood — but resolving
-//! through one is refused by name rather than silently sent over UDP.
+//! The transports this tree speaks today are UDP, TCP, TLS, DoH (h1/h2),
+//! and `DLWDoqSocket`'s DoQ + DoH3; DNSCrypt parses — so a config naming
+//! one is understood — but resolving through one is refused by name
+//! rather than silently sent over UDP.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};

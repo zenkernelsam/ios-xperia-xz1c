@@ -120,7 +120,7 @@ impl Resolver {
         let roots = upstreams
             .order()
             .iter()
-            .any(|s| s.is_dot() || (s.is_doh() && !s.is_doh3()))
+            .any(|s| s.is_dot() || s.is_doh() || s.is_doq())
             .then(|| {
                 Arc::new(rustls::RootCertStore::from_iter(
                     webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
@@ -189,7 +189,11 @@ impl Resolver {
             self.exchange_stream(server, &query, false)
         } else if server.is_dot() {
             self.exchange_stream(server, &query, true)
-        } else if server.is_doh() && !server.is_doh3() {
+        } else if server.is_doh3() || server.is_doq() {
+            // `createSocketWithServer:` — isDoH3 and isDoQ both land on
+            // `DLWDoqSocket`; the socket's own `0x40` flag picks the dialect.
+            self.exchange_doq(server, &query)
+        } else if server.is_doh() {
             self.exchange_doh(server, &query)
         } else {
             match server.kind {
@@ -308,6 +312,16 @@ impl Resolver {
         )?;
         let h2 = tls.alpn().as_deref() == Some(b"h2");
         doh::exchange(&mut tls, h2, server, query)
+    }
+
+    /// `DLWDoqSocket`: QUIC to the upstream — ALPN `h3` for `h3://`
+    /// (DoH3) and `doq-i02/doq-i00/doq/dq` for `quic://`/`doq://`, with
+    /// the socket's `0x20` flag keying RFC 9250 framing off the
+    /// negotiated protocol.
+    fn exchange_doq(&self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+        let addr = self.socket_addr(server).map_err(io::Error::other)?;
+        let mut sock = crate::doq::Socket::connect(server, addr, self.roots.clone(), self.timeout)?;
+        sock.query(query, self.timeout)
     }
 }
 

@@ -17,6 +17,7 @@ mod dns;
 mod dns_server;
 mod dns_tunnel;
 mod doh;
+mod doq;
 mod fakeip;
 mod h2;
 mod h2mux;
