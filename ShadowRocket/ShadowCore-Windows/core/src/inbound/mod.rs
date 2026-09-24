@@ -670,7 +670,7 @@ fn udp_associate(
                                 Err(_) => continue,
                             };
                             if guard.contains(v4) {
-                                match guard.domain_of(v4, consult.now()) {
+                                match guard.domain_of(v4) {
                                     Some(name) => {
                                         let name = name.to_string();
                                         drop(guard);
@@ -1426,11 +1426,7 @@ mod tests {
         let pool: crate::udp_entry::SharedPool = Arc::new(std::sync::Mutex::new(
             crate::fakeip::FakeIp::default_range().expect("the default range"),
         ));
-        let addr = pool
-            .lock()
-            .unwrap()
-            .assign(name, 3600, 0)
-            .expect("the pool has room");
+        let addr = pool.lock().unwrap().assign(name);
         (pool, addr)
     }
 

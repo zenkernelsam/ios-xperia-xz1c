@@ -39,7 +39,9 @@ use std::time::Instant;
 /// The TTL a locally answered name is given. The spec does not record one; this is what
 /// a fake-IP answer usually carries, short enough that the pool does not fill with names
 /// nobody asked for twice.
-const FAKE_TTL: u32 = 60;
+/// `writePacket:ip:ttl:`'s fake-IP arm writes ttl=1 — the answer is
+/// deliberately short-lived; the `_dummyMap` binding itself never expires.
+const FAKE_TTL: u32 = 1;
 
 /// How long a flow may sit idle before its socket is closed. UDP has no FIN, so this is
 /// the only thing that closes one.
@@ -254,13 +256,12 @@ impl Entry {
     /// Answer a query from the pool, the way `dummyIpRecordForName:type:` does, and wrap
     /// it as a datagram from the engine's own DNS address back to the client.
     fn answer_from_pool(&mut self, query: &[u8], to: Ipv4Addr, to_port: u16) -> Option<Vec<u8>> {
-        let now = self.now();
         // The guard cannot outlive the match arms — `refuse` needs `self`
         // mutable, so the pool's answer is computed in a scoped block first.
         // Locking the field (not `self.pool()`) keeps the borrow disjoint.
         let answered = {
             let mut pool = self.pool.lock().expect("pool");
-            dns_tunnel::dummy_answer(&mut pool, query, FAKE_TTL, now)
+            dns_tunnel::dummy_answer(&mut pool, query, FAKE_TTL)
                 .map(|(answer, _)| (answer, pool.dns_address()))
         };
         match answered {
@@ -685,7 +686,7 @@ impl Claim for Entry {
             // once. Anything else is declined so the stack can have it.
             let verdict = {
                 let pool = self.pool.lock().expect("pool");
-                icmp::inspect(packet, &pool, self.now())
+                icmp::inspect(packet, &pool)
             };
             return match verdict {
                 Icmp::TearDown(key) => {
@@ -708,7 +709,6 @@ impl Claim for Entry {
                 &mut self.rejects,
                 self.dns_port,
                 &self.gates,
-                now,
             )
         };
         match action {
@@ -819,9 +819,9 @@ impl Claim for SharedEntry {
 
 /// Unused today, kept because a reply that came from a fake address is the case the
 /// reverse lookup exists for and a caller may want to ask.
-pub fn name_behind(pool: &FakeIp, at: SocketAddr, now: u64) -> Option<String> {
+pub fn name_behind(pool: &FakeIp, at: SocketAddr) -> Option<String> {
     match at.ip() {
-        IpAddr::V4(v4) => pool.domain_of(v4, now).map(|s| s.to_string()),
+        IpAddr::V4(v4) => pool.domain_of(v4).map(|s| s.to_string()),
         IpAddr::V6(_) => None,
     }
 }
@@ -872,7 +872,7 @@ mod tests {
         let addr = response.addresses()[0];
         assert!(e.pool().contains(addr), "the address is from the pool");
         assert_eq!(
-            e.pool().domain_of(addr, 0),
+            e.pool().domain_of(addr),
             Some("ads.example"),
             "and the name is reversable, which is what a later connection needs"
         );
@@ -907,7 +907,7 @@ mod tests {
     #[test]
     fn a_name_without_a_resolver_is_refused_with_a_reason() {
         let mut pool = FakeIp::default_range().expect("default");
-        let addr = pool.assign("needs.resolving", 60, 0).expect("assign");
+        let addr = pool.assign("needs.resolving");
         let mut e = Entry::new(pool, 53, None);
 
         assert!(e.claim(&from_client(addr, 443, b"x")));
@@ -960,7 +960,7 @@ mod tests {
     #[test]
     fn a_name_with_a_resolver_opens_a_flow() {
         let mut pool = FakeIp::default_range().expect("default");
-        let fake = pool.assign("api.example", 60, 0).expect("assign");
+        let fake = pool.assign("api.example");
         let (resolver, handle) = resolver_answering([93, 184, 216, 7]);
         let mut e = Entry::new(pool, 53, Some(resolver));
 
@@ -1114,7 +1114,7 @@ mod tests {
     #[test]
     fn the_fake_address_itself_never_goes_through_cidr_matching() {
         let mut pool = FakeIp::default_range().expect("default");
-        let fake = pool.assign("x.example", 60, 0).expect("assign");
+        let fake = pool.assign("x.example");
         let mut e = Entry::new(pool, 53, None);
         let base = e.pool().base();
         let rules =
@@ -1143,7 +1143,7 @@ mod tests {
     #[test]
     fn a_logical_rule_rejects_a_udp_flow() {
         let mut pool = FakeIp::default_range().expect("default");
-        let fake = pool.assign("x.example", 60, 0).expect("assign");
+        let fake = pool.assign("x.example");
         let mut e = Entry::new(pool, 53, None);
         let rules = crate::rules::load(
             "AND,((DOMAIN-SUFFIX,example),(DEST-PORT,443)),REJECT\nFINAL,DIRECT",
@@ -1175,7 +1175,7 @@ mod tests {
     #[test]
     fn a_domain_rule_decides_a_fake_address_by_its_name() {
         let mut pool = FakeIp::default_range().expect("default");
-        let fake = pool.assign("x.example", 60, 0).expect("assign");
+        let fake = pool.assign("x.example");
         let mut e = Entry::new(pool, 53, None);
         let rules = crate::rules::load("DOMAIN,x.example,REJECT\nFINAL,DIRECT").expect("rules");
         e.set_rules(Some(Arc::new(rules)), None);
@@ -1427,7 +1427,7 @@ mod tests {
     fn an_unreachable_names_domain_flows_and_forgives_missing_ones() {
         let mut e = entry();
         let now = e.now();
-        let fake = e.pool_mut().assign("gone.test", 60, now).expect("a lease");
+        let fake = e.pool_mut().assign("gone.test");
         assert!(e.sessions.touch(
             Destination {
                 host: "gone.test".to_string(),

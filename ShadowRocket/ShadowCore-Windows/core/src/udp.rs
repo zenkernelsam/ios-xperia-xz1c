@@ -383,7 +383,6 @@ pub fn decide(
     _rejects: &mut RejectCache,
     dns_port: u16,
     gates: &Gates,
-    now: u64,
 ) -> Action {
     let key = Destination {
         host: datagram.dst.to_string(),
@@ -457,7 +456,7 @@ pub fn decide(
 
     // A fake address stands for a name, and the name is what the flow has to reach.
     if pool.contains(datagram.dst) {
-        let name = pool.domain_of(datagram.dst, now).map(|s| s.to_string());
+        let name = pool.domain_of(datagram.dst).map(|s| s.to_string());
         return match name {
             Some(name) => Action::Send(Destination {
                 host: name,
@@ -711,7 +710,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates) {
             Action::Answer(answer) => {
                 let (addr, port) = xor_mapped_address(&answer).expect("a mapped address");
                 assert_eq!(addr, Ipv4Addr::new(198, 51, 100, 7), "the configured lie");
@@ -731,7 +730,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Send(dest) => {
                 assert_eq!(dest.host, "203.0.113.9");
                 assert_eq!(dest.port, 3478);
@@ -751,7 +750,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates) {
             Action::Reject { reason, .. } => assert!(reason.contains("disabled"), "got: {reason}"),
             other => panic!("expected a refusal, got {other:?}"),
         }
@@ -770,7 +769,7 @@ mod tests {
 
         let bytes = packet(pool.black_hole_address(), 3478, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("black-hole"), "got: {reason}")
             }
@@ -780,7 +779,7 @@ mod tests {
         let dns = pool.dns_address();
         let bytes = packet(dns, 53, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates) {
             Action::Dns { payload, .. } => assert_eq!(payload, probe()),
             other => panic!("expected a DNS handoff, got {other:?}"),
         }
@@ -798,7 +797,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(142, 250, 72, 14), 443, 40000, b"quic");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("block-quic"), "got: {reason}")
             }
@@ -809,7 +808,7 @@ mod tests {
         let bytes = packet(Ipv4Addr::new(142, 250, 72, 14), 80, 40000, b"quic");
         let d = udp_packet::parse(&bytes).expect("parse");
         assert!(matches!(
-            decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0),
+            decide(&d, &mut pool, &filter, &mut rejects, 53, &gates,),
             Action::Send(_)
         ));
     }
@@ -836,7 +835,7 @@ mod tests {
         ] {
             let bytes = packet(dst, port, 40000, b"query");
             let d = udp_packet::parse(&bytes).expect("parse");
-            let action = decide(&d, &mut pool, &filter, &mut rejects, 53, &gates, 0);
+            let action = decide(&d, &mut pool, &filter, &mut rejects, 53, &gates);
             assert_eq!(
                 matches!(action, Action::Dns { .. }),
                 hit,
@@ -856,7 +855,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(1, 2, 3, 4), 80, 40000, b"x");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Reject { key, reason } => {
                 assert!(reason.contains("not allowed"), "got: {reason}");
                 assert!(key.is_empty(), "nothing to remember");
@@ -875,7 +874,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(1, 1, 1, 1), 53, 40000, b"query");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Send(dest) => {
                 assert_eq!(dest.host, "1.1.1.1");
                 assert_eq!(dest.port, 53);
@@ -894,11 +893,11 @@ mod tests {
         let mut pool = pool();
         let filter = PortFilter::open();
         let mut rejects = RejectCache::new(60);
-        let addr = pool.assign("api.example", 300, 0).expect("assign");
+        let addr = pool.assign("api.example");
 
         let bytes = packet(addr, 443, 40000, b"hello");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Send(dest) => {
                 assert_eq!(dest.host, "api.example", "the name, not the address");
                 assert!(dest.is_domain, "so it has to be resolved");
@@ -919,7 +918,7 @@ mod tests {
 
         let bytes = packet(dns, 53, 40000, b"a query");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Dns {
                 src,
                 sport,
@@ -937,7 +936,7 @@ mod tests {
         // case the original closes on.
         let bytes = packet(dns, 443, 40000, b"not dns");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("stands for nothing"), "got: {reason}")
             }
@@ -957,7 +956,7 @@ mod tests {
         let gateway = pool.gateway_address();
         let bytes = packet(gateway, 80, 40000, b"ping");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Control { payload } => {
                 assert_eq!(payload, b"ping", "the dispatcher sees the payload")
             }
@@ -966,7 +965,7 @@ mod tests {
 
         let bytes = packet(gateway, 81, 40000, b"");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("stands for nothing"), "got: {reason}")
             }
@@ -976,7 +975,7 @@ mod tests {
         let black_hole = pool.black_hole_address();
         let bytes = packet(black_hole, 80, 40000, b"");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("black-hole"), "got: {reason}")
             }
@@ -995,7 +994,7 @@ mod tests {
 
         let bytes = packet(never, 443, 40000, b"x");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates(), 0) {
+        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("stands for nothing"), "got: {reason}")
             }

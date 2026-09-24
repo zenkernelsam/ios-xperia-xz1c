@@ -1951,3 +1951,48 @@ unresolvable policy does not gate; the type-3 re-dispatch is gated too
 - Full suite -> **963 passed / 0 failed / 146 ignored** (exit 0, 39.66s).
 - `cargo fmt` clean.
 - Portability unchanged — std-only control flow.
+
+---
+
+## A54 - fake-IP `_dummyMap`: persistent bidirectional map + wrap-evict + ttl-1 wire answer
+
+### Evidence (PacketTunnel Mach-O)
+
+- `-[DLWDNSContext dummyIpRecordForName:]` / `saveIp:domain:type:ttl:` /
+  `domainOfAddress:` — `_dummyMap` is a persistent bidirectional
+  dictionary: `name -> ip` and `ip -> name`, no TTL, no reaper.
+- `_incrementer` — monotonic walk `range_start..=range_end`; reaching
+  the end wraps to the start and sets `wrapped`.
+- `sub_100521C50` — a wrap that lands on an address still bound to a
+  *different* name removes only that stale forward entry; the slot
+  itself is reused outright (never refused).
+- `-[DLWDNSTunnel writePacket:ip:ttl:]` — the fabricated fake-IP wire
+  answer carries ttl=1 even though the map entry is persistent.
+
+### Implementation
+
+- `FakeIp` — replaced the TTL-lease model (`assign(name, ttl, now) ->
+  Result`, `domain_of(addr, now)`, `expire(now)`) with the persistent
+  bimap: `assign(name) -> Ipv4Addr` (infallible — wraps+evicts),
+  `domain_of(addr) -> Option<&str>` (plain lookup), `cursor`/`wrapped`
+  incrementer state.
+- `dns_tunnel::dummy_answer` — assigns through the pool and builds the
+  answer; reserved-answer substitution in `resolve` also assigns
+  persistently.
+- `udp_entry::FAKE_TTL` — 60 -> 1 (the `writePacket:ip:ttl:` arm).
+- `icmp::inspect` / `udp::decide` — the `now` parameter is gone; the
+  reject cache keeps its own clock.
+- All call sites updated (`dns_tunnel`, `udp_entry`, `udp`, `tunnel`,
+  `inbound`, `icmp`).
+
+### Tests
+
+- Rewrote the fakeip legs to the persistent contract: same-name
+  idempotent re-assign, forward/reverse agreement, **wrap-evict**
+  (`a_full_pool_wraps_and_reuse_evicts_only_the_stale_name`), and an
+  unmapped-in-range address answering nothing.
+- `cargo test -- fakeip icmp:: udp:: udp_entry:: dns_tunnel:` ->
+  **131 passed / 0 failed / 7 ignored** (exit 0).
+- Full suite -> **963 passed / 0 failed / 146 ignored** (exit 0,
+  39.77s).
+- `cargo fmt` clean.

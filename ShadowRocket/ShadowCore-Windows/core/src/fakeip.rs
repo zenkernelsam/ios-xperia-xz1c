@@ -14,9 +14,11 @@
 //! leaves the pool starting at base + 5, which is why allocation does not start at
 //! the base.
 //!
-//! A hit is `(mask & addr) == base`, and the reverse direction is a name-to-address
-//! map with a TTL: the engine stores it when it hijacks a DNS answer and reads it
-//! back when a connection arrives for a fake address.
+//! A hit is `(mask & addr) == base`, and the reverse direction is the persistent
+//! bidirectional `_dummyMap`: the engine stores it when it hijacks a DNS answer
+//! and reads it back when a connection arrives for a fake address. Nothing in the
+//! map expires - only the incrementer wrapping the range evicts, and then only
+//! the stale forward entry of the name whose address is being reused.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -43,15 +45,13 @@ pub enum Derived {
     BlackHole,
 }
 
-/// One allocated name.
-#[derive(Clone, Debug)]
-struct Entry {
-    name: String,
-    /// When this mapping stops being usable, on the caller's clock.
-    expires: u64,
-}
-
 /// A fake-IP range, its allocator and the two directions of the mapping.
+///
+/// `DLWDNSContext._dummyMap` + `_incrementer`: a persistent bidirectional
+/// dictionary, no TTL. The incrementer walks `range_start..=range_end`
+/// monotonically; reaching the end wraps to the start, sets `wrapped`,
+/// and a wrap that lands on an address bound to a *different* name evicts
+/// that stale name (`sub_100521C50`).
 pub struct FakeIp {
     base: u32,
     mask: u32,
@@ -59,13 +59,14 @@ pub struct FakeIp {
     /// The first address that may be handed out: base + 5, because the four after
     /// the base are spoken for.
     first: u32,
-    /// The last address in the range.
+    /// The last address in the range (`_incrementer.range_end`).
     last: u32,
-    /// Where the next allocation looks, so a pool with room in it is not scanned
-    /// from the start every time.
+    /// `_incrementer.current_ip` — the next candidate, handed out blindly.
     cursor: u32,
+    /// `_incrementer.wrapped` — set once the cursor has wrapped the range.
+    wrapped: bool,
     by_name: HashMap<String, Ipv4Addr>,
-    by_addr: HashMap<u32, Entry>,
+    by_addr: HashMap<u32, String>,
 }
 
 impl FakeIp {
@@ -133,6 +134,7 @@ impl FakeIp {
             first: base + 5,
             last: base | !mask,
             cursor: base + 5,
+            wrapped: false,
             by_name: HashMap::new(),
             by_addr: HashMap::new(),
         }
@@ -181,92 +183,41 @@ impl FakeIp {
         Ipv4Addr::from(self.base + 4)
     }
 
-    /// Hand a name an address, or hand back the one it already has.
-    ///
-    /// Idempotent on purpose: a domain asked for twice must not take two addresses,
-    /// or the reverse lookup could only answer for one of them. A live mapping's TTL
-    /// is refreshed instead of replaced.
-    pub fn assign(&mut self, name: &str, ttl: u64, now: u64) -> Result<Ipv4Addr, String> {
+    /// `-[DLWDNSContext dummyIpRecordForName:]` — hand a name an address,
+    /// or hand back the one it already has. The map is persistent: an
+    /// existing binding answers verbatim, and a new one takes the
+    /// incrementer's current address outright. Only a wrap that reuses a
+    /// live slot evicts — and only the *other* name's forward entry.
+    pub fn assign(&mut self, name: &str) -> Ipv4Addr {
         if let Some(existing) = self.by_name.get(name).copied() {
-            self.by_addr.insert(
-                u32::from(existing),
-                Entry {
-                    name: name.to_string(),
-                    expires: now.saturating_add(ttl),
-                },
-            );
-            return Ok(existing);
+            return existing;
         }
-        let slot = self.free_slot(now)?;
-        let addr = Ipv4Addr::from(slot);
-        self.by_name.insert(name.to_string(), addr);
-        self.by_addr.insert(
-            slot,
-            Entry {
-                name: name.to_string(),
-                expires: now.saturating_add(ttl),
-            },
-        );
-        Ok(addr)
-    }
-
-    /// Find a slot that is free, dropping entries whose TTL has passed as it goes.
-    fn free_slot(&mut self, now: u64) -> Result<u32, String> {
-        let span = (self.last - self.first) as u64 + 1;
         let mut candidate = self.cursor;
-        for _ in 0..span {
-            if let Some(entry) = self.by_addr.get(&candidate) {
-                if entry.expires <= now {
-                    let expired = self.by_addr.remove(&candidate).expect("just read");
-                    self.by_name.remove(&expired.name);
-                } else {
-                    candidate = self.step(candidate);
-                    continue;
+        if candidate > self.last {
+            candidate = self.first;
+            self.wrapped = true;
+        }
+        self.cursor = candidate + 1;
+        if self.wrapped {
+            // `sub_100521C50` — a reused address still naming a different
+            // name drops that stale forward mapping.
+            if let Some(old) = self.by_addr.get(&candidate) {
+                if old != name {
+                    let old = old.clone();
+                    self.by_name.remove(&old);
                 }
             }
-            self.cursor = self.step(candidate);
-            return Ok(candidate);
         }
-        // Refusing beats evicting: the alternative is silently breaking a mapping a
-        // connection may be using right now, and a pool this size only gets here
-        // under a workload that has other problems.
-        Err(format!(
-            "the fake-IP pool is full: {} addresses are all live",
-            span
-        ))
+        let addr = Ipv4Addr::from(candidate);
+        self.by_name.insert(name.to_string(), addr);
+        self.by_addr.insert(candidate, name.to_string());
+        addr
     }
 
-    fn step(&self, from: u32) -> u32 {
-        if from >= self.last {
-            self.first
-        } else {
-            from + 1
-        }
-    }
-
-    /// The name a fake address stands for, if it still stands for one.
-    pub fn domain_of(&self, addr: Ipv4Addr, now: u64) -> Option<&str> {
-        let entry = self.by_addr.get(&u32::from(addr))?;
-        if entry.expires <= now {
-            return None;
-        }
-        Some(entry.name.as_str())
-    }
-
-    /// Drop every mapping whose TTL has passed, so the addresses come back.
-    pub fn expire(&mut self, now: u64) -> usize {
-        let dead: Vec<u32> = self
-            .by_addr
-            .iter()
-            .filter(|(_, e)| e.expires <= now)
-            .map(|(a, _)| *a)
-            .collect();
-        for addr in &dead {
-            if let Some(entry) = self.by_addr.remove(addr) {
-                self.by_name.remove(&entry.name);
-            }
-        }
-        dead.len()
+    /// `domainOfAddress:` — the name a fake address stands for. The map
+    /// never expires, so this is a plain lookup.
+    pub fn domain_of(&self, addr: Ipv4Addr) -> Option<&str> {
+        self.by_addr.get(&u32::from(addr)).map(String::as_str)
     }
 
     pub fn live(&self) -> usize {
@@ -333,28 +284,27 @@ mod tests {
 
         // And the allocator walks past all four, whatever order it is asked in.
         for i in 0..40 {
-            let got = pool
-                .assign(&format!("host{i}.test"), 60, 0)
-                .expect("assign");
+            let got = pool.assign(&format!("host{i}.test"));
             assert_eq!(pool.derived(got), None, "{got} is a reserved address");
         }
     }
 
     /// Idempotence is the property the reverse lookup depends on: a domain asked for
     /// twice must hold one address, or `domain_of` could only answer for one of the
-    /// two.
+    /// two. `_dummyMap` is persistent - the second call answers verbatim and no
+    /// time ever makes the binding lapse.
     #[test]
     fn assigning_the_same_name_twice_is_the_same_address_and_is_idempotent() {
         let mut pool = FakeIp::default_range().expect("default");
-        let first = pool.assign("example.test", 60, 100).expect("assign");
-        let again = pool.assign("example.test", 60, 200).expect("assign");
+        let first = pool.assign("example.test");
+        let again = pool.assign("example.test");
         assert_eq!(first, again);
         assert_eq!(pool.live(), 1, "one name, one mapping");
-
-        // The second call refreshed the TTL rather than ignoring it: the mapping runs
-        // out sixty seconds after the second call, not the first.
-        assert!(pool.domain_of(first, 259).is_some());
-        assert!(pool.domain_of(first, 260).is_none());
+        assert_eq!(
+            pool.domain_of(first),
+            Some("example.test"),
+            "nothing lapses"
+        );
     }
 
     /// The two directions agree, and an address nobody handed out answers nothing.
@@ -362,27 +312,17 @@ mod tests {
     fn the_reverse_lookup_agrees_with_the_forward_one() {
         let mut pool = FakeIp::default_range().expect("default");
         for (i, name) in ["a.test", "b.test", "c.test"].iter().enumerate() {
-            let addr = pool.assign(name, 300, 0).expect("assign");
-            assert_eq!(pool.domain_of(addr, 0), Some(*name));
+            let addr = pool.assign(name);
+            assert_eq!(pool.domain_of(addr), Some(*name));
             assert_eq!(u32::from(addr), u32::from(pool.base()) + 5 + i as u32);
         }
-        assert_eq!(
-            pool.domain_of(ip("198.18.9.9"), 0),
-            None,
-            "never handed out"
-        );
-        assert_eq!(
-            pool.domain_of(ip("203.0.113.1"), 0),
-            None,
-            "not ours at all"
-        );
+        assert_eq!(pool.domain_of(ip("198.18.9.9")), None, "never handed out");
+        assert_eq!(pool.domain_of(ip("203.0.113.1")), None, "not ours at all");
     }
 
-    /// Recycling: a TTL that has passed stops answering, and the slot comes back -
-    /// including without being asked to, because an allocation that has to scan for a
     /// A pool smaller than the parser would accept: the binary never ships a /29,
     /// but the allocator's mechanics are the same at any size, and a pool of three
-    /// makes reuse observable instead of needing 131 000 names.
+    /// makes the wrap observable instead of needing 131 000 names.
     fn for_test(range: &str) -> FakeIp {
         let (addr, bits) = range.split_once('/').expect("a.b.c.d/n");
         let base: Ipv4Addr = addr.parse().expect("address");
@@ -391,51 +331,49 @@ mod tests {
         FakeIp::from_parts(u32::from(base) & mask, mask, prefix_len)
     }
 
-    /// free slot may as well take one that has run out rather than give up. The
-    /// assertions are about addresses being reusable rather than about which slot a
-    /// cursor happens to reach next.
+    /// `sub_100521C50`: the incrementer never refuses. Filling the range wraps the
+    /// cursor to `first`, and the address a wrap reuses keeps its slot - the name
+    /// it used to stand for is the only thing evicted. A /29 has three slots past
+    /// the four derived addresses.
     #[test]
-    fn an_expired_mapping_stops_answering_and_its_address_comes_back() {
+    fn a_full_pool_wraps_and_reuse_evicts_only_the_stale_name() {
         let mut pool = for_test("198.18.0.0/29");
         for i in 0..3 {
-            pool.assign(&format!("h{i}.test"), 10, 0).expect("assign");
+            pool.assign(&format!("h{i}.test"));
         }
         assert_eq!(pool.live(), 3, "three slots, all taken");
+        let first = ip("198.18.0.5");
+        assert_eq!(pool.domain_of(first), Some("h0.test"));
 
-        let first = pool.assign("h0.test", 10, 0).expect("assign");
-        assert_eq!(pool.domain_of(first, 11), None, "past its TTL");
+        // The next allocation wraps onto +5 and hands it to the new name outright.
+        let taken = pool.assign("fresh.test");
+        assert_eq!(taken, first, "the wrapped cursor reuses the first slot");
+        assert_eq!(pool.domain_of(first), Some("fresh.test"));
+        assert_eq!(pool.live(), 3, "the slot never emptied");
 
-        // The next allocation reclaims that slot on its own.
-        let taken = pool.assign("fresh.test", 10, 11).expect("assign");
-        assert!(pool.contains(taken), "{taken} came from the pool");
-        assert_eq!(pool.derived(taken), None, "and not from the reserved four");
-        assert_eq!(pool.domain_of(taken, 11), Some("fresh.test"));
-        assert_eq!(pool.live(), 3, "one gone, one added");
-
-        // Reaping on demand reports only what is left over.
-        assert_eq!(pool.expire(11), 2, "the other two had run out too");
-        assert_eq!(pool.live(), 1, "fresh.test is still inside its TTL");
-        assert_eq!(pool.expire(11), 0, "and expiring again is a no-op");
+        // `h0.test` lost only its forward entry: asking again hands it the *next*
+        // slot, which is `h1.test`'s - so h1 is evicted in turn.
+        let rebound = pool.assign("h0.test");
+        assert_eq!(rebound, ip("198.18.0.6"));
+        assert_eq!(pool.domain_of(rebound), Some("h0.test"));
+        assert_eq!(
+            pool.domain_of(ip("198.18.0.7")),
+            Some("h2.test"),
+            "untouched"
+        );
+        assert_eq!(pool.live(), 3);
     }
 
-    /// A pool with no room refuses instead of evicting a mapping that a connection
-    /// may be using. A /28 holds eleven addresses past the four derived ones.
+    /// An address in the range that was never assigned, or one the wrap has
+    /// already taken for another name, answers nothing - `domain_of` is a plain
+    /// lookup with no clock.
     #[test]
-    fn a_full_pool_is_refused_rather_than_evicting_a_live_mapping() {
-        let mut pool = for_test("198.18.0.0/28");
-        let mut handed = Vec::new();
-        for i in 0..11 {
-            handed.push(pool.assign(&format!("h{i}.test"), 600, 0).expect("assign"));
-        }
-        let refused = pool.assign("one.too.many", 600, 0).err().expect("refused");
-        assert!(refused.contains("full"), "got: {refused}");
-        for addr in handed {
-            assert!(pool.domain_of(addr, 0).is_some(), "nothing was evicted");
-        }
-
-        // Once a mapping runs out, the same call succeeds again.
-        assert_eq!(pool.expire(601), 11);
-        assert!(pool.assign("now.there.is.room", 600, 601).is_ok());
+    fn an_unmapped_address_in_the_range_answers_nothing() {
+        let mut pool = for_test("198.18.0.0/29");
+        assert_eq!(pool.domain_of(ip("198.18.0.5")), None);
+        pool.assign("only.test");
+        assert_eq!(pool.domain_of(ip("198.18.0.5")), Some("only.test"));
+        assert_eq!(pool.domain_of(ip("198.18.0.6")), None, "not handed out yet");
     }
 
     /// `sub_100045D50`'s rules, all of them: a real mask, never longer than a /16,

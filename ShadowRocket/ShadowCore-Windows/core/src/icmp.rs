@@ -42,15 +42,15 @@ pub enum Icmp {
 ///
 /// `pool` is consulted for the embedded source exactly as `domainOfAddress:` was:
 /// a fake address stands for the name it was minted for, so the key matches the
-/// domain-keyed flow that delivered it. `now` is the clock the pool's reverse
+/// domain-keyed flow that delivered it.
 /// map expires against.
-pub fn inspect(packet: &[u8], pool: &FakeIp, now: u64) -> Icmp {
+pub fn inspect(packet: &[u8], pool: &FakeIp) -> Icmp {
     let Some(&first) = packet.first() else {
         return Icmp::Foreign;
     };
     match first >> 4 {
-        4 => unreachable4(packet, pool, now),
-        6 => unreachable6(packet, pool, now),
+        4 => unreachable4(packet, pool),
+        6 => unreachable6(packet, pool),
         _ => Icmp::Foreign,
     }
 }
@@ -124,7 +124,7 @@ fn reject6(packet: &[u8], expired: bool) -> Option<Vec<u8>> {
 }
 
 /// The IPv4 half: ICMP type 3 over an embedded IPv4 UDP datagram.
-fn unreachable4(packet: &[u8], pool: &FakeIp, now: u64) -> Icmp {
+fn unreachable4(packet: &[u8], pool: &FakeIp) -> Icmp {
     let len = packet.len();
     // The outer header alone has to fit before anything can be read from it.
     if len < 20 {
@@ -158,7 +158,7 @@ fn unreachable4(packet: &[u8], pool: &FakeIp, now: u64) -> Icmp {
         packet[embedded + 15],
     );
     let name = pool
-        .domain_of(remote, now)
+        .domain_of(remote)
         .map(str::to_string)
         .unwrap_or_else(|| remote.to_string());
     let udp = embedded + embedded_ihl;
@@ -168,7 +168,7 @@ fn unreachable4(packet: &[u8], pool: &FakeIp, now: u64) -> Icmp {
 }
 
 /// The IPv6 half: ICMPv6 type 1 over an embedded IPv6 UDP datagram.
-fn unreachable6(packet: &[u8], pool: &FakeIp, now: u64) -> Icmp {
+fn unreachable6(packet: &[u8], pool: &FakeIp) -> Icmp {
     // 40 outer + 8 ICMPv6 + 40 embedded + 8 UDP = the smallest packet that can
     // carry a teardown; every offset below is fixed because IPv6 has no IHL.
     if packet.len() < 96 {
@@ -190,7 +190,7 @@ fn unreachable6(packet: &[u8], pool: &FakeIp, now: u64) -> Icmp {
         && (octets[8..12] == [0, 0, 0xff, 0xff] || octets[8..12] == [0xff, 0xff, 0, 0])
     {
         let remote = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
-        pool.domain_of(remote, now)
+        pool.domain_of(remote)
             .map(str::to_string)
             .unwrap_or_else(|| remote.to_string())
     } else {
@@ -263,7 +263,7 @@ mod tests {
             53000,
         );
         assert_eq!(
-            inspect(&p, &pool(), 0),
+            inspect(&p, &pool()),
             Icmp::TearDown("93.184.216.34:443:53000".to_string()),
             "remote:sport-of-embedded:client-port, in the relay key's order"
         );
@@ -272,10 +272,10 @@ mod tests {
     #[test]
     fn a_mapped_remote_names_the_domain_behind_it() {
         let mut pool = pool();
-        let fake = pool.assign("a.test", 60, 0).expect("a lease");
+        let fake = pool.assign("a.test");
         let p = v4_unreachable(0, fake, Ipv4Addr::new(198, 18, 0, 10), 443, 53000);
         assert_eq!(
-            inspect(&p, &pool, 0),
+            inspect(&p, &pool),
             Icmp::TearDown("a.test:443:53000".to_string()),
             "the flow was filed under the name, so the key has to be too"
         );
@@ -290,17 +290,17 @@ mod tests {
             443,
             53000,
         );
-        assert_eq!(inspect(&p, &pool(), 0), Icmp::Consumed);
+        assert_eq!(inspect(&p, &pool()), Icmp::Consumed);
     }
 
     #[test]
     fn malformed_and_foreign_packets_are_not_claimed() {
-        assert_eq!(inspect(&[], &pool(), 0), Icmp::Foreign);
-        assert_eq!(inspect(&[0x45; 19], &pool(), 0), Icmp::Foreign, "too short");
+        assert_eq!(inspect(&[], &pool()), Icmp::Foreign);
+        assert_eq!(inspect(&[0x45; 19], &pool()), Icmp::Foreign, "too short");
         let mut not_icmp = vec![0u8; 40];
         not_icmp[0] = 0x45;
         not_icmp[9] = 17;
-        assert_eq!(inspect(&not_icmp, &pool(), 0), Icmp::Foreign);
+        assert_eq!(inspect(&not_icmp, &pool()), Icmp::Foreign);
         let mut echo = v4_unreachable(
             0,
             Ipv4Addr::new(93, 184, 216, 34),
@@ -310,7 +310,7 @@ mod tests {
         );
         echo[20] = 8;
         assert_eq!(
-            inspect(&echo, &pool(), 0),
+            inspect(&echo, &pool()),
             Icmp::Foreign,
             "echo is the stack's"
         );
@@ -326,9 +326,9 @@ mod tests {
             53000,
         );
         bad[28 + 9] = 6;
-        assert_eq!(inspect(&bad, &pool(), 0), Icmp::Consumed, "embedded TCP");
+        assert_eq!(inspect(&bad, &pool()), Icmp::Consumed, "embedded TCP");
         bad[28] = 0x60;
-        assert_eq!(inspect(&bad, &pool(), 0), Icmp::Consumed, "embedded IPv6");
+        assert_eq!(inspect(&bad, &pool()), Icmp::Consumed, "embedded IPv6");
     }
 
     #[test]
@@ -336,7 +336,7 @@ mod tests {
         let remote: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let p = v6_unreachable(remote, [0; 16], 443, 53000);
         assert_eq!(
-            inspect(&p, &pool(), 0),
+            inspect(&p, &pool()),
             Icmp::TearDown("2001:db8::1:443:53000".to_string())
         );
     }
@@ -344,14 +344,14 @@ mod tests {
     #[test]
     fn a_v4_mapped_v6_remote_asks_the_pool() {
         let mut pool = pool();
-        let fake = pool.assign("v6.test", 60, 0).expect("a lease");
+        let fake = pool.assign("v6.test");
         let mut remote = [0u8; 16];
         remote[10] = 0xff;
         remote[11] = 0xff;
         remote[12..16].copy_from_slice(&fake.octets());
         let p = v6_unreachable(remote, [0; 16], 443, 53000);
         assert_eq!(
-            inspect(&p, &pool, 0),
+            inspect(&p, &pool),
             Icmp::TearDown("v6.test:443:53000".to_string())
         );
     }
@@ -361,14 +361,14 @@ mod tests {
         let remote: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let mut p = v6_unreachable(remote, [0; 16], 443, 53000);
         p[40] = 128;
-        assert_eq!(inspect(&p, &pool(), 0), Icmp::Foreign, "echo request");
+        assert_eq!(inspect(&p, &pool()), Icmp::Foreign, "echo request");
         let mut p = v6_unreachable(remote, [0; 16], 443, 53000);
         p[6] = 17;
-        assert_eq!(inspect(&p, &pool(), 0), Icmp::Foreign, "plain UDP");
+        assert_eq!(inspect(&p, &pool()), Icmp::Foreign, "plain UDP");
         p[6] = 58;
         p[54] = 6;
         assert_eq!(
-            inspect(&p, &pool(), 0),
+            inspect(&p, &pool()),
             Icmp::Consumed,
             "an unreachable over embedded TCP is still consumed"
         );

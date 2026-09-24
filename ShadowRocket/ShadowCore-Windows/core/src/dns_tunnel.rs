@@ -1134,11 +1134,9 @@ impl Resolver {
                     // non-local name is replaced with a pool address, and the
                     // result is marked rather than saved into the context.
                     if let Some(pool) = &mut self.fake_ip {
-                        if let Ok(fake) = pool.assign(host, ttl as u64, now) {
-                            result.ip4 = Some(fake);
-                            result.expire = now + clamp_ttl(ttl);
-                            return true;
-                        }
+                        result.ip4 = Some(pool.assign(host));
+                        result.expire = now + clamp_ttl(ttl);
+                        return true;
                     }
                     return false;
                 }
@@ -1882,7 +1880,6 @@ pub fn dummy_answer(
     pool: &mut FakeIp,
     query: &[u8],
     ttl: u32,
-    now: u64,
 ) -> Result<(Vec<u8>, Ipv4Addr), String> {
     if query.len() < 12 {
         return Err("a query of fewer than twelve bytes is not a query".into());
@@ -1891,15 +1888,15 @@ pub fn dummy_answer(
     if name.is_empty() {
         return Err("a query with no name cannot be answered from the pool".into());
     }
-    let addr = pool.assign(&name, ttl as u64, now)?;
+    let addr = pool.assign(&name);
     Ok((dns::fake_answer(query, addr, ttl)?, addr))
 }
 
 /// The reverse direction: what a fake destination stands for, which is how a
 /// connection that arrives at a fake address is turned back into a name.
-pub fn name_for(pool: &FakeIp, addr: IpAddr, now: u64) -> Option<String> {
+pub fn name_for(pool: &FakeIp, addr: IpAddr) -> Option<String> {
     match addr {
-        IpAddr::V4(v4) => pool.domain_of(v4, now).map(|s| s.to_string()),
+        IpAddr::V4(v4) => pool.domain_of(v4).map(|s| s.to_string()),
         IpAddr::V6(_) => None,
     }
 }
@@ -2149,7 +2146,7 @@ mod tests {
         let mut pool = FakeIp::default_range().expect("default");
         let query = dns::query_a(0x4242, "ads.example").expect("query");
 
-        let (bytes, addr) = dummy_answer(&mut pool, &query, 60, 0).expect("answer");
+        let (bytes, addr) = dummy_answer(&mut pool, &query, 60).expect("answer");
         let parsed = dns::parse(&bytes).expect("parse");
         assert_eq!(parsed.id, 0x4242, "the query's id came back");
         assert_eq!(parsed.question, "ads.example");
@@ -2158,12 +2155,12 @@ mod tests {
 
         // The reverse direction, which is what a connection on a fake address needs.
         assert_eq!(
-            name_for(&pool, IpAddr::V4(addr), 0).as_deref(),
+            name_for(&pool, IpAddr::V4(addr)).as_deref(),
             Some("ads.example")
         );
 
         // Idempotent: the same name does not consume a second address.
-        let (again, addr2) = dummy_answer(&mut pool, &query, 60, 0).expect("answer");
+        let (again, addr2) = dummy_answer(&mut pool, &query, 60).expect("answer");
         assert_eq!(addr, addr2);
         assert_eq!(
             parsed.addresses(),
@@ -2175,13 +2172,10 @@ mod tests {
     #[test]
     fn a_query_with_nothing_to_answer_is_refused() {
         let mut pool = FakeIp::default_range().expect("default");
-        assert!(
-            dummy_answer(&mut pool, &[0u8; 4], 60, 0).is_err(),
-            "no header"
-        );
+        assert!(dummy_answer(&mut pool, &[0u8; 4], 60).is_err(), "no header");
         let root = dns::query_a(1, ".").expect("query");
         assert!(
-            dummy_answer(&mut pool, &root, 60, 0).is_err(),
+            dummy_answer(&mut pool, &root, 60).is_err(),
             "the root has no name"
         );
         assert_eq!(pool.live(), 0, "and nothing was allocated trying");
@@ -2811,7 +2805,7 @@ mod tests {
         let fake = result.ip4.expect("a fake address");
         assert_ne!(fake, Ipv4Addr::new(10, 0, 0, 8), "not the reserved answer");
         assert_eq!(
-            name_for(r.fake_ip.as_ref().expect("pool"), IpAddr::V4(fake), 0).as_deref(),
+            name_for(r.fake_ip.as_ref().expect("pool"), IpAddr::V4(fake)).as_deref(),
             Some("secret.test"),
             "the pool reads the name back"
         );

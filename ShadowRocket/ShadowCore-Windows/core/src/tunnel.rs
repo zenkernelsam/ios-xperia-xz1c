@@ -302,7 +302,7 @@ impl<D: TunDevice> Tunnel<D> {
                             if !pool.contains(dst) {
                                 (format!("{dst}"), None)
                             } else {
-                                match pool.domain_of(dst, entry.now()) {
+                                match pool.domain_of(dst) {
                                     // In the range but never handed out: not a name,
                                     // and not an address worth reaching either. The
                                     // UDP path refuses this case the same way.
@@ -1813,11 +1813,7 @@ mod tests {
         );
         let fake = {
             let mut entry = tunnel.udp().expect("installed").lock().expect("lock");
-            let now = entry.now();
-            let assigned = entry
-                .pool_mut()
-                .assign("api.example", 60, now)
-                .expect("the pool has room");
+            let assigned = entry.pool_mut().assign("api.example");
             assigned
         };
 
