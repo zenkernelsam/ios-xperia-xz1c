@@ -2252,4 +2252,66 @@ mod tests {
         assert_eq!(parsed.addresses(), vec![Ipv4Addr::new(93, 184, 216, 50)]);
         handle.join().expect("stub");
     }
+
+    /// The query-rate leg — `cargo test ... -- --ignored perf` runs it: the
+    /// fan-out machine's cost per fresh name (one upstream round-trip) and
+    /// per cached name (the shared context's hit path).
+    #[test]
+    #[ignore]
+    fn perf_resolve_rate() {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        let at = sock.local_addr().expect("addr");
+        sock.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("read timeout");
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let query = &buf[..n];
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&query[..2]);
+                reply.extend_from_slice(&0x8180u16.to_be_bytes());
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&[0u8; 4]);
+                reply.extend_from_slice(&query[12..]);
+                reply.extend_from_slice(&[0xC0, 0x0C]);
+                reply.extend_from_slice(&dns::TYPE_A.to_be_bytes());
+                reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+                reply.extend_from_slice(&60u32.to_be_bytes());
+                reply.extend_from_slice(&4u16.to_be_bytes());
+                reply.extend_from_slice(&[93, 184, 216, 60]);
+                let _ = sock.send_to(&reply, from);
+            }
+        });
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(2));
+
+        let total = 500usize;
+        // Fresh names — each costs one upstream round-trip through the whole
+        // machine (id draw, wire build, exchange, merge, context save).
+        let start = Instant::now();
+        for i in 0..total {
+            r.resolve(&format!("perf{i}.test"), &ResolveOptions::default(), 0)
+                .expect("resolve");
+        }
+        let fresh = start.elapsed();
+        // Cached names — the context's hit path, no wire work at all.
+        let start = Instant::now();
+        for i in 0..total {
+            r.resolve(&format!("perf{i}.test"), &ResolveOptions::default(), 30)
+                .expect("cached");
+        }
+        let cached = start.elapsed();
+        eprintln!(
+            "resolver perf: {total} fresh in {fresh:.2?} — {:.0} q/s ({:.3}ms avg); \
+             {total} cached in {cached:.2?} — {:.0} q/s ({:.4}ms avg)",
+            total as f64 / fresh.as_secs_f64(),
+            fresh.as_secs_f64() * 1000.0 / total as f64,
+            total as f64 / cached.as_secs_f64(),
+            cached.as_secs_f64() * 1000.0 / total as f64
+        );
+        drop(r);
+        handle.join().expect("stub");
+    }
 }

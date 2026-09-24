@@ -1643,3 +1643,22 @@ parallel and the fold walks them in order (same completion outcome, serial
 timing); the `resolve:`-map dedup of concurrent identical queries has no
 synchronous analogue (one `resolve` in flight per `Resolver`, which `inbound`
 holds under a mutex anyway).
+
+### A47 tail — perf leg + portability (this turn)
+
+- `cargo test --release -- --ignored dns_tunnel::tests::resolver_perf`
+  → exit 0: **500 fresh resolutions in 440.60ms — 1135 q/s (0.881ms avg)**;
+  **500 cached in 119.60µs — 4,180,602 q/s (0.0002ms avg)**. Fresh rate is
+  real-RTT-bound (UDP stub, full fan-out machine); cached is a pure
+  normalize+table lookup.
+- Portability matrix (`cargo check`, real exit codes this session):
+  - `x86_64-unknown-linux-gnu`  — exit 0 (37.35s), zig cc
+  - `aarch64-unknown-linux-musl` — exit 0 (23.68s), zig cc
+  - `aarch64-apple-darwin`      — exit 0 (22.34s), zig cc
+  - `aarch64-linux-android`     — exit 0 (23.45s), NDK 28.2.13676358 clang via androcc
+  - `aarch64-unknown-linux-ohos` — **not re-verified this session**: the
+    DevEco native clang is not present under the located SDK paths (only an
+    emulator system-image). Last verified at A46; this diff adds zero new
+    platform dependencies (pure `std` + `FakeIp`).
+- Full suite re-run post-perf-leg → **922 passed / 0 failed / 146 ignored**
+  (exit 0, 39.43s). `cargo fmt` clean.
