@@ -2485,6 +2485,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         cur: Option<(u64, u64)>,
         data_rem: u64,
         responded: bool,
+        uot2_seen: bool,
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -2500,6 +2501,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         /// `[BE32(37+payload)][37B hdr][payload]` datagram; the reply is
         /// `[BE32(36+payload)][36B hdr][payload]` — one header byte shorter.
         Tt,
+        /// UoT v2: the first datagram is `[0x01][addr][len][payload]` —
+        /// strip `0x01+addr`, echo `[len][payload]` chunks only.
+        Uot2,
     }
 
     /// A minimal HTTP/3 CONNECT peer: answers `:status 200` on every
@@ -2590,6 +2594,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         cur: None,
                         data_rem: 0,
                         responded: false,
+                        uot2_seen: false,
                     },
                 );
             }
@@ -2683,6 +2688,22 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                                 env.extend_from_slice(&d[5..41]);
                                 env.extend_from_slice(&d[41..]);
                                 env
+                            }
+                            SrvMode::Uot2 => {
+                                if !r.uot2_seen {
+                                    r.uot2_seen = true;
+                                    assert_eq!(d[0], 0x01, "uot2 first datagram");
+                                    // `uot_addr` layout incl. the atyp byte.
+                                    let alen = match d[1] {
+                                        0 => 7,
+                                        1 => 19,
+                                        2 => 4 + d[2] as usize,
+                                        t => panic!("uot2 atyp {t}"),
+                                    };
+                                    d[1 + alen..].to_vec()
+                                } else {
+                                    d
+                                }
                             }
                         };
                         let resp = h3::frame(h3::FRAME_DATA, &body);
@@ -3033,6 +3054,46 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut buf = [0u8; 64];
         let n = u.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"pingdata");
+    }
+
+    /// UoT v2 leg — `sp.v2.udp-over-tcp.arpa:0`; first datagram carries
+    /// `[0x01][addr]` once, later datagrams are bare `[len][payload]`.
+    #[test]
+    fn live_uot_v2_datagram() {
+        let (port, rx) = spawn_server_mode(SrvMode::Uot2);
+        let mut cfg = srv(port);
+        cfg.uot = 2;
+        let backend = new(&cfg).unwrap();
+        let mut u = backend.dial_udp("8.8.4.4", 53, 0, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut got_auth = false;
+        while Instant::now() < deadline && !got_auth {
+            if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {
+                assert_eq!(field(&f, ":authority"), Some("sp.v2.udp-over-tcp.arpa:0"));
+                got_auth = true;
+            }
+        }
+        assert!(got_auth, "UoT v2 CONNECT not observed");
+        u.send(b"first").unwrap();
+        u.send(b"second").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut wires = Vec::new();
+        while Instant::now() < deadline && wires.len() < 2 {
+            if let SrvMsg::Data(_, d) = wait_msg(&rx, Duration::from_secs(4)) {
+                wires.push(d);
+            }
+        }
+        // First: [0x01][0][8.8.4.4][port:2BE][len:2BE][payload].
+        let w0 = [&[0x01u8, 0, 8, 8, 4, 4, 0, 53, 0, 5][..], b"first"].concat();
+        assert_eq!(wires[0], w0, "uot2 request datagram");
+        // Second: bare [len:2BE][payload].
+        let w1 = [&[0u8, 6][..], b"second"].concat();
+        assert_eq!(wires[1], w1, "uot2 subsequent datagram");
+        let mut buf = [0u8; 64];
+        let n = u.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"first");
+        let n = u.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"second");
     }
 
     /// Perf leg — CONNECT member echo, 8 MiB up + 8 MiB down through the
