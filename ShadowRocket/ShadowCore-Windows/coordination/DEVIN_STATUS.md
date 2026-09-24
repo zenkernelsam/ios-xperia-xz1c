@@ -9,6 +9,19 @@ updated_at: 2026-09-24
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
+## A43d 自主包 — XHTTP 命名错误串全量对齐（`closeWithReason` 词汇表逐站点克隆 + `<%@>`=server.uuid 插值 + sendmsg/cert/read_pkt 错误阶梯）
+
+**证据链（语料 `closeWithReason` 调用点逐站点 grep + IDA：`sub_1000BE81C` h2 ping 定时块、`error_callback2` `0x1000BE58C`、`-[DLWXHTTP3Socket handleSocketError]` `0x1001c67f4`、`doReceiveDataWithSocket:` `0x1001c8ec4`、`doReceiveEOFWithSocket:` `0x1001c91dc`、`reconnectWithReason:`/`reconnect`/`start` `0x1001c5e28/0x1001c5d74/0x1001c6b2c`、`-[DLWXHTTPSocket closeWithReason:]` `0x1000352a8` NSError 包装、`sessionId` 链 = `DLWMuxConnection.sessionId` ← `server.uuid`）**：
+
+- `closeWithReason:` 以 `initWithFormat:` 格式化原因后包 `NSError(GCDAsyncSocketErrorDomain,8)` 投 `muxSessionDidDisconnect:`——`<%@>` 插值对象为 `socket.sessionId`=`session.sessionId`=`conn.sessionId`=**`server.uuid`**。
+- **h2 词汇表落地**：`xhttp h2 session <{srv.uuid}> ping timeout`（30s 未答）；`…submit headers error: {detail}`（GET/包 POST/成员开流三站点，detail=dead 原因或 `session is closing`）；`…send error: {e}`（TCP 写败=`session_send` send_callback 失败等价）；**`…lib_error_code => -505 error => interleaved header block`**（`error_callback2` 的 PROTO 类——游离 CONTINUATION/块中 HEADERS）与 **`…lib_error_code => -523 error => {e}`**（HEADER_COMP hpack 解失败）——此前误用自造串，本轮按 `error_callback2` 真字面量纠正。结构上不可达（引擎即我实现，无 nghttp2 内部失败态）：`submit/send ping error`、`nghttp2_session_mem_recv2 error`——文档化不伪造。
+- **h3 词汇表落地**：`xhttp h3 session <{srv.uuid}> submit headers error: {detail}`（apply_open/submit_download/doWriteData 三站点；`doWriteData` 新增 `Serve::Kill` 变体——GOAWAY/draining conn 上 `submit_request` 失败杀 socket，resume 既有流仍续）；`…ngtcp2_conn_writev_stream returned error: {e}`（flushEgress 的 `stream_write` 非 WouldBlock 失败=杀，修掉了原静默丢块）。
+- **h3 错误阶梯（`doReceiveDataWithSocket:`）**：UDP recv errno≠EAGAIN → 立即 `ngtcp2_conn_read_pkt => {errno}` 杀（原为 conn_gone 重试，纠正为杀）；握手期/连接丢失 `ConnectionLost` → 证书类（`is_cert_err`：reason 含 `certif`）→ `cert verify error => {r}` 立即杀，其余 → `conn_gone("ngtcp2_conn_read_pkt => {r}")` 走 `reconnectWithReason` 的 tries≤2 重连阶梯（`reconnect`=tries++ 重跑 start，已有 `conn_gone` 实现语义一致）；`doReceiveEOF`→`reconnectWithReason("receive eof")` 无 Rust UDP-EOF 等价（errno 臂已覆盖 socket 死）。
+- **sendmsg 阶梯（`handleSocketError`）**：`quic.rs` `send_wire` 原 `let _=` 吞错 → 现按 errno 分类：WouldBlock/ENOBUFS(55/105/10055)=暂态背压静默（数据报可丢 QUIC 自会重传，等价 `flags|=0x20`+suspendWriteSource）；其余首错记 `send_err` → xhttp3 pump 每循环检查 → `sendmsg returned error: {e}` 立即杀。其他 QUIC 消费方（hysteria/snell/tuic/masque）接口不变。
+- 日志专用串不改：`xhttp h3 … did start`/`newQUICContextWithTLSProfile failed`/`close_stream returned error`/`disconnect error => %@` 等 `log:format` 路径（行为已一致）。
+
+**验证（全部实测）**：`cargo check` clean（exit 0）；`cargo fmt` clean；`cargo test xhttp` **79/0**；全量 `cargo test` **856 passed; 0 failed; 139 ignored**（exit 0，35s）。可移植矩阵复检：linux-gnu/musl/darwin/android/ohos 五目标 `cargo check` 全过（quinn-proto+rustls+h3/xhttp3 零平台依赖）。
+
 ## A43c 自主包 — XHTTP h3 方言（`DLWXHTTP3Socket` 全克隆 + 四条真 QUIC/H3 loopback 互通腿）
 
 **证据链（IDA 逐函数 decompile：`-[DLWXHTTP3Socket start]`/`setupQuic`/`didHandshake`/`openWithStreamId:`/`submitDownloadRequestForEntry:`/`doWriteData`/`writeData:streamId:number:`/`maybeDequeueWrite`/`closeWithStreamId:`/`isAvailable`/`isH3HealthyForReuse`/`maybeHandshakeQueueStreams`/`reconnectWithReason:`，nghttp3 回调表 `off_1007E8C48` + 五个 live 回调 `sub_*`、ngtcp2 `writeVecs`/`notifyDidHandshake`/`notifyDidAdjustWindow` 桥接）**：

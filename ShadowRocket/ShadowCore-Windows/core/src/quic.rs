@@ -121,6 +121,11 @@ pub struct Quic {
     /// Datagrams the socket has handed to the endpoint — the
     /// `lastIngressActive` watermark for h3 keepalive health checks.
     rx_count: u64,
+    /// First non-transient `send_to` failure — `handleSocketError`'s
+    /// fatal arm (`sendmsg returned error`). EAGAIN/ENOBUFS are
+    /// backpressure and drop silently (QUIC retransmits); anything else
+    /// is recorded once for the consumer to turn into its named kill.
+    send_err: Option<io::Error>,
     tx_scratch: Vec<u8>,
     rx_scratch: Vec<u8>,
     ep_scratch: Vec<u8>,
@@ -192,6 +197,7 @@ impl Quic {
             dgrams: VecDeque::new(),
             pending_tx: false,
             rx_count: 0,
+            send_err: None,
             tx_scratch: Vec::with_capacity(16384),
             rx_scratch: vec![0u8; RX_CAP],
             ep_scratch: Vec::with_capacity(16384),
@@ -326,14 +332,29 @@ impl Quic {
     }
 
     /// One outbound datagram through the obfs layer (when configured).
+    /// `handleSocketError` (0x1001c67f4): EAGAIN(35)/ENOBUFS(55) are the
+    /// transient arm — suspend writes and retry; the datagram may drop,
+    /// QUIC retransmits. Every other errno is fatal and recorded once.
     fn send_wire(&mut self, payload: &[u8], dest: SocketAddr) {
-        if let Some(obfs) = &mut self.obfs {
+        let r = if let Some(obfs) = &mut self.obfs {
             let mut pkt = payload.to_vec();
             obfs.wrap(&mut pkt);
-            let _ = self.sock.send_to(&pkt, dest);
+            self.sock.send_to(&pkt, dest)
         } else {
-            let _ = self.sock.send_to(payload, dest);
+            self.sock.send_to(payload, dest)
+        };
+        if let Err(e) = r {
+            let transient = e.kind() == io::ErrorKind::WouldBlock
+                || matches!(e.raw_os_error(), Some(55) | Some(105) | Some(10055));
+            if !transient && self.send_err.is_none() {
+                self.send_err = Some(e);
+            }
         }
+    }
+
+    /// The recorded fatal `sendmsg` error, if any.
+    pub fn send_err(&self) -> Option<&io::Error> {
+        self.send_err.as_ref()
     }
 
     /// Flush pending transmits onto the socket.

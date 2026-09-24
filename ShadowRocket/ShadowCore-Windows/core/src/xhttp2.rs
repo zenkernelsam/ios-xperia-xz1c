@@ -616,8 +616,15 @@ impl Xhttp2Socket {
         let fields = pseudo_fields("GET", &cfg.download_authority(), &req);
         let mut st = self.st.lock().unwrap();
         let Some(sid) = submit_headers(&mut st, id, &fields, true) else {
+            let detail = st
+                .dead
+                .clone()
+                .unwrap_or_else(|| "session is closing".into());
             drop(st);
-            self.kill_reason("xhttp h2 session submit headers error");
+            self.kill_reason(&format!(
+                "xhttp h2 session <{}> submit headers error: {detail}",
+                self.sess.srv.uuid
+            ));
             return false;
         };
         if let Some(e) = self.entries.lock().unwrap().get_mut(&id) {
@@ -658,8 +665,15 @@ impl Xhttp2Socket {
         // `content-length` sits between :path and the request headers.
         fields.insert(4, ("content-length".to_string(), body_len.to_string()));
         let Some(sid) = submit_headers(&mut st, id, &fields, body_len == 0) else {
+            let detail = st
+                .dead
+                .clone()
+                .unwrap_or_else(|| "session is closing".into());
             drop(st);
-            self.kill_reason("xhttp h2 session submit headers error");
+            self.kill_reason(&format!(
+                "xhttp h2 session <{}> submit headers error: {detail}",
+                self.sess.srv.uuid
+            ));
             return;
         };
         {
@@ -1059,7 +1073,15 @@ fn handle_frame(
             let mut block = match (typ, st.pending_hdr.take()) {
                 (h2::HEADERS, None) => (sid, Vec::new(), false),
                 (h2::CONTINUATION, Some(p)) if p.0 == sid => p,
-                _ => return Err("xhttp h2 session frame protocol error".into()),
+                // `error_callback2` — NGHTTP2_ERR_PROTO (-505) class:
+                // header blocks may not interleave (RFC 7540 §6.2).
+                _ => {
+                    return Err(format!(
+                        "xhttp h2 session <{}> lib_error_code => -505 error => \
+                         interleaved header block",
+                        sock.sess.srv.uuid
+                    ))
+                }
             };
             if typ == h2::HEADERS && flags & h2::FLAG_PRIORITY != 0 && payload.len() >= 5 {
                 payload = &payload[5..];
@@ -1069,10 +1091,13 @@ fn handle_frame(
                 block.2 = true;
             }
             if flags & h2::FLAG_END_HEADERS != 0 {
-                let fields = st
-                    .dec
-                    .decode(&block.1)
-                    .map_err(|e| format!("xhttp h2 session header decode error: {e}"))?;
+                // `error_callback2` — NGHTTP2_ERR_HEADER_COMP (-523).
+                let fields = st.dec.decode(&block.1).map_err(|e| {
+                    format!(
+                        "xhttp h2 session <{}> lib_error_code => -523 error => {e}",
+                        sock.sess.srv.uuid
+                    )
+                })?;
                 // `on_header_callback` — only `:status` matters and it
                 // must be exactly "200"; anything else disconnects the
                 // member.
@@ -1187,7 +1212,12 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => {
-                    sock.tcp_disconnect(Some(e.to_string()));
+                    // `nghttp2_session_send` <0 — the send callback's
+                    // TCP write failed → `send error: %s` kill.
+                    sock.tcp_disconnect(Some(format!(
+                        "xhttp h2 session <{}> send error: {e}",
+                        sock.sess.srv.uuid
+                    )));
                     return;
                 }
             }
@@ -1284,7 +1314,10 @@ fn check_ping(sock: &Arc<Xhttp2Socket>) {
         if let Some(t) = st.last_ping_sent {
             if now.duration_since(t) >= PING_TIMEOUT {
                 drop(st);
-                sock.kill_reason("xhttp h2 session ping timeout");
+                sock.kill_reason(&format!(
+                    "xhttp h2 session <{}> ping timeout",
+                    sock.sess.srv.uuid
+                ));
                 return;
             }
         }
@@ -1450,8 +1483,15 @@ fn open_entry(sock: &Arc<Xhttp2Socket>, member: &Arc<Xh2Member>) {
                 }
             }
             None => {
+                let detail = st
+                    .dead
+                    .clone()
+                    .unwrap_or_else(|| "session is closing".into());
                 drop(st);
-                sock.kill_reason("xhttp h2 session submit headers error");
+                sock.kill_reason(&format!(
+                    "xhttp h2 session <{}> submit headers error: {detail}",
+                    sock.sess.srv.uuid
+                ));
                 return;
             }
         }
