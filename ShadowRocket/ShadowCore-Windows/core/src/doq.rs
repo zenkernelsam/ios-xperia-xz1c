@@ -1066,6 +1066,48 @@ pub(crate) mod tests {
         assert_eq!(MAX_UNI_STREAMS, 0x14);
     }
 
+    /// RFC 9204 §2.2.1 — a HEADERS section naming a dynamic entry that
+    /// has not arrived parks in `blocked`; encoder-stream progress
+    /// retries it through `retry_blocked`.
+    #[test]
+    fn h3_blocked_headers_retry_after_encoder_progress() {
+        let mut s = sock_stub(FL_DOH3);
+        let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+        s.h3req.insert(
+            sid,
+            H3Req {
+                qid: [0x77, 0x88],
+                ok: false,
+                clen: 0,
+                resp: Vec::new(),
+                buf: Vec::new(),
+            },
+        );
+        // enc_ic = ReqIC % FullRange + 1 = 2 ⇒ required insert count 1;
+        // the single field line is dynamic-table rel index 0 (`1 T=0 0`).
+        let section = vec![0x02u8, 0x00, 0x80];
+        s.h3req.get_mut(&sid).unwrap().buf = h3::frame(h3::FRAME_HEADERS, &section);
+        s.h3_frames(sid);
+        assert_eq!(s.blocked.len(), 1, "section parked on inserts");
+        assert!(!s.h3req[&sid].ok, "no status until the retry");
+        // Encoder stream: capacity 64 (`001 31 + 33`), then a literal
+        // insert of ":status: 200" (name ref would work too).
+        let mut enc = vec![0x3f, 0x21, 0x47];
+        enc.extend_from_slice(b":status");
+        enc.extend_from_slice(&[0x03]);
+        enc.extend_from_slice(b"200");
+        let consumed = s.h3s.as_mut().unwrap().qpdec.feed_encoder(&enc).unwrap();
+        assert_eq!(consumed, enc.len(), "whole instruction consumed");
+        s.retry_blocked();
+        assert!(s.blocked.is_empty(), "retried");
+        assert!(s.h3req[&sid].ok, ":status 200 decoded");
+        // The now-open request closes normally, id restored.
+        s.h3req.get_mut(&sid).unwrap().resp = vec![0, 0, 9];
+        s.h3_close(sid);
+        assert_eq!(s.responses.len(), 1);
+        assert_eq!(s.responses[0], [0x77, 0x88, 9]);
+    }
+
     // -- helpers for the state-machine tests -----------------------------
 
     /// A Socket-shaped shell without a handshaked conn — only the pieces
