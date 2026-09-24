@@ -93,10 +93,12 @@ fn dead_err(msg: impl Into<String>) -> io::Error {
 }
 
 fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
-    (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| invalid(format!("masque: cannot resolve {host}:{port}")))
+    // `didLookupWithRemoteAddrress:` failure → `resolve fail` (the caller
+    // maps it to `invalid server address` — the sockaddr gate).
+    match (host, port).to_socket_addrs() {
+        Ok(mut it) => it.next().ok_or_else(|| invalid("resolve fail")),
+        Err(_) => Err(invalid("resolve fail")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -824,7 +826,16 @@ impl H3Dev {
         // create session" (relay socket + ngtcp2 session alloc).
         let mut q = Quic::new(remote, &cfg.sni, Arc::new(tls), transport)
             .map_err(|_| invalid("failed to create session"))?;
-        q.wait_connected(quic::HANDSHAKE_TIMEOUT)?;
+        // `masque_session_start` ∉ {-9,0} → `start failed => %s`. A conn
+        // lost during the handshake already carries its named literal
+        // (`cert verify error`/`ngtcp2_conn_read_pkt`) — pass it through.
+        if let Err(e) = q.wait_connected(quic::HANDSHAKE_TIMEOUT) {
+            return Err(if q.lost().is_some() {
+                bad(e.to_string())
+            } else {
+                bad(format!("start failed => {e}"))
+            });
+        }
         let mut d = H3Dev {
             q,
             sid: None,
@@ -928,16 +939,20 @@ impl H3Dev {
         if let Err(e) = self.q.pump() {
             // A raw OS error is the relay UDP socket dying —
             // `relaySocketDidClose` → closeWithReason:@"relay socket
-            // closed"; QUIC-engine errors keep their detail.
+            // closed"; an engine-level packet-processing failure is
+            // `masque_session_recv_packet` → `recv failed => %s`.
             self.dead = Some(if e.raw_os_error().is_some() {
                 "relay socket closed".into()
             } else {
-                format!("masque quic: {e}")
+                format!("recv failed => {e}")
             });
             return Ok(());
         }
         if let Some(l) = self.q.lost() {
-            self.dead = Some(l.to_string());
+            // Session state 7/8 (draining/closed) observed mid-recv →
+            // closeWithReason:@"session closed".
+            let _ = l;
+            self.dead = Some("session closed".into());
             return Ok(());
         }
         while let Some(id) = self.q.accept_uni() {

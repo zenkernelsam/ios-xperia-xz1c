@@ -74,10 +74,11 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 }
 
 fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
-    (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| invalid(format!("hysteria: cannot resolve {host}:{port}")))
+    // `didLookupWithRemoteAddrress:` failure → `resolve fail`.
+    match (host, port).to_socket_addrs() {
+        Ok(mut it) => it.next().ok_or_else(|| invalid("resolve fail")),
+        Err(_) => Err(invalid("resolve fail")),
+    }
 }
 
 /// `hy_conv_bandwidth`: parse `<num>[b|k|m|g|p|t]` — `b` divides by 8 (the
@@ -666,10 +667,15 @@ impl Session {
         loop {
             s.pump()?;
             if let Some(reason) = s.q.lost() {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("hysteria: connection lost: {reason}"),
-                ));
+                // `doReceiveDataWithSocket` — `sslError` names the kill
+                // `cert verify error => %s`, any other read_pkt failure
+                // `ngtcp2_conn_read_pkt => %s`.
+                let named = if s.q.lost_crypto() {
+                    format!("cert verify error => {reason}")
+                } else {
+                    format!("ngtcp2_conn_read_pkt => {reason}")
+                };
+                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, named));
             }
             if cfg.v2 {
                 match &s.auth {
@@ -736,7 +742,7 @@ impl Session {
         let id = self
             .q
             .open_bidi()
-            .ok_or_else(|| invalid("hysteria2: no bidi stream for auth"))?;
+            .ok_or_else(|| invalid("ngtcp2_conn_open_bidi_stream => ERR_STREAM_ID_BLOCKED"))?;
         let pad = auth_padding();
         let fields: Vec<(String, String)> = vec![
             (":method".into(), "POST".into()),
@@ -770,10 +776,12 @@ impl Session {
     /// `sendHyteriaClientHello` (v1): `[0x03][up:8BE][down:8BE][pwLen:2BE][pw]`
     /// on the control bidi stream.
     fn send_hello(&mut self, cfg: &Cfg) -> io::Result<()> {
+        // `sendHyteriaClientHello` — `open_bidi_stream` <0 →
+        // `ngtcp2_conn_open_bidi_stream => %s` kill.
         let id = self
             .q
             .open_bidi()
-            .ok_or_else(|| invalid("hysteria: no bidi stream for hello"))?;
+            .ok_or_else(|| invalid("ngtcp2_conn_open_bidi_stream => ERR_STREAM_ID_BLOCKED"))?;
         let up: u64 = cfg.up_bps.parse().unwrap_or(12500000);
         let down: u64 = cfg.down_bps.parse().unwrap_or(12500000);
         let pw = cfg.password.as_bytes();
@@ -796,9 +804,31 @@ impl Session {
         if self.dead.is_some() {
             return Ok(());
         }
-        self.q.pump()?;
+        if let Err(e) = self.q.pump() {
+            // UDP socket death → `doReceiveEOF` → `receive eof` (the
+            // binary reconnects; here the session dies with the reason).
+            if e.raw_os_error().is_some() {
+                self.dead = Some("receive eof".into());
+                return Ok(());
+            }
+            return Err(e);
+        }
+        // `handleSocketError` — a non-transient sendmsg errno is fatal.
+        if let Some(e) = self.q.send_err() {
+            let reason = format!("sendmsg returned error: {e}");
+            self.dead = Some(reason);
+            return Ok(());
+        }
         if let Some(reason) = self.q.lost() {
-            self.dead = Some(reason.to_string());
+            // `doReceiveDataWithSocket` — `sslError` → `cert verify error
+            // => %s`, else `ngtcp2_conn_read_pkt => %s` (the binary
+            // reconnects on the retriable codes; this port dies with the
+            // named reason).
+            self.dead = Some(if self.q.lost_crypto() {
+                format!("cert verify error => {reason}")
+            } else {
+                format!("ngtcp2_conn_read_pkt => {reason}")
+            });
             return Ok(());
         }
         // Classify freshly accepted remote uni streams by their type byte.
@@ -1032,9 +1062,11 @@ impl Backend for Hysteria {
             .ok_or_else(|| invalid(format!("hysteria: bad target {target:?}")))?;
         let port: u16 = port.parse().map_err(|_| invalid("hysteria: bad port"))?;
         let mut s = Session::connect(&self.cfg, false)?;
+        // `doWriteData` — `ngtcp2_conn_open_bidi_stream` <0 →
+        // `can't create new stream => %s` (-206 = ERR_STREAM_ID_BLOCKED).
         let sid =
             s.q.open_bidi()
-                .ok_or_else(|| invalid("hysteria: no bidi stream available"))?;
+                .ok_or_else(|| invalid("can't create new stream => ERR_STREAM_ID_BLOCKED"))?;
         let req = if self.cfg.v2 {
             v2_tcp_request(&addr_bytes(host, port))
         } else {
@@ -1124,10 +1156,9 @@ impl Backend for Hysteria {
             // [port=0:2BE]` (PacketTunnel sends no hint address) — and the
             // response `[ok][sessId:4BE][msgLen:2BE][msg]` assigns the session
             // id. The stream must stay open for the session's lifetime.
-            let ctrl = s
-                .q
-                .open_bidi()
-                .ok_or_else(|| invalid("hysteria: no bidi stream credit for the udp request"))?;
+            let ctrl =
+                s.q.open_bidi()
+                    .ok_or_else(|| invalid("can't create new stream => ERR_STREAM_ID_BLOCKED"))?;
             s.q.stream_write(ctrl, &[0x01, 0x00, 0x00, 0x00, 0x00])?;
             let mut codec = V1Codec::new(0, host.to_string(), port);
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -1218,7 +1249,16 @@ impl Write for HyStream {
             ));
         }
         s.pump()?;
-        s.q.stream_write(self.id, buf)
+        let r = s.q.stream_write(self.id, buf);
+        // `doWriteDataWithSocket` — a non-transient errno is
+        // `write %s => %u error => %s`, a session kill; ngtcp2's
+        // {-221,-222,-223} arm only closes the stream and stays BrokenPipe.
+        if let Some(e) = s.q.send_err() {
+            let reason = format!("write stream => {} error => {e}", u64::from(self.id));
+            s.dead = Some(reason.clone());
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, reason));
+        }
+        r
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1275,7 +1315,16 @@ impl Datagrams for HyUdp {
             return Err(invalid("hysteria: udp channel uninitialised"));
         };
         for f in frames {
-            s.q.send_datagram(&f)?;
+            // Same `write %s => %u error => %s` kill — `datagram` arm;
+            // datagram items carry streamId 0.
+            if let Err(e) = s.q.send_datagram(&f) {
+                if let Some(se) = s.q.send_err() {
+                    let reason = format!("write datagram => 0 error => {se}");
+                    s.dead = Some(reason.clone());
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, reason));
+                }
+                return Err(e);
+            }
         }
         Ok(())
     }

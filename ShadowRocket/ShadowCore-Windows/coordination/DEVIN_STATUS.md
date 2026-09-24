@@ -9,6 +9,30 @@ updated_at: 2026-09-24
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
+## A37+ 自主包 — 命名错误串全量复审（跨后端 `closeWithReason`/`failWithReason` 词汇表 vs 语料逐站点核对）
+
+**方法**：对 ~20K 反编译 C 文件做 CFSTR 全量提取 → 以 `WithReason` 调用点 ±14 行回溯归属字面量 → 按文件名归 owner class → 区分杀因（`closeWithReason:`/`failWithReason:`/`otherError:`+`closeWithError:`）与 `log:format:` 专用串 → 逐字面量对 Rust 侧错误面做存在性核对 → 仅补有证据的串。
+
+**本轮落地（全部实测编译+全量测试绿）**：
+
+- **`quic.rs` 引擎层**：`Event::ConnectionLost` 现按 quinn-proto `TransportError.code∈0x100..0x200` 分类存 `lost_crypto` 标志 + `lost_crypto()` 访问器——对应二进制 `self->sslError` 臂；`wait_connected` 不再 `.take()` 吞噬 `lost`（调用方可读同一状态分类），错误串改为 `cert verify error => %s`/`ngtcp2_conn_read_pkt => %s` 命名字面量（`doReadData`/`doReceiveDataWithSocket:` 语义）；`QuicClientConfig::try_from` 失败 → `newQUICContextWithTLSProfile failed`，`ep.connect` 失败 → `ngtcp2_conn_client_new: %s`（`setupQuicConnection` 两站点）；`QuicStream::write` 非 WouldBlock/非 conn-abort 失败 → `quic socket write error => %s`（`doWriteData`/`doReadEOF` 的 `lastError` 臂，`send_err` 优先于流错误细节）；`quic_io!` 宏 lost 臂同样走 cert/read_pkt 阶梯（原裸 `quic: {reason}`）。
+- **hysteria.rs**：握手等待环与 pump 的 `lost()` 站点均走 `cert verify error`/`ngtcp2_conn_read_pkt` 阶梯（`doReceiveDataWithSocket` 同构）；成员写与 UDP 数据报发送的 `send_err` 检查 → `write stream => %u error => %s`/`write datagram => 0 error => %s`（`doWriteDataWithSocket` 杀臂；`{-221,-222,-223}` 为 log-only 逐流关闭臂，`Stopped`/`ClosedStream`→BrokenPipe 等价保留）；`resolve()` 解析失败 → `resolve fail`（`didLookupWithRemoteAddrress:` 失败字面量）。
+- **tuic.rs**：`lost()` 站点同阶梯；`write stream => %u error => %s`（`doWriteQuicDataWithItem` sendBytes errno 臂）与数据报 `write stream => 0 error => %s` 此前已落地，本轮补 cert/read_pkt。
+- **xhttp3.rs**：两处 `is_cert_err`（reason 字符串嗅探）替换为权威的 `q.lost_crypto()` 传输码分类；`is_cert_err` 辅助函数移除。
+- **masque.rs**：`resolve()` → `resolve fail`；`wait_connected` 失败区分——conn-lost 携带命名字面量直通，`start failed => %s` 仅包非 lost 失败（`masque_session_start` API 臂）。
+- **doh.rs**：llhttp 响应解析杀因落地——状态行失败/64KiB 头溢出/坏 chunked 长度 → `response error => %s`（`llhttp_get_error_reason` 等价）；EOF 路径保持断连语义不混入。
+- **mieru.rs**：`mieru udp partial send => %zd/%lu` 已落地（上轮）；本轮确认 `mieru decrypt metadata/payload failed` 双杀因在位；UDP 解密失败静默丢包 = 原码语义（数据报独立）。
+- **openconnect.rs**：`connect error: %@`/`failed to parse tunnel config or non-200 status: %ld`/`http error: %ld`/`failed to parse session token`/`invalid CSTP header` 全部在位（`openconnect <%@> invalid CSTP header` 为 log-only）。
+- **ssh/mod.rs+session.rs**：`connect error`/`connect error (%s)`/`error enabling non-blocking IO on socket`/`identity file invalid`/`handshake %s`/`userauth error => %s`/`transport read error`/`tcpip channel write error` 全部在位。
+- **dns_tunnel.rs**：`DLWUdpSocket` 三杀因 `connect error`/`send error => %@:%hu, %s`/`recv error => %s` 在位。
+- **anytls.rs**：`alert`——严格 UTF-8 语义（`initWithData:encoding:4` nil→`"alert"`，合法空串→`""`）上轮已落地。
+
+**如实记录的结构不可达项**（引擎即我实现，无对应失败态，不伪造）：`nghttp3_conn_add_write_offset/writev_stream` 内部错误（quinn `poll_transmit` 不可失败，流错误经 `stream_write` 的 WriteError 三分支）；`wireguard buffer allocation failed`（calloc 失败）；`DLWQuicSocket` 的 `ngtcp2_conn_writev_stream` flushEgress 杀臂（同上）；`retry sendmsg error`/`partial UDP datagram`（quinn 自有重传，无应用层 retry-sendmsg 路径）；hysteria `write %s` 的 errno≥1 非暂态臂（errno 经 `send_err`→`sendmsg returned error`/`write * error` 先行覆盖）。
+
+**未实现面（非本包范围，如实登记）**：`DLWKcpSession`（kcptun/smux 插件——`invalid smux command/version`、`kcp connect error`、`kcp connection timeout`、`pending send error`、`send error`）；`DLWDoqSocket`（DoQ DNS——`nghttp3_*`/`ngtcp2_conn_read_pkt returned error`/`recv error`/`sendmsg`）；`DLWTailscaleSocket`（tailscale 后端全套）；`DLWHTTP3Session`（`type=="HTTP3"` 的 QUIC+nghttp3 CONNECT 会话——**重大发现：现 `HTTP3` kind 落 `http2::new` 走 TCP/h2，与二进制 `sessionClass`→`DLWHTTP3Session` 不符**，应建为下一自主包，可复用 quic/h3/qpack 层）；`DobSocket` 代理链 DNS（`proxy unavailable`/`eof`）。
+
+**验证（exit 0）**：`cargo fmt` clean；`cargo check --tests` clean；全量 `cargo test` **856 passed; 0 failed; 142 ignored**（35s）。
+
 ## A43e 自主包 — XHTTP 三方言性能测量腿 + 量具暴露的四项真传输缺陷修复
 
 **性能腿设计**（全部 `#[ignore]`，live loopback，非单元测试）：每条建立真 TLS/QUIC 连接 → `sess.open()` 成员流 → `member.dup()` 出并发写线程（dup 句柄随 writer join 返回——`Xh*MemberStream` Drop 会 `close_member`，不能先落）→ 8 MiB 32KiB 块上行 + 对端回显 + 读回 8 MiB，回显逐字节校验载荷花样（h1=0xab/h2=0xcd/h3=0xef——非仅计字节数）。peer 侧：h1=TCP chunked echo，h2=rustls TLS + 手写 h2 帧引擎（conn+stream WINDOW_UPDATE 8MiB、PING 应答、逐 DATA 回显），h3=`quinn-proto` Endpoint 服务端（echo_q 逐流积压，Blocked 余量下轮重试不丢字节）。

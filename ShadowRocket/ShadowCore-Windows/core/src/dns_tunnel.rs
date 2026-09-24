@@ -342,12 +342,28 @@ fn exchange_udp_addr(server: SocketAddr, query: &[u8], timeout: Duration) -> io:
     let sock = UdpSocket::bind(bind)?;
     sock.set_read_timeout(Some(timeout))?;
     sock.set_write_timeout(Some(timeout))?;
-    sock.connect(server)?;
-    sock.send(query)?;
+    // `DLWUdpSocket` kill literals: `connect error` on setup, `send error
+    // => %@:%hu, %s` on a datagram write failure, `recv error => %s` on a
+    // read failure (timeouts stay a bare timeout — the binary's EAGAIN arm
+    // is a resume, not a kill).
+    sock.connect(server)
+        .map_err(|_| io::Error::other("connect error"))?;
+    sock.send(query).map_err(|e| {
+        io::Error::other(format!(
+            "send error => {}:{}, {e}",
+            server.ip(),
+            server.port()
+        ))
+    })?;
 
     let mut buf = vec![0u8; 4096];
     loop {
-        let n = sock.recv(&mut buf)?;
+        let n = match sock.recv(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(e),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+            Err(e) => return Err(io::Error::other(format!("recv error => {e}"))),
+        };
         if n >= 2 && buf[..2] == query[..2] {
             return Ok(buf[..n].to_vec());
         }

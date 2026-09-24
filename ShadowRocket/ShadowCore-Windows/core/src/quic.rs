@@ -100,6 +100,10 @@ pub struct Quic {
     connected: bool,
     /// `Event::ConnectionLost` payload — terminal.
     lost: Option<String>,
+    /// `Event::ConnectionLost` carried a crypto-range transport code
+    /// (`0x100..0x200`) — the binary's `sslError` arm that names the kill
+    /// `cert verify error => %s` instead of `ngtcp2_conn_read_pkt => %s`.
+    lost_crypto: bool,
     /// Send side fully ACKed or stopped — the auth-ordering gate.
     send_done: HashSet<StreamId>,
     /// Peer FIN/reset fully consumed — reads report clean EOF forever.
@@ -162,8 +166,16 @@ impl Quic {
         transport: Arc<TransportConfig>,
         obfs: Option<Box<dyn DatagramObfs>>,
     ) -> io::Result<Quic> {
-        let qtls = qp::crypto::rustls::QuicClientConfig::try_from(tls.as_ref().clone())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("quic tls: {e}")))?;
+        // `setupQuicConnection` — TLS-profile context creation fails as
+        // `newQUICContextWithTLSProfile failed` (the rustls `try_from`
+        // covers both it and `configure_client_context`).
+        let qtls =
+            qp::crypto::rustls::QuicClientConfig::try_from(tls.as_ref().clone()).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("newQUICContextWithTLSProfile failed: {e}"),
+                )
+            })?;
         let mut cfg = ClientConfig::new(Arc::new(qtls));
         cfg.transport_config(transport);
         let sock = UdpSocket::bind(match remote {
@@ -174,9 +186,10 @@ impl Quic {
         sock.set_nonblocking(true)?;
         let local_ip = sock.local_addr().ok().map(|a| a.ip());
         let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
-        let (ch, conn) = ep
-            .connect(Instant::now(), cfg, remote, sni)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("quic connect: {e}")))?;
+        // `setupQuicConnection` — `ngtcp2_conn_client_new: %s`.
+        let (ch, conn) = ep.connect(Instant::now(), cfg, remote, sni).map_err(|e| {
+            io::Error::new(io::ErrorKind::Other, format!("ngtcp2_conn_client_new: {e}"))
+        })?;
         let mut q = Quic {
             sock,
             ep,
@@ -187,6 +200,7 @@ impl Quic {
             obfs,
             connected: false,
             lost: None,
+            lost_crypto: false,
             send_done: HashSet::new(),
             closed_recv: HashSet::new(),
             uni: VecDeque::new(),
@@ -225,6 +239,12 @@ impl Quic {
     /// The terminal error, if the connection has died.
     pub fn lost(&self) -> Option<&str> {
         self.lost.as_deref()
+    }
+
+    /// The binary's `sslError` arm — the conn died on a TLS/crypto alert,
+    /// so kill reasons name it `cert verify error => %s`.
+    pub fn lost_crypto(&self) -> bool {
+        self.lost_crypto
     }
 
     /// Install the UDP-level obfuscator (`-[DLWHysteriaSession setup]`'s
@@ -297,6 +317,11 @@ impl Quic {
                 Event::HandshakeDataReady => {}
                 Event::Connected => self.connected = true,
                 Event::ConnectionLost { reason } => {
+                    self.lost_crypto = matches!(
+                        reason,
+                        qp::ConnectionError::TransportError(ref t)
+                            if (0x100..0x200).contains(&u64::from(t.code))
+                    );
                     self.lost = Some(reason.to_string());
                 }
                 Event::Stream(se) => match se {
@@ -387,11 +412,17 @@ impl Quic {
     pub fn wait_connected(&mut self, timeout: Duration) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
         while !self.connected {
-            if let Some(reason) = self.lost.take() {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("quic handshake lost: {reason}"),
-                ));
+            if let Some(reason) = self.lost.as_deref() {
+                // `doReadData` during the handshake — `sslError` names the
+                // kill `cert verify error => %s`, anything else
+                // `ngtcp2_conn_read_pkt => %s`. `lost` stays set so a
+                // caller that inspects it sees the same state.
+                let named = if self.lost_crypto {
+                    format!("cert verify error => {reason}")
+                } else {
+                    format!("ngtcp2_conn_read_pkt => {reason}")
+                };
+                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, named));
             }
             let now = Instant::now();
             if now >= deadline {
@@ -688,10 +719,14 @@ macro_rules! quic_io {
     ($s:expr, $nb:expr, $op:expr) => {{
         loop {
             if let Some(reason) = $s.q.lost() {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    format!("quic: {reason}"),
-                ));
+                // `doReadData` — `sslError` → the cert error, any other
+                // read_pkt failure → `ngtcp2_conn_read_pkt => %s`.
+                let named = if $s.q.lost_crypto() {
+                    format!("cert verify error => {reason}")
+                } else {
+                    format!("ngtcp2_conn_read_pkt => {reason}")
+                };
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, named));
             }
             $s.q.pump()?;
             match $op {
@@ -725,7 +760,26 @@ impl Write for QuicStream {
             ));
         }
         let (nb, id) = (s.nb, s.id);
-        quic_io!(s, nb, s.q.stream_write(id, buf))
+        quic_io!(s, nb, {
+            match s.q.stream_write(id, buf) {
+                // `doWriteData` — a `sendBytes` failure is
+                // `closeWithReason:@"quic socket write error => %s"`: the
+                // errno arm via `lastError`, the ngtcp2 arm via the write
+                // error itself.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+                Err(e) => {
+                    let detail = match s.q.send_err() {
+                        Some(se) => se.to_string(),
+                        None => e.to_string(),
+                    };
+                    Err(io::Error::new(
+                        e.kind(),
+                        format!("quic socket write error => {detail}"),
+                    ))
+                }
+                ok => ok,
+            }
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {

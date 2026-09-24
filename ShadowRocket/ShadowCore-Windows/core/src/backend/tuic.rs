@@ -93,10 +93,11 @@ fn put_addr(out: &mut Vec<u8>, version: u8, host: &str, port: u16) {
 }
 
 fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
-    (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| invalid(format!("tuic: cannot resolve {host}:{port}")))
+    // `didLookupWithRemoteAddrress:` failure → `resolve fail`.
+    match (host, port).to_socket_addrs() {
+        Ok(mut it) => it.next().ok_or_else(|| invalid("resolve fail")),
+        Err(_) => Err(invalid("resolve fail")),
+    }
 }
 
 fn uuid_bytes(user: &str) -> io::Result<[u8; 16]> {
@@ -448,9 +449,24 @@ impl Session {
         if self.dead.is_some() {
             return Ok(());
         }
-        self.q.pump()?;
+        if let Err(e) = self.q.pump() {
+            // `doReceiveEOF` — a dead UDP socket kills with `receive eof`.
+            if e.raw_os_error().is_some() {
+                self.dead = Some("receive eof".into());
+                return Ok(());
+            }
+            return Err(e);
+        }
         if let Some(reason) = self.q.lost() {
-            self.dead = Some(reason.to_string());
+            // `doReceiveDataWithSocket` — `sslError` → `cert verify error
+            // => %s`, else `ngtcp2_conn_read_pkt => %s` (the binary
+            // reconnects on {-224,-225,-222,-232}; this port dies with
+            // the named reason).
+            self.dead = Some(if self.q.lost_crypto() {
+                format!("cert verify error => {reason}")
+            } else {
+                format!("ngtcp2_conn_read_pkt => {reason}")
+            });
             return Ok(());
         }
         // `[ver][04]` as a QUIC DATAGRAM every 10s (`sendHeartbeat`).
@@ -730,7 +746,17 @@ impl Write for TuicStream {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "tuic: FIN sent"));
         }
         s.pump()?;
-        s.q.stream_write(self.id, buf)
+        let r = s.q.stream_write(self.id, buf);
+        // `doWriteQuicDataWithItem` — a non-transient `sendBytes` errno is
+        // `write stream => %u error => %s`, a session kill. Stopped /
+        // closed-stream write errors are the -221..-219 stream-close arm
+        // and stay `BrokenPipe` for the caller.
+        if let Some(e) = s.q.send_err() {
+            let reason = format!("write stream => {} error => {e}", u64::from(self.id));
+            s.dead = Some(reason.clone());
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, reason));
+        }
+        r
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -771,7 +797,7 @@ struct TuicUdp {
 impl TuicUdp {
     /// Route one packet body to the wire per `server.udp`.
     fn emit(s: &mut Session, pkt: &[u8]) -> io::Result<()> {
-        if s.udp_stream_mode {
+        let r = if s.udp_stream_mode {
             let sid =
                 s.q.open_uni()
                     .ok_or_else(|| invalid("tuic: no uni stream for packet"))?;
@@ -782,7 +808,17 @@ impl TuicUdp {
             s.q.stream_finish(sid)
         } else {
             s.q.send_datagram(pkt)
+        };
+        if r.is_err() {
+            if let Some(se) = s.q.send_err() {
+                // Same `sendBytes` errno arm — the item's streamId is not
+                // tracked for datagram sends.
+                let reason = format!("write stream => 0 error => {se}");
+                s.dead = Some(reason.clone());
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, reason));
+            }
         }
+        r
     }
 }
 

@@ -55,9 +55,9 @@ impl SshBackend {
             return Ok(s.clone());
         }
         let addr = format!("{}:{}", self.srv.host, self.srv.port);
-        // `setupSocket` → closeWithReason:@"connect error" on dial failure;
-        // `didConnect:` → "error enabling non-blocking IO on socket" when
-        // the nonblocking flag cannot be set.
+        // `setupSocket`→`didNotConnect:errorNumber:` → `connect error
+        // (%s)` on dial failure; `didConnect:` → "error enabling
+        // non-blocking IO on socket" when the flag cannot be set.
         let sock = TcpStream::connect(
             &addr
                 .to_socket_addrs()
@@ -65,7 +65,7 @@ impl SshBackend {
                 .next()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "resolve"))?,
         )
-        .map_err(|e| io::Error::new(e.kind(), "connect error"))?;
+        .map_err(|e| io::Error::new(e.kind(), format!("connect error ({e})")))?;
         sock.set_nonblocking(true)
             .map_err(|e| io::Error::new(e.kind(), "error enabling non-blocking IO on socket"))?;
         sock.set_nodelay(true).ok();

@@ -111,10 +111,8 @@ fn read_http1<S: Read>(s: &mut S) -> io::Result<Vec<u8>> {
         }
         buf.extend_from_slice(&tmp[..n]);
         if buf.len() > 65536 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "doh: response headers exceed 64 KiB",
-            ));
+            // llhttp's HPE_HEADER_OVERFLOW → `response error => %s`.
+            return Err(invalid_data("response error => header overflow"));
         }
     };
     let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
@@ -123,7 +121,8 @@ fn read_http1<S: Read>(s: &mut S) -> io::Result<Vec<u8>> {
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse().ok())
-        .ok_or_else(|| invalid_data("doh: unparseable status line"))?;
+        // llhttp's status-line failure → `response error => %s`.
+        .ok_or_else(|| invalid_data("response error => invalid status line"))?;
     let mut content_length = None;
     let mut chunked = false;
     for line in lines {
@@ -195,7 +194,8 @@ fn read_chunked<S: Read>(s: &mut S, buf: &mut Vec<u8>) -> io::Result<Vec<u8>> {
         let line = String::from_utf8_lossy(&buf[..line_end]).into_owned();
         buf.drain(..line_end + 2);
         let len = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)
-            .map_err(|_| invalid_data("doh: bad chunk length"))?;
+            // llhttp's chunked-length failure → `response error => %s`.
+            .map_err(|_| invalid_data("response error => bad chunk length"))?;
         if len == 0 {
             // The trailer is consumed up to the blank line, then done.
             loop {

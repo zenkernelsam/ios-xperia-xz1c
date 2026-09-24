@@ -89,13 +89,6 @@ const ACK_LOW: usize = 0x3f;
 /// `StreamEvent::Available`, which the retry also covers).
 const ST_BLOCKED: u32 = 0x100;
 
-/// rustls/quinn surfaces certificate rejection inside the
-/// `ConnectionLost`/`TransportError` text — `SecureTransportErrorMessage`
-/// equivalent for `cert verify error => %s` classification.
-fn is_cert_err(reason: &str) -> bool {
-    reason.to_ascii_lowercase().contains("certif")
-}
-
 // ---------------------------------------------------------------------------
 // `H3Pool` — the `DLWXHTTPSession` `lmap`/`map`/`queueStreamIds` for h3.
 // ---------------------------------------------------------------------------
@@ -941,8 +934,20 @@ fn do_write(
     if let Some(sid) = resume_sid {
         // `nghttp3_conn_resume_stream` — the write becomes a DATA extent
         // on the existing request stream (no FIN: only packet-up EOFs).
-        if st.goaway || st.dead.is_some() {
+        // GOAWAY bars NEW streams only; resume on an existing stream is
+        // still issued. A sid nghttp3 no longer tracks is a hard
+        // `closeWithReason:@"xhttp h3 session <%@> resume stream
+        // error: %s"` — the binary feeds the nghttp3 code to
+        // `ngtcp2_strerror`, which prints `(unknown)` for foreign
+        // negatives.
+        if st.dead.is_some() {
             return Serve::Done;
+        }
+        if !st.req.contains_key(&sid) {
+            return Serve::Kill(format!(
+                "xhttp h3 session <{}> resume stream error: (unknown)",
+                sock.sess.srv.uuid
+            ));
         }
         let tag = st.next_tag;
         st.next_tag += 1;
@@ -1877,7 +1882,7 @@ fn h3_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp3Socket>) {
             .lost()
             .map(str::to_string)
             .unwrap_or_else(|| e.to_string());
-        if is_cert_err(&reason) {
+        if q.lost_crypto() {
             sock.kill_reason(&format!("cert verify error => {reason}"));
         } else {
             sock.conn_gone(format!("ngtcp2_conn_read_pkt => {reason}"));
@@ -1952,7 +1957,7 @@ fn h3_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp3Socket>) {
         if !q.is_connected() {
             if !sock.closed.load(Ordering::SeqCst) {
                 let r = q.lost().unwrap_or("connection lost").to_string();
-                if is_cert_err(&r) {
+                if q.lost_crypto() {
                     sock.kill_reason(&format!("cert verify error => {r}"));
                 } else {
                     // The retriable `ngtcp2_conn_read_pkt` codes route

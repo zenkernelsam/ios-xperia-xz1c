@@ -663,7 +663,9 @@ impl OcDevice {
             srv.host.clone()
         };
         let port = srv.port;
-        let tcp = TcpStream::connect((host.as_str(), port))?;
+        // `connect:` — `connectToHost:` error → `connect error: %@`.
+        let tcp = TcpStream::connect((host.as_str(), port))
+            .map_err(|e| bad(format!("connect error: {e}")))?;
         tcp.set_nodelay(true).ok();
         tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -702,7 +704,8 @@ impl OcDevice {
             let resp = read_http(&mut tls)?;
             update_cookies(&mut st, &resp);
             if resp.status != 200 {
-                return Err(bad(format!("openconnect: auth HTTP {}", resp.status)));
+                // `completedAuthResponseDictionary` → `http error: %ld`.
+                return Err(bad(format!("http error: {}", resp.status)));
             }
             let doc =
                 parse_xml(&resp.body).ok_or_else(|| bad("openconnect: unparseable config-auth"))?;
@@ -736,7 +739,12 @@ impl OcDevice {
         tls.flush()?;
         let (resp, tail) = read_connect_response(&mut tls)?;
         if resp.status != 200 {
-            return Err(bad(format!("openconnect: CONNECT HTTP {}", resp.status)));
+            // `handleTunnelData:` — `failed to parse tunnel config or
+            // non-200 status: %ld`.
+            return Err(bad(format!(
+                "failed to parse tunnel config or non-200 status: {}",
+                resp.status
+            )));
         }
         // `applyTunnelConfigurationFromResponse` — the subset the stack needs.
         let mut addrs: Vec<(IpAddress, u8)> = Vec::new();

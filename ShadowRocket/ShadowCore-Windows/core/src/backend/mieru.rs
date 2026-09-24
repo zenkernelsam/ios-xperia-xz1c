@@ -1474,9 +1474,18 @@ impl Inner {
                 self.flush_pending()
             }
             Io::Udp(u) => {
-                u.send(wire).map_err(|e| {
+                // `sendUdpWireData:` — errno!=EAGAIN kills with `mieru udp
+                // send error`, a short datagram write with `mieru udp
+                // partial send => %zd/%lu`.
+                let n = u.send(wire).map_err(|e| {
                     io::Error::new(io::ErrorKind::Other, format!("mieru udp send error => {e}"))
                 })?;
+                if n != wire.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("mieru udp partial send => {n}/{}", wire.len()),
+                    ));
+                }
                 Ok(())
             }
         }
@@ -1506,9 +1515,15 @@ impl Inner {
         while let Some(seg) = self.sess.wq.pop_front() {
             let wire = self.sess.serialize(&seg)?;
             if let Io::Udp(u) = &self.io {
-                u.send(&wire).map_err(|e| {
+                let n = u.send(&wire).map_err(|e| {
                     io::Error::new(io::ErrorKind::Other, format!("mieru udp send error => {e}"))
                 })?;
+                if n != wire.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("mieru udp partial send => {n}/{}", wire.len()),
+                    ));
+                }
                 // `sendUdpPacket:` — ackable segments join send_buf.
                 if Session::ackable(seg.meta.ty) {
                     let p = Pending {

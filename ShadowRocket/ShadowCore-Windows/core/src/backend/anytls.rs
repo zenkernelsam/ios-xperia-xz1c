@@ -381,12 +381,11 @@ impl Session {
                 self.fin = true;
             }
             5 => {
-                let reason = String::from_utf8_lossy(&self.msg).into_owned();
-                let reason = if reason.is_empty() {
-                    "alert".to_string()
-                } else {
-                    reason
-                };
+                // `initWithData:encoding:NSUTF8StringEncoding` — an
+                // undecodable alert payload kills as bare `alert`; an
+                // empty one is a valid empty string, not `alert`.
+                let reason =
+                    String::from_utf8(self.msg.clone()).unwrap_or_else(|_| "alert".to_string());
                 self.dead = Some(reason.clone());
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,

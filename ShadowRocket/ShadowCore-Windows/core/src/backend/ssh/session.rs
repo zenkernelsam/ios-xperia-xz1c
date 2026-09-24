@@ -178,6 +178,26 @@ impl Session {
         err
     }
 
+    /// Protocol-layer error naming: `libssh_pump_session` kills
+    /// `handshake %s` while the session is still opening,
+    /// `libssh_do_user_auth` kills `userauth error => %s` in the auth
+    /// phase, and post-OPEN packet faults surface like `libssh_do_read`
+    /// → `transport read error`. `ConnectionAborted` errors already
+    /// carry a session-kill literal and pass through.
+    fn proto_err(&mut self, e: io::Error) -> io::Error {
+        if e.kind() == io::ErrorKind::ConnectionAborted {
+            return e;
+        }
+        let m = e.to_string();
+        let m = m.strip_prefix("ssh: ").unwrap_or(&m);
+        let msg = match self.phase {
+            Phase::Auth => format!("userauth error => {m}"),
+            Phase::Open | Phase::Dead => "transport read error".to_string(),
+            _ => format!("handshake {m}"),
+        };
+        self.fail(io::Error::new(e.kind(), msg))
+    }
+
     pub fn error(&self) -> Option<io::Error> {
         self.error
             .as_ref()
@@ -275,9 +295,12 @@ impl Session {
                 if self.rbuf.len() < need {
                     return Ok(());
                 }
-                let (total, head) = self.recv_dir.packet_len(&self.rbuf)?;
+                let (total, head) = self
+                    .recv_dir
+                    .packet_len(&self.rbuf)
+                    .map_err(|e| self.proto_err(e))?;
                 if total < 12 || total > 0x40000 {
-                    return Err(self.fail(bad("packet length out of range")));
+                    return Err(self.proto_err(bad("packet length out of range")));
                 }
                 self.probe = Some((total, head));
             }
@@ -287,8 +310,11 @@ impl Session {
             }
             let wire: Vec<u8> = self.rbuf.drain(..total).collect();
             self.probe = None;
-            let payload = self.recv_dir.open(&wire, head)?;
-            self.dispatch(&payload)?;
+            let payload = self
+                .recv_dir
+                .open(&wire, head)
+                .map_err(|e| self.proto_err(e))?;
+            self.dispatch(&payload).map_err(|e| self.proto_err(e))?;
             if self.phase == Phase::Dead {
                 return Err(self.error().unwrap_or_else(|| dead("dead")));
             }
@@ -368,7 +394,7 @@ impl Session {
                     } else if self.last_auth == 1 && self.key.is_some() {
                         self.send_auth_pubkey()?;
                     } else {
-                        return Err(dead("authentication failed"));
+                        return Err(dead("userauth error => authentication failed"));
                     }
                 }
                 53 => {} // banner
