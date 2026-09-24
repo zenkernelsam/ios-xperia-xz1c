@@ -18,6 +18,7 @@ pub mod gfwpress;
 pub mod gost;
 pub mod http;
 pub mod http2;
+pub mod http3;
 pub mod hysteria;
 pub mod lua;
 pub mod masque;
@@ -545,6 +546,17 @@ pub trait Datagrams: Send {
     }
 }
 
+/// `-[DLWServer sessionClass]`'s TrustTunnel arm: `h3` in the server's ALPN
+/// list selects `DLWTrustTunnel3Session` — the HTTP/3 engine — while any
+/// other list is `DLWTrustTunnelSession` on HTTP/2.
+fn trust_tunnel(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    if srv.alpn.split(',').any(|a| a.trim() == "h3") {
+        http3::new(srv)
+    } else {
+        http2::new(srv)
+    }
+}
+
 /// Builds a backend from its server description.
 pub type Builder = fn(&Server) -> Result<Box<dyn Backend>, String>;
 
@@ -614,7 +626,7 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "HTTP3",
         class: "DLWHTTP2Backend",
-        build: Some(http2::new),
+        build: Some(http3::new),
     },
     Entry {
         kind: "Socks5",
@@ -704,7 +716,7 @@ static BUILTIN: &[Entry] = &[
     Entry {
         kind: "TrustTunnel",
         class: "DLWTrustTunnelBackend",
-        build: Some(http2::new),
+        build: Some(trust_tunnel),
     },
     Entry {
         kind: "MASQUE",
@@ -879,7 +891,6 @@ mod tests {
         let pairs = [
             ("Vmess", "VLESS"),
             ("HTTP", "HTTPS"),
-            ("HTTP2", "HTTP3"),
             ("Socks5", "SSocks5"),
             ("TUIC", "Juicity"),
         ];
@@ -892,6 +903,16 @@ mod tests {
                 "{a}/{b} should share a builder"
             );
         }
+        // HTTP2/HTTP3 share the `DLWHTTP2Backend` class — the binary has no
+        // `DLWHTTP3Backend` — but the session classes differ: HTTP/2 over
+        // TCP vs `DLWHTTP3Session`'s CONNECT over QUIC/HTTP3.
+        let (ea, eb) = (r.entry("HTTP2").unwrap(), r.entry("HTTP3").unwrap());
+        assert_eq!(ea.class, eb.class, "HTTP2/HTTP3 share DLWHTTP2Backend");
+        assert_ne!(
+            ea.build.map(|f| f as usize),
+            eb.build.map(|f| f as usize),
+            "HTTP3 routes to the QUIC/H3 engine, not h2/TCP"
+        );
         // And a type that does not share must differ.
         assert_ne!(
             r.entry("Vmess").unwrap().class,

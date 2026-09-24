@@ -1,0 +1,2847 @@
+//! `DLWHTTP3Session` — the `type == "HTTP3"` mux session, and its subclass
+//! `DLWTrustTunnel3Session` (selected for `TrustTunnel` when `alpn` contains
+//! `h3`): one QUIC connection running HTTP/3 where every member is one
+//! request stream carrying an HTTP CONNECT; member payloads ride DATA frames.
+//!
+//! Evidence (PacketTunnel):
+//!
+//!   - `init` (0x100055130): `quicVersion = 1`, `writeQueue`/`ackQueue`
+//!     arrays, a 1500-byte read prebuffer, then `start`.
+//!   - `setupQuic` (0x100055468): TLS ctx from the session cache; ALPN the
+//!     3-byte blob `02 68 33` ("h3"); `allowInsecure` disables verify; SNI
+//!     `peer || host`; keepalive `v < 5 ? 30 : v`, idle timeout `2 * v`s,
+//!     max UDP payload 1200, 8-byte random SCID/DCID, stream windows
+//!     `0x20000`, max-streams pair (0x400 / 0x14);
+//!     `ngtcp2_conn_set_keep_alive_timeout(1e9 * v)`.
+//!   - `notifyDidHandshake` (0x10005840c): `handshaked = 1` → `setupHTTP3` →
+//!     `muxSessionDidHandshake:`.
+//!   - `setupHTTP3` (0x100056190): requires `streams_uni_left >= 3`;
+//!     `nghttp3_conn_client_new` (QPACK table 4096, blocked 100); open three
+//!     uni streams — control bound via `bind_control_stream`, then
+//!     `bind_qpack_streams` for encoder/decoder. All failures log-only.
+//!   - `writePayload:` block (sub_1000571F0): `closed` → log-drop;
+//!     `!handshaked` → log-drop; `isTrustTunnel || isHTTP3` → `number == 0`
+//!     submits the proxy payload, else `submitPayload`.
+//!   - `submitProxyPayload:` (0x100057958): blob =
+//!     `[u16BE authorityLen][authority][u16BE authLen][auth]`; a zero
+//!     authority length or `alen + authlen + 4 != blob.len` →
+//!     `didDisconnect` + "submit invalid header" log. CONNECT nv list:
+//!     `:method CONNECT`, `:authority`, `accept-encoding: identity`,
+//!     `user-agent` (`TrustTunnel/1.0` when `isTrustTunnel`, else the
+//!     browser UA), optional `proxy-authorization`, optional `padding`
+//!     (16 hex nibbles + `~` fill to `16 + arc4random_uniform(16)` total).
+//!     Then `ngtcp2_conn_open_bidi_stream` — failure is log-only
+//!     ("open stream error: %d") — ctx ring-link, `nghttp3_conn_submit_request`
+//!     — failure unlinks ctx + log-only ("submit connect error: %s") —
+//!     and `map[logical] = sid` on success.
+//!   - `submitPayload:` (0x100057f58): `map[logical]` missing → log
+//!     "submit payload with invalid frame id". `padding` wraps the first
+//!     eight payloads per stream ctx (counter at ctx+30) as
+//!     `[len:2BE][padLen:1][payload][rand padLen]`; `grpc` prefixes
+//!     `[0x0A][uvarint len]` (sub_1001BAB70 — protobuf field-1, NOT the
+//!     5-byte gRPC envelope). Buffers → `DLWHTTP3WritePacket` →
+//!     `writeQueue` → `maybeDequeueWrite`.
+//!   - `maybeDequeueWrite`/`doWriteData` (0x1000587fc/0x1000582a0): one
+//!     `currentWrite` at a time; `map[streamId]` missing → drop + next;
+//!     `nghttp3_conn_resume_stream(sid)` — negative →
+//!     `closeWithReason:"http3 session <%@> resume stream error: %s"`
+//!     (the nghttp3 code fed to `ngtcp2_strerror`, which prints
+//!     `(unknown)`) — else `flushEgress`; a packet still pending sets
+//!     `flags |= 0x20` and suspends the socket write source.
+//!   - `notifyDidWriteData` (0x1000584d0): `currentWrite` → `ackQueue`;
+//!     `ackQueue >= 0x41` → `flags |= 0x80`, `canAcceptBytes = NO`,
+//!     suspend write source, resume read source; then
+//!     `didWriteDataWithStreamId:`.
+//!   - `notifyAckWriteWithLength:` (0x100058714): consume `n` acked bytes
+//!     from `ackQueue` front-to-back (`remaining = total - acked` per
+//!     entry); `flags & 0x80` and `ackQueue <= 0x3f` → clear and dequeue.
+//!   - `flushEgress` (0x100056c10): `send_quantum / max_tx_udp_payload`
+//!     clamped to `[1, 32]` packets per burst; `writev_stream` loop with
+//!     the ladder `-230` (WRITE_MORE) → continue, `-219` (SHUT_WR) →
+//!     `nghttp3_conn_shutdown_stream_write`, `-208` (DATA_BLOCKED) →
+//!     `nghttp3_conn_block_stream` + `flags |= 0x100`, any other error →
+//!     `closeWithReason:"ngtcp2_conn_writev_stream returned error: %s"`;
+//!     `nghttp3_conn_writev_stream`/`add_write_offset` errors kill with
+//!     their own literals.
+//!   - `handleSocketError` (0x100056fbc): errno 55/35 → log
+//!     "sendmsg error => %s", clear lastError, `canAcceptBytes = NO`,
+//!     resume write source; any other errno →
+//!     `closeWithReason:"sendmsg returned error: %s"`.
+//!   - `doReceiveDataWithSocket:` (0x100058950): datagrams →
+//!     `ngtcp2_conn_read_pkt_versioned`; `-224`/`-223` (DRAINING/CLOSING)
+//!     → `sendCloseFrame` + reconnect; `-222`/`-232` → reconnect; other
+//!     errors → `sslError` ? "cert verify error => %s" kill :
+//!     "ngtcp2_conn_read_pkt => %s" kill. Success → flag `0x20` ?
+//!     `notifyDidAdjustWindow` : `flushEgress`, resume read source.
+//!   - `doReceiveEOFWithSocket:` (0x100058c7c): reconnect "receive eof".
+//!   - flushTimer block (sub_10005684C): `ngtcp2_conn_handle_expiry` —
+//!     `-236` → `reconnectWithReason:@"ERR_HANDSHAKE_TIMEOUT"`; other error
+//!     → "ngtcp2_conn_handle_expiry returned error: %s"; else flag `0x20`
+//!     → `notifyDidAdjustWindow`, `currentWrite` → `doWriteDataWithSocket`,
+//!     else `flushEgress`.
+//!   - adjustTimer block (sub_100056964): `updateAdjustTimer` re-arms 2s
+//!     while `flags & 0x20`; on fire it clears the flag, resumes the write
+//!     source (or flushes).
+//!   - nghttp3 callbacks (table off_1007E7400): `acked_stream_data` →
+//!     `notifyAckWriteWithLength:`; `stream_close` → unlink ctx,
+//!     `map.remove(logical)`, `didDisconnect`; `recv_data` →
+//!     `notifyDidReadData:` + `extend_max_stream_offset`/`extend_max_offset`;
+//!     `deferred_consume` → the same extends; `recv_header` → `:status`
+//!     "200" → `didWriteDataWithStreamId:`, else "unexpected status => %.*s"
+//!     log + `didDisconnect`; `shutdown` → log-only.
+//!   - `closeStreamWithId:` block (sub_100057434): `map[logical]` →
+//!     `nghttp3_conn_close_stream(sid, 0)` → `map.remove` → `flushEgress`.
+//!   - `reconnectWithReason:` (0x100056478): `tries > 1` →
+//!     `closeWithReason(reason)`; else `reconnect` — `tries++`, `cleanup`,
+//!     `start` (two transport failures tolerated, the third kills).
+//!   - `cleanup` (0x1000552a0): closed, unhandshaked, clear
+//!     current/write/ack queues, timers, h3conn, conn (close frame), socket,
+//!     TLS, ctx ring.
+//!   - `DLWHTTPSession` shared bits (0x1001babe4): `padding` = server flag;
+//!     `grpc` = `obfs == "grpc"` or `pluginParam.mode == "grpc"`;
+//!     `maxReuseTimes = 16 + arc4random_uniform(16)`; `TrustTunnel` forces
+//!     grpc/padding off and `udpStreamId = -1`.
+//!   - Receive framing (`parseGrpc:`/`parsePadding:`): grpc envelopes are
+//!     `[00][len:4BE]` + `0x0A uvarint` chunks with four kill literals;
+//!     padding unwraps the first eight inbound payloads
+//!     `[len:2BE][padLen][payload][pad]`, everything after is raw.
+//!   - Pooling (`DLWMuxSessionGroup`): `isFull` =
+//!     `reuseTimes > maxReuseTimes || total > 7`; `shouldRemove` =
+//!     session-timeout or (`reuseTimes > max && no live streams`).
+//!
+//! The engine is quinn-proto (`crate::quic::Quic`) plus `crate::h3`'s
+//! frame/QPACK layer, as with the XHTTP3 sibling. quinn exposes no
+//! per-offset ACK surface, so `ackQueue`'s byte retirement maps to QUIC
+//! send-buffer acceptance in `flush_send` — the same engine-buffered bound
+//! the binary's `acked_stream_data` enforces.
+
+use super::{Backend, Datagrams, Server};
+use crate::h3;
+use crate::io_util::Stream;
+use crate::quic::Quic;
+use quinn_proto::StreamId;
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::ToSocketAddrs;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+/// `notifyDidWriteData` — suspend member writes at `>= 0x41` ack-queued packets.
+const ACK_HIGH: usize = 0x41;
+/// `notifyAckWriteWithLength` — resume dequeueing at `<= 0x3f`.
+const ACK_LOW: usize = 0x3f;
+/// `submitProxyPayload`'s browser user-agent when `!isTrustTunnel` —
+/// `+[NSURLSession browserUserAgent]` as the binary formats it (2-part OS
+/// version when the patch component is zero).
+const USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) \
+     AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.7 Mobile/15E148 Safari/604.1";
+/// `isTrustTunnel`'s CONNECT `user-agent`.
+const TT_USER_AGENT: &str = "TrustTunnel/1.0";
+/// First-N payloads wrapped/unwrapped per stream (`ctx+30 <= 7` send side,
+/// `HIBYTE(ctx->var3) > 7` receive side).
+const PADDING_PACKETS: u8 = 8;
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// `arc4random`/`arc4random_uniform` replacement — the same xorshift64* the
+/// http2 backend uses for padding bytes.
+fn rand_u32() -> u32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut s = SEED.load(Ordering::Relaxed);
+    if s == 0 {
+        s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e3779b97f4a7c15)
+            | 1;
+        SEED.store(s, Ordering::Relaxed);
+    }
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    SEED.store(s, Ordering::Relaxed);
+    ((s.wrapping_mul(0x2545F4914F6CDD1D)) >> 32) as u32
+}
+
+/// `-[DLWHTTPSession padding]`'s CONNECT header value: 16 hex nibbles then
+/// `~` fill to `16 + arc4random_uniform(16)` total.
+fn padding_value() -> String {
+    let mut v = String::new();
+    let mut r = rand_u32();
+    for _ in 0..16 {
+        v.push(char::from_digit(r & 0xf, 16).expect("hex"));
+        r >>= 4;
+    }
+    let total = 16 + (rand_u32() % 16) as usize;
+    while v.len() < total {
+        v.push('~');
+    }
+    v
+}
+
+/// `backendHandshake`'s authority string: `host:port`, IPv6 bracketed.
+fn authority(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// `settings->var0` — `base64(user:password)`, carried verbatim as the
+/// `proxy-authorization` value (the `Basic ` prefix is part of it).
+fn proxy_auth(user: &str, pass: &str) -> Option<String> {
+    if user.is_empty() || pass.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Basic {}",
+        base64(format!("{user}:{pass}").as_bytes())
+    ))
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = c.iter().fold(0u32, |a, &b| (a << 8) | b as u32);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// `binary.Uvarint` — LEB128, the protobuf/grpc send length
+/// (`sub_1001BAB70`; NOT the QUIC varint `h3::put_varint` writes).
+fn uvarint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8 & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// The `backendHandshake` blob `submitProxyPayload:` decodes:
+/// `[u16BE authorityLen][authority][u16BE authLen][auth]`.
+fn proxy_blob(auth_str: &str, auth_val: &str) -> Vec<u8> {
+    let mut b = Vec::with_capacity(auth_str.len() + auth_val.len() + 4);
+    b.extend_from_slice(&(auth_str.len() as u16).to_be_bytes());
+    b.extend_from_slice(auth_str.as_bytes());
+    b.extend_from_slice(&(auth_val.len() as u16).to_be_bytes());
+    b.extend_from_slice(auth_val.as_bytes());
+    b
+}
+
+// ---------------------------------------------------------------------------
+// `DLWHTTP3Backend`-side config (`initWithServer:`'s resolved fields).
+// ---------------------------------------------------------------------------
+
+struct Cfg {
+    host: String,
+    port: u16,
+    /// `setupQuic` SNI — `peer` when set else `host` (the binary never reads
+    /// a separate sni field on the QUIC path).
+    sni: String,
+    cert: String,
+    insecure: bool,
+    keepalive: u64,
+    /// `server.proto` → ngtcp2's congestion selector ("reno"|"cubic"|else→BBR).
+    cc: String,
+    /// `grpc` — `obfs == "grpc"` or `pluginParam.mode == "grpc"`; forced off
+    /// for TrustTunnel.
+    grpc: bool,
+    /// `padding` — the server flag; forced off for TrustTunnel.
+    padding: bool,
+    /// `isTrustTunnel` — `type == "TrustTunnel"` (the DLWTrustTunnel3Session
+    /// subclass surface: `TrustTunnel/1.0` UA, `_udp2` datagrams).
+    trust_tunnel: bool,
+    /// `settings->var0` — the CONNECT `proxy-authorization` value.
+    auth: Option<String>,
+    /// `uot` — the datagram authority dialect (`2` → `sp.v2.`).
+    uot: u8,
+}
+
+pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    if srv.host.is_empty() || srv.port == 0 {
+        return Err("http3: server needs host and port".into());
+    }
+    let trust_tunnel = srv.kind == "TrustTunnel";
+    let grpc = !trust_tunnel
+        && (srv.obfs == "grpc" || srv.plugin_param_get("mode").as_deref() == Some("grpc"));
+    let sni = if !srv.peer.is_empty() {
+        srv.peer.clone()
+    } else {
+        srv.host.clone()
+    };
+    Ok(Box::new(Http3 {
+        cfg: Arc::new(Cfg {
+            host: srv.host.clone(),
+            port: srv.port,
+            sni,
+            cert: srv.cert.clone(),
+            insecure: srv.allow_insecure,
+            keepalive: srv.keepalive,
+            cc: srv.proto.clone(),
+            grpc,
+            padding: !trust_tunnel && srv.padding,
+            trust_tunnel,
+            auth: proxy_auth(&srv.user, &srv.password),
+            uot: srv.uot,
+        }),
+        pool: Mutex::new(VecDeque::new()),
+        next_member: AtomicU32::new(1),
+    }))
+}
+
+struct Http3 {
+    cfg: Arc<Cfg>,
+    /// `DLWMuxSessionGroup`'s session map — pooled conns, first-fit reuse.
+    pool: Mutex<VecDeque<Arc<Session>>>,
+    /// `DLWMuxManager nextStreamId` — logical member ids.
+    next_member: AtomicU32,
+}
+
+impl Http3 {
+    /// `sessionWithServer:` — reuse the first non-full live session, else
+    /// spawn. Pool-mode keeps full sessions listed; expired/dead ones drop.
+    fn session(&self) -> io::Result<Arc<Session>> {
+        let mut pool = self.pool.lock().expect("h3 pool");
+        pool.retain(|s| s.alive());
+        if let Some(s) = pool.iter().find(|s| !s.is_full()) {
+            return Ok(s.clone());
+        }
+        let s = Session::spawn(&self.cfg)?;
+        pool.push_back(s.clone());
+        Ok(s)
+    }
+
+    fn open_member(&self, auth_str: &str) -> io::Result<Box<dyn Stream>> {
+        let sess = self.session()?;
+        let id = self.next_member.fetch_add(1, Ordering::SeqCst).max(1);
+        let (wake_rd, wake_wr) = crate::mux_cool::wake_pair()?;
+        let member = Arc::new(Member {
+            sess: sess.clone(),
+            id,
+            st: Mutex::new(MemberSt::default()),
+            cv: Condvar::new(),
+            wake_wr,
+            closed: AtomicBool::new(false),
+            opened: AtomicBool::new(false),
+            nb: AtomicBool::new(false),
+        });
+        sess.open_member(
+            member.clone(),
+            proxy_blob(auth_str, self.cfg.auth.as_deref().unwrap_or("")),
+        );
+        Ok(Box::new(H3MemberStream {
+            core: member,
+            wake_rd,
+        }))
+    }
+}
+
+impl Backend for Http3 {
+    fn name(&self) -> &str {
+        // No `DLWHTTP3Backend` exists in the binary — `type == "HTTP3"`
+        // instantiates `DLWHTTP2Backend`; the session class is what differs.
+        "DLWHTTP2Backend"
+    }
+
+    fn udp_capable(&self) -> bool {
+        true
+    }
+
+    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        let (host, port) = target.rsplit_once(':').ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "target must be host:port")
+        })?;
+        let port: u16 = port
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
+        self.open_member(&authority(host, port))
+    }
+
+    fn dial_udp(
+        &self,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        if self.cfg.trust_tunnel {
+            let member = self.open_member("_udp2")?;
+            return Ok(Box::new(Tt3Udp {
+                s: member,
+                addr: tt_addr(host, port)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                buf: Vec::new(),
+                packets: VecDeque::new(),
+            }));
+        }
+        let v2 = self.cfg.uot == 2;
+        let magic = if v2 {
+            "sp.v2.udp-over-tcp.arpa"
+        } else {
+            "sp.udp-over-tcp.arpa"
+        };
+        let member = self.open_member(&format!("{magic}:0"))?;
+        Ok(Box::new(H3Udp {
+            s: member,
+            v2,
+            addr: uot_addr(host, port)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            request_sent: false,
+            state: if v2 { 0 } else { 3 },
+            chunk_len: 0,
+            chunk_off: 0,
+            addr_skip: 0,
+            chunk: Vec::new(),
+            packets: VecDeque::new(),
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-member write/read plumbing — `DLWHTTP3WritePacket` + the ctx ring.
+// ---------------------------------------------------------------------------
+
+/// Pump-serialized member work (`writePayload:`/`closeStreamWithId:`'s
+/// `dispatch_async` onto the session queue).
+enum Op {
+    /// `submitProxyPayload:` — the CONNECT open.
+    Open(u32, Vec<u8>),
+    /// `submitPayload:` — one member write.
+    Write(u32, Vec<u8>),
+    /// `closeStreamWithId:` block.
+    Close(u32),
+}
+
+/// `DLWHTTP3WritePacket` — `buffers` flattened to the DATA payload the
+/// nghttp3 read-data provider would scatter, plus the ids.
+struct WritePkt {
+    member: u32,
+    sid: StreamId,
+    payload: Vec<u8>,
+}
+
+/// One outbound extent on a request stream — HEADERS or DATA bytes queued
+/// for the QUIC send buffer.
+struct SendChunk {
+    data: Vec<u8>,
+    off: usize,
+}
+
+/// `ackQueue` entry — the WritePacket parked until the peer acks its bytes.
+/// `total` is the packet's byte count; `acked` drains front-to-back in
+/// `notify_ack` like the binary's `v5[2] - v5[3]` remainder walk.
+struct AckEnt {
+    total: u64,
+    acked: u64,
+}
+
+/// Per-request-stream inbound H3 frame-walk state (same shape as the
+/// xhttp3 `ReqSt` — nghttp3's `recv_data` fires per extent, not per frame).
+struct ReqSt {
+    buf: Vec<u8>,
+    cur: Option<(u64, u64)>,
+    data_rem: u64,
+}
+
+impl ReqSt {
+    fn new() -> Self {
+        ReqSt {
+            buf: Vec::new(),
+            cur: None,
+            data_rem: 0,
+        }
+    }
+}
+
+/// The stream ctx `ngtcp2_conn_set_stream_user_data` points at — logical id,
+/// quic sid, the first-eight padding counters, and the two inbound frame
+/// parsers (`var3`/`var4`/`var7`/`var8` in the decompile).
+struct Ctx {
+    sid: StreamId,
+    pad_tx: u8,
+    pad_rx: PadRx,
+    grpc_rx: GrpcRx,
+}
+
+/// `parsePadding:` state — unwraps the first eight inbound payloads
+/// `[len:2BE][padLen][payload][pad]`, then passes everything raw.
+#[derive(Default)]
+struct PadRx {
+    /// `HIBYTE(var3)` — framed packets started; `> 7` (checked pre-increment)
+    /// switches the stream to raw forever.
+    pkt: u8,
+    /// `BYTE5(var3)` — 0 len-hi, 1 len-lo, 2 padLen, 3 payload, 4 padding.
+    state: u8,
+    /// `var4` — payload bytes remaining in the current frame.
+    len: u32,
+    /// `var7` — padding bytes remaining.
+    pad: u64,
+}
+
+impl PadRx {
+    /// Feed one inbound extent; `deliver` receives member-bound slices.
+    /// `Some(reason)` returns the `closeWithReason` literal — `parsePadding`
+    /// itself never kills, but the shape matches `GrpcRx`.
+    fn feed(&mut self, data: &[u8], deliver: &mut dyn FnMut(&[u8])) {
+        let mut i = 0usize;
+        if self.pkt > PADDING_PACKETS {
+            deliver(data);
+            return;
+        }
+        while i < data.len() {
+            let b = data[i];
+            match self.state {
+                0 => {
+                    let prev = self.pkt;
+                    self.pkt = self.pkt.saturating_add(1);
+                    if prev > PADDING_PACKETS - 1 {
+                        // 9th+ frame — the rest of this buffer (and every
+                        // later one) is plain payload.
+                        deliver(&data[i..]);
+                        return;
+                    }
+                    self.state = 1;
+                    self.len = (b as u32) << 8;
+                }
+                1 => {
+                    self.len |= b as u32;
+                    self.state = 2;
+                }
+                2 => {
+                    self.pad = b as u64;
+                    self.state = 3;
+                    if self.len == 0 {
+                        self.state = if self.pad != 0 { 4 } else { 0 };
+                    }
+                }
+                3 => {
+                    let take = ((data.len() - i) as u64).min(self.len as u64) as usize;
+                    if take > 0 {
+                        deliver(&data[i..i + take]);
+                    }
+                    i += take;
+                    self.len -= take as u32;
+                    if self.len == 0 {
+                        self.state = if self.pad != 0 { 4 } else { 0 };
+                    }
+                    continue;
+                }
+                _ => {
+                    let take = ((data.len() - i) as u64).min(self.pad) as usize;
+                    i += take;
+                    self.pad -= take as u64;
+                    if self.pad == 0 {
+                        self.state = 0;
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+/// `parseGrpc:` state — `[00][len:4BE]` envelopes carrying
+/// `0x0A uvarint` protobuf chunks; the four `closeWithReason` literals map
+/// to `Err` returns.
+#[derive(Default)]
+struct GrpcRx {
+    /// `BYTE5(var3)`: 0 flags, 1..4 length bytes, 5 field tag, 6 uvarint,
+    /// 7 payload.
+    state: u8,
+    /// `var4` — envelope bytes remaining.
+    len: u32,
+    /// `HIBYTE(var3)` — uvarint shift.
+    shift: u8,
+    /// `var8` — accumulated uvarint = payload bytes remaining.
+    varint: u64,
+    /// `BYTE6(var3)` — uvarint bytes consumed.
+    nread: u8,
+}
+
+impl GrpcRx {
+    /// Feed one inbound extent; `Err` is the session-kill literal.
+    fn feed(&mut self, data: &[u8], deliver: &mut dyn FnMut(&[u8])) -> Result<(), &'static str> {
+        let mut i = 0usize;
+        while i < data.len() {
+            let b = data[i];
+            match self.state {
+                0 => {
+                    if b != 0 {
+                        return Err("grpc invalid compression identifier");
+                    }
+                    self.state = 1;
+                }
+                1 => {
+                    self.len = (b as u32) << 24;
+                    self.state = 2;
+                }
+                2 => {
+                    self.len |= (b as u32) << 16;
+                    self.state = 3;
+                }
+                3 => {
+                    self.len |= (b as u32) << 8;
+                    self.state = 4;
+                }
+                4 => {
+                    self.len |= b as u32;
+                    self.state = if self.len != 0 { 5 } else { 0 };
+                }
+                5 => {
+                    if b != 0x0A {
+                        return Err("grpc invalid field string type");
+                    }
+                    self.state = 6;
+                    self.shift = 0;
+                    self.nread = 0;
+                    self.varint = 0;
+                    self.len -= 1;
+                }
+                6 => {
+                    if self.nread > 9 || self.len == 0 {
+                        return Err("grpc binary.ReadUvarint: varint overflows a 64-bit integer");
+                    }
+                    self.len -= 1;
+                    self.nread += 1;
+                    if b & 0x80 != 0 {
+                        self.varint |= ((b & 0x7f) as u64) << self.shift;
+                        self.shift += 7;
+                    } else {
+                        if self.nread == 10 && b > 1 {
+                            return Err(
+                                "grpc binary.ReadUvarint: varint overflows a 64-bit integer",
+                            );
+                        }
+                        self.varint |= (b as u64) << self.shift;
+                        self.state = 7;
+                    }
+                }
+                _ => {
+                    // The declared chunk can't outlive its envelope.
+                    if self.varint > self.len as u64 {
+                        return Err("grpc chunk length less than payload length");
+                    }
+                    let take = ((data.len() - i) as u64).min(self.varint) as usize;
+                    if take > 0 {
+                        deliver(&data[i..i + take]);
+                    }
+                    i += take;
+                    self.len -= take as u32;
+                    self.varint -= take as u64;
+                    if self.len == 0 {
+                        self.state = 0;
+                    } else if self.varint == 0 {
+                        self.state = 5;
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `Session` — one QUIC conn + the nghttp3-equivalent state.
+// ---------------------------------------------------------------------------
+
+struct SessionSt {
+    ops: VecDeque<Op>,
+    /// `writeQueue`.
+    write_q: VecDeque<WritePkt>,
+    /// `currentWrite`.
+    current: Option<WritePkt>,
+    /// `ackQueue` — byte-retired in `notify_ack`.
+    ack_q: VecDeque<AckEnt>,
+    /// `flags & 0x80` — `canAcceptBytes = NO`.
+    write_blocked: bool,
+    /// `flags` — `0x20` write-pending (resume suspended), `0x100` h3
+    /// stream-blocked.
+    flags: u32,
+    send_bufs: HashMap<StreamId, VecDeque<SendChunk>>,
+    req: HashMap<StreamId, ReqSt>,
+    /// `map` — logical member id → QUIC stream id.
+    map: HashMap<u32, StreamId>,
+    /// `stream_user_data` — QUIC sid → logical member id.
+    sid_member: HashMap<StreamId, u32>,
+    /// `contextList` — logical id → stream ctx.
+    ctxs: HashMap<u32, Ctx>,
+    uni_pending: HashMap<StreamId, Vec<u8>>,
+    uni_role: HashMap<StreamId, u64>,
+    ctrl_buf: Vec<u8>,
+    got_peer_settings: bool,
+    enc_buf: Vec<u8>,
+    qpdec: h3::qpack::Decoder,
+    /// Field blocks stashed on `insert_count` (blocked streams).
+    blocked: VecDeque<(StreamId, Vec<u8>)>,
+    dec_out: Vec<u8>,
+    dec_sid: Option<StreamId>,
+    ctrl_sid: Option<StreamId>,
+    goaway: bool,
+    dead: Option<String>,
+    last_ingress: Instant,
+    rx_seen: u64,
+}
+
+impl SessionSt {
+    fn new() -> Self {
+        SessionSt {
+            ops: VecDeque::new(),
+            write_q: VecDeque::new(),
+            current: None,
+            ack_q: VecDeque::new(),
+            write_blocked: false,
+            flags: 0,
+            send_bufs: HashMap::new(),
+            req: HashMap::new(),
+            map: HashMap::new(),
+            sid_member: HashMap::new(),
+            ctxs: HashMap::new(),
+            uni_pending: HashMap::new(),
+            uni_role: HashMap::new(),
+            ctrl_buf: Vec::new(),
+            got_peer_settings: false,
+            enc_buf: Vec::new(),
+            qpdec: h3::qpack::Decoder::new(),
+            blocked: VecDeque::new(),
+            dec_out: Vec::new(),
+            dec_sid: None,
+            ctrl_sid: None,
+            goaway: false,
+            dead: None,
+            last_ingress: Instant::now(),
+            rx_seen: 0,
+        }
+    }
+}
+
+struct Session {
+    cfg: Arc<Cfg>,
+    st: Mutex<SessionSt>,
+    /// `contextList`'s live member set — every ctx's logical owner.
+    members: Mutex<HashMap<u32, Arc<Member>>>,
+    kick_wr: Mutex<Option<std::net::UdpSocket>>,
+    closed: AtomicBool,
+    handshaked: AtomicBool,
+    /// `tries` — `reconnect`/`reconnectWithReason:`'s counter.
+    tries: AtomicU32,
+    /// `reuseTimes` — opens served; `isFull` compares against `max_reuse`.
+    reuse_times: AtomicU32,
+    /// `maxReuseTimes` — `16 + arc4random_uniform(16)`.
+    max_reuse: u32,
+    /// `setAcceptBytesEnabled`'s member-side wait.
+    write_cv_mu: Mutex<()>,
+    write_cv: Condvar,
+}
+
+#[derive(Default)]
+struct MemberSt {
+    q: VecDeque<u8>,
+    ended: bool,
+    err: Option<String>,
+}
+
+struct Member {
+    sess: Arc<Session>,
+    id: u32,
+    st: Mutex<MemberSt>,
+    cv: Condvar,
+    wake_wr: std::net::UdpSocket,
+    closed: AtomicBool,
+    /// `:status 200` seen — `didWriteDataWithStreamId:` bookkeeping.
+    opened: AtomicBool,
+    nb: AtomicBool,
+}
+
+impl Member {
+    /// `muxSession:didReadData:withStreamId:` — deliver bytes.
+    fn deliver(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.st.lock().unwrap().q.extend(data.iter().copied());
+        self.cv.notify_all();
+        let _ = self.wake_wr.send(&[0]);
+    }
+
+    /// `muxSession:didDisconnectWithStreamId:` — drain-then-EOF.
+    fn eof(&self) {
+        self.st.lock().unwrap().ended = true;
+        self.cv.notify_all();
+        let _ = self.wake_wr.send(&[0]);
+    }
+
+    /// Session-level kill — `muxSessionDidDisconnect:withError:` per member.
+    fn fail(&self, reason: &str) {
+        {
+            let mut st = self.st.lock().unwrap();
+            st.ended = true;
+            st.err = Some(reason.to_string());
+        }
+        self.cv.notify_all();
+        let _ = self.wake_wr.send(&[0]);
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.eof();
+    }
+}
+
+impl Session {
+    /// `init` + `start` — build the conn state and spawn the pump.
+    fn spawn(cfg: &Arc<Cfg>) -> io::Result<Arc<Session>> {
+        let sess = Arc::new(Session {
+            cfg: cfg.clone(),
+            st: Mutex::new(SessionSt::new()),
+            members: Mutex::new(HashMap::new()),
+            kick_wr: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            handshaked: AtomicBool::new(false),
+            tries: AtomicU32::new(0),
+            reuse_times: AtomicU32::new(0),
+            max_reuse: 16 + rand_u32() % 16,
+            write_cv_mu: Mutex::new(()),
+            write_cv: Condvar::new(),
+        });
+        sess.start()?;
+        Ok(sess)
+    }
+
+    /// `start` (0x10005654c): UDP socket + `setupQuic` + pump thread.
+    fn start(self: &Arc<Self>) -> io::Result<()> {
+        let remote = (self.cfg.host.as_str(), self.cfg.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or(io::ErrorKind::NotFound)?;
+        let mut tls = if self.cfg.insecure {
+            crate::tls::insecure_config()
+        } else {
+            let roots = if self.cfg.cert.is_empty() {
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+            } else {
+                crate::tls::pinned_roots(&self.cfg.cert)?
+            };
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        };
+        // `setupQuic` hardcodes ALPN "h3" (`02 68 33`).
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let q = Quic::new(
+            remote,
+            &self.cfg.sni,
+            Arc::new(tls),
+            crate::quic::transport_config(self.cfg.keepalive, &self.cfg.cc),
+        )?;
+        let (kick_rd, kick_wr) = crate::mux_cool::wake_pair()?;
+        *self.kick_wr.lock().unwrap() = Some(kick_wr);
+        let c = self.clone();
+        std::thread::Builder::new()
+            .name("http3-pump".into())
+            .spawn(move || h3s_pump(q, kick_rd, c))?;
+        Ok(())
+    }
+
+    /// `isFull` — `reuseTimes > maxReuseTimes || total > 7` (`total` =
+    /// live members + queued opens).
+    fn is_full(&self) -> bool {
+        if self.reuse_times.load(Ordering::SeqCst) > self.max_reuse as u32 {
+            return true;
+        }
+        let live = self.members.lock().unwrap().len();
+        let queued = self
+            .st
+            .lock()
+            .unwrap()
+            .ops
+            .iter()
+            .filter(|o| matches!(o, Op::Open(..)))
+            .count();
+        live + queued > 7
+    }
+
+    /// Pool-pick eligibility — `shouldRemove`/`closed`/`dead` gates.
+    fn alive(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst) && self.st.lock().unwrap().dead.is_none()
+    }
+
+    fn kick(&self) {
+        if let Some(w) = self.kick_wr.lock().unwrap().as_ref() {
+            let _ = w.send(&[0]);
+        }
+    }
+
+    /// `addStream:` → member registered, `submitProxyPayload:` queued.
+    fn open_member(&self, member: Arc<Member>, blob: Vec<u8>) {
+        if !self.alive() {
+            member.fail("http3 session is closed");
+            return;
+        }
+        self.reuse_times.fetch_add(1, Ordering::SeqCst);
+        self.members
+            .lock()
+            .unwrap()
+            .insert(member.id, member.clone());
+        self.st
+            .lock()
+            .unwrap()
+            .ops
+            .push_back(Op::Open(member.id, blob));
+        self.kick();
+    }
+
+    /// `writePayload:` → `submitPayload:` — enqueue + kick; gated on the
+    /// `ackQueue` high-water (`setAcceptBytesEnabled(false)` waits here).
+    fn write_member(&self, id: u32, data: &[u8]) -> io::Result<()> {
+        {
+            let mut g = self.write_cv_mu.lock().unwrap();
+            loop {
+                let blocked = self.st.lock().unwrap().write_blocked;
+                let dead =
+                    self.closed.load(Ordering::SeqCst) || self.st.lock().unwrap().dead.is_some();
+                if !blocked || dead {
+                    break;
+                }
+                if self.closed.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "http3 session is closed",
+                    ));
+                }
+                g = self.write_cv.wait(g).unwrap();
+            }
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "http3 session is closed",
+            ));
+        }
+        self.st
+            .lock()
+            .unwrap()
+            .ops
+            .push_back(Op::Write(id, data.to_vec()));
+        self.kick();
+        Ok(())
+    }
+
+    /// `closeStreamWithId:` — queued onto the pump; the member half is
+    /// already torn down by the caller (`mark_closed`).
+    fn close_member(&self, id: u32) {
+        self.members.lock().unwrap().remove(&id);
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.st.lock().unwrap().ops.push_back(Op::Close(id));
+        self.kick();
+    }
+
+    /// `reconnectWithReason:` — `tries > 1` → `closeWithReason`; else
+    /// `reconnect` (cleanup + start on a fresh conn).
+    fn conn_gone(self: &Arc<Self>, reason: String) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.tries.load(Ordering::SeqCst) > 1 {
+            self.kill_reason(&reason);
+            return;
+        }
+        self.tries.fetch_add(1, Ordering::SeqCst);
+        // `cleanup` — every queue/map/engine goes with the dead conn; the
+        // ctx ring's members see `stream_close` → `didDisconnect`.
+        {
+            let mut st = self.st.lock().unwrap();
+            *st = SessionSt::new();
+        }
+        let members: Vec<Arc<Member>> = self
+            .members
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, m)| m)
+            .collect();
+        for m in members {
+            m.eof();
+        }
+        self.handshaked.store(false, Ordering::SeqCst);
+        self.write_cv.notify_all();
+        if let Err(e) = self.start() {
+            self.kill_reason(&e.to_string());
+        }
+    }
+
+    /// `closeWithReason:` — `muxSessionDidDisconnect:withError:` for every
+    /// member, session dead.
+    fn kill_reason(&self, reason: &str) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.st.lock().unwrap().dead = Some(reason.to_string());
+        let members: Vec<Arc<Member>> = self
+            .members
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, m)| m)
+            .collect();
+        for m in members {
+            m.fail(reason);
+        }
+        self.write_cv.notify_all();
+        self.kick();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(w) = self.kick_wr.lock().unwrap().as_ref() {
+            let _ = w.send(&[0]);
+        }
+    }
+}
+
+/// The member-facing `Stream` — same shape as `Xh3MemberStream`.
+struct H3MemberStream {
+    core: Arc<Member>,
+    wake_rd: std::net::UdpSocket,
+}
+
+impl H3MemberStream {
+    fn drain_wake(&self) {
+        let mut b = [0u8; 64];
+        while self.wake_rd.recv(&mut b).is_ok() {}
+    }
+}
+
+impl Read for H3MemberStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let core = &self.core;
+        let mut st = core.st.lock().unwrap();
+        loop {
+            let n = st.q.len().min(buf.len());
+            if n > 0 {
+                for (i, b) in st.q.drain(..n).enumerate() {
+                    buf[i] = b;
+                }
+                self.drain_wake();
+                return Ok(n);
+            }
+            if let Some(reason) = st.err.clone() {
+                self.drain_wake();
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason));
+            }
+            if st.ended {
+                self.drain_wake();
+                return Ok(0);
+            }
+            if let Some(reason) = core.sess.st.lock().unwrap().dead.clone() {
+                self.drain_wake();
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason));
+            }
+            if core.nb.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            st = core.cv.wait(st).unwrap();
+        }
+    }
+}
+
+impl Write for H3MemberStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.core.closed.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "http3 stream ended",
+            ));
+        }
+        if self.core.nb.load(Ordering::SeqCst) && self.core.sess.st.lock().unwrap().write_blocked {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.core.sess.write_member(self.core.id, buf)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Stream for H3MemberStream {
+    fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(H3MemberStream {
+            core: self.core.clone(),
+            wake_rd: self.wake_rd.try_clone()?,
+        }))
+    }
+
+    /// `closeStreamWithId:` — member teardown + queued stream close.
+    fn shutdown_write(&self) -> io::Result<()> {
+        self.core.mark_closed();
+        self.core.sess.close_member(self.core.id);
+        Ok(())
+    }
+
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.core.nb.store(on, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn shareable_across_threads(&self) -> bool {
+        true
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        Some(crate::poller::socket(&self.wake_rd))
+    }
+}
+
+impl Drop for H3MemberStream {
+    fn drop(&mut self) {
+        self.core.mark_closed();
+        self.core.sess.close_member(self.core.id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Op application — `submitProxyPayload:` / `submitPayload:` /
+// `closeStreamWithId:` on the pump thread.
+// ---------------------------------------------------------------------------
+
+fn apply_ops(sess: &Arc<Session>, q: &mut Quic) {
+    loop {
+        let op = {
+            let mut st = sess.st.lock().unwrap();
+            if st.dead.is_some() {
+                return;
+            }
+            match st.ops.pop_front() {
+                Some(o) => o,
+                None => return,
+            }
+        };
+        match op {
+            Op::Open(id, blob) => submit_proxy_payload(sess, q, id, blob),
+            Op::Write(id, data) => submit_payload(sess, id, data),
+            Op::Close(id) => close_stream(sess, q, id),
+        }
+    }
+}
+
+/// `submitProxyPayload:` — decode the `[authority][auth]` blob, build the
+/// CONNECT nv list, open the bidi stream, submit HEADERS, register the ctx.
+fn submit_proxy_payload(sess: &Arc<Session>, q: &mut Quic, id: u32, blob: Vec<u8>) {
+    let member = sess.members.lock().unwrap().get(&id).cloned();
+    let bad = |sess: &Arc<Session>| {
+        if let Some(m) = &member {
+            m.eof();
+        }
+        // "http3 session <%@> submit invalid header stream id => %u" (log-only).
+        let _ = sess;
+    };
+    let alen = u16::from_be_bytes([blob[0], blob[1]]) as usize;
+    if alen == 0 {
+        return bad(sess);
+    }
+    let authlen = u16::from_be_bytes([blob[2 + alen], blob[3 + alen]]) as usize;
+    if alen + authlen + 4 != blob.len() {
+        return bad(sess);
+    }
+    let authority = String::from_utf8_lossy(&blob[2..2 + alen]).into_owned();
+    let auth = String::from_utf8_lossy(&blob[4 + alen..]).into_owned();
+    let mut fields: Vec<(String, String)> = vec![
+        (":method".into(), "CONNECT".into()),
+        (":authority".into(), authority),
+        ("accept-encoding".into(), "identity".into()),
+        (
+            "user-agent".into(),
+            if sess.cfg.trust_tunnel {
+                TT_USER_AGENT.into()
+            } else {
+                USER_AGENT.into()
+            },
+        ),
+    ];
+    if authlen != 0 {
+        fields.push(("proxy-authorization".into(), auth));
+    }
+    if sess.cfg.padding {
+        fields.push(("padding".into(), padding_value()));
+    }
+    // `ngtcp2_conn_open_bidi_stream` — failure logs "open stream error: %d"
+    // and leaves the member unopened (no map entry, no disconnect).
+    let Some(sid) = q.open_bidi() else {
+        return;
+    };
+    let block = h3::qpack::encode_block(
+        &fields
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    let data = h3::frame(h3::FRAME_HEADERS, &block);
+    let mut st = sess.st.lock().unwrap();
+    if st.dead.is_some() {
+        return;
+    }
+    st.send_bufs
+        .entry(sid)
+        .or_default()
+        .push_back(SendChunk { data, off: 0 });
+    st.sid_member.insert(sid, id);
+    st.req.insert(sid, ReqSt::new());
+    st.map.insert(id, sid);
+    st.ctxs.insert(
+        id,
+        Ctx {
+            sid,
+            pad_tx: 0,
+            pad_rx: PadRx::default(),
+            grpc_rx: GrpcRx::default(),
+        },
+    );
+}
+
+/// `submitPayload:` — `map[logical]` → sid, then wrap per `padding`/`grpc`
+/// and queue a `WritePkt`.
+fn submit_payload(sess: &Arc<Session>, id: u32, data: Vec<u8>) {
+    let mut st = sess.st.lock().unwrap();
+    let Some(&sid) = st.map.get(&id) else {
+        // "http3 session <%@> submit payload with invalid frame id" (log-only).
+        return;
+    };
+    let payload = if sess.cfg.padding {
+        let ctx = st.ctxs.get_mut(&id).expect("ctx for mapped member");
+        if ctx.pad_tx <= PADDING_PACKETS - 1 {
+            ctx.pad_tx += 1;
+            let plen = data.len() as u16;
+            let padlen = (rand_u32() % 0x100) as u8;
+            let mut p = Vec::with_capacity(data.len() + 3 + padlen as usize);
+            p.extend_from_slice(&plen.to_be_bytes());
+            p.push(padlen);
+            p.extend_from_slice(&data);
+            for _ in 0..padlen {
+                p.push((rand_u32() & 0xff) as u8);
+            }
+            p
+        } else {
+            data
+        }
+    } else if sess.cfg.grpc {
+        // sub_1001BAB70 — `0x0A` field tag + `binary.Uvarint` length, no
+        // 5-byte gRPC envelope.
+        let mut p = Vec::with_capacity(data.len() + 11);
+        p.push(0x0A);
+        uvarint(&mut p, data.len() as u64);
+        p.extend_from_slice(&data);
+        p
+    } else {
+        data
+    };
+    st.write_q.push_back(WritePkt {
+        member: id,
+        sid,
+        payload,
+    });
+}
+
+/// `closeStreamWithId:` block — `nghttp3_conn_close_stream(sid, 0)` +
+/// `map.remove` + `flushEgress`. The reset+stop pair is nghttp3's
+/// H3_REQUEST_CANCELLED equivalent on the QUIC stream.
+fn close_stream(sess: &Arc<Session>, q: &mut Quic, id: u32) {
+    let sid = {
+        let mut st = sess.st.lock().unwrap();
+        let sid = st.map.remove(&id);
+        if let Some(s) = sid {
+            st.sid_member.remove(&s);
+            st.req.remove(&s);
+            st.send_bufs.remove(&s);
+            st.ctxs.remove(&id);
+        }
+        sid
+    };
+    if let Some(sid) = sid {
+        let _ = q.stream_reset(sid, 0);
+        let _ = q.stream_stop(sid, 0);
+        if let Some(m) = sess.members.lock().unwrap().get(&id).cloned() {
+            m.eof();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The writeQueue engine — `maybeDequeueWrite`/`doWriteData`/`flushEgress`.
+// ---------------------------------------------------------------------------
+
+/// `doWriteData`'s outcome on one `currentWrite`.
+enum Serve {
+    Done,
+    /// `closeWithReason` pending — drop `st` before `kill_reason`.
+    Kill(String),
+}
+
+/// `doWriteData` — `map[streamId]` → `resume_stream`; the packet's payload
+/// becomes a DATA extent on the stream and an `ackQueue` entry.
+fn do_write(sess: &Arc<Session>, st: &mut SessionSt, pkt: WritePkt) -> Serve {
+    let Some(&sid) = st.map.get(&pkt.member) else {
+        // map miss — `currentWrite = 0; maybeDequeueWrite` (drop).
+        return Serve::Done;
+    };
+    // `nghttp3_conn_resume_stream` on a sid the engine no longer tracks is
+    // a hard `closeWithReason:"... resume stream error: %s"` — the binary
+    // prints the nghttp3 code through `ngtcp2_strerror` → `(unknown)`.
+    if !st.req.contains_key(&sid) {
+        return Serve::Kill(format!(
+            "http3 session <{}> resume stream error: (unknown)",
+            sess.cfg.host
+        ));
+    }
+    let data = h3::frame(h3::FRAME_DATA, &pkt.payload);
+    st.ack_q.push_back(AckEnt {
+        total: data.len() as u64,
+        acked: 0,
+    });
+    st.send_bufs
+        .entry(sid)
+        .or_default()
+        .push_back(SendChunk { data, off: 0 });
+    if st.ack_q.len() >= ACK_HIGH && !st.write_blocked {
+        // `notifyDidWriteData`'s `>= 0x41` arm — `canAcceptBytes = NO`.
+        st.write_blocked = true;
+        st.flags |= 0x80;
+    }
+    Serve::Done
+}
+
+/// `maybeDequeueWrite` — one `currentWrite` at a time.
+fn maybe_dequeue(sess: &Arc<Session>) {
+    loop {
+        let mut st = sess.st.lock().unwrap();
+        if st.current.is_none() {
+            st.current = st.write_q.pop_front();
+        }
+        let Some(pkt) = st.current.take() else {
+            return;
+        };
+        match do_write(sess, &mut st, pkt) {
+            Serve::Done => {
+                st.current = None;
+            }
+            Serve::Kill(reason) => {
+                drop(st);
+                sess.kill_reason(&reason);
+                return;
+            }
+        }
+        drop(st);
+    }
+}
+
+/// `flushEgress`'s stream half — drain `send_bufs` into the QUIC send
+/// buffers; each accepted byte retires `ack_q` front-to-back like
+/// `notifyAckWriteWithLength:`.
+fn flush_send(sess: &Arc<Session>, q: &mut Quic) {
+    let sids: Vec<StreamId> = {
+        let st = sess.st.lock().unwrap();
+        st.send_bufs.keys().copied().collect()
+    };
+    for sid in sids {
+        loop {
+            let front = {
+                let mut st = sess.st.lock().unwrap();
+                match st.send_bufs.get_mut(&sid).and_then(|c| c.front_mut()) {
+                    Some(c) if c.off < c.data.len() => Some(c.data[c.off..].to_vec()),
+                    _ => None,
+                }
+            };
+            let Some(bytes) = front else { break };
+            match q.stream_write(sid, &bytes) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut st = sess.st.lock().unwrap();
+                    if let Some(c) = st.send_bufs.get_mut(&sid).and_then(|c| c.front_mut()) {
+                        c.off += n;
+                        if c.off >= c.data.len() {
+                            st.send_bufs.get_mut(&sid).unwrap().pop_front();
+                        }
+                    }
+                    notify_ack(&mut st, n as u64);
+                    let unblocked = st.write_blocked && st.ack_q.len() <= ACK_LOW;
+                    if unblocked {
+                        st.write_blocked = false;
+                        st.flags &= !0x80;
+                    }
+                    drop(st);
+                    if unblocked {
+                        sess.write_cv.notify_all();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// `notifyAckWriteWithLength:` — consume `n` bytes front-to-back.
+fn notify_ack(st: &mut SessionSt, mut n: u64) {
+    while n > 0 {
+        let Some(e) = st.ack_q.front_mut() else {
+            break;
+        };
+        let rem = e.total - e.acked;
+        if n < rem {
+            e.acked += n;
+            break;
+        }
+        n -= rem;
+        st.ack_q.pop_front();
+    }
+}
+
+/// `Finished`/`Stopped` — the send side's real-ACK equivalent; retire any
+/// of the stream's remaining ack entries wholesale.
+fn on_send_done(sess: &Arc<Session>, sid: StreamId) {
+    let mut st = sess.st.lock().unwrap();
+    // Stream-level ack entries carry no sid link (the binary retires
+    // front-to-back regardless); Finished just bounds nothing extra here —
+    // `notify_ack` already consumed accepted bytes. Keep the map tidy.
+    st.send_bufs.remove(&sid);
+    if st.write_blocked && st.ack_q.len() <= ACK_LOW {
+        st.write_blocked = false;
+        st.flags &= !0x80;
+        drop(st);
+        sess.write_cv.notify_all();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound — `recv_header`/`recv_data`/`stream_close`/`end_stream`.
+// ---------------------------------------------------------------------------
+
+/// `Readable` on a request stream — buffer, frame-walk, then close check.
+fn on_req_readable(sess: &Arc<Session>, q: &mut Quic, sid: StreamId) {
+    let mut fin = false;
+    let mut scratch = [0u8; 16384];
+    loop {
+        match q.stream_read(sid, &mut scratch) {
+            Ok(0) => {
+                fin = true;
+                break;
+            }
+            Ok(n) => {
+                let mut st = sess.st.lock().unwrap();
+                if let Some(r) = st.req.get_mut(&sid) {
+                    r.buf.extend_from_slice(&scratch[..n]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                fin = true;
+                break;
+            }
+        }
+    }
+    req_parse(sess, sid);
+    if fin {
+        on_stream_close(sess, sid);
+    }
+}
+
+/// The frame walk — HEADERS → `recv_header` (`:status` gate), DATA →
+/// `recv_data` → `notifyDidReadData:` → ctx parser → member.
+fn req_parse(sess: &Arc<Session>, sid: StreamId) {
+    loop {
+        enum Ev {
+            Fields(Vec<(String, String)>),
+            Data(Vec<u8>),
+        }
+        let ev = {
+            let mut st = sess.st.lock().unwrap();
+            let Some(r) = st.req.get_mut(&sid) else {
+                return;
+            };
+            if r.data_rem > 0 {
+                let n = (r.data_rem as usize).min(r.buf.len());
+                if n == 0 {
+                    return;
+                }
+                let d: Vec<u8> = r.buf.drain(..n).collect();
+                r.data_rem -= n as u64;
+                Some(Ev::Data(d))
+            } else if r.cur.is_none() {
+                let Some((typ, len, hdrlen)) = frame_hdr(&r.buf) else {
+                    return;
+                };
+                r.buf.drain(..hdrlen);
+                if typ == h3::FRAME_DATA {
+                    r.data_rem = len;
+                    continue;
+                }
+                r.cur = Some((typ, len));
+                continue;
+            } else {
+                let (typ, len) = r.cur.unwrap();
+                if (r.buf.len() as u64) < len {
+                    return;
+                }
+                let payload: Vec<u8> = r.buf.drain(..len as usize).collect();
+                r.cur = None;
+                if typ != h3::FRAME_HEADERS {
+                    continue;
+                }
+                // `recv_header` — blocked blocks wait on encoder-stream
+                // progress; a decoded block emits a section ack on our
+                // decoder stream (`deferred_consume`'s accounting folded in).
+                match st.qpdec.decode_block_opt(&payload) {
+                    Ok(Some(fields)) => {
+                        st.dec_out.extend_from_slice(&{
+                            let mut b = Vec::with_capacity(9);
+                            pint(&mut b, u64::from(sid), 7, 0x80);
+                            b
+                        });
+                        Some(Ev::Fields(fields))
+                    }
+                    Ok(None) => {
+                        st.blocked.push_back((sid, payload));
+                        continue;
+                    }
+                    Err(_) => continue,
+                }
+            }
+        };
+        match ev {
+            Some(Ev::Fields(fields)) => on_fields(sess, sid, &fields),
+            Some(Ev::Data(d)) => on_req_data(sess, sid, &d),
+            None => return,
+        }
+    }
+}
+
+/// A DATA extent on a request stream — `notifyDidReadData:` dispatches
+/// through the ctx's grpc/padding parser or delivers raw. Member delivery
+/// runs after `st` drops — the reader holds `member.st` while checking
+/// `sess.st`, so `sess.st` must never be held across `deliver`.
+fn on_req_data(sess: &Arc<Session>, sid: StreamId, data: &[u8]) {
+    let (member, chunks, parse_err) = {
+        let mut st = sess.st.lock().unwrap();
+        let Some(&id) = st.sid_member.get(&sid) else {
+            return;
+        };
+        let member = sess.members.lock().unwrap().get(&id).cloned();
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let parse_err = if sess.cfg.grpc {
+            st.ctxs
+                .get_mut(&id)
+                .and_then(|c| c.grpc_rx.feed(data, &mut |d| chunks.push(d.to_vec())).err())
+        } else if sess.cfg.padding {
+            if let Some(c) = st.ctxs.get_mut(&id) {
+                c.pad_rx.feed(data, &mut |d| chunks.push(d.to_vec()));
+            }
+            None
+        } else {
+            chunks.push(data.to_vec());
+            None
+        };
+        (member, chunks, parse_err)
+    };
+    if let Some(reason) = parse_err {
+        sess.kill_reason(reason);
+        return;
+    }
+    if let Some(m) = member {
+        for c in chunks {
+            m.deliver(&c);
+        }
+    }
+}
+
+/// `recv_header` — `:status "200"` marks the member open; anything else
+/// logs "unexpected status" and disconnects the member.
+fn on_fields(sess: &Arc<Session>, sid: StreamId, fields: &[(String, String)]) {
+    let member = {
+        let st = sess.st.lock().unwrap();
+        st.sid_member
+            .get(&sid)
+            .and_then(|id| sess.members.lock().unwrap().get(id).cloned())
+    };
+    let Some(m) = member else {
+        return;
+    };
+    for (n, v) in fields {
+        if n == ":status" {
+            if v == "200" {
+                m.opened.store(true, Ordering::SeqCst);
+            } else {
+                // "http3 session <%@> unexpected status => %.*s" (log-only).
+                m.eof();
+            }
+        }
+    }
+}
+
+/// `stream_close` — unlink the ctx, drop `map[logical]`, `didDisconnect`.
+fn on_stream_close(sess: &Arc<Session>, sid: StreamId) {
+    let member = {
+        let mut st = sess.st.lock().unwrap();
+        let id = st.sid_member.remove(&sid);
+        st.req.remove(&sid);
+        st.send_bufs.remove(&sid);
+        if let Some(i) = id {
+            st.map.remove(&i);
+            st.ctxs.remove(&i);
+            sess.members.lock().unwrap().get(&i).cloned()
+        } else {
+            None
+        }
+    };
+    if let Some(m) = member {
+        m.eof();
+    }
+}
+
+/// Retry stashed field blocks after encoder-stream progress.
+fn retry_blocked(sess: &Arc<Session>) {
+    loop {
+        let next = {
+            let st = sess.st.lock().unwrap();
+            st.blocked.front().map(|(s, p)| (*s, p.clone()))
+        };
+        let Some((sid, payload)) = next else {
+            return;
+        };
+        let ok = {
+            let mut st = sess.st.lock().unwrap();
+            match st.qpdec.decode_block_opt(&payload) {
+                Ok(Some(fields)) => {
+                    st.blocked.pop_front();
+                    st.dec_out.extend_from_slice(&{
+                        let mut b = Vec::with_capacity(9);
+                        pint(&mut b, u64::from(sid), 7, 0x80);
+                        b
+                    });
+                    Some(fields)
+                }
+                _ => None,
+            }
+        };
+        match ok {
+            Some(fields) => on_fields(sess, sid, &fields),
+            None => return,
+        }
+    }
+}
+
+/// QPACK prefix-integer — the `1` + stream-id(7+) Section Acknowledgment
+/// instruction on the decoder stream.
+fn pint(out: &mut Vec<u8>, v: u64, prefix: u8, flags: u8) {
+    let max = (1u64 << prefix) - 1;
+    if v < max {
+        out.push(flags | v as u8);
+        return;
+    }
+    out.push(flags | max as u8);
+    let mut r = v - max;
+    while r >= 0x80 {
+        out.push((r as u8 & 0x7f) | 0x80);
+        r >>= 7;
+    }
+    out.push(r as u8);
+}
+
+/// `Readable` on a uni stream — classify (control/qpack-enc/qpack-dec),
+/// then serve control frames and encoder instructions.
+fn on_uni_readable(sess: &Arc<Session>, q: &mut Quic, sid: StreamId) {
+    let mut data = Vec::new();
+    let mut fin = false;
+    let mut scratch = [0u8; 8192];
+    loop {
+        match q.stream_read(sid, &mut scratch) {
+            Ok(0) => {
+                fin = true;
+                break;
+            }
+            Ok(n) => data.extend_from_slice(&scratch[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                fin = true;
+                break;
+            }
+        }
+    }
+    if data.is_empty() && !fin {
+        return;
+    }
+    let mut st = sess.st.lock().unwrap();
+    if let Some(role) = st.uni_role.get(&sid).copied() {
+        match role {
+            t if t == h3::STREAM_CONTROL => st.ctrl_buf.extend_from_slice(&data),
+            t if t == h3::STREAM_QPACK_ENC => st.enc_buf.extend_from_slice(&data),
+            _ => {}
+        }
+    } else {
+        let classified = {
+            let p = st.uni_pending.entry(sid).or_default();
+            p.extend_from_slice(&data);
+            h3::get_varint(p).map(|(role, n)| (role, p[n..].to_vec()))
+        };
+        if let Some((role, rest)) = classified {
+            st.uni_role.insert(sid, role);
+            st.uni_pending.remove(&sid);
+            match role {
+                t if t == h3::STREAM_CONTROL => st.ctrl_buf.extend_from_slice(&rest),
+                t if t == h3::STREAM_QPACK_ENC => st.enc_buf.extend_from_slice(&rest),
+                _ => {}
+            }
+        }
+    }
+    if fin {
+        let role = st.uni_role.get(&sid).copied();
+        st.uni_pending.remove(&sid);
+        st.uni_role.remove(&sid);
+        if role == Some(h3::STREAM_CONTROL) || (!st.got_peer_settings && role.is_none()) {
+            st.dead = Some("http3 control stream closed".into());
+        }
+    }
+    drop(st);
+    // Control-stream frames — first must be SETTINGS; GOAWAY marks the
+    // conn draining (`shutdown` callback is log-only).
+    let mut progressed = true;
+    while progressed {
+        progressed = false;
+        let mut st = sess.st.lock().unwrap();
+        if let Some((typ, _payload)) = h3::pop_frame(&mut st.ctrl_buf) {
+            progressed = true;
+            if !st.got_peer_settings {
+                if typ == h3::FRAME_SETTINGS {
+                    st.got_peer_settings = true;
+                } else {
+                    st.dead = Some("http3 missing settings".into());
+                }
+            } else if typ == 0x7 {
+                st.goaway = true;
+            }
+        }
+        drop(st);
+    }
+    // Encoder-stream instructions — feed QPACK, retry stashed blocks.
+    let fed = {
+        let mut st = sess.st.lock().unwrap();
+        let buf = std::mem::take(&mut st.enc_buf);
+        match st.qpdec.feed_encoder(&buf) {
+            Ok(consumed) => {
+                if consumed < buf.len() {
+                    st.enc_buf = buf[consumed..].to_vec();
+                }
+                consumed > 0
+            }
+            Err(_) => {
+                st.dead = Some("http3 qpack encoder stream error".into());
+                false
+            }
+        }
+    };
+    if fed {
+        retry_blocked(sess);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `setupHTTP3` + the pump.
+// ---------------------------------------------------------------------------
+
+/// `setupHTTP3` — our three uni streams: control + SETTINGS, QPACK encoder,
+/// QPACK decoder (`streams_uni_left >= 3` gate first).
+fn setup_h3(sess: &Arc<Session>, q: &mut Quic) -> io::Result<()> {
+    let ctrl = q
+        .open_uni()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "http3 uni streams exhausted"))?;
+    q.stream_write(ctrl, &[0x00])
+        .map_err(|e| io::Error::new(e.kind(), format!("http3 control stream: {e}")))?;
+    // The binary's fixed pair: QPACK_MAX_TABLE_CAPACITY=4096,
+    // QPACK_BLOCKED_STREAMS=100 (`nghttp3_settings_default` overrides).
+    let settings = h3::frame(h3::FRAME_SETTINGS, &h3::settings_payload());
+    q.stream_write(ctrl, &settings)
+        .map_err(|e| io::Error::new(e.kind(), format!("http3 settings: {e}")))?;
+    let enc = q
+        .open_uni()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "http3 uni streams exhausted"))?;
+    q.stream_write(enc, &[0x02])
+        .map_err(|e| io::Error::new(e.kind(), format!("http3 encoder stream: {e}")))?;
+    let dec = q
+        .open_uni()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "http3 uni streams exhausted"))?;
+    q.stream_write(dec, &[0x03])
+        .map_err(|e| io::Error::new(e.kind(), format!("http3 decoder stream: {e}")))?;
+    let mut st = sess.st.lock().unwrap();
+    st.ctrl_sid = Some(ctrl);
+    st.dec_sid = Some(dec);
+    Ok(())
+}
+
+fn frame_hdr(buf: &[u8]) -> Option<(u64, u64, usize)> {
+    let (typ, tn) = h3::get_varint(buf)?;
+    let (len, ln) = h3::get_varint(&buf[tn..])?;
+    Some((typ, len, tn + ln))
+}
+
+/// The QUIC pump — `doReceiveDataWithSocket:` + `flushEgress` +
+/// `updateFlushTimer` in one loop.
+fn h3s_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sess: Arc<Session>) {
+    if let Err(e) = q.wait_connected(crate::quic::HANDSHAKE_TIMEOUT) {
+        let reason = q
+            .lost()
+            .map(str::to_string)
+            .unwrap_or_else(|| e.to_string());
+        if q.lost_crypto() {
+            sess.kill_reason(&format!("cert verify error => {reason}"));
+        } else {
+            sess.conn_gone(format!("ngtcp2_conn_read_pkt => {reason}"));
+        }
+        return;
+    }
+    if let Err(e) = setup_h3(&sess, &mut q) {
+        sess.conn_gone(e.to_string());
+        return;
+    }
+    // `notifyDidHandshake` — `setupHTTP3` then `muxSessionDidHandshake:`.
+    sess.handshaked.store(true, Ordering::SeqCst);
+    let mut tmp = [0u8; 64];
+    loop {
+        if sess.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        apply_ops(&sess, &mut q);
+        maybe_dequeue(&sess);
+        flush_send(&sess, &mut q);
+        // Decoder-stream bytes (section acks).
+        {
+            let mut st = sess.st.lock().unwrap();
+            if !st.dec_out.is_empty() {
+                if let Some(dsid) = st.dec_sid {
+                    if let Ok(n) = q.stream_write(dsid, &st.dec_out) {
+                        st.dec_out.drain(..n);
+                    }
+                } else {
+                    st.dec_out.clear();
+                }
+            }
+        }
+        // `updateFlushTimer` — poll until the QUIC expiry (or readability).
+        let timeout_ms = q
+            .poll_timeout()
+            .map(|t| {
+                t.saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32
+            })
+            .unwrap_or(-1);
+        {
+            let quic_fd = q
+                .poll_socket()
+                .unwrap_or_else(|| crate::poller::socket(&kick_rd));
+            let mut fds = [
+                crate::poller::PollFd::new(quic_fd, crate::poller::POLLIN),
+                crate::poller::PollFd::new(crate::poller::socket(&kick_rd), crate::poller::POLLIN),
+            ];
+            let _ = crate::poller::poll(&mut fds, timeout_ms);
+        }
+        while kick_rd.recv(&mut tmp).is_ok() {}
+        if let Err(e) = q.pump() {
+            if !sess.closed.load(Ordering::SeqCst) {
+                sess.kill_reason(&format!("ngtcp2_conn_read_pkt => {e}"));
+            }
+            return;
+        }
+        if let Some(e) = q.send_err() {
+            if !sess.closed.load(Ordering::SeqCst) {
+                // `handleSocketError` — non-transient `sendmsg` errno.
+                sess.kill_reason(&format!("sendmsg returned error: {e}"));
+            }
+            return;
+        }
+        if !q.is_connected() {
+            if !sess.closed.load(Ordering::SeqCst) {
+                let r = q.lost().unwrap_or("connection lost").to_string();
+                if q.lost_crypto() {
+                    sess.kill_reason(&format!("cert verify error => {r}"));
+                } else {
+                    // The retriable `ngtcp2_conn_read_pkt` codes route
+                    // through `reconnectWithReason:` (tries ladder).
+                    sess.conn_gone(format!("ngtcp2_conn_read_pkt => {r}"));
+                }
+            }
+            return;
+        }
+        {
+            let mut st = sess.st.lock().unwrap();
+            let rx = q.rx_count();
+            if rx != st.rx_seen {
+                st.rx_seen = rx;
+                st.last_ingress = Instant::now();
+            }
+        }
+        while let Some(sid) = q.take_readable() {
+            if sid.dir() == quinn_proto::Dir::Uni {
+                on_uni_readable(&sess, &mut q, sid);
+            } else {
+                on_req_readable(&sess, &mut q, sid);
+            }
+        }
+        while let Some(sid) = q.take_finished() {
+            on_send_done(&sess, sid);
+        }
+        while let Some(sid) = q.take_stopped() {
+            on_send_done(&sess, sid);
+        }
+        while q.take_writable().is_some() {}
+        while let Some(sid) = q.accept_uni() {
+            if sid.dir() == quinn_proto::Dir::Uni {
+                on_uni_readable(&sess, &mut q, sid);
+            } else {
+                let mut b = [0u8; 8192];
+                let _ = q.stream_read(sid, &mut b);
+            }
+        }
+        {
+            let dead = sess.st.lock().unwrap().dead.clone();
+            if let Some(reason) = dead {
+                if !sess.closed.load(Ordering::SeqCst) {
+                    sess.kill_reason(&reason);
+                }
+                return;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Datagram channels — `DLWUoTBackend`'s framing on a member stream.
+// ---------------------------------------------------------------------------
+
+/// `DLWUoTBackend`'s wire address: `0‖ip4‖port`, `1‖ip6‖port`,
+/// `2‖dlen‖dom‖port`.
+fn uot_addr(host: &str, port: u16) -> Result<Vec<u8>, String> {
+    let mut a = Vec::new();
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            a.push(0u8);
+            a.extend_from_slice(&ip.octets());
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            a.push(1u8);
+            a.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            if host.len() > 255 {
+                return Err(format!("udp destination {host:?} is too long"));
+            }
+            a.push(2u8);
+            a.push(host.len() as u8);
+            a.extend_from_slice(host.as_bytes());
+        }
+    }
+    a.extend_from_slice(&port.to_be_bytes());
+    Ok(a)
+}
+
+/// The TrustTunnel 37-byte destination header — v4 at offset 34 (raw, 30
+/// relative), v6 at 22 (18 relative), port at 38 (34 relative).
+fn tt_addr(host: &str, port: u16) -> Result<[u8; 37], String> {
+    let mut h = [0u8; 37];
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => h[30..34].copy_from_slice(&ip.octets()),
+        Ok(std::net::IpAddr::V6(ip)) => h[18..34].copy_from_slice(&ip.octets()),
+        Err(_) => return Err(format!("trusttunnel udp needs an IP, not {host:?}")),
+    }
+    h[34..36].copy_from_slice(&port.to_be_bytes());
+    Ok(h)
+}
+
+/// The UoT datagram channel — `forwardBuffer:`/`parseWithBytes:` states
+/// 0..5 identical to the h2 backend's, on an h3 member stream.
+struct H3Udp {
+    s: Box<dyn Stream>,
+    v2: bool,
+    addr: Vec<u8>,
+    request_sent: bool,
+    state: u8,
+    chunk_len: u32,
+    chunk_off: usize,
+    addr_skip: usize,
+    chunk: Vec<u8>,
+    packets: VecDeque<Vec<u8>>,
+}
+
+impl H3Udp {
+    fn feed(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut i = 0;
+        while i < data.len() {
+            let b = data[i];
+            match self.state {
+                0 => {
+                    self.chunk_off = 0;
+                    self.chunk_len = (b as u32) << 8;
+                    self.state = 1;
+                    i += 1;
+                }
+                1 => {
+                    self.chunk_len |= b as u32;
+                    self.chunk = Vec::with_capacity(self.chunk_len as usize);
+                    self.state = 2;
+                    i += 1;
+                }
+                2 => {
+                    let take = (self.chunk_len as usize - self.chunk_off).min(data.len() - i);
+                    self.chunk.extend_from_slice(&data[i..i + take]);
+                    self.chunk_off += take;
+                    i += take;
+                    if self.chunk_off == self.chunk_len as usize {
+                        self.packets.push_back(std::mem::take(&mut self.chunk));
+                        self.state = if self.v2 { 0 } else { 3 };
+                    }
+                }
+                3 => {
+                    match b {
+                        0 => {
+                            self.addr_skip = 6;
+                            self.state = 5;
+                        }
+                        1 => {
+                            self.addr_skip = 18;
+                            self.state = 5;
+                        }
+                        2 => self.state = 4,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                4 => {
+                    self.addr_skip = b as usize + 2;
+                    self.state = 5;
+                    i += 1;
+                }
+                5 => {
+                    let take = self.addr_skip.min(data.len() - i);
+                    self.addr_skip -= take;
+                    i += take;
+                    if self.addr_skip == 0 {
+                        self.state = 0;
+                    }
+                }
+                _ => return Err(invalid("h3 uot: parser state")),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Datagrams for H3Udp {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut out = Vec::with_capacity(self.addr.len() + data.len() + 4);
+        if self.v2 {
+            if !self.request_sent {
+                self.request_sent = true;
+                out.push(0x01);
+                out.extend_from_slice(&self.addr);
+            }
+        } else {
+            out.extend_from_slice(&self.addr);
+        }
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
+        self.s.write_all(&out)
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(pkt) = self.packets.pop_front() {
+                if pkt.len() > buf.len() {
+                    return Err(invalid("h3 uot reply larger than the caller's buffer"));
+                }
+                buf[..pkt.len()].copy_from_slice(&pkt);
+                return Ok(pkt.len());
+            }
+            let mut tmp = [0u8; 16384];
+            let n = self.s.read(&mut tmp)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "h3 uot channel closed",
+                ));
+            }
+            self.feed(&tmp[..n])?;
+        }
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.s.poll_socket()
+    }
+}
+
+/// `DLWTrustTunnelSession`'s datagram dialect — send
+/// `[BE32(payload+37)][37B hdr][payload]`; recv `[BE32(hdr+payload)][36B
+/// hdr][payload]`.
+struct Tt3Udp {
+    s: Box<dyn Stream>,
+    addr: [u8; 37],
+    buf: Vec<u8>,
+    packets: VecDeque<Vec<u8>>,
+}
+
+impl Datagrams for Tt3Udp {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut out = Vec::with_capacity(data.len() + 41);
+        out.extend_from_slice(&((data.len() + 37) as u32).to_be_bytes());
+        out.extend_from_slice(&self.addr);
+        out.extend_from_slice(data);
+        self.s.write_all(&out)
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(pkt) = self.packets.pop_front() {
+                if pkt.len() > buf.len() {
+                    return Err(invalid("trusttunnel reply larger than the caller's buffer"));
+                }
+                buf[..pkt.len()].copy_from_slice(&pkt);
+                return Ok(pkt.len());
+            }
+            let mut tmp = [0u8; 16384];
+            let n = self.s.read(&mut tmp)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "trusttunnel udp channel closed",
+                ));
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+            while self.buf.len() >= 0x28 {
+                let len = u32::from_be_bytes(self.buf[..4].try_into().unwrap()) as usize;
+                if self.buf.len() < len + 4 || len < 36 {
+                    break;
+                }
+                self.packets.push_back(self.buf[40..len + 4].to_vec());
+                self.buf.drain(..len + 4);
+            }
+        }
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.s.poll_socket()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Server;
+    use quinn_proto::{Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::net::UdpSocket;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// The minted CA + `quic.test` leaf shared with the quic/xhttp3 tests.
+    const LEAF_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBazCCARGgAwIBAgIBAjAKBggqhkjOPQQDAjAdMRswGQYDVQQDExJzaGFkb3dj
+b3JlLXRlc3QtY2EwHhcNMjQwMTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAwWjAUMRIw
+EAYDVQQDEwlxdWljLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATtuNXD
+I9HclEevXh6WsnhZKHPOobl+hNcL3G5tuI1sxbZJJa56F6O2OB52B0WCfXENn0Y4
+bbEE3DYKWlVCbttIo0swSTAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYB
+BQUHAwEwDAYDVR0TAQH/BAIwADAUBgNVHREEDTALgglxdWljLnRlc3QwCgYIKoZI
+zj0EAwIDSAAwRQIhAJB+f50gWFR3bKtEPu8e0hQeVW62EsgeeDg6HamW1tL9AiBb
+uy2VGL2qDsnNBOF9Jd9j1gb+nR/sdHgCQtkHxOZMmg==
+-----END CERTIFICATE-----";
+    const CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBajCCARGgAwIBAgIBATAKBggqhkjOPQQDAjAdMRswGQYDVQQDExJzaGFkb3dj
+b3JlLXRlc3QtY2EwHhcNMjQwMTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAwWjAdMRsw
+GQYDVQQDExJzaGFkb3djb3JlLXRlc3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMB
+BwNCAARLN9+frBlEkIGl0A6oyGa3c1UZMTUEAiaeQP8w8pVvr1XjNZ78Kacv1fEx
+VTAlA+jMD3rInCzPnWaq368EEEjCo0IwQDAOBgNVHQ8BAf8EBAMCAoQwDwYDVR0T
+AQH/BAUwAwEB/zAdBgNVHQ4EFgQU21FVDIpNWG5GMJloVv9VDg8nQtAwCgYIKoZI
+zj0EAwIDRwAwRAIgWaPczfWFP5Ni+GLkl2ERysauze6Hnlppa8oUh+NL/LwCIDaW
+M2M+tSC+EnnpUccsXT1eTOUMfHfYxxFXtm8ZgSIv
+-----END CERTIFICATE-----";
+    const KEY_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEICKxf3mlPVeZYBbxwe/CKAOITxtXtp7jXxZrmwM1vsr4oAoGCCqGSM49
+AwEHoUQDQgAE7bjVwyPR3JRHr14elrJ4WShzzqG5foTXC9xubbiNbMW2SSWuehej
+tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+-----END EC PRIVATE KEY-----";
+
+    fn pem_der(pem: &str) -> Vec<u8> {
+        let body: String = pem.lines().filter(|l| !l.starts_with("---")).collect();
+        crate::ssr::base64_decode(&body).expect("pem body")
+    }
+
+    fn ca_file() -> String {
+        static CA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        CA.get_or_init(|| {
+            let path = std::env::temp_dir().join("shadowcore-http3-test-ca.der");
+            std::fs::write(&path, pem_der(CA_PEM)).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .clone()
+    }
+
+    /// `type == "HTTP3"` — `peer` feeds the QUIC SNI (`setupQuic`).
+    fn srv(port: u16) -> Server {
+        Server {
+            kind: "HTTP3".into(),
+            host: "127.0.0.1".into(),
+            port,
+            peer: "quic.test".into(),
+            cert: ca_file(),
+            ..Server::default()
+        }
+    }
+
+    // ---- pure helpers ---------------------------------------------------
+
+    #[test]
+    fn proxy_blob_layout() {
+        let b = proxy_blob("example.com:443", "Basic dTpw");
+        assert_eq!(&b[..2], &[0, 15]);
+        assert_eq!(&b[2..17], b"example.com:443");
+        assert_eq!(&b[17..19], &[0, 10]);
+        assert_eq!(&b[19..], b"Basic dTpw");
+        let b2 = proxy_blob("h:1", "");
+        assert_eq!(b2.len(), 3 + 4);
+        assert_eq!(&b2[5..7], &[0, 0]);
+    }
+
+    #[test]
+    fn authority_and_auth() {
+        assert_eq!(authority("example.com", 443), "example.com:443");
+        assert_eq!(authority("::1", 443), "[::1]:443");
+        assert_eq!(proxy_auth("u", "p"), Some("Basic dTpw".into()));
+        assert_eq!(proxy_auth("", "p"), None);
+    }
+
+    #[test]
+    fn padding_value_shape() {
+        for _ in 0..32 {
+            let v = padding_value();
+            assert!((16..=31).contains(&v.len()));
+            assert!(v[..16].chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(v[16..].chars().all(|c| c == '~'));
+        }
+    }
+
+    #[test]
+    fn grpc_send_prefix() {
+        // sub_1001BAB70 — `0x0A` then `binary.Uvarint` (LEB128) length:
+        // 300 = 0b1_0101100 → `AC 02`.
+        let mut p = vec![0x0Au8];
+        uvarint(&mut p, 300);
+        assert_eq!(p, vec![0x0A, 0xAC, 0x02]);
+        let mut p = vec![0x0Au8];
+        uvarint(&mut p, 3);
+        assert_eq!(p, vec![0x0A, 0x03]);
+    }
+
+    #[test]
+    fn padding_send_wrap() {
+        // First eight payloads get `[len:2BE][padLen][payload][pad]`; the
+        // ninth goes raw — submitPayload's ctx+30 counter.
+        let sess = Session {
+            cfg: Arc::new(Cfg {
+                host: "h".into(),
+                port: 1,
+                sni: "h".into(),
+                cert: String::new(),
+                insecure: true,
+                keepalive: 30,
+                cc: String::new(),
+                grpc: false,
+                padding: true,
+                trust_tunnel: false,
+                auth: None,
+                uot: 0,
+            }),
+            st: Mutex::new(SessionSt::new()),
+            members: Mutex::new(HashMap::new()),
+            kick_wr: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            handshaked: AtomicBool::new(true),
+            tries: AtomicU32::new(0),
+            reuse_times: AtomicU32::new(0),
+            max_reuse: 31,
+            write_cv_mu: Mutex::new(()),
+            write_cv: Condvar::new(),
+        };
+        let sess = Arc::new(sess);
+        let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+        {
+            let mut st = sess.st.lock().unwrap();
+            st.map.insert(7, sid);
+            st.ctxs.insert(
+                7,
+                Ctx {
+                    sid,
+                    pad_tx: 0,
+                    pad_rx: PadRx::default(),
+                    grpc_rx: GrpcRx::default(),
+                },
+            );
+        }
+        for i in 0..9 {
+            submit_payload(&sess, 7, b"xy".to_vec());
+            let st = sess.st.lock().unwrap();
+            let p = &st.write_q[i].payload;
+            if i < 8 {
+                let padlen = p[2] as usize;
+                assert_eq!(&p[..2], &2u16.to_be_bytes());
+                assert_eq!(&p[3..5], b"xy");
+                assert_eq!(p.len(), 3 + 2 + padlen);
+            } else {
+                assert_eq!(p.as_slice(), b"xy");
+            }
+        }
+    }
+
+    #[test]
+    fn pad_rx_unwraps_eight_then_raw() {
+        let mut rx = PadRx::default();
+        let mut out = Vec::new();
+        for _ in 0..8 {
+            // [len=3][pad=2]["abc"]["PP"]
+            rx.feed(&[0, 3, 2, b'a', b'b', b'c', 0xFF, 0xFF], &mut |d| {
+                out.extend_from_slice(d)
+            });
+        }
+        assert_eq!(out, b"abc".repeat(8));
+        out.clear();
+        // Ninth framed payload arrives raw — header byte included.
+        rx.feed(&[0, 3, 2, b'x', b'y', b'z'], &mut |d| {
+            out.extend_from_slice(d)
+        });
+        assert_eq!(out, vec![0, 3, 2, b'x', b'y', b'z']);
+    }
+
+    #[test]
+    fn pad_rx_split_frames() {
+        let mut rx = PadRx::default();
+        let mut out = Vec::new();
+        rx.feed(&[0], &mut |d| out.extend_from_slice(d));
+        rx.feed(&[3, 2, b'a'], &mut |d| out.extend_from_slice(d));
+        rx.feed(&[b'b', b'c', 0xFF], &mut |d| out.extend_from_slice(d));
+        rx.feed(&[0xFF], &mut |d| out.extend_from_slice(d));
+        assert_eq!(out, b"abc");
+    }
+
+    #[test]
+    fn grpc_rx_envelope_and_chunks() {
+        // Envelope `[00][len:4BE=5]` covers tag(1) + varint(1) + payload(3).
+        let wire = [0x00, 0, 0, 0, 5, 0x0A, 3, b'a', b'b', b'c'];
+        let mut rx = GrpcRx::default();
+        let mut out = Vec::new();
+        rx.feed(&wire, &mut |d| out.extend_from_slice(d)).unwrap();
+        assert_eq!(out, b"abc");
+        // Split across feeds.
+        let mut rx = GrpcRx::default();
+        let mut out = Vec::new();
+        rx.feed(&wire[..4], &mut |d| out.extend_from_slice(d))
+            .unwrap();
+        rx.feed(&wire[4..], &mut |d| out.extend_from_slice(d))
+            .unwrap();
+        assert_eq!(out, b"abc");
+    }
+
+    #[test]
+    fn grpc_rx_kills() {
+        // Compression flag nonzero.
+        let mut rx = GrpcRx::default();
+        assert_eq!(
+            rx.feed(&[1, 0, 0, 0, 5], &mut |_| {}).unwrap_err(),
+            "grpc invalid compression identifier"
+        );
+        // Field tag != 0x0A.
+        let mut rx = GrpcRx::default();
+        assert_eq!(
+            rx.feed(&[0, 0, 0, 0, 5, 0x20], &mut |_| {}).unwrap_err(),
+            "grpc invalid field string type"
+        );
+        // Varint overruns the envelope.
+        let mut rx = GrpcRx::default();
+        assert_eq!(
+            rx.feed(&[0, 0, 0, 0, 1, 0x0A, 0x80], &mut |_| {})
+                .unwrap_err(),
+            "grpc binary.ReadUvarint: varint overflows a 64-bit integer"
+        );
+        // Chunk longer than the envelope.
+        let mut rx = GrpcRx::default();
+        assert_eq!(
+            rx.feed(&[0, 0, 0, 0, 5, 0x0A, 9, b'x'], &mut |_| {})
+                .unwrap_err(),
+            "grpc chunk length less than payload length"
+        );
+    }
+
+    #[test]
+    fn mux_dispatch_http3_and_tt3() {
+        use crate::backend::MuxSessionKind;
+        let s = Server {
+            kind: "HTTP3".into(),
+            ..Server::default()
+        };
+        assert_eq!(s.mux_session_kind(), MuxSessionKind::Http3);
+        let tt = Server {
+            kind: "TrustTunnel".into(),
+            alpn: "h3".into(),
+            ..Server::default()
+        };
+        assert_eq!(tt.mux_session_kind(), MuxSessionKind::TrustTunnel3);
+        let tt2 = Server {
+            kind: "TrustTunnel".into(),
+            alpn: "h2".into(),
+            ..Server::default()
+        };
+        assert_eq!(tt2.mux_session_kind(), MuxSessionKind::TrustTunnel);
+    }
+
+    #[test]
+    fn registry_routes_http3_to_h3() {
+        let r = crate::backend::Registry::builtin();
+        let b = r.build(&srv(443)).expect("http3 backend");
+        assert_eq!(b.name(), "DLWHTTP2Backend");
+        // TrustTunnel + h3 ALPN → the same h3 engine.
+        let tt = Server {
+            kind: "TrustTunnel".into(),
+            alpn: "h3".into(),
+            host: "h".into(),
+            port: 443,
+            ..Server::default()
+        };
+        let b = r.build(&tt).expect("tt backend");
+        assert_eq!(b.name(), "DLWHTTP2Backend");
+    }
+
+    // ---- live QUIC + H3 CONNECT loopback ---------------------------------
+
+    /// Server-observed stream events.
+    enum SrvMsg {
+        Headers(StreamId, Vec<(String, String)>),
+        Data(StreamId, Vec<u8>),
+        Uni(StreamId, u64),
+        Settings(Vec<u8>),
+    }
+
+    struct SrvReqSt {
+        buf: Vec<u8>,
+        cur: Option<(u64, u64)>,
+        data_rem: u64,
+        responded: bool,
+    }
+
+    /// A minimal HTTP/3 CONNECT peer: answers `:status 200` on every
+    /// request stream, then echoes DATA back.
+    fn h3_server(sock: UdpSocket, tx: mpsc::Sender<SrvMsg>) {
+        let mut tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(pem_der(LEAF_PEM)),
+                    CertificateDer::from(pem_der(CA_PEM)),
+                ],
+                PrivateKeyDer::try_from(pem_der(KEY_PEM)).expect("key"),
+            )
+            .expect("server tls");
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qtls = quinn_proto::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic tls");
+        let mut scfg = quinn_proto::ServerConfig::with_crypto(Arc::new(qtls));
+        scfg.transport_config(crate::quic::transport_config(30, ""));
+        let mut ep = Endpoint::new(
+            Arc::new(quinn_proto::EndpointConfig::default()),
+            Some(Arc::new(scfg)),
+            true,
+            None,
+        );
+        sock.set_nonblocking(true).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let local = sock.local_addr().unwrap().ip();
+        let mut conn: Option<(ConnectionHandle, Connection)> = None;
+        let mut rx = vec![0u8; 65536];
+        let mut out = Vec::with_capacity(65536);
+        let mut uni_sids: Vec<StreamId> = Vec::new();
+        let mut uni_pending: HashMap<StreamId, Vec<u8>> = HashMap::new();
+        let mut uni_role: HashMap<StreamId, u64> = HashMap::new();
+        let mut reqs: HashMap<StreamId, SrvReqSt> = HashMap::new();
+        let mut echo_q: HashMap<StreamId, Vec<u8>> = HashMap::new();
+        let mut dec = h3::qpack::Decoder::new();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < deadline {
+            let now = Instant::now();
+            match sock.recv_from(&mut rx) {
+                Ok((n, src)) => {
+                    let data = bytes::BytesMut::from(&rx[..n]);
+                    out.clear();
+                    match ep.handle(now, src, Some(local), None, data, &mut out) {
+                        Some(DatagramEvent::NewConnection(incoming)) => {
+                            out.clear();
+                            if let Ok(new) = ep.accept(incoming, now, &mut out, None) {
+                                conn = Some(new);
+                            }
+                        }
+                        Some(DatagramEvent::ConnectionEvent(_, ev)) => {
+                            if let Some((_, c)) = conn.as_mut() {
+                                c.handle_event(ev);
+                            }
+                        }
+                        Some(DatagramEvent::Response(t)) => {
+                            let _ = sock.send_to(&out[..t.size], t.destination);
+                        }
+                        None => {}
+                    }
+                }
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+            let Some((h, c)) = conn.as_mut() else {
+                continue;
+            };
+            while let Some(ev) = c.poll_endpoint_events() {
+                if let Some(ce) = ep.handle_event(*h, ev) {
+                    c.handle_event(ce);
+                }
+            }
+            if c.poll_timeout().is_some_and(|t| t <= now) {
+                c.handle_timeout(now);
+            }
+            while let Some(id) = c.streams().accept(Dir::Uni) {
+                uni_sids.push(id);
+            }
+            while let Some(id) = c.streams().accept(Dir::Bi) {
+                reqs.insert(
+                    id,
+                    SrvReqSt {
+                        buf: Vec::new(),
+                        cur: None,
+                        data_rem: 0,
+                        responded: false,
+                    },
+                );
+            }
+            for sid in uni_sids.clone() {
+                let mut stream = c.recv_stream(sid);
+                let mut chunks = match stream.read(true) {
+                    Ok(ch) => ch,
+                    Err(_) => continue,
+                };
+                let mut data = Vec::new();
+                loop {
+                    match chunks.next(usize::MAX) {
+                        Ok(Some(chk)) => data.extend_from_slice(&chk.bytes),
+                        _ => break,
+                    }
+                }
+                let _ = chunks.finalize();
+                if data.is_empty() {
+                    continue;
+                }
+                if let Some(role) = uni_role.get(&sid).copied() {
+                    if role == h3::STREAM_CONTROL {
+                        let mut b = data;
+                        while let Some((typ, payload)) = h3::pop_frame(&mut b) {
+                            if typ == h3::FRAME_SETTINGS {
+                                let _ = tx.send(SrvMsg::Settings(payload));
+                            }
+                        }
+                    }
+                } else {
+                    let p = uni_pending.entry(sid).or_default();
+                    p.extend_from_slice(&data);
+                    if let Some((role, n)) = h3::get_varint(p) {
+                        uni_role.insert(sid, role);
+                        let _ = tx.send(SrvMsg::Uni(sid, role));
+                        let rest: Vec<u8> = p[n..].to_vec();
+                        if role == h3::STREAM_CONTROL {
+                            let mut b = rest;
+                            while let Some((typ, payload)) = h3::pop_frame(&mut b) {
+                                if typ == h3::FRAME_SETTINGS {
+                                    let _ = tx.send(SrvMsg::Settings(payload));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for sid in reqs.keys().copied().collect::<Vec<_>>() {
+                let mut data = Vec::new();
+                {
+                    let mut stream = c.recv_stream(sid);
+                    let mut chunks = match stream.read(true) {
+                        Ok(ch) => ch,
+                        Err(_) => continue,
+                    };
+                    loop {
+                        match chunks.next(usize::MAX) {
+                            Ok(Some(chk)) => data.extend_from_slice(&chk.bytes),
+                            _ => break,
+                        }
+                    }
+                    let _ = chunks.finalize();
+                }
+                let r = reqs.get_mut(&sid).unwrap();
+                r.buf.extend_from_slice(&data);
+                loop {
+                    if r.data_rem > 0 {
+                        let n = (r.data_rem as usize).min(r.buf.len());
+                        if n == 0 {
+                            break;
+                        }
+                        let d: Vec<u8> = r.buf.drain(..n).collect();
+                        r.data_rem -= n as u64;
+                        let _ = tx.send(SrvMsg::Data(sid, d.clone()));
+                        let resp = h3::frame(h3::FRAME_DATA, &d);
+                        echo_q.entry(sid).or_default().extend_from_slice(&resp);
+                        continue;
+                    }
+                    if r.cur.is_none() {
+                        match frame_hdr(&r.buf) {
+                            Some((typ, len, hdrlen)) => {
+                                r.buf.drain(..hdrlen);
+                                if typ == h3::FRAME_DATA {
+                                    r.data_rem = len;
+                                    continue;
+                                }
+                                r.cur = Some((typ, len));
+                            }
+                            None => break,
+                        }
+                    }
+                    let (typ, len) = r.cur.unwrap();
+                    if (r.buf.len() as u64) < len {
+                        break;
+                    }
+                    let payload: Vec<u8> = r.buf.drain(..len as usize).collect();
+                    r.cur = None;
+                    if typ == h3::FRAME_HEADERS {
+                        let fields = dec.decode_block(&payload).unwrap_or_default();
+                        let _ = tx.send(SrvMsg::Headers(sid, fields));
+                        if !r.responded {
+                            r.responded = true;
+                            let block = h3::qpack::encode_block(&[(":status", "200")]);
+                            let resp = h3::frame(h3::FRAME_HEADERS, &block);
+                            let _ = c.send_stream(sid).write(&resp);
+                        }
+                    }
+                }
+            }
+            for (sid, buf) in echo_q.iter_mut() {
+                while !buf.is_empty() {
+                    match c.send_stream(*sid).write(&buf[..]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.drain(..n);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            echo_q.retain(|_, buf| !buf.is_empty());
+            while let Some(t) = c.poll_transmit(now, 1, &mut out) {
+                let _ = sock.send_to(&out[..t.size], t.destination);
+                out.clear();
+            }
+        }
+    }
+
+    fn spawn_server() -> (u16, mpsc::Receiver<SrvMsg>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || h3_server(sock, tx));
+        (port, rx)
+    }
+
+    fn wait_msg(rx: &mpsc::Receiver<SrvMsg>, dur: Duration) -> SrvMsg {
+        let deadline = Instant::now() + dur;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(m) => return m,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    assert!(Instant::now() < deadline, "timed out waiting for peer msg");
+                }
+                Err(e) => panic!("peer channel closed: {e}"),
+            }
+        }
+    }
+
+    fn field<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        fields
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn live_h3_uni_streams_and_settings() {
+        let (port, rx) = spawn_server();
+        let backend = new(&srv(port)).unwrap();
+        let s = backend.dial("1.2.3.4:80").unwrap();
+        let mut unis = Vec::new();
+        let mut settings = None;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline && (unis.len() < 3 || settings.is_none()) {
+            match wait_msg(&rx, Duration::from_secs(4)) {
+                SrvMsg::Uni(_, role) => unis.push(role),
+                SrvMsg::Settings(p) => settings = Some(p),
+                _ => {}
+            }
+        }
+        unis.sort();
+        assert_eq!(
+            unis,
+            vec![
+                h3::STREAM_CONTROL,
+                h3::STREAM_QPACK_ENC,
+                h3::STREAM_QPACK_DEC
+            ]
+        );
+        let kv = h3::parse_settings(&settings.expect("settings"));
+        assert!(kv.contains(&(h3::SETTINGS_QPACK_MAX_TABLE_CAPACITY, 4096)));
+        assert!(kv.contains(&(h3::SETTINGS_QPACK_BLOCKED_STREAMS, 100)));
+        drop(s);
+    }
+
+    #[test]
+    fn live_connect_headers_and_echo() {
+        let (port, rx) = spawn_server();
+        let backend = new(&srv(port)).unwrap();
+        let mut s = backend.dial("203.0.113.9:8443").unwrap();
+        // CONNECT HEADERS on the request stream.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut got = false;
+        while Instant::now() < deadline && !got {
+            if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {
+                assert_eq!(field(&f, ":method"), Some("CONNECT"));
+                assert_eq!(field(&f, ":authority"), Some("203.0.113.9:8443"));
+                assert_eq!(field(&f, "accept-encoding"), Some("identity"));
+                assert_eq!(field(&f, "user-agent"), Some(USER_AGENT));
+                assert!(field(&f, "proxy-authorization").is_none());
+                got = true;
+            }
+        }
+        assert!(got, "CONNECT HEADERS not observed");
+        // Echo: member write → server DATA → echo → member read.
+        s.write_all(b"ping").unwrap();
+        s.write_all(b"pong").unwrap();
+        let mut buf = [0u8; 8];
+        let mut n = 0;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while n < 8 && Instant::now() < deadline {
+            match s.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        assert_eq!(&buf[..n], b"pingpong");
+        // The server observed the same payloads.
+        let mut datas = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline && datas.len() < 2 {
+            if let SrvMsg::Data(_, d) = wait_msg(&rx, Duration::from_secs(4)) {
+                datas.push(d);
+            }
+        }
+        assert!(datas.contains(&b"ping".to_vec()) && datas.contains(&b"pong".to_vec()));
+    }
+
+    #[test]
+    fn live_multiplex_two_members() {
+        let (port, rx) = spawn_server();
+        let backend = new(&srv(port)).unwrap();
+        let mut a = backend.dial("10.0.0.1:1").unwrap();
+        let mut b = backend.dial("10.0.0.2:2").unwrap();
+        a.write_all(b"AAA").unwrap();
+        b.write_all(b"bbb").unwrap();
+        // Both members' CONNECTs and DATA arrive on distinct request
+        // streams — the session multiplexes on one QUIC conn.
+        let mut headers = Vec::new();
+        let mut datas: HashMap<StreamId, Vec<Vec<u8>>> = HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline && (headers.len() < 2 || datas.len() < 2) {
+            match wait_msg(&rx, Duration::from_secs(4)) {
+                SrvMsg::Headers(sid, f) => headers.push((sid, f)),
+                SrvMsg::Data(sid, d) => datas.entry(sid).or_default().push(d),
+                _ => {}
+            }
+        }
+        assert_eq!(headers.len(), 2);
+        assert_ne!(headers[0].0, headers[1].0, "members share a stream");
+        let (ra, rb) = (&mut [0u8; 3], &mut [0u8; 3]);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (mut na, mut nb) = (0usize, 0usize);
+        while (na < 3 || nb < 3) && Instant::now() < deadline {
+            if na < 3 {
+                if let Ok(k) = a.read(&mut ra[na..]) {
+                    na += k;
+                }
+            }
+            if nb < 3 {
+                if let Ok(k) = b.read(&mut rb[nb..]) {
+                    nb += k;
+                }
+            }
+        }
+        assert_eq!(&ra[..na.min(3)], b"AAA");
+        assert_eq!(&rb[..nb.min(3)], b"bbb");
+    }
+
+    #[test]
+    fn live_trusttunnel3_ua() {
+        let (port, rx) = spawn_server();
+        let tt = Server {
+            kind: "TrustTunnel".into(),
+            host: "127.0.0.1".into(),
+            port,
+            peer: "quic.test".into(),
+            cert: ca_file(),
+            alpn: "h3".into(),
+            ..Server::default()
+        };
+        let backend = new(&tt).unwrap();
+        let _s = backend.dial("1.2.3.4:80").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut got = false;
+        while Instant::now() < deadline && !got {
+            if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {
+                assert_eq!(field(&f, "user-agent"), Some("TrustTunnel/1.0"));
+                got = true;
+            }
+        }
+        assert!(got);
+    }
+}

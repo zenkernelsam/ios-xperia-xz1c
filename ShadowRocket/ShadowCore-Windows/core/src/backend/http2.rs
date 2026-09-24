@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 /// `+[NSURLSession browserUserAgent]` — the iOS Safari string the session
 /// caches. Host-derived fields (device, OS build) pin to a current iPhone.
-const USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7_0 like Mac OS X) \
+const USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) \
      AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.7 Mobile/15E148 Safari/604.1";
 /// `submitProxyPayload:`'s UA when `isTrustTunnel` — the TrustTunnel
 /// subclass's identity string instead of the browser UA.

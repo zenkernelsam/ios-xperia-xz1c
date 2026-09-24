@@ -2651,9 +2651,15 @@ mod tests {
             let text = String::from_utf8_lossy(&head);
             assert!(text.starts_with("POST "), "{text}");
             assert!(text.contains("Transfer-Encoding: chunked"), "{text}");
-            // read one chunk: "4\r\nPING\r\n"
+            // read one chunk: "4\r\nPING\r\n" — `read_head` may already have
+            // swallowed it into `head`'s tail when head+chunk coalesce.
             conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut got = Vec::new();
+            let split = head
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+                .unwrap_or(head.len());
+            let mut got = head[split..].to_vec();
             let mut tmp = [0u8; 256];
             while !got.ends_with(b"PING\r\n") && got.len() < 64 {
                 let n = conn.read(&mut tmp).unwrap();

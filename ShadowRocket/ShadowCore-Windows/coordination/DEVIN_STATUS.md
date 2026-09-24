@@ -9,6 +9,18 @@ updated_at: 2026-09-24
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
+## A44 自主包 — `DLWHTTP3Session` 全克隆（`type=="HTTP3"` 的 QUIC+nghttp3 CONNECT 会话 + `DLWTrustTunnel3Session` h3-ALPN 分支 + 注册表路由纠正）
+
+**动机**：A37+ 审计登记的重大缺口——`HTTP3` kind 此前落 `http2::new` 走 TCP/h2，与二进制 `-[DLWServer sessionClass]`→`DLWHTTP3Session`（QUIC+nghttp3 CONNECT）不符。本包按 45 个反编译函数全量契约克隆。
+
+**证据→契约（全部经语料+IDA py_eval 核实）**：`init` quicVersion=1/writeQueue/ackQueue/1500B readBuffer；`setupQuic` ALPN 硬编 `02 68 33`("h3")、SNI=`peer||host`、keepalive `v<5→30`（修正共享 `transport_config` 钳制，原误钳 5）、idle=2ka、mtu 1200、8B SCID/DCID、流窗口 0x20000、max-streams 0x400/0x14；`setupHTTP3` 三条 uni 流（control 0x00 + SETTINGS(qpack4096,blocked100)、enc 0x02、dec 0x03）；`submitProxyPayload:` 解 `[u16BE authority][u16BE auth]` blob → CONNECT(`:authority`/`accept-encoding:identity`/`user-agent`，TrustTunnel→`TrustTunnel/1.0`，padding→16hex+`~`填充、proxy-authorization 可选)，`open_bidi`/`submit_request` 失败仅 log（成员挂起不杀会话）；`submitPayload:` map 缺失→log；padding 首 8 包 `[len:2BE][padLen][payload][rand pad]`；grpc 发向 `0x0A+LEB128`（`sub_1001BAB70`——非 5B 信封）、收向 `[00][len4BE]+0x0A uvarint` 状态机（四杀因字面量逐字）；`doWriteData` resume 失败→`resume stream error: (unknown)` 杀；`ackQueue≥0x41` 停写/`≤0x3f` 恢复、按字节 front-to-back 退役（quinn 无逐偏移 ACK 面 → send-buffer 受理近似，已注释）；`recv_header` :status==200→member open else didDisconnect；`stream_close`→map/ctx 移除+didDisconnect；`reconnectWithReason:` tries>1→close else tries++·cleanup·start；`handleSocketError` 55/35→log 其余→`sendmsg returned error: %s` 杀；`doReceiveData` -224/-223→close-frame+reconnect、-222/-232→reconnect、sslError→`cert verify error => %s`、其余→`ngtcp2_conn_read_pkt => %s`；`handle_expiry` -236→reconnect "ERR_HANDSHAKE_TIMEOUT"；池 `isFull`=`reuseTimes>maxReuse(16+rand16)||total>7`；TrustTunnel 基类强制 grpc=0·padding=0·udpStreamId=-1。
+
+**实现**（新 `core/src/backend/http3.rs` ~2700 行含测试）：`Session` 单 QUIC 连接 + `h3` QPACK/帧层；成员=一条 H3 请求流载 CONNECT；ops→writeQueue→currentWrite→send_bufs→ackQueue 字节退役写引擎；`PadRx`/`GrpcRx` 逐字节收向状态机（grpc 四杀因精确）；UoT v1/v2 与 TT `_udp2` 37B 头数据报通道复用成员流；`lost_crypto()` 分类 cert/read_pkt 阶梯；**注册表修正**：`HTTP3`→`http3::new`（无 `DLWHTTP3Backend` 类——后端类仍 `DLWHTTP2Backend`，仅会话类不同，已注释说明）；`TrustTunnel` 新增 `trust_tunnel` 分发（`alpn` 含 `h3`→h3 引擎，否则 h2）；浏览器 UA 常量校正为二进制两段式 `18_7`/`Version/18.7`（原 `18_7_0` 三段的 `18_7_0` 已修）。
+
+**捎带修复**（同轮量具暴露）：`xhttp.rs` `stream_one_member_loopback` 的 `read_head` 过度读——head+首块合并单段时 PING 被吞 → 测试挂死；改为 `\r\n\r\n` 分界后以残留播种 `got`。另修 `transport_config` keepalive `<5→30` 钳制（三节 QUIC 会话同证）。
+
+**测试（16 项，exit 0）**：proxy_blob 布局/authority/auth/padding 值形/grpc 发向前缀/首 8 包 padding 包装/`PadRx` 整帧+分片/`GrpcRx` 信封+分片+四杀因/`mux_session_kind` 分发/注册表 HTTP3+TT3 路由/**四条真 QUIC+H3 loopback 互通腿**——uni 流三件套+SETTINGS(4096,100)、CONNECT 头全字段核验+DATA 回环、单连接双流复用、TrustTunnel3 UA。全量 `cargo test` **871 passed; 0 failed; 142 ignored**（tls 一例并行时序 flake，单独重跑即绿）。
+
 ## A37+ 自主包 — 命名错误串全量复审（跨后端 `closeWithReason`/`failWithReason` 词汇表 vs 语料逐站点核对）
 
 **方法**：对 ~20K 反编译 C 文件做 CFSTR 全量提取 → 以 `WithReason` 调用点 ±14 行回溯归属字面量 → 按文件名归 owner class → 区分杀因（`closeWithReason:`/`failWithReason:`/`otherError:`+`closeWithError:`）与 `log:format:` 专用串 → 逐字面量对 Rust 侧错误面做存在性核对 → 仅补有证据的串。

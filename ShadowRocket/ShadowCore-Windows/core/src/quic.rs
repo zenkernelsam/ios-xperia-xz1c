@@ -45,7 +45,13 @@ pub fn transport_config(keepalive_secs: u64, congestion: &str) -> Arc<TransportC
     tp.send_window(0x0400_0000);
     tp.max_concurrent_bidi_streams(VarInt::from_u32(100));
     tp.max_concurrent_uni_streams(VarInt::from_u32(100));
-    let ka = keepalive_secs.max(5);
+    // `setupQuic`/`setupQuicConnection` — `server.keepalive` under 5
+    // clamps to 30, not 5: `v < 5 ? 30 : v` in all three sessions.
+    let ka = if keepalive_secs < 5 {
+        30
+    } else {
+        keepalive_secs
+    };
     tp.keep_alive_interval(Some(Duration::from_secs(ka)));
     if let Ok(t) = qp::IdleTimeout::try_from(Duration::from_secs(2 * ka)) {
         tp.max_idle_timeout(Some(t));
