@@ -19,8 +19,10 @@ use crate::udp_packet;
 /// What an ingress packet meant to the UDP tunnel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Icmp {
-    /// Not an ICMP destination-unreachable this layer can read. The packet is
-    /// declined so the stack can have it.
+    /// Not an ICMP packet this layer can claim. The packet is declined so the
+    /// stack can have it — for the `icmp-auto-reply=false` echo arm it also
+    /// stands for the parked raw-socket relay (`sendPacket4:host:`), so the
+    /// client's ping simply times out.
     Foreign,
     /// A destination-unreachable the tunnel consumed without a teardown: a
     /// need-fragmentation report (IPv4 code 4), a malformed or non-UDP embedded
@@ -30,6 +32,11 @@ pub enum Icmp {
     /// A destination-unreachable naming a flow: the relay key under which the
     /// refused reply was delivered. The caller closes whatever lives under it.
     TearDown(String),
+    /// `DLWIcmpTunnel` — a packet the tunnel answers back towards the client:
+    /// `mangleIcmpPacket:`'s in-place echo rewrite when `icmp-auto-reply` is
+    /// on, or `unreachableIcmpPacket:`'s 48-byte port-unreachable when it is
+    /// off and a fake destination maps no name.
+    Reply(Vec<u8>),
 }
 
 /// The `icmpPacket:` contract: read an ICMP destination-unreachable and name the
@@ -44,15 +51,143 @@ pub enum Icmp {
 /// a fake address stands for the name it was minted for, so the key matches the
 /// domain-keyed flow that delivered it.
 /// map expires against.
-pub fn inspect(packet: &[u8], pool: &FakeIp) -> Icmp {
+///
+/// `auto_reply` is `[General] icmp-auto-reply` — `DLWIcmpTunnel`'s gate. The
+/// demux routes every IPv4 ICMP packet whose type byte (at the fixed offset
+/// 20, the way `bytes+20` reads it) is not 3, and every ICMPv6 packet whose
+/// type byte (fixed offset 40) is not 1, to the echo path.
+pub fn inspect(packet: &[u8], pool: &FakeIp, auto_reply: bool) -> Icmp {
     let Some(&first) = packet.first() else {
         return Icmp::Foreign;
     };
     match first >> 4 {
+        4 if packet.len() >= 21 && packet[9] == 1 && packet[20] != 3 => {
+            echo4(packet, pool, auto_reply)
+        }
         4 => unreachable4(packet, pool),
+        6 if packet.len() >= 41 && packet[6] == 58 && packet[40] != 1 => {
+            echo6(packet, pool, auto_reply)
+        }
         6 => unreachable6(packet, pool),
         _ => Icmp::Foreign,
     }
+}
+
+/// `icmpAutoReply == YES` — `mangleIcmpPacket:`: rewrite the request in place
+/// into its reply and hand it straight back. The original reads the ICMP type
+/// at the fixed offset 20 and sizes the checksum to `length - 20`, so an IHL
+/// larger than five still mangles those bytes — the quirk is kept.
+fn echo4(packet: &[u8], pool: &FakeIp, auto_reply: bool) -> Icmp {
+    if auto_reply {
+        return mangle4(packet);
+    }
+    // `icmpAutoReply == NO`: a fake destination asks `domainOfAddress:` and
+    // either rides a DNS lookup onto the raw-socket ping or, with no name
+    // behind it, gets `unreachableIcmpPacket:`'s refusal. A real destination
+    // goes to `sendPacket4:host:` — the raw ICMP socket this stack does not
+    // open, so the request is declined and times out.
+    let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    if pool.contains(dst) && pool.domain_of(dst).is_none() {
+        return unreachable_reply(packet);
+    }
+    Icmp::Foreign
+}
+
+/// The v6 half: `mangleIcmp6Packet:` when auto-reply is on. Off, a fake
+/// destination takes the same `unreachableIcmpPacket:` refusal (the original
+/// builds the v4-shaped answer even for a v6 input), and a real one goes to
+/// `sendPacket6:` — parked with the raw socket.
+fn echo6(packet: &[u8], pool: &FakeIp, auto_reply: bool) -> Icmp {
+    if auto_reply {
+        return mangle6(packet);
+    }
+    let mut o = [0u8; 16];
+    o.copy_from_slice(&packet[24..40]);
+    if pool.is_fake_ip(std::net::IpAddr::V6(Ipv6Addr::from(o))) {
+        return unreachable_reply(packet);
+    }
+    Icmp::Foreign
+}
+
+/// `mangleIcmpPacket:` — swap src/dst (the `vrev64_s32` lane swap on bytes
+/// 12..20), remap echo-class request types to their replies (8→0, 13→14,
+/// 15→16; anything else keeps its type), zero then recompute the IPv4 header
+/// checksum over `ihl*4` bytes and the ICMP checksum over `length - 20`.
+fn mangle4(packet: &[u8]) -> Icmp {
+    // `sub_1000210C0`'s word count is the IHL — its loop always covers at
+    // least the fixed 20-byte header, so a degenerate nibble still sums 20.
+    let ihl = (4 * usize::from(packet[0] & 0x0f)).max(20);
+    if packet.len() < 24 || packet.len() < ihl {
+        return Icmp::Foreign;
+    }
+    let mut out = packet.to_vec();
+    out[12..16].copy_from_slice(&packet[16..20]);
+    out[16..20].copy_from_slice(&packet[12..16]);
+    out[20] = match out[20] {
+        8 => 0,
+        13 => 14,
+        15 => 16,
+        t => t,
+    };
+    out[10..12].copy_from_slice(&[0, 0]);
+    out[22..24].copy_from_slice(&[0, 0]);
+    let ip = udp_packet::checksum(&out[..ihl]);
+    out[10..12].copy_from_slice(&ip.to_be_bytes());
+    let icmp = udp_packet::checksum(&out[20..]);
+    out[22..24].copy_from_slice(&icmp.to_be_bytes());
+    Icmp::Reply(out)
+}
+
+/// `mangleIcmp6Packet:` — swap the two 16-byte addresses, remap 128→129 and
+/// 139→140, and recompute the ICMPv6 checksum over the pseudo-header.
+fn mangle6(packet: &[u8]) -> Icmp {
+    if packet.len() < 44 {
+        return Icmp::Foreign;
+    }
+    let mut out = packet.to_vec();
+    out[8..24].copy_from_slice(&packet[24..40]);
+    out[24..40].copy_from_slice(&packet[8..24]);
+    out[40] = match out[40] {
+        128 => 129,
+        139 => 140,
+        t => t,
+    };
+    out[42..44].copy_from_slice(&[0, 0]);
+    let mut sum = Vec::with_capacity(36 + (packet.len() - 40));
+    sum.extend_from_slice(&out[8..40]);
+    sum.extend_from_slice(&((packet.len() - 40) as u32).to_be_bytes());
+    sum.extend_from_slice(&[0, 0, 0, 58]);
+    sum.extend_from_slice(&out[40..]);
+    let icmp = udp_packet::checksum(&sum);
+    out[42..44].copy_from_slice(&icmp.to_be_bytes());
+    Icmp::Reply(out)
+}
+
+/// `unreachableIcmpPacket:` — a fresh 48-byte IPv4 packet: the original
+/// header's first 20 bytes with src/dst swapped and proto forced to 1, then
+/// ICMP type 3 code 3 over a zeroed body (`dataWithLength:48` zero-fills the
+/// payload — the original datagram is never quoted).
+fn unreachable_reply(packet: &[u8]) -> Icmp {
+    if packet.len() < 20 {
+        return Icmp::Foreign;
+    }
+    let mut out = vec![0u8; 48];
+    out[..20].copy_from_slice(&packet[..20]);
+    out[12..16].copy_from_slice(&packet[16..20]);
+    out[16..20].copy_from_slice(&packet[12..16]);
+    out[9] = 1;
+    out[2..4].copy_from_slice(&48u16.to_be_bytes());
+    out[20] = 3;
+    out[21] = 3;
+    out[10..12].copy_from_slice(&[0, 0]);
+    // `sub_1000210C0` covers `ihl*4` bytes of the copied header — clamped to
+    // the 48-byte frame the original's `dataWithLength:` hands it.
+    let hdr = (usize::from(out[0] & 0x0f) * 4).min(out.len());
+    let ip = udp_packet::checksum(&out[..hdr]);
+    out[10..12].copy_from_slice(&ip.to_be_bytes());
+    let icmp = udp_packet::checksum(&out[20..]);
+    out[22..24].copy_from_slice(&icmp.to_be_bytes());
+    Icmp::Reply(out)
 }
 
 /// `rejectPacket:type:` — the ICMP answer the tunnel writes back towards the
@@ -263,7 +398,7 @@ mod tests {
             53000,
         );
         assert_eq!(
-            inspect(&p, &pool()),
+            inspect(&p, &pool(), true),
             Icmp::TearDown("93.184.216.34:443:53000".to_string()),
             "remote:sport-of-embedded:client-port, in the relay key's order"
         );
@@ -275,7 +410,7 @@ mod tests {
         let fake = pool.assign("a.test");
         let p = v4_unreachable(0, fake, Ipv4Addr::new(198, 18, 0, 10), 443, 53000);
         assert_eq!(
-            inspect(&p, &pool),
+            inspect(&p, &pool, true),
             Icmp::TearDown("a.test:443:53000".to_string()),
             "the flow was filed under the name, so the key has to be too"
         );
@@ -290,30 +425,111 @@ mod tests {
             443,
             53000,
         );
-        assert_eq!(inspect(&p, &pool()), Icmp::Consumed);
+        assert_eq!(inspect(&p, &pool(), true), Icmp::Consumed);
     }
 
     #[test]
     fn malformed_and_foreign_packets_are_not_claimed() {
-        assert_eq!(inspect(&[], &pool()), Icmp::Foreign);
-        assert_eq!(inspect(&[0x45; 19], &pool()), Icmp::Foreign, "too short");
+        assert_eq!(inspect(&[], &pool(), true), Icmp::Foreign);
+        assert_eq!(
+            inspect(&[0x45; 19], &pool(), true),
+            Icmp::Foreign,
+            "too short"
+        );
         let mut not_icmp = vec![0u8; 40];
         not_icmp[0] = 0x45;
         not_icmp[9] = 17;
-        assert_eq!(inspect(&not_icmp, &pool()), Icmp::Foreign);
-        let mut echo = v4_unreachable(
-            0,
-            Ipv4Addr::new(93, 184, 216, 34),
+        assert_eq!(inspect(&not_icmp, &pool(), true), Icmp::Foreign);
+    }
+
+    #[test]
+    fn an_echo_request_is_mangled_into_its_reply() {
+        let mut echo = v4_udp(
             Ipv4Addr::new(198, 18, 0, 10),
-            443,
+            Ipv4Addr::new(93, 184, 216, 34),
             53000,
+            443,
         );
+        echo[9] = 1;
+        echo[20] = 8; // echo request
+        echo[21] = 0;
+        let reply = inspect(&echo, &pool(), true);
+        let Icmp::Reply(out) = reply else {
+            panic!("an echo request answers, got {reply:?}");
+        };
+        assert_eq!(out[16..20], echo[12..16], "dst is the client's address");
+        assert_eq!(out[12..16], echo[16..20], "src is the remote's");
+        assert_eq!(out[20], 0, "echo reply");
+        // The checksums are valid: sum the header and the ICMP body to zero.
+        assert_eq!(udp_packet::checksum(&out[..20]), 0, "IP header checksum");
+        assert_eq!(udp_packet::checksum(&out[20..]), 0, "ICMP checksum");
+        // Timestamp and information requests remap the same way.
+        let mut ts = echo.clone();
+        ts[20] = 13;
+        let Icmp::Reply(out) = inspect(&ts, &pool(), true) else {
+            panic!("timestamp request answers");
+        };
+        assert_eq!(out[20], 14, "timestamp reply");
+        ts[20] = 15;
+        let Icmp::Reply(out) = inspect(&ts, &pool(), true) else {
+            panic!("information request answers");
+        };
+        assert_eq!(out[20], 16, "information reply");
+    }
+
+    #[test]
+    fn an_auto_reply_off_echo_refuses_an_unnamed_fake() {
+        let mut echo = v4_udp(
+            Ipv4Addr::new(198, 18, 0, 10),
+            Ipv4Addr::new(198, 18, 9, 9),
+            53000,
+            443,
+        );
+        echo[9] = 1;
         echo[20] = 8;
-        assert_eq!(
-            inspect(&echo, &pool()),
-            Icmp::Foreign,
-            "echo is the stack's"
-        );
+        // A fake destination no name maps to: `unreachableIcmpPacket:`.
+        let Icmp::Reply(out) = inspect(&echo, &pool(), false) else {
+            panic!("a named fake still relays, an unnamed one refuses");
+        };
+        assert_eq!(out.len(), 48, "`dataWithLength:48`");
+        assert_eq!(out[9], 1);
+        assert_eq!(out[20], 3, "destination unreachable");
+        assert_eq!(out[21], 3, "port unreachable");
+        assert_eq!(u16::from_be_bytes([out[2], out[3]]), 48);
+        // A fake with a name behind it rides the lookup+relay path — parked
+        // with the raw socket — and a real destination goes to
+        // `sendPacket4:host:` outright.
+        let mut pool = pool();
+        let named = pool.assign("ping.test");
+        echo[16..20].copy_from_slice(&named.octets());
+        assert_eq!(inspect(&echo, &pool, false), Icmp::Foreign);
+        echo[16..20].copy_from_slice(&[93, 184, 216, 34]);
+        assert_eq!(inspect(&echo, &pool, false), Icmp::Foreign);
+    }
+
+    #[test]
+    fn a_v6_echo_request_is_mangled_into_its_reply() {
+        let remote: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut p = v6_unreachable(remote, [0xfd; 16], 443, 53000);
+        p[40] = 128;
+        let Icmp::Reply(out) = inspect(&p, &pool(), true) else {
+            panic!("a v6 echo request answers");
+        };
+        assert_eq!(out[40], 129, "echo reply");
+        assert_eq!(&out[8..24], &p[24..40], "src is the remote's");
+        assert_eq!(&out[24..40], &p[8..24], "dst is the client's");
+        // The pseudo-header checksum sums to zero across the whole message.
+        let mut sum = Vec::new();
+        sum.extend_from_slice(&out[8..40]);
+        sum.extend_from_slice(&((out.len() - 40) as u32).to_be_bytes());
+        sum.extend_from_slice(&[0, 0, 0, 58]);
+        sum.extend_from_slice(&out[40..]);
+        assert_eq!(udp_packet::checksum(&sum), 0, "ICMPv6 checksum");
+        p[40] = 139;
+        let Icmp::Reply(out) = inspect(&p, &pool(), true) else {
+            panic!("a node-information query answers");
+        };
+        assert_eq!(out[40], 140, "node information response");
     }
 
     #[test]
@@ -326,9 +542,13 @@ mod tests {
             53000,
         );
         bad[28 + 9] = 6;
-        assert_eq!(inspect(&bad, &pool()), Icmp::Consumed, "embedded TCP");
+        assert_eq!(inspect(&bad, &pool(), true), Icmp::Consumed, "embedded TCP");
         bad[28] = 0x60;
-        assert_eq!(inspect(&bad, &pool()), Icmp::Consumed, "embedded IPv6");
+        assert_eq!(
+            inspect(&bad, &pool(), true),
+            Icmp::Consumed,
+            "embedded IPv6"
+        );
     }
 
     #[test]
@@ -336,7 +556,7 @@ mod tests {
         let remote: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let p = v6_unreachable(remote, [0; 16], 443, 53000);
         assert_eq!(
-            inspect(&p, &pool()),
+            inspect(&p, &pool(), true),
             Icmp::TearDown("2001:db8::1:443:53000".to_string())
         );
     }
@@ -351,7 +571,7 @@ mod tests {
         remote[12..16].copy_from_slice(&fake.octets());
         let p = v6_unreachable(remote, [0; 16], 443, 53000);
         assert_eq!(
-            inspect(&p, &pool),
+            inspect(&p, &pool, true),
             Icmp::TearDown("v6.test:443:53000".to_string())
         );
     }
@@ -360,15 +580,12 @@ mod tests {
     fn v6_foreign_packets_are_not_claimed() {
         let remote: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let mut p = v6_unreachable(remote, [0; 16], 443, 53000);
-        p[40] = 128;
-        assert_eq!(inspect(&p, &pool()), Icmp::Foreign, "echo request");
-        let mut p = v6_unreachable(remote, [0; 16], 443, 53000);
         p[6] = 17;
-        assert_eq!(inspect(&p, &pool()), Icmp::Foreign, "plain UDP");
+        assert_eq!(inspect(&p, &pool(), true), Icmp::Foreign, "plain UDP");
         p[6] = 58;
         p[54] = 6;
         assert_eq!(
-            inspect(&p, &pool()),
+            inspect(&p, &pool(), true),
             Icmp::Consumed,
             "an unreachable over embedded TCP is still consumed"
         );

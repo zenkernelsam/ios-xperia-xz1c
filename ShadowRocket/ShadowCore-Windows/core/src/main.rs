@@ -161,22 +161,33 @@ fn main() {
         }
     };
 
-    let srv = cfg.servers.first().cloned().unwrap_or_default();
+    // The decision engine's rule set: inline text plus the rule file, loaded
+    // once and shared with the tunnel when it runs. It comes before the
+    // backend build because `use-local-host-item-for-proxy` rewrites the
+    // node's own hostname through `[Host]`.
+    let rule_set = match load_rules(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rules: {e}");
+            return;
+        }
+    };
+
+    let mut srv = cfg.servers.first().cloned().unwrap_or_default();
+    // `resolvePtrWithDomain:` — every dial path in the original passes the
+    // node's host through the `[Host]` table before DNS when
+    // `use-local-host-item-for-proxy` is set. The table is static after load,
+    // so resolving once here is the same answer a per-dial lookup gives.
+    if let Some(rules) = &rule_set {
+        if let Some(host) = rules.resolve_ptr(&srv.host) {
+            srv.host = host.to_string();
+        }
+    }
     let backend: Arc<dyn backend::Backend> = match backend::Registry::builtin().build_chain(&srv, 0)
     {
         Ok(b) => Arc::from(b),
         Err(e) => {
             eprintln!("backend: {e}");
-            return;
-        }
-    };
-
-    // The decision engine's rule set: inline text plus the rule file, loaded
-    // once and shared with the tunnel when it runs.
-    let rule_set = match load_rules(&cfg) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("rules: {e}");
             return;
         }
     };

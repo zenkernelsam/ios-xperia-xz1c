@@ -695,13 +695,26 @@ impl Claim for Entry {
             // is this path's business though - `icmpPacket:`: the client's stack
             // refused a delivered reply, and the flow it belonged to is closed at
             // once. Anything else is declined so the stack can have it.
+            // `icmp-auto-reply` rides the shared `[General]` flags the rules
+            // carry; with no rule set the original's absent-key default is on.
+            let auto_reply = self
+                .rules
+                .as_ref()
+                .map(|r| r.icmp_auto_reply)
+                .unwrap_or(true);
             let verdict = {
                 let pool = self.pool.lock().expect("pool");
-                icmp::inspect(packet, &pool)
+                icmp::inspect(packet, &pool, auto_reply)
             };
             return match verdict {
                 Icmp::TearDown(key) => {
                     self.close_flow(&key);
+                    true
+                }
+                Icmp::Reply(bytes) => {
+                    // `writePacket:protocol:` — the mangled or refused answer
+                    // goes straight back to the client.
+                    self.out.push(bytes);
                     true
                 }
                 Icmp::Consumed => true,
@@ -910,6 +923,42 @@ mod tests {
             "the reason is kept: {:?}",
             e.refusals()
         );
+    }
+
+    /// `icmp-auto-reply` (default on): an ICMP echo request into the tunnel is
+    /// mangled into its reply and handed straight back — `DLWIcmpTunnel`'s
+    /// `mangleIcmpPacket:` arm. With the key off an unnamed fake destination
+    /// earns `unreachableIcmpPacket:`'s refusal instead.
+    #[test]
+    fn an_echo_request_is_answered_or_refused_by_policy() {
+        let mut e = entry();
+        // An ICMP echo request client->remote: proto 1, type 8 at +20.
+        let mut echo = vec![0u8; 36];
+        echo[0] = 0x45;
+        echo[2..4].copy_from_slice(&36u16.to_be_bytes());
+        echo[9] = 1;
+        echo[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        echo[16..20].copy_from_slice(&[93, 184, 216, 34]);
+        echo[20] = 8;
+        echo[28..32].copy_from_slice(&[0xab, 0xcd, 0, 1]); // echo payload
+
+        assert!(e.claim(&echo), "the echo path claims the packet");
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "one mangled reply");
+        let out = &replies[0];
+        assert_eq!(&out[12..16], &[93, 184, 216, 34], "src/dst swapped");
+        assert_eq!(out[20], 0, "echo request becomes echo reply");
+        assert_eq!(&out[28..32], &[0xab, 0xcd, 0, 1], "payload survives");
+
+        // The same packet under `icmp-auto-reply = false`, aimed at a fake
+        // address no name maps to: the tunnel answers port-unreachable.
+        let rules = crate::rules::load("icmp-auto-reply = false\nFINAL,DIRECT").expect("rules");
+        e.set_rules(Some(Arc::new(rules)), None);
+        echo[16..20].copy_from_slice(&[198, 18, 9, 9]);
+        assert!(e.claim(&echo));
+        let out = &e.take_replies()[0];
+        assert_eq!(out.len(), 48, "`unreachableIcmpPacket:`'s fixed frame");
+        assert_eq!((out[20], out[21]), (3, 3), "destination/port unreachable");
     }
 
     /// A name that has to be reached, with no resolver to reach it: refused with a

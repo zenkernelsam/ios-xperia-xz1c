@@ -2028,6 +2028,18 @@ pub struct Rules {
     /// binary (`v15 == nil -> 1`): reserved upstream answers are accepted
     /// unless the key is present with a non-"true" value.
     pub allow_private_ip: bool,
+    /// `icmpAutoReply` — `[General] icmp-auto-reply`, default ON in the
+    /// binary (`v13 == nil -> 1`): every ICMP packet the demux routes to
+    /// `DLWIcmpTunnel` is mangled into its reply locally. Off moves the same
+    /// packets onto the raw-socket ping path (`sendPacket4:host:` /
+    /// `sendPacket6:`), which this stack does not carry.
+    pub icmp_auto_reply: bool,
+    /// `useLocalHostItemForProxy` — `[General] use-local-host-item-for-proxy`,
+    /// default false: a proxy server's own hostname resolves through `[Host]`
+    /// before DNS (`resolvePtrWithDomain:` — raw `type` 1 yields the record's
+    /// `queryValue`, raw `type` 0 its `ptr`; anything else — wildcard hits
+    /// included, `type|0x10` — stays DNS).
+    pub use_local_host_item_for_proxy: bool,
     /// `alwaysRealIPTrie` — the `[General] always-real-ip` domain list.
     pub always_real_ip: Vec<String>,
     /// `lowPowerMode` — `[General] system-service-low-power`; absent ⇒ on,
@@ -2060,6 +2072,24 @@ impl Rules {
     /// An empty manager: `routingType` 0 and FINAL,DIRECT.
     pub fn empty() -> Rules {
         Rules::default()
+    }
+
+    /// `resolvePtrWithDomain:` — the dial-path consult behind
+    /// `[General] use-local-host-item-for-proxy`: the raw record `type`
+    /// decides — `1` (a domain record) yields `queryValue`, `0` (an IP
+    /// record) `ptr`, which is a random item or the value. Every other type —
+    /// `server:`/`script:` records and wildcard hits carrying `type|0x10` —
+    /// returns nil and the dial resolves through DNS.
+    pub fn resolve_ptr(&self, domain: &str) -> Option<&str> {
+        if !self.use_local_host_item_for_proxy {
+            return None;
+        }
+        let rec = self.host_record(domain)?;
+        match rec.rtype {
+            1 => Some(rec.query_value()),
+            0 => Some(rec.ip_with_type(1).unwrap_or_else(|| rec.query_value())),
+            _ => None,
+        }
     }
 
     /// `setupMmdb`/`mmdbWithName:` — the two databases are looked up by their
@@ -2668,6 +2698,8 @@ impl Default for Rules {
             allow_dns_probe: false,
             always_ip_address: false,
             allow_private_ip: true,
+            icmp_auto_reply: true,
+            use_local_host_item_for_proxy: false,
             always_real_ip: Vec::new(),
             low_power_mode: true,
             low_power_domains: seeded_low_power_domains(),
@@ -2922,6 +2954,11 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                     } else if key.eq_ignore_ascii_case("private-ip-answer") {
                         // Absent -> on; only the literal "true" keeps it.
                         rules.allow_private_ip = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("icmp-auto-reply") {
+                        // `v13 == nil -> 1` — absent stays on.
+                        rules.icmp_auto_reply = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("use-local-host-item-for-proxy") {
+                        rules.use_local_host_item_for_proxy = val.trim() == "true";
                     } else if key.eq_ignore_ascii_case("always-real-ip") {
                         rules.always_real_ip = val
                             .split(',')
@@ -3976,6 +4013,37 @@ mod tests {
         // `?` needs exactly one char — `wld` is too short.
         let m = meta(Some("wld.test"), None, 1);
         assert!(logical(&rules, &m, &base, &mut |_| None).is_none());
+    }
+
+    /// `resolvePtrWithDomain:` — `use-local-host-item-for-proxy` gates the
+    /// `[Host]` consult; an exact type-0 record answers a random item and a
+    /// type-1 its value, while `server:`/`script:` records and wildcard hits
+    /// (`type|0x10`) stay on DNS.
+    #[test]
+    fn use_local_host_item_for_proxy_gates_the_host_consult() {
+        let text = "use-local-host-item-for-proxy = true\n[Host]\n\
+                    ip.test = 10.0.0.9\n\
+                    multi.test = 10.0.0.8,10.0.0.9\n\
+                    ptr.test = real.test\n\
+                    srv.test = server:8.8.8.8\n\
+                    *.wild.test = 10.0.0.1\n\
+                    FINAL,DIRECT";
+        let rules = load(text).unwrap();
+        assert_eq!(rules.resolve_ptr("ip.test"), Some("10.0.0.9"));
+        assert_eq!(rules.resolve_ptr("ptr.test"), Some("real.test"));
+        let multi = rules.resolve_ptr("multi.test");
+        assert!(
+            multi == Some("10.0.0.8") || multi == Some("10.0.0.9"),
+            "an IP record picks an item: {multi:?}"
+        );
+        // Raw `type` decides: a server record (2) and a wildcard hit
+        // (0x10) never substitute.
+        assert_eq!(rules.resolve_ptr("srv.test"), None);
+        assert_eq!(rules.resolve_ptr("x.wild.test"), None);
+        assert_eq!(rules.resolve_ptr("unknown.test"), None);
+
+        let off = load("[Host]\nip.test = 10.0.0.9\nFINAL,DIRECT").unwrap();
+        assert_eq!(off.resolve_ptr("ip.test"), None, "the key gates it");
     }
 
     #[test]
