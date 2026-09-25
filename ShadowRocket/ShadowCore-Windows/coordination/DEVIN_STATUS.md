@@ -2112,7 +2112,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File core\scripts\w3-admin-verify
 - Tests: 9 `ecs::` legs + `an_ecs_server_sends_the_pinned_subnet_on_the_wire` (capture stub echoes question-only now). `cargo test` → **1035/0/146, exit 0**; `cargo fmt --check` clean.
 
 ### A64 — h3→h2 transport fallback (`h3-fallback`)
-- HEAD: pending commit — this block rides the same commit.
+- HEAD: `82530e32` — `A64: h3->h2 transport fallback + TlsStream blocking-read fix`
 - Evidence: `-_DLWDNSServer_allowsH3Fallback_.100077fc8.c`, `-_DLWDohSocket_canFallbackTransportForQueryId__.1001a5a0c.c`, `-_DLWDohSocket_writeFallbackDNSData_type__.1001a7760.c`, `-_DLWDohSocket_notifyHTTP3QueryFailed__.1001a95b4.c`, `-_DLWDNSTunnel_fallbackTransportForQuery_queryId_socket__.1000e3ab8.c`.
 - Fold: `DnsServer::h3_fallback()` = `dict["h3-fallback"] != "false"` (default ON); a hard transport error on a DoH3 query whose pooled socket is `Doq` re-writes the same wire query over a separately-keyed h2/TLS conn (ALPN h2,http/1.1) before the evict-redial arm; `h3-fallback=false` or a non-QUIC pooled socket skips it. Query id preserved — `doh::exchange` validates the response id.
 - TLS fix riding it: `TlsStream::read` kept returning `WouldBlock` when a wire read carried records with no app plaintext (post-handshake NST/alerts) even on a blocking socket; now mode-aware — nonblocking surfaces WouldBlock, blocking keeps driving `read_tls` until plaintext/EOF/real error, and a blocking socket's read-timeout error passes through unchanged (rustls `reader` natively returns `Ok(0)` on `close_notify`, `UnexpectedEof` on bare EOF).
