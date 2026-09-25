@@ -365,6 +365,66 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn device_wait_wakes_on_write_readiness() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let waiter = DeviceWait::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_nonblocking(true).unwrap();
+        // POLLOUT must map to FD_WRITE: a connected socket with send-room
+        // wakes the wait instead of letting the loop spin on timeout.
+        let mut fds = [PollFd::new(socket(&conn), POLLOUT)];
+        let start = Instant::now();
+        waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "FD_WRITE was not reported"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_wait_an_unselectable_socket_errors_and_unwinds_the_registration() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let waiter = DeviceWait::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_nonblocking(true).unwrap();
+        // A value that was never a SOCKET makes WSAEventSelect fail; the
+        // already-registered sockets must be unwound, not left claimed.
+        let mut fds = [
+            PollFd::new(socket(&conn), POLLIN),
+            PollFd::new(!0 as Socket, POLLIN),
+        ];
+        let err = waiter
+            .wait(&mut fds, event.as_raw_handle(), 10)
+            .unwrap_err();
+        assert!(err.raw_os_error().is_some());
+        // The rollback left the valid socket free: the next pass registers
+        // cleanly and still wakes on real data.
+        let mut fds = [fds[0]];
+        peer.write_all(b"x").unwrap();
+        let start = Instant::now();
+        waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the failed pass wedged the socket"
+        );
+        let mut byte = [0];
+        std::io::Read::read_exact(&mut conn, &mut byte).unwrap();
+        assert_eq!(byte, [b'x']);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn device_wait_reregisters_cleanly_across_passes() {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::Threading::CreateEventW;
