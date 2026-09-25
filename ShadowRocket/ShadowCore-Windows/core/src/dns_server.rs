@@ -354,6 +354,43 @@ impl DnsServer {
         proxy_servers.get(name).is_some_and(|h| h == host)
     }
 
+    /// `noH3` — `no-h3=true` or `h3=false` in the fragment. The connect
+    /// block's third clause, `isInProxyPass`, is folded separately since the
+    /// policy map lives with the caller.
+    pub fn no_h3(&self) -> bool {
+        self.dict.get("no-h3").is_some_and(|v| v == "true")
+            || self.dict.get("h3").is_some_and(|v| v == "false")
+    }
+
+    /// `noH2` — `no-h2=true` or `h2=false`; the binary's `noH2` arm clears
+    /// the h2 *and* h3 candidate bits ahead of every other check, so a
+    /// no-h2 server is HTTP/1.1 only and never upgrades.
+    pub fn no_h2(&self) -> bool {
+        self.dict.get("no-h2").is_some_and(|v| v == "true")
+            || self.dict.get("h2").is_some_and(|v| v == "false")
+    }
+
+    /// `probeH3` — `h3=true` on an `https:`/`h2:` URL. It is consulted only
+    /// after `noH2`/`noH3` pass, so the two kill bits outrank the probe.
+    pub fn probe_h3(&self) -> bool {
+        self.dict.get("h3").is_some_and(|v| v == "true")
+    }
+
+    /// `isInProxyPass` — the `proxy=`/`p=` policy resolves to a VPN-bound
+    /// entry: `DLWDNSRulePolicy isVpn` is the `TAILSCALE` name or a policy
+    /// `serverWithName:` can find. Such a server clears the h3 bit.
+    pub fn is_in_proxy_pass(&self, proxy_servers: &HashMap<String, String>) -> bool {
+        if self.is_direct {
+            return false;
+        }
+        match self.proxy() {
+            Some(name) => {
+                name.eq_ignore_ascii_case("tailscale") || proxy_servers.contains_key(name)
+            }
+            None => false,
+        }
+    }
+
     /// `ECS`/`subnet`: the EDNS client-subnet the fragment pins, if any.
     pub fn ecs(&self) -> Option<&str> {
         self.dict

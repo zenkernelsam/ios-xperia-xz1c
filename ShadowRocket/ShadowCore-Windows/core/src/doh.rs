@@ -34,6 +34,26 @@
 use crate::dns_server::DnsServer;
 use std::io::{self, Read, Write};
 
+/// What a DoH exchange yields. `body` is the DNS answer; `h3_advertised`
+/// records the `on_header` callback's `alt-svc` arm — a response whose
+/// `alt-svc` value opens with `h3=` (or a draft `h3-` token) makes the
+/// socket spawn its h3 channel, which `shouldUseHTTP3` then prefers.
+#[derive(Debug)]
+pub struct Answer {
+    pub body: Vec<u8>,
+    /// `alt-svc` value begins `h3=` or `h3-` — the binary's byte test:
+    /// `len >= 4`, `'h'`, `'3'`, then a byte that is `=` or `-`.
+    pub h3_advertised: bool,
+}
+
+/// The `alt-svc` value test, byte-for-byte: `a6 >= 4 && v[0] == 'h' &&
+/// v[1] == '3' && (v[2] | 0x10) == '='` — `h3=` plain or an `h3-29`-style
+/// draft token.
+pub(crate) fn alt_svc_offers_h3(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() >= 4 && b[0] == b'h' && b[1] == b'3' && (b[2] | 0x10) == b'='
+}
+
 /// One query/answer exchange over a connected stream — TLS with ALPN
 /// negotiated, exactly as `tcpSocketDidSecure:` leaves it.
 pub fn exchange<S: Read + Write>(
@@ -41,7 +61,7 @@ pub fn exchange<S: Read + Write>(
     h2: bool,
     server: &DnsServer,
     query: &[u8],
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Answer> {
     if h2 {
         http2::exchange(stream, server, query)
     } else {
@@ -76,7 +96,7 @@ pub(crate) fn base64url(data: &[u8]) -> String {
 /// The `flags & 1` path: one HTTP/1.1 POST, verbatim the format string the
 /// original writes — `Host:` is `peer` (no port decoration), matching the
 /// argument order in `submitRequest:`.
-fn http1<S: Read + Write>(s: &mut S, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+fn http1<S: Read + Write>(s: &mut S, server: &DnsServer, query: &[u8]) -> io::Result<Answer> {
     let head = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/dns-message\r\n\
          Accept: application/dns-message\r\nContent-Length: {}\r\n\r\n",
@@ -94,7 +114,7 @@ fn http1<S: Read + Write>(s: &mut S, server: &DnsServer, query: &[u8]) -> io::Re
 /// `Content-Length`, `Transfer-Encoding: chunked`, or connection close. A
 /// status that is not 200 is reported as itself — returning the body would
 /// only have `dns::parse` fail on markup with a less truthful error.
-fn read_http1<S: Read>(s: &mut S) -> io::Result<Vec<u8>> {
+fn read_http1<S: Read>(s: &mut S) -> io::Result<Answer> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 8192];
     // Headers first: read until the blank line arrives.
@@ -125,11 +145,13 @@ fn read_http1<S: Read>(s: &mut S) -> io::Result<Vec<u8>> {
         .ok_or_else(|| invalid_data("response error => invalid status line"))?;
     let mut content_length = None;
     let mut chunked = false;
+    let mut h3_advertised = false;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             match name.trim().to_ascii_lowercase().as_str() {
                 "content-length" => content_length = value.trim().parse::<usize>().ok(),
                 "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+                "alt-svc" => h3_advertised |= alt_svc_offers_h3(value.trim()),
                 _ => {}
             }
         }
@@ -143,6 +165,10 @@ fn read_http1<S: Read>(s: &mut S) -> io::Result<Vec<u8>> {
     // The body begins wherever the headers ended; what is already buffered
     // counts against the framing.
     let mut body = buf.split_off(head_end);
+    let answer = |body| Answer {
+        body,
+        h3_advertised,
+    };
     if let Some(len) = content_length {
         while body.len() < len {
             let n = s.read(&mut tmp)?;
@@ -155,10 +181,10 @@ fn read_http1<S: Read>(s: &mut S) -> io::Result<Vec<u8>> {
             body.extend_from_slice(&tmp[..n]);
         }
         body.truncate(len);
-        return Ok(body);
+        return Ok(answer(body));
     }
     if chunked {
-        return read_chunked(s, &mut body);
+        return read_chunked(s, &mut body).map(answer);
     }
     // No framing declared: HTTP/1.0 style, the body is what arrives until
     // close. DoH servers on HTTP/1.1 always declare a length, so reaching
@@ -166,7 +192,7 @@ fn read_http1<S: Read>(s: &mut S) -> io::Result<Vec<u8>> {
     loop {
         let n = s.read(&mut tmp)?;
         if n == 0 {
-            return Ok(body);
+            return Ok(answer(body));
         }
         body.extend_from_slice(&tmp[..n]);
     }
@@ -259,7 +285,7 @@ mod http2 {
         s: &mut S,
         server: &DnsServer,
         query: &[u8],
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<super::Answer> {
         s.write_all(PREFACE)?;
         h2::send_frame(s, SETTINGS, 0, 0, &[])?;
         let post = server.is_post();
@@ -297,6 +323,7 @@ mod http2 {
         let mut body = Vec::new();
         let mut frag = Vec::new(); // HEADERS/CONTINUATION block in flight
         let mut status = None;
+        let mut h3_advertised = false;
         let mut decoder = hpack::Decoder::new();
         loop {
             let (typ, flags, sid, mut payload) = h2::read_frame(s)?;
@@ -327,8 +354,10 @@ mod http2 {
                     frag.extend_from_slice(&payload);
                     if flags & FLAG_END_HEADERS != 0 {
                         for (name, value) in decoder.decode(&frag)? {
-                            if name == ":status" {
-                                status = value.parse::<u16>().ok();
+                            match name.as_str() {
+                                ":status" => status = value.parse::<u16>().ok(),
+                                "alt-svc" => h3_advertised |= super::alt_svc_offers_h3(&value),
+                                _ => {}
                             }
                         }
                         frag.clear();
@@ -379,7 +408,10 @@ mod http2 {
             }
         }
         match status {
-            Some(200) => Ok(body),
+            Some(200) => Ok(super::Answer {
+                body,
+                h3_advertised,
+            }),
             Some(code) => Err(invalid_data(&format!(
                 "doh h2: the server answered :status {code}"
             ))),
@@ -435,7 +467,7 @@ mod tests {
             reads: reply.iter().cloned().collect(),
         };
         let body = http1(&mut s, &server(), b"QRY").expect("exchange");
-        assert_eq!(body, b"abc");
+        assert_eq!(body.body, b"abc");
         let req = String::from_utf8(written.lock().unwrap().clone()).unwrap();
         assert!(req.starts_with("POST /dns-query HTTP/1.1\r\n"), "{req}");
         assert!(req.contains("Host: doh.test\r\n"), "{req}");
@@ -454,7 +486,7 @@ mod tests {
             reads: reply.iter().cloned().collect(),
         };
         let body = http1(&mut s, &server(), b"QRY").expect("exchange");
-        assert_eq!(body, b"abcde");
+        assert_eq!(body.body, b"abcde");
     }
 
     /// A non-200 answer is an error with the status in it, not a body the DNS
@@ -493,7 +525,7 @@ mod tests {
             reads: reply.iter().cloned().collect(),
         };
         let body = http2::exchange(&mut s, &server(), b"QRY").expect("exchange");
-        assert_eq!(body, b"DNS!");
+        assert_eq!(body.body, b"DNS!");
 
         let w = written.lock().unwrap().clone();
         assert!(w.starts_with(http2::PREFACE), "client preface first");
