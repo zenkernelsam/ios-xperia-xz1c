@@ -224,6 +224,17 @@ pub struct ResolveOptions {
     /// re-asks (the binary's `(options & 1) == 0` gate on
     /// `resultForDomain:expired:stale:`).
     pub force_renew: bool,
+    /// Options `0x02` — the caller asks for v6-preferred answers: the
+    /// `[Host]` IP-record arm composes `preferIPv6` as
+    /// `supportsIPv6 && (options>>1) | preferIPv6`; on a normal query the
+    /// bit is inert (the query's family flags come from the delegate).
+    pub want_ipv6: bool,
+    /// Options `0x08` — the capability-gated family bit: at query build it
+    /// sets `supportsIPv6` when the probe proved v6, `supportsIP4P`
+    /// otherwise; with an empty server list it joins the `0x18` proxy
+    /// fan-out *keeping* `needsResolve` servers (only `0x10` skips them),
+    /// and its exhausted-pool fallback is a nil list — the type-0 walk.
+    pub v6_gated: bool,
     /// Options `0x04` — the `resolve:` tail names `["$direct"]` when a
     /// direct pool exists, whatever the domain's route is.
     pub direct: bool,
@@ -251,6 +262,8 @@ impl Default for ResolveOptions {
             mdns: false,
             proxy: false,
             force_renew: false,
+            want_ipv6: false,
+            v6_gated: false,
             direct: false,
             rule_direct: false,
             force_system: false,
@@ -424,6 +437,11 @@ pub struct Resolver {
     /// socket the probe cannot ride is marked failed before it serves a real
     /// query.
     pub allow_dns_probe: bool,
+    /// The shared `DLWRuleManager` fold: `resolve:options:` reads
+    /// `lookupAddrressWithDomain:` off the live singleton between the cache
+    /// miss and `queryWithHost:`. Held by `Arc` the way the singleton is —
+    /// the packet path and the consult share the same table.
+    pub rules: Option<std::sync::Arc<crate::rules::Rules>>,
 }
 
 impl Resolver {
@@ -460,6 +478,7 @@ impl Resolver {
             prefer_ipv6: false,
             dns_direct_system: false,
             proxy_servers: std::collections::HashMap::new(),
+            rules: None,
             probe: Ipv6Probe::new(),
             allow_dns_probe: false,
         }
@@ -488,6 +507,13 @@ impl Resolver {
 
     /// The `serverWithName:` registry — policy name → proxy-server host —
     /// for `isProxyOverHost`.
+    /// The `[Host]`/`[General]` table `resolve:` consults — the shared
+    /// `DLWRuleManager` snapshot.
+    pub fn with_rules(mut self, rules: std::sync::Arc<crate::rules::Rules>) -> Resolver {
+        self.rules = Some(rules);
+        self
+    }
+
     pub fn with_proxy_servers(
         mut self,
         servers: std::collections::HashMap<String, String>,
@@ -708,7 +734,74 @@ impl Resolver {
         opts: &ResolveOptions,
         now: u64,
     ) -> Result<DnsResult, String> {
-        self.resolve_routed(host, None, None, opts, now)
+        self.resolve_entry(host, None, None, opts, now)
+    }
+
+    /// `resolve:options:` — `resolve_routed` with the `[Host]` consult
+    /// armed. `queryWithHost:` never re-enters it.
+    fn resolve_entry(
+        &mut self,
+        host: &str,
+        servers: Option<&[&str]>,
+        cache_key: Option<&str>,
+        opts: &ResolveOptions,
+        now: u64,
+    ) -> Result<DnsResult, String> {
+        self.resolve_walk(host, servers, cache_key, opts, now, true)
+    }
+
+    /// The `resolve:`-layer `[Host]` consult — `lookupAddrressWithDomain:`
+    /// after the cache read. `isIP` synthesizes the result; `isPtr` re-keys
+    /// and resolves the substitute; `isServer` dispatches the asked name to
+    /// the record's server list; a bare value names one upstream socket; a
+    /// missing script completes empty (LABEL_19, state 7).
+    fn host_record_arm(
+        &mut self,
+        host: &str,
+        opts: &ResolveOptions,
+        now: u64,
+    ) -> Option<Result<DnsResult, String>> {
+        let rec = self
+            .rules
+            .as_ref()
+            .and_then(|r| r.host_record(host.trim_end_matches('.')))
+            .cloned()?;
+        let verdict = if rec.is_ptr() {
+            let sub = rec.query_value().to_string();
+            let key2 = rec.query_cache_key_for_host(host).to_string();
+            if !rec.has_assigned_dns_servers() && is_local_fqdn(&sub) {
+                resolve_local(&sub, now)
+            } else {
+                // `rec.servers` is nil for a domain record — the substitute
+                // rides `queryWithHost:servers:`'s empty-list arm (the `0x18`
+                // fan-out or the type-0 walk), keyed under
+                // `queryCacheKeyForHost:`.
+                self.resolve_query(&sub, &[], Some(&key2), opts, now)
+            }
+        } else if rec.is_ip() {
+            // `ipWithType:28`/`ipWithType:1` — both families land in the
+            // result; `preferredIpWithIPv6:` picks under
+            // `supportsIPv6 && (options>>1) | preferIPv6`.
+            Ok(DnsResult {
+                ip4: rec.items.first().and_then(|s| s.parse().ok()),
+                ip6: rec.items6.first().and_then(|s| s.parse().ok()),
+                expire: now + 60,
+                ..Default::default()
+            })
+        } else if rec.is_script() {
+            // `DNSScriptWithName:` — no script engine is folded; a record
+            // whose script cannot load completes with a nil result.
+            Ok(DnsResult::default())
+        } else {
+            let servers: Vec<String> = rec.servers();
+            if !servers.is_empty() {
+                let owned: Vec<&str> = servers.iter().map(String::as_str).collect();
+                self.resolve_named(host, &owned, opts, now)
+            } else {
+                self.resolve_named(host, &[rec.value.as_str()], opts, now)
+            }
+        };
+        Some(verdict)
     }
 
     /// `queryWithHost:servers:cacheKey:options:` — the dispatch the packet
@@ -780,8 +873,8 @@ impl Resolver {
             None
         };
         match name {
-            Some(n) => self.resolve_routed(host, Some(&[n]), None, opts, now),
-            None => self.resolve_routed(host, Some(&[]), None, opts, now),
+            Some(n) => self.resolve_entry(host, Some(&[n]), None, opts, now),
+            None => self.resolve_entry(host, Some(&[]), None, opts, now),
         }
     }
 
@@ -841,8 +934,32 @@ impl Resolver {
         opts: &ResolveOptions,
         now: u64,
     ) -> Result<DnsResult, String> {
+        self.resolve_walk(host, servers, cache_key, opts, now, false)
+    }
+
+    fn resolve_walk(
+        &mut self,
+        host: &str,
+        servers: Option<&[&str]>,
+        cache_key: Option<&str>,
+        opts: &ResolveOptions,
+        now: u64,
+        consult_hosts: bool,
+    ) -> Result<DnsResult, String> {
         let mdns = opts.mdns || servers == Some(&["mdns"]);
         let host = host.trim_end_matches('.');
+        // Options `0x08` — the capability-gated family bit lands on the query
+        // at build: `isIPv6Enabled` ⇒ `supportsIPv6`, else `supportsIP4P`
+        // (dual-family sends either way; the flag names which side leads).
+        let mut eff = *opts;
+        if opts.v6_gated {
+            if self.ipv6_enabled {
+                eff.supports_ipv6 = true;
+            } else {
+                eff.supports_ip4p = true;
+            }
+        }
+        let opts = &eff;
         if host.is_empty() {
             return Err("a query with no name cannot be answered".into());
         }
@@ -873,13 +990,34 @@ impl Resolver {
         // what comes back (the same cache outcome, fresh data).
         let mut prior: Option<DnsResult> = None;
         if !opts.force_renew {
-            if let Some(hit) = self.context.get(&key) {
+            if let Some(hit) = self.context.get_mut(&key) {
                 if hit.expire > now {
                     if !(opts.supports_https && !hit.has_ech()) {
                         return Ok(hit.clone());
                     }
+                } else {
+                    // `setExpire:now+2` — an expired entry the resolve hands
+                    // out gets a 2-second reprieve so concurrent lookups
+                    // coalesce on it while the refresh runs.
+                    hit.expire = now + 2;
                 }
                 prior = Some(hit.clone());
+            }
+        }
+        // `lookupAddrressWithDomain:` — the `[Host]` table rides between the
+        // cache miss and `queryWithHost:`. `isIP` synthesizes a result whose
+        // `preferIPv6` is `supportsIPv6 && (options>>1) | preferIPv6`;
+        // `isPtr` re-keys the lookup at `queryCacheKeyForHost:` and resolves
+        // the substitute; `isServer` dispatches the *asked* name to the
+        // record's server list; a bare value names one upstream socket; a
+        // missing script completes empty (LABEL_19, state 7).
+
+        // `lookupAddrressWithDomain:` — `resolve:`'s host-table consult sits
+        // between the cache miss and `queryWithHost:`; the walk's other
+        // entries leave it off.
+        if consult_hosts {
+            if let Some(verdict) = self.host_record_arm(host, opts, now) {
+                return verdict;
             }
         }
         // `testIPv6Enabled` re-fire, folded: the binary's probe is driven by
@@ -928,7 +1066,11 @@ impl Resolver {
                 }
             }
             Some(list) => {
-                if list.is_empty() && (opts.supports_ipv6 || opts.proxy) {
+                if list.is_empty() && opts.force_system {
+                    // `v10 < 0 && !count` — `0x80` supplies the default
+                    // `["system"]` list inside `queryWithHost:` itself.
+                    (self.dispatch_named(&["system"], mdns), false)
+                } else if list.is_empty() && (opts.v6_gated || opts.proxy) {
                     // `queryWithHost:`'s first arm — the proxy pool
                     // (`0x18`), with name-hosted servers skipped under
                     // `0x10`; nothing writable goes to `systemServers`
@@ -957,6 +1099,11 @@ impl Resolver {
                     } else {
                         (fallback_pool.clone(), true)
                     }
+                } else if list.is_empty() {
+                    // `sendDNSQuery:servers:` on an empty (non-nil) list
+                    // writes nothing — the query completes empty; the
+                    // fallback pool is only for a list that *wrote* nothing.
+                    return Ok(DnsResult::default());
                 } else {
                     (self.dispatch_named(list, mdns), false)
                 }
@@ -3650,6 +3797,187 @@ mod tests {
         assert_eq!(r.probe.cache_key, key_b);
     }
 
+    /// A59 — `resolve:options:`'s `lookupAddrressWithDomain:` arm: a `[Host]`
+    /// IP record synthesizes the result without touching an upstream.
+    #[test]
+    fn a_host_ip_record_answers_the_resolve_layer() {
+        let rules = crate::rules::load("[Host]\nrec.test = 10.0.0.7\nv6.test = 2001:db8::1")
+            .expect("rules");
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::udp(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1))),
+        );
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(150))
+            .with_rules(std::sync::Arc::new(rules));
+        let result = r
+            .resolve("rec.test", &ResolveOptions::default(), 0)
+            .expect("host record");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(10, 0, 0, 7)));
+        let result = r
+            .resolve("v6.test", &ResolveOptions::default(), 0)
+            .expect("v6 host record");
+        assert_eq!(result.ip6, Some("2001:db8::1".parse().expect("v6")));
+    }
+
+    /// `isPtr` — the substitute domain resolves under
+    /// `queryCacheKeyForHost:`'s key (the substitute itself when no servers
+    /// are assigned).
+    #[test]
+    fn a_host_ptr_record_resolves_the_substitute_under_its_own_key() {
+        // One datagram: the A leg satisfies the query before AAAA goes out.
+        let (at, handle) = stub(1, 0, [93, 184, 216, 70], 60);
+        let rules = crate::rules::load("[Host]\nptr.test = real.test").expect("rules");
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(at));
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(200))
+            .with_rules(std::sync::Arc::new(rules));
+        // `servers` is nil on a domain record — the substitute rides the
+        // caller's option bits; `0x80` names `["system"]`.
+        let opts = ResolveOptions {
+            force_system: true,
+            ..Default::default()
+        };
+        let result = r.resolve("ptr.test", &opts, 0).expect("ptr resolve");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 70)));
+        // The cache entry lives under `real.test` — asking for it directly is
+        // a hit that needs no second upstream send.
+        let result = r.resolve("real.test", &opts, 0).expect("cache key");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 70)));
+        handle.join().expect("stub");
+    }
+
+    /// `isServer` — the *asked* name dispatches to the record's server list.
+    #[test]
+    fn a_host_server_record_dispatches_the_asked_name() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 71], 60);
+        let rules = crate::rules::load(&format!(
+            "[Host]\nsrv.test = server:127.0.0.1:{}",
+            at.port()
+        ))
+        .expect("rules");
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::udp(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1))),
+        );
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(200))
+            .with_rules(std::sync::Arc::new(rules));
+        let result = r
+            .resolve("srv.test", &ResolveOptions::default(), 0)
+            .expect("server record");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 71)));
+        handle.join().expect("stub");
+    }
+
+    /// A `script:` record with no script engine completes empty — the
+    /// LABEL_19 nil-result fold.
+    #[test]
+    fn a_host_script_record_completes_empty() {
+        let rules = crate::rules::load("[Host]\nscr.test = script:missing").expect("rules");
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::udp(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1))),
+        );
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(150))
+            .with_rules(std::sync::Arc::new(rules));
+        let result = r
+            .resolve("scr.test", &ResolveOptions::default(), 0)
+            .expect("script completes");
+        assert!(!result.has_any());
+    }
+
+    /// Options `0x08` joins the `0x18` proxy fan-out — a literal proxy
+    /// socket serves without `0x10`.
+    #[test]
+    fn v6_gated_rides_the_proxy_fanout() {
+        let (proxy_at, proxy_h) = stub(1, 0, [93, 184, 216, 72], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::Proxy, DnsServer::udp(proxy_at));
+        ups.push(
+            Pool::System,
+            DnsServer::udp(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1))),
+        );
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+        let opts = ResolveOptions {
+            v6_gated: true,
+            ..Default::default()
+        };
+        let result = r
+            .resolve_named("named.test", &[], &opts, 0)
+            .expect("fanout");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 72)));
+        proxy_h.join().expect("proxy stub");
+    }
+
+    /// `0x08`-only keeps `needsResolve` proxies — the sole candidate is
+    /// *attempted* (its dial fails, an `Err` out) rather than skipped into
+    /// the empty-plan `Ok` fold. And its exhausted fallback is the type-0
+    /// walk, never `systemServers`.
+    #[test]
+    fn v6_gated_keeps_needs_resolve_and_falls_back_type0() {
+        // needsResolve-only proxy: `0x08` attempts it → Err; `0x10` would
+        // have skipped to `system`. The system socket is watched inline —
+        // the type-0 fallback must leave it untouched.
+        let sys_sock = UdpSocket::bind("127.0.0.1:0").expect("sys sock");
+        sys_sock
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .expect("timeout");
+        let sys_at = sys_sock.local_addr().expect("addr");
+        let sys_h = thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            sys_sock.recv_from(&mut buf).is_ok()
+        });
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::Proxy,
+            DnsServer::parse("https://dns.invalid/dns-query").expect("doh"),
+        );
+        ups.push(Pool::System, DnsServer::udp(sys_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+        let opts = ResolveOptions {
+            v6_gated: true,
+            ..Default::default()
+        };
+        assert!(
+            r.resolve_named("named.test", &[], &opts, 0).is_err(),
+            "0x08 attempted the needsResolve proxy — it is not skipped"
+        );
+        drop(r);
+        assert!(
+            !sys_h.join().expect("watch thread"),
+            "the type-0 fallback never writes to systemServers"
+        );
+    }
+
+    /// An expired cache hit earns the `setExpire:now+2` reprieve.
+    #[test]
+    fn an_expired_cache_hit_is_reprieved_two_seconds() {
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::udp(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1))),
+        );
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(120));
+        r.context.insert(
+            "old.test".into(),
+            DnsResult {
+                ip4: Some(Ipv4Addr::new(10, 1, 2, 3)),
+                expire: 10,
+                ..Default::default()
+            },
+        );
+        // The resolve re-asks (upstream dead) — the reprieve is observable on
+        // the stored entry either way the fold ends.
+        let _ = r.resolve("old.test", &ResolveOptions::default(), 30);
+        assert_eq!(r.context["old.test"].expire, 32);
+    }
+
     /// `probeKeyWithHost:` — the key is the probe host plus the interface
     /// tuple, so an interface change alone forces a re-probe.
     #[test]
@@ -4371,9 +4699,16 @@ mod tests {
             .resolve_auto("two.test", true, &ruled, 0)
             .expect("0x20 with a direct domain");
         assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 65)));
-        // A proxied domain under 0x20 does not take the direct pool.
-        let err = r.resolve_auto("three.test", false, &ruled, 0);
-        assert!(err.is_err(), "0x20 with a proxied domain names nothing");
+        // A proxied domain under 0x20 names nothing — `queryWithHost:` gets
+        // an empty list, `sendDNSQuery:servers:` writes nothing, and the
+        // query completes empty (no error).
+        let result = r
+            .resolve_auto("three.test", false, &ruled, 0)
+            .expect("empty completion");
+        assert!(
+            !result.has_any(),
+            "0x20 with a proxied domain names nothing"
+        );
         dir_h.join().expect("direct stub");
     }
 
@@ -4395,9 +4730,15 @@ mod tests {
             rule_direct: true,
             ..Default::default()
         };
-        // A proxied domain under 0x20 falls through to the empty list.
-        let err = r.resolve_auto("three.test", false, &ruled, 0);
-        assert!(err.is_err(), "0x20 with a proxied domain names nothing");
+        // A proxied domain under 0x20 falls through to the empty list —
+        // `sendDNSQuery:servers:` writes nothing and completes empty.
+        let result = r
+            .resolve_auto("three.test", false, &ruled, 0)
+            .expect("empty completion");
+        assert!(
+            !result.has_any(),
+            "0x20 with a proxied domain names nothing"
+        );
         // A direct domain under 0x20 still names system.
         let result = r
             .resolve_auto("two.test", true, &ruled, 0)

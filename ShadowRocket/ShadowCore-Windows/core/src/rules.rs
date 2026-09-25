@@ -1869,6 +1869,17 @@ impl HostRecord {
         !self.servers().is_empty()
     }
 
+    /// `queryCacheKeyForHost:` — an assigned-servers record caches the
+    /// substituted query under the *asked* name; everything else caches it
+    /// under `queryValue` (the substitute itself).
+    pub fn query_cache_key_for_host<'a>(&'a self, host: &'a str) -> &'a str {
+        if self.has_assigned_dns_servers() {
+            host
+        } else {
+            self.query_value()
+        }
+    }
+
     /// `queryValue` — `ptr`, else the first item, else `value`.
     pub fn query_value(&self) -> &str {
         self.items

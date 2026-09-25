@@ -257,7 +257,10 @@ fn main() {
                             .iter()
                             .map(|s| (s.host.clone(), s.host.clone()))
                             .collect(),
-                    );
+                    )
+                    // The shared `DLWRuleManager` — `resolve:`'s
+                    // `lookupAddrressWithDomain:` consult.
+                    .with_rules(rules.clone());
                 // `updateInterfaceWithPath:` — the OS network path feeds the
                 // probe-key tuple and the composed capability flags, then
                 // `ipv6-pober-server` → `DLWDNSIPv6Probe`; the probe runs at
