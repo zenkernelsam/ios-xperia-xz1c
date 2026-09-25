@@ -63,6 +63,9 @@ pub struct DnsServer {
     /// The `sdns://` stamp a DNSCrypt server carries — its host, port, and
     /// provider key all live inside it.
     dnscrypt_stamp: Option<crate::dnscrypt::Stamp>,
+    /// `ECS` — the lazily-built `DLWEDNSClientSubnet`; `ecs`/`subnet` plus
+    /// `ecs-override`, parsed once at `initWithAddress:`.
+    ecs: Option<crate::ecs::ClientSubnet>,
 }
 
 impl DnsServer {
@@ -86,7 +89,21 @@ impl DnsServer {
             is_mdns: false,
             is_direct: false,
             dnscrypt_stamp: None,
+            ecs: None,
         };
+        // `ECS` — `ecs` first, `subnet` second, `ecs-override` is literal
+        // `"true"`. The object exists whenever either key is present; the
+        // write-side gate (`supportsType:`) decides per query.
+        server.ecs = server
+            .dict
+            .get("ecs")
+            .or_else(|| server.dict.get("subnet"))
+            .map(|spec| {
+                crate::ecs::ClientSubnet::parse(
+                    spec,
+                    server.dict.get("ecs-override").map(String::as_str) == Some("true"),
+                )
+            });
         if head.starts_with("https://") || head.starts_with("h3://") || head.starts_with("h2://") {
             server.kind = Kind::Https;
             server.port = 443;
@@ -197,6 +214,7 @@ impl DnsServer {
             is_mdns: false,
             is_direct: false,
             dnscrypt_stamp: None,
+            ecs: None,
         }
     }
 
@@ -342,6 +360,18 @@ impl DnsServer {
             .get("ecs")
             .or_else(|| self.dict.get("subnet"))
             .map(String::as_str)
+    }
+
+    /// `writeDNSData:type:` — the ECS arm of every socket's write: when the
+    /// fragment pins a subnet that supports the query's family, the wire
+    /// query leaves with an EDNS client-subnet option (a sent ECS option
+    /// survives unless `ecs-override`). `None` when the fragment names no
+    /// subnet, so unconfigured sends pay nothing.
+    pub fn ecs_apply(&self, msg: &[u8]) -> Option<Vec<u8>> {
+        self.ecs
+            .as_ref()
+            .filter(|e| e.available())
+            .map(|e| e.apply_wire(msg))
     }
 
     /// `path`: the DoH request path, `/dns-query` when the URL carries none.

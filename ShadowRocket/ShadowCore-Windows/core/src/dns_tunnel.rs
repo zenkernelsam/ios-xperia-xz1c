@@ -2187,6 +2187,16 @@ impl Resolver {
     /// TCP stream, kept on the UDP socket once created. A dead stream is
     /// redialed once, the `upgrade` fold.
     fn exchange_udp_fallback(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+        // The TCP upgrade re-sends through `writeDNSData:` — the ECS arm
+        // belongs to this write too.
+        let ecs;
+        let query = match server.ecs_apply(query) {
+            Some(rewritten) => {
+                ecs = rewritten;
+                &ecs[..]
+            }
+            None => query,
+        };
         let key = server.address().to_string();
         if !matches!(self.sockets.get(&key), Some(Pooled::Udp { .. })) {
             let pooled = self.dial_checked(server)?;
@@ -2231,6 +2241,16 @@ impl Resolver {
         query: &[u8],
         key: &str,
     ) -> io::Result<Vec<u8>> {
+        // `writeDNSData:type:`/`writeFallbackDNSData:type:` both apply the
+        // pinned subnet before the query leaves on the TLS channel.
+        let ecs;
+        let query = match server.ecs_apply(query) {
+            Some(rewritten) => {
+                ecs = rewritten;
+                &ecs[..]
+            }
+            None => query,
+        };
         if let Some(Pooled::Tls(tls)) = self.sockets.get_mut(key) {
             match doh::exchange(tls, false, server, query) {
                 Ok(answer) => return Ok(answer),
@@ -2759,6 +2779,16 @@ fn run_pooled(
     retries: u32,
     deadline: Instant,
 ) -> io::Result<Vec<u8>> {
+    // `writeDNSData:type:` — every socket write applies the server's pinned
+    // EDNS client-subnet first; `supportsType:` is the gate.
+    let ecs;
+    let query = match server.ecs_apply(query) {
+        Some(rewritten) => {
+            ecs = rewritten;
+            &ecs[..]
+        }
+        None => query,
+    };
     match p {
         // Retry ticks 1 and 3 reach the plain socket; a TCP fallback elected
         // for the id removes the re-send (`supportsRetry` → relay != 0).
@@ -5961,7 +5991,12 @@ mod tests {
                 reply.extend_from_slice(&1u16.to_be_bytes());
                 reply.extend_from_slice(&1u16.to_be_bytes());
                 reply.extend_from_slice(&[0u8; 4]);
-                reply.extend_from_slice(&query[12..]);
+                // Echo the question only — a query carrying an OPT RR must
+                // not leak it into the reply's question section.
+                let qend = dns::decode_name(&query, 12)
+                    .map(|(_, e)| e + 4)
+                    .unwrap_or(query.len());
+                reply.extend_from_slice(&query[12..qend.min(query.len())]);
                 reply.extend_from_slice(&[0xC0, 0x0C]);
                 reply.extend_from_slice(&dns::TYPE_A.to_be_bytes());
                 reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
@@ -6042,6 +6077,38 @@ mod tests {
         dead_h.join().expect("dead");
         fb_h.join().expect("fallback");
         assert_eq!(seen_fb.lock().expect("seen").len(), 1);
+    }
+
+    /// `writeDNSData:type:` — the ECS arm of every send: a server fragment
+    /// pinning `ecs=` leaves a query whose wire tail is the appended OPT RR
+    /// (name root, class 1232, the option carrying the subnet), ARCOUNT
+    /// stepped, and the answer still resolves.
+    #[test]
+    fn an_ecs_server_sends_the_pinned_subnet_on_the_wire() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (at, handle) = capture_stub(1, [93, 184, 216, 7], seen.clone());
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!("udp://{}#ecs=9.8.7.0/24", at)).expect("ecs upstream"),
+        );
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(500));
+        let response = r
+            .resolve("ecs.test", &a_only(), 0)
+            .expect("the stub answers");
+        assert_eq!(response.ip4, Some(Ipv4Addr::new(93, 184, 216, 7)));
+        handle.join().expect("stub");
+        let seen = seen.lock().expect("seen");
+        let query = &seen[0];
+        assert_eq!(&query[10..12], &[0, 1], "ARCOUNT bumped for the OPT RR");
+        assert_eq!(
+            &query[query.len() - 22..],
+            &[
+                0x00, 0x00, 0x29, 0x04, 0xd0, 0, 0, 0, 0, 0x00, 0x0b, 0x00, 0x08, 0x00, 0x07, 0x00,
+                0x01, 24, 0x00, 9, 8, 7,
+            ],
+            "the wire tail is the OPT RR carrying 9.8.7.0/24"
+        );
     }
     /// `lowPowerDNSStaleTTLForDomain:` — class-2 push domains earn 21600s,
     /// class-1 system rules 1800s, everything else nothing; the whole map

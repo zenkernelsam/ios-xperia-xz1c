@@ -19,6 +19,7 @@ mod dns_tunnel;
 mod dnscrypt;
 mod doh;
 mod doq;
+mod ecs;
 mod fakeip;
 mod h2;
 mod h2mux;
