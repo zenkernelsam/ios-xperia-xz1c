@@ -205,6 +205,21 @@ pub struct Server {
     /// peer public-key pin check (MASQUE) or certificate validation.
     #[serde(default, rename = "allowInsecure")]
     pub allow_insecure: bool,
+    /// `title` in the original's server description — the display/policy
+    /// name this node registers under (`parseProxyWithName:`'s name argument;
+    /// empty string when absent).
+    #[serde(default)]
+    pub title: String,
+    /// `chain` in the original's server description — the name of the proxy
+    /// or policy group this node's traffic dials through. Resolution is
+    /// `-[DLWServer parseChain:]`/`-[DLWRuleManager lookupMatchedPolicy:group:]`.
+    #[serde(default)]
+    pub chain: String,
+    /// `mport` in the original's server description — the port-hopping
+    /// spec `port-hopping` maps onto (e.g. `40000-50000`). Stored verbatim;
+    /// the binary exposes no decoded consumer yet.
+    #[serde(default)]
+    pub mport: String,
 }
 
 impl Default for Server {
@@ -252,6 +267,9 @@ impl Default for Server {
             h2: false,
             link: String::new(),
             allow_insecure: false,
+            title: String::new(),
+            chain: String::new(),
+            mport: String::new(),
         }
     }
 }

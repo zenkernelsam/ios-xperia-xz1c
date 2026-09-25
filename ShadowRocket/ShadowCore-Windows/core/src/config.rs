@@ -201,6 +201,58 @@ impl Config {
         }
         Ok(())
     }
+
+    /// `-[DLWServerManager serverWithChain:]` — the registry lookup the
+    /// `proxies` dictionary performs: a node name resolves to the server
+    /// whose `title` matches verbatim. Groups live in the same name space
+    /// but in the rules' `policyGroups` table; `server_with_chain` chases
+    /// them.
+    pub fn server_named(&self, title: &str) -> Option<&Server> {
+        self.servers.iter().find(|s| s.title == title)
+    }
+
+    /// `-[DLWServerManager _serverWithChain:]` — a name that lands on a
+    /// policy group resolves through `lookupMatchedPolicy:group:` (depth 5
+    /// inside), then the terminal name looks up the server registry.
+    /// `TAILSCALE` and unknown names resolve to nothing.
+    pub fn server_with_chain(&self, name: &str, rules: &crate::rules::Rules) -> Option<&Server> {
+        if name.is_empty() {
+            return None;
+        }
+        let (terminal, _) = rules.resolve_policy(name);
+        self.server_named(&terminal)
+    }
+
+    /// `-[DLWServer parseChain:]` — resolve `server.chain` to the node this
+    /// server dials through. The binary marks a chain missing (`support`
+    /// byte `&0xF3|4`) both when the name resolves to nothing and when it
+    /// resolves to a node sharing the server's own host:port.
+    pub fn parse_chain(&self, server: &Server, rules: &crate::rules::Rules) -> Option<&Server> {
+        if server.chain.is_empty() {
+            return None;
+        }
+        let target = self.server_with_chain(&server.chain, rules)?;
+        if target.host == server.host && target.port == server.port {
+            return None;
+        }
+        Some(target)
+    }
+
+    /// `-[DLWServer isChainMissing]` — a non-empty `chain` that
+    /// `parseChain:` cannot resolve.
+    pub fn is_chain_missing(&self, server: &Server, rules: &crate::rules::Rules) -> bool {
+        !server.chain.is_empty() && self.parse_chain(server, rules).is_none()
+    }
+
+    /// `-[DLWServer shouldCloseOnChainMissing]` — chain missing plus the
+    /// `[General] close-if-proxy-chain-missing` switch.
+    pub fn should_close_on_chain_missing(
+        &self,
+        server: &Server,
+        rules: &crate::rules::Rules,
+    ) -> bool {
+        self.is_chain_missing(server, rules) && rules.close_if_proxy_chain_missing
+    }
 }
 
 /// Parse a config file, detecting the format.
@@ -213,6 +265,16 @@ pub fn load(path: &str) -> Result<Config, String> {
 pub fn parse(text: &str) -> Result<Config, String> {
     let mut cfg = if text.trim_start().starts_with('{') {
         serde_json::from_str(text).map_err(|e| format!("json: {e}"))?
+    } else if text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"))
+        .is_some_and(|l| l.starts_with('[') && l.contains(']'))
+    {
+        // A `[Section]` header on the first meaningful line picks the
+        // `.conf` grammar — `[Proxy]` lines build servers and the whole
+        // text feeds the rules loader.
+        parse_conf(text)?
     } else {
         parse_pairs(text)?
     };
@@ -434,134 +496,157 @@ fn parse_server(v: &str) -> Server {
         let Some((k, v)) = part.split_once('=') else {
             continue;
         };
-        match k.trim() {
-            "version" | "proto" => s.version = v.trim().parse().unwrap_or(0),
-            // `parseProxyWithName:value:` stores the cipher under `method`;
-            // `always-use-connect` rewrites it to `connect`, which the HTTP
-            // backend reads as its mode switch.
-            "method" => s.method = v.trim().to_string(),
-            "always-use-connect" | "always_use_connect" => {
-                if matches!(v.trim(), "1" | "true") {
-                    s.method = "connect".to_string();
-                }
-            }
-            "obfs" => s.obfs = v.trim().to_string(),
-            "mode" => s.mode = v.trim().to_string(),
-            "udp" => s.udp = v.trim().parse().unwrap_or(0),
-            // `udp-relay=true` → `udp` NSNumber(true) in the reader.
-            "udp-relay" | "udp_relay" => {
-                s.udp = matches!(v.trim(), "1" | "true") as u8;
-            }
-            // All three aliases land on `allowInsecure`.
-            "skip-cert-verify"
-            | "skip_cert_verify"
-            | "skip-common-name-verify"
-            | "skip_common_name_verify"
-            | "insecure" => {
-                s.allow_insecure = matches!(v.trim(), "1" | "true");
-            }
-            "uot" => s.uot = v.trim().parse().unwrap_or(0),
-            "user" => s.user = v.trim().to_string(),
-            "padding" => s.padding = matches!(v.trim(), "1" | "true"),
-            // `reuse=true` maps to `mux` in the original's config reader
-            // (`+[DLWConfigReader parseProxyWithName:value:]` Snell branch).
-            "reuse" | "mux" => s.mux = matches!(v.trim(), "1" | "true"),
-            // `xtls=1` — the `supportsMux` gate that keeps VLESS XTLS off the
-            // mux socket.
-            "xtls" => s.xtls = matches!(v.trim(), "1" | "true"),
-            // `plugin=kcptun` / `pluginParam={...}` — the plugin name and its
-            // option dict (`supportsPluginMux`/`isSingleQuic` inputs).
-            "plugin" => s.plugin = v.trim().to_string(),
-            "plugin-param" | "pluginParam" => s.plugin_param = percent_decode(v.trim()),
-            "path" => s.path = v.trim().to_string(),
-            // `peer`/`sni`/`server-name` all write the single `peer` key in
-            // the reader; the backends' SNI and :authority both derive from
-            // it, so both fields take the value.
-            "peer" | "sni" | "server-name" | "server_name" => {
-                s.peer = v.trim().to_string();
-                s.sni = s.peer.clone();
-            }
-            // A ';'-separated list — commas are the positional separator.
-            "randomhost" | "randomhosts" => {
-                s.random_hosts = v
-                    .split(';')
-                    .map(|h| h.trim().to_string())
-                    .filter(|h| !h.is_empty())
-                    .collect()
-            }
-            // The original takes a JSON dict (`{"headers":{...}}`); commas
-            // cannot ride the positional syntax, so the value is
-            // percent-encoded and decoded here.
-            "obfs-param" | "obfsParam" => s.obfs_param = percent_decode(v.trim()),
-            // `congestion-controller(_)` → `proto` (Juicity/TUIC QUIC);
-            // `transport=udp` → `proto` (Mieru). Same target field.
-            "congestion-controller" | "congestion_controller" => s.proto = v.trim().to_string(),
-            // `uuid` → `user` (the reader's Juicity-scoped remap; other
-            // types carry the uuid through `password` or JSON `uuid`).
-            "uuid" if s.kind == "Juicity" => s.user = v.trim().to_string(),
-            "uuid" => s.uuid = v.trim().to_string(),
-            // `pinned-certchain-sha256`/`pinSHA256` → `hpkp`.
-            "pinSHA256" | "pinned-certchain-sha256" | "pinned_certchain_sha256" => {
-                s.hpkp = v.trim().to_string()
-            }
-            // SSH: `idle-timeout` → `keepalive` (seconds).
-            "idle-timeout" | "idle_timeout" => s.keepalive = v.trim().parse().unwrap_or(0),
-            // `ws-path` → `path` (the reader defaults "/" when absent — the
-            // empty `path` field already yields "/" downstream).
-            "ws-path" | "ws_path" => s.path = v.trim().to_string(),
-            // `ws=true`/`websocket=true` → `obfs=websocket`; the reader's ws
-            // arm also clears `obfsParam` outright.
-            "ws" | "websocket" => {
-                if matches!(v.trim(), "1" | "true") {
-                    s.obfs = "websocket".to_string();
-                    s.obfs_param.clear();
-                }
-            }
-            // `obfs-host`/`obfs-password` → the bare `obfsParam` string
-            // (`-[DLWServerObfsParameters initWithString:obfs:]` reads a
-            // non-JSON value as `host`; salamander takes the raw bytes).
-            "obfs-host" | "obfs_host" | "obfs-password" | "obfs_password" => {
-                if s.obfs_param.is_empty() {
-                    s.obfs_param = v.trim().to_string();
-                }
-            }
-            // `obfs-uri` → `path`.
-            "obfs-uri" | "obfs_uri" => s.path = v.trim().to_string(),
-            // `transport=xhttp` → `obfs=xhttp`; `extra={json}` merges into
-            // `obfsParam` (a bare obfsParam normalizes to `{"host":s}` first).
-            "transport" if v.trim() == "xhttp" => s.obfs = "xhttp".to_string(),
-            "extra" => {
-                if let Ok(serde_json::Value::Object(extra)) =
-                    serde_json::from_str::<serde_json::Value>(v.trim())
-                {
-                    let mut base = if s.obfs_param.starts_with('{') {
-                        serde_json::from_str::<serde_json::Value>(&s.obfs_param)
-                            .ok()
-                            .and_then(|v| v.as_object().cloned())
-                            .unwrap_or_default()
-                    } else if s.obfs_param.is_empty() {
-                        serde_json::Map::new()
-                    } else {
-                        serde_json::Map::from_iter([(
-                            "host".to_string(),
-                            serde_json::Value::String(s.obfs_param.clone()),
-                        )])
-                    };
-                    for (k, v) in extra {
-                        base.insert(k, v);
-                    }
-                    s.obfs_param = serde_json::Value::Object(base).to_string();
-                }
-            }
-            // Mieru: `transport` picks "udp" (the JSON field is `proto`,
-            // which the positional form already uses for the Snell version).
-            "transport" => s.proto = v.trim().to_string(),
-            // Mieru `ota` — the user-hint nonce stamp.
-            "ota" => s.ota = matches!(v.trim(), "1" | "true"),
-            _ => {}
-        }
+        apply_server_kv(&mut s, k.trim(), v.trim());
     }
     s
+}
+
+/// The `k=v` tail dispatch `+[DLWConfigReader parseProxyWithName:value:]`
+/// applies to components after the positional schema region. Shared by the
+/// `server=` simple form and the `[Proxy]` section of a `.conf` file.
+fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
+    match k {
+        "version" | "proto" => s.version = v.trim().parse().unwrap_or(0),
+        // `parseProxyWithName:value:` stores the cipher under `method`;
+        // `always-use-connect` rewrites it to `connect`, which the HTTP
+        // backend reads as its mode switch.
+        "method" => s.method = v.trim().to_string(),
+        "always-use-connect" | "always_use_connect" => {
+            if matches!(v.trim(), "1" | "true") {
+                s.method = "connect".to_string();
+            }
+        }
+        // `title` — the node's policy/display name; `chain` — the proxy
+        // or group name this node's traffic dials through
+        // (`-[DLWServer parseChain:]`).
+        "title" | "name" => s.title = v.trim().to_string(),
+        "chain" => s.chain = v.trim().to_string(),
+        // `port-hopping` is stored verbatim as `mport`.
+        "port-hopping" | "port_hopping" | "mport" => s.mport = v.trim().to_string(),
+        "obfs" => s.obfs = v.trim().to_string(),
+        "mode" => s.mode = v.trim().to_string(),
+        "udp" => s.udp = v.trim().parse().unwrap_or(0),
+        // `udp-relay=true` → `udp` NSNumber(true) in the reader.
+        "udp-relay" | "udp_relay" => {
+            s.udp = matches!(v.trim(), "1" | "true") as u8;
+        }
+        // All three aliases land on `allowInsecure`.
+        "skip-cert-verify"
+        | "skip_cert_verify"
+        | "skip-common-name-verify"
+        | "skip_common_name_verify"
+        | "insecure" => {
+            s.allow_insecure = matches!(v.trim(), "1" | "true");
+        }
+        // `parseProxyWithName:value:` credential family —
+        // `psk`/`password`/`token`/`auth`/`presharedKey`/`key` all land
+        // on `password`; `username` lands on `user` for SSH and on
+        // `password` everywhere else.
+        "psk" | "password" | "token" | "auth" | "presharedKey" | "preshared-key" | "key" => {
+            s.password = v.trim().to_string()
+        }
+        "username" if s.kind == "SSH" => s.user = v.trim().to_string(),
+        "username" => s.password = v.trim().to_string(),
+        "uot" => s.uot = v.trim().parse().unwrap_or(0),
+        "user" => s.user = v.trim().to_string(),
+        "padding" => s.padding = matches!(v.trim(), "1" | "true"),
+        // `reuse=true` maps to `mux` in the original's config reader
+        // (`+[DLWConfigReader parseProxyWithName:value:]` Snell branch).
+        "reuse" | "mux" => s.mux = matches!(v.trim(), "1" | "true"),
+        // `xtls=1` — the `supportsMux` gate that keeps VLESS XTLS off the
+        // mux socket.
+        "xtls" => s.xtls = matches!(v.trim(), "1" | "true"),
+        // `plugin=kcptun` / `pluginParam={...}` — the plugin name and its
+        // option dict (`supportsPluginMux`/`isSingleQuic` inputs).
+        "plugin" => s.plugin = v.trim().to_string(),
+        "plugin-param" | "pluginParam" => s.plugin_param = percent_decode(v.trim()),
+        "path" => s.path = v.trim().to_string(),
+        // `peer`/`sni`/`server-name` all write the single `peer` key in
+        // the reader; the backends' SNI and :authority both derive from
+        // it, so both fields take the value.
+        "peer" | "sni" | "server-name" | "server_name" => {
+            s.peer = v.trim().to_string();
+            s.sni = s.peer.clone();
+        }
+        // A ';'-separated list — commas are the positional separator.
+        "randomhost" | "randomhosts" => {
+            s.random_hosts = v
+                .split(';')
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty())
+                .collect()
+        }
+        // The original takes a JSON dict (`{"headers":{...}}`); commas
+        // cannot ride the positional syntax, so the value is
+        // percent-encoded and decoded here.
+        "obfs-param" | "obfsParam" => s.obfs_param = percent_decode(v.trim()),
+        // `congestion-controller(_)` → `proto` (Juicity/TUIC QUIC);
+        // `transport=udp` → `proto` (Mieru). Same target field.
+        "congestion-controller" | "congestion_controller" => s.proto = v.trim().to_string(),
+        // `uuid` → `user` (the reader's Juicity-scoped remap; other
+        // types carry the uuid through `password` or JSON `uuid`).
+        "uuid" if s.kind == "Juicity" => s.user = v.trim().to_string(),
+        "uuid" => s.uuid = v.trim().to_string(),
+        // `pinned-certchain-sha256`/`pinSHA256` → `hpkp`.
+        "pinSHA256" | "pinned-certchain-sha256" | "pinned_certchain_sha256" => {
+            s.hpkp = v.trim().to_string()
+        }
+        // SSH: `idle-timeout` → `keepalive` (seconds).
+        "idle-timeout" | "idle_timeout" => s.keepalive = v.trim().parse().unwrap_or(0),
+        // `ws-path` → `path` (the reader defaults "/" when absent — the
+        // empty `path` field already yields "/" downstream).
+        "ws-path" | "ws_path" => s.path = v.trim().to_string(),
+        // `ws=true`/`websocket=true` → `obfs=websocket`; the reader's ws
+        // arm also clears `obfsParam` outright.
+        "ws" | "websocket" => {
+            if matches!(v.trim(), "1" | "true") {
+                s.obfs = "websocket".to_string();
+                s.obfs_param.clear();
+            }
+        }
+        // `obfs-host`/`obfs-password` → the bare `obfsParam` string
+        // (`-[DLWServerObfsParameters initWithString:obfs:]` reads a
+        // non-JSON value as `host`; salamander takes the raw bytes).
+        "obfs-host" | "obfs_host" | "obfs-password" | "obfs_password" => {
+            if s.obfs_param.is_empty() {
+                s.obfs_param = v.trim().to_string();
+            }
+        }
+        // `obfs-uri` → `path`.
+        "obfs-uri" | "obfs_uri" => s.path = v.trim().to_string(),
+        // `transport=xhttp` → `obfs=xhttp`; `extra={json}` merges into
+        // `obfsParam` (a bare obfsParam normalizes to `{"host":s}` first).
+        "transport" if v.trim() == "xhttp" => s.obfs = "xhttp".to_string(),
+        "extra" => {
+            if let Ok(serde_json::Value::Object(extra)) =
+                serde_json::from_str::<serde_json::Value>(v.trim())
+            {
+                let mut base = if s.obfs_param.starts_with('{') {
+                    serde_json::from_str::<serde_json::Value>(&s.obfs_param)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default()
+                } else if s.obfs_param.is_empty() {
+                    serde_json::Map::new()
+                } else {
+                    serde_json::Map::from_iter([(
+                        "host".to_string(),
+                        serde_json::Value::String(s.obfs_param.clone()),
+                    )])
+                };
+                for (k, v) in extra {
+                    base.insert(k, v);
+                }
+                s.obfs_param = serde_json::Value::Object(base).to_string();
+            }
+        }
+        // Mieru: `transport` picks "udp" (the JSON field is `proto`,
+        // which the positional form already uses for the Snell version).
+        "transport" => s.proto = v.trim().to_string(),
+        // Mieru `ota` — the user-hint nonce stamp.
+        "ota" => s.ota = matches!(v.trim(), "1" | "true"),
+        _ => {}
+    }
 }
 
 /// `%XX` decoding for the `obfs-param` JSON, which cannot carry raw commas
@@ -591,6 +676,162 @@ fn percent_decode(v: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+// -- Shadowrocket `.conf` `[Proxy]` lines -------------------------------------
+
+/// `+[DLWConfigReader parseProxyOptions]` — the conf type name →
+/// `(internal type, positional fields)` table. Types without a `fields`
+/// member fall back to `["host", "port"]`.
+const CONF_PROXY_SCHEMA: &[(&str, &str, &[&str])] = &[
+    ("http", "HTTP", &["host", "port", "user", "password"]),
+    ("https", "HTTPS", &["host", "port", "user", "password"]),
+    ("socks5", "Socks5", &["host", "port", "user", "password"]),
+    (
+        "socks5-tls",
+        "SSocks5",
+        &["host", "port", "user", "password"],
+    ),
+    ("snell", "Snell", &["host", "port", "user"]),
+    ("brook", "Brook", &["host", "port", "password"]),
+    ("ss", "Shadowsocks", &["host", "port"]),
+    ("vmess", "Vmess", &["host", "port"]),
+    ("sudoku", "Sudoku", &["host", "port", "password"]),
+    ("vless", "VLESS", &["host", "port"]),
+    ("trojan", "Trojan", &["host", "port"]),
+    ("tuic", "TUIC", &["host", "port"]),
+    ("juicity", "Juicity", &["host", "port"]),
+    ("hysteria", "Hysteria", &["host", "port"]),
+    ("hysteria2", "Hysteria2", &["host", "port"]),
+    ("wireguard", "WireGuard", &["host", "port"]),
+    ("masque", "MASQUE", &["host", "port"]),
+    ("anytls", "AnyTLS", &["host", "port", "password"]),
+    ("http2", "HTTP2", &["host", "port", "user", "password"]),
+    ("http3", "HTTP3", &["host", "port", "user", "password"]),
+    ("ssh", "SSH", &["host", "port", "user", "password"]),
+    ("mieru", "Mieru", &["host", "port", "user", "password"]),
+];
+
+/// The component scanner inside `parseProxyWithName:value:` — commas split
+/// the value except inside `"…"`/`'…'` quotes or after a `\`, and every
+/// character (including the backslash and the quotes) stays in the
+/// component. A trailing comma produces a trailing empty component.
+fn split_conf_components(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    let mut quote = None::<char>;
+    for c in value.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            cur.push(c);
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            ',' => {
+                out.push(std::mem::take(&mut cur));
+            }
+            '"' | '\'' => {
+                cur.push(c);
+                quote = Some(c);
+            }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// `+[DLWConfigReader parseProxyWithName:value:]` — one `[Proxy]` line's
+/// value: `type, <fields…>, k=v…`. The type name maps through the schema
+/// table (`h2`/`hy`/`hy2` aliases first); fewer than 3 components or an
+/// unknown type drops the line. Positional components zip against the
+/// type's `fields`; every component from index `fields.count` on is
+/// rescanned for `=` — so the last positional is kv-scanned too.
+fn parse_conf_proxy(name: &str, value: &str) -> Option<Server> {
+    let parts = split_conf_components(value);
+    if parts.len() < 3 {
+        return None;
+    }
+    let conf_type = match parts[0].as_str() {
+        "h2" => "http2",
+        "hy" => "hysteria",
+        "hy2" => "hysteria2",
+        t => t,
+    };
+    let (_, kind, fields) = CONF_PROXY_SCHEMA
+        .iter()
+        .find(|(key, _, _)| *key == conf_type)
+        .map(|(key, kind, fields)| (key, kind, fields))?;
+    let mut s = Server::default();
+    s.kind = kind.to_string();
+    s.title = name.to_string();
+    for (i, field) in fields.iter().enumerate() {
+        let Some(val) = parts.get(i + 1) else { break };
+        match *field {
+            "host" => s.host = val.clone(),
+            "port" => s.port = val.parse().unwrap_or(0),
+            "user" => s.user = val.clone(),
+            "password" => s.password = val.clone(),
+            _ => {}
+        }
+    }
+    for part in &parts[fields.len()..] {
+        if let Some((k, v)) = part.split_once('=') {
+            apply_server_kv(&mut s, k.trim(), v.trim());
+        }
+    }
+    // The line name is the title — a `title=` component inside the value
+    // list does not reach the dict key.
+    s.title = name.to_string();
+    Some(s)
+}
+
+/// `-[DLWConfigReader]`'s INI path — a Shadowrocket `.conf` routes its
+/// `[Proxy]` section into the server registry (keyed on `title`) and the
+/// whole text into the rule blob, whose loader already understands
+/// `[General]`/`[Rule]`/`[URL Rewrite]`/`[Host]`/`[Proxy Group]`.
+fn parse_conf(text: &str) -> Result<Config, String> {
+    let mut cfg = Config {
+        rules: Some(text.to_string()),
+        ..Config::default()
+    };
+    cfg.servers.clear();
+    let mut in_proxy = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_proxy = line
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .eq_ignore_ascii_case("proxy");
+            continue;
+        }
+        if !in_proxy {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once('=') {
+            if let Some(s) = parse_conf_proxy(name.trim(), value.trim()) {
+                cfg.servers.push(s);
+            }
+        }
+    }
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -847,5 +1088,139 @@ mod tests {
     fn malformed_json_is_reported_as_json() {
         let e = parse("{ not json }").err().expect("bad json");
         assert!(e.starts_with("json:"), "got: {e}");
+    }
+
+    #[test]
+    fn title_chain_and_mport_parse() {
+        // `title`/`chain` are server-description keys; `port-hopping` lands
+        // on `mport`.
+        let c =
+            parse("server=direct,1.1.1.1,80,,title=edge-a,chain=grp,mport=40000-50000\n").unwrap();
+        let s = &c.servers[0];
+        assert_eq!(s.title, "edge-a");
+        assert_eq!(s.chain, "grp");
+        assert_eq!(s.mport, "40000-50000");
+        let c = parse(
+            r#"{"servers":[{"type":"ss","host":"h","port":8388,"title":"t","chain":"g","port-hopping":"1-2"}]}"#,
+        )
+        .unwrap();
+        // `port-hopping` is not a serde alias — JSON uses `mport` directly.
+        assert_eq!(c.servers[0].title, "t");
+        assert_eq!(c.servers[0].chain, "g");
+        assert!(c.servers[0].mport.is_empty());
+    }
+
+    #[test]
+    fn parse_chain_and_chain_missing_contract() {
+        // `-[DLWServer parseChain:]` — resolution failure and a target
+        // sharing the server's own host:port both mark the chain missing.
+        let rules = crate::rules::load(
+            "[Proxy Group]\ngrp = select, node-a\n\n[General]\nclose-if-proxy-chain-missing = true\n",
+        )
+        .unwrap();
+        let c = parse(
+            r#"{"servers":[
+                {"type":"direct","host":"0.0.0.0","port":1,"title":"front","chain":"grp"},
+                {"type":"ss","host":"2.2.2.2","port":8388,"title":"node-a"},
+                {"type":"direct","host":"0.0.0.0","port":2,"title":"broken","chain":"no-such"},
+                {"type":"direct","host":"0.0.0.0","port":3,"title":"selfish","chain":"selfish"},
+                {"type":"direct","host":"9.9.9.9","port":9,"title":"plain"}
+            ]}"#,
+        )
+        .unwrap();
+        let front = &c.servers[0];
+        // Group chase: "grp" → selected "node-a" → the registry hit.
+        let target = c.parse_chain(front, &rules).expect("grp resolves");
+        assert_eq!(target.title, "node-a");
+        assert!(!c.is_chain_missing(front, &rules));
+        // Unresolvable chain → missing; with the switch set, close.
+        let broken = &c.servers[2];
+        assert!(c.is_chain_missing(broken, &rules));
+        assert!(c.should_close_on_chain_missing(broken, &rules));
+        // Self-chain — same title resolves to itself: `parseChain:`'s
+        // host:port-equal arm marks it missing.
+        let selfish = &c.servers[3];
+        assert!(c.is_chain_missing(selfish, &rules));
+        // No chain at all is not missing.
+        assert!(!c.is_chain_missing(&c.servers[4], &rules));
+        // Without `close-if-proxy-chain-missing` the missing chain does not
+        // ask for a close.
+        let rules = crate::rules::load("FINAL,DIRECT\n").unwrap();
+        assert!(!c.should_close_on_chain_missing(broken, &rules));
+    }
+
+    #[test]
+    fn conf_proxy_schema_zip_and_type_aliases() {
+        // `parseProxyOptions` — the conf type name maps to the internal type
+        // and a positional `fields` schema; `h2`/`hy`/`hy2` alias first.
+        let c = parse(
+            "[Proxy]\n\
+             web = http,web.test,8080,alice,secret\n\
+             ss1 = ss,ss.test,8388,method=aes-256-gcm,password=pw\n\
+             fast = hy2,hy.test,443,password=pw2\n\
+             route = snell,sn.test,8443,operator1\n",
+        )
+        .unwrap();
+        assert_eq!(c.servers.len(), 4);
+        let web = &c.servers[0];
+        assert_eq!(web.kind, "HTTP");
+        assert_eq!(web.title, "web");
+        assert_eq!((web.host.as_str(), web.port), ("web.test", 8080));
+        assert_eq!(
+            (web.user.as_str(), web.password.as_str()),
+            ("alice", "secret")
+        );
+        // `ss` has the bare [host,port] schema — everything after is kv.
+        let ss1 = &c.servers[1];
+        assert_eq!(ss1.kind, "Shadowsocks");
+        assert_eq!(ss1.method, "aes-256-gcm");
+        assert_eq!(ss1.password, "pw");
+        // `hy2` → hysteria2.
+        assert_eq!(c.servers[2].kind, "Hysteria2");
+        assert_eq!(c.servers[2].password, "pw2");
+        // Snell schema is [host,port,user] — "operator1" is the user.
+        assert_eq!(c.servers[3].user, "operator1");
+    }
+
+    #[test]
+    fn conf_proxy_component_scanner_quotes_and_escapes() {
+        // The scanner keeps quotes and backslashes; a comma inside `"…"` or
+        // after `\` does not split.
+        let c = parse(
+            "[Proxy]\na = ss,h.test,443,password=\"p,w\"\nb = ss,h2.test,443,password=p\\,w\n",
+        )
+        .unwrap();
+        // Quotes stay part of the value — `"p,w"` verbatim.
+        assert_eq!(c.servers[0].password, "\"p,w\"");
+        // `\,` suppresses the split and the backslash survives.
+        assert_eq!(c.servers[1].password, "p\\,w");
+        // Fewer than 3 components or an unknown type drops the line — the
+        // only server left is the normalised default `direct`.
+        let c = parse("[Proxy]\nx = ss,only.two\ny = nope,a,b\n").unwrap();
+        assert_eq!(c.servers.len(), 1);
+        assert_eq!(c.servers[0].kind, "direct");
+    }
+
+    #[test]
+    fn conf_text_flows_to_rules_and_groups() {
+        // `.conf` input routes the whole text to the rules loader —
+        // `[General]`, `[Rule]`, `[Host]`, `[Proxy Group]` all land.
+        let c = parse(
+            "[General]\nclose-if-proxy-chain-missing = true\n\
+             [Proxy]\n\
+             edge = ss,edge.test,8388,method=aes-256-gcm,password=pw\n\
+             front = http,front.test,80,u,p,chain=grp\n\
+             [Proxy Group]\ngrp = select, edge\n\
+             [Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let rules = crate::rules::load(c.rules.as_deref().unwrap()).unwrap();
+        assert!(rules.close_if_proxy_chain_missing);
+        // The group's selected member resolves through the registry.
+        let target = c.server_with_chain("grp", &rules).expect("grp resolves");
+        assert_eq!(target.title, "edge");
+        let front = c.server_named("front").unwrap();
+        assert_eq!(front.chain, "grp");
+        assert_eq!(c.parse_chain(front, &rules).unwrap().title, "edge");
     }
 }

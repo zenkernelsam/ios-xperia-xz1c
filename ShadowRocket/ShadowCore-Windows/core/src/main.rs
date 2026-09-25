@@ -182,6 +182,22 @@ fn main() {
         if let Some(host) = rules.resolve_ptr(&srv.host) {
             srv.host = host.to_string();
         }
+        // `shouldCloseOnChainMissing` — a server whose `chain` resolves to
+        // nothing (or to itself) closes at connect when the general switch
+        // is set. With the single-backend model the connect surface is the
+        // startup build, so the refusal lands here.
+        if cfg.should_close_on_chain_missing(&srv, rules) {
+            eprintln!(
+                "backend: {} chain {:?} is missing",
+                if srv.title.is_empty() {
+                    srv.host.as_str()
+                } else {
+                    srv.title.as_str()
+                },
+                srv.chain
+            );
+            return;
+        }
     }
     let backend: Arc<dyn backend::Backend> = match backend::Registry::builtin().build_chain(&srv, 0)
     {

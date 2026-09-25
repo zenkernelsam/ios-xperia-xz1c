@@ -108,7 +108,11 @@ fn obfs_param_get(srv: &Server, key: &str) -> String {
     }
     // `initWithString:obfs:` — a non-`{...}` value IS the host.
     if !srv.obfs_param.starts_with('{') {
-        return if key == "host" { srv.obfs_param.clone() } else { String::new() };
+        return if key == "host" {
+            srv.obfs_param.clone()
+        } else {
+            String::new()
+        };
     }
     serde_json::from_str::<serde_json::Value>(&srv.obfs_param)
         .ok()

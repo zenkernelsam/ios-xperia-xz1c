@@ -1785,6 +1785,80 @@ pub struct HostRecord {
     pub items6: Vec<String>,
 }
 
+/// `DLWPolicyGroup` — one `[Proxy Group]` member: `name = type, items…,
+/// k=v…`. `type` is the first comma component (`select` when absent); the
+/// remaining components split into bare member names and `k=v` parameters.
+#[derive(Clone, Debug, Default)]
+pub struct PolicyGroup {
+    /// The group name — the key the `policyGroups` dictionary stores under.
+    pub name: String,
+    /// `type` — `select`/`fallback`/`url-test`/`load-balance`/… The value is
+    /// a lowercase `isEqualToString:` comparison result at parse, so the raw
+    /// first component is kept verbatim here.
+    pub ty: String,
+    /// `items` — member proxy/policy names in declaration order.
+    pub items: Vec<String>,
+    /// `parameters` — the `k=v` components (`select`, `policy-select-name`,
+    /// `url`, `interval`, …).
+    pub parameters: HashMap<String, String>,
+}
+
+impl PolicyGroup {
+    /// `-[DLWPolicyGroup isFallback]` — group type `fallback`.
+    pub fn is_fallback(&self) -> bool {
+        self.ty == "fallback"
+    }
+
+    /// `-[DLWPolicyGroup selectedItem]` — `parameters["policy-select-name"]`
+    /// uppercased and used when it is itself an item (the membership check
+    /// compares the *uppercased* candidate against verbatim items, so a
+    /// mixed-case item is never matched this way); otherwise the first
+    /// item. Without a selected name, `parameters["select"]` is an
+    /// `intValue` index — missing/unparseable → 0 — and any index outside
+    /// the item list falls back to the first item.
+    pub fn selected_item(&self) -> Option<String> {
+        if let Some(name) = self.parameters.get("policy-select-name") {
+            let up = name.to_uppercase();
+            if up.is_empty() || !self.items.iter().any(|item| *item == up) {
+                return self.items.first().cloned();
+            }
+            return Some(up);
+        }
+        // `intValue` yields 0 on non-numeric text.
+        let index = self
+            .parameters
+            .get("select")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        Some(
+            self.items
+                .get(index)
+                .or_else(|| self.items.first())?
+                .clone(),
+        )
+    }
+
+    /// `-[DLWPolicyGroup selectPolicy:]` — pick a member by name using
+    /// `caseInsensitiveCompare`, record it under `policy-select-name`, and
+    /// reset the tester. False when no item matches.
+    pub fn select(&mut self, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        let Some(item) = self
+            .items
+            .iter()
+            .find(|item| item.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            return false;
+        };
+        self.parameters
+            .insert("policy-select-name".to_string(), item);
+        true
+    }
+}
+
 impl HostRecord {
     /// `initWithValue:type:` — a comma list or an `inet_pton`-parseable value
     /// fills the item arrays; everything else leaves them empty.
@@ -2063,6 +2137,14 @@ pub struct Rules {
     pub allow_ipv6_only: bool,
     /// `hostTrie` — the `[Host]` section's records keyed by domain.
     pub hosts: HashMap<String, HostRecord>,
+    /// `policyGroups` — the `[Proxy Group]` section keyed by group name.
+    /// Membership and selection live here; the health testers
+    /// (`DLWGroupTester`) are not part of this fold.
+    pub policy_groups: HashMap<String, PolicyGroup>,
+    /// `close-if-proxy-chain-missing` — `[General]` switch consulted by
+    /// `shouldCloseOnChainMissing`: a proxy whose `chain` name resolves to
+    /// nothing closes at connect time instead of running direct.
+    pub close_if_proxy_chain_missing: bool,
     /// Whether any non-FINAL rule exists — the signal `setupTrieRule` checks
     /// before deriving a routing type.
     any_rule: bool,
@@ -2072,6 +2154,30 @@ impl Rules {
     /// An empty manager: `routingType` 0 and FINAL,DIRECT.
     pub fn empty() -> Rules {
         Rules::default()
+    }
+
+    /// `-[DLWRuleManager lookupMatchedPolicy:group:]` — chase a policy name
+    /// through the group table, depth-capped at 5. `TAILSCALE` answers
+    /// itself immediately. Returns the terminal name plus the last group
+    /// the path went through (the out-param the original fills).
+    pub fn resolve_policy<'a>(&'a self, name: &str) -> (String, Option<&'a PolicyGroup>) {
+        if name == "TAILSCALE" {
+            return (name.to_string(), None);
+        }
+        let mut terminal = name.to_string();
+        let mut last_group = None;
+        for _ in 0..5 {
+            let Some(group) = self.policy_groups.get(terminal.as_str()) else {
+                break;
+            };
+            last_group = Some(group);
+            match group.selected_item() {
+                Some(item) => terminal = item,
+                // A group with nothing selectable answers the *input* name.
+                None => return (name.to_string(), last_group),
+            }
+        }
+        (terminal, last_group)
     }
 
     /// `resolvePtrWithDomain:` — the dial-path consult behind
@@ -2707,6 +2813,9 @@ impl Default for Rules {
             is_ipv6_enable: false,
             allow_ipv6_only: false,
             hosts: HashMap::new(),
+            policy_groups: HashMap::new(),
+            // `closeIfProxyChainMissing` — absent leaves the switch off.
+            close_if_proxy_chain_missing: false,
             any_rule: false,
         }
     }
@@ -2857,6 +2966,9 @@ enum Section {
     /// `[Host]` — `domain = value` lines feeding `hostTrie`, the records the
     /// packet-path dispatcher reads through `lookupAddrressWithDomain:`.
     Host,
+    /// `[Proxy Group]` — `name = type, items…, k=v…` lines feeding
+    /// `policyGroups`.
+    ProxyGroup,
     Other,
 }
 
@@ -2879,6 +2991,7 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                 "rule" => Section::Rule,
                 "url rewrite" => Section::UrlRewrite,
                 "host" => Section::Host,
+                "proxy group" => Section::ProxyGroup,
                 _ => Section::Other,
             };
             continue;
@@ -2895,6 +3008,43 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                         rec.rtype |= 0x10;
                     }
                     rules.hosts.insert(key.to_string(), rec);
+                }
+            }
+            continue;
+        }
+        if section == Section::ProxyGroup {
+            // `name = type, items…, k=v…` — `-[DLWPolicyGroup
+            // initWithName:value:]`: the first comma component is the group
+            // `type` ("select" when the list is empty); of the rest, a
+            // component containing `=` splits on its first `=` into a
+            // parameter and a bare component is a member item.
+            if let Some((name, value)) = line.split_once('=') {
+                let name = name.trim();
+                if !name.is_empty() {
+                    let mut group = PolicyGroup {
+                        name: name.to_string(),
+                        ..PolicyGroup::default()
+                    };
+                    let mut first = true;
+                    for component in value.split(',') {
+                        let component = component.trim();
+                        if first {
+                            first = false;
+                            group.ty = component.to_string();
+                            continue;
+                        }
+                        if let Some((key, val)) = component.split_once('=') {
+                            group.parameters.insert(key.to_string(), val.to_string());
+                        } else {
+                            group.items.push(component.to_string());
+                        }
+                    }
+                    if group.ty.is_empty() && value.trim().is_empty() {
+                        // `initWithName:value:` — `setType:@"select"` sticks
+                        // only when the component list is empty.
+                        group.ty = "select".to_string();
+                    }
+                    rules.policy_groups.insert(group.name.clone(), group);
                 }
             }
             continue;
@@ -2957,6 +3107,10 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                     } else if key.eq_ignore_ascii_case("icmp-auto-reply") {
                         // `v13 == nil -> 1` — absent stays on.
                         rules.icmp_auto_reply = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("close-if-proxy-chain-missing") {
+                        // `shouldCloseOnChainMissing` reads this switch; absent
+                        // leaves the default off.
+                        rules.close_if_proxy_chain_missing = val.trim() == "true";
                     } else if key.eq_ignore_ascii_case("use-local-host-item-for-proxy") {
                         rules.use_local_host_item_for_proxy = val.trim() == "true";
                     } else if key.eq_ignore_ascii_case("always-real-ip") {
@@ -4386,5 +4540,101 @@ mod tests {
         let _ = logical(&rules, &m, &base, &mut |_| None);
         let m = meta(Some("x.test"), None, 1);
         assert!(logical(&rules, &m, &base, &mut |_| None).is_none());
+    }
+
+    #[test]
+    fn proxy_group_parses_type_items_and_parameters() {
+        // `-[DLWPolicyGroup initWithName:value:]`: first component is `type`,
+        // bare components are items, `k=v` components are parameters.
+        let rules = load(
+            "[Proxy Group]\n\
+             grp = url-test, node-a, node-b, url=http://g.test, interval=60\n\
+             sel = select, x, y\n\
+             empty =\n",
+        )
+        .unwrap();
+        let g = &rules.policy_groups["grp"];
+        assert_eq!(g.ty, "url-test");
+        assert_eq!(g.items, ["node-a", "node-b"]);
+        assert_eq!(g.parameters["url"], "http://g.test");
+        assert_eq!(g.parameters["interval"], "60");
+        assert_eq!(rules.policy_groups["sel"].ty, "select");
+        assert_eq!(rules.policy_groups["empty"].ty, "select");
+    }
+
+    #[test]
+    fn proxy_group_selected_item_contract() {
+        // `selectedItem`: `policy-select-name` uppercased wins when it is
+        // itself an item; otherwise the first item. `select` is an index
+        // falling back to the first item when out of range.
+        let rules = load(
+            "[Proxy Group]\n\
+             g1 = select, node-a, NODE-B, node-c, policy-select-name=node-b\n\
+             g2 = select, node-a, node-b, select=1\n\
+             g3 = select, node-a, node-b, select=7\n\
+             g4 = select, node-a, node-b\n",
+        )
+        .unwrap();
+        // The uppercased candidate "NODE-B" is verbatim an item.
+        assert_eq!(rules.policy_groups["g1"].selected_item().unwrap(), "NODE-B");
+        assert_eq!(rules.policy_groups["g2"].selected_item().unwrap(), "node-b");
+        // Out-of-range falls back to the first item.
+        assert_eq!(rules.policy_groups["g3"].selected_item().unwrap(), "node-a");
+        assert_eq!(rules.policy_groups["g4"].selected_item().unwrap(), "node-a");
+    }
+
+    #[test]
+    fn proxy_group_select_policy_is_case_insensitive() {
+        // `selectPolicy:` — `caseInsensitiveCompare` finds the item and the
+        // found spelling is what `policy-select-name` stores.
+        let rules = load("[Proxy Group]\ng = select, Node-A, node-b\n").unwrap();
+        let mut g = rules.policy_groups["g"].clone();
+        assert!(g.select("node-a"));
+        assert_eq!(g.parameters["policy-select-name"], "Node-A");
+        assert!(!g.select("node-z"));
+        assert!(!g.select(""));
+    }
+
+    #[test]
+    fn resolve_policy_chases_groups_with_depth_cap() {
+        // `lookupMatchedPolicy:group:` — chains through groups, depth 5.
+        let rules = load(
+            "[Proxy Group]\n\
+             outer = select, mid\n\
+             mid = select, inner\n\
+             inner = select, leaf-node\n\
+             TAILSCALE = select, leaf-node\n",
+        )
+        .unwrap();
+        let (terminal, group) = rules.resolve_policy("outer");
+        assert_eq!(terminal, "leaf-node");
+        assert_eq!(group.unwrap().name, "inner");
+        // Not a group — returns itself, no group.
+        let (terminal, group) = rules.resolve_policy("leaf-node");
+        assert_eq!(terminal, "leaf-node");
+        assert!(group.is_none());
+        // `TAILSCALE` the *policy name* answers itself — the group table is
+        // never consulted for it.
+        let (terminal, group) = rules.resolve_policy("TAILSCALE");
+        assert_eq!(terminal, "TAILSCALE");
+        assert!(group.is_none());
+        // A group with no items answers the input name.
+        let rules = load("[Proxy Group]\nempty = select\n").unwrap();
+        let (terminal, group) = rules.resolve_policy("empty");
+        assert_eq!(terminal, "empty");
+        assert!(group.is_some());
+        // Depth cap: a 6-deep self-referencing chain stops inside the cap.
+        let rules = load("[Proxy Group]\nloop = select, loop\n").unwrap();
+        let (terminal, group) = rules.resolve_policy("loop");
+        assert_eq!(terminal, "loop");
+        assert!(group.is_some());
+    }
+
+    #[test]
+    fn close_if_proxy_chain_missing_parses() {
+        let rules = load("[General]\nclose-if-proxy-chain-missing = true\n").unwrap();
+        assert!(rules.close_if_proxy_chain_missing);
+        let rules = load("[General]\n").unwrap();
+        assert!(!rules.close_if_proxy_chain_missing);
     }
 }
