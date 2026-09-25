@@ -21,6 +21,7 @@ mod doh;
 mod doq;
 mod ecs;
 mod fakeip;
+mod group_test;
 mod h2;
 mod h2mux;
 mod h3;
@@ -218,6 +219,15 @@ fn main() {
             return;
         }
     };
+
+    // `DLWGroupTester` — every `speedTest` proxy group owns a tester that
+    // the policy consults re-arm; the engine resolves group items through
+    // `serversWithNames:` and runs the `DLWTestStream` HEAD probes.
+    if let Some(rules) = rule_set.clone() {
+        if rules.policy_groups.values().any(|g| g.speed_test()) {
+            group_test::spawn(rules, Arc::new(cfg.clone()));
+        }
+    }
 
     // The fake-IP pool is process-global in the original (`DLWDNSContext
     // sharedInstance`): the DNS hijack assigns names from it and the SOCKS5

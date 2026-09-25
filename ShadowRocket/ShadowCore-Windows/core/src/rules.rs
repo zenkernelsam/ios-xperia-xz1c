@@ -74,6 +74,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Mutex;
 
 // -- packed value ------------------------------------------------------------
 
@@ -1838,6 +1839,29 @@ impl PolicyGroup {
         )
     }
 
+    /// `-[DLWPolicyGroup selectedName]` — `parameters["policy-select-name"]`
+    /// verbatim when non-empty (no uppercase, no membership check — unlike
+    /// `selectedItem`); otherwise `parameters["select"]` as an `intValue`
+    /// index into items, out-of-range falling back to the first item; an
+    /// empty group answers `""`.
+    pub fn selected_name(&self) -> String {
+        if let Some(name) = self.parameters.get("policy-select-name") {
+            if !name.is_empty() {
+                return name.clone();
+            }
+        }
+        let index = self
+            .parameters
+            .get("select")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        self.items
+            .get(index)
+            .or_else(|| self.items.first())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// `-[DLWPolicyGroup selectPolicy:]` — pick a member by name using
     /// `caseInsensitiveCompare`, record it under `policy-select-name`, and
     /// reset the tester. False when no item matches.
@@ -1964,6 +1988,302 @@ pub fn group_score(tcp_ms: f64, ttfb_ms: f64) -> f64 {
         total / -800.0
     };
     (t.exp() * 40.0 + b.exp() * 40.0 + w.exp() * 20.0).clamp(0.0, 100.0)
+}
+
+/// `DLWGroupTesterResult` — one finished `DLWTestStream` probe:
+/// `initWithConnectTime:responseTime:` takes seconds and stores
+/// milliseconds; `scoreForOnce` fills `score`.
+#[derive(Clone, Debug, Default)]
+pub struct TestResult {
+    /// The probed server's display name — `title`.
+    pub title: Option<String>,
+    /// The probed server's stable id — `uuid`.
+    pub uuid: Option<String>,
+    /// `tcpTime` — ms spent establishing the tunnel connect.
+    pub tcp_ms: f64,
+    /// `ttfbTime` — ms from the first HEAD write to the first response byte.
+    pub ttfb_ms: f64,
+    /// `totalTime` — `tcp_ms + ttfb_ms`.
+    pub total_ms: f64,
+    /// `score` — the `scoreForOnce` weighted decay.
+    pub score: f64,
+}
+
+impl TestResult {
+    /// `initWithConnectTime:responseTime:` — seconds in, milliseconds stored.
+    pub fn new(connect_secs: f64, response_secs: f64) -> Self {
+        let tcp_ms = connect_secs * 1000.0;
+        let ttfb_ms = response_secs * 1000.0;
+        TestResult {
+            tcp_ms,
+            ttfb_ms,
+            total_ms: tcp_ms + ttfb_ms,
+            score: group_score(tcp_ms, ttfb_ms),
+            ..TestResult::default()
+        }
+    }
+}
+
+/// `DLWGroupTester` — the live selection state behind a `speedTest` group's
+/// `policy`/`policyWithHost:`. One instance per group; `items` is the tester's
+/// own ring (`_resetPolicyGroup` reseeds it from the group, `_finishTesting`
+/// prunes it), `times` the last round's `name → result` map.
+#[derive(Debug, Default)]
+pub struct GroupTester {
+    /// `lastPolicy` — the incumbent answer.
+    pub last_policy: Option<String>,
+    /// `lastServerId` — the incumbent result's `uuid`.
+    pub last_server_id: Option<String>,
+    /// `lastActive` — wall-clock seconds of the last policy consult.
+    pub last_active: f64,
+    /// `policyIndex` — the load-balance round-robin cursor.
+    pub policy_index: usize,
+    /// `items` — the working ring; seeded from `group.items` on reset.
+    pub items: Vec<String>,
+    /// `cache` — `GCDLRUCache` host → policy stickiness for load-balance.
+    pub host_cache: HashMap<String, String>,
+    /// `times` — item name → last probe result.
+    pub times: HashMap<String, TestResult>,
+    /// `flags & 4` — a test round is in flight.
+    pub testing: bool,
+    /// `flags & 1` — closed.
+    pub closed: bool,
+    /// Set when `_resetPolicyGroup` would re-arm the probe round — the
+    /// engine consumes and clears it (the binary dispatches async).
+    pub needs_test: bool,
+    /// xorshift64 state feeding the `random` group's `arc4random_uniform`.
+    rng: u64,
+}
+
+impl GroupTester {
+    /// `initWithPolicyGroup:` — items start as a copy of the group's.
+    pub fn new(group: &PolicyGroup) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        GroupTester {
+            items: group.items.clone(),
+            rng: (now.to_bits() ^ group.name.len() as u64).max(1),
+            ..GroupTester::default()
+        }
+    }
+
+    /// `-[DLWGroupTester _resetPolicyGroup]` — `items` reseeds from the
+    /// group and `policyIndex` lands on the incumbent's position.
+    pub fn reset_items(&mut self, group: &PolicyGroup) {
+        self.items = group.items.clone();
+        if let Some(last) = &self.last_policy {
+            if let Some(index) = self.items.iter().position(|item| item == last) {
+                self.policy_index = index;
+            }
+        }
+    }
+
+    /// `-[DLWGroupTester _lookupNextPolicy:]` — rotate: remove the current
+    /// name from the ring and answer the new `firstObject`; an emptied ring
+    /// clears `lastPolicy` and re-seeds through the policy consult. A lone
+    /// non-fallback speedTest member re-arms a probe round.
+    pub fn lookup_next_policy(&mut self, group: &PolicyGroup, current: &str) -> Option<String> {
+        if !current.is_empty() {
+            self.items.retain(|item| item != current);
+        }
+        if self.items.is_empty() {
+            self.last_policy = None;
+            return self.policy_with_host(group, None);
+        }
+        if !self.testing && self.items.len() == 1 && group.speed_test() && !group.is_fallback() {
+            self.needs_test = true;
+        }
+        self.items.first().cloned()
+    }
+
+    /// `-[DLWGroupTester _lookupPolicyWithHost:]` — the consult behind both
+    /// `policy` (host nil) and `policyWithHost:`. The destination host only
+    /// steers `load-balance` (per-host sticky round-robin) and `random`
+    /// (per-call uniform pick); every other type answers `lastPolicy`.
+    pub fn policy_with_host(&mut self, group: &PolicyGroup, host: Option<&str>) -> Option<String> {
+        if self.testing {
+            // `flags & 4` — mid-round: non-fallback groups answer
+            // `selectedName`, fallback keeps `lastPolicy`.
+            return if group.is_fallback() {
+                self.last_policy.clone()
+            } else {
+                Some(group.selected_name())
+            };
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        if self.last_policy.is_some() {
+            // Stale incumbent — `lastActive` passes `interval`: re-arm.
+            if now - self.last_active > group.interval() as f64 {
+                self.last_active = now;
+                self.reset_items(group);
+                self.needs_test = true;
+            }
+        } else {
+            // First consult — `lastPolicy` seeds to `items[0]` for
+            // `fallback`, `selectedItem` otherwise.
+            self.last_active = now;
+            self.last_policy = if group.is_fallback() {
+                group.items.first().cloned()
+            } else {
+                group.selected_item()
+            };
+            self.reset_items(group);
+            self.needs_test = true;
+        }
+        if group.speed_test() {
+            self.needs_test = true;
+        }
+        if self.items.is_empty() {
+            return self.last_policy.clone();
+        }
+        if group.is_load_balance() {
+            let Some(host) = host else {
+                return group.selected_item();
+            };
+            if self.policy_index >= self.items.len() {
+                self.policy_index = 0;
+            }
+            let candidate = self.items[self.policy_index].clone();
+            // `GCDLRUCache objectForKey:object:` — a get-or-INSERT: a miss
+            // writes the default at the LRU head and returns it.
+            let cached = match self.host_cache.get(host) {
+                Some(hit) => hit.clone(),
+                None => {
+                    self.host_cache.insert(host.to_string(), candidate.clone());
+                    candidate.clone()
+                }
+            };
+            if cached == candidate || !self.items.contains(&cached) {
+                // Fresh/stale entry: the candidate wins, the cursor
+                // advances, a stale entry is overwritten.
+                if cached != candidate {
+                    self.host_cache.insert(host.to_string(), candidate.clone());
+                }
+                self.policy_index += 1;
+                return Some(candidate);
+            }
+            // A still-member cached policy sticks without advancing.
+            return Some(cached);
+        }
+        if group.is_random() {
+            if host.is_none() {
+                return group.selected_item();
+            }
+            // `arc4random_uniform(count)` — uniform over the live ring.
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            return Some(self.items[(self.rng % self.items.len() as u64) as usize].clone());
+        }
+        self.last_policy.clone()
+    }
+
+    /// `-[DLWGroupTester _finishTesting]` — lands a finished probe round.
+    /// `fallback`: `items` prunes to entries holding a result and
+    /// `lastPolicy` is the first alive in declared order (none alive →
+    /// `items[0]` or the incumbent). Other types: `items` sorts by score
+    /// descending and the winner is gated by
+    /// `_needsUpdatePolicyWithWinner:currentKey:` — a strictly better score
+    /// whose `totalTime` differs from the incumbent's by more than
+    /// `tolerance` ms (same `uuid`, equal non-empty `title`, or a missing
+    /// incumbent all short-circuit).
+    pub fn finish_testing(&mut self, group: &PolicyGroup) {
+        self.testing = false;
+        if group.is_fallback() {
+            let mut first_alive = None;
+            self.items.retain(|item| {
+                let alive = self
+                    .times
+                    .get(item)
+                    .or_else(|| self.times.get(&item.to_uppercase()))
+                    .is_some();
+                if alive && first_alive.is_none() {
+                    first_alive = Some(item.clone());
+                }
+                alive
+            });
+            match first_alive {
+                Some(name) => {
+                    if let Some(result) = self
+                        .times
+                        .get(&name)
+                        .or_else(|| self.times.get(&name.to_uppercase()))
+                    {
+                        self.last_server_id = result.uuid.clone();
+                    }
+                    self.last_policy = Some(name);
+                }
+                None => {
+                    self.last_server_id = None;
+                    if self.last_policy.is_none() {
+                        self.last_policy = group.items.first().cloned();
+                    }
+                }
+            }
+            return;
+        }
+        // `_sortUrlTestResultItems` — score descending, no-result sinks.
+        let score_of = |item: &String| {
+            self.times
+                .get(item)
+                .or_else(|| self.times.get(&item.to_uppercase()))
+                .map(|r| r.score)
+                .unwrap_or(0.0)
+        };
+        self.items
+            .sort_by(|a, b| score_of(b).total_cmp(&score_of(a)));
+        let winner = self
+            .items
+            .first()
+            .cloned()
+            .or_else(|| group.selected_item());
+        let Some(winner) = winner else {
+            return;
+        };
+        let winner_result = self
+            .times
+            .get(&winner)
+            .or_else(|| self.times.get(&winner.to_uppercase()));
+        let incumbent = self.last_policy.as_ref().and_then(|key| {
+            self.times
+                .get(key)
+                .or_else(|| self.times.get(&key.to_uppercase()))
+        });
+        let update = match (winner_result, self.last_policy.as_ref()) {
+            (None, _) => false,
+            // `currentKey` empty → update; a missing incumbent record →
+            // update too.
+            (Some(_), None) => true,
+            (Some(w), Some(p)) if p.is_empty() => {
+                let _ = w;
+                true
+            }
+            (Some(w), Some(_)) => match incumbent {
+                None => true,
+                Some(i) => {
+                    if w.uuid.is_some() && w.uuid == i.uuid {
+                        false
+                    } else if w.title.as_ref().is_some_and(|t| !t.is_empty()) && w.title == i.title
+                    {
+                        false
+                    } else {
+                        w.score > i.score
+                            && (w.total_ms - i.total_ms).abs() > group.tolerance() as f64
+                    }
+                }
+            },
+        };
+        if update {
+            let result = winner_result.unwrap();
+            self.last_server_id = result.uuid.clone();
+            self.last_policy = Some(result.title.clone().unwrap_or(winner));
+        }
+    }
 }
 
 impl HostRecord {
@@ -2245,9 +2565,17 @@ pub struct Rules {
     /// `hostTrie` — the `[Host]` section's records keyed by domain.
     pub hosts: HashMap<String, HostRecord>,
     /// `policyGroups` — the `[Proxy Group]` section keyed by group name.
-    /// Membership and selection live here; the health testers
-    /// (`DLWGroupTester`) are not part of this fold.
+    /// Membership and selection live here.
     pub policy_groups: HashMap<String, PolicyGroup>,
+    /// `DLWPolicyGroup tester` — the `DLWGroupTester` per `speedTest`
+    /// group, keyed by group name and lazily created at the first policy
+    /// consult. The probe engine lands results through
+    /// `GroupTester::finish_testing`.
+    pub testers: Mutex<HashMap<String, GroupTester>>,
+    /// The `dispatch_async` the consult fires when a `speedTest` group
+    /// re-arms — the probe engine registers the receiving end at startup;
+    /// `None` keeps the flag set without notifying (tests, no engine).
+    pub tester_notify: Mutex<Option<std::sync::mpsc::Sender<String>>>,
     /// `close-if-proxy-chain-missing` — `[General]` switch consulted by
     /// `shouldCloseOnChainMissing`: a proxy whose `chain` name resolves to
     /// nothing closes at connect time instead of running direct.
@@ -2268,6 +2596,19 @@ impl Rules {
     /// itself immediately. Returns the terminal name plus the last group
     /// the path went through (the out-param the original fills).
     pub fn resolve_policy<'a>(&'a self, name: &str) -> (String, Option<&'a PolicyGroup>) {
+        self.resolve_policy_with_host(name, None)
+    }
+
+    /// `-[DLWRuleManager proxyNameAtIndex:host:group:]` — the same chase
+    /// with the destination host flowing into `policyWithHost:`: a
+    /// `load-balance` group answers its per-host sticky round-robin and a
+    /// `random` group its per-call uniform pick; hostless calls take the
+    /// `policy` path (both answer `selectedItem` for those types).
+    pub fn resolve_policy_with_host<'a>(
+        &'a self,
+        name: &str,
+        host: Option<&str>,
+    ) -> (String, Option<&'a PolicyGroup>) {
         if name == "TAILSCALE" {
             return (name.to_string(), None);
         }
@@ -2278,9 +2619,26 @@ impl Rules {
                 break;
             };
             last_group = Some(group);
-            // `-[DLWPolicyGroup policy]` — a speedTest group's tester
-            // `lastPolicy`, `selectedItem` for `select`.
-            match group.policy() {
+            // `-[DLWPolicyGroup policy]`/`policyWithHost:` — a speedTest
+            // group's tester consult, `selectedItem` for `select`.
+            let item = if group.speed_test() {
+                let mut testers = self.testers.lock().unwrap();
+                let tester = testers
+                    .entry(group.name.clone())
+                    .or_insert_with(|| GroupTester::new(group));
+                let item = tester.policy_with_host(group, host);
+                // The binary dispatches `_startTestStream` on the tester's
+                // queue — here the engine consumes the raised flag.
+                if tester.needs_test && !tester.testing {
+                    if let Some(tx) = self.tester_notify.lock().unwrap().as_ref() {
+                        let _ = tx.send(group.name.clone());
+                    }
+                }
+                item
+            } else {
+                group.selected_item()
+            };
+            match item {
                 Some(item) => terminal = item,
                 // A group with nothing selectable answers the *input* name.
                 None => return (name.to_string(), last_group),
@@ -2923,6 +3281,8 @@ impl Default for Rules {
             allow_ipv6_only: false,
             hosts: HashMap::new(),
             policy_groups: HashMap::new(),
+            testers: Mutex::new(HashMap::new()),
+            tester_notify: Mutex::new(None),
             // `closeIfProxyChainMissing` — absent leaves the switch off.
             close_if_proxy_chain_missing: false,
             any_rule: false,
@@ -4827,5 +5187,133 @@ mod tests {
         assert!(rules.close_if_proxy_chain_missing);
         let rules = load("[General]\n").unwrap();
         assert!(!rules.close_if_proxy_chain_missing);
+    }
+
+    /// `-[DLWGroupTester _lookupPolicyWithHost:]` — `load-balance` is a
+    /// per-host sticky round-robin: a cached member answer doesn't advance
+    /// the cursor, a miss takes `items[policyIndex++]`.
+    #[test]
+    fn load_balance_is_a_per_host_sticky_round_robin() {
+        let rules = load("[Proxy Group]\nlb = load-balance, node-a, node-b, node-c\n").unwrap();
+        let g = &rules.policy_groups["lb"];
+        let mut t = GroupTester::new(g);
+        // Hostless consults answer `selectedItem` — no rotation.
+        assert_eq!(t.policy_with_host(g, None).unwrap(), "NODE-A");
+        assert_eq!(t.policy_with_host(g, None).unwrap(), "NODE-A");
+        // A new host takes the cursor item and advances it.
+        assert_eq!(t.policy_with_host(g, Some("h1")).unwrap(), "NODE-A");
+        assert_eq!(t.policy_with_host(g, Some("h2")).unwrap(), "NODE-B");
+        // A cached host sticks without consuming the cursor.
+        assert_eq!(t.policy_with_host(g, Some("h1")).unwrap(), "NODE-A");
+        assert_eq!(t.policy_with_host(g, Some("h3")).unwrap(), "NODE-C");
+        // The cursor wraps.
+        assert_eq!(t.policy_with_host(g, Some("h4")).unwrap(), "NODE-A");
+    }
+
+    /// `_resetPolicyGroup` points `policyIndex` at the incumbent so the
+    /// round-robin resumes where the last answer landed.
+    #[test]
+    fn reset_policy_group_resumes_at_the_incumbent() {
+        let rules = load("[Proxy Group]\nlb = load-balance, node-a, node-b, node-c\n").unwrap();
+        let g = &rules.policy_groups["lb"];
+        let mut t = GroupTester::new(g);
+        t.last_policy = Some("NODE-B".to_string());
+        t.reset_items(g);
+        assert_eq!(t.policy_index, 1);
+        assert_eq!(t.policy_with_host(g, Some("h")).unwrap(), "NODE-B");
+    }
+
+    /// `-[DLWGroupTester _lookupNextPolicy:]` — rotation drops the current
+    /// name and answers the new first; an emptied ring re-seeds.
+    #[test]
+    fn lookup_next_policy_rotates_the_ring() {
+        let rules = load("[Proxy Group]\nfb = fallback, node-a, node-b\n").unwrap();
+        let g = &rules.policy_groups["fb"];
+        let mut t = GroupTester::new(g);
+        assert_eq!(
+            t.lookup_next_policy(g, "NODE-A").unwrap(),
+            "NODE-B",
+            "dropping the incumbent answers the next member"
+        );
+        // Empty ring → lastPolicy clears and the consult re-seeds to
+        // fallback's `items[0]`.
+        let next = t.lookup_next_policy(g, "NODE-B");
+        assert_eq!(next.as_deref(), Some("NODE-A"));
+    }
+
+    /// `-[DLWGroupTester _finishTesting]` fallback arm — `items` keeps only
+    /// members with a landed result and `lastPolicy` is the first alive in
+    /// declared order.
+    #[test]
+    fn finish_testing_fallback_picks_the_first_alive() {
+        let rules = load("[Proxy Group]\nfb = fallback, node-a, node-b, node-c\n").unwrap();
+        let g = &rules.policy_groups["fb"];
+        let mut t = GroupTester::new(g);
+        t.last_policy = Some("NODE-A".to_string());
+        // node-a dead, node-b + node-c answered.
+        for name in ["NODE-B", "NODE-C"] {
+            t.times
+                .insert(name.to_string(), TestResult::new(0.05, 0.05));
+        }
+        t.testing = true;
+        t.finish_testing(g);
+        assert_eq!(t.items, ["NODE-B", "NODE-C"]);
+        assert_eq!(t.last_policy.as_deref(), Some("NODE-B"));
+    }
+
+    /// url-test winner gating — `_needsUpdatePolicyWithWinner:currentKey:`:
+    /// a strictly-better score still loses when `|Δtotal| <= tolerance`.
+    #[test]
+    fn finish_testing_url_test_respects_the_tolerance() {
+        let rules = load("[Proxy Group]\nut = url-test, node-a, node-b, tolerance=100\n").unwrap();
+        let g = &rules.policy_groups["ut"];
+        let mut t = GroupTester::new(g);
+        t.last_policy = Some("NODE-A".to_string());
+        // Incumbent 100/100, challenger 90/90 — better score but Δtotal
+        // 20 < tolerance 100 → the incumbent stays.
+        t.times
+            .insert("NODE-A".to_string(), TestResult::new(0.1, 0.1));
+        t.times
+            .insert("NODE-B".to_string(), TestResult::new(0.09, 0.09));
+        t.finish_testing(g);
+        assert_eq!(t.last_policy.as_deref(), Some("NODE-A"));
+        // Next round the challenger wins by 200 ms — beyond tolerance.
+        t.times
+            .insert("NODE-B".to_string(), TestResult::new(0.01, 0.01));
+        t.finish_testing(g);
+        assert_eq!(t.last_policy.as_deref(), Some("NODE-B"));
+    }
+
+    /// `_needsUpdatePolicyWithWinner:` — an equal `uuid` never switches even
+    /// with a better score; a missing incumbent record always does.
+    #[test]
+    fn finish_testing_uuid_and_missing_incumbent_short_circuit() {
+        let rules = load("[Proxy Group]\nut = url-test, node-a, node-b\n").unwrap();
+        let g = &rules.policy_groups["ut"];
+        let mut t = GroupTester::new(g);
+        t.last_policy = Some("NODE-A".to_string());
+        let mut a = TestResult::new(0.1, 0.1);
+        a.uuid = Some("same".into());
+        let mut b = TestResult::new(0.001, 0.001);
+        b.uuid = Some("same".into());
+        t.times.insert("NODE-A".to_string(), a);
+        t.times.insert("NODE-B".to_string(), b);
+        t.finish_testing(g);
+        // Sorting put NODE-B first but the same uuid refuses the switch.
+        assert_eq!(t.last_policy.as_deref(), Some("NODE-A"));
+        // No incumbent record at all → the winner always lands.
+        t.last_policy = Some("MISSING".to_string());
+        t.finish_testing(g);
+        assert_eq!(t.last_policy.as_deref(), Some("NODE-B"));
+    }
+
+    /// `resolve_policy_with_host` threads the destination host into the
+    /// group consult; the hostless `resolve_policy` keeps `policy`.
+    #[test]
+    fn resolve_policy_with_host_drives_load_balance() {
+        let rules = load("[Proxy Group]\nlb = load-balance, node-a, node-b\n").unwrap();
+        assert_eq!(rules.resolve_policy("lb").0, "NODE-A");
+        assert_eq!(rules.resolve_policy_with_host("lb", Some("a")).0, "NODE-A");
+        assert_eq!(rules.resolve_policy_with_host("lb", Some("b")).0, "NODE-B");
     }
 }
