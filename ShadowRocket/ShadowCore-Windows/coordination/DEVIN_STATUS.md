@@ -2064,3 +2064,15 @@ unresolvable policy does not gate; the type-3 re-dispatch is gated too
 **Tests:** 3 new legs — resend carries identical bytes and its reply completes the query; a silent server sees exactly 3 identical datagrams (write + ticks 1,3); a named-dispatch fallback phase sees exactly 1 datagram. `a_failed_socket_stays_out_of_the_pool` reworked to the faithful contract: timed-out stream stays pooled, conn reused (`conns == 1`).
 
 **Verification:** `cargo test --bin shadowcore` — **1009 passed / 0 failed / 146 ignored** (exit 0); a prior parallel run showed 12 transient xhttp3 socket flakes, rerun clean. `cargo fmt` clean.
+
+## A61 — clone `resolveLocal:`/`syslibResolve:` — `.local` append, family-gated head, preferIPv6 nil-collapse — DONE (`f7b680c6`)
+
+**Evidence:** `-[DLWDNSTunnel syslibResolve:type:callbackQueue:block:]` (block `sub_1000E0C6C`: `getaddrinfo` on the global queue, `ai_family` = AF_INET6 for type 28 / AF_INET for type 1 / unspec else, `ai_flags = AI_DEFAULT(0x600)`, only `v18->ai_addr` — the HEAD — is read; `v13 = v9 ? preferIPv6 : 1; v14 = v13 ? v10 : v9`), `-[DLWDNSTunnel resolveLocal:type:...]` (dot-less names gain `.local`; sole caller set: `resolve:options:` ×3 with type 1, `sub_1000DE874` with the wire qtype — sole `syslibResolve` caller confirmed by selref xrefs).
+
+**Cloned (`core/src/dns_tunnel.rs`):**
+- `resolve_local(host, qtype, prefer_ipv6, now)` — the `.local` append moved inside; `ai_family` fold = filter the addr list to the qtype's family before taking the head (1→v4-only, 28→v6-only); the head fills ip4 OR ip6 — never both; `pick = if v4.is_some() && !prefer_ipv6 { v4 } else { v6 }` reproduces the nil-collapse exactly.
+- Call sites: `resolve_routed`'s local arm and the `[Host]` local-sub arm pass `TYPE_A` (all binary sites pass 1); `dispatch_packet`'s local arm passes the wire `qtype` and `self.prefer_ipv6` (the probe-verdict tunnel flag).
+
+**Tests:** 4 legs — family gate via numeric literals (`::ffff:127.0.0.1` keeps its dots so no append), `preferIPv6` nil-collapse (v4 head + prefer → Err), the `.local` append (`localhost` → `localhost.local` → unresolvable on this box, `localhost.` resolves), plus the resolve-level arm reworked. DNS suite **110/0/7**.
+
+**Verification:** `cargo test --bin shadowcore` — **1012 passed / 0 failed / 146 ignored** (exit 0). `cargo fmt` clean.
