@@ -13,8 +13,9 @@
 
 pub mod direct;
 pub mod front;
-pub mod lua_backend;
 /// mKCP as a transport: the node connection is a datagram socket (`Server.kcp`, Xray's `network: "kcp"`).
+pub mod kcptun;
+pub mod lua_backend;
 pub mod mkcp;
 /// The mux backend: one node connection, every flow a stream on it (`DLWServer mux`, `mux_pool`).
 #[cfg(unix)]

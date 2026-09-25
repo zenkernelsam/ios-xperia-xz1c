@@ -11,6 +11,10 @@
 > 结论：根因都是 **Chromium (CEF) 在这台 VM 上无法正常工作**，
 > 一是 JIT 检查函数返回 0 触发断言崩溃，二是 GPU 硬件加速合成不完整。
 > 与 Java 版本、GPU 型号、MATLAB 版本号都无关。
+>
+> ⚠️ 这个根因是 **VM 级**的，不限于 MATLAB：任何 Chromium 内核的应用
+> （Electron / CEF / Qt WebEngine）都会以不同症状中招。
+> 逐应用关闭硬件加速即可解决；Electron 系还有**零侵入通道**——见 §十。
 
 ---
 
@@ -234,6 +238,8 @@ bash ~/Desktop/Patch/MATLAB/MATLAB_VM_Fix/matlab_vm_fix.sh
 | **Preferences 滚动慢、多次开关后重叠（增强修复）** | **CEF 子进程的 `disable-gpu` 添加受两个条件分支阻断**（① browser 层 `a2[1]` 非空即跳过；② 子进程层 `CommandLine::disableGpu()` 检查恒为假）。导致 renderer 始终走 `--use-gl=angle`（GPU 合成） | **`patch_cef_gpu_extra.py`：NOP 掉两个条件分支 + 强制 SwiftShader 参数组（3 处地址特定补丁）** |
 | **试探补丁让 Preferences 更差** | 把 `enable-direct-write`（Windows 专用参数）改成 `disable-gpu`，产生参数冲突 | **已回滚**。正确修复只需 §2.2 的两处字符串替换，勿画蛇添足 |
 | **PLECS 等应用 UI 拖拽/连线失灵** | **`USE_SWIFTSHADER` 被全局 `launchctl setenv` 设置，污染了所有 Chromium 应用（Qt WebEngine）** | **改用启动器 wrapper 只对 MATLAB 注入，并 `unsetenv` 全局变量（见 §2.4）** |
+| **Devin Desktop（Electron）窗口不停闪烁** | **与 §2.2 同源：Electron 走 GPU 合成，VM GPU 合成残缺。应用不崩溃、日志里也没有任何 GPU/渲染错误（典型「能跑但画不对」）** | **`~/.devin/argv.json` 启用 `"disable-hardware-acceleration": true`，零侵入、不改 bundle、不怕自动更新（见 §十）** |
+| **Devin 从 Editor 切 Agent 面板空白、AI 组件不加载** | **疑似软件合成下 OOPIF/webview 切换视图未提交新帧（未证实），与上表「Preferences 画面不切换/重叠」同族** | **先用 New Agent Window 开新窗口；或改「只关合成、保留光栅化」的中间态（见 §十）** |
 
 ---
 
@@ -376,4 +382,113 @@ MATLAB_VM_Fix/
 
 ---
 
-*记录日期：2026-08-24（VM 1.2 试验后最终版）*
+## 十、同源案例：Devin Desktop（Electron）窗口不停闪烁（2026-09-23）
+
+> §一 的根因是 **VM 级**的，不限于 MATLAB。这是第二个实例：
+> 修复思路与 §2.2 一致（**关掉硬件加速，走软件渲染**），
+> 但 Electron 系有**官方零侵入通道**，不需要改 bundle、不需要重签。
+
+### 症状
+
+- `/Applications/Devin.app` 启动后窗口**持续闪烁/重绘**；进程不崩溃
+- 日志里**没有任何 GPU / 渲染错误**（典型「能跑但画不对」）
+- 没有任何 GPU 进程崩溃报告
+
+### 取证（含三个防误判要点）
+
+```bash
+# 1. 确认是 Electron 系 VS Code fork，且未打包（main.js 可直接读改，无需解 asar）
+python3 -c "import json;d=json.load(open('/Applications/Devin.app/Contents/Resources/app/product.json'));print(d['dataFolderName'],d.get('windsurfVersion'),d['version'])"
+#   -> .devin 3.10.31 1.126.0        （1.126.0 是 VS Code 基线版本）
+#      bundle id = com.exafunction.windsurf（Windsurf/Codeium 的 Electron 壳）
+
+# 2. 【防误判】崩溃报告必须靠 procPath / coalitionName 认领归属，不能只看进程名
+ls -t ~/Library/Logs/DiagnosticReports/ | grep chrome_crashpad_handler | head
+#   抽查最新一份 chrome_crashpad_handler-*.ips：
+#     procPath      = /Applications/Qoder CN IDE.app/.../chrome_crashpad_handler
+#     coalitionName = com.aliyun.lingma.ide
+#   -> 属于 Qoder，与 Devin 无关，不要当成本次证据
+
+# 3. 【防误判】logs 下短时间内多个批次目录 ≠ 崩溃循环
+ls -1t ~/Library/Application\ Support/Devin/logs/
+#   本次 5 个批次（20:19 / 21:42 / 21:45 / 21:46:03 / 21:46:40）均为**人为重启**（已确认）
+```
+
+### 修复：`~/.devin/argv.json`（零侵入）
+
+VS Code 系的 `out/main.js` 里 `VK()` 会读
+`path.join(homedir(), <dataFolderName>, "argv.json")`（有 `VSCODE_PORTABLE` 时改读 portable 目录），
+命中的键经 Electron `app.disableHardwareAcceleration()` 生效。
+**所以 Electron 系应用优先走这个通道，别去动二进制。**
+
+```bash
+cp ~/.devin/argv.json ~/.devin/argv.json.bak-$(date +%Y%m%d)   # 备份
+```
+
+把文件里那行注释打开（其余保持原值不动）：
+
+```jsonc
+{
+    // 原为: // "disable-hardware-acceleration": true,
+    "disable-hardware-acceleration": true,
+    "enable-crash-reporter": true,
+    "crash-reporter-id": "……保持原值……"
+}
+```
+
+```bash
+# 必须完全重启：关窗口不算，Electron 主进程不重启不会重读 argv.json
+pkill -f "/Applications/Devin.app"; sleep 3; open -a Devin; sleep 15
+```
+
+**验证（两条都过才算生效）**：
+
+```bash
+pgrep -fl "Devin Helper (GPU)" || echo "✅ 无 GPU 进程 = 软件渲染已生效"
+ps aux | grep "Devin Helper" | grep -oE '\-\-(disable-gpu[a-z-]*|use-gl|use-angle)[=a-z-]*' | sort -u
+#   -> --disable-gpu-compositing
+#      --use-gl=disabled
+```
+
+> ⚠️ **别在主进程命令行里找 `--disable-gpu`**：Electron 的
+> `app.commandLine.appendSwitch()` 只改内存里的 `base::CommandLine`，**不写回 argv**，
+> 所以 `ps` 在主进程上看不到它。只有 Chromium 派生的**子进程** argv 才会带上开关
+> （且子进程拿到的是 `--disable-gpu-compositing` / `--use-gl=disabled`，不是 `--disable-gpu`）。
+> 判据要认**「GPU 进程消失」**，不要认 `ps` 字符串。
+
+### 通道对照：什么时候该用哪种修法
+
+| 应用 | 注入通道 | 改 bundle / 重签 | 怕自动更新覆盖 |
+|---|---|---|---|
+| MATLAB（CEF） | 二进制字符串补丁改 `--disable-gpu`（§2.2） | ✅ 要 | 要重跑脚本 |
+| MATLAB（CEF） | wrapper 注入 `USE_SWIFTSHADER=1`（§2.4） | ✅ 要 | 要重做 |
+| **Devin（Electron）** | **`~/.devin/argv.json`** | ❌ 不要 | ❌ 不受影响 |
+
+**结论：Electron / VS Code 系应用优先找 argv.json 这类官方配置通道；只有 CEF 这种没有配置通道的才需要动二进制。**
+
+### 副作用与已知未解
+
+- ⚠️ `--disable-gpu-compositing --use-gl=disabled` 是**最激进档**（渲染进程完全无 GL）。
+  实测副作用：**Editor → Agent 切换视图时面板一片空白、AI 组件不加载**。
+  - 实际绕法：用 **New Agent Window** 开新的 Agent 窗口，功能正常。
+  - 疑似原因（**未证实**）：软件合成下 OOPIF/webview 切换视图未提交新帧，同上表「Preferences 画面不切换/重叠」同族。
+- **未验证的中间态方案**：去掉 `disable-hardware-acceleration`，只加 `--disable-gpu-compositing`
+  （需先扩 `out/main.js` 的 argv.json 白名单数组，再 adhoc 重签）。预期保留防闪同时恢复面板重绘，代价是动 bundle。
+- **argv.json 白名单**（硬编码在 `out/main.js`）：
+  `disable-hardware-acceleration` / `force-color-profile` / `disable-lcd-text` /
+  `proxy-bypass-list` / `remote-debugging-port`（linux 另加 2 项）。
+  想用别的 Chromium 开关，必须先扩这个数组。
+- **无关噪音（勿误判）**：每条启动批次的 `main.log` 都有
+  `[error] CodeWindow: failed to load (reason: ERR_BLOCKED_BY_RESPONSE, code: -27)`，
+  在本次改动**之前**就存在，与闪烁无关。
+
+### 回滚
+
+```bash
+cp ~/.devin/argv.json.bak-<日期> ~/.devin/argv.json
+pkill -f "/Applications/Devin.app"; sleep 3; open -a Devin
+```
+
+---
+
+*记录日期：2026-08-24（VM 1.2 试验后最终版）；2026-09-23 追加 §十*

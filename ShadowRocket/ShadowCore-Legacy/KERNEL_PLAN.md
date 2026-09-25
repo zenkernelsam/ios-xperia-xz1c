@@ -256,16 +256,115 @@
   （引擎的常数写成 native-LE 字面量，线上字节一致）。`Tune.header` 就是 `kcpSettings` 的那个键；头在
   **最外层**（`flush` 最后加、`recv` 最先去），FEC 在它里面。读侧与两侧实现一样只跳过定长；计数器
   srtp/utp/wechat/dtls 与对端一样从随机起步。**按名拒绝**：`dns`（一整个 DNS 应答）与 `custom`（调用方
-  提供的 mask）；`seed`（AES 安全层）仍未实现，也是报错而不是静默。
-  ⚠️ **它的活对端验证还没做成（2026-09-23 一次尝试，已回滚，未提交）**：Xray 这一版把 header 换成了
-  `streamSettings.udpmasks`（类型名 `header-srtp`/`header-utp`/`header-wechat`/`header-dtls`/`header-wireguard`，
-  还有 `header-dns`/`header-custom`，均已取证）；我按此把 interop 的 mKCP 段改成六种 header 各跑一轮，
-  但那次跑（含 `none`）**全部失败**：Xray 日志是反复 `kcp: Connection closed`、origin 一个请求都没收到。
-  两种要查的可能：① 我那一次性 harness 与 interop.sh 有差异（端口/目标/origin 目录）；② 测试里新加的
-  `kcp_tune` 字段导致的回归。**另有真 bug（优先修）**：忽略型用例 `mkcp_carries_a_body_both_ways_through_a_node`
-  的等待循环**没有截止时间**（只在读报错时 sleep 5ms 重试），所以节点不应答时它会无限自旋——本次它空转
-  了 19 分钟才被人工终止；同类里 Snell 的用例是有界循环（`for _ in 0..200`），这个应改成同样的写法 + 一个
-  deadline，让“连不上”快速失败而不是挂死。
+  提供的 mask）；✅ **该层已落地**：`mkcp_conn::Tune` 新增 `seed`（serde 键与引擎同名），`Conn` 在 **obfs 之内**加
+  `crate::kcp_crypt::Aead`。顺序**取证而来**：`-[DLWMkcpConnection writeSegment:]` 先 `[config security]` 的
+  `seal:` 再 `[config obfs]` 的 `serialize:`，`doReadSegments` 先按 `[DLWMkcpObfs size]` 去头再 `[crypt open:]`；
+  这条 Xray 路上**没有 FEC**（与“Xray/v2ray v5 无 FEC”一致）。测试 `the_seed_seals_inside_the_header_and_only_the_pair_reads_it`
+  证明：头在最外、明文不在线上、同 seed 能读并回 ack、**错 seed 连 ack 都发不出**。以下为取证记录：
+  `seed`（安全层）仍未实现，是**报错而不是静默**——但契约已取证（2026-09-23）：
+  `-[DLWMkcpConfig initWithJSON:]` 读到 `seed` 就 `[[DLWMkcpCrypt alloc] initWithSeed:seed]` 并 `setSecurity:`；
+  而 `-[DLWMkcpCrypt initWithSeed:]` 是 **AEAD**：`sub_1002EA1FC(seed, len, out32)` 先派生 **32 字节**，再
+  `EVP_EncryptInit_ex(ctx, cipher, NULL, key, NULL)`，随后 `EVP_CIPHER_CTX_ctrl(ctx, 9, 12, 0)`——ctrl 9 +
+  12 即 **12 字节 nonce** ⇒ 与 kcp-go 的 `aeadCrypt`（`Seal/Open/NonceSize/Overhead`，`DLWMkcpCrypt` 同名同形）
+  是同一个东西，即 **AES-GCM**，与 `crate::kcp_crypt` 现在只做的 CFB 形态是**兄弟分支**（也就是 `DLWKcpBlockCrypt`
+  里那个 `aeadMode`/`noceSize` 分支）。**已查清（2026-09-23，用 IDA MCP `decompile` 直接读——语料里没有这个函数）**：`sub_1002EA1FC` 就是 **SHA-256**：
+  `sub_100270394` 写下的八个常量正是 SHA-256 的 IV（`0x6a09e667/0xbb67ae85/0x3c6ef372/0xa54ff53a/0x510e527f/0x9b05688c/0x1f83d9ab/0x5be0cd19`），
+  末尾 `a1[27] = 32`（摘要长度），另有 update / final 两支。⇒ **`seed` 的完整契约：`key = SHA-256(seed)[0..16]`**
+  （调用方的 `v16[16] = 0` 正是“取前 16 字节 + NUL”）→ **AES-128-GCM**（12 字节 nonce）⇒ 与 kcp-go 的 `aeadCrypt` 一致。
+  ✅ **已落地（`5536006c`，门禁全绿）**。走过的坑：头一次 `make test` 卡在 **fmt**（跑 `cargo fmt` 即过），
+  第二次卡在 **clippy** —— `Nonce::next` 与 `Iterator::next` 撞名（`clippy::should_implement_trait`），
+  改名 `advance()` 后过；最后一次门禁全绿：`cargo test kcp_crypt` **7 绿**（含对端三条 KAT）。
+  若要重放/复核：`python3 ../../analysis/install_kcp_aead.py && cargo fmt`。
+  内容：在 `crate::kcp_crypt` 加 AEAD 兄弟（`Aead`）（AES-128-GCM + 12 字节 nonce，nonce 随报走、两端从线上读它），
+  向量由 `core/scripts/kcp-crypt-peer` 用 `kcp.NewAESGCMCrypt` 产出（**已产出**：三条 KAT 逐字节相同，含整块/纯尾块/多块；顺带记下对端行为——`kcp-go` 的 `aeadCrypt.Seal` 要求 `dst` 非 nil 且 `cap-len ≥ 明文+Overhead`，这是它自己的帧约定）。
+  ✅ **它的活对端验证做成了（2026-09-23）**：Xray 这一版把 header 换成了 `streamSettings.udpmasks`（类型名
+  `header-srtp`/`header-utp`/`header-wechat`/`header-dtls`/`header-wireguard`，另有 `header-dns`/`header-custom`，
+  均已取证）——但**这次没有把它固化成 interop 段**：我按此把 mKCP 段改成六种 header 各跑一轮，第一次（19:07）
+  **六轮全过**，可随后用**同一份代码、同一份配置、同一个可用的 origin**（curl 先证明它服务）重跑，
+  `none` 稳定通过而**五种 header 稳定失败**（30s deadline 到期，节点侧 Xray 反复 `kcp: Connection closed`、
+  从未 `accepted tcp` 到 origin）。即：**一次通过不能当证据**，所以整段回滚，interop 仍只跑 `none` 基线。
+  **待查**：同一配置时而通时不通。**已排除两个猜测**：① 不是“启动竞争”——把 Xray 就绪等待从 1s 提到 4s，
+  两次重跑仍双双失败；② 不是测试调用方式（`--lib` 与否都失败）。**目前最有指向的观察**：失败时 Xray 日志里
+  **KCP 会话是建起来了的**（`connection ends > vless/inbound: unable to set read deadline`），说明我们的头
+  **被正确读到了**（opening 那层没问题），死在会话内部：节点约 10s 后关闭、从未 `accepted tcp` 到 origin。
+  结合当时宿主**网络不稳**、而 `none` 仍稳定通过，先怀疑“首个请求数据报/握手包丢失后会话超时”——下次带
+  `tcpdump -i lo0 udp` 抓一次失败的 `srtp` 会话，看两个方向的包是否都到了。
+  ⚠️ 顺带修了一个真 bug（**已保留**）：忽略型用例 `mkcp_carries_a_body_both_ways_through_a_node` 的等待循环
+  原本**没有截止时间**（只在 would-block 上 sleep 5ms 重试），节点不应答时会无限自旋——上一轮那次它空转了 19 分钟
+  才被人工终止；现在加了 30 秒 deadline，上面这些失败都是靠它才“可观测”的。另：测试现在会读
+  `SHADOWCORE_MKCP_HEADER`（缺省为空 = 无头），为下次重试留好了钩子。
+  另有一条教训：中途把 14 分钟的**编译时间**、以及 `python3 -m http.server` 静默未监听（改用 `--bind 127.0.0.1`
+  并用 curl 先证明它服务）都曾误当成“混淆层失败”，排查时先把环境变量钉死。
+- **kcptun 路的块密码（`core/src/kcp_crypt.rs`）**：引擎的 `DLWKcpBlockCrypt`。✅ 密钥派生、密码器与成帧已落地，
+  并与**对端的库逐字节对齐**：`-[DLWKcpBlockCrypt initWithPassword:keySize:]` 调
+  `CCKeyDerivationPBKDF(kCCPBKDF2, kCCPRFHmacAlgSHA1, "kcp-go", 4096, 32)` —— 即 kcptun 的
+  `pbkdf2(key, "kcp-go", 4096, 32, sha1)`；密码器取这 32 字节里的 `keySize` 字节（aes-128 取 16）；
+  密文是 kcp-go 的 CFB（固定 `initialVector`、**每次调用重播** ⇒ 逐包无状态；不足一块的尾巴只异或 keystream
+  前半段、不动状态）；成帧是 `crc32(明文) BE(4B) ‖ 密文`，正是 `decrypt:length:` 读回并**先校验**的形状。
+  KAT 由 `core/scripts/kcp-crypt-peer`（导入 kcp-go 自己的 `NewAESBlockCrypt` + kcptun 的派生）产出，覆盖
+  整块/纯尾块/多块三种长度；4 条测试：密钥、三组密文与帧、错校验被拒、0..80 全长往返。
+  ✅ **已接进 `kcp.rs` 那条路（`fc0dcf88`，门禁全绿：`kcp::` 13 过、`mux_session` 5 过）**。以下保留取证与两次试错的记录：取证与控制流：
+  `-[DLWKcpSession update:length:]` 里 `if (!block) goto`，decrypt 在最前，随后校验 crc32（不过就只记一条
+  `invalid checksum` 并**不接收**），FEC 分支读的是 `&a3[self->overheadSize]`（跳过帧头）⇒ **crypt 最外、FEC 在内**，
+  与 kcp-go 自己的管线（`KCP output -> [FEC] -> [Encrypt]`）一致。写法：`Tune` 加 `crypt`/`key`（默认 `aes` +
+  kcptun 的 `"it's a secrect"`）与 `datashard`/`parityshard`；发在 `Wire::write`（KCP 每段调一次）里 FEC→crypt；
+  收在 `Session::feed` 里 crypt→FEC→KCP；新增 `drain_datagrams()`（因为分段边界不能丢）。
+  **`cargo test kcp::` 12 条全绿（KCP=0），但全库有 1 条红**：`mux_session::tests::a_stream_crosses_with_compression_on`
+  —— 它的测试把 `drain()` 的**拼接缓冲当一个数据报**喂回去；没密码器时 KCP 自己按段解析所以一直没暴露，
+  上了密码器就解不了帧了。**下次只需两步**：① 把 `mux_session` 测试改用 `drain_datagrams()` 逐报喂（这是真 bug，
+  不是权宜）；② 重新落 `kcp.rs` 接线 + 两条新测试（`recv` 需要推进时钟，同仓库其它会话测试的 pump 写法），
+  然后门禁+提交。
+  **已实测（2026-09-23 晚，第二次尝试）：**① mux 侧那一步是对的——把 5 处循环 + 1 处丢包循环改成**逐报**、并补 6 处 `Tune` 克隆后，
+  `cargo test mux_session` **5 条全绿**（含原先那条红），所以那确实是这层暴露出来的**测试 bug**，不是权宜；
+  ② `kcp::` 里**密文那条新测试通过了**，两个关键点：`pump` 的时钟必须由调用方持有（自带从 0 起跳会触发“时钟非单调”的坑），
+  且 `send` 后要 tick 到**超过 flush interval** 才会写数据；③ 仍红的是 **FEC 那条**：拿到 0 个数据报——奇偶包要等
+  `rto`(200ms) 才发，而拥塞控制开着（`fast` 的 `nc=false`）时第二段要等 ack，测试里没有对端应答 ⇒ 分组**永远不齐**。
+  **更正**：`nc: true` 这一半是有效的——加上它之后失败点从“0 个数据报”移到了 `src/kcp.rs:469`，
+  即 `datagrams.len() >= 3` 已经过了（分片发得出去 ✓），剩下的红在 **FEC 解码/恢复那一段**（喂入“丢了第一个分片的
+  两组分片 + 奇偶”时没能还原）。所以下次的两步是：① 保留 `nc: true`；② 查解码侧为何没恢复（先看 `mkcp_fec::Decoder::input`
+  在“首个分片缺席”时的分组建立条件，必要时改成两个会话互相 pump 给真实 ack）。把这两步与接线合起来落地约需 2 轮。
+  **收尾（`fc0dcf88`）**：真因不是解码器，而是我在 `Session::feed` 里漏了 `mkcp_conn::recv_fec` 早已写明的两条约定——
+  ① **数据分片当场就要送 KCP**（不管奇偶有没有重建出东西），② 重建出的码字是 `[SIZE][segment]`，要**跳过 2 字节**。
+  补上后 `kcp::` 13 条与 `mux_session` 5 条全绿，全库门禁通过。下一步：给这条路接一个**调用者**，以及补其余
+  密码名（blowfish/3des/xor/salsa20）与 AEAD 分支。
+- **kcptun 路（`core/src/kcp.rs` + `core/src/mux_session.rs`）的调用者：选定规则已取证（2026-09-23）**。
+  引擎的选择器是 `-[DLWServer sessionClass]`：先看 `supportsHTTP2` ⇒ **`DLWHTTP2Session`**；再看会话名，
+  **`"kcptun"` ⇒ `DLWKcpSession`**（其后依次 `"cloak"`⇒`DLWCloakSession`、`"gost"`⇒`DLWGostSession`…）。
+  另一条证据：引擎的 mKCP（`DLWMkcpConnection`）是挂在 **V2ray session 之下**的传输 ——
+  `-[DLWV2raySession writeData:withTimeout:streamId:]` 里走 `[self kcp]`，所以"Xray 路"就是 `DLWMkcpConfig` 那条，
+  与 `DLWKcpConfig`/`DLWKcpSession` 的 **kcptun 路是两条不同的路**。
+  `DLWKcpConfig` 的属性与默认（`configWithDictionary:` 的 CFSTR 直接读出）：`mode`(默认 `fast`)、`crypt`(默认 `aes`)、
+  `key`、`keepalive`、`smuxver`（另按前几次取证还有 `nocomp`/`acknodelay`/`rcvwnd`/`dscp`/`datashard`/`parityshard`）。
+  ⇒ **接线规格**：节点给一个会话名，`kcptun` 时选这条路，并把上面这些键（`crate::kcp::Tune` 已有 `crypt`/`key`/
+  `datashard`/`parityshard` 与 `by_mode` 的四种 mode）——✅ **已补 `keepalive`/`smuxver`**（含引擎的归一化：
+  `keepalive <= 4 → 5`、`smuxver != 2 → 1`，均有测试），**kcptun 路的键集已定死（取自 `DLWKcpConfig` 各 getter 的 dump，正好 12 个）**：
+  `crypt`/`key`/`mode`/`mtu`/`datashard`/`rcvwnd`/`parityshard`/`dscp`/`nocomp`/`acknodelay`/`keepalive`/`smuxver`
+  —— **没有** `tti`/`uplinkCapacity`/`downlinkCapacity`/`congestion`（那四个是 `DLWMkcpConfig` 那条 Xray 路的）。
+  其中 `kcp::Tune` 已有 9 个（`mode` 走 `by_mode`、`nocomp` 即 `compress` 取反），✅ **12/12 已齐**（最后补的 `dscp: u32` 与 `acknodelay: bool`；类型取自各自 getter 的 dump，
+  这两者 `configWithDictionary:` **没有归一化** ⇒ 默认就是零值 0/false，与 kcptun 自身默认一致，均有测试）。
+  ⇒ 这条路的**配置面**至此完整。剩下的是**行为接线**（`dscp` 落到 UDP socket 的 TOS、`acknodelay` 落到 KCP 的 ack 处理；
+  目前两者只是被携带）与**调用者**（会话名 `kcptun` ⇒ 选这条路）。**选择规则已实现**（`kcp::SessionKind::parse`）：空串或 `kcptun`
+  ⇒ `SessionKind::Kcp`，其余**按名拒绝**并把引擎见过的名字写进错误里；测试覆盖大小写与两侧空格。
+  **节点上的键名已取证：`plugin`** —— `-[DLWServer sessionClass]` 里 `supportsHTTP2` 先判，随后取
+  `v4 = [DLWServer plugin]` 再 `isEqualToString:@"kcptun"`（其后 `cloak`/`gost`/…）。
+  ⇒ 接线只剩：给 `Server` 加 `plugin`（缺省空串 ⇒ 不走这条路 ✓ 与 `SessionKind::parse("")` 一致），
+  非空时交给 `kcp::SessionKind::parse`，`Kcp` 就构造这条 KCP 路（配置面 12/12 已就绪）。
+- **kcptun 路的调用者已落地（本提交）：`core/src/backend/kcptun.rs`**。`KcptunStream` 照 `MkcpStream` 的形状写
+  （连接好的非阻塞 UDP socket + `pump` + `Read/Write/Stream`，**定时器归流所有**），下层是 `mux_session`；
+  并按引擎取证：**自开 socket**（`createSocket` = `socket(family, SOCK_DGRAM, 0)` + 非阻塞 + `connect`）、
+  **conv 用随机**（`setupKcp` 首行 `arc4random`）、**乐观建流**（发 SYN 不等对端回包）。测试
+  `a_stream_crosses_a_kcptun_session_over_loopback` 用环路 UDP 的对端会话跑通了往返（crypt/FEC 关掉，专注接线）。
+  ⏳ 还差**从节点配置选中它**：`Server` 的 `plugin` 字段 + `open_socket` 里的分支（`vmess.rs` 的 `srv.kcp`
+  那一处就是样板，注意加字段会牵动所有结构体字面量，必须按编译器逐处改）。
+- **同时修掉一个真 bug（引擎优先的收获）**：`kcp::Tune::by_mode` 把 `nc`（关拥塞窗口）**写反了**。
+  `-[DLWKcpSession setupKcp]` 的表是：`fast` 0/30/2/**1**、`fast2` 1/20/2/**1**、`fast3` 1/10/2/**1**、
+  其余 0/40/2/**1**（另有 `custom` 取节点自己的四个数）——**四个 mode 全是 `nocongestion = 1`**，
+  而本内核给 `normal`/`fast` 写了 `false`。后果：会话**把自己排队的每个数据报都扣住不发**
+  （`cwnd` 从未放开，而它只在收到自己数据的 ack 时才长），是环路测试把它逼出来的；`custom` 仍未支持（按名拒绝）。
+- **`keepalive`/`smuxver`/`dscp` 的运行时用法（本轮取证，接线待做）**：`setupKcp` 把 `keepalive` 变成
+  `1000*keepalive` ms（<1 时 10000）；`kcpUpdate` 里空闲超过它就发 cmd3 NOP 且 `noops++`，`noops` 超限即
+  "kcp auto expire error"，`lastActive+5000` 报 "kcp connection timeout"；`smuxver` 只作帧头 ver 字节与
+  `parseMuxBuffer` 的校验（`== 2` 时额外做流级窗口记账）；`dscp` 落在 `createSocket` 的 socket 选项里。
 - **U6 UDP 路径**：会话表 + 中继/直发 + UoT + STUN（对应 §2.5）。
   ✅ 会话表 / rejectCache / 端口过滤 / 伪造 STUN / 每流 connected 非阻塞 socket / 报文编解码 / 执行层，已接进 `Tunnel::poll`。
   ✅ **中继形态的 UDP 已接进数据面**：`core/src/uot.rs`（UoT v1/v2 的写/读与首帧状态机，4 条单测；布局与分派来自第三次 IDA 取证，见
