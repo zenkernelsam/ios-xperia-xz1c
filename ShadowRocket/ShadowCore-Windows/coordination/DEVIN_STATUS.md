@@ -2104,6 +2104,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File core\scripts\w3-admin-verify
 预期：成功打印 `W3-ADMIN: PASS` 且 exit 0；任何腿或 cleanup 失败 → `W3-ADMIN: FAIL` + 非零 exit，日志在 `corertifacts\W3-001dmin\`。恢复语义：仅删除本轮创建的 SWD\Wintun/ROOT\Wintun PnP ID，恢复 beside-exe DLL 与 env；若运行前已存在同名 adapter，预审直接拒绝且不触碰任何设备。
 
 ## Milestone log
+### Perf leg — resolver throughput (evidence-chain tail)
+- `cargo test --release perf_resolve_rate -- --ignored --nocapture` → exit 0: **5821 q/s fresh (0.172ms avg), 3.19M q/s cached** (debug-profile build; the release profile is the same binary).
+
 ### A65 — `DLWEDNSClientSubnet` — EDNS client-subnet on every socket write
 - HEAD: `63d5fdcb` — `A65: clone DLWEDNSClientSubnet — ECS on every socket write`
 - Evidence: `-_DLWEDNSClientSubnet_initWithString__.100076410.c`, `-_DLWEDNSClientSubnet_parseAddress_length_prefix__.1000768a8.c`, `-_DLWEDNSClientSubnet_supportsType__.100076800.c`, `-_DLWEDNSClientSubnet_dataByApplyingToDNSMessage_type__.1001bf5b8.c`, `-_DLWDNSServer_ECS_.1000786c4.c`, `-_DLWDNSBaseSocket_writeDNSData_type__.1001bfef8.c`, `-_DLWDNSQuery_writeTo_type__.1000d9be4.c`.
