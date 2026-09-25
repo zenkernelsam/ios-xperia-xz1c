@@ -112,31 +112,68 @@ fn obfs_param_get(srv: &Server, key: &str) -> String {
         .unwrap_or_default()
 }
 
-/// `-[DLWServer HTTP2Path]` — plugin `mode=grpc` rides `/{serviceName}/Tun`
-/// (empty service → `//Tun`); plugin http2 takes `pluginParam.path`;
-/// non-plugin takes the server `path`. Empty → `/`; a leading `/` is forced
-/// and a `|suffix` tail is stripped.
+/// `-[DLWServer HTTP2Path]` — plugin `mode=grpc` and non-plugin `obfs=grpc`
+/// both take the service-name shape (`/{name}/Tun`, empty/`/` → `//Tun`);
+/// plugin reads `pluginParam["serviceName"]`, non-plugin reuses `path`.
+/// A name already starting `/` is a literal path: a `|tail` in its last
+/// segment is cut and the rest is used as-is. Other modes (plugin `path`,
+/// server `path`) go through `escapedURLPath` verbatim — no `/` forcing,
+/// no `|` strip. Empty → `/`.
 fn request_path(srv: &Server) -> String {
-    if srv.plugin_param_get("mode").as_deref() == Some("grpc") {
-        let svc = srv.plugin_param_get("serviceName").unwrap_or_default();
-        return format!("/{svc}/Tun");
+    let plugin_grpc = srv.plugin_param_get("mode").as_deref() == Some("grpc");
+    if plugin_grpc || srv.obfs == "grpc" {
+        let name = if plugin_grpc {
+            srv.plugin_param_get("serviceName").unwrap_or_default()
+        } else {
+            srv.path.clone()
+        };
+        return service_path(&name);
     }
-    let raw = if srv.plugin_param_get("mode").as_deref() == Some("http2") {
+    let raw = if srv.plugin_param_get("mode").is_some() {
         srv.plugin_param_get("path").unwrap_or_default()
     } else {
         srv.path.clone()
     };
-    let mut path = raw;
-    if let Some(i) = path.find('|') {
-        path.truncate(i);
+    if raw.is_empty() {
+        "/".to_string()
+    } else {
+        escape_path(&raw)
     }
-    if path.is_empty() {
-        return "/".to_string();
+}
+
+/// The `LABEL_5` arm of `HTTP2Path` — service-name → `:path`.
+fn service_path(name: &str) -> String {
+    if name.is_empty() || name == "/" {
+        return "//Tun".into();
     }
-    if !path.starts_with('/') {
-        path.insert(0, '/');
+    if name.starts_with('/') {
+        let mut s = name;
+        if let Some(seg) = s.rfind('/') {
+            if let Some(rel) = s[seg..].find('|') {
+                s = &s[..seg + rel];
+            }
+        }
+        return escape_path(s);
     }
-    path
+    format!("/{}/Tun", escape_path(name))
+}
+
+/// `-[NSString escapedURLPath]` — percent-encode every byte outside Apple's
+/// `URLPathAllowedCharacterSet` bitmap (`kURLPathAllowedCharacters`):
+/// alphanumerics plus `!$&'()*+,-./:=@_~`. `;` is deliberately absent —
+/// CoreFoundation keeps it out of the path bitmap so it is always encoded.
+/// UTF-8 bytes percent-encode individually, uppercase hex.
+fn escape_path(s: &str) -> String {
+    const EXTRA: &[u8] = b"!$&'()*+,-./:=@_~";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || EXTRA.contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// `buildCachedHeaders:` — the request block every stream re-submits. Order
@@ -1357,13 +1394,14 @@ mod tests {
     fn h2_request_fields_are_put_over_https() {
         let mut s = node("Vmess");
         s.obfs = "h2".into();
-        s.path = "tun|junk".into();
+        s.path = "/tun|junk".into();
         let f = fields_map(&s);
         let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(get(":method").as_deref(), Some("PUT"));
         assert_eq!(get(":scheme").as_deref(), Some("https"));
-        // `HTTP2Path` — leading `/` forced, `|suffix` stripped.
-        assert_eq!(get(":path").as_deref(), Some("/tun"));
+        // `HTTP2Path` plain-path arm — `escapedURLPath` verbatim: `|` is not
+        // stripped, it percent-encodes; no `/` is forced.
+        assert_eq!(get(":path").as_deref(), Some("/tun%7Cjunk"));
         // `HTTP2Authority` — h2 defaults obfsHost to www.example.com.
         assert_eq!(get(":authority").as_deref(), Some("www.example.com"));
         assert_eq!(get("accept-encoding").as_deref(), Some("identity"));
@@ -1398,11 +1436,36 @@ mod tests {
         assert_eq!(request_path(&s), "/S/Tun");
         s.plugin_param = r#"{"mode":"grpc"}"#.into();
         s.plugin = "v2ray-plugin".into();
-        // Plugin wins on host; empty service name keeps the `//Tun` shape.
+        // Empty service name keeps the `//Tun` shape.
         assert_eq!(request_path(&s), "//Tun");
         s.plugin = String::new();
         s.obfs_param = String::new();
         assert_eq!(authority(&s), "peer.example");
+    }
+
+    /// `HTTP2Path` — `obfs=grpc` without a plugin treats `path` as the
+    /// service name: bare → `/{name}/Tun`, empty/`/` → `//Tun`,
+    /// `/`-prefixed → literal path with a `|tail` cut in the last segment.
+    /// Every result is `escapedURLPath`-encoded.
+    #[test]
+    fn grpc_path_uses_service_name_semantics() {
+        let mut s = node("Vmess");
+        s.obfs = "grpc".into();
+        assert_eq!(request_path(&s), "//Tun");
+        s.path = "svc".into();
+        assert_eq!(request_path(&s), "/svc/Tun");
+        s.path = "svc name".into();
+        assert_eq!(request_path(&s), "/svc%20name/Tun");
+        s.path = "/pkg.Svc/Stream|junk".into();
+        assert_eq!(request_path(&s), "/pkg.Svc/Stream");
+        // `|` outside the last segment survives the strip, then encodes.
+        s.path = "/a|b/c".into();
+        assert_eq!(request_path(&s), "/a%7Cb/c");
+        // The non-grpc path arm takes the value verbatim — escaped, never
+        // `/`-forced, never `|`-stripped.
+        s.obfs = "h2".into();
+        s.path = "raw|keep".into();
+        assert_eq!(request_path(&s), "raw%7Ckeep");
     }
 
     #[test]

@@ -433,6 +433,15 @@ fn parse_server(v: &str) -> Server {
         };
         match k.trim() {
             "version" | "proto" => s.version = v.trim().parse().unwrap_or(0),
+            // `parseProxyWithName:value:` stores the cipher under `method`;
+            // `always-use-connect` rewrites it to `connect`, which the HTTP
+            // backend reads as its mode switch.
+            "method" => s.method = v.trim().to_string(),
+            "always-use-connect" | "always_use_connect" => {
+                if matches!(v.trim(), "1" | "true") {
+                    s.method = "connect".to_string();
+                }
+            }
             "obfs" => s.obfs = v.trim().to_string(),
             "mode" => s.mode = v.trim().to_string(),
             "udp" => s.udp = v.trim().parse().unwrap_or(0),
@@ -541,6 +550,16 @@ mod tests {
         assert!(c.servers[0].forward);
         assert_eq!(c.servers[0].method, "");
         let _ = fs::remove_file(p);
+    }
+
+    /// `always-use-connect` rewrites `method` to `connect`, the switch the
+    /// HTTP backend reads; a plain `method=` value carries through.
+    #[test]
+    fn method_options_land_on_the_server() {
+        let c = parse("server=HTTP,h,80,,,always-use-connect=true\n").unwrap();
+        assert_eq!(c.servers[0].method, "connect");
+        let c = parse("server=SS,h,443,pw,method=aes-256-gcm\n").unwrap();
+        assert_eq!(c.servers[0].method, "aes-256-gcm");
     }
 
     #[test]
