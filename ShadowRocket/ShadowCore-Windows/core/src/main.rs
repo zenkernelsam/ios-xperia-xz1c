@@ -299,18 +299,25 @@ fn main() {
                     )
                     // `-[DLWDNSRulePolicy server]` — the `proxy=` DNS
                     // policy's hop list per named server, `chain` resolved
-                    // ahead so the DobSocket build is a lookup.
-                    .with_proxy_paths(
-                        cfg.servers
-                            .iter()
-                            .filter(|s| !s.title.is_empty())
-                            .filter_map(|s| {
-                                cfg.chain_path(s, rules.as_ref()).ok().map(|hops| {
-                                    (s.title.clone(), hops.into_iter().cloned().collect())
+                    // ahead so the DobSocket build is a lookup. The
+                    // built-in `PROXY` policy names the running node.
+                    .with_proxy_paths({
+                        let mut paths: std::collections::HashMap<String, Vec<backend::Server>> =
+                            cfg.servers
+                                .iter()
+                                .filter(|s| !s.title.is_empty())
+                                .filter_map(|s| {
+                                    cfg.chain_path(s, rules.as_ref()).ok().map(|hops| {
+                                        (s.title.clone(), hops.into_iter().cloned().collect())
+                                    })
                                 })
-                            })
-                            .collect(),
-                    )
+                                .collect();
+                        if let Ok(hops) = cfg.chain_path(&srv, rules.as_ref()) {
+                            paths
+                                .insert("PROXY".to_string(), hops.into_iter().cloned().collect());
+                        }
+                        paths
+                    })
                     // The shared `DLWRuleManager` — `resolve:`'s
                     // `lookupAddrressWithDomain:` consult.
                     .with_rules(rules.clone());

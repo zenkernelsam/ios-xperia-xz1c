@@ -2173,10 +2173,21 @@ impl Resolver {
     fn dial_via_proxy(&mut self, server: &DnsServer) -> io::Result<Pooled> {
         let policy = server.proxy().unwrap_or_default().to_string();
         let (name, _) = self.rules_ref().resolve_policy(&policy);
-        let hops = self
-            .proxy_paths
-            .get(&name)
-            .ok_or_else(|| io::Error::other("proxy unavailable"))?;
+        // `serverWithName:` material — a named hop list `Config::chain_path`
+        // produced; the built-in `DIRECT` policy resolves to the direct
+        // server, whose backend with the forced preTLS wrap is the plain
+        // DoT wire the same `Pooled::Dob` arm speaks.
+        let direct = crate::backend::Server {
+            kind: "direct".into(),
+            host: server.host.clone(),
+            port: server.port,
+            ..crate::backend::Server::default()
+        };
+        let hops: &[crate::backend::Server] = match self.proxy_paths.get(&name) {
+            Some(hops) => hops,
+            None if name.eq_ignore_ascii_case("DIRECT") => std::slice::from_ref(&direct),
+            None => return Err(io::Error::other("proxy unavailable")),
+        };
         let reg = crate::backend::Registry::builtin();
         let refs: Vec<&crate::backend::Server> = hops.iter().collect();
         // `backendWithServer:delegate:depth:` — the recursive hop build.
@@ -6749,5 +6760,57 @@ mod tests {
         // dial contract — not the proxy's.
         let (host, port) = reached.join().unwrap();
         assert_eq!((host.as_str(), port), ("127.0.0.1", dot_port));
+    }
+
+    /// `initWithPolicy:`'s built-in `DIRECT` resolves to the direct server
+    /// — the DobSocket still wraps it (`isPreTLSBackendRequired` is not
+    /// conditional), so the wire is the plain DoT `Pooled::Dob` speaks.
+    #[test]
+    fn a_proxy_direct_policy_is_the_plain_dot_wire() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let dot_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dot_port = dot_l.local_addr().unwrap().port();
+        let responder = std::thread::spawn(move || {
+            let cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        CertificateDer::from(crate::doq::tests::pem_der(
+                            crate::doq::tests::LEAF_PEM,
+                        )),
+                        CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::CA_PEM)),
+                    ],
+                    PrivateKeyDer::try_from(crate::doq::tests::pem_der(crate::doq::tests::KEY_PEM))
+                        .expect("key"),
+                )
+                .expect("tls cfg");
+            let (sock, _) = dot_l.accept().unwrap();
+            let conn = rustls::ServerConnection::new(Arc::new(cfg)).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, sock);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock).unwrap();
+            }
+            let mut len = [0u8; 2];
+            tls.read_exact(&mut len).unwrap();
+            let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
+            tls.read_exact(&mut q).unwrap();
+            tls.write_all(&len).unwrap();
+            tls.write_all(&q).unwrap();
+            tls.flush().unwrap();
+        });
+        let server = DnsServer::parse(&format!(
+            "tls://127.0.0.1:{dot_port}#proxy=DIRECT&skip-cert-verify"
+        ))
+        .expect("dns server");
+        let mut r = resolver("127.0.0.1:1".parse().unwrap());
+        let mut pooled = r.dial_pooled(&server).expect("the direct proxy dial");
+        let query = dns::query(9, "direct.test", dns::TYPE_A).expect("query");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let out = run_pooled(&mut pooled, &server, &query, r.timeout, 0, deadline)
+            .expect("the framed exchange");
+        assert_eq!(out, query);
+        drop(pooled);
+        responder.join().unwrap();
     }
 }
