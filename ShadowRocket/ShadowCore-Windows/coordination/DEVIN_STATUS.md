@@ -2037,3 +2037,15 @@ unresolvable policy does not gate; the type-3 re-dispatch is gated too
 **Tests:** 4 `update_interface` legs (default face, `ipv6` opt-in narrowing, `ipv6-only-if-no-ipv4-dns` with `dns4==0`, probe rekey) + `network_path` smoke leg.
 
 **Verification:** `cargo test` — **999 passed / 0 failed / 146 ignored** (exit 0). `cargo fmt` clean.
+
+## A59 — clone `resolve:options:` — `[Host]` consult, option bits `0x02`/`0x08`, cache reprieve — DONE (`0f72b917`)
+
+**Evidence:** `-_DLWDNSTunnel_resolve_options_callbackQueue_block__.1000e0fbc.c` (cache arm, `lookupAddrressWithDomain:` arms, `supportsIPv6 & (a4>>1) | preferIPv6`), `queryWithHost:servers:` (`v10<0 && !count → ["system"]`; `0x08 → supportsIP4P/supportsIPv6`; `v10&0x18` proxyDNSServers fan-out keeping needsResolve under `0x08`-only; exhausted → `sendDNSQuery:server:` `"system"` under `0x10`, `""`/nil = type-0 under `0x08`), `sendDNSQuery:servers:` (empty list → no writes → empty completion), `resultForDomain:expired:stale:` (`setExpire:now+2` reprieve, `a4==NULL → removeObjectForKey:` evict, stale window under `a5`), `DLWHostRecord queryCacheKeyForHost:/hasAssignedDNSServers/queryValue`.
+
+**Cloned (`core/src/dns_tunnel.rs`, `rules.rs`, `main.rs`):**
+- `Resolver::with_rules(Arc<Rules>)` — the shared `DLWRuleManager`; `resolve:`/`resolve_auto` consult `lookupAddrressWithDomain:` between cache miss and `queryWithHost:` (`host_record_arm`, `consult_hosts` flag — `queryWithHost` entries never re-enter).
+- isPtr → substitute domain under `queryCacheKeyForHost:`; isIP → synthesized ip4+ip6 result; isScript → nil completion; isServer → asked name to the record's list; bare value → `queryWithHost:server:`.
+- `want_ipv6` (`0x02`), `v6_gated` (`0x08`) on `ResolveOptions`; `0x18` fan-out corrected (`v6_gated || proxy`, needsResolve skipped only under `0x10`, `0x08`-only fallback = type-0); `0x80` inside `queryWithHost:` supplies `["system"]`; `Some(&[])` → `Ok(empty)` (two resolve_auto legs corrected to the binary's empty-completion).
+- `resultForDomain` — expired hit reprieved `expire = now + 2`.
+
+**Tests:** 7 new legs (host ip/ptr/server/script arms, `0x08` fan-out + needsResolve-kept + type-0 fallback, 2s reprieve). `cargo test`: **1006 passed / 0 failed / 146 ignored** (exit 0).
