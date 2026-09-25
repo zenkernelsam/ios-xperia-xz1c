@@ -38,7 +38,7 @@
 //!   back through `DLWAnyTLSPacketParser`'s `[len:2][payload]` records.
 
 use crate::backend::Backend;
-use crate::io_util::Stream;
+use crate::io_util::{Stream, TcpStreamBox};
 use crate::socks::encode_addr_parts;
 use crate::tls;
 use std::collections::VecDeque;
@@ -652,15 +652,27 @@ impl AnyTls {
     /// TCP -> TLS -> `sendPasswordFrame` — the session bootstrap from
     /// `tcpSocket:didConnectToHost:port:`.
     fn session(&self) -> io::Result<Box<dyn Stream>> {
-        let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
-        tcp.set_nodelay(true).ok();
-        let sni = if self.srv.sni.is_empty() {
-            self.srv.host.clone()
-        } else {
-            self.srv.sni.clone()
+        self.session_over(None)
+    }
+
+    /// `session` over an already-open transport — a chained exit's pipe
+    /// arrives with TLS already spoken by the forward link's wrap, so the
+    /// password frame goes straight onto it.
+    fn session_over(&self, over: Option<Box<dyn Stream>>) -> io::Result<Box<dyn Stream>> {
+        let mut tls = match over {
+            Some(t) => t,
+            None => {
+                let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+                tcp.set_nodelay(true).ok();
+                let sni = if self.srv.sni.is_empty() {
+                    self.srv.host.clone()
+                } else {
+                    self.srv.sni.clone()
+                };
+                let roots = Arc::new(tls::pinned_roots(&self.srv.cert)?);
+                Box::new(tls::connect_over(Box::new(TcpStreamBox(tcp)), &sni, roots)?)
+            }
         };
-        let roots = Arc::new(tls::pinned_roots(&self.srv.cert)?);
-        let mut tls = tls::connect(tcp, &sni, roots)?;
 
         // `sha256(password)[32] || padLen:2BE || zeros[padLen]`, padLen
         // being the scheme[0] roll (30-30 with the compiled-in scheme).
@@ -673,7 +685,7 @@ impl AnyTls {
         pw.resize(pw.len() + pad, 0);
         tls.write_all(&pw)?;
         tls.flush()?;
-        Ok(Box::new(tls))
+        Ok(tls)
     }
 }
 
@@ -696,6 +708,25 @@ impl Backend for AnyTls {
         let head = encode_addr_parts(host, port)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let s = self.session()?;
+        s.set_nonblocking(true)?;
+        Ok(Box::new(AnyTlsStream {
+            core: Arc::new(Mutex::new(Session::new(s, head))),
+            fin_sent: false,
+        }))
+    }
+
+    /// The chain leg — the forward hop's pipe (TLS already on it via the
+    /// wrap) carries the password frame, then the session protocol.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        let (host, port) = target.rsplit_once(':').ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "target must be host:port")
+        })?;
+        let port: u16 = port
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
+        let head = encode_addr_parts(host, port)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let s = self.session_over(Some(transport))?;
         s.set_nonblocking(true)?;
         Ok(Box::new(AnyTlsStream {
             core: Arc::new(Mutex::new(Session::new(s, head))),

@@ -27,7 +27,7 @@ use std::net::{TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{Backend, Datagrams, Server};
-use crate::io_util::Stream;
+use crate::io_util::{Stream, TcpStreamBox};
 use crate::socks::{decode_addr, encode_addr, encode_addr_parts};
 use crate::ssr::{cipher, hmac_sha1, obfs, proto, ServerInfo};
 
@@ -76,50 +76,14 @@ impl Backend for Ssr {
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
         let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
         tcp.set_nodelay(true).ok();
-        let mut enc = cipher::Encryptor::new(&self.srv.method, self.srv.password.as_bytes())
-            .map_err(invalid)?;
-        let dec = cipher::Decryptor::new(&self.srv.method, self.srv.password.as_bytes())
-            .map_err(invalid)?;
-        let info = server_info(&self.srv, enc.iv());
-        let mut proto = proto::new_protocol(&self.srv.proto, &info).map_err(invalid)?;
-        let mut obfs = obfs::new_obfs(&self.srv.obfs, &info).map_err(invalid)?;
+        self.dial_inner(Box::new(TcpStreamBox(tcp)), target)
+    }
 
-        // `backendHandshake`: head = addr [+ verify_sha1 OTA tag] through
-        // encryptBuffer. Pending proxy data (bytes the client wrote before
-        // connect finished) would append here; our Stream contract delivers
-        // them as ordinary writes — a distinct pre_encrypt call, which the
-        // wire format tolerates the same way the original tolerates an empty
-        // pending buffer.
-        let mut head = encode_addr(target).map_err(invalid)?;
-        if self.srv.proto.eq_ignore_ascii_case("verify_sha1") {
-            let mut hmkey = Vec::with_capacity(enc.iv().len() + info.key.len());
-            hmkey.extend_from_slice(enc.iv());
-            hmkey.extend_from_slice(&info.key);
-            let tag = hmac_sha1(&hmkey, &head);
-            head.extend_from_slice(&tag[..10]);
-        }
-        let mut wire = proto.pre_encrypt(&head).map_err(invalid)?;
-        wire = enc.encrypt(&wire).map_err(invalid)?;
-        wire = obfs.encode(&wire).map_err(invalid)?;
-        (&tcp).write_all(&wire)?;
-
-        let shared = Arc::new(Mutex::new(SsrShared { proto, obfs }));
-        Ok(Box::new(SsrStream {
-            tcp,
-            w: Arc::new(Mutex::new(SsrWrite {
-                shared: shared.clone(),
-                enc,
-                out: Vec::new(),
-                out_off: 0,
-            })),
-            r: Arc::new(Mutex::new(SsrRead {
-                shared,
-                dec,
-                wire: Vec::new(),
-                plain: Vec::new(),
-                off: 0,
-            })),
-        }))
+    /// The chain leg — SSR has no TLS stage of its own (its `obfs` are
+    /// stream-level disguises), so the same head+pipeline rides the
+    /// forward hop's pipe.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(transport, target)
     }
 
     fn udp_capable(&self) -> bool {
@@ -150,6 +114,56 @@ impl Backend for Ssr {
             enc,
             dec,
             head,
+        }))
+    }
+}
+
+impl Ssr {
+    fn dial_inner(&self, io: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        let mut enc = cipher::Encryptor::new(&self.srv.method, self.srv.password.as_bytes())
+            .map_err(invalid)?;
+        let dec = cipher::Decryptor::new(&self.srv.method, self.srv.password.as_bytes())
+            .map_err(invalid)?;
+        let info = server_info(&self.srv, enc.iv());
+        let mut proto = proto::new_protocol(&self.srv.proto, &info).map_err(invalid)?;
+        let mut obfs = obfs::new_obfs(&self.srv.obfs, &info).map_err(invalid)?;
+
+        // `backendHandshake`: head = addr [+ verify_sha1 OTA tag] through
+        // encryptBuffer. Pending proxy data (bytes the client wrote before
+        // connect finished) would append here; our Stream contract delivers
+        // them as ordinary writes — a distinct pre_encrypt call, which the
+        // wire format tolerates the same way the original tolerates an empty
+        // pending buffer.
+        let mut head = encode_addr(target).map_err(invalid)?;
+        if self.srv.proto.eq_ignore_ascii_case("verify_sha1") {
+            let mut hmkey = Vec::with_capacity(enc.iv().len() + info.key.len());
+            hmkey.extend_from_slice(enc.iv());
+            hmkey.extend_from_slice(&info.key);
+            let tag = hmac_sha1(&hmkey, &head);
+            head.extend_from_slice(&tag[..10]);
+        }
+        let mut wire = proto.pre_encrypt(&head).map_err(invalid)?;
+        wire = enc.encrypt(&wire).map_err(invalid)?;
+        wire = obfs.encode(&wire).map_err(invalid)?;
+        let mut io = io;
+        io.write_all(&wire)?;
+
+        let shared = Arc::new(Mutex::new(SsrShared { proto, obfs }));
+        Ok(Box::new(SsrStream {
+            io: Arc::new(Mutex::new(io)),
+            w: Arc::new(Mutex::new(SsrWrite {
+                shared: shared.clone(),
+                enc,
+                out: Vec::new(),
+                out_off: 0,
+            })),
+            r: Arc::new(Mutex::new(SsrRead {
+                shared,
+                dec,
+                wire: Vec::new(),
+                plain: Vec::new(),
+                off: 0,
+            })),
         }))
     }
 }
@@ -284,7 +298,7 @@ fn decrypt_buf<W: Write + ?Sized>(
 }
 
 pub struct SsrStream {
-    tcp: TcpStream,
+    io: Arc<Mutex<Box<dyn Stream>>>,
     w: Arc<Mutex<SsrWrite>>,
     r: Arc<Mutex<SsrRead>>,
 }
@@ -309,7 +323,8 @@ impl Read for SsrStream {
                 return Ok(n);
             }
             if r.wire.is_empty() {
-                match (&self.tcp).read(out) {
+                let mut io = self.io.lock().expect("ssr transport");
+                match io.read(out) {
                     Ok(0) => return Ok(0),
                     Ok(n) => {
                         r.wire.extend_from_slice(&out[..n]);
@@ -324,7 +339,8 @@ impl Read for SsrStream {
             // only when everything consumed produced no plaintext.
             {
                 let mut w = self.w.lock().expect("ssr write side");
-                decrypt_buf(&mut r, &mut w, &mut &self.tcp)?;
+                let mut io = self.io.lock().expect("ssr transport");
+                decrypt_buf(&mut r, &mut w, &mut **io)?;
             }
         }
     }
@@ -337,39 +353,42 @@ impl Write for SsrStream {
         }
         let mut guard = self.w.lock().expect("ssr write side");
         let w: &mut SsrWrite = &mut guard;
+        let mut io = self.io.lock().expect("ssr transport");
         if !w.out.is_empty() {
-            write_pending(&mut &self.tcp, &mut w.out, &mut w.out_off)?;
+            write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
             if !w.out.is_empty() {
                 return Ok(0);
             }
         }
         encrypt_buf(w, buf)?;
-        write_pending(&mut &self.tcp, &mut w.out, &mut w.out_off)?;
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         let mut guard = self.w.lock().expect("ssr write side");
         let w: &mut SsrWrite = &mut guard;
-        write_pending(&mut &self.tcp, &mut w.out, &mut w.out_off)
+        let mut io = self.io.lock().expect("ssr transport");
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)
     }
 }
 
 impl Stream for SsrStream {
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        let inner = self.io.lock().expect("ssr transport").dup()?;
         Ok(Box::new(SsrStream {
-            tcp: self.tcp.try_clone()?,
+            io: Arc::new(Mutex::new(inner)),
             w: Arc::clone(&self.w),
             r: Arc::clone(&self.r),
         }))
     }
 
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
-        self.tcp.set_nonblocking(on)
+        self.io.lock().expect("ssr transport").set_nonblocking(on)
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
-        Some(crate::poller::socket(&self.tcp))
+        self.io.lock().expect("ssr transport").poll_socket()
     }
 
     fn wants_write(&self) -> bool {
@@ -382,11 +401,12 @@ impl Stream for SsrStream {
     fn shutdown_write(&self) -> io::Result<()> {
         let mut guard = self.w.lock().expect("ssr write side");
         let w: &mut SsrWrite = &mut guard;
-        write_pending(&mut &self.tcp, &mut w.out, &mut w.out_off)?;
+        let mut io = self.io.lock().expect("ssr transport");
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
         if !w.out.is_empty() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.tcp.shutdown(std::net::Shutdown::Write)
+        io.shutdown_write()
     }
 }
 

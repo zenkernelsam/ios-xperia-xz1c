@@ -21,6 +21,12 @@ impl Backend for Direct {
         Ok(Box::new(TcpStreamBox(stream)))
     }
 
+    /// A `direct` node emits no handshake — the forward hop's pipe is the
+    /// connection as-is.
+    fn dial_over(&self, transport: Box<dyn Stream>, _target: &str) -> io::Result<Box<dyn Stream>> {
+        Ok(transport)
+    }
+
     fn udp_capable(&self) -> bool {
         true
     }

@@ -54,7 +54,7 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{Backend, Server};
-use crate::io_util::Stream;
+use crate::io_util::{Stream, TcpStreamBox};
 use crate::ssr::{base64_decode, rand_bytes};
 use md5::{Digest, Md5};
 
@@ -188,7 +188,7 @@ enum St {
 
 /// Write half — `backendWriteData:` plus the CONNECT `backendHandshake`.
 struct GfwWrite {
-    tcp: TcpStream,
+    tcp: Box<dyn Stream>,
     key: [u8; 24],
     iv: [u8; 16],
     /// `doHTTPHandshake` target — the request line's `http://host[:port]`.
@@ -263,7 +263,7 @@ impl GfwWrite {
 
 /// Read half — `backendReadData:state:`'s parser.
 struct GfwRead {
-    tcp: TcpStream,
+    tcp: Box<dyn Stream>,
     key: [u8; 24],
     /// decryptor's IV field — reloaded from the wire twice per packet.
     dec_iv: [u8; 16],
@@ -409,7 +409,7 @@ impl GfwRead {
 pub struct GfwStream {
     w: Arc<Mutex<GfwWrite>>,
     r: Arc<Mutex<GfwRead>>,
-    tcp: TcpStream,
+    io: Box<dyn Stream>,
 }
 
 impl Stream for GfwStream {
@@ -417,17 +417,17 @@ impl Stream for GfwStream {
         Ok(Box::new(GfwStream {
             w: self.w.clone(),
             r: self.r.clone(),
-            tcp: self.tcp.try_clone()?,
+            io: self.io.dup()?,
         }))
     }
     fn shutdown_write(&self) -> io::Result<()> {
-        self.tcp.shutdown(std::net::Shutdown::Write)
+        self.io.shutdown_write()
     }
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
-        self.tcp.set_nonblocking(on)
+        self.io.set_nonblocking(on)
     }
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
-        Some(crate::poller::socket(&self.tcp))
+        self.io.poll_socket()
     }
 }
 
@@ -484,6 +484,20 @@ impl Backend for GfwPress {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+        tcp.set_nodelay(true).ok();
+        self.dial_inner(Box::new(TcpStreamBox(tcp)), target)
+    }
+
+    /// The chain leg — the emitted CONNECT packet and packet stream ride
+    /// the forward hop's pipe unchanged (gfw.press has no TLS stage).
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(transport, target)
+    }
+}
+
+impl GfwPress {
+    fn dial_inner(&self, tcp: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
         let (host, port_s) = target.rsplit_once(':').ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("bad target {target}"))
         })?;
@@ -495,8 +509,6 @@ impl Backend for GfwPress {
         let port: u16 = port_s.parse().map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("bad port {port_s}"))
         })?;
-        let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
-        tcp.set_nodelay(true).ok();
         let mut enc_iv = [0u8; 16];
         rand_bytes(&mut enc_iv);
         // `backendHandshake`: packet created (var0 = 0), flags cleared,
@@ -529,7 +541,7 @@ impl Backend for GfwPress {
         }));
         let mut stream = GfwStream {
             w: Arc::new(Mutex::new(GfwWrite {
-                tcp: tcp.try_clone()?,
+                tcp: tcp.dup()?,
                 key: self.key,
                 iv: enc_iv,
                 host,
@@ -538,16 +550,16 @@ impl Backend for GfwPress {
                 shared: shared.clone(),
             })),
             r: Arc::new(Mutex::new(GfwRead {
-                tcp: tcp.try_clone()?,
+                tcp: tcp.dup()?,
                 key: self.key,
                 dec_iv: [0u8; 16],
                 st: St::Header,
                 waiting: VecDeque::new(),
                 shared,
             })),
-            tcp,
+            io: tcp,
         };
-        stream.tcp.write_all(&buf)?;
+        stream.io.write_all(&buf)?;
         Ok(Box::new(stream))
     }
 }
@@ -583,7 +595,7 @@ mod tests {
     fn reader(key: [u8; 24]) -> GfwRead {
         let (a, _b) = sockpair();
         GfwRead {
-            tcp: a,
+            tcp: Box::new(TcpStreamBox(a)),
             key,
             dec_iv: [0u8; 16],
             st: St::Header,
@@ -615,7 +627,7 @@ mod tests {
         let iv = [7u8; 16];
         let (a, _b) = sockpair();
         let w = GfwWrite {
-            tcp: a,
+            tcp: Box::new(TcpStreamBox(a)),
             key: k,
             iv,
             host: "example.com".into(),
@@ -645,7 +657,7 @@ mod tests {
         let iv = [3u8; 16];
         let (a, _b) = sockpair();
         let mut w = GfwWrite {
-            tcp: a,
+            tcp: Box::new(TcpStreamBox(a)),
             key: k,
             iv,
             host: "example.com".into(),
@@ -667,7 +679,7 @@ mod tests {
         let k = key();
         let (a, _b) = sockpair();
         let mut w = GfwWrite {
-            tcp: a,
+            tcp: Box::new(TcpStreamBox(a)),
             key: k,
             iv: [9u8; 16],
             host: "h".into(),

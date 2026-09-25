@@ -520,6 +520,22 @@ impl Backend for Socks {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(None, target)
+    }
+
+    /// The chain leg — the greeting/request exchange rides the forward
+    /// hop's pipe (an SSocks5 exit arrives already TLS'd by the wrap).
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(Some(transport), target)
+    }
+}
+
+impl Socks {
+    fn dial_inner(
+        &self,
+        transport: Option<Box<dyn Stream>>,
+        target: &str,
+    ) -> io::Result<Box<dyn Stream>> {
         let (host, port) = target
             .rsplit_once(':')
             .ok_or_else(|| invalid("bad target"))?;
@@ -529,7 +545,10 @@ impl Backend for Socks {
             .unwrap_or(host);
         let port: u16 = port.parse().map_err(|_| invalid("bad port"))?;
         let addr = encode_addr_parts(host, port).map_err(|e| invalid(&e))?;
-        let mut s = self.connect()?;
+        let mut s = match transport {
+            Some(t) => t,
+            None => self.connect()?,
+        };
         let ctx = Ctx {
             user: self.user.clone(),
             password: self.password.clone(),

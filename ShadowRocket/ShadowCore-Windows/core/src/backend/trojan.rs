@@ -119,16 +119,31 @@ impl Trojan {
     /// flags select. The request head is written by the caller, so CONNECT
     /// and UDP ASSOCIATE share this path.
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
-        let stream = TcpStream::connect((self.host.as_str(), self.port))?;
-        stream.set_nodelay(true).ok();
-        // Over TLS the handshake is completed during dial, so the poll loop
-        // only ever sees a session that is ready to carry records.
-        let base: Box<dyn Stream> = match &self.tls {
-            Some((sni, cert)) => {
-                let roots = Arc::new(tls::pinned_roots(cert)?);
-                Box::new(tls::connect(stream, sni, roots)?)
+        self.connect_over(None)
+    }
+
+    /// `connect` with the transport already open — `dial_over`'s chained
+    /// form, where the forward hop's stream replaces the node's TCP dial.
+    fn connect_over(&self, transport: Option<Box<dyn Stream>>) -> io::Result<Box<dyn Stream>> {
+        let chained = transport.is_some();
+        let stream: Box<dyn Stream> = match transport {
+            Some(t) => t,
+            None => {
+                let stream = TcpStream::connect((self.host.as_str(), self.port))?;
+                stream.set_nodelay(true).ok();
+                Box::new(TcpStreamBox(stream))
             }
-            None => Box::new(TcpStreamBox(stream)),
+        };
+        // Over TLS the handshake is completed during dial, so the poll loop
+        // only ever sees a session that is ready to carry records. A chained
+        // pipe already carries the wrap's TLS — `needsTLSWrapBackend` moved
+        // it into the forward link — so the stage must not run twice.
+        let base: Box<dyn Stream> = match &self.tls {
+            Some((sni, cert)) if !chained => {
+                let roots = Arc::new(tls::pinned_roots(cert)?);
+                Box::new(tls::connect_over(stream, sni, roots)?)
+            }
+            _ => stream,
         };
         match self.srv.obfs.as_str() {
             "" => Ok(base),
@@ -146,6 +161,23 @@ impl Trojan {
                 Ok(Box::new(obfs::SeedStream::new(tail, io)))
             }
         }
+    }
+
+    /// `dial`'s body with the node transport parameterised — `dial_over`
+    /// hands in the forward hop's pipe instead of a fresh TCP connect.
+    fn dial_inner(
+        &self,
+        transport: Option<Box<dyn Stream>>,
+        target: &str,
+    ) -> io::Result<Box<dyn Stream>> {
+        let head = request_head(&self.password, CMD_CONNECT, target)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // The head goes first, and the relay's first write of payload follows
+        // it on the same stream, which is exactly the wire layout.
+        let mut out = self.connect_over(transport)?;
+        out.write_all(&head)?;
+        out.flush()?;
+        Ok(out)
     }
 }
 
@@ -301,14 +333,13 @@ impl Backend for Trojan {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        let head = request_head(&self.password, CMD_CONNECT, target)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        // The head goes first, and the relay's first write of payload follows
-        // it on the same stream, which is exactly the wire layout.
-        let mut out = self.connect()?;
-        out.write_all(&head)?;
-        out.flush()?;
-        Ok(out)
+        self.dial_inner(None, target)
+    }
+
+    /// `-[DLWChainBackend]`'s second connect leg — the forward hop already
+    /// reached this node; the request head rides its stream.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(Some(transport), target)
     }
 
     fn udp_capable(&self) -> bool {

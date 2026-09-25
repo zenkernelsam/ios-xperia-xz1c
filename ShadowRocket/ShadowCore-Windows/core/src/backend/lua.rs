@@ -3448,6 +3448,24 @@ impl Backend for LuaBackend {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(None, target)
+    }
+
+    /// The chain leg — the script handshake rides the forward hop's pipe.
+    /// A server-side TLS (`tls`/`obfs=wss|ssl`) was already spoken by the
+    /// wrap; only a script-requested TLS (`SUPPORT.TLS`) still runs here,
+    /// matching `needsTLSWrapBackend`'s blind spot for script flags.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(Some(transport), target)
+    }
+}
+
+impl LuaBackend {
+    fn dial_inner(
+        &self,
+        over: Option<Box<dyn Stream>>,
+        target: &str,
+    ) -> io::Result<Box<dyn Stream>> {
         let (host, port) = target.rsplit_once(':').ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "target must be host:port")
         })?;
@@ -3469,8 +3487,15 @@ impl Backend for LuaBackend {
             scratch: Mutex::new(None),
         });
 
-        let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
-        tcp.set_nodelay(true).ok();
+        let chained = over.is_some();
+        let mut sock: Box<dyn Stream> = match over {
+            Some(t) => t,
+            None => {
+                let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+                tcp.set_nodelay(true).ok();
+                Box::new(TcpStreamBox(tcp))
+            }
+        };
 
         // on_flags under the lock; SUPPORT.TLS -> flags |= 0x10.
         {
@@ -3485,34 +3510,31 @@ impl Backend for LuaBackend {
         // own supportsBackendTLS — for a Lua-typed node that's `tls` or
         // obfs∈{quic,wss,ssl} (the type/plugin lists can't match).
         let server_tls = self.srv.tls || matches!(self.srv.obfs.as_str(), "quic" | "wss" | "ssl");
-        let mut sock: Box<dyn Stream> =
-            if ctx.flags.load(Ordering::Relaxed) & 0x10 != 0 || server_tls {
-                let sni = if self.srv.sni.is_empty() {
-                    self.srv.host.clone()
-                } else {
-                    self.srv.sni.clone()
-                };
-                if self.srv.allow_insecure {
-                    Box::new(tls::connect_with(
-                        tcp,
-                        &sni,
-                        Arc::new(rustls::RootCertStore::empty()),
-                        &[],
-                        true,
-                    )?)
-                } else {
-                    if self.srv.cert.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "lua: script requested TLS but server has no pinned cert (cert=)",
-                        ));
-                    }
-                    let roots = Arc::new(tls::pinned_roots(&self.srv.cert)?);
-                    Box::new(tls::connect(tcp, &sni, roots)?)
-                }
+        if ctx.flags.load(Ordering::Relaxed) & 0x10 != 0 || (server_tls && !chained) {
+            let sni = if self.srv.sni.is_empty() {
+                self.srv.host.clone()
             } else {
-                Box::new(TcpStreamBox(tcp))
+                self.srv.sni.clone()
             };
+            if self.srv.allow_insecure {
+                sock = Box::new(tls::connect_over_with(
+                    sock,
+                    &sni,
+                    Arc::new(rustls::RootCertStore::empty()),
+                    &[],
+                    true,
+                )?);
+            } else {
+                if self.srv.cert.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "lua: script requested TLS but server has no pinned cert (cert=)",
+                    ));
+                }
+                let roots = Arc::new(tls::pinned_roots(&self.srv.cert)?);
+                sock = Box::new(tls::connect_over(sock, &sni, roots)?);
+            }
+        }
 
         // backendHandshake — runs over the (possibly TLS-wrapped) socket.
         let ok = {

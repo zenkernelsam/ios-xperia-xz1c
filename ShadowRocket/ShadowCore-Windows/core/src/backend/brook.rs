@@ -204,6 +204,24 @@ impl Brook {
             }
         }
     }
+
+    /// The chained carrier — the forward hop's pipe is `Stream`-typed, so
+    /// every arm lands on `RecordStream`. A `wss` exit arrives with TLS
+    /// already spoken by the wrap; only its request wrap and the record
+    /// layer remain.
+    fn carrier_over(&self, over: Box<dyn Stream>) -> io::Result<RecordStream> {
+        let mut io = over;
+        let tail = match self.srv.obfs.as_str() {
+            "" => Vec::new(),
+            "ws" | "websocket" => Brook::obfs_handshake(&mut *io, &self.srv, false)?,
+            _ => Brook::obfs_handshake(&mut *io, &self.srv, true)?,
+        };
+        let mut stream = RecordStream::over(io, self.params())?;
+        if !tail.is_empty() {
+            stream.seed_read(&tail);
+        }
+        Ok(stream)
+    }
 }
 
 impl Backend for Brook {
@@ -228,6 +246,15 @@ impl Backend for Brook {
             }
         }
         Ok(carrier.into_stream())
+    }
+
+    /// The chain leg — the record-layer head rides the forward hop's pipe.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        let head = head(now(), &encode_addr(target).map_err(invalid)?, false);
+        let mut s = self.carrier_over(transport)?;
+        s.write_all(&head)?;
+        s.flush()?;
+        Ok(Box::new(s))
     }
 
     fn udp_capable(&self) -> bool {

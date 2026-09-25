@@ -326,64 +326,70 @@ impl Shadowsocks {
 
     /// The transport+obfs chain `backendConnectWithHost` builds — the
     /// flags table as a stream stack. TLS modes use the pinned roots the
-    /// rest of the backends keep.
-    fn open_obfs(&self) -> io::Result<Box<dyn Stream>> {
+    /// rest of the backends keep. `tls_ready` is the chain leg's flag: the
+    /// forward link's TLS wrap already secured the pipe, so the `ssl`/`wss`
+    /// arms apply only their non-TLS half.
+    fn open_obfs_over(&self, io: Box<dyn Stream>, tls_ready: bool) -> io::Result<Box<dyn Stream>> {
         let srv = &self.srv;
-        let tcp = TcpStream::connect((srv.host.as_str(), srv.port))?;
-        tcp.set_nodelay(true).ok();
-        let tls_io = |tcp: TcpStream| -> io::Result<Box<dyn Stream>> {
+        let tls_io = |io: Box<dyn Stream>| -> io::Result<Box<dyn Stream>> {
+            if tls_ready {
+                return Ok(io);
+            }
             let sni = if srv.sni.is_empty() {
                 srv.host.clone()
             } else {
                 srv.sni.clone()
             };
             let roots = Arc::new(tls::pinned_roots(&srv.cert)?);
-            Ok(Box::new(tls::connect(tcp, &sni, roots)?))
+            Ok(Box::new(tls::connect_over(io, &sni, roots)?))
         };
         match srv.obfs.as_str() {
-            "" => Ok(Box::new(TcpStreamBox(tcp))),
+            "" => Ok(io),
             // flag 4: first ciphertext rides as the GET body, then raw —
             // `backendWriteData` has no http branch.
-            "http" | "cdn" | "h1" => Ok(Box::new(super::obfs::HttpWrap::new(
-                Box::new(TcpStreamBox(tcp)),
-                srv,
-                false,
-                false,
-            ))),
+            "http" | "cdn" | "h1" => {
+                Ok(Box::new(super::obfs::HttpWrap::new(io, srv, false, false)))
+            }
             // flag 4|0x200: the bare upgrade request first, the handshake
             // buffer only after the response parses (flag 1) — the shared
             // blocking handshake.
             "httpupgrade" => {
-                let (io, tail) =
-                    super::obfs::handshake(Box::new(TcpStreamBox(tcp)), srv, false, false)?;
+                let (io, tail) = super::obfs::handshake(io, srv, false, false)?;
                 Ok(Box::new(super::obfs::SeedStream::new(tail, io)))
             }
             // flag 8: the wa_obfs_s TLS disguise — `randomHost` becomes
             // the server_name in the fake ClientHello.
             "tls" => Ok(Box::new(super::obfs::TlsObfs::new(
-                Box::new(TcpStreamBox(tcp)),
+                io,
                 super::obfs::random_host(srv),
             ))),
             // flag 0x20: real RFC6455 client frames over TCP.
             "websocket" | "ws" => {
                 let cfg = super::ws::Cfg::for_server(srv, false);
-                let io = super::ws::WsStream::over(Box::new(TcpStreamBox(tcp)), &cfg, None)?;
-                Ok(Box::new(io))
+                Ok(Box::new(super::ws::WsStream::over(io, &cfg, None)?))
             }
             // flag 0x80|0x20: the same frames inside a TLS session.
             "wss" => {
-                let io = tls_io(tcp)?;
+                let io = tls_io(io)?;
                 let cfg = super::ws::Cfg::for_server(srv, true);
-                let io = super::ws::WsStream::over(io, &cfg, None)?;
-                Ok(Box::new(io))
+                Ok(Box::new(super::ws::WsStream::over(io, &cfg, None)?))
             }
-            // flag 0x80: a plain TLS session, no obfs framing.
-            "ssl" => tls_io(tcp),
+            // flag 0x80: a plain TLS session, no obfs framing. `quic` as a
+            // chained exit lands here too — the wrap supplies the TLS pipe
+            // a datagram transport cannot ride inside.
+            "ssl" | "quic" => tls_io(io),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{other}: not one of the obfs transports Shadowsocks speaks"),
             )),
         }
+    }
+
+    fn open_obfs(&self) -> io::Result<Box<dyn Stream>> {
+        let srv = &self.srv;
+        let tcp = TcpStream::connect((srv.host.as_str(), srv.port))?;
+        tcp.set_nodelay(true).ok();
+        self.open_obfs_over(Box::new(TcpStreamBox(tcp)), false)
     }
 }
 
@@ -413,6 +419,24 @@ impl Backend for Shadowsocks {
         // layer over the disguise — `RecordStream` is `SsStream`'s sides
         // unchanged, only the socket differs.
         let io = self.open_obfs()?;
+        let mut stream = RecordStream::over(io, self.params())?;
+        stream.write_all(&header)?;
+        stream.flush()?;
+        Ok(Box::new(stream))
+    }
+
+    /// The chain leg — the forward hop's pipe already reaches this node and,
+    /// for a `needsTLSWrapBackend` exit (`ssl`/`wss`/`quic`/`tls=`), carries
+    /// the TLS session too. What remains is the record layer and any
+    /// non-TLS obfs arm.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        let header =
+            encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let io = if self.srv.obfs.is_empty() {
+            transport
+        } else {
+            self.open_obfs_over(transport, self.srv.needs_tls_wrap())?
+        };
         let mut stream = RecordStream::over(io, self.params())?;
         stream.write_all(&header)?;
         stream.flush()?;

@@ -125,6 +125,13 @@ fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
 /// the prologue.
 fn open_obfs(srv: &Server, head: &[u8]) -> io::Result<Box<dyn Stream>> {
     let io = open_socket(srv)?;
+    open_obfs_over(srv, io, head)
+}
+
+/// `open_obfs` over an already-open transport — `-[DLWChainBackend]`'s
+/// exit leg. The pipe already carries whatever TLS the chain wrap spoke;
+/// a `tls=` server's own `open_socket` TLS stage is skipped wholesale.
+fn open_obfs_over(srv: &Server, io: Box<dyn Stream>, head: &[u8]) -> io::Result<Box<dyn Stream>> {
     match srv.obfs.as_str() {
         // `quic` never reaches a wrap — `isSingleQuic` already swapped the
         // transport underneath, so the head writes like the plain arm.
@@ -613,6 +620,26 @@ impl Backend for Vmess {
         ))
     }
 
+    /// The chain leg — the forward hop's pipe already reaches this node and
+    /// carries whatever TLS the wrap spoke. Mux sessions stay un-chained
+    /// here (`forwardAllowingMux:`'s YES arm would pool them over the
+    /// forwarded pipe; a single plain conn is the bounded fold).
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        let (head, keys) = vmess::request_header(
+            &self.uuid,
+            target,
+            vmess::CMD_TCP,
+            now_secs(),
+            self.sec,
+            self.masked(),
+        )
+        .map_err(invalid)?;
+        let inner = open_obfs_over(&self.srv, transport, &head)?;
+        Ok(Box::new(
+            VmessStream::new(inner, keys, self.sec, self.masked(), false).map_err(invalid)?,
+        ))
+    }
+
     fn udp_capable(&self) -> bool {
         true
     }
@@ -745,6 +772,16 @@ impl Backend for Vless {
         let head =
             crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target).map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head)?;
+        Ok(Box::new(VlessStream::new(inner)))
+    }
+
+    /// The chain leg — VLESS head over the forward hop's pipe. An `xtls`
+    /// exit is `needsTLSWrapBackend`-exempt in the binary (its Vision
+    /// splice owns TLS); the plain head is the bounded fold here too.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        let head =
+            crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target).map_err(invalid)?;
+        let inner = open_obfs_over(&self.srv, transport, &head)?;
         Ok(Box::new(VlessStream::new(inner)))
     }
 

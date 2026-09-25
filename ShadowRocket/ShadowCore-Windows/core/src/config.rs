@@ -253,6 +253,34 @@ impl Config {
     ) -> bool {
         self.is_chain_missing(server, rules) && rules.close_if_proxy_chain_missing
     }
+
+    /// `forwardAllowingMux:` + `parseChain:` walked to the leaf — the hop
+    /// list a `DLWChainBackend` build consumes, `hops[0]` = exit node and
+    /// `hops[1..]` = forwards in order. A `chain` that fails to resolve at
+    /// any hop reports `Err`; the cap matches `backendWithServer:depth:`'s
+    /// `a5 >= 9` recursion limit.
+    pub fn chain_path<'a>(
+        &'a self,
+        server: &'a Server,
+        rules: &'a crate::rules::Rules,
+    ) -> Result<Vec<&'a Server>, String> {
+        let mut hops = vec![server];
+        let mut cursor = server;
+        while !cursor.chain.is_empty() {
+            if hops.len() >= crate::backend::MAX_DEPTH as usize {
+                return Err(format!(
+                    "chain depth exceeds the cap of {}",
+                    crate::backend::MAX_DEPTH
+                ));
+            }
+            let next = self
+                .parse_chain(cursor, rules)
+                .ok_or_else(|| format!("chain {:?} is missing", cursor.chain))?;
+            hops.push(next);
+            cursor = next;
+        }
+        Ok(hops)
+    }
 }
 
 /// Parse a config file, detecting the format.
@@ -556,6 +584,7 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
         // `xtls=1` — the `supportsMux` gate that keeps VLESS XTLS off the
         // mux socket.
         "xtls" => s.xtls = matches!(v.trim(), "1" | "true"),
+        "encryption" => s.encryption = v.trim().to_string(),
         // `plugin=kcptun` / `pluginParam={...}` — the plugin name and its
         // option dict (`supportsPluginMux`/`isSingleQuic` inputs).
         "plugin" => s.plugin = v.trim().to_string(),

@@ -164,18 +164,33 @@ impl Http2 {
     fn transport(&self) -> io::Result<Box<dyn Stream>> {
         let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
         tcp.set_nodelay(true).ok();
+        self.transport_over(Box::new(TcpStreamBox(tcp)), false)
+    }
+
+    /// `transport` over an already-open pipe — a chained exit arrives with
+    /// the wrap's TLS spoken, so `self.tls` must not run twice; the caller
+    /// passes `tls_ready` to drop the stage entirely.
+    fn transport_over(
+        &self,
+        over: Box<dyn Stream>,
+        tls_ready: bool,
+    ) -> io::Result<Box<dyn Stream>> {
         match &self.tls {
-            Some((sni, cert)) => {
+            Some((sni, cert)) if !tls_ready => {
                 let roots = Arc::new(tls::pinned_roots(cert)?);
-                let s = tls::connect_with(tcp, sni, roots, &[b"h2".to_vec()], false)?;
+                let s = tls::connect_over_with(over, sni, roots, &[b"h2".to_vec()], false)?;
                 Ok(Box::new(s))
             }
-            None => Ok(Box::new(TcpStreamBox(tcp))),
+            _ => Ok(over),
         }
     }
 
     fn session(&self, authority: &str) -> io::Result<h2::Session> {
         let io = self.transport()?;
+        self.session_over(io, authority)
+    }
+
+    fn session_over(&self, io: Box<dyn Stream>, authority: &str) -> io::Result<h2::Session> {
         let padding = self.srv.padding.then(|| padding_value());
         let ua = if self.trust_tunnel {
             TT_USER_AGENT
@@ -209,6 +224,22 @@ impl Backend for Http2 {
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
         let session = self.session(&authority(host, port))?;
+        session.set_nonblocking(true)?;
+        Ok(Box::new(H2Stream {
+            s: Arc::new(Mutex::new(session)),
+        }))
+    }
+
+    /// The chain leg — the forward hop's pipe carries the wrap's TLS, so
+    /// the h2 CONNECT session opens over it directly.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        let (host, port) = target.rsplit_once(':').ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "target must be host:port")
+        })?;
+        let port: u16 = port
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
+        let session = self.session_over(transport, &authority(host, port))?;
         session.set_nonblocking(true)?;
         Ok(Box::new(H2Stream {
             s: Arc::new(Mutex::new(session)),

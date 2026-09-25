@@ -36,7 +36,7 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{Backend, Datagrams, Server};
-use crate::io_util::Stream;
+use crate::io_util::{Stream, TcpStreamBox};
 use crate::socks::encode_addr_parts;
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -110,7 +110,7 @@ impl Response {
 
 /// TCP side — post-handshake the pipe is transparent.
 struct GostRead {
-    tcp: TcpStream,
+    tcp: Box<dyn Stream>,
     resp: Response,
     ready: bool,
     /// Payload that coalesced with the response tail but did not fit the
@@ -119,25 +119,25 @@ struct GostRead {
 }
 
 struct GostStream {
-    tcp: TcpStream,
+    io: Box<dyn Stream>,
     r: Arc<Mutex<GostRead>>,
 }
 
 impl Stream for GostStream {
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(GostStream {
-            tcp: self.tcp.try_clone()?,
+            io: self.io.dup()?,
             r: self.r.clone(),
         }))
     }
     fn shutdown_write(&self) -> io::Result<()> {
-        self.tcp.shutdown(std::net::Shutdown::Write)
+        self.io.shutdown_write()
     }
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
-        self.tcp.set_nonblocking(on)
+        self.io.set_nonblocking(on)
     }
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
-        Some(crate::poller::socket(&self.tcp))
+        self.io.poll_socket()
     }
 }
 
@@ -181,10 +181,10 @@ impl Read for GostStream {
 impl Write for GostStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // `backendWriteData:` is identity for TCP.
-        self.tcp.write(buf)
+        self.io.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.tcp.flush()
+        self.io.flush()
     }
 }
 
@@ -264,8 +264,41 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
 }
 
 impl Gost {
-    /// Connect + emit the handshake (`backendHandshake`).
+    /// Connect + emit the handshake (`backendHandshake`). The UDP
+    /// channel keeps a concrete `TcpStream` — it has no chained form.
     fn open(&self, target: &str, datagram: bool) -> io::Result<TcpStream> {
+        let mut tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+        tcp.set_nodelay(true).ok();
+        self.open_handshake(&mut tcp, target, datagram)?;
+        Ok(tcp)
+    }
+
+    /// `open` parameterised on the transport — `dial_over` hands in the
+    /// forward hop's pipe; the handshake bytes ride it verbatim.
+    fn open_over(
+        &self,
+        over: Option<Box<dyn Stream>>,
+        target: &str,
+        datagram: bool,
+    ) -> io::Result<Box<dyn Stream>> {
+        let mut io: Box<dyn Stream> = match over {
+            Some(t) => t,
+            None => {
+                let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+                tcp.set_nodelay(true).ok();
+                Box::new(TcpStreamBox(tcp))
+            }
+        };
+        self.open_handshake(&mut *io, target, datagram)?;
+        Ok(io)
+    }
+
+    fn open_handshake(
+        &self,
+        io: &mut (impl Read + Write + ?Sized),
+        target: &str,
+        datagram: bool,
+    ) -> io::Result<()> {
         let (host, port_s) = target.rsplit_once(':').ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("bad target {target}"))
         })?;
@@ -278,10 +311,8 @@ impl Gost {
         })?;
         let addr = encode_addr_parts(host, port)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
-        tcp.set_nodelay(true).ok();
-        tcp.write_all(&handshake(&self.srv, &addr, datagram))?;
-        Ok(tcp)
+        io.write_all(&handshake(&self.srv, &addr, datagram))?;
+        Ok(())
     }
 }
 
@@ -291,15 +322,31 @@ impl Backend for Gost {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        let tcp = self.open(target, false)?;
+        self.dial_inner(None, target)
+    }
+
+    /// The chain leg — the handshake request and transparent pipe ride
+    /// the forward hop's stream.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(Some(transport), target)
+    }
+}
+
+impl Gost {
+    fn dial_inner(
+        &self,
+        over: Option<Box<dyn Stream>>,
+        target: &str,
+    ) -> io::Result<Box<dyn Stream>> {
+        let io = self.open_over(over, target, false)?;
         Ok(Box::new(GostStream {
             r: Arc::new(Mutex::new(GostRead {
-                tcp: tcp.try_clone()?,
+                tcp: io.dup()?,
                 resp: Response { state: 0 },
                 ready: false,
                 pending: VecDeque::new(),
             })),
-            tcp,
+            io,
         }))
     }
 

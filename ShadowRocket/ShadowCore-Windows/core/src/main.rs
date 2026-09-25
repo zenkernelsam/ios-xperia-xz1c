@@ -199,8 +199,16 @@ fn main() {
             return;
         }
     }
-    let backend: Arc<dyn backend::Backend> = match backend::Registry::builtin().build_chain(&srv, 0)
-    {
+    // `forwardAllowingMux:` + `backendWithServer:delegate:depth:` — a
+    // resolved `chain` builds the nested `DLWChainBackend`; an unresolvable
+    // one (close switch off) falls back to the bare backend, the way a nil
+    // `forward` leaves the target backend unwrapped.
+    let registry = backend::Registry::builtin();
+    let backend = match rule_set.as_deref().map(|rules| cfg.chain_path(&srv, rules)) {
+        Some(Ok(hops)) if hops.len() > 1 => registry.build_named_chain(&hops, 0),
+        _ => registry.build_chain(&srv, 0),
+    };
+    let backend: Arc<dyn backend::Backend> = match backend {
         Ok(b) => Arc::from(b),
         Err(e) => {
             eprintln!("backend: {e}");

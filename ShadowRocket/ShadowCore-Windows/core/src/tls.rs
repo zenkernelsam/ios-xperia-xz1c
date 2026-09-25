@@ -5,7 +5,7 @@
 //! make the caller resend plaintext it already gave us, a half-close, and `dup`
 //! so the two copy directions can split the stream.
 
-use crate::io_util::Stream;
+use crate::io_util::{Stream, TcpStreamBox};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{self, Read, Write};
@@ -37,7 +37,17 @@ pub fn connect(
     server_name: &str,
     roots: Arc<RootCertStore>,
 ) -> io::Result<TlsStream> {
-    connect_with(sock, server_name, roots, &[], false)
+    connect_over(Box::new(TcpStreamBox(sock)), server_name, roots)
+}
+
+/// `connect` over an already-open transport — `-[DLWTLSBackend]`'s shape:
+/// the TLS session sits on whatever byte pipe the chain handed in.
+pub fn connect_over(
+    sock: Box<dyn Stream>,
+    server_name: &str,
+    roots: Arc<RootCertStore>,
+) -> io::Result<TlsStream> {
+    connect_over_with(sock, server_name, roots, &[], false)
 }
 
 /// `connect` with the knobs `tlsSettingsForTcpSocket:` carries: the ALPN list
@@ -48,6 +58,23 @@ pub fn connect(
 /// certificate and should only ever come from the operator's own config.
 pub fn connect_with(
     sock: TcpStream,
+    server_name: &str,
+    roots: Arc<RootCertStore>,
+    alpn: &[Vec<u8>],
+    allow_insecure: bool,
+) -> io::Result<TlsStream> {
+    connect_over_with(
+        Box::new(TcpStreamBox(sock)),
+        server_name,
+        roots,
+        alpn,
+        allow_insecure,
+    )
+}
+
+/// `connect_with` over an already-open transport.
+pub fn connect_over_with(
+    sock: Box<dyn Stream>,
     server_name: &str,
     roots: Arc<RootCertStore>,
     alpn: &[Vec<u8>],
@@ -102,6 +129,15 @@ pub fn insecure_config() -> ClientConfig {
 /// which the fixed builders above express.
 pub fn connect_config(
     sock: TcpStream,
+    server_name: &str,
+    config: ClientConfig,
+) -> io::Result<TlsStream> {
+    connect_config_over(Box::new(TcpStreamBox(sock)), server_name, config)
+}
+
+/// `connect_config` over an already-open transport.
+pub fn connect_config_over(
+    sock: Box<dyn Stream>,
     server_name: &str,
     config: ClientConfig,
 ) -> io::Result<TlsStream> {
@@ -190,7 +226,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 /// already been queued, so a retried `shutdown_write` does not send the alert
 /// twice (rustls would happily queue a duplicate).
 struct Session {
-    io: StreamOwned<ClientConnection, TcpStream>,
+    io: StreamOwned<ClientConnection, Box<dyn Stream>>,
     close_sent: bool,
     /// `set_nonblocking` — a WouldBlock on a nonblocking socket belongs to the
     /// caller's poll loop; on a blocking socket the read keeps driving until
@@ -232,7 +268,7 @@ impl TlsStream {
 
 /// Push whatever the session has ready. A would-block here is not an error: the
 /// bytes stay queued inside the session.
-fn push(s: &mut StreamOwned<ClientConnection, TcpStream>) -> io::Result<usize> {
+fn push(s: &mut StreamOwned<ClientConnection, Box<dyn Stream>>) -> io::Result<usize> {
     let mut total = 0;
     while s.conn.wants_write() {
         match s.conn.write_tls(&mut s.sock) {
@@ -337,9 +373,12 @@ impl Stream for TlsStream {
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
-        Some(crate::poller::socket(
-            &self.inner.lock().expect("tls session").io.sock,
-        ))
+        self.inner
+            .lock()
+            .expect("tls session")
+            .io
+            .sock
+            .poll_socket()
     }
 
     fn wants_write(&self) -> bool {
@@ -369,7 +408,7 @@ impl Stream for TlsStream {
             // writability drains the session.
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        s.io.sock.shutdown(std::net::Shutdown::Write)
+        s.io.sock.shutdown_write()
     }
 }
 
@@ -422,7 +461,10 @@ mod tests {
         let conn = ClientConnection::new(Arc::new(config), name).unwrap();
         let s = TlsStream {
             inner: Arc::new(Mutex::new(Session {
-                io: StreamOwned::new(conn, tcp),
+                io: StreamOwned::new(
+                    conn,
+                    Box::new(crate::io_util::TcpStreamBox(tcp)) as Box<dyn crate::io_util::Stream>,
+                ),
                 close_sent: false,
                 nonblocking: false,
             })),

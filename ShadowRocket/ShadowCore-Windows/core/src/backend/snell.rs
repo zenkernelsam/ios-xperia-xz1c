@@ -182,16 +182,31 @@ impl Snell {
     /// chain socket type 4). QUIC carries its own TLS, so selfTLS does not
     /// apply on it.
     fn base_transport(&self) -> io::Result<Box<dyn Stream>> {
-        if self.srv.obfs == "quic" {
+        self.base_transport_over(None)
+    }
+
+    /// `base_transport` parameterised on the transport — `dial_over` hands
+    /// in the forward hop's pipe. A chained exit arrives with TLS already
+    /// spoken by the wrap, so the `self.tls` stage is skipped; `obfs=quic`
+    /// has no datagram transport to ride and degrades to the plain pipe.
+    fn base_transport_over(&self, over: Option<Box<dyn Stream>>) -> io::Result<Box<dyn Stream>> {
+        if self.srv.obfs == "quic" && over.is_none() {
             return self.quic_transport();
         }
-        let tcp = self.tcp()?;
-        Ok(match &self.tls {
-            Some((sni, cert)) => {
-                let roots = std::sync::Arc::new(tls::pinned_roots(cert)?);
-                Box::new(tls::connect(tcp, sni, roots)?)
+        let chained = over.is_some();
+        let io: Box<dyn Stream> = match over {
+            Some(t) => t,
+            None => {
+                let tcp = self.tcp()?;
+                Box::new(TcpStreamBox(tcp))
             }
-            None => Box::new(TcpStreamBox(tcp)),
+        };
+        Ok(match &self.tls {
+            Some((sni, cert)) if !chained => {
+                let roots = std::sync::Arc::new(tls::pinned_roots(cert)?);
+                Box::new(tls::connect_over(io, sni, roots)?)
+            }
+            _ => io,
         })
     }
 
@@ -251,7 +266,11 @@ impl Snell {
     /// Snell is not the VMess class, so the response accepts only
     /// 101/200), `obfs=tls`→flag 8 (`TlsObfs` over `randomHost`).
     fn obfs_transport(&self) -> io::Result<Box<dyn Stream>> {
-        let mut io = self.base_transport()?;
+        self.obfs_transport_over(None)
+    }
+
+    fn obfs_transport_over(&self, over: Option<Box<dyn Stream>>) -> io::Result<Box<dyn Stream>> {
+        let mut io = self.base_transport_over(over)?;
         if self.legacy_obfs() {
             io = match self.srv.obfs.as_str() {
                 "http" => Box::new(super::obfs::HttpWrap::new(io, &self.srv, false, false)),
@@ -267,7 +286,7 @@ impl Snell {
 
     /// The v1–3 connect: a Shadowsocks stream whose first plaintext is the
     /// snell handshake rather than an SS address header.
-    fn dial13(&self, head: &[u8]) -> io::Result<Box<dyn Stream>> {
+    fn dial13(&self, head: &[u8], over: Option<Box<dyn Stream>>) -> io::Result<Box<dyn Stream>> {
         let key_len = cipher::key_len_for(&self.method).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -278,7 +297,7 @@ impl Snell {
         // is `SsStream`'s sides unchanged, so bare TCP, selfTLS, and the
         // LABEL_29 wraps all carry identical wire bytes.
         let mut inner: Box<dyn Stream> = Box::new(RecordStream::over(
-            self.obfs_transport()?,
+            self.obfs_transport_over(over)?,
             super::ss::Params {
                 master: ss::evp_bytes_to_key(self.psk.as_bytes(), key_len),
                 method: self.method.clone(),
@@ -301,36 +320,42 @@ impl Snell {
     /// says `obfs=wss|ssl`/`tls`, or the QUIC stream for `obfs=quic` — the
     /// chain socket is `isSingleQuic`-driven for every connect command.
     fn transport(&self) -> io::Result<Box<dyn Stream>> {
-        self.base_transport()
+        self.base_transport_over(None)
+    }
+
+    fn transport_over(&self, over: Option<Box<dyn Stream>>) -> io::Result<Box<dyn Stream>> {
+        self.base_transport_over(over)
     }
 
     /// The session connect (`cmd 5`): the handshake is plaintext inside the
     /// transport, the one-byte status reply still applies, then the stream
     /// passes through untouched — the session's crypto lives in TLS, not
     /// the record layer.
-    fn dial_session(&self, head: &[u8]) -> io::Result<SnellSession> {
-        let mut s = self.transport()?;
+    fn dial_session(&self, head: &[u8], over: Option<Box<dyn Stream>>) -> io::Result<SnellSession> {
+        let mut s = self.transport_over(over)?;
         s.write_all(head)?;
         Ok(SnellSession::new(s))
     }
 
     /// The v4/v5 connect: seal the handshake into the first records, blocking
     /// until it is on the wire like every other backend's dial.
-    fn dial45(&self, head: &[u8]) -> io::Result<Snell45> {
+    fn dial45(&self, head: &[u8], over: Option<Box<dyn Stream>>) -> io::Result<Snell45> {
         self.dial45_with(
             head,
             snell::RecSealer::V45(snell::V45Sealer::client(self.psk.as_bytes())?),
             snell::RecOpener::V45(snell::V45Opener::client(self.psk.as_bytes())),
+            over,
         )
     }
 
     /// The v6 `shaped` connect: the seeded-distribution record layer —
     /// prefix/pad sizes, IV scatter and pad↔payload mixing all psk-derived.
-    fn dial60(&self, head: &[u8]) -> io::Result<Snell45> {
+    fn dial60(&self, head: &[u8], over: Option<Box<dyn Stream>>) -> io::Result<Snell45> {
         self.dial45_with(
             head,
             snell::RecSealer::V60(snell::V60Sealer::client(self.psk.as_bytes())?),
             snell::RecOpener::V60(snell::V60Opener::client(self.psk.as_bytes())?),
+            over,
         )
     }
 
@@ -342,8 +367,9 @@ impl Snell {
         head: &[u8],
         sealer: snell::RecSealer,
         opener: snell::RecOpener,
+        over: Option<Box<dyn Stream>>,
     ) -> io::Result<Snell45> {
-        let io = self.obfs_transport()?;
+        let io = self.obfs_transport_over(over)?;
         let s = Snell45::new(io, sealer, opener);
         let mut sealed = Vec::new();
         s.w.lock()
@@ -357,8 +383,8 @@ impl Snell {
     /// The v6 `unsafe-raw` connect: `04 00 00 pad:2 len:2` + plaintext —
     /// no IV, no key schedule, FIN is the same empty record unsigned.
     /// selfTLS still wraps the socket; LABEL_29 does not apply to v6.
-    fn dial6(&self, head: &[u8]) -> io::Result<Snell6> {
-        let s = Snell6::new(self.obfs_transport()?);
+    fn dial6(&self, head: &[u8], over: Option<Box<dyn Stream>>) -> io::Result<Snell6> {
+        let s = Snell6::new(self.obfs_transport_over(over)?);
         let mut head_wire = Vec::new();
         snell::seal_v6_raw(&mut head_wire, head, false)?;
         s.tcp.lock().expect("transport").write_all(&head_wire)?;
@@ -397,7 +423,28 @@ impl Backend for Snell {
         "Snell"
     }
 
+    /// `setServer:` socket dispatch — `isSingleQuic` wins over mux
+    /// (`obfs=quic` conns each ride their own QUIC stream), then
+    /// `supportsMux` picks the type-2 mux socket whose `sessionClass`
+    /// for Snell is `DLWSnellSession`, never mux.cool.
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(None, target)
+    }
+
+    /// The chain leg — same connect-command dispatch over the forward
+    /// hop's pipe. Mux pools are not shared across a forwarded transport,
+    /// so a mux-eligible exit runs its own single conn.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(Some(transport), target)
+    }
+}
+
+impl Snell {
+    fn dial_inner(
+        &self,
+        over: Option<Box<dyn Stream>>,
+        target: &str,
+    ) -> io::Result<Box<dyn Stream>> {
         let (host, port) = target
             .rsplit_once(':')
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "want host:port"))?;
@@ -405,33 +452,30 @@ impl Backend for Snell {
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
         let host = host.trim_matches(|c| c == '[' || c == ']');
-        // `setServer:` socket dispatch — `isSingleQuic` wins over mux
-        // (`obfs=quic` conns each ride their own QUIC stream), then
-        // `supportsMux` picks the type-2 mux socket whose `sessionClass`
-        // for Snell is `DLWSnellSession`, never mux.cool.
-        if self.srv.supports_mux() && !self.srv.is_single_quic() {
+        if over.is_none() && self.srv.supports_mux() && !self.srv.is_single_quic() {
             return Ok(Box::new(self.mux_session(host, port)?));
         }
         let head = snell::handshake(self.connect_command(), host, port)?;
         if self.uses_session_crypto() {
-            return Ok(Box::new(self.dial_session(&head)?));
+            return Ok(Box::new(self.dial_session(&head, over)?));
         }
         if self.version <= 3 {
-            self.dial13(&head)
+            self.dial13(&head, over)
         } else if self.version == 6 {
             match self.v6mode {
-                0 => Ok(Box::new(self.dial60(&head)?)),
+                0 => Ok(Box::new(self.dial60(&head, over)?)),
                 1 => Ok(Box::new(self.dial45_with(
                     &head,
                     snell::RecSealer::V45(snell::V45Sealer::client_unpadded(self.psk.as_bytes())?),
                     snell::RecOpener::V45(snell::V45Opener::client(self.psk.as_bytes())),
+                    over,
                 )?)),
-                _ => Ok(Box::new(self.dial6(&head)?)),
+                _ => Ok(Box::new(self.dial6(&head, over)?)),
             }
         } else {
             // Snell45 consumes the status byte itself on the read side; the
             // Snell13 wrapper only belongs on the Shadowsocks inner stream.
-            Ok(Box::new(self.dial45(&head)?))
+            Ok(Box::new(self.dial45(&head, over)?))
         }
     }
 
@@ -474,7 +518,7 @@ impl Backend for Snell {
         let addr = snell::udp_addr(host, port, atyp)?;
         let head = snell::handshake_udp();
         if self.version <= 3 {
-            let inner = self.dial13(&head)?;
+            let inner = self.dial13(&head, None)?;
             Ok(Box::new(Snell13Udp {
                 inner,
                 addr,
@@ -484,7 +528,7 @@ impl Backend for Snell {
             match self.v6mode {
                 0 | 1 => {
                     let s = if self.v6mode == 0 {
-                        self.dial60(&head)?
+                        self.dial60(&head, None)?
                     } else {
                         self.dial45_with(
                             &head,
@@ -492,6 +536,7 @@ impl Backend for Snell {
                                 self.psk.as_bytes(),
                             )?),
                             snell::RecOpener::V45(snell::V45Opener::client(self.psk.as_bytes())),
+                            None,
                         )?
                     };
                     s.tcp.lock().expect("transport").set_nonblocking(true)?;
@@ -504,7 +549,7 @@ impl Backend for Snell {
                     }))
                 }
                 _ => {
-                    let s = self.dial6(&head)?;
+                    let s = self.dial6(&head, None)?;
                     s.tcp.lock().expect("transport").set_nonblocking(true)?;
                     Ok(Box::new(Snell6Udp {
                         tcp: s.tcp,
@@ -516,7 +561,7 @@ impl Backend for Snell {
                 }
             }
         } else {
-            let s = self.dial45(&head)?;
+            let s = self.dial45(&head, None)?;
             s.tcp.lock().expect("transport").set_nonblocking(true)?;
             Ok(Box::new(Snell45Udp {
                 tcp: s.tcp,

@@ -238,12 +238,23 @@ impl Http {
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
         let stream = TcpStream::connect((self.host.as_str(), self.port))?;
         stream.set_nodelay(true).ok();
+        self.connect_over(Some(stream))
+    }
+
+    /// `connect` parameterised on the transport — a chained `dial_over`
+    /// hands in the forward hop's pipe (already TLS'd when this is an
+    /// HTTPS exit) instead of a fresh `TcpStream`.
+    fn connect_over(&self, transport: Option<TcpStream>) -> io::Result<Box<dyn Stream>> {
+        let base: Box<dyn Stream> = match transport {
+            Some(tcp) => Box::new(TcpStreamBox(tcp)),
+            None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "no transport")),
+        };
         match &self.tls {
             Some((sni, cert)) => {
                 let roots = Arc::new(tls::pinned_roots(cert)?);
-                Ok(Box::new(tls::connect(stream, sni, roots)?))
+                Ok(Box::new(tls::connect_over(base, sni, roots)?))
             }
-            None => Ok(Box::new(TcpStreamBox(stream))),
+            None => Ok(base),
         }
     }
 }
@@ -257,6 +268,22 @@ impl Backend for Http {
     /// (our `method=connect`), `server.padding` is set, or the destination is
     /// a literal IP; otherwise the plugin/obfs path.
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(None, target)
+    }
+
+    /// The chain leg — CONNECT/request bytes ride the forward hop's pipe
+    /// verbatim.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(Some(transport), target)
+    }
+}
+
+impl Http {
+    fn dial_inner(
+        &self,
+        transport: Option<Box<dyn Stream>>,
+        target: &str,
+    ) -> io::Result<Box<dyn Stream>> {
         let (host, port) = target
             .rsplit_once(':')
             .ok_or_else(|| invalid("bad target"))?;
@@ -268,7 +295,12 @@ impl Backend for Http {
         let is_connect = self.padding
             || self.method.eq_ignore_ascii_case("connect")
             || host.parse::<std::net::IpAddr>().is_ok();
-        let mut s = self.connect()?;
+        // A chained pipe already carries TLS for an HTTPS exit — the wrap
+        // ran it — so the transport is used verbatim.
+        let mut s = match transport {
+            Some(t) => t,
+            None => self.connect()?,
+        };
         let auth = basic_auth(&self.user, &self.password);
         if is_connect {
             let req = connect_request(host, port, auth.as_deref(), self.padding);

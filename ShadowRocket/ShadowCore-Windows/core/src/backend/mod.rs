@@ -39,6 +39,8 @@ pub mod ws;
 
 use crate::io_util::Stream;
 use std::io;
+use std::net::TcpStream;
+use std::sync::Arc;
 
 /// Outbound node description (subset of DLWServer).
 ///
@@ -220,6 +222,56 @@ pub struct Server {
     /// the binary exposes no decoded consumer yet.
     #[serde(default)]
     pub mport: String,
+    /// `encryption` in the original's server description — the VLESS
+    /// encryption selector. `-[DLWServer needsTLSWrapBackend]`'s VLESS arm
+    /// reads it: a non-empty value forces the TLS wrap even when `xtls`
+    /// is set.
+    #[serde(default)]
+    pub encryption: String,
+}
+
+impl Server {
+    /// `-[DLWServer supportsSelfTLS]` — whether this node's TLS session is
+    /// lifted into a `DLWTLSBackend` when it terminates a chain. Cached in
+    /// `support` bits 10–11 upstream; computed fresh here. True when:
+    /// `tls` is set, `obfs` is `quic`/`wss`/`ssl`, or the type is one of
+    /// HTTP2/HTTPS/SSocks5/Hysteria/Hysteria2/TUIC/Juicity/AnyTLS/
+    /// OpenConnect/TrustTunnel/Trojan.
+    pub fn supports_self_tls(&self) -> bool {
+        if self.tls {
+            return true;
+        }
+        if matches!(self.obfs.as_str(), "quic" | "wss" | "ssl") {
+            return true;
+        }
+        matches!(
+            self.kind.as_str(),
+            "HTTP2"
+                | "HTTPS"
+                | "SSocks5"
+                | "Hysteria"
+                | "Hysteria2"
+                | "TUIC"
+                | "Juicity"
+                | "AnyTLS"
+                | "OpenConnect"
+                | "TrustTunnel"
+                | "Trojan"
+        )
+    }
+
+    /// `-[DLWServer needsTLSWrapBackend]` — a chained exit node's TLS moves
+    /// into the forward link's `DLWTLSBackend`. VLESS is special-cased:
+    /// `tls && (!xtls || encryption non-empty)` — an `xtls` Vision node with
+    /// no encryption keeps its own TLS machinery. Every other type defers
+    /// to `supportsSelfTLS`.
+    pub fn needs_tls_wrap(&self) -> bool {
+        if self.kind == "VLESS" {
+            self.tls && (!self.xtls || !self.encryption.is_empty())
+        } else {
+            self.supports_self_tls()
+        }
+    }
 }
 
 impl Default for Server {
@@ -270,6 +322,7 @@ impl Default for Server {
             title: String::new(),
             chain: String::new(),
             mport: String::new(),
+            encryption: String::new(),
         }
     }
 }
@@ -545,6 +598,16 @@ impl Server {
 pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>>;
+    /// `-[DLWChainBackend backendConnectWithHost:onPort:]`'s second leg —
+    /// run this node's handshake for `target` over `transport`, a stream the
+    /// forward hop already opened to this node's address. Backends whose
+    /// transport is not a byte pipe (QUIC, raw packet) refuse.
+    fn dial_over(&self, _transport: Box<dyn Stream>, _target: &str) -> io::Result<Box<dyn Stream>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "backend cannot ride a chained transport",
+        ))
+    }
     /// Whether `dial_udp` can produce a channel at all. The associate path
     /// refuses up front when this is false, rather than dropping every
     /// datagram after claiming success.
@@ -838,19 +901,131 @@ impl Registry {
         if srv.forward {
             Ok(Box::new(Chain {
                 inner,
+                forward: None,
+                server_addr: format!("{}:{}", srv.host, srv.port),
                 depth: depth + 1,
             }))
         } else {
             Ok(inner)
         }
     }
+
+    /// Build a named chain — `+[DLWBackend backendWithServer:delegate:depth:]`
+    /// recursion once `forwardAllowingMux:` has produced the hop list.
+    /// `hops[0]` is the exit node, `hops[1..]` the forward hops in order.
+    /// Each link's `forward` backend is the next hop's own chain backend.
+    pub fn build_named_chain(
+        &self,
+        hops: &[&Server],
+        depth: u8,
+    ) -> Result<Box<dyn Backend>, String> {
+        if depth >= MAX_DEPTH {
+            return Err(format!(
+                "chain depth {depth} exceeds the cap of {MAX_DEPTH}"
+            ));
+        }
+        let Some((srv, rest)) = hops.split_first() else {
+            return Err("empty chain".to_string());
+        };
+        let inner = self.build(srv)?;
+        if rest.is_empty() {
+            return Ok(inner);
+        }
+        let forward = self.build_named_chain(rest, depth + 1)?;
+        let server_addr = format!("{}:{}", srv.host, srv.port);
+        // `initWithServer:forward:` — when the exit node reports
+        // `needsTLSWrapBackend`, the forward link is itself a chain: a
+        // `DLWTLSBackend` speaking TLS to the exit node rides the relay,
+        // and the exit backend's own handshake runs inside that session.
+        let forward: Box<dyn Backend> = if srv.needs_tls_wrap() {
+            Box::new(Chain {
+                inner: Box::new(TlsBackend::new(srv)),
+                forward: Some(forward),
+                server_addr: server_addr.clone(),
+                depth: depth + 1,
+            })
+        } else {
+            forward
+        };
+        Ok(Box::new(Chain {
+            inner,
+            forward: Some(forward),
+            server_addr,
+            depth: depth + 1,
+        }))
+    }
 }
 
-/// Wraps a backend so the next hop goes through this node's outbound
-/// (`DLWChainBackend`). Dispatch still reaches the wrapped backend, so the
-/// chain change is transparent to callers.
+/// `DLWTLSBackend` — the TLS wrap `initWithTLSServer:forward:` inserts
+/// between a relay hop and a `needsTLSWrapBackend` exit. It owns no
+/// protocol handshake: `dial_over` runs TLS over whatever transport the
+/// forward hop produced, SNI'd at the exit server (`sni` fallback `host`,
+/// the settings `backendTlsSettings` produces).
+pub struct TlsBackend {
+    host: String,
+    port: u16,
+    sni: String,
+    cert: String,
+    allow_insecure: bool,
+}
+
+impl TlsBackend {
+    pub fn new(srv: &Server) -> Self {
+        TlsBackend {
+            host: srv.host.clone(),
+            port: srv.port,
+            sni: if srv.sni.is_empty() {
+                srv.host.clone()
+            } else {
+                srv.sni.clone()
+            },
+            cert: srv.cert.clone(),
+            allow_insecure: srv.allow_insecure,
+        }
+    }
+
+    /// `SSL_set_tlsext_idna_sni` + verify mode: the pinned cert, else the
+    /// public root set, with `skip-cert-verify` honoured.
+    fn session(&self, io: Box<dyn Stream>) -> io::Result<crate::tls::TlsStream> {
+        let roots = if self.cert.is_empty() {
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+        } else {
+            crate::tls::pinned_roots(&self.cert)?
+        };
+        crate::tls::connect_over_with(io, &self.sni, Arc::new(roots), &[], self.allow_insecure)
+    }
+}
+
+impl Backend for TlsBackend {
+    fn name(&self) -> &str {
+        "TLS"
+    }
+
+    fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))?;
+        tcp.set_nodelay(true).ok();
+        Ok(Box::new(
+            self.session(Box::new(crate::io_util::TcpStreamBox(tcp)))?,
+        ))
+    }
+
+    /// The `tlsWrap` connect leg — `backendConnectWithHost:onPort:`'s
+    /// `startTLS:` on the socket the forward hop already opened to the
+    /// exit node.
+    fn dial_over(&self, transport: Box<dyn Stream>, _target: &str) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(self.session(transport)?))
+    }
+}
+
+/// `DLWChainBackend` — the exit node's backend plus the entry node's
+/// `forward` backend. Connect orders the forward leg first: the forward
+/// dials the exit node's address (`server.finalHost:finalPort`), then the
+/// exit backend's handshake rides the forward's transport (`dial_over`).
 pub struct Chain {
     inner: Box<dyn Backend>,
+    forward: Option<Box<dyn Backend>>,
+    /// `{exit host}:{exit port}` — the address the forward hop CONNECTs to.
+    server_addr: String,
     /// How deep this chain sits; carried so a nested build can enforce the cap.
     pub depth: u8,
 }
@@ -861,7 +1036,22 @@ impl Backend for Chain {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        self.inner.dial(target)
+        match &self.forward {
+            Some(forward) => {
+                // `backendConnectWithHost:onPort:isConnect:` — the forward
+                // backend connects to the exit node, then the exit backend
+                // handshakes to the real target over that transport.
+                let transport = forward.dial(&self.server_addr)?;
+                self.inner.dial_over(transport, target)
+            }
+            None => self.inner.dial(target),
+        }
+    }
+
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        // A chain backend nested under another forward just delegates the
+        // transport down — the innermost backend consumes it.
+        self.inner.dial_over(transport, target)
     }
 
     fn udp_capable(&self) -> bool {
@@ -1039,6 +1229,270 @@ mod tests {
         let built = r.build(&srv("Echo")).unwrap();
         assert_eq!(built.name(), "echo");
         assert_eq!(r.entry("Echo").unwrap().class, "TestEcho");
+    }
+}
+
+/// `DLWChainBackend` legs over real loopback transports — the forward hop's
+/// pipe carries the exit backend's handshake, and a `needsTLSWrapBackend`
+/// exit gets its TLS from the wrap rather than speaking it twice.
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    fn node(kind: &str, port: u16) -> Server {
+        Server {
+            kind: kind.into(),
+            host: "127.0.0.1".into(),
+            port,
+            ..Server::default()
+        }
+    }
+
+    /// A one-shot SOCKS5 relay: greeting, CONNECT, then bytes piped both
+    /// ways. Returns the address the client CONNECT'd to — proving the
+    /// forward hop dialed the exit node's address, not the target's.
+    fn socks5_relay() -> (u16, std::thread::JoinHandle<(String, u16)>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut g = [0u8; 2];
+            c.read_exact(&mut g).unwrap();
+            assert_eq!(g[0], 5, "socks version");
+            let mut m = vec![0u8; g[1] as usize];
+            c.read_exact(&mut m).unwrap();
+            c.write_all(&[5, 0]).unwrap();
+            let mut req = [0u8; 4];
+            c.read_exact(&mut req).unwrap();
+            assert_eq!(&req[..3], &[5, 1, 0], "CONNECT request");
+            let (host, port) = match req[3] {
+                1 => {
+                    let mut a = [0u8; 4];
+                    c.read_exact(&mut a).unwrap();
+                    let mut p = [0u8; 2];
+                    c.read_exact(&mut p).unwrap();
+                    (
+                        std::net::Ipv4Addr::from(a).to_string(),
+                        u16::from_be_bytes(p),
+                    )
+                }
+                3 => {
+                    let mut len = [0u8; 1];
+                    c.read_exact(&mut len).unwrap();
+                    let mut d = vec![0u8; len[0] as usize];
+                    c.read_exact(&mut d).unwrap();
+                    let mut p = [0u8; 2];
+                    c.read_exact(&mut p).unwrap();
+                    (String::from_utf8(d).unwrap(), u16::from_be_bytes(p))
+                }
+                t => panic!("atyp {t}"),
+            };
+            let mut target = TcpStream::connect((host.as_str(), port)).unwrap();
+            c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let mut c2 = c.try_clone().unwrap();
+            let mut t2 = target.try_clone().unwrap();
+            let up = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut c2, &mut t2);
+            });
+            let _ = std::io::copy(&mut target, &mut c);
+            let _ = up.join();
+            (host, port)
+        });
+        (port, h)
+    }
+
+    /// A one-shot echo peer.
+    fn echo_peer() -> (u16, std::thread::JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut b = [0u8; 64];
+            while let Ok(n) = c.read(&mut b) {
+                if n == 0 || c.write_all(&b[..n]).is_err() {
+                    break;
+                }
+            }
+        });
+        (port, h)
+    }
+
+    /// `backendConnectWithHost:` — the forward CONNECTs the exit node's
+    /// address, then `direct`'s no-handshake `dial_over` hands the pipe
+    /// straight through.
+    #[test]
+    fn chain_rides_the_forward_hops_transport() {
+        let (exit_port, _echo) = echo_peer();
+        let (relay_port, reached) = socks5_relay();
+        let mut exit = node("direct", exit_port);
+        exit.chain = "relay".into();
+        let fwd = node("Socks5", relay_port);
+
+        let r = Registry::builtin();
+        let chain = r
+            .build_named_chain(&[&exit, &fwd], 0)
+            .expect("chain builds");
+        let mut s = chain.dial("app.test:443").expect("dial");
+        s.write_all(b"ping").unwrap();
+        let mut out = [0u8; 4];
+        s.read_exact(&mut out).unwrap();
+        assert_eq!(&out, b"ping");
+        drop(s);
+        let (host, port) = reached.join().unwrap();
+        assert_eq!((host.as_str(), port), ("127.0.0.1", exit_port));
+    }
+
+    /// `initWithTLSServer:forward:` — a Trojan exit (self-TLS by type) puts
+    /// the wrap's `DLWTLSBackend` inside the forward link: TLS is spoken to
+    /// the exit over the relay's pipe, then the Trojan head rides inside it.
+    #[test]
+    fn chain_tls_exit_wraps_tls_over_the_forward() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        // The exit node: a TLS server presenting the `quic.test` leaf that
+        // answers the Trojan head with a payload echo.
+        let exit_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let exit_port = exit_l.local_addr().unwrap().port();
+        let exit = std::thread::spawn(move || {
+            let cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        CertificateDer::from(crate::doq::tests::pem_der(
+                            crate::doq::tests::LEAF_PEM,
+                        )),
+                        CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::CA_PEM)),
+                    ],
+                    PrivateKeyDer::try_from(crate::doq::tests::pem_der(crate::doq::tests::KEY_PEM))
+                        .expect("key"),
+                )
+                .expect("tls cfg");
+            let (sock, _) = exit_l.accept().unwrap();
+            let conn = rustls::ServerConnection::new(Arc::new(cfg)).unwrap();
+            let mut owned = rustls::StreamOwned::new(conn, sock);
+            while owned.conn.is_handshaking() {
+                owned.conn.complete_io(&mut owned.sock).unwrap();
+            }
+            // Read the head — `password_hash || CRLF || cmd || addr || CRLF`.
+            let want = trojan::request_head("pw", trojan::CMD_CONNECT, "app.test:443").unwrap();
+            let mut got = vec![0u8; want.len()];
+            owned.read_exact(&mut got).unwrap();
+            assert_eq!(got, want, "the Trojan head arrives intact over the wrap");
+            owned.write_all(b"pong").unwrap();
+            owned.flush().unwrap();
+        });
+        let (relay_port, reached) = socks5_relay();
+
+        let ca_path = std::env::temp_dir().join("shadowcore-chain-test-ca.der");
+        std::fs::write(
+            &ca_path,
+            crate::doq::tests::pem_der(crate::doq::tests::CA_PEM),
+        )
+        .unwrap();
+
+        let mut exit_srv = node("Trojan", exit_port);
+        exit_srv.chain = "relay".into();
+        exit_srv.password = "pw".into();
+        exit_srv.sni = "quic.test".into();
+        exit_srv.cert = ca_path.to_string_lossy().into();
+        let fwd = node("Socks5", relay_port);
+
+        let r = Registry::builtin();
+        let chain = r
+            .build_named_chain(&[&exit_srv, &fwd], 0)
+            .expect("chain builds");
+        let mut s = chain.dial("app.test:443").expect("dial");
+        let mut out = [0u8; 4];
+        s.read_exact(&mut out).unwrap();
+        assert_eq!(&out, b"pong");
+        drop(s);
+        exit.join().unwrap();
+        let (host, port) = reached.join().unwrap();
+        assert_eq!((host.as_str(), port), ("127.0.0.1", exit_port));
+    }
+
+    /// A transport that cannot carry a byte pipe refuses `dial_over` — the
+    /// default arm the QUIC backends keep.
+    #[test]
+    fn datagram_backends_refuse_a_forwarded_transport() {
+        let (echo_port, _e) = echo_peer();
+        let io: Box<dyn Stream> = Box::new(crate::io_util::TcpStreamBox(
+            TcpStream::connect(("127.0.0.1", echo_port)).unwrap(),
+        ));
+        let mut h = node("Hysteria", 1);
+        h.password = "x".into();
+        h.cert = "unused".into();
+        if let Ok(b) = Registry::builtin().build(&h) {
+            let e = b
+                .dial_over(io, "app.test:443")
+                .err()
+                .expect("dial_over refused");
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        }
+    }
+
+    /// The cap: `backendWithServer:delegate:depth:` refuses depth ≥ 9 — the
+    /// hop list mirrors that bound.
+    #[test]
+    fn named_chain_respects_the_depth_cap() {
+        let r = Registry::builtin();
+        let hops: Vec<Server> = (0..MAX_DEPTH).map(|_| node("direct", 1)).collect();
+        let refs: Vec<&Server> = hops.iter().collect();
+        assert!(
+            r.build_named_chain(&refs, 0).is_ok(),
+            "{MAX_DEPTH} hops build"
+        );
+        let hops: Vec<Server> = (0..=MAX_DEPTH).map(|_| node("direct", 1)).collect();
+        let refs: Vec<&Server> = hops.iter().collect();
+        assert!(r.build_named_chain(&refs, 0).is_err(), "past the cap fails");
+    }
+
+    /// `-[DLWServer supportsSelfTLS]`/`needsTLSWrapBackend` — the decoded
+    /// type/obfs/tls table.
+    #[test]
+    fn tls_wrap_membership_matches_the_binary() {
+        let s = node("Trojan", 1);
+        assert!(s.needs_tls_wrap(), "Trojan is self-TLS by type");
+        for kind in [
+            "HTTP2",
+            "HTTPS",
+            "SSocks5",
+            "Hysteria",
+            "Hysteria2",
+            "TUIC",
+            "Juicity",
+            "AnyTLS",
+            "OpenConnect",
+            "TrustTunnel",
+        ] {
+            let s = node(kind, 1);
+            assert!(s.supports_self_tls(), "{kind} self-TLS");
+        }
+        let s = node("Shadowsocks", 1);
+        assert!(!s.needs_tls_wrap(), "plain ss is not self-TLS");
+        let mut wss = node("Shadowsocks", 1);
+        wss.obfs = "wss".into();
+        assert!(wss.needs_tls_wrap(), "obfs=wss wraps");
+        let mut q = node("Vmess", 1);
+        q.obfs = "quic".into();
+        assert!(q.needs_tls_wrap(), "obfs=quic wraps");
+        // VLESS's arm: tls && (!xtls || encryption non-empty).
+        let mut v = node("VLESS", 1);
+        assert!(!v.needs_tls_wrap(), "no tls, no wrap");
+        v.tls = true;
+        assert!(v.needs_tls_wrap(), "tls without xtls wraps");
+        v.xtls = true;
+        assert!(!v.needs_tls_wrap(), "xtls vision keeps its own TLS");
+        v.encryption = "aes128".into();
+        assert!(v.needs_tls_wrap(), "xtls+encryption wraps");
+        let mut t = node("Shadowsocks", 1);
+        t.tls = true;
+        assert!(t.needs_tls_wrap(), "tls= wraps");
     }
 }
 
