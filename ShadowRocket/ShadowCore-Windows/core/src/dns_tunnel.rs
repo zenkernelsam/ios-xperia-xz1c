@@ -1414,6 +1414,24 @@ impl Resolver {
                 return Ok(answer);
             }
         }
+        // `doQueryTimeout` — the packet query's deadline is spent: the
+        // expire-ignoring `resultForDomain:type:` read keyed by the question
+        // still answers (type 1 → ip4, 28 → ip6, anything else → the
+        // preference order), and the record goes out at the writePacket
+        // default ttl for a real address.
+        if let Ok(p) = dns::parse(packet) {
+            let key = p.question.to_ascii_lowercase();
+            if let Some(entry) = self.context.get(&key) {
+                let ip = match p.qtype {
+                    dns::TYPE_A => entry.ip4.map(IpAddr::V4),
+                    dns::TYPE_AAAA => entry.ip6.map(IpAddr::V6),
+                    _ => entry.preferred_ip(self.prefer_ipv6),
+                };
+                if let Some(ip) = ip {
+                    return Ok(record_ip_echo(packet, &ip.to_string(), 60));
+                }
+            }
+        }
         Err(format!(
             "every upstream refused or the query timed out: {last_err}"
         ))
@@ -5943,6 +5961,32 @@ mod tests {
         // stub's answer lands.
         let out = r.resolve("echonly.test", &a_only(), 0).expect("re-asked");
         assert_eq!(out.ip4, Some(Ipv4Addr::new(93, 184, 216, 9)));
+        handle.join().expect("stub");
+    }
+
+    /// `doQueryTimeout` — an unanswered packet query still answers the
+    /// client: the expire-ignoring `resultForDomain:type:` read keyed by
+    /// the question serves a long-dead entry, with the family picked by
+    /// the question's own type (A → ip4 even under preferIPv6).
+    #[test]
+    fn a_timed_out_packet_query_serves_the_context_entry() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (at, handle) = capture_stub(0, [0, 0, 0, 0], seen.clone());
+        let mut r = resolver(at);
+        r.context.insert(
+            "stale.test".to_string(),
+            DnsResult {
+                ip4: Some(Ipv4Addr::new(9, 9, 9, 9)),
+                ip6: Some("2606:2800:220:1:248:1893:25c8:1946".parse().expect("v6")),
+                expire: 50,
+                ..Default::default()
+            },
+        );
+        let query = dns::query(0xBEEF, "stale.test", dns::TYPE_A).expect("query");
+        let answer = r.resolve_wire(&query, 0).expect("the timeout serve");
+        let parsed = dns::parse(&answer).expect("parse");
+        // qtype A picks ip4 only — the v6 half is not offered.
+        assert_eq!(parsed.addresses(), vec![Ipv4Addr::new(9, 9, 9, 9)]);
         handle.join().expect("stub");
     }
 }
