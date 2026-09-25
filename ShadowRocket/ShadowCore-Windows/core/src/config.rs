@@ -196,6 +196,9 @@ impl Config {
         if let Some(key) = &self.control_key {
             crate::control::parse_key(key).map_err(|e| format!("control_key: {e}"))?;
         }
+        for s in &mut self.servers {
+            s.derive_random_hosts();
+        }
         Ok(())
     }
 }
@@ -445,6 +448,18 @@ fn parse_server(v: &str) -> Server {
             "obfs" => s.obfs = v.trim().to_string(),
             "mode" => s.mode = v.trim().to_string(),
             "udp" => s.udp = v.trim().parse().unwrap_or(0),
+            // `udp-relay=true` → `udp` NSNumber(true) in the reader.
+            "udp-relay" | "udp_relay" => {
+                s.udp = matches!(v.trim(), "1" | "true") as u8;
+            }
+            // All three aliases land on `allowInsecure`.
+            "skip-cert-verify"
+            | "skip_cert_verify"
+            | "skip-common-name-verify"
+            | "skip_common_name_verify"
+            | "insecure" => {
+                s.allow_insecure = matches!(v.trim(), "1" | "true");
+            }
             "uot" => s.uot = v.trim().parse().unwrap_or(0),
             "user" => s.user = v.trim().to_string(),
             "padding" => s.padding = matches!(v.trim(), "1" | "true"),
@@ -459,7 +474,13 @@ fn parse_server(v: &str) -> Server {
             "plugin" => s.plugin = v.trim().to_string(),
             "plugin-param" | "pluginParam" => s.plugin_param = percent_decode(v.trim()),
             "path" => s.path = v.trim().to_string(),
-            "peer" => s.peer = v.trim().to_string(),
+            // `peer`/`sni`/`server-name` all write the single `peer` key in
+            // the reader; the backends' SNI and :authority both derive from
+            // it, so both fields take the value.
+            "peer" | "sni" | "server-name" | "server_name" => {
+                s.peer = v.trim().to_string();
+                s.sni = s.peer.clone();
+            }
             // A ';'-separated list — commas are the positional separator.
             "randomhost" | "randomhosts" => {
                 s.random_hosts = v
@@ -472,6 +493,40 @@ fn parse_server(v: &str) -> Server {
             // cannot ride the positional syntax, so the value is
             // percent-encoded and decoded here.
             "obfs-param" | "obfsParam" => s.obfs_param = percent_decode(v.trim()),
+            // `congestion-controller(_)` → `proto` (Juicity/TUIC QUIC);
+            // `transport=udp` → `proto` (Mieru). Same target field.
+            "congestion-controller" | "congestion_controller" => s.proto = v.trim().to_string(),
+            // `uuid` → `user` (the reader's Juicity-scoped remap; other
+            // types carry the uuid through `password` or JSON `uuid`).
+            "uuid" if s.kind == "Juicity" => s.user = v.trim().to_string(),
+            "uuid" => s.uuid = v.trim().to_string(),
+            // `pinned-certchain-sha256`/`pinSHA256` → `hpkp`.
+            "pinSHA256" | "pinned-certchain-sha256" | "pinned_certchain_sha256" => {
+                s.hpkp = v.trim().to_string()
+            }
+            // SSH: `idle-timeout` → `keepalive` (seconds).
+            "idle-timeout" | "idle_timeout" => s.keepalive = v.trim().parse().unwrap_or(0),
+            // `ws-path` → `path` (the reader defaults "/" when absent — the
+            // empty `path` field already yields "/" downstream).
+            "ws-path" | "ws_path" => s.path = v.trim().to_string(),
+            // `ws=true`/`websocket=true` → `obfs=websocket`; the reader's ws
+            // arm also clears `obfsParam` outright.
+            "ws" | "websocket" => {
+                if matches!(v.trim(), "1" | "true") {
+                    s.obfs = "websocket".to_string();
+                    s.obfs_param.clear();
+                }
+            }
+            // `obfs-host`/`obfs-password` → the bare `obfsParam` string
+            // (`-[DLWServerObfsParameters initWithString:obfs:]` reads a
+            // non-JSON value as `host`; salamander takes the raw bytes).
+            "obfs-host" | "obfs_host" | "obfs-password" | "obfs_password" => {
+                if s.obfs_param.is_empty() {
+                    s.obfs_param = v.trim().to_string();
+                }
+            }
+            // `obfs-uri` → `path`.
+            "obfs-uri" | "obfs_uri" => s.path = v.trim().to_string(),
             // Mieru: `transport` picks "udp" (the JSON field is `proto`,
             // which the positional form already uses for the Snell version).
             "transport" => s.proto = v.trim().to_string(),
@@ -560,6 +615,33 @@ mod tests {
         assert_eq!(c.servers[0].method, "connect");
         let c = parse("server=SS,h,443,pw,method=aes-256-gcm\n").unwrap();
         assert_eq!(c.servers[0].method, "aes-256-gcm");
+        // The reader's allowInsecure aliases and udp-relay bool.
+        let c = parse("server=HTTP,h,443,,,skip-cert-verify=true,udp-relay=true\n").unwrap();
+        assert!(c.servers[0].allow_insecure);
+        assert_eq!(c.servers[0].udp, 1);
+        let c = parse("server=HTTP,h,443,,,insecure=1\n").unwrap();
+        assert!(c.servers[0].allow_insecure);
+    }
+
+    /// `parseObfsParam` — a bare `obfsParam` string is the host, which feeds
+    /// `randomHosts` split on `;,\n\r\t `; a `{...}` dict contributes `host`
+    /// as a single entry. `obfs-host`/`obfs-uri` map through the reader.
+    #[test]
+    fn obfs_param_host_feeds_random_hosts() {
+        let c = parse("server=SS,h,443,pw,,obfs=http,obfs-host=a.test;b.test\n").unwrap();
+        let s = &c.servers[0];
+        assert_eq!(s.obfs_param, "a.test;b.test");
+        assert_eq!(s.random_hosts, ["a.test", "b.test"]);
+        let c = parse(
+            r#"{"servers":[{"type":"SS","host":"h","port":443,"password":"pw",
+                        "obfs":"http","obfs_param":"{\"host\":\"cdn.test\"}"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.servers[0].random_hosts, ["cdn.test"]);
+        // `obfs-uri` lands on `path`; an explicit `randomhosts` list wins.
+        let c = parse("server=SS,h,443,pw,,obfs-uri=/img,randomhosts=x.test\n").unwrap();
+        assert_eq!(c.servers[0].path, "/img");
+        assert_eq!(c.servers[0].random_hosts, ["x.test"]);
     }
 
     #[test]

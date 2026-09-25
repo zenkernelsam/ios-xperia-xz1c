@@ -480,6 +480,36 @@ impl Server {
         }
     }
 
+    /// `-[DLWServer parseObfsParam]` — `obfsParameters.host` feeds
+    /// `randomHosts`: a `{...}` dict contributes its `host` key as a single
+    /// entry; a bare string splits on `;,\n\r\t `. An explicit
+    /// `randomhosts` list wins over the derivation.
+    pub(crate) fn derive_random_hosts(&mut self) {
+        if !self.random_hosts.is_empty() {
+            return;
+        }
+        let json = self.obfs_param.starts_with('{') && self.obfs_param.ends_with('}');
+        let host = if json {
+            serde_json::from_str::<serde_json::Value>(&self.obfs_param)
+                .ok()
+                .and_then(|v| v.get("host")?.as_str().map(str::to_string))
+                .unwrap_or_default()
+        } else {
+            self.obfs_param.clone()
+        };
+        if host.is_empty() {
+            return;
+        }
+        self.random_hosts = if json {
+            vec![host]
+        } else {
+            host.split([';', ',', '\n', '\r', '\t', ' '])
+                .filter(|h| !h.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+    }
+
     /// The raw JSON value for a `pluginParam` key (`mux` arrives as a bool,
     /// not a string).
     fn plugin_param_raw(&self, key: &str) -> Option<serde_json::Value> {
