@@ -426,6 +426,11 @@ pub struct Resolver {
     /// `DLWRuleManager.isDNSDirectSystem` — the `dns-direct-system` config:
     /// the `resolve:` tail names `["system"]` when no pool was chosen.
     pub dns_direct_system: bool,
+    /// `lowPowerWakeActiveUntil` — `markLowPowerWake` (the provider's
+    /// `wake`) sets `now + 60`; `isLowPowerWakeActive` = the rule manager's
+    /// `lowPowerMode` && `now <= until`. No wake source exists on Windows —
+    /// the field is the fold so the stale-serve arm stays reachable.
+    pub low_power_wake_until: u64,
     /// The `serverWithName:` registry `DLWDNSRulePolicy.lookup` consults:
     /// policy name → proxy-server host. `isProxyOverHost` reads it — a
     /// `proxy=` DNS server refuses the policy's own hostname.
@@ -477,6 +482,7 @@ impl Resolver {
             ipv6_enabled: false,
             prefer_ipv6: false,
             dns_direct_system: false,
+            low_power_wake_until: 0,
             proxy_servers: std::collections::HashMap::new(),
             rules: None,
             probe: Ipv6Probe::new(),
@@ -573,6 +579,30 @@ impl Resolver {
             .flat_map(|p| self.upstreams.servers_of(*p))
             .filter(|s| !s.is_system)
             .collect()
+    }
+
+    /// `DLWRuleManager sharedInstance` — the manager the answer path reads
+    /// even when the caller never installed one: absent, the zero-config
+    /// singleton (defaults apply — `lowPowerMode` starts on).
+    fn rules_ref(&self) -> &crate::rules::Rules {
+        self.rules.as_deref().unwrap_or_else(|| {
+            static DEFAULT: std::sync::OnceLock<crate::rules::Rules> = std::sync::OnceLock::new();
+            DEFAULT.get_or_init(crate::rules::Rules::default)
+        })
+    }
+
+    /// `markLowPowerWake` — the packet provider's `wake` marks a 60-second
+    /// window; `isLowPowerWakeActive` gates `resultForDomain:`'s stale arm.
+    /// A `lowPowerMode`-off ruleset never wakes.
+    pub fn mark_low_power_wake(&mut self, now: u64) {
+        if self.rules_ref().low_power_mode {
+            self.low_power_wake_until = now + 60;
+        }
+    }
+
+    /// `isLowPowerWakeActive` — the wake window with the mode gate.
+    fn low_power_wake_active(&self, now: u64) -> bool {
+        self.rules_ref().low_power_mode && now <= self.low_power_wake_until
     }
 
     /// `updateInterfaceWithPath:` — the `DLWNetworkPath` fold: the probe-key
@@ -991,18 +1021,29 @@ impl Resolver {
         // what comes back (the same cache outcome, fresh data).
         let mut prior: Option<DnsResult> = None;
         if !opts.force_renew {
+            let wake_active = self.low_power_wake_active(now);
             if let Some(hit) = self.context.get_mut(&key) {
-                if hit.expire > now {
+                // The usable-family gate — `preferIPv6` asks ip6 then ip4,
+                // else ip4 then ip6; an entry carrying neither (an ECH-only
+                // result) reads as a miss either way.
+                if hit.ip4.is_none() && hit.ip6.is_none() {
+                    prior = None;
+                } else if hit.expire > now {
                     if !(opts.supports_https && !hit.has_ech()) {
                         return Ok(hit.clone());
                     }
+                    prior = Some(hit.clone());
+                } else if wake_active && hit.stale_ttl > 0 && now <= hit.expire + hit.stale_ttl {
+                    // `expired && stale` under `isLowPowerWakeActive` — the
+                    // entry still serves, with no `+2` reprieve.
+                    return Ok(hit.clone());
                 } else {
                     // `setExpire:now+2` — an expired entry the resolve hands
                     // out gets a 2-second reprieve so concurrent lookups
                     // coalesce on it while the refresh runs.
                     hit.expire = now + 2;
+                    prior = Some(hit.clone());
                 }
-                prior = Some(hit.clone());
             }
         }
         // `lookupAddrressWithDomain:` — the `[Host]` table rides between the
@@ -1830,19 +1871,28 @@ impl Resolver {
     /// the entry's expire moves to `now + clamp(ttl)` and its staleTTL comes
     /// from the low-power rule (0 when unset).
     fn save_ip(&mut self, key: &str, ip: IpAddr, ttl: u32, now: u64) {
+        // `lowPowerDNSStaleTTLForDomain:` — the entry's stale window comes
+        // from the rule manager, not the answer.
+        let stale_ttl = self.rules_ref().low_power_dns_stale_ttl(key);
         let entry = self.context.entry(key.to_string()).or_default();
         match ip {
             IpAddr::V4(a) => entry.ip4 = Some(a),
             IpAddr::V6(a) => entry.ip6 = Some(a),
         }
         entry.expire = now + clamp_ttl(ttl);
-        entry.stale_ttl = 0;
+        entry.stale_ttl = stale_ttl;
     }
 
     /// `saveDNSResult:forDomain:` — an HTTPS answer merges field-wise into the
     /// cached entry: only fields the new result carries overwrite.
     fn save_dns_result(&mut self, key: &str, result: &DnsResult, _now: u64) {
-        let stale_ttl = result.stale_ttl;
+        // `staleTTL > 0 ? staleTTL : lowPowerDNSStaleTTLForDomain:` — an
+        // answer that already carries a window keeps it.
+        let stale_ttl = if result.stale_ttl > 0 {
+            result.stale_ttl
+        } else {
+            self.rules_ref().low_power_dns_stale_ttl(key)
+        };
         match self.context.get_mut(key) {
             Some(entry) => {
                 if result.ech.is_some() {
@@ -2682,6 +2732,7 @@ pub fn name_for(pool: &FakeIp, addr: IpAddr) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::Rules;
     use std::net::Ipv4Addr;
     use std::thread;
 
@@ -5716,5 +5767,113 @@ mod tests {
         dead_h.join().expect("dead");
         fb_h.join().expect("fallback");
         assert_eq!(seen_fb.lock().expect("seen").len(), 1);
+    }
+    /// `lowPowerDNSStaleTTLForDomain:` — class-2 push domains earn 21600s,
+    /// class-1 system rules 1800s, everything else nothing; the whole map
+    /// goes dark when `system-service-low-power = false`.
+    #[test]
+    fn the_low_power_stale_window_follows_the_trie_class() {
+        let rules = Rules::default();
+        assert_eq!(rules.low_power_dns_stale_ttl("x.push.apple.com"), 21600);
+        assert_eq!(
+            rules.low_power_dns_stale_ttl("x.push-apple.com.akadns.net"),
+            21600
+        );
+        assert_eq!(rules.low_power_dns_stale_ttl("time.apple.com"), 1800);
+        assert_eq!(rules.low_power_dns_stale_ttl("deep.time.apple.com"), 1800);
+        assert_eq!(rules.low_power_dns_stale_ttl("other.test"), 0);
+
+        let mut off = Rules::default();
+        off.low_power_mode = false;
+        assert_eq!(off.low_power_dns_stale_ttl("x.push.apple.com"), 0);
+    }
+
+    /// `saveIp:domain:type:ttl:` — the cached entry's stale window comes
+    /// from the rule manager's low-power trie, stamped at save time.
+    #[test]
+    fn a_saved_answer_carries_the_low_power_stale_window() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 8], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+        r.resolve("x.push.apple.com", &a_only(), 0)
+            .expect("resolve");
+        handle.join().expect("stub");
+        let hit = r.context.get("x.push.apple.com").expect("cached");
+        assert_eq!(hit.stale_ttl, 21600);
+    }
+
+    /// `resultForDomain:expired:stale:` under `isLowPowerWakeActive` — an
+    /// expired entry inside its stale window still serves, with no reprieve
+    /// and no upstream consult (the resolver has none).
+    #[test]
+    fn a_stale_entry_serves_while_the_wake_window_is_open() {
+        let mut r = Resolver::new(Upstreams::new());
+        r.context.insert(
+            "stale.test".to_string(),
+            DnsResult {
+                ip4: Some(Ipv4Addr::new(9, 9, 9, 9)),
+                expire: 50,
+                stale_ttl: 1800,
+                ..Default::default()
+            },
+        );
+        // No wake window: the expired entry is just a merge candidate, and
+        // with no upstreams the resolve fails — the `+2` reprieve is
+        // stamped on the way out.
+        assert!(r.resolve("stale.test", &a_only(), 100).is_err());
+        assert_eq!(r.context.get("stale.test").expect("entry").expire, 102);
+        // `markLowPowerWake` opens the 60s window — the stale hit serves
+        // past the reprieve expiry and no second reprieve lands.
+        r.mark_low_power_wake(105);
+        let hit = r
+            .resolve("stale.test", &a_only(), 106)
+            .expect("stale serve");
+        assert_eq!(hit.ip4, Some(Ipv4Addr::new(9, 9, 9, 9)));
+        assert_eq!(r.context.get("stale.test").expect("entry").expire, 102);
+    }
+
+    /// The wake mark is gated on `lowPowerMode` — with
+    /// `system-service-low-power = false` the same expired entry stays dead.
+    #[test]
+    fn the_wake_mark_is_off_when_low_power_mode_is_off() {
+        let mut rules = Rules::default();
+        rules.low_power_mode = false;
+        let mut r = Resolver::new(Upstreams::new()).with_rules(std::sync::Arc::new(rules));
+        r.context.insert(
+            "stale.test".to_string(),
+            DnsResult {
+                ip4: Some(Ipv4Addr::new(9, 9, 9, 9)),
+                expire: 50,
+                stale_ttl: 1800,
+                ..Default::default()
+            },
+        );
+        r.mark_low_power_wake(100);
+        assert_eq!(r.low_power_wake_until, 0);
+        assert!(r.resolve("stale.test", &a_only(), 100).is_err());
+    }
+
+    /// The usable-family gate — an entry carrying no address at all (an
+    /// ECH-only result) reads as a miss even while fresh.
+    #[test]
+    fn a_cache_entry_with_no_address_reads_as_a_miss() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 9], 60);
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+        r.context.insert(
+            "echonly.test".to_string(),
+            DnsResult {
+                ech: Some(vec![1, 2, 3]),
+                expire: 9999,
+                ..Default::default()
+            },
+        );
+        // Fresh + ech-bearing yet address-less — the resolve re-asks and the
+        // stub's answer lands.
+        let out = r.resolve("echonly.test", &a_only(), 0).expect("re-asked");
+        assert_eq!(out.ip4, Some(Ipv4Addr::new(93, 184, 216, 9)));
+        handle.join().expect("stub");
     }
 }

@@ -450,6 +450,58 @@ fn suffix_hit(list: &[String], host: &str) -> bool {
     })
 }
 
+/// The value-carrying form of `suffix_hit` for `lowPowerSystemDomainTrie` —
+/// same `*.`-deep / plain-apex matching, returning the stored class.
+fn suffix_value(list: &[(String, u8)], host: &str) -> Option<u8> {
+    let host = host.trim_end_matches('.');
+    list.iter().find_map(|(e, v)| {
+        let e = e.as_str();
+        let hit = if let Some(rest) = e.strip_prefix("*.") {
+            host.ends_with(rest)
+                && host.len() > rest.len()
+                && host.as_bytes()[host.len() - rest.len() - 1] == b'.'
+        } else {
+            host == e || host.ends_with(&format!(".{e}"))
+        };
+        hit.then_some(*v)
+    })
+}
+
+/// `parseGeneral`'s seeded trie — the two class-2 push domains ahead of the
+/// `lowPowerSystemRules` class-1 list, in the binary's insertion order.
+fn seeded_low_power_domains() -> Vec<(String, u8)> {
+    let mut v = vec![
+        ("*.push.apple.com".to_string(), 2u8),
+        ("*.push-apple.com.akadns.net".to_string(), 2u8),
+    ];
+    for d in [
+        "api.smoot.apple.com",
+        "configuration.apple.com",
+        "xp.apple.com",
+        "smp-device-content.apple.com",
+        "guzzoni.apple.com",
+        "captive.apple.com",
+        "*.ess.apple.com",
+        "gateway.icloud.com",
+        "gateway.icloud.com.cn",
+        "*.mail.icloud.com",
+        "*.mail.icloud.com.cn",
+        "bag.itunes.apple.com",
+        "*.itunes.apple.com",
+        "*.ls.apple.com",
+        "ocsp2.apple.com",
+        "time.apple.com",
+        "gdmf.apple.com",
+        "iphone-ld.apple.com",
+        "swallow.apple.com",
+        "weatherkit.apple.com",
+        "mesu.apple.com",
+    ] {
+        v.push((d.to_string(), 1u8));
+    }
+    v
+}
+
 /// A longest-prefix table: lengths index buckets of (masked-addr, value, name)
 /// so a lookup tries 32 (or 128) masks at most regardless of rule count.
 struct LongestPrefix<A> {
@@ -1974,6 +2026,14 @@ pub struct Rules {
     pub always_ip_address: bool,
     /// `alwaysRealIPTrie` — the `[General] always-real-ip` domain list.
     pub always_real_ip: Vec<String>,
+    /// `lowPowerMode` — `[General] system-service-low-power`; absent ⇒ on,
+    /// an explicit non-`true` value ⇒ off and the trie stays empty.
+    pub low_power_mode: bool,
+    /// `lowPowerSystemDomainTrie` — domain → class (1 ⇒ 1800s stale, 2 ⇒
+    /// 21600s) consulted by `lowPowerDNSStaleTTLForDomain:`. Seeded with the
+    /// two Apple push domains (class 2) and the 21 `lowPowerSystemRules`
+    /// names (class 1); `[General] low-power-system-domains` appends at 1.
+    pub low_power_domains: Vec<(String, u8)>,
     /// `isDNSDirectSystem` — `[General] dns-direct-system`, default false:
     /// a domain-direct packet-path dispatch falls to `"system"` when no
     /// direct pool exists.
@@ -2439,6 +2499,20 @@ impl Rules {
         self.udp_whitelist.is_empty() || index_set_contains(&self.udp_whitelist, port as u32)
     }
 
+    /// `lowPowerDNSStaleTTLForDomain:` — a domain's stale window in seconds:
+    /// the trie's class-2 entries earn 21600s, class-1 entries 1800s, and
+    /// everything else (or low-power off entirely) earns none.
+    pub fn low_power_dns_stale_ttl(&self, domain: &str) -> u64 {
+        if !self.low_power_mode || domain.is_empty() {
+            return 0;
+        }
+        match suffix_value(&self.low_power_domains, domain) {
+            Some(2) => 21600,
+            Some(_) => 1800,
+            None => 0,
+        }
+    }
+
     /// `alwaysRealAddressWithDomain:` — `alwaysIPAddress` globally, or a
     /// `alwaysRealIPTrie.searchDomain` hit: a suffix match over the
     /// `always-real-ip` list, wildcard entries included.
@@ -2590,6 +2664,8 @@ impl Default for Rules {
             allow_dns_probe: false,
             always_ip_address: false,
             always_real_ip: Vec::new(),
+            low_power_mode: true,
+            low_power_domains: seeded_low_power_domains(),
             dns_direct_system: false,
             is_ipv6_enable: false,
             allow_ipv6_only: false,
@@ -2851,6 +2927,17 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                         rules.is_ipv6_enable = val.trim() == "true";
                     } else if key.eq_ignore_ascii_case("ipv6-only-if-no-ipv4-dns") {
                         rules.allow_ipv6_only = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("system-service-low-power") {
+                        // Absent ⇒ `lowPowerMode = 1`; an explicit non-true
+                        // value clears the whole trie.
+                        rules.low_power_mode = val.trim() == "true";
+                        if !rules.low_power_mode {
+                            rules.low_power_domains.clear();
+                        }
+                    } else if key.eq_ignore_ascii_case("low-power-system-domains") {
+                        for d in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            rules.low_power_domains.push((d.to_string(), 1));
+                        }
                     }
                     continue;
                 }
