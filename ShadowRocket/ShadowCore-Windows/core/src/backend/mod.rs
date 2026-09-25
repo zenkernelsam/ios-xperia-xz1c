@@ -40,7 +40,7 @@ pub mod ws;
 use crate::io_util::Stream;
 use std::io;
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Outbound node description (subset of DLWServer).
 ///
@@ -1116,6 +1116,75 @@ impl Registry {
     }
 }
 
+/// `DLWServerManager`'s per-flow backend table: `maybeVpnWithHost:` binds a
+/// decision's server and the stream builds its backend through
+/// `backendWithServer:depth:`. Backends are built once per node and cached —
+/// mux and session pools live on the backend object, so rebuilding per flow
+/// would sever them; `current`'s backend is the one the caller already made.
+pub struct Dispatch {
+    cfg: Arc<crate::config::Config>,
+    registry: Registry,
+    /// The running node — `serverOrGroup`/`current` collapse to it.
+    current: Server,
+    /// The backend already built for `current`.
+    default: std::sync::Arc<dyn Backend>,
+    cache: Mutex<std::collections::HashMap<String, std::sync::Arc<dyn Backend>>>,
+}
+
+impl Dispatch {
+    pub fn new(
+        cfg: Arc<crate::config::Config>,
+        current: Server,
+        default: Arc<dyn Backend>,
+    ) -> Dispatch {
+        Dispatch {
+            cfg,
+            registry: Registry::builtin(),
+            current,
+            default,
+            cache: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// `serverWithName:group:` — the server a policy name binds.
+    pub fn bound(&self, name: &str) -> Option<Server> {
+        self.cfg.bound_server(name, &self.current)
+    }
+
+    /// The backend a bound server carries on. `current` returns the running
+    /// backend itself; other nodes build once — `chain` resolved through
+    /// `build_named_chain`, the standalone `nextTLS` wrap through
+    /// `build_stream` — and cache under their title (or `host:port` when
+    /// untitled).
+    pub fn backend_for(
+        &self,
+        srv: &Server,
+        rules: &crate::rules::Rules,
+    ) -> Option<Arc<dyn Backend>> {
+        let same_node = (!srv.title.is_empty() && srv.title == self.current.title)
+            || (srv.host == self.current.host && srv.port == self.current.port);
+        if same_node {
+            return Some(Arc::clone(&self.default));
+        }
+        let key = if srv.title.is_empty() {
+            format!("{}:{}", srv.host, srv.port)
+        } else {
+            srv.title.clone()
+        };
+        if let Some(b) = self.cache.lock().unwrap().get(&key) {
+            return Some(Arc::clone(b));
+        }
+        let built = match self.cfg.chain_path(srv, rules) {
+            Ok(hops) if hops.len() > 1 => self.registry.build_named_chain(&hops, 0),
+            _ => self.registry.build_stream(srv, 0),
+        }
+        .ok()?;
+        let arc: Arc<dyn Backend> = Arc::from(built);
+        self.cache.lock().unwrap().insert(key, Arc::clone(&arc));
+        Some(arc)
+    }
+}
+
 /// `DLWTLSBackend` — the TLS wrap `initWithTLSServer:forward:` inserts
 /// between a relay hop and a `needsTLSWrapBackend` exit. It owns no
 /// protocol handshake: `dial_over` runs TLS over whatever transport the
@@ -1551,7 +1620,7 @@ pub(crate) mod chain_tests {
     #[test]
     fn chain_rides_the_forward_hops_transport() {
         let (exit_port, _echo) = echo_peer();
-        let (relay_port, reached) = socks5_relay();
+        let (relay_port, reached) = chain_tests::socks5_relay();
         let mut exit = node("direct", exit_port);
         exit.chain = "relay".into();
         let fwd = node("Socks5", relay_port);
@@ -1609,7 +1678,7 @@ pub(crate) mod chain_tests {
             owned.write_all(b"pong").unwrap();
             owned.flush().unwrap();
         });
-        let (relay_port, reached) = socks5_relay();
+        let (relay_port, reached) = chain_tests::socks5_relay();
 
         let ca_path = std::env::temp_dir().join("shadowcore-chain-test-ca.der");
         std::fs::write(
@@ -1811,7 +1880,7 @@ pub(crate) mod chain_tests {
     /// target itself; the `tlsWrap` inner terminates TLS to it.
     #[test]
     fn pre_tls_chain_forwards_dial_the_target() {
-        let (relay_port, reached) = socks5_relay();
+        let (relay_port, reached) = chain_tests::socks5_relay();
         let fwd = node("Socks5", relay_port);
         let r = Registry::builtin();
         let forward = r.build(&fwd).expect("forward backend");
@@ -2016,5 +2085,45 @@ mod mux_dispatch_tests {
         let mut srv = s("VLESS");
         srv.udp = 2;
         assert!(!srv.supports_xudp());
+    }
+
+    /// `serverWithName:` + `backendWithServer:` — the dispatch binds the
+    /// running node's backend for `current`, builds and caches the rest,
+    /// and a named node carries flows on its own carrier: a CONNECT for the
+    /// target arrives at the bound node's relay, not the running one's.
+    #[test]
+    fn dispatch_binds_per_server_backends() {
+        let (relay_port, reached) = chain_tests::socks5_relay();
+        let mut cfg = crate::config::Config::default();
+        let mut node_b = chain_tests::node("Socks5", relay_port);
+        node_b.title = "NODE-B".into();
+        let mut current = chain_tests::node("direct", 0);
+        current.title = "CURRENT".into();
+        cfg.servers = vec![node_b, current.clone()];
+        let default = crate::backend::direct::new(&current).unwrap();
+        let default: Arc<dyn Backend> = Arc::from(default);
+        let dispatch = Dispatch::new(Arc::new(cfg), current, Arc::clone(&default));
+        let rules = crate::rules::load("FINAL,PROXY\n").unwrap();
+        // The running node answers with the built backend itself.
+        let bound = dispatch.bound("PROXY").unwrap();
+        let picked = dispatch.backend_for(&bound, &rules).unwrap();
+        assert!(Arc::ptr_eq(&picked, &default));
+        // A named node builds its own backend — a socks5 one here — and a
+        // dial through it lands at that node's relay (the CONNECT itself is
+        // refused for the unresolvable target, but the request proves which
+        // node was asked).
+        let bound = dispatch.bound("NODE-B").unwrap();
+        let picked = dispatch.backend_for(&bound, &rules).unwrap();
+        assert_eq!(picked.name(), "socks5");
+        let _ = picked.dial("probe.test:443");
+        assert_eq!(reached.join().unwrap(), ("probe.test".to_string(), 443));
+        // Built once — the cache returns the same object.
+        let bound = dispatch.bound("NODE-B").unwrap();
+        let again = dispatch.backend_for(&bound, &rules).unwrap();
+        assert!(Arc::ptr_eq(&picked, &again));
+        // A miss binds the running node, group names included.
+        let bound = dispatch.bound("GROUP-A").unwrap();
+        let picked = dispatch.backend_for(&bound, &rules).unwrap();
+        assert!(Arc::ptr_eq(&picked, &default));
     }
 }

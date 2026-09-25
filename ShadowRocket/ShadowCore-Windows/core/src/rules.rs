@@ -213,6 +213,9 @@ pub struct Decision {
     /// The chained result (`setResult:`) — a HEADER rewrite carries the
     /// host/UA decision it wraps.
     pub result: Option<Box<Decision>>,
+    /// The server `maybeVpnWithHost:` bound into the result
+    /// (`_server` ivar) — the node this flow's backend is built from.
+    pub server: Option<crate::backend::Server>,
 }
 
 impl Decision {
@@ -225,6 +228,7 @@ impl Decision {
             name: None,
             url: None,
             result: None,
+            server: None,
         }
     }
 
@@ -289,6 +293,17 @@ impl Decision {
         }
     }
 
+    /// `isTailscale` — the chained result's answer first, then the name,
+    /// flag 0x200, and value bit 34: the binary tests all four.
+    pub fn is_tailscale(&self) -> bool {
+        if let Some(r) = &self.result {
+            return r.is_tailscale();
+        }
+        self.name.as_deref() == Some("TAILSCALE")
+            || self.flags & 0x200 != 0
+            || (self.value >> 34) & 1 != 0
+    }
+
     /// `isVpn`: route through a proxy — the bit, or the override's settled form.
     pub fn is_vpn(&self) -> bool {
         if self.flags & F_OVERRIDE != 0 {
@@ -296,6 +311,12 @@ impl Decision {
         } else {
             self.value & V_VPN != 0
         }
+    }
+
+    /// `maybeVpnWithHost:`'s gate — a vpn decision that has not settled yet
+    /// (`flags & 0x80 == 0 && isVpn`).
+    pub fn vpn_pending(&self) -> bool {
+        self.flags & F_OVERRIDE == 0 && self.is_vpn()
     }
 
     /// `isRejectDrop`: reject whose action subtype is 6.
@@ -3093,6 +3114,33 @@ impl Rules {
         }
     }
 
+    /// `maybeVpnWithHost:name:` with the `serverWithName:group:` lookup
+    /// folded in: a tailscale answer is rewritten to the TAILSCALE marker,
+    /// a resolvable policy binds its server into the decision, and a name
+    /// nothing claimed shadows the way `settle`'s flag arms do.
+    pub fn settle_server(&self, d: &mut Decision, server: Option<crate::backend::Server>) {
+        if !d.vpn_pending() {
+            return;
+        }
+        d.flags |= F_OVERRIDE;
+        if d.is_tailscale() {
+            d.name = Some("TAILSCALE".to_string());
+            d.server = None;
+            d.flags |= F_TAILSCALE;
+            return;
+        }
+        match server {
+            Some(s) => {
+                d.server = Some(s);
+                d.flags |= F_SERVER_BOUND;
+            }
+            None if d.name.as_deref().map_or(false, |n| n.starts_with("REJECT")) => {
+                d.flags |= F_NO_SERVER_REJECT;
+            }
+            None => d.flags |= F_NO_SERVER_DIRECT,
+        }
+    }
+
     /// `setDnsDirectFallbackProxy:` — `parseGeneral` sets it from the
     /// `dns-direct-fallback-proxy` key and `setupTrieRule` can only ever set
     /// it true, so the effective value is config OR derived.
@@ -5315,5 +5363,62 @@ mod tests {
         assert_eq!(rules.resolve_policy("lb").0, "NODE-A");
         assert_eq!(rules.resolve_policy_with_host("lb", Some("a")).0, "NODE-A");
         assert_eq!(rules.resolve_policy_with_host("lb", Some("b")).0, "NODE-B");
+    }
+
+    /// `maybeVpnWithHost:name:` — the settle arms: a bound server rides into
+    /// the decision, a miss shadows direct or reject, and TAILSCALE rewrites
+    /// the name and sets 0x240.
+    #[test]
+    fn settle_server_binds_shadows_and_marks_tailscale() {
+        let rules = load("DOMAIN,a.test,NODE-B\nFINAL,PROXY\n").unwrap();
+        let srv = crate::backend::Server {
+            title: "NODE-B".into(),
+            ..Default::default()
+        };
+        // A resolvable name binds its server — the vpn bit stays set.
+        let mut d = rules.routing_rule_of_domain_ip_port(Some("a.test"), None, 443);
+        assert!(d.vpn_pending());
+        rules.settle_server(&mut d, Some(srv.clone()));
+        assert!(d.is_vpn());
+        assert_eq!(d.server.as_ref().map(|s| s.title.as_str()), Some("NODE-B"));
+        // A name nothing claims shadows direct; REJECT-prefixed shadows reject.
+        let mut d = rules.routing_rule_of_domain_ip_port(Some("a.test"), None, 443);
+        rules.settle_server(&mut d, None);
+        assert!(d.is_direct() && !d.is_vpn() && !d.is_reject());
+        let rules = load("DOMAIN,a.test,REJECT-FOO\nFINAL,PROXY\n").unwrap();
+        let mut d = rules.routing_rule_of_domain_ip_port(Some("a.test"), None, 443);
+        rules.settle_server(&mut d, None);
+        assert!(d.is_reject() && !d.is_reject_drop());
+        // TAILSCALE: name rewritten, no server bound, flags 0x240.
+        let rules = load("DOMAIN,a.test,TAILSCALE\nFINAL,PROXY\n").unwrap();
+        let mut d = rules.routing_rule_of_domain_ip_port(Some("a.test"), None, 443);
+        assert!(d.is_tailscale());
+        rules.settle_server(&mut d, Some(srv));
+        assert!(d.is_tailscale() && d.server.is_none());
+        assert_eq!(d.name.as_deref(), Some("TAILSCALE"));
+        // A settled or non-vpn decision is untouched.
+        let mut d = rules.routing_rule_of_domain_ip_port(Some("a.test"), None, 443);
+        rules.settle_server(&mut d, None);
+        let before = d.flags;
+        rules.settle_server(&mut d, None);
+        assert_eq!(d.flags, before);
+        let rules = load("DOMAIN,a.test,DIRECT\nFINAL,PROXY\n").unwrap();
+        let mut d = rules.routing_rule_of_domain_ip_port(Some("a.test"), None, 443);
+        rules.settle_server(&mut d, None);
+        assert!(d.is_direct() && d.server.is_none());
+    }
+
+    /// `isTailscale` — value bit 34 and the chained result's answer both
+    /// count, like the binary's four-way check.
+    #[test]
+    fn is_tailscale_reads_the_value_bit_and_chain() {
+        let d = Decision::new(1u64 << 34);
+        assert!(d.is_tailscale());
+        let mut inner = Decision::new(0);
+        inner.name = Some("TAILSCALE".into());
+        let mut d2 = Decision::new(0);
+        d2.result = Some(Box::new(inner));
+        assert!(d2.is_tailscale());
+        assert!(!Decision::new(0).is_tailscale());
     }
 }

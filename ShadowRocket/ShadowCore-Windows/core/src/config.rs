@@ -241,6 +241,33 @@ impl Config {
         Some(target)
     }
 
+    /// `-[DLWServerManager serverWithName:group:]` — the server a vpn
+    /// decision's policy name binds. Empty names and `DIRECT`/`REJECT*`
+    /// answer nothing (the `maybeVpn` shadow arms take over); `PROXY`
+    /// answers the running selection, a named hit its server, and a miss —
+    /// including a policy-group name, since `serversTable` only ever holds
+    /// servers and subscription `DLWGroup`s — falls back through
+    /// `serverOrGroup`/`PROXY`/`current`, all of which are the running node
+    /// here.
+    pub fn bound_server(&self, name: &str, current: &Server) -> Option<Server> {
+        if name.is_empty()
+            || name.eq_ignore_ascii_case("DIRECT")
+            || name.eq_ignore_ascii_case("REJECT")
+            || name.to_ascii_uppercase().starts_with("REJECT-")
+            || self.servers.is_empty()
+        {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("PROXY") {
+            return Some(current.clone());
+        }
+        Some(
+            self.server_named(name)
+                .cloned()
+                .unwrap_or_else(|| current.clone()),
+        )
+    }
+
     /// `-[DLWServer isChainMissing]` — a non-empty `chain` that
     /// `parseChain:` cannot resolve.
     pub fn is_chain_missing(&self, server: &Server, rules: &crate::rules::Rules) -> bool {
@@ -1140,6 +1167,39 @@ mod tests {
         assert_eq!(c.servers[0].title, "t");
         assert_eq!(c.servers[0].chain, "g");
         assert!(c.servers[0].mport.is_empty());
+    }
+
+    /// `-[DLWServerManager serverWithName:group:]` — PROXY answers the
+    /// running selection, a named hit its server, a miss — policy-group
+    /// names included, since `serversTable` never holds them — falls back
+    /// to the running node; DIRECT/REJECT* and empty names bind nothing.
+    #[test]
+    fn bound_server_contract() {
+        let c = parse(
+            "server=socks5,9.9.9.9,1080,,title=node-b\nserver=socks5,8.8.8.8,1080,,title=current\n",
+        )
+        .unwrap();
+        let current = c.servers[1].clone();
+        // PROXY and unnamed policies bind the running node.
+        assert_eq!(c.bound_server("PROXY", &current).unwrap().title, "current");
+        // A named hit binds that node.
+        assert_eq!(c.bound_server("NODE-B", &current).unwrap().host, "9.9.9.9");
+        // Case-insensitive the way `uppercaseString` keyed lookups are.
+        assert_eq!(c.bound_server("node-b", &current).unwrap().title, "node-b");
+        // A miss — a policy-group name hits this arm too — falls back to
+        // the running node.
+        assert_eq!(
+            c.bound_server("GROUP-A", &current).unwrap().title,
+            "current"
+        );
+        // DIRECT/REJECT* and an empty name bind nothing; an empty table
+        // binds nothing either.
+        for name in ["DIRECT", "REJECT", "REJECT-DROP", "reject-x", ""] {
+            assert!(c.bound_server(name, &current).is_none(), "name {name}");
+        }
+        let mut e = Config::default();
+        e.servers.clear();
+        assert!(e.bound_server("NODE-B", &current).is_none());
     }
 
     #[test]

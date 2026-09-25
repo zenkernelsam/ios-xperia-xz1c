@@ -220,12 +220,22 @@ fn main() {
         }
     };
 
+    // `DLWServerManager` — the per-flow server table `maybeVpnWithHost:`
+    // binds against: a vpn decision's policy name resolves to a node and
+    // its backend carries the flow.
+    let cfg_shared = Arc::new(cfg.clone());
+    let dispatch = Arc::new(backend::Dispatch::new(
+        Arc::clone(&cfg_shared),
+        srv.clone(),
+        Arc::clone(&backend),
+    ));
+
     // `DLWGroupTester` — every `speedTest` proxy group owns a tester that
     // the policy consults re-arm; the engine resolves group items through
     // `serversWithNames:` and runs the `DLWTestStream` HEAD probes.
     if let Some(rules) = rule_set.clone() {
         if rules.policy_groups.values().any(|g| g.speed_test()) {
-            group_test::spawn(rules, Arc::new(cfg.clone()));
+            group_test::spawn(rules, Arc::clone(&cfg_shared));
         }
     }
 
@@ -244,7 +254,10 @@ fn main() {
         let rule_set = rule_set.clone();
         let pool = Arc::clone(&pool);
         let control_key = cfg.control_key.clone();
-        std::thread::spawn(move || run_tun(tun_cfg, backend, rule_set, pool, control_key));
+        let dispatch = Arc::clone(&dispatch);
+        std::thread::spawn(move || {
+            run_tun(tun_cfg, backend, rule_set, pool, control_key, dispatch)
+        });
     }
 
     let mode = inbound::Mode::Mixed;
@@ -368,7 +381,8 @@ fn main() {
                 resolver,
                 Some(Arc::from(direct) as Arc<dyn backend::Backend>),
             )
-            .with_pool(pool),
+            .with_pool(pool)
+            .with_dispatch(Arc::clone(&dispatch)),
         )
     });
     inbound::serve(listener, backend, mode, consult);
@@ -421,6 +435,7 @@ fn run_tun(
     rule_set: Option<Arc<rules::Rules>>,
     pool: udp_entry::SharedPool,
     control_key: Option<String>,
+    dispatch: Arc<backend::Dispatch>,
 ) -> ! {
     let dev = match tun::open(tun_cfg.unit) {
         Ok(d) => d,
@@ -443,6 +458,7 @@ fn run_tun(
     );
     let mut tunnel =
         tunnel::Tunnel::new(dev, tun_cfg.address, tun_cfg.prefix, backend, tun_cfg.port);
+    tunnel.set_dispatch(dispatch);
     // The rule set goes in before the DNS hijack so the entry it installs is
     // born matching rules too.
     if let Some(rules) = rule_set {

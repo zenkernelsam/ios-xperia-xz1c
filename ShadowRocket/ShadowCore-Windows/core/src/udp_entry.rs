@@ -110,6 +110,9 @@ pub struct Entry {
     /// carries the datagrams on.
     rules: Option<Arc<crate::rules::Rules>>,
     backend: Option<Arc<dyn crate::backend::Backend>>,
+    /// `DLWServerManager` — a vpn decision's bound server picks the backend
+    /// the datagrams ride on.
+    dispatch: Option<Arc<crate::backend::Dispatch>>,
     /// Packets to send towards the client, drained by the link.
     out: Vec<Vec<u8>>,
     /// `DLWTunnelControlDispatcher` — installed with the entry whenever a
@@ -158,6 +161,7 @@ impl Entry {
             gates: udp::Gates::default(),
             rules: None,
             backend: None,
+            dispatch: None,
             out: Vec::new(),
             control: None,
             stats: Arc::new(Mutex::new(crate::control::Stats::new())),
@@ -182,6 +186,38 @@ impl Entry {
     ) {
         self.rules = rules;
         self.backend = backend;
+    }
+
+    /// The per-flow server dispatch — `serverWithName:` binds the decision's
+    /// server and `send_via_backend` dials that node's channel.
+    pub fn set_dispatch(&mut self, dispatch: Arc<crate::backend::Dispatch>) {
+        self.dispatch = Some(dispatch);
+    }
+
+    /// `maybeVpnWithHost:` against this entry — the bound server rides into
+    /// the decision when a dispatch is wired, otherwise the single backend
+    /// claims PROXY and unnamed vpn names.
+    fn settle_decision(&mut self, d: &mut crate::rules::Decision) {
+        let Some(rules) = self.rules.clone() else {
+            return;
+        };
+        match &self.dispatch {
+            Some(dispatch) => {
+                let server = if d.vpn_pending() {
+                    dispatch.bound(d.name.as_deref().unwrap_or("PROXY"))
+                } else {
+                    None
+                };
+                rules.settle_server(d, server);
+            }
+            None => {
+                let bound = self.backend.is_some()
+                    && d.name
+                        .as_deref()
+                        .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
+                rules.settle(d, bound);
+            }
+        }
     }
 
     /// The `[General]` demux knobs, for the caller that wires the config in.
@@ -329,9 +365,9 @@ impl Entry {
         }
         if self.proxy_flows.contains_key(&key) {
             // An existing channel keeps the flag it was dialled with —
-            // `send_via_backend` will not re-dial, so the argument is
-            // unused there.
-            self.send_via_backend(dest, payload, reply, false);
+            // `send_via_backend` will not re-dial, so the backend argument
+            // is unused there.
+            self.send_via_backend(None, dest, payload, reply, false);
             return;
         }
         if self.rejects.contains(&key, self.now()) {
@@ -386,14 +422,9 @@ impl Entry {
                         .map(|a| a.ip().to_string())
                 });
             }
-            // maybeVpnWithHost:: only PROXY-unnamed or literally-PROXY policy
-            // names resolve to our single backend; anything else no server
-            // claims shadows direct — or reject for REJECT-named policies.
-            let bound = self.backend.is_some()
-                && d.name
-                    .as_deref()
-                    .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
-            rules.settle(&mut d, bound);
+            // `maybeVpnWithHost:` — the policy's name resolves through
+            // `serverWithName:`; what it binds rides into the decision.
+            self.settle_decision(&mut d);
             // `forwardPacket:withRuleMeta:` — QUIC policy reject first, then
             // the dns-resolve-failed fallback, then vpn/direct dispatch. Only
             // a "rule reject" populates the reject cache; the other refusals
@@ -415,23 +446,36 @@ impl Entry {
                 // `dns-direct-fallback-proxy`: the FINAL rule takes over; it
                 // must resolve to a proxy or the packet is refused.
                 d = rules.rule_of_final();
-                let bound = self.backend.is_some()
-                    && d.name
-                        .as_deref()
-                        .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
-                rules.settle(&mut d, bound);
+                self.settle_decision(&mut d);
                 if !d.is_vpn() {
                     self.refuse_relay(packet, &dest, false, "fallback final not proxy");
                     return;
                 }
             }
             if !d.is_direct() {
+                // `DLWTailscaleSocket` is not implemented — refuse rather
+                // than let a tailscale decision silently ride the proxy.
+                if d.is_tailscale() {
+                    self.refuse_relay(packet, &dest, false, "tailscale is not implemented");
+                    return;
+                }
                 // `isVpn` — `supportsFinalRelay` in the original is the
                 // server capability our `dial_udp` answers: when the channel
                 // cannot open, `udp-policy-not-supported-behaviour` decides —
                 // "REJECT" refuses, anything else falls through to a direct
                 // send (the default is "DIRECT").
-                if self.send_via_backend(dest.clone(), payload, reply.clone(), meta.quic_matched) {
+                let picked = d
+                    .server
+                    .as_ref()
+                    .zip(self.dispatch.as_ref())
+                    .and_then(|(srv, dispatch)| dispatch.backend_for(srv, &rules));
+                if self.send_via_backend(
+                    picked,
+                    dest.clone(),
+                    payload,
+                    reply.clone(),
+                    meta.quic_matched,
+                ) {
                     return;
                 }
                 if self
@@ -514,12 +558,13 @@ impl Entry {
     /// apply `udp-policy-not-supported-behaviour`.
     fn send_via_backend(
         &mut self,
+        backend: Option<Arc<dyn crate::backend::Backend>>,
         dest: Destination,
         payload: &[u8],
         reply: Reply,
         quic: bool,
     ) -> bool {
-        let Some(backend) = self.backend.clone() else {
+        let Some(backend) = backend.or_else(|| self.backend.clone()) else {
             return false;
         };
         let now = self.now();

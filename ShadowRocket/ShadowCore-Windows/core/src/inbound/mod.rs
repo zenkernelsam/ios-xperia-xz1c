@@ -137,6 +137,9 @@ pub struct Consult {
     pub resolver: Option<std::sync::Mutex<crate::dns_tunnel::Resolver>>,
     pub direct: Option<Arc<dyn Backend>>,
     pub pool: Option<crate::udp_entry::SharedPool>,
+    /// `DLWServerManager` — a vpn decision's bound server resolves to the
+    /// backend that carries the flow.
+    pub dispatch: Option<Arc<crate::backend::Dispatch>>,
     started: std::time::Instant,
 }
 
@@ -151,8 +154,15 @@ impl Consult {
             resolver: resolver.map(std::sync::Mutex::new),
             direct,
             pool: None,
+            dispatch: None,
             started: std::time::Instant::now(),
         }
+    }
+
+    /// Wire the per-flow server dispatch (`serverWithName:` lookup).
+    pub fn with_dispatch(mut self, dispatch: Arc<crate::backend::Dispatch>) -> Consult {
+        self.dispatch = Some(dispatch);
+        self
     }
 
     /// Wire the shared fake-IP pool (`DLWDNSContext sharedInstance`).
@@ -248,7 +258,13 @@ fn handle(
                 was_direct = true;
                 final_rule = is_final;
             }
-            Pick::Proxy => {}
+            // A bound server overrides the carrier; an unbound or
+            // unbuildable one leaves the configured backend in place.
+            Pick::Proxy { backend } => {
+                if let Some(b) = backend {
+                    carrier = b;
+                }
+            }
         }
     }
     let remote = match carrier.dial(&req.target) {
@@ -285,15 +301,19 @@ fn handle(
                         return None;
                     }
                     let mut f = c.rules.rule_of_final();
-                    let bound = f
-                        .name
-                        .as_deref()
-                        .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
-                    c.rules.settle(&mut f, bound);
-                    f.is_vpn().then_some(())
+                    bind(c.as_ref(), &mut f);
+                    f.is_vpn().then(|| {
+                        // The FINAL policy's bound server carries the
+                        // retry, not the carrier that just failed.
+                        f.server
+                            .as_ref()
+                            .zip(c.dispatch.as_ref())
+                            .and_then(|(srv, dp)| dp.backend_for(srv, &c.rules))
+                            .unwrap_or_else(|| Arc::clone(&backend))
+                    })
                 });
             match fallback {
-                Some(()) => match backend.dial(&req.target) {
+                Some(fallback_backend) => match fallback_backend.dial(&req.target) {
                     Ok(remote) => {
                         eprintln!("[shadowcore] resolve {host} failed and use proxy");
                         Some(remote)
@@ -350,8 +370,34 @@ enum Pick {
         backend: Arc<dyn Backend>,
         is_final: bool,
     },
-    /// Everything else - the configured backend.
-    Proxy,
+    /// Everything else - the configured backend, or the one the bound
+    /// server built when a dispatch is wired.
+    Proxy { backend: Option<Arc<dyn Backend>> },
+}
+
+/// `maybeVpnWithHost:` against a consult — with a dispatch the policy's
+/// name resolves through `serverWithName:` and the bound server rides
+/// into the decision; without one the configured backend claims PROXY
+/// and unnamed vpn policies.
+fn bind(consult: &Consult, d: &mut crate::rules::Decision) {
+    let rules = &consult.rules;
+    match &consult.dispatch {
+        Some(dispatch) => {
+            let server = if d.vpn_pending() {
+                dispatch.bound(d.name.as_deref().unwrap_or("PROXY"))
+            } else {
+                None
+            };
+            rules.settle_server(d, server);
+        }
+        None => {
+            let bound = d
+                .name
+                .as_deref()
+                .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
+            rules.settle(d, bound);
+        }
+    }
 }
 
 /// `lookupWithPendingData:result:` reduced to the fields a socket request
@@ -425,14 +471,7 @@ fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
             })
         });
     }
-    // `maybeVpnWithHost:` - the single configured backend claims PROXY and
-    // unnamed vpn policies; anything else shadows the way the original's
-    // missing server does.
-    let bound = d
-        .name
-        .as_deref()
-        .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
-    rules.settle(&mut d, bound);
+    bind(consult, &mut d);
     if d.is_reject() {
         return Pick::Reject {
             silent: d.is_reject_drop(),
@@ -446,7 +485,21 @@ fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
             };
         }
     }
-    Pick::Proxy
+    // `DLWTailscaleSocket` is not implemented — refuse rather than let a
+    // tailscale decision silently ride the proxy backend.
+    if d.is_tailscale() {
+        return Pick::Reject { silent: true };
+    }
+    let backend = match (&consult.dispatch, &d.server) {
+        // `backendWithServer:` failing leaves the stream unable to
+        // connect — refuse rather than ride the wrong node.
+        (Some(dispatch), Some(srv)) => match dispatch.backend_for(srv, rules) {
+            Some(b) => Some(b),
+            None => return Pick::Reject { silent: false },
+        },
+        _ => None,
+    };
+    Pick::Proxy { backend }
 }
 
 /// `-[NSString isFakeIp]`'s parse: a v4 literal, or a v6 whose first eight
@@ -709,6 +762,7 @@ fn udp_associate(
                 // silently; needsResolve on a name takes the DNS detour and
                 // the question is asked again by resolved address.
                 let mut want_proxy = true;
+                let mut bound_backend: Option<Arc<dyn Backend>> = None;
                 if let Some(consult) = &consult {
                     let rules = &consult.rules;
                     let mut d = if atyp == 3 {
@@ -716,11 +770,7 @@ fn udp_associate(
                     } else {
                         rules.routing_rule_of_host_port(&host, port)
                     };
-                    let mut bound = d
-                        .name
-                        .as_deref()
-                        .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
-                    rules.settle(&mut d, bound);
+                    bind(consult, &mut d);
                     if d.is_reject() {
                         continue;
                     }
@@ -750,21 +800,27 @@ fn udp_associate(
                             }
                             None => d.mark_resolved(),
                         }
-                        bound = d
-                            .name
-                            .as_deref()
-                            .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
-                        rules.settle(&mut d, bound);
+                        bind(consult, &mut d);
                         if d.is_reject() {
                             continue;
                         }
                     }
-                    want_proxy = !d.is_direct();
+                    want_proxy = !d.is_direct() && !d.is_tailscale();
+                    // The backend a proxy answer relays over — the bound
+                    // server's own when a dispatch is wired, the configured
+                    // one otherwise.
+                    bound_backend = d.server.as_ref().and_then(|srv| {
+                        consult
+                            .dispatch
+                            .as_ref()
+                            .and_then(|dispatch| dispatch.backend_for(srv, rules))
+                    });
                 }
                 // A direct answer, or a vpn server that cannot relay
                 // (`supportsFinalRelay` -> nil server): the socket the flow
                 // gets is the direct one either way.
-                let carrier: Arc<dyn Backend> = if !want_proxy || !backend.udp_capable() {
+                let relay = bound_backend.unwrap_or_else(|| Arc::clone(backend));
+                let carrier: Arc<dyn Backend> = if !want_proxy || !relay.udp_capable() {
                     match consult.as_ref().and_then(|c| c.direct.clone()) {
                         Some(direct) => direct,
                         None => {
@@ -775,7 +831,7 @@ fn udp_associate(
                         }
                     }
                 } else {
-                    Arc::clone(backend)
+                    relay
                 };
                 // quicMatched 0 — the associate path has no UDP-rule meta,
                 // so the binary's sniffer never runs here.
@@ -1882,5 +1938,49 @@ mod tests {
         assert_eq!(got, request);
         assert_eq!(back, b"SHADOWCORE_REPLY");
         let _ = h.join();
+    }
+
+    /// `maybeVpnWithHost:` + `serverWithName:` — a rule naming a node binds
+    /// that node's backend for the flow, while PROXY and misses bind the
+    /// running one. The bound backend's dial lands at its node's relay.
+    #[test]
+    fn a_named_server_rule_binds_its_own_backend() {
+        let (relay_port, reached) = crate::backend::chain_tests::socks5_relay();
+        let mut cfg = crate::config::Config::default();
+        let mut node_b = crate::backend::chain_tests::node("Socks5", relay_port);
+        node_b.title = "NODE-B".into();
+        let mut current = crate::backend::chain_tests::node("direct", 0);
+        current.title = "CURRENT".into();
+        cfg.servers = vec![node_b, current.clone()];
+        let default: Arc<dyn Backend> = Arc::from(crate::backend::direct::new(&current).unwrap());
+        let dispatch = Arc::new(crate::backend::Dispatch::new(
+            Arc::new(cfg),
+            current,
+            Arc::clone(&default),
+        ));
+        let rules = crate::rules::load(
+            "DOMAIN,probe.test,NODE-B\nDOMAIN,grouped.test,GROUP-A\nFINAL,PROXY\n",
+        )
+        .expect("rules");
+        let consult = Arc::new(Consult::new(Arc::new(rules), None, None).with_dispatch(dispatch));
+        // The named node answers with its own backend — a socks5 one whose
+        // CONNECT asks the relay for the flow's target.
+        let picked = match decide("probe.test:443", &consult) {
+            Pick::Proxy {
+                backend: Some(backend),
+            } => backend,
+            _ => panic!("expected a proxy pick with a bound backend"),
+        };
+        assert_eq!(picked.name(), "socks5");
+        let _ = picked.dial("probe.test:443");
+        assert_eq!(reached.join().unwrap(), ("probe.test".to_string(), 443));
+        // A policy-group name misses `serversTable` and falls back to the
+        // running node — the binary's own quirk.
+        match decide("grouped.test:443", &consult) {
+            Pick::Proxy { backend: Some(b) } => {
+                assert_eq!(b.name(), "direct", "group names fall back");
+            }
+            _ => panic!("expected a proxy pick"),
+        }
     }
 }

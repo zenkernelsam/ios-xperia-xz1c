@@ -112,6 +112,9 @@ pub struct Tunnel<D: TunDevice> {
     /// decision), and the backend a `DIRECT` answer is carried on.
     rules: Option<std::sync::Arc<rules::Rules>>,
     direct: Option<Arc<dyn Backend>>,
+    /// `DLWServerManager` — resolves a vpn decision's bound server to the
+    /// backend that carries it (`serverWithName:` + `backendWithServer:`).
+    dispatch: Option<std::sync::Arc<crate::backend::Dispatch>>,
     /// Why the last few flows could not be opened.
     ///
     /// A reset tells the client as much as the engine tells it, but it tells a *caller*
@@ -144,6 +147,7 @@ impl<D: TunDevice> Tunnel<D> {
             udp: None,
             rules: None,
             direct: None,
+            dispatch: None,
             refusals: Vec::new(),
             #[cfg(windows)]
             device_wait: poller::DeviceWait::default(),
@@ -186,6 +190,9 @@ impl<D: TunDevice> Tunnel<D> {
         if let Some(key) = control_key {
             entry.set_control(key);
         }
+        if let Some(dispatch) = &self.dispatch {
+            entry.set_dispatch(std::sync::Arc::clone(dispatch));
+        }
         // The UDP path answers to the same rules and the same backend as TCP:
         // a DIRECT datagram is relayed by the entry itself, anything else
         // rides the backend's datagram channel.
@@ -220,6 +227,18 @@ impl<D: TunDevice> Tunnel<D> {
     /// is what is being observed.
     pub fn set_direct_backend(&mut self, backend: Arc<dyn Backend>) {
         self.direct = Some(backend);
+    }
+
+    /// The server dispatch — `maybeVpnWithHost:` binds the policy's server
+    /// into the decision and the flow rides that node's backend. Also pushed
+    /// into the UDP entry when one is live.
+    pub fn set_dispatch(&mut self, dispatch: std::sync::Arc<crate::backend::Dispatch>) {
+        if let Some(udp) = &self.udp {
+            if let Ok(mut entry) = udp.lock() {
+                entry.set_dispatch(std::sync::Arc::clone(&dispatch));
+            }
+        }
+        self.dispatch = Some(dispatch);
     }
 
     /// The UDP side, once it is installed.
@@ -356,14 +375,27 @@ impl<D: TunDevice> Tunnel<D> {
                     })
                 });
             }
-            // `maybeVpnWithHost:` — the one backend claims PROXY and unnamed
-            // vpn names; anything else shadows direct or, for REJECT-named
-            // policies, reject.
-            let bound = d
-                .name
-                .as_deref()
-                .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
-            rules.settle(&mut d, bound);
+            // `maybeVpnWithHost:` — with a dispatch wired the policy's name
+            // resolves through `serverWithName:` and the bound server rides
+            // into the decision; without one the single backend claims
+            // PROXY and unnamed vpn names the way it always did.
+            match &self.dispatch {
+                Some(dispatch) => {
+                    let server = if d.vpn_pending() {
+                        dispatch.bound(d.name.as_deref().unwrap_or("PROXY"))
+                    } else {
+                        None
+                    };
+                    rules.settle_server(&mut d, server);
+                }
+                None => {
+                    let bound = d
+                        .name
+                        .as_deref()
+                        .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
+                    rules.settle(&mut d, bound);
+                }
+            }
             if d.is_reject() {
                 return Err(if d.is_reject_drop() {
                     "the rule says REJECT-DROP"
@@ -375,6 +407,18 @@ impl<D: TunDevice> Tunnel<D> {
                 if let Some(direct) = &self.direct {
                     return Ok((format!("{host}:{port}"), Arc::clone(direct)));
                 }
+            }
+            // A tailscale answer binds nothing the proxy backend can carry —
+            // `DLWTailscaleSocket` is not implemented, so refuse rather than
+            // silently proxy it.
+            if d.is_tailscale() {
+                return Err("the policy answers TAILSCALE");
+            }
+            if let (Some(dispatch), Some(srv)) = (&self.dispatch, &d.server) {
+                return match dispatch.backend_for(srv, rules) {
+                    Some(backend) => Ok((format!("{host}:{port}"), backend)),
+                    None => Err("the bound server's backend cannot be built"),
+                };
             }
         }
         Ok((format!("{host}:{port}"), Arc::clone(&self.backend)))
