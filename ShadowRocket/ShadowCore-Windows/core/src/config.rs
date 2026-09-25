@@ -527,6 +527,32 @@ fn parse_server(v: &str) -> Server {
             }
             // `obfs-uri` → `path`.
             "obfs-uri" | "obfs_uri" => s.path = v.trim().to_string(),
+            // `transport=xhttp` → `obfs=xhttp`; `extra={json}` merges into
+            // `obfsParam` (a bare obfsParam normalizes to `{"host":s}` first).
+            "transport" if v.trim() == "xhttp" => s.obfs = "xhttp".to_string(),
+            "extra" => {
+                if let Ok(serde_json::Value::Object(extra)) =
+                    serde_json::from_str::<serde_json::Value>(v.trim())
+                {
+                    let mut base = if s.obfs_param.starts_with('{') {
+                        serde_json::from_str::<serde_json::Value>(&s.obfs_param)
+                            .ok()
+                            .and_then(|v| v.as_object().cloned())
+                            .unwrap_or_default()
+                    } else if s.obfs_param.is_empty() {
+                        serde_json::Map::new()
+                    } else {
+                        serde_json::Map::from_iter([(
+                            "host".to_string(),
+                            serde_json::Value::String(s.obfs_param.clone()),
+                        )])
+                    };
+                    for (k, v) in extra {
+                        base.insert(k, v);
+                    }
+                    s.obfs_param = serde_json::Value::Object(base).to_string();
+                }
+            }
             // Mieru: `transport` picks "udp" (the JSON field is `proto`,
             // which the positional form already uses for the Snell version).
             "transport" => s.proto = v.trim().to_string(),
