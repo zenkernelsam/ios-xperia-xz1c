@@ -1058,6 +1058,76 @@ impl Resolver {
         if packet.len() < 12 {
             return Err("a query of fewer than twelve bytes is not a query".into());
         }
+        // type:0 — every live socket but the assigned/system-marked set, each
+        // `isProxyOverHost`-gated.
+        let host = question_host(packet);
+        let servers: Vec<DnsServer> = self
+            .eligible()
+            .into_iter()
+            .filter(|s| host.is_empty() || !s.is_proxy_over_host(&host, &self.proxy_servers))
+            .cloned()
+            .collect();
+        self.resolve_wire_plan(packet, servers)
+    }
+
+    /// `sendDNSQuery:server:`/`sendDNSQuery:servers:` — the named-dispatch
+    /// wire race. `servers` carries the `sendDNSQuery:servers:` list; an
+    /// empty list is the `server:` call whose name argument `server` may
+    /// still supply (nil → the type-0 race). The `mdns` flag is the binary's
+    /// `setMdns:` logic: a single-element list's element decides it, else
+    /// the server name does.
+    fn resolve_wire_named(
+        &mut self,
+        packet: &[u8],
+        servers: &[String],
+        server: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        let mdns = if servers.len() == 1 {
+            servers[0] == "mdns"
+        } else {
+            server == Some("mdns")
+        };
+        let names: Vec<String> = if servers.is_empty() {
+            match server {
+                Some(n) => vec![n.to_string()],
+                None => Vec::new(),
+            }
+        } else {
+            servers.to_vec()
+        };
+        let host = question_host(packet);
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let plan = if refs.is_empty() && server.is_none() {
+            // `sendDNSQuery:server:nil` — the type-0 write set.
+            self.eligible()
+                .into_iter()
+                .cloned()
+                .map(|s| (s, true))
+                .collect()
+        } else {
+            self.dispatch_named(&refs, mdns)
+        };
+        let servers: Vec<DnsServer> = plan
+            .iter()
+            .filter(|(s, gated)| {
+                !*gated || host.is_empty() || !s.is_proxy_over_host(&host, &self.proxy_servers)
+            })
+            .map(|(s, _)| s.clone())
+            .collect();
+        if servers.is_empty() {
+            return Err("the named dispatch wrote no socket".into());
+        }
+        self.resolve_wire_plan(packet, servers)
+    }
+
+    /// The `writeTo:`/`read` race both wire entries share: the client id is
+    /// replaced by `queryId`, every server in the plan is tried in order,
+    /// and the first answer is written back under the original id.
+    fn resolve_wire_plan(
+        &mut self,
+        packet: &[u8],
+        servers: Vec<DnsServer>,
+    ) -> Result<Vec<u8>, String> {
         let other_id = u16::from_be_bytes([packet[0], packet[1]]);
         self.query_counter = self.query_counter.wrapping_add(2);
         if self.query_counter >= 65534 {
@@ -1067,7 +1137,6 @@ impl Resolver {
         let mut wire = packet.to_vec();
         wire[..2].copy_from_slice(&query_id.to_be_bytes());
         let deadline = Instant::now() + Duration::from_secs(2);
-        let servers: Vec<DnsServer> = self.eligible().into_iter().cloned().collect();
         let mut last_err = String::new();
         for server in &servers {
             if Instant::now() >= deadline {
@@ -1093,6 +1162,358 @@ impl Resolver {
         Err(format!(
             "every upstream refused or the query timed out: {last_err}"
         ))
+    }
+
+    /// `sub_1000DE874` — the packet-path dispatcher's sync fold: the decision
+    /// tree the engine runs on every claimed DNS payload before choosing a
+    /// fabricated answer, a rule rejection, a host-record rewrite, or a real
+    /// upstream dispatch. `packet` is the UDP payload; `pool` the fake-IP
+    /// map; `rules` the shared rule manager (a nil manager folds as the
+    /// default rules). Returns the wire answer to write back, or `Drop` for
+    /// the reject-drop arm.
+    pub fn dispatch_packet(
+        &mut self,
+        packet: &[u8],
+        pool: &mut FakeIp,
+        rules: Option<&crate::rules::Rules>,
+        _now: u64,
+    ) -> PacketVerdict {
+        // `ns_initparse` — a payload too short to be a message is dropped
+        // silently; a message whose question cannot be parsed answers
+        // `writeEmptyPacket:` ("utun query error").
+        if packet.len() < 12 {
+            return PacketVerdict::Drop;
+        }
+        let parsed = match dns::parse(packet) {
+            Ok(r) => r,
+            Err(_) => return PacketVerdict::Answer(empty_echo(packet)),
+        };
+        let default_rules;
+        let rules = match rules {
+            Some(r) => r,
+            None => {
+                default_rules = crate::rules::Rules::empty();
+                &default_rules
+            }
+        };
+        let wire = packet.to_vec();
+        let name = if parsed.question.is_empty() {
+            ".".to_string()
+        } else {
+            parsed.question.to_ascii_lowercase()
+        };
+        let qtype = parsed.qtype;
+        let supports_ipv6 = self.ipv6_enabled;
+
+        // `containsString:"/"`, or an A/AAAA question over an invalid domain.
+        let invalid =
+            name.contains('/') || (matches!(qtype, 1 | 28) && !dns::is_valid_domain(&name));
+        // `(type & 0xFFFE) == 0x40` — SVCB/HTTPS needs `allowDNSSvcb`, and
+        // `.invalid` is refused even then; a non-SVCB `.invalid` is refused
+        // outright.
+        let svcb = qtype & 0xFFFE == 0x40;
+        if invalid || name.ends_with(".invalid") || (svcb && !rules.allow_dns_svcb) {
+            return PacketVerdict::Answer(empty_echo(&wire));
+        }
+
+        // `ipv4only.arpa` — the DNS64 synthesis marker answered verbatim.
+        if name == "ipv4only.arpa" {
+            return PacketVerdict::Answer(record_ip_echo(&wire, "192.0.0.171", 60));
+        }
+
+        let local = is_local_fqdn(&name);
+        match qtype {
+            dns::TYPE_A | dns::TYPE_AAAA => {
+                return self.dispatch_a_aaaa(
+                    &wire,
+                    &name,
+                    qtype,
+                    local,
+                    supports_ipv6,
+                    pool,
+                    rules,
+                );
+            }
+            12 => {
+                return self.dispatch_ptr(&wire, &name, rules.allow_dns_all, pool);
+            }
+            _ => {}
+        }
+        if local {
+            // The local-other bitmask matrix: NS/SOA/MX/DNAME/DS/RRSIG/NSEC3
+            // are refused (`0x4888000008044`), TXT/SRV go to mDNS
+            // (`0x200010000`), anything else but ANY rides "system", and ANY
+            // itself is refused.
+            const NX: u64 = 0x4888000008044;
+            const MDNS: u64 = 0x200010000;
+            let bit = if qtype <= 50 { 1u64 << qtype } else { 0 };
+            if bit & NX != 0 {
+                return PacketVerdict::Answer(empty_echo(&wire));
+            }
+            let server = if bit & MDNS != 0 {
+                "mdns"
+            } else if qtype != 255 {
+                "system"
+            } else {
+                return PacketVerdict::Answer(empty_echo(&wire));
+            };
+            return self.wire_dispatch(&wire, &[], Some(server));
+        }
+        // A non-local non-A/AAAA/PTR question: SVCB/HTTPS passed the gate
+        // above; every other type needs `allowDNSAll`.
+        if !svcb && !rules.allow_dns_all {
+            return PacketVerdict::Answer(empty_echo(&wire));
+        }
+        self.wire_dispatch(&wire, &[], None)
+    }
+
+    /// The `v5 == 28 || v5 == 1` arm — magicDNS (no fold: no Tailscale engine
+    /// is attached, so `hasAny` is always false), the `in-addr.arpa` literal
+    /// answer, the pre-rule reject chain, `alwaysRealAddress` → the
+    /// host-record walk, or the fake-IP answer at ttl 1.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_a_aaaa(
+        &mut self,
+        wire: &[u8],
+        name: &str,
+        qtype: u16,
+        local: bool,
+        supports_ipv6: bool,
+        pool: &mut FakeIp,
+        rules: &crate::rules::Rules,
+    ) -> PacketVerdict {
+        // `hasSuffix:".in-addr.arpa"` — an A/AAAA question on the reverse name
+        // is answered with the decoded address itself at ttl 60.
+        if name.ends_with(".in-addr.arpa") {
+            let ip = decode_in_addr_arpa(name)
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            return PacketVerdict::Answer(record_ip_echo(wire, &ip, 60));
+        }
+        if local {
+            return self.dispatch_host_record(
+                wire,
+                name,
+                qtype,
+                true,
+                false,
+                supports_ipv6,
+                pool,
+                rules,
+            );
+        }
+        let decision = rules.pre_rule_of_domain(name);
+        if decision.is_prematching() {
+            if decision.is_reject_no_drop() {
+                // `sub_1000461E0` — "255.255.255.255" at ttl 1.
+                return PacketVerdict::Answer(record_ip_echo(wire, "255.255.255.255", 1));
+            }
+            if !decision.is_reject_drop() {
+                return PacketVerdict::Answer(empty_echo(wire));
+            }
+            return PacketVerdict::Drop;
+        }
+        if !rules.always_real(name) {
+            // `dummyIpRecordForName:type:` → `writePacket:ip:ttl: 1`.
+            let ip = pool.dummy_record(name, qtype, supports_ipv6);
+            return PacketVerdict::Answer(record_ip_echo(wire, &ip, 1));
+        }
+        // `supportsIPv6 || type != 28` — a real-IP AAAA answer on a
+        // v6-less engine is refused instead.
+        if !supports_ipv6 && qtype == dns::TYPE_AAAA {
+            return PacketVerdict::Answer(empty_echo(wire));
+        }
+        self.dispatch_host_record(
+            wire,
+            name,
+            qtype,
+            false,
+            decision.is_domain_direct(),
+            supports_ipv6,
+            pool,
+            rules,
+        )
+    }
+
+    /// `LABEL_68` — the `lookupAddrressWithDomain:` walk and the dispatch it
+    /// falls into: a host record's literal IP (the rule-aware writer
+    /// substitutes a fake at ttl 6 when the direct answer would VPN), its
+    /// `isPtr` question rewrite, or its named servers; no record for a local
+    /// name is `resolveLocal:`, and the remainder picks `$direct`/`system`
+    /// on a domain-direct rule or rides the general dispatch.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_host_record(
+        &mut self,
+        wire: &[u8],
+        name: &str,
+        qtype: u16,
+        local: bool,
+        domain_direct: bool,
+        supports_ipv6: bool,
+        pool: &mut FakeIp,
+        rules: &crate::rules::Rules,
+    ) -> PacketVerdict {
+        let mut wire = wire.to_vec();
+        let mut servers: Vec<String> = Vec::new();
+        let mut replaced = false;
+        match rules.host_record(name) {
+            Some(rec) if rec.is_ip() => {
+                return match rec.ip_with_type(qtype) {
+                    Some(ip) => {
+                        // `writePacket:ip:ttl:domain:direct:ruleManager:` —
+                        // a `direct` arm whose `ruleOfIp:resolved:` would VPN
+                        // substitutes `dummyIpRecordForName:` at ttl 6.
+                        let (ip, ttl) = if domain_direct && rules.rule_of_host(ip, true).is_vpn() {
+                            let q = if ip.contains(':') { 28 } else { 1 };
+                            (pool.dummy_record(name, q, supports_ipv6), 6)
+                        } else {
+                            (ip.to_string(), 60)
+                        };
+                        PacketVerdict::Answer(record_ip_echo(&wire, &ip, ttl))
+                    }
+                    None => PacketVerdict::Answer(empty_echo(&wire)),
+                };
+            }
+            Some(rec) if rec.is_script() => {
+                // `DNSScriptWithName:` — no script engine is folded; a record
+                // whose script exists resolves nowhere, and a missing one
+                // falls to the general dispatch below.
+            }
+            Some(rec) => {
+                if rec.is_ptr() {
+                    // `replacePacket:withDomain:` — the question's name is
+                    // rewritten and the query continues under it.
+                    if let Ok(new_wire) = dns::replace_question_name(&wire, rec.query_value()) {
+                        wire = new_wire;
+                        replaced = true;
+                    }
+                }
+                servers = rec.servers();
+            }
+            None => {
+                if local {
+                    // `resolveLocal:` — v6-less AAAA is refused; the rest is
+                    // the system resolver's answer written back at ttl 60.
+                    if !supports_ipv6 && qtype == dns::TYPE_AAAA {
+                        return PacketVerdict::Answer(empty_echo(&wire));
+                    }
+                    let host = if name.contains('.') {
+                        name.to_string()
+                    } else {
+                        format!("{name}.local")
+                    };
+                    return match resolve_local(&host, 0) {
+                        Ok(res) => {
+                            let ip = if qtype == dns::TYPE_AAAA {
+                                res.ip6.map(|a| a.to_string())
+                            } else {
+                                res.ip4.map(|a| a.to_string())
+                            };
+                            match ip {
+                                Some(ip) => PacketVerdict::Answer(record_ip_echo(&wire, &ip, 60)),
+                                None => PacketVerdict::Answer(empty_echo(&wire)),
+                            }
+                        }
+                        Err(_) => PacketVerdict::Answer(empty_echo(&wire)),
+                    };
+                }
+            }
+        }
+        // `[v20 length] || !isDomainDirect` — a rewritten packet, assigned
+        // servers, or a non-direct rule keeps the named dispatch; only a
+        // domain-direct rule may reroute to `$direct`/`system`.
+        let server: Option<&str> = if replaced || !servers.is_empty() || !domain_direct {
+            None
+        } else if !self.upstreams.servers_of(Pool::Direct).is_empty() {
+            Some("$direct")
+        } else if rules.dns_direct_system {
+            Some("system")
+        } else {
+            None
+        };
+        self.wire_dispatch(&wire, &servers, server)
+    }
+
+    /// The qtype-12 arm — the reverse-name tree: `in-addr.arpa`/`ip6.arpa`
+    /// decodes answer PTR records for fake addresses or `"local"`, DNS-SD
+    /// browse prefixes answer `"local"`, reserved non-fake names and the
+    /// local/service/home suffixes ride mDNS, `._dns-sd.` names ride
+    /// "system", and anything unreserved needs `allowDNSAll` to dispatch.
+    fn dispatch_ptr(
+        &mut self,
+        wire: &[u8],
+        name: &str,
+        allow_dns_all: bool,
+        pool: &mut FakeIp,
+    ) -> PacketVerdict {
+        let browse = dns::is_dns_service_reverse_browse_domain(name);
+        if name.ends_with(".in-addr.arpa") {
+            let ip = decode_in_addr_arpa(name);
+            let reserved = ip.map(|a| is_reserved_ip(IpAddr::V4(a))).unwrap_or(false);
+            if reserved {
+                if browse {
+                    return PacketVerdict::Answer(record_domain_echo(wire, "local", 60));
+                }
+                let a = ip.expect("a reserved name decoded");
+                if pool.is_fake_ip(IpAddr::V4(a)) {
+                    return match pool.domain_of(a) {
+                        Some(d) => {
+                            PacketVerdict::Answer(record_domain_echo(wire, &d.to_string(), 1))
+                        }
+                        None => PacketVerdict::Answer(empty_echo(wire)),
+                    };
+                }
+                return self.wire_dispatch(wire, &[], Some("mdns"));
+            }
+        } else if name.ends_with(".ip6.arpa") {
+            let ip = dns::decode_ip6_arpa(name);
+            let reserved = ip.map(|a| is_reserved_ip(IpAddr::V6(a))).unwrap_or(false);
+            if reserved {
+                if browse {
+                    return PacketVerdict::Answer(record_domain_echo(wire, "local", 60));
+                }
+                // `fd00:1234:ffff::10` is the tunnel's own v6 address — its
+                // PTR answers "local"; any other reserved v6 rides mDNS.
+                let a = ip.expect("a reserved name decoded");
+                if a != Ipv6Addr::new(0xfd00, 0x1234, 0xffff, 0, 0, 0, 0, 0x10) {
+                    return self.wire_dispatch(wire, &[], Some("mdns"));
+                }
+                return PacketVerdict::Answer(record_domain_echo(wire, "local", 60));
+            }
+        } else {
+            if !name.ends_with(".service.arpa")
+                && !name.ends_with(".home.arpa")
+                && !name.ends_with(".local")
+            {
+                let server = name.contains("._dns-sd.").then_some("system");
+                return self.wire_dispatch(wire, &[], server);
+            }
+            return self.wire_dispatch(wire, &[], Some("mdns"));
+        }
+        // A decoded but unreserved reverse name — `allowDNSAll` lets it ride
+        // the general dispatch; otherwise it is refused.
+        if allow_dns_all {
+            self.wire_dispatch(wire, &[], None)
+        } else {
+            PacketVerdict::Answer(empty_echo(wire))
+        }
+    }
+
+    /// `LABEL_159` — the `DLWDNSQuery` send: `servers:` when the host record
+    /// named upstreams, `server:` for the pool name the tree picked, or the
+    /// type-0 race when neither exists. A successful upstream answer is the
+    /// packet's reply verbatim (`writePacket:answer:`); a failed dispatch is
+    /// refused like an unparsed question.
+    fn wire_dispatch(
+        &mut self,
+        wire: &[u8],
+        servers: &[String],
+        server: Option<&str>,
+    ) -> PacketVerdict {
+        match self.resolve_wire_named(wire, servers, server) {
+            Ok(resp) => PacketVerdict::Answer(resp),
+            Err(_) => PacketVerdict::Answer(empty_echo(wire)),
+        }
     }
 
     /// `dnsSocket:didReceiveData:`'s answer walk for one wire response: the
@@ -1523,19 +1944,65 @@ fn is_local_fqdn(host: &str) -> bool {
     !h.contains('.') || h.ends_with(".local") || h.ends_with(".localhost")
 }
 
-/// `decodeInAddrArpa` — a `d.c.b.a.in-addr.arpa` name is its own answer, the
-/// octets read back in reverse.
+/// `decodeInAddrArpa` — scans backward over the four labels immediately
+/// before `.in-addr.arpa`, accumulating decimal digits into octet slots;
+/// leading labels are ignored, missing slots stay zero, and non-digit bytes
+/// wrap into the slot the way the binary's byte arithmetic does.
 fn decode_in_addr_arpa(host: &str) -> Option<Ipv4Addr> {
     let h = host.strip_suffix(".in-addr.arpa")?;
     let mut octets = [0u8; 4];
-    let mut parts = h.split('.');
-    for slot in octets.iter_mut().rev() {
-        *slot = parts.next()?.parse().ok()?;
-    }
-    if parts.next().is_some() {
-        return None;
+    let mut slot = 0usize;
+    let mut mul: i64 = 1;
+    for &c in h.as_bytes().iter().rev() {
+        if c == b'.' {
+            slot += 1;
+            if slot == 4 {
+                break;
+            }
+            mul = 1;
+        } else {
+            octets[slot] = octets[slot].wrapping_add(((c as i64 - 48) * mul) as u8);
+            mul *= 10;
+        }
     }
     Some(Ipv4Addr::from(octets))
+}
+
+/// The packet path's outcome — `writePacket:` variants produce an answer to
+/// write back; the reject-drop arm consumes the packet silently.
+pub enum PacketVerdict {
+    /// `writePacket:answer:`/`writePacket:ip:ttl:`/`writeEmptyPacket:` —
+    /// response bytes for the client.
+    Answer(Vec<u8>),
+    /// `isRejectDrop` — nothing is written.
+    Drop,
+}
+
+/// The packet path's question-name read — `parseRecord:record:section:`'s
+/// name field (`v110`) run through `lowercaseString`. An unparsable packet
+/// yields the empty string.
+fn question_host(packet: &[u8]) -> String {
+    dns::parse(packet)
+        .map(|r| r.question.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// `writeEmptyPacket:` — the NXDOMAIN echo; a payload too short to patch is
+/// answered with nothing at all.
+fn empty_echo(packet: &[u8]) -> Vec<u8> {
+    dns::nxdomain_echo(packet).unwrap_or_default()
+}
+
+/// `writePacket:ip:ttl:` — the fabricated address answer; a construction
+/// failure falls to the NXDOMAIN echo rather than silence.
+fn record_ip_echo(packet: &[u8], ip: &str, ttl: u32) -> Vec<u8> {
+    dns::record_ip(packet, ip, ttl).unwrap_or_else(|_| empty_echo(packet))
+}
+
+/// `recordWithData:domain:ttl:queryId:` + `writePacket:answer:` — the PTR
+/// answer; same failure fold as the address record.
+fn record_domain_echo(packet: &[u8], domain: &str, ttl: u32) -> Vec<u8> {
+    dns::record_domain(packet, domain, ttl).unwrap_or_else(|_| empty_echo(packet))
 }
 
 /// `resolveLocal:` — the system resolver answers a local FQDN; the first
@@ -1871,25 +2338,31 @@ fn run_pooled(
     }
 }
 
-/// The engine's `dummyIpRecordForName:type:`: hand the queried name a fake address and
-/// answer with it, asking nobody.
+/// `dummyIpRecordForName:type:` + `writePacket:ip:ttl:` — hand the queried
+/// name a fake address and answer with it, asking nobody. An AAAA question
+/// gets the pseudo v6 form when the tunnel supports IPv6 and the ordinary
+/// `::ffff:` mapped text when it does not; either way `record_ip` writes it
+/// back as the asked family.
 ///
-/// The address comes from the pool, so asking twice for the same name answers with the
-/// same address - which is what makes the reverse lookup on the way back work.
+/// The address comes from the pool, so asking twice for the same name answers
+/// with the same address - which is what makes the reverse lookup on the way
+/// back work.
 pub fn dummy_answer(
     pool: &mut FakeIp,
     query: &[u8],
     ttl: u32,
-) -> Result<(Vec<u8>, Ipv4Addr), String> {
+    supports_ipv6: bool,
+) -> Result<(Vec<u8>, String), String> {
     if query.len() < 12 {
         return Err("a query of fewer than twelve bytes is not a query".into());
     }
-    let (name, _) = dns::decode_name(query, 12)?;
+    let (name, next) = dns::decode_name(query, 12)?;
     if name.is_empty() {
         return Err("a query with no name cannot be answered from the pool".into());
     }
-    let addr = pool.assign(&name);
-    Ok((dns::fake_answer(query, addr, ttl)?, addr))
+    let qtype = u16::from_be_bytes([query[next], query[next + 1]]);
+    let ip = pool.dummy_record(&name, qtype, supports_ipv6);
+    Ok((dns::record_ip(query, &ip, ttl)?, ip))
 }
 
 /// The reverse direction: what a fake destination stands for, which is how a
@@ -2146,21 +2619,22 @@ mod tests {
         let mut pool = FakeIp::default_range().expect("default");
         let query = dns::query_a(0x4242, "ads.example").expect("query");
 
-        let (bytes, addr) = dummy_answer(&mut pool, &query, 60).expect("answer");
+        let (bytes, addr) = dummy_answer(&mut pool, &query, 60, false).expect("answer");
         let parsed = dns::parse(&bytes).expect("parse");
+        let v4: Ipv4Addr = addr.parse().expect("the A answer is a v4 string");
         assert_eq!(parsed.id, 0x4242, "the query's id came back");
         assert_eq!(parsed.question, "ads.example");
-        assert_eq!(parsed.addresses(), vec![addr]);
-        assert!(pool.contains(addr), "the answer's address is from the pool");
+        assert_eq!(parsed.addresses(), vec![v4]);
+        assert!(pool.contains(v4), "the answer's address is from the pool");
 
         // The reverse direction, which is what a connection on a fake address needs.
         assert_eq!(
-            name_for(&pool, IpAddr::V4(addr)).as_deref(),
+            name_for(&pool, IpAddr::V4(v4)).as_deref(),
             Some("ads.example")
         );
 
         // Idempotent: the same name does not consume a second address.
-        let (again, addr2) = dummy_answer(&mut pool, &query, 60).expect("answer");
+        let (again, addr2) = dummy_answer(&mut pool, &query, 60, false).expect("answer");
         assert_eq!(addr, addr2);
         assert_eq!(
             parsed.addresses(),
@@ -2169,13 +2643,46 @@ mod tests {
         assert_eq!(pool.live(), 1);
     }
 
+    /// `dummyIpRecordForName:type:` — an AAAA question takes the pseudo v6
+    /// form under `supportsIPv6` and the ordinary `::ffff:` mapped text
+    /// without it; `record_ip` writes either as an AAAA record.
+    #[test]
+    fn an_aaaa_question_gets_the_typed_fake_record() {
+        let mut pool = FakeIp::default_range().expect("default");
+        let query = dns::query_aaaa(0x7777, "ads.example").expect("query");
+
+        let (bytes, ip) = dummy_answer(&mut pool, &query, 1, true).expect("answer");
+        assert!(ip.starts_with("::ffff:0:"), "the pseudo form: {ip}");
+        let parsed = dns::parse(&bytes).expect("parse");
+        let v6 = parsed.addresses_v6();
+        assert_eq!(v6.len(), 1, "one AAAA answer");
+        assert!(
+            pool.is_fake_ip(IpAddr::V6(v6[0])),
+            "the pseudo form is recognised back: {v6:?}"
+        );
+
+        let (bytes, ip) = dummy_answer(&mut pool, &query, 1, false).expect("answer");
+        assert!(ip.starts_with("::ffff:"), "the mapped text: {ip}");
+        assert!(!ip.starts_with("::ffff:0:"), "not the pseudo form: {ip}");
+        let parsed = dns::parse(&bytes).expect("parse");
+        let v6 = parsed.addresses_v6();
+        assert_eq!(v6.len(), 1);
+        assert!(
+            pool.is_fake_ip(IpAddr::V6(v6[0])),
+            "the mapped form is recognised back: {v6:?}"
+        );
+    }
+
     #[test]
     fn a_query_with_nothing_to_answer_is_refused() {
         let mut pool = FakeIp::default_range().expect("default");
-        assert!(dummy_answer(&mut pool, &[0u8; 4], 60).is_err(), "no header");
+        assert!(
+            dummy_answer(&mut pool, &[0u8; 4], 60, false).is_err(),
+            "no header"
+        );
         let root = dns::query_a(1, ".").expect("query");
         assert!(
-            dummy_answer(&mut pool, &root, 60).is_err(),
+            dummy_answer(&mut pool, &root, 60, false).is_err(),
             "the root has no name"
         );
         assert_eq!(pool.live(), 0, "and nothing was allocated trying");
@@ -3900,5 +4407,449 @@ mod tests {
             .resolve("self.test", &ResolveOptions::default(), 1)
             .expect("empty ok");
         assert!(!res.has_any(), "the gated fallback server wrote nothing");
+    }
+
+    // ---- A56: `sub_1000DE874` — the packet-path dispatcher ----
+
+    /// A dispatcher-harness resolver: one System-pool UDP upstream at `at`,
+    /// a fake-IP pool, and optional rules.
+    fn dispatch(
+        r: &mut Resolver,
+        packet: &[u8],
+        rules: Option<&crate::rules::Rules>,
+    ) -> (PacketVerdict, FakeIp) {
+        let mut pool = FakeIp::default_range().expect("pool");
+        let v = r.dispatch_packet(packet, &mut pool, rules, 0);
+        (v, pool)
+    }
+
+    /// The wire answer's decoded form, for assertions that care about the
+    /// record rather than the bytes.
+    fn answer_ip(v: &PacketVerdict) -> Option<(u8, Option<Ipv4Addr>)> {
+        match v {
+            PacketVerdict::Answer(bytes) => {
+                let r = dns::parse(bytes).expect("answer parses");
+                let ip = r
+                    .answers
+                    .iter()
+                    .filter_map(|a| match a.rdata {
+                        RData::A(v4) => Some(v4),
+                        _ => None,
+                    })
+                    .next();
+                Some((r.rcode, ip))
+            }
+            PacketVerdict::Drop => None,
+        }
+    }
+
+    /// A payload too short to parse is consumed silently — `ns_initparse`
+    /// failing writes nothing at all.
+    #[test]
+    fn an_unparsable_payload_is_dropped() {
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(&mut r, &[0u8; 4], None);
+        assert!(matches!(v, PacketVerdict::Drop));
+    }
+
+    /// A header whose question does not decode is the "utun query error" arm
+    /// — `writeEmptyPacket:`'s NXDOMAIN echo.
+    #[test]
+    fn an_unparsable_question_is_refused() {
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let mut packet = dns::query_a(7, "ok.test").unwrap();
+        packet.truncate(14); // the question's name is cut mid-label
+        let (v, _) = dispatch(&mut r, &packet, None);
+        // `writeEmptyPacket:` echoes the raw payload verbatim with the flags
+        // patched to 0x8183 — the echo itself does not parse.
+        let bytes = match v {
+            PacketVerdict::Answer(b) => b,
+            _ => panic!("answered"),
+        };
+        assert_eq!(bytes.len(), packet.len());
+        assert_eq!(&bytes[..2], &packet[..2]);
+        assert_eq!(bytes[2..4], [0x81, 0x83]);
+        assert_eq!(&bytes[4..], &packet[4..]);
+    }
+
+    /// `containsString:"/"` and an invalid A-domain both end at
+    /// `writeEmptyPacket:`.
+    #[test]
+    fn malformed_names_are_refused() {
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(&mut r, &dns::query(7, "a/b.test", 1).unwrap(), None);
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+        let (v, _) = dispatch(&mut r, &dns::query(7, "-bad.test", 1).unwrap(), None);
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+        let (v, _) = dispatch(&mut r, &dns::query(7, "gone.invalid", 1).unwrap(), None);
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+    }
+
+    /// `(type & 0xFFFE) == 0x40` — SVCB/HTTPS is refused unless
+    /// `allow-dns-svcb`, and even then `.invalid` is refused.
+    #[test]
+    fn the_svcb_gate() {
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let q = dns::query(9, "svc.test", 64).unwrap();
+        // Default rules: allow-dns-svcb absent => false => NXDOMAIN.
+        let rules = crate::rules::load("").expect("rules");
+        let (v, _) = dispatch(&mut r, &q, Some(&rules));
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+        // allow-dns-svcb lets it dispatch; with no reachable upstream the
+        // dispatch failure itself is refused.
+        let rules = crate::rules::load("[General]\nallow-dns-svcb = true").expect("rules");
+        let (v, _) = dispatch(&mut r, &q, Some(&rules));
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+        let (v, _) = dispatch(
+            &mut r,
+            &dns::query(9, "svc.invalid", 64).unwrap(),
+            Some(&rules),
+        );
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+    }
+
+    /// `ipv4only.arpa` is answered with the literal DNS64 marker at ttl 60.
+    #[test]
+    fn ipv4only_arpa_answers_the_marker() {
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(&mut r, &dns::query_a(3, "ipv4only.arpa").unwrap(), None);
+        let (rcode, ip) = answer_ip(&v).expect("answered");
+        assert_eq!(rcode, 0);
+        assert_eq!(ip, Some(Ipv4Addr::new(192, 0, 0, 171)));
+    }
+
+    /// An A question on `*.in-addr.arpa` answers with the decoded address at
+    /// ttl 60 — the arm inside the A/AAAA tree.
+    #[test]
+    fn an_in_addr_name_answers_with_itself() {
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(
+            &mut r,
+            &dns::query_a(4, "4.3.2.1.in-addr.arpa").unwrap(),
+            None,
+        );
+        let (rcode, ip) = answer_ip(&v).expect("answered");
+        assert_eq!(rcode, 0);
+        assert_eq!(ip, Some(Ipv4Addr::new(1, 2, 3, 4)));
+    }
+
+    /// A non-local A question under default rules takes the
+    /// `dummyIpRecordForName:` arm — the pool's address at ttl 1, and the
+    /// reverse lookup names it back.
+    #[test]
+    fn a_plain_a_question_gets_a_fake_address() {
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, pool) = dispatch(&mut r, &dns::query_a(5, "foo.test").unwrap(), None);
+        let (rcode, ip) = answer_ip(&v).expect("answered");
+        assert_eq!(rcode, 0);
+        let ip = ip.expect("an address");
+        assert!(pool.contains(ip));
+        assert_eq!(pool.domain_of(ip), Some("foo.test"));
+        let resp = match v {
+            PacketVerdict::Answer(b) => dns::parse(&b).unwrap(),
+            _ => panic!("answered"),
+        };
+        assert_eq!(resp.answers[0].ttl, 1);
+    }
+
+    /// The same for AAAA — the pseudo-v6 record form under a v6-capable
+    /// engine, the `::ffff:` mapped form under a v6-less one.
+    #[test]
+    fn a_plain_aaaa_question_gets_a_fake_v6() {
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        r.ipv6_enabled = true;
+        let (v, pool) = dispatch(&mut r, &dns::query_aaaa(5, "v6.test").unwrap(), None);
+        let bytes = match v {
+            PacketVerdict::Answer(b) => b,
+            _ => panic!("answered"),
+        };
+        let resp = dns::parse(&bytes).unwrap();
+        let v6 = resp
+            .answers
+            .iter()
+            .filter_map(|a| match a.rdata {
+                RData::Aaaa(a) => Some(a),
+                _ => None,
+            })
+            .next()
+            .expect("a AAAA answer");
+        assert!(pool.is_fake_ip(IpAddr::V6(v6)));
+
+        let mut r2 = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v2, _) = dispatch(&mut r2, &dns::query_aaaa(6, "v6b.test").unwrap(), None);
+        let bytes2 = match v2 {
+            PacketVerdict::Answer(b) => b,
+            _ => panic!("answered"),
+        };
+        let resp2 = dns::parse(&bytes2).unwrap();
+        let mapped = resp2
+            .answers
+            .iter()
+            .filter_map(|a| match a.rdata {
+                RData::Aaaa(a) => Some(a),
+                _ => None,
+            })
+            .next()
+            .expect("a AAAA answer");
+        let o = mapped.octets();
+        assert_eq!(&o[..12], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]);
+    }
+
+    /// `alwaysRealAddressWithDomain:` — a listed name dispatches upstream
+    /// instead of taking the fake arm; a v6-less engine refuses the AAAA.
+    #[test]
+    fn always_real_ip_dispatches_upstream() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 9], 60);
+        let mut r = resolver(at);
+        let rules = crate::rules::load("[General]\nalways-real-ip = real.test").expect("rules");
+        let (v, pool) = dispatch(&mut r, &dns::query_a(8, "real.test").unwrap(), Some(&rules));
+        let (rcode, ip) = answer_ip(&v).expect("answered");
+        assert_eq!(rcode, 0);
+        assert_eq!(ip, Some(Ipv4Addr::new(93, 184, 216, 9)));
+        assert!(!pool.contains(ip.unwrap()));
+        handle.join().expect("stub");
+
+        // The same name under a v6-less engine refuses the AAAA question.
+        let mut r2 = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(
+            &mut r2,
+            &dns::query_aaaa(8, "real.test").unwrap(),
+            Some(&rules),
+        );
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+    }
+
+    /// A matched REJECT-NODROP rule answers "255.255.255.255" at ttl 1;
+    /// REJECT-DROP consumes the packet; a REJECT-200 echo is refused.
+    #[test]
+    fn matched_reject_rules_end_the_packet() {
+        let rules = crate::rules::load(
+            "DOMAIN,nodrop.test,REJECT-NO-DROP\nDOMAIN,drop.test,REJECT-DROP\nDOMAIN,http.test,REJECT-200",
+        )
+        .expect("rules");
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(
+            &mut r,
+            &dns::query_a(1, "nodrop.test").unwrap(),
+            Some(&rules),
+        );
+        let (rcode, ip) = answer_ip(&v).expect("answered");
+        assert_eq!(rcode, 0);
+        assert_eq!(ip, Some(Ipv4Addr::new(255, 255, 255, 255)));
+
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(&mut r, &dns::query_a(1, "drop.test").unwrap(), Some(&rules));
+        assert!(matches!(v, PacketVerdict::Drop));
+
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(&mut r, &dns::query_a(1, "http.test").unwrap(), Some(&rules));
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+    }
+
+    /// `[Host]` IP records answer verbatim at ttl 60, and a record with no
+    /// address of the asked family is refused.
+    #[test]
+    fn host_ip_records_answer_directly() {
+        // Non-local names reach the host-record walk only under
+        // `alwaysReal` — the fake arm answers them otherwise.
+        let rules = crate::rules::load(
+            "[General]\nalways-real-ip = pinned.test, v6only.test\n[Host]\npinned.test = 10.9.8.7\nv6only.test = 2001:db8::7",
+        )
+        .expect("rules");
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(
+            &mut r,
+            &dns::query_a(1, "pinned.test").unwrap(),
+            Some(&rules),
+        );
+        let (rcode, ip) = answer_ip(&v).expect("answered");
+        assert_eq!(rcode, 0);
+        assert_eq!(ip, Some(Ipv4Addr::new(10, 9, 8, 7)));
+
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(
+            &mut r,
+            &dns::query_a(1, "v6only.test").unwrap(),
+            Some(&rules),
+        );
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+    }
+
+    /// A host record whose direct answer would VPN is substituted with a
+    /// pool address at ttl 6 — `writePacket:ip:ttl:domain:direct:`.
+    #[test]
+    fn a_vpn_host_answer_is_substituted() {
+        // `always-real-ip` opens the host-record walk; the domain rule makes
+        // `direct` true, and the literal answer's `ruleOfIp` is VPN — so the
+        // writer substitutes a pool address at ttl 6.
+        let rules = crate::rules::load(
+            "[General]\nalways-real-ip = proxied.test\n[Host]\nproxied.test = 93.184.216.8\n[Rule]\nDOMAIN-SUFFIX,proxied.test,DIRECT\nIP-CIDR,93.184.216.8/32,PROXY",
+        )
+        .expect("rules");
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, pool) = dispatch(
+            &mut r,
+            &dns::query_a(1, "proxied.test").unwrap(),
+            Some(&rules),
+        );
+        let bytes = match v {
+            PacketVerdict::Answer(b) => b,
+            _ => panic!("answered"),
+        };
+        let resp = dns::parse(&bytes).unwrap();
+        let ip = resp.addresses().first().copied().expect("an A answer");
+        assert!(pool.contains(ip));
+        assert_eq!(resp.answers[0].ttl, 6);
+        assert_eq!(pool.domain_of(ip), Some("proxied.test"));
+    }
+
+    /// `isPtr` — the question is rewritten and dispatched under the record's
+    /// target name.
+    #[test]
+    fn a_ptr_record_rewrites_and_dispatches() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 11], 60);
+        let mut r = resolver(at);
+        let rules = crate::rules::load(
+            "[General]\nalways-real-ip = alias.test\n[Host]\nalias.test = real.test",
+        )
+        .expect("rules");
+        let (v, _) = dispatch(
+            &mut r,
+            &dns::query_a(1, "alias.test").unwrap(),
+            Some(&rules),
+        );
+        let (rcode, ip) = answer_ip(&v).expect("answered");
+        assert_eq!(rcode, 0);
+        assert_eq!(ip, Some(Ipv4Addr::new(93, 184, 216, 11)));
+        handle.join().expect("stub");
+    }
+
+    /// `server:` records dispatch to the named upstream — the `sendDNSQuery:servers:` arm.
+    #[test]
+    fn a_server_record_dispatches_to_named_upstreams() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 12], 60);
+        // The record names the stub by its address.
+        let rules = crate::rules::load(&format!(
+            "[General]\nalways-real-ip = named.test\n[Host]\nnamed.test = server:{at}"
+        ))
+        .expect("rules");
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(
+            &mut r,
+            &dns::query_a(1, "named.test").unwrap(),
+            Some(&rules),
+        );
+        let (rcode, ip) = answer_ip(&v).expect("answered");
+        assert_eq!(rcode, 0);
+        assert_eq!(ip, Some(Ipv4Addr::new(93, 184, 216, 12)));
+        handle.join().expect("stub");
+    }
+
+    /// The local-other matrix: SOA (6) and ANY (255) are refused.
+    #[test]
+    fn local_other_qtypes_follow_the_bitmask() {
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(&mut r, &dns::query(2, "printer", 6).unwrap(), None);
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+        let (v, _) = dispatch(&mut r, &dns::query(2, "printer", 255).unwrap(), None);
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+    }
+
+    /// `allowDNSAll` gates non-local non-A/AAAA/PTR questions.
+    #[test]
+    fn allow_dns_all_gates_other_qtypes() {
+        let rules = crate::rules::load("[General]\nallow-dns-all = false").expect("rules");
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let (v, _) = dispatch(
+            &mut r,
+            &dns::query(2, "txt.test", 16).unwrap(),
+            Some(&rules),
+        );
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+    }
+
+    /// PTR on a fake address answers with the mapped domain at ttl 1; an
+    /// unmapped in-range address is refused.
+    #[test]
+    fn ptr_on_a_fake_address_names_the_domain() {
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let mut pool = FakeIp::default_range().expect("pool");
+        let fake = pool.assign("mapped.test");
+        let rev = format!(
+            "{}.{}.{}.{}.in-addr.arpa",
+            fake.octets()[3],
+            fake.octets()[2],
+            fake.octets()[1],
+            fake.octets()[0]
+        );
+        let packet = dns::query(2, &rev, 12).unwrap();
+        let v = r.dispatch_packet(&packet, &mut pool, None, 0);
+        let bytes = match v {
+            PacketVerdict::Answer(b) => b,
+            _ => panic!("answered"),
+        };
+        let resp = dns::parse(&bytes).unwrap();
+        assert_eq!(resp.answers.len(), 1);
+        assert_eq!(resp.answers[0].rtype, 12);
+        assert_eq!(resp.answers[0].ttl, 1);
+
+        // The same range but an unmapped slot — in-range but no name.
+        let gap = Ipv4Addr::from(u32::from(fake) + 1);
+        if !pool.contains(gap) {
+            // pick a slot inside the pool that is still free
+        }
+        let unmapped = Ipv4Addr::from(u32::from(pool.base()) + pool.live() as u32 + 7);
+        let rev2 = format!(
+            "{}.{}.{}.{}.in-addr.arpa",
+            unmapped.octets()[3],
+            unmapped.octets()[2],
+            unmapped.octets()[1],
+            unmapped.octets()[0]
+        );
+        let v = r.dispatch_packet(&dns::query(3, &rev2, 12).unwrap(), &mut pool, None, 0);
+        assert_eq!(answer_ip(&v).expect("answered").0, 3);
+    }
+
+    /// A DNS-SD browse name over a reserved reverse answers `"local"` at
+    /// ttl 60.
+    #[test]
+    fn dns_sd_browse_names_answer_local() {
+        let mut r = resolver(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
+        let packet = dns::query(2, "b._dns-sd._udp.0.0.0.10.in-addr.arpa", 12).unwrap();
+        let (v, _) = dispatch(&mut r, &packet, None);
+        let bytes = match v {
+            PacketVerdict::Answer(b) => b,
+            _ => panic!("answered"),
+        };
+        let resp = dns::parse(&bytes).unwrap();
+        assert_eq!(resp.answers[0].rtype, 12);
+        assert_eq!(resp.answers[0].ttl, 60);
+    }
+
+    /// A domain-direct rule with a direct pool sends the packet there —
+    /// `sendDNSQuery:server:` with `"$direct"`.
+    #[test]
+    fn a_direct_rule_picks_the_direct_pool() {
+        let (at, handle) = stub(1, 0, [93, 184, 216, 14], 60);
+        let rules = crate::rules::load("DOMAIN-SUFFIX,direct.test,DIRECT").expect("rules");
+        let mut ups = Upstreams::new();
+        ups.push(Pool::Direct, DnsServer::udp(at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+        // always-real-ip so the host-record walk runs and the direct chain
+        // can pick $direct.
+        let rules2 = crate::rules::load(
+            "[General]\nalways-real-ip = direct.test\n[Rule]\nDOMAIN-SUFFIX,direct.test,DIRECT",
+        )
+        .expect("rules");
+        let _ = rules;
+        let (v, _) = dispatch(
+            &mut r,
+            &dns::query_a(1, "direct.test").unwrap(),
+            Some(&rules2),
+        );
+        let (rcode, ip) = answer_ip(&v).expect("answered");
+        assert_eq!(rcode, 0);
+        assert_eq!(ip, Some(Ipv4Addr::new(93, 184, 216, 14)));
+        handle.join().expect("stub");
     }
 }

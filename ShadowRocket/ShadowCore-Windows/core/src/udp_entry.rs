@@ -253,23 +253,34 @@ impl Entry {
         self.refusals.push(reason);
     }
 
-    /// Answer a query from the pool, the way `dummyIpRecordForName:type:` does, and wrap
-    /// it as a datagram from the engine's own DNS address back to the client.
+    /// Answer a query through `sub_1000DE874` — the packet-path dispatcher:
+    /// fabricated answers (fake-IP ttl 1, host records, reverse-PTR arms,
+    /// `ipv4only.arpa`), the rule reject chain, and the named dispatches the
+    /// tree picks are run inside it, so this only wraps the verdict as a
+    /// datagram from the engine's DNS address back to the client. With no
+    /// resolver the dispatcher cannot dispatch upstreams, so the entry keeps
+    /// its old fallback — the fake answer or the NXDOMAIN echo.
     fn answer_from_pool(&mut self, query: &[u8], to: Ipv4Addr, to_port: u16) -> Option<Vec<u8>> {
-        // The guard cannot outlive the match arms — `refuse` needs `self`
-        // mutable, so the pool's answer is computed in a scoped block first.
-        // Locking the field (not `self.pool()`) keeps the borrow disjoint.
-        let answered = {
+        let now = self.now();
+        let verdict = {
             let mut pool = self.pool.lock().expect("pool");
-            dns_tunnel::dummy_answer(&mut pool, query, FAKE_TTL)
-                .map(|(answer, _)| (answer, pool.dns_address()))
+            let dns_addr = pool.dns_address();
+            let verdict = match self.resolver.as_mut() {
+                Some(r) => r.dispatch_packet(query, &mut pool, self.rules.as_deref(), now),
+                None => match dns_tunnel::dummy_answer(&mut pool, query, FAKE_TTL, false) {
+                    Ok((answer, _)) => dns_tunnel::PacketVerdict::Answer(answer),
+                    Err(_) => dns_tunnel::PacketVerdict::Answer(
+                        crate::dns::nxdomain_echo(query).unwrap_or_default(),
+                    ),
+                },
+            };
+            (verdict, dns_addr)
         };
-        match answered {
-            Ok((answer, dns)) => Some(udp_packet::reply(dns, self.dns_port, to, to_port, &answer)),
-            Err(e) => {
-                self.refuse(format!("the query could not be answered: {e}"));
-                None
-            }
+        match verdict {
+            (dns_tunnel::PacketVerdict::Answer(answer), dns_addr) if !answer.is_empty() => Some(
+                udp_packet::reply(dns_addr, self.dns_port, to, to_port, &answer),
+            ),
+            _ => None,
         }
     }
 

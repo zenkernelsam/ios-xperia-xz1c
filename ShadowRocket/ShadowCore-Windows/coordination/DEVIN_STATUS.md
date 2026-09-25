@@ -5,7 +5,7 @@ iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1�
 candidate_head: UNSET
 candidate_fingerprint: UNSET
 feedback_seen: R011
-updated_at: 2026-09-24
+updated_at: 2026-09-25
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
@@ -1996,3 +1996,18 @@ unresolvable policy does not gate; the type-3 re-dispatch is gated too
 - Full suite -> **963 passed / 0 failed / 146 ignored** (exit 0,
   39.77s).
 - `cargo fmt` clean.
+
+## A56 — clone `sub_1000DE874` (the packet-path dispatcher) + `[Host]`/`always-real-ip`/rule-aware writer — DONE
+
+**Evidence:** `core/artifacts/de874_dispatch.c` (persisted Hex-Rays of `sub_1000DE874`), `-_NSString_decodeInAddrArpa_.10018cef8.c`, `-_DLWRuleResult_maybeVpnWithHost_name__.1001bf0e0.c`, `-_DLWDNSTunnel_writePacket_ip_ttl_domain_direct_ruleManager__.1000e1fd8.c`, `-[DLWHostRecord ...]` corpus files.
+
+**Cloned (`core/src/dns_tunnel.rs`, `core/src/rules.rs`, `core/src/dns.rs`):**
+- `dispatch_packet` — the full `sub_1000DE874` tree: ns_initparse drop, "utun query error" NXDOMAIN echo, `/`-in-name + invalid-domain refusal, SVCB/HTTPS (`0x40/0x41`) gated on `allow-dns-svcb`, `.invalid` NXDOMAIN, `ipv4only.arpa` → 192.0.0.171@60, magicDNS arm (no fold — no Tailscale engine, `hasAny` false), `in-addr.arpa` A/AAAA self-answer, local-FQDN bitmask (`NX=0x4888000008044` refuse, `MDNS=0x200010000` mdns, else system), pre-rule reject chain (prematch → reject-nodrop 255.255.255.255@1 / reject-drop silent / other-reject NXDOMAIN), `alwaysReal` → LABEL_68 host-record walk, `dummyIpRecordForName:` fake @ttl 1.
+- `dispatch_host_record` — LABEL_68: `isIP` → `ipWithType:` verbatim @60 (no family → NXDOMAIN) via the rule-aware writer; `isPtr` → `replacePacket:withDomain:` question rewrite; `isScript` → no engine folded, falls to dispatch; `servers` → `sendDNSQuery:servers:`; no record + local → `resolveLocal:`; tail picks `$direct`/`system` on `isDomainDirect` + `directServers`/`dns-direct-system`.
+- `dispatch_ptr` — qtype-12 tree: reserved `in-addr.arpa` → fake-IP PTR@1 (`domainOfAddress`) or mdns; DNS-SD browse prefixes → PTR "local"@60; `ip6.arpa` reserved → `fd00:1234:ffff::10` "local"@60 else mdns; `.service.arpa`/`.home.arpa`/`.local` → mdns; `._dns-sd.` → system; unreserved → `allowDNSAll` gate.
+- `PacketVerdict::{Answer, Drop}` + `empty_echo`/`record_ip_echo`/`record_domain_echo`/`question_host` helpers; wired into `udp_entry::answer_from_pool`.
+- `rules.rs`: `HostRecord` (isIP/isPtr/isScript/wildcard `type&0xCF`, `ip_with_type`, `query_value`, `servers` split+dedup), `[Host]` section parse, `[General]` keys `always-ip-address`/`always-real-ip`/`allow-dns-svcb`/`allow-dns-all`/`allow-dns-probe`/`dns-direct-system`, `always_real()`, `host_record()` (exact then `*` wildcard).
+- `decode_in_addr_arpa` — byte-faithful back-scan: last 4 labels before the suffix, zero-padded slots, wrapping digit arithmetic (browse-prefixed names decode).
+- Rule-aware writer arm: `direct && rule_of_host(ip, resolved=true).is_vpn()` → `dummy_record` @ttl 6 (corrected from the composed routing call — the binary uses `ruleOfIp:resolved:` + `maybeVpnWithHost:` which only enriches the result).
+
+**Tests:** +26 dispatcher legs — unparsable drop/echo, `/`+invalid refusal, `.invalid`, `ipv4only.arpa`, `in-addr.arpa` self-answer (A + PTR), DNS-SD browse "local", host IP/PTR/server records under `always-real-ip`, VPN substitution ttl 6, `$direct`/system/mdns dispatch arms, `allow-dns-all` gate, local bitmask. Suite **990/0/146** (1 parallel-load flake in `tls::shutdown_write_queues_close_notify` — passes solo). `cargo test dns_tunnel` = 89/0.

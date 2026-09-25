@@ -287,45 +287,222 @@ pub fn parse(buf: &[u8]) -> Result<Response, String> {
     })
 }
 
-/// The answer the engine writes itself when it hands a name a fake address: the
-/// query's id and question echoed, the response bit set, and one record.
-///
-/// The question is copied from the query rather than re-encoded, so a name with
-/// anything unusual in it - a case a server matched, a label this codec would have
-/// to guess at - comes back exactly as it was asked.
-pub fn fake_answer(query: &[u8], addr: Ipv4Addr, ttl: u32) -> Result<Vec<u8>, String> {
+/// The part of a query the fabricated answers all share: the id kept verbatim,
+/// flags `0x8180`, one question echoed and the counts pre-set for one answer -
+/// `*(_WORD *)(v12 + 2) = 0x10001008081LL` plus `word[5] = 0` in
+/// `recordWithData:ip:ttl:queryId:`. The question is copied rather than
+/// re-encoded, so an unusual name comes back exactly as it was asked, and the
+/// packet is truncated at the first question's end (`setLength:`) — any
+/// additional records the query carried are dropped.
+fn record_shell(query: &[u8], answers: u16) -> Result<(Vec<u8>, usize), String> {
     let head = query
         .get(..12)
         .ok_or_else(|| "the query has no header to answer".to_string())?;
-    let (_, after_question) = {
-        let (name, next) = decode_name(query, 12)?;
-        (name, next)
-    };
-    let question_end = after_question + 4;
+    let (_, after_name) = decode_name(query, 12)?;
+    let question_end = after_name + 4;
     let question = query
         .get(12..question_end)
         .ok_or_else(|| "the query has no whole question to answer".to_string())?;
 
     let mut out = Vec::with_capacity(question_end + 16);
-    out.extend_from_slice(&head[..2]); // the same id
-                                       // QR set, recursion desired echoed, recursion available: this is an answer, and
-                                       // there is no upstream behind it to be asked.
-    let flags = FLAG_QR | FLAG_RD | FLAG_RA;
+    out.extend_from_slice(&head[..2]); // the same id — queryId 0xFFFFFFFF keeps it
+    let flags = FLAG_QR | FLAG_RD | FLAG_RA; // 0x8180
     out.extend_from_slice(&flags.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes()); // one question
-    out.extend_from_slice(&1u16.to_be_bytes()); // one answer
-    out.extend_from_slice(&0u16.to_be_bytes()); // no authority
-    out.extend_from_slice(&0u16.to_be_bytes()); // no additional
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&answers.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(question);
-    // The answer's name is a pointer to the question's, which is what a server does
-    // and what keeps the answer shorter than a repeated name.
+    Ok((out, question_end))
+}
+
+/// `-[DLWDNSTunnel recordWithData:ip:ttl:queryId:]` — one address answer, or
+/// `writeNoErrorEmptyPacket:`'s no-error empty answer when `ip` is empty
+/// (ANCOUNT drops to zero, the NODATA shape). An ip containing `:` is an AAAA
+/// record (`inet_pton` 16 bytes); anything else is written as four
+/// dot-separated octets. The binary's ttl argument is a u16 — the wire's high
+/// half is the constant's `00 00`, so the value here truncates the same way.
+pub fn record_ip(query: &[u8], ip: &str, ttl: u32) -> Result<Vec<u8>, String> {
+    if ip.is_empty() {
+        let (out, _) = record_shell(query, 0)?;
+        return Ok(out);
+    }
+    let (mut out, _) = record_shell(query, 1)?;
     out.extend_from_slice(&[0xC0, 0x0C]);
-    out.extend_from_slice(&TYPE_A.to_be_bytes());
-    out.extend_from_slice(&CLASS_IN.to_be_bytes());
-    out.extend_from_slice(&ttl.to_be_bytes());
-    out.extend_from_slice(&4u16.to_be_bytes());
-    out.extend_from_slice(&addr.octets());
+    if ip.contains(':') {
+        let v6: Ipv6Addr = ip
+            .parse()
+            .map_err(|_| format!("{ip:?} is not an IPv6 address"))?;
+        out.extend_from_slice(&TYPE_AAAA.to_be_bytes());
+        out.extend_from_slice(&CLASS_IN.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // ttl high half
+        out.extend_from_slice(&(ttl as u16).to_be_bytes());
+        out.extend_from_slice(&16u16.to_be_bytes());
+        out.extend_from_slice(&v6.octets());
+    } else {
+        let v4: Ipv4Addr = ip
+            .parse()
+            .map_err(|_| format!("{ip:?} is not an IPv4 address"))?;
+        out.extend_from_slice(&TYPE_A.to_be_bytes());
+        out.extend_from_slice(&CLASS_IN.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&(ttl as u16).to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&v4.octets());
+    }
     Ok(out)
+}
+
+/// `-[DLWDNSTunnel recordWithData:domain:ttl:queryId:]` — the PTR answer the
+/// in-addr.arpa arm writes: `C0 0C`, type `00 0C` (PTR), class IN, and the
+/// name encoded as labels is the rdata. `ttl` truncates to the low u16 the
+/// same way the binary's u16 argument does.
+pub fn record_domain(query: &[u8], name: &str, ttl: u32) -> Result<Vec<u8>, String> {
+    const TYPE_PTR: u16 = 12;
+    let (mut out, _) = record_shell(query, 1)?;
+    let rdata = encode_name(name)?;
+    out.extend_from_slice(&[0xC0, 0x0C]);
+    out.extend_from_slice(&TYPE_PTR.to_be_bytes());
+    out.extend_from_slice(&CLASS_IN.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(ttl as u16).to_be_bytes());
+    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    out.extend_from_slice(&rdata);
+    Ok(out)
+}
+
+/// `-[DLWDNSTunnel replacePacket:withDomain:]` — rewrite the question's name
+/// in place for a host-record `isPtr` arm: the twelve-byte header verbatim,
+/// the new name as dot-split labels, then everything from the original name's
+/// root zero onward — qtype, qclass, and any records the query carried.
+/// Like the original's raw label walk, a compression pointer inside the
+/// question name is not followed.
+pub fn replace_question_name(query: &[u8], name: &str) -> Result<Vec<u8>, String> {
+    let head = query
+        .get(..12)
+        .ok_or_else(|| "the query has no header to rewrite".to_string())?;
+    let mut at = 12;
+    while at < query.len() {
+        let len = query[at] as usize;
+        if len == 0 {
+            break;
+        }
+        at += len + 1;
+    }
+    let tail = query
+        .get(at..)
+        .ok_or_else(|| "the query has no root label to keep".to_string())?;
+    let mut out = Vec::with_capacity(12 + name.len() + tail.len() + 1);
+    out.extend_from_slice(head);
+    for label in name.split('.') {
+        if label.is_empty() {
+            continue;
+        }
+        let bytes = label.as_bytes();
+        if bytes.len() > 63 {
+            return Err(format!("the replacement label {label} is over 63 bytes"));
+        }
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    }
+    out.extend_from_slice(tail);
+    Ok(out)
+}
+
+/// `-[DLWDNSTunnel writeEmptyPacket:]` — the whole UDP payload echoed back
+/// with the flags word patched to `0x8183`: a refusal that keeps the id,
+/// the question and whatever else the query carried. Payloads too short to
+/// hold a flags word cannot be answered even this way.
+pub fn nxdomain_echo(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 4 {
+        return None;
+    }
+    let mut out = query.to_vec();
+    out[2..4].copy_from_slice(&0x8183u16.to_be_bytes());
+    Some(out)
+}
+
+/// `-[DLWDNSTunnel writeNoErrorEmptyPacket:]` — the no-error empty answer:
+/// `record_ip` with no address, which is the NODATA shape.
+pub fn noerror_empty(query: &[u8]) -> Result<Vec<u8>, String> {
+    record_ip(query, "", 60)
+}
+
+/// `-[NSString isValidDomain]` — the gate the dispatcher puts on A/AAAA
+/// questions before anything else: one to 253 UTF-16 units of
+/// `[A-Za-z0-9_-]` and dots; no empty or over-63-unit label, no label ending
+/// in `-`, `-` never first or last; and the *last* label must begin with a
+/// letter (the tracked `v8` flag resets at every dot, so only the final
+/// label's first character counts).
+pub fn is_valid_domain(name: &str) -> bool {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let n = units.len();
+    if n == 0 || n > 253 {
+        return false;
+    }
+    let mut label_letter = false;
+    let mut label_len = 0usize;
+    let mut prev = 0u16;
+    for (i, &c) in units.iter().enumerate() {
+        if c == 46 {
+            label_letter = false;
+            if label_len == 0 || label_len > 63 || prev == 45 {
+                return false;
+            }
+            label_len = 0;
+        } else {
+            let folded = c & 0xDF;
+            if folded.wrapping_sub(65) > 25 {
+                if c == 45 && (label_len == 0 || n - i == 1) {
+                    return false;
+                }
+                if c != 95 && c != 45 && (c as u32).wrapping_sub(58) < 0xFFFF_FFF6 {
+                    return false;
+                }
+            } else {
+                label_letter |= label_len == 0;
+            }
+            label_len += 1;
+        }
+        prev = c;
+    }
+    label_letter && prev != 45 && label_len != 0 && label_len < 64
+}
+
+/// `-[NSString isDNSServiceReverseBrowseDomain]` — the three DNS-SD browse
+/// prefixes the PTR arm recognises.
+pub fn is_dns_service_reverse_browse_domain(name: &str) -> bool {
+    name.starts_with("b._dns-sd._udp.")
+        || name.starts_with("db._dns-sd._udp.")
+        || name.starts_with("lb._dns-sd._udp.")
+}
+
+/// `decodeIP6Arpa` — the nibble-reversed `*.ip6.arpa` form decoded back to an
+/// address, the v6 counterpart of `decode_in_addr_arpa`.
+pub fn decode_ip6_arpa(name: &str) -> Option<Ipv6Addr> {
+    let body = name.strip_suffix(".ip6.arpa")?;
+    let mut nibbles = Vec::with_capacity(32);
+    for part in body.split('.') {
+        if part.len() != 1 {
+            return None;
+        }
+        nibbles.push(u8::from_str_radix(part, 16).ok()?);
+    }
+    if nibbles.len() != 32 {
+        return None;
+    }
+    nibbles.reverse();
+    let mut octets = [0u8; 16];
+    for (i, pair) in nibbles.chunks_exact(2).enumerate() {
+        octets[i] = pair[0] << 4 | pair[1];
+    }
+    Some(Ipv6Addr::from(octets))
+}
+
+/// The answer the engine writes itself when it hands a name a fake address:
+/// `record_ip` on the dotted form.
+pub fn fake_answer(query: &[u8], addr: Ipv4Addr, ttl: u32) -> Result<Vec<u8>, String> {
+    record_ip(query, &addr.to_string(), ttl)
 }
 
 fn be16(buf: &[u8], at: usize) -> u16 {
@@ -586,5 +763,146 @@ mod tests {
             ids.windows(2).any(|w| w[0] != w[1]),
             "all eight were the same"
         );
+    }
+
+    /// `writeEmptyPacket:` — the whole payload comes back with only the flags
+    /// word patched to `0x8183`: id, counts and every section preserved.
+    #[test]
+    fn a_refusal_is_the_query_echoed_with_nxdomain_flags() {
+        let q = query_a(0x1234, "ads.example").expect("query");
+        let echoed = nxdomain_echo(&q).expect("echoable");
+        assert_eq!(echoed.len(), q.len(), "a pure echo keeps every byte");
+        assert_eq!(&echoed[..2], &q[..2], "same id");
+        assert_eq!(be16(&echoed, 2), 0x8183, "QR|RD|RA + NXDOMAIN");
+        assert_eq!(&echoed[4..], &q[4..], "everything else untouched");
+        assert!(nxdomain_echo(&[0u8; 3]).is_none(), "no room for the flags");
+    }
+
+    /// `writeNoErrorEmptyPacket:` — `record_ip` with an empty address: the
+    /// `0x8180` shell, the question echoed, and ANCOUNT zero - the NODATA
+    /// shape, not a refusal.
+    #[test]
+    fn an_empty_record_is_a_no_error_empty_answer() {
+        let q = query_a(0x4321, "nas.local").expect("query");
+        let out = noerror_empty(&q).expect("answer");
+        assert_eq!(&out[..2], &q[..2], "same id");
+        assert_eq!(be16(&out, 2), 0x8180, "no error, recursion available");
+        assert_eq!(be16(&out, 4), 1, "the question stays");
+        assert_eq!(be16(&out, 6), 0, "and there is no answer");
+        assert_eq!(out.len(), q.len(), "question only, nothing appended");
+    }
+
+    /// `recordWithData:ip:` — an address containing `:` is written as a
+    /// sixteen-byte AAAA, otherwise as four octets of A. The fake-IP arm
+    /// passes ttl 1.
+    #[test]
+    fn a_record_ip_picks_the_family_from_the_address_text() {
+        let q = query_aaaa(0x9999, "ads.example").expect("query");
+        let out = record_ip(&q, "::ffff:0:c612:5", 1).expect("answer");
+        let parsed = parse(&out).expect("parse");
+        assert_eq!(parsed.id, 0x9999);
+        assert_eq!(parsed.answers.len(), 1);
+        assert_eq!(parsed.answers[0].rtype, TYPE_AAAA);
+        assert_eq!(parsed.answers[0].ttl, 1, "the fake arm's ttl");
+        assert_eq!(
+            parsed.addresses_v6(),
+            vec!["::ffff:0:c612:5".parse::<Ipv6Addr>().expect("v6")]
+        );
+
+        let q = query_a(0x9999, "ads.example").expect("query");
+        let out = record_ip(&q, "198.18.0.5", 60).expect("answer");
+        let parsed = parse(&out).expect("parse");
+        assert_eq!(parsed.answers[0].rtype, TYPE_A);
+        assert_eq!(parsed.addresses(), vec![Ipv4Addr::new(198, 18, 0, 5)]);
+        assert!(record_ip(&q, "not-an-ip", 60).is_err());
+    }
+
+    /// `recordWithData:domain:` — the PTR answer: a `C0 0C` name, type 12,
+    /// and the domain written as labels is the rdata.
+    #[test]
+    fn a_domain_record_is_a_ptr_answer() {
+        let q = query(0x2222, "5.0.18.198.in-addr.arpa", 12).expect("query");
+        let out = record_domain(&q, "nas.local", 1).expect("answer");
+        let parsed = parse(&out).expect("parse");
+        assert_eq!(parsed.id, 0x2222);
+        assert_eq!(parsed.answers.len(), 1);
+        assert_eq!(parsed.answers[0].rtype, 12, "a PTR record");
+        assert_eq!(parsed.answers[0].ttl, 1);
+        // The rdata is the label-encoded name - read it back off the wire.
+        let rdata = encode_name("nas.local").expect("name");
+        let at = out.len() - rdata.len();
+        let (name, _) = decode_name(&out, at).expect("the rdata name");
+        assert_eq!(name, "nas.local");
+    }
+
+    /// `isValidDomain`'s edge set: last label must open with a letter, no
+    /// label is empty, over 63, or ends in `-`, and `-` never opens a label
+    /// or ends the name. Underscores and digits pass elsewhere.
+    #[test]
+    fn a_domain_is_valid_the_way_the_binary_checks() {
+        assert!(is_valid_domain("example.com"));
+        assert!(is_valid_domain("a.b.c.d.e"));
+        assert!(is_valid_domain("xn--bcher-kva.example"));
+        assert!(is_valid_domain("_dmarc.example.com"), "underscores pass");
+        assert!(
+            is_valid_domain("123.abc"),
+            "only the last label needs a letter"
+        );
+        assert!(
+            !is_valid_domain("example.123"),
+            "the last label must open with a letter"
+        );
+        assert!(!is_valid_domain("-bad.com"), "hyphen opens a label");
+        assert!(!is_valid_domain("bad-.com"), "hyphen ends a label");
+        assert!(!is_valid_domain("bad-.com."), "still ends in hyphen");
+        assert!(!is_valid_domain("a..b"), "an empty label");
+        assert!(!is_valid_domain("bad.com-"), "hyphen ends the name");
+        assert!(!is_valid_domain("."), "the root is not a domain here");
+        assert!(!is_valid_domain(""), "nor is empty");
+        assert!(
+            !is_valid_domain(&format!("{}.com", "a".repeat(64))),
+            "a label past 63"
+        );
+        assert!(is_valid_domain(&format!("{}.com", "a".repeat(63))));
+        assert!(!is_valid_domain(&"a.".repeat(127)), "past 253 in total");
+        assert!(!is_valid_domain("bad!name.com"), "outside the charset");
+    }
+
+    /// `decodeIP6Arpa` — the nibble-reversed arpa form decodes to the address.
+    #[test]
+    fn an_ip6_arpa_name_decodes_its_nibbles() {
+        // fd00:1234:ffff:0000:0000:0000:0000:0010 spelled as the arpa form:
+        // the whole address's thirty-two nibbles in reverse order.
+        let name = "0.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.\
+                    f.f.f.f.4.3.2.1.0.0.d.f.ip6.arpa";
+        let v6 = decode_ip6_arpa(name).expect("decodes");
+        assert_eq!(v6, "fd00:1234:ffff::10".parse::<Ipv6Addr>().expect("v6"));
+        assert!(
+            decode_ip6_arpa("1.2.3.ip6.arpa").is_none(),
+            "too few nibbles"
+        );
+        assert!(decode_ip6_arpa("x.y.ip6.arpa").is_none(), "not hex");
+        assert!(decode_ip6_arpa("a.b.c").is_none(), "not the suffix");
+    }
+
+    /// The three DNS-SD browse prefixes are the only recognised ones.
+    #[test]
+    fn the_dns_sd_browse_prefixes_are_the_recorded_three() {
+        assert!(is_dns_service_reverse_browse_domain(
+            "b._dns-sd._udp.example"
+        ));
+        assert!(is_dns_service_reverse_browse_domain(
+            "db._dns-sd._udp.example"
+        ));
+        assert!(is_dns_service_reverse_browse_domain(
+            "lb._dns-sd._udp.example"
+        ));
+        assert!(!is_dns_service_reverse_browse_domain(
+            "x._dns-sd._udp.example"
+        ));
+        assert!(!is_dns_service_reverse_browse_domain(
+            "b._dns-sd._tcp.example"
+        ));
+        assert!(!is_dns_service_reverse_browse_domain("example.com"));
     }
 }

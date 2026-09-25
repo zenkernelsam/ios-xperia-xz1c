@@ -220,6 +220,46 @@ impl FakeIp {
         self.by_addr.get(&u32::from(addr)).map(String::as_str)
     }
 
+    /// `-[NSString isFakeIp]` — the membership test the dispatcher runs on
+    /// strings: an IPv4 literal inside the range, or an IPv6 form whose first
+    /// eight bytes are zero, whose bytes 8..12 are `ff ff 00 00` (the
+    /// `::ffff:0:x:x` pseudo form) or `00 00 ff ff` (the ordinary mapped
+    /// form), and whose last four bytes mask onto the base.
+    pub fn is_fake_ip(&self, addr: std::net::IpAddr) -> bool {
+        match addr {
+            std::net::IpAddr::V4(v4) => self.contains(v4),
+            std::net::IpAddr::V6(v6) => {
+                let o = v6.octets();
+                if o[..8] != [0; 8] {
+                    return false;
+                }
+                let mid = &o[8..12];
+                if mid != [0xff, 0xff, 0, 0] && mid != [0, 0, 0xff, 0xff] {
+                    return false;
+                }
+                let tail = u32::from_be_bytes([o[12], o[13], o[14], o[15]]);
+                (tail & self.mask) == self.base
+            }
+        }
+    }
+
+    /// `-[DLWDNSTunnel dummyIpRecordForName:type:]` — the string the packet
+    /// path feeds `writePacket:ip:ttl:`: the dotted fake for an A query, and
+    /// for AAAA the `fakeIPv4ToIPv6` pseudo form when IPv6 is supported or
+    /// the ordinary `"::ffff:a.b.c.d"` mapped text when it is not.
+    pub fn dummy_record(&mut self, name: &str, qtype: u16, supports_ipv6: bool) -> String {
+        let addr = self.assign(name);
+        if qtype == 28 {
+            if supports_ipv6 {
+                self.pseudo_v6(addr)
+            } else {
+                format!("::ffff:{addr}")
+            }
+        } else {
+            addr.to_string()
+        }
+    }
+
     pub fn live(&self) -> usize {
         self.by_addr.len()
     }

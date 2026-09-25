@@ -79,6 +79,11 @@ use std::net::IpAddr;
 
 /// `reject` bit of a packed rule value.
 const V_REJECT: u64 = 0x20;
+/// The `prematching` flag — bit 33 of the packed value. `isPreMatching`
+/// (`value & 0x200000020 == 0x200000020`) reads it together with the reject
+/// bit, so a *matched* REJECT is what the packet path refuses on; the FINAL
+/// default and the built-in `.local` answer are stamped without it.
+const V_PREMATCH: u64 = 0x2_0000_0000;
 /// `direct` bit.
 const V_DIRECT: u64 = 0x40;
 /// `vpn` (proxy) bit; also selects byte1 field widths.
@@ -425,6 +430,24 @@ impl SuffixTrie {
         }
         best.map(|(v, k, n)| (*v, k.clone(), n.clone()))
     }
+}
+
+/// The `DLWDomainTrie.searchDomain` fold for a plain string list: a name hits
+/// when it equals an entry or ends with `.`+entry, and `*.`-prefixed entries
+/// additionally match strictly deeper names (`*.a.com` takes `x.a.com`, not
+/// `a.com` — a bare `a.com` entry still takes both).
+fn suffix_hit(list: &[String], host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    list.iter().any(|e| {
+        let e = e.as_str();
+        if let Some(rest) = e.strip_prefix("*.") {
+            host.ends_with(rest)
+                && host.len() > rest.len()
+                && host.as_bytes()[host.len() - rest.len() - 1] == b'.'
+        } else {
+            host == e || host.ends_with(&format!(".{e}"))
+        }
+    })
 }
 
 /// A longest-prefix table: lengths index buckets of (masked-addr, value, name)
@@ -1690,6 +1713,172 @@ fn rule_set_for_url<'a>(name: &str, sets: &'a HashMap<String, String>) -> &'a st
 
 /// The loaded rule set: every table `routingRuleOfDomain:ip:port:` consults,
 /// compiled from `[Rule]`-syntax text into the structures the original keeps.
+/// `DLWHostRecord` — one `[Host]`-section record. The low type nibble is the
+/// record kind (`type & 0xCF`): 0 a literal-IP record, 1 a PTR/domain record
+/// (`isPtr`), 2 a named-servers record (`isServer`), 3 a DNS script
+/// (`isScript`). Bit 4 (`type >> 4 & 1`) is `isStar`, the `*.` wildcard mark.
+/// For the text fold the kind derives from the value's shape the way the
+/// config sync does: `server:`/`@` prefixes name upstreams, `script:` names a
+/// script, parseable IPs fill `items`/`items6`, and anything else is a domain
+/// record.
+#[derive(Clone, Debug, Default)]
+pub struct HostRecord {
+    /// The record's value string — the `[Host]` right-hand side.
+    pub value: String,
+    /// `type` — kind in the low nibble, `isStar` at bit 4.
+    pub rtype: u8,
+    /// `items` — IPv4 answers, or the comma-item list of an IP record.
+    pub items: Vec<String>,
+    /// `items6` — IPv6 answers.
+    pub items6: Vec<String>,
+}
+
+impl HostRecord {
+    /// `initWithValue:type:` — a comma list or an `inet_pton`-parseable value
+    /// fills the item arrays; everything else leaves them empty.
+    pub fn new(value: &str, rtype: u8) -> HostRecord {
+        let mut rec = HostRecord {
+            value: value.to_string(),
+            rtype,
+            ..Default::default()
+        };
+        if (rtype & 0xCF) == 0 {
+            if value.contains(',') {
+                rec.parse_items();
+            } else if value.parse::<std::net::Ipv4Addr>().is_ok() {
+                rec.items = vec![value.to_string()];
+            } else if value.parse::<std::net::Ipv6Addr>().is_ok() {
+                rec.items6 = vec![value.to_string()];
+            }
+        } else if (rtype & 0xCF) == 1 && value.contains(',') {
+            rec.parse_items();
+        }
+        rec
+    }
+
+    /// The `[Host]` text form of `initWithValue:type:` — kind inferred from
+    /// the value: `server:`/`@` named upstreams (2), `script:` a script (3),
+    /// an IP or comma-IP list a literal answer (0), anything else a domain
+    /// record (1). The prefixes are consumed rather than stored — the
+    /// `host` table rows the binary reads carry the bare value, which is what
+    /// `servers`/`DNSScriptWithName:` and `queryValue` all consume. A leading
+    /// `*.` on the left-hand name is `isStar`, set by the caller.
+    pub fn from_host_value(value: &str) -> HostRecord {
+        let v = value.trim();
+        let (value, rtype) = if let Some(rest) = v.strip_prefix("server:") {
+            (rest.to_string(), 2u8)
+        } else if v == "@" {
+            ("system".to_string(), 2)
+        } else if let Some(rest) = v.strip_prefix("script:") {
+            (rest.to_string(), 3)
+        } else if v.parse::<std::net::IpAddr>().is_ok() || v.contains(',') {
+            (v.to_string(), 0)
+        } else {
+            (v.to_string(), 1)
+        };
+        HostRecord::new(&value, rtype)
+    }
+
+    /// `parseItems` — the comma/space/tab item list, deduped in first-seen
+    /// order like `parseServersWithValue:`'s `NSOrderedSet`.
+    fn parse_items(&mut self) {
+        let mut items = Vec::new();
+        let mut items6 = Vec::new();
+        for item in self.value.split([',', ' ', '\t']).filter(|s| !s.is_empty()) {
+            if let Ok(ip) = item.parse::<std::net::IpAddr>() {
+                let list = if ip.is_ipv4() {
+                    &mut items
+                } else {
+                    &mut items6
+                };
+                if !list.iter().any(|s| s == item) {
+                    list.push(item.to_string());
+                }
+            } else if !items.iter().any(|s| s == item) {
+                items.push(item.to_string());
+            }
+        }
+        self.items = items;
+        self.items6 = items6;
+    }
+
+    /// `isIP` — `type & 0xCF == 0`.
+    pub fn is_ip(&self) -> bool {
+        self.rtype & 0xCF == 0
+    }
+
+    /// `isPtr` — `type & 0xCF == 1`.
+    pub fn is_ptr(&self) -> bool {
+        self.rtype & 0xCF == 1
+    }
+
+    /// `isServer` — `type & 0xCF == 2`.
+    pub fn is_server(&self) -> bool {
+        self.rtype & 0xCF == 2
+    }
+
+    /// `isScript` — `type & 0xCF == 3`.
+    pub fn is_script(&self) -> bool {
+        self.rtype & 0xCF == 3
+    }
+
+    /// `isStar` — `(type >> 4) & 1`, the `*.` wildcard mark.
+    pub fn is_star(&self) -> bool {
+        self.rtype & 0x10 != 0
+    }
+
+    /// `ipWithType:` — `items` for an A question, `items6` otherwise; a
+    /// multi-item record answers one entry at random (`arc4random_uniform`).
+    pub fn ip_with_type(&self, qtype: u16) -> Option<&str> {
+        let list = if qtype == 1 {
+            &self.items
+        } else {
+            &self.items6
+        };
+        if list.is_empty() {
+            return None;
+        }
+        if list.len() == 1 {
+            return list.first().map(String::as_str);
+        }
+        let mut b = [0u8; 4];
+        let idx = match getrandom::fill(&mut b) {
+            Ok(()) => (u32::from_be_bytes(b) as usize) % list.len(),
+            Err(_) => 0,
+        };
+        Some(&list[idx])
+    }
+
+    /// `servers` — a server record's value split on `, \t` and deduped in
+    /// first-seen order (`parseServersWithValue:`'s `NSOrderedSet`).
+    pub fn servers(&self) -> Vec<String> {
+        if !self.is_server() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for item in self.value.split([',', ' ', '\t']).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|s| *s == item) {
+                out.push(item.to_string());
+            }
+        }
+        out
+    }
+
+    /// `hasAssignedDNSServers` — a non-empty `servers` list.
+    pub fn has_assigned_dns_servers(&self) -> bool {
+        !self.servers().is_empty()
+    }
+
+    /// `queryValue` — `ptr`, else the first item, else `value`.
+    pub fn query_value(&self) -> &str {
+        self.items
+            .first()
+            .or_else(|| self.items6.first())
+            .map(String::as_str)
+            .unwrap_or(&self.value)
+    }
+}
+
 pub struct Rules {
     /// DOMAIN and DOMAIN-SUFFIX rules — the compiled trie's stand-in.
     domains: SuffixTrie,
@@ -1760,6 +1949,26 @@ pub struct Rules {
     pub scripting_enable: bool,
     /// `hideVPNIcon` — `[General] hide-vpn-icon`, default false.
     pub hide_vpn_icon: bool,
+    /// `allowDNSSvcb` — `[General] allow-dns-svcb`, default false: whether a
+    /// SVCB/HTTPS question may run the packet-path tree at all.
+    pub allow_dns_svcb: bool,
+    /// `allowDNSAll` — `[General] allow-dns-all`, default **true** when the
+    /// key is absent: whether a non-A/AAAA/PTR question for a non-local name
+    /// may dispatch upstream.
+    pub allow_dns_all: bool,
+    /// `allowDNSProbe` — `[General] allow-dns-probe`, default false.
+    pub allow_dns_probe: bool,
+    /// `alwaysIPAddress` — `[General] always-ip-address`, default false: every
+    /// name answered with a real upstream resolution instead of a fake one.
+    pub always_ip_address: bool,
+    /// `alwaysRealIPTrie` — the `[General] always-real-ip` domain list.
+    pub always_real_ip: Vec<String>,
+    /// `isDNSDirectSystem` — `[General] dns-direct-system`, default false:
+    /// a domain-direct packet-path dispatch falls to `"system"` when no
+    /// direct pool exists.
+    pub dns_direct_system: bool,
+    /// `hostTrie` — the `[Host]` section's records keyed by domain.
+    pub hosts: HashMap<String, HostRecord>,
     /// Whether any non-FINAL rule exists — the signal `setupTrieRule` checks
     /// before deriving a routing type.
     any_rule: bool,
@@ -1824,6 +2033,11 @@ impl Rules {
             }
         }
         let mut d = Decision::new(value);
+        if query.is_some() {
+            // A trie hit or a wildcard override — a real rule produced the
+            // value, so the prematch flag rides on it.
+            d.value |= V_PREMATCH;
+        }
         d.flags |= F_DOMAIN;
         d.query = query;
         d.name = pname;
@@ -1910,6 +2124,9 @@ impl Rules {
             }
         }
         let mut d = Decision::new(stamp_ip_path(value));
+        if matched {
+            d.value |= V_PREMATCH;
+        }
         d.query = query;
         d.name = pname;
         d.cidr = prefix_len as u16;
@@ -2204,6 +2421,39 @@ impl Rules {
         self.udp_whitelist.is_empty() || index_set_contains(&self.udp_whitelist, port as u32)
     }
 
+    /// `alwaysRealAddressWithDomain:` — `alwaysIPAddress` globally, or a
+    /// `alwaysRealIPTrie.searchDomain` hit: a suffix match over the
+    /// `always-real-ip` list, wildcard entries included.
+    pub fn always_real(&self, host: &str) -> bool {
+        if self.always_ip_address {
+            return true;
+        }
+        suffix_hit(&self.always_real_ip, host)
+    }
+
+    /// `lookupAddrressWithDomain:` — `hostTrie.searchDomain`'s fold: the
+    /// longest suffix match over the `[Host]` keys, where a `*.`-keyed record
+    /// (`isStar`) matches deeper names but not the apex itself. The exact
+    /// name is tried first, then each progressively shorter parent suffix —
+    /// wildcard keys sit one label deeper than the plain key at the same
+    /// suffix, so each parent probes `*.` first.
+    pub fn host_record(&self, host: &str) -> Option<&HostRecord> {
+        let mut name = host.trim_end_matches('.');
+        if let Some(rec) = self.hosts.get(name) {
+            return Some(rec);
+        }
+        while let Some((_, rest)) = name.split_once('.') {
+            name = rest;
+            if let Some(rec) = self.hosts.get(&format!("*.{name}")) {
+                return Some(rec);
+            }
+            if let Some(rec) = self.hosts.get(name) {
+                return Some(rec);
+            }
+        }
+        self.hosts.get("*")
+    }
+
     /// `preRuleOfDomain:` — logical rules are a pre-domain tier. Routing modes
     /// answer their fixed result directly; otherwise the first logical rule
     /// whose `matchDomain:` accepts wins iff its order is at least as good as
@@ -2277,7 +2527,7 @@ impl Rules {
     /// `DLWRuleResult` for a logical match: the rule's packed value and its
     /// description as the query — the name rides for `maybeVpnWithHost:`.
     fn logical_decision(r: &LogicalRule) -> Decision {
-        let mut d = Decision::new(r.value);
+        let mut d = Decision::new(r.value | V_PREMATCH);
         d.query = Some(r.describe());
         d.name = r.name.clone();
         d
@@ -2317,6 +2567,13 @@ impl Default for Rules {
             exclude_simple_hostnames: true,
             scripting_enable: true,
             hide_vpn_icon: false,
+            allow_dns_svcb: false,
+            allow_dns_all: true,
+            allow_dns_probe: false,
+            always_ip_address: false,
+            always_real_ip: Vec::new(),
+            dns_direct_system: false,
+            hosts: HashMap::new(),
             any_rule: false,
         }
     }
@@ -2464,6 +2721,9 @@ enum Section {
     General,
     Rule,
     UrlRewrite,
+    /// `[Host]` — `domain = value` lines feeding `hostTrie`, the records the
+    /// packet-path dispatcher reads through `lookupAddrressWithDomain:`.
+    Host,
     Other,
 }
 
@@ -2485,8 +2745,25 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                 "general" => Section::General,
                 "rule" => Section::Rule,
                 "url rewrite" => Section::UrlRewrite,
+                "host" => Section::Host,
                 _ => Section::Other,
             };
+            continue;
+        }
+        if section == Section::Host {
+            // `parseHosts` — `name = value` rows; a `*.`-headed name stores the
+            // record with `isStar` set and the wildcard kept in the key so the
+            // search fold can tell `*.a.com` from `a.com`.
+            if let Some((key, val)) = line.split_once('=') {
+                let key = key.trim();
+                if !key.is_empty() {
+                    let mut rec = HostRecord::from_host_value(val);
+                    if key.starts_with("*.") || key == "*" {
+                        rec.rtype |= 0x10;
+                    }
+                    rules.hosts.insert(key.to_string(), rec);
+                }
+            }
             continue;
         }
         // `key = value` is `[General]` material — `parseGeneral` reads
@@ -2531,6 +2808,25 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                         rules.scripting_enable = val.trim() == "true";
                     } else if key.eq_ignore_ascii_case("hide-vpn-icon") {
                         rules.hide_vpn_icon = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("allow-dns-svcb") {
+                        // `isEqualToString:"true"` — absent stays false.
+                        rules.allow_dns_svcb = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("allow-dns-all") {
+                        // Absent defaults true; only an explicit value flips it.
+                        rules.allow_dns_all = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("allow-dns-probe") {
+                        rules.allow_dns_probe = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("always-ip-address") {
+                        rules.always_ip_address = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("always-real-ip") {
+                        rules.always_real_ip = val
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                    } else if key.eq_ignore_ascii_case("dns-direct-system") {
+                        rules.dns_direct_system = val.trim() == "true";
                     }
                     continue;
                 }
