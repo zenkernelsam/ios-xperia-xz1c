@@ -2049,3 +2049,18 @@ unresolvable policy does not gate; the type-3 re-dispatch is gated too
 - `resultForDomain` — expired hit reprieved `expire = now + 2`.
 
 **Tests:** 7 new legs (host ip/ptr/server/script arms, `0x08` fan-out + needsResolve-kept + type-0 fallback, 2s reprieve). `cargo test`: **1006 passed / 0 failed / 146 ignored** (exit 0).
+
+## A60 — clone `DLWDNSQueryScheduler` retry engine — 1.5s ticks, UDP resend, no-retry fallback — DONE
+
+**Evidence:** `-_DLWDNSQueryScheduler_scanQueries_` (due-scan + reschedule/cancel), `-[DLWDNSQuery shouldFireTimeoutAtTime:]` (`timeoutActive && nextRetryTime <= now`), `-[DLWDNSQuery fireTimeoutAtTime:]` (`number++`; end when `hasAny || number > 3`; `fallback && number > 1` ends early; else `nextRetryTime = now + 1.5` + delegate), `-[DLWDNSTunnel DNSQueryDidQuery:number:]` (odd ticks re-write via `supportsRetryForQueryId:`; tick 2 → `sendDNSQuery:type:3` when `fallbackServers.count > 0`; `fallbackTransportsForQuery:socket:` → `delay`), `-[DLWPlainSocket supportsRetryForQueryId:otherId:]` (`relay == 0`), `-[DLWBaseSocket ...]` (0 — streams never re-send).
+
+**Cloned (`core/src/dns_tunnel.rs`):**
+- `udp_exchange` — the retry tick: each wait capped at `min(RETRY_TICK=1.5s, timeout, deadline-left)`; on expiry the *same wire bytes* (same query id) are re-sent while `retries` remain and the query deadline holds.
+- `run_pooled` / `exchange_pooled` / `exchange_wire*` carry `retries` + `deadline` — only the plain-UDP arm consumes them (`Pooled::Mdns`/streams never resend, matching `supportsRetry` = `relay == 0` / 0).
+- Phase budget: the named plan sends carry `retries = 2` (ticks 1 and 3); `sendDNSQuery:type:3` fallback-phase sends and a primary plan that *is* the fallback pool carry 0 (`fallback && number > 1` ends before a rewrite).
+- `exchange_pooled` no longer evicts + redials on TimedOut/WouldBlock — the binary's EAGAIN arm is a resume, not a kill; only hard send/recv errors kill a socket (a timed-out TCP stays pooled and is reused).
+- `dial_checked`'s connect probe passes `retries=0` (`type:1` write is unconditional, off the retry clock).
+
+**Tests:** 3 new legs — resend carries identical bytes and its reply completes the query; a silent server sees exactly 3 identical datagrams (write + ticks 1,3); a named-dispatch fallback phase sees exactly 1 datagram. `a_failed_socket_stays_out_of_the_pool` reworked to the faithful contract: timed-out stream stays pooled, conn reused (`conns == 1`).
+
+**Verification:** `cargo test --bin shadowcore` — **1009 passed / 0 failed / 146 ignored** (exit 0); a prior parallel run showed 12 transient xhttp3 socket flakes, rerun clean. `cargo fmt` clean.

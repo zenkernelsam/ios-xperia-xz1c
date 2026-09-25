@@ -686,7 +686,7 @@ impl Resolver {
             let Ok(query) = dns::query(other_id, host, dns::TYPE_AAAA) else {
                 continue;
             };
-            let Ok(resp) = self.exchange_wire(&server, &query, other_id) else {
+            let Ok(resp) = self.exchange_wire(&server, &query, other_id, 2, deadline) else {
                 continue;
             };
             let plain = matches!(server.kind, Kind::Udp | Kind::Tcp);
@@ -1164,7 +1164,16 @@ impl Resolver {
         // and the fallback phase rides the same query's arm.
         let mut deadline = Instant::now() + Duration::from_millis(if mdns { 1500 } else { 2000 });
         let mut last_err = String::new();
-        'phases: for plan_sends in phases {
+        'phases: for (phase_idx, plan_sends) in phases.into_iter().enumerate() {
+            // `sendDNSQuery:type:3` sets `query.fallback`; once set, the next
+            // tick ends the query instead of re-writing — fallback-phase
+            // sends (and a primary plan that *is* the fallback pool) carry
+            // no retry budget.
+            let retries = if phase_idx == 0 && !plan_was_fallback {
+                2
+            } else {
+                0
+            };
             let mut count = plan_sends.len();
             for (server, qtype, id) in plan_sends {
                 if Instant::now() >= deadline {
@@ -1174,7 +1183,7 @@ impl Resolver {
                     Ok(q) => q,
                     Err(e) => return Err(e),
                 };
-                match self.exchange_wire(&server, &query, id) {
+                match self.exchange_wire(&server, &query, id, retries, deadline) {
                     Ok(resp) => {
                         count = count.saturating_sub(1);
                         if self.absorb(&mut result, &server, &resp, qtype, opts, host, &key, now)
@@ -1331,7 +1340,7 @@ impl Resolver {
             if Instant::now() >= deadline {
                 break;
             }
-            let outcome = self.exchange_wire_raw(server, &wire, query_id);
+            let outcome = self.exchange_wire_raw(server, &wire, query_id, 2, deadline);
             let resp = match outcome {
                 Ok(r) => Some(r),
                 Err(e) => {
@@ -1867,6 +1876,8 @@ impl Resolver {
         server: &DnsServer,
         query: &[u8],
         id: u16,
+        retries: u32,
+        deadline: Instant,
     ) -> Result<Vec<u8>, String> {
         let answer = if server.is_doh() && !server.is_doh3() {
             self.exchange_doh(server, query)
@@ -1874,7 +1885,7 @@ impl Resolver {
             // `createSocketWithServer:` — every other transport lands on its
             // pooled socket: isTCP/isDoT → DotSocket, isDoH3/isDoQ →
             // DoqSocket, isDNSCrypt → DNSCryptSocket, else → PlainSocket.
-            self.exchange_pooled(server, query)
+            self.exchange_pooled(server, query, retries, deadline)
         }
         .map_err(|e| e.to_string())?;
         // A response that does not carry the question's id is not an answer to
@@ -1900,8 +1911,10 @@ impl Resolver {
         server: &DnsServer,
         query: &[u8],
         id: u16,
+        retries: u32,
+        deadline: Instant,
     ) -> Result<Response, String> {
-        dns::parse(&self.exchange_wire_raw(server, query, id)?)
+        dns::parse(&self.exchange_wire_raw(server, query, id, retries, deadline)?)
     }
 
     /// `writeFallbackDNSData:` — the framed TCP re-send of a wire id with the
@@ -1920,7 +1933,9 @@ impl Resolver {
         let answer = if server.kind == Kind::Udp {
             self.exchange_udp_fallback(server, query)
         } else {
-            self.exchange_pooled(server, query)
+            // `supportsRetry` is 0 for the stream classes — the deadline
+            // reaches `run_pooled` only through the plain socket's arm.
+            self.exchange_pooled(server, query, 0, Instant::now())
         }
         .map_err(|e| e.to_string())?;
         let got = u16::from_be_bytes([answer[0], answer[1]]);
@@ -2011,7 +2026,18 @@ impl Resolver {
             if let Some(host) = self.probe.host.clone() {
                 if let Ok(q) = dns::query_a(self.next_ids().0, &host) {
                     let timeout = self.timeout;
-                    run_pooled(&mut pooled, server, &q, timeout).map_err(|e| {
+                    // `type:1` — the probe write is unconditional and is not
+                    // on the query's retry clock, so a dead probe answer
+                    // fails the socket without re-sends.
+                    run_pooled(
+                        &mut pooled,
+                        server,
+                        &q,
+                        timeout,
+                        0,
+                        Instant::now() + timeout,
+                    )
+                    .map_err(|e| {
                         io::Error::new(e.kind(), format!("the connect probe failed: {e}"))
                     })?;
                 }
@@ -2023,7 +2049,13 @@ impl Resolver {
     /// One exchange on the pooled socket — `writeTo:` on a socket the tunnel
     /// already holds. A failure evicts the socket and redials once in place
     /// (`dnsSocketDidClose:` → `upgrade`); a second failure leaves it out.
-    fn exchange_pooled(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+    fn exchange_pooled(
+        &mut self,
+        server: &DnsServer,
+        query: &[u8],
+        retries: u32,
+        deadline: Instant,
+    ) -> io::Result<Vec<u8>> {
         let key = server.address().to_string();
         if !self.sockets.contains_key(&key) {
             let pooled = self.dial_checked(server)?;
@@ -2035,12 +2067,21 @@ impl Resolver {
             server,
             query,
             timeout,
+            retries,
+            deadline,
         ) {
             Ok(answer) => Ok(answer),
+            // `send error`/`recv error` kill the socket; a bare timeout is
+            // the binary's EAGAIN arm — a resume, not a kill — so a silent
+            // server keeps its socket and does not get a re-dial's send.
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(e),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
             Err(_) => {
                 self.sockets.remove(&key);
                 let mut pooled = self.dial_checked(server)?;
-                let again = run_pooled(&mut pooled, server, query, timeout);
+                // The re-dial is a fresh socket, not a retry tick — the same
+                // deadline still bounds it.
+                let again = run_pooled(&mut pooled, server, query, timeout, 0, deadline);
                 if again.is_ok() {
                     self.sockets.insert(key, pooled);
                 }
@@ -2448,30 +2489,64 @@ fn udp_dial(server: SocketAddr, timeout: Duration) -> io::Result<UdpSocket> {
 /// `recv error => %s` are `DLWUdpSocket`'s kill literals (timeouts stay a
 /// bare timeout — the binary's EAGAIN arm is a resume, not a kill). A reply
 /// whose id is not this query's is stray, not fatal.
-fn udp_exchange(sock: &UdpSocket, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+///
+/// `DNSQueryDidQuery:number:` — a query holding no answer at a retry tick
+/// re-writes `aData`/`aaaaData` to every socket whose `supportsRetry` holds
+/// (the plain UDP socket, as long as the id has not gone TCP-fallback; the
+/// stream classes and mDNS never re-send). The retry clock fires at 1.5s
+/// intervals, so each wait below is capped at the tick and the same wire
+/// bytes — hence the same query id — go out again while `retries` remain
+/// and the query `deadline` has not passed.
+const RETRY_TICK: Duration = Duration::from_millis(1500);
+
+fn udp_exchange(
+    sock: &UdpSocket,
+    query: &[u8],
+    timeout: Duration,
+    retries: u32,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
     let peer = sock
         .peer_addr()
         .unwrap_or_else(|_| "0.0.0.0:0".parse().expect("placeholder"));
-    sock.send(query).map_err(|e| {
-        io::Error::other(format!("send error => {}:{}, {e}", peer.ip(), peer.port()))
-    })?;
     let mut buf = vec![0u8; 4096];
-    let deadline = std::time::Instant::now() + timeout;
+    let mut retries = retries;
     loop {
-        let n = match sock.recv(&mut buf) {
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(e),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
-            Err(e) => return Err(io::Error::other(format!("recv error => {e}"))),
-        };
-        if n >= 2 && buf[..2] == query[..2] {
-            return Ok(buf[..n].to_vec());
+        sock.send(query).map_err(|e| {
+            io::Error::other(format!("send error => {}:{}, {e}", peer.ip(), peer.port()))
+        })?;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "recv timed out"));
+            }
+            sock.set_read_timeout(Some(left.min(RETRY_TICK).min(timeout)))
+                .ok();
+            let n = match sock.recv(&mut buf) {
+                Ok(n) => n,
+                Err(e)
+                    if e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(e) => return Err(io::Error::other(format!("recv error => {e}"))),
+            };
+            if n >= 2 && buf[..2] == query[..2] {
+                return Ok(buf[..n].to_vec());
+            }
+            // Not this query's answer. Keep waiting rather than failing: a
+            // stray reply is not a broken upstream.
         }
-        if std::time::Instant::now() >= deadline {
+        // The tick expired with nothing usable — `writeTo:"again"`.
+        if retries == 0
+            || deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+        {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "recv timed out"));
         }
-        // Not this query's answer. Keep waiting rather than failing: a stray
-        // reply is not a broken upstream.
+        retries -= 1;
     }
 }
 
@@ -2534,9 +2609,13 @@ fn run_pooled(
     server: &DnsServer,
     query: &[u8],
     timeout: Duration,
+    retries: u32,
+    deadline: Instant,
 ) -> io::Result<Vec<u8>> {
     match p {
-        Pooled::Udp { sock, .. } => udp_exchange(sock, query, timeout),
+        // Retry ticks 1 and 3 reach the plain socket; a TCP fallback elected
+        // for the id removes the re-send (`supportsRetry` → relay != 0).
+        Pooled::Udp { sock, .. } => udp_exchange(sock, query, timeout, retries, deadline),
         Pooled::Tcp(sock) => framed_exchange(sock, query),
         Pooled::Tls(tls) if server.is_doh() => doh::exchange(tls, false, server, query),
         Pooled::Tls(tls) => framed_exchange(tls, query),
@@ -4320,7 +4399,7 @@ mod tests {
     /// reinserted — a broken transport must not poison `dnsSockets` for the
     /// queries that come after.
     #[test]
-    fn a_failed_socket_stays_out_of_the_pool() {
+    fn a_timed_out_stream_stays_in_the_pool() {
         let (at, conns, _h) = tcp_silent_stub();
         let mut ups = Upstreams::new();
         ups.push(
@@ -4331,14 +4410,14 @@ mod tests {
         let opts = ResolveOptions::default();
         r.resolve("one.test", &opts, 0)
             .expect_err("a silent upstream cannot answer");
-        // Each send is evict + one in-place redial, and the fan-out carries
-        // two wire forms (A + AAAA): four accepted connections, and nothing
-        // left behind in the pool for a stale handle to claim.
-        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 4);
-        assert!(r.sockets.is_empty());
+        // A timed-out read is the binary's EAGAIN arm — a resume, not a
+        // kill: the live connection stays pooled, both wire forms rode it,
+        // and the next query reuses it rather than redialing.
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!r.sockets.is_empty());
         r.resolve("two.test", &opts, 0).expect_err("still silent");
-        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 8);
-        assert!(r.sockets.is_empty());
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!r.sockets.is_empty());
     }
 
     /// `DLWDNSPlainSocket`'s lazy `DLWDotSocket`: the fallback stream the
@@ -5460,5 +5539,117 @@ mod tests {
             seen.lock().expect("seen").as_slice(),
             &["real.test".to_string()]
         );
+    }
+    /// `DNSQueryDidQuery:number:` — a stub that captures the raw datagrams a
+    /// query puts on the wire: `answer_at` (1-based) is the send that gets a
+    /// reply; 0 means the server stays silent. The socket's own read timeout
+    /// closes the capture after the sends stop.
+    fn capture_stub(
+        answer_at: usize,
+        answer_ip: [u8; 4],
+        seen: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    ) -> (SocketAddr, thread::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        let at = sock.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            sock.set_read_timeout(Some(Duration::from_millis(1200)))
+                .ok();
+            let mut buf = [0u8; 1024];
+            loop {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                    return;
+                };
+                let query = buf[..n].to_vec();
+                seen.lock().expect("seen").push(query.clone());
+                if seen.lock().expect("seen").len() != answer_at {
+                    continue;
+                }
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&query[..2]);
+                reply.extend_from_slice(&0x8180u16.to_be_bytes());
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&[0u8; 4]);
+                reply.extend_from_slice(&query[12..]);
+                reply.extend_from_slice(&[0xC0, 0x0C]);
+                reply.extend_from_slice(&dns::TYPE_A.to_be_bytes());
+                reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+                reply.extend_from_slice(&60u32.to_be_bytes());
+                reply.extend_from_slice(&4u16.to_be_bytes());
+                reply.extend_from_slice(&answer_ip);
+                let _ = sock.send_to(&reply, from);
+            }
+        });
+        (at, handle)
+    }
+
+    /// A-only options — one question on the wire keeps the send count
+    /// readable (the default pair would interleave AAAA's sends).
+    fn a_only() -> ResolveOptions {
+        ResolveOptions {
+            supports_ipv6: false,
+            supports_ip4p: false,
+            ..ResolveOptions::default()
+        }
+    }
+
+    /// `DNSQueryDidQuery:number:` — a UDP send that drew no answer is
+    /// re-written at the retry tick, carrying the same wire bytes (same
+    /// query id), and the reply to a resend completes the query.
+    #[test]
+    fn an_unanswered_udp_send_goes_out_again_on_the_retry_tick() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (at, handle) = capture_stub(2, [93, 184, 216, 7], seen.clone());
+        let mut r = resolver(at);
+        let response = r
+            .resolve("retry.test", &a_only(), 0)
+            .expect("the resend answers");
+        assert_eq!(response.ip4, Some(Ipv4Addr::new(93, 184, 216, 7)));
+        handle.join().expect("stub");
+        let seen = seen.lock().expect("seen");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0], seen[1],
+            "the resend carries the original query bytes — same wire id"
+        );
+    }
+
+    /// The retry budget is the binary's three sends — the write plus the
+    /// ticks at `number` 1 and 3 — so a silent server sees exactly three
+    /// identical datagrams before the query fails.
+    #[test]
+    fn a_silent_server_gets_the_write_plus_two_retry_ticks() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (at, handle) = capture_stub(0, [0, 0, 0, 0], seen.clone());
+        let mut r = resolver(at);
+        assert!(r.resolve("silent.test", &a_only(), 0).is_err());
+        handle.join().expect("stub");
+        let seen = seen.lock().expect("seen");
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|d| *d == seen[0]));
+    }
+
+    /// `sendDNSQuery:type:3` sets `query.fallback` — and `fallback &&
+    /// number > 1` ends the query at the next tick, so a fallback-phase
+    /// send is never re-written: the silent fallback server sees one
+    /// datagram, not three.
+    #[test]
+    fn the_fallback_phase_carries_no_retry() {
+        let dead = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_fb = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (dead_at, dead_h) = capture_stub(0, [0, 0, 0, 0], dead);
+        let (fb_at, fb_h) = capture_stub(0, [0, 0, 0, 0], seen_fb.clone());
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(dead_at));
+        ups.push(Pool::Fallback, DnsServer::udp(fb_at));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+        // A named dispatch keeps the fallback pool out of phase 0, so every
+        // datagram it sees belongs to the spent-plan re-dispatch.
+        assert!(r
+            .resolve_query("fallback.test", &["system"], None, &a_only(), 0)
+            .is_err());
+        dead_h.join().expect("dead");
+        fb_h.join().expect("fallback");
+        assert_eq!(seen_fb.lock().expect("seen").len(), 1);
     }
 }
