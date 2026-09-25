@@ -121,6 +121,14 @@ pub struct Config {
     /// `ipv6-pober-server` and is marked failed when the probe cannot ride it.
     #[serde(default)]
     pub allow_dns_probe: bool,
+    /// `ipv6` — `DLWRuleManager.isIPv6Enable`: the v6 opt-in narrows
+    /// `supportsIPv6` to the network path's own claim.
+    #[serde(default)]
+    pub ipv6: bool,
+    /// `ipv6-only-if-no-ipv4-dns` — `DLWRuleManager.allowIPv6Only`: a
+    /// v6-capable path with no IPv4 resolver reports `supportsIPv4 = 0`.
+    #[serde(default)]
+    pub ipv6_only_if_no_ipv4_dns: bool,
     /// Explicit path to the country database (`GeoLite2-Country.mmdb` in the
     /// original, found beside the rules). Overrides the rules-dir lookup.
     #[serde(default)]
@@ -155,6 +163,8 @@ impl Default for Config {
             ipv6_pober_server: None,
             dns_direct_system: false,
             allow_dns_probe: false,
+            ipv6: false,
+            ipv6_only_if_no_ipv4_dns: false,
             geoip_mmdb: None,
             asn_mmdb: None,
             control_key: None,
@@ -251,6 +261,8 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
             // `dns-direct-system` — `isDNSDirectSystem`, `true` or absent.
             "dns_direct_system" => cfg.dns_direct_system = v.trim() == "true",
             "allow_dns_probe" => cfg.allow_dns_probe = v.trim() == "true",
+            "ipv6" => cfg.ipv6 = v.trim() == "true",
+            "ipv6_only_if_no_ipv4_dns" => cfg.ipv6_only_if_no_ipv4_dns = v.trim() == "true",
             // The 32-byte control-channel key, 64 hex characters — the
             // app-group `NetworkDataEncryptionKey` provisioned directly.
             "control_key" => cfg.control_key = Some(v.trim().to_string()),
@@ -617,6 +629,8 @@ mod tests {
             ipv6_pober_server: None,
             dns_direct_system: false,
             allow_dns_probe: false,
+            ipv6: false,
+            ipv6_only_if_no_ipv4_dns: false,
             geoip_mmdb: None,
             asn_mmdb: None,
             control_key: None,

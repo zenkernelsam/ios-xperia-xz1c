@@ -549,6 +549,36 @@ impl Resolver {
             .collect()
     }
 
+    /// `updateInterfaceWithPath:` — the `DLWNetworkPath` fold: the probe-key
+    /// tuple plus the composed `supportsIPv4`/`supportsIPv6`/`isIPv6Enabled`
+    /// flags `updateIPv6Preference` reads. `dns4` is the path's IPv4-resolver
+    /// count; `ipv6_enable`/`allow_ipv6_only` are the rule manager's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_interface(
+        &mut self,
+        name: String,
+        index: u32,
+        path_v4: bool,
+        path_v6: bool,
+        dns4: usize,
+        ipv6_enable: bool,
+        allow_ipv6_only: bool,
+    ) {
+        self.iface.name = name;
+        self.iface.index = index;
+        // `supportsIPv4` — the path's claim, except a v6-capable path with no
+        // IPv4 resolver reports 0 under `ipv6-only-if-no-ipv4-dns`.
+        self.iface.supports_ipv4 = path_v4 && !(dns4 == 0 && path_v6 && allow_ipv6_only);
+        // `supportsIPv6` — the `ipv6` opt-in narrows the claim to the path's;
+        // without it the manager claims v6 only when v4 is absent.
+        self.iface.supports_ipv6 = if ipv6_enable { path_v6 } else { !path_v4 };
+        // `isIPv6Enabled` — the path's own v6 flag, unchanged.
+        self.iface.ipv6_enabled = path_v6;
+        // The tunnel's own `supportsIPv6` claim — what `updateIPv6Preference`
+        // actually reads — follows the composed interface value.
+        self.tunnel_supports_ipv6 = self.iface.supports_ipv6;
+    }
+
     /// `updateIPv6Preference` — the tree the binary runs on interface/config
     /// events. Sync fold: `testIPv6Enabled`'s probe runs inline and the
     /// completion applies immediately — `enabled → setIsIPv6Enabled:1`,
@@ -3549,6 +3579,75 @@ mod tests {
         );
         drop(r);
         handle.join().expect("stub");
+    }
+
+    /// A58 — `updateInterfaceWithPath:` composes the support flags the way
+    /// `-[DLWInterfaceManager supportsIPv4]`/`supportsIPv6`/`isIPv6Enabled` do:
+    /// `isIPv6Enabled` mirrors the path claim; `supportsIPv4` keeps the path
+    /// claim while IPv4 resolvers exist; `supportsIPv6` follows the `ipv6`
+    /// opt-in when set, else `!supportsIPv4`.
+    #[test]
+    fn update_interface_composes_the_path_flags() {
+        let mut r = resolver(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1)));
+        // v4+v6 path, IPv4 resolvers present, no opt-ins — the default face.
+        r.update_interface("en0".into(), 7, true, true, 1, false, false);
+        assert!(r.iface.supports_ipv4);
+        // No `ipv6` opt-in → supportsIPv6 = !path.supportsIPv4 = 0.
+        assert!(!r.iface.supports_ipv6);
+        assert!(r.iface.ipv6_enabled); // isIPv6Enabled mirrors the path claim
+        assert_eq!(r.iface.name, "en0");
+        assert_eq!(r.iface.index, 7);
+        assert!(!r.tunnel_supports_ipv6);
+    }
+
+    #[test]
+    fn update_interface_ipv6_optin_narrows_to_the_path_claim() {
+        let mut r = resolver(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1)));
+        // `ipv6` on + a v4-only path → supportsIPv6=0 even though v4 is up.
+        r.update_interface("en0".into(), 7, true, false, 1, true, false);
+        assert!(r.iface.supports_ipv4);
+        assert!(!r.iface.supports_ipv6);
+        assert!(!r.iface.ipv6_enabled);
+        assert!(!r.tunnel_supports_ipv6);
+        // Same opt-in on a v6-capable path → the claim rides through.
+        r.update_interface("en0".into(), 7, true, true, 1, true, false);
+        assert!(r.iface.supports_ipv6);
+    }
+
+    #[test]
+    fn update_interface_v6_only_without_ipv4_resolvers() {
+        let mut r = resolver(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1)));
+        // `ipv6-only-if-no-ipv4-dns` + a v6 path with zero IPv4 resolvers →
+        // supportsIPv4=0 (the allowIPv6Only arm).
+        r.update_interface("en0".into(), 7, true, true, 0, true, true);
+        assert!(!r.iface.supports_ipv4);
+        assert!(r.iface.supports_ipv6);
+        // Without the flag the path's v4 claim stands despite dns4==0.
+        r.update_interface("en0".into(), 7, true, true, 0, true, false);
+        assert!(r.iface.supports_ipv4);
+    }
+
+    #[test]
+    fn update_interface_rekeys_the_probe_cache() {
+        let mut r = resolver(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1)));
+        r = r.with_ipv6_probe_server("probe.test");
+        // A seeded verdict under interface A must miss after the interface
+        // tuple changes — `probeKeyWithHost:` carries it.
+        // The `ipv6` opt-in keeps supportsIPv6 (and the probe path) live.
+        r.update_interface("en0".into(), 7, true, true, 1, true, false);
+        let key_a = Ipv6Probe::key_for("probe.test", &r.iface);
+        r.probe.cache_key = key_a.clone();
+        r.probe.cache_valid = true;
+        r.probe.cache_result = true;
+        r.probe.cache_expire = 30;
+        r.update_interface("en1".into(), 9, true, true, 1, true, false);
+        let key_b = Ipv6Probe::key_for("probe.test", &r.iface);
+        assert_ne!(key_a, key_b);
+        // The probe now misses the seeded cache and runs its AAAA leg — the
+        // stub answers nothing v6, so the verdict clears to disabled.
+        r.update_ipv6_preference(0);
+        assert!(!r.ipv6_enabled);
+        assert_eq!(r.probe.cache_key, key_b);
     }
 
     /// `probeKeyWithHost:` — the key is the probe host plus the interface

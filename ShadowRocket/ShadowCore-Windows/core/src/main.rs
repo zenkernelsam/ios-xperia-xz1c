@@ -258,9 +258,21 @@ fn main() {
                             .map(|s| (s.host.clone(), s.host.clone()))
                             .collect(),
                     );
+                // `updateInterfaceWithPath:` — the OS network path feeds the
+                // probe-key tuple and the composed capability flags, then
                 // `ipv6-pober-server` → `DLWDNSIPv6Probe`; the probe runs at
                 // construction the way `updateIPv6Preference` does on the
                 // binary's config load.
+                let path = crate::sysdns::network_path();
+                resolver.update_interface(
+                    path.name,
+                    path.index,
+                    path.supports_ipv4,
+                    path.supports_ipv6,
+                    path.dns4,
+                    cfg.ipv6,
+                    cfg.ipv6_only_if_no_ipv4_dns,
+                );
                 if let Some(host) = cfg.ipv6_pober_server.clone() {
                     resolver = resolver.with_ipv6_probe_server(host);
                     // `now` is the resolver clock's epoch — the verdict cache

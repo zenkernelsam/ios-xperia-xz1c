@@ -24,6 +24,138 @@ pub fn system_dns_servers() -> Vec<SocketAddr> {
     out
 }
 
+/// `DLWNetworkPath` — the interface tuple `probeKeyWithHost:` and the
+/// `supportsIPv4`/`supportsIPv6`/`isIPv6Enabled` flags are composed from:
+/// the primary interface's name and index, the route's claimed families,
+/// and the count of IPv4 resolvers the path reports.
+#[derive(Clone, Debug, Default)]
+pub struct NetworkPath {
+    /// `interfaceName` — the primary (default-route) interface's name.
+    pub name: String,
+    /// `interfaceIndex`.
+    pub index: u32,
+    /// `supportsIPv4` — the route claims working IPv4.
+    pub supports_ipv4: bool,
+    /// `supportsIPv6` — the route claims working IPv6.
+    pub supports_ipv6: bool,
+    /// `countDNS4` — how many IPv4 resolvers the path reports.
+    pub dns4: usize,
+}
+
+/// The OS's current `DLWNetworkPath`: capability flags, the primary
+/// interface's name/index, and the IPv4-resolver count.
+pub fn network_path() -> NetworkPath {
+    let mut path = discover_path();
+    path.dns4 = discover().iter().filter(|a| a.is_ipv4()).count();
+    path
+}
+
+/// Every platform's own read of the interface tuple — minus `dns4`, which
+/// `network_path` fills from the resolver list above.
+#[cfg(windows)]
+fn discover_path() -> NetworkPath {
+    windows_path().unwrap_or_default()
+}
+
+/// The portable capability read: a UDP `connect` to a public resolver is the
+/// route-support check `NWPath.supportsIPvX` performs — it succeeds exactly
+/// when the kernel has a route of that family. The interface name/index have
+/// no portable read without `getifaddrs`; they stay empty the way the binary's
+/// key still flips on a capability change.
+#[cfg(not(windows))]
+fn discover_path() -> NetworkPath {
+    let v4 = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("8.8.8.8:53"))
+        .is_ok();
+    let v6 = std::net::UdpSocket::bind("[::]:0")
+        .and_then(|s| s.connect("[2001:4860:4860::8888]:53"))
+        .is_ok();
+    NetworkPath {
+        name: String::new(),
+        index: 0,
+        supports_ipv4: v4,
+        supports_ipv6: v6,
+        dns4: 0,
+    }
+}
+
+/// `GetAdaptersAddresses` with unicast addresses: an up, non-loopback adapter
+/// claims a family by holding a unicast address of it; the primary interface
+/// is the first up adapter with a gateway — the default route's holder.
+#[cfg(windows)]
+fn windows_path() -> Option<NetworkPath> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    const IF_OPER_STATUS_UP: i32 = 1;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    let mut len: u32 = 0;
+    let rc = unsafe {
+        GetAdaptersAddresses(
+            AF_UNSPEC as u32,
+            flags,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            &mut len,
+        )
+    };
+    if rc != ERROR_BUFFER_OVERFLOW || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let rc = unsafe {
+        GetAdaptersAddresses(
+            AF_UNSPEC as u32,
+            flags,
+            core::ptr::null(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let mut path = NetworkPath::default();
+    let mut adapter = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !adapter.is_null() {
+        let a = unsafe { &*adapter };
+        let up = a.OperStatus == IF_OPER_STATUS_UP && a.IfType != IF_TYPE_SOFTWARE_LOOPBACK;
+        if up {
+            let mut uni = a.FirstUnicastAddress;
+            while !uni.is_null() {
+                let u = unsafe { &*uni };
+                if !u.Address.lpSockaddr.is_null() {
+                    let family =
+                        unsafe { core::ptr::read_unaligned(u.Address.lpSockaddr as *const u16) };
+                    if family == AF_INET {
+                        path.supports_ipv4 = true;
+                    } else if family == AF_INET6 {
+                        path.supports_ipv6 = true;
+                    }
+                }
+                uni = u.Next;
+            }
+            if path.name.is_empty() && !a.FirstGatewayAddress.is_null() {
+                path.name = unsafe {
+                    std::ffi::CStr::from_ptr(a.AdapterName as *const i8)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                path.index = unsafe { a.Anonymous1.Anonymous.IfIndex };
+            }
+        }
+        adapter = a.Next;
+    }
+    Some(path)
+}
+
 #[cfg(not(any(windows, target_os = "android")))]
 fn discover() -> Vec<SocketAddr> {
     let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
@@ -155,6 +287,20 @@ mod tests {
         eprintln!("system dns servers: {servers:?}");
         for addr in servers {
             assert_eq!(addr.port(), 53);
+        }
+    }
+
+    #[test]
+    fn the_network_path_reports_a_capability_tuple() {
+        // `networkPath` is a read, not an opinion: the tuple is whatever the
+        // OS reports, and `dns4` equals the IPv4-resolver count of `discover`.
+        let path = network_path();
+        eprintln!("network path: {path:?}");
+        assert_eq!(path.dns4, discover().iter().filter(|a| a.is_ipv4()).count());
+        #[cfg(windows)]
+        if !path.name.is_empty() {
+            // A gatewayed adapter names itself and carries a family claim.
+            assert!(path.supports_ipv4 || path.supports_ipv6);
         }
     }
 

@@ -1967,6 +1967,13 @@ pub struct Rules {
     /// a domain-direct packet-path dispatch falls to `"system"` when no
     /// direct pool exists.
     pub dns_direct_system: bool,
+    /// `isIPv6Enable` — `[General] ipv6`, default false: the `ipv6` opt-in
+    /// narrows `supportsIPv6` to the path's own claim instead of
+    /// `!supportsIPv4`.
+    pub is_ipv6_enable: bool,
+    /// `allowIPv6Only` — `[General] ipv6-only-if-no-ipv4-dns`, default false:
+    /// a v6-capable path with no IPv4 resolver reports `supportsIPv4 = 0`.
+    pub allow_ipv6_only: bool,
     /// `hostTrie` — the `[Host]` section's records keyed by domain.
     pub hosts: HashMap<String, HostRecord>,
     /// Whether any non-FINAL rule exists — the signal `setupTrieRule` checks
@@ -2573,6 +2580,8 @@ impl Default for Rules {
             always_ip_address: false,
             always_real_ip: Vec::new(),
             dns_direct_system: false,
+            is_ipv6_enable: false,
+            allow_ipv6_only: false,
             hosts: HashMap::new(),
             any_rule: false,
         }
@@ -2827,6 +2836,10 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                             .collect();
                     } else if key.eq_ignore_ascii_case("dns-direct-system") {
                         rules.dns_direct_system = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("ipv6") {
+                        rules.is_ipv6_enable = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("ipv6-only-if-no-ipv4-dns") {
+                        rules.allow_ipv6_only = val.trim() == "true";
                     }
                     continue;
                 }
