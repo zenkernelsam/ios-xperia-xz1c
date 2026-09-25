@@ -2023,3 +2023,17 @@ unresolvable policy does not gate; the type-3 re-dispatch is gated too
 - Call sites: `exchange_pooled` (dial + evict-redial) and `exchange_udp_fallback` (lazy pool entry) both go through `dial_checked`; `exchange_doh` keeps its per-exchange dial (documented: `didConnectToServer` fires on socket objects the h1/h2 fold doesn't hold as one socket).
 
 **Tests:** +4 legs — first-write-is-the-probe ordering, once-per-socket (not per query), probe-fails → socket marked failed → resolve Err, flag-off default sends no probe. `cargo test dns_tunnel` = 93/0. Full suite **994/0/146**.
+
+## A58 — clone `DLWInterfaceManager` network-path state → `IfaceState` + probe rekey — DONE
+
+**Evidence:** `-_DLWInterfaceManager_supportsIPv4_.1000381b8.c`, `-_DLWInterfaceManager_supportsIPv6_.1000382d8.c`, `-[DLWRuleManager parseGeneral]` (`ipv6`→`isIPv6Enable` default false, `ipv6-only-if-no-ipv4-dns`→`allowIPv6Only` default false, `prefer-ipv6`→false), `-[DLWInterfaceManager isIPv6Enabled]` → `networkPath.supportsIPv6`.
+
+**Cloned (`core/src/sysdns.rs`, `dns_tunnel.rs`, `rules.rs`, `config.rs`, `main.rs`):**
+- `sysdns::network_path()` — the `DLWNetworkPath` read: Windows `GetAdaptersAddresses` (an up, non-loopback adapter claims a family by holding a unicast of it; the first gatewayed up adapter is the primary `interfaceName`/`interfaceIndex`); portable fallback = UDP `connect` route probes. `dns4` = IPv4-resolver count of `discover()` — `countDNS4`.
+- `Resolver::update_interface` — the exact flag composition: `supportsIPv4 = path.v4 && !(countDNS4==0 && path.v6 && allowIPv6Only)`; `supportsIPv6 = isIPv6Enable ? path.v6 : !path.v4`; `isIPv6Enabled = path.v6`; `tunnel_supports_ipv6` restamped to the composed value.
+- `Rules.is_ipv6_enable` + `Rules.allow_ipv6_only`, `Config.ipv6` + `Config.ipv6_only_if_no_ipv4_dns`, wired through `[General]` and `main.rs` (`network_path()` feeds the resolver before `update_ipv6_preference`).
+- Probe-key tuple already carries `name|index|v4|v6|enabled` — an interface change re-keys the 30s verdict cache (leg verified).
+
+**Tests:** 4 `update_interface` legs (default face, `ipv6` opt-in narrowing, `ipv6-only-if-no-ipv4-dns` with `dns4==0`, probe rekey) + `network_path` smoke leg.
+
+**Verification:** `cargo test` — **999 passed / 0 failed / 146 ignored** (exit 0). `cargo fmt` clean.
