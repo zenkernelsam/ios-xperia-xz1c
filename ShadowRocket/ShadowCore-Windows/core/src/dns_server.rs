@@ -422,17 +422,18 @@ impl DnsServer {
             .unwrap_or("/dns-query")
     }
 
-    /// `authority`: `peer`, bracketed when IPv6, with the port unless it is 443.
+    /// `authority`: `peer` verbatim unless it is a v6 literal — `[peer]`
+    /// when the URL port is 0 or 443, `[peer]:port` otherwise. A non-v6
+    /// peer never carries a port.
     pub fn authority(&self) -> String {
         let peer = self.peer();
-        let v6 = peer.parse::<Ipv6Addr>().is_ok();
-        let port = self.port;
-        match (v6, port == 443) {
-            (true, false) => format!("[{peer}]:{port}"),
-            (true, true) => format!("[{peer}]"),
-            (false, false) if port != 443 => format!("{peer}:{port}"),
-            _ => peer.to_string(),
+        if peer.parse::<Ipv6Addr>().is_ok() {
+            if self.port != 0 && self.port != 443 {
+                return format!("[{peer}]:{}", self.port);
+            }
+            return format!("[{peer}]");
         }
+        peer.to_string()
     }
 }
 
@@ -823,5 +824,37 @@ mod tests {
         assert_eq!(servers.len(), 2);
         assert!(servers.iter().all(|s| s.is_system));
         assert_eq!(servers[0].host, "8.8.8.8");
+    }
+
+    /// `authority` — `peer` verbatim for names and v4 literals (the port
+    /// never joins it); a v6 literal is `[peer]` at port 443/0 and
+    /// `[peer]:port` otherwise.
+    #[test]
+    fn the_h2_authority_is_the_binarys_shape() {
+        let s = |u: &str| DnsServer::parse(u).expect("parse").authority();
+        assert_eq!(s("https://dns.example/dns-query"), "dns.example");
+        assert_eq!(
+            s("https://dns.example:8443/dns-query"),
+            "dns.example",
+            "a non-v6 peer never carries the port"
+        );
+        assert_eq!(
+            s("https://8.8.8.8:8443/dns-query"),
+            "8.8.8.8",
+            "a v4 peer never carries the port"
+        );
+        assert_eq!(
+            s("https://[2001:4860:4860::8888]/dns-query"),
+            "[2001:4860:4860::8888]"
+        );
+        assert_eq!(
+            s("https://[2001:4860:4860::8888]:8443/dns-query"),
+            "[2001:4860:4860::8888]:8443"
+        );
+        // `server-name`/`sni` become the peer — and so the authority.
+        assert_eq!(
+            s("https://1.1.1.1/dns-query#sni=alt.example"),
+            "alt.example"
+        );
     }
 }
