@@ -2157,6 +2157,19 @@ impl Resolver {
             Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(e),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
             Err(_) => {
+                // `notifyHTTP3QueryFailed:` → `dnsSocket:didFailQueryId:` →
+                // `fallbackTransportForQuery:` — a query that died on an h3
+                // socket whose server allows `h3-fallback` re-writes over
+                // the socket's h2 channel; a successful fallback leaves the
+                // h3 socket pooled and ends the exchange here.
+                if server.is_doh3()
+                    && server.h3_fallback()
+                    && matches!(self.sockets.get(&key), Some(Pooled::Doq(_)))
+                {
+                    if let Ok(answer) = self.exchange_doh_fallback(server, query) {
+                        return Ok(answer);
+                    }
+                }
                 self.sockets.remove(&key);
                 let mut pooled = self.dial_checked(server)?;
                 // The re-dial is a fresh socket, not a retry tick — the same
@@ -2202,12 +2215,27 @@ impl Resolver {
     /// holds the session on the socket — the sync fold keeps the transport
     /// contract without the h2 session object).
     fn exchange_doh(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
-        let key = server.address().to_string();
-        if let Some(Pooled::Tls(tls)) = self.sockets.get_mut(&key) {
+        self.exchange_doh_keyed(server, query, &server.address().to_string())
+    }
+
+    /// `writeFallbackDNSData:` — an h3 query that failed re-writes over the
+    /// socket's h2 channel on the same server. The channel is pooled under a
+    /// `#h2` suffix so the `Doq` entry it backs is not shadowed or evicted.
+    fn exchange_doh_fallback(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+        self.exchange_doh_keyed(server, query, &format!("{}#h2", server.address()))
+    }
+
+    fn exchange_doh_keyed(
+        &mut self,
+        server: &DnsServer,
+        query: &[u8],
+        key: &str,
+    ) -> io::Result<Vec<u8>> {
+        if let Some(Pooled::Tls(tls)) = self.sockets.get_mut(key) {
             match doh::exchange(tls, false, server, query) {
                 Ok(answer) => return Ok(answer),
                 Err(_) => {
-                    self.sockets.remove(&key);
+                    self.sockets.remove(key);
                 }
             }
         }
@@ -2227,7 +2255,7 @@ impl Resolver {
         let h2 = tls.alpn().as_deref() == Some(b"h2");
         let answer = doh::exchange(&mut tls, h2, server, query)?;
         if !h2 {
-            self.sockets.insert(key, Pooled::Tls(tls));
+            self.sockets.insert(key.to_string(), Pooled::Tls(tls));
         }
         Ok(answer)
     }
@@ -2699,6 +2727,10 @@ fn mdns_exchange(
 /// timeout on both directions of the stream.
 fn dial_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     let sock = TcpStream::connect_timeout(&addr, timeout)?;
+    // `connect_timeout` drives the deadline on a nonblocking socket and on
+    // Windows the mode is not reliably restored — a socket left nonblocking
+    // reports WouldBlock on the first read instead of waiting for data.
+    sock.set_nonblocking(false)?;
     sock.set_read_timeout(Some(timeout))?;
     sock.set_write_timeout(Some(timeout))?;
     Ok(sock)
@@ -3376,6 +3408,162 @@ mod tests {
             .resolve("doh3.test", &ResolveOptions::default(), 0)
             .expect("resolve");
         assert_eq!(response.ip4, Some(Ipv4Addr::new(198, 18, 0, 99)));
+    }
+
+    // ---- A64: `h3-fallback` — a dead h3 query re-writes over h2 ----
+
+    /// A one-shot DoH responder on TCP `127.0.0.1:port` — the h2 channel of
+    /// `writeFallbackDNSData:`. `http/1.1` ALPN forces the POST path; the
+    /// answer carries `198.18.0.77` so it cannot be confused with the QUIC
+    /// peer's `198.18.0.99`. `saw` flags that a connection arrived.
+    fn spawn_doh_tcp(
+        port: u16,
+        saw: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let mut cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::LEAF_PEM)),
+                    CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::CA_PEM)),
+                ],
+                PrivateKeyDer::try_from(crate::doq::tests::pem_der(crate::doq::tests::KEY_PEM))
+                    .expect("key"),
+            )
+            .expect("tls cfg");
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).expect("tcp bind");
+        std::thread::spawn(move || {
+            // The channel is persistent — sequential requests per conn and
+            // sequential conns both serve until the test lets go.
+            while let Ok((mut sock, _)) = listener.accept() {
+                saw.store(true, std::sync::atomic::Ordering::SeqCst);
+                sock.set_read_timeout(Some(Duration::from_secs(8))).ok();
+                let Ok(mut conn) = rustls::ServerConnection::new(Arc::new(cfg.clone())) else {
+                    break;
+                };
+                let mut wire = Vec::new();
+                let mut buf = [0u8; 8192];
+                'serve: loop {
+                    // Drive the state machine; on this blocking socket the
+                    // call waits for the peer's next flight and a timeout,
+                    // reset, or close ends the conn.
+                    match conn.complete_io(&mut sock) {
+                        Err(_) => break 'serve,
+                        // A no-progress return while the conn still wants to
+                        // read is EOF — on a live conn the read inside would
+                        // have blocked.
+                        Ok((0, 0)) if wire.is_empty() && conn.wants_read() => break 'serve,
+                        Ok(_) => {}
+                    }
+                    loop {
+                        match conn.reader().read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => wire.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    // `close_notify` ends reading; an empty buffer is then
+                    // a clean close.
+                    if !conn.wants_read() && wire.is_empty() {
+                        break 'serve;
+                    }
+                    // One request: headers to the blank line, then the body
+                    // by content-length.
+                    let Some(p) = wire.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue 'serve;
+                    };
+                    let head = String::from_utf8_lossy(&wire[..p]).into_owned();
+                    let clen = head
+                        .split("\r\n")
+                        .skip(1)
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if wire.len() < p + 4 + clen {
+                        continue 'serve;
+                    }
+                    let body_end = p + 4 + clen;
+                    let Ok(answer) = crate::dns::fake_answer(
+                        &wire[p + 4..body_end],
+                        Ipv4Addr::new(198, 18, 0, 77),
+                        60,
+                    ) else {
+                        break 'serve;
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                        answer.len()
+                    );
+                    let mut w = conn.writer();
+                    if w.write_all(head.as_bytes()).is_err() || w.write_all(&answer).is_err() {
+                        break 'serve;
+                    }
+                    drop(w);
+                    wire.drain(..body_end);
+                    match conn.complete_io(&mut sock) {
+                        Err(_) => break 'serve,
+                        // A no-progress return while the conn still wants to
+                        // read is EOF — on a live conn the read inside would
+                        // have blocked.
+                        Ok((0, 0)) if wire.is_empty() && conn.wants_read() => break 'serve,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        })
+    }
+
+    /// `dnsSocket:didFailQueryId:` → `fallbackTransportForQuery:` — an h3
+    /// query that dies on the socket re-writes over the h2 channel on the
+    /// same server while `allowsH3Fallback` holds (the default).
+    #[test]
+    fn a_failed_doh3_query_falls_back_to_the_h2_channel() {
+        let (port, _rx) = crate::doq::tests::spawn_peer(vec![b"h3".to_vec()], 9);
+        let saw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _tcp = spawn_doh_tcp(port, saw.clone());
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!(
+                "h3://127.0.0.1:{port}/dns-query#skip-cert-verify=true"
+            ))
+            .expect("doh3 upstream"),
+        );
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(10));
+        let response = r
+            .resolve("doh3.test", &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(response.ip4, Some(Ipv4Addr::new(198, 18, 0, 77)));
+        assert!(saw.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// `allowsH3Fallback` reads `h3-fallback`; only `"false"` disables the
+    /// re-write, and then a dead h3 query follows the socket into failure.
+    #[test]
+    fn a_failed_doh3_query_without_fallback_does_not_touch_tcp() {
+        let (port, _rx) = crate::doq::tests::spawn_peer(vec![b"h3".to_vec()], 9);
+        let saw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _tcp = spawn_doh_tcp(port, saw.clone());
+        let mut ups = Upstreams::new();
+        ups.push(
+            Pool::System,
+            DnsServer::parse(&format!(
+                "h3://127.0.0.1:{port}/dns-query#skip-cert-verify=true&h3-fallback=false"
+            ))
+            .expect("doh3 upstream"),
+        );
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_secs(10));
+        let result = r.resolve("doh3.test", &ResolveOptions::default(), 0);
+        assert!(
+            result.map(|r| r.ip4.is_none()).unwrap_or(true),
+            "a dead h3 query without fallback cannot produce an address"
+        );
+        assert!(
+            !saw.load(std::sync::atomic::Ordering::SeqCst),
+            "h3-fallback=false forbids the h2 channel"
+        );
     }
 
     // ---- A47: the DLWDNSQuery fan-out machine ----

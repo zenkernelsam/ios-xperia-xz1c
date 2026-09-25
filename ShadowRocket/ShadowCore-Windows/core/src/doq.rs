@@ -867,7 +867,7 @@ fn transport_config_ka(server: &DnsServer, keep_alive: bool) -> Arc<TransportCon
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use bytes::BytesMut;
+    use bytes::{Bytes, BytesMut};
     use quinn_proto::crypto::rustls::QuicServerConfig;
     use quinn_proto::{Connection, DatagramEvent, Dir, Endpoint, EndpointConfig, ServerConfig};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -1402,6 +1402,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     }
                     // DoH3 — HEADERS then optional DATA; answer like a DoH peer.
                     _ => {
+                        if mode == 9 && !buf.is_empty() {
+                            // The query's first bytes kill the connection —
+                            // a hard loss that leaves the client's in-flight
+                            // h3 request dead on the socket.
+                            c.close(now, VarInt::from_u32(0), Bytes::from_static(b"gone"));
+                            req_fin.insert(sid);
+                            continue;
+                        }
                         let mut b = buf.as_slice();
                         while !b.is_empty() {
                             let Some((ft, flen, hdr)) = frame_hdr(b) else {
@@ -1566,6 +1574,28 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             SrvMsg::Query(_, msg) => assert_eq!(&msg[..2], &[0x12, 0x34]),
             _ => panic!("no query observed"),
         }
+    }
+
+    /// Mode 9 — the peer accepts, then kills the connection on the first
+    /// request bytes. The client's in-flight query must report a hard
+    /// socket death, not a timeout — `notifyHTTP3QueryFailed:`'s arm.
+    #[test]
+    fn live_doh3_peer_close_marks_the_query_dead() {
+        let (port, _rx) = spawn_peer(vec![b"h3".to_vec()], 9);
+        let server = DnsServer::parse(&format!(
+            "h3://127.0.0.1:{port}/dns-query#skip-cert-verify=true"
+        ))
+        .unwrap();
+        let remote: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut s = Socket::connect(&server, remote, None, Duration::from_secs(10)).unwrap();
+        let e = s
+            .query(&query_msg(0xCAFE), Duration::from_secs(8))
+            .expect_err("a killed connection cannot answer");
+        assert_ne!(
+            e.kind(),
+            io::ErrorKind::TimedOut,
+            "a peer CONNECTION_CLOSE is a socket death, not a timeout: {e}"
+        );
     }
 
     /// DoH3 GET — `h3` ALPN, the `?dns=` request, body answered.

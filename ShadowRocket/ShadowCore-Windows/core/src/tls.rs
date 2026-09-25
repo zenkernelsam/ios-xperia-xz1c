@@ -83,6 +83,7 @@ pub fn connect_with(
         inner: Arc::new(Mutex::new(Session {
             io: owned,
             close_sent: false,
+            nonblocking: false,
         })),
     })
 }
@@ -123,6 +124,7 @@ pub fn connect_config(
         inner: Arc::new(Mutex::new(Session {
             io: owned,
             close_sent: false,
+            nonblocking: false,
         })),
     })
 }
@@ -190,6 +192,10 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 struct Session {
     io: StreamOwned<ClientConnection, TcpStream>,
     close_sent: bool,
+    /// `set_nonblocking` — a WouldBlock on a nonblocking socket belongs to the
+    /// caller's poll loop; on a blocking socket the read keeps driving until
+    /// plaintext, EOF, or a real error.
+    nonblocking: bool,
 }
 
 /// A TLS stream usable as one end of a relay.
@@ -249,23 +255,34 @@ impl Read for TlsStream {
         // `read_tls`/`process_new_packets`/`reader` directly instead; any
         // outbound the packet processing produces is drained by `push` via
         // `wants_write`/POLLOUT.
+        let nonblocking = s.nonblocking;
         let io = &mut s.io;
-        match io.conn.read_tls(&mut io.sock) {
-            Ok(_) => {}
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e),
-        }
-        if let Err(e) = io.conn.process_new_packets() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, e));
-        }
-        // rustls keeps a partial record internally and reports WouldBlock, so a
-        // short read here cannot desynchronise anything.
-        match io.conn.reader().read(out) {
-            Ok(n) => Ok(n),
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                Err(io::ErrorKind::WouldBlock.into())
+        loop {
+            match io.conn.read_tls(&mut io.sock) {
+                Ok(_) => {}
+                // A nonblocking socket's empty read is the caller's to
+                // retry. On a blocking socket this error is the read
+                // timeout (or worse) — the caller's wait budget, not an
+                // empty read — so it must surface, not loop.
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && nonblocking => {}
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
+            if let Err(e) = io.conn.process_new_packets() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+            }
+            match io.conn.reader().read(out) {
+                Ok(n) => return Ok(n),
+                // rustls keeps a partial record internally and reports
+                // WouldBlock, so a short read here cannot desynchronise
+                // anything. On a blocking socket the wire read took
+                // ciphertext that yielded no plaintext (handshake tail,
+                // alerts, heartbeats) — keep reading; the next record or
+                // the read timeout ends it. A real EOF never reaches this
+                // arm: `reader` reports `Ok(0)` after `close_notify` and
+                // `UnexpectedEof` without it.
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !nonblocking => continue,
+                Err(e) => return Err(e),
+            }
         }
     }
 }
@@ -307,12 +324,10 @@ impl Stream for TlsStream {
     }
 
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
-        self.inner
-            .lock()
-            .expect("tls session")
-            .io
-            .sock
-            .set_nonblocking(on)
+        let mut s = self.inner.lock().expect("tls session");
+        s.io.sock.set_nonblocking(on)?;
+        s.nonblocking = on;
+        Ok(())
     }
 
     fn shareable_across_threads(&self) -> bool {
@@ -409,6 +424,7 @@ mod tests {
             inner: Arc::new(Mutex::new(Session {
                 io: StreamOwned::new(conn, tcp),
                 close_sent: false,
+                nonblocking: false,
             })),
         };
 

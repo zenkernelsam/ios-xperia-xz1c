@@ -291,6 +291,13 @@ impl DnsServer {
         self.dict.get("post").is_some_and(|v| v == "true")
     }
 
+    /// `allowsH3Fallback` — `h3-fallback` in the fragment; default `true`
+    /// (only the literal `"false"` disables). A failed h3 query may then be
+    /// re-written over the socket's h2 channel.
+    pub fn h3_fallback(&self) -> bool {
+        self.dict.get("h3-fallback").is_none_or(|v| v != "false")
+    }
+
     /// `idleTimeout` — `idle` seconds, default 60.
     pub fn idle_timeout(&self) -> u64 {
         self.dict

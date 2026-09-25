@@ -2076,3 +2076,51 @@ unresolvable policy does not gate; the type-3 re-dispatch is gated too
 **Tests:** 4 legs — family gate via numeric literals (`::ffff:127.0.0.1` keeps its dots so no append), `preferIPv6` nil-collapse (v4 head + prefer → Err), the `.local` append (`localhost` → `localhost.local` → unresolvable on this box, `localhost.` resolves), plus the resolve-level arm reworked. DNS suite **110/0/7**.
 
 **Verification:** `cargo test --bin shadowcore` — **1012 passed / 0 failed / 146 ignored** (exit 0). `cargo fmt` clean.
+
+
+## W3-001 免权限验证清单（本轮复核）
+
+| 必做项 | 证据 | 结果 |
+| --- | --- | --- |
+| wintun.dll 来源/架构 | `.tools/wintun/wintun.dll` = 官方 0.14.1 amd64, SHA-256 `e5da8447…dafce`, PE 0x8664, Authenticode 签名; 详单 `core/artifacts/W3-001/wintun-provenance.txt`; 未提交 | DONE |
+| ABI 审计 | 10 个导出与 wintun.h 0.14.1 逐项核对; `extern "system"`/DWORD→u32/LPCWSTR→*const u16/handle→*mut c_void; ring 0x100000 ∈ [0x20000,0x4000000]; ERROR_NO_MORE_ITEMS / ERROR_BUFFER_OVERFLOW → WouldBlock | DONE |
+| 负向测试 | `a_missing_dll_reports_the_full_path` / `a_wrong_arch_dll_is_rejected_at_load` / `a_dll_without_the_wintun_exports_is_rejected_per_symbol` / `the_dll_override_must_be_absolute` | 4 legs green |
+| 生命周期 | `a_borrowed_packet_is_released_exactly_once_per_lifecycle_point` / `recv_into_releases_the_packet_on_every_outcome` / `drop_releases_everything_before_the_module` / `open_failures_unwind_in_reverse_order` / `the_borrowed_read_event_is_never_owned` | 5 legs green |
+| 发送背压 | `a_full_send_ring_maps_wouldblock_and_the_packet_is_not_consumed` / `an_empty_ring_maps_to_wouldblock_or_the_event_wakes_the_wait` / `send_rejects_malformed_lengths_without_touching_the_driver` / `the_udp_probe_builder_emits_valid_ipv4` | 4 legs green |
+| DeviceWait | `poller::tests` 11 legs：READ/WRITE/CLOSE 就绪 + Wintun/manual event 共同等待、register→reset→unregister 跨 pass、无效 device handle 与不可 select socket 的 wait 失败回滚、POLLNVAL-或静默、仅事件等待、超时非空转 | 11/11 green（新增 FD_WRITE + unwind 两腿，commit `ece1a047`） |
+| `-tun-selftest` | Windows 专用：netsh `set address name=… source=static` 10.9.0.1/30 + `ping -n 1 -w 3000`；adapter 名 ShadowCore/ShadowCore7；临时 adapter 随句柄消失，无残留动作 | DONE |
+| 管理员脚本 | `core/scripts/w3-admin-verify.ps1`：UAC 自举一次、DLL hash 门禁、fail-closed 同名 adapter 预审（R011-F01）、PnP 身份快照（R010-F01）、watchdog + finally cleanup（R009-F02）、mutation journal（R011-F02） | 脚本就绪 |
+| Harness 自测 | `-HarnessSelfTest` → exit 0（3s 杀死 stalled 树）；`-DryRun` → `W3-ADMIN: PASS [DRY RUN]` exit 0，journal `copy=0 remove=0 env=0 pnp=0 leg=0 devicequery=0` | PASS |
+| 真实 Wintun 腿 | 本会话无管理员权限（`IsInRole(Administrator)=False`，`net session` exit 2） | **BLOCKED — 见下** |
+
+**唯一未验证项**：真实 adapter 双向收发（host→TUN / TUN→host / 多包 / 大包 / 背压 / 退出清理）。
+
+**用户唯一命令**（普通终端，脚本自己弹一次 UAC，两条腿带 watchdog，finally 恢复 DLL/env/adapter）：
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File core\scripts\w3-admin-verify.ps1
+```
+
+预期：成功打印 `W3-ADMIN: PASS` 且 exit 0；任何腿或 cleanup 失败 → `W3-ADMIN: FAIL` + 非零 exit，日志在 `corertifacts\W3-001dmin\`。恢复语义：仅删除本轮创建的 SWD\Wintun/ROOT\Wintun PnP ID，恢复 beside-exe DLL 与 env；若运行前已存在同名 adapter，预审直接拒绝且不触碰任何设备。
+
+## Milestone log
+### A64 — h3→h2 transport fallback (`h3-fallback`)
+- HEAD: pending commit — this block rides the same commit.
+- Evidence: `-_DLWDNSServer_allowsH3Fallback_.100077fc8.c`, `-_DLWDohSocket_canFallbackTransportForQueryId__.1001a5a0c.c`, `-_DLWDohSocket_writeFallbackDNSData_type__.1001a7760.c`, `-_DLWDohSocket_notifyHTTP3QueryFailed__.1001a95b4.c`, `-_DLWDNSTunnel_fallbackTransportForQuery_queryId_socket__.1000e3ab8.c`.
+- Fold: `DnsServer::h3_fallback()` = `dict["h3-fallback"] != "false"` (default ON); a hard transport error on a DoH3 query whose pooled socket is `Doq` re-writes the same wire query over a separately-keyed h2/TLS conn (ALPN h2,http/1.1) before the evict-redial arm; `h3-fallback=false` or a non-QUIC pooled socket skips it. Query id preserved — `doh::exchange` validates the response id.
+- TLS fix riding it: `TlsStream::read` kept returning `WouldBlock` when a wire read carried records with no app plaintext (post-handshake NST/alerts) even on a blocking socket; now mode-aware — nonblocking surfaces WouldBlock, blocking keeps driving `read_tls` until plaintext/EOF/real error, and a blocking socket's read-timeout error passes through unchanged (rustls `reader` natively returns `Ok(0)` on `close_notify`, `UnexpectedEof` on bare EOF).
+- Test harness: `doq::tests` peer mode 9 kills the QUIC conn after the first request (per-conn state reset on accept); `spawn_doh_tcp` is a persistent rustls `http/1.1` responder on the same port answering `198.18.0.77`.
+- Tests: `a_failed_doh3_query_falls_back_to_the_h2_channel` (kill → h2 → 198.18.0.77, `saw` confirms TCP touched), `a_failed_doh3_query_without_fallback_does_not_touch_tcp` (`#h3-fallback=false` → resolve Err, `saw` false). `cargo test` → **1025/0/146, exit 0**; `cargo fmt --check` clean.
+
+### A63/A63b — reserved-answer two-side split + packet-timeout cache serve
+- HEAD: `bae219b2` (+`6afef1e6`) — `A63: split the reserved-answer arm` / `A63b: packet-query timeout serve`
+- Evidence: `-_DLWDNSTunnel_dnsSocket_didReceiveData_fromServer__.1000dce28.c`, `-_NSString_isAllowedPrivateIp_.1000d9834.c`, `-_DLWDNSQuery_doQueryTimeout_.1000a3bc8.c`, `-_DLWRuleResult_maybeVpnWithHost__.1001bf0d8.c`, `parseGeneral` `private-ip-answer` arm.
+- Fold: packet side (`resolve_wire_plan`) substitutes a ttl-1 pool record for reserved A on plain servers; resolve side (`absorb`) merges+caches the real IP unless `ruleOfFinal.isVpn` (state 2 drop) — not type-gated, after the v6-shape gate; `private-ip-answer` defaults ON (nil→1) so the arm is off unless configured; `doQueryTimeout` tail serves `resultForDomain:type:` expire-ignoring, family picked by the question's qtype, wire ttl 60.
+- Tests: 5 reserved legs + `a_timed_out_packet_query_serves_the_context_entry`; `cargo test --bin shadowcore` → **1021/0/146, exit 0** (then +1 leg = 118 dns_tunnel).
+
+
+### A62 — 2025-* — low-power DNS stale cache
+- HEAD: `f78bda51` — `A62: clone lowPowerDNSStaleTTLForDomain: + resultForDomain: stale serving`
+- Evidence: `lowPowerDNSStaleTTLForDomain:` + `resultForDomain:expired:stale:` + `markLowPowerWake` decoded via ida-pro-mcp py_eval.
+- Fold: `system-service-low-power` (default on) seeds the 23-entry trie (2 class-2 push domains → 21600s, 21 class-1 → 1800s); `low-power-system-domains` appends class-1; `mark_low_power_wake` opens a 60s window; expired entries serve stale inside expire+staleTTL only while awake, else the +2s reprieve; `save_ip`/`save_dns_result` stamp the rule's window (answer-carried wins in `save_dns_result`); TTL clamp table <60→60 / 60..299 as-is / 300..600→300 / >600→600; absent ruleset = zero-config singleton.
+- Tests: 115/115 `dns_tunnel` (`cargo test --bin shadowcore dns_tunnel` → exit 0); 52/52 `rules`; **full suite 1017/0/146 → exit 0**.
