@@ -1126,9 +1126,14 @@ pub struct Dispatch {
     registry: Registry,
     /// The running node — `serverOrGroup`/`current` collapse to it.
     current: Server,
+    /// The policy name `PROXY` stands for — the running node's title. When
+    /// it collides with a `policyGroups` entry the PROXY arm chases the
+    /// group per flow, the way `proxyNameAtIndex(-1)` → `serverOrGroup`
+    /// consults `policyWithHost:` on a selected group.
+    default_policy: String,
     /// The backend already built for `current`.
-    default: std::sync::Arc<dyn Backend>,
-    cache: Mutex<std::collections::HashMap<String, std::sync::Arc<dyn Backend>>>,
+    default: Arc<dyn Backend>,
+    cache: Mutex<std::collections::HashMap<String, Arc<dyn Backend>>>,
 }
 
 impl Dispatch {
@@ -1137,17 +1142,38 @@ impl Dispatch {
         current: Server,
         default: Arc<dyn Backend>,
     ) -> Dispatch {
+        let default_policy = if current.title.is_empty() {
+            "PROXY".to_string()
+        } else {
+            current.title.clone()
+        };
         Dispatch {
             cfg,
             registry: Registry::builtin(),
             current,
+            default_policy,
             default,
             cache: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
-    /// `serverWithName:group:` — the server a policy name binds.
-    pub fn bound(&self, name: &str) -> Option<Server> {
+    /// `serverWithName:group:` — the server a policy name binds. `PROXY`
+    /// resolves the default policy through `proxyNameAtIndex` — a group
+    /// name there is chased per flow with the destination host, so a
+    /// `load-balance`/`url-test` selection rotates live.
+    pub fn bound(
+        &self,
+        name: &str,
+        host: Option<&str>,
+        rules: &crate::rules::Rules,
+    ) -> Option<Server> {
+        if name.eq_ignore_ascii_case("PROXY") {
+            let terminal = rules.resolve_policy_with_host(&self.default_policy, host).0;
+            if let Some(srv) = self.cfg.server_named(&terminal) {
+                return Some(srv.clone());
+            }
+            return Some(self.current.clone());
+        }
         self.cfg.bound_server(name, &self.current)
     }
 
@@ -2105,25 +2131,57 @@ mod mux_dispatch_tests {
         let dispatch = Dispatch::new(Arc::new(cfg), current, Arc::clone(&default));
         let rules = crate::rules::load("FINAL,PROXY\n").unwrap();
         // The running node answers with the built backend itself.
-        let bound = dispatch.bound("PROXY").unwrap();
+        let bound = dispatch.bound("PROXY", None, &rules).unwrap();
         let picked = dispatch.backend_for(&bound, &rules).unwrap();
         assert!(Arc::ptr_eq(&picked, &default));
         // A named node builds its own backend — a socks5 one here — and a
         // dial through it lands at that node's relay (the CONNECT itself is
         // refused for the unresolvable target, but the request proves which
         // node was asked).
-        let bound = dispatch.bound("NODE-B").unwrap();
+        let bound = dispatch.bound("NODE-B", None, &rules).unwrap();
         let picked = dispatch.backend_for(&bound, &rules).unwrap();
         assert_eq!(picked.name(), "socks5");
         let _ = picked.dial("probe.test:443");
         assert_eq!(reached.join().unwrap(), ("probe.test".to_string(), 443));
         // Built once — the cache returns the same object.
-        let bound = dispatch.bound("NODE-B").unwrap();
+        let bound = dispatch.bound("NODE-B", None, &rules).unwrap();
         let again = dispatch.backend_for(&bound, &rules).unwrap();
         assert!(Arc::ptr_eq(&picked, &again));
         // A miss binds the running node, group names included.
-        let bound = dispatch.bound("GROUP-A").unwrap();
+        let bound = dispatch.bound("GROUP-A", None, &rules).unwrap();
         let picked = dispatch.backend_for(&bound, &rules).unwrap();
         assert!(Arc::ptr_eq(&picked, &default));
+    }
+
+    /// `proxyNameAtIndex(-1)` → `serverOrGroup` — when the running
+    /// selection's name is itself a policy group, `PROXY` is chased through
+    /// the group's `policyWithHost:` per flow: a load-balance default
+    /// rotates the bound member per destination host.
+    #[test]
+    fn proxy_binds_through_a_group_default() {
+        let mut cfg = crate::config::Config::default();
+        let mut a = chain_tests::node("direct", 0);
+        a.title = "NODE-A".into();
+        let mut b = chain_tests::node("direct", 0);
+        b.title = "NODE-B".into();
+        // The running node's title is the group name — the binary's
+        // `serverOrGroup` being a selected group.
+        let mut current = chain_tests::node("direct", 0);
+        current.title = "lb".into();
+        cfg.servers = vec![a, b, current.clone()];
+        let default = crate::backend::direct::new(&current).unwrap();
+        let dispatch = Dispatch::new(Arc::new(cfg), current, Arc::from(default));
+        let rules =
+            crate::rules::load("[Proxy Group]\nlb = load-balance, node-a, node-b\n").unwrap();
+        // Distinct hosts rotate through the group's members.
+        let first = dispatch.bound("PROXY", Some("h1"), &rules).unwrap().title;
+        let second = dispatch.bound("PROXY", Some("h2"), &rules).unwrap().title;
+        assert_eq!(first, "NODE-A");
+        assert_eq!(second, "NODE-B");
+        // A host that already bound stays bound (the LRU-sticky arm).
+        assert_eq!(
+            dispatch.bound("PROXY", Some("h1"), &rules).unwrap().title,
+            "NODE-A"
+        );
     }
 }

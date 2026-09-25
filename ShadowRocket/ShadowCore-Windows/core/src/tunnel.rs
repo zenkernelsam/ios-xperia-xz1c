@@ -382,7 +382,7 @@ impl<D: TunDevice> Tunnel<D> {
             match &self.dispatch {
                 Some(dispatch) => {
                     let server = if d.vpn_pending() {
-                        dispatch.bound(d.name.as_deref().unwrap_or("PROXY"))
+                        dispatch.bound(d.name.as_deref().unwrap_or("PROXY"), Some(&host), rules)
                     } else {
                         None
                     };

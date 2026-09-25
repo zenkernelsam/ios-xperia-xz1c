@@ -197,14 +197,14 @@ impl Entry {
     /// `maybeVpnWithHost:` against this entry — the bound server rides into
     /// the decision when a dispatch is wired, otherwise the single backend
     /// claims PROXY and unnamed vpn names.
-    fn settle_decision(&mut self, d: &mut crate::rules::Decision) {
+    fn settle_decision(&mut self, d: &mut crate::rules::Decision, host: Option<&str>) {
         let Some(rules) = self.rules.clone() else {
             return;
         };
         match &self.dispatch {
             Some(dispatch) => {
                 let server = if d.vpn_pending() {
-                    dispatch.bound(d.name.as_deref().unwrap_or("PROXY"))
+                    dispatch.bound(d.name.as_deref().unwrap_or("PROXY"), host, &rules)
                 } else {
                     None
                 };
@@ -424,7 +424,7 @@ impl Entry {
             }
             // `maybeVpnWithHost:` — the policy's name resolves through
             // `serverWithName:`; what it binds rides into the decision.
-            self.settle_decision(&mut d);
+            self.settle_decision(&mut d, Some(&dest.host));
             // `forwardPacket:withRuleMeta:` — QUIC policy reject first, then
             // the dns-resolve-failed fallback, then vpn/direct dispatch. Only
             // a "rule reject" populates the reject cache; the other refusals
@@ -446,7 +446,7 @@ impl Entry {
                 // `dns-direct-fallback-proxy`: the FINAL rule takes over; it
                 // must resolve to a proxy or the packet is refused.
                 d = rules.rule_of_final();
-                self.settle_decision(&mut d);
+                self.settle_decision(&mut d, Some(&dest.host));
                 if !d.is_vpn() {
                     self.refuse_relay(packet, &dest, false, "fallback final not proxy");
                     return;

@@ -301,7 +301,7 @@ fn handle(
                         return None;
                     }
                     let mut f = c.rules.rule_of_final();
-                    bind(c.as_ref(), &mut f);
+                    bind(c.as_ref(), &mut f, Some(host));
                     f.is_vpn().then(|| {
                         // The FINAL policy's bound server carries the
                         // retry, not the carrier that just failed.
@@ -379,12 +379,12 @@ enum Pick {
 /// name resolves through `serverWithName:` and the bound server rides
 /// into the decision; without one the configured backend claims PROXY
 /// and unnamed vpn policies.
-fn bind(consult: &Consult, d: &mut crate::rules::Decision) {
+fn bind(consult: &Consult, d: &mut crate::rules::Decision, host: Option<&str>) {
     let rules = &consult.rules;
     match &consult.dispatch {
         Some(dispatch) => {
             let server = if d.vpn_pending() {
-                dispatch.bound(d.name.as_deref().unwrap_or("PROXY"))
+                dispatch.bound(d.name.as_deref().unwrap_or("PROXY"), host, rules)
             } else {
                 None
             };
@@ -471,7 +471,7 @@ fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
             })
         });
     }
-    bind(consult, &mut d);
+    bind(consult, &mut d, Some(host));
     if d.is_reject() {
         return Pick::Reject {
             silent: d.is_reject_drop(),
@@ -770,7 +770,7 @@ fn udp_associate(
                     } else {
                         rules.routing_rule_of_host_port(&host, port)
                     };
-                    bind(consult, &mut d);
+                    bind(consult, &mut d, Some(&host));
                     if d.is_reject() {
                         continue;
                     }
@@ -800,7 +800,7 @@ fn udp_associate(
                             }
                             None => d.mark_resolved(),
                         }
-                        bind(consult, &mut d);
+                        bind(consult, &mut d, Some(&host));
                         if d.is_reject() {
                             continue;
                         }
