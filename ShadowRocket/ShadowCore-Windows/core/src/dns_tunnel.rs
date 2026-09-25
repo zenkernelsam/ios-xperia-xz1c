@@ -770,7 +770,7 @@ impl Resolver {
             let sub = rec.query_value().to_string();
             let key2 = rec.query_cache_key_for_host(host).to_string();
             if !rec.has_assigned_dns_servers() && is_local_fqdn(&sub) {
-                resolve_local(&sub, now)
+                resolve_local(&sub, dns::TYPE_A, self.prefer_ipv6, now)
             } else {
                 // `rec.servers` is nil for a domain record — the substitute
                 // rides `queryWithHost:servers:`'s empty-list arm (the `0x18`
@@ -972,9 +972,10 @@ impl Resolver {
             });
         }
         // `isLocalFQDN` routes to `resolveLocal:` — the system resolver, the
-        // sync fold of `syslibResolve`.
+        // sync fold of `syslibResolve` (type 1 — the resolve-layer arms all
+        // ask AF_INET).
         if is_local_fqdn(host) {
-            return resolve_local(host, now);
+            return resolve_local(host, dns::TYPE_A, self.prefer_ipv6, now);
         }
         // `hostKey` — `cacheKey` verbatim when a rule supplied one, the
         // lowercased host otherwise.
@@ -1595,12 +1596,7 @@ impl Resolver {
                     if !supports_ipv6 && qtype == dns::TYPE_AAAA {
                         return PacketVerdict::Answer(empty_echo(&wire));
                     }
-                    let host = if name.contains('.') {
-                        name.to_string()
-                    } else {
-                        format!("{name}.local")
-                    };
-                    return match resolve_local(&host, 0) {
+                    return match resolve_local(&name, qtype, self.prefer_ipv6, 0) {
                         Ok(res) => {
                             let ip = if qtype == dns::TYPE_AAAA {
                                 res.ip6.map(|a| a.to_string())
@@ -2254,28 +2250,50 @@ fn record_domain_echo(packet: &[u8], domain: &str, ttl: u32) -> Vec<u8> {
     dns::record_domain(packet, domain, ttl).unwrap_or_else(|_| empty_echo(packet))
 }
 
-/// `resolveLocal:` — the system resolver answers a local FQDN; the first
-/// address of each family it hands back fills the result.
-fn resolve_local(host: &str, now: u64) -> Result<DnsResult, String> {
-    let mut result = DnsResult {
-        expire: now + 60,
-        ..Default::default()
+/// `resolveLocal:` + `syslibResolve:` — a dot-less name gains `.local`,
+/// `getaddrinfo` answers with `ai_family` gated by the question's type
+/// (1 → AF_INET, 28 → AF_INET6), and only the *head* address is the result:
+/// `v9`/`v10` are mutually exclusive, so under `preferIPv6` a v4-shaped head
+/// resolves to nothing (`v13 = v9 ? preferIPv6 : 1; v14 = v13 ? v10 : v9`).
+fn resolve_local(host: &str, qtype: u16, prefer_ipv6: bool, now: u64) -> Result<DnsResult, String> {
+    let host = if host.contains('.') {
+        host.to_string()
+    } else {
+        format!("{host}.local")
     };
-    let addrs: Vec<SocketAddr> = (host, 0)
+    let addrs: Vec<SocketAddr> = (host.as_str(), 0)
         .to_socket_addrs()
         .map_err(|e| format!("the local resolver had no answer for {host}: {e}"))?
         .collect();
-    for a in addrs {
-        match a.ip() {
-            IpAddr::V4(v) if result.ip4.is_none() => result.ip4 = Some(v),
-            IpAddr::V6(v) if result.ip6.is_none() => result.ip6 = Some(v),
-            _ => {}
-        }
-    }
-    if result.has_any() {
-        Ok(result)
+    // `ai_family` — the question's family narrows the list before the head
+    // is taken.
+    let head = match qtype {
+        dns::TYPE_A => addrs.iter().find(|a| a.is_ipv4()),
+        dns::TYPE_AAAA => addrs.iter().find(|a| a.is_ipv6()),
+        _ => addrs.first(),
+    };
+    let (v4, v6) = match head.map(|a| a.ip()) {
+        Some(IpAddr::V4(a)) => (Some(a), None),
+        Some(IpAddr::V6(a)) => (None, Some(a)),
+        None => (None, None),
+    };
+    let pick = if v4.is_some() && !prefer_ipv6 {
+        v4.map(IpAddr::V4)
     } else {
-        Err(format!("the local resolver had no answer for {host}"))
+        v6.map(IpAddr::V6)
+    };
+    match pick {
+        Some(IpAddr::V4(a)) => Ok(DnsResult {
+            ip4: Some(a),
+            expire: now + 60,
+            ..Default::default()
+        }),
+        Some(IpAddr::V6(a)) => Ok(DnsResult {
+            ip6: Some(a),
+            expire: now + 60,
+            ..Default::default()
+        }),
+        _ => Err(format!("the local resolver had no answer for {host}")),
     }
 }
 
@@ -3523,16 +3541,63 @@ mod tests {
         assert_eq!(result.ip4, Some(Ipv4Addr::new(1, 2, 3, 4)));
     }
 
-    /// `resolveLocal:` — a local FQDN is answered by the system resolver, not
-    /// by the upstreams. `localhost` is the one name every platform resolves.
+    /// `resolveLocal:` — a local FQDN is answered by the system resolver,
+    /// not by the upstreams. A *dotted* local name goes to `getaddrinfo`
+    /// verbatim — `x.localhost` keeps its dot and simply fails, which the
+    /// empty-upstream resolver surfaces as the lookup's own error.
     #[test]
     fn a_local_name_goes_to_the_system_resolver() {
         let mut r = Resolver::new(Upstreams::new());
-        let result = r
-            .resolve("localhost", &ResolveOptions::default(), 0)
-            .expect("localhost resolves everywhere");
-        let ip = result.preferred_ip(false).expect("an address");
-        assert!(ip.is_loopback(), "localhost resolved to {ip}");
+        assert!(r
+            .resolve("x.localhost", &ResolveOptions::default(), 0)
+            .is_err());
+        assert_eq!(
+            resolve_local("localhost.", dns::TYPE_A, false, 0)
+                .expect("localhost. resolves everywhere")
+                .ip4,
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+    }
+
+    /// `syslibResolve:` — `ai_family` follows the question's type: an A
+    /// question takes the v4 head, a AAAA question a v6 head, and a
+    /// family-mismatched list answers nothing.
+    #[test]
+    fn the_syslib_family_follows_the_question_type() {
+        assert_eq!(
+            resolve_local("127.0.0.1", dns::TYPE_A, false, 0)
+                .expect("v4 head")
+                .ip4,
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        // `::ffff:127.0.0.1` carries dots — `resolveLocal:`'s `contains
+        // "."` check leaves it alone, and the numeric literal answers
+        // without DNS on any platform.
+        assert_eq!(
+            resolve_local("::ffff:127.0.0.1", dns::TYPE_AAAA, false, 0)
+                .expect("v6 head")
+                .ip6,
+            Some("::ffff:127.0.0.1".parse::<Ipv6Addr>().expect("mapped"))
+        );
+        assert!(resolve_local("127.0.0.1", dns::TYPE_AAAA, false, 0).is_err());
+    }
+
+    /// The binary's `v13 = v9 ? preferIPv6 : 1` quirk: under `preferIPv6` a
+    /// v4-shaped syslib answer resolves to nothing — a local name the OS
+    /// only knows as v4 fails rather than returning the v4.
+    #[test]
+    fn a_v4_only_local_answer_is_nil_under_prefer_ipv6() {
+        assert!(resolve_local("127.0.0.1", dns::TYPE_A, false, 0).is_ok());
+        assert!(resolve_local("127.0.0.1", dns::TYPE_A, true, 0).is_err());
+    }
+
+    /// `resolveLocal:` appends `.local` to a dot-less name before asking the
+    /// system resolver — `localhost` becomes `localhost.local`, which the
+    /// resolver does not know (the failure proves the append ran).
+    #[test]
+    fn a_dot_less_local_name_gains_the_local_suffix() {
+        assert!(resolve_local("localhost", dns::TYPE_A, false, 0).is_err());
+        assert!(resolve_local("localhost.", dns::TYPE_A, false, 0).is_ok());
     }
 
     /// `isReservedIP:` — the table `isAllowedPrivateIp` consults.
