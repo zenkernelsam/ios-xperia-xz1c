@@ -206,7 +206,10 @@ fn main() {
     let registry = backend::Registry::builtin();
     let backend = match rule_set.as_deref().map(|rules| cfg.chain_path(&srv, rules)) {
         Some(Ok(hops)) if hops.len() > 1 => registry.build_named_chain(&hops, 0),
-        _ => registry.build_chain(&srv, 0),
+        // `backendWithServer:group:delegate:` — the standalone funnel wraps
+        // `needsTLSWrapBackend && supportsPluginMux` nodes in the
+        // `initWithNextTLSWrapBackend:` TLS-forward chain.
+        _ => registry.build_stream(&srv, 0),
     };
     let backend: Arc<dyn backend::Backend> = match backend {
         Ok(b) => Arc::from(b),

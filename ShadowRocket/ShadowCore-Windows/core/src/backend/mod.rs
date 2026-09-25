@@ -272,6 +272,89 @@ impl Server {
             self.supports_self_tls()
         }
     }
+
+    /// `-[DLWServer obfsHost]` — `obfsParameters.host`: a `{...}` dict's
+    /// `host` key; a bare `obfs-param` string IS the host (the binary
+    /// normalizes it to `{"host": s}`); `"{}"`/empty produce nothing.
+    pub fn obfs_host(&self) -> String {
+        let p = self.obfs_param.trim();
+        if p.is_empty() || p == "{}" {
+            return String::new();
+        }
+        if p.starts_with('{') && p.ends_with('}') {
+            return serde_json::from_str::<serde_json::Value>(p)
+                .ok()
+                .and_then(|v| v.get("host")?.as_str().map(str::to_string))
+                .unwrap_or_default();
+        }
+        p.to_string()
+    }
+
+    /// `-[DLWServer tlsPeerWithAllowInsecure:]` — the SNI the TLS stage
+    /// uses, plus the effective `allowInsecure` (a quic/tls-route plugin's
+    /// `allowInsecure` overrides the server flag). Precedence:
+    /// `peer` (our `sni`), then per-type `obfsHost` (Trojan always;
+    /// Vmess/VLESS unless `obfs` is `h2`/`mkcp`; Brook only for `wss`;
+    /// Shadowsocks unless a quic/tls plugin route supplies its own peer),
+    /// then `pluginParam.peer|host|address`, then `host`.
+    pub fn tls_peer(&self) -> (String, bool) {
+        let insecure = self.allow_insecure;
+        if !self.sni.is_empty() {
+            return (self.sni.clone(), insecure);
+        }
+        let kind = self.kind.as_str();
+        let obfs_host = self.obfs_host();
+        let or_host = |h: String| {
+            if h.is_empty() {
+                self.host.clone()
+            } else {
+                h
+            }
+        };
+        match kind {
+            "Trojan" => return (or_host(obfs_host), insecure),
+            "Vmess" | "VLESS" => {
+                // The binary's `obfs` check sits ahead of the plugin arm for
+                // these types: `h2`/`mkcp` keep an empty peer → `host`.
+                return if matches!(self.obfs.as_str(), "h2" | "mkcp") {
+                    (self.host.clone(), insecure)
+                } else {
+                    (or_host(obfs_host), insecure)
+                };
+            }
+            "Brook" if self.obfs == "wss" => return (or_host(obfs_host), insecure),
+            _ => {}
+        }
+        let plugin_route = self.plugin_param_get("mode").is_some_and(|v| v == "quic")
+            || self.plugin_param_get("route").is_some_and(|v| v == "tls");
+        if plugin_route {
+            let peer = ["peer", "host", "address"]
+                .iter()
+                .find_map(|k| self.plugin_param_get(k).filter(|s| !s.is_empty()))
+                .unwrap_or_default();
+            let insecure = self
+                .plugin_param_raw("allowInsecure")
+                .map(|v| match &v {
+                    serde_json::Value::Bool(b) => *b,
+                    serde_json::Value::String(s) => s == "true" || s == "1",
+                    serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                    _ => false,
+                })
+                .unwrap_or(insecure);
+            return (
+                if peer.is_empty() && kind == "Shadowsocks" {
+                    or_host(obfs_host)
+                } else {
+                    or_host(peer)
+                },
+                insecure,
+            );
+        }
+        if kind == "Shadowsocks" {
+            return (or_host(obfs_host), insecure);
+        }
+        (self.host.clone(), insecure)
+    }
 }
 
 impl Default for Server {
@@ -408,8 +491,18 @@ impl Server {
             "v2ray-plugin" => match self.plugin_param_raw("mux") {
                 None => true,
                 Some(v) => {
-                    v.as_bool().unwrap_or(false)
-                        || self.plugin_param_get("mode").as_deref() == Some("quic")
+                    // NSString/NSNumber `boolValue`: "true"/"yes"/"1" or any
+                    // nonzero number.
+                    let truthy = match &v {
+                        serde_json::Value::Bool(b) => *b,
+                        serde_json::Value::String(s) => {
+                            let s = s.to_ascii_lowercase();
+                            s == "true" || s == "yes" || s.parse::<f64>().is_ok_and(|n| n != 0.0)
+                        }
+                        serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
+                        _ => false,
+                    };
+                    truthy || self.plugin_param_get("mode").as_deref() == Some("quic")
                 }
             },
             _ => false,
@@ -607,6 +700,13 @@ pub trait Backend: Send + Sync {
             io::ErrorKind::Unsupported,
             "backend cannot ride a chained transport",
         ))
+    }
+    /// `-[DLWBackend tlsWrap]` — set by `initWithPreTLSWrapBackend:` on the
+    /// inner `DLWTLSBackend`. When the chain's *inner* carries it, the
+    /// forward hop dials the requested target directly and this backend
+    /// terminates TLS to it over that pipe.
+    fn tls_wrap(&self) -> bool {
+        false
     }
     /// Whether `dial_udp` can produce a channel at all. The associate path
     /// refuses up front when this is false, rather than dropping every
@@ -910,6 +1010,41 @@ impl Registry {
         }
     }
 
+    /// `+[DLWBackend backendWithServer:group:delegate:]` — the
+    /// stream-facing funnel. Builds the node's backend (honouring its own
+    /// `forward` flag), then applies the standalone wrap: a
+    /// `needsTLSWrapBackend && supportsPluginMux` node is lifted into
+    /// `initWithNextTLSWrapBackend:` — `Chain{inner: exit, forward:
+    /// TlsBackend}` — where the TLS backend dials the node and the
+    /// protocol handshake rides inside TLS. Non-pluginMux self-TLS
+    /// backends keep their own TLS stage, unwrapped.
+    pub fn build_stream(&self, srv: &Server, depth: u8) -> Result<Box<dyn Backend>, String> {
+        let b = self.build_chain(srv, depth)?;
+        if srv.needs_tls_wrap() && srv.supports_plugin_mux() {
+            return Ok(Box::new(Chain {
+                inner: b,
+                forward: Some(Box::new(TlsBackend::new(srv))),
+                server_addr: format!("{}:{}", srv.host, srv.port),
+                depth: depth + 1,
+            }));
+        }
+        Ok(b)
+    }
+
+    /// `-[DLWChainBackend initWithPreTLSWrapBackend:]` — the delegate
+    /// (`isPreTLSBackendRequired`, e.g. a DoT socket through a proxy) needs
+    /// TLS terminated to the *target* before its payload: the forward
+    /// dials `target` directly and the inner is a `tlsWrap` `DLWTLSBackend`
+    /// whose SNI is the connect host. `forward` is the resolved hop chain.
+    pub fn build_pre_tls(&self, forward: Box<dyn Backend>) -> Box<dyn Backend> {
+        Box::new(Chain {
+            inner: Box::new(TlsBackend::tls_wrap()),
+            forward: Some(forward),
+            server_addr: String::new(),
+            depth: 0,
+        })
+    }
+
     /// Build a named chain — `+[DLWBackend backendWithServer:delegate:depth:]`
     /// recursion once `forwardAllowingMux:` has produced the hop list.
     /// `hops[0]` is the exit node, `hops[1..]` the forward hops in order.
@@ -967,32 +1102,59 @@ pub struct TlsBackend {
     sni: String,
     cert: String,
     allow_insecure: bool,
+    /// `tlsWrap` ivar — set by `initWithPreTLSWrapBackend:`. The backend
+    /// dials nothing itself; its `dial_over` TLS terminates the *connect
+    /// host* (SNI = `host` arg, minimal settings) rather than the node.
+    tls_wrap: bool,
 }
 
 impl TlsBackend {
     pub fn new(srv: &Server) -> Self {
+        // `backendTlsSettings` — `tlsSettingsWithPeer:` on
+        // `tlsPeerWithAllowInsecure:`'s result; the plugin arm's own
+        // `allowInsecure` wins when it applies.
+        let (sni, allow_insecure) = srv.tls_peer();
         TlsBackend {
             host: srv.host.clone(),
             port: srv.port,
-            sni: if srv.sni.is_empty() {
-                srv.host.clone()
-            } else {
-                srv.sni.clone()
-            },
+            sni,
             cert: srv.cert.clone(),
-            allow_insecure: srv.allow_insecure,
+            allow_insecure,
+            tls_wrap: false,
+        }
+    }
+
+    /// The `tlsWrap=1` form — `backendConnect`'s bare-`ossl` arm:
+    /// `skipServerCertVerify` from the global switch, `idna_sni(host)` on
+    /// the connect host; no pinned cert, no server settings.
+    pub fn tls_wrap() -> Self {
+        TlsBackend {
+            host: String::new(),
+            port: 0,
+            sni: String::new(),
+            cert: String::new(),
+            allow_insecure: false,
+            tls_wrap: true,
         }
     }
 
     /// `SSL_set_tlsext_idna_sni` + verify mode: the pinned cert, else the
-    /// public root set, with `skip-cert-verify` honoured.
-    fn session(&self, io: Box<dyn Stream>) -> io::Result<crate::tls::TlsStream> {
-        let roots = if self.cert.is_empty() {
+    /// public root set, with `skip-cert-verify` honoured. The `tlsWrap`
+    /// form overrides SNI with the connect host and verifies against the
+    /// public roots (the binary's bare-`ossl` arm consults only the global
+    /// `skipServerCertVerify` switch — `allowInsecure` here carries it).
+    fn session(&self, io: Box<dyn Stream>, target: &str) -> io::Result<crate::tls::TlsStream> {
+        let roots = if self.tls_wrap || self.cert.is_empty() {
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
         } else {
             crate::tls::pinned_roots(&self.cert)?
         };
-        crate::tls::connect_over_with(io, &self.sni, Arc::new(roots), &[], self.allow_insecure)
+        let sni = if self.tls_wrap {
+            target.split(':').next().unwrap_or(target)
+        } else {
+            self.sni.as_str()
+        };
+        crate::tls::connect_over_with(io, sni, Arc::new(roots), &[], self.allow_insecure)
     }
 }
 
@@ -1004,16 +1166,22 @@ impl Backend for TlsBackend {
     fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
         let tcp = TcpStream::connect((self.host.as_str(), self.port))?;
         tcp.set_nodelay(true).ok();
-        Ok(Box::new(
-            self.session(Box::new(crate::io_util::TcpStreamBox(tcp)))?,
-        ))
+        Ok(Box::new(self.session(
+            Box::new(crate::io_util::TcpStreamBox(tcp)),
+            &self.sni,
+        )?))
     }
 
     /// The `tlsWrap` connect leg — `backendConnectWithHost:onPort:`'s
-    /// `startTLS:` on the socket the forward hop already opened to the
-    /// exit node.
-    fn dial_over(&self, transport: Box<dyn Stream>, _target: &str) -> io::Result<Box<dyn Stream>> {
-        Ok(Box::new(self.session(transport)?))
+    /// `startTLS:` on the socket the forward hop already opened. For the
+    /// pre-TLS form the SNI is the *connect host* (`target`), not the
+    /// node's configured peer.
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(self.session(transport, target)?))
+    }
+
+    fn tls_wrap(&self) -> bool {
+        self.tls_wrap
     }
 }
 
@@ -1038,10 +1206,16 @@ impl Backend for Chain {
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
         match &self.forward {
             Some(forward) => {
-                // `backendConnectWithHost:onPort:isConnect:` — the forward
-                // backend connects to the exit node, then the exit backend
-                // handshakes to the real target over that transport.
-                let transport = forward.dial(&self.server_addr)?;
+                // `backendConnectWithHost:onPort:isConnect:` — when the
+                // inner backend is a `tlsWrap` terminator the forward
+                // dials the *requested target*; otherwise it dials the
+                // exit node (`server.finalHost:finalPort`) and the inner's
+                // handshake for `target` rides that transport.
+                let transport = if self.inner.tls_wrap() {
+                    forward.dial(target)?
+                } else {
+                    forward.dial(&self.server_addr)?
+                };
                 self.inner.dial_over(transport, target)
             }
             None => self.inner.dial(target),
@@ -1291,7 +1465,12 @@ mod chain_tests {
                 }
                 t => panic!("atyp {t}"),
             };
-            let mut target = TcpStream::connect((host.as_str(), port)).unwrap();
+            let Ok(mut target) = TcpStream::connect((host.as_str(), port)) else {
+                // An unreachable CONNECT still proves what the forward
+                // asked for — answer refusal and report the request.
+                let _ = c.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+                return (host, port);
+            };
             c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
             let mut c2 = c.try_clone().unwrap();
             let mut t2 = target.try_clone().unwrap();
@@ -1493,6 +1672,111 @@ mod chain_tests {
         let mut t = node("Shadowsocks", 1);
         t.tls = true;
         assert!(t.needs_tls_wrap(), "tls= wraps");
+    }
+
+    /// `-[DLWServer tlsPeerWithAllowInsecure:]` — the SNI precedence table.
+    #[test]
+    fn tls_peer_follows_the_decoded_precedence() {
+        // peer field wins outright.
+        let mut s = node("Trojan", 1);
+        s.sni = "peer.test".into();
+        s.obfs_param = "{\"host\":\"obfs.test\"}".into();
+        assert_eq!(s.tls_peer().0, "peer.test");
+        // Trojan falls to obfsHost, then host.
+        s.sni.clear();
+        assert_eq!(s.tls_peer().0, "obfs.test");
+        s.obfs_param.clear();
+        assert_eq!(s.tls_peer().0, s.host);
+        // Vmess with obfs h2 keeps the empty peer → host (obfsHost skipped).
+        let mut v = node("Vmess", 1);
+        v.host = "v.test".into();
+        v.obfs = "h2".into();
+        v.obfs_param = "{\"host\":\"obfs.test\"}".into();
+        assert_eq!(v.tls_peer().0, "v.test");
+        v.obfs = "websocket".into();
+        assert_eq!(v.tls_peer().0, "obfs.test");
+        // A quic-route plugin's own peer chain + allowInsecure override.
+        let mut ss = node("Shadowsocks", 1);
+        ss.host = "ss.test".into();
+        ss.plugin = "v2ray-plugin".into();
+        ss.plugin_param = "{\"mode\":\"quic\",\"host\":\"plg.test\",\"allowInsecure\":true}".into();
+        let (p, insecure) = ss.tls_peer();
+        assert_eq!((p.as_str(), insecure), ("plg.test", true));
+        // Plugin peer empty + Shadowsocks → obfsHost.
+        ss.plugin_param = "{\"mode\":\"quic\"}".into();
+        ss.obfs_param = "obfs.test".into();
+        assert_eq!(ss.tls_peer().0, "obfs.test");
+        // Untyped/default → bare host.
+        let d = node("SSocks5", 1);
+        assert_eq!(d.tls_peer().0, d.host);
+    }
+
+    /// `-[DLWServer supportsPluginMux]` — the decoded plugin table.
+    #[test]
+    fn plugin_mux_membership_matches_the_binary() {
+        let mut s = node("Shadowsocks", 1);
+        assert!(!s.supports_plugin_mux(), "no plugin → no plugin mux");
+        s.plugin = "kcptun".into();
+        assert!(s.supports_plugin_mux());
+        s.plugin = "cloak".into();
+        assert!(s.supports_plugin_mux());
+        s.plugin = "gost".into();
+        s.plugin_param = "{\"route\":\"mws\"}".into();
+        assert!(s.supports_plugin_mux(), "gost m* route");
+        s.plugin_param = "{\"route\":\"quic\"}".into();
+        assert!(s.supports_plugin_mux(), "gost quic route");
+        s.plugin_param = "{\"route\":\"ws\"}".into();
+        assert!(!s.supports_plugin_mux(), "gost plain ws");
+        s.plugin = "v2ray-plugin".into();
+        s.plugin_param = "{}".into();
+        assert!(s.supports_plugin_mux(), "mux key missing → YES arm");
+        s.plugin_param = "{\"mux\":false}".into();
+        assert!(!s.supports_plugin_mux(), "mux false, non-quic mode");
+        s.plugin_param = "{\"mux\":false,\"mode\":\"quic\"}".into();
+        assert!(s.supports_plugin_mux(), "mux false but quic mode");
+        s.plugin_param = "{\"mux\":true}".into();
+        assert!(s.supports_plugin_mux());
+        s.plugin_param = "{\"mux\":\"true\"}".into();
+        assert!(s.supports_plugin_mux(), "NSString boolValue truthiness");
+    }
+
+    /// `backendWithServer:group:delegate:` — the standalone funnel wraps a
+    /// `needsTLSWrapBackend && supportsPluginMux` node in the TLS-forward
+    /// chain; a plain node stays unwrapped.
+    #[test]
+    fn standalone_plugin_mux_node_gets_the_next_tls_wrap() {
+        let r = Registry::builtin();
+        // kcptun plugin on a self-TLS type: HTTP2 + kcptun.
+        let mut s = node("HTTP2", 8443);
+        s.plugin = "kcptun".into();
+        let b = r.build_stream(&s, 0).expect("builds");
+        let _ = b; // a Chain{HTTP2, TlsBackend}; refuses to dial without a peer.
+                   // Plain ss with no plugin: no wrap, a bare backend.
+        let plain = node("Shadowsocks", 8388);
+        let b = r.build_stream(&plain, 0).expect("builds");
+        assert_eq!(b.name(), "Shadowsocks");
+        // Self-TLS without pluginMux (Trojan): the backend keeps its own
+        // TLS — the funnel does not wrap it.
+        let mut t = node("Trojan", 443);
+        t.password = "pw".into();
+        let b = r.build_stream(&t, 0).expect("builds");
+        assert_eq!(b.name(), "Trojan");
+    }
+
+    /// `initWithPreTLSWrapBackend:` — the forward CONNECTs the requested
+    /// target itself; the `tlsWrap` inner terminates TLS to it.
+    #[test]
+    fn pre_tls_chain_forwards_dial_the_target() {
+        let (relay_port, reached) = socks5_relay();
+        let fwd = node("Socks5", relay_port);
+        let r = Registry::builtin();
+        let forward = r.build(&fwd).expect("forward backend");
+        let chain = r.build_pre_tls(forward);
+        // Without a TLS peer the handshake fails, but the relay's CONNECT
+        // record still proves the forward dialled the *target*, not a node.
+        let _ = chain.dial("target.test:443");
+        let (host, port) = reached.join().unwrap();
+        assert_eq!((host.as_str(), port), ("target.test", 443));
     }
 }
 
