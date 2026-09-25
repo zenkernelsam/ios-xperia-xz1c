@@ -385,6 +385,12 @@ enum Pooled {
     Doq(crate::doq::Socket),
     /// `DLWDNSCryptSocket` — certificate and session keys outlive a query.
     Dnscrypt(crate::dnscrypt::Socket),
+    /// `DLWDobSocket` — the `proxy=` socket: a `backendWithServer:group:`
+    /// chain (the delegate's `isPreTLSBackendRequired` forces the inner
+    /// TLS wrap) carries DoT-framed DNS to the resolver through the proxy.
+    /// The stream the chain emits is already the TLS session, so the
+    /// pooled arm speaks the same `[len][msg]` framing `Pooled::Tls` does.
+    Dob(Box<dyn crate::io_util::Stream>),
 }
 
 /// `DLWDohSocket`'s h3-upgrade bookkeeping for one server: `live` is the
@@ -448,6 +454,12 @@ pub struct Resolver {
     /// policy name → proxy-server host. `isProxyOverHost` reads it — a
     /// `proxy=` DNS server refuses the policy's own hostname.
     pub proxy_servers: std::collections::HashMap<String, String>,
+    /// `-[DLWDNSRulePolicy server]` material — server name → the resolved
+    /// `forwardAllowingMux:` hop list (`hops[0]` the exit, `hops[1..]` the
+    /// forwards) a `proxy=` DNS server's `DLWDobSocket` dials through. A
+    /// name absent here resolves to no server: the socket closes
+    /// "proxy unavailable".
+    pub proxy_paths: std::collections::HashMap<String, Vec<crate::backend::Server>>,
     /// `DLWDohSocket`'s h3-upgrade state keyed by `dnsServer.address()`: an
     /// `alt-svc` `h3` advertisement sets `learned` (the binary spawns the
     /// `DLWDoqSocket` child there), the child's handshake makes it `live`
@@ -503,6 +515,7 @@ impl Resolver {
             dns_direct_system: false,
             low_power_wake_until: 0,
             proxy_servers: std::collections::HashMap::new(),
+            proxy_paths: std::collections::HashMap::new(),
             h3_upgrade: std::collections::HashMap::new(),
             rules: None,
             probe: Ipv6Probe::new(),
@@ -545,6 +558,16 @@ impl Resolver {
         servers: std::collections::HashMap<String, String>,
     ) -> Resolver {
         self.proxy_servers = servers;
+        self
+    }
+
+    /// The resolved hop lists `DLWDNSRulePolicy.server` stands behind a
+    /// `proxy=` policy — `Config::chain_path` output keyed by server name.
+    pub fn with_proxy_paths(
+        mut self,
+        paths: std::collections::HashMap<String, Vec<crate::backend::Server>>,
+    ) -> Resolver {
+        self.proxy_paths = paths;
         self
     }
 
@@ -2081,6 +2104,15 @@ impl Resolver {
                 .map(Pooled::Dnscrypt)
                 .map_err(io::Error::from);
         }
+        // `-[DLWDotSocket connectWithServer:]` → `-[DLWDobSocket
+        // lookupProxyHost:port:]` — a `proxy=` policy on a TCP/TLS-class
+        // server elects the DNS-over-proxy socket: `policy.server` is
+        // consulted before the resolver's own host is looked up, and nil
+        // closes "proxy unavailable" instead of falling back to a direct
+        // dial.
+        if server.proxy().is_some() && (server.is_dot() || server.is_tcp()) {
+            return self.dial_via_proxy(server);
+        }
         let addr = self.socket_addr(server).map_err(io::Error::other)?;
         if server.is_mdns {
             let sock = UdpSocket::bind("0.0.0.0:0")?;
@@ -2126,6 +2158,59 @@ impl Resolver {
             sock,
             fallback: None,
         })
+    }
+
+    /// `-[DLWDobSocket lookupProxyHost:port:]` — `dnsServer.policy.server`
+    /// resolves the `proxy=` name through the rule manager's group chase
+    /// (absent → "proxy unavailable" and the socket closes); the resolved
+    /// server builds via `backendWithServer:group:delegate:`, where this
+    /// socket's `isPreTLSBackendRequired` adds `initWithPreTLSWrapBackend:`
+    /// and the node's `needsTLSWrapBackend && supportsPluginMux` stacks
+    /// `initWithNextTLSWrapBackend:` on top. `backendConnectWithHost:
+    /// onPort:isConnect:` then carries the resolver's host:port — `dial`
+    /// with the exit-first hop list lands the physical connect on the
+    /// entry node the way `socket.connectToHost:backend.finalHost` does.
+    fn dial_via_proxy(&mut self, server: &DnsServer) -> io::Result<Pooled> {
+        let policy = server.proxy().unwrap_or_default().to_string();
+        let (name, _) = self.rules_ref().resolve_policy(&policy);
+        let hops = self
+            .proxy_paths
+            .get(&name)
+            .ok_or_else(|| io::Error::other("proxy unavailable"))?;
+        let reg = crate::backend::Registry::builtin();
+        let refs: Vec<&crate::backend::Server> = hops.iter().collect();
+        // `backendWithServer:delegate:depth:` — the recursive hop build.
+        let mut backend = reg.build_named_chain(&refs, 0).map_err(io::Error::other)?;
+        // `isPreTLSBackendRequired` — TLS terminates at the resolver. The
+        // delegate's `backendPreTlsSettings` are the DNS server's own
+        // (`peer` → SNI/verify name, `skip-cert-verify`, ALPN `dot`), the
+        // dict `-[DLWDotSocket backendPreTlsSettings]` hands `startTLS:`.
+        backend = reg.build_pre_tls_with(
+            backend,
+            crate::backend::TlsBackend::tls_wrap_with(
+                server.peer(),
+                vec![b"dot".to_vec()],
+                server.skip_cert_verify(),
+            ),
+        );
+        // The standalone funnel's nextTLS arm — a plugin-mux tls-wrap node
+        // lifts TLS above the whole (preTLS) backend.
+        if let Some(first) = hops.first() {
+            if first.needs_tls_wrap() && first.supports_plugin_mux() {
+                backend = reg.build_next_tls(backend, first);
+            }
+        }
+        // `socket.connectToAddress:` — `resolvePtrWithDomain:` rewrites the
+        // *resolver* name before the chain dials it.
+        let host = self
+            .rules
+            .as_ref()
+            .and_then(|r| r.resolve_ptr(&server.host))
+            .unwrap_or(&server.host)
+            .to_string();
+        backend
+            .dial(&format!("{host}:{}", server.port))
+            .map(Pooled::Dob)
     }
 
     /// `dnsSocket:didConnectToServer:` — a fresh socket's first act under
@@ -2420,7 +2505,7 @@ impl Resolver {
 /// `parseDotBuffer:`'s shape for a single answer: the two-byte length, then
 /// that many bytes. Reads are exact - a short read is a truncated stream, not a
 /// shorter message.
-fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
+fn read_frame<R: Read + ?Sized>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut len = [0u8; 2];
     r.read_exact(&mut len)?;
     let mut body = vec![0u8; u16::from_be_bytes(len) as usize];
@@ -2894,7 +2979,7 @@ fn dial_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
 
 /// `writeSocketData:`/`parseDotBuffer:` over a live stream: `u16be` length,
 /// then the message, and the same frame read back.
-fn framed_exchange<S: Read + Write>(s: &mut S, query: &[u8]) -> io::Result<Vec<u8>> {
+fn framed_exchange<S: Read + Write + ?Sized>(s: &mut S, query: &[u8]) -> io::Result<Vec<u8>> {
     let mut framed = Vec::with_capacity(query.len() + 2);
     framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
     framed.extend_from_slice(query);
@@ -2937,6 +3022,9 @@ fn run_pooled(
         Pooled::Mdns(sock) => mdns_exchange(sock, server, query, timeout),
         Pooled::Doq(sock) => sock.query(query, timeout),
         Pooled::Dnscrypt(sock) => sock.query(query).map_err(io::Error::from),
+        // `writeSocketData:` → `backendWriteData:` emits TLS records of the
+        // DoT-framed query; the stream answers in kind.
+        Pooled::Dob(s) => framed_exchange(&mut *s, query),
     }
 }
 
@@ -6564,5 +6652,102 @@ mod tests {
         // qtype A picks ip4 only — the v6 half is not offered.
         assert_eq!(parsed.addresses(), vec![Ipv4Addr::new(9, 9, 9, 9)]);
         handle.join().expect("stub");
+    }
+
+    /// `lookupProxyHost:port:`'s nil-server arm — a `proxy=` policy that
+    /// resolves to nothing closes the socket with "proxy unavailable"; no
+    /// direct dial is attempted.
+    #[test]
+    fn a_proxy_policy_with_no_server_is_unavailable() {
+        let server = DnsServer::parse("tls://127.0.0.1:853#proxy=missing").expect("dns server");
+        assert_eq!(server.proxy(), Some("missing"));
+        let mut r = resolver("127.0.0.1:1".parse().unwrap());
+        match r.dial_pooled(&server) {
+            Err(e) => assert_eq!(e.to_string(), "proxy unavailable"),
+            Ok(_) => panic!("an unresolvable policy must not dial"),
+        }
+    }
+
+    /// The DobSocket election is class-scoped — only a `DotSocket` (TCP/TLS)
+    /// is one. A `proxy=` key on a plain UDP server keeps the datagram
+    /// socket, matching `createSocketWithServer:`'s class table.
+    #[test]
+    fn a_proxy_policy_on_a_udp_server_keeps_the_plain_socket() {
+        let server = DnsServer::parse("127.0.0.1:5053#proxy=x").expect("dns server");
+        assert_eq!(server.proxy(), Some("x"));
+        let mut r = resolver("127.0.0.1:1".parse().unwrap());
+        match r.dial_pooled(&server).expect("dial") {
+            Pooled::Udp { .. } => {}
+            _ => panic!("a plain UDP server keeps its datagram socket"),
+        }
+    }
+
+    /// `lookupProxyHost:port:` end-to-end — the `proxy=` policy's chain
+    /// CONNECTs the resolver through the forward, the delegate-forced
+    /// preTLS wrap terminates TLS at the resolver with ALPN `dot`, and the
+    /// DoT `[len][msg]` framing rides inside.
+    #[test]
+    fn a_proxy_bound_socket_carries_dot_through_the_chain() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        // The resolver: a TLS endpoint that echoes the framed DNS message.
+        let dot_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dot_port = dot_l.local_addr().unwrap().port();
+        let responder = std::thread::spawn(move || {
+            let cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        CertificateDer::from(crate::doq::tests::pem_der(
+                            crate::doq::tests::LEAF_PEM,
+                        )),
+                        CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::CA_PEM)),
+                    ],
+                    PrivateKeyDer::try_from(crate::doq::tests::pem_der(crate::doq::tests::KEY_PEM))
+                        .expect("key"),
+                )
+                .expect("tls cfg");
+            let (sock, _) = dot_l.accept().unwrap();
+            let conn = rustls::ServerConnection::new(Arc::new(cfg)).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, sock);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock).unwrap();
+            }
+            // [len][query] in, the same frame echoed back.
+            let mut len = [0u8; 2];
+            tls.read_exact(&mut len).unwrap();
+            let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
+            tls.read_exact(&mut q).unwrap();
+            tls.write_all(&len).unwrap();
+            tls.write_all(&q).unwrap();
+            tls.flush().unwrap();
+        });
+        let (relay_port, reached) = crate::backend::chain_tests::socks5_relay();
+
+        let node = crate::backend::Server {
+            kind: "Socks5".into(),
+            host: "127.0.0.1".into(),
+            port: relay_port,
+            ..crate::backend::Server::default()
+        };
+        let server = DnsServer::parse(&format!(
+            "tls://127.0.0.1:{dot_port}#proxy=hop&skip-cert-verify"
+        ))
+        .expect("dns server");
+        let mut r = resolver("127.0.0.1:1".parse().unwrap()).with_proxy_paths(
+            std::collections::HashMap::from([("hop".to_string(), vec![node])]),
+        );
+        let mut pooled = r.dial_pooled(&server).expect("dial through the chain");
+        let query = dns::query(7, "dob.test", dns::TYPE_A).expect("query");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let out = run_pooled(&mut pooled, &server, &query, r.timeout, 0, deadline)
+            .expect("the framed exchange");
+        assert_eq!(out, query, "the DoT frame round-trips the chain");
+        drop(pooled);
+        responder.join().unwrap();
+        // The forward CONNECT'd the *resolver's* address — the DobSocket
+        // dial contract — not the proxy's.
+        let (host, port) = reached.join().unwrap();
+        assert_eq!((host.as_str(), port), ("127.0.0.1", dot_port));
     }
 }

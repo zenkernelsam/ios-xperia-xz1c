@@ -297,6 +297,20 @@ fn main() {
                             .map(|s| (s.host.clone(), s.host.clone()))
                             .collect(),
                     )
+                    // `-[DLWDNSRulePolicy server]` — the `proxy=` DNS
+                    // policy's hop list per named server, `chain` resolved
+                    // ahead so the DobSocket build is a lookup.
+                    .with_proxy_paths(
+                        cfg.servers
+                            .iter()
+                            .filter(|s| !s.title.is_empty())
+                            .filter_map(|s| {
+                                cfg.chain_path(s, rules.as_ref()).ok().map(|hops| {
+                                    (s.title.clone(), hops.into_iter().cloned().collect())
+                                })
+                            })
+                            .collect(),
+                    )
                     // The shared `DLWRuleManager` — `resolve:`'s
                     // `lookupAddrressWithDomain:` consult.
                     .with_rules(rules.clone());

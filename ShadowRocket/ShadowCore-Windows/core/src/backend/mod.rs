@@ -1031,14 +1031,39 @@ impl Registry {
         Ok(b)
     }
 
+    /// `-[DLWChainBackend initWithNextTLSWrapBackend:]` applied atop an
+    /// already-built backend — the standalone funnel's third arm in
+    /// `backendWithServer:group:delegate:`: TLS becomes the *forward*
+    /// (dials `srv` and wraps the transport) and `inner`'s handshake rides
+    /// inside it. `DLWDobSocket`'s build stacks this over the preTLS wrap.
+    pub fn build_next_tls(&self, inner: Box<dyn Backend>, srv: &Server) -> Box<dyn Backend> {
+        Box::new(Chain {
+            inner,
+            forward: Some(Box::new(TlsBackend::new(srv))),
+            server_addr: format!("{}:{}", srv.host, srv.port),
+            depth: 1,
+        })
+    }
+
     /// `-[DLWChainBackend initWithPreTLSWrapBackend:]` — the delegate
     /// (`isPreTLSBackendRequired`, e.g. a DoT socket through a proxy) needs
     /// TLS terminated to the *target* before its payload: the forward
     /// dials `target` directly and the inner is a `tlsWrap` `DLWTLSBackend`
     /// whose SNI is the connect host. `forward` is the resolved hop chain.
     pub fn build_pre_tls(&self, forward: Box<dyn Backend>) -> Box<dyn Backend> {
+        self.build_pre_tls_with(forward, TlsBackend::tls_wrap())
+    }
+
+    /// The same wrap carrying the delegate's `backendPreTlsSettings` —
+    /// the `v12` arm of `backendConnect` when the delegate answers
+    /// `backendPreTlsSettings`.
+    pub fn build_pre_tls_with(
+        &self,
+        forward: Box<dyn Backend>,
+        wrap: TlsBackend,
+    ) -> Box<dyn Backend> {
         Box::new(Chain {
-            inner: Box::new(TlsBackend::tls_wrap()),
+            inner: Box::new(wrap),
             forward: Some(forward),
             server_addr: String::new(),
             depth: 0,
@@ -1102,6 +1127,10 @@ pub struct TlsBackend {
     sni: String,
     cert: String,
     allow_insecure: bool,
+    /// `GCDAsyncSocketSSLALPNProtocols` — the delegate's
+    /// `backendPreTlsSettings` ALPN list on a `tlsWrap` backend
+    /// (`["dot"]` from a `DLWDotSocket`); empty elsewhere.
+    alpn: Vec<Vec<u8>>,
     /// `tlsWrap` ivar — set by `initWithPreTLSWrapBackend:`. The backend
     /// dials nothing itself; its `dial_over` TLS terminates the *connect
     /// host* (SNI = `host` arg, minimal settings) rather than the node.
@@ -1120,6 +1149,7 @@ impl TlsBackend {
             sni,
             cert: srv.cert.clone(),
             allow_insecure,
+            alpn: Vec::new(),
             tls_wrap: false,
         }
     }
@@ -1134,27 +1164,41 @@ impl TlsBackend {
             sni: String::new(),
             cert: String::new(),
             allow_insecure: false,
+            alpn: Vec::new(),
             tls_wrap: true,
+        }
+    }
+
+    /// The `tlsWrap=1` form with the delegate's `backendPreTlsSettings`
+    /// — `-[DLWDotSocket backendPreTlsSettings]` hands the *DNS server's*
+    /// `{peerName, allowInsecure, ALPN:["dot"]}` to the wrap, so the TLS
+    /// session names `peer`, verifies per `skip_cert_verify`, and offers
+    /// `alpn`; an empty `peer` keeps the bare arm's connect-host SNI.
+    pub fn tls_wrap_with(peer: &str, alpn: Vec<Vec<u8>>, allow_insecure: bool) -> Self {
+        TlsBackend {
+            sni: peer.to_string(),
+            alpn,
+            allow_insecure,
+            ..Self::tls_wrap()
         }
     }
 
     /// `SSL_set_tlsext_idna_sni` + verify mode: the pinned cert, else the
     /// public root set, with `skip-cert-verify` honoured. The `tlsWrap`
-    /// form overrides SNI with the connect host and verifies against the
-    /// public roots (the binary's bare-`ossl` arm consults only the global
-    /// `skipServerCertVerify` switch — `allowInsecure` here carries it).
+    /// form takes SNI from the delegate's `peerName` (empty → the connect
+    /// host) and its ALPN list, verifying against the public roots.
     fn session(&self, io: Box<dyn Stream>, target: &str) -> io::Result<crate::tls::TlsStream> {
         let roots = if self.tls_wrap || self.cert.is_empty() {
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
         } else {
             crate::tls::pinned_roots(&self.cert)?
         };
-        let sni = if self.tls_wrap {
+        let sni = if self.tls_wrap && self.sni.is_empty() {
             target.split(':').next().unwrap_or(target)
         } else {
             self.sni.as_str()
         };
-        crate::tls::connect_over_with(io, sni, Arc::new(roots), &[], self.allow_insecure)
+        crate::tls::connect_over_with(io, sni, Arc::new(roots), &self.alpn, self.allow_insecure)
     }
 }
 
@@ -1410,13 +1454,13 @@ mod tests {
 /// pipe carries the exit backend's handshake, and a `needsTLSWrapBackend`
 /// exit gets its TLS from the wrap rather than speaking it twice.
 #[cfg(test)]
-mod chain_tests {
+pub(crate) mod chain_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
 
-    fn node(kind: &str, port: u16) -> Server {
+    pub(crate) fn node(kind: &str, port: u16) -> Server {
         Server {
             kind: kind.into(),
             host: "127.0.0.1".into(),
@@ -1428,7 +1472,7 @@ mod chain_tests {
     /// A one-shot SOCKS5 relay: greeting, CONNECT, then bytes piped both
     /// ways. Returns the address the client CONNECT'd to — proving the
     /// forward hop dialed the exit node's address, not the target's.
-    fn socks5_relay() -> (u16, std::thread::JoinHandle<(String, u16)>) {
+    pub(crate) fn socks5_relay() -> (u16, std::thread::JoinHandle<(String, u16)>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let h = std::thread::spawn(move || {
