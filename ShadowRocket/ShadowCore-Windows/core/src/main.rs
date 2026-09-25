@@ -291,12 +291,17 @@ fn main() {
                     // The `serverWithName:` registry `isProxyOverHost`
                     // consults — a node's host names it here, so a
                     // `proxy=<host>` policy resolves to that host.
-                    .with_proxy_servers(
-                        cfg.servers
+                    .with_proxy_servers({
+                        // `serverWithName:` — `PROXY` answers the running
+                        // node; named servers register by host.
+                        let mut map: std::collections::HashMap<String, String> = cfg
+                            .servers
                             .iter()
                             .map(|s| (s.host.clone(), s.host.clone()))
-                            .collect(),
-                    )
+                            .collect();
+                        map.insert("PROXY".to_string(), srv.host.clone());
+                        map
+                    })
                     // `-[DLWDNSRulePolicy server]` — the `proxy=` DNS
                     // policy's hop list per named server, `chain` resolved
                     // ahead so the DobSocket build is a lookup. The
@@ -313,8 +318,7 @@ fn main() {
                                 })
                                 .collect();
                         if let Ok(hops) = cfg.chain_path(&srv, rules.as_ref()) {
-                            paths
-                                .insert("PROXY".to_string(), hops.into_iter().cloned().collect());
+                            paths.insert("PROXY".to_string(), hops.into_iter().cloned().collect());
                         }
                         paths
                     })

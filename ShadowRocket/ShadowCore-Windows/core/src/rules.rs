@@ -1810,12 +1810,12 @@ impl PolicyGroup {
     }
 
     /// `-[DLWPolicyGroup selectedItem]` — `parameters["policy-select-name"]`
-    /// uppercased and used when it is itself an item (the membership check
-    /// compares the *uppercased* candidate against verbatim items, so a
-    /// mixed-case item is never matched this way); otherwise the first
-    /// item. Without a selected name, `parameters["select"]` is an
-    /// `intValue` index — missing/unparseable → 0 — and any index outside
-    /// the item list falls back to the first item.
+    /// uppercased and used when it is itself an item (items are stored
+    /// `uppercaseString` at `initWithName:value:`, so the membership check
+    /// compares uppercase to uppercase); otherwise the first item. Without
+    /// a selected name, `parameters["select"]` is an `intValue` index —
+    /// missing/unparseable → 0 — and any index outside the item list falls
+    /// back to the first item.
     pub fn selected_item(&self) -> Option<String> {
         if let Some(name) = self.parameters.get("policy-select-name") {
             let up = name.to_uppercase();
@@ -1857,6 +1857,113 @@ impl PolicyGroup {
             .insert("policy-select-name".to_string(), item);
         true
     }
+
+    /// `-[DLWPolicyGroup isFallback]`/`isLoadBalance`/`isRandom` —
+    /// lowercase type-string equality, verbatim per the binary.
+    pub fn is_load_balance(&self) -> bool {
+        self.ty == "load-balance"
+    }
+
+    pub fn is_random(&self) -> bool {
+        self.ty == "random"
+    }
+
+    /// `-[DLWPolicyGroup speedTest]` — every type but `select` carries a
+    /// tester.
+    pub fn speed_test(&self) -> bool {
+        self.ty != "select"
+    }
+
+    /// `-[DLWPolicyGroup policy]` — the member the group currently answers
+    /// for `lookupMatchedPolicy:`: a `speedTest` group consults its tester's
+    /// `lastPolicy`, which is `items[0]` for `fallback` and `selectedItem`
+    /// otherwise until a test round lands a winner; `select` groups always
+    /// answer `selectedItem`.
+    pub fn policy(&self) -> Option<String> {
+        if self.speed_test() && self.is_fallback() {
+            self.items.first().cloned()
+        } else {
+            self.selected_item()
+        }
+    }
+
+    /// `-[DLWPolicyGroup URL]` — `parameters["url"]`, but only an
+    /// `http://`/`https://` value survives; anything else is the captive-
+    /// portal probe `http://www.gstatic.com/generate_204`.
+    pub fn url(&self) -> String {
+        match self.parameters.get("url") {
+            Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.clone(),
+            _ => "http://www.gstatic.com/generate_204".to_string(),
+        }
+    }
+
+    /// `-[DLWPolicyGroup interval]` — `select` groups re-arm daily; every
+    /// other type takes `parameters["interval"].intValue`, a missing or
+    /// zero value meaning 600 s.
+    pub fn interval(&self) -> u64 {
+        if self.ty == "select" {
+            return 86400;
+        }
+        self.parameters
+            .get("interval")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(600)
+    }
+
+    /// `-[DLWPolicyGroup timeout]` — `parameters["timeout"].intValue` or 5.
+    pub fn timeout(&self) -> u64 {
+        self.parameters
+            .get("timeout")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(5)
+    }
+
+    /// `-[DLWPolicyGroup tolerance]` — `parameters["tolerance"].intValue`
+    /// or 100.
+    pub fn tolerance(&self) -> u64 {
+        self.parameters
+            .get("tolerance")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(100)
+    }
+
+    /// `-[DLWPolicyGroup isUse]` — `parameters["use"] == "true"`.
+    pub fn is_use(&self) -> bool {
+        self.parameters.get("use").is_some_and(|v| v == "true")
+    }
+
+    /// `-[DLWPolicyGroup isHidden]` — `parameters["hidden"]` ∈ {1,true}.
+    pub fn is_hidden(&self) -> bool {
+        self.parameters
+            .get("hidden")
+            .is_some_and(|v| v == "1" || v == "true")
+    }
+}
+
+/// `-[DLWGroupTesterResult scoreForOnce]` — the url-test score:
+/// `0.4·e^(tcp/−300)·100 + 0.4·e^(ttfb/−500)·100 + 0.2·e^(total/−800)·100`
+/// over milliseconds, a sub-1 ms leg pinned to its divisor constant,
+/// clamped to [0, 100].
+pub fn group_score(tcp_ms: f64, ttfb_ms: f64) -> f64 {
+    let total = tcp_ms + ttfb_ms;
+    let t = if tcp_ms < 1.0 {
+        -0.00333333333
+    } else {
+        tcp_ms / -300.0
+    };
+    let b = if ttfb_ms < 1.0 {
+        -0.002
+    } else {
+        ttfb_ms / -500.0
+    };
+    let w = if total < 1.0 {
+        -0.00125
+    } else {
+        total / -800.0
+    };
+    (t.exp() * 40.0 + b.exp() * 40.0 + w.exp() * 20.0).clamp(0.0, 100.0)
 }
 
 impl HostRecord {
@@ -2171,7 +2278,9 @@ impl Rules {
                 break;
             };
             last_group = Some(group);
-            match group.selected_item() {
+            // `-[DLWPolicyGroup policy]` — a speedTest group's tester
+            // `lastPolicy`, `selectedItem` for `select`.
+            match group.policy() {
                 Some(item) => terminal = item,
                 // A group with nothing selectable answers the *input* name.
                 None => return (name.to_string(), last_group),
@@ -3014,35 +3123,34 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
         }
         if section == Section::ProxyGroup {
             // `name = type, items…, k=v…` — `-[DLWPolicyGroup
-            // initWithName:value:]`: the first comma component is the group
-            // `type` ("select" when the list is empty); of the rest, a
-            // component containing `=` splits on its first `=` into a
-            // parameter and a bare component is a member item.
+            // initWithName:value:]`: `componentsSeparatedByString:@","` —
+            // a plain comma split, no quote awareness. The first component
+            // `lowercaseString` is `type` (a `""` value stores `""` —
+            // `setType:@"select"` is the init default the write replaces);
+            // of the rest, a component containing `=` splits on its first
+            // `=` into `parameters` with BOTH sides `dlw_stripSpace`'d, and
+            // a bare component is a member item stored `uppercaseString`.
             if let Some((name, value)) = line.split_once('=') {
                 let name = name.trim();
                 if !name.is_empty() {
                     let mut group = PolicyGroup {
                         name: name.to_string(),
+                        ty: "select".to_string(),
                         ..PolicyGroup::default()
                     };
-                    let mut first = true;
-                    for component in value.split(',') {
+                    for (i, component) in value.split(',').enumerate() {
                         let component = component.trim();
-                        if first {
-                            first = false;
-                            group.ty = component.to_string();
+                        if i == 0 {
+                            group.ty = component.to_lowercase();
                             continue;
                         }
                         if let Some((key, val)) = component.split_once('=') {
-                            group.parameters.insert(key.to_string(), val.to_string());
+                            group
+                                .parameters
+                                .insert(key.trim().to_string(), val.trim().to_string());
                         } else {
-                            group.items.push(component.to_string());
+                            group.items.push(component.to_uppercase());
                         }
-                    }
-                    if group.ty.is_empty() && value.trim().is_empty() {
-                        // `initWithName:value:` — `setType:@"select"` sticks
-                        // only when the component list is empty.
-                        group.ty = "select".to_string();
                     }
                     rules.policy_groups.insert(group.name.clone(), group);
                 }
@@ -4544,22 +4652,24 @@ mod tests {
 
     #[test]
     fn proxy_group_parses_type_items_and_parameters() {
-        // `-[DLWPolicyGroup initWithName:value:]`: first component is `type`,
-        // bare components are items, `k=v` components are parameters.
+        // `-[DLWPolicyGroup initWithName:value:]`: first component is
+        // `type` lowercased, bare components are `uppercaseString` items,
+        // `k=v` components are parameters stripped on both sides.
         let rules = load(
             "[Proxy Group]\n\
-             grp = url-test, node-a, node-b, url=http://g.test, interval=60\n\
+             grp = URL-Test, node-a, node-b, url=http://g.test, interval=60\n\
              sel = select, x, y\n\
              empty =\n",
         )
         .unwrap();
         let g = &rules.policy_groups["grp"];
         assert_eq!(g.ty, "url-test");
-        assert_eq!(g.items, ["node-a", "node-b"]);
+        assert_eq!(g.items, ["NODE-A", "NODE-B"]);
         assert_eq!(g.parameters["url"], "http://g.test");
         assert_eq!(g.parameters["interval"], "60");
         assert_eq!(rules.policy_groups["sel"].ty, "select");
-        assert_eq!(rules.policy_groups["empty"].ty, "select");
+        // An empty value still overwrites the init default — `type=""`.
+        assert_eq!(rules.policy_groups["empty"].ty, "");
     }
 
     #[test]
@@ -4575,22 +4685,22 @@ mod tests {
              g4 = select, node-a, node-b\n",
         )
         .unwrap();
-        // The uppercased candidate "NODE-B" is verbatim an item.
+        // Items arrive `uppercaseString` — every answer is uppercase.
         assert_eq!(rules.policy_groups["g1"].selected_item().unwrap(), "NODE-B");
-        assert_eq!(rules.policy_groups["g2"].selected_item().unwrap(), "node-b");
+        assert_eq!(rules.policy_groups["g2"].selected_item().unwrap(), "NODE-B");
         // Out-of-range falls back to the first item.
-        assert_eq!(rules.policy_groups["g3"].selected_item().unwrap(), "node-a");
-        assert_eq!(rules.policy_groups["g4"].selected_item().unwrap(), "node-a");
+        assert_eq!(rules.policy_groups["g3"].selected_item().unwrap(), "NODE-A");
+        assert_eq!(rules.policy_groups["g4"].selected_item().unwrap(), "NODE-A");
     }
 
     #[test]
     fn proxy_group_select_policy_is_case_insensitive() {
         // `selectPolicy:` — `caseInsensitiveCompare` finds the item and the
-        // found spelling is what `policy-select-name` stores.
+        // stored (uppercased) spelling is what `policy-select-name` keeps.
         let rules = load("[Proxy Group]\ng = select, Node-A, node-b\n").unwrap();
         let mut g = rules.policy_groups["g"].clone();
         assert!(g.select("node-a"));
-        assert_eq!(g.parameters["policy-select-name"], "Node-A");
+        assert_eq!(g.parameters["policy-select-name"], "NODE-A");
         assert!(!g.select("node-z"));
         assert!(!g.select(""));
     }
@@ -4598,17 +4708,20 @@ mod tests {
     #[test]
     fn resolve_policy_chases_groups_with_depth_cap() {
         // `lookupMatchedPolicy:group:` — chains through groups, depth 5.
+        // The binary stores items uppercased while `policyGroups` keys stay
+        // verbatim: a group-to-group hop only lands when the *referenced*
+        // group's name is spelled uppercase in the config.
         let rules = load(
             "[Proxy Group]\n\
-             outer = select, mid\n\
-             mid = select, inner\n\
-             inner = select, leaf-node\n\
+             outer = select, MID\n\
+             MID = select, INNER\n\
+             INNER = select, leaf-node\n\
              TAILSCALE = select, leaf-node\n",
         )
         .unwrap();
         let (terminal, group) = rules.resolve_policy("outer");
-        assert_eq!(terminal, "leaf-node");
-        assert_eq!(group.unwrap().name, "inner");
+        assert_eq!(terminal, "LEAF-NODE");
+        assert_eq!(group.unwrap().name, "INNER");
         // Not a group — returns itself, no group.
         let (terminal, group) = rules.resolve_policy("leaf-node");
         assert_eq!(terminal, "leaf-node");
@@ -4623,11 +4736,89 @@ mod tests {
         let (terminal, group) = rules.resolve_policy("empty");
         assert_eq!(terminal, "empty");
         assert!(group.is_some());
-        // Depth cap: a 6-deep self-referencing chain stops inside the cap.
-        let rules = load("[Proxy Group]\nloop = select, loop\n").unwrap();
-        let (terminal, group) = rules.resolve_policy("loop");
-        assert_eq!(terminal, "loop");
+        // Depth cap: a self-referencing uppercase group chases until the cap.
+        let rules = load("[Proxy Group]\nLOOP = select, loop\n").unwrap();
+        let (terminal, group) = rules.resolve_policy("LOOP");
+        assert_eq!(terminal, "LOOP");
         assert!(group.is_some());
+    }
+
+    /// `-[DLWPolicyGroup policy]` + `-[DLWGroupTester policy]`'s initial
+    /// `lastPolicy` — a `fallback` group answers `items[0]` (never the
+    /// `select=` index), a `url-test` group answers `selectedItem` until a
+    /// test round lands a winner.
+    #[test]
+    fn group_policy_initial_last_policy() {
+        let rules = load(
+            "[Proxy Group]\n\
+             fb = fallback, node-a, node-b, select=1\n\
+             ut = url-test, node-a, node-b, select=1\n\
+             lb = load-balance, node-a, node-b\n\
+             rr = random, node-a, node-b\n",
+        )
+        .unwrap();
+        let fb = &rules.policy_groups["fb"];
+        assert!(fb.is_fallback() && fb.speed_test());
+        // `fallback`'s initial lastPolicy is `firstObject` — the `select=1`
+        // index is a select-type arm the tester ignores. Items store
+        // uppercased per `initWithName:value:`.
+        assert_eq!(fb.policy().unwrap(), "NODE-A");
+        assert_eq!(rules.resolve_policy("fb").0, "NODE-A");
+        // `url-test` starts at `selectedItem`.
+        assert_eq!(rules.resolve_policy("ut").0, "NODE-B");
+        // `load-balance`/`random` are speedTest types answering
+        // `selectedItem` before any probe lands.
+        let lb = &rules.policy_groups["lb"];
+        assert!(lb.is_load_balance() && !lb.is_fallback());
+        assert!(rules.policy_groups["rr"].is_random());
+        assert_eq!(rules.resolve_policy("lb").0, "NODE-A");
+    }
+
+    /// The `DLWPolicyGroup` parameter accessors — `url` keeps only an
+    /// `http(s)` value; `interval`/`timeout`/`tolerance` take
+    /// `intValue` with the decoded defaults (select → 86400, else 600/5/100).
+    #[test]
+    fn group_parameters_and_defaults() {
+        let rules = load(
+            "[Proxy Group]\n\
+             a = url-test, n1, url=http://cp.test/g204, interval=30, timeout=2, tolerance=50\n\
+             b = select, n1\n\
+             c = fallback, n1, url=ftp://bad, hidden=true, use=true\n",
+        )
+        .unwrap();
+        let a = &rules.policy_groups["a"];
+        assert_eq!(a.url(), "http://cp.test/g204");
+        assert_eq!(a.interval(), 30);
+        assert_eq!(a.timeout(), 2);
+        assert_eq!(a.tolerance(), 50);
+        assert!(!a.is_hidden() && !a.is_use());
+        let b = &rules.policy_groups["b"];
+        assert_eq!(b.url(), "http://www.gstatic.com/generate_204");
+        assert_eq!(b.interval(), 86400, "a select group re-arms daily");
+        assert_eq!(b.timeout(), 5);
+        let c = &rules.policy_groups["c"];
+        // A non-http(s) `url` is rejected to the captive-probe default.
+        assert_eq!(c.url(), "http://www.gstatic.com/generate_204");
+        assert_eq!(c.interval(), 600);
+        assert!(c.is_hidden() && c.is_use());
+    }
+
+    /// `-[DLWGroupTesterResult scoreForOnce]` — the 0.4/0.4/0.2 weighted
+    /// exponential decay over tcp/ttfb/total milliseconds.
+    #[test]
+    fn group_score_matches_the_binary_formula() {
+        // Sub-1 ms legs are pinned to the divisor constants.
+        let fast = group_score(0.0, 0.0);
+        let want = (-0.00333333333f64).exp() * 40.0
+            + (-0.002f64).exp() * 40.0
+            + (-0.00125f64).exp() * 20.0;
+        assert!((fast - want).abs() < 1e-6);
+        assert!(fast < 100.0);
+        // A slow probe decays; the score never leaves [0, 100].
+        assert_eq!(group_score(0.0, 0.0), group_score(0.5, 0.5));
+        assert!(group_score(300.0, 500.0) < fast);
+        assert_eq!(group_score(f64::MAX, f64::MAX), 0.0);
+        assert!(group_score(-1.0, -1.0) <= 100.0);
     }
 
     #[test]

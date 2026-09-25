@@ -203,12 +203,15 @@ impl Config {
     }
 
     /// `-[DLWServerManager serverWithChain:]` — the registry lookup the
-    /// `proxies` dictionary performs: a node name resolves to the server
-    /// whose `title` matches verbatim. Groups live in the same name space
+    /// `proxies` dictionary performs: the binary's `serversTable` keys and
+    /// `serverWithName:` query both arrive `uppercaseString`'d, so titles
+    /// compare case-insensitively here. Groups live in the same name space
     /// but in the rules' `policyGroups` table; `server_with_chain` chases
     /// them.
     pub fn server_named(&self, title: &str) -> Option<&Server> {
-        self.servers.iter().find(|s| s.title == title)
+        self.servers
+            .iter()
+            .find(|s| s.title.eq_ignore_ascii_case(title))
     }
 
     /// `-[DLWServerManager _serverWithChain:]` — a name that lands on a

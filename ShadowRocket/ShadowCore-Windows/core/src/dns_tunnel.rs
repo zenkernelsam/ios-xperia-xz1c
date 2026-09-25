@@ -2105,13 +2105,16 @@ impl Resolver {
                 .map_err(io::Error::from);
         }
         // `-[DLWDotSocket connectWithServer:]` → `-[DLWDobSocket
-        // lookupProxyHost:port:]` — a `proxy=` policy on a TCP/TLS-class
-        // server elects the DNS-over-proxy socket: `policy.server` is
-        // consulted before the resolver's own host is looked up, and nil
-        // closes "proxy unavailable" instead of falling back to a direct
-        // dial.
-        if server.proxy().is_some() && (server.is_dot() || server.is_tcp()) {
-            return self.dial_via_proxy(server);
+        // lookupHost:port:]` — `hasNewProxy` elects the proxy arm: `proxy=`
+        // present, the server isn't the direct pool's (`!isDirect`), and
+        // `policy.isVpn` — the resolved policy server exists (or the name
+        // is TAILSCALE). Any other `proxy=` answer falls through to the
+        // direct dial the else arm makes — `resolvePtrWithDomain:` then
+        // `connectToAddress:`.
+        if server.proxy().is_some() && !server.is_direct && (server.is_dot() || server.is_tcp()) {
+            if let Some(pooled) = self.dial_via_proxy(server)? {
+                return Ok(pooled);
+            }
         }
         let addr = self.socket_addr(server).map_err(io::Error::other)?;
         if server.is_mdns {
@@ -2170,24 +2173,19 @@ impl Resolver {
     /// onPort:isConnect:` then carries the resolver's host:port — `dial`
     /// with the exit-first hop list lands the physical connect on the
     /// entry node the way `socket.connectToHost:backend.finalHost` does.
-    fn dial_via_proxy(&mut self, server: &DnsServer) -> io::Result<Pooled> {
+    /// `-[DLWDobSocket lookupProxyHost:port:]` — `None` answers `isVpn=0`:
+    /// `serverWithName:` resolves the policy name to nothing (the built-in
+    /// `DIRECT`/`REJECT`/`REJECT-*` names return nil there too), so the
+    /// caller falls through to `lookupHost:`'s direct dial. `Some` is the
+    /// full `backendWithServer:group:delegate:` build with this socket's
+    /// unconditional `isPreTLSBackendRequired` wrap on top.
+    fn dial_via_proxy(&mut self, server: &DnsServer) -> io::Result<Option<Pooled>> {
         let policy = server.proxy().unwrap_or_default().to_string();
         let (name, _) = self.rules_ref().resolve_policy(&policy);
-        // `serverWithName:` material — a named hop list `Config::chain_path`
-        // produced; the built-in `DIRECT` policy resolves to the direct
-        // server, whose backend with the forced preTLS wrap is the plain
-        // DoT wire the same `Pooled::Dob` arm speaks.
-        let direct = crate::backend::Server {
-            kind: "direct".into(),
-            host: server.host.clone(),
-            port: server.port,
-            ..crate::backend::Server::default()
+        let Some(hops) = self.proxy_paths.get(&name).map(|h| h.clone()) else {
+            return Ok(None);
         };
-        let hops: &[crate::backend::Server] = match self.proxy_paths.get(&name) {
-            Some(hops) => hops,
-            None if name.eq_ignore_ascii_case("DIRECT") => std::slice::from_ref(&direct),
-            None => return Err(io::Error::other("proxy unavailable")),
-        };
+        let hops = hops.as_slice();
         let reg = crate::backend::Registry::builtin();
         let refs: Vec<&crate::backend::Server> = hops.iter().collect();
         // `backendWithServer:delegate:depth:` — the recursive hop build.
@@ -2221,7 +2219,7 @@ impl Resolver {
             .to_string();
         backend
             .dial(&format!("{host}:{}", server.port))
-            .map(Pooled::Dob)
+            .map(|s| Some(Pooled::Dob(s)))
     }
 
     /// `dnsSocket:didConnectToServer:` — a fresh socket's first act under
@@ -6669,13 +6667,87 @@ mod tests {
     /// resolves to nothing closes the socket with "proxy unavailable"; no
     /// direct dial is attempted.
     #[test]
-    fn a_proxy_policy_with_no_server_is_unavailable() {
-        let server = DnsServer::parse("tls://127.0.0.1:853#proxy=missing").expect("dns server");
-        assert_eq!(server.proxy(), Some("missing"));
-        let mut r = resolver("127.0.0.1:1".parse().unwrap());
+    fn an_unresolvable_proxy_policy_dials_direct() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let dot_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dot_port = dot_l.local_addr().unwrap().port();
+        // One accept per policy iteration — each falls through to the
+        // direct DoT dial.
+        let responder = std::thread::spawn(move || {
+            let cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        CertificateDer::from(crate::doq::tests::pem_der(
+                            crate::doq::tests::LEAF_PEM,
+                        )),
+                        CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::CA_PEM)),
+                    ],
+                    PrivateKeyDer::try_from(crate::doq::tests::pem_der(crate::doq::tests::KEY_PEM))
+                        .expect("key"),
+                )
+                .expect("tls cfg");
+            let cfg = Arc::new(cfg);
+            for sock in dot_l.incoming().take(2) {
+                let sock = sock.unwrap();
+                let conn = rustls::ServerConnection::new(Arc::clone(&cfg)).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, sock);
+                while tls.conn.is_handshaking() {
+                    tls.conn.complete_io(&mut tls.sock).unwrap();
+                }
+                let mut len = [0u8; 2];
+                tls.read_exact(&mut len).unwrap();
+                let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
+                tls.read_exact(&mut q).unwrap();
+                tls.write_all(&len).unwrap();
+                tls.write_all(&q).unwrap();
+                tls.flush().unwrap();
+            }
+        });
+        // `hasNewProxy=0` for both: `missing` resolves to no server, and
+        // `DIRECT` answers nil at `serverWithName:` — each is a direct DoT.
+        for policy in ["missing", "DIRECT"] {
+            let server = DnsServer::parse(&format!(
+                "tls://127.0.0.1:{dot_port}#proxy={policy}&skip-cert-verify"
+            ))
+            .expect("dns server");
+            let mut r = resolver("127.0.0.1:1".parse().unwrap());
+            let mut pooled = r
+                .dial_pooled(&server)
+                .unwrap_or_else(|e| panic!("proxy={policy}: {e}"));
+            match &mut pooled {
+                Pooled::Tls(tls) => {
+                    let query = dns::query(3, "plain.test", dns::TYPE_A).expect("q");
+                    assert_eq!(framed_exchange(tls, &query).expect("exchange"), query);
+                }
+                _ => panic!("proxy={policy}: expected the plain TLS socket"),
+            }
+            drop(pooled);
+        }
+        responder.join().unwrap();
+    }
+
+    /// `lookupProxyHost:port:` — `proxy=` on a *direct-pool* server is
+    /// gated out by `!isDirect` — the direct dial runs regardless of the
+    /// policy's resolution.
+    #[test]
+    fn a_direct_pool_server_ignores_its_proxy_key() {
+        let mut server = DnsServer::parse("tls://127.0.0.1:853#proxy=hop").expect("dns server");
+        server.is_direct = true;
+        let mut r = resolver("127.0.0.1:1".parse().unwrap()).with_proxy_paths(
+            std::collections::HashMap::from([(
+                "hop".to_string(),
+                vec![crate::backend::Server {
+                    kind: "direct".into(),
+                    ..crate::backend::Server::default()
+                }],
+            )]),
+        );
+        // `hasNewProxy=0` → the plain socket path: a refused connect on
+        // 127.0.0.1:853, never a `Pooled::Dob` build.
         match r.dial_pooled(&server) {
-            Err(e) => assert_eq!(e.to_string(), "proxy unavailable"),
-            Ok(_) => panic!("an unresolvable policy must not dial"),
+            Ok(Pooled::Tls(_)) | Ok(Pooled::Tcp(_)) | Err(_) => {}
+            Ok(_) => panic!("a direct-pool server never elects Dob"),
         }
     }
 
