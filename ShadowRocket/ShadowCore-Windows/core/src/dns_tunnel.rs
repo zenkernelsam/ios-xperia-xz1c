@@ -1395,6 +1395,21 @@ impl Resolver {
                 }
             };
             if let Some(mut answer) = resp {
+                // The packet side of `isAllowedPrivateIp`: a reserved A
+                // record on a plain server for a non-local name never
+                // reaches the client — `recordWithData:ip:ttl:queryId:`
+                // writes a pool address at ttl 1 in its place (state flags
+                // only mark the resolve side; the packet query stops here).
+                if server.is_plain() && !self.rules_ref().allow_private_ip {
+                    let host = question_host(packet);
+                    if !is_local_fqdn(&host)
+                        && answer_has_reserved_a(&answer)
+                        && self.fake_ip.is_some()
+                    {
+                        let fake = self.fake_ip.as_mut().expect("pool").assign(&host);
+                        answer = dns::fake_answer(packet, fake, 1)?;
+                    }
+                }
                 answer[..2].copy_from_slice(&other_id.to_be_bytes());
                 return Ok(answer);
             }
@@ -1781,19 +1796,17 @@ impl Resolver {
                 else {
                     return false;
                 };
+                // The resolve side of `isAllowedPrivateIp` — a reserved
+                // answer on a plain server for a non-local name merges only
+                // while `ruleOfFinal.isVpn` doesn't name the host; a
+                // vpn-bound host's reserved answer is dropped as state 2.
                 if plain
                     && !opts.allow_private_ip
+                    && !self.rules_ref().allow_private_ip
                     && is_reserved_ip(IpAddr::V4(a))
                     && !is_local_fqdn(host)
+                    && self.rules_ref().rule_of_final().is_vpn()
                 {
-                    // `dummyIpRecordForName:` — a reserved answer for a
-                    // non-local name is replaced with a pool address, and the
-                    // result is marked rather than saved into the context.
-                    if let Some(pool) = &mut self.fake_ip {
-                        result.ip4 = Some(pool.assign(host));
-                        result.expire = now + clamp_ttl(ttl);
-                        return true;
-                    }
                     return false;
                 }
                 result.ip4 = Some(a);
@@ -1812,23 +1825,26 @@ impl Resolver {
                 else {
                     return false;
                 };
-                // The reserved arm drops a non-local v6 answer: the pool only
-                // carries A records, so there is no dummy substitution here.
-                if plain
-                    && !opts.allow_private_ip
-                    && is_reserved_ip(IpAddr::V6(a))
-                    && !is_local_fqdn(host)
-                {
-                    return false;
-                }
                 // `queryWithHost:` — opt-0x08 picks `supportsIPv6` only while
                 // `isIPv6Enabled` (the probe verdict) holds; otherwise the
                 // query is `supportsIP4P` and only a v4-shaped v6 answer
                 // counts. `supportsIP4P` itself only puts the question on the
                 // wire; acceptance is the shape. A genuine v6 answer for a
-                // v6-less query is discarded as a state-8 skip.
+                // v6-less query is discarded as a state-8 skip — the binary's
+                // `v34 != 28 || supportsIPv6` outer gate, ahead of reserved.
                 let v6_native = opts.supports_ipv6 && !opts.supports_ip4p && self.ipv6_enabled;
                 if !v6_native && !is_ip4p_shaped(&a) {
+                    return false;
+                }
+                // The reserved arm is not type-gated on the resolve side: a
+                // vpn-bound host's reserved v6 drops the same as a v4 one.
+                if plain
+                    && !opts.allow_private_ip
+                    && !self.rules_ref().allow_private_ip
+                    && is_reserved_ip(IpAddr::V6(a))
+                    && !is_local_fqdn(host)
+                    && self.rules_ref().rule_of_final().is_vpn()
+                {
                     return false;
                 }
                 result.ip6 = Some(a);
@@ -2356,6 +2372,19 @@ fn is_ip4p_shaped(a: &Ipv6Addr) -> bool {
 
 /// `isReservedIP:` — the reserved ranges `isAllowedPrivateIp` consults before
 /// a private answer is accepted for a non-local name.
+/// The per-record scan in `dnsSocket:didReceiveData:fromServer:` — the
+/// packet-facing arm fires on the first A record whose rdata is reserved
+/// (`v65 = (v34 == 1) && rdata`; AAAA records are not packet-substituted).
+fn answer_has_reserved_a(answer: &[u8]) -> bool {
+    dns::parse(answer)
+        .map(|resp| {
+            resp.answers
+                .iter()
+                .any(|an| matches!(&an.rdata, RData::A(a) if is_reserved_ip(IpAddr::V4(*a))))
+        })
+        .unwrap_or(false)
+}
+
 fn is_reserved_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
@@ -3699,62 +3728,102 @@ mod tests {
         assert!(!is_reserved_ip("2606:4700:4700::1111".parse().unwrap()));
     }
 
-    /// `dummyIpRecordForName:` — a reserved answer on a plain server is
-    /// replaced by a pool address, and the answer is marked rather than saved.
+    /// `isAllowedPrivateIp` reads `DLWRuleManager.allowPrivateIp`, and
+    /// `private-ip-answer` defaults ON — the reserved filter is off unless
+    /// the config disables it, so a reserved answer merges and caches like
+    /// any other.
     #[test]
-    fn a_reserved_answer_on_a_plain_server_becomes_a_pool_address() {
+    fn a_reserved_answer_merges_while_the_rules_allow_private() {
         let (at, handle) = stub(1, 0, [10, 0, 0, 8], 60);
-        let mut ups = Upstreams::new();
-        ups.push(Pool::System, DnsServer::udp(at));
-        let mut r = Resolver::new(ups)
-            .with_timeout(Duration::from_millis(200))
-            .with_fake_ip(FakeIp::default_range().expect("pool"));
+        let mut r = resolver(at);
         let result = r
             .resolve("secret.test", &ResolveOptions::default(), 0)
-            .expect("the dummy answer still answers");
-        let fake = result.ip4.expect("a fake address");
-        assert_ne!(fake, Ipv4Addr::new(10, 0, 0, 8), "not the reserved answer");
-        assert_eq!(
-            name_for(r.fake_ip.as_ref().expect("pool"), IpAddr::V4(fake)).as_deref(),
-            Some("secret.test"),
-            "the pool reads the name back"
-        );
-        assert_eq!(r.cached(), 0, "the substituted answer was not saved");
+            .expect("the default rules take private answers");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(10, 0, 0, 8)));
+        assert_eq!(r.cached(), 1, "and it was saved normally");
         handle.join().expect("stub");
     }
 
-    /// Without a pool the reserved record is dropped — the query keeps going.
+    /// `private-ip-answer=false` opens the reserved arm on the resolve side —
+    /// but the `ruleOfFinal.isVpn` gate still keeps a direct-bound name's
+    /// real answer (state 4: saved and merged, never the pool).
     #[test]
-    fn a_reserved_answer_without_a_pool_is_dropped() {
+    fn a_reserved_answer_on_a_direct_final_still_merges() {
         let (at, handle) = stub(1, 0, [10, 0, 0, 8], 60);
-        let mut r = resolver(at);
+        let mut r = resolver(at).with_rules(Arc::new(
+            crate::rules::load("[General]\nprivate-ip-answer=false\n[Rule]\nFINAL,DIRECT")
+                .expect("rules"),
+        ));
+        let result = r
+            .resolve("secret.test", &ResolveOptions::default(), 0)
+            .expect("a direct final keeps the real answer");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(10, 0, 0, 8)));
+        assert_eq!(r.cached(), 1, "the reserved ip was saved, not faked");
+        handle.join().expect("stub");
+    }
+
+    /// With the arm open and FINAL=PROXY the vpn-bound host's reserved answer
+    /// is dropped as state 2 — nothing merges, nothing caches.
+    #[test]
+    fn a_reserved_answer_on_a_vpn_final_is_dropped() {
+        let (at, handle) = stub(1, 0, [10, 0, 0, 8], 60);
+        let mut r = resolver(at).with_rules(Arc::new(
+            crate::rules::load("[General]\nprivate-ip-answer=false\n[Rule]\nFINAL,PROXY")
+                .expect("rules"),
+        ));
         assert!(
             r.resolve("secret.test", &ResolveOptions::default(), 0)
                 .is_err(),
-            "no address survived the filter"
+            "the vpn-bound reserved answer was dropped"
         );
         assert_eq!(r.cached(), 0);
         handle.join().expect("stub");
     }
 
-    /// `allowPrivateIp` turns the filter off — the reserved answer is taken
-    /// and cached like any other.
+    /// The packet side of the same arm — `recordWithData:ip:ttl:queryId:`
+    /// writes a pool address at ttl 1 in place of the reserved record, and
+    /// the pool maps the fake address back to the asked name.
     #[test]
-    fn allow_private_ip_accepts_the_reserved_answer() {
+    fn a_reserved_wire_answer_becomes_a_dummy_record() {
+        let (at, seen, handle) = family_stub(1, [10, 0, 0, 8], V6_PUBLIC);
+        let _ = seen;
+        let mut r = resolver(at)
+            .with_rules(Arc::new(
+                crate::rules::load("[General]\nprivate-ip-answer=false").expect("rules"),
+            ))
+            .with_fake_ip(FakeIp::default_range().expect("pool"));
+        let query = dns::query(0xBEEF, "secret.test", dns::TYPE_A).expect("query");
+        let answer = r.resolve_wire(&query, 0).expect("answer");
+        let parsed = dns::parse(&answer).expect("parse");
+        let fake = *parsed.addresses().first().expect("an address");
+        assert_ne!(fake, Ipv4Addr::new(10, 0, 0, 8), "not the reserved answer");
+        assert_eq!(
+            parsed
+                .answers
+                .iter()
+                .find(|an| matches!(an.rdata, RData::A(_)))
+                .map(|an| an.ttl),
+            Some(1),
+            "the dummy record carries ttl 1"
+        );
+        assert_eq!(
+            name_for(r.fake_ip.as_ref().expect("pool"), IpAddr::V4(fake)).as_deref(),
+            Some("secret.test"),
+            "the pool reads the name back"
+        );
+        handle.join().expect("stub");
+    }
+
+    /// With `private-ip-answer` at its default the same wire answer passes
+    /// through untouched.
+    #[test]
+    fn a_reserved_wire_answer_passes_when_the_rules_allow_private() {
         let (at, handle) = stub(1, 0, [10, 0, 0, 8], 60);
-        let mut r = resolver(at);
-        let result = r
-            .resolve(
-                "private.test",
-                &ResolveOptions {
-                    allow_private_ip: true,
-                    ..Default::default()
-                },
-                0,
-            )
-            .expect("resolve");
-        assert_eq!(result.ip4, Some(Ipv4Addr::new(10, 0, 0, 8)));
-        assert_eq!(r.cached(), 1, "and it was saved normally");
+        let mut r = resolver(at).with_fake_ip(FakeIp::default_range().expect("pool"));
+        let query = dns::query(0xBEEF, "secret.test", dns::TYPE_A).expect("query");
+        let answer = r.resolve_wire(&query, 0).expect("answer");
+        let parsed = dns::parse(&answer).expect("parse");
+        assert_eq!(parsed.addresses(), vec![Ipv4Addr::new(10, 0, 0, 8)]);
         handle.join().expect("stub");
     }
 

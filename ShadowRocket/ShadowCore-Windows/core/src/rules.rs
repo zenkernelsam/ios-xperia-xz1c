@@ -2024,6 +2024,10 @@ pub struct Rules {
     /// `alwaysIPAddress` — `[General] always-ip-address`, default false: every
     /// name answered with a real upstream resolution instead of a fake one.
     pub always_ip_address: bool,
+    /// `allowPrivateIp` — `[General] private-ip-answer`, default ON in the
+    /// binary (`v15 == nil -> 1`): reserved upstream answers are accepted
+    /// unless the key is present with a non-"true" value.
+    pub allow_private_ip: bool,
     /// `alwaysRealIPTrie` — the `[General] always-real-ip` domain list.
     pub always_real_ip: Vec<String>,
     /// `lowPowerMode` — `[General] system-service-low-power`; absent ⇒ on,
@@ -2663,6 +2667,7 @@ impl Default for Rules {
             allow_dns_all: true,
             allow_dns_probe: false,
             always_ip_address: false,
+            allow_private_ip: true,
             always_real_ip: Vec::new(),
             low_power_mode: true,
             low_power_domains: seeded_low_power_domains(),
@@ -2914,6 +2919,9 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                         rules.allow_dns_probe = val.trim() == "true";
                     } else if key.eq_ignore_ascii_case("always-ip-address") {
                         rules.always_ip_address = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("private-ip-answer") {
+                        // Absent -> on; only the literal "true" keeps it.
+                        rules.allow_private_ip = val.trim() == "true";
                     } else if key.eq_ignore_ascii_case("always-real-ip") {
                         rules.always_real_ip = val
                             .split(',')
