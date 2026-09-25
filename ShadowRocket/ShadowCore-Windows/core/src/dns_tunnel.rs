@@ -419,6 +419,11 @@ pub struct Resolver {
     pub proxy_servers: std::collections::HashMap<String, String>,
     /// `DLWDNSIPv6Probe` — the probe machine (cache, in-flight, generation).
     pub probe: Ipv6Probe,
+    /// `allowDNSProbe` — `[General] allow-dns-probe`, default off: a freshly
+    /// connected socket first carries an A query for `IPv6PoberServer`, and a
+    /// socket the probe cannot ride is marked failed before it serves a real
+    /// query.
+    pub allow_dns_probe: bool,
 }
 
 impl Resolver {
@@ -456,6 +461,7 @@ impl Resolver {
             dns_direct_system: false,
             proxy_servers: std::collections::HashMap::new(),
             probe: Ipv6Probe::new(),
+            allow_dns_probe: false,
         }
     }
 
@@ -471,6 +477,12 @@ impl Resolver {
     /// `dns-direct-system` — `DLWRuleManager.isDNSDirectSystem`.
     pub fn with_dns_direct_system(mut self, on: bool) -> Resolver {
         self.dns_direct_system = on;
+        self
+    }
+
+    /// `allow-dns-probe` — `DLWRuleManager.allowDNSProbe`.
+    pub fn with_allow_dns_probe(mut self, on: bool) -> Resolver {
+        self.allow_dns_probe = on;
         self
     }
 
@@ -1812,13 +1824,32 @@ impl Resolver {
         })
     }
 
+    /// `dnsSocket:didConnectToServer:` — a fresh socket's first act under
+    /// `allowDNSProbe` is an A query for `IPv6PoberServer`, written
+    /// unconditionally (`type:1`); a socket the probe cannot ride is marked
+    /// failed before a real query goes out on it.
+    fn dial_checked(&mut self, server: &DnsServer) -> io::Result<Pooled> {
+        let mut pooled = self.dial_pooled(server)?;
+        if self.allow_dns_probe {
+            if let Some(host) = self.probe.host.clone() {
+                if let Ok(q) = dns::query_a(self.next_ids().0, &host) {
+                    let timeout = self.timeout;
+                    run_pooled(&mut pooled, server, &q, timeout).map_err(|e| {
+                        io::Error::new(e.kind(), format!("the connect probe failed: {e}"))
+                    })?;
+                }
+            }
+        }
+        Ok(pooled)
+    }
+
     /// One exchange on the pooled socket — `writeTo:` on a socket the tunnel
     /// already holds. A failure evicts the socket and redials once in place
     /// (`dnsSocketDidClose:` → `upgrade`); a second failure leaves it out.
     fn exchange_pooled(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
         let key = server.address().to_string();
         if !self.sockets.contains_key(&key) {
-            let pooled = self.dial_pooled(server)?;
+            let pooled = self.dial_checked(server)?;
             self.sockets.insert(key.clone(), pooled);
         }
         let timeout = self.timeout;
@@ -1831,7 +1862,7 @@ impl Resolver {
             Ok(answer) => Ok(answer),
             Err(_) => {
                 self.sockets.remove(&key);
-                let mut pooled = self.dial_pooled(server)?;
+                let mut pooled = self.dial_checked(server)?;
                 let again = run_pooled(&mut pooled, server, query, timeout);
                 if again.is_ok() {
                     self.sockets.insert(key, pooled);
@@ -1847,7 +1878,7 @@ impl Resolver {
     fn exchange_udp_fallback(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
         let key = server.address().to_string();
         if !matches!(self.sockets.get(&key), Some(Pooled::Udp { .. })) {
-            let pooled = self.dial_pooled(server)?;
+            let pooled = self.dial_checked(server)?;
             self.sockets.insert(key.clone(), pooled);
         }
         let addr = self.socket_addr(server).map_err(io::Error::other)?;
@@ -4851,5 +4882,143 @@ mod tests {
         assert_eq!(rcode, 0);
         assert_eq!(ip, Some(Ipv4Addr::new(93, 184, 216, 14)));
         handle.join().expect("stub");
+    }
+
+    // ---- A57: `dnsSocket:didConnectToServer:` — the `allowDNSProbe` connect probe ----
+
+    /// A UDP stub that records the question name of every query it serves.
+    fn named_stub(
+        serves: usize,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (SocketAddr, thread::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        let at = sock.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            for _ in 0..serves {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                    return;
+                };
+                let query = &buf[..n];
+                if let Ok((name, _)) = dns::decode_name(query, 12) {
+                    seen.lock().expect("seen").push(name);
+                }
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&query[..2]);
+                reply.extend_from_slice(&0x8180u16.to_be_bytes());
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&[0u8; 4]);
+                reply.extend_from_slice(&query[12..]);
+                reply.extend_from_slice(&[0xC0, 0x0C]);
+                reply.extend_from_slice(&dns::TYPE_A.to_be_bytes());
+                reply.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+                reply.extend_from_slice(&60u32.to_be_bytes());
+                reply.extend_from_slice(&4u16.to_be_bytes());
+                reply.extend_from_slice(&[93, 184, 216, 30]);
+                let _ = sock.send_to(&reply, from);
+            }
+        });
+        (at, handle)
+    }
+
+    /// `dnsSocket:didConnectToServer:` — under `allowDNSProbe` a fresh socket's
+    /// first write is the A query for `IPv6PoberServer`; the real query rides
+    /// it only after the probe answers.
+    #[test]
+    fn a_fresh_socket_first_carries_the_connect_probe() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (at, handle) = named_stub(2, seen.clone());
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(at));
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(2000))
+            .with_ipv6_probe_server("probe.test")
+            .with_allow_dns_probe(true);
+        // A live verdict cache keeps `updateIPv6Preference`'s lazy leg out
+        // of the count — the sends here are only the connect probe's.
+        r.probe.cache_valid = true;
+        r.probe.cache_expire = 30;
+        let res = r
+            .resolve("real.test", &ResolveOptions::default(), 0)
+            .expect("resolve");
+        assert_eq!(res.ip4, Some(Ipv4Addr::new(93, 184, 216, 30)));
+        handle.join().expect("stub");
+        assert_eq!(
+            seen.lock().expect("seen").as_slice(),
+            &["probe.test".to_string(), "real.test".to_string()]
+        );
+    }
+
+    /// A pooled socket probes once — the second query rides the same socket
+    /// without paying the probe again (`didConnectToServer:` fires on
+    /// connect, not per query).
+    #[test]
+    fn the_probe_fires_once_per_socket_not_per_query() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (at, handle) = named_stub(3, seen.clone());
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(at));
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(2000))
+            .with_ipv6_probe_server("probe.test")
+            .with_allow_dns_probe(true);
+        r.probe.cache_valid = true;
+        r.probe.cache_expire = 30;
+        for host in ["one.test", "two.test"] {
+            r.resolve(host, &ResolveOptions::default(), 0)
+                .expect("resolve");
+        }
+        handle.join().expect("stub");
+        assert_eq!(
+            seen.lock().expect("seen").as_slice(),
+            &[
+                "probe.test".to_string(),
+                "one.test".to_string(),
+                "two.test".to_string()
+            ]
+        );
+    }
+
+    /// `setFailed:` — a socket the probe cannot ride is marked failed; with
+    /// nothing left to write through, the query resolves nowhere.
+    #[test]
+    fn a_socket_the_probe_cannot_ride_is_marked_failed() {
+        // Bound but never answering — the probe's wait runs out and the
+        // socket never serves the real query.
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        let at = sock.local_addr().expect("addr");
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(at));
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(300))
+            .with_ipv6_probe_server("probe.test")
+            .with_allow_dns_probe(true);
+        assert!(r
+            .resolve("real.test", &ResolveOptions::default(), 0)
+            .is_err());
+    }
+
+    /// The flag defaults off — a `ipv6-pober-server` alone does not probe:
+    /// the single answer serves the real query, which a probe would have
+    /// consumed first.
+    #[test]
+    fn the_connect_probe_is_off_by_default() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (at, handle) = named_stub(1, seen.clone());
+        let mut ups = Upstreams::new();
+        ups.push(Pool::System, DnsServer::udp(at));
+        let mut r = Resolver::new(ups)
+            .with_timeout(Duration::from_millis(2000))
+            .with_ipv6_probe_server("probe.test");
+        r.probe.cache_valid = true;
+        r.probe.cache_expire = 30;
+        r.resolve("real.test", &ResolveOptions::default(), 0)
+            .expect("resolve");
+        handle.join().expect("stub");
+        assert_eq!(
+            seen.lock().expect("seen").as_slice(),
+            &["real.test".to_string()]
+        );
     }
 }

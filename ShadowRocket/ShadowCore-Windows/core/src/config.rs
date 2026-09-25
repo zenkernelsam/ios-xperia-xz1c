@@ -116,6 +116,11 @@ pub struct Config {
     /// `resolve:` tail names the `system` pool when nothing else chose one.
     #[serde(default)]
     pub dns_direct_system: bool,
+    /// `allow-dns-probe` — `DLWRuleManager.allowDNSProbe`: a freshly
+    /// connected upstream socket first carries an A query for
+    /// `ipv6-pober-server` and is marked failed when the probe cannot ride it.
+    #[serde(default)]
+    pub allow_dns_probe: bool,
     /// Explicit path to the country database (`GeoLite2-Country.mmdb` in the
     /// original, found beside the rules). Overrides the rules-dir lookup.
     #[serde(default)]
@@ -149,6 +154,7 @@ impl Default for Config {
             proxy_dns_server: Vec::new(),
             ipv6_pober_server: None,
             dns_direct_system: false,
+            allow_dns_probe: false,
             geoip_mmdb: None,
             asn_mmdb: None,
             control_key: None,
@@ -244,6 +250,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
             "ipv6_pober_server" => cfg.ipv6_pober_server = Some(v.trim().to_string()),
             // `dns-direct-system` — `isDNSDirectSystem`, `true` or absent.
             "dns_direct_system" => cfg.dns_direct_system = v.trim() == "true",
+            "allow_dns_probe" => cfg.allow_dns_probe = v.trim() == "true",
             // The 32-byte control-channel key, 64 hex characters — the
             // app-group `NetworkDataEncryptionKey` provisioned directly.
             "control_key" => cfg.control_key = Some(v.trim().to_string()),
@@ -609,6 +616,7 @@ mod tests {
             proxy_dns_server: Vec::new(),
             ipv6_pober_server: None,
             dns_direct_system: false,
+            allow_dns_probe: false,
             geoip_mmdb: None,
             asn_mmdb: None,
             control_key: None,

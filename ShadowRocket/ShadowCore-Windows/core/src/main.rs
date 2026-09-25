@@ -248,6 +248,7 @@ fn main() {
             (!upstreams.is_empty()).then(|| {
                 let mut resolver = dns_tunnel::Resolver::new(upstreams)
                     .with_dns_direct_system(cfg.dns_direct_system)
+                    .with_allow_dns_probe(cfg.allow_dns_probe)
                     // The `serverWithName:` registry `isProxyOverHost`
                     // consults — a node's host names it here, so a
                     // `proxy=<host>` policy resolves to that host.

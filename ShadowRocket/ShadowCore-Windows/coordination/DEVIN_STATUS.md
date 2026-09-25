@@ -2011,3 +2011,15 @@ unresolvable policy does not gate; the type-3 re-dispatch is gated too
 - Rule-aware writer arm: `direct && rule_of_host(ip, resolved=true).is_vpn()` → `dummy_record` @ttl 6 (corrected from the composed routing call — the binary uses `ruleOfIp:resolved:` + `maybeVpnWithHost:` which only enriches the result).
 
 **Tests:** +26 dispatcher legs — unparsable drop/echo, `/`+invalid refusal, `.invalid`, `ipv4only.arpa`, `in-addr.arpa` self-answer (A + PTR), DNS-SD browse "local", host IP/PTR/server records under `always-real-ip`, VPN substitution ttl 6, `$direct`/system/mdns dispatch arms, `allow-dns-all` gate, local bitmask. Suite **990/0/146** (1 parallel-load flake in `tls::shutdown_write_queues_close_notify` — passes solo). `cargo test dns_tunnel` = 89/0.
+
+## A57 — clone `dnsSocket:didConnectToServer:` (the `allowDNSProbe` connect probe) — DONE
+
+**Evidence:** `-_DLWDNSTunnel_dnsSocket_didConnectToServer__.1000de494.c` + live IDA decompile of the `sub_1000DE6E0` transfer block (logs `dns probe response ipv` then `setFailed: result==nil`).
+
+**Cloned (`core/src/dns_tunnel.rs`, `core/src/config.rs`, `core/src/main.rs`):**
+- `Resolver.allow_dns_probe` (default off, matching `[General] allow-dns-probe`) + `with_allow_dns_probe` builder + `config.allow_dns_probe` key wired in `main.rs`.
+- `dial_checked` — the connect-time fold: after `dial_pooled` succeeds, an A query for `IPv6PoberServer` rides the fresh socket (`writeDNSData:type:1`, unconditional); a socket the probe cannot ride is marked failed — `io::Error` out, the pool's evict-and-redial-once arm treats it like any broken dial.
+- `dispatch_packet` syncs `rules.allow_dns_probe` per packet — the binary reads `DLWRuleManager.sharedInstance` live at connect time.
+- Call sites: `exchange_pooled` (dial + evict-redial) and `exchange_udp_fallback` (lazy pool entry) both go through `dial_checked`; `exchange_doh` keeps its per-exchange dial (documented: `didConnectToServer` fires on socket objects the h1/h2 fold doesn't hold as one socket).
+
+**Tests:** +4 legs — first-write-is-the-probe ordering, once-per-socket (not per query), probe-fails → socket marked failed → resolve Err, flag-off default sends no probe. `cargo test dns_tunnel` = 93/0. Full suite **994/0/146**.
