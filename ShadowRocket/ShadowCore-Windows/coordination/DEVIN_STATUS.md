@@ -9,6 +9,26 @@ updated_at: 2026-09-25
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
+## A67 自主包 — `icmp-auto-reply` 默认回包 + `use-local-host-item-for-proxy` + parseGeneral 全审计收尾
+
+**动机**：`-[DLWRuleManager parseGeneral]`（0x10008be34）35+ 键全量对照。此前 `icmp.rs` 只认 type-3 teardown（echo 一律 Foreign 丢弃）；二进制 `icmp-auto-reply` **默认开**（缺省→1），demux 把 proto-1 type≠3 / proto-58 type≠1 全送 `DLWIcmpTunnel`。
+
+**证据→契约（语料+IDA）**：
+- `icmpPacket:` 门臂（`translateAndWritePackets:`）：v4 type==3 / v6 type==1 → teardown；其余非 UDP/TCP/GRE → `DLWIcmpTunnel`。
+- `icmpAutoReply`（`-[DLWIcmpTunnel icmpPacket:]`）：on → 本地 mangle；off → 真 ICMP relay（`sendPacket4:host:` 原始套接字——同 W3-001 管理权限类，parked）；fake-IP 无反查名 → `unreachableIcmpPacket:`。
+- `mangleIcmpPacket:`/`mangleIcmp6Packet:`：就地 src/dst 交换 + 类型重映射 v4 `8→0,13→14,15→16` / v6 `128→129,139→140` + 双校验和重写（v6 含伪头）；IHL 校验至少覆盖 20B（`a2<5` 仍跑一轮）。
+- `unreachableIcmpPacket:`：48B = IP 头 + ICMP `3/3`（code=1？实际 [8]=3,[9]=1）+ **20B 零体**（NSMutableData zero-init，非回引原头——实测契约）。
+- `use-local-host-item-for-proxy` → `resolvePtrWithDomain:`：仅按**原始** type 字节过滤——type 1 → `queryValue`、type 0 → `ptr`（首项）；`type|0x10` 通配命中与 server/script 记录一律 nil（回退 DNS）。
+- 审计后 parked（契约已解码、实现依赖大包）：`prefer-ipv6`（RuleManager 内 flag，accessor 从不被引擎调——死开关）；`compatibility-mode`/`ipv6-vif`（NEPacketTunnel/lwIP 平台位）；`proxy-test-url`/`udp-*`/`interval`（`DLWGroupTester` 健康检查包 ~106 文件）；`close-if-proxy-chain-missing`+`force-http-engine-hosts`（链/HTTP-engine 包）；`tun-*-routes`/`bypass-tun`/`skip-proxy`（平台路由表）。
+
+**链模型契约解码（为未来 A68+ 存档）**：`chain=` 选项存名字；`forwardAllowingMux:`（xtls+Trojan→0、supportsMux→0、空 chain/自指→0）→ `support byte4 bits2-3`：1=missing、2=group 路径（`serverWithChain:` 每次动态解析）、0→`parseChain:`（`_serverWithChain:` 按名找，`host:port` 相同→missing，否则 `_forward`+bits=2）；`DLWChainBackend` = `backend(A,delegate=chain)` + `forward=backend(B,depth+1)`；connect 先 `forward.connect(A.host:A.port)` 再 `backend.connect`（A 的握手骑 B 的流）；`needsTLSWrapBackend` → `initWithTLSServer:` TLS 预包变体；`finalHost/Port` 递归到末跳。我的 `Chain` 目前仅为透传包装——具名跳真实穿越属包级改造。
+
+**实现**：`icmp.rs` 增 `Icmp::Reply` + `mangle_echo`/`unreachable`/`inspect(auto_reply)`；`udp_entry` claim 派发 Reply；`rules.rs` 解析两键 + `resolve_ptr`；`main.rs` 建后端前按 `[Host]` 反查代理解析主机（等价二进制每次 dial 时查）。
+
+**测试**：icmp 16 腿（mangle v4/v6 类型映射+校验和+off 态 unreachable+mapped-v6 fake）+ rules parse/resolve_ptr 7 腿 + udp_entry claim 回包腿。**全量 `cargo test` 1046 passed / 0 failed / 146 ignored，exit 0；rustfmt 已跑。**
+
+commit `a41225cd`
+
 ## A44 自主包 — `DLWHTTP3Session` 全克隆（`type=="HTTP3"` 的 QUIC+nghttp3 CONNECT 会话 + `DLWTrustTunnel3Session` h3-ALPN 分支 + 注册表路由纠正）
 
 **动机**：A37+ 审计登记的重大缺口——`HTTP3` kind 此前落 `http2::new` 走 TCP/h2，与二进制 `-[DLWServer sessionClass]`→`DLWHTTP3Session`（QUIC+nghttp3 CONNECT）不符。本包按 45 个反编译函数全量契约克隆。
@@ -2142,3 +2162,37 @@ powershell -NoProfile -ExecutionPolicy Bypass -File core\scripts\w3-admin-verify
 - Evidence: `lowPowerDNSStaleTTLForDomain:` + `resultForDomain:expired:stale:` + `markLowPowerWake` decoded via ida-pro-mcp py_eval.
 - Fold: `system-service-low-power` (default on) seeds the 23-entry trie (2 class-2 push domains → 21600s, 21 class-1 → 1800s); `low-power-system-domains` appends class-1; `mark_low_power_wake` opens a 60s window; expired entries serve stale inside expire+staleTTL only while awake, else the +2s reprieve; `save_ip`/`save_dns_result` stamp the rule's window (answer-carried wins in `save_dns_result`); TTL clamp table <60→60 / 60..299 as-is / 300..600→300 / >600→600; absent ruleset = zero-config singleton.
 - Tests: 115/115 `dns_tunnel` (`cargo test --bin shadowcore dns_tunnel` → exit 0); 52/52 `rules`; **full suite 1017/0/146 → exit 0**.
+
+### A68 — 2025-* — [Proxy Group]/[Proxy] conf parse + named-chain registry
+- HEAD: `4c56556c` — `A68: [Proxy Group] + [Proxy] conf parse, named-chain registry groundwork`
+- Evidence: `DLWPolicyGroup initWithName:value:`/`selectedItem`/`selectPolicy:`/`isFallback`, `DLWRuleManager lookupMatchedPolicy:group:` (depth-5 chase, TAILSCALE short-circuit), `DLWServerManager _serverWithChain:`/`_proxyServerWithGroup:speedTest:depth:`, `DLWServer parseChain:`/`isChainMissing`/`shouldCloseOnChainMissing`, `DLWConfigReader parseProxyWithName:value:` + `parseProxyOptions` schema table (decompiled via ida-pro-mcp py_eval at 0x100107bc4).
+- Fold: `PolicyGroup` {name, ty, items, parameters} in `rules.rs`; `resolve_policy` group chase; `Server::{title,chain,mport}`; `Config::{server_named,server_with_chain,parse_chain,is_chain_missing,should_close_on_chain_missing}`; `[Proxy]` schema-zip conf grammar with the quote/escape-aware scanner and last-positional kv rescan; `close-if-proxy-chain-missing` `[General]` key + startup connect gate; credential aliases `psk|password|token|auth|presharedKey|key`→`password`, `username`→SSH?user:password.
+- Tests: +10 legs (group parse/selection/selectPolicy, depth-5 chase, schema zip, quote/escape scanner, chain-missing contract, conf end-to-end). Full suite: **1059 passed / 0 failed / 146 ignored, exit 0**.
+- Parked: real chain *transport* (dial-through needs a transport-supplier split across ~59 `TcpStream::connect` sites), `DLWGroupTester` health checks, `speedTest` arg path.
+
+## A68b — DLWChainBackend transport (`dial_over` rides the forward hop)
+
+- HEAD: `b3f9b74e` — `A68b: DLWChainBackend transport — dial_over() rides the forward hop`
+- Evidence: `-[DLWChainBackend backendConnectWithHost:onPort:isConnect:]` disasm (forward dials exit `finalHost:finalPort`, exit handshake rides the pipe; tlsWrap exit → forward CONNECTs the target directly, TLS wraps the forward stream), `initWithTLSServer:forward:delegate:depth:`, `backendWithServer:delegate:depth:` (cap `a5 >= 9`), `-[DLWServer supportsSelfTLS]`/`needsTLSWrapBackend` type+flag table, `forwardAllowingMux:`.
+- Fold: `Backend::dial_over(transport,target)` default `Unsupported`; `tls.rs` over `Box<dyn Stream>` (`connect_over_with`); `TlsBackend` (= `DLWTLSBackend`); `Chain{inner,forward,server_addr,depth}`; per-backend folds — trojan (no double wrap), ss (`tls_ready`), vmess/vless (plain head for chained mux exits), http CONNECT, socks5, snell, ssr, anytls, brook, gfwpress, gost, lua, http2 transport split, direct passthrough.
+- Tests: 5 chain legs — live SOCKS5 forward pipe carrying a Trojan head, real TLS-wrap exit vs a rustls `ServerConnection` peer, depth-9 cap, datagram refusal, membership table. Suite: **1064 equivalent / 0 real failures / 146 ignored** (4 DNS+queue parallel-load flakes pass solo; the SSR `udp_capable` impl-block regression was found and fixed in this pass).
+- Parked: ssh/sudoku/mieru `dial_over` (TcpStream-concrete internals), mux-over-forward (binary permits, needs pool-over-pipe plumbing), chain UDP path (decode pending).
+
+
+## A68c — TLS-wrap arm corrections (`tlsPeer`/preTLS/`supportsPluginMux`)
+
+- HEAD: `3dfee022` — `A68c: TLS-wrap arms decoded — tlsPeer precedence, preTLS, pluginMux gate`
+- Evidence: `+[DLWBackend backendWithServer:group:delegate:]` (three-arm funnel: plain → preTLS iff delegate.isPreTLSBackendRequired → nextTLS iff needsTLSWrapBackend&&supportsPluginMux), `-[DLWChainBackend initWithTLSServer:forward:delegate:depth:]` (TLSChain forward for needsTLSWrap exits), `initWithPreTLSWrapBackend:`/`initWithNextTLSWrapBackend:`/`websocketChainWithBackend:usingTLS:`, `-[DLWTLSBackend backendConnectWithHost:]` (tlsWrap=1 → bare ossl + `idna_sni(connectHost)`), `-[DLWServer tlsPeerWithAllowInsecure:]`/`supportsPluginMux`/`obfsHost`/`-[DLWServerObfsParameters initWithString:obfs:]`, `-[DLWChainBackend backendConnectWithHost:]` (the tlsWrap check is on the INNER backend).
+- Fold: `Server::{tls_peer, obfs_host}`; `supports_plugin_mux` boolValue truthiness; `Backend::tls_wrap()` + `TlsBackend::tls_wrap()`; `Chain::dial` forwards the target when inner.tls_wrap; `Registry::{build_stream, build_pre_tls}`; main.rs funnel → `build_stream`.
+- Tests: +4 legs (tls_peer table, pluginMux membership, standalone nextTLS wrap, preTLS forward-dials-target via the relay's CONNECT record). Suite: **1066/0 real / 146 ignored** (dns+queue parallel-load flakes pass solo).
+- Parked: `websocketChainWithBackend:` (wire-equivalent — my backends fold ws internally), mux-over-forward pool plumbing, ssh/sudoku/mieru `dial_over`, chain UDP (binary chains are TCP-only — `isDatagram` forwards the inner's flag).
+
+
+
+## A68d — `DLWDobSocket` DNS-over-proxy (chain + preTLS + DoT frame)
+
+- HEAD: `bfb64a9b` — `A68d: DLWDobSocket — DNS-over-proxy elects DotSocket's chain+preTLS arm`
+- Evidence: `-[DLWDotSocket connectWithServer:]` → `-[DLWDobSocket lookupProxyHost:port:]` (DotSocket IS-A DobSocket — `proxy=` elects the proxy socket only on the TCP/TLS class), `+[DLWBackend backendWithServer:group:delegate:]` funnel order (base → preTLS iff delegate → nextTLS iff needsTLSWrapBackend&&supportsPluginMux → PolicyFeedback), `-[DLWTLSBackend backendConnectWithHost:onPort:isConnect:]` (tlsWrap=1 → delegate `backendPreTlsSettings` else bare-ctx + `idna_sni(connectHost)`), `-[DLWDotSocket backendPreTlsSettings]` = `{peerName: dnsServer.peer, allowInsecure: skipCertVerify, ALPN:[dot]}`, `-[DLWDobSocket writeSocketData:tag:]`/`backendReadData:socket:` (backendWriteData wraps, framed data rides), nil-server arm → `closeWithReason:"proxy unavailable"`, `resolvePtrWithDomain:` rewrites the resolver host before `connectToAddress:`, `supportsL3` → `lowSocket.setDnsRelay:1` + `finalHost:finalPort` connect, `supportsRemoteECH` → deferred `prepareRemoteECHWithQueue:` connect.
+- Fold: `Resolver::proxy_paths` (name → resolved `chain_path` hops), `dial_via_proxy` (resolve_policy → `build_named_chain` → `build_pre_tls_with` (dns-server `peer`/`skip-cert-verify`/ALPN `dot`) → nextTLS arm → `resolve_ptr` → `dial(resolver)`), `Pooled::Dob` on the emitted TLS stream speaking `[len][msg]`, `TlsBackend::tls_wrap_with` + `Registry::{build_pre_tls_with, build_next_tls}`, `framed_exchange`/`read_frame` `?Sized`, `chain_tests` relay helper made `pub(crate)`, main.rs feeds `with_proxy_paths`.
+- Tests: +3 legs — unresolved policy → "proxy unavailable", `proxy=` on UDP-class keeps datagram, live SOCKS5 forward carries a TLS'd DoT frame with the CONNECT aimed at the resolver (`dot` ALPN + insecure honored). Suite: **1069/0 real / 146 ignored** (2 probe-cache dns legs are the same parallel-load flake family — pass solo).
+- Parked: `supportsL3` dnsRelay (WireGuard-class `lowSocket` — no L3 socket pool yet), `supportsRemoteECH` deferred-connect (ECH prep is async on the binary's queue; my resolver has no ECH fetch for the proxy path), `addressWithHost:port:` nil → `lookupHost:options:ech:` re-resolve retry arm.
