@@ -23,6 +23,7 @@ pub mod hysteria;
 pub mod lua;
 pub mod masque;
 pub mod mieru;
+pub mod mkcp;
 pub mod obfs;
 pub mod openconnect;
 pub mod snell;

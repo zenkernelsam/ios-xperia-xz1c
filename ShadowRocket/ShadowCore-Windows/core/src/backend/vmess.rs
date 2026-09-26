@@ -12,7 +12,7 @@
 //! socket is non-blocking on purpose. That is the same contract `SsStream` keeps,
 //! and it is what lets `poll_pipe` drive one of these.
 
-use super::{obfs, ws, Backend, Datagrams, Server};
+use super::{mkcp, obfs, ws, Backend, Datagrams, Server};
 use crate::io_util::{Stream, TcpStreamBox};
 use crate::tls;
 use crate::vmess::{self, Body, Keys, Sec, RESP_LEN_RECORD};
@@ -53,6 +53,9 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         // backend's bytes on one bidirectional stream; QUIC's TLS does the
         // peer-name/pin work `selfTLS` would on TCP.
         return quic_socket(srv);
+    }
+    if srv.obfs == "mkcp" {
+        return mkcp_socket(srv);
     }
     let tcp = TcpStream::connect((srv.host.as_str(), srv.port))?;
     tcp.set_nodelay(true).ok();
@@ -115,6 +118,36 @@ fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
     )?))
 }
 
+/// `obfs=mkcp` — `DLWV2raySession`'s `kcp` arm: a `DLWMkcpConnection` is the
+/// transport (UDP to the node, `obfsParams.options` → `DLWMkcpConfig`), and a
+/// `tls=` server TLS-wraps the kcp stream (the `kcpSSL*` BIO pair — in Rust
+/// that is just `connect_over_with` over the stream, the same TLS records).
+fn mkcp_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
+    let opts = serde_json::from_str::<serde_json::Value>(&srv.obfs_param)
+        .ok()
+        .and_then(|v| v.get("options").cloned());
+    let cfg = mkcp::Cfg::from_options(opts.as_ref());
+    let addr = match (srv.host.as_str(), srv.port).to_socket_addrs()?.next() {
+        Some(a) => a,
+        None => return Err(io::Error::new(io::ErrorKind::InvalidData, "resolve fail")),
+    };
+    let io = mkcp::connect(addr, cfg)?.stream();
+    if !srv.tls {
+        return Ok(Box::new(io));
+    }
+    let sni = if srv.sni.is_empty() {
+        srv.host.clone()
+    } else {
+        srv.sni.clone()
+    };
+    let roots = Arc::new(tls::pinned_roots(&srv.cert)?);
+    Ok(Box::new(tls::connect_over(
+        Box::new(io),
+        sni.as_str(),
+        roots,
+    )?))
+}
+
 /// The obfs dispatch `backendConnectWithHost`/`backendHandshake` encodes in
 /// the flags: `websocket` → 0x20 → `DLWWSBackend` (real WS frames);
 /// `httpupgrade` → 0x40000 → the shared fake upgrade prefix. With an `ed=`
@@ -133,9 +166,10 @@ fn open_obfs(srv: &Server, head: &[u8]) -> io::Result<Box<dyn Stream>> {
 /// a `tls=` server's own `open_socket` TLS stage is skipped wholesale.
 fn open_obfs_over(srv: &Server, io: Box<dyn Stream>, head: &[u8]) -> io::Result<Box<dyn Stream>> {
     match srv.obfs.as_str() {
-        // `quic` never reaches a wrap — `isSingleQuic` already swapped the
-        // transport underneath, so the head writes like the plain arm.
-        "" | "quic" => {
+        // `quic`/`mkcp` never reach a wrap — `isSingleQuic`/`obfs=mkcp`
+        // already swapped the transport underneath, so the head writes like
+        // the plain arm.
+        "" | "quic" | "mkcp" => {
             let mut io = io;
             io.write_all(head)?;
             io.flush()?;
