@@ -12,18 +12,14 @@
 //! Known gaps, listed rather than implied:
 //! - `Backend::dial` is a blocking call, so a slow node stalls the poll loop
 //!   while connecting. Running dial on the F6 queue is the fix.
-//! - The tunnel intercepts the port it is told to listen on. A real transparent
-//!   proxy has to answer a SYN for *any* port, which smoltcp cannot express as a
-//!   listening socket; it needs either a listener per port or a packet-level SYN
-//!   handler that creates the flow itself.
-//! - One smoltcp socket serves one connection, so the listener is replaced as
-//!   soon as it is taken. A connection arriving in the same ingress batch as
-//!   another is therefore refused: the replacement cannot be bound while the
-//!   previous socket is mid-handshake, and a pool of listeners on the same port
-//!   does not work either (measured: the sockets stay in SynReceived, so the
-//!   handshake never completes). lwIP, which the author uses, clones the
-//!   listening PCB and so has a real backlog; smoltcp's socket model cannot
-//!   express that.
+//!
+//! `pretend_tcp` (the binary's `tcp_listen_on_netif` + `netif_set_pretend_tcp`
+//! accept of every port) is expressed as a link-layer SYN hold: a pure SYN to
+//! a port with no free listener is parked one poll while the stack binds a
+//! listener pair for it, so the client sees a normal handshake instead of a
+//! RST. Spare listeners stand in for lwIP's cloned-PCB backlog: a burst of
+//! same-port connections in one ingress batch is accepted up to the spare
+//! count, and the rest ride the hold path one poll later.
 
 use crate::backend::Backend;
 use crate::buf::Buf;
@@ -428,10 +424,9 @@ pub struct Tunnel<D: TunDevice> {
     net: Net<D>,
     backend: Arc<dyn Backend>,
     listen_port: u16,
-    /// The socket waiting for the next connection. One smoltcp socket serves
-    /// one connection, so taking it consumes it and a fresh listener replaces
-    /// it for the next one.
-    listener: SocketHandle,
+    /// Sockets already handed to `adopt` — Established persists until the
+    /// flow ends, so the accept scan needs this guard.
+    adopted: std::collections::HashSet<SocketHandle>,
     flows: Vec<Flow>,
     /// Accepted connections whose consult is still pending — the head
     /// sniff holds their first bytes (`pendingData`) until the match
@@ -479,12 +474,18 @@ impl<D: TunDevice> Tunnel<D> {
         listen_port: u16,
     ) -> Self {
         let mut net = Net::new(dev, ip, prefix_len);
-        let listener = net.listen(listen_port);
+        // `setupNetIf` — the binary's tunif runs `pretend_tcp` with a
+        // v4 and a v6 listener accepting EVERY destination port, so the
+        // stack holds SYNs to unbound ports and binds them on demand.
+        // `listen_port` is bound eagerly so first contact needs no
+        // hold-and-rebind round.
+        net.set_accept_all_tcp(true);
+        let _listener = net.listen(listen_port);
         Tunnel {
             net,
             backend,
             listen_port,
-            listener,
+            adopted: std::collections::HashSet::new(),
             flows: Vec::new(),
             pending: Vec::new(),
             consults: Vec::new(),
@@ -1012,7 +1013,10 @@ impl<D: TunDevice> Tunnel<D> {
     /// completes is either a listener that never left Listen or a peer that
     /// never got its reply.
     pub fn listener_state(&mut self) -> tcp::State {
-        self.net.tcp(self.listener).state()
+        match self.net.find_listener(self.listen_port) {
+            Some(h) => self.net.tcp(h).state(),
+            None => tcp::State::Closed,
+        }
     }
 
     /// Flows that ran to completion.
@@ -1049,13 +1053,14 @@ impl<D: TunDevice> Tunnel<D> {
     pub fn poll(&mut self) -> bool {
         let mut worked = self.net.poll();
 
-        if self.net.tcp(self.listener).state() == tcp::State::Established {
-            let handle = self.listener;
-            self.adopt(handle);
-            // Bind the replacement straight away, so the next connection has
-            // something to be accepted by.
-            self.listener = self.net.listen(self.listen_port);
-            worked = true;
+        // `acceptTcp:` — every socket that reached Established on ANY
+        // port is a new flow; `pretend_tcp` listeners sit on every port
+        // that has seen a SYN, plus spares.
+        for handle in self.net.established_tcp() {
+            if self.adopted.insert(handle) {
+                self.adopt(handle);
+                worked = true;
+            }
         }
 
         let mut i = 0;
@@ -4368,6 +4373,214 @@ mod tests {
             recorder.targets(),
             vec![format!("203.0.113.88:{origin_port}")],
             "the v4 tail is what got dialled"
+        );
+    }
+
+    /// `netif_set_pretend_tcp` — the binary answers a SYN to ANY port,
+    /// not just the one a listener was bound to. smoltcp has no
+    /// port-wildcard listen, so the link holds the SYN one poll while a
+    /// listener pair is bound for its port, then re-offers it: the
+    /// client sees an ordinary handshake, slightly late.
+    #[test]
+    fn a_syn_to_an_unbound_port_is_accepted() {
+        const BODY: &str = "SHADOWCORE_ANYPORT";
+        let (origin, _origin_port) = spawn_origin(BODY);
+        let backend: Arc<dyn Backend> = Arc::from(
+            Registry::builtin()
+                .build(&Server {
+                    kind: "direct".into(),
+                    ..Server::default()
+                })
+                .expect("direct backend"),
+        );
+        let (host_dev, kernel_dev) = loopback::pair();
+        // Bound port 1 — a port the client never asks for. A port-bound
+        // stack RSTs this flow; pretend_tcp holds the SYN and binds it.
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            1,
+        );
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let origin_addr: SocketAddr = origin.parse().expect("origin address");
+        assert_ne!(origin_addr.port(), 1, "the test needs an unbound port");
+        let cli = host.connect(40000, origin_addr);
+        drive_until_accepted_pending(&mut tunnel, &mut host, cli);
+        let request = format!("GET / HTTP/1.0\r\nHost: {origin}\r\n\r\n");
+        host.tcp(cli)
+            .send_slice(request.as_bytes())
+            .expect("send the request");
+        let got = drive_recv(&mut tunnel, &mut host, cli, 3000);
+        assert!(
+            got.ends_with(BODY.as_bytes()),
+            "the origin answered a SYN to a port nobody bound: {got:?}"
+        );
+    }
+
+    /// Two flows to two different unbound ports, both in flight — the
+    /// binary's one PCB sees every SYN; the clone binds a listener pair
+    /// per new port and accepts each.
+    #[test]
+    fn flows_to_two_unbound_ports_both_accept() {
+        let (origin_a, _) = spawn_origin("SHADOWCORE_PORT_A");
+        let (origin_b, _) = spawn_origin("SHADOWCORE_PORT_B");
+        let backend: Arc<dyn Backend> = Arc::from(
+            Registry::builtin()
+                .build(&Server {
+                    kind: "direct".into(),
+                    ..Server::default()
+                })
+                .expect("direct backend"),
+        );
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            1,
+        );
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let a = host.connect(40000, origin_a.parse().expect("origin A"));
+        let b = host.connect(40001, origin_b.parse().expect("origin B"));
+        for _ in 0..2000 {
+            tunnel.poll();
+            host.poll();
+            if host.tcp(a).state() == tcp::State::Established
+                && host.tcp(b).state() == tcp::State::Established
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            (host.tcp(a).state(), host.tcp(b).state()),
+            (tcp::State::Established, tcp::State::Established),
+            "both ports should be live"
+        );
+        let request_a = format!("GET / HTTP/1.0\r\nHost: {origin_a}\r\n\r\n");
+        let request_b = format!("GET / HTTP/1.0\r\nHost: {origin_b}\r\n\r\n");
+        host.tcp(a)
+            .send_slice(request_a.as_bytes())
+            .expect("send A");
+        host.tcp(b)
+            .send_slice(request_b.as_bytes())
+            .expect("send B");
+        let got_a = drive_recv(&mut tunnel, &mut host, a, 3000);
+        let got_b = drive_recv(&mut tunnel, &mut host, b, 3000);
+        assert!(
+            got_a.ends_with(b"SHADOWCORE_PORT_A"),
+            "port A answered: {got_a:?}"
+        );
+        assert!(
+            got_b.ends_with(b"SHADOWCORE_PORT_B"),
+            "port B answered: {got_b:?}"
+        );
+    }
+
+    /// Two SYNs to the same unbound port in one ingress batch — lwIP's
+    /// backlog clone accepts both at once; the clone binds two spares
+    /// per wanted port so both held SYNs land on the next poll.
+    #[test]
+    fn a_same_port_burst_is_accepted() {
+        const BODY: &str = "SHADOWCORE_BURST";
+        let (origin, _origin_port) = spawn_origin(BODY);
+        let backend: Arc<dyn Backend> = Arc::from(
+            Registry::builtin()
+                .build(&Server {
+                    kind: "direct".into(),
+                    ..Server::default()
+                })
+                .expect("direct backend"),
+        );
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            1,
+        );
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let origin_addr: SocketAddr = origin.parse().expect("origin address");
+        // Both SYNs sit in the loopback queue before the tunnel's first
+        // poll — the same-port burst the spare pair exists for.
+        let a = host.connect(40000, origin_addr);
+        let b = host.connect(40001, origin_addr);
+        for _ in 0..2000 {
+            tunnel.poll();
+            host.poll();
+            if host.tcp(a).state() == tcp::State::Established
+                && host.tcp(b).state() == tcp::State::Established
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            (host.tcp(a).state(), host.tcp(b).state()),
+            (tcp::State::Established, tcp::State::Established),
+            "a same-port burst should not lose a connection"
+        );
+    }
+
+    /// A second connection to a port whose first is mid-flow — the
+    /// spare top-up keeps a free listener standing, so the next SYN
+    /// feeds immediately rather than riding the hold path.
+    #[test]
+    fn a_second_connection_to_a_busy_port_is_accepted() {
+        const BODY: &str = "SHADOWCORE_SEQUEL";
+        let (origin, _origin_port) = spawn_origin(BODY);
+        let backend: Arc<dyn Backend> = Arc::from(
+            Registry::builtin()
+                .build(&Server {
+                    kind: "direct".into(),
+                    ..Server::default()
+                })
+                .expect("direct backend"),
+        );
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            1,
+        );
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let origin_addr: SocketAddr = origin.parse().expect("origin address");
+        let a = host.connect(40000, origin_addr);
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        // First flow is established and adopted; the second SYN to the
+        // same port should still land without waiting for a rebind.
+        let b = host.connect(40001, origin_addr);
+        drive_until_accepted_pending(&mut tunnel, &mut host, b);
+        assert_eq!(
+            host.tcp(b).state(),
+            tcp::State::Established,
+            "the busy port kept a listener for the next flow"
         );
     }
 }

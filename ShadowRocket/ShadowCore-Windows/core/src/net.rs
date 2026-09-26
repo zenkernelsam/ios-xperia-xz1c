@@ -13,6 +13,7 @@ use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle,
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, SocketBuffer};
 use smoltcp::socket::udp;
+use smoltcp::socket::Socket;
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -57,6 +58,17 @@ pub struct TunLink<D: TunDevice> {
     /// packet-level mapping instead of a second socket API. The hook is optional so a
     /// stack with nobody listening behaves exactly as it did.
     claim: Option<Box<dyn Claim>>,
+    /// `netif_set_pretend_tcp(&tunif, 1)` — a transparent proxy answers a SYN
+    /// to *any* destination port. smoltcp's listener is port-bound, so the
+    /// link holds a pure SYN whose port has no free listener (`held`),
+    /// records the port for the stack to bind (`wanted`), and re-offers it
+    /// once the socket exists. `free` counts Listen sockets per port as of
+    /// the last post-poll recount; each fed SYN decrements it so the count
+    /// tracks sockets consumed mid-poll too.
+    accept_all_tcp: bool,
+    held: std::collections::VecDeque<Vec<u8>>,
+    wanted: std::collections::HashSet<u16>,
+    free: std::collections::HashMap<u16, u8>,
 }
 
 /// A layer that may take a packet before the stack sees it.
@@ -91,12 +103,40 @@ impl<D: TunDevice> TunLink<D> {
             staged_tx: Vec::new(),
             refused: 0,
             claim: None,
+            accept_all_tcp: false,
+            held: std::collections::VecDeque::new(),
+            wanted: std::collections::HashSet::new(),
+            free: std::collections::HashMap::new(),
         }
     }
 
     /// Let a layer see each packet before the stack does.
     pub fn set_claim(&mut self, claim: Box<dyn Claim>) {
         self.claim = Some(claim);
+    }
+
+    /// Turn on the `pretend_tcp` accept model: SYNs to ports without a
+    /// free listener are held for re-offer instead of handed to a stack
+    /// that would RST them.
+    pub fn set_accept_all_tcp(&mut self, on: bool) {
+        self.accept_all_tcp = on;
+        if !on {
+            self.held.clear();
+            self.wanted.clear();
+            self.free.clear();
+        }
+    }
+
+    /// Ports whose held SYNs need a listener, drained by the stack after
+    /// each poll.
+    pub fn take_wanted(&mut self) -> std::collections::HashSet<u16> {
+        std::mem::take(&mut self.wanted)
+    }
+
+    /// The post-poll spare recount — `free[port]` = sockets still in
+    /// Listen for that port.
+    pub fn set_free(&mut self, free: std::collections::HashMap<u16, u8>) {
+        self.free = free;
     }
 
     /// Packets the device refused and that were kept for a later attempt.
@@ -131,6 +171,10 @@ impl<D: TunDevice> Device for TunLink<D> {
             staged_tx,
             refused,
             claim,
+            accept_all_tcp,
+            held,
+            wanted,
+            free,
         } = self;
         // A block that a downstream stage still references cannot be written
         // in place, so take a fresh one from the pool instead.
@@ -149,6 +193,34 @@ impl<D: TunDevice> Device for TunLink<D> {
             staged_tx.clear();
         }
         let cur = rx.as_mut()?;
+        // Held SYNs go first — but only once their port actually has a
+        // free listener again, else the stack would RST them just the
+        // same.
+        if *accept_all_tcp {
+            while let Some(front) = held.front() {
+                let Some(port) = tcp_syn_port(front) else {
+                    held.pop_front();
+                    continue;
+                };
+                match free.get_mut(&port) {
+                    Some(spare) if *spare > 0 => *spare -= 1,
+                    _ => break,
+                }
+                let pkt = held.pop_front().expect("front was there");
+                let n = pkt.len().min(cur.window().len());
+                cur.window()[..n].copy_from_slice(&pkt[..n]);
+                cur.set_len(n);
+                return Some((
+                    Rx { buf: cur },
+                    Tx {
+                        dev,
+                        buf: tx,
+                        staged_tx,
+                        refused,
+                    },
+                ));
+            }
+        }
         loop {
             let n = match dev.recv_into(cur.window()) {
                 Ok(0) | Err(_) => return None,
@@ -165,6 +237,21 @@ impl<D: TunDevice> Device for TunLink<D> {
             if claimed {
                 flush_replies(dev, claim, refused);
                 continue;
+            }
+            // `pretend_tcp` — a fresh SYN needs a listening socket on its
+            // exact port; hold it one poll while the stack binds one
+            // rather than let smoltcp RST the connection.
+            if *accept_all_tcp {
+                if let Some(port) = tcp_syn_port(cur.as_slice()) {
+                    match free.get_mut(&port) {
+                        Some(spare) if *spare > 0 => *spare -= 1,
+                        _ => {
+                            wanted.insert(port);
+                            held.push_back(cur.as_slice().to_vec());
+                            continue;
+                        }
+                    }
+                }
             }
             break;
         }
@@ -213,6 +300,76 @@ impl<D: TunDevice> Device for TunLink<D> {
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = self.mtu;
         caps
+    }
+}
+
+/// The destination port of a *pure* SYN (SYN set, ACK and RST clear) —
+/// the one packet that asks for a listener. Anything else (ACK-only,
+/// RST, SYN-ACK, non-TCP) returns `None`: it either belongs to a live
+/// flow the stack already routes by 4-tuple, or is not ours to delay.
+fn tcp_syn_port(packet: &[u8]) -> Option<u16> {
+    if packet.len() < 20 {
+        return None;
+    }
+    let tcp = match packet[0] >> 4 {
+        4 => {
+            let ihl = (packet[0] as usize & 0x0F) * 4;
+            if ihl < 20 || packet.len() < ihl + 20 || packet[9] != 6 {
+                return None;
+            }
+            // Not-first fragments carry no ports and are never SYNs.
+            let frag = u16::from_be_bytes([packet[6], packet[7]]);
+            if frag & 0x1FFF != 0 {
+                return None;
+            }
+            &packet[ihl..]
+        }
+        6 => {
+            if packet.len() < 40 {
+                return None;
+            }
+            // Walk hop-by-hop/routing/dest-opts/fragment headers to the
+            // TCP header — lwIP's pretend_tcp sees them, so we should too.
+            let mut nh = packet[6];
+            let mut off = 40usize;
+            for _ in 0..8 {
+                match nh {
+                    0 | 43 | 60 => {
+                        if packet.len() < off + 2 {
+                            return None;
+                        }
+                        let next = packet[off];
+                        off += (packet[off + 1] as usize + 1) * 8;
+                        nh = next;
+                    }
+                    // A fragment header: only the first fragment carries
+                    // ports; others are never pure SYNs worth holding.
+                    44 => {
+                        if packet.len() < off + 8 {
+                            return None;
+                        }
+                        let f = u16::from_be_bytes([packet[off + 2], packet[off + 3]]);
+                        if f & 0xFFF8 != 0 {
+                            return None;
+                        }
+                        nh = packet[off];
+                        off += 8;
+                    }
+                    _ => break,
+                }
+            }
+            if nh != 6 || packet.len() < off + 20 {
+                return None;
+            }
+            &packet[off..]
+        }
+        _ => return None,
+    };
+    let flags = tcp[13];
+    if flags & 0x02 != 0 && flags & 0x14 == 0 {
+        Some(u16::from_be_bytes([tcp[2], tcp[3]]))
+    } else {
+        None
     }
 }
 
@@ -285,6 +442,9 @@ pub struct Net<D: TunDevice> {
     link: TunLink<D>,
     iface: Interface,
     sockets: SocketSet<'static>,
+    /// Every port that has ever had a listener under `accept_all_tcp` —
+    /// the refill keeps a spare bound so follow-up SYNs are never held.
+    known_ports: std::collections::HashSet<u16>,
 }
 
 impl<D: TunDevice> Net<D> {
@@ -331,6 +491,7 @@ impl<D: TunDevice> Net<D> {
             link,
             iface,
             sockets: SocketSet::new(Vec::new()),
+            known_ports: std::collections::HashSet::new(),
         }
     }
 
@@ -386,11 +547,79 @@ impl<D: TunDevice> Net<D> {
     /// Run one ingress/egress pass. Cheap when idle: returns false if there
     /// was nothing to do, so callers can park until the device is readable.
     pub fn poll(&mut self) -> bool {
-        !matches!(
+        let r = !matches!(
             self.iface
                 .poll(Instant::now(), &mut self.link, &mut self.sockets),
             PollResult::None
-        )
+        );
+        if self.link.accept_all_tcp {
+            self.refill_listeners();
+        }
+        r
+    }
+
+    /// `netif_set_pretend_tcp` — the tunnel answers a SYN to any port.
+    /// smoltcp binds listeners per-port, so the link holds a SYN whose
+    /// port is unbound and this stack binds it before the packet comes
+    /// back around — lwIP's cloned-PCB backlog, expressed as spare
+    /// listeners plus a one-poll delay on first contact with a port.
+    pub fn set_accept_all_tcp(&mut self, on: bool) {
+        self.link.set_accept_all_tcp(on);
+    }
+
+    /// Bind listeners for ports the link held SYNs for, keep a spare on
+    /// every known port (an accept consumes the socket, and smoltcp has
+    /// no cloned-PCB backlog), then recount the spares the link gates on.
+    fn refill_listeners(&mut self) {
+        for port in self.link.take_wanted() {
+            self.known_ports.insert(port);
+            self.listen(port);
+            self.listen(port);
+        }
+        let mut free: std::collections::HashMap<u16, u8> = std::collections::HashMap::new();
+        for (_h, sock) in self.sockets.iter() {
+            if let Socket::Tcp(t) = sock {
+                if t.state() == tcp::State::Listen {
+                    *free.entry(t.listen_endpoint().port).or_default() += 1;
+                }
+            }
+        }
+        let empty: Vec<u16> = self
+            .known_ports
+            .iter()
+            .copied()
+            .filter(|p| free.get(p).copied().unwrap_or(0) == 0)
+            .collect();
+        for p in empty {
+            self.listen(p);
+            free.insert(p, 1);
+        }
+        self.link.set_free(free);
+    }
+
+    /// TCP sockets that finished their handshake — the `acceptTcp:`
+    /// set: every socket that reached Established is a fresh flow,
+    /// whatever port it was bound for.
+    pub fn established_tcp(&self) -> Vec<SocketHandle> {
+        self.sockets
+            .iter()
+            .filter_map(|(h, s)| match s {
+                Socket::Tcp(t) if t.state() == tcp::State::Established => Some(h),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Any socket still listening on `port`, for diagnostics.
+    pub fn find_listener(&self, port: u16) -> Option<SocketHandle> {
+        self.sockets.iter().find_map(|(h, s)| match s {
+            Socket::Tcp(t)
+                if t.state() == tcp::State::Listen && t.listen_endpoint().port == port =>
+            {
+                Some(h)
+            }
+            _ => None,
+        })
     }
 
     /// Accept TCP connections on `port`.
@@ -400,7 +629,14 @@ impl<D: TunDevice> Net<D> {
             SocketBuffer::new(vec![0; TCP_TX]),
         );
         s.listen(port).expect("listen on a free port");
-        self.sockets.add(s)
+        let handle = self.sockets.add(s);
+        // Keep the link's spare map honest for listeners bound between
+        // recounts (the constructor's eager bind, say) — a SYN to a port
+        // that already has a free listener must not be held.
+        if self.link.accept_all_tcp {
+            *self.link.free.entry(port).or_insert(0) += 1;
+        }
+        handle
     }
 
     /// Open a client socket from `local_port` to `remote`.
