@@ -3335,24 +3335,30 @@ mod tests {
             24,
         );
         assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
-        let _a = host.connect(40001, SocketAddr::from((black_hole, origin_port)));
+        let a = host.connect(40001, SocketAddr::from((black_hole, origin_port)));
         for _ in 0..50 {
             tunnel.poll();
             host.poll();
             std::thread::sleep(Duration::from_millis(2));
+            if host.tcp(a).state() == tcp::State::Closed {
+                break;
+            }
         }
 
+        // `rejectTCPPacket4:` answers the SYN with a crafted RST at the
+        // dispatch layer — the socket is refused before it ever
+        // establishes, not accepted and closed after.
+        assert_eq!(
+            host.tcp(a).state(),
+            tcp::State::Closed,
+            "the black hole answers RST, not a handshake"
+        );
         assert_eq!(
             tunnel.accepted(),
             0,
             "no flow is opened for a reserved address"
         );
         assert!(recorder.targets().is_empty(), "and nothing is dialled");
-        assert!(
-            tunnel.refusals().iter().any(|r| r.contains("black-hole")),
-            "the reason is kept: {:?}",
-            tunnel.refusals()
-        );
     }
 
     /// Build a tunnel plus client-side stack the way every rule test does:
@@ -4349,6 +4355,39 @@ mod tests {
             !tunnel.refusals().is_empty(),
             "the invalid-dummy-ip refusal is recorded"
         );
+    }
+
+    /// `rejectTCPPacket6:` — the v6 dispatch resets the mapped black
+    /// hole (`::ffff:` + base+4, either marker byte order) before lwIP
+    /// sees it: a RST|ACK against the SYN, not an accept-then-close.
+    #[test]
+    fn the_mapped_black_hole_is_reset_at_dispatch() {
+        let (mut tunnel, mut host, recorder) = rig_mapped("FINAL,PROXY", 80);
+        let hole = tunnel
+            .udp()
+            .expect("installed")
+            .lock()
+            .expect("lock")
+            .pool()
+            .black_hole_address();
+        let mapped: std::net::Ipv6Addr = format!("::ffff:{hole}").parse().expect("mapped v6");
+        let a = host.connect(40043, SocketAddr::from((mapped, 443)));
+        for _ in 0..500 {
+            tunnel.poll();
+            host.poll();
+            if host.tcp(a).state() == tcp::State::Closed {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            host.tcp(a).state(),
+            tcp::State::Closed,
+            "the mapped black hole answers RST before Established: {:?}",
+            host.tcp(a).state()
+        );
+        assert_eq!(tunnel.accepted(), 0, "no flow is opened");
+        assert!(recorder.targets().is_empty(), "and nothing is dialled");
     }
 
     /// `::ffff:` + a real v4 — outside the pool the mapped tail is just

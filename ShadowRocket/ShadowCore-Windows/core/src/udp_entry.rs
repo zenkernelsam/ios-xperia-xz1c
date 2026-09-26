@@ -735,11 +735,21 @@ impl Entry {
 
 impl Claim for Entry {
     fn claim(&mut self, packet: &[u8]) -> bool {
+        // `translateAndWritePackets:` — ahead of every tunnel: a packet whose
+        // source is its destination, or one whose protocol no tunnel carries,
+        // is written back to the system unchanged.
+        if let Some(echo) = crate::tcp_reject::echo_back(packet) {
+            self.out.push(echo);
+            return true;
+        }
         let Ok(datagram) = udp_packet::parse(packet) else {
             // Not a datagram this path can carry. An ICMP destination-unreachable
             // is this path's business though - `icmpPacket:`: the client's stack
             // refused a delivered reply, and the flow it belonged to is closed at
-            // once. Anything else is declined so the stack can have it.
+            // once. A TCP segment to the black hole is refused here too, with
+            // the crafted reset `rejectTCPPacket4:`/`6:` writes - the stack
+            // never sees it, so no listener or flow is spent. Anything else is
+            // declined so the stack can have it.
             // `icmp-auto-reply` rides the shared `[General]` flags the rules
             // carry; with no rule set the original's absent-key default is on.
             let auto_reply = self
@@ -747,10 +757,17 @@ impl Claim for Entry {
                 .as_ref()
                 .map(|r| r.icmp_auto_reply)
                 .unwrap_or(true);
-            let verdict = {
+            let (verdict, rst) = {
                 let pool = self.pool.lock().expect("pool");
-                icmp::inspect(packet, &pool, auto_reply)
+                (
+                    icmp::inspect(packet, &pool, auto_reply),
+                    crate::tcp_reject::black_hole_rst(packet, pool.black_hole_address()),
+                )
             };
+            if let Some(bytes) = rst {
+                self.out.push(bytes);
+                return true;
+            }
             return match verdict {
                 Icmp::TearDown(key) => {
                     self.close_flow(&key);
@@ -1492,6 +1509,11 @@ mod tests {
         let mut p = vec![0u8; 20 + 8 + 20 + 16];
         p[0] = 0x45;
         p[9] = 1;
+        // The outer packet is the client's: from its address towards the
+        // remote whose reply was refused - a src==dst frame would be the
+        // demux's echo arm instead, so the addresses matter.
+        p[12..16].copy_from_slice(&Ipv4Addr::new(10, 0, 0, 2).octets());
+        p[16..20].copy_from_slice(&remote.octets());
         p[20] = 3;
         let e = 28;
         p[e] = 0x45;
