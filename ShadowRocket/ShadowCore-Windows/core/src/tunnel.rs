@@ -120,6 +120,28 @@ enum Sniffed {
     Nothing,
 }
 
+/// The consult's failure, split the way `rejectWithResult:` needs it:
+/// a reject decision keeps its packed value and name (the reject-data
+/// table reads both); anything else is a static reason string.
+enum Refusal {
+    /// `isReject` — the settled decision rides so `rejectDataWithResult:`
+    /// can pick the typed payload.
+    Reject(Box<rules::Decision>),
+    /// Every non-rule refusal — pool rejects, dial failures, redirects.
+    Reason(&'static str),
+}
+
+/// The terminal state a refused consult leaves a pending flow in —
+/// `rejectWithResult:`'s two outcomes once no remote ever dialed.
+enum PendingEnd {
+    /// Flag `0x4000`: keep the connection open and silently ack every
+    /// byte the client sends, forever — REJECT-DROP's black hole.
+    Swallow,
+    /// `rejectDataWithResult:` produced bytes — write them out and then
+    /// close (the response's own `Connection: close`).
+    Respond { data: Vec<u8>, off: usize },
+}
+
 /// A flow whose consult waits on first-payload sniffing — the binary's
 /// `pendingData` + match-timer model. The client connection is accepted
 /// and its bytes accumulate in `pending` while the head sniff decides;
@@ -147,6 +169,8 @@ struct PendingFlow {
     /// The pool name standing behind a fake-IP destination (`domainOfAddress:`),
     /// already computed at accept — `startWithDomain:`'s name.
     pool_domain: Option<String>,
+    /// A resolved consult that refused — swallow or respond-then-close.
+    end: Option<PendingEnd>,
 }
 
 pub struct Tunnel<D: TunDevice> {
@@ -405,7 +429,7 @@ impl<D: TunDevice> Tunnel<D> {
         pool_domain: Option<String>,
         port: u16,
         sniffed: &Sniffed,
-    ) -> Result<(String, Arc<dyn Backend>), &'static str> {
+    ) -> Result<(String, Arc<dyn Backend>), Refusal> {
         let dst_s = dst.to_string();
         // A v6 literal's dial form is bracketed so the port can't be
         // read as part of the address; the pool only names v4 members.
@@ -502,7 +526,7 @@ impl<D: TunDevice> Tunnel<D> {
             // relay cannot express — closer to a refusal than to a
             // byte-level forward.
             if d.is_redirect() {
-                return Err("the url rule answers a redirect");
+                return Err(Refusal::Reason("the url rule answers a redirect"));
             }
         }
         self.settle_decision(
@@ -529,7 +553,7 @@ impl<D: TunDevice> Tunnel<D> {
         dial_host: String,
         port: u16,
         dst: IpAddress,
-    ) -> Result<(String, Arc<dyn Backend>), &'static str> {
+    ) -> Result<(String, Arc<dyn Backend>), Refusal> {
         if let Some(rules) = &self.rules {
             // `asyncMatchRuleWithResult:` — the logical layer, skipped for
             // routing-mode and url-rule answers. `handleDNSWithMeta:`'s detour
@@ -575,11 +599,7 @@ impl<D: TunDevice> Tunnel<D> {
                 }
             }
             if d.is_reject() {
-                return Err(if d.is_reject_drop() {
-                    "the rule says REJECT-DROP"
-                } else {
-                    "the rule says REJECT"
-                });
+                return Err(Refusal::Reject(Box::new(d.clone())));
             }
             if d.is_direct() {
                 if let Some(direct) = &self.direct {
@@ -590,12 +610,14 @@ impl<D: TunDevice> Tunnel<D> {
             // `DLWTailscaleSocket` is not implemented, so refuse rather than
             // silently proxy it.
             if d.is_tailscale() {
-                return Err("the policy answers TAILSCALE");
+                return Err(Refusal::Reason("the policy answers TAILSCALE"));
             }
             if let (Some(dispatch), Some(srv)) = (&self.dispatch, &d.server) {
                 return match dispatch.backend_for(srv, rules) {
                     Some(backend) => Ok((format!("{dial_host}:{port}"), backend)),
-                    None => Err("the bound server's backend cannot be built"),
+                    None => Err(Refusal::Reason(
+                        "the bound server's backend cannot be built",
+                    )),
                 };
             }
         }
@@ -818,6 +840,7 @@ impl<D: TunDevice> Tunnel<D> {
             pending: Vec::new(),
             client_eof: false,
             pool_domain,
+            end: None,
         });
     }
 
@@ -1022,6 +1045,47 @@ impl<D: TunDevice> Tunnel<D> {
             let pf = &mut pending[i];
             let sock = net.tcp(pf.handle);
             let mut act = Act::Keep;
+            if let Some(end) = &mut pf.end {
+                // `rejectWithResult:` terminal modes — a refused flow
+                // never sniffs and never consults again.
+                match end {
+                    PendingEnd::Swallow => {
+                        // Flag `0x4000`: ack and discard whatever the
+                        // client keeps sending; when its FIN lands the
+                        // connection is already half-dead — close it.
+                        let mut sink = [0u8; CHUNK];
+                        loop {
+                            match sock.recv_slice(&mut sink) {
+                                Ok(n) if n > 0 => moved = true,
+                                _ => break,
+                            }
+                        }
+                        if !sock.may_recv() {
+                            sock.close();
+                        }
+                    }
+                    PendingEnd::Respond { data, off } => {
+                        // `sendToClientWithBytes:` then close — the tag
+                        // -18 write completes, flag 1 finishes it.
+                        while *off < data.len() {
+                            match sock.send_slice(&data[*off..]) {
+                                Ok(n) if n > 0 => {
+                                    *off += n;
+                                    moved = true;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if *off >= data.len() {
+                            sock.close();
+                        }
+                    }
+                }
+                if !sock.is_open() {
+                    act = Act::Drop;
+                }
+                return (matches!(act, Act::Drop), moved);
+            }
             let mut buf = [0u8; CHUNK];
             loop {
                 let n = match sock.recv_slice(&mut buf) {
@@ -1085,9 +1149,8 @@ impl<D: TunDevice> Tunnel<D> {
         let (target, carrier) =
             match self.resolve_target(pf.dst, pf.pool_domain.clone(), pf.port, &sniffed) {
                 Ok(pair) => pair,
-                Err(why) => {
-                    self.refuse(why.to_string());
-                    self.net.tcp(pf.handle).abort();
+                Err(r) => {
+                    self.finish_refusal(pf, &sniffed, r);
                     return;
                 }
             };
@@ -1120,6 +1183,45 @@ impl<D: TunDevice> Tunnel<D> {
                 self.net.tcp(pf.handle).abort();
             }
         }
+    }
+
+    /// `rejectWithResult:` — the refusal half of a resolved consult.
+    /// A flow whose consult came through the HTTP head arm carries
+    /// `flags & 0x1000`, so `rejectDataWithResult:` picks the typed
+    /// payload (or the REJECT-DROP nil → `0x4000` swallow). Any other
+    /// consult — SNI, opaque, timer — sees `isRejectDrop` → swallow,
+    /// else the plain `close`. Non-rule refusals still abort outright.
+    fn finish_refusal(&mut self, mut pf: PendingFlow, sniffed: &Sniffed, r: Refusal) {
+        let d = match r {
+            Refusal::Reason(why) => {
+                self.refuse(why.to_string());
+                self.net.tcp(pf.handle).abort();
+                return;
+            }
+            Refusal::Reject(d) => d,
+        };
+        self.refuse(if d.is_reject_drop() {
+            "the rule says REJECT-DROP".to_string()
+        } else {
+            "the rule says REJECT".to_string()
+        });
+        if matches!(sniffed, Sniffed::Http(_)) {
+            pf.end = Some(
+                match crate::reject::reject_data(d.name.as_deref(), d.value, true) {
+                    Some(data) => PendingEnd::Respond { data, off: 0 },
+                    None => PendingEnd::Swallow,
+                },
+            );
+        } else if d.is_reject_drop() {
+            pf.end = Some(PendingEnd::Swallow);
+        } else {
+            // `close` — no bytes ever leave for a non-HTTP reject.
+            self.net.tcp(pf.handle).abort();
+            return;
+        }
+        // A refused flow never forwards what the sniff held.
+        pf.pending.clear();
+        self.pending.push(pf);
     }
 }
 
@@ -2664,6 +2766,160 @@ mod tests {
         panic!(
             "the connection never established: {:?}",
             host.tcp(handle).state()
+        );
+    }
+
+    /// Drain everything the client socket hands back until it closes or
+    /// `ms` pass — the refusal responses arrive without a remote flow.
+    fn drive_recv(
+        tunnel: &mut Tunnel<loopback::Endpoint>,
+        host: &mut Net<loopback::Endpoint>,
+        handle: smoltcp::iface::SocketHandle,
+        ms: u64,
+    ) -> Vec<u8> {
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            tunnel.poll();
+            host.poll();
+            let mut buf = [0u8; 4096];
+            match host.tcp(handle).recv_slice(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(_) => {}
+            }
+            if host.tcp(handle).state() == tcp::State::Closed {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        received
+    }
+
+    /// `rejectWithResult:` on the flag-`0x1000` path: an HTTP-sniffed flow
+    /// refused by `REJECT-IMG` gets the binary's canned GIF response —
+    /// 200 + `image/gif` + the 1x1 pixel — then `Connection: close`.
+    #[test]
+    fn a_reject_img_flow_gets_the_gif_response() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_REJECT");
+        let dst: Ipv4Addr = "203.0.113.91".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) = rig(
+            "DOMAIN-SUFFIX,img.test,REJECT-IMG\nFINAL,PROXY",
+            origin_port,
+        );
+        let a = host.connect(40010, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET /p HTTP/1.1\r\nHost: ads.img.test\r\n\r\n")
+            .expect("send");
+        let received = drive_recv(&mut tunnel, &mut host, a, 2000);
+        let text = String::from_utf8_lossy(&received);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text:?}");
+        assert!(
+            text.contains("Content-Type: image/gif"),
+            "the reject variant typed the response: {text:?}"
+        );
+        assert!(
+            text.contains("Connection: close"),
+            "the response closes: {text:?}"
+        );
+        assert!(
+            received.windows(6).any(|w| w == b"GIF89a"),
+            "the 1x1 gif payload is on the wire"
+        );
+        assert!(recorder.targets().is_empty(), "nothing was dialled");
+        assert!(
+            tunnel.refusals().iter().any(|r| r.contains("REJECT")),
+            "{:?}",
+            tunnel.refusals()
+        );
+    }
+
+    /// Bare `REJECT` (subtype 0) on an HTTP consult answers `reject200Data`
+    /// — 200 + text/plain + empty body — not a bare reset.
+    #[test]
+    fn a_bare_reject_on_http_answers_two_hundred_empty() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_REJECT2");
+        let dst: Ipv4Addr = "203.0.113.92".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) =
+            rig("DOMAIN,dead.test,REJECT\nFINAL,PROXY", origin_port);
+        let a = host.connect(40011, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET /x HTTP/1.1\r\nHost: dead.test\r\n\r\n")
+            .expect("send");
+        let received = drive_recv(&mut tunnel, &mut host, a, 2000);
+        let text = String::from_utf8_lossy(&received);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text:?}");
+        assert!(text.contains("Content-Type: text/plain"), "{text:?}");
+        assert!(text.contains("Content-Length: 0"), "{text:?}");
+        assert!(recorder.targets().is_empty());
+    }
+
+    /// `REJECT-DROP` never reaches `rejectDataWithResult:`'s payload arms —
+    /// the consult lands `flags |= 0x4000` and the flow just eats bytes.
+    /// The client sees an open, silent connection.
+    #[test]
+    fn a_reject_drop_flow_swallows_everything() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_DROP");
+        let dst: Ipv4Addr = "203.0.113.93".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) = rig(
+            "DOMAIN-SUFFIX,drop.test,REJECT-DROP\nFINAL,PROXY",
+            origin_port,
+        );
+        let a = host.connect(40012, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET /p HTTP/1.1\r\nHost: ads.drop.test\r\n\r\n")
+            .expect("send");
+        let received = drive_recv(&mut tunnel, &mut host, a, 500);
+        assert!(
+            received.is_empty(),
+            "the swallow path never answers: {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert_eq!(
+            host.tcp(a).state(),
+            tcp::State::Established,
+            "the connection stays open — a black hole, not a reset"
+        );
+        // More bytes later are still eaten.
+        host.tcp(a).send_slice(b"more data").expect("send");
+        let more = drive_recv(&mut tunnel, &mut host, a, 200);
+        assert!(more.is_empty());
+        assert!(recorder.targets().is_empty());
+        assert!(
+            tunnel.refusals().iter().any(|r| r.contains("REJECT")),
+            "{:?}",
+            tunnel.refusals()
+        );
+    }
+
+    /// REJECT on a flow that never produced an HTTP head — the SNI arm —
+    /// hits the `isRejectDrop ? 0x4000 : close` branch: plain close, no
+    /// response bytes at all.
+    #[test]
+    fn a_sni_reject_closes_without_a_body() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_SNIRJ");
+        let dst: Ipv4Addr = "203.0.113.94".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) =
+            rig("DOMAIN-SUFFIX,sni.test,REJECT\nFINAL,PROXY", origin_port);
+        let a = host.connect(40013, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(&client_hello("x.sni.test"))
+            .expect("send");
+        let received = drive_recv(&mut tunnel, &mut host, a, 2000);
+        assert!(
+            received.is_empty(),
+            "no HTTP bytes for a non-HTTP flow: {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert!(recorder.targets().is_empty());
+        assert!(
+            tunnel.refusals().iter().any(|r| r.contains("REJECT")),
+            "{:?}",
+            tunnel.refusals()
         );
     }
 }
