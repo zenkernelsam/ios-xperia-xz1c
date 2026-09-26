@@ -140,6 +140,10 @@ impl Sessions {
 /// The engine's `rejectCache` exists so a refused destination does not go through rule
 /// matching again for every packet a client keeps sending: a client that retries a
 /// blocked host sixty times a second would otherwise cost sixty matches a second.
+/// `init` makes it a `GCDExpiringKeySet(capacity: 256, ttl: 30)` — bounded, with
+/// the oldest entry evicted once the cap is reached.
+const REJECT_CAPACITY: usize = 256;
+
 pub struct RejectCache {
     ttl: u64,
     entries: HashMap<String, u64>,
@@ -154,6 +158,17 @@ impl RejectCache {
     }
 
     pub fn insert(&mut self, key: &str, now: u64) {
+        if !self.entries.contains_key(key) && self.entries.len() >= REJECT_CAPACITY {
+            // A bounded set: the entry nearest its expiry makes room.
+            if let Some((oldest, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, until)| *until)
+                .map(|(k, u)| (k.clone(), *u))
+            {
+                self.entries.remove(&oldest);
+            }
+        }
         self.entries
             .insert(key.to_string(), now.saturating_add(self.ttl));
     }

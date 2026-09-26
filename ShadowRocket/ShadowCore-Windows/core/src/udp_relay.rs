@@ -142,6 +142,24 @@ impl Relay {
         self.flows.keys().cloned().collect()
     }
 
+    /// One flow's last-activity stamp — `lastActive` on the relay socket, read for
+    /// the oldest-first eviction `closeAnySockets` runs.
+    pub fn last_active(&self, key: &str) -> Option<u64> {
+        self.flows.get(key).map(|f| f.last_active)
+    }
+
+    /// All live keys ordered oldest-activity first — the order
+    /// `keysSortedByValueUsingComparator:` produces for `closeAnySockets`.
+    pub fn keys_oldest_first(&self) -> Vec<String> {
+        let mut aged: Vec<(String, u64)> = self
+            .flows
+            .iter()
+            .map(|(k, f)| (k.clone(), f.last_active))
+            .collect();
+        aged.sort_by_key(|(_, at)| *at);
+        aged.into_iter().map(|(k, _)| k).collect()
+    }
+
     /// Close one flow by key, the way an ICMP unreachable asks for it.
     ///
     /// Returns the flow's stored opening packet when anything lived under the key:

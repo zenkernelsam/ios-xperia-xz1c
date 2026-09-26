@@ -48,7 +48,9 @@ const FAKE_TTL: u32 = 1;
 const FLOW_TIMEOUT: u64 = 30;
 
 /// How long a refusal is remembered.
-const REJECT_TTL: u64 = 60;
+/// `GCDExpiringKeySet initWithCapacity:256 ttl:30.0` — the cache's TTL, not a
+/// guess: thirty seconds, not a minute.
+const REJECT_TTL: u64 = 30;
 
 /// How many refusal reasons are kept, so the list cannot grow without bound.
 const MAX_REFUSALS: usize = 16;
@@ -118,6 +120,13 @@ pub struct Entry {
     dispatch: Option<Arc<crate::backend::Dispatch>>,
     /// Packets to send towards the client, drained by the link.
     out: Vec<Vec<u8>>,
+    /// `UDPSocketMaxClients` — the cap `sendPacket:host:ip:port:sport:server:
+    /// quicMatched:` enforces after a socket inserts: over it, `closeAnySockets`
+    /// walks the table oldest-first and silently closes the first fifteen plus
+    /// anything idle for three seconds. Zero keeps the table unbounded — the
+    /// binary's deployment always registers a real default; a literal zero
+    /// there would evict on every open, which cannot be the intent.
+    max_clients: usize,
     /// `DLWTunnelControlDispatcher` — installed with the entry whenever a
     /// control key exists, which in the original is always.
     control: Option<crate::control::Dispatcher>,
@@ -166,6 +175,7 @@ impl Entry {
             backend: None,
             dispatch: None,
             out: Vec::new(),
+            max_clients: 0,
             control: None,
             stats: Arc::new(Mutex::new(crate::control::Stats::new())),
             started: Instant::now(),
@@ -270,6 +280,42 @@ impl Entry {
 
     pub fn flows(&self) -> usize {
         self.relay.len()
+    }
+
+    /// `UDPSocketMaxClients` — see the field. Zero leaves the table unbounded.
+    pub fn set_max_clients(&mut self, max_clients: usize) {
+        self.max_clients = max_clients;
+    }
+
+    /// `closeAnySockets` — the cap enforcement after a socket inserts. Keys are
+    /// sorted oldest-activity-first; the first fifteen of them and every flow
+    /// idle for more than three seconds are closed with `timeout:0`, which is
+    /// silent — no ICMP goes back for an eviction.
+    fn evict_over_cap(&mut self) {
+        if self.max_clients == 0 {
+            return;
+        }
+        if self.relay.len() + self.proxy_flows.len() <= self.max_clients {
+            return;
+        }
+        let now = self.now();
+        let mut aged: Vec<(String, u64)> = self
+            .relay
+            .keys_oldest_first()
+            .into_iter()
+            .filter_map(|k| self.relay.last_active(&k).map(|at| (k, at)))
+            .collect();
+        aged.extend(
+            self.proxy_flows
+                .iter()
+                .map(|(k, f)| (k.clone(), f.last_active)),
+        );
+        aged.sort_by_key(|(_, at)| *at);
+        for (idx, (key, at)) in aged.iter().enumerate() {
+            if idx < 15 || now.saturating_sub(*at) > 3 {
+                self.close_flow(key);
+            }
+        }
     }
 
     pub fn refusals(&self) -> &[String] {
@@ -516,13 +562,16 @@ impl Entry {
         let key = dest.key();
         let new_flow = !self.replies.contains_key(&key);
         match self.relay.send_to(dest.clone(), at, payload, packet, now) {
-            Ok(_) => {
+            Ok(opened) => {
                 self.sessions.touch(dest, now);
                 self.replies.insert(key, reply);
                 self.stats
                     .lock()
                     .expect("stats")
                     .note_direct_out(payload.len() as u64, new_flow);
+                if opened {
+                    self.evict_over_cap();
+                }
             }
             Err(e) => self.refuse(e),
         }
@@ -550,13 +599,16 @@ impl Entry {
         let key = dest.key();
         let new_flow = !self.replies.contains_key(&key);
         match self.relay.send_to(dest.clone(), at, payload, packet, now) {
-            Ok(_) => {
+            Ok(opened) => {
                 self.sessions.touch(dest.clone(), now);
                 self.replies.insert(key, reply);
                 self.stats
                     .lock()
                     .expect("stats")
                     .note_direct_out(payload.len() as u64, new_flow);
+                if opened {
+                    self.evict_over_cap();
+                }
             }
             Err(e) => self.refuse(e),
         }
@@ -597,6 +649,9 @@ impl Entry {
                             quic_matched: quic,
                         },
                     );
+                    // The cap check runs the moment a socket is inserted,
+                    // same as `sendPacket:host:ip:port:sport:server:`.
+                    self.evict_over_cap();
                 }
                 Err(_) => return false,
             }
@@ -1974,5 +2029,91 @@ mod tests {
 
         assert!(e.close_flow(&key), "the flow existed");
         assert!(e.take_replies().is_empty(), "no ICMP answers a teardown");
+    }
+
+    /// `closeAnySockets` — once the socket count passes `UDPSocketMaxClients`
+    /// the table is walked oldest-first and the first fifteen, plus anything
+    /// idle over three seconds, are closed silently: no ICMP, the flow just
+    /// ends. With a small table every socket sits inside the first fifteen, so
+    /// a tiny cap clears all of them — including the one that just opened.
+    #[test]
+    fn a_table_over_the_client_cap_evicts_silently() {
+        let mut e = entry();
+        e.set_max_clients(2);
+        for i in 0..3u16 {
+            let dst = Ipv4Addr::new(203, 0, 113, (20 + i) as u8);
+            let d = Destination {
+                host: dst.to_string(),
+                port: 53,
+                sport: 40000,
+                is_domain: false,
+                dst_ip: dst,
+            };
+            let packet = from_client(dst, 53, b"x");
+            e.relay
+                .send_to(d, SocketAddr::from((dst, 53)), b"x", &packet, i as u64)
+                .expect("the flow opens");
+            e.replies.insert(
+                format!("{dst}:53:40000"),
+                Reply {
+                    client: Ipv4Addr::new(10, 0, 0, 2),
+                    client_port: 40000,
+                    from: dst,
+                    from_port: 53,
+                },
+            );
+            // `send`'s tail, exactly: the cap check runs after an insert.
+            e.evict_over_cap();
+        }
+        assert_eq!(e.flows(), 0, "a small cap clears the whole table");
+        assert!(e.replies.is_empty());
+        assert!(
+            e.take_replies().is_empty(),
+            "eviction is `timeout:0` — silent, nothing answered"
+        );
+    }
+
+    /// At or under the cap nothing is touched.
+    #[test]
+    fn a_table_inside_the_cap_is_untouched() {
+        let mut e = entry();
+        e.set_max_clients(4);
+        for i in 0..2u16 {
+            let dst = Ipv4Addr::new(203, 0, 113, (30 + i) as u8);
+            let d = Destination {
+                host: dst.to_string(),
+                port: 53,
+                sport: 40000,
+                is_domain: false,
+                dst_ip: dst,
+            };
+            let packet = from_client(dst, 53, b"x");
+            e.relay
+                .send_to(d, SocketAddr::from((dst, 53)), b"x", &packet, i as u64)
+                .expect("the flow opens");
+            e.evict_over_cap();
+        }
+        assert_eq!(e.flows(), 2);
+    }
+
+    /// `GCDExpiringKeySet(capacity:256, ttl:30)` — the reject cache is bounded,
+    /// and the entry nearest expiry is the one evicted for room.
+    #[test]
+    fn the_reject_cache_is_bounded_at_its_capacity() {
+        let mut rejects = crate::udp::RejectCache::new(30);
+        for i in 0..260u64 {
+            // Distinct times keep the eviction order observable: equal
+            // expiries make the oldest-in-order choice arbitrary.
+            rejects.insert(&format!("host{i}.test:443:40000"), i);
+        }
+        assert!(rejects.len() <= 256, "the capacity bound holds");
+        assert!(
+            !rejects.contains("host0.test:443:40000", 260),
+            "the earliest insert made room for later ones"
+        );
+        assert!(
+            rejects.contains("host259.test:443:40000", 260),
+            "the newest insert survives"
+        );
     }
 }
