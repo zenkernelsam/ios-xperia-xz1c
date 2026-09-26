@@ -1486,6 +1486,7 @@ fn split_url_host_port(url: &str) -> Option<(String, u16)> {
 /// What `on_headers_complete` (0x10001b6b0) leaves on the stream for
 /// the match: the resolved host and port plus the (possibly
 /// synthesized) absolute url.
+#[derive(Clone)]
 pub struct HttpResolve {
     /// `stream.host` after the fixups — `finalHost`'s `host` arm.
     pub host: Option<String>,
@@ -2412,6 +2413,12 @@ impl HttpPipe {
         self.last_server
     }
 
+    /// `lastResult.regex.url` — the stored rule url the same-socket emit
+    /// re-derives its `(host, path)` rewrite from
+    pub fn rule_url(&self) -> Option<&str> {
+        self.last_rule_url.as_deref()
+    }
+
     /// `parsePipelineRequestWithData:`'s reuse gate — the new head's
     /// fields against the `updateRequestInfo` snapshot
     pub fn reuse(&self, url: &str, host: &str, port: u16) -> PipeReuse {
@@ -2593,6 +2600,12 @@ impl HttpPipe {
         let mut v = std::mem::take(&mut self.held);
         v.extend_from_slice(chunk);
         v
+    }
+
+    /// pendingData's length — a `Pass` with none forwards `chunk`
+    /// verbatim (no merge copy needed)
+    pub fn held_len(&self) -> usize {
+        self.held.len()
     }
 
     /// the caller commits the post-consult endpoint —

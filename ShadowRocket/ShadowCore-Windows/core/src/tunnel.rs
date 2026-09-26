@@ -69,6 +69,13 @@ struct Flow {
     fsm: StreamFsm,
     /// The far side, set non-blocking.
     remote: Box<dyn Stream>,
+    /// The backend carrying `remote` — `lastResult.server` for
+    /// `sameWithResult:` comparisons on pipeline re-consults.
+    carrier: Arc<dyn Backend>,
+    /// The consult's destination context, kept for pipeline re-consults.
+    dst: IpAddress,
+    port: u16,
+    pool_domain: Option<String>,
     /// Read from the client into a pool block, so whatever encrypts next sees
     /// pooled memory rather than a local buffer.
     rx: Buf,
@@ -92,6 +99,12 @@ struct Flow {
     /// because `shutdown_write` may have to retry while a queued eof record
     /// or close_notify drains, and the FIN must not pass those bytes.
     fin_sent: bool,
+    /// Flag `0x4000` mid-flow: a pipeline consult's silent reject swallows
+    /// every later client byte.
+    swallow: bool,
+    /// `flags & 0x800000` — armed post-consult on HTTP flows; tracks
+    /// head/body boundaries and decides consult-vs-forward per chunk.
+    pipe: Option<crate::tcp_sniff::HttpPipe>,
     done: bool,
 }
 
@@ -139,6 +152,25 @@ enum Refusal {
 /// `tcp_sniff::rewrite_head` before it forwards.
 type RewriteSpec = (Option<Vec<u8>>, Option<Vec<u8>>);
 
+/// What `resolve_target`/`settle_decision` produced — the dial target,
+/// its carrier, the head rewrite to apply, and for HTTP flows the
+/// post-consult endpoint the pipeline tracker snapshots into
+/// `updateRequestInfo`'s `lastHost`/`lastPort`/`lastUrl`.
+struct ResolveOut {
+    /// `"host:port"` — `carrier.dial`'s argument.
+    target: String,
+    /// The backend the decision bound — `lastResult.server`'s identity
+    /// side of `sameWithResult:`.
+    carrier: Arc<dyn Backend>,
+    /// The pending head's byte rewrite, when the url arm rewrote it.
+    rewrite: Option<RewriteSpec>,
+    /// `(host, port, stream.url)` — the endpoint after any
+    /// `rewriteRequestWithUrl:` re-point. `None` for non-HTTP consults.
+    endpoint: Option<(String, u16, String)>,
+    /// `lastResult.regex.url` — set iff the consult hit a url rule.
+    rule_url: Option<String>,
+}
+
 /// The terminal state a refused consult leaves a pending flow in —
 /// `rejectWithResult:`'s two outcomes once no remote ever dialed.
 enum PendingEnd {
@@ -181,6 +213,21 @@ struct PendingFlow {
     end: Option<PendingEnd>,
 }
 
+/// A pipeline head that completed on a live cycle — parked mid-`service`
+/// because the consult it triggers (`asyncMatchRuleWithBlock:`) needs
+/// the rules/dial halves of `self`, which the destructured flow pass
+/// cannot borrow.
+struct PipeWork {
+    handle: SocketHandle,
+    /// The completed head's resolve — the consult inputs.
+    meta: crate::tcp_sniff::HttpResolve,
+    /// Bytes through the head end — `replaceRequestWithHost:path:hop:`'s
+    /// transform surface.
+    head: Vec<u8>,
+    /// The chunk's tail — body prefix or the next head's start.
+    rest: Vec<u8>,
+}
+
 pub struct Tunnel<D: TunDevice> {
     net: Net<D>,
     backend: Arc<dyn Backend>,
@@ -194,6 +241,10 @@ pub struct Tunnel<D: TunDevice> {
     /// sniff holds their first bytes (`pendingData`) until the match
     /// resolves or the match-timer's delay expires.
     pending: Vec<PendingFlow>,
+    /// Pipeline heads whose consult parked during `service` — the
+    /// consult needs `&self.rules`/`self.direct`/dial, which the
+    /// destructured flow loop cannot take, so they drain after it.
+    consults: Vec<PipeWork>,
     accepted: usize,
     finished: usize,
     /// The UDP side, when one is configured.
@@ -237,6 +288,7 @@ impl<D: TunDevice> Tunnel<D> {
             listener,
             flows: Vec::new(),
             pending: Vec::new(),
+            consults: Vec::new(),
             accepted: 0,
             finished: 0,
             udp: None,
@@ -437,7 +489,7 @@ impl<D: TunDevice> Tunnel<D> {
         pool_domain: Option<String>,
         port: u16,
         sniffed: &Sniffed,
-    ) -> Result<(String, Arc<dyn Backend>, Option<RewriteSpec>), Refusal> {
+    ) -> Result<ResolveOut, Refusal> {
         let dst_s = dst.to_string();
         // A v6 literal's dial form is bracketed so the port can't be
         // read as part of the address; the pool only names v4 members.
@@ -496,11 +548,18 @@ impl<D: TunDevice> Tunnel<D> {
             }
         };
         let Some(rules) = &self.rules else {
-            return Ok((
-                format!("{dial_host}:{dial_port}"),
-                Arc::clone(&self.backend),
-                None,
-            ));
+            // No rules — every consult is the backend itself; the pipe
+            // still arms so the stream's boundary state stays faithful.
+            return Ok(ResolveOut {
+                target: format!("{dial_host}:{dial_port}"),
+                carrier: Arc::clone(&self.backend),
+                rewrite: None,
+                endpoint: match sniffed {
+                    Sniffed::Http(r) => Some((dial_host, dial_port, r.url.clone())),
+                    _ => None,
+                },
+                rule_url: None,
+            });
         };
         let mut d = match sniffed {
             // `ruleOfUrl:userAgent:host:port:` — the head's url-tier consult.
@@ -523,6 +582,12 @@ impl<D: TunDevice> Tunnel<D> {
             ),
         };
         let mut rewrite = None;
+        let mut rule_url = None;
+        // `stream.url` post-consult — the rewrite url replaces the head's
+        let mut stream_url = match sniffed {
+            Sniffed::Http(r) => Some(r.url.clone()),
+            _ => None,
+        };
         if let Sniffed::Http(r) = sniffed {
             // `isRedirect` — `parseRequestWithData:`'s redirect arm calls
             // `redirect:` with the result's url; the client answers a
@@ -555,6 +620,8 @@ impl<D: TunDevice> Tunnel<D> {
                     }
                     dial_port = p;
                     rewrite = Some((h.map(String::into_bytes), tail.map(String::into_bytes)));
+                    rule_url = Some(u.clone());
+                    stream_url = Some(u);
                 }
             }
         }
@@ -563,11 +630,17 @@ impl<D: TunDevice> Tunnel<D> {
             meta_domain,
             meta_ip,
             &vpn_host,
-            dial_host,
+            dial_host.clone(),
             dial_port,
             dst,
         )
-        .map(|(t, c)| (t, c, rewrite))
+        .map(|(target, carrier)| ResolveOut {
+            target,
+            carrier,
+            rewrite,
+            endpoint: stream_url.map(|u| (dial_host, dial_port, u)),
+            rule_url,
+        })
     }
 
     /// The shared consult tail: `asyncMatchRuleWithResult:`'s logical
@@ -807,6 +880,12 @@ impl<D: TunDevice> Tunnel<D> {
             }
         }
 
+        // Pipeline re-consults parked during the flow pass — they dial
+        // and re-write, which need the whole `self` back.
+        for w in std::mem::take(&mut self.consults) {
+            worked |= self.service_pipe_consult(w);
+        }
+
         // The UDP side every pass: a flow's reply arrives when its upstream decides to
         // send it, which is not when the client next sends something, so waiting for
         // ingress to service it would put the client's answer behind its own next query.
@@ -817,6 +896,154 @@ impl<D: TunDevice> Tunnel<D> {
             self.net.flush_claim();
         }
         worked
+    }
+
+    /// `parsePipelineRequestWithData:`'s result half — `:result:` and
+    /// `:result:pipeline:` in one. `Same` reuses the stored result:
+    /// transform the head (the stored rule url's `(host,path)`, or
+    /// nil-nil hop clean) and forward on the same socket. `Url` and
+    /// `Move` re-consult; `sameWithResult:` (`Arc` identity against the
+    /// bound backend) keeps the socket, a moved endpoint or new backend
+    /// closes it — `backendCloseSocket` + `discardPendingSocketWrites`
+    /// — prepends the hop-cleaned head, and `scriptRequestWithResult:`
+    /// re-dials.
+    fn service_pipe_consult(&mut self, w: PipeWork) -> bool {
+        let Some(i) = self.flows.iter().position(|f| f.handle == w.handle) else {
+            return false;
+        };
+        let host = w
+            .meta
+            .host
+            .clone()
+            .unwrap_or_else(|| self.flows[i].dst.to_string());
+        let gate = self.flows[i]
+            .pipe
+            .as_ref()
+            .map(|p| p.reuse(&w.meta.url, &host, w.meta.port))
+            .unwrap_or(crate::tcp_sniff::PipeReuse::Url);
+
+        // The emit halves, shared by every non-refusal arm: the
+        // transformed head ahead of the chunk tail.
+        let emit = |spec: Option<RewriteSpec>, head: &[u8], rest: &[u8]| -> Vec<u8> {
+            let (h, p) = spec.unwrap_or((None, None));
+            let mut v = crate::tcp_sniff::rewrite_head(head, h.as_deref(), p.as_deref());
+            v.extend_from_slice(rest);
+            v
+        };
+
+        if gate == crate::tcp_sniff::PipeReuse::Same {
+            // `lastResult` applies — no new consult. A stored rule url
+            // re-derives the (host, path) rewrite; without one the head
+            // just takes the hop cleanup.
+            let spec = self.flows[i]
+                .pipe
+                .as_ref()
+                .and_then(|p| p.rule_url().map(|u| u.to_string()))
+                .map(|u| {
+                    let (h, t, _) = crate::tcp_sniff::rewrite_target(&u, None);
+                    (h.map(String::into_bytes), t.map(String::into_bytes))
+                });
+            let bytes = emit(spec, &w.head, &w.rest);
+            let pool = Arc::clone(self.net.pool());
+            return Self::pipe_write(&mut self.flows[i], &pool, bytes);
+        }
+
+        // `asyncMatchRuleWithBlock:` — a fresh url-tier consult.
+        let sniffed = Sniffed::Http(w.meta.clone());
+        let f = &self.flows[i];
+        let (dst, pool_domain, port) = (f.dst, f.pool_domain.clone(), w.meta.port);
+        match self.resolve_target(dst, pool_domain, port, &sniffed) {
+            Ok(out) => {
+                let (ok, fail) = {
+                    let f = &mut self.flows[i];
+                    let bytes = emit(out.rewrite.clone(), &w.head, &w.rest);
+                    let redial = gate == crate::tcp_sniff::PipeReuse::Move
+                        || !Arc::ptr_eq(&out.carrier, &f.carrier);
+                    let mut fail = None;
+                    let ok = if redial {
+                        // `backendCloseSocket:` — the retained write tail
+                        // invalidates with the old remote.
+                        f.fsm.discard_pending_socket_writes();
+                        match out.carrier.dial(&out.target) {
+                            Ok(remote) => {
+                                let _ = remote.set_nonblocking(true);
+                                f.remote = remote;
+                                f.carrier = Arc::clone(&out.carrier);
+                                Self::pipe_write(f, &Arc::clone(self.net.pool()), bytes)
+                            }
+                            Err(e) => {
+                                f.done = true;
+                                fail = Some(format!("{} could not be reached: {e}", out.target));
+                                false
+                            }
+                        }
+                    } else {
+                        Self::pipe_write(f, &Arc::clone(self.net.pool()), bytes)
+                    };
+                    // the endpoint snapshot tracks the post-consult values
+                    if let (Some(pipe), Some((h, p, u))) = (f.pipe.as_mut(), out.endpoint.as_ref())
+                    {
+                        pipe.commit_endpoint(h, *p, u);
+                        pipe.set_result(
+                            Arc::as_ptr(&out.carrier) as *const () as usize as u64,
+                            out.rule_url.clone(),
+                        );
+                    }
+                    (ok, fail)
+                };
+                if let Some(m) = fail {
+                    self.refuse(m);
+                }
+                ok
+            }
+            Err(r) => self.pipe_refusal(&w, i, r),
+        }
+    }
+
+    /// Write emit bytes through the fsm (its pending tail keeps order) —
+    /// a dry pool falls back to `held`, which drains first next pass.
+    fn pipe_write(f: &mut Flow, pool: &Arc<crate::buf::Pool>, bytes: Vec<u8>) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        match Buf::copy_from(pool, &bytes, true) {
+            Some(b) => matches!(f.fsm.write_to_remote(&b, &mut *f.remote), Ok(_)),
+            None => {
+                f.held.extend_from_slice(&bytes);
+                true
+            }
+        }
+    }
+
+    /// A refused pipeline consult — `rejectWithResult:`'s live-flow
+    /// half: typed payload then close, or the `0x4000` swallow.
+    fn pipe_refusal(&mut self, w: &PipeWork, i: usize, r: Refusal) -> bool {
+        let (data, swallow) = match r {
+            Refusal::Reject(d) => {
+                self.refuse("the pipeline rule says REJECT".to_string());
+                match crate::reject::reject_data(d.name.as_deref(), d.value, true) {
+                    Some(data) => (data, false),
+                    None => (Vec::new(), true),
+                }
+            }
+            Refusal::Redirect(url) => {
+                self.refuse(format!("the pipeline url rule redirects to {url}"));
+                let get_or_head = w.meta.method == "GET" || w.meta.method == "HEAD";
+                (crate::reject::redirect_response(&url, get_or_head), false)
+            }
+            Refusal::Reason(why) => {
+                self.refuse(why.to_string());
+                (Vec::new(), false)
+            }
+        };
+        let f = &mut self.flows[i];
+        if swallow {
+            f.swallow = true;
+        } else {
+            f.to_client.extend_from_slice(&data);
+            f.remote_eof = true; // drains, then `done` closes the socket
+        }
+        true
     }
 
     /// Take the established connection and start the deferred consult:
@@ -877,7 +1104,12 @@ impl<D: TunDevice> Tunnel<D> {
     /// Move bytes for one flow. Returns whether it made progress.
     fn service(&mut self, i: usize) -> bool {
         // Destructured so the stack and this flow are borrowed separately.
-        let Tunnel { net, flows, .. } = self;
+        let Tunnel {
+            net,
+            flows,
+            consults,
+            ..
+        } = self;
         // Taken before the socket borrows the stack, so a flow can still reach
         // the pool for a fresh block.
         let pool = Arc::clone(net.pool());
@@ -900,6 +1132,12 @@ impl<D: TunDevice> Tunnel<D> {
                 }
                 Ok(n) => {
                     f.to_client.truncate(start + n);
+                    // `writeLocalWithEarlyData:` — every remote->client
+                    // write re-arms the pipeline cycle (0x8|0x40 plus the
+                    // `updateRequestInfo` endpoint snapshot)
+                    if let Some(pipe) = f.pipe.as_mut() {
+                        pipe.feed_resp(&f.to_client[start..start + n]);
+                    }
                     moved = true;
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1002,10 +1240,54 @@ impl<D: TunDevice> Tunnel<D> {
                 match read {
                     Ok(Some(n)) => {
                         f.rx.set_len(n);
-                        match f.fsm.write_to_remote(&f.rx, &mut *f.remote) {
-                            Ok(Some(_)) => moved = true,
-                            Ok(None) => f.rx_holds = true,
-                            Err(_) => f.done = true,
+                        // `processPipelineLocalData:` — an armed HTTP pipe
+                        // owns the chunk: Pass emits the pendingData
+                        // merge, Hold absorbs into it, Consult parks the
+                        // re-match until the flow pass ends.
+                        enum Emit {
+                            Raw,
+                            Merge(Vec<u8>),
+                            Absorbed,
+                        }
+                        let emit = if f.swallow {
+                            Emit::Absorbed
+                        } else if let Some(pipe) = f.pipe.as_mut() {
+                            match pipe.feed_req(f.rx.as_slice()) {
+                                crate::tcp_sniff::PipeAct::Hold => Emit::Absorbed,
+                                crate::tcp_sniff::PipeAct::Pass if pipe.held_len() == 0 => {
+                                    Emit::Raw
+                                }
+                                crate::tcp_sniff::PipeAct::Pass => {
+                                    Emit::Merge(pipe.pass_bytes(f.rx.as_slice()))
+                                }
+                                crate::tcp_sniff::PipeAct::Consult => {
+                                    consults.push(PipeWork {
+                                        handle: f.handle,
+                                        meta: pipe.meta.take().unwrap(),
+                                        head: std::mem::take(&mut pipe.head),
+                                        rest: std::mem::take(&mut pipe.rest),
+                                    });
+                                    Emit::Absorbed
+                                }
+                            }
+                        } else {
+                            Emit::Raw
+                        };
+                        match emit {
+                            Emit::Raw => match f.fsm.write_to_remote(&f.rx, &mut *f.remote) {
+                                Ok(Some(_)) => moved = true,
+                                Ok(None) => f.rx_holds = true,
+                                Err(_) => f.done = true,
+                            },
+                            Emit::Merge(bytes) => {
+                                if let Some(b) = Buf::copy_from(&pool, &bytes, true) {
+                                    match f.fsm.write_to_remote(&b, &mut *f.remote) {
+                                        Ok(_) => moved = true,
+                                        Err(_) => f.done = true,
+                                    }
+                                }
+                            }
+                            Emit::Absorbed => moved = true,
                         }
                     }
                     Ok(None) => {}
@@ -1176,21 +1458,34 @@ impl<D: TunDevice> Tunnel<D> {
     /// into a relayed one, carrying `pending` into `held` so the sniffed
     /// bytes reach the peer verbatim and ahead of anything newer.
     fn promote_pending(&mut self, mut pf: PendingFlow, sniffed: Sniffed) {
-        let (target, carrier, rewrite) =
-            match self.resolve_target(pf.dst, pf.pool_domain.clone(), pf.port, &sniffed) {
-                Ok(t) => t,
-                Err(r) => {
-                    self.finish_refusal(pf, &sniffed, r);
-                    return;
-                }
-            };
+        let out = match self.resolve_target(pf.dst, pf.pool_domain.clone(), pf.port, &sniffed) {
+            Ok(t) => t,
+            Err(r) => {
+                self.finish_refusal(pf, &sniffed, r);
+                return;
+            }
+        };
         // `replaceRequestWithHost:path:hop:` runs over pendingData before
         // `processLocalData:` forwards it — the held bytes the peer sees
         // are the rewritten head, not the client's original.
-        if let Some((h, p)) = rewrite {
+        if let Some((h, p)) = out.rewrite {
             pf.pending = crate::tcp_sniff::rewrite_head(&pf.pending, h.as_deref(), p.as_deref());
         }
-        match carrier.dial(&target) {
+        // `flags |= 0x800000` — the resolved HTTP flow arms the pipeline
+        // tracker; the held bytes re-run through it so its head/body
+        // state starts exactly where the wire is (head-1 plus whatever
+        // partial pipelined head the client already sent).
+        let pipe = out.endpoint.map(|(h, p, u)| {
+            let mut pipe = crate::tcp_sniff::HttpPipe::new(pf.port);
+            pipe.seed_endpoint(&h, p, &u);
+            pipe.set_result(
+                Arc::as_ptr(&out.carrier) as *const () as usize as u64,
+                out.rule_url.clone(),
+            );
+            let _ = pipe.feed_req(&pf.pending);
+            pipe
+        });
+        match out.carrier.dial(&out.target) {
             Ok(remote) => {
                 let _ = remote.set_nonblocking(true);
                 if let Some(rx) = self.net.pool().get(true) {
@@ -1198,6 +1493,10 @@ impl<D: TunDevice> Tunnel<D> {
                         handle: pf.handle,
                         fsm: StreamFsm::new(),
                         remote,
+                        carrier: Arc::clone(&out.carrier),
+                        dst: pf.dst,
+                        port: pf.port,
+                        pool_domain: pf.pool_domain.clone(),
                         rx,
                         rx_holds: false,
                         held: pf.pending,
@@ -1207,6 +1506,8 @@ impl<D: TunDevice> Tunnel<D> {
                         remote_eof: false,
                         client_eof: pf.client_eof,
                         fin_sent: false,
+                        swallow: false,
+                        pipe,
                         done: false,
                     });
                     self.accepted += 1;
@@ -1215,7 +1516,7 @@ impl<D: TunDevice> Tunnel<D> {
             // A node we cannot reach is this flow's problem, not the tunnel's:
             // reset it so the client sees a refusal rather than a hang.
             Err(e) => {
-                self.refuse(format!("{target} could not be reached: {e}"));
+                self.refuse(format!("{} could not be reached: {e}", out.target));
                 self.net.tcp(pf.handle).abort();
             }
         }
@@ -3125,6 +3426,158 @@ mod tests {
             tunnel.refusals().iter().any(|r| r.contains("REJECT")),
             "{:?}",
             tunnel.refusals()
+        );
+    }
+
+    /// A keep-alive origin: each `\r\n\r\n`-terminated head gets a 200
+    /// with a two-byte body, and the connection stays open — the
+    /// response writes re-arm the pipeline cycle in the tunnel.
+    fn spawn_keepalive_origin() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind keepalive");
+        let port = l.local_addr().expect("keepalive addr").port();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { break };
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match s.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    buf.clear();
+                                    let _ = s.write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
+                                    );
+                                    let _ = s.flush();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// Collect client bytes until `want` responses have arrived or the
+    /// deadline hits.
+    fn pump_responses(
+        tunnel: &mut Tunnel<loopback::Endpoint>,
+        host: &mut Net<loopback::Endpoint>,
+        handle: smoltcp::iface::SocketHandle,
+        want: usize,
+    ) -> Vec<u8> {
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let responses = got
+                .windows(b"HTTP/1.1".len())
+                .filter(|w| *w == b"HTTP/1.1")
+                .count();
+            if responses >= want {
+                return got;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stalled with {} of {want} responses: refusals {:?}",
+                responses,
+                tunnel.refusals()
+            );
+            tunnel.poll();
+            host.poll();
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = host.tcp(handle).recv_slice(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `processPipelineLocalData:` — a head completing after a response
+    /// re-consults (`flags & 0x1048`); the same host and backend reuse
+    /// the socket, so one dial carries both heads.
+    #[test]
+    fn a_pipelined_head_reconsults_and_reuses_the_socket() {
+        let origin_port = spawn_keepalive_origin();
+        let dst: Ipv4Addr = "203.0.113.95".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) = rig("FINAL,PROXY", origin_port);
+        let a = host.connect(40014, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET /1 HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .expect("head1");
+        let _ = pump_responses(&mut tunnel, &mut host, a, 1);
+        host.tcp(a)
+            .send_slice(b"GET /2 HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .expect("head2");
+        let got = pump_responses(&mut tunnel, &mut host, a, 1);
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("a.test:{origin_port}")],
+            "one dial carried both requests: {:?}",
+            String::from_utf8_lossy(&got)
+        );
+    }
+
+    /// `parsePipelineRequestWithData:`'s moved-host arm — the endpoint
+    /// changed, so `backendCloseSocket` fires and the head re-dials on a
+    /// fresh connection while the client keeps its socket.
+    #[test]
+    fn a_pipelined_host_change_redials() {
+        let origin_port = spawn_keepalive_origin();
+        let dst: Ipv4Addr = "203.0.113.96".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) = rig("FINAL,PROXY", origin_port);
+        let a = host.connect(40015, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET /1 HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .expect("head1");
+        let _ = pump_responses(&mut tunnel, &mut host, a, 1);
+        host.tcp(a)
+            .send_slice(b"GET /2 HTTP/1.1\r\nHost: b.test\r\n\r\n")
+            .expect("head2");
+        let _ = pump_responses(&mut tunnel, &mut host, a, 1);
+        assert_eq!(
+            recorder.targets(),
+            vec![
+                format!("a.test:{origin_port}"),
+                format!("b.test:{origin_port}")
+            ],
+            "the moved head re-dialled: {:?}",
+            recorder.targets()
+        );
+    }
+
+    /// A refused pipeline consult writes the typed reject bytes to the
+    /// client and the flow ends — no second dial.
+    #[test]
+    fn a_pipelined_reject_answers_the_client() {
+        let origin_port = spawn_keepalive_origin();
+        let dst: Ipv4Addr = "203.0.113.97".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) =
+            rig("DOMAIN-SUFFIX,b.test,REJECT-IMG\nFINAL,PROXY", origin_port);
+        let a = host.connect(40016, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET /1 HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .expect("head1");
+        let _ = pump_responses(&mut tunnel, &mut host, a, 1);
+        host.tcp(a)
+            .send_slice(b"GET /2 HTTP/1.1\r\nHost: b.test\r\n\r\n")
+            .expect("head2");
+        let got = drive_recv(&mut tunnel, &mut host, a, 2000);
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("a.test:{origin_port}")],
+            "the refused head never dialled"
+        );
+        assert!(
+            got.windows(8).any(|w| w == b"HTTP/1.1"),
+            "the canned response reached the client: {:?}",
+            String::from_utf8_lossy(&got)
         );
     }
 }
