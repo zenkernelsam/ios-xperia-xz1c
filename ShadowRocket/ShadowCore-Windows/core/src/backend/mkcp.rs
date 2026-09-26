@@ -909,32 +909,50 @@ impl Conn {
         if self.is_terminating() {
             return Ok(data.len());
         }
-        let mut ok = true;
+        // `writeData:` partial-commits: a refused chunk leaves the earlier
+        // pushes queued — the caller pre-gates on `hasSendSpace` there, so
+        // a full window just drops the tail. As an `io::Write` the honest
+        // answer is the partial count (or WouldBlock when nothing fit).
         if data.len() <= self.mss {
-            if !data.is_empty() {
-                ok = self.push_payload(data, stream_id);
+            if !data.is_empty() && self.push_payload(data, stream_id) {
+                let now = self.elapsed();
+                self.send_flush(now)?;
+                return Ok(data.len());
             }
-        } else {
-            let mut off = 0;
-            while off < data.len() {
-                let n = (data.len() - off).min(self.mss);
-                off += n;
-                // Only the last chunk carries the streamId.
-                let id = if off >= data.len() { stream_id } else { 0 };
-                ok &= self.push_payload(&data[off - n..off], id);
+            if data.is_empty() {
+                let now = self.elapsed();
+                self.send_flush(now)?;
+                return Ok(0);
             }
-        }
-        if ok {
-            let now = self.elapsed();
-            self.send_flush(now)?;
-        } else {
-            // `write:` refuses once the sending window is full.
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "mkcp sending window full",
             ));
         }
-        Ok(data.len())
+        let mut off = 0usize;
+        while off < data.len() {
+            let n = (data.len() - off).min(self.mss);
+            off += n;
+            // Only the last chunk carries the streamId.
+            let id = if off >= data.len() { stream_id } else { 0 };
+            if !self.push_payload(&data[off - n..off], id) {
+                off -= n;
+                break;
+            }
+        }
+        // Binary skips the flush when any chunk was refused.
+        if off == data.len() {
+            let now = self.elapsed();
+            self.send_flush(now)?;
+        }
+        if off > 0 {
+            Ok(off)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "mkcp sending window full",
+            ))
+        }
     }
 
     /// `pushPayload:streamId:` — `!closed && window.len <= windowSize`.
@@ -1300,43 +1318,51 @@ impl Conn {
                     break;
                 }
             };
+            // `recv <= 0` ends the binary's drain loop — a zero-length
+            // datagram still decrements nothing and stops the walk.
             if n == 0 {
-                continue;
-            }
-            // `bytesAvailable` — the recv credit decrements per datagram and
-            // suspends the source at zero until a consumer read refills it.
-            if self.rx_credit < n {
                 break;
             }
-            self.rx_credit -= n;
+            // `bytesAvailable` — the credit decrements per arrived datagram
+            // and clamps at 0, which suspends the drain loop (queued
+            // datagrams wait for a consumer-read refill). The datagram is
+            // always processed — `doReadSegments` recv's first, then the
+            // `bytesAvailable == 0` check stops the loop *after* handling it.
+            let exhausted = self.rx_credit <= n;
+            self.rx_credit = self.rx_credit.saturating_sub(n);
             let mut dgram = buf[..n].to_vec();
             // `unserialize:` — strip the obfs prefix.
+            let mut body = None;
             if let Some(o) = &self.obfs {
                 let sz = o.size();
-                if dgram.len() <= sz {
-                    continue;
+                if dgram.len() > sz {
+                    dgram.drain(..sz);
+                    body = self.crypt.open(&dgram);
                 }
-                dgram.drain(..sz);
+            } else {
+                body = self.crypt.open(&dgram);
             }
-            let Some(body) = self.crypt.open(&dgram) else {
-                continue;
-            };
-            // Concat walk — `byteSize` steps until the buffer drains.
-            let mut segs = Vec::new();
-            let mut rest = body.as_slice();
-            while !rest.is_empty() {
-                match parse_seg(rest) {
-                    Some((conv, seg, sz)) => {
-                        if conv == self.conv {
-                            segs.push(seg);
+            if let Some(body) = body {
+                // Concat walk — `byteSize` steps until the buffer drains.
+                let mut segs = Vec::new();
+                let mut rest = body.as_slice();
+                while !rest.is_empty() {
+                    match parse_seg(rest) {
+                        Some((conv, seg, sz)) => {
+                            if conv == self.conv {
+                                segs.push(seg);
+                            }
+                            rest = &rest[sz..];
                         }
-                        rest = &rest[sz..];
+                        None => break,
                     }
-                    None => break,
+                }
+                if !segs.is_empty() {
+                    self.input_segments(segs)?;
                 }
             }
-            if !segs.is_empty() {
-                self.input_segments(segs)?;
+            if exhausted {
+                break;
             }
         }
         Ok(())
@@ -1368,6 +1394,7 @@ pub(crate) fn connect(addr: std::net::SocketAddr, cfg: Cfg) -> io::Result<Mkcp> 
     let obfs = Obfs::new(&cfg.obfs_name, cfg.domain.as_deref());
     let overhead = crypt.overhead() + obfs.as_ref().map_or(0, |o| o.size());
     let mss = (cfg.mtu as usize).saturating_sub(overhead + 18);
+    let udp_poll = udp.try_clone()?;
     let inner = Arc::new(Mutex::new(Conn {
         udp,
         conv: rand_u32() as u16, // `arc4random_uniform(0xFFFF)`
@@ -1411,8 +1438,11 @@ pub(crate) fn connect(addr: std::net::SocketAddr, cfg: Cfg) -> io::Result<Mkcp> 
         obfs,
     }));
 
-    // `setupDataTimer` — a tti-periodic `doFlush`; the timer also pumps the
-    // socket so acks flow when no consumer is currently reading.
+    // `setupDataTimer` + the read source in one loop: the binary's source
+    // refires per queued datagram (credit-exhaustion only throttles the
+    // drain, `resumeSource` re-arms it), so the tick parks on the socket
+    // with the tti as its timeout — inbound wakes immediately, the cadence
+    // still drives `doFlush`.
     let tti = {
         let c = inner.lock().expect("mkcp conn");
         c.cfg.tti
@@ -1421,21 +1451,28 @@ pub(crate) fn connect(addr: std::net::SocketAddr, cfg: Cfg) -> io::Result<Mkcp> 
     std::thread::Builder::new()
         .name("mkcp-tick".into())
         .spawn(move || {
-            let mut next = Instant::now() + Duration::from_millis(tti as u64);
+            let sock = crate::poller::socket(&udp_poll);
+            let tti_d = Duration::from_millis(tti as u64);
+            let mut next = Instant::now() + tti_d;
             while let Some(inner) = weak.upgrade() {
+                let wait = next
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32;
+                let mut fds = [crate::poller::PollFd::new(sock, crate::poller::POLLIN)];
+                let _ = crate::poller::poll(&mut fds, wait);
                 let now = Instant::now();
-                if next > now {
-                    std::thread::sleep(next - now);
-                }
-                next += Duration::from_millis(tti as u64);
                 let mut c = inner.lock().expect("mkcp conn");
                 if c.state == 6 {
                     break;
                 }
                 let _ = c.pump();
-                let _ = c.do_flush();
-                // The idle-error path sets `dead` and hops 0→1; state 5
-                // terminates the loop naturally on the next upgrade.
+                if now >= next {
+                    next = now + tti_d;
+                    let _ = c.do_flush();
+                    // The idle-error path sets `dead` and hops 0→1; state 5
+                    // terminates the loop naturally on the next upgrade.
+                }
             }
         })
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("mkcp tick: {e}")))?;
@@ -1800,6 +1837,29 @@ mod tests {
         assert!(a.sw.win.q.len() as u32 > a.sw.win_size);
     }
 
+    /// A mid-write window-full reports the committed prefix (partial
+    /// `io::Write` semantics) — the `writeData:` block partial-commits the
+    /// same way. Reporting `WouldBlock` after committing would make the
+    /// caller resend the prefix under fresh sns = duplicate delivery.
+    #[test]
+    fn a_partial_window_write_reports_the_committed_prefix() {
+        let (mut a, _b) = pair();
+        a.sw.win_size = 2;
+        // `len > win_size` refuses: at len 2 the first mss chunk still
+        // fits (→3) but the second is refused — a one-chunk commit.
+        a.write_data(b"f", 0).unwrap();
+        a.write_data(b"f", 0).unwrap();
+        let buf = vec![0x5A; a.mss + 8];
+        let n = a.write_data(&buf, 0).unwrap();
+        assert_eq!(n, a.mss, "only the first chunk committed");
+        assert_eq!(a.sw.win.q.len(), 3);
+        // Retrying the *tail* must not requeue the committed prefix.
+        a.sw.win_size = 64;
+        a.write_data(&buf[n..], 0).unwrap();
+        let queued: usize = a.sw.win.q.iter().map(|s| s.data.len()).sum();
+        assert_eq!(queued, 2 + buf.len(), "no duplicated prefix bytes");
+    }
+
     /// Data with `opt&1` while active drives state 0→2 (peer closed →
     /// closeWrite, `peer closed` dead error).
     #[test]
@@ -1814,6 +1874,135 @@ mod tests {
         });
         b.input_segments(vec![seg]).unwrap();
         assert_eq!(b.state, 2);
+    }
+
+    /// Loopback throughput of the real `connect()` wiring — tick thread,
+    /// crypt, window plumbing — against a raw peer `Conn` that adopts the
+    /// client's conv (the binary's passive side does the same) and echoes
+    /// until the full volume crosses back. `cargo test --release --
+    /// --ignored perf_loopback`.
+    #[test]
+    #[ignore = "perf: run with --release --ignored"]
+    fn perf_loopback_throughput() {
+        const TOTAL: usize = 8 * 1024 * 1024;
+        let srv_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = srv_udp.local_addr().unwrap();
+        let mut s = connect(srv_addr, Cfg::default()).unwrap().stream();
+        let conv = {
+            let c = s.inner.lock().unwrap();
+            srv_udp.connect(c.udp.local_addr().unwrap()).unwrap();
+            c.conv
+        };
+        // The echo conn must keep its socket alive until the client has
+        // *received* the whole volume — exiting at `echoed == TOTAL` drops
+        // the port and the client's draining ACKs hit ICMP 10054.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done2 = Arc::clone(&done);
+        let echo = std::thread::spawn(move || {
+            let mut c = test_conn(srv_udp, conv);
+            let mut echoed = 0usize;
+            let mut spins = 0u32;
+            while !done2.load(std::sync::atomic::Ordering::Relaxed) {
+                if (spins > 2000 || c.dead.is_some())
+                    && !done2.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    panic!(
+                        "echo stalled: echoed={echoed} state={} dead={:?} swq={} rx={} fu={} rn={}",
+                        c.state,
+                        c.dead,
+                        c.sw.win.q.len(),
+                        c.rx.len(),
+                        c.sw.first_unack,
+                        c.sw.remote_next
+                    );
+                }
+                // The raw peer has no consumer `read` draining `rx` on a
+                // schedule — hold the recv credit open like a consumer that
+                // drains continuously (matches the binary's refire-per-
+                // datagram semantics under credit exhaustion).
+                c.rx_credit = c.cfg.read_buf as usize;
+                let _ = c.pump();
+                if c.rx.is_empty() {
+                    spins += 1;
+                    std::thread::sleep(Duration::from_millis(2));
+                    let _ = c.do_flush();
+                    continue;
+                }
+                let chunk: Vec<u8> = c.rx.iter().copied().collect();
+                c.rx.clear();
+                // The drain refills `bytesAvailable` like `MkcpStream::read`
+                // — without it `pump` suspends at zero credit.
+                c.rx_credit = (c.rx_credit + chunk.len()).min(c.cfg.read_buf as usize);
+                echoed += chunk.len();
+                // A full send window refuses mid-chunk — `write_data`
+                // returns the committed prefix, so only the tail retries
+                // (PacketTunnel's caller pre-gates on `hasSendSpace`).
+                let mut sent = 0usize;
+                while sent < chunk.len() {
+                    match c.write_data(&chunk[sent..], 0) {
+                        Ok(n) => sent += n,
+                        Err(_) => {
+                            let _ = c.pump();
+                            let _ = c.do_flush();
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                }
+                let _ = c.do_flush();
+            }
+        });
+
+        let start = Instant::now();
+        let chunk = vec![0xAB; 64 * 1024];
+        let mut off = 0;
+        // `write:` refuses while the send window is full — the caller waits
+        // for `hasSendSpace` (acks + flush) and retries.
+        while off < TOTAL {
+            match s.write(&chunk[..(TOTAL - off).min(chunk.len())]) {
+                Ok(n) => off += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let _ = s.flush();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => {
+                    let c = s.inner.lock().unwrap();
+                    panic!(
+                        "write: {e} — off={off} state={} dead={:?} swq={} fu={} rn={} rnext={} rx={} acks={}",
+                        c.state,
+                        c.dead,
+                        c.sw.win.q.len(),
+                        c.sw.first_unack,
+                        c.sw.remote_next,
+                        c.rw.next,
+                        c.rx.len(),
+                        c.rw.acks.nums.len()
+                    );
+                }
+            }
+        }
+        s.flush().unwrap();
+        let mut got = 0usize;
+        let mut buf = [0u8; 64 * 1024];
+        while got < TOTAL {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let secs = start.elapsed().as_secs_f64();
+        echo.join().unwrap();
+        assert_eq!(got, TOTAL);
+        eprintln!(
+            "mkcp loopback: {:.1} MiB in {:.2}s = {:.1} MiB/s",
+            TOTAL as f64 / 1048576.0,
+            secs,
+            TOTAL as f64 / 1048576.0 / secs
+        );
     }
 
     /// Live probe against a real peer: `SHADOWCORE_MKCP_PROBE=host:port`
