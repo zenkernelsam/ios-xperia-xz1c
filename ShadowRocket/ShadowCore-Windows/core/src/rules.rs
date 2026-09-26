@@ -796,15 +796,17 @@ impl RegexRule {
         })
     }
 
-    /// `replaceMatchesWithString:macthed:` — match-only for url-regex rules;
-    /// the global-substitution loop with `$d` backreferences for rewrites.
-    /// Returns the rewritten text on a match, `None` on no match.
-    fn replace_matches(&self, input: &str) -> Option<String> {
+    /// `replaceMatchesWithString:macthed:` — returns `(matched, url)`.
+    /// For a non-rewrite rule a match sets `*macthed` and returns nil —
+    /// `Some(None)` here; the input lands on `rule.url`, not the result.
+    /// For a rewrite (302/307/HEADER) the `$d`-substitution loop's output
+    /// is the url — possibly empty for a `_`/`-` replacement.
+    fn replace_matches(&self, input: &str) -> Option<Option<String>> {
         if input.is_empty() {
             return None;
         }
         if !self.is_rewrite {
-            return self.re.is_match(input).then(|| input.to_string());
+            return self.re.is_match(input).then_some(None);
         }
         let mut out = String::new();
         let mut cursor = 0usize;
@@ -840,7 +842,7 @@ impl RegexRule {
             return None;
         }
         out.push_str(&input[cursor..]);
-        Some(out)
+        Some(Some(out))
     }
 }
 
@@ -2960,7 +2962,9 @@ impl Rules {
                         d
                     }
                 };
-                d.url = Some(rewritten);
+                // `[v9 setUrl:v18]` — nil for a non-rewrite match, the
+                // substituted string (possibly empty) for a rewrite.
+                d.url = rewritten;
                 if rr.policy == "HEADER" {
                     d.result = routing.map(Box::new);
                 }
@@ -4557,13 +4561,15 @@ mod tests {
 
     #[test]
     fn url_regex_dash_is_type_a_and_match_only() {
-        // replacement "-": a non-rewrite rule — URL-REGEX, type 0xA, and the
-        // "rewritten" url is the input unchanged.
+        // replacement "-": a non-rewrite rule — URL-REGEX, type 0xA, and
+        // `replaceMatchesWithString:` answers nil + matched: the result's
+        // url is nil (the matched input lands on the RULE's `url` field,
+        // which is logging surface this port doesn't carry).
         let rules = load("[URL Rewrite]\n^https?://ads\\. - REJECT\nFINAL,DIRECT").unwrap();
         let d = rules.rule_of_url("http://ads.example.com/", None).unwrap();
         assert_eq!(d.rule_type(), 0xA);
         assert!(d.is_reject());
-        assert_eq!(d.url.as_deref(), Some("http://ads.example.com/"));
+        assert!(d.url.is_none());
         assert!(!d.is_redirect() && !d.is_header());
     }
 

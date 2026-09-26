@@ -134,6 +134,11 @@ enum Refusal {
     Reason(&'static str),
 }
 
+/// `rewriteRequestWithUrl:`'s byte-level spec — (host-when-changed,
+/// path tail) — applied to the pending head by
+/// `tcp_sniff::rewrite_head` before it forwards.
+type RewriteSpec = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// The terminal state a refused consult leaves a pending flow in —
 /// `rejectWithResult:`'s two outcomes once no remote ever dialed.
 enum PendingEnd {
@@ -432,7 +437,7 @@ impl<D: TunDevice> Tunnel<D> {
         pool_domain: Option<String>,
         port: u16,
         sniffed: &Sniffed,
-    ) -> Result<(String, Arc<dyn Backend>), Refusal> {
+    ) -> Result<(String, Arc<dyn Backend>, Option<RewriteSpec>), Refusal> {
         let dst_s = dst.to_string();
         // A v6 literal's dial form is bracketed so the port can't be
         // read as part of the address; the pool only names v4 members.
@@ -443,7 +448,7 @@ impl<D: TunDevice> Tunnel<D> {
         let pool_named = pool_domain.is_some();
         // The sniffed result fixes the dial host/port and the rule-surface
         // inputs first; the consult itself happens only under rules.
-        let (dial_host, dial_port, vpn_host, meta_domain, meta_ip) = match sniffed {
+        let (mut dial_host, mut dial_port, vpn_host, meta_domain, meta_ip) = match sniffed {
             Sniffed::Http(r) => {
                 // `finalHost`: `host` wins when a head produced one (the
                 // `isAliasName` arm); the pool name stands otherwise.
@@ -494,6 +499,7 @@ impl<D: TunDevice> Tunnel<D> {
             return Ok((
                 format!("{dial_host}:{dial_port}"),
                 Arc::clone(&self.backend),
+                None,
             ));
         };
         let mut d = match sniffed {
@@ -516,20 +522,40 @@ impl<D: TunDevice> Tunnel<D> {
                 port,
             ),
         };
-        if let Sniffed::Http(_) = sniffed {
-            // A HEADER answer wraps the routing decision it carries —
-            // the rewrite half is the scripting engine's, the route is
-            // what reaches the dial.
-            if d.is_header() {
-                if let Some(inner) = d.result.take() {
-                    d = *inner;
-                }
-            }
+        let mut rewrite = None;
+        if let Sniffed::Http(r) = sniffed {
             // `isRedirect` — `parseRequestWithData:`'s redirect arm calls
             // `redirect:` with the result's url; the client answers a
             // canned 302/307 rather than any dial.
             if d.is_redirect() {
-                return Err(Refusal::Redirect(d.url.clone().unwrap_or_default()));
+                return Err(Refusal::Redirect(d.url.take().unwrap_or_default()));
+            }
+            // The url a rewrite result carries rides the outer decision —
+            // for a HEADER answer that is the rewrite half's, while the
+            // routing half it wraps still settles the route.
+            let mut rewrite_url = d.url.take();
+            if d.is_header() {
+                if let Some(inner) = d.result.take() {
+                    d = *inner;
+                }
+                if rewrite_url.is_none() {
+                    rewrite_url = d.url.take();
+                }
+            }
+            // `rewriteRequestWithUrl:` — the non-redirect url arm. The
+            // binary's `isReject` check precedes it, so a reject never
+            // rewrites. The url's host re-points the dial (flag 0x8000),
+            // the port resets to the url's or 443/80 by `hasPrefix:` —
+            // and the pending head itself gets `rewrite_head`.
+            if !d.is_reject() {
+                if let Some(u) = rewrite_url {
+                    let (h, tail, p) = crate::tcp_sniff::rewrite_target(&u, r.host.as_deref());
+                    if let Some(h2) = &h {
+                        dial_host = h2.clone();
+                    }
+                    dial_port = p;
+                    rewrite = Some((h.map(String::into_bytes), tail.map(String::into_bytes)));
+                }
             }
         }
         self.settle_decision(
@@ -541,6 +567,7 @@ impl<D: TunDevice> Tunnel<D> {
             dial_port,
             dst,
         )
+        .map(|(t, c)| (t, c, rewrite))
     }
 
     /// The shared consult tail: `asyncMatchRuleWithResult:`'s logical
@@ -1148,15 +1175,21 @@ impl<D: TunDevice> Tunnel<D> {
     /// The resolved consult: dial the far side and turn the pending flow
     /// into a relayed one, carrying `pending` into `held` so the sniffed
     /// bytes reach the peer verbatim and ahead of anything newer.
-    fn promote_pending(&mut self, pf: PendingFlow, sniffed: Sniffed) {
-        let (target, carrier) =
+    fn promote_pending(&mut self, mut pf: PendingFlow, sniffed: Sniffed) {
+        let (target, carrier, rewrite) =
             match self.resolve_target(pf.dst, pf.pool_domain.clone(), pf.port, &sniffed) {
-                Ok(pair) => pair,
+                Ok(t) => t,
                 Err(r) => {
                     self.finish_refusal(pf, &sniffed, r);
                     return;
                 }
             };
+        // `replaceRequestWithHost:path:hop:` runs over pendingData before
+        // `processLocalData:` forwards it — the held bytes the peer sees
+        // are the rewritten head, not the client's original.
+        if let Some((h, p)) = rewrite {
+            pf.pending = crate::tcp_sniff::rewrite_head(&pf.pending, h.as_deref(), p.as_deref());
+        }
         match carrier.dial(&target) {
             Ok(remote) => {
                 let _ = remote.set_nonblocking(true);
@@ -2918,7 +2951,7 @@ mod tests {
         let (_origin, origin_port) = spawn_origin("SHADOWCORE_REDIR");
         let dst: Ipv4Addr = "203.0.113.95".parse().expect("an address");
         let (mut tunnel, mut host, recorder) = rig(
-            "[URL Rewrite]\n^http://rd\\.test.* http://cdn.test/p 302\nFINAL,PROXY",
+            "[URL Rewrite]\n^http://rd\\.test.* http://cdn.test/p 302\n[Rule]\nFINAL,PROXY",
             origin_port,
         );
         let a = host.connect(40014, SocketAddr::from((dst, origin_port)));
@@ -2938,6 +2971,133 @@ mod tests {
         );
         assert!(text.contains("Content-Length: 1"), "{text:?}");
         assert!(recorder.targets().is_empty(), "redirects never dial");
+    }
+
+    /// `rewriteRequestWithUrl:` — a non-302 `[URL Rewrite]` match: the
+    /// pending head is rewritten before forwarding (path replaced, Host
+    /// re-pointed), and the dial lands on the rewrite's host:port — the
+    /// flag-0x8000 hop to a different origin entirely. The echo origin
+    /// returns the request bytes it got, so the rewrite itself is on
+    /// the wire.
+    #[test]
+    fn a_url_rewrite_rule_rewrites_and_repoints_the_dial() {
+        // An origin that answers with the request bytes it received.
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind origin");
+        let origin_port = l.local_addr().expect("origin addr").port();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { break };
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    // Read until the head terminator arrives.
+                    for _ in 0..64 {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = s.write_all(&buf);
+                    let _ = s.flush();
+                });
+            }
+        });
+        let dst: Ipv4Addr = "203.0.113.96".parse().expect("an address");
+        // HEADER is the one non-redirect `isRewrite` policy — the
+        // substitution's url lands on the result and drives the byte
+        // rewrite; routing still comes from the wrapped inner decision.
+        let (mut tunnel, mut host, recorder) = rig(
+            &format!(
+                "[URL Rewrite]\n^http://old\\.test.* http://rw.test:{origin_port}/new HEADER\n[Rule]\nFINAL,PROXY"
+            ),
+            origin_port,
+        );
+        let a = host.connect(40015, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET /old HTTP/1.1\r\nHost: old.test\r\nConnection: keep-alive\r\n\r\n")
+            .expect("send");
+        let received = drive_recv(&mut tunnel, &mut host, a, 4000);
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("rw.test:{origin_port}")],
+            "the rewrite's host:port is what the backend dialled: {:?}",
+            recorder.targets()
+        );
+        let echoed = String::from_utf8_lossy(&received);
+        assert!(
+            echoed.starts_with("GET /new HTTP/1.1"),
+            "the path tail replaced the target: {echoed:?}"
+        );
+        assert!(
+            echoed.contains("Host: rw.test\r\n"),
+            "the changed host rewrote the Host header: {echoed:?}"
+        );
+        // `/old` is origin-form → `skip` — the Connection/Upgrade family
+        // survives; only the ungated proxy-* names would still die.
+        assert!(
+            echoed.contains("Connection: keep-alive"),
+            "skip keeps the hop line on an origin-form head: {echoed:?}"
+        );
+    }
+
+    /// The same rule on an absolute-form target: skip stays off, so the
+    /// hop headers die on the wire — plus the target normalization is
+    /// the ctx.url replace, not the urlparse arm.
+    #[test]
+    fn a_url_rewrite_on_absolute_form_strips_hop_headers() {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind origin");
+        let origin_port = l.local_addr().expect("origin addr").port();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { break };
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    for _ in 0..64 {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = s.write_all(&buf);
+                    let _ = s.flush();
+                });
+            }
+        });
+        let dst: Ipv4Addr = "203.0.113.97".parse().expect("an address");
+        let (mut tunnel, mut host, _recorder) = rig(
+            &format!(
+                "[URL Rewrite]\n^http://old\\.test.* http://rw.test:{origin_port}/new HEADER\n[Rule]\nFINAL,PROXY"
+            ),
+            origin_port,
+        );
+        let a = host.connect(40016, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET http://old.test/old HTTP/1.1\r\nHost: old.test\r\nConnection: keep-alive\r\nTE: trailers\r\n\r\n")
+            .expect("send");
+        let received = drive_recv(&mut tunnel, &mut host, a, 4000);
+        let echoed = String::from_utf8_lossy(&received);
+        assert!(
+            echoed.starts_with("GET /new HTTP/1.1"),
+            "ctx.url replaced the whole target span: {echoed:?}"
+        );
+        assert!(echoed.contains("Host: rw.test\r\n"), "{echoed:?}");
+        assert!(
+            !echoed.contains("Connection:") && !echoed.contains("TE:"),
+            "no skip on an absolute target — the hop lines died: {echoed:?}"
+        );
     }
 
     /// REJECT on a flow that never produced an HTTP head — the SNI arm —

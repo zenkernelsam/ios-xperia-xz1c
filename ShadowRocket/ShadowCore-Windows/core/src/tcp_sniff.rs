@@ -1527,6 +1527,387 @@ impl HttpSniffer {
 }
 
 // ---------------------------------------------------------------------------
+// DLWHTTPParserContext — rewriteRequestWithHost:path:hop:
+// ---------------------------------------------------------------------------
+//
+// `-[DLWScriptStream rewriteRequestWithUrl:block:]` (0x10011ab00) parses
+// the result's url: host field → the block's host arg (nil when it
+// case-insensitively equals stream.host), path-off → the path tail, port
+// field or 443/80 by an `https` prefix. The block calls
+// `replaceRequestWithHost:path:hop:` on `pendingData`, which runs a
+// second llhttp pass (`unk_100718D28`) collecting `DLWDataModification`s
+// and applies them in reverse:
+//
+//   on_protocol: scheme "RTSP" (4 chars) → skip=1 (hop deletes off), and
+//                clears pending mods when no rewrite url was handed in.
+//   on_url     : target[0]=='/' → skip=1. ctx.url set → replace the whole
+//                target span with it. Else urlparse the target: path bit
+//                → delete scheme+authority (keep "/path..."); host bit →
+//                replace [0, host_end-1) with "/" (bug-for-bug: the last
+//                authority char survives); port bit → same on the port
+//                field's end.
+//   on_header_field : name-length+strncasecmp token table.
+//   on_header_value : token 0 (host) → replace the value with ctx.host
+//                when different; tokens {connection,upgrade} → delete-mod
+//                flagged preserveForUpgrade; {keep-alive,te,trailer} →
+//                delete-mod unflagged; the rest are left alone.
+//   apply      : mods spliced right-to-left; preserve-flagged mods are
+//                skipped when the request is an upgrade && method !=
+//                CONNECT — a websocket handshake keeps Connection/Upgrade.
+//
+// The delete-mod's range (sub_10001DC10) covers name..value-end extended
+// backward over the preceding line's CRLF and whitespace runes — the
+// whole header line vanishes, head terminator intact.
+
+/// The header-name tokens the rewrite pass recognizes (sub_10001D6B0).
+fn header_token(name: &[u8]) -> u8 {
+    match name.len() {
+        4 if name.eq_ignore_ascii_case(b"host") => 0,
+        10 if name.eq_ignore_ascii_case(b"connection") => 1,
+        10 if name.eq_ignore_ascii_case(b"keep-alive") => 2,
+        18 if name.eq_ignore_ascii_case(b"proxy-authenticate") => 3,
+        19 if name.eq_ignore_ascii_case(b"proxy-authorization") => 4,
+        16 if name.eq_ignore_ascii_case(b"proxy-connection") => 5,
+        2 if name.eq_ignore_ascii_case(b"te") => 6,
+        // `trailers` — the binary's 8-byte name ends 's'; a real
+        // `Trailer:` header misses the table entirely and survives.
+        8 if name.eq_ignore_ascii_case(b"trailers") => 7,
+        17 if name.eq_ignore_ascii_case(b"transfer-encoding") => 8,
+        7 if name.eq_ignore_ascii_case(b"upgrade") => 9,
+        22 if name.eq_ignore_ascii_case(b"x-surge-skip-scripting") => 10,
+        14 if name.eq_ignore_ascii_case(b"x-surge-policy") => 11,
+        _ => 12,
+    }
+}
+
+/// urlparse's field view — just what `rewriteRequestWithUrl:` and the
+/// on_url arm read: authority host/port spans + value, path span.
+/// Field offsets are relative to the url start, like the C's
+/// `field_data[i].off`.
+#[derive(Default)]
+struct UrlFields {
+    host: Option<(usize, usize)>,
+    port_span: Option<(usize, usize)>,
+    path: Option<(usize, usize)>,
+    port: u16,
+}
+
+/// `urlparse_parse_url` reduced to the fields the rewrite path touches.
+/// Scheme requires `://`; authority ends at '/', '?', '#' or the end;
+/// the port field's span + u16 value come off the last `:` outside
+/// brackets; the path runs to '?'/'#'.
+fn url_fields(u: &[u8]) -> UrlFields {
+    let mut f = UrlFields::default();
+    let mut i = 0usize;
+    // schema — the binary's charset is strictly `[A-Za-z]+` (the
+    // 0x3FFFFFF03FFFFFF bitmask has no digit/`+.-` bits) and `://` is
+    // mandatory; an alpha-start that fails either gate fails the parse
+    // entirely, leaving every field empty.
+    if u.first().is_some_and(|c| c.is_ascii_alphabetic()) {
+        let mut j = 1usize;
+        while j < u.len() && u[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        if j == u.len() || u[j] != b':' {
+            return f;
+        }
+        if j + 3 > u.len() || u[j + 1] != b'/' || u[j + 2] != b'/' {
+            return f;
+        }
+        i = j + 3;
+    }
+    // authority: to the first '/', '?' or '#'.
+    let astart = i;
+    while i < u.len() && !matches!(u[i], b'/' | b'?' | b'#') {
+        i += 1;
+    }
+    let authority = &u[astart..i];
+    if !authority.is_empty() {
+        // userinfo splits at the last '@'; then last '['/']'/':' inside
+        // the host:port part decide the bracket interior and the port
+        // field — same rules as splitNetLocation.
+        let hp_off = authority
+            .iter()
+            .rposition(|&c| c == b'@')
+            .map_or(0, |p| p + 1);
+        let hp = &authority[hp_off..];
+        let mut lbr = 0usize;
+        let mut rbr = 0usize;
+        let mut colon = 0usize;
+        for (k, &c) in hp.iter().enumerate() {
+            match c {
+                b'[' => lbr = k,
+                b']' => rbr = k,
+                b':' => colon = k,
+                _ => {}
+            }
+        }
+        let base = astart + hp_off;
+        f.host = Some(if colon > rbr {
+            f.port_span = Some((base + colon + 1, hp.len() - colon - 1));
+            f.port = int_value(std::str::from_utf8(&hp[colon + 1..]).unwrap_or(""))
+                .clamp(0, u16::MAX as i64) as u16;
+            if rbr > lbr {
+                (base + lbr + 1, rbr - lbr - 1)
+            } else {
+                (base, colon)
+            }
+        } else if rbr > lbr {
+            (base + lbr + 1, rbr - lbr - 1)
+        } else {
+            (base, hp.len())
+        });
+    }
+    if i < u.len() && u[i] == b'/' {
+        let s = i;
+        while i < u.len() && !matches!(u[i], b'?' | b'#') {
+            i += 1;
+        }
+        f.path = Some((s, i - s));
+    }
+    f
+}
+
+/// `rewriteRequestWithUrl:`'s decomposition of the rewrite url:
+/// (host-when-changed, path tail, port). `substringWithRange` over a
+/// failed parse yields `""` — the host arg is then the empty string,
+/// which still counts as "changed" and still empties the Host header
+/// value. The tail is `substringFromIndex(path.off)` — path.off is 0 on
+/// a path-less/failed parse, so the tail degenerates to the whole url.
+/// The port is the url's own else 443 under `hasPrefix:"https"`
+/// (case-sensitive), else 80.
+pub fn rewrite_target(url: &str, cur_host: Option<&str>) -> (Option<String>, Option<String>, u16) {
+    let f = url_fields(url.as_bytes());
+    let host = f
+        .host
+        .map_or(String::new(), |(o, l)| url[o..o + l].to_string());
+    let path_off = f.path.map_or(0usize, |(o, _)| o);
+    let tail = (url.len() > path_off).then(|| url[path_off..].to_string());
+    let port = if f.port != 0 {
+        f.port
+    } else if url.starts_with("https") {
+        443
+    } else {
+        80
+    };
+    // `caseInsensitiveCompare` — nil current host compares equal (0).
+    let changed = match cur_host {
+        Some(c) if !c.eq_ignore_ascii_case(&host) => Some(host),
+        _ => None,
+    };
+    (changed, tail, port)
+}
+
+/// `-[NSMutableData rewriteRequestWithHost:path:hop:]` on the held head:
+/// `host` is the changed host arg (None = unchanged), `path` the new
+/// url's path tail (None = rewrite url carried no path). The binary's
+/// `hop:` arg — `hasHopRequest`, the first parser's `flags & 0x1405` —
+/// only decides whether a host-less/path-less parse runs at all; the
+/// same flag set is re-derived here from the header walk (a Connection
+/// header or a chunked Transfer-Encoding), so the caller passes neither.
+pub fn rewrite_head(data: &[u8], host: Option<&[u8]>, path: Option<&[u8]>) -> Vec<u8> {
+    if data.is_empty() {
+        return data.to_vec();
+    }
+    // The nil-nil case parses only under hop; detect it during the walk
+    // and discard the collected mods when it never materialized.
+    let nil_nil = host.is_none() && path.is_none();
+    let mut hop_seen = false;
+    // The second-pass head walk: request line, then `Name: v` lines up to
+    // the head terminator. The first sniff already validated the shape —
+    // this pass only needs spans.
+    struct Mod {
+        loc: usize,
+        len: usize,
+        repl: Option<Vec<u8>>,
+        preserve: bool,
+    }
+    let mut mods: Vec<Mod> = Vec::new();
+    let mut skip = false;
+    let mut upgrade = false;
+
+    // Request line: `METHOD SP target SP HTTP/x.y`.
+    let line_end = data.iter().position(|&c| c == b'\n').unwrap_or(data.len());
+    let req = &data[..line_end.saturating_sub(usize::from(
+        line_end > 0 && data.get(line_end.wrapping_sub(1)) == Some(&b'\r'),
+    ))];
+    let mut spans = req.split(|&c| c == b' ');
+    let method = spans.next().unwrap_or(&[]);
+    let connect = method == b"CONNECT";
+    let mlen = method.len();
+    let target_rel = mlen + 1;
+    let target_len = spans
+        .next()
+        .map(|t| t.len())
+        .unwrap_or(0)
+        .min(req.len().saturating_sub(target_rel));
+
+    // on_protocol's RTSP check: a "rtsp" scheme marks the head skip-only.
+    let target = &req[target_rel..target_rel + target_len];
+    if target.len() >= 4 && target[..4].eq_ignore_ascii_case(b"rtsp") {
+        skip = true;
+    }
+    if target.first() == Some(&b'/') {
+        skip = true;
+    }
+    if let Some(p) = path {
+        mods.push(Mod {
+            loc: target_rel,
+            len: target_len,
+            repl: Some(p.to_vec()),
+            preserve: false,
+        });
+    } else if target.first() != Some(&b'/') {
+        // The urlparse arms gate on the raw byte, not `skip` — an
+        // RTSP-scheme target still normalizes even though the hop
+        // deletes stay off.
+        let uf = url_fields(target);
+        if let Some((po, _)) = uf.path {
+            mods.push(Mod {
+                loc: target_rel,
+                len: po,
+                repl: None,
+                preserve: false,
+            });
+        } else {
+            let arm = uf.host.or(uf.port_span);
+            if let Some((o, l)) = arm {
+                mods.push(Mod {
+                    loc: target_rel,
+                    len: o + l - 1,
+                    repl: Some(b"/".to_vec()),
+                    preserve: false,
+                });
+            }
+        }
+    }
+
+    // Header lines.
+    let mut i = line_end + usize::from(line_end < data.len());
+    loop {
+        if i >= data.len() {
+            break;
+        }
+        let e = data[i..]
+            .iter()
+            .position(|&c| c == b'\n')
+            .map(|p| i + p)
+            .unwrap_or(data.len());
+        let line = &data[i..e];
+        let line = &line[..line
+            .len()
+            .saturating_sub(usize::from(line.last() == Some(&b'\r')))];
+        if line.is_empty() {
+            break;
+        }
+        let colon = match line.iter().position(|&c| c == b':') {
+            Some(c) => c,
+            // A token-less line can't be a header — end the walk.
+            None => break,
+        };
+        let tok = header_token(&line[..colon]);
+        let mut v0 = colon + 1;
+        while v0 < line.len() && matches!(line[v0], b' ' | b'\t') {
+            v0 += 1;
+        }
+        let mut v1 = line.len();
+        while v1 > v0 && matches!(line[v1 - 1], b' ' | b'\t') {
+            v1 -= 1;
+        }
+        let val = &line[v0..v1];
+        let push_delete = |mods: &mut Vec<Mod>, preserve: bool| {
+            let (loc, len) = delete_range(data, i, i + v1);
+            mods.push(Mod {
+                loc,
+                len,
+                repl: None,
+                preserve,
+            });
+        };
+        match tok {
+            // host — replace the value only when a different ctx.host was
+            // handed in (length + strncasecmp gate, ungated by skip).
+            0 => {
+                if let Some(h) = host {
+                    if !(val.len() == h.len() && val.eq_ignore_ascii_case(h)) {
+                        mods.push(Mod {
+                            loc: i + v0,
+                            len: v1 - v0,
+                            repl: Some(h.to_vec()),
+                            preserve: false,
+                        });
+                    }
+                }
+            }
+            // connection / upgrade — delete, preserveForUpgrade=1.
+            // Connection also proves hop (F_CONNECTION = 0x1000).
+            1 | 9 => {
+                if tok == 9 {
+                    upgrade = true;
+                } else {
+                    hop_seen = true;
+                }
+                if !skip {
+                    push_delete(&mut mods, true);
+                }
+            }
+            // keep-alive / te / trailer — delete, unflagged.
+            2 | 6 | 7 => {
+                if !skip {
+                    push_delete(&mut mods, false);
+                }
+            }
+            // proxy-authenticate, proxy-authorization, proxy-connection,
+            // transfer-encoding, x-surge-skip-scripting, x-surge-policy —
+            // delete unconditionally (LABEL_9 → LABEL_14 has no skip
+            // check). A chunked TE also proves hop (F_CHUNKED 0x1 /
+            // F_TRANSFER_ENCODING_CHUNKED 0x400).
+            _ if tok != 12 => {
+                if tok == 8 && val.windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked")) {
+                    hop_seen = true;
+                }
+                push_delete(&mut mods, false);
+            }
+            _ => {}
+        }
+        i = e + 1;
+    }
+
+    if mods.is_empty() || (nil_nil && !hop_seen) {
+        return data.to_vec();
+    }
+    // applyModificationsToData: right-to-left so offsets survive.
+    let upgrade_gate = upgrade && !connect;
+    let mut out = data.to_vec();
+    for m in mods.into_iter().rev() {
+        if upgrade_gate && m.preserve {
+            continue;
+        }
+        let repl: &[u8] = m.repl.as_deref().unwrap_or(&[]);
+        out.splice(m.loc..m.loc + m.len, repl.iter().copied());
+    }
+    out
+}
+
+/// `sub_10001DC10`'s range math: the mod spans [name_start .. value_end]
+/// walked backward over the previous line's CRLF and space-class bytes
+/// (`__runetype & 0x4000` — ASCII whitespace only; the entry gate is
+/// name_start >= 3 and the walk halts at offset 1). Returns (loc, len).
+fn delete_range(data: &[u8], name_start: usize, val_end: usize) -> (usize, usize) {
+    let mut loc = name_start;
+    if loc >= 3 {
+        while loc != 1 {
+            match data[loc - 1] {
+                b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' => loc -= 1,
+                // >= 0x80 → __maskrune(c, 0x4000) is false in the C locale
+                _ => break,
+            }
+        }
+    }
+    (loc, val_end - loc)
+}
+
+// ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
 
@@ -1883,5 +2264,180 @@ mod tests {
         assert!(!t.http_match("x.other.net", 80));
         // repeat — exercises the memo hit
         assert!(t.http_match("x.w7.net", 80));
+    }
+
+    // ---- rewriteRequestWithUrl / rewriteRequestWithHost:path:hop: ----
+
+    #[test]
+    fn rewrite_target_splits_host_tail_port() {
+        // WORD4/5 = host field, WORD1(v22) = path off, WORD1(v21) = port.
+        assert_eq!(
+            rewrite_target("http://b.test/x?q#f", Some("a.test")),
+            (Some("b.test".into()), Some("/x?q#f".into()), 80)
+        );
+        // explicit port wins; no path → the tail is the whole url.
+        assert_eq!(
+            rewrite_target("https://b.test:8443", Some("a.test")),
+            (
+                Some("b.test".into()),
+                Some("https://b.test:8443".into()),
+                8443
+            )
+        );
+        // `hasPrefix:@"https"` is case-sensitive → HTTPS gets 80.
+        assert_eq!(rewrite_target("HTTPS://b.test/x", Some("a.test")).2, 80);
+        // caseInsensitiveCompare — equal names keep the host arg nil.
+        assert_eq!(
+            rewrite_target("http://A.Test/x", Some("a.test")),
+            (None, Some("/x".into()), 80)
+        );
+        // a nil stream.host compares equal too — no host arm fires.
+        assert_eq!(
+            rewrite_target("http://b.test/x", None),
+            (None, Some("/x".into()), 80)
+        );
+        // a failed parse leaves all fields zeroed: host "" (still
+        // "changed"), the whole url as the tail.
+        assert_eq!(
+            rewrite_target("b.test", Some("a.test")),
+            (Some(String::new()), Some("b.test".into()), 80)
+        );
+    }
+
+    #[test]
+    fn rewrite_head_replaces_target_and_host() {
+        // `ctx.url` set → the whole target span is replaced; `ctx.host`
+        // differs → the Host value is replaced.
+        let head = b"GET /p HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let out = rewrite_head(head, Some(b"b.test"), Some(b"/n?q"));
+        assert_eq!(out, b"GET /n?q HTTP/1.1\r\nHost: b.test\r\n\r\n".as_slice());
+    }
+
+    #[test]
+    fn rewrite_head_same_host_keeps_header() {
+        // ctx.host == value (case-insensitive) → no mod on the Host line.
+        let head = b"GET /p HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let out = rewrite_head(head, Some(b"A.TEST"), Some(b"/n"));
+        assert_eq!(out, b"GET /n HTTP/1.1\r\nHost: a.test\r\n\r\n".as_slice());
+    }
+
+    #[test]
+    fn rewrite_head_absolute_target_normalizes() {
+        // A host arg makes the parse run; no ctx.url → the path bit
+        // deletes scheme+authority, and the Host line picks up the new
+        // name.
+        let head = b"GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let out = rewrite_head(head, Some(b"b.test"), None);
+        assert_eq!(out, b"GET /x HTTP/1.1\r\nHost: b.test\r\n\r\n".as_slice());
+    }
+
+    #[test]
+    fn rewrite_head_absolute_no_path_survives_last_host_char() {
+        // The `&2` arm replaces [0, host_end-1) with "/" — the last
+        // authority char survives (faithful off-by-one).
+        let head = b"GET http://a.test HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let out = rewrite_head(head, Some(b"b.test"), None);
+        assert_eq!(out, b"GET /t HTTP/1.1\r\nHost: b.test\r\n\r\n".as_slice());
+    }
+
+    #[test]
+    fn rewrite_head_hop_headers_deleted() {
+        // connection/keep-alive/te/trailers — the {1,9} and {2,6,7} sets
+        // — delete on an absolute target (skip stays off). Note the real
+        // `Trailer:` name is NOT in the table (the binary lists
+        // `trailers`); it would survive — this head carries the spelled
+        // `Trailers:` the token actually binds.
+        let head = b"GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\nConnection: keep-alive\r\nKeep-Alive: t=5\r\nTE: trailers\r\nTrailers: x\r\n\r\n";
+        let out = rewrite_head(head, None, None);
+        assert_eq!(out, b"GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n".as_slice());
+    }
+
+    #[test]
+    fn rewrite_head_real_trailer_header_survives() {
+        // `Trailer:` (7 chars) hits no table entry → token 12 → kept.
+        let head = b"GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\nTrailer: x\r\nConnection: close\r\n\r\n";
+        let out = rewrite_head(head, None, None);
+        assert_eq!(
+            out,
+            b"GET /x HTTP/1.1\r\nHost: a.test\r\nTrailer: x\r\n\r\n".as_slice()
+        );
+    }
+
+    #[test]
+    fn rewrite_head_proxy_headers_always_die() {
+        // {3,4,5,8,10,11} — the LABEL_14 fallthrough has no skip check:
+        // proxy-* and transfer-encoding lines die even on origin-form.
+        let head = b"GET /x HTTP/1.1\r\nHost: a.test\r\nProxy-Connection: k\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let out = rewrite_head(head, None, None);
+        assert_eq!(out, b"GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n".as_slice());
+    }
+
+    #[test]
+    fn rewrite_head_origin_form_keeps_hop_lines() {
+        // skip=1 for `/x` — Connection/Upgrade survive; only the proxy
+        // token family still dies.
+        let head =
+            b"GET /x HTTP/1.1\r\nHost: a.test\r\nConnection: keep-alive\r\nKeep-Alive: t=5\r\n\r\n";
+        let out = rewrite_head(head, None, None);
+        assert_eq!(out, head.as_slice());
+    }
+
+    #[test]
+    fn rewrite_head_upgrade_preserves_connection_upgrade() {
+        // `Upgrade:` + not-CONNECT → the preserve-flagged Connection and
+        // Upgrade deletes are skipped, keep-alive still dies.
+        let head = b"GET http://a.test/c HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nKeep-Alive: t=5\r\n\r\n";
+        let out = rewrite_head(head, None, None);
+        assert_eq!(
+            out,
+            b"GET /c HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                .as_slice()
+        );
+    }
+
+    #[test]
+    fn rewrite_head_connect_strips_upgrade_line() {
+        // CONNECT → method == 5 → upgrade gate off: everything deletes.
+        let head = b"CONNECT h.test:443 HTTP/1.1\r\nHost: h.test\r\nUpgrade: ws\r\nConnection: Upgrade\r\n\r\n";
+        let out = rewrite_head(head, None, None);
+        assert_eq!(
+            out,
+            b"CONNECT h.test:443 HTTP/1.1\r\nHost: h.test\r\n\r\n".as_slice()
+        );
+    }
+
+    #[test]
+    fn rewrite_head_nil_nil_without_hop_is_identity() {
+        // len && (host || path || hop): no rewrite args and no hop
+        // markers → the head is untouched.
+        let head = b"GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        // …wait — the urlparse arm still fires (hop only gates the
+        // *parse* running at all in the binary's callers, which check
+        // `host || path || hop`). An absolute target DOES have a path
+        // field, so normalization applies only when the parse runs.
+        let out = rewrite_head(head, None, None);
+        // nil-nil with no Connection/chunked → hop stays false →
+        // identity. This is the nil-nil-noop arm.
+        assert_eq!(out, head.as_slice());
+    }
+
+    #[test]
+    fn rewrite_head_nil_nil_with_hop_normalizes() {
+        // A Connection header proves hop → the parse runs → the absolute
+        // target still normalizes to origin form.
+        let head =
+            b"GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\nConnection: keep-alive\r\n\r\n";
+        let out = rewrite_head(head, None, None);
+        assert_eq!(out, b"GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n".as_slice());
+    }
+
+    #[test]
+    fn rewrite_head_delete_walks_the_crlf_back() {
+        // nil-nil needs hop — the Connection header proves it; both hop
+        // lines vanish whole, the backward walk eating each previous
+        // CRLF, so the head still ends in the bare terminator.
+        let head = b"GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\nTE: trailers\r\nConnection: close\r\n\r\n";
+        let out = rewrite_head(head, None, None);
+        assert_eq!(out, b"GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n".as_slice());
     }
 }
