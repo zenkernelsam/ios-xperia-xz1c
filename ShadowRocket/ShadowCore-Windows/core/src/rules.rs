@@ -5278,7 +5278,7 @@ mod tests {
     fn force_http_engine_hosts_parses() {
         let rules =
             load("[General]\nforce-http-engine-hosts = a.com, *.b.com:8080, -off.net\n").unwrap();
-        let mut t = rules.http_hosts.expect("trie built");
+        let t = rules.http_hosts.expect("trie built");
         assert!(t.http_match("a.com", 80));
         assert!(t.http_match("x.b.com", 8080));
         assert!(!t.http_match("x.b.com", 80));

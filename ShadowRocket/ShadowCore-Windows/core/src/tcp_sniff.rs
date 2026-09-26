@@ -118,7 +118,9 @@ pub struct DomainTrie {
     /// the `*`/`.*` slot — None until set.
     root: Option<u32>,
     /// memo for `wildcardCount >= 0x11` — the binary's GCDLRUCache.
-    lru: HashMap<String, Option<u32>>,
+    /// Interior mutability keeps the lookup callable through a shared
+    /// `Rules` (the binary's trie is one shared instance too).
+    lru: std::sync::Mutex<HashMap<String, Option<u32>>>,
 }
 
 impl DomainTrie {
@@ -166,7 +168,7 @@ impl DomainTrie {
         } else {
             self.exact.insert(s, data);
         }
-        self.lru.clear();
+        self.lru.lock().unwrap().clear();
         true
     }
 
@@ -178,7 +180,7 @@ impl DomainTrie {
 
     /// `searchDomain:` — exact → first wildcard in scan order → root.
     /// Returns the packed value.
-    pub fn search(&mut self, domain: &str) -> Option<u32> {
+    pub fn search(&self, domain: &str) -> Option<u32> {
         if domain.is_empty() {
             return None;
         }
@@ -189,7 +191,7 @@ impl DomainTrie {
             return self.root;
         }
         let cached = if self.wild.len() >= 0x11 {
-            self.lru.get(domain).copied()
+            self.lru.lock().unwrap().get(domain).copied()
         } else {
             None
         };
@@ -204,7 +206,7 @@ impl DomainTrie {
                     }
                 }
                 if self.wild.len() >= 0x11 {
-                    self.lru.insert(domain.to_owned(), found);
+                    self.lru.lock().unwrap().insert(domain.to_owned(), found);
                 }
                 found
             }
@@ -213,7 +215,7 @@ impl DomainTrie {
     }
 
     /// `httpMatchWithHost:port:` — enabled and port-compatible.
-    pub fn http_match(&mut self, host: &str, port: u16) -> bool {
+    pub fn http_match(&self, host: &str, port: u16) -> bool {
         match self.search(host) {
             Some(v) => (v as u16) == 1 && (v < 0x10000 || (v >> 16) as u16 == port),
             None => false,
@@ -1319,6 +1321,208 @@ impl HttpSniffer {
 }
 
 // ---------------------------------------------------------------------------
+// on_headers_complete — the host/port/url resolution
+// ---------------------------------------------------------------------------
+//
+// `-[DLWHTTPParser splitNetLocation:host:port:]` (0x10001a640): scans
+// the string once, remembering the last `[`, the last `]`, the last
+// `:` and the colon count. A last-colon after the last `]` means the
+// text after it is a port — NSString `intValue` (u16-truncated); the
+// host is then the bracket interior when brackets were seen, else the
+// text before the colon. A last-colon inside or absent after `]`
+// leaves the bracket interior (or the whole string) as the host and
+// no port. Returns 2 for a bracketed multi-colon name (the caller's
+// `[%@]` reformat trigger), 3 for a bare multi-colon name, else 0 —
+// raw IPv6 text loses its last segment to the "port" the same way.
+fn split_net_location(s: &str) -> (String, u16, u8) {
+    let b = s.as_bytes();
+    // C keeps 0-initialised positions, so a `[` at index 0 is
+    // indistinguishable from no bracket — mirror that exactly.
+    let (mut lbr, mut rbr, mut colon, mut ncolons) = (0usize, 0usize, 0usize, 0usize);
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'[' => lbr = i,
+            b']' => rbr = i,
+            b':' => {
+                ncolons += 1;
+                colon = i;
+            }
+            _ => {}
+        }
+    }
+    // `v9 > 1` — more than one colon marks an IPv6-ish name.
+    let multi = ncolons > 1;
+    if colon <= rbr {
+        // no colon, or the last colon sits inside/before the last `]`:
+        // the host is the bracket interior when a pair was seen, else
+        // the whole string; the port arm is unreachable (`!v8` →
+        // LABEL_29, or `intValue(":…")` parses 0 and the guard drops it).
+        let host = if rbr > lbr {
+            s.get(lbr + 1..rbr).unwrap_or(s).to_string()
+        } else {
+            s.to_string()
+        };
+        (
+            host,
+            0,
+            if multi {
+                if rbr != 0 {
+                    2
+                } else {
+                    3
+                }
+            } else {
+                0
+            },
+        )
+    } else {
+        // `v8 > v11` — a colon after the last `]` (or no `]` at all):
+        // port = intValue of the tail, host = bracket interior or the
+        // text before the colon.
+        let port = int_value(&s[colon + 1..]) as u16;
+        let host = if rbr > lbr {
+            s.get(lbr + 1..rbr).unwrap_or(s).to_string()
+        } else {
+            s.get(..colon).unwrap_or(s).to_string()
+        };
+        (
+            host,
+            port,
+            if multi {
+                if rbr != 0 {
+                    2
+                } else {
+                    3
+                }
+            } else {
+                0
+            },
+        )
+    }
+}
+
+/// NSString `intValue`: leading whitespace skipped, optional sign,
+/// then decimal digits; anything else parses to 0.
+fn int_value(s: &str) -> i64 {
+    let t = s.trim_start();
+    let (sign, t) = match t.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => match t.strip_prefix('+') {
+            Some(r) => (1i64, r),
+            None => (1i64, t),
+        },
+    };
+    let mut v: i64 = 0;
+    let mut any = false;
+    for c in t.bytes() {
+        if !c.is_ascii_digit() {
+            break;
+        }
+        any = true;
+        v = v.saturating_mul(10).saturating_add((c - b'0') as i64);
+    }
+    if any {
+        sign * v
+    } else {
+        0
+    }
+}
+
+/// `-[DLWHTTPParser splitUrlHost:port:]` (0x100019d34), `v9 < 3` arm:
+/// the url is handed to urlparse; when it yields a host field the host
+/// wins and the port is the url's — or 80 when the url carries none.
+/// The `v9 >= 3` fast path (raw `//`-authority spanning a v6 literal)
+/// lands the same authority slice in the host, so both arms reduce to
+/// "authority's host:port".
+fn split_url_host_port(url: &str) -> Option<(String, u16)> {
+    let after = url.find("//")?;
+    let authority = &url[after + 2..];
+    let end = authority
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(authority.len());
+    let authority = &authority[..end];
+    if authority.is_empty() {
+        return None;
+    }
+    // userinfo is not part of UF_HOST — the last `@` splits it away.
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port, _) = split_net_location(hostport);
+    if host.is_empty() {
+        return None;
+    }
+    // `v60 = WORD1; if (!v60) v60 = 80` — a url host always answers a
+    // port: the explicit one, else 80.
+    Some((host, if port != 0 { port } else { 80 }))
+}
+
+/// What `on_headers_complete` (0x10001b6b0) leaves on the stream for
+/// the match: the resolved host and port plus the (possibly
+/// synthesized) absolute url.
+pub struct HttpResolve {
+    /// `stream.host` after the fixups — `finalHost`'s `host` arm.
+    pub host: Option<String>,
+    /// `stream.port` after the fixups.
+    pub port: u16,
+    /// `stream.url` — synthesized `http://host[:port]/path` for an
+    /// origin-form target, `h:p`/`[v6]:p` for CONNECT, else verbatim.
+    pub url: String,
+    /// `stream.userAgent` — the `ruleOfUrl:userAgent:host:port:` arg.
+    pub ua: Option<String>,
+}
+
+impl HttpSniffer {
+    /// `on_headers_complete` in consult terms. `dst_port` is the flow's
+    /// own port (`stream.port` is never 0 for a TUN flow, so the
+    /// Host-header's port never lands — the binary's `if (!port)` arm).
+    ///
+    /// Order is the binary's: the `Host:` value is port-split first —
+    /// unless it ends `.in-addr.arpa` — then an authority-form target
+    /// (CONNECT) overrides host *and* port, and an absolute-form target
+    /// overrides host *and* port (absent port → 80). An origin-form
+    /// target is finally rewritten to `http://host[:port]/path`.
+    pub fn resolve(&self, dst_port: u16) -> HttpResolve {
+        let head = self.head();
+        let mut port = dst_port;
+        let mut url = head.url.clone();
+        let mut host = head.host.clone();
+        if let Some(h) = &host {
+            if !h.ends_with(".in-addr.arpa") {
+                let (h2, _, _) = split_net_location(h);
+                host = Some(h2);
+            }
+        }
+        // `v8 == 5` — the parser marks authority-form targets; llhttp
+        // only produces that for CONNECT.
+        if head.method == "CONNECT" {
+            let (h, p, ret) = split_net_location(&url);
+            if ret & 1 != 0 {
+                url = format!("[{h}]:{p}");
+            }
+            host = Some(h);
+            if p != 0 {
+                port = p;
+            }
+        } else if let Some((h, p)) = split_url_host_port(&url) {
+            host = Some(h);
+            port = p;
+        }
+        if url.starts_with('/') {
+            url = if port == 80 {
+                format!("http://{}{}", host.as_deref().unwrap_or(""), url)
+            } else {
+                format!("http://{}:{}{}", host.as_deref().unwrap_or(""), port, url)
+            };
+        }
+        HttpResolve {
+            host,
+            port,
+            url,
+            ua: head.user_agent.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
 
@@ -1566,7 +1770,7 @@ mod tests {
 
     #[test]
     fn trie_exact_and_port() {
-        let mut t = parse_http_hosts("example.com,other.com:8443");
+        let t = parse_http_hosts("example.com,other.com:8443");
         assert!(t.http_match("example.com", 80));
         assert!(!t.http_match("example.com", 443));
         assert!(t.http_match("other.com", 8443));
@@ -1576,7 +1780,7 @@ mod tests {
 
     #[test]
     fn trie_wildcard_and_root() {
-        let mut t = parse_http_hosts("*.wild.com,*");
+        let t = parse_http_hosts("*.wild.com,*");
         assert!(t.http_match("a.wild.com", 80));
         assert!(t.http_match("deep.a.wild.com", 80));
         // root '*' — any host on port 80
@@ -1587,7 +1791,7 @@ mod tests {
 
     #[test]
     fn trie_disabled_shadows() {
-        let mut t = parse_http_hosts("*.a.com,-*.b.a.com");
+        let t = parse_http_hosts("*.a.com,-*.b.a.com");
         // the disabled entry front-inserts and wins the scan first
         assert!(t.http_match("c.a.com", 80));
         assert!(!t.http_match("x.b.a.com", 80));
@@ -1596,13 +1800,13 @@ mod tests {
 
     #[test]
     fn trie_disabled_exact() {
-        let mut t = parse_http_hosts("-off.com");
+        let t = parse_http_hosts("-off.com");
         assert!(!t.http_match("off.com", 80));
     }
 
     #[test]
     fn trie_dot_prefix_becomes_star() {
-        let mut t = parse_http_hosts(".sub.example.org");
+        let t = parse_http_hosts(".sub.example.org");
         assert!(t.http_match("x.sub.example.org", 80));
         // the '*.x' glob needs a literal '.' — the apex does NOT match
         // (PacketTunnel glob, not domain-suffix, semantics)
@@ -1612,7 +1816,7 @@ mod tests {
 
     #[test]
     fn trie_plus_quirk_drops_domain() {
-        let mut t = parse_http_hosts("+quirk.com");
+        let t = parse_http_hosts("+quirk.com");
         // '+x' -> literal '*+' — matches names ending in '+'
         assert!(!t.http_match("quirk.com", 80));
         assert!(!t.http_match("a.quirk.com", 80));
@@ -1620,7 +1824,7 @@ mod tests {
 
     #[test]
     fn trie_port_zero_matches_any() {
-        let mut t = parse_http_hosts("anyport.com:0");
+        let t = parse_http_hosts("anyport.com:0");
         assert!(t.http_match("anyport.com", 443));
         assert!(t.http_match("anyport.com", 1234));
     }
@@ -1628,13 +1832,13 @@ mod tests {
     #[test]
     fn trie_bad_port_text_is_zero() {
         // NSString intValue of "abc" -> 0 -> any port (quirk)
-        let mut t = parse_http_hosts("weird.com:abc");
+        let t = parse_http_hosts("weird.com:abc");
         assert!(t.http_match("weird.com", 9999));
     }
 
     #[test]
     fn trie_too_short_or_slash_dropped() {
-        let mut t = parse_http_hosts("ab,a/b.com,ok.com");
+        let t = parse_http_hosts("ab,a/b.com,ok.com");
         assert!(!t.http_match("ab", 80));
         assert!(!t.http_match("a/b.com", 80));
         assert!(t.http_match("ok.com", 80));
@@ -1660,7 +1864,7 @@ mod tests {
 
     #[test]
     fn trie_search_exact_beats_wildcard() {
-        let mut t = parse_http_hosts("a.com,-*.com");
+        let t = parse_http_hosts("a.com,-*.com");
         // exact dict is consulted before the wildcard array
         assert!(t.http_match("a.com", 80));
         assert!(!t.http_match("b.com", 80));
@@ -1670,7 +1874,7 @@ mod tests {
     fn trie_lru_threshold_semantics() {
         // >0x10 wildcards — same results, memoized path
         let entries: Vec<String> = (0..20).map(|i| format!("*.w{}.net", i)).collect();
-        let mut t = parse_http_hosts(&entries.join(","));
+        let t = parse_http_hosts(&entries.join(","));
         assert!(t.http_match("x.w7.net", 80));
         assert!(!t.http_match("x.other.net", 80));
         // repeat — exercises the memo hit

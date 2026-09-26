@@ -76,6 +76,10 @@ struct Flow {
     /// block is offered again before anything newer is drained, or bytes would
     /// be lost.
     rx_holds: bool,
+    /// `pendingData` the sniffer held: bytes accepted from the client before
+    /// the consult resolved. Written to the far side before the socket is
+    /// read again, or the peer would see the newer bytes ahead of them.
+    held: Vec<u8>,
     /// Bytes destined for the client that its socket would not take yet.
     to_client: Vec<u8>,
     to_client_off: usize,
@@ -91,6 +95,60 @@ struct Flow {
     done: bool,
 }
 
+/// Which head sniffer still owns a pending flow's first bytes.
+enum PendingSniff {
+    /// The llhttp head pass is running (or mid-head waiting for more).
+    Http(crate::tcp_sniff::HttpSniffer),
+    /// The head pass failed; the ClientHello sniffer holds the stream
+    /// (`flags & 0x800000` with a stored `tlsSniffer`).
+    Tls(crate::tcp_sniff::TlsSniffer),
+    /// Neither applies — matched, or declared opaque.
+    Done,
+}
+
+/// What the head sniff produced for the consult — the `a3` state of
+/// `matchRequestWithState:` made a value.
+enum Sniffed {
+    /// The llhttp head completed (`flags & 4` → the asyncMatch arm):
+    /// the url-tier consult sees the resolved host, url and UA.
+    Http(crate::tcp_sniff::HttpResolve),
+    /// ClientHello SNI extracted — `matchRequestWithState:2` consults
+    /// the domain rules with `domain` set to the name.
+    Sni(String),
+    /// Nothing identified the flow — the timer's `matchRequestWithState:1`,
+    /// a TLS failure's `:0`, or a stream that never produced bytes.
+    Nothing,
+}
+
+/// A flow whose consult waits on first-payload sniffing — the binary's
+/// `pendingData` + match-timer model. The client connection is accepted
+/// and its bytes accumulate in `pending` while the head sniff decides;
+/// the match timer's delay (`asc_10055FDBE[matchType]`) bounds the wait.
+struct PendingFlow {
+    handle: SocketHandle,
+    /// The original destination the client asked for.
+    dst: IpAddress,
+    port: u16,
+    /// `resumeTimer`'s arm — the `matchType` delay applied at accept and
+    /// re-armed on every all-consumed parse (`scheduleMatchForStream:`).
+    delay: Duration,
+    /// The armed deadline. A fire while `mid_parse` holds is a no-op —
+    /// the binary's `tcpMatchTimerDidFire` skips the flag-0x10000000
+    /// state without re-arming — so `None` until data arrives again.
+    deadline: Option<Instant>,
+    /// `flags & 0x10000000` — the last parse consumed everything and the
+    /// head is still incomplete.
+    mid_parse: bool,
+    sniff: PendingSniff,
+    /// Every client byte received, in order — `pendingData`.
+    pending: Vec<u8>,
+    /// The client already half-closed.
+    client_eof: bool,
+    /// The pool name standing behind a fake-IP destination (`domainOfAddress:`),
+    /// already computed at accept — `startWithDomain:`'s name.
+    pool_domain: Option<String>,
+}
+
 pub struct Tunnel<D: TunDevice> {
     net: Net<D>,
     backend: Arc<dyn Backend>,
@@ -100,6 +158,10 @@ pub struct Tunnel<D: TunDevice> {
     /// it for the next one.
     listener: SocketHandle,
     flows: Vec<Flow>,
+    /// Accepted connections whose consult is still pending — the head
+    /// sniff holds their first bytes (`pendingData`) until the match
+    /// resolves or the match-timer's delay expires.
+    pending: Vec<PendingFlow>,
     accepted: usize,
     finished: usize,
     /// The UDP side, when one is configured.
@@ -142,6 +204,7 @@ impl<D: TunDevice> Tunnel<D> {
             listen_port,
             listener,
             flows: Vec::new(),
+            pending: Vec::new(),
             accepted: 0,
             finished: 0,
             udp: None,
@@ -298,74 +361,189 @@ impl<D: TunDevice> Tunnel<D> {
     /// domain argument and the destination the IP argument, and the answer
     /// picks the backend - DIRECT on the direct backend, a reject refused
     /// here, anything else on the configured one.
-    fn outbound_target(
-        &self,
-        dst: Ipv4Addr,
-        port: u16,
-    ) -> Result<(String, Arc<dyn Backend>), &'static str> {
-        // The pool lookup produces the dial string and, when it can, the name the
-        // address stands for - the pair `routingRuleOfDomain:ip:port:` is asked with.
-        let (host, domain): (String, Option<String>) = {
-            match self.udp.as_ref().and_then(|s| s.lock().ok()) {
-                None => (format!("{dst}"), None),
-                Some(entry) => {
-                    let pool = entry.pool();
-                    match pool.derived(dst) {
-                        Some(Derived::Gateway) => {
-                            return Err("the control channel is not implemented yet")
-                        }
-                        Some(Derived::BlackHole) => {
-                            return Err("the destination is the black-hole address")
-                        }
-                        _ => {
-                            if !pool.contains(dst) {
-                                (format!("{dst}"), None)
-                            } else {
-                                match pool.domain_of(dst) {
-                                    // In the range but never handed out: not a name,
-                                    // and not an address worth reaching either. The
-                                    // UDP path refuses this case the same way.
-                                    None => return Err("a fake address that stands for nothing"),
-                                    Some(name) => (name.to_string(), Some(name.to_string())),
-                                }
+    /// `domainOfAddress:` — the pool lookup the engine runs at accept
+    /// time. A fake-IP pool member yields the name it stands for; the
+    /// gateway and black-hole addresses and a member that was never
+    /// handed out are the refusals the demux sends.
+    fn pool_lookup(&self, dst: Ipv4Addr) -> Result<Option<String>, &'static str> {
+        match self.udp.as_ref().and_then(|s| s.lock().ok()) {
+            None => Ok(None),
+            Some(entry) => {
+                let pool = entry.pool();
+                match pool.derived(dst) {
+                    Some(Derived::Gateway) => Err("the control channel is not implemented yet"),
+                    Some(Derived::BlackHole) => Err("the destination is the black-hole address"),
+                    _ => {
+                        if !pool.contains(dst) {
+                            Ok(None)
+                        } else {
+                            match pool.domain_of(dst) {
+                                // In the range but never handed out: not a name,
+                                // and not an address worth reaching either. The
+                                // UDP path refuses this case the same way.
+                                None => Err("a fake address that stands for nothing"),
+                                Some(name) => Ok(Some(name.to_string())),
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// `matchRequestWithState:` — the deferred consult. `sniffed` is what
+    /// the head pass produced: an HTTP head consults
+    /// `ruleOfUrl:userAgent:host:port:` on `finalHost` (the binary's
+    /// asyncMatchRuleWithBlock arm), a ClientHello SNI sets `domain` and
+    /// reaches `routingRuleOfDomain:ip:port:` through `matchIpDestination`
+    /// (state 2), and a timer-fire/failure consults on the destination
+    /// alone (states 0/1 — `matchDomainRequest` for a name behind the
+    /// pool address, `matchIpDestination` for a literal).
+    fn resolve_target(
+        &self,
+        dst: IpAddress,
+        pool_domain: Option<String>,
+        port: u16,
+        sniffed: &Sniffed,
+    ) -> Result<(String, Arc<dyn Backend>), &'static str> {
+        let dst_s = dst.to_string();
+        // A v6 literal's dial form is bracketed so the port can't be
+        // read as part of the address; the pool only names v4 members.
+        let dst_dial = match dst {
+            IpAddress::Ipv6(v6) => format!("[{v6}]"),
+            _ => dst_s.clone(),
         };
-        if let Some(rules) = &self.rules {
-            // The pair the original asks with: `matchDomainRequest` consults
-            // `routingRuleOfDomain:port:` for a recovered name - the fake
-            // address itself is never the ip argument - and
-            // `matchIpDestination` asks `routingRuleOfDomain:ip:port:` with
-            // the real destination when no name stands behind it.
-            let dst_s = dst.to_string();
-            let mut d = rules.routing_rule_of_domain_ip_port(
-                domain.as_deref(),
-                if domain.is_some() { None } else { Some(&dst_s) },
+        let pool_named = pool_domain.is_some();
+        // The sniffed result fixes the dial host/port and the rule-surface
+        // inputs first; the consult itself happens only under rules.
+        let (dial_host, dial_port, vpn_host, meta_domain, meta_ip) = match sniffed {
+            Sniffed::Http(r) => {
+                // `finalHost`: `host` wins when a head produced one (the
+                // `isAliasName` arm); the pool name stands otherwise.
+                let host = r
+                    .host
+                    .clone()
+                    .or(pool_domain.clone())
+                    .unwrap_or_else(|| dst_dial.clone());
+                (
+                    host.clone(),
+                    r.port,
+                    host.clone(),
+                    Some(host),
+                    if pool_named {
+                        None
+                    } else {
+                        Some(dst_s.clone())
+                    },
+                )
+            }
+            Sniffed::Sni(sni) => (
+                sni.clone(),
                 port,
-            );
+                sni.clone(),
+                Some(sni.clone()),
+                if pool_named {
+                    None
+                } else {
+                    Some(dst_s.clone())
+                },
+            ),
+            Sniffed::Nothing => {
+                let host = pool_domain.clone().unwrap_or_else(|| dst_dial.clone());
+                (
+                    host,
+                    port,
+                    pool_domain.clone().unwrap_or_else(|| dst_s.clone()),
+                    pool_domain.clone(),
+                    if pool_named {
+                        None
+                    } else {
+                        Some(dst_s.clone())
+                    },
+                )
+            }
+        };
+        let Some(rules) = &self.rules else {
+            return Ok((
+                format!("{dial_host}:{dial_port}"),
+                Arc::clone(&self.backend),
+            ));
+        };
+        let mut d = match sniffed {
+            // `ruleOfUrl:userAgent:host:port:` — the head's url-tier consult.
+            Sniffed::Http(r) => rules.rule_of_url_user_agent_host_port(
+                &r.url,
+                r.ua.as_deref().unwrap_or(""),
+                &dial_host,
+                dial_port,
+            ),
+            // `matchIpDestination`/`matchDomainRequest` — the SNI arm.
+            Sniffed::Sni(_) => rules.routing_rule_of_domain_ip_port(
+                meta_domain.as_deref(),
+                meta_ip.as_deref(),
+                port,
+            ),
+            Sniffed::Nothing => rules.routing_rule_of_domain_ip_port(
+                meta_domain.as_deref(),
+                meta_ip.as_deref(),
+                port,
+            ),
+        };
+        if let Sniffed::Http(_) = sniffed {
+            // A HEADER answer wraps the routing decision it carries —
+            // the rewrite half is the scripting engine's, the route is
+            // what reaches the dial.
+            if d.is_header() {
+                if let Some(inner) = d.result.take() {
+                    d = *inner;
+                }
+            }
+            // A `302`/`307` decision is an HTTP-layer answer the raw
+            // relay cannot express — closer to a refusal than to a
+            // byte-level forward.
+            if d.is_redirect() {
+                return Err("the url rule answers a redirect");
+            }
+        }
+        self.settle_decision(
+            &mut d,
+            meta_domain,
+            meta_ip,
+            &vpn_host,
+            dial_host,
+            dial_port,
+            dst,
+        )
+    }
+
+    /// The shared consult tail: `asyncMatchRuleWithResult:`'s logical
+    /// layer, `maybeVpnWithHost:`'s settle, then the reject/direct/
+    /// dispatch answer picking the carrier.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_decision(
+        &self,
+        d: &mut rules::Decision,
+        meta_domain: Option<String>,
+        meta_ip: Option<String>,
+        vpn_host: &str,
+        dial_host: String,
+        port: u16,
+        dst: IpAddress,
+    ) -> Result<(String, Arc<dyn Backend>), &'static str> {
+        if let Some(rules) = &self.rules {
             // `asyncMatchRuleWithResult:` — the logical layer, skipped for
             // routing-mode and url-rule answers. `handleDNSWithMeta:`'s detour
             // resolves `finalHost` through the UDP entry's resolver.
             if !d.is_routing_rule() && !d.is_url_rule() {
                 let mut meta = crate::rules::Meta {
-                    domain: domain.clone(),
-                    host: Some(domain.clone().unwrap_or_else(|| dst.to_string())),
-                    // `initWithDestination:` semantics: `destIP` is nil for a
-                    // domain destination — the recovered name files under
-                    // `domain`, and only the DNS detour fills `destIP`.
-                    dest_ip: if domain.is_some() {
-                        None
-                    } else {
-                        Some(dst.to_string())
-                    },
+                    domain: meta_domain.clone(),
+                    host: Some(meta_domain.clone().unwrap_or_else(|| dst.to_string())),
+                    dest_ip: meta_ip,
                     port,
                     protocol: Some("TCP".to_string()),
                     ..Default::default()
                 };
-                rules.match_logical(&mut meta, &mut d, &mut |m| {
+                rules.match_logical(&mut meta, d, &mut |m| {
                     m.final_host().and_then(|h| {
                         self.udp
                             .as_ref()
@@ -382,18 +560,18 @@ impl<D: TunDevice> Tunnel<D> {
             match &self.dispatch {
                 Some(dispatch) => {
                     let server = if d.vpn_pending() {
-                        dispatch.bound(d.name.as_deref().unwrap_or("PROXY"), Some(&host), rules)
+                        dispatch.bound(d.name.as_deref().unwrap_or("PROXY"), Some(vpn_host), rules)
                     } else {
                         None
                     };
-                    rules.settle_server(&mut d, server);
+                    rules.settle_server(d, server);
                 }
                 None => {
                     let bound = d
                         .name
                         .as_deref()
                         .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
-                    rules.settle(&mut d, bound);
+                    rules.settle(d, bound);
                 }
             }
             if d.is_reject() {
@@ -405,7 +583,7 @@ impl<D: TunDevice> Tunnel<D> {
             }
             if d.is_direct() {
                 if let Some(direct) = &self.direct {
-                    return Ok((format!("{host}:{port}"), Arc::clone(direct)));
+                    return Ok((format!("{dial_host}:{port}"), Arc::clone(direct)));
                 }
             }
             // A tailscale answer binds nothing the proxy backend can carry —
@@ -416,12 +594,12 @@ impl<D: TunDevice> Tunnel<D> {
             }
             if let (Some(dispatch), Some(srv)) = (&self.dispatch, &d.server) {
                 return match dispatch.backend_for(srv, rules) {
-                    Some(backend) => Ok((format!("{host}:{port}"), backend)),
+                    Some(backend) => Ok((format!("{dial_host}:{port}"), backend)),
                     None => Err("the bound server's backend cannot be built"),
                 };
             }
         }
-        Ok((format!("{host}:{port}"), Arc::clone(&self.backend)))
+        Ok((format!("{dial_host}:{port}"), Arc::clone(&self.backend)))
     }
 
     /// The stack underneath, for tests.
@@ -476,15 +654,23 @@ impl<D: TunDevice> Tunnel<D> {
     /// Block until the device or a flow has work, or `max_ms` passes.
     ///
     /// `max_ms` is a bound for the timers, not the mechanism: readiness is what
-    /// normally ends the wait.
+    /// normally ends the wait. An armed pending consult clamps it further —
+    /// the match timer's deadline is a `dispatch_after` the loop owes.
     pub fn wait(&self, max_ms: i32) {
+        let bound = self
+            .pending
+            .iter()
+            .filter_map(|p| p.deadline)
+            .map(|d| d.saturating_duration_since(Instant::now()).as_millis() as i32)
+            .min()
+            .map_or(max_ms, |b| max_ms.min(b));
         let mut fds = self.poll_set();
         #[cfg(windows)]
         if let Some(event) = self.net.read_event() {
-            let _ = self.device_wait.wait(&mut fds, event, max_ms.max(0));
+            let _ = self.device_wait.wait(&mut fds, event, bound.max(0));
             return;
         }
-        let _ = poller::poll(&mut fds, max_ms.max(0));
+        let _ = poller::poll(&mut fds, bound.max(0));
     }
 
     /// Flows currently being relayed.
@@ -548,6 +734,15 @@ impl<D: TunDevice> Tunnel<D> {
         }
 
         let mut i = 0;
+        while i < self.pending.len() {
+            let (removed, moved) = self.service_pending(i);
+            worked |= moved;
+            if !removed {
+                i += 1;
+            }
+        }
+
+        let mut i = 0;
         while i < self.flows.len() {
             worked |= self.service(i);
             if self.flows[i].done {
@@ -572,7 +767,11 @@ impl<D: TunDevice> Tunnel<D> {
         worked
     }
 
-    /// Take the established connection and open the far side for it.
+    /// Take the established connection and start the deferred consult:
+    /// the engine does not match at SYN — bytes accumulate in
+    /// `pendingData` while the head sniff (`matchType`'s delay decides how
+    /// long the wait may run) identifies an HTTP request, a ClientHello
+    /// SNI, or nothing.
     fn adopt(&mut self, handle: SocketHandle) {
         // The destination the client asked for, not the client itself: our
         // stack accepts traffic for any address, so the local endpoint of the
@@ -584,50 +783,42 @@ impl<D: TunDevice> Tunnel<D> {
                 return;
             }
         };
-        // Only an IPv4 destination can stand for a name: the pool is IPv4, and the engine's
-        // IPv6 fake prefix is the low-level path (not implemented here). An IPv6 literal is
-        // dialled as written, in brackets so the port cannot be read as part of the address.
-        let (target, carrier) = match dst {
-            IpAddress::Ipv4(v4) => match self.outbound_target(v4, port) {
-                Ok(pair) => pair,
-                // A destination this device cannot mean: refused with a reason rather than
-                // dialled, with the same reset the engine sends for it.
+        // The pool answers at accept — gateway, black-hole and unnamed
+        // members are refused before any byte arrives.
+        let pool_domain = match dst {
+            IpAddress::Ipv4(v4) => match self.pool_lookup(v4) {
+                Ok(name) => name,
                 Err(why) => {
                     self.refuse(why.to_string());
                     self.net.tcp(handle).abort();
                     return;
                 }
             },
-            IpAddress::Ipv6(v6) => (format!("[{v6}]:{port}"), Arc::clone(&self.backend)),
+            // The pool is IPv4 — a v6 literal has no name behind it.
+            IpAddress::Ipv6(_) => None,
         };
-        match carrier.dial(&target) {
-            Ok(remote) => {
-                let _ = remote.set_nonblocking(true);
-                if let Some(rx) = self.net.pool().get(true) {
-                    self.flows.push(Flow {
-                        handle,
-                        fsm: StreamFsm::new(),
-                        remote,
-                        rx,
-                        rx_holds: false,
-                        to_client: Vec::new(),
-                        to_client_off: 0,
-                        held_since: None,
-                        remote_eof: false,
-                        client_eof: false,
-                        fin_sent: false,
-                        done: false,
-                    });
-                    self.accepted += 1;
-                }
-            }
-            // A node we cannot reach is this flow's problem, not the tunnel's:
-            // reset it so the client sees a refusal rather than a hang.
-            Err(e) => {
-                self.refuse(format!("{target} could not be reached: {e}"));
-                self.net.tcp(handle).abort();
-            }
-        }
+        // `startWithDomain:` — `matchType` comes from the start host (the
+        // pool name or the literal). MITM (matchType 1) needs the decrypt
+        // machinery, which is not ported, so the mitm arm is never taken.
+        let start_host = pool_domain.clone().unwrap_or_else(|| dst.to_string());
+        let http_hit = self
+            .rules
+            .as_ref()
+            .and_then(|r| r.http_hosts.as_ref())
+            .map_or(false, |t| t.http_match(&start_host, port));
+        let mt = crate::tcp_sniff::match_type(false, http_hit, port);
+        self.pending.push(PendingFlow {
+            handle,
+            dst,
+            port,
+            delay: crate::tcp_sniff::match_delay(mt),
+            deadline: Some(Instant::now() + crate::tcp_sniff::match_delay(mt)),
+            mid_parse: false,
+            sniff: PendingSniff::Http(crate::tcp_sniff::HttpSniffer::new()),
+            pending: Vec::new(),
+            client_eof: false,
+            pool_domain,
+        });
     }
 
     /// Move bytes for one flow. Returns whether it made progress.
@@ -684,6 +875,35 @@ impl<D: TunDevice> Tunnel<D> {
 
         // ---- client -> far side -------------------------------------------
         if !f.done && !f.remote_eof {
+            // `pendingData` the sniff held: the bytes that arrived before
+            // the consult resolved go first — ahead of anything the socket
+            // still holds, so the peer sees a strictly ordered stream.
+            let mut off = 0;
+            while off < f.held.len() {
+                if !f.rx.exclusive() {
+                    match pool.get(true) {
+                        Some(fresh) => f.rx = fresh,
+                        None => break,
+                    }
+                }
+                let n = (f.held.len() - off).min(f.rx.window().len());
+                f.rx.window()[..n].copy_from_slice(&f.held[off..off + n]);
+                f.rx.set_len(n);
+                match f.fsm.write_to_remote(&f.rx, &mut *f.remote) {
+                    Ok(Some(_)) => {
+                        off += n;
+                        moved = true;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        f.done = true;
+                        break;
+                    }
+                }
+            }
+            if off > 0 {
+                f.held.drain(..off);
+            }
             // A block the stream refused goes first, or the peer would see the
             // newer bytes ahead of it.
             if f.rx_holds {
@@ -709,7 +929,9 @@ impl<D: TunDevice> Tunnel<D> {
             // block the stream still holds would have its retained tail
             // overwritten, and the stack would ACK bytes that were never
             // forwarded - the exact loss the hold flag exists to prevent.
-            if !f.rx_holds && !f.done {
+            // The sniff's `held` span has the same precedence: newer bytes
+            // must not be read until it is empty.
+            if !f.rx_holds && !f.done && f.held.is_empty() {
                 // Track how long a span has been waiting, and read it anyway
                 // once the delay is up: coalescing must not become starvation.
                 let queued = sock.recv_queue();
@@ -781,6 +1003,183 @@ impl<D: TunDevice> Tunnel<D> {
             moved = true;
         }
         moved
+    }
+
+    /// One pass over a pending flow — `tcpClientDidReceiveData:`'s sniff
+    /// half. Drains the client into `pending`, feeds whichever sniffer
+    /// holds the head, and resolves the consult when a sniffer answers,
+    /// the client half-closes, or the match timer expires. Returns
+    /// `(removed, moved)`.
+    fn service_pending(&mut self, i: usize) -> (bool, bool) {
+        enum Act {
+            Keep,
+            Resolve(Sniffed),
+            Drop,
+        }
+        let mut moved = false;
+        let act = {
+            let Tunnel { net, pending, .. } = self;
+            let pf = &mut pending[i];
+            let sock = net.tcp(pf.handle);
+            let mut act = Act::Keep;
+            let mut buf = [0u8; CHUNK];
+            loop {
+                let n = match sock.recv_slice(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                moved = true;
+                pf.pending.extend_from_slice(&buf[..n]);
+                if let Some(s) = feed_sniff(pf, &buf[..n]) {
+                    act = Act::Resolve(s);
+                    break;
+                }
+            }
+            if !matches!(act, Act::Resolve(_)) {
+                if !sock.may_recv() {
+                    pf.client_eof = true;
+                }
+                if !sock.is_open() && sock.recv_queue() == 0 {
+                    // The peer reset the connection before the consult ran.
+                    act = Act::Drop;
+                } else if pf.client_eof && pf.pending.is_empty() {
+                    // FIN before a byte ever arrived: nothing will ever
+                    // identify this flow — close it the way the engine's
+                    // empty-pending close path does.
+                    act = Act::Drop;
+                } else if pf.client_eof
+                    || (!pf.mid_parse && pf.deadline.map_or(false, |d| Instant::now() >= d))
+                {
+                    // `tcpMatchTimerDidFire` fires `matchRequestWithState:1`
+                    // when the head is not mid-parse; a half-close with
+                    // held bytes resolves the same way.
+                    act = Act::Resolve(Sniffed::Nothing);
+                } else if pf.mid_parse && pf.deadline.map_or(false, |d| Instant::now() >= d) {
+                    // A fire while `0x10000000` is set is a no-op that
+                    // consumes the timer — it stays disarmed until the
+                    // next parse event re-arms it.
+                    pf.deadline = None;
+                }
+            }
+            act
+        };
+        match act {
+            Act::Keep => (false, moved),
+            Act::Drop => {
+                let pf = self.pending.swap_remove(i);
+                self.net.tcp(pf.handle).close();
+                (true, true)
+            }
+            Act::Resolve(s) => {
+                let pf = self.pending.swap_remove(i);
+                self.promote_pending(pf, s);
+                (true, true)
+            }
+        }
+    }
+
+    /// The resolved consult: dial the far side and turn the pending flow
+    /// into a relayed one, carrying `pending` into `held` so the sniffed
+    /// bytes reach the peer verbatim and ahead of anything newer.
+    fn promote_pending(&mut self, pf: PendingFlow, sniffed: Sniffed) {
+        let (target, carrier) =
+            match self.resolve_target(pf.dst, pf.pool_domain.clone(), pf.port, &sniffed) {
+                Ok(pair) => pair,
+                Err(why) => {
+                    self.refuse(why.to_string());
+                    self.net.tcp(pf.handle).abort();
+                    return;
+                }
+            };
+        match carrier.dial(&target) {
+            Ok(remote) => {
+                let _ = remote.set_nonblocking(true);
+                if let Some(rx) = self.net.pool().get(true) {
+                    self.flows.push(Flow {
+                        handle: pf.handle,
+                        fsm: StreamFsm::new(),
+                        remote,
+                        rx,
+                        rx_holds: false,
+                        held: pf.pending,
+                        to_client: Vec::new(),
+                        to_client_off: 0,
+                        held_since: None,
+                        remote_eof: false,
+                        client_eof: pf.client_eof,
+                        fin_sent: false,
+                        done: false,
+                    });
+                    self.accepted += 1;
+                }
+            }
+            // A node we cannot reach is this flow's problem, not the tunnel's:
+            // reset it so the client sees a refusal rather than a hang.
+            Err(e) => {
+                self.refuse(format!("{target} could not be reached: {e}"));
+                self.net.tcp(pf.handle).abort();
+            }
+        }
+    }
+}
+
+/// `tcpClientDidReceiveData:`'s sniffer state machine, per newly
+/// arrived span. HTTP's head pass runs first; a parse error hands the
+/// stream to a fresh `DLWTLSSniffer` — but only while `domain` is empty
+/// (a name the pool recovered suppresses the SNI pass entirely, exactly
+/// like the binary's `if (![domain length])` gate). TLS need-more
+/// re-arms the match timer (`resumeTimer`); TLS failure on the stored
+/// sniffer drops it and leaves the timer to fire.
+fn feed_sniff(pf: &mut PendingFlow, chunk: &[u8]) -> Option<Sniffed> {
+    match &mut pf.sniff {
+        PendingSniff::Http(h) => {
+            let consumed = h.parse(chunk);
+            if h.is_complete() {
+                // `flags & 4` — the asyncMatchRuleWithBlock arm.
+                return Some(Sniffed::Http(h.resolve(pf.port)));
+            }
+            if consumed == chunk.len() {
+                // All bytes parsed, head incomplete: `flags |=
+                // 0x10000000` + resumeTimer — hold for more.
+                pf.mid_parse = true;
+                pf.deadline = Some(Instant::now() + pf.delay);
+                return None;
+            }
+            // Parse stopped early — `flags |= 0x800000`, the in-progress
+            // flag clears, and the TLS sniffer sees the arriving span.
+            pf.mid_parse = false;
+            if pf.pool_domain.is_some() {
+                // `domain.length != 0` — the SNI pass never runs; the
+                // timer's match consults the recovered name.
+                pf.sniff = PendingSniff::Done;
+                return None;
+            }
+            let mut t = crate::tcp_sniff::TlsSniffer::new();
+            match t.parse(chunk) {
+                r if r >= 1 => Some(Sniffed::Sni(t.domain().unwrap_or_default().to_string())),
+                0 => {
+                    pf.sniff = PendingSniff::Tls(t);
+                    pf.deadline = Some(Instant::now() + pf.delay);
+                    None
+                }
+                // `matchRequestWithState:0` — consult now, no domain.
+                _ => Some(Sniffed::Nothing),
+            }
+        }
+        PendingSniff::Tls(t) => match t.parse(chunk) {
+            r if r >= 1 => Some(Sniffed::Sni(t.domain().unwrap_or_default().to_string())),
+            0 => {
+                pf.deadline = Some(Instant::now() + pf.delay);
+                None
+            }
+            _ => {
+                // The stored sniffer failed — cleared, no re-match; the
+                // armed timer still fires its state-1 consult.
+                pf.sniff = PendingSniff::Done;
+                None
+            }
+        },
+        PendingSniff::Done => None,
     }
 }
 
@@ -2059,6 +2458,212 @@ mod tests {
             tunnel.refusals().iter().any(|r| r.contains("black-hole")),
             "the reason is kept: {:?}",
             tunnel.refusals()
+        );
+    }
+
+    /// Build a tunnel plus client-side stack the way every rule test does:
+    /// a recorder backend, rules from `conf`, and a `Net` the client
+    /// connection lives on.
+    fn rig(
+        conf: &str,
+        origin_port: u16,
+    ) -> (
+        Tunnel<loopback::Endpoint>,
+        Net<loopback::Endpoint>,
+        Arc<Recorder>,
+    ) {
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        let rules = crate::rules::load(conf).expect("rules");
+        tunnel.set_rules(Arc::new(rules));
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        (tunnel, host, recorder)
+    }
+
+    /// Drive both stacks until the flow resolves or `ms` pass.
+    fn drive_ms(
+        tunnel: &mut Tunnel<loopback::Endpoint>,
+        host: &mut Net<loopback::Endpoint>,
+        ms: u64,
+    ) {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            tunnel.poll();
+            host.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A minimal TLS ClientHello carrying `server_name` = `name` — the
+    /// same wire shape `tcp_sniff` tests build.
+    fn client_hello(name: &str) -> Vec<u8> {
+        let sni = name.as_bytes();
+        let sni_ext = [
+            0x00,
+            0x00, // server_name
+            (((sni.len() + 5) >> 8) as u8),
+            (sni.len() + 5) as u8,
+            (((sni.len() + 3) >> 8) as u8),
+            (sni.len() + 3) as u8,
+            0x00, // host_name
+            ((sni.len() >> 8) as u8),
+            sni.len() as u8,
+        ];
+        let mut body = vec![0x03, 0x03]; // TLS 1.2
+        body.extend_from_slice(&[0xAA; 32]); // random
+        body.push(0); // session id
+        body.extend_from_slice(&[0, 2, 0xC0, 0x2F]); // cipher suites
+        body.extend_from_slice(&[1, 0]); // compression
+        let ext_len = (sni_ext.len() + sni.len()) as u16;
+        body.extend_from_slice(&[(ext_len >> 8) as u8, ext_len as u8]);
+        body.extend_from_slice(&sni_ext);
+        body.extend_from_slice(sni);
+        let hs_len = body.len() as u32;
+        let mut hs = vec![
+            0x01,
+            (hs_len >> 16) as u8,
+            (hs_len >> 8) as u8,
+            hs_len as u8,
+        ];
+        hs.extend_from_slice(&body);
+        let mut rec = vec![0x16, 0x03, 0x01, (hs.len() >> 8) as u8, hs.len() as u8];
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    /// `tcpClientDidReceiveData:`'s flag-4 arm end to end: a raw-IP flow
+    /// carrying `Host: sniffed.test` consults the url-tier on the sniffed
+    /// name — the DOMAIN rule's REJECT answers it, and no dial happens.
+    /// The same flow without the match sails to the backend, proving the
+    /// consult — not the destination — decided.
+    #[test]
+    fn an_http_host_sniff_consults_the_sniffed_name() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_SNIFF");
+        let dst: Ipv4Addr = "203.0.113.88".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) =
+            rig("DOMAIN,sniffed.test,REJECT\nFINAL,PROXY", origin_port);
+
+        // The matching Host: refused by the sniffed name's rule.
+        let a = host.connect(40001, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET /p HTTP/1.1\r\nHost: sniffed.test\r\n\r\n")
+            .expect("send");
+        drive_ms(&mut tunnel, &mut host, 400);
+        assert!(
+            tunnel.refusals().iter().any(|r| r.contains("REJECT")),
+            "the sniffed name's rule refused: {:?}",
+            tunnel.refusals()
+        );
+        assert!(
+            recorder.targets().is_empty(),
+            "nothing was dialled: {:?}",
+            recorder.targets()
+        );
+
+        // The same destination with a different Host: proxied through —
+        // the consult ran on the header, not the address.
+        let b = host.connect(40002, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, b);
+        host.tcp(b)
+            .send_slice(b"GET /p HTTP/1.1\r\nHost: other.test\r\n\r\n")
+            .expect("send");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while recorder.targets().is_empty() && Instant::now() < deadline {
+            tunnel.poll();
+            host.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("other.test:{origin_port}")],
+            "the sniffed host is what the backend is asked for"
+        );
+    }
+
+    /// The TLS arm (`matchRequestWithState:2`): a ClientHello's SNI feeds
+    /// the domain consult on a flow whose destination is a bare address.
+    #[test]
+    fn a_tls_sni_sniff_consults_the_domain_rules() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_SNI");
+        let dst: Ipv4Addr = "203.0.113.89".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) =
+            rig("DOMAIN-SUFFIX,sni.test,REJECT\nFINAL,PROXY", origin_port);
+        let a = host.connect(40003, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(&client_hello("www.sni.test"))
+            .expect("send");
+        drive_ms(&mut tunnel, &mut host, 400);
+        assert!(
+            tunnel.refusals().iter().any(|r| r.contains("REJECT")),
+            "the SNI's suffix rule refused: {:?}",
+            tunnel.refusals()
+        );
+        assert!(
+            recorder.targets().is_empty(),
+            "nothing was dialled: {:?}",
+            recorder.targets()
+        );
+    }
+
+    /// Bytes that are neither an HTTP head nor a ClientHello fail both
+    /// sniffers at once — `matchRequestWithState:0` consults on the
+    /// destination without waiting out the match timer.
+    #[test]
+    fn an_opaque_flow_consults_on_the_destination_at_once() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_OPAQUE");
+        let dst: Ipv4Addr = "203.0.113.90".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) = rig(
+            &format!("IP-CIDR,{dst}/32,REJECT\nFINAL,PROXY"),
+            origin_port,
+        );
+        let a = host.connect(40004, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        // `\x01` is neither a method byte nor a TLS record type — both
+        // sniffers fail on the spot and the ip consult runs immediately.
+        host.tcp(a).send_slice(b"\x01\x02opaque").expect("send");
+        drive_ms(&mut tunnel, &mut host, 400);
+        assert!(
+            tunnel.refusals().iter().any(|r| r.contains("REJECT")),
+            "the ip rule refused: {:?}",
+            tunnel.refusals()
+        );
+        assert!(recorder.targets().is_empty());
+    }
+
+    /// Wait until the SYN has been adopted — the consult now waits on the
+    /// first payload, so `accepted` only moves once bytes arrive; the
+    /// established client state is the signal that the pending flow exists.
+    fn drive_until_accepted_pending(
+        tunnel: &mut Tunnel<loopback::Endpoint>,
+        host: &mut Net<loopback::Endpoint>,
+        handle: smoltcp::iface::SocketHandle,
+    ) {
+        for _ in 0..2000 {
+            tunnel.poll();
+            host.poll();
+            if host.tcp(handle).state() == tcp::State::Established {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!(
+            "the connection never established: {:?}",
+            host.tcp(handle).state()
         );
     }
 }
