@@ -1494,7 +1494,6 @@ dependencies = [
  "webpki-roots",
  "windows-sys 0.61.2",
  "x25519-dalek",
- "xtea",
 ]
 
 [[package]]
@@ -1893,15 +1892,6 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "zeroize",
-]
-
-[[package]]
-name = "xtea"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6d155751793947b57642656b5578b150f3f417696ce3cd8e9eaf62cb0d0362"
-dependencies = [
- "cipher 0.5.2",
 ]
 
 [[package]]

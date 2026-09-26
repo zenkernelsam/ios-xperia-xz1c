@@ -65,7 +65,8 @@ pub(crate) trait Crypt: Send + Sync {
 // The crypts only ever need "encrypt one block" — CFB feedback and decrypt
 // both reuse it.
 
-/// cipher-0.4 ciphers (blowfish/cast5/des/tea/xtea/twofish).
+/// cipher-0.4 ciphers (blowfish/cast5/des; tea/xtea/twofish/aes are
+/// cipher-0.5 or hand-rolled below).
 fn enc04<B>(cipher: &B, buf: &mut [u8])
 where
     B: cipher04::BlockCipher + cipher04::BlockEncrypt,
@@ -213,15 +214,17 @@ impl Tea {
         let [k0, k1, k2, k3] = self.0;
         let mut v0 = u32::from_be_bytes(b[0..4].try_into().unwrap());
         let mut v1 = u32::from_be_bytes(b[4..8].try_into().unwrap());
-        let mut sum = 0u32;
-        for _ in 0..16 {
+        // Binary: `sum` seeds at delta and feeds *both* halves before the
+        // end-of-body `sum += delta`; the loop runs `rounds >> 1` = 8 times.
+        let mut sum = 0x9e37_79b9u32;
+        for _ in 0..8 {
             v0 = v0.wrapping_add(
-                ((v1 << 4).wrapping_add(k0)) ^ v1.wrapping_add(sum) ^ ((v1 >> 5).wrapping_add(k1)),
+                k0.wrapping_add(v1 << 4) ^ v1.wrapping_add(sum) ^ k1.wrapping_add(v1 >> 5),
+            );
+            v1 = v1.wrapping_add(
+                k2.wrapping_add(v0 << 4) ^ sum.wrapping_add(v0) ^ k3.wrapping_add(v0 >> 5),
             );
             sum = sum.wrapping_add(0x9e37_79b9);
-            v1 = v1.wrapping_add(
-                ((v0 << 4).wrapping_add(k2)) ^ v0.wrapping_add(sum) ^ ((v0 >> 5).wrapping_add(k3)),
-            );
         }
         b[0..4].copy_from_slice(&v0.to_be_bytes());
         b[4..8].copy_from_slice(&v1.to_be_bytes());
@@ -231,8 +234,51 @@ impl Tea {
 fn enc_tea(c: &Tea, b: &mut [u8]) {
     c.enc_block(b)
 }
-fn enc_xtea(c: &xtea::Xtea, b: &mut [u8]) {
-    enc05(c, b)
+
+/// `DLWKcpXTeaBlockCrypt` — the RustCrypto `xtea` crate is little-endian
+/// (key, block in/out all `from_le_bytes`), which is a *different cipher* on
+/// the wire than the binary's big-endian XTEA. The binary precomputes
+/// `table[64]` exactly like x/crypto's `initCipher`:
+/// `table[i] = sum+k[sum&3]; sum+=delta; table[i+1] = sum+k[(sum>>11)&3]`.
+struct Xtea([u32; 64]);
+
+impl Xtea {
+    fn new(key: &[u8]) -> Xtea {
+        let k = [
+            u32::from_be_bytes(key[0..4].try_into().unwrap()),
+            u32::from_be_bytes(key[4..8].try_into().unwrap()),
+            u32::from_be_bytes(key[8..12].try_into().unwrap()),
+            u32::from_be_bytes(key[12..16].try_into().unwrap()),
+        ];
+        let mut table = [0u32; 64];
+        let mut sum = 0u32;
+        let mut i = 0;
+        while i < 64 {
+            table[i] = sum.wrapping_add(k[(sum & 3) as usize]);
+            i += 1;
+            sum = sum.wrapping_add(0x9e37_79b9);
+            table[i] = sum.wrapping_add(k[((sum >> 11) & 3) as usize]);
+            i += 1;
+        }
+        Xtea(table)
+    }
+    fn enc_block(&self, b: &mut [u8]) {
+        let mut v0 = u32::from_be_bytes(b[0..4].try_into().unwrap());
+        let mut v1 = u32::from_be_bytes(b[4..8].try_into().unwrap());
+        let mut i = 0;
+        while i < 64 {
+            v0 = v0.wrapping_add(((v1 << 4) ^ (v1 >> 5)).wrapping_add(v1) ^ self.0[i]);
+            i += 1;
+            v1 = v1.wrapping_add(((v0 << 4) ^ (v0 >> 5)).wrapping_add(v0) ^ self.0[i]);
+            i += 1;
+        }
+        b[0..4].copy_from_slice(&v0.to_be_bytes());
+        b[4..8].copy_from_slice(&v1.to_be_bytes());
+    }
+}
+
+fn enc_xtea(c: &Xtea, b: &mut [u8]) {
+    c.enc_block(b)
 }
 
 fn aes_cfb(key: &[u8]) -> Box<dyn Crypt> {
@@ -466,8 +512,7 @@ pub(crate) fn block_with_cryptor(name: &str, key: &[u8; 32]) -> Option<Box<dyn C
             })
         }
         "xtea" => {
-            use cipher05::KeyInit;
-            let c = xtea::Xtea::new(k[..16].try_into().unwrap());
+            let c = Xtea::new(&k[..16]);
             Box::new(CfbCrypt {
                 cfb: Cfb {
                     bs: 8,
@@ -485,4 +530,30 @@ pub(crate) fn block_with_cryptor(name: &str, key: &[u8; 32]) -> Option<Box<dyn C
 /// `arc4random_buf`/CCRandom nonce.
 pub(crate) fn fill_rand(buf: &mut [u8]) {
     let _ = getrandom::fill(buf);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Golden bytes from x/crypto (what kcp-go and the binary's
+    /// `encryptBlock:length:` implement): key `00112233…eeff` over block
+    /// `0123456789abcdef`. Guards against endian/round-count drift — the
+    /// RustCrypto `xtea` crate is little-endian and a different wire cipher.
+    #[test]
+    fn tea_xtea_match_xcrypto() {
+        let key = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+            0xEE, 0xFF,
+        ];
+        let blk = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+
+        let mut b = blk;
+        Tea::new(&key).enc_block(&mut b);
+        assert_eq!(b, [0xd6, 0x54, 0x61, 0x58, 0xb8, 0xf8, 0x02, 0x0c]);
+
+        let mut b = blk;
+        Xtea::new(&key).enc_block(&mut b);
+        assert_eq!(b, [0xb8, 0xbf, 0x28, 0x21, 0x62, 0x2b, 0x5b, 0x30]);
+    }
 }
