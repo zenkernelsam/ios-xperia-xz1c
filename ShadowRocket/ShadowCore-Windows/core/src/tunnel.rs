@@ -105,6 +105,9 @@ struct Flow {
     /// `flags & 0x800000` — armed post-consult on HTTP flows; tracks
     /// head/body boundaries and decides consult-vs-forward per chunk.
     pipe: Option<crate::tcp_sniff::HttpPipe>,
+    /// Which `DLWNetworkUsage` bucket this flow's bytes count toward —
+    /// `isVpn` split the same way: the direct backend's pointer.
+    direct_carried: bool,
     done: bool,
 }
 
@@ -171,6 +174,18 @@ struct ResolveOut {
     rule_url: Option<String>,
 }
 
+/// `parseHTTPProxyRequestWithData:`'s dispatch — which arm a finished
+/// head on the intercept address takes.
+enum ProxyArm {
+    /// The arm answered (usage page / swallowed) or refused inline.
+    Done,
+    /// CONNECT — `parseHTTPConnectRequest` consults and dials.
+    Connect,
+    /// Absolute-form with a host — `appendPendingData` +
+    /// `asyncMatchRuleWithBlock:`, the ordinary consult.
+    Consult,
+}
+
 /// The terminal state a refused consult leaves a pending flow in —
 /// `rejectWithResult:`'s two outcomes once no remote ever dialed.
 enum PendingEnd {
@@ -209,6 +224,10 @@ struct PendingFlow {
     /// The pool name standing behind a fake-IP destination (`domainOfAddress:`),
     /// already computed at accept — `startWithDomain:`'s name.
     pool_domain: Option<String>,
+    /// `flags & 0x400` — the destination was the runtime proxy-intercept
+    /// address (pool base+3), so head-complete runs
+    /// `parseHTTPProxyRequestWithData:` instead of the url consult.
+    proxy: bool,
     /// A resolved consult that refused — swallow or respond-then-close.
     end: Option<PendingEnd>,
 }
@@ -226,6 +245,183 @@ struct PipeWork {
     head: Vec<u8>,
     /// The chunk's tail — body prefix or the next head's start.
     rest: Vec<u8>,
+}
+
+/// `DLWNetworkStats` + `DLWNetworkUsage` — the counters the
+/// `sendNetworkUsage` page (`GET /` on the intercept address) serializes.
+/// Byte/req counters land in `p_*` first — the binary's pending counters —
+/// and `flush` folds them into the running totals while `*_per` takes the
+/// pending-over-active-seconds rate, exactly `flushPendingCounters`'s
+/// `pend / (now - active)` shape. `wifi`/`cellular` stay zero: the iface
+/// monitor feeding them has no Windows analogue.
+#[derive(Clone)]
+struct Usage {
+    reject_reqs: u64,
+    direct_reqs: u64,
+    proxy_reqs: u64,
+    direct_in: u64,
+    direct_out: u64,
+    proxy_in: u64,
+    proxy_out: u64,
+    direct_in_per: u64,
+    direct_out_per: u64,
+    proxy_in_per: u64,
+    proxy_out_per: u64,
+    p_direct_in: u64,
+    p_direct_out: u64,
+    p_proxy_in: u64,
+    p_proxy_out: u64,
+    /// `*Active` — the last flush that saw pending bytes, seconds since
+    /// `start`.
+    a_direct_in: f64,
+    a_direct_out: f64,
+    a_proxy_in: f64,
+    a_proxy_out: f64,
+    successes: u64,
+    failures: u64,
+    /// `startTime` — CFAbsoluteTime (seconds since 2001-01-01 UTC).
+    start: f64,
+    /// When the numbers were last folded, relative to the same clock.
+    clock_start: Instant,
+}
+
+impl Usage {
+    fn new() -> Usage {
+        // CFAbsoluteTime epoch is 978307200 unix seconds after 1970.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        Usage {
+            reject_reqs: 0,
+            direct_reqs: 0,
+            proxy_reqs: 0,
+            direct_in: 0,
+            direct_out: 0,
+            proxy_in: 0,
+            proxy_out: 0,
+            direct_in_per: 0,
+            direct_out_per: 0,
+            proxy_in_per: 0,
+            proxy_out_per: 0,
+            p_direct_in: 0,
+            p_direct_out: 0,
+            p_proxy_in: 0,
+            p_proxy_out: 0,
+            a_direct_in: 0.0,
+            a_direct_out: 0.0,
+            a_proxy_in: 0.0,
+            a_proxy_out: 0.0,
+            successes: 0,
+            failures: 0,
+            start: now - 978_307_200.0,
+            clock_start: Instant::now(),
+        }
+    }
+
+    /// `reject`/`direct`/`proxy` — one counted consult outcome.
+    fn req(&mut self, direct: bool) {
+        if direct {
+            self.direct_reqs += 1;
+        } else {
+            self.proxy_reqs += 1;
+        }
+    }
+
+    fn reject(&mut self) {
+        self.reject_reqs += 1;
+    }
+
+    /// Remote→client bytes on a settled flow — `*InBytes:`.
+    fn bytes_in(&mut self, direct: bool, n: usize) {
+        if direct {
+            self.p_direct_in += n as u64;
+        } else {
+            self.p_proxy_in += n as u64;
+        }
+    }
+
+    /// Client→remote bytes on a settled flow — `*OutBytes:`.
+    fn bytes_out(&mut self, direct: bool, n: usize) {
+        if direct {
+            self.p_direct_out += n as u64;
+        } else {
+            self.p_proxy_out += n as u64;
+        }
+    }
+
+    /// `flushPendingCounters` — pending folds into the totals and each
+    /// bucket that moved takes `pend / (now - lastActive)` as its rate.
+    fn flush(&mut self) {
+        let now = self.clock_start.elapsed().as_secs_f64();
+        let buckets = [
+            (
+                &mut self.p_direct_in,
+                &mut self.direct_in,
+                &mut self.direct_in_per,
+                &mut self.a_direct_in,
+            ),
+            (
+                &mut self.p_direct_out,
+                &mut self.direct_out,
+                &mut self.direct_out_per,
+                &mut self.a_direct_out,
+            ),
+            (
+                &mut self.p_proxy_in,
+                &mut self.proxy_in,
+                &mut self.proxy_in_per,
+                &mut self.a_proxy_in,
+            ),
+            (
+                &mut self.p_proxy_out,
+                &mut self.proxy_out,
+                &mut self.proxy_out_per,
+                &mut self.a_proxy_out,
+            ),
+        ];
+        for (pend, total, per, active) in buckets {
+            let p = std::mem::take(pend);
+            if p >= 1 {
+                let dt = now - *active;
+                if dt > 0.0 {
+                    *per = (p as f64 / dt) as u64;
+                }
+                *active = now;
+                *total += p;
+            }
+        }
+    }
+
+    /// `stats.dictionary:0` through `NSJSONSerialization` — the fifteen
+    /// counters plus startTime/inPerBytes/outPerBytes/successes/failures.
+    fn json(&mut self) -> String {
+        self.flush();
+        format!(
+            "{{\"rejectReqs\":{},\"directReqs\":{},\"directInBytes\":{},\"directOutBytes\":{},\
+             \"directInPerBytes\":{},\"directOutPerBytes\":{},\"proxyReqs\":{},\
+             \"proxyInBytes\":{},\"proxyOutBytes\":{},\"proxyInPerBytes\":{},\
+             \"proxyOutPerBytes\":{},\"wifiInBytes\":0,\"wifiOutBytes\":0,\
+             \"cellularInBytes\":0,\"cellularOutBytes\":0,\"startTime\":{},\
+             \"inPerBytes\":{},\"outPerBytes\":{},\"successes\":{},\"failures\":{}}}",
+            self.reject_reqs,
+            self.direct_reqs,
+            self.direct_in,
+            self.direct_out,
+            self.direct_in_per,
+            self.direct_out_per,
+            self.proxy_reqs,
+            self.proxy_in,
+            self.proxy_out,
+            self.proxy_in_per,
+            self.proxy_out_per,
+            self.start,
+            self.direct_in_per + self.proxy_in_per,
+            self.direct_out_per + self.proxy_out_per,
+            self.successes,
+            self.failures,
+        )
+    }
 }
 
 pub struct Tunnel<D: TunDevice> {
@@ -267,6 +463,9 @@ pub struct Tunnel<D: TunDevice> {
     /// connection look identical from outside. The UDP side keeps its reasons for the same
     /// purpose.
     refusals: Vec<String>,
+    /// `DLWNetworkUsage`'s counters — what the `GET /` page on the
+    /// intercept address reports.
+    usage: Usage,
     #[cfg(windows)]
     device_wait: poller::DeviceWait,
 }
@@ -296,6 +495,7 @@ impl<D: TunDevice> Tunnel<D> {
             direct: None,
             dispatch: None,
             refusals: Vec::new(),
+            usage: Usage::new(),
             #[cfg(windows)]
             device_wait: poller::DeviceWait::default(),
         }
@@ -885,7 +1085,6 @@ impl<D: TunDevice> Tunnel<D> {
         for w in std::mem::take(&mut self.consults) {
             worked |= self.service_pipe_consult(w);
         }
-
         // The UDP side every pass: a flow's reply arrives when its upstream decides to
         // send it, which is not when the client next sends something, so waiting for
         // ingress to service it would put the client's answer behind its own next query.
@@ -945,7 +1144,9 @@ impl<D: TunDevice> Tunnel<D> {
                 });
             let bytes = emit(spec, &w.head, &w.rest);
             let pool = Arc::clone(self.net.pool());
-            return Self::pipe_write(&mut self.flows[i], &pool, bytes);
+            let wrote = Self::pipe_write(&mut self.flows[i], &pool, bytes);
+            self.usage.bytes_out(self.flows[i].direct_carried, wrote);
+            return wrote > 0;
         }
 
         // `asyncMatchRuleWithBlock:` — a fresh url-tier consult.
@@ -954,12 +1155,20 @@ impl<D: TunDevice> Tunnel<D> {
         let (dst, pool_domain, port) = (f.dst, f.pool_domain.clone(), w.meta.port);
         match self.resolve_target(dst, pool_domain, port, &sniffed) {
             Ok(out) => {
-                let (ok, fail) = {
+                // The consult settled — count the req toward the bucket
+                // the carrier belongs to before the borrow starts.
+                let direct = self
+                    .direct
+                    .as_ref()
+                    .map_or(false, |d| Arc::ptr_eq(d, &out.carrier));
+                self.usage.req(direct);
+                let (ok, fail, dialed) = {
                     let f = &mut self.flows[i];
                     let bytes = emit(out.rewrite.clone(), &w.head, &w.rest);
                     let redial = gate == crate::tcp_sniff::PipeReuse::Move
                         || !Arc::ptr_eq(&out.carrier, &f.carrier);
                     let mut fail = None;
+                    let mut dialed = false;
                     let ok = if redial {
                         // `backendCloseSocket:` — the retained write tail
                         // invalidates with the old remote.
@@ -969,12 +1178,14 @@ impl<D: TunDevice> Tunnel<D> {
                                 let _ = remote.set_nonblocking(true);
                                 f.remote = remote;
                                 f.carrier = Arc::clone(&out.carrier);
+                                f.direct_carried = direct;
+                                dialed = true;
                                 Self::pipe_write(f, &Arc::clone(self.net.pool()), bytes)
                             }
                             Err(e) => {
                                 f.done = true;
                                 fail = Some(format!("{} could not be reached: {e}", out.target));
-                                false
+                                0
                             }
                         }
                     } else {
@@ -989,12 +1200,18 @@ impl<D: TunDevice> Tunnel<D> {
                             out.rule_url.clone(),
                         );
                     }
-                    (ok, fail)
+                    (ok, fail, dialed)
                 };
+                self.usage.bytes_out(self.flows[i].direct_carried, ok);
+                if dialed {
+                    self.usage.successes += 1;
+                } else if fail.is_some() {
+                    self.usage.failures += 1;
+                }
                 if let Some(m) = fail {
                     self.refuse(m);
                 }
-                ok
+                ok > 0
             }
             Err(r) => self.pipe_refusal(&w, i, r),
         }
@@ -1002,15 +1219,19 @@ impl<D: TunDevice> Tunnel<D> {
 
     /// Write emit bytes through the fsm (its pending tail keeps order) —
     /// a dry pool falls back to `held`, which drains first next pass.
-    fn pipe_write(f: &mut Flow, pool: &Arc<crate::buf::Pool>, bytes: Vec<u8>) -> bool {
+    /// Returns the accepted length so the usage counters can follow.
+    fn pipe_write(f: &mut Flow, pool: &Arc<crate::buf::Pool>, bytes: Vec<u8>) -> usize {
         if bytes.is_empty() {
-            return false;
+            return 0;
         }
         match Buf::copy_from(pool, &bytes, true) {
-            Some(b) => matches!(f.fsm.write_to_remote(&b, &mut *f.remote), Ok(_)),
+            Some(b) => match f.fsm.write_to_remote(&b, &mut *f.remote) {
+                Ok(_) => b.len(),
+                Err(_) => 0,
+            },
             None => {
                 f.held.extend_from_slice(&bytes);
-                true
+                bytes.len()
             }
         }
     }
@@ -1020,6 +1241,7 @@ impl<D: TunDevice> Tunnel<D> {
     fn pipe_refusal(&mut self, w: &PipeWork, i: usize, r: Refusal) -> bool {
         let (data, swallow) = match r {
             Refusal::Reject(d) => {
+                self.usage.reject();
                 self.refuse("the pipeline rule says REJECT".to_string());
                 match crate::reject::reject_data(d.name.as_deref(), d.value, true) {
                     Some(data) => (data, false),
@@ -1064,7 +1286,15 @@ impl<D: TunDevice> Tunnel<D> {
         };
         // The pool answers at accept — gateway, black-hole and unnamed
         // members are refused before any byte arrives.
+        // `acceptTcp:` — dst == the runtime intercept address (the pool's
+        // base+3 slot, `xmmword_100801428+16`) takes flag `0x400`: any TCP
+        // port, heads parse via `parseHTTPProxyRequestWithData:`.
+        let proxy = match dst {
+            IpAddress::Ipv4(v4) => self.is_intercept(v4),
+            IpAddress::Ipv6(_) => false,
+        };
         let pool_domain = match dst {
+            _ if proxy => None,
             IpAddress::Ipv4(v4) => match self.pool_lookup(v4) {
                 Ok(name) => name,
                 Err(why) => {
@@ -1097,8 +1327,21 @@ impl<D: TunDevice> Tunnel<D> {
             pending: Vec::new(),
             client_eof: false,
             pool_domain,
+            proxy,
             end: None,
         });
+    }
+
+    /// `acceptTcp:`'s `0x400` compare — the pool's third derived address
+    /// (base+3) is the HTTP-proxy intercept. UDP/80 to it stays the
+    /// gateway control channel; this is the TCP side only.
+    fn is_intercept(&self, dst: Ipv4Addr) -> bool {
+        self.udp
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .map_or(false, |e| {
+                matches!(e.pool().derived(dst), Some(Derived::Gateway))
+            })
     }
 
     /// Move bytes for one flow. Returns whether it made progress.
@@ -1108,6 +1351,7 @@ impl<D: TunDevice> Tunnel<D> {
             net,
             flows,
             consults,
+            usage,
             ..
         } = self;
         // Taken before the socket borrows the stack, so a flow can still reach
@@ -1138,6 +1382,7 @@ impl<D: TunDevice> Tunnel<D> {
                     if let Some(pipe) = f.pipe.as_mut() {
                         pipe.feed_resp(&f.to_client[start..start + n]);
                     }
+                    usage.bytes_in(f.direct_carried, n);
                     moved = true;
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1183,6 +1428,7 @@ impl<D: TunDevice> Tunnel<D> {
                 match f.fsm.write_to_remote(&f.rx, &mut *f.remote) {
                     Ok(Some(_)) => {
                         off += n;
+                        usage.bytes_out(f.direct_carried, n);
                         moved = true;
                     }
                     Ok(None) => break,
@@ -1201,6 +1447,7 @@ impl<D: TunDevice> Tunnel<D> {
                 match f.fsm.write_to_remote(&f.rx, &mut *f.remote) {
                     Ok(Some(_)) => {
                         f.rx_holds = false;
+                        usage.bytes_out(f.direct_carried, f.rx.len());
                         moved = true;
                     }
                     Ok(None) => {}
@@ -1275,14 +1522,20 @@ impl<D: TunDevice> Tunnel<D> {
                         };
                         match emit {
                             Emit::Raw => match f.fsm.write_to_remote(&f.rx, &mut *f.remote) {
-                                Ok(Some(_)) => moved = true,
+                                Ok(Some(_)) => {
+                                    usage.bytes_out(f.direct_carried, f.rx.len());
+                                    moved = true;
+                                }
                                 Ok(None) => f.rx_holds = true,
                                 Err(_) => f.done = true,
                             },
                             Emit::Merge(bytes) => {
                                 if let Some(b) = Buf::copy_from(&pool, &bytes, true) {
                                     match f.fsm.write_to_remote(&b, &mut *f.remote) {
-                                        Ok(_) => moved = true,
+                                        Ok(_) => {
+                                            usage.bytes_out(f.direct_carried, b.len());
+                                            moved = true;
+                                        }
                                         Err(_) => f.done = true,
                                     }
                                 }
@@ -1458,6 +1711,25 @@ impl<D: TunDevice> Tunnel<D> {
     /// into a relayed one, carrying `pending` into `held` so the sniffed
     /// bytes reach the peer verbatim and ahead of anything newer.
     fn promote_pending(&mut self, mut pf: PendingFlow, sniffed: Sniffed) {
+        // `parseHTTPProxyRequestWithData:` — the `0x400` head-complete
+        // arm. A finished head on the intercept address answers the
+        // usage page, the 503 gate, or the CONNECT tunnel itself; only
+        // an absolute-form request falls into the ordinary consult.
+        if pf.proxy {
+            if let Sniffed::Http(r) = &sniffed {
+                match self.proxy_head(&mut pf, r) {
+                    ProxyArm::Done => {
+                        self.pending.push(pf);
+                        return;
+                    }
+                    ProxyArm::Connect => {
+                        self.promote_connect(pf, r.clone());
+                        return;
+                    }
+                    ProxyArm::Consult => {}
+                }
+            }
+        }
         let out = match self.resolve_target(pf.dst, pf.pool_domain.clone(), pf.port, &sniffed) {
             Ok(t) => t,
             Err(r) => {
@@ -1485,10 +1757,16 @@ impl<D: TunDevice> Tunnel<D> {
             let _ = pipe.feed_req(&pf.pending);
             pipe
         });
+        let direct = self
+            .direct
+            .as_ref()
+            .map_or(false, |d| Arc::ptr_eq(d, &out.carrier));
+        self.usage.req(direct);
         match out.carrier.dial(&out.target) {
             Ok(remote) => {
                 let _ = remote.set_nonblocking(true);
                 if let Some(rx) = self.net.pool().get(true) {
+                    self.usage.successes += 1;
                     self.flows.push(Flow {
                         handle: pf.handle,
                         fsm: StreamFsm::new(),
@@ -1508,6 +1786,7 @@ impl<D: TunDevice> Tunnel<D> {
                         fin_sent: false,
                         swallow: false,
                         pipe,
+                        direct_carried: direct,
                         done: false,
                     });
                     self.accepted += 1;
@@ -1516,8 +1795,140 @@ impl<D: TunDevice> Tunnel<D> {
             // A node we cannot reach is this flow's problem, not the tunnel's:
             // reset it so the client sees a refusal rather than a hang.
             Err(e) => {
+                self.usage.failures += 1;
                 self.refuse(format!("{} could not be reached: {e}", out.target));
                 self.net.tcp(pf.handle).abort();
+            }
+        }
+    }
+
+    /// `parseHTTPProxyRequestWithData:` — the intercept flow's
+    /// head-complete dispatch. An absolute-form request with a host
+    /// falls back to the ordinary consult — the binary's
+    /// `appendPendingData` + `asyncMatchRuleWithBlock:` arm, which here
+    /// is just `promote_pending`'s own tail.
+    fn proxy_head(&mut self, pf: &mut PendingFlow, r: &crate::tcp_sniff::HttpResolve) -> ProxyArm {
+        if r.target.starts_with('/') {
+            // `sendNetworkUsage` — `HTTP/1.1 200` + the stats JSON +
+            // `Connection: close`, which `closeAfterResponse:` maps to
+            // Respond-then-close.
+            let body = self.usage.json();
+            pf.end = Some(PendingEnd::Respond {
+                data: format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .into_bytes(),
+                off: 0,
+            });
+            pf.pending.clear();
+            return ProxyArm::Done;
+        }
+        if r.host.as_deref().map_or(true, |h| h.is_empty()) {
+            // `sendUnavailableMessage` is gated on `flags & 0x80000`,
+            // which only the CONNECT arm sets — so at head-1 the 503
+            // is unreachable and the binary silently holds the bytes.
+            // The swallow end is the observable equivalent.
+            pf.end = Some(PendingEnd::Swallow);
+            pf.pending.clear();
+            return ProxyArm::Done;
+        }
+        if r.method == "CONNECT" {
+            return ProxyArm::Connect;
+        }
+        // `protocol = "HTTP"; flags |= 0x10000000; appendPendingData;`
+        // `asyncMatchRuleWithBlock:` — consult like a matched head.
+        ProxyArm::Consult
+    }
+
+    /// `parseHTTPConnectRequest` — `routingRuleOfUserAgent:host:` then
+    /// the ordinary settle: a reject still gets `rejectWithResult:`'s
+    /// typed bytes (`0x80000` rides the `0x81000` mask), a dial writes
+    /// `sendContinueMessage`'s 200 and the flow turns opaque; a dial
+    /// failure is `sendUnavailableMessage`'s 503.
+    fn promote_connect(&mut self, mut pf: PendingFlow, r: crate::tcp_sniff::HttpResolve) {
+        let host = r.host.clone().unwrap_or_else(|| pf.dst.to_string());
+        let port = r.port;
+        let dst_s = pf.dst.to_string();
+        // `routingRuleOfUserAgent:host:` — host-tier only; no rules →
+        // the backend itself, mirroring `resolve_target`'s arm.
+        let (target, carrier) = match self.rules.clone() {
+            None => (format!("{host}:{port}"), Arc::clone(&self.backend)),
+            Some(rules) => {
+                let mut d = rules.routing_rule_of_domain_ip_port(
+                    Some(host.as_str()),
+                    Some(dst_s.as_str()),
+                    port,
+                );
+                match self.settle_decision(
+                    &mut d,
+                    Some(host.clone()),
+                    Some(dst_s),
+                    &host,
+                    host.clone(),
+                    port,
+                    pf.dst,
+                ) {
+                    Err(r2) => {
+                        self.finish_refusal(pf, &Sniffed::Http(r), r2);
+                        return;
+                    }
+                    Ok(t) => t,
+                }
+            }
+        };
+        let direct = self
+            .direct
+            .as_ref()
+            .map_or(false, |d2| Arc::ptr_eq(d2, &carrier));
+        self.usage.req(direct);
+        match carrier.dial(&target) {
+            Ok(remote) => {
+                let _ = remote.set_nonblocking(true);
+                if let Some(rx) = self.net.pool().get(true) {
+                    self.usage.successes += 1;
+                    self.flows.push(Flow {
+                        handle: pf.handle,
+                        fsm: StreamFsm::new(),
+                        remote,
+                        carrier: Arc::clone(&carrier),
+                        dst: pf.dst,
+                        port: pf.port,
+                        pool_domain: pf.pool_domain.clone(),
+                        rx,
+                        rx_holds: false,
+                        // `ackTcpRecved:0` — the CONNECT head is
+                        // consumed; the client sees `sendContinueMessage`'s
+                        // 200 instead.
+                        held: Vec::new(),
+                        to_client: b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec(),
+                        to_client_off: 0,
+                        held_since: None,
+                        remote_eof: false,
+                        client_eof: pf.client_eof,
+                        fin_sent: false,
+                        swallow: false,
+                        // `0x80000`'s tunnel — opaque bytes both ways;
+                        // no pipeline tracker.
+                        pipe: None,
+                        direct_carried: direct,
+                        done: false,
+                    });
+                    self.accepted += 1;
+                }
+            }
+            Err(e) => {
+                self.usage.failures += 1;
+                self.refuse(format!("{target} could not be reached: {e}"));
+                // `sendUnavailableMessage` — `0x80000` is set for a
+                // CONNECT, so the 503 fires.
+                pf.end = Some(PendingEnd::Respond {
+                    data: b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n".to_vec(),
+                    off: 0,
+                });
+                pf.pending.clear();
+                self.pending.push(pf);
             }
         }
     }
@@ -1550,6 +1961,7 @@ impl<D: TunDevice> Tunnel<D> {
             }
             Refusal::Reject(d) => d,
         };
+        self.usage.reject();
         self.refuse(if d.is_reject_drop() {
             "the rule says REJECT-DROP".to_string()
         } else {
@@ -3578,6 +3990,196 @@ mod tests {
             got.windows(8).any(|w| w == b"HTTP/1.1"),
             "the canned response reached the client: {:?}",
             String::from_utf8_lossy(&got)
+        );
+    }
+
+    /// A rig with the UDP side installed — the pool exists, so the
+    /// intercept address (base+3) accepts TCP. Returns it too.
+    fn rig_proxy(
+        conf: &str,
+        origin_port: u16,
+    ) -> (
+        Tunnel<loopback::Endpoint>,
+        Net<loopback::Endpoint>,
+        Arc<Recorder>,
+        Ipv4Addr,
+    ) {
+        let (mut tunnel, host, recorder) = rig(conf, origin_port);
+        tunnel.intercept_udp(
+            "127.0.0.1:9".parse().expect("an address"),
+            53,
+            udp::Gates::default(),
+            None,
+            None,
+        );
+        let gw = tunnel
+            .udp()
+            .expect("installed")
+            .lock()
+            .expect("lock")
+            .pool()
+            .gateway_address();
+        (tunnel, host, recorder, gw)
+    }
+
+    /// An echo server — after the 200 a CONNECT tunnel relays these
+    /// bytes untouched in both directions.
+    fn spawn_echo() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind echo");
+        let port = l.local_addr().expect("echo addr").port();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { break };
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// `parseHTTPProxyRequestWithData:`'s `hasPrefix:@"/"` arm — a bare
+    /// origin-form head on the intercept address answers
+    /// `sendNetworkUsage`'s 200 + JSON, then closes.
+    #[test]
+    fn the_usage_page_answers_on_the_intercept_address() {
+        let (mut tunnel, mut host, recorder, gw) = rig_proxy("FINAL,PROXY", 80);
+        let a = host.connect(40020, SocketAddr::from((gw, 80)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .expect("usage request");
+        let got = drive_recv(&mut tunnel, &mut host, a, 2000);
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text:?}");
+        assert!(
+            text.contains("\"directReqs\"")
+                && text.contains("\"proxyInBytes\"")
+                && text.contains("\"startTime\""),
+            "the stats dict serialized: {text:?}"
+        );
+        assert!(recorder.targets().is_empty(), "the page dialled nothing");
+    }
+
+    /// `parseHTTPConnectRequest` — a CONNECT on the intercept address
+    /// consults the host tier, dials, writes
+    /// `sendContinueMessage`'s 200, and relays opaquely afterwards.
+    #[test]
+    fn a_connect_on_the_intercept_tunnels_the_bytes() {
+        let echo_port = spawn_echo();
+        let (mut tunnel, mut host, recorder, gw) = rig_proxy("FINAL,PROXY", 443);
+        let a = host.connect(40021, SocketAddr::from((gw, 443)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(format!("CONNECT x.test:{echo_port} HTTP/1.1\r\n\r\n").as_bytes())
+            .expect("connect head");
+        let got = drive_recv(&mut tunnel, &mut host, a, 2000);
+        assert!(
+            got.starts_with(b"HTTP/1.1 200 Connection established"),
+            "the 200 continue: {:?}",
+            String::from_utf8_lossy(&got)
+        );
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("x.test:{echo_port}")],
+            "the CONNECT target dialled"
+        );
+        // Post-200 bytes are the opaque tunnel — the head never
+        // forwarded, and neither does the response parser matter.
+        host.tcp(a)
+            .send_slice(b"\xde\xad\xbe\xefPING")
+            .expect("opaque bytes");
+        let got = drive_recv(&mut tunnel, &mut host, a, 1500);
+        assert!(
+            got.windows(8).any(|w| w == b"\xde\xad\xbe\xefPING"),
+            "the echo came back untouched: {got:?}"
+        );
+    }
+
+    /// The absolute-form arm — `asyncMatchRuleWithBlock:` consults the
+    /// head's url and the rewritten head forwards on the dial.
+    #[test]
+    fn an_absolute_form_request_through_the_intercept_dials() {
+        let origin_port = spawn_keepalive_origin();
+        let (mut tunnel, mut host, recorder, gw) = rig_proxy("FINAL,PROXY", 80);
+        let a = host.connect(40022, SocketAddr::from((gw, 80)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(
+                format!("GET http://x.test:{origin_port}/abs HTTP/1.1\r\nHost: x.test:{origin_port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .expect("absolute request");
+        let got = pump_responses(&mut tunnel, &mut host, a, 1);
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("x.test:{origin_port}")],
+            "the url's host dialled"
+        );
+        assert!(
+            got.windows(8).any(|w| w == b"HTTP/1.1"),
+            "the origin answered: {:?}",
+            String::from_utf8_lossy(&got)
+        );
+    }
+
+    /// `rejectWithResult:` on a `0x80000` flow — a refused CONNECT still
+    /// writes the typed reject bytes (the flag rides the `0x81000`
+    /// mask), and no dial happens.
+    #[test]
+    fn a_rejected_connect_gets_the_typed_response() {
+        let (mut tunnel, mut host, recorder, gw) =
+            rig_proxy("DOMAIN-SUFFIX,b.test,REJECT\nFINAL,PROXY", 443);
+        let a = host.connect(40023, SocketAddr::from((gw, 443)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"CONNECT b.test:443 HTTP/1.1\r\n\r\n")
+            .expect("refused connect");
+        let got = drive_recv(&mut tunnel, &mut host, a, 2000);
+        assert!(
+            got.windows(8).any(|w| w == b"HTTP/1.1"),
+            "the typed reject reached the client: {:?}",
+            String::from_utf8_lossy(&got)
+        );
+        assert!(recorder.targets().is_empty(), "a refused CONNECT dialled");
+    }
+
+    /// `sendUnavailableMessage` — the dial failing on a CONNECT answers
+    /// the 503 rather than a bare reset (`flags & 0x80000` is set).
+    #[test]
+    fn a_connect_dial_failure_answers_503() {
+        let (mut tunnel, mut host, recorder, gw) = rig_proxy("FINAL,PROXY", 443);
+        let a = host.connect(40024, SocketAddr::from((gw, 443)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"CONNECT dead.test:1 HTTP/1.1\r\n\r\n")
+            .expect("failing connect");
+        // The refused outbound dial is a real OS `connect` — on this box it
+        // burns ~2s inside one `poll()` before the error comes back, so the
+        // window has to cover the dial plus the flush that follows it.
+        let got = drive_recv(&mut tunnel, &mut host, a, 8000);
+        assert!(
+            got.starts_with(b"HTTP/1.1 503 Service Unavailable"),
+            "the 503: {:?} state={:?} refusals={:?} targets={:?}",
+            String::from_utf8_lossy(&got),
+            host.tcp(a).state(),
+            tunnel.refusals(),
+            recorder.targets()
+        );
+        assert_eq!(
+            recorder.targets(),
+            vec!["dead.test:1".to_string()],
+            "the attempt was still recorded"
         );
     }
 }

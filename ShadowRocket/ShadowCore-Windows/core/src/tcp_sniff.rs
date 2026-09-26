@@ -1495,6 +1495,10 @@ pub struct HttpResolve {
     /// `stream.url` — synthesized `http://host[:port]/path` for an
     /// origin-form target, `h:p`/`[v6]:p` for CONNECT, else verbatim.
     pub url: String,
+    /// The request-target verbatim — `stream.url` *before* the
+    /// origin-form synthesis. `parseHTTPProxyRequestWithData:`'s
+    /// `hasPrefix:@"/"` gate reads this form, not `url`.
+    pub target: String,
     /// `stream.userAgent` — the `ruleOfUrl:userAgent:host:port:` arg.
     pub ua: Option<String>,
     /// `httpParser.method` — `redirect:` reads it: GET/HEAD (llhttp 1/2)
@@ -1548,6 +1552,7 @@ impl HttpSniffer {
         HttpResolve {
             host,
             port,
+            target: head.url.clone(),
             url,
             ua: head.user_agent.clone(),
             method: head.method.clone(),

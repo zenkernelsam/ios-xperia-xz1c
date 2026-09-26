@@ -5,7 +5,7 @@ iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1�
 candidate_head: UNSET
 candidate_fingerprint: UNSET
 feedback_seen: R011
-updated_at: 2026-09-25
+updated_at: 2026-09-27
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
@@ -2196,3 +2196,441 @@ powershell -NoProfile -ExecutionPolicy Bypass -File core\scripts\w3-admin-verify
 - Fold: `Resolver::proxy_paths` (name → resolved `chain_path` hops), `dial_via_proxy` (resolve_policy → `build_named_chain` → `build_pre_tls_with` (dns-server `peer`/`skip-cert-verify`/ALPN `dot`) → nextTLS arm → `resolve_ptr` → `dial(resolver)`), `Pooled::Dob` on the emitted TLS stream speaking `[len][msg]`, `TlsBackend::tls_wrap_with` + `Registry::{build_pre_tls_with, build_next_tls}`, `framed_exchange`/`read_frame` `?Sized`, `chain_tests` relay helper made `pub(crate)`, main.rs feeds `with_proxy_paths`.
 - Tests: +3 legs — unresolved policy → "proxy unavailable", `proxy=` on UDP-class keeps datagram, live SOCKS5 forward carries a TLS'd DoT frame with the CONNECT aimed at the resolver (`dot` ALPN + insecure honored). Suite: **1069/0 real / 146 ignored** (2 probe-cache dns legs are the same parallel-load flake family — pass solo).
 - Parked: `supportsL3` dnsRelay (WireGuard-class `lowSocket` — no L3 socket pool yet), `supportsRemoteECH` deferred-connect (ECH prep is async on the binary's queue; my resolver has no ECH fetch for the proxy path), `addressWithHost:port:` nil → `lookupHost:options:ech:` re-resolve retry arm.
+
+
+## A68d-r/A69 — hasNewProxy gate + uppercase group items + group accessors
+
+- HEAD: `281445d2` — `A68d/A69: hasNewProxy gate + uppercase group items, verbatim group keys`
+- Evidence: `-[DLWDNSServer hasNewProxy]` (`proxy=` present && `!isDirect` && `policy.isVpn` — an unresolved policy never elects the proxy socket), `-[DLWDNSRulePolicy isVpn]`/`initWithPolicy:` (empty `proxy=` → DIRECT), `-[DLWPolicyGroup initWithName:value:]` (items `uppercaseString`, `type` `lowercaseString`, kv `dlw_stripSpace` both sides, empty value → `type=""`), `-[DLWRuleManager parsePolicyGroups]` (config dict keys stay verbatim) vs `updateProxyGroup:` (runtime keys `uppercaseString`), `-[DLWPolicyGroup policy]`/`-[DLWGroupTester policy]` initial `lastPolicy` (fallback → `firstObject`, else `selectedItem`), `-[DLWPolicyGroup URL/interval/timeout/tolerance/isUse/isHidden]` defaults, `-[DLWGroupTesterResult scoreForOnce]` (0.4/0.4/0.2 exp decay over tcp/ttfb/total ms, sub-1ms legs pinned, clamp [0,100]).
+- Fold: `dial_via_proxy` → `Option<Pooled>` (unresolved policy → direct dial, "proxy unavailable" retired to the nil-server TOCTOU arm); `server_named` → `eq_ignore_ascii_case` (`serversTable`+queries both uppercase in the binary); `[Proxy Group]` parse stores uppercase items / lowercase type / stripped kv; `resolve_policy` consults `group.policy()`; `PolicyGroup::{is_load_balance,is_random,speed_test,policy,url,interval,timeout,tolerance,is_use,is_hidden}` + `group_score`; `PROXY` built-in registers the running node's hops.
+- Tests: fixtures re-spelled for the verbatim-key/uppercase-item quirk; +4 DobSocket legs green incl. `proxy=DIRECT` plain-wire and `PROXY` built-in. Full suite: **1073 passed / 0 real failures / 146 ignored, exit 101-with-flakes** — queue timer + ECH-refresh legs are the parallel-load flake family, all pass solo (exit 0).
+- Parked: `DLWGroupTester` async probe engine (dispatch timer, per-item `DLWFallbackTestContext` TCP+TTFB measurement, winner writes `lastPolicy`) — the group tables now answer their *initial* policy correctly but never re-test.
+
+
+
+## A69 — `DLWGroupTester` — probe engine + live group selection
+
+- HEAD: `fc63e168` — `A69: DLWGroupTester — probe engine + live group selection state`
+- Evidence: `-[DLWGroupTester policy]`/`policyWithHost:`/`_lookupPolicyWithHost:` (flags&4 → `selectedName`/`lastPolicy`; seed = fallback?`items[0]`:`selectedItem` + `lastActive`; stale by `interval` → `_resetPolicyGroup`; speedTest → dispatch test; LB = per-host LRU-sticky round-robin via `GCDLRUCache objectForKey:object:` **get-or-insert**, random = per-call `arc4random_uniform`, hostless → `selectedItem`), `_lookupNextPolicy:` (ring rotate, emptied → reseed), `_resetPolicyGroup` (items reseed + `policyIndex`=incumbent pos), `_finishTesting` (fallback: items prune to alive + first-alive `lastPolicy`; url-test: score-desc sort + `_needsUpdatePolicyWithWinner:currentKey:` — same uuid / equal non-empty title → NO, winner.score>incumbent.score && |Δtotal|>tolerance → YES), `_sortUrlTestResultItems` (sub_1001683A4 — score desc via py_eval), `-[DLWGroupTesterResult initWithConnectTime:responseTime:]`/`scoreForOnce`, `-[DLWPolicyGroup selectedName]` (verbatim `policy-select-name`, NO uppercase/membership check), `-[DLWPolicyGroup URL]` (gstatic default in-place → `proxy-test-url` unreachable for policy groups), `_startTestStream` (items → `lookupGroupPolicies:` → `serversWithNames:` → `_serversByPrioritizingKey:` → `DLWTestStream` per server, `parallelCount` 5/16/24), `DLWTestStream` (`isPreTLSBackendRequired`=0, `generateRequestData` HEAD+curl/7.64.1, `connectTime`=elapsed@connect (zeroed for L3), `responseTime`=first-byte−request-start, success = llhttp completed && status 200–499, `URL.port` else **80** — no TLS wrap), `_handleTestStreamDisconnect:` (times keyed by title.uppercase + uuid + `itemsForServer` alias fan-out), `serversWithNames:` → `_appendServers:key:` (DLWGroup items expand recursively, keys `uppercaseString`).
+- Fold: `rules.rs` — `TestResult{new(connect_s,response_s)}`, `GroupTester` (last_policy/last_server_id/last_active/policy_index/items ring/host_cache/times/testing/needs_test/rng), `policy_with_host`, `lookup_next_policy`, `reset_items`, `finish_testing` incl. the hysteresis + uuid/title short-circuits, `PolicyGroup::selected_name`; `Rules.testers` + `tester_notify` mpsc, `resolve_policy_with_host` (chase consults tester on speedTest groups, non-speedTest → `selectedItem`); `group_test.rs` — engine thread draining `tester_notify`, per-round: reset+testing flag, item→policy→server resolution, uuid/title dedupe + incumbent-first ordering, `parallel_count` batches of probe threads with group `timeout` deadline, `times` keyed by item/uuid/title.upper, `finish_testing`; `main.rs` spawns the engine when speedTest groups exist.
+- Tests: +11 legs — LB sticky RR + wraparound, reset-at-incumbent, ring rotation+reseed, fallback first-alive pruning, tolerance hysteresis, uuid short-circuit, `resolve_policy_with_host`, request bytes, `url_parts` 80-default, **live rounds**: url-test through direct stubs lands a winner; fallback through a dead socks5 node skips it and `resolve_policy` answers the survivor. Suite: **1082 passed / 0 real / 146 ignored** (5 queue+dns parallel-load flakes pass solo).
+- Parked: per-flow `policyWithHost:` on the TCP data path (single-backend model resolves groups at policy-chase time, hostless — the `proxyNameAtIndex:host:` arm needs per-flow server resolution), `DLWFallbackTestContext` early-interim result application (`_applyInterimResultIfNeeded`), DLWGroup (subscription-server groups) testers, active socket kill on timeout (abandoned threads rely on OS timeouts).
+
+
+## A70 — `serverWithName:` bound-server dispatch — per-flow backend pick
+
+- HEAD: `04ce75e5` — `A70: serverWithName: bound-server dispatch — per-flow backend pick`
+- Evidence: `-[DLWRuleResult maybeVpnWithHost:name:]` (flags&0x80 gate → flags|0x80; `isTailscale||name==TAILSCALE` → name=TAILSCALE + server/group=nil + flags|0x240; name non-nil → kept, nil → `proxyNameWithResult:host:group:` (ruleType 1-3 → query as host, type 6 → CIDR-masked network, ruleType 13 → index -1); `serverWithName:group:` → `_server`/`_group` out-params; bound → flags|0x40 (+ DLWGroup arm → `localizedDescription`), nil → `REJECT`-prefix → 0x20 else 0x10), `-[DLWServerManager serverWithName:group:]` (empty→nil; uppercase DIRECT/REJECT/REJECT-*→nil; `servers` empty→nil; `PROXY`→`serverOrGroup`; `serversTable[name]` uuid-keyed hit → `DLWGroup` arm → `_proxyServerResultWithGroup:speedTest:depth:` recursion, `DLWServerResult` unwraps to server+group; miss → serverOrGroup → `PROXY` → `current` → `_currentServer`), `-[DLWRuleManager proxyNameAtIndex:host:group:]` (index -1→PROXY; `proxies[i]` → `policyGroups[name]` chase via `policyWithHost:`/`policy`, 5-deep, equal-or-nil answer stops, nil→PROXY), `_prepareServersTable:`/`_addServerObject:`/`_indexServerObject:` (serversTable keyed by `uuid`, objects = servers + subscription DLWGroups — **DLWPolicyGroup never enters it**), `-[DLWRuleManager parsePolicyGroups]` (policy groups populate `policyGroups` only), `-[DLWRuleResult isTailscale]` (chained result | name==TAILSCALE | flags&0x200 | value bit 34).
+- Fold: `Decision.server` + `is_tailscale` + `vpn_pending`; `Rules::settle_server` (full arm set); `Config::bound_server` (serverWithName funnel — policy-group names miss to `current`, a decoded quirk, *not* a bug); `backend::Dispatch` (cfg + current + default + per-title backend cache, `chain_path`+`build_named_chain`/`build_stream` aware); `Tunnel::set_dispatch` + `outbound_target` bind→dispatch; `inbound::bind` shared funnel — `decide`, the socks5 UDP-associate consult, and the dial-failure `rule_of_final` retry all bind the FINAL/policy-named server; `Pick::Proxy` carries the bound backend (build failure → refuse, not the wrong node); `udp_entry::set_dispatch` + `settle_decision` + `send_via_backend` backend param; `main.rs` constructs `Arc<Dispatch>` once for the TUN thread + listener consult. TAILSCALE answers refuse (DLWTailscaleSocket unimplemented).
+- Tests: +5 legs — `bound_server` contract (PROXY/named/miss/DIRECT/REJECT*/empty/empty-table), `settle_server` arms (bound/direct-shadow/reject-shadow/tailscale/idempotent), `is_tailscale` (value bit 34 + chain), `Dispatch` cache+`Arc::ptr_eq` semantics, **live interop**: `DOMAIN,probe.test,NODE-B` picks NODE-B's socks5 backend and its CONNECT lands at that node's relay; `GROUP-A` name falls back to the running node (binary-faithful). Full suite: **1092 passed / 0 failed / 146 ignored, exit 0**.
+- Note: this is the missing link making policy groups serve real traffic — the default-policy arm (`proxies[index]` → group chase) is next; a `[General] default`-as-group selection would make `url-test`/`load-balance` steer flows. Subscription `DLWGroup`s remain unparsed (separate feature).
+- Parked: `DLWGroup` (subscription-server groups) parse+`serverId`/`selectedServerId` chase, `serverOrGroup` as a distinct UI-selection object, per-flow `policyWithHost:` host for the group-default arm.
+
+
+## A70b — group-as-default chase (4695b91a)
+
+`Dispatch::bound(name, host, rules)` — `PROXY` resolves the running
+selection's title through `resolve_policy_with_host` so a policy group
+as `serverOrGroup` steers real traffic (host-aware: LB round-robin,
+url-test, fallback, random). Terminal nodes bind; unresolved terminals
+fall back to the running node. LB stickiness + rotation verified via
+`proxy_binds_through_a_group_default`.
+
+- cargo fmt --check: clean
+- cargo test --bin shadowcore: 1093 passed / 0 failed / 146 ignored (exit 0)
+
+## R011-F01/F02 修订复核（本轮重验）
+
+R011 两项修订已在候选内（`core/scripts/w3-admin-verify.ps1`）：
+- F01：`Get-TestNamedAdapters` 预检在任何 DLL copy/env/leg/windows-env 之前精确查询 `ShadowCore`/`ShadowCore7`；任一既有 adapter（无论 Wintun 与否）输出 `BLOCKED` 并 fail closed，零真实查询走 `-FixtureAdapters`。
+- F02：`-DryRun` 分流到纯 plan —— 仅项目内 hash/存在性读取；mutation journal（copy/remove/env/pnp/leg/devicequery）计数打印，cleanup 为声明式。
+
+本轮实测（exit codes 真实）：
+- `w3-admin-verify.ps1 -HarnessSelfTest` → exit 0，`W3-HARNESS-SELFTEST: PASS`（watchdog 3s 树杀、guard 10 fixture、ownership 4 fixture、preflight-block 4 fixture 全阻断且 journal 全零、fault 3 类全非零+cleanup 仍执行、clean dry-run PASS+journal 全零）。
+- `cargo test --bin shadowcore` → **1093 passed / 0 failed / 146 ignored**（exit 0）
+- `cargo fmt --check` → clean
+- `probe.py` → feedback_seen=R011；HEAD `4695b91a`（A70b 已提交：group-as-default chase）
+
+真实管理员腿仍待 R012 放行后用户一次 UAC 运行；脚本侧阻断项已全部闭环。
+
+## A71b — mux-over-mKCP interop fix + Xray verification (e9906348)
+
+- Bug: `mux_cool::pump` treated a nonblocking transport's `WouldBlock` as session death (`dead="operation would block"` → `BrokenPipe`). Invisible under TCP, fatal on mkcp's nonblocking UDP socket — the very first empty read killed every `dial_mux` session.
+- Fix: the pump parks on `io.poll_socket()` (POLLIN, 5s bound so a write-side `prepareDisconnect`-style kill still unwinds) — the established `h2mux` pattern; `MkcpStream::drop` now gates conn teardown on `Arc::strong_count > 1` (dealloc = last reference, not any clone dying mid-session).
+- Interop (live, Xray 26.3.27 `network=mkcp` + `finalmask.udp`): **8/8 legs green** — none(mkcp-original), seed(mkcp-aes128gcm), utp, srtp, wechat, dtls, wireguard, dns — each `vmess_over_mkcp_reaches_through_a_node` exit 0 via `SHADOWCORE-ORIGIN-OK` marker.
+- Evidence note: Xray's `headerManagerConn.WriteTo` applies the `udp` mask list right-to-left → outermost layer listed FIRST (`[header-X, mkcp-*]`); interop.sh had it inverted (header inside crypt = wire garbage), corrected + matrix extended (wireguard, dns).
+- cargo fmt --check: clean. cargo test --bin shadowcore: 1109 passed / 3 failed — all 3 are the known dns_tunnel/queue parallel-load flakes; pass solo (verified this run).
+
+## A71c — mKCP partial-write semantics + perf loopback green (694364d3)
+
+- Root cause of the perf-loopback blowup (`rx=22.7MB` from 8MiB written): `write_data` committed mss-chunks into the send window then reported `WouldBlock` on window-full — every caller retry re-queued the already-committed prefix under fresh sequence numbers → duplicate delivery (sn-dedup can't catch it; the dup bytes are a *different* sn).
+- IDA evidence: `sub_10044D908` (`writeData:withStreamId:` block) partial-commits the same way — per-chunk `pushPayload:`, `v3 |= fail`, and skips `flush:` when any chunk is refused. The binary returns `void` (the session pre-gates on `hasSendSpace`, so a refused tail is dropped there). `io::Write`'s faithful translation: partial `Ok(n)`, `WouldBlock` only when nothing fit — never dup, never silently drop.
+- `pump` fix (recv-credit ordering): `doReadSegments` recv's first and processes the datagram, *then* `bytesAvailable == 0` stops the drain loop — my loop was consuming the datagram and dropping it on `rx_credit < n`. Also `recv == 0` now ends the drain (binary `v13 <= 0 → break`), and the credit-exhausted check fires even on parse-failure paths.
+- `connect` tick thread: parks on `poller::poll(sock, POLLIN, tti)` instead of blind `sleep` — the binary's read source refires per queued datagram, so inbound wakes the tick immediately; the tti cadence still drives `doFlush`.
+- New regression leg `a_partial_window_write_reports_the_committed_prefix`: mid-write window-full returns `Ok(mss)` (the committed prefix); tail retry adds no duplicated bytes.
+- `perf_loopback_throughput` (`--release --ignored`): **8.0 MiB loopback in ~9s, PASS** (was: panic on dup/10054). Echo peer holds its socket until the client has *received* the volume, else ICMP port-unreachable kills the draining conn.
+- cargo test --bin shadowcore: 1108 passed / 5 failed — all 5 are the dns_tunnel/queue parallel-load timing flakes (same family); each passes solo, verified this run. cargo fmt --check: clean.
+
+## A72 — kcptun dialect (DLWKcpSession) — committed f6e871a3
+
+`plugin=kcptun` now routes SS/SSR dials through a pooled smux session over
+the full IKCP+crypt+FEC+snappy stack — decoded entirely from PacketTunnel
+(`DLWKcpSession`/`DLWKcp*BlockCrypt`/`FEC`/`ReedSolomon`/`snappy_*` corpus +
+live `sub_10016C204` output-callback decompile via IDA MCP).
+
+- Evidence: `setupKcp` (noceSize 16 / overheadSize 20 non-AEAD, 12/12 AEAD,
+  tagSize 16; nil-block keeps nonce16+crc4 header unencrypted; FEC-off
+  forces config.resend=2; `ikcp_setmtu` raw mtu), ikcp corpus = original
+  kcp.c semantics (inline parse_ack unlink + deferred
+  parse_fastack(maxack,lastack_ts) + exponential rto — NOT v5's
+  deferred-input/in-input-flush), `blockWithCryptor:` 12-name table +
+  `initialVector=a7734f9c12ac1b01a415f2c1fc78e66b` whole-buffer CFB,
+  KDF PBKDF2-HMAC-SHA1("kcp-go",4096,32), xor table = PBKDF2(salt
+  sH3CIVoF#rWLtJo6, **32** rounds, 2048B) — the CCKeyDerivationPBKDF arg
+  order decoded: prf=1u, rounds=0x20u, outLen=0x800u.
+- Interop (Go peer: kcp-go v5.6.72 + xtaci/smux + golang/snappy compStream
+  wrapper): **10/10 variants green** — aes, aes-256gcm, salsa20, xor,
+  none, FEC-off(0/0), smuxv2, snappy-on, twofish, blowfish — 200KB echo
+  per variant + `ss_over_kcptun_reaches_through_peer` (backend.dial →
+  pool → smux stream → SS request head) green.
+- Fixed in the sweep: AEAD recv offset (Open output is pure plaintext —
+  was skipping 12 real bytes), xor rounds 1→32, `none` header (was
+  emitting raw `[fec|kcp]`), parity packets lacked the crypt-header
+  prefix (nonce fill clobbered seqid/type — invisible on lossless
+  loopback for CFB but fatal for AEAD: corrupted parity lands fake
+  conv+sn=0 → peer session reset → stall), `ikcp_setmtu` was subtracting
+  the header (binary passes raw mtu).
+- Golden-bytes regression: `aead_wire_matches_kcp_go` asserts byte-exact
+  AES-256-GCM Seal output vs kcp-go v5.6.72 (fixed nonce+key vector).
+- Unit: 8 kcptun tests green (cfg defaults, KVC parse, smux frame, ikcp
+  stream, FEC recovery, snappy rt, all-16 crypt roundtrips, aead golden).
+- Full suite: 1120 passed / 1 failed = known queue parallel-load flake
+  (a_kick_flood — passes solo, verified this run). fmt clean.
+- **Sweep round 2 (commit d26043a4)**: remaining 8 crypt legs run —
+  aes-128/aes-192/aes-128gcm/aes-192gcm/cast5/3des green on first try;
+  `xtea`+`tea` failed and were fixed at the *primitive* level: (a) TEA
+  loop ran 16 iters with sum incremented between halves — binary runs
+  rounds>>1=8 iters, sum seeded at delta feeding both halves (x/crypto
+  `NewCipherWithRounds(key,16)` exact); (b) the `xtea` crates.io crate is
+  little-endian throughout — a different wire cipher than the binary's
+  BE XTEA — replaced with an inline table[64] impl matching
+  `initWithPassword:`/`encryptBlock:` verbatim, crate dep dropped.
+  Golden-bytes regression vs x/crypto vectors added in crypt.rs.
+  **Full matrix now 18/18 legs green** (15 cryptors + fec-off + smuxv2 +
+  snappy), SS-backend leg green. `tea_xtea_match_xcrypto` + all kcptun
+  unit tests pass; fmt clean.
+- Pending fidelity tails: kcptun perf/loopback leg, session-pool
+  `isFull` pressure test.
+- **Sweep round 3 (commit 2499a9df)** — flow-control + lifecycle tails,
+  all decoded against `doWriteData`/`kcpUpdate`/`hasSendSpace`:
+  - `hasSendSpace` re-checked **per emitted chunk** (binary re-enters
+    `doWriteData` per write packet; packet ≈ chunk). Keeps `waitsnd`
+    bounded near the window — previously one flush call drained the
+    whole `tx` (8 MiB → waitsnd 1811) and cmdUPD control frames landed
+    behind ~2.4 MB of queued data: peer's smux writer blocked, its
+    reader parked, `rcv_queue` filled → `wnd=0` → mutual silence → the
+    binary's own 5 s `lastActive` timeout. Real bug chain reproduced
+    live (`kcptun-dead timeout; waitsnd=1811 snd_wnd=256 rmt=0`) then
+    fixed; not a test artifact.
+  - `dup`'d `KcptunStream` now refcounts the smux sid — FIN fires on
+    last drop only (writer dup previously sent FIN while 8 MiB still
+    sat in `tx`; peer logged `stream done, 0 bytes`).
+  - `retry_pending_writes` stops when a pass emits nothing — a stream
+    whose smux window is shut no longer spins holding the session lock.
+  - `ikcp_wndsize` clamps `rcv_wnd` to the binary's 128 floor.
+  - `kcptun_loopback_perf_through_peer` is `KCPTUN_PERF_MIB`-tunable;
+    both legs green live: **smux v1 8 MiB 4.62 s (1.73 MiB/s)**, **smux
+    v2 8 MiB 5.81 s (1.39 MiB/s)**; v2 echo + SS backend leg still pass.
+  - `session_full_at_total_gt_7` (the `isFull` pressure test) green —
+    `total > 7` with `maxReuseTimes = u64::MAX` (reuse arm dead).
+  - kcptun unit subset: 10 passed / 3 ignored (live-peer legs).
+
+### A73a — TCP deferred-consult sniff layer, pure slice (commit 3b371e04)
+
+`DLWTcpStream`'s real architecture confirmed from IDA: inbound TCP is
+NOT consulted at SYN — `tcpClientDidReceiveData:` holds payload in
+`pendingData` while `parseRequestWithData:` (llhttp head pass) and
+`DLWTLSSniffer` (ClientHello SNI) resolve; only then does
+`matchRequestWithState:` consult the rule engine. `matchType` set in
+`startWithDomain:` — mitm=1 → httpMatch=3 → port∈{80,8080}=2 → else 0 —
+indexes `asc_10055FDBE` = {10ms, 1s, 2s, 10s} `dispatch_after` delays
+for the match timer.
+
+Delivered pure slice in `core/src/tcp_sniff.rs` (1712 lines, all
+binary-evidence ports):
+
+* `TlsSniffer` — exact `-[DLWTLSSniffer parseBytes:length:]` port:
+  byte-at-a-time state machine, record/ClientHello/extension/SNI
+  walks, `-13` no-SNI / `-14` zero-name / `1` found / `0` need-more,
+  trailing-dot strip, session_id≤0x20 and extension exact-consume
+  bounds. Golden ClientHello passes whole, fragmented, split-inside-
+  name, and byte-at-a-time.
+* `HttpSniffer` — `DLWHTTPParser` llhttp REQUEST head pass: llhttp
+  method-token set, target accumulation w/ leading `/`, lenient
+  bare-LF/bare-CR ends + lenient version digits, 13-state tracked-
+  header name machine (`proxy-authorization`, `host`, `user-agent`,
+  `x-surge-skip-scripting`, dead `x-surge-*` arm — capture mask
+  0x1454 = states {2,4,6,10,12}), seen-bit dedupe, empty-value
+  suppression, parse returns failing-offset-or-length, pipelines.
+* `DomainTrie` + `parse_http_hosts` + `http_match` — the
+  `force-http-engine-hosts` stack: root slot (`*`/`.*`, packed
+  0x00500001), `+x`→`*+` quirk, `.x`→`*.x`, lowercase, glob array w/
+  `head` front-insert, `-`/`—`/`–` disable, `:`-port intValue (0=any),
+  exact→wildcard→root, LRU memo >16 wildcards,
+  `LOWORD==1 && (v<0x10000 || HIWORD==port)`.
+* `MATCH_DELAY_MS` + `match_type()` = the delay table + selection
+  order.
+* `Rules.http_hosts` parsed from `[General] force-http-engine-hosts`
+  (non-empty → trie, absent → nil) — commit 3b371e04 arm.
+
+Tests: 31 tcp_sniff + force_http_engine_hosts_parses all green
+(`cargo test --bin shadowcore -- tcp_sniff force_http proxy_test`,
+exit 0, 34 passed); fmt clean.
+
+Next slice (A73b): tunnel.rs deferred-consult integration — hold
+inbound payload, run HttpSniffer→TlsSniffer→timeout windows, then
+re-consult policy with the sniffed host.
+
+### A73b — deferred-consult pending flows (commit 9623b0ca)
+
+`outbound_target` split into `pool_lookup` (accept time — gateway,
+black-hole, unnamed fake-IP refusals stay pre-payload) and
+`resolve_target`/`settle_decision` (deferred consult).
+
+* `PendingFlow` = `pendingData`: socket adopted at SYN, client bytes
+  drain into `pending` while `feed_sniff` runs `HttpSniffer` →
+  `TlsSniffer`; consult on head-complete (flag 4 →
+  `ruleOfUrl:userAgent:host:port`), SNI (state 2 →
+  `routingRuleOfDomain:ip:port:`), hard-fail (:0), or match-timer (:1).
+* `mid_parse`/`deadline` mirror `flags & 0x10000000`: a timer fire
+  mid-head is consumed without re-arm (`tcpMatchTimerDidFire` no-op);
+  every consumed-parse re-arms `delay` (`resumeTimer`).
+* `wait()` clamps to the earliest pending deadline so the match timer
+  fires on time; `Flow.held` replays sniffed bytes ahead of any newer
+  socket data (ordering preserved through `write_to_remote` holds).
+* `pool_domain` (fake-IP name) suppresses the TLS pass
+  (`domain.length != 0` gate) and survives as `finalHost` fallback.
+
+Verified (`cargo test --bin shadowcore -- tunnel::`, exit 0):
+142 passed / 11 ignored. New e2e:
+* `an_http_host_sniff_consults_the_sniffed_name` — DOMAIN,sniffed.test,
+  REJECT refuses on the Host header with zero dials; `Host: other.test`
+  on the same dst dials `other.test:port`.
+* `a_tls_sni_sniff_consults_the_domain_rules` — DOMAIN-SUFFIX,sni.test
+  rejects on the ClientHello SNI.
+* `an_opaque_flow_consults_on_the_destination_at_once` — `\x01\x02`
+  fails both sniffers and the IP-CIDR REJECT consults immediately.
+
+Full suite note: parallel `cargo test` shows QUIC doq/dns flakes
+(`quic handshake timed out` under thread saturation) — all pass in
+isolation; unrelated to this slice. `cargo fmt` clean.
+
+### A73c — rejectWithResult: typed responses + 0x4000 swallow (commit f21c13b3)
+
+`-[DLWTcpStream rejectWithResult:]` gate decoded: `flags & 0x81000`
+(0x1000 = set by `parseRequestWithData:` — ONLY the HTTP-head consult
+sets it; `matchIpDestination`/`matchDomainRequest` skip it) →
+`rejectDataWithResult:` payload → `sendToClientWithBytes:`, nil →
+`|= 0x4000` swallow. Non-0x81000 flows: `isRejectDrop` → 0x4000, else
+plain `close`.
+
+* `src/reject.rs` — `reject_data(name, value, plain_http)`:
+  `rejectDataWithName:` string table (DROP→nil swallow; 200/IMG/
+  TINYGIF/DICT/ARRAY/VIDEO→typed; else 404), numeric arm
+  `v11=(value>>8)&(value&0x10?63:15)` — my `reject_option<<8` packing
+  drops in 1:1 — and `http_response()` emitting the exact wire shape
+  `HTTP/1.1 <status>` (404/405 named, else 200) + Content-Length +
+  Content-Type from `unk_10071AA58` + RFC1123 `GMT` Date +
+  `Connection: close`; GIF89a 43B + isom/mp41 665B blobs lifted
+  verbatim from `unk_1007E75C0`/`unk_1007E75D0`.
+* `Refusal::{Reject(Decision), Reason}` threads the settled decision
+  to `finish_refusal`; `PendingEnd::{Swallow,Respond}` keep the
+  refused socket in `pending` — Swallow acks+discards forever
+  (`0x4000`), Respond writes then `close()`.
+* e2e: REJECT-IMG → `HTTP/1.1 200 OK` + `image/gif` + GIF89a bytes;
+  bare REJECT → 200 text/plain empty; REJECT-DROP → Established +
+  zero bytes, more data still eaten; SNI-path REJECT → close, no
+  bytes. 153 family tests green; reject unit matrix 7 green.
+
+### A73c-tail — `redirect:` canned 302/307 (commit 217e4645)
+
+`-[DLWTcpStream redirect:]` — safe methods (GET/HEAD) →
+`HTTP/1.1 302 Found`, others → `307 Temporary Redirect`; `Location`
+carries the decision's url, `Content-Length: 1`. `Refusal::Redirect`
+rides `PendingEnd::Respond`. e2e: `^http://rd\.test.* → 302` answers
+the canned response on the wire, zero dials.
+
+### A73d — `rewriteRequestWithUrl:` + `replaceRequestWithHost:path:hop:` (commit 09d93777)
+
+The last `parseRequestWithData:` arm — a non-redirect url-rewrite
+match re-points the dial and the held head is rewritten before it
+forwards (block `sub_100181BDC` = `replaceRequestWithHost:path:hop:`
+on the data → `processLocalData:`).
+
+* `tcp_sniff::rewrite_target` — `urlparse_parse_url` port:
+  scheme charset strictly `[A-Za-z]` then `://`; host/port spans;
+  path tail from the path offset; case-SENSITIVE `hasPrefix:@"https"`
+  → port = explicit else 443; otherwise explicit else 80. Host differs
+  case-insensitively → flag 0x8000 + `lastHost` swap; https-over-http
+  → 0x40000; http-over-https → 0x10000. Bug-for-bug: a failed parse
+  zeroes the spans → empty host + raw url as the tail.
+* `tcp_sniff::rewrite_head` — the `DLWHTTPParserContext`/
+  `DLWDataModification` table port: on_url replaces (or
+  urlparse-normalizes a non-`/` target — the arm gates on the raw
+  byte, not `skip`); Host header compares case-insensitively and
+  swaps on change; ungated deletions = proxy-authenticate/
+  proxy-authorization/proxy-connection/transfer-encoding/x-surge-*;
+  gated deletions die only under `!skip` (skip = origin-form target
+  or CONNECT); `sub_10001DC10` walks backward over the preceding
+  CRLF/whitespace so the whole line goes; the `trailers`-token quirk
+  means a real `Trailer:` header survives; `hasHopRequest` mask
+  `flags & 0x1405` (Connection or chunked-TE seen) gates the mod
+  application.
+* `tunnel.rs` — `resolve_target` consults in the binary's order
+  (reject → redirect → url); a HEADER unwraps its routing half and the
+  outer url drives `RewriteSpec`; `promote_pending` applies
+  `rewrite_head` to `pending` before `carrier.dial` so the wire sees
+  the rewritten head on the re-pointed target.
+* `rules.rs` fidelity fix — `replaceMatchesWithString:macthed:`
+  returns nil + `*macthed` for non-rewrite policies (`Option<Option>`
+  split); `d.url` is stamped only for real rewrites (302/307/HEADER)
+  — DIRECT-style url rules were stamping the input, which had wrongly
+  armed the rewrite arm.
+
+Verified (`cargo test`, exit 0): tunnel 149 / tcp_sniff 45 /
+rules 70 / reject 8 — all green. e2e:
+* `a_url_rewrite_rule_rewrites_and_repoints_the_dial` — HEADER rule
+  `old.test→rw.test:port`: dial target = `rw.test:port`, echo shows
+  `GET /new` + `Host: rw.test` + `Connection: keep-alive` survives
+  (origin-form → skip). Harness lesson: `[Rule]`-section lines under
+  `[URL Rewrite]` are silently dropped — FINAL must move to `[Rule]`.
+* `a_url_rewrite_on_absolute_form_strips_hop_headers` — absolute-form
+  target → no skip: `GET /new` normalized, `Host` swapped,
+  `Connection:`/`TE:` lines deleted on the wire.
+
+Remaining decoded-but-unported surface on this path (registered, not
+in scope): `processPipelineLocalData:`/`parsePipelineRequestWithData:`
+— a keep-alive flow whose flags carry {0x8 live + 0x40 backend-answered
++ 0x1000 http} re-parses each subsequent request and, on host/port
+change, `backendCloseSocket` + prepend rewritten head +
+`scriptRequestWithResult:` re-dial. Same-endpoint requests get the
+rewrite treatment on the same socket.
+
+## A74 — HTTP pipeline re-consult (`processPipelineLocalData:`)
+
+Commits: `f9f9f17b` (boundary tracker), `2d3c00fe` (tunnel wiring).
+Status: implemented + e2e green — the surface the A73d tail
+registered is now ported.
+
+IDA evidence (this turn's decode):
+* `flags & 0x800000` latches forever post-head-1 → every later client
+  chunk runs `processPipelineLocalData:` (request-boundary tracking).
+* `setType:2` on every remote→client write re-arms `pipeline:=0` —
+  the `updateRequestInfo` snapshot (last{Url,Host,Port,Result}) is
+  taken per response write. One consult per response cycle: the first
+  head completing after a response write re-consults; burst heads in
+  the same chunk forward raw.
+* `0x10` = response parse error or status-101 `on_message_complete`
+  → raw forwarding forever (the settle latch).
+* Reuse gate: `lastResult.regex.url == url` → reuse `lastResult`;
+  else compare `lastHost`/`lastPort`/`lastUrl`. Host/port change →
+  `backendCloseSocket` + prepend hop-cleaned head +
+  `scriptRequestWithResult:` re-dial; same endpoint →
+  `replaceRequestWithHost:path:hop:` on the same socket.
+  `sameWithResult:` = backend `server` pointer identity.
+* `hasHopRequest` = `flags & 0x1405` → always true for HTTP flows →
+  every pipeline head is hop-cleaned.
+* `0x400` = accept-time marker (dst == runtime proxy-intercept IP)
+  → `parseHTTPProxyRequestWithData:` (CONNECT → 200/dial, absolute
+  form → pipeline consult, bare `/` → usage, empty host → 503).
+
+Rust implementation:
+* `tcp_sniff.rs::HttpPipe` — pure boundary tracker (`f9f9f17b`):
+  dual request scan/held buffers, body models (None/Fixed/Chunked/
+  Opaque), response head+body machines, live/latched/settled cycle
+  flags, endpoint snapshots, `PipeReuse` gate.
+* `tunnel.rs` (`2d3c00fe`) — `Flow.pipe` armed post-consult on HTTP
+  flows; `resolve_target` returns `ResolveOut` (endpoint + rule url);
+  `PipeWork` parks mid-service consults for the end-of-pass drain;
+  `service_pipe_consult` runs Same (stored-rule rewrite + forward) /
+  Move/Url (close + re-dial); `pipe_write` falls back to `f.held`
+  when the buf pool is dry.
+
+Verified (`cargo test`, exit 0): tunnel 152 / tcp_sniff 66 /
+rules 70 / reject 8 — all green. 13 pipe unit tests (fragmented
+heads, multi-head chunks, body-then-head, CONNECT/Upgrade opaque,
+chunked req bodies, split/fixed/chunked responses, 101 + malformed
+settle, one-consult-per-cycle). e2e:
+* `a_pipelined_head_reconsults_and_reuses_the_socket` — head2 on the
+  same host re-consults and reuses the live socket: `recorder.targets()
+  == ["a.test:port"]`, both `200 OK` responses delivered.
+* `a_pipelined_host_change_redials` — head2 to `b.test` closes the
+  backend and re-dials: `["a.test:port", "b.test:port"]`, client
+  socket stays open, second response delivered.
+* `a_pipelined_reject_answers_the_client` — refused pipeline consult
+  writes the typed reject bytes; no second dial.
+
+Debug note: the mid-session stall was a test-harness defect, not a
+tunnel bug — `pump_responses` counted occurrences in a fresh vec per
+call, so `want=2` on the second call could never complete; the tunnel
+was delivering both responses (`send_slice → Ok(40)` twice).
+
+## A75 — proxy-intercept address (fake-IP base+3): HTTP proxy emulation on TUN
+
+Evidence (IDA, `-[DLWTcpTunnel acceptTcp:]` + `-[DLWTcpStream
+parseHTTPProxyRequestWithData:]` + `parseHTTPConnectRequest` +
+`sendContinueMessage`/`sendUnavailableMessage`/`sendNetworkUsage`):
+* `xmmword_10055F080` = {1,2,3,4}; `xmmword_100801428+16` = fake-IP
+  base+3 -> TCP dst == base+3 (any port) gets flag `0x400`, no domain.
+* Head-complete on a `0x400` flow dispatches
+  `parseHTTPProxyRequestWithData:`: raw target `"/"` ->
+  `sendNetworkUsage` (stats JSON, `Connection: close`); empty host ->
+  silent hold (`sendUnavailableMessage` is gated on `0x80000`, set only
+  by CONNECT); CONNECT -> `0x80000` + `parseHTTPConnectRequest`
+  (host-tier consult `routingRuleOfUserAgent:host:`, reject ->
+  `rejectWithResult:` typed bytes, vpn -> `connectToProxyHost`, direct
+  -> `lookupHost`); absolute-form -> `asyncMatchRuleWithBlock:` ordinary
+  url-tier consult.
+* `sendContinueMessage` = `HTTP/1.1 200 Connection established
+
+`
+  after a successful CONNECT dial; `sendUnavailableMessage` =
+  `HTTP/1.1 503 Service Unavailable` + `Proxy-Connection: close` on
+  dial failure.
+* `DLWNetworkStats` fields cloned as `Usage`: rejectReqs/directReqs/
+  direct{In,Out}Bytes/direct{In,Out}PerBytes/proxyReqs/proxy{In,Out}Bytes/
+  proxy{In,Out}PerBytes/wifi*/cellular* + startTime/inPerBytes/
+  outPerBytes/successes/failures.
+
+Rust implementation (uncommitted at status write -> commit follows):
+* `fakeip.rs` pool derived(base+3) == Gateway == intercept IP.
+* `tunnel.rs::adopt` — dst == intercept -> `pf.proxy`, skips pool_lookup.
+* `HttpResolve.target` — verbatim request-target for the `"/"` gate.
+* `proxy_head` — usage page / empty-host swallow / Connect arm /
+  absolute-form falls through to the ordinary consult.
+* `promote_connect` — host-tier consult, reject -> typed bytes via
+  `finish_refusal`, dial -> `200 Connection established` + opaque flow,
+  dial failure -> 503 `Respond` end.
+* `usage` counters on `Tunnel`; `req`/`reject`/`bytes_in`/`bytes_out`/
+  `successes`/`failures` wired through promote/service/pipe paths;
+  `Flow.direct_carried` buckets direct vs proxy bytes.
+* `pipe_write` extracted (shared by `promote`/`service_pipe_consult`).
+
+Verified (`cargo test`, exit 0): tunnel 157 / tcp_sniff 58 / rules 70 /
+reject 8 — all green. New e2e (7):
+* `the_usage_page_answers_on_the_intercept_address` — `GET /` on
+  gw:80 answers `HTTP/1.1 200 OK` + stats JSON; nothing dialled.
+* `a_connect_on_the_intercept_tunnels_the_bytes` — CONNECT consults,
+  dials the target, answers `200 Connection established`, relays the
+  following bytes opaquely (echo of `Þ­¾ïPING`).
+* `an_absolute_form_request_through_the_intercept_dials` — absolute-form
+  GET consults url-tier and dials `x.test:origin_port`.
+* `a_rejected_connect_gets_the_typed_response` — refused CONNECT gets
+  the typed reject bytes; no dial.
+* `a_connect_dial_failure_answers_503` — refused outbound connect ->
+  `503 Service Unavailable` + `Proxy-Connection: close`.
+* harness note: intercept tests connect to `gw` on the *listener* port
+  (smoltcp's listen socket is port-bound; the binary accepts any dst
+  port — that is a `Net::listen` harness limitation, not a
+  production-model difference). The 503 test's window is 8s because the
+  refused OS `connect` costs ~2s inside the poll.
