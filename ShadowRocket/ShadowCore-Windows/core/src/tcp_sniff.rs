@@ -1028,6 +1028,12 @@ pub struct HttpSniffer {
     cur_url: String,
     cur_method: String,
     head: HttpHead,
+    /// bytes consumed before the current `parse` call — the absolute
+    /// stream position llhttp tracks internally
+    base: usize,
+    /// absolute offset where the last head completed — the pipeline
+    /// layer's head boundary
+    head_end: usize,
 }
 
 impl HttpSniffer {
@@ -1043,6 +1049,8 @@ impl HttpSniffer {
             cur_url: String::new(),
             cur_method: String::new(),
             head: HttpHead::default(),
+            base: 0,
+            head_end: 0,
         }
     }
 
@@ -1079,6 +1087,24 @@ impl HttpSniffer {
     /// `parseBytes`/`parseData:` — returns the failing byte's offset in
     /// `buf`, or `buf.len()` when every byte parsed clean.
     pub fn parse(&mut self, buf: &[u8]) -> usize {
+        let n = self.feed(buf);
+        self.base += n;
+        n
+    }
+
+    /// absolute stream offset at which the last completed head ended —
+    /// 0 until the first `headers_complete`
+    pub fn head_end(&self) -> usize {
+        self.head_end
+    }
+
+    /// a message began but has not reached `headers_complete` — the
+    /// `flags & 0x400` "mid-head" equivalent
+    pub fn mid_head(&self) -> bool {
+        !(matches!(self.st, Head::Method) && self.method_pos == 0)
+    }
+
+    fn feed(&mut self, buf: &[u8]) -> usize {
         let mut i = 0usize;
         while i < buf.len() {
             let b = buf[i];
@@ -1195,6 +1221,7 @@ impl HttpSniffer {
                                 self.publish_head();
                                 self.reset_head();
                                 i += 1;
+                                self.head_end = self.base + i;
                                 continue;
                             }
                             _ => {}
@@ -1251,6 +1278,7 @@ impl HttpSniffer {
                     if done {
                         self.publish_head();
                         self.reset_head();
+                        self.head_end = self.base + i;
                         continue;
                     }
                     self.begin_field();
@@ -1907,9 +1935,706 @@ fn delete_range(data: &[u8], name_start: usize, val_end: usize) -> (usize, usize
     (loc, val_end - loc)
 }
 
-// ---------------------------------------------------------------------------
-// tests
-// ---------------------------------------------------------------------------
+/* ================= keep-alive pipeline — processPipelineLocalData: =============
+ *
+ * Post-match (`flags & 0x800000` latches at the first head's completion)
+ * every client chunk runs `processPipelineLocalData:`:
+ *
+ *   flags & 0x10        -> raw forward (response parse error or a 101
+ *                          response's message_complete raises it — the
+ *                          upgraded flow settles)
+ *   ~flags & 0x1048     -> bookkeeping parse + forward — pre-first-response
+ *                          and mid-head chunks (on_message_begin clears 0x8)
+ *   else                -> parseData; `pipeline==1` or consumed<len ->
+ *                          forward; flag4 -> setPipeline(1) +
+ *                          parsePipelineRequestWithData:; else ->
+ *                          appendPendingData + ackTcpRecved (hold)
+ *
+ * `pipeline` is recomputed at each type 2->1 transition — the first client
+ * chunk after every response write — to `flags & 0x800` (the MITM bit), so
+ * for a plain flow it resets to 0: exactly one head per response cycle
+ * re-consults; bursted follow-on heads forward verbatim.
+ *
+ * The binary holds a mid-head chunk in pendingData; a later chunk completes
+ * the head with 0x8 already cleared, so it bookkeeping-forwards and the
+ * held fragment flushes ahead of it via the processLocalData pendingData
+ * merge — byte order preserved, consult skipped. `Hold`/`Pass` reproduce
+ * that: held bytes emit prepended to the next forwarded chunk.
+ */
+
+/// Request-body model — the message boundary llhttp tracks internally.
+enum Body {
+    None,
+    /// `Content-Length` countdown
+    Fixed(u64),
+    /// `Transfer-Encoding: chunked`
+    Chunked(Chunk),
+    /// CONNECT or an `Upgrade:` head — everything past it is tunnel bytes
+    Opaque,
+}
+
+/// chunked grammar: `hex [*;ext] CRLF data CRLF ... 0 CRLF trailers CRLF`
+struct Chunk {
+    st: CkSt,
+    line: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CkSt {
+    /// accumulating the size line up to LF
+    Size,
+    /// `n` data bytes left
+    Data(u64),
+    /// the CRLF terminating a data block — bytes remaining
+    DataEnd(u8),
+    /// trailer head lines until the empty line — CR-state countdown
+    Trailer(u8),
+}
+
+impl Chunk {
+    fn new() -> Self {
+        Chunk {
+            st: CkSt::Size,
+            line: Vec::new(),
+        }
+    }
+}
+
+/// `(consumed, message_done)` — eat chunked-body bytes.
+fn chunk_consume(st: &mut Chunk, buf: &[u8]) -> (usize, bool) {
+    let mut i = 0;
+    while i < buf.len() {
+        match st.st {
+            CkSt::Size => {
+                let b = buf[i];
+                i += 1;
+                if b == b'\n' {
+                    let n = parse_hex_line(&st.line);
+                    st.line.clear();
+                    st.st = if n == 0 {
+                        CkSt::Trailer(0)
+                    } else {
+                        CkSt::Data(n)
+                    };
+                } else if b != b'\r' {
+                    st.line.push(b);
+                }
+            }
+            CkSt::Data(n) => {
+                let take = (n as usize).min(buf.len() - i);
+                i += take;
+                let left = n - take as u64;
+                st.st = if left == 0 {
+                    CkSt::DataEnd(2)
+                } else {
+                    CkSt::Data(left)
+                };
+            }
+            CkSt::DataEnd(n) => {
+                // lenient — consume CR/LF bytes up to two
+                if matches!(buf[i], b'\r' | b'\n') {
+                    i += 1;
+                    if n == 1 {
+                        st.st = CkSt::Size;
+                    } else {
+                        st.st = CkSt::DataEnd(n - 1);
+                    }
+                } else {
+                    st.st = CkSt::Size;
+                }
+            }
+            CkSt::Trailer(n) => {
+                // count LFs; a blank line ends the message
+                let b = buf[i];
+                i += 1;
+                if b == b'\n' {
+                    if n == 0 {
+                        return (i, true);
+                    }
+                    st.st = CkSt::Trailer(0);
+                } else if b != b'\r' {
+                    st.st = CkSt::Trailer(1);
+                }
+            }
+        }
+    }
+    (i, false)
+}
+
+/// hex from the size line, stopping at `;` chunk extensions
+fn parse_hex_line(line: &[u8]) -> u64 {
+    let mut n = 0u64;
+    for &b in line {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => break,
+        };
+        n = n.saturating_mul(16).saturating_add(d as u64);
+    }
+    n
+}
+
+/// minimal response-side tracker — `parseResponseWithData:`'s parse-error
+/// arm and `on_message_complete`'s status-101 arm both raise `flags &
+/// 0x10`, settling the flow to raw forward.
+enum RespSt {
+    /// accumulating a response head until the blank line
+    Head(Vec<u8>),
+    /// counted body
+    Body(u64),
+    /// chunked body
+    Chunked(Chunk),
+    /// close-delimited body — no further head boundaries
+    Opaque,
+}
+
+/// response-head scan result
+enum HeadScan {
+    /// head incomplete — keep accumulating
+    More,
+    /// grammar break — llhttp's error arm → `flags |= 0x10`
+    Bad,
+    /// head complete — the body model and the head's byte length
+    Done(RespSt, usize),
+}
+
+/// Validate the status line and find the blank-line terminator.
+/// `HTTP/` + digits + `.` + digits + ` ` + three status digits. Status 101
+/// latches the settle flag (`on_message_complete` at 101 raises 0x10);
+/// 1xx/204/304 carry no body; `Transfer-Encoding: chunked`/`Content-
+/// Length` bound it; anything else is close-delimited.
+fn scan_resp_head(buf: &[u8]) -> HeadScan {
+    let line_end = match buf.iter().position(|&c| c == b'\n') {
+        Some(p) => p + 1,
+        None => {
+            return if buf.len() > 5 && !buf.starts_with(b"HTTP/") {
+                HeadScan::Bad
+            } else {
+                HeadScan::More
+            };
+        }
+    };
+    let line = trim_eol(&buf[..line_end]);
+    let ok = line.starts_with(b"HTTP/") && {
+        let rest = &line[5..];
+        let dot = rest.iter().position(|&c| c == b'.');
+        let sp = rest.iter().position(|&c| c == b' ');
+        match (dot, sp) {
+            (Some(d), Some(s)) => {
+                d > 0
+                    && s > d + 1
+                    && rest[..d].iter().all(|c| c.is_ascii_digit())
+                    && rest[d + 1..s].iter().all(|c| c.is_ascii_digit())
+                    && rest.len() >= s + 4
+                    && rest[s + 1..s + 4].iter().all(|c| c.is_ascii_digit())
+            }
+            _ => false,
+        }
+    };
+    if !ok {
+        return HeadScan::Bad;
+    }
+    let sp = line.iter().position(|&c| c == b' ').unwrap();
+    let code = atoi(&line[sp + 1..sp + 4]) as u16;
+    // locate the blank line — lenient LF handling
+    let mut p = line_end;
+    let head_len = loop {
+        if p >= buf.len() {
+            return HeadScan::More;
+        }
+        let e = match buf[p..].iter().position(|&c| c == b'\n') {
+            Some(x) => p + x + 1,
+            None => return HeadScan::More,
+        };
+        if trim_eol(&buf[p..e]).is_empty() {
+            break e;
+        }
+        p = e;
+    };
+    if code == 101 {
+        // the 101's message_complete raises 0x10 — the flow settles
+        return HeadScan::Done(RespSt::Opaque, head_len);
+    }
+    let mut cl: Option<u64> = None;
+    let mut chunked = false;
+    let mut q = line_end;
+    while q < buf.len() {
+        let e = match buf[q..].iter().position(|&c| c == b'\n') {
+            Some(x) => q + x + 1,
+            None => buf.len(),
+        };
+        let l = trim_eol(&buf[q..e]);
+        if l.is_empty() {
+            break;
+        }
+        if let Some(colon) = l.iter().position(|&c| c == b':') {
+            let name = &l[..colon];
+            let val = trim_ows(&l[colon + 1..]);
+            if name.eq_ignore_ascii_case(b"content-length") {
+                cl = Some(atoi(val) as u64);
+            } else if name.eq_ignore_ascii_case(b"transfer-encoding")
+                && contains_token(val, b"chunked")
+            {
+                chunked = true;
+            }
+        }
+        q = e;
+    }
+    HeadScan::Done(
+        if code / 100 == 1 || code == 204 || code == 304 {
+            RespSt::Head(Vec::new())
+        } else if chunked {
+            RespSt::Chunked(Chunk::new())
+        } else if let Some(n) = cl {
+            RespSt::Body(n)
+        } else {
+            RespSt::Opaque
+        },
+        head_len,
+    )
+}
+
+fn trim_eol(l: &[u8]) -> &[u8] {
+    let mut e = l.len();
+    while e > 0 && matches!(l[e - 1], b'\r' | b'\n') {
+        e -= 1;
+    }
+    &l[..e]
+}
+
+fn trim_ows(l: &[u8]) -> &[u8] {
+    let mut s = 0;
+    while s < l.len() && matches!(l[s], b' ' | b'\t') {
+        s += 1;
+    }
+    &l[s..]
+}
+
+fn atoi(b: &[u8]) -> u64 {
+    let mut n = 0u64;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            break;
+        }
+        n = n.saturating_mul(10).saturating_add((c - b'0') as u64);
+    }
+    n
+}
+
+/// comma-token contains, case-insensitive
+fn contains_token(v: &[u8], tok: &[u8]) -> bool {
+    v.split(|&c| c == b',')
+        .any(|t| trim_ows(trim_eol(t)).eq_ignore_ascii_case(tok))
+}
+
+/// The body model a completed request head leaves. CONNECT and any head
+/// carrying `Upgrade:` go opaque (llhttp's request-upgrade semantics —
+/// the Connection token check is llhttp's, the header alone suffices).
+/// `Transfer-Encoding: chunked` beats `Content-Length`.
+fn body_of(head: &[u8]) -> Body {
+    let line_end = head.iter().position(|&c| c == b'\n').unwrap_or(head.len());
+    let req = trim_eol(&head[..line_end]);
+    let mut parts = req.splitn(2, |&c| c == b' ');
+    if parts.next() == Some(&b"CONNECT"[..]) {
+        return Body::Opaque;
+    }
+    let mut cl: Option<u64> = None;
+    let mut chunked = false;
+    let mut upgrade = false;
+    let mut p = line_end + usize::from(line_end < head.len());
+    while p < head.len() {
+        let e = head[p..]
+            .iter()
+            .position(|&c| c == b'\n')
+            .map(|x| p + x + 1)
+            .unwrap_or(head.len());
+        let l = trim_eol(&head[p..e]);
+        if l.is_empty() {
+            break;
+        }
+        if let Some(colon) = l.iter().position(|&c| c == b':') {
+            let name = &l[..colon];
+            let val = trim_ows(&l[colon + 1..]);
+            if name.eq_ignore_ascii_case(b"content-length") {
+                cl = Some(atoi(val));
+            } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                chunked |= contains_token(val, b"chunked");
+            } else if name.eq_ignore_ascii_case(b"upgrade") {
+                upgrade = true;
+            }
+        }
+        p = e;
+    }
+    if upgrade {
+        Body::Opaque
+    } else if chunked {
+        Body::Chunked(Chunk::new())
+    } else if let Some(n) = cl {
+        Body::Fixed(n)
+    } else {
+        Body::None
+    }
+}
+
+/// What `feed_req` decided for the chunk just fed.
+pub enum PipeAct {
+    /// emit `out` — the chunk verbatim unless held fragments preceded it
+    /// (the pendingData merge prepends them)
+    Pass,
+    /// the chunk was absorbed — emit nothing (appendPendingData + ack)
+    Hold,
+    /// a head completed while the flow was live — run the consult against
+    /// `meta`; `head`/`rest` carry the assembled emit parts
+    Consult,
+}
+
+/// `parsePipelineRequestWithData:`'s reuse gate.
+#[derive(PartialEq, Debug)]
+pub enum PipeReuse {
+    /// `lastResult.regex.url == url`, or the endpoint snapshot and url all
+    /// match — the stored result applies, no new consult
+    Same,
+    /// host or port moved — consult then always `backendCloseSocket` +
+    /// prepend + `scriptRequestWithResult:` re-dial
+    Move,
+    /// same endpoint, new url — consult; `sameWithResult:` (or
+    /// final+ip-rule) keeps the socket, else re-dial
+    Url,
+}
+
+/// The post-match HTTP stream state — `0x800000`-armed flows.
+pub struct HttpPipe {
+    /// per-message head machine — also the bookkeeping field source
+    sniff: HttpSniffer,
+    /// head bytes buffered under `Hold` — the pendingData accumulation
+    held: Vec<u8>,
+    /// the current head's bytes (all modes) — `body_of`'s scan source
+    scan: Vec<u8>,
+    /// total client->remote bytes fed
+    fed: usize,
+    /// a head began but hasn't completed — the `0x8`-cleared window
+    mid: bool,
+    /// request-side parse error — llhttp never recovers, so every later
+    /// chunk forwards raw (the `consumed < len` arm, permanently)
+    req_err: bool,
+    body: Body,
+    /// `0x8|0x40` — response bytes flowed since the last head began
+    live: bool,
+    /// `pipeline == 1` — this cycle's consult already ran
+    latched: bool,
+    /// `flags & 0x10` — settled: raw forward forever
+    settled: bool,
+    /// the assembled consult payload — bytes through the last completed
+    /// head in the triggering chunk
+    pub head: Vec<u8>,
+    /// bytes past that head in the same chunk — body prefix or the next
+    /// head's start
+    pub rest: Vec<u8>,
+    /// the last completed head's resolve — the consult inputs
+    pub meta: Option<HttpResolve>,
+    /// `updateRequestInfo` — the endpoint snapshot at each response write
+    last_host: Option<String>,
+    last_port: u16,
+    last_url: Option<String>,
+    /// `lastResult.server` identity — the caller's backend key for the
+    /// `sameWithResult:` comparison
+    last_server: u64,
+    /// `lastResult.regex.url` — set iff the last consult hit a url rule
+    last_rule_url: Option<String>,
+    /// the stream's live endpoint — updated post-consult by the caller
+    /// (`rewriteRequestWithUrl:` may repoint host/port; the snapshot
+    /// then tracks the rewritten values)
+    cur_host: String,
+    cur_port: u16,
+    cur_url: String,
+    /// the flow's own destination port — `resolve`'s `stream.port` seed
+    dst_port: u16,
+    resp: RespSt,
+}
+
+impl HttpPipe {
+    /// Armed at promote — the `0x800000` post-match state.
+    pub fn new(dst_port: u16) -> Self {
+        HttpPipe {
+            sniff: HttpSniffer::new(),
+            held: Vec::new(),
+            scan: Vec::new(),
+            fed: 0,
+            mid: false,
+            req_err: false,
+            body: Body::None,
+            live: false,
+            latched: false,
+            settled: false,
+            head: Vec::new(),
+            rest: Vec::new(),
+            meta: None,
+            last_host: None,
+            last_port: 0,
+            last_url: None,
+            last_server: 0,
+            last_rule_url: None,
+            cur_host: String::new(),
+            cur_port: 0,
+            cur_url: String::new(),
+            dst_port,
+            resp: RespSt::Head(Vec::new()),
+        }
+    }
+
+    /// the stream fields the first consult left — `updateRequestInfo`
+    /// snapshots them at each response write
+    pub fn seed_endpoint(&mut self, host: &str, port: u16, url: &str) {
+        self.cur_host = host.to_string();
+        self.cur_port = port;
+        self.cur_url = url.to_string();
+    }
+
+    /// the body model head-1 left open — a POST's `Content-Length`, a
+    /// CONNECT's opaque tunnel — so the boundary tracker does not
+    /// misread its bytes as the next head
+    pub fn seed_body(&mut self, head: &[u8]) {
+        self.body = body_of(head);
+        self.mid = !matches!(self.body, Body::None);
+    }
+
+    /// `setLastResult:` — the caller records the bound-backend identity
+    /// plus the matched url-rule's stored url (None for non-url consults)
+    pub fn set_result(&mut self, server_key: u64, rule_url: Option<String>) {
+        self.last_server = server_key;
+        self.last_rule_url = rule_url;
+    }
+
+    /// the stored `lastResult.server` key — `sameWithResult:`'s arg side
+    pub fn last_server(&self) -> u64 {
+        self.last_server
+    }
+
+    /// `parsePipelineRequestWithData:`'s reuse gate — the new head's
+    /// fields against the `updateRequestInfo` snapshot
+    pub fn reuse(&self, url: &str, host: &str, port: u16) -> PipeReuse {
+        if self.last_rule_url.as_deref() == Some(url) {
+            return PipeReuse::Same;
+        }
+        let host_ok = self.last_host.as_deref().map_or(true, |h| h == host);
+        let port_ok = self.last_port == 0 || self.last_port == port;
+        if !host_ok || !port_ok {
+            return PipeReuse::Move;
+        }
+        if self.last_url.as_deref() == Some(url) {
+            PipeReuse::Same
+        } else {
+            PipeReuse::Url
+        }
+    }
+
+    /// `writeLocalWithEarlyData:` — every remote->client write flips the
+    /// parser to type 2, raises `0x8|0x40`, and `updateRequestInfo`
+    /// snapshots the live endpoint. The next client chunk's type 2->1
+    /// transition recomputes `pipeline` as `flags & 0x800` — 0 for a
+    /// non-MITM flow — so the latch clears here.
+    pub fn feed_resp(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.live = true;
+        self.latched = false;
+        self.last_host = Some(self.cur_host.clone());
+        self.last_port = self.cur_port;
+        self.last_url = Some(self.cur_url.clone());
+        if self.settled {
+            return;
+        }
+        // `parseResponseWithData:` — head bytes accumulate until the
+        // blank line, then the body machine bounds the response
+        let mut rest: Vec<u8> = chunk.to_vec();
+        loop {
+            if matches!(self.resp, RespSt::Head(_)) {
+                let mut buf = match std::mem::replace(&mut self.resp, RespSt::Opaque) {
+                    RespSt::Head(b) => b,
+                    _ => unreachable!(),
+                };
+                buf.extend_from_slice(&rest);
+                rest.clear();
+                match scan_resp_head(&buf) {
+                    HeadScan::More => {
+                        self.resp = RespSt::Head(buf);
+                        return;
+                    }
+                    HeadScan::Bad => {
+                        self.settled = true;
+                        return;
+                    }
+                    HeadScan::Done(next, used) => {
+                        // a 101's message_complete raises 0x10
+                        if matches!(next, RespSt::Opaque) && buf101(&buf) {
+                            self.settled = true;
+                        }
+                        rest = buf.split_off(used);
+                        self.resp = next;
+                    }
+                }
+            } else {
+                if rest.is_empty() {
+                    return;
+                }
+                let n = self.resp_consume(&rest);
+                rest.drain(..n);
+                if rest.is_empty() {
+                    return;
+                }
+                // the body ended mid-tail — `resp` re-armed Head
+            }
+        }
+    }
+
+    /// eat response-body bytes; a completed response re-arms the head
+    /// state for the next one
+    fn resp_consume(&mut self, buf: &[u8]) -> usize {
+        match &mut self.resp {
+            RespSt::Body(n) => {
+                let take = (*n as usize).min(buf.len());
+                *n -= take as u64;
+                if *n == 0 {
+                    self.resp = RespSt::Head(Vec::new());
+                }
+                take
+            }
+            RespSt::Chunked(st) => {
+                let (n, done) = chunk_consume(st, buf);
+                if done {
+                    self.resp = RespSt::Head(Vec::new());
+                }
+                n
+            }
+            RespSt::Opaque | RespSt::Head(_) => buf.len(),
+        }
+    }
+
+    /// client->remote chunk — the `processPipelineLocalData:` decision.
+    /// For `Pass` the emit is `pass_bytes(chunk)`; for `Consult` the
+    /// emit is the rewritten `head` then `rest`.
+    pub fn feed_req(&mut self, chunk: &[u8]) -> PipeAct {
+        self.head.clear();
+        self.rest.clear();
+        self.meta = None;
+        if self.settled || self.req_err || chunk.is_empty() {
+            return PipeAct::Pass;
+        }
+        // the `~flags & 0x1048` gate is evaluated at chunk start — `live`
+        // holds 0x8|0x40 and `mid` is on_message_begin's clear of it
+        let live = self.live && !self.mid;
+        self.fed += chunk.len();
+        // walk the chunk: body-mode bytes consume raw, head-region bytes
+        // feed the sniffer one byte at a time so a mid-chunk head-end
+        // hands the tail to the body tracker cleanly
+        let mut i = 0usize;
+        let mut last_end = 0usize; // chunk-rel offset of the last head end
+        let mut completed = false;
+        // `head_end` counts sniffer-fed bytes only — body bytes never
+        // reach it — so a head's completion is detected by its *edge*,
+        // not by matching the stream offset
+        let mut prev_he = self.sniff.head_end();
+        while i < chunk.len() {
+            if !matches!(self.body, Body::None) {
+                i += self.consume_body(&chunk[i..]);
+                continue;
+            }
+            // head-region byte — message_begin's clear of 0x8|0x40
+            self.live = false;
+            let n = self.sniff.parse(&chunk[i..i + 1]);
+            if n == 0 {
+                // parse error — llhttp stays broken; every later chunk
+                // errors at its first byte too
+                self.req_err = true;
+                return PipeAct::Pass;
+            }
+            self.scan.push(chunk[i]);
+            i += 1;
+            if self.sniff.head_end() != prev_he {
+                prev_he = self.sniff.head_end();
+                // a head just completed — set the body model from its
+                // bytes, then reset the scratch for the next head
+                self.body = body_of(&self.scan);
+                self.scan.clear();
+                last_end = i;
+                completed = true;
+            }
+        }
+        self.mid = self.sniff.mid_head() || !matches!(self.body, Body::None);
+        if !completed {
+            if live {
+                // consumed == len && !flag4 — appendPendingData + hold
+                self.held.extend_from_slice(chunk);
+                return PipeAct::Hold;
+            }
+            return PipeAct::Pass;
+        }
+        if !live || self.latched {
+            // bookkeeping / pipeline==1 — bytes forward verbatim
+            return PipeAct::Pass;
+        }
+        // one consult per response cycle — setPipeline(1)
+        self.latched = true;
+        // the consult payload = held fragments + this chunk through the
+        // last head end; the chunk's tail is `rest`
+        let mut head = std::mem::take(&mut self.held);
+        head.extend_from_slice(&chunk[..last_end]);
+        self.head = head;
+        self.rest = chunk[last_end..].to_vec();
+        self.meta = Some(self.sniff.resolve(self.dst_port));
+        PipeAct::Consult
+    }
+
+    /// the `Pass` emit — held fragments (pendingData) prepend the chunk
+    pub fn pass_bytes(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut v = std::mem::take(&mut self.held);
+        v.extend_from_slice(chunk);
+        v
+    }
+
+    /// the caller commits the post-consult endpoint —
+    /// `rewriteRequestWithUrl:` may have repointed host/port
+    pub fn commit_endpoint(&mut self, host: &str, port: u16, url: &str) {
+        self.seed_endpoint(host, port, url);
+    }
+
+    /// consume request-body bytes; returns the eaten count
+    fn consume_body(&mut self, buf: &[u8]) -> usize {
+        match &mut self.body {
+            Body::None => 0,
+            Body::Opaque => buf.len(),
+            Body::Fixed(n) => {
+                let take = (*n as usize).min(buf.len());
+                *n -= take as u64;
+                if *n == 0 {
+                    self.body = Body::None;
+                }
+                take
+            }
+            Body::Chunked(st) => {
+                let (n, done) = chunk_consume(st, buf);
+                if done {
+                    self.body = Body::None;
+                }
+                n
+            }
+        }
+    }
+}
+
+/// whether the completed response head was a 101 — the
+/// `on_message_complete` arm raises `0x10` exactly there
+fn buf101(buf: &[u8]) -> bool {
+    let line_end = buf.iter().position(|&c| c == b'\n').unwrap_or(0);
+    let line = trim_eol(&buf[..line_end]);
+    line.iter()
+        .position(|&c| c == b' ')
+        .map(|sp| line.len() >= sp + 4 && &line[sp + 1..sp + 4] == b"101")
+        .unwrap_or(false)
+}
 
 #[cfg(test)]
 mod tests {
@@ -2439,5 +3164,189 @@ mod tests {
         let head = b"GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\nTE: trailers\r\nConnection: close\r\n\r\n";
         let out = rewrite_head(head, None, None);
         assert_eq!(out, b"GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n".as_slice());
+    }
+
+    // ------------------------------------------------------------------
+    // HttpPipe — the post-match pipeline cadence
+    // ------------------------------------------------------------------
+
+    /// armed pipe seeded with head-1's endpoint
+    fn pipe_seeded() -> HttpPipe {
+        let mut p = HttpPipe::new(80);
+        p.seed_endpoint("a.test", 80, "http://a.test/one");
+        p
+    }
+
+    const OK200: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    const HEAD2: &[u8] = b"GET /two HTTP/1.1\r\nHost: a.test\r\n\r\n";
+
+    #[test]
+    fn pipe_bookkeeping_before_response() {
+        // 0x8|0x40 clear until a response write — a complete head in the
+        // pre-response chunk only parses for bookkeeping and forwards
+        let mut p = pipe_seeded();
+        assert!(matches!(p.feed_req(HEAD2), PipeAct::Pass));
+        assert_eq!(p.pass_bytes(HEAD2), HEAD2);
+    }
+
+    #[test]
+    fn pipe_consult_fires_post_response() {
+        // a response write re-arms 0x8|0x40 → the next complete head
+        // consults — head payload + resolve + empty rest
+        let mut p = pipe_seeded();
+        p.feed_resp(OK200);
+        assert!(matches!(p.feed_req(HEAD2), PipeAct::Consult));
+        assert_eq!(p.head.as_slice(), HEAD2);
+        assert!(p.rest.is_empty());
+        let m = p.meta.unwrap();
+        assert_eq!(m.host.as_ref().map(|s| s.as_str()), Some("a.test"));
+        assert_eq!(m.port, 80);
+    }
+
+    #[test]
+    fn pipe_latch_passes_second_head() {
+        // pipeline==1 — a second head before the next response write
+        // forwards verbatim, no consult
+        let mut p = pipe_seeded();
+        p.feed_resp(OK200);
+        assert!(matches!(p.feed_req(HEAD2), PipeAct::Consult));
+        let h3 = b"GET /three HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        assert!(matches!(p.feed_req(h3), PipeAct::Pass));
+        assert_eq!(p.pass_bytes(h3), &h3[..]);
+        // the next response re-arms — head 4 consults again
+        p.feed_resp(OK200);
+        let h4 = b"GET /four HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        assert!(matches!(p.feed_req(h4), PipeAct::Consult));
+    }
+
+    #[test]
+    fn pipe_split_head_holds_then_forwards() {
+        // a live chunk absorbed mid-head → Hold (pendingData); the
+        // completing chunk arrives mid-head → bookkeeping Pass emits the
+        // pendingData merge — bytes identical, order preserved
+        let mut p = pipe_seeded();
+        p.feed_resp(OK200);
+        assert!(matches!(p.feed_req(b"GET /tw"), PipeAct::Hold));
+        let tail = b"o HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        assert!(matches!(p.feed_req(tail), PipeAct::Pass));
+        assert_eq!(p.pass_bytes(tail), HEAD2);
+    }
+
+    #[test]
+    fn pipe_consult_carries_trailing_bytes() {
+        // head + same-chunk tail — the consult's emit splits at the
+        // head boundary: `rest` is the body/pipelined prefix
+        let mut p = pipe_seeded();
+        p.feed_resp(OK200);
+        let mut chunk = b"GET /two HTTP/1.1\r\nHost: a.test\r\n\r\nGET /t".to_vec();
+        assert!(matches!(p.feed_req(&chunk), PipeAct::Consult));
+        assert_eq!(p.head.as_slice(), HEAD2);
+        assert_eq!(p.rest.as_slice(), b"GET /t");
+        chunk.clear();
+    }
+
+    #[test]
+    fn pipe_body_consumed_then_next_head() {
+        // a POST body ends mid-chunk; the pipelined head behind it
+        // still completes — the consult catches it
+        let mut p = pipe_seeded();
+        p.feed_resp(OK200);
+        let chunk = b"POST /p HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabcGET /n HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        assert!(matches!(p.feed_req(chunk), PipeAct::Consult));
+        assert_eq!(
+            p.head.as_slice(),
+            b"POST /p HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabcGET /n HTTP/1.1\r\nHost: a.test\r\n\r\n"
+        );
+        assert!(p.rest.is_empty());
+        // and its url points at the last head
+        assert_eq!(p.meta.unwrap().url, "http://a.test/n");
+    }
+
+    #[test]
+    fn pipe_101_settles_raw() {
+        // a 101's message_complete raises 0x10 — raw forward forever
+        let mut p = pipe_seeded();
+        p.feed_resp(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n");
+        assert!(matches!(p.feed_req(HEAD2), PipeAct::Pass));
+        assert_eq!(p.pass_bytes(HEAD2), HEAD2);
+        p.feed_resp(b"\x16\x03\x01opaque");
+        let junk = b"\xde\xad\xbe\xef";
+        assert!(matches!(p.feed_req(junk), PipeAct::Pass));
+    }
+
+    #[test]
+    fn pipe_bad_response_settles() {
+        // response parse error → flags |= 0x10 → raw forward
+        let mut p = pipe_seeded();
+        p.feed_resp(b"\x16\x03\x01\x00\x00not-http");
+        assert!(matches!(p.feed_req(HEAD2), PipeAct::Pass));
+    }
+
+    #[test]
+    fn pipe_head1_body_blocks_consult() {
+        // seed_body: head-1's Content-Length keeps the message in-flight
+        // — its body bytes forward, no consult fires
+        let mut p = pipe_seeded();
+        p.seed_body(b"POST /one HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4\r\n\r\n");
+        p.feed_resp(OK200);
+        let chunk = b"1234GET /two HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        assert!(matches!(p.feed_req(chunk), PipeAct::Pass));
+    }
+
+    #[test]
+    fn pipe_connect_goes_opaque() {
+        // a CONNECT head completes → consult fires; its body model is
+        // opaque so the tunneled bytes pass raw, no further consults
+        let mut p = pipe_seeded();
+        p.feed_resp(OK200);
+        let conn = b"CONNECT b.test:443 HTTP/1.1\r\nHost: b.test:443\r\n\r\n";
+        assert!(matches!(p.feed_req(conn), PipeAct::Consult));
+        assert_eq!(p.meta.as_ref().unwrap().method, "CONNECT");
+        p.feed_resp(b"HTTP/1.1 200 Connection established\r\n\r\n");
+        let tls = b"\x16\x03\x01\x02\x00garbage";
+        assert!(matches!(p.feed_req(tls), PipeAct::Pass));
+    }
+
+    #[test]
+    fn pipe_reuse_gates() {
+        // the parsePipelineRequestWithData: decision tree
+        let mut p = pipe_seeded();
+        p.feed_resp(OK200); // snapshots a.test:80 /one into last_*
+                            // same url + endpoint → Same
+        assert_eq!(p.reuse("http://a.test/one", "a.test", 80), PipeReuse::Same);
+        // same endpoint, new url → Url (consult; sameWithResult decides)
+        assert_eq!(p.reuse("http://a.test/two", "a.test", 80), PipeReuse::Url);
+        // moved host or port → Move (always re-dial)
+        assert_eq!(p.reuse("http://b.test/one", "b.test", 80), PipeReuse::Move);
+        assert_eq!(
+            p.reuse("http://a.test:81/one", "a.test", 81),
+            PipeReuse::Move
+        );
+        // a url-rule match reuses on its stored url regardless
+        p.set_result(9, Some("http://c.test/rw".to_string()));
+        assert_eq!(p.reuse("http://c.test/rw", "b.test", 80), PipeReuse::Same);
+    }
+
+    #[test]
+    fn pipe_resp_chunked_then_live() {
+        // a chunked response body bounds the answer — the re-arm still
+        // lands at the next response write, not inside the body
+        let mut p = pipe_seeded();
+        p.feed_resp(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        );
+        assert!(matches!(p.feed_req(HEAD2), PipeAct::Consult));
+    }
+
+    #[test]
+    fn pipe_resp_split_head() {
+        // a response write raises 0x8|0x40 even mid-head — a client
+        // head completing after it still consults
+        let mut p = pipe_seeded();
+        p.feed_resp(b"HTTP/1.1 200 OK\r\nContent-Len");
+        assert!(matches!(p.feed_req(HEAD2), PipeAct::Consult));
+        // the completing write re-arms again post-consult latch
+        p.feed_resp(b"gth: 0\r\n\r\n");
+        assert!(matches!(p.feed_req(HEAD2), PipeAct::Consult));
     }
 }
