@@ -80,6 +80,11 @@ impl Sessions {
         }
     }
 
+    /// `setTimeout:` → `activeTimeout` — the setter the options pass applies.
+    pub fn set_active_timeout(&mut self, timeout: u64) {
+        self.active_timeout = timeout;
+    }
+
     /// Note activity on a flow, opening one if this is the first packet for it.
     ///
     /// Returns whether a flow was opened, which is the signal a caller needs to start

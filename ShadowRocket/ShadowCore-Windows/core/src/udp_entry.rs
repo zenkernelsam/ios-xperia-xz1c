@@ -45,7 +45,9 @@ const FAKE_TTL: u32 = 1;
 
 /// How long a flow may sit idle before its socket is closed. UDP has no FIN, so this is
 /// the only thing that closes one.
-const FLOW_TIMEOUT: u64 = 30;
+/// `activeTimeout`: `UDPSocketActiveTimeout` unset reads 0 → 300s; a set value
+/// clamps to `max(t, 3)`. The unset default is what the entry opens with.
+const FLOW_TIMEOUT: u64 = 300;
 
 /// How long a refusal is remembered.
 /// `GCDExpiringKeySet initWithCapacity:256 ttl:30.0` — the cache's TTL, not a
@@ -127,6 +129,10 @@ pub struct Entry {
     /// binary's deployment always registers a real default; a literal zero
     /// there would evict on every open, which cannot be the intent.
     max_clients: usize,
+    /// The idle bound the proxy-flow table reaps against — the same
+    /// `activeTimeout` `Sessions`/`Relay` were built with, kept here so a
+    /// `UDPSocketActiveTimeout` change reaches all three tables.
+    flow_timeout: u64,
     /// `DLWTunnelControlDispatcher` — installed with the entry whenever a
     /// control key exists, which in the original is always.
     control: Option<crate::control::Dispatcher>,
@@ -176,6 +182,7 @@ impl Entry {
             dispatch: None,
             out: Vec::new(),
             max_clients: 0,
+            flow_timeout: FLOW_TIMEOUT,
             control: None,
             stats: Arc::new(Mutex::new(crate::control::Stats::new())),
             started: Instant::now(),
@@ -285,6 +292,15 @@ impl Entry {
     /// `UDPSocketMaxClients` — see the field. Zero leaves the table unbounded.
     pub fn set_max_clients(&mut self, max_clients: usize) {
         self.max_clients = max_clients;
+    }
+
+    /// `UDPSocketActiveTimeout` → `activeTimeout`: unset (0) is the 300-second
+    /// default, a set value clamps at three seconds minimum.
+    pub fn set_udp_timeout(&mut self, timeout: u64) {
+        let t = if timeout == 0 { 300 } else { timeout.max(3) };
+        self.sessions.set_active_timeout(t);
+        self.relay.set_active_timeout(t);
+        self.flow_timeout = t;
     }
 
     /// `closeAnySockets` — the cap enforcement after a socket inserts. Keys are
@@ -803,7 +819,7 @@ impl Entry {
         let closed = self.relay.reap(now);
         let mut packets = closed;
         for (k, f) in std::mem::take(&mut self.proxy_flows) {
-            if now - f.last_active <= FLOW_TIMEOUT {
+            if now - f.last_active <= self.flow_timeout {
                 self.proxy_flows.insert(k, f);
             } else {
                 packets.push(f.packet);
