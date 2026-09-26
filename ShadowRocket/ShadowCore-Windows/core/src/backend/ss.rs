@@ -19,7 +19,7 @@ use crate::io_util::{Stream, TcpStreamBox};
 use crate::socks::{encode_addr, encode_addr_parts};
 use crate::tls;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
 /// How much one read may pull off the socket.
@@ -263,6 +263,9 @@ struct Shadowsocks {
     master: Vec<u8>,
     method: String,
     key_len: usize,
+    /// `plugin=kcptun`'s `DLWMuxSessionGroup` — pooled `DLWKcpSession`s the
+    /// `sessionForConnection:` pick reuses (`isFull` = >7 live streams).
+    kcp_sessions: Mutex<Vec<Arc<super::kcptun::Session>>>,
 }
 
 /// Registry entry: build from a node description.
@@ -303,6 +306,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         master: ss::evp_bytes_to_key(srv.password.as_bytes(), key_len),
         method,
         key_len,
+        kcp_sessions: Mutex::new(Vec::new()),
     }))
 }
 
@@ -322,6 +326,35 @@ impl Shadowsocks {
             read_cap: ss::MAX_CHUNK,
             subkey: Subkey::Ss,
         }
+    }
+
+    /// `sessionWithServer:` for the kcptun pool — reuse the first live,
+    /// non-full `DLWKcpSession` or open a fresh UDP session at host:port.
+    fn kcp_session(&self) -> io::Result<Arc<super::kcptun::Session>> {
+        let mut pool = self.kcp_sessions.lock().unwrap();
+        if let Some(s) =
+            super::vmess::mux_pick(&mut pool, super::vmess::mux_idle_timeout(&self.srv))
+        {
+            return Ok(s);
+        }
+        let cfg = serde_json::from_str::<serde_json::Value>(&self.srv.plugin_param)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .map(|m| super::kcptun::Cfg::from_plugin_params(&m))
+            .unwrap_or_default();
+        let addr = (&*self.srv.host, self.srv.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{}:{} resolves to nothing",
+                    self.srv.host, self.srv.port
+                ))
+            })?;
+        let sess = super::kcptun::connect(addr, cfg)?;
+        let sess = Arc::new(sess);
+        pool.push(sess.clone());
+        Ok(sess)
     }
 
     /// The transport+obfs chain `backendConnectWithHost` builds — the
@@ -399,6 +432,13 @@ impl Backend for Shadowsocks {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        // `plugin=kcptun` — socket type 2: the SS record layer rides a smux
+        // stream on a pooled `DLWKcpSession` (`MuxSessionKind::Kcp`).
+        if self.srv.plugin == "kcptun" && self.srv.supports_mux() {
+            let sess = self.kcp_session()?;
+            let stream = super::kcptun::open(&sess)?;
+            return self.dial_over(Box::new(stream), target);
+        }
         let header =
             encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if self.srv.obfs.is_empty() {

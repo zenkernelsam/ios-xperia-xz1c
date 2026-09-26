@@ -23,7 +23,7 @@
 //! cipher, matching the `v15` null-check in `encryptData:host:port:`.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, UdpSocket};
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{Backend, Datagrams, Server};
@@ -34,6 +34,8 @@ use crate::ssr::{cipher, hmac_sha1, obfs, proto, ServerInfo};
 /// The `ShadowsocksR` backend — one node config.
 pub struct Ssr {
     srv: Server,
+    /// `plugin=kcptun`'s `DLWMuxSessionGroup` — see `ss::Shadowsocks`.
+    kcp_sessions: Mutex<Vec<Arc<super::kcptun::Session>>>,
 }
 
 /// `g_tcp_mss` — the constant the relay init writes into `server_info`.
@@ -44,7 +46,10 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         return Err("ssr server needs host and port".into());
     }
     cipher::method_id(&srv.method).ok_or_else(|| format!("unknown ssr method {:?}", srv.method))?;
-    Ok(Box::new(Ssr { srv: srv.clone() }))
+    Ok(Box::new(Ssr {
+        srv: srv.clone(),
+        kcp_sessions: Mutex::new(Vec::new()),
+    }))
 }
 
 /// `server_info` as `backendHandshake`/`SSRRelay` fills it: host, params,
@@ -74,6 +79,13 @@ impl Backend for Ssr {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        // `plugin=kcptun` — socket type 2: SSR's obfs/proto pipeline rides a
+        // smux stream on a pooled `DLWKcpSession` (`MuxSessionKind::Kcp`).
+        if self.srv.plugin == "kcptun" && self.srv.supports_mux() {
+            let sess = self.kcp_session()?;
+            let stream = super::kcptun::open(&sess)?;
+            return self.dial_inner(Box::new(stream), target);
+        }
         let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
         tcp.set_nodelay(true).ok();
         self.dial_inner(Box::new(TcpStreamBox(tcp)), target)
@@ -119,6 +131,35 @@ impl Backend for Ssr {
 }
 
 impl Ssr {
+    /// `sessionWithServer:` for the kcptun pool — reuse the first live,
+    /// non-full `DLWKcpSession` or open a fresh UDP session at host:port.
+    fn kcp_session(&self) -> io::Result<Arc<super::kcptun::Session>> {
+        let mut pool = self.kcp_sessions.lock().unwrap();
+        if let Some(s) =
+            super::vmess::mux_pick(&mut pool, super::vmess::mux_idle_timeout(&self.srv))
+        {
+            return Ok(s);
+        }
+        let cfg = serde_json::from_str::<serde_json::Value>(&self.srv.plugin_param)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .map(|m| super::kcptun::Cfg::from_plugin_params(&m))
+            .unwrap_or_default();
+        let addr = (&*self.srv.host, self.srv.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{}:{} resolves to nothing",
+                    self.srv.host, self.srv.port
+                ))
+            })?;
+        let sess = super::kcptun::connect(addr, cfg)?;
+        let sess = Arc::new(sess);
+        pool.push(sess.clone());
+        Ok(sess)
+    }
+
     fn dial_inner(&self, io: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
         let mut enc = cipher::Encryptor::new(&self.srv.method, self.srv.password.as_bytes())
             .map_err(invalid)?;

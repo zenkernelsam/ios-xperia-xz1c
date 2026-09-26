@@ -2445,6 +2445,8 @@ func main() {
 	sudokuPathRoot := ""
 	sudokuPadMin := 10
 	sudokuPadMax := 30
+	kcptunMode := false
+	kcpCfg := defaultKcpPeerCfg()
 	tlsCertPath := ""
 	args := os.Args[1:]
 	// Standalone certificate mint: `-mint-cert host cert.pem key.pem ca.der`
@@ -2787,6 +2789,75 @@ func main() {
 			}
 			sudokuPadMax = n
 			args = args[1:]
+		case "-kcptun":
+			kcptunMode = true
+		case "-kcp-crypt":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-kcp-crypt needs a value")
+				os.Exit(2)
+			}
+			kcpCfg.crypt = args[1]
+			args = args[1:]
+		case "-kcp-key":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-kcp-key needs a value")
+				os.Exit(2)
+			}
+			kcpCfg.key = args[1]
+			args = args[1:]
+		case "-kcp-mode":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-kcp-mode needs a value")
+				os.Exit(2)
+			}
+			kcpCfg.mode = args[1]
+			args = args[1:]
+		case "-kcp-shard":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-kcp-shard needs a value")
+				os.Exit(2)
+			}
+			if n, err := fmt.Sscanf(args[1], "%d,%d", &kcpCfg.dshard, &kcpCfg.pshard); err != nil || n != 2 {
+				fmt.Fprintln(os.Stderr, "-kcp-shard needs <data>,<parity>")
+				os.Exit(2)
+			}
+			args = args[1:]
+		case "-kcp-mtu":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-kcp-mtu needs a value")
+				os.Exit(2)
+			}
+			n, err := strconv.Atoi(args[1])
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "-kcp-mtu needs an integer")
+				os.Exit(2)
+			}
+			kcpCfg.mtu = n
+			args = args[1:]
+		case "-kcp-wnd":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-kcp-wnd needs a value")
+				os.Exit(2)
+			}
+			if n, err := fmt.Sscanf(args[1], "%d,%d", &kcpCfg.sndwnd, &kcpCfg.rcvwnd); err != nil || n != 2 {
+				fmt.Fprintln(os.Stderr, "-kcp-wnd needs <snd>,<rcv>")
+				os.Exit(2)
+			}
+			args = args[1:]
+		case "-kcp-comp":
+			kcpCfg.nocomp = false
+		case "-kcp-smuxver":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-kcp-smuxver needs a value")
+				os.Exit(2)
+			}
+			n, err := strconv.Atoi(args[1])
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "-kcp-smuxver needs an integer")
+				os.Exit(2)
+			}
+			kcpCfg.smuxver = n
+			args = args[1:]
 		case "-eof":
 			eof = true
 		case "-first-record-len":
@@ -2813,6 +2884,17 @@ func main() {
 			os.Exit(2)
 		}
 		args = args[1:]
+	}
+	if kcptunMode {
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "usage: interop-peer -kcptun <port>")
+			os.Exit(2)
+		}
+		if err := serveKcptun(args[0], kcpCfg); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 	if udpAssoc {
 		if len(args) != 2 {

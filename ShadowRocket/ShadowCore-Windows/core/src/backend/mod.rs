@@ -20,6 +20,7 @@ pub mod http;
 pub mod http2;
 pub mod http3;
 pub mod hysteria;
+pub mod kcptun;
 pub mod lua;
 pub mod masque;
 pub mod mieru;

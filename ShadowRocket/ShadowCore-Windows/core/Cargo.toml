@@ -34,7 +34,7 @@ ring = "0.17.14"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-sha1 = "0.11.0"
+sha1 = "0.11"
 sha2 = "0.11.0"
 smoltcp = "0.14.0"
 webpki-roots = "1.0.9"
@@ -43,7 +43,7 @@ salsa20 = "0.10.2"
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets"] }
 cfb8 = "0.8.1"
 ctr = "0.10.1"
-hmac = "0.13.0"
+hmac = "0.13"
 cipher04 = { version = "0.4", package = "cipher" }
 cipher05 = { version = "0.5", package = "cipher", features = ["alloc", "block-padding"] }
 chacha20 = { version = "0.10.2", features = ["legacy"] }
@@ -62,6 +62,13 @@ blowfish = "0.9"
 cast5 = "0.11"
 des = "0.8"
 mlua = { version = "0.12.1", features = ["lua53", "vendored", "send"] }
+snap = "1.1.2"
+crc32fast = "1.5.2"
+crc32c = "0.6.8"
+reed-solomon-erasure = "6.0.0"
+pbkdf2 = "0.13.0"
+twofish = "0.8"
+xtea = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Security", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }

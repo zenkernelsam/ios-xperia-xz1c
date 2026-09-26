@@ -502,7 +502,7 @@ impl Vmess {
 /// `-[DLWMuxSessionGroup setIdleOptionWithString:]` — the binary reads the
 /// `keepalive` "check,timeout,min" triple; our `keepalive` field carries the
 /// seconds, so `< 5` falls back to the binary's `15 + arc4random(15)` default.
-fn mux_idle_timeout(srv: &Server) -> std::time::Duration {
+pub(crate) fn mux_idle_timeout(srv: &Server) -> std::time::Duration {
     let secs = if srv.keepalive >= 5 {
         srv.keepalive
     } else {
@@ -514,8 +514,9 @@ fn mux_idle_timeout(srv: &Server) -> std::time::Duration {
 }
 
 /// The session-pool contract `sessionForConnection:` needs — implemented by
-/// both `DLWV2raySession` (mux.cool) and `DLWHTTP2Session`.
-trait SessionPool {
+/// `DLWV2raySession` (mux.cool), `DLWHTTP2Session`, `DLWKcpSession`, and the
+/// xhttp session.
+pub(crate) trait SessionPool {
     fn usable(&self) -> bool;
     fn stream_count(&self) -> usize;
     fn idle_expired(&self, timeout: std::time::Duration) -> bool;
@@ -567,10 +568,28 @@ impl SessionPool for crate::xhttp::XhttpSession {
     }
 }
 
+impl SessionPool for crate::backend::kcptun::Session {
+    fn usable(&self) -> bool {
+        self.usable()
+    }
+    fn stream_count(&self) -> usize {
+        self.stream_count()
+    }
+    fn idle_expired(&self, timeout: std::time::Duration) -> bool {
+        self.idle_expired(timeout)
+    }
+    fn is_full(&self) -> bool {
+        self.is_full()
+    }
+}
+
 /// `sessionForConnection:` — evict dead sessions and idle-expired ones past
 /// `minIdleSession = 1`, then hand back the first that is not `isFull`
 /// (`total > 7`). `None` means the caller opens a fresh session.
-fn mux_pick<S: SessionPool>(pool: &mut Vec<Arc<S>>, idle: std::time::Duration) -> Option<Arc<S>> {
+pub(crate) fn mux_pick<S: SessionPool>(
+    pool: &mut Vec<Arc<S>>,
+    idle: std::time::Duration,
+) -> Option<Arc<S>> {
     pool.retain(|s| s.usable());
     let mut kept_idle = 0usize;
     pool.retain(|s| {
