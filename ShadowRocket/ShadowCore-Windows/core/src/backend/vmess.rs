@@ -265,17 +265,17 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         ));
     }
     // The obfs names `backendConnectWithHost` maps for this class: websocket,
-    // httpupgrade, http, h2, grpc and xhttp are implemented; mkcp is its own
-    // transport this build does not carry.
+    // httpupgrade, http, h2, grpc, xhttp and mkcp are implemented.
     match srv.obfs.as_str() {
         // `quic` is `isSingleQuic` — the DLWQuicSocket transport; `h2`/`grpc`
         // are `supportsHTTP2` — the DLWHTTP2Session mux transport; `xhttp`
-        // is `supportsXHTTP` — the DLWXHTTPSession transport.
-        "" | "websocket" | "httpupgrade" | "http" | "quic" | "h2" | "grpc" | "xhttp" => {}
+        // is `supportsXHTTP` — the DLWXHTTPSession transport; `mkcp` is the
+        // `kcp` arm — a `DLWMkcpConnection` over UDP.
+        "" | "websocket" | "httpupgrade" | "http" | "quic" | "h2" | "grpc" | "xhttp" | "mkcp" => {}
         other => {
             return Err(format!(
                 "{other}: not one of the obfs transports {} speaks \
-                 (websocket, httpupgrade, http, h2, grpc and xhttp are)",
+                 (websocket, httpupgrade, http, mkcp, h2, grpc and xhttp are)",
                 srv.kind
             ))
         }
@@ -1581,6 +1581,13 @@ mod tests {
         srv.password = uuid;
         srv.obfs = obfs.into();
         srv.path = path.into();
+        if obfs == "mkcp" {
+            // `SHADOWCORE_INTEROP_MKCP_OPTIONS` is the `DLWMkcpConfig` object —
+            // `header`/`seed`/`mtu`/`tti`, matching the peer's finalmask.
+            let opts =
+                std::env::var("SHADOWCORE_INTEROP_MKCP_OPTIONS").unwrap_or_else(|_| "{}".into());
+            srv.obfs_param = format!("{{\"options\":{opts}}}");
+        }
         if tls {
             srv.tls = true;
             srv.sni = format!("{}-h2.test", kind.to_lowercase());
@@ -1635,7 +1642,7 @@ mod tests {
                     );
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Err(e) => panic!("{kind}: read through the node: {e}"),
+                Err(e) => panic!("{kind}: read through the node: {e:?} (kind {:?})", e.kind()),
             }
         }
         assert!(
@@ -1695,6 +1702,17 @@ mod tests {
     fn vmess_over_httpupgrade_reaches_through_a_node() {
         let path = std::env::var("SHADOWCORE_INTEROP_PATH").unwrap_or_else(|_| "/hu".into());
         reaches_with("Vmess", "SHADOWCORE_VMESS_HU_INTEROP", "httpupgrade", &path);
+    }
+
+    /// `obfs=mkcp` — the `DLWMkcpConnection` transport: a reliable ARQ stream
+    /// over UDP datagrams, `obfsParam.options` → `DLWMkcpConfig`. The peer is
+    /// Xray's `network: "mkcp"` with finalmask udp masks standing in for the
+    /// legacy config keys: `mkcp-original` is the FNV/xor scrambler,
+    /// `mkcp-aes128gcm` is `seed`, and `header-*` are the obfs prefixes.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vmess_over_mkcp_reaches_through_a_node() {
+        reaches_with("Vmess", "SHADOWCORE_VMESS_MKCP_INTEROP", "mkcp", "");
     }
 
     /// `obfs=h2` — `DLWHTTP2Session`: TLS (ALPN `h2`), one `PUT` stream per

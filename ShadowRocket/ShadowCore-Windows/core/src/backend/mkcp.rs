@@ -77,7 +77,10 @@ fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 fn broken(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, msg.into())
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        format!("mkcp-broken: {}", msg.into()),
+    )
 }
 
 /// The `arc4random`/`arc4random_uniform` replacement — the xorshift64* every
@@ -1532,8 +1535,12 @@ impl Stream for MkcpStream {
 }
 
 impl Drop for MkcpStream {
-    /// `disconnect` — state 6 → `closeWithError:`(-6) + timer teardown.
+    /// `dealloc` — only the *last* clone's drop is the connection going away;
+    /// an intermediate `dup` dying mid-session must not kill the wire.
     fn drop(&mut self) {
+        if Arc::strong_count(&self.inner) > 1 {
+            return;
+        }
         if let Ok(mut c) = self.inner.lock() {
             if c.state != 6 {
                 c.state = 6;
@@ -1807,6 +1814,43 @@ mod tests {
         });
         b.input_segments(vec![seg]).unwrap();
         assert_eq!(b.state, 2);
+    }
+
+    /// Live probe against a real peer: `SHADOWCORE_MKCP_PROBE=host:port`
+    /// [`SHADOWCORE_MKCP_OPTIONS=json`]. Sends bytes, pumps, prints the conn
+    /// state — for diagnosing wire interop, not an assertion leg.
+    #[test]
+    #[ignore = "live probe: set SHADOWCORE_MKCP_PROBE"]
+    fn probe_live_peer() {
+        let addr: std::net::SocketAddr = std::env::var("SHADOWCORE_MKCP_PROBE")
+            .expect("SHADOWCORE_MKCP_PROBE")
+            .parse()
+            .unwrap();
+        let opts = std::env::var("SHADOWCORE_INTEROP_MKCP_OPTIONS").unwrap_or_else(|_| "{}".into());
+        let mut cfg = Cfg::default();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&opts) {
+            cfg = Cfg::from_options(Some(&v));
+        }
+        let mut s = connect(addr, cfg).unwrap().stream();
+        s.write_all(b"hello-mkcp").unwrap();
+        s.flush().unwrap();
+        for i in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut buf = [0u8; 2048];
+            let r = s.read(&mut buf);
+            let c = s.inner.lock().unwrap();
+            eprintln!(
+                "t{}: read={:?} state={} dead={:?} swq={} rwnext={} rx={}",
+                i,
+                r.map(|n| n as i64),
+                c.state,
+                c.dead,
+                c.sw.win.q.len(),
+                c.rw.next,
+                c.rx.len()
+            );
+            drop(c);
+        }
     }
 
     /// Undeliverable garbage doesn't kill the conn — open/parse errors are

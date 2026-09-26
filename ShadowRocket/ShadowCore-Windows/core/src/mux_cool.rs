@@ -426,6 +426,21 @@ fn pump(mut io: Box<dyn Stream>, core: Arc<Core>) {
                 drop(st);
                 continue;
             }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                // A non-blocking transport (kcp's UDP socket) surfaces
+                // WouldBlock where a blocking socket would wait — the
+                // binary's read source just doesn't fire then. Park on
+                // the descriptor; the bound lets a write-side kill
+                // (`prepareDisconnect`) unwind the pump.
+                drop(st);
+                if let Some(sock) = io.poll_socket() {
+                    let mut fds = [crate::poller::PollFd::new(sock, crate::poller::POLLIN)];
+                    let _ = crate::poller::poll(&mut fds, 5000);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                continue;
+            }
             Err(e) => st.dead = Some(e.to_string()),
         }
         let done = st.dead.is_some();

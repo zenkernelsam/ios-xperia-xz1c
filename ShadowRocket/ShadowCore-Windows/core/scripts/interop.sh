@@ -1209,6 +1209,52 @@ else
   skip "vmess/vless obfs vs Xray" "xray not installed"
 fi
 
+# `obfs=mkcp` — the `DLWMkcpConnection` transport: ARQ/reliable segments over
+# UDP (conv/cmd/opt framing, FNV+xor scrambler or seed-AES-128-GCM, optional
+# obfs header prefix). Xray removed the legacy `kcpSettings.header`/`seed`
+# fields; its `finalmask.udp` mask list carries the same wire layers:
+# `mkcp-original` is the FNV scrambler, `mkcp-aes128gcm` is the seed cipher
+# (SHA-256(password)[0..16]), `header-*` the obfs prefixes. Xray's
+# headerManagerConn.WriteTo applies the list right-to-left (each entry's
+# Size() reserves leading space), so the outermost layer goes FIRST:
+# [header, crypt] yields obfs ‖ crypt(payload), matching PacketTunnel's
+# `seal → obfs.serialize → send` emit order.
+echo "[interop-w2] === vmess mkcp ==="
+if command -v xray >/dev/null; then
+  # name | finalmask.udp list | options JSON our side
+  MKCP_VARIANTS=(
+    'none|[{"type":"mkcp-original"}]|{}'
+    'seed|[{"type":"mkcp-aes128gcm","settings":{"password":"interop-seed"}}]|{"seed":"interop-seed"}'
+    'utp|[{"type":"header-utp"},{"type":"mkcp-original"}]|{"header":"utp"}'
+    'srtp|[{"type":"header-srtp"},{"type":"mkcp-original"}]|{"header":"srtp"}'
+    'wechat|[{"type":"header-wechat"},{"type":"mkcp-original"}]|{"header":"wechat-video"}'
+    'dtls|[{"type":"header-dtls"},{"type":"mkcp-original"}]|{"header":"dtls"}'
+    'wireguard|[{"type":"header-wireguard"},{"type":"mkcp-original"}]|{"header":"wireguard"}'
+    'dns|[{"type":"header-dns"},{"type":"mkcp-original"}]|{"header":"dns"}'
+  )
+  for VARIANT in "${MKCP_VARIANTS[@]}"; do
+    LEG="${VARIANT%%|*}"; REST="${VARIANT#*|}"
+    FM="${REST%%|*}"; OPTS="${REST#*|}"
+    KPORT=$(freeport)
+    printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"vmess","settings":{"clients":[{"id":"%s","alterId":0}]},"streamSettings":{"network":"mkcp","kcpSettings":{"mtu":1350,"tti":50},"finalmask":{"udp":%s}}}],"outbounds":[{"protocol":"freedom"}]}\n' \
+      "$KPORT" "$UUID" "$FM" > "$WORK/xr-vmess-mkcp-$LEG.json"
+    spawn xray -c "$WORK/xr-vmess-mkcp-$LEG.json" >"$WORK/xr-vmess-mkcp-$LEG.log" 2>&1
+    sleep 0.4   # UDP listener — no connect probe; the settle is the check
+    if kill -0 "${PIDS[-1]}" 2>/dev/null; then
+      ENV_OVERRIDES=(SHADOWCORE_VMESS_MKCP_INTEROP="127.0.0.1:$KPORT" \
+                     SHADOWCORE_INTEROP_UUID="$UUID" \
+                     SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+                     SHADOWCORE_INTEROP_MKCP_OPTIONS="$OPTS")
+      run_ignored "vmess mkcp($LEG) vs Xray" 1 vmess_over_mkcp_reaches
+    else
+      bad "vmess-mkcp($LEG): xray inbound did not start"; tail -8 "$WORK/xr-vmess-mkcp-$LEG.log"
+    fi
+    killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+  done
+else
+  skip "vmess mkcp vs Xray" "xray not installed"
+fi
+
 # `obfs=quic` — the isSingleQuic socket type (DLWQuicSocket): the vmess AEAD
 # head + `none`-security unmasked frames ride one QUIC bidi stream. The peer
 # is the Go quic-go leg, which decodes the head independently (auth-id CRC,
