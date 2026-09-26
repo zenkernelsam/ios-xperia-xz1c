@@ -1468,6 +1468,9 @@ pub struct HttpResolve {
     pub url: String,
     /// `stream.userAgent` — the `ruleOfUrl:userAgent:host:port:` arg.
     pub ua: Option<String>,
+    /// `httpParser.method` — `redirect:` reads it: GET/HEAD (llhttp 1/2)
+    /// answer 302, everything else 307.
+    pub method: String,
 }
 
 impl HttpSniffer {
@@ -1518,6 +1521,7 @@ impl HttpSniffer {
             port,
             url,
             ua: head.user_agent.clone(),
+            method: head.method.clone(),
         }
     }
 }

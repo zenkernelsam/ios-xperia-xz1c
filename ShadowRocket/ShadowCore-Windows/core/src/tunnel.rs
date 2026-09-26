@@ -127,7 +127,10 @@ enum Refusal {
     /// `isReject` — the settled decision rides so `rejectDataWithResult:`
     /// can pick the typed payload.
     Reject(Box<rules::Decision>),
-    /// Every non-rule refusal — pool rejects, dial failures, redirects.
+    /// `isRedirect` on the HTTP consult — `redirect:` writes the canned
+    /// 302/307 answer naming the rewritten url. Carries that url.
+    Redirect(String),
+    /// Every non-rule refusal — pool rejects, dial failures, tailscale.
     Reason(&'static str),
 }
 
@@ -522,11 +525,11 @@ impl<D: TunDevice> Tunnel<D> {
                     d = *inner;
                 }
             }
-            // A `302`/`307` decision is an HTTP-layer answer the raw
-            // relay cannot express — closer to a refusal than to a
-            // byte-level forward.
+            // `isRedirect` — `parseRequestWithData:`'s redirect arm calls
+            // `redirect:` with the result's url; the client answers a
+            // canned 302/307 rather than any dial.
             if d.is_redirect() {
-                return Err(Refusal::Reason("the url rule answers a redirect"));
+                return Err(Refusal::Redirect(d.url.clone().unwrap_or_default()));
             }
         }
         self.settle_decision(
@@ -1196,6 +1199,19 @@ impl<D: TunDevice> Tunnel<D> {
             Refusal::Reason(why) => {
                 self.refuse(why.to_string());
                 self.net.tcp(pf.handle).abort();
+                return;
+            }
+            Refusal::Redirect(url) => {
+                // `redirect:` — GET/HEAD (llhttp 1/2) → 302, else 307.
+                self.refuse(format!("the url rule redirects to {url}"));
+                let get_or_head =
+                    matches!(sniffed, Sniffed::Http(r) if r.method == "GET" || r.method == "HEAD");
+                pf.end = Some(PendingEnd::Respond {
+                    data: crate::reject::redirect_response(&url, get_or_head),
+                    off: 0,
+                });
+                pf.pending.clear();
+                self.pending.push(pf);
                 return;
             }
             Refusal::Reject(d) => d,
@@ -2893,6 +2909,35 @@ mod tests {
             "{:?}",
             tunnel.refusals()
         );
+    }
+
+    /// `redirect:` — a URL-REWRITE decision answered to the client as a
+    /// canned `302 Found` (GET) naming the rewritten url — no dial.
+    #[test]
+    fn a_redirect_rule_answers_the_302_itself() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_REDIR");
+        let dst: Ipv4Addr = "203.0.113.95".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) = rig(
+            "[URL Rewrite]\n^http://rd\\.test.* http://cdn.test/p 302\nFINAL,PROXY",
+            origin_port,
+        );
+        let a = host.connect(40014, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET /x HTTP/1.1\r\nHost: rd.test\r\n\r\n")
+            .expect("send");
+        let received = drive_recv(&mut tunnel, &mut host, a, 2000);
+        let text = String::from_utf8_lossy(&received);
+        assert!(
+            text.starts_with("HTTP/1.1 302 Found"),
+            "GET gets the 302 shape: {text:?}"
+        );
+        assert!(
+            text.contains("Location: http://cdn.test/p"),
+            "the rewritten url is the Location: {text:?}"
+        );
+        assert!(text.contains("Content-Length: 1"), "{text:?}");
+        assert!(recorder.targets().is_empty(), "redirects never dial");
     }
 
     /// REJECT on a flow that never produced an HTTP head — the SNI arm —

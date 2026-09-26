@@ -175,6 +175,22 @@ fn reject_data_with_name(name: &str, plain_http: bool) -> Option<Vec<u8>> {
     })
 }
 
+/// `-[DLWTcpStream redirect:]` — the url-rewrite redirect's canned
+/// response: 302 for GET/HEAD (llhttp methods 1/2 — `isRedirect`'s
+/// method-preserving split), 307 for everything else; a one-space body
+/// (`Content-Length: 1`) so the connection can close.
+pub fn redirect_response(url: &str, method_get_or_head: bool) -> Vec<u8> {
+    let status = if method_get_or_head {
+        "302 Found"
+    } else {
+        "307 Temporary Redirect"
+    };
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nLocation: {url}\r\nContent-Length: 1\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n "
+    )
+    .into_bytes()
+}
+
 /// `-[DLWScriptStream rejectDataWithResult:]` — a named result dispatches
 /// on the string table; a nameless one on `v11 = (value>>8) & mask` where
 /// the mask widens 15→63 under value bit 0x10. `plain_http` is the
@@ -323,6 +339,18 @@ mod tests {
         let r = reject_data(None, v(3), false).unwrap();
         assert!(head(&r).starts_with("HTTP/1.1 404"));
         assert!(reject_data(None, v(6), false).is_none());
+    }
+
+    #[test]
+    fn redirect_answers_302_for_safe_methods_307_otherwise() {
+        let r = redirect_response("http://cdn.test/p", true);
+        let s = String::from_utf8_lossy(&r);
+        assert!(s.starts_with("HTTP/1.1 302 Found\r\n"));
+        assert!(s.contains("Location: http://cdn.test/p\r\n"));
+        assert!(s.contains("Proxy-Connection: close\r\n"));
+        assert!(s.ends_with("\r\n\r\n "));
+        let r = redirect_response("http://cdn.test/p", false);
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 307 Temporary Redirect"));
     }
 
     #[test]
