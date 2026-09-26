@@ -196,14 +196,14 @@ impl Kcp {
         0
     }
 
-    /// `ikcp_wndsize` — clamps rcv_wnd ≥128 floor only when >128 given? No:
-    /// the binary stores raw (snd_wnd/r-rcv_wnd getters apply `max(x,1)`).
+    /// `ikcp_wndsize` — binary clamps `rcv_wnd` to a **128 floor**
+    /// (`if (a3 <= 0x80) v3 = 128 else v3 = a3`); `snd_wnd` stores raw.
     pub fn wndsize(&mut self, sndwnd: i32, rcvwnd: i32) -> i32 {
-        if sndwnd > 0 {
+        if sndwnd >= 1 {
             self.snd_wnd = sndwnd as u32;
         }
-        if rcvwnd > 0 {
-            self.rcv_wnd = rcvwnd as u32;
+        if rcvwnd >= 1 {
+            self.rcv_wnd = if rcvwnd <= 0x80 { 128 } else { rcvwnd as u32 };
         }
         0
     }
@@ -222,8 +222,27 @@ impl Kcp {
     }
 
     /// `ikcp_waitsnd` — segments waiting to go out plus in flight.
+    #[allow(dead_code)]
+    pub fn waitsnd_pub(&self) -> usize {
+        self.waitsnd()
+    }
+
+    #[allow(dead_code)]
+    pub fn rmt_wnd_pub(&self) -> u32 {
+        self.rmt_wnd
+    }
+
+    /// `ikcp_waitsnd` — segments waiting to go out plus in flight.
     pub fn waitsnd(&self) -> usize {
         self.snd_buf.len() + self.snd_queue.len()
+    }
+
+    /// `-[DLWKcpSession hasSendSpace]` — the disassembly reads
+    /// `IKCPCB+0x38` (`snd_wnd`) and `+0x40` (**`rmt_wnd`**, the remote's
+    /// advertised window — not `rcv_wnd`): `waitsnd < snd_wnd && < rmt_wnd`.
+    pub fn has_send_space(&self) -> bool {
+        let w = self.waitsnd() as u32;
+        w < self.snd_wnd && w < self.rmt_wnd
     }
 
     /// Free receive window: `rcv_wnd - rcv_queue.len()`.

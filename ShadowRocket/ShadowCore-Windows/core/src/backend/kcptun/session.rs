@@ -27,13 +27,9 @@ use super::fec::{FecDecoder, FecEncoder, FEC_HEADER_SIZE_PLUS2};
 use super::ikcp::Kcp;
 use super::smux::{
     self, frame, MuxParser, ParseError, SmuxStream, CMD_FIN, CMD_NOP, CMD_PSH, CMD_SYN, CMD_UPD,
-    SMUX_FRAME_SIZE,
 };
 use super::snappy_::{SnappyReader, SnappyWriter};
 use super::Cfg;
-
-/// `writePayload:`'s chunk bound — `min(smux frame cap, ...)`.
-const PSH_CHUNK: usize = SMUX_FRAME_SIZE;
 
 pub(crate) struct Session {
     pub(crate) inner: Arc<Mutex<Inner>>,
@@ -53,6 +49,9 @@ pub(crate) struct Inner {
     snappy_r: Option<SnappyReader>,
     parser: MuxParser,
     streams: HashMap<u32, SmuxStream>,
+    /// Open handles per sid — `dup` shares the smux stream, so FIN only
+    /// goes out when the last `KcptunStream` drops.
+    handles: HashMap<u32, usize>,
     next_sid: u32,
     last_active: u32,
     noops: u32,
@@ -64,6 +63,8 @@ pub(crate) struct Inner {
     /// app bytes waiting for kcp send-window (`queueStreamIds`/`maybeDequeue`).
     dead: Option<String>,
     recvbuf: Vec<u8>,
+    /// `KCPTUN_DUMP` traced at init — per-packet env lookups are too hot.
+    dump: bool,
 }
 
 impl Inner {
@@ -168,6 +169,7 @@ pub(crate) fn connect(addr: std::net::SocketAddr, cfg: Cfg) -> io::Result<Sessio
         },
         parser: MuxParser::default(),
         streams: HashMap::new(),
+        handles: HashMap::new(),
         next_sid: 1,
         last_active: 0,
         noops: 0,
@@ -175,6 +177,7 @@ pub(crate) fn connect(addr: std::net::SocketAddr, cfg: Cfg) -> io::Result<Sessio
         keepalive_ms,
         tx_queue: std::collections::VecDeque::new(),
         dead: None,
+        dump: std::env::var_os("KCPTUN_DUMP").is_some(),
     }));
     {
         let mut g = inner.lock().unwrap();
@@ -257,7 +260,7 @@ impl Inner {
     /// Non-blocking send with EAGAIN queue — `-[DLWKcpSession kcpOutput]`'s
     /// `pendingPackets` behavior.
     fn socket_send(&mut self, buf: Vec<u8>) {
-        if std::env::var_os("KCPTUN_DUMP").is_some() {
+        if self.dump {
             eprintln!(
                 "kcptun-tx {}b {:02x?}",
                 buf.len(),
@@ -471,16 +474,19 @@ impl Inner {
         }
         if now.wrapping_sub(self.last_active) > 5000 {
             self.dead = Some("kcp connection timeout".into());
+            self.dump_dead("timeout");
             return;
         }
         if self.noops > self.max_noops {
             self.dead = Some("kcp auto expire error".into());
+            self.dump_dead("autoexpire");
             return;
         }
         if now > self.keepalive_ms + self.last_active {
             self.kcp_noop();
         }
         self.flush_tx();
+        self.retry_pending_writes();
     }
 
     /// `ikcp_check` → the next wake deadline (millis since start).
@@ -497,7 +503,7 @@ impl Inner {
                     self.last_active = self.now();
                     self.noops = 0;
                     let pkt = self.recvbuf[..n].to_vec();
-                    if std::env::var_os("KCPTUN_DUMP").is_some() {
+                    if self.dump {
                         eprintln!("kcptun-rx {}b", n);
                     }
                     self.input_packet(&pkt);
@@ -516,6 +522,19 @@ impl Inner {
     pub(crate) fn pump(&mut self) {
         self.socket_recv();
         self.kcp_update();
+    }
+
+    #[allow(dead_code)]
+    fn dump_dead(&self, why: &'static str) {
+        if self.dump {
+            let txq: usize = self.streams.values().map(|s| s.tx.len()).sum();
+            eprintln!(
+                "kcptun-dead {why}; waitsnd={} snd_wnd={} rmt={} txq={txq}",
+                self.kcp.waitsnd_pub(),
+                self.kcp.snd_wnd,
+                self.kcp.rmt_wnd_pub()
+            );
+        }
     }
 
     /// `removeStream` — entries fully closed both ways with drained rx go.
@@ -542,6 +561,7 @@ impl Inner {
         self.next_sid += 1;
         self.send_frame(CMD_SYN, sid, &[]);
         self.streams.insert(sid, SmuxStream::new(sid));
+        self.handles.insert(sid, 1);
         Ok(sid)
     }
 
@@ -564,32 +584,93 @@ impl Inner {
         Ok(data.len()) // committed to tx queue — window drives the wire
     }
 
-    /// Move `streams[sid].tx` → PSH frames while the v2 window allows.
-    fn flush_stream_tx(&mut self, sid: u32) {
+    /// `doWriteData` — emit queued PSH chunks. `hasSendSpace` is
+    /// re-evaluated per emitted chunk — the binary's write-source path
+    /// re-enters `doWriteData` per packet, and a packet ≈ one chunk. This
+    /// keeps `waitsnd` bounded near the window so control frames (cmdUPD)
+    /// are never trapped behind megabytes of queued data (the stall that
+    /// livelocked the smux-v2 echo: peer wnd=0 → nothing moves → timeout).
+    /// Inside the gate a call drains bounded by `v10 = peerWindow -
+    /// inflight` computed ONCE per call (the binary never refreshes it).
+    fn flush_stream_tx(&mut self, sid: u32) -> usize {
         let v2 = self.cfg.smuxver == 2;
+        let chunk_max = if self.cfg.nocomp { 0x8000 } else { 32752 };
+        let v10 = if v2 {
+            let Some(s) = self.streams.get(&sid) else {
+                return 0;
+            };
+            if (s.num_written.wrapping_sub(s.peer_consumed) as i32) < 0 {
+                self.dead = Some("peer consumed more than sent".into());
+                self.dump_dead("peer-consumed");
+                return 0;
+            }
+            let w = s.send_window() as usize;
+            if w == 0 {
+                return 0;
+            }
+            w
+        } else {
+            usize::MAX
+        };
+        let mut sent = 0usize;
         loop {
+            if !self.kcp.has_send_space() {
+                if self.dump && sent == 0 {
+                    eprintln!(
+                        "kcptun-gate closed: waitsnd={} snd_wnd={} rmt_wnd={}",
+                        self.kcp.waitsnd_pub(),
+                        self.kcp.snd_wnd,
+                        self.kcp.rmt_wnd_pub()
+                    );
+                }
+                return sent;
+            }
             let (take, advance) = {
                 let Some(s) = self.streams.get_mut(&sid) else {
-                    return;
+                    return sent;
                 };
                 if s.tx.is_empty() {
-                    return;
+                    return sent;
                 }
-                let mut n = s.tx.len();
-                if v2 {
-                    let win = s.send_window() as usize;
-                    if win == 0 {
-                        return;
-                    }
-                    n = n.min(win);
-                }
-                n = n.min(PSH_CHUNK);
+                let n = s.tx.len().min(chunk_max).min(v10);
                 let chunk: Vec<u8> = s.tx.drain(..n).collect();
                 (chunk, n as u32)
             };
             self.send_frame(CMD_PSH, sid, &take);
-            let s = self.streams.get_mut(&sid).unwrap();
-            s.num_written = s.num_written.wrapping_add(advance);
+            sent += take.len();
+            if let Some(s) = self.streams.get_mut(&sid) {
+                s.num_written = s.num_written.wrapping_add(advance);
+            }
+        }
+    }
+
+    /// `kcpFlush`→`hasSendSpace`→`resumeWriteSource`→`doWriteData`: after
+    /// a flush, retry stream queues deferred while the window was full.
+    /// A stream whose smux window is shut emits 0 — stop when a full pass
+    /// makes no progress (a spin here starves the whole session lock).
+    fn retry_pending_writes(&mut self) {
+        while self.kcp.has_send_space() {
+            let sids: Vec<u32> = self
+                .streams
+                .iter()
+                .filter(|(_, s)| !s.tx.is_empty())
+                .map(|(k, _)| *k)
+                .collect();
+            if sids.is_empty() {
+                return;
+            }
+            let mut progressed = false;
+            for sid in sids {
+                if !self.kcp.has_send_space() {
+                    return;
+                }
+                if self.flush_stream_tx(sid) > 0 {
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                return;
+            }
         }
     }
 
@@ -623,6 +704,32 @@ impl Inner {
                 self.send_frame(CMD_FIN, sid, &[]);
             }
         }
+    }
+
+    /// A `dup`'d `KcptunStream` shares the smux stream — FIN waits for the
+    /// last handle (the binary's ARC-retained `DLWMuxConnection`).
+    pub(crate) fn dup_handle(&mut self, sid: u32) {
+        *self.handles.entry(sid).or_insert(0) += 1;
+    }
+
+    /// One handle dropped — FIN only when the count hits zero.
+    pub(crate) fn release_handle(&mut self, sid: u32) {
+        match self.handles.get_mut(&sid) {
+            Some(n) => {
+                *n -= 1;
+                if *n == 0 {
+                    self.handles.remove(&sid);
+                    self.close_stream(sid);
+                }
+            }
+            None => self.close_stream(sid),
+        }
+    }
+
+    /// `shutdownWrite` — explicit FIN regardless of outstanding handles.
+    pub(crate) fn close_now(&mut self, sid: u32) {
+        self.handles.remove(&sid);
+        self.close_stream(sid);
     }
 }
 
@@ -679,9 +786,6 @@ impl Inner {
     }
     pub(crate) fn note_stream_read_pub(&mut self, sid: u32, n: usize) {
         self.note_stream_read(sid, n)
-    }
-    pub(crate) fn close_stream_pub(&mut self, sid: u32) {
-        self.close_stream(sid)
     }
 }
 

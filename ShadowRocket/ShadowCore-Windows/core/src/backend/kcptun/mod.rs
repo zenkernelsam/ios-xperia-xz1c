@@ -292,6 +292,7 @@ impl Write for KcptunStream {
 
 impl Stream for KcptunStream {
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        self.lock().dup_handle(self.sid);
         Ok(Box::new(KcptunStream {
             inner: self.inner.clone(),
             sid: self.sid,
@@ -300,7 +301,7 @@ impl Stream for KcptunStream {
     /// FIN on the smux stream — `-[DLWMuxConnection closeStream]`.
     fn shutdown_write(&self) -> io::Result<()> {
         let mut g = self.lock();
-        g.close_stream_pub(self.sid);
+        g.close_now(self.sid);
         Ok(())
     }
     fn set_nonblocking(&self, _on: bool) -> io::Result<()> {
@@ -315,7 +316,7 @@ impl Stream for KcptunStream {
 impl Drop for KcptunStream {
     fn drop(&mut self) {
         if let Ok(mut g) = self.inner.lock() {
-            g.close_stream_pub(self.sid);
+            g.release_handle(self.sid);
         }
     }
 }
@@ -512,6 +513,25 @@ mod tests {
         assert_eq!(frames.len(), 2);
     }
 
+    /// `-[DLWMuxSession isFull]` = `reuseTimes > maxReuseTimes ||
+    /// total > 7`; `_maxReuseTimes` inits to `u64::MAX`
+    /// (`xmmword_10055F460`) so only `total > 7` fires; `total` =
+    /// streamIds + queueStreamIds ≈ the live `streams` map. `open`
+    /// just queues a SYN, so a silent dummy UDP peer suffices.
+    #[test]
+    fn session_full_at_total_gt_7() {
+        let dummy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sess = connect(dummy.local_addr().unwrap(), Cfg::default()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..7 {
+            held.push(open(&sess).unwrap());
+        }
+        assert!(!sess.is_full());
+        held.push(open(&sess).unwrap());
+        assert!(sess.is_full());
+        drop(held);
+    }
+
     // ── independent peer legs (kcp-go + smux; see core/scripts/interop) ──
 
     /// The `pluginParam` JSON → `Cfg`, then a stream round-trip against the
@@ -608,5 +628,72 @@ mod tests {
         let head = crate::socks::encode_addr("127.0.0.1:9").unwrap().len();
         let payload: Vec<u8> = (0..120_000u32).map(|i| (i * 7 % 241) as u8).collect();
         echo_through(&mut *conn, head, &payload);
+    }
+
+    /// Throughput leg — 8 MiB echo through the Go peer, timed. Writes in
+    /// 64 KiB chunks on a writer thread (backpressure via `hasSendSpace`
+    /// kicks in once `waitsnd` fills — the path a single-shot write
+    /// bypasses) while the reader counts the echo.
+    #[test]
+    #[ignore = "needs a kcp-go peer: run scripts/interop.sh"]
+    fn kcptun_loopback_perf_through_peer() {
+        use std::io::ErrorKind;
+        let (addr, cfg) = peer_cfg();
+        let sess = connect(addr, cfg).expect("connect");
+        let mut s = open(&sess).expect("open stream");
+        let total = std::env::var("KCPTUN_PERF_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|m| m as usize * 1024 * 1024)
+            .unwrap_or(8 * 1024 * 1024);
+        let payload: Vec<u8> = (0..total as u32).map(|i| (i * 31 % 251) as u8).collect();
+        let t0 = std::time::Instant::now();
+
+        let mut w = s.dup().expect("dup writer");
+        let wdata = payload.clone();
+        let writer = std::thread::spawn(move || {
+            for chunk in wdata.chunks(64 * 1024) {
+                let mut off = 0;
+                while off < chunk.len() {
+                    match w.write(&chunk[off..]) {
+                        Ok(0) => panic!("no write progress"),
+                        Ok(n) => off += n,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                        Err(e) => panic!("write: {e:?}"),
+                    }
+                }
+                w.flush().ok();
+            }
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut got = Vec::new();
+        while got.len() < payload.len() {
+            let mut buf = vec![0u8; 64 * 1024];
+            match s.read(&mut buf) {
+                Ok(0) => panic!("kcp stream eof at {} bytes", got.len()),
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "peer stalled; {} of {} bytes back",
+                        got.len(),
+                        payload.len()
+                    );
+                    if let Some(fd) = s.poll_socket() {
+                        crate::poller::poll(&mut [PollFd::new(fd, POLLIN)], 100).ok();
+                    }
+                }
+                Err(e) => panic!("read: {e:?}"),
+            }
+        }
+        writer.join().expect("writer");
+        assert_eq!(got, payload);
+        let el = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "kcptun loopback: {:.2} MiB in {el:.2}s ({:.2} MiB/s)",
+            payload.len() as f64 / 1048576.0,
+            payload.len() as f64 / 1048576.0 / el
+        );
     }
 }
