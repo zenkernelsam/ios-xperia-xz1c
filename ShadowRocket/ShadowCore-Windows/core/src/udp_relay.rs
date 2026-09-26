@@ -30,6 +30,9 @@ struct Flow {
     /// keyed on and may be a name; this is what it resolved to.
     at: SocketAddr,
     last_active: u64,
+    /// `udpPacketHeader` — the packet that opened the flow, kept so a close that
+    /// was not the client's own ICMP can answer it with `rejectPacket:type:1`.
+    packet: Vec<u8>,
 }
 
 /// The table of live flows.
@@ -48,6 +51,10 @@ impl Relay {
 
     /// Send one datagram, opening a flow on first use.
     ///
+    /// `packet` is the whole datagram the client sent, stored on a new flow the way
+    /// `initWithDestination:port:sport:isDomain:packet:` files it - the header a
+    /// later close quotes in its ICMP answer. Existing flows keep their first one.
+    ///
     /// Returns whether a socket was opened, which is the caller's signal that this
     /// destination is new - the point at which the engine matches rules and the point
     /// at which a caller might want to account for a socket.
@@ -56,6 +63,7 @@ impl Relay {
         destination: Destination,
         at: SocketAddr,
         payload: &[u8],
+        packet: &[u8],
         now: u64,
     ) -> Result<bool, String> {
         let key = destination.key();
@@ -75,6 +83,7 @@ impl Relay {
                     destination,
                     at,
                     last_active: now,
+                    packet: packet.to_vec(),
                 },
             );
         }
@@ -135,22 +144,34 @@ impl Relay {
 
     /// Close one flow by key, the way an ICMP unreachable asks for it.
     ///
-    /// Returns whether anything lived under the key: an unreachable can name a flow
-    /// that is already gone, and that is not an error.
-    pub fn remove(&mut self, key: &str) -> bool {
-        self.flows.remove(key).is_some()
+    /// Returns the flow's stored opening packet when anything lived under the key:
+    /// an unreachable can name a flow that is already gone, and that is not an
+    /// error. `closeSocketForKey:timeout:` only answers the packet when the close
+    /// is a timeout or a remote end - the ICMP-teardown caller discards it.
+    pub fn remove(&mut self, key: &str) -> Option<Vec<u8>> {
+        self.flows.remove(key).map(|f| f.packet)
     }
 
     /// Close flows that have been idle for longer than the timeout.
     ///
     /// Nothing else closes a UDP flow - there is no FIN to wait for - so this is what
     /// bounds the number of sockets a client can make the device hold open.
-    pub fn reap(&mut self, now: u64) -> usize {
+    ///
+    /// Returns the opening packets of the closed flows. `closeIdleSockets` calls
+    /// `closeSocketForKey:timeout:` with `timeout = YES`, and that path answers each
+    /// closed flow's stored header with `rejectPacket:type:1` - an ICMP
+    /// time-exceeded, not a refusal.
+    pub fn reap(&mut self, now: u64) -> Vec<Vec<u8>> {
         let timeout = self.active_timeout;
-        let before = self.flows.len();
-        self.flows
-            .retain(|_, flow| now.saturating_sub(flow.last_active) < timeout);
-        before - self.flows.len()
+        let mut closed = Vec::new();
+        self.flows.retain(|_, flow| {
+            let keep = now.saturating_sub(flow.last_active) < timeout;
+            if !keep {
+                closed.push(std::mem::take(&mut flow.packet));
+            }
+            keep
+        });
+        closed
     }
 
     pub fn len(&self) -> usize {
@@ -220,7 +241,7 @@ mod tests {
         let key = d.key();
 
         assert!(
-            relay.send_to(d, server, b"ping", 0).expect("send"),
+            relay.send_to(d, server, b"ping", b"pk", 0).expect("send"),
             "the first datagram opens the flow"
         );
         assert_eq!(relay.len(), 1);
@@ -244,9 +265,11 @@ mod tests {
         let d = dest("127.0.0.1", server.port(), 40000);
         let key = d.key();
 
-        assert!(relay.send_to(d.clone(), server, b"one", 0).expect("send"));
+        assert!(relay
+            .send_to(d.clone(), server, b"one", b"pk", 0)
+            .expect("send"));
         assert!(
-            !relay.send_to(d, server, b"two", 1).expect("send"),
+            !relay.send_to(d, server, b"two", b"pk", 1).expect("send"),
             "the second datagram uses the flow that exists"
         );
         assert_eq!(relay.len(), 1);
@@ -254,7 +277,9 @@ mod tests {
         // And a different client port is a different flow, even to the same place.
         let other = dest("127.0.0.1", server.port(), 40001);
         let other_key = other.key();
-        assert!(relay.send_to(other, server, b"three", 1).expect("send"));
+        assert!(relay
+            .send_to(other, server, b"three", b"pk", 1)
+            .expect("send"));
         assert_eq!(relay.len(), 2, "two keys, two sockets");
         assert!(relay.poll_socket(&key).is_some());
 
@@ -279,7 +304,9 @@ mod tests {
         let mut relay = Relay::new(30);
         let d = dest("127.0.0.1", server.port(), 40000);
         let key = d.key();
-        relay.send_to(d, server, b"request", 0).expect("send");
+        relay
+            .send_to(d, server, b"request", b"pk", 0)
+            .expect("send");
 
         let mut buf = [0u8; 64];
         let started = Instant::now();
@@ -305,12 +332,17 @@ mod tests {
         let mut relay = Relay::new(10);
         let d = dest("127.0.0.1", server.port(), 40000);
         let key = d.key();
-        relay.send_to(d.clone(), server, b"x", 0).expect("send");
+        relay
+            .send_to(d.clone(), server, b"x", b"pk", 0)
+            .expect("send");
 
-        assert_eq!(relay.reap(9), 0, "still inside the timeout");
-        relay.send_to(d, server, b"y", 8).expect("send");
-        assert_eq!(relay.reap(17), 0, "nine seconds after the last datagram");
-        assert_eq!(relay.reap(18), 1, "ten seconds after it");
+        assert!(relay.reap(9).is_empty(), "still inside the timeout");
+        relay.send_to(d, server, b"y", b"pk", 8).expect("send");
+        assert!(
+            relay.reap(17).is_empty(),
+            "nine seconds after the last datagram"
+        );
+        assert_eq!(relay.reap(18).len(), 1, "ten seconds after it");
         assert!(relay.is_empty());
         assert!(relay.poll_socket(&key).is_none());
 

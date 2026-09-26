@@ -2634,3 +2634,142 @@ reject 8 — all green. New e2e (7):
   port — that is a `Net::listen` harness limitation, not a
   production-model difference). The 503 test's window is 8s because the
   refused OS `connect` costs ~2s inside the poll.
+
+## A75b — mapped-v6 accept arm + graceful invalid-pool close — committed c55565b9
+
+Evidence (`acceptTcp:` decompile): the type-6 pcb arm checks
+`ip6.addr[2] in {0x0000FFFF, 0xFFFF0000}` and runs `domainOfAddress` on
+the v4 tail — the intercept compare (`xmmword_100801428+16`) only runs
+on the type-0 v4 arm, so `::ffff:` + base+3 is never `0x400`. The
+unmapped/reserved arm is `tcp_close` with `tcp_abort` only on close
+failure.
+
+* `v4_mapped_tail` — decodes `::ffff:a.b.c.d` (both byte orders of
+  `00 00 FF FF`, matching lwIP's host-order u32 slots); `::a.b.c.d`
+  compat form stays plain v6.
+* `adopt` splits native-v4 (intercept check + pool lookup) /
+  mapped-v6 (pool lookup on the tail, no intercept) / plain-v6
+  (no pool). `pf.dst` becomes the v4 tail so the stream host is the
+  v4 literal, matching `inet_ntop(2, &ip4+3)`.
+* Invalid/unmapped pool addresses now `close()` (FIN), not `abort()`
+  (RST).
+
+Verified (`cargo test`, exit 0): tunnel 160 / tcp_sniff 58 / rules 70 /
+reject-side filter 57 — all green; `cargo fmt` exit 0. New e2e (3):
+* `a_v4_mapped_fake_member_dials_by_its_name` — `::ffff:` + allocated
+  member consults and dials by name.
+* `the_mapped_intercept_address_is_closed_not_proxied` — `::ffff:` +
+  base+3 gets `tcp_close`: client socket reaches `CloseWait`, no usage
+  page, nothing dialled, refusal recorded.
+* `a_v4_mapped_real_address_is_a_plain_v4_flow` — `::ffff:` + real v4
+  dials the v4 literal.
+* `Net::add_default_route_v6` — point-to-point v6 route helper so the
+  dual-stack harness emits/answers `::ffff:` datagrams.
+
+## R011 — admin-harness findings verified resolved at HEAD
+
+* R011-F01 (fail-closed preflight, fixtures): `-HarnessSelfTest`
+  exit 0 — all four pre-existing-adapter fixtures BLOCK with a zeroed
+  mutation journal; legs never start.
+* R011-F02 (pure-plan DryRun): `-DryRun` exit 0, journal
+  `copy=0 remove=0 env=0 pnp=0 leg=0 devicequery=0`; only in-project
+  `Test-Path`/`Get-FileHash` reads precede the plan arm.
+* Real UAC leg still NOT run — awaits explicit reviewer clearance.
+
+## A76 — pretend_tcp clone: SYN hold-and-bind for any port — committed d419d360
+
+Evidence (`setupNetIf`/`acceptTcp:`): the binary's tunif runs
+`netif_set_pretend_tcp(1)` with `tcp_listen_on_netif` PCBs for v4 and v6
+— every SYN on every destination port reaches `acceptTcp:`. smoltcp's
+`Socket::listen(port)` is port-bound (`accepts()` requires
+`dst_port == listen_endpoint.port`), which was a real fidelity gap: a
+client SYN to any port but the configured one was RST.
+
+* `TunLink`: `accept_all_tcp` mode holds a pure SYN (`flags & SYN`, no
+  ACK/RST; `tcp_syn_port` walks IPv4 IHL and IPv6 ext headers to the
+  TCP head) whose port has no free listener, records it in `wanted`,
+  and re-offers held packets before new device reads — only once a
+  Listen socket actually exists for the port.
+* `Net::poll` drains `wanted`, binds two listeners per new port
+  (accept + spare — smoltcp has no cloned-PCB backlog), tops a spare
+  up on every known port, and recounts `free` so held SYNs feed only
+  against a real socket.
+* `Tunnel::poll` adopts every socket reaching `Established` on any
+  port (the `acceptTcp:` set); an `adopted` handle set prevents
+  double-adopt. `listener_state()` now locates a live listener
+  dynamically; the eager `listen_port` bind is kept so first contact
+  needs no hold round.
+
+Verified (`cargo test`, exit 0): tunnel **164/164** / tcp_sniff+rules+
+reject+net **143/143**; `cargo fmt --check` exit 0. New e2e (4):
+* `a_syn_to_an_unbound_port_is_accepted` — listener bound to port 1,
+  client SYN to the real origin's arbitrary port completes + data
+  flows.
+* `flows_to_two_unbound_ports_both_accept` — two new ports in flight.
+* `a_same_port_burst_is_accepted` — two SYNs to the same unbound port
+  in one ingress batch, both Established (spare pair).
+* `a_second_connection_to_a_busy_port_is_accepted` — spare top-up
+  serves the next flow on a port whose first is mid-flight.
+
+## A77 — dispatch-layer TCP reset + echo-back arms — committed e1420b83
+
+Evidence (`translateAndWritePackets:withProtocols:` @ 0x100104c94): the
+TUN demux refuses TCP to the black hole *before* lwIP —
+`rejectTCPPacket4:`/`6:` craft a RST at dispatch (v4 dst==base+4; v6
+`::ffff:`/`ffff::`-mapped base+4 only). Default arm: `src==dst` (v4) or
+an unowned protocol echoes the packet back to the OS unchanged.
+`240.x.x.x`-first-octet and `Shadowrocket`-v6 arms feed
+`DLWLwipRouteManager` (engine's own egress route table — not cloned;
+this stack originates no tunnelled packets yet).
+
+* `tcp_reject.rs` — `echo_back()` + `black_hole_rst()`: 40B v4 / 60B v6
+  frames, port swap, bare RST (`seq`=in.ack) for ACK-bearing segments,
+  RST|ACK (`ack`=in.seq+payload+SYN+FIN) otherwise; checksums verified
+  against an independent recompute in tests.
+* `Entry::claim` order now mirrors the demux: echo-back ahead of the
+  datagram parse, black-hole RST in the non-datagram arm, then ICMP.
+* Client-observable: `connect()` to the hole is refused (RST), never
+  Established — both v4 and `::ffff:base+4`.
+
+Verified (`cargo test`, exit 0): combined families **370/370**;
+`cargo fmt --check` clean. New tests: 6 unit (rst4/rst6 shape, marker
+orders, non-holes declined, echo arms) + 2 e2e (v4 hole Closed
+pre-Established; mapped-v6 hole same). The pre-existing ICMP-teardown
+fixture needed real outer addresses (0.0.0.0/0.0.0.0 is the echo arm).
+
+## A78 — UDP flow close answers: `rejectPacket:type:1` on timeout and remote end — working tree
+
+Evidence (`closeSocketForKey:timeout:` @ 0x1001ba3a8, `closeIdleSockets` @
+0x1001ba140, `relaySocketDidClose:` @ 0x1001ba8f4, `rejectPacket4:type:` @
+0x100105a40, `rejectPacket6:type:` @ 0x100105b94): every UDP flow stores the
+datagram that opened it (`udpPacketHeader`, filed at
+`initWithDestination:port:sport:isDomain:packet:`). Two close paths answer
+that stored packet — idle-timeout reaps and remote-side socket closes both
+call `rejectPacket:type:1`: IPv4 emits a 56-byte ICMP **11/0 time-exceeded**,
+IPv6 a 96-byte ICMPv6 **3/0**. The client's own ICMP teardown takes
+`timeout:0` and stays silent. `activeTimeout` = `max(timeout, 3)` with
+`timeout==0 → 300s`; `nextIdleTimerDelay` coalesces to the soonest expiry.
+
+* `udp_relay::Flow`/`ProxyFlow` now carry the opening packet; `Relay::reap`
+  and `Relay::remove` hand it back instead of dropping it.
+* `Entry::reap` (split into `reap_at(now)` for clock-driven tests) emits
+  `icmp::reject(packet, expired=true)` per closed flow of either kind;
+  `relay recv` hard-error arm (remote ICMP on a connected socket) and the
+  backend-channel `Err` arm both close the flow and answer the stored
+  packet — the `relaySocketDidClose:` contract.
+* `close_flow` (client ICMP teardown) keeps the `timeout:0` silent shape.
+
+Verified (`cargo test`, exit 0): `udp` family **104/104**, `tunnel::` 165/165,
+`icmp` family green; `cargo fmt --check` clean. New tests (4):
+* `an_idle_direct_flow_answers_the_client_a_time_exceeded` — ICMP 11/0, the
+  address pair swapped, the opening header quoted at offset 28.
+* `an_idle_backend_flow_answers_the_client_a_time_exceeded` — the proxied
+  channel reaps identically.
+* `a_dead_backend_channel_tells_the_client_its_flow_is_over` — a mid-pump
+  channel error removes the flow and answers type-1.
+* `a_flow_the_client_icmp_ended_stays_silent` — the timeout:0 arm emits
+  nothing.
+
+Full-suite note: one `dns_tunnel` loopback-DoT test flaked once under full
+parallel load (WSAETIMEDOUT on 127.0.0.1 connect); it passes alone and in the
+family run — environmental, unrelated to this diff.

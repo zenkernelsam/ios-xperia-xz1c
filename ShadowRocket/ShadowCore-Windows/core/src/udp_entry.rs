@@ -76,6 +76,9 @@ struct Reply {
 struct ProxyFlow {
     chan: Box<dyn crate::backend::Datagrams>,
     last_active: u64,
+    /// `udpPacketHeader` — the packet that opened the flow, stored so a
+    /// timeout or remote close can answer it `rejectPacket:type:1`.
+    packet: Vec<u8>,
     /// `quicMatched` — stamped on the channel at dial the way the original
     /// stamps it on the relay socket; a backend with a QUIC proxy mode
     /// (`usesQUICProxy`) already consumed it inside `dial_udp`.
@@ -350,7 +353,7 @@ impl Entry {
         // reaches the rule consult.
         if let Some(at) = self.relay.destination_of(&key) {
             let now = self.now();
-            match self.relay.send_to(dest.clone(), at, payload, now) {
+            match self.relay.send_to(dest.clone(), at, payload, packet, now) {
                 Ok(_) => {
                     self.sessions.touch(dest, now);
                     self.replies.insert(key, reply);
@@ -367,7 +370,7 @@ impl Entry {
             // An existing channel keeps the flag it was dialled with —
             // `send_via_backend` will not re-dial, so the backend argument
             // is unused there.
-            self.send_via_backend(None, dest, payload, reply, false);
+            self.send_via_backend(None, dest, payload, packet, reply, false);
             return;
         }
         if self.rejects.contains(&key, self.now()) {
@@ -473,6 +476,7 @@ impl Entry {
                     picked,
                     dest.clone(),
                     payload,
+                    packet,
                     reply.clone(),
                     meta.quic_matched,
                 ) {
@@ -493,7 +497,7 @@ impl Entry {
             // time — `sendPacket:domain:port:sport:`.
             if dest.is_domain {
                 if let Some(ip) = meta.dest_ip.clone() {
-                    return self.direct_send(&dest, payload, reply, ip);
+                    return self.direct_send(&dest, payload, packet, reply, ip);
                 }
                 if d.is_resolved() {
                     self.refuse_relay(packet, &dest, false, "dns resolve failed");
@@ -511,7 +515,7 @@ impl Entry {
         let now = self.now();
         let key = dest.key();
         let new_flow = !self.replies.contains_key(&key);
-        match self.relay.send_to(dest.clone(), at, payload, now) {
+        match self.relay.send_to(dest.clone(), at, payload, packet, now) {
             Ok(_) => {
                 self.sessions.touch(dest, now);
                 self.replies.insert(key, reply);
@@ -527,7 +531,14 @@ impl Entry {
     /// `sendPacket:host:ip:port:sport:` — the direct-send to a concrete
     /// address string, used for the resolved `destIP` the logical detour
     /// stamped.
-    fn direct_send(&mut self, dest: &Destination, payload: &[u8], reply: Reply, ip: String) {
+    fn direct_send(
+        &mut self,
+        dest: &Destination,
+        payload: &[u8],
+        packet: &[u8],
+        reply: Reply,
+        ip: String,
+    ) {
         let at = match format!("{ip}:{}", dest.port).parse() {
             Ok(at) => at,
             Err(_) => {
@@ -538,7 +549,7 @@ impl Entry {
         let now = self.now();
         let key = dest.key();
         let new_flow = !self.replies.contains_key(&key);
-        match self.relay.send_to(dest.clone(), at, payload, now) {
+        match self.relay.send_to(dest.clone(), at, payload, packet, now) {
             Ok(_) => {
                 self.sessions.touch(dest.clone(), now);
                 self.replies.insert(key, reply);
@@ -561,6 +572,7 @@ impl Entry {
         backend: Option<Arc<dyn crate::backend::Backend>>,
         dest: Destination,
         payload: &[u8],
+        packet: &[u8],
         reply: Reply,
         quic: bool,
     ) -> bool {
@@ -581,6 +593,7 @@ impl Entry {
                         ProxyFlow {
                             chan,
                             last_active: now,
+                            packet: packet.to_vec(),
                             quic_matched: quic,
                         },
                     );
@@ -661,7 +674,18 @@ impl Entry {
                     }
                     Ok(None) => break,
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
+                    Err(_) => {
+                        // `relaySocketDidClose:` — a connected socket's error is the
+                        // remote ICMP; the socket closes and the client hears a
+                        // time-exceeded quoting its own opening datagram.
+                        if let Some(packet) = self.relay.remove(&key) {
+                            if let Some(answer) = icmp::reject(&packet, true) {
+                                self.out.push(answer);
+                            }
+                        }
+                        self.replies.remove(&key);
+                        break;
+                    }
                 }
             }
         }
@@ -692,7 +716,14 @@ impl Entry {
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => {
-                        self.proxy_flows.remove(&key);
+                        // `relaySocketDidClose:` on the backend channel — same
+                        // close as the direct socket: removed, and the client gets
+                        // the stored opening datagram back as a time-exceeded.
+                        if let Some(flow) = self.proxy_flows.remove(&key) {
+                            if let Some(answer) = icmp::reject(&flow.packet, true) {
+                                self.out.push(answer);
+                            }
+                        }
                         self.replies.remove(&key);
                         break;
                     }
@@ -705,16 +736,35 @@ impl Entry {
 
     /// Close what has gone idle, and forget the reply shape with it, so neither table
     /// grows with every destination a client has ever touched.
+    ///
+    /// `closeIdleSockets` → `closeSocketForKey:timeout:1`: every timed-out flow that
+    /// still has its opening packet is answered with `rejectPacket:type:1` — an ICMP
+    /// time-exceeded quoting that packet, the way the socket died in transit.
     pub fn reap(&mut self) -> bool {
-        let now = self.now();
+        self.reap_at(self.now())
+    }
+
+    fn reap_at(&mut self, now: u64) -> bool {
         let closed = self.relay.reap(now);
-        self.proxy_flows
-            .retain(|_, f| now - f.last_active <= FLOW_TIMEOUT);
+        let mut packets = closed;
+        for (k, f) in std::mem::take(&mut self.proxy_flows) {
+            if now - f.last_active <= FLOW_TIMEOUT {
+                self.proxy_flows.insert(k, f);
+            } else {
+                packets.push(f.packet);
+            }
+        }
+        let dropped = !packets.is_empty();
+        for packet in packets {
+            if let Some(answer) = crate::icmp::reject(&packet, true) {
+                self.out.push(answer);
+            }
+        }
         self.sessions.reap(now);
         let mut live: Vec<String> = self.relay.keys();
         live.extend(self.proxy_flows.keys().cloned());
         self.replies.retain(|key, _| live.contains(key));
-        closed > 0
+        dropped
     }
 
     /// `closeSocketForKey:timeout:` with the timeout the original always passes: 0.
@@ -725,7 +775,9 @@ impl Entry {
     /// direct or proxied. A key nothing lives under is not an error: the flow may
     /// already be gone.
     fn close_flow(&mut self, key: &str) -> bool {
-        let mut closed = self.relay.remove(key);
+        // `closeSocketForKey:timeout:0` — the client's own ICMP ended the flow,
+        // so nothing is answered back; the stored packets are discarded.
+        let mut closed = self.relay.remove(key).is_some();
         closed |= self.proxy_flows.remove(key).is_some();
         closed |= self.replies.remove(key).is_some();
         closed |= self.sessions.remove(key);
@@ -1763,5 +1815,164 @@ mod tests {
             assert_eq!(p["state"], 0);
         }
         handle.join().expect("stub");
+    }
+
+    /// `closeSocketForKey:timeout:1` — an idle flow is closed with an ICMP
+    /// time-exceeded that quotes the datagram which opened it, not a
+    /// port-unreachable: from the client's side the packet died in transit.
+    #[test]
+    fn an_idle_direct_flow_answers_the_client_a_time_exceeded() {
+        let mut e = entry();
+        let dst: Ipv4Addr = "203.0.113.9".parse().expect("an address");
+        let packet = from_client(dst, 53, b"hello");
+        let d = Destination {
+            host: dst.to_string(),
+            port: 53,
+            sport: 40000,
+            is_domain: false,
+            dst_ip: dst,
+        };
+        // Open the flow the way `send` does, stamped at the epoch so it reads
+        // idle the moment the reap clock moves.
+        e.relay
+            .send_to(
+                d,
+                "203.0.113.9:53".parse().expect("addr"),
+                b"hello",
+                &packet,
+                0,
+            )
+            .expect("the flow opens");
+        assert_eq!(e.flows(), 1);
+
+        assert!(e.reap_at(FLOW_TIMEOUT + 1));
+        assert_eq!(e.flows(), 0, "the idle flow is gone");
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "one ICMP back to the client");
+        let out = &replies[0];
+        assert_eq!(out.len(), 56);
+        assert_eq!((out[20], out[21]), (11, 0), "time-exceeded, not refused");
+        // The address pair is the opening packet's, swapped — the client sees
+        // the answer come from the destination it dialled.
+        assert_eq!(&out[12..16], &packet[16..20]);
+        assert_eq!(&out[16..20], &packet[12..16]);
+        assert_eq!(&out[28..48], &packet[..20], "the stored header is quoted");
+    }
+
+    /// The proxied channel's table entry closes the same way — `sockets` in
+    /// the original does not care which kind of relay the flow was.
+    #[test]
+    fn an_idle_backend_flow_answers_the_client_a_time_exceeded() {
+        let mut e = entry();
+        let dst: Ipv4Addr = "203.0.113.10".parse().expect("an address");
+        let packet = from_client(dst, 443, b"via-backend");
+        let dest = Destination {
+            host: "cdn.example".into(),
+            port: 443,
+            sport: 40000,
+            is_domain: true,
+            dst_ip: dst,
+        };
+        e.proxy_flows.insert(
+            dest.key(),
+            ProxyFlow {
+                chan: Box::new(RecordedChan {
+                    payloads: Arc::new(Mutex::new(Vec::new())),
+                }),
+                last_active: 0,
+                packet: packet.clone(),
+                quic_matched: false,
+            },
+        );
+
+        assert!(e.reap_at(FLOW_TIMEOUT + 1));
+        assert!(e.proxy_flows.is_empty());
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!((replies[0][20], replies[0][21]), (11, 0));
+        assert_eq!(&replies[0][28..48], &packet[..20]);
+    }
+
+    /// `relaySocketDidClose:` — a backend channel that ends mid-flow is closed
+    /// out of the pump loop the same way a timeout closes it: socket removed,
+    /// client answered `type:1`.
+    #[test]
+    fn a_dead_backend_channel_tells_the_client_its_flow_is_over() {
+        struct DeadChan;
+        impl crate::backend::Datagrams for DeadChan {
+            fn send(&mut self, _data: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn recv(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::ConnectionReset, "gone"))
+            }
+        }
+
+        let mut e = entry();
+        let dst: Ipv4Addr = "203.0.113.11".parse().expect("an address");
+        let packet = from_client(dst, 443, b"payload");
+        let dest = Destination {
+            host: "app.example".into(),
+            port: 443,
+            sport: 40000,
+            is_domain: true,
+            dst_ip: dst,
+        };
+        let key = dest.key();
+        e.proxy_flows.insert(
+            key.clone(),
+            ProxyFlow {
+                chan: Box::new(DeadChan),
+                last_active: e.now(),
+                packet,
+                quic_matched: false,
+            },
+        );
+        // The pump only services flows that still have their reply shape.
+        e.replies.insert(
+            key.clone(),
+            Reply {
+                client: Ipv4Addr::new(10, 0, 0, 2),
+                client_port: 40000,
+                from: dst,
+                from_port: 443,
+            },
+        );
+
+        e.service();
+        assert!(!e.proxy_flows.contains_key(&key), "the dead flow closed");
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "the client hears the flow ended");
+        assert_eq!((replies[0][20], replies[0][21]), (11, 0));
+    }
+
+    /// `closeSocketForKey:timeout:0` — a flow the client's own ICMP named is
+    /// torn down silently: nothing is answered back for a packet that was
+    /// already a refusal.
+    #[test]
+    fn a_flow_the_client_icmp_ended_stays_silent() {
+        let mut e = entry();
+        let dst: Ipv4Addr = "203.0.113.12".parse().expect("an address");
+        let packet = from_client(dst, 53, b"bye");
+        let d = Destination {
+            host: dst.to_string(),
+            port: 53,
+            sport: 40000,
+            is_domain: false,
+            dst_ip: dst,
+        };
+        let key = d.key();
+        e.relay
+            .send_to(
+                d,
+                "203.0.113.12:53".parse().expect("addr"),
+                b"bye",
+                &packet,
+                0,
+            )
+            .expect("the flow opens");
+
+        assert!(e.close_flow(&key), "the flow existed");
+        assert!(e.take_replies().is_empty(), "no ICMP answers a teardown");
     }
 }
