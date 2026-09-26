@@ -352,6 +352,16 @@ impl<D: TunDevice> Net<D> {
             .is_ok()
     }
 
+    /// The v6 half of `add_default_route` — a test peer that emits v6
+    /// packets (v4-mapped `::ffff:` destinations included) needs its
+    /// default v6 route pointed at the tunnel.
+    pub fn add_default_route_v6(&mut self, gateway: std::net::Ipv6Addr) -> bool {
+        self.iface
+            .routes_mut()
+            .add_default_ipv6_route(smoltcp::wire::Ipv6Address::from(gateway))
+            .is_ok()
+    }
+
     /// Let a layer see each packet before the stack does.
     pub fn set_claim(&mut self, claim: Box<dyn Claim>) {
         self.link.set_claim(claim);

@@ -1288,24 +1288,34 @@ impl<D: TunDevice> Tunnel<D> {
         // members are refused before any byte arrives.
         // `acceptTcp:` — dst == the runtime intercept address (the pool's
         // base+3 slot, `xmmword_100801428+16`) takes flag `0x400`: any TCP
-        // port, heads parse via `parseHTTPProxyRequestWithData:`.
-        let proxy = match dst {
-            IpAddress::Ipv4(v4) => self.is_intercept(v4),
-            IpAddress::Ipv6(_) => false,
+        // port, heads parse via `parseHTTPProxyRequestWithData:`. The
+        // compare runs only on the type-0 (v4) pcb arm: a v4-mapped v6
+        // destination (`::ffff:a.b.c.d`) checks its tail against the pool
+        // but never the intercept address, so a mapped base+3 falls into
+        // `domainOfAddress`'s invalid-dummy-ip close like any reserved
+        // member.
+        let (proxy, v4_dst) = match dst {
+            IpAddress::Ipv4(v4) => (self.is_intercept(v4), Some(v4)),
+            IpAddress::Ipv6(v6) => (false, v4_mapped_tail(v6)),
         };
-        let pool_domain = match dst {
-            _ if proxy => None,
-            IpAddress::Ipv4(v4) => match self.pool_lookup(v4) {
+        let pool_domain = match (proxy, v4_dst) {
+            (true, _) => None,
+            (_, Some(v4)) => match self.pool_lookup(v4) {
                 Ok(name) => name,
                 Err(why) => {
+                    // `tcp tunnel invalid dummy ip` -> `tcp_close`, with
+                    // `tcp_abort` only as the close-failure fallback: the
+                    // client sees a graceful FIN, not a reset.
                     self.refuse(why.to_string());
-                    self.net.tcp(handle).abort();
+                    self.net.tcp(handle).close();
                     return;
                 }
             },
-            // The pool is IPv4 — a v6 literal has no name behind it.
-            IpAddress::Ipv6(_) => None,
+            // A real v6 literal keeps its own form as the stream host;
+            // it never reaches the pool.
+            (_, None) => None,
         };
+        let dst = v4_dst.map_or(dst, IpAddress::Ipv4);
         // `startWithDomain:` — `matchType` comes from the start host (the
         // pool name or the literal). MITM (matchType 1) needs the decrypt
         // machinery, which is not ported, so the mitm arm is never taken.
@@ -1984,6 +1994,21 @@ impl<D: TunDevice> Tunnel<D> {
         // A refused flow never forwards what the sniff held.
         pf.pending.clear();
         self.pending.push(pf);
+    }
+}
+
+/// `acceptTcp:`'s v4-mapped decode — `ip6_addr.addr[0]==0 &&
+/// addr[1]==0 && addr[2] ∈ {0x0000FFFF, 0xFFFF0000}` marks a
+/// `::ffff:a.b.c.d` tail; lwIP stores the slot in host order so the
+/// binary accepts both byte orders of `00 00 FF FF`. `::a.b.c.d`
+/// (v4-compat, `addr[2]==0`) is *not* matched — it stays a plain v6
+/// flow. Returns the embedded v4.
+fn v4_mapped_tail(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
+    let o = v6.octets();
+    if o[..8] == [0; 8] && (o[8..12] == [0, 0, 0xFF, 0xFF] || o[8..12] == [0xFF, 0xFF, 0, 0]) {
+        Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]))
+    } else {
+        None
     }
 }
 
@@ -4022,6 +4047,59 @@ mod tests {
         (tunnel, host, recorder, gw)
     }
 
+    /// `rig` plus a dual-stack peer and the UDP pool — the v4-mapped v6
+    /// arm needs the peer to emit real `::ffff:` datagrams. The tunnel
+    /// stack only owns its v4; the default v6 routes below are what put
+    /// the `::ffff:` replies back on the point-to-point link.
+    fn rig_mapped(
+        conf: &str,
+        origin_port: u16,
+    ) -> (
+        Tunnel<loopback::Endpoint>,
+        Net<loopback::Endpoint>,
+        Arc<Recorder>,
+    ) {
+        let recorder = Recorder::new();
+        let backend: Arc<dyn Backend> = Arc::clone(&recorder) as Arc<dyn Backend>;
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        let rules = crate::rules::load(conf).expect("rules");
+        tunnel.set_rules(Arc::new(rules));
+        tunnel.intercept_udp(
+            "127.0.0.1:9".parse().expect("an address"),
+            53,
+            udp::Gates::default(),
+            None,
+            None,
+        );
+        assert!(tunnel
+            .net
+            .add_default_route_v6("fd00::1".parse().expect("a v6 address")));
+        let mut host = Net::with_addrs(
+            host_dev,
+            &[
+                (
+                    IpAddress::Ipv4(Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]).into()),
+                    24,
+                ),
+                (
+                    IpAddress::Ipv6("fd00::1".parse().expect("a v6 address")),
+                    64,
+                ),
+            ],
+            crate::net::MTU,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        assert!(host.add_default_route_v6("fd00::2".parse().expect("a v6 address")));
+        (tunnel, host, recorder)
+    }
+
     /// An echo server — after the 200 a CONNECT tunnel relays these
     /// bytes untouched in both directions.
     fn spawn_echo() -> u16 {
@@ -4180,6 +4258,116 @@ mod tests {
             recorder.targets(),
             vec!["dead.test:1".to_string()],
             "the attempt was still recorded"
+        );
+    }
+
+    /// `acceptTcp:`'s mapped-v6 arm — `addr[2] ∈ {0x0000FFFF,
+    /// 0xFFFF0000}` sends the v4 tail through `domainOfAddress`: a
+    /// member name resolves and the consult/dial run on the name,
+    /// exactly like the native-v4 path.
+    #[test]
+    fn a_v4_mapped_fake_member_dials_by_its_name() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_MAPPED");
+        let (mut tunnel, mut host, recorder) = rig_mapped(
+            "DOMAIN-SUFFIX,example.test,PROXY\nFINAL,DIRECT",
+            origin_port,
+        );
+        let fake = {
+            let mut entry = tunnel.udp().expect("installed").lock().expect("lock");
+            let assigned = entry.pool_mut().assign("mapped.example.test");
+            assigned
+        };
+        let mapped: std::net::Ipv6Addr = format!("::ffff:{fake}").parse().expect("mapped v6");
+        let a = host.connect(40040, SocketAddr::from((mapped, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET / HTTP/1.0\r\nHost: mapped.example.test\r\n\r\n")
+            .expect("send the request");
+
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !got.ends_with(b"SHADOWCORE_MAPPED") {
+            assert!(
+                Instant::now() < deadline,
+                "stalled after {} bytes: client {:?}, refusals {:?}",
+                got.len(),
+                host.tcp(a).state(),
+                tunnel.refusals()
+            );
+            tunnel.poll();
+            host.poll();
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("mapped.example.test:{origin_port}")],
+            "the tail's name, not the mapped literal, is what got dialled"
+        );
+    }
+
+    /// `::ffff:` + base+3 — the intercept compare runs before the
+    /// mapped rewrite, so the mapped form is never `0x400`; the tail is
+    /// a reserved pool member, `domainOfAddress` comes back nil, and the
+    /// client gets `tcp_close` (FIN), not `tcp_abort` (RST) and not the
+    /// usage page.
+    #[test]
+    fn the_mapped_intercept_address_is_closed_not_proxied() {
+        let (mut tunnel, mut host, recorder) = rig_mapped("FINAL,PROXY", 80);
+        let gw = tunnel
+            .udp()
+            .expect("installed")
+            .lock()
+            .expect("lock")
+            .pool()
+            .gateway_address();
+        let mapped: std::net::Ipv6Addr = format!("::ffff:{gw}").parse().expect("mapped v6");
+        let a = host.connect(40041, SocketAddr::from((mapped, 80)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .expect("send the request");
+        let got = drive_recv(&mut tunnel, &mut host, a, 3000);
+        assert!(got.is_empty(), "no usage page on the mapped form: {got:?}");
+        assert_eq!(
+            host.tcp(a).state(),
+            tcp::State::CloseWait,
+            "the graceful tcp_close, not a reset: {:?}",
+            host.tcp(a).state()
+        );
+        assert_eq!(tunnel.accepted(), 0, "no flow opened");
+        assert!(recorder.targets().is_empty(), "and nothing dialled");
+        assert!(
+            !tunnel.refusals().is_empty(),
+            "the invalid-dummy-ip refusal is recorded"
+        );
+    }
+
+    /// `::ffff:` + a real v4 — outside the pool the mapped tail is just
+    /// the destination: the flow consults and dials on the v4 literal,
+    /// host string and all.
+    #[test]
+    fn a_v4_mapped_real_address_is_a_plain_v4_flow() {
+        let (_origin, origin_port) = spawn_origin("SHADOWCORE_MAPPED_V4");
+        let (mut tunnel, mut host, recorder) = rig_mapped("FINAL,PROXY", origin_port);
+        let mapped: std::net::Ipv6Addr = "::ffff:203.0.113.88".parse().expect("mapped v6");
+        let a = host.connect(40042, SocketAddr::from((mapped, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET / HTTP/1.0\r\nHost: 203.0.113.88\r\n\r\n")
+            .expect("send the request");
+        let got = drive_recv(&mut tunnel, &mut host, a, 3000);
+        assert!(
+            got.ends_with(b"SHADOWCORE_MAPPED_V4"),
+            "the origin body came back: {got:?}"
+        );
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("203.0.113.88:{origin_port}")],
+            "the v4 tail is what got dialled"
         );
     }
 }
