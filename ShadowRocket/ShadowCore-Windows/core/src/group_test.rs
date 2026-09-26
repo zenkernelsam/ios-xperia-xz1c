@@ -133,7 +133,19 @@ fn run_round(rules: &Arc<Rules>, cfg: &Config, group_name: &str) {
         tester.needs_test = false;
         tester.reset_items(&group);
     }
-    let url = group.url();
+    // `-_doNextTesting`'s URL chain: `policyGroup.URL` (a `DLWGroup` when
+    // one exists — this stack has no subscription layer); when that URL's
+    // `host` is nil, `[General] proxy-test-url`, then `GroupManager.URL`
+    // whose own hostless fallback is the gstatic probe.
+    let mut url = group.url();
+    if url_parts(&url).is_none() {
+        if !rules.proxy_test_url.is_empty() {
+            url = rules.proxy_test_url.clone();
+        }
+        if url_parts(&url).is_none() {
+            url = "http://www.gstatic.com/generate_204".to_string();
+        }
+    }
     let timeout = Duration::from_secs(group.timeout().max(1));
 
     // `lookupGroupPolicies:` per item (hostless `policy` consult), then
@@ -360,6 +372,31 @@ mod tests {
         // the survivor for callers now.
         drop(testers);
         assert_eq!(rules.resolve_policy("fb").0, "LIVE-NODE");
+    }
+
+    /// `-_doNextTesting`'s URL fallback: a hostless `url=` survives
+    /// `PolicyGroup::url()`'s prefix filter (NSURL parses it but yields a
+    /// nil host) and the round retargets `[General] proxy-test-url`.
+    #[test]
+    fn a_hostless_group_url_falls_back_to_proxy_test_url() {
+        let stub = stub_http();
+        let port = stub.local_addr().unwrap().port();
+        let mut cfg = Config::default();
+        cfg.servers = vec![node("NODE-A", port)];
+        let rules = Arc::new(
+            crate::rules::load(&format!(
+                "[General]\nproxy-test-url = http://127.0.0.1:{port}/g204\n\
+                 [Proxy Group]\nut = url-test, NODE-A, url=http:///hostless\n"
+            ))
+            .unwrap(),
+        );
+        run_round(&rules, &cfg, "ut");
+        let testers = rules.testers.lock().unwrap();
+        assert_eq!(
+            testers["ut"].times.len(),
+            1,
+            "the proxy-test-url fallback probed the stub"
+        );
     }
 
     /// `-[DLWTestStream generateRequestData]` — the literal HEAD request.

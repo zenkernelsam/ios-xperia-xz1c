@@ -2601,6 +2601,13 @@ pub struct Rules {
     /// `shouldCloseOnChainMissing`: a proxy whose `chain` name resolves to
     /// nothing closes at connect time instead of running direct.
     pub close_if_proxy_chain_missing: bool,
+    /// `proxyTestUrl` — `[General] proxy-test-url`, empty when absent
+    /// (`stru_100735290`). `_doNextTesting` substitutes it when the group's
+    /// `URL` resolves hostless, ahead of the group-manager URL.
+    pub proxy_test_url: String,
+    /// `proxyTestUdp` — `[General] proxy-test-udp`, stored verbatim like
+    /// the binary's ivar; nothing in the binary reads it back.
+    pub proxy_test_udp: String,
     /// Whether any non-FINAL rule exists — the signal `setupTrieRule` checks
     /// before deriving a routing type.
     any_rule: bool,
@@ -3333,6 +3340,10 @@ impl Default for Rules {
             tester_notify: Mutex::new(None),
             // `closeIfProxyChainMissing` — absent leaves the switch off.
             close_if_proxy_chain_missing: false,
+            // `proxy-test-url`/`proxy-test-udp` — absent stores the empty
+            // string (`v44 == nil -> stru_100735290`).
+            proxy_test_url: String::new(),
+            proxy_test_udp: String::new(),
             any_rule: false,
         }
     }
@@ -3627,6 +3638,14 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                         // `shouldCloseOnChainMissing` reads this switch; absent
                         // leaves the default off.
                         rules.close_if_proxy_chain_missing = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("proxy-test-url") {
+                        // `_proxyTestUrl` — the value is stored verbatim, no
+                        // scheme check (`parseGeneral` copies the subscript).
+                        rules.proxy_test_url = val.trim().to_string();
+                    } else if key.eq_ignore_ascii_case("proxy-test-udp") {
+                        // `_proxyTestUdp` — parsed for fidelity; the binary
+                        // has no reader for it.
+                        rules.proxy_test_udp = val.trim().to_string();
                     } else if key.eq_ignore_ascii_case("use-local-host-item-for-proxy") {
                         rules.use_local_host_item_for_proxy = val.trim() == "true";
                     } else if key.eq_ignore_ascii_case("always-real-ip") {
@@ -5235,6 +5254,20 @@ mod tests {
         assert!(rules.close_if_proxy_chain_missing);
         let rules = load("[General]\n").unwrap();
         assert!(!rules.close_if_proxy_chain_missing);
+    }
+
+    /// `parseGeneral` stores `[General] proxy-test-url`/`proxy-test-udp`
+    /// verbatim; absent lands the empty string.
+    #[test]
+    fn proxy_test_url_parses() {
+        let rules =
+            load("[General]\nproxy-test-url = http://cp.test/g204\nproxy-test-udp = 1.2.3.4:53\n")
+                .unwrap();
+        assert_eq!(rules.proxy_test_url, "http://cp.test/g204");
+        assert_eq!(rules.proxy_test_udp, "1.2.3.4:53");
+        let rules = load("[General]\n").unwrap();
+        assert!(rules.proxy_test_url.is_empty());
+        assert!(rules.proxy_test_udp.is_empty());
     }
 
     /// `-[DLWGroupTester _lookupPolicyWithHost:]` — `load-balance` is a
