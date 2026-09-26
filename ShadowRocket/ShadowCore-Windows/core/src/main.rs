@@ -42,6 +42,7 @@ mod socks;
 mod ssr;
 mod stream;
 mod sysdns;
+mod tcp_sniff;
 mod tls;
 mod tun;
 mod tunnel;

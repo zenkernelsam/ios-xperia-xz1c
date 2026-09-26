@@ -2608,6 +2608,11 @@ pub struct Rules {
     /// `proxyTestUdp` — `[General] proxy-test-udp`, stored verbatim like
     /// the binary's ivar; nothing in the binary reads it back.
     pub proxy_test_udp: String,
+    /// `_httpHostsTrie` — `[General] force-http-engine-hosts`, built by
+    /// `-[DLWRuleManager parseHttpHosts:]` at parse time. Absent/empty
+    /// leaves the trie nil; `startWithDomain:` consults it for
+    /// `matchType` 3.
+    pub http_hosts: Option<crate::tcp_sniff::DomainTrie>,
     /// Whether any non-FINAL rule exists — the signal `setupTrieRule` checks
     /// before deriving a routing type.
     any_rule: bool,
@@ -3343,6 +3348,7 @@ impl Default for Rules {
             // `proxy-test-url`/`proxy-test-udp` — absent stores the empty
             // string (`v44 == nil -> stru_100735290`).
             proxy_test_url: String::new(),
+            http_hosts: None,
             proxy_test_udp: String::new(),
             any_rule: false,
         }
@@ -3646,6 +3652,16 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                         // `_proxyTestUdp` — parsed for fidelity; the binary
                         // has no reader for it.
                         rules.proxy_test_udp = val.trim().to_string();
+                    } else if key.eq_ignore_ascii_case("force-http-engine-hosts") {
+                        // `_httpHostsTrie` — `parseGeneral` calls
+                        // `parseHttpHosts:` when the raw value is non-empty
+                        // and stores nil otherwise; each entry is trimmed
+                        // inside `parse_http_hosts`.
+                        rules.http_hosts = if val.is_empty() {
+                            None
+                        } else {
+                            Some(crate::tcp_sniff::parse_http_hosts(val))
+                        };
                     } else if key.eq_ignore_ascii_case("use-local-host-item-for-proxy") {
                         rules.use_local_host_item_for_proxy = val.trim() == "true";
                     } else if key.eq_ignore_ascii_case("always-real-ip") {
@@ -5254,6 +5270,22 @@ mod tests {
         assert!(rules.close_if_proxy_chain_missing);
         let rules = load("[General]\n").unwrap();
         assert!(!rules.close_if_proxy_chain_missing);
+    }
+
+    /// `[General] force-http-engine-hosts` — a non-empty value builds
+    /// the trie via `parseHttpHosts:`; absent leaves it nil.
+    #[test]
+    fn force_http_engine_hosts_parses() {
+        let rules =
+            load("[General]\nforce-http-engine-hosts = a.com, *.b.com:8080, -off.net\n").unwrap();
+        let mut t = rules.http_hosts.expect("trie built");
+        assert!(t.http_match("a.com", 80));
+        assert!(t.http_match("x.b.com", 8080));
+        assert!(!t.http_match("x.b.com", 80));
+        assert!(!t.http_match("off.net", 80));
+        // absent → nil, matching `_httpHostsTrie = nil`
+        let rules = load("[General]\nproxy-test-url = http://x/\n").unwrap();
+        assert!(rules.http_hosts.is_none());
     }
 
     /// `parseGeneral` stores `[General] proxy-test-url`/`proxy-test-udp`
