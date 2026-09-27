@@ -2447,6 +2447,8 @@ func main() {
 	sudokuPadMax := 30
 	kcptunMode := false
 	kcpCfg := defaultKcpPeerCfg()
+	vlessEncAuth := ""
+	vlessEncAEAD := "aes"
 	tlsCertPath := ""
 	args := os.Args[1:]
 	// Standalone certificate mint: `-mint-cert host cert.pem key.pem ca.der`
@@ -2561,6 +2563,20 @@ func main() {
 			vmessQuic = true
 		case "-vless-quic":
 			vlessQuic = true
+		case "-vless-enc":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-vless-enc needs an auth mode (native|xorpub|random)")
+				os.Exit(2)
+			}
+			vlessEncAuth = args[1]
+			args = args[1:]
+		case "-vless-enc-aead":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "-vless-enc-aead needs aes|chacha")
+				os.Exit(2)
+			}
+			vlessEncAEAD = args[1]
+			args = args[1:]
 		case "-vmess-h2":
 			vmessH2 = true
 		case "-vmess-grpc":
@@ -2979,6 +2995,13 @@ func main() {
 	}
 	if vlessQuic {
 		if err := serveVlessQuic(args[0], vmessUUID, tlsCertPath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if vlessEncAuth != "" {
+		if err := serveVlessEnc(args[0], vlessEncAuth, vlessEncAEAD); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

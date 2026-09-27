@@ -1890,3 +1890,75 @@ mod zero_rtt_tests {
         assert_eq!(got, vec![b"early".to_vec()]);
     }
 }
+
+/// Independent wire interop against the Go peer (`scripts/interop`
+/// `-vless-enc`): it runs an independent BLAKE3/ML-KEM/X25519 server —
+/// our flight must open there, its flight must open here, and record
+/// echoes must survive both directions. Spawned by scripts/interop.sh.
+#[cfg(test)]
+mod interop_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    #[test]
+    #[ignore = "needs the Go peer: set SHADOWCORE_VLESSENC_INTEROP/SPEC (scripts/interop.sh does)"]
+    fn vless_enc_wire_interop_with_go_peer() {
+        let addr = std::env::var("SHADOWCORE_VLESSENC_INTEROP")
+            .expect("SHADOWCORE_VLESSENC_INTEROP=host:port");
+        let spec = std::env::var("SHADOWCORE_VLESSENC_SPEC")
+            .expect("SHADOWCORE_VLESSENC_SPEC=mlkem768x25519plus.<auth>.1rtt.<ek>.<xpub>");
+        let aes_hw = std::env::var("SHADOWCORE_VLESSENC_AEAD")
+            .map(|s| s == "aes")
+            .unwrap_or(true);
+
+        let ctx = EncCtx::parse(&spec).unwrap().unwrap();
+        let flight = build_client_flight(&ctx, aes_hw, true).unwrap();
+        let mut tcp = TcpStream::connect(&addr).expect("connect");
+        tcp.write_all(&flight.bytes).expect("send flight");
+        tcp.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .unwrap();
+
+        // The server flight is self-delimiting — feed the consumer until
+        // it lands, keeping any trailing record bytes for the session.
+        let mut buf = Vec::new();
+        let mut pending;
+        let hs = loop {
+            if let Some(hs) = client_consume_server_flight(&ctx, &flight, aes_hw, &buf)
+                .expect("server flight")
+            {
+                pending = buf.split_off(hs.consumed);
+                break hs;
+            }
+            let mut b = [0u8; 4096];
+            let n = tcp.read(&mut b).expect("read flight");
+            assert!(n > 0, "peer closed before the flight landed");
+            buf.extend_from_slice(&b[..n]);
+        };
+        let mut sess = EncSession::from_handshake(hs, aes_hw);
+
+        // Echo check: our records decrypt on the peer, its echo decrypts
+        // here — the whole KDF/nonce/CTR chain is cross-verified.
+        const MSG: &[u8] = b"interop-ping\x00\x01\x02";
+        let wire = sess.encode_write(MSG).expect("encode");
+        tcp.write_all(&wire).expect("send body");
+        let mut got = Vec::new();
+        while got.len() < MSG.len() {
+            if !pending.is_empty() {
+                for pt in sess.feed(&pending).expect("feed buffered") {
+                    got.extend_from_slice(&pt);
+                }
+                pending.clear();
+                continue;
+            }
+            let mut b = [0u8; 4096];
+            let n = tcp.read(&mut b).expect("read echo");
+            assert!(n > 0, "peer closed mid-echo");
+            for pt in sess.feed(&b[..n]).expect("feed") {
+                got.extend_from_slice(&pt);
+            }
+        }
+        assert_eq!(&got[..MSG.len()], MSG);
+    }
+}
+

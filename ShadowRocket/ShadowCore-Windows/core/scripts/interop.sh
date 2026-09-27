@@ -1863,6 +1863,37 @@ else
 fi
 killwait ${PIDS[-1]}; unset 'PIDS[-1]'
 
+# --- vless encryption (mlkem768x25519plus) -----------------------------------
+# The Go peer runs an independent BLAKE3/ML-KEM-768/X25519 server: our
+# client flight must open there, its server flight must open here, and a
+# record echo proves the whole KDF/nonce/CTR chain end-to-end. The peer
+# prints the client's public ENC_SPEC on stdout before READY.
+echo "[interop-w2] === vless-encryption ==="
+for AUTH in native xorpub random; do
+  VPORT=$(freeport)
+  spawn "$BIN" -vless-enc "$AUTH" -vless-enc-aead aes "$VPORT" >"$WORK/ve-$AUTH.log" 2>&1
+  if wait_port "$VPORT"; then
+    VSPEC=$(grep -m1 'ENC_SPEC=' "$WORK/ve-$AUTH.log" | cut -d= -f2-)
+    ENV_OVERRIDES=(SHADOWCORE_VLESSENC_INTEROP="127.0.0.1:$VPORT" \
+                   SHADOWCORE_VLESSENC_SPEC="$VSPEC" SHADOWCORE_VLESSENC_AEAD=aes)
+    run_ignored "vless-enc $AUTH+aes vs independent Go peer" 1 \
+      vless_enc_wire_interop_with_go_peer
+  else
+    bad "vless-enc-$AUTH: Go peer did not start"; cat "$WORK/ve-$AUTH.log"
+  fi
+done
+VPORT=$(freeport)
+spawn "$BIN" -vless-enc random -vless-enc-aead chacha "$VPORT" >"$WORK/ve-chacha.log" 2>&1
+if wait_port "$VPORT"; then
+  VSPEC=$(grep -m1 'ENC_SPEC=' "$WORK/ve-chacha.log" | cut -d= -f2-)
+  ENV_OVERRIDES=(SHADOWCORE_VLESSENC_INTEROP="127.0.0.1:$VPORT" \
+                 SHADOWCORE_VLESSENC_SPEC="$VSPEC" SHADOWCORE_VLESSENC_AEAD=chacha)
+  run_ignored "vless-enc random+chacha vs independent Go peer" 1 \
+    vless_enc_wire_interop_with_go_peer
+else
+  bad "vless-enc-chacha: Go peer did not start"; cat "$WORK/ve-chacha.log"
+fi
+
 # --- summary ----------------------------------------------------------------
 echo "[interop-w2] ================== summary =================="
 for l in "${LEGS[@]}"; do echo "  $l"; done
