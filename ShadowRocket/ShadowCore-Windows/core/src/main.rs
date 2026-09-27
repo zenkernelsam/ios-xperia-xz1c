@@ -8,6 +8,7 @@
 // *real* one visible; delete this attribute once those layers are wired.
 #![allow(dead_code)]
 
+mod aegis;
 mod aez;
 mod backend;
 mod buf;

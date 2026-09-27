@@ -801,11 +801,17 @@ fn rabbit_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
 fn deoxys_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
     Ok(Box::new(crate::deoxys::DeoxysAead::new(key)?))
 }
-fn aegis128l_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
-    pending("aegis-128l")
+fn aegis128l_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    if key.len() != 16 {
+        return Err("aegis-128l needs a 16-byte key".into());
+    }
+    Ok(Box::new(crate::aegis::Aegis128L::new(key)))
 }
-fn aegis256_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
-    pending("aegis-256")
+fn aegis256_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    if key.len() != 32 {
+        return Err("aegis-256 needs a 32-byte key".into());
+    }
+    Ok(Box::new(crate::aegis::Aegis256::new(key)))
 }
 
 /// Builds a cipher for a key. A row of the dispatch table.
@@ -1621,11 +1627,10 @@ mod tests {
             .err()
             .expect("short key");
         assert!(e.contains("32-byte key"), "got: {e}");
-        // A cipher with no implementation yet says so plainly.
-        let e = Dispatch::new(method::AEGIS_128L, &[0u8; 16])
-            .err()
-            .expect("pending cipher");
-        assert!(e.contains("not implemented"), "got: {e}");
+        // Every dispatched id now has an implementation; aegis-128l takes a
+        // 16-byte key and refuses the wrong size.
+        assert!(Dispatch::new(method::AEGIS_128L, &[0u8; 16]).is_ok());
+        assert!(Dispatch::new(method::AEGIS_128L, &[0u8; 32]).is_err());
         // aes-192-gcm is served by the RustCrypto engine, which means a
         // 24-byte key must build and the wrong size must still be refused.
         assert!(Dispatch::new(method::AES_192_GCM, &[0u8; 24]).is_ok());
