@@ -316,6 +316,12 @@ pub struct Gates {
     /// answered at the demux with its own addresses swapped, SideStore's
     /// tunnel-liveness bounce; off, the packet is just a destination.
     pub side_store_compat: bool,
+    /// `DLWTailscaleEnable` — the shared-defaults tailscale toggle. On, the
+    /// demux claims packets to the tailnet ranges for `DLWTailscaleTunnel`,
+    /// which forwards only when a route is live; this platform runs no
+    /// Tailscale socket, so a claimed packet is consumed the way the
+    /// original's `routeAvailable == false` case consumes it.
+    pub tailscale_enabled: bool,
 }
 
 /// The answer the engine fabricates for a probe, instead of letting it reach whatever

@@ -71,6 +71,11 @@ pub struct TunConfig {
     /// client so SideStore can tell its tunnel is alive.
     #[serde(default)]
     pub side_store_compat: bool,
+    /// `DLWTailscaleEnable` — the shared-defaults toggle that turns on the
+    /// demux's tailnet claim. There is no Tailscale backend here, so a claimed
+    /// packet is consumed the way `routeAvailable == false` consumes it.
+    #[serde(default)]
+    pub tailscale_enabled: bool,
 }
 
 fn default_prefix() -> u8 {
@@ -434,6 +439,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     disable_stun: false,
                     block_quic: false,
                     side_store_compat: false,
+                    tailscale_enabled: false,
                     hijack_dns: crate::udp::HijackDns::default(),
                 });
                 tun.address = address;
@@ -509,6 +515,15 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "side_store_compat needs a tun= line first".to_string())?;
                 tun.side_store_compat = v.trim() == "true";
+                cfg.tun = Some(tun);
+            }
+            // `tailscale-enabled` — `DLWTailscaleEnable`; on, tailnet-range
+            // packets are claimed at the demux (and consumed — no socket).
+            "tailscale_enabled" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tailscale_enabled needs a tun= line first".to_string())?;
+                tun.tailscale_enabled = v.trim() == "true";
                 cfg.tun = Some(tun);
             }
             "disable_stun" => {

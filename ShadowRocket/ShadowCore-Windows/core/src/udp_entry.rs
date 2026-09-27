@@ -955,6 +955,12 @@ impl Claim for Entry {
                 return true;
             }
         }
+        // `DLWTailscaleTunnel` — tailnet addresses are claimed ahead of the
+        // tunnels; with no Tailscale socket running (`routeAvailable` never
+        // set) `inputPacket:` consumes them without forwarding.
+        if self.gates.tailscale_enabled && crate::tcp_reject::is_tailscale_address(packet) {
+            return true;
+        }
         if let Ok(d6) = udp_packet::parse6(packet) {
             return self.claim6(packet, &d6);
         }

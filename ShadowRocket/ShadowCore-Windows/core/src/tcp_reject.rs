@@ -127,6 +127,19 @@ pub fn side_store_echo(packet: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// `shouldRouteIPv4Address:`/`shouldRouteIPv6Address:`'s unconditional
+/// halves — the CGNAT range `100.64.0.0/10` and Tailscale's ULA
+/// `fd7a:115c:a1e0::/48`. The subnet-route half needs a running Tailscale
+/// socket, which this platform never has, so it is not consulted. The
+/// caller checks the `tailscaleEnabled` flag, matching the demux.
+pub fn is_tailscale_address(packet: &[u8]) -> bool {
+    match packet.first().map(|b| b >> 4) {
+        Some(4) => packet.len() >= 20 && packet[16] == 100 && (packet[17] & 0xC0) == 0x40,
+        Some(6) => packet.len() >= 40 && packet[24..30] == [0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0],
+        _ => false,
+    }
+}
+
 /// `DLWLwipRouteManager`'s demux gate and unrouted answer, in one: the
 /// gate is the same one `translateAndWritePackets:` runs — IPv4 TCP whose
 /// destination's first octet is `240`, or IPv6 TCP whose destination is
@@ -532,5 +545,39 @@ mod tests {
         let mut dst6 = [0u8; 16];
         dst6[12..16].copy_from_slice(&[10, 7, 0, 1]);
         assert!(side_store_echo(&syn6(dst6, 0x02)).is_none());
+    }
+
+    /// The tailnet ranges the demux claims unconditionally: `100.64/10` and
+    /// `fd7a:115c:a1e0::/48` — the boundaries and the misses.
+    #[test]
+    fn the_tailnet_ranges_match_the_binarys_tests() {
+        // 100.64.0.0/10: dst[0]==100 && (dst[1]&0xC0)==0x40 — edges included.
+        assert!(is_tailscale_address(&syn4(
+            Ipv4Addr::new(100, 64, 0, 1),
+            0x02
+        )));
+        assert!(is_tailscale_address(&syn4(
+            Ipv4Addr::new(100, 127, 255, 254),
+            0x02
+        )));
+        assert!(!is_tailscale_address(&syn4(
+            Ipv4Addr::new(100, 128, 0, 1),
+            0x02
+        )));
+        assert!(!is_tailscale_address(&syn4(
+            Ipv4Addr::new(100, 63, 255, 255),
+            0x02
+        )));
+        assert!(!is_tailscale_address(&syn4(
+            Ipv4Addr::new(99, 64, 0, 1),
+            0x02
+        )));
+
+        // fd7a:115c:a1e0::/48 — the Tailscale ULA prefix.
+        let mut dst6 = [0u8; 16];
+        dst6[..6].copy_from_slice(&[0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0]);
+        assert!(is_tailscale_address(&syn6(dst6, 0x02)));
+        dst6[5] = 0xE1;
+        assert!(!is_tailscale_address(&syn6(dst6, 0x02)));
     }
 }
