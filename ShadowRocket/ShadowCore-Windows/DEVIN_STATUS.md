@@ -138,3 +138,31 @@ swallow/replay, in-place forge, TLS1.3 ext walk); swept families
 598 passed/0 failed; full `cargo test` 1299 passed, 5 load-flake failures
 (queue timers, dns AAAA race, xhttp3 loopback) — all 5 pass on isolated
 re-run; `cargo check`/`cargo test --no-run` clean; `cargo fmt --check` 0.
+
+## A97 follow-through — full AEAD dispatch now implemented (cipher ids 18-22, 35-47)
+
+Continuation of the cipher fidelity sweep; commits `a938a955`, `b24fc130`.
+
+- Remapped `method` constants to the binary's real ids after IDA decode
+  showed `#`/`%`/`&` were ASCII misreads: 0x23=chacha20-ietf-poly1305,
+  0x25=chacha20-poly1305 (original 8B-nonce libsodium variant, unpadded
+  ad||len64||ct||len64 MAC), 0x26=xchacha20-ietf-poly1305, 0x27=
+  sodium-aes-256-gcm, 0x28/0x29=aegis-128l/aegis-256.
+- New generic RustCrypto `AeadCore` wrapper drives aes-128/192/256-gcm and
+  the ietf/xchacha chacha variants; aes-192-gcm now builds via
+  `aes_gcm::AesGcm<Aes192>` (ring lacks it).
+- Original chacha20-poly1305 ported against libsodium's 8B-nonce
+  construction; `scripts/kat` gained an independent Go oracle that
+  self-validates against the published libsodium vector, plus AES-192-GCM
+  and XChaCha20 vectors (x/crypto).
+- `core/src/aegis.rs`: AEGIS-128L (8x128 state, 256-bit blocks, 16B
+  key/nonce) and AEGIS-256 (6x128 state, 128-bit blocks, 32B key/nonce)
+  per draft-irtf-cfrg-aegis-aead; byte-exact on all published tag128
+  vectors (A.2.2-A.2.6, A.3.2-A.3.5) incl. tamper rejection.
+- `ssr::aead_name` covers ids 37-47; IV_LEN/KEY_LEN/is_aead tables already
+  matched the binary (40:16/16, 41:32/32).
+
+Verification: `cargo test cipher` 28/0 (+3 ignored); aegis suite 2/2;
+`cargo fmt` clean; `cargo test` full run 1315 pass, 2 environment-network
+flakes (dns_tunnel tests dialing live resolvers: os error 10060/10054 —
+unrelated to crypto surface), 153 ignored.
