@@ -461,6 +461,9 @@ pub struct Tunnel<D: TunDevice> {
     /// `DLWNetworkUsage`'s counters — what the `GET /` page on the
     /// intercept address reports.
     usage: Usage,
+    /// `TcpMaxReadLength.v2` — the app-group per-read cap the binary hands
+    /// `readDataWithTimeout:…maxLength:`; 0 means unbounded (its default).
+    max_read: usize,
     #[cfg(windows)]
     device_wait: poller::DeviceWait,
 }
@@ -497,9 +500,16 @@ impl<D: TunDevice> Tunnel<D> {
             dispatch: None,
             refusals: Vec::new(),
             usage: Usage::new(),
+            max_read: 0,
             #[cfg(windows)]
             device_wait: poller::DeviceWait::default(),
         }
+    }
+
+    /// `-[DLWTcpTunnel maxReadLength]` — the `TcpMaxReadLength.v2` integer;
+    /// a set value caps how many bytes one backend-socket read may collect.
+    pub fn set_max_read_length(&mut self, v: u64) {
+        self.max_read = v as usize;
     }
 
     /// Let UDP be intercepted, with `upstream` as the resolver that turns a name back into
@@ -1367,6 +1377,7 @@ impl<D: TunDevice> Tunnel<D> {
             flows,
             consults,
             usage,
+            max_read,
             ..
         } = self;
         // Taken before the socket borrows the stack, so a flow can still reach
@@ -1375,6 +1386,13 @@ impl<D: TunDevice> Tunnel<D> {
         let f = &mut flows[i];
         let sock = net.tcp(f.handle);
         let mut moved = false;
+        // `readDataWithTimeout:…maxLength:maxReadLength` — the app cap bounds
+        // one read's collection; 0 is the binary's unbounded default.
+        let read_cap = if *max_read == 0 {
+            CHUNK
+        } else {
+            (*max_read).min(CHUNK)
+        };
 
         // ---- far side -> client -------------------------------------------
         if !f.remote_eof && f.to_client.is_empty() && sock.may_send() {
@@ -1382,7 +1400,7 @@ impl<D: TunDevice> Tunnel<D> {
             // buffer here is a whole extra copy per byte on the client-bound
             // path, which is the direction a download spends its time in.
             let start = f.to_client.len();
-            f.to_client.resize(start + CHUNK, 0);
+            f.to_client.resize(start + read_cap, 0);
             match f.remote.read(&mut f.to_client[start..]) {
                 Ok(0) => {
                     f.to_client.truncate(start);
@@ -2979,6 +2997,72 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// `TcpMaxReadLength.v2` — a set cap shrinks each backend read's
+    /// collection (`readDataWithTimeout:…maxLength:` fires early) without
+    /// losing bytes: a body far larger than the cap still arrives whole.
+    #[test]
+    fn a_set_max_read_length_delivers_in_smaller_reads() {
+        let body = "X".repeat(8 * 1024);
+        let (origin, origin_port) = spawn_origin_body(body.as_bytes().to_vec());
+        let expected_len = format!(
+            "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .len()
+            + body.len();
+        let backend: Arc<dyn Backend> = Arc::from(
+            Registry::builtin()
+                .build(&Server {
+                    kind: "direct".into(),
+                    ..Server::default()
+                })
+                .expect("direct backend"),
+        );
+        let (host_dev, kernel_dev) = loopback::pair();
+        let mut tunnel = Tunnel::new(
+            kernel_dev,
+            Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3]),
+            24,
+            backend,
+            origin_port,
+        );
+        tunnel.set_max_read_length(97);
+        let mut host = Net::new(
+            host_dev,
+            Ipv4Addr::new(HOST[0], HOST[1], HOST[2], HOST[3]),
+            24,
+        );
+        assert!(host.add_default_route(Ipv4Addr::new(FIRE[0], FIRE[1], FIRE[2], FIRE[3])));
+        let origin_addr: SocketAddr = origin.parse().expect("origin address");
+        let a = host.connect(40001, origin_addr);
+        drive_until_accepted(&mut tunnel, &mut host, 1, a);
+        host.tcp(a)
+            .send_slice(format!("GET / HTTP/1.0\r\nHost: {origin}\r\n\r\n").as_bytes())
+            .unwrap();
+
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while got.len() < expected_len {
+            assert!(
+                Instant::now() < deadline,
+                "capped read stalled at {} of {expected_len} bytes",
+                got.len()
+            );
+            tunnel.poll();
+            host.poll();
+            let mut buf = [0u8; 16384];
+            if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            got.windows(body.len()).any(|w| w == body.as_bytes()),
+            "the capped flow did not deliver the body intact ({} bytes)",
+            got.len()
+        );
     }
 
     /// U6's data-path acceptance in one test: a datagram to the engine's own DNS address

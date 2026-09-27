@@ -92,6 +92,11 @@ pub struct TunConfig {
     /// value clamps at three seconds.
     #[serde(default)]
     pub udp_timeout: u64,
+    /// `group.com.liguangming.TcpMaxReadLength.v2` — the app-group per-read
+    /// cap `-[DLWTcpTunnel maxReadLength]` hands every backend-socket read;
+    /// unset reads 0, which is unbounded.
+    #[serde(default)]
+    pub tcp_max_read_length: u64,
 }
 
 fn default_prefix() -> u8 {
@@ -499,6 +504,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     udp_relay: false,
                     udp_max_clients: 0,
                     udp_timeout: 0,
+                    tcp_max_read_length: 0,
                     hijack_dns: crate::udp::HijackDns::default(),
                 });
                 tun.address = address;
@@ -609,6 +615,15 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "udp_timeout needs a tun= line first".to_string())?;
                 tun.udp_timeout = v.trim().parse().unwrap_or(0);
+                cfg.tun = Some(tun);
+            }
+            // `tcp-max-read-length` — the `TcpMaxReadLength.v2` app-group
+            // integer; unset stays 0 (unbounded reads).
+            "tcp_max_read_length" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "tcp_max_read_length needs a tun= line first".to_string())?;
+                tun.tcp_max_read_length = v.trim().parse().unwrap_or(0);
                 cfg.tun = Some(tun);
             }
             "disable_stun" => {

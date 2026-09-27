@@ -474,6 +474,8 @@ fn run_tun(
     let mut tunnel =
         tunnel::Tunnel::new(dev, tun_cfg.address, tun_cfg.prefix, backend, tun_cfg.port);
     tunnel.set_dispatch(dispatch);
+    // `TcpMaxReadLength.v2` — 0 is the binary's unbounded default.
+    tunnel.set_max_read_length(tun_cfg.tcp_max_read_length);
     // The rule set goes in before the DNS hijack so the entry it installs is
     // born matching rules too.
     if let Some(rules) = rule_set {
@@ -786,6 +788,7 @@ mod dns_wiring {
             udp_relay: false,
             udp_max_clients: 0,
             udp_timeout: 0,
+            tcp_max_read_length: 0,
             hijack_dns: udp::HijackDns::default(),
         };
         let line = install_dns(&mut tunnel, &tun, &pool, None);
