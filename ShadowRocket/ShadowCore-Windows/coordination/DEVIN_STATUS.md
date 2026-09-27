@@ -2988,3 +2988,48 @@ deadline, the `startConnectTimeout:` equivalent).
 Verified: `cargo test wireguard` 15/15 (3 ignored), `openconnect`
 13/13 (6 ignored), `masque` 20/20 (9 ignored), build + `cargo fmt
 --check` clean (gnullvm toolchain, exit 0).
+
+## A88 — DLWChainServer global chain proxy (HTTP CONNECT + SOCKS5)
+
+Evidence: `DLWChainServer reload` (0x1001c2adc) reads app-group keys
+`ChainProxy{Enabled,Address,Port,Type,User,Password}` — armed iff
+enabled + non-empty address + nonzero port; `Type=="SOCKS5"` picks the
+SOCKS5 handshake, anything else HTTP CONNECT; `hasAuth` needs both
+user and password non-empty. `DLWChainSocket` gates:
+`connectToAddress:server:` chains `type <= 1`, `connectToAddress:`
+chains `type != 2` — mux (type 2), L3 and single-QUIC sockets bypass.
+
+Handshake (tcpSocket:didConnectToHost:/didReadData:withTag:): SOCKS5
+greeting `05 01 02`/`05 01 00` (auth offers method 2 alone), RFC1929
+auth tag -4, connect `05 01 00 0{1,3,4}` — atyp from a *literal*
+parse only (inet_pton; domains always atyp 3); bound-addr drain v4
+6B/v6 18B/domain len+len — the 2-byte bound port is left in the
+stream (binary bug, kept). HTTP: `CONNECT host:port HTTP/1.1` +
+`Host` + `User-Agent: curl/7.51.0` + unconditional
+`Proxy-Authorization: Basic <b64>` (empty when no auth) +
+`Proxy-Connection: Keep-Alive`; first read chunk consumed with NO
+status validation — a 407 still "succeeds".
+
+Implementation: `core/src/chain_proxy.rs` — `install` (the
+sharedInstance, wired in `main` from `chain-proxy-*` config keys),
+`connect_server(&Server)` (socket_kind != Plain → exempt, the
+server-form gate), `connect_addr`/`connect_target` (address form,
+always chains), `connect_gated` (precomputed exemption — Sudoku's
+native-mux flag). Backend TCP dial sites swept to `connect_server`;
+flattened backends (`Http`, `Socks`, `TlsBackend`) carry a stored
+`exempt`; `SsStream::open`/`open_with` take `&Server`. L3-internal
+transports (wg/oc/masque), mux-session transports (h2mux/xhttp),
+DNS-channel sockets and UDP stay direct — none are DLWChainSockets.
+
+Test-isolation fix: `SHARED` is process-global — under `cfg(test)`
+`current()` reads a thread-local copy so an armed upstream cannot
+reroute parallel suites into stale scripted listeners (was hanging
+`inbound::a_named_server_rule_binds_its_own_backend` and flaking
+tunnel/xhttp3 dials); test guard disarms on drop.
+
+Verified (`cargo test`, exit 0): `chain_proxy::` 9/9, touched backend
+families 130/130 (ss/brook/http/socks5/sudoku/registry/chain_tests/
+socket_kind/mux_session), tunnel/udp/icmp/dns 308/308, full suite
+1265 pass + 5 pre-existing parallel-load flakes that all pass in
+isolation (dns_tunnel recv timeouts ×4, queue timer ×1), `cargo fmt
+--check` clean.

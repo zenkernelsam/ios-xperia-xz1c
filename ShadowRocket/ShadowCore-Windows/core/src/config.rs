@@ -172,6 +172,30 @@ pub struct Config {
     /// provisioned, or generated per start and logged once when absent.
     #[serde(default)]
     pub control_key: Option<String>,
+    /// `group.com.liguangming.ChainProxyEnabled` — the global "chain proxy"
+    /// switch. On, every non-mux TCP socket dials the upstream below and runs
+    /// its CONNECT/SOCKS5 handshake before the stream reports connected
+    /// (`DLWChainSocket`'s `type <= 1` / `type != 2` gates).
+    #[serde(default)]
+    pub chain_proxy_enabled: bool,
+    /// `group.com.liguangming.ChainProxyAddress` — the upstream host; an
+    /// empty value force-disables the feature in `reload`.
+    #[serde(default)]
+    pub chain_proxy_address: String,
+    /// `group.com.liguangming.ChainProxyPort` — a zero port likewise
+    /// force-disables.
+    #[serde(default)]
+    pub chain_proxy_port: u16,
+    /// `group.com.liguangming.ChainProxyType` — `"SOCKS5"` runs the RFC 1928
+    /// handshake, anything else HTTP CONNECT.
+    #[serde(default)]
+    pub chain_proxy_socks5: bool,
+    /// `group.com.liguangming.ChainProxyUser` / `ChainProxyPassword` — both
+    /// non-empty arm `hasAuth` (SOCKS5 user/pass or Basic `user:pass`).
+    #[serde(default)]
+    pub chain_proxy_user: String,
+    #[serde(default)]
+    pub chain_proxy_password: String,
 }
 
 fn default_listen() -> String {
@@ -198,6 +222,12 @@ impl Default for Config {
             geoip_mmdb: None,
             asn_mmdb: None,
             control_key: None,
+            chain_proxy_enabled: false,
+            chain_proxy_address: String::new(),
+            chain_proxy_port: 0,
+            chain_proxy_socks5: false,
+            chain_proxy_user: String::new(),
+            chain_proxy_password: String::new(),
         }
     }
 }
@@ -419,6 +449,16 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
             // The 32-byte control-channel key, 64 hex characters — the
             // app-group `NetworkDataEncryptionKey` provisioned directly.
             "control_key" => cfg.control_key = Some(v.trim().to_string()),
+            // `chain-proxy-*` — the `group.com.liguangming.ChainProxy*`
+            // upstream: enabled + host + port (host-empty or port-zero
+            // force-disables in `reload`), `type` picks the handshake,
+            // `user`+`password` arm `hasAuth`.
+            "chain_proxy_enabled" => cfg.chain_proxy_enabled = v.trim() == "true",
+            "chain_proxy_address" => cfg.chain_proxy_address = v.trim().to_string(),
+            "chain_proxy_port" => cfg.chain_proxy_port = v.trim().parse().unwrap_or(0),
+            "chain_proxy_type" => cfg.chain_proxy_socks5 = v.trim() == "SOCKS5",
+            "chain_proxy_user" => cfg.chain_proxy_user = v.trim().to_string(),
+            "chain_proxy_password" => cfg.chain_proxy_password = v.trim().to_string(),
             // Applies to the server just parsed, so the simple format can still
             // carry the two fields a JSON config sets directly.
             "sni" => {
@@ -1154,6 +1194,12 @@ mod tests {
             geoip_mmdb: None,
             asn_mmdb: None,
             control_key: None,
+            chain_proxy_enabled: false,
+            chain_proxy_address: String::new(),
+            chain_proxy_port: 0,
+            chain_proxy_socks5: false,
+            chain_proxy_user: String::new(),
+            chain_proxy_password: String::new(),
             servers: vec![
                 Server::default(),
                 Server {

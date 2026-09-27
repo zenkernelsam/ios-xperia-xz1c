@@ -43,7 +43,6 @@ use crate::socks::encode_addr_parts;
 use crate::tls;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
 /// `-[DLWAnyTLSPadding init]`'s compiled-in scheme, verbatim.
@@ -662,7 +661,7 @@ impl AnyTls {
         let mut tls = match over {
             Some(t) => t,
             None => {
-                let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+                let tcp = crate::chain_proxy::connect_server(&self.srv)?;
                 tcp.set_nodelay(true).ok();
                 let sni = if self.srv.sni.is_empty() {
                     self.srv.host.clone()

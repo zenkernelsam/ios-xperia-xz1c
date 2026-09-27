@@ -10,6 +10,7 @@
 
 mod backend;
 mod buf;
+mod chain_proxy;
 mod cipher;
 mod config;
 mod control;
@@ -178,6 +179,17 @@ fn main() {
     };
 
     let mut srv = cfg.servers.first().cloned().unwrap_or_default();
+    // `-[DLWChainServer reload]` — the global chain-proxy upstream every
+    // non-mux TCP socket dials through when enabled. A shared instance in
+    // the binary; installed once here before any flow dials.
+    chain_proxy::install(
+        cfg.chain_proxy_enabled,
+        cfg.chain_proxy_address.clone(),
+        cfg.chain_proxy_port,
+        cfg.chain_proxy_socks5,
+        cfg.chain_proxy_user.clone(),
+        cfg.chain_proxy_password.clone(),
+    );
     // `resolvePtrWithDomain:` — every dial path in the original passes the
     // node's host through the `[Host]` table before DNS when
     // `use-local-host-item-for-proxy` is set. The table is static after load,

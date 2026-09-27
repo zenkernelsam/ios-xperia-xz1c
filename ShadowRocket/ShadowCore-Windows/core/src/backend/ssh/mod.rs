@@ -20,7 +20,6 @@ mod tests;
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,18 +53,12 @@ impl SshBackend {
         if let Some(s) = guard.as_ref() {
             return Ok(s.clone());
         }
-        let addr = format!("{}:{}", self.srv.host, self.srv.port);
         // `setupSocket`→`didNotConnect:errorNumber:` → `connect error
         // (%s)` on dial failure; `didConnect:` → "error enabling
-        // non-blocking IO on socket" when the flag cannot be set.
-        let sock = TcpStream::connect(
-            &addr
-                .to_socket_addrs()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
-                .next()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "resolve"))?,
-        )
-        .map_err(|e| io::Error::new(e.kind(), format!("connect error ({e})")))?;
+        // non-blocking IO on socket" when the flag cannot be set. SSH is
+        // a mux socket kind, so the chain gate passes it straight through.
+        let sock = crate::chain_proxy::connect_server(&self.srv)
+            .map_err(|e| io::Error::new(e.kind(), format!("connect error ({e})")))?;
         sock.set_nonblocking(true)
             .map_err(|e| io::Error::new(e.kind(), "error enabling non-blocking IO on socket"))?;
         sock.set_nodelay(true).ok();
@@ -102,8 +95,6 @@ impl SshBackend {
         Ok(shared)
     }
 }
-
-use std::net::ToSocketAddrs;
 
 impl Backend for SshBackend {
     fn name(&self) -> &str {

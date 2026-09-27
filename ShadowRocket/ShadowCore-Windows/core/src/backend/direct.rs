@@ -1,7 +1,7 @@
 use super::{Backend, Datagrams, Server};
 use crate::io_util::{Stream, TcpStreamBox};
 use std::io;
-use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
 pub struct Direct;
@@ -15,7 +15,9 @@ impl Backend for Direct {
         "direct"
     }
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        let stream = TcpStream::connect(target)?;
+        // `connectToAddress:`'s `type != 2` gate — a direct target always
+        // chains when the chain proxy is armed.
+        let stream = crate::chain_proxy::connect_target(target)?;
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(Duration::from_secs(300))).ok();
         Ok(Box::new(TcpStreamBox(stream)))

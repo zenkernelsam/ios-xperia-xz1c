@@ -199,6 +199,9 @@ struct Http {
     method: String,
     padding: bool,
     tls: Option<(String, String)>,
+    /// `socket_kind != Plain` — a mux/L3-classified server bypasses the
+    /// global chain proxy (`connectToAddress:server:`'s `type <= 1` gate).
+    exempt: bool,
 }
 
 /// Registry entry for `HTTP` and `HTTPS`.
@@ -231,12 +234,13 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         method: srv.method.clone(),
         padding: srv.padding,
         tls,
+        exempt: srv.socket_kind(false) != super::SocketKind::Plain,
     }))
 }
 
 impl Http {
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
-        let stream = TcpStream::connect((self.host.as_str(), self.port))?;
+        let stream = crate::chain_proxy::connect_gated(&self.host, self.port, self.exempt)?;
         stream.set_nodelay(true).ok();
         self.connect_over(Some(stream))
     }

@@ -163,7 +163,7 @@ impl Snell {
     }
 
     fn tcp(&self) -> io::Result<TcpStream> {
-        let t = TcpStream::connect((self.host.as_str(), self.port))?;
+        let t = crate::chain_proxy::connect_server(&self.srv)?;
         t.set_nodelay(true).ok();
         Ok(t)
     }

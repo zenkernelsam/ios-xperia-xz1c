@@ -1704,7 +1704,7 @@ fn open(srv: &Server, target_addr: &[u8], datagram: bool) -> io::Result<Inner> {
         u.connect((srv.host.as_str(), srv.port))?;
         Io::Udp(u)
     } else {
-        let t = TcpStream::connect((srv.host.as_str(), srv.port))?;
+        let t = crate::chain_proxy::connect_server(srv)?;
         t.set_nodelay(true).ok();
         Io::Tcp(t)
     };

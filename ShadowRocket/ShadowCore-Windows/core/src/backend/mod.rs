@@ -41,7 +41,6 @@ pub mod ws;
 
 use crate::io_util::Stream;
 use std::io;
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
 /// Outbound node description (subset of DLWServer).
@@ -1232,6 +1231,9 @@ pub struct TlsBackend {
     /// dials nothing itself; its `dial_over` TLS terminates the *connect
     /// host* (SNI = `host` arg, minimal settings) rather than the node.
     tls_wrap: bool,
+    /// `socket_kind != Plain` — the node dial bypasses the global chain
+    /// proxy when the server classified mux/L3.
+    exempt: bool,
 }
 
 impl TlsBackend {
@@ -1248,6 +1250,7 @@ impl TlsBackend {
             allow_insecure,
             alpn: Vec::new(),
             tls_wrap: false,
+            exempt: srv.socket_kind(false) != SocketKind::Plain,
         }
     }
 
@@ -1263,6 +1266,7 @@ impl TlsBackend {
             allow_insecure: false,
             alpn: Vec::new(),
             tls_wrap: true,
+            exempt: false,
         }
     }
 
@@ -1305,7 +1309,7 @@ impl Backend for TlsBackend {
     }
 
     fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
-        let tcp = TcpStream::connect((self.host.as_str(), self.port))?;
+        let tcp = crate::chain_proxy::connect_gated(&self.host, self.port, self.exempt)?;
         tcp.set_nodelay(true).ok();
         Ok(Box::new(self.session(
             Box::new(crate::io_util::TcpStreamBox(tcp)),

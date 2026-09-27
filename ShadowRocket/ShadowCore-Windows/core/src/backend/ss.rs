@@ -110,15 +110,13 @@ impl SsStream {
     /// request head — Snell v1–3 reuses this stream with its own handshake as
     /// the first plaintext, so the head is the caller's job.
     pub(crate) fn open(
-        host: &str,
-        port: u16,
+        srv: &Server,
         master: Vec<u8>,
         method: String,
         key_len: usize,
     ) -> io::Result<SsStream> {
         SsStream::open_with(
-            host,
-            port,
+            srv,
             Params {
                 master,
                 method,
@@ -134,11 +132,11 @@ impl SsStream {
     /// Same stream with explicit derivation/framing parameters — Brook's
     /// 12-byte salt, HKDF-SHA256 subkey and 2014-byte chunks come through
     /// here.
-    pub(crate) fn open_with(host: &str, port: u16, params: Params) -> io::Result<SsStream> {
+    pub(crate) fn open_with(srv: &Server, params: Params) -> io::Result<SsStream> {
         // Still blocking here: the tunnel switches the socket to non-blocking
         // once the header is on its way, so a slow node does not stall the poll
         // loop during the handshake.
-        let tcp = TcpStream::connect((host, port))?;
+        let tcp = crate::chain_proxy::connect_server(srv)?;
         tcp.set_nodelay(true).ok();
         SsStream::with_tcp(tcp, params)
     }
@@ -420,7 +418,7 @@ impl Shadowsocks {
 
     fn open_obfs(&self) -> io::Result<Box<dyn Stream>> {
         let srv = &self.srv;
-        let tcp = TcpStream::connect((srv.host.as_str(), srv.port))?;
+        let tcp = crate::chain_proxy::connect_server(srv)?;
         tcp.set_nodelay(true).ok();
         self.open_obfs_over(Box::new(TcpStreamBox(tcp)), false)
     }
@@ -443,8 +441,7 @@ impl Backend for Shadowsocks {
             encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if self.srv.obfs.is_empty() {
             let mut stream = SsStream::open(
-                &self.srv.host,
-                self.srv.port,
+                &self.srv,
                 self.master.clone(),
                 self.method.clone(),
                 self.key_len,
@@ -518,8 +515,7 @@ impl Backend for Shadowsocks {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let s: Box<dyn Stream> = if self.srv.obfs.is_empty() {
             let mut st = SsStream::open(
-                &self.srv.host,
-                self.srv.port,
+                &self.srv,
                 self.master.clone(),
                 self.method.clone(),
                 self.key_len,

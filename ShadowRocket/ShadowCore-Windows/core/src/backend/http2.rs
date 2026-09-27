@@ -26,7 +26,6 @@ use crate::io_util::{Stream, TcpStreamBox};
 use crate::tls;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
 /// `+[NSURLSession browserUserAgent]` — the iOS Safari string the session
@@ -162,7 +161,7 @@ impl Http2 {
     /// TCP to the node, TLS-wrapped with ALPN `h2` when the server asks —
     /// `tlsSettingsForTcpSocket:` → `backendTlsSettings`.
     fn transport(&self) -> io::Result<Box<dyn Stream>> {
-        let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+        let tcp = crate::chain_proxy::connect_server(&self.srv)?;
         tcp.set_nodelay(true).ok();
         self.transport_over(Box::new(TcpStreamBox(tcp)), false)
     }

@@ -17,7 +17,7 @@ use crate::io_util::{Stream, TcpStreamBox};
 use crate::tls;
 use crate::vmess::{self, Body, Keys, Sec, RESP_LEN_RECORD};
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::sync::{Arc, Mutex};
 
 /// Plaintext one chunk carries. The format's length field is sixteen bits; 16 KiB
@@ -57,7 +57,7 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
     if srv.obfs == "mkcp" {
         return mkcp_socket(srv);
     }
-    let tcp = TcpStream::connect((srv.host.as_str(), srv.port))?;
+    let tcp = crate::chain_proxy::connect_server(srv)?;
     tcp.set_nodelay(true).ok();
     if !srv.tls {
         return Ok(Box::new(TcpStreamBox(tcp)));

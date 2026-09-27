@@ -23,7 +23,7 @@
 //! cipher, matching the `v15` null-check in `encryptData:host:port:`.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{Backend, Datagrams, Server};
@@ -86,7 +86,7 @@ impl Backend for Ssr {
             let stream = super::kcptun::open(&sess)?;
             return self.dial_inner(Box::new(stream), target);
         }
-        let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+        let tcp = crate::chain_proxy::connect_server(&self.srv)?;
         tcp.set_nodelay(true).ok();
         self.dial_inner(Box::new(TcpStreamBox(tcp)), target)
     }

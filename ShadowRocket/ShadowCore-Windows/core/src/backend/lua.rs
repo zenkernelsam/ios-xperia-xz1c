@@ -38,7 +38,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -3491,7 +3491,7 @@ impl LuaBackend {
         let mut sock: Box<dyn Stream> = match over {
             Some(t) => t,
             None => {
-                let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+                let tcp = crate::chain_proxy::connect_server(&self.srv)?;
                 tcp.set_nodelay(true).ok();
                 Box::new(TcpStreamBox(tcp))
             }
@@ -3732,6 +3732,7 @@ impl Stream for LuaStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpStream;
     use std::sync::Mutex as StdMutex;
 
     fn test_vm(script: &str) -> Arc<Mutex<Lua>> {

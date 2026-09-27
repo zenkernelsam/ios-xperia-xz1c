@@ -29,7 +29,6 @@ use crate::io_util::Stream;
 use crate::socks::{encode_addr, encode_addr_parts};
 use crate::tls;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -167,12 +166,11 @@ impl Brook {
     fn carrier(&self) -> io::Result<Carrier> {
         match self.srv.obfs.as_str() {
             "" => Ok(Carrier::Plain(SsStream::open_with(
-                &self.srv.host,
-                self.srv.port,
+                &self.srv,
                 self.params(),
             )?)),
             "ws" | "websocket" => {
-                let mut tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+                let mut tcp = crate::chain_proxy::connect_server(&self.srv)?;
                 tcp.set_nodelay(true).ok();
                 let tail = Brook::obfs_handshake(&mut tcp, &self.srv, false)?;
                 let mut stream = SsStream::with_tcp(tcp, self.params())?;
@@ -183,7 +181,7 @@ impl Brook {
             }
             // `wss`: flags 2|4 — backend TLS under the same request wrap.
             _ => {
-                let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+                let tcp = crate::chain_proxy::connect_server(&self.srv)?;
                 tcp.set_nodelay(true).ok();
                 let sni = if self.srv.sni.is_empty() {
                     self.srv.host.clone()
@@ -511,9 +509,8 @@ mod tests {
             peer.write_all(&out).unwrap();
         });
 
-        let mut stream = SsStream::open_with(
-            "127.0.0.1",
-            port,
+        let mut stream = SsStream::with_tcp(
+            std::net::TcpStream::connect(("127.0.0.1", port)).unwrap(),
             Params {
                 master: client_password,
                 method: METHOD.into(),

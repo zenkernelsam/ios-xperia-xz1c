@@ -32,7 +32,6 @@ use obfs::Obfs;
 use record::Method;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -51,6 +50,9 @@ pub struct SudokuBackend {
     variants: Vec<Variant>,
     method: Method,
     seed: String,
+    /// `socket_kind != Plain` — a mux-typed socket bypasses the chain
+    /// proxy in `connectToAddress:server:`.
+    chain_exempt: bool,
 }
 
 /// `-[DLWServer sudoku_config]` validity gate + `createSudokuSettings`.
@@ -99,6 +101,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         variants,
         method,
         seed,
+        chain_exempt: srv.socket_kind(false) != crate::backend::SocketKind::Plain,
     }))
 }
 
@@ -145,7 +148,11 @@ impl SudokuBackend {
     }
 
     fn connect(&self) -> io::Result<TcpStreamBox> {
-        let tcp = TcpStream::connect(&self.cfg.server_addr)?;
+        let tcp = crate::chain_proxy::connect_gated(
+            &self.cfg.server_host,
+            self.cfg.server_port,
+            self.chain_exempt,
+        )?;
         tcp.set_nodelay(true).ok();
         Ok(TcpStreamBox(tcp))
     }

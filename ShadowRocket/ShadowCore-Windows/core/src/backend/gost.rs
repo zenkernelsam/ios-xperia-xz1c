@@ -267,7 +267,7 @@ impl Gost {
     /// Connect + emit the handshake (`backendHandshake`). The UDP
     /// channel keeps a concrete `TcpStream` — it has no chained form.
     fn open(&self, target: &str, datagram: bool) -> io::Result<TcpStream> {
-        let mut tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+        let mut tcp = crate::chain_proxy::connect_server(&self.srv)?;
         tcp.set_nodelay(true).ok();
         self.open_handshake(&mut tcp, target, datagram)?;
         Ok(tcp)
@@ -284,7 +284,7 @@ impl Gost {
         let mut io: Box<dyn Stream> = match over {
             Some(t) => t,
             None => {
-                let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+                let tcp = crate::chain_proxy::connect_server(&self.srv)?;
                 tcp.set_nodelay(true).ok();
                 Box::new(TcpStreamBox(tcp))
             }
@@ -363,7 +363,7 @@ impl Gost {
     ) -> io::Result<Box<dyn Datagrams>> {
         let addr = encode_addr_parts(host, port)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+        let mut tcp = crate::chain_proxy::connect_server(&self.srv)?;
         tcp.set_nodelay(true).ok();
         tcp.write_all(&handshake(&self.srv, &addr, true))?;
         // Datagram channels are poll-driven: WouldBlock on recv is how the

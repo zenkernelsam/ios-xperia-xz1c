@@ -20,7 +20,6 @@ use crate::socks::{decode_addr, encode_addr, encode_addr_parts};
 use crate::tls;
 use sha2::{Digest, Sha224};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::Arc;
 
 /// CONNECT.
@@ -129,7 +128,7 @@ impl Trojan {
         let stream: Box<dyn Stream> = match transport {
             Some(t) => t,
             None => {
-                let stream = TcpStream::connect((self.host.as_str(), self.port))?;
+                let stream = crate::chain_proxy::connect_server(&self.srv)?;
                 stream.set_nodelay(true).ok();
                 Box::new(TcpStreamBox(stream))
             }

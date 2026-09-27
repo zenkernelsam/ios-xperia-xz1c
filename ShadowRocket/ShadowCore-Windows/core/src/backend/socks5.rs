@@ -25,7 +25,7 @@ use crate::socks::{decode_addr, encode_addr_parts};
 use crate::tls;
 use md5::{Digest, Md5};
 use std::io;
-use std::net::{TcpStream, UdpSocket};
+use std::net::UdpSocket;
 use std::sync::Arc;
 
 /// CMD CONNECT.
@@ -462,6 +462,9 @@ struct Socks {
     password: String,
     method: String,
     tls: Option<(String, String)>,
+    /// `socket_kind != Plain` — a mux/L3-classified server bypasses the
+    /// global chain proxy (`connectToAddress:server:`'s `type <= 1` gate).
+    exempt: bool,
 }
 
 /// Registry entry for `Socks5` and `SSocks5`.
@@ -493,12 +496,13 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         password: srv.password.clone(),
         method: srv.method.clone(),
         tls,
+        exempt: srv.socket_kind(false) != super::SocketKind::Plain,
     }))
 }
 
 impl Socks {
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
-        let stream = TcpStream::connect((self.host.as_str(), self.port))?;
+        let stream = crate::chain_proxy::connect_gated(&self.host, self.port, self.exempt)?;
         stream.set_nodelay(true).ok();
         match &self.tls {
             Some((sni, cert)) => {

@@ -50,7 +50,6 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{Backend, Server};
@@ -484,7 +483,7 @@ impl Backend for GfwPress {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        let tcp = TcpStream::connect((self.srv.host.as_str(), self.srv.port))?;
+        let tcp = crate::chain_proxy::connect_server(&self.srv)?;
         tcp.set_nodelay(true).ok();
         self.dial_inner(Box::new(TcpStreamBox(tcp)), target)
     }
@@ -568,6 +567,7 @@ impl GfwPress {
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+    use std::net::TcpStream;
 
     fn key() -> [u8; 24] {
         derive_key("test-password")
