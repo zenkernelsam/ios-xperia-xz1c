@@ -519,8 +519,8 @@ fn pending(name: &'static str) -> Result<Box<dyn Aead>, String> {
 fn aez384_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
     pending("aez-384")
 }
-fn lea_gcm_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
-    pending("lea-gcm")
+fn lea_gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    crate::lea::new(key)
 }
 fn rabbit_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
     Ok(Box::new(crate::rabbit::RabbitPoly::new(key)?))
