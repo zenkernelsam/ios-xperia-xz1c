@@ -105,6 +105,16 @@ pub struct KeyEntry {
     pub hash: [u8; 32],
 }
 
+/// `ctx+320` region — a resumption ticket: the first 64 bytes of keymat
+/// (mlkem_ss‖x25519_ss — the parts the server can re-derive), the 16-byte
+/// opaque ticket, and its unix expiry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedTicket {
+    pub secrets: [u8; 64],
+    pub ticket: [u8; 16],
+    pub expiry_unix: u64,
+}
+
 /// `VLESS_ENC_CTX` config half — everything `vless_enc_parse_key` fills.
 #[derive(Clone, Debug, Default)]
 pub struct EncCtx {
@@ -117,6 +127,9 @@ pub struct EncCtx {
     pub flight: usize,
     pub size_rules: Vec<PadRule>,
     pub gap_rules: Vec<PadRule>,
+    /// `ctx+320`: cached ticket for 0-RTT resumption (set by the consume
+    /// path; `vless_enc_ctx_store_cached_ticket`/`clear_cached_ticket`).
+    pub ticket: Option<CachedTicket>,
 }
 
 impl EncCtx {
@@ -681,6 +694,26 @@ pub fn x25519(
 }
 
 #[cfg(test)]
+fn test_b64(raw: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for &b in raw {
+        acc = (acc << 8) | b as u32;
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            out.push(T[(acc >> bits) as usize & 63] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(T[((acc << (6 - bits)) & 63) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
 mod kem_tests {
     use super::*;
 
@@ -780,6 +813,11 @@ pub struct ClientFlight {
     /// Record-boundary marks (offset, gap_ms) — `v36+3`/`v36+24` — the
     /// transport splits the write at these offsets and sleeps the gaps.
     pub split_points: Vec<(usize, u32)>,
+    /// Ticket-resumption arm (`ctx+1036`): the early-data write AEAD —
+    /// `aead_new(ctx=ticket_ct32, keymat96)` — armed immediately.
+    pub early_aead: Option<EncAead>,
+    /// a1+100..196 — populated on the 0-RTT arm (96-byte keymat).
+    pub keymat: Option<[u8; 96]>,
 }
 
 /// `a1+48` — whether the padding-gap timer is armed (controls whether the
@@ -879,6 +917,39 @@ pub fn build_client_flight(
     let mut aead = EncAead::new(&seed, &last_ss, aes_hardware)?;
     let rec = |a: &mut EncAead, pt: &[u8]| -> Result<Vec<u8>, String> { a.seal(&[], pt) };
 
+    // 0-RTT resumption (`ctx+36` && fresh cached ticket): the flight is
+    // just rand16 + materials + [len32 rec] + [ticket16->32B rec]; the
+    // early write AEAD is keyed by the ticket ciphertext itself.
+    if ctx.zero_rtt {
+        if let Some(t) = &ctx.ticket {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if t.expiry_unix > now {
+                flight.extend_from_slice(&rec(&mut aead, &encode_length(32))?);
+                let ticket_ct = rec(&mut aead, &t.ticket)?;
+                flight.extend_from_slice(&ticket_ct);
+                let mut keymat = [0u8; 96];
+                keymat[..64].copy_from_slice(&t.secrets);
+                keymat[64..].copy_from_slice(&last_ss);
+                // a1+216: ctx = the 32-byte sealed ticket record.
+                let early_aead = EncAead::new(&ticket_ct[..32], &keymat, aes_hardware)?;
+                return Ok(ClientFlight {
+                    bytes: flight,
+                    seed,
+                    last_secret: last_ss,
+                    client_dk: [0u8; MLKEM_DK_LEN],
+                    client_x25519: [0u8; X25519_BYTES],
+                    client_blob: Vec::new(),
+                    split_points: Vec::new(),
+                    early_aead: Some(early_aead),
+                    keymat: Some(keymat),
+                });
+            }
+        }
+    }
+
     // Sealed blob = client's own keypair material: ek(1184) ‖ xpub(32).
     let (ek, dk) = mlkem768_keygen();
     let (xpub, xpriv) = x25519_keypair();
@@ -914,6 +985,8 @@ pub fn build_client_flight(
         client_x25519: xpriv,
         client_blob: blob,
         split_points,
+        early_aead: None,
+        keymat: None,
     })
 }
 
@@ -1010,7 +1083,7 @@ pub struct ServerHandshake {
     pub write_ctr: Option<CtrMask>,
     pub read_ctr: Option<CtrMask>,
     /// Resumption ticket with its expiry (`vless_enc_ctx_store_cached_ticket`).
-    pub ticket: Option<([u8; 32], u64)>,
+    pub ticket: Option<([u8; 16], u64)>,
     /// Bytes consumed from the fed buffer.
     pub consumed: usize,
 }
@@ -1068,20 +1141,21 @@ pub fn client_consume_server_flight(
         (None, None)
     };
 
-    // Next record: 48-byte seal → 32-byte ticket payload; its BE16 head
-    // is the TTL (0 clears the cached ticket).
+    // Next record: 32-byte seal → 16-byte ticket payload; the BE16 head
+    // of the plaintext is the TTL (0 clears the cached ticket). The
+    // stored wire ticket is the whole 16-byte plaintext.
     let mut consumed = BLOB_CT;
     let mut ticket = None;
-    if buf.len() < consumed + 48 {
+    if buf.len() < consumed + 32 {
         return Ok(None);
     }
     let trec = read_aead
-        .open(&[], &buf[consumed..consumed + 48])
+        .open(&[], &buf[consumed..consumed + 32])
         .map_err(|e| format!("ticket record: {e}"))?
         .ok_or("ticket record tag mismatch")?;
-    consumed += 48;
-    if trec.len() != 32 {
-        return Err("ticket record must be 32 bytes".into());
+    consumed += 32;
+    if trec.len() != 16 {
+        return Err("ticket record must open to 16 bytes".into());
     }
     let ttl = u16::from_be_bytes([trec[0], trec[1]]) as u64;
     if ttl >= 1 {
@@ -1089,7 +1163,7 @@ pub fn client_consume_server_flight(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let mut t = [0u8; 32];
+        let mut t = [0u8; 16];
         t.copy_from_slice(&trec);
         ticket = Some((t, now + ttl));
     }
@@ -1209,7 +1283,7 @@ mod handshake_tests {
         let mut srv_w = EncAead::new(&sblob, &keymat, true).unwrap();
         let mut srv_r = EncAead::new(&blob_pt, &keymat, true).unwrap();
 
-        let mut ticket_pt = [7u8; 32];
+        let mut ticket_pt = [7u8; 16];
         ticket_pt[..2].copy_from_slice(&3600u16.to_be_bytes());
         wire.extend_from_slice(&srv_w.seal(&[], &ticket_pt).unwrap());
         wire.extend_from_slice(&srv_w.seal(&[], &encode_length(0)).unwrap());
@@ -1244,7 +1318,8 @@ mod handshake_tests {
 /// derived from the raw wire bytes of the record that exhausted it.
 pub struct EncSession {
     write_aead: EncAead,
-    read_aead: EncAead,
+    /// None while the 0-RTT server seed is still arriving (a1+224 unset).
+    read_aead: Option<EncAead>,
     keymat: [u8; 96],
     aes_hardware: bool,
     write_ctr: Option<CtrMask>,
@@ -1261,6 +1336,11 @@ pub struct EncSession {
     alert_once: bool,
     /// a1+944 — plaintext drained or stream EOF flag.
     done: bool,
+    /// Handshake tail progress on the read side (0-RTT): the raw-seal
+    /// ticket record then pad-len + pad records precede stream data.
+    tail_stage: u8,
+    /// The 32-byte ticket record's first 16 bytes + expiry (tail stage 0).
+    tail_ticket: Option<([u8; 16], u64)>,
 }
 
 const REC_CHUNK: usize = 0x2000;
@@ -1270,7 +1350,7 @@ impl EncSession {
     pub fn from_handshake(hs: ServerHandshake, aes_hardware: bool) -> Self {
         EncSession {
             write_aead: hs.write_aead,
-            read_aead: hs.read_aead,
+            read_aead: Some(hs.read_aead),
             keymat: hs.keymat,
             aes_hardware,
             write_ctr: hs.write_ctr,
@@ -1284,6 +1364,8 @@ impl EncSession {
             seed: [0; 16],
             alert_once: false,
             done: false,
+            tail_stage: 3, // 1-RTT consume already ate the tail
+            tail_ticket: None,
         }
     }
 
@@ -1333,9 +1415,65 @@ impl EncSession {
             // a1+224 = aead_new(ctx=seed16, data=keymat); re-arm read ctr
             // with iv = seed when random mode is live.
             self.read_aead =
-                EncAead::new(&self.seed, &self.keymat, self.aes_hardware).map_err(|_| -9i32)?;
+                Some(EncAead::new(&self.seed, &self.keymat, self.aes_hardware).map_err(|_| -9i32)?);
             if self.read_ctr.is_some() {
                 self.read_ctr = Some(CtrMask::new(&self.keymat, &self.seed));
+            }
+        }
+        // Tail: [48B ticket seal][18B pad-len seal][pad-len ct]. Raw
+        // seals, no 5-byte header — mirrors connect() states 3..5.
+        while self.tail_stage < 3 {
+            let need = match self.tail_stage {
+                0 => 32,
+                1 => 18,
+                _ => self.expect as usize, // pad content length set by stage 1
+            };
+            if input.len() < need {
+                return Ok(out);
+            }
+            let aead = self.read_aead.as_mut().ok_or(-9i32)?;
+            match self.tail_stage {
+                0 => {
+                    let pt = aead
+                        .open(&[], &input[..32])
+                        .map_err(|_| -8i32)?
+                        .ok_or(-8i32)?;
+                    if pt.len() != 16 {
+                        return Err(-8);
+                    }
+                    let ttl = u16::from_be_bytes([pt[0], pt[1]]) as u64;
+                    if ttl >= 1 {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let mut t = [0u8; 16];
+                        t.copy_from_slice(&pt[..16]);
+                        self.tail_ticket = Some((t, now + ttl));
+                    }
+                    self.tail_stage = 1;
+                    input = &input[32..];
+                }
+                1 => {
+                    let pt = aead
+                        .open(&[], &input[..18])
+                        .map_err(|_| -8i32)?
+                        .ok_or(-8i32)?;
+                    let pad_len = u16::from_be_bytes([pt[0], pt[1]]);
+                    self.expect = if pad_len >= 1 { pad_len as i64 } else { -1 };
+                    self.tail_stage = if pad_len >= 1 { 2 } else { 3 };
+                    input = &input[18..];
+                }
+                _ => {
+                    let n = self.expect as usize;
+                    let _pad = aead
+                        .open(&[], &input[..n])
+                        .map_err(|_| -8i32)?
+                        .ok_or(-8i32)?;
+                    input = &input[n..];
+                    self.expect = -1;
+                    self.tail_stage = 3;
+                }
             }
         }
         loop {
@@ -1383,24 +1521,69 @@ impl EncSession {
             if self.expect < 16 {
                 return Err(-8);
             }
-            let rotate = self.read_aead.at_max_nonce();
+            let rotate = self.read_aead.as_ref().unwrap().at_max_nonce();
             let mut wire = Vec::with_capacity(5 + self.ct.len());
             wire.extend_from_slice(&self.hdr);
             wire.extend_from_slice(&self.ct);
             let pt = self
                 .read_aead
+                .as_mut()
+                .unwrap()
                 .open(&self.hdr, &self.ct)
                 .map_err(|_| -8i32)?
                 .ok_or(-8i32)?;
             if rotate {
                 self.read_aead =
-                    EncAead::new(&wire, &self.keymat, self.aes_hardware).map_err(|_| -9i32)?;
+                    Some(EncAead::new(&wire, &self.keymat, self.aes_hardware).map_err(|_| -9i32)?);
             }
             self.expect = -1;
             self.hdr_have = 0;
             self.pending.extend_from_slice(&pt);
             out.push(pt);
         }
+    }
+
+    /// The 0-RTT arm: flight already sent the ticket; the write AEAD came
+    /// from the ticket ciphertext, and the read AEAD materializes after
+    /// the server's 16-byte seed prefix arrives (a1+992/1008).
+    pub fn from_0rtt_flight(
+        f: ClientFlight,
+        ctx: &EncCtx,
+        aes_hardware: bool,
+    ) -> Result<Self, String> {
+        let keymat = f.keymat.ok_or("0rtt flight carried no keymat")?;
+        let write_aead = f.early_aead.ok_or("0rtt flight carried no aead")?;
+        let read_ctr = if ctx.auth == Auth::Random {
+            // Armed at seed arrival with iv = server seed (LABEL_33 path).
+            Some(CtrMask::new(&keymat, &[0u8; 16]))
+        } else {
+            None
+        };
+        let mut s = EncSession {
+            write_aead,
+            read_aead: None,
+            keymat,
+            aes_hardware,
+            write_ctr: if ctx.auth == Auth::Random {
+                Some(CtrMask::new(&keymat, &f.seed))
+            } else {
+                None
+            },
+            read_ctr,
+            hdr: [0; 5],
+            hdr_have: 0,
+            expect: -1,
+            ct: Vec::new(),
+            pending: Vec::new(),
+            seed_left: 0,
+            seed: [0; 16],
+            alert_once: false,
+            done: false,
+            tail_stage: 0,
+            tail_ticket: None,
+        };
+        s.expect_zero_rtt_seed();
+        Ok(s)
     }
 
     /// Arm the 0-RTT read-side seed prefix (a1+1008 wants 16 bytes first).
@@ -1410,6 +1593,12 @@ impl EncSession {
 
     pub fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// `ctx_store_cached_ticket` mirror — the ticket the server's tail
+    /// record carried (16-byte blob + expiry), for the next resume.
+    pub fn take_ticket(&self) -> Option<([u8; 16], u64)> {
+        self.tail_ticket
     }
 }
 
@@ -1505,7 +1694,7 @@ mod session_tests {
         let mut wire = w1.seal_with(&MAX_NONCE, &[], &sblob).unwrap();
         let mut sw = EncAead::new(&sblob, &keymat, true).unwrap();
         let sr = EncAead::new(&blob_pt, &keymat, true).unwrap();
-        let mut ticket = [0u8; 32];
+        let mut ticket = [0u8; 16];
         ticket[..2].copy_from_slice(&3600u16.to_be_bytes());
         wire.extend_from_slice(&sw.seal(&[], &ticket).unwrap());
         wire.extend_from_slice(&sw.seal(&[], &encode_length(0)).unwrap());
@@ -1524,8 +1713,7 @@ mod session_tests {
         .unwrap()
         .unwrap();
         let flight = build_client_flight(&ctx, true, true).unwrap();
-        let (swire, sw, sr, keymat, siv) =
-            server_open_flight(&ctx, &flight, &[&srv_priv]);
+        let (swire, sw, sr, keymat, siv) = server_open_flight(&ctx, &flight, &[&srv_priv]);
 
         let hs = client_consume_server_flight(&ctx, &flight, true, &swire)
             .unwrap()
@@ -1536,7 +1724,7 @@ mod session_tests {
         // Server session: write ctx = server blob, read ctx = client blob.
         let mut server = EncSession {
             write_aead: sw,
-            read_aead: sr,
+            read_aead: Some(sr),
             keymat,
             aes_hardware: true,
             write_ctr: if ctx.auth == Auth::Random {
@@ -1558,6 +1746,8 @@ mod session_tests {
             seed: [0; 16],
             alert_once: false,
             done: false,
+            tail_stage: 3,
+            tail_ticket: None,
         };
         // client → server
         let m = b"post-handshake application data, chunked under 8KiB";
@@ -1590,5 +1780,95 @@ mod session_tests {
     #[test]
     fn session_loopback_random() {
         roundtrip_session("random");
+    }
+}
+
+#[cfg(test)]
+mod zero_rtt_tests {
+    use super::*;
+
+    /// 0-RTT resumption: seed `ctx.ticket`, build the ticket flight, then
+    /// the server harness answers with a 16-byte seed + records; the
+    /// client session lands on the resumed keymat and passes data.
+    #[test]
+    fn zero_rtt_resume_roundtrip() {
+        let (srv_pub, srv_priv) = x25519_keypair();
+        let secrets64: [u8; 64] = core::array::from_fn(|i| (i * 7) as u8);
+        let ticket: [u8; 16] = core::array::from_fn(|i| (i * 13) as u8);
+        let mut ctx = EncCtx::parse(&format!(
+            "mlkem768x25519plus.native.0rtt.{}",
+            test_b64(&srv_pub)
+        ))
+        .unwrap()
+        .unwrap();
+        ctx.ticket = Some(CachedTicket {
+            secrets: secrets64,
+            ticket,
+            expiry_unix: u64::MAX / 2,
+        });
+
+        let flight = build_client_flight(&ctx, true, true).unwrap();
+        // Ticket flight = rand16 || pub32 || lenrec18 || ticket32.
+        assert_eq!(flight.bytes.len(), 16 + 32 + 18 + 32);
+        assert!(flight.early_aead.is_some());
+        assert_eq!(flight.keymat.unwrap()[..64], secrets64);
+        assert_eq!(&flight.keymat.unwrap()[64..], &flight.last_secret);
+        let ticket_ct: [u8; 32] = flight.bytes[66..98].try_into().unwrap();
+
+        // ---- server: open ticket record, arm its side ----
+        let seed: &[u8; 16] = flight.bytes[..16].try_into().unwrap();
+        let cli_pub: &[u8; 32] = flight.bytes[16..48].try_into().unwrap();
+        let client_ss = x25519(&srv_priv, cli_pub).unwrap();
+        let mut srv_open = EncAead::new(seed, &client_ss, true).unwrap();
+        let lpt = srv_open.open(&[], &flight.bytes[48..66]).unwrap().unwrap();
+        assert_eq!(u16::from_be_bytes([lpt[0], lpt[1]]), 32);
+        let tpt = srv_open.open(&[], &ticket_ct).unwrap().unwrap();
+        assert_eq!(tpt.as_slice(), &ticket);
+
+        let mut keymat = [0u8; 96];
+        keymat[..64].copy_from_slice(&secrets64);
+        keymat[64..].copy_from_slice(&client_ss);
+        assert_eq!(keymat, flight.keymat.unwrap());
+
+        // Server reply: seed16 prefix, then [hdr][sealed pad-len] records.
+        let mut srv_seed = [0u8; 16];
+        getrandom::fill(&mut srv_seed).unwrap();
+        let mut srv_w = EncAead::new(&srv_seed, &keymat, true).unwrap();
+        let mut wire = srv_seed.to_vec();
+        // tail records are raw seals: 32B ticket pt -> 48B, then pad-len.
+        let mut tpt = [0u8; 16];
+        tpt[..2].copy_from_slice(&3600u16.to_be_bytes());
+        wire.extend_from_slice(&srv_w.seal(&[], &tpt).unwrap());
+        wire.extend_from_slice(&srv_w.seal(&[], &encode_length(0)).unwrap());
+
+        // ---- client consumes ----
+        let mut sess = EncSession::from_0rtt_flight(flight, &ctx, true).unwrap();
+        let got = sess.feed(&wire).unwrap();
+        assert!(got.is_empty());
+
+        // Early data rides the ticket-keyed write aead; the server's
+        // mirror reads with aead_new(ctx=sealed-ticket-record, keymat).
+        let sealed = sess.encode_write(b"early").unwrap();
+        let mut srv_r = EncSession {
+            write_aead: srv_w,
+            read_aead: Some(EncAead::new(&ticket_ct, &keymat, true).unwrap()),
+            keymat,
+            aes_hardware: true,
+            write_ctr: None,
+            read_ctr: None,
+            hdr: [0; 5],
+            hdr_have: 0,
+            expect: -1,
+            ct: Vec::new(),
+            pending: Vec::new(),
+            seed_left: 0,
+            seed: [0; 16],
+            alert_once: false,
+            done: false,
+            tail_stage: 3,
+            tail_ticket: None,
+        };
+        let got = srv_r.feed(&sealed).unwrap();
+        assert_eq!(got, vec![b"early".to_vec()]);
     }
 }
