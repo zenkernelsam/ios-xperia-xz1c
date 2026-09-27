@@ -16,7 +16,7 @@
 use crate::vless_enc::{
     build_client_flight, client_consume_server_flight, ClientFlight, EncCtx, EncSession,
 };
-use crate::vless_vision::Vision;
+use crate::xtls::Vision;
 use std::collections::VecDeque;
 
 // ---------------------------------------------------------------- flags (+40)
@@ -755,18 +755,21 @@ impl VlessStream {
                     4096
                 };
             }
-            let v = self.vision.as_mut().unwrap();
-            let (frame, consumed) = match v.padding(&pt[v10..v10 + v11], v11 + 1421) {
-                Ok(x) => x,
-                Err(c) => {
-                    self.err = (ERR_VISION as i32, c as i32);
-                    return self.vision_rc(v10, c);
+            let mut frame = Vec::new();
+            let consumed = {
+                let v = self.vision.as_mut().unwrap();
+                match v.pad(&pt[v10..v10 + v11], &mut frame) {
+                    Ok(c) => c,
+                    Err(c) => {
+                        self.err = (ERR_VISION as i32, c);
+                        return self.vision_rc(v10, c as i64);
+                    }
                 }
             };
             if consumed == 0 && frame.is_empty() {
                 break;
             }
-            if v.is_direct_write() {
+            if self.vision.as_ref().unwrap().is_direct_write() {
                 if self.append_ring(&frame, true).is_err() {
                     return self.vision_rc(v10, -1);
                 }
@@ -899,14 +902,20 @@ impl VlessStream {
                 // the next chunk.
                 let mut buf = std::mem::take(&mut self.vision_in);
                 buf.extend_from_slice(view);
-                match self.vision.as_mut().unwrap().unpadding(&buf, usize::MAX) {
-                    Ok((out, used)) => {
+                let mut out = Vec::new();
+                match self
+                    .vision
+                    .as_mut()
+                    .unwrap()
+                    .unpad(&buf, &mut out, usize::MAX)
+                {
+                    Ok(used) => {
                         self.pt_out.append(&out);
                         self.vision_in = buf.split_off(used.min(buf.len()));
                     }
                     Err(v) => {
-                        self.err = (ERR_VISION as i32, v as i32);
-                        return Err(v);
+                        self.err = (ERR_VISION as i32, v);
+                        return Err(v as i64);
                     }
                 }
             } else {
@@ -1371,12 +1380,14 @@ mod tests {
 
         let mut sv = Vision::new(UUID);
         sv.set_client(true);
-        let (out, used) = sv.unpadding(&frames, usize::MAX).unwrap();
+        let mut out = Vec::new();
+        let used = sv.unpad(&frames, &mut out, usize::MAX).unwrap();
         assert_eq!(used, frames.len());
         assert_eq!(out, b"vision-body");
 
         // Framed reply rides back through the stream's unpadding arm.
-        let (rsp_frame, _) = sv.padding(b"pong-vision", usize::MAX).unwrap();
+        let mut rsp_frame = Vec::new();
+        sv.pad(b"pong-vision", &mut rsp_frame).unwrap();
         let mut rsp = vec![0u8, 0u8];
         rsp.extend_from_slice(&rsp_frame);
         let wire = srv.encode_write(&rsp).unwrap();
