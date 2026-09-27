@@ -947,6 +947,14 @@ impl Claim for Entry {
             self.out.push(echo);
             return true;
         }
+        // `handleSideStorePacket:` — the app-group flag is checked before
+        // the protocol switch, so the bounce swallows anything to 10.7.0.1.
+        if self.gates.side_store_compat {
+            if let Some(echo) = crate::tcp_reject::side_store_echo(packet) {
+                self.out.push(echo);
+                return true;
+            }
+        }
         if let Ok(d6) = udp_packet::parse6(packet) {
             return self.claim6(packet, &d6);
         }

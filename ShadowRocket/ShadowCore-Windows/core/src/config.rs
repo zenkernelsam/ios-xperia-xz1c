@@ -66,6 +66,11 @@ pub struct TunConfig {
     /// (`udp::HijackDns` documents the original's rule shape).
     #[serde(skip)]
     pub hijack_dns: crate::udp::HijackDns,
+    /// `group.com.liguangming.SideStoreCompatibility` — the app-group flag the
+    /// provider reads at start; on, packets to 10.7.0.1 bounce back to the
+    /// client so SideStore can tell its tunnel is alive.
+    #[serde(default)]
+    pub side_store_compat: bool,
 }
 
 fn default_prefix() -> u8 {
@@ -428,6 +433,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     stun_response_ipv6: None,
                     disable_stun: false,
                     block_quic: false,
+                    side_store_compat: false,
                     hijack_dns: crate::udp::HijackDns::default(),
                 });
                 tun.address = address;
@@ -494,6 +500,15 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| format!("{k} needs a tun= line first"))?;
                 tun.stun_response_ipv6 = Some(ip);
+                cfg.tun = Some(tun);
+            }
+            // `side-store-compat` — the app-group key
+            // `group.com.liguangming.SideStoreCompatibility`, off unless set.
+            "side_store_compat" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "side_store_compat needs a tun= line first".to_string())?;
+                tun.side_store_compat = v.trim() == "true";
                 cfg.tun = Some(tun);
             }
             "disable_stun" => {

@@ -311,6 +311,11 @@ pub struct Gates {
     pub disable_stun: bool,
     pub block_quic: bool,
     pub hijack_dns: HijackDns,
+    /// `group.com.liguangming.SideStoreCompatibility` — a shared-defaults
+    /// bool the provider reads at start. On, any IPv4 packet to 10.7.0.1 is
+    /// answered at the demux with its own addresses swapped, SideStore's
+    /// tunnel-liveness bounce; off, the packet is just a destination.
+    pub side_store_compat: bool,
 }
 
 /// The answer the engine fabricates for a probe, instead of letting it reach whatever

@@ -682,6 +682,7 @@ fn install_dns<D: tun::TunDevice>(
                 disable_stun: tun.disable_stun,
                 block_quic: tun.block_quic,
                 hijack_dns: tun.hijack_dns.clone(),
+                side_store_compat: tun.side_store_compat,
             };
             // `dlw_networkDataEncryptionKey`: the provisioned 32-byte key, or a
             // freshly generated one — the first-run path of an empty app-group
@@ -762,6 +763,7 @@ mod dns_wiring {
             stun_response_ipv6: None,
             disable_stun: false,
             block_quic: false,
+            side_store_compat: false,
             hijack_dns: udp::HijackDns::default(),
         };
         let line = install_dns(&mut tunnel, &tun, &pool, None);

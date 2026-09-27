@@ -103,6 +103,30 @@ pub fn black_hole_rst(packet: &[u8], black_hole: Ipv4Addr) -> Option<Vec<u8>> {
     }
 }
 
+/// `handleSideStorePacket:` — the SideStore interop bounce, gated ahead of
+/// the protocol switch on the app-group flag and the literal destination:
+/// IPv4 to `10.7.0.1` (the dword the binary compares, `0x0100070A` on the
+/// wire). The whole packet returns with its source and destination swapped
+/// and the header checksum repaired — SideStore reads the bounce as proof
+/// its tunnel is alive. The flag check stays with the caller, matching the
+/// binary's `sideStoreCompatibility` guard.
+pub fn side_store_echo(packet: &[u8]) -> Option<Vec<u8>> {
+    if packet.first()? >> 4 != 4 || packet.len() < 20 {
+        return None;
+    }
+    if packet[16..20] != [10, 7, 0, 1] {
+        return None;
+    }
+    let mut out = packet.to_vec();
+    out[12..16].copy_from_slice(&packet[16..20]);
+    out[16..20].copy_from_slice(&packet[12..16]);
+    out[10..12].fill(0);
+    let ihl = ((out[0] as usize) & 0x0F) * 4;
+    let sum = checksum(&out[..ihl.clamp(20, out.len())]);
+    out[10..12].copy_from_slice(&sum.to_be_bytes());
+    Some(out)
+}
+
 /// `DLWLwipRouteManager`'s demux gate and unrouted answer, in one: the
 /// gate is the same one `translateAndWritePackets:` runs — IPv4 TCP whose
 /// destination's first octet is `240`, or IPv6 TCP whose destination is
@@ -490,5 +514,23 @@ mod tests {
         let mut udp = syn4(Ipv4Addr::new(240, 0, 0, 1), 0x02);
         udp[9] = 17;
         assert!(route_rst(&udp).is_none());
+    }
+
+    /// `handleSideStorePacket:` — a packet to 10.7.0.1 returns with its
+    /// addresses swapped and the checksum repaired, whatever its protocol.
+    #[test]
+    fn a_sidestore_probe_bounces_with_swapped_addresses() {
+        let probe = syn4(Ipv4Addr::new(10, 7, 0, 1), 0x02);
+        let back = side_store_echo(&probe).expect("a bounce");
+        assert_eq!(back.len(), probe.len(), "the whole packet returns");
+        assert_eq!(&back[12..16], &[10, 7, 0, 1], "the probe address speaks");
+        assert_eq!(&back[16..20], &[192, 168, 1, 7], "back to the client");
+        assert_eq!(checksum(&back[..20]), 0, "the checksum is repaired");
+
+        // Only the literal address bounces; v6 and other v4 dsts do not.
+        assert!(side_store_echo(&syn4(Ipv4Addr::new(10, 7, 0, 2), 0x02)).is_none());
+        let mut dst6 = [0u8; 16];
+        dst6[12..16].copy_from_slice(&[10, 7, 0, 1]);
+        assert!(side_store_echo(&syn6(dst6, 0x02)).is_none());
     }
 }
