@@ -105,6 +105,11 @@ pub struct Server {
     /// maps `1|true`→1, `2`→2). `GCDXTLSParser`/`VLESS_VISION` both read
     /// the version through this value.
     pub xtls: u8,
+    /// `fragment` — `DLWServerFragment`'s spec string; parsed into a
+    /// `FragCfg` that rewrites in-range TLS records into segments
+    /// (`GCDAsyncSocketSSLFragment`).
+    #[serde(default)]
+    pub fragment: String,
     /// `plugin` in the original's server description — the transport plugin
     /// name (`kcptun`/`cloak`/`gost`/`v2ray-plugin`/`obfs-local`…).
     #[serde(default)]
@@ -295,6 +300,13 @@ impl Server {
         p.to_string()
     }
 
+    /// `-[DLWServer fragment]` → `DLWServerFragment parseFragment:` — the
+    /// parsed `fragment=` spec; `is_disabled` when absent, malformed, or
+    /// `PacketsEnd == 0` (`initWithDict:` returning nil).
+    pub fn fragment_cfg(&self) -> crate::fragment::FragCfg {
+        crate::fragment::parse_fragment(&self.fragment)
+    }
+
     /// `-[DLWServer tlsPeerWithAllowInsecure:]` — the SNI the TLS stage
     /// uses, plus the effective `allowInsecure` (a quic/tls-route plugin's
     /// `allowInsecure` overrides the server flag). Precedence:
@@ -382,6 +394,7 @@ impl Default for Server {
             padding: false,
             mux: false,
             xtls: 0,
+            fragment: String::new(),
             plugin: String::new(),
             plugin_param: String::new(),
             path: String::new(),
@@ -1238,6 +1251,8 @@ pub struct TlsBackend {
     /// `socket_kind != Plain` — the node dial bypasses the global chain
     /// proxy when the server classified mux/L3.
     exempt: bool,
+    /// `GCDAsyncSocketSSLFragment` — the server's parsed `fragment` spec.
+    frag: crate::fragment::FragCfg,
 }
 
 impl TlsBackend {
@@ -1255,6 +1270,7 @@ impl TlsBackend {
             alpn: Vec::new(),
             tls_wrap: false,
             exempt: srv.socket_kind(false) != SocketKind::Plain,
+            frag: srv.fragment_cfg(),
         }
     }
 
@@ -1271,6 +1287,7 @@ impl TlsBackend {
             alpn: Vec::new(),
             tls_wrap: true,
             exempt: false,
+            frag: crate::fragment::FragCfg::default(),
         }
     }
 
@@ -1310,6 +1327,7 @@ impl TlsBackend {
             Arc::new(roots),
             &self.alpn,
             self.allow_insecure,
+            &self.frag,
         )
     }
 }

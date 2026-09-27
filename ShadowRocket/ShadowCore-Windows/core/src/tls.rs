@@ -92,7 +92,8 @@ pub fn resolve_peer_name<'a>(peer: &'a str, host: &'a str) -> (&'a str, bool) {
 /// `connect_over_with` with the `SSLPeerNameOff` arm applied: `peer` is the
 /// configured peer (`sni`/`obfsHost`/plugin peer already resolved, but not
 /// the empty→host fallback), `host` is the server host the off/nosni arm
-/// falls back to.
+/// falls back to. `frag` is `Server::fragment_cfg()` — the
+/// `GCDAsyncSocketSSLFragment` dict's record-rewrite spec.
 pub fn connect_over_resolved(
     sock: Box<dyn Stream>,
     peer: &str,
@@ -100,12 +101,14 @@ pub fn connect_over_resolved(
     roots: Arc<RootCertStore>,
     alpn: &[Vec<u8>],
     allow_insecure: bool,
+    frag: &crate::fragment::FragCfg,
 ) -> io::Result<TlsStream> {
     let (name, name_off) = resolve_peer_name(peer, host);
-    connect_over_flags(sock, name, roots, alpn, allow_insecure, name_off)
+    connect_over_flags(sock, name, roots, alpn, allow_insecure, name_off, frag)
 }
 
 /// `connect_resolved` for the `TcpStream` entry points.
+#[allow(clippy::too_many_arguments)]
 pub fn connect_resolved(
     sock: TcpStream,
     peer: &str,
@@ -113,6 +116,7 @@ pub fn connect_resolved(
     roots: Arc<RootCertStore>,
     alpn: &[Vec<u8>],
     allow_insecure: bool,
+    frag: &crate::fragment::FragCfg,
 ) -> io::Result<TlsStream> {
     connect_over_resolved(
         Box::new(TcpStreamBox(sock)),
@@ -121,6 +125,7 @@ pub fn connect_resolved(
         roots,
         alpn,
         allow_insecure,
+        frag,
     )
 }
 
@@ -132,12 +137,24 @@ pub fn connect_over_with(
     alpn: &[Vec<u8>],
     allow_insecure: bool,
 ) -> io::Result<TlsStream> {
-    connect_over_flags(sock, server_name, roots, alpn, allow_insecure, false)
+    connect_over_flags(
+        sock,
+        server_name,
+        roots,
+        alpn,
+        allow_insecure,
+        false,
+        &crate::fragment::FragCfg::default(),
+    )
 }
 
 /// Shared body of the connect family: `name_off` is `GCDAsyncSocketSSLPeerNameOff` —
 /// name-check suppressed with the chain still verified (`NameOffVerify`),
 /// independent of `allow_insecure` (`SSLAllowInsecure` → `NoVerify`).
+/// `frag` wraps the transport below the session — the binary intercepts
+/// the socket's write path (`GCDSSLFragment`), so the rewritten records
+/// are what rustls' `write_tls` hands out.
+#[allow(clippy::too_many_arguments)]
 fn connect_over_flags(
     sock: Box<dyn Stream>,
     server_name: &str,
@@ -145,7 +162,9 @@ fn connect_over_flags(
     alpn: &[Vec<u8>],
     allow_insecure: bool,
     name_off: bool,
+    frag: &crate::fragment::FragCfg,
 ) -> io::Result<TlsStream> {
+    let sock = crate::fragment::FragmentStream::wrap(sock, frag);
     let builder = ClientConfig::builder();
     let mut config = if allow_insecure {
         builder

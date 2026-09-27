@@ -778,6 +778,9 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
             }
         }
         "encryption" => s.encryption = v.trim().to_string(),
+        // `fragment=1,40-60,30-50,tlshello` — `DLWServerFragment`'s spec;
+        // parsed on use (`Server::fragment_cfg`).
+        "fragment" => s.fragment = v.trim().to_string(),
         // `plugin=kcptun` / `pluginParam={...}` — the plugin name and its
         // option dict (`supportsPluginMux`/`isSingleQuic` inputs).
         "plugin" => s.plugin = v.trim().to_string(),

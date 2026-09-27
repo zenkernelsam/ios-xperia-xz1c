@@ -75,6 +75,7 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         roots,
         &[],
         srv.allow_insecure,
+        &srv.fragment_cfg(),
     )?))
 }
 
@@ -155,6 +156,7 @@ fn mkcp_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         roots,
         &[],
         srv.allow_insecure,
+        &srv.fragment_cfg(),
     )?))
 }
 

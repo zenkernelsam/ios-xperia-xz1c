@@ -147,6 +147,7 @@ impl Trojan {
                     roots,
                     &[],
                     self.srv.allow_insecure,
+                    &self.srv.fragment_cfg(),
                 )?)
             }
             _ => stream,

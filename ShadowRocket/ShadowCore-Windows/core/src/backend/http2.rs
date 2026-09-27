@@ -184,6 +184,7 @@ impl Http2 {
                     roots,
                     &[b"h2".to_vec()],
                     self.srv.allow_insecure,
+                    &self.srv.fragment_cfg(),
                 )?;
                 Ok(Box::new(s))
             }

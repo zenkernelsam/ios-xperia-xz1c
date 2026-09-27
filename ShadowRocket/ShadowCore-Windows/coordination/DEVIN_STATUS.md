@@ -3098,3 +3098,36 @@ Verified (`cargo test`, exit 0): `tls::` 21/21 incl.
 mismatch, wrapper accepts, non-name failures still fatal — real
 CA/leaf fixtures from doq::tests); swept backend families 247/247 +
 h2mux/mod 26/26; `cargo fmt --check` clean.
+
+## A92 — TLS record fragmentation (`fragment=` → `GCDSSLFragment` type 2)
+
+Binary contract (`-[DLWServerFragment parseFragment:]` 0x10005e320,
+`-[GCDSSLFragment *]` 0x1002366xx): the `fragment=` grammar is
+`[enabled,]lenMin-lenMax,intervalMin-intervalMax[,start-end|word]` —
+leading `<int>,` sets enabled (only `1` enables; `0`/`2` disable); no
+prefix → enabled; malformed main pattern → disabled + `40-60`/`30-50`/
+`0-1` defaults. `PacketsEnd == 0` → `initWithDict:` returns nil.
+`tlshello` ≡ `start=0,end=1` → only record 1 (ClientHello); out-of-range
+records bypass (`shouldBypassFragmentation`); `isCompleted` past `end`.
+TCP TLS always `setType:2` — record-rewrite: each segment becomes its
+own TLS record (`[5B hdr len=seg][bytes]`); `generateSegmentWithLength`:
+remaining ≤ max → rest, else uniform `[min,max)` (`arc4random_uniform`);
+`randomInterval` ms between segment writes.
+
+Implementation: `core/src/fragment.rs` — `FragCfg` + `parse_fragment`
+(same grammar/defaults) + `FragmentStream` (`Stream` impl under the TLS
+session — the binary intercepts the socket write path): incremental
+record parser, in-range records rewritten one record per segment with
+`interval` sleeps between segment writes, `isCompleted` bypass, queued
+tail on WouldBlock. `Server.fragment` + `"fragment"` config arm +
+`Server::fragment_cfg()`; `connect_resolved`/`connect_over_resolved`/
+`connect_over_flags` take `frag` and wrap the transport before rustls
+(`TlsBackend` stores `frag`; `Http`/`Socks` TLS tuples gain it; all
+TCP-TLS connect sites pass `srv.fragment_cfg()`). QUIC transports not
+wrapped (the dict feeds `GCDAsyncSocket`/`DLWLwipSocket` TCP only).
+
+Verified (`cargo test`, exit 0): `fragment::` 7/7 — grammar/defaults/
+enabled-prefix/packetsEnd-0-nil, type-2 rewrite shape (25B→[10,10,5]
+records, payload verbatim), window bounds, incremental parse across
+partial writes; swept families + fragment/tls 319/319, 0 fail;
+`cargo fmt --check` clean.

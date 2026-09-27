@@ -871,6 +871,7 @@ impl H2MuxSession {
                 roots,
                 &alpn,
                 srv.allow_insecure,
+                &srv.fragment_cfg(),
             )?)
         } else {
             Box::new(TcpStreamBox(tcp))
