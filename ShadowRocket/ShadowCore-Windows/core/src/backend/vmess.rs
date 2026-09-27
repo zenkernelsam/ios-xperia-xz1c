@@ -949,6 +949,20 @@ impl Backend for Vless {
         let target = format!("{host}:{port}");
         let head = crate::vless::request_head(&self.uuid, vmess::CMD_UDP, &target, self.srv.xtls)
             .map_err(invalid)?;
+        // The enc arm wraps the UoT channel the same way `dial` does —
+        // `vlessStreamInit` applies `settings[0]` to every VLESS stream.
+        if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)? {
+            let inner = open_obfs(&self.srv, &[])?;
+            let s = EncVlessStream::new(inner, ctx, self.srv.xtls, self.uuid, &head)?;
+            s.set_nonblocking(true)?;
+            return Ok(Box::new(VlessUdp {
+                stream: Box::new(s),
+                out: Vec::new(),
+                out_off: 0,
+                wire: Vec::new(),
+                wire_off: 0,
+            }));
+        }
         let inner = open_obfs(&self.srv, &head)?;
         inner.set_nonblocking(true)?;
         Ok(Box::new(VlessUdp {
