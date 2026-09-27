@@ -1894,6 +1894,19 @@ else
   bad "vless-enc-chacha: Go peer did not start"; cat "$WORK/ve-chacha.log"
 fi
 
+# Perf leg: 8 MiB pipelined through the record echo, byte-verified.
+VPORT=$(freeport)
+spawn "$BIN" -vless-enc native -vless-enc-aead aes "$VPORT" >"$WORK/ve-perf.log" 2>&1
+if wait_port "$VPORT"; then
+  VSPEC=$(grep -m1 'ENC_SPEC=' "$WORK/ve-perf.log" | cut -d= -f2-)
+  ENV_OVERRIDES=(SHADOWCORE_VLESSENC_INTEROP="127.0.0.1:$VPORT" \
+                 SHADOWCORE_VLESSENC_SPEC="$VSPEC" SHADOWCORE_VLESSENC_AEAD=aes)
+  run_ignored "vless-enc perf (8MiB echo, byte-verified)" 1 \
+    vless_enc_perf_through_a_peer
+else
+  bad "vless-enc-perf: Go peer did not start"; cat "$WORK/ve-perf.log"
+fi
+
 # --- summary ----------------------------------------------------------------
 echo "[interop-w2] ================== summary =================="
 for l in "${LEGS[@]}"; do echo "  $l"; done

@@ -1924,8 +1924,8 @@ mod interop_tests {
         let mut buf = Vec::new();
         let mut pending;
         let hs = loop {
-            if let Some(hs) = client_consume_server_flight(&ctx, &flight, aes_hw, &buf)
-                .expect("server flight")
+            if let Some(hs) =
+                client_consume_server_flight(&ctx, &flight, aes_hw, &buf).expect("server flight")
             {
                 pending = buf.split_off(hs.consumed);
                 break hs;
@@ -1960,5 +1960,88 @@ mod interop_tests {
         }
         assert_eq!(&got[..MSG.len()], MSG);
     }
-}
 
+    /// Perf leg: 8 MiB pipelined through the peer's record echo —
+    /// measures the full wire path (flight + record AEAD + CTR masks)
+    /// against an independent implementation, with byte verification.
+    /// `SHADOWCORE_VLESSENC_*` env comes from scripts/interop.sh.
+    #[test]
+    #[ignore = "perf leg: needs the Go peer (scripts/interop.sh sets the env)"]
+    fn vless_enc_perf_through_a_peer() {
+        use std::time::Instant;
+        let addr = std::env::var("SHADOWCORE_VLESSENC_INTEROP")
+            .expect("SHADOWCORE_VLESSENC_INTEROP=host:port");
+        let spec = std::env::var("SHADOWCORE_VLESSENC_SPEC").expect("SHADOWCORE_VLESSENC_SPEC=...");
+        let aes_hw = std::env::var("SHADOWCORE_VLESSENC_AEAD")
+            .map(|s| s == "aes")
+            .unwrap_or(true);
+
+        let ctx = EncCtx::parse(&spec).unwrap().unwrap();
+        let flight = build_client_flight(&ctx, aes_hw, true).unwrap();
+        let mut tcp = TcpStream::connect(&addr).expect("connect");
+        tcp.write_all(&flight.bytes).unwrap();
+        let mut buf = Vec::new();
+        let mut pending;
+        let hs = loop {
+            if let Some(hs) =
+                client_consume_server_flight(&ctx, &flight, aes_hw, &buf).expect("server flight")
+            {
+                pending = buf.split_off(hs.consumed);
+                break hs;
+            }
+            let mut b = [0u8; 8192];
+            let n = tcp.read(&mut b).expect("read flight");
+            assert!(n > 0);
+            buf.extend_from_slice(&b[..n]);
+        };
+        let mut sess = EncSession::from_handshake(hs, aes_hw);
+
+        // 8 MiB of patterned payload, chunked like a real stream.
+        const TOTAL: usize = 8 * 1024 * 1024;
+        let mut body = Vec::with_capacity(TOTAL);
+        while body.len() < TOTAL {
+            body.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        }
+        let t0 = Instant::now();
+        let wire = sess.encode_write(&body).expect("encode 8MiB");
+        tcp.write_all(&wire).expect("send 8MiB");
+        let mut got = 0usize;
+        let mut bad = false;
+        let mut window = Vec::new();
+        while got < TOTAL {
+            if !pending.is_empty() {
+                for pt in sess.feed(&pending).expect("feed") {
+                    window.extend_from_slice(&pt);
+                }
+                pending.clear();
+            } else {
+                let mut b = [0u8; 16384];
+                let n = tcp.read(&mut b).expect("read echo");
+                assert!(n > 0, "peer closed mid-perf");
+                for pt in sess.feed(&b[..n]).expect("feed") {
+                    window.extend_from_slice(&pt);
+                }
+            }
+            while window.len() >= 8192 {
+                if window[..8192] != body[got..got + 8192] {
+                    bad = true;
+                }
+                window.drain(..8192);
+                got += 8192;
+            }
+        }
+        if !window.is_empty() {
+            if window[..] != body[got..got + window.len()] {
+                bad = true;
+            }
+            got += window.len();
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "vless-enc perf: {TOTAL} B echoed+verified in {dt:.2}s = {:.2} MB/s (aes_hw={aes_hw})",
+            TOTAL as f64 / dt / 1.0e6
+        );
+        assert_eq!(got, TOTAL);
+        assert!(!bad, "echo payload diverged");
+    }
+}
