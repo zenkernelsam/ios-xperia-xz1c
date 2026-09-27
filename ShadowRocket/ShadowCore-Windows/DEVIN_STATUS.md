@@ -291,3 +291,31 @@ Source fix caught by the probe (real portability bug):
 Windows `cargo build` re-verified green after the cfg-gate (1m05s,
 only pre-existing deprecation warnings). A `subst W:` drive maps the
 workspace to dodge the `Cisco He` path space.
+
+---
+
+## VLESS_STREAM surface closed + enc-over-mux ordering fixed (2025-09-28)
+
+Every `VLESS_STREAM_*` export in the Mach-O is now mapped:
+
+- `set_enc_ctx_0` = attach + immediate `VLESS_ENC_connect` — exactly
+  the composition `EncVlessStream::new` performs (set_enc_ctx +
+  handshake), not a gap.
+- `set_borrowed_ssl` = `set_ssl_ex(.., 0)` — the borrowed-TLS slot
+  (+32) used only for `SSL_pending` bounds in the direct-read splice;
+  our TLS terminates at the transport layer, so the slot is
+  architecture-N/A.
+- `feed_network_ex`/`write_ex`/`write_handshake_ex` = op +
+  `get_plaintext_sg`/`sub_1004CEB58` ciphertext-drain compositions —
+  the adapter performs the same bridge in Rust.
+- `get_ciphertext_sg`/`get_plaintext_sg` ported (commit eeabad21).
+
+New fidelity bug found + fixed in `Vless::dial` (commit 661d91c0):
+`backendConnectWithHost` LABEL_47 frees the stream object whenever
+flag 0x400 (`server.mux`, mux.cool) is set, so enc is inert under
+mux.cool; my ordering was inverted (enc silently replaced the mux
+arm). h2/xhttp members keep 0x400 clear → the enc tunnel rides inside
+the member (`vless_member`/`vless_udp_member` helpers).
+
+vless test suite: 30/30 green post-change; linux-gnu cross-build
+re-verified (5.62s, exit 0).
