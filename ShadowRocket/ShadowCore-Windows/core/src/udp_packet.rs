@@ -17,12 +17,14 @@
 //! path silently drops it, which is the sort of failure that looks like a network
 //! problem for a week.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// The protocol number for UDP.
 pub const IPPROTO_UDP: u8 = 17;
 /// The smallest IPv4 header there can be, in bytes.
 const IPV4_MIN: usize = 20;
+/// The fixed IPv6 header.
+const IPV6_HDR: usize = 40;
 /// The UDP header.
 const UDP_HEADER: usize = 8;
 /// The TTL a reply leaves with. The spec does not record one; 64 is the convention and
@@ -60,6 +62,21 @@ pub enum Unusable {
     NotUdp,
     /// The header does not checksum, so its addresses or ports cannot be trusted.
     BadHeaderChecksum,
+}
+
+/// One IPv6 datagram, borrowed from the packet that carried it.
+///
+/// The demux (`translateAndWritePackets:`) switches on `packet[6]` — the next-header
+/// byte — with no extension-header walk, so a v6 datagram arrives at the UDP path only
+/// when UDP follows the fixed header directly. A fragmented v6 datagram reaches the
+/// default arm and is echoed, never parsed here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Datagram6<'a> {
+    pub src: Ipv6Addr,
+    pub dst: Ipv6Addr,
+    pub sport: u16,
+    pub dport: u16,
+    pub payload: &'a [u8],
 }
 
 impl Unusable {
@@ -126,6 +143,88 @@ pub fn parse(packet: &[u8]) -> Result<Datagram<'_>, Unusable> {
         dport,
         payload,
     })
+}
+
+/// Read one IPv6 datagram. `Unusable::NotUdp` covers every non-UDP next header,
+/// including a fragment header — the demux never walks extension headers.
+pub fn parse6(packet: &[u8]) -> Result<Datagram6<'_>, Unusable> {
+    if packet.len() < IPV6_HDR {
+        return Err(Unusable::NotIpv4);
+    }
+    if packet[0] >> 4 != 6 {
+        return Err(Unusable::NotIpv4);
+    }
+    if packet[6] != IPPROTO_UDP {
+        return Err(Unusable::NotUdp);
+    }
+    let payload_len = be16(packet, 4) as usize;
+    if packet.len() < IPV6_HDR + UDP_HEADER || payload_len < UDP_HEADER {
+        return Err(Unusable::Truncated);
+    }
+    if IPV6_HDR + payload_len > packet.len() {
+        return Err(Unusable::Truncated);
+    }
+    let udp_len = be16(packet, IPV6_HDR + 4) as usize;
+    if udp_len < UDP_HEADER || udp_len > payload_len {
+        return Err(Unusable::Truncated);
+    }
+    let mut src = [0u8; 16];
+    let mut dst = [0u8; 16];
+    src.copy_from_slice(&packet[8..24]);
+    dst.copy_from_slice(&packet[24..40]);
+    Ok(Datagram6 {
+        src: Ipv6Addr::from(src),
+        dst: Ipv6Addr::from(dst),
+        sport: be16(packet, IPV6_HDR),
+        dport: be16(packet, IPV6_HDR + 2),
+        payload: &packet[IPV6_HDR + UDP_HEADER..IPV6_HDR + udp_len],
+    })
+}
+
+/// The IPv6 answer — `fakeStunPacket6:`'s 60-byte frame writes hop limit 64 and
+/// checksums the payload with the v6 pseudo-header, where a zero sum is illegal.
+pub fn reply6(src: Ipv6Addr, sport: u16, dst: Ipv6Addr, dport: u16, payload: &[u8]) -> Vec<u8> {
+    let total = IPV6_HDR + UDP_HEADER + payload.len();
+    let mut out = Vec::with_capacity(total);
+    out.push(0x60); // version six, the traffic-class and flow bytes all zero
+    out.extend_from_slice(&[0, 0, 0]);
+    let udp_len = (UDP_HEADER + payload.len()) as u16;
+    out.extend_from_slice(&udp_len.to_be_bytes());
+    out.push(IPPROTO_UDP);
+    out.push(REPLY_TTL); // hop limit, same 64 the IPv4 half leaves with
+    out.extend_from_slice(&src.octets());
+    out.extend_from_slice(&dst.octets());
+    let udp_start = out.len();
+    out.extend_from_slice(&sport.to_be_bytes());
+    out.extend_from_slice(&dport.to_be_bytes());
+    out.extend_from_slice(&udp_len.to_be_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(payload);
+    let mut pseudo = Vec::with_capacity(36 + udp_len as usize);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
+    pseudo.extend_from_slice(&(udp_len as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, IPPROTO_UDP]);
+    pseudo.extend_from_slice(&out[udp_start..]);
+    let sum = zero_means_all_ones(checksum(&pseudo));
+    out[udp_start + 6..udp_start + 8].copy_from_slice(&sum.to_be_bytes());
+    out
+}
+
+/// lwIP's mapped-form decode: an address whose first eight bytes are zero and whose
+/// next word is either byte order of the `00 00 FF FF` marker carries an IPv4 tail.
+/// `ffff::a.b.c.d` is accepted the same as `::ffff:a.b.c.d` — that is the binary's
+/// `DWORD2 == 0xFFFF || DWORD2 == -65536` test, not a typo.
+pub fn mapped_v6_tail(dst: &Ipv6Addr) -> Option<Ipv4Addr> {
+    let octets = dst.octets();
+    let marker = &octets[8..12];
+    if octets[..8] == [0; 8] && (marker == [0, 0, 0xFF, 0xFF] || marker == [0xFF, 0xFF, 0, 0]) {
+        Some(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ))
+    } else {
+        None
+    }
 }
 
 /// Build the packet that carries a datagram back towards the client.
@@ -410,5 +509,84 @@ mod tests {
         const CHECKSUM_FIELD: usize = 12 + 6;
         pseudo[CHECKSUM_FIELD..CHECKSUM_FIELD + 2].copy_from_slice(&written.to_be_bytes());
         assert_eq!(checksum(&pseudo), 0, "and a receiver's sum comes to zero");
+    }
+
+    const FAKE6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x53);
+    const CLIENT6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+
+    /// The v6 wire form: fixed forty-byte header, ports at the fixed offset, and a
+    /// reply that parses back as the request's mirror image.
+    #[test]
+    fn a_v6_datagram_round_trips() {
+        let packet = reply6(CLIENT6, 40000, FAKE6, 3478, b"a stun probe");
+        assert_eq!(packet[0] >> 4, 6);
+        assert_eq!(packet[6], IPPROTO_UDP, "next header, no ext walk");
+        assert_eq!(packet[7], 64, "the hop limit a reply leaves with");
+        let udp_len = packet.len() - IPV6_HDR;
+        assert_eq!(be16(&packet, 4) as usize, udp_len, "the payload length");
+
+        let d = parse6(&packet).expect("parse");
+        assert_eq!(d.src, CLIENT6);
+        assert_eq!(d.dst, FAKE6);
+        assert_eq!(d.sport, 40000);
+        assert_eq!(d.dport, 3478);
+        assert_eq!(d.payload, b"a stun probe");
+    }
+
+    /// The v6 UDP checksum is mandatory — never elided the way v4's is — so a receiver's
+    /// pseudo-header sum over what went out has to come to zero.
+    #[test]
+    fn a_v6_reply_checksum_sums_to_zero() {
+        let packet = reply6(FAKE6, 3478, CLIENT6, 40000, b"payload");
+        let udp = &packet[IPV6_HDR..];
+        let written = be16(&packet, IPV6_HDR + 6);
+        assert_ne!(written, 0, "a zero v6 checksum is illegal");
+
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&FAKE6.octets());
+        pseudo.extend_from_slice(&CLIENT6.octets());
+        pseudo.extend_from_slice(&(udp.len() as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, IPPROTO_UDP]);
+        pseudo.extend_from_slice(udp);
+        assert_eq!(checksum(&pseudo), 0, "a receiver's sum comes to zero");
+    }
+
+    /// Every non-UDP next header is refused the same way — a fragment header among
+    /// them, since the demux never walks extension headers.
+    #[test]
+    fn a_v6_packet_this_path_cannot_carry_is_named() {
+        let good = reply6(CLIENT6, 40000, FAKE6, 53, b"payload");
+        assert_eq!(parse6(&[]).unwrap_err(), Unusable::NotIpv4);
+        assert_eq!(parse6(&[0u8; 12]).unwrap_err(), Unusable::NotIpv4);
+
+        let mut v4 = good.clone();
+        v4[0] = 0x45;
+        assert_eq!(parse6(&v4).unwrap_err(), Unusable::NotIpv4);
+
+        let mut tcp = good.clone();
+        tcp[6] = 6;
+        assert_eq!(parse6(&tcp).unwrap_err(), Unusable::NotUdp);
+        let mut frag = good.clone();
+        frag[6] = 44; // a fragment header is not walked
+        assert_eq!(parse6(&frag).unwrap_err(), Unusable::NotUdp);
+
+        let mut short = good.clone();
+        short[4..6].copy_from_slice(&9999u16.to_be_bytes());
+        assert_eq!(parse6(&short).unwrap_err(), Unusable::Truncated);
+    }
+
+    /// lwIP's marker decode accepts both u32 byte orders of `00 00 FF FF` — the
+    /// `::ffff:` and `ffff::` forms alike — and nothing else.
+    #[test]
+    fn a_mapped_tail_decodes_both_marker_orders() {
+        let mapped: Ipv6Addr = "::ffff:198.18.0.5".parse().expect("an address");
+        assert_eq!(mapped_v6_tail(&mapped), Some(Ipv4Addr::new(198, 18, 0, 5)));
+        let swapped = Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0xc612, 0x0005);
+        assert_eq!(
+            mapped_v6_tail(&swapped),
+            Some(Ipv4Addr::new(198, 18, 0, 5)),
+            "the other marker order the binary's DWORD2 test accepts"
+        );
+        assert_eq!(mapped_v6_tail(&FAKE6), None, "a real v6 has no tail");
     }
 }

@@ -678,6 +678,7 @@ fn install_dns<D: tun::TunDevice>(
         Some(upstream) => {
             let gates = udp::Gates {
                 stun_response: tun.stun_response_ip,
+                stun_response6: tun.stun_response_ipv6,
                 disable_stun: tun.disable_stun,
                 block_quic: tun.block_quic,
                 hijack_dns: tun.hijack_dns.clone(),
@@ -758,6 +759,7 @@ mod dns_wiring {
             unit: 0,
             dns: Some("1.1.1.1:53".parse().expect("an address")),
             stun_response_ip: None,
+            stun_response_ipv6: None,
             disable_stun: false,
             block_quic: false,
             hijack_dns: udp::HijackDns::default(),

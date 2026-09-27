@@ -250,7 +250,10 @@ mod tests {
             port,
             sport,
             is_domain: false,
-            dst_ip: host.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
+            dst_ip: host
+                .parse()
+                .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED)
+                .into(),
         }
     }
 

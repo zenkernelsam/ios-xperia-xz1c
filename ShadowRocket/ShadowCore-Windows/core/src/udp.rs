@@ -17,9 +17,9 @@
 //! than implying a UDP path already runs.
 
 use crate::fakeip::{Derived, FakeIp};
-use crate::udp_packet::{self, Datagram};
+use crate::udp_packet::{self, Datagram, Datagram6};
 use std::collections::{BTreeSet, HashMap};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// The STUN magic cookie, which is the marker the engine looks for.
 pub const STUN_MAGIC: u32 = 0x2112_A442;
@@ -48,8 +48,10 @@ pub struct Destination {
     pub is_domain: bool,
     /// The address the packet itself carried — `destIP` in the rule meta. For a
     /// plain destination it is `host`; for a fake address it is the pool member,
-    /// and the rule question is still asked about it alongside the name.
-    pub dst_ip: Ipv4Addr,
+    /// and the rule question is still asked about it alongside the name. An IPv6
+    /// packet keeps its v6 destination unless it is the mapped form, whose tail
+    /// is what `inet_ntop(2, tail)` files for it.
+    pub dst_ip: IpAddr,
 }
 
 impl Destination {
@@ -303,6 +305,9 @@ impl HijackDns {
 #[derive(Clone, Debug, Default)]
 pub struct Gates {
     pub stun_response: Option<Ipv4Addr>,
+    /// `stun-response-ipv6` — the v6 answer's mapped address, a separate
+    /// `[General]` key the `fakeStunPacket6:` arm reads instead of the v4 one.
+    pub stun_response6: Option<Ipv6Addr>,
     pub disable_stun: bool,
     pub block_quic: bool,
     pub hijack_dns: HijackDns,
@@ -335,6 +340,34 @@ pub fn fake_stun_response(probe: &[u8], fake: Ipv4Addr, mapped_port: u16) -> Opt
     out.extend_from_slice(&(mapped_port ^ (cookie >> 16) as u16).to_be_bytes());
     let raw = u32::from(fake) ^ cookie;
     out.extend_from_slice(&raw.to_be_bytes());
+    Some(out)
+}
+
+/// `fakeStunPacket6:fakeIp:` — the same fabricated binding success over IPv6: the
+/// XOR-MAPPED-ADDRESS carries family `0x02`, the client's own port, and the sixteen
+/// address bytes XORed with the cookie and the transaction id, exactly as RFC 5389
+/// writes it.
+pub fn fake_stun_response6(probe: &[u8], fake: Ipv6Addr, mapped_port: u16) -> Option<Vec<u8>> {
+    if !is_stun_probe(probe) {
+        return None;
+    }
+    let transaction = &probe[8..20];
+    let mut out = Vec::with_capacity(44);
+    out.extend_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+    out.extend_from_slice(&(4 + 20u16).to_be_bytes()); // one v6 attribute
+    out.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+    out.extend_from_slice(transaction);
+    out.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+    out.extend_from_slice(&20u16.to_be_bytes());
+    out.push(0);
+    out.push(0x02); // IPv6
+    out.extend_from_slice(&(mapped_port ^ (STUN_MAGIC >> 16) as u16).to_be_bytes());
+    let mut mask = [0u8; 16];
+    mask[..4].copy_from_slice(&STUN_MAGIC.to_be_bytes());
+    mask[4..].copy_from_slice(transaction);
+    let octets = fake.octets();
+    let xaddr: Vec<u8> = octets.iter().zip(&mask).map(|(a, m)| a ^ m).collect();
+    out.extend_from_slice(&xaddr);
     Some(out)
 }
 
@@ -409,7 +442,7 @@ pub fn decide(
         port: datagram.dport,
         sport: datagram.sport,
         is_domain: false,
-        dst_ip: datagram.dst,
+        dst_ip: IpAddr::V4(datagram.dst),
     }
     .key();
 
@@ -483,7 +516,7 @@ pub fn decide(
                 port: datagram.dport,
                 sport: datagram.sport,
                 is_domain: true,
-                dst_ip: datagram.dst,
+                dst_ip: IpAddr::V4(datagram.dst),
             }),
             // In the range but never handed out: not a name, and not an address worth
             // reaching either. The derived addresses the demux passed on land here
@@ -501,7 +534,102 @@ pub fn decide(
         port: datagram.dport,
         sport: datagram.sport,
         is_domain: false,
-        dst_ip: datagram.dst,
+        dst_ip: IpAddr::V4(datagram.dst),
+    })
+}
+
+/// The IPv6 half of the demux and `handlePacket:`.
+///
+/// `translateAndWritePackets:`'s v6 UDP arm is narrower than the v4 one: no DNS or
+/// control-channel claims — only a mapped black-hole destination and the
+/// `block-quic` 443 reject — everything else reaches `handlePacket:`, which formats
+/// a mapped address as its IPv4 tail (`inet_ntop(2, tail)`), so a mapped pool member
+/// names its domain exactly as the v4 packet to the same fake address would.
+pub fn decide6(
+    datagram: &Datagram6<'_>,
+    pool: &mut FakeIp,
+    filter: &PortFilter,
+    gates: &Gates,
+) -> Action {
+    let tail = udp_packet::mapped_v6_tail(&datagram.dst);
+    let key = Destination {
+        host: tail
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| datagram.dst.to_string()),
+        port: datagram.dport,
+        sport: datagram.sport,
+        is_domain: false,
+        dst_ip: tail.map_or(IpAddr::V6(datagram.dst), IpAddr::V4),
+    }
+    .key();
+
+    // Demux arm: `rejectPacket6:type:` for the mapped black hole first, then the
+    // block-all-QUIC port check — the order the original runs them.
+    if tail == Some(pool.black_hole_address()) {
+        return Action::Reject {
+            key,
+            reason: "the destination is the black-hole address",
+        };
+    }
+    if gates.block_quic && datagram.dport == 443 {
+        return Action::Reject {
+            key,
+            reason: "block-quic = all refuses UDP to port 443",
+        };
+    }
+
+    // `handlePacket:` — `udp_len == 28` and the cookie are the whole probe test;
+    // the v6 answer takes `stun-response-ipv6`, not the v4 key.
+    if is_stun_probe(datagram.payload) {
+        if let Some(fake) = gates.stun_response6 {
+            if let Some(answer) = fake_stun_response6(datagram.payload, fake, datagram.sport) {
+                return Action::Answer(answer);
+            }
+        }
+        if gates.disable_stun {
+            return Action::Reject {
+                key,
+                reason: "stun probes are disabled",
+            };
+        }
+    }
+
+    if !filter.allows(datagram.dport) {
+        return Action::Reject {
+            key: String::new(),
+            reason: "the destination port is not allowed out",
+        };
+    }
+
+    // `isFakeIp` on the mapped tail: a pool member names the domain it stands
+    // for, an unnamed member is the same "invalid dummy ip" reject.
+    if let Some(tail) = tail {
+        if pool.contains(tail) {
+            let name = pool.domain_of(tail).map(|s| s.to_string());
+            return match name {
+                Some(name) => Action::Send(Destination {
+                    host: name,
+                    port: datagram.dport,
+                    sport: datagram.sport,
+                    is_domain: true,
+                    dst_ip: IpAddr::V4(tail),
+                }),
+                None => Action::Reject {
+                    key,
+                    reason: "a fake address that stands for nothing",
+                },
+            };
+        }
+    }
+
+    Action::Send(Destination {
+        host: tail
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| datagram.dst.to_string()),
+        port: datagram.dport,
+        sport: datagram.sport,
+        is_domain: false,
+        dst_ip: tail.map_or(IpAddr::V6(datagram.dst), IpAddr::V4),
     })
 }
 
@@ -521,7 +649,7 @@ mod tests {
             port,
             sport,
             is_domain: false,
-            dst_ip: host.parse().unwrap_or(Ipv4Addr::UNSPECIFIED),
+            dst_ip: host.parse().unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
         }
     }
 
@@ -1017,6 +1145,171 @@ mod tests {
         match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("stands for nothing"), "got: {reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// A v6 packet carrying `payload` from the client to `dst:dport`. `reply6` is the
+    /// writer with the addresses already swapped, so the client writes through it too.
+    fn packet6(dst: Ipv6Addr, dport: u16, sport: u16, payload: &[u8]) -> Vec<u8> {
+        udp_packet::reply6(
+            "fd00::2".parse().expect("an address"),
+            sport,
+            dst,
+            dport,
+            payload,
+        )
+    }
+
+    /// `::ffff:a.b.c.d` — the mapped form `isFakeIp` reads the tail of.
+    fn mapped(v4: Ipv4Addr) -> Ipv6Addr {
+        let o = v4.octets();
+        Ipv6Addr::new(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0xffff,
+            (o[0] as u16) << 8 | o[1] as u16,
+            (o[2] as u16) << 8 | o[3] as u16,
+        )
+    }
+
+    /// The v6 XOR-MAPPED-ADDRESS decoded as a client decodes it — the sixteen
+    /// address bytes XORed with the cookie and the transaction id.
+    fn xor_mapped_address6(response: &[u8]) -> Option<(Ipv6Addr, u16)> {
+        let attr = response.get(20..)?;
+        if attr.len() < 24 || attr[..2] != ATTR_XOR_MAPPED_ADDRESS.to_be_bytes() {
+            return None;
+        }
+        if attr[5] != 0x02 {
+            return None;
+        }
+        let port = u16::from_be_bytes([attr[6], attr[7]]) ^ (STUN_MAGIC >> 16) as u16;
+        let mut mask = [0u8; 16];
+        mask[..4].copy_from_slice(&STUN_MAGIC.to_be_bytes());
+        mask[4..].copy_from_slice(&response[8..20]);
+        let mut octets = [0u8; 16];
+        for i in 0..16 {
+            octets[i] = attr[8 + i] ^ mask[i];
+        }
+        Some((Ipv6Addr::from(octets), port))
+    }
+
+    /// `stun-response-ipv6` answers the v6 probe: family `0x02`, the client's own
+    /// port, the configured v6 address — and the v4 key stays out of it.
+    #[test]
+    fn a_v6_probe_is_answered_with_the_configured_v6_address() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut gates = gates();
+        gates.stun_response = Some(Ipv4Addr::new(198, 51, 100, 7));
+        gates.stun_response6 = Some("2001:db8::face".parse().expect("an address"));
+
+        let bytes = packet6(
+            "2606:4700:4700::1111".parse().expect("an address"),
+            3478,
+            40000,
+            &probe(),
+        );
+        let d6 = udp_packet::parse6(&bytes).expect("parse");
+        match decide6(&d6, &mut pool, &filter, &gates) {
+            Action::Answer(answer) => {
+                let (addr, port) = xor_mapped_address6(&answer).expect("a v6 mapped address");
+                assert_eq!(
+                    addr,
+                    "2001:db8::face".parse::<Ipv6Addr>().expect("an address")
+                );
+                assert_eq!(port, 40000, "the port is the client's own");
+            }
+            other => panic!("expected an answer, got {other:?}"),
+        }
+    }
+
+    /// With no `stun-response-ipv6` configured a probe is an ordinary datagram even
+    /// when the v4 key is set — `fakeStunPacket6:` never reads the v4 key.
+    #[test]
+    fn a_v6_probe_never_reads_the_v4_answer_key() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut gates = gates();
+        gates.stun_response = Some(Ipv4Addr::new(198, 51, 100, 7));
+
+        let bytes = packet6(
+            "2606:4700:4700::1111".parse().expect("an address"),
+            3478,
+            40000,
+            &probe(),
+        );
+        let d6 = udp_packet::parse6(&bytes).expect("parse");
+        match decide6(&d6, &mut pool, &filter, &gates) {
+            Action::Send(dest) => {
+                assert_eq!(dest.host, "2606:4700:4700::1111");
+                assert_eq!(
+                    dest.dst_ip,
+                    IpAddr::V6("2606:4700:4700::1111".parse().expect("an address"))
+                );
+            }
+            other => panic!("expected a flow, got {other:?}"),
+        }
+    }
+
+    /// The mapped black hole is refused at the v6 demux exactly as the v4 one is.
+    #[test]
+    fn the_v6_mapped_black_hole_is_refused() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+
+        let bytes = packet6(mapped(pool.black_hole_address()), 3478, 40000, b"x");
+        let d6 = udp_packet::parse6(&bytes).expect("parse");
+        match decide6(&d6, &mut pool, &filter, &gates()) {
+            Action::Reject { reason, .. } => {
+                assert!(reason.contains("black-hole"), "got: {reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// A mapped pool member names the domain it stands for — `inet_ntop(2, tail)`
+    /// files the key on the v4 tail, so it is the same flow the v4 packet opens.
+    #[test]
+    fn a_v6_mapped_fake_member_names_its_domain() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let fake = pool.assign("v6.example");
+
+        let bytes = packet6(mapped(fake), 443, 40000, b"x");
+        let d6 = udp_packet::parse6(&bytes).expect("parse");
+        match decide6(&d6, &mut pool, &filter, &gates()) {
+            Action::Send(dest) => {
+                assert_eq!(dest.host, "v6.example");
+                assert!(dest.is_domain, "the name has to be resolved on the way out");
+                assert_eq!(dest.dst_ip, IpAddr::V4(fake), "the meta files the tail");
+            }
+            other => panic!("expected a flow, got {other:?}"),
+        }
+    }
+
+    /// `block-quic = all` refuses v6 UDP/443 at the demux too.
+    #[test]
+    fn block_quic_refuses_v6_udp_443() {
+        let mut pool = pool();
+        let filter = PortFilter::open();
+        let mut gates = gates();
+        gates.block_quic = true;
+
+        let bytes = packet6(
+            "2606:4700:4700::1111".parse().expect("an address"),
+            443,
+            40000,
+            b"quic",
+        );
+        let d6 = udp_packet::parse6(&bytes).expect("parse");
+        match decide6(&d6, &mut pool, &filter, &gates) {
+            Action::Reject { reason, .. } => {
+                assert!(reason.contains("block-quic"), "got: {reason}")
             }
             other => panic!("expected a refusal, got {other:?}"),
         }

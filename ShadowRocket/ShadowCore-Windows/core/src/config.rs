@@ -14,7 +14,7 @@
 
 use crate::backend::Server;
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// TUN mode: intercept traffic on a device instead of listening on a socket.
 ///
@@ -48,6 +48,10 @@ pub struct TunConfig {
     /// `disable_stun` rejects them.
     #[serde(default)]
     pub stun_response_ip: Option<Ipv4Addr>,
+    /// `stun-response-ipv6`: the mapped address a STUN probe arriving over IPv6 is
+    /// answered with — `fakeStunPacket6:fakeIp:`'s separate `[General]` key.
+    #[serde(default)]
+    pub stun_response_ipv6: Option<Ipv6Addr>,
     /// The original's `disableSTUN` app-group toggle: a STUN probe is rejected
     /// outright instead of being answered or forwarded.
     #[serde(default)]
@@ -421,6 +425,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     unit: 0,
                     dns: None,
                     stun_response_ip: None,
+                    stun_response_ipv6: None,
                     disable_stun: false,
                     block_quic: false,
                     hijack_dns: crate::udp::HijackDns::default(),
@@ -476,6 +481,19 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                 if k == "stun_response_ip" || tun.stun_response_ip.is_none() {
                     tun.stun_response_ip = Some(ip);
                 }
+                cfg.tun = Some(tun);
+            }
+            // `stun-response-ipv6` — `DLWRuleManager stunResponseIpv6`, the v6
+            // probe's mapped answer, parsed as an IPv6 literal.
+            "stun_response_ipv6" => {
+                let ip: Ipv6Addr = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad {k} {v:?}: expected an IPv6 address"))?;
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| format!("{k} needs a tun= line first"))?;
+                tun.stun_response_ipv6 = Some(ip);
                 cfg.tun = Some(tun);
             }
             "disable_stun" => {

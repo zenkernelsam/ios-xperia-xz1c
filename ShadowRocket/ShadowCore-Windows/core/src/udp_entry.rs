@@ -32,7 +32,7 @@ use crate::udp_packet;
 use crate::udp_relay::Relay;
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -66,13 +66,37 @@ const MAX_REFUSALS: usize = 16;
 /// answers, and only this shape can tell them apart.
 #[derive(Clone, Debug)]
 struct Reply {
-    /// Who to send it to.
-    client: Ipv4Addr,
+    /// Who to send it to — the packet's source, either family.
+    client: IpAddr,
     client_port: u16,
     /// What it should appear to come from, which is what the client sent to - the fake
     /// address in one case and the real one in the other, with no branch needed.
-    from: Ipv4Addr,
+    from: IpAddr,
     from_port: u16,
+}
+
+/// The packet a reply is written as: the family's mirror of what the client sent,
+/// exactly how `fakeStunPacket:`/`6:` and the relay answers are shaped.
+fn reply_packet(reply: &Reply, payload: &[u8]) -> Option<Vec<u8>> {
+    match (reply.from, reply.client) {
+        (IpAddr::V4(from), IpAddr::V4(client)) => Some(udp_packet::reply(
+            from,
+            reply.from_port,
+            client,
+            reply.client_port,
+            payload,
+        )),
+        (IpAddr::V6(from), IpAddr::V6(client)) => Some(udp_packet::reply6(
+            from,
+            reply.from_port,
+            client,
+            reply.client_port,
+            payload,
+        )),
+        // A mixed pair cannot happen — both come from the same packet — but a
+        // refused shape answers nothing rather than emitting a malformed frame.
+        _ => None,
+    }
 }
 
 /// One proxied UDP flow: the backend's datagram channel plus the bookkeeping
@@ -651,9 +675,15 @@ impl Entry {
         let key = dest.key();
         let new_flow = !self.proxy_flows.contains_key(&key);
         if new_flow {
-            // Address type 3 for a name, 1 for a v4 literal — the spelling the
-            // backend's `dial_udp` takes.
-            let atyp = if dest.is_domain { 3 } else { 1 };
+            // Address type 3 for a name, 1/4 for a v4/v6 literal — the spelling
+            // the backend's `dial_udp` takes.
+            let atyp = if dest.is_domain {
+                3
+            } else if dest.dst_ip.is_ipv6() {
+                4
+            } else {
+                1
+            };
             match backend.dial_udp(&dest.host, dest.port, atyp, quic) {
                 Ok(chan) => {
                     self.proxy_flows.insert(
@@ -688,11 +718,71 @@ impl Entry {
         true
     }
 
+    /// The IPv6 arm of `translateAndWritePackets:` → `handlePacket:`: narrower than
+    /// the v4 claim — no DNS or control intercepts exist for v6 — but the flow
+    /// machinery underneath is the same.
+    fn claim6(&mut self, packet: &[u8], d6: &udp_packet::Datagram6<'_>) -> bool {
+        let action = {
+            let mut pool = self.pool.lock().expect("pool");
+            udp::decide6(d6, &mut pool, &self.filter, &self.gates)
+        };
+        match action {
+            Action::Answer(bytes) => {
+                // `fakeStunPacket6:` — the fabricated answer leaves from the
+                // destination the client asked, over v6.
+                self.out.push(udp_packet::reply6(
+                    d6.dst, d6.dport, d6.src, d6.sport, &bytes,
+                ));
+                true
+            }
+            Action::Send(dest) => {
+                if let Some(rules) = self.rules.clone() {
+                    if !rules.allow_udp_port(dest.port) {
+                        self.stats.lock().expect("stats").note_reject();
+                        self.refuse(format!(
+                            "udp tunnel disallow host => {} port => {}",
+                            dest.host, dest.port
+                        ));
+                        if let Some(answer) = icmp::reject(packet, false) {
+                            self.out.push(answer);
+                        }
+                        return true;
+                    }
+                }
+                self.send(
+                    dest,
+                    packet,
+                    d6.payload,
+                    Reply {
+                        client: IpAddr::V6(d6.src),
+                        client_port: d6.sport,
+                        from: IpAddr::V6(d6.dst),
+                        from_port: d6.dport,
+                    },
+                );
+                true
+            }
+            // `Dns` and `Control` have no v6 arm in the demux; `decide6` never
+            // produces them.
+            Action::Reject { reason, .. } => {
+                self.stats.lock().expect("stats").note_reject();
+                self.refuse(reason.to_string());
+                if let Some(answer) = icmp::reject(packet, false) {
+                    self.out.push(answer);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Where a destination actually is: an address directly, or a name resolved first.
     fn address_for(&mut self, dest: &Destination) -> Result<SocketAddr, String> {
         if !dest.is_domain {
-            return format!("{}:{}", dest.host, dest.port)
-                .parse()
+            return dest
+                .host
+                .parse::<IpAddr>()
+                .map(|ip| SocketAddr::new(ip, dest.port))
                 .map_err(|_| format!("{} is not an address", dest.host));
         }
         self.resolve_addr(&dest.host, dest.port)
@@ -733,13 +823,9 @@ impl Entry {
             loop {
                 match self.relay.recv_from(&key, &mut buf, now) {
                     Ok(Some(n)) => {
-                        self.out.push(udp_packet::reply(
-                            reply.from,
-                            reply.from_port,
-                            reply.client,
-                            reply.client_port,
-                            &buf[..n],
-                        ));
+                        if let Some(packet) = reply_packet(&reply, &buf[..n]) {
+                            self.out.push(packet);
+                        }
                         self.stats.lock().expect("stats").note_direct_in(n as u64);
                         worked = true;
                     }
@@ -775,13 +861,9 @@ impl Entry {
                 match flow.chan.recv(&mut buf) {
                     Ok(n) => {
                         flow.last_active = now;
-                        self.out.push(udp_packet::reply(
-                            reply.from,
-                            reply.from_port,
-                            reply.client,
-                            reply.client_port,
-                            &buf[..n],
-                        ));
+                        if let Some(packet) = reply_packet(&reply, &buf[..n]) {
+                            self.out.push(packet);
+                        }
                         self.stats.lock().expect("stats").note_proxy_in(n as u64);
                         worked = true;
                     }
@@ -865,6 +947,9 @@ impl Claim for Entry {
             self.out.push(echo);
             return true;
         }
+        if let Ok(d6) = udp_packet::parse6(packet) {
+            return self.claim6(packet, &d6);
+        }
         let Ok(datagram) = udp_packet::parse(packet) else {
             // Not a datagram this path can carry. An ICMP destination-unreachable
             // is this path's business though - `icmpPacket:`: the client's stack
@@ -922,7 +1007,16 @@ impl Claim for Entry {
         };
         match action {
             Action::Answer(bytes) => {
-                self.out.push(bytes);
+                // `fakeStunPacket:` writes a full packet — the payload answered
+                // from the address and port the client asked, swapped like any
+                // other reply.
+                self.out.push(udp_packet::reply(
+                    from,
+                    from_port,
+                    client,
+                    client_port,
+                    &bytes,
+                ));
                 true
             }
             Action::Dns { payload, .. } => {
@@ -972,9 +1066,9 @@ impl Claim for Entry {
                     packet,
                     &payload,
                     Reply {
-                        client,
+                        client: IpAddr::V4(client),
                         client_port,
-                        from,
+                        from: IpAddr::V4(from),
                         from_port,
                     },
                 );
@@ -1218,7 +1312,7 @@ mod tests {
             port: 443,
             sport: 40000,
             is_domain: true,
-            dst_ip: fake,
+            dst_ip: fake.into(),
         }
         .key();
         let at = e
@@ -1236,6 +1330,7 @@ mod tests {
         dials: Mutex<Vec<String>>,
         payloads: Mutex<Vec<Vec<u8>>>,
         quic_dials: Mutex<Vec<bool>>,
+        atyps: Mutex<Vec<u8>>,
     }
 
     struct RecordedChan {
@@ -1256,13 +1351,14 @@ mod tests {
             &self,
             host: &str,
             port: u16,
-            _atyp: u8,
+            atyp: u8,
             quic_matched: bool,
         ) -> io::Result<Box<dyn crate::backend::Datagrams>> {
             self.dials
                 .lock()
                 .expect("dials")
                 .push(format!("{host}:{port}"));
+            self.atyps.lock().expect("atyps").push(atyp);
             self.quic_dials
                 .lock()
                 .expect("quic_dials")
@@ -1333,6 +1429,7 @@ mod tests {
             dials: Mutex::new(Vec::new()),
             payloads: Mutex::new(Vec::new()),
             quic_dials: Mutex::new(Vec::new()),
+            atyps: Mutex::new(Vec::new()),
         });
         e.set_rules(
             Some(Arc::new(rules)),
@@ -1484,7 +1581,7 @@ mod tests {
             port: at.port(),
             sport: 40000,
             is_domain: false,
-            dst_ip: dst,
+            dst_ip: dst.into(),
         }
         .key();
         let to = e
@@ -1525,6 +1622,7 @@ mod tests {
             dials: Mutex::new(Vec::new()),
             payloads: Mutex::new(Vec::new()),
             quic_dials: Mutex::new(Vec::new()),
+            atyps: Mutex::new(Vec::new()),
         });
         e.set_rules(
             Some(Arc::new(rules)),
@@ -1557,6 +1655,7 @@ mod tests {
             dials: Mutex::new(Vec::new()),
             payloads: Mutex::new(Vec::new()),
             quic_dials: Mutex::new(Vec::new()),
+            atyps: Mutex::new(Vec::new()),
         });
         e.set_rules(
             Some(Arc::new(rules)),
@@ -1611,6 +1710,7 @@ mod tests {
             dials: Mutex::new(Vec::new()),
             payloads: Mutex::new(Vec::new()),
             quic_dials: Mutex::new(Vec::new()),
+            atyps: Mutex::new(Vec::new()),
         });
         e.set_rules(
             Some(Arc::new(rules)),
@@ -1684,7 +1784,7 @@ mod tests {
                 port: 443,
                 sport: 40000,
                 is_domain: true,
-                dst_ip: fake,
+                dst_ip: fake.into(),
             },
             now
         ));
@@ -1901,7 +2001,7 @@ mod tests {
             port: 53,
             sport: 40000,
             is_domain: false,
-            dst_ip: dst,
+            dst_ip: dst.into(),
         };
         // Open the flow the way `send` does, stamped at the epoch so it reads
         // idle the moment the reap clock moves.
@@ -1942,7 +2042,7 @@ mod tests {
             port: 443,
             sport: 40000,
             is_domain: true,
-            dst_ip: dst,
+            dst_ip: dst.into(),
         };
         e.proxy_flows.insert(
             dest.key(),
@@ -1987,7 +2087,7 @@ mod tests {
             port: 443,
             sport: 40000,
             is_domain: true,
-            dst_ip: dst,
+            dst_ip: dst.into(),
         };
         let key = dest.key();
         e.proxy_flows.insert(
@@ -2003,9 +2103,9 @@ mod tests {
         e.replies.insert(
             key.clone(),
             Reply {
-                client: Ipv4Addr::new(10, 0, 0, 2),
+                client: Ipv4Addr::new(10, 0, 0, 2).into(),
                 client_port: 40000,
-                from: dst,
+                from: dst.into(),
                 from_port: 443,
             },
         );
@@ -2030,7 +2130,7 @@ mod tests {
             port: 53,
             sport: 40000,
             is_domain: false,
-            dst_ip: dst,
+            dst_ip: dst.into(),
         };
         let key = d.key();
         e.relay
@@ -2063,7 +2163,7 @@ mod tests {
                 port: 53,
                 sport: 40000,
                 is_domain: false,
-                dst_ip: dst,
+                dst_ip: dst.into(),
             };
             let packet = from_client(dst, 53, b"x");
             e.relay
@@ -2072,9 +2172,9 @@ mod tests {
             e.replies.insert(
                 format!("{dst}:53:40000"),
                 Reply {
-                    client: Ipv4Addr::new(10, 0, 0, 2),
+                    client: Ipv4Addr::new(10, 0, 0, 2).into(),
                     client_port: 40000,
-                    from: dst,
+                    from: dst.into(),
                     from_port: 53,
                 },
             );
@@ -2101,7 +2201,7 @@ mod tests {
                 port: 53,
                 sport: 40000,
                 is_domain: false,
-                dst_ip: dst,
+                dst_ip: dst.into(),
             };
             let packet = from_client(dst, 53, b"x");
             e.relay
@@ -2130,6 +2230,115 @@ mod tests {
         assert!(
             rejects.contains("host259.test:443:40000", 260),
             "the newest insert survives"
+        );
+    }
+
+    /// A datagram from a v6 client to `dst:port` carrying `payload`.
+    fn from_client6(dst: Ipv6Addr, port: u16, payload: &[u8]) -> Vec<u8> {
+        udp_packet::reply6(
+            "fd00::2".parse().expect("an address"),
+            40000,
+            dst,
+            port,
+            payload,
+        )
+    }
+
+    /// A STUN binding request — twenty bytes with the cookie at offset four,
+    /// the whole of the binary's probe test.
+    fn stun_probe() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&crate::udp::STUN_MAGIC.to_be_bytes());
+        out.extend_from_slice(&[0xAA; 12]);
+        out
+    }
+
+    /// `fakeStunPacket6:` — the configured v6 answer leaves the entry as a
+    /// *whole packet*: v6 header, UDP header, and the fabricated binding
+    /// success inside, addressed back the way the probe came.
+    #[test]
+    fn a_v6_probe_answer_leaves_as_a_whole_packet() {
+        let mut e = entry();
+        e.gates_mut().stun_response6 = Some("2001:db8::face".parse().expect("an address"));
+        let asked: Ipv6Addr = "2606:4700:4700::1111".parse().expect("an address");
+
+        assert!(e.claim(&from_client6(asked, 3478, &stun_probe())));
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1, "the fabricated answer");
+
+        let d = udp_packet::parse6(&replies[0]).expect("a whole v6 packet");
+        assert_eq!(d.src, asked, "answered from the address the client asked");
+        assert_eq!(d.dst, "fd00::2".parse::<Ipv6Addr>().expect("an address"));
+        assert_eq!(d.sport, 3478);
+        assert_eq!(d.dport, 40000);
+        let payload = d.payload;
+        assert_eq!(
+            u16::from_be_bytes([payload[0], payload[1]]),
+            0x0101,
+            "a binding success response, not a bare header"
+        );
+        assert_eq!(&payload[4..8], &crate::udp::STUN_MAGIC.to_be_bytes());
+        assert_eq!(&payload[8..20], &[0xAA; 12], "the transaction id echoed");
+        assert_eq!(payload[25], 0x02, "the XOR-MAPPED family is v6");
+    }
+
+    /// A v4 probe's answer is a whole packet the same way — `fakeStunPacket:`
+    /// never pushed the bare payload onto the wire.
+    #[test]
+    fn a_v4_probe_answer_leaves_as_a_whole_packet() {
+        let mut e = entry();
+        e.gates_mut().stun_response = Some(Ipv4Addr::new(198, 51, 100, 7));
+
+        assert!(e.claim(&from_client(
+            "203.0.113.9".parse().expect("an address"),
+            3478,
+            &stun_probe()
+        )));
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1);
+        let d = udp_packet::parse(&replies[0]).expect("a whole v4 packet");
+        assert_eq!(d.sport, 3478);
+        assert_eq!(d.dport, 40000);
+        assert_eq!(
+            u16::from_be_bytes([d.payload[0], d.payload[1]]),
+            0x0101,
+            "a binding success response"
+        );
+    }
+
+    /// A v6 literal destination opens the backend channel with the v6 address
+    /// type (`atyp` 4) — the SOCKS spelling `dial_udp` takes.
+    #[test]
+    fn a_v6_literal_flow_dials_with_the_v6_atyp() {
+        let mut e = entry();
+        let rules = crate::rules::load("FINAL,PROXY").expect("rules");
+        let backend = Arc::new(UdpRecorder {
+            dials: Mutex::new(Vec::new()),
+            payloads: Mutex::new(Vec::new()),
+            quic_dials: Mutex::new(Vec::new()),
+            atyps: Mutex::new(Vec::new()),
+        });
+        e.set_rules(
+            Some(Arc::new(rules)),
+            Some(Arc::clone(&backend) as Arc<dyn crate::backend::Backend>),
+        );
+
+        assert!(e.claim(&from_client6(
+            "2606:4700:4700::1111".parse().expect("an address"),
+            443,
+            b"x"
+        )));
+        assert_eq!(
+            backend.dials.lock().expect("dials").as_slice(),
+            &["2606:4700:4700::1111:443"],
+            "the channel was opened for the v6 destination"
+        );
+        assert_eq!(
+            backend.atyps.lock().expect("atyps").as_slice(),
+            &[4],
+            "a v6 literal dials with the v6 address type"
         );
     }
 }
