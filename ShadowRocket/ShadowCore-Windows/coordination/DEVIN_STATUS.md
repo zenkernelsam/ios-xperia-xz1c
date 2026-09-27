@@ -3280,3 +3280,23 @@ native/xorpub/random roundtrips, sink drain, ring mode, bad-version
 reject, vision-over-enc roundtrip, plus backend::vmess
 enc_stream_roundtrips_head_body_and_reply (head inside tunnel, body
 records, head-stripped reply vs server-mirror EncSession).
+
+## VLESS-ENC independent wire interop (392125e7)
+
+`core/scripts/interop` gains a `-vless-enc <auth> [-vless-enc-aead
+aes|chacha]` server peer — an independent implementation, not a port:
+its own BLAKE3 (chunk tree + keyed + raw-context derive_key,
+startup-checked against official vectors; the published Go libs only
+expose string contexts), crypto/mlkem + crypto/ecdh stdlib primitives,
+and the bump-before-use AEAD counters. It parses the client flight
+(rand16, per-key CTR-masked material, chained secret fields, one-shot
+sealed len/blob/padlen records, pad), answers with the MAX_NONCE-sealed
+blob + ticket + padlen seals, then echoes record plaintexts.
+
+`vless_enc::interop_tests::vless_enc_wire_interop_with_go_peer`
+(#[ignore]d, env-gated, wired into interop.sh) drives the real TCP
+path: incremental server-flight consumption, then a record echo both
+ways. Verified LIVE with real exit codes: native/xorpub/random x
+AES-256-GCM and random x ChaCha20-Poly1305 — 4/4 pass. The debugging
+trail is in the commit: peer nonce bump-after-use was the one
+divergence a tag check could see; BLAKE3 was byte-identical cross-impl.
