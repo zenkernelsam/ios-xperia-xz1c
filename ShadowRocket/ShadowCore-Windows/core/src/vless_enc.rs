@@ -390,9 +390,15 @@ mod tests {
         );
 
         // First segment must clear 100-35-35.
-        let bad = format!("mlkem768x25519plus.native.1rtt.{}.99-50-500", "A".repeat(43));
+        let bad = format!(
+            "mlkem768x25519plus.native.1rtt.{}.99-50-500",
+            "A".repeat(43)
+        );
         assert!(EncCtx::parse(&bad).is_err());
-        let bad = format!("mlkem768x25519plus.native.1rtt.{}.100-34-500", "A".repeat(43));
+        let bad = format!(
+            "mlkem768x25519plus.native.1rtt.{}.100-34-500",
+            "A".repeat(43)
+        );
         assert!(EncCtx::parse(&bad).is_err());
     }
 
@@ -423,5 +429,150 @@ mod tests {
             peer.open_with(&a.nonce, b"ad", &sealed).unwrap().as_deref(),
             Some(&b"hello"[..])
         );
+    }
+}
+
+/// `vless_enc_rand_between(lo, hi)`: rejection-sampled uniform in `[lo, hi]`
+/// (the binary sorts the args first and redraws on `v >= u64::MAX/n*n`).
+pub fn rand_between(lo: u64, hi: u64) -> u64 {
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    if lo == hi {
+        return lo;
+    }
+    let span = hi - lo + 1;
+    let cap = u64::MAX / span * span;
+    let mut buf = [0u8; 8];
+    loop {
+        getrandom::fill(&mut buf).expect("getrandom");
+        let v = u64::from_le_bytes(buf);
+        if v < cap {
+            return lo + v % span;
+        }
+    }
+}
+
+/// `vless_enc_create_padding`: rolls each size rule — `rand(0..=100) <
+/// chance` gates a `rand(min..=max)` draw, else 0 — and likewise each gap
+/// rule. With no rules configured the default is sizes [111..=1111,
+/// 0..=3333] and a single gap (74% chance of 0..=111, else 0).
+pub fn create_padding(ctx: &EncCtx) -> (Vec<u64>, Vec<u64>) {
+    let mut roll = |rules: &[PadRule]| -> Vec<u64> {
+        rules
+            .iter()
+            .map(|r| {
+                if r.chance as u64 <= rand_between(0, 100) {
+                    0
+                } else {
+                    rand_between(r.min as u64, r.max as u64)
+                }
+            })
+            .collect()
+    };
+    if ctx.size_rules.is_empty() {
+        let sizes = vec![rand_between(111, 1111), rand_between(0, 3333)];
+        let gap = if rand_between(0, 100) > 74 {
+            0
+        } else {
+            rand_between(0, 111)
+        };
+        (sizes, vec![gap])
+    } else {
+        (roll(&ctx.size_rules), roll(&ctx.gap_rules))
+    }
+}
+
+/// `vless_enc_ctr_*`: the AES-256-CTR mask keyed by `derive_key("VLESS",
+/// seed)` with the 16-byte client nonce as IV — BoringSSL ctr128 semantics
+/// (big-endian 128-bit counter), used for the xorpub/random anti-probing
+/// mask and the 0-RTT ticket stream.
+pub struct CtrMask {
+    cipher: ctr::Ctr128BE<aes::Aes256>,
+}
+
+impl CtrMask {
+    pub fn new(seed: &[u8], iv: &[u8; 16]) -> Self {
+        let key = derive_key("VLESS", seed, 32);
+        use ctr::cipher::{KeyIvInit, StreamCipher};
+        CtrMask {
+            cipher: ctr::Ctr128BE::<aes::Aes256>::new(
+                aes::cipher::Key::<ctr::Ctr128BE<aes::Aes256>>::from_slice(&key),
+                aes::cipher::Iv::<ctr::Ctr128BE<aes::Aes256>>::from_slice(iv),
+            ),
+        }
+    }
+
+    /// `vless_enc_ctr_xor`: xor `buf` in place with the keystream.
+    pub fn xor(&mut self, buf: &mut [u8]) {
+        use ctr::cipher::StreamCipher;
+        self.cipher.apply_keystream(buf);
+    }
+
+    /// XOR `input` into a fresh Vec (the masked-copy use in the flight).
+    pub fn xor_copy(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut out = input.to_vec();
+        self.xor(&mut out);
+        out
+    }
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+
+    #[test]
+    fn rand_between_stays_in_range() {
+        for _ in 0..200 {
+            let v = rand_between(5, 42);
+            assert!((5..=42).contains(&v));
+        }
+        assert_eq!(rand_between(7, 7), 7);
+        // The binary tolerates swapped bounds.
+        let v = rand_between(42, 5);
+        assert!((5..=42).contains(&v));
+    }
+
+    #[test]
+    fn create_padding_defaults_and_rules() {
+        let mut ctx = EncCtx::default();
+        let (sizes, gaps) = create_padding(&ctx);
+        assert_eq!(sizes.len(), 2);
+        assert!((111..=1111).contains(&sizes[0]));
+        assert!(sizes[1] <= 3333);
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0] <= 111);
+
+        ctx.size_rules.push(PadRule {
+            chance: 100,
+            min: 40,
+            max: 60,
+        });
+        ctx.size_rules.push(PadRule {
+            chance: 0,
+            min: 40,
+            max: 60,
+        });
+        ctx.gap_rules.push(PadRule {
+            chance: 100,
+            min: 7,
+            max: 9,
+        });
+        let (sizes, gaps) = create_padding(&ctx);
+        assert!((40..=60).contains(&sizes[0]));
+        assert_eq!(sizes[1], 0); // 0% chance always rolls 0
+        assert!((7..=9).contains(&gaps[0]));
+    }
+
+    #[test]
+    fn ctr_mask_is_involutory() {
+        let iv = [9u8; 16];
+        let mut a = CtrMask::new(b"seed", &iv);
+        let mut b = CtrMask::new(b"seed", &iv);
+        let orig = b"maskable flight bytes!!".to_vec();
+        let masked = a.xor_copy(&orig);
+        assert_ne!(masked, orig);
+        assert_eq!(b.xor_copy(&masked), orig);
+        // Distinct seeds diverge.
+        let mut c = CtrMask::new(b"other", &iv);
+        assert_ne!(c.xor_copy(&orig), masked);
     }
 }
