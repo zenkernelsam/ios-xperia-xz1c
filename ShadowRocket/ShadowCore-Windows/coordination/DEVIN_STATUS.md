@@ -2877,7 +2877,7 @@ Verified (`cargo test`, exit 0): `udp` 123/123 (4 new), `tunnel::`
 165/165; full suite 1249 pass / 3 parallel-load flakes (each green
 alone); `cargo fmt --check` clean.
 
-## A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (working tree)
+## A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d)
 
 `+[DLWUdpSocket packetWithHeader:data:]` builds a reply by **patching the
 stored `udpPacketHeader`** — not a fresh packet: the request's
@@ -2907,5 +2907,62 @@ is empty; v6 XOR mask = cookie ∥ txid.
 
 Verified (`cargo test`, exit 0): `udp` 128/128 (5 new), `tunnel::`/
 `icmp`/`tcp_reject` 197 pass, `cargo fmt --check` clean.
+
+Exit code: 0
+
+## A86 — `DLWUdpSocket` death semantics + `pendingPackets` (working tree)
+
+Full `DLWUdpSocket` decode (`createSocketWithAddress:toInterface:`,
+`sendData:`, `sendPendingPackets`, `doReceive`, `closeWithReason:`,
+the read/write/timer source blocks):
+
+* Socket: `socket()` → nonblocking → `SO_REUSEADDR` → `SO_NOSIGPIPE` →
+  optional `IP_BOUND_IF`/`IPV6_BOUND_IF` → `connect()` — a *connected*
+  UDP socket. `sendPacket:` order: create → `setUdpPacketHeader:` →
+  `setQuicMatched:` → `startIdleTimerIfNeeded` → `connectToHost:port:`
+  → cap check → `writePacket:` — the header is stored *before* connect,
+  so **every** post-creation death answers `rejectPacket:type:1`.
+* `sendData:` — `send()` on the connected socket: EAGAIN → park on
+  `pendingPackets` (cap `0x15`: a full queue sheds its *oldest* before
+  `addObject:`); any other errno → `closeWithReason:` →
+  `relaySocketDidClose:` → flow removed + ICMP-11. `writePacket:` counts
+  `addUDPOutDataLength:` *before* the send attempt — a send error still
+  counted, a socket dead at connect did not (`writePacket:` early-returns
+  on the closed flag).
+* `sendPendingPackets` — drains in order; its unconditional
+  `removeAllObjects` tail means the first failed send throws away
+  everything still parked (EAGAIN re-arms over an empty queue; a real
+  error closes).
+* Read-source block — `dispatch_source_get_data` → `bytesAvailable`;
+  `>0` → suspend + `doReceive` loop + `updateIdle`; `0` →
+  `doReceiveEOF` → close. `doReceive` recv error ≠ EAGAIN → close
+  (ECONNREFUSED from a returned ICMP included). Socket timer fires
+  `closeWithReason:"idle timeout"` — a per-socket idle killer beside
+  `closeIdleSockets`; `checkActiveWithTimeout:` clamps `0→300`, `max(t,3)`
+  (already matched).
+* `closeWithReason:` — `flags |= 4` (the closed bit `sendData:` drops
+  on), connected=0, timer cancel, read/write sources off, async
+  `udpSocketDidClose:` → `relaySocketDidClose:`.
+
+Gaps found and fixed:
+
+* `Relay::send_to` — `send` error now kills the flow and returns
+  `FlowError{message, packet, attempted}`; `WouldBlock` parks on
+  `pending: VecDeque` with the cap-21/shed-oldest rule; open failure
+  returns the caller's packet (header precedes connect → ICMP-11).
+* `Relay::flush_pending` — the write-source drain; first failure drops
+  the whole queue, a real error kills the flow.
+* `udp_entry::socket_died` — one death path: log, session removal,
+  ICMP-11 quoting the dead socket's stored header. Wired at all three
+  `send_to` sites, the `service()` recv-error arm, and a new per-flow
+  `flush_pending` call in the pump.
+* `send_via_backend` — `dial_udp` Err is now `connectToHost:port:`
+  failure → ICMP-11 + consumed (was `false` → not-supported policy/
+  direct fallback, which only fits "no socket"); `chan.send` Err →
+  flow removed + ICMP-11 quoting the stored opener + tx bytes kept.
+
+Verified (`cargo test`, exit 0): `udp` 132/132 (4 new — oversized-send
+death, drain death, dial death, write death), `tunnel::` 165/165,
+`icmp` 17/17, `cargo fmt --check` clean.
 
 Exit code: 0

@@ -18,10 +18,34 @@
 
 use crate::udp::Destination;
 use crate::udp_packet::udp_header_length;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::net::UdpSocket;
+
+/// `pendingPackets` bound — `sendData:` parks a datagram here on EAGAIN,
+/// and a queue already holding `0x15` packets sheds its oldest for the new
+/// one (`removeObjectAtIndex:0` runs before `addObject:`).
+const PENDING_CAP: usize = 0x15;
+
+/// A flow death — `closeWithReason:` and everything that chain drags
+/// behind it: the reason string, and the `udpPacketHeader`
+/// `relaySocketDidClose:` quotes back to the client as a time-exceeded.
+#[derive(Debug)]
+pub struct FlowError {
+    pub message: String,
+    /// The packet the close answers — a live flow's stored opening
+    /// datagram, or the datagram that tried to open it when the open
+    /// itself is what failed (`sendPacket:` runs `setUdpPacketHeader:`
+    /// before `connectToHost:port:`, so the header exists for
+    /// `relaySocketDidClose:` either way).
+    pub packet: Vec<u8>,
+    /// Whether `writePacket:` ran — its `addUDPOutDataLength:` counts
+    /// transmit bytes before `udpPayload` reaches `sendData:`, so a real
+    /// send error still counted, while a socket that died in `connect`
+    /// (`writePacket:` early-returns on the closed flag) did not.
+    pub attempted: bool,
+}
 
 /// One flow's socket.
 struct Flow {
@@ -34,6 +58,9 @@ struct Flow {
     /// `udpPacketHeader` — the packet that opened the flow, kept so a close that
     /// was not the client's own ICMP can answer it with `rejectPacket:type:1`.
     packet: Vec<u8>,
+    /// `pendingPackets` — datagrams parked on EAGAIN, drained by the write
+    /// source in `sendPendingPackets`.
+    pending: VecDeque<Vec<u8>>,
 }
 
 /// The table of live flows.
@@ -71,17 +98,23 @@ impl Relay {
         payload: &[u8],
         packet: &[u8],
         now: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, FlowError> {
         let key = destination.key();
         let opened = !self.flows.contains_key(&key);
         if opened {
-            let socket =
-                bind_for(&at).map_err(|e| format!("cannot open a UDP flow to {at}: {e}"))?;
-            // Connected, so only the destination's datagrams are ever delivered here.
-            socket
-                .connect(at)
-                .map_err(|e| format!("cannot connect a UDP flow to {at}: {e}"))?;
-            socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let socket = bind_for(&at)
+                .and_then(|socket| {
+                    // Connected, so only the destination's datagrams are ever
+                    // delivered here.
+                    socket.connect(at)?;
+                    socket.set_nonblocking(true)?;
+                    Ok(socket)
+                })
+                .map_err(|e| FlowError {
+                    message: format!("cannot open a UDP flow to {at}: {e}"),
+                    packet: packet.to_vec(),
+                    attempted: false,
+                })?;
             self.flows.insert(
                 key.clone(),
                 Flow {
@@ -90,15 +123,67 @@ impl Relay {
                     at,
                     last_active: now,
                     packet: packet.to_vec(),
+                    pending: VecDeque::new(),
                 },
             );
         }
         let flow = self.flows.get_mut(&key).expect("just inserted");
         flow.last_active = now;
-        flow.socket
-            .send(payload)
-            .map_err(|e| format!("cannot send to {at}: {e}"))?;
-        Ok(opened)
+        match flow.socket.send(payload) {
+            Ok(_) => Ok(opened),
+            // `sendData:`'s errno-35 arm — the datagram parks on
+            // `pendingPackets` for the write source to drain; a full
+            // queue sheds its oldest for the new one.
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if flow.pending.len() >= PENDING_CAP {
+                    flow.pending.pop_front();
+                }
+                flow.pending.push_back(payload.to_vec());
+                Ok(opened)
+            }
+            // Any other send errno is `closeWithReason:` — the socket
+            // dies and the stored header is what the client hears back.
+            Err(e) => {
+                let dead = self.flows.remove(&key).expect("flow");
+                Err(FlowError {
+                    message: format!("cannot send to {at}: {e}"),
+                    packet: dead.packet,
+                    attempted: true,
+                })
+            }
+        }
+    }
+
+    /// `sendPendingPackets` — the write-source drain. Parked datagrams go
+    /// out in order; the method's `removeAllObjects` tail means the first
+    /// failed send throws away whatever is still queued — EAGAIN merely
+    /// re-arms the source over an empty queue, while a real error kills
+    /// the socket (`closeWithReason:`).
+    pub fn flush_pending(&mut self, key: &str) -> Result<(), FlowError> {
+        let Some(flow) = self.flows.get_mut(key) else {
+            return Ok(());
+        };
+        while let Some(payload) = flow.pending.pop_front() {
+            match flow.socket.send(&payload) {
+                Ok(_) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    flow.pending.clear();
+                    return Ok(());
+                }
+                Err(e) => {
+                    flow.pending.clear();
+                    let dead = self.flows.remove(key).expect("flow");
+                    return Err(FlowError {
+                        message: format!("cannot send to {}: {e}", dead.at),
+                        packet: dead.packet,
+                        // The parked datagrams were counted when `sendData:`
+                        // queued them; the drain does not count again.
+                        attempted: false,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Read one datagram for a flow.
@@ -358,6 +443,67 @@ mod tests {
             .recv_from("nobody:1:2", &mut buf, 0)
             .expect("no flow")
             .is_none());
+        drop(relay);
+        let _ = handle.join();
+    }
+
+    /// `sendData:`'s error arm — a send that fails for real (an oversized
+    /// datagram deterministically draws EMSGSIZE) kills the socket, and the
+    /// death carries the flow's stored opening packet for the client to be
+    /// answered with. A datagram beyond the wire's limit never reaches
+    /// `sendData:` in production, but it is the one send failure a test can
+    /// ask the kernel for on demand.
+    #[test]
+    fn a_send_error_kills_the_flow_and_returns_its_packet() {
+        let (server, handle) = echo(1);
+        let mut relay = Relay::new(30);
+        let d = dest("127.0.0.1", server.port(), 40000);
+        let key = d.key();
+        relay
+            .send_to(d.clone(), server, b"first", b"opening-packet", 0)
+            .expect("send");
+
+        let err = relay
+            .send_to(d, server, &vec![0u8; 70000], b"second-packet", 1)
+            .expect_err("the oversized send fails");
+        assert!(
+            err.attempted,
+            "writePacket: ran — the bytes were counted before sendData:"
+        );
+        assert_eq!(
+            err.packet, b"opening-packet",
+            "udpPacketHeader is the *opening* datagram, not this one"
+        );
+        assert!(relay.is_empty(), "closeWithReason: dropped the flow");
+        assert!(relay.poll_socket(&key).is_none());
+
+        drop(relay);
+        let _ = handle.join();
+    }
+
+    /// `sendPendingPackets`' `removeAllObjects` tail — a drain that hits a
+    /// real send error drops everything still parked and kills the socket.
+    #[test]
+    fn a_failed_drain_drops_the_queue_and_the_flow() {
+        let (server, handle) = echo(1);
+        let mut relay = Relay::new(30);
+        let d = dest("127.0.0.1", server.port(), 40000);
+        let key = d.key();
+        relay
+            .send_to(d, server, b"first", b"opening-packet", 0)
+            .expect("send");
+        {
+            let flow = relay.flows.get_mut(&key).expect("flow");
+            flow.pending.push_back(b"parked".to_vec());
+            flow.pending.push_back(vec![0u8; 70000]);
+        }
+
+        let err = relay
+            .flush_pending(&key)
+            .expect_err("the oversized parked packet fails the drain");
+        assert_eq!(err.packet, b"opening-packet");
+        assert!(relay.is_empty(), "the socket died on the drain error");
+
         drop(relay);
         let _ = handle.join();
     }

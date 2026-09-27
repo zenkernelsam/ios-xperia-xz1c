@@ -29,7 +29,7 @@ use crate::icmp::{self, Icmp};
 use crate::net::Claim;
 use crate::udp::{self, Action, Destination, PortFilter, RejectCache, Sessions};
 use crate::udp_packet;
-use crate::udp_relay::Relay;
+use crate::udp_relay::{FlowError, Relay};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -409,7 +409,15 @@ impl Entry {
                         .expect("stats")
                         .note_direct_out(payload.len() as u64, false);
                 }
-                Err(e) => self.refuse(e),
+                Err(e) => {
+                    if e.attempted {
+                        self.stats
+                            .lock()
+                            .expect("stats")
+                            .note_direct_out(payload.len() as u64, false);
+                    }
+                    self.socket_died(&key, e);
+                }
             }
             return;
         }
@@ -586,7 +594,32 @@ impl Entry {
                     self.evict_over_cap();
                 }
             }
-            Err(e) => self.refuse(e),
+            Err(e) => {
+                // `writePacket:` counts the bytes before `sendData:` runs —
+                // a real send error counted, a socket that died connecting
+                // (`writePacket:` early-returns on the closed flag) did not.
+                if e.attempted {
+                    self.stats
+                        .lock()
+                        .expect("stats")
+                        .note_direct_out(payload.len() as u64, false);
+                }
+                let key = dest.key();
+                self.socket_died(&key, e);
+            }
+        }
+    }
+
+    /// `relaySocketDidClose:` for a socket that killed itself — on a
+    /// send/connect error, or on a `sendPendingPackets` drain that failed.
+    /// The tables already dropped it; the session entry goes with it, and
+    /// the client is answered with the time-exceeded quoting the packet
+    /// the close kept (`udpPacketHeader`).
+    fn socket_died(&mut self, key: &str, e: FlowError) {
+        self.refuse(e.message);
+        self.sessions.remove(key);
+        if let Some(answer) = icmp::reject(&e.packet, true) {
+            self.out.push(answer);
         }
     }
 
@@ -613,7 +646,16 @@ impl Entry {
                     self.evict_over_cap();
                 }
             }
-            Err(e) => self.refuse(e),
+            Err(e) => {
+                if e.attempted {
+                    self.stats
+                        .lock()
+                        .expect("stats")
+                        .note_direct_out(payload.len() as u64, false);
+                }
+                let key = dest.key();
+                self.socket_died(&key, e);
+            }
         }
     }
 
@@ -658,12 +700,26 @@ impl Entry {
                         },
                     );
                 }
-                Err(_) => return false,
+                Err(e) => {
+                    // `connectToHost:port:` failing on the fresh relay socket —
+                    // `setUdpPacketHeader:` already ran in `sendPacket:`, so
+                    // `relaySocketDidClose:` answers the client a
+                    // time-exceeded. The `false` arm above is for *no* socket
+                    // (the not-supported policy); this socket existed and died.
+                    self.refuse(format!("cannot dial a UDP flow to {key}: {e}"));
+                    if let Some(answer) = icmp::reject(packet, true) {
+                        self.out.push(answer);
+                    }
+                    return true;
+                }
             }
         }
-        let flow = self.proxy_flows.get_mut(&key).expect("just inserted");
-        flow.last_active = now;
-        match flow.chan.send(payload) {
+        let send = {
+            let flow = self.proxy_flows.get_mut(&key).expect("just inserted");
+            flow.last_active = now;
+            flow.chan.send(payload)
+        };
+        match send {
             Ok(()) => {
                 self.sessions.touch(dest, now);
                 self.stats
@@ -671,7 +727,26 @@ impl Entry {
                     .expect("stats")
                     .note_proxy_out(payload.len() as u64, new_flow);
             }
-            Err(e) => self.refuse(format!("cannot send to {key}: {e}")),
+            Err(e) => {
+                // `writePayload:` failure — `closeWithReason:` on the relay
+                // socket: the flow dies and its stored `udpPacketHeader`
+                // (the *opening* datagram, not this one) is quoted back as
+                // a time-exceeded. `writePacket:` already counted the bytes.
+                self.refuse(format!("cannot send to {key}: {e}"));
+                self.stats
+                    .lock()
+                    .expect("stats")
+                    .note_proxy_out(payload.len() as u64, new_flow);
+                let dead = self
+                    .proxy_flows
+                    .remove(&key)
+                    .map(|f| f.packet)
+                    .unwrap_or_else(|| packet.to_vec());
+                self.sessions.remove(&key);
+                if let Some(answer) = icmp::reject(&dead, true) {
+                    self.out.push(answer);
+                }
+            }
         }
         if new_flow {
             // The cap check runs after the payload goes out — `sendPacket:`
@@ -795,6 +870,14 @@ impl Entry {
         let mut worked = false;
         let mut buf = [0u8; 2048];
         for key in self.relay.keys() {
+            // `sendPendingPackets` — the write-source drain: parked
+            // datagrams go out first, and a drain that fails kills the
+            // socket the way `closeWithReason:` does.
+            if let Err(e) = self.relay.flush_pending(&key) {
+                self.socket_died(&key, e);
+                worked = true;
+                continue;
+            }
             // `relaySocket:didReceiveData:` — the socket's `udpPacketHeader`
             // patches the payload into the complete packet the client gets.
             let Some(header) = self.relay.header_of(&key) else {
@@ -811,14 +894,21 @@ impl Entry {
                     }
                     Ok(None) => break,
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
+                    Err(e) => {
                         // `relaySocketDidClose:` — a connected socket's error is the
                         // remote ICMP; the socket closes and the client hears a
                         // time-exceeded quoting its own opening datagram.
                         if let Some(packet) = self.relay.remove(&key) {
-                            if let Some(answer) = icmp::reject(&packet, true) {
-                                self.out.push(answer);
-                            }
+                            self.socket_died(
+                                &key,
+                                FlowError {
+                                    message: format!("recv error => {e}"),
+                                    packet,
+                                    // The bytes were counted when the
+                                    // original `sendData:` ran.
+                                    attempted: false,
+                                },
+                            );
                         }
                         break;
                     }
@@ -2088,6 +2178,122 @@ mod tests {
         let replies = e.take_replies();
         assert_eq!(replies.len(), 1, "the client hears the flow ended");
         assert_eq!((replies[0][20], replies[0][21]), (11, 0));
+    }
+
+    /// `connectToHost:port:` failing on the fresh relay socket is
+    /// `closeWithReason:` → `relaySocketDidClose:` — `setUdpPacketHeader:`
+    /// already ran, so the client is answered a time-exceeded and the
+    /// datagram is consumed (no not-supported fallback to a direct send).
+    #[test]
+    fn a_failed_backend_dial_answers_the_client_and_stays_dead() {
+        struct DialRefuser;
+        impl crate::backend::Backend for DialRefuser {
+            fn name(&self) -> &str {
+                "dial-refuser"
+            }
+            fn dial(&self, _target: &str) -> io::Result<Box<dyn crate::io_util::Stream>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "udp only"))
+            }
+            fn udp_capable(&self) -> bool {
+                true
+            }
+            fn dial_udp(
+                &self,
+                _host: &str,
+                _port: u16,
+                _atyp: u8,
+                _quic_matched: bool,
+            ) -> io::Result<Box<dyn crate::backend::Datagrams>> {
+                Err(io::Error::new(io::ErrorKind::ConnectionRefused, "no dial"))
+            }
+        }
+
+        let mut e = entry();
+        let rules = crate::rules::load("IP-CIDR,9.9.9.9/32,PROXY\nFINAL,DIRECT").expect("rules");
+        e.set_rules(
+            Some(Arc::new(rules)),
+            Some(Arc::new(DialRefuser) as Arc<dyn crate::backend::Backend>),
+        );
+
+        assert!(e.claim(&from_client(
+            "9.9.9.9".parse().expect("an address"),
+            443,
+            b"ping"
+        )));
+        let replies = e.take_replies();
+        assert_eq!(
+            replies.len(),
+            1,
+            "the dead socket answers its opening packet"
+        );
+        assert_eq!((replies[0][20], replies[0][21]), (11, 0));
+        assert!(
+            e.proxy_flows.is_empty() && e.flows() == 0,
+            "the datagram was consumed by the dead socket — no direct fallback"
+        );
+        assert!(
+            e.refusals().iter().any(|r| r.contains("cannot dial")),
+            "the death is logged: {:?}",
+            e.refusals()
+        );
+    }
+
+    /// `writePayload:` on a backend channel failing is `closeWithReason:` —
+    /// the flow dies, its stored `udpPacketHeader` is what the client is
+    /// quoted, and the transmit bytes `writePacket:` already counted stay
+    /// counted.
+    #[test]
+    fn a_failed_backend_send_kills_the_flow() {
+        struct DeadSend;
+        impl crate::backend::Datagrams for DeadSend {
+            fn send(&mut self, _data: &[u8]) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::ConnectionReset, "gone"))
+            }
+            fn recv(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "nothing"))
+            }
+        }
+        struct DeadSendBackend;
+        impl crate::backend::Backend for DeadSendBackend {
+            fn name(&self) -> &str {
+                "dead-send"
+            }
+            fn dial(&self, _target: &str) -> io::Result<Box<dyn crate::io_util::Stream>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "udp only"))
+            }
+            fn udp_capable(&self) -> bool {
+                true
+            }
+            fn dial_udp(
+                &self,
+                _host: &str,
+                _port: u16,
+                _atyp: u8,
+                _quic_matched: bool,
+            ) -> io::Result<Box<dyn crate::backend::Datagrams>> {
+                Ok(Box::new(DeadSend))
+            }
+        }
+
+        let mut e = entry();
+        let dst: Ipv4Addr = "9.9.9.9".parse().expect("an address");
+        let packet = from_client(dst, 443, b"ping");
+        let rules = crate::rules::load("IP-CIDR,9.9.9.9/32,PROXY\nFINAL,DIRECT").expect("rules");
+        e.set_rules(
+            Some(Arc::new(rules)),
+            Some(Arc::new(DeadSendBackend) as Arc<dyn crate::backend::Backend>),
+        );
+
+        assert!(e.claim(&packet));
+        assert!(e.proxy_flows.is_empty(), "the dead channel closed");
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!((replies[0][20], replies[0][21]), (11, 0));
+        assert_eq!(
+            &replies[0][28..48],
+            &packet[..20],
+            "the time-exceeded quotes the stored udpPacketHeader"
+        );
     }
 
     /// `closeSocketForKey:timeout:0` — a flow the client's own ICMP named is
