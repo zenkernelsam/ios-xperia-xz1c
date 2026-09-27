@@ -456,7 +456,7 @@ pub fn rand_between(lo: u64, hi: u64) -> u64 {
 /// rule. With no rules configured the default is sizes [111..=1111,
 /// 0..=3333] and a single gap (74% chance of 0..=111, else 0).
 pub fn create_padding(ctx: &EncCtx) -> (Vec<u64>, Vec<u64>) {
-    let mut roll = |rules: &[PadRule]| -> Vec<u64> {
+    let roll = |rules: &[PadRule]| -> Vec<u64> {
         rules
             .iter()
             .map(|r| {
@@ -492,11 +492,11 @@ pub struct CtrMask {
 impl CtrMask {
     pub fn new(seed: &[u8], iv: &[u8; 16]) -> Self {
         let key = derive_key("VLESS", seed, 32);
-        use ctr::cipher::{KeyIvInit, StreamCipher};
+        use ctr::cipher::KeyIvInit;
         CtrMask {
             cipher: ctr::Ctr128BE::<aes::Aes256>::new(
-                aes::cipher::Key::<ctr::Ctr128BE<aes::Aes256>>::from_slice(&key),
-                aes::cipher::Iv::<ctr::Ctr128BE<aes::Aes256>>::from_slice(iv),
+                (&key[..]).try_into().unwrap(),
+                (&iv[..]).try_into().unwrap(),
             ),
         }
     }
@@ -574,5 +574,173 @@ mod mask_tests {
         // Distinct seeds diverge.
         let mut c = CtrMask::new(b"other", &iv);
         assert_ne!(c.xor_copy(&orig), masked);
+    }
+}
+
+/// ML-KEM-768 field sizes per FIPS-203 — matching the binary's fixed
+/// buffers (ek 1184, dk 2400, ct 1088, ss 32) and BoringSSL's
+/// `MLKEM768_generate_key`/`encapsulate`/`decapsulate` surface.
+pub const MLKEM_EK_LEN: usize = 1184;
+pub const MLKEM_DK_LEN: usize = 2400;
+pub const MLKEM_CT_LEN: usize = 1088;
+pub const MLKEM_SS_LEN: usize = 32;
+pub const X25519_BYTES: usize = 32;
+
+type Dk = ml_kem::kem::DecapsulationKey<ml_kem::MlKem768Params>;
+type Ek = ml_kem::kem::EncapsulationKey<ml_kem::MlKem768Params>;
+
+fn rand32() -> [u8; 32] {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).expect("getrandom");
+    b
+}
+
+/// `MLKEM768_generate_key`: returns (encapsulation key 1184B,
+/// decapsulation key 2400B). The binary draws 64 fresh bytes and calls
+/// `mlkem_keygen_internal` — equivalent to deterministic keygen over
+/// (d, z) halves of a random 64B seed.
+pub fn mlkem768_keygen() -> ([u8; MLKEM_EK_LEN], [u8; MLKEM_DK_LEN]) {
+    let mut dz = [0u8; 64];
+    getrandom::fill(&mut dz).expect("getrandom");
+    let d = ml_kem::B32::try_from(&dz[..32]).unwrap();
+    let z = ml_kem::B32::try_from(&dz[32..]).unwrap();
+    let (dk, ek) = <ml_kem::MlKem768 as ml_kem::KemCore>::generate_deterministic(&d, &z);
+    use ml_kem::EncodedSizeUser;
+    let mut ek_out = [0u8; MLKEM_EK_LEN];
+    let mut dk_out = [0u8; MLKEM_DK_LEN];
+    ek_out.copy_from_slice(ek.as_bytes().as_slice());
+    dk_out.copy_from_slice(dk.as_bytes().as_slice());
+    (ek_out, dk_out)
+}
+
+/// `MLKEM768_encapsulate(ct, ss, ek)`: encapsulates to a peer's 1184B
+/// encapsulation key, yielding (1088B ciphertext, 32B shared secret).
+pub fn mlkem768_encaps(ek_bytes: &[u8]) -> Option<([u8; MLKEM_CT_LEN], [u8; MLKEM_SS_LEN])> {
+    use ml_kem::{EncapsulateDeterministic, EncodedSizeUser};
+    if ek_bytes.len() != MLKEM_EK_LEN {
+        return None;
+    }
+    let ek = Ek::from_bytes(&ml_kem::Encoded::<Ek>::try_from(ek_bytes).unwrap());
+    let m = ml_kem::B32::from(rand32());
+    let (ct, ss) = ek.encapsulate_deterministic(&m).ok()?;
+    let mut ct_out = [0u8; MLKEM_CT_LEN];
+    let mut ss_out = [0u8; MLKEM_SS_LEN];
+    ct_out.copy_from_slice(ct.as_slice());
+    ss_out.copy_from_slice(ss.as_slice());
+    Some((ct_out, ss_out))
+}
+
+/// `MLKEM768_decapsulate(ss, ct, dk)`: implicit-rejection decapsulation.
+pub fn mlkem768_decaps(dk_bytes: &[u8], ct_bytes: &[u8]) -> Option<[u8; MLKEM_SS_LEN]> {
+    use ml_kem::EncodedSizeUser;
+    if dk_bytes.len() != MLKEM_DK_LEN || ct_bytes.len() != MLKEM_CT_LEN {
+        return None;
+    }
+    let dk = Dk::from_bytes(&ml_kem::Encoded::<Dk>::try_from(dk_bytes).unwrap());
+    let ct = ml_kem::Ciphertext::<ml_kem::MlKem768>::try_from(ct_bytes).unwrap();
+    let ss = <Dk as ml_kem::kem::Decapsulate<_, _>>::decapsulate(&dk, &ct).ok()?;
+    let mut out = [0u8; MLKEM_SS_LEN];
+    out.copy_from_slice(ss.as_slice());
+    Some(out)
+}
+
+/// `X25519_keypair(out_public, out_private)`.
+pub fn x25519_keypair() -> ([u8; X25519_BYTES], [u8; X25519_BYTES]) {
+    let secret = x25519_dalek::StaticSecret::from(rand32());
+    let public = x25519_dalek::PublicKey::from(&secret);
+    (*public.as_bytes(), secret.to_bytes())
+}
+
+/// `X25519(out, private, peer_public)` — returns None on the low-order
+/// (all-zero) shared secret, matching the binary's failure path.
+pub fn x25519(
+    private: &[u8; X25519_BYTES],
+    peer: &[u8; X25519_BYTES],
+) -> Option<[u8; X25519_BYTES]> {
+    let secret = x25519_dalek::StaticSecret::from(*private);
+    let peer = x25519_dalek::PublicKey::from(*peer);
+    let shared = secret.diffie_hellman(&peer);
+    // Low-order points fold to the all-zero secret — BoringSSL fails here.
+    if shared.as_bytes().iter().all(|b| *b == 0) {
+        return None;
+    }
+    Some(*shared.as_bytes())
+}
+
+#[cfg(test)]
+mod kem_tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let s = s.trim();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    fn hexenc(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{:02x}", x)).collect()
+    }
+
+    #[test]
+    fn mlkem768_keygen_matches_acvp() {
+        // NIST ACVP ML-KEM-keyGen-FIPS203 internalProjection tcId 26.
+        let f: Vec<&str> = include_str!("testdata/mlkem768_keygen.hex")
+            .lines()
+            .collect();
+        let d = ml_kem::B32::try_from(unhex(f[0]).as_slice()).unwrap();
+        let z = ml_kem::B32::try_from(unhex(f[1]).as_slice()).unwrap();
+        let (dk, ek) = <ml_kem::MlKem768 as ml_kem::KemCore>::generate_deterministic(&d, &z);
+        use ml_kem::EncodedSizeUser;
+        assert_eq!(ek.as_bytes().as_slice(), &unhex(f[2])[..]);
+        assert_eq!(dk.as_bytes().as_slice(), &unhex(f[3])[..]);
+    }
+
+    #[test]
+    fn mlkem768_encaps_decaps_matches_acvp() {
+        // NIST ACVP ML-KEM-encapDecap-FIPS203 encapsulation vector.
+        let f: Vec<&str> = include_str!("testdata/mlkem768_encaps.hex")
+            .lines()
+            .collect();
+        let m = ml_kem::B32::try_from(unhex(f[0]).as_slice()).unwrap();
+        let ek = Ek::from_bytes(&ml_kem::Encoded::<Ek>::try_from(unhex(f[1]).as_slice()).unwrap());
+        use ml_kem::{EncapsulateDeterministic, EncodedSizeUser};
+        let (ct, ss) = ek.encapsulate_deterministic(&m).unwrap();
+        assert_eq!(ct.as_slice(), &unhex(f[2])[..]);
+        assert_eq!(ss.as_slice(), &unhex(f[3])[..]);
+
+        // The public wrappers round-trip a fresh pair end-to-end.
+        let (ek_b, dk_b) = mlkem768_keygen();
+        let (ct_b, ss_b) = mlkem768_encaps(&ek_b).unwrap();
+        assert_eq!(mlkem768_decaps(&dk_b, &ct_b).unwrap(), ss_b);
+        // Implicit rejection: a corrupted ct still decapsulates but to a
+        // different secret (FIPS-203 implicit rejection, no error).
+        let mut bad = ct_b;
+        bad[0] ^= 1;
+        assert_ne!(mlkem768_decaps(&dk_b, &bad).unwrap(), ss_b);
+        // Wrong-size inputs are refused.
+        assert!(mlkem768_encaps(&ek_b[..100]).is_none());
+        assert!(mlkem768_decaps(&dk_b[..100], &ct_b).is_none());
+    }
+
+    #[test]
+    fn x25519_matches_rfc7748() {
+        // RFC 7748 §5.2: Alice scalar × Bob public → shared secret.
+        let priv_ = <[u8; 32]>::try_from(
+            unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a").as_slice(),
+        )
+        .unwrap();
+        let peer = <[u8; 32]>::try_from(
+            unhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f").as_slice(),
+        )
+        .unwrap();
+        let ss = x25519(&priv_, &peer).unwrap();
+        assert_eq!(
+            hexenc(&ss),
+            "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+        );
+        // Low-order public key (all zero) must fail like BoringSSL.
+        assert!(x25519(&priv_, &[0u8; 32]).is_none());
     }
 }
