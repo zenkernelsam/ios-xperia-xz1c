@@ -42,7 +42,7 @@ pub mod method {
     pub const LEA_256_GCM: u8 = 0x2D;
     /// `rabbit128-poly1305`.
     pub const RABBIT128_POLY1305: u8 = 0x2E;
-    /// `deoxys-ii-256`.
+    /// `deoxys-ii-256-128`.
     pub const DEOXYS_II_256: u8 = 0x2F;
     /// Shadowsocks `none`: the identity transform.
     pub const NONE: u8 = 0x00;
@@ -565,7 +565,7 @@ pub static TABLE: &[Row] = &[
     (method::LEA_192_GCM, "lea-192-gcm", lea_gcm_new),
     (method::LEA_256_GCM, "lea-256-gcm", lea_gcm_new),
     (method::RABBIT128_POLY1305, "rabbit128-poly1305", rabbit_new),
-    (method::DEOXYS_II_256, "deoxys-ii-256", deoxys_new),
+    (method::DEOXYS_II_256, "deoxys-ii-256-128", deoxys_new),
 ];
 
 /// The key (and therefore salt) length a Shadowsocks method uses.
@@ -583,7 +583,7 @@ pub fn key_len_for(method: &str) -> Option<usize> {
         "lea-192-gcm" => Some(24),
         "lea-256-gcm" => Some(32),
         "rabbit128-poly1305" => Some(16),
-        "deoxys-ii-256" | "deoxys-ii-256-128" => Some(32),
+        "deoxys-ii-256-128" => Some(32),
         _ => None,
     }
 }
