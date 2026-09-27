@@ -144,8 +144,11 @@ impl Lin {
             self.len -= n;
         }
     }
-    fn reclaim(&mut self) {
-        if self.len == 0 && self.b.len() > 4096 {
+    /// `free` arm of `reclaim_memory`/`CBFD4`/`CCF1C` — the buffer
+    /// leaves only once it is fully drained; the caller applies the
+    /// capacity/compact gate for its own path.
+    fn free_if_empty(&mut self) {
+        if self.len == 0 && !self.b.is_empty() {
             self.b = Vec::new();
             self.head = 0;
         }
@@ -223,8 +226,8 @@ impl Ring {
             self.len -= n;
         }
     }
-    fn reclaim(&mut self) {
-        if self.len == 0 && self.b.len() > 4096 {
+    fn free_if_empty(&mut self) {
+        if self.len == 0 && !self.b.is_empty() {
             self.b = Vec::new();
             self.head = 0;
         }
@@ -497,7 +500,7 @@ impl VlessStream {
     pub fn set_compact_memory(&mut self, on: bool) {
         self.flags = self.flags & !F_COMPACT | if on { F_COMPACT } else { 0 };
         if on {
-            self.reclaim_memory();
+            self.lazy_reclaim();
         }
     }
 
@@ -685,8 +688,9 @@ impl VlessStream {
             }
         };
         if v8 >= 1 && self.flush_engine() >= 0 {
+            // LABEL_80 — CBFD4 is gated on `+41 & 0x20` (compact) here.
             if self.flags & F_COMPACT != 0 {
-                self.reclaim_memory();
+                self.lazy_reclaim();
             }
             pt.len() as i64
         } else {
@@ -720,7 +724,7 @@ impl VlessStream {
     fn write_vision(&mut self, pt: &[u8]) -> i64 {
         let mut v10 = 0usize;
         if pt.is_empty() {
-            self.reclaim_memory();
+            self.lazy_reclaim();
             return 0;
         }
         while self.vision.is_some() {
@@ -802,7 +806,7 @@ impl VlessStream {
         if self.vision.is_none() {
             self.err = (ERR_STATE as i32, 0);
         }
-        self.reclaim_memory();
+        self.lazy_reclaim();
         if v10 == 0 {
             -1
         } else {
@@ -1036,8 +1040,8 @@ impl VlessStream {
 
     /// Read-side settle (`CCF1C` + `CFA4` + `CD064`).
     fn direct_read_settle(&mut self) {
-        self.pt_out.reclaim();
-        self.in_pend.reclaim();
+        self.pt_out.free_if_empty();
+        self.in_pend.free_if_empty();
         if self.vision_in.is_empty() {
             self.vision_in = Vec::new();
         }
@@ -1049,7 +1053,7 @@ impl VlessStream {
     fn direct_write_settle(&mut self) {
         if self.ring.len == 0 && !self.ring.b.is_empty() {
             self.ring.b = Vec::new();
-            self.flags &= !F_DIRECT_CT;
+            self.flags &= !F_RING_KIND;
         }
         self.maybe_free_stack();
         self.free_vision();
@@ -1097,8 +1101,12 @@ impl VlessStream {
     /// `VLESS_STREAM_consume_plaintext` — advance +104 by `n`, then run
     /// reclaim (CBFD4 is called unconditionally by the binary here).
     pub fn consume_plaintext(&mut self, n: usize) {
+        // a2 == 0 returns early in the binary — CBFD4 never runs.
+        if n == 0 {
+            return;
+        }
         self.pt_out.advance(n);
-        self.reclaim_memory();
+        self.lazy_reclaim();
     }
 
     /// `VLESS_STREAM_get_ciphertext` — ring contents first (linearized),
@@ -1121,20 +1129,18 @@ impl VlessStream {
     /// `VLESS_STREAM_consume_ciphertext` — ring advance, or drop from
     /// the wbio in manual mode.
     pub fn consume_ciphertext(&mut self, n: usize) {
-        if n == 0 {
-            return;
-        }
-        if self.ring.len > 0 {
+        if n != 0 && self.ring.len > 0 {
             self.ring.advance(n);
             if self.ring.len == 0 {
                 self.flags &= !F_RING_KIND;
             }
-        } else if self.manual_drain() {
+        } else if n != 0 && self.manual_drain() {
             if let Some(e) = self.enc.as_mut() {
                 let n = n.min(e.wbio.len());
                 e.wbio.drain(..n);
             }
         }
+        self.lazy_reclaim();
     }
 
     /// `VLESS_STREAM_consume_buf(a3)` — drain by length: a3 != 0 →
@@ -1173,14 +1179,64 @@ impl VlessStream {
         error_string(self.err.0 as i64)
     }
 
-    /// `reclaim_memory` — free buffers that are empty (compact arm) and
-    /// any that outgrew their usefulness under the direct flags.
+    /// `VLESS_STREAM_reclaim_memory(1)` — the aggressive arm: every
+    /// drained buffer is freed outright (no capacity gate), and the
+    /// ring free clears the manual-drain bit like the binary's
+    /// `~0x4000` update. External memory-pressure callers use this.
     pub fn reclaim_memory(&mut self) {
+        self.pt_out.free_if_empty();
+        if self.vision_in.is_empty() {
+            self.vision_in = Vec::new();
+        }
+        self.in_pend.free_if_empty();
+        if self.ring.len == 0 {
+            self.ring.free_if_empty();
+            self.flags &= !F_RING_KIND;
+        }
+    }
+
+    /// `sub_1004CBFD4` — the lazy reclaim invoked unconditionally from
+    /// `write`, `write_handshake`, `consume_ciphertext`, and
+    /// `consume_plaintext`. In compact mode every drained buffer goes;
+    /// otherwise a buffer leaves only when it is empty *and* oversized
+    /// (or the matching direct-latch/sink condition holds). The shared
+    /// tail retires a fully-passthrough vision object and sets bit 4.
+    fn lazy_reclaim(&mut self) {
         let compact = self.flags & F_COMPACT != 0;
-        if compact {
-            self.pt_out.reclaim();
-            self.in_pend.reclaim();
-            self.ring.reclaim();
+        // v3: `+40 & 0x28` or `vision.is_direct_read` — lets the +80
+        // scratch and +152 pend buffers leave early during the
+        // read-side transition.
+        let dir_rd =
+            self.flags & 0x28 != 0 || self.vision.as_ref().map_or(false, |v| v.is_direct_read());
+        // +104 pt_out: empty && (compact || cap > 0x1000)
+        if compact || self.pt_out.b.len() > 0x1000 {
+            self.pt_out.free_if_empty();
+        }
+        // +80 vision scratch: empty && (compact || v3 || cap >= 0x401)
+        if self.vision_in.is_empty() && (compact || dir_rd || self.vision_in.capacity() >= 0x401) {
+            self.vision_in = Vec::new();
+        }
+        // +152 in_pend: empty && (compact || v3 || cap > 0x1000)
+        if compact || dir_rd || self.in_pend.b.len() > 0x1000 {
+            self.in_pend.free_if_empty();
+        }
+        // +184 ring: empty && (compact || a1[8] sink || cap > 0x1000);
+        // freeing clears the manual-drain flag.
+        if self.ring.len == 0 && (compact || self.sink.is_some() || self.ring.b.len() > 0x1000) {
+            self.ring.free_if_empty();
+            self.flags &= !F_RING_KIND;
+        }
+        // LABEL_55 — both directions passthrough and every buffer
+        // drained: retire the vision object, latch bit 4.
+        if self.vision.as_ref().map_or(false, |v| {
+            v.is_read_passthrough() && v.is_write_passthrough()
+        }) && self.vision_in.is_empty()
+            && self.pt_out.len == 0
+            && self.ring.len == 0
+            && !self.transport_pending()
+        {
+            self.vision = None;
+            self.flags |= F_VISION_RETIRED;
         }
     }
 
