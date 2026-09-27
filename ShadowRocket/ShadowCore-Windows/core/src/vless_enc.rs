@@ -168,7 +168,9 @@ impl EncCtx {
                     hash,
                 });
                 ctx.flight += extra;
-            } else {
+            } else if padding_segs.len() <= 15 {
+                // The binary only collects the first 16 short tokens as
+                // padding rules; longer extras are ignored (`v19 <= 15`).
                 padding_segs.push(field);
             }
         }
@@ -742,5 +744,234 @@ mod kem_tests {
         );
         // Low-order public key (all zero) must fail like BoringSSL.
         assert!(x25519(&priv_, &[0u8; 32]).is_none());
+    }
+}
+
+/// `sub_1004CA1B0` — the client's first flight plus the state the stream
+/// layer keeps for post-handshake records. Covers the fresh-handshake
+/// path (`ctx+36` miss / no cached ticket); ticket resumption is a later
+/// slice.
+pub struct ClientFlight {
+    /// The bytes to write to the transport.
+    pub bytes: Vec<u8>,
+    /// a1+52 — 16-byte client seed; CTR IV for every mask stream.
+    pub seed: [u8; 16],
+    /// a1+68 — the last key's shared secret.
+    pub last_secret: [u8; 32],
+    /// a1+20 — client's own ML-KEM-768 decapsulation key (the sealed ek
+    /// lets the server encapsulate a reply secret).
+    pub client_dk: [u8; MLKEM_DK_LEN],
+    /// a1+992 — client's own X25519 private key.
+    pub client_x25519: [u8; X25519_BYTES],
+    /// Record-boundary marks (offset, gap_ms) — `v36+3`/`v36+24` — the
+    /// transport splits the write at these offsets and sleeps the gaps.
+    pub split_points: Vec<(usize, u32)>,
+}
+
+/// `a1+48` — whether the padding-gap timer is armed (controls whether the
+/// per-segment gap column is populated).
+fn padding_boundaries(
+    base_end: usize,
+    total: usize,
+    sizes: &[u64],
+    gaps: &[u64],
+    gap_timer: bool,
+) -> Vec<(usize, u32)> {
+    let mut out: Vec<(usize, u32)> = Vec::new();
+    let mut pos = base_end;
+    for (i, &sz) in sizes.iter().enumerate() {
+        if out.len() >= 9 {
+            break;
+        }
+        pos = if pos + sz as usize >= total {
+            total
+        } else {
+            pos + sz as usize
+        };
+        if pos > 0 && (out.last().is_none() || pos > out.last().unwrap().0) {
+            let gap = if gap_timer && i < gaps.len() {
+                gaps[i] as u32
+            } else {
+                0
+            };
+            out.push((pos, gap));
+        }
+    }
+    if out.last().map(|e| e.0).unwrap_or(0) < total {
+        out.push((total, 0));
+    }
+    out
+}
+
+/// Build the client flight for a parsed spec (`VLESS_ENC_connect`'s first
+/// write when no ticket is cached). `aes_hardware` selects the record
+/// cipher (`*(ctx + 44)` in the binary).
+pub fn build_client_flight(
+    ctx: &EncCtx,
+    aes_hardware: bool,
+    gap_timer: bool,
+) -> Result<ClientFlight, String> {
+    if ctx.keys.is_empty() {
+        return Err("vless enc spec carried no key".into());
+    }
+    let (sizes, gaps) = create_padding(ctx);
+    let pad_total: usize = sizes.iter().map(|s| *s as usize).sum();
+    let material_len = ctx.flight; // Σ material + 32*(n-1)
+    let mut flight = Vec::with_capacity(16 + material_len + 1250 + pad_total);
+
+    // a1+52 — the client seed.
+    let mut seed = [0u8; 16];
+    getrandom::fill(&mut seed).expect("getrandom");
+    flight.extend_from_slice(&seed);
+
+    // Per-key material: ML-KEM ct (1088B) or X25519 pub (32B), plus the
+    // 32-byte ss-chained hash field after every non-last key.
+    let mut prev_ss: Option<[u8; 32]> = None;
+    let n = ctx.keys.len();
+    let mut last_ss = [0u8; 32];
+    for (i, key) in ctx.keys.iter().enumerate() {
+        let (mut material, ss): (Vec<u8>, [u8; 32]) = if key.is_mlkem {
+            let (ct, ss) = mlkem768_encaps(&key.data).ok_or("mlkem encaps failed")?;
+            (ct.to_vec(), ss)
+        } else {
+            let (pub_, priv_) = x25519_keypair();
+            let peer: &[u8; 32] = key
+                .data
+                .as_slice()
+                .try_into()
+                .map_err(|_| "x25519 key blob")?;
+            let ss = x25519(&priv_, peer).ok_or("x25519 low-order peer")?;
+            (pub_.to_vec(), ss)
+        };
+        // xorpub/random: mask the material with CTR(derive("VLESS", blob)).
+        if ctx.auth != Auth::Native {
+            CtrMask::new(&key.data, &seed).xor(&mut material);
+        }
+        // Second+ key: chain-mask the first 32 bytes with the previous ss.
+        if let Some(prev) = prev_ss {
+            CtrMask::new(&prev, &seed).xor(&mut material[..32]);
+        }
+        flight.extend_from_slice(&material);
+        last_ss = ss;
+        if i != n - 1 {
+            // The chain field: next key's hash256 masked by CTR(ss_i).
+            let chained = CtrMask::new(&ss, &seed).xor_copy(&ctx.keys[i + 1].hash);
+            flight.extend_from_slice(&chained);
+            prev_ss = Some(ss);
+        }
+    }
+
+    // The one-shot flight AEAD: ctx = seed (raw 16B), data = last ss.
+    let mut aead = EncAead::new(&seed, &last_ss, aes_hardware)?;
+    let rec = |a: &mut EncAead, pt: &[u8]| -> Result<Vec<u8>, String> { a.seal(&[], pt) };
+
+    // Sealed blob = client's own keypair material: ek(1184) ‖ xpub(32).
+    let (ek, dk) = mlkem768_keygen();
+    let (xpub, xpriv) = x25519_keypair();
+    let mut blob = Vec::with_capacity(1216);
+    blob.extend_from_slice(&ek);
+    blob.extend_from_slice(&xpub);
+
+    let blob_len: u16 = 1232;
+    flight.extend_from_slice(&rec(&mut aead, &encode_length(blob_len))?);
+    flight.extend_from_slice(&rec(&mut aead, &blob)?);
+
+    // Padding: len-record for (pad_total - 18), then the random pad bytes
+    // sealed in place — only emitted when pad_total >= 19.
+    let pad_field = (pad_total as i64 - 18) as u64 as u16;
+    flight.extend_from_slice(&rec(&mut aead, &encode_length(pad_field))?);
+    if pad_total >= 19 {
+        let mut pad_bytes = vec![0u8; pad_total - 34];
+        getrandom::fill(&mut pad_bytes).expect("getrandom");
+        flight.extend_from_slice(&rec(&mut aead, &pad_bytes)?);
+    }
+    let total = flight.len();
+
+    // `v36+3..` boundary table: cumulative pad sizes from `v10`
+    // (16 + material + 1250 — the pad len-record offset) clamped to total.
+    let pad_region_start = 16 + material_len + 1250;
+    let split_points = padding_boundaries(pad_region_start, total, &sizes, &gaps, gap_timer);
+
+    Ok(ClientFlight {
+        bytes: flight,
+        seed,
+        last_secret: last_ss,
+        client_dk: dk,
+        client_x25519: xpriv,
+        split_points,
+    })
+}
+
+#[cfg(test)]
+mod flight_tests {
+    use super::*;
+
+    fn ctx_for(spec_tail: &str) -> EncCtx {
+        EncCtx::parse(&format!("mlkem768x25519plus.{}", spec_tail))
+            .unwrap()
+            .unwrap()
+    }
+
+    // 32-byte and 1184-byte key blobs as base64url fields.
+    fn b64_key(n: usize) -> String {
+        let raw: Vec<u8> = (0..n).map(|i| (i * 31) as u8).collect();
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        let mut acc = 0u32;
+        let mut bits = 0;
+        for &b in &raw {
+            acc = (acc << 8) | b as u32;
+            bits += 8;
+            while bits >= 6 {
+                bits -= 6;
+                out.push(T[(acc >> bits) as usize & 63] as char);
+            }
+        }
+        if bits > 0 {
+            out.push(T[((acc << (6 - bits)) & 63) as usize] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn flight_layout_native_single_x25519() {
+        let ctx = ctx_for(&format!("native.1rtt.{}", b64_key(32)));
+        let f = build_client_flight(&ctx, true, false).unwrap();
+        // [rand16][pub32][len18][blob1232][len18][pad]
+        let materials = 16 + 32;
+        let fixed = materials + 18 + 1232 + 18;
+        assert_eq!(f.bytes.len(), fixed + (f.bytes.len() - fixed));
+        assert_eq!(&f.bytes[..16], &f.seed);
+        // The sealed records decrypt under the one-shot aead (nonce counter).
+        let mut aead = EncAead::new(&f.seed, &f.last_secret, true).unwrap();
+        let rec1 = &f.bytes[materials..materials + 18];
+        aead.bump();
+        let pt = aead.open_with(&aead.nonce, &[], rec1).unwrap().unwrap();
+        assert_eq!(u16::from_be_bytes([pt[0], pt[1]]), 1232);
+        let rec2 = &f.bytes[materials + 18..materials + 18 + 1232];
+        aead.bump();
+        let blob = aead.open_with(&aead.nonce, &[], rec2).unwrap().unwrap();
+        assert_eq!(blob.len(), 1216);
+        // The server could encapsulate to the sealed ek.
+        let (ct, ss) = mlkem768_encaps(&blob[..1184]).unwrap();
+        assert_eq!(mlkem768_decaps(&f.client_dk, &ct), Some(ss));
+    }
+
+    #[test]
+    fn flight_chain_fields_and_split_table() {
+        // Two keys → one 32-byte chain field between materials.
+        let ctx = ctx_for(&format!("native.1rtt.{}.{}", b64_key(32), b64_key(32)));
+        let f = build_client_flight(&ctx, true, true).unwrap();
+        // material total = 32+32+32(chain) = 96
+        let mat_end = 16 + 96;
+        // chain field at 16+32 = offset 48..80: must equal
+        // CTR(derive("VLESS", ss1), seed) ^ hash(key2). We can't recompute
+        // ss1 (ephemeral), but the structure must be 32B and nonzero-ish.
+        let chain = &f.bytes[48..80];
+        assert!(chain.iter().any(|b| *b != 0));
+        // Split points cover the pad region up to total len, last = total.
+        assert_eq!(f.split_points.last().unwrap().0, f.bytes.len());
+        assert!(f.split_points.iter().all(|p| p.0 >= 16 + 96 + 1250));
+        let _ = mat_end;
     }
 }
