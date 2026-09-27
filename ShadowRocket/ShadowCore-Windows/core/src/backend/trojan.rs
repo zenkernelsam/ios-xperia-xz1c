@@ -10,9 +10,11 @@
 //! with `cmd = 0x01` for CONNECT and an ATYP address identical to SOCKS5's, so
 //! F1's `encode_addr` is reused verbatim rather than reimplemented.
 //!
-//! What is here is the framing. A real node speaks it inside TLS, and the TLS
-//! wrap is not wired yet - the handover records that gap rather than implying
-//! the backend works against a live server.
+//! The TLS wrap is wired: `srv.tls` routes the stream through
+//! `tls::connect_over_resolved` (or `shadow_tls_over` first when
+//! configured), then the obfs layer (`websocket`/`httpupgrade`) or a
+//! `SeedStream` seed. Live legs against the Go peer are `#[ignore]`d and
+//! driven by scripts/interop.sh.
 
 use super::{obfs, ws, Backend, Datagrams, Server};
 use crate::io_util::Stream;
