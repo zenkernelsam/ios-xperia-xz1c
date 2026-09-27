@@ -525,8 +525,8 @@ fn lea_gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
 fn rabbit_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
     Ok(Box::new(crate::rabbit::RabbitPoly::new(key)?))
 }
-fn deoxys_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
-    pending("deoxys-ii-256")
+fn deoxys_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    Ok(Box::new(crate::deoxys::DeoxysAead::new(key)?))
 }
 fn internal_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
     pending("internal variant")

@@ -14,6 +14,7 @@ mod chain_proxy;
 mod cipher;
 mod config;
 mod control;
+mod deoxys;
 mod dns;
 mod dns_server;
 mod dns_tunnel;

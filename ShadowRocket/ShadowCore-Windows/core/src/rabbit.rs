@@ -104,13 +104,17 @@ impl Rabbit {
         }
         let g: [u32; 8] = core::array::from_fn(|i| g(self.x[i].wrapping_add(self.c[i])));
         self.x = [
-            g[0].wrapping_add(g[7].rotate_left(16)).wrapping_add(g[6].rotate_left(16)),
+            g[0].wrapping_add(g[7].rotate_left(16))
+                .wrapping_add(g[6].rotate_left(16)),
             g[1].wrapping_add(g[0].rotate_left(8)).wrapping_add(g[7]),
-            g[2].wrapping_add(g[1].rotate_left(16)).wrapping_add(g[0].rotate_left(16)),
+            g[2].wrapping_add(g[1].rotate_left(16))
+                .wrapping_add(g[0].rotate_left(16)),
             g[3].wrapping_add(g[2].rotate_left(8)).wrapping_add(g[1]),
-            g[4].wrapping_add(g[3].rotate_left(16)).wrapping_add(g[2].rotate_left(16)),
+            g[4].wrapping_add(g[3].rotate_left(16))
+                .wrapping_add(g[2].rotate_left(16)),
             g[5].wrapping_add(g[4].rotate_left(8)).wrapping_add(g[3]),
-            g[6].wrapping_add(g[5].rotate_left(16)).wrapping_add(g[4].rotate_left(16)),
+            g[6].wrapping_add(g[5].rotate_left(16))
+                .wrapping_add(g[4].rotate_left(16)),
             g[7].wrapping_add(g[6].rotate_left(8)).wrapping_add(g[5]),
         ];
     }
@@ -253,10 +257,7 @@ mod tests {
         // RFC iv [C3 73 F5 75 C1 26 7E 59] is the big-endian display of the
         // 64-bit IV; the binary (like the reference implementation) reads the
         // nonce bytes little-endian, so the memory image is reversed.
-        let mut r = Rabbit::new(
-            &[0; 16],
-            &[0x59, 0x7E, 0x26, 0xC1, 0x75, 0xF5, 0x73, 0xC3],
-        );
+        let mut r = Rabbit::new(&[0; 16], &[0x59, 0x7E, 0x26, 0xC1, 0x75, 0xF5, 0x73, 0xC3]);
         assert_eq!(r.block(), want("1fcd4eb9580012e2e0dccc9222017d6d"));
     }
 
@@ -265,7 +266,10 @@ mod tests {
         let c = RabbitPoly::new(&[7u8; 16]).unwrap();
         let ct = c.seal_aad(&[1u8; 8], b"ad", b"hello world").unwrap();
         assert_eq!(ct.len(), 11 + 16);
-        assert_eq!(c.open_aad(&[1u8; 8], b"ad", &ct).unwrap().unwrap(), b"hello world");
+        assert_eq!(
+            c.open_aad(&[1u8; 8], b"ad", &ct).unwrap().unwrap(),
+            b"hello world"
+        );
         // Tampered tag rejects.
         let mut bad = ct.clone();
         *bad.last_mut().unwrap() ^= 1;
