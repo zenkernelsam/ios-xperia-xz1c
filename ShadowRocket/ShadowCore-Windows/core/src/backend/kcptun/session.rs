@@ -188,6 +188,7 @@ pub(crate) fn connect(addr: std::net::SocketAddr, cfg: Cfg) -> io::Result<Sessio
 }
 
 /// setsockopt on the dup'd fd (SO_SNDBUF/SO_RCVBUF).
+#[cfg(windows)]
 fn setsock_buf(udp: &UdpSocket, sz: i32) {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
@@ -198,6 +199,27 @@ fn setsock_buf(udp: &UdpSocket, sz: i32) {
         }
     }
 }
+
+/// setsockopt on the dup'd fd (SO_SNDBUF/SO_RCVBUF).
+#[cfg(unix)]
+fn setsock_buf(udp: &UdpSocket, sz: i32) {
+    use std::os::unix::io::AsRawFd;
+    let fd = udp.as_raw_fd();
+    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                &sz as *const i32 as *const libc::c_void,
+                4,
+            );
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn setsock_buf(_udp: &UdpSocket, _sz: i32) {}
 
 impl Inner {
     /// The `ikcp output` cb — wrap one KCP segment in crypt+FEC and hand to
