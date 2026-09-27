@@ -63,6 +63,7 @@ mod udp_packet;
 mod udp_relay;
 mod vless;
 mod vless_enc;
+mod vless_stream;
 mod vmess;
 mod xhttp;
 mod xhttp2;

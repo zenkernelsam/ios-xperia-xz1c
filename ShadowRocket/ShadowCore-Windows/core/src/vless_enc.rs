@@ -1206,7 +1206,7 @@ mod handshake_tests {
     use super::*;
 
     const B64T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    fn b64_key(raw: &[u8]) -> String {
+    pub(crate) fn b64_key(raw: &[u8]) -> String {
         let mut out = String::new();
         let mut acc = 0u32;
         let mut bits = 0;
@@ -1317,30 +1317,30 @@ mod handshake_tests {
 /// persistent stream. A nonce that reaches MAX rotates the AEAD to a key
 /// derived from the raw wire bytes of the record that exhausted it.
 pub struct EncSession {
-    write_aead: EncAead,
+    pub(crate) write_aead: EncAead,
     /// None while the 0-RTT server seed is still arriving (a1+224 unset).
-    read_aead: Option<EncAead>,
-    keymat: [u8; 96],
-    aes_hardware: bool,
-    write_ctr: Option<CtrMask>,
-    read_ctr: Option<CtrMask>,
-    hdr: [u8; 5],
-    hdr_have: usize,
-    expect: i64,
-    ct: Vec<u8>,
-    pending: Vec<u8>,
+    pub(crate) read_aead: Option<EncAead>,
+    pub(crate) keymat: [u8; 96],
+    pub(crate) aes_hardware: bool,
+    pub(crate) write_ctr: Option<CtrMask>,
+    pub(crate) read_ctr: Option<CtrMask>,
+    pub(crate) hdr: [u8; 5],
+    pub(crate) hdr_have: usize,
+    pub(crate) expect: i64,
+    pub(crate) ct: Vec<u8>,
+    pub(crate) pending: Vec<u8>,
     /// 0-RTT only: the 16-byte server seed prefix still unread (a1+1008).
-    seed_left: usize,
-    seed: [u8; 16],
+    pub(crate) seed_left: usize,
+    pub(crate) seed: [u8; 16],
     /// a1+1040 — one header-decode failure already cleared the ticket.
-    alert_once: bool,
+    pub(crate) alert_once: bool,
     /// a1+944 — plaintext drained or stream EOF flag.
-    done: bool,
+    pub(crate) done: bool,
     /// Handshake tail progress on the read side (0-RTT): the raw-seal
     /// ticket record then pad-len + pad records precede stream data.
-    tail_stage: u8,
+    pub(crate) tail_stage: u8,
     /// The 32-byte ticket record's first 16 bytes + expiry (tail stage 0).
-    tail_ticket: Option<([u8; 16], u64)>,
+    pub(crate) tail_ticket: Option<([u8; 16], u64)>,
 }
 
 const REC_CHUNK: usize = 0x2000;
@@ -1603,11 +1603,11 @@ impl EncSession {
 }
 
 #[cfg(test)]
-mod session_tests {
+pub(crate) mod session_tests {
     use super::*;
 
     const B64T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    fn b64_key(raw: &[u8]) -> String {
+    pub(crate) fn b64_key(raw: &[u8]) -> String {
         let mut out = String::new();
         let mut acc = 0u32;
         let mut bits = 0;
@@ -1629,7 +1629,7 @@ mod session_tests {
     /// against the server's private statics, produces the server wire
     /// flight, and returns (server_write_aead, server_read_aead, keymat).
     /// `srv_kms` pairs each spec key: (ek?, dk) or (pub, priv) bytes.
-    fn server_open_flight(
+    pub(crate) fn server_open_flight(
         ctx: &EncCtx,
         flight: &ClientFlight,
         srv_secrets: &[&[u8]],

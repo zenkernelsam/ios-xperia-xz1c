@@ -1,0 +1,1079 @@
+//! The `VLESS_STREAM` object — PacketTunnel's buffer-pump that binds a
+//! `VLESS_ENC` engine to the VLESS head (`_VLESS_STREAM_*` corpus). This
+//! ports the encryption arm: `set_enc_ctx`/`handshake`/`write`/
+//! `feed_network`/`get_plaintext`/`get_ciphertext`/`consume_*` and the
+//! flag + error-pair contract at `a1+40`/`a1+48`/`a1+52`.
+//!
+//! Struct layout decoded from the binary (a1 offsets): +0 vision, +8 enc
+//! ctx, +16 enc engine, +32 ssl, +40 flags, +44/45/46 response-head
+//! parser, +48/+52 error pair, +56 extra plaintext-skip budget, +64/+72
+//! write callback + arg, +104/+112/+120/+128 plaintext out buffer,
+//! +152/+160/+168/+176 pending ciphertext-in, +184/+192/+200/+208
+//! ciphertext out ring, +216/+224 read scratch. The vision and
+//! borrowed-SSL slots are absent in this arm; the flag bits they drive
+//! are still maintained where the binary maintains them.
+
+use crate::vless_enc::{
+    build_client_flight, client_consume_server_flight, ClientFlight, EncCtx, EncSession,
+};
+use std::collections::VecDeque;
+
+// ---------------------------------------------------------------- flags (+40)
+
+/// `set_enable_xtls(1)` — vision arm selected by the caller.
+const F_XTLS: u32 = 0x1;
+/// `set_client(1)` — forwarded to VISION when vision exists.
+const F_CLIENT: u32 = 0x4;
+/// bit 3 — vision/direct-read gate the binary checks before enc reads.
+const F_DIR_RD: u32 = 0x8;
+/// bit 4 — set by `reclaim_memory` when the vision object goes
+/// passthrough and is freed; stays clear here (no vision object).
+const F_VISION_RETIRED: u32 = 0x10;
+/// bit 5 — vision/direct-read arm (paired with bit 3 in `+40 & 0x28`).
+const F_DIR_RD2: u32 = 0x20;
+/// bit 6 — vision/direct-write arm (`+40 & 0x40` before `write`).
+const F_DIR_WR: u32 = 0x40;
+/// bit 8 — `set_vless_enable(1)`: parse the VLESS response head.
+const F_VLESS: u32 = 0x100;
+/// bit 9 — `set_vless_enable(0)` marks "not vless"; the response-head
+/// parser also latches it when the head finishes (0x300 becomes !=0x100).
+const F_NOT_VLESS: u32 = 0x200;
+/// bit 10 — response-head parse error latched (-4 already reported).
+const F_HEAD_ERR: u32 = 0x400;
+/// bit 11 — cleared by `set_enc_ctx` (`&= 0xFFFF77FF` clears 0x8800).
+const F_800: u32 = 0x800;
+/// bit 12 — `set_direct_ciphertext(1)`: `get_ciphertext` drains the
+/// engine's wbio zero-copy instead of the ring (CDFE8's condition).
+const F_DIRECT_CT: u32 = 0x1000;
+/// bit 13 — `set_compact_memory(1)`: `reclaim_memory` runs after writes.
+const F_COMPACT: u32 = 0x2000;
+/// bit 14 — the ring's contents are direct-write-tagged; mixing kinds
+/// into one non-empty ring is the -3 "invalid state" error.
+const F_RING_KIND: u32 = 0x4000;
+/// bit 15 — second bit cleared by `set_enc_ctx`.
+const F_8000: u32 = 0x8000;
+/// bit 16 — `VLESS_ENC_set_enable_padding_gap_timer` source.
+const F_GAP_TIMER: u32 = 0x10000;
+
+const ERR_ARG: i64 = -1;
+const ERR_MEM: i64 = -2;
+const ERR_STATE: i64 = -3;
+const ERR_BAD_RSP: i64 = -4;
+const ERR_VISION: i64 = -5;
+const ERR_ENC: i64 = -6;
+const ERR_TLS: i64 = -7;
+const ERR_SINK: i64 = -8;
+const ERR_WOULD_BLOCK: i64 = -9;
+
+/// `VLESS_STREAM_error_string` — `off_100734E00[a1 + 9]`, -9..=0 mapped,
+/// anything else is "unknown error".
+pub fn error_string(code: i64) -> &'static str {
+    match code {
+        -9 => "would block",
+        -8 => "write callback error",
+        -7 => "tls error",
+        -6 => "enc error",
+        -5 => "vision error",
+        -4 => "invalid vless response",
+        -3 => "invalid state",
+        -2 => "out of memory",
+        -1 => "invalid argument",
+        0 => "no error",
+        _ => "unknown error",
+    }
+}
+
+// ------------------------------------------------------------ buffers
+
+/// `sub_1004CCE10` — ensure capacity: `max(need, grain)` rounded up to a
+/// 1024 boundary; callers pass grain = 4096.
+fn grow_cap(need: usize) -> usize {
+    (need.max(4096) + 1023) & !1023
+}
+
+/// The linear buffers at +104 and +152: `ptr / head / len / cap` —
+/// appends compact by memmove when the head has advanced and the tail
+/// can't hold the new bytes.
+struct Lin {
+    b: Vec<u8>,
+    head: usize,
+    len: usize,
+}
+
+impl Lin {
+    fn new() -> Self {
+        Lin {
+            b: Vec::new(),
+            head: 0,
+            len: 0,
+        }
+    }
+    fn data(&self) -> &[u8] {
+        &self.b[self.head..self.head + self.len]
+    }
+    fn ensure(&mut self, n: usize) {
+        if self.b.len() - (self.head + self.len) < n {
+            if self.head != 0 {
+                self.b.copy_within(self.head..self.head + self.len, 0);
+                self.head = 0;
+            }
+            let need = self.head + self.len + n;
+            if self.b.len() < need {
+                self.b.resize(grow_cap(need), 0);
+            }
+        }
+    }
+    fn append(&mut self, d: &[u8]) {
+        if d.is_empty() {
+            return;
+        }
+        self.ensure(d.len());
+        let w = self.head + self.len;
+        self.b[w..w + d.len()].copy_from_slice(d);
+        self.len += d.len();
+    }
+    fn advance(&mut self, n: usize) {
+        if n >= self.len {
+            self.head = 0;
+            self.len = 0;
+        } else {
+            self.head += n;
+            self.len -= n;
+        }
+    }
+    fn reclaim(&mut self) {
+        if self.len == 0 && self.b.len() > 4096 {
+            self.b = Vec::new();
+            self.head = 0;
+        }
+    }
+}
+
+/// The ciphertext ring at +184/192/200/208. Appends wrap; a read past
+/// `head + len > cap` linearizes into a fresh buffer exactly like
+/// `get_ciphertext` does.
+struct Ring {
+    b: Vec<u8>,
+    head: usize,
+    len: usize,
+}
+
+impl Ring {
+    fn new() -> Self {
+        Ring {
+            b: Vec::new(),
+            head: 0,
+            len: 0,
+        }
+    }
+    fn contiguous(&mut self) -> &[u8] {
+        if self.head + self.len > self.b.len() {
+            // a1[23] realloc: copy ring order into a flat buffer.
+            let first = (self.b.len() - self.head).min(self.len);
+            let mut nb = vec![0u8; self.b.len()];
+            nb[..first].copy_from_slice(&self.b[self.head..self.head + first]);
+            if first < self.len {
+                let rest = self.len - first;
+                nb[first..first + rest].copy_from_slice(&self.b[..rest]);
+            }
+            self.b = nb;
+            self.head = 0;
+        }
+        &self.b[self.head..self.head + self.len]
+    }
+    /// `sub_1004CE6CC` — append `d` with a 1024-grain grow; the head
+    /// contents copy in ring order when a grow happens.
+    fn push(&mut self, d: &[u8]) -> Result<(), ()> {
+        if d.is_empty() {
+            return Ok(());
+        }
+        let need = self.len + d.len();
+        if self.b.len() < need {
+            let cap = grow_cap(need);
+            let mut nb = vec![0u8; cap];
+            let first = (self.b.len().max(self.head) - self.head).min(self.len);
+            if !self.b.is_empty() {
+                nb[..first].copy_from_slice(&self.b[self.head..self.head + first]);
+                if first < self.len {
+                    let rest = self.len - first;
+                    nb[first..first + rest].copy_from_slice(&self.b[..rest]);
+                }
+            }
+            self.b = nb;
+            self.head = 0;
+        }
+        let w = (self.head + self.len) % self.b.len();
+        let first = (self.b.len() - w).min(d.len());
+        self.b[w..w + first].copy_from_slice(&d[..first]);
+        if first < d.len() {
+            self.b[..d.len() - first].copy_from_slice(&d[first..]);
+        }
+        self.len += d.len();
+        Ok(())
+    }
+    fn advance(&mut self, n: usize) {
+        if n >= self.len {
+            self.head = 0;
+            self.len = 0;
+        } else {
+            self.head = (self.head + n) % self.b.len();
+            self.len -= n;
+        }
+    }
+    fn reclaim(&mut self) {
+        if self.len == 0 && self.b.len() > 4096 {
+            self.b = Vec::new();
+            self.head = 0;
+        }
+    }
+}
+
+// ------------------------------------------------------- the enc engine
+
+/// Handshake states (+40): the client flight sits in the wbio while the
+/// server flight accumulates in `inb`. `Live` is `+32 == 2`; the 0-RTT
+/// arm lands here immediately — `is_init_finished` is true as soon as
+/// the resumed flight is out, and the server's seed+tail is a read-side
+/// matter (`+1008`/`+40` states inside the read path).
+enum St {
+    Connect { flight: ClientFlight, inb: Vec<u8> },
+    Live(EncSession),
+}
+
+/// `VLESS_ENC*` — the engine objected created by `set_enc_ctx` holding
+/// rbio/wbio semantics. `wbio` is ciphertext pending drain into the
+/// stream ring (or returned raw by `get_ciphertext` in direct mode).
+pub struct EncEngine {
+    ctx: EncCtx,
+    aes: bool,
+    st: St,
+    wbio: Vec<u8>,
+    /// a1+944 — plaintext records decrypted but not yet consumed.
+    pt_q: VecDeque<Vec<u8>>,
+    /// a1+36 — inner sub-error (`get_error`/`+52`).
+    inner_err: i32,
+    /// The handshake ticket (16B blob + expiry) for ctx_store, and a
+    /// pending "clear" when the server sent TTL 0 (`*(ctx+36)` arm).
+    ticket: Option<([u8; 16], u64)>,
+    clear_ticket: bool,
+}
+
+impl EncEngine {
+    /// `VLESS_ENC_new` + `set_bio` + the first `VLESS_ENC_connect`: the
+    /// flight (already built by the caller — the binary builds it inside
+    /// connect; hoisting it keeps the RNG seam explicit) lands in wbio.
+    pub fn new(ctx: EncCtx, flight: ClientFlight, aes: bool) -> Result<Self, String> {
+        let zero_rtt = flight.early_aead.is_some();
+        let wbio = flight.bytes.clone();
+        let st = if zero_rtt {
+            St::Live(EncSession::from_0rtt_flight(flight, &ctx, aes)?)
+        } else {
+            St::Connect {
+                flight,
+                inb: Vec::new(),
+            }
+        };
+        Ok(EncEngine {
+            ctx,
+            aes,
+            st,
+            wbio,
+            pt_q: VecDeque::new(),
+            inner_err: 0,
+            ticket: None,
+            clear_ticket: false,
+        })
+    }
+
+    /// `VLESS_ENC_connect` — +32==2 → 1; +40 handshake states waiting on
+    /// rbio input → -2 (BIO want-read); sub-errors propagate via +36.
+    pub fn connect(&mut self) -> i64 {
+        match self.st {
+            St::Live(_) => 1,
+            St::Connect { .. } => {
+                if self.inner_err != 0 {
+                    self.inner_err as i64
+                } else {
+                    -2
+                }
+            }
+        }
+    }
+
+    pub fn is_init_finished(&self) -> bool {
+        matches!(self.st, St::Live(_))
+    }
+
+    /// `VLESS_ENC_write` — ciphertext lands in wbio; returns pt len.
+    /// Before init is finished the binary makes the caller retry (-7).
+    pub fn write(&mut self, pt: &[u8]) -> i64 {
+        match &mut self.st {
+            St::Live(s) => match s.encode_write(pt) {
+                Ok(ct) => {
+                    self.wbio.extend_from_slice(&ct);
+                    pt.len() as i64
+                }
+                Err(_) => {
+                    self.inner_err = -8;
+                    -8
+                }
+            },
+            St::Connect { .. } => -7,
+        }
+    }
+
+    /// rbio pump: feed ciphertext, queue decrypted records. Errors map
+    /// to the connect/read sub-error space (-4 +36, -8 tag, -11 header).
+    pub fn feed(&mut self, ct: &[u8]) -> Result<(), i64> {
+        match &mut self.st {
+            St::Connect { flight, inb } => {
+                inb.extend_from_slice(ct);
+                match client_consume_server_flight(&self.ctx, flight, self.aes, inb) {
+                    Ok(None) => Ok(()),
+                    Ok(Some(hs)) => {
+                        let rest = inb.split_off(hs.consumed);
+                        if let Some((t, exp)) = hs.ticket {
+                            self.ticket = Some((t, exp));
+                        }
+                        let mut s = EncSession::from_handshake(hs, self.aes);
+                        match s.feed(&rest) {
+                            Ok(pts) => {
+                                self.pt_q.extend(pts);
+                                self.st = St::Live(s);
+                                Ok(())
+                            }
+                            Err(e) => {
+                                self.inner_err = e;
+                                Err(-4)
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.inner_err = -8;
+                        Err(-4)
+                    }
+                }
+            }
+            St::Live(s) => {
+                if let Some((t, exp)) = s.take_ticket() {
+                    self.ticket = Some((t, exp));
+                }
+                match s.feed(ct) {
+                    Ok(pts) => {
+                        self.pt_q.extend(pts);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.inner_err = e;
+                        Err(e as i64)
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_wb(&mut self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.wbio);
+        self.wbio.clear();
+    }
+}
+
+// --------------------------------------------------------- the stream
+
+/// Sink callback (+64/+72): `sink(contig_ring_bytes, kind_bit14) -> n`;
+/// `n < 0` is ERR_SINK (-8), `0` means blocked (CE880 returns 0).
+type Sink = Box<dyn FnMut(&[u8], bool) -> i64>;
+
+/// `vless_stream_st` — the enc arm. `flags` keeps the +40 dword so the
+/// vision/ssl bits behave the same when those slots arrive.
+pub struct VlessStream {
+    enc: Option<EncEngine>,
+    flags: u32,
+    err: (i32, i32),
+    rsp_ver: u8,   // +44 — response version byte (nonzero → -4)
+    rsp_state: u8, // +45 — 0 want ver, 1 want alen, 2 skipping addons
+    rsp_left: u8,  // +46 — addon bytes still to skip
+    pt_skip: u32,  // +56 — extra caller-seeded plaintext skip budget
+    sink: Option<Sink>,
+    pt_out: Lin,  // +104/112/120/128
+    in_pend: Lin, // +152/160/168/176
+    ring: Ring,   // +184/192/200/208
+}
+
+impl Default for VlessStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VlessStream {
+    /// `VLESS_STREAM_new` — `a1[10] = 512` (flags = F_NOT_VLESS).
+    pub fn new() -> Self {
+        VlessStream {
+            enc: None,
+            flags: F_NOT_VLESS,
+            err: (0, 0),
+            rsp_ver: 0,
+            rsp_state: 0,
+            rsp_left: 0,
+            pt_skip: 0,
+            sink: None,
+            pt_out: Lin::new(),
+            in_pend: Lin::new(),
+            ring: Ring::new(),
+        }
+    }
+
+    pub fn set_client(&mut self, on: bool) {
+        // result[10] = result[10] & 0xFFFFFF83 | 4*(a2!=0) — clears
+        // bits 2..6 and bit 0, keeps the rest.
+        self.flags = self.flags & 0xFFFFFF83 | if on { F_CLIENT } else { 0 };
+    }
+
+    pub fn set_enable_xtls(&mut self, on: bool) {
+        // &= 0xFFFFFF86 (clears bits 0..6), then ++ when on.
+        self.flags = self.flags & 0xFFFFFF86 | if on { F_XTLS } else { 0 };
+    }
+
+    pub fn set_direct_ciphertext(&mut self, on: bool) {
+        self.flags = self.flags & !F_DIRECT_CT | if on { F_DIRECT_CT } else { 0 };
+    }
+
+    /// `set_compact_memory` — bit 13; when set, `reclaim_memory` runs
+    /// right away and after every successful write (byte41 & 0x20 arm).
+    pub fn set_compact_memory(&mut self, on: bool) {
+        self.flags = self.flags & !F_COMPACT | if on { F_COMPACT } else { 0 };
+        if on {
+            self.reclaim_memory();
+        }
+    }
+
+    /// `set_vless_enable` — bits 8/9 as {vless, !vless}; resets the
+    /// response-head parser (+44/+45/+46) and the +56 skip budget.
+    pub fn set_vless_enable(&mut self, on: bool) {
+        self.flags = self.flags & !(F_VLESS | F_NOT_VLESS) | if on { F_VLESS } else { F_NOT_VLESS };
+        self.pt_skip = 0;
+        self.rsp_ver = 0;
+        self.rsp_state = 0;
+        self.rsp_left = 0;
+    }
+
+    /// The +56 budget — written by the caller in the binary (no STREAM
+    /// function sets it), applied as an extra plaintext skip after the
+    /// response-head parser.
+    pub fn set_plaintext_skip(&mut self, n: u32) {
+        self.pt_skip = n;
+    }
+
+    /// `set_enc_ctx` — builds the engine, runs the first connect, clears
+    /// the 0x8800 flag pair, records the (-6, sub) pair on hard errors.
+    /// `aes_hw` is `*(ctx+44)`; `gap_timer` is HIWORD(flags) & 1.
+    pub fn set_enc_ctx(&mut self, ctx: EncCtx, aes_hw: bool) -> i64 {
+        self.err = (0, 0);
+        self.flags &= !(F_800 | F_8000);
+        let gap = self.flags & F_GAP_TIMER != 0;
+        let flight = match build_client_flight(&ctx, aes_hw, gap) {
+            Ok(f) => f,
+            Err(_) => {
+                self.err = (ERR_ENC as i32, 0);
+                return ERR_ENC;
+            }
+        };
+        let mut e = match EncEngine::new(ctx, flight, aes_hw) {
+            Ok(e) => e,
+            Err(_) => {
+                self.err = (ERR_ENC as i32, 0);
+                return ERR_ENC;
+            }
+        };
+        let v11 = e.connect();
+        self.enc = Some(e);
+        // (v11+12) <= 0xD && mask 0x2601 → success-still-running.
+        if (-12..=1).contains(&v11) && (1i64 << (v11 + 12)) & 0x2601 != 0 {
+            return 0;
+        }
+        self.enc = None;
+        self.err = (ERR_ENC as i32, v11 as i32);
+        v11
+    }
+
+    /// The registered network sink (+64). With one present the ring is
+    /// eagerly flushed after every write; without one, ciphertext is
+    /// pulled via `get_ciphertext`.
+    pub fn set_write_callback<F>(&mut self, f: F)
+    where
+        F: FnMut(&[u8], bool) -> i64 + 'static,
+    {
+        self.sink = Some(Box::new(f));
+    }
+
+    /// `VLESS_STREAM_is_enc_finished` — engine finished (or absent).
+    pub fn is_enc_finished(&self) -> bool {
+        self.enc
+            .as_ref()
+            .map(|e| e.is_init_finished())
+            .unwrap_or(true)
+    }
+
+    /// `CDFE8` — manual-drain mode: direct_ciphertext && no sink &&
+    /// !vision && !(flags & 8) && engine present.
+    fn manual_drain(&self) -> bool {
+        self.flags & F_DIRECT_CT != 0
+            && self.sink.is_none()
+            && self.flags & F_DIR_RD == 0
+            && self.enc.is_some()
+    }
+
+    /// `sub_1004CC9F8` — drain wbio → ring (skipped in manual mode), then
+    /// push the ring through the sink (`sub_1004CE880`).
+    fn flush_engine(&mut self) -> i64 {
+        if self.enc.is_none() {
+            return 1;
+        }
+        if !self.manual_drain() {
+            let enc = self.enc.as_mut().unwrap();
+            if !enc.wbio.is_empty() {
+                let mut ct = Vec::new();
+                enc.drain_wb(&mut ct);
+                if self.append_ring(&ct, false).is_err() {
+                    return ERR_STATE;
+                }
+            }
+        }
+        self.flush_sink()
+    }
+
+    /// `CE6CC` — ring append with the kind-tag rule: a non-empty ring of
+    /// the opposite kind is -3.
+    fn append_ring(&mut self, d: &[u8], kind: bool) -> Result<(), i64> {
+        if d.is_empty() {
+            return Ok(());
+        }
+        if self.ring.len > 0 && ((self.flags & F_RING_KIND != 0) != kind) {
+            self.err = (ERR_STATE as i32, 0);
+            return Err(ERR_STATE);
+        }
+        if self.ring.push(d).is_err() {
+            self.err = (ERR_MEM as i32, 0);
+            return Err(ERR_MEM);
+        }
+        if kind {
+            self.flags |= F_RING_KIND;
+        } else {
+            self.flags &= !F_RING_KIND;
+        }
+        Ok(())
+    }
+
+    /// `CE880` — push the ring through the sink; partial writes advance
+    /// the head and return 0 (would-block, non-fatal to callers).
+    fn flush_sink(&mut self) -> i64 {
+        if self.sink.is_none() {
+            return 1;
+        }
+        if self.ring.len == 0 {
+            return 1;
+        }
+        let kind = self.flags & F_RING_KIND != 0;
+        let n = {
+            let data = self.ring.contiguous();
+            (self.sink.as_mut().unwrap())(data, kind)
+        };
+        if n < 0 {
+            self.err = (ERR_SINK as i32, n as i32);
+            return ERR_ARG;
+        }
+        if n == 0 {
+            return 0;
+        }
+        let n = n as usize;
+        if self.ring.len > n {
+            self.ring.advance(n);
+            return 0;
+        }
+        self.ring.advance(self.ring.len);
+        self.flags &= !F_RING_KIND;
+        1
+    }
+
+    /// `VLESS_STREAM_handshake` — pump the engine then drain wbio → ring
+    /// → sink. -12/-3/-2 are "keep going" → 0; +1 done.
+    pub fn handshake(&mut self) -> i64 {
+        self.err = (0, 0);
+        let v3 = match self.enc.as_mut() {
+            Some(e) => e.connect(),
+            None => 1,
+        };
+        if self.flush_engine() < 0 {
+            return ERR_ARG;
+        }
+        if (-12..=0).contains(&v3) && (1i64 << (v3 + 12)) & 0x601 != 0 {
+            return 0;
+        }
+        if v3 < 0 {
+            let c = if self.enc.is_some() { ERR_ENC } else { ERR_TLS };
+            self.err = (c as i32, v3 as i32);
+        }
+        v3
+    }
+
+    /// `VLESS_ENC_write` + head-flush — used by `write` and
+    /// `write_handshake` on the enc arm.
+    fn enc_write(&mut self, pt: &[u8]) -> i64 {
+        let v8 = match self.enc.as_mut() {
+            Some(e) => e.write(pt),
+            None => {
+                if self.append_ring(pt, false).is_err() {
+                    -1
+                } else {
+                    pt.len() as i64
+                }
+            }
+        };
+        if v8 >= 1 && self.flush_engine() >= 0 {
+            if self.flags & F_COMPACT != 0 {
+                self.reclaim_memory();
+            }
+            pt.len() as i64
+        } else {
+            ERR_ARG
+        }
+    }
+
+    /// `VLESS_STREAM_write` — auto-handshake, then ENC_write → ring →
+    /// sink. Returns the consumed plaintext length or a negative code.
+    pub fn write(&mut self, pt: &[u8]) -> i64 {
+        self.err = (0, 0);
+        if self.enc.is_some() && !self.is_enc_finished() {
+            let r = self.handshake();
+            if r < 1 {
+                return r;
+            }
+        }
+        self.enc_write(pt)
+    }
+
+    /// `VLESS_STREAM_write_handshake` — the head goes through the same
+    /// ENC_write arm (the head travels *inside* the tunnel).
+    pub fn write_handshake(&mut self, pt: &[u8]) -> i64 {
+        self.err = (0, 0);
+        if self.enc.is_some() && !self.is_enc_finished() {
+            let r = self.handshake();
+            if r < 1 {
+                return r;
+            }
+        }
+        self.enc_write(pt)
+    }
+
+    /// `VLESS_STREAM_feed_network` — push ciphertext into the engine;
+    /// overflow that the engine cannot take yet stays in +152. A re-run
+    /// of `handshake` completes a pending init.
+    pub fn feed_network(&mut self, ct: &[u8]) -> i64 {
+        if ct.is_empty() {
+            return 0;
+        }
+        self.err = (0, 0);
+        let was_unfinished = !self.is_enc_finished();
+        if let Some(e) = self.enc.as_mut() {
+            if let Err(code) = e.feed(ct) {
+                self.err = (ERR_ENC as i32, code as i32);
+                return ERR_ARG;
+            }
+        } else {
+            // No engine: the raw arm keeps the bytes in +152 pending-in.
+            self.in_pend.append(ct);
+        }
+        if was_unfinished {
+            let r = self.handshake();
+            if r < 0 {
+                return r;
+            }
+        }
+        ct.len() as i64
+    }
+
+    /// `VLESS_STREAM_get_plaintext` — drain decrypted records through the
+    /// response-head parser and +56 skip into +104, then hand back the
+    /// linear buffer. `consume_plaintext` advances it.
+    pub fn get_plaintext(&mut self) -> Result<&[u8], i64> {
+        self.err = (0, 0);
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        if let Some(e) = self.enc.as_mut() {
+            while let Some(p) = e.pt_q.pop_front() {
+                chunks.push(p);
+            }
+        }
+        for chunk in chunks {
+            let mut view: &[u8] = &chunk;
+            let owned: Vec<u8>;
+            if self.flags & (F_VLESS | F_NOT_VLESS) == F_VLESS {
+                // sub_1004CDC8C — streamed [ver][alen][addons] strip.
+                match self.head_strip(view) {
+                    Ok(rest) => {
+                        owned = rest;
+                        view = &owned;
+                    }
+                    Err(v) => {
+                        self.flags |= F_HEAD_ERR;
+                        self.err = (ERR_BAD_RSP as i32, v as i32);
+                        return Err(ERR_ARG);
+                    }
+                }
+            }
+            if self.pt_skip > 0 {
+                let n = (self.pt_skip as usize).min(view.len());
+                view = &view[n..];
+                self.pt_skip -= n as u32;
+            }
+            self.pt_out.append(view);
+        }
+        Ok(self.pt_out.data())
+    }
+
+    /// The streamed response-head parser (`sub_1004CDC8C`): byte 0 is the
+    /// version (nonzero → -4 with the byte as sub-code), byte 1 the addon
+    /// length, then that many addon bytes skip — state survives across
+    /// chunks at +44/45/46.
+    fn head_strip(&mut self, view: &[u8]) -> Result<Vec<u8>, u8> {
+        let mut i = 0usize;
+        loop {
+            match self.rsp_state {
+                0 => {
+                    if i >= view.len() {
+                        break;
+                    }
+                    self.rsp_ver = view[i];
+                    self.rsp_state = 1;
+                    i += 1;
+                }
+                1 => {
+                    if i >= view.len() {
+                        break;
+                    }
+                    self.rsp_left = view[i];
+                    if self.rsp_ver != 0 {
+                        return Err(self.rsp_ver);
+                    }
+                    self.rsp_state = 2;
+                    i += 1;
+                    if self.rsp_left == 0 {
+                        self.flags |= F_NOT_VLESS;
+                        break;
+                    }
+                }
+                _ => {
+                    let take = (self.rsp_left as usize).min(view.len() - i);
+                    i += take;
+                    self.rsp_left -= take as u8;
+                    if self.rsp_left == 0 {
+                        // +40 |= 0x200 — head done; parser idles.
+                        self.flags |= F_NOT_VLESS;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(view[i..].to_vec())
+    }
+
+    /// `VLESS_STREAM_consume_plaintext` — advance +104 by `n`, then run
+    /// reclaim (CBFD4 is called unconditionally by the binary here).
+    pub fn consume_plaintext(&mut self, n: usize) {
+        self.pt_out.advance(n);
+        self.reclaim_memory();
+    }
+
+    /// `VLESS_STREAM_get_ciphertext` — ring contents first (linearized),
+    /// else in manual mode the engine's wbio zero-copy.
+    pub fn get_ciphertext(&mut self) -> &[u8] {
+        self.err = (0, 0);
+        if self.ring.len > 0 {
+            return self.ring.contiguous();
+        }
+        if self.manual_drain() {
+            if let Some(e) = self.enc.as_mut() {
+                if !e.wbio.is_empty() {
+                    return &e.wbio;
+                }
+            }
+        }
+        &[]
+    }
+
+    /// `VLESS_STREAM_consume_ciphertext` — ring advance, or drop from
+    /// the wbio in manual mode.
+    pub fn consume_ciphertext(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        if self.ring.len > 0 {
+            self.ring.advance(n);
+            if self.ring.len == 0 {
+                self.flags &= !F_RING_KIND;
+            }
+        } else if self.manual_drain() {
+            if let Some(e) = self.enc.as_mut() {
+                let n = n.min(e.wbio.len());
+                e.wbio.drain(..n);
+            }
+        }
+    }
+
+    /// `VLESS_STREAM_consume_buf(a3)` — drain by length: a3 != 0 →
+    /// ciphertext, 0 → plaintext.
+    pub fn consume_buf(&mut self, n: usize, ciphertext: bool) {
+        if ciphertext {
+            self.consume_ciphertext(n);
+        } else {
+            self.consume_plaintext(n);
+        }
+    }
+
+    /// `has_pending` — plaintext queued inside the engine (+944 model).
+    pub fn has_pending(&self) -> bool {
+        self.enc
+            .as_ref()
+            .map(|e| !e.pt_q.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// The response-head version byte once read (+44).
+    pub fn response_version(&self) -> Option<u8> {
+        if self.rsp_state > 0 {
+            Some(self.rsp_ver)
+        } else {
+            None
+        }
+    }
+
+    /// `(+48, +52)` — error code and inner sub-code.
+    pub fn error(&self) -> (i32, i32) {
+        self.err
+    }
+
+    pub fn get_error_string(&self) -> &'static str {
+        error_string(self.err.0 as i64)
+    }
+
+    /// `reclaim_memory` — free buffers that are empty (compact arm) and
+    /// any that outgrew their usefulness under the direct flags.
+    pub fn reclaim_memory(&mut self) {
+        let compact = self.flags & F_COMPACT != 0;
+        if compact {
+            self.pt_out.reclaim();
+            self.in_pend.reclaim();
+            self.ring.reclaim();
+        }
+    }
+
+    /// The stored handshake ticket (0-RTT cache source): (blob16, exp).
+    pub fn cached_ticket(&self) -> Option<([u8; 16], u64)> {
+        self.enc.as_ref().and_then(|e| e.ticket)
+    }
+
+    /// Attach a pre-built engine — the same wiring `set_enc_ctx`
+    /// performs, but with the flight already fixed (tests drive the
+    /// server side against the very flight the client emitted).
+    pub fn attach_engine(&mut self, e: EncEngine) {
+        self.enc = Some(e);
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vless::request_head;
+    use crate::vless_enc::session_tests::{b64_key, server_open_flight};
+    use crate::vless_enc::{x25519_keypair, CtrMask, EncAead, EncSession};
+    use crate::vmess::CMD_TCP;
+
+    fn ctx_for(auth: &str, srv_pub: &[u8; 32]) -> EncCtx {
+        EncCtx::parse(&format!(
+            "mlkem768x25519plus.{}.1rtt.{}",
+            auth,
+            b64_key(srv_pub)
+        ))
+        .unwrap()
+        .unwrap()
+    }
+
+    const UUID: [u8; 16] = [7u8; 16];
+
+    /// A server-side EncSession mirror (same construction the enc tests
+    /// use): write ctx = server blob, read ctx = client blob.
+    fn server_session(
+        sw: EncAead,
+        sr: EncAead,
+        keymat: [u8; 96],
+        auth_random: bool,
+        siv: [u8; 16],
+        client_seed: [u8; 16],
+    ) -> EncSession {
+        EncSession {
+            write_aead: sw,
+            read_aead: Some(sr),
+            keymat,
+            aes_hardware: true,
+            write_ctr: auth_random.then(|| CtrMask::new(&keymat, &siv)),
+            read_ctr: auth_random.then(|| CtrMask::new(&keymat, &client_seed)),
+            hdr: [0; 5],
+            hdr_have: 0,
+            expect: -1,
+            ct: Vec::new(),
+            pending: Vec::new(),
+            seed_left: 0,
+            seed: [0; 16],
+            alert_once: false,
+            done: false,
+            tail_stage: 3,
+            tail_ticket: None,
+        }
+    }
+
+    /// End to end for the enc arm: flight out via get_ciphertext, server
+    /// flight back via feed_network, vless head + body through the tunnel,
+    /// response-head strip on the way in. Runs all three auth modes.
+    fn stream_enc_roundtrip(auth: &str) {
+        let (srv_pub, srv_priv) = x25519_keypair();
+        let ctx = ctx_for(auth, &srv_pub);
+
+        let flight = build_client_flight(&ctx, true, true).unwrap();
+        let client_seed = flight.seed;
+        let random = ctx.auth == crate::vless_enc::Auth::Random;
+        let (swire, sw, sr, keymat, siv) = server_open_flight(&ctx, &flight, &[&srv_priv]);
+
+        let mut st = VlessStream::new();
+        st.set_vless_enable(true);
+        st.set_direct_ciphertext(true);
+        st.attach_engine(EncEngine::new(ctx.clone(), flight, true).unwrap());
+        assert!(!st.is_enc_finished());
+        assert_eq!(st.handshake(), 0, "engine wants the server flight");
+
+        // Client flight went out through the wbio (manual drain).
+        let flight_wire = st.get_ciphertext().to_vec();
+        assert!(!flight_wire.is_empty());
+        st.consume_ciphertext(flight_wire.len());
+        assert!(st.get_ciphertext().is_empty());
+
+        // Server flight in — engine finishes and the tail is consumed.
+        assert_eq!(st.feed_network(&swire), swire.len() as i64);
+        assert!(st.is_enc_finished());
+        let (c1, _) = st.error();
+        assert_eq!(c1, 0, "{}", st.get_error_string());
+
+        // The VLESS head travels inside the tunnel: write_handshake →
+        // ENC_write → wbio → get_ciphertext; the server decrypts it as
+        // ordinary records.
+        let head = request_head(&UUID, CMD_TCP, "example.com:443", 0).unwrap();
+        let mut srv = server_session(sw, sr, keymat, random, siv, client_seed);
+        assert_eq!(st.write_handshake(&head), head.len() as i64);
+        let wire = st.get_ciphertext().to_vec();
+        st.consume_ciphertext(wire.len());
+        let got = srv.feed(&wire).unwrap();
+        assert_eq!(got.concat(), head, "head rides inside the enc tunnel");
+
+        // Body writes chunk the same way.
+        assert_eq!(st.write(b"ping"), 4);
+        let wire = st.get_ciphertext().to_vec();
+        st.consume_ciphertext(wire.len());
+        let got = srv.feed(&wire).unwrap();
+        assert_eq!(got.concat(), b"ping");
+
+        // Server replies: [vless rsp head][payload]; the stream strips
+        // the 2-byte head and surfaces only the payload.
+        let mut rsp = vec![0u8, 0u8]; // version 0, addons 0
+        rsp.extend_from_slice(b"pong-data");
+        let wire = srv.encode_write(&rsp).unwrap();
+        assert_eq!(st.feed_network(&wire), wire.len() as i64);
+        assert!(st.has_pending());
+        let pt = st.get_plaintext().unwrap().to_vec();
+        assert_eq!(pt, b"pong-data");
+        st.consume_plaintext(pt.len());
+        assert!(st.get_plaintext().unwrap().is_empty());
+    }
+
+    /// A nonzero response-version byte is the -4 error with the byte as
+    /// the sub-code — checked once, on the first post-head plaintext
+    /// (CDC8C latches F_NOT_VLESS when the head finishes).
+    #[test]
+    fn stream_rejects_bad_response_version() {
+        let (srv_pub, srv_priv) = x25519_keypair();
+        let ctx = ctx_for("native", &srv_pub);
+        let flight = build_client_flight(&ctx, true, true).unwrap();
+        let client_seed = flight.seed;
+        let (swire, sw, sr, keymat, siv) = server_open_flight(&ctx, &flight, &[&srv_priv]);
+        let mut st = VlessStream::new();
+        st.set_vless_enable(true);
+        st.set_direct_ciphertext(true);
+        st.attach_engine(EncEngine::new(ctx.clone(), flight, true).unwrap());
+        let fw = st.get_ciphertext().to_vec();
+        st.consume_ciphertext(fw.len());
+        assert_eq!(st.feed_network(&swire), swire.len() as i64);
+        assert!(st.is_enc_finished());
+
+        let mut srv = server_session(sw, sr, keymat, false, siv, client_seed);
+        let wire = srv.encode_write(&[9u8, 0u8]).unwrap();
+        assert_eq!(st.feed_network(&wire), wire.len() as i64);
+        assert!(st.get_plaintext().is_err());
+        assert_eq!(st.error(), (ERR_BAD_RSP as i32, 9));
+    }
+
+    #[test]
+    fn stream_enc_roundtrip_native() {
+        stream_enc_roundtrip("native");
+    }
+
+    #[test]
+    fn stream_enc_roundtrip_xorpub() {
+        stream_enc_roundtrip("xorpub");
+    }
+
+    #[test]
+    fn stream_enc_roundtrip_random() {
+        stream_enc_roundtrip("random");
+    }
+
+    /// Ring (not manual) mode: no sink, no direct_ciphertext — output
+    /// drains through the ring buffer with the same bytes.
+    #[test]
+    fn stream_ring_mode_basics() {
+        let (srv_pub, srv_priv) = x25519_keypair();
+        let ctx = ctx_for("native", &srv_pub);
+        let flight = build_client_flight(&ctx, true, true).unwrap();
+        let (swire, _sw, _sr, _km, _siv) = server_open_flight(&ctx, &flight, &[&srv_priv]);
+        let mut st = VlessStream::new();
+        st.set_vless_enable(true);
+        st.attach_engine(EncEngine::new(ctx, flight, true).unwrap());
+        // Not manual mode: handshake drains wbio → ring.
+        assert_eq!(st.handshake(), 0);
+        let flight_wire = st.get_ciphertext().to_vec();
+        assert!(!flight_wire.is_empty());
+        st.consume_ciphertext(flight_wire.len());
+        assert_eq!(st.feed_network(&swire), swire.len() as i64);
+        assert!(st.is_enc_finished());
+    }
+
+    /// The write callback (+64) pushes ciphertext as it is produced —
+    /// the ring stays empty.
+    #[test]
+    fn stream_sink_callback_drains() {
+        let (srv_pub, _p) = x25519_keypair();
+        let ctx = ctx_for("native", &srv_pub);
+        let flight = build_client_flight(&ctx, true, true).unwrap();
+        let mut st = VlessStream::new();
+        st.set_vless_enable(true);
+        st.attach_engine(EncEngine::new(ctx, flight, true).unwrap());
+        let acc = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let acc2 = acc.clone();
+        st.set_write_callback(move |buf, _kind| {
+            acc2.borrow_mut().extend_from_slice(buf);
+            buf.len() as i64
+        });
+        st.handshake();
+        assert!(st.get_ciphertext().is_empty());
+        assert!(!acc.borrow().is_empty(), "sink saw the flight");
+    }
+}
