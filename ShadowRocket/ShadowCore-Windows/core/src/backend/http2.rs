@@ -22,7 +22,7 @@
 
 use super::{Backend, Server};
 use crate::h2;
-use crate::io_util::{Stream, TcpStreamBox};
+use crate::io_util::Stream;
 use crate::tls;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -157,7 +157,7 @@ impl Http2 {
     fn transport(&self) -> io::Result<Box<dyn Stream>> {
         let tcp = crate::chain_proxy::connect_server(&self.srv)?;
         tcp.set_nodelay(true).ok();
-        self.transport_over(Box::new(TcpStreamBox(tcp)), false)
+        self.transport_over(self.srv.shadow_tls_over(tcp)?, false)
     }
 
     /// `transport` over an already-open pipe — a chained exit arrives with

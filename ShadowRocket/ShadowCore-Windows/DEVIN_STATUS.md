@@ -66,3 +66,75 @@ puts the parsed `[leafDER, keyDER, keyType]` into
   isolated re-run), 153 ignored interop. pkcs12 5/5, tls 27/27,
   xhttp2 21/21 green. `cargo check` exit 0 (8 pre-existing kcptun
   deprecation warnings).
+
+## R011 verification — W3-001 findings already remediated at HEAD
+
+Reviewed the R011 findings against the current script; both are CLOSED
+by the committed code (no new edits needed):
+
+* **R011-F01** — `Get-TestNamedAdapters` + the fail-closed preflight run
+  BEFORE the DLL copy/env/legs; any pre-existing `ShadowCore` or
+  `ShadowCore7` (Wintun or foreign) aborts. Verified: `-DryRun
+  -FixtureAdapters "ShadowCore=ROOT\NET\0001"` → `BLOCKED` + exit 1;
+  same for a non-Wintun `PCI\VENDOR\X` name — and a clean run PASSes.
+* **R011-F02** — the `-DryRun` path performs zero file/env/device/
+  process mutations: `mutation journal: copy=0 remove=0 env=0 pnp=0
+  leg=0 devicequery=0` printed at exit 0. The elevated path still
+  snapshots PnP IDs so cleanup only removes what this run created.
+
+The real UAC legs remain un-run (awaiting reviewer/user elevation as
+before); this verification is fixture-based and privilege-free.
+
+## A96 — `plugin=shadow-tls` (GCDShadowTLSParser) — v2/v3 mimic TLS transport
+
+**Evidence** — `-_GCDAsyncSocket_ssl_shadowtls_handshake_.100220930.c`,
+`-_DLWServer_tlsSettingsWithPeer_allowInsecure_plugin__.1000ae764.c`,
+`-_DLWServer__backendPluginTlsSettings_.1000ae42c.c`,
+`-_DLWServer_supportsSelfTLS_.1000680c4.c`, `openssl_startTLS`
+(0x10021ede0), `handshake3`/`read3`/`readFrame`/`verifyApplicationData`,
+`generateSessionId:hello:length:` (0x100235d00 via `sub_100220B6C`),
+`parse:length:inRead:`, `sendTLSAlert`, `supportsPluginForward`
+(0x100065ec4 = `plugin=="shadow-tls"`).
+
+**Contract**
+- `ssl_shadowtls_handshake`: `ShadowTLSVersion`≥2 installs the parser
+  (`config|=0x100`); ALPN from `ShadowTLSALPNProtocols`; v3-only registers
+  the ClientHello session-id callback `sub_100220B6C`; `ShadowTLSPeerName`
+  outranks `kCFStreamSSLPeerName` (`config|=0x80`), so the socket's first
+  arming is always the mimic handshake. `pinSHA256`/`certs` install AFTER
+  the `v15` early-return → inner-TLS only, not the mimic session.
+- Peer source splits on `supportsSelfTLS`: self-TLS backends take
+  `pluginParam.host || "www.apple.com"` with the *server's* allowInsecure
+  and then run their own TLS inside (TLS-in-TLS); other backends take
+  `pluginTLSPeer` = `peer || host || address || server.host` (Brook-wss →
+  `obfsHost||host`; Vmess/VLESS h2|grpc treat `www.example.com` as unset)
+  with `pluginParam.allowInsecure` only. `version∉{2,3}` leaves the
+  version key unset → no parser → plain TLS to the mimic peer.
+- v3 wire: 9-byte header (4-byte tag inside), `rx`/`tx` HMAC-SHA1 ctxs,
+  `SHA256(pw‖srand)` XOR mask pre-switch, `"S"`/`"C"` post-switch ctxs,
+  in-place `hello[39..71]` sid forge (rand28‖HMAC4 over original hello
+  head+rand‖0000+tail), CCS skip-counter swallow + literal 6-byte replay,
+  31-byte fake alert (0x1A131315 + 27 rand) → ECONNRESET.
+- v2 wire: first data write `[17 03 03][len+8][HMAC8][payload]`, then
+  header-stripped records; inbound transcript feeds `HMAC(pw)` while the
+  handshake lasts.
+
+**Implementation** — `core/src/shadowtls.rs` (`ShadowTlsCfg`,
+`ShadowTlsStream<S>`, `StlsBox` = `Arc<Mutex>` shared session with
+`dup()`/`set_nonblocking`/`shutdown_write`/`poll_socket`/`wants_write`/
+`set_read_timeout`, `connect` = rustls mimic handshake over the parser);
+`Server::shadow_tls_cfg`/`shadow_tls_over` + `supports_self_tls` peer
+selection; config keys `shadow-tls-password|-version|-sni` →
+`pluginParam{version,host,password}`. Transport wired at every TCP node
+dial: ss(+UoT)/brook(all 3 carriers)/trojan/vmess/anytls/snell/http/
+socks5/http2/https/lua/gost(+UDP)/gfwpress/ssr/mieru(Io::Tcp)/ssh/
+sudoku/mod.rs TlsBackend. `Io::Tcp`/`session.sock`/`Inner.sock` and
+`GostUdp.tcp` converted to `Box<dyn Stream>`; `Stream` gained
+`set_read_timeout` (default no-op; TcpStreamBox + StlsBox delegate).
+
+**Verification** — `shadowtls::*` 10/10 green (handshake seeding, v3
+verify+switch, bad-tag alert, v3 frames, v2 HMAC8, header strip, CCS
+swallow/replay, in-place forge, TLS1.3 ext walk); swept families
+598 passed/0 failed; full `cargo test` 1299 passed, 5 load-flake failures
+(queue timers, dns AAAA race, xhttp3 loopback) — all 5 pass on isolated
+re-run; `cargo check`/`cargo test --no-run` clean; `cargo fmt --check` 0.

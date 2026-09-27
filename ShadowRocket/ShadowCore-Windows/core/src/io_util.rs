@@ -65,6 +65,13 @@ pub trait Stream: Read + Write + Send {
     fn wants_write(&self) -> bool {
         false
     }
+
+    /// `SO_RCVTIMEO` for streams over a real socket — `setReadTimeout:`'s
+    /// socket option. Transports without one (pipes, in-memory devices)
+    /// accept the hint and ignore it.
+    fn set_read_timeout(&self, _d: Option<std::time::Duration>) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Wrapper so a plain TcpStream participates in the Stream trait.
@@ -95,6 +102,9 @@ impl Stream for TcpStreamBox {
     }
     fn poll_socket(&self) -> Option<Socket> {
         Some(poller::socket(&self.0))
+    }
+    fn set_read_timeout(&self, d: Option<std::time::Duration>) -> io::Result<()> {
+        self.0.set_read_timeout(d)
     }
 }
 

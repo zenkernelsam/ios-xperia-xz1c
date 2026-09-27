@@ -471,6 +471,8 @@ struct Socks {
     /// `socket_kind != Plain` — a mux/L3-classified server bypasses the
     /// global chain proxy (`connectToAddress:server:`'s `type <= 1` gate).
     exempt: bool,
+    /// `plugin=shadow-tls` — `supportsPluginForward`'s socket-level wrap.
+    stls: Option<crate::shadowtls::ShadowTlsCfg>,
 }
 
 /// Registry entry for `Socks5` and `SSocks5`.
@@ -502,6 +504,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         method: srv.method.clone(),
         tls,
         exempt: srv.socket_kind(false) != super::SocketKind::Plain,
+        stls: srv.shadow_tls_cfg(),
     }))
 }
 
@@ -509,11 +512,16 @@ impl Socks {
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
         let stream = crate::chain_proxy::connect_gated(&self.host, self.port, self.exempt)?;
         stream.set_nodelay(true).ok();
+        // `plugin=shadow-tls` wraps the socket under the TLS stage.
+        let io: Box<dyn Stream> = match &self.stls {
+            Some(cfg) => Box::new(crate::shadowtls::connect(stream, cfg)?),
+            None => Box::new(TcpStreamBox(stream)),
+        };
         match &self.tls {
             Some((sni, auth, insecure, frag, pin)) => {
                 let roots = Arc::new(tls::public_roots());
-                Ok(Box::new(tls::connect_resolved(
-                    stream,
+                Ok(Box::new(tls::connect_over_resolved(
+                    io,
                     sni,
                     &self.host,
                     roots,
@@ -524,7 +532,7 @@ impl Socks {
                     auth.clone(),
                 )?))
             }
-            None => Ok(Box::new(TcpStreamBox(stream))),
+            None => Ok(io),
         }
     }
 }

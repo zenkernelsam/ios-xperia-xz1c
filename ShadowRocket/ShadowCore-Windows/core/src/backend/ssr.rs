@@ -27,7 +27,7 @@ use std::net::{ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{Backend, Datagrams, Server};
-use crate::io_util::{Stream, TcpStreamBox};
+use crate::io_util::Stream;
 use crate::socks::{decode_addr, encode_addr, encode_addr_parts};
 use crate::ssr::{cipher, hmac_sha1, obfs, proto, ServerInfo};
 
@@ -88,7 +88,7 @@ impl Backend for Ssr {
         }
         let tcp = crate::chain_proxy::connect_server(&self.srv)?;
         tcp.set_nodelay(true).ok();
-        self.dial_inner(Box::new(TcpStreamBox(tcp)), target)
+        self.dial_inner(self.srv.shadow_tls_over(tcp)?, target)
     }
 
     /// The chain leg — SSR has no TLS stage of its own (its `obfs` are

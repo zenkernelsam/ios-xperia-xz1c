@@ -23,7 +23,7 @@
 use super::{Backend, Datagrams, Server};
 use crate::backend::ss::RecordStream;
 use crate::cipher::{self, ss};
-use crate::io_util::{Stream, TcpStreamBox};
+use crate::io_util::Stream;
 use crate::snell;
 use crate::tls;
 use std::io::{self, Read, Write};
@@ -191,7 +191,7 @@ impl Snell {
             Some(t) => t,
             None => {
                 let tcp = self.tcp()?;
-                Box::new(TcpStreamBox(tcp))
+                self.srv.shadow_tls_over(tcp)?
             }
         };
         Ok(match &self.tls {

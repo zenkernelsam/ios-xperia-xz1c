@@ -208,6 +208,8 @@ struct Http {
     /// `socket_kind != Plain` — a mux/L3-classified server bypasses the
     /// global chain proxy (`connectToAddress:server:`'s `type <= 1` gate).
     exempt: bool,
+    /// `plugin=shadow-tls` — `supportsPluginForward`'s socket-level wrap.
+    stls: Option<crate::shadowtls::ShadowTlsCfg>,
 }
 
 /// Registry entry for `HTTP` and `HTTPS`.
@@ -240,6 +242,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         padding: srv.padding,
         tls,
         exempt: srv.socket_kind(false) != super::SocketKind::Plain,
+        stls: srv.shadow_tls_cfg(),
     }))
 }
 
@@ -255,7 +258,10 @@ impl Http {
     /// HTTPS exit) instead of a fresh `TcpStream`.
     fn connect_over(&self, transport: Option<TcpStream>) -> io::Result<Box<dyn Stream>> {
         let base: Box<dyn Stream> = match transport {
-            Some(tcp) => Box::new(TcpStreamBox(tcp)),
+            Some(tcp) => match &self.stls {
+                Some(cfg) => Box::new(crate::shadowtls::connect(tcp, cfg)?),
+                None => Box::new(TcpStreamBox(tcp)),
+            },
             None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "no transport")),
         };
         match &self.tls {

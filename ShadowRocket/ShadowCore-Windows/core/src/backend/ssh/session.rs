@@ -10,7 +10,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
@@ -86,7 +85,7 @@ impl Channel {
 }
 
 pub(crate) struct Session {
-    sock: TcpStream,
+    sock: Box<dyn crate::io_util::Stream>,
     /// Undecrypted wire bytes.
     rbuf: Vec<u8>,
     /// `packet_len` result: (total wire bytes, decrypted head for open()).
@@ -127,7 +126,7 @@ pub(crate) struct Session {
 
 impl Session {
     pub fn new(
-        sock: TcpStream,
+        sock: Box<dyn crate::io_util::Stream>,
         user: String,
         password: Vec<u8>,
         key: Option<super::keys::PrivKey>,
@@ -779,7 +778,7 @@ impl Session {
 
     /// The shared transport's raw handle — every channel's `poll_socket`.
     pub fn raw_socket(&self) -> crate::poller::Socket {
-        crate::poller::socket(&self.sock)
+        self.sock.poll_socket().unwrap_or(usize::MAX as _)
     }
 
     /// `ssh_session_wants_write` — output pending, or any channel has queued

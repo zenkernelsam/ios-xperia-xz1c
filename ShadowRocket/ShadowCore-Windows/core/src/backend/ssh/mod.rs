@@ -59,9 +59,15 @@ impl SshBackend {
         // a mux socket kind, so the chain gate passes it straight through.
         let sock = crate::chain_proxy::connect_server(&self.srv)
             .map_err(|e| io::Error::new(e.kind(), format!("connect error ({e})")))?;
-        sock.set_nonblocking(true)
-            .map_err(|e| io::Error::new(e.kind(), "error enabling non-blocking IO on socket"))?;
         sock.set_nodelay(true).ok();
+        // `plugin=shadow-tls` — the mimic handshake wraps the node socket
+        // before the SSH banner exchange (`supportsPluginForward`).
+        let io = self
+            .srv
+            .shadow_tls_over(sock)
+            .map_err(|e| io::Error::new(e.kind(), format!("connect error ({e})")))?;
+        io.set_nonblocking(true)
+            .map_err(|e| io::Error::new(e.kind(), "error enabling non-blocking IO on socket"))?;
 
         // Identity material comes from `path` (the binary's DLWIdentityFile):
         // the file's key material is the identity; `password` doubles as the
@@ -82,7 +88,7 @@ impl SshBackend {
         }
 
         let mut s = session::Session::new(
-            sock,
+            io,
             self.srv.user.clone(),
             self.srv.password.clone().into_bytes(),
             key,

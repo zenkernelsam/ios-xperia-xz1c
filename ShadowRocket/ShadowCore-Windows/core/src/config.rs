@@ -785,6 +785,19 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
         // option dict (`supportsPluginMux`/`isSingleQuic` inputs).
         "plugin" => s.plugin = v.trim().to_string(),
         "plugin-param" | "pluginParam" => s.plugin_param = percent_decode(v.trim()),
+        // `shadow-tls-password` → `plugin=shadow-tls` +
+        // `pluginParam={version:"2",host:"",password}` — the reader builds
+        // the dict from the `shadow-tls-*` keys (0x100108614 LABEL_273).
+        "shadow-tls-password" => {
+            s.plugin = "shadow-tls".into();
+            s.plugin_param = shadow_tls_param(&s.plugin_param, "password", v.trim());
+        }
+        "shadow-tls-version" => {
+            s.plugin_param = shadow_tls_param(&s.plugin_param, "version", v.trim());
+        }
+        "shadow-tls-sni" => {
+            s.plugin_param = shadow_tls_param(&s.plugin_param, "host", v.trim());
+        }
         "path" => s.path = v.trim().to_string(),
         // `peer`/`sni`/`server-name` all write the single `peer` key in
         // the reader; the backends' SNI and :authority both derive from
@@ -875,6 +888,25 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
         "ota" => s.ota = matches!(v.trim(), "1" | "true"),
         _ => {}
     }
+}
+
+/// Merge one `shadow-tls-*` key into `pluginParam` — the reader builds the
+/// dict `{version, host, password}` key by key, so later keys merge into
+/// whatever earlier ones (or an explicit `plugin-param`) left behind.
+fn shadow_tls_param(existing: &str, key: &str, val: &str) -> String {
+    let mut m: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str::<serde_json::Value>(existing)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+    m.insert(key.to_string(), serde_json::Value::String(val.to_string()));
+    m.insert(
+        "version".to_string(),
+        m.get("version")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::String("2".to_string())),
+    );
+    serde_json::Value::Object(m).to_string()
 }
 
 /// `%XX` decoding for the `obfs-param` JSON, which cannot carry raw commas

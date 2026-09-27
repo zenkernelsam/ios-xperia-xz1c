@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use mlua::{AnyUserData, Function, LightUserData, Lua, MetaMethod, MultiValue, Table, Value};
 
 use crate::backend::{Backend, Server};
-use crate::io_util::{Stream, TcpStreamBox};
+use crate::io_util::Stream;
 use crate::tls;
 
 // ---------------------------------------------------------------------------
@@ -3493,7 +3493,7 @@ impl LuaBackend {
             None => {
                 let tcp = crate::chain_proxy::connect_server(&self.srv)?;
                 tcp.set_nodelay(true).ok();
-                Box::new(TcpStreamBox(tcp))
+                self.srv.shadow_tls_over(tcp)?
             }
         };
 
@@ -3726,6 +3726,7 @@ impl Stream for LuaStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io_util::TcpStreamBox;
     use std::net::TcpStream;
     use std::sync::Mutex as StdMutex;
 

@@ -13,7 +13,7 @@
 //! and it is what lets `poll_pipe` drive one of these.
 
 use super::{mkcp, obfs, ws, Backend, Datagrams, Server};
-use crate::io_util::{Stream, TcpStreamBox};
+use crate::io_util::Stream;
 use crate::tls;
 use crate::vmess::{self, Body, Keys, Sec, RESP_LEN_RECORD};
 use std::io::{self, Read, Write};
@@ -59,8 +59,11 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
     }
     let tcp = crate::chain_proxy::connect_server(srv)?;
     tcp.set_nodelay(true).ok();
+    // `plugin=shadow-tls` — the mimic handshake wraps the node socket before
+    // the backend's own stage (`supportsPluginForward`).
+    let io = srv.shadow_tls_over(tcp)?;
     if !srv.tls {
-        return Ok(Box::new(TcpStreamBox(tcp)));
+        return Ok(io);
     }
     let sni = if srv.sni.is_empty() {
         srv.host.clone()
@@ -68,8 +71,8 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         srv.sni.clone()
     };
     let roots = Arc::new(tls::public_roots());
-    Ok(Box::new(tls::connect_resolved(
-        tcp,
+    Ok(Box::new(tls::connect_over_resolved(
+        io,
         &sni,
         &srv.host,
         roots,

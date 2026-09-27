@@ -53,6 +53,9 @@ pub struct SudokuBackend {
     /// `socket_kind != Plain` — a mux-typed socket bypasses the chain
     /// proxy in `connectToAddress:server:`.
     chain_exempt: bool,
+    /// `plugin=shadow-tls` — the mimic handshake wraps the node socket
+    /// before the sudoku stage (`supportsPluginForward`).
+    stls: Option<crate::shadowtls::ShadowTlsCfg>,
 }
 
 /// `-[DLWServer sudoku_config]` validity gate + `createSudokuSettings`.
@@ -102,6 +105,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         method,
         seed,
         chain_exempt: srv.socket_kind(false) != crate::backend::SocketKind::Plain,
+        stls: srv.shadow_tls_cfg(),
     }))
 }
 
@@ -147,26 +151,42 @@ impl SudokuBackend {
         c
     }
 
-    fn connect(&self) -> io::Result<TcpStreamBox> {
+    fn connect(&self) -> io::Result<Box<dyn Stream>> {
         let tcp = crate::chain_proxy::connect_gated(
             &self.cfg.server_host,
             self.cfg.server_port,
             self.chain_exempt,
         )?;
         tcp.set_nodelay(true).ok();
-        Ok(TcpStreamBox(tcp))
+        match &self.stls {
+            Some(cfg) if cfg.version == 2 || cfg.version == 3 => {
+                Ok(Box::new(crate::shadowtls::connect(tcp, cfg)?))
+            }
+            Some(cfg) => Ok(Box::new(crate::tls::connect_over_resolved(
+                Box::new(TcpStreamBox(tcp)),
+                &cfg.peer,
+                &cfg.peer,
+                std::sync::Arc::new(crate::tls::public_roots()),
+                &cfg.alpn,
+                cfg.allow_insecure,
+                &crate::fragment::FragCfg::default(),
+                None,
+                None,
+            )?)),
+            None => Ok(Box::new(TcpStreamBox(tcp))),
+        }
     }
 
     /// `backendConnectWithHost` → `setupClient` → `backendHandshake`.
     fn handshake(
         &self,
-        sock: &mut TcpStreamBox,
+        sock: &mut dyn Stream,
         client: &mut Client,
         intent: u8,
         target: &[u8],
         mux_sid: Option<(u32, &[u8])>,
     ) -> io::Result<()> {
-        sock.0.set_read_timeout(Some(Duration::from_secs(15))).ok();
+        sock.set_read_timeout(Some(Duration::from_secs(15))).ok();
         // `tcpSocket:didConnectToHost:` — a handshake that cannot start is
         // `closeWithReason:@"sudoku handshake start failed"`; an empty one is
         // `writeProxyWithData:`'s `"sudoku backend produced empty handshake"`.
@@ -217,7 +237,7 @@ impl SudokuBackend {
                 sock.write_all(&open)?;
             }
         }
-        sock.0.set_read_timeout(Some(Duration::from_secs(300))).ok();
+        sock.set_read_timeout(Some(Duration::from_secs(300))).ok();
         Ok(())
     }
 }
@@ -240,7 +260,7 @@ impl Backend for SudokuBackend {
         }
         if self.cfg.native_mux {
             self.handshake(
-                &mut sock,
+                &mut *sock,
                 &mut client,
                 kip::KIP_START_MUX,
                 &[],
@@ -250,7 +270,7 @@ impl Backend for SudokuBackend {
                 inner: Arc::new(Mutex::new(Inner::mux(sock, client, 1))),
             }))
         } else {
-            self.handshake(&mut sock, &mut client, kip::KIP_OPEN_TCP, &addr, None)?;
+            self.handshake(&mut *sock, &mut client, kip::KIP_OPEN_TCP, &addr, None)?;
             Ok(Box::new(SudokuStream {
                 inner: Arc::new(Mutex::new(Inner::tcp(sock, client))),
             }))
@@ -280,7 +300,7 @@ impl Backend for SudokuBackend {
             ));
         }
         // UoT intent carries no target — destinations ride each datagram.
-        self.handshake(&mut sock, &mut client, kip::KIP_START_UOT, &[], None)?;
+        self.handshake(&mut *sock, &mut client, kip::KIP_START_UOT, &[], None)?;
         Ok(Box::new(SudokuUdp {
             inner: Arc::new(Mutex::new(Inner::uot(sock, client, addr))),
         }))
@@ -300,7 +320,7 @@ enum Kind {
 }
 
 struct Inner {
-    sock: TcpStreamBox,
+    sock: Box<dyn Stream>,
     client: Client,
     kind: Kind,
     /// Decrypted app plaintext awaiting `read` (post-mux for the mux kind).
@@ -315,7 +335,7 @@ struct Inner {
 }
 
 impl Inner {
-    fn tcp(sock: TcpStreamBox, client: Client) -> Inner {
+    fn tcp(sock: Box<dyn Stream>, client: Client) -> Inner {
         Inner {
             sock,
             client,
@@ -327,7 +347,7 @@ impl Inner {
             peer_fin: false,
         }
     }
-    fn mux(sock: TcpStreamBox, client: Client, sid: u32) -> Inner {
+    fn mux(sock: Box<dyn Stream>, client: Client, sid: u32) -> Inner {
         Inner {
             sock,
             client,
@@ -342,7 +362,7 @@ impl Inner {
             peer_fin: false,
         }
     }
-    fn uot(sock: TcpStreamBox, client: Client, addr: Vec<u8>) -> Inner {
+    fn uot(sock: Box<dyn Stream>, client: Client, addr: Vec<u8>) -> Inner {
         Inner {
             sock,
             client,
@@ -529,7 +549,7 @@ impl Inner {
                 }
                 self.flush()
             }
-            _ => self.sock.0.shutdown(std::net::Shutdown::Write),
+            _ => self.sock.shutdown_write(),
         }
     }
 
@@ -569,7 +589,7 @@ impl Stream for SudokuStream {
     }
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         let i = self.inner.lock().expect("sudoku session");
-        i.sock.0.set_nonblocking(on)
+        i.sock.set_nonblocking(on)
     }
     fn shareable_across_threads(&self) -> bool {
         false

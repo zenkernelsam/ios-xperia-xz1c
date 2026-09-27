@@ -15,7 +15,7 @@
 //! the backend works against a live server.
 
 use super::{obfs, ws, Backend, Datagrams, Server};
-use crate::io_util::{Stream, TcpStreamBox};
+use crate::io_util::Stream;
 use crate::socks::{decode_addr, encode_addr, encode_addr_parts};
 use crate::tls;
 use sha2::{Digest, Sha224};
@@ -122,7 +122,7 @@ impl Trojan {
             None => {
                 let stream = crate::chain_proxy::connect_server(&self.srv)?;
                 stream.set_nodelay(true).ok();
-                Box::new(TcpStreamBox(stream))
+                self.srv.shadow_tls_over(stream)?
             }
         };
         // Over TLS the handshake is completed during dial, so the poll loop

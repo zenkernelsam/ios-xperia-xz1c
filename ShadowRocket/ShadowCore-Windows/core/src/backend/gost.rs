@@ -32,11 +32,10 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{Backend, Datagrams, Server};
-use crate::io_util::{Stream, TcpStreamBox};
+use crate::io_util::Stream;
 use crate::socks::encode_addr_parts;
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -191,7 +190,7 @@ impl Write for GostStream {
 /// Datagram side — `isDatagram`: same TCP socket, `[len:2BE][payload]`
 /// frames, `self->buf` accumulation with the response+first-frame splice.
 struct GostUdp {
-    tcp: TcpStream,
+    tcp: Box<dyn Stream>,
     /// `self->buf` — the accumulation buffer `backendReadData` appends to.
     buf: Vec<u8>,
     /// `flags & 1` — response consumed, frames only from here.
@@ -247,7 +246,7 @@ impl Datagrams for GostUdp {
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
-        Some(crate::poller::socket(&self.tcp))
+        self.tcp.poll_socket()
     }
 }
 
@@ -264,16 +263,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
 }
 
 impl Gost {
-    /// Connect + emit the handshake (`backendHandshake`). The UDP
-    /// channel keeps a concrete `TcpStream` — it has no chained form.
-    fn open(&self, target: &str, datagram: bool) -> io::Result<TcpStream> {
-        let mut tcp = crate::chain_proxy::connect_server(&self.srv)?;
-        tcp.set_nodelay(true).ok();
-        self.open_handshake(&mut tcp, target, datagram)?;
-        Ok(tcp)
-    }
-
-    /// `open` parameterised on the transport — `dial_over` hands in the
+    /// `open_over` parameterised on the transport — `dial_over` hands in the
     /// forward hop's pipe; the handshake bytes ride it verbatim.
     fn open_over(
         &self,
@@ -286,7 +276,7 @@ impl Gost {
             None => {
                 let tcp = crate::chain_proxy::connect_server(&self.srv)?;
                 tcp.set_nodelay(true).ok();
-                Box::new(TcpStreamBox(tcp))
+                self.srv.shadow_tls_over(tcp)?
             }
         };
         self.open_handshake(&mut *io, target, datagram)?;
@@ -363,14 +353,15 @@ impl Gost {
     ) -> io::Result<Box<dyn Datagrams>> {
         let addr = encode_addr_parts(host, port)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut tcp = crate::chain_proxy::connect_server(&self.srv)?;
+        let tcp = crate::chain_proxy::connect_server(&self.srv)?;
         tcp.set_nodelay(true).ok();
-        tcp.write_all(&handshake(&self.srv, &addr, true))?;
+        let mut io = self.srv.shadow_tls_over(tcp)?;
+        io.write_all(&handshake(&self.srv, &addr, true))?;
         // Datagram channels are poll-driven: WouldBlock on recv is how the
         // associate loop knows nothing arrived.
-        tcp.set_nonblocking(true)?;
+        io.set_nonblocking(true)?;
         Ok(Box::new(GostUdp {
-            tcp,
+            tcp: io,
             buf: Vec::new(),
             ready: false,
             out: VecDeque::new(),
@@ -381,6 +372,8 @@ impl Gost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io_util::TcpStreamBox;
+    use std::net::TcpStream;
 
     fn srv() -> Server {
         Server {
@@ -461,7 +454,7 @@ mod tests {
     #[test]
     fn udp_frame_parse_after_response() {
         let mut u = GostUdp {
-            tcp: sockpair().0,
+            tcp: Box::new(TcpStreamBox(sockpair().0)),
             buf: Vec::new(),
             ready: false,
             out: VecDeque::new(),

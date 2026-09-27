@@ -288,7 +288,7 @@ fn connect_over_flags(
 /// store is per-`ClientConfig`, and a fresh config is built per connect —
 /// without one shared store, resumption never survives the connection.
 #[derive(Debug)]
-struct SharedSessionCache {
+pub(crate) struct SharedSessionCache {
     inner: Mutex<HashMap<String, SessionEntry>>,
 }
 
@@ -370,7 +370,7 @@ impl ClientSessionStore for SharedSessionCache {
     }
 }
 
-fn shared_session_cache() -> Arc<SharedSessionCache> {
+pub(crate) fn shared_session_cache() -> Arc<SharedSessionCache> {
     static CACHE: OnceLock<Arc<SharedSessionCache>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
@@ -687,7 +687,7 @@ pub fn parse_pin_sha256(s: &str) -> Option<[u8; 32]> {
 /// (`NoVerify`), which skips the whole check. Wraps the webpki verifier and
 /// downgrades only the name-mismatch errors; every other failure stays fatal.
 #[derive(Debug)]
-struct NameOffVerify(Arc<WebPkiServerVerifier>);
+pub(crate) struct NameOffVerify(pub(crate) Arc<WebPkiServerVerifier>);
 
 impl rustls::client::danger::ServerCertVerifier for NameOffVerify {
     fn verify_server_cert(

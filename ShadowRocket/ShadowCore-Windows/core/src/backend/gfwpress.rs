@@ -53,7 +53,7 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{Backend, Server};
-use crate::io_util::{Stream, TcpStreamBox};
+use crate::io_util::Stream;
 use crate::ssr::{base64_decode, rand_bytes};
 use md5::{Digest, Md5};
 
@@ -485,7 +485,7 @@ impl Backend for GfwPress {
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
         let tcp = crate::chain_proxy::connect_server(&self.srv)?;
         tcp.set_nodelay(true).ok();
-        self.dial_inner(Box::new(TcpStreamBox(tcp)), target)
+        self.dial_inner(self.srv.shadow_tls_over(tcp)?, target)
     }
 
     /// The chain leg — the emitted CONNECT packet and packet stream ride
@@ -566,6 +566,7 @@ impl GfwPress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io_util::TcpStreamBox;
     use std::io::ErrorKind;
     use std::net::TcpStream;
 

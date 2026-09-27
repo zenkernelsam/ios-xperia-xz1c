@@ -157,14 +157,39 @@ impl Brook {
     /// The record-layer stream for one transport choice: TCP for plain and
     /// `ws`, pinned TLS for `wss` (`flags&2` → `backendTlsSettings`).
     fn carrier(&self) -> io::Result<Carrier> {
+        // `plugin=shadow-tls` — the mimic handshake wraps the node socket
+        // under Brook's own stage (`supportsPluginForward`), so the record
+        // layer lands on `Carrier::Tls` whatever the obfs arm.
+        let stls = self.srv.shadow_tls_cfg();
         match self.srv.obfs.as_str() {
-            "" => Ok(Carrier::Plain(SsStream::open_with(
-                &self.srv,
-                self.params(),
-            )?)),
+            "" => {
+                if let Some(cfg) = stls {
+                    let tcp = crate::chain_proxy::connect_server(&self.srv)?;
+                    tcp.set_nodelay(true).ok();
+                    let io = crate::shadowtls::connect(tcp, &cfg)?;
+                    return Ok(Carrier::Tls(RecordStream::over(
+                        Box::new(io),
+                        self.params(),
+                    )?));
+                }
+                Ok(Carrier::Plain(SsStream::open_with(
+                    &self.srv,
+                    self.params(),
+                )?))
+            }
             "ws" | "websocket" => {
-                let mut tcp = crate::chain_proxy::connect_server(&self.srv)?;
+                let tcp = crate::chain_proxy::connect_server(&self.srv)?;
                 tcp.set_nodelay(true).ok();
+                if let Some(cfg) = stls {
+                    let mut io = crate::shadowtls::connect(tcp, &cfg)?;
+                    let tail = Brook::obfs_handshake(&mut io, &self.srv, false)?;
+                    let mut stream = RecordStream::over(Box::new(io), self.params())?;
+                    if !tail.is_empty() {
+                        stream.seed_read(&tail);
+                    }
+                    return Ok(Carrier::Tls(stream));
+                }
+                let mut tcp = tcp;
                 let tail = Brook::obfs_handshake(&mut tcp, &self.srv, false)?;
                 let mut stream = SsStream::with_tcp(tcp, self.params())?;
                 if !tail.is_empty() {
@@ -182,8 +207,8 @@ impl Brook {
                     self.srv.sni.clone()
                 };
                 let roots = Arc::new(tls::public_roots());
-                let mut t = tls::connect_resolved(
-                    tcp,
+                let mut t = tls::connect_over_resolved(
+                    self.srv.shadow_tls_over(tcp)?,
                     &sni,
                     &self.srv.host,
                     roots,

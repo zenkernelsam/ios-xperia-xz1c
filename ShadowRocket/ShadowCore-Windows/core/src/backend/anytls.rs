@@ -38,7 +38,7 @@
 //!   back through `DLWAnyTLSPacketParser`'s `[len:2][payload]` records.
 
 use crate::backend::Backend;
-use crate::io_util::{Stream, TcpStreamBox};
+use crate::io_util::Stream;
 use crate::socks::encode_addr_parts;
 use crate::tls;
 use std::collections::VecDeque;
@@ -663,7 +663,7 @@ impl AnyTls {
                 };
                 let roots = Arc::new(tls::public_roots());
                 Box::new(tls::connect_over_resolved(
-                    Box::new(TcpStreamBox(tcp)),
+                    self.srv.shadow_tls_over(tcp)?,
                     &sni,
                     &self.srv.host,
                     roots,

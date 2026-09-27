@@ -41,6 +41,7 @@ mod reject;
 #[cfg(unix)]
 mod relay_pool;
 mod rules;
+mod shadowtls;
 mod snell;
 mod socks;
 mod ssr;

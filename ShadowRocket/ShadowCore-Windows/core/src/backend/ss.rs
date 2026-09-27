@@ -15,7 +15,7 @@
 
 use super::{Backend, Datagrams, Server};
 use crate::cipher::{self, ss, Dispatch};
-use crate::io_util::{Stream, TcpStreamBox};
+use crate::io_util::Stream;
 use crate::socks::{encode_addr, encode_addr_parts};
 use crate::tls;
 use std::io::{self, Read, Write};
@@ -424,7 +424,8 @@ impl Shadowsocks {
         let srv = &self.srv;
         let tcp = crate::chain_proxy::connect_server(srv)?;
         tcp.set_nodelay(true).ok();
-        self.open_obfs_over(Box::new(TcpStreamBox(tcp)), false)
+        // `plugin=shadow-tls` wraps the socket under the obfs disguise.
+        self.open_obfs_over(srv.shadow_tls_over(tcp)?, false)
     }
 }
 
@@ -444,6 +445,17 @@ impl Backend for Shadowsocks {
         let header =
             encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if self.srv.obfs.is_empty() {
+            if let Some(cfg) = self.srv.shadow_tls_cfg() {
+                // `plugin=shadow-tls` — the mimic handshake wraps the node
+                // socket before the record layer speaks (`supportsPluginForward`).
+                let tcp = crate::chain_proxy::connect_server(&self.srv)?;
+                tcp.set_nodelay(true).ok();
+                let io = crate::shadowtls::connect(tcp, &cfg)?;
+                let mut stream = RecordStream::over(Box::new(io), self.params())?;
+                stream.write_all(&header)?;
+                stream.flush()?;
+                return Ok(Box::new(stream));
+            }
             let mut stream = SsStream::open(
                 &self.srv,
                 self.master.clone(),
@@ -518,15 +530,27 @@ impl Backend for Shadowsocks {
         }
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let s: Box<dyn Stream> = if self.srv.obfs.is_empty() {
-            let mut st = SsStream::open(
-                &self.srv,
-                self.master.clone(),
-                self.method.clone(),
-                self.key_len,
-            )?;
-            st.write_all(&head)?;
-            st.flush()?;
-            Box::new(st)
+            if let Some(cfg) = self.srv.shadow_tls_cfg() {
+                // `plugin=shadow-tls` — UoT rides the same wrapped socket
+                // as the TCP path.
+                let tcp = crate::chain_proxy::connect_server(&self.srv)?;
+                tcp.set_nodelay(true).ok();
+                let io = crate::shadowtls::connect(tcp, &cfg)?;
+                let mut st = RecordStream::over(Box::new(io), self.params())?;
+                st.write_all(&head)?;
+                st.flush()?;
+                Box::new(st)
+            } else {
+                let mut st = SsStream::open(
+                    &self.srv,
+                    self.master.clone(),
+                    self.method.clone(),
+                    self.key_len,
+                )?;
+                st.write_all(&head)?;
+                st.flush()?;
+                Box::new(st)
+            }
         } else {
             let mut st = RecordStream::over(self.open_obfs()?, self.params())?;
             st.write_all(&head)?;

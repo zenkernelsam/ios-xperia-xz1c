@@ -403,6 +403,119 @@ impl Server {
         }
         (self.host.clone(), insecure)
     }
+
+    /// `plugin=shadow-tls` — `-[DLWConfigReader parseProxyWithName:value:]`
+    /// builds `pluginParam = {version, host, password}` from the
+    /// `shadow-tls-*` keys. The mimic peer and the insecure flag depend on
+    /// `supportsSelfTLS` (`_backendTlsSettings` @ 0x1000ae0f0):
+    ///
+    /// - self-TLS backend → `tlsSettingsWithPeer:…plugin:NO` —
+    ///   `ShadowTLSPeerName = pluginParam.host || "www.apple.com"` and the
+    ///   socket's `allowInsecure` is the server's own flag. The backend TLS
+    ///   session still runs inside the mimic one (`config & 0x80` selects
+    ///   `kCFStreamSSLPeerName` on the second arming) — TLS-in-TLS.
+    /// - other backend → `_backendPluginTlsSettings` (`plugin:YES`) —
+    ///   `pluginTLSPeerWithAllowInsecure:` resolves `peer`, then `host`
+    ///   (Brook-wss uses `obfsHost || host`; Vmess/VLESS h2|grpc treat a
+    ///   `www.example.com` host as empty and fall to `address || host`),
+    ///   then `pluginParam.address`, then `host`; `allowInsecure` comes
+    ///   from `pluginParam.allowInsecure` only — nil.boolValue == 0.
+    pub fn shadow_tls_cfg(&self) -> Option<crate::shadowtls::ShadowTlsCfg> {
+        if self.plugin != "shadow-tls" {
+            return None;
+        }
+        let password = self.plugin_param_get("password").unwrap_or_default();
+        let version = self
+            .plugin_param_get("version")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(2);
+        let (peer, allow_insecure) = if self.supports_self_tls() {
+            (
+                self.plugin_param_get("host")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "www.apple.com".to_string()),
+                self.allow_insecure,
+            )
+        } else {
+            let host = self
+                .plugin_param_get("host")
+                .filter(|s| !s.is_empty())
+                .map(|h| {
+                    let vmess_h2 = matches!(self.kind.as_str(), "Vmess" | "VLESS")
+                        && matches!(self.obfs.as_str(), "h2" | "grpc");
+                    if (self.kind == "Brook" && self.obfs == "wss")
+                        || (vmess_h2 && h == "www.example.com")
+                    {
+                        // `pluginTLSPeer`'s per-type fallbacks — Brook-wss
+                        // prefers `obfsHost`; h2/grpc vmess treat the
+                        // sentinel host as unset.
+                        if vmess_h2 {
+                            self.plugin_param_get("address")
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| self.host.clone())
+                        } else {
+                            let oh = self.obfs_host();
+                            if oh.is_empty() {
+                                h
+                            } else {
+                                oh
+                            }
+                        }
+                    } else {
+                        h
+                    }
+                });
+            let peer = self
+                .plugin_param_get("peer")
+                .filter(|s| !s.is_empty())
+                .or(host)
+                .or_else(|| self.plugin_param_get("address").filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| self.host.clone());
+            let insecure = self
+                .plugin_param_raw("allowInsecure")
+                .map(|v| match &v {
+                    serde_json::Value::Bool(b) => *b,
+                    serde_json::Value::String(s) => s == "true" || s == "1",
+                    serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                    _ => false,
+                })
+                .unwrap_or(false);
+            (peer, insecure)
+        };
+        Some(crate::shadowtls::ShadowTlsCfg {
+            version,
+            peer,
+            password,
+            allow_insecure,
+            alpn: Vec::new(),
+        })
+    }
+
+    /// `supportsPluginForward`'s socket-level wrap — when the plugin is
+    /// `shadow-tls` the fresh node socket runs the mimic handshake before
+    /// any backend bytes move; otherwise the socket passes through boxed.
+    /// A `version` outside {"2","3"} leaves `GCDAsyncSocketShadowTLSVersion`
+    /// unset upstream — the parser never installs and the socket runs a
+    /// plain TLS handshake to the mimic peer instead.
+    pub fn shadow_tls_over(&self, tcp: std::net::TcpStream) -> io::Result<Box<dyn Stream>> {
+        match self.shadow_tls_cfg() {
+            Some(cfg) if cfg.version == 2 || cfg.version == 3 => {
+                Ok(Box::new(crate::shadowtls::connect(tcp, &cfg)?))
+            }
+            Some(cfg) => Ok(Box::new(crate::tls::connect_over_resolved(
+                Box::new(crate::io_util::TcpStreamBox(tcp)),
+                &cfg.peer,
+                &cfg.peer,
+                std::sync::Arc::new(crate::tls::public_roots()),
+                &cfg.alpn,
+                cfg.allow_insecure,
+                &crate::fragment::FragCfg::default(),
+                None,
+                None,
+            )?)),
+            None => Ok(Box::new(crate::io_util::TcpStreamBox(tcp))),
+        }
+    }
 }
 
 impl Default for Server {
@@ -1288,6 +1401,9 @@ pub struct TlsBackend {
     /// `kCFStreamSSLCertificates` — parsed `cert` client-auth identity
     /// (`-[DLWServer certs]`; only `supportsCert` backends ever have one).
     client: Option<crate::tls::ClientAuth>,
+    /// `plugin=shadow-tls` — `supportsPluginForward`'s socket-level wrap
+    /// under the backend's own TLS stage.
+    stls: Option<crate::shadowtls::ShadowTlsCfg>,
 }
 
 impl TlsBackend {
@@ -1307,6 +1423,7 @@ impl TlsBackend {
             frag: srv.fragment_cfg(),
             pin: srv.pin_sha256(),
             client: srv.client_auth(),
+            stls: srv.shadow_tls_cfg(),
         }
     }
 
@@ -1325,6 +1442,7 @@ impl TlsBackend {
             frag: crate::fragment::FragCfg::default(),
             pin: None,
             client: None,
+            stls: None,
         }
     }
 
@@ -1376,10 +1494,11 @@ impl Backend for TlsBackend {
     fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
         let tcp = crate::chain_proxy::connect_gated(&self.host, self.port, self.exempt)?;
         tcp.set_nodelay(true).ok();
-        Ok(Box::new(self.session(
-            Box::new(crate::io_util::TcpStreamBox(tcp)),
-            &self.sni,
-        )?))
+        let io: Box<dyn Stream> = match &self.stls {
+            Some(cfg) => Box::new(crate::shadowtls::connect(tcp, cfg)?),
+            None => Box::new(crate::io_util::TcpStreamBox(tcp)),
+        };
+        Ok(Box::new(self.session(io, &self.sni)?))
     }
 
     /// The `tlsWrap` connect leg — `backendConnectWithHost:onPort:`'s

@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, UdpSocket};
+use std::net::UdpSocket;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1445,7 +1445,7 @@ impl Session {
 // ---------------------------------------------------------------------------
 
 enum Io {
-    Tcp(TcpStream),
+    Tcp(Box<dyn Stream>),
     Udp(UdpSocket),
 }
 
@@ -1459,7 +1459,7 @@ struct Inner {
 impl Inner {
     fn poll_socket(&self) -> crate::poller::Socket {
         match &self.io {
-            Io::Tcp(t) => crate::poller::socket(t),
+            Io::Tcp(t) => t.poll_socket().unwrap_or(usize::MAX as _),
             Io::Udp(u) => crate::poller::socket(u),
         }
     }
@@ -1492,10 +1492,9 @@ impl Inner {
     }
 
     fn flush_pending(&mut self) -> io::Result<()> {
-        let Io::Tcp(t) = &self.io else {
+        let Io::Tcp(t) = &mut self.io else {
             return Ok(());
         };
-        let mut t = t;
         while !self.sess.pending_wire.is_empty() {
             let n = self.sess.pending_wire.len().min(8192);
             match t.write(&self.sess.pending_wire[..n]) {
@@ -1706,7 +1705,7 @@ fn open(srv: &Server, target_addr: &[u8], datagram: bool) -> io::Result<Inner> {
     } else {
         let t = crate::chain_proxy::connect_server(srv)?;
         t.set_nodelay(true).ok();
-        Io::Tcp(t)
+        Io::Tcp(srv.shadow_tls_over(t)?)
     };
     let mut inner = Inner {
         sess,
