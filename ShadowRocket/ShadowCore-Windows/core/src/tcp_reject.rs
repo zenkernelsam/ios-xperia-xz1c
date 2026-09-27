@@ -16,11 +16,17 @@
 //!   that is the claim layer's reply queue, which lands the packet back
 //!   on the client stack as if the tunnel had delivered it.
 //!
-//! Deliberately not cloned: the `240.x.x.x`-first-octet and
-//! `"Shadowrocket"`-prefixed-IPv6 arms feed `DLWLwipRouteManager`, the
-//! engine's own outbound route table — it rewrites the source of packets
-//! the tunnel generated itself, and this stack originates no such
-//! packets yet.
+//! - `DLWLwipRouteManager`'s unrouted arm (`inputPacket:`'s block) — a
+//!   TCP segment to `240.0.0.0/8`, or to the `"Shadowrocket"`-prefixed
+//!   IPv6 shadow form whose tail's first byte is `240`, consults the
+//!   route map and, missing, is answered at the dispatch with a crafted
+//!   reset of its own shape: `RST|ACK` unconditionally, `seq` = the
+//!   segment's acknowledgement number, `ack` = its sequence + 1.
+//!   The map itself is never populated on this platform — `handleAddress:`
+//!   only runs for `DLWTcpSocket::tun_connectToAddress:` type-5 sockets,
+//!   the `createTCPConnectionThroughTunnelToEndpoint:` provider-API
+//!   loopback, and L3 decisions here dial the backend's inner stack
+//!   directly — so the unrouted arm is the whole observable contract.
 
 use std::net::Ipv4Addr;
 
@@ -92,6 +98,61 @@ pub fn black_hole_rst(packet: &[u8], black_hole: Ipv4Addr) -> Option<Vec<u8>> {
                 return None;
             }
             rst6(packet)
+        }
+        _ => None,
+    }
+}
+
+/// `DLWLwipRouteManager`'s demux gate and unrouted answer, in one: the
+/// gate is the same one `translateAndWritePackets:` runs — IPv4 TCP whose
+/// destination's first octet is `240`, or IPv6 TCP whose destination is
+/// the `"Shadowrocket"`-prefixed shadow form with `240` as the tail's
+/// first byte. The route map this platform can never populate stands in
+/// for the miss, so the answer is the crafted reset directly.
+pub fn route_rst(packet: &[u8]) -> Option<Vec<u8>> {
+    match *packet.first()? >> 4 {
+        4 => {
+            if packet.len() < 40 || packet[9] != 6 || packet[16] != 240 {
+                return None;
+            }
+            let mut out = packet[..40].to_vec();
+            out[12..16].copy_from_slice(&packet[16..20]);
+            out[16..20].copy_from_slice(&packet[12..16]);
+            out[2..4].copy_from_slice(&40u16.to_be_bytes());
+            out[10..12].fill(0);
+            // `sub_1000210C0` sums the header over its IHL — bounded by the
+            // truncated frame for a packet that arrived with options.
+            let ihl = ((out[0] as usize) & 0x0F) * 4;
+            let ip_sum = checksum(&out[..ihl.clamp(20, out.len())]);
+            out[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+            write_route_rst(&mut out, 20, &packet[20..40]);
+            let mut pseudo = Vec::with_capacity(32);
+            pseudo.extend_from_slice(&out[12..20]);
+            pseudo.extend_from_slice(&[0, 6, 0, 20]);
+            pseudo.extend_from_slice(&out[20..40]);
+            out[36..38].copy_from_slice(&checksum(&pseudo).to_be_bytes());
+            Some(out)
+        }
+        6 => {
+            if packet.len() < 60 || packet[6] != 6 {
+                return None;
+            }
+            let dst = &packet[24..40];
+            if dst[..12] != b"Shadowrocket"[..] || dst[12] != 240 {
+                return None;
+            }
+            let mut out = packet[..60].to_vec();
+            out[8..24].copy_from_slice(&packet[24..40]);
+            out[24..40].copy_from_slice(&packet[8..24]);
+            out[4..6].copy_from_slice(&20u16.to_be_bytes());
+            write_route_rst(&mut out, 40, &packet[40..60]);
+            let mut pseudo = Vec::with_capacity(56);
+            pseudo.extend_from_slice(&out[8..40]);
+            pseudo.extend_from_slice(&20u32.to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, 6]);
+            pseudo.extend_from_slice(&out[40..60]);
+            out[56..58].copy_from_slice(&checksum(&pseudo).to_be_bytes());
+            Some(out)
         }
         _ => None,
     }
@@ -183,6 +244,20 @@ fn write_rst(out: &mut [u8], off: usize, tcp_in: &[u8], flags_in: u8, consumed: 
     }
     out[off + 12] = (tcp_in[12] & 0x0F) | 0x50;
     out[off + 14..off + 20].fill(0);
+}
+
+/// The RouteManager arm's reset head — its own shape, not `write_rst`'s:
+/// `RST|ACK` regardless of what the segment carried, `seq` copied from the
+/// incoming acknowledgement field, `ack` one number past the incoming
+/// sequence. The data-offset, window and urgent bytes keep whatever the
+/// packet already had — the binary's inline block touches nothing else.
+fn write_route_rst(out: &mut [u8], off: usize, tcp_in: &[u8]) {
+    out[off..off + 2].copy_from_slice(&tcp_in[2..4]);
+    out[off + 2..off + 4].copy_from_slice(&tcp_in[0..2]);
+    out[off + 4..off + 8].copy_from_slice(&tcp_in[8..12]);
+    let seq_in = u32::from_be_bytes([tcp_in[4], tcp_in[5], tcp_in[6], tcp_in[7]]);
+    out[off + 8..off + 12].copy_from_slice(&seq_in.wrapping_add(1).to_be_bytes());
+    out[off + 13] = 0x14;
 }
 
 #[cfg(test)]
@@ -331,5 +406,89 @@ mod tests {
         u[9] = 17;
         assert!(echo_back(&u).is_none());
         assert!(echo_back(&syn6([0x20; 16], 0x02)).is_none());
+    }
+
+    /// The shadow-route gate: TCP to `240/8` is the RouteManager's, and with
+    /// the route table this platform never populates the answer is always
+    /// the crafted reset — `RST|ACK` unconditionally, not `write_rst`'s
+    /// ACK-conditioned shape.
+    #[test]
+    fn a_syn_to_a_shadow_address_earns_the_route_reset() {
+        let dst: Ipv4Addr = Ipv4Addr::new(240, 0, 0, 7);
+        let rst = route_rst(&syn4(dst, 0x02)).expect("a reset");
+        assert_eq!(rst.len(), 40);
+        assert_eq!(&rst[12..16], &dst.octets(), "the shadow answers");
+        assert_eq!(&rst[16..20], &[192, 168, 1, 7], "back to the client");
+        assert_eq!(rst[33], 0x14, "RST|ACK — always this flag");
+        // seq = the incoming ack field (zero on a SYN); ack = seq + 1.
+        assert_eq!(&rst[24..28], &[0, 0, 0, 0]);
+        assert_eq!(
+            u32::from_be_bytes(rst[28..32].try_into().unwrap()),
+            0x1111_2223
+        );
+        assert_eq!(checksum(&rst[..20]), 0, "the header checksum is right");
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&rst[12..20]);
+        pseudo.extend_from_slice(&[0, 6, 0, 20]);
+        pseudo.extend_from_slice(&rst[20..40]);
+        assert_eq!(checksum(&pseudo), 0, "the TCP checksum is right");
+    }
+
+    /// An ACK-bearing segment gets the same `RST|ACK` — where `write_rst`
+    /// would have sent a bare RST, the route arm copies the incoming ack
+    /// into seq and still owns seq + 1.
+    #[test]
+    fn an_ack_segment_earns_rst_ack_from_the_route_arm() {
+        let mut p = syn4(Ipv4Addr::new(240, 1, 2, 3), 0x10);
+        p[28..32].copy_from_slice(&0x9999_0000u32.to_be_bytes()); // an ack field
+        let rst = route_rst(&p).expect("a reset");
+        assert_eq!(rst[33], 0x14, "RST|ACK even for an ACK segment");
+        assert_eq!(
+            u32::from_be_bytes(rst[24..28].try_into().unwrap()),
+            0x9999_0000,
+            "seq is the segment's own acknowledgement"
+        );
+        assert_eq!(
+            u32::from_be_bytes(rst[28..32].try_into().unwrap()),
+            0x1111_2223,
+            "ack owns one number past its sequence"
+        );
+    }
+
+    /// The v6 shadow form is `"Shadowrocket"` plus a tail whose first byte
+    /// is 240 — the demux's exact gate; a plain v6 240-prefixed address is
+    /// not it.
+    #[test]
+    fn the_v6_shadow_form_resets_and_a_plain_v6_does_not() {
+        let mut dst = [0u8; 16];
+        dst[..12].copy_from_slice(b"Shadowrocket");
+        dst[12] = 240;
+        dst[15] = 9;
+        let rst = route_rst(&syn6(dst, 0x02)).expect("a reset");
+        assert_eq!(rst.len(), 60);
+        assert_eq!(&rst[8..24], &dst, "the shadow answers");
+        assert_eq!(&rst[24..40], &[0x20; 16]);
+        assert_eq!(rst[53], 0x14);
+        assert_eq!(
+            u32::from_be_bytes(rst[48..52].try_into().unwrap()),
+            0x3333_4445,
+            "ack = seq + 1"
+        );
+
+        dst[12] = 241;
+        assert!(
+            route_rst(&syn6(dst, 0x02)).is_none(),
+            "tail byte is the gate"
+        );
+        let mut plain = [0u8; 16];
+        plain[0] = 240;
+        assert!(
+            route_rst(&syn6(plain, 0x02)).is_none(),
+            "a v6 address that merely starts with 240 is not the shadow form"
+        );
+        // UDP to a shadow address is not the TCP arm's business.
+        let mut udp = syn4(Ipv4Addr::new(240, 0, 0, 1), 0x02);
+        udp[9] = 17;
+        assert!(route_rst(&udp).is_none());
     }
 }

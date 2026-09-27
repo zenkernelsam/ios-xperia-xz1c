@@ -969,7 +969,8 @@ impl Claim for Entry {
                 let pool = self.pool.lock().expect("pool");
                 (
                     icmp::inspect(packet, &pool, auto_reply),
-                    crate::tcp_reject::black_hole_rst(packet, pool.black_hole_address()),
+                    crate::tcp_reject::black_hole_rst(packet, pool.black_hole_address())
+                        .or_else(|| crate::tcp_reject::route_rst(packet)),
                 )
             };
             if let Some(bytes) = rst {
