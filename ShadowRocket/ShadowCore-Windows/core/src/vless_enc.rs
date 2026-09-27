@@ -287,6 +287,12 @@ impl EncAead {
         self.inner.seal_aad(nonce, aad, pt)
     }
 
+    /// `vless_enc_aead_open` — internal nonce (`a5 == 0` arm: bump then open).
+    pub fn open(&mut self, aad: &[u8], ct: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        self.bump();
+        self.inner.open_aad(&self.nonce, aad, ct)
+    }
+
     /// `vless_enc_aead_open` — explicit nonce.
     pub fn open_with(
         &self,
@@ -763,6 +769,9 @@ pub struct ClientFlight {
     pub client_dk: [u8; MLKEM_DK_LEN],
     /// a1+992 — client's own X25519 private key.
     pub client_x25519: [u8; X25519_BYTES],
+    /// The 1216-byte `ek‖xpub` plaintext that was sealed into the flight —
+    /// the binary reuses it as the write-side AEAD's BLAKE3 context.
+    pub client_blob: Vec<u8>,
     /// Record-boundary marks (offset, gap_ms) — `v36+3`/`v36+24` — the
     /// transport splits the write at these offsets and sleeps the gaps.
     pub split_points: Vec<(usize, u32)>,
@@ -898,6 +907,7 @@ pub fn build_client_flight(
         last_secret: last_ss,
         client_dk: dk,
         client_x25519: xpriv,
+        client_blob: blob,
         split_points,
     })
 }
@@ -973,5 +983,250 @@ mod flight_tests {
         assert_eq!(f.split_points.last().unwrap().0, f.bytes.len());
         assert!(f.split_points.iter().all(|p| p.0 >= 16 + 96 + 1250));
         let _ = mat_end;
+    }
+}
+
+/// `VLESS_ENC_MAX_NONCE` — twelve 0xFF bytes; the sentinel nonce for the
+/// server's first flight record.
+pub const MAX_NONCE: [u8; 12] = [0xff; 12];
+
+/// State after the server flight is consumed (`VLESS_ENC_connect` states
+/// 3→6): the transcript-bound write/read AEADs, the 96-byte key material,
+/// and — for `random` mode — the CTR streams armed at `a1+848`.
+pub struct ServerHandshake {
+    /// a1+216 — seal context for post-handshake writes.
+    pub write_aead: EncAead,
+    /// a1+224 — open context for post-handshake reads.
+    pub read_aead: EncAead,
+    /// a1+100..196 — `mlkem_ss ‖ x25519_ss ‖ client_ss` (96 bytes).
+    pub keymat: [u8; 96],
+    /// Random-mode stream masks (write keyed on the client seed IV, read
+    /// on the server-plaintext prefix) — `a1+240`/`a1+848`.
+    pub write_ctr: Option<CtrMask>,
+    pub read_ctr: Option<CtrMask>,
+    /// Resumption ticket with its expiry (`vless_enc_ctx_store_cached_ticket`).
+    pub ticket: Option<([u8; 32], u64)>,
+    /// Bytes consumed from the fed buffer.
+    pub consumed: usize,
+}
+
+/// Consume the server flight from `buf` — mirrors `VLESS_ENC_connect`
+/// states 2..6: the MAX_NONCE blob, decapsulation, keymat assembly, the
+/// transcript AEADs, the sealed ticket record, and the pad record.
+/// Returns `Ok(None)` until `buf` holds a complete flight.
+pub fn client_consume_server_flight(
+    ctx: &EncCtx,
+    flight: &ClientFlight,
+    aes_hardware: bool,
+    buf: &[u8],
+) -> Result<Option<ServerHandshake>, String> {
+    // Server blob: 1120-byte plaintext (mlkem ct ‖ x25519 pub) sealed to
+    // 1136 bytes, opened under the one-shot aead with the max nonce.
+    const BLOB_PT: usize = MLKEM_CT_LEN + X25519_BYTES; // 1120
+    const BLOB_CT: usize = BLOB_PT + 16; // 1136
+    if buf.len() < BLOB_CT {
+        return Ok(None);
+    }
+    let mut one_shot = EncAead::new(&flight.seed, &flight.last_secret, aes_hardware)?;
+    let pt = one_shot
+        .open_with(&MAX_NONCE, &[], &buf[..BLOB_CT])
+        .map_err(|e| format!("server flight open: {e}"))?
+        .ok_or("server flight tag mismatch")?;
+    if pt.len() != BLOB_PT {
+        return Err("server flight plaintext must be 1120 bytes".into());
+    }
+
+    // keymat = mlkem_ss ‖ x25519_ss ‖ client_ss   (a1+100, 96 bytes)
+    let mlkem_ss =
+        mlkem768_decaps(&flight.client_dk, &pt[..MLKEM_CT_LEN]).ok_or("mlkem decaps failed")?;
+    let peer_pub: &[u8; 32] = pt[MLKEM_CT_LEN..].try_into().unwrap();
+    let x_ss = x25519(&flight.client_x25519, peer_pub).ok_or("x25519 low-order")?;
+    let mut keymat = [0u8; 96];
+    keymat[..32].copy_from_slice(&mlkem_ss);
+    keymat[32..64].copy_from_slice(&x_ss);
+    keymat[64..].copy_from_slice(&flight.last_secret);
+
+    // Transcript-bound record AEADs: write ctx = our sealed-blob plaintext,
+    // read ctx = the server's decrypted blob.
+    let write_aead = EncAead::new(&flight.client_blob, &keymat, aes_hardware)?;
+    let mut read_aead = EncAead::new(&pt, &keymat, aes_hardware)?;
+
+    // Random mode arms both CTR streams (a1+848); read IV = plaintext
+    // prefix at a1+856.
+    let (write_ctr, read_ctr) = if ctx.auth == Auth::Random {
+        let iv: [u8; 16] = pt[..16].try_into().unwrap();
+        (
+            Some(CtrMask::new(&keymat, &flight.seed)),
+            Some(CtrMask::new(&keymat, &iv)),
+        )
+    } else {
+        (None, None)
+    };
+
+    // Next record: 48-byte seal → 32-byte ticket payload; its BE16 head
+    // is the TTL (0 clears the cached ticket).
+    let mut consumed = BLOB_CT;
+    let mut ticket = None;
+    if buf.len() < consumed + 48 {
+        return Ok(None);
+    }
+    let trec = read_aead
+        .open(&[], &buf[consumed..consumed + 48])
+        .map_err(|e| format!("ticket record: {e}"))?
+        .ok_or("ticket record tag mismatch")?;
+    consumed += 48;
+    if trec.len() != 32 {
+        return Err("ticket record must be 32 bytes".into());
+    }
+    let ttl = u16::from_be_bytes([trec[0], trec[1]]) as u64;
+    if ttl >= 1 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut t = [0u8; 32];
+        t.copy_from_slice(&trec);
+        ticket = Some((t, now + ttl));
+    }
+
+    // Then: 18-byte seal → BE16 pad length, followed by that many sealed
+    // pad bytes (state 4/5 → 6).
+    if buf.len() < consumed + 18 {
+        return Ok(None);
+    }
+    let lrec = read_aead
+        .open(&[], &buf[consumed..consumed + 18])
+        .map_err(|e| format!("pad-len record: {e}"))?
+        .ok_or("pad-len record tag mismatch")?;
+    consumed += 18;
+    let pad_len = u16::from_be_bytes([lrec[0], lrec[1]]) as usize;
+    if pad_len >= 1 {
+        if buf.len() < consumed + pad_len {
+            return Ok(None);
+        }
+        let _pad = read_aead
+            .open(&[], &buf[consumed..consumed + pad_len])
+            .map_err(|e| format!("pad record: {e}"))?
+            .ok_or("pad record tag mismatch")?;
+        consumed += pad_len;
+    }
+
+    Ok(Some(ServerHandshake {
+        write_aead,
+        read_aead,
+        keymat,
+        write_ctr,
+        read_ctr,
+        ticket,
+        consumed,
+    }))
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+
+    const B64T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    fn b64_key(raw: &[u8]) -> String {
+        let mut out = String::new();
+        let mut acc = 0u32;
+        let mut bits = 0;
+        for &b in raw {
+            acc = (acc << 8) | b as u32;
+            bits += 8;
+            while bits >= 6 {
+                bits -= 6;
+                out.push(B64T[(acc >> bits) as usize & 63] as char);
+            }
+        }
+        if bits > 0 {
+            out.push(B64T[((acc << (6 - bits)) & 63) as usize] as char);
+        }
+        out
+    }
+
+    /// Full `native.1rtt` round-trip: the server harness parses the client
+    /// flight, derives the peer secrets, emits its sealed blob + ticket +
+    /// pad records, then `client_consume_server_flight` must land on the
+    /// same 96-byte keymat and cross-compatible AEADs.
+    #[test]
+    fn handshake_roundtrip_native_x25519() {
+        let (srv_pub, srv_priv) = x25519_keypair();
+        let ctx = EncCtx::parse(&format!(
+            "mlkem768x25519plus.native.1rtt.{}",
+            b64_key(&srv_pub)
+        ))
+        .unwrap()
+        .unwrap();
+        let flight = build_client_flight(&ctx, true, true).unwrap();
+        assert_eq!(flight.bytes[..16], flight.seed);
+
+        // ---- server side ----
+        let seed: &[u8; 16] = flight.bytes[..16].try_into().unwrap();
+        let cli_pub: &[u8; 32] = flight.bytes[16..48].try_into().unwrap();
+        let client_ss = x25519(&srv_priv, cli_pub).unwrap();
+        assert_eq!(client_ss, flight.last_secret);
+
+        // Server opens the one-shot flight aead (ctx=seed, data=ss).
+        let mut srv_open = EncAead::new(seed, &client_ss, true).unwrap();
+        let lpt = srv_open.open(&[], &flight.bytes[48..66]).unwrap().unwrap();
+        assert_eq!(u16::from_be_bytes([lpt[0], lpt[1]]), 1232);
+        let blob_pt = srv_open
+            .open(&[], &flight.bytes[66..66 + 1232])
+            .unwrap()
+            .unwrap();
+        assert_eq!(blob_pt.len(), 1216);
+        assert_eq!(blob_pt, flight.client_blob);
+        let padlen_pt = srv_open
+            .open(&[], &flight.bytes[1298..1316])
+            .unwrap()
+            .unwrap();
+        let _padlen = u16::from_be_bytes([padlen_pt[0], padlen_pt[1]]);
+
+        // Server encapsulates to the client's sealed ek and answers.
+        let (ct, mlkem_ss) = mlkem768_encaps(&blob_pt[..1184]).unwrap();
+        let (srv2_pub, srv2_priv) = x25519_keypair();
+        let cli_xpub: &[u8; 32] = blob_pt[1184..].try_into().unwrap();
+        let x_ss = x25519(&srv2_priv, cli_xpub).unwrap();
+        let mut sblob = ct.to_vec();
+        sblob.extend_from_slice(&srv2_pub);
+        assert_eq!(sblob.len(), 1120);
+
+        let mut keymat = [0u8; 96];
+        keymat[..32].copy_from_slice(&mlkem_ss);
+        keymat[32..64].copy_from_slice(&x_ss);
+        keymat[64..].copy_from_slice(&client_ss);
+
+        // Server blob is one-shot sealed under MAX_NONCE; its records then
+        // ride the transcript-bound aead (ctx = server plaintext blob).
+        let srv_w1 = EncAead::new(seed, &client_ss, true).unwrap();
+        let mut wire = srv_w1.seal_with(&MAX_NONCE, &[], &sblob).unwrap();
+        let mut srv_w = EncAead::new(&sblob, &keymat, true).unwrap();
+        let mut srv_r = EncAead::new(&blob_pt, &keymat, true).unwrap();
+
+        let mut ticket_pt = [7u8; 32];
+        ticket_pt[..2].copy_from_slice(&3600u16.to_be_bytes());
+        wire.extend_from_slice(&srv_w.seal(&[], &ticket_pt).unwrap());
+        wire.extend_from_slice(&srv_w.seal(&[], &encode_length(0)).unwrap());
+
+        // ---- client consumes ----
+        let hs = client_consume_server_flight(&ctx, &flight, true, &wire)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hs.keymat, keymat);
+        let (t, _exp) = hs.ticket.unwrap();
+        assert_eq!(&t[..4], &ticket_pt[..4]);
+        assert_eq!(hs.consumed, wire.len());
+        assert!(hs.write_ctr.is_none() && hs.read_ctr.is_none());
+
+        // Cross-AEAD: client write direction opens on the server side and
+        // vice versa (nonces aligned — both fresh counters).
+        let mut hs_w = hs.write_aead;
+        let sealed = hs_w.seal(&[], b"ping").unwrap();
+        let got = srv_r.open(&[], &sealed).unwrap().unwrap();
+        assert_eq!(got, b"ping");
+        let reply = srv_w.seal(&[], b"pong").unwrap();
+        let mut hs_r = hs.read_aead;
+        assert_eq!(hs_r.open(&[], &reply).unwrap().unwrap(), b"pong");
     }
 }
