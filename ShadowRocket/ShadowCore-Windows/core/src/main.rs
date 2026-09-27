@@ -37,6 +37,7 @@ mod poller;
 mod queue;
 mod quic;
 mod quic_sni;
+mod rabbit;
 mod reject;
 #[cfg(unix)]
 mod relay_pool;

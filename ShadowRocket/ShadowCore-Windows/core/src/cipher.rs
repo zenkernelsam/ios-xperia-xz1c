@@ -522,8 +522,8 @@ fn aez384_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
 fn lea_gcm_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
     pending("lea-gcm")
 }
-fn rabbit_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
-    pending("rabbit128-poly1305")
+fn rabbit_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    Ok(Box::new(crate::rabbit::RabbitPoly::new(key)?))
 }
 fn deoxys_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
     pending("deoxys-ii-256")
@@ -578,6 +578,12 @@ pub fn key_len_for(method: &str) -> Option<usize> {
         "aes-192-gcm" => Some(24),
         "aes-256-gcm" => Some(32),
         "chacha20-ietf-poly1305" | "chacha20-poly1305" => Some(32),
+        "aez-384" => Some(48),
+        "lea-128-gcm" => Some(16),
+        "lea-192-gcm" => Some(24),
+        "lea-256-gcm" => Some(32),
+        "rabbit128-poly1305" => Some(16),
+        "deoxys-ii-256" | "deoxys-ii-256-128" => Some(32),
         _ => None,
     }
 }
