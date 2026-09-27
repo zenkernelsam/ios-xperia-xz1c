@@ -64,6 +64,7 @@ mod udp_relay;
 mod vless;
 mod vless_enc;
 mod vless_stream;
+mod vless_vision;
 mod vmess;
 mod xhttp;
 mod xhttp2;
