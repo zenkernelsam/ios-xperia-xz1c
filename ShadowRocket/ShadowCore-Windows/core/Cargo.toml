@@ -68,6 +68,7 @@ crc32c = "0.6.8"
 reed-solomon-erasure = "6.0.0"
 pbkdf2 = "0.13.0"
 twofish = "0.8"
+ml-kem = "=0.2.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Security", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
