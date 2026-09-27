@@ -198,7 +198,13 @@ struct Http {
     password: String,
     method: String,
     padding: bool,
-    tls: Option<(String, String, bool, crate::fragment::FragCfg)>,
+    tls: Option<(
+        String,
+        String,
+        bool,
+        crate::fragment::FragCfg,
+        Option<[u8; 32]>,
+    )>,
     /// `socket_kind != Plain` — a mux/L3-classified server bypasses the
     /// global chain proxy (`connectToAddress:server:`'s `type <= 1` gate).
     exempt: bool,
@@ -227,6 +233,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             srv.cert.clone(),
             srv.allow_insecure,
             srv.fragment_cfg(),
+            srv.pin_sha256(),
         ))
     } else {
         None
@@ -259,7 +266,7 @@ impl Http {
             None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "no transport")),
         };
         match &self.tls {
-            Some((sni, cert, insecure, frag)) => {
+            Some((sni, cert, insecure, frag, pin)) => {
                 let roots = Arc::new(tls::pinned_roots(cert)?);
                 Ok(Box::new(tls::connect_over_resolved(
                     base,
@@ -269,6 +276,7 @@ impl Http {
                     &[],
                     *insecure,
                     frag,
+                    *pin,
                 )?))
             }
             None => Ok(base),

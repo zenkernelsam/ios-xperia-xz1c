@@ -872,6 +872,7 @@ impl H2MuxSession {
                 &alpn,
                 srv.allow_insecure,
                 &srv.fragment_cfg(),
+                srv.pin_sha256(),
             )?)
         } else {
             Box::new(TcpStreamBox(tcp))

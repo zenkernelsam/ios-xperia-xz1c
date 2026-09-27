@@ -2151,6 +2151,7 @@ impl Resolver {
                 roots,
                 &[b"dot".to_vec()],
                 server.skip_cert_verify(),
+                server.pin_sha256(),
             )?;
             return Ok(Pooled::Tls(tls));
         }
@@ -2477,8 +2478,14 @@ impl Resolver {
         } else {
             &[b"h2".to_vec(), b"http/1.1".to_vec()]
         };
-        let mut tls =
-            tls::connect_with(sock, server.peer(), roots, alpn, server.skip_cert_verify())?;
+        let mut tls = tls::connect_with(
+            sock,
+            server.peer(),
+            roots,
+            alpn,
+            server.skip_cert_verify(),
+            server.pin_sha256(),
+        )?;
         let h2 = tls.alpn().as_deref() == Some(b"h2");
         let answer = doh::exchange(&mut tls, h2, server, query)?;
         if !h2 {

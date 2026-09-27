@@ -52,7 +52,7 @@ pub fn connect_over(
     server_name: &str,
     roots: Arc<RootCertStore>,
 ) -> io::Result<TlsStream> {
-    connect_over_with(sock, server_name, roots, &[], false)
+    connect_over_with(sock, server_name, roots, &[], false, None)
 }
 
 /// `connect` with the knobs `tlsSettingsForTcpSocket:` carries: the ALPN list
@@ -67,6 +67,7 @@ pub fn connect_with(
     roots: Arc<RootCertStore>,
     alpn: &[Vec<u8>],
     allow_insecure: bool,
+    pin: Option<[u8; 32]>,
 ) -> io::Result<TlsStream> {
     connect_over_with(
         Box::new(TcpStreamBox(sock)),
@@ -74,6 +75,7 @@ pub fn connect_with(
         roots,
         alpn,
         allow_insecure,
+        pin,
     )
 }
 
@@ -97,7 +99,9 @@ pub fn resolve_peer_name<'a>(peer: &'a str, host: &'a str) -> (&'a str, bool) {
 /// configured peer (`sni`/`obfsHost`/plugin peer already resolved, but not
 /// the empty→host fallback), `host` is the server host the off/nosni arm
 /// falls back to. `frag` is `Server::fragment_cfg()` — the
-/// `GCDAsyncSocketSSLFragment` dict's record-rewrite spec.
+/// `GCDAsyncSocketSSLFragment` dict's record-rewrite spec — and `pin` is
+/// `Server::pin_sha256()`, the `GCDAsyncSocketSSLPinSHA256` entry.
+#[allow(clippy::too_many_arguments)]
 pub fn connect_over_resolved(
     sock: Box<dyn Stream>,
     peer: &str,
@@ -106,9 +110,10 @@ pub fn connect_over_resolved(
     alpn: &[Vec<u8>],
     allow_insecure: bool,
     frag: &crate::fragment::FragCfg,
+    pin: Option<[u8; 32]>,
 ) -> io::Result<TlsStream> {
     let (name, name_off) = resolve_peer_name(peer, host);
-    connect_over_flags(sock, name, roots, alpn, allow_insecure, name_off, frag)
+    connect_over_flags(sock, name, roots, alpn, allow_insecure, name_off, frag, pin)
 }
 
 /// `connect_resolved` for the `TcpStream` entry points.
@@ -121,6 +126,7 @@ pub fn connect_resolved(
     alpn: &[Vec<u8>],
     allow_insecure: bool,
     frag: &crate::fragment::FragCfg,
+    pin: Option<[u8; 32]>,
 ) -> io::Result<TlsStream> {
     connect_over_resolved(
         Box::new(TcpStreamBox(sock)),
@@ -130,6 +136,7 @@ pub fn connect_resolved(
         alpn,
         allow_insecure,
         frag,
+        pin,
     )
 }
 
@@ -140,6 +147,7 @@ pub fn connect_over_with(
     roots: Arc<RootCertStore>,
     alpn: &[Vec<u8>],
     allow_insecure: bool,
+    pin: Option<[u8; 32]>,
 ) -> io::Result<TlsStream> {
     connect_over_flags(
         sock,
@@ -149,12 +157,16 @@ pub fn connect_over_with(
         allow_insecure,
         false,
         &crate::fragment::FragCfg::default(),
+        pin,
     )
 }
 
 /// Shared body of the connect family: `name_off` is `GCDAsyncSocketSSLPeerNameOff` —
 /// name-check suppressed with the chain still verified (`NameOffVerify`),
-/// independent of `allow_insecure` (`SSLAllowInsecure` → `NoVerify`).
+/// independent of `allow_insecure` (`SSLAllowInsecure` → `NoVerify`). `pin` is
+/// `GCDAsyncSocketSSLPinSHA256` — a presented-cert DER SHA-256 match is the
+/// whole verification (`PinVerify`); `allow_insecure` still wins when both
+/// are set, since the binary installs no verify path at all then.
 /// `frag` wraps the transport below the session — the binary intercepts
 /// the socket's write path (`GCDSSLFragment`), so the rewritten records
 /// are what rustls' `write_tls` hands out.
@@ -167,6 +179,7 @@ fn connect_over_flags(
     allow_insecure: bool,
     name_off: bool,
     frag: &crate::fragment::FragCfg,
+    pin: Option<[u8; 32]>,
 ) -> io::Result<TlsStream> {
     let sock = crate::fragment::FragmentStream::wrap(sock, frag);
     let builder = ClientConfig::builder();
@@ -174,6 +187,11 @@ fn connect_over_flags(
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth()
+    } else if let Some(pin) = pin {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinVerify::new(pin)))
             .with_no_client_auth()
     } else if name_off {
         let inner = WebPkiServerVerifier::builder(roots)
@@ -418,6 +436,135 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
             RSA_PKCS1_SHA1,
         ]
     }
+}
+
+/// `GCDAsyncSocketSSLPinSHA256` → `OpenSSLSetPinSHA256`: when `hpkp` parses to
+/// a 32-byte pin, the verify callback is `OpenSSLCertVerifyPinSHA256` →
+/// `OpenSSLCertVerifyStackX509` — SHA-256 of each presented certificate's DER
+/// (`X509_digest`) compared against the pin; any match verifies and
+/// **short-circuits SecTrust entirely** — no name, chain, or expiry check.
+/// The handshake signature still has to verify (`verify_tls1x_signature`),
+/// matching OpenSSL checking CertificateVerify regardless of the trust
+/// callback's answer.
+#[derive(Debug)]
+struct PinVerify {
+    pin: [u8; 32],
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl PinVerify {
+    fn new(pin: [u8; 32]) -> Self {
+        Self {
+            pin,
+            algs: rustls::crypto::CryptoProvider::get_default()
+                .map(|p| p.signature_verification_algorithms.clone())
+                .unwrap_or_else(|| {
+                    rustls::crypto::ring::default_provider().signature_verification_algorithms
+                }),
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinVerify {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use sha2::Digest;
+        let pinned = std::iter::once(end_entity.as_ref())
+            .chain(intermediates.iter().map(|c| c.as_ref()))
+            .any(|der| sha2::Sha256::digest(der)[..] == self.pin[..]);
+        if pinned {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Other(rustls::OtherError(Arc::new(PinMismatch))),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+#[derive(Debug)]
+struct PinMismatch;
+impl std::error::Error for PinMismatch {}
+impl std::fmt::Display for PinMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no certificate in the chain matched the pin")
+    }
+}
+
+/// `-[NSString hexToPinSHA256Data]` + `-[DLWServer parsePinSHA256]`: the hpkp
+/// string is walked pairwise — `:` and `-` are skipped *between* pairs, each
+/// pair decodes two nibbles into one byte, and the walk stops at 32 bytes.
+/// Non-hex characters are not rejected: they produce the nibble the binary's
+/// arithmetic yields (digit→c-48, 'A'-'F'→c-55, 'a'-'f'→c-87, else 0), and a
+/// trailing odd character pairs with the NUL terminator (lo nibble 0). The
+/// only validity gate is emitting exactly 32 bytes — longer inputs truncate.
+pub fn parse_pin_sha256(s: &str) -> Option<[u8; 32]> {
+    fn nibble(c: u8) -> u8 {
+        let d = c.wrapping_sub(b'0');
+        if d < 10 {
+            d
+        } else if c.wrapping_sub(b'A') <= 5 {
+            c.wrapping_sub(b'A' - 10)
+        } else if c.wrapping_sub(b'a') < 6 {
+            c.wrapping_sub(b'a' - 10)
+        } else {
+            0
+        }
+    }
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let (mut n, mut i, mut emitted) = (0usize, 0usize, 0usize);
+    loop {
+        while i < b.len() && (b[i] == b':' || b[i] == b'-') {
+            i += 1;
+        }
+        if i + 1 > b.len() {
+            break;
+        }
+        let lo = if i + 1 < b.len() { nibble(b[i + 1]) } else { 0 };
+        out[n] = (nibble(b[i]) << 4) | lo;
+        emitted = n + 1;
+        if n <= 30 {
+            i += 2;
+            n += 1;
+            if i < b.len() {
+                continue;
+            }
+        }
+        break;
+    }
+    (emitted == 32).then_some(out)
 }
 
 /// `GCDAsyncSocketSSLPeerNameOff` → `OpenSSLSetPeerDomainNameOff`: the leaf's
@@ -761,6 +908,99 @@ mod tests {
                 .verify_server_cert(&leaf, &[], &right, &[], now)
                 .is_ok(),
             "correct name still verifies"
+        );
+    }
+
+    /// `hexToPinSHA256Data`: hex pairs, `:`/`-` skipped between pairs,
+    /// exactly-32-bytes-or-nothing, truncation past 32, and the binary's
+    /// quirks — an odd tail pairs with NUL, and non-hex chars decode by the
+    /// same arithmetic rather than failing.
+    #[test]
+    fn parse_pin_sha256_follows_hex_to_pin_sha256_data() {
+        let hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let want: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(
+            parse_pin_sha256(hex),
+            Some(<[u8; 32]>::try_from(&want[..]).unwrap())
+        );
+        // Colons and dashes are separators between pairs.
+        let colons = want
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        assert_eq!(
+            parse_pin_sha256(&colons),
+            Some(<[u8; 32]>::try_from(&want[..]).unwrap())
+        );
+        let dashes = colons.replace(':', "-");
+        assert_eq!(
+            parse_pin_sha256(&dashes),
+            Some(<[u8; 32]>::try_from(&want[..]).unwrap())
+        );
+        // Uppercase parses the same ('A'-'F' → c-55).
+        assert_eq!(parse_pin_sha256(&hex.to_uppercase()), parse_pin_sha256(hex));
+        // Short/long: the only gate is exactly 32 emitted bytes — extra input
+        // truncates rather than failing.
+        assert_eq!(parse_pin_sha256(&hex[..62]), None);
+        assert_eq!(
+            parse_pin_sha256(&format!("{hex}ff00")),
+            parse_pin_sha256(hex)
+        );
+        assert_eq!(parse_pin_sha256(""), None);
+        // 63 chars: the odd tail pairs with the NUL terminator (lo nibble 0).
+        let mut odd = want.clone();
+        odd[31] &= 0xf0;
+        assert_eq!(
+            parse_pin_sha256(&hex[..63]),
+            Some(<[u8; 32]>::try_from(&odd[..]).unwrap())
+        );
+        // ':' inside a pair position is not a separator — it decodes as a
+        // nibble via the arithmetic (58-48=10 fails the digit test, so it
+        // lands in the else-0 arm) — "a:..." yields 0xa0 then keeps pairing.
+        assert_eq!(parse_pin_sha256(&format!("a:{}", &hex[..62])), {
+            let mut g = vec![0xa0u8];
+            g.extend_from_slice(&want[..31]);
+            Some(<[u8; 32]>::try_from(&g[..]).unwrap())
+        });
+    }
+
+    /// `OpenSSLCertVerifyStackX509` with a pin: any presented certificate
+    /// whose DER SHA-256 equals the pin verifies — leaf or an intermediate —
+    /// and that alone decides, with no name or chain check at all. A
+    /// non-matching chain fails.
+    #[test]
+    fn pin_verify_matches_any_chain_cert_and_nothing_else() {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::UnixTime;
+        use sha2::Digest;
+
+        let leaf = CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::LEAF_PEM));
+        let ca = CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::CA_PEM));
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_775_846_400));
+        let any_name = ServerName::try_from("unrelated.invalid".to_string()).unwrap();
+
+        let leaf_pin = sha2::Sha256::digest(&leaf);
+        let v = PinVerify::new(leaf_pin.into());
+        assert!(
+            v.verify_server_cert(&leaf, &[ca.clone()], &any_name, &[], now)
+                .is_ok(),
+            "leaf pin verifies with a foreign name and no roots"
+        );
+
+        let ca_pin = sha2::Sha256::digest(&ca);
+        let v = PinVerify::new(ca_pin.into());
+        assert!(
+            v.verify_server_cert(&leaf, &[ca.clone()], &any_name, &[], now)
+                .is_ok(),
+            "an intermediate match also verifies"
+        );
+        assert!(
+            v.verify_server_cert(&leaf, &[], &any_name, &[], now)
+                .is_err(),
+            "the pinned cert absent from the chain fails"
         );
     }
 

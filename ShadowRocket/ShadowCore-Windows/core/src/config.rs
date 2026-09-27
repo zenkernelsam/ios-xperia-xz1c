@@ -812,10 +812,13 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
         // types carry the uuid through `password` or JSON `uuid`).
         "uuid" if s.kind == "Juicity" => s.user = v.trim().to_string(),
         "uuid" => s.uuid = v.trim().to_string(),
-        // `pinned-certchain-sha256`/`pinSHA256` → `hpkp`.
-        "pinSHA256" | "pinned-certchain-sha256" | "pinned_certchain_sha256" => {
-            s.hpkp = v.trim().to_string()
-        }
+        // `pinned-certchain-sha256`/`pinSHA256` → `hpkp` (the reader's
+        // Juicity remap); `server-cert-fingerprint-sha256` → `hpkp`
+        // (the generic TLS arm, all types).
+        "pinSHA256"
+        | "pinned-certchain-sha256"
+        | "pinned_certchain_sha256"
+        | "server-cert-fingerprint-sha256" => s.hpkp = v.trim().to_string(),
         // SSH: `idle-timeout` → `keepalive` (seconds).
         "idle-timeout" | "idle_timeout" => s.keepalive = v.trim().parse().unwrap_or(0),
         // `ws-path` → `path` (the reader defaults "/" when absent — the

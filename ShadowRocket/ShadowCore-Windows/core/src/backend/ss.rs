@@ -380,6 +380,7 @@ impl Shadowsocks {
                 &[],
                 srv.allow_insecure,
                 &srv.fragment_cfg(),
+                srv.pin_sha256(),
             )?))
         };
         match srv.obfs.as_str() {

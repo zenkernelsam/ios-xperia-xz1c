@@ -196,9 +196,10 @@ pub struct Server {
     /// nonce[20..24].
     #[serde(default)]
     pub ota: bool,
-    /// `hpkp` in the original's server description — the SSH host-key pin:
-    /// base64 of the expected SHA-256 fingerprint of the wire host-key blob.
-    /// Only checked when the decoded length is exactly 32 bytes.
+    /// `hpkp` in the original's server description — two consumers read it
+    /// raw: the SSH host-key pin (base64/hex fingerprint of the wire blob)
+    /// and `pinSHA256`, the TLS certificate pin parsed as colon/dash hex
+    /// (`server-cert-fingerprint-sha256`). Only checked at exactly 32 bytes.
     #[serde(default)]
     pub hpkp: String,
     /// `uuid` in the original's server description — the per-node identifier
@@ -305,6 +306,14 @@ impl Server {
     /// `PacketsEnd == 0` (`initWithDict:` returning nil).
     pub fn fragment_cfg(&self) -> crate::fragment::FragCfg {
         crate::fragment::parse_fragment(&self.fragment)
+    }
+
+    /// `-[DLWServer pinSHA256]` → `-[NSString hexToPinSHA256Data]`: `hpkp`
+    /// parsed as colon/dash-separated hex, valid only at exactly 32 bytes —
+    /// `GCDAsyncSocketSSLPinSHA256`. The same `hpkp` ivar also feeds the SSH
+    /// host-key check, which wants a different encoding — both read it raw.
+    pub fn pin_sha256(&self) -> Option<[u8; 32]> {
+        crate::tls::parse_pin_sha256(&self.hpkp)
     }
 
     /// `-[DLWServer tlsPeerWithAllowInsecure:]` — the SNI the TLS stage
@@ -1253,6 +1262,8 @@ pub struct TlsBackend {
     exempt: bool,
     /// `GCDAsyncSocketSSLFragment` — the server's parsed `fragment` spec.
     frag: crate::fragment::FragCfg,
+    /// `GCDAsyncSocketSSLPinSHA256` — `pinSHA256` (hpkp hex → 32 bytes).
+    pin: Option<[u8; 32]>,
 }
 
 impl TlsBackend {
@@ -1271,6 +1282,7 @@ impl TlsBackend {
             tls_wrap: false,
             exempt: srv.socket_kind(false) != SocketKind::Plain,
             frag: srv.fragment_cfg(),
+            pin: srv.pin_sha256(),
         }
     }
 
@@ -1288,6 +1300,7 @@ impl TlsBackend {
             tls_wrap: true,
             exempt: false,
             frag: crate::fragment::FragCfg::default(),
+            pin: None,
         }
     }
 
@@ -1328,6 +1341,7 @@ impl TlsBackend {
             &self.alpn,
             self.allow_insecure,
             &self.frag,
+            self.pin,
         )
     }
 }

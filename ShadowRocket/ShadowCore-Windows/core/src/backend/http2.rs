@@ -185,6 +185,7 @@ impl Http2 {
                     &[b"h2".to_vec()],
                     self.srv.allow_insecure,
                     &self.srv.fragment_cfg(),
+                    self.srv.pin_sha256(),
                 )?;
                 Ok(Box::new(s))
             }

@@ -3168,3 +3168,51 @@ nightly-gated; REALITY needs forged-ClientHello transport. `hpkp`/
 `pinSHA256` (hexToPinSHA256Data: hex pairs, `:`/`-` skipped, 32B) is
 the remaining implementable item — verifier needs
 `OpenSSLCertVerifyStackX509` decode first.
+
+## A94 — TLS certificate pin (GCDAsyncSocketSSLPinSHA256 / hpkp)
+
+Binary contract (`-[DLWServer pinSHA256]` 0x100068da8 → `parsePinSHA256`
+→ `-[NSString hexToPinSHA256Data]` 0x100125b28; consumer
+`OpenSSLCertVerifyPinSHA256`/`OpenSSLCertVerifySSLPinSHA256` →
+`OpenSSLCertVerifyStackX509` 0x1002318cc): config
+`server-cert-fingerprint-sha256` → `hpkp` (Juicity adds
+`pinned_certchain_sha256`/`pinned-certchain-sha256`/`pinSHA256` aliases).
+The hpkp string parses pairwise — `:`/`-` skipped *between* pairs, two
+nibbles per byte, walk stops at 32 bytes; non-hex chars decode via the
+nibble arithmetic (digit c-48, 'A'-'F' c-55, 'a'-'f' c-87, else 0 —
+no error), an odd tail pairs with the NUL terminator (lo 0). Only
+gate: exactly 32 emitted bytes (`pinSHA256` returns nil otherwise;
+`OpenSSLSetPinSHA256` also rejects len!=32).
+
+Verify: with a pin, the callback walks the presented chain —
+SHA-256 of each cert's DER (`X509_digest`) memcmp'd against the pin;
+any match → verified, **short-circuiting SecTrust entirely** (no
+name/chain/expiry check). Non-match → -67808 hard fail.
+`SSLAllowInsecure` still wins: `OpenSSLSetVerifyMode` sets
+VERIFY_NONE, the callback never runs.
+
+`-[DLWDNSServer pinSHA256]` reads `pin_sha256`/`pin-sha256` dict keys
+through the same hex parser — the DoT/DoH TLS gets a pin too.
+
+Implementation: `core/src/tls.rs` — `parse_pin_sha256` (faithful
+pairwise walk incl. garbage-nibble + NUL-tail quirks) and `PinVerify`
+(verifier: DER SHA-256 match on leaf or any intermediate → verified,
+no roots consulted; handshake signatures still verified via
+`rustls::crypto::verify_tls1x_signature` + the default provider's
+`WebPkiSupportedAlgorithms` — OpenSSL checks CertificateVerify
+regardless of the trust callback). `connect_over_flags` verifier order
+= insecure → pin → name_off → webpki. `Server::pin_sha256()` +
+`DnsServer::pin_sha256()` accessors; `connect_resolved`/
+`connect_over_resolved`/`connect_with`/`connect_over_with` take
+`pin: Option<[u8;32]>`; all TCP-TLS call sites + TlsBackend field +
+Http/Socks TLS tuples updated; DoT/DoH sites pass
+`server.pin_sha256()` (backendPreTlsSettings does NOT carry pin in
+the binary — `tls_wrap_with` untouched).
+
+Verified (`cargo test`, exit 0): `tls::tests` 24/24 — new
+`parse_pin_sha256_follows_hex_to_pin_sha256_data` (plain/colon/dash/
+uppercase, 62-char reject, 64+ truncation, 63-char NUL-tail, `:` in
+pair position → 0xa0) and `pin_verify_matches_any_chain_cert_and_
+nothing_else` (leaf pin verifies with foreign name + no roots;
+intermediate pin verifies; absent pin fails). Swept families +
+dns_server + config 262/262. `cargo fmt --check` clean.

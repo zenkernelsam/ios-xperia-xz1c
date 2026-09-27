@@ -699,6 +699,7 @@ impl OcDevice {
             &[],
             srv.allow_insecure,
             &srv.fragment_cfg(),
+            srv.pin_sha256(),
         )?;
 
         let mut st = AuthState::new();

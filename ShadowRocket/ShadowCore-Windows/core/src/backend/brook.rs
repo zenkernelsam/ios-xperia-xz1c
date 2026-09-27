@@ -200,6 +200,7 @@ impl Brook {
                     &[],
                     self.srv.allow_insecure,
                     &self.srv.fragment_cfg(),
+                    self.srv.pin_sha256(),
                 )?;
                 let tail = Brook::obfs_handshake(&mut t, &self.srv, true)?;
                 let mut stream = RecordStream::over(Box::new(t), self.params())?;

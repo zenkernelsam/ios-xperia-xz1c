@@ -303,6 +303,16 @@ impl DnsServer {
             .is_some_and(|v| v == "true")
     }
 
+    /// `-[DLWDNSServer pinSHA256]` — `pin_sha256`, else `pin-sha256`, through
+    /// the same `hexToPinSHA256Data`; 32 bytes or nothing.
+    pub fn pin_sha256(&self) -> Option<[u8; 32]> {
+        let raw = self
+            .dict
+            .get("pin_sha256")
+            .or_else(|| self.dict.get("pin-sha256"))?;
+        crate::tls::parse_pin_sha256(raw)
+    }
+
     /// `isPOST` — `post` in the fragment; DoH over HTTP/2 submits GET unless
     /// this is `true` (the HTTP/1.1 path posts unconditionally).
     pub fn is_post(&self) -> bool {

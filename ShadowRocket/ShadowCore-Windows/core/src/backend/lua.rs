@@ -3535,6 +3535,7 @@ impl LuaBackend {
                 &[],
                 self.srv.allow_insecure,
                 &self.srv.fragment_cfg(),
+                self.srv.pin_sha256(),
             )?);
         }
 
