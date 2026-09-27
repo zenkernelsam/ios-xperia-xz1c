@@ -482,9 +482,13 @@ pub fn rand_between(lo: u64, hi: u64) -> u64 {
 /// rule. With no rules configured the default is sizes [111..=1111,
 /// 0..=3333] and a single gap (74% chance of 0..=111, else 0).
 pub fn create_padding(ctx: &EncCtx) -> (Vec<u64>, Vec<u64>) {
+    // `v13 = min(count, 8)` — the binary walks at most 8 rules of each
+    // kind; `chance <= rand(0..=100)` rolls 0 (so chance=100 still misses
+    // on the 1/101 boundary roll).
     let roll = |rules: &[PadRule]| -> Vec<u64> {
         rules
             .iter()
+            .take(8)
             .map(|r| {
                 if r.chance as u64 <= rand_between(0, 100) {
                     0
@@ -583,9 +587,23 @@ mod mask_tests {
             max: 9,
         });
         let (sizes, gaps) = create_padding(&ctx);
-        assert!((40..=60).contains(&sizes[0]));
+        // chance=100 still rolls 0 when rand_between(0,100) hits 100 —
+        // the binary's `<=` makes that a real 1/101 edge.
+        assert!(sizes[0] == 0 || (40..=60).contains(&sizes[0]));
         assert_eq!(sizes[1], 0); // 0% chance always rolls 0
-        assert!((7..=9).contains(&gaps[0]));
+        assert!(gaps[0] == 0 || (7..=9).contains(&gaps[0]));
+
+        // >8 rules are ignored past the eighth (binary caps at v13=8).
+        let mut ctx = EncCtx::default();
+        for _ in 0..10 {
+            ctx.size_rules.push(PadRule {
+                chance: 0,
+                min: 1,
+                max: 1,
+            });
+        }
+        let (sizes, _) = create_padding(&ctx);
+        assert_eq!(sizes.len(), 8);
     }
 
     #[test]
