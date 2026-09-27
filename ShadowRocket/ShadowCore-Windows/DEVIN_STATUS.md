@@ -250,3 +250,44 @@ incl. multi-record 20KB both directions).
 Remaining: 0-RTT cached-ticket client flight arm (`ctx+36` path),
 VLESS_STREAM glue (`set_enc_ctx`/`write_handshake` drive sites),
 VISION padding/unpadding, and XTLS flow passthrough flags.
+
+---
+
+## Portability probe — all five cross-targets link green (2025-09-28)
+
+The mandate requires the portable core to migrate to Linux, macOS,
+Android, HarmonyOS. The full cross toolchain is now proven end-to-end
+from this Windows workspace (all artifacts under `.tools/` + `core/target/`):
+
+| target                         | toolchain                          | result |
+|--------------------------------|------------------------------------|--------|
+| x86_64-unknown-linux-gnu       | zig cc via `.tools/zigcc.exe`      | ELF x86-64 pie, dynamic, exit 0 |
+| aarch64-unknown-linux-musl     | zig cc, `-C link-self-contained=no`| ELF aarch64 static, exit 0 |
+| aarch64-linux-android          | NDK r28c clang via `androcc.exe`   | ELF aarch64 pie, Android 24, exit 0 |
+| aarch64-unknown-linux-ohos     | DevEco clang via `ohoscc.exe`      | ELF aarch64 pie, musl interp, exit 0 |
+| aarch64-apple-darwin           | zig cc + bundled libSystem.tbd     | Mach-O arm64 exe, exit 0 |
+
+Recipe preserved in `core/scripts/cross.sh` (per-target env invocations).
+
+Toolchain work this session (`.tools/` is untracked infrastructure):
+
+- `zigcc.go` now expands rustc's `@linker-arguments` rsp line-wise
+  with `\`-unescaping, then re-emits a clang-syntax rsp for `zig cc`
+  — the expanded argv (≈456 args) previously blew past the 32 KiB
+  CreateProcess limit and killed zig silently (empty stderr, exit 1).
+- Strips flags zig's linkers reject: `-Wl,--fix-cortex-a53-843419`
+  (aarch64 erratum thunk), `-Wl,-exported_symbols_list` + path
+  (Mach-O dylib export list), `-liconv` on macos targets (iconv
+  folded into libSystem since macOS 11; zig ships libSystem.tbd only).
+- musl self-contained crt objects duplicate zig's own musl crt —
+  `link-self-contained=no` hands crt/libc fully to zig.
+
+Source fix caught by the probe (real portability bug):
+
+- `kcptun/session.rs` `setsock_buf` unconditionally imported
+  `std::os::windows::io` + `windows_sys` — cfg-gated into
+  windows/unix/noop variants (commit `11bdb223`).
+
+Windows `cargo build` re-verified green after the cfg-gate (1m05s,
+only pre-existing deprecation warnings). A `subst W:` drive maps the
+workspace to dodge the `Cisco He` path space.
