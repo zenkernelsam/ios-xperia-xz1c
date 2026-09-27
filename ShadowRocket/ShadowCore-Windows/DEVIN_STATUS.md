@@ -166,3 +166,54 @@ Verification: `cargo test cipher` 28/0 (+3 ignored); aegis suite 2/2;
 `cargo fmt` clean; `cargo test` full run 1315 pass, 2 environment-network
 flakes (dns_tunnel tests dialing live resolvers: os error 10060/10054 —
 unrelated to crypto surface), 153 ignored.
+
+## A98 (in progress) — VLESS-ENC subsystem from PacketTunnel internals
+
+Commits `be993704`, `319e10fd`, `5956be0c`, `1a043ef4`, `ce31089c`,
+`f94108ce` — `core/src/vless_enc.rs` (~1500 lines, all decoded from
+`_vless_enc_*` corpus + live IDA, not from any upstream source).
+
+- Slice 1: strict unpadded base64url (`vless_enc_base64url_decode`),
+  spec-string parser (`vless_enc_parse_key` — `mlkem768x25519plus.
+  <native|xorpub|random>.<1rtt|0rtt>.keys/padding` fields; >19-char
+  segments are keys decoding to exactly 1184B (mlkem ek) or 32B
+  (x25519 pub); ≤19-char first-16 are padding tokens), `[17 03 03]`
+  header codec (len<=17000), BE16 length codec, BLAKE3 derive-key
+  (incl. the raw-bytes-context hazmat path `init_derive_key_raw`),
+  record AEAD (AES-256-GCM w/ AES hw else ChaCha20-Poly1305), 12-byte
+  BE nonce counter, `parse_padding` A-B-C triplets (even=size, odd=gap,
+  first must clear 100-35-35, cap 8 per list).
+- Slice 2: `rand_between` inclusive rejection sampling; `CtrMask` =
+  AES-256-CTR keyed `derive_key("VLESS", seed)` (BoringSSL ctr128 BE);
+  `create_padding` `{chance,min,max}` rolls + defaults
+  (sizes 111-1111/0-3333, gap 74% roll of 0-111).
+- Slice 3: ML-KEM-768 (`ek`1184/`dk`2400/`ct`1088/`ss`32) + X25519
+  wrappers; ACVP FIPS-203 keygen+encaps and RFC7748 §5.2 KATs.
+- Slice 4: `build_client_flight` — rand16 seed; per-key material
+  (mlkem ct 1088 / x25519 pub 32); xorpub/random blob-seed CTR mask;
+  ≥2nd keys get their first 32B chain-masked by prev-ss CTR; 32B
+  hash(next-key) chain field after each non-last key; one-shot AEAD
+  (ctx=seed16, data=last_ss) seals the client keypair blob
+  (ek‖xpub=1216→1232) plus pad-len/pad records; split table ≤9
+  boundaries from pad-region start.
+- Slice 5: `client_consume_server_flight` — MAX_NONCE(0xFF×12) one-shot
+  open of the server's [ct1088‖xpub32] blob; decap+DH → keymat96 =
+  mlkem_ss‖x_ss‖client_ss; write/read AEADs keyed by the respective
+  plaintext blobs; sealed ticket record (BE16 TTL) + pad record;
+  random-mode CTR arming (write iv=client seed, read iv=server pt
+  prefix).
+- Slice 6: `EncSession` post-handshake record I/O — 8192B chunking,
+  header = `17 03 03 ‖ BE16(pt+16)` as AAD, random-mode CTR on headers
+  only, MAX_NONCE key rotation keyed by the just-written wire record,
+  partial-header accumulation, 0-RTT 16B server-seed prefix, binary's
+  -8/-10/-11 error codes. A real bug caught by the loopback test: AAD
+  must be the *decoded* header, not the masked wire bytes.
+
+Verification: `cargo test vless_enc` 17/17 green (parser/codec,
+rand/padding, ACVP ML-KEM-768 keygen+encaps, RFC7748, flight layout,
+ss-chaining, full native/xorpub/random handshake+session loopbacks
+incl. multi-record 20KB both directions).
+
+Remaining: 0-RTT cached-ticket client flight arm (`ctx+36` path),
+VLESS_STREAM glue (`set_enc_ctx`/`write_handshake` drive sites),
+VISION padding/unpadding, and XTLS flow passthrough flags.
