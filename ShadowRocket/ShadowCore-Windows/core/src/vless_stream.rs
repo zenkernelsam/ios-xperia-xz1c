@@ -397,7 +397,7 @@ impl EncEngine {
 
 /// Sink callback (+64/+72): `sink(contig_ring_bytes, kind_bit14) -> n`;
 /// `n < 0` is ERR_SINK (-8), `0` means blocked (CE880 returns 0).
-type Sink = Box<dyn FnMut(&[u8], bool) -> i64>;
+type Sink = Box<dyn FnMut(&[u8], bool) -> i64 + Send>;
 
 /// `vless_stream_st` — the enc arm. `flags` keeps the +40 dword so the
 /// vision/ssl bits behave the same when those slots arrive.
@@ -555,7 +555,7 @@ impl VlessStream {
     /// pulled via `get_ciphertext`.
     pub fn set_write_callback<F>(&mut self, f: F)
     where
-        F: FnMut(&[u8], bool) -> i64 + 'static,
+        F: FnMut(&[u8], bool) -> i64 + Send + 'static,
     {
         self.sink = Some(Box::new(f));
     }
@@ -1206,6 +1206,7 @@ mod tests {
     use crate::vless_enc::session_tests::{b64_key, server_open_flight};
     use crate::vless_enc::{x25519_keypair, CtrMask, EncAead, EncSession};
     use crate::vmess::CMD_TCP;
+    use std::sync::{Arc, Mutex};
 
     fn ctx_for(auth: &str, srv_pub: &[u8; 32]) -> EncCtx {
         EncCtx::parse(&format!(
@@ -1441,14 +1442,14 @@ mod tests {
         let mut st = VlessStream::new();
         st.set_vless_enable(true);
         st.attach_engine(EncEngine::new(ctx, flight, true).unwrap());
-        let acc = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let acc = Arc::new(Mutex::new(Vec::new()));
         let acc2 = acc.clone();
         st.set_write_callback(move |buf, _kind| {
-            acc2.borrow_mut().extend_from_slice(buf);
+            acc2.lock().unwrap().extend_from_slice(buf);
             buf.len() as i64
         });
         st.handshake();
         assert!(st.get_ciphertext().is_empty());
-        assert!(!acc.borrow().is_empty(), "sink saw the flight");
+        assert!(!acc.lock().unwrap().is_empty(), "sink saw the flight");
     }
 }

@@ -807,6 +807,24 @@ impl Backend for Vless {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        // VLESS Encryption: `vlessStreamInit` owns the whole connection —
+        // the head rides inside the tunnel and this object replaces the
+        // plain VlessStream/vision_wrap pair. A mux group for an enc
+        // server is not wired here; per-connection is the bounded arm.
+        let enc_ctx = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)?;
+        if let Some(ctx) = enc_ctx {
+            let head =
+                crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, self.srv.xtls)
+                    .map_err(invalid)?;
+            let inner = open_obfs(&self.srv, &[])?;
+            return Ok(Box::new(EncVlessStream::new(
+                inner,
+                ctx,
+                self.srv.xtls,
+                self.uuid,
+                &head,
+            )?));
+        }
         // Same `setServer:`/`sessionClass` gate as `Vmess` — VLESS shares
         // `DLWVmessBackend` in the binary.
         match mux_route(&self.srv, false)? {
@@ -849,6 +867,16 @@ impl Backend for Vless {
     fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
         let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, self.srv.xtls)
             .map_err(invalid)?;
+        if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)? {
+            let inner = open_obfs_over(&self.srv, transport, &[])?;
+            return Ok(Box::new(EncVlessStream::new(
+                inner,
+                ctx,
+                self.srv.xtls,
+                self.uuid,
+                &head,
+            )?));
+        }
         let inner = open_obfs_over(&self.srv, transport, &head)?;
         Ok(vision_wrap(VlessStream::new(inner), &self.srv, self.uuid))
     }
@@ -1458,6 +1486,228 @@ fn vision_wrap(s: VlessStream, srv: &Server, uuid: [u8; 16]) -> Box<dyn Stream> 
         Box::new(crate::xtls::VisionStream::new(Box::new(s), uuid))
     } else {
         Box::new(s)
+    }
+}
+
+/// `EVP_has_aes_hardware` — the binary's AEAD selector: AES-256-GCM on
+/// AES-capable hardware, ChaCha20-Poly1305 elsewhere.
+fn aes_hw() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+/// `vlessStreamInit` + `set_enc_ctx` — the VLESS Encryption arm. The
+/// `vless_stream` object owns the tunnel end to end: the flight and
+/// the VLESS head (via `write_handshake`, inside the tunnel) go out on
+/// open, app bytes ride `write`, inbound wire feeds `feed_network`
+/// and `get_plaintext` already strips the response head. With
+/// `xtls == 2` the vision arm attaches inside the same object — this
+/// replaces both `VlessStream` and `vision_wrap`.
+pub struct EncVlessStream {
+    inner: Box<dyn Stream>,
+    vs: Arc<Mutex<crate::vless_stream::VlessStream>>,
+    pt: Vec<u8>,
+    pt_off: usize,
+}
+
+fn vs_err(vs: &crate::vless_stream::VlessStream) -> io::Error {
+    let (c, sub) = vs.error();
+    io::Error::new(
+        io::ErrorKind::Other,
+        format!("vless stream error {c}/{sub}"),
+    )
+}
+
+impl EncVlessStream {
+    /// `set_compact_memory(1)` → `set_direct_ciphertext(1)` →
+    /// `set_enc_ctx(settings[0])` → `set_client(1)` (+ the xtls==2
+    /// vision attach) → `set_vless_enable(1)`, then
+    /// `vlessStreamHandshake`: connect + head + flight push.
+    fn new(
+        inner: Box<dyn Stream>,
+        ctx: crate::vless_enc::EncCtx,
+        xtls: u8,
+        uuid: [u8; 16],
+        head: &[u8],
+    ) -> io::Result<Self> {
+        let mut vs = crate::vless_stream::VlessStream::new();
+        vs.set_compact_memory(true);
+        vs.set_direct_ciphertext(true);
+        vs.set_client(true);
+        if xtls == 2 {
+            vs.set_enable_xtls(true);
+        }
+        if vs.set_enc_ctx(ctx, aes_hw()) < 0 {
+            return Err(vs_err(&vs));
+        }
+        if xtls == 2 {
+            vs.enable_vision(uuid);
+        }
+        vs.set_vless_enable(true);
+        let mut s = EncVlessStream {
+            inner,
+            vs: Arc::new(Mutex::new(vs)),
+            pt: Vec::new(),
+            pt_off: 0,
+        };
+        {
+            let mut g = s.vs.lock().expect("enc stream");
+            if g.handshake() < 0 {
+                return Err(vs_err(&g));
+            }
+            if g.write_handshake(head) < 0 {
+                return Err(vs_err(&g));
+            }
+        }
+        s.push_ciphertext()?;
+        Ok(s)
+    }
+
+    /// Test seam — wrap a caller-prepared `VlessStream` (engine already
+    /// attached; `handshake` is re-driven harmlessly when finished).
+    #[cfg(test)]
+    fn new_with_vs(
+        inner: Box<dyn Stream>,
+        vs: crate::vless_stream::VlessStream,
+        head: &[u8],
+    ) -> io::Result<Self> {
+        let mut s = EncVlessStream {
+            inner,
+            vs: Arc::new(Mutex::new(vs)),
+            pt: Vec::new(),
+            pt_off: 0,
+        };
+        {
+            let mut g = s.vs.lock().expect("enc stream");
+            if g.handshake() < 0 {
+                return Err(vs_err(&g));
+            }
+            if g.write_handshake(head) < 0 {
+                return Err(vs_err(&g));
+            }
+        }
+        s.push_ciphertext()?;
+        Ok(s)
+    }
+
+    /// Drain `get_ciphertext` onto the transport until dry.
+    fn push_ciphertext(&mut self) -> io::Result<()> {
+        loop {
+            let (chunk, n) = {
+                let mut g = self.vs.lock().expect("enc stream");
+                let ct = g.get_ciphertext();
+                if ct.is_empty() {
+                    break;
+                }
+                (ct.to_vec(), ct.len())
+            };
+            self.inner.write_all(&chunk)?;
+            self.vs.lock().expect("enc stream").consume_ciphertext(n);
+        }
+        Ok(())
+    }
+}
+
+impl Read for EncVlessStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pt_off < self.pt.len() {
+                let n = out.len().min(self.pt.len() - self.pt_off);
+                out[..n].copy_from_slice(&self.pt[self.pt_off..self.pt_off + n]);
+                self.pt_off += n;
+                if self.pt_off == self.pt.len() {
+                    self.pt.clear();
+                    self.pt_off = 0;
+                }
+                return Ok(n);
+            }
+            let produced = {
+                let mut g = self.vs.lock().expect("enc stream");
+                match g.get_plaintext() {
+                    Ok(p) if !p.is_empty() => {
+                        let v = p.to_vec();
+                        g.consume_plaintext(v.len());
+                        Some(v)
+                    }
+                    Ok(_) => None,
+                    Err(_) => return Err(vs_err(&g)),
+                }
+            };
+            if let Some(v) = produced {
+                self.pt = v;
+                continue;
+            }
+            let mut buf = [0u8; 8192];
+            let n = self.inner.read(&mut buf)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            let r = self.vs.lock().expect("enc stream").feed_network(&buf[..n]);
+            if r < 0 {
+                return Err(vs_err(&self.vs.lock().expect("enc stream")));
+            }
+            self.push_ciphertext()?;
+        }
+    }
+}
+
+impl Write for EncVlessStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = {
+            let mut g = self.vs.lock().expect("enc stream");
+            let r = g.write(buf);
+            if r < 0 {
+                return Err(vs_err(&g));
+            }
+            r as usize
+        };
+        self.push_ciphertext()?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.push_ciphertext()?;
+        self.inner.flush()
+    }
+}
+
+impl Stream for EncVlessStream {
+    fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(EncVlessStream {
+            inner: self.inner.dup()?,
+            vs: Arc::clone(&self.vs),
+            pt: Vec::new(),
+            pt_off: 0,
+        }))
+    }
+
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.inner.set_nonblocking(on)
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.inner.poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        self.inner.wants_write()
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        self.inner.shutdown_write()
     }
 }
 
@@ -2552,5 +2802,127 @@ mod tests {
         st.lock().unwrap().closed = true;
         let e = chan.recv(&mut buf).expect_err("closed after the head");
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    // ---- VLESS Encryption (`EncVlessStream`) -------------------------
+
+    /// In-memory duplex for the enc arm: `out` captures bytes the
+    /// transport would carry, `inq` feeds inbound wire on `read`.
+    #[derive(Default)]
+    struct Cap {
+        out: Vec<u8>,
+        inq: std::collections::VecDeque<u8>,
+        closed: bool,
+    }
+
+    struct CapStream(Arc<Mutex<Cap>>);
+
+    impl Read for CapStream {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            let mut c = self.0.lock().unwrap();
+            if c.closed && c.inq.is_empty() {
+                return Ok(0);
+            }
+            let n = b.len().min(c.inq.len());
+            for i in 0..n {
+                b[i] = c.inq.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for CapStream {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().out.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Stream for CapStream {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            Ok(Box::new(CapStream(Arc::clone(&self.0))))
+        }
+    }
+
+    /// The full enc arm: `new_with_vs` drives `write_handshake` (head
+    /// inside the tunnel), `write` frames the body through ENC, and the
+    /// inbound arm strips the response head — all against the same
+    /// server-mirror `EncSession` the stream tests use.
+    #[test]
+    fn enc_stream_roundtrips_head_body_and_reply() {
+        use crate::vless::request_head;
+        use crate::vless_enc::session_tests::{b64_key, server_open_flight};
+        use crate::vless_enc::{build_client_flight, x25519_keypair, EncCtx, EncSession};
+        use crate::vless_stream::{EncEngine, VlessStream as EncStream};
+        use crate::vmess::CMD_TCP;
+
+        const UUID: [u8; 16] = [7u8; 16];
+        let (srv_pub, srv_priv) = x25519_keypair();
+        let ctx = EncCtx::parse(&format!(
+            "mlkem768x25519plus.native.1rtt.{}",
+            b64_key(&srv_pub)
+        ))
+        .unwrap()
+        .unwrap();
+        let flight = build_client_flight(&ctx, true, true).unwrap();
+        let (swire, sw, sr, keymat, _siv) = server_open_flight(&ctx, &flight, &[&srv_priv]);
+
+        let mut vs = EncStream::new();
+        vs.set_client(true);
+        vs.set_vless_enable(true);
+        vs.set_direct_ciphertext(true);
+        vs.attach_engine(EncEngine::new(ctx.clone(), flight, true).unwrap());
+        assert_eq!(vs.handshake(), 0);
+        let fw = vs.get_ciphertext().to_vec();
+        vs.consume_ciphertext(fw.len());
+        assert_eq!(vs.feed_network(&swire), swire.len() as i64);
+        assert!(vs.is_enc_finished());
+
+        let cap = Arc::new(Mutex::new(Cap::default()));
+        let inner = Box::new(CapStream(Arc::clone(&cap)));
+        let head = request_head(&UUID, CMD_TCP, "example.com:443", 0).unwrap();
+        let mut s = EncVlessStream::new_with_vs(inner, vs, &head).unwrap();
+
+        // Ctor pushed the head through the tunnel — the mirror
+        // session must decrypt it as plain records.
+        let mut srv = EncSession {
+            write_aead: sw,
+            read_aead: Some(sr),
+            keymat,
+            aes_hardware: true,
+            write_ctr: None,
+            read_ctr: None,
+            hdr: [0; 5],
+            hdr_have: 0,
+            expect: -1,
+            ct: Vec::new(),
+            pending: Vec::new(),
+            seed_left: 0,
+            seed: [0; 16],
+            alert_once: false,
+            done: false,
+            tail_stage: 3,
+            tail_ticket: None,
+        };
+        let wire = std::mem::take(&mut cap.lock().unwrap().out);
+        assert_eq!(srv.feed(&wire).unwrap().concat(), head);
+
+        // Body write → records on the capture → server decrypts.
+        s.write_all(b"enc-body").unwrap();
+        let wire = std::mem::take(&mut cap.lock().unwrap().out);
+        assert_eq!(srv.feed(&wire).unwrap().concat(), b"enc-body");
+
+        // Reply: [rsp head][payload] from the server, injected into the
+        // transport — `read` surfaces only the payload.
+        let mut rsp = vec![0u8, 0u8];
+        rsp.extend_from_slice(b"enc-pong");
+        let wire = srv.encode_write(&rsp).unwrap();
+        cap.lock().unwrap().inq.extend(wire);
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"enc-pong");
     }
 }
