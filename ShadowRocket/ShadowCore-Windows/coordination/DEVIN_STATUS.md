@@ -3246,3 +3246,37 @@ Verified (`cargo test vless_enc`, exit 0): 18/18 — parse/codecs, CTR
 involution, padding rules, ACVP mlkem + RFC7748, flight layout and
 chaining, handshake round-trip, native/xorpub/random session loopback,
 incremental/partial feeds, and the 0-RTT resume exchange.
+
+## VLESS_STREAM enc-arm + VISION integration + backend wiring (5ed368aa)
+
+`core/src/vless_stream.rs` ports the `vless_stream_st` orchestration
+object: `set_enc_ctx` -> paired-BIO EncEngine over EncSession,
+`handshake` (connect re-drive), `write_handshake` (vless head through
+VLESS_ENC_write), `feed_network` (next_read_feed_len-bounded rbio pump
+with overflow pending +152), ciphertext ring (+184, kind bit14, 4KB
+grain growth), zero-copy `get_ciphertext` in direct mode (wbio),
+`get_plaintext` (get_read_contents peek -> +44/+45/+46 response-head
+parse -> append/skip -> consume), error pair +48/+52, flag dword +40
+(bit9 head-done, bit12 manual-drain, bits 8/9 vless enable, bit3
+vision-retired). VISION consolidates on `xtls::Vision` (+0 slot):
+enable_vision attaches, write's vision arm emits frames until the
+first XTLS record then splices raw (+56/+60/+64 latches, read
+passthrough/direct-read via +24/+40), cmd1/cmd2 transition frames
+honored, `[23,3,3]` boundary scan in [21,8171] else 4096.
+`vless_vision.rs` duplicate deleted.
+
+Backend (`core/src/backend/vmess.rs`): `EncVlessStream` wraps the
+head-less obfs transport (`open_obfs(&srv, &[])`), drives
+write_handshake for the head inside the tunnel, and strips the
+response head via set_vless_enable — replacing the plain
+VlessStream+vision_wrap pair on enc servers for dial, dial_over, and
+the UoT channel (`dial_udp` plain arm). aes_hw() ports
+EVP_has_aes_hardware (x86/aarch64 feature detect). EncCtx::parse
+gates "" / "none" -> plain arm; Sink callback gained + Send for the
+Stream bound.
+
+Verified (`cargo test vless`, exit 0): 28/28 — ENC
+native/xorpub/random roundtrips, sink drain, ring mode, bad-version
+reject, vision-over-enc roundtrip, plus backend::vmess
+enc_stream_roundtrips_head_body_and_reply (head inside tunnel, body
+records, head-stripped reply vs server-mirror EncSession).
