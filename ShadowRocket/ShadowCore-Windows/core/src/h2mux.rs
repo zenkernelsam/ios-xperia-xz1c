@@ -864,9 +864,10 @@ impl H2MuxSession {
                     .collect()
             };
             let roots = Arc::new(crate::tls::pinned_roots(&srv.cert)?);
-            Box::new(crate::tls::connect_with(
+            Box::new(crate::tls::connect_resolved(
                 tcp,
                 &sni,
+                &srv.host,
                 roots,
                 &alpn,
                 srv.allow_insecure,

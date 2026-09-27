@@ -3067,3 +3067,34 @@ Verified (exit 0): `cargo test` xtls 7/7 + vless/vmess/backend/config
 `vless+tls+xtls-rprx-vision` leg PASS — marker both ways, rc=0
 (`artifacts/work/vw-test.log`, xray accepted `tcp:127.0.0.1:14103`);
 `cargo fmt --check` clean.
+
+## A91 — `sni=off|nosni` → `SSLPeerNameOff` arm (generic TCP TLS)
+
+Binary contract (`-[DLWServer tlsSettingsWithPeer:]` 0x1000ae764):
+peer `off`/`nosni` (case-insensitive) → `kCFStreamSSLPeerName = host`
++ `GCDAsyncSocketSSLPeerNameOff`. In `openssl_startTLS`
+(0x10021ede0) the `tlsext` SNI call runs before the off flag is read,
+so the ClientHello carries host while `OpenSSLSetPeerDomainNameOff`
+(ctx+164 bit0x8, sub_10035E498) suppresses the certificate name check —
+chain verification still applies unless `SSLAllowInsecure` is also set.
+(SecureTransport path ignores the key; OpenSSL path only. xhttp's
+`downloadServerName=off` no-SNI handling is a separate surface, kept.)
+
+Implementation: `tls::resolve_peer_name` (off/nosni→(host, true)),
+`NameOffVerify` (wraps `WebPkiServerVerifier`, downgrades only
+`NotValidForName`/`NotValidForNameContext`), `connect_resolved`/
+`connect_over_resolved` entry points. TCP-TLS call sites swept
+(vmess tcp+mkcp, anytls, brook, http, http2, lua, openconnect, snell,
+socks5, ss, trojan, TlsBackend, h2mux): previously `connect`/
+`connect_over` hardcoded `allow_insecure=false` — the sweep also wires
+`srv.allow_insecure` per `SSLAllowInsecure`; `Http`/`Socks` TLS tuples
+gain the flag. QUIC transports deferred (DLWQuicSocket semantics
+differ); dns_tunnel peers use `tlsSettingsForTcpSocket:` (no
+off/nosni arm); masque has its own mapping; xhttp unchanged.
+
+Verified (`cargo test`, exit 0): `tls::` 21/21 incl.
+`resolve_peer_name_off_nosni_falls_back_to_host_with_name_off` and
+`name_off_verify_skips_only_the_name_check` (webpki rejects the
+mismatch, wrapper accepts, non-name failures still fatal — real
+CA/leaf fixtures from doq::tests); swept backend families 247/247 +
+h2mux/mod 26/26; `cargo fmt --check` clean.

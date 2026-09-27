@@ -372,7 +372,14 @@ impl Shadowsocks {
                 srv.sni.clone()
             };
             let roots = Arc::new(tls::pinned_roots(&srv.cert)?);
-            Ok(Box::new(tls::connect_over(io, &sni, roots)?))
+            Ok(Box::new(tls::connect_over_resolved(
+                io,
+                &sni,
+                &srv.host,
+                roots,
+                &[],
+                srv.allow_insecure,
+            )?))
         };
         match srv.obfs.as_str() {
             "" => Ok(io),

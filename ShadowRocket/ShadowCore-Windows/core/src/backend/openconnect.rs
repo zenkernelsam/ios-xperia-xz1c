@@ -691,7 +691,8 @@ impl OcDevice {
         } else {
             tls::pinned_roots(&srv.cert)?
         };
-        let mut tls = tls::connect(tcp, &sni, Arc::new(roots))?;
+        let mut tls =
+            tls::connect_resolved(tcp, &sni, &host, Arc::new(roots), &[], srv.allow_insecure)?;
 
         let mut st = AuthState::new();
         // `generateInitXML` → POST → auth-request loop.

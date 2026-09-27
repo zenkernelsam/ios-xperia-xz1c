@@ -140,7 +140,14 @@ impl Trojan {
         let base: Box<dyn Stream> = match &self.tls {
             Some((sni, cert)) if !chained => {
                 let roots = Arc::new(tls::pinned_roots(cert)?);
-                Box::new(tls::connect_over(stream, sni, roots)?)
+                Box::new(tls::connect_over_resolved(
+                    stream,
+                    sni,
+                    &self.srv.host,
+                    roots,
+                    &[],
+                    self.srv.allow_insecure,
+                )?)
             }
             _ => stream,
         };

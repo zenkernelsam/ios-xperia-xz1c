@@ -3516,14 +3516,8 @@ impl LuaBackend {
             } else {
                 self.srv.sni.clone()
             };
-            if self.srv.allow_insecure {
-                sock = Box::new(tls::connect_over_with(
-                    sock,
-                    &sni,
-                    Arc::new(rustls::RootCertStore::empty()),
-                    &[],
-                    true,
-                )?);
+            let roots = if self.srv.allow_insecure {
+                Arc::new(rustls::RootCertStore::empty())
             } else {
                 if self.srv.cert.is_empty() {
                     return Err(io::Error::new(
@@ -3531,9 +3525,16 @@ impl LuaBackend {
                         "lua: script requested TLS but server has no pinned cert (cert=)",
                     ));
                 }
-                let roots = Arc::new(tls::pinned_roots(&self.srv.cert)?);
-                sock = Box::new(tls::connect_over(sock, &sni, roots)?);
-            }
+                Arc::new(tls::pinned_roots(&self.srv.cert)?)
+            };
+            sock = Box::new(tls::connect_over_resolved(
+                sock,
+                &sni,
+                &self.srv.host,
+                roots,
+                &[],
+                self.srv.allow_insecure,
+            )?);
         }
 
         // backendHandshake — runs over the (possibly TLS-wrapped) socket.

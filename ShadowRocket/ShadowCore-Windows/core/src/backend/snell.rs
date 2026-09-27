@@ -204,7 +204,14 @@ impl Snell {
         Ok(match &self.tls {
             Some((sni, cert)) if !chained => {
                 let roots = std::sync::Arc::new(tls::pinned_roots(cert)?);
-                Box::new(tls::connect_over(io, sni, roots)?)
+                Box::new(tls::connect_over_resolved(
+                    io,
+                    sni,
+                    &self.srv.host,
+                    roots,
+                    &[],
+                    self.srv.allow_insecure,
+                )?)
             }
             _ => io,
         })

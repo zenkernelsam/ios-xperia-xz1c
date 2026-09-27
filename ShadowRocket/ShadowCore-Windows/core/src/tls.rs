@@ -6,6 +6,7 @@
 //! so the two copy directions can split the stream.
 
 use crate::io_util::{Stream, TcpStreamBox};
+use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{self, Read, Write};
@@ -72,6 +73,57 @@ pub fn connect_with(
     )
 }
 
+/// `-[DLWServer tlsSettingsWithPeer:]`'s `off`/`nosni` arm: a configured peer
+/// of `off`/`nosni` (case-insensitive) is rewritten to `kCFStreamSSLPeerName
+/// = host` plus `GCDAsyncSocketSSLPeerNameOff`. The SNI extension keeps the
+/// host value (`SSL_set_tlsext_idna_sni` runs before the off flag is read)
+/// while the certificate's name check is suppressed — chain verification
+/// itself still applies unless `SSLAllowInsecure` is also set.
+///
+/// Returns `(server_name, name_off)` for the connect functions.
+pub fn resolve_peer_name<'a>(peer: &'a str, host: &'a str) -> (&'a str, bool) {
+    if peer.eq_ignore_ascii_case("off") || peer.eq_ignore_ascii_case("nosni") {
+        (host, true)
+    } else {
+        (peer, false)
+    }
+}
+
+/// `connect_over_with` with the `SSLPeerNameOff` arm applied: `peer` is the
+/// configured peer (`sni`/`obfsHost`/plugin peer already resolved, but not
+/// the empty→host fallback), `host` is the server host the off/nosni arm
+/// falls back to.
+pub fn connect_over_resolved(
+    sock: Box<dyn Stream>,
+    peer: &str,
+    host: &str,
+    roots: Arc<RootCertStore>,
+    alpn: &[Vec<u8>],
+    allow_insecure: bool,
+) -> io::Result<TlsStream> {
+    let (name, name_off) = resolve_peer_name(peer, host);
+    connect_over_flags(sock, name, roots, alpn, allow_insecure, name_off)
+}
+
+/// `connect_resolved` for the `TcpStream` entry points.
+pub fn connect_resolved(
+    sock: TcpStream,
+    peer: &str,
+    host: &str,
+    roots: Arc<RootCertStore>,
+    alpn: &[Vec<u8>],
+    allow_insecure: bool,
+) -> io::Result<TlsStream> {
+    connect_over_resolved(
+        Box::new(TcpStreamBox(sock)),
+        peer,
+        host,
+        roots,
+        alpn,
+        allow_insecure,
+    )
+}
+
 /// `connect_with` over an already-open transport.
 pub fn connect_over_with(
     sock: Box<dyn Stream>,
@@ -80,11 +132,33 @@ pub fn connect_over_with(
     alpn: &[Vec<u8>],
     allow_insecure: bool,
 ) -> io::Result<TlsStream> {
+    connect_over_flags(sock, server_name, roots, alpn, allow_insecure, false)
+}
+
+/// Shared body of the connect family: `name_off` is `GCDAsyncSocketSSLPeerNameOff` —
+/// name-check suppressed with the chain still verified (`NameOffVerify`),
+/// independent of `allow_insecure` (`SSLAllowInsecure` → `NoVerify`).
+fn connect_over_flags(
+    sock: Box<dyn Stream>,
+    server_name: &str,
+    roots: Arc<RootCertStore>,
+    alpn: &[Vec<u8>],
+    allow_insecure: bool,
+    name_off: bool,
+) -> io::Result<TlsStream> {
     let builder = ClientConfig::builder();
     let mut config = if allow_insecure {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth()
+    } else if name_off {
+        let inner = WebPkiServerVerifier::builder(roots)
+            .build()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NameOffVerify(inner)))
             .with_no_client_auth()
     } else {
         builder.with_root_certificates(roots).with_no_client_auth()
@@ -219,6 +293,58 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
             ECDSA_SHA1_Legacy,
             RSA_PKCS1_SHA1,
         ]
+    }
+}
+
+/// `GCDAsyncSocketSSLPeerNameOff` → `OpenSSLSetPeerDomainNameOff`: the leaf's
+/// name check against `peerName` is suppressed while the chain itself is
+/// still verified against the roots — narrower than `SSLAllowInsecure`
+/// (`NoVerify`), which skips the whole check. Wraps the webpki verifier and
+/// downgrades only the name-mismatch errors; every other failure stays fatal.
+#[derive(Debug)]
+struct NameOffVerify(Arc<WebPkiServerVerifier>);
+
+impl rustls::client::danger::ServerCertVerifier for NameOffVerify {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match self
+            .0
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. },
+            )) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+            other => other,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
     }
 }
 
@@ -433,6 +559,85 @@ mod tests {
             .err()
             .expect("missing");
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// `tlsSettingsWithPeer:`'s off/nosni arm: a configured peer of
+    /// `off`/`nosni` resolves to the server host with the name check off;
+    /// anything else passes through with the name check on.
+    #[test]
+    fn resolve_peer_name_off_nosni_falls_back_to_host_with_name_off() {
+        for p in ["off", "OFF", "NoSNI", "nosni"] {
+            assert_eq!(
+                resolve_peer_name(p, "node.example"),
+                ("node.example", true),
+                "{p} must map to host + name_off"
+            );
+        }
+        for p in ["", "peer.example", "office"] {
+            assert_eq!(
+                resolve_peer_name(p, "node.example"),
+                (p, false),
+                "{p:?} must pass through"
+            );
+        }
+    }
+
+    /// `GCDAsyncSocketSSLPeerNameOff` semantics: with the CA pinned, a leaf
+    /// whose SAN does not match the connect name still verifies — but a cert
+    /// that fails for any other reason (here the CA presented as a leaf)
+    /// is still rejected, so the suppression is the name check only.
+    #[test]
+    fn name_off_verify_skips_only_the_name_check() {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::UnixTime;
+
+        let leaf = CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::LEAF_PEM));
+        let ca = CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::CA_PEM));
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.clone()).expect("ca root");
+        let roots = Arc::new(roots);
+        let webpki = WebPkiServerVerifier::builder(Arc::clone(&roots))
+            .build()
+            .expect("verifier");
+        let name_off = NameOffVerify(webpki);
+        // quic.test is the leaf's SAN; a different connect name mismatches.
+        let wrong = ServerName::try_from("not-the-leaf.example".to_string()).unwrap();
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_775_846_400)); // 2026-04-08
+                                                                                             // Plain webpki would reject the name; the wrapper must not.
+        let plain = WebPkiServerVerifier::builder(roots).build().unwrap();
+        assert!(
+            plain
+                .verify_server_cert(&leaf, &[], &wrong, &[], now)
+                .is_err(),
+            "webpki rejects the name mismatch"
+        );
+        assert!(
+            name_off
+                .verify_server_cert(&leaf, &[], &wrong, &[], now)
+                .is_ok(),
+            "name_off accepts the name mismatch"
+        );
+        // The CA as end-entity fails for non-name reasons → still an error.
+        assert!(
+            name_off
+                .verify_server_cert(
+                    &ca,
+                    &[],
+                    &ServerName::try_from("quic.test".to_string()).unwrap(),
+                    &[],
+                    now
+                )
+                .is_err(),
+            "non-name failures stay fatal"
+        );
+        // And the right name verifies normally too.
+        let right = ServerName::try_from("quic.test".to_string()).unwrap();
+        assert!(
+            name_off
+                .verify_server_cert(&leaf, &[], &right, &[], now)
+                .is_ok(),
+            "correct name still verifies"
+        );
     }
 
     /// F05 for the TLS wrapper: close_notify queues once, a session whose own

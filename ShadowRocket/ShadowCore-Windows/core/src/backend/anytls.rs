@@ -669,7 +669,14 @@ impl AnyTls {
                     self.srv.sni.clone()
                 };
                 let roots = Arc::new(tls::pinned_roots(&self.srv.cert)?);
-                Box::new(tls::connect_over(Box::new(TcpStreamBox(tcp)), &sni, roots)?)
+                Box::new(tls::connect_over_resolved(
+                    Box::new(TcpStreamBox(tcp)),
+                    &sni,
+                    &self.srv.host,
+                    roots,
+                    &[],
+                    self.srv.allow_insecure,
+                )?)
             }
         };
 

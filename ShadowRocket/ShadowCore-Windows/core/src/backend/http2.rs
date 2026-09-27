@@ -177,7 +177,14 @@ impl Http2 {
         match &self.tls {
             Some((sni, cert)) if !tls_ready => {
                 let roots = Arc::new(tls::pinned_roots(cert)?);
-                let s = tls::connect_over_with(over, sni, roots, &[b"h2".to_vec()], false)?;
+                let s = tls::connect_over_resolved(
+                    over,
+                    sni,
+                    &self.srv.host,
+                    roots,
+                    &[b"h2".to_vec()],
+                    self.srv.allow_insecure,
+                )?;
                 Ok(Box::new(s))
             }
             _ => Ok(over),

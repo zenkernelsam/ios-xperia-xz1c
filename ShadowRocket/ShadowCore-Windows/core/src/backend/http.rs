@@ -198,7 +198,7 @@ struct Http {
     password: String,
     method: String,
     padding: bool,
-    tls: Option<(String, String)>,
+    tls: Option<(String, String, bool)>,
     /// `socket_kind != Plain` — a mux/L3-classified server bypasses the
     /// global chain proxy (`connectToAddress:server:`'s `type <= 1` gate).
     exempt: bool,
@@ -222,7 +222,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         } else {
             srv.sni.clone()
         };
-        Some((sni, srv.cert.clone()))
+        Some((sni, srv.cert.clone(), srv.allow_insecure))
     } else {
         None
     };
@@ -254,9 +254,16 @@ impl Http {
             None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "no transport")),
         };
         match &self.tls {
-            Some((sni, cert)) => {
+            Some((sni, cert, insecure)) => {
                 let roots = Arc::new(tls::pinned_roots(cert)?);
-                Ok(Box::new(tls::connect_over(base, sni, roots)?))
+                Ok(Box::new(tls::connect_over_resolved(
+                    base,
+                    sni,
+                    &self.host,
+                    roots,
+                    &[],
+                    *insecure,
+                )?))
             }
             None => Ok(base),
         }

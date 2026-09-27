@@ -68,7 +68,14 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         srv.sni.clone()
     };
     let roots = Arc::new(tls::pinned_roots(&srv.cert)?);
-    Ok(Box::new(tls::connect(tcp, &sni, roots)?))
+    Ok(Box::new(tls::connect_resolved(
+        tcp,
+        &sni,
+        &srv.host,
+        roots,
+        &[],
+        srv.allow_insecure,
+    )?))
 }
 
 /// `-[DLWQuicSocket setupQuicConnection]` for the non-Snell classes: QUIC
@@ -141,10 +148,13 @@ fn mkcp_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         srv.sni.clone()
     };
     let roots = Arc::new(tls::pinned_roots(&srv.cert)?);
-    Ok(Box::new(tls::connect_over(
+    Ok(Box::new(tls::connect_over_resolved(
         Box::new(io),
         sni.as_str(),
+        &srv.host,
         roots,
+        &[],
+        srv.allow_insecure,
     )?))
 }
 

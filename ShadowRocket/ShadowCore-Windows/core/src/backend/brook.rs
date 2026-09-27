@@ -192,7 +192,14 @@ impl Brook {
                     tls::pinned_roots(&self.srv.cert)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
                 );
-                let mut t = tls::connect(tcp, &sni, roots)?;
+                let mut t = tls::connect_resolved(
+                    tcp,
+                    &sni,
+                    &self.srv.host,
+                    roots,
+                    &[],
+                    self.srv.allow_insecure,
+                )?;
                 let tail = Brook::obfs_handshake(&mut t, &self.srv, true)?;
                 let mut stream = RecordStream::over(Box::new(t), self.params())?;
                 if !tail.is_empty() {

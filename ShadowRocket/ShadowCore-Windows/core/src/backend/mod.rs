@@ -1303,7 +1303,14 @@ impl TlsBackend {
         } else {
             self.sni.as_str()
         };
-        crate::tls::connect_over_with(io, sni, Arc::new(roots), &self.alpn, self.allow_insecure)
+        crate::tls::connect_over_resolved(
+            io,
+            sni,
+            &self.host,
+            Arc::new(roots),
+            &self.alpn,
+            self.allow_insecure,
+        )
     }
 }
 
