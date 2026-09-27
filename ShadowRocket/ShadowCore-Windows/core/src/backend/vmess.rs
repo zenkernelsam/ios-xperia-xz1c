@@ -510,6 +510,7 @@ impl Vmess {
         g.push(s.clone());
         Ok(s)
     }
+
 }
 
 /// `-[DLWMuxSessionGroup setIdleOptionWithString:]` — the binary reads the
@@ -799,6 +800,56 @@ impl Vless {
         g.push(s.clone());
         Ok(s)
     }
+
+    /// h2/xhttp member arm: flag 0x400 (`server.mux` — mux.cool) is clear
+    /// on these paths, so `vlessStreamInit` still applies — an enc
+    /// server wraps the member the same way `dial` wraps `open_obfs`.
+    fn vless_member(&self, member: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, self.srv.xtls)
+            .map_err(invalid)?;
+        if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)? {
+            return Ok(Box::new(EncVlessStream::new(
+                member,
+                ctx,
+                self.srv.xtls,
+                self.uuid,
+                &head,
+            )?));
+        }
+        let mut member = member;
+        member.write_all(&head)?;
+        Ok(Box::new(VlessStream::new(member)))
+    }
+
+    /// The UoT twin of `vless_member`: same 0x400-clear enc wrapping,
+    /// plus the `[len][payload]` datagram framing on top.
+    fn vless_udp_member(
+        &self,
+        member: Box<dyn Stream>,
+        target: &str,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let head = crate::vless::request_head(&self.uuid, vmess::CMD_UDP, target, self.srv.xtls)
+            .map_err(invalid)?;
+        let stream: Box<dyn Stream> =
+            if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption)
+                .map_err(invalid)?
+            {
+                let s = EncVlessStream::new(member, ctx, self.srv.xtls, self.uuid, &head)?;
+                Box::new(s)
+            } else {
+                let mut member = member;
+                member.write_all(&head)?;
+                Box::new(VlessStream::new(member))
+            };
+        stream.set_nonblocking(true)?;
+        Ok(Box::new(VlessUdp {
+            stream,
+            out: Vec::new(),
+            out_off: 0,
+            wire: Vec::new(),
+            wire_off: 0,
+        }))
+    }
 }
 
 impl Backend for Vless {
@@ -807,10 +858,34 @@ impl Backend for Vless {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        // VLESS Encryption: `vlessStreamInit` owns the whole connection —
-        // the head rides inside the tunnel and this object replaces the
-        // plain VlessStream/vision_wrap pair. A mux group for an enc
-        // server is not wired here; per-connection is the bounded arm.
+        // Mux wins over VLESS Encryption: `backendConnectWithHost`
+        // LABEL_47 calls `vlessStreamFree` (not `vlessStreamInit`)
+        // whenever flag 0x400 (mux) is set — enc is inert under mux.
+        // Same `setServer:`/`sessionClass` gate as `Vmess` — VLESS shares
+        // `DLWVmessBackend` in the binary.
+        match mux_route(&self.srv, false)? {
+            Some(crate::backend::MuxSessionKind::V2ray) => {
+                let meta = mux_meta(target)?;
+                return Ok(Box::new(self.mux_conn()?.open(meta, false)?));
+            }
+            Some(crate::backend::MuxSessionKind::Http2) => {
+                // The member's first DATA is the whole VLESS request head —
+                // `submitRequestHeaders` + `submitPayload` on write #0.
+                let sess = self.h2_conn()?;
+                let member = sess.open()?;
+                return self.vless_member(Box::new(member), target);
+            }
+            Some(crate::backend::MuxSessionKind::Xhttp) => {
+                // The xhttp member's first uplink payload is the VLESS head.
+                let sess = self.xhttp_conn()?;
+                let member = sess.open()?;
+                return self.vless_member(member, target);
+            }
+            _ => {}
+        }
+        // VLESS Encryption (mux-off only): `vlessStreamInit` owns the
+        // whole connection — the head rides inside the tunnel and this
+        // object replaces the plain VlessStream/vision_wrap pair.
         let enc_ctx = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)?;
         if let Some(ctx) = enc_ctx {
             let head =
@@ -824,36 +899,6 @@ impl Backend for Vless {
                 self.uuid,
                 &head,
             )?));
-        }
-        // Same `setServer:`/`sessionClass` gate as `Vmess` — VLESS shares
-        // `DLWVmessBackend` in the binary.
-        match mux_route(&self.srv, false)? {
-            Some(crate::backend::MuxSessionKind::V2ray) => {
-                let meta = mux_meta(target)?;
-                return Ok(Box::new(self.mux_conn()?.open(meta, false)?));
-            }
-            Some(crate::backend::MuxSessionKind::Http2) => {
-                // The member's first DATA is the whole VLESS request head —
-                // `submitRequestHeaders` + `submitPayload` on write #0.
-                let sess = self.h2_conn()?;
-                let mut member = sess.open()?;
-                let head =
-                    crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, self.srv.xtls)
-                        .map_err(invalid)?;
-                member.write_all(&head)?;
-                return Ok(Box::new(VlessStream::new(Box::new(member))));
-            }
-            Some(crate::backend::MuxSessionKind::Xhttp) => {
-                // The xhttp member's first uplink payload is the VLESS head.
-                let sess = self.xhttp_conn()?;
-                let mut member = sess.open()?;
-                let head =
-                    crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, self.srv.xtls)
-                        .map_err(invalid)?;
-                member.write_all(&head)?;
-                return Ok(Box::new(VlessStream::new(member)));
-            }
-            _ => {}
         }
         let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, self.srv.xtls)
             .map_err(invalid)?;
@@ -903,43 +948,13 @@ impl Backend for Vless {
                 // cmd-2 head on the member's first DATA; per-packet
                 // `[len][payload]` framing rides the stream after it.
                 let sess = self.h2_conn()?;
-                let mut member = sess.open()?;
-                let head = crate::vless::request_head(
-                    &self.uuid,
-                    vmess::CMD_UDP,
-                    &format!("{host}:{port}"),
-                    self.srv.xtls,
-                )
-                .map_err(invalid)?;
-                member.write_all(&head)?;
-                member.set_nonblocking(true)?;
-                return Ok(Box::new(VlessUdp {
-                    stream: Box::new(VlessStream::new(Box::new(member))),
-                    out: Vec::new(),
-                    out_off: 0,
-                    wire: Vec::new(),
-                    wire_off: 0,
-                }));
+                let member = sess.open()?;
+                return self.vless_udp_member(Box::new(member), &format!("{host}:{port}"));
             }
             Some(crate::backend::MuxSessionKind::Xhttp) => {
                 let sess = self.xhttp_conn()?;
-                let mut member = sess.open()?;
-                let head = crate::vless::request_head(
-                    &self.uuid,
-                    vmess::CMD_UDP,
-                    &format!("{host}:{port}"),
-                    self.srv.xtls,
-                )
-                .map_err(invalid)?;
-                member.write_all(&head)?;
-                member.set_nonblocking(true)?;
-                return Ok(Box::new(VlessUdp {
-                    stream: Box::new(VlessStream::new(member)),
-                    out: Vec::new(),
-                    out_off: 0,
-                    wire: Vec::new(),
-                    wire_off: 0,
-                }));
+                let member = sess.open()?;
+                return self.vless_udp_member(member, &format!("{host}:{port}"));
             }
             _ => {}
         }
