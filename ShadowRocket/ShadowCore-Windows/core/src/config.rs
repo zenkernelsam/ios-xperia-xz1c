@@ -138,8 +138,10 @@ pub struct Config {
     /// `fallback-dns-server` — the last resort.
     #[serde(default)]
     pub fallback_dns_server: Vec<String>,
-    /// `proxy-dns-server` — the pool resolved through the proxy (parsed and
-    /// stored; the proxy route itself is not wired yet).
+    /// `proxy-dns-server` — the pool resolved through the proxy. It feeds
+    /// `dns_tunnel::Pool::Proxy`: `queryWithHost:` options `0x10`/`0x18`
+    /// with an empty server list fans the query out to per-server proxy
+    /// sockets, skipping `needsResolve` servers under `0x10`.
     #[serde(default)]
     pub proxy_dns_server: Vec<String>,
     /// `ipv6-pober-server` — the host `DLWDNSIPv6Probe` resolves (AAAA-only)
