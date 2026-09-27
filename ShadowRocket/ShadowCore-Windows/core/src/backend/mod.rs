@@ -71,8 +71,10 @@ pub struct Server {
     /// Name to verify the certificate against; empty means the host.
     #[serde(default)]
     pub sni: String,
-    /// DER certificate pinned as the trust anchor, for a self-signed node.
-    /// Empty means no pin, which is refused rather than silently made insecure.
+    /// `cert` — the `DLWCert` client-credential spec (`password:base64-PFX`
+    /// inline, or `Certs/<name>.cert`). Only `supportsCert` backends
+    /// (HTTPS/HTTP2/SSocks5/Trojan/AnyTLS) present it; server trust comes
+    /// from the platform root set plus `hpkp`/`pinSHA256`.
     #[serde(default)]
     pub cert: String,
     /// Protocol version — `proto` in the original's server description
@@ -314,6 +316,26 @@ impl Server {
     /// host-key check, which wants a different encoding — both read it raw.
     pub fn pin_sha256(&self) -> Option<[u8; 32]> {
         crate::tls::parse_pin_sha256(&self.hpkp)
+    }
+
+    /// `-[DLWServer supportsCert]` — only HTTPS/HTTP2/SSocks5/Trojan/AnyTLS
+    /// may present a client certificate.
+    pub fn supports_cert(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "HTTPS" | "HTTP2" | "SSocks5" | "Trojan" | "AnyTLS"
+        )
+    }
+
+    /// `-[DLWServer certs]` → `kCFStreamSSLCertificates`: `cert` parsed via
+    /// `DLWCert` (`password:base64-PFX` inline or `Certs/<name>.cert` under
+    /// the working dir). Empty spec, unsupported type, or a parse failure
+    /// means the socket sends no client certificate — never an error.
+    pub fn client_auth(&self) -> Option<crate::tls::ClientAuth> {
+        if self.cert.is_empty() || !self.supports_cert() {
+            return None;
+        }
+        crate::tls::client_auth_from_spec(&self.cert, std::path::Path::new(""))
     }
 
     /// `-[DLWServer tlsPeerWithAllowInsecure:]` — the SNI the TLS stage
@@ -1247,7 +1269,6 @@ pub struct TlsBackend {
     host: String,
     port: u16,
     sni: String,
-    cert: String,
     allow_insecure: bool,
     /// `GCDAsyncSocketSSLALPNProtocols` — the delegate's
     /// `backendPreTlsSettings` ALPN list on a `tlsWrap` backend
@@ -1264,6 +1285,9 @@ pub struct TlsBackend {
     frag: crate::fragment::FragCfg,
     /// `GCDAsyncSocketSSLPinSHA256` — `pinSHA256` (hpkp hex → 32 bytes).
     pin: Option<[u8; 32]>,
+    /// `kCFStreamSSLCertificates` — parsed `cert` client-auth identity
+    /// (`-[DLWServer certs]`; only `supportsCert` backends ever have one).
+    client: Option<crate::tls::ClientAuth>,
 }
 
 impl TlsBackend {
@@ -1276,31 +1300,31 @@ impl TlsBackend {
             host: srv.host.clone(),
             port: srv.port,
             sni,
-            cert: srv.cert.clone(),
             allow_insecure,
             alpn: Vec::new(),
             tls_wrap: false,
             exempt: srv.socket_kind(false) != SocketKind::Plain,
             frag: srv.fragment_cfg(),
             pin: srv.pin_sha256(),
+            client: srv.client_auth(),
         }
     }
 
     /// The `tlsWrap=1` form — `backendConnect`'s bare-`ossl` arm:
     /// `skipServerCertVerify` from the global switch, `idna_sni(host)` on
-    /// the connect host; no pinned cert, no server settings.
+    /// the connect host; no pin, no server settings.
     pub fn tls_wrap() -> Self {
         TlsBackend {
             host: String::new(),
             port: 0,
             sni: String::new(),
-            cert: String::new(),
             allow_insecure: false,
             alpn: Vec::new(),
             tls_wrap: true,
             exempt: false,
             frag: crate::fragment::FragCfg::default(),
             pin: None,
+            client: None,
         }
     }
 
@@ -1318,16 +1342,13 @@ impl TlsBackend {
         }
     }
 
-    /// `SSL_set_tlsext_idna_sni` + verify mode: the pinned cert, else the
-    /// public root set, with `skip-cert-verify` honoured. The `tlsWrap`
+    /// `SSL_set_tlsext_idna_sni` + verify mode: `pinSHA256` when `hpkp` is
+    /// configured, else the public root set, with `skip-cert-verify`
+    /// honoured. The `tlsWrap`
     /// form takes SNI from the delegate's `peerName` (empty → the connect
     /// host) and its ALPN list, verifying against the public roots.
     fn session(&self, io: Box<dyn Stream>, target: &str) -> io::Result<crate::tls::TlsStream> {
-        let roots = if self.tls_wrap || self.cert.is_empty() {
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
-        } else {
-            crate::tls::pinned_roots(&self.cert)?
-        };
+        let roots = crate::tls::public_roots();
         let sni = if self.tls_wrap && self.sni.is_empty() {
             target.split(':').next().unwrap_or(target)
         } else {
@@ -1342,6 +1363,7 @@ impl TlsBackend {
             self.allow_insecure,
             &self.frag,
             self.pin,
+            self.client.clone(),
         )
     }
 }
@@ -1766,7 +1788,7 @@ pub(crate) mod chain_tests {
         exit_srv.chain = "relay".into();
         exit_srv.password = "pw".into();
         exit_srv.sni = "quic.test".into();
-        exit_srv.cert = ca_path.to_string_lossy().into();
+        exit_srv.hpkp = crate::tls::pin_hex_of_file(ca_path.to_str().unwrap()).expect("pin");
         let fwd = node("Socks5", relay_port);
 
         let r = Registry::builtin();
@@ -1793,7 +1815,6 @@ pub(crate) mod chain_tests {
         ));
         let mut h = node("Hysteria", 1);
         h.password = "x".into();
-        h.cert = "unused".into();
         if let Ok(b) = Registry::builtin().build(&h) {
             let e = b
                 .dial_over(io, "app.test:443")

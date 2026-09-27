@@ -17,6 +17,14 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// The public WebPKI roots — the binary verifies against the OS trust store;
+/// `webpki_roots` is the portable equivalent. There is no per-server CA pin
+/// in PacketTunnel: `cert` is the client-certificate spec and the trust pin
+/// is `hpkp`/`server-cert-fingerprint-sha256` (`PinVerify`).
+pub fn public_roots() -> RootCertStore {
+    RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+}
+
 /// Trust anchors read from a DER certificate: a node whose certificate the
 /// operator pinned, which is how these clients are configured in practice.
 ///
@@ -52,7 +60,7 @@ pub fn connect_over(
     server_name: &str,
     roots: Arc<RootCertStore>,
 ) -> io::Result<TlsStream> {
-    connect_over_with(sock, server_name, roots, &[], false, None)
+    connect_over_with(sock, server_name, roots, &[], false, None, None)
 }
 
 /// `connect` with the knobs `tlsSettingsForTcpSocket:` carries: the ALPN list
@@ -61,6 +69,7 @@ pub fn connect_over(
 ///
 /// `allow_insecure` exists for the option the original exposes; it accepts any
 /// certificate and should only ever come from the operator's own config.
+#[allow(clippy::too_many_arguments)]
 pub fn connect_with(
     sock: TcpStream,
     server_name: &str,
@@ -68,6 +77,7 @@ pub fn connect_with(
     alpn: &[Vec<u8>],
     allow_insecure: bool,
     pin: Option<[u8; 32]>,
+    client: Option<ClientAuth>,
 ) -> io::Result<TlsStream> {
     connect_over_with(
         Box::new(TcpStreamBox(sock)),
@@ -76,6 +86,7 @@ pub fn connect_with(
         alpn,
         allow_insecure,
         pin,
+        client,
     )
 }
 
@@ -102,6 +113,7 @@ pub fn resolve_peer_name<'a>(peer: &'a str, host: &'a str) -> (&'a str, bool) {
 /// `GCDAsyncSocketSSLFragment` dict's record-rewrite spec — and `pin` is
 /// `Server::pin_sha256()`, the `GCDAsyncSocketSSLPinSHA256` entry.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn connect_over_resolved(
     sock: Box<dyn Stream>,
     peer: &str,
@@ -111,12 +123,24 @@ pub fn connect_over_resolved(
     allow_insecure: bool,
     frag: &crate::fragment::FragCfg,
     pin: Option<[u8; 32]>,
+    client: Option<ClientAuth>,
 ) -> io::Result<TlsStream> {
     let (name, name_off) = resolve_peer_name(peer, host);
-    connect_over_flags(sock, name, roots, alpn, allow_insecure, name_off, frag, pin)
+    connect_over_flags(
+        sock,
+        name,
+        roots,
+        alpn,
+        allow_insecure,
+        name_off,
+        frag,
+        pin,
+        client,
+    )
 }
 
 /// `connect_resolved` for the `TcpStream` entry points.
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 pub fn connect_resolved(
     sock: TcpStream,
@@ -127,6 +151,7 @@ pub fn connect_resolved(
     allow_insecure: bool,
     frag: &crate::fragment::FragCfg,
     pin: Option<[u8; 32]>,
+    client: Option<ClientAuth>,
 ) -> io::Result<TlsStream> {
     connect_over_resolved(
         Box::new(TcpStreamBox(sock)),
@@ -137,10 +162,12 @@ pub fn connect_resolved(
         allow_insecure,
         frag,
         pin,
+        client,
     )
 }
 
 /// `connect_with` over an already-open transport.
+#[allow(clippy::too_many_arguments)]
 pub fn connect_over_with(
     sock: Box<dyn Stream>,
     server_name: &str,
@@ -148,6 +175,7 @@ pub fn connect_over_with(
     alpn: &[Vec<u8>],
     allow_insecure: bool,
     pin: Option<[u8; 32]>,
+    client: Option<ClientAuth>,
 ) -> io::Result<TlsStream> {
     connect_over_flags(
         sock,
@@ -158,6 +186,7 @@ pub fn connect_over_with(
         false,
         &crate::fragment::FragCfg::default(),
         pin,
+        client,
     )
 }
 
@@ -180,29 +209,50 @@ fn connect_over_flags(
     name_off: bool,
     frag: &crate::fragment::FragCfg,
     pin: Option<[u8; 32]>,
+    client: Option<ClientAuth>,
 ) -> io::Result<TlsStream> {
+    fn finish(
+        b: rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
+        client: Option<ClientAuth>,
+    ) -> io::Result<ClientConfig> {
+        // `kCFStreamSSLCertificates` when `certs` is non-empty, plain
+        // no-client-auth otherwise — the dict key is only set when the
+        // parsed chain exists.
+        match client {
+            Some(a) => b
+                .with_client_auth_cert(a.certs, a.key)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string())),
+            None => Ok(b.with_no_client_auth()),
+        }
+    }
     let sock = crate::fragment::FragmentStream::wrap(sock, frag);
     let builder = ClientConfig::builder();
     let mut config = if allow_insecure {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify))
-            .with_no_client_auth()
+        finish(
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoVerify)),
+            client,
+        )?
     } else if let Some(pin) = pin {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinVerify::new(pin)))
-            .with_no_client_auth()
+        finish(
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinVerify::new(pin))),
+            client,
+        )?
     } else if name_off {
         let inner = WebPkiServerVerifier::builder(roots)
             .build()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NameOffVerify(inner)))
-            .with_no_client_auth()
+        finish(
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NameOffVerify(inner))),
+            client,
+        )?
     } else {
-        builder.with_root_certificates(roots).with_no_client_auth()
+        finish(builder.with_root_certificates(roots), client)?
     };
     config.alpn_protocols = alpn.to_vec();
     config.resumption = Resumption::store(shared_session_cache());
@@ -331,6 +381,53 @@ fn shared_session_cache() -> Arc<SharedSessionCache> {
         .clone()
 }
 
+/// `kCFStreamSSLCertificates` → `OpenSSLSetCertificates`: the client
+/// credential a `cert` spec yields — leaf chain + private key, installed
+/// the way `SSL_use_certificate_ASN1`/`SSL_use_PrivateKey_ASN1` do.
+pub struct ClientAuth {
+    pub certs: Vec<CertificateDer<'static>>,
+    pub key: rustls::pki_types::PrivateKeyDer<'static>,
+}
+
+impl Clone for ClientAuth {
+    fn clone(&self) -> Self {
+        ClientAuth {
+            certs: self.certs.clone(),
+            key: self.key.clone_key(),
+        }
+    }
+}
+
+/// `+[DLWCert fromString:]` → `-[DLWCert certs]`: a spec longer than 254
+/// chars *is* the content (`password:base64-PFX`); a short one names a
+/// `<dir>/Certs/<name>.cert` file whose content is the same format.
+/// `parseCertsWithString:` splits at the LAST `:` — base64 has no colon,
+/// so the password may carry any — then feeds `d2i_PKCS12`. Bad input is
+/// not an error: `initWithName:`/`parseCertsWithString:` produce an empty
+/// array and the socket simply sends no client cert.
+pub fn client_auth_from_spec(spec: &str, dir: &std::path::Path) -> Option<ClientAuth> {
+    if spec.is_empty() {
+        return None;
+    }
+    let content = if spec.chars().count() <= 254 {
+        std::fs::read_to_string(dir.join("Certs").join(format!("{spec}.cert"))).ok()?
+    } else {
+        spec.to_string()
+    };
+    let (password, b64) = content.rsplit_once(':')?;
+    // `dataWithBase64String` tolerates whitespace — filter to the alphabet.
+    let clean: String = b64
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '/' || *c == '=')
+        .collect();
+    let der = crate::ssr::base64_decode(&clean)?;
+    let id = crate::pkcs12::parse_pfx(&der, password)?;
+    Some(ClientAuth {
+        certs: vec![CertificateDer::from(id.cert_der)],
+        key: rustls::pki_types::PrivateKeyDer::Pkcs8(id.key_der.into()),
+    })
+}
+
 /// `connect_with(.., allow_insecure=true)` as a standalone `ClientConfig` —
 /// QUIC transports take a config (`Quic::new`), not a `TcpStream`.
 pub fn insecure_config() -> ClientConfig {
@@ -447,13 +544,13 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 /// matching OpenSSL checking CertificateVerify regardless of the trust
 /// callback's answer.
 #[derive(Debug)]
-struct PinVerify {
+pub(crate) struct PinVerify {
     pin: [u8; 32],
     algs: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 impl PinVerify {
-    fn new(pin: [u8; 32]) -> Self {
+    pub(crate) fn new(pin: [u8; 32]) -> Self {
         Self {
             pin,
             algs: rustls::crypto::CryptoProvider::get_default()
@@ -508,6 +605,23 @@ impl rustls::client::danger::ServerCertVerifier for PinVerify {
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.algs.supported_schemes()
     }
+}
+
+/// SHA-256 over a certificate's DER bytes, lower-hex — the `hpkp`/
+/// `server-cert-fingerprint-sha256` value a pin-mode config carries. Any
+/// presented chain cert matching this digest verifies the session.
+pub fn pin_hex_of_der(der: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(der)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `pin_hex_of_der` for a DER file on disk — the operator-facing helper the
+/// fingerprint keys describe ("pin the cert the node presents").
+pub fn pin_hex_of_file(path: &str) -> io::Result<String> {
+    Ok(pin_hex_of_der(&std::fs::read(path)?))
 }
 
 #[derive(Debug)]
@@ -1109,5 +1223,49 @@ mod tests {
             .filter(|w| w[0] == 0x15 && w[3] == 0 && w[4] == 2 && w[6] == 0)
             .count();
         assert_eq!(alert, 1, "one close_notify, never two");
+    }
+
+    /// `+[DLWCert fromString:]`: >254 chars → inline `password:base64-PFX`
+    /// (split at the LAST `:`); ≤254 → `Certs/<name>.cert`. The fixture is
+    /// openssl's PBES2/AES-256 export with password `secret` — extra colons
+    /// in the password half prove the backwards-split.
+    #[test]
+    fn client_auth_spec_inline_and_named() {
+        let b64 = include_str!("testdata/pfx_pbes2_aes256.b64");
+        let content: String = b64
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '/' || *c == '=')
+            .collect();
+
+        // Inline: `secret:<b64>` — >254 chars so it's inline content.
+        let spec = format!("secret:{content}");
+        assert!(spec.len() > 254);
+        let id =
+            client_auth_from_spec(&spec, std::path::Path::new("")).expect("inline spec parses");
+        assert_eq!(id.certs.len(), 1);
+        // rustls accepts the extracted identity — a bad key DER would
+        // have failed inside `with_client_auth_cert` already.
+
+        // A colon inside the password is impossible — split is at the last
+        // one, so `sec:ret:` makes the password `sec:ret` ≠ `secret`.
+        let wrong = format!("sec:ret:{content}");
+        assert!(client_auth_from_spec(&wrong, std::path::Path::new("")).is_none());
+
+        // Named: `Certs/t1.cert` under the given dir.
+        let dir = std::env::temp_dir().join(format!("dlwcert-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Certs")).unwrap();
+        std::fs::write(dir.join("Certs").join("t1.cert"), &spec).unwrap();
+        let id = client_auth_from_spec("t1", &dir).expect("named spec parses");
+        assert_eq!(id.certs.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Missing file / bad spec → None, never an error.
+        assert!(client_auth_from_spec("missing", &dir).is_none());
+        assert!(client_auth_from_spec(
+            "no-colon-here-padded-to-over-254-chars".repeat(8).as_str(),
+            std::path::Path::new("")
+        )
+        .is_none());
+        assert!(client_auth_from_spec("", std::path::Path::new("")).is_none());
     }
 }

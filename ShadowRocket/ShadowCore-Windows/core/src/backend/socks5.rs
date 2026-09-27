@@ -463,7 +463,7 @@ struct Socks {
     method: String,
     tls: Option<(
         String,
-        String,
+        Option<crate::tls::ClientAuth>,
         bool,
         crate::fragment::FragCfg,
         Option<[u8; 32]>,
@@ -479,13 +479,6 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         return Err("Socks5 needs a host and a port".into());
     }
     let tls = if srv.tls || srv.kind == "SSocks5" {
-        if srv.cert.is_empty() {
-            return Err(
-                "SSocks5 needs a pinned certificate (cert= or \"cert\"); public roots are \
-                 not bundled yet"
-                    .into(),
-            );
-        }
         let sni = if srv.sni.is_empty() {
             srv.host.clone()
         } else {
@@ -493,7 +486,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         };
         Some((
             sni,
-            srv.cert.clone(),
+            srv.client_auth(),
             srv.allow_insecure,
             srv.fragment_cfg(),
             srv.pin_sha256(),
@@ -517,8 +510,8 @@ impl Socks {
         let stream = crate::chain_proxy::connect_gated(&self.host, self.port, self.exempt)?;
         stream.set_nodelay(true).ok();
         match &self.tls {
-            Some((sni, cert, insecure, frag, pin)) => {
-                let roots = Arc::new(tls::pinned_roots(cert)?);
+            Some((sni, auth, insecure, frag, pin)) => {
+                let roots = Arc::new(tls::public_roots());
                 Ok(Box::new(tls::connect_resolved(
                     stream,
                     sni,
@@ -528,6 +521,7 @@ impl Socks {
                     *insecure,
                     frag,
                     *pin,
+                    auth.clone(),
                 )?))
             }
             None => Ok(Box::new(TcpStreamBox(stream))),
@@ -901,7 +895,9 @@ mod interop {
             } else {
                 String::new()
             },
-            cert: std::env::var("SHADOWCORE_SSOCKS5_CERT").unwrap_or_default(),
+            hpkp: std::env::var("SHADOWCORE_SSOCKS5_CERT")
+                .map(|p| crate::tls::pin_hex_of_file(&p).expect("pin"))
+                .unwrap_or_default(),
             ..Default::default()
         }
     }

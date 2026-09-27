@@ -32,6 +32,7 @@ mod inbound;
 mod io_util;
 mod mux_cool;
 mod net;
+mod pkcs12;
 mod poller;
 mod queue;
 mod quic;

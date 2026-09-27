@@ -3516,17 +3516,7 @@ impl LuaBackend {
             } else {
                 self.srv.sni.clone()
             };
-            let roots = if self.srv.allow_insecure {
-                Arc::new(rustls::RootCertStore::empty())
-            } else {
-                if self.srv.cert.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "lua: script requested TLS but server has no pinned cert (cert=)",
-                    ));
-                }
-                Arc::new(tls::pinned_roots(&self.srv.cert)?)
-            };
+            let roots = Arc::new(tls::public_roots());
             sock = Box::new(tls::connect_over_resolved(
                 sock,
                 &sni,
@@ -3536,6 +3526,7 @@ impl LuaBackend {
                 self.srv.allow_insecure,
                 &self.srv.fragment_cfg(),
                 self.srv.pin_sha256(),
+                self.srv.client_auth(),
             )?);
         }
 

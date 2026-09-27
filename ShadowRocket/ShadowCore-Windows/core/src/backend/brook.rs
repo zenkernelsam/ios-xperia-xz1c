@@ -91,13 +91,6 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             ));
         }
     }
-    if srv.obfs == "wss" && srv.cert.is_empty() {
-        // `backendTlsSettings` needs a pin: same fail-closed rule as Trojan.
-        return Err(
-            "Brook wss needs a pinned certificate (cert= or \"cert\"); public roots are never used"
-                .into(),
-        );
-    }
     Ok(Box::new(Brook { srv: srv.clone() }))
 }
 
@@ -188,10 +181,7 @@ impl Brook {
                 } else {
                     self.srv.sni.clone()
                 };
-                let roots = Arc::new(
-                    tls::pinned_roots(&self.srv.cert)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
-                );
+                let roots = Arc::new(tls::public_roots());
                 let mut t = tls::connect_resolved(
                     tcp,
                     &sni,
@@ -201,6 +191,7 @@ impl Brook {
                     self.srv.allow_insecure,
                     &self.srv.fragment_cfg(),
                     self.srv.pin_sha256(),
+                    self.srv.client_auth(),
                 )?;
                 let tail = Brook::obfs_handshake(&mut t, &self.srv, true)?;
                 let mut stream = RecordStream::over(Box::new(t), self.params())?;
@@ -405,21 +396,13 @@ mod tests {
         no_pass.password = String::new();
         assert!(new(&no_pass).is_err());
 
-        // The three real obfs modes build; `wss` additionally requires the
-        // pinned certificate (fail closed, same as Trojan).
-        for obfs in ["ws", "websocket"] {
+        // The three real obfs modes build; `wss` verifies against public
+        // roots — `cert` is client-auth material, not a trust gate.
+        for obfs in ["ws", "websocket", "wss"] {
             let mut s = node("127.0.0.1", 1099);
             s.obfs = obfs.into();
             assert!(new(&s).is_ok(), "{obfs} must build");
         }
-        let mut wss = node("127.0.0.1", 1099);
-        wss.obfs = "wss".into();
-        assert!(new(&wss)
-            .err()
-            .expect("wss without cert refused")
-            .contains("cert"));
-        wss.cert = "AAAA".into();
-        assert!(new(&wss).is_ok());
 
         // Anything else is not a Brook obfs name at all.
         let mut bad = node("127.0.0.1", 1099);
@@ -814,7 +797,9 @@ mod tests {
                 password: "shadowcore-brook-psk".into(),
                 obfs: "wss".into(),
                 sni: "brook.test".into(),
-                cert: std::env::var("SHADOWCORE_BROOK_WSS_CERT").unwrap_or_default(),
+                hpkp: std::env::var("SHADOWCORE_BROOK_WSS_CERT")
+                    .map(|p| crate::tls::pin_hex_of_file(&p).expect("pin"))
+                    .unwrap_or_default(),
                 ..Default::default()
             },
             "wss",

@@ -125,18 +125,12 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         return Err("http2: server needs host and port".into());
     }
     let tls = if srv.tls {
-        if srv.cert.is_empty() {
-            return Err(
-                "http2 over TLS needs a pinned certificate (cert=); public roots are not bundled"
-                    .into(),
-            );
-        }
         let sni = if srv.sni.is_empty() {
             srv.host.clone()
         } else {
             srv.sni.clone()
         };
-        Some((sni, srv.cert.clone()))
+        Some(sni)
     } else {
         None
     };
@@ -149,8 +143,8 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
 
 struct Http2 {
     srv: Server,
-    /// TLS triple resolved at build: (sni, pinned cert) — `None` for h2c.
-    tls: Option<(String, String)>,
+    /// TLS peer name resolved at build — `None` for h2c.
+    tls: Option<String>,
     /// `DLWTrustTunnelBackend` — the HTTP2 subclass with `isTrustTunnel=1`:
     /// UA `TrustTunnel/1.0`, datagram authority `_udp2`, and the
     /// `[len:4BE][37B hdr][payload]` datagram dialect instead of UoT.
@@ -175,8 +169,8 @@ impl Http2 {
         tls_ready: bool,
     ) -> io::Result<Box<dyn Stream>> {
         match &self.tls {
-            Some((sni, cert)) if !tls_ready => {
-                let roots = Arc::new(tls::pinned_roots(cert)?);
+            Some(sni) if !tls_ready => {
+                let roots = Arc::new(tls::public_roots());
                 let s = tls::connect_over_resolved(
                     over,
                     sni,
@@ -186,6 +180,7 @@ impl Http2 {
                     self.srv.allow_insecure,
                     &self.srv.fragment_cfg(),
                     self.srv.pin_sha256(),
+                    self.srv.client_auth(),
                 )?;
                 Ok(Box::new(s))
             }

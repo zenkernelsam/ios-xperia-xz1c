@@ -1796,9 +1796,16 @@ pub(crate) fn dial(
     } else {
         srv.host.clone()
     };
-    let roots = Arc::new(crate::tls::pinned_roots(&srv.cert)?);
+    let roots = Arc::new(crate::tls::public_roots());
     let mut cfg = if srv.allow_insecure {
         crate::tls::insecure_config()
+    } else if let Some(pin) = srv.pin_sha256() {
+        // `GCDAsyncSocketSSLPinSHA256` — pin-only verify on the download
+        // conn as well; every `tls` socket honors `hpkp`.
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(crate::tls::PinVerify::new(pin)))
+            .with_no_client_auth()
     } else {
         rustls::ClientConfig::builder()
             .with_root_certificates(roots)

@@ -67,7 +67,7 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
     } else {
         srv.sni.clone()
     };
-    let roots = Arc::new(tls::pinned_roots(&srv.cert)?);
+    let roots = Arc::new(tls::public_roots());
     Ok(Box::new(tls::connect_resolved(
         tcp,
         &sni,
@@ -77,12 +77,13 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         srv.allow_insecure,
         &srv.fragment_cfg(),
         srv.pin_sha256(),
+        srv.client_auth(),
     )?))
 }
 
 /// `-[DLWQuicSocket setupQuicConnection]` for the non-Snell classes: QUIC
 /// v1 to the node, one bidi stream, `sni` (else host) as the peer name, the
-/// pinned cert/`allow_insecure` for verification, and `hq-29`/`h2` ALPN
+/// `hpkp`/`pinSHA256`/`allow_insecure` for verification, and `hq-29`/`h2` ALPN
 /// defaults — the same TLS-source contract `backendTlsSettings` encodes.
 fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
     let remote = (srv.host.as_str(), srv.port)
@@ -96,12 +97,13 @@ fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         })?;
     let mut cfg = if srv.allow_insecure {
         tls::insecure_config()
+    } else if let Some(pin) = srv.pin_sha256() {
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(tls::PinVerify::new(pin)))
+            .with_no_client_auth()
     } else {
-        let roots = if srv.cert.is_empty() {
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
-        } else {
-            tls::pinned_roots(&srv.cert)?
-        };
+        let roots = tls::public_roots();
         rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth()
@@ -149,7 +151,7 @@ fn mkcp_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
     } else {
         srv.sni.clone()
     };
-    let roots = Arc::new(tls::pinned_roots(&srv.cert)?);
+    let roots = Arc::new(tls::public_roots());
     Ok(Box::new(tls::connect_over_resolved(
         Box::new(io),
         sni.as_str(),
@@ -159,6 +161,7 @@ fn mkcp_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         srv.allow_insecure,
         &srv.fragment_cfg(),
         srv.pin_sha256(),
+        srv.client_auth(),
     )?))
 }
 
@@ -270,13 +273,6 @@ fn compact(wire: &mut Vec<u8>, off: &mut usize) {
 pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     if srv.host.is_empty() || srv.port == 0 {
         return Err(format!("{} needs a host and a port", srv.kind));
-    }
-    if srv.tls && srv.cert.is_empty() {
-        return Err(format!(
-            "{} over TLS needs a pinned certificate (cert= or \"cert\"); public roots are not \
-             bundled yet",
-            srv.kind
-        ));
     }
     // The obfs names `backendConnectWithHost` maps for this class: websocket,
     // httpupgrade, http, h2, grpc, xhttp and mkcp are implemented.
@@ -1661,7 +1657,7 @@ mod tests {
         // `SHADOWCORE_INTEROP_INSECURE=1` skips verification instead, and
         // `SHADOWCORE_INTEROP_SNI` overrides the peer name the cert carries.
         if let Ok(c) = std::env::var("SHADOWCORE_INTEROP_CERT") {
-            srv.cert = c;
+            srv.hpkp = crate::tls::pin_hex_of_file(&c).expect("pin");
         }
         if let Ok(s) = std::env::var("SHADOWCORE_INTEROP_SNI") {
             srv.sni = s;
@@ -1837,7 +1833,7 @@ mod tests {
         srv.sni = "vmess-h2.test".into();
         srv.method = "none".into();
         if let Ok(c) = std::env::var("SHADOWCORE_INTEROP_CERT") {
-            srv.cert = c;
+            srv.hpkp = crate::tls::pin_hex_of_file(&c).expect("pin");
         }
         let backend = vmess_backend(&srv, vmess::parse_uuid(&srv.password).unwrap());
 
@@ -2222,15 +2218,15 @@ mod tests {
         assert!(e.contains("not one of the two protocols"), "got: {e}");
     }
 
-    /// TLS without a pinned anchor is refused rather than downgraded to a default
-    /// trust store, which would be a different promise than the config asked for.
+    /// TLS builds without `cert` — PacketTunnel verifies against the
+    /// platform trust store (`cert` is client-auth material, never a
+    /// trust anchor). `hpkp`/`pinSHA256` is the server-cert pin surface.
     #[test]
-    fn tls_without_an_anchor_is_refused() {
+    fn tls_without_an_anchor_builds_on_public_roots() {
         let mut s = node("VLESS");
         s.tls = true;
-        let e = new(&s).err().expect("refused");
-        assert!(e.contains("pinned certificate"), "got: {e}");
-        s.cert = "/nonexistent/node.der".into();
+        assert!(new(&s).is_ok());
+        s.hpkp = "00".repeat(32);
         assert!(new(&s).is_ok());
     }
 

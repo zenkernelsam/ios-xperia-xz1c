@@ -51,7 +51,7 @@ struct Snell {
     mux: bool,
     /// TLS session transport — `supportsBackendTLS` (`obfs=wss|ssl`, or an
     /// explicit `tls` flag). Pinned-cert only, same as Trojan/SSocks5.
-    tls: Option<(String, String)>,
+    tls: Option<String>,
     /// `DLWMuxSessionGroup` for this node — `isPoolMode`: reuse the first
     /// non-full session, open another conn when every session has a member.
     mux_sessions: Mutex<Vec<Arc<SnellMuxSession>>>,
@@ -101,20 +101,13 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         }
     }
     // `obfs=quic` carries TLS inside the QUIC transport (`backendTlsSettings`
-    // feeds `DLWQuicSocket` directly) — the selfTLS wrap does not apply and a
-    // pinned cert is not required there.
+    // feeds `DLWQuicSocket` directly) — the selfTLS wrap does not apply.
     let tls = if wants_tls && srv.obfs != "quic" {
-        if srv.cert.is_empty() {
-            return Err("snell tls session needs a pinned certificate (cert=)".into());
-        }
-        Some((
-            if srv.sni.is_empty() {
-                srv.host.clone()
-            } else {
-                srv.sni.clone()
-            },
-            srv.cert.clone(),
-        ))
+        Some(if srv.sni.is_empty() {
+            srv.host.clone()
+        } else {
+            srv.sni.clone()
+        })
     } else {
         None
     };
@@ -202,8 +195,8 @@ impl Snell {
             }
         };
         Ok(match &self.tls {
-            Some((sni, cert)) if !chained => {
-                let roots = std::sync::Arc::new(tls::pinned_roots(cert)?);
+            Some(sni) if !chained => {
+                let roots = std::sync::Arc::new(tls::public_roots());
                 Box::new(tls::connect_over_resolved(
                     io,
                     sni,
@@ -213,6 +206,7 @@ impl Snell {
                     self.srv.allow_insecure,
                     &self.srv.fragment_cfg(),
                     self.srv.pin_sha256(),
+                    self.srv.client_auth(),
                 )?)
             }
             _ => io,
@@ -222,7 +216,7 @@ impl Snell {
     /// `-[DLWQuicSocket setupQuicConnection]`: QUIC v1 over UDP to the node,
     /// one bidirectional stream carrying the snell bytes unchanged. The TLS
     /// settings come from `backendTlsSettings` — `sni` (else the server
-    /// host) as the peer name, the pinned certificate or `allow_insecure`
+    /// host) as the peer name, `hpkp`/`pinSHA256` or `allow_insecure`
     /// for verification, and `alpns` else the `hq-29`/`h2` defaults.
     fn quic_transport(&self) -> io::Result<Box<dyn Stream>> {
         let remote = (self.host.as_str(), self.port)
@@ -236,12 +230,13 @@ impl Snell {
             })?;
         let mut cfg = if self.srv.allow_insecure {
             tls::insecure_config()
+        } else if let Some(pin) = self.srv.pin_sha256() {
+            rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(tls::PinVerify::new(pin)))
+                .with_no_client_auth()
         } else {
-            let roots = if self.srv.cert.is_empty() {
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
-            } else {
-                tls::pinned_roots(&self.srv.cert)?
-            };
+            let roots = tls::public_roots();
             rustls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth()
@@ -2556,11 +2551,11 @@ mod tests {
         for name in ["wss", "ssl"] {
             let mut s = node("h.test", 443, 4);
             s.obfs = name.into();
-            s.cert = "cert.der".into(); // selfTLS needs the pinned cert
+            s.cert = "cert.der".into(); // carries a client-cert spec
             new(&s).unwrap_or_else(|e| panic!("obfs={name:?} should build: {e}"));
         }
         // `quic` is `isSingleQuic` — a transport, not a wrap; its TLS lives
-        // in QUIC itself so no pinned cert is demanded at build.
+        // in QUIC itself.
         {
             let mut s = node("h.test", 443, 4);
             s.obfs = "quic".into();
@@ -2651,7 +2646,9 @@ mod tests {
         let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
         let mut n = node(&host, port, 5);
         n.obfs = "quic".into();
-        n.cert = std::env::var("SHADOWCORE_SNELL_SESSION_CERT").unwrap_or_default();
+        n.hpkp = std::env::var("SHADOWCORE_SNELL_SESSION_CERT")
+            .map(|p| crate::tls::pin_hex_of_file(&p).expect("pin"))
+            .unwrap_or_default();
         n.sni = "snell-quic.test".into();
         tcp_round_trip_node(n, "v5 obfs=quic");
     }
@@ -2665,7 +2662,9 @@ mod tests {
         let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
         let mut n = node(&host, port, 5);
         n.obfs = "quic".into();
-        n.cert = std::env::var("SHADOWCORE_SNELL_SESSION_CERT").unwrap_or_default();
+        n.hpkp = std::env::var("SHADOWCORE_SNELL_SESSION_CERT")
+            .map(|p| crate::tls::pin_hex_of_file(&p).expect("pin"))
+            .unwrap_or_default();
         n.sni = "snell-quic.test".into();
         udp_round_trip_node(n, "v5 obfs=quic");
     }
@@ -2718,7 +2717,9 @@ mod tests {
         let (host, port) = env_addr("SHADOWCORE_SNELL_INTEROP");
         let mut n = node(&host, port, 4);
         n.obfs = "ssl".into();
-        n.cert = std::env::var("SHADOWCORE_SNELL_SESSION_CERT").unwrap_or_default();
+        n.hpkp = std::env::var("SHADOWCORE_SNELL_SESSION_CERT")
+            .map(|p| crate::tls::pin_hex_of_file(&p).expect("pin"))
+            .unwrap_or_default();
         n.sni = "snell-session.test".into();
         tcp_round_trip_node(n, "v4 obfs=ssl");
     }
@@ -3604,7 +3605,9 @@ mod session_interop {
                 } else {
                     String::new()
                 },
-                cert: std::env::var("SHADOWCORE_SNELL_SESSION_CERT").unwrap_or_default(),
+                hpkp: std::env::var("SHADOWCORE_SNELL_SESSION_CERT")
+                    .map(|p| crate::tls::pin_hex_of_file(&p).expect("pin"))
+                    .unwrap_or_default(),
                 ..Default::default()
             },
             &format!("v{version}"),

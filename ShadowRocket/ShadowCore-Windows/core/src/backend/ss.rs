@@ -292,13 +292,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             ))
         }
     }
-    if matches!(srv.obfs.as_str(), "wss" | "ssl") && srv.cert.is_empty() {
-        return Err(format!(
-            "Shadowsocks obfs {} needs a pinned certificate (cert= or \"cert\"); \
-             public roots are not bundled yet",
-            srv.obfs
-        ));
-    }
+    // PacketTunnel validates TLS against public roots; `cert` is client-auth, not a gate.
     Ok(Box::new(Shadowsocks {
         srv: srv.clone(),
         master: ss::evp_bytes_to_key(srv.password.as_bytes(), key_len),
@@ -371,7 +365,7 @@ impl Shadowsocks {
             } else {
                 srv.sni.clone()
             };
-            let roots = Arc::new(tls::pinned_roots(&srv.cert)?);
+            let roots = Arc::new(tls::public_roots());
             Ok(Box::new(tls::connect_over_resolved(
                 io,
                 &sni,
@@ -381,6 +375,7 @@ impl Shadowsocks {
                 srv.allow_insecure,
                 &srv.fragment_cfg(),
                 srv.pin_sha256(),
+                srv.client_auth(),
             )?))
         };
         match srv.obfs.as_str() {
@@ -1310,11 +1305,21 @@ mod tests {
     }
 
     /// The obfs table from `backendConnectWithHost`: the recognized names
-    /// build, anything else is a configuration error, and the TLS names
-    /// refuse without a pinned certificate.
+    /// build, anything else is a configuration error. The TLS names also
+    /// build without `cert` — PacketTunnel verifies against public roots.
     #[test]
     fn the_registry_validates_the_obfs_name() {
-        for obfs in ["http", "cdn", "h1", "httpupgrade", "tls", "websocket", "ws"] {
+        for obfs in [
+            "http",
+            "cdn",
+            "h1",
+            "httpupgrade",
+            "tls",
+            "websocket",
+            "ws",
+            "wss",
+            "ssl",
+        ] {
             let mut s = node("127.0.0.1", 8388);
             s.obfs = obfs.into();
             assert!(new(&s).is_ok(), "{obfs} must build");
@@ -1322,13 +1327,6 @@ mod tests {
         let mut s = node("127.0.0.1", 8388);
         s.obfs = "mptcp".into();
         assert!(new(&s).err().expect("refused").contains("obfs"));
-
-        for obfs in ["wss", "ssl"] {
-            let mut s = node("127.0.0.1", 8388);
-            s.obfs = obfs.into();
-            let e = new(&s).err().expect("refused");
-            assert!(e.contains("certificate"), "{obfs}: {e}");
-        }
     }
 
     fn connected_pair() -> (TcpStream, TcpStream) {
@@ -1630,7 +1628,7 @@ mod tests {
         let mut s = node(host, port.parse().expect("port"));
         s.obfs = std::env::var("SHADOWCORE_SS_OBFS").unwrap_or_default();
         if let Ok(cert) = std::env::var("SHADOWCORE_SS_CERT") {
-            s.cert = cert;
+            s.hpkp = crate::tls::pin_hex_of_file(&cert).expect("pin");
         }
         if let Ok(sni) = std::env::var("SHADOWCORE_SS_SNI") {
             s.sni = sni;
@@ -1774,7 +1772,7 @@ mod tests {
             s.obfs = obfs;
         }
         if let Ok(cert) = std::env::var("SHADOWCORE_SS_CERT") {
-            s.cert = cert;
+            s.hpkp = crate::tls::pin_hex_of_file(&cert).expect("pin");
         }
         if let Ok(sni) = std::env::var("SHADOWCORE_SS_SNI") {
             s.sni = sni;

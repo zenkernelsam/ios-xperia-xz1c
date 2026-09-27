@@ -640,14 +640,14 @@ impl Xhttp3Socket {
         };
         let mut tls = if srv.allow_insecure {
             crate::tls::insecure_config()
-        } else {
-            let roots = if srv.cert.is_empty() {
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
-            } else {
-                crate::tls::pinned_roots(&srv.cert)?
-            };
+        } else if let Some(pin) = srv.pin_sha256() {
             rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(crate::tls::PinVerify::new(pin)))
+                .with_no_client_auth()
+        } else {
+            rustls::ClientConfig::builder()
+                .with_root_certificates(crate::tls::public_roots())
                 .with_no_client_auth()
         };
         // `setupQuic` hardcodes the ALPN to "h3".
@@ -2181,14 +2181,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         crate::ssr::base64_decode(&body).expect("pem body")
     }
 
-    fn ca_file() -> String {
-        static CA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        CA.get_or_init(|| {
-            let path = std::env::temp_dir().join("shadowcore-xhttp3-test-ca.der");
-            std::fs::write(&path, pem_der(CA_PEM)).unwrap();
-            path.to_string_lossy().into_owned()
-        })
-        .clone()
+    /// `hpkp` pin over the CA's DER — the loopback server presents
+    /// `[leaf, CA]`, so a chain-cert match verifies it (`PinVerify`).
+    fn ca_pin() -> String {
+        crate::tls::pin_hex_of_der(&pem_der(CA_PEM))
     }
 
     /// `sessionWithServer:` input — tls + a single `h3` alpn resolves to
@@ -2203,7 +2199,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             tls: true,
             alpn: "h3".into(),
             sni: "quic.test".into(),
-            cert: ca_file(),
+            hpkp: ca_pin(),
             ..Server::default()
         }
     }
@@ -3036,7 +3032,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
     }
 
-    /// The client session needs `srv.cert` pinning (the leaf's CA).
+    /// The client session verifies via `srv.hpkp` (the CA cert's pin).
     fn live_sess(port: u16, mode: &str) -> Arc<XhttpSession> {
         XhttpSession::connect(&srv(port, mode)).unwrap()
     }

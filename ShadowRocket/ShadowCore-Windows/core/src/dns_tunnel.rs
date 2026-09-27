@@ -2144,7 +2144,7 @@ impl Resolver {
             let roots = self
                 .roots
                 .clone()
-                .unwrap_or_else(|| Arc::new(rustls::RootCertStore::empty()));
+                .unwrap_or_else(|| Arc::new(crate::tls::public_roots()));
             let tls = tls::connect_with(
                 sock,
                 server.peer(),
@@ -2152,6 +2152,7 @@ impl Resolver {
                 &[b"dot".to_vec()],
                 server.skip_cert_verify(),
                 server.pin_sha256(),
+                None,
             )?;
             return Ok(Pooled::Tls(tls));
         }
@@ -2470,7 +2471,7 @@ impl Resolver {
         let roots = self
             .roots
             .clone()
-            .unwrap_or_else(|| Arc::new(rustls::RootCertStore::empty()));
+            .unwrap_or_else(|| Arc::new(crate::tls::public_roots()));
         // `flags & 4` clear (`noH2`) sends no ALPN list — the peer's default
         // is HTTP/1.1, which is what the socket then runs.
         let alpn: &[Vec<u8>] = if server.no_h2() {
@@ -2485,6 +2486,7 @@ impl Resolver {
             alpn,
             server.skip_cert_verify(),
             server.pin_sha256(),
+            None,
         )?;
         let h2 = tls.alpn().as_deref() == Some(b"h2");
         let answer = doh::exchange(&mut tls, h2, server, query)?;

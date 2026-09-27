@@ -1637,17 +1637,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         crate::ssr::base64_decode(&body).expect("pem body")
     }
 
-    /// `pinned_roots` reads a file — park the CA DER in the temp dir.
-    /// `OnceLock` keeps parallel legs from racing the write into a torn
-    /// certificate.
-    fn ca_file() -> String {
-        static CA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        CA.get_or_init(|| {
-            let path = std::env::temp_dir().join("shadowcore-xhttp2-test-ca.der");
-            std::fs::write(&path, pem_der(CA_PEM)).unwrap();
-            path.to_string_lossy().into_owned()
-        })
-        .clone()
+    /// `hpkp` pin over the CA's DER — the loopback peer presents
+    /// `[leaf, CA]`, so a chain-cert match verifies it (`PinVerify`).
+    fn ca_pin() -> String {
+        crate::tls::pin_hex_of_der(&pem_der(CA_PEM))
     }
 
     fn srv() -> Server {
@@ -1659,7 +1652,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             tls: true,
             alpn: "h2".into(),
             sni: "quic.test".into(),
-            cert: ca_file(),
+            hpkp: ca_pin(),
             ..Server::default()
         }
     }

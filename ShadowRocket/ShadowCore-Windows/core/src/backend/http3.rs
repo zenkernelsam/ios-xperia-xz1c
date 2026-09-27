@@ -256,8 +256,9 @@ struct Cfg {
     /// `setupQuic` SNI — `peer` when set else `host` (the binary never reads
     /// a separate sni field on the QUIC path).
     sni: String,
-    cert: String,
     insecure: bool,
+    /// `GCDAsyncSocketSSLPinSHA256` — `DLWQuicSocket` honours the pin too.
+    pin: Option<[u8; 32]>,
     keepalive: u64,
     /// `server.proto` → ngtcp2's congestion selector ("reno"|"cubic"|else→BBR).
     cc: String,
@@ -292,8 +293,8 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             host: srv.host.clone(),
             port: srv.port,
             sni,
-            cert: srv.cert.clone(),
             insecure: srv.allow_insecure,
+            pin: srv.pin_sha256(),
             keepalive: srv.keepalive,
             cc: srv.proto.clone(),
             grpc,
@@ -843,14 +844,14 @@ impl Session {
             .ok_or(io::ErrorKind::NotFound)?;
         let mut tls = if self.cfg.insecure {
             crate::tls::insecure_config()
-        } else {
-            let roots = if self.cfg.cert.is_empty() {
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
-            } else {
-                crate::tls::pinned_roots(&self.cfg.cert)?
-            };
+        } else if let Some(pin) = self.cfg.pin {
             rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(crate::tls::PinVerify::new(pin)))
+                .with_no_client_auth()
+        } else {
+            rustls::ClientConfig::builder()
+                .with_root_certificates(crate::tls::public_roots())
                 .with_no_client_auth()
         };
         // `setupQuic` hardcodes ALPN "h3" (`02 68 33`).
@@ -2226,14 +2227,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         crate::ssr::base64_decode(&body).expect("pem body")
     }
 
-    fn ca_file() -> String {
-        static CA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        CA.get_or_init(|| {
-            let path = std::env::temp_dir().join("shadowcore-http3-test-ca.der");
-            std::fs::write(&path, pem_der(CA_PEM)).unwrap();
-            path.to_string_lossy().into_owned()
-        })
-        .clone()
+    /// `hpkp` pin over the CA's DER — the loopback server presents
+    /// `[leaf, CA]`, so a chain-cert match verifies it (`PinVerify`).
+    fn ca_pin() -> String {
+        crate::tls::pin_hex_of_der(&pem_der(CA_PEM))
     }
 
     /// `type == "HTTP3"` — `peer` feeds the QUIC SNI (`setupQuic`).
@@ -2243,7 +2240,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             host: "127.0.0.1".into(),
             port,
             peer: "quic.test".into(),
-            cert: ca_file(),
+            hpkp: ca_pin(),
             ..Server::default()
         }
     }
@@ -2301,8 +2298,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 host: "h".into(),
                 port: 1,
                 sni: "h".into(),
-                cert: String::new(),
                 insecure: true,
+                pin: None,
                 keepalive: 30,
                 cc: String::new(),
                 grpc: false,
@@ -3021,7 +3018,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             host: "127.0.0.1".into(),
             port,
             peer: "quic.test".into(),
-            cert: ca_file(),
+            hpkp: ca_pin(),
             alpn: "h3".into(),
             ..Server::default()
         };
@@ -3151,7 +3148,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             host: "127.0.0.1".into(),
             port,
             peer: "quic.test".into(),
-            cert: ca_file(),
+            hpkp: ca_pin(),
             alpn: "h3".into(),
             ..Server::default()
         };

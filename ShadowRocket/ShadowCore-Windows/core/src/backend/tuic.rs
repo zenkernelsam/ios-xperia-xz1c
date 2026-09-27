@@ -382,16 +382,18 @@ impl Session {
     /// `setupQuicConnection` + handshake + `sendAuthenticate`.
     fn connect(cfg: &Arc<Cfg>) -> io::Result<Session> {
         let remote = resolve(&cfg.host, cfg.port)?;
-        let roots = if cfg.cert.is_empty() {
-            Arc::new(rustls::RootCertStore::from_iter(
-                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-            ))
+        let mut tls = if cfg.insecure {
+            crate::tls::insecure_config()
+        } else if let Some(pin) = cfg.pin {
+            rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(crate::tls::PinVerify::new(pin)))
+                .with_no_client_auth()
         } else {
-            Arc::new(crate::tls::pinned_roots(&cfg.cert)?)
+            rustls::ClientConfig::builder()
+                .with_root_certificates(crate::tls::public_roots())
+                .with_no_client_auth()
         };
-        let mut tls = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
         tls.alpn_protocols = if cfg.alpn.is_empty() {
             vec![b"h3".to_vec()]
         } else {
@@ -613,7 +615,10 @@ struct Cfg {
     host: String,
     port: u16,
     sni: String,
-    cert: String,
+    /// `SSLAllowInsecure` → `SSL_set_verify_enabled(ssl, 0)`.
+    insecure: bool,
+    /// `GCDAsyncSocketSSLPinSHA256` on the QUIC socket.
+    pin: Option<[u8; 32]>,
     alpn: String,
     user: String,
     password: String,
@@ -646,7 +651,8 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             host: srv.host.clone(),
             port: srv.port,
             sni,
-            cert: srv.cert.clone(),
+            insecure: srv.allow_insecure,
+            pin: srv.pin_sha256(),
             alpn: srv.alpn.clone(),
             user: srv.user.clone(),
             password: srv.password.clone(),
@@ -1089,7 +1095,10 @@ mod tests {
                 .unwrap_or_else(|_| "00000000-0000-0000-0000-000000000000".into()),
             password: std::env::var("SHADOWCORE_TUIC_PASSWORD")
                 .unwrap_or_else(|_| "shadowcore-interop".into()),
-            cert: std::env::var("SHADOWCORE_TUIC_CERT").expect("pinned CA DER path"),
+            hpkp: crate::tls::pin_hex_of_file(
+                &std::env::var("SHADOWCORE_TUIC_CERT").expect("pinned CA DER path"),
+            )
+            .expect("pin"),
             sni: std::env::var("SHADOWCORE_TUIC_SNI").unwrap_or_else(|_| "shadowcore.test".into()),
             alpn: std::env::var("SHADOWCORE_TUIC_ALPN").unwrap_or_default(),
             udp: std::env::var("SHADOWCORE_TUIC_UDP")

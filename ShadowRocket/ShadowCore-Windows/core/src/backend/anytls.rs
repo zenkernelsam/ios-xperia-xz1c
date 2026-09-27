@@ -637,13 +637,6 @@ pub fn new(srv: &crate::backend::Server) -> Result<Box<dyn Backend>, String> {
     if srv.password.is_empty() {
         return Err("AnyTLS needs a password (\"password\")".into());
     }
-    if srv.cert.is_empty() {
-        return Err(
-            "AnyTLS over TLS needs a pinned certificate (cert= or \"cert\"); public roots \
-             are not wired into this build"
-                .into(),
-        );
-    }
     Ok(Box::new(AnyTls { srv: srv.clone() }))
 }
 
@@ -668,7 +661,7 @@ impl AnyTls {
                 } else {
                     self.srv.sni.clone()
                 };
-                let roots = Arc::new(tls::pinned_roots(&self.srv.cert)?);
+                let roots = Arc::new(tls::public_roots());
                 Box::new(tls::connect_over_resolved(
                     Box::new(TcpStreamBox(tcp)),
                     &sni,
@@ -678,6 +671,7 @@ impl AnyTls {
                     self.srv.allow_insecure,
                     &self.srv.fragment_cfg(),
                     self.srv.pin_sha256(),
+                    self.srv.client_auth(),
                 )?)
             }
         };
@@ -1049,7 +1043,9 @@ mod tests {
     fn anytls_reaches_the_origin_through_a_node() {
         let addr = std::env::var("SHADOWCORE_ANYTLS_INTEROP")
             .expect("set SHADOWCORE_ANYTLS_INTEROP=host:port (scripts/interop.sh does)");
-        let cert = std::env::var("SHADOWCORE_ANYTLS_CERT").expect("cert path");
+        let hpkp = std::env::var("SHADOWCORE_ANYTLS_CERT")
+            .map(|p| crate::tls::pin_hex_of_file(&p).expect("pin"))
+            .expect("cert path");
         let target = std::env::var("SHADOWCORE_ANYTLS_TARGET")
             .expect("set the origin address it should reach");
         let (host, port) = addr.split_once(':').expect("host:port");
@@ -1060,7 +1056,7 @@ mod tests {
             port: port.parse().expect("port"),
             password: std::env::var("SHADOWCORE_ANYTLS_PASSWORD")
                 .unwrap_or_else(|_| "shadowcore-interop".into()),
-            cert,
+            hpkp,
             sni: std::env::var("SHADOWCORE_ANYTLS_SNI")
                 .unwrap_or_else(|_| "shadowcore.test".into()),
             ..Default::default()
@@ -1110,7 +1106,9 @@ mod tests {
     fn anytls_uot_carries_a_datagram_both_ways_through_a_node() {
         let addr = std::env::var("SHADOWCORE_ANYTLS_INTEROP")
             .expect("set SHADOWCORE_ANYTLS_INTEROP=host:port (scripts/interop.sh does)");
-        let cert = std::env::var("SHADOWCORE_ANYTLS_CERT").expect("cert path");
+        let hpkp = std::env::var("SHADOWCORE_ANYTLS_CERT")
+            .map(|p| crate::tls::pin_hex_of_file(&p).expect("pin"))
+            .expect("cert path");
         let target =
             std::env::var("SHADOWCORE_INTEROP_UDP_TARGET").expect("set the udp echo address");
         let (host, port) = addr.split_once(':').expect("host:port");
@@ -1122,7 +1120,7 @@ mod tests {
             port: port.parse().expect("port"),
             password: std::env::var("SHADOWCORE_ANYTLS_PASSWORD")
                 .unwrap_or_else(|_| "shadowcore-interop".into()),
-            cert,
+            hpkp,
             sni: std::env::var("SHADOWCORE_ANYTLS_SNI")
                 .unwrap_or_else(|_| "shadowcore.test".into()),
             ..Default::default()

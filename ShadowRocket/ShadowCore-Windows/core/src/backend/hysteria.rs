@@ -594,16 +594,18 @@ impl Session {
     /// `setupQuicConnection` + handshake + the post-handshake auth/hello.
     fn connect(cfg: &Arc<Cfg>, udp: bool) -> io::Result<Session> {
         let remote = resolve(&cfg.host, cfg.port)?;
-        let roots = if cfg.cert.is_empty() {
-            Arc::new(rustls::RootCertStore::from_iter(
-                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-            ))
+        let mut tls = if cfg.insecure {
+            crate::tls::insecure_config()
+        } else if let Some(pin) = cfg.pin {
+            rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(crate::tls::PinVerify::new(pin)))
+                .with_no_client_auth()
         } else {
-            Arc::new(crate::tls::pinned_roots(&cfg.cert)?)
+            rustls::ClientConfig::builder()
+                .with_root_certificates(crate::tls::public_roots())
+                .with_no_client_auth()
         };
-        let mut tls = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
         tls.alpn_protocols = if cfg.alpn.is_empty() {
             // The binary's defaults: `02 68 33` ("h3") for v2, `08 "hysteria"`
             // for v1 (`setupQuicConnection`'s literal fallbacks).
@@ -985,7 +987,10 @@ struct Cfg {
     host: String,
     port: u16,
     sni: String,
-    cert: String,
+    /// `SSLAllowInsecure` → `SSL_set_verify_enabled(ssl, 0)`.
+    insecure: bool,
+    /// `GCDAsyncSocketSSLPinSHA256` on the QUIC socket.
+    pin: Option<[u8; 32]>,
     alpn: String,
     password: String,
     /// `upmbps`/`downmbps` run through `hy_conv_bandwidth` — the wire strings.
@@ -1034,7 +1039,8 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             host: srv.host.clone(),
             port: srv.port,
             sni,
-            cert: srv.cert.clone(),
+            insecure: srv.allow_insecure,
+            pin: srv.pin_sha256(),
             alpn: srv.alpn.clone(),
             password: srv.password.clone(),
             up_bps: conv_bandwidth(&srv.upmbps),
@@ -1589,8 +1595,9 @@ mod tests {
             .parse()
             .unwrap();
         let password = std::env::var("SHADOWCORE_HY2_PASSWORD").unwrap_or_else(|_| "hy2-pw".into());
-        let cert = std::env::var("SHADOWCORE_HY2_CERT")
+        let hpkp = std::env::var("SHADOWCORE_HY2_CERT")
             .unwrap_or_else(|_| "core/artifacts/hy2-ca.der".into());
+        let hpkp = crate::tls::pin_hex_of_file(&hpkp).expect("pin");
         let target =
             std::env::var("SHADOWCORE_HY2_TARGET").unwrap_or_else(|_| "127.0.0.1:18080".into());
         let srv = Server {
@@ -1599,7 +1606,7 @@ mod tests {
             port,
             password,
             sni: std::env::var("SHADOWCORE_HY2_SNI").unwrap_or_else(|_| "shadowcore.test".into()),
-            cert,
+            hpkp,
             obfs: std::env::var("SHADOWCORE_HY2_OBFS").unwrap_or_default(),
             obfs_param: std::env::var("SHADOWCORE_HY2_OBFSPW").unwrap_or_default(),
             ..Default::default()
@@ -1646,8 +1653,11 @@ mod tests {
             port,
             password: std::env::var("SHADOWCORE_HY1_PASSWORD").unwrap_or_else(|_| "hy1-pw".into()),
             sni: std::env::var("SHADOWCORE_HY1_SNI").unwrap_or_else(|_| "shadowcore.test".into()),
-            cert: std::env::var("SHADOWCORE_HY1_CERT")
-                .unwrap_or_else(|_| "core/artifacts/hy2/ca.der".into()),
+            hpkp: crate::tls::pin_hex_of_file(
+                &std::env::var("SHADOWCORE_HY1_CERT")
+                    .unwrap_or_else(|_| "core/artifacts/hy2/ca.der".into()),
+            )
+            .expect("pin"),
             obfs: std::env::var("SHADOWCORE_HY1_OBFS").unwrap_or_default(),
             obfs_param: std::env::var("SHADOWCORE_HY1_OBFSPW").unwrap_or_default(),
             ..Default::default()
@@ -1734,8 +1744,9 @@ mod tests {
             .parse()
             .unwrap();
         let password = std::env::var("SHADOWCORE_HY2_PASSWORD").unwrap_or_else(|_| "hy2-pw".into());
-        let cert = std::env::var("SHADOWCORE_HY2_CERT")
+        let hpkp = std::env::var("SHADOWCORE_HY2_CERT")
             .unwrap_or_else(|_| "core/artifacts/hy2-ca.der".into());
+        let hpkp = crate::tls::pin_hex_of_file(&hpkp).expect("pin");
         let echo: u16 = std::env::var("SHADOWCORE_HY2_ECHO")
             .unwrap_or_else(|_| "15353".into())
             .parse()
@@ -1746,7 +1757,7 @@ mod tests {
             port,
             password,
             sni: std::env::var("SHADOWCORE_HY2_SNI").unwrap_or_else(|_| "shadowcore.test".into()),
-            cert,
+            hpkp,
             obfs: std::env::var("SHADOWCORE_HY2_OBFS").unwrap_or_default(),
             obfs_param: std::env::var("SHADOWCORE_HY2_OBFSPW").unwrap_or_default(),
             ..Default::default()

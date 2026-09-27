@@ -863,7 +863,7 @@ impl H2MuxSession {
                     .map(|s| s.trim().as_bytes().to_vec())
                     .collect()
             };
-            let roots = Arc::new(crate::tls::pinned_roots(&srv.cert)?);
+            let roots = Arc::new(crate::tls::public_roots());
             Box::new(crate::tls::connect_resolved(
                 tcp,
                 &sni,
@@ -873,6 +873,7 @@ impl H2MuxSession {
                 srv.allow_insecure,
                 &srv.fragment_cfg(),
                 srv.pin_sha256(),
+                srv.client_auth(),
             )?)
         } else {
             Box::new(TcpStreamBox(tcp))

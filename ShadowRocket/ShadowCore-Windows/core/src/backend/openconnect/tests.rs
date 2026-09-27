@@ -256,7 +256,9 @@ mod interop {
         s.port = port.parse().expect("port");
         s.user = std::env::var("SHADOWCORE_OC_USER").unwrap_or_else(|_| "alice".into());
         s.password = std::env::var("SHADOWCORE_OC_PASSWORD").unwrap_or_else(|_| "secret".into());
-        s.cert = std::env::var("SHADOWCORE_OC_CERT").unwrap_or_default();
+        if let Ok(p) = std::env::var("SHADOWCORE_OC_CERT") {
+            s.hpkp = crate::tls::pin_hex_of_file(&p).expect("pin");
+        }
         s.sni = std::env::var("SHADOWCORE_OC_SNI").unwrap_or_default();
         s.uuid = std::env::var("SHADOWCORE_OC_UUID").unwrap_or_else(|_| "test-device".into());
         s
@@ -388,7 +390,7 @@ mod interop {
         // DER blob works (any valid cert that isn't the CA).
         let other = std::env::var("SHADOWCORE_OC_WRONG_CERT")
             .expect("set SHADOWCORE_OC_WRONG_CERT=path to a different CA DER");
-        s.cert = other;
+        s.hpkp = crate::tls::pin_hex_of_file(&other).expect("pin");
         let backend = new(&s).expect("backend");
         let target =
             std::env::var("SHADOWCORE_OC_TARGET").expect("set SHADOWCORE_OC_TARGET=host:port");

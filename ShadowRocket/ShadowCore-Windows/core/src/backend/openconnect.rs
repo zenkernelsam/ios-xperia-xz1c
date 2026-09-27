@@ -673,24 +673,16 @@ impl OcDevice {
         tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
-        // `tlsSettingsForTcpSocket:` → backendTlsSettings: `cert` pins the CA;
-        // without one the session still needs a trust decision — ocserv
-        // nodes are self-signed in practice, so `insecure` is the
-        // operator's `skip-cert-verify` escape (`tls=0` semantics do not
-        // exist for this backend; OC is always TLS).
+        // `tlsSettingsForTcpSocket:` → backendTlsSettings: verification runs on
+        // the platform trust store; `hpkp` adds a pin on top. `cert` is
+        // client-auth material, not a trust anchor — ocserv nodes that are
+        // self-signed need `allowInsecure` or a pin.
         let sni = if srv.sni.is_empty() {
             host.clone()
         } else {
             srv.sni.clone()
         };
-        let roots = if srv.cert.is_empty() {
-            // No pin configured: refuse rather than silently trust nothing.
-            // rustls with an empty RootCertStore rejects everything, which is
-            // the honest analogue of the binary's default verify path.
-            rustls::RootCertStore::empty()
-        } else {
-            tls::pinned_roots(&srv.cert)?
-        };
+        let roots = tls::public_roots();
         let mut tls = tls::connect_resolved(
             tcp,
             &sni,
@@ -700,6 +692,7 @@ impl OcDevice {
             srv.allow_insecure,
             &srv.fragment_cfg(),
             srv.pin_sha256(),
+            srv.client_auth(),
         )?;
 
         let mut st = AuthState::new();

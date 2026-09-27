@@ -218,6 +218,13 @@ impl Socket {
         let mut flags = if server.is_doq() { 0 } else { FL_DOH3 };
         let mut tls = if server.skip_cert_verify() {
             crate::tls::insecure_config()
+        } else if let Some(pin) = server.pin_sha256() {
+            // `-[DLWDNSServer pinSHA256]` — QUIC stores it like the TCP
+            // sockets (`setupQuicConnection` reads the same settings dict).
+            rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(crate::tls::PinVerify::new(pin)))
+                .with_no_client_auth()
         } else {
             let roots = roots.unwrap_or_else(|| {
                 Arc::new(rustls::RootCertStore::from_iter(

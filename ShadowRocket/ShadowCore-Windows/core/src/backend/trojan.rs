@@ -59,7 +59,7 @@ struct Trojan {
     /// When set, the request is spoken inside TLS, which is what a real node
     /// expects. The anchor is pinned rather than taken from a bundled root
     /// store, so a self-signed node can be used deliberately.
-    tls: Option<(String, String)>,
+    tls: Option<String>,
     /// The node description — the obfs layers (`websocket`/`httpupgrade`)
     /// draw their path/Host/headers from it.
     srv: Server,
@@ -87,19 +87,11 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         }
     }
     let tls = if srv.tls {
-        if srv.cert.is_empty() {
-            return Err(
-                "Trojan over TLS needs a pinned certificate (cert= or \"cert\"); public roots \
-                 are not bundled yet"
-                    .into(),
-            );
-        }
-        let sni = if srv.sni.is_empty() {
+        Some(if srv.sni.is_empty() {
             srv.host.clone()
         } else {
             srv.sni.clone()
-        };
-        Some((sni, srv.cert.clone()))
+        })
     } else {
         None
     };
@@ -138,8 +130,8 @@ impl Trojan {
         // pipe already carries the wrap's TLS — `needsTLSWrapBackend` moved
         // it into the forward link — so the stage must not run twice.
         let base: Box<dyn Stream> = match &self.tls {
-            Some((sni, cert)) if !chained => {
-                let roots = Arc::new(tls::pinned_roots(cert)?);
+            Some(sni) if !chained => {
+                let roots = Arc::new(tls::public_roots());
                 Box::new(tls::connect_over_resolved(
                     stream,
                     sni,
@@ -149,6 +141,7 @@ impl Trojan {
                     self.srv.allow_insecure,
                     &self.srv.fragment_cfg(),
                     self.srv.pin_sha256(),
+                    self.srv.client_auth(),
                 )?)
             }
             _ => stream,
@@ -718,7 +711,7 @@ mod tests {
 
         let mut s = node(host, port.parse().expect("port"));
         s.tls = true;
-        s.cert = cert;
+        s.hpkp = crate::tls::pin_hex_of_file(&cert).expect("pin");
         s.sni = "shadowcore.test".into();
         let backend = new(&s).expect("backend");
         let mut chan = backend
@@ -789,7 +782,7 @@ mod tests {
 
         let mut s = node(host, port.parse().expect("port"));
         s.tls = true;
-        s.cert = cert;
+        s.hpkp = crate::tls::pin_hex_of_file(&cert).expect("pin");
         s.sni = "shadowcore.test".into();
         let backend = new(&s).expect("backend");
 
@@ -821,7 +814,7 @@ mod tests {
 
         let mut s = node(host, port.parse().expect("port"));
         s.tls = true;
-        s.cert = cert;
+        s.hpkp = crate::tls::pin_hex_of_file(&cert).expect("pin");
         s.sni = "shadowcore.test".into();
         s.obfs = "websocket".into();
         let backend = new(&s).expect("backend");
@@ -854,7 +847,7 @@ mod tests {
 
         let mut s = node(host, port.parse().expect("port"));
         s.tls = true;
-        s.cert = cert;
+        s.hpkp = crate::tls::pin_hex_of_file(&cert).expect("pin");
         s.sni = "shadowcore.test".into();
         s.obfs = "httpupgrade".into();
         let backend = new(&s).expect("backend");
@@ -889,7 +882,7 @@ mod tests {
 
         let mut s = node(host, port.parse().expect("port"));
         s.tls = true;
-        s.cert = cert;
+        s.hpkp = crate::tls::pin_hex_of_file(&cert).expect("pin");
         s.sni = "shadowcore.test".into();
         let backend = new(&s).expect("backend");
         assert!(
@@ -911,7 +904,7 @@ mod tests {
 
         let mut s = node(host, port.parse().expect("port"));
         s.tls = true;
-        s.cert = cert;
+        s.hpkp = crate::tls::pin_hex_of_file(&cert).expect("pin");
         s.sni = "not-the-node.invalid".into();
         let backend = new(&s).expect("backend");
         assert!(
@@ -931,18 +924,15 @@ mod tests {
         assert!(new(&s).err().expect("refused").contains("password"));
     }
 
-    /// TLS without a pinned anchor is refused rather than silently downgraded
-    /// to a default trust store, which would be a different security promise
-    /// than the config asked for.
+    /// TLS builds without `cert` — PacketTunnel verifies against the
+    /// platform trust store (`cert` is client-auth material, never a
+    /// trust anchor). `hpkp`/`pinSHA256` is the server-cert pin surface.
     #[test]
-    fn tls_without_an_anchor_is_refused() {
+    fn tls_without_an_anchor_builds_on_public_roots() {
         let mut s = node("127.0.0.1", 443);
         s.tls = true;
-        let e = new(&s).err().expect("refused");
-        assert!(e.contains("pinned certificate"), "got: {e}");
-
-        // With an anchor it builds, and the anchor is checked when dialling.
-        s.cert = "/nonexistent/node.der".into();
+        assert!(new(&s).is_ok());
+        s.hpkp = "00".repeat(32);
         assert!(new(&s).is_ok());
     }
 }
