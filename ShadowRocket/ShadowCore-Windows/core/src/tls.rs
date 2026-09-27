@@ -6,12 +6,16 @@
 //! so the two copy directions can split the stream.
 
 use crate::io_util::{Stream, TcpStreamBox};
-use rustls::client::WebPkiServerVerifier;
+use rustls::client::{
+    ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
+    WebPkiServerVerifier,
+};
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::{ClientConfig, ClientConnection, NamedGroup, RootCertStore, StreamOwned};
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Trust anchors read from a DER certificate: a node whose certificate the
 /// operator pinned, which is how these clients are configured in practice.
@@ -183,6 +187,7 @@ fn connect_over_flags(
         builder.with_root_certificates(roots).with_no_client_auth()
     };
     config.alpn_protocols = alpn.to_vec();
+    config.resumption = Resumption::store(shared_session_cache());
     let name = ServerName::try_from(server_name.to_string()).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -206,6 +211,106 @@ fn connect_over_flags(
             nonblocking: false,
         })),
     })
+}
+
+/// `GCDSSLSessionCache` — `GCDAsyncSocketUseSessionReused` is set
+/// unconditionally in `tlsSettingsWithPeer:`, so every TLS session offers the
+/// ticket the previous session to the same peer left behind
+/// (`OpenSSLReuseSession` keys it by the lowercased SNI). rustls' default
+/// store is per-`ClientConfig`, and a fresh config is built per connect —
+/// without one shared store, resumption never survives the connection.
+#[derive(Debug)]
+struct SharedSessionCache {
+    inner: Mutex<HashMap<String, SessionEntry>>,
+}
+
+#[derive(Debug, Default)]
+struct SessionEntry {
+    kx_hint: Option<NamedGroup>,
+    tls12: Option<Tls12ClientSessionValue>,
+    tls13: VecDeque<Tls13ClientSessionValue>,
+}
+
+/// Per-peer TLS 1.3 ticket bound — a server may hand out several; the trait
+/// docs ask implementations to apply a reasonable bound.
+const MAX_TLS13_TICKETS: usize = 8;
+
+fn cache_key(name: &ServerName<'_>) -> String {
+    name.to_str().to_lowercase()
+}
+
+impl ClientSessionStore for SharedSessionCache {
+    fn set_kx_hint(&self, server_name: ServerName<'static>, group: NamedGroup) {
+        self.inner
+            .lock()
+            .unwrap()
+            .entry(cache_key(&server_name))
+            .or_default()
+            .kx_hint = Some(group);
+    }
+
+    fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<NamedGroup> {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(&cache_key(server_name))
+            .and_then(|e| e.kx_hint)
+    }
+
+    fn set_tls12_session(&self, server_name: ServerName<'static>, value: Tls12ClientSessionValue) {
+        self.inner
+            .lock()
+            .unwrap()
+            .entry(cache_key(&server_name))
+            .or_default()
+            .tls12 = Some(value);
+    }
+
+    fn tls12_session(&self, server_name: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(&cache_key(server_name))
+            .and_then(|e| e.tls12.clone())
+    }
+
+    fn remove_tls12_session(&self, server_name: &ServerName<'static>) {
+        if let Some(e) = self.inner.lock().unwrap().get_mut(&cache_key(server_name)) {
+            e.tls12 = None;
+        }
+    }
+
+    fn insert_tls13_ticket(
+        &self,
+        server_name: ServerName<'static>,
+        value: Tls13ClientSessionValue,
+    ) {
+        let mut g = self.inner.lock().unwrap();
+        let q = &mut g.entry(cache_key(&server_name)).or_default().tls13;
+        while q.len() >= MAX_TLS13_TICKETS {
+            q.pop_front();
+        }
+        q.push_back(value);
+    }
+
+    fn take_tls13_ticket(&self, server_name: &ServerName<'_>) -> Option<Tls13ClientSessionValue> {
+        self.inner
+            .lock()
+            .unwrap()
+            .get_mut(&cache_key(server_name))
+            .and_then(|e| e.tls13.pop_front())
+    }
+}
+
+fn shared_session_cache() -> Arc<SharedSessionCache> {
+    static CACHE: OnceLock<Arc<SharedSessionCache>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            Arc::new(SharedSessionCache {
+                inner: Mutex::new(HashMap::new()),
+            })
+        })
+        .clone()
 }
 
 /// `connect_with(.., allow_insecure=true)` as a standalone `ClientConfig` —
@@ -657,6 +762,22 @@ mod tests {
                 .is_ok(),
             "correct name still verifies"
         );
+    }
+
+    /// `OpenSSLReuseSession` keys the shared session by the lowercased SNI —
+    /// a session stored under a mixed-case name is found by its lowercase
+    /// form, and a different peer has its own entry.
+    #[test]
+    fn the_session_cache_is_keyed_by_the_lowercased_name() {
+        let cache = SharedSessionCache {
+            inner: Mutex::new(HashMap::new()),
+        };
+        let mixed = ServerName::try_from("Node.Example.COM".to_string()).unwrap();
+        cache.set_kx_hint(mixed, NamedGroup::X25519);
+        let lower = ServerName::try_from("node.example.com".to_string()).unwrap();
+        assert_eq!(cache.kx_hint(&lower), Some(NamedGroup::X25519));
+        let other = ServerName::try_from("other.example.com".to_string()).unwrap();
+        assert_eq!(cache.kx_hint(&other), None);
     }
 
     /// F05 for the TLS wrapper: close_notify queues once, a session whose own

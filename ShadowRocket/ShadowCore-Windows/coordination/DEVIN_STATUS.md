@@ -3131,3 +3131,40 @@ enabled-prefix/packetsEnd-0-nil, type-2 rewrite shape (25B→[10,10,5]
 records, payload verbatim), window bounds, incremental parse across
 partial writes; swept families + fragment/tls 319/319, 0 fail;
 `cargo fmt --check` clean.
+
+## A93 — TLS session resumption (GCDSSLSessionCache / UseSessionReused)
+
+Binary contract (`tlsSettingsWithPeer:` → `GCDAsyncSocketUseSessionReused`
+= 1 unconditionally; `OpenSSLReuseSession` 0x100230ae0): every TLS
+session looks up the shared `GCDSSLSessionCache` by a key built from
+the lowercased SNI and attaches the stored session (`SSL_set_session`).
+Sessions/tickets are stored back after the handshake, so the next
+connection to the same peer resumes.
+
+Implementation: `core/src/tls.rs` — `SharedSessionCache` implementing
+rustls `ClientSessionStore` behind a process-global `OnceLock` (the
+binary's `sharedInstance`), keyed by the lowercased `ServerName`
+string (matching `lowercaseString`); TLS1.3 tickets bounded at 8 per
+peer (trait docs require a bound; the binary's store is a dictionary
+per key). `connect_over_flags` installs
+`Resumption::store(shared_session_cache())` — rustls' default store
+is per-`ClientConfig` and a fresh config is built per connect, so
+cross-connection resumption never happened before this. QUIC
+(`connect_config`) untouched — `UseSessionReused` is a GCDAsyncSocket
+setting, QUIC rides `DLWQuicSocket`.
+
+Verified (`cargo test tls::`, exit 0): 22/22 — incl. new
+`the_session_cache_is_keyed_by_the_lowercased_name` (mixed-case store
+hits lowercase lookup; distinct peer misses). `cargo fmt --check`
+clean. Note: persist value constructors are rustls-internal, so the
+test covers the store keying contract; the resume path itself is
+rustls' own.
+
+Dead surfaces confirmed (need ClientHello control rustls lacks):
+`tlsProfile`/`fingerprint` = `tls_impersonate_opts` ClientHello
+impersonation (`-[GCDSSLSessionCache contextWithType:tlsProfile:]`);
+ECH keys exist (`GCDAsyncSocketSSLECHConfig`) but rustls ECH is
+nightly-gated; REALITY needs forged-ClientHello transport. `hpkp`/
+`pinSHA256` (hexToPinSHA256Data: hex pairs, `:`/`-` skipped, 32B) is
+the remaining implementable item — verifier needs
+`OpenSSLCertVerifyStackX509` decode first.
