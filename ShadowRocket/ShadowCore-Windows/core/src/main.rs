@@ -58,6 +58,7 @@ mod vmess;
 mod xhttp;
 mod xhttp2;
 mod xhttp3;
+mod xtls;
 
 use std::net::TcpListener;
 use std::sync::Arc;

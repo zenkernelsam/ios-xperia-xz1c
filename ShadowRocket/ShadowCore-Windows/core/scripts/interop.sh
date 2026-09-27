@@ -1071,6 +1071,36 @@ else
   skip "vmess vs Xray" "xray not installed"
 fi
 
+# --- vless + flow=xtls-rprx-vision vs Xray -----------------------------------
+# XTLS Vision rides a TLS transport, so the inbound needs a cert pair — the
+# same `-mint-cert` shape the anytls/tuic legs use. The client pins the minted
+# CA; Xray's vision parser validates the [uuid][cmd][dlen][plen] frames.
+echo "[interop-w2] === vless vision ==="
+if command -v xray >/dev/null; then
+  "$BIN" -mint-cert shadowcore.test "$WORK/vision-cert.pem" "$WORK/vision-key.pem" "$WORK/vision-ca.der" \
+    || bad "vision: mint-cert failed"
+  VWCERT=$(cygpath -m "$PWD/$WORK/vision-cert.pem" 2>/dev/null || echo "$PWD/$WORK/vision-cert.pem")
+  VWKEY=$(cygpath -m "$PWD/$WORK/vision-key.pem" 2>/dev/null || echo "$PWD/$WORK/vision-key.pem")
+  VWCA=$(cygpath -m "$PWD/$WORK/vision-ca.der" 2>/dev/null || echo "$PWD/$WORK/vision-ca.der")
+  VPORT=$(freeport)
+  printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"vless","settings":{"clients":[{"id":"%s","flow":"xtls-rprx-vision"}],"decryption":"none"},"streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"certificateFile":"%s","keyFile":"%s"}],"alpn":["http/1.1"]}}}],"outbounds":[{"protocol":"freedom"}]}\n' \
+    "$VPORT" "$UUID" "$VWCERT" "$VWKEY" > "$WORK/xr-vless-vision.json"
+  spawn xray -c "$WORK/xr-vless-vision.json" >"$WORK/xr-vless-vision.log" 2>&1
+  if wait_port "$VPORT"; then
+    ENV_OVERRIDES=(SHADOWCORE_VLESS_VISION_INTEROP="127.0.0.1:$VPORT" \
+                   SHADOWCORE_INTEROP_UUID="$UUID" \
+                   SHADOWCORE_INTEROP_TARGET="127.0.0.1:$ORIGIN" \
+                   SHADOWCORE_INTEROP_CERT="$VWCA" \
+                   SHADOWCORE_INTEROP_SNI="shadowcore.test")
+    run_ignored "vless vision vs Xray (body both ways)" 1 vless_vision_carries
+  else
+    bad "vless-vision: xray inbound did not start"; tail -5 "$WORK/xr-vless-vision.log"
+  fi
+  killwait ${PIDS[-1]}; unset 'PIDS[-1]'
+else
+  skip "vless vision vs Xray" "xray not installed"
+fi
+
 if command -v sing-box >/dev/null; then
   for PROTO in vless vmess; do
     NPORT=$(freeport)

@@ -100,7 +100,11 @@ pub struct Server {
     /// `xtls` in the original's server description — VLESS XTLS flow. Set
     /// nodes are excluded from the generic mux layer (`supportsMux`'s gate).
     #[serde(default)]
-    pub xtls: bool,
+    /// `-[DLWServer xtls]` is an int, not a bool: the reader's `flow` arm
+    /// writes 2 for `xtls-rprx-vision*`, 1 for other `xtls-rprx*` (`xtls=`
+    /// maps `1|true`→1, `2`→2). `GCDXTLSParser`/`VLESS_VISION` both read
+    /// the version through this value.
+    pub xtls: u8,
     /// `plugin` in the original's server description — the transport plugin
     /// name (`kcptun`/`cloak`/`gost`/`v2ray-plugin`/`obfs-local`…).
     #[serde(default)]
@@ -268,7 +272,7 @@ impl Server {
     /// to `supportsSelfTLS`.
     pub fn needs_tls_wrap(&self) -> bool {
         if self.kind == "VLESS" {
-            self.tls && (!self.xtls || !self.encryption.is_empty())
+            self.tls && (self.xtls == 0 || !self.encryption.is_empty())
         } else {
             self.supports_self_tls()
         }
@@ -377,7 +381,7 @@ impl Default for Server {
             user: String::new(),
             padding: false,
             mux: false,
-            xtls: false,
+            xtls: 0,
             plugin: String::new(),
             plugin_param: String::new(),
             path: String::new(),
@@ -545,7 +549,7 @@ impl Server {
         let is_snell = self.kind == "Snell";
         let version = self.version as i64;
         if self.mux {
-            let gated = if self.xtls {
+            let gated = if self.xtls != 0 {
                 true
             } else {
                 is_snell && version < 4
@@ -571,7 +575,7 @@ impl Server {
     fn sudoku_native_mux(&self) -> bool {
         self.kind == "Sudoku"
             && self.mux
-            && !self.xtls
+            && self.xtls == 0
             && !self.is_single_mux()
             && !self.is_single_quic()
             && !self.supports_plugin_mux()
@@ -1810,7 +1814,7 @@ pub(crate) mod chain_tests {
         assert!(!v.needs_tls_wrap(), "no tls, no wrap");
         v.tls = true;
         assert!(v.needs_tls_wrap(), "tls without xtls wraps");
-        v.xtls = true;
+        v.xtls = 1;
         assert!(!v.needs_tls_wrap(), "xtls vision keeps its own TLS");
         v.encryption = "aes128".into();
         assert!(v.needs_tls_wrap(), "xtls+encryption wraps");
@@ -1949,7 +1953,7 @@ mod mux_dispatch_tests {
         // ...except xtls...
         let mut srv = s("VLESS");
         srv.mux = true;
-        srv.xtls = true;
+        srv.xtls = 1;
         assert!(!srv.supports_mux(), "xtls gates mux off");
         // ...and Snell v<4 — except v2 which is exempted.
         for (v, want) in [(1, false), (2, true), (3, false), (4, true), (5, true)] {
@@ -2050,7 +2054,7 @@ mod mux_dispatch_tests {
         assert_eq!(s("Vmess").socket_kind(false), SocketKind::Plain);
         let mut srv = s("VLESS");
         srv.mux = true;
-        srv.xtls = true;
+        srv.xtls = 1;
         assert_eq!(srv.socket_kind(false), SocketKind::Plain);
     }
 
@@ -2098,7 +2102,7 @@ mod mux_dispatch_tests {
         let mut srv = s("Sudoku");
         srv.mux = true;
         assert_eq!(srv.mux_session_kind(), Sudoku);
-        srv.xtls = true;
+        srv.xtls = 1;
         assert_eq!(srv.mux_session_kind(), V2ray, "xtls defeats native mux");
     }
 

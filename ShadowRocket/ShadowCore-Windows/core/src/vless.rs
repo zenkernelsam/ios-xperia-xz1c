@@ -23,20 +23,42 @@ pub const VERSION: u8 = 0;
 /// destination lives in the head, so the packets carry no address of their
 /// own.
 
+/// `sub_1001D3B20`'s addons block: when the server's `xtls` int is nonzero
+/// the head carries the `Flow` protobuf — `0A 10` + `xtls-rprx-vision` for
+/// xtls 2, `0A 10` + `xtls-rprx-direct` otherwise (rodata `0x10055FFA6` /
+/// `0x10055FFB8`, selected by `CMP W20, #2` at `0x1001D3C34`). Both blobs
+/// are 18 bytes, which is why the addon length is always `0x12`.
+pub fn flow_addons(xtls: u8) -> Vec<u8> {
+    const VISION: &[u8] = b"xtls-rprx-vision";
+    const DIRECT: &[u8] = b"xtls-rprx-direct";
+    let name = if xtls == 2 { VISION } else { DIRECT };
+    let mut a = Vec::with_capacity(2 + name.len());
+    a.push(0x0A);
+    a.push(name.len() as u8);
+    a.extend_from_slice(name);
+    a
+}
+
 /// The request head `vlessStreamHandshake` writes: version, credential, the
-/// addons block (empty here), the command, then the port and only then the address
+/// addons block, the command, then the port and only then the address
 /// type and address.
 ///
 /// That order is not the one VMess uses, and it is not guessable from the VMess
 /// layout: VLESS configures its address parser to put the port first. It was the
 /// first thing an independent node rejected here, which is why the two halves come
 /// back separated from the shared encoder rather than as one blob.
-pub fn request_head(uuid: &[u8; 16], cmd: u8, target: &str) -> Result<Vec<u8>, String> {
+pub fn request_head(uuid: &[u8; 16], cmd: u8, target: &str, xtls: u8) -> Result<Vec<u8>, String> {
     let (addr, port) = addr_and_port(target)?;
-    let mut out = Vec::with_capacity(1 + 16 + 1 + 1 + 2 + addr.len());
+    let addons = if xtls != 0 {
+        flow_addons(xtls)
+    } else {
+        Vec::new()
+    };
+    let mut out = Vec::with_capacity(1 + 16 + 1 + addons.len() + 1 + 2 + addr.len());
     out.push(VERSION);
     out.extend_from_slice(uuid);
-    out.push(0); // the addons block is empty, which is what the length byte says
+    out.push(addons.len() as u8);
+    out.extend_from_slice(&addons);
     out.push(cmd);
     out.extend_from_slice(&port);
     out.extend_from_slice(&addr);
@@ -45,12 +67,18 @@ pub fn request_head(uuid: &[u8; 16], cmd: u8, target: &str) -> Result<Vec<u8>, S
 
 /// The mux session's head: `sub_1001D3B20` with `a3 == 0` — command byte 3
 /// (`v14 = 3`) and no `[port][atype][addr]` section. Each mux stream then
-/// carries its own destination.
-pub fn request_head_mux(uuid: &[u8; 16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(19);
+/// carries its own destination. The addons block still emits on xtls.
+pub fn request_head_mux(uuid: &[u8; 16], xtls: u8) -> Vec<u8> {
+    let addons = if xtls != 0 {
+        flow_addons(xtls)
+    } else {
+        Vec::new()
+    };
+    let mut out = Vec::with_capacity(19 + addons.len());
     out.push(VERSION);
     out.extend_from_slice(uuid);
-    out.push(0);
+    out.push(addons.len() as u8);
+    out.extend_from_slice(&addons);
     out.push(3);
     out
 }
@@ -78,7 +106,7 @@ mod tests {
     /// an independent node rejected when it was the other way round.
     #[test]
     fn the_request_head_is_the_wire_layout() {
-        let head = request_head(&UUID, CMD_TCP, "example.com:443").expect("head");
+        let head = request_head(&UUID, CMD_TCP, "example.com:443", 0).expect("head");
         assert_eq!(head[0], VERSION);
         assert_eq!(&head[1..17], &UUID);
         assert_eq!(head[17], 0, "the addons block is empty");
@@ -93,7 +121,7 @@ mod tests {
 
     #[test]
     fn an_ipv4_target_uses_the_other_type_table() {
-        let head = request_head(&UUID, CMD_TCP, "1.2.3.4:80").expect("head");
+        let head = request_head(&UUID, CMD_TCP, "1.2.3.4:80", 0).expect("head");
         assert_eq!(&head[19..21], &[0, 80]);
         let addr = &head[21..];
         assert_eq!(addr[0], 1, "IPv4 is 1 in both tables");

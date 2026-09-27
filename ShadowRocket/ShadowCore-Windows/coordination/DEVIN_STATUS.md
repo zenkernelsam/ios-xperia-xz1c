@@ -3033,3 +3033,37 @@ socket_kind/mux_session), tunnel/udp/icmp/dns 308/308, full suite
 1265 pass + 5 pre-existing parallel-load flakes that all pass in
 isolation (dns_tunnel recv timeouts ×4, queue timer ×1), `cargo fmt
 --check` clean.
+
+## A90 — VLESS XTLS Vision (`xtls` int + `flow` + `GCDXTLSParser`/`VLESS_VISION` port)
+
+Binary contract (decompiler + rodata): `-[DLWServer xtls]` is an int —
+`DLWConfigReader`'s `flow` arm writes 2 for `xtls-rprx-vision*`, 1 for
+other `xtls-rprx*`; `xtls=` maps `1|true`→1, `2`→2. Head builder
+`sub_1001D3B20` emits a `Flow` addons blob on xtls!=0 — `0A 10` +
+`xtls-rprx-vision` (0x10055FFA6) for 2, `0A 10` + `xtls-rprx-direct`
+(0x10055FFB8) otherwise. xtls==2 activates `VLESS_STREAM_enable_vision`
+(the C `VLESS_VISION` pad/unpad/tracker layer); xtls==1 is the socket
+parser's raw arm. Vision frame: `[uuid?][cmd][dlen:2][plen:2][data][pad]`,
+cmd 1/2 → direct splice; the TLS tracker confirms ServerHello
+supported_versions=0x0304 / TLS1.3 ciphers before `isDirectIn/Out`.
+
+Implementation: `core/src/xtls.rs` — `Vision` pad/unpad/tracker state
+machine ported from `VLESS_VISION_*` + `sub_1004CF0E4/1AC/248/658`,
+plus `VisionStream` (`Stream` impl) wrapping the logical VLESS stream.
+`Server.xtls` bool→u8 across all gates (`needs_tls_wrap`,
+`supports_mux`, `sudoku_native_mux`, `mux_session_kind`); `flow` config
+arm; `vless::request_head`/`request_head_mux` take the version and emit
+the addons blob; `vmess.rs` dial + UoT `dial_udp` wrap `xtls==2` streams
+(`vision_wrap`); Trojan stays parser-version-1 (binary hardwires it, so
+no padded wrap there).
+
+Interop: `scripts/interop.sh` gains a `vless vision vs Xray` leg —
+minted `shadowcore.test` CA (absolute cert paths; xray resolves relative
+certs against its own exe dir), `flow=xtls-rprx-vision` inbound over
+TLS, `vless_vision_carries_a_body_both_ways_through_a_node` test.
+
+Verified (exit 0): `cargo test` xtls 7/7 + vless/vmess/backend/config
+70/70 relevant green (22 ignored); real Xray 26.3.27
+`vless+tls+xtls-rprx-vision` leg PASS — marker both ways, rc=0
+(`artifacts/work/vw-test.log`, xray accepted `tcp:127.0.0.1:14103`);
+`cargo fmt --check` clean.

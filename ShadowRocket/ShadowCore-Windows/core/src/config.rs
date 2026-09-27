@@ -759,9 +759,24 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
         // `reuse=true` maps to `mux` in the original's config reader
         // (`+[DLWConfigReader parseProxyWithName:value:]` Snell branch).
         "reuse" | "mux" => s.mux = matches!(v.trim(), "1" | "true"),
-        // `xtls=1` — the `supportsMux` gate that keeps VLESS XTLS off the
-        // mux socket.
-        "xtls" => s.xtls = matches!(v.trim(), "1" | "true"),
+        // `xtls=` is the parser version int; `flow` is how the binary's
+        // reader actually sets it — `xtls-rprx-vision*`→2, `xtls-rprx*`→1
+        // (`DLWConfigReader parseProxyWithName:value:`).
+        "xtls" => {
+            s.xtls = match v.trim() {
+                "2" => 2,
+                "1" | "true" => 1,
+                _ => 0,
+            }
+        }
+        "flow" => {
+            let f = v.trim();
+            if f.starts_with("xtls-rprx-vision") {
+                s.xtls = 2;
+            } else if f.starts_with("xtls-rprx") {
+                s.xtls = 1;
+            }
+        }
         "encryption" => s.encryption = v.trim().to_string(),
         // `plugin=kcptun` / `pluginParam={...}` — the plugin name and its
         // option dict (`supportsPluginMux`/`isSingleQuic` inputs).

@@ -757,7 +757,7 @@ impl Vless {
         if let Some(s) = mux_pick(&mut g, mux_idle_timeout(&self.srv)) {
             return Ok(s);
         }
-        let head = crate::vless::request_head_mux(&self.uuid);
+        let head = crate::vless::request_head_mux(&self.uuid, self.srv.xtls);
         let inner = open_obfs(&self.srv, &head)?;
         let s = crate::mux_cool::MuxSession::new(inner)?;
         g.push(s.clone());
@@ -806,8 +806,9 @@ impl Backend for Vless {
                 // `submitRequestHeaders` + `submitPayload` on write #0.
                 let sess = self.h2_conn()?;
                 let mut member = sess.open()?;
-                let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target)
-                    .map_err(invalid)?;
+                let head =
+                    crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, self.srv.xtls)
+                        .map_err(invalid)?;
                 member.write_all(&head)?;
                 return Ok(Box::new(VlessStream::new(Box::new(member))));
             }
@@ -815,27 +816,28 @@ impl Backend for Vless {
                 // The xhttp member's first uplink payload is the VLESS head.
                 let sess = self.xhttp_conn()?;
                 let mut member = sess.open()?;
-                let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target)
-                    .map_err(invalid)?;
+                let head =
+                    crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, self.srv.xtls)
+                        .map_err(invalid)?;
                 member.write_all(&head)?;
                 return Ok(Box::new(VlessStream::new(member)));
             }
             _ => {}
         }
-        let head =
-            crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target).map_err(invalid)?;
+        let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, self.srv.xtls)
+            .map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head)?;
-        Ok(Box::new(VlessStream::new(inner)))
+        Ok(vision_wrap(VlessStream::new(inner), &self.srv, self.uuid))
     }
 
     /// The chain leg — VLESS head over the forward hop's pipe. An `xtls`
     /// exit is `needsTLSWrapBackend`-exempt in the binary (its Vision
     /// splice owns TLS); the plain head is the bounded fold here too.
     fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
-        let head =
-            crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target).map_err(invalid)?;
+        let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, self.srv.xtls)
+            .map_err(invalid)?;
         let inner = open_obfs_over(&self.srv, transport, &head)?;
-        Ok(Box::new(VlessStream::new(inner)))
+        Ok(vision_wrap(VlessStream::new(inner), &self.srv, self.uuid))
     }
 
     fn udp_capable(&self) -> bool {
@@ -865,12 +867,13 @@ impl Backend for Vless {
                     &self.uuid,
                     vmess::CMD_UDP,
                     &format!("{host}:{port}"),
+                    self.srv.xtls,
                 )
                 .map_err(invalid)?;
                 member.write_all(&head)?;
                 member.set_nonblocking(true)?;
                 return Ok(Box::new(VlessUdp {
-                    stream: VlessStream::new(Box::new(member)),
+                    stream: Box::new(VlessStream::new(Box::new(member))),
                     out: Vec::new(),
                     out_off: 0,
                     wire: Vec::new(),
@@ -884,12 +887,13 @@ impl Backend for Vless {
                     &self.uuid,
                     vmess::CMD_UDP,
                     &format!("{host}:{port}"),
+                    self.srv.xtls,
                 )
                 .map_err(invalid)?;
                 member.write_all(&head)?;
                 member.set_nonblocking(true)?;
                 return Ok(Box::new(VlessUdp {
-                    stream: VlessStream::new(member),
+                    stream: Box::new(VlessStream::new(member)),
                     out: Vec::new(),
                     out_off: 0,
                     wire: Vec::new(),
@@ -902,12 +906,12 @@ impl Backend for Vless {
         // every datagram after it is `[len(2)][payload]` — no address per
         // packet, one destination per channel.
         let target = format!("{host}:{port}");
-        let head =
-            crate::vless::request_head(&self.uuid, vmess::CMD_UDP, &target).map_err(invalid)?;
+        let head = crate::vless::request_head(&self.uuid, vmess::CMD_UDP, &target, self.srv.xtls)
+            .map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head)?;
         inner.set_nonblocking(true)?;
         Ok(Box::new(VlessUdp {
-            stream: VlessStream::new(inner),
+            stream: vision_wrap(VlessStream::new(inner), &self.srv, self.uuid),
             out: Vec::new(),
             out_off: 0,
             wire: Vec::new(),
@@ -920,7 +924,10 @@ impl Backend for Vless {
 /// stripped by the stream, and the datagram framing is a two-byte length then
 /// the payload, in each direction.
 struct VlessUdp {
-    stream: VlessStream,
+    /// `Box<dyn Stream>` rather than `VlessStream` so the `xtls == 2` arm
+    /// can swap in a `VisionStream` wrap — the mux members above keep
+    /// plain `VlessStream` through the same helper.
+    stream: Box<dyn Stream>,
     /// The queued `[len][payload]` frame, owned by the channel once the
     /// caller's plaintext has been encoded — the same contract `TrojanUdp`
     /// keeps: a partially flushed frame is committed, `wants_write` asks the
@@ -1429,6 +1436,18 @@ struct VlessRead {
 
 /// A VLESS connection: the head is a prefix on the way in, and the body is the
 /// transport's business.
+/// `vlessStreamInit`'s `xtls == 2` arm — the `VLESS_VISION` splice filter
+/// wraps the post-head stream. `xtls == 1` maps to the socket-level
+/// `GCDXTLSParser` raw mode (writeRaw/readRaw — passthrough with counters),
+/// which is a wire no-op, so only 2 wraps.
+fn vision_wrap(s: VlessStream, srv: &Server, uuid: [u8; 16]) -> Box<dyn Stream> {
+    if srv.xtls == 2 {
+        Box::new(crate::xtls::VisionStream::new(Box::new(s), uuid))
+    } else {
+        Box::new(s)
+    }
+}
+
 pub struct VlessStream {
     inner: Box<dyn Stream>,
     r: Arc<Mutex<VlessRead>>,
@@ -1589,6 +1608,12 @@ mod tests {
     }
 
     fn reaches_opts(kind: &str, env_var: &str, obfs: &str, path: &str, tls: bool) {
+        reaches_opts_xtls(kind, env_var, obfs, path, tls, 0)
+    }
+
+    /// `reaches_opts` with the `xtls` parser version — the
+    /// `flow=xtls-rprx-vision` leg is `xtls=2` over a TLS transport.
+    fn reaches_opts_xtls(kind: &str, env_var: &str, obfs: &str, path: &str, tls: bool, xtls: u8) {
         let addr = std::env::var(env_var).unwrap_or_else(|_| panic!("set {env_var}=host:port"));
         let uuid = std::env::var("SHADOWCORE_INTEROP_UUID").expect("set the node's uuid");
         let target = std::env::var("SHADOWCORE_INTEROP_TARGET").expect("set the origin address");
@@ -1600,6 +1625,7 @@ mod tests {
         srv.password = uuid;
         srv.obfs = obfs.into();
         srv.path = path.into();
+        srv.xtls = xtls;
         if obfs == "mkcp" {
             // `SHADOWCORE_INTEROP_MKCP_OPTIONS` is the `DLWMkcpConfig` object —
             // `header`/`seed`/`mtu`/`tti`, matching the peer's finalmask.
@@ -1675,6 +1701,14 @@ mod tests {
     #[ignore = "needs a node: run scripts/interop.sh"]
     fn vless_carries_a_body_both_ways_through_a_node() {
         reaches_through("VLESS", "SHADOWCORE_VLESS_INTEROP");
+    }
+
+    /// The `xtls == 2` splice path end-to-end: an Xray `vless+tls` inbound
+    /// with `flow=xtls-rprx-vision` frames our writes and de-frames its own.
+    #[test]
+    #[ignore = "needs a node: run scripts/interop.sh"]
+    fn vless_vision_carries_a_body_both_ways_through_a_node() {
+        reaches_opts_xtls("VLESS", "SHADOWCORE_VLESS_VISION_INTEROP", "", "", true, 2);
     }
 
     #[test]
@@ -2413,9 +2447,9 @@ mod tests {
             closed: false,
         }));
         let chan = VlessUdp {
-            stream: VlessStream::new(Box::new(Pipe {
+            stream: Box::new(VlessStream::new(Box::new(Pipe {
                 state: Arc::clone(&state),
-            })),
+            }))),
             out: Vec::new(),
             out_off: 0,
             wire: Vec::new(),
