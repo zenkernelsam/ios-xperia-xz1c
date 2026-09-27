@@ -3216,3 +3216,33 @@ pair position → 0xa0) and `pin_verify_matches_any_chain_cert_and_
 nothing_else` (leaf pin verifies with foreign name + no roots;
 intermediate pin verifies; absent pin fails). Swept families +
 dns_server + config 262/262. `cargo fmt --check` clean.
+
+## VLESS-ENC record layer + 0-RTT complete (aeae1936)
+
+`core/src/vless_enc.rs` now covers the whole `vless_enc` subsystem
+decoded from the PacketTunnel corpus: spec parser (strict unpadded
+base64url, 32B x25519 / 1184B mlkem768 blobs, A-B-C padding triplets,
+16-token cap), wire codec ([17 03 03] + BE16 len <=17000), BLAKE3
+derive-key contexts (str + raw-byte hazmat), AES-256-CTR mask
+(`derive_key("VLESS", seed)`), AES-GCM-vs-ChaCha20Poly1305 selection
+via aes-hardware flag, ML-KEM-768 + X25519 primitives (ACVP FIPS-203 +
+RFC7748 KATs), client flight builder (16B rand, per-key
+xorpub/random-masked material, chained 32B secrets, sealed len/blob
+records, padding + split table), server-flight consumption (MAX_NONCE
+seal -> 96B keymat -> transcript-bound read/write AEADs), and the
+post-handshake session (8192B chunks, hdr AAD, random-mode header CTR
+on a continuous stream, nonce bump-before-use, MAX_NONCE rekey with
+ctx = the wire record just sent).
+
+0-RTT leg (`zero_rtt_resume_roundtrip`): ticket cache = 64B keymat +
+16B ticket + expiry; resumed keymat = [cached64 || fresh last_ss];
+read AEAD rekeys on ctx=seed16 (plain prefix before the tail); the
+server tail is raw seals — 32B ticket seal -> 16B pt with BE16 TTL
+prefix, 18B pad-len seal, pad absorb — before record framing resumes.
+Feed phases seed -> ticket -> padlen -> pad -> records; pad_len=0
+resets expect to -1 like the binary's skipped absorb state.
+
+Verified (`cargo test vless_enc`, exit 0): 18/18 — parse/codecs, CTR
+involution, padding rules, ACVP mlkem + RFC7748, flight layout and
+chaining, handshake round-trip, native/xorpub/random session loopback,
+incremental/partial feeds, and the 0-RTT resume exchange.
