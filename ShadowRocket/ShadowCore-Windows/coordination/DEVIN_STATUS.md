@@ -2910,7 +2910,7 @@ Verified (`cargo test`, exit 0): `udp` 128/128 (5 new), `tunnel::`/
 
 Exit code: 0
 
-## A86 — `DLWUdpSocket` death semantics + `pendingPackets` (working tree)
+## A86 — `DLWUdpSocket` death semantics + `pendingPackets` (commit 8314dab5)
 
 Full `DLWUdpSocket` decode (`createSocketWithAddress:toInterface:`,
 `sendData:`, `sendPendingPackets`, `doReceive`, `closeWithReason:`,
@@ -2966,3 +2966,25 @@ death, drain death, dial death, write death), `tunnel::` 165/165,
 `icmp` 17/17, `cargo fmt --check` clean.
 
 Exit code: 0
+
+## A87 — L3 connect-timeout clamp (DLWChainSocket.connectToAddress:server:withTimeout:)
+
+Evidence: `connectToAddress:server:withTimeout:` (0x10008339c) clamps
+`a5 < 5.0 && supportsL3 → a5 = 5.0` (line 124 of the decompile); sessions
+dial with `withTimeout:-1.0` (e.g. `DLWSnellSession` 0x10004b798), so
+every L3 backend's socket-level connect deadline is exactly **5s**.
+`DLWLwipSocket.connectToHost:onPort:withTimeout:` (0x10000f770) hands
+`a5` to `startConnectTimeout:` (block 0x10000F910, live IDA decompile).
+
+Non-L3 dials keep `-1.0` (GCDAsyncSocket "no timeout") — my blocking
+`TcpStream::connect` dials already model that.
+
+Implementation: `CONNECT_TIMEOUT` on the three lwip backends —
+wireguard 15s → 5s, openconnect 10s → 5s, masque 10s → 5s — with the
+clamp site cited in each doc comment. Each constant feeds only that
+backend's `wait_connected` poll (the `tcp_connect` → Established
+deadline, the `startConnectTimeout:` equivalent).
+
+Verified: `cargo test wireguard` 15/15 (3 ignored), `openconnect`
+13/13 (6 ignored), `masque` 20/20 (9 ignored), build + `cargo fmt
+--check` clean (gnullvm toolchain, exit 0).

@@ -65,7 +65,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant as StdInstant};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The lwIP connect deadline — `connectToAddress:server:withTimeout:` clamps
+/// `supportsL3` dials to `a5 = 5.0` (0x10008339c) before the lwip socket arms
+/// `startConnectTimeout:`.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `masque_config_init` literals.

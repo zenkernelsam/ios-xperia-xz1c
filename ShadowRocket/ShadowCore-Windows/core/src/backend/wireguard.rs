@@ -49,9 +49,11 @@ const WG_BUF: usize = 2048;
 /// the canonical tunnel MTU. `server.mtu` overrides when set.
 const DEFAULT_MTU: usize = 1420;
 
-/// `DLWLwipSocket`'s connect timeout horizon — dial pumps until established
-/// or this elapses.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// `DLWLwipSocket`'s connect deadline: sessions dial with `withTimeout:-1.0`
+/// and `connectToAddress:server:withTimeout:` clamps `supportsL3` targets up
+/// to `a5 = 5.0` (0x10008339c), which arms `startConnectTimeout:` (the block
+/// at 0x10000F910).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// First ephemeral port handed to stack sockets; lwIP picks from the same
