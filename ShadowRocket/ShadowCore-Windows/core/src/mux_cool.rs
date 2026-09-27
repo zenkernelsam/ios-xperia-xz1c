@@ -390,6 +390,9 @@ struct WriteCore {
 /// backend; this object only knows framing and routing.
 pub struct MuxSession {
     core: Arc<Core>,
+    /// `session.xudp` — negotiated once from `supportsXudp` (udp=3);
+    /// `write_frame` ANDs it with the frame's datagram network.
+    xudp: bool,
 }
 
 /// The session's reader thread: `parseMuxBuffer:` plus the dispatch of
@@ -517,9 +520,10 @@ pub(crate) fn wake_pair() -> io::Result<(UdpSocket, UdpSocket)> {
 impl MuxSession {
     /// `io` is the VMess session transport (cmd-3 head already written). It is
     /// `dup`ed so the pump thread and the writers own independent halves.
-    pub fn new(io: Box<dyn Stream>) -> io::Result<Arc<MuxSession>> {
+    pub fn new(io: Box<dyn Stream>, xudp: bool) -> io::Result<Arc<MuxSession>> {
         let rd_io = io.dup()?;
         let sess = Arc::new(MuxSession {
+            xudp,
             core: Arc::new(Core {
                 state: Mutex::new(State {
                     queues: HashMap::new(),
@@ -616,11 +620,18 @@ impl MuxSession {
     /// `writeData:withTimeout:streamId:` — marshal then push through the
     /// transport's write half.
     fn write_frame(&self, sid: u16, status: u8, network: u8, payload: &[u8]) -> io::Result<()> {
-        // `xudp`/`loopback` stay false here: `xudp` needs `supportsXudp`
-        // (udp=3) and `loopback` marks the backend-less/websocket generic
-        // sessions — neither applies to the V2Ray-session path this module
-        // currently serves.
-        let frame = marshal(sid, status, network, payload, false, false);
+        // `loopback` stays false: it marks the backend-less/websocket
+        // generic sessions, which this module does not serve. `xudp` is
+        // the session's negotiated flag ANDed with the datagram network
+        // (`session.xudp && isDatagram` in `sub_1001414B8`).
+        let frame = marshal(
+            sid,
+            status,
+            network,
+            payload,
+            self.xudp && network == NET_UDP,
+            false,
+        );
         let mut wr = self.core.wr.lock().unwrap();
         if wr.dead {
             return Err(broken("mux session closed"));
@@ -891,6 +902,23 @@ mod tests {
         assert_eq!(&f[9 + meta_len..], b"GET /");
     }
 
+    /// `xudp` New frame: LABEL_13's session-id pair sits between the
+    /// metadata section and the data chunks, big-endian twice.
+    #[test]
+    fn xudp_new_frame_carries_the_sid_pair() {
+        let payload = vec![0, 80, 1, 1, 2, 3, 4];
+        let f = marshal(0x0102, STATUS_NEW, NET_UDP, &payload, true, false);
+        // meta = network(1) + dest(7) + sid pair(8)
+        assert_eq!(u16::from_be_bytes([f[0], f[1]]), 4 + 1 + 7 + 8);
+        assert_eq!(f[6], NET_UDP);
+        assert_eq!(&f[14..22], &[0, 0, 1, 2, 0, 0, 1, 2]);
+        // Keep frames get the pair too when the flag is up (LABEL_13 is
+        // reachable for every status).
+        let k = marshal(0x0102, STATUS_KEEP, NET_UDP, b"ab", true, false);
+        assert_eq!(u16::from_be_bytes([k[0], k[1]]), 4 + 8);
+        assert_eq!(&k[6..14], &[0, 0, 1, 2, 0, 0, 1, 2]);
+    }
+
     /// A New frame carrying only metadata (no data bytes) keeps option 0.
     #[test]
     fn new_frame_meta_only() {
@@ -1027,7 +1055,7 @@ mod tests {
         });
         let io = TcpStream::connect(addr).unwrap();
         io.set_nonblocking(false).unwrap();
-        let sess = MuxSession::new(Box::new(crate::io_util::TcpStreamBox(io))).unwrap();
+        let sess = MuxSession::new(Box::new(crate::io_util::TcpStreamBox(io)), false).unwrap();
         let mut s1 = sess.open(vec![0, 80, 1, 10, 0, 0, 1], false).unwrap();
         let mut s2 = sess.open(vec![1, 187, 1, 10, 0, 0, 2], false).unwrap();
         s1.write_all(b"aa").unwrap();
@@ -1097,7 +1125,7 @@ mod tests {
             while s.read(&mut b).map(|n| n > 0).unwrap_or(false) {}
         });
         let io = TcpStream::connect(addr).unwrap();
-        let sess = MuxSession::new(Box::new(crate::io_util::TcpStreamBox(io))).unwrap();
+        let sess = MuxSession::new(Box::new(crate::io_util::TcpStreamBox(io)), false).unwrap();
         assert!(!sess.is_full());
         assert!(sess.idle_expired(Duration::ZERO)); // fresh session is idle
         let mut streams = Vec::new();
@@ -1145,6 +1173,7 @@ mod tests {
         st.reads_paused = true;
         st.consumed = WINDOW + 100;
         let sess = MuxSession {
+            xudp: false,
             core: Arc::new(Core {
                 state: Mutex::new(st),
                 avail: Condvar::new(),

@@ -506,7 +506,7 @@ impl Vmess {
                 .map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head)?;
         let io = VmessStream::new(inner, keys, self.sec, self.masked(), false).map_err(invalid)?;
-        let s = crate::mux_cool::MuxSession::new(Box::new(io))?;
+        let s = crate::mux_cool::MuxSession::new(Box::new(io), self.srv.supports_xudp())?;
         g.push(s.clone());
         Ok(s)
     }
@@ -773,7 +773,7 @@ impl Vless {
         }
         let head = crate::vless::request_head_mux(&self.uuid, self.srv.xtls);
         let inner = open_obfs(&self.srv, &head)?;
-        let s = crate::mux_cool::MuxSession::new(inner)?;
+        let s = crate::mux_cool::MuxSession::new(inner, self.srv.supports_xudp())?;
         g.push(s.clone());
         Ok(s)
     }
