@@ -2773,3 +2773,139 @@ Verified (`cargo test`, exit 0): `udp` family **104/104**, `tunnel::` 165/165,
 Full-suite note: one `dns_tunnel` loopback-DoT test flaked once under full
 parallel load (WSAETIMEDOUT on 127.0.0.1 connect); it passes alone and in the
 family run — environmental, unrelated to this diff.
+
+---
+
+## A80 — IPv6 UDP demux + handlePacket: clone (commit 848735da)
+
+`translateAndWritePackets:`'s v6 UDP arm routes every v6 datagram to
+`DLWUdpTunnel`; the port previously dropped all v6 UDP at `parse`.
+Decoded and cloned:
+
+* `udp_packet::parse6`/`reply6` — fixed-header read (the demux never
+  walks extension headers), v6 pseudo-header checksum that is never
+  elided, `mapped_v6_tail` accepting both lwIP `DWORD2` marker orders
+  (`00 00 FF FF` and `FF FF 00 00` at bytes 8-11).
+* `udp::decide6` — demux-order rejects: mapped black-hole first, then
+  `block-quic` UDP/443; `fakeStunPacket6:` answers `stun-response-ipv6`
+  (a separate `[General]` key — `DLWRuleManager stunResponseIpv6` —
+  never the v4 one) with family-0x02 XOR-MAPPED-ADDRESS.
+* `claim6` — `Answer` pushes a *whole* v6 packet via `reply6` (the
+  `fakeStunPacket6:` shape); v4 `Answer` verified already wrapped.
+  `Destination.dst_ip`/`Reply` migrated to `IpAddr`; backend `dial_udp`
+  gets atyp 4 for v6 literals, 3 for domains, 1 for v4.
+* config: `stun_response_ipv6` parse arm + `TunConfig` field; `main.rs`
+  Gates init wires it.
+
+Verified (`cargo test`, exit 0): `udp` family **119/119** (12 new),
+`tunnel::` 165/165, `icmp` 17/17; `cargo fmt --check` clean.
+
+## A81 — LwipRouteManager unrouted arm (commit f26a75e8)
+
+The TCP demux sends `dst[0]==240` (v4) or the `"Shadowrocket"`-prefixed
+v6 shadow form with tail byte `240` to `DLWLwipRouteManager.inputPacket:`.
+Verified against `sub_10002A9BC` (the inputPacket block): a route hit
+rewrites dst shadow→real + `forwardRawPacket:`; a miss emits an inline
+RST. On Windows the route map can never populate (`handleAddress:` runs
+only for `DLWTcpSocket::tun_connectToAddress:` type-5 provider-API
+loopback sockets — L3 decisions here dial the backend's inner stack
+directly), so the unrouted arm is the whole observable contract.
+
+* `tcp_reject::route_rst` — its own RST shape: `RST|ACK` unconditionally
+  (not `write_rst`'s ACK-conditioned shape), `seq` = incoming ack field,
+  `ack` = incoming seq + 1, addresses swapped, frame truncated to 40/60,
+  data-offset/window bytes untouched.
+* Claim ordering: `black_hole_rst` then `route_rst` — the binary's order
+  (hole check precedes the 240 gate).
+
+Verified (`cargo test`, exit 0): `tcp_reject` 9/9 (3 new), `udp` 119/119,
+`tunnel::` 165/165, `icmp` 17/17; `cargo fmt --check` clean.
+
+Exit code: 0
+
+## A82 — SideStore compatibility bounce (commit 2dcdff58)
+
+`handleSideStorePacket:` gates on the shared-defaults bool
+`group.com.liguangming.SideStoreCompatibility` and the constant
+`0x0100070A` (little-endian `10.7.0.1` — SideStore's tunnel-liveness
+probe address). On, **any** IPv4 packet to `10.7.0.1` is consumed at the
+demux — before the protocol switch — with src↔dst swapped, the IP
+checksum fixed, and the packet echoed back. `Gates.side_store_compat`
++ `tcp_reject::side_store_echo` + `[General]` parse arm; default off.
+
+Verified (`cargo test`, exit 0): `tcp_reject` +1, udp 119, tunnel 165.
+
+## A83 — Tailscale demux claim (commit 9dd21899)
+
+`DLWTailscaleEnable` routes packets to tailnet ranges into
+`DLWTailscaleTunnel.inputPacket:` — v4 `100.64.0.0/10`, v6
+`fd7a:115c:a1e0::/48` plus subnet routes. `inputPacket:` forwards only
+when `routeAvailable` — never set without a Tailscale socket, and this
+platform has none — so the faithful contract is: flag off → pass
+through, flag on + tailnet dst → consumed silently.
+`Gates.tailscale_enabled` + `tcp_reject::is_tailscale_address` + claim
+ahead of the tunnels, + `[General]` parse arm.
+
+Verified (`cargo test`, exit 0): `tcp_reject` +2, udp 119, tunnel 165.
+
+## A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453)
+
+`setupOptions` reads `UDPSocketRelayEnabled` (default **off**). Off →
+`sendPacket:host:ip:`/`sendPacket:domain:options:36` direct: **no rule
+consult, no reject cache, no proxy channel**; a name resolving to
+nothing is only logged. On → `prepareRelayPacket:`→`asyncMatchRule`
+→`forwardPacket:` (reject/direct/vpn/`sendL3Packet:`). Domain send-path
+lookups: fake-IP arm uses options **36** (cache + direct/rule-aware),
+the consult tail's three-arg wrapper uses **37** (+`0x01` force-renew).
+`UDPSocketMaxClients` unset → `integerForKey:` 0 → `count > 0` is
+always over-cap: `closeAnySockets` walks oldest-first, closes the first
+fifteen plus anything idle >3s, `timeout:0` silent — a fresh socket is
+evicted right after its first payload (the clean is async; the write
+lands first). `UDPSocketActiveTimeout` unset → 300s, set → `max(t,3)`.
+`DLWUdpRelaySocket.lastActive` forwards to the inner `DLWUdpSocket` —
+the `setLastActive` skip in `sendPacket:`.
+
+* `Gates.udp_relay` + `TunConfig.udp_relay_enabled`/`udp_max_clients`/
+  `udp_timeout` parse arms + `main.rs` wiring; `send()`'s relay-off
+  tail; `send_via_backend` payload-before-evict order; `evict_over_cap`
+  `count > max_clients` semantics (0 is not "unbounded");
+  `set_udp_timeout`/`set_max_clients` on `Sessions`/`Relay`/`Entry`;
+  resolver opts `direct`+`rule_direct`(+`force_renew`) for the send
+  path.
+
+Verified (`cargo test`, exit 0): `udp` 123/123 (4 new), `tunnel::`
+165/165; full suite 1249 pass / 3 parallel-load flakes (each green
+alone); `cargo fmt --check` clean.
+
+## A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (working tree)
+
+`+[DLWUdpSocket packetWithHeader:data:]` builds a reply by **patching the
+stored `udpPacketHeader`** — not a fresh packet: the request's
+identification, flags/fragment-offset and TTL (v4) and flow label (v6)
+survive into the answer; addrs/ports swap, v4 TOS clears (v6 keeps the
+flow label — `0xFFFF0FF0` clears only the traffic class), lengths and
+checksums rebuild. `nil` when the header is empty/shorter than
+`udpHeaderLength` (28/48 by version nibble) or the total would exceed
+`0xFFFE`. `fakeStunPacket:`/`fakeStunPacket6:` share the pattern —
+60/92-byte buffers copied from the request's first 48/68 bytes and
+patched, inheriting TOS too (no clear), emitting the nonstandard attr
+type **`0x0120`** (not RFC 5389's `0x0020`), XOR-port = client's own
+`^0x2112`, XOR-addr = configured lie or the client's src when `fakeIp`
+is empty; v6 XOR mask = cookie ∥ txid.
+
+* `udp_packet::udp_header_length` + `reply_with_header` — the
+  `packetWithHeader:` port, including the IHL>5 faithful-buggy checksum
+  window reading into the payload.
+* `udp::fake_stun_packet`/`fake_stun_packet6` — full-packet builders;
+  `decide`/`decide6` take `packet`; `Action::Answer` now carries a
+  *complete packet*.
+* `udp_entry`: `Reply`/`replies` map removed — the header already lives
+  on the flow (`Relay::header_of`/`ProxyFlow.packet`, the
+  `udpPacketHeader` store); `service()` pumps `relaySocket:
+  didReceiveData:` via `reply_with_header`; stats `new_flow` now reads
+  `send_to`'s `opened` directly.
+
+Verified (`cargo test`, exit 0): `udp` 128/128 (5 new), `tunnel::`/
+`icmp`/`tcp_reject` 197 pass, `cargo fmt --check` clean.
+
+Exit code: 0

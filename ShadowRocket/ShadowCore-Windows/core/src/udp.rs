@@ -25,8 +25,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub const STUN_MAGIC: u32 = 0x2112_A442;
 /// Binding success response, which is what the fabricated answer claims to be.
 const STUN_BINDING_SUCCESS: u16 = 0x0101;
-/// The attribute a client is really interested in.
-const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+/// The attribute a client is really interested in. `fakeStunPacket:`/`6:` write
+/// `0x0120`, not RFC 5389's `0x0020` — the wire value the original emits is the
+/// contract, quirk and all.
+const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0120;
 /// Every attribute is four-byte aligned, and this one's value is eight bytes.
 const XOR_MAPPED_LEN: u16 = 8;
 
@@ -333,61 +335,98 @@ pub struct Gates {
     pub udp_relay: bool,
 }
 
-/// The answer the engine fabricates for a probe, instead of letting it reach whatever
-/// is behind the tunnel.
-///
-/// It claims a successful binding whose mapped address is a fake one, so a prober
-/// learns an address that is not the device's - which is the whole point of answering
-/// at all. The transaction id is echoed, because a client that does not see its own
-/// transaction id back will simply try again.
-pub fn fake_stun_response(probe: &[u8], fake: Ipv4Addr, mapped_port: u16) -> Option<Vec<u8>> {
-    if !is_stun_probe(probe) {
+/// `fakeStunPacket:fakeIp:` — a sixty-byte answer patched out of the
+/// request's first forty-eight bytes rather than built fresh: the request's
+/// identification, flags, TTL and traffic-class byte all survive into the
+/// answer, the addrs and ports swap, and the probe's cookie and transaction
+/// id come along with the copy, which is how the client recognises it. With
+/// no configured response address the mapped one is the client's own — what
+/// the original writes when `fakeIp` is empty.
+pub fn fake_stun_packet(packet: &[u8], fake: Option<Ipv4Addr>) -> Option<Vec<u8>> {
+    if packet.len() < 48 {
         return None;
     }
-    let transaction = &probe[8..20];
-    let mut out = Vec::with_capacity(32);
-    out.extend_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
-    out.extend_from_slice(&(4 + XOR_MAPPED_LEN).to_be_bytes()); // one attribute
-    out.extend_from_slice(&STUN_MAGIC.to_be_bytes());
-    out.extend_from_slice(transaction);
-    out.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
-    out.extend_from_slice(&XOR_MAPPED_LEN.to_be_bytes());
-    out.push(0); // reserved
-    out.push(0x01); // IPv4
-                    // Both halves are XORed with the cookie: the port with its top half, the address
-                    // with the whole of it, which is what keeps a middlebox from rewriting them.
-    let cookie = STUN_MAGIC;
-    out.extend_from_slice(&(mapped_port ^ (cookie >> 16) as u16).to_be_bytes());
-    let raw = u32::from(fake) ^ cookie;
-    out.extend_from_slice(&raw.to_be_bytes());
+    let mut out = packet[..48].to_vec();
+    out.extend_from_slice(&[0u8; 12]);
+    // The message: success response, one attribute; the cookie and the
+    // transaction id are already in place from the copy.
+    out[28..30].copy_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+    out[30..32].copy_from_slice(&(4 + XOR_MAPPED_LEN).to_be_bytes());
+    out[48..50].copy_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+    out[50..52].copy_from_slice(&XOR_MAPPED_LEN.to_be_bytes());
+    out[52] = 0; // reserved
+    out[53] = 0x01; // IPv4
+    out[2..4].copy_from_slice(&60u16.to_be_bytes());
+    for i in 0..4 {
+        out.swap(12 + i, 16 + i);
+    }
+    out.swap(20, 22);
+    out.swap(21, 23);
+    out[24..26].copy_from_slice(&40u16.to_be_bytes()); // 8 + 32 of STUN
+                                                       // The XORed port is the client's own — the post-swap destination port —
+                                                       // and the address is the configured lie, or the client's when unset.
+    let xport = u16::from_be_bytes([out[22], out[23]]) ^ (STUN_MAGIC >> 16) as u16;
+    out[54..56].copy_from_slice(&xport.to_be_bytes());
+    let mapped = fake
+        .map(u32::from)
+        .unwrap_or_else(|| u32::from_be_bytes([out[16], out[17], out[18], out[19]]));
+    out[56..60].copy_from_slice(&(mapped ^ STUN_MAGIC).to_be_bytes());
+    out[10..12].copy_from_slice(&[0, 0]);
+    let ihl = (out[0] & 0x0F) as usize * 4;
+    let sum = udp_packet::checksum(&out[..ihl.min(out.len())]);
+    out[10..12].copy_from_slice(&sum.to_be_bytes());
+    out[26..28].copy_from_slice(&[0, 0]);
+    let src = Ipv4Addr::new(out[12], out[13], out[14], out[15]);
+    let dst = Ipv4Addr::new(out[16], out[17], out[18], out[19]);
+    let sum = udp_packet::datagram_checksum(src, dst, &out[20..]);
+    out[26..28].copy_from_slice(&sum.to_be_bytes());
     Some(out)
 }
 
-/// `fakeStunPacket6:fakeIp:` — the same fabricated binding success over IPv6: the
-/// XOR-MAPPED-ADDRESS carries family `0x02`, the client's own port, and the sixteen
-/// address bytes XORed with the cookie and the transaction id, exactly as RFC 5389
-/// writes it.
-pub fn fake_stun_response6(probe: &[u8], fake: Ipv6Addr, mapped_port: u16) -> Option<Vec<u8>> {
-    if !is_stun_probe(probe) {
+/// `fakeStunPacket6:fakeIp:` — the same fabrication over IPv6: a
+/// ninety-two-byte packet, the request's first sixty-eight bytes patched in
+/// place, and the v6 XOR-MAPPED-ADDRESS whose sixteen bytes are XORed with
+/// the cookie and the transaction id exactly as RFC 5389 writes it. The flow
+/// label and hop limit survive from the request.
+pub fn fake_stun_packet6(packet: &[u8], fake: Option<Ipv6Addr>) -> Option<Vec<u8>> {
+    if packet.len() < 68 {
         return None;
     }
-    let transaction = &probe[8..20];
-    let mut out = Vec::with_capacity(44);
-    out.extend_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
-    out.extend_from_slice(&(4 + 20u16).to_be_bytes()); // one v6 attribute
-    out.extend_from_slice(&STUN_MAGIC.to_be_bytes());
-    out.extend_from_slice(transaction);
-    out.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
-    out.extend_from_slice(&20u16.to_be_bytes());
-    out.push(0);
-    out.push(0x02); // IPv6
-    out.extend_from_slice(&(mapped_port ^ (STUN_MAGIC >> 16) as u16).to_be_bytes());
-    let mut mask = [0u8; 16];
-    mask[..4].copy_from_slice(&STUN_MAGIC.to_be_bytes());
-    mask[4..].copy_from_slice(transaction);
-    let octets = fake.octets();
-    let xaddr: Vec<u8> = octets.iter().zip(&mask).map(|(a, m)| a ^ m).collect();
-    out.extend_from_slice(&xaddr);
+    let mut out = packet[..68].to_vec();
+    out.extend_from_slice(&[0u8; 24]);
+    out[48..50].copy_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+    out[50..52].copy_from_slice(&24u16.to_be_bytes()); // one attribute, 4+20
+    out[68..70].copy_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+    out[70..72].copy_from_slice(&20u16.to_be_bytes());
+    out[72] = 0;
+    out[73] = 0x02; // IPv6
+    out[4..6].copy_from_slice(&52u16.to_be_bytes()); // payload length = 8+44
+    for i in 0..16 {
+        out.swap(8 + i, 24 + i);
+    }
+    out.swap(40, 42);
+    out.swap(41, 43);
+    out[44..46].copy_from_slice(&52u16.to_be_bytes()); // UDP length
+    let xport = u16::from_be_bytes([out[42], out[43]]) ^ (STUN_MAGIC >> 16) as u16;
+    out[74..76].copy_from_slice(&xport.to_be_bytes());
+    let mut mapped = fake
+        .map(|f| f.octets())
+        .unwrap_or_else(|| out[24..40].try_into().expect("sixteen"));
+    for (i, b) in mapped.iter_mut().enumerate() {
+        if i < 4 {
+            *b ^= STUN_MAGIC.to_be_bytes()[i];
+        } else {
+            *b ^= out[52 + i]; // the copied transaction id, bytes 56-67
+        }
+    }
+    out[76..92].copy_from_slice(&mapped);
+    out[46..48].copy_from_slice(&[0, 0]);
+    let mut src = [0u8; 16];
+    let mut dst = [0u8; 16];
+    src.copy_from_slice(&out[8..24]);
+    dst.copy_from_slice(&out[24..40]);
+    let sum = udp_packet::datagram_checksum6(src, dst, &out[40..]);
+    out[46..48].copy_from_slice(&sum.to_be_bytes());
     Some(out)
 }
 
@@ -412,8 +451,9 @@ pub fn xor_mapped_address(response: &[u8]) -> Option<(Ipv4Addr, u16)> {
 /// What `handlePacket:` decided to do with one datagram.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Write these bytes back to the client as a datagram. The engine answered this one
-    /// itself, without anything leaving the device.
+    /// Write these bytes back to the client — a *complete packet*, not a
+    /// payload: `fakeStunPacket:`/`6:` build the whole frame out of the
+    /// request's own header, and the caller pushes it as-is.
     Answer(Vec<u8>),
     /// This needs a flow. `destination.host` is a name when the client had reached a
     /// fake address, so whoever opens the flow may have to resolve it first.
@@ -451,6 +491,7 @@ pub enum Action {
 /// demux land here too.
 pub fn decide(
     datagram: &Datagram<'_>,
+    packet: &[u8],
     pool: &mut FakeIp,
     filter: &PortFilter,
     _rejects: &mut RejectCache,
@@ -508,7 +549,7 @@ pub fn decide(
     // configured response address, exactly what `fakeStunPacket:` writes.
     if is_stun_probe(datagram.payload) {
         if let Some(fake) = gates.stun_response {
-            if let Some(answer) = fake_stun_response(datagram.payload, fake, datagram.sport) {
+            if let Some(answer) = fake_stun_packet(packet, Some(fake)) {
                 return Action::Answer(answer);
             }
         }
@@ -567,6 +608,7 @@ pub fn decide(
 /// names its domain exactly as the v4 packet to the same fake address would.
 pub fn decide6(
     datagram: &Datagram6<'_>,
+    packet: &[u8],
     pool: &mut FakeIp,
     filter: &PortFilter,
     gates: &Gates,
@@ -602,7 +644,7 @@ pub fn decide6(
     // the v6 answer takes `stun-response-ipv6`, not the v4 key.
     if is_stun_probe(datagram.payload) {
         if let Some(fake) = gates.stun_response6 {
-            if let Some(answer) = fake_stun_response6(datagram.payload, fake, datagram.sport) {
+            if let Some(answer) = fake_stun_packet6(packet, Some(fake)) {
                 return Action::Answer(answer);
             }
         }
@@ -817,27 +859,30 @@ mod tests {
     /// The answer claims a binding succeeded and a mapped address that is not the
     /// device's, and the address on the wire is not the fake address in the clear -
     /// which is the point of the XOR, and is why this assertion is on the bytes.
+    /// The packet is sixty bytes patched out of the request's own header, the way
+    /// `fakeStunPacket:` writes it.
     #[test]
     fn the_fabricated_answer_claims_a_fake_address() {
         let fake = Ipv4Addr::new(198, 18, 0, 5);
-        let answer = fake_stun_response(&probe(), fake, 51000).expect("answer");
+        let request = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 51000, &probe());
+        let answer = fake_stun_packet(&request, Some(fake)).expect("answer");
 
+        assert_eq!(answer.len(), 60, "a header and one eight-byte attribute");
         assert_eq!(
-            answer[..2],
+            answer[28..30],
             STUN_BINDING_SUCCESS.to_be_bytes(),
             "a success response"
         );
         assert_eq!(
-            answer[4..8],
+            answer[32..36],
             STUN_MAGIC.to_be_bytes(),
             "the cookie is echoed"
         );
-        assert_eq!(&answer[8..20], &[0xAA; 12], "and so is the transaction id");
-        assert_eq!(answer.len(), 32, "a header and one eight-byte attribute");
+        assert_eq!(&answer[36..48], &[0xAA; 12], "and so is the transaction id");
 
-        let (addr, port) = xor_mapped_address(&answer).expect("the attribute decodes");
+        let (addr, port) = xor_mapped_address(&answer[28..]).expect("the attribute decodes");
         assert_eq!(addr, fake);
-        assert_eq!(port, 51000);
+        assert_eq!(port, 51000, "the mapped port is the client's own");
 
         let raw = fake.octets();
         assert!(
@@ -848,11 +893,73 @@ mod tests {
 
     #[test]
     fn a_payload_that_is_not_a_probe_gets_no_fabricated_answer() {
-        assert!(fake_stun_response(b"hello", Ipv4Addr::new(1, 2, 3, 4), 1).is_none());
+        assert!(fake_stun_packet(b"hello", Some(Ipv4Addr::new(1, 2, 3, 4))).is_none());
         assert!(
             xor_mapped_address(&[0u8; 32]).is_none(),
             "no attribute there"
         );
+    }
+
+    /// `fakeStunPacket:` patches the request's own header, so identification,
+    /// TTL and even the TOS byte ride back out; the attribute it writes is
+    /// `0x0120`, the nonstandard type the original emits — and an empty
+    /// `fakeIp` answers with the client's own address.
+    #[test]
+    fn the_stun_packet_inherits_the_requests_header_fields() {
+        let mut request = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 51000, &probe());
+        request[1] = 0x5A; // TOS survives the copy, unlike a plain reply
+        request[4..6].copy_from_slice(&0xCAFEu16.to_be_bytes());
+        request[8] = 0xC0; // TTL
+        request[10..12].copy_from_slice(&[0, 0]);
+        let sum = udp_packet::checksum(&request[..20]);
+        request[10..12].copy_from_slice(&sum.to_be_bytes());
+
+        let answer =
+            fake_stun_packet(&request, Some(Ipv4Addr::new(198, 18, 0, 5))).expect("an answer");
+        assert_eq!(answer[4..6], [0xCA, 0xFE], "the id rides back");
+        assert_eq!(answer[1], 0x5A, "and even the TOS");
+        assert_eq!(answer[8], 0xC0, "and the TTL");
+        assert_eq!(answer[48..50], [0x01, 0x20], "the 0x0120 attr type");
+        assert_eq!(answer[52..54], [0, 1], "reserved + IPv4 family");
+
+        // An empty fakeIp names the client itself — the post-swap dst.
+        let answer = fake_stun_packet(&request, None).expect("an answer");
+        let (addr, port) = xor_mapped_address(&answer[28..]).expect("decodes");
+        assert_eq!(addr, Ipv4Addr::new(192, 168, 1, 100), "the client's own");
+        assert_eq!(port, 51000);
+    }
+
+    /// `fakeStunPacket6:` — ninety-two bytes, the flow label and hop limit
+    /// inherited, the v6 XOR mask covering cookie and transaction id.
+    #[test]
+    fn the_v6_stun_packet_inherits_and_xors_the_txid() {
+        let mut request = packet6(
+            "2606:4700:4700::1111".parse().expect("an address"),
+            3478,
+            51000,
+            &probe(),
+        );
+        request[1] = 0x03; // flow label's high nibble
+        request[2..4].copy_from_slice(&[0x12, 0x34]);
+        request[7] = 0x40; // hop limit
+
+        let answer = fake_stun_packet6(
+            &request,
+            Some("2001:db8::face".parse().expect("an address")),
+        )
+        .expect("an answer");
+        assert_eq!(answer.len(), 92);
+        assert_eq!(answer[1], 0x03, "the flow label survives");
+        assert_eq!(answer[7], 0x40, "the hop limit inherits");
+        assert_eq!(answer[68..70], [0x01, 0x20], "same 0x0120 type");
+        assert_eq!(answer[72..74], [0, 2], "reserved + IPv6 family");
+
+        let (addr, port) = xor_mapped_address6(&answer[48..]).expect("decodes");
+        assert_eq!(
+            addr,
+            "2001:db8::face".parse::<Ipv6Addr>().expect("an address")
+        );
+        assert_eq!(port, 51000);
     }
 
     /// A packet carrying `payload` from the client to somewhere.
@@ -878,9 +985,9 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates) {
             Action::Answer(answer) => {
-                let (addr, port) = xor_mapped_address(&answer).expect("a mapped address");
+                let (addr, port) = xor_mapped_address(&answer[28..]).expect("a mapped address");
                 assert_eq!(addr, Ipv4Addr::new(198, 51, 100, 7), "the configured lie");
                 assert_eq!(port, 40000, "the port is the client's own");
             }
@@ -898,7 +1005,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Send(dest) => {
                 assert_eq!(dest.host, "203.0.113.9");
                 assert_eq!(dest.port, 3478);
@@ -918,7 +1025,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(203, 0, 113, 9), 3478, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates) {
             Action::Reject { reason, .. } => assert!(reason.contains("disabled"), "got: {reason}"),
             other => panic!("expected a refusal, got {other:?}"),
         }
@@ -937,7 +1044,7 @@ mod tests {
 
         let bytes = packet(pool.black_hole_address(), 3478, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("black-hole"), "got: {reason}")
             }
@@ -947,7 +1054,7 @@ mod tests {
         let dns = pool.dns_address();
         let bytes = packet(dns, 53, 40000, &probe());
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates) {
             Action::Dns { payload, .. } => assert_eq!(payload, probe()),
             other => panic!("expected a DNS handoff, got {other:?}"),
         }
@@ -965,7 +1072,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(142, 250, 72, 14), 443, 40000, b"quic");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("block-quic"), "got: {reason}")
             }
@@ -976,7 +1083,7 @@ mod tests {
         let bytes = packet(Ipv4Addr::new(142, 250, 72, 14), 80, 40000, b"quic");
         let d = udp_packet::parse(&bytes).expect("parse");
         assert!(matches!(
-            decide(&d, &mut pool, &filter, &mut rejects, 53, &gates,),
+            decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates,),
             Action::Send(_)
         ));
     }
@@ -1003,7 +1110,7 @@ mod tests {
         ] {
             let bytes = packet(dst, port, 40000, b"query");
             let d = udp_packet::parse(&bytes).expect("parse");
-            let action = decide(&d, &mut pool, &filter, &mut rejects, 53, &gates);
+            let action = decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates);
             assert_eq!(
                 matches!(action, Action::Dns { .. }),
                 hit,
@@ -1023,7 +1130,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(1, 2, 3, 4), 80, 40000, b"x");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Reject { key, reason } => {
                 assert!(reason.contains("not allowed"), "got: {reason}");
                 assert!(key.is_empty(), "nothing to remember");
@@ -1042,7 +1149,7 @@ mod tests {
 
         let bytes = packet(Ipv4Addr::new(1, 1, 1, 1), 53, 40000, b"query");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Send(dest) => {
                 assert_eq!(dest.host, "1.1.1.1");
                 assert_eq!(dest.port, 53);
@@ -1065,7 +1172,7 @@ mod tests {
 
         let bytes = packet(addr, 443, 40000, b"hello");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Send(dest) => {
                 assert_eq!(dest.host, "api.example", "the name, not the address");
                 assert!(dest.is_domain, "so it has to be resolved");
@@ -1086,7 +1193,7 @@ mod tests {
 
         let bytes = packet(dns, 53, 40000, b"a query");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Dns {
                 src,
                 sport,
@@ -1104,7 +1211,7 @@ mod tests {
         // case the original closes on.
         let bytes = packet(dns, 443, 40000, b"not dns");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("stands for nothing"), "got: {reason}")
             }
@@ -1124,7 +1231,7 @@ mod tests {
         let gateway = pool.gateway_address();
         let bytes = packet(gateway, 80, 40000, b"ping");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Control { payload } => {
                 assert_eq!(payload, b"ping", "the dispatcher sees the payload")
             }
@@ -1133,7 +1240,7 @@ mod tests {
 
         let bytes = packet(gateway, 81, 40000, b"");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("stands for nothing"), "got: {reason}")
             }
@@ -1143,7 +1250,7 @@ mod tests {
         let black_hole = pool.black_hole_address();
         let bytes = packet(black_hole, 80, 40000, b"");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("black-hole"), "got: {reason}")
             }
@@ -1162,7 +1269,7 @@ mod tests {
 
         let bytes = packet(never, 443, 40000, b"x");
         let d = udp_packet::parse(&bytes).expect("parse");
-        match decide(&d, &mut pool, &filter, &mut rejects, 53, &gates()) {
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("stands for nothing"), "got: {reason}")
             }
@@ -1235,9 +1342,9 @@ mod tests {
             &probe(),
         );
         let d6 = udp_packet::parse6(&bytes).expect("parse");
-        match decide6(&d6, &mut pool, &filter, &gates) {
+        match decide6(&d6, &bytes, &mut pool, &filter, &gates) {
             Action::Answer(answer) => {
-                let (addr, port) = xor_mapped_address6(&answer).expect("a v6 mapped address");
+                let (addr, port) = xor_mapped_address6(&answer[48..]).expect("a v6 mapped address");
                 assert_eq!(
                     addr,
                     "2001:db8::face".parse::<Ipv6Addr>().expect("an address")
@@ -1264,7 +1371,7 @@ mod tests {
             &probe(),
         );
         let d6 = udp_packet::parse6(&bytes).expect("parse");
-        match decide6(&d6, &mut pool, &filter, &gates) {
+        match decide6(&d6, &bytes, &mut pool, &filter, &gates) {
             Action::Send(dest) => {
                 assert_eq!(dest.host, "2606:4700:4700::1111");
                 assert_eq!(
@@ -1284,7 +1391,7 @@ mod tests {
 
         let bytes = packet6(mapped(pool.black_hole_address()), 3478, 40000, b"x");
         let d6 = udp_packet::parse6(&bytes).expect("parse");
-        match decide6(&d6, &mut pool, &filter, &gates()) {
+        match decide6(&d6, &bytes, &mut pool, &filter, &gates()) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("black-hole"), "got: {reason}")
             }
@@ -1302,7 +1409,7 @@ mod tests {
 
         let bytes = packet6(mapped(fake), 443, 40000, b"x");
         let d6 = udp_packet::parse6(&bytes).expect("parse");
-        match decide6(&d6, &mut pool, &filter, &gates()) {
+        match decide6(&d6, &bytes, &mut pool, &filter, &gates()) {
             Action::Send(dest) => {
                 assert_eq!(dest.host, "v6.example");
                 assert!(dest.is_domain, "the name has to be resolved on the way out");
@@ -1327,7 +1434,7 @@ mod tests {
             b"quic",
         );
         let d6 = udp_packet::parse6(&bytes).expect("parse");
-        match decide6(&d6, &mut pool, &filter, &gates) {
+        match decide6(&d6, &bytes, &mut pool, &filter, &gates) {
             Action::Reject { reason, .. } => {
                 assert!(reason.contains("block-quic"), "got: {reason}")
             }

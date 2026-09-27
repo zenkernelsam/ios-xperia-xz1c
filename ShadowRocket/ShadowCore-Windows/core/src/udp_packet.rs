@@ -227,6 +227,90 @@ pub fn mapped_v6_tail(dst: &Ipv6Addr) -> Option<Ipv4Addr> {
     }
 }
 
+/// `NSData udpHeaderLength` — the stored header's length by version nibble:
+/// twenty-eight for IPv4 (the fixed twenty plus UDP's eight — an options
+/// header is still read as twenty-eight, the binary never consults the IHL
+/// for this), forty-eight for anything else, which its only callers only
+/// ever feed IPv6.
+pub fn udp_header_length(header: &[u8]) -> usize {
+    if !header.is_empty() && header[0] & 0xF0 == 0x40 {
+        28
+    } else {
+        48
+    }
+}
+
+/// `+[DLWUdpSocket packetWithHeader:data:]` — a reply is the stored header
+/// *patched*, not a fresh packet: the request's identification, flags, TTL
+/// and (v6) flow label all survive into the answer; the addrs and ports
+/// swap, the traffic-class byte clears (IPv4 only — the v6 flow label stays),
+/// and the lengths and checksums are rebuilt. Nothing is built when the
+/// header is empty or shorter than `udpHeaderLength`, or when the whole
+/// packet would exceed `0xFFFE` bytes — the same `nil` the original returns.
+pub fn reply_with_header(header: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    let hdr_len = udp_header_length(header);
+    if header.is_empty() || hdr_len > header.len() || hdr_len + payload.len() > 0xFFFE {
+        return None;
+    }
+    let total = hdr_len + payload.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&header[..hdr_len]);
+    out.extend_from_slice(payload);
+    if hdr_len == 48 {
+        // IPv6: addrs are the sixteen bytes at 8 and 24; the dword mask keeps
+        // the version nibble and the twenty-bit flow label and clears the
+        // traffic class between them.
+        for i in 0..16 {
+            out.swap(8 + i, 24 + i);
+        }
+        out[0] &= 0xF0;
+        out[1] &= 0x0F;
+        let plen = (total - IPV6_HDR) as u16;
+        out[4..6].copy_from_slice(&plen.to_be_bytes());
+        out.swap(40, 42);
+        out.swap(41, 43);
+        out[44..46].copy_from_slice(&plen.to_be_bytes());
+        out[46..48].copy_from_slice(&[0, 0]);
+        let mut src = [0u8; 16];
+        let mut dst = [0u8; 16];
+        src.copy_from_slice(&out[8..24]);
+        dst.copy_from_slice(&out[24..40]);
+        let mut pseudo = Vec::with_capacity(36 + plen as usize);
+        pseudo.extend_from_slice(&src);
+        pseudo.extend_from_slice(&dst);
+        pseudo.extend_from_slice(&(plen as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, IPPROTO_UDP]);
+        pseudo.extend_from_slice(&out[IPV6_HDR..]);
+        let sum = zero_means_all_ones(checksum(&pseudo));
+        out[46..48].copy_from_slice(&sum.to_be_bytes());
+    } else {
+        // IPv4: swap the addresses, total length, TOS clears, ports swap,
+        // UDP length, then both checksums — the header sum over `IHL*4`
+        // bytes of the output buffer, reading into the payload the way the
+        // original does when the IHL outlives the twenty-eight copied bytes.
+        for i in 0..4 {
+            out.swap(12 + i, 16 + i);
+        }
+        out[1] = 0;
+        out[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        out.swap(20, 22);
+        out.swap(21, 23);
+        out[24..26].copy_from_slice(&((UDP_HEADER + payload.len()) as u16).to_be_bytes());
+        out[10..12].copy_from_slice(&[0, 0]);
+        let ihl = (out[0] & 0x0F) as usize * 4;
+        let sum = checksum(&out[..ihl.min(out.len())]);
+        out[10..12].copy_from_slice(&sum.to_be_bytes());
+        out[26..28].copy_from_slice(&[0, 0]);
+        let mut src = [0u8; 4];
+        let mut dst = [0u8; 4];
+        src.copy_from_slice(&out[12..16]);
+        dst.copy_from_slice(&out[16..20]);
+        let sum = datagram_checksum(Ipv4Addr::from(src), Ipv4Addr::from(dst), &out[20..]);
+        out[26..28].copy_from_slice(&sum.to_be_bytes());
+    }
+    Some(out)
+}
+
 /// Build the packet that carries a datagram back towards the client.
 ///
 /// The addresses and ports are already swapped by the caller, because only the caller
@@ -261,7 +345,7 @@ pub fn reply(src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16, payload: &[u8
 /// The UDP checksum, pseudo-header included. Over IPv4 a zero on the wire means "not
 /// computed", so a sum that comes out zero is written as all ones - which is the same
 /// value in one's complement and not the same value to a reader.
-fn datagram_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp: &[u8]) -> u16 {
+pub(crate) fn datagram_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp: &[u8]) -> u16 {
     let mut pseudo = Vec::with_capacity(12 + udp.len());
     pseudo.extend_from_slice(&src.octets());
     pseudo.extend_from_slice(&dst.octets());
@@ -288,6 +372,19 @@ pub(crate) fn checksum(data: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+/// The IPv6 datagram checksum, pseudo-header included — the value
+/// `fakeStunPacket6:`/`packetWithHeader:`'s v6 arm writes, where a zero sum is
+/// illegal rather than "not computed".
+pub(crate) fn datagram_checksum6(src: [u8; 16], dst: [u8; 16], udp: &[u8]) -> u16 {
+    let mut pseudo = Vec::with_capacity(36 + udp.len());
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&(udp.len() as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, IPPROTO_UDP]);
+    pseudo.extend_from_slice(udp);
+    zero_means_all_ones(checksum(&pseudo))
 }
 
 fn zero_means_all_ones(value: u16) -> u16 {
@@ -588,5 +685,76 @@ mod tests {
             "the other marker order the binary's DWORD2 test accepts"
         );
         assert_eq!(mapped_v6_tail(&FAKE6), None, "a real v6 has no tail");
+    }
+
+    /// `packetWithHeader:` — the reply is the stored header patched, so the
+    /// request's identification, TTL and flags ride back out; only TOS clears.
+    #[test]
+    fn a_patched_reply_inherits_the_requests_ip_fields() {
+        let mut request = reply(CLIENT, 40000, FAKE, 53, b"query");
+        request[1] = 0xAB; // a request TOS the answer must not keep
+        request[4..6].copy_from_slice(&0xBEEFu16.to_be_bytes()); // identification
+        request[6..8].copy_from_slice(&0x8000u16.to_be_bytes()); // the reserved flag
+        request[8] = 0xE1; // an odd TTL
+        let request = fix_checksum(request);
+
+        let answer = reply_with_header(&request[..28], b"answer").expect("a reply");
+        assert_eq!(
+            u16::from_be_bytes([answer[4], answer[5]]),
+            0xBEEF,
+            "the id rides back"
+        );
+        assert_eq!(
+            u16::from_be_bytes([answer[6], answer[7]]) & 0xE000,
+            0x8000,
+            "flags too"
+        );
+        assert_eq!(answer[8], 0xE1, "and the TTL");
+        assert_eq!(answer[1], 0, "but TOS is cleared");
+        assert_eq!(checksum(&answer[..20]), 0, "the header sums");
+        let d = parse(&answer).expect("the reply parses");
+        assert_eq!(d.src, FAKE);
+        assert_eq!(d.dst, CLIENT);
+        assert_eq!((d.sport, d.dport), (53, 40000));
+        assert_eq!(d.payload, b"answer");
+    }
+
+    /// The v6 arm keeps the flow label and hop limit and clears only the
+    /// traffic class — `0xFFFF0FF0` on the first dword.
+    #[test]
+    fn a_patched_v6_reply_keeps_the_flow_label() {
+        let mut request = reply6(CLIENT6, 40000, FAKE6, 3478, b"probe");
+        request[1] = 0x0B; // traffic class high nibble; flow label below
+        request[2..4].copy_from_slice(&[0xCD, 0xEF]); // a flow label
+        request[7] = 0x39; // an odd hop limit
+        let answer = reply_with_header(&request[..48], b"pong").expect("a reply");
+        assert_eq!(answer[0] >> 4, 6);
+        assert_eq!(
+            [answer[1] & 0x0F, answer[2], answer[3]],
+            [0x0B & 0x0F, 0xCD, 0xEF],
+            "the flow label survives"
+        );
+        assert_eq!(answer[1] & 0xF0, 0, "the traffic class clears");
+        assert_eq!(answer[7], 0x39, "the hop limit inherits");
+        let d = parse6(&answer).expect("parses");
+        assert_eq!(d.src, FAKE6);
+        assert_eq!(d.dst, CLIENT6);
+        assert_eq!(d.payload, b"pong");
+    }
+
+    /// The `nil` cases: no header, a truncated one, and a reply that would
+    /// exceed `0xFFFE` bytes all answer nothing.
+    #[test]
+    fn a_patched_reply_refuses_the_same_shapes_the_original_does() {
+        assert!(reply_with_header(&[], b"x").is_none(), "no header");
+        let request = reply(CLIENT, 40000, FAKE, 53, b"q");
+        assert!(
+            reply_with_header(&request[..27], b"x").is_none(),
+            "shorter than udpHeaderLength"
+        );
+        assert!(
+            reply_with_header(&request[..28], &vec![0u8; 0xFFFE - 27]).is_none(),
+            "the packet would exceed 0xFFFE"
+        );
     }
 }

@@ -57,48 +57,6 @@ const REJECT_TTL: u64 = 30;
 /// How many refusal reasons are kept, so the list cannot grow without bound.
 const MAX_REFUSALS: usize = 16;
 
-/// What a reply on one flow has to look like.
-///
-/// It is kept separately from the flow table because the flow key is the engine's -
-/// host, destination port and the *client's port* - and none of those is the client's
-/// address, which is the one thing a reply cannot be sent without. Two flows to the same
-/// destination from one port of two different clients would share a key and need two
-/// answers, and only this shape can tell them apart.
-#[derive(Clone, Debug)]
-struct Reply {
-    /// Who to send it to — the packet's source, either family.
-    client: IpAddr,
-    client_port: u16,
-    /// What it should appear to come from, which is what the client sent to - the fake
-    /// address in one case and the real one in the other, with no branch needed.
-    from: IpAddr,
-    from_port: u16,
-}
-
-/// The packet a reply is written as: the family's mirror of what the client sent,
-/// exactly how `fakeStunPacket:`/`6:` and the relay answers are shaped.
-fn reply_packet(reply: &Reply, payload: &[u8]) -> Option<Vec<u8>> {
-    match (reply.from, reply.client) {
-        (IpAddr::V4(from), IpAddr::V4(client)) => Some(udp_packet::reply(
-            from,
-            reply.from_port,
-            client,
-            reply.client_port,
-            payload,
-        )),
-        (IpAddr::V6(from), IpAddr::V6(client)) => Some(udp_packet::reply6(
-            from,
-            reply.from_port,
-            client,
-            reply.client_port,
-            payload,
-        )),
-        // A mixed pair cannot happen — both come from the same packet — but a
-        // refused shape answers nothing rather than emitting a malformed frame.
-        _ => None,
-    }
-}
-
 /// One proxied UDP flow: the backend's datagram channel plus the bookkeeping
 /// a direct flow keeps in `Relay`.
 struct ProxyFlow {
@@ -126,7 +84,6 @@ pub struct Entry {
     filter: PortFilter,
     rejects: RejectCache,
     sessions: Sessions,
-    replies: HashMap<String, Reply>,
     relay: Relay,
     /// Proxied flows, keyed like `relay`'s — the `backendXUDPPacket` layer the
     /// direct relay documented as missing.
@@ -196,7 +153,6 @@ impl Entry {
             filter: PortFilter::open(),
             rejects: RejectCache::new(REJECT_TTL),
             sessions: Sessions::new(FLOW_TIMEOUT),
-            replies: HashMap::new(),
             relay: Relay::new(FLOW_TIMEOUT),
             proxy_flows: HashMap::new(),
             resolver,
@@ -436,8 +392,9 @@ impl Entry {
     /// `maybeVpnWithHost:` settles the answer against the server table, and
     /// only what survives is carried — reject refused, DIRECT on the entry's
     /// own relay, the rest on the backend's datagram channel. `packet` is the
-    /// original datagram a refusal echoes back inside its ICMP.
-    fn send(&mut self, dest: Destination, packet: &[u8], payload: &[u8], reply: Reply) {
+    /// original datagram: a new flow stores it as `udpPacketHeader`, which the
+    /// reply path patches into answers and a timeout close quotes in its ICMP.
+    fn send(&mut self, dest: Destination, packet: &[u8], payload: &[u8]) {
         let key = dest.key();
         // `prepareRelayPacket:` — a live socket just takes the packet, a
         // reject-cache key is answered refused again; only a new flow ever
@@ -447,7 +404,6 @@ impl Entry {
             match self.relay.send_to(dest.clone(), at, payload, packet, now) {
                 Ok(_) => {
                     self.sessions.touch(dest, now);
-                    self.replies.insert(key, reply);
                     self.stats
                         .lock()
                         .expect("stats")
@@ -461,7 +417,7 @@ impl Entry {
             // An existing channel keeps the flag it was dialled with —
             // `send_via_backend` will not re-dial, so the backend argument
             // is unused there.
-            self.send_via_backend(None, dest, payload, packet, reply, false);
+            self.send_via_backend(None, dest, payload, packet, false);
             return;
         }
         if !self.gates.udp_relay {
@@ -471,7 +427,7 @@ impl Entry {
             // reject cache, and no proxy channel. A name that resolves to
             // nothing is only logged, the way the lookup block's
             // "udp tunnel domain error" arm drops the datagram silently.
-            self.direct_tail(dest, packet, payload, reply, false);
+            self.direct_tail(dest, packet, payload, false);
             return;
         }
         if self.rejects.contains(&key, self.now()) {
@@ -573,14 +529,7 @@ impl Entry {
                     .as_ref()
                     .zip(self.dispatch.as_ref())
                     .and_then(|(srv, dispatch)| dispatch.backend_for(srv, &rules));
-                if self.send_via_backend(
-                    picked,
-                    dest.clone(),
-                    payload,
-                    packet,
-                    reply.clone(),
-                    meta.quic_matched,
-                ) {
+                if self.send_via_backend(picked, dest.clone(), payload, packet, meta.quic_matched) {
                     return;
                 }
                 if self
@@ -598,7 +547,7 @@ impl Entry {
             // time — `sendPacket:domain:port:sport:`.
             if dest.is_domain {
                 if let Some(ip) = meta.dest_ip.clone() {
-                    return self.direct_send(&dest, payload, packet, reply, ip);
+                    return self.direct_send(&dest, payload, packet, ip);
                 }
                 if d.is_resolved() {
                     self.refuse_relay(packet, &dest, false, "dns resolve failed");
@@ -609,7 +558,7 @@ impl Entry {
         // `sendPacket:domain:port:sport:` — the three-argument wrapper the
         // consult tail calls, which is the options-37 lookup: the same
         // route-aware direct pools plus `force_renew`.
-        self.direct_tail(dest, packet, payload, reply, true);
+        self.direct_tail(dest, packet, payload, true);
     }
 
     /// `sendPacket:host:ip:port:sport:` / `sendPacket:domain:port:sport:` — the
@@ -617,14 +566,7 @@ impl Entry {
     /// resolving, then write onto the shared socket table. `force_renew` is
     /// the lookup options' `0x01` bit — off for the `handlePacket:` arm's
     /// options-36 send, on for the consult tail's options-37 one.
-    fn direct_tail(
-        &mut self,
-        dest: Destination,
-        packet: &[u8],
-        payload: &[u8],
-        reply: Reply,
-        force_renew: bool,
-    ) {
+    fn direct_tail(&mut self, dest: Destination, packet: &[u8], payload: &[u8], force_renew: bool) {
         let at = match self.address_for(&dest, force_renew) {
             Ok(at) => at,
             Err(e) => {
@@ -633,16 +575,13 @@ impl Entry {
             }
         };
         let now = self.now();
-        let key = dest.key();
-        let new_flow = !self.replies.contains_key(&key);
         match self.relay.send_to(dest.clone(), at, payload, packet, now) {
             Ok(opened) => {
                 self.sessions.touch(dest, now);
-                self.replies.insert(key, reply);
                 self.stats
                     .lock()
                     .expect("stats")
-                    .note_direct_out(payload.len() as u64, new_flow);
+                    .note_direct_out(payload.len() as u64, opened);
                 if opened {
                     self.evict_over_cap();
                 }
@@ -654,14 +593,7 @@ impl Entry {
     /// `sendPacket:host:ip:port:sport:` — the direct-send to a concrete
     /// address string, used for the resolved `destIP` the logical detour
     /// stamped.
-    fn direct_send(
-        &mut self,
-        dest: &Destination,
-        payload: &[u8],
-        packet: &[u8],
-        reply: Reply,
-        ip: String,
-    ) {
+    fn direct_send(&mut self, dest: &Destination, payload: &[u8], packet: &[u8], ip: String) {
         let at = match format!("{ip}:{}", dest.port).parse() {
             Ok(at) => at,
             Err(_) => {
@@ -670,16 +602,13 @@ impl Entry {
             }
         };
         let now = self.now();
-        let key = dest.key();
-        let new_flow = !self.replies.contains_key(&key);
         match self.relay.send_to(dest.clone(), at, payload, packet, now) {
             Ok(opened) => {
                 self.sessions.touch(dest.clone(), now);
-                self.replies.insert(key, reply);
                 self.stats
                     .lock()
                     .expect("stats")
-                    .note_direct_out(payload.len() as u64, new_flow);
+                    .note_direct_out(payload.len() as u64, opened);
                 if opened {
                     self.evict_over_cap();
                 }
@@ -699,7 +628,6 @@ impl Entry {
         dest: Destination,
         payload: &[u8],
         packet: &[u8],
-        reply: Reply,
         quic: bool,
     ) -> bool {
         let Some(backend) = backend.or_else(|| self.backend.clone()) else {
@@ -738,7 +666,6 @@ impl Entry {
         match flow.chan.send(payload) {
             Ok(()) => {
                 self.sessions.touch(dest, now);
-                self.replies.insert(key, reply);
                 self.stats
                     .lock()
                     .expect("stats")
@@ -762,15 +689,13 @@ impl Entry {
     fn claim6(&mut self, packet: &[u8], d6: &udp_packet::Datagram6<'_>) -> bool {
         let action = {
             let mut pool = self.pool.lock().expect("pool");
-            udp::decide6(d6, &mut pool, &self.filter, &self.gates)
+            udp::decide6(d6, packet, &mut pool, &self.filter, &self.gates)
         };
         match action {
             Action::Answer(bytes) => {
-                // `fakeStunPacket6:` — the fabricated answer leaves from the
-                // destination the client asked, over v6.
-                self.out.push(udp_packet::reply6(
-                    d6.dst, d6.dport, d6.src, d6.sport, &bytes,
-                ));
+                // `fakeStunPacket6:` — the fabricated answer is already a
+                // complete packet, patched out of the request's own header.
+                self.out.push(bytes);
                 true
             }
             Action::Send(dest) => {
@@ -787,17 +712,7 @@ impl Entry {
                         return true;
                     }
                 }
-                self.send(
-                    dest,
-                    packet,
-                    d6.payload,
-                    Reply {
-                        client: IpAddr::V6(d6.src),
-                        client_port: d6.sport,
-                        from: IpAddr::V6(d6.dst),
-                        from_port: d6.dport,
-                    },
-                );
+                self.send(dest, packet, d6.payload);
                 true
             }
             // `Dns` and `Control` have no v6 arm in the demux; `decide6` never
@@ -880,15 +795,15 @@ impl Entry {
         let mut worked = false;
         let mut buf = [0u8; 2048];
         for key in self.relay.keys() {
-            // A flow with no reply shape cannot be answered, which cannot happen: both
-            // are written in the same step that opens the flow.
-            let Some(reply) = self.replies.get(&key).cloned() else {
+            // `relaySocket:didReceiveData:` — the socket's `udpPacketHeader`
+            // patches the payload into the complete packet the client gets.
+            let Some(header) = self.relay.header_of(&key) else {
                 continue;
             };
             loop {
                 match self.relay.recv_from(&key, &mut buf, now) {
                     Ok(Some(n)) => {
-                        if let Some(packet) = reply_packet(&reply, &buf[..n]) {
+                        if let Some(packet) = udp_packet::reply_with_header(&header, &buf[..n]) {
                             self.out.push(packet);
                         }
                         self.stats.lock().expect("stats").note_direct_in(n as u64);
@@ -905,7 +820,6 @@ impl Entry {
                                 self.out.push(answer);
                             }
                         }
-                        self.replies.remove(&key);
                         break;
                     }
                 }
@@ -915,9 +829,6 @@ impl Entry {
         // datagram with the shape the client sent to.
         let keys: Vec<String> = self.proxy_flows.keys().cloned().collect();
         for key in keys {
-            let Some(reply) = self.replies.get(&key).cloned() else {
-                continue;
-            };
             loop {
                 let flow = match self.proxy_flows.get_mut(&key) {
                     Some(f) => f,
@@ -926,7 +837,8 @@ impl Entry {
                 match flow.chan.recv(&mut buf) {
                     Ok(n) => {
                         flow.last_active = now;
-                        if let Some(packet) = reply_packet(&reply, &buf[..n]) {
+                        if let Some(packet) = udp_packet::reply_with_header(&flow.packet, &buf[..n])
+                        {
                             self.out.push(packet);
                         }
                         self.stats.lock().expect("stats").note_proxy_in(n as u64);
@@ -942,7 +854,6 @@ impl Entry {
                                 self.out.push(answer);
                             }
                         }
-                        self.replies.remove(&key);
                         break;
                     }
                 }
@@ -979,9 +890,6 @@ impl Entry {
             }
         }
         self.sessions.reap(now);
-        let mut live: Vec<String> = self.relay.keys();
-        live.extend(self.proxy_flows.keys().cloned());
-        self.replies.retain(|key, _| live.contains(key));
         dropped
     }
 
@@ -997,7 +905,6 @@ impl Entry {
         // so nothing is answered back; the stored packets are discarded.
         let mut closed = self.relay.remove(key).is_some();
         closed |= self.proxy_flows.remove(key).is_some();
-        closed |= self.replies.remove(key).is_some();
         closed |= self.sessions.remove(key);
         closed
     }
@@ -1078,6 +985,7 @@ impl Claim for Entry {
             let mut pool = self.pool.lock().expect("pool");
             udp::decide(
                 &datagram,
+                packet,
                 &mut pool,
                 &self.filter,
                 &mut self.rejects,
@@ -1087,16 +995,9 @@ impl Claim for Entry {
         };
         match action {
             Action::Answer(bytes) => {
-                // `fakeStunPacket:` writes a full packet — the payload answered
-                // from the address and port the client asked, swapped like any
-                // other reply.
-                self.out.push(udp_packet::reply(
-                    from,
-                    from_port,
-                    client,
-                    client_port,
-                    &bytes,
-                ));
+                // `fakeStunPacket:` — the fabricated answer is a complete
+                // packet already, patched out of the request's own header.
+                self.out.push(bytes);
                 true
             }
             Action::Dns { payload, .. } => {
@@ -1141,17 +1042,7 @@ impl Claim for Entry {
                     }
                 }
                 let payload = datagram.payload.to_vec();
-                self.send(
-                    dest,
-                    packet,
-                    &payload,
-                    Reply {
-                        client: IpAddr::V4(client),
-                        client_port,
-                        from: IpAddr::V4(from),
-                        from_port,
-                    },
-                );
+                self.send(dest, packet, &payload);
                 true
             }
             Action::Reject { reason, .. } => {
@@ -2191,16 +2082,6 @@ mod tests {
                 quic_matched: false,
             },
         );
-        // The pump only services flows that still have their reply shape.
-        e.replies.insert(
-            key.clone(),
-            Reply {
-                client: Ipv4Addr::new(10, 0, 0, 2).into(),
-                client_port: 40000,
-                from: dst.into(),
-                from_port: 443,
-            },
-        );
 
         e.service();
         assert!(!e.proxy_flows.contains_key(&key), "the dead flow closed");
@@ -2261,20 +2142,10 @@ mod tests {
             e.relay
                 .send_to(d, SocketAddr::from((dst, 53)), b"x", &packet, i as u64)
                 .expect("the flow opens");
-            e.replies.insert(
-                format!("{dst}:53:40000"),
-                Reply {
-                    client: Ipv4Addr::new(10, 0, 0, 2).into(),
-                    client_port: 40000,
-                    from: dst.into(),
-                    from_port: 53,
-                },
-            );
             // `send`'s tail, exactly: the cap check runs after an insert.
             e.evict_over_cap();
         }
         assert_eq!(e.flows(), 0, "a small cap clears the whole table");
-        assert!(e.replies.is_empty());
         assert!(
             e.take_replies().is_empty(),
             "eviction is `timeout:0` — silent, nothing answered"

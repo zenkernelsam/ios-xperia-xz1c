@@ -17,6 +17,7 @@
 //! spec lists as its own layer), and that layer does not exist yet.
 
 use crate::udp::Destination;
+use crate::udp_packet::udp_header_length;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -145,6 +146,16 @@ impl Relay {
     /// asking again.
     pub fn keys(&self) -> Vec<String> {
         self.flows.keys().cloned().collect()
+    }
+
+    /// The flow's `udpPacketHeader` — the opening packet's header bytes,
+    /// which `packetWithHeader:data:` patches into every reply. Nothing
+    /// returns for a key with no flow, the `nil`-header drop the delegate
+    /// path logs.
+    pub fn header_of(&self, key: &str) -> Option<Vec<u8>> {
+        let flow = self.flows.get(key)?;
+        let hdr = &flow.packet[..udp_header_length(&flow.packet).min(flow.packet.len())];
+        Some(hdr.to_vec())
     }
 
     /// One flow's last-activity stamp — `lastActive` on the relay socket, read for
