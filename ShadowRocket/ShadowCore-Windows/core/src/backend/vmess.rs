@@ -828,18 +828,33 @@ impl Vless {
         member: Box<dyn Stream>,
         target: &str,
     ) -> io::Result<Box<dyn Datagrams>> {
-        let head = crate::vless::request_head(&self.uuid, vmess::CMD_UDP, target, self.srv.xtls)
-            .map_err(invalid)?;
+        let head = crate::vless::request_head(
+            &self.uuid,
+            vmess::CMD_UDP,
+            target,
+            vision_xtls_udp(&self.srv),
+        )
+        .map_err(invalid)?;
         let stream: Box<dyn Stream> =
             if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption)
                 .map_err(invalid)?
             {
-                let s = EncVlessStream::new(member, ctx, self.srv.xtls, self.uuid, &head)?;
+                let s = EncVlessStream::new(
+                    member,
+                    ctx,
+                    vision_xtls_udp(&self.srv),
+                    self.uuid,
+                    &head,
+                )?;
                 Box::new(s)
             } else {
                 let mut member = member;
                 member.write_all(&head)?;
-                Box::new(VlessStream::new(member))
+                vision_wrap_xtls(
+                    VlessStream::new(member),
+                    vision_xtls_udp(&self.srv),
+                    self.uuid,
+                )
             };
         stream.set_nonblocking(true)?;
         Ok(Box::new(VlessUdp {
@@ -962,13 +977,24 @@ impl Backend for Vless {
         // every datagram after it is `[len(2)][payload]` — no address per
         // packet, one destination per channel.
         let target = format!("{host}:{port}");
-        let head = crate::vless::request_head(&self.uuid, vmess::CMD_UDP, &target, self.srv.xtls)
-            .map_err(invalid)?;
+        let head = crate::vless::request_head(
+            &self.uuid,
+            vmess::CMD_UDP,
+            &target,
+            vision_xtls_udp(&self.srv),
+        )
+        .map_err(invalid)?;
         // The enc arm wraps the UoT channel the same way `dial` does —
         // `vlessStreamInit` applies `settings[0]` to every VLESS stream.
         if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)? {
             let inner = open_obfs(&self.srv, &[])?;
-            let s = EncVlessStream::new(inner, ctx, self.srv.xtls, self.uuid, &head)?;
+            let s = EncVlessStream::new(
+                inner,
+                ctx,
+                vision_xtls_udp(&self.srv),
+                self.uuid,
+                &head,
+            )?;
             s.set_nonblocking(true)?;
             return Ok(Box::new(VlessUdp {
                 stream: Box::new(s),
@@ -1510,11 +1536,26 @@ struct VlessRead {
 /// wraps the post-head stream. `xtls == 1` maps to the socket-level
 /// `GCDXTLSParser` raw mode (writeRaw/readRaw — passthrough with counters),
 /// which is a wire no-op, so only 2 wraps.
-fn vision_wrap(s: VlessStream, srv: &Server, uuid: [u8; 16]) -> Box<dyn Stream> {
-    if srv.xtls == 2 {
+fn vision_wrap_xtls(s: VlessStream, xtls: u8, uuid: [u8; 16]) -> Box<dyn Stream> {
+    if xtls == 2 {
         Box::new(crate::xtls::VisionStream::new(Box::new(s), uuid))
     } else {
         Box::new(s)
+    }
+}
+
+fn vision_wrap(s: VlessStream, srv: &Server, uuid: [u8; 16]) -> Box<dyn Stream> {
+    vision_wrap_xtls(s, srv.xtls, uuid)
+}
+
+/// `v16` in `backendConnectWithHost`: a datagram backend arms vision
+/// only when `udp == 3` (xudp) — plain UoT (udp==2) never gets it, and
+/// mux.cool kills it either way.
+fn vision_xtls_udp(srv: &Server) -> u8 {
+    if srv.udp == 3 {
+        srv.xtls
+    } else {
+        0
     }
 }
 
@@ -1871,6 +1912,21 @@ mod tests {
             password: "de305d54-75b4-431b-adb2-eb6b9e546014".into(),
             ..Server::default()
         }
+    }
+
+    /// `v16` in `backendConnectWithHost`: on a datagram backend the vision
+    /// flag arms only when `udp == 3` (xudp). UoT (udp==2) stays clear, and
+    /// without xtls==2 nothing arms at all.
+    #[test]
+    fn vision_gate_on_datagrams_needs_udp_3() {
+        let mut srv = node("vless");
+        srv.xtls = 2;
+        srv.udp = 2;
+        assert_eq!(vision_xtls_udp(&srv), 0);
+        srv.udp = 3;
+        assert_eq!(vision_xtls_udp(&srv), 2);
+        srv.xtls = 0;
+        assert_eq!(vision_xtls_udp(&srv), 0);
     }
 
     /// One request up and a body back down, through a node this project did not
