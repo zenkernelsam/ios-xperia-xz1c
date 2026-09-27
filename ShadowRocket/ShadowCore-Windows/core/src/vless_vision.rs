@@ -74,10 +74,11 @@ pub struct Vision {
     hdr: [u8; 5],       // +44 — frame header accumulator
     hdr_have: i32,      // +52
     // ---- write side ----
-    need_first: bool,   // +56
-    sent_first: bool,   // +60 — after the first passthrough write
-    raw_write: bool,    // +64 — cmd-2 already emitted
-    uuid_prepend: bool, // +68
+    need_first: bool, // +56 — cleared after the first cmd>=1 frame;
+    // a clear +56 makes every later write passthrough raw
+    direct_write: bool,   // +60 — is_direct_write (raw latch)
+    direct_pending: bool, // +64 — is_pending_direct_write (cmd2 emitted)
+    uuid_prepend: bool,   // +68
     // ---- TLS analyzer ----
     budget: i32, // +72 — analyzer invocations left (init 1; +1 per
     // sniffed non-appdata record, 0 stops analysis)
@@ -112,8 +113,8 @@ impl Vision {
             hdr: [0; 5],
             hdr_have: 0,
             need_first: true,
-            sent_first: false,
-            raw_write: false,
+            direct_write: false,
+            direct_pending: false,
             uuid_prepend: true,
             budget: 1,
             is_tls: false,
@@ -148,18 +149,21 @@ impl Vision {
     pub fn is_direct_read(&self) -> bool {
         self.raw
     }
+    /// +60 — the write side went raw (latched the call after cmd 2).
     pub fn is_direct_write(&self) -> bool {
-        self.raw_write
+        self.direct_write
     }
+    /// +64 — a cmd-2 frame was emitted; the next write latches +60.
     pub fn is_pending_direct_write(&self) -> bool {
-        self.direct_ready && !self.raw_write
+        self.direct_pending
     }
-    /// `is_read_passthrough` — vision fully bypassed on the read side.
+    /// `!+24 && !+40` — vision off (cmd-1 frame) and not in cmd-2 raw.
     pub fn is_read_passthrough(&self) -> bool {
-        self.raw || !self.vision_on
+        !self.vision_on && !self.raw
     }
+    /// `!+56 && !+60 && !+64` — framing done with no direct mode armed.
     pub fn is_write_passthrough(&self) -> bool {
-        self.raw_write || self.sent_first && self.raw_write
+        !self.need_first && !self.direct_write && !self.direct_pending
     }
 
     /// `sub_1004CF658` — the TLS analyzer: consume one plaintext slice.
@@ -248,19 +252,22 @@ impl Vision {
         if src.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        // +60/+64: once a raw cmd-2 went out (or the non-vision write
-        // marked the stream), writes pass through verbatim.
-        if self.sent_first || self.raw_write {
+        // +60 → passthrough; +64 latches it; !+56 → passthrough — the
+        // one-shot splice: once the first real frame went out, writes
+        // are raw forever after.
+        if self.direct_write || self.direct_pending || !self.need_first {
+            if self.direct_pending {
+                self.direct_write = true;
+            }
             if src.len() > dst_cap {
                 return Err(-7);
             }
             return Ok((src.to_vec(), src.len()));
         }
-        // +56 — the first write feeds the analyzer before framing.
-        if self.need_first && self.budget > 0 {
+        // +56 — while framing is live the plaintext feeds the analyzer.
+        if self.budget > 0 {
             self.sniff_feed(src);
         }
-        self.sent_first = true;
 
         // TLS content: bound the frame at the first appdata record.
         let mut body = src;
@@ -274,7 +281,7 @@ impl Vision {
         let cmd: u8 = if appdata {
             self.need_first = false;
             if self.xtls && self.direct_ready {
-                self.raw_write = true; // +64
+                self.direct_pending = true; // +64
                 2
             } else {
                 1

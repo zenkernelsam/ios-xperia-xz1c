@@ -16,6 +16,7 @@
 use crate::vless_enc::{
     build_client_flight, client_consume_server_flight, ClientFlight, EncCtx, EncSession,
 };
+use crate::vless_vision::Vision;
 use std::collections::VecDeque;
 
 // ---------------------------------------------------------------- flags (+40)
@@ -24,13 +25,15 @@ use std::collections::VecDeque;
 const F_XTLS: u32 = 0x1;
 /// `set_client(1)` — forwarded to VISION when vision exists.
 const F_CLIENT: u32 = 0x4;
-/// bit 3 — vision/direct-read gate the binary checks before enc reads.
-const F_DIR_RD: u32 = 0x8;
+/// bit 3 — set by `sub_1004CD064` after the vision object is freed on
+/// the direct-splice; pairs with bit 4 in the `+40 & 0x18` "vision
+/// retired" tests and with bit 5 in `+40 & 0x28`.
+const F_VISION_GONE: u32 = 0x8;
 /// bit 4 — set by `reclaim_memory` when the vision object goes
 /// passthrough and is freed; stays clear here (no vision object).
 const F_VISION_RETIRED: u32 = 0x10;
 /// bit 5 — vision/direct-read arm (paired with bit 3 in `+40 & 0x28`).
-const F_DIR_RD2: u32 = 0x20;
+const F_DIR_RD: u32 = 0x20;
 /// bit 6 — vision/direct-write arm (`+40 & 0x40` before `write`).
 const F_DIR_WR: u32 = 0x40;
 /// bit 8 — `set_vless_enable(1)`: parse the VLESS response head.
@@ -300,6 +303,18 @@ impl EncEngine {
         }
     }
 
+    /// `VLESS_ENC_has_pending` — +944, decrypted plaintext not yet
+    /// consumed by the stream layer.
+    pub fn has_pending(&self) -> bool {
+        !self.pt_q.is_empty()
+    }
+
+    /// `VLESS_ENC_has_transport_pending` — any BIO-level output still
+    /// pending (our model: wbio not yet drained into the ring).
+    pub fn has_transport_pending(&self) -> bool {
+        !self.wbio.is_empty()
+    }
+
     pub fn is_init_finished(&self) -> bool {
         matches!(self.st, St::Live(_))
     }
@@ -387,6 +402,7 @@ type Sink = Box<dyn FnMut(&[u8], bool) -> i64>;
 /// `vless_stream_st` — the enc arm. `flags` keeps the +40 dword so the
 /// vision/ssl bits behave the same when those slots arrive.
 pub struct VlessStream {
+    vision: Option<Vision>, // +0
     enc: Option<EncEngine>,
     flags: u32,
     err: (i32, i32),
@@ -395,7 +411,10 @@ pub struct VlessStream {
     rsp_left: u8,  // +46 — addon bytes still to skip
     pt_skip: u32,  // +56 — extra caller-seeded plaintext skip budget
     sink: Option<Sink>,
-    pt_out: Lin,  // +104/112/120/128
+    pt_out: Lin,        // +104/112/120/128
+    vision_in: Vec<u8>, // +80/+88 — plaintext spilled past the unpadding
+    // horizon (carried until the next get_plaintext or, once vision is
+    // retired, appended raw per the CD0DC arm)
     in_pend: Lin, // +152/160/168/176
     ring: Ring,   // +184/192/200/208
 }
@@ -410,6 +429,7 @@ impl VlessStream {
     /// `VLESS_STREAM_new` — `a1[10] = 512` (flags = F_NOT_VLESS).
     pub fn new() -> Self {
         VlessStream {
+            vision: None,
             enc: None,
             flags: F_NOT_VLESS,
             err: (0, 0),
@@ -419,6 +439,7 @@ impl VlessStream {
             pt_skip: 0,
             sink: None,
             pt_out: Lin::new(),
+            vision_in: Vec::new(),
             in_pend: Lin::new(),
             ring: Ring::new(),
         }
@@ -428,11 +449,43 @@ impl VlessStream {
         // result[10] = result[10] & 0xFFFFFF83 | 4*(a2!=0) — clears
         // bits 2..6 and bit 0, keeps the rest.
         self.flags = self.flags & 0xFFFFFF83 | if on { F_CLIENT } else { 0 };
+        if let Some(v) = self.vision.as_mut() {
+            v.set_client(on);
+        }
     }
 
     pub fn set_enable_xtls(&mut self, on: bool) {
         // &= 0xFFFFFF86 (clears bits 0..6), then ++ when on.
         self.flags = self.flags & 0xFFFFFF86 | if on { F_XTLS } else { 0 };
+        if let Some(v) = self.vision.as_mut() {
+            v.set_enable_xtls(on);
+        }
+    }
+
+    /// Bit 1 of +40 — read by `enable_vision` to arm `is_tls`. No
+    /// dedicated setter exists in the binary; the ObjC init pokes the
+    /// flags word, which this mirrors.
+    pub fn set_is_tls(&mut self, on: bool) {
+        self.flags = self.flags & !0x2 | if on { 0x2 } else { 0 };
+        if let Some(v) = self.vision.as_mut() {
+            v.set_is_tls(on);
+        }
+    }
+
+    /// `VLESS_STREAM_enable_vision` — clears the vision-state bits
+    /// (mask 0xFFFFFF87), drops any old object, installs a fresh
+    /// `VLESS_VISION_new(uuid)` and applies xtls/is_tls/client from
+    /// flag bits 0/1/2.
+    pub fn enable_vision(&mut self, uuid: [u8; 16]) -> i64 {
+        self.err = (0, 0);
+        self.flags &= 0xFFFFFF87;
+        self.vision = None;
+        let mut v = Vision::new(uuid);
+        v.set_enable_xtls(self.flags & F_XTLS != 0);
+        v.set_is_tls(self.flags & 0x2 != 0);
+        v.set_client(self.flags & F_CLIENT != 0);
+        self.vision = Some(v);
+        0
     }
 
     pub fn set_direct_ciphertext(&mut self, on: bool) {
@@ -520,7 +573,8 @@ impl VlessStream {
     fn manual_drain(&self) -> bool {
         self.flags & F_DIRECT_CT != 0
             && self.sink.is_none()
-            && self.flags & F_DIR_RD == 0
+            && self.vision.is_none()
+            && self.flags & F_VISION_GONE == 0
             && self.enc.is_some()
     }
 
@@ -640,8 +694,9 @@ impl VlessStream {
         }
     }
 
-    /// `VLESS_STREAM_write` — auto-handshake, then ENC_write → ring →
-    /// sink. Returns the consumed plaintext length or a negative code.
+    /// `VLESS_STREAM_write` — auto-handshake, then dispatch: no vision
+    /// && bit3 clear → the ENC arm; vision live → the frame loop.
+    /// Returns the consumed plaintext length or a negative code.
     pub fn write(&mut self, pt: &[u8]) -> i64 {
         self.err = (0, 0);
         if self.enc.is_some() && !self.is_enc_finished() {
@@ -650,7 +705,116 @@ impl VlessStream {
                 return r;
             }
         }
-        self.enc_write(pt)
+        if self.vision.is_none() && self.flags & F_VISION_GONE == 0 {
+            return self.enc_write(pt);
+        }
+        self.write_vision(pt)
+    }
+
+    /// The vision arm of `VLESS_STREAM_write` — chunk the plaintext at
+    /// TLS-appdata boundaries (`[23,3,3]` last match in [21,8171], else
+    /// 4096), run `VLESS_VISION_padding`, and emit each frame through
+    /// enc (must consume all), or the ring kind=1 once direct-write
+    /// latches. A pending direct-write with a non-empty ring flushes
+    /// the sink first.
+    fn write_vision(&mut self, pt: &[u8]) -> i64 {
+        let mut v10 = 0usize;
+        if pt.is_empty() {
+            self.reclaim_memory();
+            return 0;
+        }
+        while self.vision.is_some() {
+            if self.flags & F_VISION_GONE == 0
+                && self.vision.as_ref().unwrap().is_pending_direct_write()
+                && self.ring.len > 0
+            {
+                if self.sink.is_none() {
+                    return v10 as i64;
+                }
+                if self.flush_sink() < 0 {
+                    return self.vision_rc(v10, -1);
+                }
+                if self.ring.len > 0 {
+                    return v10 as i64;
+                }
+            }
+            let mut v11 = pt.len() - v10;
+            if v11 >= 0x1FEB {
+                let base = &pt[v10..v10 + v11];
+                let mut last: i64 = -1;
+                for i in 0..base.len().saturating_sub(2) {
+                    if base[i] == 23 && base[i + 1] == 3 && base[i + 2] == 3 {
+                        last = i as i64;
+                    }
+                }
+                // v11 - 8172 <= 0xFFFFE028 → last ∈ [21, 8171] keeps the
+                // boundary; anything else falls back to a 4 KiB frame.
+                v11 = if (21..=8171).contains(&last) {
+                    last as usize
+                } else {
+                    4096
+                };
+            }
+            let v = self.vision.as_mut().unwrap();
+            let (frame, consumed) = match v.padding(&pt[v10..v10 + v11], v11 + 1421) {
+                Ok(x) => x,
+                Err(c) => {
+                    self.err = (ERR_VISION as i32, c as i32);
+                    return self.vision_rc(v10, c);
+                }
+            };
+            if consumed == 0 && frame.is_empty() {
+                break;
+            }
+            if v.is_direct_write() {
+                if self.append_ring(&frame, true).is_err() {
+                    return self.vision_rc(v10, -1);
+                }
+                if self.sink.is_some() && self.flush_sink() < 0 {
+                    return self.vision_rc(v10, -1);
+                }
+            } else {
+                let n = match self.enc.as_mut() {
+                    Some(e) => e.write(&frame),
+                    None => {
+                        if self.append_ring(&frame, false).is_err() {
+                            -1
+                        } else {
+                            frame.len() as i64
+                        }
+                    }
+                };
+                if n < 1 || n != frame.len() as i64 {
+                    return self.vision_rc(v10, -1);
+                }
+                if self.flush_engine() < 0 {
+                    return self.vision_rc(v10, -1);
+                }
+            }
+            v10 += consumed;
+            if v10 >= pt.len() {
+                break;
+            }
+        }
+        if self.vision.is_none() {
+            self.err = (ERR_STATE as i32, 0);
+        }
+        self.reclaim_memory();
+        if v10 == 0 {
+            -1
+        } else {
+            v10 as i64
+        }
+    }
+
+    /// `LABEL_73` — a vision-loop error returns the bytes already
+    /// consumed when any progress was made, else the error.
+    fn vision_rc(&self, consumed: usize, code: i64) -> i64 {
+        if consumed == 0 {
+            code
+        } else {
+            consumed as i64
+        }
     }
 
     /// `VLESS_STREAM_write_handshake` — the head goes through the same
@@ -726,7 +890,34 @@ impl VlessStream {
                 view = &view[n..];
                 self.pt_skip -= n as u32;
             }
-            self.pt_out.append(view);
+            if view.is_empty() {
+                continue;
+            }
+            if self.vision.is_some() {
+                // LABEL_60 arm — `VLESS_VISION_unpadding` consumes a
+                // prefix; whatever it leaves waits in +80/+88 and leads
+                // the next chunk.
+                let mut buf = std::mem::take(&mut self.vision_in);
+                buf.extend_from_slice(view);
+                match self.vision.as_mut().unwrap().unpadding(&buf, usize::MAX) {
+                    Ok((out, used)) => {
+                        self.pt_out.append(&out);
+                        self.vision_in = buf.split_off(used.min(buf.len()));
+                    }
+                    Err(v) => {
+                        self.err = (ERR_VISION as i32, v as i32);
+                        return Err(v);
+                    }
+                }
+            } else {
+                self.pt_out.append(view);
+            }
+        }
+        // LABEL_100 arm — pending +88 data with the vision object goes
+        // out raw once the splice's drained conditions hold (CD0DC).
+        if !self.vision_in.is_empty() && self.vision.is_some() && self.cd0dc() {
+            let spill = std::mem::take(&mut self.vision_in);
+            self.pt_out.append(&spill);
         }
         Ok(self.pt_out.data())
     }
@@ -775,6 +966,123 @@ impl VlessStream {
             }
         }
         Ok(view[i..].to_vec())
+    }
+
+    /// `CD0DC` — the raw-read splice conditions: ssl drained (n/a in
+    /// this arm), no pending engine plaintext, +88 empty; reached either
+    /// via the retired/latched flag pair or `vision.is_direct_read`.
+    fn cd0dc(&self) -> bool {
+        let drained =
+            self.enc.as_ref().map_or(true, |e| !e.has_pending()) && self.vision_in.is_empty();
+        if self.flags & (F_VISION_GONE | F_DIR_RD) != 0 {
+            return drained;
+        }
+        match self.vision.as_ref() {
+            Some(v) => v.is_direct_read() && drained,
+            None => false,
+        }
+    }
+
+    /// `CECB8` — transport output still pending anywhere upstream.
+    fn transport_pending(&self) -> bool {
+        self.enc
+            .as_ref()
+            .map_or(false, |e| e.has_transport_pending())
+    }
+
+    /// `CFA4` — both direct latches set and every buffer empty → drop
+    /// the enc engine (+16) and the ctx slot (+8, folded into the
+    /// engine); the borrowed-ssl bit clears with it.
+    fn maybe_free_stack(&mut self) {
+        if self.flags & 0x60 != 0x60
+            || self.in_pend.len != 0
+            || self.pt_out.len != 0
+            || !self.vision_in.is_empty()
+            || self.ring.len != 0
+            || !self.cd0dc()
+            || self.transport_pending()
+        {
+            return;
+        }
+        self.enc = None;
+        self.flags &= !0x80;
+    }
+
+    /// `CD064` — once both directions are direct and all buffers
+    /// drained, the vision object is freed and bit 3 stands in for it.
+    fn free_vision(&mut self) {
+        if self.vision.is_none()
+            || self.flags & 0x60 != 0x60
+            || self.in_pend.len != 0
+            || self.pt_out.len != 0
+            || !self.vision_in.is_empty()
+            || self.ring.len != 0
+            || self.transport_pending()
+        {
+            return;
+        }
+        self.vision = None;
+        self.flags |= F_VISION_GONE;
+    }
+
+    /// Read-side settle (`CCF1C` + `CFA4` + `CD064`).
+    fn direct_read_settle(&mut self) {
+        self.pt_out.reclaim();
+        self.in_pend.reclaim();
+        if self.vision_in.is_empty() {
+            self.vision_in = Vec::new();
+        }
+        self.maybe_free_stack();
+        self.free_vision();
+    }
+
+    /// Write-side settle (`CE2CC` + `CFA4` + `CD064`).
+    fn direct_write_settle(&mut self) {
+        if self.ring.len == 0 && !self.ring.b.is_empty() {
+            self.ring.b = Vec::new();
+            self.flags &= !F_DIRECT_CT;
+        }
+        self.maybe_free_stack();
+        self.free_vision();
+    }
+
+    /// `VLESS_STREAM_is_direct_read` — the read splice is live once the
+    /// latch is set or `CD0DC` holds; requires in_pend, pt_out and +88
+    /// fully drained before settling.
+    pub fn is_direct_read(&mut self) -> bool {
+        if self.flags & F_DIR_RD == 0 {
+            if self.in_pend.len != 0 || self.pt_out.len != 0 || !self.vision_in.is_empty() {
+                return false;
+            }
+            if !self.cd0dc() {
+                return false;
+            }
+            self.flags |= F_DIR_RD;
+        } else if self.in_pend.len != 0 || self.pt_out.len != 0 || !self.vision_in.is_empty() {
+            return false;
+        }
+        self.direct_read_settle();
+        true
+    }
+
+    /// `VLESS_STREAM_is_direct_write` — the write splice needs an empty
+    /// ring plus the vision direct-write latch (or the retired bit).
+    pub fn is_direct_write(&mut self) -> bool {
+        if self.flags & F_DIR_WR == 0 {
+            if self.ring.len != 0 {
+                return false;
+            }
+            let ok = self.flags & F_VISION_GONE != 0
+                || self.vision.as_ref().map_or(false, |v| v.is_direct_write());
+            if !ok {
+                return false;
+            }
+            self.flags |= F_DIR_WR;
+        } else if self.ring.len != 0 {
+            return false;
+        }
+        self.direct_write_settle();
+        true
     }
 
     /// `VLESS_STREAM_consume_plaintext` — advance +104 by `n`, then run
@@ -1019,6 +1327,62 @@ mod tests {
         assert_eq!(st.feed_network(&wire), wire.len() as i64);
         assert!(st.get_plaintext().is_err());
         assert_eq!(st.error(), (ERR_BAD_RSP as i32, 9));
+    }
+
+    /// Vision over enc: `enable_vision` after the flag setters, the
+    /// VLESS head still plain-in-tunnel, the body vision-framed inside
+    /// the tunnel; a server-side `Vision` unpads it, and a framed reply
+    /// comes back through the stream's unpadding arm.
+    #[test]
+    fn stream_vision_over_enc_roundtrip() {
+        let (srv_pub, srv_priv) = x25519_keypair();
+        let ctx = ctx_for("native", &srv_pub);
+        let flight = build_client_flight(&ctx, true, true).unwrap();
+        let client_seed = flight.seed;
+        let (swire, sw, sr, keymat, siv) = server_open_flight(&ctx, &flight, &[&srv_priv]);
+
+        let mut st = VlessStream::new();
+        st.set_client(true);
+        st.set_enable_xtls(true);
+        assert_eq!(st.enable_vision(UUID), 0);
+        st.set_vless_enable(true);
+        st.set_direct_ciphertext(true);
+        st.attach_engine(EncEngine::new(ctx.clone(), flight, true).unwrap());
+        // With vision attached `manual_drain` is off — the flight
+        // reaches the ring via handshake's wbio flush (CC9F8).
+        assert_eq!(st.handshake(), 0);
+        let fw = st.get_ciphertext().to_vec();
+        st.consume_ciphertext(fw.len());
+        assert_eq!(st.feed_network(&swire), swire.len() as i64);
+        assert!(st.is_enc_finished());
+
+        let head = request_head(&UUID, CMD_TCP, "example.com:443", 0).unwrap();
+        let mut srv = server_session(sw, sr, keymat, false, siv, client_seed);
+        assert_eq!(st.write_handshake(&head), head.len() as i64);
+        let wire = st.get_ciphertext().to_vec();
+        st.consume_ciphertext(wire.len());
+        assert_eq!(srv.feed(&wire).unwrap().concat(), head);
+
+        // Body → vision frame → enc records.
+        assert_eq!(st.write(b"vision-body"), 11);
+        let wire = st.get_ciphertext().to_vec();
+        st.consume_ciphertext(wire.len());
+        let frames = srv.feed(&wire).unwrap().concat();
+
+        let mut sv = Vision::new(UUID);
+        sv.set_client(true);
+        let (out, used) = sv.unpadding(&frames, usize::MAX).unwrap();
+        assert_eq!(used, frames.len());
+        assert_eq!(out, b"vision-body");
+
+        // Framed reply rides back through the stream's unpadding arm.
+        let (rsp_frame, _) = sv.padding(b"pong-vision", usize::MAX).unwrap();
+        let mut rsp = vec![0u8, 0u8];
+        rsp.extend_from_slice(&rsp_frame);
+        let wire = srv.encode_write(&rsp).unwrap();
+        assert_eq!(st.feed_network(&wire), wire.len() as i64);
+        let pt = st.get_plaintext().unwrap().to_vec();
+        assert_eq!(pt, b"pong-vision");
     }
 
     #[test]
