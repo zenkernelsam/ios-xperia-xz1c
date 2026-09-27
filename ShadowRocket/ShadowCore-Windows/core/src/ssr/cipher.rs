@@ -824,10 +824,32 @@ mod tests {
         }
     }
 
+    /// Every AEAD name the binary dispatches (ids 18-22, 35-47).
+    const AEAD_METHODS: &[&str] = &[
+        "aes-128-gcm",
+        "aes-192-gcm",
+        "aes-256-gcm",
+        "2022-blake3-aes-128-gcm",
+        "2022-blake3-aes-256-gcm",
+        "chacha20-ietf-poly1305",
+        "2022-blake3-chacha20-poly1305",
+        "chacha20-poly1305",
+        "xchacha20-ietf-poly1305",
+        "sodium-aes-256-gcm",
+        "aegis-128l",
+        "aegis-256",
+        "aez-384",
+        "lea-128-gcm",
+        "lea-192-gcm",
+        "lea-256-gcm",
+        "rabbit128-poly1305",
+        "deoxys-ii-256-128",
+    ];
+
     /// AEAD stream roundtrip incl. a record split mid-way.
     #[test]
     fn aead_tcp_roundtrip() {
-        for m in ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"] {
+        for m in AEAD_METHODS {
             let mut e = Encryptor::new(m, b"pw").unwrap();
             let mut d = Decryptor::new(m, b"pw").unwrap();
             let mut wire = e.encrypt(b"part-one").unwrap();
@@ -842,10 +864,12 @@ mod tests {
 
     #[test]
     fn aead_udp_roundtrip() {
-        let mut e = Encryptor::new("aes-128-gcm", b"pw").unwrap();
-        let mut d = Decryptor::new("aes-128-gcm", b"pw").unwrap();
-        let pkt = e.encrypt_udp(b"udp-payload").unwrap();
-        assert_eq!(d.decrypt_udp(&pkt).unwrap(), b"udp-payload");
+        for m in AEAD_METHODS {
+            let mut e = Encryptor::new(m, b"pw").unwrap();
+            let mut d = Decryptor::new(m, b"pw").unwrap();
+            let pkt = e.encrypt_udp(b"udp-payload").unwrap();
+            assert_eq!(d.decrypt_udp(&pkt).unwrap(), b"udp-payload", "{m}");
+        }
     }
 
     /// Method table: `2022-blake3-*` aliases remap onto their base ids.
