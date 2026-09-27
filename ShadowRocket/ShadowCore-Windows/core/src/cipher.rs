@@ -12,26 +12,41 @@
 
 /// Method ids, as observed in the binary's dispatch table.
 ///
-/// Ids 0x23/0x25/0x26 are the author's internal variants and keep their
-/// single-character names. Ids 0x21/0x22 are not in the observed table: the
-/// 128/192-bit AES variants are named by config, so they get free ids here.
+/// The ids are the `+112` method byte `sub_10010EA00` switches on; they equal
+/// the `off_1007E7A60` name-table indices. Ids 21/22/36 are the
+/// `2022-blake3-*` names the ctor (`sub_10017AC88`) remaps onto their base
+/// methods; the rows exist so `by_name` resolves the alias.
 pub mod method {
-    /// `aes-128-gcm`. Not an observed id - selected by name.
-    pub const AES_128_GCM: u8 = 0x21;
-    /// `aes-192-gcm`. Not an observed id - selected by name.
-    pub const AES_192_GCM: u8 = 0x22;
-    /// Internal variant "#".
-    pub const INTERNAL_HASH: u8 = 0x23;
-    /// Internal variant "%".
-    pub const INTERNAL_PERCENT: u8 = 0x25;
-    /// Internal variant "&".
-    pub const INTERNAL_AMP: u8 = 0x26;
-    /// `aes-256-gcm`, the id the binary switches on.
-    pub const AES_256_GCM: u8 = 0x27;
+    /// `none`: the identity transform.
+    pub const NONE: u8 = 0x00;
+    /// `aes-256-gcm` — id 18 (class 2 in the binary: EVP, not sodium).
+    pub const AES_256_GCM: u8 = 0x12;
+    /// `aes-192-gcm` — id 19.
+    pub const AES_192_GCM: u8 = 0x13;
+    /// `aes-128-gcm` — id 20.
+    pub const AES_128_GCM: u8 = 0x14;
+    /// `2022-blake3-aes-128-gcm` — id 21, remapped to `aes-128-gcm`.
+    pub const BLAKE3_AES_128_GCM: u8 = 0x15;
+    /// `2022-blake3-aes-256-gcm` — id 22, remapped to `aes-256-gcm`.
+    pub const BLAKE3_AES_256_GCM: u8 = 0x16;
+    /// `chacha20-ietf-poly1305` — id 35 (`case '#'` → `sub_100004484`,
+    /// libsodium `crypto_aead_chacha20poly1305_ietf_encrypt`).
+    pub const CHACHA20_IETF_POLY1305: u8 = 0x23;
+    /// `2022-blake3-chacha20-poly1305` — id 36, remapped to
     /// `chacha20-ietf-poly1305`.
-    pub const CHACHA20_POLY1305: u8 = 0x28;
-    /// Second id for the same cipher family.
-    pub const CHACHA20_POLY1305_ALT: u8 = 0x29;
+    pub const BLAKE3_CHACHA20_POLY1305: u8 = 0x24;
+    /// `chacha20-poly1305` — id 37 (`case '%'` → `sub_100004288`,
+    /// libsodium's original 8-byte-nonce variant).
+    pub const CHACHA20_POLY1305: u8 = 0x25;
+    /// `xchacha20-ietf-poly1305` — id 38 (`case '&'` → `sub_1000049B8`,
+    /// `crypto_core_hchacha20` + the IETF variant).
+    pub const XCHACHA20_IETF_POLY1305: u8 = 0x26;
+    /// `sodium-aes-256-gcm` — id 39 (`crypto_aead_aes256gcm_encrypt`).
+    pub const SODIUM_AES_256_GCM: u8 = 0x27;
+    /// `aegis-128l` — id 40 (`_aegis128l_soft_implementation`).
+    pub const AEGIS_128L: u8 = 0x28;
+    /// `aegis-256` — id 41 (`_aegis256_soft_implementation`).
+    pub const AEGIS_256: u8 = 0x29;
     /// `aez-384`.
     pub const AEZ_384: u8 = 0x2A;
     /// `lea-128-gcm`.
@@ -44,8 +59,6 @@ pub mod method {
     pub const RABBIT128_POLY1305: u8 = 0x2E;
     /// `deoxys-ii-256-128`.
     pub const DEOXYS_II_256: u8 = 0x2F;
-    /// Shadowsocks `none`: the identity transform.
-    pub const NONE: u8 = 0x00;
 }
 
 /// An authenticated cipher, one direction.
@@ -491,6 +504,259 @@ mod ring_aead {
     }
 }
 
+/// RustCrypto-backed rows for the methods `ring` does not carry:
+/// `aes-192-gcm` (no 192-bit alias in ring) and `xchacha20-ietf-poly1305`
+/// (a 24-byte nonce ring has no shape for). Same `aead`-crate surface the
+/// test oracle uses, so the two implementations cannot drift in behaviour
+/// the KATs would not catch.
+///
+/// `AeadInPlace` is deprecated in aead 0.6 in favour of `AeadInOut`, but it
+/// is the one whose detached calls work on a plain slice, which is what
+/// keeps the record path free of a second buffer.
+#[allow(deprecated)]
+mod rc {
+    use super::Aead;
+    use aes_gcm::aead::{AeadCore, AeadInPlace, Key, KeyInit, KeySizeUser, Nonce, Payload, Tag};
+
+    /// Any `aead`-crate cipher behind our trait surface.
+    pub struct Cipher<C> {
+        inner: C,
+        name: &'static str,
+        key_len: usize,
+        nonce_len: usize,
+        tag_len: usize,
+    }
+
+    impl<C> Cipher<C>
+    where
+        C: KeyInit + KeySizeUser + AeadCore + aes_gcm::aead::Aead + AeadInPlace + Send + Sync,
+    {
+        pub fn new(key: &[u8], name: &'static str) -> Result<Cipher<C>, String> {
+            let key_len = core::mem::size_of::<Key<C>>();
+            let inner = <C as KeyInit>::new_from_slice(key)
+                .map_err(|_| format!("{name} needs a {key_len}-byte key"))?;
+            Ok(Cipher {
+                inner,
+                name,
+                key_len,
+                nonce_len: core::mem::size_of::<Nonce<C>>(),
+                tag_len: core::mem::size_of::<Tag<C>>(),
+            })
+        }
+
+        fn nonce<'a>(&self, n: &'a [u8]) -> Result<&'a Nonce<C>, String> {
+            <&Nonce<C>>::try_from(n).map_err(|_| {
+                format!(
+                    "{} needs a {}-byte nonce, got {}",
+                    self.name,
+                    self.nonce_len,
+                    n.len()
+                )
+            })
+        }
+    }
+
+    impl<C> Aead for Cipher<C>
+    where
+        C: KeyInit + KeySizeUser + AeadCore + aes_gcm::aead::Aead + AeadInPlace + Send + Sync,
+    {
+        fn key_len(&self) -> usize {
+            self.key_len
+        }
+        fn nonce_len(&self) -> usize {
+            self.nonce_len
+        }
+        fn tag_len(&self) -> usize {
+            self.tag_len
+        }
+
+        fn seal_aad(&self, nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+            self.inner
+                .encrypt(
+                    self.nonce(nonce)?,
+                    Payload {
+                        msg: plaintext,
+                        aad,
+                    },
+                )
+                .map_err(|e| e.to_string())
+        }
+
+        #[allow(deprecated)]
+        fn seal_detached(
+            &self,
+            nonce: &[u8],
+            aad: &[u8],
+            buf: &mut [u8],
+            tag: &mut [u8],
+        ) -> Result<(), String> {
+            let out = self
+                .inner
+                .encrypt_in_place_detached(self.nonce(nonce)?, aad, buf)
+                .map_err(|e| e.to_string())?;
+            if tag.len() != out.len() {
+                return Err(format!(
+                    "{} produced a {}-byte tag, the caller reserved {}",
+                    self.name,
+                    out.len(),
+                    tag.len()
+                ));
+            }
+            tag.copy_from_slice(&out);
+            Ok(())
+        }
+
+        fn open_aad(
+            &self,
+            nonce: &[u8],
+            aad: &[u8],
+            ciphertext: &[u8],
+        ) -> Result<Option<Vec<u8>>, String> {
+            if ciphertext.len() < self.tag_len {
+                return Err("ciphertext is shorter than its tag".into());
+            }
+            match self.inner.decrypt(
+                self.nonce(nonce)?,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            ) {
+                Ok(plain) => Ok(Some(plain)),
+                // A tag mismatch is a normal outcome on a hostile link.
+                Err(_) => Ok(None),
+            }
+        }
+
+        #[allow(deprecated)]
+        fn open_detached(
+            &self,
+            nonce: &[u8],
+            aad: &[u8],
+            buf: &mut [u8],
+            tag: &[u8],
+        ) -> Result<bool, String> {
+            let t = <&Tag<C>>::try_from(tag)
+                .map_err(|_| format!("tag is {} bytes, expected {}", tag.len(), self.tag_len))?;
+            match self
+                .inner
+                .decrypt_in_place_detached(self.nonce(nonce)?, aad, buf, t)
+            {
+                Ok(()) => Ok(true),
+                Err(_) => Ok(false),
+            }
+        }
+    }
+}
+
+type Aes192Gcm = aes_gcm::AesGcm<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>;
+
+/// `chacha20-poly1305` — the original libsodium variant (`sub_100004288` →
+/// `sub_100004130`), not the IETF one: an 8-byte nonce, a 64-bit DJB counter,
+/// and a Poly1305 input of `ad ‖ le64(adlen) ‖ ct ‖ le64(ctlen)` with *no*
+/// 16-byte padding (padding via `unk_10055F000` appears only in the IETF
+/// helper `sub_1000042E4`).
+///
+/// The Poly1305 key is the first 32 bytes of the counter-0 keystream; the
+/// payload is XORed with the keystream from counter 1 on.
+struct ChaCha20Poly1305Orig {
+    key: [u8; 32],
+}
+
+impl ChaCha20Poly1305Orig {
+    fn new(key: &[u8]) -> Result<Self, String> {
+        Ok(ChaCha20Poly1305Orig {
+            key: key
+                .try_into()
+                .map_err(|_| "chacha20-poly1305 needs a 32-byte key".to_string())?,
+        })
+    }
+
+    fn cipher(&self, nonce: &[u8; 8]) -> chacha20::ChaCha20Legacy {
+        use cipher05::KeyIvInit;
+        chacha20::ChaCha20Legacy::new_from_slices(&self.key, nonce)
+            .expect("32-byte key, 8-byte nonce")
+    }
+
+    /// Poly1305 key material: `ChaCha20(key, ctr=0, nonce)` block 0.
+    fn mac(&self, nonce: &[u8; 8], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+        use cipher05::StreamCipher;
+        use poly1305::universal_hash::KeyInit as _;
+        let mut poly_key = [0u8; 64];
+        self.cipher(nonce).apply_keystream(&mut poly_key);
+        let mut input = Vec::with_capacity(aad.len() + ct.len() + 16);
+        input.extend_from_slice(aad);
+        input.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+        input.extend_from_slice(ct);
+        input.extend_from_slice(&(ct.len() as u64).to_le_bytes());
+        let key: &[u8; 32] = poly_key[..32].try_into().unwrap();
+        poly1305::Poly1305::new(key.into())
+            .compute_unpadded(&input)
+            .into()
+    }
+
+    fn seal_inner(&self, nonce: &[u8], aad: &[u8], pt: &[u8]) -> Result<Vec<u8>, String> {
+        let nonce: &[u8; 8] = nonce
+            .try_into()
+            .map_err(|_| "chacha20-poly1305 needs an 8-byte nonce".to_string())?;
+        use cipher05::{StreamCipher, StreamCipherSeek};
+        let mut ct = pt.to_vec();
+        let mut c = self.cipher(nonce);
+        c.seek(64u64);
+        c.apply_keystream(&mut ct);
+        let tag = self.mac(nonce, aad, &ct);
+        ct.extend_from_slice(&tag);
+        Ok(ct)
+    }
+
+    fn open_inner(&self, nonce: &[u8], aad: &[u8], data: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let nonce: &[u8; 8] = nonce
+            .try_into()
+            .map_err(|_| "chacha20-poly1305 needs an 8-byte nonce".to_string())?;
+        let Some(body) = data.len().checked_sub(16) else {
+            return Err("ciphertext is shorter than its tag".into());
+        };
+        let want = self.mac(nonce, aad, &data[..body]);
+        // Constant-time compare, like the binary's sodium_memcmp.
+        let mut diff = 0u8;
+        for (a, b) in want.iter().zip(data[body..].iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Ok(None);
+        }
+        use cipher05::{StreamCipher, StreamCipherSeek};
+        let mut pt = data[..body].to_vec();
+        let mut c = self.cipher(nonce);
+        c.seek(64u64);
+        c.apply_keystream(&mut pt);
+        Ok(Some(pt))
+    }
+}
+
+impl Aead for ChaCha20Poly1305Orig {
+    fn key_len(&self) -> usize {
+        32
+    }
+    fn nonce_len(&self) -> usize {
+        8
+    }
+    fn tag_len(&self) -> usize {
+        16
+    }
+    fn seal_aad(&self, nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        self.seal_inner(nonce, aad, plaintext)
+    }
+    fn open_aad(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.open_inner(nonce, aad, ciphertext)
+    }
+}
+
 fn plain_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
     Ok(Box::new(Plain))
 }
@@ -498,18 +764,25 @@ fn plain_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
 fn aes128gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
     ring_aead::aes128gcm_new(key)
 }
-fn aes192gcm_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
-    // `ring` has no AES-192-GCM, and the pure-Rust engine we moved away from is
-    // the only alternative in the tree, where the 192-bit alias is not exported
-    // either. Adding a second engine for one method would cost more than it
-    // buys, so this says what is missing instead of pretending to be a stub.
-    Err("aes-192-gcm is unavailable: the AES engine in use (ring) has no 192-bit GCM".into())
+fn aes192gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    // `ring` has no 192-bit alias; the binary's engine (libsodium's
+    // aes256gcm/EQP AES code) covers all three key sizes, so the RustCrypto
+    // engine fills this one gap.
+    Ok(Box::new(rc::Cipher::<Aes192Gcm>::new(key, "aes-192-gcm")?))
 }
 fn aes256gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
     ring_aead::aes256gcm_new(key)
 }
 fn chacha20_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
     ring_aead::chacha20_new(key)
+}
+fn chacha20_orig_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    Ok(Box::new(ChaCha20Poly1305Orig::new(key)?))
+}
+fn xchacha20_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    Ok(Box::new(
+        rc::Cipher::<chacha20poly1305::XChaCha20Poly1305>::new(key, "xchacha20-ietf-poly1305")?,
+    ))
 }
 
 /// Not wired to an implementation yet.
@@ -528,8 +801,11 @@ fn rabbit_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
 fn deoxys_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
     Ok(Box::new(crate::deoxys::DeoxysAead::new(key)?))
 }
-fn internal_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
-    pending("internal variant")
+fn aegis128l_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    pending("aegis-128l")
+}
+fn aegis256_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    pending("aegis-256")
 }
 
 /// Builds a cipher for a key. A row of the dispatch table.
@@ -544,22 +820,46 @@ pub type Row = (u8, &'static str, Ctor);
 /// Adding a cipher is one row here; nothing else in the core changes.
 pub static TABLE: &[Row] = &[
     (method::NONE, "none", plain_new),
-    (method::AES_128_GCM, "aes-128-gcm", aes128gcm_new),
-    (method::AES_192_GCM, "aes-192-gcm", aes192gcm_new),
     (method::AES_256_GCM, "aes-256-gcm", aes256gcm_new),
+    (method::AES_192_GCM, "aes-192-gcm", aes192gcm_new),
+    (method::AES_128_GCM, "aes-128-gcm", aes128gcm_new),
+    (
+        method::BLAKE3_AES_128_GCM,
+        "2022-blake3-aes-128-gcm",
+        aes128gcm_new,
+    ),
+    (
+        method::BLAKE3_AES_256_GCM,
+        "2022-blake3-aes-256-gcm",
+        aes256gcm_new,
+    ),
+    (
+        method::CHACHA20_IETF_POLY1305,
+        "chacha20-ietf-poly1305",
+        chacha20_new,
+    ),
+    (
+        method::BLAKE3_CHACHA20_POLY1305,
+        "2022-blake3-chacha20-poly1305",
+        chacha20_new,
+    ),
     (
         method::CHACHA20_POLY1305,
-        "chacha20-ietf-poly1305",
-        chacha20_new,
+        "chacha20-poly1305",
+        chacha20_orig_new,
     ),
     (
-        method::CHACHA20_POLY1305_ALT,
-        "chacha20-ietf-poly1305",
-        chacha20_new,
+        method::XCHACHA20_IETF_POLY1305,
+        "xchacha20-ietf-poly1305",
+        xchacha20_new,
     ),
-    (method::INTERNAL_HASH, "#", internal_new),
-    (method::INTERNAL_PERCENT, "%", internal_new),
-    (method::INTERNAL_AMP, "&", internal_new),
+    (
+        method::SODIUM_AES_256_GCM,
+        "sodium-aes-256-gcm",
+        aes256gcm_new,
+    ),
+    (method::AEGIS_128L, "aegis-128l", aegis128l_new),
+    (method::AEGIS_256, "aegis-256", aegis256_new),
     (method::AEZ_384, "aez-384", aez384_new),
     (method::LEA_128_GCM, "lea-128-gcm", lea_gcm_new),
     (method::LEA_192_GCM, "lea-192-gcm", lea_gcm_new),
@@ -574,10 +874,13 @@ pub static TABLE: &[Row] = &[
 /// asked of an instance. It is the Shadowsocks method table, nothing more.
 pub fn key_len_for(method: &str) -> Option<usize> {
     match method.to_ascii_lowercase().as_str() {
-        "aes-128-gcm" => Some(16),
+        "aes-128-gcm" | "2022-blake3-aes-128-gcm" | "aegis-128l" => Some(16),
         "aes-192-gcm" => Some(24),
-        "aes-256-gcm" => Some(32),
-        "chacha20-ietf-poly1305" | "chacha20-poly1305" => Some(32),
+        "aes-256-gcm" | "2022-blake3-aes-256-gcm" | "sodium-aes-256-gcm" | "aegis-256" => Some(32),
+        "chacha20-ietf-poly1305"
+        | "2022-blake3-chacha20-poly1305"
+        | "chacha20-poly1305"
+        | "xchacha20-ietf-poly1305" => Some(32),
         "aez-384" => Some(48),
         "lea-128-gcm" => Some(16),
         "lea-192-gcm" => Some(24),
@@ -1054,6 +1357,15 @@ mod tests {
             "fdd7b75b439e2ca5fe7acd347ad0644d",
         ),
         (
+            "AES-192-GCM",
+            "000102030405060708090a0b0c0d0e0f1011121314151617",
+            "000102030405060708090a0b",
+            "736861646f77636f72652d616164",
+            "736861646f77636f72652055312041454144206b6e6f776e2d616e7377657220766563746f720001feff",
+            "959143fff6ceaa61a256fcd7ce899d354fdb136056ce21d0523e054bbaf3537ca1119405752e0d0a0d58",
+            "71fceaf7bb4adc38c4c2ad8eba9bc77a",
+        ),
+        (
             "AES-256-GCM",
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
             "000102030405060708090a0b",
@@ -1070,6 +1382,53 @@ mod tests {
             "42",
             "cd",
             "ef026921b7ce399a29a891046781e873",
+        ),
+        (
+            "XCHACHA20-IETF-POLY1305",
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "000102030405060708090a0b0c0d0e0f1011121314151617",
+            "736861646f77636f72652d616164",
+            "736861646f77636f72652055312041454144206b6e6f776e2d616e7377657220766563746f720001feff",
+            "edaa6e1bffa5eec14121069bfa72e9ad0a0308ce93b96a85527b51c54ac887792863d5902e1509652b6a",
+            "40e32e9abb9240ae6708c07d10a7fc50",
+        ),
+        (
+            "XCHACHA20-IETF-POLY1305/empty",
+            "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+            "303132333435363738393a3b3c3d3e3f4041424344454647",
+            "",
+            "",
+            "",
+            "e62fc627f72eacc6f89bebbb108c97fa",
+        ),
+        // The original 8-byte-nonce variant: the generator's Go oracle
+        // reproduces libsodium's published vector, then emits these.
+        (
+            "CHACHA20-POLY1305",
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "5051525354555657",
+            "00070e151c232a31383f",
+            "00070e151c232a31383f",
+            "ca568187cc09887f6302",
+            "0d58eeb7033263ddaec27bb132745f22",
+        ),
+        (
+            "CHACHA20-POLY1305/empty",
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+            "5152535455565758",
+            "",
+            "",
+            "",
+            "7be143c5fd399fbb1e7154ea18a5e43f",
+        ),
+        (
+            "CHACHA20-POLY1305/114B",
+            "02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021",
+            "5253545556575859",
+            "00070e151c232a31383f464d",
+            "00070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb02091017",
+            "306e2b92c917eb82ac3478d0d14a176006390f8ba426c7b569507b5501e716c3dc51d76853099a2333da0628ee5be3511daaea717ac636b737a900889925e3f54d4cb62059fa96fc77dab1d31d96cca004567912f8f07b636191ba53d49f5b93966b244c5be08ad0746eee71099b875d9891",
+            "7fdcc571c506531cc5201103024f27a8",
         ),
     ];
 
@@ -1131,7 +1490,13 @@ mod tests {
     #[test]
     fn every_aead_refuses_a_tampered_record() {
         for (name, _, _, _, _, _, _) in KAT {
-            let key_len = if name.starts_with("AES-128") { 16 } else { 32 };
+            let key_len = if name.starts_with("AES-128") {
+                16
+            } else if name.starts_with("AES-192") {
+                24
+            } else {
+                32
+            };
             let cipher = kat_cipher(name, &vec![7u8; key_len]);
             let nonce = vec![1u8; cipher.nonce_len()];
             let sealed = cipher
@@ -1180,15 +1545,17 @@ mod tests {
 
     #[test]
     fn the_table_covers_every_id_the_binary_dispatches_on() {
-        // From the spec's id list: 0x23, 0x25..0x2F.
+        // The `+112` byte in `sub_10010EA00` switches on 0x23..=0x2F, and the
+        // AES-GCM ids 0x12..=0x16 take the EVP path before it. All of them are
+        // rows now; nothing in either range should be absent.
         let ids = [
-            0x23u8, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
+            0x12u8, 0x13, 0x14, 0x15, 0x16, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B,
+            0x2C, 0x2D, 0x2E, 0x2F,
         ];
         for id in ids {
             let (_, name, _) = row(id).unwrap_or_else(|| panic!("id 0x{id:02x} missing"));
             assert!(!name.is_empty());
         }
-        assert_eq!(row(0x24), None, "0x24 is not in the table");
         assert_eq!(row(0x30), None);
     }
 
@@ -1255,17 +1622,14 @@ mod tests {
             .expect("short key");
         assert!(e.contains("32-byte key"), "got: {e}");
         // A cipher with no implementation yet says so plainly.
-        let e = Dispatch::new(method::INTERNAL_HASH, &[0u8; 16])
+        let e = Dispatch::new(method::AEGIS_128L, &[0u8; 16])
             .err()
             .expect("pending cipher");
         assert!(e.contains("not implemented"), "got: {e}");
-        // AES-192 is a different case: it is a real SS method and the reason it
-        // is missing is upstream, so the message has to name that reason rather
-        // than read like a missing binding.
-        let e = Dispatch::new(method::AES_192_GCM, &[0u8; 24])
-            .err()
-            .expect("aes-192-gcm");
-        assert!(e.contains("no 192-bit GCM"), "got: {e}");
+        // aes-192-gcm is served by the RustCrypto engine, which means a
+        // 24-byte key must build and the wrong size must still be refused.
+        assert!(Dispatch::new(method::AES_192_GCM, &[0u8; 24]).is_ok());
+        assert!(Dispatch::new(method::AES_192_GCM, &[0u8; 16]).is_err());
     }
 
     /// A record that fails authentication must not consume a nonce.

@@ -584,7 +584,10 @@ mod tests {
             let adref: Vec<&[u8]> = advec.iter().map(Vec::as_slice).collect();
             let got = cipher.seal_vec(&nonce, &adref, &msg);
             assert_eq!(got, want, "seal mismatch mlen={}", msg.len());
-            assert_eq!(cipher.open_vec(&nonce, &adref, &got).as_deref(), Some(&msg[..]));
+            assert_eq!(
+                cipher.open_vec(&nonce, &adref, &got).as_deref(),
+                Some(&msg[..])
+            );
         }
     }
 
