@@ -1894,6 +1894,19 @@ else
   bad "vless-enc-chacha: Go peer did not start"; cat "$WORK/ve-chacha.log"
 fi
 
+# 0-RTT resumption: conn 1 harvests the peer's ticket, conn 2 resumes.
+VPORT=$(freeport)
+spawn "$BIN" -vless-enc native -vless-enc-aead aes "$VPORT" >"$WORK/ve-0rtt.log" 2>&1
+if wait_port "$VPORT"; then
+  VSPEC=$(grep -m1 'ENC_SPEC=' "$WORK/ve-0rtt.log" | cut -d= -f2- | sed 's/\.1rtt\./.0rtt./')
+  ENV_OVERRIDES=(SHADOWCORE_VLESSENC_INTEROP="127.0.0.1:$VPORT" \
+                 SHADOWCORE_VLESSENC_SPEC="$VSPEC" SHADOWCORE_VLESSENC_AEAD=aes)
+  run_ignored "vless-enc 0rtt resume vs independent Go peer" 1 \
+    vless_enc_0rtt_interop_with_go_peer
+else
+  bad "vless-enc-0rtt: Go peer did not start"; cat "$WORK/ve-0rtt.log"
+fi
+
 # Perf leg: 8 MiB pipelined through the record echo, byte-verified.
 VPORT=$(freeport)
 spawn "$BIN" -vless-enc native -vless-enc-aead aes "$VPORT" >"$WORK/ve-perf.log" 2>&1

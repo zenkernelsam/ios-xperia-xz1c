@@ -28,6 +28,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -123,12 +124,15 @@ func serveVlessEnc(port, auth, aeadName string) error {
 	if err != nil {
 		return err
 	}
+	// Server-side ticket cache: the 16B wire ticket → the 64 bytes of
+	// resumable keymat secrets (keymat[..64]) it maps to.
+	var tickets sync.Map
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			return err
 		}
-		go vlessEncConn(c, auth, aesHW, dk, xk)
+		go vlessEncConn(c, auth, aesHW, dk, xk, &tickets)
 	}
 }
 
@@ -141,14 +145,22 @@ func encReadFull(c net.Conn, buf []byte) error {
 
 // Fill exactly one more chunk, then hand off to the flight parser. The
 // flight is self-delimiting through its sealed length record.
-func vlessEncConn(c net.Conn, auth string, aesHW bool, dk *mlkem.DecapsulationKey768, xk *ecdh.PrivateKey) {
+func vlessEncConn(c net.Conn, auth string, aesHW bool, dk *mlkem.DecapsulationKey768, xk *ecdh.PrivateKey, tickets *sync.Map) {
 	defer c.Close()
-	if err := vlessEncServe(c, auth, aesHW, dk, xk); err != nil {
+	if err := vlessEncServe(c, auth, aesHW, dk, xk, tickets); err != nil {
 		fmt.Fprintf(os.Stderr, "[vless-enc] conn: %v\n", err)
 	}
 }
 
-func vlessEncServe(c net.Conn, auth string, aesHW bool, dk *mlkem.DecapsulationKey768, xk *ecdh.PrivateKey) error {
+// A fresh wire ticket: BE16 TTL ‖ 14 random bytes.
+func encNewTicket() [16]byte {
+	var t [16]byte
+	binary.BigEndian.PutUint16(t[:2], 3600)
+	rand.Read(t[2:])
+	return t
+}
+
+func vlessEncServe(c net.Conn, auth string, aesHW bool, dk *mlkem.DecapsulationKey768, xk *ecdh.PrivateKey, tickets *sync.Map) error {
 	masked := auth != "native"
 
 	// ---- client flight: [rand16][per-key material][sealed records][pad]
@@ -212,56 +224,103 @@ func vlessEncServe(c net.Conn, auth string, aesHW bool, dk *mlkem.DecapsulationK
 		return fmt.Errorf("flight len seal: %w", err)
 	}
 	blobLen := int(binary.BigEndian.Uint16(lpt[:2]))
-	clientBlob, err := one.open(nil, readN(c, blobLen))
-	if err != nil {
-		return fmt.Errorf("flight blob seal: %w", err)
-	}
-	if len(clientBlob) != 1216 {
-		return fmt.Errorf("client blob %d != 1216", len(clientBlob))
-	}
-	padPt, err := one.open(nil, readN(c, 18))
-	if err != nil {
-		return fmt.Errorf("flight padlen seal: %w", err)
-	}
-	if n := int(binary.BigEndian.Uint16(padPt[:2])); n > 0 {
-		if err := encReadFull(c, make([]byte, n)); err != nil {
-			return err
-		}
-	}
-
-	// ---- server flight: encaps to the client's sealed ek + fresh x25519
-	ek, err := mlkem.NewEncapsulationKey768(clientBlob[:1184])
-	if err != nil {
-		return fmt.Errorf("client ek: %w", err)
-	}
-	mlkemSS, ct := ek.Encapsulate()
-	x2, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return err
-	}
-	cliX, err := ecdh.X25519().NewPublicKey(clientBlob[1184:])
-	if err != nil {
-		return fmt.Errorf("client xpub: %w", err)
-	}
-	xSS, err := x2.ECDH(cliX)
-	if err != nil {
-		return fmt.Errorf("x25519 reply: %w", err)
-	}
-	sblob := append(append([]byte{}, ct...), x2.PublicKey().Bytes()...)
 
 	var keymat [96]byte
-	copy(keymat[0:32], mlkemSS)
-	copy(keymat[32:64], xSS)
-	copy(keymat[64:], lastSS[:])
+	var sw, sr *encAead
+	var wire []byte
+	var wiv, riv [16]byte // record-layer CTR ivs (random mode)
 
-	w1 := newEncAead(seed, lastSS[:], aesHW)
-	wire := w1.sealWith(&encMaxNonce, nil, sblob)
-	sw := newEncAead(sblob, keymat[:], aesHW)
-	sr := newEncAead(clientBlob, keymat[:], aesHW)
-	var ticket [16]byte
-	binary.BigEndian.PutUint16(ticket[:2], 3600)
-	wire = append(wire, sw.seal(nil, ticket[:])...)
-	wire = append(wire, sw.seal(nil, []byte{0, 0})...)
+	if blobLen == 32 {
+		// ---- 0-RTT resumed flight: [len32 seal][ticket16->32B seal]
+		ticketCT := readN(c, 32)
+		tpt, err := one.open(nil, ticketCT)
+		if err != nil {
+			return fmt.Errorf("ticket seal: %w", err)
+		}
+		if len(tpt) != 16 {
+			return fmt.Errorf("ticket pt %d != 16", len(tpt))
+		}
+		var t16 [16]byte
+		copy(t16[:], tpt)
+		v, ok := tickets.Load(t16)
+		if !ok {
+			return fmt.Errorf("unknown resumption ticket")
+		}
+		cached := v.([64]byte)
+		copy(keymat[:64], cached[:])
+		copy(keymat[64:], lastSS[:])
+		// Server read ctx = the 32-byte sealed ticket record, verbatim.
+		sr = newEncAead(ticketCT[:32], keymat[:], aesHW)
+		// Reply: 16B plaintext seed, then the raw-seal tail + records
+		// keyed on ctx = that seed.
+		var srvSeed [16]byte
+		rand.Read(srvSeed[:])
+		sw = newEncAead(srvSeed[:], keymat[:], aesHW)
+		wire = append(wire, srvSeed[:]...)
+		nt := encNewTicket()
+		var sec [64]byte
+		copy(sec[:], keymat[:64])
+		tickets.Store(nt, sec)
+		wire = append(wire, sw.seal(nil, nt[:])...)
+		wire = append(wire, sw.seal(nil, []byte{0, 0})...)
+		copy(wiv[:], srvSeed[:])
+		copy(riv[:], seed)
+	} else {
+		// ---- 1-RTT flight: [len][blob][padlen][pad]
+		clientBlob, err := one.open(nil, readN(c, blobLen))
+		if err != nil {
+			return fmt.Errorf("flight blob seal: %w", err)
+		}
+		if len(clientBlob) != 1216 {
+			return fmt.Errorf("client blob %d != 1216", len(clientBlob))
+		}
+		padPt, err := one.open(nil, readN(c, 18))
+		if err != nil {
+			return fmt.Errorf("flight padlen seal: %w", err)
+		}
+		if n := int(binary.BigEndian.Uint16(padPt[:2])); n > 0 {
+			if err := encReadFull(c, make([]byte, n)); err != nil {
+				return err
+			}
+		}
+
+		// Server flight: encaps to the client's sealed ek + fresh x25519.
+		ek, err := mlkem.NewEncapsulationKey768(clientBlob[:1184])
+		if err != nil {
+			return fmt.Errorf("client ek: %w", err)
+		}
+		mlkemSS, ct := ek.Encapsulate()
+		x2, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			return err
+		}
+		cliX, err := ecdh.X25519().NewPublicKey(clientBlob[1184:])
+		if err != nil {
+			return fmt.Errorf("client xpub: %w", err)
+		}
+		xSS, err := x2.ECDH(cliX)
+		if err != nil {
+			return fmt.Errorf("x25519 reply: %w", err)
+		}
+		sblob := append(append([]byte{}, ct...), x2.PublicKey().Bytes()...)
+
+		copy(keymat[0:32], mlkemSS)
+		copy(keymat[32:64], xSS)
+		copy(keymat[64:], lastSS[:])
+
+		w1 := newEncAead(seed, lastSS[:], aesHW)
+		wire = w1.sealWith(&encMaxNonce, nil, sblob)
+		sw = newEncAead(sblob, keymat[:], aesHW)
+		sr = newEncAead(clientBlob, keymat[:], aesHW)
+		nt := encNewTicket()
+		var sec [64]byte
+		copy(sec[:], keymat[:64])
+		tickets.Store(nt, sec)
+		wire = append(wire, sw.seal(nil, nt[:])...)
+		wire = append(wire, sw.seal(nil, []byte{0, 0})...)
+		copy(wiv[:], sblob[:16])
+		copy(riv[:], seed)
+	}
 	if _, err := c.Write(wire); err != nil {
 		return err
 	}
@@ -269,14 +328,10 @@ func vlessEncServe(c net.Conn, auth string, aesHW bool, dk *mlkem.DecapsulationK
 	// ---- record layer: read [hdr5][ct], echo pt back as records.
 	var writeStream, readStream cipher.Stream
 	if auth == "random" {
-		var wk, rk [32]byte
-		b3Derive([]byte("VLESS"), keymat[:], wk[:])
-		copy(rk[:], wk[:])
-		wb, _ := aes.NewCipher(wk[:])
-		rb, _ := aes.NewCipher(rk[:])
-		var wiv, riv [16]byte
-		copy(wiv[:], sblob[:16])
-		copy(riv[:], seed)
+		var k [32]byte
+		b3Derive([]byte("VLESS"), keymat[:], k[:])
+		wb, _ := aes.NewCipher(k[:])
+		rb, _ := aes.NewCipher(k[:])
 		writeStream = cipher.NewCTR(wb, wiv[:])
 		readStream = cipher.NewCTR(rb, riv[:])
 	}

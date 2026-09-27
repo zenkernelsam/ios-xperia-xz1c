@@ -2044,4 +2044,75 @@ mod interop_tests {
         assert_eq!(got, TOTAL);
         assert!(!bad, "echo payload diverged");
     }
+
+    /// Two-connection resumption leg: conn 1 runs the full 1-RTT flight
+    /// and harvests the peer's ticket + secrets; conn 2 presents the
+    /// resumed ticket flight and must get the seed/tail/echo path.
+    #[test]
+    #[ignore = "needs the Go peer: set SHADOWCORE_VLESSENC_INTEROP/SPEC (scripts/interop.sh does)"]
+    fn vless_enc_0rtt_interop_with_go_peer() {
+        let addr = std::env::var("SHADOWCORE_VLESSENC_INTEROP")
+            .expect("SHADOWCORE_VLESSENC_INTEROP=host:port");
+        let spec = std::env::var("SHADOWCORE_VLESSENC_SPEC")
+            .expect("SHADOWCORE_VLESSENC_SPEC=mlkem768x25519plus.<auth>.0rtt.<ek>.<xpub>");
+        let aes_hw = std::env::var("SHADOWCORE_VLESSENC_AEAD")
+            .map(|s| s == "aes")
+            .unwrap_or(true);
+
+        // ---- conn 1: no cached ticket -> the builder emits the full
+        // 1-RTT flight; the server flight returns a ticket + keymat.
+        let mut ctx = EncCtx::parse(&spec).unwrap().unwrap();
+        assert!(ctx.zero_rtt, "interop spec must carry .0rtt.");
+        let flight = build_client_flight(&ctx, aes_hw, true).unwrap();
+        assert!(flight.early_aead.is_none(), "uncached ctx is 1-RTT");
+        let mut tcp = TcpStream::connect(&addr).expect("connect 1");
+        tcp.write_all(&flight.bytes).unwrap();
+        tcp.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let hs = loop {
+            if let Some(hs) =
+                client_consume_server_flight(&ctx, &flight, aes_hw, &buf).expect("server flight 1")
+            {
+                break hs;
+            }
+            let mut b = [0u8; 4096];
+            let n = tcp.read(&mut b).expect("read flight 1");
+            assert!(n > 0);
+            buf.extend_from_slice(&b[..n]);
+        };
+        let (ticket, expiry) = hs.ticket.expect("peer issued no ticket");
+        ctx.ticket = Some(CachedTicket {
+            secrets: hs.keymat[..64].try_into().unwrap(),
+            ticket,
+            expiry_unix: expiry,
+        });
+        drop(tcp);
+
+        // ---- conn 2: the resumed flight, then seed + tail + echo.
+        let flight2 = build_client_flight(&ctx, aes_hw, true).unwrap();
+        assert!(
+            flight2.early_aead.is_some(),
+            "cached ctx must emit the ticket flight"
+        );
+        let mut tcp = TcpStream::connect(&addr).expect("connect 2");
+        tcp.write_all(&flight2.bytes).unwrap();
+        tcp.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .unwrap();
+        let mut sess = EncSession::from_0rtt_flight(flight2, &ctx, aes_hw).unwrap();
+
+        // Early data goes out immediately under the ticket-keyed aead.
+        const MSG: &[u8] = b"0rtt-early-echo";
+        tcp.write_all(&sess.encode_write(MSG).unwrap()).unwrap();
+        let mut got = Vec::new();
+        while got.len() < MSG.len() {
+            let mut b = [0u8; 4096];
+            let n = tcp.read(&mut b).expect("read 0rtt reply");
+            assert!(n > 0, "peer closed before the seed/tail/echo");
+            for pt in sess.feed(&b[..n]).expect("feed 0rtt") {
+                got.extend_from_slice(&pt);
+            }
+        }
+        assert_eq!(&got[..MSG.len()], MSG);
+    }
 }
