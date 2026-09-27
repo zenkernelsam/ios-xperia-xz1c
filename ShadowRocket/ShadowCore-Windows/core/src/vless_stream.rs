@@ -232,6 +232,23 @@ impl Ring {
             self.head = 0;
         }
     }
+    /// `get_ciphertext_sg`'s ring arm — the two-segment scatter view
+    /// `[head, head+min(len, cap-head))` + `[0, len-first)`. No
+    /// linearization: the caller consumes the wrap directly.
+    fn sg(&self) -> [&[u8]; 2] {
+        if self.len == 0 {
+            return [&[], &[]];
+        }
+        let first = (self.b.len() - self.head).min(self.len);
+        if first == self.len {
+            [&self.b[self.head..self.head + self.len], &[]]
+        } else {
+            [
+                &self.b[self.head..self.head + first],
+                &self.b[..self.len - first],
+            ]
+        }
+    }
 }
 
 // ------------------------------------------------------- the enc engine
@@ -1126,6 +1143,31 @@ impl VlessStream {
         &[]
     }
 
+    /// `VLESS_STREAM_get_ciphertext_sg` — the scatter view. With ring
+    /// bytes the wrap is returned as two segments (never linearized);
+    /// otherwise the manual-drain arm degrades to the single
+    /// `get_ciphertext` segment. `sg[0]` empty means no ciphertext.
+    pub fn get_ciphertext_sg(&mut self) -> [&[u8]; 2] {
+        if self.ring.len > 0 {
+            self.ring.sg()
+        } else if self.manual_drain() {
+            if let Some(e) = self.enc.as_mut() {
+                if !e.wbio.is_empty() {
+                    return [&e.wbio, &[]];
+                }
+            }
+            [&[], &[]]
+        } else {
+            [&[], &[]]
+        }
+    }
+
+    /// `VLESS_STREAM_get_plaintext_sg` — a one-segment wrapper over
+    /// `get_plaintext` (`n = 1` whenever plaintext exists).
+    pub fn get_plaintext_sg(&mut self) -> Result<[&[u8]; 2], i64> {
+        self.get_plaintext().map(|p| [p, &[][..]])
+    }
+
     /// `VLESS_STREAM_consume_ciphertext` — ring advance, or drop from
     /// the wbio in manual mode.
     pub fn consume_ciphertext(&mut self, n: usize) {
@@ -1507,5 +1549,61 @@ mod tests {
         st.handshake();
         assert!(st.get_ciphertext().is_empty());
         assert!(!acc.lock().unwrap().is_empty(), "sink saw the flight");
+    }
+
+    /// `get_ciphertext_sg` — the wrap comes out as two segments with no
+    /// linearizing copy; `get_plaintext_sg` is the one-segment wrapper.
+    #[test]
+    fn stream_ciphertext_sg_exposes_the_wrap() {
+        let mut st = VlessStream::new();
+        // Grow the ring to its 4KiB grain, then drain into the middle
+        // so the next push wraps the tail around the front.
+        st.ring.push(&[0xAA; 3000]).unwrap();
+        st.ring.advance(2000); // head=2000, len=1000, cap=4096
+        st.ring.push(&[0xBB; 3000]).unwrap(); // wraps: no grow (4000<=4096)
+        assert_eq!(st.ring.len, 4000);
+
+        let sg = st.get_ciphertext_sg();
+        assert_eq!(sg[0].len(), 2096, "head..cap segment");
+        assert_eq!(sg[1].len(), 1904, "wrapped tail segment");
+        let mut flat = sg[0].to_vec();
+        flat.extend_from_slice(sg[1]);
+        assert!(flat[..1000].iter().all(|&b| b == 0xAA));
+        assert!(flat[1000..].iter().all(|&b| b == 0xBB));
+
+        // A non-wrapped ring is one segment.
+        st.consume_ciphertext(4000);
+        st.ring.push(&[0xCC; 64]).unwrap();
+        let sg = st.get_ciphertext_sg();
+        assert_eq!(sg[0].len(), 64);
+        assert!(sg[1].is_empty());
+        assert!(sg[0].iter().all(|&b| b == 0xCC));
+        st.consume_ciphertext(64);
+        assert!(st.get_ciphertext_sg()[0].is_empty());
+    }
+
+    /// `get_plaintext_sg` mirrors `get_plaintext` as a 1-element sg.
+    #[test]
+    fn stream_plaintext_sg_is_one_segment() {
+        let (srv_pub, srv_priv) = x25519_keypair();
+        let ctx = ctx_for("native", &srv_pub);
+        let flight = build_client_flight(&ctx, true, true).unwrap();
+        let client_seed = flight.seed;
+        let (swire, sw, sr, km, siv) = server_open_flight(&ctx, &flight, &[&srv_priv]);
+        let mut st = VlessStream::new();
+        st.set_vless_enable(true);
+        st.attach_engine(EncEngine::new(ctx, flight, true).unwrap());
+        st.handshake();
+        let fw = st.get_ciphertext().to_vec();
+        st.consume_ciphertext(fw.len());
+        st.feed_network(&swire);
+        // Server → client plaintext through the session mirror. The
+        // response head is `[ver=0][addons_len=0]` + body.
+        let mut srv = server_session(sw, sr, km, false, siv, client_seed);
+        let wire = srv.encode_write(&[0, 0, b'p', b'o', b'n', b'g']).unwrap();
+        assert_eq!(st.feed_network(&wire), wire.len() as i64);
+        let sg = st.get_plaintext_sg().unwrap();
+        assert!(!sg[0].is_empty() && sg[1].is_empty());
+        assert_eq!(sg[0], b"pong");
     }
 }
