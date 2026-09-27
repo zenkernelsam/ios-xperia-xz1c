@@ -262,6 +262,11 @@ impl EncAead {
         })
     }
 
+    /// `vless_enc_aead_is_max_nonce`: nonce counter at all-0xFF.
+    pub fn at_max_nonce(&self) -> bool {
+        self.nonce == MAX_NONCE
+    }
+
     /// `vless_enc_aead_increase_nonce`: byte 11 first, carry left.
     fn bump(&mut self) {
         for i in (0..12).rev() {
@@ -1027,7 +1032,7 @@ pub fn client_consume_server_flight(
     if buf.len() < BLOB_CT {
         return Ok(None);
     }
-    let mut one_shot = EncAead::new(&flight.seed, &flight.last_secret, aes_hardware)?;
+    let one_shot = EncAead::new(&flight.seed, &flight.last_secret, aes_hardware)?;
     let pt = one_shot
         .open_with(&MAX_NONCE, &[], &buf[..BLOB_CT])
         .map_err(|e| format!("server flight open: {e}"))?
@@ -1228,5 +1233,362 @@ mod handshake_tests {
         let reply = srv_w.seal(&[], b"pong").unwrap();
         let mut hs_r = hs.read_aead;
         assert_eq!(hs_r.open(&[], &reply).unwrap().unwrap(), b"pong");
+    }
+}
+
+/// Post-handshake record I/O — `VLESS_ENC_write`/`get_read_contents` for
+/// `a1+32 == 2` (established). Records are `[hdr5][sealed pt]` where the
+/// header length field counts `pt + 16`, the header itself is the AEAD's
+/// AAD, and in `random` mode the header (only) is CTR-masked with a
+/// persistent stream. A nonce that reaches MAX rotates the AEAD to a key
+/// derived from the raw wire bytes of the record that exhausted it.
+pub struct EncSession {
+    write_aead: EncAead,
+    read_aead: EncAead,
+    keymat: [u8; 96],
+    aes_hardware: bool,
+    write_ctr: Option<CtrMask>,
+    read_ctr: Option<CtrMask>,
+    hdr: [u8; 5],
+    hdr_have: usize,
+    expect: i64,
+    ct: Vec<u8>,
+    pending: Vec<u8>,
+    /// 0-RTT only: the 16-byte server seed prefix still unread (a1+1008).
+    seed_left: usize,
+    seed: [u8; 16],
+    /// a1+1040 — one header-decode failure already cleared the ticket.
+    alert_once: bool,
+    /// a1+944 — plaintext drained or stream EOF flag.
+    done: bool,
+}
+
+const REC_CHUNK: usize = 0x2000;
+
+impl EncSession {
+    /// From the completed server handshake (1-RTT path).
+    pub fn from_handshake(hs: ServerHandshake, aes_hardware: bool) -> Self {
+        EncSession {
+            write_aead: hs.write_aead,
+            read_aead: hs.read_aead,
+            keymat: hs.keymat,
+            aes_hardware,
+            write_ctr: hs.write_ctr,
+            read_ctr: hs.read_ctr,
+            hdr: [0; 5],
+            hdr_have: 0,
+            expect: -1,
+            ct: Vec::new(),
+            pending: Vec::new(),
+            seed_left: 0,
+            seed: [0; 16],
+            alert_once: false,
+            done: false,
+        }
+    }
+
+    /// `VLESS_ENC_write` (connected arm): chunks `pt` into ≤8192-byte
+    /// records and returns the wire bytes. Header = `17 03 03 ‖ BE16(pt+16)`,
+    /// CTR-masked when `a1+848` is armed (random mode).
+    pub fn encode_write(&mut self, pt: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(pt.len() + pt.len() / REC_CHUNK * 21 + 21);
+        let mut off = 0;
+        while off < pt.len() {
+            let n = (pt.len() - off).min(REC_CHUNK);
+            let mut hdr = encode_header((n + 16) as u16);
+            let rotate = self.write_aead.at_max_nonce();
+            let mut rec = Vec::with_capacity(5 + n + 16);
+            rec.extend_from_slice(&hdr);
+            rec.extend_from_slice(&self.write_aead.seal(&hdr, &pt[off..off + n])?);
+            if rotate {
+                self.write_aead = EncAead::new(&rec, &self.keymat, self.aes_hardware)?;
+            }
+            if let Some(c) = self.write_ctr.as_mut() {
+                c.xor(&mut rec[..5]);
+            }
+            let _ = &mut hdr;
+            out.extend_from_slice(&rec);
+            off += n;
+        }
+        Ok(out)
+    }
+
+    /// `VLESS_ENC_get_read_contents`/`consume_read_contents`: feed network
+    /// bytes, emit decrypted record plaintexts. `Err(code)` mirrors the
+    /// binary's `a1+36` error codes (-2 short read handled by caller
+    /// looping, -8 tag, -10/-11 header).
+    pub fn feed(&mut self, mut input: &[u8]) -> Result<Vec<Vec<u8>>, i32> {
+        let mut out = Vec::new();
+        // 0-RTT: the server's 16-byte seed prefix arrives unmasked before
+        // any record; the read AEAD/CTR are then built from it.
+        if self.seed_left > 0 {
+            let take = self.seed_left.min(input.len());
+            self.seed[16 - self.seed_left..16 - self.seed_left + take]
+                .copy_from_slice(&input[..take]);
+            self.seed_left -= take;
+            input = &input[take..];
+            if self.seed_left > 0 {
+                return Ok(out);
+            }
+            // a1+224 = aead_new(ctx=seed16, data=keymat); re-arm read ctr
+            // with iv = seed when random mode is live.
+            self.read_aead =
+                EncAead::new(&self.seed, &self.keymat, self.aes_hardware).map_err(|_| -9i32)?;
+            if self.read_ctr.is_some() {
+                self.read_ctr = Some(CtrMask::new(&self.keymat, &self.seed));
+            }
+        }
+        loop {
+            if self.expect == -1 {
+                while self.hdr_have < 5 {
+                    if input.is_empty() {
+                        return Ok(out);
+                    }
+                    self.hdr[self.hdr_have] = input[0];
+                    self.hdr_have += 1;
+                    input = &input[1..];
+                }
+                let mut hdr = self.hdr;
+                if let Some(c) = self.read_ctr.as_mut() {
+                    c.xor(&mut hdr);
+                }
+                // a1+1016 holds the decoded header from here on — the
+                // AEAD's AAD and the rotation ctx use it, not the wire bytes.
+                self.hdr = hdr;
+                let len = match decode_header(&hdr) {
+                    Some(l) => l,
+                    None => {
+                        // a1+1040: first failure also drops the cached ticket.
+                        let code = if self.alert_once { -10 } else { -11 };
+                        self.alert_once = true;
+                        return Err(code);
+                    }
+                };
+                self.expect = len as i64;
+                self.ct.clear();
+                if len == 0 {
+                    return Err(-8);
+                }
+            }
+            let need = self.expect as usize - self.ct.len();
+            if need > 0 {
+                let take = need.min(input.len());
+                self.ct.extend_from_slice(&input[..take]);
+                input = &input[take..];
+                if self.ct.len() < self.expect as usize {
+                    return Ok(out);
+                }
+            }
+            // Full record in self.ct (len = pt+16, pt >= 0).
+            if self.expect < 16 {
+                return Err(-8);
+            }
+            let rotate = self.read_aead.at_max_nonce();
+            let mut wire = Vec::with_capacity(5 + self.ct.len());
+            wire.extend_from_slice(&self.hdr);
+            wire.extend_from_slice(&self.ct);
+            let pt = self
+                .read_aead
+                .open(&self.hdr, &self.ct)
+                .map_err(|_| -8i32)?
+                .ok_or(-8i32)?;
+            if rotate {
+                self.read_aead =
+                    EncAead::new(&wire, &self.keymat, self.aes_hardware).map_err(|_| -9i32)?;
+            }
+            self.expect = -1;
+            self.hdr_have = 0;
+            self.pending.extend_from_slice(&pt);
+            out.push(pt);
+        }
+    }
+
+    /// Arm the 0-RTT read-side seed prefix (a1+1008 wants 16 bytes first).
+    pub fn expect_zero_rtt_seed(&mut self) {
+        self.seed_left = 16;
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    const B64T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    fn b64_key(raw: &[u8]) -> String {
+        let mut out = String::new();
+        let mut acc = 0u32;
+        let mut bits = 0;
+        for &b in raw {
+            acc = (acc << 8) | b as u32;
+            bits += 8;
+            while bits >= 6 {
+                bits -= 6;
+                out.push(B64T[(acc >> bits) as usize & 63] as char);
+            }
+        }
+        if bits > 0 {
+            out.push(B64T[((acc << (6 - bits)) & 63) as usize] as char);
+        }
+        out
+    }
+
+    /// Server-side mirror of VLESS_ENC_connect: parses the client flight
+    /// against the server's private statics, produces the server wire
+    /// flight, and returns (server_write_aead, server_read_aead, keymat).
+    /// `srv_kms` pairs each spec key: (ek?, dk) or (pub, priv) bytes.
+    fn server_open_flight(
+        ctx: &EncCtx,
+        flight: &ClientFlight,
+        srv_secrets: &[&[u8]],
+    ) -> (Vec<u8>, EncAead, EncAead, [u8; 96], [u8; 16]) {
+        let seed: &[u8; 16] = flight.bytes[..16].try_into().unwrap();
+        let mut off = 16;
+        let mut last_ss = [0u8; 32];
+        let mut prev: Option<[u8; 32]> = None;
+        let n = ctx.keys.len();
+        for (i, key) in ctx.keys.iter().enumerate() {
+            let mlen = if key.is_mlkem { 1088 } else { 32 };
+            let mut material = flight.bytes[off..off + mlen].to_vec();
+            if ctx.auth != Auth::Native {
+                CtrMask::new(&key.data, seed).xor(&mut material);
+            }
+            if let Some(p) = prev {
+                CtrMask::new(&p, seed).xor(&mut material[..32]);
+            }
+            let ss = if key.is_mlkem {
+                mlkem768_decaps(srv_secrets[i], &material).unwrap()
+            } else {
+                let priv_: &[u8; 32] = srv_secrets[i].try_into().unwrap();
+                x25519(priv_, &material.try_into().unwrap()).unwrap()
+            };
+            if i + 1 < n {
+                prev = Some(ss);
+            }
+            last_ss = ss;
+            off += mlen + if i + 1 < n { 32 } else { 0 };
+        }
+        // Open the client's sealed keypair blob.
+        let mut one = EncAead::new(seed, &last_ss, true).unwrap();
+        let lpt = one
+            .open(&[], &flight.bytes[off..off + 18])
+            .unwrap()
+            .unwrap();
+        let blob_len = u16::from_be_bytes([lpt[0], lpt[1]]) as usize;
+        off += 18;
+        let blob_pt = one
+            .open(&[], &flight.bytes[off..off + blob_len])
+            .unwrap()
+            .unwrap();
+        off += blob_len;
+        let _padlen = one
+            .open(&[], &flight.bytes[off..off + 18])
+            .unwrap()
+            .unwrap();
+
+        // Answer: encaps to the sealed client ek, fresh x25519 reply pair.
+        let (ct, mlkem_ss) = mlkem768_encaps(&blob_pt[..1184]).unwrap();
+        let (s2_pub, s2_priv) = x25519_keypair();
+        let x_ss = x25519(&s2_priv, blob_pt[1184..].try_into().unwrap()).unwrap();
+        let mut sblob = ct.to_vec();
+        sblob.extend_from_slice(&s2_pub);
+
+        let mut keymat = [0u8; 96];
+        keymat[..32].copy_from_slice(&mlkem_ss);
+        keymat[32..64].copy_from_slice(&x_ss);
+        keymat[64..].copy_from_slice(&last_ss);
+
+        let w1 = EncAead::new(seed, &last_ss, true).unwrap();
+        let mut wire = w1.seal_with(&MAX_NONCE, &[], &sblob).unwrap();
+        let mut sw = EncAead::new(&sblob, &keymat, true).unwrap();
+        let sr = EncAead::new(&blob_pt, &keymat, true).unwrap();
+        let mut ticket = [0u8; 32];
+        ticket[..2].copy_from_slice(&3600u16.to_be_bytes());
+        wire.extend_from_slice(&sw.seal(&[], &ticket).unwrap());
+        wire.extend_from_slice(&sw.seal(&[], &encode_length(0)).unwrap());
+        let siv: [u8; 16] = sblob[..16].try_into().unwrap();
+        (wire, sw, sr, keymat, siv)
+    }
+
+    fn roundtrip_session(auth: &str) {
+        // Server statics: one x25519 key in the spec.
+        let (srv_pub, srv_priv) = x25519_keypair();
+        let ctx = EncCtx::parse(&format!(
+            "mlkem768x25519plus.{}.1rtt.{}",
+            auth,
+            b64_key(&srv_pub)
+        ))
+        .unwrap()
+        .unwrap();
+        let flight = build_client_flight(&ctx, true, true).unwrap();
+        let (swire, sw, sr, keymat, siv) =
+            server_open_flight(&ctx, &flight, &[&srv_priv]);
+
+        let hs = client_consume_server_flight(&ctx, &flight, true, &swire)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hs.keymat, keymat);
+        let mut client = EncSession::from_handshake(hs, true);
+
+        // Server session: write ctx = server blob, read ctx = client blob.
+        let mut server = EncSession {
+            write_aead: sw,
+            read_aead: sr,
+            keymat,
+            aes_hardware: true,
+            write_ctr: if ctx.auth == Auth::Random {
+                Some(CtrMask::new(&keymat, &siv))
+            } else {
+                None
+            },
+            read_ctr: if ctx.auth == Auth::Random {
+                Some(CtrMask::new(&keymat, &flight.seed))
+            } else {
+                None
+            },
+            hdr: [0; 5],
+            hdr_have: 0,
+            expect: -1,
+            ct: Vec::new(),
+            pending: Vec::new(),
+            seed_left: 0,
+            seed: [0; 16],
+            alert_once: false,
+            done: false,
+        };
+        // client → server
+        let m = b"post-handshake application data, chunked under 8KiB";
+        let wire = client.encode_write(m).unwrap();
+        let got = server.feed(&wire).unwrap();
+        assert_eq!(got, vec![m.to_vec()]);
+
+        // large transfer → multiple records
+        let big: Vec<u8> = (0..20000).map(|i| (i % 251) as u8).collect();
+        let wire = client.encode_write(&big).unwrap();
+        let got = server.feed(&wire).unwrap();
+        assert_eq!(got.concat(), big);
+
+        // server → client
+        let wire = server.encode_write(b"reply payload").unwrap();
+        let got = client.feed(&wire).unwrap();
+        assert_eq!(got, vec![b"reply payload".to_vec()]);
+    }
+
+    #[test]
+    fn session_loopback_native() {
+        roundtrip_session("native");
+    }
+
+    #[test]
+    fn session_loopback_xorpub() {
+        roundtrip_session("xorpub");
+    }
+
+    #[test]
+    fn session_loopback_random() {
+        roundtrip_session("random");
     }
 }
