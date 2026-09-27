@@ -11,6 +11,7 @@
 mod backend;
 mod buf;
 mod chain_proxy;
+mod aez;
 mod cipher;
 mod config;
 mod control;

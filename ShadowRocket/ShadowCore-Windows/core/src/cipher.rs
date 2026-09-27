@@ -516,8 +516,8 @@ fn chacha20_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
 fn pending(name: &'static str) -> Result<Box<dyn Aead>, String> {
     Err(format!("cipher {name} is not implemented yet"))
 }
-fn aez384_new(_key: &[u8]) -> Result<Box<dyn Aead>, String> {
-    pending("aez-384")
+fn aez384_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
+    Ok(Box::new(crate::aez::Aez384::new(key)?))
 }
 fn lea_gcm_new(key: &[u8]) -> Result<Box<dyn Aead>, String> {
     crate::lea::new(key)
@@ -1255,7 +1255,7 @@ mod tests {
             .expect("short key");
         assert!(e.contains("32-byte key"), "got: {e}");
         // A cipher with no implementation yet says so plainly.
-        let e = Dispatch::new(method::AEZ_384, &[0u8; 48])
+        let e = Dispatch::new(method::INTERNAL_HASH, &[0u8; 16])
             .err()
             .expect("pending cipher");
         assert!(e.contains("not implemented"), "got: {e}");

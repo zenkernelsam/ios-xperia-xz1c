@@ -36,7 +36,8 @@ fn xt(x: u8) -> u8 {
     (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 }
 }
 
-fn aes_round(s: &mut [u8; 16]) {
+/// SubBytes+ShiftRows+MixColumns, no key add (also used by aez.rs).
+pub(crate) fn aes_round(s: &mut [u8; 16]) {
     let mut t = [0u8; 16];
     for i in 0..16 {
         t[i] = SBOX[s[4 * ((i / 4 + i % 4) % 4) + (i % 4)] as usize];
