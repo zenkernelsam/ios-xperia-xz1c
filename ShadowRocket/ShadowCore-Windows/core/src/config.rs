@@ -76,6 +76,22 @@ pub struct TunConfig {
     /// packet is consumed the way `routeAvailable == false` consumes it.
     #[serde(default)]
     pub tailscale_enabled: bool,
+    /// `group.com.liguangming.UDPSocketRelayEnabled` — the app-group UDP relay
+    /// toggle `setupOptions` reads, off unless set. Off, a post-demux datagram
+    /// goes straight to the direct relay with no rule consult; on, the
+    /// `prepareRelayPacket:` path matches rules and can ride a proxy channel.
+    #[serde(default)]
+    pub udp_relay: bool,
+    /// `group.com.liguangming.UDPSocketMaxClients` — the app-group cap on live
+    /// relay sockets; unset reads 0, which is over-cap from the first insert,
+    /// so `closeAnySockets` sweeps each fresh socket after its first write.
+    #[serde(default)]
+    pub udp_max_clients: u64,
+    /// `group.com.liguangming.UDPSocketActiveTimeout` — the app-group idle
+    /// bound; unset reads 0 which `activeTimeout` reports as 300s, a set
+    /// value clamps at three seconds.
+    #[serde(default)]
+    pub udp_timeout: u64,
 }
 
 fn default_prefix() -> u8 {
@@ -440,6 +456,9 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     block_quic: false,
                     side_store_compat: false,
                     tailscale_enabled: false,
+                    udp_relay: false,
+                    udp_max_clients: 0,
+                    udp_timeout: 0,
                     hijack_dns: crate::udp::HijackDns::default(),
                 });
                 tun.address = address;
@@ -524,6 +543,32 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "tailscale_enabled needs a tun= line first".to_string())?;
                 tun.tailscale_enabled = v.trim() == "true";
+                cfg.tun = Some(tun);
+            }
+            // `udp-relay` — `group.com.liguangming.UDPSocketRelayEnabled`; on,
+            // a datagram takes the rule-consult relay path, off it only ever
+            // reaches the direct relay.
+            "udp_relay" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "udp_relay needs a tun= line first".to_string())?;
+                tun.udp_relay = v.trim() == "true";
+                cfg.tun = Some(tun);
+            }
+            // `udp-max-clients` / `udp-timeout` — the `UDPSocketMaxClients` /
+            // `UDPSocketActiveTimeout` app-group integers; unset stays 0.
+            "udp_max_clients" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "udp_max_clients needs a tun= line first".to_string())?;
+                tun.udp_max_clients = v.trim().parse().unwrap_or(0);
+                cfg.tun = Some(tun);
+            }
+            "udp_timeout" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "udp_timeout needs a tun= line first".to_string())?;
+                tun.udp_timeout = v.trim().parse().unwrap_or(0);
                 cfg.tun = Some(tun);
             }
             "disable_stun" => {

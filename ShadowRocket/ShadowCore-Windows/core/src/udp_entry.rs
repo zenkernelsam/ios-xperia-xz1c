@@ -32,7 +32,7 @@ use crate::udp_packet;
 use crate::udp_relay::Relay;
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -149,9 +149,10 @@ pub struct Entry {
     /// `UDPSocketMaxClients` — the cap `sendPacket:host:ip:port:sport:server:
     /// quicMatched:` enforces after a socket inserts: over it, `closeAnySockets`
     /// walks the table oldest-first and silently closes the first fifteen plus
-    /// anything idle for three seconds. Zero keeps the table unbounded — the
-    /// binary's deployment always registers a real default; a literal zero
-    /// there would evict on every open, which cannot be the intent.
+    /// anything idle for three seconds. Zero is `integerForKey:`'s answer for
+    /// an unset key, and `count > 0` still runs the clean — the binary evicts
+    /// a fresh socket right after its first payload when nothing provisioned
+    /// a cap, which is what a literal zero is held to here.
     max_clients: usize,
     /// The idle bound the proxy-flow table reaps against — the same
     /// `activeTimeout` `Sessions`/`Relay` were built with, kept here so a
@@ -313,7 +314,10 @@ impl Entry {
         self.relay.len()
     }
 
-    /// `UDPSocketMaxClients` — see the field. Zero leaves the table unbounded.
+    /// `UDPSocketMaxClients` — see the field. Zero is the app's unset value:
+    /// `count > 0` makes every fresh socket over-cap, so the clean reaps it
+    /// right after its first write. Nothing is "unbounded" — there is simply
+    /// no setting that disables the sweep.
     pub fn set_max_clients(&mut self, max_clients: usize) {
         self.max_clients = max_clients;
     }
@@ -330,11 +334,12 @@ impl Entry {
     /// `closeAnySockets` — the cap enforcement after a socket inserts. Keys are
     /// sorted oldest-activity-first; the first fifteen of them and every flow
     /// idle for more than three seconds are closed with `timeout:0`, which is
-    /// silent — no ICMP goes back for an eviction.
+    /// silent — no ICMP goes back for an eviction. `maxClients` reads 0 when
+    /// the app-group key is unset, and `count > 0` still runs the clean: a
+    /// fresh socket is closed right after its first payload is written, which
+    /// is the original's send-then-clean order — the clean dispatches async
+    /// while `writePayload:` has already run.
     fn evict_over_cap(&mut self) {
-        if self.max_clients == 0 {
-            return;
-        }
         if self.relay.len() + self.proxy_flows.len() <= self.max_clients {
             return;
         }
@@ -457,6 +462,16 @@ impl Entry {
             // `send_via_backend` will not re-dial, so the backend argument
             // is unused there.
             self.send_via_backend(None, dest, payload, packet, reply, false);
+            return;
+        }
+        if !self.gates.udp_relay {
+            // `handlePacket:` with `relayEnabled` off — `sendPacket:host:ip:`
+            // for a literal, `sendPacket:domain:port:sport:options:36` for a
+            // name: straight to the direct relay with no rule consult, no
+            // reject cache, and no proxy channel. A name that resolves to
+            // nothing is only logged, the way the lookup block's
+            // "udp tunnel domain error" arm drops the datagram silently.
+            self.direct_tail(dest, packet, payload, reply, false);
             return;
         }
         if self.rejects.contains(&key, self.now()) {
@@ -591,7 +606,26 @@ impl Entry {
                 }
             }
         }
-        let at = match self.address_for(&dest) {
+        // `sendPacket:domain:port:sport:` — the three-argument wrapper the
+        // consult tail calls, which is the options-37 lookup: the same
+        // route-aware direct pools plus `force_renew`.
+        self.direct_tail(dest, packet, payload, reply, true);
+    }
+
+    /// `sendPacket:host:ip:port:sport:` / `sendPacket:domain:port:sport:` — the
+    /// send tail every `handlePacket:` arm converges on: resolve what needs
+    /// resolving, then write onto the shared socket table. `force_renew` is
+    /// the lookup options' `0x01` bit — off for the `handlePacket:` arm's
+    /// options-36 send, on for the consult tail's options-37 one.
+    fn direct_tail(
+        &mut self,
+        dest: Destination,
+        packet: &[u8],
+        payload: &[u8],
+        reply: Reply,
+        force_renew: bool,
+    ) {
+        let at = match self.address_for(&dest, force_renew) {
             Ok(at) => at,
             Err(e) => {
                 self.refuse(e);
@@ -695,9 +729,6 @@ impl Entry {
                             quic_matched: quic,
                         },
                     );
-                    // The cap check runs the moment a socket is inserted,
-                    // same as `sendPacket:host:ip:port:sport:server:`.
-                    self.evict_over_cap();
                 }
                 Err(_) => return false,
             }
@@ -714,6 +745,13 @@ impl Entry {
                     .note_proxy_out(payload.len() as u64, new_flow);
             }
             Err(e) => self.refuse(format!("cannot send to {key}: {e}")),
+        }
+        if new_flow {
+            // The cap check runs after the payload goes out — `sendPacket:`
+            // schedules `closeAnySockets` asynchronously while
+            // `writePayload:` has already run, so a fresh socket that the
+            // clean immediately kills still got its first write through.
+            self.evict_over_cap();
         }
         true
     }
@@ -777,7 +815,8 @@ impl Entry {
     }
 
     /// Where a destination actually is: an address directly, or a name resolved first.
-    fn address_for(&mut self, dest: &Destination) -> Result<SocketAddr, String> {
+    /// `force_renew` is the `0x01` lookup option the caller's send variant carries.
+    fn address_for(&mut self, dest: &Destination, force_renew: bool) -> Result<SocketAddr, String> {
         if !dest.is_domain {
             return dest
                 .host
@@ -785,7 +824,33 @@ impl Entry {
                 .map(|ip| SocketAddr::new(ip, dest.port))
                 .map_err(|_| format!("{} is not an address", dest.host));
         }
-        self.resolve_addr(&dest.host, dest.port)
+        self.resolve_send_addr(&dest.host, dest.port, force_renew)
+    }
+
+    /// The `lookup:options:` the send path runs — `sendPacket:domain:` variants
+    /// always ask for the route-aware direct pools (`0x04` + `0x20`, options
+    /// 36); the consult tail's three-argument wrapper adds `0x01` (options 37).
+    fn resolve_send_addr(
+        &mut self,
+        host: &str,
+        port: u16,
+        force_renew: bool,
+    ) -> Result<SocketAddr, String> {
+        let now = self.now();
+        let Some(resolver) = self.resolver.as_mut() else {
+            return Err(format!(
+                "{host} has to be resolved and no resolver is configured"
+            ));
+        };
+        let mut opts = resolver.default_options();
+        opts.direct = true;
+        opts.rule_direct = true;
+        opts.force_renew = force_renew;
+        let result = resolver.resolve(host, &opts, now)?;
+        let addr = result
+            .preferred_ip(resolver.prefer_ipv6)
+            .ok_or_else(|| format!("{host} resolved to no address"))?;
+        Ok(SocketAddr::from((addr, port)))
     }
 
     /// Resolve a bare name through the upstream resolver — the synchronous
@@ -1147,7 +1212,7 @@ pub fn name_behind(pool: &FakeIp, at: SocketAddr) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::UdpSocket;
+    use std::net::{Ipv6Addr, UdpSocket};
     use std::thread;
     use std::time::Duration;
 
@@ -1156,10 +1221,16 @@ mod tests {
         udp_packet::reply(Ipv4Addr::new(10, 0, 0, 2), 40000, dst, port, payload)
     }
 
-    /// An entry with no resolver, which is what a device with no upstream DNS configured
-    /// has.
+    /// An entry the way the app provisions it — `UDPSocketRelayEnabled` on and
+    /// a `UDPSocketMaxClients` cap written — so the rule-consult path runs and
+    /// a flow survives past the datagram that opened it. `Entry::new` alone is
+    /// the unprovisioned device: relay off, cap zero, `closeAnySockets` reaping
+    /// every fresh socket after its first write.
     fn entry() -> Entry {
-        Entry::new(FakeIp::default_range().expect("default"), 53, None)
+        let mut e = Entry::new(FakeIp::default_range().expect("default"), 53, None);
+        e.gates_mut().udp_relay = true;
+        e.set_max_clients(64);
+        e
     }
 
     /// A query is answered from the pool, and what the client gets back is a datagram
@@ -1317,6 +1388,9 @@ mod tests {
         let fake = pool.assign("api.example");
         let (resolver, handle) = resolver_answering([93, 184, 216, 7]);
         let mut e = Entry::new(pool, 53, Some(resolver));
+        // A provisioned `maxClients` — the flow is asserted to outlive its
+        // opening datagram, which the unset cap never lets one do.
+        e.set_max_clients(64);
 
         assert!(e.claim(&from_client(fake, 443, b"hello")));
         assert_eq!(e.flows(), 1, "a flow was opened for the name");
@@ -1473,6 +1547,7 @@ mod tests {
         let mut pool = FakeIp::default_range().expect("default");
         let fake = pool.assign("x.example");
         let mut e = Entry::new(pool, 53, None);
+        e.gates_mut().udp_relay = true;
         let base = e.pool().base();
         let rules =
             crate::rules::load(&format!("IP-CIDR,{base}/15,REJECT\nFINAL,DIRECT")).expect("rules");
@@ -1502,6 +1577,7 @@ mod tests {
         let mut pool = FakeIp::default_range().expect("default");
         let fake = pool.assign("x.example");
         let mut e = Entry::new(pool, 53, None);
+        e.gates_mut().udp_relay = true;
         let rules = crate::rules::load(
             "AND,((DOMAIN-SUFFIX,example),(DEST-PORT,443)),REJECT\nFINAL,DIRECT",
         )
@@ -1534,6 +1610,7 @@ mod tests {
         let mut pool = FakeIp::default_range().expect("default");
         let fake = pool.assign("x.example");
         let mut e = Entry::new(pool, 53, None);
+        e.gates_mut().udp_relay = true;
         let rules = crate::rules::load("DOMAIN,x.example,REJECT\nFINAL,DIRECT").expect("rules");
         e.set_rules(Some(Arc::new(rules)), None);
 
@@ -2354,6 +2431,124 @@ mod tests {
             backend.atyps.lock().expect("atyps").as_slice(),
             &[4],
             "a v6 literal dials with the v6 address type"
+        );
+    }
+
+    /// `UDPSocketRelayEnabled` unset — the `handlePacket:` arm that never
+    /// consults. A REJECT rule for the destination is never read: the
+    /// datagram rides the direct relay, no ICMP is written, no key is
+    /// remembered.
+    #[test]
+    fn relay_disabled_never_consults_the_rules() {
+        let mut e = Entry::new(FakeIp::default_range().expect("default"), 53, None);
+        e.set_max_clients(64);
+        let rules = crate::rules::load("IP-CIDR,9.9.9.9/32,REJECT\nFINAL,DIRECT").expect("rules");
+        let backend = Arc::new(UdpRecorder {
+            dials: Mutex::new(Vec::new()),
+            payloads: Mutex::new(Vec::new()),
+            quic_dials: Mutex::new(Vec::new()),
+            atyps: Mutex::new(Vec::new()),
+        });
+        e.set_rules(
+            Some(Arc::new(rules)),
+            Some(Arc::clone(&backend) as Arc<dyn crate::backend::Backend>),
+        );
+
+        assert!(e.claim(&from_client(
+            "9.9.9.9".parse().expect("an address"),
+            443,
+            b"x"
+        )));
+        assert_eq!(e.flows(), 1, "the direct relay took the datagram");
+        assert_eq!(
+            backend.dials.lock().expect("dials").len(),
+            0,
+            "no backend channel was dialled"
+        );
+        assert_eq!(e.take_replies().len(), 0, "no refusal was written");
+        // And nothing was cached — a repeat datagram does not even meet the
+        // cache the consult path would have written.
+        assert!(e.claim(&from_client(
+            "9.9.9.9".parse().expect("an address"),
+            443,
+            b"y"
+        )));
+        assert!(
+            !e.refusals().iter().any(|r| r.contains("refused before")),
+            "the reject cache was never populated: {:?}",
+            e.refusals()
+        );
+    }
+
+    /// Same arm, other side: with relay enabled the very same packet meets
+    /// the consult and is refused — the toggle is the whole difference.
+    #[test]
+    fn relay_enabled_consults_the_rules() {
+        let mut e = entry();
+        let rules = crate::rules::load("IP-CIDR,9.9.9.9/32,REJECT\nFINAL,DIRECT").expect("rules");
+        e.set_rules(Some(Arc::new(rules)), None);
+
+        assert!(e.claim(&from_client(
+            "9.9.9.9".parse().expect("an address"),
+            443,
+            b"x"
+        )));
+        assert_eq!(e.flows(), 0);
+        assert_eq!(e.take_replies().len(), 1, "the consult refused it");
+        assert!(
+            e.refusals().iter().any(|r| r.contains("rule reject")),
+            "got: {:?}",
+            e.refusals()
+        );
+    }
+
+    /// A key the consult refused and cached still sends when the relay
+    /// toggle is off — `sendPacket:` never looks at `rejectCache`.
+    #[test]
+    fn relay_disabled_ignores_a_cached_reject() {
+        let mut e = entry();
+        e.set_max_clients(64);
+        let rules = crate::rules::load("IP-CIDR,9.9.9.9/32,REJECT\nFINAL,DIRECT").expect("rules");
+        e.set_rules(Some(Arc::new(rules)), None);
+
+        assert!(e.claim(&from_client(
+            "9.9.9.9".parse().expect("an address"),
+            443,
+            b"x"
+        )));
+        assert_eq!(e.flows(), 0);
+        // The toggle flips the way `reload` flips it — the cached key is
+        // still there, but the off path does not read it.
+        e.gates_mut().udp_relay = false;
+        assert!(e.claim(&from_client(
+            "9.9.9.9".parse().expect("an address"),
+            443,
+            b"y"
+        )));
+        assert_eq!(e.flows(), 1, "the direct relay took it anyway");
+    }
+
+    /// `UDPSocketMaxClients` unset reads 0, and `count > 0` runs the clean:
+    /// the fresh socket is closed right after its payload went out — the
+    /// async-after-write order `sendPacket:` leaves.
+    #[test]
+    fn an_unset_cap_reaps_the_fresh_socket_after_its_write() {
+        let echo = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        echo.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let at = echo.local_addr().expect("addr");
+        let mut e = Entry::new(FakeIp::default_range().expect("default"), 53, None);
+
+        let dst: Ipv4Addr = at.ip().to_string().parse().expect("v4");
+        assert!(e.claim(&from_client(dst, at.port(), b"x")));
+        // The payload did go out — the clean is what comes after.
+        let mut buf = [0u8; 64];
+        let (n, _) = echo.recv_from(&mut buf).expect("the payload arrived");
+        assert_eq!(&buf[..n], b"x");
+        assert_eq!(
+            e.flows(),
+            0,
+            "and the socket it wrote through is already gone"
         );
     }
 }

@@ -322,6 +322,15 @@ pub struct Gates {
     /// Tailscale socket, so a claimed packet is consumed the way the
     /// original's `routeAvailable == false` case consumes it.
     pub tailscale_enabled: bool,
+    /// `group.com.liguangming.UDPSocketRelayEnabled` — the app-group relay
+    /// toggle `setupOptions` reads, default off. On, `handlePacket:` sends a
+    /// datagram through `prepareRelayPacket:` — the rule consult that picks
+    /// direct/proxy/L3 and populates the reject cache. Off, the same demux
+    /// still applies but the tail is `sendPacket:host:ip:` /
+    /// `sendPacket:domain:` straight to the direct relay: no consult, no
+    /// reject cache, no proxy channel, and a name that resolves to nothing
+    /// is only logged.
+    pub udp_relay: bool,
 }
 
 /// The answer the engine fabricates for a probe, instead of letting it reach whatever

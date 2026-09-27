@@ -684,6 +684,7 @@ fn install_dns<D: tun::TunDevice>(
                 hijack_dns: tun.hijack_dns.clone(),
                 side_store_compat: tun.side_store_compat,
                 tailscale_enabled: tun.tailscale_enabled,
+                udp_relay: tun.udp_relay,
             };
             // `dlw_networkDataEncryptionKey`: the provisioned 32-byte key, or a
             // freshly generated one — the first-run path of an empty app-group
@@ -703,7 +704,11 @@ fn install_dns<D: tun::TunDevice>(
             };
             tunnel.intercept_udp(upstream, DNS_PORT, gates, Some(Arc::clone(pool)), Some(key));
             let (base, prefix_len) = {
-                let entry = tunnel.udp().expect("just installed").lock().expect("lock");
+                let mut entry = tunnel.udp().expect("just installed").lock().expect("lock");
+                // `setupOptions` — the app-group integers land after the entry
+                // exists: `UDPSocketMaxClients` and `UDPSocketActiveTimeout`.
+                entry.set_max_clients(tun.udp_max_clients as usize);
+                entry.set_udp_timeout(tun.udp_timeout);
                 let pool = entry.pool();
                 (pool.base(), pool.prefix_len())
             };
@@ -766,6 +771,9 @@ mod dns_wiring {
             block_quic: false,
             side_store_compat: false,
             tailscale_enabled: false,
+            udp_relay: false,
+            udp_max_clients: 0,
+            udp_timeout: 0,
             hijack_dns: udp::HijackDns::default(),
         };
         let line = install_dns(&mut tunnel, &tun, &pool, None);
