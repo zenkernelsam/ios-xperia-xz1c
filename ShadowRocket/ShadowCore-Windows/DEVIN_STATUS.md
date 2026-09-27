@@ -1,4 +1,37 @@
 
+## VLESS_STREAM reclaim — faithful `sub_1004CBFD4` lazy-reclaim semantics
+
+Fidelity sweep over the VLESS-ENC/VISION stream layer found the reclaim
+approximated. Full CBFD4 decode showed a two-mode contract:
+
+- **Compact arm** (`+40 & 0x2000`): every drained buffer frees outright —
+  +104 pt_out, +80 vision scratch, +152 in_pend, +184 ring, +136/+216
+  scratch.
+- **Non-compact arm**: a buffer leaves only when empty *and* oversized
+  (cap > 0x1000; >= 0x401 for +80) or the matching condition holds —
+  `v3` (`+40 & 0x28` || `vision.is_direct_read`) for +80/+152,
+  `a1[8]` sink-present for +184.
+- **LABEL_55** (both arms): `is_read_passthrough && is_write_passthrough`
+  with every buffer drained and no transport pending frees the vision
+  object and sets bit 4 (0x10) — the bit was previously believed
+  unwritten in this build.
+- **Ring frees clear `~0x4000`** (the kind bit) — not `~0x1000`: CBFD4,
+  `reclaim_memory`, `CE2CC`, and `consume_ciphertext`'s drain arm all
+  agree. `direct_write_settle` was clearing the wrong bit — fixed.
+- **Gates**: CBFD4 runs unconditionally from `consume_ciphertext` (even
+  n==0), `consume_plaintext` (n!=0 only), `write`'s LABEL_58 tail, and
+  `set_compact_memory`; it is **compact-gated** on write/write_handshake
+  success tails (`+41 & 0x20` = bit 13).
+
+`Lin`/`Ring::reclaim` → `free_if_empty` (gate at call site); public
+`reclaim_memory` is now the a2-arm (free-all-empty, no retire); new
+`lazy_reclaim` carries the CBFD4 body incl. the vision retire.
+
+Verified: `cargo test vless` **28/28** exit 0 (incl. all four
+session/stream roundtrips and the vision-over-enc leg).
+
+commit `29fb7a9b`
+
 ## A84 — `UDPSocketRelayEnabled` arm + `UDPSocketMaxClients` unset semantics
 
 `handlePacket:` branches on `relayEnabled` after `allowUdpPort:` — off
