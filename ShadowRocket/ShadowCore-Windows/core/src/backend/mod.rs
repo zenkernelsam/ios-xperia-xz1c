@@ -1514,6 +1514,7 @@ impl Registry {
                 inner,
                 forward: None,
                 server_addr: srv.dial_addr(),
+                udp_bypasses_forward: false,
                 depth: depth + 1,
             }))
         } else {
@@ -1536,6 +1537,7 @@ impl Registry {
                 inner: b,
                 forward: Some(Box::new(TlsBackend::new(srv))),
                 server_addr: srv.dial_addr(),
+                udp_bypasses_forward: false,
                 depth: depth + 1,
             }));
         }
@@ -1555,6 +1557,7 @@ impl Registry {
                 inner: b,
                 forward: Some(Box::new(ws::WsPluginBackend::new(srv, tls))),
                 server_addr: srv.dial_addr(),
+                udp_bypasses_forward: false,
                 depth: depth + 1,
             }));
         }
@@ -1573,6 +1576,7 @@ impl Registry {
                 inner: b,
                 forward: Some(Box::new(TlsBackend::plugin(srv))),
                 server_addr: srv.dial_addr(),
+                udp_bypasses_forward: false,
                 depth: depth + 1,
             }));
         }
@@ -1589,6 +1593,7 @@ impl Registry {
             inner,
             forward: Some(Box::new(TlsBackend::new(srv))),
             server_addr: srv.dial_addr(),
+            udp_bypasses_forward: false,
             depth: 1,
         })
     }
@@ -1614,6 +1619,7 @@ impl Registry {
             inner: Box::new(wrap),
             forward: Some(forward),
             server_addr: DialAddr::empty(),
+            udp_bypasses_forward: false,
             depth: 0,
         })
     }
@@ -1622,10 +1628,24 @@ impl Registry {
     /// recursion once `forwardAllowingMux:` has produced the hop list.
     /// `hops[0]` is the exit node, `hops[1..]` the forward hops in order.
     /// Each link's `forward` backend is the next hop's own chain backend.
+    /// The exit's `supportsMux` selects the binary's walk: mux exits use
+    /// `muxForward` (mux mid-hops keep their links), plain exits use
+    /// `rawForward` (a mux-capable mid-hop reports no `forward` and ends
+    /// the link), and an L3 hop always reports `forward` nil.
     pub fn build_named_chain(
         &self,
         hops: &[&Server],
         depth: u8,
+    ) -> Result<Box<dyn Backend>, String> {
+        let allowing_mux = hops.first().is_some_and(|s| s.supports_mux());
+        self.build_named_chain_at(hops, depth, allowing_mux)
+    }
+
+    fn build_named_chain_at(
+        &self,
+        hops: &[&Server],
+        depth: u8,
+        allowing_mux: bool,
     ) -> Result<Box<dyn Backend>, String> {
         if depth >= MAX_DEPTH {
             return Err(format!(
@@ -1636,10 +1656,10 @@ impl Registry {
             return Err("empty chain".to_string());
         };
         let inner = self.build(srv)?;
-        if rest.is_empty() {
+        if rest.is_empty() || srv.supports_l3() || (!allowing_mux && srv.supports_mux()) {
             return Ok(inner);
         }
-        let forward = self.build_named_chain(rest, depth + 1)?;
+        let forward = self.build_named_chain_at(rest, depth + 1, allowing_mux)?;
         let server_addr = srv.dial_addr();
         // `initWithServer:forward:` — when the exit node reports
         // `needsTLSWrapBackend`, the forward link is itself a chain: a
@@ -1650,6 +1670,7 @@ impl Registry {
                 inner: Box::new(TlsBackend::new(srv)),
                 forward: Some(forward),
                 server_addr: server_addr.clone(),
+                udp_bypasses_forward: false,
                 depth: depth + 1,
             })
         } else {
@@ -1659,6 +1680,10 @@ impl Registry {
             inner,
             forward: Some(forward),
             server_addr,
+            // `-[DLWServer forward]` is nil for a mux exit — its UDP flow
+            // goes straight to the node while the mux transport walks
+            // `muxForward`; `Chain::dial` already carries that traversal.
+            udp_bypasses_forward: allowing_mux,
             depth: depth + 1,
         }))
     }
@@ -1930,6 +1955,11 @@ pub struct Chain {
     forward: Option<Box<dyn Backend>>,
     /// `{exit host}:{exit port}` — the address the forward hop CONNECTs to.
     server_addr: DialAddr,
+    /// `-[DLWServer forward]` is `supportsL3 ? nil : rawForward` and
+    /// `rawForward` is nil for `supportsMux` nodes — a mux/L3 exit's named
+    /// chain lives on the mux transport (`muxForward`), so a UDP flow on
+    /// such a node goes straight to it instead of riding `forward`.
+    udp_bypasses_forward: bool,
     /// How deep this chain sits; carried so a nested build can enforce the cap.
     pub depth: u8,
 }
@@ -1979,7 +2009,7 @@ impl Backend for Chain {
         // forward hop that stream is `forward.dial` + `dial_udp_over`, not
         // the inner's own socket.
         match &self.forward {
-            Some(forward) if self.inner.udp_over_transport() => {
+            Some(forward) if !self.udp_bypasses_forward && self.inner.udp_over_transport() => {
                 let transport = forward.dial(&self.server_addr.addr())?;
                 self.inner
                     .dial_udp_over(transport, host, port, atyp, quic_matched)
@@ -2270,6 +2300,81 @@ pub(crate) mod chain_tests {
         drop(s);
         let (host, port) = reached.join().unwrap();
         assert_eq!((host.as_str(), port), ("127.0.0.1", exit_port));
+    }
+
+    /// `forwardAllowingMux:` — `muxForward` keeps a mux exit's chain on
+    /// TCP (the mux transport walks it), but `-[DLWServer forward]` —
+    /// `supportsL3 ? nil : rawForward` — is nil for a mux-capable exit,
+    /// so its UDP flow dials the node directly instead of riding the
+    /// named hops.
+    #[test]
+    fn mux_exit_chains_tcp_but_bypasses_udp() {
+        let (exit_port, _echo) = echo_peer();
+        let (relay_port, reached) = chain_tests::socks5_relay();
+        let mut exit = node("Shadowsocks", exit_port);
+        exit.mux = true;
+        let fwd = node("Socks5", relay_port);
+        assert!(exit.supports_mux(), "mux=1 ss exit");
+
+        let chain = Registry::builtin()
+            .build_named_chain(&[&exit, &fwd], 0)
+            .expect("chain builds");
+        // TCP still traverses: the forward hop CONNECTs the exit's addr.
+        let s = chain.dial("app.test:443").expect("dial");
+        drop(s);
+        let (host, port) = reached.join().unwrap();
+        assert_eq!((host.as_str(), port), ("127.0.0.1", exit_port));
+
+        // UDP on the same node: `forward` is nil — no relay dial.
+        let relay_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = relay_l.local_addr().unwrap().port();
+        let fwd2 = node("Socks5", silent);
+        let (exit2, _echo2) = echo_peer();
+        let mut exit2 = node("Shadowsocks", exit2);
+        exit2.mux = true;
+        let chain = Registry::builtin()
+            .build_named_chain(&[&exit2, &fwd2], 0)
+            .expect("chain builds");
+        let _d = chain
+            .dial_udp("1.2.3.4", 53, 1, false)
+            .expect("udp dials the node directly");
+        relay_l.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(
+                relay_l.accept(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "rawForward is nil for a mux exit — the relay must stay undialed"
+        );
+    }
+
+    /// `rawForward` mid-chain: a forward hop that is itself mux-capable
+    /// reports `forward` nil, ending the link — hops past it are never
+    /// built. A mux exit keeps them because its socket uses `muxForward`.
+    #[test]
+    fn raw_forward_truncates_at_a_mux_capable_mid_hop() {
+        let r = Registry::builtin();
+        let (exit_port, _echo) = echo_peer();
+        let mid = {
+            let mut m = node("Shadowsocks", 9);
+            m.mux = true;
+            m
+        };
+        // An unbuildable tail proves the hop list was dropped: reaching it
+        // would fail the build, truncating before it never sees it.
+        let bogus = node("TotallyBogus", 1);
+        let exit = node("Shadowsocks", exit_port);
+
+        assert!(
+            r.build_named_chain(&[&exit, &mid, &bogus], 0).is_ok(),
+            "mux mid-hop has no `forward` — the tail is dropped"
+        );
+        let mut mux_exit = node("Shadowsocks", exit_port);
+        mux_exit.mux = true;
+        assert!(
+            r.build_named_chain(&[&mux_exit, &mid, &bogus], 0).is_err(),
+            "muxForward walks the whole list — building the tail errors"
+        );
     }
 
     /// `initWithTLSServer:forward:` — a Trojan exit (self-TLS by type) puts
