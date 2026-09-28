@@ -388,8 +388,23 @@ pub fn load(path: &str) -> Result<Config, String> {
 
 /// Parse config text in either format.
 pub fn parse(text: &str) -> Result<Config, String> {
-    let mut cfg = if text.trim_start().starts_with('{') {
-        serde_json::from_str(text).map_err(|e| format!("json: {e}"))?
+    let mut cfg: Config = if text.trim_start().starts_with('{') {
+        let cfg: Config = serde_json::from_str(text).map_err(|e| format!("json: {e}"))?;
+        // `initWithDictionary` defaults `udp` to 1 on a `supportsUdp` type
+        // when the key is *absent* — serde can't tell absent from `0`, so
+        // the raw object gets re-scanned per server.
+        let seen: Vec<bool> = serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|v| v.get("servers")?.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .map(|s| s.as_object().is_some_and(|o| o.contains_key("udp")))
+            .collect();
+        let mut cfg = cfg;
+        for (i, srv) in cfg.servers.iter_mut().enumerate() {
+            srv.apply_udp_default(seen.get(i).copied().unwrap_or(false));
+        }
+        cfg
     } else if text
         .lines()
         .map(str::trim)
@@ -700,12 +715,17 @@ fn parse_server(v: &str) -> Server {
     // `key=value` parts at position >= 4 carry the fields the positional
     // form cannot reach (a cipher name never contains '='):
     // `server=Snell,h,p,psk,,,version=4,obfs=http`.
+    let mut udp_seen = false;
     for part in &parts[4.min(parts.len())..] {
         let Some((k, v)) = part.split_once('=') else {
             continue;
         };
+        udp_seen |= matches!(k.trim(), "udp" | "udp-relay" | "udp_relay");
         apply_server_kv(&mut s, k.trim(), v.trim());
     }
+    // `initWithDictionary`: an absent `udp` defaults to 1 on a
+    // `supportsUdp` type — explicit `udp=0` stays off.
+    s.apply_udp_default(udp_seen);
     s
 }
 
@@ -1050,11 +1070,14 @@ fn parse_conf_proxy(name: &str, value: &str) -> Option<Server> {
             _ => {}
         }
     }
+    let mut udp_seen = false;
     for part in &parts[fields.len()..] {
         if let Some((k, v)) = part.split_once('=') {
+            udp_seen |= matches!(k.trim(), "udp" | "udp-relay" | "udp_relay");
             apply_server_kv(&mut s, k.trim(), v.trim());
         }
     }
+    s.apply_udp_default(udp_seen);
     // The line name is the title — a `title=` component inside the value
     // list does not reach the dict key.
     s.title = name.to_string();

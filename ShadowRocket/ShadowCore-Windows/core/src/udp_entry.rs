@@ -527,18 +527,32 @@ impl Entry {
                     self.refuse_relay(packet, &dest, false, "tailscale is not implemented");
                     return;
                 }
-                // `isVpn` — `supportsFinalRelay` in the original is the
-                // server capability our `dial_udp` answers: when the channel
-                // cannot open, `udp-policy-not-supported-behaviour` decides —
-                // "REJECT" refuses, anything else falls through to a direct
-                // send (the default is "DIRECT").
-                let picked = d
-                    .server
+                // `isVpn` — the original gates the resolved server on
+                // `supportsFinalRelay` before a relay socket is even made:
+                // `udp && supportsUdp`, or `uot` on HTTP2/HTTP3/Sudoku, and
+                // a plugin node only when `uot`/`hasOtherPluginAddress`
+                // applies. An ineligible node is the same as a channel that
+                // failed to open — `udp-policy-not-supported-behaviour`
+                // decides ("REJECT" refuses, else direct; default DIRECT).
+                let relay_ok = self
+                    .dispatch
                     .as_ref()
-                    .zip(self.dispatch.as_ref())
-                    .and_then(|(srv, dispatch)| dispatch.backend_for(srv, &rules));
-                if self.send_via_backend(picked, dest.clone(), payload, packet, meta.quic_matched) {
-                    return;
+                    .map_or(true, |dispatch| dispatch.udp_relay_ok(d.server.as_ref()));
+                if relay_ok {
+                    let picked = d
+                        .server
+                        .as_ref()
+                        .zip(self.dispatch.as_ref())
+                        .and_then(|(srv, dispatch)| dispatch.backend_for(srv, &rules));
+                    if self.send_via_backend(
+                        picked,
+                        dest.clone(),
+                        payload,
+                        packet,
+                        meta.quic_matched,
+                    ) {
+                        return;
+                    }
                 }
                 if self
                     .rules

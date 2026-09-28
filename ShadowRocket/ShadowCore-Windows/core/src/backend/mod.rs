@@ -778,6 +778,95 @@ impl Server {
                 .is_some_and(|v| v == "tls" || v == "wss")
     }
 
+    /// `-[DLWServer supportsUdp]` (0x1000669cc) — the UDP-capable type
+    /// table: SS/SSR/Vmess/VLESS/Socks5/SSocks5/Brook/Trojan/AnyTLS/
+    /// Sudoku/TUIC/Mieru/Juicity/WireGuard/OpenConnect/TrustTunnel/
+    /// MASQUE/SSH/Relay, `Hysteria*` by prefix, and Snell only when
+    /// `proto.intValue > 2`.
+    pub fn supports_udp(&self) -> bool {
+        match self.kind.as_str() {
+            "Shadowsocks" | "ShadowsocksR" | "Vmess" | "VLESS" | "Socks5" | "SSocks5" | "Brook"
+            | "Trojan" | "AnyTLS" | "Sudoku" | "TUIC" | "Mieru" | "Juicity" | "WireGuard"
+            | "OpenConnect" | "TrustTunnel" | "MASQUE" | "SSH" | "Relay" => true,
+            "Snell" => ns_int_value(&self.proto) > 2,
+            k => k.starts_with("Hysteria"),
+        }
+    }
+
+    /// `-[DLWServer initWithDictionary]`'s `udp` default — when the key is
+    /// absent entirely (`v20 == nil`) the flag is set to 1 for a
+    /// `supportsUdp` type; a present `udp=0`/`false` stays off. Parsers
+    /// report whether the key was spelled at all.
+    pub fn apply_udp_default(&mut self, udp_seen: bool) {
+        if !udp_seen && self.supports_udp() {
+            self.udp = 1;
+        }
+    }
+
+    /// `-[DLWServer supportsOverUdp]` (0x1000667f0) — the hop carries UDP
+    /// as native datagrams: Shadowsocks/ShadowsocksR always, Brook only
+    /// with an `obfs` of `ws*` (`hasPrefix:@"ws"`).
+    pub fn supports_over_udp(&self) -> bool {
+        matches!(self.kind.as_str(), "Shadowsocks" | "ShadowsocksR")
+            || (self.kind == "Brook" && self.obfs.starts_with("ws"))
+    }
+
+    /// `-[DLWServer supportsPlugin]` (0x1000671e8) — the transport-plugin
+    /// membership list, cached in `support` bits 4–5 upstream.
+    pub fn supports_plugin(&self) -> bool {
+        matches!(
+            self.plugin.as_str(),
+            "kcptun" | "cloak" | "gost" | "shadow-tls" | "v2ray-plugin"
+        )
+    }
+
+    /// `-[DLWServer supportsRelay]` (0x100066674) — the node can carry a
+    /// relay hop's UDP: `udp && supportsUdp`, or `uot` on the
+    /// HTTP2/HTTP3/Sudoku types. Cached in `support` bits 2–3 upstream.
+    pub fn supports_relay(&self) -> bool {
+        if self.udp != 0 && self.supports_udp() {
+            return true;
+        }
+        self.uot != 0 && matches!(self.kind.as_str(), "HTTP2" | "HTTP3" | "Sudoku")
+    }
+
+    /// `-[DLWServer hasOtherPluginAddress]` (0x10006705c) — the pluginParam
+    /// dial target differs from the shown `host:port`: `address`/`port`
+    /// fall back to the server's own values (empty strings included), then
+    /// a plain equality check. `pluginParam` absent or empty → NO.
+    pub fn has_other_plugin_address(&self) -> bool {
+        let present = !self.plugin_param.is_empty()
+            && serde_json::from_str::<serde_json::Value>(&self.plugin_param)
+                .ok()
+                .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()));
+        if !present {
+            return false;
+        }
+        let addr = self
+            .plugin_param_get("address")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.host.clone());
+        if addr != self.host {
+            return true;
+        }
+        // `pluginParam.port` is compared as an NSString against the server's
+        // own port string; both spellings of equality count.
+        let port = self
+            .plugin_param_get("port")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.port.to_string());
+        port != self.port.to_string() && ns_int_value(&port) != self.port as i64
+    }
+
+    /// `-[DLWServer supportsFinalRelay]` (0x1000667a0) — the UDP-tunnel and
+    /// proxy-stream gate: `supportsRelay` AND (`uot` set, or no plugin, or
+    /// the plugin dials a different `host:port` than shown). A plugin that
+    /// keeps the displayed endpoint can't be asked to relay twice.
+    pub fn supports_final_relay(&self) -> bool {
+        self.supports_relay()
+            && (self.uot != 0 || !self.supports_plugin() || self.has_other_plugin_address())
+    }
+
     /// `-[DLWServer supportsTrojan]` (0x1000684ac) — `mux && type=="Trojan"`,
     /// which routes the connection through `DLWGostSession`.
     pub fn supports_trojan(&self) -> bool {
@@ -1667,6 +1756,15 @@ impl Dispatch {
         let arc: Arc<dyn Backend> = Arc::from(built);
         self.cache.lock().unwrap().insert(key, Arc::clone(&arc));
         Some(arc)
+    }
+
+    /// `supportsFinalRelay` on the resolved server — the gate both
+    /// `-[DLWUdpTunnel forwardPacket:withRuleMeta:]` and
+    /// `-[DLWProxyStream socks5SendHost:…]` apply before a UDP packet
+    /// rides a proxy node. A `None` server rides the running node, so its
+    /// eligibility is `current`'s.
+    pub fn udp_relay_ok(&self, srv: Option<&Server>) -> bool {
+        srv.unwrap_or(&self.current).supports_final_relay()
     }
 }
 
@@ -2697,6 +2795,98 @@ mod mux_dispatch_tests {
         assert!(srv.supports_plugin_tls(), "mode=quic");
         srv.plugin_param = r#"{"mode":"websocket"}"#.into();
         assert!(!srv.supports_plugin_tls(), "websocket mode → NO");
+    }
+
+    /// `supportsUdp`/`supportsOverUdp`/`supportsRelay`/`supportsFinalRelay`
+    /// — the type tables and the plugin/other-address gating the UDP
+    /// tunnel consults before relaying.
+    #[test]
+    fn udp_relay_eligibility_matches_the_binary() {
+        for kind in [
+            "Shadowsocks",
+            "ShadowsocksR",
+            "Vmess",
+            "VLESS",
+            "Socks5",
+            "SSocks5",
+            "Brook",
+            "Trojan",
+            "AnyTLS",
+            "Sudoku",
+            "TUIC",
+            "Mieru",
+            "Juicity",
+            "WireGuard",
+            "OpenConnect",
+            "TrustTunnel",
+            "MASQUE",
+            "SSH",
+            "Relay",
+            "Hysteria",
+            "Hysteria2",
+        ] {
+            assert!(s(kind).supports_udp(), "{kind}");
+        }
+        for kind in ["HTTP", "HTTP2", "HTTP3", "DIRECT"] {
+            assert!(!s(kind).supports_udp(), "{kind}");
+        }
+        let mut snell = s("Snell");
+        snell.proto = "2".into();
+        assert!(!snell.supports_udp(), "Snell proto<=2");
+        snell.proto = "3".into();
+        assert!(snell.supports_udp(), "Snell proto>2");
+
+        assert!(s("Shadowsocks").supports_over_udp());
+        assert!(s("ShadowsocksR").supports_over_udp());
+        assert!(!s("Vmess").supports_over_udp());
+        let mut brook = s("Brook");
+        assert!(!brook.supports_over_udp());
+        brook.obfs = "wss".into();
+        assert!(brook.supports_over_udp(), "Brook ws*");
+
+        // supportsRelay — `udp && supportsUdp`, or `uot` on h2/h3/Sudoku.
+        let mut ss = s("Shadowsocks");
+        assert!(!ss.supports_relay(), "no udp flag");
+        ss.udp = 1;
+        assert!(ss.supports_relay());
+        let mut h2 = s("HTTP2");
+        h2.uot = 1;
+        assert!(h2.supports_relay(), "uot on HTTP2");
+        let mut vmess = s("Vmess");
+        vmess.uot = 1;
+        assert!(!vmess.supports_relay(), "uot on Vmess is not listed");
+        assert!(!s("HTTP").supports_relay(), "uot unset, udp unset");
+
+        // supportsFinalRelay — plugin membership gates a plain endpoint.
+        let mut g = s("Shadowsocks");
+        g.udp = 1;
+        assert!(g.supports_final_relay(), "no plugin → yes");
+        g.plugin = "gost".into();
+        assert!(!g.supports_final_relay(), "plugin, same endpoint → no");
+        g.plugin_param = r#"{"address":"cdn.test"}"#.into();
+        assert!(g.supports_final_relay(), "plugin other-address → yes");
+        g.plugin_param = r#"{"port":"9000"}"#.into();
+        assert!(g.supports_final_relay(), "plugin other-port → yes");
+        g.plugin_param.clear();
+        g.uot = 1;
+        assert!(g.supports_final_relay(), "uot plugin → yes");
+        g.uot = 0;
+        g.plugin = "obfs-local".into();
+        assert!(g.supports_final_relay(), "non-listed plugin → yes");
+
+        // hasOtherPluginAddress — string compare on both axes.
+        let mut h = s("Shadowsocks");
+        h.port = 8388;
+        h.host = "n.test".into();
+        assert!(!h.has_other_plugin_address(), "no pluginParam");
+        h.plugin_param = "{}".into();
+        assert!(!h.has_other_plugin_address(), "empty dict");
+        h.plugin_param = r#"{"port":"8388"}"#.into();
+        assert!(!h.has_other_plugin_address(), "same port");
+        h.plugin_param = r#"{"address":"n.test","port":"8388"}"#.into();
+        assert!(!h.has_other_plugin_address(), "same endpoint verbatim");
+        h.plugin_param = r#"{"address":"other.test"}"#.into();
+        assert!(h.has_other_plugin_address());
     }
 
     /// `-[DLWChainSocket setServer:]` — the socket-type precedence.
