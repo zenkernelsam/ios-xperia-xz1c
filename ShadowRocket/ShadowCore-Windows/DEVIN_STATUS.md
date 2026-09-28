@@ -42,8 +42,28 @@ WithId`/`didReadData` tag map (6/7/9/10/11 + raw-TCP tags 1-4),
 `sendTrojanUserHash`, constants `55FA8A`/`55FA8F`/`55FA94`/`55FAA3`.
 
 Verified: `cargo check` exit 0 (windows-gnullvm + llvm-mingw gcc);
-12/12 `gostmux::` tests green; backend suite 412/413 (snell mux race
-flake — passes isolated, untouched area); `cargo fmt` clean.
+16/16 `gostmux::` tests green; backend suite 413/413 green;
+`cargo fmt` clean.
+
+Follow-up fidelity pass (`f52c4cbe`, re-decode of
+`didConnectToHost`/`wrapPayload`/`sendTrojanUserHash`/`closeStreamWithId`
+against corpus + live IDA) fixed three divergences:
+
+- `ws_host` now falls back to the connect address when no
+  `peer`/`host`/`address` pluginParam is set (`v31 = v9` — was `""`).
+- Plugin-arm SNI/insecure route through a new shared
+  `Server::plugin_tls_peer` (verbatim extraction of `shadow_tls_cfg`'s
+  copy) — `pluginTLSPeerWithAllowInsecure:` including the
+  `www.example.com` sentinel fallthrough to `address` on Vmess/VLESS
+  h2|grpc.
+- `wrap()` truncates the length field *and* the copied body at u16
+  (`v19 = (unsigned __int16)length`) — a >64 KiB write drops its tail
+  on the wire exactly like the binary.
+- `WsSt::ExtLast` empty body emits the disconnect (tag-10 parity; the
+  arm stays uninitiated upstream, as in the binary).
+
+Also confirmed: `isSingleMux` excludes gost (pooled, not single-shared);
+`DLWGostBackend` (Relay) already byte-exact from A21.
 
 ## Portability re-verified on HEAD $(git rev-parse --short HEAD)
 
