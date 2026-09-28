@@ -755,6 +755,29 @@ impl Server {
         }
     }
 
+    /// `-[DLWServer supportsPluginTLS]` (0x100067ee0) — cached in `support`
+    /// bits 8–9 upstream. YES when `plugin=shadow-tls`, or `pluginParam`
+    /// exists with `mode=quic` or `route=tls`/`wss`. On a plain socket it
+    /// makes `backendTlsSettings` non-nil, so the exit connection arms TLS
+    /// with the plugin peer.
+    pub fn supports_plugin_tls(&self) -> bool {
+        if self.plugin == "shadow-tls" {
+            return true;
+        }
+        // `pluginParam == nil` → NO: the dictionary itself must exist.
+        let has_param = !self.plugin_param.is_empty()
+            && serde_json::from_str::<serde_json::Value>(&self.plugin_param)
+                .ok()
+                .is_some_and(|v| v.is_object());
+        if !has_param {
+            return false;
+        }
+        self.plugin_param_get("mode").is_some_and(|v| v == "quic")
+            || self
+                .plugin_param_get("route")
+                .is_some_and(|v| v == "tls" || v == "wss")
+    }
+
     /// `-[DLWServer supportsTrojan]` (0x1000684ac) — `mux && type=="Trojan"`,
     /// which routes the connection through `DLWGostSession`.
     pub fn supports_trojan(&self) -> bool {
@@ -1446,6 +1469,24 @@ impl Registry {
                 depth: depth + 1,
             }));
         }
+        // `supportsPluginTLS` on a plain socket — `route=tls` (or a
+        // `mode=quic` pluginParam the socket classifier left plain) makes
+        // `backendTlsSettings` non-nil, so the exit connection arms TLS
+        // with the plugin peer. `shadow-tls` is excluded: its mimic runs
+        // at the socket level (`supportsPluginForward`), not as a backend
+        // TLS leg; `route=wss` was already consumed by the ws arm above
+        // and mux sockets own the session.
+        if srv.socket_kind(false) == SocketKind::Plain
+            && srv.plugin != "shadow-tls"
+            && srv.supports_plugin_tls()
+        {
+            return Ok(Box::new(Chain {
+                inner: b,
+                forward: Some(Box::new(TlsBackend::plugin(srv))),
+                server_addr: srv.dial_addr(),
+                depth: depth + 1,
+            }));
+        }
         Ok(b)
     }
 
@@ -1679,6 +1720,19 @@ impl TlsBackend {
             pin: srv.pin_sha256(),
             client: srv.client_auth(),
             stls: srv.shadow_tls_cfg(),
+        }
+    }
+
+    /// `-[DLWServer _backendPluginTlsSettings]` — the `plugin:YES` settings
+    /// surface: peer/insecure resolve through
+    /// `pluginTLSPeerWithAllowInsecure:`, everything else is identical to
+    /// `backendTlsSettings`.
+    pub fn plugin(srv: &Server) -> Self {
+        let (sni, allow_insecure) = srv.plugin_tls_peer();
+        TlsBackend {
+            sni,
+            allow_insecure,
+            ..Self::new(srv)
         }
     }
 
@@ -2440,6 +2494,40 @@ pub(crate) mod chain_tests {
         assert_eq!(ns_int_value(""), 0);
         assert_eq!(ns_int_value("12x9"), 12);
     }
+
+    /// `build_stream`'s plugin-TLS arm: `plugin=gost route=tls` on a plain
+    /// socket lifts the exit connection into `TlsBackend::plugin` — the
+    /// wire opens with a TLS ClientHello to the plugin peer, not the
+    /// Shadowsocks salt. `route=ws` keeps the plugin WS chain's GET.
+    #[test]
+    fn plugin_tls_route_arms_the_forward_tls_leg() {
+        for (route, tls) in [("tls", true), ("ws", false)] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let seen = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut b = [0u8; 3];
+                c.read_exact(&mut b).unwrap();
+                b
+            });
+            let mut srv = node("Shadowsocks", port);
+            srv.plugin = "gost".into();
+            srv.plugin_param = format!(r#"{{"route":"{route}"}}"#);
+            let b = Registry::builtin().build_stream(&srv, 0).unwrap();
+            // The dial rides a detached thread: for `tls` the handshake
+            // stalls awaiting a ServerHello the probe never sends — the
+            // wire bytes are the assertion, not dial's return.
+            std::thread::spawn(move || drop(b.dial("app.test:443")));
+            let head = seen.join().unwrap();
+            if tls {
+                assert_eq!(&head[..2], &[0x16, 0x03], "route={route}: TLS record");
+            } else {
+                // `route=ws` takes the plugin WS chain — the upgrade GET.
+                assert_eq!(head[0], b'G', "route={route}: HTTP GET");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2581,6 +2669,34 @@ mod mux_dispatch_tests {
         assert_eq!(srv.socket_kind(false), SocketKind::Mux);
         srv.mux = false;
         assert_eq!(srv.socket_kind(false), SocketKind::Plain);
+    }
+
+    /// `-[DLWServer supportsPluginTLS]` — `plugin=shadow-tls`, or a
+    /// `pluginParam` dict carrying `mode=quic`/`route=tls`/`route=wss`.
+    /// Anything else (no dict, other routes) leaves it NO.
+    #[test]
+    fn plugin_tls_matches_the_binary_predicate() {
+        let mut srv = s("Shadowsocks");
+        assert!(!srv.supports_plugin_tls(), "no plugin → NO");
+        srv.plugin = "shadow-tls".into();
+        assert!(srv.supports_plugin_tls(), "shadow-tls unconditionally");
+        srv.plugin = "gost".into();
+        assert!(!srv.supports_plugin_tls(), "no pluginParam → NO");
+        srv.plugin_param = r#"{"route":"tls"}"#.into();
+        assert!(srv.supports_plugin_tls(), "route=tls");
+        srv.plugin_param = r#"{"route":"wss"}"#.into();
+        assert!(srv.supports_plugin_tls(), "route=wss");
+        srv.plugin_param = r#"{"route":"ws"}"#.into();
+        assert!(!srv.supports_plugin_tls(), "route=ws is not TLS");
+        srv.plugin_param = r#"{"route":"mws"}"#.into();
+        assert!(!srv.supports_plugin_tls(), "mux route is not TLS");
+        srv.plugin_param = "garbage".into();
+        assert!(!srv.supports_plugin_tls(), "unparsable dict → NO");
+        srv.plugin = "v2ray-plugin".into();
+        srv.plugin_param = r#"{"mode":"quic"}"#.into();
+        assert!(srv.supports_plugin_tls(), "mode=quic");
+        srv.plugin_param = r#"{"mode":"websocket"}"#.into();
+        assert!(!srv.supports_plugin_tls(), "websocket mode → NO");
     }
 
     /// `-[DLWChainSocket setServer:]` — the socket-type precedence.
