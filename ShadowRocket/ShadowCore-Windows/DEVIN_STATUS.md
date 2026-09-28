@@ -362,3 +362,41 @@ DEFERRED (evidence collected, not yet ported):
   codec from `backendWriteVmessData`/`fragPacket` xudp arms.
 - mkcp backends: 0x400-arm writes only the serialized endpoint addr
   (line 48-54) — the END conn is a mux stream; mkcp always sessions.
+
+xudp non-mux codec — implemented (00477bbe)
+===========================================
+
+`backendXUDPPacketWithBuffer` + `DLWXUDPPacketParser` decoded live
+(IDA disasm of sub_1001D28B4/sub_1000C1A7C pinned the field layout):
+
+    [metaLen:2BE][00 00][status][option=01][network=02]
+    [port:2][atype][addr][globalId:8BE — first send only][len:2BE][payload]
+
+- metaLen counts status..addr(+globalId) = addr.len()+3(+8); the
+  `00 00` prefix sits OUTSIDE the count (v15 = v13 + 3).
+- status 1 = first packet (allocates globalId off qword_1008015F8,
+  sets flag 0x400000); status 2 = steady.
+- `sub_1001D28B4` emits `[port:2][atype][addr]`; `sub_1000C1A7C`
+  is a reserve, not an append.
+- Parser: per-byte state machine (states 0-14), metaLen > 0x200 is
+  a parse failure; status must be 1-4; option bit0 / metaLen>4
+  gates the network+addr walk.
+
+Rust: `VlessXudp` — udp==3 VLESS backends (direct + h2/xhttp
+members, enc and plain) take the cmd-3 session head
+(`request_head_mux`, v19→v27=0) and xudp-framed packets; udp==2
+stays UoT `[len][pkt]`. Recv skips `00 00`+metaLen wholesale,
+enforces the 0x200 bound, reassembles split reads, owns queued
+frames under backpressure like `VlessUdp`.
+
+VMess correction in the same commit: `security=zero` + udp==2 wraps
+each packet `[atype][addr][port]` — `backendEncodePacketWithBuffer`
+(flag 0x80000, `sub_1001D2980` order) — other securities keep bare
+chunks; VMess non-mux udp==3 correctly takes no wrap (the binary
+sets no flag for it — 0x40 is the var7==1 VLESS gate).
+
+Tests: 5 new (globalId first/steady wire bytes, split-read
+reassembly, >0x200 rejection, zero-cipher wrap gate).
+`cargo test --package shadowcore xudp` → 5/5 ok.
+`cargo test --package shadowcore backend::` → 413 passed, 0 failed,
+132 ignored (external-peer interop). Exit 0.
