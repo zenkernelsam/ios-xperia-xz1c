@@ -266,6 +266,8 @@ struct Shadowsocks {
     kcp_sessions: Mutex<Vec<Arc<super::kcptun::Session>>>,
     /// `plugin=cloak`'s group — pooled `DLWCloakSession`s.
     cloak_sessions: Mutex<Vec<Arc<crate::cloak::Session>>>,
+    /// `plugin=gost`'s group — pooled `DLWGostSession`s.
+    gost_sessions: Mutex<Vec<Arc<crate::gostmux::Session>>>,
 }
 
 /// Registry entry: build from a node description.
@@ -302,6 +304,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         key_len,
         kcp_sessions: Mutex::new(Vec::new()),
         cloak_sessions: Mutex::new(Vec::new()),
+        gost_sessions: Mutex::new(Vec::new()),
     }))
 }
 
@@ -335,6 +338,13 @@ impl Shadowsocks {
     fn cloak_session(&self) -> io::Result<Arc<crate::cloak::Session>> {
         let mut pool = self.cloak_sessions.lock().unwrap();
         super::vmess::cloak_conn(&self.srv, &mut pool)
+    }
+
+    /// `sessionWithServer:` for the gost pool — pooled `DLWGostSession`s;
+    /// `Cfg::for_server` resolves the `route=` arms from `pluginParam`.
+    fn gost_session(&self) -> io::Result<Arc<crate::gostmux::Session>> {
+        let mut pool = self.gost_sessions.lock().unwrap();
+        super::vmess::gost_conn(&self.srv, &mut pool)
     }
 
     /// The transport+obfs chain `backendConnectWithHost` builds — the
@@ -437,6 +447,13 @@ impl Backend for Shadowsocks {
             let stream = sess.open()?;
             return self.dial_over(Box::new(stream), target);
         }
+        // `plugin=gost` — socket type 2: the SS record layer rides a member
+        // stream on a pooled `DLWGostSession` (`MuxSessionKind::Gost`).
+        if self.srv.plugin == "gost" && self.srv.supports_mux() {
+            let sess = self.gost_session()?;
+            let stream = sess.open()?;
+            return self.dial_over(Box::new(stream), target);
+        }
         let header =
             encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if self.srv.obfs.is_empty() {
@@ -531,6 +548,20 @@ impl Backend for Shadowsocks {
             let stream = sess.open()?;
             let io = if self.srv.obfs.is_empty() {
                 Box::new(stream)
+            } else {
+                self.open_obfs_over(Box::new(stream), self.srv.needs_tls_wrap())?
+            };
+            let mut st = RecordStream::over(io, self.params())?;
+            st.write_all(&head)?;
+            st.flush()?;
+            Box::new(st)
+        } else if self.srv.plugin == "gost" && self.srv.supports_mux() {
+            // `plugin=gost` — UoT rides a `DLWGostSession` member; the gost
+            // frame layer drops `isDatagram`, so packets share the dialect.
+            let sess = self.gost_session()?;
+            let stream = sess.open()?;
+            let io = if self.srv.obfs.is_empty() {
+                Box::new(stream) as Box<dyn Stream>
             } else {
                 self.open_obfs_over(Box::new(stream), self.srv.needs_tls_wrap())?
             };

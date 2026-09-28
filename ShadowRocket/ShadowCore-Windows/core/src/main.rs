@@ -27,6 +27,7 @@ mod doq;
 mod ecs;
 mod fakeip;
 mod fragment;
+mod gostmux;
 mod group_test;
 mod h2;
 mod h2mux;

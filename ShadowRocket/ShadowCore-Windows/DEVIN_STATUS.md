@@ -1,4 +1,50 @@
 
+## A73: `DLWGostSession` — plugin=gost mux dialect + mux-Trojan
+
+Full session dialect decoded from the binary (`-_DLWGostSession_*`
+corpus + live `py_eval`) and implemented as `core/src/gostmux.rs`:
+
+- **Selection**: `plugin=gost` → `MuxSessionKind::Gost`; Trojan+mux
+  nodes (`supports_trojan`) route the same session class — matches the
+  binary's `sessionClass` arm.
+- **Frame dialect**: per-byte smux-v2-style `[ver=01][cmd][len:2LE]
+  [sid:4LE][body]`; cmd 0 SYN / 1 FIN-or-data / 2 data / 3 UDP-assoc /
+  4 / ≥5 kills session. First write on a member prepends a len-0 SYN
+  (`number==0` arm in `wrapPayload`). `isDatagram` is dropped — all
+  payloads frame identically. Close = `[01 01 00 00][sid]`; WS ping →
+  pong `8A 00`.
+- **WS handshake**: own builder — `GET /ws` (path from
+  `pluginParam["path"]`, `/` prefixed; trojan uses `server.path`),
+  fixed header order `Host / User-Agent: Mozilla/5.0 /
+  Sec-WebSocket-Key / Sec-WebSocket-Version: 13 / Connection: Upgrade /
+  Upgrade: websocket`; Host elides :443 on TLS / :80 plain, or always
+  under `skipHTTPHostPort`. llhttp 101-gate → `wsHandshake=2`; tag-5
+  trailing bytes are llhttp-consumed, never mux-parsed.
+- **TLS**: `supportsTrojan` → `backendTlsSettings`; `usingTLS` →
+  `backendPluginTlsSettings`; else plain TCP.
+- **Trojan mux head**: `[sha224(password)][0D 0A][0x7F][03 08
+  "MUX_CONN" 00 00 0D 0A]` — a Trojan CONNECT to "MUX_CONN":0 — then
+  encrypt→WS-wrap→write (`sendTrojanUserHash`, verified it does NOT
+  write raw).
+- **SS crypto layer** (trojan with `proto=shadowsocks` only): shared
+  `wa_shadowsocks` AEAD — salt-init read of keyLen+16 bytes, then
+  len-prefix records; `cipher::ss` Sealer/Opener reused.
+- **Members**: backend head travels as the member's first in-band
+  payload — mux-Trojan writes `[0x01|0x03][wa_address_s]`; SS gets a
+  `RecordStream` on the member; VMess/VLESS/SSR compose like the h2
+  arms.
+- **Pooling**: `SessionPool` impl (idle-expire, ≤7 streams = is_full)
+  wired through `mux_pick`; pools added to VMess/VLESS/SS/SSR/Trojan.
+
+Evidence: `parseMuxBuffer` state machine, `wrapPayload`/`closeStream
+WithId`/`didReadData` tag map (6/7/9/10/11 + raw-TCP tags 1-4),
+`didConnectToHost` handshake + `tlsSettingsForTcpSocket`,
+`sendTrojanUserHash`, constants `55FA8A`/`55FA8F`/`55FA94`/`55FAA3`.
+
+Verified: `cargo check` exit 0 (windows-gnullvm + llvm-mingw gcc);
+12/12 `gostmux::` tests green; backend suite 412/413 (snell mux race
+flake — passes isolated, untouched area); `cargo fmt` clean.
+
 ## Portability re-verified on HEAD $(git rev-parse --short HEAD)
 
 `cargo check --target` for all five cross targets on the post-sweep

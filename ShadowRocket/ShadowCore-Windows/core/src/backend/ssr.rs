@@ -38,6 +38,8 @@ pub struct Ssr {
     kcp_sessions: Mutex<Vec<Arc<super::kcptun::Session>>>,
     /// `plugin=cloak`'s group — pooled `DLWCloakSession`s.
     cloak_sessions: Mutex<Vec<Arc<crate::cloak::Session>>>,
+    /// `plugin=gost`'s group — pooled `DLWGostSession`s.
+    gost_sessions: Mutex<Vec<Arc<crate::gostmux::Session>>>,
 }
 
 /// `g_tcp_mss` — the constant the relay init writes into `server_info`.
@@ -52,6 +54,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         srv: srv.clone(),
         kcp_sessions: Mutex::new(Vec::new()),
         cloak_sessions: Mutex::new(Vec::new()),
+        gost_sessions: Mutex::new(Vec::new()),
     }))
 }
 
@@ -93,6 +96,13 @@ impl Backend for Ssr {
         // stream on a pooled `DLWCloakSession`.
         if self.srv.plugin == "cloak" && self.srv.supports_mux() {
             let sess = self.cloak_session()?;
+            let stream = sess.open()?;
+            return self.dial_inner(Box::new(stream), target);
+        }
+        // `plugin=gost` — socket type 2: the SSR pipeline rides a member
+        // stream on a pooled `DLWGostSession`.
+        if self.srv.plugin == "gost" && self.srv.supports_mux() {
+            let sess = self.gost_session()?;
             let stream = sess.open()?;
             return self.dial_inner(Box::new(stream), target);
         }
@@ -152,6 +162,12 @@ impl Ssr {
     fn cloak_session(&self) -> io::Result<Arc<crate::cloak::Session>> {
         let mut pool = self.cloak_sessions.lock().unwrap();
         super::vmess::cloak_conn(&self.srv, &mut pool)
+    }
+
+    /// `sessionWithServer:` for the gost pool — pooled `DLWGostSession`s.
+    fn gost_session(&self) -> io::Result<Arc<crate::gostmux::Session>> {
+        let mut pool = self.gost_sessions.lock().unwrap();
+        super::vmess::gost_conn(&self.srv, &mut pool)
     }
 
     fn dial_inner(&self, io: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {

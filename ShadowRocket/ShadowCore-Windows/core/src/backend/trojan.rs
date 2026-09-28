@@ -22,7 +22,7 @@ use crate::socks::{decode_addr, encode_addr, encode_addr_parts};
 use crate::tls;
 use sha2::{Digest, Sha224};
 use std::io::{self, Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// CONNECT.
 pub const CMD_CONNECT: u8 = 0x01;
@@ -65,6 +65,9 @@ struct Trojan {
     /// The node description — the obfs layers (`websocket`/`httpupgrade`)
     /// draw their path/Host/headers from it.
     srv: Server,
+    /// `mux=1`'s `DLWMuxSessionGroup` — pooled `DLWGostSession`s; members'
+    /// first payload is `generateMuxData`'s `[cmd][wa_address]`.
+    gost_sessions: Mutex<Vec<Arc<crate::gostmux::Session>>>,
 }
 
 /// Registry entry: build from a node description.
@@ -103,6 +106,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         password: srv.password.clone(),
         tls,
         srv: srv.clone(),
+        gost_sessions: Mutex::new(Vec::new()),
     }))
 }
 
@@ -164,6 +168,13 @@ impl Trojan {
                 Ok(Box::new(obfs::SeedStream::new(tail, io)))
             }
         }
+    }
+
+    /// `sessionWithServer:` for the mux-Trojan pool — pick-or-open against
+    /// pooled `DLWGostSession`s (the `supportsTrojan` arm of `sessionClass`).
+    fn gost_session(&self) -> io::Result<Arc<crate::gostmux::Session>> {
+        let mut pool = self.gost_sessions.lock().unwrap();
+        super::vmess::gost_conn(&self.srv, &mut pool)
     }
 
     /// `dial`'s body with the node transport parameterised — `dial_over`
@@ -336,6 +347,20 @@ impl Backend for Trojan {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        // `mux=1` → socket type 2, `DLWGostSession`: the member's first
+        // payload is `generateMuxData`'s `[0x01][wa_address]` — cmd 1
+        // (`SOCKS_CONNECT`) with the Trojan ATYP block — then raw data.
+        if self.srv.supports_trojan() {
+            let sess = self.gost_session()?;
+            let mut member = sess.open()?;
+            let mut head = vec![CMD_CONNECT];
+            head.extend_from_slice(
+                &encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            );
+            member.write_all(&head)?;
+            member.flush()?;
+            return Ok(Box::new(member));
+        }
         self.dial_inner(None, target)
     }
 
@@ -357,6 +382,28 @@ impl Backend for Trojan {
         _quic: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
         let target = format!("{host}:{port}");
+        let addr = encode_addr_parts(host, port)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if self.srv.supports_trojan() {
+            // `generateMuxData`'s datagram arm: `[0x03][wa_address]` on a
+            // gost member, Trojan's `[addr][len:2][CRLF][payload]` framing
+            // on top.
+            let sess = self.gost_session()?;
+            let mut member = sess.open()?;
+            let mut head = vec![CMD_UDP_ASSOCIATE];
+            head.extend_from_slice(&addr);
+            member.write_all(&head)?;
+            member.flush()?;
+            member.set_nonblocking(true)?;
+            return Ok(Box::new(TrojanUdp {
+                inner: Box::new(member),
+                addr,
+                out: Vec::new(),
+                out_off: 0,
+                wire: Vec::new(),
+                wire_off: 0,
+            }));
+        }
         let head = request_head(&self.password, CMD_UDP_ASSOCIATE, &target)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let addr = encode_addr_parts(host, port)
