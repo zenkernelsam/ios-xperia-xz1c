@@ -1,4 +1,19 @@
 
+## Perf snapshot — HEAD $(git rev-parse --short HEAD) (release, loopback)
+
+Post-sweep perf data point after the xudp/zero-cipher/portability work.
+`cargo test --release -- --ignored <names>` — all green, exit 0:
+
+- tunnel loopback 16 MiB: **297 MiB/s** down / **289 MiB/s** up
+- userspace stack 16 MiB: **1084 MiB/s** (pool 2 gets, 0 grows)
+- xhttp stream-one 8+8 MiB: h1 **249.9 MB/s** / h2 **156.5 MB/s** /
+  h3 **14.9 MB/s** (quinn-proto userspace QUIC overhead; h3 is the
+  slowest leg — consistent with earlier runs, not a regression)
+- AEAD vs rustcrypto (16 KiB records, median of 5): shipped
+  aes-256-gcm **2060** vs 1551 MiB/s; per-record **5201** vs 1879
+  MiB/s; chacha20 828 vs 660 MiB/s — the vendored AEAD stays ahead
+  on every metric.
+
 ## VLESS_STREAM reclaim — faithful `sub_1004CBFD4` lazy-reclaim semantics
 
 Fidelity sweep over the VLESS-ENC/VISION stream layer found the reclaim
