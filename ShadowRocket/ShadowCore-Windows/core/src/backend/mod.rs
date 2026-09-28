@@ -437,50 +437,14 @@ impl Server {
                 self.allow_insecure,
             )
         } else {
-            let host = self
-                .plugin_param_get("host")
-                .filter(|s| !s.is_empty())
-                .map(|h| {
-                    let vmess_h2 = matches!(self.kind.as_str(), "Vmess" | "VLESS")
-                        && matches!(self.obfs.as_str(), "h2" | "grpc");
-                    if (self.kind == "Brook" && self.obfs == "wss")
-                        || (vmess_h2 && h == "www.example.com")
-                    {
-                        // `pluginTLSPeer`'s per-type fallbacks — Brook-wss
-                        // prefers `obfsHost`; h2/grpc vmess treat the
-                        // sentinel host as unset.
-                        if vmess_h2 {
-                            self.plugin_param_get("address")
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| self.host.clone())
-                        } else {
-                            let oh = self.obfs_host();
-                            if oh.is_empty() {
-                                h
-                            } else {
-                                oh
-                            }
-                        }
-                    } else {
-                        h
-                    }
-                });
-            let peer = self
-                .plugin_param_get("peer")
-                .filter(|s| !s.is_empty())
-                .or(host)
-                .or_else(|| self.plugin_param_get("address").filter(|s| !s.is_empty()))
-                .unwrap_or_else(|| self.host.clone());
-            let insecure = self
-                .plugin_param_raw("allowInsecure")
-                .map(|v| match &v {
-                    serde_json::Value::Bool(b) => *b,
-                    serde_json::Value::String(s) => s == "true" || s == "1",
-                    serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
-                    _ => false,
-                })
-                .unwrap_or(false);
-            (peer, insecure)
+            let (peer, insecure) = self.plugin_tls_peer();
+            return Some(crate::shadowtls::ShadowTlsCfg {
+                version,
+                peer,
+                password,
+                allow_insecure: insecure,
+                alpn: Vec::new(),
+            });
         };
         Some(crate::shadowtls::ShadowTlsCfg {
             version,
@@ -489,6 +453,59 @@ impl Server {
             allow_insecure,
             alpn: Vec::new(),
         })
+    }
+
+    /// `pluginTLSPeerWithAllowInsecure:` (0x100062854) — resolves
+    /// `peer`, then `host` (Brook-wss uses `obfsHost || host`;
+    /// Vmess/VLESS h2|grpc treat a `www.example.com` host as empty and
+    /// fall to `address || host`), then `pluginParam.address`, then
+    /// `host`; `allowInsecure` comes from `pluginParam.allowInsecure`
+    /// only — nil.boolValue == 0.
+    pub fn plugin_tls_peer(&self) -> (String, bool) {
+        let host = self
+            .plugin_param_get("host")
+            .filter(|s| !s.is_empty())
+            .map(|h| {
+                let vmess_h2 = matches!(self.kind.as_str(), "Vmess" | "VLESS")
+                    && matches!(self.obfs.as_str(), "h2" | "grpc");
+                if (self.kind == "Brook" && self.obfs == "wss")
+                    || (vmess_h2 && h == "www.example.com")
+                {
+                    // `pluginTLSPeer`'s per-type fallbacks — Brook-wss
+                    // prefers `obfsHost`; h2/grpc vmess treat the
+                    // sentinel host as unset.
+                    if vmess_h2 {
+                        self.plugin_param_get("address")
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| self.host.clone())
+                    } else {
+                        let oh = self.obfs_host();
+                        if oh.is_empty() {
+                            h
+                        } else {
+                            oh
+                        }
+                    }
+                } else {
+                    h
+                }
+            });
+        let peer = self
+            .plugin_param_get("peer")
+            .filter(|s| !s.is_empty())
+            .or(host)
+            .or_else(|| self.plugin_param_get("address").filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| self.host.clone());
+        let insecure = self
+            .plugin_param_raw("allowInsecure")
+            .map(|v| match &v {
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::String(s) => s == "true" || s == "1",
+                serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                _ => false,
+            })
+            .unwrap_or(false);
+        (peer, insecure)
     }
 
     /// `supportsPluginForward`'s socket-level wrap — when the plugin is

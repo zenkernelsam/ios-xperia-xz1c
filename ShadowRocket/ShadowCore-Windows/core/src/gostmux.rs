@@ -49,11 +49,6 @@ use crate::io_util::Stream;
 // Config — `initWithDelegate:server:options:`'s flags, resolved once.
 // ============================================================================
 
-/// `-boolValue` on a `pluginParam` entry: "true"/"yes"/non-zero.
-fn boolish(v: &str) -> bool {
-    v == "true" || v == "yes" || v.parse::<i64>().map(|n| n != 0).unwrap_or(false)
-}
-
 /// The route flags `initWithDelegate:` computes from the server.
 pub struct Cfg {
     /// `usingTLS` — always for a Trojan node; `mwss`/`mtls` routes.
@@ -129,25 +124,21 @@ impl Cfg {
         } else {
             let route = srv.plugin_param_get("route").unwrap_or_default();
             let get = |k: &str| srv.plugin_param_get(k).filter(|s| !s.is_empty());
+            // `peer`/`host`/`address` in order; none set → `v9`, the
+            // connect address (server host).
             let ws_host = get("peer")
                 .or_else(|| get("host"))
                 .or_else(|| get("address"))
-                .unwrap_or_default();
-            let insecure = srv
-                .plugin_param_get("allowInsecure")
-                .map(|v| boolish(&v))
-                .unwrap_or(false);
+                .unwrap_or_else(|| srv.host.clone());
+            // `backendPluginTlsSettings` → `pluginTLSPeerWithAllowInsecure:`.
+            let (sni, insecure) = srv.plugin_tls_peer();
             Cfg {
                 tls: route == "mwss" || route == "mtls",
                 ws: route == "mws" || route == "mwss",
                 trojan: false,
                 quic: route == "quic" || route == "mquic",
                 path: get("path").unwrap_or_else(|| "/ws".into()),
-                sni: if ws_host.is_empty() {
-                    srv.host.clone()
-                } else {
-                    ws_host.clone()
-                },
+                sni,
                 ws_host,
                 insecure,
                 skip_port: true,
@@ -164,17 +155,20 @@ impl Cfg {
 
 /// `wrapPayload:isDatagram:streamId:number:` — `number == 0` prepends the
 /// len-0 cmd-0 SYN frame ahead of the cmd-2 data frame. `isDatagram` is
-/// dropped on this path in the binary too.
+/// dropped on this path in the binary too. The length is taken as a u16
+/// *before* the copy — a >64 KiB write loses its tail on the wire just
+/// like `v19 = (unsigned __int16)length` truncates it there.
 fn wrap(sid: u32, first: bool, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + payload.len());
+    let n = payload.len() as u16;
+    let mut out = Vec::with_capacity(16 + n as usize);
     if first {
         out.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
         out.extend_from_slice(&sid.to_le_bytes());
     }
     out.extend_from_slice(&[0x01, 0x02]);
-    out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    out.extend_from_slice(&n.to_le_bytes());
     out.extend_from_slice(&sid.to_le_bytes());
-    out.extend_from_slice(payload);
+    out.extend_from_slice(&payload[..n as usize]);
     out
 }
 
@@ -510,15 +504,20 @@ impl WsIn {
                     let n = u16::from_be_bytes([self.hdr[0], self.hdr[1]]) as usize;
                     self.hdr.clear();
                     self.body.clear();
-                    self.st = if n == 0 {
-                        WsSt::Hdr
+                    self.st = WsSt::Hdr;
+                    // tag 10's arm disconnects even on a 0-length body; the
+                    // tag-9 arm treats it as a parse no-op and re-arms.
+                    if n == 0 {
+                        if last {
+                            return Some(WsEv::Last(Vec::new()));
+                        }
                     } else {
-                        WsSt::Body {
+                        self.st = WsSt::Body {
                             n,
                             ping: false,
                             last,
-                        }
-                    };
+                        };
+                    }
                 }
                 None
             }
@@ -1381,5 +1380,74 @@ mod tests {
         let mut out2 = Vec::new();
         dec.feed(&wire2, &mut out2).unwrap();
         assert_eq!(out2, wrap(1, false, b"x"));
+    }
+
+    /// `v19 = (unsigned __int16)length` — a >64 KiB payload truncates the
+    /// field *and* the copied body; the wire never sees the tail.
+    #[test]
+    fn wrap_truncates_over_64k() {
+        let payload = vec![0xABu8; 0x1_0005];
+        let got = wrap(7, false, &payload);
+        let n = (0x1_0005usize & 0xFFFF) as usize; // u16 truncation → 5
+        assert_eq!(&got[..4], &[0x01, 0x02, n as u8, (n >> 8) as u8]);
+        assert_eq!(&got[4..8], &7u32.to_le_bytes());
+        assert_eq!(got.len(), 8 + n);
+        assert!(got[8..].iter().all(|&b| b == 0xAB));
+    }
+
+    /// `didConnectToHost:`'s non-trojan host chain — `peer`/`host`/
+    /// `address` pluginParam keys in order, else the connect address.
+    #[test]
+    fn ws_host_falls_back_to_connect_address() {
+        let mut g = srv_json("Shadowsocks", serde_json::json!({"route": "mws"}));
+        g.plugin = "gost".into();
+        let c = Cfg::for_server(&g);
+        assert_eq!(c.ws_host, "203.0.113.9");
+        assert_eq!(c.sni, "203.0.113.9");
+        // `address` participates when peer/host are absent.
+        let mut g2 = srv_json(
+            "Shadowsocks",
+            serde_json::json!({
+                "route": "mws", "address": "alt.example"
+            }),
+        );
+        g2.plugin = "gost".into();
+        let c2 = Cfg::for_server(&g2);
+        assert_eq!(c2.ws_host, "alt.example");
+    }
+
+    /// `pluginTLSPeerWithAllowInsecure:` — the `www.example.com` sentinel
+    /// on a Vmess h2/grpc node falls through to `address`.
+    #[test]
+    fn plugin_tls_peer_sentinel() {
+        let mut v = srv_json(
+            "Vmess",
+            serde_json::json!({
+                "host": "www.example.com", "address": "real.example"
+            }),
+        );
+        v.obfs = "h2".into();
+        let (peer, _) = v.plugin_tls_peer();
+        assert_eq!(peer, "real.example");
+        // peer wins outright when set.
+        let mut v2 = srv_json(
+            "Vmess",
+            serde_json::json!({
+                "peer": "sni.example", "host": "www.example.com",
+                "address": "real.example"
+            }),
+        );
+        v2.obfs = "h2".into();
+        assert_eq!(v2.plugin_tls_peer().0, "sni.example");
+    }
+
+    /// Tag 8's arm (never initiated upstream, kept for parity): a 0-length
+    /// tag-10 body still disconnects.
+    #[test]
+    fn ws_ext_last_empty_disconnects() {
+        let mut w = WsIn::new();
+        w.st = WsSt::ExtLast;
+        assert!(w.feed(0).is_none());
+        assert!(matches!(w.feed(0), Some(WsEv::Last(b)) if b.is_empty()));
     }
 }
