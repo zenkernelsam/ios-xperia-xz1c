@@ -19,7 +19,7 @@ use crate::io_util::Stream;
 use crate::socks::{encode_addr, encode_addr_parts};
 use crate::tls;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 
 /// How much one read may pull off the socket.
@@ -327,29 +327,7 @@ impl Shadowsocks {
     /// non-full `DLWKcpSession` or open a fresh UDP session at host:port.
     fn kcp_session(&self) -> io::Result<Arc<super::kcptun::Session>> {
         let mut pool = self.kcp_sessions.lock().unwrap();
-        if let Some(s) =
-            super::vmess::mux_pick(&mut pool, super::vmess::mux_idle_timeout(&self.srv))
-        {
-            return Ok(s);
-        }
-        let cfg = serde_json::from_str::<serde_json::Value>(&self.srv.plugin_param)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .map(|m| super::kcptun::Cfg::from_plugin_params(&m))
-            .unwrap_or_default();
-        let addr = (&*self.srv.host, self.srv.port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| {
-                invalid(format!(
-                    "{}:{} resolves to nothing",
-                    self.srv.host, self.srv.port
-                ))
-            })?;
-        let sess = super::kcptun::connect(addr, cfg)?;
-        let sess = Arc::new(sess);
-        pool.push(sess.clone());
-        Ok(sess)
+        super::vmess::kcp_conn(&self.srv, &mut pool)
     }
 
     /// `sessionWithServer:` for the cloak pool — same pick-or-open contract

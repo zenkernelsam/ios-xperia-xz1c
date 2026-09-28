@@ -307,6 +307,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             h2_sessions: Mutex::new(Vec::new()),
             xhttp_sessions: Mutex::new(Vec::new()),
             cloak_sessions: Mutex::new(Vec::new()),
+            kcp_sessions: Mutex::new(Vec::new()),
         })),
         other => Err(format!(
             "{other} is not one of the two protocols this backend serves"
@@ -331,6 +332,7 @@ fn vmess_backend(srv: &Server, uuid: [u8; 16]) -> Vmess {
         h2_sessions: Mutex::new(Vec::new()),
         xhttp_sessions: Mutex::new(Vec::new()),
         cloak_sessions: Mutex::new(Vec::new()),
+        kcp_sessions: Mutex::new(Vec::new()),
     }
 }
 
@@ -351,6 +353,8 @@ struct Vmess {
     xhttp_sessions: Mutex<Vec<Arc<crate::xhttp::XhttpSession>>>,
     /// The `DLWCloakSession` group — `plugin=cloak` members.
     cloak_sessions: Mutex<Vec<Arc<crate::cloak::Session>>>,
+    /// The `DLWKcpSession` group — `plugin=kcptun` members.
+    kcp_sessions: Mutex<Vec<Arc<crate::backend::kcptun::Session>>>,
 }
 
 impl Vmess {
@@ -522,6 +526,55 @@ impl Vmess {
         cloak_conn(&self.srv, &mut g)
     }
 
+    fn kcp_conn_pool(&self) -> io::Result<Arc<crate::backend::kcptun::Session>> {
+        let mut g = self.kcp_sessions.lock().unwrap();
+        kcp_conn(&self.srv, &mut g)
+    }
+
+    /// `plugin=kcptun` dial: a `DLWKcpSession` smux member stream carries
+    /// the whole VMess exchange — same member contract as the h2/cloak arms.
+    fn dial_kcp(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        let sess = self.kcp_conn_pool()?;
+        let mut member = crate::backend::kcptun::open(&sess)?;
+        let (head, keys) = vmess::request_header(
+            &self.uuid,
+            target,
+            vmess::CMD_TCP,
+            now_secs(),
+            self.sec,
+            self.masked(),
+        )
+        .map_err(invalid)?;
+        member.write_all(&head)?;
+        Ok(Box::new(
+            VmessStream::new(Box::new(member), keys, self.sec, self.masked(), false)
+                .map_err(invalid)?,
+        ))
+    }
+
+    /// The kcptun datagram twin: cmd-2 head on the member, vmess per-chunk
+    /// datagram framing on top.
+    fn dial_udp_kcp(&self, host: &str, port: u16) -> io::Result<Box<dyn Datagrams>> {
+        let sess = self.kcp_conn_pool()?;
+        let mut member = crate::backend::kcptun::open(&sess)?;
+        let (head, keys) = vmess::request_header(
+            &self.uuid,
+            &format!("{host}:{port}"),
+            vmess::CMD_UDP,
+            now_secs(),
+            self.sec,
+            self.masked(),
+        )
+        .map_err(invalid)?;
+        member.write_all(&head)?;
+        member.set_nonblocking(true)?;
+        Ok(Box::new(VmessUdp {
+            stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
+                .map_err(invalid)?,
+            addr: vmess_udp_addr(&self.srv, self.sec, &format!("{host}:{port}"))?,
+        }))
+    }
+
     /// `plugin=cloak` dial: a `DLWCloakSession` member stream carries the
     /// whole VMess exchange — same layering as the h2 arm (the member runs
     /// its own head + body crypto as stream DATA).
@@ -667,6 +720,31 @@ impl SessionPool for crate::cloak::Session {
     }
 }
 
+/// `sessionWithServer:` for `plugin=kcptun` — pick-or-open against the
+/// `DLWKcpSession` group; shared by every backend kind whose server can
+/// name the plugin (Vmess/VLESS too — `sessionClass` doesn't gate on kind).
+pub(crate) fn kcp_conn(
+    srv: &Server,
+    pool: &mut Vec<Arc<crate::backend::kcptun::Session>>,
+) -> io::Result<Arc<crate::backend::kcptun::Session>> {
+    if let Some(s) = mux_pick(pool, mux_idle_timeout(srv)) {
+        return Ok(s);
+    }
+    let cfg = serde_json::from_str::<serde_json::Value>(&srv.plugin_param)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .map(|m| crate::backend::kcptun::Cfg::from_plugin_params(&m))
+        .unwrap_or_default();
+    let addr = (&*srv.host, srv.port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| invalid(format!("{}:{} resolves to nothing", srv.host, srv.port)))?;
+    let sess = crate::backend::kcptun::connect(addr, cfg)?;
+    let sess = Arc::new(sess);
+    pool.push(sess.clone());
+    Ok(sess)
+}
+
 /// `sessionWithServer:` for `plugin=cloak` — pick-or-open against the
 /// `DLWCloakSession` group; shared by every backend kind whose server can
 /// name the plugin. `initWithOptions:` fails hard without an option dict.
@@ -717,14 +795,15 @@ fn mux_route(srv: &Server, datagram: bool) -> io::Result<Option<crate::backend::
             kind @ (crate::backend::MuxSessionKind::V2ray
             | crate::backend::MuxSessionKind::Http2
             | crate::backend::MuxSessionKind::Xhttp
-            | crate::backend::MuxSessionKind::Cloak) => Ok(Some(kind)),
+            | crate::backend::MuxSessionKind::Cloak
+            | crate::backend::MuxSessionKind::Kcp) => Ok(Some(kind)),
             kind => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
                     "{}: mux session kind {kind:?} is the binary's choice but \
                      only DLWV2raySession (mux.cool), DLWHTTP2Session, \
-                     DLWXHTTPSession (h1 dialect) and DLWCloakSession are \
-                     implemented",
+                     DLWXHTTPSession (h1 dialect), DLWCloakSession and \
+                     DLWKcpSession are implemented",
                     srv.kind
                 ),
             )),
@@ -759,6 +838,7 @@ impl Backend for Vmess {
             Some(crate::backend::MuxSessionKind::Http2) => return self.dial_h2(target),
             Some(crate::backend::MuxSessionKind::Xhttp) => return self.dial_xhttp(target),
             Some(crate::backend::MuxSessionKind::Cloak) => return self.dial_cloak(target),
+            Some(crate::backend::MuxSessionKind::Kcp) => return self.dial_kcp(target),
             _ => {}
         }
         let (head, keys) = vmess::request_header(
@@ -822,6 +902,9 @@ impl Backend for Vmess {
             Some(crate::backend::MuxSessionKind::Cloak) => {
                 return self.dial_udp_cloak(host, port);
             }
+            Some(crate::backend::MuxSessionKind::Kcp) => {
+                return self.dial_udp_kcp(host, port);
+            }
             _ => {}
         }
         // The UDP command runs on the same connection the stream dial would
@@ -862,6 +945,8 @@ struct Vless {
     xhttp_sessions: Mutex<Vec<Arc<crate::xhttp::XhttpSession>>>,
     /// The `DLWCloakSession` group — `plugin=cloak` members.
     cloak_sessions: Mutex<Vec<Arc<crate::cloak::Session>>>,
+    /// The `DLWKcpSession` group — `plugin=kcptun` members.
+    kcp_sessions: Mutex<Vec<Arc<crate::backend::kcptun::Session>>>,
 }
 
 impl Vless {
@@ -911,6 +996,11 @@ impl Vless {
     fn cloak_conn(&self) -> io::Result<Arc<crate::cloak::Session>> {
         let mut g = self.cloak_sessions.lock().unwrap();
         cloak_conn(&self.srv, &mut g)
+    }
+
+    fn kcp_conn_pool(&self) -> io::Result<Arc<crate::backend::kcptun::Session>> {
+        let mut g = self.kcp_sessions.lock().unwrap();
+        kcp_conn(&self.srv, &mut g)
     }
 
     /// h2/xhttp member arm: flag 0x400 (`server.mux` — mux.cool) is clear
@@ -1029,6 +1119,12 @@ impl Backend for Vless {
                 let member = sess.open()?;
                 return self.vless_member(Box::new(member), target);
             }
+            Some(crate::backend::MuxSessionKind::Kcp) => {
+                // `plugin=kcptun` — a smux member on `DLWKcpSession`.
+                let sess = self.kcp_conn_pool()?;
+                let member = crate::backend::kcptun::open(&sess)?;
+                return self.vless_member(Box::new(member), target);
+            }
             _ => {}
         }
         // VLESS Encryption (mux-off only): `vlessStreamInit` owns the
@@ -1112,6 +1208,11 @@ impl Backend for Vless {
             Some(crate::backend::MuxSessionKind::Cloak) => {
                 let sess = self.cloak_conn()?;
                 let member = sess.open()?;
+                return self.vless_udp_member(Box::new(member), &format!("{host}:{port}"));
+            }
+            Some(crate::backend::MuxSessionKind::Kcp) => {
+                let sess = self.kcp_conn_pool()?;
+                let member = crate::backend::kcptun::open(&sess)?;
                 return self.vless_udp_member(Box::new(member), &format!("{host}:{port}"));
             }
             _ => {}

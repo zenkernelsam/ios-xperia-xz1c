@@ -23,7 +23,7 @@
 //! cipher, matching the `v15` null-check in `encryptData:host:port:`.
 
 use std::io::{self, Read, Write};
-use std::net::{ToSocketAddrs, UdpSocket};
+use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{Backend, Datagrams, Server};
@@ -36,6 +36,8 @@ pub struct Ssr {
     srv: Server,
     /// `plugin=kcptun`'s `DLWMuxSessionGroup` — see `ss::Shadowsocks`.
     kcp_sessions: Mutex<Vec<Arc<super::kcptun::Session>>>,
+    /// `plugin=cloak`'s group — pooled `DLWCloakSession`s.
+    cloak_sessions: Mutex<Vec<Arc<crate::cloak::Session>>>,
 }
 
 /// `g_tcp_mss` — the constant the relay init writes into `server_info`.
@@ -49,6 +51,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     Ok(Box::new(Ssr {
         srv: srv.clone(),
         kcp_sessions: Mutex::new(Vec::new()),
+        cloak_sessions: Mutex::new(Vec::new()),
     }))
 }
 
@@ -84,6 +87,13 @@ impl Backend for Ssr {
         if self.srv.plugin == "kcptun" && self.srv.supports_mux() {
             let sess = self.kcp_session()?;
             let stream = super::kcptun::open(&sess)?;
+            return self.dial_inner(Box::new(stream), target);
+        }
+        // `plugin=cloak` — socket type 2: the SSR pipeline rides a member
+        // stream on a pooled `DLWCloakSession`.
+        if self.srv.plugin == "cloak" && self.srv.supports_mux() {
+            let sess = self.cloak_session()?;
+            let stream = sess.open()?;
             return self.dial_inner(Box::new(stream), target);
         }
         let tcp = crate::chain_proxy::connect_server(&self.srv)?;
@@ -135,29 +145,13 @@ impl Ssr {
     /// non-full `DLWKcpSession` or open a fresh UDP session at host:port.
     fn kcp_session(&self) -> io::Result<Arc<super::kcptun::Session>> {
         let mut pool = self.kcp_sessions.lock().unwrap();
-        if let Some(s) =
-            super::vmess::mux_pick(&mut pool, super::vmess::mux_idle_timeout(&self.srv))
-        {
-            return Ok(s);
-        }
-        let cfg = serde_json::from_str::<serde_json::Value>(&self.srv.plugin_param)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .map(|m| super::kcptun::Cfg::from_plugin_params(&m))
-            .unwrap_or_default();
-        let addr = (&*self.srv.host, self.srv.port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| {
-                invalid(format!(
-                    "{}:{} resolves to nothing",
-                    self.srv.host, self.srv.port
-                ))
-            })?;
-        let sess = super::kcptun::connect(addr, cfg)?;
-        let sess = Arc::new(sess);
-        pool.push(sess.clone());
-        Ok(sess)
+        super::vmess::kcp_conn(&self.srv, &mut pool)
+    }
+
+    /// `sessionWithServer:` for the cloak pool — pooled `DLWCloakSession`s.
+    fn cloak_session(&self) -> io::Result<Arc<crate::cloak::Session>> {
+        let mut pool = self.cloak_sessions.lock().unwrap();
+        super::vmess::cloak_conn(&self.srv, &mut pool)
     }
 
     fn dial_inner(&self, io: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
