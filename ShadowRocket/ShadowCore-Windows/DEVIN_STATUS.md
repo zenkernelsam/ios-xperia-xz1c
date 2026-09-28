@@ -400,3 +400,13 @@ reassembly, >0x200 rejection, zero-cipher wrap gate).
 `cargo test --package shadowcore xudp` → 5/5 ok.
 `cargo test --package shadowcore backend::` → 413 passed, 0 failed,
 132 ignored (external-peer interop). Exit 0.
+
+mkcp session routing — verified, not a gap
+==========================================
+The DEFERRED note resolved: `supports_mux` lists `obfs=mkcp` →
+`socket_kind` → Mux → `MuxSessionKind::V2ray` — mux.cool over KCP, the
+binary's `DLWV2raySession` `kcp` arm (DLWMkcpConnection transport,
+kcpSSL* methods live on the session class). `mkcp_socket` supplies the
+kcp transport to `MuxSession`; member conns get cmd-3 heads per the
+0x800/session lattice. The non-session 0x400-arm for mkcp marks
+session-like transports — already covered by the session routing.
