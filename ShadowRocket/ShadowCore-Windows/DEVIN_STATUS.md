@@ -355,13 +355,10 @@ while flag 0x2000 stands on the WRITING backend. Full decode:
 the response head was previously unconsumed) + VisionStream when
 xtls==2. Tests: gate unit test + 30/30 vless + 64/64 mux green.
 
-DEFERRED (evidence collected, not yet ported):
-- xudp non-mux datagrams: `v19=1` (flags 0x100000) → `v27=0` → the
-  head is cmd-3, and the body is xudp-framed — NOT the cmd-2+addr +
-  `[len][pkt]` UoT the impl writes today. Needs the xudp packet
-  codec from `backendWriteVmessData`/`fragPacket` xudp arms.
-- mkcp backends: 0x400-arm writes only the serialized endpoint addr
-  (line 48-54) — the END conn is a mux stream; mkcp always sessions.
+DEFERRED (evidence collected, not yet ported): — ALL RESOLVED
+- xudp non-mux datagrams → implemented 00477bbe (see below).
+- mkcp backends → verified mux.cool-over-KCP session routing (see
+  below); END backends never dial mkcp bare for V2 types.
 
 xudp non-mux codec — implemented (00477bbe)
 ===========================================
