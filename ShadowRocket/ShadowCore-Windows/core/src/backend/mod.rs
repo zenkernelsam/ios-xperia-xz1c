@@ -324,7 +324,19 @@ impl Server {
     /// parsed `fragment=` spec; `is_disabled` when absent, malformed, or
     /// `PacketsEnd == 0` (`initWithDict:` returning nil).
     pub fn fragment_cfg(&self) -> crate::fragment::FragCfg {
-        crate::fragment::parse_fragment(&self.fragment)
+        // `-[DLWServer parseFragment]` — gated on `maybeSupportTLS`, and the
+        // spec rides `reserved` (the field WireGuard borrows for reserved
+        // bytes; disjoint grammar since WG never arms TLS). `self.fragment`
+        // stays an ingest alias for configs that spell it `fragment=`.
+        if !self.maybe_supports_tls() {
+            return crate::fragment::FragCfg::default();
+        }
+        let spec = if self.reserved.is_empty() {
+            &self.fragment
+        } else {
+            &self.reserved
+        };
+        crate::fragment::parse_fragment(spec)
     }
 
     /// `-[DLWServer finalHost]` — `pluginParam["address"]` wins when it is
@@ -720,6 +732,19 @@ impl Server {
         self.plugin_param_raw("tfo")
             .map(|v| boolish(&v))
             .unwrap_or(false)
+    }
+
+    /// `-[DLWServer maybeSupportTLS]` (0x100067df8) — `supportsBackendTLS`
+    /// (self-TLS or pluginTLS) OR `pluginParam["tls"].boolValue` — the
+    /// `fragment`/`GCDSSLFragment` gate among others. Cached in `support`
+    /// bits 6–7 upstream.
+    pub fn maybe_supports_tls(&self) -> bool {
+        self.supports_self_tls()
+            || self.supports_plugin_tls()
+            || self
+                .plugin_param_raw("tls")
+                .map(|v| boolish(&v))
+                .unwrap_or(false)
     }
 
     /// `-[DLWServer supportsHTTP2]` (0x10006854c) — type HTTP2, a plugin
@@ -3095,6 +3120,36 @@ mod mux_dispatch_tests {
         assert!(srv.supports_tfo(), "NSString boolValue");
         srv.plugin_param = "{}".into();
         assert!(!srv.supports_tfo(), "absent key → NO");
+    }
+
+    /// `-[DLWServer parseFragment]` — the spec rides `reserved`, gated on
+    /// `maybeSupportTLS`; a non-TLS node's spec parses to disabled.
+    #[test]
+    fn fragment_cfg_follows_reserved_and_the_tls_gate() {
+        let mut srv = s("Shadowsocks");
+        srv.reserved = "1,10-20,30-40".into();
+        assert!(
+            !srv.fragment_cfg().enabled,
+            "no TLS capability → fragment nil"
+        );
+        srv.tls = true;
+        let c = srv.fragment_cfg();
+        assert!(c.enabled && c.length_min == 10 && c.length_max == 20);
+        assert_eq!((c.interval_min, c.interval_max), (30, 40));
+        // `pluginParam.tls` alone arms it too (`maybeSupportTLS`).
+        let mut p = s("Shadowsocks");
+        p.plugin_param = r#"{"tls":true}"#.into();
+        p.reserved = "1,10-20,30-40".into();
+        assert!(p.fragment_cfg().enabled, "plugin tls flag");
+        // `fragment=` remains an ingest alias when `reserved` is empty.
+        let mut a = s("Trojan");
+        a.fragment = "1,10-20,30-40".into();
+        assert!(a.fragment_cfg().enabled, "fragment alias");
+        a.reserved = "0,1-2,3-4".into();
+        assert!(
+            !a.fragment_cfg().enabled,
+            "reserved wins over the alias (binary reads reserved)"
+        );
     }
 
     /// `-[DLWServer maybeSupportsHTTP2]` — `h2` set, not already HTTP2,
