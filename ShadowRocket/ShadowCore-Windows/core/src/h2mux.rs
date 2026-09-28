@@ -840,7 +840,8 @@ impl H2MuxSession {
     /// it with the h2 ALPN set when the server/plugin asks, write preface +
     /// SETTINGS + the connection WINDOW_UPDATE, spawn the pump.
     pub fn connect(srv: &Server) -> io::Result<Arc<H2MuxSession>> {
-        let tcp = TcpStream::connect((srv.host.as_str(), srv.port))?;
+        let dial = srv.dial_addr();
+        let tcp = TcpStream::connect((dial.host(), dial.port()))?;
         tcp.set_nodelay(true).ok();
         // `backendPluginTlsSettings` — v2ray-plugin's `tls` flag or the
         // server `tls` switch; peer name per `pluginTLSPeer`/sni/host.
@@ -855,13 +856,18 @@ impl H2MuxSession {
             } else {
                 srv.host.clone()
             };
-            let alpn: Vec<Vec<u8>> = if srv.alpn.is_empty() {
-                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-            } else {
+            let alpn: Vec<Vec<u8>> = if !srv.alpn.is_empty() {
                 srv.alpn
                     .split(',')
                     .map(|s| s.trim().as_bytes().to_vec())
                     .collect()
+            } else if srv.h2_switched {
+                // `maybeSupportsHTTP2`→`switchToHTTP2` fires after the TLS
+                // handshake — the negotiated `alpns` came from the
+                // pre-switch server, which carried no h2 default.
+                Vec::new()
+            } else {
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
             };
             let roots = Arc::new(crate::tls::public_roots());
             Box::new(crate::tls::connect_resolved(

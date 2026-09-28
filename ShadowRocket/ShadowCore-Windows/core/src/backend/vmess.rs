@@ -280,6 +280,23 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     if srv.host.is_empty() || srv.port == 0 {
         return Err(format!("{} needs a host and a port", srv.kind));
     }
+    // `maybeSupportsHTTP2` + `switchToHTTP2` — an `h2`-flagged, TLS-armed,
+    // non-ws node promotes to `obfs=h2`. The binary mutates lazily in
+    // `socketDidConnectOrSecure` (TCP+TLS first, then the h2 session
+    // rides that socket); doing it at build keeps `mux_session_kind`
+    // honest — the `h2_switched` marker suppresses the h2 ALPN default,
+    // matching the pre-switch handshake.
+    let promoted;
+    let srv = if srv.maybe_supports_http2() {
+        promoted = {
+            let mut c = srv.clone();
+            c.switch_to_http2();
+            c
+        };
+        &promoted
+    } else {
+        srv
+    };
     // The obfs names `backendConnectWithHost` maps for this class: websocket,
     // httpupgrade, http, h2, grpc, xhttp and mkcp are implemented.
     match srv.obfs.as_str() {

@@ -220,8 +220,15 @@ pub struct Server {
     pub uuid: String,
     /// `h2` in the original's server description — MASQUE's transport
     /// selector: unset rides HTTP/3 over QUIC, set rides HTTP/2 over TCP+TLS.
+    /// `maybeSupportsHTTP2` also reads it as the lazy h2-upgrade flag.
     #[serde(default)]
     pub h2: bool,
+    /// Set by `switch_to_http2` — the node was promoted after connect, so
+    /// its TLS already negotiated WITHOUT `h2` ALPN (`alpns` is computed
+    /// from the pre-switch server). `H2MuxSession` must not inject the
+    /// `[h2, http/1.1]` default for it.
+    #[serde(skip)]
+    pub h2_switched: bool,
     /// `link` in the original's server description — MASQUE's CONNECT-IP
     /// request URI (`https://cloudflareaccess.com` when empty).
     #[serde(default)]
@@ -635,6 +642,7 @@ impl Default for Server {
             hpkp: String::new(),
             uuid: String::new(),
             h2: false,
+            h2_switched: false,
             link: String::new(),
             allow_insecure: false,
             title: String::new(),
@@ -723,6 +731,30 @@ impl Server {
                 Some("http2") | Some("grpc")
             )
             || matches!(self.obfs.as_str(), "h2" | "grpc")
+    }
+
+    /// `-[DLWServer maybeSupportsHTTP2]` (0x100068758) — the `h2` upgrade
+    /// flag: set, not already HTTP2, a non-ws obfs, backend TLS armed, and
+    /// no websocket-plugin route → `switchToHTTP2` promotes the node to
+    /// `obfs=h2` on the connected socket (`socketDidConnectOrSecure`).
+    pub fn maybe_supports_http2(&self) -> bool {
+        if self.supports_http2() || !self.h2 {
+            return false;
+        }
+        if matches!(self.obfs.as_str(), "websocket" | "ws" | "wss") {
+            return false;
+        }
+        (self.supports_self_tls() || self.supports_plugin_tls())
+            && self.supports_websocket_tls().is_none()
+    }
+
+    /// `-[DLWServer switchToHTTP2]` (0x1000688b4) — the mutation:
+    /// `obfs = "h2"` plus `support` bits `0x8002` (the armed markers);
+    /// here the predicates recompute from `obfs`, so the flag and the
+    /// `h2_switched` marker carry the equivalent state.
+    pub fn switch_to_http2(&mut self) {
+        self.obfs = "h2".into();
+        self.h2_switched = true;
     }
 
     /// `-[DLWServer supportsPluginMux]` (0x100065b6c): kcptun and cloak
@@ -2397,6 +2429,38 @@ pub(crate) mod chain_tests {
         );
     }
 
+    /// `switchToHTTP2IfPossible` — an `h2`-flagged Vmess+TLS node promotes
+    /// to `obfs=h2`, so `dial` opens the h2 session's TLS handshake (a
+    /// ClientHello lands on the listener) rather than the plain vmess head.
+    #[test]
+    fn h2_flagged_tls_vmess_promotes_to_the_h2_session() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let accept = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut first = [0u8; 1];
+            c.read_exact(&mut first).unwrap();
+            first[0]
+        });
+        let mut srv = node("Vmess", port);
+        srv.password = "00000000-0000-4000-8000-000000000000".into();
+        srv.tls = true;
+        srv.h2 = true;
+        assert!(srv.maybe_supports_http2());
+        let b = Registry::builtin()
+            .build_stream(&srv, 0)
+            .expect("backend builds");
+        // The dial dies at the fake peer's non-TLS response — the point is
+        // it opened with TLS at all (the h2 session's transport).
+        let _ = b.dial("app.test:443");
+        assert_eq!(
+            accept.join().unwrap(),
+            0x16,
+            "TLS ClientHello — the promoted h2 session armed TLS"
+        );
+    }
+
     /// `initWithTLSServer:forward:` — a Trojan exit (self-TLS by type) puts
     /// the wrap's `DLWTLSBackend` inside the forward link: TLS is spoken to
     /// the exit over the relay's pipe, then the Trojan head rides inside it.
@@ -3031,6 +3095,45 @@ mod mux_dispatch_tests {
         assert!(srv.supports_tfo(), "NSString boolValue");
         srv.plugin_param = "{}".into();
         assert!(!srv.supports_tfo(), "absent key → NO");
+    }
+
+    /// `-[DLWServer maybeSupportsHTTP2]` — `h2` set, not already HTTP2,
+    /// non-ws obfs, backend TLS armed, no websocket-plugin route.
+    #[test]
+    fn maybe_supports_http2_matches_the_binary_gate() {
+        let mut srv = s("Vmess");
+        srv.h2 = true;
+        assert!(!srv.maybe_supports_http2(), "no backend TLS");
+        srv.tls = true;
+        assert!(srv.maybe_supports_http2());
+        // Already-HTTP2 kinds can't switch.
+        let mut h2 = s("HTTP2");
+        h2.h2 = true;
+        assert!(!h2.maybe_supports_http2());
+        // ws-family obfs stays out.
+        for obfs in ["websocket", "ws", "wss"] {
+            let mut w = s("Vmess");
+            w.h2 = true;
+            w.tls = true;
+            w.obfs = obfs.into();
+            assert!(!w.maybe_supports_http2(), "{obfs}");
+        }
+        // A websocket-plugin route keeps the ws backend.
+        let mut p = s("Vmess");
+        p.h2 = true;
+        p.tls = true;
+        p.plugin = "gost".into();
+        p.plugin_param = r#"{"route":"ws"}"#.into();
+        assert!(!p.maybe_supports_http2(), "gost route=ws");
+        p.plugin_param = r#"{"route":"tls"}"#.into();
+        assert!(
+            p.maybe_supports_http2(),
+            "route=tls is pluginTLS, not the ws arm"
+        );
+        // `h2` unset → never.
+        let mut off = s("Vmess");
+        off.tls = true;
+        assert!(!off.maybe_supports_http2());
     }
 
     /// `-[DLWChainSocket setServer:]` — the socket-type precedence.
