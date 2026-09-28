@@ -778,6 +778,9 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
         "uot" => s.uot = v.trim().parse().unwrap_or(0),
         "user" => s.user = v.trim().to_string(),
         "padding" => s.padding = matches!(v.trim(), "1" | "true"),
+        // `parseProxyWithName:value:` arms `tfo|tls|mux` with
+        // `numberWithBool:`(v == "true") — `tfo=1` is NOT honored here.
+        "tfo" => s.tfo = (v.trim() == "true") as u8,
         // `reuse=true` maps to `mux` in the original's config reader
         // (`+[DLWConfigReader parseProxyWithName:value:]` Snell branch).
         "reuse" | "mux" => s.mux = matches!(v.trim(), "1" | "true"),

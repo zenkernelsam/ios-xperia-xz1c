@@ -110,6 +110,13 @@ pub struct Server {
     /// maps `1|true`→1, `2`→2). `GCDXTLSParser`/`VLESS_VISION` both read
     /// the version through this value.
     pub xtls: u8,
+    /// `tfo` — TCP Fast Open request flag. `safeSetValue:` stores it via
+    /// `intValue` (nonzero counts), and `supportsTFO` only honors it on a
+    /// `plugin=none` node; `pluginParam["tfo"].boolValue` is the plugin
+    /// override. Drives `setFastOpenEnabled:` on the stream socket and the
+    /// Hysteria session's optimistic handshake (`flags | 0x200`).
+    #[serde(default)]
+    pub tfo: u8,
     /// `fragment` — `DLWServerFragment`'s spec string; parsed into a
     /// `FragCfg` that rewrites in-range TLS records into segments
     /// (`GCDAsyncSocketSSLFragment`).
@@ -603,6 +610,7 @@ impl Default for Server {
             padding: false,
             mux: false,
             xtls: 0,
+            tfo: 0,
             fragment: String::new(),
             plugin: String::new(),
             plugin_param: String::new(),
@@ -692,6 +700,18 @@ impl Server {
     /// only.
     pub fn supports_xudp(&self) -> bool {
         self.udp == 3 && matches!(self.kind.as_str(), "VLESS" | "Vmess")
+    }
+
+    /// `-[DLWServer supportsTFO]` (0x100068cfc) — the `tfo` flag only
+    /// counts when the node is literally `plugin=none`; otherwise
+    /// `pluginParam["tfo"].boolValue` answers (absent → NO).
+    pub fn supports_tfo(&self) -> bool {
+        if self.tfo != 0 && self.plugin == "none" {
+            return true;
+        }
+        self.plugin_param_raw("tfo")
+            .map(|v| boolish(&v))
+            .unwrap_or(false)
     }
 
     /// `-[DLWServer supportsHTTP2]` (0x10006854c) — type HTTP2, a plugin
@@ -2992,6 +3012,25 @@ mod mux_dispatch_tests {
         assert!(!h.has_other_plugin_address(), "same endpoint verbatim");
         h.plugin_param = r#"{"address":"other.test"}"#.into();
         assert!(h.has_other_plugin_address());
+    }
+
+    /// `-[DLWServer supportsTFO]` — `tfo` counts only on `plugin=none`;
+    /// otherwise `pluginParam["tfo"].boolValue` answers (absent → NO).
+    #[test]
+    fn supports_tfo_matches_the_binary_gate() {
+        let mut srv = s("Shadowsocks");
+        srv.tfo = 1;
+        assert!(!srv.supports_tfo(), "tfo without plugin=none falls through");
+        srv.plugin = "none".into();
+        assert!(srv.supports_tfo(), "tfo=1 + plugin=none");
+        srv.tfo = 0;
+        assert!(!srv.supports_tfo(), "tfo unset");
+        srv.plugin_param = r#"{"tfo":true}"#.into();
+        assert!(srv.supports_tfo(), "pluginParam override");
+        srv.plugin_param = r#"{"tfo":"yes"}"#.into();
+        assert!(srv.supports_tfo(), "NSString boolValue");
+        srv.plugin_param = "{}".into();
+        assert!(!srv.supports_tfo(), "absent key → NO");
     }
 
     /// `-[DLWChainSocket setServer:]` — the socket-type precedence.

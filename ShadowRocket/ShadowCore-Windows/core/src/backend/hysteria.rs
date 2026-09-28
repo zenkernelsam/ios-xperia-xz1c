@@ -660,8 +660,17 @@ impl Session {
         if cfg.v2 {
             s.start_h3()?;
             s.send_auth(cfg)?;
+            // `flags & 0x200` (supportsTFO): `sendHyteria2AuthRequest` sets
+            // `flags|1` + `notifyDidHandshake` once the request is out —
+            // the response wait is skipped, a rejection surfaces late.
+            if cfg.tfo {
+                s.auth = Some(Ok(()));
+            }
         } else {
             s.send_hello(cfg)?;
+            if cfg.tfo {
+                s.hello_done = true;
+            }
         }
         // Wait for the auth/hello response before the channel is usable —
         // the proxy request on a fresh stream would otherwise race it.
@@ -1003,6 +1012,10 @@ struct Cfg {
     /// Congestion selector — "auto" -> BBR, a rate -> brutal-style pacing.
     cc: String,
     obfs: Option<ObfsCfg>,
+    /// `supportsTFO` → session `flags | 0x200`: the handshake is reported
+    /// done as soon as the auth/hello request is sent, without waiting on
+    /// the server's response (`notifyDidHandshake` from the send path).
+    tfo: bool,
     name: &'static str,
 }
 
@@ -1054,6 +1067,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             // brutal pacer — quinn has no brutal controller, so BBR always.
             cc: "bbr".into(),
             obfs,
+            tfo: srv.supports_tfo(),
             name: if v2 { "hysteria2" } else { "hysteria" },
         }),
     }))
