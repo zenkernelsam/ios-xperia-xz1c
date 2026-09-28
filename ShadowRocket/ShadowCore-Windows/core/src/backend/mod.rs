@@ -435,15 +435,13 @@ impl Server {
                 .iter()
                 .find_map(|k| self.plugin_param_get(k).filter(|s| !s.is_empty()))
                 .unwrap_or_default();
+            // `*a3 = [pluginParam[@"allowInsecure"] boolValue]` — the write is
+            // unconditional upstream: an absent key yields NO, not the
+            // server's own allowInsecure.
             let insecure = self
                 .plugin_param_raw("allowInsecure")
-                .map(|v| match &v {
-                    serde_json::Value::Bool(b) => *b,
-                    serde_json::Value::String(s) => s == "true" || s == "1",
-                    serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
-                    _ => false,
-                })
-                .unwrap_or(insecure);
+                .map(|v| boolish(&v))
+                .unwrap_or(false);
             return (
                 if peer.is_empty() && kind == "Shadowsocks" {
                     or_host(obfs_host)
@@ -553,12 +551,7 @@ impl Server {
             .unwrap_or_else(|| self.host.clone());
         let insecure = self
             .plugin_param_raw("allowInsecure")
-            .map(|v| match &v {
-                serde_json::Value::Bool(b) => *b,
-                serde_json::Value::String(s) => s == "true" || s == "1",
-                serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
-                _ => false,
-            })
+            .map(|v| boolish(&v))
             .unwrap_or(false);
         (peer, insecure)
     }
@@ -954,12 +947,19 @@ impl Server {
 fn boolish(v: &serde_json::Value) -> bool {
     match v {
         serde_json::Value::Bool(b) => *b,
-        serde_json::Value::String(s) => {
-            let s = s.to_ascii_lowercase();
-            s == "true" || s == "yes" || s.parse::<f64>().is_ok_and(|n| n != 0.0)
-        }
+        serde_json::Value::String(s) => ns_bool_value(s),
         serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
         _ => false,
+    }
+}
+
+/// NSString `boolValue` — the receiver is scanned past leading whitespace;
+/// a first char of `y`/`Y`/`t`/`T` or a nonzero `intValue` prefix is YES.
+/// `strtol`-style: "-5" and "1abc" are YES, "0"/"false"/"abc" are NO.
+pub(crate) fn ns_bool_value(s: &str) -> bool {
+    match s.trim_start().chars().next() {
+        Some('t' | 'T' | 'y' | 'Y') => true,
+        _ => ns_int_value(s) != 0,
     }
 }
 
@@ -2299,6 +2299,14 @@ pub(crate) mod chain_tests {
         ss.plugin_param = "{\"mode\":\"quic\"}".into();
         ss.obfs_param = "obfs.test".into();
         assert_eq!(ss.tls_peer().0, "obfs.test");
+        // `*a3 = [pluginParam[@"allowInsecure"] boolValue]` is unconditional:
+        // with the key absent the flag is NO even when the server allows
+        // insecure, and NSString boolValue takes a numeric-prefix (strtol).
+        ss.allow_insecure = true;
+        assert_eq!(ss.tls_peer().1, false, "absent key → NO, not allowInsecure");
+        ss.plugin_param = "{\"mode\":\"quic\",\"allowInsecure\":\"1xyz\"}".into();
+        assert_eq!(ss.tls_peer().1, true, "strtol prefix 1 → YES");
+        ss.allow_insecure = false;
         // Untyped/default → bare host.
         let d = node("SSocks5", 1);
         assert_eq!(d.tls_peer().0, d.host);
