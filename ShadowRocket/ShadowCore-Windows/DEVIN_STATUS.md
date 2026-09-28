@@ -1,4 +1,25 @@
 
+## A75: `finalHost`/`finalPort` — per-connect dial-target resolution
+
+`d32c789b` + `2cfa7ccf` (skip-http-host-port ambient publish):
+
+- **`finalHost`** = `pluginParam["address"]` when a non-empty NSString,
+  else `server.host` (numbers fall through — `[NSNumber length]` reads 0).
+- **`finalPort`** = `parsePort`'s comma list from `pluginParam["port"]`
+  else the stored port; `a` → `(a,a)`, `a-b` → `(a,b)`, each side
+  `intValue`'d, kept iff `0 < v < 0x10000`. `arc4random_uniform` picks the
+  entry then the offset inside `[min,max]` (reversed bounds same span);
+  empty list → 0, matching the binary's zeroed `v6`.
+- **`DialAddr`** carries host + parsed ranges so every connect re-picks —
+  `connect_server`, `Chain.server_addr`, `TlsBackend`, `WsPluginBackend`,
+  http/socks5/sudoku/snell/wireguard/masque/hysteria/tuic/http3 cfg
+  carriers, UDP/mkcp/kcptun/quic/openconnect/mieru/ssr/cloak dial sites.
+- `port` ingests with `intValue` semantics (`"8000-8100"` → 8000 — the
+  binary NSNumbers the `server=` field before it ever reaches a range);
+  a tolerant serde arm keeps dict-string ports loadable.
+- Exit codes: `cargo check`/`--all-targets` 0; `backend::` 418/418 green;
+  `cargo fmt --check` 0.
+
 ## A74: plugin-mode WebSocket chain — `websocketChainWithBackend:usingTLS:`
 
 `c4f365c0`. Clones `supportsWebsocketTLS:` + `websocketChainWithBackend:`:
