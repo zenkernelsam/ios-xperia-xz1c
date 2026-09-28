@@ -970,6 +970,39 @@ impl Backend for Vmess {
         true
     }
 
+    /// UDP on the chain's forward transport — the cmd-2 head and datagram
+    /// framing ride the ws-chain's stream like the binary's UoT member.
+    /// Mux arms never apply here: a session owns its own socket.
+    fn udp_over_transport(&self) -> bool {
+        true
+    }
+
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let target = format!("{host}:{port}");
+        let (head, keys) = vmess::request_header(
+            &self.uuid,
+            &target,
+            vmess::CMD_UDP,
+            now_secs(),
+            self.sec,
+            false,
+        )
+        .map_err(invalid)?;
+        let inner = open_obfs_over(&self.srv, transport, &head)?;
+        inner.set_nonblocking(true)?;
+        Ok(Box::new(VmessUdp {
+            stream: VmessStream::new(inner, keys, self.sec, false, true).map_err(invalid)?,
+            addr: vmess_udp_addr(&self.srv, self.sec, &target)?,
+        }))
+    }
+
     fn dial_udp(
         &self,
         host: &str,
@@ -1279,6 +1312,74 @@ impl Backend for Vless {
 
     fn udp_capable(&self) -> bool {
         true
+    }
+
+    /// UDP on the chain's forward transport — `plugin=gost route=ws|wss`
+    /// (and v2ray-plugin's non-mux websocket) put the cmd-2 head and the
+    /// datagram framing on the ws-chain's stream. Mux arms never apply:
+    /// a session owns its own socket.
+    fn udp_over_transport(&self) -> bool {
+        true
+    }
+
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let target = format!("{host}:{port}");
+        let xudp = self.srv.udp == 3;
+        if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)? {
+            let head = if xudp {
+                crate::vless::request_head_mux(&self.uuid, enc_xtls_udp(&self.srv))
+            } else {
+                crate::vless::request_head(
+                    &self.uuid,
+                    vmess::CMD_UDP,
+                    &target,
+                    enc_xtls_udp(&self.srv),
+                )
+                .map_err(invalid)?
+            };
+            let inner = open_obfs_over(&self.srv, transport, &[])?;
+            let s = EncVlessStream::new(inner, ctx, enc_xtls_udp(&self.srv), self.uuid, &head)?;
+            s.set_nonblocking(true)?;
+            let stream: Box<dyn Stream> = Box::new(s);
+            return Ok(if xudp {
+                Box::new(VlessXudp::new(stream, &target)?)
+            } else {
+                Box::new(VlessUdp {
+                    stream,
+                    out: Vec::new(),
+                    out_off: 0,
+                    wire: Vec::new(),
+                    wire_off: 0,
+                })
+            });
+        }
+        let xt = head_xtls_udp(&self.srv);
+        let head = if xudp {
+            crate::vless::request_head_mux(&self.uuid, xt)
+        } else {
+            crate::vless::request_head(&self.uuid, vmess::CMD_UDP, &target, xt).map_err(invalid)?
+        };
+        let inner = open_obfs_over(&self.srv, transport, &head)?;
+        inner.set_nonblocking(true)?;
+        let stream = vision_wrap_xtls(VlessStream::new(inner), xt, self.uuid);
+        Ok(if xudp {
+            Box::new(VlessXudp::new(stream, &target)?) as Box<dyn Datagrams>
+        } else {
+            Box::new(VlessUdp {
+                stream,
+                out: Vec::new(),
+                out_off: 0,
+                wire: Vec::new(),
+                wire_off: 0,
+            }) as Box<dyn Datagrams>
+        })
     }
 
     fn dial_udp(

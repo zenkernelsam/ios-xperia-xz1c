@@ -374,6 +374,43 @@ impl Backend for Trojan {
         true
     }
 
+    /// The chain leg — UDP-associate rides the forward hop's transport (the
+    /// ws-chain's framed stream), same `connect` minus the TCP dial.
+    fn udp_over_transport(&self) -> bool {
+        true
+    }
+
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        atyp: u8,
+        quic: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        if self.srv.supports_trojan() {
+            // The gost session owns its socket; a transport never applies.
+            return self.dial_udp(host, port, atyp, quic);
+        }
+        let target = format!("{host}:{port}");
+        let addr = encode_addr_parts(host, port)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let head = request_head(&self.password, CMD_UDP_ASSOCIATE, &target)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut inner = self.connect_over(Some(transport))?;
+        inner.write_all(&head)?;
+        inner.flush()?;
+        inner.set_nonblocking(true)?;
+        Ok(Box::new(TrojanUdp {
+            inner,
+            addr,
+            out: Vec::new(),
+            out_off: 0,
+            wire: Vec::new(),
+            wire_off: 0,
+        }))
+    }
+
     fn dial_udp(
         &self,
         host: &str,

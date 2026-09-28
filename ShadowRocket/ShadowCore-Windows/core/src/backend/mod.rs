@@ -669,22 +669,41 @@ impl Server {
             },
             "v2ray-plugin" => match self.plugin_param_raw("mux") {
                 None => true,
-                Some(v) => {
-                    // NSString/NSNumber `boolValue`: "true"/"yes"/"1" or any
-                    // nonzero number.
-                    let truthy = match &v {
-                        serde_json::Value::Bool(b) => *b,
-                        serde_json::Value::String(s) => {
-                            let s = s.to_ascii_lowercase();
-                            s == "true" || s == "yes" || s.parse::<f64>().is_ok_and(|n| n != 0.0)
-                        }
-                        serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
-                        _ => false,
-                    };
-                    truthy || self.plugin_param_get("mode").as_deref() == Some("quic")
-                }
+                Some(v) => boolish(&v) || self.plugin_param_get("mode").as_deref() == Some("quic"),
             },
             _ => false,
+        }
+    }
+
+    /// `-[DLWServer supportsWebsocketTLS:]` (0x100067354) — `Some(tls)` means
+    /// the built backend gets the `websocketChainWithBackend:usingTLS:`
+    /// wrap: TCP → (TLS when `tls`) → plugin-mode WS → the backend.
+    ///
+    /// `plugin=gost` fires on `route=ws`/`wss` (the non-mux routes — the `m*`
+    /// routes take `DLWGostSession` instead). `v2ray-plugin` fires only for
+    /// `mode=websocket` with a present-but-falsy `mux` (absent/truthy goes
+    /// to the mux session); the `tls` flag comes from `pluginParam.tls`.
+    pub fn supports_websocket_tls(&self) -> Option<bool> {
+        match self.plugin.as_str() {
+            "gost" => match self.plugin_param_get("route").as_deref() {
+                Some("wss") => Some(true),
+                Some("ws") => Some(false),
+                _ => None,
+            },
+            "v2ray-plugin" => {
+                if self.plugin_param_get("mode").as_deref() != Some("websocket") {
+                    return None;
+                }
+                match self.plugin_param_raw("mux") {
+                    Some(v) if !boolish(&v) => Some(
+                        self.plugin_param_raw("tls")
+                            .map(|v| boolish(&v))
+                            .unwrap_or(false),
+                    ),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -853,6 +872,15 @@ impl Server {
         };
     }
 
+    /// A `pluginParam` object value — `pluginParam["headers"]` in the
+    /// `asPlugin` WebSocket handshake enumerates as an NSDictionary.
+    pub(crate) fn plugin_param_map(
+        &self,
+        key: &str,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.plugin_param_raw(key)?.as_object().cloned()
+    }
+
     /// The raw JSON value for a `pluginParam` key (`mux` arrives as a bool,
     /// not a string).
     fn plugin_param_raw(&self, key: &str) -> Option<serde_json::Value> {
@@ -863,6 +891,20 @@ impl Server {
             .ok()?
             .get(key)
             .cloned()
+    }
+}
+
+/// NSString/NSNumber `boolValue` — "true"/"yes"/"1" or any nonzero number;
+/// used by the pluginParam `mux`/`tls` switches.
+fn boolish(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::String(s) => {
+            let s = s.to_ascii_lowercase();
+            s == "true" || s == "yes" || s.parse::<f64>().is_ok_and(|n| n != 0.0)
+        }
+        serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
+        _ => false,
     }
 }
 
@@ -911,6 +953,27 @@ pub trait Backend: Send + Sync {
             io::ErrorKind::Unsupported,
             "backend carries no UDP",
         ))
+    }
+    /// `dial_udp` for a chain inner — the forward hop's transport already
+    /// reached the node, so the datagram member runs its head/framing on it
+    /// (the binary's UoT/UDP-over members ride `server.backend`'s stream,
+    /// which for a ws-chain is the framed transport). Backends opt in via
+    /// `udp_over_transport`; the default drops the transport and delegates.
+    fn dial_udp_over(
+        &self,
+        _transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        atyp: u8,
+        quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        self.dial_udp(host, port, atyp, quic_matched)
+    }
+    /// Whether `dial_udp_over` consumes the forward hop's transport — gates
+    /// the chain's UDP wrap so inners without an impl keep their own path
+    /// (and skip a wasted connect).
+    fn udp_over_transport(&self) -> bool {
+        false
     }
 }
 
@@ -1203,6 +1266,25 @@ impl Registry {
             return Ok(Box::new(Chain {
                 inner: b,
                 forward: Some(Box::new(TlsBackend::new(srv))),
+                server_addr: format!("{}:{}", srv.host, srv.port),
+                depth: depth + 1,
+            }));
+        }
+        // `supportsWebsocketTLS` → `websocketChainWithBackend:usingTLS:` —
+        // `plugin=gost` `route=ws|wss` and `v2ray-plugin` `mode=websocket`
+        // (mux present-and-falsy) wrap the backend in a plugin-mode WS leg.
+        // A mux socket bypasses `backendWithServer` entirely (`sessionClass`
+        // picks `DLWGostSession` even for `route=ws` + `mux`), so the wrap
+        // only applies while the stream backend owns the dial.
+        let ws_tls = if srv.socket_kind(false) == SocketKind::Mux {
+            None
+        } else {
+            srv.supports_websocket_tls()
+        };
+        if let Some(tls) = ws_tls {
+            return Ok(Box::new(Chain {
+                inner: b,
+                forward: Some(Box::new(ws::WsPluginBackend::new(srv, tls))),
                 server_addr: format!("{}:{}", srv.host, srv.port),
                 depth: depth + 1,
             }));
@@ -1585,7 +1667,17 @@ impl Backend for Chain {
         atyp: u8,
         quic_matched: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
-        self.inner.dial_udp(host, port, atyp, quic_matched)
+        // UoT members ride the same stream the TCP path dials — with a
+        // forward hop that stream is `forward.dial` + `dial_udp_over`, not
+        // the inner's own socket.
+        match &self.forward {
+            Some(forward) if self.inner.udp_over_transport() => {
+                let transport = forward.dial(&self.server_addr)?;
+                self.inner
+                    .dial_udp_over(transport, host, port, atyp, quic_matched)
+            }
+            _ => self.inner.dial_udp(host, port, atyp, quic_matched),
+        }
     }
 }
 
@@ -2214,6 +2306,56 @@ mod mux_dispatch_tests {
         assert!(srv.supports_mux());
         srv.plugin_param = r#"{"route":"tls"}"#.into();
         assert!(!srv.supports_mux());
+    }
+
+    /// `-[DLWServer supportsWebsocketTLS:]` — gost `route=ws|wss` arms the
+    /// chain wrap with the wss TLS flag; v2ray-plugin only wraps for
+    /// `mode=websocket` with a present-but-falsy `mux`.
+    #[test]
+    fn websocket_tls_wraps_only_the_plugin_routes_the_binary_wraps() {
+        let mut srv = s("Shadowsocks");
+        srv.plugin = "gost".into();
+        srv.plugin_param = r#"{"route":"ws"}"#.into();
+        assert_eq!(srv.supports_websocket_tls(), Some(false));
+        srv.plugin_param = r#"{"route":"wss"}"#.into();
+        assert_eq!(srv.supports_websocket_tls(), Some(true));
+        // The m* routes are `DLWGostSession` mux, never the WS chain.
+        for route in ["mws", "mwss", "mtls", "quic", "tls"] {
+            srv.plugin_param = format!(r#"{{"route":"{route}"}}"#);
+            assert_eq!(srv.supports_websocket_tls(), None, "route={route}");
+        }
+        srv.plugin_param.clear();
+        assert_eq!(srv.supports_websocket_tls(), None, "bare gost");
+
+        let mut srv = s("Shadowsocks");
+        srv.plugin = "v2ray-plugin".into();
+        srv.plugin_param = r#"{"mode":"websocket","mux":false}"#.into();
+        assert_eq!(srv.supports_websocket_tls(), Some(false));
+        srv.plugin_param = r#"{"mode":"websocket","mux":false,"tls":true}"#.into();
+        assert_eq!(srv.supports_websocket_tls(), Some(true));
+        srv.plugin_param = r#"{"mode":"websocket","mux":"0","tls":"1"}"#.into();
+        assert_eq!(srv.supports_websocket_tls(), Some(true));
+        // mux absent → the mux session owns it; truthy → same.
+        srv.plugin_param = r#"{"mode":"websocket"}"#.into();
+        assert_eq!(srv.supports_websocket_tls(), None);
+        srv.plugin_param = r#"{"mode":"websocket","mux":true}"#.into();
+        assert_eq!(srv.supports_websocket_tls(), None);
+        srv.plugin_param = r#"{"mode":"quic","mux":false}"#.into();
+        assert_eq!(srv.supports_websocket_tls(), None);
+
+        srv.plugin = "obfs-local".into();
+        assert_eq!(srv.supports_websocket_tls(), None);
+
+        // `route=ws` under a mux flag takes the mux socket — `sessionClass`
+        // picks `DLWGostSession` (which reads no `ws`/`wss` arm), so
+        // `build_stream`'s callsite gate suppresses the WS wrap.
+        srv.plugin = "gost".into();
+        srv.mux = true;
+        srv.plugin_param = r#"{"route":"ws"}"#.into();
+        assert_eq!(srv.supports_websocket_tls(), Some(false));
+        assert_eq!(srv.socket_kind(false), SocketKind::Mux);
+        srv.mux = false;
+        assert_eq!(srv.socket_kind(false), SocketKind::Plain);
     }
 
     /// `-[DLWChainSocket setServer:]` — the socket-type precedence.

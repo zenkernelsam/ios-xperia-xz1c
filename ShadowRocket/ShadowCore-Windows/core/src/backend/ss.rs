@@ -352,6 +352,28 @@ impl Shadowsocks {
     /// rest of the backends keep. `tls_ready` is the chain leg's flag: the
     /// forward link's TLS wrap already secured the pipe, so the `ssl`/`wss`
     /// arms apply only their non-TLS half.
+    /// `sp.*.udp-over-tcp.arpa` request head, per-datagram address, and the
+    /// `uot == 2` version flag for `dial_udp`/`dial_udp_over`.
+    fn uot_parts(&self, host: &str, port: u16) -> io::Result<(Vec<u8>, Vec<u8>, bool)> {
+        let v2 = self.srv.uot == 2;
+        let head = encode_addr_parts(
+            if v2 {
+                "sp.v2.udp-over-tcp.arpa"
+            } else {
+                "sp.udp-over-tcp.arpa"
+            },
+            0,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let addr = if v2 {
+            encode_addr_parts(host, port)
+        } else {
+            uot_addr(host, port)
+        }
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok((head, addr, v2))
+    }
+
     fn open_obfs_over(&self, io: Box<dyn Stream>, tls_ready: bool) -> io::Result<Box<dyn Stream>> {
         let srv = &self.srv;
         let tls_io = |io: Box<dyn Stream>| -> io::Result<Box<dyn Stream>> {
@@ -512,6 +534,35 @@ impl Backend for Shadowsocks {
         true
     }
 
+    /// A UoT member running on a transport the chain already opened — the
+    /// ws-chain's forward leg, e.g. `plugin=gost route=ws` datagrams still
+    /// speak WS frames on the way out.
+    fn udp_over_transport(&self) -> bool {
+        true
+    }
+
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let (head, addr, v2) = self.uot_parts(host, port)?;
+        let io = if self.srv.obfs.is_empty() {
+            transport
+        } else {
+            self.open_obfs_over(transport, self.srv.needs_tls_wrap())?
+        };
+        let mut st = RecordStream::over(io, self.params())?;
+        st.write_all(&head)?;
+        st.flush()?;
+        let s: Box<dyn Stream> = Box::new(st);
+        s.set_nonblocking(true)?;
+        uot_channel(s, addr, v2)
+    }
+
     fn dial_udp(
         &self,
         host: &str,
@@ -525,22 +576,7 @@ impl Backend for Shadowsocks {
         // the obfs flags reach datagrams identically. The request head
         // targets the magic host `sp.udp-over-tcp.arpa` (port 0), or
         // `sp.v2.udp-over-tcp.arpa` when `server.uot == 2`.
-        let v2 = self.srv.uot == 2;
-        let head = encode_addr_parts(
-            if v2 {
-                "sp.v2.udp-over-tcp.arpa"
-            } else {
-                "sp.udp-over-tcp.arpa"
-            },
-            0,
-        )
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let addr = if v2 {
-            encode_addr_parts(host, port)
-        } else {
-            uot_addr(host, port)
-        }
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let (head, addr, v2) = self.uot_parts(host, port)?;
         let s: Box<dyn Stream> = if self.srv.plugin == "cloak" && self.srv.supports_mux() {
             // `plugin=cloak` — UoT rides a `DLWCloakSession` member stream,
             // the `isDatagram` arm of `writePayload:streamId:number:`.
@@ -598,22 +634,28 @@ impl Backend for Shadowsocks {
             Box::new(st)
         };
         s.set_nonblocking(true)?;
-        Ok(Box::new(SsUoT {
-            s,
-            v2,
-            addr,
-            request_sent: false,
-            out: Vec::new(),
-            out_off: 0,
-            state: if v2 { 0 } else { 3 },
-            first_state: if v2 { 0 } else { 3 },
-            chunk_len: 0,
-            chunk_off: 0,
-            addr_skip: 0,
-            chunk: Vec::new(),
-            packets: std::collections::VecDeque::new(),
-        }))
+        uot_channel(s, addr, v2)
     }
+}
+
+/// The `sp.*.udp-over-tcp.arpa` request head, the per-datagram address, and
+/// the v1/v2 flag — shared by `dial_udp` and `dial_udp_over`.
+fn uot_channel(s: Box<dyn Stream>, addr: Vec<u8>, v2: bool) -> io::Result<Box<dyn Datagrams>> {
+    Ok(Box::new(SsUoT {
+        s,
+        v2,
+        addr,
+        request_sent: false,
+        out: Vec::new(),
+        out_off: 0,
+        state: if v2 { 0 } else { 3 },
+        first_state: if v2 { 0 } else { 3 },
+        chunk_len: 0,
+        chunk_off: 0,
+        addr_skip: 0,
+        chunk: Vec::new(),
+        packets: std::collections::VecDeque::new(),
+    }))
 }
 
 /// `sub_1000C1CF4`: the per-datagram address in the v1 UoT frame —

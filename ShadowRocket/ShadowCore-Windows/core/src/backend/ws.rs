@@ -140,15 +140,43 @@ pub(crate) struct Cfg {
 
 impl Cfg {
     /// Server-driven defaults: `ws_earlyData` comes from `srv.path` through
-    /// the `ed=` parser; host/port rules from the node.
+    /// the `ed=` parser; host/port rules from the node. `skip_port` is the
+    /// `skipHTTPHostPort` default — `parseGeneral:` leaves it `1` when the
+    /// `[General]` key is absent.
     pub(crate) fn for_server(srv: &Server, tls: bool) -> Cfg {
         Cfg {
             host: obfs::random_host(srv),
             port: srv.port,
             tls,
-            skip_port: false,
+            skip_port: true,
             headers: obfs::headers(srv),
             early: parse_early_data_path(&srv.path),
+        }
+    }
+
+    /// The `asPlugin=YES` arm — `pluginParam` supplies every field: `host`
+    /// (empty → `cloudfront.com`), `headers`, and `path` through the same
+    /// `ed=` parser as `ws_pluginEarlyData`.
+    pub(crate) fn for_plugin(srv: &Server, tls: bool) -> Cfg {
+        let host = srv
+            .plugin_param_get("host")
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "cloudfront.com".into());
+        let headers = srv
+            .plugin_param_map("headers")
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Cfg {
+            host,
+            port: srv.port,
+            tls,
+            skip_port: true,
+            headers,
+            early: parse_early_data_path(&srv.plugin_param_get("path").unwrap_or_default()),
         }
     }
 }
@@ -799,6 +827,100 @@ impl Stream for WsStream {
     }
 }
 
+/// `+[DLWChainBackend websocketChainWithBackend:usingTLS:]`'s forward leg —
+/// a `DLWWSBackend` as `commonInit` leaves it (`asPlugin=YES`): TCP to the
+/// node, a TLS stage beneath the WebSocket when `usingTLS`, then the
+/// plugin-sourced upgrade handshake. The returned stream is the framed
+/// transport the chain's inner backend runs its own handshake over.
+///
+/// The binary's forward-proxy arm nests `Chain{TLS, WS}` under the outer
+/// chain instead; both produce the same wire order — `connect_gated` walks
+/// the forward hop inside the TCP connect either way. The one observable
+/// difference is whose `backendTlsSettings` arms TLS: the nested
+/// `DLWTLSBackend` resolves the *server's* `tls_peer`, while the direct
+/// `DLWWSBackend` arm asks for `backendPluginTlsSettings` — mirrored by the
+/// `srv.forward` switch below.
+pub(crate) struct WsPluginBackend {
+    host: String,
+    port: u16,
+    /// `usingTLS` — arms `backendPluginTlsSettings` on the socket.
+    tls: bool,
+    sni: String,
+    allow_insecure: bool,
+    cfg: Cfg,
+    /// `socket_kind != Plain` — mux/L3 nodes bypass the global chain proxy.
+    exempt: bool,
+    frag: crate::fragment::FragCfg,
+    pin: Option<[u8; 32]>,
+    client: Option<crate::tls::ClientAuth>,
+}
+
+impl WsPluginBackend {
+    pub(crate) fn new(srv: &Server, tls: bool) -> Self {
+        let (sni, allow_insecure) = if srv.forward {
+            srv.tls_peer()
+        } else {
+            srv.plugin_tls_peer()
+        };
+        WsPluginBackend {
+            host: srv.host.clone(),
+            port: srv.port,
+            tls,
+            sni,
+            allow_insecure,
+            cfg: Cfg::for_plugin(srv, tls),
+            exempt: srv.socket_kind(false) != super::SocketKind::Plain,
+            frag: srv.fragment_cfg(),
+            pin: srv.pin_sha256(),
+            client: srv.client_auth(),
+        }
+    }
+
+    /// `startTLS:` on the socket with `tlsSettingsWithPeer:…plugin:YES` —
+    /// the resolved peer, no ALPN list (`alpns` empty + non-h2 drops the
+    /// key), pin and client cert from the server, session reuse on.
+    fn tls_leg(&self, io: Box<dyn Stream>) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(crate::tls::connect_over_resolved(
+            io,
+            &self.sni,
+            &self.host,
+            Arc::new(crate::tls::public_roots()),
+            &[],
+            self.allow_insecure,
+            &self.frag,
+            self.pin,
+            self.client.clone(),
+        )?))
+    }
+
+    /// TLS (when armed) then the upgrade handshake over the transport.
+    fn ws_leg(&self, io: Box<dyn Stream>) -> io::Result<Box<dyn Stream>> {
+        let io = if self.tls { self.tls_leg(io)? } else { io };
+        Ok(Box::new(WsStream::over(io, &self.cfg, None)?))
+    }
+}
+
+impl super::Backend for WsPluginBackend {
+    fn name(&self) -> &str {
+        "WS"
+    }
+
+    /// The forward hop's dial — the arg is the exit-node `host:port`, which
+    /// this backend already knows; it opens the node socket itself.
+    fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
+        let tcp = crate::chain_proxy::connect_gated(&self.host, self.port, self.exempt)?;
+        tcp.set_nodelay(true).ok();
+        self.ws_leg(Box::new(crate::io_util::TcpStreamBox(tcp)))
+    }
+
+    /// A chained transport under the WS leg — TLS terminates the node over
+    /// it first when `usingTLS`, exactly the `initWithBackend:usingTLS:`
+    /// socket arming.
+    fn dial_over(&self, transport: Box<dyn Stream>, _target: &str) -> io::Result<Box<dyn Stream>> {
+        self.ws_leg(transport)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,5 +1227,104 @@ mod tests {
         assert_eq!(e.length, 0);
         let e = parse_early_data_path("/w?ed=+12x");
         assert_eq!(e.length, 12);
+    }
+
+    /// `Cfg::for_plugin` — the `asPlugin` arm sources host, headers and the
+    /// early-data path from `pluginParam`, defaulting the host to
+    /// `cloudfront.com` and skipping the Host port per the rule default.
+    #[test]
+    fn plugin_cfg_reads_pluginparam_not_obfs() {
+        let mut srv = Server {
+            host: "node.test".into(),
+            port: 8443,
+            obfs_param: r#"{"host":"obfs.test","headers":{"X-Obfs":"no"}}"#.into(),
+            path: "/obfs".into(),
+            ..Server::default()
+        };
+        // Empty pluginParam → cloudfront default, bare host despite :8443.
+        let cfg = Cfg::for_plugin(&srv, false);
+        let got = String::from_utf8(request(&cfg, None)).unwrap();
+        assert!(got.contains("Host: cloudfront.com\r\n"), "{got}");
+        assert!(got.starts_with("GET / HTTP/1.1\r\n"), "{got}");
+
+        srv.plugin_param = r#"{"host":"cdn.gost.test","path":"/ws?ed=2048",
+            "headers":{"X-Plugin":"yes"}}"#
+            .replace('\n', "")
+            .replace("    ", "");
+        let cfg = Cfg::for_plugin(&srv, true);
+        assert_eq!(cfg.host, "cdn.gost.test");
+        assert_eq!(cfg.early.path, "/ws");
+        assert_eq!(cfg.early.via, 2);
+        assert_eq!(cfg.early.length, 2048);
+        assert_eq!(cfg.headers, vec![("X-Plugin".into(), "yes".into())]);
+        assert!(cfg.skip_port);
+        let got = String::from_utf8(request(&cfg, None)).unwrap();
+        assert!(got.starts_with("GET /ws HTTP/1.1\r\n"), "{got}");
+        assert!(got.contains("Host: cdn.gost.test\r\n"), "{got}");
+        assert!(got.contains("X-Plugin: yes\r\n"), "{got}");
+    }
+
+    /// `WsPluginBackend::dial_over` — TCP (from a forward hop) → the plugin
+    /// upgrade → framed transport, the `websocketChainWithBackend` order.
+    #[test]
+    fn plugin_backend_dial_over_handshakes_and_frames() {
+        use super::super::Backend;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = c.read(&mut tmp).unwrap();
+                req.extend_from_slice(&tmp[..n]);
+            }
+            let req_str = String::from_utf8_lossy(&req);
+            // Plugin-mode request: pluginParam host + path + headers.
+            assert!(req_str.starts_with("GET /gost HTTP/1.1\r\n"), "{req_str}");
+            assert!(req_str.contains("Host: cdn.plugin.test\r\n"), "{req_str}");
+            assert!(req_str.contains("X-Plugin: yes\r\n"), "{req_str}");
+            assert!(req_str.contains("Upgrade: websocket\r\n"), "{req_str}");
+            c.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+                .unwrap();
+            // One masked binary frame out, echo unmasked back.
+            let mut hdr = [0u8; 2];
+            std::io::Read::read_exact(&mut c, &mut hdr).unwrap();
+            assert_eq!(hdr[0], 0x82);
+            assert_eq!(hdr[1] & 0x80, 0x80);
+            let len = (hdr[1] & 0x7F) as usize;
+            let mut mask = [0u8; 4];
+            std::io::Read::read_exact(&mut c, &mut mask).unwrap();
+            let mut pay = vec![0u8; len];
+            std::io::Read::read_exact(&mut c, &mut pay).unwrap();
+            for (i, b) in pay.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+            assert_eq!(&pay, b"probe");
+            c.write_all(&[0x82, len as u8]).unwrap();
+            c.write_all(&pay).unwrap();
+        });
+
+        let srv = Server {
+            host: "node.test".into(),
+            port,
+            plugin: "gost".into(),
+            plugin_param: r#"{"route":"ws","host":"cdn.plugin.test",
+                "path":"/gost","headers":{"X-Plugin":"yes"}}"#
+                .replace('\n', "")
+                .replace("    ", ""),
+            ..Server::default()
+        };
+        let b = WsPluginBackend::new(&srv, false);
+        let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut io = b
+            .dial_over(Box::new(crate::io_util::TcpStreamBox(tcp)), "a:1")
+            .expect("plugin ws handshake");
+        io.write_all(b"probe").unwrap();
+        io.flush().unwrap();
+        let mut buf = [0u8; 32];
+        let n = io.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"probe");
+        server.join().unwrap();
     }
 }
