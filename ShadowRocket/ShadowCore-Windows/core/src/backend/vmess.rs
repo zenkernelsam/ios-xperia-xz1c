@@ -420,6 +420,7 @@ impl Vmess {
         Ok(Box::new(VmessUdp {
             stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
                 .map_err(invalid)?,
+            addr: vmess_udp_addr(&self.srv, self.sec, &format!("{host}:{port}"))?,
         }))
     }
 
@@ -465,6 +466,7 @@ impl Vmess {
         Ok(Box::new(VmessUdp {
             stream: VmessStream::new(member, keys, self.sec, self.masked(), true)
                 .map_err(invalid)?,
+            addr: vmess_udp_addr(&self.srv, self.sec, &format!("{host}:{port}"))?,
         }))
     }
 
@@ -510,7 +512,6 @@ impl Vmess {
         g.push(s.clone());
         Ok(s)
     }
-
 }
 
 /// `-[DLWMuxSessionGroup setIdleOptionWithString:]` — the binary reads the
@@ -748,6 +749,7 @@ impl Backend for Vmess {
         inner.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
             stream: VmessStream::new(inner, keys, self.sec, false, true).map_err(invalid)?,
+            addr: vmess_udp_addr(&self.srv, self.sec, &target)?,
         }))
     }
 }
@@ -814,13 +816,9 @@ impl Vless {
     /// server wraps the member the same way `dial` wraps `open_obfs`.
     fn vless_member(&self, member: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
         if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)? {
-            let head = crate::vless::request_head(
-                &self.uuid,
-                vmess::CMD_TCP,
-                target,
-                enc_xtls(&self.srv),
-            )
-            .map_err(invalid)?;
+            let head =
+                crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, enc_xtls(&self.srv))
+                    .map_err(invalid)?;
             return Ok(Box::new(EncVlessStream::new(
                 member,
                 ctx,
@@ -833,8 +831,8 @@ impl Vless {
         // 0x1000 in their arm so only the xtls==2 path survives there —
         // and xtls==2 still arms vision on the member itself.
         let xt = end_xtls(&self.srv);
-        let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, xt)
-            .map_err(invalid)?;
+        let head =
+            crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, xt).map_err(invalid)?;
         let mut member = member;
         member.write_all(&head)?;
         Ok(vision_wrap_xtls(VlessStream::new(member), xt, self.uuid))
@@ -847,34 +845,42 @@ impl Vless {
         member: Box<dyn Stream>,
         target: &str,
     ) -> io::Result<Box<dyn Datagrams>> {
-        let stream: Box<dyn Stream> =
-            if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption)
-                .map_err(invalid)?
-            {
-                let head = crate::vless::request_head(
+        // `v19` picks the head shape: xudp (flag 0x100000 — `udp == 3`)
+        // means a cmd-3 session head and xudp-framed packets on the member;
+        // UoT keeps the cmd-2 targeted head and `[len][payload]` frames.
+        let xudp = self.srv.udp == 3;
+        let stream: Box<dyn Stream> = if let Some(ctx) =
+            crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)?
+        {
+            let head = if xudp {
+                crate::vless::request_head_mux(&self.uuid, enc_xtls_udp(&self.srv))
+            } else {
+                crate::vless::request_head(
                     &self.uuid,
                     vmess::CMD_UDP,
                     target,
                     enc_xtls_udp(&self.srv),
                 )
-                .map_err(invalid)?;
-                let s = EncVlessStream::new(
-                    member,
-                    ctx,
-                    enc_xtls_udp(&self.srv),
-                    self.uuid,
-                    &head,
-                )?;
-                Box::new(s)
-            } else {
-                let xt = head_xtls_udp(&self.srv);
-                let head = crate::vless::request_head(&self.uuid, vmess::CMD_UDP, target, xt)
-                    .map_err(invalid)?;
-                let mut member = member;
-                member.write_all(&head)?;
-                vision_wrap_xtls(VlessStream::new(member), xt, self.uuid)
+                .map_err(invalid)?
             };
+            let s = EncVlessStream::new(member, ctx, enc_xtls_udp(&self.srv), self.uuid, &head)?;
+            Box::new(s)
+        } else {
+            let xt = head_xtls_udp(&self.srv);
+            let head = if xudp {
+                crate::vless::request_head_mux(&self.uuid, xt)
+            } else {
+                crate::vless::request_head(&self.uuid, vmess::CMD_UDP, target, xt)
+                    .map_err(invalid)?
+            };
+            let mut member = member;
+            member.write_all(&head)?;
+            vision_wrap_xtls(VlessStream::new(member), xt, self.uuid)
+        };
         stream.set_nonblocking(true)?;
+        if xudp {
+            return Ok(Box::new(VlessXudp::new(stream, target)?));
+        }
         Ok(Box::new(VlessUdp {
             stream,
             out: Vec::new(),
@@ -921,13 +927,9 @@ impl Backend for Vless {
         // object replaces the plain VlessStream/vision_wrap pair.
         let enc_ctx = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)?;
         if let Some(ctx) = enc_ctx {
-            let head = crate::vless::request_head(
-                &self.uuid,
-                vmess::CMD_TCP,
-                target,
-                enc_xtls(&self.srv),
-            )
-            .map_err(invalid)?;
+            let head =
+                crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, enc_xtls(&self.srv))
+                    .map_err(invalid)?;
             let inner = open_obfs(&self.srv, &[])?;
             return Ok(Box::new(EncVlessStream::new(
                 inner,
@@ -937,13 +939,9 @@ impl Backend for Vless {
                 &head,
             )?));
         }
-        let head = crate::vless::request_head(
-            &self.uuid,
-            vmess::CMD_TCP,
-            target,
-            end_xtls(&self.srv),
-        )
-        .map_err(invalid)?;
+        let head =
+            crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, end_xtls(&self.srv))
+                .map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head)?;
         Ok(vision_wrap(VlessStream::new(inner), &self.srv, self.uuid))
     }
@@ -953,13 +951,9 @@ impl Backend for Vless {
     /// splice owns TLS); the plain head is the bounded fold here too.
     fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
         if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)? {
-            let head = crate::vless::request_head(
-                &self.uuid,
-                vmess::CMD_TCP,
-                target,
-                enc_xtls(&self.srv),
-            )
-            .map_err(invalid)?;
+            let head =
+                crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, enc_xtls(&self.srv))
+                    .map_err(invalid)?;
             let inner = open_obfs_over(&self.srv, transport, &[])?;
             return Ok(Box::new(EncVlessStream::new(
                 inner,
@@ -969,13 +963,9 @@ impl Backend for Vless {
                 &head,
             )?));
         }
-        let head = crate::vless::request_head(
-            &self.uuid,
-            vmess::CMD_TCP,
-            target,
-            end_xtls(&self.srv),
-        )
-        .map_err(invalid)?;
+        let head =
+            crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, end_xtls(&self.srv))
+                .map_err(invalid)?;
         let inner = open_obfs_over(&self.srv, transport, &head)?;
         Ok(vision_wrap(VlessStream::new(inner), &self.srv, self.uuid))
     }
@@ -1016,39 +1006,59 @@ impl Backend for Vless {
         // every datagram after it is `[len(2)][payload]` — no address per
         // packet, one destination per channel.
         let target = format!("{host}:{port}");
-        let xt = head_xtls_udp(&self.srv);
-        let head = crate::vless::request_head(&self.uuid, vmess::CMD_UDP, &target, xt)
-            .map_err(invalid)?;
-        // The enc arm wraps the UoT channel the same way `dial` does —
+        // `v19`: the xudp backend (0x100000) writes the cmd-3 session head
+        // and xudp-framed packets; UoT keeps the cmd-2 targeted head.
+        let xudp = self.srv.udp == 3;
+        // The enc arm wraps the channel the same way `dial` does —
         // `vlessStreamInit` applies `settings[0]` to every VLESS stream.
         if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)? {
-            let head = crate::vless::request_head(
-                &self.uuid,
-                vmess::CMD_UDP,
-                &target,
-                enc_xtls_udp(&self.srv),
-            )
-            .map_err(invalid)?;
+            let head = if xudp {
+                crate::vless::request_head_mux(&self.uuid, enc_xtls_udp(&self.srv))
+            } else {
+                crate::vless::request_head(
+                    &self.uuid,
+                    vmess::CMD_UDP,
+                    &target,
+                    enc_xtls_udp(&self.srv),
+                )
+                .map_err(invalid)?
+            };
             let inner = open_obfs(&self.srv, &[])?;
             let s = EncVlessStream::new(inner, ctx, enc_xtls_udp(&self.srv), self.uuid, &head)?;
             s.set_nonblocking(true)?;
-            return Ok(Box::new(VlessUdp {
-                stream: Box::new(s),
+            let stream: Box<dyn Stream> = Box::new(s);
+            return Ok(if xudp {
+                Box::new(VlessXudp::new(stream, &target)?)
+            } else {
+                Box::new(VlessUdp {
+                    stream,
+                    out: Vec::new(),
+                    out_off: 0,
+                    wire: Vec::new(),
+                    wire_off: 0,
+                })
+            });
+        }
+        let xt = head_xtls_udp(&self.srv);
+        let head = if xudp {
+            crate::vless::request_head_mux(&self.uuid, xt)
+        } else {
+            crate::vless::request_head(&self.uuid, vmess::CMD_UDP, &target, xt).map_err(invalid)?
+        };
+        let inner = open_obfs(&self.srv, &head)?;
+        inner.set_nonblocking(true)?;
+        let stream = vision_wrap_xtls(VlessStream::new(inner), xt, self.uuid);
+        Ok(if xudp {
+            Box::new(VlessXudp::new(stream, &target)?) as Box<dyn Datagrams>
+        } else {
+            Box::new(VlessUdp {
+                stream,
                 out: Vec::new(),
                 out_off: 0,
                 wire: Vec::new(),
                 wire_off: 0,
-            }));
-        }
-        let inner = open_obfs(&self.srv, &head)?;
-        inner.set_nonblocking(true)?;
-        Ok(Box::new(VlessUdp {
-            stream: vision_wrap_xtls(VlessStream::new(inner), xt, self.uuid),
-            out: Vec::new(),
-            out_off: 0,
-            wire: Vec::new(),
-            wire_off: 0,
-        }))
+            }) as Box<dyn Datagrams>
+        })
     }
 }
 
@@ -1152,6 +1162,179 @@ impl Datagrams for VlessUdp {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "the vless uot channel closed",
+                    ))
+                }
+                Ok(n) => self.wire.extend_from_slice(&tmp[..n]),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.stream.poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        !self.out.is_empty() || self.stream.wants_write()
+    }
+}
+
+/// `backendXUDPPacketWithBuffer:data:` — an xudp channel on a non-mux
+/// VLESS backend (flag 0x100000, `udp == 3`). The head is the cmd-3
+/// session head (`v19` forces `v27 = 0`), and each datagram then frames
+/// as `[metaLen:2BE][00 00 status 01 02][port+atype+addr][globalId:8BE
+/// on the first send][len:2BE][payload]`: `status` 1 marks the
+/// globalId-bearing first packet, 2 the steady ones.
+struct VlessXudp {
+    stream: Box<dyn Stream>,
+    /// `sub_1001D28B4`'s serialized endpoint — `[port:2BE][atype][addr]`.
+    addr: Vec<u8>,
+    /// `self->globalId` — allocated off `qword_1008015F8` on the first
+    /// send, emitted 8-byte big-endian on that packet only.
+    global_id: u64,
+    sent: bool,
+    out: Vec<u8>,
+    out_off: usize,
+    wire: Vec<u8>,
+    wire_off: usize,
+}
+
+/// `qword_1008015F8` — the process-wide xudp global-id counter.
+static XUDP_GLOBAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl VlessXudp {
+    fn new(stream: Box<dyn Stream>, target: &str) -> io::Result<VlessXudp> {
+        let (addr, port) = vmess::addr_and_port(target).map_err(invalid)?;
+        let mut a = Vec::with_capacity(2 + addr.len());
+        a.extend_from_slice(&port);
+        a.extend_from_slice(&addr);
+        Ok(VlessXudp {
+            stream,
+            addr: a,
+            global_id: 0,
+            sent: false,
+            out: Vec::new(),
+            out_off: 0,
+            wire: Vec::new(),
+            wire_off: 0,
+        })
+    }
+
+    fn flush_pending(&mut self) -> io::Result<()> {
+        while self.out_off < self.out.len() {
+            match self.stream.write(&self.out[self.out_off..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => self.out_off += n,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.out.clear();
+        self.out_off = 0;
+        Ok(())
+    }
+
+    /// One `[metaLen][00 00][meta][len][payload]` packet off the wire
+    /// buffer. `metaLen` counts only `status` through the address
+    /// (`status option network port atype addr`), so the `00 00` prefix
+    /// is skipped on top — the binary's per-byte parser lands on
+    /// `chunkLength` the same way.
+    fn take_packet(&mut self, buf: &mut [u8]) -> Option<usize> {
+        let avail = &self.wire[self.wire_off..];
+        if avail.len() < 4 {
+            return None;
+        }
+        let meta = u16::from_be_bytes([avail[0], avail[1]]) as usize;
+        if avail.len() < 4 + meta + 2 {
+            return None;
+        }
+        let len = u16::from_be_bytes([avail[4 + meta], avail[5 + meta]]) as usize;
+        if avail.len() < 4 + meta + 2 + len {
+            return None;
+        }
+        let payload = &avail[4 + meta + 2..4 + meta + 2 + len];
+        let n = payload.len().min(buf.len());
+        buf[..n].copy_from_slice(&payload[..n]);
+        self.wire_off += 4 + meta + 2 + len;
+        if self.wire_off == self.wire.len() {
+            self.wire.clear();
+            self.wire_off = 0;
+        } else if self.wire_off > 65536 {
+            self.wire.drain(..self.wire_off);
+            self.wire_off = 0;
+        }
+        Some(n)
+    }
+}
+
+impl Datagrams for VlessXudp {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vless xudp datagram exceeds the two-byte length field",
+            ));
+        }
+        match self.flush_pending() {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::ErrorKind::WouldBlock.into())
+            }
+            other => other?,
+        }
+        // The globalId is emitted only inside the first-packet arm — the
+        // flag `0x400000` marks it spent for the life of the channel.
+        let first = !self.sent;
+        let status = if first { 1 } else { 2 };
+        if first {
+            self.sent = true;
+            self.global_id = XUDP_GLOBAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        }
+        // `v15 = v13 + 3`: the meta length counts `status + option +
+        // network + port + atype + addr` (+8 for the globalId) — the
+        // `00 00` prefix sits outside it.
+        let gid = if first && self.global_id != 0 { 8 } else { 0 };
+        let meta = 3 + self.addr.len() + gid;
+        self.out.extend_from_slice(&(meta as u16).to_be_bytes());
+        self.out.extend_from_slice(&[0, 0, status, 1, 2]);
+        self.out.extend_from_slice(&self.addr);
+        if gid != 0 {
+            self.out.extend_from_slice(&self.global_id.to_be_bytes());
+        }
+        self.out
+            .extend_from_slice(&(data.len() as u16).to_be_bytes());
+        self.out.extend_from_slice(data);
+        match self.flush_pending() {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            other => other,
+        }
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.flush_pending() {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            other => other?,
+        }
+        loop {
+            // `parseXUDPBuffer` rejects `metaLength > 0x200` — a parse
+            // failure, not a short read.
+            let avail = &self.wire[self.wire_off..];
+            if avail.len() >= 2 && u16::from_be_bytes([avail[0], avail[1]]) > 0x200 {
+                return Err(invalid("vless xudp metaLength exceeds 0x200".into()));
+            }
+            if let Some(n) = self.take_packet(buf) {
+                return Ok(n);
+            }
+            let mut tmp = [0u8; 16384];
+            match self.stream.read(&mut tmp) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the vless xudp channel closed",
                     ))
                 }
                 Ok(n) => self.wire.extend_from_slice(&tmp[..n]),
@@ -1509,6 +1692,24 @@ impl Stream for VmessStream {
 /// and `recv` reads exactly one chunk back.
 struct VmessUdp {
     stream: VmessStream,
+    /// `backendEncodePacketWithBuffer` — flag `0x80000` wraps each packet
+    /// as `[atype][addr][port][payload]`, but only under cipher 2
+    /// (`security=zero`); for every other security the head already pins
+    /// the endpoint and the write stays bare. Empty when inactive.
+    addr: Vec<u8>,
+}
+
+/// `sub_1001D2980` writes the endpoint `[atype][addr][port]` — the vmess
+/// head's order — ahead of the packet payload.
+fn vmess_udp_addr(srv: &Server, sec: vmess::Sec, target: &str) -> io::Result<Vec<u8>> {
+    if srv.udp != 2 || sec != vmess::Sec::Zero {
+        return Ok(Vec::new());
+    }
+    let (addr, port) = vmess::addr_and_port(target).map_err(invalid)?;
+    let mut out = Vec::with_capacity(addr.len() + 2);
+    out.extend_from_slice(&addr);
+    out.extend_from_slice(&port);
+    Ok(out)
 }
 
 impl Datagrams for VmessUdp {
@@ -1523,6 +1724,13 @@ impl Datagrams for VmessUdp {
         // one wire record. A partial accept means backpressure kept it queued;
         // the plaintext stays the caller's to retry, like the stream's own
         // contract.
+        let pkt;
+        let data = if self.addr.is_empty() {
+            data
+        } else {
+            pkt = [self.addr.as_slice(), data].concat();
+            pkt.as_slice()
+        };
         let n = self.stream.write(data)?;
         if n != data.len() {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -3006,6 +3214,121 @@ mod tests {
         st.lock().unwrap().closed = true;
         let e = chan.recv(&mut buf).expect_err("closed after the head");
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    // ---- xudp (`VlessXudp`, `backendXUDPPacketWithBuffer`) ------------
+
+    /// A `VlessXudp` on a scripted pipe; the wrapped `VlessStream` strips
+    /// the `[0,0]` response head the same way the live path does.
+    fn xudp_channel(reads: &[&[u8]]) -> (VlessXudp, Arc<std::sync::Mutex<PipeState>>) {
+        let state = Arc::new(std::sync::Mutex::new(PipeState {
+            written: Vec::new(),
+            reads: reads.iter().map(|c| c.to_vec()).collect(),
+            writable: true,
+            closed: false,
+        }));
+        let chan = VlessXudp::new(
+            Box::new(VlessStream::new(Box::new(Pipe {
+                state: Arc::clone(&state),
+            }))),
+            "1.2.3.4:80",
+        )
+        .expect("xudp channel");
+        (chan, state)
+    }
+
+    /// `backendXUDPPacketWithBuffer`: the first send carries status 1 and the
+    /// 8-byte globalId; steady sends drop it and report status 2. The meta
+    /// length counts `status option network port atype addr` (+globalId) —
+    // the `00 00` prefix sits outside it.
+    #[test]
+    fn xudp_first_packet_carries_the_global_id_later_ones_do_not() {
+        let (mut chan, st) = xudp_channel(&[]);
+        chan.send(b"hi").expect("first");
+        let first = st.lock().unwrap().written.clone();
+        // [metaLen][00 00 01 01 02][port+atype+addr][globalId:8][len][hi]
+        let addr = [0, 80, 1, 1, 2, 3, 4]; // 1.2.3.4:80 = [port][atype][v4]
+        let meta = 3 + addr.len() + 8;
+        assert_eq!(first.len(), 2 + 2 + meta + 2 + 2);
+        assert_eq!(&first[..2], &[0, meta as u8][..]);
+        assert_eq!(&first[2..7], &[0, 0, 1, 1, 2][..]);
+        assert_eq!(&first[7..7 + addr.len()], &addr[..]);
+        let gid = 7 + addr.len();
+        assert_ne!(&first[gid..gid + 8], &[0; 8][..]);
+        let off = gid + 8;
+        assert_eq!(&first[off..off + 4], &[0, 2, b'h', b'i'][..]);
+
+        st.lock().unwrap().written.clear();
+        chan.send(b"yo").expect("steady");
+        let next = st.lock().unwrap().written.clone();
+        let meta2 = 3 + addr.len();
+        assert_eq!(next.len(), 2 + 2 + meta2 + 2 + 2);
+        assert_eq!(&next[..2], &[0, meta2 as u8][..]);
+        assert_eq!(&next[2..5], &[0, 0, 2][..]); // status 2
+        assert_eq!(&next[7..7 + addr.len()], &addr[..]);
+        let off2 = 4 + meta2;
+        assert_eq!(&next[off2..off2 + 4], &[0, 2, b'y', b'o'][..]);
+    }
+
+    /// One whole packet reassembled across arbitrary read splits: the meta
+    /// region (`00 00` + metaLen bytes) is skipped whole, then `[len][data]`.
+    #[test]
+    fn xudp_recv_skips_meta_and_reassembles_split_packets() {
+        // inbound status-2 packet to the same endpoint, payload "ping"
+        let pkt = [
+            &[0, 10][..],
+            &[0, 0, 2, 1, 2][..],
+            &[0, 80, 1, 1, 2, 3, 4][..],
+            &[0, 4][..],
+            b"ping".as_ref(),
+        ]
+        .concat();
+        let head = [0, 0]; // vless response head consumed by the stream wrap
+        let wire = [&head[..], &pkt[..]].concat();
+        // split mid-meta and mid-payload to prove the state machine reassembles
+        let (mut chan, _st) = xudp_channel(&[&wire[..7], &wire[7..13], &wire[13..]]);
+        let mut buf = [0u8; 64];
+        assert_eq!(chan.recv(&mut buf).expect("packet"), 4);
+        assert_eq!(&buf[..4], b"ping");
+    }
+
+    /// `parseXUDPBuffer` rejects metaLength > 0x200 — a parse failure kills
+    /// the channel rather than buffering forever.
+    #[test]
+    fn xudp_oversized_meta_is_a_parse_failure() {
+        let (mut chan, _st) = xudp_channel(&[&[0, 0, 2, 1][..]]);
+        // vless head [0,0], then metaLen = 0x0201
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            chan.recv(&mut buf).expect_err("oversized meta").kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    /// `0x80000`: `security=zero` + `udp=2` wraps `[atype][addr][port]` per
+    /// packet; any other security writes the bare payload.
+    #[test]
+    fn vmess_zero_wraps_each_packet_in_the_endpoint() {
+        let mut srv = node("Vmess");
+        srv.method = "zero".into();
+        srv.udp = 2;
+        assert_eq!(
+            vmess_udp_addr(&srv, vmess::Sec::Zero, "1.2.3.4:80").unwrap(),
+            vec![1, 1, 2, 3, 4, 0, 80]
+        );
+        assert_eq!(
+            vmess_udp_addr(&srv, vmess::Sec::AesGcm, "1.2.3.4:80")
+                .unwrap()
+                .len(),
+            0
+        );
+        srv.udp = 3;
+        assert_eq!(
+            vmess_udp_addr(&srv, vmess::Sec::Zero, "1.2.3.4:80")
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     // ---- VLESS Encryption (`EncVlessStream`) -------------------------
