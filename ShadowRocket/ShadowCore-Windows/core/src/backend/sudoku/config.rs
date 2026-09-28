@@ -42,6 +42,8 @@ pub struct Cfg {
     pub server_host: String,
     pub server_port: u16,
     pub server_addr: String,
+    /// `finalHost:finalPort` — fresh port pick per connect.
+    pub dial: crate::backend::DialAddr,
 }
 
 fn trim(s: &str) -> &str {
@@ -305,6 +307,7 @@ impl Cfg {
             server_host: srv.host.clone(),
             server_port: srv.port,
             server_addr,
+            dial: srv.dial_addr(),
         })
     }
 }

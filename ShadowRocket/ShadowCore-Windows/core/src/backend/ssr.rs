@@ -132,7 +132,7 @@ impl Backend for Ssr {
         _quic_matched: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
         let udp = UdpSocket::bind(("0.0.0.0", 0))?;
-        udp.connect((self.srv.host.as_str(), self.srv.port))?;
+        udp.connect((self.srv.final_host(), self.srv.final_port()))?;
         let enc = cipher::Encryptor::new(&self.srv.method, self.srv.password.as_bytes())
             .map_err(invalid)?;
         let dec = cipher::Decryptor::new(&self.srv.method, self.srv.password.as_bytes())

@@ -683,7 +683,7 @@ fn parse_server(v: &str) -> Server {
         s.host = parts[1].to_string();
     }
     if parts.len() > 2 {
-        s.port = parts[2].parse().unwrap_or(0);
+        s.port = crate::backend::ns_int_value(parts[2]).clamp(0, u16::MAX as i64) as u16;
     }
     if parts.len() > 3 {
         s.password = parts[3].to_string();
@@ -1044,7 +1044,7 @@ fn parse_conf_proxy(name: &str, value: &str) -> Option<Server> {
         let Some(val) = parts.get(i + 1) else { break };
         match *field {
             "host" => s.host = val.clone(),
-            "port" => s.port = val.parse().unwrap_or(0),
+            "port" => s.port = crate::backend::ns_int_value(val).clamp(0, u16::MAX as i64) as u16,
             "user" => s.user = val.clone(),
             "password" => s.password = val.clone(),
             _ => {}

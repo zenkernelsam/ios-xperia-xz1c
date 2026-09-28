@@ -840,8 +840,8 @@ impl Stream for WsStream {
 /// `DLWWSBackend` arm asks for `backendPluginTlsSettings` — mirrored by the
 /// `srv.forward` switch below.
 pub(crate) struct WsPluginBackend {
-    host: String,
-    port: u16,
+    /// `finalHost:finalPort` — the node address the forward leg dials.
+    dial: super::DialAddr,
     /// `usingTLS` — arms `backendPluginTlsSettings` on the socket.
     tls: bool,
     sni: String,
@@ -862,8 +862,7 @@ impl WsPluginBackend {
             srv.plugin_tls_peer()
         };
         WsPluginBackend {
-            host: srv.host.clone(),
-            port: srv.port,
+            dial: srv.dial_addr(),
             tls,
             sni,
             allow_insecure,
@@ -882,7 +881,7 @@ impl WsPluginBackend {
         Ok(Box::new(crate::tls::connect_over_resolved(
             io,
             &self.sni,
-            &self.host,
+            self.dial.host(),
             Arc::new(crate::tls::public_roots()),
             &[],
             self.allow_insecure,
@@ -907,7 +906,8 @@ impl super::Backend for WsPluginBackend {
     /// The forward hop's dial — the arg is the exit-node `host:port`, which
     /// this backend already knows; it opens the node socket itself.
     fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
-        let tcp = crate::chain_proxy::connect_gated(&self.host, self.port, self.exempt)?;
+        let tcp =
+            crate::chain_proxy::connect_gated(self.dial.host(), self.dial.port(), self.exempt)?;
         tcp.set_nodelay(true).ok();
         self.ws_leg(Box::new(crate::io_util::TcpStreamBox(tcp)))
     }

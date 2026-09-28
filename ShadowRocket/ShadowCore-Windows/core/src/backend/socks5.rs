@@ -458,6 +458,8 @@ fn shake(stream: &mut dyn Stream, first: Vec<u8>, ctx: &Ctx) -> io::Result<Vec<u
 struct Socks {
     host: String,
     port: u16,
+    /// `finalHost:finalPort` — the node address `connect` dials.
+    dial: super::DialAddr,
     user: String,
     password: String,
     method: String,
@@ -499,6 +501,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     Ok(Box::new(Socks {
         host: srv.host.clone(),
         port: srv.port,
+        dial: srv.dial_addr(),
         user: srv.user.clone(),
         password: srv.password.clone(),
         method: srv.method.clone(),
@@ -510,7 +513,8 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
 
 impl Socks {
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
-        let stream = crate::chain_proxy::connect_gated(&self.host, self.port, self.exempt)?;
+        let stream =
+            crate::chain_proxy::connect_gated(self.dial.host(), self.dial.port(), self.exempt)?;
         stream.set_nodelay(true).ok();
         // `plugin=shadow-tls` wraps the socket under the TLS stage.
         let io: Box<dyn Stream> = match &self.stls {

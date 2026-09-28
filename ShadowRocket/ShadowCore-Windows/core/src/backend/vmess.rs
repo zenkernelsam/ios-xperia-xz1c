@@ -89,7 +89,7 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
 /// `hpkp`/`pinSHA256`/`allow_insecure` for verification, and `hq-29`/`h2` ALPN
 /// defaults — the same TLS-source contract `backendTlsSettings` encodes.
 fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
-    let remote = (srv.host.as_str(), srv.port)
+    let remote = (srv.final_host(), srv.final_port())
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| {
@@ -141,7 +141,10 @@ fn mkcp_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         .ok()
         .and_then(|v| v.get("options").cloned());
     let cfg = mkcp::Cfg::from_options(opts.as_ref());
-    let addr = match (srv.host.as_str(), srv.port).to_socket_addrs()?.next() {
+    let addr = match (srv.final_host(), srv.final_port())
+        .to_socket_addrs()?
+        .next()
+    {
         Some(a) => a,
         None => return Err(io::Error::new(io::ErrorKind::InvalidData, "resolve fail")),
     };
@@ -804,7 +807,7 @@ pub(crate) fn kcp_conn(
         .and_then(|v| v.as_object().cloned())
         .map(|m| crate::backend::kcptun::Cfg::from_plugin_params(&m))
         .unwrap_or_default();
-    let addr = (&*srv.host, srv.port)
+    let addr = (srv.final_host(), srv.final_port())
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| invalid(format!("{}:{} resolves to nothing", srv.host, srv.port)))?;

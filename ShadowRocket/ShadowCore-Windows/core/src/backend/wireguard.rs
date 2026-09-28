@@ -957,6 +957,8 @@ impl AwgObfs {
 struct Cfg {
     endpoint_host: String,
     endpoint_port: u16,
+    /// `finalHost:finalPort` — fresh port pick per session bring-up.
+    endpoint_dial: super::DialAddr,
     static_private: [u8; 32],
     peer_public: [u8; 32],
     psk: Option<[u8; 32]>,
@@ -988,7 +990,7 @@ struct WgDevice {
 
 impl WgDevice {
     fn new(cfg: &Cfg) -> io::Result<Self> {
-        let endpoint = format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port)
+        let endpoint = (cfg.endpoint_dial.host(), cfg.endpoint_dial.port())
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| invalid("wireguard: endpoint resolves to nothing"))?;
@@ -1623,6 +1625,7 @@ pub fn new(s: &Server) -> Result<Box<dyn Backend>, String> {
         cfg: Cfg {
             endpoint_host: s.host.clone(),
             endpoint_port: s.port,
+            endpoint_dial: s.dial_addr(),
             static_private,
             peer_public,
             psk,
@@ -1741,6 +1744,7 @@ mod tests {
         let cfg = Cfg {
             endpoint_host: s.host.clone(),
             endpoint_port: s.port,
+            endpoint_dial: s.dial_addr(),
             static_private: b64_key(&s.private_key).unwrap(),
             peer_public: b64_key(&s.public_key).unwrap(),
             psk: None,

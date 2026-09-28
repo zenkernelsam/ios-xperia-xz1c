@@ -693,6 +693,8 @@ struct MasqueCfg {
     h2: bool,
     host: String,
     port: u16,
+    /// `finalHost:finalPort` — fresh port pick per connect.
+    dial: super::DialAddr,
     sni: String,
     authority: String,
     path: String,
@@ -758,6 +760,7 @@ fn cfg_from(srv: &Server) -> io::Result<MasqueCfg> {
         h2: srv.h2,
         host: srv.host.clone(),
         port: srv.port,
+        dial: srv.dial_addr(),
         sni,
         authority,
         path,
@@ -822,7 +825,8 @@ impl H3Dev {
     fn establish(cfg: &MasqueCfg) -> io::Result<H3Dev> {
         // `setupSessionOnQueue` — `isValidSockaddrData:` gates the server
         // address before the session is created.
-        let remote = resolve(&cfg.host, cfg.port).map_err(|_| invalid("invalid server address"))?;
+        let remote = resolve(cfg.dial.host(), cfg.dial.port())
+            .map_err(|_| invalid("invalid server address"))?;
         let tls = rustls_config(cfg, b"h3")?;
         let transport = quic::transport_config(cfg.keepalive_s, cfg.cc);
         // `masque_session_create` failure → closeWithReason:@"failed to
@@ -1157,7 +1161,7 @@ struct H2Dev {
 
 impl H2Dev {
     fn establish(cfg: &MasqueCfg) -> io::Result<H2Dev> {
-        let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port))?;
+        let tcp = TcpStream::connect((cfg.dial.host(), cfg.dial.port()))?;
         tcp.set_nodelay(true).ok();
         let config = rustls_config(cfg, b"h2")?;
         let tls = tls::connect_config(tcp, &cfg.sni, config)?;

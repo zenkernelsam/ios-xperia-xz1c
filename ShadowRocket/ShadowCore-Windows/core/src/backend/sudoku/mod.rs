@@ -153,8 +153,8 @@ impl SudokuBackend {
 
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
         let tcp = crate::chain_proxy::connect_gated(
-            &self.cfg.server_host,
-            self.cfg.server_port,
+            self.cfg.dial.host(),
+            self.cfg.dial.port(),
             self.chain_exempt,
         )?;
         tcp.set_nodelay(true).ok();

@@ -1700,7 +1700,7 @@ fn open(srv: &Server, target_addr: &[u8], datagram: bool) -> io::Result<Inner> {
         } else {
             "0.0.0.0:0"
         })?;
-        u.connect((srv.host.as_str(), srv.port))?;
+        u.connect((srv.final_host(), srv.final_port()))?;
         Io::Udp(u)
     } else {
         let t = crate::chain_proxy::connect_server(srv)?;

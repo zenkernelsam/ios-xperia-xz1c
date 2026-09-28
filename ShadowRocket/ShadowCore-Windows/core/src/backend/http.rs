@@ -210,6 +210,8 @@ struct Http {
     exempt: bool,
     /// `plugin=shadow-tls` — `supportsPluginForward`'s socket-level wrap.
     stls: Option<crate::shadowtls::ShadowTlsCfg>,
+    /// `finalHost:finalPort` — the node address `connect` dials.
+    dial: super::DialAddr,
 }
 
 /// Registry entry for `HTTP` and `HTTPS`.
@@ -236,6 +238,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     Ok(Box::new(Http {
         host: srv.host.clone(),
         port: srv.port,
+        dial: srv.dial_addr(),
         user: srv.user.clone(),
         password: srv.password.clone(),
         method: srv.method.clone(),
@@ -248,7 +251,8 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
 
 impl Http {
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
-        let stream = crate::chain_proxy::connect_gated(&self.host, self.port, self.exempt)?;
+        let stream =
+            crate::chain_proxy::connect_gated(self.dial.host(), self.dial.port(), self.exempt)?;
         stream.set_nodelay(true).ok();
         self.connect_over(Some(stream))
     }

@@ -36,6 +36,8 @@ struct Snell {
     srv: Server,
     host: String,
     port: u16,
+    /// `finalHost:finalPort` — fresh port pick per connect.
+    dial: super::DialAddr,
     /// `server.proto` intValue, 1..=5 supported (0 means 1).
     version: u8,
     /// The pre-shared key — `password` in the node description.
@@ -124,6 +126,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         srv: srv.clone(),
         host: srv.host.clone(),
         port: srv.port,
+        dial: srv.dial_addr(),
         version,
         psk: srv.password.clone(),
         method,
@@ -219,7 +222,7 @@ impl Snell {
     /// host) as the peer name, `hpkp`/`pinSHA256` or `allow_insecure`
     /// for verification, and `alpns` else the `hq-29`/`h2` defaults.
     fn quic_transport(&self) -> io::Result<Box<dyn Stream>> {
-        let remote = (self.host.as_str(), self.port)
+        let remote = (self.dial.host(), self.dial.port())
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| {
@@ -512,8 +515,8 @@ impl Snell {
             && matches!(self.srv.obfs.as_str(), "" | "none")
         {
             return Ok(Box::new(SnellQuicUdp::connect(
-                self.host.as_str(),
-                self.port,
+                self.dial.host(),
+                self.dial.port(),
                 &self.psk,
                 host,
                 port,
@@ -2847,6 +2850,7 @@ mod session_tests {
             },
             host: "n.test".into(),
             port: 1,
+            dial: crate::backend::DialAddr::fixed("n.test", 1),
             version,
             psk: "k".into(),
             method: "aes-256-gcm".into(),
@@ -2919,6 +2923,7 @@ mod session_tests {
             },
             host: "127.0.0.1".into(),
             port: sport,
+            dial: crate::backend::DialAddr::fixed("127.0.0.1", sport),
             version: v,
             psk: "snell-psk".into(),
             method: "aes-256-gcm".into(),
@@ -3223,6 +3228,7 @@ mod session_tests {
         Snell {
             host: n.host.clone(),
             port: n.port,
+            dial: n.dial_addr(),
             version: 4,
             psk: n.password.clone(),
             method: String::new(),

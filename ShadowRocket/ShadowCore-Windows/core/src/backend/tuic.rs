@@ -381,7 +381,7 @@ struct Session {
 impl Session {
     /// `setupQuicConnection` + handshake + `sendAuthenticate`.
     fn connect(cfg: &Arc<Cfg>) -> io::Result<Session> {
-        let remote = resolve(&cfg.host, cfg.port)?;
+        let remote = resolve(cfg.dial.host(), cfg.dial.port())?;
         let mut tls = if cfg.insecure {
             crate::tls::insecure_config()
         } else if let Some(pin) = cfg.pin {
@@ -614,6 +614,8 @@ struct Cfg {
     version: u8,
     host: String,
     port: u16,
+    /// `finalHost:finalPort` — fresh port pick per connect.
+    dial: super::DialAddr,
     sni: String,
     /// `SSLAllowInsecure` → `SSL_set_verify_enabled(ssl, 0)`.
     insecure: bool,
@@ -650,6 +652,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             version,
             host: srv.host.clone(),
             port: srv.port,
+            dial: srv.dial_addr(),
             sni,
             insecure: srv.allow_insecure,
             pin: srv.pin_sha256(),

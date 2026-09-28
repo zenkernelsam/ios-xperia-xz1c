@@ -53,7 +53,10 @@ pub struct Server {
     pub kind: String,
     #[serde(default)]
     pub host: String,
-    #[serde(default)]
+    /// `-[DLWServer port]` after `safeSetValue:` — an NSNumber arrives
+    /// stringified (`"8000"`); a dict string stays verbatim, so range text
+    /// lands intact and `finalPort` ranges over it.
+    #[serde(default, deserialize_with = "de_port")]
     pub port: u16,
     #[serde(default)]
     pub password: String,
@@ -308,6 +311,58 @@ impl Server {
     /// `PacketsEnd == 0` (`initWithDict:` returning nil).
     pub fn fragment_cfg(&self) -> crate::fragment::FragCfg {
         crate::fragment::parse_fragment(&self.fragment)
+    }
+
+    /// `-[DLWServer finalHost]` — `pluginParam["address"]` wins when it is
+    /// a non-empty *string* (`length` on a non-NSString reads 0, so numbers
+    /// fall through); otherwise the node's own host.
+    pub fn final_host(&self) -> String {
+        match self.plugin_param_raw("address") {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => s,
+            _ => self.host.clone(),
+        }
+    }
+
+    /// `-[DLWServer parsePort]` — the range list `finalPort` draws from:
+    /// `pluginParam["port"]` when non-empty, else the stored port (whose
+    /// NSString form is already int-truncated — `parseProxy` NSNumbers it
+    /// on the `server=` path). Comma items are `a` → `(a,a)` or `a-b` →
+    /// `(a,b)`, each side `intValue`-parsed and kept only when `0 < v <
+    /// 0x10000`; invalid items are dropped from the count.
+    pub fn port_ranges(&self) -> Vec<(u16, u16)> {
+        let spec = match self.plugin_param_raw("port") {
+            Some(serde_json::Value::String(p)) if !p.is_empty() => p,
+            _ => self.port.to_string(),
+        };
+        spec.split(',')
+            .filter_map(|item| match item.split_once('-') {
+                None => {
+                    let v = ns_int_value(item);
+                    (v > 0 && v < 0x10000).then_some((v as u16, v as u16))
+                }
+                Some((a, b)) => {
+                    let (a, b) = (ns_int_value(a), ns_int_value(b));
+                    (a > 0 && a < 0x10000 && b > 0 && b < 0x10000).then_some((a as u16, b as u16))
+                }
+            })
+            .collect()
+    }
+
+    /// `-[DLWServer finalPort]` — `arc4random_uniform` over the parsed
+    /// ranges then within `[min,max]` (reversed bounds pick the same span);
+    /// an empty list dials port 0 exactly like the binary's zeroed `v6`.
+    pub fn final_port(&self) -> u16 {
+        pick_port(&self.port_ranges())
+    }
+
+    /// `finalHost`/`finalPort` packed for a backend that keeps its own
+    /// connect target — the host resolves once while the port re-picks
+    /// inside the parsed ranges on every dial.
+    pub fn dial_addr(&self) -> DialAddr {
+        DialAddr {
+            host: self.final_host(),
+            ranges: self.port_ranges(),
+        }
     }
 
     /// `-[DLWServer pinSHA256]` → `-[NSString hexToPinSHA256Data]`: `hpkp`
@@ -908,6 +963,108 @@ fn boolish(v: &serde_json::Value) -> bool {
     }
 }
 
+/// `port` accepts a JSON number or a string — `safeSetValue:` stores both
+/// (`NSNumber` → `stringValue`, `NSString` verbatim). The intValue'd value
+/// is what the port property reports; `finalPort` re-reads `pluginParam`
+/// `port` for ranges.
+fn de_port<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    match <serde_json::Value as serde::Deserialize>::deserialize(d)? {
+        serde_json::Value::Number(n) => Ok(n.as_u64().unwrap_or(0) as u16),
+        serde_json::Value::String(s) => Ok(ns_int_value(&s).clamp(0, u16::MAX as i64) as u16),
+        _ => Ok(0),
+    }
+}
+
+/// `-[NSString intValue]` — leading whitespace then an optional sign and
+/// digits; anything else (or empty) reads 0. Ports are unsigned, so a
+/// negative result is clamped to 0 by the range check anyway.
+pub(crate) fn ns_int_value(s: &str) -> i64 {
+    let s = s.trim_start();
+    let (s, neg) = match s.strip_prefix('-') {
+        Some(r) => (r, true),
+        None => (s.strip_prefix('+').unwrap_or(s), false),
+    };
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let v = digits.parse::<i64>().unwrap_or(0);
+    if neg {
+        -v
+    } else {
+        v
+    }
+}
+
+/// `arc4random_uniform` — rejection-samples the top residues instead of a
+/// bare `%` so the pick is unbiased like Darwin's.
+fn rand_below(bound: u32) -> u32 {
+    if bound == 0 {
+        return 0;
+    }
+    let min = ((1u64 << 32) % bound as u64) as u32;
+    loop {
+        let r = getrandom::u32().unwrap_or(0);
+        if r >= min {
+            return r % bound;
+        }
+    }
+}
+
+/// `finalPort`'s pick over an already-parsed range list — one
+/// `arc4random_uniform` for the entry, one for the offset inside it.
+fn pick_port(ranges: &[(u16, u16)]) -> u16 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    let (lo, hi) = ranges[rand_below(ranges.len() as u32) as usize];
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    lo + rand_below(hi as u32 - lo as u32 + 1) as u16
+}
+
+/// The `finalHost`/`finalPort` pair a backend carries — `pluginParam`
+/// `address`/`port` are static post-parse, so the ranges are resolved at
+/// construction and the port re-picks on every `port()`/`addr()` call,
+/// exactly like the binary re-evaluating `finalPort` per connect.
+#[derive(Clone, Debug)]
+pub struct DialAddr {
+    host: String,
+    ranges: Vec<(u16, u16)>,
+}
+
+impl DialAddr {
+    /// The resolved connect host (`finalHost`).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// A fresh `finalPort` pick — uniform over entries, then within
+    /// `[min,max]`; empty list reads 0.
+    pub fn port(&self) -> u16 {
+        pick_port(&self.ranges)
+    }
+
+    /// `"host:port"` with a fresh port pick — the connect funnels' shape.
+    pub fn addr(&self) -> String {
+        format!("{}:{}", self.host, self.port())
+    }
+
+    /// The pre-TLS chain's unused slot — its forward dials `target`, never
+    /// this address.
+    fn empty() -> DialAddr {
+        DialAddr {
+            host: String::new(),
+            ranges: Vec::new(),
+        }
+    }
+
+    /// A single-port target for test-built backends.
+    #[cfg(test)]
+    pub(crate) fn fixed(host: &str, port: u16) -> DialAddr {
+        DialAddr {
+            host: host.into(),
+            ranges: vec![(port, port)],
+        }
+    }
+}
+
 /// The DLWBackend contract collapsed to one call; handshake rides in Dial.
 pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
@@ -1244,7 +1401,7 @@ impl Registry {
             Ok(Box::new(Chain {
                 inner,
                 forward: None,
-                server_addr: format!("{}:{}", srv.host, srv.port),
+                server_addr: srv.dial_addr(),
                 depth: depth + 1,
             }))
         } else {
@@ -1266,7 +1423,7 @@ impl Registry {
             return Ok(Box::new(Chain {
                 inner: b,
                 forward: Some(Box::new(TlsBackend::new(srv))),
-                server_addr: format!("{}:{}", srv.host, srv.port),
+                server_addr: srv.dial_addr(),
                 depth: depth + 1,
             }));
         }
@@ -1285,7 +1442,7 @@ impl Registry {
             return Ok(Box::new(Chain {
                 inner: b,
                 forward: Some(Box::new(ws::WsPluginBackend::new(srv, tls))),
-                server_addr: format!("{}:{}", srv.host, srv.port),
+                server_addr: srv.dial_addr(),
                 depth: depth + 1,
             }));
         }
@@ -1301,7 +1458,7 @@ impl Registry {
         Box::new(Chain {
             inner,
             forward: Some(Box::new(TlsBackend::new(srv))),
-            server_addr: format!("{}:{}", srv.host, srv.port),
+            server_addr: srv.dial_addr(),
             depth: 1,
         })
     }
@@ -1326,7 +1483,7 @@ impl Registry {
         Box::new(Chain {
             inner: Box::new(wrap),
             forward: Some(forward),
-            server_addr: String::new(),
+            server_addr: DialAddr::empty(),
             depth: 0,
         })
     }
@@ -1353,7 +1510,7 @@ impl Registry {
             return Ok(inner);
         }
         let forward = self.build_named_chain(rest, depth + 1)?;
-        let server_addr = format!("{}:{}", srv.host, srv.port);
+        let server_addr = srv.dial_addr();
         // `initWithServer:forward:` — when the exit node reports
         // `needsTLSWrapBackend`, the forward link is itself a chain: a
         // `DLWTLSBackend` speaking TLS to the exit node rides the relay,
@@ -1478,8 +1635,8 @@ impl Dispatch {
 /// forward hop produced, SNI'd at the exit server (`sni` fallback `host`,
 /// the settings `backendTlsSettings` produces).
 pub struct TlsBackend {
-    host: String,
-    port: u16,
+    /// `finalHost:finalPort` — the node address the TLS leg dials.
+    dial: DialAddr,
     sni: String,
     allow_insecure: bool,
     /// `GCDAsyncSocketSSLALPNProtocols` — the delegate's
@@ -1512,8 +1669,7 @@ impl TlsBackend {
         // `allowInsecure` wins when it applies.
         let (sni, allow_insecure) = srv.tls_peer();
         TlsBackend {
-            host: srv.host.clone(),
-            port: srv.port,
+            dial: srv.dial_addr(),
             sni,
             allow_insecure,
             alpn: Vec::new(),
@@ -1531,8 +1687,7 @@ impl TlsBackend {
     /// the connect host; no pin, no server settings.
     pub fn tls_wrap() -> Self {
         TlsBackend {
-            host: String::new(),
-            port: 0,
+            dial: DialAddr::empty(),
             sni: String::new(),
             allow_insecure: false,
             alpn: Vec::new(),
@@ -1574,7 +1729,7 @@ impl TlsBackend {
         crate::tls::connect_over_resolved(
             io,
             sni,
-            &self.host,
+            self.dial.host(),
             Arc::new(roots),
             &self.alpn,
             self.allow_insecure,
@@ -1591,7 +1746,8 @@ impl Backend for TlsBackend {
     }
 
     fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
-        let tcp = crate::chain_proxy::connect_gated(&self.host, self.port, self.exempt)?;
+        let tcp =
+            crate::chain_proxy::connect_gated(self.dial.host(), self.dial.port(), self.exempt)?;
         tcp.set_nodelay(true).ok();
         let io: Box<dyn Stream> = match &self.stls {
             Some(cfg) => Box::new(crate::shadowtls::connect(tcp, cfg)?),
@@ -1621,7 +1777,7 @@ pub struct Chain {
     inner: Box<dyn Backend>,
     forward: Option<Box<dyn Backend>>,
     /// `{exit host}:{exit port}` — the address the forward hop CONNECTs to.
-    server_addr: String,
+    server_addr: DialAddr,
     /// How deep this chain sits; carried so a nested build can enforce the cap.
     pub depth: u8,
 }
@@ -1642,7 +1798,7 @@ impl Backend for Chain {
                 let transport = if self.inner.tls_wrap() {
                     forward.dial(target)?
                 } else {
-                    forward.dial(&self.server_addr)?
+                    forward.dial(&self.server_addr.addr())?
                 };
                 self.inner.dial_over(transport, target)
             }
@@ -1672,7 +1828,7 @@ impl Backend for Chain {
         // the inner's own socket.
         match &self.forward {
             Some(forward) if self.inner.udp_over_transport() => {
-                let transport = forward.dial(&self.server_addr)?;
+                let transport = forward.dial(&self.server_addr.addr())?;
                 self.inner
                     .dial_udp_over(transport, host, port, atyp, quic_matched)
             }
@@ -2214,6 +2370,67 @@ pub(crate) mod chain_tests {
         let _ = chain.dial("target.test:443");
         let (host, port) = reached.join().unwrap();
         assert_eq!((host.as_str(), port), ("target.test", 443));
+    }
+
+    /// `-[DLWServer finalHost]`/`finalPort`/`parsePort` — the connect
+    /// target resolution `backendConnectWithHost:` performs per dial.
+    #[test]
+    fn final_host_and_port_follow_parseport() {
+        let mut srv = node("Shadowsocks", 8443);
+        srv.host = "exit.test".into();
+        assert_eq!(srv.final_host(), "exit.test");
+        assert_eq!(srv.final_port(), 8443);
+        assert_eq!(srv.port_ranges(), vec![(8443, 8443)]);
+
+        // `pluginParam.address` wins only as a non-empty string.
+        srv.plugin_param = r#"{"address":"hop.test"}"#.into();
+        assert_eq!(srv.final_host(), "hop.test");
+        srv.plugin_param = r#"{"address":123}"#.into();
+        assert_eq!(srv.final_host(), "exit.test");
+        srv.plugin_param = r#"{"address":""}"#.into();
+        assert_eq!(srv.final_host(), "exit.test");
+
+        // `pluginParam.port` overrides the node port; same string gate.
+        srv.plugin_param = r#"{"port":"9000-9002"}"#.into();
+        assert_eq!(srv.port_ranges(), vec![(9000, 9002)]);
+        for _ in 0..64 {
+            assert!((9000..=9002).contains(&srv.final_port()));
+        }
+        srv.plugin_param = r#"{"port":9000}"#.into();
+        assert_eq!(srv.port_ranges(), vec![(8443, 8443)], "number falls back");
+
+        // Comma lists, reversed bounds, `intValue` prefixes, invalid drops.
+        srv.plugin_param = r#"{"port":"7000,0,9005-9003,abc,99999,80x"}"#.into();
+        assert_eq!(
+            srv.port_ranges(),
+            // `(lo,hi)` verbatim — reversed bounds stay reversed; `finalPort`'s
+            // pick normalizes `[min,max]` like `v6 <= v10` in the binary.
+            vec![(7000, 7000), (9005, 9003), (80, 80)],
+        );
+        for _ in 0..128 {
+            let p = srv.final_port();
+            assert!(p == 7000 || p == 80 || (9003..=9005).contains(&p));
+        }
+
+        // No valid entries → the binary's zeroed `v6`.
+        srv.plugin_param = r#"{"port":"0,abc"}"#.into();
+        assert_eq!(srv.final_port(), 0);
+        srv.plugin_param.clear();
+        srv.port = 0;
+        assert_eq!(srv.final_port(), 0);
+    }
+
+    /// `intValue` — leading whitespace/sign/digits, else 0.
+    #[test]
+    fn ns_int_value_is_nsfoundation_intvalue() {
+        assert_eq!(ns_int_value("8443"), 8443);
+        assert_eq!(ns_int_value("  8080 "), 8080);
+        assert_eq!(ns_int_value("+53"), 53);
+        assert_eq!(ns_int_value("-7"), -7);
+        assert_eq!(ns_int_value("8000-8100"), 8000);
+        assert_eq!(ns_int_value("abc"), 0);
+        assert_eq!(ns_int_value(""), 0);
+        assert_eq!(ns_int_value("12x9"), 12);
     }
 }
 

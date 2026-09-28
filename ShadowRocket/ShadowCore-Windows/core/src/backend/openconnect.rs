@@ -660,12 +660,13 @@ struct OcDevice {
 impl OcDevice {
     /// Full synchronous bring-up — `connect` → auth loop → CONNECT → state 5.
     fn establish(srv: &Server) -> io::Result<OcDevice> {
-        let host = if srv.host.is_empty() {
+        // `finalHost`/`finalPort` — the resolved dial target.
+        let host = if srv.final_host().is_empty() {
             return Err(invalid("openconnect: server.host is empty"));
         } else {
-            srv.host.clone()
+            srv.final_host()
         };
-        let port = srv.port;
+        let port = srv.final_port();
         // `connect:` — `connectToHost:` error → `connect error: %@`.
         let tcp = TcpStream::connect((host.as_str(), port))
             .map_err(|e| bad(format!("connect error: {e}")))?;

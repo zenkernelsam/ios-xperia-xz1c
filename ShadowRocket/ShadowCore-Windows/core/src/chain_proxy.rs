@@ -116,7 +116,9 @@ fn invalid(msg: &str) -> io::Error {
 /// forward hop is a plain socket too, so the same call sites serve it.
 pub fn connect_server(srv: &crate::backend::Server) -> io::Result<TcpStream> {
     let exempt = srv.socket_kind(false) != crate::backend::SocketKind::Plain;
-    connect_gated(&srv.host, srv.port, exempt)
+    // `backendConnectWithHost:onPort:` — the dial target is
+    // `server.finalHost:finalPort`, resolved per connect.
+    connect_gated(&srv.final_host(), srv.final_port(), exempt)
 }
 
 /// `-[DLWChainSocket connectToAddress:]` — the direct-target form. Its

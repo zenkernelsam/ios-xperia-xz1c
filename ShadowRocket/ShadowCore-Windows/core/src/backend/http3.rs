@@ -253,6 +253,8 @@ fn proxy_blob(auth_str: &str, auth_val: &str) -> Vec<u8> {
 struct Cfg {
     host: String,
     port: u16,
+    /// `finalHost:finalPort` — fresh port pick per connect.
+    dial: super::DialAddr,
     /// `setupQuic` SNI — `peer` when set else `host` (the binary never reads
     /// a separate sni field on the QUIC path).
     sni: String,
@@ -292,6 +294,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         cfg: Arc::new(Cfg {
             host: srv.host.clone(),
             port: srv.port,
+            dial: srv.dial_addr(),
             sni,
             insecure: srv.allow_insecure,
             pin: srv.pin_sha256(),
@@ -838,7 +841,7 @@ impl Session {
 
     /// `start` (0x10005654c): UDP socket + `setupQuic` + pump thread.
     fn start(self: &Arc<Self>) -> io::Result<()> {
-        let remote = (self.cfg.host.as_str(), self.cfg.port)
+        let remote = (self.cfg.dial.host(), self.cfg.dial.port())
             .to_socket_addrs()?
             .next()
             .ok_or(io::ErrorKind::NotFound)?;
@@ -2297,6 +2300,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             cfg: Arc::new(Cfg {
                 host: "h".into(),
                 port: 1,
+                dial: srv(1).dial_addr(),
                 sni: "h".into(),
                 insecure: true,
                 pin: None,
