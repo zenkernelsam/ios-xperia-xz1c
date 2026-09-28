@@ -1,4 +1,20 @@
 
+## Portability re-verified on HEAD $(git rev-parse --short HEAD)
+
+`cargo check --target` for all five cross targets on the post-sweep
+tree — all green, exit 0 (only the 8 pre-existing kcptun
+deprecation warnings):
+
+- x86_64-unknown-linux-gnu (zig cc via zigcc.exe)
+- aarch64-unknown-linux-musl (zig cc, `-C link-self-contained=no`)
+- aarch64-linux-android (NDK r28c clang via androcc.exe)
+- aarch64-unknown-linux-ohos (DevEco clang via ohoscc.exe)
+- aarch64-apple-darwin (zig cc, libSystem.tbd stubs)
+
+Recipe: `core/scripts/cross.sh`. Each recipe needs its `ZIGCC_TARGET`
+/`*_LINKER`/`CC_*`/`AR_*` env — omitting ZIGCC_TARGET makes the
+wrapper default to x86_64-linux-gnu (silent wrong-arch C compile).
+
 ## Perf snapshot — HEAD $(git rev-parse --short HEAD) (release, loopback)
 
 Post-sweep perf data point after the xudp/zero-cipher/portability work.
