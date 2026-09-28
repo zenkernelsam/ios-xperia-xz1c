@@ -140,15 +140,14 @@ pub(crate) struct Cfg {
 
 impl Cfg {
     /// Server-driven defaults: `ws_earlyData` comes from `srv.path` through
-    /// the `ed=` parser; host/port rules from the node. `skip_port` is the
-    /// `skipHTTPHostPort` default — `parseGeneral:` leaves it `1` when the
-    /// `[General]` key is absent.
+    /// the `ed=` parser; host/port rules from the node. `skip_port` reads
+    /// `[DLWRuleManager shared]` — `skip-http-host-port`, default true.
     pub(crate) fn for_server(srv: &Server, tls: bool) -> Cfg {
         Cfg {
             host: obfs::random_host(srv),
             port: srv.port,
             tls,
-            skip_port: true,
+            skip_port: crate::rules::skip_http_host_port(),
             headers: obfs::headers(srv),
             early: parse_early_data_path(&srv.path),
         }
@@ -174,7 +173,7 @@ impl Cfg {
             host,
             port: srv.port,
             tls,
-            skip_port: true,
+            skip_port: crate::rules::skip_http_host_port(),
             headers,
             early: parse_early_data_path(&srv.plugin_param_get("path").unwrap_or_default()),
         }

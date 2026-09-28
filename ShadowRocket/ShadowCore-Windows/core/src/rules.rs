@@ -74,7 +74,20 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+/// `[DLWRuleManager shared]` — the manager is a process singleton, so the
+/// `[General] skip-http-host-port` switch is ambient state the WS backends
+/// read at handshake time rather than a per-server field. `parseGeneral`
+/// writes it on every load; absent stays true (`v20 = 1` when the dict
+/// lookup returns nil).
+static SKIP_HTTP_HOST_PORT: AtomicBool = AtomicBool::new(true);
+
+/// The live `[General] skip-http-host-port` value.
+pub fn skip_http_host_port() -> bool {
+    SKIP_HTTP_HOST_PORT.load(Ordering::Relaxed)
+}
 
 // -- packed value ------------------------------------------------------------
 
@@ -3462,6 +3475,7 @@ fn load_full(text: &str, routing: u8, sets: &HashMap<String, String>) -> Result<
         }
     }
     load_into(&mut rules, text, sets)?;
+    SKIP_HTTP_HOST_PORT.store(rules.skip_http_host_port, Ordering::Relaxed);
     Ok(rules)
 }
 

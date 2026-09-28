@@ -117,7 +117,7 @@ impl Cfg {
                 ws_host,
                 sni,
                 insecure,
-                skip_port: true,
+                skip_port: crate::rules::skip_http_host_port(),
                 ss,
                 hash: crate::backend::trojan::password_hash(&srv.password),
             }
@@ -141,7 +141,7 @@ impl Cfg {
                 sni,
                 ws_host,
                 insecure,
-                skip_port: true,
+                skip_port: crate::rules::skip_http_host_port(),
                 ss: None,
                 hash: String::new(),
             }
