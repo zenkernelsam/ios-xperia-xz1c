@@ -319,3 +319,46 @@ the member (`vless_member`/`vless_udp_member` helpers).
 
 vless test suite: 30/30 green post-change; linux-gnu cross-build
 re-verified (5.62s, exit 0).
+
+---
+
+## XUDP negotiation + the a5/addon flag lattice (2025-09-28)
+
+mux.cool XUDP (`88b72b2b`): `MuxSession` now carries `session.xudp`
+from `server.supportsXudp` (binary: `setXudp:` in
+`initWithDelegate:` line 113), and `write_frame` emits the LABEL_13
+sid-pair `[sid:4BE][sid:4BE]` on every frame of a datagram stream
+(`session.xudp && network == NET_UDP` — every status, not just New).
+
+VISION/datagram gate (`072e3dba`): `v16` in `backendConnectWithHost`
+= `isDatagram ? (udp==3 && !mux) : !mux` — vision now arms on
+datagrams only for udp==3.
+
+a5/addon lattice (`c9509319`, then corrected by `c2260348`):
+`backendWriteRequest` → `sub_1001D3B20` receives `srv.xtls` only
+while flag 0x2000 stands on the WRITING backend. Full decode:
+
+- 0x800 = session backend (`sessionWithServer:` sets it) — skips the
+  `server.mux` arm so v16 always holds on mux sessions: cmd-3 head
+  carries the addon for `tls || xtls==2`, and xtls==2 arms
+  `vlessStreamInit` + vision on the mux transport itself.
+- END backends: `server.mux` → 0x400 → v16 dead — except h2/grpc
+  members whose own arm clears 0x400 again.
+- 0x1000 = TLS-socket flag (`server.tls`, forced on quic); h2/grpc
+  clear it (member TLS lives in the session); mkcp's arm sets 0x400
+  → v16 dead everywhere mkcp.
+- UoT heads (cmd 2 + target, a4=1) never carry the addon.
+- enc heads key on the stream's own 0x4000000 vision flag (xtls==2).
+
+`vless_member` non-enc members now get the missing vision wrap;
+`mux_conn` wraps the session in `VlessStream` (response-head strip —
+the response head was previously unconsumed) + VisionStream when
+xtls==2. Tests: gate unit test + 30/30 vless + 64/64 mux green.
+
+DEFERRED (evidence collected, not yet ported):
+- xudp non-mux datagrams: `v19=1` (flags 0x100000) → `v27=0` → the
+  head is cmd-3, and the body is xudp-framed — NOT the cmd-2+addr +
+  `[len][pkt]` UoT the impl writes today. Needs the xudp packet
+  codec from `backendWriteVmessData`/`fragPacket` xudp arms.
+- mkcp backends: 0x400-arm writes only the serialized endpoint addr
+  (line 48-54) — the END conn is a mux stream; mkcp always sessions.
