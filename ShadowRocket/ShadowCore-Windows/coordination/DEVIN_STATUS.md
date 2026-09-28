@@ -1,11 +1,11 @@
 # Devin 交付状态
 
-status: WORKING
+status: READY_FOR_REVIEW
 iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A39（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs + usesQUICProxy udp=2 通道 / Socks5·SSocks5·HTTP·HTTPS / **Snell obfs=quic** 真 QUIC 单流 / **VMess/VLESS `mux=1`**：DLWMux* 通用 mux 层之 mux.cool 方言全克隆——cmd-3 无目标会话头 + New/Keep/End 状态机 + `parseMuxBuffer:` 逐字节读 + pump 线程派发 + 逐流唤醒管 + 数据报重组，Xray mux 服务器 TCP 双流+UDP 数据报三腿实证 / **Snell `DLWSnellSession` 全克隆**——自连锚头 + 串行 cmd-5 成员 + 零记录 FIN + 满即新连池 + 非阻塞 poll 驱动传输，Go peer 六腿实证 / Brook 全 obfs / SS·SSR 全谱 / AnyTLS / GFW.Press / Gost / HTTP2/3 / TrustTunnel / TUIC / Juicity / Hysteria1+2 / WireGuard / AmneziaWG / Mieru / SSH / OpenConnect / MASQUE / Sudoku / Lua）（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs + usesQUICProxy udp=2 通道 / Socks5·SSocks5·HTTP·HTTPS / **Snell obfs=quic**：isSingleQuic→DLWQuicSocket 真 QUIC v1 单流通道（rustls+quinn-proto），quic-go 独立 peer 双腿实证 / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证 / **Sudoku**：KIP+record AEAD+数独混淆+HTTP mask 全克隆，官方 Go peer 十矩阵实证 / **Lua**：DLWLuaBackend 全克隆——vendored Lua 5.3 VM + http/crypto/network/backend 四模块 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
-candidate_head: UNSET
-candidate_fingerprint: UNSET
+candidate_head: 976fba96dba32a647b95d8a179181f6e26ec3c8e
+candidate_fingerprint: cb9e98b66f827d3fa8c6481e7d9f549fcaaa9ca6551f4afae7867e88399990f9
 feedback_seen: R011
-updated_at: 2026-09-27
+updated_at: 2026-09-28
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
@@ -684,7 +684,7 @@ commit `a41225cd`
 - **性能**：8MiB ramp 经 direct-tcpip **4.24 MB/s**（dial 131ms / TTFB 137ms，逐字节校验）——debug 构建基线；SSH 每包 MAC+32K 信道分片属协议固有开销。
 - 全套 `cargo test --bin shadowcore`：**582 passed / 0 failed / 99 ignored**。
 
-candidate_fingerprint: f55dfb68c5b70a8be58c1d11829bd0e5559871a19c748bafb9b1ac2d6efdd3c9
+  past_candidate_fingerprint: f55dfb68c5b70a8be58c1d11829bd0e5559871a19c748bafb9b1ac2d6efdd3c9
 
 ## A30 自主包 — OpenConnect/AnyConnect（DLWOpenConnectBackend/DLWOpenConnectSocket/DLWOpenConnectXMLParser 全克隆：TLS → aggregate-auth XML → CONNECT → CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 真服务端六腿实证）
 
@@ -714,7 +714,7 @@ candidate_fingerprint: f55dfb68c5b70a8be58c1d11829bd0e5559871a19c748bafb9b1ac2d6
 - **性能**：8MiB ramp 经 CSTP **11.14 MB/s**（dial 27.0ms / TTFB 29.3ms，逐字节校验；重跑 4.64 MB/s——ocserv sec-mod 对高频重连限频所致，非实现问题）。
 - 全套 `cargo test`：**595 passed / 0 failed / 105 ignored**；`cargo check --tests` 无 warning；`bash -n interop.sh` clean。
 
-candidate_fingerprint: 4b45fd8385cc90b32dcce9291436eb9685bd3cd96b36f93da3220b0a86c561e5
+  past_candidate_fingerprint: 4b45fd8385cc90b32dcce9291436eb9685bd3cd96b36f93da3220b0a86c561e5
 
 ## A31 自主包 — MASQUE（DLWMasqueBackend 全克隆：Cloudflare 式 cf-connect-ip —— H3 extended CONNECT + QUIC DATAGRAM 承载 IP 包 + ROUTE_ADVERTISEMENT capsule + H2 fallback，quic-go http3 / Go http2 独立栈九腿实证）
 
@@ -746,14 +746,14 @@ candidate_fingerprint: 4b45fd8385cc90b32dcce9291436eb9685bd3cd96b36f93da3220b0a8
 - `interop.sh` 新增「masque」段（双 peer 自举 + 从日志提取每轮 SPKI + 9 腿 `run_ignored`）。
 - 全套 `cargo test`：**615 passed / 0 failed / 114 ignored**（其中两次并行负载下偶发 localhost-dial flake，单跑即过，与 masque 无关）；`cargo build --release` clean；`cargo fmt --check` clean。
 
-candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e02f74fd
+  past_candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e02f74fd
 
 ## R010 修订 — 审核者回归两项 findings
 
 - **R010-F02（P2，fmt 不 clean）**：`cargo fmt` 全树归一（ssh/*、masque、openconnect、mieru、mod 等 14 文件）；`cargo fmt --check` → clean；`cargo test` 615/615 回归通过。
 - **R010-F01（P1，cleanup 误删既有同名 adapter）**：`w3-admin-verify.ps1` 新增纯函数 `Test-OwnedAdapter`（PnpId ∉ 运行前快照集才可删）+ 腿前 `beforeIds` 快照（`Get-NamedAdapter` 按 NetConnectionID 精确取 PnpId 并写日志）+ cleanup 三重门（无快照→拒绝、快照内→保留、枚举器 guard 不变）；HarnessSelfTest 增 4 个 ownership fixtures。`powershell -File w3-admin-verify.ps1 -HarnessSelfTest` → **PASS**（watchdog 树杀 + 枚举器 fixtures + ownership fixtures + 三类注入故障全非零且 cleanup 仍执行 + 干净 dry-run PASS）。
 
-candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e02f74fd
+  past_candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e02f74fd
 
 ## R011 修订 — 预审闸 + DryRun 纯计划化
 
@@ -761,7 +761,7 @@ candidate_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e
 - **R011-F02（P2，-DryRun 仍有真实副作用）**：DryRun 分流为纯 plan——只读校验项目内 exe/dll 存在性与 SHA256，不再执行 `Copy-Item`、`Remove-Item Env:`、windows-env dot-source、pnputil、`Invoke-Watched`、真实 adapter 枚举（预审走 `-FixtureAdapters` 注入）。新增 mutation journal 计数 `{copy,remove,env,pnp,leg,devicequery}`，finally 恒打印；真实腿内每个 Copy/Remove/Env/pnputil/leg/device-query 逐一计数。Harness 断言每条 DryRun 日志（含 3 类注入故障与 4 个 block fixtures）必须打印 `mutation journal: copy=0 remove=0 env=0 pnp=0 leg=0 devicequery=0`。
 - **验证**：`powershell -File w3-admin-verify.ps1 -HarnessSelfTest` → **PASS**（watchdog 树杀 + 枚举器 fixtures + ownership fixtures + 4 预审 block fixtures + 3 注入故障零日志 + 干净 dry-run PASS）；`-DryRun` 日志实证仅 hash 读取 + plan 文本 + 全零 journal；block fixture 日志实证 `BLOCKED` 先于一切副作用。**HEAD c2b19a75 复跑（本轮）**：HarnessSelfTest exit 0 PASS、`-DryRun` exit 0 且 journal `copy=0 remove=0 env=0 pnp=0 leg=0 devicequery=0`、日志中无 beside-exe DLL 拷贝/删除痕迹（R011-F02 实测残留已闭合）。
 
-candidate_fingerprint: 631f56cadf1ed58d979cb76fffd16f41e2319b2e9afc7dfb1ad5e4d68b445ace
+  past_candidate_fingerprint: 631f56cadf1ed58d979cb76fffd16f41e2319b2e9afc7dfb1ad5e4d68b445ace
 
 ## A17 自主包 — Shadowsocks UDP-over-TCP（UoT v1/v2，替换原生 UDP，sing-box 双腿实证）
 
