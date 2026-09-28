@@ -1,4 +1,27 @@
 
+## A74: plugin-mode WebSocket chain — `websocketChainWithBackend:usingTLS:`
+
+`c4f365c0`. Clones `supportsWebsocketTLS:` + `websocketChainWithBackend:`:
+
+- **`plugin=gost` `route=ws|wss`** → `Chain{inner, forward: WsPluginBackend}`;
+  `wss` layers TLS beneath the WS leg (`Some(true)`), `ws` stays plain.
+- **`v2ray-plugin` `mode=websocket`** wraps only when `mux` is *present and
+  falsy* (absent or truthy → the mux session owns it); `pluginParam.tls`
+  carries the TLS flag.
+- **Plugin-mode handshake** (`Cfg::for_plugin`, `WsPluginBackend`): Host from
+  `pluginParam["host"]` else `cloudfront.com`; headers from
+  `pluginParam["headers"]`; early-data path from `pluginParam["path"]` —
+  the `commonInit` `asPlugin=YES` arm, distinct from obfs-mode sources.
+- **Mux gate**: `socket_kind == Mux` suppresses the wrap — `sessionClass`
+  claims `plugin=gost route=ws` + `mux` for `DLWGostSession` (which arms
+  WS only for `m*` routes; `route=ws`+mux is the binary's silent raw-mux
+  quirk, preserved in `gostmux::Cfg::for_server`).
+- **UoT over the chain**: `Backend::dial_udp_over` + `udp_over_transport`
+  opt-in so SS/Trojan/VMess UoT rides the forward transport instead of
+  opening a second bare socket; `Chain::dial_udp` routes through it.
+- Exit codes: `cargo check` 0; `cargo test --bin shadowcore backend::`
+  416/416 green; `cargo fmt --check` 0.
+
 ## A73: `DLWGostSession` — plugin=gost mux dialect + mux-Trojan
 
 Full session dialect decoded from the binary (`-_DLWGostSession_*`
