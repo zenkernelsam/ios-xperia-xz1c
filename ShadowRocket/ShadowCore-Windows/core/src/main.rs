@@ -14,6 +14,7 @@ mod backend;
 mod buf;
 mod chain_proxy;
 mod cipher;
+mod cloak;
 mod config;
 mod control;
 mod deoxys;

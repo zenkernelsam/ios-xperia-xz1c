@@ -264,6 +264,8 @@ struct Shadowsocks {
     /// `plugin=kcptun`'s `DLWMuxSessionGroup` — pooled `DLWKcpSession`s the
     /// `sessionForConnection:` pick reuses (`isFull` = >7 live streams).
     kcp_sessions: Mutex<Vec<Arc<super::kcptun::Session>>>,
+    /// `plugin=cloak`'s group — pooled `DLWCloakSession`s.
+    cloak_sessions: Mutex<Vec<Arc<crate::cloak::Session>>>,
 }
 
 /// Registry entry: build from a node description.
@@ -299,6 +301,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         method,
         key_len,
         kcp_sessions: Mutex::new(Vec::new()),
+        cloak_sessions: Mutex::new(Vec::new()),
     }))
 }
 
@@ -347,6 +350,13 @@ impl Shadowsocks {
         let sess = Arc::new(sess);
         pool.push(sess.clone());
         Ok(sess)
+    }
+
+    /// `sessionWithServer:` for the cloak pool — same pick-or-open contract
+    /// against pooled `DLWCloakSession`s.
+    fn cloak_session(&self) -> io::Result<Arc<crate::cloak::Session>> {
+        let mut pool = self.cloak_sessions.lock().unwrap();
+        super::vmess::cloak_conn(&self.srv, &mut pool)
     }
 
     /// The transport+obfs chain `backendConnectWithHost` builds — the
@@ -442,6 +452,13 @@ impl Backend for Shadowsocks {
             let stream = super::kcptun::open(&sess)?;
             return self.dial_over(Box::new(stream), target);
         }
+        // `plugin=cloak` — socket type 2: the SS record layer rides a member
+        // stream on a pooled `DLWCloakSession` (`MuxSessionKind::Cloak`).
+        if self.srv.plugin == "cloak" && self.srv.supports_mux() {
+            let sess = self.cloak_session()?;
+            let stream = sess.open()?;
+            return self.dial_over(Box::new(stream), target);
+        }
         let header =
             encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         if self.srv.obfs.is_empty() {
@@ -529,7 +546,21 @@ impl Backend for Shadowsocks {
             uot_addr(host, port)
         }
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let s: Box<dyn Stream> = if self.srv.obfs.is_empty() {
+        let s: Box<dyn Stream> = if self.srv.plugin == "cloak" && self.srv.supports_mux() {
+            // `plugin=cloak` — UoT rides a `DLWCloakSession` member stream,
+            // the `isDatagram` arm of `writePayload:streamId:number:`.
+            let sess = self.cloak_session()?;
+            let stream = sess.open()?;
+            let io = if self.srv.obfs.is_empty() {
+                Box::new(stream)
+            } else {
+                self.open_obfs_over(Box::new(stream), self.srv.needs_tls_wrap())?
+            };
+            let mut st = RecordStream::over(io, self.params())?;
+            st.write_all(&head)?;
+            st.flush()?;
+            Box::new(st)
+        } else if self.srv.obfs.is_empty() {
             if let Some(cfg) = self.srv.shadow_tls_cfg() {
                 // `plugin=shadow-tls` — UoT rides the same wrapped socket
                 // as the TCP path.
