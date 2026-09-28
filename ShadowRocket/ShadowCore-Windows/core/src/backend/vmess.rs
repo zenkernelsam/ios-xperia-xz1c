@@ -771,12 +771,17 @@ impl Vless {
         if let Some(s) = mux_pick(&mut g, mux_idle_timeout(&self.srv)) {
             return Ok(s);
         }
-        // `backendWriteRequest`'s a5 is 0 under mux.cool — flag 0x2000 only
-        // stands on the `v16` path, which the 0x400 flag kills — so the
-        // session head never carries the vision addon.
-        let head = crate::vless::request_head_mux(&self.uuid, 0);
+        // The session backend (0x800) never takes `server.mux`'s 0x400, so
+        // `v16` holds and `vlessStreamInit` always runs on the session
+        // transport: the response-head strip lives in `VlessStream`, and
+        // xtls==2 arms vision on the mux socket itself.
+        let xt = head_xtls(&self.srv);
+        let head = crate::vless::request_head_mux(&self.uuid, xt);
         let inner = open_obfs(&self.srv, &head)?;
-        let s = crate::mux_cool::MuxSession::new(inner, self.srv.supports_xudp())?;
+        let s = crate::mux_cool::MuxSession::new(
+            vision_wrap_xtls(VlessStream::new(inner), xt, self.uuid),
+            self.srv.supports_xudp(),
+        )?;
         g.push(s.clone());
         Ok(s)
     }
@@ -813,33 +818,26 @@ impl Vless {
                 &self.uuid,
                 vmess::CMD_TCP,
                 target,
-                head_xtls(&self.srv, false),
+                enc_xtls(&self.srv),
             )
             .map_err(invalid)?;
             return Ok(Box::new(EncVlessStream::new(
                 member,
                 ctx,
-                head_xtls(&self.srv, false),
+                enc_xtls(&self.srv),
                 self.uuid,
                 &head,
             )?));
         }
-        // A member transport sets 0x1000 → 0x2000, so the head addon is the
-        // server's raw xtls — and xtls==2 still arms vision on the member.
-        let head = crate::vless::request_head(
-            &self.uuid,
-            vmess::CMD_TCP,
-            target,
-            head_xtls(&self.srv, true),
-        )
-        .map_err(invalid)?;
+        // The member's head uses the end-backend a5 — h2/grpc cleared
+        // 0x1000 in their arm so only the xtls==2 path survives there —
+        // and xtls==2 still arms vision on the member itself.
+        let xt = end_xtls(&self.srv);
+        let head = crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, xt)
+            .map_err(invalid)?;
         let mut member = member;
         member.write_all(&head)?;
-        Ok(vision_wrap_xtls(
-            VlessStream::new(member),
-            head_xtls(&self.srv, true),
-            self.uuid,
-        ))
+        Ok(vision_wrap_xtls(VlessStream::new(member), xt, self.uuid))
     }
 
     /// The UoT twin of `vless_member`: same 0x400-clear enc wrapping,
@@ -857,34 +855,24 @@ impl Vless {
                     &self.uuid,
                     vmess::CMD_UDP,
                     target,
-                    head_xtls_udp(&self.srv, false),
+                    enc_xtls_udp(&self.srv),
                 )
                 .map_err(invalid)?;
                 let s = EncVlessStream::new(
                     member,
                     ctx,
-                    head_xtls_udp(&self.srv, false),
+                    enc_xtls_udp(&self.srv),
                     self.uuid,
                     &head,
                 )?;
                 Box::new(s)
             } else {
-                // Member transport: 0x1000 → 0x2000 passes the raw xtls to
-                // the head addon; the `udp == 3` half of `v16` still applies.
-                let head = crate::vless::request_head(
-                    &self.uuid,
-                    vmess::CMD_UDP,
-                    target,
-                    head_xtls_udp(&self.srv, true),
-                )
-                .map_err(invalid)?;
+                let xt = head_xtls_udp(&self.srv);
+                let head = crate::vless::request_head(&self.uuid, vmess::CMD_UDP, target, xt)
+                    .map_err(invalid)?;
                 let mut member = member;
                 member.write_all(&head)?;
-                vision_wrap_xtls(
-                    VlessStream::new(member),
-                    head_xtls_udp(&self.srv, true),
-                    self.uuid,
-                )
+                vision_wrap_xtls(VlessStream::new(member), xt, self.uuid)
             };
         stream.set_nonblocking(true)?;
         Ok(Box::new(VlessUdp {
@@ -937,14 +925,14 @@ impl Backend for Vless {
                 &self.uuid,
                 vmess::CMD_TCP,
                 target,
-                head_xtls(&self.srv, false),
+                enc_xtls(&self.srv),
             )
             .map_err(invalid)?;
             let inner = open_obfs(&self.srv, &[])?;
             return Ok(Box::new(EncVlessStream::new(
                 inner,
                 ctx,
-                head_xtls(&self.srv, false),
+                enc_xtls(&self.srv),
                 self.uuid,
                 &head,
             )?));
@@ -953,7 +941,7 @@ impl Backend for Vless {
             &self.uuid,
             vmess::CMD_TCP,
             target,
-            head_xtls(&self.srv, false),
+            end_xtls(&self.srv),
         )
         .map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head)?;
@@ -964,23 +952,30 @@ impl Backend for Vless {
     /// exit is `needsTLSWrapBackend`-exempt in the binary (its Vision
     /// splice owns TLS); the plain head is the bounded fold here too.
     fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
-        let head = crate::vless::request_head(
-            &self.uuid,
-            vmess::CMD_TCP,
-            target,
-            head_xtls(&self.srv, false),
-        )
-        .map_err(invalid)?;
         if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)? {
+            let head = crate::vless::request_head(
+                &self.uuid,
+                vmess::CMD_TCP,
+                target,
+                enc_xtls(&self.srv),
+            )
+            .map_err(invalid)?;
             let inner = open_obfs_over(&self.srv, transport, &[])?;
             return Ok(Box::new(EncVlessStream::new(
                 inner,
                 ctx,
-                head_xtls(&self.srv, false),
+                enc_xtls(&self.srv),
                 self.uuid,
                 &head,
             )?));
         }
+        let head = crate::vless::request_head(
+            &self.uuid,
+            vmess::CMD_TCP,
+            target,
+            end_xtls(&self.srv),
+        )
+        .map_err(invalid)?;
         let inner = open_obfs_over(&self.srv, transport, &head)?;
         Ok(vision_wrap(VlessStream::new(inner), &self.srv, self.uuid))
     }
@@ -1021,24 +1016,21 @@ impl Backend for Vless {
         // every datagram after it is `[len(2)][payload]` — no address per
         // packet, one destination per channel.
         let target = format!("{host}:{port}");
-        let head = crate::vless::request_head(
-            &self.uuid,
-            vmess::CMD_UDP,
-            &target,
-            head_xtls_udp(&self.srv, false),
-        )
-        .map_err(invalid)?;
+        let xt = head_xtls_udp(&self.srv);
+        let head = crate::vless::request_head(&self.uuid, vmess::CMD_UDP, &target, xt)
+            .map_err(invalid)?;
         // The enc arm wraps the UoT channel the same way `dial` does —
         // `vlessStreamInit` applies `settings[0]` to every VLESS stream.
         if let Some(ctx) = crate::vless_enc::EncCtx::parse(&self.srv.encryption).map_err(invalid)? {
+            let head = crate::vless::request_head(
+                &self.uuid,
+                vmess::CMD_UDP,
+                &target,
+                enc_xtls_udp(&self.srv),
+            )
+            .map_err(invalid)?;
             let inner = open_obfs(&self.srv, &[])?;
-            let s = EncVlessStream::new(
-                inner,
-                ctx,
-                head_xtls_udp(&self.srv, false),
-                self.uuid,
-                &head,
-            )?;
+            let s = EncVlessStream::new(inner, ctx, enc_xtls_udp(&self.srv), self.uuid, &head)?;
             s.set_nonblocking(true)?;
             return Ok(Box::new(VlessUdp {
                 stream: Box::new(s),
@@ -1051,11 +1043,7 @@ impl Backend for Vless {
         let inner = open_obfs(&self.srv, &head)?;
         inner.set_nonblocking(true)?;
         Ok(Box::new(VlessUdp {
-            stream: vision_wrap_xtls(
-                VlessStream::new(inner),
-                head_xtls_udp(&self.srv, false),
-                self.uuid,
-            ),
+            stream: vision_wrap_xtls(VlessStream::new(inner), xt, self.uuid),
             out: Vec::new(),
             out_off: 0,
             wire: Vec::new(),
@@ -1596,24 +1584,58 @@ fn vision_wrap(s: VlessStream, srv: &Server, uuid: [u8; 16]) -> Box<dyn Stream> 
     vision_wrap_xtls(s, srv.xtls, uuid)
 }
 
-/// `backendWriteRequest`'s a5 — the addon xtls value is the server's only
-/// when flag 0x2000 stands on the non-mux path: set by a member transport
-/// (0x1000 — h2/xhttp/quic) or by the vision arm itself (`xtls == 2` on a
-/// VLESS backend). It doubles as the head's addon gate and the value the
-/// stream-flag checks compare against.
-fn head_xtls(srv: &Server, member: bool) -> u8 {
-    if member || srv.xtls == 2 {
+/// `backendWriteRequest`'s a5 — `srv.xtls` only while flag 0x2000 stands
+/// on the writing backend: the non-mux `v16` path sets it for a
+/// TLS-bearing socket (0x1000 — `server.tls`, forced on quic) or the
+/// vision arm (`xtls == 2` on a VLESS backend). h2/grpc member backends
+/// cleared 0x1000 in their own arm, and mkcp's 0x400 kills `v16` outright.
+fn head_xtls(srv: &Server) -> u8 {
+    if srv.obfs == "mkcp" {
+        return 0;
+    }
+    if srv.xtls == 2 || srv.obfs == "quic" || (srv.tls && srv.obfs != "h2" && srv.obfs != "grpc") {
         srv.xtls
     } else {
         0
     }
 }
 
-/// The datagram arm: the whole gate sits under `v16`, which needs
-/// `udp == 3` (xudp) on a datagram backend — plain UoT never gets it.
-fn head_xtls_udp(srv: &Server, member: bool) -> u8 {
+/// The session backend (0x800) skips the `server.mux` arm, so its a5 is
+/// the raw `head_xtls`. END backends die under `server.mux`'s 0x400 —
+/// except h2/grpc members, whose own arm clears the flag again.
+fn end_xtls(srv: &Server) -> u8 {
+    if srv.mux && srv.obfs != "h2" && srv.obfs != "grpc" {
+        0
+    } else {
+        head_xtls(srv)
+    }
+}
+
+/// The enc stream's head addon keys on the stream's own vision flag
+/// (0x4000000) — `xtls == 2` under the same `v16` path.
+fn enc_xtls(srv: &Server) -> u8 {
+    if srv.xtls == 2 {
+        end_xtls(srv)
+    } else {
+        0
+    }
+}
+
+/// The datagram arm: `v16` needs `udp == 3` on a datagram backend — a
+/// plain UoT head (cmd 2 + target) never carries the addon at all.
+fn head_xtls_udp(srv: &Server) -> u8 {
     if srv.udp == 3 {
-        head_xtls(srv, member)
+        end_xtls(srv)
+    } else {
+        0
+    }
+}
+
+/// The enc twin of `head_xtls_udp` — the stream's vision flag on a
+/// datagram backend arms only for `xtls == 2` with `udp == 3`.
+fn enc_xtls_udp(srv: &Server) -> u8 {
+    if srv.udp == 3 {
+        enc_xtls(srv)
     } else {
         0
     }
@@ -1974,30 +1996,56 @@ mod tests {
         }
     }
 
-    /// `v16`/`0x2000` in `backendConnectWithHost`: on a datagram backend
-    /// the gate needs `udp == 3` (xudp); a member transport passes the
-    /// server's raw xtls through while a direct socket only arms at
-    /// xtls==2. TCP gates the same way minus the udp check.
+    /// `backendWriteRequest`'s a5 — flag 0x2000 on the non-mux `v16` path:
+    /// TLS-bearing sockets (0x1000) or the vision arm (xtls==2) pass the
+    /// server's raw xtls to the head addon; h2/grpc cleared 0x1000 first,
+    /// mkcp kills `v16`, and `server.mux` kills it on END backends.
     #[test]
     fn head_xtls_gate_matches_the_2000_flag() {
         let mut srv = node("vless");
+        // Direct socket, no TLS: only the vision arm (xtls==2) survives.
+        srv.xtls = 1;
+        assert_eq!(head_xtls(&srv), 0);
         srv.xtls = 2;
+        assert_eq!(head_xtls(&srv), 2);
+        // A TLS-bearing socket keeps 0x1000 → the raw xtls passes through.
+        srv.tls = true;
+        srv.xtls = 1;
+        assert_eq!(head_xtls(&srv), 1);
+        // h2/grpc cleared 0x1000 in their own arm → back to xtls==2 only.
+        srv.obfs = "h2".into();
+        assert_eq!(head_xtls(&srv), 0);
+        srv.xtls = 2;
+        assert_eq!(head_xtls(&srv), 2);
+        // quic forces 0x1000; mkcp's 0x400 kills v16 on every backend.
+        srv.obfs = "quic".into();
+        srv.xtls = 1;
+        assert_eq!(head_xtls(&srv), 1);
+        srv.obfs = "mkcp".into();
+        srv.xtls = 2;
+        assert_eq!(head_xtls(&srv), 0);
+        // END backends: server.mux raises 0x400 — except h2/grpc clear it.
+        srv.obfs = "".into();
+        srv.mux = true;
+        assert_eq!(end_xtls(&srv), 0);
+        srv.obfs = "grpc".into();
+        assert_eq!(end_xtls(&srv), 2);
+        // The enc stream keys on its own vision flag — xtls==2 only.
+        srv.obfs = "".into();
+        srv.mux = false;
+        srv.xtls = 1;
+        assert_eq!(enc_xtls(&srv), 0);
+        srv.xtls = 2;
+        assert_eq!(enc_xtls(&srv), 2);
+        // Datagrams: the whole gate sits under v16's `udp == 3`.
         srv.udp = 2;
-        assert_eq!(head_xtls_udp(&srv, false), 0);
-        assert_eq!(head_xtls_udp(&srv, true), 0);
+        assert_eq!(head_xtls_udp(&srv), 0);
         srv.udp = 3;
-        assert_eq!(head_xtls_udp(&srv, false), 2);
+        assert_eq!(head_xtls_udp(&srv), 2);
         srv.xtls = 1;
-        assert_eq!(head_xtls_udp(&srv, false), 0);
-        assert_eq!(head_xtls_udp(&srv, true), 1);
-        srv.xtls = 0;
-        assert_eq!(head_xtls_udp(&srv, true), 0);
-        srv.xtls = 1;
-        assert_eq!(head_xtls(&srv, false), 0);
-        assert_eq!(head_xtls(&srv, true), 1);
-        srv.xtls = 2;
-        assert_eq!(head_xtls(&srv, false), 2);
-        assert_eq!(head_xtls(&srv, true), 2);
+        assert_eq!(head_xtls_udp(&srv), 1); // tls still stands → a5 = 1
+        srv.tls = false;
+        assert_eq!(head_xtls_udp(&srv), 0);
     }
 
     /// One request up and a body back down, through a node this project did not
