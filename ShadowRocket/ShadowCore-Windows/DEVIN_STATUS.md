@@ -438,3 +438,64 @@ kcpSSL* methods live on the session class). `mkcp_socket` supplies the
 kcp transport to `MuxSession`; member conns get cmd-3 heads per the
 0x800/session lattice. The non-session 0x400-arm for mkcp marks
 session-like transports — already covered by the session routing.
+
+plugin=cloak — DLWCloakSession implemented (7abafe41)
+====================================================
+
+`sessionClass` maps `plugin=cloak` → `DLWCloakSession`; the tree
+produced `MuxSessionKind::Cloak` but never consumed it (Unsupported).
+Closed end-to-end with a new `core/src/cloak.rs` (~1560 lines) cloned
+from live IDA evidence:
+
+- `DLWCloakObfs initWithOptions:` — pluginParam dict: streamTimeout
+  (≤0 → 300), uid/publicKey (base64; bad publicKey = hard error),
+  serverName, proxyMethod, decryptionMethod
+  (aes-gcm|chacha20-poly1305|plain), alternativeNames ≥2 random pick,
+  browser=firefox, transport (direct|websocket|cdn).
+- Identity: X25519 priv → pub(32) → DH(pub_server) → AES-256-GCM seal
+  of 48B clientInfo (uid[0:16]‖proxyMethod[0:12]‖aead‖time:8BE‖rand4‖0s,
+  nonce = pub[0:12]) → ct48‖tag16. fullRaw = pub‖ct‖tag (96B);
+  sessionId = ct[0:32]; keyShare = ct[32:64].
+- `composeClientHello` byte-exact: `16 03 01 len` prepend, `01`,
+  stale `00 01 FC` hs-len literal, `03 03`, random=pub, sid=ct[0:32],
+  quirky GREASE `[r&0xF,(r&0xF)<<4|0xA]` (verified at
+  0x10014042c-0x100140440 — NOT standard ?A?A). Chrome: `00 22`+34B
+  suites (GREASE+32B), firefox: `00 24`+36B suites ending `00 35 00 0A`
+  (the earlier 00 00 00 0A decode was wrong — STR #0xA003500 LE).
+  Full Chrome/Firefox extension tables incl. key_share carrying
+  ct[32:64], pad to 225-sni_ext / 163-sni_len.
+- Transports: Direct = fake TLS records; websocket = upgrade req
+  (`Hidden:` = NSData `-description` `<hex 4-groups>` of fullRaw,
+  confirmed at the `didConnectToHost` format string); cdn = WS under
+  real TLS (hasTLSLayer).
+- Handshake replies: record-layer = exactly 3 TLS records,
+  nonce@11:23, open-input 23:43‖89:117 (readTLSHandshake disasm);
+  WS = 62B trailer `[82 3C][nonce12][ct32][tag16]` — both open
+  AES-GCM(shared) → 32B sessionKey=salsaKey.
+- Frames: `[17 03 03 len]` or WS `82`+masked(4B arc4random mask,
+  `b^mask[i&3]`); inner = salsa20(nonce=last8B) 14B hdr
+  `[sid:4BE][seq:8BE][closing][tagpad]` + AEAD(dec-hdr[:12] nonce) /
+  plain+pad. seq field carries the accumulated count on closing
+  (v24 written either way; dict entry removed only when closing).
+- didReadData tag map 1:1 — record tags 3/4, WS tags 6-10 incl. no
+  0x7F arm (a literal 127B body read, byte-faithful), tag-9
+  disconnect only on empty+closing, tag-10 runs readFrameData first
+  (parse→didDisconnect; nil→session dead "websocket final").
+- Pooling: SessionPool impl + shared `cloak_conn` give SS/Vmess/VLESS
+  the sessionForConnection pick (usable → idle-expired past
+  minIdleSession=1 → first not-full >7). SS dispatches plugin=cloak
+  like plugin=kcptun on dial AND dial_udp (UoT member); Vmess members
+  carry cmd-1/cmd-2 heads + VmessStream like h2; VLESS members reuse
+  `vless_member`/`vless_udp_member` (enc + end_xtls + vision arms
+  compose unchanged).
+
+Tests: 10 cloak tests (option dict, GCM seal round-trip, both CH
+fingerprints incl. exact suite blobs, seq/closing semantics, frame
+round-trips all 3 AEADs + record/WS outer, tamper-drop, 3-record
+handshake, 62B WS trailer, request shape/port rules). Two real bugs
+caught by them: extra `00 0A` in chrome suites; closing seq=0.
+`cargo test cloak` → 10/10 ok; `cargo test backend::` → 413 passed,
+0 failed, 132 ignored (external peers). Exit 0.
+
+DEFERRED: real-server interop leg (needs a live Cloak endpoint) and a
+loopback perf leg for the byte-at-a-time pump path.
