@@ -369,7 +369,9 @@ impl Shadowsocks {
             udp,
             enc,
             dec,
-            head: uot_addr(host, port).map_err(invalid)?,
+            // `DLWBackendAddress` — the standard SOCKS atyp (`sub_1000C1C14`),
+            // not the v1-UoT remap (`sub_1000C1CF4`) `uot_addr` produces.
+            head: encode_addr_parts(host, port).map_err(invalid)?,
         }))
     }
 
@@ -672,13 +674,15 @@ struct SsUdp {
     head: Vec<u8>,
 }
 
-/// The `uot_addr`/`DLWBackendAddress` wire size for a decrypted packet's
-/// leading address — `0‖v4‖port`, `1‖v6‖port`, `2‖len‖domain‖port`.
+/// `-[DLWRelay readAddressWithBuffer:host:port:]` — the wire size of a
+/// decrypted packet's leading standard-SOCKS address: `1‖v4‖port`,
+/// `3‖len‖domain‖port`, `4‖v6‖port`. The v1-UoT tags (`uot_addr`'s 0/1/2)
+/// are a different alphabet and never reach this decoder.
 fn addr_block_len(plain: &[u8]) -> Option<usize> {
     match *plain.first()? {
-        0 => Some(7),
-        1 => Some(19),
-        2 => Some(2 + *plain.get(1)? as usize + 2),
+        1 => Some(7),
+        3 => Some(2 + *plain.get(1)? as usize + 2),
+        4 => Some(19),
         _ => None,
     }
 }
@@ -2103,7 +2107,7 @@ mod tests {
                 crate::ssr::cipher::Decryptor::new("aes-256-gcm", b"shadowcore-interop").unwrap();
             let plain = dec.decrypt_udp(&pkt[..n]).unwrap();
             let hl = addr_block_len(&plain).expect("head");
-            assert_eq!(&plain[..hl], &[0, 1, 2, 3, 4, 0, 53]);
+            assert_eq!(&plain[..hl], &[1, 1, 2, 3, 4, 0, 53]);
             assert_eq!(&plain[hl..], b"hi");
             let mut enc =
                 crate::ssr::cipher::Encryptor::new("aes-256-gcm", b"shadowcore-interop").unwrap();
@@ -2126,6 +2130,92 @@ mod tests {
                     assert_eq!(&out[..n], b"pong");
                     break;
                 }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "no reply");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("recv: {e}"),
+            }
+        }
+        h.join().unwrap();
+    }
+
+    /// `DLWSSRelay` addresses datagrams through `DLWBackendAddress` — the
+    /// standard SOCKS alphabet `{1:v4, 3:domain, 4:v6}` in both
+    /// directions, never the `{0,1,2}` remap `uot_addr` makes for v1 UoT.
+    /// Replies carrying a tag outside the standard set are drops.
+    #[test]
+    fn native_udp_uses_the_standard_socks_atyp() {
+        let cases: [(String, Vec<u8>); 3] = [
+            ("1.2.3.4".into(), vec![1, 1, 2, 3, 4, 0, 53]),
+            (
+                "::1".into(),
+                [&[4u8][..], &[0u8; 15][..], &[1u8][..], &[0u8, 53][..]].concat(),
+            ),
+            (
+                "example.com".into(),
+                [&[3u8, 11][..], b"example.com", &[0u8, 53][..]].concat(),
+            ),
+        ];
+        let sock = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let expects: Vec<Vec<u8>> = cases.iter().map(|(_, e)| e.clone()).collect();
+        let h = std::thread::spawn(move || {
+            let mut dec =
+                crate::ssr::cipher::Decryptor::new("aes-256-gcm", b"shadowcore-interop").unwrap();
+            let mut enc =
+                crate::ssr::cipher::Encryptor::new("aes-256-gcm", b"shadowcore-interop").unwrap();
+            let mut pkt = [0u8; 2048];
+            for want in &expects {
+                let (n, peer) = sock.recv_from(&mut pkt).unwrap();
+                let plain = dec.decrypt_udp(&pkt[..n]).unwrap();
+                let hl = addr_block_len(&plain).expect("std head");
+                assert_eq!(&plain[..hl], &want[..], "wire address block");
+                assert_eq!(&plain[hl..], b"hi");
+                let mut out = plain[..hl].to_vec();
+                out.extend_from_slice(b"pong");
+                sock.send_to(&enc.encrypt_udp(&out).unwrap(), peer).unwrap();
+            }
+            // A reply whose head sits outside the {1,3,4} alphabet — here
+            // the v1-UoT tag 0 — parses as a drop, not an address.
+            let (_n, peer) = sock.recv_from(&mut pkt).unwrap();
+            let mut bad = vec![0u8, 1, 2, 3, 4, 0, 53];
+            bad.extend_from_slice(b"nope");
+            sock.send_to(&enc.encrypt_udp(&bad).unwrap(), peer).unwrap();
+        });
+        let backend = new(&node("127.0.0.1", port)).expect("backend");
+        for (host, _) in &cases {
+            let mut chan = backend.dial_udp(host, 53, 1, false).expect("dial_udp");
+            chan.send(b"hi").expect("send");
+            let mut out = [0u8; 512];
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match chan.recv(&mut out) {
+                    Ok(0) => {
+                        assert!(std::time::Instant::now() < deadline, "no reply");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(n) => {
+                        assert_eq!(&out[..n], b"pong", "{host}");
+                        break;
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "no reply");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("recv: {e}"),
+                }
+            }
+        }
+        // The bad-tag reply is consumed as `Ok(0)` — a drop.
+        let mut chan = backend.dial_udp("1.2.3.4", 53, 1, false).expect("dial_udp");
+        chan.send(b"hi").expect("send");
+        let mut out = [0u8; 512];
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match chan.recv(&mut out) {
+                Ok(0) => break,
+                Ok(n) => panic!("bad-tag reply should drop, got {n} bytes"),
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     assert!(std::time::Instant::now() < deadline, "no reply");
                     std::thread::sleep(Duration::from_millis(5));

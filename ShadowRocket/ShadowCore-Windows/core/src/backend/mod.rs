@@ -934,10 +934,11 @@ impl Server {
 
     /// `-[DLWServer supportsOverUdp]` (0x1000667f0) — the hop carries UDP
     /// as native datagrams: Shadowsocks/ShadowsocksR always, Brook only
-    /// with an `obfs` of `ws*` (`hasPrefix:@"ws"`).
+    /// while its `obfs` does **not** start with `ws` (`hasPrefix:@"ws"` —
+    /// a websocket-carried Brook has no native-UDP socket to relay over).
     pub fn supports_over_udp(&self) -> bool {
         matches!(self.kind.as_str(), "Shadowsocks" | "ShadowsocksR")
-            || (self.kind == "Brook" && self.obfs.starts_with("ws"))
+            || (self.kind == "Brook" && !self.obfs.starts_with("ws"))
     }
 
     /// `-[DLWServer supportsPlugin]` (0x1000671e8) — the transport-plugin
@@ -3286,10 +3287,16 @@ mod mux_dispatch_tests {
         assert!(s("Shadowsocks").supports_over_udp());
         assert!(s("ShadowsocksR").supports_over_udp());
         assert!(!s("Vmess").supports_over_udp());
+        // Brook carries native UDP only while `obfs` doesn't start with
+        // `ws` — a websocket Brook relays UDP over its TCP carrier.
         let mut brook = s("Brook");
-        assert!(!brook.supports_over_udp());
+        assert!(brook.supports_over_udp());
         brook.obfs = "wss".into();
-        assert!(brook.supports_over_udp(), "Brook ws*");
+        assert!(!brook.supports_over_udp(), "Brook ws*");
+        // `upgrade` spells Brook's websocket obfs `ws` — the spelling the
+        // `hasPrefix:@"ws"` gate actually sees on an ingested node.
+        brook.obfs = "ws".into();
+        assert!(!brook.supports_over_udp(), "Brook ws");
 
         // supportsRelay — `udp && supportsUdp`, or `uot` on h2/h3/Sudoku.
         let mut ss = s("Shadowsocks");
