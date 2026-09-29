@@ -942,6 +942,71 @@ impl Server {
         )
     }
 
+    /// `-[DLWServer canAddPlugin]` (0x100066ed8) — a plugin can only wrap a
+    /// plain stream: not `mux`, not type HTTP2, and `obfs` not already a
+    /// framing transport (`h2`/`xhttp`/`grpc`/`mkcp`). Cached in `support`
+    /// bits 20–21 upstream.
+    pub fn can_add_plugin(&self) -> bool {
+        !self.mux
+            && self.kind != "HTTP2"
+            && !matches!(self.obfs.as_str(), "h2" | "xhttp" | "grpc" | "mkcp")
+    }
+
+    /// `-[DLWServer upgrade]` (0x10005efc0) — the normalization tail
+    /// `initWithDictionary:`/`initWithCoder:` run on every ingested node,
+    /// mirrored for the wire-visible arms only, in the binary's order:
+    /// `mux` clears unless the type is Vmess/VLESS/Trojan/Sudoku/Snell;
+    /// `Masque` renames to `MASQUE`; Brook spells websocket `ws` while every
+    /// other type spells it `websocket`; a plugin the socket shape can't
+    /// carry resets to `none`; a supported plugin with empty `pluginParam`
+    /// gets v2ray-plugin's `{tls:0,host:"cloudfront.com",mode:"websocket"}`
+    /// defaults; `mux` on `obfs=grpc` clears last.
+    ///
+    /// Not mirrored: uuid/chain uppercase (every lookup is already
+    /// case-insensitive), the cert-string parse (`certs()` gates on
+    /// `supports_cert` + non-empty at the use site), the `Subscribe` data
+    /// trim and `forward` re-resolve (UI/persistence surfaces), and the
+    /// xhttp `reserved`→`mode` move (handled at `XhttpConfig`'s read site).
+    pub fn upgrade(&mut self) {
+        if self.mux
+            && !matches!(
+                self.kind.as_str(),
+                "Vmess" | "VLESS" | "Trojan" | "Sudoku" | "Snell"
+            )
+        {
+            self.mux = false;
+        }
+        if self.kind == "Masque" {
+            self.kind = "MASQUE".into();
+        }
+        if self.kind == "Brook" {
+            if self.obfs == "websocket" {
+                self.obfs = "ws".into();
+            }
+        } else if self.obfs == "ws" {
+            self.obfs = "websocket".into();
+        }
+        if !self.plugin.is_empty() && self.plugin != "none" {
+            if !self.can_add_plugin() {
+                self.plugin = "none".into();
+            } else if self.supports_plugin()
+                && serde_json::from_str::<serde_json::Value>(&self.plugin_param)
+                    .ok()
+                    .and_then(|v| v.as_object().map(|m| m.is_empty()))
+                    .unwrap_or(true)
+                && self.plugin == "v2ray-plugin"
+            {
+                // `setPluginParam:` — non-v2ray plugins get the empty object,
+                // which `pluginParam` reads already treat as absent.
+                self.plugin_param =
+                    r#"{"tls":false,"host":"cloudfront.com","mode":"websocket"}"#.into();
+            }
+        }
+        if self.mux && self.obfs == "grpc" {
+            self.mux = false;
+        }
+    }
+
     /// `-[DLWServer supportsRelay]` (0x100066674) — the node can carry a
     /// relay hop's UDP: `udp && supportsUdp`, or `uot` on the
     /// HTTP2/HTTP3/Sudoku types. Cached in `support` bits 2–3 upstream.

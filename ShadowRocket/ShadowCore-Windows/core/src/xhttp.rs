@@ -287,7 +287,16 @@ impl XhttpConfig {
             1
         };
 
-        c.mode = match srv.mode.as_str() {
+        // `-[DLWServer upgrade]`: when `mode` is empty and `reserved` holds
+        // a mode string (`stream-one`/`stream-up`/`packet-up`) it is moved to
+        // `mode`. A non-mode `reserved` just falls through to the default arm
+        // either way, so reading it here is equivalent to the mutation.
+        let mode_key = if srv.mode.is_empty() {
+            srv.reserved.as_str()
+        } else {
+            srv.mode.as_str()
+        };
+        c.mode = match mode_key {
             "stream-one" => MODE_STREAM_ONE,
             "stream-up" => MODE_STREAM_UP,
             "packet-up" => MODE_PACKET_UP,
@@ -2152,6 +2161,24 @@ mod tests {
     }
 
     // ---- DLWXHTTPConfig -------------------------------------------------
+
+    /// `-[DLWServer upgrade]` — an xhttp node whose `mode` is empty takes
+    /// the mode from `reserved` when it names one; a non-mode `reserved`
+    /// (e.g. a fragment spec) still falls through to the default arm.
+    #[test]
+    fn reserved_names_the_mode_when_mode_is_empty() {
+        let mut s = srv();
+        s.reserved = "stream-one".into();
+        assert!(XhttpConfig::from_server(&s).unwrap().is_stream_one());
+        s.reserved = "stream-up".into();
+        assert!(XhttpConfig::from_server(&s).unwrap().is_stream_up());
+        s.reserved = "1,10-30,0-0,tlshello".into();
+        assert!(XhttpConfig::from_server(&s).unwrap().is_packet_up());
+        // An explicit `mode` wins over `reserved`.
+        s.reserved = "stream-one".into();
+        s.mode = "packet-up".into();
+        assert!(XhttpConfig::from_server(&s).unwrap().is_packet_up());
+    }
 
     #[test]
     fn defaults_are_packet_up_h1() {

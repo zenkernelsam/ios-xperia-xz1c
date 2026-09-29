@@ -403,6 +403,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
         let mut cfg = cfg;
         for (i, srv) in cfg.servers.iter_mut().enumerate() {
             srv.apply_udp_default(seen.get(i).copied().unwrap_or(false));
+            // `initWithDictionary`'s tail sends `upgrade`.
+            srv.upgrade();
         }
         cfg
     } else if text
@@ -726,6 +728,9 @@ fn parse_server(v: &str) -> Server {
     // `initWithDictionary`: an absent `udp` defaults to 1 on a
     // `supportsUdp` type — explicit `udp=0` stays off.
     s.apply_udp_default(udp_seen);
+    // `initWithDictionary`'s tail sends `upgrade` — mux type gate, the
+    // Masque/ws spellings, and the plugin normalization.
+    s.upgrade();
     s
 }
 
@@ -1081,6 +1086,8 @@ fn parse_conf_proxy(name: &str, value: &str) -> Option<Server> {
         }
     }
     s.apply_udp_default(udp_seen);
+    // `initWithDictionary`'s tail sends `upgrade`.
+    s.upgrade();
     // The line name is the title — a `title=` component inside the value
     // list does not reach the dict key.
     s.title = name.to_string();
@@ -1148,6 +1155,45 @@ mod tests {
         assert_eq!(s.method, "aes-256-gcm");
         assert!(!s.forward);
         let _ = fs::remove_file(p);
+    }
+
+    /// `-[DLWServer upgrade]` — the normalization tail `initWithDictionary`
+    /// runs on every ingested node: the `mux` flag clears on types outside
+    /// {Vmess,VLESS,Trojan,Sudoku,Snell} and on `obfs=grpc`; `Masque`
+    /// renames; Brook spells websocket `ws` while others spell it
+    /// `websocket`; a plugin on an incompatible socket shape resets to
+    /// `none`; an empty `pluginParam` on v2ray-plugin gains its defaults.
+    #[test]
+    fn upgrade_normalizes_ingested_nodes() {
+        // mux=1 on Shadowsocks → cleared (not a mux type).
+        let s = parse_server("Shadowsocks,1.2.3.4,8388,pw,aes-256-gcm,mux=1");
+        assert!(!s.mux);
+        // mux=1 survives on Vmess…
+        let s = parse_server("Vmess,1.2.3.4,443,,,mux=1");
+        assert!(s.mux);
+        // …but not with obfs=grpc.
+        let s = parse_server("Vmess,1.2.3.4,443,,,mux=1,obfs=grpc");
+        assert!(!s.mux);
+        // Masque renames to the registry's MASQUE.
+        let s = parse_server("Masque,1.2.3.4,443,pw,x");
+        assert_eq!(s.kind, "MASQUE");
+        // Brook's spelling is `ws`; every other type's is `websocket`.
+        let s = parse_server("Brook,1.2.3.4,443,pw,x,obfs=websocket");
+        assert_eq!(s.obfs, "ws");
+        let s = parse_server("Shadowsocks,1.2.3.4,8388,pw,aes-256-gcm,obfs=ws");
+        assert_eq!(s.obfs, "websocket");
+        // A plugin on a mux/h2/xhttp/grpc/mkcp shape can't ride — `none`.
+        let s = parse_server("Vmess,1.2.3.4,443,,,mux=1,plugin=cloak");
+        assert_eq!(s.plugin, "none");
+        // v2ray-plugin with no pluginParam gains the websocket defaults.
+        let s = parse_server("Vmess,1.2.3.4,443,,,plugin=v2ray-plugin");
+        assert_eq!(
+            s.plugin_param,
+            r#"{"tls":false,"host":"cloudfront.com","mode":"websocket"}"#
+        );
+        // A plain plugin on a carryable socket stays untouched.
+        let s = parse_server("Shadowsocks,1.2.3.4,8388,pw,aes-256-gcm,plugin=cloak");
+        assert_eq!(s.plugin, "cloak");
     }
 
     #[test]
