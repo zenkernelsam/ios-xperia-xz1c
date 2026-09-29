@@ -353,6 +353,26 @@ impl Shadowsocks {
     /// forward link's TLS wrap already secured the pipe, so the `ssl`/`wss`
     /// arms apply only their non-TLS half.
     /// `sp.*.udp-over-tcp.arpa` request head, per-datagram address, and the
+    /// `uot == 0` — `DLWUdpRelaySocket` + `DLWSSRelay`: a raw UDP socket to
+    /// `finalHost:finalPort` and per-packet `crypto+25` sealing.
+    fn dial_udp_native(&self, host: &str, port: u16) -> io::Result<Box<dyn Datagrams>> {
+        let udp = std::net::UdpSocket::bind(("0.0.0.0", 0))?;
+        udp.connect((self.srv.final_host(), self.srv.final_port()))?;
+        udp.set_nonblocking(true)?;
+        let enc =
+            crate::ssr::cipher::Encryptor::new(&self.srv.method, self.srv.password.as_bytes())
+                .map_err(invalid)?;
+        let dec =
+            crate::ssr::cipher::Decryptor::new(&self.srv.method, self.srv.password.as_bytes())
+                .map_err(invalid)?;
+        Ok(Box::new(SsUdp {
+            udp,
+            enc,
+            dec,
+            head: uot_addr(host, port).map_err(invalid)?,
+        }))
+    }
+
     /// `uot == 2` version flag for `dial_udp`/`dial_udp_over`.
     fn uot_parts(&self, host: &str, port: u16) -> io::Result<(Vec<u8>, Vec<u8>, bool)> {
         let v2 = self.srv.uot == 2;
@@ -570,12 +590,14 @@ impl Backend for Shadowsocks {
         _atyp: u8,
         _quic_matched: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
-        // `DLWSSBackend` carries no native UDP: `backendWriteData:` routes
-        // every datagram through `-[DLWUoTBackend forwardBuffer:payload:]`,
-        // a UoT frame on the same stream the TCP path dials — which is why
-        // the obfs flags reach datagrams identically. The request head
-        // targets the magic host `sp.udp-over-tcp.arpa` (port 0), or
-        // `sp.v2.udp-over-tcp.arpa` when `server.uot == 2`.
+        // `+[DLWRelaySocket socketWithServer:]` — `uot` (or a chain forcing
+        // `hasUdpOverTcp`, handled by `Chain::dial_udp`'s transport arm)
+        // selects `DLWTcpRelaySocket`: the UoT frame on the same stream the
+        // TCP path dials. `uot == 0` selects `DLWUdpRelaySocket` — native
+        // ss-udp through `DLWSSRelay encryptData:host:port:`.
+        if self.srv.uot == 0 {
+            return self.dial_udp_native(host, port);
+        }
         let (head, addr, v2) = self.uot_parts(host, port)?;
         let s: Box<dyn Stream> = if self.srv.plugin == "cloak" && self.srv.supports_mux() {
             // `plugin=cloak` — UoT rides a `DLWCloakSession` member stream,
@@ -635,6 +657,59 @@ impl Backend for Shadowsocks {
         };
         s.set_nonblocking(true)?;
         uot_channel(s, addr, v2)
+    }
+}
+
+/// `-[DLWSSRelay encryptData:host:port:]`/`decryptData:host:port:` — the
+/// native ss-udp channel a `uot`-less server gets (`DLWUdpRelaySocket`):
+/// every datagram is `iv‖ct` or `salt‖sealed(addr‖payload)` on a plain
+/// connected UDP socket — the `crypto+25` per-packet cipher shared with
+/// SSR's `encrypt_udp`/`decrypt_udp`.
+struct SsUdp {
+    udp: std::net::UdpSocket,
+    enc: crate::ssr::cipher::Encryptor,
+    dec: crate::ssr::cipher::Decryptor,
+    head: Vec<u8>,
+}
+
+/// The `uot_addr`/`DLWBackendAddress` wire size for a decrypted packet's
+/// leading address — `0‖v4‖port`, `1‖v6‖port`, `2‖len‖domain‖port`.
+fn addr_block_len(plain: &[u8]) -> Option<usize> {
+    match *plain.first()? {
+        0 => Some(7),
+        1 => Some(19),
+        2 => Some(2 + *plain.get(1)? as usize + 2),
+        _ => None,
+    }
+}
+
+impl Datagrams for SsUdp {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut pkt = Vec::with_capacity(self.head.len() + data.len());
+        pkt.extend_from_slice(&self.head);
+        pkt.extend_from_slice(data);
+        let wire = self.enc.encrypt_udp(&pkt).map_err(invalid)?;
+        self.udp.send(&wire).map(|_| ())
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut pkt = vec![0u8; buf.len() + 64];
+        let n = self.udp.recv(&mut pkt)?;
+        let plain = self.dec.decrypt_udp(&pkt[..n]).map_err(invalid)?;
+        // `readAddressWithBuffer:host:port:` — the reply head is stripped;
+        // anything shorter is dropped upstream (decryptData → nil).
+        let Some(hl) = addr_block_len(&plain) else {
+            return Ok(0);
+        };
+        if plain.len() < hl || plain.len() - hl > buf.len() {
+            return Ok(0);
+        }
+        buf[..plain.len() - hl].copy_from_slice(&plain[hl..]);
+        Ok(plain.len() - hl)
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        Some(crate::poller::socket(&self.udp))
     }
 }
 
@@ -1983,7 +2058,9 @@ mod tests {
     #[test]
     fn uot_packets_round_trip_through_a_reference_peer() {
         let (port, peer) = uot_peer();
-        let backend = new(&node("127.0.0.1", port)).expect("backend");
+        let mut n = node("127.0.0.1", port);
+        n.uot = 1;
+        let backend = new(&n).expect("backend");
         assert!(backend.udp_capable());
         let mut chan = backend.dial_udp("1.2.3.4", 53, 1, false).expect("dial_udp");
         chan.send(b"hi").expect("send");
@@ -2010,6 +2087,53 @@ mod tests {
         assert_eq!(&d[5..7], &53u16.to_be_bytes());
         assert_eq!(&d[7..9], &2u16.to_be_bytes());
         assert_eq!(&d[9..], b"hi");
+    }
+
+    /// `uot == 0` — `DLWUdpRelaySocket` + `DLWSSRelay`: raw UDP datagrams,
+    /// each `salt‖sealed(addr‖payload)`. The loopback peer decrypts the
+    /// head, echoes `head‖pong`, and the channel strips the head back off.
+    #[test]
+    fn native_udp_round_trip_through_a_reference_peer() {
+        let sock = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let mut pkt = [0u8; 2048];
+            let (n, peer) = sock.recv_from(&mut pkt).unwrap();
+            let mut dec =
+                crate::ssr::cipher::Decryptor::new("aes-256-gcm", b"shadowcore-interop").unwrap();
+            let plain = dec.decrypt_udp(&pkt[..n]).unwrap();
+            let hl = addr_block_len(&plain).expect("head");
+            assert_eq!(&plain[..hl], &[0, 1, 2, 3, 4, 0, 53]);
+            assert_eq!(&plain[hl..], b"hi");
+            let mut enc =
+                crate::ssr::cipher::Encryptor::new("aes-256-gcm", b"shadowcore-interop").unwrap();
+            let mut out = plain[..hl].to_vec();
+            out.extend_from_slice(b"pong");
+            sock.send_to(&enc.encrypt_udp(&out).unwrap(), peer).unwrap();
+        });
+        let backend = new(&node("127.0.0.1", port)).expect("backend");
+        let mut chan = backend.dial_udp("1.2.3.4", 53, 1, false).expect("dial_udp");
+        chan.send(b"hi").expect("send");
+        let mut out = [0u8; 512];
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match chan.recv(&mut out) {
+                Ok(0) => {
+                    assert!(std::time::Instant::now() < deadline, "no reply");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(n) => {
+                    assert_eq!(&out[..n], b"pong");
+                    break;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "no reply");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("recv: {e}"),
+            }
+        }
+        h.join().unwrap();
     }
 
     /// The v2 form: first datagram carries `01 || std-addr`, every later

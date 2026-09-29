@@ -391,6 +391,15 @@ impl Server {
         }
     }
 
+    /// `-[DLWServer hasMultiPort]` (0x100067dbc) — the parsed range list
+    /// can yield more than one port: >1 entry, or one entry with
+    /// `max > min`. Upstream it arms the Hysteria/TUIC hop timers and
+    /// `DLWMuxSession nextAddress`'s per-channel repick.
+    pub fn has_multi_port(&self) -> bool {
+        let r = self.port_ranges();
+        r.len() > 1 || r.first().map(|(min, max)| max > min).unwrap_or(false)
+    }
+
     /// `-[DLWServer pinSHA256]` → `-[NSString hexToPinSHA256Data]`: `hpkp`
     /// parsed as colon/dash-separated hex, valid only at exactly 32 bytes —
     /// `GCDAsyncSocketSSLPinSHA256`. The same `hpkp` ivar also feeds the SSH
@@ -1269,6 +1278,19 @@ impl DialAddr {
     /// `"host:port"` with a fresh port pick — the connect funnels' shape.
     pub fn addr(&self) -> String {
         format!("{}:{}", self.host, self.port())
+    }
+
+    /// `-[DLWServer hasMultiPort]` (0x100067dbc) — the parsed range list
+    /// can yield more than one port: >1 entry, or one entry with
+    /// `max > min`. Upstream it arms the Hysteria/TUIC hop timers and
+    /// `DLWMuxSession nextAddress`'s per-channel repick.
+    pub fn has_multi_port(&self) -> bool {
+        self.ranges.len() > 1
+            || self
+                .ranges
+                .first()
+                .map(|(min, max)| max > min)
+                .unwrap_or(false)
     }
 
     /// The pre-TLS chain's unused slot — its forward dials `target`, never
@@ -2445,6 +2467,8 @@ pub(crate) mod chain_tests {
         let (exit2, _echo2) = echo_peer();
         let mut exit2 = node("Shadowsocks", exit2);
         exit2.mux = true;
+        exit2.method = "aes-256-gcm".into();
+        exit2.password = "p".into();
         let chain = Registry::builtin()
             .build_named_chain(&[&exit2, &fwd2], 0)
             .expect("chain builds");
