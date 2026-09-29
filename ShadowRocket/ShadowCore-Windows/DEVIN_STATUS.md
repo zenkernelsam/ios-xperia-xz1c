@@ -609,3 +609,100 @@ caught by them: extra `00 0A` in chrome suites; closing seq=0.
 
 DEFERRED: real-server interop leg (needs a live Cloak endpoint) and a
 loopback perf leg for the byte-at-a-time pump path.
+
+## DLWServer selector sweep (PacketTunnel fidelity pass)
+
+Swept every `-［DLWServer *］` method against PacketTunnel.i64.
+Committed legs this round (all with focused + suite tests, fmt clean):
+- 82106894 `udp` absent-vs-0 presence semantics (fixup_udp_default)
+- 686035e5 chain-missing + forwardAllowingMux: raw chains truncate at
+  mux-capable/L3 hops; UDP dials bypass the named forward on mux exits
+- f4348e61 `tfo` int field + `supports_tfo` + Hysteria 0x200 flag
+- 8a75cf9c `h2`-flag promotion → obfs=h2 for Vmess/VLESS on TLS nodes
+  (pre-switch handshake carries no `h2` ALPN, matching the binary)
+- 8b46a5c4 `parseFragment` reads `reserved` (not `fragment`), gated on
+  maybeSupportTLS = supportsBackendTLS || pluginParam["tls"]
+- 83062f8a supportsUdpOnly/supportsDatagram parity + supportsIPOnly
+  (TrustTunnel pre-resolution gate, maybeIpAddress hex-tail heuristic)
+- b5f259de native ss-udp (`salt‖AEAD(addr‖payload)`) for uot=0 SS nodes;
+  hasMultiPort server-level accessor
+- 3fed2aae 30s `hopSocket` mid-session retarget for multi-port
+  Hysteria/TUIC (fresh local port, live-conn QUIC retarget)
+- 79441ccc upgrade normalization tail: mux allowed-list gate, Masque
+  rename, Brook websocket↔ws swap, grpc-mux clear, v2ray-plugin defaults
+- 7857b101 httpRequstWrap:host: parity — TLS+80 keeps :80, `:`-containing
+  hosts bracketed unconditionally, Vmess/VLESS obfs=http randomHosts=[""]
+
+Confirmed already-exact (no change needed): isSingleMux, isSingleQuic,
+supportsMux/PluginMux/PluginForward gates, isChainMissing +
+shouldCloseOnChainMissing, ws early-data `ed=` grammar, hpkp→QUIC pin,
+HTTP2Authority/HTTP2Path incl. grpc /svc/Tun, xhttp reserved→mode
+migration, Brook ws/websocket spellings, fakeip uplink/downlink
+route-flip semantics (stored-request header flip == route LRU).
+
+Dead/UI surfaces (zero engine callers in IDB): muxType label,
+supportsFallback (PolicyFeedback), supportsProxy/supportsCloud,
+hasInsecure/hasPluginInsecure badges, ECH family (serverECH/supportsECH/
+supportsRemoteECH/rawECH), rawPublicKey/rawShortId (Reality keys —
+no callers in the extension), parseServerHash fingerprinting,
+smallestPluginParam/JSONDictionary export.
+
+Deferred (feature-sized, logged): tlsProfile ClientHello impersonation,
+TrustTunnel DNS-resolution needs a reachable resolver at connect time.
+(TCP_FASTOPEN socket plumbing landed at 6c33c3c5 — see below.)
+
+## TFO plumbing + Host-line test fixes (HEAD 08ab09b8)
+
+- 6c33c3c5 `setFastOpenEnabled:` on Windows — TCP_FASTOPEN + ConnectEx on
+  an explicitly bound overlapped socket, SO_UPDATE_CONNECT_CONTEXT after
+  connect; mirrors connectx's no-payload arm (cookie request, no early
+  data). `supports_tfo` is captured at backend build beside `exempt`
+  (Http/Socks/TlsBackend/connect_server) and carried through
+  `connect_gated_tfo`; the chain-proxy hop itself stays plain per
+  `chainConnectToHost:`'s forced clear. Stacks lacking the option or the
+  extension pointer degrade to a plain connect; off-Windows the arm is a
+  plain connect. `windows-sys` gained Win32_System_IO.
+- f45ea819 brook ws tests assert the `skip-http-host-port` default arm
+  (no port) — the append arm stays pinned in ws.rs's cfg-level tests.
+- 08ab09b8 interop go.mod: snappy promoted to a direct require (kcptun
+  peer leftover).
+- Tests: chain_proxy 10/10 incl. the loopback TFO connect; backend
+  429/429 after the brook fix; brook 9/9; fmt clean. Full-suite parallel
+  runs show moving dns_tunnel/queue/tls timer flakes (different tests
+  each run, all green in isolation) — pre-existing parallel-load hazard
+  via shared `rules::load` global state, unrelated to this leg.
+
+## UoT framing verify + Happy Eyeballs + QUIC obfs + tlsProfile (HEAD 0afb7f6c)
+
+- 0f832df0 `obfs=quic` — `DLWQuicSocket flushEgress` prefix: the mKCP-style
+  obfs head (obfsParam.options.header + domain) prepends every QUIC
+  datagram, applied before the initial transmit; recv strips `obfs.size`.
+- 7d24f404 `connectWithAddress4:address6:` — Happy Eyeballs: preferred
+  family dials immediately, alternate after 300ms (the binary's default
+  `alternateAddressDelay`, IPv4-preferred per `config & 4` clear); winner
+  latches via the stateIndex arm. Wire-verified: retarget/retransmits land
+  on the new family.
+- UoT framing re-derived and confirmed byte-exact against
+  `DLWUoTPacketParser` states: v1 `[tag{0=v4,1=v6,2=dom}|addr|port:BE]
+  [len:2BE][payload]` per datagram; v2 `[0x01][std-addr][len:2BE]
+  [payload]` once then `[len:2BE][payload]` (`isUoTRequest` latch); reply
+  parser states 3/4/5 strip the tagged reply addr for v1. TrustTunnel:
+  send `[BE32(payload+37)][37B hdr — v4@34/v6@22/port@38][payload]`,
+  recv `[BE32][36B hdr][payload]` (states 7–11). `var5` stored rev16 →
+  verbatim port writes are BE — `port.to_be_bytes()` equivalent.
+  `DLWUoTBackend.isUoTVersion2` = `uot==2` on datagram channels.
+- 0afb7f6c `tlsProfile` — `fingerprint=` ini key → `tlsProfile` dict;
+  `resolved_tls_profile()` mirrors `sub_100232428`: 12-entry table
+  (safari15_5, chrome140/100/110/120, safari15_3, firefox117/109/148/120,
+  safari16_0, safari26_3), aliases safari→safari15_5 / firefox→firefox148 /
+  edge99·edge101·chrome·chrome99·chrome10{1,4,7}·chrome99_android→chrome100,
+  random→arc4random_uniform(12) pick, empty/unknown→entry 0.
+- Deferred (feature-sized, evidence captured): byte-level ClientHello
+  impersonation — the binary composes CH via OpenSSL+composeClientHello
+  driven by the tls_impersonations opts struct (10 ptrs/entry: cipher
+  suites, ext order, groups, sigalgs); rustls cannot emit arbitrary CH, so
+  a faithful port needs a custom composer. `type=Tailscale` node backend —
+  `DLWTailscaleSocket` is a vendored in-process tailnet client (185
+  methods, 337 IDB files: control plane + WG transport + DERP + MagicDNS +
+  subnet routes) over `DLWTailscaleTunnel.sharedInstance`; a standalone
+  package.
