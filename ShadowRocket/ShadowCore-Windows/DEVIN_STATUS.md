@@ -956,3 +956,25 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
 - `lookupHost:port:` order confirmed: `resolvePtrWithDomain:` → literal
   `addressWithHost:port:` shortcut → `DLWDNSTunnel.lookup:options:`
   (0x0A plain; 0x1A/0x5A only for dnsRelay/ECH sockets) → ECH arms dead.
+
+## UDP dispatch audit round 3 — `socketWithServer:`/`sendPacket:` verified, no deltas
+- `+[DLWRelaySocket socketWithServer:socketId:transport:]` (0x1000b207c):
+  transport!=1 → Shadowsocks* head `uot || hasUdpOverTcp` →
+  DLWTcpRelaySocket else DLWUdpRelaySocket; Brook `obfs ws*` or
+  `hasUdpOverTcp` → TcpRelay else UdpRelay; Tailscale → L3; other
+  `supportsRelay` (WireGuard → L3) → TcpRelay; !supportsRelay / nil
+  server → bare DLWUdpRelaySocket (relay=nil → raw/direct datagrams).
+  `Chain::dial_udp`'s tcp_relay arms + `dial_udp_onion` + `inner.dial_udp`
+  fallthrough mirror each arm 1:1.
+- `-[DLWUdpTunnel forwardPacket:withRuleMeta:]` (0x1001b7f70): vpn
+  decision gates on `server.supportsFinalRelay` — L3 servers take
+  `sendL3Packet:server:meta:` (DLWL3PacketRelaySocket, raw IP through the
+  tunnel — our WireGuard `dial_udp` binds the smoltcp stack, same net
+  shape); ineligible → `udpPolicyNotSupportedBehaviour`
+  (REJECT → rejectRelayPacket; else direct tail). `udp_entry`'s
+  `udp_relay_ok` gate + `send_via_backend` + direct-tail fallthrough +
+  `Destination::key` = `host:port:sport` (`relayKeyWithHost:port:sport:`)
+  all match; dial-failure → `setUdpPacketHeader` quote → ICMP
+  time-exceeded matches `refuse`+`icmp::reject`.
+- `supportsUdp`/`supportsUdpOnly`/`supportsFinalRelay`/`supportsRelay`
+  re-diffed against the binary tables — all verbatim.
