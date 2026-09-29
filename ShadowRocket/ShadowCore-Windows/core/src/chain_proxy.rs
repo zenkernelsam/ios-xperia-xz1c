@@ -179,26 +179,104 @@ pub fn connect_gated(host: &str, port: u16, exempt: bool) -> io::Result<TcpStrea
 pub fn connect_gated_tfo(host: &str, port: u16, exempt: bool, tfo: bool) -> io::Result<TcpStream> {
     match current() {
         Some(p) if !exempt => {
-            // `chainConnectToHost:` — raw TCP to the upstream, then the
-            // handshake reports the *original* target connected.
-            let mut s = TcpStream::connect((p.address.as_str(), p.port))?;
+            // `chainConnectToHost:` — the hop is a DLWTcpSocket dial, so
+            // the upstream gets the same family race with TFO forced off.
+            let mut s = dial_tcp(&p.address, p.port, false)?;
             handshake(&mut s, host, port, &p)?;
             Ok(s)
         }
-        _ if tfo => connect_tfo(host, port),
-        _ => TcpStream::connect((host, port)),
+        _ => dial_tcp(host, port, tfo),
     }
+}
+
+/// `connectToHost:onPort:`'s dual-stack race — `connectWithAddress4:
+/// address6:` starts the preferred family and schedules the alternate
+/// `alternateAddressDelay` out. The binary's defaults hold (nothing calls
+/// the family setters): both families enabled, **IPv4 preferred**, delay
+/// 0.3 s. The alternate's dispatch block re-checks `stateIndex`, so a
+/// primary that already finished means it never fires.
+fn dial_tcp(host: &str, port: u16, tfo: bool) -> io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut v4 = None;
+    let mut v6 = None;
+    // The socket layer keeps one fd per family — the first v4 and the
+    // first v6 of the resolution are what race.
+    for a in (host, port).to_socket_addrs()? {
+        match a {
+            std::net::SocketAddr::V4(_) if v4.is_none() => v4 = Some(a),
+            std::net::SocketAddr::V6(_) if v6.is_none() => v6 = Some(a),
+            _ => {}
+        }
+    }
+    match (v4, v6) {
+        (Some(a4), Some(a6)) => race_families(a4, a6, tfo),
+        (Some(a), None) | (None, Some(a)) => connect_one(a, tfo),
+        (None, None) => TcpStream::connect((host, port)),
+    }
+}
+
+/// The 300 ms stagger: the primary connects inline, the alternate's
+/// thread waits out `alternateAddressDelay` and abandons its attempt if
+/// the primary already succeeded. First `Ok` wins; a fast primary
+/// failure still waits on the alternate's result.
+fn race_families(
+    a4: std::net::SocketAddr,
+    a6: std::net::SocketAddr,
+    tfo: bool,
+) -> io::Result<TcpStream> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    let (tx, rx) = mpsc::channel();
+    let done = Arc::new(AtomicBool::new(false));
+    for (addr, delay) in [(a4, 0u64), (a6, 300)] {
+        let tx = tx.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            if delay != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+            let r = connect_one(addr, tfo);
+            if r.is_ok() {
+                done.store(true, Ordering::SeqCst);
+            }
+            let _ = tx.send(r);
+        });
+    }
+    drop(tx);
+    let mut err = None;
+    while let Ok(r) = rx.recv() {
+        match r {
+            Ok(s) => return Ok(s),
+            Err(e) => err = Some(e),
+        }
+    }
+    Err(err.unwrap_or_else(|| invalid("connect: every address failed")))
+}
+
+/// One family's connect attempt — TFO when the node asked for it and the
+/// stack offers it, otherwise a plain `connect(2)`.
+fn connect_one(addr: std::net::SocketAddr, tfo: bool) -> io::Result<TcpStream> {
+    if tfo {
+        match connect_tfo(addr)? {
+            Some(s) => return Ok(s),
+            None => {} // the stack has no TFO — degrade to a plain connect
+        }
+    }
+    TcpStream::connect(addr)
 }
 
 /// `+[GCDAsyncSocket connectx:address:buffer:length:]`'s no-payload arm —
 /// `CONNECT_DATA_IDEMPOTENT | CONNECT_RESUME_ON_READ_WRITE` with a nil
 /// iovec: the SYN asks for a TFO cookie and nothing rides it. On Windows
 /// that is `TCP_FASTOPEN` on the socket plus `ConnectEx` with an empty
-/// send buffer; anywhere the stack refuses the option we fall back to an
-/// ordinary connect, which is what the flag buys on a non-TFO path too.
+/// send buffer. `Ok(None)` means this stack has no TFO — the caller
+/// degrades to a plain connect, which is what the flag buys on a non-TFO
+/// path anyway. A real connect failure is `Err`.
 #[cfg(windows)]
-fn connect_tfo(host: &str, port: u16) -> io::Result<TcpStream> {
-    use std::net::ToSocketAddrs;
+fn connect_tfo(addr: std::net::SocketAddr) -> io::Result<Option<TcpStream>> {
     use std::os::windows::io::{FromRawSocket, RawSocket};
     use std::sync::OnceLock;
     use windows_sys::core::GUID;
@@ -245,125 +323,112 @@ fn connect_tfo(host: &str, port: u16) -> io::Result<TcpStream> {
     }
 
     if !wsa_up() {
-        return TcpStream::connect((host, port));
+        return Ok(None);
     }
-    let addrs = (host, port).to_socket_addrs()?;
-    let mut last = None;
-    let mut no_tfo = false;
-    for addr in addrs {
-        let r = unsafe {
-            let af = if addr.is_ipv4() { AF_INET } else { AF_INET6 };
-            let sock = WSASocketW(
-                af as i32,
-                SOCK_STREAM,
-                IPPROTO_TCP,
-                std::ptr::null(),
-                0,
-                WSA_FLAG_OVERLAPPED,
-            );
-            if sock == INVALID_SOCKET {
-                Err(io::Error::last_os_error())
+    let sock = unsafe {
+        WSASocketW(
+            if addr.is_ipv4() { AF_INET } else { AF_INET6 } as i32,
+            SOCK_STREAM,
+            IPPROTO_TCP,
+            std::ptr::null(),
+            0,
+            WSA_FLAG_OVERLAPPED,
+        )
+    };
+    if sock == INVALID_SOCKET {
+        return Err(io::Error::last_os_error());
+    }
+    let r = unsafe {
+        // The option failing means the stack lacks TFO — degrade rather
+        // than refuse, mirroring a cleared fastOpenEnabled.
+        let on: u8 = 1;
+        let armed = setsockopt(sock, IPPROTO_TCP, TCP_FASTOPEN, &on, 1) == 0;
+        let mut cx: LPFN_CONNECTEX = None;
+        let mut got: u32 = 0;
+        let ok = WSAIoctl(
+            sock,
+            SIO_GET_EXTENSION_FUNCTION_POINTER,
+            &WSAID_CONNECTEX as *const _ as *const _,
+            std::mem::size_of::<GUID>() as u32,
+            &mut cx as *mut _ as *mut _,
+            std::mem::size_of::<LPFN_CONNECTEX>() as u32,
+            &mut got,
+            std::ptr::null_mut(),
+            None,
+        );
+        if ok != 0 || cx.is_none() || !armed {
+            None
+        } else {
+            // ConnectEx requires a bound socket — wildcard bind first.
+            let (any, any_len) = sockaddr_of(match addr {
+                std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+                std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+            });
+            if bind(sock, std::ptr::addr_of!(any) as *const SOCKADDR, any_len) != 0 {
+                Some(Err(io::Error::from_raw_os_error(WSAGetLastError())))
             } else {
-                // The option failing means the stack lacks TFO — degrade
-                // rather than refuse, mirroring a cleared fastOpenEnabled.
-                let on: u8 = 1;
-                let armed = setsockopt(sock, IPPROTO_TCP, TCP_FASTOPEN, &on, 1) == 0;
-                let mut cx: LPFN_CONNECTEX = None;
-                let mut got: u32 = 0;
-                let ok = WSAIoctl(
+                let (st, len) = sockaddr_of(addr);
+                let mut ov = OVERLAPPED::default();
+                ov.hEvent = WSACreateEvent() as _;
+                let sent = cx.unwrap_unchecked()(
                     sock,
-                    SIO_GET_EXTENSION_FUNCTION_POINTER,
-                    &WSAID_CONNECTEX as *const _ as *const _,
-                    std::mem::size_of::<GUID>() as u32,
-                    &mut cx as *mut _ as *mut _,
-                    std::mem::size_of::<LPFN_CONNECTEX>() as u32,
-                    &mut got,
+                    std::ptr::addr_of!(st) as *const SOCKADDR,
+                    len,
+                    std::ptr::null(),
+                    0,
                     std::ptr::null_mut(),
-                    None,
+                    &mut ov,
                 );
-                if ok != 0 || cx.is_none() || !armed {
-                    closesocket(sock);
-                    Err(invalid("no tfo on this stack"))
-                } else {
-                    // ConnectEx requires a bound socket — wildcard bind.
-                    let (any, any_len) = sockaddr_of(match addr {
-                        std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
-                        std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-                    });
-                    if bind(sock, std::ptr::addr_of!(any) as *const SOCKADDR, any_len) != 0 {
-                        let e = WSAGetLastError();
-                        closesocket(sock);
-                        Err(io::Error::from_raw_os_error(e))
-                    } else {
-                        let (st, len) = sockaddr_of(addr);
-                        let mut ov = OVERLAPPED::default();
-                        ov.hEvent = WSACreateEvent() as _;
-                        let sent = cx.unwrap_unchecked()(
-                            sock,
-                            std::ptr::addr_of!(st) as *const SOCKADDR,
-                            len,
-                            std::ptr::null(),
-                            0,
-                            std::ptr::null_mut(),
-                            &mut ov,
-                        );
-                        let done = if sent == 0 {
-                            match WSAGetLastError() {
-                                e if e == WSA_IO_PENDING => {
-                                    WSAWaitForMultipleEvents(1, &ov.hEvent, 1, u32::MAX, 0);
-                                    let mut xfer: u32 = 0;
-                                    let mut fl: u32 = 0;
-                                    WSAGetOverlappedResult(sock, &ov, &mut xfer, 0, &mut fl)
-                                }
-                                _ => 0,
-                            }
-                        } else {
-                            sent
-                        };
-                        WSACloseEvent(ov.hEvent as _);
-                        if done == 0 {
-                            let e = WSAGetLastError();
-                            closesocket(sock);
-                            Err(io::Error::from_raw_os_error(e))
-                        } else {
-                            setsockopt(
-                                sock,
-                                SOL_SOCKET,
-                                SO_UPDATE_CONNECT_CONTEXT,
-                                std::ptr::null(),
-                                0,
-                            );
-                            Ok(sock)
+                let done = if sent == 0 {
+                    match WSAGetLastError() {
+                        e if e == WSA_IO_PENDING => {
+                            WSAWaitForMultipleEvents(1, &ov.hEvent, 1, u32::MAX, 0);
+                            let mut xfer: u32 = 0;
+                            let mut fl: u32 = 0;
+                            WSAGetOverlappedResult(sock, &ov, &mut xfer, 0, &mut fl)
                         }
+                        _ => 0,
                     }
+                } else {
+                    sent
+                };
+                WSACloseEvent(ov.hEvent as _);
+                if done == 0 {
+                    Some(Err(io::Error::from_raw_os_error(WSAGetLastError())))
+                } else {
+                    setsockopt(
+                        sock,
+                        SOL_SOCKET,
+                        SO_UPDATE_CONNECT_CONTEXT,
+                        std::ptr::null(),
+                        0,
+                    );
+                    Some(Ok(sock))
                 }
             }
-        };
-        match r {
-            Ok(sock) => {
-                return Ok(unsafe { TcpStream::from_raw_socket(sock as RawSocket) });
-            }
-            Err(e) => {
-                no_tfo |= e.raw_os_error().is_none();
-                last = Some(e);
-            }
+        }
+    };
+    match r {
+        Some(Ok(sock)) => Ok(Some(unsafe {
+            TcpStream::from_raw_socket(sock as RawSocket)
+        })),
+        Some(Err(e)) => {
+            unsafe { closesocket(sock) };
+            Err(e)
+        }
+        None => {
+            unsafe { closesocket(sock) };
+            Ok(None)
         }
     }
-    // A stack without ConnectEx/TFO falls back to an ordinary connect —
-    // the flag degrades to what the binary emits with fastOpenEnabled
-    // cleared. A real connect failure propagates.
-    if no_tfo || last.is_none() {
-        return TcpStream::connect((host, port));
-    }
-    Err(last.unwrap())
 }
 
 /// The same arm off Windows: `connectx` has no direct equivalent here, so
 /// the socket connects plainly — a non-TFO SYN is exactly what the binary
 /// emits with `fastOpenEnabled` cleared.
 #[cfg(not(windows))]
-fn connect_tfo(host: &str, port: u16) -> io::Result<TcpStream> {
-    TcpStream::connect((host, port))
+fn connect_tfo(_addr: std::net::SocketAddr) -> io::Result<Option<TcpStream>> {
+    Ok(None)
 }
 
 fn handshake(s: &mut TcpStream, host: &str, port: u16, p: &ChainProxy) -> io::Result<()> {
@@ -800,5 +865,64 @@ mod tests {
         s.read_exact(&mut r).unwrap();
         assert_eq!(&r, b"ack");
         t.join().unwrap();
+    }
+
+    /// `connectWithAddress4:address6:` — a dead v4 primary does not sink
+    /// the dial; the v6 alternate fires after `alternateAddressDelay` and
+    /// wins the race.
+    #[test]
+    fn v6_alternate_wins_when_v4_refuses() {
+        let l6 = match TcpListener::bind("[::1]:0") {
+            Ok(l) => l,
+            Err(_) => return, // no v6 loopback on this host
+        };
+        let p6 = l6.local_addr().unwrap().port();
+        let t = thread::spawn(move || {
+            let (mut s, _) = l6.accept().unwrap();
+            let mut b = [0u8; 3];
+            s.read_exact(&mut b).unwrap();
+            s.write_all(b"v6!").unwrap();
+        });
+        // 127.0.0.1:9 — the discard port refuses fast on Windows.
+        let mut s = race_families(
+            "127.0.0.1:9".parse().unwrap(),
+            format!("[::1]:{p6}").parse().unwrap(),
+            false,
+        )
+        .unwrap();
+        s.write_all(b"alt").unwrap();
+        let mut r = [0u8; 3];
+        s.read_exact(&mut r).unwrap();
+        assert_eq!(&r, b"v6!");
+        t.join().unwrap();
+    }
+
+    /// The alternate's dispatch block re-checks state: a primary that
+    /// connected inside the 300 ms window means the alternate socket
+    /// never fires — no wasted SYN to the v6 listener.
+    #[test]
+    fn a_finished_primary_suppresses_the_alternate() {
+        let l4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l6 = match TcpListener::bind("[::1]:0") {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let p4 = l4.local_addr().unwrap().port();
+        let p6 = l6.local_addr().unwrap().port();
+        l6.set_nonblocking(true).unwrap();
+        let mut s = race_families(
+            format!("127.0.0.1:{p4}").parse().unwrap(),
+            format!("[::1]:{p6}").parse().unwrap(),
+            false,
+        )
+        .unwrap();
+        let (mut a4, _) = l4.accept().unwrap();
+        s.write_all(b"pri").unwrap();
+        let mut b = [0u8; 3];
+        a4.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"pri");
+        // Past the stagger the v6 listener must still be untouched.
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        assert!(l6.accept().is_err(), "alternate fired after primary won");
     }
 }
