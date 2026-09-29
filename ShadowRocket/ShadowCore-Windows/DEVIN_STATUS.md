@@ -835,9 +835,15 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   provides the unchained arm. Nil-decrypt `Ok(0)` from a nested relay
   surfaces as `WouldBlock`, not a head-parse error; `poll_socket` and
   `wants_write` delegate to the channel.
+- Second-pass correction on the `*state == 8` arm: the socket binds
+  `server.finalHost` (plugin `address` override or `host`) at the learned
+  PORT only — the answered bound host is parsed and logged but never
+  dialed, in both the bare `DLWUdpSocket` and nested-relay arms. A bound
+  `0.0.0.0` or stale host therefore still reaches the node; prior code
+  dialed the learned host verbatim.
 - Test `chained_socks5_udp_binds_via_the_forward_relay`: real socks5
-  associate over a spy forward pipe → mock returns bound 127.0.0.1:0x4321
-  → asserts the endpoint re-dispatches through `forward.dial_udp` and
-  datagrams leave as `00 00 00 atyp addr port payload` frames on the
-  nested channel. `cargo test backend::` — 439 pass / 0 fail /
-  132 ignored, exit 0.
+  associate over a spy forward pipe; mock answers bound 192.0.2.77:0x4321
+  (≠ node host) and the assertion proves `forward.dial_udp` receives
+  `finalHost:0x4321` — the learned host never propagates. Datagrams leave
+  as `00 00 00 atyp addr port payload` frames on the nested channel.
+  `cargo test backend::` — 439 pass / 0 fail / 132 ignored, exit 0.

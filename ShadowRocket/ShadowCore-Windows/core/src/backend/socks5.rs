@@ -622,12 +622,16 @@ impl Backend for Socks {
         );
         let bound = shake(&mut *ctrl, first, &ctx)?;
         // bound = atyp + addr + port, already collected by the parser.
-        let (bhost, bport, _, _) =
+        // `*state == 8` + `lookupHost:port:` — the binary binds
+        // `server.finalHost` (plugin `address` override or `host`) at the
+        // learned PORT only; the answered bound host is logged, never
+        // dialed (a `0.0.0.0`/stale bound answer still reaches the node).
+        let (_bhost, bport, _, _) =
             decode_addr(&bound).ok_or_else(|| invalid("bad bound address"))?;
         Ok(Box::new(SocksUdp {
             // The association dies with the control socket — keep it open.
             _ctrl: ctrl,
-            chan: Box::new(DirectUdp::connect(&bhost, bport)?),
+            chan: Box::new(DirectUdp::connect(self.dial.host(), bport)?),
             addr,
         }))
     }
@@ -663,12 +667,22 @@ impl Backend for Socks {
             !self.user.is_empty() && !self.password.is_empty(),
         );
         let bound = shake(&mut *ctrl, first, &ctx)?;
-        let (bhost, bport, batyp, _) =
+        let (_bhost, bport, _batyp, _) =
             decode_addr(&bound).ok_or_else(|| invalid("bad bound address"))?;
+        // `connectToHost:port:` gets `finalHost:learnedPort` — the exit
+        // node's own address at the bound port, not the answered host.
+        let target = self.dial.host().to_string();
+        let atyp = if target.parse::<std::net::Ipv4Addr>().is_ok() {
+            1
+        } else if target.parse::<std::net::Ipv6Addr>().is_ok() {
+            4
+        } else {
+            3
+        };
         let chan: Box<dyn Datagrams> = match hop {
-            Some(f) => f.dial_udp(&bhost, bport, batyp, false)?,
+            Some(f) => f.dial_udp(&target, bport, atyp, false)?,
             // `udpRelayForwardServer` nil — a chain-less head binds direct.
-            None => Box::new(DirectUdp::connect(&bhost, bport)?),
+            None => Box::new(DirectUdp::connect(&target, bport)?),
         };
         Ok(Box::new(SocksUdp {
             _ctrl: ctrl,

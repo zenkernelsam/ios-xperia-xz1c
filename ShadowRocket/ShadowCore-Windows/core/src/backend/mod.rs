@@ -2975,7 +2975,10 @@ mod tests {
             };
             let mut tail = vec![0u8; alen + 2];
             s.read_exact(&mut tail).unwrap();
-            s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0x43, 0x21]).unwrap();
+            // A bound host the binary deliberately ignores — it dials
+            // `server.finalHost` at the learned port, so 192.0.2.77 must
+            // never reach `forward.dial_udp`.
+            s.write_all(&[5, 0, 0, 1, 192, 0, 2, 77, 0x43, 0x21]).unwrap();
             // The association lives as long as the control stream does.
             let mut sink = [0u8; 64];
             while s.read(&mut sink).unwrap_or(0) > 0 {}
@@ -3045,7 +3048,9 @@ mod tests {
         };
         let mut chan = chain.dial_udp("1.2.3.4", 53, 1, false).expect("dial_udp");
         // The bound endpoint went through the forward hop's own dispatch —
-        // the `socketWithServer:` re-dispatch on `backend.forward.server`.
+        // the `socketWithServer:` re-dispatch on `backend.forward.server` —
+        // and the target is the node's finalHost + learned port; the
+        // answered bound host (192.0.2.77) is logged but never dialed.
         assert_eq!(
             learned.lock().unwrap().as_slice(),
             &[("127.0.0.1".to_string(), 0x4321, 1)]
