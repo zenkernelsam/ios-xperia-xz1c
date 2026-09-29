@@ -237,6 +237,12 @@ pub struct Server {
     /// peer public-key pin check (MASQUE) or certificate validation.
     #[serde(default, rename = "allowInsecure")]
     pub allow_insecure: bool,
+    /// `tlsProfile` in the original's server description — the ClientHello
+    /// impersonation profile name resolved by
+    /// `-[GCDSSLSessionCache resolvedTLSProfileOpts:]`. Stored verbatim;
+    /// `resolved_tls_profile()` applies the alias/default rules.
+    #[serde(default, rename = "tlsProfile")]
+    pub tls_profile: String,
     /// `title` in the original's server description — the display/policy
     /// name this node registers under (`parseProxyWithName:`'s name argument;
     /// empty string when absent).
@@ -666,6 +672,7 @@ impl Default for Server {
             h2_switched: false,
             link: String::new(),
             allow_insecure: false,
+            tls_profile: String::new(),
             title: String::new(),
             chain: String::new(),
             mport: String::new(),
@@ -1066,6 +1073,38 @@ impl Server {
         self.obfs == "quic"
             || (self.plugin == "v2ray-plugin"
                 && self.plugin_param_get("mode").as_deref() == Some("quic"))
+    }
+
+    /// `-[GCDSSLSessionCache resolvedTLSProfileOpts:]` + `sub_100232428` —
+    /// the ClientHello impersonation profile table. The binary composes the
+    /// ClientHello itself (OpenSSL + `composeClientHello`); our rustls
+    /// stack cannot emit arbitrary ClientHello bytes, so this resolves the
+    /// profile *name* exactly and the byte-shaping stays deferred. Alias
+    /// arms and the `random` pick mirror the lookup's match table:
+    /// `safari`/`safari15_5`-prefix → safari15_5, `firefox*` → firefox148,
+    /// `edge*`/`chrome`/`chromeNN`/`chrome99_android` → chrome100,
+    /// `random` → uniform pick over the 12 entries, unknown/empty →
+    /// `TLS_PROFILES[0]` (safari15_5).
+    pub fn resolved_tls_profile(&self) -> &'static str {
+        let p = self.tls_profile.to_lowercase();
+        let p = p.as_str();
+        // The lookup matches on the lowercased name's exact length:
+        // len-6 {safari→safari15_5, random→pick, edge99→chrome100,
+        // chrome→chrome100}, len-7 {firefox→firefox148, edge101→chrome100},
+        // len-8 chrome99→chrome100, len-9 chrome10{1,4,7}→chrome100,
+        // len-16 chrome99_android→chrome100; else the 12-name table scan.
+        match p {
+            "safari" => "safari15_5",
+            "firefox" => "firefox148",
+            "edge99" | "edge101" | "chrome" | "chrome99" | "chrome99_android" | "chrome101"
+            | "chrome104" | "chrome107" => "chrome100",
+            "random" => TLS_PROFILES[(getrandom::u32().unwrap_or(0) % 12) as usize],
+            _ => TLS_PROFILES
+                .iter()
+                .copied()
+                .find(|&n| n == p)
+                .unwrap_or(TLS_PROFILES[0]),
+        }
     }
 
     /// `-[DLWServer isSingleMux]` (0x1000662e8) — servers whose group keeps a
@@ -1490,6 +1529,24 @@ pub type Builder = fn(&Server) -> Result<Box<dyn Backend>, String>;
 
 /// Chains may nest this deep before the factory refuses (§2.7).
 pub const MAX_DEPTH: u8 = 9;
+
+/// `tls_impersonations` (0x10071e6b8) — the 12-entry ClientHello profile
+/// table `resolvedTLSProfileOpts:`/the name lookup selects from, in binary
+/// order (index 0 is the default for an empty/unknown name).
+pub const TLS_PROFILES: [&'static str; 12] = [
+    "safari15_5",
+    "chrome140",
+    "chrome100",
+    "chrome110",
+    "chrome120",
+    "safari15_3",
+    "firefox117",
+    "firefox109",
+    "firefox148",
+    "firefox120",
+    "safari16_0",
+    "safari26_3",
+];
 
 /// One registry row.
 #[derive(Clone)]
@@ -2242,6 +2299,43 @@ mod tests {
             kind: kind.into(),
             ..Server::default()
         }
+    }
+
+    /// `resolvedTLSProfileOpts:`/`sub_100232428` — the alias arms all land on
+    /// table entries, an unknown or empty name falls to the table head, and
+    /// `random` picks a table member.
+    #[test]
+    fn tls_profile_resolution_mirrors_the_lookup() {
+        let mut s = srv("Vmess");
+        // Empty and unknown names → entry 0 (safari15_5).
+        assert_eq!(s.resolved_tls_profile(), "safari15_5");
+        s.tls_profile = "not-a-profile".into();
+        assert_eq!(s.resolved_tls_profile(), "safari15_5");
+        // Table names pass through (case-insensitive input).
+        for name in TLS_PROFILES {
+            s.tls_profile = name.to_uppercase();
+            assert_eq!(s.resolved_tls_profile(), name);
+        }
+        // Alias arms.
+        for (alias, want) in [
+            ("safari", "safari15_5"),
+            ("firefox", "firefox148"),
+            ("edge99", "chrome100"),
+            ("edge101", "chrome100"),
+            ("chrome", "chrome100"),
+            ("chrome99", "chrome100"),
+            ("chrome99_android", "chrome100"),
+            ("chrome101", "chrome100"),
+            ("chrome104", "chrome100"),
+            ("chrome107", "chrome100"),
+        ] {
+            s.tls_profile = alias.into();
+            assert_eq!(s.resolved_tls_profile(), want, "{alias}");
+        }
+        // `random` returns a table member.
+        s.tls_profile = "random".into();
+        let picked = s.resolved_tls_profile();
+        assert!(TLS_PROFILES.contains(&picked), "{picked}");
     }
 
     /// Every type string the binary registers must be recognised, or a config

@@ -862,6 +862,8 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
         | "pinned-certchain-sha256"
         | "pinned_certchain_sha256"
         | "server-cert-fingerprint-sha256" => s.hpkp = v.trim().to_string(),
+        // `fingerprint` → `tlsProfile` (the reader's TLS-impersonation key).
+        "fingerprint" => s.tls_profile = v.trim().to_string(),
         // SSH: `idle-timeout` → `keepalive` (seconds).
         "idle-timeout" | "idle_timeout" => s.keepalive = v.trim().parse().unwrap_or(0),
         // `ws-path` → `path` (the reader defaults "/" when absent — the
