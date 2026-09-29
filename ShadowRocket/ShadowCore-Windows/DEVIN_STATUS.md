@@ -748,3 +748,17 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   0 fail / 132 ignored (exit 0); `cargo test udp_` — 112 pass / 0 fail.
 - Deferred: Brook-native-UDP independent interop vs a real Brook server
   needs a peer (none in .tools yet — txthinking/brook not vendored).
+
+## SSR UoT ride-over (43ff6b17)
+- `socketWithServer:`'s `Shadowsocks*` prefix covers SSR's `uot!=0` arm
+  → `DLWTcpRelaySocket`; the Rust `Ssr` backend now mirrors it by
+  sharing `uot_channel`/`uot_addr` (pub(crate) in ss.rs): `uot=1/2`
+  dial `sp.[v2.]udp-over-tcp.arpa` through `Ssr::dial` and frame each
+  datagram through `SsUoT`; `dial_udp_over` reuses the same path over a
+  chained transport.
+- Test: `uot_udp_rides_the_ssr_stream` — a loopback peer decrypts the
+  aes-128-cfb handshake, asserts the `sp.udp-over-tcp.arpa` target and a
+  v1 `[0|1.2.3.4|0,53][len][payload]` frame, replies
+  `tagged-src‖len‖payload` through the cipher; the client receives
+  `pong`. `cargo test backend::ssr` — 6 pass / 0 fail / 3 ignored;
+  backend suite 435/0 from the prior run.
