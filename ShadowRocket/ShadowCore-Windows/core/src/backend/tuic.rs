@@ -67,6 +67,9 @@ const V5_FRAG_CAP: usize = 0x47D;
 
 /// `sendHeartbeat` cadence — `startAfter:1e10 interval:1e10` nanoseconds.
 const HEARTBEAT: Duration = Duration::from_secs(10);
+/// `-[DLWTUICSession setupTimer]`'s hopTimer `repeatInterval:` —
+/// 30_000_000_000ns = 30s.
+const HOP_INTERVAL: Duration = Duration::from_secs(30);
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -376,6 +379,11 @@ struct Session {
     /// Juicity: the `[0x03][addr]` bind prefix rides the first write.
     ju_bound: bool,
     last_hb: Instant,
+    /// `setupTimer`'s hopTimer arm: `hasMultiPort` re-picks the remote port
+    /// on a 30s dispatch timer (`hopSocket`); `None` on single-port nodes.
+    hop_at: Option<Instant>,
+    /// The dial spec `retarget` re-resolves on each hop.
+    dial: super::DialAddr,
 }
 
 impl Session {
@@ -442,6 +450,12 @@ impl Session {
             udp_bidi: None,
             ju_bound: false,
             last_hb: Instant::now(),
+            // `setupTimer`: `hasMultiPort` arms a 30s `hopTimer`.
+            hop_at: cfg
+                .dial
+                .has_multi_port()
+                .then(|| Instant::now() + HOP_INTERVAL),
+            dial: cfg.dial.clone(),
         })
     }
 
@@ -450,6 +464,16 @@ impl Session {
     fn pump(&mut self) -> io::Result<()> {
         if self.dead.is_some() {
             return Ok(());
+        }
+        // `hopTimer` (`repeatInterval:30s`): `hopSocket` rebinds the UDP
+        // socket to a re-picked `finalPort`; `createSocket` failure →
+        // `closeWithReason:`.
+        if let Some(at) = self.hop_at {
+            if Instant::now() >= at {
+                let remote = resolve(self.dial.host(), self.dial.port())?;
+                self.q.retarget(remote)?;
+                self.hop_at = Some(Instant::now() + HOP_INTERVAL);
+            }
         }
         if let Err(e) = self.q.pump() {
             // `doReceiveEOF` — a dead UDP socket kills with `receive eof`.

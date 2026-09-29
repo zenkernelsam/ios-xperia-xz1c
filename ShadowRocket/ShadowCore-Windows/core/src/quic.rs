@@ -298,7 +298,11 @@ impl Quic {
                         }
                         Some(DatagramEvent::Response(t)) => {
                             let pkt = self.ep_scratch[..t.size].to_vec();
-                            self.send_wire(&pkt, t.destination);
+                            // `self.remote`, not `t.destination` — the binary's
+                            // dispatch socket is connect()ed, so every wire
+                            // packet goes to the *current* remote (which a hop
+                            // may have just moved).
+                            self.send_wire(&pkt, self.remote);
                         }
                         Some(DatagramEvent::NewConnection(_)) | None => {}
                     }
@@ -396,9 +400,28 @@ impl Quic {
         while let Some(t) = self.conn.poll_transmit(now, 1, &mut self.tx_scratch) {
             let pkt = self.tx_scratch[..t.size].to_vec();
             self.tx_scratch.clear();
-            self.send_wire(&pkt, t.destination);
+            self.send_wire(&pkt, self.remote);
             self.pending_tx = true; // may still have more queued
         }
+    }
+
+    /// `-[DLWHysteriaSession hopSocket]`/`-[DLWTUICSession hopSocket]` —
+    /// swap the UDP socket for a freshly bound one connected to the given
+    /// remote (a re-picked `finalPort`). The new bind means a new local port
+    /// exactly like the binary's socket replacement; the QUIC connection
+    /// itself keeps running — ngtcp2 does not re-validate the peer address
+    /// mid-connection, and the server's mport range accepts it.
+    pub fn retarget(&mut self, remote: SocketAddr) -> io::Result<()> {
+        let sock = UdpSocket::bind(match remote {
+            SocketAddr::V4(_) => "0.0.0.0:0",
+            SocketAddr::V6(_) => "[::]:0",
+        })?;
+        sock.connect(remote)?;
+        sock.set_nonblocking(true)?;
+        self.local_ip = sock.local_addr().ok().map(|a| a.ip());
+        self.sock = sock;
+        self.remote = remote;
+        Ok(())
     }
 
     /// Wait on the socket up to `wait`, then pump. The poll loop's wakeup —
@@ -1034,6 +1057,55 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut tail = Vec::new();
         let _ = s.read_to_end(&mut tail);
         t.join().expect("server");
+    }
+
+    /// `retarget` is `hopSocket`: the UDP socket is replaced (a new local
+    /// port) and handshake retransmits land on the *new* remote.
+    #[test]
+    fn retarget_swaps_socket_and_remote() {
+        let before = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let after = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for s in [&before, &after] {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(Arc::new(roots))
+            .with_no_client_auth();
+        let mut q = Quic::new(
+            before.local_addr().unwrap(),
+            "quic.test",
+            Arc::new(cfg),
+            transport_config(5, ""),
+        )
+        .expect("quic");
+        let mut buf = [0u8; 2048];
+        // The Initial lands on `before` from the first socket's local port.
+        let mut src_before = None;
+        for _ in 0..10 {
+            q.poll_wait(Duration::from_millis(200)).ok();
+            if let Ok((_, src)) = before.recv_from(&mut buf) {
+                src_before = Some(src);
+                break;
+            }
+        }
+        let src_before = src_before.expect("initial never arrived");
+        q.retarget(after.local_addr().unwrap()).expect("retarget");
+        // A retransmit lands on `after` — and the fresh socket means a new
+        // local port (the old socket is still bound during the swap).
+        let mut src_after = None;
+        for _ in 0..20 {
+            q.poll_wait(Duration::from_millis(200)).ok();
+            if let Ok((_, src)) = after.recv_from(&mut buf) {
+                src_after = Some(src);
+                break;
+            }
+        }
+        let src_after = src_after.expect("retransmit never arrived");
+        assert_ne!(src_before.port(), src_after.port(), "same socket reused");
+        // Nothing more lands on the old remote.
+        assert!(before.recv_from(&mut buf).is_err());
     }
 
     /// `set_nonblocking(true)` reports `WouldBlock` instead of parking on the

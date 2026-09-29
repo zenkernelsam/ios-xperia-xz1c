@@ -73,6 +73,10 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+/// `-[DLWHysteriaSession setupTimer]`'s hopTimer `repeatInterval:` —
+/// 30_000_000_000ns = 30s.
+const HOP_INTERVAL: Duration = Duration::from_secs(30);
+
 fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
     // `didLookupWithRemoteAddrress:` failure → `resolve fail`.
     match (host, port).to_socket_addrs() {
@@ -567,6 +571,11 @@ struct Session {
     q: Quic,
     v2: bool,
     dead: Option<String>,
+    /// `setupTimer`'s hopTimer arm: `hasMultiPort` re-picks the remote port
+    /// on a 30s dispatch timer (`hopSocket`); `None` on single-port nodes.
+    hop_at: Option<Instant>,
+    /// The dial spec `retarget` re-resolves on each hop.
+    dial: super::DialAddr,
     /// H3 control streams we opened (v2): `[0x00]`+SETTINGS / `[0x02]` /
     /// `[0x03]` prefixes already sent.
     h3_started: bool,
@@ -644,6 +653,12 @@ impl Session {
             q,
             v2: cfg.v2,
             dead: None,
+            // `setupTimer`: `hasMultiPort` arms a 30s `hopTimer`.
+            hop_at: cfg
+                .dial
+                .has_multi_port()
+                .then(|| Instant::now() + HOP_INTERVAL),
+            dial: cfg.dial.clone(),
             h3_started: false,
             auth_stream: None,
             auth_buf: Vec::new(),
@@ -814,6 +829,16 @@ impl Session {
     fn pump(&mut self) -> io::Result<()> {
         if self.dead.is_some() {
             return Ok(());
+        }
+        // `hopTimer` (`repeatInterval:30s`, fires while byte+208 set — the
+        // session's connected flag): `hopSocket` rebinds the UDP socket to a
+        // re-picked `finalPort`. `createSocket` failure → `closeWithReason`.
+        if let Some(at) = self.hop_at {
+            if Instant::now() >= at {
+                let remote = resolve(self.dial.host(), self.dial.port())?;
+                self.q.retarget(remote)?;
+                self.hop_at = Some(Instant::now() + HOP_INTERVAL);
+            }
         }
         if let Err(e) = self.q.pump() {
             // UDP socket death → `doReceiveEOF` → `receive eof` (the
