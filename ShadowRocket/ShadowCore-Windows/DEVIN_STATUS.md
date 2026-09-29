@@ -706,3 +706,45 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   methods, 337 IDB files: control plane + WG transport + DERP + MagicDNS +
   subnet routes) over `DLWTailscaleTunnel.sharedInstance`; a standalone
   package.
+
+## Native-UDP relay fidelity (HEAD 28b8a72c)
+
+- 91e44a44 `DLWSSRelay` — native ss-udp now uses the standard SOCKS atyp
+  `{1,3,4}` (`encode_addr_parts` / `readAddressWithBuffer:`) on BOTH
+  directions; it had been reusing the v1-UoT remap `{0,1,2}`. Regression
+  tests cover v4/v6/domain heads, the reply strip, and a bad-tag drop.
+  Same commit: `supportsOverUdp`'s Brook arm was inverted — Brook relays
+  native UDP only while `obfs` does NOT start with `ws` (literal
+  `hasPrefix:@"ws"` — `"websocket"` does not match).
+- 28b8a72c `DLWChainRelay`/`DLWUdpRelaySocket` — the chained native-UDP
+  path that was entirely missing:
+  - `UdpRelay` trait (DLWRelayProtocol): per-datagram encrypt/decrypt,
+    nil decrypt = the binary's drop.
+  - `RelayUdp`: connected UDP socket to `server.last` (first supportsMux
+    forward hop else deepest; `supportsPlugin` dials raw `host:port`,
+    else `finalHost:finalPort`), send wraps inner-first with each outer
+    layer toward the previous hop's `finalHost:finalPort`, recv peels
+    outermost-first — the `DLWChainRelay encryptData:` recursion
+    byte-for-byte.
+  - `udp_relay_for` (relayWithServer:): SS → `SsUdpLayer` (wa cipher +
+    std atyp), SSR → `SsrUdpLayer` (+ proto udp_pre/post hooks), Brook →
+    `BrookUdpLayer` — the recovered `+104==8`/`+100==2` EVP arm:
+    `salt12 ‖ AES-256-GCM(key=HKDF-SHA256(ikm=password, salt=salt,
+    info="brook")[..32], nonce=salt, addr‖payload) ‖ tag16` per datagram.
+    Plain Brook UDP previously rode the wrong (association) path.
+  - `Chain` now carries `srv` + `fwd_servers` (the `forwardAllowingMux:`
+    linked tail, including the new `xtls && type==Trojan` nil arm);
+    `hasUdpOverTcp` walks it — first relay-capable-but-not-native hop
+    demotes the flow to UoT; a non-relay hop ends the walk undemoted.
+  - `Chain::dial_udp` runs `socketWithServer:`'s dispatch: SS/SSR head
+    `uot!=0` or Brook `obfs ws*` or `hasUdpOverTcp` → `dial_udp_over`
+    (TcpRelaySocket arm — Brook gained `dial_udp_over` for the chained
+    odd-timestamp association); otherwise the `relayWithServer:` onion.
+- Tests: `chained_native_udp_onion_wraps_inner_first` proves onion order
+  on real wire bytes (B's cipher of `addr(A.finalHost)` ‖ A's cipher of
+  `addr(dest)‖payload`); `has_udp_over_tcp_walks_the_forward_chain`,
+  `forward_nil_matches_the_binary_cut_arms`, updated `ssr::udp_loopback`
+  (non-blocking recv contract). `cargo test backend::` — 435 pass /
+  0 fail / 132 ignored (exit 0); `cargo test udp_` — 112 pass / 0 fail.
+- Deferred: Brook-native-UDP independent interop vs a real Brook server
+  needs a peer (none in .tools yet — txthinking/brook not vendored).
