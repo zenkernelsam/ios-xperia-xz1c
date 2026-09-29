@@ -5,6 +5,7 @@ go 1.27
 require (
 	github.com/SUDOKU-ASCII/sudoku v0.3.8
 	github.com/amnezia-vpn/amneziawg-go v1.0.4
+	github.com/golang/snappy v1.0.0
 	github.com/quic-go/quic-go v0.63.0
 	github.com/xtaci/kcp-go/v5 v5.6.72
 	github.com/xtaci/smux v1.5.57
@@ -16,7 +17,6 @@ require (
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/coder/websocket v1.8.14 // indirect
-	github.com/golang/snappy v1.0.0 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.6 // indirect
 	github.com/klauspost/reedsolomon v1.12.0 // indirect
