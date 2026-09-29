@@ -938,3 +938,21 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   0 fail / 132 ignored (exit 0). Full `cargo test` — 1412 pass, one
   known parallel-load flake (`snell_mux_concurrent_dials…`, green on
   isolated rerun).
+
+## UDP-relay audit round 2 — verified, no deltas
+- `+[DLWRelay relayWithServer:]` dispatches exactly
+  Shadowsocks|Brook → DLWSSRelay, ShadowsocksR → DLWSSRRelay, else nil;
+  the recursion wraps only while `forward.supportsOverUdp` — our
+  `udp_relay_for` + onion loop mirror both.
+- `DLWChainRelay decryptData:` peels forward-first then relay
+  (outermost-first); `writePayload:` is a bare per-datagram
+  `encryptData:host:port:` → `socket.writeData:` with no handshake
+  queuing — `RelayUdp::send`/`recv` already match.
+- `server.last` walks `forward` (= `forwardAllowingMux:0` — a mux-capable
+  node always reports nil forward): first `supportsMux` hop else the
+  deepest link, INCLUSIVE of the terminating hop. `fwd_servers`'s
+  `fwd_end = position(nil-forward) + 1` already includes the terminator;
+  `hasUdpOverTcp` walks the same cut chain — consistent.
+- `lookupHost:port:` order confirmed: `resolvePtrWithDomain:` → literal
+  `addressWithHost:port:` shortcut → `DLWDNSTunnel.lookup:options:`
+  (0x0A plain; 0x1A/0x5A only for dnsRelay/ECH sockets) → ECH arms dead.
