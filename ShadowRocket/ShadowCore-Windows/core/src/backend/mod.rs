@@ -1475,6 +1475,10 @@ pub trait Backend: Send + Sync {
     /// (the binary's UoT/UDP-over members ride `server.backend`'s stream,
     /// which for a ws-chain is the framed transport). Backends opt in via
     /// `udp_over_transport`; the default drops the transport and delegates.
+    /// `hop` is the forward backend: an association whose handshake learns a
+    /// UDP endpoint (the `backendReadData:` `*state == 8` arm) binds it
+    /// through `hop.dial_udp` — the binary's `socketWithServer:` on
+    /// `backend.forward.server` — not a bare socket. `None` binds direct.
     fn dial_udp_over(
         &self,
         _transport: Box<dyn Stream>,
@@ -1482,6 +1486,7 @@ pub trait Backend: Send + Sync {
         port: u16,
         atyp: u8,
         quic_matched: bool,
+        _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
         self.dial_udp(host, port, atyp, quic_matched)
     }
@@ -2454,9 +2459,14 @@ impl Backend for Chain {
                 };
                 if tcp_relay && self.inner.udp_over_transport() {
                     let transport = forward.dial(&self.server_addr.addr())?;
-                    return self
-                        .inner
-                        .dial_udp_over(transport, host, port, atyp, quic_matched);
+                    return self.inner.dial_udp_over(
+                        transport,
+                        host,
+                        port,
+                        atyp,
+                        quic_matched,
+                        Some(&**forward),
+                    );
                 }
                 // `DLWUdpRelaySocket` + `relayWithServer:` — the native
                 // per-datagram onion (SS/SSR/Brook heads).
@@ -2872,6 +2882,7 @@ mod tests {
                 _port: u16,
                 _atyp: u8,
                 _quic_matched: bool,
+                _hop: Option<&dyn Backend>,
             ) -> io::Result<Box<dyn Datagrams>> {
                 self.over_called.store(true, Ordering::Relaxed);
                 Err(io::Error::new(io::ErrorKind::Other, "over-arm reached"))
@@ -2924,6 +2935,129 @@ mod tests {
         );
         assert!(over.load(Ordering::Relaxed), "the over-arm must run");
         assert_eq!(err.to_string(), "over-arm reached");
+    }
+
+    /// `tcpSocket:didReadData:`'s `*state == 8` arm — a chain-headed socks5
+    /// associate's learned bound endpoint is re-dispatched through
+    /// `socketWithServer:` on `backend.forward.server` (the forward hop's own
+    /// `dial_udp`), never a bare socket; each datagram still carries the
+    /// inner `00 00 00 atyp addr port` frame toward the real destination.
+    #[test]
+    fn chained_socks5_udp_binds_via_the_forward_relay() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        // Mock socks5 peer: no-auth method pick, then an associate reply
+        // claiming bound endpoint 127.0.0.1:0x4321.
+        let lst = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let laddr = lst.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = lst.accept().unwrap();
+            let mut head = [0u8; 2];
+            s.read_exact(&mut head).unwrap();
+            assert_eq!(head[0], 5);
+            let mut methods = vec![0u8; head[1] as usize];
+            s.read_exact(&mut methods).unwrap();
+            s.write_all(&[5, 0]).unwrap();
+            let mut req = [0u8; 4];
+            s.read_exact(&mut req).unwrap();
+            assert_eq!(&req[..3], &[5, 3, 0]);
+            let alen = match req[3] {
+                1 => 4,
+                4 => 16,
+                3 => {
+                    let mut l = [0u8; 1];
+                    s.read_exact(&mut l).unwrap();
+                    l[0] as usize
+                }
+                _ => panic!("bad atyp"),
+            };
+            let mut tail = vec![0u8; alen + 2];
+            s.read_exact(&mut tail).unwrap();
+            s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0x43, 0x21]).unwrap();
+            // The association lives as long as the control stream does.
+            let mut sink = [0u8; 64];
+            while s.read(&mut sink).unwrap_or(0) > 0 {}
+        });
+
+        struct SpyUdp {
+            sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl Datagrams for SpyUdp {
+            fn send(&mut self, data: &[u8]) -> io::Result<()> {
+                self.sent.lock().unwrap().push(data.to_vec());
+                Ok(())
+            }
+            fn recv(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+        }
+        struct FwdSpy {
+            laddr: std::net::SocketAddr,
+            learned: Arc<Mutex<Vec<(String, u16, u8)>>>,
+            sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl Backend for FwdSpy {
+            fn name(&self) -> &str {
+                "fwd-spy"
+            }
+            fn dial(&self, _: &str) -> io::Result<Box<dyn Stream>> {
+                let s = std::net::TcpStream::connect(self.laddr)?;
+                Ok(Box::new(crate::io_util::TcpStreamBox(s)))
+            }
+            fn dial_udp(
+                &self,
+                host: &str,
+                port: u16,
+                atyp: u8,
+                _quic_matched: bool,
+            ) -> io::Result<Box<dyn Datagrams>> {
+                self.learned
+                    .lock()
+                    .unwrap()
+                    .push((host.to_string(), port, atyp));
+                Ok(Box::new(SpyUdp {
+                    sent: Arc::clone(&self.sent),
+                }))
+            }
+        }
+
+        let learned = Arc::new(Mutex::new(Vec::new()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut head = srv("Socks5");
+        head.host = "127.0.0.1".into();
+        head.port = laddr.port();
+        head.udp = 1;
+        let inner = crate::backend::socks5::new(&head).expect("socks5 backend");
+        let chain = Chain {
+            inner,
+            forward: Some(Box::new(FwdSpy {
+                laddr,
+                learned: Arc::clone(&learned),
+                sent: Arc::clone(&sent),
+            })),
+            server_addr: DialAddr::empty(),
+            udp_bypasses_forward: false,
+            srv: Some(head),
+            fwd_servers: Vec::new(),
+            depth: 1,
+        };
+        let mut chan = chain.dial_udp("1.2.3.4", 53, 1, false).expect("dial_udp");
+        // The bound endpoint went through the forward hop's own dispatch —
+        // the `socketWithServer:` re-dispatch on `backend.forward.server`.
+        assert_eq!(
+            learned.lock().unwrap().as_slice(),
+            &[("127.0.0.1".to_string(), 0x4321, 1)]
+        );
+        chan.send(b"hi").unwrap();
+        // The nested channel gets the socks5 UDP frame (`00 00 00` + atyp
+        // dest + payload), which the forward cipher wraps toward the learned
+        // endpoint on the wire.
+        assert_eq!(
+            sent.lock().unwrap().as_slice(),
+            &[b"\x00\x00\x00\x01\x01\x02\x03\x04\x005hi".to_vec()]
+        );
     }
 }
 

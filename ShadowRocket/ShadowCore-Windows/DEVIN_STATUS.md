@@ -812,3 +812,32 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   bypass the forward hop — chained UDP carriers for QUIC transports
   remain deferred pending binary evidence on their socketWithServer
   arm.
+
+## Chained associate UDP binds its learned endpoint through the forward relay
+- `DLWTcpRelaySocket` `tcpSocket:didReadData:` `*state == 8` arm confirmed:
+  the backend's handshake answers a `host:port` endpoint, and when
+  `udpRelayForwardServer` is set the socket re-dispatches
+  `socketWithServer:` on `backend.forward.server` — the bound UDP leg
+  rides the forward hop's own relay, not a bare `DLWUdpSocket`. In the
+  nested arm `udpTransportWriteData:` drops to `backend.backend`, so only
+  the inner head wraps each datagram while the nested relay applies the
+  forward cipher.
+- `Backend::dial_udp_over` gains `hop: Option<&dyn Backend>` (the forward
+  backend; `None` = chain-less head binds direct). All 13 impls updated;
+  only socks5/ssocks5 consumes it — its learned bound endpoint now goes
+  through `hop.dial_udp` instead of a raw `UdpSocket::connect`.
+- Bug found by the new test: socks5's `dial_udp`/`dial_udp_over`/
+  `udp_over_transport` sat in an `impl Socks` inherent block — through
+  `&dyn Backend` they were unreachable, so chained and direct socks5 UDP
+  both fell to the default "backend carries no UDP". Methods relocated
+  into `impl Backend for Socks`.
+- `SocksUdp` now carries `chan: Box<dyn Datagrams>`; a `DirectUdp` wrapper
+  provides the unchained arm. Nil-decrypt `Ok(0)` from a nested relay
+  surfaces as `WouldBlock`, not a head-parse error; `poll_socket` and
+  `wants_write` delegate to the channel.
+- Test `chained_socks5_udp_binds_via_the_forward_relay`: real socks5
+  associate over a spy forward pipe → mock returns bound 127.0.0.1:0x4321
+  → asserts the endpoint re-dispatches through `forward.dial_udp` and
+  datagrams leave as `00 00 00 atyp addr port payload` frames on the
+  nested channel. `cargo test backend::` — 439 pass / 0 fail /
+  132 ignored, exit 0.

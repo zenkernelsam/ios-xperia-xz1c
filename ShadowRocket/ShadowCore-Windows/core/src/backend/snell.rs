@@ -593,6 +593,7 @@ impl Snell {
         port: u16,
         atyp: u8,
         quic_matched: bool,
+        _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
         if self.version < 3 {
             return Err(io::Error::new(

@@ -546,29 +546,7 @@ impl Socks {
             None => Ok(io),
         }
     }
-}
 
-impl Backend for Socks {
-    fn name(&self) -> &str {
-        "socks5"
-    }
-
-    fn udp_capable(&self) -> bool {
-        true
-    }
-
-    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
-        self.dial_inner(None, target)
-    }
-
-    /// The chain leg — the greeting/request exchange rides the forward
-    /// hop's pipe (an SSocks5 exit arrives already TLS'd by the wrap).
-    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
-        self.dial_inner(Some(transport), target)
-    }
-}
-
-impl Socks {
     fn dial_inner(
         &self,
         transport: Option<Box<dyn Stream>>,
@@ -600,6 +578,26 @@ impl Socks {
         shake(&mut *s, first, &ctx)?;
         Ok(s)
     }
+}
+
+impl Backend for Socks {
+    fn name(&self) -> &str {
+        "socks5"
+    }
+
+    fn udp_capable(&self) -> bool {
+        true
+    }
+
+    fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(None, target)
+    }
+
+    /// The chain leg — the greeting/request exchange rides the forward
+    /// hop's pipe (an SSocks5 exit arrives already TLS'd by the wrap).
+    fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        self.dial_inner(Some(transport), target)
+    }
 
     /// UDP ASSOCIATE over the control stream, then a connected UDP socket to
     /// the bound address the server answered — the `*a4 == 8` handoff.
@@ -626,21 +624,23 @@ impl Socks {
         // bound = atyp + addr + port, already collected by the parser.
         let (bhost, bport, _, _) =
             decode_addr(&bound).ok_or_else(|| invalid("bad bound address"))?;
-        let udp = UdpSocket::bind(("0.0.0.0", 0))?;
-        udp.connect((bhost.as_str(), bport))?;
-        udp.set_nonblocking(true)?;
         Ok(Box::new(SocksUdp {
             // The association dies with the control socket — keep it open.
             _ctrl: ctrl,
-            udp,
+            chan: Box::new(DirectUdp::connect(&bhost, bport)?),
             addr,
         }))
     }
 
     /// `socketWithServer:`'s `supportsRelay` arm — the UDP-associate
     /// exchange rides the forward hop's pipe (`DLWTcpRelaySocket` → the
-    /// chain socket carries the control session); the relay socket it
-    /// binds still goes to the server-returned address directly.
+    /// chain socket carries the control session). The endpoint the server
+    /// answers is the `backendReadData:` `*state == 8` arm: it re-dispatches
+    /// `socketWithServer:` on `backend.forward.server`, so the bound relay
+    /// runs through the forward hop's own UDP channel (`hop.dial_udp`),
+    /// not a bare socket. `udpTransportWriteData:` drops to
+    /// `backend.backend` in that arm — only the inner socks5 head wraps
+    /// each datagram while the nested relay applies the forward cipher.
     fn dial_udp_over(
         &self,
         transport: Box<dyn Stream>,
@@ -648,6 +648,7 @@ impl Socks {
         port: u16,
         _atyp: u8,
         _quic_matched: bool,
+        hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
         let addr = encode_addr_parts(host, port).map_err(|e| invalid(&e))?;
         let mut ctrl = transport;
@@ -662,14 +663,16 @@ impl Socks {
             !self.user.is_empty() && !self.password.is_empty(),
         );
         let bound = shake(&mut *ctrl, first, &ctx)?;
-        let (bhost, bport, _, _) =
+        let (bhost, bport, batyp, _) =
             decode_addr(&bound).ok_or_else(|| invalid("bad bound address"))?;
-        let udp = UdpSocket::bind(("0.0.0.0", 0))?;
-        udp.connect((bhost.as_str(), bport))?;
-        udp.set_nonblocking(true)?;
+        let chan: Box<dyn Datagrams> = match hop {
+            Some(f) => f.dial_udp(&bhost, bport, batyp, false)?,
+            // `udpRelayForwardServer` nil — a chain-less head binds direct.
+            None => Box::new(DirectUdp::connect(&bhost, bport)?),
+        };
         Ok(Box::new(SocksUdp {
             _ctrl: ctrl,
-            udp,
+            chan,
             addr,
         }))
     }
@@ -681,26 +684,56 @@ impl Socks {
     }
 }
 
+/// A connected `UdpSocket` as a `Datagrams` channel — the binary's bare
+/// `DLWUdpSocket` arm for a learned endpoint when `udpRelayForwardServer`
+/// is nil (the head carries no forward chain).
+struct DirectUdp(UdpSocket);
+
+impl DirectUdp {
+    fn connect(host: &str, port: u16) -> io::Result<Self> {
+        let udp = UdpSocket::bind(("0.0.0.0", 0))?;
+        udp.connect((host, port))?;
+        udp.set_nonblocking(true)?;
+        Ok(DirectUdp(udp))
+    }
+}
+
+impl Datagrams for DirectUdp {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.0.send(data).map(|_| ())
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.recv(buf)
+    }
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        Some(crate::poller::socket(&self.0))
+    }
+}
+
 /// The datagram channel: `00 00 00 atyp addr port payload` per send, replies
 /// strip the same head — literal IPs only, as the original's parser requires.
+/// `chan` is the bound carrier: a direct socket unchained, or the forward
+/// hop's nested relay socket (`socketWithServer:` on `forward.server`).
 struct SocksUdp {
     _ctrl: Box<dyn Stream>,
-    udp: UdpSocket,
+    chan: Box<dyn Datagrams>,
     addr: Vec<u8>,
 }
 
 impl Datagrams for SocksUdp {
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
         let frame = udp_frame(&self.addr, data);
-        match self.udp.send(&frame) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.chan.send(&frame)
     }
 
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut pkt = vec![0u8; buf.len() + 24];
-        let n = self.udp.recv(&mut pkt)?;
+        let n = self.chan.recv(&mut pkt)?;
+        // A nested relay drops nil-decrypts as `Ok(0)` — silence, not a
+        // zero-length frame for the head parser to reject.
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
         pkt.truncate(n);
         // `parseBuffer` datagram head — rsv0/rsv1/frag are checked
         // byte-wise in the binary.
@@ -729,7 +762,11 @@ impl Datagrams for SocksUdp {
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
-        Some(crate::poller::socket(&self.udp))
+        self.chan.poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        self.chan.wants_write()
     }
 }
 

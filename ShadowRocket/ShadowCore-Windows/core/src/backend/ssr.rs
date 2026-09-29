@@ -138,6 +138,7 @@ impl Backend for Ssr {
         port: u16,
         _atyp: u8,
         _quic_matched: bool,
+        _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
         let v2 = self.srv.uot == 2;
         let target = if v2 {

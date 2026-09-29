@@ -563,6 +563,7 @@ impl Backend for Shadowsocks {
         port: u16,
         _atyp: u8,
         _quic_matched: bool,
+        _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
         let (head, addr, v2) = self.uot_parts(host, port)?;
         let io = if self.srv.obfs.is_empty() {

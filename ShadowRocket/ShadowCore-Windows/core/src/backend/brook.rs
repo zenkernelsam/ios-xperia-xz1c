@@ -328,6 +328,7 @@ impl Backend for Brook {
         port: u16,
         _atyp: u8,
         _quic_matched: bool,
+        _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
         let head = head(
             now(),

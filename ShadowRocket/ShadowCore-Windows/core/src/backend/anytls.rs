@@ -770,6 +770,7 @@ impl Backend for AnyTls {
         port: u16,
         _atyp: u8,
         _quic_matched: bool,
+        _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn crate::backend::Datagrams>> {
         let head = encode_addr_parts("sp.v2.udp-over-tcp.arpa", 0)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

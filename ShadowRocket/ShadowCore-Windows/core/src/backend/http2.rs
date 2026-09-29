@@ -300,6 +300,7 @@ impl Backend for Http2 {
         port: u16,
         _atyp: u8,
         _quic_matched: bool,
+        _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn super::Datagrams>> {
         if self.trust_tunnel {
             let session = self.session_over(transport, "_udp2")?;

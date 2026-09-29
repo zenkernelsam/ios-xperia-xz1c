@@ -1019,6 +1019,7 @@ impl Backend for Vmess {
         port: u16,
         _atyp: u8,
         _quic_matched: bool,
+        _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
         let target = format!("{host}:{port}");
         let (head, keys) = vmess::request_header(
@@ -1364,6 +1365,7 @@ impl Backend for Vless {
         port: u16,
         _atyp: u8,
         _quic: bool,
+        _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
         let target = format!("{host}:{port}");
         let xudp = self.srv.udp == 3;

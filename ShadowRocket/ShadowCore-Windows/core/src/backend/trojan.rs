@@ -387,6 +387,7 @@ impl Backend for Trojan {
         port: u16,
         atyp: u8,
         quic: bool,
+        _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
         if self.srv.supports_trojan() {
             // The gost session owns its socket; a transport never applies.
