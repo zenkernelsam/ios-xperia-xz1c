@@ -1286,7 +1286,7 @@ fn broken(msg: &str) -> io::Error {
 
 /// `sessionWithServer:` — TCP connect + (cdn: TLS wrap) + `Session::connect`.
 pub fn connect(srv: &Server, cfg: &Cfg) -> io::Result<Arc<Session>> {
-    let addr = (srv.final_host(), srv.final_port())
+    let addr = (srv.dial_host(), srv.final_port())
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| invalid(format!("{}:{} resolves to nothing", srv.host, srv.port)))?;

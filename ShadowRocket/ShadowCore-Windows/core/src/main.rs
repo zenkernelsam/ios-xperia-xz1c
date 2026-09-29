@@ -167,7 +167,7 @@ fn main() {
         i += 1;
     }
 
-    let cfg = if cfg_path.is_empty() {
+    let mut cfg = if cfg_path.is_empty() {
         config::Config::default()
     } else {
         match config::load(&cfg_path) {
@@ -191,26 +191,36 @@ fn main() {
         }
     };
 
-    let mut srv = cfg.servers.first().cloned().unwrap_or_default();
+    // `resolvePtrWithDomain:` — every relay socket's `lookupHost:port:`
+    // runs the connect host — `finalHost`, `pluginParam["address"]`
+    // included — through the `[Host]` table before DNS when
+    // `use-local-host-item-for-proxy` is set. The table is static after
+    // load, so rewriting each configured node's dial host here reproduces
+    // the per-connect lookup on every hop a chain can name; `finalHost`
+    // itself stays raw for SNI and wrap-header readers.
+    if let Some(rules) = &rule_set {
+        for s in &mut cfg.servers {
+            s.ptr_host = rules.resolve_ptr(&s.final_host()).map(str::to_string);
+        }
+    }
+
+    let srv = cfg.servers.first().cloned().unwrap_or_default();
     // `-[DLWChainServer reload]` — the global chain-proxy upstream every
     // non-mux TCP socket dials through when enabled. A shared instance in
-    // the binary; installed once here before any flow dials.
+    // the binary; installed once here before any flow dials. Its own
+    // connect host takes the same `[Host]` rewrite.
     chain_proxy::install(
         cfg.chain_proxy_enabled,
-        cfg.chain_proxy_address.clone(),
+        rule_set
+            .as_ref()
+            .and_then(|r| r.resolve_ptr(&cfg.chain_proxy_address).map(str::to_string))
+            .unwrap_or_else(|| cfg.chain_proxy_address.clone()),
         cfg.chain_proxy_port,
         cfg.chain_proxy_socks5,
         cfg.chain_proxy_user.clone(),
         cfg.chain_proxy_password.clone(),
     );
-    // `resolvePtrWithDomain:` — every dial path in the original passes the
-    // node's host through the `[Host]` table before DNS when
-    // `use-local-host-item-for-proxy` is set. The table is static after load,
-    // so resolving once here is the same answer a per-dial lookup gives.
     if let Some(rules) = &rule_set {
-        if let Some(host) = rules.resolve_ptr(&srv.host) {
-            srv.host = host.to_string();
-        }
         // `shouldCloseOnChainMissing` — a server whose `chain` resolves to
         // nothing (or to itself) closes at connect when the general switch
         // is set. With the single-backend model the connect surface is the

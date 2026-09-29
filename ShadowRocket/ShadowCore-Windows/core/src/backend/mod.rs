@@ -265,6 +265,13 @@ pub struct Server {
     /// is set.
     #[serde(default)]
     pub encryption: String,
+    /// `resolvePtrWithDomain:`'s rewrite of the connect host — the binary
+    /// runs `finalHost` through the `[Host]` table inside
+    /// `lookupHost:port:` on every connect, including chain hops. Stashed
+    /// at load (the table is static) so `final_host()` keeps the raw
+    /// value SNI and wrap-header consumers read.
+    #[serde(skip)]
+    pub ptr_host: Option<String>,
 }
 
 impl Server {
@@ -356,6 +363,14 @@ impl Server {
         }
     }
 
+    /// The host a socket connect hands to `lookupHost:port:` — `finalHost`
+    /// after `-[DLWRuleManager resolvePtrWithDomain:]`'s `[Host]`-table
+    /// rewrite. Populated per configured node at startup; `None` dials
+    /// `finalHost` verbatim.
+    pub fn dial_host(&self) -> String {
+        self.ptr_host.clone().unwrap_or_else(|| self.final_host())
+    }
+
     /// `-[DLWServer parsePort]` — the range list `finalPort` draws from:
     /// `pluginParam["port"]` when non-empty, else the stored port (whose
     /// NSString form is already int-truncated — `parseProxy` NSNumbers it
@@ -393,7 +408,7 @@ impl Server {
     /// inside the parsed ranges on every dial.
     pub fn dial_addr(&self) -> DialAddr {
         DialAddr {
-            host: self.final_host(),
+            host: self.dial_host(),
             ranges: self.port_ranges(),
         }
     }
@@ -678,6 +693,7 @@ impl Default for Server {
             chain: String::new(),
             mport: String::new(),
             encryption: String::new(),
+            ptr_host: None,
         }
     }
 }
@@ -1576,7 +1592,7 @@ impl RelayUdp {
         if last.supports_plugin() {
             udp.connect((last.host.as_str(), last.port))?;
         } else {
-            udp.connect((last.final_host(), last.final_port()))?;
+            udp.connect((last.dial_host(), last.final_port()))?;
         }
         udp.set_nonblocking(true)?;
         Ok(RelayUdp {
@@ -3601,6 +3617,23 @@ pub(crate) mod chain_tests {
         srv.plugin_param.clear();
         srv.port = 0;
         assert_eq!(srv.final_port(), 0);
+    }
+
+    /// `resolvePtrWithDomain:` inside `lookupHost:port:` — the connect host
+    /// is the `[Host]`-rewritten `finalHost`, so `dial_host` (and
+    /// `dial_addr`, `connect_server`, the UDP relay target) prefers a
+    /// stashed rewrite while `final_host` stays raw for SNI/wrap headers.
+    #[test]
+    fn dial_host_prefers_the_ptr_rewrite() {
+        let mut srv = node("Shadowsocks", 8443);
+        srv.host = "exit.test".into();
+        assert_eq!(srv.dial_host(), "exit.test");
+        srv.plugin_param = r#"{"address":"hop.test"}"#.into();
+        assert_eq!(srv.dial_host(), "hop.test");
+        srv.ptr_host = Some("mapped.test".into());
+        assert_eq!(srv.dial_host(), "mapped.test");
+        assert_eq!(srv.final_host(), "hop.test", "raw form unchanged");
+        assert_eq!(srv.dial_addr().host, "mapped.test");
     }
 
     /// `intValue` — leading whitespace/sign/digits, else 0.

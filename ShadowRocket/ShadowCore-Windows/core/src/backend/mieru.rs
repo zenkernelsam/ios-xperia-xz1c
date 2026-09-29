@@ -1713,7 +1713,7 @@ fn open_over(
         } else {
             "0.0.0.0:0"
         })?;
-        u.connect((srv.final_host(), srv.final_port()))?;
+        u.connect((srv.dial_host(), srv.final_port()))?;
         Io::Udp(u)
     } else {
         let t = crate::chain_proxy::connect_server(srv)?;

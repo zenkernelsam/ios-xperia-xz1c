@@ -661,10 +661,10 @@ impl OcDevice {
     /// Full synchronous bring-up — `connect` → auth loop → CONNECT → state 5.
     fn establish(srv: &Server) -> io::Result<OcDevice> {
         // `finalHost`/`finalPort` — the resolved dial target.
-        let host = if srv.final_host().is_empty() {
+        let host = if srv.dial_host().is_empty() {
             return Err(invalid("openconnect: server.host is empty"));
         } else {
-            srv.final_host()
+            srv.dial_host()
         };
         let port = srv.final_port();
         // `connect:` — `connectToHost:` error → `connect error: %@`.

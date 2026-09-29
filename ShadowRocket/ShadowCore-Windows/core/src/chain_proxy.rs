@@ -118,7 +118,7 @@ pub fn connect_server(srv: &crate::backend::Server) -> io::Result<TcpStream> {
     let exempt = srv.socket_kind(false) != crate::backend::SocketKind::Plain;
     // `backendConnectWithHost:onPort:` — the dial target is
     // `server.finalHost:finalPort`, resolved per connect.
-    let host = srv.final_host();
+    let host = srv.dial_host();
     // `-[DLWTcpRelaySocket connectToHost:port:]` — a `supportsIPOnly`
     // (TrustTunnel) server whose host isn't already an IP literal is
     // resolved through the DNS tunnel before dialing; the IP then enters

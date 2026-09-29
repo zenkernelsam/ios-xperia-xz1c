@@ -808,7 +808,7 @@ impl Session {
                 "gost: route=quic muxes over QUIC, not a socket transport",
             ));
         }
-        let addr = (srv.final_host(), srv.final_port())
+        let addr = (srv.dial_host(), srv.final_port())
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| invalid(format!("{}:{} resolves to nothing", srv.host, srv.port)))?;

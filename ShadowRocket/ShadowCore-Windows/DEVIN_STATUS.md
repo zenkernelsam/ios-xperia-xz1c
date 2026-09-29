@@ -884,3 +884,22 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   header offsets, `localhost` resolves into an IP slot, an unresolvable
   name errors. `cargo test backend::` — 440 pass / 0 fail / 132 ignored,
   exit 0.
+
+## [Host]-table rewrite on every hop's connect host (HEAD pending)
+- `-[DLWRelaySocket lookupHost:port:]` runs `resolvePtrWithDomain:` on the
+  *connect host* — the `finalHost` result, `pluginParam["address"]`
+  included — on every hop a chain names. Ours rewrote only the running
+  node's `srv.host` at startup and BEFORE `finalHost` picked the
+  `address` override: chain hops never saw the table, and a configured
+  `address` bypassed the rewrite in the wrong order.
+- New `Server::ptr_host` (serde-skip runtime field) caches
+  `resolve_ptr(final_host())` per configured server at startup;
+  `Server::dial_host()` prefers it. `dial_addr`, `connect_server`, the
+  RelayUdp/onion socket target, the kcptun/mkcp/quic raw connects
+  (vmess, mieru, cloak, gostmux), openconnect, and the chain-proxy
+  upstream address all consume the PTR'd name. `final_host()` stays raw
+  — SNI, `plugin_tls_peer`, and the `DLWChainRelay` wrap headers read
+  the un-rewritten host exactly like the binary's stored fields.
+- Test `dial_host_prefers_the_ptr_rewrite` covers host → address
+  override → ptr precedence. `cargo test backend::` — 441 pass /
+  0 fail / 132 ignored, exit 0.
