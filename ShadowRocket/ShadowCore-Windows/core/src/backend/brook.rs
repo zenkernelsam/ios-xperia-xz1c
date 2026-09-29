@@ -376,15 +376,23 @@ fn invalid(e: String) -> io::Error {
 /// `DLWSSRelay`, whose `server.settings` selection (`sub_1001A4B20`:
 /// `+104==8`, `+100==2`) lands the per-datagram cipher on the EVP path:
 /// `salt‖AES-256-GCM(key=HKDF-SHA256(ikm=password, salt=salt,
-/// info="brook")[..32], nonce=salt, addr‖payload)‖tag`. Self-contained per
-/// packet — the `sub_10010FBF0` `v6==8` derivation and the `sub_10017B63C`
-/// seal, minus the chunked stream's length records.
+/// info="brook")[..32], nonce=salt, stamp‖addr‖payload)‖tag`. The sealed
+/// plaintext is `DLWSSRelay encryptData:`'s `var7==8` arm — a 4-byte
+/// little-endian odd-forced `time(0)` stamp (the same parity mark as the
+/// stream head) ahead of the address. Self-contained per packet — the
+/// `sub_10010FBF0` `v6==8` derivation and the `sub_10017B63C` seal, minus
+/// the chunked stream's length records.
 pub(crate) struct BrookUdpLayer {
     password: Vec<u8>,
 }
 
 /// `relayWithServer:` — one `BrookUdpLayer` per hop, Brook's own cipher.
+/// `ws*` obfs has no native relay (`supportsOverUdp`); the dispatch demotes
+/// it to `dial_udp_over` before reaching here — mirrored for defense.
 pub(crate) fn udp_layer(srv: &Server) -> Option<Box<dyn super::UdpRelay>> {
+    if srv.obfs.starts_with("ws") {
+        return None;
+    }
     Some(Box::new(BrookUdpLayer {
         password: srv.password.clone().into_bytes(),
     }))
@@ -399,8 +407,10 @@ impl super::UdpRelay for BrookUdpLayer {
         let (_, _, ctor) = crate::cipher::row_by_name(METHOD)
             .ok_or_else(|| invalid(format!("unknown cipher {METHOD}")))?;
         let aead = ctor(&key).map_err(invalid)?;
+        // `encryptData:` `var7==8` — `[time:4LE |1][atyp|addr|port][payload]`.
         let mut pt = encode_addr_parts(host, port).map_err(invalid)?;
         pt.extend_from_slice(data);
+        pt.splice(..0, (now() | 1).to_le_bytes());
         let ct = aead.seal(&salt, &pt).map_err(invalid)?;
         let mut out = Vec::with_capacity(SALT_LEN + ct.len());
         out.extend_from_slice(&salt);
@@ -417,9 +427,14 @@ impl super::UdpRelay for BrookUdpLayer {
         let (_, _, ctor) = crate::cipher::row_by_name(METHOD)?;
         let aead = ctor(&key).ok()?;
         let plain = aead.open(salt, ct).ok()??;
-        // `readAddressWithBuffer:` — strip the reply's embedded address.
-        let (_, _, _, used) = crate::socks::decode_addr(&plain)?;
-        Some(plain[used..].to_vec())
+        // The opener consumes the `time|1` stamp before
+        // `readAddressWithBuffer:` — skip 4 bytes, then strip the reply's
+        // embedded address.
+        if plain.len() <= 4 {
+            return None;
+        }
+        let (_, _, _, used) = crate::socks::decode_addr(&plain[4..])?;
+        Some(plain[4 + used..].to_vec())
     }
 }
 
@@ -509,6 +524,45 @@ mod tests {
             // The address block rides after the 4-byte stamp.
             assert_eq!(&tcp[4..], &[0x01]);
         }
+    }
+
+    /// `DLWSSRelay encryptData:`'s `var7==8` arm — the sealed plaintext leads
+    /// with a 4-byte little-endian odd-forced `time(0)` ahead of the
+    /// standard SOCKS address, and the opener skips it before
+    /// `readAddressWithBuffer:`.
+    #[test]
+    fn udp_layer_stamps_odd_time_before_the_address() {
+        let mut layer = udp_layer(&node("127.0.0.1", 1099)).unwrap();
+        assert!(
+            udp_layer(&{
+                let mut ws = node("127.0.0.1", 1099);
+                ws.obfs = "ws".into();
+                ws
+            })
+            .is_none(),
+            "ws obfs has no native relay"
+        );
+        let wire =
+            crate::backend::UdpRelay::encrypt(layer.as_mut(), b"ping", "1.2.3.4", 53).unwrap();
+        let (salt, ct) = wire.split_at(SALT_LEN);
+        let key =
+            crate::cipher::ss::subkey_sha256(b"shadowcore-brook-psk", salt, b"brook", KEY_LEN)
+                .unwrap();
+        let (_, _, ctor) = crate::cipher::row_by_name(METHOD).unwrap();
+        let plain = ctor(&key).unwrap().open(salt, ct).unwrap().unwrap();
+        let stamp = u32::from_le_bytes(plain[..4].try_into().unwrap());
+        assert_eq!(stamp & 1, 1, "datagram stamp must be odd");
+        assert!((now() | 1).abs_diff(stamp) <= 2, "stamp is now()|1");
+        assert_eq!(
+            &plain[4..11],
+            &[1, 1, 2, 3, 4, 0, 53],
+            "standard SOCKS v4 address"
+        );
+        assert_eq!(&plain[11..], b"ping");
+        assert_eq!(
+            crate::backend::UdpRelay::decrypt(layer.as_mut(), &wire).unwrap(),
+            b"ping"
+        );
     }
 
     /// The registry accepts a well-formed node and refuses the obfs modes that
