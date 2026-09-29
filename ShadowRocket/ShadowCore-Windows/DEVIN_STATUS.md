@@ -784,3 +784,31 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   SIP022's ext-identity-header). Current tree maps 2022-blake3-* names
   to base AEAD + ss-subkey HKDF-SHA1 — wire-incompatible for 2022
   nodes; needs the full SIP022 key schedule + EIH port.
+
+## Chain stream-associate UDP heads ride the forward pipe (75dd6c8d)
+- `socketWithServer:`'s third arm resolved: every supportsRelay head
+  that is not SS/SSR/Brook/WG/Tailscale goes to `DLWTcpRelaySocket` —
+  the backend's own datagram association over `DLWChainSocket`, i.e.
+  `dial_udp_over` on the forward hop's pipe. The inner fallback had
+  silently bypassed the chain for those types.
+- Wired `dial_udp_over` + `udp_over_transport` for the stream-carried
+  forms: http2 + TrustTunnel `_udp2` (`session_over` over the chained
+  transport, uot-gated for plain HTTP2); snell proto>2 (dial13/45/
+  45_with/60/6 all take the `over` transport; the v5 usesUDPTransport
+  QUIC arm keeps its own UDP socket like the binary's); anytls
+  `session_over(Some)` (the sp.v2 arpa association); socks5/ssocks5
+  UDP-associate handshake over the chained control stream (the bound
+  relay socket stays direct UDP); gost/Relay associate handshake over
+  the chained pipe (wraps already applied by the forward link,
+  matching `open_over`'s Some arm); mieru TCP mode `open_over`
+  threads the carrier (proto=udp keeps its own socket —
+  `udp_over_transport` false).
+- Test: `chained_stream_associate_udp_rides_the_forward_pipe` proves
+  the arm with spy backends — forward.dial fires and `dial_udp_over`
+  consumes the pipe; `inner.dial_udp` is never reached. Re-verified at
+  HEAD: `cargo test chained_stream_associate` 1/1 pass and
+  `cargo test backend::` 438 pass / 0 fail / 132 ignored, both exit 0.
+- Deferred: QUIC-native heads (Hysteria/TUIC/Juicity/MASQUE) still
+  bypass the forward hop — chained UDP carriers for QUIC transports
+  remain deferred pending binary evidence on their socketWithServer
+  arm.
