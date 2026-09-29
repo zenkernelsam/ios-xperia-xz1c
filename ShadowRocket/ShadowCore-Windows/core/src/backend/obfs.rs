@@ -83,6 +83,25 @@ pub fn request_wrap(
     httpupgrade: bool,
     payload_len: Option<usize>,
 ) -> Vec<u8> {
+    request_wrap_skip(
+        srv,
+        tls,
+        httpupgrade,
+        payload_len,
+        crate::rules::skip_http_host_port(),
+    )
+}
+
+/// `request_wrap` with the `skipHTTPHostPort` arm made explicit — the
+/// production read is the `[DLWRuleManager shared]` flag; tests pin it
+/// here rather than race on the process singleton.
+fn request_wrap_skip(
+    srv: &Server,
+    tls: bool,
+    httpupgrade: bool,
+    payload_len: Option<usize>,
+    skip_port: bool,
+) -> Vec<u8> {
     // Path: the server's, forced to start with '/', defaulting to '/'.
     let mut path = if srv.path.is_empty() {
         "/".to_string()
@@ -93,15 +112,15 @@ pub fn request_wrap(
     };
     // Host header: randomHost, then the port suffix rules — a host string
     // containing ':' is bracketed verbatim (the binary applies no
-    // is-an-IP check); the port rides unless it is 443 under backend TLS,
-    // or 80 without it (a global skipHTTPHostPort rule the original
-    // consults is not exposed, so it is always false here).
+    // is-an-IP check); the port rides unless the `skip-http-host-port`
+    // rule says no (default true), it is 443 under backend TLS, or 80
+    // without it.
     let mut host = random_host(srv);
     if host.contains(':') {
         host = format!("[{host}]");
     }
     let bare = if tls { srv.port == 443 } else { srv.port == 80 };
-    if !bare {
+    if !bare && !skip_port {
         host = format!("{host}:{}", srv.port);
     }
 
@@ -965,12 +984,14 @@ mod tests {
     }
 
     /// The request line, Host rules, upgrade blocks, UA fallback, and the
-    /// headers dict — the byte shape `httpRequstWrap:host:` emits.
+    /// headers dict — the byte shape `httpRequstWrap:host:` emits. Port
+    /// suffix arms go through `request_wrap_skip` — `skip-http-host-port`
+    /// is a process-global the test cannot pin under parallel load.
     #[test]
     fn request_wrap_has_the_author_shape() {
         let mut s = srv();
         s.port = 443;
-        let got = String::from_utf8(request_wrap(&s, true, false, None)).unwrap();
+        let got = String::from_utf8(request_wrap_skip(&s, true, false, None, false)).unwrap();
         assert!(
             got.starts_with("GET / HTTP/1.1\r\nHost: node.test\r\n"),
             "{got}"
@@ -988,27 +1009,27 @@ mod tests {
         assert!(got.contains("Host: node.test\r\n"), "{got}");
         let mut s2 = srv();
         s2.port = 8443;
-        let got2 = String::from_utf8(request_wrap(&s2, false, false, None)).unwrap();
+        let got2 = String::from_utf8(request_wrap_skip(&s2, false, false, None, false)).unwrap();
         assert!(got2.contains("Host: node.test:8443\r\n"), "{got2}");
         // Port 80 elides too.
         s2.port = 80;
-        let got3 = String::from_utf8(request_wrap(&s2, false, false, None)).unwrap();
+        let got3 = String::from_utf8(request_wrap_skip(&s2, false, false, None, false)).unwrap();
         assert!(got3.contains("Host: node.test\r\n"), "{got3}");
 
         // httpupgrade drops the key/version lines.
-        let got4 = String::from_utf8(request_wrap(&s, true, true, None)).unwrap();
+        let got4 = String::from_utf8(request_wrap_skip(&s, true, true, None, false)).unwrap();
         assert!(got4.ends_with("Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"));
         assert!(!got4.contains("Sec-WebSocket-Key"), "{got4}");
 
         // Content-Length only when a payload rides along.
-        let got5 = String::from_utf8(request_wrap(&s, true, false, Some(42))).unwrap();
+        let got5 = String::from_utf8(request_wrap_skip(&s, true, false, Some(42), false)).unwrap();
         assert!(got5.contains("Content-Length: 42\r\n"), "{got5}");
 
         // Headers dict + custom UA suppression + path + random hosts.
         let mut s3 = srv();
         s3.path = "chat".into();
         s3.obfs_param = r#"{"headers":{"X-A":"1","User-Agent":"mine"}}"#.into();
-        let got6 = String::from_utf8(request_wrap(&s3, true, false, None)).unwrap();
+        let got6 = String::from_utf8(request_wrap_skip(&s3, true, false, None, false)).unwrap();
         assert!(got6.starts_with("GET /chat HTTP/1.1\r\n"), "{got6}");
         assert!(got6.contains("X-A: 1\r\n"), "{got6}");
         assert!(got6.contains("User-Agent: mine\r\n"), "{got6}");
@@ -1016,21 +1037,21 @@ mod tests {
 
         let mut s4 = srv();
         s4.random_hosts = vec!["a.test".into(), "b.test".into()];
-        let got7 = String::from_utf8(request_wrap(&s4, true, false, None)).unwrap();
+        let got7 = String::from_utf8(request_wrap_skip(&s4, true, false, None, false)).unwrap();
         assert!(
             got7.contains("Host: a.test\r\n") || got7.contains("Host: b.test\r\n"),
             "{got7}"
         );
         s4.random_hosts.clear();
         s4.peer = "peer.test".into();
-        let got8 = String::from_utf8(request_wrap(&s4, true, false, None)).unwrap();
+        let got8 = String::from_utf8(request_wrap_skip(&s4, true, false, None, false)).unwrap();
         assert!(got8.contains("Host: peer.test\r\n"), "{got8}");
 
         // TLS on port 80 is not a default-port elision — the binary only
         // drops 443/TLS and 80/plain.
         let mut s5 = srv();
         s5.port = 80;
-        let got9 = String::from_utf8(request_wrap(&s5, true, false, None)).unwrap();
+        let got9 = String::from_utf8(request_wrap_skip(&s5, true, false, None, false)).unwrap();
         assert!(got9.contains("Host: node.test:80\r\n"), "{got9}");
 
         // A host already carrying ':' is bracketed verbatim — the binary
@@ -1038,7 +1059,7 @@ mod tests {
         let mut s6 = srv();
         s6.random_hosts = vec!["cdn.test:8080".into()];
         s6.port = 443;
-        let got10 = String::from_utf8(request_wrap(&s6, true, false, None)).unwrap();
+        let got10 = String::from_utf8(request_wrap_skip(&s6, true, false, None, false)).unwrap();
         assert!(got10.contains("Host: [cdn.test:8080]\r\n"), "{got10}");
 
         // `-[DLWServer upgrade]`'s tail: a Vmess `obfs=http` node with no
@@ -1049,8 +1070,17 @@ mod tests {
         s7.obfs = "http".into();
         s7.port = 8443;
         s7.derive_random_hosts();
-        let got11 = String::from_utf8(request_wrap(&s7, false, false, None)).unwrap();
+        let got11 = String::from_utf8(request_wrap_skip(&s7, false, false, None, false)).unwrap();
         assert!(got11.contains("Host: :8443\r\n"), "{got11}");
+
+        // `parseGeneral`'s default: `skip-http-host-port` absent means true,
+        // so the port suffix is suppressed even on a non-default port —
+        // the binary's `v20 = 1` arm. `false` re-arms it (checked above).
+        let mut s8 = srv();
+        s8.port = 8443;
+        let got12 = String::from_utf8(request_wrap_skip(&s8, false, false, None, true)).unwrap();
+        assert!(got12.contains("Host: node.test\r\n"), "{got12}");
+        assert!(!got12.contains(":8443"), "{got12}");
     }
 
     /// The response verdicts: 101/200 accept at the header terminator with
