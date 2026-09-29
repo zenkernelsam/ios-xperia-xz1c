@@ -704,8 +704,13 @@ impl super::UdpRelay for SsUdpLayer {
 }
 
 /// The `sp.*.udp-over-tcp.arpa` request head, the per-datagram address, and
-/// the v1/v2 flag — shared by `dial_udp` and `dial_udp_over`.
-fn uot_channel(s: Box<dyn Stream>, addr: Vec<u8>, v2: bool) -> io::Result<Box<dyn Datagrams>> {
+/// the v1/v2 flag — shared by `dial_udp` and `dial_udp_over` (and by SSR's
+/// UoT arm: `socketWithServer:`'s `Shadowsocks*` prefix covers both types).
+pub(crate) fn uot_channel(
+    s: Box<dyn Stream>,
+    addr: Vec<u8>,
+    v2: bool,
+) -> io::Result<Box<dyn Datagrams>> {
     Ok(Box::new(SsUoT {
         s,
         v2,
@@ -726,7 +731,7 @@ fn uot_channel(s: Box<dyn Stream>, addr: Vec<u8>, v2: bool) -> io::Result<Box<dy
 /// `sub_1000C1CF4`: the per-datagram address in the v1 UoT frame —
 /// `[tag 0=v4 | 1=v6 | 2=dom][addr | domlen+dom][port:2 BE]`. The
 /// `wa_address_s.var2` numbering (1/4/dom) is remapped, not copied.
-fn uot_addr(host: &str, port: u16) -> Result<Vec<u8>, String> {
+pub(crate) fn uot_addr(host: &str, port: u16) -> Result<Vec<u8>, String> {
     let mut a = Vec::new();
     match host.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => {

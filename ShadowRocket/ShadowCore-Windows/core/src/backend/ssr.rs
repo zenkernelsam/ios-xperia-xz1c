@@ -124,6 +124,32 @@ impl Backend for Ssr {
         true
     }
 
+    fn udp_over_transport(&self) -> bool {
+        true
+    }
+
+    /// `DLWTcpRelaySocket`'s SSR arm — the UoT request rides the forward
+    /// hop's pipe as an ordinary stream (head target =
+    /// `sp.*.udp-over-tcp.arpa`), then per-datagram UoT frames on it.
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let v2 = self.srv.uot == 2;
+        let target = if v2 {
+            "sp.v2.udp-over-tcp.arpa:0"
+        } else {
+            "sp.udp-over-tcp.arpa:0"
+        };
+        let s = self.dial_over(transport, target)?;
+        s.set_nonblocking(true)?;
+        super::ss::uot_channel(s, super::ss::uot_addr(host, port).map_err(invalid)?, v2)
+    }
+
     fn dial_udp(
         &self,
         host: &str,
@@ -131,6 +157,24 @@ impl Backend for Ssr {
         _atyp: u8,
         _quic_matched: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
+        // `socketWithServer:`'s `Shadowsocks*` prefix covers SSR — `uot`
+        // picks `DLWTcpRelaySocket` (UoT frames on the SSR stream stack);
+        // `uot == 0` picks `DLWUdpRelaySocket` + `DLWSSRRelay`.
+        if self.srv.uot != 0 {
+            let v2 = self.srv.uot == 2;
+            let target = if v2 {
+                "sp.v2.udp-over-tcp.arpa:0"
+            } else {
+                "sp.udp-over-tcp.arpa:0"
+            };
+            let s = self.dial(target)?;
+            s.set_nonblocking(true)?;
+            return super::ss::uot_channel(
+                s,
+                super::ss::uot_addr(host, port).map_err(invalid)?,
+                v2,
+            );
+        }
         // `DLWUdpRelaySocket` + `DLWSSRRelay` — the native UDP datagram path.
         let layer =
             udp_layer(&self.srv).ok_or_else(|| invalid("ssr udp relay init failed".into()))?;
@@ -700,6 +744,65 @@ mod tests {
             }
         };
         assert_eq!(&buf[..n], b"pong-udp");
+        h.join().unwrap();
+    }
+
+    /// `uot=1` — `socketWithServer:`'s `Shadowsocks*` arm puts SSR on
+    /// `DLWTcpRelaySocket`: the stream's handshake targets
+    /// `sp.udp-over-tcp.arpa`, then v1 frames carry each datagram.
+    #[test]
+    fn uot_udp_rides_the_ssr_stream() {
+        let lst = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = lst.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            let (mut peer, _) = lst.accept().unwrap();
+            let mut dec = cipher::Decryptor::new("aes-128-cfb", b"test-password").unwrap();
+            // Collect decrypted plaintext until handshake head + one full
+            // v1 frame arrive: `addr(sp.udp-over-tcp.arpa)` then
+            // `[tag|addr|port][len:2BE][payload]`.
+            let mut plain = Vec::new();
+            let mut wire = [0u8; 2048];
+            let want_head = {
+                let mut a = vec![3u8, 20];
+                a.extend_from_slice(b"sp.udp-over-tcp.arpa");
+                a.extend_from_slice(&0u16.to_be_bytes());
+                a
+            };
+            while plain.len() < want_head.len() + 9 {
+                let n = peer.read(&mut wire).unwrap();
+                plain.extend_from_slice(&dec.decrypt(&wire[..n]).unwrap());
+            }
+            assert_eq!(&plain[..want_head.len()], &want_head[..], "uot head target");
+            let rest = &plain[want_head.len()..];
+            // v1 datagram: `[0][1.2.3.4][0,53]` then `len ‖ payload`.
+            assert_eq!(&rest[..7], &[0, 1, 2, 3, 4, 0, 53]);
+            let dl = u16::from_be_bytes([rest[7], rest[8]]) as usize;
+            assert_eq!(&rest[9..9 + dl], b"ping-uot");
+            // Reply: `tagged-source ‖ len:2BE ‖ payload` through the cipher.
+            let mut frame = vec![0u8, 1, 2, 3, 4, 0, 53];
+            frame.extend_from_slice(&(4u16).to_be_bytes());
+            frame.extend_from_slice(b"pong");
+            let mut enc = cipher::Encryptor::new("aes-128-cfb", b"test-password").unwrap();
+            peer.write_all(&enc.encrypt(&frame).unwrap()).unwrap();
+        });
+        let mut sv = srv("127.0.0.1", port);
+        sv.uot = 1;
+        let b = new(&sv).unwrap();
+        let mut dg = b.dial_udp("1.2.3.4", 53, 1, false).unwrap();
+        dg.send(b"ping-uot").unwrap();
+        let mut buf = [0u8; 256];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let n = loop {
+            match dg.recv(&mut buf) {
+                Ok(n) => break n,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "no reply");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("recv: {e}"),
+            }
+        };
+        assert_eq!(&buf[..n], b"pong");
         h.join().unwrap();
     }
 
