@@ -124,12 +124,27 @@ fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
     } else {
         &srv.sni
     };
-    Ok(Box::new(crate::quic::QuicStream::new(
-        remote,
-        sni,
-        Arc::new(cfg),
-        crate::quic::transport_config(srv.keepalive, &srv.proto),
-    )?))
+    // `backendTlsSettings` flag 0x200000 (`obfs=quic`) lifts
+    // `obfsParams.options["header"]` into `DLWQuicScoketObfsHeader` — an
+    // mkcp-obfs head stamped on every datagram. Empty/"none"/unknown all
+    // land `obfs=nil` (`obfsWithName:config:` returns nil); the config
+    // passed to the obfs is always the empty dict — no `domain`.
+    let obfs = serde_json::from_str::<serde_json::Value>(&srv.obfs_param)
+        .ok()
+        .and_then(|v| {
+            v.get("options")?
+                .get("header")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .filter(|h| !h.is_empty() && h != "none")
+        .and_then(|h| mkcp::Obfs::new(&h, None));
+    let transport = crate::quic::transport_config(srv.keepalive, &srv.proto);
+    let cfg = Arc::new(cfg);
+    Ok(Box::new(match obfs {
+        Some(o) => crate::quic::QuicStream::new_obfs(remote, sni, cfg, transport, Box::new(o))?,
+        None => crate::quic::QuicStream::new(remote, sni, cfg, transport)?,
+    }))
 }
 
 /// `obfs=mkcp` — `DLWV2raySession`'s `kcp` arm: a `DLWMkcpConnection` is the

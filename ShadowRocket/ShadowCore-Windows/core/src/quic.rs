@@ -748,6 +748,30 @@ impl QuicStream {
             })),
         })
     }
+
+    /// `new` with `DLWQuicScoketObfsHeader` armed — the mkcp-obfs head is
+    /// stamped before the first transmit, covering even the Initial.
+    pub fn new_obfs(
+        remote: SocketAddr,
+        sni: &str,
+        tls: Arc<rustls::ClientConfig>,
+        transport: Arc<TransportConfig>,
+        obfs: Box<dyn DatagramObfs>,
+    ) -> io::Result<QuicStream> {
+        let mut q = Quic::new_obfs(remote, sni, tls, transport, obfs)?;
+        q.wait_connected(HANDSHAKE_TIMEOUT)?;
+        let id = q
+            .open_bidi()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "quic: no bidi stream"))?;
+        Ok(QuicStream {
+            inner: Arc::new(Mutex::new(StreamInner {
+                q,
+                id,
+                fin: false,
+                nb: false,
+            })),
+        })
+    }
 }
 
 /// One pump-and-op round; `nb == false` polls the socket and retries until the

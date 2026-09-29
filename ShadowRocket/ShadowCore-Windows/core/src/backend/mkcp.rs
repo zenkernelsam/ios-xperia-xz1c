@@ -440,8 +440,10 @@ impl Crypt {
 // ── DLWMkcpObfs ─────────────────────────────────────────────────────────────
 
 /// The prepend-on-send obfuscation header. `size` bytes are stripped on
-/// receive before `open`.
-enum Obfs {
+/// receive before `open`. `pub(crate)` because `DLWQuicSocket` arms the
+/// same obfs on `obfs=quic` (`obfsParams.options.header` →
+/// `DLWQuicScoketObfsHeader`).
+pub(crate) enum Obfs {
     /// `A1 08 | (++sn) BE | 00 20 13 18 | 30 22 | 30` — the two u16 LE store
     /// constants produce those exact bytes.
     Wechat {
@@ -468,7 +470,8 @@ enum Obfs {
 
 impl Obfs {
     /// `+[DLWMkcpObfs obfsWithName:config:]` — `domain` is `options["domain"]`.
-    fn new(name: &str, domain: Option<&str>) -> Option<Obfs> {
+    /// The QUIC arm passes `__NSDictionary0__`, so callers there hand `None`.
+    pub(crate) fn new(name: &str, domain: Option<&str>) -> Option<Obfs> {
         Some(match name {
             "wechat-video" => Obfs::Wechat { sn: rand_u32() },
             "srtp" => Obfs::Srtp {
@@ -506,7 +509,7 @@ impl Obfs {
         })
     }
 
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         match self {
             Obfs::Wechat { .. } | Obfs::Dtls { .. } => 13,
             Obfs::Wireguard | Obfs::Utp { .. } | Obfs::Srtp { .. } => 4,
@@ -516,7 +519,7 @@ impl Obfs {
 
     /// `serialize:` — the bytes prepended to the datagram (with the
     /// incrementing fields advanced as the binary does).
-    fn header(&mut self) -> Vec<u8> {
+    pub(crate) fn header(&mut self) -> Vec<u8> {
         match self {
             Obfs::Wechat { sn } => {
                 *sn = sn.wrapping_add(1);
@@ -555,6 +558,26 @@ impl Obfs {
             }
             Obfs::Dns { rr } => rr.clone(),
         }
+    }
+}
+
+/// `DLWQuicSocket`'s obfs arm — `writeVecs:` stamps the `size`-byte head
+/// into the reserved room before `sendmsg` (`serializeBytes:` in place ==
+/// a prepend of `serialize:`'s bytes), and `doReadData` feeds ngtcp2
+/// `buf[size..]` — a datagram not *larger* than the head is skipped.
+impl crate::quic::DatagramObfs for Obfs {
+    fn wrap(&mut self, pkt: &mut Vec<u8>) {
+        let h = self.header();
+        pkt.splice(..0, h);
+    }
+
+    fn unwrap(&mut self, pkt: &mut Vec<u8>) -> bool {
+        let size = self.size();
+        if pkt.len() <= size {
+            return false;
+        }
+        pkt.drain(..size);
+        true
     }
 }
 
@@ -2199,6 +2222,31 @@ mod tests {
         } else {
             panic!("not dns");
         }
+    }
+
+    /// The `DLWQuicSocket` arm — `serializeBytes:` stamps the head into
+    /// the reserved room (a prepend), `doReadData` feeds ngtcp2
+    /// `buf[size..]` and silently skips datagrams not larger than it.
+    #[test]
+    fn quic_datagram_obfs_prepends_and_strips() {
+        use crate::quic::DatagramObfs;
+        let mut o = Obfs::new("srtp", None).unwrap();
+        let mut pkt = b"QUICPKT".to_vec();
+        o.wrap(&mut pkt);
+        assert_eq!(pkt.len(), 7 + 4);
+        assert_eq!(&pkt[..2], &[0xB5, 0xE8]);
+        assert_eq!(&pkt[4..], b"QUICPKT");
+        // A second packet carries the incremented counter.
+        let mut pkt2 = b"X".to_vec();
+        o.wrap(&mut pkt2);
+        assert_ne!(&pkt[2..4], &pkt2[2..4]);
+        // unwrap strips exactly `size`, and drops a head-sized datagram.
+        assert!(o.unwrap(&mut pkt));
+        assert_eq!(pkt, b"QUICPKT");
+        assert!(!o.unwrap(&mut vec![0u8; 4]));
+        assert!(!o.unwrap(&mut vec![0u8; 3]));
+        // Unknown names → nil obfs, like `obfsWithName:config:`.
+        assert!(Obfs::new("bogus", None).is_none());
     }
 
     /// `initWithJSON:` — clamps and defaults exactly as decoded.
