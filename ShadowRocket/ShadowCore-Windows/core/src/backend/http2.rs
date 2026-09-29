@@ -289,6 +289,58 @@ impl Backend for Http2 {
             packets: VecDeque::new(),
         }))
     }
+
+    /// `socketWithServer:`'s `supportsRelay` arm — `uot` or TrustTunnel is
+    /// `DLWTcpRelaySocket`: the CONNECT association rides the forward hop's
+    /// pipe instead of the node's own transport.
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn super::Datagrams>> {
+        if self.trust_tunnel {
+            let session = self.session_over(transport, "_udp2")?;
+            session.set_nonblocking(true)?;
+            return Ok(Box::new(TtUdp {
+                s: Arc::new(Mutex::new(session)),
+                addr: tt_addr(host, port)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                buf: Vec::new(),
+                packets: VecDeque::new(),
+            }));
+        }
+        let v2 = self.srv.uot == 2;
+        let magic = if v2 {
+            "sp.v2.udp-over-tcp.arpa"
+        } else {
+            "sp.udp-over-tcp.arpa"
+        };
+        let session = self.session_over(transport, &format!("{magic}:0"))?;
+        session.set_nonblocking(true)?;
+        Ok(Box::new(H2Udp {
+            s: Arc::new(Mutex::new(session)),
+            v2,
+            addr: uot_addr(host, port)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            request_sent: false,
+            state: if v2 { 0 } else { 3 },
+            chunk_len: 0,
+            chunk_off: 0,
+            addr_skip: 0,
+            chunk: Vec::new(),
+            packets: VecDeque::new(),
+        }))
+    }
+
+    /// `supportsRelay` for an HTTP2 head is `uot != 0`; TrustTunnel qualifies
+    /// through `udp && supportsUdp` — both build their association over the
+    /// chained transport.
+    fn udp_over_transport(&self) -> bool {
+        self.trust_tunnel || self.srv.uot != 0
+    }
 }
 
 /// The CONNECT stream as a `Stream`: all state lives in the shared

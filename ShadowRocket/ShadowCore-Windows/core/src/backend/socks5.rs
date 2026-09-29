@@ -636,6 +636,49 @@ impl Socks {
             addr,
         }))
     }
+
+    /// `socketWithServer:`'s `supportsRelay` arm — the UDP-associate
+    /// exchange rides the forward hop's pipe (`DLWTcpRelaySocket` → the
+    /// chain socket carries the control session); the relay socket it
+    /// binds still goes to the server-returned address directly.
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let addr = encode_addr_parts(host, port).map_err(|e| invalid(&e))?;
+        let mut ctrl = transport;
+        let ctx = Ctx {
+            user: self.user.clone(),
+            password: self.password.clone(),
+            addr: addr.clone(),
+            assoc: true,
+        };
+        let first = greeting(
+            &self.method,
+            !self.user.is_empty() && !self.password.is_empty(),
+        );
+        let bound = shake(&mut *ctrl, first, &ctx)?;
+        let (bhost, bport, _, _) =
+            decode_addr(&bound).ok_or_else(|| invalid("bad bound address"))?;
+        let udp = UdpSocket::bind(("0.0.0.0", 0))?;
+        udp.connect((bhost.as_str(), bport))?;
+        udp.set_nonblocking(true)?;
+        Ok(Box::new(SocksUdp {
+            _ctrl: ctrl,
+            udp,
+            addr,
+        }))
+    }
+
+    /// `udp && supportsUdp` — Socks5's datagram channel is always the
+    /// associate exchange over its control stream.
+    fn udp_over_transport(&self) -> bool {
+        true
+    }
 }
 
 /// The datagram channel: `00 00 00 atyp addr port payload` per send, replies

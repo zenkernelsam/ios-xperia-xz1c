@@ -579,6 +579,106 @@ impl Snell {
             }))
         }
     }
+
+    /// `socketWithServer:`'s `supportsRelay` arm — `udp && supportsUdp` is
+    /// `DLWTcpRelaySocket`: the association handshake rides the forward
+    /// hop's pipe (`over` threads into every dial variant). The v5
+    /// `usesUDPTransport` arm stays on its own UDP socket — a chained TCP
+    /// pipe cannot carry its QUIC datagrams, matching the binary where that
+    /// channel bypasses the chain too.
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        atyp: u8,
+        quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        if self.version < 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "snell udp needs version >= 3",
+            ));
+        }
+        if quic_matched
+            && self.udp_mode == 2
+            && self.version == 5
+            && !self.mux
+            && matches!(self.srv.obfs.as_str(), "" | "none")
+        {
+            return Ok(Box::new(SnellQuicUdp::connect(
+                self.dial.host(),
+                self.dial.port(),
+                &self.psk,
+                host,
+                port,
+            )?));
+        }
+        let addr = snell::udp_addr(host, port, atyp)?;
+        let head = snell::handshake_udp();
+        let over = Some(transport);
+        if self.version <= 3 {
+            let inner = self.dial13(&head, over)?;
+            Ok(Box::new(Snell13Udp {
+                inner,
+                addr,
+                pending: std::collections::VecDeque::new(),
+            }))
+        } else if self.version == 6 {
+            match self.v6mode {
+                0 | 1 => {
+                    let s = if self.v6mode == 0 {
+                        self.dial60(&head, over)?
+                    } else {
+                        self.dial45_with(
+                            &head,
+                            snell::RecSealer::V45(snell::V45Sealer::client_unpadded(
+                                self.psk.as_bytes(),
+                            )?),
+                            snell::RecOpener::V45(snell::V45Opener::client(self.psk.as_bytes())),
+                            over,
+                        )?
+                    };
+                    s.tcp.lock().expect("transport").set_nonblocking(true)?;
+                    Ok(Box::new(Snell45Udp {
+                        tcp: s.tcp,
+                        w: s.w,
+                        r: s.r,
+                        addr,
+                        status_seen: false,
+                    }))
+                }
+                _ => {
+                    let s = self.dial6(&head, over)?;
+                    s.tcp.lock().expect("transport").set_nonblocking(true)?;
+                    Ok(Box::new(Snell6Udp {
+                        tcp: s.tcp,
+                        w: Arc::clone(&s.w),
+                        r: Arc::clone(&s.r),
+                        addr,
+                        status_seen: false,
+                    }))
+                }
+            }
+        } else {
+            let s = self.dial45(&head, over)?;
+            s.tcp.lock().expect("transport").set_nonblocking(true)?;
+            Ok(Box::new(Snell45Udp {
+                tcp: s.tcp,
+                w: s.w,
+                r: s.r,
+                addr,
+                status_seen: false,
+            }))
+        }
+    }
+
+    /// `supportsRelay` for a Snell head is `udp && supportsUdp` —
+    /// `supportsUdp` is version-gated to `proto > 2`, the same floor
+    /// `dial_udp` enforces.
+    fn udp_over_transport(&self) -> bool {
+        self.version >= 3
+    }
 }
 
 /// v1–3 stream: the status byte on top of a Shadowsocks stream. Reads are

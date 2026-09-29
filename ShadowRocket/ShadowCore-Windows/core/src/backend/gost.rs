@@ -367,6 +367,36 @@ impl Gost {
             out: VecDeque::new(),
         }))
     }
+
+    /// `socketWithServer:`'s `supportsRelay` arm — the datagram handshake
+    /// rides the forward hop's pipe, which already carries the wrap exactly
+    /// like `open_over`'s `Some` arm.
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let addr = encode_addr_parts(host, port)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut io = transport;
+        io.write_all(&handshake(&self.srv, &addr, true))?;
+        io.set_nonblocking(true)?;
+        Ok(Box::new(GostUdp {
+            tcp: io,
+            buf: Vec::new(),
+            ready: false,
+            out: VecDeque::new(),
+        }))
+    }
+
+    /// `udp && supportsUdp` — gost's datagram channel is always the
+    /// TCP-carried associate handshake.
+    fn udp_over_transport(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

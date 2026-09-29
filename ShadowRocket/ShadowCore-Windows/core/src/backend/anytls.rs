@@ -758,6 +758,40 @@ impl Backend for AnyTls {
             packets: VecDeque::new(),
         }))
     }
+
+    /// `socketWithServer:`'s `supportsRelay` arm — AnyTLS's datagram channel
+    /// is always the `sp.v2` stream association, so a chained head is
+    /// `DLWTcpRelaySocket`: the session opens over the forward hop's pipe
+    /// exactly like `dial_over`.
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn crate::backend::Datagrams>> {
+        let head = encode_addr_parts("sp.v2.udp-over-tcp.arpa", 0)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let dest = encode_addr_parts(host, port)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let s = self.session_over(Some(transport))?;
+        s.set_nonblocking(true)?;
+        Ok(Box::new(AnyTlsUdp {
+            core: Arc::new(Mutex::new(Session::new(s, head))),
+            dest,
+            sent_first: false,
+            plen: 0,
+            stream: Vec::new(),
+            packets: VecDeque::new(),
+        }))
+    }
+
+    /// `udp && supportsUdp` — AnyTLS has no native-UDP relay form; its only
+    /// datagram channel is the stream association.
+    fn udp_over_transport(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

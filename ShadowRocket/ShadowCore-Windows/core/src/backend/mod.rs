@@ -2833,6 +2833,98 @@ mod tests {
         assert_eq!((dh.as_str(), dp), ("1.2.3.4", 53));
         assert_eq!(&pa[dused..], b"payload!");
     }
+
+    /// `socketWithServer:`'s third arm — a `supportsRelay` head that is not
+    /// SS/SSR/Brook/WG is `DLWTcpRelaySocket`: the backend's association
+    /// rides the forward hop's pipe (`forward.dial` → `dial_udp_over`),
+    /// never its own `dial_udp`.
+    #[test]
+    fn chained_stream_associate_udp_rides_the_forward_pipe() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct InnerSpy {
+            over_called: Arc<AtomicBool>,
+        }
+        impl Backend for InnerSpy {
+            fn name(&self) -> &str {
+                "inner-spy"
+            }
+            fn dial(&self, _: &str) -> io::Result<Box<dyn Stream>> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn dial_udp(
+                &self,
+                _host: &str,
+                _port: u16,
+                _atyp: u8,
+                _quic_matched: bool,
+            ) -> io::Result<Box<dyn Datagrams>> {
+                Err(io::Error::new(io::ErrorKind::Other, "native path taken"))
+            }
+            fn udp_over_transport(&self) -> bool {
+                true
+            }
+            fn dial_udp_over(
+                &self,
+                _transport: Box<dyn Stream>,
+                _host: &str,
+                _port: u16,
+                _atyp: u8,
+                _quic_matched: bool,
+            ) -> io::Result<Box<dyn Datagrams>> {
+                self.over_called.store(true, Ordering::Relaxed);
+                Err(io::Error::new(io::ErrorKind::Other, "over-arm reached"))
+            }
+        }
+        struct FwdSpy {
+            dialed: Arc<AtomicBool>,
+            pipe: std::net::TcpStream,
+        }
+        impl Backend for FwdSpy {
+            fn name(&self) -> &str {
+                "fwd-spy"
+            }
+            fn dial(&self, _: &str) -> io::Result<Box<dyn Stream>> {
+                self.dialed.store(true, Ordering::Relaxed);
+                Ok(Box::new(crate::io_util::TcpStreamBox(
+                    self.pipe.try_clone()?,
+                )))
+            }
+        }
+        let over = Arc::new(AtomicBool::new(false));
+        let dialed = Arc::new(AtomicBool::new(false));
+        let mut head = srv("AnyTLS");
+        head.udp = 1;
+        let lst = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let laddr = lst.local_addr().unwrap();
+        let pipe = std::net::TcpStream::connect(laddr).unwrap();
+        std::mem::drop(lst.accept());
+        let chain = Chain {
+            inner: Box::new(InnerSpy {
+                over_called: Arc::clone(&over),
+            }),
+            forward: Some(Box::new(FwdSpy {
+                dialed: Arc::clone(&dialed),
+                pipe,
+            })),
+            server_addr: DialAddr::empty(),
+            udp_bypasses_forward: false,
+            srv: Some(head),
+            fwd_servers: Vec::new(),
+            depth: 1,
+        };
+        let err = match chain.dial_udp("1.2.3.4", 53, 1, false) {
+            Ok(_) => panic!("dial_udp must take the over arm"),
+            Err(e) => e,
+        };
+        assert!(
+            dialed.load(Ordering::Relaxed),
+            "forward pipe must be dialed"
+        );
+        assert!(over.load(Ordering::Relaxed), "the over-arm must run");
+        assert_eq!(err.to_string(), "over-arm reached");
+    }
 }
 
 /// `DLWChainBackend` legs over real loopback transports — the forward hop's

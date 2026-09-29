@@ -1684,6 +1684,17 @@ fn handshake(inner: &mut Inner, deadline: Instant) -> io::Result<()> {
 }
 
 fn open(srv: &Server, target_addr: &[u8], datagram: bool) -> io::Result<Inner> {
+    open_over(srv, None, target_addr, datagram)
+}
+
+/// `open` parameterised on the carrier: a chained exit's pipe arrives
+/// through `over`, the same seam `dial_over` uses for stream flows.
+fn open_over(
+    srv: &Server,
+    over: Option<Box<dyn Stream>>,
+    target_addr: &[u8],
+    datagram: bool,
+) -> io::Result<Inner> {
     // `[server.proto isEqualToString:@"udp"]` — exact match in the binary.
     let udp = srv.proto == "udp";
     let mut sess = Session::new(srv, udp, datagram);
@@ -1694,7 +1705,9 @@ fn open(srv: &Server, target_addr: &[u8], datagram: bool) -> io::Result<Inner> {
         .as_ref()
         .map(|p| (p.tcp_frag_enable, p.tcp_frag_max_sleep_ms))
         .unwrap_or((false, 0));
-    let io = if udp {
+    let io = if let Some(t) = over {
+        Io::Tcp(t)
+    } else if udp {
         let u = UdpSocket::bind(if srv.host.contains(':') {
             "[::]:0"
         } else {
@@ -1956,6 +1969,31 @@ impl Backend for Mieru {
         Ok(Box::new(MieruUdp {
             inner: Arc::new(Mutex::new(inner)),
         }))
+    }
+
+    /// `socketWithServer:`'s `supportsRelay` arm — a TCP-mode mieru's
+    /// datagram session rides the forward hop's pipe (`DLWTcpRelaySocket`).
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let addr = encode_addr_parts(host, port)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut inner = open_over(&self.srv, Some(transport), &addr, true)?;
+        inner.sess.dest_addr = addr;
+        Ok(Box::new(MieruUdp {
+            inner: Arc::new(Mutex::new(inner)),
+        }))
+    }
+
+    /// `udp && supportsUdp` — only the TCP transport can ride a chained
+    /// stream; `proto=udp` keeps its own UDP socket.
+    fn udp_over_transport(&self) -> bool {
+        self.srv.proto != "udp"
     }
 }
 
