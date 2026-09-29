@@ -872,3 +872,15 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   machinery (mux-over-forward, still deferred); our QUIC-native
   `dial_udp` bypass stands as the closest sane behavior and is now
   documented against the binary rather than an open question.
+
+## TrustTunnel UDP resolves names before the datagram (supportsIPOnly)
+- `-[DLWServer supportsIPOnly]` is TrustTunnel-only; `connectToHost:port:`
+  resolves a non-IP destination through `DLWDNSTunnel.lookup` before
+  connecting, so the `_udp2` datagram always carries a literal IP. Our
+  `tt_addr` previously rejected names outright — a TrustTunnel UDP flow
+  to a domain died at dial. `tt_target` now resolves via the system
+  resolver (both `dial_udp` and `dial_udp_over` paths).
+- Test `tt_target_resolves_names_to_ips`: v4/v6 literals land at their
+  header offsets, `localhost` resolves into an IP slot, an unresolvable
+  name errors. `cargo test backend::` — 440 pass / 0 fail / 132 ignored,
+  exit 0.

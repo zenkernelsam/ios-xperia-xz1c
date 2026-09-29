@@ -261,8 +261,7 @@ impl Backend for Http2 {
             session.set_nonblocking(true)?;
             return Ok(Box::new(TtUdp {
                 s: Arc::new(Mutex::new(session)),
-                addr: tt_addr(host, port)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                addr: tt_target(host, port)?,
                 buf: Vec::new(),
                 packets: VecDeque::new(),
             }));
@@ -307,8 +306,7 @@ impl Backend for Http2 {
             session.set_nonblocking(true)?;
             return Ok(Box::new(TtUdp {
                 s: Arc::new(Mutex::new(session)),
-                addr: tt_addr(host, port)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                addr: tt_target(host, port)?,
                 buf: Vec::new(),
                 packets: VecDeque::new(),
             }));
@@ -576,6 +574,25 @@ fn tt_addr(host: &str, port: u16) -> Result<[u8; 37], String> {
     Ok(h)
 }
 
+/// `connectToHost:port:`'s `supportsIPOnly` arm — TrustTunnel is the only
+/// `supportsIPOnly` type, so a non-IP UDP destination is resolved through
+/// `DLWDNSTunnel.lookup` before the relay connects: the `_udp2` datagram
+/// always carries a literal IP, never a name.
+fn tt_target(host: &str, port: u16) -> io::Result<[u8; 37]> {
+    use std::net::ToSocketAddrs;
+    match host.parse::<std::net::IpAddr>() {
+        Ok(_) => tt_addr(host, port),
+        Err(_) => {
+            let ip = (host, 0)
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| invalid("trusttunnel resolve produced nothing"))?;
+            tt_addr(&ip.ip().to_string(), port)
+        }
+    }
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
 impl super::Datagrams for TtUdp {
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
         let mut out = Vec::with_capacity(data.len() + 41);
@@ -663,6 +680,26 @@ mod tests {
         assert_eq!(proxy_auth("u", "p"), Some("Basic dTpw".to_string()));
         assert_eq!(proxy_auth("", "p"), None);
         assert_eq!(proxy_auth("u", ""), None);
+    }
+
+    /// `supportsIPOnly` arm — a TrustTunnel UDP flow resolves a domain
+    /// destination to a literal IP before the `_udp2` datagram is built.
+    #[test]
+    fn tt_target_resolves_names_to_ips() {
+        // Literal IPs pass through untouched at their offsets.
+        let v4 = tt_target("8.8.8.8", 53).unwrap();
+        assert_eq!(&v4[30..34], &[8, 8, 8, 8]);
+        assert_eq!(&v4[34..36], &53u16.to_be_bytes());
+        let v6 = tt_target("::1", 53).unwrap();
+        assert_eq!(&v6[18..34], &[0; 15].iter().chain([1].iter()).copied().collect::<Vec<u8>>()[..]);
+        // A name resolves and lands in an IP slot — never the raw name.
+        let named = tt_target("localhost", 53).unwrap();
+        let v4 = &named[30..34] != &[0; 4];
+        let v6 = &named[18..34] != &[0; 16];
+        assert!(v4 || v6, "localhost must resolve to a literal IP");
+        assert_eq!(&named[34..36], &53u16.to_be_bytes());
+        // An unresolvable name surfaces as an error, not a zero address.
+        assert!(tt_target("nonexistent.invalid.", 53).is_err());
     }
 
     /// The CONNECT HEADERS block decodes to exactly the binary's field set
