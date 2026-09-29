@@ -41,6 +41,7 @@ pub mod ws;
 
 use crate::io_util::Stream;
 use std::io;
+use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 
 /// Outbound node description (subset of DLWServer).
@@ -1514,6 +1515,121 @@ pub trait Datagrams: Send {
     }
 }
 
+/// `DLWRelayProtocol` — one hop's per-datagram cipher layer for the native
+/// UDP relay socket (`+[DLWRelay relayWithServer:]`). A standalone node's
+/// channel has a single layer; a chained flow stacks one per
+/// `supportsOverUdp` forward hop, onion-style.
+pub trait UdpRelay: Send {
+    /// `encryptData:host:port:` — `cipher(addr(host,port) ‖ data)`.
+    fn encrypt(&mut self, data: &[u8], host: &str, port: u16) -> io::Result<Vec<u8>>;
+    /// `decryptData:host:port:` — `cipher_open` then strip the embedded
+    /// address block (the `host`/`port` outs are unused by the socket).
+    /// `None` is the binary's nil return — the socket drops the datagram.
+    fn decrypt(&mut self, data: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// `+[DLWRelay relayWithServer:]` — the per-datagram relay layer a node
+/// contributes to `DLWUdpRelaySocket`. The binary maps Shadowsocks,
+/// ShadowsocksR and Brook here; anything else yields `nil` (the socket then
+/// behaves as a plain NAT to `server.last`, but `socketWithServer:` never
+/// sends non-relay heads down this arm).
+pub fn udp_relay_for(srv: &Server) -> Option<Box<dyn UdpRelay>> {
+    match srv.kind.as_str() {
+        "Shadowsocks" => ss::udp_layer(srv),
+        "ShadowsocksR" => ssr::udp_layer(srv),
+        "Brook" => brook::udp_layer(srv),
+        _ => None,
+    }
+}
+
+/// `DLWUdpRelaySocket` — a connected UDP socket plus the `DLWRelayProtocol`
+/// onion. `layers[0]` is the node's own relay and wraps toward the client's
+/// destination; `layers[i]` for `i >= 1` is forward hop `i`'s relay and
+/// wraps toward hop `i-1`'s `finalHost:finalPort` — exactly the
+/// `DLWChainRelay` recursion `forward.encrypt(relay.encrypt(d, dst), prevSrv)`.
+/// Replies peel outermost-first.
+pub struct RelayUdp {
+    udp: UdpSocket,
+    layers: Vec<Box<dyn UdpRelay>>,
+    dest: (String, u16),
+    /// `wrap_srvs[i]` is the server layer `i + 1` encrypts toward — hop `i`'s
+    /// `finalHost:finalPort`, re-picked per datagram like `-[DLWServer finalPort]`.
+    wrap_srvs: Vec<Server>,
+}
+
+impl RelayUdp {
+    /// `-[DLWUdpRelaySocket initWithServer:socketId:transport:delegate:queue:]`
+    /// — connect to `last`'s UDP endpoint (`supportsPlugin` ⇒ raw `host:port`,
+    /// else `finalHost:finalPort`) and stack `layers`.
+    pub fn new(
+        layers: Vec<Box<dyn UdpRelay>>,
+        dest: (String, u16),
+        wrap_srvs: Vec<Server>,
+        last: &Server,
+    ) -> io::Result<RelayUdp> {
+        let udp = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+        if last.supports_plugin() {
+            udp.connect((last.host.as_str(), last.port))?;
+        } else {
+            udp.connect((last.final_host(), last.final_port()))?;
+        }
+        udp.set_nonblocking(true)?;
+        Ok(RelayUdp {
+            udp,
+            layers,
+            dest,
+            wrap_srvs,
+        })
+    }
+}
+
+impl Datagrams for RelayUdp {
+    /// `-[DLWUdpRelaySocket writePayload:host:port:]` — inner relay first,
+    /// then each forward layer wraps the ciphered result toward the
+    /// previous hop's address.
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.layers.is_empty() {
+            return self.udp.send(data).map(|_| ());
+        }
+        let mut d = self.layers[0].encrypt(data, &self.dest.0, self.dest.1)?;
+        for (i, layer) in self.layers.iter_mut().enumerate().skip(1) {
+            let s = &self.wrap_srvs[i - 1];
+            let host = s.final_host();
+            d = layer.encrypt(&d, &host, s.final_port())?;
+        }
+        self.udp.send(&d).map(|_| ())
+    }
+
+    /// `udpSocket:didReceiveData:` — peel the forward layers first, then
+    /// the exit's own relay (`-[DLWChainRelay decryptData:host:port:]` order).
+    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = match self.udp.recv(buf) {
+            Ok(n) => n,
+            Err(e) => return Err(e),
+        };
+        if self.layers.is_empty() {
+            return Ok(n);
+        }
+        let mut d = buf[..n].to_vec();
+        for layer in self.layers.iter_mut().rev() {
+            let Some(p) = layer.decrypt(&d) else {
+                // `decryptData:host:port:` → nil — the datagram is dropped.
+                return Ok(0);
+            };
+            d = p;
+        }
+        if d.len() > buf.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "relay oversize"));
+        }
+        buf[..d.len()].copy_from_slice(&d);
+        Ok(d.len())
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        Some(crate::poller::socket(&self.udp))
+    }
+}
+
 /// `-[DLWServer sessionClass]`'s TrustTunnel arm: `h3` in the server's ALPN
 /// list selects `DLWTrustTunnel3Session` — the HTTP/3 engine — while any
 /// other list is `DLWTrustTunnelSession` on HTTP/2.
@@ -1779,6 +1895,8 @@ impl Registry {
                 forward: None,
                 server_addr: srv.dial_addr(),
                 udp_bypasses_forward: false,
+                srv: Some(srv.clone()),
+                fwd_servers: Vec::new(),
                 depth: depth + 1,
             }))
         } else {
@@ -1802,6 +1920,8 @@ impl Registry {
                 forward: Some(Box::new(TlsBackend::new(srv))),
                 server_addr: srv.dial_addr(),
                 udp_bypasses_forward: false,
+                srv: Some(srv.clone()),
+                fwd_servers: Vec::new(),
                 depth: depth + 1,
             }));
         }
@@ -1822,6 +1942,8 @@ impl Registry {
                 forward: Some(Box::new(ws::WsPluginBackend::new(srv, tls))),
                 server_addr: srv.dial_addr(),
                 udp_bypasses_forward: false,
+                srv: Some(srv.clone()),
+                fwd_servers: Vec::new(),
                 depth: depth + 1,
             }));
         }
@@ -1841,6 +1963,8 @@ impl Registry {
                 forward: Some(Box::new(TlsBackend::plugin(srv))),
                 server_addr: srv.dial_addr(),
                 udp_bypasses_forward: false,
+                srv: Some(srv.clone()),
+                fwd_servers: Vec::new(),
                 depth: depth + 1,
             }));
         }
@@ -1858,6 +1982,8 @@ impl Registry {
             forward: Some(Box::new(TlsBackend::new(srv))),
             server_addr: srv.dial_addr(),
             udp_bypasses_forward: false,
+            srv: Some(srv.clone()),
+            fwd_servers: Vec::new(),
             depth: 1,
         })
     }
@@ -1884,12 +2010,13 @@ impl Registry {
             forward: Some(forward),
             server_addr: DialAddr::empty(),
             udp_bypasses_forward: false,
+            srv: None,
+            fwd_servers: Vec::new(),
             depth: 0,
         })
     }
 
     /// Build a named chain — `+[DLWBackend backendWithServer:delegate:depth:]`
-    /// recursion once `forwardAllowingMux:` has produced the hop list.
     /// `hops[0]` is the exit node, `hops[1..]` the forward hops in order.
     /// Each link's `forward` backend is the next hop's own chain backend.
     /// The exit's `supportsMux` selects the binary's walk: mux exits use
@@ -1920,7 +2047,10 @@ impl Registry {
             return Err("empty chain".to_string());
         };
         let inner = self.build(srv)?;
-        if rest.is_empty() || srv.supports_l3() || (!allowing_mux && srv.supports_mux()) {
+        // `forwardAllowingMux:` — `forward` is nil at an L3 hop, at a
+        // mux-capable hop under a non-mux walk, and unconditionally for
+        // `xtls && type==Trojan` (the binary's first test, before `a3`).
+        if rest.is_empty() || forward_nil(srv, allowing_mux) {
             return Ok(inner);
         }
         let forward = self.build_named_chain_at(rest, depth + 1, allowing_mux)?;
@@ -1935,11 +2065,21 @@ impl Registry {
                 forward: Some(forward),
                 server_addr: server_addr.clone(),
                 udp_bypasses_forward: false,
+                srv: Some((*srv).clone()),
+                fwd_servers: Vec::new(),
                 depth: depth + 1,
             })
         } else {
             forward
         };
+        // The `forward`-linked tail — every hop the recursion consumed up
+        // to (and including) the first whose own `forward` is nil. `last`
+        // and `hasUdpOverTcp` walk this list.
+        let fwd_end = rest
+            .iter()
+            .position(|s| forward_nil(s, allowing_mux))
+            .map_or(rest.len(), |j| j + 1);
+        let fwd_servers = rest[..fwd_end].iter().map(|s| (*s).clone()).collect();
         Ok(Box::new(Chain {
             inner,
             forward: Some(forward),
@@ -1948,6 +2088,8 @@ impl Registry {
             // goes straight to the node while the mux transport walks
             // `muxForward`; `Chain::dial` already carries that traversal.
             udp_bypasses_forward: allowing_mux,
+            srv: Some((*srv).clone()),
+            fwd_servers,
             depth: depth + 1,
         }))
     }
@@ -2222,6 +2364,16 @@ impl Backend for TlsBackend {
 /// `forward` backend. Connect orders the forward leg first: the forward
 /// dials the exit node's address (`server.finalHost:finalPort`), then the
 /// exit backend's handshake rides the forward's transport (`dial_over`).
+/// `-[DLWServer forwardAllowingMux:]`'s nil arms — whether hop `s` reports
+/// a `forward` link at all. The binary tests `xtls && type==Trojan` first
+/// (always nil, either walk), then — only when the walk is not allowing
+/// mux — `supportsMux`; an L3 hop has no `forward` either (`muxForward`
+/// checks `supportsL3` up front, `forward` inherits it from `rawForward`'s
+/// caller).
+fn forward_nil(s: &Server, allowing_mux: bool) -> bool {
+    (s.xtls != 0 && s.kind == "Trojan") || (!allowing_mux && s.supports_mux()) || s.supports_l3()
+}
+
 pub struct Chain {
     inner: Box<dyn Backend>,
     forward: Option<Box<dyn Backend>>,
@@ -2232,6 +2384,15 @@ pub struct Chain {
     /// chain lives on the mux transport (`muxForward`), so a UDP flow on
     /// such a node goes straight to it instead of riding `forward`.
     udp_bypasses_forward: bool,
+    /// This link's `DLWServer` — `socketWithServer:`'s UDP dispatch and
+    /// `hasUdpOverTcp`/`relayWithServer:` read the server, not the backend.
+    /// `None` on wraps whose inner isn't a node backend (preTLS delegates).
+    srv: Option<Server>,
+    /// The `forward`-linked hop servers after `srv` — `fwd_servers[i]` is
+    /// hop `i+1`, ending at the first hop whose own `forward` is nil
+    /// (`forwardAllowingMux:` cut: L3, mux under a non-mux walk, or
+    /// `xtls && type==Trojan`). `last` is `fwd_servers.last()`.
+    fwd_servers: Vec<Server>,
     /// How deep this chain sits; carried so a nested build can enforce the cap.
     pub depth: u8,
 }
@@ -2277,17 +2438,96 @@ impl Backend for Chain {
         atyp: u8,
         quic_matched: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
-        // UoT members ride the same stream the TCP path dials — with a
-        // forward hop that stream is `forward.dial` + `dial_udp_over`, not
-        // the inner's own socket.
         match &self.forward {
-            Some(forward) if !self.udp_bypasses_forward && self.inner.udp_over_transport() => {
-                let transport = forward.dial(&self.server_addr.addr())?;
-                self.inner
-                    .dial_udp_over(transport, host, port, atyp, quic_matched)
+            Some(forward) if !self.udp_bypasses_forward => {
+                // `socketWithServer:` — TcpRelaySocket arm: the head asked
+                // for UoT (SS/SSR `uot`), Brook's `obfs` is `ws*`, or
+                // `hasUdpOverTcp` demotes a native head to UoT; other
+                // relay-capable kinds always TcpRelay.
+                let s = self.srv.as_ref();
+                let tcp_relay = match s.map(|x| x.kind.as_str()) {
+                    Some("Brook") => s.unwrap().obfs.starts_with("ws") || self.has_udp_over_tcp(),
+                    Some(k) if k.starts_with("Shadowsocks") => {
+                        s.unwrap().uot != 0 || self.has_udp_over_tcp()
+                    }
+                    _ => self.inner.udp_over_transport(),
+                };
+                if tcp_relay && self.inner.udp_over_transport() {
+                    let transport = forward.dial(&self.server_addr.addr())?;
+                    return self
+                        .inner
+                        .dial_udp_over(transport, host, port, atyp, quic_matched);
+                }
+                // `DLWUdpRelaySocket` + `relayWithServer:` — the native
+                // per-datagram onion (SS/SSR/Brook heads).
+                if let Some(dg) = self.dial_udp_onion(host, port)? {
+                    return Ok(dg);
+                }
+                self.inner.dial_udp(host, port, atyp, quic_matched)
             }
             _ => self.inner.dial_udp(host, port, atyp, quic_matched),
         }
+    }
+}
+
+impl Chain {
+    /// `-[DLWServer hasUdpOverTcp]` — walk the `forward` chain: every hop
+    /// must `supportsRelay`; the first hop that can't carry native UDP
+    /// demotes the whole flow to UoT. No forward → false.
+    fn has_udp_over_tcp(&self) -> bool {
+        if self.fwd_servers.is_empty() {
+            return false;
+        }
+        for hop in &self.fwd_servers {
+            if !hop.supports_relay() {
+                return false;
+            }
+            if !hop.supports_over_udp() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `+[DLWRelay relayWithServer:]` + `DLWUdpRelaySocket` — the native-UDP
+    /// onion. Returns `None` when the head has no relay layer (non-SS/SSR/
+    /// Brook kinds never reach this arm in the binary's dispatch).
+    fn dial_udp_onion(&self, host: &str, port: u16) -> io::Result<Option<Box<dyn Datagrams>>> {
+        let Some(srv) = self.srv.as_ref() else {
+            return Ok(None);
+        };
+        let Some(head) = udp_relay_for(srv) else {
+            return Ok(None);
+        };
+        let mut layers: Vec<Box<dyn UdpRelay>> = vec![head];
+        let mut hops: Vec<&Server> = vec![srv];
+        for hop in &self.fwd_servers {
+            // `relayWithServer:` recurses only while the *next* hop
+            // supportsOverUdp — the first that can't ends the onion here
+            // (the socket dispatch already demotes via hasUdpOverTcp).
+            if !hop.supports_over_udp() {
+                break;
+            }
+            let Some(layer) = udp_relay_for(hop) else {
+                break;
+            };
+            layers.push(layer);
+            hops.push(hop);
+        }
+        // Layer `i` wraps toward hop `i-1`'s `finalHost:finalPort`.
+        let wrap_srvs = hops[..layers.len() - 1]
+            .iter()
+            .map(|s| (*s).clone())
+            .collect();
+        // The socket connects to `server.last` — the first `supportsMux`
+        // forward hop or, absent one, the deepest linked hop.
+        let last = self.fwd_servers.last().unwrap_or(srv);
+        Ok(Some(Box::new(RelayUdp::new(
+            layers,
+            (host.to_string(), port),
+            wrap_srvs,
+            last,
+        )?)))
     }
 }
 
@@ -2488,6 +2728,110 @@ mod tests {
         let built = r.build(&srv("Echo")).unwrap();
         assert_eq!(built.name(), "echo");
         assert_eq!(r.entry("Echo").unwrap().class, "TestEcho");
+    }
+
+    struct StubBackend;
+    impl Backend for StubBackend {
+        fn name(&self) -> &str {
+            "stub"
+        }
+        fn dial(&self, _: &str) -> io::Result<Box<dyn Stream>> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    fn udp_chain(head: Server, fwd: Vec<Server>) -> Chain {
+        Chain {
+            inner: Box::new(StubBackend),
+            forward: Some(Box::new(StubBackend)),
+            server_addr: DialAddr::empty(),
+            udp_bypasses_forward: false,
+            srv: Some(head),
+            fwd_servers: fwd,
+            depth: 1,
+        }
+    }
+
+    /// `-[DLWServer hasUdpOverTcp]` — a forward hop that can relay but not
+    /// natively demotes the flow to UoT; a hop that can't relay at all
+    /// ends the walk without demoting.
+    #[test]
+    fn has_udp_over_tcp_walks_the_forward_chain() {
+        let head = srv("Shadowsocks");
+        // HTTP2 mid-hop carrying `uot` → supportsRelay yes,
+        // supportsOverUdp no → the whole flow is UDP-over-TCP.
+        let mut uot_hop = srv("HTTP2");
+        uot_hop.uot = 1;
+        assert!(udp_chain(head.clone(), vec![uot_hop.clone()]).has_udp_over_tcp());
+        // Deepest-hop demotion too — a native relay before it doesn't help.
+        let mut native_hop = srv("Shadowsocks");
+        native_hop.udp = 1; // `supportsRelay` needs the configured flag.
+        assert!(udp_chain(head.clone(), vec![native_hop, uot_hop]).has_udp_over_tcp());
+        // An all-native chain stays native UDP.
+        assert!(!udp_chain(head.clone(), vec![srv("Shadowsocks")]).has_udp_over_tcp());
+        // A hop that can't relay at all is not a demotion.
+        assert!(!udp_chain(head.clone(), vec![srv("Direct")]).has_udp_over_tcp());
+        // No forward → never.
+        assert!(!udp_chain(head, Vec::new()).has_udp_over_tcp());
+    }
+
+    /// `forwardAllowingMux:`'s nil arms — `xtls && Trojan` always, `mux`
+    /// under a non-mux walk, L3 under either.
+    #[test]
+    fn forward_nil_matches_the_binary_cut_arms() {
+        let mut t = srv("Trojan");
+        t.xtls = 1;
+        assert!(forward_nil(&t, false));
+        assert!(forward_nil(&t, true));
+        // TUIC reports mux by kind — linked under `allowingMux`, cut under
+        // the plain `forward`/`rawForward` walk.
+        let m = srv("TUIC");
+        assert!(m.supports_mux());
+        assert!(forward_nil(&m, false));
+        assert!(!forward_nil(&m, true));
+        // L3 types never forward.
+        assert!(forward_nil(&srv("WireGuard"), false));
+        assert!(forward_nil(&srv("WireGuard"), true));
+    }
+
+    /// `DLWChainRelay` — `forward.encrypt(relay.encrypt(d, dest), prevHop)`.
+    /// The wire bytes at the deepest hop must decrypt as B's cipher over
+    /// `addr(A.finalHost) ‖ A_cipher(addr(dest) ‖ payload)`.
+    #[test]
+    fn chained_native_udp_onion_wraps_inner_first() {
+        let b_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        b_udp
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let b_port = b_udp.local_addr().unwrap().port();
+        let mut a = srv("Shadowsocks");
+        a.host = "127.0.0.1".into();
+        a.port = 4444;
+        a.method = "aes-256-gcm".into();
+        a.password = "pw-a".into();
+        let mut b = srv("Shadowsocks");
+        b.host = "127.0.0.1".into();
+        b.port = b_port;
+        b.method = "aes-256-gcm".into();
+        b.password = "pw-b".into();
+        let chain = udp_chain(a.clone(), vec![b.clone()]);
+        let mut dg = chain.dial_udp("1.2.3.4", 53, 1, false).unwrap();
+        dg.send(b"payload!").unwrap();
+
+        let mut pkt = [0u8; 2048];
+        let n = b_udp.recv(&mut pkt).unwrap();
+        // Outermost: B's cipher; the plaintext leads with the hop B relays
+        // toward — A's `finalHost:finalPort`.
+        let mut dec_b = crate::ssr::cipher::Decryptor::new("aes-256-gcm", b"pw-b").unwrap();
+        let pb = dec_b.decrypt_udp(&pkt[..n]).unwrap();
+        let (bh, bp, _, bused) = crate::socks::decode_addr(&pb).expect("hop addr");
+        assert_eq!((bh.as_str(), bp), ("127.0.0.1", 4444));
+        // Innermost: A's cipher over `addr(dest) ‖ payload`.
+        let mut dec_a = crate::ssr::cipher::Decryptor::new("aes-256-gcm", b"pw-a").unwrap();
+        let pa = dec_a.decrypt_udp(&pb[bused..]).unwrap();
+        let (dh, dp, _, dused) = crate::socks::decode_addr(&pa).expect("dest addr");
+        assert_eq!((dh.as_str(), dp), ("1.2.3.4", 53));
+        assert_eq!(&pa[dused..], b"payload!");
     }
 }
 

@@ -131,22 +131,15 @@ impl Backend for Ssr {
         _atyp: u8,
         _quic_matched: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
-        let udp = UdpSocket::bind(("0.0.0.0", 0))?;
-        udp.connect((self.srv.final_host(), self.srv.final_port()))?;
-        let enc = cipher::Encryptor::new(&self.srv.method, self.srv.password.as_bytes())
-            .map_err(invalid)?;
-        let dec = cipher::Decryptor::new(&self.srv.method, self.srv.password.as_bytes())
-            .map_err(invalid)?;
-        let info = server_info(&self.srv, enc.iv());
-        let proto = proto::new_protocol(&self.srv.proto, &info).map_err(invalid)?;
-        let head = encode_addr_parts(host, port).map_err(invalid)?;
-        Ok(Box::new(SsrUdp {
-            udp,
-            proto,
-            enc,
-            dec,
-            head,
-        }))
+        // `DLWUdpRelaySocket` + `DLWSSRRelay` — the native UDP datagram path.
+        let layer =
+            udp_layer(&self.srv).ok_or_else(|| invalid("ssr udp relay init failed".into()))?;
+        Ok(Box::new(super::RelayUdp::new(
+            vec![layer],
+            (host.to_string(), port),
+            Vec::new(),
+            &self.srv,
+        )?))
     }
 }
 
@@ -461,42 +454,39 @@ impl Stream for SsrStream {
     }
 }
 
-/// `DLWSSRRelay` — a connected UDP socket plus the per-datagram pipeline.
-pub struct SsrUdp {
-    udp: UdpSocket,
+/// `DLWSSRRelay` — `DLWSSRelay` plus the SSR protocol's per-datagram hooks:
+/// `udp_pre_encrypt` runs on the `atyp‖addr‖port‖payload` plaintext before
+/// the per-packet cipher, `udp_post_decrypt` after it opens.
+pub(crate) struct SsrUdpLayer {
     proto: Box<dyn proto::Protocol>,
     enc: cipher::Encryptor,
     dec: cipher::Decryptor,
-    /// `[atyp|addr|port]` prepended to every outbound datagram.
-    head: Vec<u8>,
 }
 
-impl Datagrams for SsrUdp {
-    fn send(&mut self, data: &[u8]) -> io::Result<()> {
-        let mut pkt = Vec::with_capacity(self.head.len() + data.len());
-        pkt.extend_from_slice(&self.head);
+/// `+[DLWRelay relayWithServer:]`'s ShadowsocksR arm.
+pub(crate) fn udp_layer(srv: &Server) -> Option<Box<dyn super::UdpRelay>> {
+    let enc = cipher::Encryptor::new(&srv.method, srv.password.as_bytes()).ok()?;
+    let dec = cipher::Decryptor::new(&srv.method, srv.password.as_bytes()).ok()?;
+    let info = server_info(srv, enc.iv());
+    let proto = proto::new_protocol(&srv.proto, &info).ok()?;
+    Some(Box::new(SsrUdpLayer { proto, enc, dec }))
+}
+
+impl super::UdpRelay for SsrUdpLayer {
+    fn encrypt(&mut self, data: &[u8], host: &str, port: u16) -> io::Result<Vec<u8>> {
+        let mut pkt = encode_addr_parts(host, port).map_err(invalid)?;
         pkt.extend_from_slice(data);
         let pkt = self.proto.udp_pre_encrypt(&pkt).map_err(invalid)?;
-        let wire = self.enc.encrypt_udp(&pkt).map_err(invalid)?;
-        self.udp.send(&wire).map(|_| ())
+        self.enc.encrypt_udp(&pkt).map_err(invalid)
     }
 
-    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut pkt = [0u8; 65536];
-        let n = self.udp.recv(&mut pkt)?;
-        let plain = self.dec.decrypt_udp(&pkt[..n]).map_err(invalid)?;
-        let plain = self.proto.udp_post_decrypt(&plain).map_err(invalid)?;
+    fn decrypt(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        let plain = self.dec.decrypt_udp(data).ok()?;
+        let plain = self.proto.udp_post_decrypt(&plain).ok()?;
         // `readAddressWithBuffer:` — the reply head names the source; the
-        // payload is what the caller gets.
-        let (_, _, _, used) = decode_addr(&plain)
-            .ok_or_else(|| invalid("ssr udp reply without an address head".into()))?;
-        let n = (plain.len() - used).min(buf.len());
-        buf[..n].copy_from_slice(&plain[used..used + n]);
-        Ok(n)
-    }
-
-    fn poll_socket(&self) -> Option<crate::poller::Socket> {
-        Some(crate::poller::socket(&self.udp))
+        // payload is what the socket hands on.
+        let (_, _, _, used) = decode_addr(&plain)?;
+        Some(plain[used..].to_vec())
     }
 }
 
@@ -696,7 +686,19 @@ mod tests {
         let mut dg = b.dial_udp("127.0.0.1", 8080, 1, false).unwrap();
         dg.send(b"ping-udp").unwrap();
         let mut buf = [0u8; 256];
-        let n = dg.recv(&mut buf).unwrap();
+        // `DLWUdpRelaySocket` is non-blocking — a reply that has not landed
+        // yet is a WouldBlock, not an error.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let n = loop {
+            match dg.recv(&mut buf) {
+                Ok(n) => break n,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "no reply");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("recv: {e}"),
+            }
+        };
         assert_eq!(&buf[..n], b"pong-udp");
         h.join().unwrap();
     }

@@ -356,23 +356,16 @@ impl Shadowsocks {
     /// `uot == 0` — `DLWUdpRelaySocket` + `DLWSSRelay`: a raw UDP socket to
     /// `finalHost:finalPort` and per-packet `crypto+25` sealing.
     fn dial_udp_native(&self, host: &str, port: u16) -> io::Result<Box<dyn Datagrams>> {
-        let udp = std::net::UdpSocket::bind(("0.0.0.0", 0))?;
-        udp.connect((self.srv.final_host(), self.srv.final_port()))?;
-        udp.set_nonblocking(true)?;
-        let enc =
-            crate::ssr::cipher::Encryptor::new(&self.srv.method, self.srv.password.as_bytes())
-                .map_err(invalid)?;
-        let dec =
-            crate::ssr::cipher::Decryptor::new(&self.srv.method, self.srv.password.as_bytes())
-                .map_err(invalid)?;
-        Ok(Box::new(SsUdp {
-            udp,
-            enc,
-            dec,
-            // `DLWBackendAddress` — the standard SOCKS atyp (`sub_1000C1C14`),
-            // not the v1-UoT remap (`sub_1000C1CF4`) `uot_addr` produces.
-            head: encode_addr_parts(host, port).map_err(invalid)?,
-        }))
+        // `DLWUdpRelaySocket` — a single `DLWSSRelay` layer on a connected
+        // UDP socket to `server.last` (which is `srv` itself, unchained).
+        let layer =
+            udp_layer(&self.srv).ok_or_else(|| invalid("ss udp relay init failed".to_string()))?;
+        Ok(Box::new(super::RelayUdp::new(
+            vec![layer],
+            (host.to_string(), port),
+            Vec::new(),
+            &self.srv,
+        )?))
     }
 
     /// `uot == 2` version flag for `dial_udp`/`dial_udp_over`.
@@ -662,16 +655,21 @@ impl Backend for Shadowsocks {
     }
 }
 
-/// `-[DLWSSRelay encryptData:host:port:]`/`decryptData:host:port:` — the
-/// native ss-udp channel a `uot`-less server gets (`DLWUdpRelaySocket`):
-/// every datagram is `iv‖ct` or `salt‖sealed(addr‖payload)` on a plain
-/// connected UDP socket — the `crypto+25` per-packet cipher shared with
-/// SSR's `encrypt_udp`/`decrypt_udp`.
-struct SsUdp {
-    udp: std::net::UdpSocket,
+/// `DLWSSRelay` — the per-datagram relay layer `relayWithServer:` builds
+/// for a Shadowsocks node (`DLWUdpRelaySocket`'s `relay`, and every
+/// `DLWChainRelay` member under a chained flow). `encryptData:host:port:`
+/// seals `std_addr ‖ payload` (`sub_1000C1C14`), `decryptData:` opens and
+/// strips `readAddressWithBuffer:`.
+pub(crate) struct SsUdpLayer {
     enc: crate::ssr::cipher::Encryptor,
     dec: crate::ssr::cipher::Decryptor,
-    head: Vec<u8>,
+}
+
+/// `+[DLWRelay relayWithServer:]`'s Shadowsocks arm.
+pub(crate) fn udp_layer(srv: &Server) -> Option<Box<dyn super::UdpRelay>> {
+    let enc = crate::ssr::cipher::Encryptor::new(&srv.method, srv.password.as_bytes()).ok()?;
+    let dec = crate::ssr::cipher::Decryptor::new(&srv.method, srv.password.as_bytes()).ok()?;
+    Some(Box::new(SsUdpLayer { enc, dec }))
 }
 
 /// `-[DLWRelay readAddressWithBuffer:host:port:]` — the wire size of a
@@ -687,33 +685,21 @@ fn addr_block_len(plain: &[u8]) -> Option<usize> {
     }
 }
 
-impl Datagrams for SsUdp {
-    fn send(&mut self, data: &[u8]) -> io::Result<()> {
-        let mut pkt = Vec::with_capacity(self.head.len() + data.len());
-        pkt.extend_from_slice(&self.head);
+impl super::UdpRelay for SsUdpLayer {
+    /// `encryptData:host:port:` — `salt‖sealed(addr‖payload)` or `iv‖ct`.
+    fn encrypt(&mut self, data: &[u8], host: &str, port: u16) -> io::Result<Vec<u8>> {
+        let mut pkt = encode_addr_parts(host, port).map_err(invalid)?;
         pkt.extend_from_slice(data);
-        let wire = self.enc.encrypt_udp(&pkt).map_err(invalid)?;
-        self.udp.send(&wire).map(|_| ())
+        self.enc.encrypt_udp(&pkt).map_err(invalid)
     }
 
-    fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut pkt = vec![0u8; buf.len() + 64];
-        let n = self.udp.recv(&mut pkt)?;
-        let plain = self.dec.decrypt_udp(&pkt[..n]).map_err(invalid)?;
-        // `readAddressWithBuffer:host:port:` — the reply head is stripped;
-        // anything shorter is dropped upstream (decryptData → nil).
-        let Some(hl) = addr_block_len(&plain) else {
-            return Ok(0);
-        };
-        if plain.len() < hl || plain.len() - hl > buf.len() {
-            return Ok(0);
-        }
-        buf[..plain.len() - hl].copy_from_slice(&plain[hl..]);
-        Ok(plain.len() - hl)
-    }
-
-    fn poll_socket(&self) -> Option<crate::poller::Socket> {
-        Some(crate::poller::socket(&self.udp))
+    /// `decryptData:host:port:` — open, then `readAddressWithBuffer:`;
+    /// a short or unknown head is the binary's nil return (the socket
+    /// drops the datagram).
+    fn decrypt(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        let plain = self.dec.decrypt_udp(data).ok()?;
+        let hl = addr_block_len(&plain)?;
+        (plain.len() >= hl).then(|| plain[hl..].to_vec())
     }
 }
 

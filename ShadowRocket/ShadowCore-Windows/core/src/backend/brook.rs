@@ -245,6 +245,39 @@ impl Brook {
         }
         Ok(stream)
     }
+
+    /// The datagram association carrier — odd-timestamp head, then each
+    /// record is one datagram (`DLWTcpRelaySocket`'s Brook arm).
+    fn udp_carrier(&self, mut carrier: Carrier, head: &[u8]) -> io::Result<Box<dyn Datagrams>> {
+        match &mut carrier {
+            Carrier::Plain(s) => {
+                s.write_all(head)?;
+                s.flush()?;
+                s.set_nonblocking(true)?;
+            }
+            Carrier::Tls(s) => {
+                s.write_all(head)?;
+                s.flush()?;
+                s.set_nonblocking(true)?;
+            }
+        }
+        Ok(Box::new(BrookUdp { carrier }))
+    }
+
+    /// The chained carrier — same arm on the forward hop's pipe.
+    fn udp_carrier_over(
+        &self,
+        transport: Box<dyn Stream>,
+        head: &[u8],
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let mut s = self.carrier_over(transport)?;
+        s.write_all(head)?;
+        s.flush()?;
+        s.set_nonblocking(true)?;
+        Ok(Box::new(BrookUdp {
+            carrier: Carrier::Tls(s),
+        }))
+    }
 }
 
 impl Backend for Brook {
@@ -284,6 +317,26 @@ impl Backend for Brook {
         true
     }
 
+    fn udp_over_transport(&self) -> bool {
+        true
+    }
+
+    fn dial_udp_over(
+        &self,
+        transport: Box<dyn Stream>,
+        host: &str,
+        port: u16,
+        _atyp: u8,
+        _quic_matched: bool,
+    ) -> io::Result<Box<dyn Datagrams>> {
+        let head = head(
+            now(),
+            &encode_addr_parts(host, port).map_err(invalid)?,
+            true,
+        );
+        self.udp_carrier_over(transport, &head)
+    }
+
     fn dial_udp(
         &self,
         host: &str,
@@ -291,32 +344,83 @@ impl Backend for Brook {
         _atyp: u8,
         _quic_matched: bool,
     ) -> io::Result<Box<dyn Datagrams>> {
-        // Brook's datagram association is the same chunked stream with an odd
-        // timestamp in the head; each record afterwards is one datagram.
+        // `socketWithServer:` — `obfs` starting with `ws` takes
+        // `DLWTcpRelaySocket` (the association rides the chunked stream);
+        // any other obfs takes `DLWUdpRelaySocket` + the Brook-arm
+        // `DLWSSRelay` — native UDP datagrams.
+        if !self.srv.obfs.starts_with("ws") {
+            let layer = udp_layer(&self.srv)
+                .ok_or_else(|| invalid("brook udp relay init failed".into()))?;
+            return Ok(Box::new(super::RelayUdp::new(
+                vec![layer],
+                (host.to_string(), port),
+                Vec::new(),
+                &self.srv,
+            )?));
+        }
         let head = head(
             now(),
             &encode_addr_parts(host, port).map_err(invalid)?,
             true,
         );
-        let mut carrier = self.carrier()?;
-        match &mut carrier {
-            Carrier::Plain(s) => {
-                s.write_all(&head)?;
-                s.flush()?;
-                s.set_nonblocking(true)?;
-            }
-            Carrier::Tls(s) => {
-                s.write_all(&head)?;
-                s.flush()?;
-                s.set_nonblocking(true)?;
-            }
-        }
-        Ok(Box::new(BrookUdp { carrier }))
+        let carrier = self.carrier()?;
+        self.udp_carrier(carrier, &head)
     }
 }
 
 fn invalid(e: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
+}
+
+/// `+[DLWRelay relayWithServer:]`'s Brook arm — the binary maps Brook to
+/// `DLWSSRelay`, whose `server.settings` selection (`sub_1001A4B20`:
+/// `+104==8`, `+100==2`) lands the per-datagram cipher on the EVP path:
+/// `salt‖AES-256-GCM(key=HKDF-SHA256(ikm=password, salt=salt,
+/// info="brook")[..32], nonce=salt, addr‖payload)‖tag`. Self-contained per
+/// packet — the `sub_10010FBF0` `v6==8` derivation and the `sub_10017B63C`
+/// seal, minus the chunked stream's length records.
+pub(crate) struct BrookUdpLayer {
+    password: Vec<u8>,
+}
+
+/// `relayWithServer:` — one `BrookUdpLayer` per hop, Brook's own cipher.
+pub(crate) fn udp_layer(srv: &Server) -> Option<Box<dyn super::UdpRelay>> {
+    Some(Box::new(BrookUdpLayer {
+        password: srv.password.clone().into_bytes(),
+    }))
+}
+
+impl super::UdpRelay for BrookUdpLayer {
+    fn encrypt(&mut self, data: &[u8], host: &str, port: u16) -> io::Result<Vec<u8>> {
+        let mut salt = [0u8; SALT_LEN];
+        crate::ssr::rand_bytes(&mut salt);
+        let key = crate::cipher::ss::subkey_sha256(&self.password, &salt, b"brook", KEY_LEN)
+            .map_err(invalid)?;
+        let (_, _, ctor) = crate::cipher::row_by_name(METHOD)
+            .ok_or_else(|| invalid(format!("unknown cipher {METHOD}")))?;
+        let aead = ctor(&key).map_err(invalid)?;
+        let mut pt = encode_addr_parts(host, port).map_err(invalid)?;
+        pt.extend_from_slice(data);
+        let ct = aead.seal(&salt, &pt).map_err(invalid)?;
+        let mut out = Vec::with_capacity(SALT_LEN + ct.len());
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    fn decrypt(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        if data.len() <= SALT_LEN {
+            return None;
+        }
+        let (salt, ct) = data.split_at(SALT_LEN);
+        let key = crate::cipher::ss::subkey_sha256(&self.password, salt, b"brook", KEY_LEN).ok()?;
+        let (_, _, ctor) = crate::cipher::row_by_name(METHOD)?;
+        let aead = ctor(&key).ok()?;
+        let plain = aead.open(salt, ct).ok()??;
+        // `readAddressWithBuffer:` — strip the reply's embedded address.
+        let (_, _, _, used) = crate::socks::decode_addr(&plain)?;
+        Some(plain[used..].to_vec())
+    }
 }
 
 /// The record-layer stream, whatever its carrier — `SsStream` over bare TCP
