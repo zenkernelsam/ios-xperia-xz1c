@@ -762,3 +762,25 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   `tagged-src‖len‖payload` through the cipher; the client receives
   `pong`. `cargo test backend::ssr` — 6 pass / 0 fail / 3 ignored;
   backend suite 435/0 from the prior run.
+
+## Brook native-UDP plaintext stamp (59807701)
+- `DLWSSRelay encryptData:`'s `encryptor->var2->var7 == 8` arm resolved
+  via `sub_10017B274`/`sub_10017B380`: `var7` is `settings+104`, the
+  Brook mode byte — NOT an ext-id flag. The arm prepends a 4-byte
+  little-endian odd-forced `time(0)` (`sub_1000C15A0` raw memcpy of the
+  int) ahead of the std SOCKS address inside the AEAD plaintext; the
+  opener consumes it before `readAddressWithBuffer:`. `BrookUdpLayer`
+  now emits `[u32 LE time|1][atyp|addr|port][payload]` under
+  `salt12‖AES-256-GCM(HKDF-SHA256(pw,salt,"brook"),iv=salt)‖tag16`,
+  strips 4 bytes on open, and `udp_layer` returns None for `ws*` obfs.
+  Test `udp_layer_stamps_odd_time_before_the_address` opens the sealed
+  datagram: stamp parity + `now()|1`, std v4 head, round-trip.
+  `cargo test backend::brook` — 10 pass / 0 fail / 4 ignored.
+- New gap logged (deferred, feature-sized): settings `+115` marks the
+  2022-blake3 method family — keyed-BLAKE3 session subkey (id 35 →
+  `blake3_hasher_init_keyed/finalize_seek` on the salt), EVP KDF for
+  aes (id 18→256b else 128b), `+116` direction key-split, `+117` EIH
+  (the `*v6 != 3` → `sub_10017A4E0` pre-verify in `sub_10017B7B0` is
+  SIP022's ext-identity-header). Current tree maps 2022-blake3-* names
+  to base AEAD + ss-subkey HKDF-SHA1 — wire-incompatible for 2022
+  nodes; needs the full SIP022 key schedule + EIH port.
