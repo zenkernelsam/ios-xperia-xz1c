@@ -399,17 +399,25 @@ mod tests {
     #[test]
     fn a_burst_of_schedules_fires_once() {
         let fires = Arc::new(Counter::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
         let f = Arc::clone(&fires);
         let timer = CoalescingTimer::new(Duration::from_millis(30), move || {
             f.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.send(());
         });
         for _ in 0..10_000 {
             timer.schedule();
         }
-        // Wait for the burst window to pass.
-        thread::sleep(Duration::from_millis(150));
+        // Observe the fire rather than bounding it — a starved timer thread
+        // may be slow, but a missing fire is a real failure.
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the timer never fired");
+        // The burst must collapse: any fires beyond the observed one would
+        // arrive within a short drain window.
         let n = fires.load(Ordering::Relaxed);
-        assert!(n >= 1, "the timer never fired");
+        assert!(n >= 1);
+        while rx.recv_timeout(Duration::from_millis(50)).is_ok() {}
+        let n = fires.load(Ordering::Relaxed);
         assert!(
             n <= 3,
             "10k schedules should collapse into a few fires, got {n}"
@@ -419,15 +427,19 @@ mod tests {
     #[test]
     fn the_timer_rearms_after_firing() {
         let fires = Arc::new(Counter::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
         let f = Arc::clone(&fires);
         let timer = CoalescingTimer::new(Duration::from_millis(10), move || {
             f.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.send(());
         });
         timer.schedule();
-        thread::sleep(Duration::from_millis(60));
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("first fire");
         assert_eq!(fires.load(Ordering::Relaxed), 1);
         timer.schedule();
-        thread::sleep(Duration::from_millis(60));
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("rearm fire");
         assert_eq!(fires.load(Ordering::Relaxed), 2);
     }
 
@@ -460,7 +472,12 @@ mod tests {
             actor.kick();
         }
         assert_eq!(actor.kicks(), 10_000);
-        thread::sleep(Duration::from_millis(300));
+        // Wait for the first poll — a starved actor can be slow, but a
+        // never-firing actor is a real failure.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while actor.polls() == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
         let polls = actor.polls();
         assert!(polls >= 1, "the actor never polled");
         // The claim is that a flood collapses, not that it collapses to a
