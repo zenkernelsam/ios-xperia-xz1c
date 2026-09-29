@@ -603,10 +603,8 @@ mod tests {
         let server = ws_server(listener, response, move |req, _peer| {
             let req = String::from_utf8_lossy(req);
             assert!(req.starts_with("GET / HTTP/1.1\r\n"), "{req}");
-            assert!(
-                req.contains(&format!("Host: 127.0.0.1:{port}\r\n")),
-                "{req}"
-            );
+            // `skip-http-host-port` defaults true — no port on the Host line.
+            assert!(req.contains("Host: 127.0.0.1\r\n"), "{req}");
             assert!(req.contains("Upgrade: websocket\r\n"), "{req}");
             assert!(req.contains("Connection: Upgrade\r\n"), "{req}");
             assert!(req.contains("Sec-WebSocket-Key: "), "{req}");
@@ -705,8 +703,8 @@ mod tests {
             move |req, _peer| {
                 let req = String::from_utf8_lossy(req);
                 assert!(req.starts_with("GET /chat HTTP/1.1\r\n"), "{req}");
-                // A non-80/443 port appends to the Host line.
-                assert!(req.contains(&format!("Host: cdn.test:{port}\r\n")), "{req}");
+                // `skip-http-host-port` defaults true — no port on the Host line.
+                assert!(req.contains("Host: cdn.test\r\n"), "{req}");
                 assert!(req.contains("X-Mark: 9\r\n"), "{req}");
                 assert!(req.contains("User-Agent: mine\r\n"), "{req}");
                 assert!(!req.contains("curl/7"), "{req}");
