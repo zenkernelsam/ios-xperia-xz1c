@@ -124,15 +124,18 @@ pub fn connect_server(srv: &crate::backend::Server) -> io::Result<TcpStream> {
     // resolved through the DNS tunnel before dialing; the IP then enters
     // the ordinary gated connect. No resolver singleton is reachable here,
     // so the system resolver answers.
+    // `setFastOpenEnabled:` — the socket takes the node's `supportsTFO`
+    // verdict (`tfo=1` & no plugin, or `pluginParam.tfo`) before connect.
+    let tfo = srv.supports_tfo();
     if srv.supports_ip_only() && !maybe_ip(&host) {
         use std::net::ToSocketAddrs;
         let mut addrs = (host.as_str(), srv.final_port()).to_socket_addrs()?;
         if let Some(ip) = addrs.next() {
-            return connect_gated(&ip.ip().to_string(), ip.port(), exempt);
+            return connect_gated_tfo(&ip.ip().to_string(), ip.port(), exempt, tfo);
         }
         return Err(invalid("ip-only host resolved empty"));
     }
-    connect_gated(&host, srv.final_port(), exempt)
+    connect_gated_tfo(&host, srv.final_port(), exempt, tfo)
 }
 
 /// `-[NSString maybeIpAddress]` (0x100124b30) — length ≥ 2 and the last
@@ -166,6 +169,14 @@ pub fn connect_target(target: &str) -> io::Result<TcpStream> {
 /// The gate for a caller that resolved its own socket kind already —
 /// Sudoku keeps `srv.mux` in its parsed config, not a live `Server`.
 pub fn connect_gated(host: &str, port: u16, exempt: bool) -> io::Result<TcpStream> {
+    connect_gated_tfo(host, port, exempt, false)
+}
+
+/// `connect_gated` carrying the server's `supportsTFO` verdict — the
+/// `setFastOpenEnabled:` the socket takes from the node before its
+/// connect. The chain-proxy hop itself is always plain
+/// (`chainConnectToHost:` forces `fastOpenEnabled = 0` on it).
+pub fn connect_gated_tfo(host: &str, port: u16, exempt: bool, tfo: bool) -> io::Result<TcpStream> {
     match current() {
         Some(p) if !exempt => {
             // `chainConnectToHost:` — raw TCP to the upstream, then the
@@ -174,8 +185,185 @@ pub fn connect_gated(host: &str, port: u16, exempt: bool) -> io::Result<TcpStrea
             handshake(&mut s, host, port, &p)?;
             Ok(s)
         }
+        _ if tfo => connect_tfo(host, port),
         _ => TcpStream::connect((host, port)),
     }
+}
+
+/// `+[GCDAsyncSocket connectx:address:buffer:length:]`'s no-payload arm —
+/// `CONNECT_DATA_IDEMPOTENT | CONNECT_RESUME_ON_READ_WRITE` with a nil
+/// iovec: the SYN asks for a TFO cookie and nothing rides it. On Windows
+/// that is `TCP_FASTOPEN` on the socket plus `ConnectEx` with an empty
+/// send buffer; anywhere the stack refuses the option we fall back to an
+/// ordinary connect, which is what the flag buys on a non-TFO path too.
+#[cfg(windows)]
+fn connect_tfo(host: &str, port: u16) -> io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+    use std::sync::OnceLock;
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Networking::WinSock::*;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    /// One-shot `WSAStartup` — std networking usually beat us to it, but a
+    /// tfo dial can be the process's first socket.
+    fn wsa_up() -> bool {
+        static UP: OnceLock<bool> = OnceLock::new();
+        *UP.get_or_init(|| unsafe {
+            let mut d: WSADATA = std::mem::zeroed();
+            WSAStartup(0x0202, &mut d) == 0
+        })
+    }
+    /// `sockaddr` for one resolved address.
+    fn sockaddr_of(a: std::net::SocketAddr) -> (SOCKADDR_STORAGE, i32) {
+        let mut st = SOCKADDR_STORAGE::default();
+        unsafe {
+            match a {
+                std::net::SocketAddr::V4(v4) => {
+                    let sin = &mut *(std::ptr::addr_of_mut!(st) as *mut SOCKADDR_IN);
+                    sin.sin_family = AF_INET;
+                    sin.sin_port = v4.port().to_be();
+                    sin.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets());
+                }
+                std::net::SocketAddr::V6(v6) => {
+                    let sin6 = &mut *(std::ptr::addr_of_mut!(st) as *mut SOCKADDR_IN6);
+                    sin6.sin6_family = AF_INET6;
+                    sin6.sin6_port = v6.port().to_be();
+                    sin6.sin6_flowinfo = v6.flowinfo();
+                    sin6.Anonymous.sin6_scope_id = v6.scope_id();
+                    sin6.sin6_addr.u.Byte = v6.ip().octets();
+                }
+            }
+        }
+        (
+            st,
+            match a {
+                std::net::SocketAddr::V4(_) => std::mem::size_of::<SOCKADDR_IN>() as i32,
+                std::net::SocketAddr::V6(_) => std::mem::size_of::<SOCKADDR_IN6>() as i32,
+            },
+        )
+    }
+
+    if !wsa_up() {
+        return TcpStream::connect((host, port));
+    }
+    let addrs = (host, port).to_socket_addrs()?;
+    let mut last = None;
+    let mut no_tfo = false;
+    for addr in addrs {
+        let r = unsafe {
+            let af = if addr.is_ipv4() { AF_INET } else { AF_INET6 };
+            let sock = WSASocketW(
+                af as i32,
+                SOCK_STREAM,
+                IPPROTO_TCP,
+                std::ptr::null(),
+                0,
+                WSA_FLAG_OVERLAPPED,
+            );
+            if sock == INVALID_SOCKET {
+                Err(io::Error::last_os_error())
+            } else {
+                // The option failing means the stack lacks TFO — degrade
+                // rather than refuse, mirroring a cleared fastOpenEnabled.
+                let on: u8 = 1;
+                let armed = setsockopt(sock, IPPROTO_TCP, TCP_FASTOPEN, &on, 1) == 0;
+                let mut cx: LPFN_CONNECTEX = None;
+                let mut got: u32 = 0;
+                let ok = WSAIoctl(
+                    sock,
+                    SIO_GET_EXTENSION_FUNCTION_POINTER,
+                    &WSAID_CONNECTEX as *const _ as *const _,
+                    std::mem::size_of::<GUID>() as u32,
+                    &mut cx as *mut _ as *mut _,
+                    std::mem::size_of::<LPFN_CONNECTEX>() as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                    None,
+                );
+                if ok != 0 || cx.is_none() || !armed {
+                    closesocket(sock);
+                    Err(invalid("no tfo on this stack"))
+                } else {
+                    // ConnectEx requires a bound socket — wildcard bind.
+                    let (any, any_len) = sockaddr_of(match addr {
+                        std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+                        std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+                    });
+                    if bind(sock, std::ptr::addr_of!(any) as *const SOCKADDR, any_len) != 0 {
+                        let e = WSAGetLastError();
+                        closesocket(sock);
+                        Err(io::Error::from_raw_os_error(e))
+                    } else {
+                        let (st, len) = sockaddr_of(addr);
+                        let mut ov = OVERLAPPED::default();
+                        ov.hEvent = WSACreateEvent() as _;
+                        let sent = cx.unwrap_unchecked()(
+                            sock,
+                            std::ptr::addr_of!(st) as *const SOCKADDR,
+                            len,
+                            std::ptr::null(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut ov,
+                        );
+                        let done = if sent == 0 {
+                            match WSAGetLastError() {
+                                e if e == WSA_IO_PENDING => {
+                                    WSAWaitForMultipleEvents(1, &ov.hEvent, 1, u32::MAX, 0);
+                                    let mut xfer: u32 = 0;
+                                    let mut fl: u32 = 0;
+                                    WSAGetOverlappedResult(sock, &ov, &mut xfer, 0, &mut fl)
+                                }
+                                _ => 0,
+                            }
+                        } else {
+                            sent
+                        };
+                        WSACloseEvent(ov.hEvent as _);
+                        if done == 0 {
+                            let e = WSAGetLastError();
+                            closesocket(sock);
+                            Err(io::Error::from_raw_os_error(e))
+                        } else {
+                            setsockopt(
+                                sock,
+                                SOL_SOCKET,
+                                SO_UPDATE_CONNECT_CONTEXT,
+                                std::ptr::null(),
+                                0,
+                            );
+                            Ok(sock)
+                        }
+                    }
+                }
+            }
+        };
+        match r {
+            Ok(sock) => {
+                return Ok(unsafe { TcpStream::from_raw_socket(sock as RawSocket) });
+            }
+            Err(e) => {
+                no_tfo |= e.raw_os_error().is_none();
+                last = Some(e);
+            }
+        }
+    }
+    // A stack without ConnectEx/TFO falls back to an ordinary connect —
+    // the flag degrades to what the binary emits with fastOpenEnabled
+    // cleared. A real connect failure propagates.
+    if no_tfo || last.is_none() {
+        return TcpStream::connect((host, port));
+    }
+    Err(last.unwrap())
+}
+
+/// The same arm off Windows: `connectx` has no direct equivalent here, so
+/// the socket connects plainly — a non-TFO SYN is exactly what the binary
+/// emits with `fastOpenEnabled` cleared.
+#[cfg(not(windows))]
+fn connect_tfo(host: &str, port: u16) -> io::Result<TcpStream> {
+    TcpStream::connect((host, port))
 }
 
 fn handshake(s: &mut TcpStream, host: &str, port: u16, p: &ChainProxy) -> io::Result<()> {
@@ -580,6 +768,37 @@ mod tests {
             let mut s = connect_server(&srv).unwrap();
             s.write_all(b"x").unwrap();
         }
+        t.join().unwrap();
+    }
+
+    /// `setFastOpenEnabled:` on the dial socket — a `tfo=1` node connects
+    /// through the ConnectEx+TCP_FASTOPEN path (or its plain fallback) and
+    /// still moves bytes. Loopback can't prove the SYN carried the
+    /// request, but the armed path must be a working connect.
+    #[test]
+    fn tfo_node_connects_through_the_fastopen_path() {
+        let _serial = serial();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 3];
+            s.read_exact(&mut b).unwrap();
+            s.write_all(b"ack").unwrap();
+        });
+        let mut srv = crate::backend::Server::default();
+        srv.kind = "Trojan".into();
+        srv.host = "127.0.0.1".into();
+        srv.port = port;
+        srv.tfo = 1;
+        // `supportsTFO`'s first arm — `tfo` counts only on `plugin=none`.
+        srv.plugin = "none".into();
+        assert!(srv.supports_tfo());
+        let mut s = connect_server(&srv).unwrap();
+        s.write_all(b"syn").unwrap();
+        let mut r = [0u8; 3];
+        s.read_exact(&mut r).unwrap();
+        assert_eq!(&r, b"ack");
         t.join().unwrap();
     }
 }

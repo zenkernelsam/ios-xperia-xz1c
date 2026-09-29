@@ -473,6 +473,8 @@ struct Socks {
     /// `socket_kind != Plain` — a mux/L3-classified server bypasses the
     /// global chain proxy (`connectToAddress:server:`'s `type <= 1` gate).
     exempt: bool,
+    /// `supportsTFO` — the `setFastOpenEnabled:` the socket takes.
+    tfo: bool,
     /// `plugin=shadow-tls` — `supportsPluginForward`'s socket-level wrap.
     stls: Option<crate::shadowtls::ShadowTlsCfg>,
 }
@@ -507,14 +509,19 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         method: srv.method.clone(),
         tls,
         exempt: srv.socket_kind(false) != super::SocketKind::Plain,
+        tfo: srv.supports_tfo(),
         stls: srv.shadow_tls_cfg(),
     }))
 }
 
 impl Socks {
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
-        let stream =
-            crate::chain_proxy::connect_gated(self.dial.host(), self.dial.port(), self.exempt)?;
+        let stream = crate::chain_proxy::connect_gated_tfo(
+            self.dial.host(),
+            self.dial.port(),
+            self.exempt,
+            self.tfo,
+        )?;
         stream.set_nodelay(true).ok();
         // `plugin=shadow-tls` wraps the socket under the TLS stage.
         let io: Box<dyn Stream> = match &self.stls {

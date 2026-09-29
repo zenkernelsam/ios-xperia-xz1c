@@ -2020,6 +2020,8 @@ pub struct TlsBackend {
     /// `socket_kind != Plain` — the node dial bypasses the global chain
     /// proxy when the server classified mux/L3.
     exempt: bool,
+    /// `supportsTFO` — the `setFastOpenEnabled:` the dial's socket takes.
+    tfo: bool,
     /// `GCDAsyncSocketSSLFragment` — the server's parsed `fragment` spec.
     frag: crate::fragment::FragCfg,
     /// `GCDAsyncSocketSSLPinSHA256` — `pinSHA256` (hpkp hex → 32 bytes).
@@ -2045,6 +2047,7 @@ impl TlsBackend {
             alpn: Vec::new(),
             tls_wrap: false,
             exempt: srv.socket_kind(false) != SocketKind::Plain,
+            tfo: srv.supports_tfo(),
             frag: srv.fragment_cfg(),
             pin: srv.pin_sha256(),
             client: srv.client_auth(),
@@ -2076,6 +2079,7 @@ impl TlsBackend {
             alpn: Vec::new(),
             tls_wrap: true,
             exempt: false,
+            tfo: false,
             frag: crate::fragment::FragCfg::default(),
             pin: None,
             client: None,
@@ -2129,8 +2133,12 @@ impl Backend for TlsBackend {
     }
 
     fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
-        let tcp =
-            crate::chain_proxy::connect_gated(self.dial.host(), self.dial.port(), self.exempt)?;
+        let tcp = crate::chain_proxy::connect_gated_tfo(
+            self.dial.host(),
+            self.dial.port(),
+            self.exempt,
+            self.tfo,
+        )?;
         tcp.set_nodelay(true).ok();
         let io: Box<dyn Stream> = match &self.stls {
             Some(cfg) => Box::new(crate::shadowtls::connect(tcp, cfg)?),
