@@ -847,3 +847,28 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   `finalHost:0x4321` — the learned host never propagates. Datagrams leave
   as `00 00 00 atyp addr port payload` frames on the nested channel.
   `cargo test backend::` — 439 pass / 0 fail / 132 ignored, exit 0.
+
+## DLWTcpRelaySocket transport arms resolved — QUIC-native heads & `server.last`
+- `connectToHost:port:` rewrites the target to `server.last.finalHost/
+  finalPort` when `last` resolves: `-[DLWServer last]` walks the forward
+  chain to the first `supportsMux` hop. A chain ending without a mux hop
+  leaves `last` nil → target unchanged. `last.shouldCloseOnChainMissing`
+  closes the relay outright (the `close-if-proxy-chain-missing` knob).
+- `connectToHost:port:server:` (`server` = `server.last`, else the node):
+  `backend.usesUDPTransport` → **bare `DLWUdpSocket` to last.finalHost:
+  finalPort** — the forward hop is bypassed entirely; else
+  `socket.setServer: last` + lookup on the `DLWChainSocket` (pooled child
+  `DLWTcpSocket`, type 0 = TCP; type QUIC arms a `DLWQuicSocket` child).
+- `usesUDPTransport` is overridden ONLY by `DLWSnellBackend`
+  (`usesQUICProxy` = v5 QUIC); default 0 for everything else — including
+  `DLWHysteriaBackend` (its `backendConnectWithHost:` only stores fields;
+  the real QUIC session lives in the session pool with its own hop
+  socket). So the binary's chained-UDP bypass arm is Snell-v5-QUIC only —
+  our `udp_over_transport=false` deferral for snell v5 is now
+  evidence-backed.
+- Hysteria/TUIC/Juicity/MASQUE heads still go to the stream arm — the
+  backend's datagram frames ride the resolved transport to the `last`
+  mux hop. Faithful emulation needs the `DLWTcpSocket` per-hop/mux
+  machinery (mux-over-forward, still deferred); our QUIC-native
+  `dial_udp` bypass stands as the closest sane behavior and is now
+  documented against the binary rather than an open question.
