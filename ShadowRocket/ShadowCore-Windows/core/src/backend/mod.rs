@@ -734,6 +734,42 @@ impl Server {
             .unwrap_or(false)
     }
 
+    /// `-[DLWServer supportsUdpOnly]` (0x100065f08) — datagram-only
+    /// transports: kcptun plugin, `obfs=quic`, v2ray-plugin `mode=quic`,
+    /// or a native-QUIC/UDP type. (No in-binary callers — kept for parity;
+    /// cached in `support` bits 26–27 upstream.)
+    pub fn supports_udp_only(&self) -> bool {
+        if self.plugin == "kcptun" || self.obfs == "quic" {
+            return true;
+        }
+        if self.plugin == "v2ray-plugin"
+            && self
+                .plugin_param_raw("mode")
+                .map(|v| v == "quic")
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        let k = self.kind.as_str();
+        k.starts_with("Hysteria") || k == "TUIC" || k == "Juicity" || k == "WireGuard"
+    }
+
+    /// `-[DLWServer supportsDatagram]` (0x100066168) — the native-datagram
+    /// types; upstream it picks `doReadDatagram:` over `doReadData:` inside
+    /// `DLWMuxSocket`'s read pump. Here sessions are protocol-framed, so
+    /// the read shape is inherent — kept for parity.
+    pub fn supports_datagram(&self) -> bool {
+        let k = self.kind.as_str();
+        k.starts_with("Hysteria") || matches!(k, "TUIC" | "Mieru" | "Juicity" | "WireGuard")
+    }
+
+    /// `-[DLWServer supportsIPOnly]` (0x100065774) — `type == "TrustTunnel"`.
+    /// The relay connect resolves `finalHost` to an IP first when this holds
+    /// and the host doesn't already look like an IP literal.
+    pub fn supports_ip_only(&self) -> bool {
+        self.kind == "TrustTunnel"
+    }
+
     /// `-[DLWServer maybeSupportTLS]` (0x100067df8) — `supportsBackendTLS`
     /// (self-TLS or pluginTLS) OR `pluginParam["tls"].boolValue` — the
     /// `fragment`/`GCDSSLFragment` gate among others. Cached in `support`
@@ -3120,6 +3156,34 @@ mod mux_dispatch_tests {
         assert!(srv.supports_tfo(), "NSString boolValue");
         srv.plugin_param = "{}".into();
         assert!(!srv.supports_tfo(), "absent key → NO");
+    }
+
+    /// `supportsUdpOnly`/`supportsDatagram`/`supportsIPOnly` type lists.
+    #[test]
+    fn udp_only_datagram_ip_only_type_lists() {
+        for kind in ["Hysteria", "Hysteria2", "TUIC", "Juicity", "WireGuard"] {
+            let srv = s(kind);
+            assert!(srv.supports_udp_only(), "{kind} udp-only");
+            assert!(srv.supports_datagram(), "{kind} datagram");
+        }
+        let mut srv = s("Shadowsocks");
+        assert!(!srv.supports_udp_only() && !srv.supports_datagram());
+        srv.plugin = "kcptun".into();
+        assert!(srv.supports_udp_only(), "kcptun plugin");
+        srv.plugin = "none".into();
+        srv.obfs = "quic".into();
+        assert!(srv.supports_udp_only(), "obfs=quic");
+        srv.obfs.clear();
+        srv.plugin = "v2ray-plugin".into();
+        srv.plugin_param = r#"{"mode":"quic"}"#.into();
+        assert!(srv.supports_udp_only(), "v2ray mode=quic");
+        srv.plugin_param = r#"{"mode":"websocket"}"#.into();
+        assert!(!srv.supports_udp_only(), "v2ray ws is not udp-only");
+        // Mieru is datagram-capable but NOT udp-only (it speaks TCP too).
+        let m = s("Mieru");
+        assert!(m.supports_datagram() && !m.supports_udp_only());
+        assert!(s("TrustTunnel").supports_ip_only());
+        assert!(!s("Trojan").supports_ip_only());
     }
 
     /// `-[DLWServer parseFragment]` — the spec rides `reserved`, gated on

@@ -118,7 +118,28 @@ pub fn connect_server(srv: &crate::backend::Server) -> io::Result<TcpStream> {
     let exempt = srv.socket_kind(false) != crate::backend::SocketKind::Plain;
     // `backendConnectWithHost:onPort:` — the dial target is
     // `server.finalHost:finalPort`, resolved per connect.
-    connect_gated(&srv.final_host(), srv.final_port(), exempt)
+    let host = srv.final_host();
+    // `-[DLWTcpRelaySocket connectToHost:port:]` — a `supportsIPOnly`
+    // (TrustTunnel) server whose host isn't already an IP literal is
+    // resolved through the DNS tunnel before dialing; the IP then enters
+    // the ordinary gated connect. No resolver singleton is reachable here,
+    // so the system resolver answers.
+    if srv.supports_ip_only() && !maybe_ip(&host) {
+        use std::net::ToSocketAddrs;
+        let mut addrs = (host.as_str(), srv.final_port()).to_socket_addrs()?;
+        if let Some(ip) = addrs.next() {
+            return connect_gated(&ip.ip().to_string(), ip.port(), exempt);
+        }
+        return Err(invalid("ip-only host resolved empty"));
+    }
+    connect_gated(&host, srv.final_port(), exempt)
+}
+
+/// `-[NSString maybeIpAddress]` (0x100124b30) — length ≥ 2 and the last
+/// character is an ASCII hex digit (`0-9`/`A-F`/`a-f`); a heuristic, not a
+/// real IP parse.
+fn maybe_ip(host: &str) -> bool {
+    host.len() >= 2 && host.as_bytes()[host.len() - 1].is_ascii_hexdigit()
 }
 
 /// `-[DLWChainSocket connectToAddress:]` — the direct-target form. Its
