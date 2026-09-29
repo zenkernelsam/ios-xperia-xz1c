@@ -668,7 +668,11 @@ impl OcDevice {
         };
         let port = srv.final_port();
         // `connect:` — `connectToHost:` error → `connect error: %@`.
-        let tcp = TcpStream::connect((host.as_str(), port))
+        let addr = crate::dns_tunnel::resolve_dial(&host, port)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| bad(format!("connect error: {host} resolved to nothing")))?;
+        let tcp = TcpStream::connect(addr)
             .map_err(|e| bad(format!("connect error: {e}")))?;
         tcp.set_nodelay(true).ok();
         tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;

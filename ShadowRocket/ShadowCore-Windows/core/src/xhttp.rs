@@ -1785,9 +1785,8 @@ pub(crate) fn dial(
     port: u16,
     dl_sni: Option<&str>,
 ) -> io::Result<Box<dyn Stream>> {
-    use std::net::ToSocketAddrs;
-    let addr = (host, port)
-        .to_socket_addrs()?
+    let addr = crate::dns_tunnel::resolve_dial(host, port)?
+        .into_iter()
         .next()
         .ok_or(io::ErrorKind::NotFound)?;
     let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;

@@ -17,7 +17,6 @@ use crate::io_util::Stream;
 use crate::tls;
 use crate::vmess::{self, Body, Keys, Sec, RESP_LEN_RECORD};
 use std::io::{self, Read, Write};
-use std::net::ToSocketAddrs;
 use std::sync::{Arc, Mutex};
 
 /// Plaintext one chunk carries. The format's length field is sixteen bits; 16 KiB
@@ -89,8 +88,8 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
 /// `hpkp`/`pinSHA256`/`allow_insecure` for verification, and `hq-29`/`h2` ALPN
 /// defaults — the same TLS-source contract `backendTlsSettings` encodes.
 fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
-    let remote = (srv.dial_host(), srv.final_port())
-        .to_socket_addrs()?
+    let remote = crate::dns_tunnel::resolve_dial(&srv.dial_host(), srv.final_port())?
+        .into_iter()
         .next()
         .ok_or_else(|| {
             io::Error::new(
@@ -156,8 +155,8 @@ fn mkcp_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         .ok()
         .and_then(|v| v.get("options").cloned());
     let cfg = mkcp::Cfg::from_options(opts.as_ref());
-    let addr = match (srv.dial_host(), srv.final_port())
-        .to_socket_addrs()?
+    let addr = match crate::dns_tunnel::resolve_dial(&srv.dial_host(), srv.final_port())?
+        .into_iter()
         .next()
     {
         Some(a) => a,
@@ -839,8 +838,8 @@ pub(crate) fn kcp_conn(
         .and_then(|v| v.as_object().cloned())
         .map(|m| crate::backend::kcptun::Cfg::from_plugin_params(&m))
         .unwrap_or_default();
-    let addr = (srv.dial_host(), srv.final_port())
-        .to_socket_addrs()?
+    let addr = crate::dns_tunnel::resolve_dial(&srv.dial_host(), srv.final_port())?
+        .into_iter()
         .next()
         .ok_or_else(|| invalid(format!("{}:{} resolves to nothing", srv.host, srv.port)))?;
     let sess = crate::backend::kcptun::connect(addr, cfg)?;

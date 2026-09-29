@@ -706,7 +706,13 @@ struct DirectUdp(UdpSocket);
 impl DirectUdp {
     fn connect(host: &str, port: u16) -> io::Result<Self> {
         let udp = UdpSocket::bind(("0.0.0.0", 0))?;
-        udp.connect((host, port))?;
+        let addr = crate::dns_tunnel::resolve_dial(host, port)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("{host} resolved to nothing"))
+            })?;
+        udp.connect(addr)?;
         udp.set_nonblocking(true)?;
         Ok(DirectUdp(udp))
     }

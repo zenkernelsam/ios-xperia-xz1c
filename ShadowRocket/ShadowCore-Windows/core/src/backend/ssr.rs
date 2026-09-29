@@ -23,6 +23,7 @@
 //! cipher, matching the `v15` null-check in `encryptData:host:port:`.
 
 use std::io::{self, Read, Write};
+#[cfg(test)]
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 

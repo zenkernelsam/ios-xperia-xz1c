@@ -201,6 +201,8 @@ fn main() {
     if let Some(rules) = &rule_set {
         for s in &mut cfg.servers {
             s.ptr_host = rules.resolve_ptr(&s.final_host()).map(str::to_string);
+            // The UDP relay's supportsPlugin arm PTRs the raw `host`.
+            s.ptr_raw_host = rules.resolve_ptr(&s.host).map(str::to_string);
         }
     }
 
@@ -411,6 +413,9 @@ fn main() {
                 resolver
             })
         };
+        // `+[DLWDNSTunnel sharedInstance]` — the dial paths' `lookupHost:`
+        // consult reads the same resolver the rule engine holds.
+        let resolver = resolver.map(crate::dns_tunnel::install_shared);
         let direct = crate::backend::direct::new(&crate::backend::Server::default())
             .expect("the direct backend builds");
         Arc::new(

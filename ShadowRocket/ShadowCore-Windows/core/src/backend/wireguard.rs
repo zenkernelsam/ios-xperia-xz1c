@@ -36,7 +36,7 @@ use smoltcp::socket::udp::UdpMetadata;
 use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant as StdInstant};
@@ -990,8 +990,8 @@ struct WgDevice {
 
 impl WgDevice {
     fn new(cfg: &Cfg) -> io::Result<Self> {
-        let endpoint = (cfg.endpoint_dial.host(), cfg.endpoint_dial.port())
-            .to_socket_addrs()?
+        let endpoint = crate::dns_tunnel::resolve_dial(cfg.endpoint_dial.host(), cfg.endpoint_dial.port())?
+            .into_iter()
             .next()
             .ok_or_else(|| invalid("wireguard: endpoint resolves to nothing"))?;
         let bind: SocketAddr = if endpoint.is_ipv4() {

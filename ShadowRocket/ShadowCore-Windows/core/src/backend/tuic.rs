@@ -42,7 +42,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -97,8 +97,8 @@ fn put_addr(out: &mut Vec<u8>, version: u8, host: &str, port: u16) {
 
 fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
     // `didLookupWithRemoteAddrress:` failure → `resolve fail`.
-    match (host, port).to_socket_addrs() {
-        Ok(mut it) => it.next().ok_or_else(|| invalid("resolve fail")),
+    match crate::dns_tunnel::resolve_dial(host, port) {
+        Ok(it) => it.into_iter().next().ok_or_else(|| invalid("resolve fail")),
         Err(_) => Err(invalid("resolve fail")),
     }
 }

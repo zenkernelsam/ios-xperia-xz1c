@@ -37,7 +37,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -808,8 +808,8 @@ impl Session {
                 "gost: route=quic muxes over QUIC, not a socket transport",
             ));
         }
-        let addr = (srv.dial_host(), srv.final_port())
-            .to_socket_addrs()?
+        let addr = crate::dns_tunnel::resolve_dial(&srv.dial_host(), srv.final_port())?
+            .into_iter()
             .next()
             .ok_or_else(|| invalid(format!("{}:{} resolves to nothing", srv.host, srv.port)))?;
         let tcp = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(5))?;

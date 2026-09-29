@@ -33,7 +33,6 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -1286,8 +1285,8 @@ fn broken(msg: &str) -> io::Error {
 
 /// `sessionWithServer:` — TCP connect + (cdn: TLS wrap) + `Session::connect`.
 pub fn connect(srv: &Server, cfg: &Cfg) -> io::Result<Arc<Session>> {
-    let addr = (srv.dial_host(), srv.final_port())
-        .to_socket_addrs()?
+    let addr = crate::dns_tunnel::resolve_dial(&srv.dial_host(), srv.final_port())?
+        .into_iter()
         .next()
         .ok_or_else(|| invalid(format!("{}:{} resolves to nothing", srv.host, srv.port)))?;
     let tcp = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(5))?;

@@ -272,6 +272,11 @@ pub struct Server {
     /// value SNI and wrap-header consumers read.
     #[serde(skip)]
     pub ptr_host: Option<String>,
+    /// The same `[Host]` rewrite applied to the raw `host` — the UDP
+    /// relay's `finalHost` getter answers `last.host` (not `finalHost`)
+    /// when `supportsPlugin` holds, and `lookupHost:port:` rewrites that.
+    #[serde(skip)]
+    pub ptr_raw_host: Option<String>,
 }
 
 impl Server {
@@ -369,6 +374,15 @@ impl Server {
     /// `finalHost` verbatim.
     pub fn dial_host(&self) -> String {
         self.ptr_host.clone().unwrap_or_else(|| self.final_host())
+    }
+
+    /// `raw_host` variant of `dial_host` — the UDP relay's `finalHost`
+    /// reads `last.host` under `supportsPlugin`, and `lookupHost:port:`
+    /// rewrites that string the same way.
+    pub fn raw_dial_host(&self) -> String {
+        self.ptr_raw_host
+            .clone()
+            .unwrap_or_else(|| self.host.clone())
     }
 
     /// `-[DLWServer parsePort]` — the range list `finalPort` draws from:
@@ -694,6 +708,7 @@ impl Default for Server {
             mport: String::new(),
             encryption: String::new(),
             ptr_host: None,
+            ptr_raw_host: None,
         }
     }
 }
@@ -1589,11 +1604,19 @@ impl RelayUdp {
         last: &Server,
     ) -> io::Result<RelayUdp> {
         let udp = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
-        if last.supports_plugin() {
-            udp.connect((last.host.as_str(), last.port))?;
+        let (host, port) = if last.supports_plugin() {
+            (last.raw_dial_host(), last.port)
         } else {
-            udp.connect((last.dial_host(), last.final_port()))?;
-        }
+            (last.dial_host(), last.final_port())
+        };
+        // `lookupHost:port:` — the connect resolves through the tunnel.
+        let addr = crate::dns_tunnel::resolve_dial(&host, port)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "relay udp resolved empty")
+            })?;
+        udp.connect(addr)?;
         udp.set_nonblocking(true)?;
         Ok(RelayUdp {
             udp,

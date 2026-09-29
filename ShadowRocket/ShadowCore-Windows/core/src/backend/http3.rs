@@ -122,7 +122,6 @@ use crate::quic::Quic;
 use quinn_proto::StreamId;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -841,8 +840,8 @@ impl Session {
 
     /// `start` (0x10005654c): UDP socket + `setupQuic` + pump thread.
     fn start(self: &Arc<Self>) -> io::Result<()> {
-        let remote = (self.cfg.dial.host(), self.cfg.dial.port())
-            .to_socket_addrs()?
+        let remote = crate::dns_tunnel::resolve_dial(self.cfg.dial.host(), self.cfg.dial.port())?
+            .into_iter()
             .next()
             .ok_or(io::ErrorKind::NotFound)?;
         let mut tls = if self.cfg.insecure {

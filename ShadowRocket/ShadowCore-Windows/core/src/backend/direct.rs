@@ -1,7 +1,7 @@
 use super::{Backend, Datagrams, Server};
 use crate::io_util::{Stream, TcpStreamBox};
 use std::io;
-use std::net::{ToSocketAddrs, UdpSocket};
+use std::net::UdpSocket;
 use std::time::Duration;
 
 pub struct Direct;
@@ -42,7 +42,7 @@ impl Backend for Direct {
     ) -> io::Result<Box<dyn Datagrams>> {
         // Direct carries no address: the destination is resolved and
         // connected here, which is also where a bad name surfaces.
-        let addr = (host, port).to_socket_addrs()?.next().ok_or_else(|| {
+        let addr = crate::dns_tunnel::resolve_dial(host, port)?.into_iter().next().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("{host} resolved to nothing"),

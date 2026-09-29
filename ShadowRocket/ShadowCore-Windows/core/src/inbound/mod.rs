@@ -134,7 +134,7 @@ type Handshake = fn(&mut Conn) -> Result<Request, String>;
 /// tunnel's DNS hijack when one runs.
 pub struct Consult {
     pub rules: Arc<crate::rules::Rules>,
-    pub resolver: Option<std::sync::Mutex<crate::dns_tunnel::Resolver>>,
+    pub resolver: Option<Arc<std::sync::Mutex<crate::dns_tunnel::Resolver>>>,
     pub direct: Option<Arc<dyn Backend>>,
     pub pool: Option<crate::udp_entry::SharedPool>,
     /// `DLWServerManager` — a vpn decision's bound server resolves to the
@@ -146,12 +146,12 @@ pub struct Consult {
 impl Consult {
     pub fn new(
         rules: Arc<crate::rules::Rules>,
-        resolver: Option<crate::dns_tunnel::Resolver>,
+        resolver: Option<Arc<std::sync::Mutex<crate::dns_tunnel::Resolver>>>,
         direct: Option<Arc<dyn Backend>>,
     ) -> Consult {
         Consult {
             rules,
-            resolver: resolver.map(std::sync::Mutex::new),
+            resolver,
             direct,
             pool: None,
             dispatch: None,
@@ -1663,7 +1663,11 @@ mod tests {
             );
             crate::dns_tunnel::Resolver::new(ups)
         };
-        let consult = Arc::new(Consult::new(Arc::new(rules), Some(resolver), None));
+        let consult = Arc::new(Consult::new(
+            Arc::new(rules),
+            Some(Arc::new(std::sync::Mutex::new(resolver))),
+            None,
+        ));
         let (mut c, s) = pair();
         let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
         let bnd = socks5_udp(&mut c);
@@ -1712,7 +1716,7 @@ mod tests {
                 crate::dns_tunnel::Pool::System,
                 crate::dns_server::DnsServer::udp(server),
             );
-            crate::dns_tunnel::Resolver::new(ups)
+            Arc::new(std::sync::Mutex::new(crate::dns_tunnel::Resolver::new(ups)))
         });
         Arc::new(Consult::new(Arc::new(rules), resolver, direct))
     }

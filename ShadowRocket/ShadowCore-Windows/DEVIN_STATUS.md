@@ -903,3 +903,38 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
 - Test `dial_host_prefers_the_ptr_rewrite` covers host → address
   override → ptr precedence. `cargo test backend::` — 441 pass /
   0 fail / 132 ignored, exit 0.
+
+## Hop connects resolve through the tunnel, not the system resolver
+- `-[DLWRelaySocket lookupHost:port:]` sends every non-literal connect
+  host to `DLWDNSTunnel.lookup:options:` — `0x0A` (`want_ipv6|v6_gated`)
+  on a plain relay socket; the `dnsRelay` 0x1A/0x5A arms belong to the
+  DNS-over-proxy sockets (`setDnsRelay:1` fires only inside
+  DNSPlainSocket/DoqSocket/DobSocket relay setup). Literal IPs
+  short-circuit via `addressWithHost:port:`; `[Host]` IP records and the
+  routed pools answer inside `resolve:`.
+- New `dns_tunnel::resolve_dial(host, port) -> Vec<SocketAddr>`:
+  literal → direct; shared resolver installed → `dial_addrs` under
+  options 0x0A over `default_options().prefer_ipv6`, preferred family
+  first with the other family next (the `connectWithAddress4:address6:`
+  pair); no resolver → `to_socket_addrs` exactly as before. A
+  thread-local re-entry guard keeps a `proxy=` DNS upstream's own hop
+  connect from deadlocking — the binary serializes the nested lookup on
+  its dispatch queue; we take the system fallback for that one call.
+- `install_shared` publishes the consult's resolver; `Consult` now holds
+  the same `Arc<Mutex<Resolver>>` — one cache/pool object like the
+  binary's singleton. The `supportsPlugin` UDP-relay arm PTRs the raw
+  `host` (its `finalHost` reads `last.host`), so `ptr_raw_host` caches
+  `resolve_ptr(host)` beside `ptr_host`.
+- Connect sites moved onto `resolve_dial`: `dial_tcp` (covers every
+  `connect_gated*` caller — http/socks5/snell/sudoku/ws/mod TCP legs and
+  the chain-proxy upstream), `direct` UDP+TCP, hysteria/masque/tuic
+  `resolve()`, snell QUIC + SnellQuicUdp, vmess quic/mkcp/kcptun, cloak,
+  gostmux, xhttp/xhttp3/http3, wireguard endpoint, mieru UDP, RelayUdp,
+  socks5 DirectUdp, h2mux, openconnect, and TrustTunnel `tt_target` (the
+  `supportsIPOnly` lookup also rides the tunnel).
+- Tests: `resolve_dial_short_circuits_literals`,
+  `dial_addrs_resolve_through_the_tunnel_table` (a `[Host]` IP record
+  answers with zero upstreams). `cargo test backend::` — 441 pass /
+  0 fail / 132 ignored (exit 0). Full `cargo test` — 1412 pass, one
+  known parallel-load flake (`snell_mux_concurrent_dials…`, green on
+  isolated rerun).

@@ -272,6 +272,94 @@ impl Default for ResolveOptions {
     }
 }
 
+/// `+[DLWDNSTunnel sharedInstance]` — the one resolver the dial paths
+/// consult too. `-[DLWRelaySocket lookupHost:port:]` sends every
+/// non-literal connect host through `lookup:options:`, so hop connects
+/// take the configured DNS (and the `[Host]`/`resolve:`-layer consults
+/// inside it), never the system resolver.
+static SHARED_DIAL: std::sync::RwLock<Option<(Instant, Arc<std::sync::Mutex<Resolver>>)>> =
+    std::sync::RwLock::new(None);
+
+/// Install the shared resolver, handing back the `Arc` for the consult —
+/// hop connects and rule consults share the cache and pooled sockets
+/// the way the binary's singleton does.
+pub fn install_shared(resolver: Resolver) -> Arc<std::sync::Mutex<Resolver>> {
+    let resolver = Arc::new(std::sync::Mutex::new(resolver));
+    *SHARED_DIAL.write().expect("dns shared") = Some((Instant::now(), resolver.clone()));
+    resolver
+}
+
+thread_local! {
+    /// Guards `resolve_dial` against same-thread re-entry: a `proxy=` DNS
+    /// upstream's own hop connect runs `lookupHost:port:` again while the
+    /// outer resolve still holds the lock. The binary's dispatch queue
+    /// serializes the nested lookup behind the outer one; here the nested
+    /// host takes the system fallback instead of deadlocking.
+    static IN_DIAL_RESOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `-[DLWRelaySocket lookupHost:port:]`'s resolve arm, dial-side: an IP
+/// literal short-circuits (`addressWithHost:port:`); a name goes to the
+/// shared tunnel under the plain relay socket's `options=0x0A`
+/// (`want_ipv6|v6_gated` — the `dnsRelay`/`ECH` arms belong to
+/// DNS-over-proxy sockets); with no tunnel installed the system resolver
+/// answers, the connect a nil lookup would have left to the socket
+/// anyway. Addresses come back preferred-family first — the
+/// `preferredIpWithIPv6:` pick — with the other family next for
+/// `connectWithAddress4:address6:`'s race.
+pub fn resolve_dial(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let shared = SHARED_DIAL.read().expect("dns shared").clone();
+    if let Some((epoch, resolver)) = shared {
+        if !IN_DIAL_RESOLVE.with(|f| f.replace(true)) {
+            let ans = {
+                let mut guard = resolver.lock().expect("dns shared");
+                dial_addrs(&mut guard, epoch.elapsed().as_secs(), host, port)
+            };
+            IN_DIAL_RESOLVE.with(|f| f.set(false));
+            return ans;
+        }
+    }
+    (host, port).to_socket_addrs().map(|it| it.collect())
+}
+
+/// The `options=0x0A` resolve the dial consult runs — `want_ipv6|v6_gated`
+/// over the tunnel's own `preferIPv6`, answered preferred-family first
+/// with the other family next (`connectWithAddress4:address6:`'s pair).
+fn dial_addrs(
+    resolver: &mut Resolver,
+    now: u64,
+    host: &str,
+    port: u16,
+) -> io::Result<Vec<SocketAddr>> {
+    let mut opts = resolver.default_options();
+    opts.want_ipv6 = true;
+    opts.v6_gated = true;
+    let prefer = opts.prefer_ipv6;
+    let ans = resolver
+        .resolve(host, &opts, now)
+        .map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
+    let (first, second) = if prefer {
+        (ans.ip6.map(IpAddr::V6), ans.ip4.map(IpAddr::V4))
+    } else {
+        (ans.ip4.map(IpAddr::V4), ans.ip6.map(IpAddr::V6))
+    };
+    let out: Vec<SocketAddr> = [first, second]
+        .into_iter()
+        .flatten()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect();
+    if out.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{host} resolved to nothing"),
+        ));
+    }
+    Ok(out)
+}
+
 /// The `DLWInterfaceManager` fields `probeKeyWithHost:` reads — the OS-reported
 /// interface tuple a probe verdict stays valid for. A name/index change or a
 /// capability flip builds a different key and forces a re-probe.
@@ -5111,6 +5199,33 @@ mod tests {
         assert!(!r.default_options().prefer_ipv6);
         r.prefer_ipv6 = true;
         assert!(r.default_options().prefer_ipv6);
+    }
+
+    /// `lookupHost:port:`'s literal arm — an IP string never reaches the
+    /// resolver, shared or not (`resolve_dial` consults nothing).
+    #[test]
+    fn resolve_dial_short_circuits_literals() {
+        let v4 = resolve_dial("203.0.113.9", 853).expect("v4 literal");
+        assert_eq!(v4, vec![SocketAddr::from(([203, 0, 113, 9], 853))]);
+        let v6 = resolve_dial("::1", 443).expect("v6 literal");
+        assert_eq!(v6, vec![SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 443))]);
+    }
+
+    /// `dial_addrs` is the `options=0x0A` consult — the tunnel's `[Host]`
+    /// table answers a name with no upstream at all, and an unmapped name
+    /// reports an empty answer instead of fabricating one.
+    #[test]
+    fn dial_addrs_resolve_through_the_tunnel_table() {
+        let rules = crate::rules::load(
+            "use-local-host-item-for-proxy = true\n[Host]\n\
+             pinned.test = 203.0.113.9\nFINAL,DIRECT",
+        )
+        .expect("rules");
+        let mut r = Resolver::new(Upstreams::new())
+            .with_rules(std::sync::Arc::new(rules));
+        let addrs = dial_addrs(&mut r, 0, "pinned.test", 443).expect("resolve");
+        assert_eq!(addrs, vec![SocketAddr::from(([203, 0, 113, 9], 443))]);
+        assert!(dial_addrs(&mut r, 0, "unmapped.test", 443).is_err());
     }
 
     // ---- A49: the dnsSockets pool ----

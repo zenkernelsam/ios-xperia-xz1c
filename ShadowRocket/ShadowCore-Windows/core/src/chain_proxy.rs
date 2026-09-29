@@ -128,8 +128,7 @@ pub fn connect_server(srv: &crate::backend::Server) -> io::Result<TcpStream> {
     // verdict (`tfo=1` & no plugin, or `pluginParam.tfo`) before connect.
     let tfo = srv.supports_tfo();
     if srv.supports_ip_only() && !maybe_ip(&host) {
-        use std::net::ToSocketAddrs;
-        let mut addrs = (host.as_str(), srv.final_port()).to_socket_addrs()?;
+        let mut addrs = crate::dns_tunnel::resolve_dial(&host, srv.final_port())?.into_iter();
         if let Some(ip) = addrs.next() {
             return connect_gated_tfo(&ip.ip().to_string(), ip.port(), exempt, tfo);
         }
@@ -196,12 +195,11 @@ pub fn connect_gated_tfo(host: &str, port: u16, exempt: bool, tfo: bool) -> io::
 /// 0.3 s. The alternate's dispatch block re-checks `stateIndex`, so a
 /// primary that already finished means it never fires.
 fn dial_tcp(host: &str, port: u16, tfo: bool) -> io::Result<TcpStream> {
-    use std::net::ToSocketAddrs;
     let mut v4 = None;
     let mut v6 = None;
     // The socket layer keeps one fd per family — the first v4 and the
     // first v6 of the resolution are what race.
-    for a in (host, port).to_socket_addrs()? {
+    for a in crate::dns_tunnel::resolve_dial(host, port)? {
         match a {
             std::net::SocketAddr::V4(_) if v4.is_none() => v4 = Some(a),
             std::net::SocketAddr::V6(_) if v6.is_none() => v6 = Some(a),

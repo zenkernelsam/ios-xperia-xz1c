@@ -27,7 +27,7 @@ use crate::io_util::Stream;
 use crate::snell;
 use crate::tls;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 
 struct Snell {
@@ -222,8 +222,8 @@ impl Snell {
     /// host) as the peer name, `hpkp`/`pinSHA256` or `allow_insecure`
     /// for verification, and `alpns` else the `hq-29`/`h2` defaults.
     fn quic_transport(&self) -> io::Result<Box<dyn Stream>> {
-        let remote = (self.dial.host(), self.dial.port())
-            .to_socket_addrs()?
+        let remote = crate::dns_tunnel::resolve_dial(self.dial.host(), self.dial.port())?
+            .into_iter()
             .next()
             .ok_or_else(|| {
                 io::Error::new(
@@ -998,8 +998,8 @@ impl SnellQuicUdp {
         if hb.is_empty() || hb.len() > 0xFF {
             return Err(invalid("snell quic host must be 1..=255 bytes".into()));
         }
-        let addr = (srv_host, srv_port)
-            .to_socket_addrs()?
+        let addr = crate::dns_tunnel::resolve_dial(srv_host, srv_port)?
+            .into_iter()
             .next()
             .ok_or_else(|| {
                 io::Error::new(

@@ -59,7 +59,7 @@ use smoltcp::socket::{dns, udp::UdpMetadata};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant as StdInstant};
@@ -98,8 +98,8 @@ fn dead_err(msg: impl Into<String>) -> io::Error {
 fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
     // `didLookupWithRemoteAddrress:` failure → `resolve fail` (the caller
     // maps it to `invalid server address` — the sockaddr gate).
-    match (host, port).to_socket_addrs() {
-        Ok(mut it) => it.next().ok_or_else(|| invalid("resolve fail")),
+    match crate::dns_tunnel::resolve_dial(host, port) {
+        Ok(it) => it.into_iter().next().ok_or_else(|| invalid("resolve fail")),
         Err(_) => Err(invalid("resolve fail")),
     }
 }
@@ -1161,7 +1161,11 @@ struct H2Dev {
 
 impl H2Dev {
     fn establish(cfg: &MasqueCfg) -> io::Result<H2Dev> {
-        let tcp = TcpStream::connect((cfg.dial.host(), cfg.dial.port()))?;
+        let addr = crate::dns_tunnel::resolve_dial(cfg.dial.host(), cfg.dial.port())?
+            .into_iter()
+            .next()
+            .ok_or_else(|| invalid("resolve fail"))?;
+        let tcp = TcpStream::connect(addr)?;
         tcp.set_nodelay(true).ok();
         let config = rustls_config(cfg, b"h2")?;
         let tls = tls::connect_config(tcp, &cfg.sni, config)?;

@@ -841,7 +841,11 @@ impl H2MuxSession {
     /// SETTINGS + the connection WINDOW_UPDATE, spawn the pump.
     pub fn connect(srv: &Server) -> io::Result<Arc<H2MuxSession>> {
         let dial = srv.dial_addr();
-        let tcp = TcpStream::connect((dial.host(), dial.port()))?;
+        let addr = crate::dns_tunnel::resolve_dial(dial.host(), dial.port())?
+            .into_iter()
+            .next()
+            .ok_or(io::ErrorKind::NotFound)?;
+        let tcp = TcpStream::connect(addr)?;
         tcp.set_nodelay(true).ok();
         // `backendPluginTlsSettings` — v2ray-plugin's `tls` flag or the
         // server `tls` switch; peer name per `pluginTLSPeer`/sni/host.

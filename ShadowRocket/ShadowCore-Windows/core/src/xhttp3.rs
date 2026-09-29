@@ -73,7 +73,6 @@ use crate::xhttp::{packet_bodies, request_with, Member, XhttpRequest, XhttpSessi
 use quinn_proto::StreamId;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -620,8 +619,8 @@ impl Xhttp3Socket {
         } else {
             (srv.host.clone(), srv.port)
         };
-        let remote = (host.as_str(), port)
-            .to_socket_addrs()?
+        let remote = crate::dns_tunnel::resolve_dial(host.as_str(), port)?
+            .into_iter()
             .next()
             .ok_or(io::ErrorKind::NotFound)?;
         // SNI: `downloadServerName` when set on the download side, then the

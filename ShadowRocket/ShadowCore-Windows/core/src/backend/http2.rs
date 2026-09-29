@@ -579,12 +579,11 @@ fn tt_addr(host: &str, port: u16) -> Result<[u8; 37], String> {
 /// `DLWDNSTunnel.lookup` before the relay connects: the `_udp2` datagram
 /// always carries a literal IP, never a name.
 fn tt_target(host: &str, port: u16) -> io::Result<[u8; 37]> {
-    use std::net::ToSocketAddrs;
     match host.parse::<std::net::IpAddr>() {
         Ok(_) => tt_addr(host, port),
         Err(_) => {
-            let ip = (host, 0)
-                .to_socket_addrs()?
+            let ip = crate::dns_tunnel::resolve_dial(host, 0)?
+                .into_iter()
                 .next()
                 .ok_or_else(|| invalid("trusttunnel resolve produced nothing"))?;
             tt_addr(&ip.ip().to_string(), port)
