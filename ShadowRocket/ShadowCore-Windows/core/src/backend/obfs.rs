@@ -91,14 +91,16 @@ pub fn request_wrap(
     } else {
         format!("/{}", srv.path)
     };
-    // Host header: randomHost, then the port suffix rules — the port rides
-    // unless it is 80, or 443 under backend TLS (a global skip rule the
-    // original consults is not exposed, so it is always false here).
+    // Host header: randomHost, then the port suffix rules — a host string
+    // containing ':' is bracketed verbatim (the binary applies no
+    // is-an-IP check); the port rides unless it is 443 under backend TLS,
+    // or 80 without it (a global skipHTTPHostPort rule the original
+    // consults is not exposed, so it is always false here).
     let mut host = random_host(srv);
-    if host.contains(':') && host.parse::<std::net::IpAddr>().is_ok() {
+    if host.contains(':') {
         host = format!("[{host}]");
     }
-    let bare = (tls && srv.port == 443) || srv.port == 80;
+    let bare = if tls { srv.port == 443 } else { srv.port == 80 };
     if !bare {
         host = format!("{host}:{}", srv.port);
     }
@@ -1023,6 +1025,32 @@ mod tests {
         s4.peer = "peer.test".into();
         let got8 = String::from_utf8(request_wrap(&s4, true, false, None)).unwrap();
         assert!(got8.contains("Host: peer.test\r\n"), "{got8}");
+
+        // TLS on port 80 is not a default-port elision — the binary only
+        // drops 443/TLS and 80/plain.
+        let mut s5 = srv();
+        s5.port = 80;
+        let got9 = String::from_utf8(request_wrap(&s5, true, false, None)).unwrap();
+        assert!(got9.contains("Host: node.test:80\r\n"), "{got9}");
+
+        // A host already carrying ':' is bracketed verbatim — the binary
+        // does not test whether it parses as an IP.
+        let mut s6 = srv();
+        s6.random_hosts = vec!["cdn.test:8080".into()];
+        s6.port = 443;
+        let got10 = String::from_utf8(request_wrap(&s6, true, false, None)).unwrap();
+        assert!(got10.contains("Host: [cdn.test:8080]\r\n"), "{got10}");
+
+        // `-[DLWServer upgrade]`'s tail: a Vmess `obfs=http` node with no
+        // hosts seeds `randomHosts = @[""]` — the pick is the empty string,
+        // so the Host line is bare `:port` (or empty on a default port).
+        let mut s7 = srv();
+        s7.kind = "Vmess".into();
+        s7.obfs = "http".into();
+        s7.port = 8443;
+        s7.derive_random_hosts();
+        let got11 = String::from_utf8(request_wrap(&s7, false, false, None)).unwrap();
+        assert!(got11.contains("Host: :8443\r\n"), "{got11}");
     }
 
     /// The response verdicts: 101/200 accept at the header terminator with

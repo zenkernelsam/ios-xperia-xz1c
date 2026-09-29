@@ -1207,6 +1207,12 @@ impl Server {
             self.obfs_param.clone()
         };
         if host.is_empty() {
+            // `-[DLWServer upgrade]`'s tail: a Vmess/VLESS `obfs=http` node
+            // whose `randomHosts` is still empty gets `@[""]` — the pick
+            // yields an empty host for the `Host:` line.
+            if self.obfs == "http" && matches!(self.kind.as_str(), "Vmess" | "VLESS") {
+                self.random_hosts = vec![String::new()];
+            }
             return;
         }
         self.random_hosts = if json {
