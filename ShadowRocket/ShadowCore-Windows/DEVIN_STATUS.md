@@ -1084,3 +1084,24 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
     conforms for all SS ciphers.
   Tests: cipher::tests::s2022 10/10; full suite 1421 pass / 2 known
   parallel-load dns_tunnel flakes (both green in isolation, exit 0).
+- SIP022 fidelity audit close-out (`sub_100110608`, `sub_1001108A8`,
+  `sub_10017B7B0`, `sub_10010FBF0`, `sub_100110228`, `sub_10010F464`,
+  `sub_10010E994` verified at disasm level):
+  - Classic UDP read (`sub_1001108A8`) = `salt ‖ AEAD-open-whole` —
+    matches `ssr::cipher::Decryptor::decrypt_udp`.
+  - AES-2022 UDP read: mismatching decrypted salt8 RE-DERIVES the dec
+    subkey (`memcmp` → `sub_10010FBF0(a1,0)`), it does not reject —
+    `UdpSession::open`'s `dec_salt` swap conforms.
+  - Response head `[type=1][time8][echo8][padlen16]` — echo field is 8
+    bytes, freshness `|Δ| >= 0x1F`, padlen bounds-checked — conforms.
+  - `sub_10010F464` = plain EVP seal+tag+`sub_10010E994` nonce++ with
+    increment width `0EACE8(method)` (=12 for <38, table for 38-47);
+    `cipher+104==8` (8-byte counter) is Brook-only — conforms.
+  - Deferred (documented, not implemented): `+114` hex-key passwords
+    (64-hex → sodium_hex2bin → "ps-subkey" HKDF, 4-byte length fields,
+    32-byte first-write prefix) — a separate PacketTunnel feature arm
+    the SS backend does not model yet.
+  - Quirk: `sub_100110228` writes the first-payload len16 via
+    `bswap32(v31)>>16`, silently truncating a >64KiB first write; our
+    `emit_first` caps the first record at u16::MAX and spills the rest
+    into normal records — interoperable superset, noted.
