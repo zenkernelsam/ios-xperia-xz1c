@@ -1254,3 +1254,15 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   `key_len_for` exactly. The SS cipher surface — chunked/sodium
   engines, +114/+115/+116/+117, OTA, padding, UoT, salt/key/nonce
   tables — is closed in both directions.
+- supports* audit round: `supportsXudp` (udp==3 && VLESS|Vmess),
+  `supportsTFO` (tfo&&plugin=="none" || pluginParam.tfo.boolValue),
+  `maybeSupportsHTTP2` (!supportsHTTP2 && h2 && obfs∉{ws,wss,websocket}
+  && supportsBackendTLS && !supportsWebsocketTLS:ret) and
+  `supportsWebsocketTLS:`'s Option contract (gost route=wss→Some(true),
+  ws→Some(false); v2ray websocket+mux-falsy→Some(tls), mux truthy or
+  absent→None) — all match field-for-field. `supportsFallback` is a
+  ONE-SHOT per-server gate owned by `DLWPolicyFeedback fallback` /
+  `fallbackWithGroup:` — proxy-group health-check machinery
+  (`DLWGroupTester`, parked with `proxy-test-url`): without the feedback
+  caller the predicate is dead code, so it stays an evidence-backed park
+  rather than an unimplemented hole.
