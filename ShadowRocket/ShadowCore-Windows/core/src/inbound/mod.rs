@@ -1660,6 +1660,83 @@ mod tests {
         );
     }
 
+    /// `flags & 0x1800` on `lookupWithPendingData:result:` —
+    /// `rewriteRequestWithHost:path:hop:` runs when `hasHopRequest` (a
+    /// `Connection: keep-alive`/`upgrade` token): an absolute-form target
+    /// is cut to origin-form and the hop lines (connection, keep-alive,
+    /// te, trailers, upgrade) are deleted; `proxy-*`/`transfer-encoding`
+    /// pass through. Without a hop token the head is sent as received.
+    #[test]
+    fn http_forward_rewrites_the_head_when_hop_headers_declare_it() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 2048];
+            let n = s.read(&mut b).unwrap();
+            tx.send(b[..n].to_vec()).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let (mut c, s) = pair();
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, None, None, None));
+        c.write_all(
+            b"GET http://example.com:8080/x?q=1 HTTP/1.1\r\nHost: example.com:8080\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nTE: gzip\r\nTrailers: x\r\nTrailer: y\r\nTransfer-Encoding: chunked\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic dQ==\r\nX-A: b\r\n\r\n",
+        )
+        .unwrap();
+        let got = rx.recv().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            "GET /x?q=1 HTTP/1.1\r\nHost: example.com:8080\r\nTrailer: y\r\nTransfer-Encoding: chunked\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic dQ==\r\nX-A: b\r\n\r\n",
+            "absolute-form cut to origin-form; hop lines deleted; the rest verbatim"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["example.com:8080".to_string()]
+        );
+    }
+
+    /// An upgrade request's Connection/Upgrade lines carry
+    /// `preserveForUpgrade` — they survive the rewrite; the other hop
+    /// headers are still deleted.
+    #[test]
+    fn http_forward_preserves_connection_and_upgrade_on_an_upgrade_request() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 2048];
+            let n = s.read(&mut b).unwrap();
+            tx.send(b[..n].to_vec()).unwrap();
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let (mut c, s) = pair();
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, None, None, None));
+        c.write_all(
+            b"GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nConnection: upgrade\r\nUpgrade: websocket\r\nKeep-Alive: x\r\n\r\n",
+        )
+        .unwrap();
+        let got = rx.recv().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            "GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+            "Connection+Upgrade preserved, Keep-Alive deleted, URI cut to origin-form"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
     /// An origin-form target takes `host:port` from the `Host` header;
     /// no usable host disconnects without a dial.
     #[test]

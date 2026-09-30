@@ -2328,3 +2328,32 @@ when it is not); `socks5Reject` sends status 2 + `usage.reject`.
 - The reply head (`[05 00 00 atyp TCP-local-addr UDP-port]`) already
   matched.
 `cargo test --release inbound::` — 32 pass / 0 fail.
+
+## A121 — plain-HTTP forward head is REWRITTEN, not verbatim
+
+Correction to the earlier "verbatim" reading: `lookupWithPendingData:result:`
+runs `pendingData.rewriteRequestWithHost:path:hop:` (0,0,hasHopRequest)
+under `flags & 0x1800` — every non-CONNECT forward (0x1000) qualifies.
+`DLWHTTPParserContext` runs the head through llhttp (settings
+`unk_100718D28`: on_protocol/on_url/on_header_field/on_header_value) and
+applies the collected range edits in reverse:
+- `hasHopRequest` = `fparser.flags & 0x1405` — effectively a
+  `Connection: keep-alive` or `upgrade` token; without one the head is
+  forwarded as received (the earlier verbatim tests still hold).
+- `on_url`: absolute-form targets lose `scheme://authority`
+  (origin-form), an authority with no path becomes `/`; a target
+  starting with `/` or an `RTSP` version sets `skip` — nothing changes.
+- `on_header_*` deletes whole lines for `connection`, `keep-alive`,
+  `te`, `trailers` (the binary's match is the 8-char plural), `upgrade`;
+  `connection`/`upgrade` mods are `preserveForUpgrade` and survive on an
+  upgrade request (`parser.upgrade && method != 5`).
+- `trailer` (singular), `transfer-encoding`, `proxy-authenticate`,
+  `proxy-authorization`, `proxy-connection`, `x-surge-skip-scripting`,
+  `x-surge-policy`, `host` and every other header pass through verbatim.
+- `sub_10001DC10` extends each deletion's range back over the preceding
+  CRLF/whitespace — equivalent to dropping the whole line.
+- `rewrite_forward_head` in http.rs applies the same edits before the
+  `HttpForward` head is stored.
+Tests `http_forward_rewrites_the_head_when_hop_headers_declare_it` and
+`http_forward_preserves_connection_and_upgrade_on_an_upgrade_request`.
+`cargo test --release inbound::` — 34 pass / 0 fail.

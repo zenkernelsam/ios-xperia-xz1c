@@ -1,6 +1,8 @@
 //! HTTP handshake -> a `Request`: CONNECT answers 200 once the node
 //! connects; a plain request (`method != 5` upstream) is looked up on its
-//! target and the head rides to the node verbatim as the pending payload.
+//! target and the head rides to the node as the pending payload —
+//! rewritten by `rewrite_forward_head` the way the original's
+//! `rewriteRequestWithHost:path:hop:` arm cuts it.
 
 use super::{Request, ShareAuth};
 use crate::io_util::Conn;
@@ -73,7 +75,145 @@ pub fn handshake(c: &mut Conn, auth: Option<&ShareAuth>) -> Result<Request, Stri
     let Some(target) = forward_target(&target, host_header.as_deref()) else {
         return Err("no host for a forwarded request".into());
     };
+    rewrite_forward_head(&mut head);
     Ok(Request::http_forward(target, head))
+}
+
+/// `lookupWithPendingData:result:`'s `flags & 0x1800` arm — the pending
+/// head does not go out untouched: `rewriteRequestWithHost:path:hop:`
+/// (nil host/nil path, hop = `hasHopRequest`) re-parses it with llhttp
+/// and applies the range edits the callbacks collect. With both nil the
+/// implicit mods are the whole story:
+///   * an absolute-form target is cut to origin-form — the
+///     `scheme://authority` prefix is dropped, an authority with no path
+///     becomes `/`;
+///   * the hop lines `connection`, `keep-alive`, `te`, `trailers` (the
+///     plural only — the binary's match is 8 chars), and `upgrade` are
+///     deleted whole-line; `trailer`, `transfer-encoding`, `proxy-*`,
+///     `x-surge-*` and every other header are forwarded as sent;
+///   * on an upgrade request the connection/upgrade deletions carry
+///     `preserveForUpgrade` and stay.
+/// The pass runs only when the request declared hop semantics —
+/// `fparser.flags & 0x1405`, i.e. a `Connection: keep-alive` or
+/// `upgrade` token — and an origin-form target or an RTSP version sets
+/// `skip` and short-circuits it.
+fn rewrite_forward_head(head: &mut Vec<u8>) {
+    let Some(nl) = head.iter().position(|&b| b == b'\n') else {
+        return;
+    };
+    let first_end = if nl > 0 && head[nl - 1] == b'\r' {
+        nl - 1
+    } else {
+        nl
+    };
+    let first = &head[..first_end];
+    let Some(sp1) = first.iter().position(|&b| b == b' ') else {
+        return;
+    };
+    let Some(sp2) = first[sp1 + 1..].iter().position(|&b| b == b' ') else {
+        return;
+    };
+    let target_start = sp1 + 1;
+    let target_end = target_start + sp2;
+    let version = &first[target_end + 1..];
+    if version.starts_with(b"RTSP") || head[target_start] == b'/' {
+        return; // `skip` — the head goes out untouched
+    }
+    // `hasHopRequest` — the llhttp flags that can be set by client bytes
+    // are F_CONNECTION_KEEP_ALIVE and F_CONNECTION_UPGRADE.
+    let mut hop = false;
+    let mut conn_upgrade = false;
+    let mut upgrade_hdr = false;
+    let mut deletes: Vec<(usize, usize)> = Vec::new();
+    let mut pos = nl + 1;
+    while pos < head.len() {
+        let le = head[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i + 1)
+            .unwrap_or(head.len());
+        let mut content = &head[pos..le];
+        if content.ends_with(b"\r\n") {
+            content = &content[..content.len() - 2];
+        } else if content.ends_with(b"\n") {
+            content = &content[..content.len() - 1];
+        }
+        if content.is_empty() {
+            break;
+        }
+        if let Some(colon) = content.iter().position(|&b| b == b':') {
+            let name = &content[..colon];
+            if name.eq_ignore_ascii_case(b"connection") {
+                deletes.push((pos, le));
+                for tok in content[colon + 1..].split(|&b| b == b',') {
+                    let tok = trim_ascii(tok);
+                    if tok.eq_ignore_ascii_case(b"keep-alive") {
+                        hop = true;
+                    } else if tok.eq_ignore_ascii_case(b"upgrade") {
+                        hop = true;
+                        conn_upgrade = true;
+                    }
+                }
+            } else if name.eq_ignore_ascii_case(b"keep-alive")
+                || name.eq_ignore_ascii_case(b"te")
+                || name.eq_ignore_ascii_case(b"trailers")
+            {
+                deletes.push((pos, le));
+            } else if name.eq_ignore_ascii_case(b"upgrade") {
+                upgrade_hdr = true;
+                deletes.push((pos, le));
+            }
+        }
+        pos = le;
+    }
+    if !hop {
+        return;
+    }
+    // `preserveForUpgrade` — an upgrade request keeps its Connection and
+    // Upgrade lines; every other deletion still applies.
+    if conn_upgrade && upgrade_hdr {
+        deletes.retain(|&(s, _)| {
+            let line = &head[s..];
+            let name_end = line.iter().position(|&b| b == b':').unwrap_or(0);
+            !line[..name_end].eq_ignore_ascii_case(b"connection")
+                && !line[..name_end].eq_ignore_ascii_case(b"upgrade")
+        });
+    }
+    // `on_url` — absolute-form is cut to origin-form: drop
+    // `scheme://authority`, keep everything from the path; an authority
+    // with no path becomes `/`. A target with no scheme is left alone.
+    let target = &head[target_start..target_end];
+    let new_target: Vec<u8> = match target.windows(3).position(|w| w == b"://") {
+        Some(sep) => {
+            let after = &target[sep + 3..];
+            match after.iter().position(|&b| b == b'/') {
+                Some(i) => after[i..].to_vec(),
+                None => b"/".to_vec(),
+            }
+        }
+        None => target.to_vec(),
+    };
+    let mut out = Vec::with_capacity(head.len() + new_target.len());
+    out.extend_from_slice(&head[..target_start]);
+    out.extend_from_slice(&new_target);
+    out.extend_from_slice(&head[target_end..nl + 1]);
+    let mut pos = nl + 1;
+    let mut di = 0;
+    while pos < head.len() {
+        if di < deletes.len() && deletes[di].0 == pos {
+            pos = deletes[di].1;
+            di += 1;
+            continue;
+        }
+        let le = head[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i + 1)
+            .unwrap_or(head.len());
+        out.extend_from_slice(&head[pos..le]);
+        pos = le;
+    }
+    *head = out;
 }
 
 /// `splitNetLocation:host:port:` over the authority an `http://` URI or a
