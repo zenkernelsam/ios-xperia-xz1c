@@ -128,7 +128,8 @@ pub(crate) struct Cfg {
     /// `randomHost` result — already resolved (randomHosts → peer → host).
     pub host: String,
     pub port: u16,
-    /// `usingTLS` — only used for the Host port-elision rule.
+    /// `usingTLS || supportsBackendTLS` — only used for the Host
+    /// port-elision rule's 443-vs-80 default.
     pub tls: bool,
     /// `skipHTTPHostPort` rule manager flag.
     pub skip_port: bool,
@@ -146,7 +147,7 @@ impl Cfg {
         Cfg {
             host: obfs::random_host(srv),
             port: srv.port,
-            tls,
+            tls: tls || srv.supports_backend_tls(),
             skip_port: crate::rules::skip_http_host_port(),
             headers: obfs::headers(srv),
             early: parse_early_data_path(&srv.path),
@@ -172,7 +173,7 @@ impl Cfg {
         Cfg {
             host,
             port: srv.port,
-            tls,
+            tls: tls || srv.supports_backend_tls(),
             skip_port: crate::rules::skip_http_host_port(),
             headers,
             early: parse_early_data_path(&srv.plugin_param_get("path").unwrap_or_default()),
@@ -1180,6 +1181,19 @@ mod tests {
         // The close frame ends the stream.
         assert_eq!(ws.read(&mut buf).unwrap(), 0);
         server.join().unwrap();
+    }
+
+    /// `websocketWriteHandshakeWithString:` picks the 443 default when
+    /// `usingTLS || supportsBackendTLS` — a backend-TLS type (Trojan) with
+    /// `tls` unset still lands on the TLS default, a plain SS node does not.
+    #[test]
+    fn host_port_default_reads_supports_backend_tls() {
+        let mut srv = Server::default();
+        srv.kind = "Trojan".into();
+        srv.host = "cdn.test".into();
+        assert!(Cfg::for_server(&srv, false).tls);
+        srv.kind = "SS".into();
+        assert!(!Cfg::for_server(&srv, false).tls);
     }
 
     /// `parseEarlyDataPath:` — the `ed=` token matrix: separator picks the
