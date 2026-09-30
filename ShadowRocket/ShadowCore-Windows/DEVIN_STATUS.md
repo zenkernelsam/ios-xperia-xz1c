@@ -2316,3 +2316,15 @@ when it is not); `socks5Reject` sends status 2 + `usage.reject`.
 - Test `socks5_reports_the_dial_result_not_a_premature_success` now
   asserts BND == the accepted socket's local addr.
 `cargo test --release inbound::` — 32 pass / 0 fail.
+
+## A120 — `socks5RelayWithRequest:` UDP-associate socket shape
+
+- The UDP socket binds `port 0` on the wildcard interface (GCDAsyncUdpSocket
+  `bindToPort:interface:nil`), NOT the TCP local address — we bound the
+  local IP, which refuses datagrams that arrive via another interface.
+  Now the wildcard of the TCP socket's family.
+- `setMaxReceiveIPv4BufferSize:1500`/v6:1500 truncates a client datagram
+  at 1500 bytes before the head is parsed — `n.min(1500)` now.
+- The reply head (`[05 00 00 atyp TCP-local-addr UDP-port]`) already
+  matched.
+`cargo test --release inbound::` — 32 pass / 0 fail.

@@ -1032,11 +1032,15 @@ fn udp_associate(
     // `socks5RelayWithRequest:` binds and accepts unconditionally — a UDP-
     // incapable backend is handled per destination, where the socket the
     // flow gets is simply a direct one.
-    // The reply's BND.ADDR is the TCP socket's local address, BND.PORT the
-    // UDP socket's - what `socks5RelayWithRequest:` builds from
-    // `localAddress` + `udpSocket.localPort`.
+    // `bindToPort:0 interface:nil` is the wildcard of the TCP socket's
+    // family, not the TCP local address — a datagram is accepted however
+    // it reaches the host.
     let local_ip = conn.local_addr()?.ip();
-    let udp = match UdpSocket::bind((local_ip, 0)) {
+    let wildcard = match local_ip {
+        IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+    let udp = match UdpSocket::bind((wildcard, 0)) {
         Ok(u) => u,
         Err(e) => {
             req.refuse(conn);
@@ -1122,6 +1126,9 @@ fn udp_associate(
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => return Ok(()),
                 };
+                // `setMaxReceiveIPv4/6BufferSize:1500` — the original
+                // truncates a client datagram at 1500 bytes.
+                let n = n.min(1500);
                 match client {
                     None => client = Some(src),
                     Some(known) if known != src => continue,
