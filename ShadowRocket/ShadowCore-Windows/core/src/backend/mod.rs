@@ -344,21 +344,153 @@ impl Server {
         }
     }
 
-    /// `-[DLWServer obfsHost]` — `obfsParameters.host`: a `{...}` dict's
-    /// `host` key; a bare `obfs-param` string IS the host (the binary
-    /// normalizes it to `{"host": s}`); `"{}"`/empty produce nothing.
+    /// `-[DLWServer obfsHost]` — `obfsParameters.host` after `parseDictionary:`:
+    /// a bare `obfs-param` string IS the host (sanitized); `"{}"`/empty produce
+    /// nothing. A dict with `headers`/`options` keys takes the `host` key, then
+    /// promotes `headers`' first `Host` (any case) when `host` is empty. A dict
+    /// with neither key is legacy: the `Host` key (any case) carries the host.
     pub fn obfs_host(&self) -> String {
-        let p = self.obfs_param.trim();
+        let p = obfs_str_raw(&self.obfs_param);
         if p.is_empty() || p == "{}" {
             return String::new();
         }
-        if p.starts_with('{') && p.ends_with('}') {
-            return serde_json::from_str::<serde_json::Value>(p)
-                .ok()
-                .and_then(|v| v.get("host")?.as_str().map(str::to_string))
+        // `{...}` shape with a failed/non-dict JSON parse keeps host empty —
+        // the bare-string arm only fires when the braces are absent.
+        if p.starts_with('{') && p.ends_with('}') && self.obfs_dict().is_none() {
+            return String::new();
+        }
+        let Some(d) = self.obfs_dict() else {
+            return p;
+        };
+        if d.contains_key("headers") || d.contains_key("options") {
+            let mut host = d.get("host").map(obfs_str).unwrap_or_default();
+            if host.is_empty() {
+                if let Some((_, v)) = d
+                    .get("headers")
+                    .and_then(|h| h.as_object())
+                    .and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")))
+                {
+                    host = obfs_str(v);
+                }
+            }
+            return host;
+        }
+        d.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+            .map(|(_, v)| obfs_str(v))
+            .unwrap_or_default()
+    }
+
+    /// The `obfs-param` JSON object — `parseDictionary:`'s input. `None` for
+    /// empty/`"{}"`/non-JSON/bare-host strings.
+    pub(crate) fn obfs_dict(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let p = obfs_str_raw(&self.obfs_param);
+        if p.is_empty() || p == "{}" || !(p.starts_with('{') && p.ends_with('}')) {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(&p)
+            .ok()?
+            .as_object()
+            .cloned()
+    }
+
+    /// `+[DLWServerObfsParameters treatsLegacyDictionaryAsHeadersForObfs:]` —
+    /// a flat obfs dict lands in `headers` for the HTTP-family obfs names, in
+    /// `options` for everything else.
+    pub(crate) fn obfs_legacy_to_headers(&self) -> bool {
+        matches!(
+            self.obfs.as_str(),
+            "http" | "ws" | "h1" | "wss" | "httpupgrade" | "xhttp" | "grpc" | "websocket"
+        )
+    }
+
+    /// `obfsParameters.headers` — structured arm: `dict["headers"]` with every
+    /// key/value sanitized, minus the first `Host` (any case) which promoted
+    /// to `obfs_host`. Legacy arm on an HTTP-family obfs: every flat key
+    /// stringified (the `Host` key already went to `obfs_host`). Any other
+    /// shape leaves it empty.
+    pub fn obfs_headers(&self) -> Vec<(String, String)> {
+        let Some(d) = self.obfs_dict() else {
+            return Vec::new();
+        };
+        if d.contains_key("headers") || d.contains_key("options") {
+            let Some(h) = d.get("headers").and_then(|v| v.as_object()) else {
+                return Vec::new();
+            };
+            let mut host_removed = false;
+            return h
+                .iter()
+                .filter_map(|(k, v)| {
+                    let k = obfs_str_raw(k);
+                    let v = obfs_str(v);
+                    if k.is_empty() || v.is_empty() {
+                        return None;
+                    }
+                    if !host_removed && k.eq_ignore_ascii_case("host") {
+                        host_removed = true;
+                        return None;
+                    }
+                    Some((k, v))
+                })
+                .collect();
+        }
+        if !self.obfs_legacy_to_headers() {
+            return Vec::new();
+        }
+        d.iter()
+            .filter_map(|(k, v)| {
+                let k = obfs_str_raw(k);
+                if k.is_empty() || k.eq_ignore_ascii_case("host") {
+                    return None;
+                }
+                let v = obfs_str(v);
+                (!v.is_empty()).then(|| (k, v))
+            })
+            .collect()
+    }
+
+    /// `obfsParameters.options` — structured arm:
+    /// `normalizedOptionsDictionary(dict["options"])` (non-null values pass
+    /// verbatim). Legacy arm on a non-HTTP-family obfs: every flat key
+    /// verbatim (the `Host` key went to `obfs_host`); on `xhttp`, a `""` key
+    /// carrying a dict merges its normalized entries instead. HTTP-family
+    /// legacy leaves options empty — the flat keys became `headers`.
+    pub fn obfs_options(&self) -> serde_json::Map<String, serde_json::Value> {
+        let Some(d) = self.obfs_dict() else {
+            return serde_json::Map::new();
+        };
+        if d.contains_key("headers") || d.contains_key("options") {
+            return d
+                .get("options")
+                .and_then(|v| v.as_object())
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| {
+                            let k = obfs_str_raw(k);
+                            (!k.is_empty() && !v.is_null()).then(|| (k, v.clone()))
+                        })
+                        .collect()
+                })
                 .unwrap_or_default();
         }
-        p.to_string()
+        let headers_arm = self.obfs_legacy_to_headers();
+        let mut out = serde_json::Map::new();
+        for (k, v) in &d {
+            let k = obfs_str_raw(k);
+            if k.is_empty() {
+                if self.obfs == "xhttp" {
+                    if let Some(inner) = v.as_object() {
+                        out.extend(inner.iter().filter_map(|(k, v)| {
+                            let k = obfs_str_raw(k);
+                            (!k.is_empty() && !v.is_null()).then(|| (k, v.clone()))
+                        }));
+                    }
+                }
+            } else if !k.eq_ignore_ascii_case("host") && !headers_arm && !v.is_null() {
+                out.insert(k, v.clone());
+            }
+        }
+        out
     }
 
     /// `-[DLWServer fragment]` → `DLWServerFragment parseFragment:` — the
@@ -1500,12 +1632,9 @@ impl Server {
         if !self.random_hosts.is_empty() {
             return;
         }
-        let json = self.obfs_param.starts_with('{') && self.obfs_param.ends_with('}');
+        let json = self.obfs_param.trim().starts_with('{') && self.obfs_param.trim().ends_with('}');
         let host = if json {
-            serde_json::from_str::<serde_json::Value>(&self.obfs_param)
-                .ok()
-                .and_then(|v| v.get("host")?.as_str().map(str::to_string))
-                .unwrap_or_default()
+            self.obfs_host()
         } else {
             self.obfs_param.clone()
         };
@@ -1559,6 +1688,42 @@ fn boolish(v: &serde_json::Value) -> bool {
         serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
         _ => false,
     }
+}
+
+/// `sub_1000289F4` — the obfs-param stringify: `description` (NSString passes
+/// through, NSNumber prints its value, nil/NSNull → ""), trimmed of leading
+/// and trailing `whitespaceAndNewlineCharacterSet`, then every interior
+/// `newlineCharacterSet` member removed.
+fn obfs_str(v: &serde_json::Value) -> String {
+    let s = match v {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Null => "",
+        serde_json::Value::Bool(b) => {
+            if *b {
+                "1"
+            } else {
+                "0"
+            }
+        }
+        serde_json::Value::Number(n) => return obfs_str_raw(&n.to_string()),
+        other => return obfs_str_raw(&other.to_string()),
+    };
+    obfs_str_raw(s)
+}
+
+/// The string arm of `sub_1000289F4` — trim whitespace+newlines at both ends,
+/// then drop every newline character (`\n`, `\r`, `\x0b`, `\x0c`, NEL,
+/// LS, PS) anywhere in what remains.
+fn obfs_str_raw(s: &str) -> String {
+    s.trim_matches(|c: char| c.is_whitespace())
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\n' | '\r' | '\x0b' | '\x0c' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            )
+        })
+        .collect()
 }
 
 /// NSString `boolValue` — the receiver is scanned past leading whitespace;
@@ -3988,6 +4153,68 @@ pub(crate) mod chain_tests {
         // Untyped/default → bare host.
         let d = node("SSocks5", 1);
         assert_eq!(d.tls_peer().0, d.host);
+    }
+
+    /// `-[DLWServerObfsParameters parseDictionary:]` — the two arms: a dict
+    /// carrying `headers`/`options` reads structured fields (with the `Host`
+    /// header promoting to `obfsHost` when `host` is empty); a flat dict is
+    /// legacy — `Host` (any case) is the host, every other key lands in
+    /// `headers` on HTTP-family obfs or `options` elsewhere.
+    #[test]
+    fn obfs_params_follow_the_parse_dictionary_arms() {
+        // Bare string → host verbatim (whitespace/newlines sanitized).
+        let mut s = node("Vmess", 1);
+        s.obfs_param = " obfs.test \n".into();
+        assert_eq!(s.obfs_host(), "obfs.test");
+        // Structured dict: host key + headers' Host promotes only when host empty.
+        s.obfs_param =
+            r#"{"host":"h.test","headers":{"Host":"ignored.test","X-A":"1"},"options":{"k":1}}"#
+                .into();
+        assert_eq!(s.obfs_host(), "h.test");
+        assert_eq!(s.obfs_headers(), vec![("X-A".to_string(), "1".to_string())]);
+        assert_eq!(s.obfs_options().get("k"), Some(&serde_json::json!(1)));
+        s.obfs_param = r#"{"headers":{"Host":"promoted.test"}}"#.into();
+        assert_eq!(s.obfs_host(), "promoted.test");
+        assert!(s.obfs_headers().is_empty(), "Host promoted out of headers");
+        // Legacy flat dict on an HTTP-family obfs → headers; Host → obfsHost.
+        s.obfs = "websocket".into();
+        s.obfs_param = r#"{"Host":"legacy.test","X-Mark":"9","Skip":null}"#.into();
+        assert_eq!(s.obfs_host(), "legacy.test");
+        assert_eq!(
+            s.obfs_headers(),
+            vec![("X-Mark".to_string(), "9".to_string())]
+        );
+        assert!(
+            s.obfs_options().is_empty(),
+            "HTTP-family flat dict → headers only"
+        );
+        // Legacy flat dict on a non-HTTP obfs → options, verbatim values.
+        s.obfs = "mkcp".into();
+        s.obfs_param = r#"{"host":"mkcp.test","header":"utp","mtu":1350,"drop":null}"#.into();
+        assert_eq!(s.obfs_host(), "mkcp.test");
+        assert!(s.obfs_headers().is_empty());
+        let o = s.obfs_options();
+        assert_eq!(o.get("header").and_then(|v| v.as_str()), Some("utp"));
+        assert_eq!(o.get("mtu").and_then(|v| v.as_u64()), Some(1350));
+        assert!(!o.contains_key("drop"), "NSNull values dropped");
+        assert!(!o.contains_key("host"), "Host promoted out of options");
+        // xhttp quirk: a ""-keyed dict merges its entries into options even
+        // though xhttp is HTTP-family.
+        s.obfs = "xhttp".into();
+        s.obfs_param = r#"{"":{"extra":"1"},"X-A":"2"}"#.into();
+        assert_eq!(
+            s.obfs_options().get("extra").and_then(|v| v.as_str()),
+            Some("1")
+        );
+        assert_eq!(s.obfs_headers(), vec![("X-A".to_string(), "2".to_string())]);
+        // "{}" is empty; a brace-shaped string whose JSON fails keeps host
+        // empty; a non-brace string — even JSON — IS the bare host.
+        s.obfs_param = "{}".into();
+        assert!(s.obfs_host().is_empty() && s.obfs_options().is_empty());
+        s.obfs_param = "{bad json}".into();
+        assert!(s.obfs_host().is_empty(), "brace shape + bad JSON → nothing");
+        s.obfs_param = "[1,2]".into();
+        assert_eq!(s.obfs_host(), "[1,2]", "no braces → bare-string arm");
     }
 
     /// `-[DLWServer supportsPluginMux]` — the decoded plugin table.

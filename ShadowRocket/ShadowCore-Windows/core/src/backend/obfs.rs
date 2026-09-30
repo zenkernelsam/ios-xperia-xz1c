@@ -53,21 +53,11 @@ pub(crate) fn random_host(srv: &Server) -> String {
     }
 }
 
-/// `obfsParams.headers` — the `headers` object inside the `obfs-param` JSON,
-/// kept in document order the way the dictionary enumerates.
+/// `obfsParams.headers` — `Server::obfs_headers` resolves the
+/// `parseDictionary:` arms: structured `headers`, or a flat dict on an
+/// HTTP-family obfs. `Host` never appears here — it promoted to `obfsHost`.
 pub(crate) fn headers(srv: &Server) -> Vec<(String, String)> {
-    if srv.obfs_param.is_empty() {
-        return Vec::new();
-    }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&srv.obfs_param) else {
-        return Vec::new();
-    };
-    let Some(h) = v.get("headers").and_then(|h| h.as_object()) else {
-        return Vec::new();
-    };
-    h.iter()
-        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-        .collect()
+    srv.obfs_headers()
 }
 
 /// Build the HTTP upgrade request — `httpRequstWrap:host:` verbatim.

@@ -229,11 +229,7 @@ impl Cfg {
             other => return Err(format!("sudoku: unsupported method {other:?}")),
         };
 
-        let opts: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str::<serde_json::Value>(&srv.obfs_param)
-                .ok()
-                .and_then(|v| v.get("options")?.as_object().cloned())
-                .unwrap_or_default();
+        let opts = srv.obfs_options();
 
         let table_mode = opt_str(&opts, "table-type").unwrap_or_else(|| "prefer_entropy".into());
 

@@ -126,14 +126,10 @@ fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
     // mkcp-obfs head stamped on every datagram. Empty/"none"/unknown all
     // land `obfs=nil` (`obfsWithName:config:` returns nil); the config
     // passed to the obfs is always the empty dict — no `domain`.
-    let obfs = serde_json::from_str::<serde_json::Value>(&srv.obfs_param)
-        .ok()
-        .and_then(|v| {
-            v.get("options")?
-                .get("header")?
-                .as_str()
-                .map(str::to_string)
-        })
+    let obfs = srv
+        .obfs_options()
+        .get("header")
+        .and_then(|v| v.as_str().map(str::to_string))
         .filter(|h| !h.is_empty() && h != "none")
         .and_then(|h| mkcp::Obfs::new(&h, None));
     let transport = crate::quic::transport_config(srv.keepalive, &srv.proto);
@@ -149,10 +145,8 @@ fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
 /// `tls=` server TLS-wraps the kcp stream (the `kcpSSL*` BIO pair — in Rust
 /// that is just `connect_over_with` over the stream, the same TLS records).
 fn mkcp_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
-    let opts = serde_json::from_str::<serde_json::Value>(&srv.obfs_param)
-        .ok()
-        .and_then(|v| v.get("options").cloned());
-    let cfg = mkcp::Cfg::from_options(opts.as_ref());
+    let opts = srv.obfs_options();
+    let cfg = mkcp::Cfg::from_options(Some(&serde_json::Value::Object(opts)));
     let addr = crate::dns_tunnel::resolve_udp_dial(&srv.dial_host(), srv.final_port())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "resolve fail"))?;
     let io = mkcp::connect(addr, cfg)?.stream();
