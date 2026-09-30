@@ -2698,6 +2698,20 @@ impl Registry {
     }
 }
 
+/// `serverWithName:group:`'s answer — the resolved server (`nil` for a
+/// `DIRECT`/`REJECT` terminal), the chased group out-param, and the
+/// terminal name `maybeVpnWithHost:` stores on the result.
+pub struct BoundAnswer {
+    /// The bound server — `nil` for a `DIRECT`/`REJECT` terminal.
+    pub server: Option<Server>,
+    /// `serverWithName:group:`'s out-param — the last group the chase
+    /// went through, reported even when no server comes back.
+    pub group: Option<String>,
+    /// The terminal name `maybeVpnWithHost:` stores on the result —
+    /// `None` leaves the decision's existing `name` alone.
+    pub name: Option<String>,
+}
+
 /// `DLWServerManager`'s per-flow backend table: `maybeVpnWithHost:` binds a
 /// decision's server and the stream builds its backend through
 /// `backendWithServer:depth:`. Backends are built once per node and cached —
@@ -2740,30 +2754,52 @@ impl Dispatch {
     }
 
     /// `serverWithName:group:` — the server a policy name binds. `PROXY`
-    /// resolves the default policy through `proxyNameAtIndex` — a group
-    /// name there is chased per flow with the destination host, so a
-    /// `load-balance`/`url-test` selection rotates live. The second
-    /// return is `lookupMatchedPolicy:group:`'s out-param — the last
-    /// group the chase went through — which `PolicyFeedback` needs to
-    /// rotate on failure.
+    /// seeds the default policy; a group name (either way) is chased
+    /// through `_proxyServerResultWithGroup:speedTest:depth:` per flow
+    /// with the destination host, so a `load-balance`/`url-test`
+    /// selection rotates live. The `group` field is the out-param — the
+    /// last group the chase went through — which `PolicyFeedback` needs
+    /// to rotate on failure; it is reported even when the terminal is
+    /// `DIRECT`/`REJECT` and no server comes back.
     pub fn bound(
         &self,
         name: &str,
         host: Option<&str>,
         rules: &crate::rules::Rules,
-    ) -> Option<(Server, Option<String>)> {
-        if name.eq_ignore_ascii_case("PROXY") {
-            let (terminal, group) = rules.resolve_policy_with_host(&self.default_policy, host);
-            let srv = self
-                .cfg
-                .server_named(&terminal)
-                .cloned()
-                .unwrap_or_else(|| self.current.clone());
-            return Some((srv, group.map(|g| g.name.clone())));
+    ) -> Option<BoundAnswer> {
+        // The binary returns nil for an empty name or an empty server
+        // table before ever touching the group chase.
+        if name.is_empty() || self.cfg.servers.is_empty() {
+            return None;
         }
-        self.cfg
-            .bound_server(name, &self.current)
-            .map(|s| (s, None))
+        let seed = if name.eq_ignore_ascii_case("PROXY") {
+            self.default_policy.as_str()
+        } else {
+            name
+        };
+        let (terminal, group) = rules.resolve_policy_with_host(seed, host);
+        let group = group.map(|g| g.name.clone());
+        // `serverWithName:` answers nil for DIRECT/REJECT terminals —
+        // `maybeVpnWithHost:` still stores the chased group and the
+        // terminal name on the result.
+        let server = if terminal.eq_ignore_ascii_case("DIRECT")
+            || terminal.eq_ignore_ascii_case("REJECT")
+            || terminal.to_ascii_uppercase().starts_with("REJECT-")
+        {
+            None
+        } else {
+            Some(
+                self.cfg
+                    .server_named(&terminal)
+                    .cloned()
+                    .unwrap_or_else(|| self.current.clone()),
+            )
+        };
+        Some(BoundAnswer {
+            server,
+            group,
+            name: Some(terminal),
+        })
     }
 
     /// The backend a bound server carries on. `current` returns the running
@@ -5376,24 +5412,40 @@ mod mux_dispatch_tests {
         let dispatch = Dispatch::new(Arc::new(cfg), current, Arc::clone(&default));
         let rules = crate::rules::load("FINAL,PROXY\n").unwrap();
         // The running node answers with the built backend itself.
-        let bound = dispatch.bound("PROXY", None, &rules).unwrap().0;
+        let bound = dispatch
+            .bound("PROXY", None, &rules)
+            .unwrap()
+            .server
+            .unwrap();
         let picked = dispatch.backend_for(&bound, &rules).unwrap();
         assert!(Arc::ptr_eq(&picked, &default));
         // A named node builds its own backend — a socks5 one here — and a
         // dial through it lands at that node's relay (the CONNECT itself is
         // refused for the unresolvable target, but the request proves which
         // node was asked).
-        let bound = dispatch.bound("NODE-B", None, &rules).unwrap().0;
+        let bound = dispatch
+            .bound("NODE-B", None, &rules)
+            .unwrap()
+            .server
+            .unwrap();
         let picked = dispatch.backend_for(&bound, &rules).unwrap();
         assert_eq!(picked.name(), "socks5");
         let _ = picked.dial("probe.test:443");
         assert_eq!(reached.join().unwrap(), ("probe.test".to_string(), 443));
         // Built once — the cache returns the same object.
-        let bound = dispatch.bound("NODE-B", None, &rules).unwrap().0;
+        let bound = dispatch
+            .bound("NODE-B", None, &rules)
+            .unwrap()
+            .server
+            .unwrap();
         let again = dispatch.backend_for(&bound, &rules).unwrap();
         assert!(Arc::ptr_eq(&picked, &again));
         // A miss binds the running node, group names included.
-        let bound = dispatch.bound("GROUP-A", None, &rules).unwrap().0;
+        let bound = dispatch
+            .bound("GROUP-A", None, &rules)
+            .unwrap()
+            .server
+            .unwrap();
         let picked = dispatch.backend_for(&bound, &rules).unwrap();
         assert!(Arc::ptr_eq(&picked, &default));
     }
@@ -5419,14 +5471,76 @@ mod mux_dispatch_tests {
         let rules =
             crate::rules::load("[Proxy Group]\nlb = load-balance, node-a, node-b\n").unwrap();
         // Distinct hosts rotate through the group's members.
-        let first = dispatch.bound("PROXY", Some("h1"), &rules).unwrap().0.title;
-        let second = dispatch.bound("PROXY", Some("h2"), &rules).unwrap().0.title;
+        let first = dispatch
+            .bound("PROXY", Some("h1"), &rules)
+            .unwrap()
+            .server
+            .unwrap()
+            .title;
+        let second = dispatch
+            .bound("PROXY", Some("h2"), &rules)
+            .unwrap()
+            .server
+            .unwrap()
+            .title;
         assert_eq!(first, "NODE-A");
         assert_eq!(second, "NODE-B");
         // A host that already bound stays bound (the LRU-sticky arm).
         assert_eq!(
-            dispatch.bound("PROXY", Some("h1"), &rules).unwrap().0.title,
+            dispatch
+                .bound("PROXY", Some("h1"), &rules)
+                .unwrap()
+                .server
+                .unwrap()
+                .title,
             "NODE-A"
         );
+    }
+
+    /// `serverWithName:group:` answers `nil` for a `DIRECT`/`REJECT`
+    /// terminal — but the chased group still reports through the
+    /// out-param and the result settles as direct/reject, not on the
+    /// running node (`-[DLWScriptStream closeRemoteSocket:withError:]`
+    /// then builds its `PolicyFeedback` from `lastResult.group`).
+    #[test]
+    fn group_chase_to_direct_binds_no_server_but_reports_the_group() {
+        let mut cfg = crate::config::Config::default();
+        let mut current = chain_tests::node("direct", 0);
+        current.title = "CURRENT".into();
+        cfg.servers = vec![current.clone()];
+        let default = crate::backend::direct::new(&current).unwrap();
+        let dispatch = Dispatch::new(Arc::new(cfg), current, Arc::from(default));
+        let rules = crate::rules::load("[Proxy Group]\nd = select, DIRECT, node-a\n").unwrap();
+        let ans = dispatch.bound("d", None, &rules).unwrap();
+        assert!(ans.server.is_none(), "a DIRECT terminal binds no server");
+        assert_eq!(ans.group.as_deref(), Some("d"));
+        assert_eq!(ans.name.as_deref(), Some("DIRECT"));
+        // The same chase fires for the running default policy's name.
+        let ans = dispatch.bound("PROXY", None, &rules).unwrap();
+        assert!(ans.server.is_some(), "CURRENT's own name binds itself");
+    }
+
+    /// `maybeVpnWithHost:` settles a group-chased `REJECT-DROP` terminal
+    /// as reject (flag 0x20) with the terminal name on the result —
+    /// `isRejectDrop` reads that name.
+    #[test]
+    fn group_chase_to_reject_drop_settles_with_the_terminal_name() {
+        let mut cfg = crate::config::Config::default();
+        let mut current = chain_tests::node("direct", 0);
+        current.title = "CURRENT".into();
+        cfg.servers = vec![current.clone()];
+        let default = crate::backend::direct::new(&current).unwrap();
+        let dispatch = Dispatch::new(Arc::new(cfg), current, Arc::from(default));
+        let rules =
+            crate::rules::load("DOMAIN,x.test,r\n[Proxy Group]\nr = select, REJECT-DROP, node-a\n")
+                .unwrap();
+        let ans = dispatch.bound("r", None, &rules).unwrap();
+        assert!(ans.server.is_none());
+        assert_eq!(ans.name.as_deref(), Some("REJECT-DROP"));
+        let mut d = rules.routing_rule_of_domain_ip_port(Some("x.test"), None, 443);
+        rules.settle_server_with_group(&mut d, Some(ans));
+        assert!(d.is_reject(), "nil server + REJECT-DROP terminal rejects");
+        assert!(d.is_reject_drop(), "the terminal name rides the result");
+        assert_eq!(d.group.as_deref(), Some("r"));
     }
 }

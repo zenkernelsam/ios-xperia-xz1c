@@ -1,3 +1,30 @@
+## A106: `serverWithName:group:` nil-server arm + chased group out-param
+
+- `-[DLWServerManager serverWithName:group:]` (0x10006efc0) decoded:
+  DIRECT/REJECT/REJECT-* names and an empty server table answer `nil`
+  BEFORE the group chase; a `serversTable` hit on a `DLWGroup` chases via
+  `_proxyServerResultWithGroup:speedTest:depth:`; a miss falls back to
+  `serverOrGroup`. `-[DLWRuleResult maybeVpnWithHost:name:]`
+  (0x1001bf0e0) then stores the resolved terminal `_name`, `server`, and
+  `group` unconditionally — a nil server gets `flags|=0x10` (direct) or
+  `0x20` (REJECT-prefix), never `0x40`.
+- `-[DLWScriptStream closeRemoteSocket:withError:]` (0x10011e92c)
+  confirmed the feedback consequence: a `lastResult.isDirect` flow whose
+  result carries a `DLWGroupProtocol` group gets `PolicyFeedback
+  initWithResult:` — errors rotate that group even on direct flows.
+  Our direct arm at `settle_decision` already forwards `d.group`.
+- Two fixes: `Dispatch::bound` now chases ANY name through
+  `resolve_policy_with_host` (a named group resolves its members; the
+  PROXY arm seeds the default policy) and returns `BoundAnswer{server,
+  group, name}` — DIRECT/REJECT terminals return `server: nil` with the
+  chased group, instead of wrongly binding `current`. The tailscale arm
+  also clears `d.group` (binary sets `_group = 0`).
+- Regressions `group_chase_to_direct_binds_no_server_but_reports_the_
+  group`, `group_chase_to_reject_drop_settles_with_the_terminal_name`.
+- Verified: focused rules::+backend::+tunnel::+inbound::+udp_entry::
+  771/771 (exit 0); full `cargo test --release` 1474/1474, 157 ignored
+  (exit 0); `cargo fmt -- --check` clean (exit 0).
+
 ## A105: `DLWNetworkUsage` counters follow the binary — `fail` is tester-only
 
 - `-[DLWNetworkUsage success]` (live IDA): `successes++`, `failures=0`,

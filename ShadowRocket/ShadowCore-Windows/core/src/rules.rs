@@ -3314,16 +3314,25 @@ impl Rules {
     /// a resolvable policy binds its server into the decision, and a name
     /// nothing claimed shadows the way `settle`'s flag arms do.
     pub fn settle_server(&self, d: &mut Decision, server: Option<crate::backend::Server>) {
-        self.settle_server_with_group(d, server.map(|s| (s, None)));
+        self.settle_server_with_group(
+            d,
+            server.map(|s| crate::backend::BoundAnswer {
+                server: Some(s),
+                group: None,
+                name: None,
+            }),
+        );
     }
 
     /// The `group` out-param arm of `settle_server` — `serverWithName:
-    /// group:` reports the group the bind chased through, the pair a
-    /// `PolicyFeedback` later carries.
+    /// group:` reports the group the bind chased through and the terminal
+    /// name `proxyNameWithResult:` resolved, both stored on the result
+    /// even when the terminal answers `DIRECT`/`REJECT` and no server
+    /// comes back (`flags|=0x10`/`0x20` then, no `0x40`).
     pub fn settle_server_with_group(
         &self,
         d: &mut Decision,
-        bound: Option<(crate::backend::Server, Option<String>)>,
+        bound: Option<crate::backend::BoundAnswer>,
     ) {
         // `maybeVpnWithHost:name:` — the chained result settles, not the
         // wrapper carrying it.
@@ -3338,19 +3347,27 @@ impl Rules {
         if d.is_tailscale() {
             d.name = Some("TAILSCALE".to_string());
             d.server = None;
+            d.group = None;
             d.flags |= F_TAILSCALE;
             return;
         }
-        match bound {
-            Some((s, group)) => {
-                d.server = Some(s);
-                d.group = group;
-                d.flags |= F_SERVER_BOUND;
-            }
-            None if d.name.as_deref().map_or(false, |n| n.starts_with("REJECT")) => {
-                d.flags |= F_NO_SERVER_REJECT;
-            }
-            None => d.flags |= F_NO_SERVER_DIRECT,
+        let (server, group, name) = match bound {
+            Some(ans) => (ans.server, ans.group, ans.name),
+            None => (None, None, None),
+        };
+        // `self->_name = proxyNameWithResult:`'s terminal — only when the
+        // chase produced one.
+        if name.is_some() {
+            d.name = name;
+        }
+        d.server = server;
+        d.group = group;
+        if d.server.is_some() {
+            d.flags |= F_SERVER_BOUND;
+        } else if d.name.as_deref().map_or(false, |n| n.starts_with("REJECT")) {
+            d.flags |= F_NO_SERVER_REJECT;
+        } else {
+            d.flags |= F_NO_SERVER_DIRECT;
         }
     }
 
@@ -5897,7 +5914,14 @@ mod tests {
             ..Default::default()
         };
         let mut d = rules.routing_rule_of_domain_ip_port(Some("a.test"), None, 443);
-        rules.settle_server_with_group(&mut d, Some((srv, Some("fb".to_string()))));
+        rules.settle_server_with_group(
+            &mut d,
+            Some(crate::backend::BoundAnswer {
+                server: Some(srv),
+                group: Some("fb".to_string()),
+                name: None,
+            }),
+        );
         assert_eq!(d.server.as_ref().map(|s| s.title.as_str()), Some("NODE-B"));
         assert_eq!(d.group.as_deref(), Some("fb"));
     }
@@ -5959,7 +5983,14 @@ mod tests {
             inner.name = Some("NODE-A".into());
             inner
         }));
-        rules.settle_server_with_group(&mut outer, Some((srv, None)));
+        rules.settle_server_with_group(
+            &mut outer,
+            Some(crate::backend::BoundAnswer {
+                server: Some(srv),
+                group: None,
+                name: None,
+            }),
+        );
         let inner = outer.result.as_deref().expect("chain kept");
         assert!(inner.flags & F_OVERRIDE != 0);
         assert!(inner.flags & F_SERVER_BOUND != 0);
