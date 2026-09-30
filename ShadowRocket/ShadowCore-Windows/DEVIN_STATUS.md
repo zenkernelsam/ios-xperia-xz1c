@@ -1,3 +1,32 @@
+## A107: app-message action table + `+114`/usage deferreds resolved
+
+- `-[DLWPacketTunnelProvider parsePacketTunnelMessage:]` (0x10018889c)
+  action table fully enumerated — NEProvider `handleAppMessage:` surface,
+  NOT the gateway:80 sealed protocol our `control.rs` implements:
+  TruncateDNSLogging, ToggleDNSLogging(+`enable`), TruncateProxyLogging,
+  ToggleProxyLogging(+`enable`), ToggleProxyShare, ToggleDebugLogging,
+  CleanDebugLogging, **ReloadProxyBackend**(+`server` → `useServer:` +
+  `reloadRouting` + `handleModeratedPolicy`), ResetFallback(+`value`),
+  HideVPNIcon, ResetNetworkSettings, ReassertTunnelProvider,
+  ReloadRuleFile, StopTunnelProvider, PingAtTunnel,
+  TailscaleSettingsReload(+`DLWTailscaleEnable`), GroupSettingsReload,
+  ReloadUdpTunnel, ReloadProxyChain, ResetStatistics.
+- `handleModeratedPolicy` (0x100189150): when the
+  `group.com.liguangming.ModeratedPolicyMechanism` app-group flag is off,
+  `closeProxySockets` on all three tunnels + `DLWMuxManager close` +
+  `DLWDNSTunnel reset` — the server-switch connection sever. Deferred:
+  Windows has no NEProvider app-message channel; the equivalent is a
+  future control-socket action (live server switch mutating
+  `Arc<Dispatch>` + draining proxied flows is feature-sized).
+- `+114` re-verified against `sub_10017AC88`/`sub_10010FBF0`/
+  `sub_10017B63C` — already fully implemented (`hex_key` gate, `HexKeys`
+  TCP kx/UDP EVP arms, `ps-subkey` HKDF, `len_width=4`, 32-byte first
+  write prefix); the old A-entry deferred note corrected to RESOLVED.
+- UDP relay close verified: `relaySocketDidClose:` writes ICMP
+  time-exceeded quoting the held `udpPacketHeader` — we already do this
+  (`udp_entry` "socket died in transit" arms). No UDP-side policy
+  feedback exists — feedback is TCP-stream-only, matching our wiring.
+
 ## A106: `serverWithName:group:` nil-server arm + chased group out-param
 
 - `-[DLWServerManager serverWithName:group:]` (0x10006efc0) decoded:
@@ -1410,10 +1439,15 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   - `sub_10010F464` = plain EVP seal+tag+`sub_10010E994` nonce++ with
     increment width `0EACE8(method)` (=12 for <38, table for 38-47);
     `cipher+104==8` (8-byte counter) is Brook-only — conforms.
-  - Deferred (documented, not implemented): `+114` hex-key passwords
-    (64-hex → sodium_hex2bin → "ps-subkey" HKDF, 4-byte length fields,
-    32-byte first-write prefix) — a separate PacketTunnel feature arm
-    the SS backend does not model yet.
+  - RESOLVED since the note: `+114` hex-key passwords are implemented —
+    `ss::hex_key` gates 64-hex on key_len 32 (`sub_10017AC88`), `HexKeys::tcp`
+    does the `crypto_kx` exchange + BLAKE2b-512 direction split, `HexKeys::udp`
+    does the EVP hex-text arm, `ps-subkey` HKDF labels both directions
+    (`sub_10010FBF0`), `len_width=4`, and the 32-byte `v6+8` prefix rides
+    the first write (`sub_10017B63C`). Covered by
+    `a_64_hex_password_selects_the_114_params`,
+    `the_hex_udp_layer_prefixes_only_the_first_datagram`, and the
+    kx round-trip `the_114_tcp_stream_kx_round_trips`.
   - Quirk: `sub_100110228` writes the first-payload len16 via
     `bswap32(v31)>>16`, silently truncating a >64KiB first write; our
     `emit_first` caps the first record at u16::MAX and spills the rest
