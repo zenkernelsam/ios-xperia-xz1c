@@ -127,10 +127,18 @@ fn request_wrap_skip(
     let mut out = String::new();
     out.push_str(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n"));
     let hs = headers(srv);
+    // `sub_1000AD438`: empty keys and any `Host` entry are dropped (the
+    // template's own Host line already ran); `User-Agent` detection is a
+    // case-insensitive compare.
+    let mut has_ua = false;
     for (k, v) in &hs {
+        if k.is_empty() || k.eq_ignore_ascii_case("Host") {
+            continue;
+        }
         out.push_str(&format!("{k}: {v}\r\n"));
+        has_ua |= k.eq_ignore_ascii_case("User-Agent");
     }
-    if !hs.iter().any(|(k, _)| k == "User-Agent") {
+    if !has_ua {
         // `dword_100801550`/`dword_100801554`: rolled once per process, then
         // sticky for every wrap that follows.
         static DICE: OnceLock<(u32, u32)> = OnceLock::new();
@@ -1081,6 +1089,18 @@ mod tests {
         let got12 = String::from_utf8(request_wrap_skip(&s8, false, false, None, true)).unwrap();
         assert!(got12.contains("Host: node.test\r\n"), "{got12}");
         assert!(!got12.contains(":8443"), "{got12}");
+
+        // `sub_1000AD438`: a custom `Host` header is dropped (the template's
+        // own Host line already ran) and `User-Agent` detection is
+        // case-insensitive.
+        let mut s9 = srv();
+        s9.obfs_param = r#"{"headers":{"Host":"evil.test","user-agent":"mine2","X-B":"2"}}"#.into();
+        let got13 = String::from_utf8(request_wrap_skip(&s9, true, false, None, false)).unwrap();
+        assert!(got13.contains("Host: node.test\r\n"), "{got13}");
+        assert!(!got13.contains("evil.test"), "{got13}");
+        assert!(got13.contains("user-agent: mine2\r\n"), "{got13}");
+        assert!(!got13.contains("curl/7"), "{got13}");
+        assert!(got13.contains("X-B: 2\r\n"), "{got13}");
     }
 
     /// The response verdicts: 101/200 accept at the header terminator with
