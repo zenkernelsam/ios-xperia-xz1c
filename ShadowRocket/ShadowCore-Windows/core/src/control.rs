@@ -489,10 +489,22 @@ mod tests {
 
     #[test]
     fn a_framed_message_under_the_wrong_key_is_nil() {
-        let wire = seal(&KEY, b"hello");
         let other = [0x11; 32];
-        assert!(open(&other, &wire).is_none());
+        // CBC carries no MAC: decrypting under the wrong key is only nil when
+        // the padding check fails, which a lucky last byte can pass. Whatever
+        // survives is garbage the dispatcher then consumes silently — so the
+        // observable contract is that handle() never answers such a packet.
+        for pt in [
+            b"hello".as_slice(),
+            b"x".as_slice(),
+            b"n".repeat(64).as_slice().as_ref(),
+        ] {
+            let wire = seal(&other, pt);
+            let mut d = dispatcher();
+            assert!(d.handle(None, 0, &wire).is_none());
+        }
         // Truncated ciphertext is also nil, not a passthrough.
+        let wire = seal(&KEY, b"hello");
         assert!(open(&KEY, &wire[..PREFIX + 3]).is_none());
     }
 

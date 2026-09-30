@@ -2807,6 +2807,13 @@ impl Dispatch {
     pub fn udp_relay_ok(&self, srv: Option<&Server>) -> bool {
         srv.unwrap_or(&self.current).supports_final_relay()
     }
+
+    /// The running node `backend.policyFeedback` is built on — the
+    /// default backend's own `(server, nil-group)` pair for flows that
+    /// never consulted `serverWithName:`.
+    pub fn current_server(&self) -> &Server {
+        &self.current
+    }
 }
 
 /// The `DLWHTTP2Session` group one node keeps — `sessionForConnection:`'s

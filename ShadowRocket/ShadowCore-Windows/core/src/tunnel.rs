@@ -101,6 +101,12 @@ struct Flow {
     /// `flags & 0x800000` — armed post-consult on HTTP flows; tracks
     /// head/body boundaries and decides consult-vs-forward per chunk.
     pipe: Option<crate::tcp_sniff::HttpPipe>,
+    /// `lastResult`'s `(server, group)` — the pair `closeRemoteSocket:
+    /// withError:` wraps into a `PolicyFeedback`: connect success resets
+    /// the node's streak, an errored disconnect feeds `fallback` and a
+    /// non-absorbed one rotates the producing fallback group's tester.
+    /// `None` consults the running node's own feedback object.
+    feedback: Option<(Option<crate::backend::Server>, Option<String>)>,
     /// Which `DLWNetworkUsage` bucket this flow's bytes count toward —
     /// `isVpn` split the same way: the direct backend's pointer.
     direct_carried: bool,
@@ -151,6 +157,10 @@ enum Refusal {
 /// `tcp_sniff::rewrite_head` before it forwards.
 type RewriteSpec = (Option<Vec<u8>>, Option<Vec<u8>>);
 
+/// `PolicyFeedback`'s payload — the consult's bound server (when any)
+/// and the group `serverWithName:group:` chased through.
+type FlowFeedback = Option<(Option<crate::backend::Server>, Option<String>)>;
+
 /// What `resolve_target`/`settle_decision` produced — the dial target,
 /// its carrier, the head rewrite to apply, and for HTTP flows the
 /// post-consult endpoint the pipeline tracker snapshots into
@@ -177,6 +187,9 @@ struct ResolveOut {
     /// `result.regex.url` — the request url, stored iff the consult's
     /// result was produced by a url rule (its `regex` is set).
     match_url: Option<String>,
+    /// The `(server, group)` the consult's `lastResult` carries into
+    /// `PolicyFeedback` on connect/disconnect events.
+    feedback: FlowFeedback,
 }
 
 /// `parseHTTPProxyRequestWithData:`'s dispatch — which arm a finished
@@ -784,6 +797,10 @@ impl<D: TunDevice> Tunnel<D> {
                 final_rule: true,
                 ip_rule: false,
                 match_url: None,
+                feedback: self
+                    .dispatch
+                    .as_ref()
+                    .map(|dp| (Some(dp.current_server().clone()), None)),
             });
         };
         let mut d = match sniffed {
@@ -870,7 +887,7 @@ impl<D: TunDevice> Tunnel<D> {
             dial_port,
             dst,
         )
-        .map(|(target, carrier)| ResolveOut {
+        .map(|(target, carrier, feedback)| ResolveOut {
             target,
             carrier,
             rewrite,
@@ -879,6 +896,7 @@ impl<D: TunDevice> Tunnel<D> {
             final_rule,
             ip_rule,
             match_url,
+            feedback,
         })
     }
 
@@ -895,7 +913,7 @@ impl<D: TunDevice> Tunnel<D> {
         dial_host: String,
         port: u16,
         dst: IpAddress,
-    ) -> Result<(String, Arc<dyn Backend>), Refusal> {
+    ) -> Result<(String, Arc<dyn Backend>, FlowFeedback), Refusal> {
         if let Some(rules) = &self.rules {
             // `asyncMatchRuleWithResult:` — the logical layer, skipped for
             // routing-mode and url-rule answers. `handleDNSWithMeta:`'s detour
@@ -950,7 +968,11 @@ impl<D: TunDevice> Tunnel<D> {
             }
             if d.is_direct() {
                 if let Some(direct) = &self.direct {
-                    return Ok((format!("{dial_host}:{port}"), Arc::clone(direct)));
+                    // `lastResult.isDirect` + a group out-param — the
+                    // errored-disconnect arm builds its feedback from the
+                    // result alone (no backend object exists).
+                    let fb = d.group.clone().map(|g| (None, Some(g)));
+                    return Ok((format!("{dial_host}:{port}"), Arc::clone(direct), fb));
                 }
             }
             // A tailscale answer binds nothing the proxy backend can carry —
@@ -961,14 +983,80 @@ impl<D: TunDevice> Tunnel<D> {
             }
             if let (Some(dispatch), Some(srv)) = (&self.dispatch, &d.server) {
                 return match dispatch.backend_for(srv, rules) {
-                    Some(backend) => Ok((format!("{dial_host}:{port}"), backend)),
+                    Some(backend) => Ok((
+                        format!("{dial_host}:{port}"),
+                        backend,
+                        Some((Some(srv.clone()), d.group.clone())),
+                    )),
                     None => Err(Refusal::Reason(
                         "the bound server's backend cannot be built",
                     )),
                 };
             }
         }
-        Ok((format!("{dial_host}:{port}"), Arc::clone(&self.backend)))
+        // The running backend still owns a `policyFeedback` — its server
+        // pair reports the fate of unbound proxy answers the same way.
+        let fb = self
+            .dispatch
+            .as_ref()
+            .map(|dp| (Some(dp.current_server().clone()), None));
+        Ok((format!("{dial_host}:{port}"), Arc::clone(&self.backend), fb))
+    }
+
+    /// `PolicyFeedback success` — a connected socket resets the bound
+    /// node's failure streak (`setFails:0`).
+    fn feed_success(
+        rules: &Option<Arc<rules::Rules>>,
+        fb: &Option<(Option<crate::backend::Server>, Option<String>)>,
+    ) {
+        if let (Some(r), Some((Some(srv), _))) = (rules.as_ref(), fb) {
+            r.policy_success(srv);
+        }
+    }
+
+    /// `PolicyFeedback fallback` — an errored socket consults the bound
+    /// node's absorb gate; a sustained failure rotates the producing
+    /// fallback group's tester ring (`-[DLWGroupTester _next]`).
+    fn feed_fail(
+        rules: &Option<Arc<rules::Rules>>,
+        fb: &Option<(Option<crate::backend::Server>, Option<String>)>,
+    ) {
+        if let (Some(r), Some((srv, group))) = (rules.as_ref(), fb) {
+            if let rules::FeedbackOutcome::Rotated { group, item } =
+                r.policy_fallback(srv.as_ref(), group.as_deref())
+            {
+                eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");
+            }
+        }
+    }
+
+    /// The code-7 arm — a socket that simply closed: `supportsMux` and a
+    /// healthy node report `success`; a node whose streak already logged
+    /// a miss (`backendHasFailed`) feeds `fallback` instead.
+    fn feed_eof(
+        rules: &Option<Arc<rules::Rules>>,
+        fb: &Option<(Option<crate::backend::Server>, Option<String>)>,
+    ) {
+        let Some(r) = rules.as_ref() else { return };
+        let Some((srv, group)) = fb else { return };
+        match srv {
+            Some(s) => {
+                if s.socket_kind(false) == crate::backend::SocketKind::Mux || s.fails() == 0 {
+                    r.policy_success(s);
+                } else if let rules::FeedbackOutcome::Rotated { group, item } =
+                    r.policy_fallback(Some(s), group.as_deref())
+                {
+                    eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");
+                }
+            }
+            None => {
+                if let rules::FeedbackOutcome::Rotated { group, item } =
+                    r.policy_fallback(None, group.as_deref())
+                {
+                    eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");
+                }
+            }
+        }
     }
 
     /// The stack underneath, for tests.
@@ -1226,11 +1314,13 @@ impl<D: TunDevice> Tunnel<D> {
                 &w.rest,
             );
             let pool = Arc::clone(self.net.pool());
+            let fb = self.flows[i].feedback.clone();
             let f = &mut self.flows[i];
             f.fsm.discard_pending_socket_writes();
             match f.carrier.dial(&format!("{target_host}:{p}")) {
                 Ok(remote) => {
                     let _ = remote.set_nonblocking(true);
+                    Self::feed_success(&self.rules, &fb);
                     f.remote = remote;
                     if let Some(pipe) = f.pipe.as_mut() {
                         pipe.commit_endpoint(&target_host, p, &w.meta.url);
@@ -1240,6 +1330,7 @@ impl<D: TunDevice> Tunnel<D> {
                     return wrote > 0;
                 }
                 Err(e) => {
+                    Self::feed_fail(&self.rules, &fb);
                     f.done = true;
                     self.refuse(format!("{target_host}:{p} could not be reached: {e}"));
                     return false;
@@ -1294,6 +1385,7 @@ impl<D: TunDevice> Tunnel<D> {
                         match out.carrier.dial(&out.target) {
                             Ok(remote) => {
                                 let _ = remote.set_nonblocking(true);
+                                Self::feed_success(&self.rules, &out.feedback);
                                 f.remote = remote;
                                 f.carrier = Arc::clone(&out.carrier);
                                 f.direct_carried = direct;
@@ -1301,6 +1393,7 @@ impl<D: TunDevice> Tunnel<D> {
                                 Self::pipe_write(f, &Arc::clone(self.net.pool()), bytes)
                             }
                             Err(e) => {
+                                Self::feed_fail(&self.rules, &out.feedback);
                                 f.done = true;
                                 fail = Some(format!("{} could not be reached: {e}", out.target));
                                 0
@@ -1320,6 +1413,9 @@ impl<D: TunDevice> Tunnel<D> {
                             out.ip_rule,
                         );
                     }
+                    // `setLastResult:` — the consult's own result is what a
+                    // later errored disconnect feeds back through.
+                    f.feedback = out.feedback.clone();
                     (ok, fail, dialed)
                 };
                 self.usage.bytes_out(self.flows[i].direct_carried, ok);
@@ -1509,6 +1605,10 @@ impl<D: TunDevice> Tunnel<D> {
             match f.remote.read(&mut f.to_client[start..]) {
                 Ok(0) => {
                     f.to_client.truncate(start);
+                    // `didDisconnect` with `GCDAsyncSocketErrorDomain` 7 —
+                    // the plain close arm: mux/healthy → `success`, a node
+                    // with a logged miss → `fallback`.
+                    Self::feed_eof(&self.rules, &f.feedback);
                     f.remote_eof = true;
                     moved = true;
                 }
@@ -1528,6 +1628,8 @@ impl<D: TunDevice> Tunnel<D> {
                 }
                 Err(_) => {
                     f.to_client.truncate(start);
+                    // a socket that died with an error feeds `fallback`
+                    Self::feed_fail(&self.rules, &f.feedback);
                     f.remote_eof = true;
                     moved = true;
                 }
@@ -1571,6 +1673,7 @@ impl<D: TunDevice> Tunnel<D> {
                     }
                     Ok(None) => break,
                     Err(_) => {
+                        Self::feed_fail(&self.rules, &f.feedback);
                         f.done = true;
                         break;
                     }
@@ -1589,7 +1692,10 @@ impl<D: TunDevice> Tunnel<D> {
                         moved = true;
                     }
                     Ok(None) => {}
-                    Err(_) => f.done = true,
+                    Err(_) => {
+                        Self::feed_fail(&self.rules, &f.feedback);
+                        f.done = true;
+                    }
                 }
             }
             // The stream keeps a reference to any block whose write was only
@@ -1665,7 +1771,10 @@ impl<D: TunDevice> Tunnel<D> {
                                     moved = true;
                                 }
                                 Ok(None) => f.rx_holds = true,
-                                Err(_) => f.done = true,
+                                Err(_) => {
+                                    Self::feed_fail(&self.rules, &f.feedback);
+                                    f.done = true;
+                                }
                             },
                             Emit::Merge(bytes) => {
                                 if let Some(b) = Buf::copy_from(&pool, &bytes, true) {
@@ -1674,7 +1783,10 @@ impl<D: TunDevice> Tunnel<D> {
                                             usage.bytes_out(f.direct_carried, b.len());
                                             moved = true;
                                         }
-                                        Err(_) => f.done = true,
+                                        Err(_) => {
+                                            Self::feed_fail(&self.rules, &f.feedback);
+                                            f.done = true;
+                                        }
                                     }
                                 }
                             }
@@ -1691,8 +1803,13 @@ impl<D: TunDevice> Tunnel<D> {
             // records, a TLS alert) otherwise stalls until the client next
             // speaks. Progress there is real work; readiness interest via
             // `wants_write` is what re-arms the wait.
-            if f.fsm.flush_pending(&mut *f.remote).unwrap_or(0) > 0 {
-                moved = true;
+            match f.fsm.flush_pending(&mut *f.remote) {
+                Ok(n) if n > 0 => moved = true,
+                Ok(_) => {}
+                Err(_) => {
+                    Self::feed_fail(&self.rules, &f.feedback);
+                    f.done = true;
+                }
             }
             let _ = f.remote.flush();
         }
@@ -1906,6 +2023,9 @@ impl<D: TunDevice> Tunnel<D> {
             Ok(remote) => {
                 let _ = remote.set_nonblocking(true);
                 if let Some(rx) = self.net.pool().get(true) {
+                    // The connect arm of `PolicyFeedback` — `setFails:0`
+                    // re-arms the node's one-shot absorb.
+                    Self::feed_success(&self.rules, &out.feedback);
                     self.usage.successes += 1;
                     self.flows.push(Flow {
                         handle: pf.handle,
@@ -1926,6 +2046,7 @@ impl<D: TunDevice> Tunnel<D> {
                         fin_sent: false,
                         swallow: false,
                         pipe,
+                        feedback: out.feedback.clone(),
                         direct_carried: direct,
                         done: false,
                     });
@@ -1935,6 +2056,7 @@ impl<D: TunDevice> Tunnel<D> {
             // A node we cannot reach is this flow's problem, not the tunnel's:
             // reset it so the client sees a refusal rather than a hang.
             Err(e) => {
+                Self::feed_fail(&self.rules, &out.feedback);
                 self.usage.failures += 1;
                 self.refuse(format!("{} could not be reached: {e}", out.target));
                 self.net.tcp(pf.handle).abort();
@@ -1993,8 +2115,14 @@ impl<D: TunDevice> Tunnel<D> {
         let dst_s = pf.dst.to_string();
         // `routingRuleOfUserAgent:host:` — host-tier only; no rules →
         // the backend itself, mirroring `resolve_target`'s arm.
-        let (target, carrier) = match self.rules.clone() {
-            None => (format!("{host}:{port}"), Arc::clone(&self.backend)),
+        let (target, carrier, feedback) = match self.rules.clone() {
+            None => (
+                format!("{host}:{port}"),
+                Arc::clone(&self.backend),
+                self.dispatch
+                    .as_ref()
+                    .map(|dp| (Some(dp.current_server().clone()), None)),
+            ),
             Some(rules) => {
                 let mut d = rules.routing_rule_of_domain_ip_port(
                     Some(host.as_str()),
@@ -2027,6 +2155,7 @@ impl<D: TunDevice> Tunnel<D> {
             Ok(remote) => {
                 let _ = remote.set_nonblocking(true);
                 if let Some(rx) = self.net.pool().get(true) {
+                    Self::feed_success(&self.rules, &feedback);
                     self.usage.successes += 1;
                     self.flows.push(Flow {
                         handle: pf.handle,
@@ -2052,6 +2181,7 @@ impl<D: TunDevice> Tunnel<D> {
                         // `0x80000`'s tunnel — opaque bytes both ways;
                         // no pipeline tracker.
                         pipe: None,
+                        feedback,
                         direct_carried: direct,
                         done: false,
                     });
@@ -2059,6 +2189,7 @@ impl<D: TunDevice> Tunnel<D> {
                 }
             }
             Err(e) => {
+                Self::feed_fail(&self.rules, &feedback);
                 self.usage.failures += 1;
                 self.refuse(format!("{target} could not be reached: {e}"));
                 // `sendUnavailableMessage` — `0x80000` is set for a

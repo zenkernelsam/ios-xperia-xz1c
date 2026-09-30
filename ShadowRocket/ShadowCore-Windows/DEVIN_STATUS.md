@@ -1,3 +1,25 @@
+## A101: `PolicyFeedback` teardown wiring + wrong-key flake fix
+
+- `closeRemoteSocket:withError:` / `DLWPolicyFeedback` mapped onto the
+  flow lifecycle: `Flow.feedback` carries the consult's `(server, group)`
+  pair (`ResolveOut.feedback`), built per arm — bound proxy →
+  `(Some(server), group)`; direct-with-group → `(None, group)`; running
+  backend → `Dispatch::current_server()`.
+- `feed_success` after every successful dial (initial promote, CONNECT
+  promote, pipeline redial, same-result endpoint redial) —
+  `setFails:0` re-arm; `feed_fail` on dial error, remote read error,
+  every remote write error site (held block, rx_holds retry, raw emit,
+  merged emit, `flush_pending`), and pipeline/consult dial failure.
+- `feed_eof` on plain remote EOF — mux socket-kind or `fails()==0`
+  reports `success` (code-7 absorbed arm), otherwise `fallback` —
+  matching `didDisconnect`'s `GCDAsyncSocketErrorDomain` 7 split.
+- `control.rs` test fixed: `a_framed_message_under_the_wrong_key_is_nil`
+  asserted `open` returns nil under a wrong key, but CBC has no MAC —
+  padding survives ~1/256 of random ciphertexts. The observable contract
+  is `handle()` never answers; rewrote it to dispatch-level silence.
+- Verified: cargo test --release → 1471 passed, 0 failed (exit 0);
+  focused tunnel/tcp_sniff/rules-policy → 229/229.
+
 
 ## A100: `DLWTcpTunnel`/`DLWTcpStream` lifecycle + pipeline sweep
 
