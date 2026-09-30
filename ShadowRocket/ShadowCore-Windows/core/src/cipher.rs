@@ -1101,11 +1101,111 @@ pub mod ss {
 
     /// Per-connection subkey: HKDF-SHA1 with the salt from the wire.
     pub fn subkey(master: &[u8], salt: &[u8], key_len: usize) -> Result<Vec<u8>, String> {
-        let hk = Hkdf::<Sha1>::new(Some(salt), master);
+        subkey_label(master, salt, b"ss-subkey", key_len)
+    }
+
+    /// `sub_1001B52FC` parameterized: HKDF-SHA1 with a caller's label —
+    /// `+114` derives `info="ps-subkey"`, `+115`-less AEAD stays `ss-subkey`.
+    pub fn subkey_label(
+        ikm: &[u8],
+        salt: &[u8],
+        info: &[u8],
+        key_len: usize,
+    ) -> Result<Vec<u8>, String> {
+        let hk = Hkdf::<Sha1>::new(Some(salt), ikm);
         let mut okm = vec![0u8; key_len];
-        hk.expand(b"ss-subkey", &mut okm)
+        hk.expand(info, &mut okm)
             .map_err(|_| format!("hkdf expand to {key_len} bytes failed"))?;
         Ok(okm)
+    }
+
+    /// `sub_10017AC88`'s `+114` gate: an exactly-64-character password on a
+    /// key_len-32 method (outside the `+115` 2022 aliases, which dispatch
+    /// earlier) is raw key material — `sodium_hex2bin` fills cipher+32
+    /// directly and the `EVP_BytesToKey` fallback is skipped.
+    pub fn hex_key(password: &[u8], key_len: usize) -> Option<[u8; 32]> {
+        fn nibble(c: u8) -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            }
+        }
+        if key_len != 32 || password.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[i] = (nibble(password[2 * i])? << 4) | nibble(password[2 * i + 1])?;
+        }
+        Some(out)
+    }
+
+    /// `sub_10017B458`'s per-session `+114` block (`calloc(0x88)`): the
+    /// 32-byte wire prefix (`v6+8`) and the direction ikms — enc from
+    /// `v6+104`, dec from `v6+72` — that `sub_10010FBF0` feeds HKDF
+    /// `"ps-subkey"`.
+    pub struct HexKeys {
+        /// Bytes written before the salt on the first send: the ephemeral
+        /// client public key on TCP, zeros on the UDP arm.
+        pub prefix: [u8; 32],
+        /// `v6+104` — tx/session ikm for `ps-subkey`.
+        pub enc: [u8; 32],
+        /// `v6+72` — rx ikm.
+        pub dec: [u8; 32],
+    }
+
+    impl HexKeys {
+        /// TCP arm — `crypto_kx_keypair` + `crypto_kx_client_session_keys`:
+        /// `q = scalarmult(eph_sk, server_pk)`; `BLAKE2b-512(q ‖ eph_pk ‖
+        /// server_pk)` splits into rx `[0..32)` and tx `[32..64)`. The
+        /// password itself is the server's X25519 public key. A
+        /// non-contributory shared secret leaves the ikm slots zeroed,
+        /// matching the unchecked `crypto_kx` return upstream.
+        pub fn tcp(server_pk: &[u8; 32]) -> HexKeys {
+            use blake2::Digest as _;
+            let mut sk = [0u8; 32];
+            crate::ssr::rand_bytes(&mut sk);
+            let eph_sk = x25519_dalek::StaticSecret::from(sk);
+            let eph_pk = x25519_dalek::PublicKey::from(&eph_sk);
+            let shared = eph_sk.diffie_hellman(&x25519_dalek::PublicKey::from(*server_pk));
+            let mut keys = HexKeys {
+                prefix: *eph_pk.as_bytes(),
+                enc: [0u8; 32],
+                dec: [0u8; 32],
+            };
+            if shared.was_contributory() {
+                let mut h = blake2::Blake2b512::new();
+                h.update(shared.as_bytes());
+                h.update(eph_pk.as_bytes());
+                h.update(server_pk);
+                let okm = h.finalize();
+                keys.dec.copy_from_slice(&okm[..32]);
+                keys.enc.copy_from_slice(&okm[32..]);
+            }
+            keys
+        }
+
+        /// UDP arm (`session+25` set): `EVP_BytesToKey(cipher32, md5, nil
+        /// salt, hex64-text, count 1)` — both direction slots take the same
+        /// key (`v6+72 = v6+104`) and the prefix stays zeros.
+        pub fn udp(server_pk: &[u8; 32]) -> HexKeys {
+            const H: &[u8; 16] = b"0123456789abcdef";
+            let mut text = [0u8; 64];
+            for (i, b) in server_pk.iter().enumerate() {
+                text[2 * i] = H[(b >> 4) as usize];
+                text[2 * i + 1] = H[(b & 15) as usize];
+            }
+            let ikm = evp_bytes_to_key(&text, 32);
+            let mut enc = [0u8; 32];
+            enc.copy_from_slice(&ikm);
+            HexKeys {
+                prefix: [0u8; 32],
+                enc,
+                dec: enc,
+            }
+        }
     }
 
     /// Brook's per-connection subkey: HKDF-SHA256 keyed by the raw password,
@@ -1150,6 +1250,9 @@ pub mod ss {
         /// `MAX_CHUNK`; Brook's stream splits at 2014 (`sub_100110228`'s
         /// settings-mode-8 branch).
         cap: usize,
+        /// Width of the encrypted length field — `sub_100110228`'s `+114`
+        /// arm writes `be32(len & 0x3FFF)`; everyone else writes `be16(len)`.
+        len_width: usize,
     }
 
     impl Sealer {
@@ -1158,6 +1261,7 @@ pub mod ss {
                 dispatch,
                 salt,
                 cap: MAX_CHUNK,
+                len_width: 2,
             }
         }
 
@@ -1167,6 +1271,22 @@ pub mod ss {
                 dispatch,
                 salt,
                 cap,
+                len_width: 2,
+            }
+        }
+
+        /// `+114` framing: the same records with a four-byte length field.
+        pub fn with_len_width(
+            dispatch: Dispatch,
+            salt: Vec<u8>,
+            cap: usize,
+            len_width: usize,
+        ) -> Sealer {
+            Sealer {
+                dispatch,
+                salt,
+                cap,
+                len_width,
             }
         }
 
@@ -1190,7 +1310,7 @@ pub mod ss {
         /// Bytes a record of `payload_len` plaintext will occupy on the wire.
         pub fn record_len(&self, payload_len: usize) -> usize {
             let tag = self.dispatch.tag_len();
-            2 + tag + payload_len + tag
+            self.len_width + tag + payload_len + tag
         }
 
         /// Wrap one plaintext record: `enc(len) || enc(payload)`, both sealed,
@@ -1242,8 +1362,12 @@ pub mod ss {
             let tag = &mut tag[..tag_len];
 
             // The length record: staged in `out`, sealed where it sits.
-            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-            let at = out.len() - 2;
+            if self.len_width == 4 {
+                out.extend_from_slice(&(payload.len() as u32 & 0x3FFF).to_be_bytes());
+            } else {
+                out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            let at = out.len() - self.len_width;
             self.dispatch.seal_detached(&mut out[at..], tag)?;
             out.extend_from_slice(tag);
 
@@ -1271,6 +1395,13 @@ pub mod ss {
         /// Largest declared payload accepted. A safety bound only — the wire
         /// field is a u16, so `u16::MAX` accepts anything the format can say.
         cap: usize,
+        /// Width of the decrypted length field — `sub_100110978`'s `+114`
+        /// arm reads four bytes: payload `be32 & 0x3FFF` plus a raw skip
+        /// count in the upper half.
+        len_width: usize,
+        /// `a1[0xAA]` — raw wire bytes to discard between the length record
+        /// and the payload record (`+114`'s second 15-bit field).
+        skip: usize,
     }
 
     impl Opener {
@@ -1278,18 +1409,42 @@ pub mod ss {
             Opener {
                 dispatch,
                 cap: MAX_CHUNK,
+                len_width: 2,
+                skip: 0,
             }
         }
 
         /// Same opener, different payload bound — Brook reads accept any
         /// authenticated length, so its cap is the u16 field's own maximum.
         pub fn with_cap(dispatch: Dispatch, cap: usize) -> Opener {
-            Opener { dispatch, cap }
+            Opener {
+                dispatch,
+                cap,
+                len_width: 2,
+                skip: 0,
+            }
         }
 
-        /// Bytes of the length record: 2 plaintext bytes plus the tag.
+        /// `+114` framing — four-byte length records.
+        pub fn with_len_width(dispatch: Dispatch, cap: usize, len_width: usize) -> Opener {
+            Opener {
+                dispatch,
+                cap,
+                len_width,
+                skip: 0,
+            }
+        }
+
+        /// Bytes of the length record: the field plus the tag.
         pub fn length_record_len(&self) -> usize {
-            2 + self.dispatch.tag_len()
+            self.len_width + self.dispatch.tag_len()
+        }
+
+        /// Raw wire bytes the last length record marked for discard before
+        /// the payload record — `sub_100110978`'s `a1[0xAA]` lane, always 0
+        /// for two-byte lengths.
+        pub fn take_skip(&mut self) -> usize {
+            std::mem::take(&mut self.skip)
         }
 
         /// Bytes a payload record of `n` plaintext bytes occupies.
@@ -1308,10 +1463,25 @@ pub mod ss {
             }
             match self.dispatch.open(length_record)? {
                 Some(plain) => {
-                    if plain.len() != 2 {
-                        return Err("length record did not decrypt to 2 bytes".into());
-                    }
-                    let n = u16::from_be_bytes([plain[0], plain[1]]) as usize;
+                    let n = if self.len_width == 4 {
+                        if plain.len() != 4 {
+                            return Err("length record did not decrypt to 4 bytes".into());
+                        }
+                        let v = u32::from_be_bytes(plain.try_into().unwrap());
+                        // `sub_100110978`: payload in the low 14 bits; the
+                        // upper 15 are a raw skip length, dropped when it
+                        // reaches 0x201.
+                        self.skip = match (v >> 16) & 0x7FFF {
+                            hi if hi < 0x201 => hi as usize,
+                            _ => 0,
+                        };
+                        (v & 0x3FFF) as usize
+                    } else {
+                        if plain.len() != 2 {
+                            return Err("length record did not decrypt to 2 bytes".into());
+                        }
+                        u16::from_be_bytes([plain[0], plain[1]]) as usize
+                    };
                     if n == 0 {
                         return Ok(Record::Eof);
                     }
@@ -2404,6 +2574,117 @@ mod tests {
             opener.payload_len(&len_rec).unwrap(),
             ss::Record::Payload(ss::MAX_CHUNK)
         );
+    }
+
+    /// `sub_10017AC88`'s `+114` gate: exactly 64 hex chars on a key_len-32
+    /// method — no shorter, no longer, and never on a smaller key.
+    #[test]
+    fn hex_key_accepts_only_a_64_char_hex_password_on_a_32_byte_method() {
+        let pw = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(pw.len(), 64);
+        let pk = ss::hex_key(pw, 32).unwrap();
+        assert_eq!(pk[0], 0x01);
+        assert_eq!(pk[1], 0x23);
+        assert_eq!(pk[31], 0xef);
+
+        // `sodium_hex2bin` is case-insensitive.
+        let upper = b"AB".repeat(32);
+        assert_eq!(ss::hex_key(&upper, 32).unwrap(), [0xAB; 32]);
+
+        assert!(ss::hex_key(&pw[..62], 32).is_none(), "62 chars");
+        assert!(ss::hex_key(&b"zz".repeat(32), 32).is_none(), "non-hex");
+        assert!(ss::hex_key(pw, 16).is_none(), "key_len 16 has no +114");
+        assert!(ss::hex_key(&pw[..64], 32).is_some());
+    }
+
+    /// `sub_10017B458`'s UDP arm: both direction slots carry
+    /// `EVP_BytesToKey(md5, lowercase-hex-text)` and `v6+8` stays zeros.
+    #[test]
+    fn hex_session_udp_derives_evp_bytes_to_key_of_the_lowercase_hex() {
+        let pk = [0xABu8; 32];
+        let h = ss::HexKeys::udp(&pk);
+        assert_eq!(h.prefix, [0u8; 32]);
+        assert_eq!(h.enc, h.dec);
+        let text = b"ab".repeat(32);
+        assert_eq!(&h.enc[..], &ss::evp_bytes_to_key(&text, 32)[..]);
+    }
+
+    /// `sub_10017B458`'s TCP arm is `crypto_kx_client_session_keys`:
+    /// `BLAKE2b-512(q ‖ client_pk ‖ server_pk)`, client rx `[0..32)`, tx
+    /// `[32..64)`. Verified by completing the exchange server-side.
+    #[test]
+    fn hex_session_tcp_is_a_crypto_kx_client_exchange() {
+        use blake2::Digest as _;
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        let server_sk = StaticSecret::from([0x42u8; 32]);
+        let server_pk = PublicKey::from(&server_sk);
+        let c = ss::HexKeys::tcp(server_pk.as_bytes());
+        assert_ne!(c.enc, [0u8; 32]);
+        assert_ne!(c.prefix, [0u8; 32]);
+
+        // `crypto_kx_server_session_keys`: q = scalarmult(server_sk,
+        // client_pk); the hash inputs are `q ‖ client_pk ‖ server_pk` on
+        // both sides and the server's slots are the client's swapped.
+        let q = server_sk.diffie_hellman(&PublicKey::from(c.prefix));
+        let mut h = blake2::Blake2b512::new();
+        h.update(q.as_bytes());
+        h.update(c.prefix);
+        h.update(server_pk.as_bytes());
+        let okm = h.finalize();
+        assert_eq!(&c.dec[..], &okm[..32], "client rx = server tx");
+        assert_eq!(&c.enc[..], &okm[32..], "client tx = server rx");
+    }
+
+    /// `sub_100110228`/`sub_100110978`'s `+114` records: `be32(len)` length
+    /// fields, and a packed upper half the reader drains as raw padding.
+    #[test]
+    fn len_width_four_records_round_trip_and_report_the_skip_field() {
+        let key = vec![1u8; 32];
+        let subkey = ss::subkey(&key, &[7u8; 32], 32).unwrap();
+        let mut sealer = ss::Sealer::with_len_width(
+            Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+            vec![7u8; 32],
+            ss::MAX_CHUNK,
+            4,
+        );
+        let mut opener = ss::Opener::with_len_width(
+            Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+            ss::MAX_CHUNK,
+            4,
+        );
+        assert_eq!(opener.length_record_len(), 4 + 16);
+
+        let record = sealer.seal_record(b"payload").unwrap();
+        let (len_rec, rest) = record.split_at(opener.length_record_len());
+        match opener.payload_len(len_rec).unwrap() {
+            ss::Record::Payload(n) => assert_eq!(n, 7),
+            ss::Record::Eof => panic!("payload reported as EOF"),
+        }
+        assert_eq!(opener.take_skip(), 0, "the writer's hi field stays 0");
+        assert_eq!(opener.payload(rest).unwrap(), b"payload");
+
+        // A peer record whose `be32` packs `pad<<16 | len` reports the pad
+        // for a raw drain before the payload. `seal_raw` stages a peer's
+        // hand-built length field on the same nonce schedule.
+        let peer_len = sealer.seal_raw(&((3u32 << 16) | 5).to_be_bytes()).unwrap();
+        let peer_pay = sealer.seal_raw(b"12345").unwrap();
+        match opener.payload_len(&peer_len).unwrap() {
+            ss::Record::Payload(n) => assert_eq!(n, 5),
+            ss::Record::Eof => panic!(),
+        }
+        assert_eq!(opener.take_skip(), 3);
+        assert_eq!(opener.payload(&peer_pay).unwrap(), b"12345");
+
+        // `hi >= 0x201` drops the skip, per `sub_100110978`'s bound.
+        let peer_len = sealer.seal_raw(&((0x205u32 << 16) | 1).to_be_bytes()).unwrap();
+        let peer_pay = sealer.seal_raw(b"X").unwrap();
+        match opener.payload_len(&peer_len).unwrap() {
+            ss::Record::Payload(n) => assert_eq!(n, 1),
+            ss::Record::Eof => panic!(),
+        }
+        assert_eq!(opener.take_skip(), 0);
+        assert_eq!(opener.payload(&peer_pay).unwrap(), b"X");
     }
 
     #[test]

@@ -1191,3 +1191,28 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   18 ws-closed; flag lanes 4=http-response, 8=TLS, 0x20=WS parse —
   our transport-wrapped `RecordStream::read` models the same lanes;
   UoT arm (`parseWithBytes:`+`backendReadNextDatagram`) matches `SsUoT`.
+- **+114 hex-key mode implemented end-to-end** (`sub_10017AC88` gate →
+  `sub_10017B458` session → `sub_100110228`/`sub_100110978` framing →
+  `sub_10010FBF0` "ps-subkey" HKDF-SHA1 → `sub_10010FE5C` UDP scratch):
+  `cipher::ss::hex_key` gates exactly-64-hex + key_len==32;
+  `HexKeys::tcp` does `crypto_kx_client_session_keys` (ephemeral
+  X25519, BLAKE2b-512(q‖cpk‖spk), client rx=[0..32) tx=[32..64));
+  `HexKeys::udp` = `EVP_BytesToKey(md5, lowercase-hex-text)` in both
+  direction slots with a zeroed `v6+8` prefix. Record layer takes
+  `len_width` (+114 = 4B `be32(len)`; reader decodes `hi=(v>>16)&0x7FFF`
+  as a raw skip, `hi>=0x201`→0) and `WriteSide.prefix` emits
+  `[eph_pk][salt]` once ahead of the first record. `SsHexUdpLayer` wires
+  native UDP: first datagram `[zeros32][salt][sealed]`, later datagrams
+  `[salt][sealed]` with a fresh salt each (arc4random parity), response
+  `[salt][sealed]` per `sub_1001108A8`.
+- Tests: `hex_key` gate edges (62-char/non-hex/key_len-16),
+  `HexKeys::udp` KAT against `evp_bytes_to_key`, TCP arm verified as a
+  real `crypto_kx` by completing the exchange server-side (client rx =
+  server tx), `len_width=4` round-trip + packed-hi skip decode +
+  `hi>=0x201` bound, `emit_first` prefix ordering, `params()` selection,
+  `SsHexUdpLayer` first-only prefix + per-packet re-salt, and a full
+  end-to-end TCP kx where a manual server opens the client's tx stream.
+- cargo test: `cipher::tests::` 41/41 ok; `backend::` 447 ok / 0 fail;
+  full suite 1434 pass, 1 fail = `dns_tunnel::tests::
+  a_timed_out_stream_stays_in_the_pool` — passes in isolation, same
+  recorded parallel-load flake class as the resolver tests.

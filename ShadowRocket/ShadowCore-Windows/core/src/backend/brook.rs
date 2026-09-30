@@ -110,6 +110,8 @@ impl Brook {
             read_cap: u16::MAX as usize,
             subkey: Subkey::Brook,
             s2022: None,
+            len_width: 2,
+            prefix: None,
         }
     }
 
@@ -697,6 +699,8 @@ mod tests {
                 read_cap: u16::MAX as usize,
                 subkey: Subkey::Brook,
                 s2022: None,
+                len_width: 2,
+                prefix: None,
             },
         )
         .unwrap();

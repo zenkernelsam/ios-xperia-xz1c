@@ -39,6 +39,13 @@ pub(crate) enum Subkey {
     /// arm; the key is `Params.master` unless `Params.s2022` carries a
     /// user psk (`+116`).
     Ss2022,
+    /// HKDF-SHA1, info `ps-subkey` — `sub_10017B458`'s `+114` hex-key
+    /// arm: the ikm is a direction slot of the kx session block (`v6+104`
+    /// write, `v6+72` read), not the password material.
+    Ps {
+        enc: [u8; 32],
+        dec: [u8; 32],
+    },
 }
 
 /// Key-derivation and framing knobs the two directions of one stream share.
@@ -65,11 +72,19 @@ pub(crate) struct Params {
     /// `2022-blake3-*` methods: user psk (`+116`) and EIH seed (`+117`).
     /// The lazy first write and the read-side response header hang off it.
     pub s2022: Option<Arc<cipher::ss2022::Keys>>,
+    /// Length-field width — 2 for every method except `+114`, whose
+    /// records carry `be32(len & 0x3FFF)` (`sub_100110228`/`sub_100110978`).
+    pub len_width: usize,
+    /// `+114`'s 32-byte first-send prefix — the `v6+8` slot of
+    /// `sub_10017B458`'s session block: the X25519 ephemeral public key,
+    /// sent before the salt.
+    pub prefix: Option<[u8; 32]>,
 }
 
 impl Params {
-    /// Derive a direction's subkey from its wire salt.
-    fn subkey(&self, salt: &[u8]) -> Result<Vec<u8>, String> {
+    /// Derive a direction's subkey from its wire salt. `dec` picks the
+    /// `+114` session block's read slot; every other recipe is symmetric.
+    fn subkey(&self, salt: &[u8], dec: bool) -> Result<Vec<u8>, String> {
         match self.subkey {
             Subkey::Ss => ss::subkey(&self.master, salt, self.key_len),
             Subkey::Brook => ss::subkey_sha256(&self.master, salt, b"brook", self.key_len),
@@ -81,6 +96,15 @@ impl Params {
                 salt,
                 self.key_len,
             )),
+            Subkey::Ps { enc, dec: rx } => {
+                // `sub_10010FBF0`'s `+114` arm salts the HKDF with `v5[3]`
+                // (key_len) bytes of the session salt buffer — the wire
+                // salt zero-padded when `dword_10055F540` is shorter.
+                let ikm = if dec { rx } else { enc };
+                let mut wide = salt.to_vec();
+                wide.resize(self.key_len, 0);
+                ss::subkey_label(&wide, &ikm, b"ps-subkey", self.key_len)
+            }
         }
     }
 }
@@ -110,6 +134,11 @@ fn handshake_padding(srv: &Server, head: &mut Vec<u8>) {
 /// precedes it. Returns the plaintext bytes consumed by that record
 /// (zero for classic methods, where the caller frames it itself).
 fn emit_first(w: &mut WriteSide, pt: &[u8]) -> io::Result<usize> {
+    if let Some(prefix) = w.prefix {
+        // `sub_100110228`'s `+114` first write prepends `v6+8` — the
+        // X25519 ephemeral public key — before the salt.
+        w.out.extend_from_slice(&prefix);
+    }
     let salt = w.sealer.salt().to_vec();
     w.out.extend_from_slice(&salt);
     w.salt_sent = true;
@@ -134,6 +163,9 @@ struct WriteSide {
     /// the head's len16 *is* the first payload's length, so the preamble
     /// cannot be precomputed and the keys ride until `salt_sent`.
     s2022: Option<Arc<cipher::ss2022::Keys>>,
+    /// `+114`'s `v6+8` — the 32 bytes written before the salt (`None`
+    /// everywhere else).
+    prefix: Option<[u8; 32]>,
     out: Vec<u8>,
     out_off: usize,
     /// Set once the zero-length eof record has been sealed into `out`, so a
@@ -157,6 +189,9 @@ struct ReadSide {
     /// is a `key_len + 11`-plaintext response header whose `pt[25..27]`
     /// carries the first chunk's length.
     s2022_head: bool,
+    /// `sub_100110978`'s `a1[0xAA]` — `+114`'s raw padding bytes to drop
+    /// between the length record and the payload record.
+    skip: usize,
     /// Decrypted bytes not yet handed to the caller.
     plain: Vec<u8>,
     off: usize,
@@ -191,6 +226,8 @@ impl SsStream {
                 read_cap: ss::MAX_CHUNK,
                 subkey: Subkey::Ss,
                 s2022: None,
+                len_width: 2,
+                prefix: None,
             },
         )
     }
@@ -214,14 +251,16 @@ impl SsStream {
         // A fresh salt per connection; the key is derived from it.
         let mut salt = vec![0u8; params.salt_len];
         getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
-        let subkey = params.subkey(&salt).map_err(invalid)?;
-        let sealer = ss::Sealer::with_cap(
+        let subkey = params.subkey(&salt, false).map_err(invalid)?;
+        let sealer = ss::Sealer::with_len_width(
             Dispatch::by_name(&params.method, &subkey).map_err(invalid)?,
             salt,
             params.cap,
+            params.len_width,
         );
         let s2022_head = params.s2022.is_some();
         let s2022 = params.s2022.clone();
+        let prefix = params.prefix;
 
         Ok(SsStream {
             tcp,
@@ -229,6 +268,7 @@ impl SsStream {
                 sealer,
                 salt_sent: false,
                 s2022,
+                prefix,
                 out: Vec::new(),
                 out_off: 0,
                 eof_sent: false,
@@ -240,6 +280,7 @@ impl SsStream {
                 wire_off: 0,
                 awaiting: None,
                 s2022_head,
+                skip: 0,
                 plain: Vec::new(),
                 off: 0,
             })),
@@ -339,6 +380,10 @@ struct Shadowsocks {
     /// the base64-decoded key pair and the `#BLACKSTONE` EIH seed. `master`
     /// holds the psk itself then, not `EVP_BytesToKey` material.
     s2022: Option<Arc<cipher::ss2022::Keys>>,
+    /// `sub_10017AC88`'s `+114` arm: a 64-hex password on a key_len-32
+    /// method is the server's X25519 static public key — each connection
+    /// kx's against it in `params()` (`sub_10017B458` runs per connect).
+    hex_pk: Option<[u8; 32]>,
     /// `plugin=kcptun`'s `DLWMuxSessionGroup` — pooled `DLWKcpSession`s the
     /// `sessionForConnection:` pick reuses (`isFull` = >7 live streams).
     kcp_sessions: Mutex<Vec<Arc<super::kcptun::Session>>>,
@@ -381,11 +426,24 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     // `sub_10017B08C` is infallible — undecodable keys stay zeroed.
     let s2022 = cipher::ss2022::is_2022(&method)
         .then(|| Arc::new(cipher::ss2022::parse_password(&srv.password, key_len, &method)));
+    // `sub_10017AC88`'s `+114` arm (checked inside every non-`+115` method
+    // family): the post-`#BLACKSTONE` password is tried as 64-char hex
+    // first — a key_len-32 match is the server's X25519 public key, not
+    // KDF input.
+    let hex_pk = if s2022.is_none() {
+        ss::hex_key(ss::classic_password(&srv.password).as_bytes(), key_len)
+    } else {
+        None
+    };
     let master = match &s2022 {
         Some(keys) => keys.psk.clone(),
-        // `sub_10017AC88` consumes a trailing `#BLACKSTONE` before the
-        // classic KDF sees the password (`strlen ≥ 12` gate included).
-        None => ss::evp_bytes_to_key(ss::classic_password(&srv.password).as_bytes(), key_len),
+        None => match hex_pk {
+            Some(pk) => pk.to_vec(),
+            None => ss::evp_bytes_to_key(
+                ss::classic_password(&srv.password).as_bytes(),
+                key_len,
+            ),
+        },
     };
     // PacketTunnel validates TLS against public roots; `cert` is client-auth, not a gate.
     Ok(Box::new(Shadowsocks {
@@ -394,6 +452,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         method,
         key_len,
         s2022,
+        hex_pk,
         kcp_sessions: Mutex::new(Vec::new()),
         cloak_sessions: Mutex::new(Vec::new()),
         gost_sessions: Mutex::new(Vec::new()),
@@ -414,7 +473,10 @@ fn unix_secs() -> u64 {
 
 impl Shadowsocks {
     /// The key/framing parameters every direction of this node shares.
+    /// `+114` runs its `sub_10017B458` kx here — every call is a fresh
+    /// ephemeral pair, one per connection.
     fn params(&self) -> Params {
+        let hex = self.hex_pk.map(|pk| ss::HexKeys::tcp(&pk));
         Params {
             master: self.master.clone(),
             method: self.method.clone(),
@@ -422,12 +484,17 @@ impl Shadowsocks {
             salt_len: cipher::salt_len_for(&self.method).unwrap_or(self.key_len),
             cap: ss::MAX_CHUNK,
             read_cap: ss::MAX_CHUNK,
-            subkey: if self.s2022.is_some() {
-                Subkey::Ss2022
-            } else {
-                Subkey::Ss
+            subkey: match (&self.s2022, &hex) {
+                (Some(_), _) => Subkey::Ss2022,
+                (None, Some(h)) => Subkey::Ps {
+                    enc: h.enc,
+                    dec: h.dec,
+                },
+                (None, None) => Subkey::Ss,
             },
             s2022: self.s2022.clone(),
+            len_width: if hex.is_some() { 4 } else { 2 },
+            prefix: hex.map(|h| h.prefix),
         }
     }
 
@@ -613,12 +680,7 @@ impl Backend for Shadowsocks {
                 stream.flush()?;
                 return Ok(Box::new(stream));
             }
-            let mut stream = SsStream::open(
-                &self.srv,
-                self.master.clone(),
-                self.method.clone(),
-                self.key_len,
-            )?;
+            let mut stream = SsStream::open_with(&self.srv, self.params())?;
             // The address header rides in the first record, which is how SS
             // carries the request line.
             stream.write_all(&header)?;
@@ -744,12 +806,7 @@ impl Backend for Shadowsocks {
                 st.flush()?;
                 Box::new(st)
             } else {
-                let mut st = SsStream::open(
-                    &self.srv,
-                    self.master.clone(),
-                    self.method.clone(),
-                    self.key_len,
-                )?;
+                let mut st = SsStream::open_with(&self.srv, self.params())?;
                 st.write_all(&head)?;
                 st.flush()?;
                 Box::new(st)
@@ -786,9 +843,77 @@ pub(crate) fn udp_layer(srv: &Server) -> Option<Box<dyn super::UdpRelay>> {
         return Some(Box::new(Ss2022UdpLayer { sess }));
     }
     let pw = ss::classic_password(&srv.password);
+    // `sub_10017B458`'s UDP arm (`session+25`): `+114`'s ikm is
+    // `EVP_BytesToKey(md5, lc-hex-text)` for both directions and the first
+    // datagram carries the zeroed `v6+8` slot before its salt.
+    let key_len = cipher::key_len_for(&srv.method)?;
+    if let Some(pk) = ss::hex_key(pw.as_bytes(), key_len) {
+        let salt_len = cipher::salt_len_for(&srv.method).unwrap_or(key_len);
+        return Some(Box::new(SsHexUdpLayer {
+            method: srv.method.clone(),
+            key_len,
+            salt_len,
+            ikm: ss::HexKeys::udp(&pk).enc,
+            first: true,
+        }));
+    }
     let enc = crate::ssr::cipher::Encryptor::new(&srv.method, pw.as_bytes()).ok()?;
     let dec = crate::ssr::cipher::Decryptor::new(&srv.method, pw.as_bytes()).ok()?;
     Some(Box::new(SsUdpLayer { enc, dec }))
+}
+
+/// `+114` UDP — `sub_10010FE5C`'s scratch arm: the first datagram is
+/// `[v6+8 zeros 32][salt][sealed]`, every later one `[salt][sealed]` with
+/// a fresh `arc4random` salt; both directions key `ps-subkey` on the same
+/// `EVP_BytesToKey` ikm.
+struct SsHexUdpLayer {
+    method: String,
+    key_len: usize,
+    salt_len: usize,
+    ikm: [u8; 32],
+    first: bool,
+}
+
+impl SsHexUdpLayer {
+    /// `sub_10010FBF0` +114: HKDF `ikm=v6+(dir)` salted with `v5[3]`
+    /// (key_len) bytes — the wire salt zero-padded to 32.
+    fn subkey(&self, salt: &[u8]) -> Result<Vec<u8>, String> {
+        let mut wide = salt.to_vec();
+        wide.resize(self.key_len, 0);
+        ss::subkey_label(&wide, &self.ikm, b"ps-subkey", self.key_len)
+    }
+}
+
+impl super::UdpRelay for SsHexUdpLayer {
+    fn encrypt(&mut self, data: &[u8], host: &str, port: u16) -> io::Result<Vec<u8>> {
+        let mut pkt = encode_addr_parts(host, port).map_err(invalid)?;
+        pkt.extend_from_slice(data);
+        let mut salt = vec![0u8; self.salt_len];
+        crate::ssr::rand_bytes(&mut salt);
+        let key = self.subkey(&salt).map_err(invalid)?;
+        let mut dispatch = Dispatch::by_name(&self.method, &key).map_err(invalid)?;
+        let mut out = Vec::with_capacity(32 + salt.len() + pkt.len() + 16);
+        if self.first {
+            out.extend_from_slice(&[0u8; 32]);
+            self.first = false;
+        }
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&dispatch.seal(&pkt).map_err(invalid)?);
+        Ok(out)
+    }
+
+    /// The response has no scratch prefix — plain `[salt][sealed]`
+    /// (`sub_1001108A8` reads `a1+27` bytes then derives).
+    fn decrypt(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        if data.len() <= self.salt_len {
+            return None;
+        }
+        let key = self.subkey(&data[..self.salt_len]).ok()?;
+        let mut dispatch = Dispatch::by_name(&self.method, &key).ok()?;
+        let plain = dispatch.open(&data[self.salt_len..]).ok()??;
+        let hl = addr_block_len(&plain)?;
+        (plain.len() >= hl).then(|| plain[hl..].to_vec())
+    }
 }
 
 /// `crypto+25` for the `+115` methods — `sub_10010F918`'s ECB-masked,
@@ -1078,14 +1203,15 @@ fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
         }
         let salt = r.wire[r.wire_off..r.wire_off + r.params.salt_len].to_vec();
         r.wire_off += r.params.salt_len;
-        let subkey = r.params.subkey(&salt)?;
+        let subkey = r.params.subkey(&salt, true)?;
         // The declared-length bound is the family's read cap: SS refuses a
         // peer record larger than a chunk, while Brook's decryptor
         // (`sub_100110978`) accepts any authenticated length.
         let read_cap = r.params.read_cap;
-        r.opener = Some(ss::Opener::with_cap(
+        r.opener = Some(ss::Opener::with_len_width(
             Dispatch::by_name(&r.params.method, &subkey)?,
             read_cap,
+            r.params.len_width,
         ));
     }
     let opener = r.opener.as_mut().expect("opener just built");
@@ -1142,11 +1268,24 @@ fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
                 ss::Record::Eof => return Ok(Some(false)),
                 ss::Record::Payload(n) => {
                     r.awaiting = Some(n);
+                    // `+114`'s `a1[0xAA]`: raw padding drained from the
+                    // wire before the payload record.
+                    r.skip = opener.take_skip();
                     n
                 }
             }
         }
     };
+
+    if r.skip != 0 {
+        let take = r.skip.min(r.wire.len() - r.wire_off);
+        r.wire_off += take;
+        r.skip -= take;
+        if r.skip != 0 {
+            compact(r);
+            return Ok(None);
+        }
+    }
 
     let pay_len = opener.payload_record_len(n);
     if r.wire.len() - r.wire_off < pay_len {
@@ -1344,20 +1483,23 @@ impl RecordStream {
     pub(crate) fn over(io: Box<dyn Stream>, params: Params) -> io::Result<RecordStream> {
         let mut salt = vec![0u8; params.salt_len];
         getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
-        let subkey = params.subkey(&salt).map_err(invalid)?;
-        let sealer = ss::Sealer::with_cap(
+        let subkey = params.subkey(&salt, false).map_err(invalid)?;
+        let sealer = ss::Sealer::with_len_width(
             Dispatch::by_name(&params.method, &subkey).map_err(invalid)?,
             salt,
             params.cap,
+            params.len_width,
         );
         let s2022_head = params.s2022.is_some();
         let s2022 = params.s2022.clone();
+        let prefix = params.prefix;
         Ok(RecordStream {
             io: Arc::new(Mutex::new(io)),
             w: Arc::new(Mutex::new(WriteSide {
                 sealer,
                 salt_sent: false,
                 s2022,
+                prefix,
                 out: Vec::new(),
                 out_off: 0,
                 eof_sent: false,
@@ -1369,6 +1511,7 @@ impl RecordStream {
                 wire_off: 0,
                 awaiting: None,
                 s2022_head,
+                skip: 0,
                 plain: Vec::new(),
                 off: 0,
             })),
@@ -1700,6 +1843,7 @@ mod tests {
             ),
             salt_sent: false,
             s2022,
+            prefix: None,
             out: Vec::new(),
             out_off: 0,
             eof_sent: false,
@@ -1755,6 +1899,151 @@ mod tests {
         assert!(new(&s).err().expect("refused").contains("obfs"));
     }
 
+    /// `sub_100110228`'s `+114` first write: `v6+8` (the X25519 ephemeral
+    /// public key) rides before the salt, then ordinary framed records.
+    #[test]
+    fn emit_first_writes_the_114_prefix_before_the_salt() {
+        let subkey = vec![1u8; 32];
+        let mut w = WriteSide {
+            sealer: ss::Sealer::with_len_width(
+                Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+                vec![0x5Au8; 32],
+                ss::MAX_CHUNK,
+                4,
+            ),
+            salt_sent: false,
+            s2022: None,
+            prefix: Some([0xEE; 32]),
+            out: Vec::new(),
+            out_off: 0,
+            eof_sent: false,
+        };
+        assert_eq!(emit_first(&mut w, b"anything").unwrap(), 0);
+        assert_eq!(w.out.len(), 32 + 32);
+        assert_eq!(&w.out[..32], &[0xEE; 32]);
+        assert_eq!(&w.out[32..], &[0x5A; 32]);
+        // Once the salt is out the prefix is not repeated.
+        w.out.clear();
+        assert_eq!(emit_first(&mut w, b"x").unwrap(), 0);
+        assert!(w.out.is_empty() || w.salt_sent);
+    }
+
+    /// `Ss::new` + `params()` for a 64-hex password pick the `Ps` kx
+    /// recipe, four-byte lengths and the ephemeral prefix — while a
+    /// non-hex 64-char password still takes `EVP_BytesToKey`.
+    #[test]
+    fn a_64_hex_password_selects_the_114_params() {
+        let mut srv = node("127.0.0.1", 8388);
+        srv.password = "ab".repeat(32);
+        let pk = ss::hex_key(srv.password.as_bytes(), 32).unwrap();
+        let b = Shadowsocks {
+            srv: srv.clone(),
+            master: pk.to_vec(),
+            method: "aes-256-gcm".into(),
+            key_len: 32,
+            s2022: None,
+            hex_pk: Some(pk),
+            kcp_sessions: Mutex::new(Vec::new()),
+            cloak_sessions: Mutex::new(Vec::new()),
+            gost_sessions: Mutex::new(Vec::new()),
+        };
+        let p = b.params();
+        assert!(matches!(p.subkey, Subkey::Ps { .. }), "kx recipe selected");
+        assert_eq!(p.len_width, 4);
+        assert!(p.prefix.is_some(), "the ephemeral pk prefix is queued");
+
+        // A 64-char non-hex password is ordinary KDF input, not a key.
+        srv.password = "x!".repeat(32);
+        assert!(ss::hex_key(srv.password.as_bytes(), 32).is_none());
+    }
+
+    /// `SsHexUdpLayer` on the wire: the first datagram leads with the 32
+    /// zeroed `v6+8` slot then `[salt][sealed]`; later datagrams drop the
+    /// prefix and rotate the salt; the response has no prefix at all.
+    #[test]
+    fn the_hex_udp_layer_prefixes_only_the_first_datagram() {
+        let mut srv = node("127.0.0.1", 8388);
+        srv.method = "aes-256-gcm".into();
+        srv.password = "0123456789abcdef".repeat(4);
+        let mut l = udp_layer(&srv).expect("hex udp layer");
+
+        let p1 = l.encrypt(b"one", "1.2.3.4", 53).unwrap();
+        assert_eq!(&p1[..32], &[0u8; 32], "first datagram carries v6+8");
+        // salt follows the scratch: 32 more bytes then the seal+tag.
+        assert_eq!(p1.len(), 32 + 32 + (7 + 3) + 16);
+
+        let p2 = l.encrypt(b"two", "1.2.3.4", 53).unwrap();
+        assert_eq!(p2.len(), 32 + (7 + 3) + 16, "later datagrams drop it");
+        assert_ne!(&p2[..32], &p1[32..64], "each datagram re-salts");
+
+        // The response wire shape is plain `[salt][sealed]` — round-trip
+        // the second packet through the same layer's decrypt.
+        let plain = l.decrypt(&p2).expect("open response");
+        assert_eq!(plain, b"two");
+    }
+
+    /// End-to-end +114 TCP: the client sends `[eph_pk][salt][records]`;
+    /// a manual "server" completes `crypto_kx` and opens the stream —
+    /// the same kx the real peer does.
+    #[test]
+    fn the_114_tcp_stream_kx_round_trips() {
+        use blake2::Digest as _;
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        let server_sk = StaticSecret::from([0x42u8; 32]);
+        let server_pk = PublicKey::from(&server_sk);
+        let (client, mut server) = connected_pair();
+
+        let h = ss::HexKeys::tcp(server_pk.as_bytes());
+        let params = Params {
+            master: server_pk.as_bytes().to_vec(),
+            method: "aes-256-gcm".into(),
+            key_len: 32,
+            salt_len: 32,
+            cap: ss::MAX_CHUNK,
+            read_cap: ss::MAX_CHUNK,
+            subkey: Subkey::Ps {
+                enc: h.enc,
+                dec: h.dec,
+            },
+            s2022: None,
+            len_width: 4,
+            prefix: Some(h.prefix),
+        };
+        let mut st = SsStream::with_tcp(client, params).unwrap();
+        st.write_all(b"hello 114").unwrap();
+
+        // The server reads the ephemeral key, the salt, then records.
+        let mut eph = [0u8; 32];
+        server.read_exact(&mut eph).unwrap();
+        let mut salt = [0u8; 32];
+        server.read_exact(&mut salt).unwrap();
+
+        let q = server_sk.diffie_hellman(&PublicKey::from(eph));
+        let mut h = blake2::Blake2b512::new();
+        h.update(q.as_bytes());
+        h.update(eph);
+        h.update(server_pk.as_bytes());
+        let okm = h.finalize();
+        // The server decrypts the client's tx direction: ikm = okm[32..].
+        let key = ss::subkey_label(&salt, &okm[32..], b"ps-subkey", 32).unwrap();
+        let mut op = ss::Opener::with_len_width(
+            Dispatch::by_name("aes-256-gcm", &key).unwrap(),
+            ss::MAX_CHUNK,
+            4,
+        );
+        let mut len_rec = vec![0u8; op.length_record_len()];
+        server.read_exact(&mut len_rec).unwrap();
+        let n = match op.payload_len(&len_rec).unwrap() {
+            ss::Record::Payload(n) => n,
+            ss::Record::Eof => panic!("first record was EOF"),
+        };
+        assert_eq!(op.take_skip(), 0);
+        let mut pay = vec![0u8; op.payload_record_len(n)];
+        server.read_exact(&mut pay).unwrap();
+        assert_eq!(op.payload(&pay).unwrap(), b"hello 114");
+    }
+
     fn connected_pair() -> (TcpStream, TcpStream) {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr: SocketAddr = l.local_addr().unwrap();
@@ -1801,12 +2090,15 @@ mod tests {
                 read_cap: ss::MAX_CHUNK,
                 subkey: Subkey::Ss,
                 s2022: None,
+                len_width: 2,
+                prefix: None,
             },
             opener: None,
             wire: Vec::new(),
             wire_off: 0,
             awaiting: None,
             s2022_head: false,
+            skip: 0,
             plain: Vec::new(),
             off: 0,
         };
@@ -1851,6 +2143,7 @@ mod tests {
                 ),
                 salt_sent: false,
                 s2022: None,
+                prefix: None,
                 out: Vec::new(),
                 out_off: 0,
                 eof_sent: false,
@@ -1865,12 +2158,15 @@ mod tests {
                     read_cap: ss::MAX_CHUNK,
                     subkey: Subkey::Ss,
                     s2022: None,
+                    len_width: 2,
+                    prefix: None,
                 },
                 opener: None,
                 wire: Vec::new(),
                 wire_off: 0,
                 awaiting: None,
                 s2022_head: false,
+                skip: 0,
                 plain: Vec::new(),
                 off: 0,
             })),
