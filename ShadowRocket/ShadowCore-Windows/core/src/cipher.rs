@@ -1653,8 +1653,7 @@ pub mod ss2022 {
             if let Some(u) = user_b64.filter(|u| !u.is_empty()) {
                 if let Some(d) = crate::ssr::base64_decode(u) {
                     let mut key = vec![0u8; key_len];
-                    key[..d.len().min(key_len)]
-                        .copy_from_slice(&d[..d.len().min(key_len)]);
+                    key[..d.len().min(key_len)].copy_from_slice(&d[..d.len().min(key_len)]);
                     user_psk = Some(key);
                     if eih {
                         let mut s = [0u8; 16];
@@ -1777,7 +1776,10 @@ pub mod ss2022 {
         unix_time: u64,
     ) -> Result<Vec<u8>, String> {
         if pt.len() > u16::MAX as usize {
-            return Err(format!("2022 first record of {} bytes exceeds u16", pt.len()));
+            return Err(format!(
+                "2022 first record of {} bytes exceeds u16",
+                pt.len()
+            ));
         }
         let mut out = Vec::with_capacity(16 + 27 + pt.len() + 48);
         if let Some(user) = &keys.user_psk {
@@ -1840,10 +1842,7 @@ pub mod ss2022 {
                 None
             };
             Ok(UdpSession {
-                subkey_key: keys
-                    .user_psk
-                    .clone()
-                    .unwrap_or_else(|| keys.psk.clone()),
+                subkey_key: keys.user_psk.clone().unwrap_or_else(|| keys.psk.clone()),
                 psk: keys.psk.clone(),
                 user_psk: keys.user_psk.clone(),
                 eih_seed: keys.eih_seed,
@@ -1901,11 +1900,7 @@ pub mod ss2022 {
         /// (the `addr‖data` block the caller strips itself), or `None`
         /// for a bad tag — the binary's drop. `unix_time` is the wall
         /// clock for the binary's ±31-second freshness window.
-        pub fn open(
-            &mut self,
-            packet: &[u8],
-            unix_time: u64,
-        ) -> Result<Option<Vec<u8>>, String> {
+        pub fn open(&mut self, packet: &[u8], unix_time: u64) -> Result<Option<Vec<u8>>, String> {
             if self.chacha {
                 return self.open_chacha(packet, unix_time);
             }
@@ -1991,8 +1986,7 @@ pub mod ss2022 {
             let pad = &packet[..24];
             if self.dec_dispatch.is_none() {
                 let sub = session_subkey(&self.psk, &self.salt8, self.key_len);
-                self.dec_dispatch =
-                    Some(Dispatch::by_name("xchacha20-ietf-poly1305", &sub)?);
+                self.dec_dispatch = Some(Dispatch::by_name("xchacha20-ietf-poly1305", &sub)?);
             }
             let d = self.dec_dispatch.as_mut().expect("dec dispatch");
             d.set_iv(pad)?;
@@ -2673,7 +2667,9 @@ mod tests {
         assert_eq!(opener.payload(&peer_pay).unwrap(), b"12345");
 
         // `hi >= 0x201` drops the skip, per `sub_100110978`'s bound.
-        let peer_len = sealer.seal_raw(&((0x205u32 << 16) | 1).to_be_bytes()).unwrap();
+        let peer_len = sealer
+            .seal_raw(&((0x205u32 << 16) | 1).to_be_bytes())
+            .unwrap();
         let peer_pay = sealer.seal_raw(b"X").unwrap();
         match opener.payload_len(&peer_len).unwrap() {
             ss::Record::Payload(n) => assert_eq!(n, 1),
@@ -3219,7 +3215,9 @@ mod tests {
             let mut keys = parse_password(&b64(&psk), 32, AES256);
             keys.eih_seed = Some([0x77; 16]);
             let mut cli = UdpSession::new(AES256, &keys, 32, [9u8; 8]).unwrap();
-            let wire = cli.seal(b"\x03\x0bexample.com\x00\x50hello", 1_700_000_000).unwrap();
+            let wire = cli
+                .seal(b"\x03\x0bexample.com\x00\x50hello", 1_700_000_000)
+                .unwrap();
 
             // Server: ECB-decrypt block0 → salt‖counter → subkey → open.
             let mut block0 = [0u8; 16];
@@ -3300,8 +3298,8 @@ mod tests {
             r.fill(&mut pad);
             assert_eq!(&wire[..24], &pad[..]);
             assert_ne!(&wire[..8], &expect_salt[..]); // pad, not the session salt
-            // `sub_1000049B8` = xchacha20-poly1305, nonce = the wire pad;
-            // the sealed inner leads with `salt8‖counter_be8`.
+                                                      // `sub_1000049B8` = xchacha20-poly1305, nonce = the wire pad;
+                                                      // the sealed inner leads with `salt8‖counter_be8`.
             let sub = session_subkey(&psk, &expect_salt, 32);
             let mut d = Dispatch::by_name("xchacha20-ietf-poly1305", &sub).unwrap();
             d.set_iv(&pad).unwrap();
