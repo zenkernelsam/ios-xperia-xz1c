@@ -2428,3 +2428,16 @@ Tests: `an_unbuildable_bound_server_falls_back_to_direct`,
 `always_ip_address_legs_the_proxy_to_the_answer`,
 `always_ip_address_closes_when_the_lookup_misses`.
 `cargo test inbound::` — 44 pass / 0 fail.
+
+## A124 — `lookupHost:port:`'s `resolvePtrWithDomain:` on the direct arm
+
+The direct carrier maps its host through `[Host]` (gated on
+`use-local-host-item-for-proxy`) before `addressWithHost:port:` —
+a name can point at an IP or another name; `server:`/`script:` records
+and wildcard hits stay on DNS (`resolve_ptr` already models the gate).
+Applied after the url-rewrite re-point so a rewrite→DIRECT flow maps the
+rewritten authority — binary order (`rewriteRequestWithUrl:` sets the
+stream host before `lookupHost:` runs).
+Test `a_direct_dial_maps_the_host_through_the_host_table` records the
+dial as `10.0.0.9:443` for a `probe.test` CONNECT.
+`cargo test inbound::` — 45 pass / 0 fail.

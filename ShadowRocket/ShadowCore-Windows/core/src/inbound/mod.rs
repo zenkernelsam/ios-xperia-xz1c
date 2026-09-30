@@ -704,6 +704,17 @@ fn handle(
     if let Some(d) = dial_override {
         req.target = d;
     }
+    // `resolvePtrWithDomain:` — the direct arm maps its host through the
+    // [Host] table before `lookupHost:` connects; a rewrite that landed
+    // on DIRECT maps the rewritten authority.
+    if was_direct {
+        if let Some(consult) = &consult {
+            let (h, p) = split_target(&req.target);
+            if let Some(mapped) = consult.rules.resolve_ptr(h) {
+                req.target = format!("{mapped}:{p}");
+            }
+        }
+    }
     let remote = match carrier.dial(&req.target) {
         Ok(remote) => {
             // `PolicyFeedback success` — the connect arm: `setFails:0`
@@ -3522,5 +3533,37 @@ mod tests {
             Pick::Proxy { dial: None, .. } => panic!("a missed lookup still proxied"),
             _ => panic!("expected the close"),
         }
+    }
+
+    /// `lookupHost:port:`'s `resolvePtrWithDomain:` — a direct dial maps
+    /// its host through the [Host] table (under
+    /// `use-local-host-item-for-proxy`) before the connect.
+    #[test]
+    fn a_direct_dial_maps_the_host_through_the_host_table() {
+        let echo = echo_server();
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(echo, Arc::clone(&targets)));
+        let consult = consult(
+            "use-local-host-item-for-proxy = true\n[Host]\nprobe.test = 10.0.0.9\nFINAL,DIRECT",
+            None,
+            Some(direct),
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Socks5, Some(consult), None, None)
+        });
+        socks5_connect(&mut c, "probe.test", 443);
+        let mut rep = [0u8; 4];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..2], &[0x05, 0x00], "the direct leg connected");
+        let mut rest = [0u8; 6];
+        c.read_exact(&mut rest).unwrap();
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["10.0.0.9:443".to_string()],
+            "the [Host] entry re-pointed the direct dial"
+        );
     }
 }
