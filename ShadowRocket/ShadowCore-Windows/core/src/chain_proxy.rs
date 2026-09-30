@@ -207,9 +207,14 @@ fn dial_tcp(host: &str, port: u16, tfo: bool) -> io::Result<TcpStream> {
             _ => {}
         }
     }
+    // `withTimeout:5.0` — every stream-level connect call site passes a
+    // 5-second connect timeout (`ScriptStream`, `HTTP2Upstream`,
+    // `DobSocket`, …); the timer covers the whole connect op, so the
+    // family race shares one deadline.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     match (v4, v6) {
-        (Some(a4), Some(a6)) => race_families(a4, a6, tfo),
-        (Some(a), None) | (None, Some(a)) => connect_one(a, tfo),
+        (Some(a4), Some(a6)) => race_families(a4, a6, tfo, deadline),
+        (Some(a), None) | (None, Some(a)) => connect_one(a, tfo, deadline),
         (None, None) => TcpStream::connect((host, port)),
     }
 }
@@ -222,6 +227,7 @@ fn race_families(
     a4: std::net::SocketAddr,
     a6: std::net::SocketAddr,
     tfo: bool,
+    deadline: std::time::Instant,
 ) -> io::Result<TcpStream> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
@@ -237,7 +243,7 @@ fn race_families(
                     return;
                 }
             }
-            let r = connect_one(addr, tfo);
+            let r = connect_one(addr, tfo, deadline);
             if r.is_ok() {
                 done.store(true, Ordering::SeqCst);
             }
@@ -256,15 +262,24 @@ fn race_families(
 }
 
 /// One family's connect attempt — TFO when the node asked for it and the
-/// stack offers it, otherwise a plain `connect(2)`.
-fn connect_one(addr: std::net::SocketAddr, tfo: bool) -> io::Result<TcpStream> {
+/// stack offers it, otherwise a plain `connect(2)`, each bounded by the
+/// shared 5 s connect deadline (`withTimeout:5.0`).
+fn connect_one(
+    addr: std::net::SocketAddr,
+    tfo: bool,
+    deadline: std::time::Instant,
+) -> io::Result<TcpStream> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timeout"));
+    }
     if tfo {
-        match connect_tfo(addr)? {
+        match connect_tfo(addr, left)? {
             Some(s) => return Ok(s),
             None => {} // the stack has no TFO — degrade to a plain connect
         }
     }
-    TcpStream::connect(addr)
+    TcpStream::connect_timeout(&addr, left)
 }
 
 /// `+[GCDAsyncSocket connectx:address:buffer:length:]`'s no-payload arm —
@@ -275,7 +290,10 @@ fn connect_one(addr: std::net::SocketAddr, tfo: bool) -> io::Result<TcpStream> {
 /// degrades to a plain connect, which is what the flag buys on a non-TFO
 /// path anyway. A real connect failure is `Err`.
 #[cfg(windows)]
-fn connect_tfo(addr: std::net::SocketAddr) -> io::Result<Option<TcpStream>> {
+fn connect_tfo(
+    addr: std::net::SocketAddr,
+    timeout: std::time::Duration,
+) -> io::Result<Option<TcpStream>> {
     use std::os::windows::io::{FromRawSocket, RawSocket};
     use std::sync::OnceLock;
     use windows_sys::core::GUID;
@@ -381,7 +399,18 @@ fn connect_tfo(addr: std::net::SocketAddr) -> io::Result<Option<TcpStream>> {
                 let done = if sent == 0 {
                     match WSAGetLastError() {
                         e if e == WSA_IO_PENDING => {
-                            WSAWaitForMultipleEvents(1, &ov.hEvent, 1, u32::MAX, 0);
+                            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+                            const WAIT_TIMEOUT: u32 = 0x102;
+                            if WSAWaitForMultipleEvents(1, &ov.hEvent, 1, ms, 0) == WAIT_TIMEOUT {
+                                // The 5 s connect timer fired — same
+                                // verdict the binary's timer produces.
+                                WSACloseEvent(ov.hEvent as _);
+                                closesocket(sock);
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "connect timeout",
+                                ));
+                            }
                             let mut xfer: u32 = 0;
                             let mut fl: u32 = 0;
                             WSAGetOverlappedResult(sock, &ov, &mut xfer, 0, &mut fl)
@@ -426,7 +455,10 @@ fn connect_tfo(addr: std::net::SocketAddr) -> io::Result<Option<TcpStream>> {
 /// the socket connects plainly — a non-TFO SYN is exactly what the binary
 /// emits with `fastOpenEnabled` cleared.
 #[cfg(not(windows))]
-fn connect_tfo(_addr: std::net::SocketAddr) -> io::Result<Option<TcpStream>> {
+fn connect_tfo(
+    _addr: std::net::SocketAddr,
+    _timeout: std::time::Duration,
+) -> io::Result<Option<TcpStream>> {
     Ok(None)
 }
 
@@ -883,10 +915,12 @@ mod tests {
             s.write_all(b"v6!").unwrap();
         });
         // 127.0.0.1:9 — the discard port refuses fast on Windows.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut s = race_families(
             "127.0.0.1:9".parse().unwrap(),
             format!("[::1]:{p6}").parse().unwrap(),
             false,
+            deadline,
         )
         .unwrap();
         s.write_all(b"alt").unwrap();
@@ -909,10 +943,12 @@ mod tests {
         let p4 = l4.local_addr().unwrap().port();
         let p6 = l6.local_addr().unwrap().port();
         l6.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut s = race_families(
             format!("127.0.0.1:{p4}").parse().unwrap(),
             format!("[::1]:{p6}").parse().unwrap(),
             false,
+            deadline,
         )
         .unwrap();
         let (mut a4, _) = l4.accept().unwrap();
@@ -923,5 +959,18 @@ mod tests {
         // Past the stagger the v6 listener must still be untouched.
         std::thread::sleep(std::time::Duration::from_millis(450));
         assert!(l6.accept().is_err(), "alternate fired after primary won");
+    }
+
+    /// `withTimeout:5.0` — an expired connect deadline fails fast with
+    /// `TimedOut` instead of issuing a syscall that could outlive it.
+    #[test]
+    fn an_expired_deadline_times_out_without_dialing() {
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let e = connect_one("127.0.0.1:9".parse().unwrap(), false, past).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let e = connect_one(format!("127.0.0.1:{port}").parse().unwrap(), false, past).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "even a live listener");
     }
 }
