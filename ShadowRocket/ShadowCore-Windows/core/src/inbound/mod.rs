@@ -35,6 +35,9 @@ pub struct Request {
     /// `host:port` as the backends expect it.
     pub target: String,
     reply: Reply,
+    /// `pendingData` — a non-CONNECT request head the dial writes to the
+    /// node verbatim before the relay takes over (`processAndSendData`).
+    head: Vec<u8>,
 }
 
 /// The answer shape a parsed request expects.
@@ -43,6 +46,8 @@ pub(crate) enum Reply {
     Socks5,
     Socks5Udp,
     HttpConnect,
+    /// `method != 5` — a plain request (GET, POST, …) forwarded as-is.
+    HttpForward,
 }
 
 impl Request {
@@ -50,6 +55,7 @@ impl Request {
         Request {
             target,
             reply: Reply::Socks5,
+            head: Vec::new(),
         }
     }
 
@@ -59,6 +65,7 @@ impl Request {
         Request {
             target,
             reply: Reply::Socks5Udp,
+            head: Vec::new(),
         }
     }
 
@@ -66,6 +73,17 @@ impl Request {
         Request {
             target,
             reply: Reply::HttpConnect,
+            head: Vec::new(),
+        }
+    }
+
+    /// A plain request: `host:port` from the absolute URI or the `Host`
+    /// header, the head carried verbatim as the pending payload.
+    pub(crate) fn http_forward(target: String, head: Vec<u8>) -> Request {
+        Request {
+            target,
+            reply: Reply::HttpForward,
+            head,
         }
     }
 
@@ -103,6 +121,9 @@ impl Request {
                 c.write_all(&rep[..n])
             }
             Reply::HttpConnect => c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n"),
+            // A forwarded request has no handshake answer of ours: the
+            // node's own response is what the client is waiting for.
+            Reply::HttpForward => Ok(()),
         }
     }
 
@@ -115,7 +136,7 @@ impl Request {
             Reply::Socks5 | Reply::Socks5Udp => {
                 let _ = c.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
             }
-            Reply::HttpConnect => {
+            Reply::HttpConnect | Reply::HttpForward => {
                 let _ = c.write_all(
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n",
                 );
@@ -486,6 +507,12 @@ fn handle(
     // lifted before the relay owns the socket.
     let _ = conn.clear_timeouts();
     if req.accept(&mut conn).is_err() {
+        return Ok(());
+    }
+    // `processAndSendData` — a forwarded request's head is the pending
+    // payload, written to the node verbatim before the relay owns both.
+    let mut remote = remote;
+    if !req.head.is_empty() && (remote.write_all(&req.head).is_err() || remote.flush().is_err()) {
         return Ok(());
     }
     let client = conn.into_stream();
@@ -1134,6 +1161,19 @@ mod tests {
         }
     }
 
+    /// A backend that records the requested target, then dials a fixed
+    /// local address - what the rule question and the dial saw.
+    struct RecordDial(std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>);
+    impl Backend for RecordDial {
+        fn name(&self) -> &str {
+            "record-dial"
+        }
+        fn dial(&self, target: &str) -> std::io::Result<Box<dyn Stream>> {
+            self.1.lock().unwrap().push(target.to_string());
+            Ok(Box::new(TcpStreamBox(TcpStream::connect(self.0)?)))
+        }
+    }
+
     fn echo_server() -> std::net::SocketAddr {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -1311,7 +1351,92 @@ mod tests {
         h.join().unwrap().unwrap();
     }
 
-    /// The request reply must carry the dial's result: the original's
+    /// `method != 5` — a plain request consults `host:port` from the
+    /// absolute URI and the head reaches the node verbatim; the node's own
+    /// reply is what the client reads, no 200 of ours first.
+    #[test]
+    fn http_forward_sends_the_head_verbatim_to_the_node() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 2048];
+            let n = s.read(&mut b).unwrap();
+            tx.send(b[..n].to_vec()).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let (mut c, s) = pair();
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, None, None));
+        c.write_all(
+            b"GET http://example.com:8080/x?q=1 HTTP/1.1\r\nHost: example.com:8080\r\nX-A: b\r\n\r\n",
+        )
+        .unwrap();
+        let got = rx.recv().unwrap();
+        assert_eq!(
+            got,
+            b"GET http://example.com:8080/x?q=1 HTTP/1.1\r\nHost: example.com:8080\r\nX-A: b\r\n\r\n",
+            "the head reaches the node verbatim"
+        );
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 512];
+        let n = c.read(&mut buf).unwrap();
+        resp.extend_from_slice(&buf[..n]);
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"),
+            "the node's own answer, not a proxy 200"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["example.com:8080".to_string()],
+            "the lookup/dial target is the URI authority"
+        );
+    }
+
+    /// An origin-form target takes `host:port` from the `Host` header;
+    /// no usable host disconnects without a dial.
+    #[test]
+    fn http_forward_reads_the_target_from_the_host_header() {
+        let echo = echo_server();
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut c, s) = pair();
+        let backend: Arc<dyn Backend> = Arc::new(RecordDial(echo, Arc::clone(&targets)));
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, None, None));
+        c.write_all(b"GET /path HTTP/1.1\r\nHost: plain.test\r\n\r\n")
+            .unwrap();
+        let mut b = [0u8; 4];
+        let _ = c.read(&mut b);
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["plain.test:80".to_string()],
+            "the Host header supplies host and the default port"
+        );
+
+        // No URI authority and no Host header: nothing to ask, no dial.
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut c, s) = pair();
+        let backend: Arc<dyn Backend> = Arc::new(RecordDial(echo, Arc::clone(&targets)));
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, None, None));
+        c.write_all(b"GET /path HTTP/1.1\r\nX-A: b\r\n\r\n")
+            .unwrap();
+        let mut b = [0u8; 8];
+        assert!(
+            matches!(c.read(&mut b), Ok(0) | Err(_)),
+            "a hostless request disconnects"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert!(targets.lock().unwrap().is_empty(), "no dial happened");
+    }
+
     /// `sendCloseMessage` answers 0x01 (general failure) for a refused node,
     /// not 0x00 "succeeded".
     #[test]

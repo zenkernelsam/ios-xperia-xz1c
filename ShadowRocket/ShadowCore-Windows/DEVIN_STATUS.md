@@ -2185,3 +2185,21 @@ are set; loopback takes `config |= 6` and is never asked.
 - Verified: `cargo test --release inbound::` 27/27 (exit 0) incl. 4 new
   tests — token shapes, user/pass negotiate+relay, `[01 01]`+close on bad
   creds, verbatim 407 then 200 with valid Basic.
+
+## A113 — share-listener plain-HTTP forward (method != CONNECT)
+
+`parseHTTPOpenData`: a non-CONNECT method (`flags |= 0x1000`) goes through
+`lookupWithPendingData:` like CONNECT but `sendPendingData` takes the
+`processAndSendData` arm — the request head is the pending payload, written
+to the node verbatim; no 200 of ours precedes the node's own answer.
+- `http::handshake` accepts any method; the lookup/dial target is the
+  absolute-URI authority or the `Host` header via `splitNetLocation`
+  semantics (bracketed v6, `intValue` port tail kept in 1..=0xFFFE,
+  default 80); a hostless request disconnects without a dial, matching
+  `host.length == 0 → disconnect`.
+- An incomplete head (EOF before the blank line) disconnects too —
+  `parseData:` consuming less than offered.
+- `Request::http_forward` carries the head; `Reply::HttpForward` skips the
+  accept write; `sendCloseMessage` still answers 503 on a failed dial.
+- Verified: `cargo test --release inbound::` 29/29 (exit 0) incl.
+  verbatim-head-to-node + Host-header target + hostless disconnect tests.
