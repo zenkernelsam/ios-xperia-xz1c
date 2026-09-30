@@ -1655,11 +1655,15 @@ impl Server {
         if !self.random_hosts.is_empty() {
             return;
         }
-        let json = self.obfs_param.trim().starts_with('{') && self.obfs_param.trim().ends_with('}');
+        // `parseObfsParam` shapes on the raw string (`hasPrefix:`/`Suffix:`
+        // see whitespace too) and the bare arm splits the SANITIZED host —
+        // `normalizedStringDictionary` already stripped newlines, so `\n`
+        // never survives to be a separator.
+        let json = self.obfs_param.starts_with('{') && self.obfs_param.ends_with('}');
         let host = if json {
             self.obfs_host()
         } else {
-            self.obfs_param.clone()
+            obfs_str_raw(&self.obfs_param)
         };
         if host.is_empty() {
             // `-[DLWServer upgrade]`'s tail: a Vmess/VLESS `obfs=http` node
