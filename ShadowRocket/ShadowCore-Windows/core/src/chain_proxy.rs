@@ -125,8 +125,9 @@ pub fn connect_server(srv: &crate::backend::Server) -> io::Result<TcpStream> {
     // the ordinary gated connect. No resolver singleton is reachable here,
     // so the system resolver answers.
     // `setFastOpenEnabled:` — the socket takes the node's `supportsTFO`
-    // verdict (`tfo=1` & no plugin, or `pluginParam.tfo`) before connect.
-    let tfo = srv.supports_tfo();
+    // verdict (`tfo=1` & no plugin, or `pluginParam.tfo`) before connect,
+    // gated by `!supportsPluginForward` (`setServer:`'s tail).
+    let tfo = srv.socket_fast_open();
     if srv.supports_ip_only() && !maybe_ip(&host) {
         let mut addrs = crate::dns_tunnel::resolve_dial(&host, srv.final_port())?.into_iter();
         if let Some(ip) = addrs.next() {

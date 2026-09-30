@@ -518,7 +518,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         method: srv.method.clone(),
         tls,
         exempt: srv.socket_kind(false) != super::SocketKind::Plain,
-        tfo: srv.supports_tfo(),
+        tfo: srv.socket_fast_open(),
         stls: srv.shadow_tls_cfg(),
         h2_pool: super::H2Pool::new(srv),
         srv: srv.clone(),

@@ -788,6 +788,15 @@ impl Server {
             .unwrap_or(false)
     }
 
+    /// `-[DLWChainSocket setServer:]`'s tail — `setFastOpenEnabled:` runs
+    /// only when `!supportsPluginForward`, so a `plugin=shadow-tls` node
+    /// never arms TCP Fast Open even when `pluginParam.tfo` is set. This
+    /// is the socket-level value; Hysteria's session reads `supportsTFO`
+    /// ungated (`flags & 0x200`).
+    pub fn socket_fast_open(&self) -> bool {
+        self.plugin != "shadow-tls" && self.supports_tfo()
+    }
+
     /// `-[DLWServer supportsUdpOnly]` (0x100065f08) — datagram-only
     /// transports: kcptun plugin, `obfs=quic`, v2ray-plugin `mode=quic`,
     /// or a native-QUIC/UDP type. (No in-binary callers — kept for parity;
@@ -2641,7 +2650,7 @@ impl TlsBackend {
             alpn: Self::wrap_alpn(srv),
             tls_wrap: false,
             exempt: srv.socket_kind(false) != SocketKind::Plain,
-            tfo: srv.supports_tfo(),
+            tfo: srv.socket_fast_open(),
             frag: srv.fragment_cfg(),
             pin: srv.pin_sha256(),
             client: srv.client_auth(),
@@ -4342,6 +4351,26 @@ mod mux_dispatch_tests {
         assert!(srv.supports_tfo(), "NSString boolValue");
         srv.plugin_param = "{}".into();
         assert!(!srv.supports_tfo(), "absent key → NO");
+    }
+
+    /// `-[DLWChainSocket setServer:]`'s tail — `setFastOpenEnabled:` is
+    /// skipped when `supportsPluginForward` (`plugin=shadow-tls`), so the
+    /// socket-level TFO verdict is forced NO there even when
+    /// `pluginParam.tfo` would otherwise answer YES.
+    #[test]
+    fn socket_fast_open_suppressed_for_plugin_forward() {
+        let mut srv = s("Shadowsocks");
+        srv.plugin_param = r#"{"tfo":true}"#.into();
+        assert!(
+            srv.socket_fast_open(),
+            "ordinary plugin keeps pluginParam.tfo"
+        );
+        srv.plugin = "shadow-tls".into();
+        assert!(!srv.socket_fast_open(), "shadow-tls never arms TFO");
+        srv.plugin = "none".into();
+        srv.plugin_param.clear();
+        srv.tfo = 1;
+        assert!(srv.socket_fast_open(), "plugin=none + tfo=1");
     }
 
     /// `supportsUdpOnly`/`supportsDatagram`/`supportsIPOnly` type lists.
