@@ -1216,3 +1216,11 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   full suite 1434 pass, 1 fail = `dns_tunnel::tests::
   a_timed_out_stream_stays_in_the_pool` — passes in isolation, same
   recorded parallel-load flake class as the resolver tests.
+- +114 residuals closed: `sub_10010FE5C` shows the zeros32 prefix is
+  gated `32*(cipher+114!=0) && !a1+24` — +114-first-packet-only, classic
+  UDP untouched; scratch contents are `session+8/+24` which `17B458`'s
+  UDP arm leaves calloc-zero (direction keys both slots =
+  EVP_BytesToKey(md5, sodium_bin2hex(pw32)) — lowercase-hex text KAT
+  verified); TCP arm `crypto_kx_keypair(+8pk,+40sk)` +
+  `crypto_kx_client_session_keys(+72rx,+104tx)` matches the end-to-end
+  test's server-side completion.
