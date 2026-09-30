@@ -182,15 +182,25 @@ pub fn serve(
     mode: Mode,
     consult: Option<Arc<Consult>>,
 ) {
+    // `socket:didAcceptNewSocket:` — at `streams.count >= 0x200` the new
+    // socket is disconnected on the spot (and stream eviction scheduled).
+    let streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for conn in listener.incoming() {
         let c = match conn {
             Ok(c) => c,
             Err(_) => continue,
         };
+        if streams.load(std::sync::atomic::Ordering::Relaxed) >= 0x200 {
+            drop(c);
+            continue;
+        }
         let backend = Arc::clone(&backend);
         let consult = consult.clone();
+        let streams = Arc::clone(&streams);
+        streams.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         thread::spawn(move || {
             let _ = handle(c, backend, mode, consult);
+            streams.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         });
     }
 }
