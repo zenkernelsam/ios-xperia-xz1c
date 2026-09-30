@@ -225,7 +225,7 @@ impl Snell {
                     sni,
                     &self.srv.host,
                     roots,
-                    &[],
+                    &self.srv.alpns(),
                     self.srv.allow_insecure,
                     &self.srv.fragment_cfg(),
                     self.srv.pin_sha256(),
@@ -262,14 +262,15 @@ impl Snell {
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         };
-        cfg.alpn_protocols = if self.srv.alpn.is_empty() {
+        // `DLWQuicSocket::setupQuicConnection` — the settings' ALPN key
+        // carries `server.alpns` (charset split) when non-empty; absent
+        // or empty (an all-separator `alpn=` parses to nothing) → the
+        // `05 hq-29 02 h2` literal.
+        let alpns = self.srv.alpns();
+        cfg.alpn_protocols = if alpns.is_empty() {
             vec![b"hq-29".to_vec(), b"h2".to_vec()]
         } else {
-            self.srv
-                .alpn
-                .split(',')
-                .map(|s| s.trim().as_bytes().to_vec())
-                .collect()
+            alpns
         };
         let sni = if self.srv.sni.is_empty() {
             self.host.as_str()

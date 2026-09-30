@@ -1641,3 +1641,39 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   segment buffer into nghttp2 CONNECT headers (:authority, accept-encoding
   identity, user-agent `TrustTunnel/1.0`|browserUA, proxy-authorization,
   optional `padding:` 16hex+~[16..31]) — our http2.rs CONNECT block matches.
+- `-[DLWServer alpns]` sweep closed: the accessor (0x100061fe4 — ws trio
+  →`[http/1.1]` over configured `alpn=`; `parseAlpns` charset split
+  `[, \t\n\r]` dropping empty runs; all-empty parse still defaults
+  TrustTunnel to `[h2,http/1.1]`; unset `alpn=` on TT/`obfs=xhttp` → same
+  pair; else empty) now backs every consumer: `h2_session_alpn`/`wrap_alpn`
+  rebuilt on it; TLS legs `trojan/vmess/socks5/http/snell/brook/anytls/
+  ws/ss/openconnect/lua/gostmux` + chain-leg/plugin paths pass
+  `srv.alpns()`/`h2_session_alpn`; `http2.rs` session TLS upgraded from
+  bare `[h2]` to `h2_session_alpn(false)` (binary's supportsHTTP2 arm is
+  `[h2,http/1.1]` or configured-h2). QUIC legs: hysteria/tuic gate on raw
+  `alpn.length` then feed `alpns()` verbatim (`h3`/`hysteria` literals on
+  empty); snell `obfs=quic` DLWQuicSocket arm = `alpns` else `hq-29,h2`;
+  `DLWHTTP3Session::setupQuic` hardcodes `02 68 33` ("h3") — ours matches;
+  masque h2-flag→`h2` else `h3` ✓; DoQ `[doq-i02,doq-i00,doq,dq]` ✓.
+  `sessionClass` TrustTunnel→`TrustTunnel3` on `alpns contains "h3"` —
+  charset-fixed from `split(',')`. Cloak's own settings dict carries no
+  ALPN key (verified `tlsSettingsForTcpSocket:` builds peer+insecure+
+  PeerNameOff only) → `&[]` correct. shadow-tls: `ssl_startTLS` applies
+  `GCDAsyncSocketSSLALPNProtocols` before the mimic handshake
+  (`GCDAsyncSocketShadowTLSALPNProtocols` is a never-written dead key) —
+  `ShadowTlsCfg.alpn` now `h2_session_alpn(false)` for both the v2/3 mimic
+  and the version-fallback plain TLS. xhttp: `xhttp_wire_alpns` +
+  `initWithServer` httpVersion/mode arms now ride `srv.alpns()` and
+  `raw_public_key()` — the base64url-decoded `publicKey` field
+  (`length==32` REALITY gate; `length!=0` picks httpVersion 2 /
+  stream-up); a `pluginParam.rawPublicKey` read that had no binary
+  surface was dropped. config: `pbk`→`public_key` positional alias
+  added; `public_key`/`private_key` serde `alias` for `publicKey`/
+  `privateKey`. `alpns_accessor_mirrors_the_binary_arms` covers the
+  accessor matrix; suites: xhttp 81, alpn 6, hysteria 16, snell 38,
+  tuic 8, openconnect 13, gost 22 — all green.
+- Full suite during the ALPN sweep: 1440/1453 green; the 13 dns_tunnel
+  failures are real-network dials (`os error 10060/10054`, v6 probe
+  absence) racing the host's connectivity under the parallel run — each
+  passed isolated (`a_timed_out_stream_stays_in_the_pool` re-run green).
+  Same flake class as the earlier `ip4p_gate` entry; none touch ALPN.

@@ -197,12 +197,13 @@ pub struct Server {
     #[serde(default)]
     pub mtu: u16,
     /// `publicKey` in the original's server description — the WireGuard
-    /// peer's base64 x25519 public key.
-    #[serde(default)]
+    /// peer's base64 x25519 public key; on an `obfs=xhttp` node the
+    /// decoded value (`rawPublicKey`) also gates the ALPN/httpVersion arms.
+    #[serde(default, alias = "publicKey")]
     pub public_key: String,
     /// `privateKey` in the original's server description — our base64 x25519
     /// static private key.
-    #[serde(default)]
+    #[serde(default, alias = "privateKey")]
     pub private_key: String,
     /// `reserved` in the original's server description — either `0x…` reserved
     /// bytes stamped into bytes 1–3 of every WireGuard packet, or a 9-field
@@ -588,7 +589,10 @@ impl Server {
                 peer,
                 password,
                 allow_insecure: insecure,
-                alpn: Vec::new(),
+                // `ssl_startTLS` applies `GCDAsyncSocketSSLALPNProtocols`
+                // (= `alpns` post-arms) onto the context before the mimic
+                // handshake; `ShadowTLSALPNProtocols` is a dead key.
+                alpn: self.h2_session_alpn(false),
             });
         };
         Some(crate::shadowtls::ShadowTlsCfg {
@@ -596,7 +600,7 @@ impl Server {
             peer,
             password,
             allow_insecure,
-            alpn: Vec::new(),
+            alpn: self.h2_session_alpn(false),
         })
     }
 
@@ -1027,22 +1031,14 @@ impl Server {
     /// HTTP2-session socket. `pre_switch` selects the `!supportsHTTP2`
     /// arm — the handshake that ran while the node still answered
     /// non-h2 (the socket `switchToHTTP2` re-parented, or a
-    /// promotion-pending leg's wrap): a configured `alpn=` list passes
+    /// promotion-pending leg's wrap): the `alpns` accessor result passes
     /// verbatim, empty → none. On a post-switch or configured-h2
-    /// handshake the configured list wins only when it already carries
+    /// handshake the accessor result wins only when it already carries
     /// `h2` (`containsObject:`); otherwise the binary forces
     /// `[h2, http/1.1]`. The `obfs=xhttp` arm is the XHTTP sockets' own
     /// path and does not reach this helper.
     pub fn h2_session_alpn(&self, pre_switch: bool) -> Vec<Vec<u8>> {
-        let cfg: Vec<Vec<u8>> = if self.alpn.is_empty() {
-            Vec::new()
-        } else {
-            self.alpn
-                .split(',')
-                .map(|s| s.trim().as_bytes().to_vec())
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
+        let cfg = self.alpns();
         if pre_switch || !self.supports_http2() {
             return cfg;
         }
@@ -1051,6 +1047,36 @@ impl Server {
         } else {
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         }
+    }
+
+    /// `-[DLWServer alpns]` (0x100061fe4) — the raw accessor:
+    /// `obfs=websocket` on VLESS/Vmess/Trojan → `[http/1.1]`; a configured
+    /// `alpn=` splits on `[, \t\n\r]` (`dlw_componentsSeparatedByCharactersInSet`
+    /// drops empty runs) with an all-empty parse still defaulting a
+    /// TrustTunnel node to `[h2, http/1.1]`; an unset `alpn=` on
+    /// TrustTunnel/`obfs=xhttp` → `[h2, http/1.1]`; else empty. The h2
+    /// override on top of this is `h2_session_alpn`.
+    pub fn alpns(&self) -> Vec<Vec<u8>> {
+        if self.obfs == "websocket" && matches!(self.kind.as_str(), "VLESS" | "Vmess" | "Trojan") {
+            return vec![b"http/1.1".to_vec()];
+        }
+        if !self.alpn.is_empty() {
+            let v: Vec<Vec<u8>> = self
+                .alpn
+                .split([',', ' ', '\t', '\n', '\r'])
+                .filter(|s| !s.is_empty())
+                .map(|s| s.as_bytes().to_vec())
+                .collect();
+            return if v.is_empty() && self.kind == "TrustTunnel" {
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+            } else {
+                v
+            };
+        }
+        if self.kind == "TrustTunnel" || self.obfs == "xhttp" {
+            return vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
+        Vec::new()
     }
 
     /// The leg socket's TLS arm for this node as a chain leg —
@@ -1425,7 +1451,9 @@ impl Server {
         } else if self.kind == "Snell" {
             Snell
         } else if self.kind == "TrustTunnel" {
-            if self.alpn.split(',').any(|a| a.trim() == "h3") {
+            // `sessionClass` — `alpns` (the charset-split accessor) holds
+            // `h3` → `DLWTrustTunnel3Session`, else `DLWTrustTunnelSession`.
+            if self.alpns().iter().any(|a| a.as_slice() == b"h3") {
                 TrustTunnel3
             } else {
                 TrustTunnel
@@ -1979,7 +2007,7 @@ impl Datagrams for RelayUdp {
 /// list selects `DLWTrustTunnel3Session` — the HTTP/3 engine — while any
 /// other list is `DLWTrustTunnelSession` on HTTP/2.
 fn trust_tunnel(srv: &Server) -> Result<Box<dyn Backend>, String> {
-    if srv.alpn.split(',').any(|a| a.trim() == "h3") {
+    if srv.alpns().iter().any(|a| a.as_slice() == b"h3") {
         http3::new(srv)
     } else {
         http2::new(srv)
@@ -4691,6 +4719,64 @@ mod mux_dispatch_tests {
         let mut srv = s("Vmess");
         srv.alpn = "h2".into();
         assert_eq!(srv.h2_session_alpn(false), vec![b"h2".to_vec()]);
+    }
+
+    /// `-[DLWServer alpns]` (0x100061fe4) — `obfs=websocket` forces
+    /// `[http/1.1]` on VLESS/Vmess/Trojan even over a configured `alpn=`;
+    /// the configured string splits on `[, \t\n\r]` dropping empty runs;
+    /// an unset (or all-empty) parse on TrustTunnel / `obfs=xhttp`
+    /// defaults `[h2, http/1.1]`; anything else is empty.
+    #[test]
+    fn alpns_accessor_mirrors_the_binary_arms() {
+        for kind in ["VLESS", "Vmess", "Trojan"] {
+            let mut srv = s(kind);
+            srv.obfs = "websocket".into();
+            srv.alpn = "h2".into();
+            assert_eq!(
+                srv.alpns(),
+                vec![b"http/1.1".to_vec()],
+                "websocket {kind} forces http/1.1 over configured alpn"
+            );
+        }
+        // Websocket on a kind outside the trio does not fire.
+        let mut srv = s("VLESS");
+        srv.obfs = "websocket".into();
+        assert_eq!(srv.alpns(), vec![b"http/1.1".to_vec()]);
+        let mut srv = s("SS");
+        srv.obfs = "websocket".into();
+        assert!(srv.alpns().is_empty(), "SS+websocket is not in the arm");
+
+        // Charset split — commas, spaces, tabs, newlines; empty runs drop.
+        let mut srv = s("Vmess");
+        srv.alpn = "h2, http/1.1\th3\n\rdot".into();
+        assert_eq!(
+            srv.alpns(),
+            vec![
+                b"h2".to_vec(),
+                b"http/1.1".to_vec(),
+                b"h3".to_vec(),
+                b"dot".to_vec()
+            ]
+        );
+        // All-empty parse on a plain kind → empty (no ALPN extension).
+        srv.alpn = " , ".into();
+        assert!(srv.alpns().is_empty());
+        // …but a TrustTunnel still falls back to the h2 default.
+        let mut srv = s("TrustTunnel");
+        srv.alpn = " , ".into();
+        assert_eq!(
+            srv.alpns(),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "all-empty parse keeps the TrustTunnel default"
+        );
+        // Unset `alpn=` defaults: TrustTunnel and `obfs=xhttp`.
+        let srv = s("TrustTunnel");
+        assert_eq!(srv.alpns(), vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        let mut srv = s("VLESS");
+        srv.obfs = "xhttp".into();
+        assert_eq!(srv.alpns(), vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        // Ordinary node → empty.
+        assert!(s("Vmess").alpns().is_empty());
     }
 
     /// `maybeStartTLS`/`startTLSIfNeeded` — the chain leg socket arms TLS

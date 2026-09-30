@@ -553,7 +553,7 @@ impl Socks {
                     sni,
                     &self.host,
                     roots,
-                    &[],
+                    &self.srv.alpns(),
                     *insecure,
                     frag,
                     *pin,

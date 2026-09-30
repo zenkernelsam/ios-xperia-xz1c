@@ -691,7 +691,7 @@ impl OcDevice {
             &sni,
             &host,
             Arc::new(roots),
-            &[],
+            &srv.alpns(),
             srv.allow_insecure,
             &srv.fragment_cfg(),
             srv.pin_sha256(),

@@ -852,6 +852,8 @@ pub(crate) struct WsPluginBackend {
     frag: crate::fragment::FragCfg,
     pin: Option<[u8; 32]>,
     client: Option<crate::tls::ClientAuth>,
+    /// `-[DLWServer alpns]` — the TLS leg's ALPN list (empty → no ext).
+    alpn: Vec<Vec<u8>>,
 }
 
 impl WsPluginBackend {
@@ -871,19 +873,21 @@ impl WsPluginBackend {
             frag: srv.fragment_cfg(),
             pin: srv.pin_sha256(),
             client: srv.client_auth(),
+            alpn: srv.alpns(),
         }
     }
 
     /// `startTLS:` on the socket with `tlsSettingsWithPeer:…plugin:YES` —
-    /// the resolved peer, no ALPN list (`alpns` empty + non-h2 drops the
-    /// key), pin and client cert from the server, session reuse on.
+    /// the resolved peer, `server.alpns` verbatim (empty drops the key —
+    /// this backend's obfs is never `websocket`), pin and client cert from
+    /// the server, session reuse on.
     fn tls_leg(&self, io: Box<dyn Stream>) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(crate::tls::connect_over_resolved(
             io,
             &self.sni,
             self.dial.host(),
             Arc::new(crate::tls::public_roots()),
-            &[],
+            &self.alpn,
             self.allow_insecure,
             &self.frag,
             self.pin,

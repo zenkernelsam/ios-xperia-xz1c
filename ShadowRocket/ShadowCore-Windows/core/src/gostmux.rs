@@ -824,7 +824,7 @@ impl Session {
                 &cfg.sni,
                 &srv.host,
                 roots,
-                &[],
+                &srv.alpns(),
                 cfg.insecure,
                 &srv.fragment_cfg(),
                 srv.pin_sha256(),

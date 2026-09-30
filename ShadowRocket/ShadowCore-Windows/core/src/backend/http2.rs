@@ -176,7 +176,7 @@ impl Http2 {
                     sni,
                     &self.srv.host,
                     roots,
-                    &[b"h2".to_vec()],
+                    &self.srv.h2_session_alpn(false),
                     self.srv.allow_insecure,
                     &self.srv.fragment_cfg(),
                     self.srv.pin_sha256(),
@@ -690,7 +690,14 @@ mod tests {
         assert_eq!(&v4[30..34], &[8, 8, 8, 8]);
         assert_eq!(&v4[34..36], &53u16.to_be_bytes());
         let v6 = tt_target("::1", 53).unwrap();
-        assert_eq!(&v6[18..34], &[0; 15].iter().chain([1].iter()).copied().collect::<Vec<u8>>()[..]);
+        assert_eq!(
+            &v6[18..34],
+            &[0; 15]
+                .iter()
+                .chain([1].iter())
+                .copied()
+                .collect::<Vec<u8>>()[..]
+        );
         // A name resolves and lands in an IP slot — never the raw name.
         let named = tt_target("localhost", 53).unwrap();
         let v4 = &named[30..34] != &[0; 4];

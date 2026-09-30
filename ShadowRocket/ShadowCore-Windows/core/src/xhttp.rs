@@ -264,21 +264,21 @@ impl XhttpConfig {
         };
         c.port = srv.port;
 
-        // httpVersion: tls & (alpn count != 1 || alpn[0] == "h2") → 2;
-        // rawPublicKey → 2; alpn[0] == "h3" → 3; else 1.
-        let alpns: Vec<String> = srv
-            .alpn
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let raw_key = plugin_or(srv, "rawPublicKey").is_some();
+        // `initWithServer:` httpVersion (0x10014534c:63-85): `tls` gates
+        // the whole arm; inside it `alpns.count != 1 || alpns[0]=="h2"` →
+        // 2, then `rawPublicKey.length != 0` → 2, `alpns[0]=="h3"` → 3,
+        // else 1. The list is the `alpns` accessor (charset split), and
+        // `rawPublicKey` is the decoded `publicKey` field — any non-empty
+        // decode counts, not just a 32-byte REALITY key.
+        let alpns = srv.alpns();
+        let first = alpns.first().map(|a| a.as_slice());
+        let raw_key = !raw_public_key(srv).is_empty();
         c.http_version = if srv.tls {
-            if alpns.len() != 1 || alpns[0] == "h2" {
+            if alpns.len() != 1 || first == Some(b"h2") {
                 2
             } else if raw_key {
                 2
-            } else if alpns[0] == "h3" {
+            } else if first == Some(b"h3") {
                 3
             } else {
                 1
@@ -707,12 +707,6 @@ fn obfs_param_map(srv: &Server, key: &str) -> Option<serde_json::Map<String, ser
         return Some(obj.clone());
     }
     None
-}
-
-/// `pluginParam` accessor for the `rawPublicKey` gate (v2ray-plugin
-/// shares the JSON field).
-fn plugin_or(srv: &Server, key: &str) -> Option<String> {
-    srv.plugin_param_get(key)
 }
 
 // ---------------------------------------------------------------------------
@@ -1777,40 +1771,40 @@ fn xhttp1_start(core: &Arc<Xhttp1Core>, kick_rd: std::net::UdpSocket) -> io::Res
     Ok(())
 }
 
+/// `-[DLWServer rawPublicKey]` (0x100068eb8 → `parseRawPublicKey`) —
+/// base64url-decoded `publicKey`; an absent string returns nil and an
+/// undecodable one collapses to `NSData.data` (length 0).
+fn raw_public_key(srv: &Server) -> Vec<u8> {
+    if srv.public_key.is_empty() {
+        return Vec::new();
+    }
+    let mut std: String = srv
+        .public_key
+        .chars()
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
+    while std.len() % 4 != 0 {
+        std.push('=');
+    }
+    crate::ssr::base64_decode(&std).unwrap_or_default()
+}
+
 /// `tlsSettingsWithPeer:`'s xhttp arm (0x1000ae764:208-252) — on an
 /// `obfs=xhttp` node the configured `alpn=` list survives only as a
 /// single non-"h2" entry without a 32-byte `rawPublicKey` (REALITY);
 /// every other shape — empty, multi-entry, `h2`, or REALITY — is
 /// forced to `[h2, http/1.1]` on the wire.
 fn xhttp_wire_alpns(srv: &Server) -> Vec<Vec<u8>> {
-    let cfg: Vec<Vec<u8>> = srv
-        .alpn
-        .split(',')
-        .map(|s| s.trim().as_bytes().to_vec())
-        .filter(|s| !s.is_empty())
-        .collect();
-    // `rawPublicKey` — `-[DLWServer rawPublicKey]` is the base64url-
-    // decoded `publicKey`; `length == 32` names a REALITY x25519 key.
-    let reality = |s: &str| -> bool {
-        let mut std: String = s
-            .chars()
-            .map(|c| {
-                if c == '-' {
-                    '+'
-                } else if c == '_' {
-                    '/'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        while std.len() % 4 != 0 {
-            std.push('=');
-        }
-        crate::ssr::base64_decode(&std).is_some_and(|d| d.len() == 32)
-    };
-    let key32 = (!srv.public_key.is_empty() && reality(&srv.public_key))
-        || plugin_or(srv, "rawPublicKey").is_some_and(|k| reality(&k));
+    // `server.alpns` — the accessor's charset split (`[, \t\n\r]`), so a
+    // space-separated `alpn="h2 http/1.1"` counts as two entries and hits
+    // the forced pair just like the binary.
+    let cfg = srv.alpns();
+    // `rawPublicKey.length == 32` names a REALITY x25519 key.
+    let key32 = raw_public_key(srv).len() == 32;
     if cfg.len() == 1 && srv.alpn != "h2" && !key32 {
         cfg
     } else {
@@ -2263,8 +2257,11 @@ mod tests {
 
     #[test]
     fn raw_public_key_defaults_stream_up() {
+        // `rawPublicKey.length != 0` — the decoded `publicKey` field —
+        // picks `stream-up` over the `packet-up` default; "AAAA" decodes
+        // to 3 bytes which still counts.
         let mut s = srv();
-        s.plugin_param = r#"{"rawPublicKey":"AAAA"}"#.into();
+        s.public_key = "AAAA".into();
         let c = XhttpConfig::from_server(&s).unwrap();
         assert!(c.is_stream_up());
     }
@@ -2293,16 +2290,18 @@ mod tests {
         // A single non-h2 entry with a 32-byte rawPublicKey → default.
         let mut s = srv();
         s.alpn = "dot".into();
-        s.plugin_param = format!(
-            r#"{{"rawPublicKey":"{}"}}"#,
-            crate::doh::base64url(&[7u8; 32])
-        );
+        s.public_key = crate::doh::base64url(&[7u8; 32]);
         assert_eq!(xhttp_wire_alpns(&s), h2_pair());
         // ...and a short key does NOT trip the REALITY arm.
         let mut s = srv();
         s.alpn = "dot".into();
-        s.plugin_param = r#"{"rawPublicKey":"AAAA"}"#.into();
+        s.public_key = "AAAA".into();
         assert_eq!(xhttp_wire_alpns(&s), vec![b"dot".to_vec()]);
+        // The accessor's charset split — `alpn="h2 http/1.1"` parses to
+        // two entries, so the forced pair applies.
+        let mut s = srv();
+        s.alpn = "h2 http/1.1".into();
+        assert_eq!(xhttp_wire_alpns(&s), h2_pair());
     }
 
     #[test]

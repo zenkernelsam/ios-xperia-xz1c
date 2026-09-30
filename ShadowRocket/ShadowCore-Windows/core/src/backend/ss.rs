@@ -635,14 +635,14 @@ impl Shadowsocks {
             }
             // flag 0x80|0x20: the same frames inside a TLS session.
             "wss" => {
-                let io = tls_io(io, &[])?;
+                let io = tls_io(io, &srv.alpns())?;
                 let cfg = super::ws::Cfg::for_server(srv, true);
                 Ok(Box::new(super::ws::WsStream::over(io, &cfg, None)?))
             }
             // flag 0x80: a plain TLS session, no obfs framing. `quic` as a
             // chained exit lands here too — the wrap supplies the TLS pipe
             // a datagram transport cannot ride inside.
-            "ssl" | "quic" => tls_io(io, &[]),
+            "ssl" | "quic" => tls_io(io, &srv.alpns()),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{other}: not one of the obfs transports Shadowsocks speaks"),

@@ -646,19 +646,18 @@ impl Session {
                 .with_root_certificates(crate::tls::public_roots())
                 .with_no_client_auth()
         };
+        // `setupQuicConnection`: `alpn.length` non-empty →
+        // `SSL_set_alpn_protos_array(server.alpns)` verbatim (an
+        // all-separator string rides as an empty list); empty → the
+        // literal fallbacks `02 68 33` ("h3") for v2, `08 "hysteria"` v1.
         tls.alpn_protocols = if cfg.alpn.is_empty() {
-            // The binary's defaults: `02 68 33` ("h3") for v2, `08 "hysteria"`
-            // for v1 (`setupQuicConnection`'s literal fallbacks).
             vec![if cfg.v2 {
                 b"h3".to_vec()
             } else {
                 b"hysteria".to_vec()
             }]
         } else {
-            cfg.alpn
-                .split(',')
-                .map(|s| s.trim().as_bytes().to_vec())
-                .collect()
+            cfg.alpns.clone()
         };
         // `setup`'s mtu arm — `session_mtu`.
         let mtu = session_mtu(cfg.v2, &remote, cfg.session_obfs);
@@ -1064,7 +1063,13 @@ struct Cfg {
     insecure: bool,
     /// `GCDAsyncSocketSSLPinSHA256` on the QUIC socket.
     pin: Option<[u8; 32]>,
+    /// `server.alpn` — the raw string; `setupQuicConnection` gates on
+    /// `alpn.length != 0`, so an all-separator value still suppresses
+    /// the `h3`/`hysteria` fallback while yielding an empty ALPN list.
     alpn: String,
+    /// `server.alpns` resolved at Cfg build — the charset-split list the
+    /// binary feeds `SSL_set_alpn_protos_array` when `alpn` is non-empty.
+    alpns: Vec<Vec<u8>>,
     password: String,
     /// `upmbps`/`downmbps` run through `hy_conv_bandwidth` — the wire strings.
     up_bps: String,
@@ -1129,6 +1134,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             insecure: srv.allow_insecure,
             pin: srv.pin_sha256(),
             alpn: srv.alpn.clone(),
+            alpns: srv.alpns(),
             password: srv.password.clone(),
             up_bps: conv_bandwidth(&srv.upmbps),
             down_bps: conv_bandwidth(&srv.downmbps),

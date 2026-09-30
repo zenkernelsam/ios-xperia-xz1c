@@ -870,6 +870,10 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
         | "server-cert-fingerprint-sha256" => s.hpkp = v.trim().to_string(),
         // `fingerprint` → `tlsProfile` (the reader's TLS-impersonation key).
         "fingerprint" => s.tls_profile = v.trim().to_string(),
+        // `pbk` → `publicKey` (the reader's REALITY alias — `sid` →
+        // `shortId` is its sibling but only the reality TLS arm consumes
+        // it); `rawPublicKey` derives for the xhttp ALPN/version gates.
+        "pbk" => s.public_key = v.trim().to_string(),
         // SSH: `idle-timeout` → `keepalive` (seconds).
         "idle-timeout" | "idle_timeout" => s.keepalive = v.trim().parse().unwrap_or(0),
         // `ws-path` → `path` (the reader defaults "/" when absent — the

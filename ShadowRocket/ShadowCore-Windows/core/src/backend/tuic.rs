@@ -400,13 +400,12 @@ impl Session {
                 .with_root_certificates(crate::tls::public_roots())
                 .with_no_client_auth()
         };
+        // `setupQuicConnection`: `alpn.length` non-empty → `server.alpns`
+        // verbatim; empty → the literal `02 68 33` ("h3") fallback.
         tls.alpn_protocols = if cfg.alpn.is_empty() {
             vec![b"h3".to_vec()]
         } else {
-            cfg.alpn
-                .split(',')
-                .map(|s| s.trim().as_bytes().to_vec())
-                .collect()
+            cfg.alpns.clone()
         };
         let mut q = Quic::new(
             remote,
@@ -653,7 +652,12 @@ struct Cfg {
     insecure: bool,
     /// `GCDAsyncSocketSSLPinSHA256` on the QUIC socket.
     pin: Option<[u8; 32]>,
+    /// `server.alpn` — the raw string; `setupQuicConnection` gates on
+    /// `alpn.length != 0`.
     alpn: String,
+    /// `server.alpns` resolved at Cfg build — the charset-split list the
+    /// binary feeds `SSL_set_alpn_protos_array` when `alpn` is non-empty.
+    alpns: Vec<Vec<u8>>,
     user: String,
     password: String,
     keepalive: u64,
@@ -689,6 +693,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             insecure: srv.allow_insecure,
             pin: srv.pin_sha256(),
             alpn: srv.alpn.clone(),
+            alpns: srv.alpns(),
             user: srv.user.clone(),
             password: srv.password.clone(),
             keepalive: if srv.keepalive < 5 { 30 } else { srv.keepalive },

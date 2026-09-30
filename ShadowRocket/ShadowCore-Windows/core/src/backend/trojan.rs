@@ -168,7 +168,7 @@ impl Trojan {
                     sni,
                     &self.srv.host,
                     roots,
-                    &[],
+                    &self.srv.alpns(),
                     self.srv.allow_insecure,
                     &self.srv.fragment_cfg(),
                     self.srv.pin_sha256(),
