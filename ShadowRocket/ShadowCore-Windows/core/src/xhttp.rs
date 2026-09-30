@@ -1777,6 +1777,47 @@ fn xhttp1_start(core: &Arc<Xhttp1Core>, kick_rd: std::net::UdpSocket) -> io::Res
     Ok(())
 }
 
+/// `tlsSettingsWithPeer:`'s xhttp arm (0x1000ae764:208-252) — on an
+/// `obfs=xhttp` node the configured `alpn=` list survives only as a
+/// single non-"h2" entry without a 32-byte `rawPublicKey` (REALITY);
+/// every other shape — empty, multi-entry, `h2`, or REALITY — is
+/// forced to `[h2, http/1.1]` on the wire.
+fn xhttp_wire_alpns(srv: &Server) -> Vec<Vec<u8>> {
+    let cfg: Vec<Vec<u8>> = srv
+        .alpn
+        .split(',')
+        .map(|s| s.trim().as_bytes().to_vec())
+        .filter(|s| !s.is_empty())
+        .collect();
+    // `rawPublicKey` — `-[DLWServer rawPublicKey]` is the base64url-
+    // decoded `publicKey`; `length == 32` names a REALITY x25519 key.
+    let reality = |s: &str| -> bool {
+        let mut std: String = s
+            .chars()
+            .map(|c| {
+                if c == '-' {
+                    '+'
+                } else if c == '_' {
+                    '/'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        while std.len() % 4 != 0 {
+            std.push('=');
+        }
+        crate::ssr::base64_decode(&std).is_some_and(|d| d.len() == 32)
+    };
+    let key32 = (!srv.public_key.is_empty() && reality(&srv.public_key))
+        || plugin_or(srv, "rawPublicKey").is_some_and(|k| reality(&k));
+    if cfg.len() == 1 && srv.alpn != "h2" && !key32 {
+        cfg
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    }
+}
+
 /// `connectToAddress:server:withTimeout:` — TCP(+TLS) connect;
 /// `dl_sni` is the download-conn `downloadServerName` override.
 pub(crate) fn dial(
@@ -1824,12 +1865,7 @@ pub(crate) fn dial(
     if no_sni {
         cfg.enable_sni = false;
     }
-    cfg.alpn_protocols = srv
-        .alpn
-        .split(',')
-        .map(|s| s.trim().as_bytes().to_vec())
-        .filter(|s| !s.is_empty())
-        .collect();
+    cfg.alpn_protocols = xhttp_wire_alpns(srv);
     Ok(Box::new(crate::tls::connect_config(tcp, &sni, cfg)?))
 }
 
@@ -2231,6 +2267,42 @@ mod tests {
         s.plugin_param = r#"{"rawPublicKey":"AAAA"}"#.into();
         let c = XhttpConfig::from_server(&s).unwrap();
         assert!(c.is_stream_up());
+    }
+
+    /// `tlsSettingsWithPeer:`'s xhttp ALPN arm — the configured list
+    /// survives only as a single non-"h2" entry without a 32-byte
+    /// `rawPublicKey`; everything else is forced to `[h2, http/1.1]`.
+    #[test]
+    fn xhttp_wire_alpns_follow_the_binary_gate() {
+        let h2_pair = || vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        // No alpn → the default pair (xhttp emits h2 ALPN bare).
+        let s = srv();
+        assert_eq!(xhttp_wire_alpns(&s), h2_pair());
+        // A single "h2" entry → still the default pair.
+        let mut s = srv();
+        s.alpn = "h2".into();
+        assert_eq!(xhttp_wire_alpns(&s), h2_pair());
+        // A single non-h2 entry, no REALITY key → verbatim.
+        let mut s = srv();
+        s.alpn = "dot".into();
+        assert_eq!(xhttp_wire_alpns(&s), vec![b"dot".to_vec()]);
+        // Multi-entry → the default pair regardless of content.
+        let mut s = srv();
+        s.alpn = "dot,h3".into();
+        assert_eq!(xhttp_wire_alpns(&s), h2_pair());
+        // A single non-h2 entry with a 32-byte rawPublicKey → default.
+        let mut s = srv();
+        s.alpn = "dot".into();
+        s.plugin_param = format!(
+            r#"{{"rawPublicKey":"{}"}}"#,
+            crate::doh::base64url(&[7u8; 32])
+        );
+        assert_eq!(xhttp_wire_alpns(&s), h2_pair());
+        // ...and a short key does NOT trip the REALITY arm.
+        let mut s = srv();
+        s.alpn = "dot".into();
+        s.plugin_param = r#"{"rawPublicKey":"AAAA"}"#.into();
+        assert_eq!(xhttp_wire_alpns(&s), vec![b"dot".to_vec()]);
     }
 
     #[test]

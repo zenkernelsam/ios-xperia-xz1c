@@ -1386,3 +1386,23 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   `dot`). New test `a_proxy_bound_tcp_server_speaks_cleartext_frames`
   echoes a framed query through a socks5 relay with no TLS.
   `cargo test dns_tunnel`: **134 pass / 0 fail, exit 0**.
+- `isPreTLSBackendRequired` sweep cont'd: `DLWHTTP2UpstreamBase` answers
+  1 and `backendPreTlsSettings` hands `{peerName: host,
+  UseOpenSSLForTLS:1}` — but that class belongs to the inbound h2
+  CONNECT-proxy/MITM surface (`DLWHTTP2ProxyCoordinator`,
+  `DLWHTTP2UpstreamConnection`, `DLWHTTP2H1Simulator`), not DNS.
+  `DohSocket` has no proxy reference at all — `https://..#proxy=` is
+  unsupported in the binary, matching our ignore. `DLWChainTransport`'s
+  answer `targetTLSSettings.count != 0` is MITM-only (the dict is
+  filled from `socketDelegate.tlsSettingsForTcpSocket:` which only the
+  MITM'd local stream populates) → parked with the MITM package.
+  `DLWChainBackend` forwards the delegate's answer verbatim.
+- `tlsSettingsWithPeer` xhttp ALPN arm ported (0x1000ae764:208-252): on
+  `obfs=xhttp` (`!supportsHTTP2` side) the configured `alpn=` list
+  reaches the wire only as a single non-"h2" entry with no 32-byte
+  `rawPublicKey`; empty/multi-entry/`h2`/REALITY all force
+  `[h2, http/1.1]`. `xhttp::dial` now applies `xhttp_wire_alpns`
+  (decodes `publicKey`/pluginParam `rawPublicKey` base64url → 32-byte
+  check; `srv.alpn == "h2"` raw-string compare). New test
+  `xhttp_wire_alpns_follow_the_binary_gate` covers the 6-case matrix.
+  `cargo test xhttp`: **81 pass / 0 fail / 3 ignored, exit 0**.
