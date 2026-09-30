@@ -628,6 +628,9 @@ fn handle(
     let mut feedback: Option<(crate::backend::Server, Option<String>)> = None;
     let mut req = req;
     let mut rewrite: Option<Rewrite> = None;
+    // The `alwaysIPAddress` leg — applied after the url-rewrite so a
+    // re-pointed target still resolves its own authority.
+    let mut dial_override: Option<String> = None;
     if let Some(consult) = &consult {
         let (pick, rw) = decide(&req, consult);
         rewrite = rw;
@@ -659,16 +662,8 @@ fn handle(
                 ));
                 return Ok(());
             }
-            Pick::Drop => {
-                let mut sink = [0u8; 4096];
-                loop {
-                    match conn.read(&mut sink) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                }
-                return Ok(());
-            }
+            // `close` — no answer; the socket drops when we return.
+            Pick::Drop => return Ok(()),
             Pick::Refuse => {
                 req.refuse(&mut conn);
                 return Ok(());
@@ -684,10 +679,12 @@ fn handle(
                 backend,
                 server,
                 group,
+                dial,
             } => {
                 if let Some(b) = backend {
                     carrier = b;
                 }
+                dial_override = dial;
                 feedback = server.map(|s| (s, group));
             }
         }
@@ -703,6 +700,9 @@ fn handle(
         req.target = rw.target.clone();
     } else if req.reply == Reply::HttpForward {
         req.head = crate::tcp_sniff::rewrite_head(&req.head, None, None);
+    }
+    if let Some(d) = dial_override {
+        req.target = d;
     }
     let remote = match carrier.dial(&req.target) {
         Ok(remote) => {
@@ -873,11 +873,11 @@ enum Pick {
     Reject { name: Option<String>, value: u64 },
     /// `isRedirect` — the url-rule 302/307 arm (`redirect:`).
     Redirect { url: String },
-    /// Sink the stream silently — answers with nothing and keeps reading.
-    /// `DLWTailscaleSocket` decisions land here: unimplemented, so refuse
-    /// quietly rather than let them ride the proxy backend.
+    /// Bare `close` — no protocol answer. Tailscale decisions with no
+    /// route (and the always-ip-address resolve miss) land here; the
+    /// binary's `close` simply drops the connection.
     Drop,
-    /// `backendWithServer:` failing — the protocol's generic refusal.
+    /// The protocol's generic refusal (SOCKS5 status-1, HTTP 503).
     Refuse,
     /// DIRECT - carried by the consult's direct backend when one is wired.
     /// `is_final` is the answer's `isFinalRule`: the dns-direct-fallback
@@ -889,11 +889,13 @@ enum Pick {
     /// Everything else - the configured backend, or the one the bound
     /// server built when a dispatch is wired. `server`/`group` are the
     /// `PolicyFeedback` pair the dial lifecycle reports success/fallback
-    /// against.
+    /// against. `dial` is the `alwaysIPAddress` override: the proxy legs
+    /// to the resolved address, the name stays in the protocol headers.
     Proxy {
         backend: Option<Arc<dyn Backend>>,
         server: Option<crate::backend::Server>,
         group: Option<String>,
+        dial: Option<String>,
     },
 }
 
@@ -1000,7 +1002,7 @@ fn decide(req: &Request, consult: &Arc<Consult>) -> (Pick, Option<Rewrite>) {
                 None
             },
             host: Some(host.to_string()),
-            dest_ip: resolved_ip,
+            dest_ip: resolved_ip.clone(),
             port,
             protocol: Some("TCP".to_string()),
             user_agent: req.user_agent.clone(),
@@ -1067,16 +1069,30 @@ fn decide(req: &Request, consult: &Arc<Consult>) -> (Pick, Option<Rewrite>) {
                     host: h.map(String::into_bytes),
                     path: tail.map(String::into_bytes),
                 };
-                return (carrier_pick(d, consult), Some(rewrite));
+                return (
+                    // `connectToProxyHost:` runs on the rewritten
+                    // authority — the always-ip resolve targets it.
+                    carrier_pick(d, consult, &dial_host, p, None),
+                    Some(rewrite),
+                );
             }
         }
     }
-    (carrier_pick(d, consult), None)
+    (carrier_pick(d, consult, host, port, resolved_ip), None)
 }
 
 /// The carrier half of `lookupWithPendingData:result:` — everything past
-/// the reject/redirect/rewrite arms.
-fn carrier_pick(d: crate::rules::Decision, consult: &Arc<Consult>) -> Pick {
+/// the reject/redirect/rewrite arms, including `connectToProxyHost:`'s
+/// failure arms: an unbuildable `backendWithServer:` falls back to
+/// `lookupHost:port:` (direct), and `alwaysIPAddress` resolves the name
+/// before the proxy legs to the answer.
+fn carrier_pick(
+    d: crate::rules::Decision,
+    consult: &Arc<Consult>,
+    host: &str,
+    port: u16,
+    resolved_ip: Option<String>,
+) -> Pick {
     if d.is_direct() {
         if let Some(direct) = &consult.direct {
             return Pick::Direct {
@@ -1085,24 +1101,55 @@ fn carrier_pick(d: crate::rules::Decision, consult: &Arc<Consult>) -> Pick {
             };
         }
     }
-    // `DLWTailscaleSocket` is not implemented — refuse rather than let a
-    // tailscale decision silently ride the proxy backend.
+    // `DLWTailscaleSocket` is not implemented — the binary's no-route arm
+    // is a bare `close`, which is what `Drop` means here.
     if d.is_tailscale() {
         return Pick::Drop;
     }
     let backend = match (&consult.dispatch, &d.server) {
-        // `backendWithServer:` failing leaves the stream unable to
-        // connect — refuse rather than ride the wrong node.
         (Some(dispatch), Some(srv)) => match dispatch.backend_for(srv, &consult.rules) {
             Some(b) => Some(b),
-            None => return Pick::Refuse,
+            // "proxy backend fail to direct" — `lookupHost:port:` runs
+            // instead of the proxy leg.
+            None => {
+                return match &consult.direct {
+                    Some(direct) => Pick::Direct {
+                        backend: Arc::clone(direct),
+                        is_final: false,
+                    },
+                    None => Pick::Refuse,
+                }
+            }
         },
         _ => None,
     };
+    // `alwaysIPAddress`: a name target resolves through the DNS tunnel and
+    // the proxy legs to the answer; no answer (or `0.0.0.0`) closes.
+    let mut dial = None;
+    if consult.rules.always_ip_address && host.parse::<std::net::IpAddr>().is_err() {
+        let ip = resolved_ip.or_else(|| {
+            consult.resolver.as_ref().and_then(|r| {
+                r.lock().ok().and_then(|mut resolver| {
+                    let opts = resolver.default_options();
+                    let prefer = opts.prefer_ipv6;
+                    resolver
+                        .resolve(host, &opts, consult.now())
+                        .ok()
+                        .and_then(|resp| resp.preferred_ip(prefer))
+                        .map(|ip| ip.to_string())
+                })
+            })
+        });
+        match ip {
+            Some(ip) if ip != "0.0.0.0" => dial = Some(format!("{ip}:{port}")),
+            _ => return Pick::Drop,
+        }
+    }
     Pick::Proxy {
         backend,
         server: d.server.clone(),
         group: d.group.clone(),
+        dial,
     }
 }
 
@@ -3406,6 +3453,74 @@ mod tests {
                 assert_eq!(b.name(), "direct", "group names fall back");
             }
             _ => panic!("expected a proxy pick"),
+        }
+    }
+
+    /// `connectToProxyHost:`'s backend-fail arm is "proxy backend fail to
+    /// direct" — an unbuildable bound server legs the flow through
+    /// `lookupHost:port:`, not a refusal.
+    #[test]
+    fn an_unbuildable_bound_server_falls_back_to_direct() {
+        let origin = echo_server();
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let mut cfg = crate::config::Config::default();
+        let mut bogus = crate::backend::chain_tests::node("No-Such-Proto", 1);
+        bogus.title = "BOGUS".into();
+        let mut current = crate::backend::chain_tests::node("direct", 0);
+        current.title = "CURRENT".into();
+        cfg.servers = vec![bogus, current.clone()];
+        let default: Arc<dyn Backend> = Arc::from(crate::backend::direct::new(&current).unwrap());
+        let dispatch = Arc::new(crate::backend::Dispatch::new(
+            Arc::new(cfg),
+            current,
+            Arc::clone(&default),
+        ));
+        let rules = crate::rules::load("DOMAIN,probe.test,BOGUS\nFINAL,PROXY\n").expect("rules");
+        let consult =
+            Arc::new(Consult::new(Arc::new(rules), None, Some(direct)).with_dispatch(dispatch));
+        match decide(&Request::socks5("probe.test:443".into()), &consult).0 {
+            Pick::Direct { backend, .. } => {
+                assert_eq!(backend.name(), "record-dial");
+                let _ = backend.dial("probe.test:443");
+                assert_eq!(
+                    *targets.lock().unwrap(),
+                    vec!["probe.test:443".to_string()],
+                    "the failed proxy leg becomes a direct dial"
+                );
+            }
+            _ => panic!("expected the direct fallback"),
+        }
+    }
+
+    /// `alwaysIPAddress`: a vpn decision on a name resolves through the
+    /// DNS tunnel and the proxy legs to the answer.
+    #[test]
+    fn always_ip_address_legs_the_proxy_to_the_answer() {
+        let (dns, _jh) = dns_stub([10, 9, 8, 7]);
+        let consult = consult("always-ip-address = true\nFINAL,PROXY", Some(dns), None);
+        match decide(&Request::socks5("probe.test:443".into()), &consult).0 {
+            Pick::Proxy { dial, .. } => {
+                assert_eq!(
+                    dial.as_deref(),
+                    Some("10.9.8.7:443"),
+                    "the proxy legs to the resolved address"
+                );
+            }
+            _ => panic!("expected a proxy pick"),
+        }
+    }
+
+    /// An empty answer (or `0.0.0.0`) under `alwaysIPAddress` is the
+    /// binary's `close` — `Pick::Drop`, no reply.
+    #[test]
+    fn always_ip_address_closes_when_the_lookup_misses() {
+        let (dns, _jh) = dns_stub([0, 0, 0, 0]);
+        let consult = consult("always-ip-address = true\nFINAL,PROXY", Some(dns), None);
+        match decide(&Request::socks5("probe.test:443".into()), &consult).0 {
+            Pick::Drop => {}
+            Pick::Proxy { dial: None, .. } => panic!("a missed lookup still proxied"),
+            _ => panic!("expected the close"),
         }
     }
 }

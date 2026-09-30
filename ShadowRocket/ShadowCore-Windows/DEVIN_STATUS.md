@@ -2407,3 +2407,24 @@ status-2; the rewrite arm re-points `req.target` and runs
 Tests: 302/307 redirect, url-rule match-only routing, USER-AGENT tier,
 X-Surge-Policy preemption (404), nameless REJECT → 200 on GET / 404 on
 CONNECT, SOCKS5 status-2. `cargo test inbound::` — 41 pass / 0 fail.
+
+## A123 — `connectToProxyHost:onPort:result:` failure arms (0x10011BE7C)
+
+Three corrections off the live decompile:
+- `backendWithServer:group:delegate:` returning nil is **not** a refusal —
+  the binary logs "proxy backend fail to direct" and runs
+  `lookupHost:port:` + `usage.direct`. `carrier_pick` now falls back to
+  the consult's direct backend (Refuse only when none is wired, a state
+  the binary cannot reach).
+- `alwaysIPAddress` + a vpn decision on a *name* → `DNSTunnel lookup:`
+  first; the proxy legs to `preferredIpWithIPv6:`'s answer, and an empty
+  answer or `0.0.0.0` is a bare `close`. `Pick::Proxy` carries `dial:
+  Option<String>` applied after the url-rewrite re-point (the resolve
+  targets the rewritten authority — binary order).
+- `isTailscale` with no routing server → `close`, not a silent sink —
+  `Pick::Drop` now returns immediately (the only producer is tailscale;
+  REJECT-DROP keeps its own sink inside the Reject arm).
+Tests: `an_unbuildable_bound_server_falls_back_to_direct`,
+`always_ip_address_legs_the_proxy_to_the_answer`,
+`always_ip_address_closes_when_the_lookup_misses`.
+`cargo test inbound::` — 44 pass / 0 fail.
