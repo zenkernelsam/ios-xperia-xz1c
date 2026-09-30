@@ -272,6 +272,138 @@ impl Consult {
     }
 }
 
+/// The fields `scheduleStreamEviction` reads on a stream: a coarse
+/// lifecycle state, `lastActive` (millis since `epoch`, stamped on every
+/// byte the relay moves), and a socket handle the eviction pass shuts
+/// down so the stream's thread unwinds.
+pub struct ShareStream {
+    /// 0 = accepted, no remote yet; 1 = relaying; 2 = done.
+    state: std::sync::atomic::AtomicU8,
+    active_ms: std::sync::atomic::AtomicU64,
+    epoch: Instant,
+    /// `try_clone` of the accepted socket; `None` only in tests.
+    kick: Option<TcpStream>,
+}
+
+impl ShareStream {
+    fn stamp(&self) {
+        self.active_ms.store(
+            self.epoch.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// `DLWProxyTunnel.streams` — one weak entry per accepted connection plus
+/// the `streamEvictionScheduled` dedup flag.
+struct ShareTable {
+    epoch: Instant,
+    streams: std::sync::Mutex<Vec<std::sync::Weak<ShareStream>>>,
+    scheduled: std::sync::atomic::AtomicBool,
+}
+
+/// The eviction pass `sub_1000B12E4` runs: at `count >= 0x200` walk the
+/// table and disconnect the best victim — a closed/finished stream first
+/// (priority 0), then a never-connected one (1), then a relay whose last
+/// activity is over 10 s old (2); a live relay under 10 s is skipped.
+/// Ties go to the older `lastActive`. One victim per pass.
+fn evict_stream(table: &ShareTable) -> Option<Arc<ShareStream>> {
+    let now_ms = table.epoch.elapsed().as_millis() as u64;
+    let victim = {
+        let mut list = table.streams.lock().unwrap();
+        list.retain(|w| w.upgrade().is_some());
+        if list.len() < 0x200 {
+            return None;
+        }
+        let mut best: Option<(u8, u64, Arc<ShareStream>)> = None;
+        for w in list.iter() {
+            let Some(e) = w.upgrade() else { continue };
+            let last = e.active_ms.load(std::sync::atomic::Ordering::Relaxed);
+            let prio = match e.state.load(std::sync::atomic::Ordering::Relaxed) {
+                2 => 0u8,
+                0 => 1,
+                1 if now_ms.saturating_sub(last) > 10_000 => 2,
+                _ => continue,
+            };
+            let better = match &best {
+                None => true,
+                Some((p, t, _)) => prio < *p || (prio == *p && last < *t),
+            };
+            if better {
+                best = Some((prio, last, e));
+            }
+        }
+        best.map(|(_, _, e)| e)
+    };
+    if let Some(v) = &victim {
+        if let Some(kick) = &v.kick {
+            let _ = kick.shutdown(std::net::Shutdown::Both);
+        }
+        v.state.store(2, std::sync::atomic::Ordering::Relaxed);
+    }
+    victim
+}
+
+/// A `Stream` whose byte movement stamps the share-table entry's
+/// `lastActive` — what the eviction pass reads to judge idleness.
+struct ActivityStream {
+    inner: Box<dyn Stream>,
+    entry: Arc<ShareStream>,
+}
+
+impl Read for ActivityStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.entry.stamp();
+        }
+        Ok(n)
+    }
+}
+
+impl Write for ActivityStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if n > 0 {
+            self.entry.stamp();
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Stream for ActivityStream {
+    fn dup(&self) -> std::io::Result<Box<dyn Stream>> {
+        Ok(Box::new(ActivityStream {
+            inner: self.inner.dup()?,
+            entry: Arc::clone(&self.entry),
+        }))
+    }
+    fn shutdown_write(&self) -> std::io::Result<()> {
+        self.inner.shutdown_write()
+    }
+    fn set_nonblocking(&self, on: bool) -> std::io::Result<()> {
+        self.inner.set_nonblocking(on)
+    }
+    fn shareable_across_threads(&self) -> bool {
+        self.inner.shareable_across_threads()
+    }
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.inner.poll_socket()
+    }
+    fn wants_write(&self) -> bool {
+        self.inner.wants_write()
+    }
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_read_timeout(d)
+    }
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
 pub fn serve(
     listener: TcpListener,
     backend: Arc<dyn Backend>,
@@ -280,17 +412,53 @@ pub fn serve(
     share: Option<Arc<ShareAuth>>,
 ) {
     // `socket:didAcceptNewSocket:` — at `streams.count >= 0x200` the new
-    // socket is disconnected on the spot (and stream eviction scheduled).
-    let streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // socket is disconnected on the spot and an eviction pass is scheduled
+    // to cull the best stale victim.
+    let table = Arc::new(ShareTable {
+        epoch: Instant::now(),
+        streams: std::sync::Mutex::new(Vec::new()),
+        scheduled: std::sync::atomic::AtomicBool::new(false),
+    });
     for conn in listener.incoming() {
         let c = match conn {
             Ok(c) => c,
             Err(_) => continue,
         };
-        if streams.load(std::sync::atomic::Ordering::Relaxed) >= 0x200 {
-            drop(c);
-            continue;
-        }
+        let entry = {
+            let mut list = table.streams.lock().unwrap();
+            list.retain(|w| w.upgrade().is_some());
+            if list.len() >= 0x200 {
+                drop(c);
+                if !table
+                    .scheduled
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let t = Arc::clone(&table);
+                    thread::spawn(move || {
+                        evict_stream(&t);
+                        t.scheduled
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                    });
+                }
+                continue;
+            }
+            match c.try_clone() {
+                Ok(kick) => {
+                    let e = Arc::new(ShareStream {
+                        state: std::sync::atomic::AtomicU8::new(0),
+                        active_ms: std::sync::atomic::AtomicU64::new(0),
+                        epoch: table.epoch,
+                        kick: Some(kick),
+                    });
+                    list.push(Arc::downgrade(&e));
+                    e
+                }
+                Err(_) => {
+                    drop(c);
+                    continue;
+                }
+            }
+        };
         // A loopback peer takes `config |= 6` and is never asked for share
         // credentials; only a non-loopback accept arms feature 0x100.
         let auth = share.as_ref().and_then(|a| match c.peer_addr() {
@@ -299,12 +467,19 @@ pub fn serve(
         });
         let backend = Arc::clone(&backend);
         let consult = consult.clone();
-        let streams = Arc::clone(&streams);
-        streams.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         thread::spawn(move || {
-            let _ = handle(c, backend, mode, consult, auth);
-            streams.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = handle(c, backend, mode, consult, auth, Some(entry));
         });
+    }
+}
+
+/// Marks the share-table entry done when `handle` returns, on any path.
+struct MarkDone(Option<Arc<ShareStream>>);
+impl Drop for MarkDone {
+    fn drop(&mut self) {
+        if let Some(e) = &self.0 {
+            e.state.store(2, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -314,7 +489,9 @@ fn handle(
     mode: Mode,
     consult: Option<Arc<Consult>>,
     auth: Option<Arc<ShareAuth>>,
+    entry: Option<Arc<ShareStream>>,
 ) -> std::io::Result<()> {
+    let _done = MarkDone(entry.clone());
     c.set_nodelay(true).ok();
     c.set_read_timeout(Some(HANDSHAKE_WAIT)).ok();
     c.set_write_timeout(Some(HANDSHAKE_WAIT)).ok();
@@ -515,7 +692,19 @@ fn handle(
     if !req.head.is_empty() && (remote.write_all(&req.head).is_err() || remote.flush().is_err()) {
         return Ok(());
     }
-    let client = conn.into_stream();
+    // The stream is live now: the eviction pass may only touch it once its
+    // `lastActive` goes stale — byte movement stamps that field.
+    let client: Box<dyn Stream> = match &entry {
+        Some(e) => {
+            e.stamp();
+            e.state.store(1, std::sync::atomic::Ordering::Relaxed);
+            Box::new(ActivityStream {
+                inner: conn.into_stream(),
+                entry: Arc::clone(e),
+            })
+        }
+        None => conn.into_stream(),
+    };
     if let Err(e) = relay(client, remote) {
         // `tcpSocketDidDisconnect:withError:`/`didReadData:` — an
         // errored relay feeds the `fallback` consult, except a flow
@@ -1211,7 +1400,7 @@ mod tests {
     #[test]
     fn socks5_refuses_a_client_without_no_auth() {
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, None));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, None, None));
         c.write_all(&[0x05, 0x01, 0x02]).unwrap(); // offers only user/pass
         let mut reply = [0u8; 2];
         c.read_exact(&mut reply).unwrap();
@@ -1251,7 +1440,14 @@ mod tests {
         let (mut c, s) = pair();
         let auth = Arc::new(ShareAuth::new("u", "pw"));
         let h = thread::spawn(move || {
-            handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, Some(auth))
+            handle(
+                s,
+                Arc::new(DialTo(echo)),
+                Mode::Socks5,
+                None,
+                Some(auth),
+                None,
+            )
         });
         // Offering only no-auth is refused once share auth is required.
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
@@ -1264,7 +1460,14 @@ mod tests {
         let (mut c, s) = pair();
         let auth = Arc::new(ShareAuth::new("u", "pw"));
         let h = thread::spawn(move || {
-            handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, Some(auth))
+            handle(
+                s,
+                Arc::new(DialTo(echo)),
+                Mode::Socks5,
+                None,
+                Some(auth),
+                None,
+            )
         });
         c.write_all(&[0x05, 0x01, 0x02]).unwrap();
         c.read_exact(&mut r).unwrap();
@@ -1290,7 +1493,9 @@ mod tests {
     fn socks5_share_auth_rejects_bad_credentials() {
         let (mut c, s) = pair();
         let auth = Arc::new(ShareAuth::new("u", "pw"));
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, Some(auth)));
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Socks5, None, Some(auth), None)
+        });
         c.write_all(&[0x05, 0x01, 0x02]).unwrap();
         let mut r = [0u8; 2];
         c.read_exact(&mut r).unwrap();
@@ -1314,7 +1519,8 @@ mod tests {
     fn http_share_auth_answers_407_then_relays_with_credentials() {
         let (mut c, s) = pair();
         let auth = Arc::new(ShareAuth::new("u", "pw"));
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None, Some(auth)));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None, Some(auth), None));
         c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
             .unwrap();
         let mut resp = Vec::new();
@@ -1333,8 +1539,16 @@ mod tests {
         let echo = echo_server();
         let (mut c, s) = pair();
         let auth = Arc::new(ShareAuth::new("u", "pw"));
-        let h =
-            thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Http, None, Some(auth)));
+        let h = thread::spawn(move || {
+            handle(
+                s,
+                Arc::new(DialTo(echo)),
+                Mode::Http,
+                None,
+                Some(auth),
+                None,
+            )
+        });
         // base64("u:pw") = "dTpwdw=="
         c.write_all(
             b"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic dTpwdw==\r\n\r\n",
@@ -1371,7 +1585,7 @@ mod tests {
         let (mut c, s) = pair();
         let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
         let backend: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
-        let h = thread::spawn(move || handle(s, backend, Mode::Http, None, None));
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, None, None, None));
         c.write_all(
             b"GET http://example.com:8080/x?q=1 HTTP/1.1\r\nHost: example.com:8080\r\nX-A: b\r\n\r\n",
         )
@@ -1407,7 +1621,7 @@ mod tests {
         let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (mut c, s) = pair();
         let backend: Arc<dyn Backend> = Arc::new(RecordDial(echo, Arc::clone(&targets)));
-        let h = thread::spawn(move || handle(s, backend, Mode::Http, None, None));
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, None, None, None));
         c.write_all(b"GET /path HTTP/1.1\r\nHost: plain.test\r\n\r\n")
             .unwrap();
         let mut b = [0u8; 4];
@@ -1424,7 +1638,7 @@ mod tests {
         let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (mut c, s) = pair();
         let backend: Arc<dyn Backend> = Arc::new(RecordDial(echo, Arc::clone(&targets)));
-        let h = thread::spawn(move || handle(s, backend, Mode::Http, None, None));
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, None, None, None));
         c.write_all(b"GET /path HTTP/1.1\r\nX-A: b\r\n\r\n")
             .unwrap();
         let mut b = [0u8; 8];
@@ -1437,12 +1651,71 @@ mod tests {
         assert!(targets.lock().unwrap().is_empty(), "no dial happened");
     }
 
+    /// `scheduleStreamEviction` — under 0x200 nothing runs; over it the
+    /// victim order is finished (0) > never-connected (1) > idle relay
+    /// (2), oldest `lastActive` first, and a live relay is skipped.
+    #[test]
+    fn eviction_prefers_the_finished_stream_then_the_idle_relay() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // An epoch 120 s old so a "60 s idle" entry is representable.
+        let epoch = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(120))
+            .unwrap();
+        let table = ShareTable {
+            epoch,
+            streams: std::sync::Mutex::new(Vec::new()),
+            scheduled: std::sync::atomic::AtomicBool::new(false),
+        };
+        let add = |table: &ShareTable, state: u8, idle_ms: u64| {
+            let e = Arc::new(ShareStream {
+                state: std::sync::atomic::AtomicU8::new(state),
+                active_ms: std::sync::atomic::AtomicU64::new(
+                    (epoch.elapsed().as_millis() as u64).saturating_sub(idle_ms),
+                ),
+                epoch,
+                kick: None,
+            });
+            table.streams.lock().unwrap().push(Arc::downgrade(&e));
+            e
+        };
+        // Under quota: no victim.
+        let keep: Vec<Arc<ShareStream>> = (0..511).map(|_| add(&table, 1, 0)).collect();
+        assert!(evict_stream(&table).is_none());
+        // 512th entry tips the count; the finished stream wins over a
+        // 60-second-idle relay, and the live relays stay untouched.
+        let done = add(&table, 2, 0);
+        let stale = add(&table, 1, 60_000);
+        let victim = evict_stream(&table).expect("a victim at quota");
+        assert!(Arc::ptr_eq(&victim, &done), "finished first");
+        assert_eq!(done.state.load(Relaxed), 2);
+        assert_eq!(stale.state.load(Relaxed), 1, "the idle relay survives");
+        // With no finished stream left the idle relay is next.
+        table
+            .streams
+            .lock()
+            .unwrap()
+            .retain(|w| w.upgrade().is_some_and(|e| e.state.load(Relaxed) != 2));
+        let victim = evict_stream(&table).expect("the idle relay next");
+        assert!(Arc::ptr_eq(&victim, &stale));
+        // All live relays under 10 s: nothing is evictable.
+        let table2 = ShareTable {
+            epoch,
+            streams: std::sync::Mutex::new(Vec::new()),
+            scheduled: std::sync::atomic::AtomicBool::new(false),
+        };
+        let _keep2: Vec<Arc<ShareStream>> = (0..512).map(|_| add(&table2, 1, 0)).collect();
+        assert!(evict_stream(&table2).is_none(), "live relays are skipped");
+        drop(keep);
+        drop(done);
+        drop(stale);
+    }
+
     /// `sendCloseMessage` answers 0x01 (general failure) for a refused node,
     /// not 0x00 "succeeded".
     #[test]
     fn socks5_reports_the_dial_result_not_a_premature_success() {
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, None));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, None, None));
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
         let mut r = [0u8; 2];
         c.read_exact(&mut r).unwrap();
@@ -1463,7 +1736,9 @@ mod tests {
     fn socks5_success_waits_for_the_dial_then_relays() {
         let echo = echo_server();
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, None));
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, None, None)
+        });
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
         let mut r = [0u8; 2];
         c.read_exact(&mut r).unwrap();
@@ -1486,7 +1761,7 @@ mod tests {
     #[test]
     fn http_connect_reports_503_when_the_dial_fails() {
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None, None));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None, None, None));
         c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
             .unwrap();
         let mut resp = Vec::new();
@@ -1504,7 +1779,8 @@ mod tests {
     fn http_connect_answers_200_then_relays() {
         let echo = echo_server();
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Http, None, None));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Http, None, None, None));
         c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
             .unwrap();
         let mut resp = Vec::new();
@@ -1529,7 +1805,7 @@ mod tests {
     #[test]
     fn a_connect_header_past_the_bound_is_refused() {
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None, None));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None, None, None));
         c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n")
             .unwrap();
         // One header line far beyond the bound, no terminator in sight.
@@ -1551,7 +1827,9 @@ mod tests {
     fn socks5_parses_a_handshake_split_mid_field() {
         let echo = echo_server();
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, None));
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, None, None)
+        });
         for b in [0x05u8, 0x01, 0x00] {
             c.write_all(&[b]).unwrap();
             std::thread::sleep(Duration::from_millis(20));
@@ -1582,7 +1860,9 @@ mod tests {
     fn socks5_replays_payload_sent_with_the_request() {
         let echo = echo_server();
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, None));
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, None, None)
+        });
         let mut wire = vec![
             0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80,
         ];
@@ -1607,7 +1887,8 @@ mod tests {
         // SOCKS5 on a mixed listener: the peeked 0x05 must still reach the
         // greeting parse, or the method count would be read as 0x01.
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Mixed, None, None));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Mixed, None, None, None));
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
         let mut r = [0u8; 2];
         c.read_exact(&mut r).unwrap();
@@ -1622,7 +1903,9 @@ mod tests {
 
         // HTTP on the same listener: a leading 'C' picks the CONNECT parser.
         let (mut c2, s2) = pair();
-        let h2 = thread::spawn(move || handle(s2, Arc::new(DialTo(echo)), Mode::Mixed, None, None));
+        let h2 = thread::spawn(move || {
+            handle(s2, Arc::new(DialTo(echo)), Mode::Mixed, None, None, None)
+        });
         c2.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
             .unwrap();
         let mut resp = Vec::new();
@@ -1671,7 +1954,8 @@ mod tests {
         };
         let (mut c, s) = pair();
         let backend = crate::backend::direct::new(&crate::backend::Server::default()).unwrap();
-        let h = thread::spawn(move || handle(s, Arc::from(backend), Mode::Socks5, None, None));
+        let h =
+            thread::spawn(move || handle(s, Arc::from(backend), Mode::Socks5, None, None, None));
 
         socks5_greeting(&mut c);
         // ASSOCIATE with the conventional empty hint 0.0.0.0:0.
@@ -1746,7 +2030,7 @@ mod tests {
             _ => panic!("v4 echo expected"),
         };
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, None));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, None, None));
         socks5_greeting(&mut c);
         c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .unwrap();
@@ -1812,7 +2096,7 @@ mod tests {
         let seen = Arc::new(Rec(std::sync::Mutex::new(Vec::new())));
         let (mut c, s) = pair();
         let b = DomainBackend(Arc::clone(&seen));
-        let h = thread::spawn(move || handle(s, Arc::new(b), Mode::Socks5, None, None));
+        let h = thread::spawn(move || handle(s, Arc::new(b), Mode::Socks5, None, None, None));
         socks5_greeting(&mut c);
         c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .unwrap();
@@ -1944,8 +2228,16 @@ mod tests {
         let backend = UdpTargets(Arc::clone(&seen));
         let consult = consult_pool("FINAL,PROXY", pool);
         let (mut c, s) = pair();
-        let h =
-            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
+        let h = thread::spawn(move || {
+            handle(
+                s,
+                Arc::new(backend),
+                Mode::Socks5,
+                Some(consult),
+                None,
+                None,
+            )
+        });
         let bnd = socks5_udp(&mut c);
 
         let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1974,8 +2266,16 @@ mod tests {
         let backend = UdpTargets(Arc::clone(&seen));
         let consult = consult_pool("FINAL,PROXY", pool);
         let (mut c, s) = pair();
-        let h =
-            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
+        let h = thread::spawn(move || {
+            handle(
+                s,
+                Arc::new(backend),
+                Mode::Socks5,
+                Some(consult),
+                None,
+                None,
+            )
+        });
         let bnd = socks5_udp(&mut c);
 
         let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2012,8 +2312,16 @@ mod tests {
         let backend = UdpTargets(Arc::clone(&seen));
         let consult = consult_pool("FINAL,PROXY", pool);
         let (mut c, s) = pair();
-        let h =
-            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
+        let h = thread::spawn(move || {
+            handle(
+                s,
+                Arc::new(backend),
+                Mode::Socks5,
+                Some(consult),
+                None,
+                None,
+            )
+        });
         let bnd = socks5_udp(&mut c);
 
         // Inside 198.18.0.0/15 but never assigned.
@@ -2046,8 +2354,16 @@ mod tests {
         let backend = UdpTargets(Arc::clone(&seen));
         let consult = consult_pool("DOMAIN,bad.example,REJECT\nFINAL,PROXY", pool);
         let (mut c, s) = pair();
-        let h =
-            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
+        let h = thread::spawn(move || {
+            handle(
+                s,
+                Arc::new(backend),
+                Mode::Socks5,
+                Some(consult),
+                None,
+                None,
+            )
+        });
         let bnd = socks5_udp(&mut c);
 
         let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2097,8 +2413,16 @@ mod tests {
             None,
         ));
         let (mut c, s) = pair();
-        let h =
-            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
+        let h = thread::spawn(move || {
+            handle(
+                s,
+                Arc::new(backend),
+                Mode::Socks5,
+                Some(consult),
+                None,
+                None,
+            )
+        });
         let bnd = socks5_udp(&mut c);
 
         let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2198,8 +2522,16 @@ mod tests {
         let backend = Targets(Arc::clone(&seen));
         let consult = consult("DOMAIN,bad.example,REJECT\nFINAL,PROXY", None, None);
         let (mut c, s) = pair();
-        let h =
-            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
+        let h = thread::spawn(move || {
+            handle(
+                s,
+                Arc::new(backend),
+                Mode::Socks5,
+                Some(consult),
+                None,
+                None,
+            )
+        });
         socks5_connect(&mut c, "bad.example", 80);
         let mut rep = Vec::new();
         c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -2229,8 +2561,9 @@ mod tests {
     fn a_reject_drop_answers_nothing_and_swallows() {
         let consult = consult("DOMAIN,drop.example,REJECT-DROP\nFINAL,PROXY", None, None);
         let (mut c, s) = pair();
-        let h =
-            thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, Some(consult), None));
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Socks5, Some(consult), None, None)
+        });
         socks5_connect(&mut c, "drop.example", 80);
         c.write_all(b"more bytes for the sink").unwrap();
         c.set_read_timeout(Some(Duration::from_millis(300)))
@@ -2263,8 +2596,16 @@ mod tests {
         );
         let (mut c, s) = pair();
         let backend = Targets(Arc::clone(&proxy_seen));
-        let h =
-            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
+        let h = thread::spawn(move || {
+            handle(
+                s,
+                Arc::new(backend),
+                Mode::Socks5,
+                Some(consult),
+                None,
+                None,
+            )
+        });
         socks5_connect(&mut c, "resolved.example", 443);
         let mut rep = [0u8; 10];
         c.read_exact(&mut rep).unwrap();
@@ -2293,8 +2634,16 @@ mod tests {
         );
         let (mut c, s) = pair();
         let backend = Targets(Arc::clone(&proxy_seen));
-        let h =
-            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
+        let h = thread::spawn(move || {
+            handle(
+                s,
+                Arc::new(backend),
+                Mode::Socks5,
+                Some(consult),
+                None,
+                None,
+            )
+        });
         socks5_connect(&mut c, "ok.example", 443);
         let mut rep = [0u8; 10];
         c.read_exact(&mut rep).unwrap();
@@ -2342,7 +2691,14 @@ mod tests {
 
         let (mut c, s) = pair();
         let h = thread::spawn(move || {
-            handle(s, Arc::new(DialTo(origin_addr)), Mode::Socks5, None, None)
+            handle(
+                s,
+                Arc::new(DialTo(origin_addr)),
+                Mode::Socks5,
+                None,
+                None,
+                None,
+            )
         });
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
         let mut r = [0u8; 2];

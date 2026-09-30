@@ -2203,3 +2203,23 @@ to the node verbatim; no 200 of ours precedes the node's own answer.
   accept write; `sendCloseMessage` still answers 503 on a failed dial.
 - Verified: `cargo test --release inbound::` 29/29 (exit 0) incl.
   verbatim-head-to-node + Host-header target + hostless disconnect tests.
+
+## A114 — share-listener stream quota & eviction (`scheduleStreamEviction`)
+
+`DLWProxyTunnel` keeps a stream collection; when the count reaches 0x200 a
+deduplicated pass picks ONE victim by priority — finished streams first,
+then never-connected, then relays idle > 10 s; live relays are skipped —
+and disconnects it.
+- `ShareTable`: weak `ShareStream` list + `scheduled` AtomicBool +
+  `epoch`. `ShareStream`: state (0 accepted / 1 relaying / 2 done),
+  `active_ms` (`lastActive`), `kick` — a cloned `TcpStream` whose
+  `Shutdown::Both` hangs up the handler's socket.
+- `ActivityStream` decorates the client stream: every read/write stamps
+  `active_ms` (the `lastActive` the eviction pass reads).
+- `serve` registers one entry per accept; at quota the new connection is
+  dropped AND a single eviction thread runs (scheduled flag deduplicates);
+  `handle` flips state to relaying before `relay` and a `MarkDone` guard
+  sets 2 on any exit.
+- Verified: `cargo test --release inbound::` 30/30 (exit 0) incl.
+  `eviction_prefers_the_finished_stream_then_the_idle_relay` — <0x200 no-op,
+  finished > never-connected > idle-relay order, live relays skipped.
