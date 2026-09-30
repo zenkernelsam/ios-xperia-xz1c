@@ -1677,3 +1677,45 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   absence) racing the host's connectivity under the parallel run — each
   passed isolated (`a_timed_out_stream_stays_in_the_pool` re-run green).
   Same flake class as the earlier `ip4p_gate` entry; none touch ALPN.
+
+## obfsParam/pluginParam parseDictionary fidelity (HEAD fb6350cb + 12dca9cc)
+- `DLWServerObfsParameters parseDictionary:` fully decoded (live IDA for
+  the block funcs sub_1000292F4/2955C/296DC/289F4):
+  - dict with `headers`/`options` → structured arm: `_host` = sanitized
+    `dict["host"]`; `headers` normalized (key+value both sanitized —
+    `description` → ws/newline trim → newline strip — empty dropped);
+    first `Host` (ci) in headers promotes to `_host` when `host` is empty
+    and is REMOVED from headers; `options` = dict["options"] verbatim
+    non-null values under sanitized keys.
+  - dict with neither → legacy arm per (k,v): sanitized-k `Host` (ci) →
+    `_host`; HTTP-family obfs {http,ws,h1,wss,httpupgrade,xhttp,grpc,
+    websocket} → `headers[k]=sanitized(v)`; other obfs → `options[k]=v`
+    raw; `obfs==xhttp` `""`-key + dict value → options merge quirk.
+  - bare string → `_host` sanitized; `{...}`-shaped-but-unparseable →
+    nothing (NOT bare); `[1,2]` non-brace → host verbatim.
+- `Server::obfs_dict/obfs_headers/obfs_options/obfs_host` implement the
+  arms; `obfs::headers`, vmess `options.header`(quic-obfs head) +
+  mkcp Cfg, sudoku options, `derive_random_hosts` all consume resolved
+  values — legacy flat dicts like `{"host":"h","header":"utp"}` now feed
+  mkcp obfs exactly as in the binary.
+- `parsePluginParam:` fixups wired through `plugin_param_dict()`:
+  kcptun `nocomp` absent → forced 1; cloak `alternativeNames` comma
+  string → trimmed/nonempty array (string-no-comma → `[]`). kcptun Cfg
+  + cloak Cfg now read the normalized dict.
+- Tests: `obfs_params_follow_the_parse_dictionary_arms` covers both arms
+  + xhttp quirk + brace/non-brace edges; obfs/vmess/ws/sudoku/brook/cloak/
+  kcptun/plugin focused suites 129+36 green.
+
+## tls_impersonations table decoded (evidence, stays deferred)
+- `sub_100232428` lookup + table at 0x10071e6b8: 12 entries × 10 qwords —
+  name, flag word, OpenSSL cipher-list string, curves string
+  (X25519MLKEM768 appears on chrome140/safari26_3), sigalgs string,
+  cert-compression string (zlib/brotli), embedded byte flags, and two
+  function pointers per entry (per-profile hello post-processing).
+  Profiles: safari15_5 (default), chrome140, chrome100, chrome110,
+  chrome120, safari15_3, firefox117, firefox109, firefox148, firefox120,
+  safari16_0, safari26_3. `random` = arc4random_uniform(12) pick.
+- Implemented surface: `resolved_tls_profile()` name resolution only —
+  cipher lists, X25519MLKEM768 keyshare, brotli cert compression, and
+  per-profile ClientHello byte-shaping need a vendored-TLS stack, which
+  rustls cannot express; remains a documented feature gap.
