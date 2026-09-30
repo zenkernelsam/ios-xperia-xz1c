@@ -364,6 +364,12 @@ impl Config {
         let mut hops = vec![server];
         let mut cursor = server;
         while !cursor.chain.is_empty() {
+            // `forwardAllowingMux:` — a `chain` naming the node's own
+            // `uuid` answers nil (a resolved, non-missing no-forward),
+            // unlike an unresolvable name which marks missing.
+            if !cursor.uuid.is_empty() && cursor.chain == cursor.uuid {
+                break;
+            }
             if hops.len() >= crate::backend::MAX_DEPTH as usize {
                 return Err(format!(
                     "chain depth exceeds the cap of {}",
@@ -1522,6 +1528,25 @@ mod tests {
         // ask for a close.
         let rules = crate::rules::load("FINAL,DIRECT\n").unwrap();
         assert!(!c.should_close_on_chain_missing(broken, &rules));
+    }
+
+    /// `forwardAllowingMux:` — `chain == self.uuid` answers nil up front:
+    /// the hop walk stops (no forward link) but `parseChain:` still
+    /// resolves, so the chain is NOT missing.
+    #[test]
+    fn uuid_self_chain_is_no_forward_not_missing() {
+        let rules = crate::rules::load("FINAL,DIRECT\n").unwrap();
+        let c = parse(
+            r#"{"servers":[
+                {"type":"ss","host":"1.1.1.1","port":1111,"title":"u","uuid":"UID-1","chain":"UID-1"}
+            ]}"#,
+        )
+        .unwrap();
+        let srv = &c.servers[0];
+        // `forwardAllowingMux:` cuts the walk on `chain == uuid` before
+        // resolution ever runs — the node carries no forward link.
+        let hops = c.chain_path(srv, &rules).unwrap();
+        assert_eq!(hops.len(), 1, "uuid self-chain stops the walk");
     }
 
     #[test]

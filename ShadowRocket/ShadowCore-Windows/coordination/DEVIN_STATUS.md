@@ -3335,3 +3335,15 @@ the forward transport — same `!tlsWrap` settings dispatch.
 `next_wrap_tls_picks_the_plugin_peer_for_plugin_nodes`.
 
 Verified (`cargo test --bin shadowcore backend::`, exit 0): 455/455.
+
+## `forwardAllowingMux:` uuid self-chain gate (working tree)
+
+`-[DLWServer forwardAllowingMux:]` checks `chain == self.uuid` before
+resolution — a self-referential chain by identifier answers nil (no
+forward link) without marking the chain missing; `parseChain:` itself
+only tests host:port equality. `Config::chain_path` now breaks the hop
+walk on the uuid match while `parse_chain`/`is_chain_missing` keep the
+resolution-only contract. Regression:
+`uuid_self_chain_is_no_forward_not_missing`.
+
+Verified (`cargo test --bin shadowcore config::`, exit 0): 31/31.
