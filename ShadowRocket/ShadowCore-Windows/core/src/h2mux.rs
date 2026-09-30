@@ -72,13 +72,15 @@ fn is_grpc(srv: &Server) -> bool {
 /// random-host pick for anything else; `peer`, then `host` when still empty.
 fn authority(srv: &Server) -> String {
     let mut out = String::new();
-    if !srv.plugin.is_empty() {
+    if srv.supports_plugin() {
         if let Some(h) = srv.plugin_param_get("host") {
             out = h;
         }
     }
     if out.is_empty() {
-        let obfs_host = obfs_param_get(srv, "host");
+        // `-[DLWServer obfsHost]` — the parseDictionary-resolved host
+        // (dict `Host` promotion, legacy flat keys, sanitize, bare string).
+        let obfs_host = srv.obfs_host();
         out = match srv.obfs.as_str() {
             "h2" => {
                 if obfs_host.is_empty() {
@@ -100,26 +102,6 @@ fn authority(srv: &Server) -> String {
     out
 }
 
-/// One string value out of the `obfs-param` JSON dict (`obfsHost`/`path`
-/// live there alongside `headers`).
-fn obfs_param_get(srv: &Server, key: &str) -> String {
-    if srv.obfs_param.is_empty() {
-        return String::new();
-    }
-    // `initWithString:obfs:` — a non-`{...}` value IS the host.
-    if !srv.obfs_param.starts_with('{') {
-        return if key == "host" {
-            srv.obfs_param.clone()
-        } else {
-            String::new()
-        };
-    }
-    serde_json::from_str::<serde_json::Value>(&srv.obfs_param)
-        .ok()
-        .and_then(|v| v.get(key)?.as_str().map(str::to_string))
-        .unwrap_or_default()
-}
-
 /// `-[DLWServer HTTP2Path]` — plugin `mode=grpc` and non-plugin `obfs=grpc`
 /// both take the service-name shape (`/{name}/Tun`, empty/`/` → `//Tun`);
 /// plugin reads `pluginParam["serviceName"]`, non-plugin reuses `path`.
@@ -128,24 +110,24 @@ fn obfs_param_get(srv: &Server, key: &str) -> String {
 /// (plugin `path`, server `path`) return the raw string verbatim — the
 /// binary's `LABEL_10` arm retains `path` unchanged; only empty → `/`.
 fn request_path(srv: &Server) -> String {
-    let plugin_grpc = srv.plugin_param_get("mode").as_deref() == Some("grpc");
-    if plugin_grpc || srv.obfs == "grpc" {
-        let name = if plugin_grpc {
-            srv.plugin_param_get("serviceName").unwrap_or_default()
-        } else {
-            srv.path.clone()
-        };
-        return service_path(&name);
+    if srv.supports_plugin() {
+        // Plugin arm: `mode=grpc` takes `serviceName` through the
+        // service-path grammar; every other mode (or none) reads
+        // `pluginParam["path"]` raw, empty → `/`.
+        if srv.plugin_param_get("mode").as_deref() == Some("grpc") {
+            let name = srv.plugin_param_get("serviceName").unwrap_or_default();
+            return service_path(&name);
+        }
+        let raw = srv.plugin_param_get("path").unwrap_or_default();
+        return if raw.is_empty() { "/".into() } else { raw };
     }
-    let raw = if srv.plugin_param_get("mode").is_some() {
-        srv.plugin_param_get("path").unwrap_or_default()
+    if srv.obfs == "grpc" {
+        return service_path(&srv.path);
+    }
+    if srv.path.is_empty() {
+        "/".into()
     } else {
         srv.path.clone()
-    };
-    if raw.is_empty() {
-        "/".to_string()
-    } else {
-        raw
     }
 }
 
@@ -1492,6 +1474,28 @@ mod tests {
         s.plugin = String::new();
         s.obfs_param = String::new();
         assert_eq!(authority(&s), "peer.example");
+    }
+
+    /// `HTTP2Authority`/`HTTP2Path` plugin arms gate on `supportsPlugin`
+    /// (the five-name plugin table) — an unknown/absent plugin name leaves
+    /// `pluginParam` unread, and a supported plugin reads `path` for every
+    /// non-grpc mode, `mode` key present or not.
+    #[test]
+    fn http2_plugin_arms_gate_on_supports_plugin() {
+        let mut s = node("Vmess");
+        s.peer = "peer.example".into();
+        s.path = "svc".into();
+        // `plugin="none"` (post-upgrade) is not a supported plugin.
+        s.obfs = "grpc".into();
+        s.plugin = "none".into();
+        s.plugin_param =
+            r#"{"host":"plugin.example","path":"/pp","mode":"grpc","serviceName":"S"}"#.into();
+        assert_eq!(authority(&s), "peer.example");
+        assert_eq!(request_path(&s), "/svc/Tun");
+        // Supported plugin, no `mode` — `pluginParam["path"]` verbatim.
+        s.plugin = "v2ray-plugin".into();
+        s.plugin_param = r#"{"path":"/pp"}"#.into();
+        assert_eq!(request_path(&s), "/pp");
     }
 
     /// `HTTP2Path` — `obfs=grpc` without a plugin treats `path` as the
