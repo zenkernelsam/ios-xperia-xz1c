@@ -85,6 +85,24 @@ impl Params {
     }
 }
 
+/// `settings.padding` (`handshakeBuffer:`'s `crypto+var9+3` arm): when on,
+/// the handshake plaintext carries `[len16 ‖ arc4random_uniform(0x384)`
+/// random bytes]` right after the address — before any pending proxy data
+/// and before the OTA tail. Applies to the TCP request line and the UoT
+/// handshake alike; `DLWSSRelay` per-datagram writes never pad.
+fn handshake_padding(srv: &Server, head: &mut Vec<u8>) {
+    if !srv.padding {
+        return;
+    }
+    let mut b = [0u8; 2];
+    crate::ssr::rand_bytes(&mut b);
+    let n = (u16::from_be_bytes(b) % 0x384) as usize;
+    head.extend_from_slice(&(n as u16).to_be_bytes());
+    let mut pad = vec![0u8; n];
+    crate::ssr::rand_bytes(&mut pad);
+    head.extend_from_slice(&pad);
+}
+
 /// `sub_100110228`'s first write (`v6 == 0`). Classic methods emit the
 /// bare salt; a `+115` session then writes `+116`'s EID, the sealed
 /// `[0‖time‖len16‖+117:seed]` head and the first payload as ONE record —
@@ -473,6 +491,8 @@ impl Shadowsocks {
             uot_addr(host, port)
         }
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut head = head;
+        handshake_padding(&self.srv, &mut head);
         Ok((head, addr, v2))
     }
 
@@ -578,8 +598,9 @@ impl Backend for Shadowsocks {
             let stream = sess.open()?;
             return self.dial_over(Box::new(stream), target);
         }
-        let header =
+        let mut header =
             encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        handshake_padding(&self.srv, &mut header);
         if self.srv.obfs.is_empty() {
             if let Some(cfg) = self.srv.shadow_tls_cfg() {
                 // `plugin=shadow-tls` — the mimic handshake wraps the node
@@ -619,8 +640,9 @@ impl Backend for Shadowsocks {
     /// the TLS session too. What remains is the record layer and any
     /// non-TLS obfs arm.
     fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
-        let header =
+        let mut header =
             encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        handshake_padding(&self.srv, &mut header);
         let io = if self.srv.obfs.is_empty() {
             transport
         } else {
@@ -1636,6 +1658,24 @@ mod tests {
         let mut s = node("127.0.0.1", 8388);
         s.method = String::new();
         assert!(new(&s).is_ok());
+    }
+
+    /// `handshakeBuffer:`'s padding arm: `len16 ‖ arc4random_uniform(0x384)`
+    /// lands right behind the address; the flag off leaves it untouched.
+    #[test]
+    fn the_padding_flag_appends_a_bounded_random_pad() {
+        let mut srv = node("127.0.0.1", 8388);
+        srv.padding = true;
+        let mut head = vec![1u8, 127, 0, 0, 1, 0, 80];
+        handshake_padding(&srv, &mut head);
+        let n = u16::from_be_bytes([head[7], head[8]]) as usize;
+        assert!(n < 0x384, "the 0x384 bound: {n}");
+        assert_eq!(head.len(), 7 + 2 + n);
+
+        srv.padding = false;
+        let mut head = vec![3u8];
+        handshake_padding(&srv, &mut head);
+        assert_eq!(head, [3]);
     }
 
     /// The obfs table from `backendConnectWithHost`: the recognized names

@@ -1137,3 +1137,18 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   all ten exports — real LoadLibraryExW/GetProcAddress validation without
   elevation. `cargo test --bin shadowcore tun::wintun` exit 0 (14 pass,
   1 ignored `a_real_wintun_adapter_round_trips_traffic` still needs admin).
+- `-[DLWSSBackend handshakeBuffer:]` (0x1001BC858) decoded: handshake =
+  `[atyp‖addr‖port] [len16‖arc4random_uniform(0x384) pad]? [ota: hmac10]?
+  [pending proxy data]` → cipher → transport wrap (flags 4 http / 8 TLS /
+  0x20 WS). Two gaps closed:
+  - `settings.padding` (`crypto var9+3`) now emits the `len16‖rand(≤899)`
+    block on TCP `dial`, `dial_over`, and the UoT handshake head
+    (`uot_parts`); `DLWSSRelay` per-datagram writes verified pad-free.
+  - `sub_10017BA68` shared OTA tail: `atyp |= 0x10` FIRST, then
+    `hmac-sha1(iv‖key)` over the marked head — `verify_sha1` SSR dials now
+    match; the fake peer masks the bit and skips the 10-byte tag. SS `ota`
+    arm is `!chunked`-only (unreachable on our AEAD table).
+- Tests: `the_padding_flag_appends_a_bounded_random_pad` + updated
+  `tcp_verify_sha1_dials` — backend::ss filter 38 pass / 0 fail / 13
+  ignored; full `cargo test backend::` **442 pass / 0 fail / 132 ignored**
+  exit 0.

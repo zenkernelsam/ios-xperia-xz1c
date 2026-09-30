@@ -230,6 +230,9 @@ impl Ssr {
         // pending buffer.
         let mut head = encode_addr(target).map_err(invalid)?;
         if self.srv.proto.eq_ignore_ascii_case("verify_sha1") {
+            // `sub_10017BA68`: `atyp |= 0x10` marks the OTA tag FIRST, then
+            // the `hmac-sha1(iv‖key, head)` covers the marked atyp.
+            head[0] |= 0x10;
             let mut hmkey = Vec::with_capacity(enc.iv().len() + info.key.len());
             hmkey.extend_from_slice(enc.iv());
             hmkey.extend_from_slice(&info.key);
@@ -594,8 +597,18 @@ mod tests {
             // http_simple the addr head rides the %-encoded GET path.
             let mut buf = [0u8; 4096];
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            // `atyp | 0x10` marks `verify_sha1`'s OTA: a 10-byte hmac tail
+            // follows the address, and decode_addr sees the masked type.
+            let head_ready = |p: &[u8]| {
+                let mut v = p.to_vec();
+                let ota = v.first().is_some_and(|a| a & 0x10 != 0);
+                if ota {
+                    v[0] &= !0x10;
+                }
+                decode_addr(&v).is_some_and(|(_, _, _, u)| v.len() > u + if ota { 10 } else { 0 })
+            };
             loop {
-                if decode_addr(&plain).is_some_and(|(_, _, _, u)| plain.len() > u) {
+                if head_ready(&plain) {
                     break;
                 }
                 if std::time::Instant::now() > deadline {
@@ -646,8 +659,12 @@ mod tests {
                 let post = proto_dec.post_decrypt(&dec_out).unwrap();
                 plain.extend_from_slice(&post);
             }
+            let ota = plain.first().is_some_and(|a| a & 0x10 != 0);
+            if ota {
+                plain[0] &= !0x10;
+            }
             let (_, _, _, used) = decode_addr(&plain).expect("client head");
-            let _payload = &plain[used..];
+            let _payload = &plain[used + if ota { 10 } else { 0 }..];
             // Reply through the server-direction pipeline.
             let mut out = Vec::new();
             if !got_http && obfs != "plain" {
