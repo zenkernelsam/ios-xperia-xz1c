@@ -1243,3 +1243,14 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   mirrored this). `parse_password` fixed: no-user +117 seed is now
   `Some([0;16])`; `blackstone_seed_is_md5_of_the_b64_user_key` updated —
   s2022 10/10 pass, cipher:: 43 pass / 0 fail exit 0.
+- `sub_10010F918` + `sub_1001108A8` re-verified: UDP +117 hdr carries
+  `cipher+118` seed at `v18+11` (our `request_head` conforms — with the
+  calloc-zero fix the wire emits 16 zero bytes exactly like the binary);
+  the +114 UDP READ side has no scratch skip — `[salt][sealed]`
+  responses only, per-datagram `10FBF0(dir=0)` re-derive (peer zeros32
+  first datagrams would drop identically on both implementations).
+  `dword_10055F600[40-47]` key-lens (aegis-128l=16, aegis-256=32,
+  aez-384=48, lea=16/24/32, rabbit128=16, deoxys=32) match
+  `key_len_for` exactly. The SS cipher surface — chunked/sodium
+  engines, +114/+115/+116/+117, OTA, padding, UoT, salt/key/nonce
+  tables — is closed in both directions.
