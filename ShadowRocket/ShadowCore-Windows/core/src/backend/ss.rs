@@ -469,6 +469,51 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     }))
 }
 
+/// `sub_10017AC88`'s ctor lifted off the `Shadowsocks` node: any caller with
+/// a method/password pair gets the same key/framing parameters — the
+/// `2022-blake3-*` password split, the `+114` hex-key arm (with its fresh
+/// `HexKeys::tcp` kx per call) and the `EVP_BytesToKey` default. Trojan's
+/// `proto=shadowsocks` overlay (`settings->var0`) builds its record layer
+/// through this too.
+pub(crate) fn params_for(method: &str, password: &str) -> Result<Params, String> {
+    let key_len = cipher::key_len_for(method)
+        .ok_or_else(|| format!("unsupported Shadowsocks method {method:?}"))?;
+    let s2022 = cipher::ss2022::is_2022(method)
+        .then(|| Arc::new(cipher::ss2022::parse_password(password, key_len, method)));
+    let hex_pk = if s2022.is_none() {
+        ss::hex_key(ss::classic_password(password).as_bytes(), key_len)
+    } else {
+        None
+    };
+    let master = match &s2022 {
+        Some(keys) => keys.psk.clone(),
+        None => match hex_pk {
+            Some(pk) => pk.to_vec(),
+            None => ss::evp_bytes_to_key(ss::classic_password(password).as_bytes(), key_len),
+        },
+    };
+    let hex = hex_pk.map(|pk| ss::HexKeys::tcp(&pk));
+    Ok(Params {
+        master,
+        method: method.to_string(),
+        key_len,
+        salt_len: cipher::salt_len_for(method).unwrap_or(key_len),
+        cap: ss::MAX_CHUNK,
+        read_cap: ss::MAX_CHUNK,
+        subkey: match (&s2022, &hex) {
+            (Some(_), _) => Subkey::Ss2022,
+            (None, Some(h)) => Subkey::Ps {
+                enc: h.enc,
+                dec: h.dec,
+            },
+            (None, None) => Subkey::Ss,
+        },
+        s2022,
+        len_width: if hex.is_some() { 4 } else { 2 },
+        prefix: hex.map(|h| h.prefix),
+    })
+}
+
 fn invalid(e: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }

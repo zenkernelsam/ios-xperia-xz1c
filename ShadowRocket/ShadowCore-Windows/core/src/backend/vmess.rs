@@ -323,6 +323,27 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             ))
         }
     }
+    // `parseSettings`'s alterId split: `"0"` → AEAD, empty/unparseable →
+    // `-1` (still AEAD), a positive int → the legacy alterId counter.
+    // Only the legacy arm changes the wire — it is unimplemented, so a
+    // positive alterId refuses loudly rather than emitting AEAD frames
+    // the server reads as garbage.
+    // `intValue` takes the leading digit run — "64abc" is 64, "abc" is 0.
+    let alter = srv.alter_id.trim_start();
+    let digits: String = alter
+        .chars()
+        .skip_while(|c| *c == '-' || *c == '+')
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let alter_n = digits
+        .parse::<i64>()
+        .map_or(0, |v| if alter.starts_with('-') { -v } else { v });
+    if srv.kind == "Vmess" && alter_n > 0 {
+        return Err(format!(
+            "alterId {} selects the legacy VMess handshake, which is not implemented",
+            srv.alter_id
+        ));
+    }
     // A uuid is this backend's credential, and this subset of DLWServer has one
     // credential field, so it lives where the other backends keep theirs. A real
     // Shadowrocket config spells the field `uuid`; widening the subset is its own

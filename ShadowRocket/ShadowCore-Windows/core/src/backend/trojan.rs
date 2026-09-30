@@ -68,6 +68,11 @@ struct Trojan {
     /// `mux=1`'s `DLWMuxSessionGroup` — pooled `DLWGostSession`s; members'
     /// first payload is `generateMuxData`'s `[cmd][wa_address]`.
     gost_sessions: Mutex<Vec<Arc<crate::gostmux::Session>>>,
+    /// `proto=shadowsocks`'s `settings->var0`: `protoParam` split at its
+    /// first `:`/`;` into the embedded SS `(method, password)`. The whole
+    /// stream — request head included — rides the SS record layer under
+    /// the obfs disguise (payload → `encryptor` → ws frame).
+    ss_overlay: Option<(String, String)>,
     /// The `DLWHTTP2Session` group — `obfs=h2|grpc` (configured or
     /// `canSwitchToHTTP2`-promoted) members ride a pooled member stream.
     h2_pool: super::H2Pool,
@@ -111,6 +116,27 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     } else {
         None
     };
+    // `parseSettings`'s Trojan arm: `proto == "shadowsocks"` replaces the
+    // generic `settings->var0` with `sub_10017AC88(protoParam split at the
+    // first `:;`)` — an embedded SS cipher block. No separator means no
+    // overlay (the generic arm's var0 stays and `backendConnectWithHost`
+    // never sets flag 4). The method is validated now so a typo fails at
+    // config time like `parseSettings` does.
+    let ss_overlay = if srv.proto == "shadowsocks" {
+        match srv.proto_param.find(|c| c == ':' || c == ';') {
+            Some(i) => {
+                let (method, password) = (
+                    srv.proto_param[..i].to_string(),
+                    srv.proto_param[i + 1..].to_string(),
+                );
+                super::ss::params_for(&method, &password)?;
+                Some((method, password))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     Ok(Box::new(Trojan {
         host: srv.host.clone(),
         port: srv.port,
@@ -118,6 +144,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         tls,
         srv: srv.clone(),
         gost_sessions: Mutex::new(Vec::new()),
+        ss_overlay,
         h2_pool: super::H2Pool::new(srv),
     }))
 }
@@ -145,7 +172,7 @@ impl Trojan {
                 Some(t) => self.h2_pool.attach(t, &self.srv)?,
                 None => self.h2_pool.conn(&self.srv)?,
             };
-            return Ok(Box::new(sess.open()?));
+            return self.wrap_overlay(Box::new(sess.open()?));
         }
         let chained = transport.is_some();
         let stream: Box<dyn Stream> = match transport {
@@ -177,21 +204,41 @@ impl Trojan {
             }
             _ => stream,
         };
-        match self.srv.obfs.as_str() {
-            "" => Ok(base),
+        let out: Box<dyn Stream> = match self.srv.obfs.as_str() {
+            "" => base,
             // flag 2 — `DLWWSBackend` decorates the transport: upgrade
             // handshake, then every trojan byte inside masked binary frames.
-            "websocket" => Ok(Box::new(ws::WsStream::over(
+            "websocket" => Box::new(ws::WsStream::over(
                 base,
                 &ws::Cfg::for_server(&self.srv, self.tls.is_some()),
                 None,
-            )?)),
+            )?),
             // flag 0x20 — the shared fake HTTP upgrade prefix, then the raw
             // trojan stream (any tail after the response stays on the wire).
             _ => {
                 let (io, tail) = obfs::handshake(base, &self.srv, self.tls.is_some(), false)?;
-                Ok(Box::new(obfs::SeedStream::new(tail, io)))
+                Box::new(obfs::SeedStream::new(tail, io))
             }
+        };
+        // `backendWriteData`'s flag-4 arm runs before the ws frame wrap —
+        // SS ciphertext is what the disguise carries — so the record layer
+        // goes outermost here: writes encrypt first, then get framed.
+        self.wrap_overlay(out)
+    }
+
+    /// `flags & 4` — `proto=shadowsocks`'s `encryptor`/`decryptor` pair as
+    /// the `RecordStream` wrapper: every byte (request head and datagram
+    /// frames alike) goes through the embedded SS cipher before hitting the
+    /// disguise stream. `mux=1` never reaches this — its session skips the
+    /// whole flags block.
+    fn wrap_overlay(&self, io: Box<dyn Stream>) -> io::Result<Box<dyn Stream>> {
+        match &self.ss_overlay {
+            Some((method, password)) => Ok(Box::new(super::ss::RecordStream::over(
+                io,
+                super::ss::params_for(method, password)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            )?)),
+            None => Ok(io),
         }
     }
 
@@ -1048,5 +1095,104 @@ mod tests {
         assert!(new(&s).is_ok());
         s.hpkp = "00".repeat(32);
         assert!(new(&s).is_ok());
+    }
+
+    /// `proto=shadowsocks` — `backendConnectWithHost`'s flag-4 arm wraps
+    /// the whole stream (request head included) in the embedded SS record
+    /// layer. A scripted transport sees ciphertext that a second
+    /// `RecordStream` built from the same `protoParam` pair decrypts back
+    /// to the exact head.
+    #[test]
+    fn shadowsocks_overlay_encrypts_head_and_payload() {
+        let mut s = node("127.0.0.1", 443);
+        s.proto = "shadowsocks".into();
+        s.proto_param = "aes-256-gcm:sspw".into();
+        let backend = new(&s).expect("backend");
+        let st = std::sync::Arc::new(std::sync::Mutex::new(PipeState {
+            written: Vec::new(),
+            reads: Default::default(),
+            writable: true,
+            closed: false,
+        }));
+        let mut stream = backend
+            .dial_over(
+                Box::new(Pipe {
+                    state: std::sync::Arc::clone(&st),
+                }),
+                "example.com:443",
+            )
+            .expect("dial_over");
+        stream.write_all(b"ping").unwrap();
+        stream.flush().unwrap();
+        let wire = st.lock().unwrap().written.clone();
+        let plain_head = request_head("shadowcore-trojan", CMD_CONNECT, "example.com:443").unwrap();
+        assert_ne!(&wire[..plain_head.len()], plain_head.as_slice());
+        // Decrypt the wire bytes back through the same params — the head
+        // and the payload must come out verbatim.
+        let reader_state = std::sync::Arc::new(std::sync::Mutex::new(PipeState {
+            written: Vec::new(),
+            reads: [wire].into_iter().collect(),
+            writable: true,
+            closed: true,
+        }));
+        let mut dec = crate::backend::ss::RecordStream::over(
+            Box::new(Pipe {
+                state: reader_state,
+            }),
+            crate::backend::ss::params_for("aes-256-gcm", "sspw").unwrap(),
+        )
+        .unwrap();
+        let mut out = vec![0u8; plain_head.len() + 4];
+        let mut got = 0;
+        while got < out.len() {
+            match dec.read(&mut out[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        out.truncate(got);
+        assert_eq!(&out[..plain_head.len()], plain_head.as_slice());
+        assert_eq!(&out[plain_head.len()..], b"ping");
+    }
+
+    /// No `:`/`;` separator in `protoParam` means `settings->var0` keeps the
+    /// generic arm's value — flag 4 never sets, the stream stays plaintext.
+    #[test]
+    fn shadowsocks_overlay_needs_a_separator() {
+        let mut s = node("127.0.0.1", 443);
+        s.proto = "shadowsocks".into();
+        s.proto_param = "aes-256-gcm".into();
+        let backend = new(&s).expect("backend");
+        let st = std::sync::Arc::new(std::sync::Mutex::new(PipeState {
+            written: Vec::new(),
+            reads: Default::default(),
+            writable: true,
+            closed: false,
+        }));
+        backend
+            .dial_over(
+                Box::new(Pipe {
+                    state: std::sync::Arc::clone(&st),
+                }),
+                "example.com:443",
+            )
+            .expect("dial_over");
+        let wire = st.lock().unwrap().written.clone();
+        let head = request_head("shadowcore-trojan", CMD_CONNECT, "example.com:443").unwrap();
+        assert_eq!(wire, head, "no separator → the head goes out verbatim");
+    }
+
+    /// `;` separates `method;password` the same as `:` — and a method the
+    /// cipher table does not know fails the node like `parseSettings` does.
+    #[test]
+    fn shadowsocks_overlay_splits_on_semicolon_and_validates() {
+        let mut s = node("127.0.0.1", 443);
+        s.proto = "shadowsocks".into();
+        s.proto_param = "chacha20-ietf-poly1305;pw".into();
+        assert!(new(&s).is_ok());
+        s.proto_param = "not-a-cipher:pw".into();
+        assert!(new(&s).is_err());
     }
 }

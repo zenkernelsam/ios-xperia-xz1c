@@ -2128,3 +2128,19 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   bit-exact. `parseServerHash0:`/`subscribeServers`/`muxType` are
   DB/UI surfaces with no wire equivalent.
 - Tests: ws 9/9, h2mux 27/27, backend 25/25 focused green.
+- `parseSettings`/`backendConnectWithHost` tails decoded (A108):
+  - Vmess `alterId`: `intValue` semantics — leading digit run
+    ("64abc"→64, "abc"→0, sign honored); 0/empty/invalid → AEAD, positive →
+    legacy alterId counter. Our backend speaks only the AEAD handshake, so a
+    positive alterId now refuses loudly instead of emitting garbage frames
+    (vmess.rs `new`, `intValue`-faithful prefix parse).
+  - Trojan `proto=shadowsocks`: `protoParam` split at the FIRST `:`/`;` →
+    `sub_10017AC88` SS param block in `settings->var0`; connect sets flag 4,
+    builds `sub_10017B274` encryptor/decryptor, and `backendWriteData` runs
+    payload → SS-encrypt → ws-frame (SS inside the disguise). Implemented as
+    `ss::params_for` (shared ctor) + `RecordStream` outermost wrap in
+    `connect_over`; `mux=1` skips the block like the binary; no separator →
+    plaintext per the generic arm. The `encryptor->var11[rand%var6]=10`
+    no-disguise padding slot is a micro-gap (per-record pad distribution).
+- Tests: trojan 17/17 (3 new: overlay round-trip decrypt, no-separator
+  passthrough, `;` split + bad-method refuse), vmess 38/38, fmt clean.
