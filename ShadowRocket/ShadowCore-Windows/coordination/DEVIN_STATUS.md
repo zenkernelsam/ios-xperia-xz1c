@@ -3316,3 +3316,22 @@ on the wire). Tests updated to assert the verbatim contract
 `randomHost` → `peer` → `host`.
 
 Verified (`cargo test --bin shadowcore h2mux`, exit 0): 26/26.
+
+## Next-TLS wrap peer dispatch (working tree)
+
+`-[DLWTLSBackend backendConnectWithHost:onPort:isConnect:]` `!tlsWrap`
+arm: `supportsPlugin ? backendPluginTlsSettings : backendTlsSettings`
+— a wrapped node carrying ANY transport plugin (kcptun/cloak/gost/
+shadow-tls/v2ray-plugin) TLSs to the *plugin* peer, not `sni`. Also
+confirmed the chain topologies: `initWithNextTLSWrapBackend` =
+Chain{inner=backend, forward=TLSBackend(tlsWrap:0)};
+`initWithPreTLSWrapBackend` = Chain{inner=TLSBackend(tlsWrap:1),
+forward=backend}; `initWithTLSServer:forward:` = TLSBackend leg riding
+the forward transport — same `!tlsWrap` settings dispatch.
+
+`TlsBackend::next_wrap` added and applied at all three wrap sites
+(`build_stream` funnel arm, `build_next_tls`, the named-chain
+`initWithTLSServer:forward:` leg). Regression:
+`next_wrap_tls_picks_the_plugin_peer_for_plugin_nodes`.
+
+Verified (`cargo test --bin shadowcore backend::`, exit 0): 455/455.

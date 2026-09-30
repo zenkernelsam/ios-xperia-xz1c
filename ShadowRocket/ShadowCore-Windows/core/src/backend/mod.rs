@@ -2207,7 +2207,7 @@ impl Registry {
         if srv.needs_tls_wrap() && srv.supports_plugin_mux() {
             return Ok(Box::new(Chain {
                 inner: b,
-                forward: Some(Box::new(TlsBackend::new(srv))),
+                forward: Some(Box::new(TlsBackend::next_wrap(srv))),
                 server_addr: srv.dial_addr(),
                 udp_bypasses_forward: false,
                 srv: Some(srv.clone()),
@@ -2269,7 +2269,7 @@ impl Registry {
     pub fn build_next_tls(&self, inner: Box<dyn Backend>, srv: &Server) -> Box<dyn Backend> {
         Box::new(Chain {
             inner,
-            forward: Some(Box::new(TlsBackend::new(srv))),
+            forward: Some(Box::new(TlsBackend::next_wrap(srv))),
             server_addr: srv.dial_addr(),
             udp_bypasses_forward: false,
             srv: Some(srv.clone()),
@@ -2351,7 +2351,7 @@ impl Registry {
         // and the exit backend's own handshake runs inside that session.
         let forward: Box<dyn Backend> = if srv.needs_tls_wrap() {
             Box::new(Chain {
-                inner: Box::new(TlsBackend::new(srv)),
+                inner: Box::new(TlsBackend::next_wrap(srv)),
                 forward: Some(forward),
                 server_addr: server_addr.clone(),
                 udp_bypasses_forward: false,
@@ -2668,6 +2668,20 @@ impl TlsBackend {
             sni,
             allow_insecure,
             ..Self::new(srv)
+        }
+    }
+
+    /// The `tlsWrap=0` wrap's settings source —
+    /// `-[DLWTLSBackend backendConnectWithHost:onPort:isConnect:]` picks
+    /// `_backendPluginTlsSettings` when `supportsPlugin` (any transport
+    /// plugin: kcptun/cloak/gost/shadow-tls/v2ray-plugin), else
+    /// `_backendTlsSettings`. Shared by `initWithNextTLSWrapBackend:` and
+    /// the `initWithTLSServer:forward:` named-chain leg.
+    pub fn next_wrap(srv: &Server) -> Self {
+        if srv.supports_plugin() {
+            Self::plugin(srv)
+        } else {
+            Self::new(srv)
         }
     }
 
@@ -4653,6 +4667,27 @@ mod mux_dispatch_tests {
         srv.plugin_param = "{}".into();
         assert!(srv.needs_tls_wrap() && srv.supports_plugin_mux());
         assert!(!srv.chain_leg_tls(), "wrapped node — the forward owns TLS");
+    }
+
+    /// `-[DLWTLSBackend backendConnectWithHost:onPort:isConnect:]`'s
+    /// `!tlsWrap` arm — the next-TLS wrap resolves peer/insecure through
+    /// `_backendPluginTlsSettings` when `supportsPlugin`, else
+    /// `_backendTlsSettings`.
+    #[test]
+    fn next_wrap_tls_picks_the_plugin_peer_for_plugin_nodes() {
+        // No transport plugin → `backendTlsSettings` (`sni` then `host`).
+        let mut srv = s("Vmess");
+        srv.tls = true;
+        srv.sni = "sni.example".into();
+        let w = TlsBackend::next_wrap(&srv);
+        assert_eq!(w.sni, "sni.example");
+        // A transport plugin → `backendPluginTlsSettings`
+        // (`pluginTLSPeerWithAllowInsecure:` — `peer`, then `host`, then
+        // `address`; `sni` never participates).
+        srv.plugin = "v2ray-plugin".into();
+        srv.plugin_param = r#"{"mode":"websocket","peer":"plugin.example"}"#.into();
+        let w = TlsBackend::next_wrap(&srv);
+        assert_eq!(w.sni, "plugin.example");
     }
 
     /// `-[DLWServerECH initWithString:]` + `parseServerECH` — the `ech`
