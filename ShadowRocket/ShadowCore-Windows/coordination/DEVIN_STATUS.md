@@ -5,7 +5,7 @@ iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1�
 candidate_head: UNSET
 candidate_fingerprint: UNSET
 feedback_seen: R011
-updated_at: 2026-09-29
+updated_at: 2026-09-30
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
@@ -3300,3 +3300,19 @@ ways. Verified LIVE with real exit codes: native/xorpub/random x
 AES-256-GCM and random x ChaCha20-Poly1305 — 4/4 pass. The debugging
 trail is in the commit: peer nonce bump-after-use was the one
 divergence a tag check could see; BLAKE3 was byte-identical cross-impl.
+
+## HTTP2Path verbatim arm fix (working tree)
+
+`-[DLWServer HTTP2Path]` re-audit: the non-grpc `LABEL_10` arm retains
+`path`/`pluginParam.path` and returns it verbatim — empty only maps to
+`/`. `escapedURLPath` applies solely to the grpc service-name arm
+(`LABEL_5`). `h2mux::request_path` now returns the raw path; the earlier
+model percent-encoded it (`|`, `?`, `%` would have been double-encoded
+on the wire). Tests updated to assert the verbatim contract
+(`/tun|junk`, `raw|keep`); grpc `service_path` unchanged.
+
+`HTTP2Authority` re-confirmed identical: plugin `host` → `obfsHost`
+(`www.example.com` fallback only for `obfs=h2`, `grpc` keeps empty) →
+`randomHost` → `peer` → `host`.
+
+Verified (`cargo test --bin shadowcore h2mux`, exit 0): 26/26.

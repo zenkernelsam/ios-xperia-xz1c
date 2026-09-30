@@ -124,9 +124,9 @@ fn obfs_param_get(srv: &Server, key: &str) -> String {
 /// both take the service-name shape (`/{name}/Tun`, empty/`/` → `//Tun`);
 /// plugin reads `pluginParam["serviceName"]`, non-plugin reuses `path`.
 /// A name already starting `/` is a literal path: a `|tail` in its last
-/// segment is cut and the rest is used as-is. Other modes (plugin `path`,
-/// server `path`) go through `escapedURLPath` verbatim — no `/` forcing,
-/// no `|` strip. Empty → `/`.
+/// segment is cut and the rest is `escapedURLPath`-encoded. Other modes
+/// (plugin `path`, server `path`) return the raw string verbatim — the
+/// binary's `LABEL_10` arm retains `path` unchanged; only empty → `/`.
 fn request_path(srv: &Server) -> String {
     let plugin_grpc = srv.plugin_param_get("mode").as_deref() == Some("grpc");
     if plugin_grpc || srv.obfs == "grpc" {
@@ -145,7 +145,7 @@ fn request_path(srv: &Server) -> String {
     if raw.is_empty() {
         "/".to_string()
     } else {
-        escape_path(&raw)
+        raw
     }
 }
 
@@ -1450,9 +1450,9 @@ mod tests {
         let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(get(":method").as_deref(), Some("PUT"));
         assert_eq!(get(":scheme").as_deref(), Some("https"));
-        // `HTTP2Path` plain-path arm — `escapedURLPath` verbatim: `|` is not
-        // stripped, it percent-encodes; no `/` is forced.
-        assert_eq!(get(":path").as_deref(), Some("/tun%7Cjunk"));
+        // `HTTP2Path` plain-path arm — the raw `path` string verbatim: `|`
+        // is neither stripped nor encoded; no `/` is forced.
+        assert_eq!(get(":path").as_deref(), Some("/tun|junk"));
         // `HTTP2Authority` — h2 defaults obfsHost to www.example.com.
         assert_eq!(get(":authority").as_deref(), Some("www.example.com"));
         assert_eq!(get("accept-encoding").as_deref(), Some("identity"));
@@ -1512,11 +1512,11 @@ mod tests {
         // `|` outside the last segment survives the strip, then encodes.
         s.path = "/a|b/c".into();
         assert_eq!(request_path(&s), "/a%7Cb/c");
-        // The non-grpc path arm takes the value verbatim — escaped, never
+        // The non-grpc path arm takes the value verbatim — unescaped, never
         // `/`-forced, never `|`-stripped.
         s.obfs = "h2".into();
         s.path = "raw|keep".into();
-        assert_eq!(request_path(&s), "raw%7Ckeep");
+        assert_eq!(request_path(&s), "raw|keep");
     }
 
     #[test]
