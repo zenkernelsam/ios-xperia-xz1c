@@ -467,14 +467,11 @@ impl super::UdpRelay for BrookUdpLayer {
         let (_, _, ctor) = crate::cipher::row_by_name(METHOD)?;
         let aead = ctor(&key).ok()?;
         let plain = aead.open(salt, ct).ok()??;
-        // The opener consumes the `time|1` stamp before
-        // `readAddressWithBuffer:` — skip 4 bytes, then strip the reply's
-        // embedded address.
-        if plain.len() <= 4 {
-            return None;
-        }
-        let (_, _, _, used) = crate::socks::decode_addr(&plain[4..])?;
-        Some(plain[4 + used..].to_vec())
+        // Replies carry no stamp — `decryptData:` hands the whole
+        // plaintext to `readAddressWithBuffer:`, which reads the address
+        // at offset 0 (upstream `PacketClient` does the same).
+        let (_, _, _, used) = crate::socks::decode_addr(&plain)?;
+        Some(plain[used..].to_vec())
     }
 }
 
@@ -599,9 +596,23 @@ mod tests {
             "standard SOCKS v4 address"
         );
         assert_eq!(&plain[11..], b"ping");
+
+        // The reply is `salt‖seal(addr‖payload)` with no stamp —
+        // `decryptData:` reads the address at offset 0 (upstream
+        // `PacketClient.Exchange` parses `RB[12:]` the same way), so a
+        // stamped reply must not round-trip through `encrypt`'s shape.
+        let mut reply_pt = encode_addr_parts("1.2.3.4", 53).unwrap();
+        reply_pt.extend_from_slice(b"pong");
+        let reply_ct = ctor(&key).unwrap().seal(salt, &reply_pt).unwrap();
+        let mut reply = salt.to_vec();
+        reply.extend_from_slice(&reply_ct);
         assert_eq!(
-            crate::backend::UdpRelay::decrypt(layer.as_mut(), &wire).unwrap(),
-            b"ping"
+            crate::backend::UdpRelay::decrypt(layer.as_mut(), &reply).unwrap(),
+            b"pong"
+        );
+        assert!(
+            crate::backend::UdpRelay::decrypt(layer.as_mut(), &wire).is_none(),
+            "a stamped plaintext must fail reply parsing"
         );
     }
 
