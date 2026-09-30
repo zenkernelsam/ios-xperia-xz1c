@@ -513,15 +513,32 @@ fn handle(
     c.set_nodelay(true).ok();
     c.set_read_timeout(Some(HANDSHAKE_WAIT)).ok();
     c.set_write_timeout(Some(HANDSHAKE_WAIT)).ok();
+    /// `parseOpenData:` — a TLS record head (`16 03 01`) on the share
+    /// listener is answered with this fixed 7-byte blob, then the stream
+    /// keeps sniffing the next chunk.
+    const TLS_ALERT_POKE: &[u8; 7] = b"\x15\x03\x01\x00\x00\x00\x2b";
     let (mut conn, hs) = match mode {
-        // Sniff the first byte: 0x05 is SOCKS5, anything else goes to HTTP.
+        // `parseOpenData:` re-runs per delivered chunk: 0x05 picks SOCKS5,
+        // a TLS ClientHello head earns the alert poke, anything else HTTP.
         Mode::Mixed => {
             let mut conn = Conn::new(c, None);
-            match conn.peek_byte()? {
-                Some(0x05) => (conn, socks5::handshake as Handshake),
-                Some(_) => (conn, http::handshake as Handshake),
-                None => return Ok(()),
-            }
+            let hs = loop {
+                match conn.peek_byte()? {
+                    Some(0x05) => break socks5::handshake as Handshake,
+                    Some(0x16) => {
+                        let head = conn.peek_up_to(6)?;
+                        if head.len() >= 6 && head[1] == 0x03 && head[2] == 0x01 {
+                            conn.write_raw(TLS_ALERT_POKE)?;
+                            conn.drop_queued();
+                            continue;
+                        }
+                        break http::handshake as Handshake;
+                    }
+                    Some(_) => break http::handshake as Handshake,
+                    None => return Ok(()),
+                }
+            };
+            (conn, hs)
         }
         Mode::Socks5 => (Conn::new(c, None), socks5::handshake as Handshake),
         Mode::Http => (Conn::new(c, None), http::handshake as Handshake),
@@ -1744,6 +1761,32 @@ mod tests {
             Err(std::io::Error::new(std::io::ErrorKind::Other, "no addr")),
             true
         ));
+    }
+
+    /// `parseOpenData:` — a TLS record head on the share listener gets the
+    /// fixed 7-byte poke, and the stream keeps sniffing: a SOCKS5 greeting
+    /// right after still parses.
+    #[test]
+    fn a_tls_hello_gets_the_alert_poke_then_the_stream_resniffs() {
+        let echo = echo_server();
+        let (mut c, s) = pair();
+        let h =
+            thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Mixed, None, None, None));
+        c.write_all(b"\x16\x03\x01\x00\x2a\x01hello").unwrap();
+        let mut poke = [0u8; 7];
+        c.read_exact(&mut poke).unwrap();
+        assert_eq!(&poke, b"\x15\x03\x01\x00\x00\x00\x2b");
+        // The next chunk re-enters the same dispatch — SOCKS5 proceeds.
+        socks5_connect(&mut c, "example.com", 80);
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..4], &[0x05, 0x00, 0x00, 0x01]);
+        c.write_all(b"ping").unwrap();
+        let mut r = [0u8; 4];
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(&r, b"ping");
+        drop(c);
+        h.join().unwrap().unwrap();
     }
 
     /// `sendCloseMessage` answers 0x01 (general failure) for a refused node,

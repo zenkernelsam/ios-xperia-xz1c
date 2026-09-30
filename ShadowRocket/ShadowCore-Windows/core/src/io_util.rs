@@ -220,6 +220,29 @@ impl Conn {
         Ok(Some(self.buf[self.off]))
     }
 
+    /// Look at up to `n` bytes without consuming; short at EOF.
+    pub fn peek_up_to(&mut self, n: usize) -> io::Result<&[u8]> {
+        while self.avail() < n {
+            if self.fill()? == 0 {
+                break;
+            }
+        }
+        let end = self.buf.len().min(self.off + n);
+        Ok(&self.buf[self.off..end])
+    }
+
+    /// Write raw bytes straight to the socket, past the read queue —
+    /// the share listener's TLS-hello poke answers without consuming.
+    pub fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stream.write_all(bytes)
+    }
+
+    /// Forget every queued byte — the sniffed chunk has been answered.
+    pub fn drop_queued(&mut self) {
+        self.buf.clear();
+        self.off = 0;
+    }
+
     /// Lift any read/write bound set for the handshake phase, so the relay
     /// phase decides for itself how long an idle flow may sit.
     pub fn clear_timeouts(&self) -> io::Result<()> {

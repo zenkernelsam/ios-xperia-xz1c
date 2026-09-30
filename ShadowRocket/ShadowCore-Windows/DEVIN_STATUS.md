@@ -2242,3 +2242,20 @@ notification — a macOS UI surface, parked for Windows.
   `the_accept_gate_disconnects_non_loopback_until_sharing_is_on`;
   `config::` 34/34 (exit 0). Full-suite run showed one unrelated flaky
   (`dns_tunnel::a_want_aaaa_resolve_fires_the_probe_first`, passes alone).
+
+## A116 — share-listener TLS-hello poke + eviction-flag semantics
+
+`parseOpenData:` re-dispatches per delivered chunk: `socks5OpenData`
+pending or first byte 0x05 → SOCKS5; `len >= 6 && bytes 16 03 01` (TLS
+ClientHello on the plain listener) → writes the fixed 7-byte blob
+`15 03 01 00 00 00 2B` and keeps sniffing; anything else → HTTP parser.
+Flag semantics confirmed for the eviction pass: `0x200000` = dequeued
+(set by `dequeueStream`), `0x80` = closed (set by `close` cleanup paths),
+`0x1` = closed-with-pending-writes (skipped while writes flush) — our
+state model maps done→0x80 and weak-ref expiry→dequeued; a response
+completed-but-connected stream being instantly evictable is a documented
+residual (our relay does not track HTTP response completion).
+- `Conn` grows `peek_up_to`/`write_raw`/`drop_queued`; the Mixed sniff
+  loops so the post-alert chunk re-dispatches like the binary.
+- Verified: `cargo test --release inbound::` 32/32 (exit 0) incl.
+  `a_tls_hello_gets_the_alert_poke_then_the_stream_resniffs`.
