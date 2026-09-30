@@ -1161,3 +1161,20 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   `the_first_write_bounds_the_2022_record_at_u16` covers u16::MAX+5,
   empty, and the classic salt-only arm — 1/1 pass; focused suite remains
   442 green.
+- `+114` hex-key arm scoped precisely (`sub_10017AC88` LABEL_57 +
+  `sub_10010FBF0` +114 arm + `sub_100110228`/`sub_10010FE5C` wire arms):
+  password = exactly 64 hex chars AND key_len 32 AND non-`+115` →
+  `sodium_hex2bin` into `cipher+32` directly (no EVP_BytesToKey); session
+  subkey = HKDF `ikm=session[0]+(enc?104:72)` salt=wire salt info
+  `"ps-subkey"`; framed records use **4-byte** length fields (`v10/v11=4`)
+  and the write prefix is `[session scratch 32B][salt]` (TCP first write /
+  every UDP packet). `session[0]`'s producer still untraced — the arm stays
+  deferred (our AEAD set takes the ordinary `ss-subkey` path).
+- `sub_10017BA68` dual use mapped: SS handshake fires it on `server.ota &&
+  !chunked`; SSR `backendHandshake` fires it on `proto==verify_sha1`.
+  `sub_10017A4E0` decoded — streaming EIH-prefix skipper for the
+  non-chunked read side (`[xx NN][EIH:NN][10‖16B]`; `NN==0` skips a fixed
+  17B block) — confirms the arm is non-chunked only, matching scope.
+- `sub_1000EACE0` = constant 16 (the AEAD tag length used by the write
+  headroom math); `sub_10017B274` ctor caps `dword_10055F540` at 0x40 and
+  generates the send salt at session-build time — both conform.
