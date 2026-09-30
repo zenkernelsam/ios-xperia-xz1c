@@ -2373,6 +2373,29 @@ pub struct TlsBackend {
 }
 
 impl TlsBackend {
+    /// `-[DLWServer alpns]` evaluated for the wrap's TLS leg: a configured
+    /// `alpn=` list wins verbatim; an already-h2 node (`supportsHTTP2` —
+    /// configured or switched) defaults to `[h2, http/1.1]`; a
+    /// promotion-pending node (`maybeSupportsHTTP2` — `h2` flag set, not
+    /// yet switched) negotiated pre-switch, so no h2 default. Other
+    /// servers carry no ALPN on the wrap.
+    fn wrap_alpn(srv: &Server) -> Vec<Vec<u8>> {
+        if !srv.alpn.is_empty() {
+            return srv
+                .alpn
+                .split(',')
+                .map(|s| s.trim().as_bytes().to_vec())
+                .collect();
+        }
+        // `supportsHTTP2` alone: `maybeSupportsHTTP2` is never true once
+        // armed, and a promotion-pending node (`h2` set, not yet
+        // `supportsHTTP2`) negotiated this TLS leg pre-switch — empty.
+        if srv.supports_http2() {
+            return vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
+        Vec::new()
+    }
+
     pub fn new(srv: &Server) -> Self {
         // `backendTlsSettings` — `tlsSettingsWithPeer:` on
         // `tlsPeerWithAllowInsecure:`'s result; the plugin arm's own
@@ -2382,7 +2405,7 @@ impl TlsBackend {
             dial: srv.dial_addr(),
             sni,
             allow_insecure,
-            alpn: Vec::new(),
+            alpn: Self::wrap_alpn(srv),
             tls_wrap: false,
             exempt: srv.socket_kind(false) != SocketKind::Plain,
             tfo: srv.supports_tfo(),
@@ -4266,6 +4289,37 @@ mod mux_dispatch_tests {
         assert!(srv.supports_http2());
         let pool = H2Pool::new(&srv);
         assert_eq!(pool.alpn(&srv).len(), 2, "plugin-mode default alpn");
+    }
+
+    /// `TlsBackend::wrap_alpn` — the wrap-leg `alpns`: configured `alpn=`
+    /// verbatim, already-h2 nodes default `[h2, http/1.1]`, a
+    /// promotion-pending `h2`-flagged node carries none (its TLS ran
+    /// pre-switch), and ordinary nodes carry none.
+    #[test]
+    fn tls_wrap_alpn_follows_the_server_state() {
+        let mut srv = s("Vmess");
+        srv.obfs = "h2".into();
+        assert_eq!(
+            TlsBackend::wrap_alpn(&srv),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        let mut srv = s("Vmess");
+        srv.h2 = true;
+        srv.tls = true;
+        assert!(srv.maybe_supports_http2());
+        assert!(
+            TlsBackend::wrap_alpn(&srv).is_empty(),
+            "promotion pending — pre-switch TLS offered no h2"
+        );
+        let mut srv = s("Vmess");
+        srv.tls = true;
+        srv.alpn = "x , y".into();
+        assert_eq!(
+            TlsBackend::wrap_alpn(&srv),
+            vec![b"x".to_vec(), b"y".to_vec()],
+            "configured alpn verbatim"
+        );
+        assert!(TlsBackend::wrap_alpn(&s("Vmess")).is_empty());
     }
 
     /// `-[DLWChainSocket setServer:]` — the socket-type precedence.
