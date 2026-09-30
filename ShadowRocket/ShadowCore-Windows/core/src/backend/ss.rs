@@ -360,15 +360,14 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     // `b64(psk)[:b64(userPsk)](#BLACKSTONE)?` (`sub_10017B08C`) and key the
     // record layer with BLAKE3 subkeys; every other method keeps
     // `EVP_BytesToKey(password)`.
+    // `sub_10017B08C` is infallible — undecodable keys stay zeroed.
     let s2022 = cipher::ss2022::is_2022(&method)
-        .then(|| {
-            cipher::ss2022::parse_password(&srv.password, key_len, &method)
-                .map(Arc::new)
-        })
-        .transpose()?;
+        .then(|| Arc::new(cipher::ss2022::parse_password(&srv.password, key_len, &method)));
     let master = match &s2022 {
         Some(keys) => keys.psk.clone(),
-        None => ss::evp_bytes_to_key(srv.password.as_bytes(), key_len),
+        // `sub_10017AC88` consumes a trailing `#BLACKSTONE` before the
+        // classic KDF sees the password (`strlen ≥ 12` gate included).
+        None => ss::evp_bytes_to_key(ss::classic_password(&srv.password).as_bytes(), key_len),
     };
     // PacketTunnel validates TLS against public roots; `cert` is client-auth, not a gate.
     Ok(Box::new(Shadowsocks {
@@ -758,14 +757,15 @@ pub(crate) struct SsUdpLayer {
 pub(crate) fn udp_layer(srv: &Server) -> Option<Box<dyn super::UdpRelay>> {
     if cipher::ss2022::is_2022(&srv.method) {
         let key_len = cipher::key_len_for(&srv.method)?;
-        let keys = cipher::ss2022::parse_password(&srv.password, key_len, &srv.method).ok()?;
+        let keys = cipher::ss2022::parse_password(&srv.password, key_len, &srv.method);
         let mut salt8 = [0u8; 8];
         getrandom::fill(&mut salt8).ok()?;
         let sess = cipher::ss2022::UdpSession::new(&srv.method, &keys, key_len, salt8).ok()?;
         return Some(Box::new(Ss2022UdpLayer { sess }));
     }
-    let enc = crate::ssr::cipher::Encryptor::new(&srv.method, srv.password.as_bytes()).ok()?;
-    let dec = crate::ssr::cipher::Decryptor::new(&srv.method, srv.password.as_bytes()).ok()?;
+    let pw = ss::classic_password(&srv.password);
+    let enc = crate::ssr::cipher::Encryptor::new(&srv.method, pw.as_bytes()).ok()?;
+    let dec = crate::ssr::cipher::Decryptor::new(&srv.method, pw.as_bytes()).ok()?;
     Some(Box::new(SsUdpLayer { enc, dec }))
 }
 

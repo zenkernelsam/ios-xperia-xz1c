@@ -69,7 +69,10 @@ fn server_info(srv: &Server, iv: &[u8]) -> ServerInfo {
         port: srv.port,
         param: srv.proto_param.clone(),
         obfs_param: srv.obfs_param.clone(),
-        key: cipher::bytes_to_key(srv.password.as_bytes(), cipher::key_len(id)),
+        key: cipher::bytes_to_key(
+            crate::cipher::ss::classic_password(&srv.password).as_bytes(),
+            cipher::key_len(id),
+        ),
         iv: iv.to_vec(),
         tcp_mss: TCP_MSS,
         overhead: 0,
@@ -210,9 +213,10 @@ impl Ssr {
     }
 
     fn dial_inner(&self, io: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
-        let mut enc = cipher::Encryptor::new(&self.srv.method, self.srv.password.as_bytes())
+        let pw = crate::cipher::ss::classic_password(&self.srv.password);
+        let mut enc = cipher::Encryptor::new(&self.srv.method, pw.as_bytes())
             .map_err(invalid)?;
-        let dec = cipher::Decryptor::new(&self.srv.method, self.srv.password.as_bytes())
+        let dec = cipher::Decryptor::new(&self.srv.method, pw.as_bytes())
             .map_err(invalid)?;
         let info = server_info(&self.srv, enc.iv());
         let mut proto = proto::new_protocol(&self.srv.proto, &info).map_err(invalid)?;
@@ -511,8 +515,9 @@ pub(crate) struct SsrUdpLayer {
 
 /// `+[DLWRelay relayWithServer:]`'s ShadowsocksR arm.
 pub(crate) fn udp_layer(srv: &Server) -> Option<Box<dyn super::UdpRelay>> {
-    let enc = cipher::Encryptor::new(&srv.method, srv.password.as_bytes()).ok()?;
-    let dec = cipher::Decryptor::new(&srv.method, srv.password.as_bytes()).ok()?;
+    let pw = crate::cipher::ss::classic_password(&srv.password);
+    let enc = cipher::Encryptor::new(&srv.method, pw.as_bytes()).ok()?;
+    let dec = cipher::Decryptor::new(&srv.method, pw.as_bytes()).ok()?;
     let info = server_info(srv, enc.iv());
     let proto = proto::new_protocol(&srv.proto, &info).ok()?;
     Some(Box::new(SsrUdpLayer { proto, enc, dec }))

@@ -1052,3 +1052,35 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
     both directions under +116, else `cipher+32` — `Subkey::Ss2022` and
     `UdpSession::enc_subkey` conform.
   Tests: cipher::tests 36 passed / 0 failed; s2022 10/10.
+- follow-up to `fe65a767` — `sub_10017AC88`/`sub_10017B08C` full-disasm
+  correction of the `#BLACKSTONE`/EIH model:
+  - Method-name table (`off_1007E7A60`, 48 entries) decoded: the +115
+    aliases are exactly `2022-blake3-aes-128-gcm`(21→20),
+    `2022-blake3-aes-256-gcm`(22→18) and
+    `2022-blake3-chacha20-poly1305`(36→35, note the canonical target is
+    `chacha20-ietf-poly1305`, not `chacha20-poly1305`/37). Our
+    `ss2022::base_name` mapping already matches.
+  - `sub_10017B08C` runs ONLY for +115 methods — classic passwords go
+    through the `loc_10017B00C` arm (hex64 → sodium_hex2bin + `+114`,
+    else EVP_BytesToKey); `psk:upsk` is meaningless for classic methods
+    and `+116` EID/seed emission is +115-only in `sub_100110228`/
+    `sub_10010F918` — our scope split was right.
+  - `#BLACKSTONE` is still consumed for every method before key
+    derivation (the `strlen ≥ 12` suffix check precedes dispatch) —
+    added `cipher::ss::classic_password` and applied it to the SS
+    classic KDF and UDP layer plus all three SSR password feed points
+    (`sub_10017ABB8` delegates to `sub_10017AC88`).
+  - `+117` seed correction: the ctor writes `md5(pw_body‖"_onesocks")`
+    at `a1+118` for +115 methods (MD5 ctx `sub_1002D85C8`/`sub_1002D9E00`/
+    `sub_1002D9E50`); `sub_10017B08C` then OVERWRITES it with
+    `md5(user-b64)` inside the `+116` arm — so no-user/decode-fail
+    `#BLACKSTONE` carries the `_onesocks` md5, not zeros.
+  - `sub_10017B08C` is infallible: `sodium_base642bin` failures leave
+    zeroed key regions (`cipher+24` truncates/pads), a trailing `:`
+    (`v9==0`) is no user, method 35 never parses a user part —
+    `parse_password` now returns `Keys` directly and mirrors all of it.
+  - `cipher+104` is 2 for every SS method (the `==8` short-counter arm
+    in `sub_10010E994` is Brook-only) — our full-width `inc_nonce`
+    conforms for all SS ciphers.
+  Tests: cipher::tests::s2022 10/10; full suite 1421 pass / 2 known
+  parallel-load dns_tunnel flakes (both green in isolation, exit 0).

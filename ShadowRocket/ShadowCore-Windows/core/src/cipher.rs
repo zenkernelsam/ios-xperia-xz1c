@@ -1064,6 +1064,16 @@ pub mod ss {
     /// a record never spans two segments.
     pub const MAX_CHUNK: usize = 0x3FFF;
 
+    /// `sub_10017AC88` consumes a trailing `#BLACKSTONE` (eleven bytes,
+    /// gated on `strlen ≥ 12`) before any classic key derivation sees the
+    /// password — SS *and* SSR (`sub_10017ABB8` delegates to it).
+    pub fn classic_password(password: &str) -> &str {
+        match password.len() >= 12 {
+            true => password.strip_suffix("#BLACKSTONE").unwrap_or(password),
+            false => password,
+        }
+    }
+
     /// OpenSSL `EVP_BytesToKey(MD5, salt = none, 1 iteration)`.
     pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(key_len + 16);
@@ -1424,58 +1434,65 @@ pub mod ss2022 {
         pub eih_seed: Option<[u8; 16]>,
     }
 
-    /// `sub_10017B08C` — split `b64[:b64]`, decode both parts in the strict
-    /// ORIGINAL alphabet, and derive the `#BLACKSTONE` seed. `key_len` is
-    /// the method's key size; both decoded parts must match it exactly
-    /// (the binary copies `cipher+24` bytes unconditionally).
-    pub fn parse_password(password: &str, key_len: usize, method: &str) -> Result<Keys, String> {
-        let base = base_name(method)
-            .ok_or_else(|| format!("{method:?} is not a shadowsocks-2022 method"))?;
-        // `sub_10017AC88` tests only the LAST eleven bytes for
-        // `#BLACKSTONE` — an occurrence mid-string is literal password.
-        let (pw, eih) = match password.strip_suffix("#BLACKSTONE") {
-            Some(head) => (head, true),
-            None => (password, false),
+    /// `sub_10017B08C` — split `b64[:b64]` at the first colon and decode
+    /// both parts with `sodium_base642bin`. The binary never rejects a
+    /// password: a failed decode leaves `cipher+32`/`+32+key_len` at their
+    /// calloc zeros and the ctor proceeds with a zeroed key, a short or
+    /// over-long decode is truncated/padded at `cipher+24` (key_len)
+    /// bytes, and a trailing `:` (`v9 == 0`) counts as no user part.
+    pub fn parse_password(password: &str, key_len: usize, method: &str) -> Keys {
+        let base = base_name(method).expect("parse_password is a +115 helper");
+        // `sub_10017AC88` only tests the LAST eleven bytes when the string
+        // is ≥ twelve bytes — `password == "#BLACKSTONE"` is literal.
+        let (pw, eih) = match password.len() >= 12 {
+            true => match password.strip_suffix("#BLACKSTONE") {
+                Some(head) => (head, true),
+                None => (password, false),
+            },
+            false => (password, false),
         };
         let (psk_b64, user_b64) = match pw.find(':') {
             Some(at) => (&pw[..at], Some(&pw[at + 1..])),
             None => (pw, None),
         };
-        let psk = crate::ssr::base64_decode(psk_b64)
-            .filter(|k| k.len() == key_len)
-            .ok_or_else(|| format!("2022 psk must be {key_len} base64-decoded bytes"))?;
-        // `*a1+112 != 35` — the chacha arm never takes a user key, and
-        // `sub_10017B08C` derives the seed only inside the user-psk arm;
-        // `+117` without one leaves `a1+118` zeroed, so the head still
-        // carries a 16-byte seed region — of zeros.
-        let (user_psk, eih_seed) = if base == "chacha20-ietf-poly1305" {
-            (None, eih.then_some([0u8; 16]))
-        } else {
-            match user_b64 {
-                Some(u) => {
-                    let key = crate::ssr::base64_decode(u)
-                        .filter(|k| k.len() == key_len)
-                        .ok_or_else(|| {
-                            format!("2022 user psk must be {key_len} base64-decoded bytes")
-                        })?;
-                    // `a1+117` inside the `+116` arm only: the seed is the
-                    // MD5 of the base64 *string*, not the decoded key.
-                    let seed = eih.then(|| {
-                        let h = Md5::digest(u.as_bytes());
+        let mut psk = vec![0u8; key_len];
+        if let Some(d) = crate::ssr::base64_decode(psk_b64) {
+            psk[..d.len().min(key_len)].copy_from_slice(&d[..d.len().min(key_len)]);
+        }
+        // `a1+117`: `sub_10017AC88` pre-seeds `a1+118` with
+        // `md5(pw_body‖"_onesocks")` for every +115 method; the `+116`
+        // arm below overwrites it with `md5(user-b64)`.
+        let mut eih_seed = eih.then(|| {
+            let mut h = <Md5 as Digest>::new();
+            h.update(pw.as_bytes());
+            h.update(b"_onesocks");
+            let mut s = [0u8; 16];
+            s.copy_from_slice(&h.finalize());
+            s
+        });
+        // `*a1+112 != 35` — chacha never parses a user key. A failed
+        // decode skips the whole `+116` arm, leaving the seed above.
+        let mut user_psk = None;
+        if base != "chacha20-ietf-poly1305" {
+            if let Some(u) = user_b64.filter(|u| !u.is_empty()) {
+                if let Some(d) = crate::ssr::base64_decode(u) {
+                    let mut key = vec![0u8; key_len];
+                    key[..d.len().min(key_len)]
+                        .copy_from_slice(&d[..d.len().min(key_len)]);
+                    user_psk = Some(key);
+                    if eih {
                         let mut s = [0u8; 16];
-                        s.copy_from_slice(&h);
-                        s
-                    });
-                    (Some(key), seed)
+                        s.copy_from_slice(&Md5::digest(u.as_bytes()));
+                        eih_seed = Some(s);
+                    }
                 }
-                None => (None, eih.then_some([0u8; 16])),
             }
-        };
-        Ok(Keys {
+        }
+        Keys {
             psk,
             user_psk,
             eih_seed,
-        })
+        }
     }
 
     /// BLAKE3 `derive_key` streaming to an arbitrary length — the
@@ -2773,21 +2790,32 @@ mod tests {
         fn parse_password_splits_the_b64_pair() {
             let psk = [0x11u8; 32];
             let upsk = [0x22u8; 32];
-            let k = parse_password(&b64(&psk), 32, AES256).unwrap();
+            let k = parse_password(&b64(&psk), 32, AES256);
             assert_eq!(k.psk, psk);
             assert!(k.user_psk.is_none() && k.eih_seed.is_none());
 
-            let k = parse_password(&format!("{}:{}", b64(&psk), b64(&upsk)), 32, AES256).unwrap();
+            let k = parse_password(&format!("{}:{}", b64(&psk), b64(&upsk)), 32, AES256);
             assert_eq!(k.user_psk.as_deref(), Some(&upsk[..]));
 
             // `*a1+112 == 35` — chacha drops the user part entirely.
-            let k = parse_password(&format!("{}:{}", b64(&psk), b64(&upsk)), 32, CHACHA).unwrap();
+            let k = parse_password(&format!("{}:{}", b64(&psk), b64(&upsk)), 32, CHACHA);
             assert_eq!(k.psk, psk);
             assert!(k.user_psk.is_none());
 
-            // Wrong decoded length is rejected, like `sodium_base642bin`.
-            assert!(parse_password(&b64(&[0u8; 16]), 32, AES256).is_err());
-            assert!(parse_password("%%%", 32, AES256).is_err());
+            // `sodium_base642bin` failures never reject: the region keeps
+            // its calloc zeros and the ctor proceeds (`sub_10017B08C`),
+            // and a short decode zero-pads to `cipher+24` bytes.
+            let k = parse_password(&b64(&[0x77u8; 16]), 32, AES256);
+            let mut padded = vec![0x77u8; 16];
+            padded.resize(32, 0);
+            assert_eq!(k.psk, padded);
+            let k = parse_password("%%%", 32, AES256);
+            assert_eq!(k.psk, vec![0u8; 32]);
+            assert!(k.user_psk.is_none());
+            // A short decode zero-pads; a trailing `:` is no user part.
+            let k = parse_password(&format!("{}:", b64(&psk)), 32, AES256);
+            assert_eq!(k.psk, psk);
+            assert!(k.user_psk.is_none());
         }
 
         #[test]
@@ -2795,20 +2823,32 @@ mod tests {
             let psk = [0x11u8; 32];
             let upsk = [0x22u8; 32];
             let pw = format!("{}:{}#BLACKSTONE", b64(&psk), b64(&upsk));
-            let k = parse_password(&pw, 32, AES256).unwrap();
+            let k = parse_password(&pw, 32, AES256);
             let expect = md5::Md5::digest(b64(&upsk).as_bytes());
             assert_eq!(k.eih_seed.as_ref().map(|s| &s[..]), Some(&expect[..]));
 
-            // `+117` without a user key still marks — `a1+118` stays
-            // calloc-zeroed, so the head carries a 16-byte zero seed.
-            let k = parse_password(&format!("{}#BLACKSTONE", b64(&psk)), 32, AES256).unwrap();
+            // `+117` without a user key keeps the ctor's pre-seed:
+            // `md5(pw_body‖"_onesocks")` (`sub_10017AC88` +115 arm).
+            let k = parse_password(&format!("{}#BLACKSTONE", b64(&psk)), 32, AES256);
             assert_eq!(k.user_psk, None);
-            assert_eq!(k.eih_seed, Some([0u8; 16]));
+            let mut h = md5::Md5::new();
+            h.update(b64(&psk).as_bytes());
+            h.update(b"_onesocks");
+            let preseed = h.finalize().to_vec();
+            assert_eq!(k.eih_seed.map(|s| s.to_vec()), Some(preseed.clone()));
+
+            // Method 35 takes the same pre-seed — its `+116` arm is dead.
+            let k = parse_password(&format!("{}#BLACKSTONE", b64(&psk)), 32, CHACHA);
+            assert_eq!(k.eih_seed.map(|s| s.to_vec()), Some(preseed));
 
             // Mid-string `#BLACKSTONE` is literal — only the last
-            // eleven bytes are the marker (`sub_10017AC88`).
+            // eleven bytes are the marker, and only when the whole
+            // password is ≥ twelve bytes (`sub_10017AC88`).
             let bad = format!("{}#BLACKSTONE{}", b64(&psk), b64(&upsk));
-            assert!(parse_password(&bad, 32, AES256).is_err());
+            assert_eq!(parse_password(&bad, 32, AES256).psk, vec![0u8; 32]);
+            let k = parse_password("#BLACKSTONE", 32, AES256);
+            assert_eq!(k.psk, vec![0u8; 32]);
+            assert!(k.eih_seed.is_none());
         }
 
         #[test]
@@ -2873,7 +2913,7 @@ mod tests {
             // client datagram by hand, then answer in the response shape,
             // and check the client `open` unwraps it.
             let psk = [0x31u8; 32];
-            let mut keys = parse_password(&b64(&psk), 32, AES256).unwrap();
+            let mut keys = parse_password(&b64(&psk), 32, AES256);
             keys.eih_seed = Some([0x77; 16]);
             let mut cli = UdpSession::new(AES256, &keys, 32, [9u8; 8]).unwrap();
             let wire = cli.seal(b"\x03\x0bexample.com\x00\x50hello", 1_700_000_000).unwrap();
@@ -2920,7 +2960,7 @@ mod tests {
         fn udp_aes_dual_key_puts_eid_between_block0_and_aead() {
             let psk = [0x31u8; 32];
             let upsk = [0x32u8; 32];
-            let keys = parse_password(&format!("{}:{}", b64(&psk), b64(&upsk)), 32, AES256).unwrap();
+            let keys = parse_password(&format!("{}:{}", b64(&psk), b64(&upsk)), 32, AES256);
             let mut cli = UdpSession::new(AES256, &keys, 32, [9u8; 8]).unwrap();
             let wire = cli.seal(b"payload", 1_700_000_000).unwrap();
             // block0 ‖ eid16 ‖ aead — eid = ecb(psk, hash(upsk) ⊕ block0pt).
@@ -2944,7 +2984,7 @@ mod tests {
         #[test]
         fn udp_chacha_prefix_is_keyed_xof_not_ecb() {
             let psk = [0x55u8; 32];
-            let keys = parse_password(&b64(&psk), 32, CHACHA).unwrap();
+            let keys = parse_password(&b64(&psk), 32, CHACHA);
             let mut cli = UdpSession::new(CHACHA, &keys, 32, [0u8; 8]).unwrap();
             // The ctor draws salt8 from the keyed XOF — deterministic.
             let h = blake3::Hasher::new_keyed(&psk);
