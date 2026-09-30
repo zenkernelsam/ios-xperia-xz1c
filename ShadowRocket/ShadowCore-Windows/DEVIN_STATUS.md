@@ -1582,3 +1582,19 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   the ngtcp2 write-vector staging slot — quinn's internal datagram
   queue is equivalent; parked. TUIC and generic QuicSocket
   `setupQuicConnection` both hardcode mtu 1200 — our default matches.
+- Sweep notes: `DLWProxyTunnel` listener surface — bind retry ladder
+  1→2→5→30s (`increaseRetryDelay`, retries forever) and the 0x200-stream
+  accept quota (`socket:didAcceptNewSocket:` disconnects at
+  streams.count >= 512, schedules eviction) are now wired in
+  `main.rs`/`inbound::serve`. LAN-share client tracking + loopback auth
+  bypass (`config&0x18` / `proxyShareAuthentication` → `config|0x100`)
+  is app-level proxy-share UI — no surface in this tree, parked.
+  `DLWTcpMatchScheduler` delays `asc_10055FDBE` verified u16 LE =
+  {10, 1000, 2000, 10000, 0} ms — `tcp_sniff::MATCH_DELAY_MS` exact.
+  `DLWTimerRelaySocket` 60s `checkActiveWithTimeout` arms only the DNS
+  relay sockets (DNSPlainSocket/DoqSocket connectRelay) — sliding idle
+  re-arm via `updateIdle` on every read/connect.
+- Intermittent: `an_unproven_want_aaaa_query_takes_the_ip4p_gate`
+  flaked once in a full-suite run (stub-thread timing; passes in
+  isolation and passed in the prior full run). Not related to this
+  session's changes — recorded honestly.
