@@ -1,4 +1,57 @@
 
+## A99: `DLWUdpTunnel setupOptions`/`handlePacket:` allow-ports sweep
+
+`setupOptions` reads six app-group keys: `UDPSocketRelayEnabled`,
+`ProxyLoggingEnabled`, `UDPSocketActiveTimeout`, `UDPSocketMaxClients`,
+`UDPSocketDisableSTUN`, `UDPSocketAllowPorts`. Evidence:
+`-_DLWUdpTunnel_setupOptions_.1001b5de8.c`,
+`-_DLWUdpTunnel_handlePacket__.1001b70e8.c` (gate order: STUN response →
+`disableSTUN` → `allowPorts` nonempty → `containsIndex`, then
+`RuleManager allowUdpPort:`), `sub_1001B99B4` (live IDA: `closeAnySockets`
+= first-15 sorted-oldest + `idle>3.0s`, `closeSocketForKey:timeout:0`
+silent), `-_DLWUdpTunnel_relayKeyWithHost_port_sport__.1001b7658.c`
+(`%@:%hu:%hu`), `activeTimeout` (`0→300.0`, else `max(t,3.0)`),
+`-_DLWPacketTunnelProvider_rejectPacket4_type__.100105a40.c` (56B,
+type 0 → ICMP 3/3 else 11/0, echo original[0..28]).
+
+- **`udp_allow_ports`** (`config.rs` TunConfig + pairs, `udp.rs`
+  `PortFilter::allow_ranges`, `main.rs::install_dns`): the
+  `UDPSocketAllowPorts` grammar is the `udp-whitelist` one — shared
+  `rules::parse_udp_whitelist` (now `pub(crate)`). Ranges clamp to u16.
+  `ProxyLoggingEnabled` → `verbose` is a log-level toggle only; no
+  packet-path effect, deliberately unmodelled.
+- **Verified already-faithful**: `sendPacket:` `count > maxClients` →
+  async clean (send-then-clean documented), `closeSocketForKey:timeout:1`
+  on idle reap = ICMP time-exceeded, `rejectPacket:type:` byte-shape,
+  control channel `stats.read|group.read|tsnet.read|dns.lookup` with
+  `DLWENC1`+IV+AES-256-CBC/PKCS7 framing (magic dwords decode to the same
+  seven bytes).
+- `DLWTcpTunnel init:` reads `TcpMaxReadLength.v2` + `ProxyLoggingEnabled`
+  — `tcp_max_read_length` already lands on the stream read cap.
+- `translateAndWritePackets:` demux verified arm-by-arm
+  (`-_DLWPacketTunnelProvider_translateAndWritePackets_withProtocols__.100104c94.c`):
+  v4 src==dst → `sub_1005218B0` writeback (our `echo_back`), foreign v4/v6
+  proto → `writePackets:` unchanged (same `echo_back`), dport 53→dns addr
+  or `hijackDNSWithAddress:port:` → DNSTunnel, dport 80→gateway → control
+  dispatcher, black-hole dst → `rejectPacket4:`/`rejectTCPPacket4:`, dport
+  443 + `isBlockAllQUIC` → reject, ICMP type-3 → `icmpPacket:` teardown /
+  else IcmpTunnel. New arm: a proto-17 packet that fails datagram parse is
+  still `inputPacket:`'s — consumed, not handed to the stack
+  (`udp_entry::claim`).
+- Parked (feature-sized): `Shadowrocket\x f0`-prefix v6 TCP →
+  `DLWLwipRouteManager lookupRouteForPacket:serverHash:` rewrites the source
+  address via `rawMap` (per-server lwIP routing — the marker route's
+  consumer). Needs a dedicated forwarding path; logged.
+- `startTunnelWithOptions:` sequence verified: `DLWTailscaleEnable` /
+  `SideStoreCompatibility` app-group reads (ours at startup), a 15s
+  `scheduleTunnelStartTimeout` watchdog, `DLWInterfaceDidChangeNotification`
+  → suspend stats + re-apply (v6-only fast path `flags|0x40`). The
+  interface-change re-apply is platform lifecycle — parked for W-followup.
+
+Tests: `config::` 34/34 (+`udp_allow_ports_parses_the_setupoptions_grammar`),
+`udp::` 62/62 (+`allow_ranges_gate_the_demux`), `udp_entry::` 37/37.
+`cargo check` clean. Commits `84f681ac`, `udp_entry` consume arm.
+
 ## A98: `[General]` runtime bridge — conf DNS pools + demux keys
 
 The last `parseGeneral` keys now reach the consumers the binary feeds them

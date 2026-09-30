@@ -1041,7 +1041,16 @@ impl Claim for Entry {
             return self.claim6(packet, &d6);
         }
         let Ok(datagram) = udp_packet::parse(packet) else {
-            // Not a datagram this path can carry. An ICMP destination-unreachable
+            // Not a datagram this path can carry. `translateAndWritePackets:`
+            // dispatches on the protocol byte before any header parsing, so a
+            // protocol-17 packet that fails `parse` still lands in
+            // `inputPacket:` — the original consumes it there, parse aside.
+            if (packet.len() >= 20 && packet[0] >> 4 == 4 && packet[9] == 17)
+                || (packet.len() >= 40 && packet[0] >> 4 == 6 && packet[6] == 17)
+            {
+                return true;
+            }
+            // An ICMP destination-unreachable
             // is this path's business though - `icmpPacket:`: the client's stack
             // refused a delivered reply, and the flow it belonged to is closed at
             // once. A TCP segment to the black hole is refused here too, with
