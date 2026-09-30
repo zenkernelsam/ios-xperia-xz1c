@@ -1598,3 +1598,28 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   flaked once in a full-suite run (stub-thread timing; passes in
   isolation and passed in the prior full run). Not related to this
   session's changes — recorded honestly.
+- Sweep notes (cont.): `DLWUoTBackend forwardBuffer:payload:` verified
+  byte-exact — TrustTunnel send `[u32BE payload+37][37B hdr][payload]`
+  with v4 addr at abs 34/port abs 38 (`*((_WORD*)var4+19)`), v6 addr at
+  abs 22..38 — our `TtUdp::tt_addr` offsets (h[30..34]/h[18..34]/
+  h[34..36] after the 4B prefix) are the same absolute layout. UoT v2
+  first-request arm `\x01 + addrBlob + [u16len][payload]`, subsequent
+  frames bare; v1 stamps `addrBlob + u16len + payload` on every frame —
+  `H2Udp` matches. `DLWUoTPacketParser` first-state table {v1:3, v2:0,
+  TT:7} and TT len>=36 floor verified earlier; recv-side 36B header is
+  the parser's skip-count (peer echoes 36 bytes of hdr + ... — the 37th
+  byte convention is send-side only; both directions were already
+  modeled). `DLWXUDPPacketParser` incremental FSM (metaLength u16BE cap
+  0x200, status/option, chunkLen) = `mux_cool` dialect — covered.
+  `DLWTcpStream` flags: 0x4000000=match-request-sent (timer no-ops once
+  set), 0x10000000=response-head-parsed (timer abstains) — our
+  tcp_sniff deadline/seen arms correspond. `DLWChainTransport`
+  `switchToHTTP2IfPossible` = socket.supportsHTTP2 &&
+  backend.canSwitchToHTTP2 → the same `promote_http2` every dial-side
+  backend already calls post-TLS. `DLWVmessBackend` vlessStream* =
+  OpenSSL-style VLESS_STREAM transform (xtls-rprx-vision splice),
+  flags 0x100=stream-error / 0x1000000=enc-finished — `EncVlessStream`
+  + `vision_wrap(_xtls)` arms cover. `DLWTailscaleTunnel`
+  `routingServerForHost`/`connectToTailscaleHost` → TAILSCALE decisions
+  refuse by design (no vendored tailnet client in this tree) —
+  documented divergence.
