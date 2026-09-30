@@ -1406,3 +1406,28 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   check; `srv.alpn == "h2"` raw-string compare). New test
   `xhttp_wire_alpns_follow_the_binary_gate` covers the 6-case matrix.
   `cargo test xhttp`: **81 pass / 0 fail / 3 ignored, exit 0**.
+- `tlsSettingsWithPeer` (0x1000ae764) full key surface audited against
+  our model: `SSLSNI`=peer, `SSLPeerName`+`SSLPeerNameOff` nosni/off →
+  host ✓ (`tls::resolve_peer_name`), `TLSProfile` parsed but not applied
+  (rustls has no ClientHello-fingerprint API — parked at the stack
+  boundary), `ShadowTLSPeerName/Password/Version` ✓ (`shadow_tls_cfg`,
+  `host||www.apple.com`, version∈{2,3} gate), `RealityPublicKey`
+  (rawPublicKey.len==32) + `RealityShortID` (`shortId` ≤16 hex digits →
+  NSNumber, else 0) — REALITY handshake parked (stack boundary), the
+  32-byte gate already drives the xhttp ALPN arm, `PinSHA256` ✓ (hpkp
+  →32B), `AllowInsecure` ✓, `UseSessionReused`=YES ✓
+  (`shared_session_cache`), `SSLCertificates` ✓ (`cert` client auth),
+  ALPN arms ✓.
+- ECH data model landed (`DLWServerECH initWithString:` +
+  `parseServerECH` + read-site gates): `Server.ech` field,
+  `server_ech()` returns mode{0,1,2,3} with lookupHost/resolver/
+  cacheKey/staticConfig — `auto`→1, `host.tld`→3 (`ech::<host>`),
+  `[host+]<scheme>://`→3 over `{https,tls,dot,udp,doq,h2,h3}` (empty
+  host+ or bad scheme→0; bare resolver defers lookupHost to
+  plugin-tls-peer or tls-peer, lowercased), base64→2. `supports_ech`
+  (mode==1), `supports_remote_ech` (ech.len>=3 && mode==3), `raw_ech`
+  (ech.len>=0x46 && mode==2 → staticConfig). The DNS-context
+  `ech:<resolver>:<host>` cacheKey consumption and SSLECHConfig/TTL/
+  LookupKey injection stay parked pending an ECH-capable TLS stack.
+  New test `server_ech_follows_init_with_string` covers 11 cases.
+  `cargo test backend::` **453 pass / 0 fail / 132 ignored, exit 0**.
