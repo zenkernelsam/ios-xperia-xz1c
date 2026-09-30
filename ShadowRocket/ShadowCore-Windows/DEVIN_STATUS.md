@@ -1,4 +1,48 @@
 
+## A97: `setupIPSettings` route composition — `[General]` route keys + Windows apply
+
+`491f2e9a`. The last un-modeled `parseGeneral` surface, decoded from
+`-_NEPacketTunnelNetworkSettings_setupIPSettings_.1001dae4c`,
+`-_NEPacketTunnelNetworkSettings_parseTunRoutes_included__.1001da890`,
+`sub_100045FA0`/`sub_100045D50`/`sub_100046034` (live IDA `decompile` +
+`get_global_value`/`get_bytes` on `unk_10055F09C`, `xmmword_10055F080`):
+
+- **`[General]` route keys** (`rules.rs`): `tun-included-routes` →
+  `tun_included_routes`; `tun-excluded-routes` ∪ `bypass-tun` →
+  `tun_excluded_routes` (the binary unions both arrays in one set);
+  `skip-proxy` → `exception_domains`; `compatibility-mode` → `intValue`
+  (0 absent); `ipv6-vif` → verbatim, `"auto"` when absent/empty. Non-empty
+  arrays only — an empty value leaves the field empty.
+- **`parseTunRoutes:` grammar**: `"addr/prefix"` split on `/` (exactly two
+  parts), addr trimmed + `inet_pton` v4-then-v6, prefix `intValue`.
+  Excluded-mode drops: `0.0.0.0` unless `/31`, any addr inside the fake-IP
+  pool (pool-mask compare), `127.x`, `::1`; with `DLWTailscaleEnable`,
+  `100.64.0.0/10` and the `fd 9e 1b 5c…a1`-byte v6 prefix.
+- **`setupIPSettings` composition** (`tun_route.rs::plan`): empty v4
+  included → `0.0.0.0/0` (suppressed by `compatibility-mode = 5`) + the
+  eight covering subnets `1/8 … 128/1`; pool route always included;
+  `hide-vpn-icon` → `0.0.0.0/31` + `::ffff:0.0.0.0/31` excluded; empty v6
+  included → `::/0` into included when the host has v6, excluded
+  otherwise; marker route `5368:6164:6f77:726f:636b:6574:f000:0/104`
+  always; `ipv6-vif != "off"` → `fd00:1234:ffff::10` at `/64`
+  (supportsIPv6, or `always` on a v4-less host) else `/128`; IPv4Settings
+  address = pool base + 1 under `255.255.255.0`.
+- **FakeIPRange reserved table** (already in `fakeip.rs`): `10.7.0.1/32`,
+  `100.64.0.0/10`, `127.0.0.0/8`, `224.0.0.0/4`, `240.0.0.0/8`,
+  `255.255.255.255/32`; derived +1..+4, pool opens at +5.
+- **Windows apply** (`main.rs::configure_tun_routes` on `run_tun`):
+  `netsh interface ipv4 set address` for the /24, `ipv6 add address` for
+  the vif arm, `add route … store=active` for every plan entry so nothing
+  persists past adapter teardown; excluded routes carry the pre-tunnel
+  `Get-NetRoute 0.0.0.0/0` next hop. `SideStoreCompatibility` /
+  `VPNIconHideEnabled` userDefaults don't exist in this build — their arms
+  are noted, not synthesized.
+- **Evidence**: `cargo test … route` 15/15, `wintun` 14+1 ignored,
+  `poller` 11/11 — logged at `core/artifacts/W3-001/wintun-tests.log`.
+  `net session` → access denied: no elevation this run, so the real
+  adapter legs stay BLOCKED behind `core/scripts/w3-admin-verify.ps1`
+  (dry-run PASS + mutation journal already on disk).
+
 ## A75: `finalHost`/`finalPort` — per-connect dial-target resolution
 
 `d32c789b` + `2cfa7ccf` (skip-http-host-port ambient publish):
@@ -1719,3 +1763,65 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   cipher lists, X25519MLKEM768 keyshare, brotli cert compression, and
   per-profile ClientHello byte-shaping need a vendored-TLS stack, which
   rustls cannot express; remains a documented feature gap.
+
+## DLWConfigReader post-parse arms + safeSetValue coercions (commit 4bf6ec25)
+- `reader_post_pass` replicates `parseProxyWithName:value:`'s type arms:
+  TUIC `version==5` uuid→user; Juicity cert-pin→hpkp + cc aliases→proto;
+  Snell `version`→`proto` copy + `reuse`(="true" only)→mux; Mieru
+  `traffic-pattern`/`obfs-param`→`obfs=traffic-pattern`; Hysteria2
+  `upload-bandwidth`/`download-bandwidth` fallback + `port-hopping`→mport
+  + bare `obfs-param`→salamander + `obfs-password`; non-hy2 obfs arm
+  (`obfs-host`→obfsParam when unset, `obfs-uri`→path unconditionally,
+  `ws=true`→websocket + ws-path + ws-headers via the pipe grammar);
+  WireGuard `obfs=amneziawg` non-JSON obfsParam→header-grammar→JSON;
+  xhttp `$type`/`obfs`→`obfs=xhttp` + `extra` percent-decoded dict
+  filtered to a 29-key whitelist of string/number/bool values merged as
+  `{Host: oldObfsParam, "": filtered}`; HTTP/Socks5 `tls=true`→
+  `HTTPS`/`SSocks5` rewrites. Literal `v=="true"` gates throughout —
+  `ws=1`, `mux=1`, `udp-relay=1`, `reuse=1`, `tls=1` all inert.
+- `header_string_dict` models `sub_10010A5BC`: `K: v | K2: "quoted"`
+  pairs, whitespace trim, JSON object of strings.
+- CSV kv additions: `insecure` alias, `tcp`→tfo, the binary's
+  `procotol` typo key→proto (+ `procotol-param`→pluginParam),
+  `method`→security for Vmess, empty Vmess method→"auto", `alterId`
+  (stringish serde + `aead`/`vmess-aead`→"0"/""), dedicated TUIC/Juicity
+  alias arms, and the `forward`→title-tail handling stays intact.
+- `safeSetValue:` fidelity: `host` normalization (strip ALL spaces,
+  strip `[v6]` brackets) now lives in `Server::upgrade()` so every
+  ingest path (JSON dict, CSV server=, share links) sees it;
+  `udp`/`tfo`/`xtls`/`uot`/`allowInsecure` read via intValue semantics.
+- Snell: `backend/snell.rs` + `supports_mux()` read `proto.intValue`
+  first — the binary's only source (`version` is a reader-side alias);
+  `srv.version` kept as serde fallback for JSON-ingested nodes.
+- Tests: `reader_post_pass_type_arms` covers all type arms + literal-true
+  gates; `upgrade_normalizes_ingested_nodes` switched to `mux=true`
+  after the binary gate was confirmed; config suite 32/32, backend
+  focused suites 270+283 green (one parallel-run dns_tunnel flake is
+  real-network contention — passes isolated).
+
+## WS early-data / HTTP2 pseudo-headers / randomHosts (commits 34771ed1, 87876d66, 8092545e)
+- `parseEarlyDataPath:` verified byte-for-byte: `ed=N[,Name]` preceded by
+  `?`/`&`/`#`, via 2 for query, 1 for `#`; removal keeps `?`/`#` when a
+  `&` follows; empty result → `/`; default `name` is "". Consumers
+  (`websocketWriteHandshakeWithString:` request layout, vmess
+  `earlyDataToStringWithMaxLength:` head-only-when-pending-empty) all
+  matched already.
+- Fixed: `Host:` port elision gates on `usingTLS || supportsBackendTLS`
+  (backend-TLS types like Trojan elide :443 even with `tls` unset).
+- Fixed: `HTTP2Authority`/`HTTP2Path` plugin arms gate on
+  `supportsPlugin` (the five-name list), not plugin-nonempty; non-grpc
+  plugin modes read `pluginParam["path"]` unconditionally; `authority`
+  now resolves via `Server::obfs_host()` (parseDictionary arms).
+- Fixed: `derive_random_hosts` bare arm splits the sanitized host
+  (`\n` stripped before split), `{...}` shape test on the raw string.
+- Verified no-gap: `smallestPluginParam` (nonempty-string/nonzero-number
+  /dict keep, `mux` keeps 0, kcptun `nocomp` fixup) is JSONDictionary's
+  export arm — our `to_json` serves `-gen-config` only, no share-export
+  surface; `sendUdpPacket`/`forwardUdpPacket`/`forwardRawPacket`/
+  `sessionWithDelegate:` are low-socket TUN injection plumbing covered
+  by the smoltcp stack; `TLSBackend.earlyData` is pre-handshake write
+  buffering (synchronous handshake makes it trivially covered);
+  `supportsFallback`/`shouldCloseOnChainMissing`/ECH accessors already
+  bit-exact. `parseServerHash0:`/`subscribeServers`/`muxType` are
+  DB/UI surfaces with no wire equivalent.
+- Tests: ws 9/9, h2mux 27/27, backend 25/25 focused green.
