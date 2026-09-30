@@ -644,8 +644,11 @@ impl Session {
             )?
         };
         // `flags & 0x100` without a read error → `closeWithReason:@"handshake
-        // failed"` (doReceiveDataWithSocket).
-        q.wait_connected(quic::HANDSHAKE_TIMEOUT)
+        // failed"` (doReceiveDataWithSocket). The session-level
+        // `handshakeTimer` (setupTimer) fires `startAfter:2s` →
+        // `closeWithReason:@"handshake timeout"` — tighter than ngtcp2's
+        // 10 s transport timeout, so it is the effective deadline here.
+        q.wait_connected(Duration::from_secs(2))
             .map_err(|_| invalid("handshake failed"))?;
         let mut s = Session {
             q,
