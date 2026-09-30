@@ -897,6 +897,16 @@ pub fn key_len_for(method: &str) -> Option<usize> {
     }
 }
 
+/// The wire salt length — `dword_10055F540`, read into `crypto+27` by
+/// `sub_10017B274`. Identical to the key length for every method except
+/// `sodium-aes-256-gcm`, whose 32-byte key runs on a 16-byte salt.
+pub fn salt_len_for(method: &str) -> Option<usize> {
+    match method.to_ascii_lowercase().as_str() {
+        "sodium-aes-256-gcm" => Some(16),
+        _ => key_len_for(method),
+    }
+}
+
 /// Find a row by method id.
 pub fn row(id: u8) -> Option<&'static Row> {
     TABLE.iter().find(|(m, _, _)| *m == id)
@@ -2253,6 +2263,25 @@ mod tests {
     }
 
     // ---- Shadowsocks framing ---------------------------------------------
+
+    #[test]
+    fn salt_len_follows_dword_10055f540() {
+        // Only `sodium-aes-256-gcm` runs key and salt at different sizes.
+        assert_eq!(salt_len_for("sodium-aes-256-gcm"), Some(16));
+        assert_eq!(key_len_for("sodium-aes-256-gcm"), Some(32));
+        for (m, l) in [
+            ("aes-128-gcm", 16),
+            ("aes-192-gcm", 24),
+            ("aes-256-gcm", 32),
+            ("chacha20-ietf-poly1305", 32),
+            ("xchacha20-ietf-poly1305", 32),
+            ("aez-384", 48),
+            ("rabbit128-poly1305", 16),
+            ("deoxys-ii-256-128", 32),
+        ] {
+            assert_eq!(salt_len_for(m), Some(l), "{m}");
+        }
+    }
 
     #[test]
     fn evp_bytes_to_key_matches_its_definition() {

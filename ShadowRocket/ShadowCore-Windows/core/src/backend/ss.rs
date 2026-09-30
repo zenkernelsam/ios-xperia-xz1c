@@ -166,9 +166,9 @@ impl SsStream {
             srv,
             Params {
                 master,
-                method,
+                method: method.clone(),
                 key_len,
-                salt_len: key_len,
+                salt_len: cipher::salt_len_for(&method).unwrap_or(key_len),
                 cap: ss::MAX_CHUNK,
                 read_cap: ss::MAX_CHUNK,
                 subkey: Subkey::Ss,
@@ -401,7 +401,7 @@ impl Shadowsocks {
             master: self.master.clone(),
             method: self.method.clone(),
             key_len: self.key_len,
-            salt_len: self.key_len,
+            salt_len: cipher::salt_len_for(&self.method).unwrap_or(self.key_len),
             cap: ss::MAX_CHUNK,
             read_cap: ss::MAX_CHUNK,
             subkey: if self.s2022.is_some() {

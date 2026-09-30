@@ -1105,3 +1105,14 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
     `bswap32(v31)>>16`, silently truncating a >64KiB first write; our
     `emit_first` caps the first record at u16::MAX and spills the rest
     into normal records — interoperable superset, noted.
+- follow-up — `dword_10055F540`/`qword_10055F780` table dumps:
+  - `sub_10017B274` stores `dword_10055F540[method]` into `crypto+27` as the
+    session SALT length, separate from `crypto+28` keylen. The only
+    supported method where they differ is `sodium-aes-256-gcm`
+    (salt 16 / key 32); added `cipher::salt_len_for` and wired it into
+    `SsStream::open`/`Shadowsocks::params` — before, a 32-byte salt went
+    on the wire where the binary writes 16.
+  - `qword_10055F780[38..47]` nonce lens confirmed: xchacha 24,
+    sodium-aes 12, aegis-128l 16, aegis-256 32, aez 16, lea 12,
+    rabbit 8, deoxys 15 — all inside our Dispatch's set_iv ranges.
+  Tests: cipher::tests 37 passed / 0 failed / 3 ignored; backend::ss 37.
