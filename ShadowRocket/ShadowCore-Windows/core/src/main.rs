@@ -301,11 +301,26 @@ fn main() {
     }
 
     let mode = inbound::Mode::Mixed;
-    let listener = match TcpListener::bind(&cfg.listen) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("listen {}: {e}", cfg.listen);
-            return;
+    // `bindListeners`: a failed `bindSockets` arms the retry timer instead
+    // of dying — `increaseRetryDelay` walks 0→1→2→5→30s and the timer
+    // re-runs the bind forever.
+    let mut retry_delay = 0.0f64;
+    let listener = loop {
+        match TcpListener::bind(&cfg.listen) {
+            Ok(l) => break l,
+            Err(e) => {
+                eprintln!("listen {}: {e}", cfg.listen);
+                retry_delay = if retry_delay >= 5.0 {
+                    30.0
+                } else if retry_delay >= 2.0 {
+                    5.0
+                } else if retry_delay >= 1.0 {
+                    2.0
+                } else {
+                    1.0
+                };
+                std::thread::sleep(std::time::Duration::from_secs_f64(retry_delay));
+            }
         }
     };
     println!(
