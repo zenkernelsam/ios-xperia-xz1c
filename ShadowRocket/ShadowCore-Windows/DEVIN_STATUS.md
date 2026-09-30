@@ -1031,3 +1031,24 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
     ⊕ blk0)` (`sub_10010F80C`).
   Tests: cipher::tests 35 passed / 0 failed (incl. new BE-counter,
   xchacha-inner and stale-stamp assertions); backend:: 441 / 0 / 132 ign.
+- `ff2ae752` follow-up — `sub_100110978`/`sub_1000C1808`/`sub_10017AC88`/
+  `sub_10017B08C`/`sub_1002D9D78` disasm-level verification:
+  - The TCP response head's `0C1808` consume sizes are 1‖8‖a1[27]‖2 —
+    the len16 is the TRAILING u16 of the `key_len+11` plaintext
+    (`pt[keylen+9..keylen+11]`), not a fixed `[25..27]`; fixed for all
+    three methods (was only right for aes-128 before).
+  - `#BLACKSTONE` is matched against the last eleven bytes only; a
+    mid-string occurrence is literal password (`find` → `strip_suffix`).
+  - `+117` with no user psk (or method 35, which ignores user keys)
+    leaves `a1+118` calloc-zeroed — the head still carries a 16-byte
+    seed region, of zeros; `parse_password` now yields `Some([0;16])`.
+  - `+117` seed = `md5(user-b64-text)` confirmed via `sub_1002D9D78`;
+    the non-2022 `md5(pw‖"_onesocks")` formula and the 35B-prepended
+    EIH shape are non-chunked-cipher arms — out of scope for our AEAD
+    table (noted for completeness).
+  - `sub_10017B380` direction ctxs: UDP enc ECB ctx = serverPsk always,
+    dec ctx = userPsk under +116 — matches `UdpSession::seal/open`.
+  - `sub_10010FBF0` +115: session subkey = `cipher+32+keylen` (userPsk)
+    both directions under +116, else `cipher+32` — `Subkey::Ss2022` and
+    `UdpSession::enc_subkey` conform.
+  Tests: cipher::tests 36 passed / 0 failed; s2022 10/10.

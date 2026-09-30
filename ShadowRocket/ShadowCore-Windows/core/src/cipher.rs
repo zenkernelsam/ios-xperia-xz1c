@@ -1431,8 +1431,10 @@ pub mod ss2022 {
     pub fn parse_password(password: &str, key_len: usize, method: &str) -> Result<Keys, String> {
         let base = base_name(method)
             .ok_or_else(|| format!("{method:?} is not a shadowsocks-2022 method"))?;
-        let (pw, eih) = match password.find("#BLACKSTONE") {
-            Some(at) => (&password[..at], true),
+        // `sub_10017AC88` tests only the LAST eleven bytes for
+        // `#BLACKSTONE` — an occurrence mid-string is literal password.
+        let (pw, eih) = match password.strip_suffix("#BLACKSTONE") {
+            Some(head) => (head, true),
             None => (password, false),
         };
         let (psk_b64, user_b64) = match pw.find(':') {
@@ -1442,9 +1444,12 @@ pub mod ss2022 {
         let psk = crate::ssr::base64_decode(psk_b64)
             .filter(|k| k.len() == key_len)
             .ok_or_else(|| format!("2022 psk must be {key_len} base64-decoded bytes"))?;
-        // `*a1+112 != 35` — the chacha arm never takes a user key.
+        // `*a1+112 != 35` — the chacha arm never takes a user key, and
+        // `sub_10017B08C` derives the seed only inside the user-psk arm;
+        // `+117` without one leaves `a1+118` zeroed, so the head still
+        // carries a 16-byte seed region — of zeros.
         let (user_psk, eih_seed) = if base == "chacha20-ietf-poly1305" {
-            (None, None)
+            (None, eih.then_some([0u8; 16]))
         } else {
             match user_b64 {
                 Some(u) => {
@@ -1463,7 +1468,7 @@ pub mod ss2022 {
                     });
                     (Some(key), seed)
                 }
-                None => (None, None),
+                None => (None, eih.then_some([0u8; 16])),
             }
         };
         Ok(Keys {
@@ -1551,10 +1556,11 @@ pub mod ss2022 {
         head
     }
 
-    /// `sub_100110978`'s response-header read: after one record of
-    /// `key_len + 11` plaintext, the sequential field reads put the first
-    /// chunk's length at `pt[25..27]` (`1‖time8‖x16‖len16‖x16` for the
-    /// 32-byte methods, `1‖time8‖x16‖len16` for aes-128).
+    /// `sub_100110978`'s response-header read: the `key_len + 11`
+    /// plaintext is field-read `type1 ‖ time8 ‖ key_len bytes ‖ len16`
+    /// (the `0C1808` consume sizes are 1, 8, `a1[27]` = salt len and 2),
+    /// so the first chunk's length is the TRAILING u16, not a fixed
+    /// offset. The next record carries exactly `len` plaintext.
     pub fn response_head(pt: &[u8], key_len: usize) -> Result<u16, String> {
         if pt.len() != key_len + 11 {
             return Err(format!(
@@ -1563,7 +1569,7 @@ pub mod ss2022 {
                 key_len + 11
             ));
         }
-        Ok(u16::from_be_bytes([pt[25], pt[26]]))
+        Ok(u16::from_be_bytes([pt[key_len + 9], pt[key_len + 10]]))
     }
 
     /// `sub_100110228`'s `+115` first write — `salt ‖ EID? ‖ seal(hdr) ‖
@@ -2793,9 +2799,16 @@ mod tests {
             let expect = md5::Md5::digest(b64(&upsk).as_bytes());
             assert_eq!(k.eih_seed.as_ref().map(|s| &s[..]), Some(&expect[..]));
 
-            // No `#BLACKSTONE` without a user key to hang it on.
+            // `+117` without a user key still marks — `a1+118` stays
+            // calloc-zeroed, so the head carries a 16-byte zero seed.
             let k = parse_password(&format!("{}#BLACKSTONE", b64(&psk)), 32, AES256).unwrap();
-            assert!(k.eih_seed.is_none() && k.user_psk.is_none());
+            assert_eq!(k.user_psk, None);
+            assert_eq!(k.eih_seed, Some([0u8; 16]));
+
+            // Mid-string `#BLACKSTONE` is literal — only the last
+            // eleven bytes are the marker (`sub_10017AC88`).
+            let bad = format!("{}#BLACKSTONE{}", b64(&psk), b64(&upsk));
+            assert!(parse_password(&bad, 32, AES256).is_err());
         }
 
         #[test]
@@ -2837,6 +2850,21 @@ mod tests {
             assert_eq!(h.len(), 27);
             assert_eq!(&h[9..11], &5u16.to_be_bytes());
             assert_eq!(&h[11..], &[0x5au8; 16]);
+        }
+
+        #[test]
+        fn response_head_reads_the_trailing_u16() {
+            // `0C1808` consumes 1‖8‖saltlen‖2 — the len field sits at the
+            // tail of the `key_len + 11` plaintext (`sub_100110978`).
+            for key_len in [16usize, 32] {
+                let mut pt = vec![0u8; key_len + 11];
+                pt[0] = 1;
+                pt[1..9].copy_from_slice(&1_700_000_000u64.to_be_bytes());
+                pt[key_len + 9] = 0x12;
+                pt[key_len + 10] = 0x34;
+                assert_eq!(response_head(&pt, key_len).unwrap(), 0x1234);
+            }
+            assert!(response_head(&[0u8; 10], 16).is_err());
         }
 
         #[test]

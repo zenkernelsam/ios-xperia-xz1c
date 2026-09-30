@@ -1071,7 +1071,7 @@ fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
     if r.s2022_head {
         // `sub_100110978`'s `+115` arm: one non-length-framed record of
         // `key_len + 11` plaintext carries the response header; its
-        // `pt[25..27]` is the first chunk's declared length.
+        // trailing u16 is the first chunk's declared length.
         let span = r.params.key_len + 11 + opener.length_record_len() - 2;
         if r.wire.len() - r.wire_off < span {
             compact(r);
