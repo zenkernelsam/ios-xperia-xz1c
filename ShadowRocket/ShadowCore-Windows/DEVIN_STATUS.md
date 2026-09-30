@@ -1178,3 +1178,16 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
 - `sub_1000EACE0` = constant 16 (the AEAD tag length used by the write
   headroom math); `sub_10017B274` ctor caps `dword_10055F540` at 0x40 and
   generates the send salt at session-build time — both conform.
+- Read-side dispatchers closed: `sub_1001108A8` (chunked UDP read:
+  `len < 16+salt` drop → `salt` → `sub_10010FBF0(dir=0)` → `10F708`/
+  `10F1A8` open, failure drains the datagram) matches `decrypt_udp`;
+  `sub_10010EA00` (sodium UDP seal) and `sub_10010F918`'s method arms
+  dispatch exactly the AEAD set our `cipher.rs` TABLE covers
+  (ietf-chacha=35, orig-chacha=37, xchacha=38, sodium-aes-gcm=39,
+  aegis-128l/256=40/41, aez-384=42, lea-*-gcm=43-45, rabbit=46,
+  deoxys=47), nonce region `a1+173` advanced by `sub_10010E994`.
+- `-[DLWSSBackend backendReadData:state:]` decoded: states 0 data /
+  1 need-more-or-decrypt-fail / 2 parse-error / 4 upgrade-complete /
+  18 ws-closed; flag lanes 4=http-response, 8=TLS, 0x20=WS parse —
+  our transport-wrapped `RecordStream::read` models the same lanes;
+  UoT arm (`parseWithBytes:`+`backendReadNextDatagram`) matches `SsUoT`.
