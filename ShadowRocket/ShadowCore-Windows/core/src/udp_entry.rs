@@ -204,12 +204,12 @@ impl Entry {
         };
         match &self.dispatch {
             Some(dispatch) => {
-                let server = if d.vpn_pending() {
+                let bound = if d.vpn_pending() {
                     dispatch.bound(d.name.as_deref().unwrap_or("PROXY"), host, &rules)
                 } else {
                     None
                 };
-                rules.settle_server(d, server);
+                rules.settle_server_with_group(d, bound);
             }
             None => {
                 let bound = self.backend.is_some()

@@ -282,6 +282,22 @@ pub struct Server {
     /// when `supportsPlugin` holds, and `lookupHost:port:` rewrites that.
     #[serde(skip)]
     pub ptr_raw_host: Option<String>,
+    /// `DLWServer`'s `_fails` + `support` byte-4 0x10/0x20 marks — the
+    /// `supportsFallback`/`setFails:` feedback state. Shared across
+    /// clones so every flow that binds the same node row sees one
+    /// streak, the way the singleton `DLWServer` object behaves.
+    #[serde(skip)]
+    pub feedback: Arc<Mutex<ServerFeedback>>,
+}
+
+/// `-[DLWServer supportsFallback]`'s mutable pair under `_lock`.
+#[derive(Debug, Default)]
+pub struct ServerFeedback {
+    /// `_fails` — the failure streak, `setFails:0` on success.
+    pub fails: u32,
+    /// `support` byte 4 — bit 0x10 marks a granted absorb; 0x20 is the
+    /// sibling mark the grant clears (`(mark & 0x30)` is the gate).
+    pub mark: u8,
 }
 
 impl Server {
@@ -715,6 +731,7 @@ impl Default for Server {
             encryption: String::new(),
             ptr_host: None,
             ptr_raw_host: None,
+            feedback: Arc::new(Mutex::new(ServerFeedback::default())),
         }
     }
 }
@@ -795,6 +812,34 @@ impl Server {
     /// ungated (`flags & 0x200`).
     pub fn socket_fast_open(&self) -> bool {
         self.plugin != "shadow-tls" && self.supports_tfo()
+    }
+
+    /// `-[DLWServer fails]` — the failure-streak counter.
+    pub fn fails(&self) -> u32 {
+        self.feedback.lock().unwrap().fails
+    }
+
+    /// `-[DLWServer setFails:]` — `0` on every success arm
+    /// (`PolicyFeedback success`, handshake-complete, connect/read
+    /// callbacks); `+1` on a probe miss.
+    pub fn set_fails(&self, n: u32) {
+        self.feedback.lock().unwrap().fails = n;
+    }
+
+    /// `-[DLWServer supportsFallback]` (0x10006551c): under `_lock`,
+    /// `ok = (mark & 0x30)==0 || fails==0`; a granted absorb writes
+    /// `mark = (mark & 0xCF) | 0x10` and `fails` increments either way.
+    /// Net effect: the first failure after a success is always absorbed
+    /// (log-only in `PolicyFeedback fallback`); a second failure in the
+    /// same streak falls through to the group-rotation arm.
+    pub fn supports_fallback(&self) -> bool {
+        let mut fb = self.feedback.lock().unwrap();
+        let ok = (fb.mark & 0x30) == 0 || fb.fails == 0;
+        if ok {
+            fb.mark = (fb.mark & 0xCF) | 0x10;
+        }
+        fb.fails += 1;
+        ok
     }
 
     /// `-[DLWServer supportsUdpOnly]` (0x100065f08) — datagram-only
@@ -2439,21 +2484,28 @@ impl Dispatch {
     /// `serverWithName:group:` — the server a policy name binds. `PROXY`
     /// resolves the default policy through `proxyNameAtIndex` — a group
     /// name there is chased per flow with the destination host, so a
-    /// `load-balance`/`url-test` selection rotates live.
+    /// `load-balance`/`url-test` selection rotates live. The second
+    /// return is `lookupMatchedPolicy:group:`'s out-param — the last
+    /// group the chase went through — which `PolicyFeedback` needs to
+    /// rotate on failure.
     pub fn bound(
         &self,
         name: &str,
         host: Option<&str>,
         rules: &crate::rules::Rules,
-    ) -> Option<Server> {
+    ) -> Option<(Server, Option<String>)> {
         if name.eq_ignore_ascii_case("PROXY") {
-            let terminal = rules.resolve_policy_with_host(&self.default_policy, host).0;
-            if let Some(srv) = self.cfg.server_named(&terminal) {
-                return Some(srv.clone());
-            }
-            return Some(self.current.clone());
+            let (terminal, group) = rules.resolve_policy_with_host(&self.default_policy, host);
+            let srv = self
+                .cfg
+                .server_named(&terminal)
+                .cloned()
+                .unwrap_or_else(|| self.current.clone());
+            return Some((srv, group.map(|g| g.name.clone())));
         }
-        self.cfg.bound_server(name, &self.current)
+        self.cfg
+            .bound_server(name, &self.current)
+            .map(|s| (s, None))
     }
 
     /// The backend a bound server carries on. `current` returns the running
@@ -4906,24 +4958,24 @@ mod mux_dispatch_tests {
         let dispatch = Dispatch::new(Arc::new(cfg), current, Arc::clone(&default));
         let rules = crate::rules::load("FINAL,PROXY\n").unwrap();
         // The running node answers with the built backend itself.
-        let bound = dispatch.bound("PROXY", None, &rules).unwrap();
+        let bound = dispatch.bound("PROXY", None, &rules).unwrap().0;
         let picked = dispatch.backend_for(&bound, &rules).unwrap();
         assert!(Arc::ptr_eq(&picked, &default));
         // A named node builds its own backend — a socks5 one here — and a
         // dial through it lands at that node's relay (the CONNECT itself is
         // refused for the unresolvable target, but the request proves which
         // node was asked).
-        let bound = dispatch.bound("NODE-B", None, &rules).unwrap();
+        let bound = dispatch.bound("NODE-B", None, &rules).unwrap().0;
         let picked = dispatch.backend_for(&bound, &rules).unwrap();
         assert_eq!(picked.name(), "socks5");
         let _ = picked.dial("probe.test:443");
         assert_eq!(reached.join().unwrap(), ("probe.test".to_string(), 443));
         // Built once — the cache returns the same object.
-        let bound = dispatch.bound("NODE-B", None, &rules).unwrap();
+        let bound = dispatch.bound("NODE-B", None, &rules).unwrap().0;
         let again = dispatch.backend_for(&bound, &rules).unwrap();
         assert!(Arc::ptr_eq(&picked, &again));
         // A miss binds the running node, group names included.
-        let bound = dispatch.bound("GROUP-A", None, &rules).unwrap();
+        let bound = dispatch.bound("GROUP-A", None, &rules).unwrap().0;
         let picked = dispatch.backend_for(&bound, &rules).unwrap();
         assert!(Arc::ptr_eq(&picked, &default));
     }
@@ -4949,13 +5001,13 @@ mod mux_dispatch_tests {
         let rules =
             crate::rules::load("[Proxy Group]\nlb = load-balance, node-a, node-b\n").unwrap();
         // Distinct hosts rotate through the group's members.
-        let first = dispatch.bound("PROXY", Some("h1"), &rules).unwrap().title;
-        let second = dispatch.bound("PROXY", Some("h2"), &rules).unwrap().title;
+        let first = dispatch.bound("PROXY", Some("h1"), &rules).unwrap().0.title;
+        let second = dispatch.bound("PROXY", Some("h2"), &rules).unwrap().0.title;
         assert_eq!(first, "NODE-A");
         assert_eq!(second, "NODE-B");
         // A host that already bound stays bound (the LRU-sticky arm).
         assert_eq!(
-            dispatch.bound("PROXY", Some("h1"), &rules).unwrap().title,
+            dispatch.bound("PROXY", Some("h1"), &rules).unwrap().0.title,
             "NODE-A"
         );
     }

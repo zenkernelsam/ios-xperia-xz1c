@@ -229,6 +229,10 @@ pub struct Decision {
     /// The server `maybeVpnWithHost:` bound into the result
     /// (`_server` ivar) — the node this flow's backend is built from.
     pub server: Option<crate::backend::Server>,
+    /// `serverWithName:group:`'s out-param — the last group the bind
+    /// chased through (`DLWServerResult.group`); the pair `PolicyFeedback`
+    /// carries for `fallback`/`success` events.
+    pub group: Option<String>,
 }
 
 impl Decision {
@@ -242,6 +246,7 @@ impl Decision {
             url: None,
             result: None,
             server: None,
+            group: None,
         }
     }
 
@@ -2002,6 +2007,17 @@ impl PolicyGroup {
     }
 }
 
+/// `-[DLWPolicyFeedback fallback]`'s result — which arm ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackOutcome {
+    /// `supportsFallback` granted — the streak's first failure, log-only.
+    Absorbed,
+    /// The group's tester ring advanced to `item`.
+    Rotated { group: String, item: String },
+    /// No server to absorb and no group to rotate.
+    Idle,
+}
+
 /// `-[DLWGroupTesterResult scoreForOnce]` — the url-test score:
 /// `0.4·e^(tcp/−300)·100 + 0.4·e^(ttfb/−500)·100 + 0.2·e^(total/−800)·100`
 /// over milliseconds, a sub-1 ms leg pinned to its divisor constant,
@@ -2695,6 +2711,56 @@ impl Rules {
         (terminal, last_group)
     }
 
+    /// `-[DLWPolicyFeedback fallback]` (0x1000a1210) — a connection
+    /// failure event. With a bound `server` the node's own absorb gate
+    /// runs first: `supportsFallback` grants the streak's first failure
+    /// (log-only in the binary) and later ones fall through. The group
+    /// arm then advances the named group's tester ring —
+    /// `PolicyGroup next`/`fallbackWithGroup:` both land on
+    /// `-[DLWGroupTester _next]` = `lastPolicy = _lookupNextPolicy:
+    /// (lastPolicy)`, and `reloadRouting` is implicit since testers are
+    /// consulted per flow. The `DLWGroup` `nextServerId:`/useServer arm
+    /// switches the *running* server — no such surface exists here —
+    /// so only the tester-ring rotation is modeled.
+    pub fn policy_fallback(
+        &self,
+        server: Option<&crate::backend::Server>,
+        group_name: Option<&str>,
+    ) -> FeedbackOutcome {
+        if let Some(srv) = server {
+            if srv.supports_fallback() {
+                return FeedbackOutcome::Absorbed;
+            }
+        }
+        let Some(group) = group_name.and_then(|n| self.policy_groups.get(n)) else {
+            return FeedbackOutcome::Idle;
+        };
+        let mut testers = self.testers.lock().unwrap();
+        let tester = testers
+            .entry(group.name.clone())
+            .or_insert_with(|| GroupTester::new(group));
+        // `-[DLWGroupTester next]` skips while a probe round is live.
+        if tester.testing {
+            return FeedbackOutcome::Idle;
+        }
+        let current = tester.last_policy.clone().unwrap_or_default();
+        let next = tester.lookup_next_policy(group, &current);
+        tester.last_policy = next.clone();
+        match next {
+            Some(item) => FeedbackOutcome::Rotated {
+                group: group.name.clone(),
+                item,
+            },
+            None => FeedbackOutcome::Idle,
+        }
+    }
+
+    /// `-[DLWPolicyFeedback success]` — `setFails:0` on the bound node;
+    /// the binary also bumps `DLWNetworkUsage` (no such surface here).
+    pub fn policy_success(&self, server: &crate::backend::Server) {
+        server.set_fails(0);
+    }
+
     /// `resolvePtrWithDomain:` — the dial-path consult behind
     /// `[General] use-local-host-item-for-proxy`: the raw record `type`
     /// decides — `1` (a domain record) yields `queryValue`, `0` (an IP
@@ -3148,6 +3214,17 @@ impl Rules {
     /// a resolvable policy binds its server into the decision, and a name
     /// nothing claimed shadows the way `settle`'s flag arms do.
     pub fn settle_server(&self, d: &mut Decision, server: Option<crate::backend::Server>) {
+        self.settle_server_with_group(d, server.map(|s| (s, None)));
+    }
+
+    /// The `group` out-param arm of `settle_server` — `serverWithName:
+    /// group:` reports the group the bind chased through, the pair a
+    /// `PolicyFeedback` later carries.
+    pub fn settle_server_with_group(
+        &self,
+        d: &mut Decision,
+        bound: Option<(crate::backend::Server, Option<String>)>,
+    ) {
         if !d.vpn_pending() {
             return;
         }
@@ -3158,9 +3235,10 @@ impl Rules {
             d.flags |= F_TAILSCALE;
             return;
         }
-        match server {
-            Some(s) => {
+        match bound {
+            Some((s, group)) => {
                 d.server = Some(s);
+                d.group = group;
                 d.flags |= F_SERVER_BOUND;
             }
             None if d.name.as_deref().map_or(false, |n| n.starts_with("REJECT")) => {
@@ -5491,6 +5569,69 @@ mod tests {
         let mut d = rules.routing_rule_of_domain_ip_port(Some("a.test"), None, 443);
         rules.settle_server(&mut d, None);
         assert!(d.is_direct() && d.server.is_none());
+    }
+
+    /// `-[DLWServer supportsFallback]` + `PolicyFeedback fallback` — the
+    /// streak's first failure is absorbed (log-only in the binary), the
+    /// second rotates the producing group's tester ring, and a success
+    /// re-arms the absorb.
+    #[test]
+    fn policy_feedback_absorbs_once_then_rotates_the_group() {
+        let rules = load("[Proxy Group]\nfb = fallback, NODE-A, NODE-B\n\nFINAL,PROXY\n").unwrap();
+        let srv = crate::backend::Server {
+            title: "NODE-A".into(),
+            ..Default::default()
+        };
+        // The dial path resolved "fb" → NODE-A first, seeding the tester
+        // ring's `lastPolicy` — the failure feedback then starts there.
+        let (terminal, group) = rules.resolve_policy("fb");
+        assert_eq!(terminal, "NODE-A");
+        assert_eq!(group.map(|g| g.name.as_str()), Some("fb"));
+        // Fresh node: the first failure consult is absorbed, fails 0→1.
+        assert_eq!(
+            rules.policy_fallback(Some(&srv), Some("fb")),
+            FeedbackOutcome::Absorbed
+        );
+        assert_eq!(srv.fails(), 1);
+        // Marked node with a nonzero streak — the next failure rotates.
+        match rules.policy_fallback(Some(&srv), Some("fb")) {
+            FeedbackOutcome::Rotated { group, item } => {
+                assert_eq!((group.as_str(), item.as_str()), ("fb", "NODE-B"));
+            }
+            other => panic!("expected rotation, got {other:?}"),
+        }
+        // `success` re-arms: fails=0 → the next failure is absorbed again.
+        rules.policy_success(&srv);
+        assert_eq!(srv.fails(), 0);
+        assert!(matches!(
+            rules.policy_fallback(Some(&srv), Some("fb")),
+            FeedbackOutcome::Absorbed
+        ));
+        // No server — the group arm still rotates.
+        assert!(matches!(
+            rules.policy_fallback(None, Some("fb")),
+            FeedbackOutcome::Rotated { .. }
+        ));
+        // No group — nothing to rotate.
+        assert_eq!(
+            rules.policy_fallback(Some(&srv), None),
+            FeedbackOutcome::Idle
+        );
+    }
+
+    /// `settle_server_with_group` — the `serverWithName:group:` out-param
+    /// lands on the decision so the feedback pair survives to the dial.
+    #[test]
+    fn settle_server_with_group_keeps_the_producing_group() {
+        let rules = load("DOMAIN,a.test,NODE-B\nFINAL,PROXY\n").unwrap();
+        let srv = crate::backend::Server {
+            title: "NODE-B".into(),
+            ..Default::default()
+        };
+        let mut d = rules.routing_rule_of_domain_ip_port(Some("a.test"), None, 443);
+        rules.settle_server_with_group(&mut d, Some((srv, Some("fb".to_string()))));
+        assert_eq!(d.server.as_ref().map(|s| s.title.as_str()), Some("NODE-B"));
+        assert_eq!(d.group.as_deref(), Some("fb"));
     }
 
     /// `isTailscale` — value bit 34 and the chained result's answer both

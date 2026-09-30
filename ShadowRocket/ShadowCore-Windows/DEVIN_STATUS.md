@@ -1502,3 +1502,40 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   zero real side effects. The real UAC leg stays user-gated pending
   R012 release (per REVIEW_FEEDBACK: "R012 明确放行前，用户不要运行
   UAC 脚本").
+
+## Brook UDP reply has no stamp (4365b34f)
+- Follow-up to the `var7==8` (Brook) arm: `decryptData:` feeds the whole
+  plaintext to `readAddressWithBuffer:`, which parses the SOCKS addr at
+  offset 0 — and upstream `packetclient.go` confirms server replies are
+  `salt12|seal(addr|payload)` with no timestamp. `BrookUdpLayer::decrypt`
+  skipped 4 bytes, corrupting every real reply; fixed to parse at
+  offset 0. The old test only round-tripped `encrypt`'s own shape; it
+  now builds the reply explicitly and asserts a stamped plaintext is
+  rejected. `cargo test backend::brook` (llvm-mingw on PATH): 10 pass /
+  0 fail / 4 ignored.
+
+## Policy-feedback wiring: `supportsFallback` + group rotation (pending commit)
+- `-[DLWServer supportsFallback]` (0x10006551c): unfair lock; grants
+  only when support bits 0x10|0x20 are clear and `_fails==0`; sets 0x10
+  and `_fails++` on a grant. `-[DLWPolicyFeedback success]` =
+  `setFails:0` (re-arms). `fallback` first consults the bound server's
+  absorb gate, then rotates the producing group's tester ring
+  (`DLWGroupTester _next` → `_lookupNextPolicy:` removes lastPolicy and
+  answers items.first).
+- Model: `Server.feedback` (`Arc<Mutex<ServerFeedback>>` — fails streak
+  + one-shot flag, `#[serde(skip)]`), `supports_fallback()`/`set_fails()`
+  on Server; `FeedbackOutcome{Absorbed,Rotated{group,item},Idle}` and
+  `Rules::policy_fallback`/`policy_success`.
+- `serverWithName:group:` out-param carried end-to-end:
+  `Dispatch::bound` now returns `(Server, Option<String>)`; `Decision`
+  gains `group`; `Rules::settle_server_with_group` stores both (legacy
+  `settle_server` wraps `(s,None)`); `Pick::Proxy{backend,server,group}`;
+  `handle` wires `policy_success` after a good backend dial and
+  `policy_fallback` on dial failure, on the dns-direct→proxy retry's
+  own (server,group), and on relay/disconnect errors via the saved
+  feedback pair.
+- Fixed sites: tunnel.rs/udp_entry.rs `settle_server_with_group`,
+  moved-`consult` (`as_ref().filter`), `Pick::Proxy` test patterns.
+- Tests: `policy_feedback_absorbs_once_then_rotates_the_group`,
+  `settle_server_with_group_keeps_the_producing_group`. Full suite:
+  1450 pass / 0 fail / 156 ignored (baseline was 1447).

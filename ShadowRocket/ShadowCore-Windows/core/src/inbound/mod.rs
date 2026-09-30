@@ -233,6 +233,9 @@ fn handle(
     let mut carrier = Arc::clone(&backend);
     let mut was_direct = false;
     let mut final_rule = false;
+    // The `PolicyFeedback` pair — the bound node plus the group that
+    // produced it — reported on the dial's success/failure.
+    let mut feedback: Option<(crate::backend::Server, Option<String>)> = None;
     if let Some(consult) = &consult {
         match decide(&req.target, consult) {
             Pick::Reject { silent } => {
@@ -260,16 +263,39 @@ fn handle(
             }
             // A bound server overrides the carrier; an unbound or
             // unbuildable one leaves the configured backend in place.
-            Pick::Proxy { backend } => {
+            Pick::Proxy {
+                backend,
+                server,
+                group,
+            } => {
                 if let Some(b) = backend {
                     carrier = b;
                 }
+                feedback = server.map(|s| (s, group));
             }
         }
     }
     let remote = match carrier.dial(&req.target) {
-        Ok(remote) => Some(remote),
+        Ok(remote) => {
+            // `PolicyFeedback success` — the connect arm: `setFails:0`
+            // re-arms the streak's one-shot absorb.
+            if let (Some(c), Some((srv, _))) = (&consult, &feedback) {
+                c.rules.policy_success(srv);
+            }
+            Some(remote)
+        }
         Err(e) => {
+            // `-[DLWBackend fallback]` — the connect-failure arm: the
+            // streak's first failure is absorbed (log-only), later ones
+            // rotate the producing group's tester ring.
+            if let (Some(c), Some((srv, group))) = (&consult, &feedback) {
+                match c.rules.policy_fallback(Some(srv), group.as_deref()) {
+                    crate::rules::FeedbackOutcome::Rotated { group, item } => {
+                        eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}")
+                    }
+                    _ => {}
+                }
+            }
             // `switchToProxyWithHost:port:state:0` — a dial whose *lookup*
             // failed answers `dns-direct-fallback-proxy` by adopting the
             // FINAL rule: when that settles to a proxy the name rides the
@@ -280,6 +306,7 @@ fn handle(
             let (host, _) = split_target(&req.target);
             let target_is_name = host.parse::<std::net::IpAddr>().is_err();
             let fallback = consult
+                .as_ref()
                 .filter(|_| was_direct && target_is_name)
                 .filter(|c| c.rules.dns_direct_fallback_proxy)
                 .and_then(|c| {
@@ -304,21 +331,41 @@ fn handle(
                     bind(c.as_ref(), &mut f, Some(host));
                     f.is_vpn().then(|| {
                         // The FINAL policy's bound server carries the
-                        // retry, not the carrier that just failed.
-                        f.server
+                        // retry, not the carrier that just failed — and
+                        // its feedback pair, so the retry's own fate feeds
+                        // the same fallback consult.
+                        let be = f
+                            .server
                             .as_ref()
                             .zip(c.dispatch.as_ref())
                             .and_then(|(srv, dp)| dp.backend_for(srv, &c.rules))
-                            .unwrap_or_else(|| Arc::clone(&backend))
+                            .unwrap_or_else(|| Arc::clone(&backend));
+                        (be, f.server.clone(), f.group.clone())
                     })
                 });
+            let (fallback, f_server, f_group) = match fallback {
+                Some((b, s, g)) => (Some(b), s, g),
+                None => (None, None, None),
+            };
             match fallback {
                 Some(fallback_backend) => match fallback_backend.dial(&req.target) {
                     Ok(remote) => {
                         eprintln!("[shadowcore] resolve {host} failed and use proxy");
+                        if let (Some(c), Some(srv)) = (&consult, f_server.as_ref()) {
+                            c.rules.policy_success(srv);
+                        }
                         Some(remote)
                     }
                     Err(e) => {
+                        if let (Some(c), Some(srv)) = (&consult, f_server.as_ref()) {
+                            if let crate::rules::FeedbackOutcome::Rotated { group, item } =
+                                c.rules.policy_fallback(Some(srv), f_group.as_deref())
+                            {
+                                eprintln!(
+                                    "[shadowcore] policy feedback: group {group} rotates to {item}"
+                                );
+                            }
+                        }
                         req.refuse(&mut conn);
                         eprintln!(
                             "[shadowcore] dial {} via {} failed: {e}",
@@ -350,6 +397,15 @@ fn handle(
     }
     let client = conn.into_stream();
     if let Err(e) = relay(client, remote) {
+        // `tcpSocketDidDisconnect:withError:`/`didReadData:` — an
+        // errored relay feeds the same `fallback` consult.
+        if let (Some(c), Some((srv, group))) = (&consult, &feedback) {
+            if let crate::rules::FeedbackOutcome::Rotated { group, item } =
+                c.rules.policy_fallback(Some(srv), group.as_deref())
+            {
+                eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");
+            }
+        }
         eprintln!(
             "[shadowcore] {} cannot relay {}: {e}",
             backend.name(),
@@ -371,8 +427,14 @@ enum Pick {
         is_final: bool,
     },
     /// Everything else - the configured backend, or the one the bound
-    /// server built when a dispatch is wired.
-    Proxy { backend: Option<Arc<dyn Backend>> },
+    /// server built when a dispatch is wired. `server`/`group` are the
+    /// `PolicyFeedback` pair the dial lifecycle reports success/fallback
+    /// against.
+    Proxy {
+        backend: Option<Arc<dyn Backend>>,
+        server: Option<crate::backend::Server>,
+        group: Option<String>,
+    },
 }
 
 /// `maybeVpnWithHost:` against a consult — with a dispatch the policy's
@@ -383,12 +445,12 @@ fn bind(consult: &Consult, d: &mut crate::rules::Decision, host: Option<&str>) {
     let rules = &consult.rules;
     match &consult.dispatch {
         Some(dispatch) => {
-            let server = if d.vpn_pending() {
+            let bound = if d.vpn_pending() {
                 dispatch.bound(d.name.as_deref().unwrap_or("PROXY"), host, rules)
             } else {
                 None
             };
-            rules.settle_server(d, server);
+            rules.settle_server_with_group(d, bound);
         }
         None => {
             let bound = d
@@ -499,7 +561,11 @@ fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
         },
         _ => None,
     };
-    Pick::Proxy { backend }
+    Pick::Proxy {
+        backend,
+        server: d.server.clone(),
+        group: d.group.clone(),
+    }
 }
 
 /// `-[NSString isFakeIp]`'s parse: a v4 literal, or a v6 whose first eight
@@ -1972,6 +2038,7 @@ mod tests {
         let picked = match decide("probe.test:443", &consult) {
             Pick::Proxy {
                 backend: Some(backend),
+                ..
             } => backend,
             _ => panic!("expected a proxy pick with a bound backend"),
         };
@@ -1981,7 +2048,9 @@ mod tests {
         // A policy-group name misses `serversTable` and falls back to the
         // running node — the binary's own quirk.
         match decide("grouped.test:443", &consult) {
-            Pick::Proxy { backend: Some(b) } => {
+            Pick::Proxy {
+                backend: Some(b), ..
+            } => {
                 assert_eq!(b.name(), "direct", "group names fall back");
             }
             _ => panic!("expected a proxy pick"),
