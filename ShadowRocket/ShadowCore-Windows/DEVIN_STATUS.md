@@ -1623,3 +1623,21 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   `routingServerForHost`/`connectToTailscaleHost` → TAILSCALE decisions
   refuse by design (no vendored tailnet client in this tree) —
   documented divergence.
+- `DLWHTTPSession` recv dispatch: `grpc → parseGrpc`, `padding → parsePadding`,
+  else raw. `padding` = `server.padding` (cleared for TrustTunnel); `grpc` =
+  `obfs=="grpc" || pluginParam.mode=="grpc"`; TT sets `udpStreamId=-1`.
+  `maxReuseTimes = arc4random_uniform(16)+16` — our `16 + rand_u32()%16`.
+  `submitPayload` padding arm: only the **first 8** frames per stream
+  (ctx+30 count ≤7) wrap as `[u16BE plen][padlen][payload][padlen rand]`,
+  padlen = `arc4random_uniform(0x100)`; frame 9+ goes raw — symmetric with
+  `parsePadding`'s HIBYTE>8 passthrough quirk. grpc arm picks a 7/8/9-byte
+  prefix by len (<0x80→7, <0x4000→8, else 9). Both already modeled in
+  `backend/http2.rs` (ctx var3/var4/var7 fields) and `backend/http3.rs`
+  (GrpcRx). `-[DLWHTTPSession parseUdp:bytes:length:]` has NO selref — the
+  selector is never materialized → **dead code** (h1 never carries UDP);
+  its apparent +36 overread (`dataWithBytes:base+40 len:v12` where
+  v12=plen+36) is a real binary quirk but unreachable. `submitProxyPayload`
+  decodes the caller's `[u16BE authLen][authority][u16BE paLen][pa]` two-
+  segment buffer into nghttp2 CONNECT headers (:authority, accept-encoding
+  identity, user-agent `TrustTunnel/1.0`|browserUA, proxy-authorization,
+  optional `padding:` 16hex+~[16..31]) — our http2.rs CONNECT block matches.
