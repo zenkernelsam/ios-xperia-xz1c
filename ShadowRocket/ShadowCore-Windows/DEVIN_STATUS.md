@@ -1539,3 +1539,22 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
 - Tests: `policy_feedback_absorbs_once_then_rotates_the_group`,
   `settle_server_with_group_keeps_the_producing_group`. Full suite:
   1450 pass / 0 fail / 156 ignored (baseline was 1447).
+
+## Policy-feedback follow-up (6ef979a1)
+- Full `-[DLWPolicyFeedback fallback]` decode (0x1000a1210): absorbed arm
+  logs `server => X fails => N`; group arm fires `[DLWPolicyGroup next]`
+  only when `isFallback` — every other PolicyGroup kind falls through
+  to the `DLWGroup`/`fallbackWithGroup:` running-server switch (no
+  surface here). Fixed `policy_fallback` to gate rotation on
+  `is_fallback()`.
+- Disconnect classification (`TcpRelaySocket tcpSocketDidDisconnect:`
+  0x1000b7060, `ScriptStream closeRemoteSocket:` 0x10011e92c): socket
+  code==7 → `supportsMux` ⇒ `success`, else `backendHasFailed`
+  (`flags&1==0` = handshake never marked) ⇒ `fallback`, else
+  handshaked ⇒ `success`, else nothing; code==3 or `isDisconnected` ⇒
+  `fallback`; non-socket domains ⇒ `fallback`. Modeled: relay error ⇒
+  `Mux` socket-kind gets `policy_success`, others `policy_fallback`.
+- `supportsFallback` bit semantics verified byte-exact incl. the dead
+  0x20 half (no writer found in the corpus — likely a reserved pair).
+- `backendHandshake:` (0x10018448c): `success` fires only when the
+  handshake completes — our dial-Ok arm matches.
