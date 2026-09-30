@@ -230,6 +230,18 @@ impl PortFilter {
         self.allowed.insert(port);
     }
 
+    /// `setupOptions`' `UDPSocketAllowPorts` parse: `addIndexesInRange:` for
+    /// each `lo..=hi` pair, clamped to the u16 port space.
+    pub fn allow_ranges(&mut self, ranges: &[(u32, u32)]) {
+        for &(lo, hi) in ranges {
+            let lo = lo.min(u16::MAX as u32) as u16;
+            let hi = hi.min(u16::MAX as u32) as u16;
+            for port in lo..=hi {
+                self.allowed.insert(port);
+            }
+        }
+    }
+
     pub fn allows(&self, port: u16) -> bool {
         self.allowed.is_empty() || self.allowed.contains(&port)
     }
@@ -1146,6 +1158,31 @@ mod tests {
             other => panic!("expected a refusal, got {other:?}"),
         }
         assert_eq!(rejects.len(), 0);
+    }
+
+    /// `UDPSocketAllowPorts` — the `a-b` ranges land as a set at `setupOptions`,
+    /// and `handlePacket:` rejects anything outside it.
+    #[test]
+    fn allow_ranges_gate_the_demux() {
+        let mut pool = pool();
+        let mut filter = PortFilter::open();
+        filter.allow_ranges(&[(53, 53), (1000, 2000)]);
+        let mut rejects = RejectCache::new(60);
+
+        let bytes = packet(Ipv4Addr::new(1, 1, 1, 1), 1500, 40000, b"query");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
+            Action::Send(_) => {}
+            other => panic!("1500 is inside 1000-2000, got {other:?}"),
+        }
+        let bytes = packet(Ipv4Addr::new(1, 1, 1, 1), 443, 40000, b"query");
+        let d = udp_packet::parse(&bytes).expect("parse");
+        match decide(&d, &bytes, &mut pool, &filter, &mut rejects, 53, &gates()) {
+            Action::Reject { reason, .. } => {
+                assert!(reason.contains("not allowed"), "got: {reason}")
+            }
+            other => panic!("443 is outside the allow set, got {other:?}"),
+        }
     }
 
     /// A real destination becomes a flow to that address, with no name to resolve.

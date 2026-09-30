@@ -1578,7 +1578,7 @@ fn split_list(val: &str) -> Vec<String> {
 /// `parseGeneral`'s `udp-whitelist` loop: comma-separated items, each a bare
 /// `intValue` or a `first-last` range — `addIndexesInRange` when `last >
 /// first`, `addIndex` when equal, nothing when `last < first`.
-fn parse_udp_whitelist(spec: &str) -> Vec<(u32, u32)> {
+pub(crate) fn parse_udp_whitelist(spec: &str) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     for item in spec.split(',') {
         if item.contains('-') {

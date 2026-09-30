@@ -869,10 +869,12 @@ fn install_dns<D: tun::TunDevice>(
             tunnel.intercept_udp(upstream, DNS_PORT, gates, Some(Arc::clone(pool)), Some(key));
             let (base, prefix_len) = {
                 let mut entry = tunnel.udp().expect("just installed").lock().expect("lock");
-                // `setupOptions` — the app-group integers land after the entry
-                // exists: `UDPSocketMaxClients` and `UDPSocketActiveTimeout`.
+                // `setupOptions` — the app-group values land after the entry
+                // exists: `UDPSocketMaxClients`, `UDPSocketActiveTimeout` and
+                // the `UDPSocketAllowPorts` set `handlePacket:` gates on.
                 entry.set_max_clients(tun.udp_max_clients as usize);
                 entry.set_udp_timeout(tun.udp_timeout);
+                entry.filter_mut().allow_ranges(&tun.udp_allow_ports);
                 let pool = entry.pool();
                 (pool.base(), pool.prefix_len())
             };
@@ -938,6 +940,7 @@ mod dns_wiring {
             udp_relay: false,
             udp_max_clients: 0,
             udp_timeout: 0,
+            udp_allow_ports: Vec::new(),
             tcp_max_read_length: 0,
             hijack_dns: udp::HijackDns::default(),
         };

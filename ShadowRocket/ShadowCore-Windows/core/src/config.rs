@@ -92,6 +92,13 @@ pub struct TunConfig {
     /// value clamps at three seconds.
     #[serde(default)]
     pub udp_timeout: u64,
+    /// `group.com.liguangming.UDPSocketAllowPorts` — the app-group allow
+    /// ranges `setupOptions` parses into `_allowPorts` (`"53,1000-2000"`,
+    /// same `a-b`/`a` grammar as `udp-whitelist`). `handlePacket:` rejects a
+    /// datagram whose destination port is outside a nonempty set, before the
+    /// rule manager's own `allowUdpPort:` pass.
+    #[serde(default)]
+    pub udp_allow_ports: Vec<(u32, u32)>,
     /// `group.com.liguangming.TcpMaxReadLength.v2` — the app-group per-read
     /// cap `-[DLWTcpTunnel maxReadLength]` hands every backend-socket read;
     /// unset reads 0, which is unbounded.
@@ -529,6 +536,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     udp_relay: false,
                     udp_max_clients: 0,
                     udp_timeout: 0,
+                    udp_allow_ports: Vec::new(),
                     tcp_max_read_length: 0,
                     hijack_dns: crate::udp::HijackDns::default(),
                 });
@@ -640,6 +648,15 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
                     .tun
                     .ok_or_else(|| "udp_timeout needs a tun= line first".to_string())?;
                 tun.udp_timeout = v.trim().parse().unwrap_or(0);
+                cfg.tun = Some(tun);
+            }
+            // `udp-allow-ports` — the `UDPSocketAllowPorts` app-group string;
+            // `setupOptions` clears `_allowPorts` then re-adds each item.
+            "udp_allow_ports" => {
+                let mut tun = cfg
+                    .tun
+                    .ok_or_else(|| "udp_allow_ports needs a tun= line first".to_string())?;
+                tun.udp_allow_ports = crate::rules::parse_udp_whitelist(v);
                 cfg.tun = Some(tun);
             }
             // `tcp-max-read-length` — the `TcpMaxReadLength.v2` app-group
@@ -1870,6 +1887,26 @@ mod tests {
             .expect("refused");
         assert!(e.contains("tun_dns"), "got: {e}");
         assert!(parse("tun_dns=1.1.1.1:53\n").is_err());
+    }
+
+    #[test]
+    fn udp_allow_ports_parses_the_setupoptions_grammar() {
+        // `setupOptions` `_allowPorts`: comma items, `a-b` adds the inclusive
+        // range when `b > a`, `a-a` adds the index, `b < a` drops, bare
+        // `intValue` adds one.
+        let c = parse("tun=10.9.0.2/24\nudp_allow_ports=53, 1000-2000,900-800,443\n").unwrap();
+        assert_eq!(
+            c.tun.expect("tun").udp_allow_ports,
+            vec![(53, 53), (1000, 2000), (443, 443)]
+        );
+        // Unset reads as the empty set — `handlePacket:` gates nothing.
+        assert!(parse("tun=10.9.0.2/24\n")
+            .unwrap()
+            .tun
+            .expect("tun")
+            .udp_allow_ports
+            .is_empty());
+        assert!(parse("udp_allow_ports=53\n").is_err());
     }
 
     #[test]
