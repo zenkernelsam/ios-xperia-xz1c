@@ -1152,3 +1152,12 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   `tcp_verify_sha1_dials` — backend::ss filter 38 pass / 0 fail / 13
   ignored; full `cargo test backend::` **442 pass / 0 fail / 132 ignored**
   exit 0.
+- `sub_100110228` full re-decode of the `+115` first-write arm: head.len16
+  = the TOTAL plaintext truncated to u16 and the payload seals as ONE
+  record (no 0x3FFF chunking — that loop only runs for `v6!=0` later
+  writes and the classic first-write). `first_write`/`emit_first` conform;
+  over-u16 input is capped so the stream stays decodable where the binary
+  would emit a broken length. Boundary test
+  `the_first_write_bounds_the_2022_record_at_u16` covers u16::MAX+5,
+  empty, and the classic salt-only arm — 1/1 pass; focused suite remains
+  442 green.

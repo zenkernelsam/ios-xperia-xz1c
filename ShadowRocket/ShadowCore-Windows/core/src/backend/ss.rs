@@ -1678,6 +1678,58 @@ mod tests {
         assert_eq!(head, [3]);
     }
 
+    /// `sub_100110228`'s `+115` arm seals the whole first payload as ONE
+    /// record whose length truncates into the head's u16; our writer caps
+    /// at u16::MAX so the stream stays decodable and the tail flows on as
+    /// ordinary records. The classic arm emits the bare salt.
+    #[test]
+    fn the_first_write_bounds_the_2022_record_at_u16() {
+        let psk = [9u8; 32];
+        let keys = Arc::new(cipher::ss2022::parse_password(
+            &crate::ssr::base64_encode(&psk),
+            32,
+            "2022-blake3-aes-256-gcm",
+        ));
+        let salt = vec![0x5Au8; 32];
+        let subkey = cipher::ss2022::session_subkey(&keys.psk, &salt, 32);
+        let side = |s2022: Option<Arc<cipher::ss2022::Keys>>| WriteSide {
+            sealer: ss::Sealer::with_cap(
+                Dispatch::by_name("2022-blake3-aes-256-gcm", &subkey).unwrap(),
+                salt.clone(),
+                ss::MAX_CHUNK,
+            ),
+            salt_sent: false,
+            s2022,
+            out: Vec::new(),
+            out_off: 0,
+            eof_sent: false,
+        };
+
+        // Over the boundary: the head declares 65535 and the rest is the
+        // caller's ordinary records.
+        let mut w = side(Some(keys));
+        let consumed =
+            emit_first(&mut w, &vec![7u8; u16::MAX as usize + 5]).unwrap();
+        assert_eq!(consumed, u16::MAX as usize);
+        assert!(w.salt_sent);
+        // salt32 ‖ seal(hdr 11B) ‖ seal(65535B)
+        assert_eq!(w.out.len(), 32 + 27 + 65551);
+
+        // Empty still emits `salt ‖ seal(hdr len16=0) ‖ seal(∅)`.
+        let mut w = side(Some(Arc::new(cipher::ss2022::parse_password(
+            &crate::ssr::base64_encode(&[9u8; 32]),
+            32,
+            "2022-blake3-aes-256-gcm",
+        ))));
+        assert_eq!(emit_first(&mut w, &[]).unwrap(), 0);
+        assert_eq!(w.out.len(), 32 + 27 + 16);
+
+        // No `+115` keys — the classic arm is the bare salt, nothing read.
+        let mut w = side(None);
+        assert_eq!(emit_first(&mut w, b"anything").unwrap(), 0);
+        assert_eq!(w.out.len(), 32);
+    }
+
     /// The obfs table from `backendConnectWithHost`: the recognized names
     /// build, anything else is a configuration error. The TLS names also
     /// build without `cert` — PacketTunnel verifies against public roots.
