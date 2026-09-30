@@ -1536,12 +1536,15 @@ pub mod ss2022 {
     }
 
     /// The TCP write header's plaintext — `sub_100110228`'s `+115` arm:
-    /// `[0][u64be time][u16be padlen=0][+117: seed16]`, 11 or 27 bytes.
-    pub fn request_head(eih_seed: Option<&[u8; 16]>, unix_time: u64) -> Vec<u8> {
+    /// `[0][u64be time][u16be first-payload-len][+117: seed16]`, 11 or 27
+    /// bytes. `v31` — the length this write seals as the first record —
+    /// goes at offset 9, so the peer's `sub_100110978` learns the first
+    /// chunk's size from the header itself.
+    pub fn request_head(eih_seed: Option<&[u8; 16]>, unix_time: u64, payload_len: u16) -> Vec<u8> {
         let mut head = Vec::with_capacity(27);
         head.push(0);
         head.extend_from_slice(&unix_time.to_be_bytes());
-        head.extend_from_slice(&0u16.to_be_bytes());
+        head.extend_from_slice(&payload_len.to_be_bytes());
         if let Some(seed) = eih_seed {
             head.extend_from_slice(seed);
         }
@@ -1563,30 +1566,29 @@ pub mod ss2022 {
         Ok(u16::from_be_bytes([pt[25], pt[26]]))
     }
 
-    /// The whole first-write preamble after the salt: `+116`'s EID block
-    /// then the sealed request header. Returns `EID ‖ seal(head)` — the
-    /// caller emits the salt first, then this, then length-framed chunks.
-    pub fn write_preamble(
+    /// `sub_100110228`'s `+115` first write — `salt ‖ EID? ‖ seal(hdr) ‖
+    /// seal(first-payload)`. The header's len16 covers the first payload,
+    /// which rides as a single non-length-framed record; only later
+    /// writes are `[enc(len16)‖enc(payload)]` chunks (`v6 != 0` arm).
+    /// Returns `EID ‖ seal(hdr) ‖ seal(pt)` — the salt is the caller's.
+    pub fn first_write(
         sealer: &mut super::ss::Sealer,
         keys: &Keys,
+        pt: &[u8],
         unix_time: u64,
     ) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
+        if pt.len() > u16::MAX as usize {
+            return Err(format!("2022 first record of {} bytes exceeds u16", pt.len()));
+        }
+        let mut out = Vec::with_capacity(16 + 27 + pt.len() + 48);
         if let Some(user) = &keys.user_psk {
-            let ikey = identity_subkey(&keys.psk, sealer.salt(), ikey_len(keys));
+            let ikey = identity_subkey(&keys.psk, sealer.salt(), keys.psk.len());
             out.extend_from_slice(&eid_tcp(&ikey, user)?);
         }
-        out.extend_from_slice(
-            &sealer
-                .seal_raw(&request_head(keys.eih_seed.as_ref(), unix_time))?,
-        );
+        let head = request_head(keys.eih_seed.as_ref(), unix_time, pt.len() as u16);
+        out.extend_from_slice(&sealer.seal_raw(&head)?);
+        out.extend_from_slice(&sealer.seal_raw(pt)?);
         Ok(out)
-    }
-
-    /// The EID AES key size: the method key length (`sub_1001100FC` uses
-    /// the identity subkey at full length).
-    fn ikey_len(keys: &Keys) -> usize {
-        keys.psk.len()
     }
 
     /// UDP session — `sub_10017B380` + `sub_10010F918`'s write half and
@@ -1661,16 +1663,16 @@ pub mod ss2022 {
         /// `sub_10010F918` — seal `pt` (the caller's `addr‖payload`) into
         /// one datagram.
         pub fn seal(&mut self, pt: &[u8], unix_time: u64) -> Result<Vec<u8>, String> {
-            let mut head = request_head(self.eih_seed.as_ref(), unix_time);
+            let mut head = request_head(self.eih_seed.as_ref(), unix_time, 0);
             head.extend_from_slice(pt);
             if self.chacha {
                 return self.seal_chacha(&head);
             }
-            // block0 = salt8 ‖ counter8 — the counter is the session's,
-            // advanced little-endian per `sub_10010E994`.
+            // block0 = salt8 ‖ counter8 — `a1[20]` goes out big-endian via
+            // `bswap64` (`sub_10010F918`), the pre-increment value.
             let mut block0 = [0u8; 16];
             block0[..8].copy_from_slice(&self.salt8);
-            block0[8..].copy_from_slice(&self.counter.to_le_bytes());
+            block0[8..].copy_from_slice(&self.counter.to_be_bytes());
             self.counter = self.counter.wrapping_add(1);
             let iv = block0[4..16].to_vec();
             let mut out = Vec::with_capacity(16 + 16 + head.len() + 16);
@@ -1698,13 +1700,19 @@ pub mod ss2022 {
 
         /// `sub_100110608` — open one datagram, returning the payload
         /// (the `addr‖data` block the caller strips itself), or `None`
-        /// for a bad tag — the binary's drop.
-        pub fn open(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        /// for a bad tag — the binary's drop. `unix_time` is the wall
+        /// clock for the binary's ±31-second freshness window.
+        pub fn open(
+            &mut self,
+            packet: &[u8],
+            unix_time: u64,
+        ) -> Result<Option<Vec<u8>>, String> {
             if self.chacha {
-                return self.open_chacha(packet);
+                return self.open_chacha(packet, unix_time);
             }
-            let tag = 16;
-            if packet.len() < 16 + tag {
+            // `v13 < v12 + v14`: the minimum wire shape is the 19-byte
+            // response head plus block0 and the tag.
+            if packet.len() < 16 + 19 + 16 {
                 return Ok(None);
             }
             let mut block0 = [0u8; 16];
@@ -1728,15 +1736,7 @@ pub mod ss2022 {
                 Some(p) => p,
                 None => return Ok(None),
             };
-            // `[1][time8][echo8][padlen16][pad][payload]` — `v12 = 19`.
-            if pt.len() < 19 || pt[0] != 1 {
-                return Ok(None);
-            }
-            let pad = u16::from_be_bytes([pt[17], pt[18]]) as usize;
-            if pt.len() < 19 + pad {
-                return Ok(None);
-            }
-            Ok(Some(pt[19 + pad..].to_vec()))
+            response_payload(&pt, 0, unix_time)
         }
 
         /// The blake3 subkey feeding the write direction's AEAD.
@@ -1752,51 +1752,80 @@ pub mod ss2022 {
             )
         }
 
-        /// Method 35 write: `[pad24][AEAD_ietf{head}‖tag]` — pad =
-        /// `xof(keyed(psk))[8+24n..+24]`, nonce = pad[0..12].
+        /// Method 35 write — `sub_10010F918`'s chacha arm: the wire is
+        /// `xof24 ‖ XChaCha20-Poly1305(subkey, nonce=xof24){inner}` where
+        /// `inner = salt8 ‖ counter_be8 ‖ hdr ‖ payload` — the salt and
+        /// counter ride *inside* the sealed region (`v4 = 24`). The pad is
+        /// `xof(keyed(psk))[8+24n..+24]` and doubles as the nonce —
+        /// `sub_1000049B8` is the `case '&'` xchacha primitive.
         fn seal_chacha(&mut self, head: &[u8]) -> Result<Vec<u8>, String> {
             let h = self.chacha_xof.as_ref().expect("chacha xof");
             let mut pad = [0u8; 24];
             let mut r = h.finalize_xof();
             r.set_position(8 + self.counter * 24);
             r.fill(&mut pad);
+            let mut inner = Vec::with_capacity(16 + head.len());
+            inner.extend_from_slice(&self.salt8);
+            inner.extend_from_slice(&self.counter.to_be_bytes());
             self.counter = self.counter.wrapping_add(1);
+            inner.extend_from_slice(head);
             let sub = session_subkey(&self.psk, &self.salt8, self.key_len);
-            let mut d = Dispatch::by_name(self.base, &sub)?;
-            d.set_iv(&pad[..12])?;
-            let mut out = Vec::with_capacity(24 + head.len() + 16);
+            let mut d = Dispatch::by_name("xchacha20-ietf-poly1305", &sub)?;
+            d.set_iv(&pad[..])?;
+            let mut out = Vec::with_capacity(24 + inner.len() + 16);
             out.extend_from_slice(&pad);
-            out.extend_from_slice(&d.seal(head)?);
+            out.extend_from_slice(&d.seal(&inner)?);
             Ok(out)
         }
 
-        /// Method 35 read: skip the 24-byte pad, open, then the plaintext
-        /// carries its own 16-byte prefix before `[1|time|echo|padlen]`.
-        fn open_chacha(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, String> {
-            if packet.len() < 24 + 16 + 16 {
+        /// Method 35 read — `sub_100110608`'s `v9 == 3` arm: the 24-byte
+        /// pad is the xchacha nonce; the opened plaintext leads with its
+        /// own `salt8‖counter8` (`v11 = 16`) before the response fields.
+        fn open_chacha(
+            &mut self,
+            packet: &[u8],
+            unix_time: u64,
+        ) -> Result<Option<Vec<u8>>, String> {
+            if packet.len() < 24 + 16 + 19 + 16 {
                 return Ok(None);
             }
             let pad = &packet[..24];
             if self.dec_dispatch.is_none() {
                 let sub = session_subkey(&self.psk, &self.salt8, self.key_len);
-                self.dec_dispatch = Some(Dispatch::by_name(self.base, &sub)?);
+                self.dec_dispatch =
+                    Some(Dispatch::by_name("xchacha20-ietf-poly1305", &sub)?);
             }
             let d = self.dec_dispatch.as_mut().expect("dec dispatch");
-            d.set_iv(&pad[..12])?;
+            d.set_iv(pad)?;
             let pt = match d.open(&packet[24..])? {
                 Some(p) => p,
                 None => return Ok(None),
             };
-            // `v11 = 16`: `[x16][1][time8][echo8][padlen16][pad][payload]`.
-            if pt.len() < 16 + 19 || pt[16] != 1 {
-                return Ok(None);
-            }
-            let pad_len = u16::from_be_bytes([pt[33], pt[34]]) as usize;
-            if pt.len() < 35 + pad_len {
-                return Ok(None);
-            }
-            Ok(Some(pt[35 + pad_len..].to_vec()))
+            response_payload(&pt, 16, unix_time)
         }
+    }
+
+    /// `sub_100110608`'s `LABEL_22` — the response fields after the opened
+    /// plaintext's `shift`-byte prefix (`v11`: 0 for AES, 16 for method
+    /// 35): `[type=1][time8][echo8][padlen16][pad][payload]`, the time
+    /// accepted only inside ±31 s (`v25 >= 0x1F` is error code 2).
+    fn response_payload(
+        pt: &[u8],
+        shift: usize,
+        unix_time: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if pt.len() < shift + 19 || pt[shift] != 1 {
+            return Ok(None);
+        }
+        let stamp = u64::from_be_bytes(pt[shift + 1..shift + 9].try_into().expect("8 bytes"));
+        if stamp.abs_diff(unix_time) >= 0x1F {
+            return Ok(None);
+        }
+        let pad = u16::from_be_bytes([pt[shift + 17], pt[shift + 18]]) as usize;
+        if pt.len() < shift + 19 + pad {
+            return Ok(None);
+        }
+        Ok(Some(pt[shift + 19 + pad..].to_vec()))
     }
 }
 
@@ -2799,13 +2828,14 @@ mod tests {
 
         #[test]
         fn request_head_layout() {
-            let h = request_head(None, 0x1122334455667788);
+            let h = request_head(None, 0x1122334455667788, 0x3456);
             assert_eq!(h.len(), 11);
             assert_eq!(h[0], 0);
             assert_eq!(&h[1..9], &0x1122334455667788u64.to_be_bytes());
-            assert_eq!(&h[9..11], &[0, 0]);
-            let h = request_head(Some(&[0x5au8; 16]), 1);
+            assert_eq!(&h[9..11], &0x3456u16.to_be_bytes());
+            let h = request_head(Some(&[0x5au8; 16]), 1, 5);
             assert_eq!(h.len(), 27);
+            assert_eq!(&h[9..11], &5u16.to_be_bytes());
             assert_eq!(&h[11..], &[0x5au8; 16]);
         }
 
@@ -2825,7 +2855,7 @@ mod tests {
             block0.copy_from_slice(&wire[..16]);
             ecb_block(&psk, &mut block0, true).unwrap();
             assert_eq!(&block0[..8], &[9u8; 8]);
-            assert_eq!(u64::from_le_bytes(block0[8..].try_into().unwrap()), 0);
+            assert_eq!(u64::from_be_bytes(block0[8..].try_into().unwrap()), 0);
             let sub = session_subkey(&psk, &block0[..8], 32);
             let mut srv = Dispatch::by_name("aes-256-gcm", &sub).unwrap();
             srv.set_iv(&block0[4..16]).unwrap();
@@ -2852,8 +2882,10 @@ mod tests {
             ecb_block(&psk, &mut mask, false).unwrap();
             resp[..16].copy_from_slice(&mask);
 
-            let plain = cli.open(&resp).unwrap().expect("open");
+            let plain = cli.open(&resp, 1_700_000_010).unwrap().expect("open");
             assert_eq!(&plain, b"\x03\x0bexample.com\x00\x50world");
+            // The ±31 s window (`v25 >= 0x1F`) drops a stale stamp.
+            assert!(cli.open(&resp, 1_700_000_001 + 31).unwrap().is_none());
         }
 
         #[test]
@@ -2897,6 +2929,18 @@ mod tests {
             r.fill(&mut pad);
             assert_eq!(&wire[..24], &pad[..]);
             assert_ne!(&wire[..8], &expect_salt[..]); // pad, not the session salt
+            // `sub_1000049B8` = xchacha20-poly1305, nonce = the wire pad;
+            // the sealed inner leads with `salt8‖counter_be8`.
+            let sub = session_subkey(&psk, &expect_salt, 32);
+            let mut d = Dispatch::by_name("xchacha20-ietf-poly1305", &sub).unwrap();
+            d.set_iv(&pad).unwrap();
+            let pt = d.open(&wire[24..]).unwrap().expect("tag");
+            assert_eq!(&pt[..8], &expect_salt);
+            assert_eq!(&pt[8..16], &0u64.to_be_bytes());
+            assert_eq!(pt[16], 0);
+            assert_eq!(&pt[17..25], &1_700_000_000u64.to_be_bytes());
+            assert_eq!(&pt[25..27], &[0, 0]);
+            assert_eq!(&pt[27..], b"ping");
         }
     }
 }

@@ -63,7 +63,7 @@ pub(crate) struct Params {
     pub subkey: Subkey,
     /// `sub_10017AC88`'s `+115` key state — `Some` for the three
     /// `2022-blake3-*` methods: user psk (`+116`) and EIH seed (`+117`).
-    /// The write preamble and the read-side response header hang off it.
+    /// The lazy first write and the read-side response header hang off it.
     pub s2022: Option<Arc<cipher::ss2022::Keys>>,
 }
 
@@ -85,15 +85,37 @@ impl Params {
     }
 }
 
+/// `sub_100110228`'s first write (`v6 == 0`). Classic methods emit the
+/// bare salt; a `+115` session then writes `+116`'s EID, the sealed
+/// `[0‖time‖len16‖+117:seed]` head and the first payload as ONE record —
+/// the head's len16 tells the peer its size, so no length record
+/// precedes it. Returns the plaintext bytes consumed by that record
+/// (zero for classic methods, where the caller frames it itself).
+fn emit_first(w: &mut WriteSide, pt: &[u8]) -> io::Result<usize> {
+    let salt = w.sealer.salt().to_vec();
+    w.out.extend_from_slice(&salt);
+    w.salt_sent = true;
+    let Some(keys) = w.s2022.clone() else {
+        return Ok(0);
+    };
+    let n = pt.len().min(u16::MAX as usize);
+    w.out.extend_from_slice(
+        &cipher::ss2022::first_write(&mut w.sealer, &keys, &pt[..n], unix_secs())
+            .map_err(invalid)?,
+    );
+    Ok(n)
+}
+
 /// The write direction: a sealer, whether its salt has gone out, and the
 /// ciphertext that has not reached the socket yet.
 struct WriteSide {
     sealer: ss::Sealer,
     salt_sent: bool,
-    /// `sub_100110228`'s `+115` first-write preamble: `+116`'s EID block
-    /// and the sealed `[0‖time‖padlen‖+117:seed]` header. Emitted right
-    /// after the salt, before the first length-framed record.
-    preamble: Option<Vec<u8>>,
+    /// `sub_100110228`'s `+115` key state: the first write goes out as
+    /// `salt ‖ +116's EID ‖ seal(0‖time‖len16‖+117:seed) ‖ seal(pt)` —
+    /// the head's len16 *is* the first payload's length, so the preamble
+    /// cannot be precomputed and the keys ride until `salt_sent`.
+    s2022: Option<Arc<cipher::ss2022::Keys>>,
     out: Vec<u8>,
     out_off: usize,
     /// Set once the zero-length eof record has been sealed into `out`, so a
@@ -175,25 +197,20 @@ impl SsStream {
         let mut salt = vec![0u8; params.salt_len];
         getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
         let subkey = params.subkey(&salt).map_err(invalid)?;
-        let mut sealer = ss::Sealer::with_cap(
+        let sealer = ss::Sealer::with_cap(
             Dispatch::by_name(&params.method, &subkey).map_err(invalid)?,
             salt,
             params.cap,
         );
-        let preamble = match &params.s2022 {
-            Some(keys) => Some(
-                cipher::ss2022::write_preamble(&mut sealer, keys, unix_secs()).map_err(invalid)?,
-            ),
-            None => None,
-        };
         let s2022_head = params.s2022.is_some();
+        let s2022 = params.s2022.clone();
 
         Ok(SsStream {
             tcp,
             w: Arc::new(Mutex::new(WriteSide {
                 sealer,
                 salt_sent: false,
-                preamble,
+                s2022,
                 out: Vec::new(),
                 out_off: 0,
                 eof_sent: false,
@@ -225,22 +242,23 @@ impl SsStream {
     /// stays queued for `wants_write` to flush, exactly as `backendWriteData`
     /// leaves output buffered for the delegate. A datagram larger than the
     /// chunk cap splits across records — the author's sealer does the same.
-    pub(crate) fn send_datagram(&mut self, data: &[u8]) -> io::Result<()> {
+    pub(crate) fn send_datagram(&mut self, mut data: &[u8]) -> io::Result<()> {
         let mut guard = self.w.lock().expect("write side");
         let w: &mut WriteSide = &mut guard;
         write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)?;
         if !w.salt_sent {
-            let salt = w.sealer.salt().to_vec();
-            w.out.extend_from_slice(&salt);
-            if let Some(preamble) = w.preamble.take() {
-                w.out.extend_from_slice(&preamble);
-            }
-            w.salt_sent = true;
+            let consumed = emit_first(w, data)?;
+            data = &data[consumed..];
         }
         if data.is_empty() {
-            w.sealer
-                .seal_record_into(&[], &mut w.out)
-                .map_err(invalid)?;
+            // A `+115` stream emits nothing for an empty write — the
+            // binary's `while v20 < v13` chunk loop never runs; a bare
+            // length-0 record would be its `a1+172` end marker.
+            if w.s2022.is_none() {
+                w.sealer
+                    .seal_record_into(&[], &mut w.out)
+                    .map_err(invalid)?;
+            }
         } else {
             for chunk in data.chunks(w.sealer.cap()) {
                 w.sealer
@@ -765,7 +783,7 @@ impl super::UdpRelay for Ss2022UdpLayer {
     }
 
     fn decrypt(&mut self, data: &[u8]) -> Option<Vec<u8>> {
-        let plain = self.sess.open(data).ok()??;
+        let plain = self.sess.open(data, unix_secs()).ok()??;
         let hl = addr_block_len(&plain)?;
         (plain.len() >= hl).then(|| plain[hl..].to_vec())
     }
@@ -1205,12 +1223,11 @@ impl Write for SsStream {
             }
         }
         if !w.salt_sent {
-            let salt = w.sealer.salt().to_vec();
-            w.out.extend_from_slice(&salt);
-            if let Some(preamble) = w.preamble.take() {
-                w.out.extend_from_slice(&preamble);
+            let consumed = emit_first(w, buf)?;
+            if consumed > 0 {
+                write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)?;
+                return Ok(consumed);
             }
-            w.salt_sent = true;
         }
         let n = buf.len().min(w.sealer.cap());
         // Sealed straight into the queue, so a record costs no allocation.
@@ -1306,24 +1323,19 @@ impl RecordStream {
         let mut salt = vec![0u8; params.salt_len];
         getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
         let subkey = params.subkey(&salt).map_err(invalid)?;
-        let mut sealer = ss::Sealer::with_cap(
+        let sealer = ss::Sealer::with_cap(
             Dispatch::by_name(&params.method, &subkey).map_err(invalid)?,
             salt,
             params.cap,
         );
-        let preamble = match &params.s2022 {
-            Some(keys) => Some(
-                cipher::ss2022::write_preamble(&mut sealer, keys, unix_secs()).map_err(invalid)?,
-            ),
-            None => None,
-        };
         let s2022_head = params.s2022.is_some();
+        let s2022 = params.s2022.clone();
         Ok(RecordStream {
             io: Arc::new(Mutex::new(io)),
             w: Arc::new(Mutex::new(WriteSide {
                 sealer,
                 salt_sent: false,
-                preamble,
+                s2022,
                 out: Vec::new(),
                 out_off: 0,
                 eof_sent: false,
@@ -1348,23 +1360,21 @@ impl RecordStream {
     }
 
     /// `SsStream::send_datagram` on this transport.
-    pub(crate) fn send_datagram(&mut self, data: &[u8]) -> io::Result<()> {
+    pub(crate) fn send_datagram(&mut self, mut data: &[u8]) -> io::Result<()> {
         let mut guard = self.w.lock().expect("write side");
         let w: &mut WriteSide = &mut guard;
         let mut io = self.io.lock().expect("transport");
         write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
         if !w.salt_sent {
-            let salt = w.sealer.salt().to_vec();
-            w.out.extend_from_slice(&salt);
-            if let Some(preamble) = w.preamble.take() {
-                w.out.extend_from_slice(&preamble);
-            }
-            w.salt_sent = true;
+            let consumed = emit_first(w, data)?;
+            data = &data[consumed..];
         }
         if data.is_empty() {
-            w.sealer
-                .seal_record_into(&[], &mut w.out)
-                .map_err(invalid)?;
+            if w.s2022.is_none() {
+                w.sealer
+                    .seal_record_into(&[], &mut w.out)
+                    .map_err(invalid)?;
+            }
         } else {
             for chunk in data.chunks(w.sealer.cap()) {
                 w.sealer
@@ -1519,12 +1529,11 @@ impl Write for RecordStream {
             }
         }
         if !w.salt_sent {
-            let salt = w.sealer.salt().to_vec();
-            w.out.extend_from_slice(&salt);
-            if let Some(preamble) = w.preamble.take() {
-                w.out.extend_from_slice(&preamble);
+            let consumed = emit_first(w, buf)?;
+            if consumed > 0 {
+                write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
+                return Ok(consumed);
             }
-            w.salt_sent = true;
         }
         let n = buf.len().min(w.sealer.cap());
         w.sealer
@@ -1749,7 +1758,7 @@ mod tests {
                     salt.to_vec(),
                 ),
                 salt_sent: false,
-                preamble: None,
+                s2022: None,
                 out: Vec::new(),
                 out_off: 0,
                 eof_sent: false,

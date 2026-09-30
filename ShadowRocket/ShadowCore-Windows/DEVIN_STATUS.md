@@ -1009,3 +1009,25 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   roundtrip (incl. +117 seed + +116 EID), chacha XOF prefix.
   `cargo test -- backend:: cipher::` = 476 pass / 0 fail / 135 ignored
   (exit 0); `backend::ss` = 37 pass / 0 fail.
+- `76bcf671` follow-up — full decompiles of `sub_100110228`, `sub_10010F918`,
+  `sub_100110608`, `sub_10010FBF0`, `sub_10010F80C`, `sub_1001100FC`,
+  `sub_10017B380` and `sub_1000EAD0C` corrected several SIP022 details:
+  - TCP first write: the `+115` head's len16 is the FIRST PAYLOAD length
+    (v31), and that payload rides as one record with no length prefix —
+    the preamble is now built lazily at the first write (`emit_first` +
+    `cipher::ss2022::first_write`), not precomputed in the ctor. Later
+    writes keep the `enc(len16)‖enc(payload)` chunk shape; a `+115`
+    stream never emits a bare len-0 record (it is the `a1+172` marker).
+  - UDP: the packet counter is big-endian (`bswap64(a1[20])`); the
+    response plaintext is `[1][time8][echo8][padlen16][pad][payload]`
+    with `type==1` and a ±31 s time window (`v25 >= 0x1F` → drop).
+  - Method 35 UDP: AEAD is `xchacha20-ietf-poly1305` (`sub_1000049B8` =
+    `case '&'`), the 24-byte XOF pad IS the nonce on the wire, and the
+    sealed inner leads with `salt8‖counter8` (`v11 = 16`).
+  - `sub_10010FBF0` +115 arm: session subkey key = `cipher+32+keylen`
+    (userPsk) for BOTH directions under +116, else `cipher+32`.
+  - UDP ECB mask: enc ctx = serverPsk always, dec ctx = userPsk when +116
+    (`sub_10017B380`); the request EID is `ECB(serverPsk, blake3(userPsk)
+    ⊕ blk0)` (`sub_10010F80C`).
+  Tests: cipher::tests 35 passed / 0 failed (incl. new BE-counter,
+  xchacha-inner and stale-stamp assertions); backend:: 441 / 0 / 132 ign.
