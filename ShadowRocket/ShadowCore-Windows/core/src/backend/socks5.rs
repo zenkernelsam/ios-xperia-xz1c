@@ -734,16 +734,12 @@ struct DirectUdp(UdpSocket);
 
 impl DirectUdp {
     fn connect(host: &str, port: u16) -> io::Result<Self> {
-        let udp = UdpSocket::bind(("0.0.0.0", 0))?;
-        let addr = crate::dns_tunnel::resolve_dial(host, port)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("{host} resolved to nothing"),
-                )
-            })?;
+        let addr = crate::dns_tunnel::resolve_udp_dial(host, port)?;
+        let udp = UdpSocket::bind(if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        })?;
         udp.connect(addr)?;
         udp.set_nonblocking(true)?;
         Ok(DirectUdp(udp))

@@ -840,10 +840,8 @@ impl Session {
 
     /// `start` (0x10005654c): UDP socket + `setupQuic` + pump thread.
     fn start(self: &Arc<Self>) -> io::Result<()> {
-        let remote = crate::dns_tunnel::resolve_dial(self.cfg.dial.host(), self.cfg.dial.port())?
-            .into_iter()
-            .next()
-            .ok_or(io::ErrorKind::NotFound)?;
+        let remote =
+            crate::dns_tunnel::resolve_udp_dial(self.cfg.dial.host(), self.cfg.dial.port())?;
         let mut tls = if self.cfg.insecure {
             crate::tls::insecure_config()
         } else if let Some(pin) = self.cfg.pin {

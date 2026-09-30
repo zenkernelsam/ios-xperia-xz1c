@@ -619,10 +619,9 @@ impl Xhttp3Socket {
         } else {
             (srv.host.clone(), srv.port)
         };
-        let remote = crate::dns_tunnel::resolve_dial(host.as_str(), port)?
-            .into_iter()
-            .next()
-            .ok_or(io::ErrorKind::NotFound)?;
+        // `DLWQuicSocket connectWithAddress4:address6:` — QUIC connects
+        // only the IPv4-preferred family, no race.
+        let remote = crate::dns_tunnel::resolve_udp_dial(host.as_str(), port)?;
         // SNI: `downloadServerName` when set on the download side, then the
         // configured peer name, then the server host (`setupQuic`).
         let dsn = if self.download_side {

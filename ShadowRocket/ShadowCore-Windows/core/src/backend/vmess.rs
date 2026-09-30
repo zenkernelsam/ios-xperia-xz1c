@@ -88,10 +88,8 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
 /// `hpkp`/`pinSHA256`/`allow_insecure` for verification, and `hq-29`/`h2` ALPN
 /// defaults — the same TLS-source contract `backendTlsSettings` encodes.
 fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
-    let remote = crate::dns_tunnel::resolve_dial(&srv.dial_host(), srv.final_port())?
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
+    let remote =
+        crate::dns_tunnel::resolve_udp_dial(&srv.dial_host(), srv.final_port()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("{}: cannot resolve {}:{}", srv.kind, srv.host, srv.port),
@@ -155,13 +153,8 @@ fn mkcp_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         .ok()
         .and_then(|v| v.get("options").cloned());
     let cfg = mkcp::Cfg::from_options(opts.as_ref());
-    let addr = match crate::dns_tunnel::resolve_dial(&srv.dial_host(), srv.final_port())?
-        .into_iter()
-        .next()
-    {
-        Some(a) => a,
-        None => return Err(io::Error::new(io::ErrorKind::InvalidData, "resolve fail")),
-    };
+    let addr = crate::dns_tunnel::resolve_udp_dial(&srv.dial_host(), srv.final_port())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "resolve fail"))?;
     let io = mkcp::connect(addr, cfg)?.stream();
     if !srv.tls {
         return Ok(Box::new(io));
@@ -841,10 +834,8 @@ pub(crate) fn kcp_conn(
         .and_then(|v| v.as_object().cloned())
         .map(|m| crate::backend::kcptun::Cfg::from_plugin_params(&m))
         .unwrap_or_default();
-    let addr = crate::dns_tunnel::resolve_dial(&srv.dial_host(), srv.final_port())?
-        .into_iter()
-        .next()
-        .ok_or_else(|| invalid(format!("{}:{} resolves to nothing", srv.host, srv.port)))?;
+    let addr = crate::dns_tunnel::resolve_udp_dial(&srv.dial_host(), srv.final_port())
+        .map_err(|_| invalid(format!("{}:{} resolves to nothing", srv.host, srv.port)))?;
     let sess = crate::backend::kcptun::connect(addr, cfg)?;
     let sess = Arc::new(sess);
     pool.push(sess.clone());

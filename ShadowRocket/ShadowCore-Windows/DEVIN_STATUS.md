@@ -1474,3 +1474,21 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
     natively). Parked as platform-divergent.
   - `-[DLWTcpSocket ALPN]`/`ProxyStream backendPreTlsSettings` h2→wrap
     ALPN inheritance — inbound/MITM surface, stays with the MITM pack.
+- QUIC/UDP family pick — `DLWQuicSocket connectWithAddress4:address6:`
+  (0x100040614) connects ONLY the preferred family (no 300 ms alternate
+  race — unlike `GCDAsyncSocket`'s TCP arm), and `GCDAsyncUdpSocket
+  getAddress:fromAddresses:` (0x100224b9c) keeps the first v4/first v6
+  with v4 winning under the never-flipped preferred flag. New
+  `dns_tunnel::resolve_udp_dial` + `pick_udp_addr` (v4-first pick),
+  applied at every UDP/QUIC dial site: hysteria, tuic, masque (quic +
+  h2dev TCP→race), http3, xhttp3, snell quic x2, wireguard endpoint,
+  DirectUdp, socks5 DirectUdp, RelayUdp, mieru UDP, vmess quic/mkcp/
+  kcptun. TCP `.next()` single-pick sites fixed to the real semantics:
+  openconnect → `connect_gated` (chain + race, matching its
+  `DLWChainSocket connectToHost:` leg); masque H2Dev → exempt race.
+  v6-only results now bind `[::]:0` where the old code hard-bound
+  `0.0.0.0`. Also verified: `GCDAsyncSocketQuicVersion` is never
+  written → QUIC always v1 (quinn default ✓); `setVersion:forHost:`
+  cache write has zero call sites (dead); QUIC ALPN default
+  `hq-29`/`h2` already matched. `cargo test dns_tunnel`: 135/0 fail;
+  `cargo test backend::`: 455/0 fail. Test `pick_udp_addr_prefers_ipv4`.

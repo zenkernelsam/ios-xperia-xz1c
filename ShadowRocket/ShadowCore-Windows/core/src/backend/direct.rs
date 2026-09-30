@@ -42,12 +42,8 @@ impl Backend for Direct {
     ) -> io::Result<Box<dyn Datagrams>> {
         // Direct carries no address: the destination is resolved and
         // connected here, which is also where a bad name surfaces.
-        let addr = crate::dns_tunnel::resolve_dial(host, port)?.into_iter().next().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{host} resolved to nothing"),
-            )
-        })?;
+        // `GCDAsyncUdpSocket` connects the IPv4-preferred family only.
+        let addr = crate::dns_tunnel::resolve_udp_dial(host, port)?;
         let bind: &str = if addr.is_ipv4() {
             "0.0.0.0:0"
         } else {

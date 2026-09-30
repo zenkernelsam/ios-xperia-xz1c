@@ -96,11 +96,9 @@ fn put_addr(out: &mut Vec<u8>, version: u8, host: &str, port: u16) {
 }
 
 fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
-    // `didLookupWithRemoteAddrress:` failure → `resolve fail`.
-    match crate::dns_tunnel::resolve_dial(host, port) {
-        Ok(it) => it.into_iter().next().ok_or_else(|| invalid("resolve fail")),
-        Err(_) => Err(invalid("resolve fail")),
-    }
+    // `didLookupWithRemoteAddrress:` failure → `resolve fail`; the UDP
+    // socket connects only the IPv4-preferred family.
+    crate::dns_tunnel::resolve_udp_dial(host, port).map_err(|_| invalid("resolve fail"))
 }
 
 fn uuid_bytes(user: &str) -> io::Result<[u8; 16]> {

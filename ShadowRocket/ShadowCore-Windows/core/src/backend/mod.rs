@@ -1851,17 +1851,27 @@ impl RelayUdp {
         wrap_srvs: Vec<Server>,
         last: &Server,
     ) -> io::Result<RelayUdp> {
-        let udp = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
         let (host, port) = if last.supports_plugin() {
             (last.raw_dial_host(), last.port)
         } else {
             (last.dial_host(), last.final_port())
         };
-        // `lookupHost:port:` — the connect resolves through the tunnel.
-        let addr = crate::dns_tunnel::resolve_dial(&host, port)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "relay udp resolved empty"))?;
+        // `lookupHost:port:` — the connect resolves through the tunnel;
+        // `GCDAsyncUdpSocket` then connects the IPv4-preferred family only.
+        let addr = crate::dns_tunnel::resolve_udp_dial(&host, port)?;
+        let udp = UdpSocket::bind(if addr.is_ipv4() {
+            std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::UNSPECIFIED,
+                0,
+            ))
+        } else {
+            std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                std::net::Ipv6Addr::UNSPECIFIED,
+                0,
+                0,
+                0,
+            ))
+        })?;
         udp.connect(addr)?;
         udp.set_nonblocking(true)?;
         Ok(RelayUdp {

@@ -78,11 +78,9 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 const HOP_INTERVAL: Duration = Duration::from_secs(30);
 
 fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
-    // `didLookupWithRemoteAddrress:` failure → `resolve fail`.
-    match crate::dns_tunnel::resolve_dial(host, port) {
-        Ok(it) => it.into_iter().next().ok_or_else(|| invalid("resolve fail")),
-        Err(_) => Err(invalid("resolve fail")),
-    }
+    // `didLookupWithRemoteAddrress:` failure → `resolve fail`; the UDP
+    // socket connects only the IPv4-preferred family.
+    crate::dns_tunnel::resolve_udp_dial(host, port).map_err(|_| invalid("resolve fail"))
 }
 
 /// `hy_conv_bandwidth`: parse `<num>[b|k|m|g|p|t]` — `b` divides by 8 (the

@@ -59,7 +59,7 @@ use smoltcp::socket::{dns, udp::UdpMetadata};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant as StdInstant};
@@ -97,11 +97,9 @@ fn dead_err(msg: impl Into<String>) -> io::Error {
 
 fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
     // `didLookupWithRemoteAddrress:` failure → `resolve fail` (the caller
-    // maps it to `invalid server address` — the sockaddr gate).
-    match crate::dns_tunnel::resolve_dial(host, port) {
-        Ok(it) => it.into_iter().next().ok_or_else(|| invalid("resolve fail")),
-        Err(_) => Err(invalid("resolve fail")),
-    }
+    // maps it to `invalid server address` — the sockaddr gate); the QUIC
+    // relay connects only the IPv4-preferred family.
+    crate::dns_tunnel::resolve_udp_dial(host, port).map_err(|_| invalid("resolve fail"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,11 +1159,10 @@ struct H2Dev {
 
 impl H2Dev {
     fn establish(cfg: &MasqueCfg) -> io::Result<H2Dev> {
-        let addr = crate::dns_tunnel::resolve_dial(cfg.dial.host(), cfg.dial.port())?
-            .into_iter()
-            .next()
-            .ok_or_else(|| invalid("resolve fail"))?;
-        let tcp = TcpStream::connect(addr)?;
+        // TCP leg — the family race (`connectWithAddress4:address6:` on a
+        // plain TCP socket) applies; no chain-proxy gate is known for the
+        // masque h2 path, so the dial is exempt.
+        let tcp = crate::chain_proxy::connect_gated(cfg.dial.host(), cfg.dial.port(), true)?;
         tcp.set_nodelay(true).ok();
         let config = rustls_config(cfg, b"h2")?;
         let tls = tls::connect_config(tcp, &cfg.sni, config)?;

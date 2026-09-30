@@ -990,10 +990,11 @@ struct WgDevice {
 
 impl WgDevice {
     fn new(cfg: &Cfg) -> io::Result<Self> {
-        let endpoint = crate::dns_tunnel::resolve_dial(cfg.endpoint_dial.host(), cfg.endpoint_dial.port())?
-            .into_iter()
-            .next()
-            .ok_or_else(|| invalid("wireguard: endpoint resolves to nothing"))?;
+        // `GCDAsyncUdpSocket getAddress:fromAddresses:` — first IPv4 when
+        // both families resolved, else the first IPv6; no family race.
+        let endpoint =
+            crate::dns_tunnel::resolve_udp_dial(cfg.endpoint_dial.host(), cfg.endpoint_dial.port())
+                .map_err(|_| invalid("wireguard: endpoint resolves to nothing"))?;
         let bind: SocketAddr = if endpoint.is_ipv4() {
             "0.0.0.0:0".parse().unwrap()
         } else {

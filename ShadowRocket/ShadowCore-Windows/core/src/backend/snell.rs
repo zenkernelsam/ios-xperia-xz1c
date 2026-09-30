@@ -242,10 +242,8 @@ impl Snell {
     /// host) as the peer name, `hpkp`/`pinSHA256` or `allow_insecure`
     /// for verification, and `alpns` else the `hq-29`/`h2` defaults.
     fn quic_transport(&self) -> io::Result<Box<dyn Stream>> {
-        let remote = crate::dns_tunnel::resolve_dial(self.dial.host(), self.dial.port())?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
+        let remote = crate::dns_tunnel::resolve_udp_dial(self.dial.host(), self.dial.port())
+            .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("snell: cannot resolve {}:{}", self.host, self.port),
@@ -1030,15 +1028,12 @@ impl SnellQuicUdp {
         if hb.is_empty() || hb.len() > 0xFF {
             return Err(invalid("snell quic host must be 1..=255 bytes".into()));
         }
-        let addr = crate::dns_tunnel::resolve_dial(srv_host, srv_port)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("{srv_host} resolved to nothing"),
-                )
-            })?;
+        let addr = crate::dns_tunnel::resolve_udp_dial(srv_host, srv_port).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{srv_host} resolved to nothing"),
+            )
+        })?;
         let bind: &str = if addr.is_ipv4() {
             "0.0.0.0:0"
         } else {

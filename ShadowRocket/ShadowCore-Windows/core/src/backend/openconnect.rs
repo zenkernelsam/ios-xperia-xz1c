@@ -27,7 +27,7 @@ use smoltcp::socket::udp::UdpMetadata;
 use smoltcp::wire::{IpAddress, IpEndpoint};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant as StdInstant};
@@ -667,12 +667,10 @@ impl OcDevice {
             srv.dial_host()
         };
         let port = srv.final_port();
-        // `connect:` — `connectToHost:` error → `connect error: %@`.
-        let addr = crate::dns_tunnel::resolve_dial(&host, port)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| bad(format!("connect error: {host} resolved to nothing")))?;
-        let tcp = TcpStream::connect(addr)
+        // `connect:` — `connectToHost:` error → `connect error: %@`; the
+        // leg is a `DLWChainSocket` (type 0), so the global chain proxy
+        // applies and the dial races the v4-primary/v6+300ms families.
+        let tcp = crate::chain_proxy::connect_gated(&host, port, false)
             .map_err(|e| bad(format!("connect error: {e}")))?;
         tcp.set_nodelay(true).ok();
         tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;

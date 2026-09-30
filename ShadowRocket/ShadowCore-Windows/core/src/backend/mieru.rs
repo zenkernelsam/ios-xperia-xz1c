@@ -1713,10 +1713,8 @@ fn open_over(
         } else {
             "0.0.0.0:0"
         })?;
-        let addr = crate::dns_tunnel::resolve_dial(&srv.dial_host(), srv.final_port())?
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "mieru: resolve empty"))?;
+        let addr = crate::dns_tunnel::resolve_udp_dial(&srv.dial_host(), srv.final_port())
+            .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "mieru: resolve empty"))?;
         u.connect(addr)?;
         Io::Udp(u)
     } else {

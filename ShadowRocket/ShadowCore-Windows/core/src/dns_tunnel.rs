@@ -325,6 +325,33 @@ pub fn resolve_dial(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     (host, port).to_socket_addrs().map(|it| it.collect())
 }
 
+/// `connectWithAddress4:address6:` on the UDP/QUIC socket classes
+/// (`DLWQuicSocket`, `GCDAsyncUdpSocket`'s `getAddress:fromAddresses:`) —
+/// unlike the TCP race they connect only ONE family, and nothing flips
+/// `isIPv4Preferred`/`isIPv4PreferredOverIPv6`, so the first IPv4 is the
+/// pick whenever both families resolved, else the first IPv6. The DNS
+/// `preferIPv6` order from `dial_addrs` does not apply here.
+pub fn resolve_udp_dial(host: &str, port: u16) -> io::Result<SocketAddr> {
+    let addrs = resolve_dial(host, port)?;
+    pick_udp_addr(&addrs).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{host} resolved to nothing"),
+        )
+    })
+}
+
+/// The `getAddress:fromAddresses:` pick — first IPv4 when present, else
+/// the first address (the binary's enumeration keeps the family's first
+/// entry, IPv4 winning ties under the never-flipped preferred flag).
+fn pick_udp_addr(addrs: &[SocketAddr]) -> Option<SocketAddr> {
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+}
+
 /// The `options=0x0A` resolve the dial consult runs — `want_ipv6|v6_gated`
 /// over the tunnel's own `preferIPv6`, answered preferred-family first
 /// with the other family next (`connectWithAddress4:address6:`'s pair).
@@ -5214,6 +5241,19 @@ mod tests {
         assert_eq!(v4, vec![SocketAddr::from(([203, 0, 113, 9], 853))]);
         let v6 = resolve_dial("::1", 443).expect("v6 literal");
         assert_eq!(v6, vec![SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 443))]);
+    }
+
+    /// `getAddress:fromAddresses:` — a dual answer picks the first IPv4
+    /// even when the resolver ordered IPv6 first; IPv6-only answers take
+    /// the IPv6. The UDP/QUIC socket classes never race the alternate.
+    #[test]
+    fn pick_udp_addr_prefers_ipv4() {
+        let v6 = SocketAddr::from(([0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111], 443));
+        let v4 = SocketAddr::from(([203, 0, 113, 9], 443));
+        assert_eq!(pick_udp_addr(&[v6, v4]), Some(v4));
+        assert_eq!(pick_udp_addr(&[v4, v6]), Some(v4));
+        assert_eq!(pick_udp_addr(&[v6]), Some(v6));
+        assert_eq!(pick_udp_addr(&[]), None);
     }
 
     /// `dial_addrs` is the `options=0x0A` consult — the tunnel's `[Host]`
