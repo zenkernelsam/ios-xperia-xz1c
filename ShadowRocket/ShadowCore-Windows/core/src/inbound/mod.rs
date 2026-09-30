@@ -97,28 +97,8 @@ impl Request {
             // BND from the socket's localAddress - the endpoint the client
             // reached us on.
             Reply::Socks5 | Reply::Socks5Udp => {
-                let mut rep = [0u8; 22];
-                let n = match c.local_addr() {
-                    Ok(std::net::SocketAddr::V4(a)) => {
-                        rep[3] = 0x01;
-                        rep[4..8].copy_from_slice(&a.ip().octets());
-                        rep[8..10].copy_from_slice(&a.port().to_be_bytes());
-                        10
-                    }
-                    Ok(std::net::SocketAddr::V6(a)) => {
-                        rep[3] = 0x04;
-                        rep[4..20].copy_from_slice(&a.ip().octets());
-                        rep[20..22].copy_from_slice(&a.port().to_be_bytes());
-                        22
-                    }
-                    Err(_) => {
-                        rep[3] = 0x01;
-                        rep[8..10].copy_from_slice(&0u16.to_be_bytes());
-                        10
-                    }
-                };
-                rep[0] = 0x05;
-                c.write_all(&rep[..n])
+                let rep = socks5_reply(c, 0);
+                c.write_all(&rep)
             }
             Reply::HttpConnect => c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n"),
             // A forwarded request has no handshake answer of ours: the
@@ -130,11 +110,13 @@ impl Request {
     /// The protocol's refusal, sent when the dial failed so the client can
     /// report the real cause instead of an abrupt close. The original's
     /// `sendCloseMessage` answers 0x01 for SOCKS5 and 503 for HTTP - any
-    /// connect failure is the same generic status to the client.
+    /// connect failure is the same generic status to the client, and the
+    /// SOCKS5 head still carries the socket's localAddress as BND.
     fn refuse(&self, c: &mut Conn) {
         match self.reply {
             Reply::Socks5 | Reply::Socks5Udp => {
-                let _ = c.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                let rep = socks5_reply(c, 1);
+                let _ = c.write_all(&rep);
             }
             Reply::HttpConnect | Reply::HttpForward => {
                 let _ = c.write_all(
@@ -143,6 +125,29 @@ impl Request {
             }
         }
     }
+}
+
+/// `socks5ResponseConnectWithStatus:tag:` — `[05, status, 00, atyp | BND]`
+/// where BND is the local socket's localAddress (the endpoint the client
+/// reached us on), atyp 1/10 bytes for a v4 sockaddr, 4/22 for v6. A nil
+/// localAddress writes nothing in the original, so an error yields an
+/// empty reply.
+fn socks5_reply(c: &mut Conn, status: u8) -> Vec<u8> {
+    let mut rep = Vec::with_capacity(22);
+    match c.local_addr() {
+        Ok(std::net::SocketAddr::V4(a)) => {
+            rep.extend_from_slice(&[0x05, status, 0x00, 0x01]);
+            rep.extend_from_slice(&a.ip().octets());
+            rep.extend_from_slice(&a.port().to_be_bytes());
+        }
+        Ok(std::net::SocketAddr::V6(a)) => {
+            rep.extend_from_slice(&[0x05, status, 0x00, 0x04]);
+            rep.extend_from_slice(&a.ip().octets());
+            rep.extend_from_slice(&a.port().to_be_bytes());
+        }
+        Err(_) => {}
+    }
+    rep
 }
 
 type Handshake = fn(&mut Conn, Option<&ShareAuth>) -> Result<Request, String>;
@@ -1152,8 +1157,8 @@ fn udp_associate(
                                         drop(guard);
                                         // invalid dummy ip =>
                                         // socks5ResponseConnectWithStatus:2
-                                        let _ = conn
-                                            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                                        let rep = socks5_reply(conn, 2);
+                                        let _ = conn.write_all(&rep);
                                         let _ = conn.flush();
                                         continue;
                                     }
@@ -1794,6 +1799,7 @@ mod tests {
     #[test]
     fn socks5_reports_the_dial_result_not_a_premature_success() {
         let (mut c, s) = pair();
+        let local = s.local_addr().unwrap();
         let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, None, None));
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
         let mut r = [0u8; 2];
@@ -1806,6 +1812,14 @@ mod tests {
         c.read_exact(&mut rep).unwrap();
         assert_eq!(rep[0], 0x05);
         assert_eq!(rep[1], 0x01, "a refused dial must not claim success");
+        // `socks5ResponseConnectWithStatus:tag:` embeds the socket's
+        // localAddress as BND even on a failure status.
+        assert_eq!(rep[3], 0x01);
+        let std::net::SocketAddr::V4(local4) = local else {
+            panic!("the loopback pair is v4");
+        };
+        assert_eq!(&rep[4..8], &local4.ip().octets());
+        assert_eq!(&rep[8..10], &local4.port().to_be_bytes());
         drop(c);
         h.join().unwrap().unwrap();
     }

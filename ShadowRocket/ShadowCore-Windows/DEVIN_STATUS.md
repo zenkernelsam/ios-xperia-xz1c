@@ -1118,14 +1118,12 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   Test `udp_layer_stamps_odd_time_before_the_address` opens the sealed
   datagram: stamp parity + `now()|1`, std v4 head, round-trip.
   `cargo test backend::brook` — 10 pass / 0 fail / 4 ignored.
-- New gap logged (deferred, feature-sized): settings `+115` marks the
-  2022-blake3 method family — keyed-BLAKE3 session subkey (id 35 →
-  `blake3_hasher_init_keyed/finalize_seek` on the salt), EVP KDF for
-  aes (id 18→256b else 128b), `+116` direction key-split, `+117` EIH
-  (the `*v6 != 3` → `sub_10017A4E0` pre-verify in `sub_10017B7B0` is
-  SIP022's ext-identity-header). Current tree maps 2022-blake3-* names
-  to base AEAD + ss-subkey HKDF-SHA1 — wire-incompatible for 2022
-  nodes; needs the full SIP022 key schedule + EIH port.
+- RESOLVED (the note is stale): the `+115` 2022-blake3 family is fully
+  implemented — `cipher::ss2022` (session_subkey via BLAKE3
+  `derive_key("shadowsocks 2022 session subkey")`, `identity_subkey`,
+  `request_head` EIH, UDP `UdpSession`), wired in `ss.rs` ctor/`+114`
+  split and `udp` session path; `inbound` test coverage includes
+  `session_subkey_is_blake3_derive_key` and the EIH-head vectors.
 
 ## Chain stream-associate UDP heads ride the forward pipe (75dd6c8d)
 - `socketWithServer:`'s third arm resolved: every supportsRelay head
@@ -2299,3 +2297,22 @@ Dormant on this class, documented: `type != 0` API dispatch
 DLWProxyStream; the `clients` set + "New LAN Proxy Client" alert and the
 `createListeners`/`closingSockets` rebind-drain are macOS UI/settings-
 reload surfaces with no Windows entry point.
+
+## A119 — SOCKS5 reply BND is the socket's localAddress on every status
+
+`socks5ResponseConnectWithStatus:tag:` builds `[05,status,00,atyp|BND]`
+from `local.localAddress` — v4 sockaddr(16B)→atyp1+4B from offset 4,
+v6 sockaddr_in6(28B)→atyp4+16B from offset 8, port from bytes 2-3; a nil
+address writes nothing (tag -18 then closes). `sendCloseMessage` uses
+status 1 the same way once `socks5Request` is set (a bare `\x05\x01`
+when it is not); `socks5Reject` sends status 2 + `usage.reject`.
+- `socks5_reply(c, status)` now fills BND for accept, refuse (was a
+  zero-BND reply — wire diff) and the UDP invalid-dummy-ip reject (was
+  zeros too).
+- The connect block (`sub_1001990BC`) confirmed our `decide`: reject →
+  status-2 path, `flags|=0x80000`, type3+needsResolve → asyncLookup,
+  isVpn → proxy dial, else `usage.direct` + `lookupHost:` (a direct
+  answer still resolves locally at dial).
+- Test `socks5_reports_the_dial_result_not_a_premature_success` now
+  asserts BND == the accepted socket's local addr.
+`cargo test --release inbound::` — 32 pass / 0 fail.
