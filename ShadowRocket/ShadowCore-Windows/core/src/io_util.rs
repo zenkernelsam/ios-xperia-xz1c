@@ -72,6 +72,15 @@ pub trait Stream: Read + Write + Send {
     fn set_read_timeout(&self, _d: Option<std::time::Duration>) -> io::Result<()> {
         Ok(())
     }
+
+    /// `isSecure` — the stream already runs a TLS session (the socket's
+    /// `isSecure`/`-[DLWLwipSocket isSecure]` analog). A chain leg that
+    /// would arm its own TLS (`backendTlsSettings`) must not wrap again —
+    /// the pipe a `tlsWrap`/`nextTLS` backend hands down already carries
+    /// it.
+    fn is_tls(&self) -> bool {
+        false
+    }
 }
 
 /// Wrapper so a plain TcpStream participates in the Stream trait.

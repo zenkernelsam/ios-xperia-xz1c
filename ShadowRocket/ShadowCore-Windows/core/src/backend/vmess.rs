@@ -12,7 +12,7 @@
 //! socket is non-blocking on purpose. That is the same contract `SsStream` keeps,
 //! and it is what lets `poll_pipe` drive one of these.
 
-use super::{mkcp, obfs, ws, Backend, Datagrams, Server};
+use super::{mkcp, obfs, ws, Backend, Datagrams, H2Pool, Server};
 use crate::io_util::Stream;
 use crate::tls;
 use crate::vmess::{self, Body, Keys, Sec, RESP_LEN_RECORD};
@@ -193,22 +193,29 @@ fn mkcp_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
 /// flags|2 ("request sent"). The head the caller built goes out on the
 /// transport in every other case, exactly like `backendWriteRequest` after
 /// the prologue.
-fn open_obfs(srv: &Server, head: &[u8]) -> io::Result<Box<dyn Stream>> {
+fn open_obfs(srv: &Server, head: &[u8], h2: &H2Pool) -> io::Result<Box<dyn Stream>> {
     let io = open_socket(srv)?;
-    open_obfs_over(srv, io, head)
+    open_obfs_over(srv, io, head, h2)
 }
 
 /// `open_obfs` over an already-open transport — `-[DLWChainBackend]`'s
 /// exit leg. The pipe already carries whatever TLS the chain wrap spoke;
 /// a `tls=` server's own `open_socket` TLS stage is skipped wholesale.
-fn open_obfs_over(srv: &Server, io: Box<dyn Stream>, head: &[u8]) -> io::Result<Box<dyn Stream>> {
+fn open_obfs_over(
+    srv: &Server,
+    io: Box<dyn Stream>,
+    head: &[u8],
+    h2: &H2Pool,
+) -> io::Result<Box<dyn Stream>> {
     // `-[DLWChainSocket switchToHTTP2]` — a `supportsHTTP2` exit leg
     // re-parents the forward pipe into a fresh `DLWHTTP2Session`; the
-    // request head is the member's first DATA. Direct h2 never reaches
-    // here (`mux_route` intercepted it); the predicate form covers
+    // request head is the member's first DATA. `H2Pool::attach` arms the
+    // leg socket's TLS per `backendTlsSettings` (`Server::chain_leg_tls`)
+    // before the session speaks. Direct h2 never reaches here
+    // (`mux_route` intercepted it); the predicate form covers
     // `plugin mode=http2|grpc`, which leaves `obfs` empty.
     if srv.supports_http2() {
-        let sess = crate::h2mux::H2MuxSession::attach(io, srv)?;
+        let sess = h2.attach(io, srv)?;
         let mut member = sess.open()?;
         member.write_all(head)?;
         member.flush()?;
@@ -548,7 +555,7 @@ impl Vmess {
         let (head, keys) =
             vmess::request_header_mux(&self.uuid, now_secs(), self.sec, self.masked())
                 .map_err(invalid)?;
-        let inner = open_obfs(&self.srv, &head)?;
+        let inner = open_obfs(&self.srv, &head, &self.h2_pool)?;
         let io = VmessStream::new(inner, keys, self.sec, self.masked(), false).map_err(invalid)?;
         let s = crate::mux_cool::MuxSession::new(Box::new(io), self.srv.supports_xudp())?;
         g.push(s.clone());
@@ -966,7 +973,7 @@ impl Backend for Vmess {
             self.masked(),
         )
         .map_err(invalid)?;
-        let inner = open_obfs(&self.srv, &head)?;
+        let inner = open_obfs(&self.srv, &head, &self.h2_pool)?;
         // The header is the first thing on the wire, and the body's first chunk
         // follows it without a gap - which is what the author's
         // `backendEncodePacketWithBuffer:` plus `backendWriteVmessData` produce
@@ -990,7 +997,7 @@ impl Backend for Vmess {
             self.masked(),
         )
         .map_err(invalid)?;
-        let inner = open_obfs_over(&self.srv, transport, &head)?;
+        let inner = open_obfs_over(&self.srv, transport, &head, &self.h2_pool)?;
         Ok(Box::new(
             VmessStream::new(inner, keys, self.sec, self.masked(), false).map_err(invalid)?,
         ))
@@ -1026,7 +1033,7 @@ impl Backend for Vmess {
             false,
         )
         .map_err(invalid)?;
-        let inner = open_obfs_over(&self.srv, transport, &head)?;
+        let inner = open_obfs_over(&self.srv, transport, &head, &self.h2_pool)?;
         inner.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
             stream: VmessStream::new(inner, keys, self.sec, false, true).map_err(invalid)?,
@@ -1073,7 +1080,7 @@ impl Backend for Vmess {
             false,
         )
         .map_err(invalid)?;
-        let inner = open_obfs(&self.srv, &head)?;
+        let inner = open_obfs(&self.srv, &head, &self.h2_pool)?;
         // The datagram channel runs non-blocking like the relay sockets it
         // stands in for: `recv` reports WouldBlock when no packet arrived, and
         // `send` keeps the caller's plaintext on a full queue.
@@ -1116,7 +1123,7 @@ impl Vless {
         // xtls==2 arms vision on the mux socket itself.
         let xt = head_xtls(&self.srv);
         let head = crate::vless::request_head_mux(&self.uuid, xt);
-        let inner = open_obfs(&self.srv, &head)?;
+        let inner = open_obfs(&self.srv, &head, &self.h2_pool)?;
         let s = crate::mux_cool::MuxSession::new(
             vision_wrap_xtls(VlessStream::new(inner), xt, self.uuid),
             self.srv.supports_xudp(),
@@ -1295,7 +1302,7 @@ impl Backend for Vless {
             let head =
                 crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, enc_xtls(&self.srv))
                     .map_err(invalid)?;
-            let inner = open_obfs(&self.srv, &[])?;
+            let inner = open_obfs(&self.srv, &[], &self.h2_pool)?;
             return Ok(Box::new(EncVlessStream::new(
                 inner,
                 ctx,
@@ -1307,7 +1314,7 @@ impl Backend for Vless {
         let head =
             crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, end_xtls(&self.srv))
                 .map_err(invalid)?;
-        let inner = open_obfs(&self.srv, &head)?;
+        let inner = open_obfs(&self.srv, &head, &self.h2_pool)?;
         Ok(vision_wrap(VlessStream::new(inner), &self.srv, self.uuid))
     }
 
@@ -1319,7 +1326,7 @@ impl Backend for Vless {
             let head =
                 crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, enc_xtls(&self.srv))
                     .map_err(invalid)?;
-            let inner = open_obfs_over(&self.srv, transport, &[])?;
+            let inner = open_obfs_over(&self.srv, transport, &[], &self.h2_pool)?;
             return Ok(Box::new(EncVlessStream::new(
                 inner,
                 ctx,
@@ -1331,7 +1338,7 @@ impl Backend for Vless {
         let head =
             crate::vless::request_head(&self.uuid, vmess::CMD_TCP, target, end_xtls(&self.srv))
                 .map_err(invalid)?;
-        let inner = open_obfs_over(&self.srv, transport, &head)?;
+        let inner = open_obfs_over(&self.srv, transport, &head, &self.h2_pool)?;
         Ok(vision_wrap(VlessStream::new(inner), &self.srv, self.uuid))
     }
 
@@ -1370,7 +1377,7 @@ impl Backend for Vless {
                 )
                 .map_err(invalid)?
             };
-            let inner = open_obfs_over(&self.srv, transport, &[])?;
+            let inner = open_obfs_over(&self.srv, transport, &[], &self.h2_pool)?;
             let s = EncVlessStream::new(inner, ctx, enc_xtls_udp(&self.srv), self.uuid, &head)?;
             s.set_nonblocking(true)?;
             let stream: Box<dyn Stream> = Box::new(s);
@@ -1392,7 +1399,7 @@ impl Backend for Vless {
         } else {
             crate::vless::request_head(&self.uuid, vmess::CMD_UDP, &target, xt).map_err(invalid)?
         };
-        let inner = open_obfs_over(&self.srv, transport, &head)?;
+        let inner = open_obfs_over(&self.srv, transport, &head, &self.h2_pool)?;
         inner.set_nonblocking(true)?;
         let stream = vision_wrap_xtls(VlessStream::new(inner), xt, self.uuid);
         Ok(if xudp {
@@ -1472,7 +1479,7 @@ impl Backend for Vless {
                 )
                 .map_err(invalid)?
             };
-            let inner = open_obfs(&self.srv, &[])?;
+            let inner = open_obfs(&self.srv, &[], &self.h2_pool)?;
             let s = EncVlessStream::new(inner, ctx, enc_xtls_udp(&self.srv), self.uuid, &head)?;
             s.set_nonblocking(true)?;
             let stream: Box<dyn Stream> = Box::new(s);
@@ -1494,7 +1501,7 @@ impl Backend for Vless {
         } else {
             crate::vless::request_head(&self.uuid, vmess::CMD_UDP, &target, xt).map_err(invalid)?
         };
-        let inner = open_obfs(&self.srv, &head)?;
+        let inner = open_obfs(&self.srv, &head, &self.h2_pool)?;
         inner.set_nonblocking(true)?;
         let stream = vision_wrap_xtls(VlessStream::new(inner), xt, self.uuid);
         Ok(if xudp {

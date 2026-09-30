@@ -1329,3 +1329,44 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   the h2 preface still negotiates the session in practice).
   `tls_wrap_alpn_follows_the_server_state` covers the matrix.
   backend:: 450 pass / 0 fail exit 0.
+- HTTP/2 session TLS + leg-TLS matrix corrected to the binary's
+  `tlsSettingsForTcpSocket:`/`maybeStartTLS` evidence:
+  - `H2MuxSession::connect` is now unconditional-TLS — the session's
+    delegate never answers an empty settings dict (`supportsPlugin` →
+    `backendPluginTlsSettings` with the plugin peer + `pluginParam`
+    allowInsecure, else `backendTlsSettings`). `obfs=h2` with `tls`
+    off still negotiates TLS on the wire.
+  - `connect_promoted` (the switched socket's first session) instead
+    arms TLS by `Server::chain_leg_tls` — the per-class
+    `backendTlsSettings` gate the pre-switch `maybeStartTLS`
+    consulted: Trojan `!mux`, Vmess `tls&&!mux` with the
+    `obfs=h2|grpc` connect-time flag clear (switched nodes keep the
+    armed bit), SS `ssl|wss` obfs or `supportsBackendTLS`, Brook
+    `wss`, Lua flag-or-selfTLS, others `supportsBackendTLS`.
+    `needsTLSWrapBackend && supportsPluginMux` excluded — the
+    `DLWTLSBackend` forward owns TLS and the chain-leg socket has no
+    `backendTlsSettings`.
+  - `Server::h2_session_alpn(suppress)` implements
+    `tlsSettingsWithPeer` 0x1000ae764: configured `alpn=` survives
+    only while it contains `h2` on a `supportsHTTP2` server (else
+    forced `[h2, http/1.1]`); the pre-switch arm passes the
+    configured list verbatim/none.
+  - `H2Pool::attach` arms leg TLS itself (`chain_leg_tls` && pipe not
+    already `Stream::is_tls()` — new trait bit, `TlsStream` → true —
+    so a wrap-fed pipe is never double-TLS'd), consumes
+    `promoted_first` for the pre-switch ALPN arm, and picks the
+    `shadow-tls` plugin peer on non-selfTLS kinds. Vmess
+    `open_obfs`/`open_obfs_over` now take `&H2Pool` and route the
+    chain leg through it; ss.rs dropped its local leg-TLS block.
+  - Live h2mux loopback tests moved to `connect_promoted` on a
+    tls-less Vmess `h2`/`grpc` node — the only plaintext leg the
+    binary produces for h2.
+  - New tests: `h2_session_alpn_obeys_the_contains_h2_gate`,
+    `chain_leg_tls_mirrors_the_per_backend_gate`.
+    `cargo test backend::mux_dispatch_tests`: **18/18 pass, exit 0**;
+    `cargo test --bin shadowcore backend::`: **450 pass / 0 fail,
+    exit 0**; full suite: **1434 pass, 6 fail** — h2mux three fixed
+    by the `connect_promoted` switch (verified 26/26); dns_tunnel
+    three are real-network flakes under parallel load — all pass in
+    isolation (exit 0): os-error 10060/10054 timeouts on live
+    upstreams.

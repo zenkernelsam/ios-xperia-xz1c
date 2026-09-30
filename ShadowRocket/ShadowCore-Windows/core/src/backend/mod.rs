@@ -955,6 +955,81 @@ impl Server {
                 .is_some_and(|v| v == "tls" || v == "wss")
     }
 
+    /// `-[DLWServer supportsBackendTLS]` (0x100067ea8) —
+    /// `supportsSelfTLS || supportsPluginTLS`. The promotion gate
+    /// (`maybeSupportsHTTP2`) and most backends' `backendTlsSettings`
+    /// arm on it.
+    pub fn supports_backend_tls(&self) -> bool {
+        self.supports_self_tls() || self.supports_plugin_tls()
+    }
+
+    /// `tlsSettingsWithPeer:`'s ALPN arm (0x1000ae764) evaluated for an
+    /// HTTP2-session socket. `pre_switch` selects the `!supportsHTTP2`
+    /// arm — the handshake that ran while the node still answered
+    /// non-h2 (the socket `switchToHTTP2` re-parented, or a
+    /// promotion-pending leg's wrap): a configured `alpn=` list passes
+    /// verbatim, empty → none. On a post-switch or configured-h2
+    /// handshake the configured list wins only when it already carries
+    /// `h2` (`containsObject:`); otherwise the binary forces
+    /// `[h2, http/1.1]`. The `obfs=xhttp` arm is the XHTTP sockets' own
+    /// path and does not reach this helper.
+    pub fn h2_session_alpn(&self, pre_switch: bool) -> Vec<Vec<u8>> {
+        let cfg: Vec<Vec<u8>> = if self.alpn.is_empty() {
+            Vec::new()
+        } else {
+            self.alpn
+                .split(',')
+                .map(|s| s.trim().as_bytes().to_vec())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        if pre_switch || !self.supports_http2() {
+            return cfg;
+        }
+        if cfg.iter().any(|a| a.as_slice() == b"h2") {
+            cfg
+        } else {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        }
+    }
+
+    /// The leg socket's TLS arm for this node as a chain leg —
+    /// `maybeStartTLS`/`startTLSIfNeeded` ask the leg backend's
+    /// `backendTlsSettings`, whose gate is per-class:
+    ///
+    ///   - `DLWSSBackend`: `flags&0x80` (`obfs` `ssl`/`wss`) or
+    ///     `supportsBackendTLS`.
+    ///   - SSR/Snell/Socks5/HTTP/Gost/GFWPress: `supportsBackendTLS`.
+    ///   - `DLWVmessBackend`: `flags&0x1000` — `tls && !mux`, except the
+    ///     `obfs=h2|grpc` arm clears it at connect; a `h2_switched`
+    ///     node set the bit on its pre-switch server (`obfs` wasn't
+    ///     `h2` yet).
+    ///   - `DLWTrojanBackend`: `!mux` — near-unconditional.
+    ///   - `DLWBrookBackend`: `flags&2` — `obfs=wss` only.
+    ///
+    /// A `needsTLSWrapBackend && supportsPluginMux` node is wrapped in
+    /// a `DLWTLSBackend`; `DLWChainBackend backendTlsSettings` defers to
+    /// that forward which lacks the selector → the leg socket arms
+    /// nothing (the wrap speaks TLS on the inner stream itself).
+    pub fn chain_leg_tls(&self) -> bool {
+        if self.needs_tls_wrap() && self.supports_plugin_mux() {
+            return false;
+        }
+        match self.kind.as_str() {
+            "Vmess" | "VLESS" => {
+                self.tls
+                    && !self.mux
+                    && (self.h2_switched || !matches!(self.obfs.as_str(), "h2" | "grpc"))
+            }
+            "Trojan" => !self.mux,
+            "Brook" => self.obfs == "wss",
+            "Shadowsocks" => {
+                matches!(self.obfs.as_str(), "ssl" | "wss") || self.supports_backend_tls()
+            }
+            _ => self.supports_backend_tls(),
+        }
+    }
+
     /// `-[DLWServer supportsUdp]` (0x1000669cc) — the UDP-capable type
     /// table: SS/SSR/Vmess/VLESS/Socks5/SSocks5/Brook/Trojan/AnyTLS/
     /// Sudoku/TUIC/Mieru/Juicity/WireGuard/OpenConnect/TrustTunnel/
@@ -2295,45 +2370,69 @@ impl H2Pool {
         Ok(s)
     }
 
-    /// The ALPN list `tlsSettingsWithPeer` would offer for this node's h2
-    /// socket when the *caller* owns the TLS handshake (a chain leg whose
-    /// pipe is not TLS'd yet). Consumes the same first-connect suppression
-    /// `conn` applies internally — the leg that triggered the promotion
-    /// negotiated pre-switch.
-    pub fn alpn(&self, srv: &Server) -> Vec<Vec<u8>> {
-        if !srv.alpn.is_empty() {
-            return srv
-                .alpn
-                .split(',')
-                .map(|s| s.trim().as_bytes().to_vec())
-                .collect();
-        }
-        if self
-            .promoted_first
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Vec::new();
-        }
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-    }
-
     /// `-[DLWChainSocket switchToHTTP2]` — a chain leg promotes by
     /// re-parenting its already-connected pipe into an h2 session. The
     /// session is NOT pooled: `sessionForConnection:` groups by the
     /// underlying connection, and every `dial_over` arrives on a fresh
     /// forward-pipe connect — pooling it would let a later *direct*
     /// `conn()` mux-pick a pipe that runs through the forward hop.
+    ///
+    /// The leg socket's own TLS (`maybeStartTLS` → the leg backend's
+    /// `backendTlsSettings`, `Server::chain_leg_tls`) is armed here: the
+    /// pipe the forward hop produced is plaintext to the node. A wrapped
+    /// node (`needsTLSWrapBackend && supportsPluginMux`) answers false —
+    /// its leg socket has no settings (`DLWChainBackend` defers to the
+    /// `DLWTLSBackend` forward, which lacks the selector) and the wrap
+    /// TLSs the inner stream. `promoted_first` is consumed either way:
+    /// this socket is the one the promotion fired on.
     pub fn attach(
         &self,
         io: Box<dyn Stream>,
         srv: &Server,
     ) -> io::Result<Arc<crate::h2mux::H2MuxSession>> {
+        let pre_switch = self
+            .promoted_first
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        let io = if srv.chain_leg_tls() && !io.is_tls() {
+            // `backendTlsSettings` → `tlsSettingsWithPeer` on
+            // `tlsPeerWithAllowInsecure:` — except `plugin=shadow-tls` on
+            // a non-selfTLS kind takes `_backendPluginTlsSettings`.
+            let (peer, insecure) = if srv.plugin == "shadow-tls" && !srv.supports_self_tls() {
+                srv.plugin_tls_peer()
+            } else {
+                srv.tls_peer()
+            };
+            Box::new(crate::tls::connect_over_resolved(
+                io,
+                &peer,
+                &srv.host,
+                Arc::new(crate::tls::public_roots()),
+                &srv.h2_session_alpn(pre_switch),
+                insecure,
+                &srv.fragment_cfg(),
+                srv.pin_sha256(),
+                srv.client_auth(),
+            )?) as Box<dyn Stream>
+        } else {
+            io
+        };
         crate::h2mux::H2MuxSession::attach(io, srv)
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.sessions.lock().unwrap().len()
+    }
+
+    /// Test hook for the flag-consuming ALPN `attach` applies internally:
+    /// `h2_session_alpn(pre_switch)` with `pre_switch` read-and-cleared from
+    /// `promoted_first`.
+    #[cfg(test)]
+    pub fn alpn(&self, srv: &Server) -> Vec<Vec<u8>> {
+        srv.h2_session_alpn(
+            self.promoted_first
+                .swap(false, std::sync::atomic::Ordering::SeqCst),
+        )
     }
 }
 
@@ -2373,27 +2472,13 @@ pub struct TlsBackend {
 }
 
 impl TlsBackend {
-    /// `-[DLWServer alpns]` evaluated for the wrap's TLS leg: a configured
-    /// `alpn=` list wins verbatim; an already-h2 node (`supportsHTTP2` —
-    /// configured or switched) defaults to `[h2, http/1.1]`; a
-    /// promotion-pending node (`maybeSupportsHTTP2` — `h2` flag set, not
-    /// yet switched) negotiated pre-switch, so no h2 default. Other
-    /// servers carry no ALPN on the wrap.
+    /// `tlsSettingsWithPeer:`'s ALPN arm for the wrap's TLS leg —
+    /// `Server::h2_session_alpn(false)`: an already-h2 node defaults to
+    /// `[h2, http/1.1]` unless its configured list already carries `h2`;
+    /// a promotion-pending or ordinary node offers `alpn=` verbatim (or
+    /// nothing when unset).
     fn wrap_alpn(srv: &Server) -> Vec<Vec<u8>> {
-        if !srv.alpn.is_empty() {
-            return srv
-                .alpn
-                .split(',')
-                .map(|s| s.trim().as_bytes().to_vec())
-                .collect();
-        }
-        // `supportsHTTP2` alone: `maybeSupportsHTTP2` is never true once
-        // armed, and a promotion-pending node (`h2` set, not yet
-        // `supportsHTTP2`) negotiated this TLS leg pre-switch — empty.
-        if srv.supports_http2() {
-            return vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        }
-        Vec::new()
+        srv.h2_session_alpn(false)
     }
 
     pub fn new(srv: &Server) -> Self {
@@ -4320,6 +4405,77 @@ mod mux_dispatch_tests {
             "configured alpn verbatim"
         );
         assert!(TlsBackend::wrap_alpn(&s("Vmess")).is_empty());
+    }
+
+    /// `tlsSettingsWithPeer`'s `supportsHTTP2` arm (0x1000ae764:242) — a
+    /// configured `alpn=` wins only while it already lists `h2`; anything
+    /// else is replaced by `[h2, http/1.1]`. On a pre-switch handshake
+    /// (`supportsHTTP2` false) the list passes verbatim.
+    #[test]
+    fn h2_session_alpn_obeys_the_contains_h2_gate() {
+        // Configured h2 node + h2-less `alpn=` → forced default.
+        let mut srv = s("Vmess");
+        srv.obfs = "h2".into();
+        srv.alpn = "dot".into();
+        assert_eq!(
+            srv.h2_session_alpn(false),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "supportsHTTP2 forces the default over a non-h2 list"
+        );
+        // Same list verbatim once `h2` is among the entries.
+        srv.alpn = "h2, dot".into();
+        assert_eq!(
+            srv.h2_session_alpn(false),
+            vec![b"h2".to_vec(), b"dot".to_vec()]
+        );
+        // Pre-switch (`connect_promoted` / pending wrap): the
+        // `!supportsHTTP2` arm — the configured list rides verbatim.
+        srv.alpn = "dot".into();
+        assert_eq!(srv.h2_session_alpn(true), vec![b"dot".to_vec()]);
+        srv.alpn = String::new();
+        assert!(srv.h2_session_alpn(true).is_empty());
+        // Ordinary node — `!supportsHTTP2` arm unconditionally.
+        let mut srv = s("Vmess");
+        srv.alpn = "h2".into();
+        assert_eq!(srv.h2_session_alpn(false), vec![b"h2".to_vec()]);
+    }
+
+    /// `maybeStartTLS`/`startTLSIfNeeded` — the chain leg socket arms TLS
+    /// per the leg backend's `backendTlsSettings` gate, not the session's
+    /// unconditional answer.
+    #[test]
+    fn chain_leg_tls_mirrors_the_per_backend_gate() {
+        // Trojan legs arm unless `mux` — `backendTlsSettings` has no flag
+        // gate for this class.
+        let mut srv = s("Trojan");
+        srv.obfs = "h2".into();
+        assert!(srv.chain_leg_tls());
+        srv.mux = true;
+        assert!(!srv.chain_leg_tls());
+        // Vmess/VLESS: `tls && !mux` with the `obfs=h2|grpc` connect-time
+        // clear — a configured h2 leg stays plaintext, a *switched* one
+        // keeps the bit its pre-switch server set.
+        let mut srv = s("Vmess");
+        srv.obfs = "h2".into();
+        srv.tls = true;
+        assert!(!srv.chain_leg_tls(), "configured h2 cleared the flag");
+        srv.h2_switched = true;
+        assert!(srv.chain_leg_tls(), "promoted node armed pre-switch");
+        // SS: `ssl`/`wss` obfs (flag 0x80) or `supportsBackendTLS` —
+        // `tls` alone arms it through `supportsSelfTLS`.
+        let mut srv = s("Shadowsocks");
+        srv.obfs = "h2".into();
+        assert!(!srv.chain_leg_tls());
+        srv.tls = true;
+        assert!(srv.chain_leg_tls(), "tls flag → supportsBackendTLS");
+        // The wrap exclusion: `needsTLSWrapBackend && supportsPluginMux`
+        // hands TLS to the `DLWTLSBackend` forward — no leg TLS.
+        let mut srv = s("Trojan");
+        srv.tls = true;
+        srv.plugin = "v2ray-plugin".into();
+        srv.plugin_param = "{}".into();
+        assert!(srv.needs_tls_wrap() && srv.supports_plugin_mux());
+        assert!(!srv.chain_leg_tls(), "wrapped node — the forward owns TLS");
     }
 
     /// `-[DLWChainSocket setServer:]` — the socket-type precedence.

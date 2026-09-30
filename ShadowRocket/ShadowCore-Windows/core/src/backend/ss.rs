@@ -598,21 +598,13 @@ impl Shadowsocks {
             )?))
         };
         // `supportsHTTP2` — the socket IS the pooled `DLWHTTP2Session`:
-        // the chain leg's pipe (TLS'd by the caller's wrap when
-        // `tls_ready`, else TLS'd here per `backendTlsSettings`) becomes
-        // a member stream the record layer rides. `grpc` is the same
-        // session with the grpc wire dialect. The predicate gates it —
-        // `plugin mode=http2|grpc` leaves `obfs` empty.
+        // `attach` arms the leg's TLS itself when the backend's
+        // `backendTlsSettings` gate fires (`Server::chain_leg_tls`), so a
+        // wrap-fed pipe (`tls_ready`) and a plain forward pipe both land
+        // correctly. `grpc` is the same session with the grpc wire
+        // dialect. The predicate gates it — `plugin mode=http2|grpc`
+        // leaves `obfs` empty.
         if srv.supports_http2() {
-            // TLS gate mirrors `connect_opt`: the server `tls` switch or
-            // the plugin's `tls` flag — `mode=http2|grpc` is a plugin-mode
-            // promotion where `srv.tls` itself can stay off.
-            let wants_tls = srv.tls || srv.plugin_param_get("tls").is_some();
-            let io = if wants_tls {
-                tls_io(io, &self.h2_pool.alpn(srv))?
-            } else {
-                io
-            };
             let sess = self.h2_pool.attach(io, srv)?;
             return Ok(Box::new(sess.open()?));
         }

@@ -866,37 +866,41 @@ impl H2MuxSession {
             .ok_or(io::ErrorKind::NotFound)?;
         let tcp = TcpStream::connect(addr)?;
         tcp.set_nodelay(true).ok();
-        // `backendPluginTlsSettings` — v2ray-plugin's `tls` flag or the
-        // server `tls` switch; peer name per `pluginTLSPeer`/sni/host.
-        let tls_on = srv.tls || srv.plugin_param_get("tls").is_some();
+        // Two TLS regimes: the *promoted* socket (`suppress_alpn`) was a
+        // plain backend socket whose `maybeStartTLS` consulted the
+        // backend's `backendTlsSettings` gate on the pre-switch server —
+        // `Server::chain_leg_tls` mirrors those per-class gates. Every
+        // other connect is the h2 session's own socket:
+        // `-[DLWHTTP2Session tlsSettingsForTcpSocket:]` never answers an
+        // empty dict (`supportsPlugin` → `backendPluginTlsSettings`, else
+        // `backendTlsSettings`), so `startTLS:` always runs — `obfs=h2`
+        // with `tls` off still negotiates TLS on the wire.
+        let tls_on = !suppress_alpn || srv.chain_leg_tls();
+        let (peer, insecure) = if suppress_alpn {
+            // The backend's `backendTlsSettings` — `plugin=shadow-tls` on
+            // a non-selfTLS kind routes to `_backendPluginTlsSettings`.
+            if srv.plugin == "shadow-tls" && !srv.supports_self_tls() {
+                srv.plugin_tls_peer()
+            } else {
+                srv.tls_peer()
+            }
+        } else if srv.supports_plugin() {
+            // The session's `supportsPlugin` arm — plugin peer +
+            // `pluginParam.allowInsecure`.
+            srv.plugin_tls_peer()
+        } else {
+            srv.tls_peer()
+        };
+        let alpn = srv.h2_session_alpn(suppress_alpn);
+        let roots = Arc::new(crate::tls::public_roots());
         let io: Box<dyn Stream> = if tls_on {
-            let sni = if !srv.sni.is_empty() {
-                srv.sni.clone()
-            } else if let Some(p) = srv.plugin_param_get("peer") {
-                p
-            } else if let Some(h) = srv.plugin_param_get("host") {
-                h
-            } else {
-                srv.host.clone()
-            };
-            let alpn: Vec<Vec<u8>> = if !srv.alpn.is_empty() {
-                srv.alpn
-                    .split(',')
-                    .map(|s| s.trim().as_bytes().to_vec())
-                    .collect()
-            } else if suppress_alpn {
-                Vec::new()
-            } else {
-                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-            };
-            let roots = Arc::new(crate::tls::public_roots());
             Box::new(crate::tls::connect_resolved(
                 tcp,
-                &sni,
+                &peer,
                 &srv.host,
                 roots,
                 &alpn,
-                srv.allow_insecure,
+                insecure,
                 &srv.fragment_cfg(),
                 srv.pin_sha256(),
                 srv.client_auth(),
@@ -1808,7 +1812,12 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (port, _h) = echo_peer("200", 0, tx);
         let srv = live_srv("h2", port);
-        let sess = H2MuxSession::connect(&srv).unwrap();
+        // A configured `connect` always TLSs (the session's
+        // `tlsSettingsForTcpSocket:` never answers empty). The plaintext
+        // loopback models the *promoted* socket: `chain_leg_tls` is off
+        // for a `Vmess` `obfs=h2` node without `tls`, so the pre-switch
+        // leg stayed cleartext — `connect_promoted` is that path.
+        let sess = H2MuxSession::connect_promoted(&srv).unwrap();
         let mut m1 = sess.open().unwrap();
         let mut m2 = sess.open().unwrap();
         m1.write_all(b"one").unwrap();
@@ -1869,7 +1878,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let (port, _h) = echo_peer("404", 0, tx);
         let srv = live_srv("grpc", port);
-        let sess = H2MuxSession::connect(&srv).unwrap();
+        let sess = H2MuxSession::connect_promoted(&srv).unwrap();
         let mut m = sess.open().unwrap();
         m.write_all(b"payload").unwrap();
         m.set_nonblocking(true).unwrap();
@@ -1897,7 +1906,7 @@ mod tests {
         // EOF with the member mid-flight.
         let (port, h) = echo_peer("200", 1, tx);
         let srv = live_srv("h2", port);
-        let sess = H2MuxSession::connect(&srv).unwrap();
+        let sess = H2MuxSession::connect_promoted(&srv).unwrap();
         let mut m = sess.open().unwrap();
         m.write_all(b"x").unwrap();
         let mut buf = [0u8; 8];

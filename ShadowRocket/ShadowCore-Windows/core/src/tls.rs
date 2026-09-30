@@ -870,6 +870,10 @@ impl Stream for TlsStream {
         }))
     }
 
+    fn is_tls(&self) -> bool {
+        true
+    }
+
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         let mut s = self.inner.lock().expect("tls session");
         s.io.sock.set_nonblocking(on)?;
