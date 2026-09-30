@@ -1116,3 +1116,18 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
     sodium-aes 12, aegis-128l 16, aegis-256 32, aez 16, lea 12,
     rabbit 8, deoxys 15 — all inside our Dispatch's set_iv ranges.
   Tests: cipher::tests 37 passed / 0 failed / 3 ignored; backend::ss 37.
+- UDP write dispatcher `sub_10010FE5C` verified: `+115` → `sub_10010F918`;
+  classic → fresh `arc4random` salt + `sub_10010FBF0` re-derivation per
+  datagram, `salt‖sealed` — matches `ssr::cipher::Encryptor::encrypt_udp`
+  (its `iv_len` table already mirrors `dword_10055F540`, so the
+  `sodium-aes-256-gcm` salt fix covers UDP too). `sub_10017BB74`/
+  `sub_10017BA68` are the SSR UDP auth-HMAC arms, not SS.
+- `sub_10010F918` field-level re-verification: request `padlen16` is
+  literal 0; EID lands at `[pad?‖salt8‖ctr8‖]`+0 — AES wire `[ECB(blk0)‖
+  EID‖AEAD]`, chacha `[pad24‖seal{salt8‖ctr8‖hdr‖payload}]` because the
+  `+116`-chacha arm is dead code (method 35 never parses a user key).
+- `sub_10017B63C` write dispatch closed: non-chunked-only 35-byte EIH
+  prefix `[0001‖seed16‖10‖rand16]` — none of our chunked methods reach it.
+- `sub_100110228` `v9`/`v22` loop = `ceil(len/0x3FFF)` chunking with a
+  0x3FFF cap — our `MAX_CHUNK` conforms; `cipher+104==8`'s 2014 cap is
+  Brook-only.
