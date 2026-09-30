@@ -447,6 +447,16 @@ impl Decision {
     pub fn mark_quic_blocked(&mut self) {
         self.flags |= F_QUIC_BLOCKED;
     }
+
+    /// `asyncMatchPolicyWithResult:` — an explicit `X-Surge-Policy` header
+    /// skips the whole rule consult and builds a bare `value=16` result
+    /// naming the uppercased policy; `maybeVpnWithHost:` then chases it
+    /// like any named answer.
+    pub fn policy_named(policy: &str) -> Decision {
+        let mut d = Decision::new(V_VPN);
+        d.name = Some(policy.to_uppercase());
+        d
+    }
 }
 
 // -- tables ------------------------------------------------------------------

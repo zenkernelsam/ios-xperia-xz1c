@@ -2357,3 +2357,53 @@ applies the collected range edits in reverse:
 Tests `http_forward_rewrites_the_head_when_hop_headers_declare_it` and
 `http_forward_preserves_connection_and_upgrade_on_an_upgrade_request`.
 `cargo test --release inbound::` — 34 pass / 0 fail.
+
+## A122 — HTTP inbound consults `ruleOfUrl:userAgent:host:port:`
+
+IDA chain settled: `lookupWithPendingData:` → `asyncMatchRuleWithBlock:`
+(0x10011E11C) — `policy.length` (X-Surge-Policy, or the bearer-token
+policy from `getPolicy:skipScripting:fromValue:`) preempts everything via
+`asyncMatchPolicyWithResult:` (fresh result, value=0x10, name =
+UPPERCASED policy → `maybeVpnWithHost:name:`); otherwise
+`ruleOfUrl:userAgent:host:port:` → `maybeVpnWithHost:`. SOCKS5 stays on
+`routingRuleOfDomain:port:` — it never sees the url tier.
+`lookupWithPendingData:result:` arm order (0x10019475C): `isReject` →
+`rejectWithResult:`; `isRedirect` → `redirect:` with result.url;
+`result.url != nil` → `rewriteRequestWithUrl:block:` re-points the
+stream (host/port/flags 0x8000/0x40000/0x10000 + block gets the new
+Host/path tail); then vpn → `connectToProxyHost:onPort:result:` else
+`lookupHost:port:` + `usage.direct`, both after the
+`flags & 0x1800` head-rewrite pass.
+
+Header-commit map (sub_10001CE4C, classes from sub_10001D104's
+incremental trie): 2 = proxy-authorization (also feeds
+`getPolicy:skipScripting:fromValue:` → allowScripting + policy),
+4 = host, 6 = user-agent, 10 = x-surge-skip-scripting (value != "true" →
+allowScripting), 12 = x-surge-policy (`setPolicy:` the raw STRING).
+
+Reject decode (`rejectDataWithResult:` / `rejectDataWithName:`):
+nameless value → `v11 = (value>>8) & (v&0x10 ? 63 : 15)` — subtype 6/7
+silent, non-plain-HTTP → `rejectNoneData` (404), plain-HTTP subtype 1
+dict / 2 array / 3-4 gif / 8 video / else **200 OK** (a DOMAIN,REJECT on
+a plain GET really answers 200, not 404 — the 404 test was corrected);
+named → "REJECT-DROP" silent, non-plain → 404, else the name table with
+plain "REJECT" → 404. SOCKS5 isReject → `socks5Reject` (status 2)
+unconditionally — REJECT-DROP is not silent there.
+
+Url-rewrite match semantics (`ruleOfUrl:routingResult:` +
+`pcreExecuteWithString:macthed:`): `isRewrite` is exactly
+{302, 307, HEADER}; any other policy (DIRECT/PROXY/REJECT/named) is
+match-only — `result.url = nil`, the replacement string is ignored, the
+rule only routes (name = `lookupMatchedPolicy:`'s answer, so url-rule
+REJECT answers the named 404).
+
+Wired: `Request` carries `url`/`user_agent`/`policy`/`method_get_or_head`
+from the parsed head; `decide` picks policy-preempt vs the url chain vs
+the SOCKS5 routing chain; `Pick::Redirect` answers 302 (GET/HEAD) or 307
+via `reject::redirect_response`; `Pick::Reject` feeds
+`reject::reject_data(name, value, plain_http)` — SOCKS5 overrides to
+status-2; the rewrite arm re-points `req.target` and runs
+`tcp_sniff::rewrite_head(head, host, path)` for forward requests.
+Tests: 302/307 redirect, url-rule match-only routing, USER-AGENT tier,
+X-Surge-Policy preemption (404), nameless REJECT → 200 on GET / 404 on
+CONNECT, SOCKS5 status-2. `cargo test inbound::` — 41 pass / 0 fail.

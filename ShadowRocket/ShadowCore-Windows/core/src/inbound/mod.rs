@@ -37,7 +37,21 @@ pub struct Request {
     reply: Reply,
     /// `pendingData` — a non-CONNECT request head the dial writes to the
     /// node verbatim before the relay takes over (`processAndSendData`).
+    /// The `rewriteRequestWithHost:path:hop:` pass runs on it after the
+    /// rule consult, not during the handshake.
     head: Vec<u8>,
+    /// `stream.url` — the raw request-target: CONNECT's `h:port`
+    /// authority, a forward's absolute/origin URI. `None` for SOCKS5 —
+    /// that arm consults `routingRuleOfDomain|Host:port:` and never sees
+    /// the url tier.
+    pub(crate) url: Option<String>,
+    /// `User-Agent` — the UA tier of `ruleOfUrl:userAgent:host:port:`.
+    pub(crate) user_agent: Option<String>,
+    /// `X-Surge-Policy` — an explicit policy preempts the whole rule
+    /// consult (`asyncMatchPolicyWithResult:`).
+    pub(crate) policy: Option<String>,
+    /// llhttp GET/HEAD — the redirect arm's 302/307 split.
+    pub(crate) method_get_or_head: bool,
 }
 
 /// The answer shape a parsed request expects.
@@ -56,6 +70,10 @@ impl Request {
             target,
             reply: Reply::Socks5,
             head: Vec::new(),
+            url: None,
+            user_agent: None,
+            policy: None,
+            method_get_or_head: false,
         }
     }
 
@@ -66,24 +84,52 @@ impl Request {
             target,
             reply: Reply::Socks5Udp,
             head: Vec::new(),
+            url: None,
+            user_agent: None,
+            policy: None,
+            method_get_or_head: false,
         }
     }
+}
 
-    pub(crate) fn http(target: String) -> Request {
+/// What an HTTP parse hands to `asyncMatchRuleWithBlock:` — the request
+/// fields the rule consult and its redirect/rewrite arms read.
+#[derive(Default)]
+pub(crate) struct HttpMeta {
+    /// `stream.url` — the request-target verbatim.
+    pub url: String,
+    pub user_agent: Option<String>,
+    /// `X-Surge-Policy` — `setPolicy:`'s payload.
+    pub policy: Option<String>,
+    pub method_get_or_head: bool,
+}
+
+impl Request {
+    /// CONNECT: the target *is* the authority, and the stream's `url`
+    /// records it verbatim (`on_url` accumulates the authority form).
+    pub(crate) fn http(meta: HttpMeta) -> Request {
         Request {
-            target,
+            target: meta.url.clone(),
             reply: Reply::HttpConnect,
             head: Vec::new(),
+            url: Some(meta.url),
+            user_agent: meta.user_agent,
+            policy: meta.policy,
+            method_get_or_head: meta.method_get_or_head,
         }
     }
 
     /// A plain request: `host:port` from the absolute URI or the `Host`
-    /// header, the head carried verbatim as the pending payload.
-    pub(crate) fn http_forward(target: String, head: Vec<u8>) -> Request {
+    /// header, the raw head carried as the pending payload.
+    pub(crate) fn http_forward(target: String, head: Vec<u8>, meta: HttpMeta) -> Request {
         Request {
             target,
             reply: Reply::HttpForward,
             head,
+            url: Some(meta.url),
+            user_agent: meta.user_agent,
+            policy: meta.policy,
+            method_get_or_head: meta.method_get_or_head,
         }
     }
 
@@ -123,6 +169,19 @@ impl Request {
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n",
                 );
             }
+        }
+    }
+
+    /// The rule-reject answer — `rejectWithResult:` →
+    /// `rejectDataWithResult:`'s table for HTTP kinds (plain-HTTP is the
+    /// `0x1000` non-CONNECT bit), and `socks5ConnectWithType:`'s status-2
+    /// reply for SOCKS5. `None` = the swallow: keep reading, answer
+    /// nothing (REJECT-DROP's shape).
+    fn reject_reply(&self, c: &mut Conn, name: Option<&str>, value: u64) -> Option<Vec<u8>> {
+        match self.reply {
+            Reply::Socks5 | Reply::Socks5Udp => Some(socks5_reply(c, 2)),
+            Reply::HttpConnect => crate::reject::reject_data(name, value, false),
+            Reply::HttpForward => crate::reject::reject_data(name, value, true),
         }
     }
 }
@@ -567,24 +626,51 @@ fn handle(
     // The `PolicyFeedback` pair — the bound node plus the group that
     // produced it — reported on the dial's success/failure.
     let mut feedback: Option<(crate::backend::Server, Option<String>)> = None;
+    let mut req = req;
+    let mut rewrite: Option<Rewrite> = None;
     if let Some(consult) = &consult {
-        match decide(&req.target, consult) {
-            Pick::Reject { silent } => {
-                if !silent {
-                    // `rejectNoneData`: an HTTP 404 the original writes to
-                    // whatever asked, SOCKS5 included.
-                    let _ = conn.write_all(http_response(404).as_bytes());
-                } else {
+        let (pick, rw) = decide(&req, consult);
+        rewrite = rw;
+        match pick {
+            Pick::Reject { name, value } => {
+                match req.reject_reply(&mut conn, name.as_deref(), value) {
+                    Some(answer) => {
+                        let _ = conn.write_all(&answer);
+                    }
                     // REJECT-DROP answers with nothing and keeps reading -
                     // the client's data is swallowed until it gives up.
-                    let mut sink = [0u8; 4096];
-                    loop {
-                        match conn.read(&mut sink) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {}
+                    None => {
+                        let mut sink = [0u8; 4096];
+                        loop {
+                            match conn.read(&mut sink) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
                         }
                     }
                 }
+                return Ok(());
+            }
+            // `redirect:` — a url-rule's 302/307 answer; nothing dials.
+            Pick::Redirect { url } => {
+                let _ = conn.write_all(&crate::reject::redirect_response(
+                    &url,
+                    req.method_get_or_head,
+                ));
+                return Ok(());
+            }
+            Pick::Drop => {
+                let mut sink = [0u8; 4096];
+                loop {
+                    match conn.read(&mut sink) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                return Ok(());
+            }
+            Pick::Refuse => {
+                req.refuse(&mut conn);
                 return Ok(());
             }
             Pick::Direct { backend, is_final } => {
@@ -605,6 +691,18 @@ fn handle(
                 feedback = server.map(|s| (s, group));
             }
         }
+    }
+    // `rewriteRequestWithUrl:` re-pointed the dial; and for a forwarded
+    // request the pending head takes `rewriteRequestWithHost:path:hop:` —
+    // the nil-nil pass when no rewrite applied (`flags & 0x1800` arm).
+    if let Some(rw) = &rewrite {
+        if req.reply == Reply::HttpForward {
+            req.head =
+                crate::tcp_sniff::rewrite_head(&req.head, rw.host.as_deref(), rw.path.as_deref());
+        }
+        req.target = rw.target.clone();
+    } else if req.reply == Reply::HttpForward {
+        req.head = crate::tcp_sniff::rewrite_head(&req.head, None, None);
     }
     let remote = match carrier.dial(&req.target) {
         Ok(remote) => {
@@ -770,8 +868,17 @@ fn handle(
 
 /// The carrier a rule decision picks for a request.
 enum Pick {
-    /// REJECT - `silent` is the drop subtype's nothing-back shape.
-    Reject { silent: bool },
+    /// REJECT — the result's `name`/`value` feed `rejectDataWithResult:`'s
+    /// table (or SOCKS5's status-2); a `None` answer is the swallow.
+    Reject { name: Option<String>, value: u64 },
+    /// `isRedirect` — the url-rule 302/307 arm (`redirect:`).
+    Redirect { url: String },
+    /// Sink the stream silently — answers with nothing and keeps reading.
+    /// `DLWTailscaleSocket` decisions land here: unimplemented, so refuse
+    /// quietly rather than let them ride the proxy backend.
+    Drop,
+    /// `backendWithServer:` failing — the protocol's generic refusal.
+    Refuse,
     /// DIRECT - carried by the consult's direct backend when one is wired.
     /// `is_final` is the answer's `isFinalRule`: the dns-direct-fallback
     /// consult keeps a final answer rather than asking `ruleOfFinal` again.
@@ -820,18 +927,41 @@ fn bind(consult: &Consult, d: &mut crate::rules::Decision, host: Option<&str>) {
     }
 }
 
+/// The `rewriteRequestWithUrl:` plan — a url-rule match re-points the
+/// dial target and, for a forwarded request, the pending head's
+/// request-target (`path`) and `Host` line (`host`, only when it
+/// changed).
+struct Rewrite {
+    target: String,
+    host: Option<Vec<u8>>,
+    path: Option<Vec<u8>>,
+}
+
 /// `lookupWithPendingData:result:` reduced to the fields a socket request
-/// carries: a name, or an address, plus a port.
-fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
+/// carries. The consult is protocol-shaped: an explicit `X-Surge-Policy`
+/// preempts everything (`asyncMatchPolicyWithResult:`), HTTP asks
+/// `ruleOfUrl:userAgent:host:port:`, and SOCKS5 asks
+/// `routingRuleOfDomain|Host:port:` — it never sees the url tier.
+fn decide(req: &Request, consult: &Arc<Consult>) -> (Pick, Option<Rewrite>) {
     let rules = &consult.rules;
-    let (host, port) = split_target(target);
+    let (host, port) = split_target(&req.target);
     let literal = host.parse::<std::net::IpAddr>().ok();
     let literal_s = literal.as_ref().map(|ip| ip.to_string());
-    let mut d = rules.routing_rule_of_domain_ip_port(
-        if literal.is_none() { Some(host) } else { None },
-        literal_s.as_deref(),
-        port,
-    );
+    let http = matches!(req.reply, Reply::HttpConnect | Reply::HttpForward);
+    let mut d = match req.policy.as_deref().filter(|p| http && !p.is_empty()) {
+        Some(policy) => crate::rules::Decision::policy_named(policy),
+        None if http => rules.rule_of_url_user_agent_host_port(
+            req.url.as_deref().unwrap_or(""),
+            req.user_agent.as_deref().unwrap_or(""),
+            host,
+            port,
+        ),
+        None => rules.routing_rule_of_domain_ip_port(
+            if literal.is_none() { Some(host) } else { None },
+            literal_s.as_deref(),
+            port,
+        ),
+    };
     // `needsResolve`: `asyncLookupHost:` resolves the name, then the question
     // is asked again as `routingRuleOfIp:resolved:YES`. A failed attempt still
     // marks the answer resolved - a proxy carries the name regardless, and a
@@ -873,6 +1003,8 @@ fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
             dest_ip: resolved_ip,
             port,
             protocol: Some("TCP".to_string()),
+            user_agent: req.user_agent.clone(),
+            url: req.url.clone(),
             ..Default::default()
         };
         rules.match_logical(&mut meta, &mut d, &mut |m| {
@@ -892,11 +1024,59 @@ fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
         });
     }
     bind(consult, &mut d, Some(host));
+    // The dispatch order `lookupWithPendingData:result:` uses: reject
+    // first, then the url arms (redirect, rewrite), then the carrier.
     if d.is_reject() {
-        return Pick::Reject {
-            silent: d.is_reject_drop(),
-        };
+        return (
+            Pick::Reject {
+                name: d.name.clone(),
+                value: d.value,
+            },
+            None,
+        );
     }
+    if http {
+        if d.is_redirect() {
+            return (
+                Pick::Redirect {
+                    url: d.url.take().unwrap_or_default(),
+                },
+                None,
+            );
+        }
+        // A HEADER answer's wrapper carries the rewrite half; the routing
+        // half it wraps settles the carrier.
+        let mut rewrite_url = d.url.clone();
+        if d.is_header() {
+            if let Some(inner) = d.result.take() {
+                d = *inner;
+            }
+            if rewrite_url.is_none() {
+                rewrite_url = d.url.clone();
+            }
+        }
+        if let Some(u) = rewrite_url {
+            // `rewriteRequestWithUrl:` — a substituted string that does
+            // not parse as `scheme://authority` (a HEADER payload) leaves
+            // target and head alone.
+            if u.as_bytes().windows(3).any(|w| w == b"://") {
+                let (h, tail, p) = crate::tcp_sniff::rewrite_target(&u, Some(host));
+                let dial_host = h.clone().unwrap_or_else(|| host.to_string());
+                let rewrite = Rewrite {
+                    target: format!("{dial_host}:{p}"),
+                    host: h.map(String::into_bytes),
+                    path: tail.map(String::into_bytes),
+                };
+                return (carrier_pick(d, consult), Some(rewrite));
+            }
+        }
+    }
+    (carrier_pick(d, consult), None)
+}
+
+/// The carrier half of `lookupWithPendingData:result:` — everything past
+/// the reject/redirect/rewrite arms.
+fn carrier_pick(d: crate::rules::Decision, consult: &Arc<Consult>) -> Pick {
     if d.is_direct() {
         if let Some(direct) = &consult.direct {
             return Pick::Direct {
@@ -908,14 +1088,14 @@ fn decide(target: &str, consult: &Arc<Consult>) -> Pick {
     // `DLWTailscaleSocket` is not implemented — refuse rather than let a
     // tailscale decision silently ride the proxy backend.
     if d.is_tailscale() {
-        return Pick::Reject { silent: true };
+        return Pick::Drop;
     }
     let backend = match (&consult.dispatch, &d.server) {
         // `backendWithServer:` failing leaves the stream unable to
         // connect — refuse rather than ride the wrong node.
-        (Some(dispatch), Some(srv)) => match dispatch.backend_for(srv, rules) {
+        (Some(dispatch), Some(srv)) => match dispatch.backend_for(srv, &consult.rules) {
             Some(b) => Some(b),
-            None => return Pick::Reject { silent: false },
+            None => return Pick::Refuse,
         },
         _ => None,
     };
@@ -1662,10 +1842,11 @@ mod tests {
 
     /// `flags & 0x1800` on `lookupWithPendingData:result:` —
     /// `rewriteRequestWithHost:path:hop:` runs when `hasHopRequest` (a
-    /// `Connection: keep-alive`/`upgrade` token): an absolute-form target
-    /// is cut to origin-form and the hop lines (connection, keep-alive,
-    /// te, trailers, upgrade) are deleted; `proxy-*`/`transfer-encoding`
-    /// pass through. Without a hop token the head is sent as received.
+    /// `Connection` header or chunked `Transfer-Encoding`): an
+    /// absolute-form target is cut to origin-form; the hop lines
+    /// (connection, keep-alive, te, trailers, upgrade) go, and
+    /// `proxy-authenticate`/`proxy-authorization`/`proxy-connection`/
+    /// `transfer-encoding`/`x-surge-*` are deleted unconditionally.
     #[test]
     fn http_forward_rewrites_the_head_when_hop_headers_declare_it() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1691,8 +1872,9 @@ mod tests {
         let got = rx.recv().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&got),
-            "GET /x?q=1 HTTP/1.1\r\nHost: example.com:8080\r\nTrailer: y\r\nTransfer-Encoding: chunked\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic dQ==\r\nX-A: b\r\n\r\n",
-            "absolute-form cut to origin-form; hop lines deleted; the rest verbatim"
+            "GET /x?q=1 HTTP/1.1\r\nHost: example.com:8080\r\nTrailer: y\r\nX-A: b\r\n\r\n",
+            "absolute-form cut to origin-form; hop lines deleted; \
+             proxy-*/transfer-encoding/x-surge-* go unconditionally"
         );
         drop(c);
         h.join().unwrap().unwrap();
@@ -1733,6 +1915,206 @@ mod tests {
             "GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
             "Connection+Upgrade preserved, Keep-Alive deleted, URI cut to origin-form"
         );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `ruleOfUrl:userAgent:host:port:`'s redirect arm — a [URL Rewrite]
+    /// rule with the `302` policy makes `isRedirect` true, and the stream
+    /// answers `redirect:` with the substituted Location; nothing dials.
+    #[test]
+    fn http_forward_url_rule_redirects_with_302() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Targets(Arc::clone(&seen));
+        let consult = consult(
+            "[URL Rewrite]\n^http://r\\.test/(.*) http://go.test/$1 302\nFINAL,DIRECT",
+            None,
+            None,
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(backend), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://r.test/x HTTP/1.1\r\nHost: r.test\r\n\r\n")
+            .unwrap();
+        let mut rep = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !rep.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut b = [0u8; 512];
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => rep.extend_from_slice(&b[..n]),
+                Err(_) => break,
+            }
+            assert!(Instant::now() < deadline, "no redirect arrived");
+        }
+        let text = String::from_utf8_lossy(&rep);
+        assert!(
+            text.starts_with("HTTP/1.1 302 Found\r\n"),
+            "a GET gets the 302 shape: {text}"
+        );
+        assert!(
+            text.contains("Location: http://go.test/x\r\n"),
+            "the substituted url is the Location: {text}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing was dialled");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A non-GET redirect takes the 307 form — the method is carried
+    /// from the parsed head, not assumed.
+    #[test]
+    fn http_forward_url_rule_redirects_with_307_on_post() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Targets(Arc::clone(&seen));
+        let consult = consult(
+            "[URL Rewrite]\n^http://r\\.test/ http://go.test/ 302\nFINAL,DIRECT",
+            None,
+            None,
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(backend), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"POST http://r.test/x HTTP/1.1\r\nHost: r.test\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let mut rep = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !rep.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut b = [0u8; 512];
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => rep.extend_from_slice(&b[..n]),
+                Err(_) => break,
+            }
+            assert!(Instant::now() < deadline, "no redirect arrived");
+        }
+        let text = String::from_utf8_lossy(&rep);
+        assert!(
+            text.starts_with("HTTP/1.1 307 Temporary Redirect\r\n"),
+            "POST keeps the method under a 307: {text}"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A url-rule carrying a routing policy is match-only —
+    /// `isRewrite` is exactly {302, 307, HEADER}, so the result's `url`
+    /// is nil and the dial stays on the request's own authority. What
+    /// the match does is route: DIRECT beats the PROXY final.
+    #[test]
+    fn http_forward_url_rule_routes_without_repointing() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 2048];
+            let n = s.read(&mut b).unwrap();
+            tx.send(b[..n].to_vec()).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult(
+            "[URL Rewrite]\n^http://o\\.test/(.*) http://n.test/$1 DIRECT\nFINAL,PROXY",
+            None,
+            Some(direct),
+        );
+        let backend = Refuse;
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(backend), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/x HTTP/1.1\r\nHost: o.test\r\nX-A: b\r\n\r\n")
+            .unwrap();
+        let got = rx.recv().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            "GET http://o.test/x HTTP/1.1\r\nHost: o.test\r\nX-A: b\r\n\r\n",
+            "a match-only url rule leaves the head alone"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["o.test:80".to_string()],
+            "the url rule routed DIRECT; the dial kept the request authority"
+        );
+    }
+
+    /// The User-Agent tier sits inside the url chain — an HTTP forward
+    /// sees it where a SOCKS5 consult never would.
+    #[test]
+    fn http_forward_user_agent_rule_fires() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Targets(Arc::clone(&seen));
+        let consult = consult("USER-AGENT,*bot*,REJECT-DICT\nFINAL,DIRECT", None, None);
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(backend), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"GET http://ok.test/ HTTP/1.1\r\nHost: ok.test\r\nUser-Agent: curlbot/1.0\r\n\r\n",
+        )
+        .unwrap();
+        let mut rep = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !rep.ends_with(b"{}") {
+            let mut b = [0u8; 512];
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => rep.extend_from_slice(&b[..n]),
+                Err(_) => break,
+            }
+            assert!(Instant::now() < deadline, "no reject body arrived");
+        }
+        assert!(
+            rep.ends_with(b"{}"),
+            "REJECT-DICT's payload: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing was dialled");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `X-Surge-Policy` is `asyncMatchPolicyWithResult:` — the header
+    /// names a policy outright, preempting the whole rule consult. A
+    /// named REJECT is `rejectNoneData`'s 404, not the value-decode 200.
+    #[test]
+    fn x_surge_policy_preempts_the_rule_consult() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Targets(Arc::clone(&seen));
+        let consult = consult("FINAL,DIRECT", None, None);
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(backend), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"GET http://ok.test/ HTTP/1.1\r\nHost: ok.test\r\nX-Surge-Policy: REJECT\r\n\r\n",
+        )
+        .unwrap();
+        let mut rep = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !rep.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut b = [0u8; 512];
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => rep.extend_from_slice(&b[..n]),
+                Err(_) => break,
+            }
+            assert!(Instant::now() < deadline, "no reject reply arrived");
+        }
+        assert!(
+            rep.starts_with(b"HTTP/1.1 404 Not Found\r\n"),
+            "the named-policy arm answers rejectNoneData: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing was dialled");
         drop(c);
         h.join().unwrap().unwrap();
     }
@@ -2691,14 +3073,16 @@ mod tests {
         (at, handle)
     }
 
-    /// `rejectWithResult:` on a SOCKS5 stream writes `rejectNoneData` - an
-    /// HTTP 404 even to a client that asked in SOCKS - and nothing is dialled.
+    /// `socks5ConnectWithType:`'s `isReject` arm is `socks5Reject` — a
+    /// status-2 reply carrying the socket's localAddress as BND, sent for
+    /// every reject subtype on a SOCKS5 stream, and nothing is dialled.
     #[test]
-    fn a_reject_rule_answers_404_without_dialling() {
+    fn a_reject_rule_answers_status_2_on_socks5() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let backend = Targets(Arc::clone(&seen));
         let consult = consult("DOMAIN,bad.example,REJECT\nFINAL,PROXY", None, None);
         let (mut c, s) = pair();
+        let local = s.local_addr().unwrap();
         let h = thread::spawn(move || {
             handle(
                 s,
@@ -2710,6 +3094,71 @@ mod tests {
             )
         });
         socks5_connect(&mut c, "bad.example", 80);
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..4], &[0x05, 0x02, 0x00, 0x01], "status-2 reject");
+        let std::net::IpAddr::V4(ip) = local.ip() else {
+            panic!("the pair is v4")
+        };
+        assert_eq!(&rep[4..8], &ip.octets(), "BND = localAddress");
+        assert_eq!(rep[8..], local.port().to_be_bytes());
+        assert!(seen.lock().unwrap().is_empty(), "nothing was dialled");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// The HTTP side of the same rule goes through `rejectWithResult:` →
+    /// `rejectDataWithResult:` — a nameless value decodes its action
+    /// subtype, and subtype 0 (`REJECT`) is `reject200Data`: a bare 200.
+    /// The 404 shell is `rejectNoneData` — the named-policy arm's or the
+    /// non-plain-HTTP stream's answer.
+    #[test]
+    fn a_reject_rule_answers_200_on_plain_http() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Targets(Arc::clone(&seen));
+        let consult = consult("DOMAIN,bad.example,REJECT\nFINAL,PROXY", None, None);
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(backend), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://bad.example/x HTTP/1.1\r\nHost: bad.example\r\n\r\n")
+            .unwrap();
+        let mut rep = Vec::new();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !rep.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut b = [0u8; 512];
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => rep.extend_from_slice(&b[..n]),
+                Err(_) => break,
+            }
+            assert!(Instant::now() < deadline, "no reject reply arrived");
+        }
+        assert!(
+            rep.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "subtype 0 decodes to reject200Data: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing was dialled");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A CONNECT is not a plain-HTTP request — the same nameless REJECT
+    /// there gets `rejectNoneData`'s 404 (and the binary warns MITM is
+    /// needed for anything fancier).
+    #[test]
+    fn a_reject_rule_answers_404_on_connect() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Targets(Arc::clone(&seen));
+        let consult = consult("DOMAIN,bad.example,REJECT\nFINAL,PROXY", None, None);
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(backend), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"CONNECT bad.example:443 HTTP/1.1\r\nHost: bad.example:443\r\n\r\n")
+            .unwrap();
         let mut rep = Vec::new();
         c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -2724,7 +3173,7 @@ mod tests {
         }
         assert!(
             rep.starts_with(b"HTTP/1.1 404 Not Found\r\n"),
-            "the 404 shape: {}",
+            "non-plain HTTP gets the 404 shell: {}",
             String::from_utf8_lossy(&rep)
         );
         assert!(seen.lock().unwrap().is_empty(), "nothing was dialled");
@@ -2732,16 +3181,17 @@ mod tests {
         h.join().unwrap().unwrap();
     }
 
-    /// REJECT-DROP's subtype is the silent shape: no reply at all, and the
-    /// connection is kept while the client's bytes are swallowed.
+    /// REJECT-DROP's subtype is the silent shape on HTTP: no reply at all,
+    /// and the connection is kept while the client's bytes are swallowed.
     #[test]
     fn a_reject_drop_answers_nothing_and_swallows() {
         let consult = consult("DOMAIN,drop.example,REJECT-DROP\nFINAL,PROXY", None, None);
         let (mut c, s) = pair();
         let h = thread::spawn(move || {
-            handle(s, Arc::new(Refuse), Mode::Socks5, Some(consult), None, None)
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
         });
-        socks5_connect(&mut c, "drop.example", 80);
+        c.write_all(b"GET http://drop.example/x HTTP/1.1\r\nHost: drop.example\r\n\r\n")
+            .unwrap();
         c.write_all(b"more bytes for the sink").unwrap();
         c.set_read_timeout(Some(Duration::from_millis(300)))
             .unwrap();
@@ -2937,7 +3387,7 @@ mod tests {
         let consult = Arc::new(Consult::new(Arc::new(rules), None, None).with_dispatch(dispatch));
         // The named node answers with its own backend — a socks5 one whose
         // CONNECT asks the relay for the flow's target.
-        let picked = match decide("probe.test:443", &consult) {
+        let picked = match decide(&Request::socks5("probe.test:443".into()), &consult).0 {
             Pick::Proxy {
                 backend: Some(backend),
                 ..
@@ -2949,7 +3399,7 @@ mod tests {
         assert_eq!(reached.join().unwrap(), ("probe.test".to_string(), 443));
         // A policy-group name misses `serversTable` and falls back to the
         // running node — the binary's own quirk.
-        match decide("grouped.test:443", &consult) {
+        match decide(&Request::socks5("grouped.test:443".into()), &consult).0 {
             Pick::Proxy {
                 backend: Some(b), ..
             } => {
