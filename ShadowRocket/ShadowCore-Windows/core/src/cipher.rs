@@ -1610,7 +1610,8 @@ pub mod ss2022 {
         pub psk: Vec<u8>,
         /// `cipher+32+key_len` — `+116`'s second key, absent for method 35.
         pub user_psk: Option<Vec<u8>>,
-        /// `cipher+118` — `+117`'s 16-byte EIH seed, `MD5(userPsk-b64)`.
+        /// `cipher+118` — `+117`'s 16-byte EIH seed: calloc zero until a
+        /// decoded user key fills it with `MD5(userPsk-b64)`.
         pub eih_seed: Option<[u8; 16]>,
     }
 
@@ -1639,19 +1640,14 @@ pub mod ss2022 {
         if let Some(d) = crate::ssr::base64_decode(psk_b64) {
             psk[..d.len().min(key_len)].copy_from_slice(&d[..d.len().min(key_len)]);
         }
-        // `a1+117`: `sub_10017AC88` pre-seeds `a1+118` with
-        // `md5(pw_body‖"_onesocks")` for every +115 method; the `+116`
-        // arm below overwrites it with `md5(user-b64)`.
-        let mut eih_seed = eih.then(|| {
-            let mut h = <Md5 as Digest>::new();
-            h.update(pw.as_bytes());
-            h.update(b"_onesocks");
-            let mut s = [0u8; 16];
-            s.copy_from_slice(&h.finalize());
-            s
-        });
+        // `a1+117`: `sub_10017AC88`'s `if (v4)` arm runs
+        // `md5(pw_body‖"_onesocks") → a1+118` only for NON-2022 methods
+        // (`v4` is cleared by the 21/22/36 remap) — for +115 the slot
+        // stays calloc zero unless `sub_10017B08C`'s `+116` arm fills it
+        // with `md5(user-b64)` below.
+        let mut eih_seed = eih.then_some([0u8; 16]);
         // `*a1+112 != 35` — chacha never parses a user key. A failed
-        // decode skips the whole `+116` arm, leaving the seed above.
+        // decode skips the whole `+116` arm, leaving the zero seed.
         let mut user_psk = None;
         if base != "chacha20-ietf-poly1305" {
             if let Some(u) = user_b64.filter(|u| !u.is_empty()) {
@@ -3137,19 +3133,16 @@ mod tests {
             let expect = md5::Md5::digest(b64(&upsk).as_bytes());
             assert_eq!(k.eih_seed.as_ref().map(|s| &s[..]), Some(&expect[..]));
 
-            // `+117` without a user key keeps the ctor's pre-seed:
-            // `md5(pw_body‖"_onesocks")` (`sub_10017AC88` +115 arm).
+            // `+117` without a user key leaves `cipher+118` at calloc
+            // zero — `sub_10017AC88`'s `md5(pw‖"_onesocks")` arm runs only
+            // for NON-2022 methods (`if (v4)` skips the 21/22/36 remap).
             let k = parse_password(&format!("{}#BLACKSTONE", b64(&psk)), 32, AES256);
             assert_eq!(k.user_psk, None);
-            let mut h = md5::Md5::new();
-            h.update(b64(&psk).as_bytes());
-            h.update(b"_onesocks");
-            let preseed = h.finalize().to_vec();
-            assert_eq!(k.eih_seed.map(|s| s.to_vec()), Some(preseed.clone()));
+            assert_eq!(k.eih_seed, Some([0u8; 16]));
 
-            // Method 35 takes the same pre-seed — its `+116` arm is dead.
+            // Method 35 takes the same zero seed — its `+116` arm is dead.
             let k = parse_password(&format!("{}#BLACKSTONE", b64(&psk)), 32, CHACHA);
-            assert_eq!(k.eih_seed.map(|s| s.to_vec()), Some(preseed));
+            assert_eq!(k.eih_seed, Some([0u8; 16]));
 
             // Mid-string `#BLACKSTONE` is literal — only the last
             // eleven bytes are the marker, and only when the whole

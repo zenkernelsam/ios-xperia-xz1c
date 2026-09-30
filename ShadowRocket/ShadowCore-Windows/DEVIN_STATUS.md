@@ -1233,3 +1233,13 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   handshake arm (`sub_10017BA68`) is the separate, already-fixed path.
   `backendWriteData:` also confirms wrap order cipher→TLS(flag8)/WS(0x20)
   and UoT headroom `var6`(+1 for v2-response).
+- `sub_10017AC88`/`sub_10017B08C` seed model corrected at decompile
+  level: `cipher+118` is `md5(pw_body‖"_onesocks")` ONLY under `if (v4)`
+  — the ctor clears `v4` for the 21/22/36 (+115) remap, so a
+  +115 `#BLACKSTONE` password leaves the EIH seed at calloc zero unless
+  `17B08C`'s `+116` arm writes `md5(user-b64)`. Also confirmed `+114`
+  is gated `if (!v5[115])` — a 64-hex password on a 2022 alias stays a
+  2022 psk parse, never X25519 (our `s2022.is_none()` gate already
+  mirrored this). `parse_password` fixed: no-user +117 seed is now
+  `Some([0;16])`; `blackstone_seed_is_md5_of_the_b64_user_key` updated —
+  s2022 10/10 pass, cipher:: 43 pass / 0 fail exit 0.
