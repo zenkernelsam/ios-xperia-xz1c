@@ -2746,8 +2746,9 @@ impl Rules {
         let tester = testers
             .entry(group.name.clone())
             .or_insert_with(|| GroupTester::new(group));
-        // `-[DLWGroupTester next]` skips while a probe round is live.
-        if tester.testing {
+        // `-[DLWGroupTester next]` is gated on `flags & 1` — the closed/
+        // cleanup mark — not on a live probe round (`flags & 4`).
+        if tester.closed {
             return FeedbackOutcome::Idle;
         }
         let current = tester.last_policy.clone().unwrap_or_default();
