@@ -210,6 +210,12 @@ pub struct Config {
     pub chain_proxy_user: String,
     #[serde(default)]
     pub chain_proxy_password: String,
+    /// `group.com.liguangming.ProxyShareEnabled` — one half of the
+    /// `config & 0x18` accept gate: a non-loopback client is disconnected
+    /// on the spot when no share feature is on; loopback always takes
+    /// `config |= 6` and is served.
+    #[serde(default)]
+    pub proxy_share_enabled: bool,
     /// `group.com.liguangming.ProxyShareAuthentication` — demand the share
     /// credentials from every non-loopback client of the local listener
     /// (`socket:didAcceptNewSocket:` arms stream feature 0x100; loopback
@@ -255,6 +261,7 @@ impl Default for Config {
             chain_proxy_socks5: false,
             chain_proxy_user: String::new(),
             chain_proxy_password: String::new(),
+            proxy_share_enabled: false,
             proxy_share_authentication: false,
             proxy_share_user: String::new(),
             proxy_share_password: String::new(),
@@ -514,6 +521,7 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
             "chain_proxy_password" => cfg.chain_proxy_password = v.trim().to_string(),
             // `proxy-share-*` — the `group.com.liguangming.ProxyShare*`
             // defaults' config-file spelling.
+            "proxy_share_enabled" => cfg.proxy_share_enabled = v.trim() == "true",
             "proxy_share_authentication" => cfg.proxy_share_authentication = v.trim() == "true",
             "proxy_share_user" => cfg.proxy_share_user = v.trim().to_string(),
             "proxy_share_password" => cfg.proxy_share_password = v.trim().to_string(),
@@ -1828,6 +1836,7 @@ mod tests {
             chain_proxy_socks5: false,
             chain_proxy_user: String::new(),
             chain_proxy_password: String::new(),
+            proxy_share_enabled: false,
             proxy_share_authentication: false,
             proxy_share_user: String::new(),
             proxy_share_password: String::new(),

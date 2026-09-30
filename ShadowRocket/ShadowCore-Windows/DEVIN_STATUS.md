@@ -2223,3 +2223,22 @@ and disconnects it.
 - Verified: `cargo test --release inbound::` 30/30 (exit 0) incl.
   `eviction_prefers_the_finished_stream_then_the_idle_relay` — <0x200 no-op,
   finished > never-connected > idle-relay order, live relays skipped.
+
+## A115 — share-listener accept gate (`config & 0x18`)
+
+`socket:didAcceptNewSocket:` decodes fully: `userData` splits the two
+bound sockets; at `streams.count >= 0x200` the socket is disconnected and
+only the local socket schedules eviction. The share socket parses
+`connectedAddress` (unparseable → disconnect; `::1`/`127.x` → loopback),
+then `(self->config & 0x18) == 0` disconnects a non-loopback peer before
+any stream is allocated; loopback takes `config |= 6`. A new non-loopback
+client IP joins `clients` and raises the "New LAN Proxy Client"
+notification — a macOS UI surface, parked for Windows.
+- `proxy_share_enabled` added to Config (+JSON +key=value, default false —
+  `boolForKey` semantics) and threaded into `inbound::serve`; `accept_gate`
+  drops non-loopback peers when no share feature is on, before the stream
+  entry is created.
+- Verified: `cargo test --release inbound::` 31/31 (exit 0) incl.
+  `the_accept_gate_disconnects_non_loopback_until_sharing_is_on`;
+  `config::` 34/34 (exit 0). Full-suite run showed one unrelated flaky
+  (`dns_tunnel::a_want_aaaa_resolve_fires_the_probe_first`, passes alone).

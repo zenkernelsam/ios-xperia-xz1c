@@ -404,11 +404,23 @@ impl Stream for ActivityStream {
     }
 }
 
+/// `socket:didAcceptNewSocket:` — the share-listener accept gate. A peer
+/// whose address cannot be parsed is disconnected outright; a non-loopback
+/// peer is disconnected unless a share feature (`config & 0x18`) is on.
+/// Loopback always takes `config |= 6` and is served.
+fn accept_gate(peer: std::io::Result<std::net::SocketAddr>, share_enabled: bool) -> bool {
+    match peer {
+        Ok(p) => p.ip().is_loopback() || share_enabled,
+        Err(_) => false,
+    }
+}
+
 pub fn serve(
     listener: TcpListener,
     backend: Arc<dyn Backend>,
     mode: Mode,
     consult: Option<Arc<Consult>>,
+    share_enabled: bool,
     share: Option<Arc<ShareAuth>>,
 ) {
     // `socket:didAcceptNewSocket:` — at `streams.count >= 0x200` the new
@@ -440,6 +452,12 @@ pub fn serve(
                             .store(false, std::sync::atomic::Ordering::SeqCst);
                     });
                 }
+                continue;
+            }
+            // `(config & 0x18) == 0` disconnects a non-loopback peer before
+            // a stream is created; loopback is always served.
+            if !accept_gate(c.peer_addr(), share_enabled) {
+                drop(c);
                 continue;
             }
             match c.try_clone() {
@@ -1708,6 +1726,24 @@ mod tests {
         drop(keep);
         drop(done);
         drop(stale);
+    }
+
+    /// `didAcceptNewSocket:` — loopback is always served; a non-loopback
+    /// peer needs a share feature on (`config & 0x18`) or is disconnected
+    /// before a stream exists; an unparseable address is dropped.
+    #[test]
+    fn the_accept_gate_disconnects_non_loopback_until_sharing_is_on() {
+        let lan: std::net::SocketAddr = "192.168.1.20:5050".parse().unwrap();
+        let lo: std::net::SocketAddr = "127.0.0.1:5050".parse().unwrap();
+        let lo6: std::net::SocketAddr = "[::1]:5050".parse().unwrap();
+        assert!(accept_gate(Ok(lo), false));
+        assert!(accept_gate(Ok(lo6), false));
+        assert!(!accept_gate(Ok(lan), false), "share off → disconnect");
+        assert!(accept_gate(Ok(lan), true));
+        assert!(!accept_gate(
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "no addr")),
+            true
+        ));
     }
 
     /// `sendCloseMessage` answers 0x01 (general failure) for a refused node,
