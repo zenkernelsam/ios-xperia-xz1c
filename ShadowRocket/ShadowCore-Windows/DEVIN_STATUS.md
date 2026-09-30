@@ -2274,3 +2274,28 @@ no `setType:` ever fires on DLWProxyStream.
 - `debug_http_enabled` added to Config; `main` now passes
   `proxy_share_enabled || debug_http_enabled` as the accept gate.
 - Verified: `cargo test --release inbound::` 32/32 (exit 0).
+
+## A118 — share-listener sweep closure notes
+
+Verified byte-exact beyond the committed work:
+- `parseSocks5OpenData`: greeting accumulates across chunks; `ver != 5` →
+  `05 FF`; first client-listed match of the required method wins
+  (`0x02` under auth, else `0x00`); leftover bytes after the greeting feed
+  the auth/connect stage directly (pipelining covered by tests).
+- `socks5AuthWithData`: `[01,01]` on bad version/ulen-0/plen-0, `[01,00]`
+  on valid; `proxyShareSocks5AuthIsValid` is `[01]+token` PREFIX-compare so
+  pipelined bytes do not invalidate — `ShareAuth::socks5_valid` identical.
+- `parseSocks5ConnectData`: `ver!=5 || (cmd&0xFD)!=1` → status 7; ATYP
+  outside {1,3,4} or a zero-length domain → status 8; our codes match.
+- `proxyShareAuthorizationIsValid`: `Basic` compare is
+  case-insensitive/literal-token — `http_valid` identical modulo the
+  binary's Unicode whitespace set vs our ASCII one (header bytes are
+  ASCII in practice; documented residual).
+- `socket:didReadData` tag dispatch (-1/-3/-19/-10/-4) maps to the
+  open/connect/auth/head-continuation/relay phases we model.
+Dormant on this class, documented: `type != 0` API dispatch
+(`readDebugFile`, `parseDirectRequest`'s `?url=` retarget,
+`parseScriptHttpApi`) — nothing ever calls `setType:` on a
+DLWProxyStream; the `clients` set + "New LAN Proxy Client" alert and the
+`createListeners`/`closingSockets` rebind-drain are macOS UI/settings-
+reload surfaces with no Windows entry point.
