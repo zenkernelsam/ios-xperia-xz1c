@@ -1567,3 +1567,18 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   `!srv.obfs_param.is_empty()`. Test `session_mtu_per_family_and_obfs`
   covers all 7 arms incl. the Debug-printed initial/min mtu.
   `cargo test hysteria` 16/16, `quic::` 3/3.
+- `DLWHysteriaSession` lifecycle decode: `reconnectWithReason` tries>2→close
+  else cleanup+start (3 total tries); `cleanup` kills every mapped stream
+  via `notifyDidCloseWithStreamId` — so a session reconnect drops all
+  member streams, matching our per-dial-session topology (streams die
+  on `dead`, next dial builds a fresh Session). `doReceiveDataWithSocket`
+  error ladder: {-224 DRAINING,-223 CLOSING}→closeFrame+reconnect,
+  {-222 RECV_VN,-232 DROP_CONN}→reconnect, `flags&0x100`→"handshake
+  failed", else `closeWithReason`. `resendHyteria2AuthRequest` has no
+  callers (dead code). `adjustTimer`/`0x20000` = ngtcp2 manual window
+  extend with 2s debounce — quinn auto-extends; parked. `setReadsPaused`
+  suspends the UDP read source — kernel-buffer backpressure, quinn
+  flow-control covers; parked. `pendingDatagram` single-slot ≤0x5C9 is
+  the ngtcp2 write-vector staging slot — quinn's internal datagram
+  queue is equivalent; parked. TUIC and generic QuicSocket
+  `setupQuicConnection` both hardcode mtu 1200 — our default matches.
