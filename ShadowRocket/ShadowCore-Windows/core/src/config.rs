@@ -731,6 +731,7 @@ fn parse_server(v: &str) -> Server {
         udp_seen |= matches!(k.trim(), "udp" | "udp-relay" | "udp_relay");
         apply_server_kv(&mut s, k.trim(), v.trim());
     }
+    reader_post_pass(&mut s, &parts[4.min(parts.len())..]);
     // `initWithDictionary`: an absent `udp` defaults to 1 on a
     // `supportsUdp` type — explicit `udp=0` stays off.
     s.apply_udp_default(udp_seen);
@@ -745,7 +746,14 @@ fn parse_server(v: &str) -> Server {
 /// `server=` simple form and the `[Proxy]` section of a `.conf` file.
 fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
     match k {
-        "version" | "proto" => s.version = v.trim().parse().unwrap_or(0),
+        // `version` is *not* a DLWServer property — it feeds Snell/TUIC
+        // through the reader's type-scoped tail (`version`→`proto` copy,
+        // TUIC v5 `uuid`→`user`); see `reader_post_pass`.
+        "version" => s.version = v.trim().parse().unwrap_or(0),
+        // `procotol` is the reader's misspelled alias; both land on
+        // `proto` — Snell's version source (`proto.intValue`) and Mieru's
+        // `proto == "udp"` transport check.
+        "proto" | "procotol" => s.proto = v.trim().to_string(),
         // `parseProxyWithName:value:` stores the cipher under `method`;
         // `always-use-connect` rewrites it to `connect`, which the HTTP
         // backend reads as its mode switch.
@@ -765,9 +773,10 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
         "obfs" => s.obfs = v.trim().to_string(),
         "mode" => s.mode = v.trim().to_string(),
         "udp" => s.udp = v.trim().parse().unwrap_or(0),
-        // `udp-relay=true` → `udp` NSNumber(true) in the reader.
+        // `udp-relay` → `udp` via `numberWithBool:(v=="true")` — `1` is
+        // NOT honored on the CSV path (0x100108614).
         "udp-relay" | "udp_relay" => {
-            s.udp = matches!(v.trim(), "1" | "true") as u8;
+            s.udp = (v.trim() == "true") as u8;
         }
         // All three aliases land on `allowInsecure`.
         "skip-cert-verify"
@@ -792,9 +801,28 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
         // `parseProxyWithName:value:` arms `tfo|tls|mux` with
         // `numberWithBool:`(v == "true") — `tfo=1` is NOT honored here.
         "tfo" => s.tfo = (v.trim() == "true") as u8,
-        // `reuse=true` maps to `mux` in the original's config reader
-        // (`+[DLWConfigReader parseProxyWithName:value:]` Snell branch).
-        "reuse" | "mux" => s.mux = matches!(v.trim(), "1" | "true"),
+        // `mux`/`tls` ride the same `numberWithBool:(v=="true")` arm;
+        // `reuse` maps to `mux` in the Snell-scoped tail only.
+        "mux" => s.mux = v.trim() == "true",
+        "reuse" => {
+            if s.kind == "Snell" {
+                s.mux = v.trim() == "true";
+            }
+        }
+        "tls" => s.tls = v.trim() == "true",
+        // Sudoku-scoped `multiplex`/`http-mask-multiplex` → `mux`, the
+        // reader's case-insensitive "on"/"true" test.
+        "multiplex" | "http-mask-multiplex" | "http_mask_multiplex" => {
+            if s.kind == "Sudoku" {
+                s.mux =
+                    v.trim().eq_ignore_ascii_case("on") || v.trim().eq_ignore_ascii_case("true");
+            }
+        }
+        // `upmbps`/`downmbps` are plain properties; the
+        // `upload-bandwidth`/`download-bandwidth` fallbacks are the
+        // Hysteria2-scoped tail (see `reader_post_pass`).
+        "upmbps" | "up_mbps" => s.upmbps = v.trim().to_string(),
+        "downmbps" | "down_mbps" => s.downmbps = v.trim().to_string(),
         // `xtls=` is the parser version int; `flow` is how the binary's
         // reader actually sets it — `xtls-rprx-vision*`→2, `xtls-rprx*`→1
         // (`DLWConfigReader parseProxyWithName:value:`).
@@ -874,61 +902,292 @@ fn apply_server_kv(s: &mut Server, k: &str, v: &str) {
         // `shortId` is its sibling but only the reality TLS arm consumes
         // it); `rawPublicKey` derives for the xhttp ALPN/version gates.
         "pbk" => s.public_key = v.trim().to_string(),
+        // `alterId` is a plain string property; `aead`/`vmess-aead`
+        // rewrite onto it — `true` → "0" (AEAD), anything else → "".
+        "alterId" | "alter_id" => s.alter_id = v.trim().to_string(),
+        "aead" | "vmess-aead" | "vmess_aead" => {
+            s.alter_id = if v.trim() == "true" { "0" } else { "" }.to_string();
+        }
         // SSH: `idle-timeout` → `keepalive` (seconds).
         "idle-timeout" | "idle_timeout" => s.keepalive = v.trim().parse().unwrap_or(0),
-        // `ws-path` → `path` (the reader defaults "/" when absent — the
-        // empty `path` field already yields "/" downstream).
-        "ws-path" | "ws_path" => s.path = v.trim().to_string(),
-        // `ws=true`/`websocket=true` → `obfs=websocket`; the reader's ws
-        // arm also clears `obfsParam` outright.
-        "ws" | "websocket" => {
-            if matches!(v.trim(), "1" | "true") {
-                s.obfs = "websocket".to_string();
-                s.obfs_param.clear();
-            }
-        }
-        // `obfs-host`/`obfs-password` → the bare `obfsParam` string
-        // (`-[DLWServerObfsParameters initWithString:obfs:]` reads a
-        // non-JSON value as `host`; salamander takes the raw bytes).
-        "obfs-host" | "obfs_host" | "obfs-password" | "obfs_password" => {
-            if s.obfs_param.is_empty() {
-                s.obfs_param = v.trim().to_string();
-            }
-        }
-        // `obfs-uri` → `path`.
-        "obfs-uri" | "obfs_uri" => s.path = v.trim().to_string(),
-        // `transport=xhttp` → `obfs=xhttp`; `extra={json}` merges into
-        // `obfsParam` (a bare obfsParam normalizes to `{"host":s}` first).
-        "transport" if v.trim() == "xhttp" => s.obfs = "xhttp".to_string(),
-        "extra" => {
-            if let Ok(serde_json::Value::Object(extra)) =
-                serde_json::from_str::<serde_json::Value>(v.trim())
-            {
-                let mut base = if s.obfs_param.starts_with('{') {
-                    serde_json::from_str::<serde_json::Value>(&s.obfs_param)
-                        .ok()
-                        .and_then(|v| v.as_object().cloned())
-                        .unwrap_or_default()
-                } else if s.obfs_param.is_empty() {
-                    serde_json::Map::new()
-                } else {
-                    serde_json::Map::from_iter([(
-                        "host".to_string(),
-                        serde_json::Value::String(s.obfs_param.clone()),
-                    )])
-                };
-                for (k, v) in extra {
-                    base.insert(k, v);
-                }
-                s.obfs_param = serde_json::Value::Object(base).to_string();
-            }
-        }
         // Mieru: `transport` picks "udp" (the JSON field is `proto`,
         // which the positional form already uses for the Snell version).
+        // Other types drop `transport` — `type=xhttp` is the xhttp arm.
         "transport" => s.proto = v.trim().to_string(),
         // Mieru `ota` — the user-hint nonce stamp.
         "ota" => s.ota = matches!(v.trim(), "1" | "true"),
         _ => {}
+    }
+}
+
+/// `sub_10010A5BC` — the `K: V | K2: "quoted"` pipe-separated header
+/// grammar (ws-headers, amneziawg obfsParam). Keys scan up to `:`; values
+/// are `"`/`'` quoted or bare up to `|`; both are whitespace-trimmed.
+fn header_string_dict(s: &str) -> serde_json::Map<String, serde_json::Value> {
+    let b = s.as_bytes();
+    let mut out = serde_json::Map::new();
+    let mut i = 0;
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let ks = i;
+        while i < b.len() && b[i] != b':' {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let k = s[ks..i].trim().to_string();
+        i += 1;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let v = if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+            let q = b[i];
+            i += 1;
+            let vs = i;
+            while i < b.len() && b[i] != q {
+                i += 1;
+            }
+            let v = s[vs..i].trim().to_string();
+            if i < b.len() {
+                i += 1;
+            }
+            v
+        } else {
+            let vs = i;
+            while i < b.len() && b[i] != b'|' {
+                i += 1;
+            }
+            s[vs..i].trim().to_string()
+        };
+        out.insert(k, serde_json::Value::String(v));
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'|' {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `sub_10017912C`'s whitelist — the 29 xhttp option keys `extra=` may
+/// carry through to `obfsParam` (String/Number values only).
+const XHTTP_EXTRA_KEYS: [&str; 29] = [
+    "noGRPCHeader",
+    "xPaddingObfsMode",
+    "xPaddingBytes",
+    "xPaddingKey",
+    "xPaddingHeader",
+    "xPaddingPlacement",
+    "xPaddingMethod",
+    "uplinkHTTPMethod",
+    "sessionPlacement",
+    "sessionKey",
+    "sessionTable",
+    "sessionLength",
+    "seqPlacement",
+    "seqKey",
+    "uplinkDataPlacement",
+    "uplinkDataKey",
+    "uplinkChunkSize",
+    "scMaxEachPostBytes",
+    "scMinPostsIntervalMs",
+    "maxConcurrency",
+    "maxConnections",
+    "cMaxReuseTimes",
+    "hMaxRequestTimes",
+    "hMaxReusableSecs",
+    "hKeepAlivePeriod",
+    "downloadTargetHost",
+    "downloadTargetPort",
+    "downloadServerName",
+    "downloadHTTPHost",
+];
+
+/// `parseProxyWithName:value:`'s type-scoped tail (0x100108614) — these
+/// rewrites run on the assembled dict after the generic `key=value` pass,
+/// so they are order-free against the component list.
+fn reader_post_pass<S: AsRef<str>>(s: &mut Server, parts: &[S]) {
+    // Dict values arrive percent-decoded (`sub_10010A4C8`) — e.g.
+    // `extra=` carries a JSON body through the comma-split line.
+    let get = |key: &str| -> Option<String> {
+        parts.iter().rev().find_map(|p| {
+            let (k, v) = p.as_ref().split_once('=')?;
+            (k.trim() == key).then(|| percent_decode(v.trim()))
+        })
+    };
+    let get2 = |a: &str, b: &str| get(a).or_else(|| get(b));
+    match s.kind.as_str() {
+        // TUIC: `version=5` reroutes `uuid` onto `user`.
+        "TUIC" => {
+            if s.version == 5 && !s.uuid.is_empty() {
+                s.user = s.uuid.clone();
+            }
+        }
+        // Vmess: an absent cipher is spelled `auto`.
+        "Vmess" => {
+            if s.method.is_empty() {
+                s.method = "auto".to_string();
+            }
+        }
+        // Snell: `version` is copied into `proto` — the string property
+        // the backend reads via `intValue`.
+        "Snell" => {
+            if s.version != 0 {
+                s.proto = s.version.to_string();
+            }
+        }
+        // Mieru: `traffic-pattern` → `obfs`+`obfsParam`; a bare
+        // `obfs-param` alone selects the same obfs name.
+        "Mieru" => {
+            if let Some(tp) = get2("traffic-pattern", "traffic_pattern") {
+                s.obfs = "traffic-pattern".to_string();
+                s.obfs_param = tp;
+            } else if !s.obfs_param.is_empty() {
+                s.obfs = "traffic-pattern".to_string();
+            }
+        }
+        // Hysteria2: bandwidth fallbacks, `obfsParam`-implies-`salamander`,
+        // and `obfs-password` filling `obfsParam`. The ws/obfs-host arms
+        // below are for other types only — hy2 does not read them.
+        "Hysteria2" => {
+            if s.upmbps.is_empty() {
+                if let Some(v) = get2("upload-bandwidth", "upload_bandwidth") {
+                    s.upmbps = v;
+                }
+            }
+            if s.downmbps.is_empty() {
+                if let Some(v) = get2("download-bandwidth", "download_bandwidth") {
+                    s.downmbps = v;
+                }
+            }
+            if s.obfs.is_empty() {
+                if !s.obfs_param.is_empty() {
+                    s.obfs = "salamander".to_string();
+                }
+            } else if s.obfs_param.is_empty() {
+                s.obfs_param = get2("obfs-password", "obfs_password").unwrap_or_default();
+            }
+        }
+        // Sudoku: the 12 option keys are collected into `obfsParam` JSON;
+        // `http-mask` falsy clears `obfs`, else it is "httpmask".
+        "Sudoku" => {
+            const KEYS: [&str; 12] = [
+                "table-type",
+                "custom-table",
+                "custom-tables",
+                "padding-min",
+                "padding-max",
+                "enable-pure-downlink",
+                "http-mask",
+                "httpmask",
+                "http-mask-mode",
+                "http-mask-host",
+                "http-mask-tls",
+                "path-root",
+            ];
+            let mut m = serde_json::Map::new();
+            let mut mask_off = false;
+            for k in KEYS {
+                if let Some(v) = get(k) {
+                    if k == "http-mask" {
+                        mask_off = !matches!(v.as_str(), "1" | "true" | "yes" | "t" | "y");
+                    }
+                    m.insert(k.to_string(), serde_json::Value::String(v));
+                }
+            }
+            s.obfs_param = if m.is_empty() {
+                String::new()
+            } else {
+                serde_json::Value::Object(m).to_string()
+            };
+            s.obfs = if mask_off {
+                String::new()
+            } else {
+                "httpmask".to_string()
+            };
+        }
+        // WireGuard: `obfs=amneziawg` rewrites a non-JSON `obfsParam`
+        // through the `K: V | …` header grammar into JSON.
+        "WireGuard" => {
+            if s.obfs == "amneziawg" && !s.obfs_param.is_empty() && !s.obfs_param.starts_with('{') {
+                let d = header_string_dict(&s.obfs_param.clone());
+                if !d.is_empty() {
+                    s.obfs_param = serde_json::Value::Object(d).to_string();
+                }
+            }
+        }
+        _ => {}
+    }
+    // The outer `else` covers every non-Hysteria2 type: an explicit `obfs`
+    // pulls `obfs-host`→`obfsParam` and `obfs-uri`→`path` (unconditional
+    // write, clobbering a `path=` component); without `obfs`, `ws=true`
+    // selects `obfs=websocket`, `ws-path`→`path` (default "/"), clears
+    // `obfsParam`, then `ws-headers` reparses through the `K: V | …`
+    // grammar into a JSON dict.
+    if s.kind != "Hysteria2" {
+        if s.obfs.is_empty() {
+            if get("ws").as_deref() == Some("true") {
+                s.obfs = "websocket".to_string();
+                s.path = get2("ws-path", "ws_path").unwrap_or_else(|| "/".to_string());
+                s.obfs_param.clear();
+                if let Some(h) = get2("ws-headers", "ws_headers") {
+                    let d = header_string_dict(&h);
+                    if !d.is_empty() {
+                        s.obfs_param = serde_json::Value::Object(d).to_string();
+                    }
+                }
+            }
+        } else {
+            if s.obfs_param.is_empty() {
+                s.obfs_param = get2("obfs-host", "obfs_host").unwrap_or_default();
+            }
+            s.path = get2("obfs-uri", "obfs_uri").unwrap_or_default();
+        }
+    }
+    // TLS type rewrites — `HTTP`+tls → `HTTPS`, `Socks5`+tls → `SSocks5`
+    // (the `tls` key is consumed). All other kinds fall to the xhttp arm:
+    // `$type` (the CSV `type=` key) or `obfs` equal to `xhttp` selects
+    // `obfs=xhttp` and merges `extra` through the 29-key whitelist into
+    // `{"Host":<old obfsParam>, "":{…}}`.
+    if s.tls && matches!(s.kind.as_str(), "HTTP" | "Socks5") {
+        s.kind = if s.kind == "HTTP" {
+            "HTTPS".to_string()
+        } else {
+            "SSocks5".to_string()
+        };
+    } else {
+        let probe = get("type").unwrap_or_else(|| s.obfs.clone());
+        if probe == "xhttp" {
+            s.obfs = "xhttp".to_string();
+            if let Some(extra) = get("extra") {
+                let filtered: serde_json::Map<String, serde_json::Value> =
+                    match serde_json::from_str::<serde_json::Value>(&extra) {
+                        Ok(serde_json::Value::Object(m)) => m
+                            .into_iter()
+                            .filter(|(k, v)| {
+                                XHTTP_EXTRA_KEYS.contains(&k.as_str())
+                                    && (v.is_string() || v.is_number() || v.is_boolean())
+                            })
+                            .collect(),
+                        _ => serde_json::Map::new(),
+                    };
+                s.obfs_param = if filtered.is_empty() {
+                    std::mem::take(&mut s.obfs_param)
+                } else {
+                    let mut m = serde_json::Map::new();
+                    m.insert(
+                        "Host".to_string(),
+                        serde_json::Value::String(std::mem::take(&mut s.obfs_param)),
+                    );
+                    m.insert(String::new(), serde_json::Value::Object(filtered));
+                    serde_json::Value::Object(m).to_string()
+                };
+            }
+        }
     }
 }
 
@@ -1097,6 +1356,7 @@ fn parse_conf_proxy(name: &str, value: &str) -> Option<Server> {
             apply_server_kv(&mut s, k.trim(), v.trim());
         }
     }
+    reader_post_pass(&mut s, &parts[fields.len().min(parts.len())..]);
     s.apply_udp_default(udp_seen);
     // `initWithDictionary`'s tail sends `upgrade`.
     s.upgrade();
@@ -1177,14 +1437,14 @@ mod tests {
     /// `none`; an empty `pluginParam` on v2ray-plugin gains its defaults.
     #[test]
     fn upgrade_normalizes_ingested_nodes() {
-        // mux=1 on Shadowsocks → cleared (not a mux type).
-        let s = parse_server("Shadowsocks,1.2.3.4,8388,pw,aes-256-gcm,mux=1");
+        // mux=true on Shadowsocks → cleared (not a mux type).
+        let s = parse_server("Shadowsocks,1.2.3.4,8388,pw,aes-256-gcm,mux=true");
         assert!(!s.mux);
-        // mux=1 survives on Vmess…
-        let s = parse_server("Vmess,1.2.3.4,443,,,mux=1");
+        // mux=true survives on Vmess…
+        let s = parse_server("Vmess,1.2.3.4,443,,,mux=true");
         assert!(s.mux);
         // …but not with obfs=grpc.
-        let s = parse_server("Vmess,1.2.3.4,443,,,mux=1,obfs=grpc");
+        let s = parse_server("Vmess,1.2.3.4,443,,,mux=true,obfs=grpc");
         assert!(!s.mux);
         // Masque renames to the registry's MASQUE.
         let s = parse_server("Masque,1.2.3.4,443,pw,x");
@@ -1195,7 +1455,7 @@ mod tests {
         let s = parse_server("Shadowsocks,1.2.3.4,8388,pw,aes-256-gcm,obfs=ws");
         assert_eq!(s.obfs, "websocket");
         // A plugin on a mux/h2/xhttp/grpc/mkcp shape can't ride — `none`.
-        let s = parse_server("Vmess,1.2.3.4,443,,,mux=1,plugin=cloak");
+        let s = parse_server("Vmess,1.2.3.4,443,,,mux=true,plugin=cloak");
         assert_eq!(s.plugin, "none");
         // v2ray-plugin with no pluginParam gains the websocket defaults.
         let s = parse_server("Vmess,1.2.3.4,443,,,plugin=v2ray-plugin");
@@ -1251,10 +1511,130 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.servers[0].random_hosts, ["cdn.test"]);
-        // `obfs-uri` lands on `path`; an explicit `randomhosts` list wins.
-        let c = parse("server=SS,h,443,pw,,obfs-uri=/img,randomhosts=x.test\n").unwrap();
+        // `obfs-uri` lands on `path` only when `obfs` is set (the reader's
+        // non-Hysteria2 arm); an explicit `randomhosts` list wins.
+        let c = parse("server=SS,h,443,pw,,obfs=http,obfs-uri=/img,randomhosts=x.test\n").unwrap();
         assert_eq!(c.servers[0].path, "/img");
         assert_eq!(c.servers[0].random_hosts, ["x.test"]);
+    }
+
+    /// `-[DLWConfigReader parseProxyWithName:value:]`'s type-scoped tail
+    /// (0x100108614) — the order-free rewrites on the assembled dict.
+    #[test]
+    fn reader_post_pass_type_arms() {
+        // Snell: `version` is copied into `proto` (the backend's version
+        // source via `intValue`); `proto=` writes it directly.
+        let c = parse("server=Snell,h,443,pw,version=4\n").unwrap();
+        assert_eq!(c.servers[0].proto, "4");
+        let c = parse("server=Snell,h,443,pw,proto=3\n").unwrap();
+        assert_eq!(c.servers[0].proto, "3");
+        // `reuse` → `mux` is Snell-scoped and `v=="true"` only.
+        let c = parse("server=Snell,h,443,pw,reuse=true\n").unwrap();
+        assert!(c.servers[0].mux);
+        let c = parse("server=Snell,h,443,pw,reuse=1\n").unwrap();
+        assert!(!c.servers[0].mux);
+        let c = parse("server=SS,h,443,pw,reuse=true\n").unwrap();
+        assert!(!c.servers[0].mux);
+        // `mux=1` is not honored either — the bool arm is `"true"` only.
+        let c = parse("server=Vmess,h,443,,,mux=1\n").unwrap();
+        assert!(!c.servers[0].mux);
+        // `udp-relay` rides the same `v=="true"` gate.
+        let c = parse("server=SS,h,443,pw,udp-relay=1\n").unwrap();
+        assert_eq!(c.servers[0].udp, 0);
+        let c = parse("server=SS,h,443,pw,udp-relay=true\n").unwrap();
+        assert_eq!(c.servers[0].udp, 1);
+
+        // TUIC v5 moves `uuid` onto `user`.
+        let c = parse("server=TUIC,h,443,,,version=5,uuid=11111111-2222-3333-4444-555555555555\n")
+            .unwrap();
+        assert_eq!(c.servers[0].user, "11111111-2222-3333-4444-555555555555");
+        // Juicity keeps its own uuid→user arm; v5 absent on TUIC leaves user.
+        let c = parse("server=TUIC,h,443,,,uuid=u1,version=4\n").unwrap();
+        assert_eq!(c.servers[0].user, "");
+
+        // Vmess: empty cipher is spelled `auto`.
+        let c = parse("server=Vmess,h,443,u\n").unwrap();
+        assert_eq!(c.servers[0].method, "auto");
+
+        // Mieru: `traffic-pattern` → `obfs=traffic-pattern` + `obfsParam`.
+        let c = parse("server=Mieru,h,443,u,pw,traffic-pattern=CCoQARoECAEQCg\n").unwrap();
+        assert_eq!(c.servers[0].obfs, "traffic-pattern");
+        assert_eq!(c.servers[0].obfs_param, "CCoQARoECAEQCg");
+        // A bare `obfs-param` selects the same obfs name.
+        let c = parse("server=Mieru,h,443,u,pw,obfs-param=CCoQARoECAEQCg\n").unwrap();
+        assert_eq!(c.servers[0].obfs, "traffic-pattern");
+
+        // Hysteria2: `obfs-param` alone → `salamander`; `obfs-password`
+        // fills `obfsParam` only when `obfs` is set; bandwidth fallbacks.
+        let c = parse("server=Hysteria2,h,443,pw,obfs-param=secret\n").unwrap();
+        assert_eq!(c.servers[0].obfs, "salamander");
+        assert_eq!(c.servers[0].obfs_param, "secret");
+        let c = parse("server=Hysteria2,h,443,pw,obfs=xplus,obfs-password=pw2\n").unwrap();
+        assert_eq!(c.servers[0].obfs_param, "pw2");
+        let c = parse("server=Hysteria2,h,443,pw,upload-bandwidth=50,downmbps=200\n").unwrap();
+        assert_eq!(c.servers[0].upmbps, "50");
+        assert_eq!(c.servers[0].downmbps, "200");
+        // `upmbps` wins over `upload-bandwidth` regardless of order.
+        let c = parse("server=Hysteria2,h,443,pw,upload-bandwidth=50,upmbps=99\n").unwrap();
+        assert_eq!(c.servers[0].upmbps, "99");
+        // hy2 ignores the ws arm entirely.
+        let c = parse("server=Hysteria2,h,443,pw,ws=true\n").unwrap();
+        assert_eq!(c.servers[0].obfs, "");
+
+        // Non-hy2: `obfs` set → `obfs-host`→`obfsParam`, `obfs-uri`→`path`
+        // (unconditional — a `path=` component loses to a missing
+        // `obfs-uri`).
+        let c = parse("server=SS,h,443,pw,obfs=http,obfs-host=cdn.x,path=/q\n").unwrap();
+        assert_eq!(c.servers[0].obfs_param, "cdn.x");
+        assert_eq!(c.servers[0].path, "");
+        // `obfs-host` without `obfs` is dead outside hy2.
+        let c = parse("server=SS,h,443,pw,obfs-host=cdn.x\n").unwrap();
+        assert_eq!(c.servers[0].obfs_param, "");
+        // `ws=true` → websocket + `ws-path`/`ws-headers`; `ws=1` is dead.
+        let c = parse("server=SS,h,443,pw,ws=true,ws-path=/w,ws-headers=Host: cdn.x | X-A: 'y'\n")
+            .unwrap();
+        let s = &c.servers[0];
+        assert_eq!(s.obfs, "websocket");
+        assert_eq!(s.path, "/w");
+        assert!(s.obfs_param.contains("cdn.x"));
+        let c = parse("server=SS,h,443,pw,ws=1\n").unwrap();
+        assert_eq!(c.servers[0].obfs, "");
+
+        // HTTP/Socks5 + tls rewrite the type and consume `tls`.
+        let c = parse("server=HTTP,h,443,,,tls=true\n").unwrap();
+        assert_eq!(c.servers[0].kind, "HTTPS");
+        let c = parse("server=Socks5,h,1080,,,tls=true\n").unwrap();
+        assert_eq!(c.servers[0].kind, "SSocks5");
+        let c = parse("server=HTTP,h,443,,,tls=1\n").unwrap();
+        assert_eq!(c.servers[0].kind, "HTTP");
+
+        // `type=xhttp` → `obfs=xhttp`; `extra` filters through the
+        // 29-key whitelist into `{"Host":<old obfsParam>,"":{…}}`.
+        let c = parse("server=SS,h,443,pw,type=xhttp,obfs-param=cdn.x,extra=%7B%22noGRPCHeader%22%3Atrue%2C%22junk%22%3A1%7D\n")
+            .unwrap();
+        let s = &c.servers[0];
+        assert_eq!(s.obfs, "xhttp");
+        let p: serde_json::Value = serde_json::from_str(&s.obfs_param).unwrap();
+        assert_eq!(p[""]["noGRPCHeader"], true);
+        assert!(p[""].get("junk").is_none());
+
+        // WireGuard: `obfs=amneziawg` rewrites a `K: V | …` obfsParam into
+        // JSON.
+        let c = parse("server=WireGuard,h,51820,k,,obfs=amneziawg,obfs-param=jc: 5 | jmin: 10\n")
+            .unwrap();
+        let s = &c.servers[0];
+        assert!(s.obfs_param.contains("\"jc\""));
+        assert!(s.obfs_param.contains("\"5\""));
+
+        // `safeSetValue:forKey:`'s `host` arm strips spaces and `[v6]`
+        // brackets on every ingest path.
+        let c = parse("server=SS, [2001:db8::1] ,443,pw\n").unwrap();
+        assert_eq!(c.servers[0].host, "2001:db8::1");
+        let c = parse(
+            r#"{"servers":[{"type":"SS","host":"  [2001:db8::2]  ","port":443,"password":"pw"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.servers[0].host, "2001:db8::2");
     }
 
     #[test]

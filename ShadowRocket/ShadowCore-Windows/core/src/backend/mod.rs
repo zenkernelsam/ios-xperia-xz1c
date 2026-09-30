@@ -225,6 +225,12 @@ pub struct Server {
     /// OpenConnect sends as `<device-id unique-id>` in config-auth bodies.
     #[serde(default)]
     pub uuid: String,
+    /// `alterId` — a string property in the original (`parseSettings` reads
+    /// it via `intValue`: `"0"`→AEAD, empty/unparseable→`0xFFFFFFFF`,
+    /// else the legacy counter). Legacy alterId>0 vmess is unimplemented;
+    /// the field is kept for parse fidelity.
+    #[serde(default, alias = "alterId", deserialize_with = "de_stringish")]
+    pub alter_id: String,
     /// `h2` in the original's server description — MASQUE's transport
     /// selector: unset rides HTTP/3 over QUIC, set rides HTTP/2 over TCP+TLS.
     /// `maybeSupportsHTTP2` also reads it as the lazy h2-upgrade flag.
@@ -856,6 +862,7 @@ impl Default for Server {
             ota: false,
             hpkp: String::new(),
             uuid: String::new(),
+            alter_id: String::new(),
             h2: false,
             h2_switched: false,
             link: String::new(),
@@ -1369,6 +1376,15 @@ impl Server {
     /// trim and `forward` re-resolve (UI/persistence surfaces), and the
     /// xhttp `reserved`→`mode` move (handled at `XhttpConfig`'s read site).
     pub fn upgrade(&mut self) {
+        // `safeSetValue:forKey:`'s `host` arm — every ` ` is stripped and
+        // a `[v6]` literal loses its brackets (all ingest paths run
+        // `initWithDictionary` → here).
+        if self.host.contains(' ') {
+            self.host = self.host.replace(' ', "");
+        }
+        if self.host.len() >= 2 && self.host.starts_with('[') && self.host.ends_with(']') {
+            self.host = self.host[1..self.host.len() - 1].to_string();
+        }
         if self.mux
             && !matches!(
                 self.kind.as_str(),
@@ -1520,7 +1536,14 @@ impl Server {
     /// (the Snell dialect); for non-Snell types `is_snell` makes it dead.
     pub fn supports_mux(&self) -> bool {
         let is_snell = self.kind == "Snell";
-        let version = self.version as i64;
+        // `proto.integerValue` in the original — the reader copies
+        // `version` into `proto` for Snell; `version` is the fallback for
+        // JSON-ingested nodes.
+        let version = if is_snell && !self.proto.is_empty() {
+            ns_int_value(&self.proto)
+        } else {
+            self.version as i64
+        };
         if self.mux {
             let gated = if self.xtls != 0 {
                 true
@@ -1677,9 +1700,7 @@ impl Server {
     /// `nocomp=1` when the key is absent; `cloak` rewrites a comma-joined
     /// `alternativeNames` string into the trimmed/nonempty array (any other
     /// value becomes `[]`).
-    pub(crate) fn plugin_param_dict(
-        &self,
-    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+    pub(crate) fn plugin_param_dict(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
         if self.plugin_param.is_empty() {
             return None;
         }
@@ -1701,10 +1722,7 @@ impl Server {
                 _ => Vec::new(),
             };
             if !matches!(d.get("alternativeNames"), Some(serde_json::Value::Array(_))) {
-                d.insert(
-                    "alternativeNames".into(),
-                    serde_json::Value::Array(names),
-                );
+                d.insert("alternativeNames".into(), serde_json::Value::Array(names));
             }
         }
         Some(d)
@@ -1765,6 +1783,17 @@ pub(crate) fn ns_bool_value(s: &str) -> bool {
     match s.trim_start().chars().next() {
         Some('t' | 'T' | 'y' | 'Y') => true,
         _ => ns_int_value(s) != 0,
+    }
+}
+
+/// JSON `alterId` arrives as a number or string; the binary stores the
+/// string form (`stringValue`).
+fn de_stringish<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    match <serde_json::Value as serde::Deserialize>::deserialize(d)? {
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        serde_json::Value::Bool(b) => Ok(if b { "true" } else { "false" }.to_string()),
+        _ => Ok(String::new()),
     }
 }
 

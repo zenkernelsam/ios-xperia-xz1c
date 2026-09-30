@@ -79,7 +79,15 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     if srv.password.is_empty() {
         return Err("Snell needs a psk (password field)".into());
     }
-    let version = if srv.version == 0 { 1 } else { srv.version };
+    // `-[DLWSnellBackend backendConnectWithHost:]` reads
+    // `[server proto] intValue` — the reader copies `version=` into
+    // `proto`; `0`→1, `>6` fails.
+    let version = if !srv.proto.is_empty() {
+        crate::backend::ns_int_value(&srv.proto).clamp(0, u8::MAX as i64) as u8
+    } else {
+        srv.version
+    };
+    let version = if version == 0 { 1 } else { version };
     if version > 6 {
         return Err(format!("snell version {version} is above the known range"));
     }
