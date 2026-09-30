@@ -2148,3 +2148,16 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   (`tls::shutdown_write_queues_close_notify_once`, `xhttp3::
   live_stream_one_single_stream` — both pass in isolation, exit 0;
   neither file touched by this diff — vmess/ss/trojan only).
+- `DLWHTTPRewriteManager` decoded (A109 evidence): actions are
+  header-rewrite / body-rewrite / map-local — grammar `regex k=v k=v`,
+  map-local keys `status-code`(<100→200) / `data-type`
+  {file,tiny-gif,base64,video,else utf8-text} / `data` / `header`
+  (`|`-separated `k:v`). Sole consumers are `DLWHTTP2MitmSession`'s
+  `DLWHTTP2ScriptHandler` and `DLWScriptStream` — all inside the parked
+  MITM+JS-script package; nothing on the plain-HTTP intercept tier calls
+  it (that tier is `ruleOfUrl:` / `[URL Rewrite]`, already mapped).
+- Verified no-gap: Socks5 `socksOpen` greeting byte-exact (random list
+  shuffle bounds, no-creds `v12[3]=count`, strict `05 01 0{0,2}`, default
+  `05 02 00 02`), `socksPacketWithData:` prefixes (`00 00 00` frame /
+  `05 03 00` associate / `05 01 00` connect), HTTP CONNECT text
+  (auth-before-UA, `curl/7.54.0`, Keep-Alive), SSR/Gost connect flags=0.
