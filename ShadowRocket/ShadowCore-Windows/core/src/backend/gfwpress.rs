@@ -465,15 +465,24 @@ impl Write for GfwStream {
 pub struct GfwPress {
     srv: Server,
     key: [u8; 24],
+    /// The `DLWHTTP2Session` group — `obfs=h2|grpc` (configured or
+    /// `canSwitchToHTTP2`-promoted) members ride a pooled member stream.
+    h2_pool: super::H2Pool,
 }
 
 pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    // `canSwitchToHTTP2` — the generic socket hook promotes an
+    // `h2`-flagged, backend-TLS-armed, non-ws node to `obfs=h2`; the
+    // packet stream then rides a pooled `DLWHTTP2Session` member stream.
+    let promoted = srv.promote_http2();
+    let srv = promoted.as_ref().unwrap_or(srv);
     if srv.host.is_empty() || srv.port == 0 {
         return Err("gfw.press server needs host and port".into());
     }
     Ok(Box::new(GfwPress {
         srv: srv.clone(),
         key: derive_key(&srv.password),
+        h2_pool: super::H2Pool::new(srv),
     }))
 }
 
@@ -483,14 +492,24 @@ impl Backend for GfwPress {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        // `supportsHTTP2` — the socket IS the pooled `DLWHTTP2Session`.
+        if self.srv.supports_http2() {
+            let sess = self.h2_pool.conn(&self.srv)?;
+            return self.dial_inner(Box::new(sess.open()?), target);
+        }
         let tcp = crate::chain_proxy::connect_server(&self.srv)?;
         tcp.set_nodelay(true).ok();
         self.dial_inner(self.srv.shadow_tls_over(tcp)?, target)
     }
 
     /// The chain leg — the emitted CONNECT packet and packet stream ride
-    /// the forward hop's pipe unchanged (gfw.press has no TLS stage).
+    /// the forward hop's pipe unchanged (gfw.press has no TLS stage). A
+    /// promoted/`h2` exit re-parents the pipe into a pooled member stream.
     fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        if self.srv.supports_http2() {
+            let sess = self.h2_pool.attach(transport, &self.srv)?;
+            return self.dial_inner(Box::new(sess.open()?), target);
+        }
         self.dial_inner(transport, target)
     }
 }

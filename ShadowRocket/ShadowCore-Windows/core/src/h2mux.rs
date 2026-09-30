@@ -839,7 +839,26 @@ impl H2MuxSession {
     /// `muxSessionDidHandshake`'s eager half: dial the transport, TLS-wrap
     /// it with the h2 ALPN set when the server/plugin asks, write preface +
     /// SETTINGS + the connection WINDOW_UPDATE, spawn the pump.
+    /// `socketWithServer:`'s h2 arm — a fresh TCP connect, TLS when armed,
+    /// then the h2 preface. `tlsSettingsWithPeer`'s `supportsHTTP2` ALPN
+    /// rule applies: `alpn=` config wins verbatim, otherwise the default
+    /// `[h2, http/1.1]` — *except* the first connect of a
+    /// `switchToHTTP2`-promoted node, which the binary negotiated
+    /// pre-switch (no h2 default in `alpns`). Callers model that one
+    /// connection with `connect_promoted`.
     pub fn connect(srv: &Server) -> io::Result<Arc<H2MuxSession>> {
+        Self::connect_opt(srv, false)
+    }
+
+    /// The promoted node's *first* session — the socket that completed
+    /// `tcpSocket:didConnectToHost:` and triggered `switchToHTTP2`. Its TLS
+    /// handshake ran on the pre-switch server, so no h2 ALPN was offered;
+    /// later sessions reconnect as h2 sockets and carry the default list.
+    pub fn connect_promoted(srv: &Server) -> io::Result<Arc<H2MuxSession>> {
+        Self::connect_opt(srv, true)
+    }
+
+    fn connect_opt(srv: &Server, suppress_alpn: bool) -> io::Result<Arc<H2MuxSession>> {
         let dial = srv.dial_addr();
         let addr = crate::dns_tunnel::resolve_dial(dial.host(), dial.port())?
             .into_iter()
@@ -850,7 +869,7 @@ impl H2MuxSession {
         // `backendPluginTlsSettings` — v2ray-plugin's `tls` flag or the
         // server `tls` switch; peer name per `pluginTLSPeer`/sni/host.
         let tls_on = srv.tls || srv.plugin_param_get("tls").is_some();
-        let mut io: Box<dyn Stream> = if tls_on {
+        let io: Box<dyn Stream> = if tls_on {
             let sni = if !srv.sni.is_empty() {
                 srv.sni.clone()
             } else if let Some(p) = srv.plugin_param_get("peer") {
@@ -865,10 +884,7 @@ impl H2MuxSession {
                     .split(',')
                     .map(|s| s.trim().as_bytes().to_vec())
                     .collect()
-            } else if srv.h2_switched {
-                // `maybeSupportsHTTP2`→`switchToHTTP2` fires after the TLS
-                // handshake — the negotiated `alpns` came from the
-                // pre-switch server, which carried no h2 default.
+            } else if suppress_alpn {
                 Vec::new()
             } else {
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()]
@@ -888,6 +904,15 @@ impl H2MuxSession {
         } else {
             Box::new(TcpStreamBox(tcp))
         };
+        Self::attach(io, srv)
+    }
+
+    /// `-[DLWChainSocket switchToHTTP2]` — the session re-parented onto an
+    /// already-connected pipe: a chain leg whose forward hop reached the
+    /// node, or the promoted socket itself. TLS state is the pipe's
+    /// business (a tls-wrap forward link, or the caller's own wrap); this
+    /// only speaks the h2 preface on it.
+    pub fn attach(mut io: Box<dyn Stream>, srv: &Server) -> io::Result<Arc<H2MuxSession>> {
         let mut hello = Vec::new();
         hello.extend_from_slice(h2::PREFACE);
         let mut iv = Vec::with_capacity(OUR_SETTINGS.len() * 6);

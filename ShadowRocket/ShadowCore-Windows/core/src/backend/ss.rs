@@ -42,10 +42,7 @@ pub(crate) enum Subkey {
     /// HKDF-SHA1, info `ps-subkey` — `sub_10017B458`'s `+114` hex-key
     /// arm: the ikm is a direction slot of the kx session block (`v6+104`
     /// write, `v6+72` read), not the password material.
-    Ps {
-        enc: [u8; 32],
-        dec: [u8; 32],
-    },
+    Ps { enc: [u8; 32], dec: [u8; 32] },
 }
 
 /// Key-derivation and framing knobs the two directions of one stream share.
@@ -391,10 +388,18 @@ struct Shadowsocks {
     cloak_sessions: Mutex<Vec<Arc<crate::cloak::Session>>>,
     /// `plugin=gost`'s group — pooled `DLWGostSession`s.
     gost_sessions: Mutex<Vec<Arc<crate::gostmux::Session>>>,
+    /// The `DLWHTTP2Session` group — `obfs=h2|grpc` (configured or
+    /// `canSwitchToHTTP2`-promoted) members ride a pooled member stream.
+    h2_pool: super::H2Pool,
 }
 
 /// Registry entry: build from a node description.
 pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    // `canSwitchToHTTP2` — the generic socket hook promotes an
+    // `h2`-flagged, backend-TLS-armed, non-ws node to `obfs=h2`; the
+    // record layer then rides a pooled `DLWHTTP2Session` member stream.
+    let promoted = srv.promote_http2();
+    let srv = promoted.as_ref().unwrap_or(srv);
     let method = if srv.method.is_empty() {
         "aes-256-gcm".to_string()
     } else {
@@ -408,14 +413,16 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     // `backendConnectWithHost`'s obfs table: http|cdn → 4, httpupgrade →
     // 4|0x200, h1 → 4|0x40 (the 0x40 bit is set but never tested — h1 is
     // the http disguise verbatim), tls → 8, websocket|ws → 0x20,
-    // wss → 0x80|0x20, ssl → 0x80.
+    // wss → 0x80|0x20, ssl → 0x80. `h2`/`grpc` set no backend flag — the
+    // binary's socket classifier routes them to `DLWHTTP2Session` before
+    // the obfs layer ever sees the name.
     match srv.obfs.as_str() {
-        "" | "http" | "cdn" | "h1" | "httpupgrade" | "tls" | "websocket" | "ws" | "wss" | "ssl" => {
-        }
+        "" | "http" | "cdn" | "h1" | "httpupgrade" | "tls" | "websocket" | "ws" | "wss" | "ssl"
+        | "h2" | "grpc" => {}
         other => {
             return Err(format!(
                 "{other}: not one of the obfs transports Shadowsocks speaks \
-                 (http, cdn, h1, httpupgrade, tls, websocket, ws, wss and ssl are)"
+                 (http, cdn, h1, httpupgrade, tls, websocket, ws, wss, ssl, h2 and grpc are)"
             ))
         }
     }
@@ -424,8 +431,13 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     // record layer with BLAKE3 subkeys; every other method keeps
     // `EVP_BytesToKey(password)`.
     // `sub_10017B08C` is infallible — undecodable keys stay zeroed.
-    let s2022 = cipher::ss2022::is_2022(&method)
-        .then(|| Arc::new(cipher::ss2022::parse_password(&srv.password, key_len, &method)));
+    let s2022 = cipher::ss2022::is_2022(&method).then(|| {
+        Arc::new(cipher::ss2022::parse_password(
+            &srv.password,
+            key_len,
+            &method,
+        ))
+    });
     // `sub_10017AC88`'s `+114` arm (checked inside every non-`+115` method
     // family): the post-`#BLACKSTONE` password is tried as 64-char hex
     // first — a key_len-32 match is the server's X25519 public key, not
@@ -439,10 +451,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         Some(keys) => keys.psk.clone(),
         None => match hex_pk {
             Some(pk) => pk.to_vec(),
-            None => ss::evp_bytes_to_key(
-                ss::classic_password(&srv.password).as_bytes(),
-                key_len,
-            ),
+            None => ss::evp_bytes_to_key(ss::classic_password(&srv.password).as_bytes(), key_len),
         },
     };
     // PacketTunnel validates TLS against public roots; `cert` is client-auth, not a gate.
@@ -456,6 +465,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         kcp_sessions: Mutex::new(Vec::new()),
         cloak_sessions: Mutex::new(Vec::new()),
         gost_sessions: Mutex::new(Vec::new()),
+        h2_pool: crate::backend::H2Pool::new(srv),
     }))
 }
 
@@ -565,7 +575,7 @@ impl Shadowsocks {
 
     fn open_obfs_over(&self, io: Box<dyn Stream>, tls_ready: bool) -> io::Result<Box<dyn Stream>> {
         let srv = &self.srv;
-        let tls_io = |io: Box<dyn Stream>| -> io::Result<Box<dyn Stream>> {
+        let tls_io = |io: Box<dyn Stream>, alpn: &[Vec<u8>]| -> io::Result<Box<dyn Stream>> {
             if tls_ready {
                 return Ok(io);
             }
@@ -580,13 +590,32 @@ impl Shadowsocks {
                 &sni,
                 &srv.host,
                 roots,
-                &[],
+                alpn,
                 srv.allow_insecure,
                 &srv.fragment_cfg(),
                 srv.pin_sha256(),
                 srv.client_auth(),
             )?))
         };
+        // `supportsHTTP2` — the socket IS the pooled `DLWHTTP2Session`:
+        // the chain leg's pipe (TLS'd by the caller's wrap when
+        // `tls_ready`, else TLS'd here per `backendTlsSettings`) becomes
+        // a member stream the record layer rides. `grpc` is the same
+        // session with the grpc wire dialect. The predicate gates it —
+        // `plugin mode=http2|grpc` leaves `obfs` empty.
+        if srv.supports_http2() {
+            // TLS gate mirrors `connect_opt`: the server `tls` switch or
+            // the plugin's `tls` flag — `mode=http2|grpc` is a plugin-mode
+            // promotion where `srv.tls` itself can stay off.
+            let wants_tls = srv.tls || srv.plugin_param_get("tls").is_some();
+            let io = if wants_tls {
+                tls_io(io, &self.h2_pool.alpn(srv))?
+            } else {
+                io
+            };
+            let sess = self.h2_pool.attach(io, srv)?;
+            return Ok(Box::new(sess.open()?));
+        }
         match srv.obfs.as_str() {
             "" => Ok(io),
             // flag 4: first ciphertext rides as the GET body, then raw —
@@ -614,14 +643,14 @@ impl Shadowsocks {
             }
             // flag 0x80|0x20: the same frames inside a TLS session.
             "wss" => {
-                let io = tls_io(io)?;
+                let io = tls_io(io, &[])?;
                 let cfg = super::ws::Cfg::for_server(srv, true);
                 Ok(Box::new(super::ws::WsStream::over(io, &cfg, None)?))
             }
             // flag 0x80: a plain TLS session, no obfs framing. `quic` as a
             // chained exit lands here too — the wrap supplies the TLS pipe
             // a datagram transport cannot ride inside.
-            "ssl" | "quic" => tls_io(io),
+            "ssl" | "quic" => tls_io(io, &[]),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{other}: not one of the obfs transports Shadowsocks speaks"),
@@ -631,6 +660,13 @@ impl Shadowsocks {
 
     fn open_obfs(&self) -> io::Result<Box<dyn Stream>> {
         let srv = &self.srv;
+        // `supportsHTTP2` — `addHTTP2SessionWithSocket:` owns the TCP+TLS
+        // connect itself; the record layer rides a pooled member stream.
+        // The predicate covers `plugin mode=http2|grpc` too (obfs empty).
+        if srv.supports_http2() {
+            let sess = self.h2_pool.conn(srv)?;
+            return Ok(Box::new(sess.open()?));
+        }
         let tcp = crate::chain_proxy::connect_server(srv)?;
         tcp.set_nodelay(true).ok();
         // `plugin=shadow-tls` wraps the socket under the obfs disguise.
@@ -644,6 +680,19 @@ impl Backend for Shadowsocks {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        // `supportsHTTP2` — `sessionClass` ranks it above every plugin-mux
+        // arm: the socket IS the `DLWHTTP2Session`, the record layer rides
+        // a pooled member.
+        if self.srv.supports_http2() {
+            let mut header =
+                encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            handshake_padding(&self.srv, &mut header);
+            let sess = self.h2_pool.conn(&self.srv)?;
+            let mut stream = RecordStream::over(Box::new(sess.open()?), self.params())?;
+            stream.write_all(&header)?;
+            stream.flush()?;
+            return Ok(Box::new(stream));
+        }
         // `plugin=kcptun` — socket type 2: the SS record layer rides a smux
         // stream on a pooled `DLWKcpSession` (`MuxSessionKind::Kcp`).
         if self.srv.plugin == "kcptun" && self.srv.supports_mux() {
@@ -705,10 +754,13 @@ impl Backend for Shadowsocks {
         let mut header =
             encode_addr(target).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         handshake_padding(&self.srv, &mut header);
-        let io = if self.srv.obfs.is_empty() {
-            transport
-        } else {
+        // `supportsHTTP2` is a predicate, not an obfs string — a
+        // `plugin mode=http2|grpc` node keeps `obfs` empty yet still
+        // re-parents the pipe (`-[DLWChainSocket switchToHTTP2]`).
+        let io = if self.srv.supports_http2() || !self.srv.obfs.is_empty() {
             self.open_obfs_over(transport, self.srv.needs_tls_wrap())?
+        } else {
+            transport
         };
         let mut stream = RecordStream::over(io, self.params())?;
         stream.write_all(&header)?;
@@ -737,10 +789,10 @@ impl Backend for Shadowsocks {
         _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
         let (head, addr, v2) = self.uot_parts(host, port)?;
-        let io = if self.srv.obfs.is_empty() {
-            transport
-        } else {
+        let io = if self.srv.supports_http2() || !self.srv.obfs.is_empty() {
             self.open_obfs_over(transport, self.srv.needs_tls_wrap())?
+        } else {
+            transport
         };
         let mut st = RecordStream::over(io, self.params())?;
         st.write_all(&head)?;
@@ -766,7 +818,15 @@ impl Backend for Shadowsocks {
             return self.dial_udp_native(host, port);
         }
         let (head, addr, v2) = self.uot_parts(host, port)?;
-        let s: Box<dyn Stream> = if self.srv.plugin == "cloak" && self.srv.supports_mux() {
+        let s: Box<dyn Stream> = if self.srv.supports_http2() {
+            // `sessionClass` ranks `supportsHTTP2` first — the UoT stream
+            // rides a pooled `DLWHTTP2Session` member.
+            let sess = self.h2_pool.conn(&self.srv)?;
+            let mut st = RecordStream::over(Box::new(sess.open()?), self.params())?;
+            st.write_all(&head)?;
+            st.flush()?;
+            Box::new(st)
+        } else if self.srv.plugin == "cloak" && self.srv.supports_mux() {
             // `plugin=cloak` — UoT rides a `DLWCloakSession` member stream,
             // the `isDatagram` arm of `writePayload:streamId:number:`.
             let sess = self.cloak_session()?;
@@ -1852,8 +1912,7 @@ mod tests {
         // Over the boundary: the head declares 65535 and the rest is the
         // caller's ordinary records.
         let mut w = side(Some(keys));
-        let consumed =
-            emit_first(&mut w, &vec![7u8; u16::MAX as usize + 5]).unwrap();
+        let consumed = emit_first(&mut w, &vec![7u8; u16::MAX as usize + 5]).unwrap();
         assert_eq!(consumed, u16::MAX as usize);
         assert!(w.salt_sent);
         // salt32 ‖ seal(hdr 11B) ‖ seal(65535B)
@@ -1943,6 +2002,7 @@ mod tests {
             key_len: 32,
             s2022: None,
             hex_pk: Some(pk),
+            h2_pool: crate::backend::H2Pool::new(&srv),
             kcp_sessions: Mutex::new(Vec::new()),
             cloak_sessions: Mutex::new(Vec::new()),
             gost_sessions: Mutex::new(Vec::new()),

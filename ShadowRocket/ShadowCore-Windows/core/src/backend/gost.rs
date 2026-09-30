@@ -253,13 +253,24 @@ impl Datagrams for GostUdp {
 /// `Relay` backend — `server.type = "Relay"` (the Gost tunnel).
 pub struct Gost {
     srv: Server,
+    /// The `DLWHTTP2Session` group — `obfs=h2|grpc` (configured or
+    /// `canSwitchToHTTP2`-promoted) members ride a pooled member stream.
+    h2_pool: super::H2Pool,
 }
 
 pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    // `canSwitchToHTTP2` — the generic socket hook promotes an
+    // `h2`-flagged, backend-TLS-armed, non-ws node to `obfs=h2`; the
+    // handshake then rides a pooled `DLWHTTP2Session` member stream.
+    let promoted = srv.promote_http2();
+    let srv = promoted.as_ref().unwrap_or(srv);
     if srv.host.is_empty() || srv.port == 0 {
         return Err("relay server needs host and port".into());
     }
-    Ok(Box::new(Gost { srv: srv.clone() }))
+    Ok(Box::new(Gost {
+        srv: srv.clone(),
+        h2_pool: super::H2Pool::new(srv),
+    }))
 }
 
 impl Gost {
@@ -271,6 +282,17 @@ impl Gost {
         target: &str,
         datagram: bool,
     ) -> io::Result<Box<dyn Stream>> {
+        // `supportsHTTP2` — the socket IS the pooled `DLWHTTP2Session`; the
+        // chain leg's pipe re-parents into it (`switchToHTTP2`).
+        if self.srv.supports_http2() {
+            let sess = match over {
+                Some(t) => self.h2_pool.attach(t, &self.srv)?,
+                None => self.h2_pool.conn(&self.srv)?,
+            };
+            let mut io: Box<dyn Stream> = Box::new(sess.open()?);
+            self.open_handshake(&mut *io, target, datagram)?;
+            return Ok(io);
+        }
         let mut io: Box<dyn Stream> = match over {
             Some(t) => t,
             None => {
@@ -353,6 +375,20 @@ impl Gost {
     ) -> io::Result<Box<dyn Datagrams>> {
         let addr = encode_addr_parts(host, port)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // `supportsHTTP2` — the associate control stream is a member of the
+        // pooled `DLWHTTP2Session` like any other connect.
+        if self.srv.supports_http2() {
+            let sess = self.h2_pool.conn(&self.srv)?;
+            let mut io: Box<dyn Stream> = Box::new(sess.open()?);
+            io.write_all(&handshake(&self.srv, &addr, true))?;
+            io.set_nonblocking(true)?;
+            return Ok(Box::new(GostUdp {
+                tcp: io,
+                buf: Vec::new(),
+                ready: false,
+                out: VecDeque::new(),
+            }));
+        }
         let tcp = crate::chain_proxy::connect_server(&self.srv)?;
         tcp.set_nodelay(true).ok();
         let mut io = self.srv.shadow_tls_over(tcp)?;
@@ -382,7 +418,13 @@ impl Gost {
     ) -> io::Result<Box<dyn Datagrams>> {
         let addr = encode_addr_parts(host, port)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut io = transport;
+        // `-[DLWChainSocket switchToHTTP2]` — the associate pipe re-parents
+        // into a pooled h2 member like the connect leg's.
+        let mut io: Box<dyn Stream> = if self.srv.supports_http2() {
+            Box::new(self.h2_pool.attach(transport, &self.srv)?.open()?)
+        } else {
+            transport
+        };
         io.write_all(&handshake(&self.srv, &addr, true))?;
         io.set_nonblocking(true)?;
         Ok(Box::new(GostUdp {

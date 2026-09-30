@@ -202,6 +202,18 @@ fn open_obfs(srv: &Server, head: &[u8]) -> io::Result<Box<dyn Stream>> {
 /// exit leg. The pipe already carries whatever TLS the chain wrap spoke;
 /// a `tls=` server's own `open_socket` TLS stage is skipped wholesale.
 fn open_obfs_over(srv: &Server, io: Box<dyn Stream>, head: &[u8]) -> io::Result<Box<dyn Stream>> {
+    // `-[DLWChainSocket switchToHTTP2]` — a `supportsHTTP2` exit leg
+    // re-parents the forward pipe into a fresh `DLWHTTP2Session`; the
+    // request head is the member's first DATA. Direct h2 never reaches
+    // here (`mux_route` intercepted it); the predicate form covers
+    // `plugin mode=http2|grpc`, which leaves `obfs` empty.
+    if srv.supports_http2() {
+        let sess = crate::h2mux::H2MuxSession::attach(io, srv)?;
+        let mut member = sess.open()?;
+        member.write_all(head)?;
+        member.flush()?;
+        return Ok(Box::new(member));
+    }
     match srv.obfs.as_str() {
         // `quic`/`mkcp` never reach a wrap — `isSingleQuic`/`obfs=mkcp`
         // already swapped the transport underneath, so the head writes like
@@ -294,23 +306,13 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     if srv.host.is_empty() || srv.port == 0 {
         return Err(format!("{} needs a host and a port", srv.kind));
     }
-    // `maybeSupportsHTTP2` + `switchToHTTP2` — an `h2`-flagged, TLS-armed,
-    // non-ws node promotes to `obfs=h2`. The binary mutates lazily in
-    // `socketDidConnectOrSecure` (TCP+TLS first, then the h2 session
-    // rides that socket); doing it at build keeps `mux_session_kind`
-    // honest — the `h2_switched` marker suppresses the h2 ALPN default,
-    // matching the pre-switch handshake.
-    let promoted;
-    let srv = if srv.maybe_supports_http2() {
-        promoted = {
-            let mut c = srv.clone();
-            c.switch_to_http2();
-            c
-        };
-        &promoted
-    } else {
-        srv
-    };
+    // `canSwitchToHTTP2` — an `h2`-flagged, TLS-armed, non-ws node promotes
+    // to `obfs=h2`. The binary mutates lazily in `socketDidConnectOrSecure`
+    // (TCP+TLS first, then the h2 session rides that socket); doing it at
+    // build keeps `mux_session_kind` honest — `h2_switched` carries the
+    // marker so the first session's ALPN matches the pre-switch handshake.
+    let promoted = srv.promote_http2();
+    let srv = promoted.as_ref().unwrap_or(srv);
     // The obfs names `backendConnectWithHost` maps for this class: websocket,
     // httpupgrade, http, h2, grpc, xhttp and mkcp are implemented.
     match srv.obfs.as_str() {
@@ -338,7 +340,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             srv: srv.clone(),
             uuid,
             mux_sessions: Mutex::new(Vec::new()),
-            h2_sessions: Mutex::new(Vec::new()),
+            h2_pool: super::H2Pool::new(srv),
             xhttp_sessions: Mutex::new(Vec::new()),
             cloak_sessions: Mutex::new(Vec::new()),
             kcp_sessions: Mutex::new(Vec::new()),
@@ -364,7 +366,7 @@ fn vmess_backend(srv: &Server, uuid: [u8; 16]) -> Vmess {
             vmess::security(&srv.method)
         },
         mux_sessions: Mutex::new(Vec::new()),
-        h2_sessions: Mutex::new(Vec::new()),
+        h2_pool: super::H2Pool::new(srv),
         xhttp_sessions: Mutex::new(Vec::new()),
         cloak_sessions: Mutex::new(Vec::new()),
         kcp_sessions: Mutex::new(Vec::new()),
@@ -383,7 +385,7 @@ struct Vmess {
     /// default reuse-first-usable rule.
     mux_sessions: Mutex<Vec<Arc<crate::mux_cool::MuxSession>>>,
     /// The `DLWHTTP2Session` group — same reuse rule, h2/grpc obfs only.
-    h2_sessions: Mutex<Vec<Arc<crate::h2mux::H2MuxSession>>>,
+    h2_pool: super::H2Pool,
     /// The `DLWXHTTPSession` group — `obfs=xhttp` members each get their
     /// own `DLWXHTTP1Socket` conn pair inside the pooled session.
     xhttp_sessions: Mutex<Vec<Arc<crate::xhttp::XhttpSession>>>,
@@ -520,13 +522,7 @@ impl Vmess {
     /// reuse-first-usable pick; `isFull` is `reuseTimes > 16..31` or >7 live
     /// streams (`-[DLWHTTP2Session isFull]`).
     fn h2_conn(&self) -> io::Result<Arc<crate::h2mux::H2MuxSession>> {
-        let mut g = self.h2_sessions.lock().unwrap();
-        if let Some(s) = mux_pick(&mut g, mux_idle_timeout(&self.srv)) {
-            return Ok(s);
-        }
-        let s = crate::h2mux::H2MuxSession::connect(&self.srv)?;
-        g.push(s.clone());
-        Ok(s)
+        self.h2_pool.conn(&self.srv)
     }
 
     /// The `DLWXHTTPSession` pool — same pick rule.
@@ -1097,7 +1093,7 @@ struct Vless {
     mux_sessions: Mutex<Vec<Arc<crate::mux_cool::MuxSession>>>,
     /// The `DLWHTTP2Session` group — `obfs=h2|grpc` members each carry
     /// their own VLESS head + body on a stream.
-    h2_sessions: Mutex<Vec<Arc<crate::h2mux::H2MuxSession>>>,
+    h2_pool: super::H2Pool,
     /// The `DLWXHTTPSession` group — `obfs=xhttp`.
     xhttp_sessions: Mutex<Vec<Arc<crate::xhttp::XhttpSession>>>,
     /// The `DLWCloakSession` group — `plugin=cloak` members.
@@ -1132,13 +1128,7 @@ impl Vless {
     /// The `DLWHTTP2Session` pool — same `sessionForConnection:` pick as
     /// the mux.cool group.
     fn h2_conn(&self) -> io::Result<Arc<crate::h2mux::H2MuxSession>> {
-        let mut g = self.h2_sessions.lock().unwrap();
-        if let Some(s) = mux_pick(&mut g, mux_idle_timeout(&self.srv)) {
-            return Ok(s);
-        }
-        let s = crate::h2mux::H2MuxSession::connect(&self.srv)?;
-        g.push(s.clone());
-        Ok(s)
+        self.h2_pool.conn(&self.srv)
     }
 
     /// The `DLWXHTTPSession` pool — same pick rule.
@@ -2971,7 +2961,7 @@ mod tests {
         b.flush().expect("flush b");
 
         assert_eq!(
-            backend.h2_sessions.lock().unwrap().len(),
+            backend.h2_pool.len(),
             1,
             "the two members must share one HTTP/2 session"
         );

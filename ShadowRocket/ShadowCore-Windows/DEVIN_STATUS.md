@@ -1266,3 +1266,56 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   (`DLWGroupTester`, parked with `proxy-test-url`): without the feedback
   caller the predicate is dead code, so it stays an evidence-backed park
   rather than an unimplemented hole.
+
+- `canSwitchToHTTP2` generic sweep — the socket-layer h2 promotion is
+  now wired into every TCP-family backend, not just Vmess/VLESS:
+  - `h2mux.rs`: `connect` split → `connect_opt(suppress_alpn)` +
+    `connect_promoted`; new `attach(io, srv)` re-parents an
+    already-connected pipe into a pooled session
+    (`-[DLWChainSocket switchToHTTP2]`): preface+SETTINGS+conn
+    WINDOW_UPDATE on the pipe, nonblocking, pump — TLS state is the
+    pipe's business.
+  - `backend/mod.rs`: `Server::promote_http2()` (maybeSupportsHTTP2 →
+    clone + switch_to_http2); shared `H2Pool` = session vec +
+    `promoted_first` one-shot ALPN suppression (`swap(false)` — only
+    the first session of a promoted node suppresses the
+    `[h2, http/1.1]` default, mirroring the binary where the
+    triggering socket's TLS ran pre-switch); `attach()` does NOT pool —
+    `sessionForConnection:` groups per connection and pooling a
+    chain-pipe session would leak it to direct `conn()` dials.
+  - Vmess/VLESS: `h2_sessions`→`H2Pool`; `open_obfs_over` chain leg
+    gained the predicate gate (`supports_http2()`, NOT the obfs
+    string — `plugin mode=http2|grpc` leaves `obfs` empty) which
+    `attach`es the forward pipe and writes the request head as the
+    member's first DATA.
+  - `dial`/`dial_udp` arm ordering fixed to `sessionClass` rank —
+    `supportsHTTP2` first: ss.rs (above kcptun/cloak/gost arms + UoT),
+    ssr.rs (above kcp/cloak/gost), trojan.rs (`!supports_http2` guard
+    on `supports_trojan` mux arms in dial/dial_udp/dial_udp_over),
+    snell.rs (native SnellSession mux arm skipped on h2;
+    `uses_session_crypto` still true via `supportsMux` feeding h2
+    obfs names — cmd-5 handshake + session crypto ride the member).
+  - Wired in: ss (dial/UoT/open_obfs/open_obfs_over incl. chain-leg
+    TLS via `h2_pool.alpn` when `tls||plugin.tls` and wrap absent),
+    trojan (connect_over both legs, UDP assoc inherits), ssr
+    (dial/dial_over), brook (carrier/carrier_over → RecordStream over
+    member), snell (base_transport_over covers every dial variant),
+    socks5 (connect + Some(t) chain arm + dial_udp_over ctrl pipe),
+    http (connect + chain arm), gost (open_over + dial_udp +
+    dial_udp_over), gfwpress (dial + dial_over).
+  - Session-native types (AnyTLS/Hysteria*/TUIC/Mieru/Juicity/HTTP2/
+    HTTP3/MASQUE/OpenConnect/Sudoku/WireGuard/SSH/TrustTunnel)
+    intentionally NOT promoted — `canSwitchToHTTP2` only fires on
+    `tcpSocket:didConnectToHost:` (TCP-relay sockets), never on
+    session-class sockets. Lua is script-driven — parked.
+  - Parked nuance: an HTTP-type exit with `plugin mode=grpc` in a
+    chain — `needsTLSWrapBackend` doesn't cover pluginParam.tls, so
+    whether the binary TLS-wraps that leg needs more IDA evidence;
+    member attach currently trusts the pipe.
+  - New tests: `promote_http2_returns_the_switched_clone` (switched
+    clone semantics, original untouched, no re-promotion, self-TLS
+    kinds promote on `h2` alone) and
+    `h2_pool_alpn_suppresses_only_the_first_promoted_connect`
+    (first-connect suppression vs later default vs configured alpn vs
+    configured-vs-promoted). `cargo test`: **1437 passed / 0 failed /
+    156 ignored, exit 0**; `cargo check` exit 0; `cargo fmt` applied.

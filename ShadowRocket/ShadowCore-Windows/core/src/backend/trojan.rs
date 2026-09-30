@@ -68,10 +68,18 @@ struct Trojan {
     /// `mux=1`'s `DLWMuxSessionGroup` — pooled `DLWGostSession`s; members'
     /// first payload is `generateMuxData`'s `[cmd][wa_address]`.
     gost_sessions: Mutex<Vec<Arc<crate::gostmux::Session>>>,
+    /// The `DLWHTTP2Session` group — `obfs=h2|grpc` (configured or
+    /// `canSwitchToHTTP2`-promoted) members ride a pooled member stream.
+    h2_pool: super::H2Pool,
 }
 
 /// Registry entry: build from a node description.
 pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    // `canSwitchToHTTP2` — the generic socket hook promotes an
+    // `h2`-flagged, backend-TLS-armed, non-ws node to `obfs=h2`; the
+    // request head then rides a pooled `DLWHTTP2Session` member stream.
+    let promoted = srv.promote_http2();
+    let srv = promoted.as_ref().unwrap_or(srv);
     if srv.host.is_empty() || srv.port == 0 {
         return Err("Trojan needs a host and a port".into());
     }
@@ -80,14 +88,17 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     }
     // `backendConnectWithHost` maps exactly two obfs names to flags:
     // "websocket" → 2 (the real DLWWSBackend frame layer) and
-    // "httpupgrade" → 0x20 (the shared httpRequstWrap prefix). Anything else
-    // sets no flag, which would silently run plain — a configured obfs must
-    // fail loudly instead.
+    // "httpupgrade" → 0x20 (the shared httpRequstWrap prefix). `h2`/`grpc`
+    // set no flag — `supportsHTTP2` routes the socket to `DLWHTTP2Session`
+    // upstream of the backend's own table. Anything else sets no flag,
+    // which would silently run plain — a configured obfs must fail loudly
+    // instead.
     match srv.obfs.as_str() {
-        "" | "websocket" | "httpupgrade" => {}
+        "" | "websocket" | "httpupgrade" | "h2" | "grpc" => {}
         other => {
             return Err(format!(
-                "Trojan obfs {other:?} is not a recognised obfs mode (websocket/httpupgrade)"
+                "Trojan obfs {other:?} is not a recognised obfs mode \
+                 (websocket/httpupgrade/h2/grpc)"
             ));
         }
     }
@@ -107,6 +118,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         tls,
         srv: srv.clone(),
         gost_sessions: Mutex::new(Vec::new()),
+        h2_pool: super::H2Pool::new(srv),
     }))
 }
 
@@ -122,6 +134,19 @@ impl Trojan {
     /// `connect` with the transport already open — `dial_over`'s chained
     /// form, where the forward hop's stream replaces the node's TCP dial.
     fn connect_over(&self, transport: Option<Box<dyn Stream>>) -> io::Result<Box<dyn Stream>> {
+        // `supportsHTTP2` — the socket IS the session: `obfs` carries no
+        // flag, the request bytes ride a pooled member stream. A chained
+        // pipe already carries the wrap's TLS (`needsTLSWrapBackend` moved
+        // it into the forward link), so it attaches plain. The predicate —
+        // not the obfs string — so `plugin mode=http2|grpc` (obfs stays
+        // empty) and `type=HTTP2` route here too.
+        if self.srv.supports_http2() {
+            let sess = match transport {
+                Some(t) => self.h2_pool.attach(t, &self.srv)?,
+                None => self.h2_pool.conn(&self.srv)?,
+            };
+            return Ok(Box::new(sess.open()?));
+        }
         let chained = transport.is_some();
         let stream: Box<dyn Stream> = match transport {
             Some(t) => t,
@@ -350,7 +375,9 @@ impl Backend for Trojan {
         // `mux=1` → socket type 2, `DLWGostSession`: the member's first
         // payload is `generateMuxData`'s `[0x01][wa_address]` — cmd 1
         // (`SOCKS_CONNECT`) with the Trojan ATYP block — then raw data.
-        if self.srv.supports_trojan() {
+        // `sessionClass` ranks `supportsHTTP2` above this arm — an h2
+        // node's member comes through `dial_inner`'s `connect_over`.
+        if !self.srv.supports_http2() && self.srv.supports_trojan() {
             let sess = self.gost_session()?;
             let mut member = sess.open()?;
             let mut head = vec![CMD_CONNECT];
@@ -389,7 +416,7 @@ impl Backend for Trojan {
         quic: bool,
         _hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
-        if self.srv.supports_trojan() {
+        if !self.srv.supports_http2() && self.srv.supports_trojan() {
             // The gost session owns its socket; a transport never applies.
             return self.dial_udp(host, port, atyp, quic);
         }
@@ -422,7 +449,7 @@ impl Backend for Trojan {
         let target = format!("{host}:{port}");
         let addr = encode_addr_parts(host, port)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        if self.srv.supports_trojan() {
+        if !self.srv.supports_http2() && self.srv.supports_trojan() {
             // `generateMuxData`'s datagram arm: `[0x03][wa_address]` on a
             // gost member, Trojan's `[addr][len:2][CRLF][payload]` framing
             // on top.

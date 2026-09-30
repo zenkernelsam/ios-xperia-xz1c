@@ -41,12 +41,20 @@ pub struct Ssr {
     cloak_sessions: Mutex<Vec<Arc<crate::cloak::Session>>>,
     /// `plugin=gost`'s group — pooled `DLWGostSession`s.
     gost_sessions: Mutex<Vec<Arc<crate::gostmux::Session>>>,
+    /// The `DLWHTTP2Session` group — `obfs=h2|grpc` (configured or
+    /// `canSwitchToHTTP2`-promoted) members ride a pooled member stream.
+    h2_pool: super::H2Pool,
 }
 
 /// `g_tcp_mss` — the constant the relay init writes into `server_info`.
 const TCP_MSS: u16 = 1452;
 
 pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    // `canSwitchToHTTP2` — the generic socket hook promotes an
+    // `h2`-flagged, backend-TLS-armed, non-ws node to `obfs=h2`; the
+    // pipeline then rides a pooled `DLWHTTP2Session` member stream.
+    let promoted = srv.promote_http2();
+    let srv = promoted.as_ref().unwrap_or(srv);
     if srv.host.is_empty() || srv.port == 0 {
         return Err("ssr server needs host and port".into());
     }
@@ -56,6 +64,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         kcp_sessions: Mutex::new(Vec::new()),
         cloak_sessions: Mutex::new(Vec::new()),
         gost_sessions: Mutex::new(Vec::new()),
+        h2_pool: super::H2Pool::new(srv),
     }))
 }
 
@@ -89,6 +98,13 @@ impl Backend for Ssr {
     }
 
     fn dial(&self, target: &str) -> io::Result<Box<dyn Stream>> {
+        // `supportsHTTP2` — `sessionClass` ranks it first: the socket IS
+        // the pooled `DLWHTTP2Session`; the head+pipeline rides a member.
+        if self.srv.supports_http2() {
+            let sess = self.h2_pool.conn(&self.srv)?;
+            let stream = sess.open()?;
+            return self.dial_inner(Box::new(stream), target);
+        }
         // `plugin=kcptun` — socket type 2: SSR's obfs/proto pipeline rides a
         // smux stream on a pooled `DLWKcpSession` (`MuxSessionKind::Kcp`).
         if self.srv.plugin == "kcptun" && self.srv.supports_mux() {
@@ -117,8 +133,14 @@ impl Backend for Ssr {
 
     /// The chain leg — SSR has no TLS stage of its own (its `obfs` are
     /// stream-level disguises), so the same head+pipeline rides the
-    /// forward hop's pipe.
+    /// forward hop's pipe. A promoted/`h2` exit re-parents the pipe into
+    /// a pooled `DLWHTTP2Session` member (`-[DLWChainSocket switchToHTTP2]`).
     fn dial_over(&self, transport: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
+        if self.srv.supports_http2() {
+            let sess = self.h2_pool.attach(transport, &self.srv)?;
+            let stream = sess.open()?;
+            return self.dial_inner(Box::new(stream), target);
+        }
         self.dial_inner(transport, target)
     }
 
@@ -214,10 +236,8 @@ impl Ssr {
 
     fn dial_inner(&self, io: Box<dyn Stream>, target: &str) -> io::Result<Box<dyn Stream>> {
         let pw = crate::cipher::ss::classic_password(&self.srv.password);
-        let mut enc = cipher::Encryptor::new(&self.srv.method, pw.as_bytes())
-            .map_err(invalid)?;
-        let dec = cipher::Decryptor::new(&self.srv.method, pw.as_bytes())
-            .map_err(invalid)?;
+        let mut enc = cipher::Encryptor::new(&self.srv.method, pw.as_bytes()).map_err(invalid)?;
+        let dec = cipher::Decryptor::new(&self.srv.method, pw.as_bytes()).map_err(invalid)?;
         let info = server_info(&self.srv, enc.iv());
         let mut proto = proto::new_protocol(&self.srv.proto, &info).map_err(invalid)?;
         let mut obfs = obfs::new_obfs(&self.srv.obfs, &info).map_err(invalid)?;

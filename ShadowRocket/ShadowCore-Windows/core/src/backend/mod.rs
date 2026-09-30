@@ -866,6 +866,22 @@ impl Server {
         self.h2_switched = true;
     }
 
+    /// `-[DLWBackend canSwitchToHTTP2]` — the generic socket-layer hook the
+    /// binary fires from every `tcpSocket:didConnectToHost:` arm
+    /// (`DLWTcpRelaySocket`, `DLWTcpStream`, `DLWProxyStream`,
+    /// `DLWChainTransport`): `maybeSupportsHTTP2`, then `switchToHTTP2` and
+    /// the backend re-connects on the promoted node. Build-time equivalent:
+    /// returns the promoted clone (sticky `obfs=h2` + switched marker) or
+    /// `None` when the predicate does not hold.
+    pub fn promote_http2(&self) -> Option<Server> {
+        if !self.maybe_supports_http2() {
+            return None;
+        }
+        let mut promoted = self.clone();
+        promoted.switch_to_http2();
+        Some(promoted)
+    }
+
     /// `-[DLWServer supportsPluginMux]` (0x100065b6c): kcptun and cloak
     /// always; gost when `route` starts with `m` or is `quic`; v2ray-plugin
     /// when `mux` is absent entirely, or set truthy, or `mode=quic`.
@@ -1613,9 +1629,7 @@ impl RelayUdp {
         let addr = crate::dns_tunnel::resolve_dial(&host, port)?
             .into_iter()
             .next()
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "relay udp resolved empty")
-            })?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "relay udp resolved empty"))?;
         udp.connect(addr)?;
         udp.set_nonblocking(true)?;
         Ok(RelayUdp {
@@ -2240,6 +2254,86 @@ impl Dispatch {
     /// eligibility is `current`'s.
     pub fn udp_relay_ok(&self, srv: Option<&Server>) -> bool {
         srv.unwrap_or(&self.current).supports_final_relay()
+    }
+}
+
+/// The `DLWHTTP2Session` group one node keeps — `sessionForConnection:`'s
+/// reuse rule (`mux_pick`) plus the one bit of state the h2 promotion
+/// needs: the first session a `switchToHTTP2` node opens was negotiated on
+/// the *pre-switch* server, so its TLS handshake carried no h2 ALPN.
+/// Every TCP-family backend can promote (`canSwitchToHTTP2` is the generic
+/// socket hook), so the pool lives here rather than per-file.
+pub(crate) struct H2Pool {
+    sessions: Mutex<Vec<Arc<crate::h2mux::H2MuxSession>>>,
+    promoted_first: std::sync::atomic::AtomicBool,
+}
+
+impl H2Pool {
+    pub fn new(srv: &Server) -> Self {
+        H2Pool {
+            sessions: Mutex::new(Vec::new()),
+            promoted_first: std::sync::atomic::AtomicBool::new(srv.h2_switched),
+        }
+    }
+
+    /// Pick a live pooled session or connect a fresh one
+    /// (`addHTTP2SessionWithSocket:`).
+    pub fn conn(&self, srv: &Server) -> io::Result<Arc<crate::h2mux::H2MuxSession>> {
+        let mut g = self.sessions.lock().unwrap();
+        if let Some(s) = vmess::mux_pick(&mut g, vmess::mux_idle_timeout(srv)) {
+            return Ok(s);
+        }
+        let suppress = self
+            .promoted_first
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        let s = if suppress {
+            crate::h2mux::H2MuxSession::connect_promoted(srv)?
+        } else {
+            crate::h2mux::H2MuxSession::connect(srv)?
+        };
+        g.push(s.clone());
+        Ok(s)
+    }
+
+    /// The ALPN list `tlsSettingsWithPeer` would offer for this node's h2
+    /// socket when the *caller* owns the TLS handshake (a chain leg whose
+    /// pipe is not TLS'd yet). Consumes the same first-connect suppression
+    /// `conn` applies internally — the leg that triggered the promotion
+    /// negotiated pre-switch.
+    pub fn alpn(&self, srv: &Server) -> Vec<Vec<u8>> {
+        if !srv.alpn.is_empty() {
+            return srv
+                .alpn
+                .split(',')
+                .map(|s| s.trim().as_bytes().to_vec())
+                .collect();
+        }
+        if self
+            .promoted_first
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Vec::new();
+        }
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    }
+
+    /// `-[DLWChainSocket switchToHTTP2]` — a chain leg promotes by
+    /// re-parenting its already-connected pipe into an h2 session. The
+    /// session is NOT pooled: `sessionForConnection:` groups by the
+    /// underlying connection, and every `dial_over` arrives on a fresh
+    /// forward-pipe connect — pooling it would let a later *direct*
+    /// `conn()` mux-pick a pipe that runs through the forward hop.
+    pub fn attach(
+        &self,
+        io: Box<dyn Stream>,
+        srv: &Server,
+    ) -> io::Result<Arc<crate::h2mux::H2MuxSession>> {
+        crate::h2mux::H2MuxSession::attach(io, srv)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.sessions.lock().unwrap().len()
     }
 }
 
@@ -3017,7 +3111,8 @@ mod tests {
             // A bound host the binary deliberately ignores — it dials
             // `server.finalHost` at the learned port, so 192.0.2.77 must
             // never reach `forward.dial_udp`.
-            s.write_all(&[5, 0, 0, 1, 192, 0, 2, 77, 0x43, 0x21]).unwrap();
+            s.write_all(&[5, 0, 0, 1, 192, 0, 2, 77, 0x43, 0x21])
+                .unwrap();
             // The association lives as long as the control stream does.
             let mut sink = [0u8; 64];
             while s.read(&mut sink).unwrap_or(0) > 0 {}
@@ -4088,6 +4183,89 @@ mod mux_dispatch_tests {
         let mut off = s("Vmess");
         off.tls = true;
         assert!(!off.maybe_supports_http2());
+    }
+
+    /// `-[DLWBackend canSwitchToHTTP2]` — `promote_http2` produces the
+    /// switched clone (`obfs=h2`, `h2_switched`, `supportsHTTP2` armed on
+    /// the copy) and leaves the original untouched; the predicate-false
+    /// cases return `None`.
+    #[test]
+    fn promote_http2_returns_the_switched_clone() {
+        let mut srv = s("Shadowsocks");
+        srv.h2 = true;
+        srv.tls = true;
+        let promoted = srv.promote_http2().expect("promotable");
+        assert_eq!(promoted.obfs, "h2");
+        assert!(promoted.h2_switched);
+        assert!(promoted.supports_http2());
+        // The original is unmutated — the binary mutates the live socket's
+        // server, not the config entry.
+        assert!(!srv.supports_http2());
+        assert!(!srv.h2_switched);
+        // The switched clone is itself `supportsHTTP2` → no re-promotion.
+        assert!(promoted.promote_http2().is_none());
+        // Every predicate-false shape stays `None`. Vmess is the kind that
+        // needs the `tls` flag — `Trojan` is a self-TLS type by kind alone.
+        let mut n = s("Vmess");
+        assert!(n.promote_http2().is_none(), "h2 flag unset");
+        n.h2 = true;
+        assert!(n.promote_http2().is_none(), "no backend TLS");
+        n.obfs = "websocket".into();
+        n.tls = true;
+        assert!(n.promote_http2().is_none(), "ws obfs excluded");
+        // A self-TLS kind promotes on `h2` alone — no `tls` flag needed.
+        let mut n = s("Trojan");
+        n.h2 = true;
+        assert!(n.promote_http2().is_some(), "Trojan is backendTLS by kind");
+    }
+
+    /// `tlsSettingsWithPeer` through `H2Pool::alpn` — the promoted node's
+    /// first connection suppresses the `[h2, http/1.1]` default (its TLS
+    /// handshake ran pre-switch); later connections offer it, and a
+    /// configured `alpn=` list always wins verbatim.
+    #[test]
+    fn h2_pool_alpn_suppresses_only_the_first_promoted_connect() {
+        let mut srv = s("Trojan");
+        srv.h2 = true;
+        // Trojan is a self-TLS kind — `h2` alone promotes.
+        let promoted = srv.promote_http2().expect("promotable");
+        let pool = H2Pool::new(&promoted);
+        assert!(
+            pool.alpn(&promoted).is_empty(),
+            "first connect negotiated pre-switch — no h2 default"
+        );
+        assert_eq!(
+            pool.alpn(&promoted),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "later connects carry the supportsHTTP2 default"
+        );
+        // A configured `alpn=` list wins on every connect.
+        let mut srv = promoted.clone();
+        srv.alpn = "h2, h3".into();
+        let pool = H2Pool::new(&srv);
+        assert_eq!(
+            pool.alpn(&srv),
+            vec![b"h2".to_vec(), b"h3".to_vec()],
+            "configured alpn on the first connect"
+        );
+        // A configured (never-promoted) h2 node offers the default from the
+        // start — `h2_switched` is unset so no suppression exists.
+        let mut srv = s("Vmess");
+        srv.obfs = "h2".into();
+        let pool = H2Pool::new(&srv);
+        assert_eq!(
+            pool.alpn(&srv),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "configured h2 never suppressed"
+        );
+        // `plugin mode=grpc` is the same configured state — predicate true,
+        // obfs empty, no suppression.
+        let mut srv = s("Vmess");
+        srv.plugin = "v2ray-plugin".into();
+        srv.plugin_param = r#"{"mode":"grpc"}"#.into();
+        assert!(srv.supports_http2());
+        let pool = H2Pool::new(&srv);
+        assert_eq!(pool.alpn(&srv).len(), 2, "plugin-mode default alpn");
     }
 
     /// `-[DLWChainSocket setServer:]` — the socket-type precedence.

@@ -57,6 +57,9 @@ struct Snell {
     /// `DLWMuxSessionGroup` for this node — `isPoolMode`: reuse the first
     /// non-full session, open another conn when every session has a member.
     mux_sessions: Mutex<Vec<Arc<SnellMuxSession>>>,
+    /// The `DLWHTTP2Session` group — `obfs=h2|grpc` (configured or
+    /// `canSwitchToHTTP2`-promoted) members ride a pooled member stream.
+    h2_pool: super::H2Pool,
 }
 
 fn invalid(e: String) -> io::Error {
@@ -65,6 +68,11 @@ fn invalid(e: String) -> io::Error {
 
 /// Registry entry: build from a node description.
 pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    // `canSwitchToHTTP2` — the generic socket hook promotes an
+    // `h2`-flagged, backend-TLS-armed, non-ws node to `obfs=h2`; the
+    // handshake then rides a pooled `DLWHTTP2Session` member stream.
+    let promoted = srv.promote_http2();
+    let srv = promoted.as_ref().unwrap_or(srv);
     if srv.host.is_empty() || srv.port == 0 {
         return Err("Snell needs a host and a port".into());
     }
@@ -93,11 +101,11 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     // when obfs is set, which is the original's own silent behavior.
     let wants_tls = srv.tls || matches!(srv.obfs.as_str(), "wss" | "ssl");
     match srv.obfs.as_str() {
-        "" | "wss" | "ssl" | "http" | "tls" | "quic" => {}
+        "" | "wss" | "ssl" | "http" | "tls" | "quic" | "h2" | "grpc" => {}
         _ => {
             return Err(format!(
                 "snell obfs {:?} is not one of the names its table knows \
-                 (http, tls, wss, ssl, quic)",
+                 (http, tls, wss, ssl, quic, h2, grpc)",
                 srv.obfs
             ));
         }
@@ -135,6 +143,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         mux: srv.mux,
         tls,
         mux_sessions: Mutex::new(Vec::new()),
+        h2_pool: crate::backend::H2Pool::new(srv),
     }))
 }
 
@@ -186,6 +195,17 @@ impl Snell {
     /// spoken by the wrap, so the `self.tls` stage is skipped; `obfs=quic`
     /// has no datagram transport to ride and degrades to the plain pipe.
     fn base_transport_over(&self, over: Option<Box<dyn Stream>>) -> io::Result<Box<dyn Stream>> {
+        // `supportsHTTP2` — the socket IS the pooled `DLWHTTP2Session`, so
+        // selfTLS and the LABEL_29 wraps never run: the session owns the
+        // TCP+TLS connect directly, or the chain leg's pipe re-parents into
+        // it (`-[DLWChainSocket switchToHTTP2]`).
+        if self.srv.supports_http2() {
+            let sess = match over {
+                Some(t) => self.h2_pool.attach(t, &self.srv)?,
+                None => self.h2_pool.conn(&self.srv)?,
+            };
+            return Ok(Box::new(sess.open()?));
+        }
         if self.srv.obfs == "quic" && over.is_none() {
             return self.quic_transport();
         }
@@ -462,7 +482,16 @@ impl Snell {
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
         let host = host.trim_matches(|c| c == '[' || c == ']');
-        if over.is_none() && self.srv.supports_mux() && !self.srv.is_single_quic() {
+        // `sessionClass` ranks `supportsHTTP2` above `Snell` — a promoted /
+        // `obfs=h2` node's multiplexing is the `DLWHTTP2Session` pool; the
+        // native SnellSession mux arm is skipped, but `usesSessionCrypto`
+        // (which `supportsMux` still feeds via the h2 obfs names) keeps the
+        // cmd-5 handshake and session crypto running *on* the member.
+        if over.is_none()
+            && self.srv.supports_mux()
+            && !self.srv.is_single_quic()
+            && !self.srv.supports_http2()
+        {
             return Ok(Box::new(self.mux_session(host, port)?));
         }
         let head = snell::handshake(self.connect_command(), host, port)?;
@@ -2079,9 +2108,9 @@ impl SnellMuxSession {
                         cap: ss::MAX_CHUNK,
                         read_cap: ss::MAX_CHUNK,
                         subkey: super::ss::Subkey::Ss,
-                s2022: None,
-                len_width: 2,
-                prefix: None,
+                        s2022: None,
+                        len_width: 2,
+                        prefix: None,
                     },
                 )?;
                 let rd = rs.dup_inner()?;
@@ -2946,15 +2975,17 @@ mod session_tests {
     use std::collections::VecDeque;
 
     fn snell(version: u8, mux: bool) -> Snell {
+        // `supports_mux` reads the server's own fields — the node a real
+        // config parse produces, not a bare default.
+        let srv = Server {
+            kind: "Snell".into(),
+            version,
+            mux,
+            ..Server::default()
+        };
         Snell {
-            // `supports_mux` reads the server's own fields — the node a real
-            // config parse produces, not a bare default.
-            srv: Server {
-                kind: "Snell".into(),
-                version,
-                mux,
-                ..Server::default()
-            },
+            h2_pool: crate::backend::H2Pool::new(&srv),
+            srv,
             host: "n.test".into(),
             port: 1,
             dial: crate::backend::DialAddr::fixed("n.test", 1),
@@ -3020,14 +3051,16 @@ mod session_tests {
     /// A `dial_udp`-shaped node: `Server::default()` for the obfs field,
     /// loopback server address, and the knobs the QUIC predicate reads.
     fn qnode(sport: u16, v: u8, udp: u8, mux: bool, obfs: &str) -> Snell {
+        let srv = Server {
+            kind: "Snell".into(),
+            obfs: obfs.into(),
+            version: v,
+            mux,
+            ..Default::default()
+        };
         Snell {
-            srv: Server {
-                kind: "Snell".into(),
-                obfs: obfs.into(),
-                version: v,
-                mux,
-                ..Default::default()
-            },
+            h2_pool: crate::backend::H2Pool::new(&srv),
+            srv,
             host: "127.0.0.1".into(),
             port: sport,
             dial: crate::backend::DialAddr::fixed("127.0.0.1", sport),
@@ -3333,6 +3366,7 @@ mod session_tests {
             ..Default::default()
         };
         Snell {
+            h2_pool: crate::backend::H2Pool::new(&n),
             host: n.host.clone(),
             port: n.port,
             dial: n.dial_addr(),

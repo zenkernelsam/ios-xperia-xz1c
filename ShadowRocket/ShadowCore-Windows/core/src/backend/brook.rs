@@ -68,10 +68,18 @@ fn head(stamp: u32, addr: &[u8], datagram: bool) -> Vec<u8> {
 
 struct Brook {
     srv: Server,
+    /// The `DLWHTTP2Session` group — `obfs=h2|grpc` (configured or
+    /// `canSwitchToHTTP2`-promoted) members ride a pooled member stream.
+    h2_pool: super::H2Pool,
 }
 
 /// Registry entry: build from a node description.
 pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    // `canSwitchToHTTP2` — the generic socket hook promotes an
+    // `h2`-flagged, backend-TLS-armed, non-ws node to `obfs=h2`; the
+    // record layer then rides a pooled `DLWHTTP2Session` member stream.
+    let promoted = srv.promote_http2();
+    let srv = promoted.as_ref().unwrap_or(srv);
     if srv.host.is_empty() || srv.port == 0 {
         return Err("Brook needs a host and a port".into());
     }
@@ -80,18 +88,24 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     }
     // `ws`/`websocket` set flags 4 (HTTP-request obfs) and `wss` additionally
     // sets flag 2 (backend TLS) in `backendConnectWithHost` — the shared
-    // `httpRequstWrap`/`httpResponseParse` layer. Other obfs names never set
-    // the flags in the original, which then runs a plain stream; we refuse
-    // rather than silently downgrade a configured obfs.
+    // `httpRequstWrap`/`httpResponseParse` layer. `h2`/`grpc` set no flag —
+    // `supportsHTTP2` routes the socket to `DLWHTTP2Session` upstream of
+    // this table. Other obfs names never set the flags in the original,
+    // which then runs a plain stream; we refuse rather than silently
+    // downgrade a configured obfs.
     match srv.obfs.as_str() {
-        "" | "ws" | "websocket" | "wss" => {}
+        "" | "ws" | "websocket" | "wss" | "h2" | "grpc" => {}
         other => {
             return Err(format!(
-                "Brook obfs {other:?} is not a recognised obfs mode (ws/websocket/wss)"
+                "Brook obfs {other:?} is not a recognised obfs mode \
+                 (ws/websocket/wss/h2/grpc)"
             ));
         }
     }
-    Ok(Box::new(Brook { srv: srv.clone() }))
+    Ok(Box::new(Brook {
+        srv: srv.clone(),
+        h2_pool: super::H2Pool::new(srv),
+    }))
 }
 
 impl Brook {
@@ -164,6 +178,19 @@ impl Brook {
         // under Brook's own stage (`supportsPluginForward`), so the record
         // layer lands on `Carrier::Tls` whatever the obfs arm.
         let stls = self.srv.shadow_tls_cfg();
+        // `supportsHTTP2` — the socket IS the pooled `DLWHTTP2Session`:
+        // the session owns the TCP+TLS connect (`backendTlsSettings`
+        // runs inside it) and the record layer rides a member stream.
+        // No `httpRequstWrap` — the h2 socket carries no obfs flag. The
+        // predicate (not the obfs string) also covers `plugin
+        // mode=http2|grpc`, where `obfs` stays empty.
+        if self.srv.supports_http2() {
+            let sess = self.h2_pool.conn(&self.srv)?;
+            return Ok(Carrier::Tls(RecordStream::over(
+                Box::new(sess.open()?),
+                self.params(),
+            )?));
+        }
         match self.srv.obfs.as_str() {
             "" => {
                 if let Some(cfg) = stls {
@@ -234,9 +261,18 @@ impl Brook {
     /// The chained carrier — the forward hop's pipe is `Stream`-typed, so
     /// every arm lands on `RecordStream`. A `wss` exit arrives with TLS
     /// already spoken by the wrap; only its request wrap and the record
-    /// layer remain.
+    /// layer remain. A promoted/`h2` exit re-parents the pipe into a
+    /// pooled `DLWHTTP2Session` member — no request wrap, the obfs layer
+    /// never runs.
     fn carrier_over(&self, over: Box<dyn Stream>) -> io::Result<RecordStream> {
         let mut io = over;
+        // `supportsHTTP2` — `-[DLWChainSocket switchToHTTP2]` re-parents
+        // the forward pipe into a fresh `DLWHTTP2Session`; predicate, not
+        // obfs string, so `plugin mode=http2|grpc` legs attach too.
+        if self.srv.supports_http2() {
+            let sess = self.h2_pool.attach(io, &self.srv)?;
+            return RecordStream::over(Box::new(sess.open()?), self.params());
+        }
         let tail = match self.srv.obfs.as_str() {
             "" => Vec::new(),
             "ws" | "websocket" => Brook::obfs_handshake(&mut *io, &self.srv, false)?,

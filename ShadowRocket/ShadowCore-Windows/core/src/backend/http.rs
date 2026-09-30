@@ -214,10 +214,19 @@ struct Http {
     stls: Option<crate::shadowtls::ShadowTlsCfg>,
     /// `finalHost:finalPort` — the node address `connect` dials.
     dial: super::DialAddr,
+    /// The `DLWHTTP2Session` group — `obfs=h2|grpc` (configured or
+    /// `canSwitchToHTTP2`-promoted) members ride a pooled member stream.
+    h2_pool: super::H2Pool,
+    srv: Server,
 }
 
 /// Registry entry for `HTTP` and `HTTPS`.
 pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    // `canSwitchToHTTP2` — the generic socket hook promotes an
+    // `h2`-flagged, backend-TLS-armed, non-ws node to `obfs=h2`; the
+    // request then rides a pooled `DLWHTTP2Session` member stream.
+    let promoted = srv.promote_http2();
+    let srv = promoted.as_ref().unwrap_or(srv);
     if srv.host.is_empty() || srv.port == 0 {
         return Err("HTTP needs a host and a port".into());
     }
@@ -249,11 +258,19 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         exempt: srv.socket_kind(false) != super::SocketKind::Plain,
         tfo: srv.supports_tfo(),
         stls: srv.shadow_tls_cfg(),
+        h2_pool: super::H2Pool::new(srv),
+        srv: srv.clone(),
     }))
 }
 
 impl Http {
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
+        // `supportsHTTP2` — the socket IS the pooled `DLWHTTP2Session`;
+        // the request exchange rides a member stream.
+        if self.srv.supports_http2() {
+            let sess = self.h2_pool.conn(&self.srv)?;
+            return Ok(Box::new(sess.open()?));
+        }
         let stream = crate::chain_proxy::connect_gated_tfo(
             self.dial.host(),
             self.dial.port(),
@@ -332,8 +349,13 @@ impl Http {
             || self.method.eq_ignore_ascii_case("connect")
             || host.parse::<std::net::IpAddr>().is_ok();
         // A chained pipe already carries TLS for an HTTPS exit — the wrap
-        // ran it — so the transport is used verbatim.
+        // ran it — so the transport is used verbatim. A promoted/`h2` exit
+        // re-parents the pipe into a pooled h2 member stream instead.
         let mut s = match transport {
+            Some(t) if self.srv.supports_http2() => {
+                let sess = self.h2_pool.attach(t, &self.srv)?;
+                Box::new(sess.open()?)
+            }
             Some(t) => t,
             None => self.connect()?,
         };

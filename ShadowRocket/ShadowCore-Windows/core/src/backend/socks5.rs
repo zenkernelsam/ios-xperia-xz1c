@@ -477,10 +477,19 @@ struct Socks {
     tfo: bool,
     /// `plugin=shadow-tls` — `supportsPluginForward`'s socket-level wrap.
     stls: Option<crate::shadowtls::ShadowTlsCfg>,
+    /// The `DLWHTTP2Session` group — `obfs=h2|grpc` (configured or
+    /// `canSwitchToHTTP2`-promoted) members ride a pooled member stream.
+    h2_pool: super::H2Pool,
+    srv: Server,
 }
 
 /// Registry entry for `Socks5` and `SSocks5`.
 pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
+    // `canSwitchToHTTP2` — the generic socket hook promotes an
+    // `h2`-flagged, backend-TLS-armed, non-ws node to `obfs=h2`; the
+    // greeting then rides a pooled `DLWHTTP2Session` member stream.
+    let promoted = srv.promote_http2();
+    let srv = promoted.as_ref().unwrap_or(srv);
     if srv.host.is_empty() || srv.port == 0 {
         return Err("Socks5 needs a host and a port".into());
     }
@@ -511,11 +520,19 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
         exempt: srv.socket_kind(false) != super::SocketKind::Plain,
         tfo: srv.supports_tfo(),
         stls: srv.shadow_tls_cfg(),
+        h2_pool: super::H2Pool::new(srv),
+        srv: srv.clone(),
     }))
 }
 
 impl Socks {
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
+        // `supportsHTTP2` — the socket IS the pooled `DLWHTTP2Session`;
+        // the greeting/request exchange rides a member stream.
+        if self.srv.supports_http2() {
+            let sess = self.h2_pool.conn(&self.srv)?;
+            return Ok(Box::new(sess.open()?));
+        }
         let stream = crate::chain_proxy::connect_gated_tfo(
             self.dial.host(),
             self.dial.port(),
@@ -562,6 +579,12 @@ impl Socks {
         let port: u16 = port.parse().map_err(|_| invalid("bad port"))?;
         let addr = encode_addr_parts(host, port).map_err(|e| invalid(&e))?;
         let mut s = match transport {
+            // `-[DLWChainSocket switchToHTTP2]` — the chain leg's pipe
+            // re-parents into a pooled h2 member stream.
+            Some(t) if self.srv.supports_http2() => {
+                let sess = self.h2_pool.attach(t, &self.srv)?;
+                Box::new(sess.open()?)
+            }
             Some(t) => t,
             None => self.connect()?,
         };
@@ -655,7 +678,13 @@ impl Backend for Socks {
         hop: Option<&dyn Backend>,
     ) -> io::Result<Box<dyn Datagrams>> {
         let addr = encode_addr_parts(host, port).map_err(|e| invalid(&e))?;
-        let mut ctrl = transport;
+        // `-[DLWChainSocket switchToHTTP2]` — the associate control pipe
+        // re-parents into a pooled h2 member like the TCP leg's.
+        let mut ctrl: Box<dyn Stream> = if self.srv.supports_http2() {
+            Box::new(self.h2_pool.attach(transport, &self.srv)?.open()?)
+        } else {
+            transport
+        };
         let ctx = Ctx {
             user: self.user.clone(),
             password: self.password.clone(),
@@ -710,7 +739,10 @@ impl DirectUdp {
             .into_iter()
             .next()
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("{host} resolved to nothing"))
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{host} resolved to nothing"),
+                )
             })?;
         udp.connect(addr)?;
         udp.set_nonblocking(true)?;
