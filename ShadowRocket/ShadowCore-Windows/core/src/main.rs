@@ -458,12 +458,15 @@ fn main() {
         .proxy_share_authentication
         .then(|| inbound::ShareAuth::new(&cfg.proxy_share_user, &cfg.proxy_share_password))
         .map(Arc::new);
+    // `config & 0x18` — ProxyShareEnabled (0x30) or DebugHTTPEnabled
+    // (0x68) both arm the share-socket bits that keep a non-loopback
+    // client connected.
     inbound::serve(
         listener,
         backend,
         mode,
         consult,
-        cfg.proxy_share_enabled,
+        cfg.proxy_share_enabled || cfg.debug_http_enabled,
         share,
     );
 }

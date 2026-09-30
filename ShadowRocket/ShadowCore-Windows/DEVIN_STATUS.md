@@ -2259,3 +2259,18 @@ residual (our relay does not track HTTP response completion).
   loops so the post-alert chunk re-dispatches like the binary.
 - Verified: `cargo test --release inbound::` 32/32 (exit 0) incl.
   `a_tls_hello_gets_the_alert_poke_then_the_stream_resniffs`.
+
+## A117 — `reloadSettings` config bitmap + the second accept-gate leg
+
+`reloadSettings` decodes the tunnel config word: `supportsHTTPProxy` →
+0x40, `ProxyShareMitmEnabled` → 0x4, `ProxyShareEnabled` → 0x30,
+`DebugHTTPEnabled` → 0x68. So `(config & 0x18)` — the non-loopback accept
+gate — opens when ProxyShareEnabled OR DebugHTTPEnabled is set; `& 0x20`
+binds the share socket under the same two keys. `features & 4` (the MITM
+decrypt arm) is ProxyShareMitmEnabled for share clients and always on for
+loopback (`config |= 6` carries 0x4). The `type != 0` API dispatch
+(`readDebugFile`/`parseDirectRequest`/`parseScriptHttpApi`) is dormant —
+no `setType:` ever fires on DLWProxyStream.
+- `debug_http_enabled` added to Config; `main` now passes
+  `proxy_share_enabled || debug_http_enabled` as the accept gate.
+- Verified: `cargo test --release inbound::` 32/32 (exit 0).
