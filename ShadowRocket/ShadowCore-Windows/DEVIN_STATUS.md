@@ -1,3 +1,28 @@
+## A104: code-7 feedback arm corrected to the `backendHasFailed` chain
+
+- `tcpSocketDidDisconnect:withError:` full decode
+  (`-_DLWTcpRelaySocket_tcpSocketDidDisconnect_withError__.1000b7060.c`):
+  non-GCDAsyncSocketErrorDomain error OR code==3 (read timeout) OR
+  socket `isDisconnected` -> `backend.fallback`; code==7 ->
+  `socket.supportsMux` -> `success`, else `backendHasFailed` ->
+  `fallback`, else `handshaked` -> `success`, else silent. Other
+  GCDAsyncSocket codes report nothing.
+- `feed_eof` revised: was `mux || server.fails()==0` — the binary reads
+  the backend object's failure flag, not the server streak. New
+  `Flow.failed` models `backendHasFailed` (set by every feed_fail site:
+  dial/read/write/flush/redial errors); EOF now resolves
+  mux -> success, failed -> fallback, else `handshaked` -> success
+  (established flows are post-handshake).
+- `DLWPolicyFeedback success` confirmed: nil-server still bumps
+  NetworkUsage (ours is `usage.successes` at dial).
+- `backendHasFailed` per-class flags table decoded
+  (SS `flags&0x100`, HTTP/HTTP2/Lua/Vmess `flags&1`, Brook `0x20`,
+  Gost `8`, Snell `0x40`, Socks `4`, SSR `0x2000`→bit12, TLS `ossl.var6`,
+  Chain `forward.hasFailed || backend.hasFailed`) — our per-flow `failed`
+  is the honest model-level equivalent.
+- Verified: cargo test --release -- tunnel:: tcp_sniff:: rules::policy
+  -> 229/229 (exit 0).
+
 ## A103: wrap-leg ALPN observes the promoted state
 
 - `TlsBackend::new` previously snapshotted `wrap_alpn(srv)` on the

@@ -107,6 +107,10 @@ struct Flow {
     /// non-absorbed one rotates the producing fallback group's tester.
     /// `None` consults the running node's own feedback object.
     feedback: Option<(Option<crate::backend::Server>, Option<String>)>,
+    /// `backendHasFailed` — this flow's backend already logged a miss
+    /// (dial/read/write error fed `fallback`); the code-7 arm reads it
+    /// between `supportsMux` and `handshaked`.
+    failed: bool,
     /// Which `DLWNetworkUsage` bucket this flow's bytes count toward —
     /// `isVpn` split the same way: the direct backend's pointer.
     direct_carried: bool,
@@ -1030,32 +1034,33 @@ impl<D: TunDevice> Tunnel<D> {
         }
     }
 
-    /// The code-7 arm — a socket that simply closed: `supportsMux` and a
-    /// healthy node report `success`; a node whose streak already logged
-    /// a miss (`backendHasFailed`) feeds `fallback` instead.
+    /// `tcpSocketDidDisconnect:`'s code-7 arm — a socket that simply
+    /// closed: `supportsMux` → `success`; `backendHasFailed` →
+    /// `fallback`; `handshaked` → `success`; a pre-handshake close is
+    /// silent. Every `Flow` is post-dial, so `handshaked` always holds
+    /// and `failed` carries the backend's miss flag.
     fn feed_eof(
         rules: &Option<Arc<rules::Rules>>,
         fb: &Option<(Option<crate::backend::Server>, Option<String>)>,
+        failed: bool,
     ) {
         let Some(r) = rules.as_ref() else { return };
         let Some((srv, group)) = fb else { return };
-        match srv {
-            Some(s) => {
-                if s.socket_kind(false) == crate::backend::SocketKind::Mux || s.fails() == 0 {
-                    r.policy_success(s);
-                } else if let rules::FeedbackOutcome::Rotated { group, item } =
-                    r.policy_fallback(Some(s), group.as_deref())
-                {
-                    eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");
-                }
+        if let Some(s) = srv {
+            if s.socket_kind(false) == crate::backend::SocketKind::Mux || !failed {
+                // `handshaked` — the established-flow arm.
+                r.policy_success(s);
+                return;
             }
-            None => {
-                if let rules::FeedbackOutcome::Rotated { group, item } =
-                    r.policy_fallback(None, group.as_deref())
-                {
-                    eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");
-                }
-            }
+        } else if !failed {
+            // `success` on a nil server is a usage counter — ours moved
+            // into `usage.successes` at dial; nothing else to record.
+            return;
+        }
+        if let rules::FeedbackOutcome::Rotated { group, item } =
+            r.policy_fallback(srv.as_ref(), group.as_deref())
+        {
+            eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");
         }
     }
 
@@ -1331,6 +1336,7 @@ impl<D: TunDevice> Tunnel<D> {
                 }
                 Err(e) => {
                     Self::feed_fail(&self.rules, &fb);
+                    f.failed = true;
                     f.done = true;
                     self.refuse(format!("{target_host}:{p} could not be reached: {e}"));
                     return false;
@@ -1394,6 +1400,7 @@ impl<D: TunDevice> Tunnel<D> {
                             }
                             Err(e) => {
                                 Self::feed_fail(&self.rules, &out.feedback);
+                                f.failed = true;
                                 f.done = true;
                                 fail = Some(format!("{} could not be reached: {e}", out.target));
                                 0
@@ -1606,9 +1613,9 @@ impl<D: TunDevice> Tunnel<D> {
                 Ok(0) => {
                     f.to_client.truncate(start);
                     // `didDisconnect` with `GCDAsyncSocketErrorDomain` 7 —
-                    // the plain close arm: mux/healthy → `success`, a node
-                    // with a logged miss → `fallback`.
-                    Self::feed_eof(&self.rules, &f.feedback);
+                    // the plain close arm: mux/handshaked → `success`, a
+                    // backend that already missed → `fallback`.
+                    Self::feed_eof(&self.rules, &f.feedback, f.failed);
                     f.remote_eof = true;
                     moved = true;
                 }
@@ -1630,6 +1637,7 @@ impl<D: TunDevice> Tunnel<D> {
                     f.to_client.truncate(start);
                     // a socket that died with an error feeds `fallback`
                     Self::feed_fail(&self.rules, &f.feedback);
+                    f.failed = true;
                     f.remote_eof = true;
                     moved = true;
                 }
@@ -1674,6 +1682,7 @@ impl<D: TunDevice> Tunnel<D> {
                     Ok(None) => break,
                     Err(_) => {
                         Self::feed_fail(&self.rules, &f.feedback);
+                        f.failed = true;
                         f.done = true;
                         break;
                     }
@@ -1694,6 +1703,7 @@ impl<D: TunDevice> Tunnel<D> {
                     Ok(None) => {}
                     Err(_) => {
                         Self::feed_fail(&self.rules, &f.feedback);
+                        f.failed = true;
                         f.done = true;
                     }
                 }
@@ -1773,6 +1783,7 @@ impl<D: TunDevice> Tunnel<D> {
                                 Ok(None) => f.rx_holds = true,
                                 Err(_) => {
                                     Self::feed_fail(&self.rules, &f.feedback);
+                                    f.failed = true;
                                     f.done = true;
                                 }
                             },
@@ -1785,6 +1796,7 @@ impl<D: TunDevice> Tunnel<D> {
                                         }
                                         Err(_) => {
                                             Self::feed_fail(&self.rules, &f.feedback);
+                                            f.failed = true;
                                             f.done = true;
                                         }
                                     }
@@ -1808,6 +1820,7 @@ impl<D: TunDevice> Tunnel<D> {
                 Ok(_) => {}
                 Err(_) => {
                     Self::feed_fail(&self.rules, &f.feedback);
+                    f.failed = true;
                     f.done = true;
                 }
             }
@@ -2047,6 +2060,7 @@ impl<D: TunDevice> Tunnel<D> {
                         swallow: false,
                         pipe,
                         feedback: out.feedback.clone(),
+                        failed: false,
                         direct_carried: direct,
                         done: false,
                     });
@@ -2182,6 +2196,7 @@ impl<D: TunDevice> Tunnel<D> {
                         // no pipeline tracker.
                         pipe: None,
                         feedback,
+                        failed: false,
                         direct_carried: direct,
                         done: false,
                     });
