@@ -58,6 +58,7 @@ mod tcp_reject;
 mod tcp_sniff;
 mod tls;
 mod tun;
+mod tun_route;
 mod tunnel;
 mod udp;
 mod udp_entry;
@@ -483,6 +484,83 @@ fn load_rules(cfg: &config::Config) -> Result<Option<Arc<rules::Rules>>, String>
     Ok(Some(Arc::new(rules)))
 }
 
+/// Windows `setupIPSettings`: give the Wintun adapter its /24 address and
+/// install the included/excluded route lists the rule manager composes.
+/// Interface-scoped routes die with the adapter; `store=active` keeps the
+/// excluded (via-gateway) entries from persisting.
+#[cfg(windows)]
+fn configure_tun_routes(ifname: &str, rules: Option<&rules::Rules>, pool: &udp_entry::SharedPool) {
+    let default_rules;
+    let rules = match rules {
+        Some(r) => r,
+        None => {
+            default_rules = rules::Rules::default();
+            &default_rules
+        }
+    };
+    let (base, prefix) = {
+        let p = pool.lock().unwrap();
+        (p.base(), p.prefix_len())
+    };
+    let plan = tun_route::plan(
+        rules,
+        (base, prefix),
+        sysdns::network_path().supports_ipv6,
+        false,
+    );
+    // `initWithAddresses:subnetMasks:` — pool base + 1 under /24.
+    if !run(
+        "netsh",
+        &[
+            "interface",
+            "ipv4",
+            "set",
+            "address",
+            &format!("name={ifname}"),
+            "source=static",
+            &format!("address={}", plan.ipv4_address),
+            "mask=255.255.255.0",
+        ],
+    ) {
+        eprintln!("tun: interface address assign failed (needs elevation)");
+        return;
+    }
+    if let Some((addr, len)) = plan.ipv6 {
+        run(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "add",
+                "address",
+                ifname,
+                &format!("address={addr}/{len}"),
+            ],
+        );
+    }
+    for cmd in tun_route::apply_commands(&plan, ifname, physical_gateway()) {
+        let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        if !run(&args[0], &args[1..]) {
+            eprintln!("tun: route install failed: {}", cmd.join(" "));
+        }
+    }
+}
+
+/// The pre-tunnel default gateway — `Get-NetRoute` is the documented way to
+/// ask, and a failure just means excluded routes can't reach a next hop.
+#[cfg(windows)]
+fn physical_gateway() -> Option<std::net::Ipv4Addr> {
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).NextHop",
+        ])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 /// Run as a TUN proxy: packets arrive on the device, smoltcp terminates TCP,
 /// and each flow is relayed through the configured backend.
 ///
@@ -514,6 +592,10 @@ fn run_tun(
         tun_cfg.port,
         backend.name()
     );
+    // `setupIPSettings` — the Wintun adapter gets the pool's +1 address under
+    // /24 and the included/excluded route lists the rule manager composes.
+    #[cfg(windows)]
+    configure_tun_routes(dev.name(), rule_set.as_deref(), &pool);
     let mut tunnel =
         tunnel::Tunnel::new(dev, tun_cfg.address, tun_cfg.prefix, backend, tun_cfg.port);
     tunnel.set_dispatch(dispatch);

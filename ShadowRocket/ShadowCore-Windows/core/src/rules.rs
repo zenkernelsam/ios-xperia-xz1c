@@ -1564,6 +1564,17 @@ fn parse_index_set(spec: &str) -> Vec<(u32, u32)> {
     out
 }
 
+/// The `[General]` array-valued keys — the binary's dict stores NSArrays;
+/// a conf line carries them comma-joined, entries trimmed and empties
+/// dropped.
+fn split_list(val: &str) -> Vec<String> {
+    val.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// `parseGeneral`'s `udp-whitelist` loop: comma-separated items, each a bare
 /// `intValue` or a `first-last` range — `addIndexesInRange` when `last >
 /// first`, `addIndex` when equal, nothing when `last < first`.
@@ -2639,6 +2650,21 @@ pub struct Rules {
     /// `proxyTestUdp` — `[General] proxy-test-udp`, stored verbatim like
     /// the binary's ivar; nothing in the binary reads it back.
     pub proxy_test_udp: String,
+    /// `tunIncludedRoutes` — `[General] tun-included-routes`, the array a
+    /// consumer installs as the tunnel's included routes.
+    pub tun_included_routes: Vec<String>,
+    /// `tunExcludedRoutes` — `[General] tun-excluded-routes` unioned with
+    /// `bypass-tun` (the binary reads both keys into one set).
+    pub tun_excluded_routes: Vec<String>,
+    /// `exceptionDomainList` — `[General] skip-proxy`, the proxy-bypass
+    /// domain list.
+    pub exception_domains: Vec<String>,
+    /// `_compatibilityMode` — `[General] compatibility-mode`, `intValue`
+    /// with 0 when absent. `setupIPSettings` reads 5 as "no default route".
+    pub compatibility_mode: u64,
+    /// `_IPv6VIF` — `[General] ipv6-vif`, verbatim string, `"auto"` when
+    /// absent or empty. `setupIPSettings` skips IPv6 settings on `"off"`.
+    pub ipv6_vif: String,
     /// `_httpHostsTrie` — `[General] force-http-engine-hosts`, built by
     /// `-[DLWRuleManager parseHttpHosts:]` at parse time. Absent/empty
     /// leaves the trie nil; `startWithDomain:` consults it for
@@ -3453,6 +3479,11 @@ impl Default for Rules {
             proxy_test_url: String::new(),
             http_hosts: None,
             proxy_test_udp: String::new(),
+            tun_included_routes: Vec::new(),
+            tun_excluded_routes: Vec::new(),
+            exception_domains: Vec::new(),
+            compatibility_mode: 0,
+            ipv6_vif: "auto".to_string(),
             any_rule: false,
         }
     }
@@ -3792,6 +3823,27 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                         for d in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                             rules.low_power_domains.push((d.to_string(), 1));
                         }
+                    } else if key.eq_ignore_ascii_case("tun-included-routes") {
+                        // `parseGeneral` keeps the key only when the array is
+                        // non-empty; `tunIncludedRoutes` reads `[]` otherwise.
+                        rules.tun_included_routes = split_list(val);
+                    } else if key.eq_ignore_ascii_case("tun-excluded-routes")
+                        || key.eq_ignore_ascii_case("bypass-tun")
+                    {
+                        // `tunExcludedRoutes` unions both keys' arrays.
+                        rules.tun_excluded_routes.extend(split_list(val));
+                        rules.tun_excluded_routes.sort();
+                        rules.tun_excluded_routes.dedup();
+                    } else if key.eq_ignore_ascii_case("skip-proxy") {
+                        // `exceptionDomainList` — the proxy-bypass domains.
+                        rules.exception_domains = split_list(val);
+                    } else if key.eq_ignore_ascii_case("compatibility-mode") {
+                        // `_compatibilityMode` — `intValue`, 0 when absent.
+                        rules.compatibility_mode = atoi(val) as u64;
+                    } else if key.eq_ignore_ascii_case("ipv6-vif") {
+                        // `_IPv6VIF` — verbatim, `"auto"` when absent/empty.
+                        let t = val.trim();
+                        rules.ipv6_vif = if t.is_empty() { "auto" } else { t }.to_string();
                     }
                     continue;
                 }
@@ -5406,6 +5458,47 @@ mod tests {
         let rules = load("[General]\n").unwrap();
         assert!(rules.proxy_test_url.is_empty());
         assert!(rules.proxy_test_udp.is_empty());
+    }
+
+    /// `tunIncludedRoutes`/`tunExcludedRoutes`/`exceptionDomainList` —
+    /// `parseGeneral` keeps the keys only for non-empty arrays; the excluded
+    /// set unions `tun-excluded-routes` and `bypass-tun`.
+    #[test]
+    fn general_route_lists_and_exception_domains() {
+        let rules = load(
+            "[General]\n\
+             tun-included-routes = 10.0.0.0/8, 192.168.0.0/16\n\
+             tun-excluded-routes = 1.1.1.1/32, 8.8.8.8/32\n\
+             bypass-tun = 8.8.8.8/32, 224.0.0.0/24\n\
+             skip-proxy = lan, localhost, *.lan\n",
+        )
+        .unwrap();
+        assert_eq!(
+            rules.tun_included_routes,
+            vec!["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()]
+        );
+        // Union with the duplicate collapsed.
+        assert_eq!(
+            rules.tun_excluded_routes,
+            vec![
+                "1.1.1.1/32".to_string(),
+                "224.0.0.0/24".to_string(),
+                "8.8.8.8/32".to_string()
+            ]
+        );
+        assert_eq!(
+            rules.exception_domains,
+            vec![
+                "lan".to_string(),
+                "localhost".to_string(),
+                "*.lan".to_string()
+            ]
+        );
+        // Empty/absent values land empty arrays.
+        let rules = load("[General]\ntun-included-routes = \n").unwrap();
+        assert!(rules.tun_included_routes.is_empty());
+        assert!(rules.tun_excluded_routes.is_empty());
+        assert!(rules.exception_domains.is_empty());
     }
 
     /// `-[DLWGroupTester _lookupPolicyWithHost:]` — `load-balance` is a
