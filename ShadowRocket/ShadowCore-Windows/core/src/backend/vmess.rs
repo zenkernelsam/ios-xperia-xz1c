@@ -823,9 +823,8 @@ pub(crate) fn kcp_conn(
     if let Some(s) = mux_pick(pool, mux_idle_timeout(srv)) {
         return Ok(s);
     }
-    let cfg = serde_json::from_str::<serde_json::Value>(&srv.plugin_param)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
+    let cfg = srv
+        .plugin_param_dict()
         .map(|m| crate::backend::kcptun::Cfg::from_plugin_params(&m))
         .unwrap_or_default();
     let addr = crate::dns_tunnel::resolve_udp_dial(&srv.dial_host(), srv.final_port())
@@ -846,9 +845,8 @@ pub(crate) fn cloak_conn(
     if let Some(s) = mux_pick(pool, mux_idle_timeout(srv)) {
         return Ok(s);
     }
-    let map = serde_json::from_str::<serde_json::Value>(&srv.plugin_param)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
+    let map = srv
+        .plugin_param_dict()
         .ok_or_else(|| invalid("cloak: pluginParam carries no option dict".into()))?;
     let cfg = crate::cloak::Cfg::from_plugin_params(&map)?;
     let sess = crate::cloak::connect(srv, &cfg)?;

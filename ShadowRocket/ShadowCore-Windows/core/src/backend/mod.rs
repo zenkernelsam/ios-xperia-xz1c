@@ -1669,13 +1669,45 @@ impl Server {
     /// The raw JSON value for a `pluginParam` key (`mux` arrives as a bool,
     /// not a string).
     fn plugin_param_raw(&self, key: &str) -> Option<serde_json::Value> {
+        self.plugin_param_dict()?.remove(key)
+    }
+
+    /// `-[DLWServer parsePluginParam:]` — the JSON dict plus the plugin
+    /// fixups the binary applies at parse time: `kcptun` forces
+    /// `nocomp=1` when the key is absent; `cloak` rewrites a comma-joined
+    /// `alternativeNames` string into the trimmed/nonempty array (any other
+    /// value becomes `[]`).
+    pub(crate) fn plugin_param_dict(
+        &self,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
         if self.plugin_param.is_empty() {
             return None;
         }
-        serde_json::from_str::<serde_json::Value>(&self.plugin_param)
+        let mut d = serde_json::from_str::<serde_json::Value>(&self.plugin_param)
             .ok()?
-            .get(key)
-            .cloned()
+            .as_object()
+            .cloned()?;
+        if self.plugin == "kcptun" && !d.contains_key("nocomp") {
+            d.insert("nocomp".into(), serde_json::Value::from(1));
+        }
+        if self.plugin == "cloak" {
+            let names = match d.get("alternativeNames") {
+                Some(serde_json::Value::String(s)) if s.contains(',') => s
+                    .split(',')
+                    .map(|p| p.trim())
+                    .filter(|p| !p.is_empty())
+                    .map(|p| serde_json::Value::String(p.to_string()))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            if !matches!(d.get("alternativeNames"), Some(serde_json::Value::Array(_))) {
+                d.insert(
+                    "alternativeNames".into(),
+                    serde_json::Value::Array(names),
+                );
+            }
+        }
+        Some(d)
     }
 }
 
