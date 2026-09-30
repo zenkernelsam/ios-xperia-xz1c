@@ -2280,18 +2280,23 @@ impl Resolver {
         let refs: Vec<&crate::backend::Server> = hops.iter().collect();
         // `backendWithServer:delegate:depth:` — the recursive hop build.
         let mut backend = reg.build_named_chain(&refs, 0).map_err(io::Error::other)?;
-        // `isPreTLSBackendRequired` — TLS terminates at the resolver. The
-        // delegate's `backendPreTlsSettings` are the DNS server's own
-        // (`peer` → SNI/verify name, `skip-cert-verify`, ALPN `dot`), the
-        // dict `-[DLWDotSocket backendPreTlsSettings]` hands `startTLS:`.
-        backend = reg.build_pre_tls_with(
-            backend,
-            crate::backend::TlsBackend::tls_wrap_with(
-                server.peer(),
-                vec![b"dot".to_vec()],
-                server.skip_cert_verify(),
-            ),
-        );
+        // `isPreTLSBackendRequired` — `-[DLWDotSocket]` answers `!isTCP`,
+        // so only a `tls://` (isDoT) server wraps: TLS terminates at the
+        // resolver. A `tcp://` server rides the same DobSocket chain in
+        // cleartext — no wrap. The delegate's `backendPreTlsSettings` are
+        // the DNS server's own (`peer` → SNI/verify name,
+        // `skip-cert-verify`, ALPN `dot`), the dict
+        // `-[DLWDotSocket backendPreTlsSettings]` hands `startTLS:`.
+        if server.is_dot() {
+            backend = reg.build_pre_tls_with(
+                backend,
+                crate::backend::TlsBackend::tls_wrap_with(
+                    server.peer(),
+                    vec![b"dot".to_vec()],
+                    server.skip_cert_verify(),
+                ),
+            );
+        }
         // The standalone funnel's nextTLS arm — a plugin-mux tls-wrap node
         // lifts TLS above the whole (preTLS) backend.
         if let Some(first) = hops.first() {
@@ -5221,8 +5226,7 @@ mod tests {
              pinned.test = 203.0.113.9\nFINAL,DIRECT",
         )
         .expect("rules");
-        let mut r = Resolver::new(Upstreams::new())
-            .with_rules(std::sync::Arc::new(rules));
+        let mut r = Resolver::new(Upstreams::new()).with_rules(std::sync::Arc::new(rules));
         let addrs = dial_addrs(&mut r, 0, "pinned.test", 443).expect("resolve");
         assert_eq!(addrs, vec![SocketAddr::from(([203, 0, 113, 9], 443))]);
         assert!(dial_addrs(&mut r, 0, "unmapped.test", 443).is_err());
@@ -6956,6 +6960,50 @@ mod tests {
         // dial contract — not the proxy's.
         let (host, port) = reached.join().unwrap();
         assert_eq!((host.as_str(), port), ("127.0.0.1", dot_port));
+    }
+
+    /// `-[DLWDotSocket isPreTLSBackendRequired]` is `!isTCP` — a `tcp://`
+    /// server still elects the DobSocket chain (isDoT∨isTCP selects the
+    /// class) but rides it in *cleartext*: no TLS wrap on the leg.
+    #[test]
+    fn a_proxy_bound_tcp_server_speaks_cleartext_frames() {
+        // The resolver: a cleartext endpoint echoing the [len][msg] frame.
+        // A TLS wrap would leave a ClientHello here instead.
+        let tcp_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp_l.local_addr().unwrap().port();
+        let responder = std::thread::spawn(move || {
+            let (mut sock, _) = tcp_l.accept().unwrap();
+            let mut len = [0u8; 2];
+            sock.read_exact(&mut len).unwrap();
+            let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
+            sock.read_exact(&mut q).unwrap();
+            sock.write_all(&len).unwrap();
+            sock.write_all(&q).unwrap();
+            sock.flush().unwrap();
+        });
+        let (relay_port, reached) = crate::backend::chain_tests::socks5_relay();
+        let node = crate::backend::Server {
+            kind: "Socks5".into(),
+            host: "127.0.0.1".into(),
+            port: relay_port,
+            ..crate::backend::Server::default()
+        };
+        let server =
+            DnsServer::parse(&format!("tcp://127.0.0.1:{tcp_port}#proxy=hop")).expect("dns server");
+        assert!(server.is_tcp() && !server.is_dot());
+        let mut r = resolver("127.0.0.1:1".parse().unwrap()).with_proxy_paths(
+            std::collections::HashMap::from([("hop".to_string(), vec![node])]),
+        );
+        let mut pooled = r.dial_pooled(&server).expect("dial through the chain");
+        let query = dns::query(11, "cleartext.test", dns::TYPE_A).expect("query");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let out = run_pooled(&mut pooled, &server, &query, r.timeout, 0, deadline)
+            .expect("the framed exchange");
+        assert_eq!(out, query, "the cleartext TCP frame round-trips");
+        drop(pooled);
+        responder.join().unwrap();
+        let (host, port) = reached.join().unwrap();
+        assert_eq!((host.as_str(), port), ("127.0.0.1", tcp_port));
     }
 
     /// `initWithPolicy:`'s built-in `DIRECT` resolves to the direct server

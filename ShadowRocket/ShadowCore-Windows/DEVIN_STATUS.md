@@ -1370,3 +1370,19 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
     three are real-network flakes under parallel load — all pass in
     isolation (exit 0): os-error 10060/10054 timeouts on live
     upstreams.
+- `isPreTLSBackendRequired` delegate matrix closed vs the corpus —
+  DobSocket `=1`, DotSocket `= !isTCP`, HTTP2UpstreamBase `=1`,
+  ChainTransport `= targetTLSSettings.count != 0` (set only on the
+  MITM-decode path — parked with the MITM package), TcpStream/
+  ProxyStream `= (flags&0x40800)!=0 && (flags&0x10000)==0` where
+  `0x800` is the `mitmDecryptWithHost:` hit bit and `0x40000` the
+  api-direct `https://` rewrite — both MITM-dependent and therefore
+  dead code in this tree; relay/stream/session delegates answer 0.
+  Real deviation fixed: `dial_via_proxy` wrapped the leg TLS
+  unconditionally once the DotSocket class election (`isDoT∨isTCP`)
+  fired — a `tcp://` upstream with `proxy=` now rides the DobSocket
+  chain in cleartext per `!isTCP`, while `tls://` keeps the
+  `backendPreTlsSettings` wrap (peer SNI, skip-cert-verify, ALPN
+  `dot`). New test `a_proxy_bound_tcp_server_speaks_cleartext_frames`
+  echoes a framed query through a socks5 relay with no TLS.
+  `cargo test dns_tunnel`: **134 pass / 0 fail, exit 0**.
