@@ -104,6 +104,19 @@ fn conv_bandwidth(s: &str) -> String {
     (num * mult).to_string()
 }
 
+/// `sendHyteriaClientHello`'s rate derivation — unlike the session's
+/// `hy_conv_bandwidth` copy, the hello multiplies the RAW string's
+/// `intValue` by 125000 in u32 (`"1g"` → 1 Mbps, not 1 Gbps), zero or
+/// unparsable → 12500000.
+fn hello_rate(raw: &str) -> u64 {
+    let mbps = super::ns_int_value(raw);
+    if mbps == 0 {
+        12_500_000
+    } else {
+        (mbps as u32).wrapping_mul(125_000) as u64
+    }
+}
+
 /// The `arc4random_uniform(0x1C0) + 64` handshake padding length.
 fn pad_len() -> usize {
     let mut b = [0u8; 2];
@@ -809,8 +822,9 @@ impl Session {
             .q
             .open_bidi()
             .ok_or_else(|| invalid("ngtcp2_conn_open_bidi_stream => ERR_STREAM_ID_BLOCKED"))?;
-        let up: u64 = cfg.up_bps.parse().unwrap_or(12500000);
-        let down: u64 = cfg.down_bps.parse().unwrap_or(12500000);
+        // `sendHyteriaClientHello` — the rate fields come from the raw
+        // `upmbps`/`downmbps` `intValue`, not the converted bps strings.
+        let (up, down) = (cfg.hello_up, cfg.hello_down);
         let pw = cfg.password.as_bytes();
         let mut msg = Vec::with_capacity(pw.len() + 19);
         msg.push(0x03);
@@ -1033,6 +1047,12 @@ struct Cfg {
     /// `upmbps`/`downmbps` run through `hy_conv_bandwidth` — the wire strings.
     up_bps: String,
     down_bps: String,
+    /// The v1 hello's rate fields — `sendHyteriaClientHello` reads the RAW
+    /// `upmbps`/`downmbps` strings (`server.upmbps`, not the session's
+    /// converted copy): `[NSString intValue]` (leading digits only, so
+    /// `1g` parses as 1) × 125000 in u32, zero → 12500000.
+    hello_up: u64,
+    hello_down: u64,
     ua: String,
     keepalive: u64,
     /// Congestion selector — "auto" -> BBR, a rate -> brutal-style pacing.
@@ -1087,6 +1107,8 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             password: srv.password.clone(),
             up_bps: conv_bandwidth(&srv.upmbps),
             down_bps: conv_bandwidth(&srv.downmbps),
+            hello_up: hello_rate(&srv.upmbps),
+            hello_down: hello_rate(&srv.downmbps),
             ua: "Shadowrocket/2.0 (iOS)".into(),
             keepalive: if srv.keepalive < 5 { 30 } else { srv.keepalive },
             // The binary picks BBR when `upmbps == "auto"` else its custom
@@ -1617,6 +1639,19 @@ mod tests {
         assert_eq!(conv_bandwidth("1g"), "125000000");
         assert_eq!(conv_bandwidth("500k"), "62500");
         assert_eq!(conv_bandwidth("8000b"), "1000"); // bits -> bytes
+    }
+
+    /// The v1 hello's rate fields use `intValue(raw) * 125000` in u32 —
+    /// suffixes are ignored, so `1g` reports 1 Mbps, and 0/empty → the
+    /// 100 Mbps default.
+    #[test]
+    fn hello_rate_uses_the_raw_intvalue() {
+        assert_eq!(hello_rate(""), 12_500_000);
+        assert_eq!(hello_rate("auto"), 12_500_000);
+        assert_eq!(hello_rate("100"), 12_500_000);
+        assert_eq!(hello_rate("1g"), 125_000); // intValue reads the 1 only
+        assert_eq!(hello_rate("500k"), 62_500_000); // 500 * 125000
+        assert_eq!(hello_rate("99999"), (99999u32.wrapping_mul(125_000)) as u64);
     }
 
     #[test]
