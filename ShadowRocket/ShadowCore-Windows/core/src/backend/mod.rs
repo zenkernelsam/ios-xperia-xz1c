@@ -165,6 +165,11 @@ pub struct Server {
     /// protocol list, comma-separated in ours. TUIC defaults to `h3`.
     #[serde(default)]
     pub alpn: String,
+    /// `ech` in the original's server description — the ECH source
+    /// parsed by `-[DLWServerECH initWithString:]` (`auto` / base64
+    /// config list / lookup host / `[host+]resolver://…`).
+    #[serde(default)]
+    pub ech: String,
     /// `keepalive` in the original's server description — the QUIC
     /// keep-alive period in seconds (`< 5` falls back to 30).
     #[serde(default)]
@@ -686,6 +691,7 @@ impl Default for Server {
             proto: String::new(),
             proto_param: String::new(),
             alpn: String::new(),
+            ech: String::new(),
             keepalive: 0,
             upmbps: String::new(),
             downmbps: String::new(),
@@ -1028,6 +1034,58 @@ impl Server {
             }
             _ => self.supports_backend_tls(),
         }
+    }
+
+    /// `-[DLWServer serverECH]` → `parseServerECH` +
+    /// `-[DLWServerECH initWithString:]` — parses the `ech` server
+    /// field into the binary's mode model:
+    ///
+    ///   - empty → mode 0.
+    ///   - `auto` (case-insensitive) → mode 1 (`supportsECH` — the TLS
+    ///     ECH config comes from the HTTPS RR of the TLS peer host).
+    ///   - `<host>.<tld>` (contains `.`, no `://`) → mode 3 remote —
+    ///     `lookupHost = lowercase(raw)`, `resolver = ""`,
+    ///     `cacheKey = "ech::<host>"`.
+    ///   - `[host+]<scheme>://…` → mode 3 remote with an explicit
+    ///     resolver URL; `scheme` must be in the binary's whitelist
+    ///     `{https,tls,dot,udp,doq,h2,h3}`. Without a `host+` prefix the
+    ///     object is `needsHost` — `parseServerECH` fills `lookupHost`
+    ///     from the TLS peer (`pluginTLSPeer` when the plugin supplies
+    ///     TLS, else `tlsPeer`), lowercased; a non-empty fill flips the
+    ///     mode to 3 and stamps `cacheKey = "ech:<resolver>:<host>"`.
+    ///     An empty `host+` prefix leaves mode 0.
+    ///   - otherwise `dataWithBase64String:` — success → mode 2 with
+    ///     `staticConfig` bytes; failure → mode 0.
+    ///
+    /// Mode 2 is additionally gated at the `rawECH` read site by
+    /// `ech.length >= 0x46`; mode 3 at `supportsRemoteECH` by
+    /// `ech.length >= 3`. The mode-1/mode-3 lookup consumes the DNS
+    /// context's cached HTTPS-RR `ech` and stamps
+    /// `GCDAsyncSocketSSLECHConfig/TTL/LookupKey`; actually feeding the
+    /// config to the TLS client is pending an ECH-capable stack.
+    pub fn server_ech(&self) -> ServerEch {
+        ServerEch::parse(self)
+    }
+
+    /// `-[DLWServer supportsECH]` — `serverECH.mode == 1`.
+    pub fn supports_ech(&self) -> bool {
+        self.server_ech().mode == 1
+    }
+
+    /// `-[DLWServer supportsRemoteECH]` — `ech.length >= 3 &&
+    /// serverECH.mode == 3`.
+    pub fn supports_remote_ech(&self) -> bool {
+        self.ech.len() >= 3 && self.server_ech().mode == 3
+    }
+
+    /// `-[DLWServer rawECH]` — `ech.length >= 0x46 && mode == 2` → the
+    /// base64-decoded ECHConfigList bytes.
+    pub fn raw_ech(&self) -> Option<Vec<u8>> {
+        if self.ech.len() < 0x46 {
+            return None;
+        }
+        let e = self.server_ech();
+        (e.mode == 2).then_some(e.static_config).flatten()
     }
 
     /// `-[DLWServer supportsUdp]` (0x1000669cc) — the UDP-capable type
@@ -1485,6 +1543,96 @@ fn pick_port(ranges: &[(u16, u16)]) -> u16 {
     let (lo, hi) = ranges[rand_below(ranges.len() as u32) as usize];
     let (lo, hi) = (lo.min(hi), lo.max(hi));
     lo + rand_below(hi as u32 - lo as u32 + 1) as u16
+}
+
+/// `DLWServerECH` — the parsed `ech` server field (see
+/// `Server::server_ech` for the grammar). `mode` mirrors `_mode`:
+/// 0 off, 1 `auto`, 2 static config, 3 remote lookup.
+#[derive(Clone, Debug, Default)]
+pub struct ServerEch {
+    pub mode: u8,
+    /// `rawValue` — the trimmed `ech` string.
+    pub raw_value: String,
+    /// `lookupHost` — lowercased remote ECH lookup host.
+    pub lookup_host: String,
+    /// `resolver` — the `[scheme]://…` resolver URL ("" for a bare host).
+    pub resolver: String,
+    /// `cacheKey` — `"ech:<resolver>:<lookupHost>"` for the DNS
+    /// context's result cache.
+    pub cache_key: String,
+    /// `staticConfig` — the base64-decoded ECHConfigList (mode 2).
+    pub static_config: Option<Vec<u8>>,
+}
+
+impl ServerEch {
+    /// `+[DLWServerECH supportsResolverScheme:]`'s static set —
+    /// `{https, tls, dot, udp, doq, h2, h3}`.
+    const RESOLVER_SCHEMES: [&'static str; 7] = ["https", "tls", "dot", "udp", "doq", "h2", "h3"];
+
+    fn parse(srv: &Server) -> Self {
+        let raw = srv.ech.trim().to_string();
+        let mut out = ServerEch {
+            raw_value: raw.clone(),
+            ..Default::default()
+        };
+        if raw.is_empty() {
+            return out;
+        }
+        if raw.eq_ignore_ascii_case("auto") {
+            out.mode = 1;
+            return out;
+        }
+        match raw.find("://") {
+            None => {
+                if raw.contains('.') {
+                    out.lookup_host = raw.to_lowercase();
+                    out.mode = 3;
+                    out.cache_key = format!("ech:{}:{}", out.resolver, out.lookup_host);
+                } else if let Some(data) = crate::ssr::base64_decode(&raw) {
+                    out.static_config = Some(data);
+                    out.mode = 2;
+                }
+                out
+            }
+            Some(sep) => {
+                // `v26` — index past a `+` that precedes `://`, else 0.
+                let plus = raw.find('+').filter(|&p| p < sep);
+                let v26 = plus.map(|p| p + 1).unwrap_or(0);
+                let scheme = raw[v26..sep].trim().to_lowercase();
+                if !Self::RESOLVER_SCHEMES.contains(&scheme.as_str()) {
+                    return out;
+                }
+                let mut needs_host = true;
+                if let Some(p) = plus {
+                    let host_part = raw[..p].trim();
+                    if host_part.is_empty() {
+                        return out;
+                    }
+                    out.lookup_host = host_part.to_lowercase();
+                    needs_host = false;
+                }
+                out.resolver = raw[v26..].trim().to_string();
+                if needs_host {
+                    // `parseServerECH` fills the deferred lookup host
+                    // from the node's TLS peer; a non-empty fill flips
+                    // the mode to 3 and stamps the cache key.
+                    let peer = if srv.supports_plugin_tls() && !srv.supports_self_tls() {
+                        srv.plugin_tls_peer().0
+                    } else {
+                        srv.tls_peer().0
+                    };
+                    let peer = peer.trim();
+                    if peer.is_empty() {
+                        return out;
+                    }
+                    out.lookup_host = peer.to_lowercase();
+                }
+                out.cache_key = format!("ech:{}:{}", out.resolver, out.lookup_host);
+                out.mode = 3;
+                out
+            }
+        }
+    }
 }
 
 /// The `finalHost`/`finalPort` pair a backend carries — `pluginParam`
@@ -4476,6 +4624,91 @@ mod mux_dispatch_tests {
         srv.plugin_param = "{}".into();
         assert!(srv.needs_tls_wrap() && srv.supports_plugin_mux());
         assert!(!srv.chain_leg_tls(), "wrapped node — the forward owns TLS");
+    }
+
+    /// `-[DLWServerECH initWithString:]` + `parseServerECH` — the `ech`
+    /// field's mode grammar and the read-site length gates
+    /// (`supportsECH`/`supportsRemoteECH`/`rawECH`).
+    #[test]
+    fn server_ech_follows_init_with_string() {
+        // empty → mode 0.
+        let e = s("Trojan").server_ech();
+        assert_eq!(e.mode, 0);
+        // `auto` (case-insensitive) → mode 1 = `supportsECH`.
+        let mut srv = s("Trojan");
+        srv.ech = " AUTO ".into();
+        let e = srv.server_ech();
+        assert_eq!(e.mode, 1);
+        assert!(srv.supports_ech());
+        assert!(!srv.supports_remote_ech());
+        // Bare `<host>` with a dot → mode 3, empty resolver.
+        let mut srv = s("Trojan");
+        srv.ech = "ECH.Example.COM".into();
+        let e = srv.server_ech();
+        assert_eq!(e.mode, 3);
+        assert_eq!(e.lookup_host, "ech.example.com");
+        assert_eq!(e.resolver, "");
+        assert_eq!(e.cache_key, "ech::ech.example.com");
+        assert!(srv.supports_remote_ech());
+        // `<host>+<resolver>` URL → mode 3 with the resolver URL kept.
+        let mut srv = s("Trojan");
+        srv.ech = "Hint.COM+doq://1.2.3.4".into();
+        let e = srv.server_ech();
+        assert_eq!(e.mode, 3);
+        assert_eq!(e.lookup_host, "hint.com");
+        assert_eq!(e.resolver, "doq://1.2.3.4");
+        assert_eq!(e.cache_key, "ech:doq://1.2.3.4:hint.com");
+        // `<resolver>` alone → needsHost → `parseServerECH` fills the
+        // TLS peer (here plain `host` — no sni/plugin overrides).
+        let mut srv = s("Trojan");
+        srv.host = "PEER.example.com".into();
+        srv.ech = "https://dns.example/resolve".into();
+        let e = srv.server_ech();
+        assert_eq!(e.mode, 3);
+        assert_eq!(e.lookup_host, "peer.example.com");
+        assert_eq!(e.resolver, "https://dns.example/resolve");
+        assert_eq!(
+            e.cache_key,
+            "ech:https://dns.example/resolve:peer.example.com"
+        );
+        // …and the plugin TLS peer wins when the plugin owns TLS.
+        let mut srv = s("Shadowsocks");
+        srv.host = "node.example".into();
+        srv.plugin = "v2ray-plugin".into();
+        srv.plugin_param = "{\"host\":\"PLUGIN.example\",\"route\":\"tls\"}".into();
+        srv.ech = "doq://1.2.3.4".into();
+        assert!(srv.supports_plugin_tls() && !srv.supports_self_tls());
+        let e = srv.server_ech();
+        assert_eq!(e.mode, 3);
+        assert_eq!(e.lookup_host, "plugin.example");
+        // A scheme outside `{https,tls,dot,udp,doq,h2,h3}` → mode 0.
+        let mut srv = s("Trojan");
+        srv.ech = "ftp://x".into();
+        assert_eq!(srv.server_ech().mode, 0);
+        // `+` with an empty host part → mode 0.
+        let mut srv = s("Trojan");
+        srv.ech = " +doq://x".into();
+        assert_eq!(srv.server_ech().mode, 0);
+        // No `://`, no `.`, valid base64 → mode 2 static config.
+        let mut srv = s("Trojan");
+        srv.ech = "QUJD".into(); // "ABC"
+        let e = srv.server_ech();
+        assert_eq!(e.mode, 2);
+        assert_eq!(e.static_config.as_deref(), Some(b"ABC".as_ref()));
+        // …but `rawECH` requires `ech.length >= 0x46`.
+        assert!(srv.raw_ech().is_none(), "short ech field → no rawECH");
+        let mut srv = s("Trojan");
+        srv.ech = "QUJD".repeat(24); // 96 chars → decodes, length gate passes
+        assert_eq!(srv.raw_ech().as_deref(), Some(b"ABC".repeat(24).as_slice()));
+        // Invalid base64 → `dataWithBase64String:` nil → mode 0.
+        let mut srv = s("Trojan");
+        srv.ech = "%%%!!!".into();
+        assert_eq!(srv.server_ech().mode, 0);
+        // `supportsRemoteECH`'s own `ech.length >= 3` floor.
+        let mut srv = s("Trojan");
+        srv.ech = "a.".into();
+        assert_eq!(srv.server_ech().mode, 3);
+        assert!(!srv.supports_remote_ech(), "len 2 < 3 → gate fails");
     }
 
     /// `-[DLWChainSocket setServer:]` — the socket-type precedence.
