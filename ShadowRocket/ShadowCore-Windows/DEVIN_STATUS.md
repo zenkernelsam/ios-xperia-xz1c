@@ -1131,3 +1131,9 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
 - `sub_100110228` `v9`/`v22` loop = `ceil(len/0x3FFF)` chunking with a
   0x3FFF cap — our `MAX_CHUNK` conforms; `cipher+104==8`'s 2014 cap is
   Brook-only.
+- W3-001 permission-free margin extended: new
+  `tun::wintun::tests::a_real_wintun_dll_resolves_every_export` loads the
+  vendored `.tools/wintun/wintun.dll` through `Api::load_path` and resolves
+  all ten exports — real LoadLibraryExW/GetProcAddress validation without
+  elevation. `cargo test --bin shadowcore tun::wintun` exit 0 (14 pass,
+  1 ignored `a_real_wintun_adapter_round_trips_traffic` still needs admin).

@@ -597,6 +597,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_real_wintun_dll_resolves_every_export() {
+        // The vendored DLL runs LoadLibraryExW + GetProcAddress end to end:
+        // all ten symbols resolve without adapter privileges (the admin gate
+        // is WintunCreateAdapter, not the load itself).
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.tools/wintun/wintun.dll");
+        if !path.exists() {
+            return;
+        }
+        let api = Api::load_path(&path.canonicalize().unwrap()).expect(
+            "the vendored wintun.dll resolves all ten exports",
+        );
+        assert!(!api.module.is_null());
+    }
+
+    #[test]
     fn the_dll_override_must_be_absolute() {
         // A relative path would resolve against the working directory - the
         // classic DLL-search hijack - so it is refused before LoadLibrary.
