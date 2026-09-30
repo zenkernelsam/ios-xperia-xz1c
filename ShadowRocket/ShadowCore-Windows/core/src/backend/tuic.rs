@@ -493,10 +493,20 @@ impl Session {
             });
             return Ok(());
         }
-        // `[ver][04]` as a QUIC DATAGRAM every 10s (`sendHeartbeat`).
-        if self.q.is_connected() && self.last_hb.elapsed() >= HEARTBEAT {
+        // `[ver][04]` as a QUIC DATAGRAM every 10s (`sendHeartbeat` —
+        // `sendBytes` flag 0x80000000 = `writev_datagram`), gated on
+        // `type == "TUIC"` in `retryAuthenticate`: Juicity (v0) never
+        // heartbeats.
+        if self.version != 0 && self.q.is_connected() && self.last_hb.elapsed() >= HEARTBEAT {
             self.last_hb = Instant::now();
-            let _ = self.q.send_datagram(&[self.version, CMD_HEARTBEAT]);
+            // `sendHeartbeat` opens a fresh uni stream and passes its id
+            // to the datagram write — the stream is never used nor closed
+            // (it leaks one uni-stream id per beat; when the peer's
+            // max_uni_streams is exhausted `open_uni_stream` fails and
+            // the beat is skipped entirely).
+            if self.q.open_uni().is_some() {
+                let _ = self.q.send_datagram(&[self.version, CMD_HEARTBEAT]);
+            }
         }
         // Native datagram inbound.
         while let Some(d) = self.q.recv_datagram() {
