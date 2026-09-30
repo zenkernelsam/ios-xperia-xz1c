@@ -1431,3 +1431,46 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   LookupKey injection stay parked pending an ECH-capable TLS stack.
   New test `server_ech_follows_init_with_string` covers 11 cases.
   `cargo test backend::` **453 pass / 0 fail / 132 ignored, exit 0**.
+
+## Fidelity sweep — socket-layer lifecycle (2025 follow-up)
+
+- `setFastOpenEnabled:` gate — `-[DLWChainSocket setServer:]`'s tail arms
+  TFO only when `!supportsPluginForward`; `plugin=shadow-tls` now never
+  fast-opens even with `pluginParam.tfo` set (`Server::socket_fast_open`,
+  consumed by `connect_server`, `TlsBackend`, HTTP, SOCKS5; Hysteria
+  keeps the ungated `flags & 0x200` session-level read). New test
+  `socket_fast_open_suppressed_for_plugin_forward`. Commit `fad9a188`.
+- Connect deadline — every stream-level
+  `connectToHost:onPort:withTimeout:` call site passes `5.0` and one
+  timer covers the whole connect; `dial_tcp` now shares a 5 s deadline
+  across the v4/v6 race (`connect_timeout` per family, capped
+  `WSAWaitForMultipleEvents` inside ConnectEx for TFO, expired deadline
+  → `TimedOut` pre-syscall). New test
+  `an_expired_deadline_times_out_without_dialing`. `cargo test
+  chain_proxy`: **13 pass / 0 fail, exit 0**. Commit `7e790292`.
+- `sessionClass` ↔ `mux_session_kind` re-audited arm-for-arm including
+  TrustTunnel's `alpns contains h3` → TrustTunnel3 split and the
+  `V2raySession` fallback; `socket_kind` ↔ `setServer:` switch verified
+  (L3→3, Sudoku-datagram exempt, isSingleQuic→4, mux→2, Snell datagram
+  excluded). No drift.
+- `writeChainAuthData`/`writeChainConnectData`/`chainConnectToHost` —
+  the chain-socket state machine is plain SOCKS5 (greeting tag -2,
+  RFC1929 auth tag -1, CONNECT `{5,1,0,atyp}`) or HTTP CONNECT with
+  `CONNECT h:p HTTP/1.1` + `Host` + `User-Agent: curl/7.51.0` +
+  `Proxy-Authorization: Basic <b64>` + `Proxy-Connection: Keep-Alive`,
+  status unparsed. Byte-exact and covered by existing tests.
+- `shouldCloseGracefully` — ws close-frame on teardown when the upgrade
+  completed (`headerReceived && !closed`, vmess `flags&0x400` suppress);
+  mirrored by `WsStream::shutdown_write` already.
+- Parked (documented deviations):
+  - muxForward leg TFO: `connectToAddress:server:`'s muxForward arm
+    re-arms `setFastOpenEnabled(supportsTFO)` unconditionally, lifting
+    the pluginForward suppression for mux-chained hop sockets. Corner
+    (shadow-tls + pluginParam.tfo + mux exit); threading the exit-mux
+    bit into the leg dial is not worth the plumbing — perf-only delta.
+  - `lwipRawSocketEnabled` — NE `includeAllNetworks`/IPv6VIF plumbing
+    for raw (non-TCP/UDP) packets under lwip; meaningless to the wintun
+    + smoltcp model (raw packets for WG-class backends encapsulate
+    natively). Parked as platform-divergent.
+  - `-[DLWTcpSocket ALPN]`/`ProxyStream backendPreTlsSettings` h2→wrap
+    ALPN inheritance — inbound/MITM surface, stays with the MITM pack.
