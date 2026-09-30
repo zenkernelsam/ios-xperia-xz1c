@@ -117,6 +117,26 @@ fn hello_rate(raw: &str) -> u64 {
     }
 }
 
+/// `-[DLWHysteriaSession setup]`'s session MTU: v2 → 1252 on an IPv4
+/// remote / 1232 on IPv6 (`isIPv4PreferredOverIPv6` picks the family),
+/// v1 → 1200; a non-empty `obfsParam` subtracts 8 for the obfs salt.
+fn session_mtu(v2: bool, remote: &SocketAddr, session_obfs: bool) -> u16 {
+    let mtu = if v2 {
+        if remote.is_ipv6() {
+            1232
+        } else {
+            1252
+        }
+    } else {
+        1200
+    };
+    if session_obfs {
+        mtu - 8
+    } else {
+        mtu
+    }
+}
+
 /// The `arc4random_uniform(0x1C0) + 64` handshake padding length.
 fn pad_len() -> usize {
     let mut b = [0u8; 2];
@@ -640,12 +660,14 @@ impl Session {
                 .map(|s| s.trim().as_bytes().to_vec())
                 .collect()
         };
+        // `setup`'s mtu arm — `session_mtu`.
+        let mtu = session_mtu(cfg.v2, &remote, cfg.session_obfs);
         let mut q = if let Some(obfs) = cfg.obfs.as_ref().map(|o| o.build(cfg.v2)) {
             Quic::new_obfs(
                 remote,
                 &cfg.sni,
                 Arc::new(tls),
-                quic::transport_config(cfg.keepalive, &cfg.cc),
+                quic::transport_config_mtu(cfg.keepalive, &cfg.cc, mtu),
                 obfs,
             )?
         } else {
@@ -653,7 +675,7 @@ impl Session {
                 remote,
                 &cfg.sni,
                 Arc::new(tls),
-                quic::transport_config(cfg.keepalive, &cfg.cc),
+                quic::transport_config_mtu(cfg.keepalive, &cfg.cc, mtu),
             )?
         };
         // `flags & 0x100` without a read error → `closeWithReason:@"handshake
@@ -1058,6 +1080,9 @@ struct Cfg {
     /// Congestion selector — "auto" -> BBR, a rate -> brutal-style pacing.
     cc: String,
     obfs: Option<ObfsCfg>,
+    /// `setup`'s obfs arm: `obfsParam` non-empty → `flags|0x10` and
+    /// `mtu -= 8` (the session-obfs salt prefix costs 8 bytes).
+    session_obfs: bool,
     /// `supportsTFO` → session `flags | 0x200`: the handshake is reported
     /// done as soon as the auth/hello request is sent, without waiting on
     /// the server's response (`notifyDidHandshake` from the send path).
@@ -1115,6 +1140,7 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             // brutal pacer — quinn has no brutal controller, so BBR always.
             cc: "bbr".into(),
             obfs,
+            session_obfs: !srv.obfs_param.is_empty(),
             tfo: srv.supports_tfo(),
             name: if v2 { "hysteria2" } else { "hysteria" },
         }),
@@ -1649,9 +1675,30 @@ mod tests {
         assert_eq!(hello_rate(""), 12_500_000);
         assert_eq!(hello_rate("auto"), 12_500_000);
         assert_eq!(hello_rate("100"), 12_500_000);
+
         assert_eq!(hello_rate("1g"), 125_000); // intValue reads the 1 only
         assert_eq!(hello_rate("500k"), 62_500_000); // 500 * 125000
         assert_eq!(hello_rate("99999"), (99999u32.wrapping_mul(125_000)) as u64);
+    }
+
+    /// `setup`'s mtu arms — the transport param mirrors the value.
+    #[test]
+    fn session_mtu_per_family_and_obfs() {
+        let v4: SocketAddr = "1.2.3.4:443".parse().unwrap();
+        let v6: SocketAddr = "[::1]:443".parse().unwrap();
+        assert_eq!(session_mtu(true, &v4, false), 1252);
+        assert_eq!(session_mtu(true, &v6, false), 1232);
+        assert_eq!(session_mtu(false, &v4, false), 1200);
+        assert_eq!(session_mtu(false, &v6, false), 1200);
+        assert_eq!(session_mtu(true, &v4, true), 1244);
+        assert_eq!(session_mtu(true, &v6, true), 1224);
+        assert_eq!(session_mtu(false, &v4, true), 1192);
+        // quinn-proto has no public initial_mtu getter — Debug prints it.
+        let dbg = format!("{:?}", crate::quic::transport_config_mtu(30, "", 1252));
+        assert!(dbg.contains("initial_mtu: 1252"), "{dbg}");
+        assert!(dbg.contains("min_mtu: 1252"), "{dbg}");
+        let dbg = format!("{:?}", crate::quic::transport_config(30, ""));
+        assert!(dbg.contains("initial_mtu: 1200"), "{dbg}");
     }
 
     #[test]

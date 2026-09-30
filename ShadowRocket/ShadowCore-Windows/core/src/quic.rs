@@ -39,6 +39,18 @@ const RX_CAP: usize = 65536;
 /// `keepalive` seconds, max UDP payload 1200 both directions, DATAGRAM frames
 /// enabled (TUIC `native` UDP relay needs them; Hysteria needs them too).
 pub fn transport_config(keepalive_secs: u64, congestion: &str) -> Arc<TransportConfig> {
+    transport_config_mtu(keepalive_secs, congestion, 1200)
+}
+
+/// `transport_config` with the session's `mtu` —
+/// `DLWHysteriaSession setup`'s 1252/1232-by-address-family (v2),
+/// 1200 (v1), minus 8 when `obfsParam` is set — written to ngtcp2's
+/// `settings.max_tx_udp_payload_size` and the transport param.
+pub fn transport_config_mtu(
+    keepalive_secs: u64,
+    congestion: &str,
+    mtu: u16,
+) -> Arc<TransportConfig> {
     let mut tp = TransportConfig::default();
     tp.stream_receive_window(VarInt::from_u32(0x20000));
     tp.receive_window(VarInt::from_u32(0x0400_0000));
@@ -56,8 +68,8 @@ pub fn transport_config(keepalive_secs: u64, congestion: &str) -> Arc<TransportC
     if let Ok(t) = qp::IdleTimeout::try_from(Duration::from_secs(2 * ka)) {
         tp.max_idle_timeout(Some(t));
     }
-    tp.initial_mtu(1200);
-    tp.min_mtu(1200);
+    tp.initial_mtu(mtu);
+    tp.min_mtu(mtu);
     // DATAGRAM support: advertise a receive buffer so the peer may send frames,
     // and size the outbound queue so `send_datagram` accepts packets.
     tp.datagram_receive_buffer_size(Some(65536));

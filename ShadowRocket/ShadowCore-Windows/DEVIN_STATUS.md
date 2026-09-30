@@ -1558,3 +1558,12 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   0x20 half (no writer found in the corpus — likely a reserved pair).
 - `backendHandshake:` (0x10018448c): `success` fires only when the
   handshake completes — our dial-Ok arm matches.
+- `DLWHysteriaSession setup` mtu arms (0x1001d3xxx): v2 → 1252 on an
+  IPv4 remote / 1232 on IPv6, v1 → 1200; non-empty `obfsParam` →
+  `mtu -= 8` (the session-obfs salt prefix). `setupQuicConnection`
+  writes it to `max_tx_udp_payload_size` + the transport param. Split
+  `quic::transport_config_mtu(ka, cc, mtu)`; hysteria computes via
+  `session_mtu(v2, &remote, session_obfs)` — `session_obfs` =
+  `!srv.obfs_param.is_empty()`. Test `session_mtu_per_family_and_obfs`
+  covers all 7 arms incl. the Debug-printed initial/min mtu.
+  `cargo test hysteria` 16/16, `quic::` 3/3.
