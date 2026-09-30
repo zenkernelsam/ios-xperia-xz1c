@@ -1319,3 +1319,13 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
     (first-connect suppression vs later default vs configured alpn vs
     configured-vs-promoted). `cargo test`: **1437 passed / 0 failed /
     156 ignored, exit 0**; `cargo check` exit 0; `cargo fmt` applied.
+- `TlsBackend::wrap_alpn` added — the chain TLS-wrap leg now evaluates
+  `-[DLWServer alpns]` per server state instead of always-empty:
+  configured `alpn=` verbatim, `supportsHTTP2` (configured or
+  post-switch) → `[h2, http/1.1]` default, promotion-pending
+  (`h2` flag, pre-switch) → none. Known residual: a wrap built for a
+  promotion-pending node keeps empty ALPN on later reconnects too
+  (the wrap's Server clone never observes the exit backend's switch;
+  the h2 preface still negotiates the session in practice).
+  `tls_wrap_alpn_follows_the_server_state` covers the matrix.
+  backend:: 450 pass / 0 fail exit 0.
