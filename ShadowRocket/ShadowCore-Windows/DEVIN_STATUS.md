@@ -1,3 +1,40 @@
+## A103: wrap-leg ALPN observes the promoted state
+
+- `TlsBackend::new` previously snapshotted `wrap_alpn(srv)` on the
+  pre-switch server record, so a promotion-pending node's wrap leg kept
+  empty ALPN even after the exit leg's `switchToHTTP2`. The binary's
+  `tlsSettingsWithPeer:` re-reads `server.alpns` per connect, so
+  post-switch connections offer `[h2, http/1.1]`. The wrap's ALPN now
+  evaluates on `srv.promote_http2()`'s view; all other fields keep the
+  pre-switch snapshot (dial/exempt/tfo were frozen at backend build,
+  matching the binary's retained-object semantics for everything but
+  `alpns`). `next_wrap`/`plugin` inherit via `new`.
+- Regression `tls_wrap_alpn_observes_the_promoted_state`: promoted
+  `[h2, http/1.1]`, non-promotable empty, configured `alpn=` verbatim.
+- Verified: cargo test --release -- backend:: → 461/461 (exit 0).
+
+## A102: `socketWithServer:` QUIC-head forward deferral resolved — no gap
+
+- `+[DLWRelaySocket socketWithServer:socketId:transport:delegate:queue:]`
+  (`__DLWRelaySocket_socketWithServer_socketId_transport_delegate_queue__
+  .1000b207c.c`) decoded: transport==1 -> `DLWStreamRelaySocket`; UDP arm:
+  `Shadowsocks*` -> TcpRelay iff `uot||hasUdpOverTcp`, `Brook` -> TcpRelay
+  iff `obfs ws*` or `hasUdpOverTcp`, `Tailscale`/`WireGuard` ->
+  `DLWL3UdpRelaySocket`, other `supportsRelay` -> `DLWTcpRelaySocket`,
+  no-server -> bare `DLWUdpRelaySocket`.
+- QUIC-native heads (Hysteria/Hysteria2/TUIC-family) are `supportsRelay`
+  non-WireGuard -> `DLWTcpRelaySocket`, but their `backendReadData:state:`
+  only emits 0/2/4 — never state 8 — so the `udpRelayForwardServer`
+  re-dispatch arm (`-_DLWTcpRelaySocket_tcpSocket_didReadData_*.c`
+  `*state == 8`) is unreachable: no learned-endpoint forward-hop relay.
+  Chained QUIC UDP is the bound session's native QUIC datagrams, which
+  cannot traverse a TCP forward hop anyway. Our `Chain::dial_udp`
+  `_ => inner.udp_over_transport()` -> false -> `inner.dial_udp` native
+  path is therefore faithful; the earlier "QUIC heads bypass the forward
+  hop" deferral closes with evidence, no code change.
+- The state-8 learned-endpoint forward binding remains covered by
+  `dial_udp_over(hop)` for TCP-relay heads (SS-uot, Brook-ws, etc.).
+
 ## A101: `PolicyFeedback` teardown wiring + wrong-key flake fix
 
 - `closeRemoteSocket:withError:` / `DLWPolicyFeedback` mapped onto the

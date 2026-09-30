@@ -2970,11 +2970,16 @@ impl TlsBackend {
         // `tlsPeerWithAllowInsecure:`'s result; the plugin arm's own
         // `allowInsecure` wins when it applies.
         let (sni, allow_insecure) = srv.tls_peer();
+        // `tlsSettingsWithPeer:` re-reads `server.alpns` on every connect —
+        // under our build-time promotion the exit leg already ran
+        // `switchToHTTP2`, so the wrap offers the switched list too;
+        // everything else stays snapshot from the pre-switch record.
+        let promoted = srv.promote_http2();
         TlsBackend {
             dial: srv.dial_addr(),
             sni,
             allow_insecure,
-            alpn: Self::wrap_alpn(srv),
+            alpn: Self::wrap_alpn(promoted.as_ref().unwrap_or(srv)),
             tls_wrap: false,
             exempt: srv.socket_kind(false) != SocketKind::Plain,
             tfo: srv.socket_fast_open(),
@@ -4985,6 +4990,34 @@ mod mux_dispatch_tests {
             "configured alpn verbatim"
         );
         assert!(TlsBackend::wrap_alpn(&s("Vmess")).is_empty());
+    }
+
+    /// `tlsSettingsWithPeer:` evaluates `server.alpns` per connect; a
+    /// promotion-pending node's *wrap* therefore sees the post-switch
+    /// list (the exit leg's `didConnectToHost:` already ran
+    /// `switchToHTTP2` under our build-time model). `next_wrap`'s plugin
+    /// and plain arms share the fix.
+    #[test]
+    fn tls_wrap_alpn_observes_the_promoted_state() {
+        let mut srv = s("Vmess");
+        srv.h2 = true;
+        srv.tls = true;
+        let w = TlsBackend::next_wrap(&srv);
+        assert_eq!(
+            w.alpn,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "promotion-pending wrap offers the post-switch list"
+        );
+        // A non-promotable node is untouched.
+        let w = TlsBackend::next_wrap(&s("Vmess"));
+        assert!(w.alpn.is_empty());
+        // Configured `alpn=` still wins verbatim on the promoted view.
+        let mut srv = s("Vmess");
+        srv.h2 = true;
+        srv.tls = true;
+        srv.alpn = "h2, dot".into();
+        let w = TlsBackend::new(&srv);
+        assert_eq!(w.alpn, vec![b"h2".to_vec(), b"dot".to_vec()]);
     }
 
     /// `tlsSettingsWithPeer`'s `supportsHTTP2` arm (0x1000ae764:242) — a
