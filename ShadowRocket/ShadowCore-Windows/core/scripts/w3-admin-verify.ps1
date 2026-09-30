@@ -350,7 +350,7 @@ try {
         # checks above; the journal printed in finally proves zero mutations.
         Write-Host "`n[dry-run] plan only - no file/env/device/process side effects:"
         Write-Host '  leg1   : copy verified wintun.dll beside the exe; run -tun-selftest'
-        Write-Host '  leg2   : windows-env + SHADOWCORE_WINTUN_DLL; cargo test round-trip'
+        Write-Host '  leg2   : windows-env + SHADOWCORE_WINTUN_DLL; cargo test round-trip + route plan'
         Write-Host '  cleanup: pnputil-remove only PnP IDs this run created; restore DLL/env'
         if ($InjectFault -eq 'child') { throw 'injected child-start failure' }
     } else {
@@ -394,8 +394,10 @@ try {
             -TimeoutSec 180 -WorkDir $root -LogFile (Join-Path $out 'leg1-selftest.out')
         if ($r1.Timeout -or $r1.Exit -ne 0) { $fail++; Write-Host "leg1 FAIL (timeout=$($r1.Timeout) exit=$($r1.Exit))" }
 
-        # Leg 2: SHADOWCORE_WINTUN_DLL override + bidirectional ignored test.
-        Write-Host "`n-- leg 2: bidirectional round-trip via cargo test --"
+        # Leg 2: SHADOWCORE_WINTUN_DLL override + the bidirectional and
+        # route-plan ignored tests (the 'a_real_wintun_adapter' prefix covers
+        # both; they create distinct adapters).
+        Write-Host "`n-- leg 2: bidirectional + route-plan legs via cargo test --"
         . (Join-Path $root 'core\scripts\windows-env.ps1')
         $Mut.Env++
         $env:SHADOWCORE_WINTUN_DLL = $dll
@@ -403,7 +405,7 @@ try {
         $Mut.Leg++
         $r2 = Invoke-Watched -Name 'wintun-roundtrip' -File $cargo `
             -CmdArgs @('test', '--quiet', '--', '--ignored',
-                       'a_real_wintun_adapter_round_trips_traffic', '--nocapture') `
+                       'a_real_wintun_adapter', '--nocapture') `
             -TimeoutSec 600 -WorkDir (Join-Path $root 'core') `
             -LogFile (Join-Path $out 'leg2-roundtrip.out')
         if ($r2.Timeout -or $r2.Exit -ne 0) { $fail++; Write-Host "leg2 FAIL (timeout=$($r2.Timeout) exit=$($r2.Exit))" }

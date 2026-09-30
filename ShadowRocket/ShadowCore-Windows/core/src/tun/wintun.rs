@@ -601,14 +601,13 @@ pub(crate) mod tests {
         // The vendored DLL runs LoadLibraryExW + GetProcAddress end to end:
         // all ten symbols resolve without adapter privileges (the admin gate
         // is WintunCreateAdapter, not the load itself).
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../.tools/wintun/wintun.dll");
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.tools/wintun/wintun.dll");
         if !path.exists() {
             return;
         }
-        let api = Api::load_path(&path.canonicalize().unwrap()).expect(
-            "the vendored wintun.dll resolves all ten exports",
-        );
+        let api = Api::load_path(&path.canonicalize().unwrap())
+            .expect("the vendored wintun.dll resolves all ten exports");
         assert!(!api.module.is_null());
     }
 
@@ -1020,6 +1019,62 @@ pub(crate) mod tests {
         assert!(
             !gone.status.success() || gone.stdout.is_empty(),
             "ShadowCore7 still present after drop"
+        );
+    }
+
+    /// W3 admin leg: `configure_tun_routes` (the `setupIPSettings` apply)
+    /// lands the plan's routes on a real adapter, and they disappear with
+    /// it. Runs only from scripts/w3-admin-verify.ps1.
+    #[test]
+    #[ignore = "w3-admin: needs elevation and wintun.dll; run scripts/w3-admin-verify.ps1"]
+    fn a_real_wintun_adapter_installs_the_route_plan() {
+        let _dll = std::env::var("SHADOWCORE_WINTUN_DLL")
+            .expect("set SHADOWCORE_WINTUN_DLL to the verified wintun.dll");
+        let dev = Wintun::open(0).expect("create ShadowCore adapter");
+        assert_eq!(dev.name(), "ShadowCore");
+        let rules = crate::rules::load(
+            "[General]\n\
+             tun-included-routes = 9.9.9.9/32, 2001:db8::/32\n\
+             tun-excluded-routes = 8.8.4.4/32\n\
+             ipv6-vif = always\n",
+        )
+        .unwrap();
+        let pool: crate::udp_entry::SharedPool = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::fakeip::FakeIp::default_range().unwrap(),
+        ));
+        crate::configure_tun_routes("ShadowCore", Some(&rules), &pool);
+
+        let show = Command::new("netsh")
+            .args(["interface", "ipv4", "show", "route"])
+            .output()
+            .expect("netsh show route");
+        let table = String::from_utf8_lossy(&show.stdout);
+        assert!(
+            table.contains("9.9.9.9/32"),
+            "included route missing from the route table:\n{table}"
+        );
+        // The configured included list suppresses the synthetic default —
+        // no fresh 0.0.0.0/0 should ride the tunnel adapter.
+        let addr = Command::new("netsh")
+            .args(["interface", "ipv4", "show", "addresses", "ShadowCore"])
+            .output()
+            .expect("netsh show addresses");
+        let text = String::from_utf8_lossy(&addr.stdout);
+        assert!(
+            text.contains("198.18.0.1"),
+            "pool +1 address missing on the adapter:\n{text}"
+        );
+
+        // Routes scoped to the adapter die when the adapter does.
+        drop(dev);
+        let gone = Command::new("netsh")
+            .args(["interface", "ipv4", "show", "route", "9.9.9.9/32"])
+            .output()
+            .expect("netsh query");
+        let text = String::from_utf8_lossy(&gone.stdout);
+        assert!(
+            !gone.status.success() || text.trim().is_empty() || !text.contains("9.9.9.9"),
+            "route 9.9.9.9/32 survived adapter teardown"
         );
     }
 }
