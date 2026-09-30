@@ -124,7 +124,82 @@ impl Request {
     }
 }
 
-type Handshake = fn(&mut Conn) -> Result<Request, String>;
+type Handshake = fn(&mut Conn, Option<&ShareAuth>) -> Result<Request, String>;
+
+/// `proxyShareAuthentication` — the share credentials `reloadSettings`
+/// precomputes into two comparison tokens. Feature 0x100 is armed only for
+/// a non-loopback client (`socket:didAcceptNewSocket:`); the accept loop in
+/// `serve` filters, so a `ShareAuth` reaching a handshake means required.
+pub struct ShareAuth {
+    /// `proxyShareCredentialToken` — `base64("user:pass")`, the literal tail
+    /// of `Proxy-Authorization: Basic …`. `None` when a credential leg is
+    /// empty: the original clears the slot and validation fails closed.
+    http_token: Option<String>,
+    /// `proxyShareSocks5CredentialToken` — `[ulen]user[plen]pass`. `None`
+    /// when a leg overflows its one-byte length or a credential is empty.
+    socks5_token: Option<Vec<u8>>,
+}
+
+impl ShareAuth {
+    /// `reloadSettings`' token block: both legs non-empty produce the two
+    /// tokens; anything else leaves them nil so every check fails.
+    pub fn new(user: &str, password: &str) -> ShareAuth {
+        if user.is_empty() || password.is_empty() {
+            return ShareAuth {
+                http_token: None,
+                socks5_token: None,
+            };
+        }
+        let (u, p) = (user.as_bytes(), password.as_bytes());
+        let socks5_token = if u.len() > 0xFF || p.len() > 0xFF {
+            None
+        } else {
+            let mut t = Vec::with_capacity(u.len() + p.len() + 2);
+            t.push(u.len() as u8);
+            t.extend_from_slice(u);
+            t.push(p.len() as u8);
+            t.extend_from_slice(p);
+            Some(t)
+        };
+        ShareAuth {
+            http_token: Some(crate::chain_proxy::base64::encode(format!(
+                "{user}:{password}"
+            ))),
+            socks5_token,
+        }
+    }
+
+    /// `proxyShareAuthorizationIsValid:` — leading whitespace, a
+    /// case-insensitive `Basic`, at least one whitespace, then the token
+    /// compared literally with surrounding whitespace trimmed.
+    pub fn http_valid(&self, value: Option<&[u8]>) -> bool {
+        let (Some(token), Some(b)) = (&self.http_token, value) else {
+            return false;
+        };
+        let ws = |x: u8| x.is_ascii_whitespace();
+        let i = b.iter().position(|&x| !ws(x)).unwrap_or(b.len());
+        if b.len() - i < 6 || !b[i..i + 5].eq_ignore_ascii_case(b"basic") || !ws(b[i + 5]) {
+            return false;
+        }
+        let k = i
+            + 5
+            + b[i + 5..]
+                .iter()
+                .position(|&x| !ws(x))
+                .unwrap_or(b.len() - i - 5);
+        let e = b.iter().rposition(|&x| !ws(x)).map_or(k, |x| x + 1).max(k);
+        e - k == token.len() && &b[k..e] == token.as_bytes()
+    }
+
+    /// `proxyShareSocks5AuthIsValid:` — `[01]` version then the token as a
+    /// prefix; bytes past it (a pipelined request) do not count against.
+    pub fn socks5_valid(&self, auth: &[u8]) -> bool {
+        match &self.socks5_token {
+            Some(t) => auth.len() >= t.len() + 1 && auth[0] == 1 && auth[1..1 + t.len()] == *t,
+            None => false,
+        }
+    }
+}
 
 /// What a proxy stream needs to answer a rule question the way
 /// `lookupWithPendingData:result:` asks it: the manager, a resolver for the
@@ -181,6 +256,7 @@ pub fn serve(
     backend: Arc<dyn Backend>,
     mode: Mode,
     consult: Option<Arc<Consult>>,
+    share: Option<Arc<ShareAuth>>,
 ) {
     // `socket:didAcceptNewSocket:` — at `streams.count >= 0x200` the new
     // socket is disconnected on the spot (and stream eviction scheduled).
@@ -194,12 +270,18 @@ pub fn serve(
             drop(c);
             continue;
         }
+        // A loopback peer takes `config |= 6` and is never asked for share
+        // credentials; only a non-loopback accept arms feature 0x100.
+        let auth = share.as_ref().and_then(|a| match c.peer_addr() {
+            Ok(p) if p.ip().is_loopback() => None,
+            _ => Some(Arc::clone(a)),
+        });
         let backend = Arc::clone(&backend);
         let consult = consult.clone();
         let streams = Arc::clone(&streams);
         streams.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         thread::spawn(move || {
-            let _ = handle(c, backend, mode, consult);
+            let _ = handle(c, backend, mode, consult, auth);
             streams.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         });
     }
@@ -210,6 +292,7 @@ fn handle(
     backend: Arc<dyn Backend>,
     mode: Mode,
     consult: Option<Arc<Consult>>,
+    auth: Option<Arc<ShareAuth>>,
 ) -> std::io::Result<()> {
     c.set_nodelay(true).ok();
     c.set_read_timeout(Some(HANDSHAKE_WAIT)).ok();
@@ -227,7 +310,7 @@ fn handle(
         Mode::Socks5 => (Conn::new(c, None), socks5::handshake as Handshake),
         Mode::Http => (Conn::new(c, None), http::handshake as Handshake),
     };
-    let req = match hs(&mut conn) {
+    let req = match hs(&mut conn, auth.as_deref()) {
         Ok(r) => r,
         Err(_) => return Ok(()),
     };
@@ -1088,11 +1171,142 @@ mod tests {
     #[test]
     fn socks5_refuses_a_client_without_no_auth() {
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, None));
         c.write_all(&[0x05, 0x01, 0x02]).unwrap(); // offers only user/pass
         let mut reply = [0u8; 2];
         c.read_exact(&mut reply).unwrap();
         assert_eq!(reply, [0x05, 0xff], "must refuse, not pick a method");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `reloadSettings`' token block: empty legs leave the slots nil and
+    /// every validation fails; the SOCKS5 token is `[ulen]user[plen]pass`,
+    /// the HTTP token `base64("user:pass")` compared literally after a
+    /// case-insensitive `Basic`.
+    #[test]
+    fn share_auth_tokens_match_the_reload_settings_shape() {
+        let a = ShareAuth::new("u", "pw");
+        assert!(a.http_valid(Some(b"Basic dTpwdw==")));
+        assert!(a.http_valid(Some(b"  basic   dTpwdw==\t")));
+        assert!(!a.http_valid(Some(b"Basic dTpwdX==")));
+        assert!(!a.http_valid(Some(b"dTpwdw==")));
+        assert!(!a.http_valid(Some(b"Basic")));
+        assert!(!a.http_valid(Some(b"Basic   ")));
+        assert!(!a.http_valid(None));
+        assert!(a.socks5_valid(&[0x01, 0x01, b'u', 0x02, b'p', b'w']));
+        // Bytes past the token do not count against validity.
+        assert!(a.socks5_valid(&[0x01, 0x01, b'u', 0x02, b'p', b'w', 0x05]));
+        assert!(!a.socks5_valid(&[0x01, 0x01, b'u', 0x02, b'p', b'x']));
+        let empty = ShareAuth::new("", "pw");
+        assert!(!empty.http_valid(Some(b"Basic dTpwdw==")));
+        assert!(!empty.socks5_valid(&[0x01, 0x01, b'u', 0x02, b'p', b'w']));
+    }
+
+    /// `requiresProxyShareAuthentication` — the greeting picks 0x02, a
+    /// correct RFC 1929 block passes and the request relays.
+    #[test]
+    fn socks5_share_auth_negotiates_userpass_then_relays() {
+        let echo = echo_server();
+        let (mut c, s) = pair();
+        let auth = Arc::new(ShareAuth::new("u", "pw"));
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, Some(auth))
+        });
+        // Offering only no-auth is refused once share auth is required.
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut r = [0u8; 2];
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r, [0x05, 0xff], "no-auth is not enough under share auth");
+        drop(c);
+        h.join().unwrap().unwrap();
+
+        let (mut c, s) = pair();
+        let auth = Arc::new(ShareAuth::new("u", "pw"));
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, Some(auth))
+        });
+        c.write_all(&[0x05, 0x01, 0x02]).unwrap();
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r, [0x05, 0x02]);
+        c.write_all(&[0x01, 0x01, b'u', 0x02, b'p', b'w']).unwrap();
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r, [0x01, 0x00], "valid credentials pass");
+        c.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(&rep[..2], &[0x05, 0x00]);
+        c.write_all(b"ping").unwrap();
+        let mut p = [0u8; 4];
+        c.read_exact(&mut p).unwrap();
+        assert_eq!(&p, b"ping", "the authenticated request must relay");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A wrong password answers `[01, 01]` and closes the socket.
+    #[test]
+    fn socks5_share_auth_rejects_bad_credentials() {
+        let (mut c, s) = pair();
+        let auth = Arc::new(ShareAuth::new("u", "pw"));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, Some(auth)));
+        c.write_all(&[0x05, 0x01, 0x02]).unwrap();
+        let mut r = [0u8; 2];
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r, [0x05, 0x02]);
+        c.write_all(&[0x01, 0x01, b'u', 0x02, b'n', b'o']).unwrap();
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r, [0x01, 0x01], "a wrong password fails the share check");
+        let mut b = [0u8; 8];
+        assert!(
+            matches!(c.read(&mut b), Ok(0) | Err(_)),
+            "the failed auth closes"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `validateHTTPProxyShareAuthentication` — a head without the right
+    /// `Proxy-Authorization` gets the 407 verbatim; the right `Basic`
+    /// token reaches the dial.
+    #[test]
+    fn http_share_auth_answers_407_then_relays_with_credentials() {
+        let (mut c, s) = pair();
+        let auth = Arc::new(ShareAuth::new("u", "pw"));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None, Some(auth)));
+        c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 512];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c.read(&mut buf).unwrap();
+            assert!(n > 0, "connection closed before the 407");
+            resp.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 407 Proxy Authentication Required"));
+        assert!(text.contains("Proxy-Authenticate: Basic realm=\"WWW-Authenticate\""));
+        drop(c);
+        h.join().unwrap().unwrap();
+
+        let echo = echo_server();
+        let (mut c, s) = pair();
+        let auth = Arc::new(ShareAuth::new("u", "pw"));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Http, None, Some(auth)));
+        // base64("u:pw") = "dTpwdw=="
+        c.write_all(
+            b"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic dTpwdw==\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp = Vec::new();
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c.read(&mut buf).unwrap();
+            assert!(n > 0, "connection closed before the 200");
+            resp.extend_from_slice(&buf[..n]);
+        }
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
         drop(c);
         h.join().unwrap().unwrap();
     }
@@ -1103,7 +1317,7 @@ mod tests {
     #[test]
     fn socks5_reports_the_dial_result_not_a_premature_success() {
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, None));
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
         let mut r = [0u8; 2];
         c.read_exact(&mut r).unwrap();
@@ -1124,7 +1338,7 @@ mod tests {
     fn socks5_success_waits_for_the_dial_then_relays() {
         let echo = echo_server();
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None));
+        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, None));
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
         let mut r = [0u8; 2];
         c.read_exact(&mut r).unwrap();
@@ -1147,7 +1361,7 @@ mod tests {
     #[test]
     fn http_connect_reports_503_when_the_dial_fails() {
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None, None));
         c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
             .unwrap();
         let mut resp = Vec::new();
@@ -1165,7 +1379,7 @@ mod tests {
     fn http_connect_answers_200_then_relays() {
         let echo = echo_server();
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Http, None));
+        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Http, None, None));
         c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
             .unwrap();
         let mut resp = Vec::new();
@@ -1190,7 +1404,7 @@ mod tests {
     #[test]
     fn a_connect_header_past_the_bound_is_refused() {
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Http, None, None));
         c.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n")
             .unwrap();
         // One header line far beyond the bound, no terminator in sight.
@@ -1212,7 +1426,7 @@ mod tests {
     fn socks5_parses_a_handshake_split_mid_field() {
         let echo = echo_server();
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None));
+        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, None));
         for b in [0x05u8, 0x01, 0x00] {
             c.write_all(&[b]).unwrap();
             std::thread::sleep(Duration::from_millis(20));
@@ -1243,7 +1457,7 @@ mod tests {
     fn socks5_replays_payload_sent_with_the_request() {
         let echo = echo_server();
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None));
+        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, None));
         let mut wire = vec![
             0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80,
         ];
@@ -1268,7 +1482,7 @@ mod tests {
         // SOCKS5 on a mixed listener: the peeked 0x05 must still reach the
         // greeting parse, or the method count would be read as 0x01.
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Mixed, None));
+        let h = thread::spawn(move || handle(s, Arc::new(DialTo(echo)), Mode::Mixed, None, None));
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
         let mut r = [0u8; 2];
         c.read_exact(&mut r).unwrap();
@@ -1283,7 +1497,7 @@ mod tests {
 
         // HTTP on the same listener: a leading 'C' picks the CONNECT parser.
         let (mut c2, s2) = pair();
-        let h2 = thread::spawn(move || handle(s2, Arc::new(DialTo(echo)), Mode::Mixed, None));
+        let h2 = thread::spawn(move || handle(s2, Arc::new(DialTo(echo)), Mode::Mixed, None, None));
         c2.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
             .unwrap();
         let mut resp = Vec::new();
@@ -1332,7 +1546,7 @@ mod tests {
         };
         let (mut c, s) = pair();
         let backend = crate::backend::direct::new(&crate::backend::Server::default()).unwrap();
-        let h = thread::spawn(move || handle(s, Arc::from(backend), Mode::Socks5, None));
+        let h = thread::spawn(move || handle(s, Arc::from(backend), Mode::Socks5, None, None));
 
         socks5_greeting(&mut c);
         // ASSOCIATE with the conventional empty hint 0.0.0.0:0.
@@ -1407,7 +1621,7 @@ mod tests {
             _ => panic!("v4 echo expected"),
         };
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None));
+        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, None, None));
         socks5_greeting(&mut c);
         c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .unwrap();
@@ -1473,7 +1687,7 @@ mod tests {
         let seen = Arc::new(Rec(std::sync::Mutex::new(Vec::new())));
         let (mut c, s) = pair();
         let b = DomainBackend(Arc::clone(&seen));
-        let h = thread::spawn(move || handle(s, Arc::new(b), Mode::Socks5, None));
+        let h = thread::spawn(move || handle(s, Arc::new(b), Mode::Socks5, None, None));
         socks5_greeting(&mut c);
         c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .unwrap();
@@ -1605,7 +1819,8 @@ mod tests {
         let backend = UdpTargets(Arc::clone(&seen));
         let consult = consult_pool("FINAL,PROXY", pool);
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
         let bnd = socks5_udp(&mut c);
 
         let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1634,7 +1849,8 @@ mod tests {
         let backend = UdpTargets(Arc::clone(&seen));
         let consult = consult_pool("FINAL,PROXY", pool);
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
         let bnd = socks5_udp(&mut c);
 
         let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1671,7 +1887,8 @@ mod tests {
         let backend = UdpTargets(Arc::clone(&seen));
         let consult = consult_pool("FINAL,PROXY", pool);
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
         let bnd = socks5_udp(&mut c);
 
         // Inside 198.18.0.0/15 but never assigned.
@@ -1704,7 +1921,8 @@ mod tests {
         let backend = UdpTargets(Arc::clone(&seen));
         let consult = consult_pool("DOMAIN,bad.example,REJECT\nFINAL,PROXY", pool);
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
         let bnd = socks5_udp(&mut c);
 
         let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1754,7 +1972,8 @@ mod tests {
             None,
         ));
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
         let bnd = socks5_udp(&mut c);
 
         let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1854,7 +2073,8 @@ mod tests {
         let backend = Targets(Arc::clone(&seen));
         let consult = consult("DOMAIN,bad.example,REJECT\nFINAL,PROXY", None, None);
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
         socks5_connect(&mut c, "bad.example", 80);
         let mut rep = Vec::new();
         c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1884,7 +2104,8 @@ mod tests {
     fn a_reject_drop_answers_nothing_and_swallows() {
         let consult = consult("DOMAIN,drop.example,REJECT-DROP\nFINAL,PROXY", None, None);
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, Some(consult)));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(Refuse), Mode::Socks5, Some(consult), None));
         socks5_connect(&mut c, "drop.example", 80);
         c.write_all(b"more bytes for the sink").unwrap();
         c.set_read_timeout(Some(Duration::from_millis(300)))
@@ -1917,7 +2138,8 @@ mod tests {
         );
         let (mut c, s) = pair();
         let backend = Targets(Arc::clone(&proxy_seen));
-        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
         socks5_connect(&mut c, "resolved.example", 443);
         let mut rep = [0u8; 10];
         c.read_exact(&mut rep).unwrap();
@@ -1946,7 +2168,8 @@ mod tests {
         );
         let (mut c, s) = pair();
         let backend = Targets(Arc::clone(&proxy_seen));
-        let h = thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult)));
+        let h =
+            thread::spawn(move || handle(s, Arc::new(backend), Mode::Socks5, Some(consult), None));
         socks5_connect(&mut c, "ok.example", 443);
         let mut rep = [0u8; 10];
         c.read_exact(&mut rep).unwrap();
@@ -1993,7 +2216,9 @@ mod tests {
         });
 
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, Arc::new(DialTo(origin_addr)), Mode::Socks5, None));
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(DialTo(origin_addr)), Mode::Socks5, None, None)
+        });
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
         let mut r = [0u8; 2];
         c.read_exact(&mut r).unwrap();

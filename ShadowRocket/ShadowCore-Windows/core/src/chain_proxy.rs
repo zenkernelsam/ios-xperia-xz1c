@@ -578,7 +578,8 @@ fn http_connect(s: &mut TcpStream, host: &str, port: u16, p: &ChainProxy) -> io:
 }
 
 /// `buildAuthWithUser:password:`'s HTTP half — `base64("user:pass")`.
-mod base64 {
+/// Shared with the proxy-share credential token (`reloadSettings`).
+pub(crate) mod base64 {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     pub fn encode(s: String) -> String {

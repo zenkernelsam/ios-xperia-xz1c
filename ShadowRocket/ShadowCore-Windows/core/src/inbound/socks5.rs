@@ -4,11 +4,11 @@
 //! address refusals) but deliberately not the success reply: that is the
 //! dial's answer, sent by `handle` once the node has actually connected.
 
-use super::Request;
+use super::{Request, ShareAuth};
 use crate::io_util::Conn;
 use std::io::Write;
 
-pub fn handshake(c: &mut Conn) -> Result<Request, String> {
+pub fn handshake(c: &mut Conn, auth: Option<&ShareAuth>) -> Result<Request, String> {
     let b = c.read_n(2).map_err(|e| e.to_string())?;
     if b[0] != 0x05 {
         // The original answers a bad greeting version with 0xff too, so the
@@ -17,14 +17,21 @@ pub fn handshake(c: &mut Conn) -> Result<Request, String> {
         return Err("not socks5".into());
     }
     let methods = c.read_n(b[1] as usize).map_err(|e| e.to_string())?;
-    // 0x00 is the only method this proxy speaks. A client that does not list
-    // it gets 0xff, "no acceptable methods" (RFC 1928), rather than an answer
-    // it never agreed to.
-    if !methods.contains(&0x00) {
+    // `requiresProxyShareAuthentication` narrows the wanted method to 0x02
+    // (user/pass); without it 0x00 is the only method this proxy speaks. A
+    // client that does not list the wanted method gets 0xff, "no acceptable
+    // methods" (RFC 1928), rather than an answer it never agreed to.
+    let want = if auth.is_some() { 0x02 } else { 0x00 };
+    if !methods.contains(&want) {
         let _ = c.write_all(&[0x05, 0xff]);
-        return Err("client does not offer no-auth".into());
+        return Err("client does not offer the required method".into());
     }
-    c.write_all(&[0x05, 0x00]).map_err(|e| e.to_string())?; // no-auth
+    c.write_all(&[0x05, want]).map_err(|e| e.to_string())?;
+    if let Some(a) = auth {
+        if !userpass(c, a)? {
+            return Err("proxy share authentication failed".into());
+        }
+    }
 
     let req = c.read_n(4).map_err(|e| e.to_string())?;
     // The original takes CONNECT (1) and UDP ASSOCIATE (3) - its check is
@@ -50,6 +57,32 @@ pub fn handshake(c: &mut Conn) -> Result<Request, String> {
     } else {
         Request::socks5(format!("{host}:{port}"))
     })
+}
+
+/// `socks5AuthWithData:` — the RFC 1929 block `[01][ulen][user][plen][pass]`.
+/// A bad version or a zero-length field is answered `[01, 01]` outright; a
+/// complete block answers `[01, !valid]`, and a failure closes the socket.
+fn userpass(c: &mut Conn, auth: &ShareAuth) -> Result<bool, String> {
+    let h = c.read_n(2).map_err(|e| e.to_string())?;
+    if h[0] != 0x01 || h[1] == 0 {
+        let _ = c.write_all(&[0x01, 0x01]);
+        return Ok(false);
+    }
+    let user = c.read_n(h[1] as usize).map_err(|e| e.to_string())?;
+    let p = c.read_n(1).map_err(|e| e.to_string())?;
+    if p[0] == 0 {
+        let _ = c.write_all(&[0x01, 0x01]);
+        return Ok(false);
+    }
+    let pass = c.read_n(p[0] as usize).map_err(|e| e.to_string())?;
+    let mut block = Vec::with_capacity(user.len() + pass.len() + 3);
+    block.extend_from_slice(&h);
+    block.extend_from_slice(&user);
+    block.push(p[0]);
+    block.extend_from_slice(&pass);
+    let ok = auth.socks5_valid(&block);
+    let _ = c.write_all(&[0x01, !ok as u8]);
+    Ok(ok)
 }
 
 fn read_host(c: &mut Conn, atyp: u8) -> Result<String, String> {

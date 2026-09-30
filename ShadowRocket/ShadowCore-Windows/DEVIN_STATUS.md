@@ -2161,3 +2161,27 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   `05 02 00 02`), `socksPacketWithData:` prefixes (`00 00 00` frame /
   `05 03 00` associate / `05 01 00` connect), HTTP CONNECT text
   (auth-before-UA, `curl/7.54.0`, Keep-Alive), SSR/Gost connect flags=0.
+
+## A112 — proxy-share listener authentication (ProxyShare* surface)
+
+`DLWProxyTunnel` accept arms stream feature 0x100 (requiresProxyShareAuthentication)
+only for non-loopback clients when `ProxyShareAuthentication` + user/password
+are set; loopback takes `config |= 6` and is never asked.
+- `ShareAuth::new(user, pass)` mirrors `reloadSettings`' token block:
+  `credentialToken = base64("user:pass")`, `socks5CredentialToken =
+  [ulen]user[plen]pass`; empty legs or a >255-byte leg leave slots nil and
+  validation fails closed.
+- SOCKS5: auth-required greeting accepts only method 0x02 (`05 FF`
+  otherwise); the RFC 1929 block is answered `[01, 01]` on a bad version /
+  zero-length field and `[01, !valid]` once complete — token is a prefix of
+  the raw block (`memcmp` semantics, trailing bytes ignored).
+- HTTP: `Proxy-Authorization` validated as whitespace-trimmed
+  `Basic <token>` (scheme case-insensitive, token literal); failure writes
+  the verbatim 407 (`Proxy-Authenticate: Basic realm="WWW-Authenticate"`)
+  then closes.
+- Config: `proxy_share_authentication` / `proxy_share_user` /
+  `proxy_share_password` (Config + key=value parser); `serve` arms auth
+  per-accept on `peer_addr().is_loopback() == false`.
+- Verified: `cargo test --release inbound::` 27/27 (exit 0) incl. 4 new
+  tests — token shapes, user/pass negotiate+relay, `[01 01]`+close on bad
+  creds, verbatim 407 then 200 with valid Basic.

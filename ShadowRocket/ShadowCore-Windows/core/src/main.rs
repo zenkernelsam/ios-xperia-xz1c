@@ -451,7 +451,13 @@ fn main() {
             .with_dispatch(Arc::clone(&dispatch)),
         )
     });
-    inbound::serve(listener, backend, mode, consult);
+    // `reloadSettings` — `ProxyShareAuthentication` arms credential checks
+    // for non-loopback clients of the share listener.
+    let share = cfg
+        .proxy_share_authentication
+        .then(|| inbound::ShareAuth::new(&cfg.proxy_share_user, &cfg.proxy_share_password))
+        .map(Arc::new);
+    inbound::serve(listener, backend, mode, consult, share);
 }
 
 /// Compile the config's rule set: inline text first, the rule file appended,

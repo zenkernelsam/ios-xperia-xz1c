@@ -210,6 +210,19 @@ pub struct Config {
     pub chain_proxy_user: String,
     #[serde(default)]
     pub chain_proxy_password: String,
+    /// `group.com.liguangming.ProxyShareAuthentication` — demand the share
+    /// credentials from every non-loopback client of the local listener
+    /// (`socket:didAcceptNewSocket:` arms stream feature 0x100; loopback
+    /// peers take `config |= 6` and are never asked).
+    #[serde(default)]
+    pub proxy_share_authentication: bool,
+    /// `group.com.liguangming.ProxyShareUser` / `ProxySharePassword` — both
+    /// non-empty produce the comparison tokens; an empty leg leaves them
+    /// nil and every non-loopback validation then fails closed.
+    #[serde(default)]
+    pub proxy_share_user: String,
+    #[serde(default)]
+    pub proxy_share_password: String,
 }
 
 fn default_listen() -> String {
@@ -242,6 +255,9 @@ impl Default for Config {
             chain_proxy_socks5: false,
             chain_proxy_user: String::new(),
             chain_proxy_password: String::new(),
+            proxy_share_authentication: false,
+            proxy_share_user: String::new(),
+            proxy_share_password: String::new(),
         }
     }
 }
@@ -496,6 +512,11 @@ fn parse_pairs(text: &str) -> Result<Config, String> {
             "chain_proxy_type" => cfg.chain_proxy_socks5 = v.trim() == "SOCKS5",
             "chain_proxy_user" => cfg.chain_proxy_user = v.trim().to_string(),
             "chain_proxy_password" => cfg.chain_proxy_password = v.trim().to_string(),
+            // `proxy-share-*` — the `group.com.liguangming.ProxyShare*`
+            // defaults' config-file spelling.
+            "proxy_share_authentication" => cfg.proxy_share_authentication = v.trim() == "true",
+            "proxy_share_user" => cfg.proxy_share_user = v.trim().to_string(),
+            "proxy_share_password" => cfg.proxy_share_password = v.trim().to_string(),
             // Applies to the server just parsed, so the simple format can still
             // carry the two fields a JSON config sets directly.
             "sni" => {
@@ -1807,6 +1828,9 @@ mod tests {
             chain_proxy_socks5: false,
             chain_proxy_user: String::new(),
             chain_proxy_password: String::new(),
+            proxy_share_authentication: false,
+            proxy_share_user: String::new(),
+            proxy_share_password: String::new(),
             servers: vec![
                 Server::default(),
                 Server {
