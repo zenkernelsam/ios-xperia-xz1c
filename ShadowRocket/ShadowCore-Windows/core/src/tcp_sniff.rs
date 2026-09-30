@@ -2347,8 +2347,17 @@ pub struct HttpPipe {
     /// `lastResult.server` identity — the caller's backend key for the
     /// `sameWithResult:` comparison
     last_server: u64,
-    /// `lastResult.regex.url` — set iff the last consult hit a url rule
+    /// `lastResult.url` — the rewrite target the same-socket emit
+    /// re-derives its `(host, path)` from
     last_rule_url: Option<String>,
+    /// `lastResult.regex.url` — the *request* url the matched rule stored
+    /// at match time (`pcreExecuteWithString:macthed:` `setUrl:`'s the
+    /// input), so the gate compares request-to-request.
+    last_match_url: Option<String>,
+    /// `lastResult.isIpRule` — the `sub_100182BC8` reuse arm's second
+    /// predicate: a FINAL answer keeps the socket an ip-leaf consult
+    /// opened.
+    last_ip_rule: bool,
     /// the stream's live endpoint — updated post-consult by the caller
     /// (`rewriteRequestWithUrl:` may repoint host/port; the snapshot
     /// then tracks the rewritten values)
@@ -2382,6 +2391,8 @@ impl HttpPipe {
             last_url: None,
             last_server: 0,
             last_rule_url: None,
+            last_match_url: None,
+            last_ip_rule: false,
             cur_host: String::new(),
             cur_port: 0,
             cur_url: String::new(),
@@ -2406,16 +2417,38 @@ impl HttpPipe {
         self.mid = !matches!(self.body, Body::None);
     }
 
-    /// `setLastResult:` — the caller records the bound-backend identity
-    /// plus the matched url-rule's stored url (None for non-url consults)
-    pub fn set_result(&mut self, server_key: u64, rule_url: Option<String>) {
+    /// `setLastResult:` — the caller records the bound-backend identity,
+    /// the rewrite target (None for non-rewrite consults), the request
+    /// url a url-rule match stored (`regex.url`), and the result's
+    /// `isIpRule` bit the next re-consult reuses on.
+    pub fn set_result(
+        &mut self,
+        server_key: u64,
+        rule_url: Option<String>,
+        match_url: Option<String>,
+        ip_rule: bool,
+    ) {
         self.last_server = server_key;
         self.last_rule_url = rule_url;
+        self.last_match_url = match_url;
+        self.last_ip_rule = ip_rule;
     }
 
     /// the stored `lastResult.server` key — `sameWithResult:`'s arg side
     pub fn last_server(&self) -> u64 {
         self.last_server
+    }
+
+    /// `lastResult.isIpRule` — the reuse arm's ip-leaf predicate.
+    pub fn last_ip_rule(&self) -> bool {
+        self.last_ip_rule
+    }
+
+    /// `lastHost`/`lastPort` — the endpoint the socket was opened for,
+    /// snapshotted at each response write by `updateRequestInfo`. The
+    /// reuse emit re-checks them against the post-rewrite endpoint.
+    pub fn last_endpoint(&self) -> (Option<&str>, u16) {
+        (self.last_host.as_deref(), self.last_port)
     }
 
     /// `lastResult.regex.url` — the stored rule url the same-socket emit
@@ -2424,10 +2457,11 @@ impl HttpPipe {
         self.last_rule_url.as_deref()
     }
 
-    /// `parsePipelineRequestWithData:`'s reuse gate — the new head's
-    /// fields against the `updateRequestInfo` snapshot
+    /// `parsePipelineRequestWithData:`'s reuse gate — `regex.url` (the
+    /// request url the rule matched) is consulted first, then the new
+    /// head's fields against the `updateRequestInfo` snapshot.
     pub fn reuse(&self, url: &str, host: &str, port: u16) -> PipeReuse {
-        if self.last_rule_url.as_deref() == Some(url) {
+        if self.last_match_url.as_deref() == Some(url) {
             return PipeReuse::Same;
         }
         let host_ok = self.last_host.as_deref().map_or(true, |h| h == host);
@@ -3340,9 +3374,16 @@ mod tests {
             p.reuse("http://a.test:81/one", "a.test", 81),
             PipeReuse::Move
         );
-        // a url-rule match reuses on its stored url regardless
-        p.set_result(9, Some("http://c.test/rw".to_string()));
-        assert_eq!(p.reuse("http://c.test/rw", "b.test", 80), PipeReuse::Same);
+        // a url-rule match stores the *request* url (`regex.url`) and the
+        // rewrite target (`result.url`) separately — an identical later
+        // request reuses on it regardless of host/port or the rewrite
+        p.set_result(
+            9,
+            Some("http://c.test/rw".to_string()),
+            Some("http://a.test/req".to_string()),
+            false,
+        );
+        assert_eq!(p.reuse("http://a.test/req", "b.test", 80), PipeReuse::Same);
     }
 
     #[test]

@@ -168,6 +168,15 @@ struct ResolveOut {
     endpoint: Option<(String, u16, String)>,
     /// `lastResult.regex.url` — set iff the consult hit a url rule.
     rule_url: Option<String>,
+    /// `isFinalRule` of the consult's own (outermost) result — the
+    /// `sub_100182BC8` reuse arm asks the new result for it.
+    final_rule: bool,
+    /// `isIpRule` of the consult's own result — stored on the pipe as the
+    /// `lastResult.isIpRule` the next re-consult reuses against.
+    ip_rule: bool,
+    /// `result.regex.url` — the request url, stored iff the consult's
+    /// result was produced by a url rule (its `regex` is set).
+    match_url: Option<String>,
 }
 
 /// `parseHTTPProxyRequestWithData:`'s dispatch — which arm a finished
@@ -770,6 +779,11 @@ impl<D: TunDevice> Tunnel<D> {
                     _ => None,
                 },
                 rule_url: None,
+                // No rules — every consult answers the backend, the
+                // FINAL-equivalent shape an empty manager produces.
+                final_rule: true,
+                ip_rule: false,
+                match_url: None,
             });
         };
         let mut d = match sniffed {
@@ -791,6 +805,17 @@ impl<D: TunDevice> Tunnel<D> {
                 meta_ip.as_deref(),
                 port,
             ),
+        };
+        // The callback receives the consult's own result object — for a
+        // HEADER chain that is the wrapper, so `isFinalRule`/`isIpRule`/
+        // `regex.url` are read before the rewrite arm unwraps `d` into
+        // its inner.
+        let (final_rule, ip_rule) = (d.is_final_rule(), d.is_ip_rule());
+        // `result.regex` — set on any url-rule answer; the stored
+        // `regex.url` is the request url it matched.
+        let match_url = match &sniffed {
+            Sniffed::Http(r) if d.is_url_rule() => Some(r.url.clone()),
+            _ => None,
         };
         let mut rewrite = None;
         let mut rule_url = None;
@@ -851,6 +876,9 @@ impl<D: TunDevice> Tunnel<D> {
             rewrite,
             endpoint: stream_url.map(|u| (dial_host, dial_port, u)),
             rule_url,
+            final_rule,
+            ip_rule,
+            match_url,
         })
     }
 
@@ -1158,15 +1186,65 @@ impl<D: TunDevice> Tunnel<D> {
                 .pipe
                 .as_ref()
                 .and_then(|p| p.rule_url().map(|u| u.to_string()))
-                .map(|u| {
-                    let (h, t, _) = crate::tcp_sniff::rewrite_target(&u, None);
-                    (h.map(String::into_bytes), t.map(String::into_bytes))
-                });
-            let bytes = emit(spec, &w.head, &w.rest);
+                // `rewriteRequestWithUrl:` compares the url's host to the
+                // head's own (`caseInsensitiveCompare` on `stream.host`)
+                // — nil only when they already name the same host.
+                .map(|u| crate::tcp_sniff::rewrite_target(&u, Some(host.as_str())));
+            // `parsePipelineRequestWithData:result:`'s own gate — the
+            // rewrite may have repointed host/port (`rewriteRequestWithUrl:`
+            // calls `setHost:`/`setPort:` unconditionally on the port),
+            // and `lastHost == host && lastPort == port` decides whether
+            // this head still rides the open socket or closes it and
+            // re-dials the rewritten endpoint through the last result's
+            // carrier.
+            let moved = match (&spec, self.flows[i].pipe.as_ref()) {
+                (Some((h, _, p)), Some(pipe)) => {
+                    let post_host = h.as_deref().unwrap_or(host.as_str());
+                    match pipe.last_endpoint() {
+                        (Some(lh), lp) => lh != post_host || (lp != 0 && lp != *p),
+                        (None, _) => true,
+                    }
+                }
+                _ => false,
+            };
+            if !moved {
+                let spec =
+                    spec.map(|(h, t, _)| (h.map(String::into_bytes), t.map(String::into_bytes)));
+                let bytes = emit(spec, &w.head, &w.rest);
+                let pool = Arc::clone(self.net.pool());
+                let wrote = Self::pipe_write(&mut self.flows[i], &pool, bytes);
+                self.usage.bytes_out(self.flows[i].direct_carried, wrote);
+                return wrote > 0;
+            }
+            // `backendCloseSocket` + prepend + `scriptRequestWithResult:` —
+            // the same carrier re-dials the repointed endpoint.
+            let (h, t, p) = spec.unwrap();
+            let target_host = h.clone().unwrap_or_else(|| host.clone());
+            let bytes = emit(
+                Some((h.map(String::into_bytes), t.map(String::into_bytes))),
+                &w.head,
+                &w.rest,
+            );
             let pool = Arc::clone(self.net.pool());
-            let wrote = Self::pipe_write(&mut self.flows[i], &pool, bytes);
-            self.usage.bytes_out(self.flows[i].direct_carried, wrote);
-            return wrote > 0;
+            let f = &mut self.flows[i];
+            f.fsm.discard_pending_socket_writes();
+            match f.carrier.dial(&format!("{target_host}:{p}")) {
+                Ok(remote) => {
+                    let _ = remote.set_nonblocking(true);
+                    f.remote = remote;
+                    if let Some(pipe) = f.pipe.as_mut() {
+                        pipe.commit_endpoint(&target_host, p, &w.meta.url);
+                    }
+                    let wrote = Self::pipe_write(f, &pool, bytes);
+                    self.usage.bytes_out(f.direct_carried, wrote);
+                    return wrote > 0;
+                }
+                Err(e) => {
+                    f.done = true;
+                    self.refuse(format!("{target_host}:{p} could not be reached: {e}"));
+                    return false;
+                }
+            }
         }
 
         // `asyncMatchRuleWithBlock:` — a fresh url-tier consult.
@@ -1185,8 +1263,28 @@ impl<D: TunDevice> Tunnel<D> {
                 let (ok, fail, dialed) = {
                     let f = &mut self.flows[i];
                     let bytes = emit(out.rewrite.clone(), &w.head, &w.rest);
-                    let redial = gate == crate::tcp_sniff::PipeReuse::Move
-                        || !Arc::ptr_eq(&out.carrier, &f.carrier);
+                    // `sub_100182BC8` — a moved endpoint (LABEL_20's block)
+                    // always closes the socket; on a same-endpoint new url
+                    // the socket survives when `isFinalRule &&
+                    // lastResult.isIpRule`, or `sameWithResult:`'s
+                    // server-pointer compare says the carrier is unchanged.
+                    let same = Arc::ptr_eq(&out.carrier, &f.carrier)
+                        || (out.final_rule && f.pipe.as_ref().map_or(false, |p| p.last_ip_rule()));
+                    // `parsePipelineRequestWithData:result:`'s own check:
+                    // `lastHost == host && lastPort == port` — when the
+                    // rewrite repointed the endpoint the socket the last
+                    // response came from no longer names it, so the head
+                    // is prepended and the flow re-dials. A never-
+                    // snapshotted endpoint is a mismatch by construction.
+                    let endpoint_moved = match (&out.endpoint, f.pipe.as_ref()) {
+                        (Some((h, p, _)), Some(pipe)) => match pipe.last_endpoint() {
+                            (Some(lh), lp) => lh != h || (lp != 0 && lp != *p),
+                            (None, _) => true,
+                        },
+                        _ => false,
+                    };
+                    let redial =
+                        gate == crate::tcp_sniff::PipeReuse::Move || !same || endpoint_moved;
                     let mut fail = None;
                     let mut dialed = false;
                     let ok = if redial {
@@ -1218,6 +1316,8 @@ impl<D: TunDevice> Tunnel<D> {
                         pipe.set_result(
                             Arc::as_ptr(&out.carrier) as *const () as usize as u64,
                             out.rule_url.clone(),
+                            out.match_url.clone(),
+                            out.ip_rule,
                         );
                     }
                     (ok, fail, dialed)
@@ -1791,6 +1891,8 @@ impl<D: TunDevice> Tunnel<D> {
             pipe.set_result(
                 Arc::as_ptr(&out.carrier) as *const () as usize as u64,
                 out.rule_url.clone(),
+                out.match_url.clone(),
+                out.ip_rule,
             );
             let _ = pipe.feed_req(&pf.pending);
             pipe
@@ -4084,6 +4186,40 @@ mod tests {
                 format!("b.test:{origin_port}")
             ],
             "the moved head re-dialled: {:?}",
+            recorder.targets()
+        );
+    }
+
+    /// `regex.url` — a url-rule hit stores the *request* url on the
+    /// result, so an identical pipelined head bypasses the host gate
+    /// (LABEL_17) and rides the same socket even though the rewrite
+    /// moved the endpoint. Comparing the rewrite target instead — the
+    /// old `rule_url` misuse — falls to `lastHost != host` and
+    /// redials.
+    #[test]
+    fn a_pipelined_repeat_of_a_rewritten_request_reuses_the_socket() {
+        let origin_port = spawn_keepalive_origin();
+        let dst: Ipv4Addr = "203.0.113.98".parse().expect("an address");
+        let (mut tunnel, mut host, recorder) = rig(
+            &format!(
+                "[URL Rewrite]\n^http://old\\.test.* http://rw.test:{origin_port}/new HEADER\n[Rule]\nFINAL,PROXY"
+            ),
+            origin_port,
+        );
+        let a = host.connect(40017, SocketAddr::from((dst, origin_port)));
+        drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        host.tcp(a)
+            .send_slice(b"GET /old HTTP/1.1\r\nHost: old.test\r\n\r\n")
+            .expect("head1");
+        let _ = pump_responses(&mut tunnel, &mut host, a, 1);
+        host.tcp(a)
+            .send_slice(b"GET /old HTTP/1.1\r\nHost: old.test\r\n\r\n")
+            .expect("head2");
+        let _ = pump_responses(&mut tunnel, &mut host, a, 1);
+        assert_eq!(
+            recorder.targets(),
+            vec![format!("rw.test:{origin_port}")],
+            "the identical pipelined request rides the rewritten socket: {:?}",
             recorder.targets()
         );
     }
