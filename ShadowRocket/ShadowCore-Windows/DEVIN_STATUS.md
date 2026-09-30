@@ -1224,3 +1224,12 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   verified); TCP arm `crypto_kx_keypair(+8pk,+40sk)` +
   `crypto_kx_client_session_keys(+72rx,+104tx)` matches the end-to-end
   test's server-side completion.
+- `sub_10017BB74` closed: it is `DLWSSBackend backendWriteData:`'s OTA
+  arm — `[len16][hmac10(iv‖ctr)][payload]` fires only when `server.ota`
+  AND `unk_10055F6C0[method]==0` (non-chunked cipher). Our SS method set
+  is all chunked-AEAD (matches the binary's zero stream-cipher names —
+  no cfb/ctr/rc4/salsa strings exist in the IDB), so the OTA wrap is
+  correctly dead for every method we accept; the SSR `verify_sha1`
+  handshake arm (`sub_10017BA68`) is the separate, already-fixed path.
+  `backendWriteData:` also confirms wrap order cipher→TLS(flag8)/WS(0x20)
+  and UoT headroom `var6`(+1 for v2-response).
