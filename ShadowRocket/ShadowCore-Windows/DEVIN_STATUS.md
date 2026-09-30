@@ -1492,3 +1492,13 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   cache write has zero call sites (dead); QUIC ALPN default
   `hq-29`/`h2` already matched. `cargo test dns_tunnel`: 135/0 fail;
   `cargo test backend::`: 455/0 fail. Test `pick_udp_addr_prefers_ipv4`.
+- R011 response: `w3-admin-verify.ps1` at HEAD already carries the
+  R011-F01/R011-F02 fixes (committed in bfd55926). Verified live:
+  `-HarnessSelfTest` exit 0 (watchdog, enumerator guard, ownership
+  fixtures, all four preflight block fixtures produce BLOCKED + zeroed
+  journal, fault classes nonzero-with-cleanup, clean dryrun PASS).
+  `-DryRun` exit 0 with `mutation journal: copy=0 remove=0 env=0
+  pnp=0 leg=0 devicequery=0` and no beside-exe `wintun.dll` created —
+  zero real side effects. The real UAC leg stays user-gated pending
+  R012 release (per REVIEW_FEEDBACK: "R012 明确放行前，用户不要运行
+  UAC 脚本").
