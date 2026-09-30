@@ -205,7 +205,11 @@ impl Entry {
         match &self.dispatch {
             Some(dispatch) => {
                 let bound = if d.vpn_pending() {
-                    dispatch.bound(d.name.as_deref().unwrap_or("PROXY"), host, &rules)
+                    dispatch.bound(
+                        d.effective().name.as_deref().unwrap_or("PROXY"),
+                        host,
+                        &rules,
+                    )
                 } else {
                     None
                 };
@@ -213,7 +217,8 @@ impl Entry {
             }
             None => {
                 let bound = self.backend.is_some()
-                    && d.name
+                    && d.effective()
+                        .name
                         .as_deref()
                         .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
                 rules.settle(d, bound);

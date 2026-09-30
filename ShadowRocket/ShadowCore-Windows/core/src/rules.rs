@@ -293,8 +293,12 @@ impl Decision {
             || (self.is_final_rule() && resolve_subtype(self.value) != RESOLVE_MARKED)
     }
 
-    /// `isDirect` — the flags override shadows the value's bit when live.
+    /// `isDirect` — a chained result answers first, then the flags
+    /// override shadows the value's bit when live.
     pub fn is_direct(&self) -> bool {
+        if let Some(r) = &self.result {
+            return r.is_direct();
+        }
         if self.flags & F_OVERRIDE != 0 {
             (self.flags >> 4) & 1 == 1
         } else {
@@ -304,6 +308,9 @@ impl Decision {
 
     /// `isReject` — same override layering as `isDirect`.
     pub fn is_reject(&self) -> bool {
+        if let Some(r) = &self.result {
+            return r.is_reject();
+        }
         if self.flags & F_OVERRIDE != 0 {
             (self.flags >> 5) & 1 == 1
         } else {
@@ -322,8 +329,12 @@ impl Decision {
             || (self.value >> 34) & 1 != 0
     }
 
-    /// `isVpn`: route through a proxy — the bit, or the override's settled form.
+    /// `isVpn`: route through a proxy — a chained result answers first,
+    /// then the bit or the override's settled form.
     pub fn is_vpn(&self) -> bool {
+        if let Some(r) = &self.result {
+            return r.is_vpn();
+        }
         if self.flags & F_OVERRIDE != 0 {
             self.flags & F_SERVER_BOUND != 0
         } else {
@@ -331,9 +342,23 @@ impl Decision {
         }
     }
 
-    /// `maybeVpnWithHost:`'s gate — a vpn decision that has not settled yet
+    /// The deepest chained result — `maybeVpnWithHost:` settles and reads
+    /// names on the chain's tail, not the wrapper.
+    pub fn effective(&self) -> &Decision {
+        let mut d = self;
+        while let Some(r) = &d.result {
+            d = r;
+        }
+        d
+    }
+
+    /// `maybeVpnWithHost:`'s gate — a chained result answers for the
+    /// chain; otherwise a vpn decision that has not settled yet
     /// (`flags & 0x80 == 0 && isVpn`).
     pub fn vpn_pending(&self) -> bool {
+        if let Some(r) = &self.result {
+            return r.vpn_pending();
+        }
         self.flags & F_OVERRIDE == 0 && self.is_vpn()
     }
 
@@ -355,10 +380,13 @@ impl Decision {
         }
     }
 
-    /// `isQUICBlocked`: the flag, or a chained result's — no chains exist here,
-    /// so only the flag.
+    /// `isQUICBlocked`: the flag first, then a chained result's answer.
     pub fn is_quic_blocked(&self) -> bool {
         self.flags & F_QUIC_BLOCKED != 0
+            || self
+                .result
+                .as_deref()
+                .map_or(false, |r| r.is_quic_blocked())
     }
 
     /// `isRedirect`: a url-family value whose byte1-high field is 1 — the
@@ -3263,6 +3291,12 @@ impl Rules {
     /// nothing claimed shadows to direct — or to reject when the name itself
     /// began with `REJECT`.
     pub fn settle(&self, d: &mut Decision, bound: bool) {
+        // `maybeVpnWithHost:` — a chained result settles on its own; the
+        // outer wrapper keeps its rewrite shape untouched.
+        if let Some(inner) = d.result.as_deref_mut() {
+            self.settle(inner, bound);
+            return;
+        }
         if d.flags & F_OVERRIDE == 0 && d.is_vpn() {
             d.flags |= F_OVERRIDE;
             if bound {
@@ -3291,6 +3325,12 @@ impl Rules {
         d: &mut Decision,
         bound: Option<(crate::backend::Server, Option<String>)>,
     ) {
+        // `maybeVpnWithHost:name:` — the chained result settles, not the
+        // wrapper carrying it.
+        if let Some(inner) = d.result.as_deref_mut() {
+            self.settle_server_with_group(inner, bound);
+            return;
+        }
         if !d.vpn_pending() {
             return;
         }
@@ -5874,5 +5914,63 @@ mod tests {
         d2.result = Some(Box::new(inner));
         assert!(d2.is_tailscale());
         assert!(!Decision::new(0).is_tailscale());
+    }
+
+    /// `isDirect`/`isVpn`/`isReject`/`isQUICBlocked` — every answer a
+    /// chained HEADER result wraps reads from the chain's tail, exactly
+    /// the binary's `result`-first accessor order.
+    #[test]
+    fn chained_result_answers_the_family_accessors() {
+        let mut outer = Decision::new(0);
+        outer.result = Some(Box::new({
+            let mut inner = Decision::new(V_VPN);
+            inner.name = Some("NODE-A".into());
+            inner
+        }));
+        // The outer is a bare HEADER-shaped wrapper: only the inner's
+        // vpn bit may answer.
+        assert!(outer.is_vpn());
+        assert!(!outer.is_direct() && !outer.is_reject());
+        assert!(outer.vpn_pending());
+        assert_eq!(outer.effective().name.as_deref(), Some("NODE-A"));
+        // QUIC flag order: own flag first, then the chain.
+        let mut q = Decision::new(0);
+        q.result = Some(Box::new({
+            let mut inner = Decision::new(0);
+            inner.flags = F_QUIC_BLOCKED;
+            inner
+        }));
+        assert!(q.is_quic_blocked());
+        assert!(!Decision::new(0).is_quic_blocked());
+    }
+
+    /// `maybeVpnWithHost:` on a chained decision settles the inner result
+    /// and leaves the wrapper's flags/name alone.
+    #[test]
+    fn a_chained_decision_settles_its_inner_result() {
+        let rules = load("DOMAIN,a.test,NODE-A\nFINAL,PROXY\n").unwrap();
+        let srv = crate::backend::Server {
+            title: "NODE-A".into(),
+            ..Default::default()
+        };
+        let mut outer = Decision::new(0);
+        outer.result = Some(Box::new({
+            let mut inner = Decision::new(V_VPN);
+            inner.name = Some("NODE-A".into());
+            inner
+        }));
+        rules.settle_server_with_group(&mut outer, Some((srv, None)));
+        let inner = outer.result.as_deref().expect("chain kept");
+        assert!(inner.flags & F_OVERRIDE != 0);
+        assert!(inner.flags & F_SERVER_BOUND != 0);
+        assert_eq!(
+            inner.server.as_ref().map(|s| s.title.as_str()),
+            Some("NODE-A")
+        );
+        // The wrapper is untouched — no override flag, no server.
+        assert_eq!(outer.flags & F_OVERRIDE, 0);
+        assert!(outer.server.is_none());
+        // The settled inner reports vpn through the wrapper's accessor.
+        assert!(outer.is_vpn());
     }
 }

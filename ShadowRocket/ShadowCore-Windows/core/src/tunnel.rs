@@ -898,7 +898,11 @@ impl<D: TunDevice> Tunnel<D> {
             match &self.dispatch {
                 Some(dispatch) => {
                     let bound = if d.vpn_pending() {
-                        dispatch.bound(d.name.as_deref().unwrap_or("PROXY"), Some(vpn_host), rules)
+                        dispatch.bound(
+                            d.effective().name.as_deref().unwrap_or("PROXY"),
+                            Some(vpn_host),
+                            rules,
+                        )
                     } else {
                         None
                     };
@@ -906,6 +910,7 @@ impl<D: TunDevice> Tunnel<D> {
                 }
                 None => {
                     let bound = d
+                        .effective()
                         .name
                         .as_deref()
                         .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));

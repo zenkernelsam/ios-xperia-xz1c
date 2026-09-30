@@ -1,4 +1,52 @@
 
+## A100: `DLWTcpTunnel`/`DLWTcpStream` lifecycle + pipeline sweep
+
+- `acceptTcp:error:` — v4 dst==gateway → flags|0x400 (control stream,
+  HTTP-proxy parse); fake-IP dst with no domain → `tcp_close`+abort;
+  literal v4/v6 and mapped-v6 fake-IP resolve through the fake-IP pool;
+  stream inserted then `startWithDomain:` drives the match. `tunnel.rs`
+  models each arm.
+- `startWithDomain:` matchType derivation — MITM host=1 (1 s), forced
+  HTTP host=3 (10 s), dport 80/8080=2 (2 s), default=0 (10 ms);
+  `scheduleMatchForStream:delay:` consumes `asc_10055FDBE`
+  `{10,1000,2000,10000}` ms. `tcp_sniff::match_type`/`MATCH_DELAY_MS`
+  reproduce the ordering and the table verbatim.
+- `recycle` = synchronous disconnect-all (our shutdown path);
+  `closeIfNeeded:` / `removeAnyStreams` dispatch close/remove work on the
+  TCP queue — `PendingFlow::deadline` + cancel-on-match (`0x4000000`
+  latch comment) cover the `startTimer`/`resumeTimer`/`cancelTimer`
+  surface; `matchTimerActive` is the deadline-pending predicate.
+- `processPipelineLocalData:` (`-_DLWTcpStream_processPipelineLocalData__
+  .1001810b8.c`) — flag gates `0x10`, `~flags & 0x1048`, `&4`,
+  `pipeline==1 || consumed != len`, `&0x800000` post-match latch: each
+  arm is reproduced in `tcp_sniff.rs` (section "keep-alive pipeline",
+  `pipeline` recomputed at each 2→1 type transition as `flags & 0x800`).
+- `parseHTTPConnectRequest` → `routingRuleOfUserAgent:host:` →
+  `maybeVpnWithHost:` → `asyncMatchRuleWithResult:` (`-_DLWTcpStream_
+  parseHTTPConnectRequest_.100181c70.c`); CONNECT dial + usage page +
+  503 + `0x80000` flag already modelled in `tunnel.rs`.
+- `maybeVpnWithHost:name:` (`-_DLWRuleResult_maybeVpnWithHost_name__
+  .1001bf0e0.c`) — **chain-first gap found and fixed**: the binary's
+  `result` arm recurses into the chained inner result and leaves the
+  wrapper untouched; `isDirect`/`isVpn`/`isReject`/`isQUICBlocked`
+  (files `…_isVpn_.1001bdf64.c`, `…_isDirect_.1001bdda0.c`,
+  `…_isReject_.1001be01c.c`, `…_isQUICBlocked_.1001bdee0.c`) all answer
+  `result` first — only `isTailscale` had the recursion. Now:
+  `is_direct`/`is_reject`/`is_vpn`/`vpn_pending` recurse;
+  `is_quic_blocked` checks own flag first then the chain (binary order);
+  `settle`/`settle_server_with_group` settle the chain tail; new
+  `Decision::effective()` feeds the `serverWithName:` name in
+  `bind`/`settle_decision` (tunnel/udp_entry/inbound). `isRejectDrop`/
+  `isRejectNoDrop`/`isFinal`/`needsResolve`/`isIpRule`/`isRoutingRule`/
+  `isUrlRule`/`order` verified flag/value-only — no chain read.
+- `DLWTcpTunnel inputPacket:` lwIP feed and `stopTunnelWithReason:`
+  (NEProvider widget/toast glue) are platform surfaces; smoltcp accept /
+  `wintun` shutdown are the Windows equivalents.
+- Tests: `rules::` **77 passed, 0 failed** (exit 0) incl. new
+  `chained_result_answers_the_family_accessors` +
+  `a_chained_decision_settles_its_inner_result`; prior sweep run
+  `udp:: udp_entry:: rules:: config::` — **174 passed, 0 failed**.
+
 ## A99: `DLWUdpTunnel setupOptions`/`handlePacket:` allow-ports sweep
 
 `setupOptions` reads six app-group keys: `UDPSocketRelayEnabled`,

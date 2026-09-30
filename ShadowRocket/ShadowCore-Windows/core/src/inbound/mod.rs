@@ -460,7 +460,11 @@ fn bind(consult: &Consult, d: &mut crate::rules::Decision, host: Option<&str>) {
     match &consult.dispatch {
         Some(dispatch) => {
             let bound = if d.vpn_pending() {
-                dispatch.bound(d.name.as_deref().unwrap_or("PROXY"), host, rules)
+                dispatch.bound(
+                    d.effective().name.as_deref().unwrap_or("PROXY"),
+                    host,
+                    rules,
+                )
             } else {
                 None
             };
@@ -468,6 +472,7 @@ fn bind(consult: &Consult, d: &mut crate::rules::Decision, host: Option<&str>) {
         }
         None => {
             let bound = d
+                .effective()
                 .name
                 .as_deref()
                 .map_or(true, |n| n.eq_ignore_ascii_case("PROXY"));
