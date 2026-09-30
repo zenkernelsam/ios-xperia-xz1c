@@ -2144,3 +2144,7 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
     no-disguise padding slot is a micro-gap (per-record pad distribution).
 - Tests: trojan 17/17 (3 new: overlay round-trip decrypt, no-separator
   passthrough, `;` split + bad-method refuse), vmess 38/38, fmt clean.
+- Full suite at c5fb0a98: 1475 passed / 2 flaky-load failures
+  (`tls::shutdown_write_queues_close_notify_once`, `xhttp3::
+  live_stream_one_single_stream` — both pass in isolation, exit 0;
+  neither file touched by this diff — vmess/ss/trojan only).
