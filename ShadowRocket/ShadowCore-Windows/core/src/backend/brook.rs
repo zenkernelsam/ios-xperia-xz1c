@@ -109,6 +109,7 @@ impl Brook {
             // record is accepted.
             read_cap: u16::MAX as usize,
             subkey: Subkey::Brook,
+            s2022: None,
         }
     }
 
@@ -695,6 +696,7 @@ mod tests {
                 cap: CHUNK,
                 read_cap: u16::MAX as usize,
                 subkey: Subkey::Brook,
+                s2022: None,
             },
         )
         .unwrap();

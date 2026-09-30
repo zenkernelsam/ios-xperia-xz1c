@@ -21,11 +21,12 @@ use crate::tls;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How much one read may pull off the socket.
 const READ_CHUNK: usize = 16 * 1024;
 
-/// Which HKDF recipe derives the per-connection subkey — the two label/hash
+/// Which HKDF recipe derives the per-connection subkey — the label/hash
 /// pairs `sub_10010FBF0` picks between on its settings mode byte.
 #[derive(Clone, Copy)]
 pub(crate) enum Subkey {
@@ -34,6 +35,10 @@ pub(crate) enum Subkey {
     Ss,
     /// HKDF-SHA256, info `brook` — Brook's mode-8 branch.
     Brook,
+    /// BLAKE3 `derive_key("shadowsocks 2022 session subkey")` — `+115`'s
+    /// arm; the key is `Params.master` unless `Params.s2022` carries a
+    /// user psk (`+116`).
+    Ss2022,
 }
 
 /// Key-derivation and framing knobs the two directions of one stream share.
@@ -41,7 +46,7 @@ pub(crate) enum Subkey {
 /// parameters without touching the machinery.
 pub(crate) struct Params {
     /// Key input to the HKDF — EVP_BytesToKey(password) for SS, the raw
-    /// password for Brook.
+    /// password for Brook, the base64-decoded psk for 2022.
     pub master: Vec<u8>,
     pub method: String,
     /// Cipher key length — also the subkey length.
@@ -56,6 +61,10 @@ pub(crate) struct Params {
     /// authenticated u16 length for Brook.
     pub read_cap: usize,
     pub subkey: Subkey,
+    /// `sub_10017AC88`'s `+115` key state — `Some` for the three
+    /// `2022-blake3-*` methods: user psk (`+116`) and EIH seed (`+117`).
+    /// The write preamble and the read-side response header hang off it.
+    pub s2022: Option<Arc<cipher::ss2022::Keys>>,
 }
 
 impl Params {
@@ -64,6 +73,14 @@ impl Params {
         match self.subkey {
             Subkey::Ss => ss::subkey(&self.master, salt, self.key_len),
             Subkey::Brook => ss::subkey_sha256(&self.master, salt, b"brook", self.key_len),
+            Subkey::Ss2022 => Ok(cipher::ss2022::session_subkey(
+                self.s2022
+                    .as_ref()
+                    .and_then(|k| k.user_psk.as_deref())
+                    .unwrap_or(&self.master),
+                salt,
+                self.key_len,
+            )),
         }
     }
 }
@@ -73,6 +90,10 @@ impl Params {
 struct WriteSide {
     sealer: ss::Sealer,
     salt_sent: bool,
+    /// `sub_100110228`'s `+115` first-write preamble: `+116`'s EID block
+    /// and the sealed `[0‖time‖padlen‖+117:seed]` header. Emitted right
+    /// after the salt, before the first length-framed record.
+    preamble: Option<Vec<u8>>,
     out: Vec<u8>,
     out_off: usize,
     /// Set once the zero-length eof record has been sealed into `out`, so a
@@ -92,6 +113,10 @@ struct ReadSide {
     /// Set once a length record is decoded, so a payload split across reads is
     /// reassembled instead of a second length record being expected.
     awaiting: Option<usize>,
+    /// `sub_100110978`'s `+115` arm: the first record after the peer salt
+    /// is a `key_len + 11`-plaintext response header whose `pt[25..27]`
+    /// carries the first chunk's length.
+    s2022_head: bool,
     /// Decrypted bytes not yet handed to the caller.
     plain: Vec<u8>,
     off: usize,
@@ -125,6 +150,7 @@ impl SsStream {
                 cap: ss::MAX_CHUNK,
                 read_cap: ss::MAX_CHUNK,
                 subkey: Subkey::Ss,
+                s2022: None,
             },
         )
     }
@@ -149,17 +175,25 @@ impl SsStream {
         let mut salt = vec![0u8; params.salt_len];
         getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
         let subkey = params.subkey(&salt).map_err(invalid)?;
-        let sealer = ss::Sealer::with_cap(
+        let mut sealer = ss::Sealer::with_cap(
             Dispatch::by_name(&params.method, &subkey).map_err(invalid)?,
             salt,
             params.cap,
         );
+        let preamble = match &params.s2022 {
+            Some(keys) => Some(
+                cipher::ss2022::write_preamble(&mut sealer, keys, unix_secs()).map_err(invalid)?,
+            ),
+            None => None,
+        };
+        let s2022_head = params.s2022.is_some();
 
         Ok(SsStream {
             tcp,
             w: Arc::new(Mutex::new(WriteSide {
                 sealer,
                 salt_sent: false,
+                preamble,
                 out: Vec::new(),
                 out_off: 0,
                 eof_sent: false,
@@ -170,6 +204,7 @@ impl SsStream {
                 wire: Vec::new(),
                 wire_off: 0,
                 awaiting: None,
+                s2022_head,
                 plain: Vec::new(),
                 off: 0,
             })),
@@ -197,6 +232,9 @@ impl SsStream {
         if !w.salt_sent {
             let salt = w.sealer.salt().to_vec();
             w.out.extend_from_slice(&salt);
+            if let Some(preamble) = w.preamble.take() {
+                w.out.extend_from_slice(&preamble);
+            }
             w.salt_sent = true;
         }
         if data.is_empty() {
@@ -261,6 +299,10 @@ struct Shadowsocks {
     master: Vec<u8>,
     method: String,
     key_len: usize,
+    /// `sub_10017AC88`'s `+115` key state for the `2022-blake3-*` methods —
+    /// the base64-decoded key pair and the `#BLACKSTONE` EIH seed. `master`
+    /// holds the psk itself then, not `EVP_BytesToKey` material.
+    s2022: Option<Arc<cipher::ss2022::Keys>>,
     /// `plugin=kcptun`'s `DLWMuxSessionGroup` — pooled `DLWKcpSession`s the
     /// `sessionForConnection:` pick reuses (`isFull` = >7 live streams).
     kcp_sessions: Mutex<Vec<Arc<super::kcptun::Session>>>,
@@ -296,12 +338,27 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             ))
         }
     }
+    // `sub_10017AC88`'s ctor split: the `2022-blake3-*` names parse
+    // `b64(psk)[:b64(userPsk)](#BLACKSTONE)?` (`sub_10017B08C`) and key the
+    // record layer with BLAKE3 subkeys; every other method keeps
+    // `EVP_BytesToKey(password)`.
+    let s2022 = cipher::ss2022::is_2022(&method)
+        .then(|| {
+            cipher::ss2022::parse_password(&srv.password, key_len, &method)
+                .map(Arc::new)
+        })
+        .transpose()?;
+    let master = match &s2022 {
+        Some(keys) => keys.psk.clone(),
+        None => ss::evp_bytes_to_key(srv.password.as_bytes(), key_len),
+    };
     // PacketTunnel validates TLS against public roots; `cert` is client-auth, not a gate.
     Ok(Box::new(Shadowsocks {
         srv: srv.clone(),
-        master: ss::evp_bytes_to_key(srv.password.as_bytes(), key_len),
+        master,
         method,
         key_len,
+        s2022,
         kcp_sessions: Mutex::new(Vec::new()),
         cloak_sessions: Mutex::new(Vec::new()),
         gost_sessions: Mutex::new(Vec::new()),
@@ -310,6 +367,14 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
 
 fn invalid(e: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
+}
+
+/// The `time(0)` the 2022 request header and UDP stamp carry — whole seconds.
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl Shadowsocks {
@@ -322,7 +387,12 @@ impl Shadowsocks {
             salt_len: self.key_len,
             cap: ss::MAX_CHUNK,
             read_cap: ss::MAX_CHUNK,
-            subkey: Subkey::Ss,
+            subkey: if self.s2022.is_some() {
+                Subkey::Ss2022
+            } else {
+                Subkey::Ss
+            },
+            s2022: self.s2022.clone(),
         }
     }
 
@@ -668,9 +738,37 @@ pub(crate) struct SsUdpLayer {
 
 /// `+[DLWRelay relayWithServer:]`'s Shadowsocks arm.
 pub(crate) fn udp_layer(srv: &Server) -> Option<Box<dyn super::UdpRelay>> {
+    if cipher::ss2022::is_2022(&srv.method) {
+        let key_len = cipher::key_len_for(&srv.method)?;
+        let keys = cipher::ss2022::parse_password(&srv.password, key_len, &srv.method).ok()?;
+        let mut salt8 = [0u8; 8];
+        getrandom::fill(&mut salt8).ok()?;
+        let sess = cipher::ss2022::UdpSession::new(&srv.method, &keys, key_len, salt8).ok()?;
+        return Some(Box::new(Ss2022UdpLayer { sess }));
+    }
     let enc = crate::ssr::cipher::Encryptor::new(&srv.method, srv.password.as_bytes()).ok()?;
     let dec = crate::ssr::cipher::Decryptor::new(&srv.method, srv.password.as_bytes()).ok()?;
     Some(Box::new(SsUdpLayer { enc, dec }))
+}
+
+/// `crypto+25` for the `+115` methods — `sub_10010F918`'s ECB-masked,
+/// counter-stamped datagrams instead of the classic `salt‖sealed` shape.
+struct Ss2022UdpLayer {
+    sess: cipher::ss2022::UdpSession,
+}
+
+impl super::UdpRelay for Ss2022UdpLayer {
+    fn encrypt(&mut self, data: &[u8], host: &str, port: u16) -> io::Result<Vec<u8>> {
+        let mut pkt = encode_addr_parts(host, port).map_err(invalid)?;
+        pkt.extend_from_slice(data);
+        self.sess.seal(&pkt, unix_secs()).map_err(invalid)
+    }
+
+    fn decrypt(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        let plain = self.sess.open(data).ok()??;
+        let hl = addr_block_len(&plain)?;
+        (plain.len() >= hl).then(|| plain[hl..].to_vec())
+    }
 }
 
 /// `-[DLWRelay readAddressWithBuffer:host:port:]` — the wire size of a
@@ -952,6 +1050,38 @@ fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
     }
     let opener = r.opener.as_mut().expect("opener just built");
 
+    if r.s2022_head {
+        // `sub_100110978`'s `+115` arm: one non-length-framed record of
+        // `key_len + 11` plaintext carries the response header; its
+        // `pt[25..27]` is the first chunk's declared length.
+        let span = r.params.key_len + 11 + opener.length_record_len() - 2;
+        if r.wire.len() - r.wire_off < span {
+            compact(r);
+            return Ok(None);
+        }
+        let mut head_rec = vec![0u8; span];
+        head_rec.copy_from_slice(&r.wire[r.wire_off..r.wire_off + span]);
+        r.wire_off += span;
+        let pt = opener
+            .open_raw(&head_rec)?
+            .ok_or_else(|| "2022 response header failed authentication".to_string())?;
+        let n = cipher::ss2022::response_head(&pt, r.params.key_len)? as usize;
+        r.s2022_head = false;
+        if n == 0 {
+            // A zero first length falls through to the next length record —
+            // `while (a1+168)` skipping straight to the framed read.
+            compact(r);
+            return Ok(None);
+        }
+        if n > r.params.read_cap {
+            return Err(format!(
+                "record of {n} bytes exceeds the {}-byte chunk limit",
+                r.params.read_cap
+            ));
+        }
+        r.awaiting = Some(n);
+    }
+
     let n = match r.awaiting {
         Some(n) => n,
         None => {
@@ -1077,6 +1207,9 @@ impl Write for SsStream {
         if !w.salt_sent {
             let salt = w.sealer.salt().to_vec();
             w.out.extend_from_slice(&salt);
+            if let Some(preamble) = w.preamble.take() {
+                w.out.extend_from_slice(&preamble);
+            }
             w.salt_sent = true;
         }
         let n = buf.len().min(w.sealer.cap());
@@ -1173,16 +1306,24 @@ impl RecordStream {
         let mut salt = vec![0u8; params.salt_len];
         getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
         let subkey = params.subkey(&salt).map_err(invalid)?;
-        let sealer = ss::Sealer::with_cap(
+        let mut sealer = ss::Sealer::with_cap(
             Dispatch::by_name(&params.method, &subkey).map_err(invalid)?,
             salt,
             params.cap,
         );
+        let preamble = match &params.s2022 {
+            Some(keys) => Some(
+                cipher::ss2022::write_preamble(&mut sealer, keys, unix_secs()).map_err(invalid)?,
+            ),
+            None => None,
+        };
+        let s2022_head = params.s2022.is_some();
         Ok(RecordStream {
             io: Arc::new(Mutex::new(io)),
             w: Arc::new(Mutex::new(WriteSide {
                 sealer,
                 salt_sent: false,
+                preamble,
                 out: Vec::new(),
                 out_off: 0,
                 eof_sent: false,
@@ -1193,6 +1334,7 @@ impl RecordStream {
                 wire: Vec::new(),
                 wire_off: 0,
                 awaiting: None,
+                s2022_head,
                 plain: Vec::new(),
                 off: 0,
             })),
@@ -1214,6 +1356,9 @@ impl RecordStream {
         if !w.salt_sent {
             let salt = w.sealer.salt().to_vec();
             w.out.extend_from_slice(&salt);
+            if let Some(preamble) = w.preamble.take() {
+                w.out.extend_from_slice(&preamble);
+            }
             w.salt_sent = true;
         }
         if data.is_empty() {
@@ -1376,6 +1521,9 @@ impl Write for RecordStream {
         if !w.salt_sent {
             let salt = w.sealer.salt().to_vec();
             w.out.extend_from_slice(&salt);
+            if let Some(preamble) = w.preamble.take() {
+                w.out.extend_from_slice(&preamble);
+            }
             w.salt_sent = true;
         }
         let n = buf.len().min(w.sealer.cap());
@@ -1551,11 +1699,13 @@ mod tests {
                 cap: ss::MAX_CHUNK,
                 read_cap: ss::MAX_CHUNK,
                 subkey: Subkey::Ss,
+                s2022: None,
             },
             opener: None,
             wire: Vec::new(),
             wire_off: 0,
             awaiting: None,
+            s2022_head: false,
             plain: Vec::new(),
             off: 0,
         };
@@ -1599,6 +1749,7 @@ mod tests {
                     salt.to_vec(),
                 ),
                 salt_sent: false,
+                preamble: None,
                 out: Vec::new(),
                 out_off: 0,
                 eof_sent: false,
@@ -1612,11 +1763,13 @@ mod tests {
                     cap: ss::MAX_CHUNK,
                     read_cap: ss::MAX_CHUNK,
                     subkey: Subkey::Ss,
+                    s2022: None,
                 },
                 opener: None,
                 wire: Vec::new(),
                 wire_off: 0,
                 awaiting: None,
+                s2022_head: false,
                 plain: Vec::new(),
                 off: 0,
             })),

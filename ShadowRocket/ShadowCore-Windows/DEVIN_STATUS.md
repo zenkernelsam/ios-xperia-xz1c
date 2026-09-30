@@ -978,3 +978,34 @@ TrustTunnel DNS-resolution needs a reachable resolver at connect time.
   time-exceeded matches `refuse`+`icmp::reject`.
 - `supportsUdp`/`supportsUdpOnly`/`supportsFinalRelay`/`supportsRelay`
   re-diffed against the binary tables — all verbatim.
+
+## SIP022 / shadowsocks-2022 session crypto — decoded + ported (TCP+UDP)
+- Evidence: `sub_10017AC88` ctor flags (`+115` 2022, `+116` dual-key,
+  `+117` `#BLACKSTONE` EIH), `sub_10017B08C` `b64(psk)[:b64(userPsk)]`
+  key parse (method 35 ignores the user part; EIH seed = `MD5(b64-str)`),
+  `sub_10010FBF0` `+115` arm BLAKE3 `derive_key("shadowsocks 2022
+  session subkey", key‖salt)` (+116 keys by userPsk),
+  `sub_1001100FC` EID = `AES-ECB(derive("…identity subkey"),
+  blake3(userPsk)[..16])`, `sub_100110228`/`sub_10010F918` write arms,
+  `sub_100110978`/`sub_100110608` read arms, `sub_10017B380` UDP ctor
+  (8B salt, ECB mask keyed psk-enc/upsk-dec for +116; method 35 =
+  keyed-BLAKE3 XOF: salt=xof[0..8], pad=xof[8+24n..+24]).
+- Port (`core/src/cipher.rs::ss2022`): `parse_password`,
+  `session_subkey`/`identity_subkey`, `ecb_block` (AES-128/192/256),
+  `eid_tcp`, `request_head` `[0|time8|padlen16|seed16?]`,
+  `response_head` (pt=key_len+11, chunk-len @25), `write_preamble`
+  (EID ‖ seal(hdr)), `UdpSession` (ECB-masked `salt8‖ctr8` + AEAD
+  iv=blk0[4..16]; chacha = 24B XOF prefix; response `[1|time|echo8|
+  padlen|pad|payload]`, chacha +16B pt prefix).
+- Wiring (`core/src/backend/ss.rs`): `Subkey::Ss2022`, `Params.s2022`,
+  `WriteSide.preamble` emitted after salt at all 4 emit sites,
+  `ReadSide.s2022_head` response-header arm in `try_decode`,
+  `Ss::new` b64-psk parse (master = decoded psk, not EVP),
+  `udp_layer` → `Ss2022UdpLayer`. `SsStream::open`/`open_with` and
+  Brook/Snell params get `s2022: None` (they cannot be 2022).
+- Tests: 9 new (`cargo test s2022` = 9/9): b64 pair/#BLACKSTONE parse,
+  blake3 subkey context, FIPS-197 AES-128-ECB KAT, request-head layout,
+  UDP AES datagram → manual server-open → response → client-open
+  roundtrip (incl. +117 seed + +116 EID), chacha XOF prefix.
+  `cargo test -- backend:: cipher::` = 476 pass / 0 fail / 135 ignored
+  (exit 0); `backend::ss` = 37 pass / 0 fail.

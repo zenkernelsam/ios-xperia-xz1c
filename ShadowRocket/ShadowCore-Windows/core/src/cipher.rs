@@ -1188,6 +1188,13 @@ pub mod ss {
             Ok(out)
         }
 
+        /// SIP022's non-length-framed first record (`sub_100110228`'s
+        /// request header): one bare AEAD seal, nonce-advancing like any
+        /// other record but with no `enc(len)` half preceding it.
+        pub fn seal_raw(&mut self, pt: &[u8]) -> Result<Vec<u8>, String> {
+            self.dispatch.seal(pt)
+        }
+
         /// Same, appending to a buffer the caller reuses.
         ///
         /// Both halves are sealed in place in `out`, so a steady stream of
@@ -1332,6 +1339,463 @@ pub mod ss {
                 }
                 None => Ok(false),
             }
+        }
+
+        /// SIP022's non-length-framed record: a single AEAD open, no leading
+        /// length block — the opener half of `sub_100110978`'s response
+        /// preamble, which the caller bounds itself.
+        pub fn open_raw(&mut self, record: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            self.dispatch.open(record)
+        }
+    }
+}
+
+/// SIP022 / shadowsocks-2022 session crypto — the `sub_10017AC88` `+115`
+/// arm of the cipher ctor, `unk_10055F6C0`'s "chunked 2022" method set.
+///
+/// What the binary does differently from classic SS:
+///
+/// * `sub_10017B08C` parses the password as `b64(psk)[:b64(userPsk)]` —
+///   the key is the decoded material itself, not `EVP_BytesToKey`. The
+///   user part sets `+116`; `#BLACKSTONE` marks `+117` (EIH) and is only
+///   honoured together with a user key, whose 16-byte seed is
+///   `MD5(userPsk-b64-string)`. Method 35 ignores the user part.
+/// * `sub_10010FBF0`'s `+115` arm derives the session subkey with BLAKE3:
+///   `derive_key("shadowsocks 2022 session subkey", key ‖ salt)` where the
+///   key is the user psk when `+116`, the psk otherwise.
+/// * TCP write (`sub_100110228`): `[salt][+116: EID16][AEAD{0‖time8‖
+///   padlen16‖+117:seed16}][AEAD{chunk}…]` — the header is one
+///   non-length-framed record; chunks are the classic `[enc(len16)]
+///   [enc(payload)]` pair. `EID = AES-ECB(identity-subkey, blake3(userPsk)
+///   [..16])` with `identity-subkey = derive_key("shadowsocks 2022
+///   identity subkey", psk ‖ salt)` (`sub_1001100FC`).
+/// * TCP read (`sub_100110978`): after the peer salt the first record is
+///   a response header of `key_len + 11` plaintext bytes; the first
+///   chunk's length sits at `pt[25..27]` (`pt[33..35]` for method 35,
+///   whose plaintext carries a 16-byte prefix), then classic chunks.
+/// * UDP (`sub_10010F918`/`sub_100110608`): a per-session 8-byte salt;
+///   the datagram is `ECB(salt8 ‖ counter8) [‖ +116:EID16] ‖
+///   AEAD{0‖time8‖padlen16‖+117:seed16‖payload}` where the AEAD IV is
+///   plaintext block0 `[4..16]` and the ECB mask key is the raw psk —
+///   `sub_100294E80`/`sub_100294EB4` on the `sub_10017B380` ctx, keyed
+///   by psk for the encrypt direction and by the user psk for decrypt
+///   when `+116`. The response carries `1‖time8‖echo8‖padlen16‖pad‖
+///   payload` (35 for method 35's 16-byte plaintext prefix).
+/// * Method 35 UDP replaces the ECB mask with a 24-byte keyed-BLAKE3 XOF
+///   block (`sub_10017B380`): `hasher_keyed(psk)`, session salt =
+///   `xof[0..8]`, packet pad `n` = `xof[8+24n .. 8+24n+24]`.
+pub mod ss2022 {
+    use super::Dispatch;
+    use aes04::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
+    use md5::{Digest, Md5};
+
+    /// `sub_1000EAC88`'s 2022 aliases → the stored base method the ctor
+    /// remaps to (21→20, 22→18, 36→35).
+    pub fn base_name(method: &str) -> Option<&'static str> {
+        match method.to_ascii_lowercase().as_str() {
+            "2022-blake3-aes-128-gcm" => Some("aes-128-gcm"),
+            "2022-blake3-aes-256-gcm" => Some("aes-256-gcm"),
+            "2022-blake3-chacha20-poly1305" => Some("chacha20-ietf-poly1305"),
+            _ => None,
+        }
+    }
+
+    /// `sub_1000EAD0C`'s table answer for the chunked-2022 classes: the
+    /// UDP masked-prefix length — 24 for method 35, 16 for the AES arms.
+    pub fn udp_prefix_len(method: &str) -> Option<usize> {
+        match base_name(method)? {
+            "chacha20-ietf-poly1305" => Some(24),
+            _ => Some(16),
+        }
+    }
+
+    /// Is the method one of the three `+115` names.
+    pub fn is_2022(method: &str) -> bool {
+        base_name(method).is_some()
+    }
+
+    /// `sub_10017AC88`'s `+115` key state.
+    pub struct Keys {
+        /// `cipher+32` — the base64-decoded psk.
+        pub psk: Vec<u8>,
+        /// `cipher+32+key_len` — `+116`'s second key, absent for method 35.
+        pub user_psk: Option<Vec<u8>>,
+        /// `cipher+118` — `+117`'s 16-byte EIH seed, `MD5(userPsk-b64)`.
+        pub eih_seed: Option<[u8; 16]>,
+    }
+
+    /// `sub_10017B08C` — split `b64[:b64]`, decode both parts in the strict
+    /// ORIGINAL alphabet, and derive the `#BLACKSTONE` seed. `key_len` is
+    /// the method's key size; both decoded parts must match it exactly
+    /// (the binary copies `cipher+24` bytes unconditionally).
+    pub fn parse_password(password: &str, key_len: usize, method: &str) -> Result<Keys, String> {
+        let base = base_name(method)
+            .ok_or_else(|| format!("{method:?} is not a shadowsocks-2022 method"))?;
+        let (pw, eih) = match password.find("#BLACKSTONE") {
+            Some(at) => (&password[..at], true),
+            None => (password, false),
+        };
+        let (psk_b64, user_b64) = match pw.find(':') {
+            Some(at) => (&pw[..at], Some(&pw[at + 1..])),
+            None => (pw, None),
+        };
+        let psk = crate::ssr::base64_decode(psk_b64)
+            .filter(|k| k.len() == key_len)
+            .ok_or_else(|| format!("2022 psk must be {key_len} base64-decoded bytes"))?;
+        // `*a1+112 != 35` — the chacha arm never takes a user key.
+        let (user_psk, eih_seed) = if base == "chacha20-ietf-poly1305" {
+            (None, None)
+        } else {
+            match user_b64 {
+                Some(u) => {
+                    let key = crate::ssr::base64_decode(u)
+                        .filter(|k| k.len() == key_len)
+                        .ok_or_else(|| {
+                            format!("2022 user psk must be {key_len} base64-decoded bytes")
+                        })?;
+                    // `a1+117` inside the `+116` arm only: the seed is the
+                    // MD5 of the base64 *string*, not the decoded key.
+                    let seed = eih.then(|| {
+                        let h = Md5::digest(u.as_bytes());
+                        let mut s = [0u8; 16];
+                        s.copy_from_slice(&h);
+                        s
+                    });
+                    (Some(key), seed)
+                }
+                None => (None, None),
+            }
+        };
+        Ok(Keys {
+            psk,
+            user_psk,
+            eih_seed,
+        })
+    }
+
+    /// BLAKE3 `derive_key` streaming to an arbitrary length — the
+    /// `sub_10010FBF0` `+115` arm's `init_derive_key → update(psk) →
+    /// update(salt) → finalize_xof`.
+    fn blake3_derive(context: &str, key: &[u8], salt: &[u8], out_len: usize) -> Vec<u8> {
+        let mut h = blake3::Hasher::new_derive_key(context);
+        h.update(key);
+        h.update(salt);
+        let mut out = vec![0u8; out_len];
+        h.finalize_xof().fill(&mut out);
+        out
+    }
+
+    /// The per-session record key, BLAKE3-derived. `key` is the user psk
+    /// under `+116`, the psk otherwise — `sub_10010FBF0` reads
+    /// `cipher+32(+key_len)`.
+    pub fn session_subkey(key: &[u8], salt: &[u8], key_len: usize) -> Vec<u8> {
+        blake3_derive("shadowsocks 2022 session subkey", key, salt, key_len)
+    }
+
+    /// `sub_1001100FC`'s EID key.
+    pub fn identity_subkey(psk: &[u8], salt: &[u8], key_len: usize) -> Vec<u8> {
+        blake3_derive("shadowsocks 2022 identity subkey", psk, salt, key_len)
+    }
+
+    /// `blake3(userPsk)[..16]` — the identity hash both EID flavours mask.
+    pub fn user_hash(user_psk: &[u8]) -> [u8; 16] {
+        let h = blake3::hash(user_psk);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&h.as_bytes()[..16]);
+        out
+    }
+
+    /// One AES-ECB block — `sub_100294E80`/`sub_100294EB4`, the cipher's
+    /// own key size selecting AES-128/192/256.
+    pub fn ecb_block(key: &[u8], block: &mut [u8; 16], decrypt: bool) -> Result<(), String> {
+        macro_rules! ecb {
+            ($ty:ty) => {{
+                let c = <$ty>::new(GenericArray::from_slice(key));
+                if decrypt {
+                    c.decrypt_block(GenericArray::from_mut_slice(block));
+                } else {
+                    c.encrypt_block(GenericArray::from_mut_slice(block));
+                }
+            }};
+        }
+        match key.len() {
+            16 => ecb!(aes04::Aes128),
+            24 => ecb!(aes04::Aes192),
+            32 => ecb!(aes04::Aes256),
+            n => return Err(format!("AES-ECB key of {n} bytes is not 16/24/32")),
+        }
+        Ok(())
+    }
+
+    /// `sub_1001100FC` — TCP `+116`'s 16-byte identity block:
+    /// `AES-ECB(identity-subkey, blake3(userPsk)[..16])`.
+    pub fn eid_tcp(identity_key: &[u8], user_psk: &[u8]) -> Result<[u8; 16], String> {
+        let mut block = user_hash(user_psk);
+        ecb_block(identity_key, &mut block, false)?;
+        Ok(block)
+    }
+
+    /// The TCP write header's plaintext — `sub_100110228`'s `+115` arm:
+    /// `[0][u64be time][u16be padlen=0][+117: seed16]`, 11 or 27 bytes.
+    pub fn request_head(eih_seed: Option<&[u8; 16]>, unix_time: u64) -> Vec<u8> {
+        let mut head = Vec::with_capacity(27);
+        head.push(0);
+        head.extend_from_slice(&unix_time.to_be_bytes());
+        head.extend_from_slice(&0u16.to_be_bytes());
+        if let Some(seed) = eih_seed {
+            head.extend_from_slice(seed);
+        }
+        head
+    }
+
+    /// `sub_100110978`'s response-header read: after one record of
+    /// `key_len + 11` plaintext, the sequential field reads put the first
+    /// chunk's length at `pt[25..27]` (`1‖time8‖x16‖len16‖x16` for the
+    /// 32-byte methods, `1‖time8‖x16‖len16` for aes-128).
+    pub fn response_head(pt: &[u8], key_len: usize) -> Result<u16, String> {
+        if pt.len() != key_len + 11 {
+            return Err(format!(
+                "2022 response header is {} bytes, expected {}",
+                pt.len(),
+                key_len + 11
+            ));
+        }
+        Ok(u16::from_be_bytes([pt[25], pt[26]]))
+    }
+
+    /// The whole first-write preamble after the salt: `+116`'s EID block
+    /// then the sealed request header. Returns `EID ‖ seal(head)` — the
+    /// caller emits the salt first, then this, then length-framed chunks.
+    pub fn write_preamble(
+        sealer: &mut super::ss::Sealer,
+        keys: &Keys,
+        unix_time: u64,
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        if let Some(user) = &keys.user_psk {
+            let ikey = identity_subkey(&keys.psk, sealer.salt(), ikey_len(keys));
+            out.extend_from_slice(&eid_tcp(&ikey, user)?);
+        }
+        out.extend_from_slice(
+            &sealer
+                .seal_raw(&request_head(keys.eih_seed.as_ref(), unix_time))?,
+        );
+        Ok(out)
+    }
+
+    /// The EID AES key size: the method key length (`sub_1001100FC` uses
+    /// the identity subkey at full length).
+    fn ikey_len(keys: &Keys) -> usize {
+        keys.psk.len()
+    }
+
+    /// UDP session — `sub_10017B380` + `sub_10010F918`'s write half and
+    /// `sub_100110608`'s read half, both directions.
+    pub struct UdpSession {
+        /// Raw psk — the ECB mask key (enc dir always; dec too unless +116).
+        psk: Vec<u8>,
+        /// The subkey source — user psk under `+116`.
+        subkey_key: Vec<u8>,
+        user_psk: Option<Vec<u8>>,
+        eih_seed: Option<[u8; 16]>,
+        key_len: usize,
+        base: &'static str,
+        chacha: bool,
+        /// Session salt — 8 random bytes for AES; for method 35 the
+        /// deterministic `xof(keyed(psk))[0..8]`.
+        salt8: [u8; 8],
+        counter: u64,
+        /// Method 35's keyed XOF, drawn 24 bytes per packet from offset 8.
+        chacha_xof: Option<blake3::Hasher>,
+        /// `None` until the first response arrives: the decrypt direction
+        /// is keyed by the peer's own salt8 like TCP's opener, and the
+        /// stored salt is what `memcmp(a1+32, v6, 8)` re-derives on.
+        dec_dispatch: Option<Dispatch>,
+        dec_salt: [u8; 8],
+        dec_salt_set: bool,
+    }
+
+    impl UdpSession {
+        /// `sub_10017B380`: salt8, the counter, the key split, and method
+        /// 35's keyed-BLAKE3 state. `salt8` is caller-supplied randomness.
+        pub fn new(
+            method: &str,
+            keys: &Keys,
+            key_len: usize,
+            mut salt8: [u8; 8],
+        ) -> Result<UdpSession, String> {
+            let base = base_name(method)
+                .ok_or_else(|| format!("{method:?} is not a shadowsocks-2022 method"))?;
+            let chacha = base == "chacha20-ietf-poly1305";
+            let chacha_xof = if chacha {
+                let mut psk32 = [0u8; 32];
+                psk32.copy_from_slice(&keys.psk[..32.min(keys.psk.len())]);
+                let h = blake3::Hasher::new_keyed(&psk32);
+                let mut r = h.finalize_xof();
+                r.set_position(0);
+                r.fill(&mut salt8);
+                Some(h)
+            } else {
+                None
+            };
+            Ok(UdpSession {
+                subkey_key: keys
+                    .user_psk
+                    .clone()
+                    .unwrap_or_else(|| keys.psk.clone()),
+                psk: keys.psk.clone(),
+                user_psk: keys.user_psk.clone(),
+                eih_seed: keys.eih_seed,
+                key_len,
+                base,
+                chacha,
+                salt8,
+                counter: 0,
+                chacha_xof,
+                dec_dispatch: None,
+                dec_salt: [0u8; 8],
+                dec_salt_set: false,
+            })
+        }
+
+        /// `sub_10010F918` — seal `pt` (the caller's `addr‖payload`) into
+        /// one datagram.
+        pub fn seal(&mut self, pt: &[u8], unix_time: u64) -> Result<Vec<u8>, String> {
+            let mut head = request_head(self.eih_seed.as_ref(), unix_time);
+            head.extend_from_slice(pt);
+            if self.chacha {
+                return self.seal_chacha(&head);
+            }
+            // block0 = salt8 ‖ counter8 — the counter is the session's,
+            // advanced little-endian per `sub_10010E994`.
+            let mut block0 = [0u8; 16];
+            block0[..8].copy_from_slice(&self.salt8);
+            block0[8..].copy_from_slice(&self.counter.to_le_bytes());
+            self.counter = self.counter.wrapping_add(1);
+            let iv = block0[4..16].to_vec();
+            let mut out = Vec::with_capacity(16 + 16 + head.len() + 16);
+            out.extend_from_slice(&block0);
+            if let Some(user) = &self.user_psk {
+                // `sub_10010F80C`: hash ⊕ first-16 material, AES under the
+                // session key — here block0 is still plaintext.
+                let mut eid = user_hash(user);
+                for (b, m) in eid.iter_mut().zip(block0.iter()) {
+                    *b ^= m;
+                }
+                ecb_block(&self.psk, &mut eid, false)?;
+                out.extend_from_slice(&eid);
+            }
+            let mut d = Dispatch::by_name(self.base, &self.enc_subkey())?;
+            d.set_iv(&iv)?;
+            out.extend_from_slice(&d.seal(&head)?);
+            // The mask goes on last: `sub_100294E80(dst, dst, enc_ctx)`.
+            let mut mask = [0u8; 16];
+            mask.copy_from_slice(&out[..16]);
+            ecb_block(&self.psk, &mut mask, false)?;
+            out[..16].copy_from_slice(&mask);
+            Ok(out)
+        }
+
+        /// `sub_100110608` — open one datagram, returning the payload
+        /// (the `addr‖data` block the caller strips itself), or `None`
+        /// for a bad tag — the binary's drop.
+        pub fn open(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            if self.chacha {
+                return self.open_chacha(packet);
+            }
+            let tag = 16;
+            if packet.len() < 16 + tag {
+                return Ok(None);
+            }
+            let mut block0 = [0u8; 16];
+            block0.copy_from_slice(&packet[..16]);
+            // `sub_100294EB4` on the dec ctx — `+116` keys it by userPsk.
+            let ecb_key = self.user_psk.as_deref().unwrap_or(&self.psk);
+            ecb_block(ecb_key, &mut block0, true)?;
+            if !self.dec_salt_set || block0[..8] != self.dec_salt {
+                // `memcmp(a1+32, v6, 8)`: a fresh peer salt re-derives the
+                // subkey — `sub_10010FBF0(a1, 0)` on the decrypted block.
+                let sub = session_subkey(&self.subkey_key, &block0[..8], self.key_len);
+                let mut d = Dispatch::by_name(self.base, &sub)?;
+                d.set_iv(&block0[4..16])?;
+                self.dec_dispatch = Some(d);
+                self.dec_salt.copy_from_slice(&block0[..8]);
+                self.dec_salt_set = true;
+            }
+            let d = self.dec_dispatch.as_mut().expect("dec dispatch");
+            d.set_iv(&block0[4..16])?;
+            let pt = match d.open(&packet[16..])? {
+                Some(p) => p,
+                None => return Ok(None),
+            };
+            // `[1][time8][echo8][padlen16][pad][payload]` — `v12 = 19`.
+            if pt.len() < 19 || pt[0] != 1 {
+                return Ok(None);
+            }
+            let pad = u16::from_be_bytes([pt[17], pt[18]]) as usize;
+            if pt.len() < 19 + pad {
+                return Ok(None);
+            }
+            Ok(Some(pt[19 + pad..].to_vec()))
+        }
+
+        /// The blake3 subkey feeding the write direction's AEAD.
+        fn enc_subkey(&self) -> Vec<u8> {
+            session_subkey(
+                if self.user_psk.is_some() {
+                    &self.subkey_key
+                } else {
+                    &self.psk
+                },
+                &self.salt8,
+                self.key_len,
+            )
+        }
+
+        /// Method 35 write: `[pad24][AEAD_ietf{head}‖tag]` — pad =
+        /// `xof(keyed(psk))[8+24n..+24]`, nonce = pad[0..12].
+        fn seal_chacha(&mut self, head: &[u8]) -> Result<Vec<u8>, String> {
+            let h = self.chacha_xof.as_ref().expect("chacha xof");
+            let mut pad = [0u8; 24];
+            let mut r = h.finalize_xof();
+            r.set_position(8 + self.counter * 24);
+            r.fill(&mut pad);
+            self.counter = self.counter.wrapping_add(1);
+            let sub = session_subkey(&self.psk, &self.salt8, self.key_len);
+            let mut d = Dispatch::by_name(self.base, &sub)?;
+            d.set_iv(&pad[..12])?;
+            let mut out = Vec::with_capacity(24 + head.len() + 16);
+            out.extend_from_slice(&pad);
+            out.extend_from_slice(&d.seal(head)?);
+            Ok(out)
+        }
+
+        /// Method 35 read: skip the 24-byte pad, open, then the plaintext
+        /// carries its own 16-byte prefix before `[1|time|echo|padlen]`.
+        fn open_chacha(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            if packet.len() < 24 + 16 + 16 {
+                return Ok(None);
+            }
+            let pad = &packet[..24];
+            if self.dec_dispatch.is_none() {
+                let sub = session_subkey(&self.psk, &self.salt8, self.key_len);
+                self.dec_dispatch = Some(Dispatch::by_name(self.base, &sub)?);
+            }
+            let d = self.dec_dispatch.as_mut().expect("dec dispatch");
+            d.set_iv(&pad[..12])?;
+            let pt = match d.open(&packet[24..])? {
+                Some(p) => p,
+                None => return Ok(None),
+            };
+            // `v11 = 16`: `[x16][1][time8][echo8][padlen16][pad][payload]`.
+            if pt.len() < 16 + 19 || pt[16] != 1 {
+                return Ok(None);
+            }
+            let pad_len = u16::from_be_bytes([pt[33], pt[34]]) as usize;
+            if pt.len() < 35 + pad_len {
+                return Ok(None);
+            }
+            Ok(Some(pt[35 + pad_len..].to_vec()))
         }
     }
 }
@@ -2230,6 +2694,209 @@ mod tests {
                 let (ns, mib, cpu) = measure(record, iters, rebuild, || ctor(&key).unwrap());
                 println!("    {name:34} {ns:9.0} ns  {mib:8.1} MiB/s  {cpu:6.2} CPU-s/GiB");
             }
+        }
+    }
+
+    mod s2022 {
+        use super::ss2022::*;
+        use super::*;
+        use md5::Digest as _;
+
+        const AES256: &str = "2022-blake3-aes-256-gcm";
+        const AES128: &str = "2022-blake3-aes-128-gcm";
+        const CHACHA: &str = "2022-blake3-chacha20-poly1305";
+
+        fn b64(data: &[u8]) -> String {
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut s = String::new();
+            for c in data.chunks(3) {
+                let n = ((c[0] as u32) << 16)
+                    | ((*c.get(1).unwrap_or(&0) as u32) << 8)
+                    | *c.get(2).unwrap_or(&0) as u32;
+                let pad = 3 - c.len();
+                for i in 0..4 {
+                    s.push(if i >= 4 - pad {
+                        '='
+                    } else {
+                        T[(n >> (18 - 6 * i)) as usize & 63] as char
+                    });
+                }
+            }
+            s
+        }
+
+        #[test]
+        fn base_name_covers_the_three_2022_aliases() {
+            assert_eq!(base_name(AES128), Some("aes-128-gcm"));
+            assert_eq!(base_name(AES256), Some("aes-256-gcm"));
+            assert_eq!(base_name(CHACHA), Some("chacha20-ietf-poly1305"));
+            assert_eq!(base_name("aes-256-gcm"), None);
+            assert!(is_2022(AES256) && !is_2022("chacha20-poly1305"));
+        }
+
+        #[test]
+        fn parse_password_splits_the_b64_pair() {
+            let psk = [0x11u8; 32];
+            let upsk = [0x22u8; 32];
+            let k = parse_password(&b64(&psk), 32, AES256).unwrap();
+            assert_eq!(k.psk, psk);
+            assert!(k.user_psk.is_none() && k.eih_seed.is_none());
+
+            let k = parse_password(&format!("{}:{}", b64(&psk), b64(&upsk)), 32, AES256).unwrap();
+            assert_eq!(k.user_psk.as_deref(), Some(&upsk[..]));
+
+            // `*a1+112 == 35` — chacha drops the user part entirely.
+            let k = parse_password(&format!("{}:{}", b64(&psk), b64(&upsk)), 32, CHACHA).unwrap();
+            assert_eq!(k.psk, psk);
+            assert!(k.user_psk.is_none());
+
+            // Wrong decoded length is rejected, like `sodium_base642bin`.
+            assert!(parse_password(&b64(&[0u8; 16]), 32, AES256).is_err());
+            assert!(parse_password("%%%", 32, AES256).is_err());
+        }
+
+        #[test]
+        fn blackstone_seed_is_md5_of_the_b64_user_key() {
+            let psk = [0x11u8; 32];
+            let upsk = [0x22u8; 32];
+            let pw = format!("{}:{}#BLACKSTONE", b64(&psk), b64(&upsk));
+            let k = parse_password(&pw, 32, AES256).unwrap();
+            let expect = md5::Md5::digest(b64(&upsk).as_bytes());
+            assert_eq!(k.eih_seed.as_ref().map(|s| &s[..]), Some(&expect[..]));
+
+            // No `#BLACKSTONE` without a user key to hang it on.
+            let k = parse_password(&format!("{}#BLACKSTONE", b64(&psk)), 32, AES256).unwrap();
+            assert!(k.eih_seed.is_none() && k.user_psk.is_none());
+        }
+
+        #[test]
+        fn session_subkey_is_blake3_derive_key() {
+            let psk = [0xabu8; 32];
+            let salt = [0xcdu8; 32];
+            let sub = session_subkey(&psk, &salt, 32);
+            let mut h = blake3::Hasher::new_derive_key("shadowsocks 2022 session subkey");
+            h.update(&psk);
+            h.update(&salt);
+            let mut expect = [0u8; 32];
+            h.finalize_xof().fill(&mut expect);
+            assert_eq!(sub, expect);
+            // A different context — the identity subkey — must disagree.
+            assert_ne!(sub, identity_subkey(&psk, &salt, 32));
+        }
+
+        #[test]
+        fn ecb_block_matches_aes128_kat() {
+            // FIPS-197 AES-128 encrypt example.
+            let key = unhex("000102030405060708090a0b0c0d0e0f");
+            let pt = unhex("00112233445566778899aabbccddeeff");
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(&pt);
+            ecb_block(&key, &mut arr, false).unwrap();
+            assert_eq!(&arr[..], &unhex("69c4e0d86a7b0430d8cdb78070b4c55a")[..]);
+            ecb_block(&key, &mut arr, true).unwrap();
+            assert_eq!(&arr[..], &pt[..]);
+        }
+
+        #[test]
+        fn request_head_layout() {
+            let h = request_head(None, 0x1122334455667788);
+            assert_eq!(h.len(), 11);
+            assert_eq!(h[0], 0);
+            assert_eq!(&h[1..9], &0x1122334455667788u64.to_be_bytes());
+            assert_eq!(&h[9..11], &[0, 0]);
+            let h = request_head(Some(&[0x5au8; 16]), 1);
+            assert_eq!(h.len(), 27);
+            assert_eq!(&h[11..], &[0x5au8; 16]);
+        }
+
+        #[test]
+        fn udp_aes_datagram_roundtrips_through_the_binary_shape() {
+            // Simulate the server half of `sub_100110608` — decrypt the
+            // client datagram by hand, then answer in the response shape,
+            // and check the client `open` unwraps it.
+            let psk = [0x31u8; 32];
+            let mut keys = parse_password(&b64(&psk), 32, AES256).unwrap();
+            keys.eih_seed = Some([0x77; 16]);
+            let mut cli = UdpSession::new(AES256, &keys, 32, [9u8; 8]).unwrap();
+            let wire = cli.seal(b"\x03\x0bexample.com\x00\x50hello", 1_700_000_000).unwrap();
+
+            // Server: ECB-decrypt block0 → salt‖counter → subkey → open.
+            let mut block0 = [0u8; 16];
+            block0.copy_from_slice(&wire[..16]);
+            ecb_block(&psk, &mut block0, true).unwrap();
+            assert_eq!(&block0[..8], &[9u8; 8]);
+            assert_eq!(u64::from_le_bytes(block0[8..].try_into().unwrap()), 0);
+            let sub = session_subkey(&psk, &block0[..8], 32);
+            let mut srv = Dispatch::by_name("aes-256-gcm", &sub).unwrap();
+            srv.set_iv(&block0[4..16]).unwrap();
+            let pt = srv.open(&wire[16..]).unwrap().expect("tag");
+            assert_eq!(pt[0], 0);
+            assert_eq!(&pt[1..9], &1_700_000_000u64.to_be_bytes());
+            assert_eq!(&pt[9..11], &[0, 0]);
+            assert_eq!(&pt[11..27], &[0x77; 16]); // +117 seed
+            assert_eq!(&pt[27..], b"\x03\x0bexample.com\x00\x50hello");
+
+            // Server answer: `[1][time8][echo8][padlen][pad][payload]`.
+            let mut resp_pt = vec![1u8];
+            resp_pt.extend_from_slice(&1_700_000_001u64.to_be_bytes());
+            resp_pt.extend_from_slice(&[0u8; 8]);
+            resp_pt.extend_from_slice(&2u16.to_be_bytes());
+            resp_pt.extend_from_slice(&[0xaa, 0xbb]);
+            resp_pt.extend_from_slice(b"\x03\x0bexample.com\x00\x50world");
+            let mut srv2 = Dispatch::by_name("aes-256-gcm", &sub).unwrap();
+            srv2.set_iv(&block0[4..16]).unwrap();
+            let mut resp = block0.to_vec();
+            resp.extend_from_slice(&srv2.seal(&resp_pt).unwrap());
+            let mut mask = [0u8; 16];
+            mask.copy_from_slice(&resp[..16]);
+            ecb_block(&psk, &mut mask, false).unwrap();
+            resp[..16].copy_from_slice(&mask);
+
+            let plain = cli.open(&resp).unwrap().expect("open");
+            assert_eq!(&plain, b"\x03\x0bexample.com\x00\x50world");
+        }
+
+        #[test]
+        fn udp_aes_dual_key_puts_eid_between_block0_and_aead() {
+            let psk = [0x31u8; 32];
+            let upsk = [0x32u8; 32];
+            let keys = parse_password(&format!("{}:{}", b64(&psk), b64(&upsk)), 32, AES256).unwrap();
+            let mut cli = UdpSession::new(AES256, &keys, 32, [9u8; 8]).unwrap();
+            let wire = cli.seal(b"payload", 1_700_000_000).unwrap();
+            // block0 ‖ eid16 ‖ aead — eid = ecb(psk, hash(upsk) ⊕ block0pt).
+            let mut block0 = [0u8; 16];
+            block0.copy_from_slice(&wire[..16]);
+            ecb_block(&psk, &mut block0, true).unwrap();
+            let mut eid = user_hash(&upsk);
+            for (b, m) in eid.iter_mut().zip(block0.iter()) {
+                *b ^= m;
+            }
+            ecb_block(&psk, &mut eid, false).unwrap();
+            assert_eq!(&wire[16..32], &eid);
+            // Subkey is keyed by the user psk under +116.
+            let sub = session_subkey(&upsk, &block0[..8], 32);
+            let mut srv = Dispatch::by_name("aes-256-gcm", &sub).unwrap();
+            srv.set_iv(&block0[4..16]).unwrap();
+            let pt = srv.open(&wire[32..]).unwrap().expect("tag");
+            assert_eq!(&pt[11..], b"payload");
+        }
+
+        #[test]
+        fn udp_chacha_prefix_is_keyed_xof_not_ecb() {
+            let psk = [0x55u8; 32];
+            let keys = parse_password(&b64(&psk), 32, CHACHA).unwrap();
+            let mut cli = UdpSession::new(CHACHA, &keys, 32, [0u8; 8]).unwrap();
+            // The ctor draws salt8 from the keyed XOF — deterministic.
+            let h = blake3::Hasher::new_keyed(&psk);
+            let mut expect_salt = [0u8; 8];
+            h.finalize_xof().fill(&mut expect_salt);
+            let wire = cli.seal(b"ping", 1_700_000_000).unwrap();
+            let mut pad = [0u8; 24];
+            let mut r = h.finalize_xof();
+            r.set_position(8);
+            r.fill(&mut pad);
+            assert_eq!(&wire[..24], &pad[..]);
+            assert_ne!(&wire[..8], &expect_salt[..]); // pad, not the session salt
         }
     }
 }

@@ -313,6 +313,7 @@ impl Snell {
                 cap: ss::MAX_CHUNK,
                 read_cap: ss::MAX_CHUNK,
                 subkey: super::ss::Subkey::Ss,
+                s2022: None,
             },
         )?);
         inner.write_all(head)?;
@@ -2076,6 +2077,7 @@ impl SnellMuxSession {
                         cap: ss::MAX_CHUNK,
                         read_cap: ss::MAX_CHUNK,
                         subkey: super::ss::Subkey::Ss,
+                s2022: None,
                     },
                 )?;
                 let rd = rs.dup_inner()?;
