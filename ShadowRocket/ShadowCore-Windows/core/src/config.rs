@@ -1377,17 +1377,22 @@ fn parse_conf(text: &str) -> Result<Config, String> {
     };
     cfg.servers.clear();
     let mut in_proxy = false;
+    let mut in_general = false;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
         if line.starts_with('[') {
-            in_proxy = line
-                .trim_matches(|c| c == '[' || c == ']')
-                .trim()
-                .eq_ignore_ascii_case("proxy");
+            let name = line.trim_matches(|c| c == '[' || c == ']').trim();
+            in_proxy = name.eq_ignore_ascii_case("proxy");
+            in_general = name.eq_ignore_ascii_case("general");
             continue;
+        }
+        if in_general {
+            if let Some((key, value)) = line.split_once('=') {
+                conf_general_kv(&mut cfg, key.trim(), value.trim());
+            }
         }
         if !in_proxy {
             continue;
@@ -1399,6 +1404,57 @@ fn parse_conf(text: &str) -> Result<Config, String> {
         }
     }
     Ok(cfg)
+}
+
+/// `-[DLWRuleManager parseGeneral]`'s resolver-facing keys bridged into the
+/// runtime `Config`: the whole section text also lands in `cfg.rules` for the
+/// rule manager, but the DNS server pools and the IPv6/probe toggles are read
+/// off `Config` by the resolver setup — without this a `.conf`'s `[General]`
+/// `dns-server` line never reached the resolver it configures.
+///
+/// `dns-server` and family arrive as comma lists in the original's `general`
+/// dictionary; `parseDnsServers:` strips each element's edge whitespace
+/// (`dlw_stripSpace`) and dedups through an `NSMutableSet`. An element that is
+/// nonempty before the strip is kept even if it strips to empty.
+fn conf_general_kv(cfg: &mut Config, key: &str, val: &str) {
+    fn dns_list(v: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for part in v.split(',') {
+            if part.is_empty() {
+                continue;
+            }
+            let s = part.trim().to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+    if key.eq_ignore_ascii_case("dns-server") {
+        cfg.dns_server = dns_list(val);
+    } else if key.eq_ignore_ascii_case("direct-dns-server") {
+        cfg.direct_dns_server = dns_list(val);
+    } else if key.eq_ignore_ascii_case("fallback-dns-server") {
+        cfg.fallback_dns_server = dns_list(val);
+    } else if key.eq_ignore_ascii_case("proxy-dns-server") {
+        cfg.proxy_dns_server = dns_list(val);
+    // `isEqualToString:@"true"` — every boolean arm of `parseGeneral` spells
+    // the affirmative this way.
+    } else if key.eq_ignore_ascii_case("dns-direct-system") {
+        cfg.dns_direct_system = val == "true";
+    } else if key.eq_ignore_ascii_case("allow-dns-probe") {
+        cfg.allow_dns_probe = val == "true";
+    } else if key.eq_ignore_ascii_case("ipv6") {
+        cfg.ipv6 = val == "true";
+    } else if key.eq_ignore_ascii_case("ipv6-only-if-no-ipv4-dns") {
+        cfg.ipv6_only_if_no_ipv4_dns = val == "true";
+    } else if key.eq_ignore_ascii_case("ipv6-pober-server") {
+        // Absent or empty falls back to "gateway.icloud.com" in the original;
+        // cfg carries the option so the resolver substitutes its own default.
+        if !val.is_empty() {
+            cfg.ipv6_pober_server = Some(val.to_string());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2006,5 +2062,41 @@ mod tests {
         let front = c.server_named("front").unwrap();
         assert_eq!(front.chain, "grp");
         assert_eq!(c.parse_chain(front, &rules).unwrap().title, "edge");
+    }
+
+    /// `parseGeneral`'s resolver-facing arms bridged into `Config`: the DNS
+    /// pools are comma lists whose elements get `dlw_stripSpace` and NSMutableSet
+    /// dedup; booleans are `isEqualToString:@"true"`; `ipv6-pober-server`
+    /// stores only a nonempty value.
+    #[test]
+    fn conf_general_bridges_resolver_keys() {
+        let c = parse(
+            "[General]\n\
+             dns-server = 223.5.5.5, 8.8.8.8 ,223.5.5.5\n\
+             direct-dns-server = system\n\
+             fallback-dns-server = tls://dns.pub\n\
+             proxy-dns-server = https://doh.example/dns-query\n\
+             dns-direct-system = true\n\
+             allow-dns-probe = TRUE\n\
+             ipv6 = true\n\
+             ipv6-only-if-no-ipv4-dns = true\n\
+             ipv6-pober-server = probe.example\n\
+             [Proxy]\nedge = ss,edge.test,8388,method=aes-256-gcm,password=pw\n",
+        )
+        .unwrap();
+        assert_eq!(c.dns_server, ["223.5.5.5", "8.8.8.8"]);
+        assert_eq!(c.direct_dns_server, ["system"]);
+        assert_eq!(c.fallback_dns_server, ["tls://dns.pub"]);
+        assert_eq!(c.proxy_dns_server, ["https://doh.example/dns-query"]);
+        assert!(c.dns_direct_system);
+        // Booleans match the literal "true", case-sensitively.
+        assert!(!c.allow_dns_probe);
+        assert!(c.ipv6 && c.ipv6_only_if_no_ipv4_dns);
+        assert_eq!(c.ipv6_pober_server.as_deref(), Some("probe.example"));
+        assert_eq!(c.servers.len(), 1);
+
+        // An empty `ipv6-pober-server` does not overwrite the option.
+        let c = parse("[General]\nipv6-pober-server =\n").unwrap();
+        assert_eq!(c.ipv6_pober_server, None);
     }
 }

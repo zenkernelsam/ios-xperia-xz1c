@@ -73,7 +73,7 @@
 //! simulated.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -2598,6 +2598,19 @@ pub struct Rules {
     /// packets onto the raw-socket ping path (`sendPacket4:host:` /
     /// `sendPacket6:`), which this stack does not carry.
     pub icmp_auto_reply: bool,
+    /// `hijackDnsSet` — the `[General] hijack-dns` rule list the UDP demux
+    /// consults (`addRule:`): each entry is `address:port`, `*` wildcards the
+    /// address and a stored port of `0` matches any port on that address.
+    pub hijack_dns: crate::udp::HijackDns,
+    /// `_stunResponseIp`/`_stunResponseIpv6` — the `[General] stun-response-ip`
+    /// (v4) and `stun-response-ipv6` (v6) strings. Kept raw because the
+    /// binary's fallback runs on key *presence*: `stun-response-ip` present
+    /// but empty still wins over `stun-response-ip-if-reject`, and the
+    /// consumer's `inet_addr`/`inet_pton` is what rejects an unusable value.
+    pub stun_response_ip: Option<String>,
+    pub stun_response_ip_if_reject: Option<String>,
+    pub stun_response_ipv6: Option<String>,
+    pub stun_response_ipv6_if_reject: Option<String>,
     /// `useLocalHostItemForProxy` — `[General] use-local-host-item-for-proxy`,
     /// default false: a proxy server's own hostname resolves through `[Host]`
     /// before DNS (`resolvePtrWithDomain:` — raw `type` 1 yields the record's
@@ -2679,6 +2692,25 @@ impl Rules {
     /// An empty manager: `routingType` 0 and FINAL,DIRECT.
     pub fn empty() -> Rules {
         Rules::default()
+    }
+
+    /// `_stunResponseIp` after `parseGeneral`'s fallback and the consumer's
+    /// `inet_addr`: `stun-response-ip` wins on key presence alone — a present
+    /// but empty/unparseable primary answers `None`, it does not fall back to
+    /// `stun-response-ip-if-reject`.
+    pub fn stun_response_v4(&self) -> Option<Ipv4Addr> {
+        self.stun_response_ip
+            .as_deref()
+            .or(self.stun_response_ip_if_reject.as_deref())
+            .and_then(|s| s.parse().ok())
+    }
+
+    /// `_stunResponseIpv6` — the v6 pair under the same presence rule.
+    pub fn stun_response_v6(&self) -> Option<Ipv6Addr> {
+        self.stun_response_ipv6
+            .as_deref()
+            .or(self.stun_response_ipv6_if_reject.as_deref())
+            .and_then(|s| s.parse().ok())
     }
 
     /// `-[DLWRuleManager lookupMatchedPolicy:group:]` — chase a policy name
@@ -3461,6 +3493,13 @@ impl Default for Rules {
             always_ip_address: false,
             allow_private_ip: true,
             icmp_auto_reply: true,
+            hijack_dns: crate::udp::HijackDns::default(),
+            // `_stunResponseIp`/`_stunResponseIpv6` — absent stores `""` on the
+            // manager, which the consumer's inet parse rejects the same way.
+            stun_response_ip: None,
+            stun_response_ip_if_reject: None,
+            stun_response_ipv6: None,
+            stun_response_ipv6_if_reject: None,
             use_local_host_item_for_proxy: false,
             always_real_ip: Vec::new(),
             low_power_mode: true,
@@ -3775,6 +3814,34 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                     } else if key.eq_ignore_ascii_case("icmp-auto-reply") {
                         // `v13 == nil -> 1` — absent stays on.
                         rules.icmp_auto_reply = val.trim() == "true";
+                    } else if key.eq_ignore_ascii_case("hijack-dns") {
+                        // `addRule:` per element — `addr:port` with exactly one
+                        // colon; `*` wildcards the address, `inet_addr` parses
+                        // the rest (so `0.0.0.0`/garbage are dropped).
+                        for entry in split_list(val) {
+                            // `componentsSeparatedByString:":"` — exactly two
+                            // parts, so a second colon rejects the entry.
+                            if entry.matches(':').count() != 1 {
+                                continue;
+                            }
+                            let (addr, port) = entry.split_once(':').expect("one colon");
+                            let port = atoi(port) as u16;
+                            if addr == "*" {
+                                rules.hijack_dns.add(None, port);
+                            } else if let Ok(ip) = addr.parse::<Ipv4Addr>() {
+                                if ip != Ipv4Addr::UNSPECIFIED {
+                                    rules.hijack_dns.add(Some(ip), port);
+                                }
+                            }
+                        }
+                    } else if key.eq_ignore_ascii_case("stun-response-ip") {
+                        rules.stun_response_ip = Some(val.trim().to_string());
+                    } else if key.eq_ignore_ascii_case("stun-response-ip-if-reject") {
+                        rules.stun_response_ip_if_reject = Some(val.trim().to_string());
+                    } else if key.eq_ignore_ascii_case("stun-response-ipv6") {
+                        rules.stun_response_ipv6 = Some(val.trim().to_string());
+                    } else if key.eq_ignore_ascii_case("stun-response-ipv6-if-reject") {
+                        rules.stun_response_ipv6_if_reject = Some(val.trim().to_string());
                     } else if key.eq_ignore_ascii_case("close-if-proxy-chain-missing") {
                         // `shouldCloseOnChainMissing` reads this switch; absent
                         // leaves the default off.
@@ -5499,6 +5566,48 @@ mod tests {
         assert!(rules.tun_included_routes.is_empty());
         assert!(rules.tun_excluded_routes.is_empty());
         assert!(rules.exception_domains.is_empty());
+    }
+
+    /// `hijack-dns` elements each run `addRule:` — `addr:port` with exactly one
+    /// colon, `*` wildcards the address, `intValue` on the port, `inet_addr`
+    /// rejects `0.0.0.0` and non-dotted text.
+    #[test]
+    fn hijack_dns_rules_follow_the_sets_contract() {
+        let rules = load(
+            "[General]\n\
+             hijack-dns = *:53, 1.1.1.1:5353, 9.9.9.9:0, bad, 1.2.3.4:5:6, 0.0.0.0:9\n",
+        )
+        .unwrap();
+        let h = &rules.hijack_dns;
+        // `*:53` wildcards the address for that port.
+        assert!(h.contains(Ipv4Addr::new(8, 8, 8, 8), 53));
+        assert!(h.contains(Ipv4Addr::new(1, 1, 1, 1), 5353));
+        // A stored port of 0 matches the address on any port.
+        assert!(h.contains(Ipv4Addr::new(9, 9, 9, 9), 80));
+        assert!(!h.contains(Ipv4Addr::new(1, 1, 1, 1), 54));
+        assert!(!h.contains(Ipv4Addr::new(2, 2, 2, 2), 54));
+    }
+
+    /// `_stunResponseIp` — `stun-response-ip` wins on presence alone, else the
+    /// `-if-reject` spelling stands in; the consumer's inet parse is what
+    /// rejects an unusable string.
+    #[test]
+    fn stun_response_keys_fall_back_on_absence_not_emptiness() {
+        let rules = load("[General]\nstun-response-ip-if-reject = 198.51.100.9\n").unwrap();
+        assert_eq!(
+            rules.stun_response_v4(),
+            Some(Ipv4Addr::new(198, 51, 100, 9))
+        );
+        // A present primary — even unparseable — shadows the fallback.
+        let rules = load(
+            "[General]\n\
+             stun-response-ip =\n\
+             stun-response-ip-if-reject = 198.51.100.9\n\
+             stun-response-ipv6 = ::1\n",
+        )
+        .unwrap();
+        assert_eq!(rules.stun_response_v4(), None);
+        assert_eq!(rules.stun_response_v6(), Some("::1".parse().unwrap()));
     }
 
     /// `-[DLWGroupTester _lookupPolicyWithHost:]` — `load-balance` is a

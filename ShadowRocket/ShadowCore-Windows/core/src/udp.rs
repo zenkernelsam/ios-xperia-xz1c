@@ -280,6 +280,14 @@ impl HijackDns {
         }
     }
 
+    /// Merge another set in — the `[General] hijack-dns` list and a `hijack_dns`
+    /// pairs key land in the same `DLWHijackDnsSet` on the manager.
+    pub fn extend(&mut self, other: &HijackDns) {
+        self.any_addr.extend(other.any_addr.iter().copied());
+        self.by_addr
+            .extend(other.by_addr.iter().map(|(a, p)| (*a, *p)));
+    }
+
     /// `containsAddress:port:` - a wildcard port match, or the address is in the map
     /// and its stored port is either `0` (any) or the queried one.
     pub fn contains(&self, addr: Ipv4Addr, port: u16) -> bool {

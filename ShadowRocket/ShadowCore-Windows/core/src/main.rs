@@ -419,8 +419,15 @@ fn main() {
                     cfg.ipv6,
                     cfg.ipv6_only_if_no_ipv4_dns,
                 );
-                if let Some(host) = cfg.ipv6_pober_server.clone() {
-                    resolver = resolver.with_ipv6_probe_server(host);
+                // `parseGeneral` — `ipv6-pober-server` absent or empty stores
+                // the factory default, so the probe always has a target.
+                let pober = cfg
+                    .ipv6_pober_server
+                    .clone()
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| "gateway.icloud.com".to_string());
+                resolver = resolver.with_ipv6_probe_server(pober);
+                if resolver.probe.host.is_some() {
                     // `now` is the resolver clock's epoch — the verdict cache
                     // stamps `now + 30` against the same base `Entry::now`
                     // reports.
@@ -603,14 +610,20 @@ fn run_tun(
     tunnel.set_max_read_length(tun_cfg.tcp_max_read_length);
     // The rule set goes in before the DNS hijack so the entry it installs is
     // born matching rules too.
-    if let Some(rules) = rule_set {
+    if let Some(rules) = rule_set.clone() {
         tunnel.set_rules(rules);
     }
     // Names are answered locally with a fake address, and the *name* behind that address is
     // what an outbound flow is dialled with, so the exit node does the resolving.
     println!(
         "  {}",
-        install_dns(&mut tunnel, &tun_cfg, &pool, control_key)
+        install_dns(
+            &mut tunnel,
+            &tun_cfg,
+            rule_set.as_deref(),
+            &pool,
+            control_key
+        )
     );
     loop {
         tunnel.poll();
@@ -810,17 +823,29 @@ fn run(prog: &str, args: &[&str]) -> bool {
 fn install_dns<D: tun::TunDevice>(
     tunnel: &mut tunnel::Tunnel<D>,
     tun: &config::TunConfig,
+    rule_set: Option<&rules::Rules>,
     pool: &udp_entry::SharedPool,
     control_key: Option<String>,
 ) -> String {
     match tun.dns {
         Some(upstream) => {
+            // The demux reads the manager's `_stunResponseIp`/`_hijackDnsSet`,
+            // so a loaded rule text's `[General]` keys overlay into the same
+            // gates — the pairs fields keep priority as the explicit setting.
+            let mut hijack_dns = tun.hijack_dns.clone();
+            if let Some(r) = rule_set {
+                hijack_dns.extend(&r.hijack_dns);
+            }
             let gates = udp::Gates {
-                stun_response: tun.stun_response_ip,
-                stun_response6: tun.stun_response_ipv6,
+                stun_response: tun
+                    .stun_response_ip
+                    .or_else(|| rule_set.and_then(|r| r.stun_response_v4())),
+                stun_response6: tun
+                    .stun_response_ipv6
+                    .or_else(|| rule_set.and_then(|r| r.stun_response_v6())),
                 disable_stun: tun.disable_stun,
-                block_quic: tun.block_quic,
-                hijack_dns: tun.hijack_dns.clone(),
+                block_quic: tun.block_quic || rule_set.is_some_and(|r| r.quic_blocking_policy == 2),
+                hijack_dns,
                 side_store_compat: tun.side_store_compat,
                 tailscale_enabled: tun.tailscale_enabled,
                 udp_relay: tun.udp_relay,
@@ -916,7 +941,7 @@ mod dns_wiring {
             tcp_max_read_length: 0,
             hijack_dns: udp::HijackDns::default(),
         };
-        let line = install_dns(&mut tunnel, &tun, &pool, None);
+        let line = install_dns(&mut tunnel, &tun, None, &pool, None);
         assert!(tunnel.udp().is_some(), "the entry is installed: {line}");
         assert!(
             line.contains("1.1.1.1:53"),
@@ -929,7 +954,7 @@ mod dns_wiring {
 
         tun.dns = None;
         let (_host, mut tunnel) = tunnel_with(80);
-        let line = install_dns(&mut tunnel, &tun, &pool, None);
+        let line = install_dns(&mut tunnel, &tun, None, &pool, None);
         assert!(tunnel.udp().is_none(), "no resolver, no pool, no hijack");
         assert!(
             line.contains("off") && line.contains("tun_dns"),

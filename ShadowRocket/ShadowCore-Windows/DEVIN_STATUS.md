@@ -1,4 +1,41 @@
 
+## A98: `[General]` runtime bridge — conf DNS pools + demux keys
+
+The last `parseGeneral` keys now reach the consumers the binary feeds them
+to. Evidence: `-_DLWRuleManager_parseGeneral_.10008be34.c`,
+`-_DLWRuleManager_parseDnsServers__.10008bc88.c` (NSArray → `dlw_stripSpace`
+→ NSMutableSet dedup), `-_DLWHijackDnsSet_addRule__.1000863f4.c`
+(`addr:port`, `count == 2`, `*` wildcard, `intValue` port, `inet_addr`≠0),
+`-_NSString_dlw_stripSpace_.1000862e4.c` (edge trim only).
+
+- **`conf` `[General]` → `Config` bridge** (`config.rs::conf_general_kv`):
+  `dns-server`/`direct-dns-server`/`fallback-dns-server`/`proxy-dns-server`
+  comma-split + trim + dedup into the resolver pools;
+  `dns-direct-system`/`allow-dns-probe`/`ipv6`/`ipv6-only-if-no-ipv4-dns`
+  are `isEqualToString:"true"`; `ipv6-pober-server` stores only nonempty.
+- **`ipv6-pober-server` factory default** (`main.rs`): `parseGeneral`
+  substitutes `gateway.icloud.com` when the key is absent or empty — the
+  probe is always armed. `with_ipv6_probe_server("")` no longer clears a
+  set value. `Resolver::new` itself stays unarmed so test stubs don't see
+  the probe query.
+- **`[General]` demux keys into `Rules`** (`rules.rs`): `hijack-dns` list →
+  `rules.hijack_dns` (`HijackDns`), `stun-response-ip[v6][-if-reject]` kept
+  raw with presence-based fallback (`stun_response_v4()`/`v6()` — a present
+  primary, even empty, shadows the if-reject arm; inet parse rejects).
+- **Gates merge** (`main.rs::install_dns` + `udp.rs::HijackDns::extend`):
+  `stun_response[6]` fall back to the rules values, `hijack_dns` unions
+  tun+rules, `block_quic` ORs `quic_blocking_policy == 2` (`block-quic =
+  all` → `isBlockAllQUIC`).
+
+Tests: `config::` 33/33 (new `conf_general_bridges_resolver_keys`),
+`rules::` 75/75 (new hijack/stun arms), `udp` 153/153, `dns_tunnel`
+135/135+7 ignored. `cargo check` clean.
+
+Parked: `prefer-ipv6` is a stored-but-unread flag in the binary
+(`_preferIPv6` has no engine consumer); `hijack-dns`/stun gates stay
+reachable only where TUN is enabled (pairs `tun=` + `rule_file=`/conf
+rules text), matching the binary's read site on the rule manager.
+
 ## A97: `setupIPSettings` route composition — `[General]` route keys + Windows apply
 
 `491f2e9a`. The last un-modeled `parseGeneral` surface, decoded from

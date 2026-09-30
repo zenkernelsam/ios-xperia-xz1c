@@ -410,8 +410,10 @@ pub struct IfaceState {
 /// `socket(AF_INET6)` `connect(addr,443)` under a 5-second `SO_SNDTIMEO`.
 /// The verdict caches for 30 seconds under `probeKeyWithHost:`.
 pub struct Ipv6Probe {
-    /// `IPv6PoberServer` — the `ipv6-pober-server` config host. `None`/empty
-    /// answers `completion(0)` the way the binary's length check does.
+    /// `IPv6PoberServer` — the `ipv6-pober-server` config host. `parseGeneral`
+    /// substitutes `gateway.icloud.com` when the key is absent or empty, so the
+    /// binary's probe is always armed; the substitution lives at the config
+    /// ingestion site (`with_ipv6_probe_server`), not in this struct.
     pub host: Option<String>,
     /// `cacheKey` — the probeKey the verdict was stored under.
     cache_key: String,
@@ -639,11 +641,14 @@ impl Resolver {
     }
 
     /// `ipv6-pober-server` — the host the IPv6 probe resolves to prove a
-    /// working v6 route. Without it `updateIPv6Preference`'s probe answers
-    /// disabled, and the tunnel's `supportsIPv6` claim is cleared.
+    /// working v6 route. `parseGeneral`'s arm only fires on a nonempty value,
+    /// so an empty argument leaves whatever was set — the caller substitutes
+    /// the `gateway.icloud.com` factory default.
     pub fn with_ipv6_probe_server(mut self, host: impl Into<String>) -> Resolver {
         let host = host.into();
-        self.probe.host = (!host.is_empty()).then_some(host);
+        if !host.is_empty() {
+            self.probe.host = Some(host);
+        }
         self
     }
 
