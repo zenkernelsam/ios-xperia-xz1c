@@ -398,9 +398,13 @@ fn handle(
     let client = conn.into_stream();
     if let Err(e) = relay(client, remote) {
         // `tcpSocketDidDisconnect:withError:`/`didReadData:` — an
-        // errored relay feeds the same `fallback` consult.
+        // errored relay feeds the `fallback` consult, except a flow
+        // whose socket picked the mux transport (`type==2`): mux owns
+        // its retry so the binary calls `success` there instead.
         if let (Some(c), Some((srv, group))) = (&consult, &feedback) {
-            if let crate::rules::FeedbackOutcome::Rotated { group, item } =
+            if srv.socket_kind(false) == crate::backend::SocketKind::Mux {
+                c.rules.policy_success(srv);
+            } else if let crate::rules::FeedbackOutcome::Rotated { group, item } =
                 c.rules.policy_fallback(Some(srv), group.as_deref())
             {
                 eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");

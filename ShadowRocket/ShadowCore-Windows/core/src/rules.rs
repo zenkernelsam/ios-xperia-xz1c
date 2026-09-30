@@ -2715,13 +2715,13 @@ impl Rules {
     /// failure event. With a bound `server` the node's own absorb gate
     /// runs first: `supportsFallback` grants the streak's first failure
     /// (log-only in the binary) and later ones fall through. The group
-    /// arm then advances the named group's tester ring —
-    /// `PolicyGroup next`/`fallbackWithGroup:` both land on
-    /// `-[DLWGroupTester _next]` = `lastPolicy = _lookupNextPolicy:
-    /// (lastPolicy)`, and `reloadRouting` is implicit since testers are
-    /// consulted per flow. The `DLWGroup` `nextServerId:`/useServer arm
-    /// switches the *running* server — no such surface exists here —
-    /// so only the tester-ring rotation is modeled.
+    /// arm then fires `[DLWPolicyGroup next]` — but only when the group
+    /// `isFallback`; `next` lands on `-[DLWGroupTester _next]` =
+    /// `lastPolicy = _lookupNextPolicy:(lastPolicy)`, and
+    /// `reloadRouting` is implicit since testers are consulted per flow.
+    /// Every other `DLWPolicyGroup` kind, and `DLWGroup` objects
+    /// (`fallbackWithGroup:` switches the *running* server — no such
+    /// surface exists here), yield `Idle`.
     pub fn policy_fallback(
         &self,
         server: Option<&crate::backend::Server>,
@@ -2735,6 +2735,13 @@ impl Rules {
         let Some(group) = group_name.and_then(|n| self.policy_groups.get(n)) else {
             return FeedbackOutcome::Idle;
         };
+        // `-[DLWPolicyFeedback fallback]` — the tester-ring `next` only
+        // fires for `isFallback` groups; other policy-group kinds fall to
+        // the `DLWGroup`/`fallbackWithGroup:` arm (switching the running
+        // server — no such surface here).
+        if !group.is_fallback() {
+            return FeedbackOutcome::Idle;
+        }
         let mut testers = self.testers.lock().unwrap();
         let tester = testers
             .entry(group.name.clone())
@@ -5615,6 +5622,24 @@ mod tests {
         // No group — nothing to rotate.
         assert_eq!(
             rules.policy_fallback(Some(&srv), None),
+            FeedbackOutcome::Idle
+        );
+        // A non-fallback group never rotates — the binary's `[group next]`
+        // arm is `isFallback`-gated (other kinds would take the
+        // running-server switch, which has no surface here). `srv` is
+        // still marked, so its absorb gate is spent for this consult.
+        let rules = load("[Proxy Group]\nurl = url-test, NODE-A, NODE-B\n\nFINAL,PROXY\n").unwrap();
+        let srv2 = crate::backend::Server {
+            title: "NODE-A".into(),
+            ..Default::default()
+        };
+        // Spend the absorb first, then confirm Idle rather than Rotated.
+        assert_eq!(
+            rules.policy_fallback(Some(&srv2), Some("url")),
+            FeedbackOutcome::Absorbed
+        );
+        assert_eq!(
+            rules.policy_fallback(Some(&srv2), Some("url")),
             FeedbackOutcome::Idle
         );
     }
