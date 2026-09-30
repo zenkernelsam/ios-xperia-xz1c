@@ -1,3 +1,23 @@
+## A105: `DLWNetworkUsage` counters follow the binary — `fail` is tester-only
+
+- `-[DLWNetworkUsage success]` (live IDA): `successes++`, `failures=0`,
+  no suspended gate. `-[DLWNetworkUsage fail]` (`sub_1000CC148` region):
+  `failures++` only when not suspended — and `PolicyFeedback.fallback`
+  never calls it, so dial/remote errors do NOT move `failures`.
+- `feed_success` now owns the counter: nil feedback (direct backend, no
+  group = `backend.policyFeedback` nil) reports nothing; `Some` bumps
+  `successes` and zeroes `failures` before `policy_success`. `feed_eof`'s
+  success arms do the same; the fallback arm touches no counter.
+- Removed the dial-site `usage.successes += 1` / `failures += 1`
+  increments (CONNECT, promote, pipeline redial) — they double-counted
+  `feed_success` and invented a `fail` call that does not exist in the
+  binary. `feed_fail` deliberately leaves `failures` alone.
+- Verified: focused `tunnel:: tcp_sniff::` 229/229 (exit 0); full
+  `cargo test --release` 1472/1472, 157 ignored (exit 0). One flaky
+  `snell_mux_concurrent_dials_never_double_attach` under full-suite
+  parallel load passed on isolation + rerun — unrelated module, diff
+  touches only tunnel.rs.
+
 ## A104: code-7 feedback arm corrected to the `backendHasFailed` chain
 
 - `tcpSocketDidDisconnect:withError:` full decode
@@ -14,7 +34,7 @@
   mux -> success, failed -> fallback, else `handshaked` -> success
   (established flows are post-handshake).
 - `DLWPolicyFeedback success` confirmed: nil-server still bumps
-  NetworkUsage (ours is `usage.successes` at dial).
+  NetworkUsage (ours moved into `feed_success` in A105).
 - `backendHasFailed` per-class flags table decoded
   (SS `flags&0x100`, HTTP/HTTP2/Lua/Vmess `flags&1`, Brook `0x20`,
   Gost `8`, Snell `0x40`, Socks `4`, SSR `0x2000`→bit12, TLS `ossl.var6`,

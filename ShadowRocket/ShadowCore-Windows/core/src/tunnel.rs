@@ -1008,11 +1008,20 @@ impl<D: TunDevice> Tunnel<D> {
     }
 
     /// `PolicyFeedback success` — a connected socket resets the bound
-    /// node's failure streak (`setFails:0`).
+    /// node's failure streak (`setFails:0`) and `DLWNetworkUsage.success`
+    /// bumps `successes` while zeroing `failures`. The `server || group`
+    /// gate maps to `fb.is_some()` — a nil feedback (direct backend, no
+    /// group) reports nothing.
     fn feed_success(
         rules: &Option<Arc<rules::Rules>>,
         fb: &Option<(Option<crate::backend::Server>, Option<String>)>,
+        usage: &mut Usage,
     ) {
+        if fb.is_none() {
+            return;
+        }
+        usage.successes += 1;
+        usage.failures = 0;
         if let (Some(r), Some((Some(srv), _))) = (rules.as_ref(), fb) {
             r.policy_success(srv);
         }
@@ -1043,20 +1052,27 @@ impl<D: TunDevice> Tunnel<D> {
         rules: &Option<Arc<rules::Rules>>,
         fb: &Option<(Option<crate::backend::Server>, Option<String>)>,
         failed: bool,
+        usage: &mut Usage,
     ) {
-        let Some(r) = rules.as_ref() else { return };
         let Some((srv, group)) = fb else { return };
         if let Some(s) = srv {
             if s.socket_kind(false) == crate::backend::SocketKind::Mux || !failed {
-                // `handshaked` — the established-flow arm.
-                r.policy_success(s);
+                // `handshaked` — the established-flow arm: `success`
+                // bumps `successes` and clears `failures`.
+                usage.successes += 1;
+                usage.failures = 0;
+                if let Some(r) = rules.as_ref() {
+                    r.policy_success(s);
+                }
                 return;
             }
         } else if !failed {
-            // `success` on a nil server is a usage counter — ours moved
-            // into `usage.successes` at dial; nothing else to record.
+            // `success` on a nil server is a usage bump alone.
+            usage.successes += 1;
+            usage.failures = 0;
             return;
         }
+        let Some(r) = rules.as_ref() else { return };
         if let rules::FeedbackOutcome::Rotated { group, item } =
             r.policy_fallback(srv.as_ref(), group.as_deref())
         {
@@ -1325,7 +1341,7 @@ impl<D: TunDevice> Tunnel<D> {
             match f.carrier.dial(&format!("{target_host}:{p}")) {
                 Ok(remote) => {
                     let _ = remote.set_nonblocking(true);
-                    Self::feed_success(&self.rules, &fb);
+                    Self::feed_success(&self.rules, &fb, &mut self.usage);
                     f.remote = remote;
                     if let Some(pipe) = f.pipe.as_mut() {
                         pipe.commit_endpoint(&target_host, p, &w.meta.url);
@@ -1357,7 +1373,7 @@ impl<D: TunDevice> Tunnel<D> {
                     .as_ref()
                     .map_or(false, |d| Arc::ptr_eq(d, &out.carrier));
                 self.usage.req(direct);
-                let (ok, fail, dialed) = {
+                let (ok, fail) = {
                     let f = &mut self.flows[i];
                     let bytes = emit(out.rewrite.clone(), &w.head, &w.rest);
                     // `sub_100182BC8` — a moved endpoint (LABEL_20's block)
@@ -1383,7 +1399,6 @@ impl<D: TunDevice> Tunnel<D> {
                     let redial =
                         gate == crate::tcp_sniff::PipeReuse::Move || !same || endpoint_moved;
                     let mut fail = None;
-                    let mut dialed = false;
                     let ok = if redial {
                         // `backendCloseSocket:` — the retained write tail
                         // invalidates with the old remote.
@@ -1391,11 +1406,10 @@ impl<D: TunDevice> Tunnel<D> {
                         match out.carrier.dial(&out.target) {
                             Ok(remote) => {
                                 let _ = remote.set_nonblocking(true);
-                                Self::feed_success(&self.rules, &out.feedback);
+                                Self::feed_success(&self.rules, &out.feedback, &mut self.usage);
                                 f.remote = remote;
                                 f.carrier = Arc::clone(&out.carrier);
                                 f.direct_carried = direct;
-                                dialed = true;
                                 Self::pipe_write(f, &Arc::clone(self.net.pool()), bytes)
                             }
                             Err(e) => {
@@ -1423,14 +1437,9 @@ impl<D: TunDevice> Tunnel<D> {
                     // `setLastResult:` — the consult's own result is what a
                     // later errored disconnect feeds back through.
                     f.feedback = out.feedback.clone();
-                    (ok, fail, dialed)
+                    (ok, fail)
                 };
                 self.usage.bytes_out(self.flows[i].direct_carried, ok);
-                if dialed {
-                    self.usage.successes += 1;
-                } else if fail.is_some() {
-                    self.usage.failures += 1;
-                }
                 if let Some(m) = fail {
                     self.refuse(m);
                 }
@@ -1615,7 +1624,7 @@ impl<D: TunDevice> Tunnel<D> {
                     // `didDisconnect` with `GCDAsyncSocketErrorDomain` 7 —
                     // the plain close arm: mux/handshaked → `success`, a
                     // backend that already missed → `fallback`.
-                    Self::feed_eof(&self.rules, &f.feedback, f.failed);
+                    Self::feed_eof(&self.rules, &f.feedback, f.failed, usage);
                     f.remote_eof = true;
                     moved = true;
                 }
@@ -2038,8 +2047,7 @@ impl<D: TunDevice> Tunnel<D> {
                 if let Some(rx) = self.net.pool().get(true) {
                     // The connect arm of `PolicyFeedback` — `setFails:0`
                     // re-arms the node's one-shot absorb.
-                    Self::feed_success(&self.rules, &out.feedback);
-                    self.usage.successes += 1;
+                    Self::feed_success(&self.rules, &out.feedback, &mut self.usage);
                     self.flows.push(Flow {
                         handle: pf.handle,
                         fsm: StreamFsm::new(),
@@ -2071,7 +2079,6 @@ impl<D: TunDevice> Tunnel<D> {
             // reset it so the client sees a refusal rather than a hang.
             Err(e) => {
                 Self::feed_fail(&self.rules, &out.feedback);
-                self.usage.failures += 1;
                 self.refuse(format!("{} could not be reached: {e}", out.target));
                 self.net.tcp(pf.handle).abort();
             }
@@ -2169,8 +2176,7 @@ impl<D: TunDevice> Tunnel<D> {
             Ok(remote) => {
                 let _ = remote.set_nonblocking(true);
                 if let Some(rx) = self.net.pool().get(true) {
-                    Self::feed_success(&self.rules, &feedback);
-                    self.usage.successes += 1;
+                    Self::feed_success(&self.rules, &feedback, &mut self.usage);
                     self.flows.push(Flow {
                         handle: pf.handle,
                         fsm: StreamFsm::new(),
@@ -2205,7 +2211,6 @@ impl<D: TunDevice> Tunnel<D> {
             }
             Err(e) => {
                 Self::feed_fail(&self.rules, &feedback);
-                self.usage.failures += 1;
                 self.refuse(format!("{target} could not be reached: {e}"));
                 // `sendUnavailableMessage` — `0x80000` is set for a
                 // CONNECT, so the 503 fires.
