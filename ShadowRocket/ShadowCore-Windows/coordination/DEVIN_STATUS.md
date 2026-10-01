@@ -1,11 +1,11 @@
 # Devin 交付状态
 
-status: WORKING
-iteration: W3-001 — Windows TUN 真实收发与系统集成 + 自主推进 A1–A39（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs + usesQUICProxy udp=2 通道 / Socks5·SSocks5·HTTP·HTTPS / **Snell obfs=quic** 真 QUIC 单流 / **VMess/VLESS `mux=1`**：DLWMux* 通用 mux 层之 mux.cool 方言全克隆——cmd-3 无目标会话头 + New/Keep/End 状态机 + `parseMuxBuffer:` 逐字节读 + pump 线程派发 + 逐流唤醒管 + 数据报重组，Xray mux 服务器 TCP 双流+UDP 数据报三腿实证 / **Snell `DLWSnellSession` 全克隆**——自连锚头 + 串行 cmd-5 成员 + 零记录 FIN + 满即新连池 + 非阻塞 poll 驱动传输，Go peer 六腿实证 / Brook 全 obfs / SS·SSR 全谱 / AnyTLS / GFW.Press / Gost / HTTP2/3 / TrustTunnel / TUIC / Juicity / Hysteria1+2 / WireGuard / AmneziaWG / Mieru / SSH / OpenConnect / MASQUE / Sudoku / Lua）（控制信道 / VMess·Trojan·VLESS UDP / DoH / Snell v1–v6 全 mode+session+obfs + usesQUICProxy udp=2 通道 / Socks5·SSocks5·HTTP·HTTPS / **Snell obfs=quic**：isSingleQuic→DLWQuicSocket 真 QUIC v1 单流通道（rustls+quinn-proto），quic-go 独立 peer 双腿实证 / Brook 全 obfs + HTTP wrap 层 + DLWWSBackend 真 WS 帧层 + VMess·VLESS ws/httpupgrade/ed=/http 全 obfs 矩阵 + SS obfs 全矩阵含 TLS 伪装 + SS UDP-over-TCP v1/v2 / AnyTLS mux+padding+UoT / **ShadowsocksR 全家族**：48 加密方法 + obfs×5 + proto 全谱 + auth_chain a–f + 原生 UDP relay，Python 独立 peer 19 腿全绿 / **GFW.Press**：AES-192-CFB 帧式 + CONNECT + http:// 首写改写，Go peer 实证 / **Relay/Gost**：TLV 握手 + 4B 响应 + `[len][p]` 数据报帧，Go peer 双腿实证 / **HTTP2/HTTP3**：真 h2 CONNECT 隧道 + UoT，x/net 独立栈三腿实证 / **TrustTunnel**：_udp2+TT/1.0 UA+len4BE帧，Go peer实证 / **TUIC/Juicity**：quinn-proto 同步 QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 三腿实证 / **Hysteria+Hysteria2**：内置 HTTP/3+QPACK 层 + POST /auth（233 闸）+ v1 二进制 hello + UDP 分片/重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证 / **WireGuard**：boringtun 同源引擎 + smoltcp 栈 + reserved 戳 + xt_wgobfs（ChaCha6 PRF 混淆），wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证 / **Mieru**：分段可靠传输 + XChaCha20-Poly1305 + PBKDF2 时间盐 + 隐式/无状态 nonce + ARQ + 流量整形，mita v3.37.0 四腿实证 / **SSH**：自研 SSH-2.0 全栈克隆（banner/KEX/双认证/direct-tcpip/udpgw/hpkp），x/crypto/ssh 六腿实证 / **OpenConnect**：aggregate-auth XML + CONNECT + CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 六腿实证 / **MASQUE**：cf-connect-ip（H3 QUIC datagram + H2 fallback）+ capsule 帧 + smoltcp IP 栈，quic-go http3 / Go http2 独立栈九腿实证 / **Sudoku**：KIP+record AEAD+数独混淆+HTTP mask 全克隆，官方 Go peer 十矩阵实证 / **Lua**：DLWLuaBackend 全克隆——vendored Lua 5.3 VM + http/crypto/network/backend 四模块 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机）
+status: BLOCKED
+iteration: W3-001
 candidate_head: UNSET
 candidate_fingerprint: UNSET
 feedback_seen: R011
-updated_at: 2026-09-30
+updated_at: 2026-10-01
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 
@@ -3347,3 +3347,37 @@ resolution-only contract. Regression:
 `uuid_self_chain_is_no_forward_not_missing`.
 
 Verified (`cargo test --bin shadowcore config::`, exit 0): 31/31.
+
+A127 follow-up 9 — ordered parser events + the `-4` consult gate
+  (`core/src/tcp_sniff.rs` `RespTracker` is now an event emitter;
+  `core/src/inbound/mod.rs` pipeline + response pump; decomp
+  `on_message_begin`/`on_message_complete`/`updateRequestInfo`/
+  `setType:`): the shared tracker emits `Begin`/`Complete`/`Upgrade`/
+  `Short` in callback order so `flags & 0x8` (response-complete),
+  `flags & 0x10` (permanent raw latch) and `flags & 0x40` (bytes
+  observed) are modeled separately on each side. `-4` arm consults only
+  when a remote chunk arrived since the last consult AND the response
+  completed; `-11` continuation keeps parsing the same head after a
+  gated short consult without re-evaluating the gate. Gated arms call
+  `updateRequestInfo` semantics (clear 0x40 snapshot, seed lastXxx) and
+  reset the parser to type-1 (`setType:1`) before parsing the client
+  head; ungated arms forward raw while feeding the shared parser so a
+  head sent mid-body is consumed as response body then wedges the
+  parser dead — the NEXT remote chunk meets the stale error and latches
+  `0x10`, and client-side short consume stays `0x20000000` (unread)
+  without touching the latch. Regressions added this round:
+  `a_bare_101_latches_without_trailing_bytes`,
+  `a_head_only_response_rearms_the_consult_gate`,
+  `a_chunked_response_rearms_the_consult_gate`,
+  `two_responses_in_one_remote_chunk_still_rearm`,
+  `a_head_sent_mid_body_forwards_raw_and_the_poison_latches`; tracker
+  unit tests cover the ordered sequence, mid-body completion,
+  client-short non-latching and reset recovery. Environmental note:
+  this host's loopback intermittently holds a single write's tail
+  segment (~8s in one run, matching the origin's read timeout);
+  reproducing with raw Python sockets showed the same stall, and
+  splitting the origin's response into two sends avoids it — the test
+  helper now sends head and body prefix separately and the test reads
+  with a 12s window. `cargo test inbound::` 70/70 (exit 0); full
+  `cargo test` 1535 pass, one dns_tunnel upstream-timeout flake
+  (passes solo, exit 0); rustfmt clean.

@@ -820,12 +820,14 @@ fn spawn_response_pump(
     mine: u64,
     responded: std::sync::Arc<std::sync::atomic::AtomicU64>,
     upgraded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tracker: std::sync::Arc<std::sync::Mutex<crate::tcp_sniff::RespTracker>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        // `parseResponseWithData:` — the response bytes feed a type-2
-        // llhttp before `writeLocalWithData:`; a consume that falls short
-        // (101 pause or an error) latches `flags |= 0x10`.
-        let mut resp_tracker = crate::tcp_sniff::RespTracker::new();
+        // `parseResponseWithData:` — the response bytes feed the type-2
+        // llhttp before `writeLocalWithData:`; its callbacks raise
+        // `flags | 8` on message_complete (`| 0x10` too on a 101), while
+        // a consume that falls short latches `flags |= 0x10`.
         let mut buf = [0u8; 16384];
         loop {
             match rd.read(&mut buf) {
@@ -848,8 +850,17 @@ fn spawn_response_pump(
                         break;
                     }
                     responded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if resp_tracker.feed(&buf[..n]) {
-                        upgraded.store(true, std::sync::atomic::Ordering::Relaxed);
+                    for ev in tracker.lock().unwrap().feed(&buf[..n], true) {
+                        use crate::tcp_sniff::RespEv::*;
+                        match ev {
+                            Begin => completed.store(false, std::sync::atomic::Ordering::Relaxed),
+                            Complete => completed.store(true, std::sync::atomic::Ordering::Relaxed),
+                            Upgrade => {
+                                completed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                upgraded.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Short => upgraded.store(true, std::sync::atomic::Ordering::Relaxed),
+                        }
                     }
                     if client.write_all(&buf[..n]).is_err() {
                         let _ = rd.shutdown_write();
@@ -862,6 +873,65 @@ fn spawn_response_pump(
     })
 }
 
+/// The gated `-4` arm's prologue — `parsePipelineRequestWithData:` runs
+/// `updateRequestInfo` (clears `flags & 0x40` and seeds `lastXxx`) and
+/// `setType:1` (llhttp_reset into request mode, wiping any latched
+/// parse error) before feeding the chunk. A non-blank first byte then
+/// fires `on_message_begin`, which clears `0x2|0x4|0x8|0x20` — modeled
+/// here as the `completed` (0x8) drop; blank preamble lines lenient-skip
+/// without a begin, so they do not clear it.
+fn gated_arm_enter(
+    tracker: &std::sync::Mutex<crate::tcp_sniff::RespTracker>,
+    completed: &std::sync::atomic::AtomicBool,
+    responded: &std::sync::atomic::AtomicU64,
+    last_seen: &mut u64,
+    fires_begin: bool,
+) {
+    *last_seen = responded.load(std::sync::atomic::Ordering::Relaxed);
+    tracker.lock().unwrap().reset(false);
+    if fires_begin {
+        completed.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The ungated `-4` arm's `parseData` — the chunk feeds the shared
+/// llhttp purely for side-effects before `parseLocalData` forwards it
+/// raw. When the parser is in type-2 (response) mode the chunk parses
+/// as response bytes: a fake head's begin lowers 0x8, a fake complete
+/// raises it (and a fake 101 latches 0x10 — reachable, since the remote
+/// arm checks the flag first on the NEXT chunk); a short consume is the
+/// unread `0x20000000` marker, not 0x10. In request mode the tracker
+/// cannot model the grammar, but a fresh message's begin still clears
+/// 0x8 — `begins_request_msg` marks exactly the head-starting chunk.
+fn feed_shared_parser(
+    tracker: &std::sync::Mutex<crate::tcp_sniff::RespTracker>,
+    chunk: &[u8],
+    completed: &std::sync::atomic::AtomicBool,
+    upgraded: &std::sync::atomic::AtomicBool,
+    begins_request_msg: bool,
+) {
+    let mut t = tracker.lock().unwrap();
+    if !t.is_response() {
+        if begins_request_msg {
+            completed.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        return;
+    }
+    use crate::tcp_sniff::RespEv::*;
+    for ev in t.feed(chunk, false) {
+        match ev {
+            Begin => completed.store(false, std::sync::atomic::Ordering::Relaxed),
+            Complete => completed.store(true, std::sync::atomic::Ordering::Relaxed),
+            Upgrade => {
+                completed.store(true, std::sync::atomic::Ordering::Relaxed);
+                upgraded.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            // `flags | 0x20000000` — set but never read
+            Short => {}
+        }
+    }
+}
+
 /// Spawn the remote→client pump for the current dial generation, when
 /// both stream halves duplicate cleanly.
 fn spawn_pump(
@@ -870,6 +940,8 @@ fn spawn_pump(
     epoch: &std::sync::Arc<std::sync::atomic::AtomicU64>,
     responded: &std::sync::Arc<std::sync::atomic::AtomicU64>,
     upgraded: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    completed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tracker: &std::sync::Arc<std::sync::Mutex<crate::tcp_sniff::RespTracker>>,
 ) -> Option<std::thread::JoinHandle<()>> {
     Some(spawn_response_pump(
         rd?,
@@ -878,6 +950,8 @@ fn spawn_pump(
         epoch.load(std::sync::atomic::Ordering::Relaxed),
         std::sync::Arc::clone(responded),
         std::sync::Arc::clone(upgraded),
+        std::sync::Arc::clone(completed),
+        std::sync::Arc::clone(tracker),
     ))
 }
 
@@ -910,25 +984,35 @@ fn pipeline_forward(
     // The pump-generation counter — bumped before every `backendCloseSocket`
     // so a superseded pump's remote EOF cannot FIN the client mid-pipeline.
     let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
-    // `flags & 0x40` — "remote bytes observed since the last consulted
-    // head" (`tcpSocket:didReadData` sets it; `updateRequestInfo` clears
-    // it). A pipelined head arriving before any response flowed takes
-    // the raw `parseLocalData` arm instead: forwarded verbatim, no
-    // re-consult, no rewrite.
+    // `flags & 0x40` — "remote bytes observed since the last client
+    // chunk was processed" (`tcpSocket:didReadData` sets it; every `-4`
+    // dispatch arm and `updateRequestInfo` clear it). Modeled as a
+    // counter + `last_seen` snapshot refreshed per processed chunk.
+    // `flags & 0x8` — the consult gate's other half: set by a RESPONSE
+    // `message_complete` callback (or `writeLocalWithEarlyData:`'s mock
+    // answer), cleared by every `on_message_begin`. A head arriving
+    // while a response body is still in flight finds 0x8 low and takes
+    // the raw `parseLocalData` arm: forwarded verbatim, no re-consult.
     // `sendHTTPRewriteMock` answered through `writeLocalWithEarlyData:` —
     // that sets flags 0x40|0x8, so a mock-first connection enters the
-    // loop already response-observed.
+    // loop already response-completed.
     let responded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(if remote.is_none() {
         1
     } else {
         0
     }));
+    let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(remote.is_none()));
     // `flags & 0x10` — the upgrade latch. `parseResponseWithData:` sets it
-    // the moment the type-2 response parser leaves bytes unconsumed (a
-    // 101's paused tail, or any response parse error); the `-4` arm then
-    // takes `parseLocalData` raw forever — no parse, no consult, and
+    // the moment the type-2 response parser leaves bytes unconsumed, and
+    // the 101 `message_complete` callback sets it directly; the `-4` arm
+    // then takes `parseLocalData` raw forever — no parse, no consult, and
     // pendingData never flushes.
     let upgraded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The shared llhttp instance — remote chunks feed it in type-2 from
+    // the pump thread, ungated client chunks feed the same parser from
+    // this loop (the `-4` else-arm runs `parseData` before forwarding
+    // raw), and the gated arm's `setType:1` resets it.
+    let tracker = std::sync::Arc::new(std::sync::Mutex::new(crate::tcp_sniff::RespTracker::new()));
     let mut last_seen = 0u64;
     let mut _pump = spawn_pump(
         remote.as_ref().and_then(|r| r.dup().ok()),
@@ -936,6 +1020,8 @@ fn pipeline_forward(
         &epoch,
         &responded,
         &upgraded,
+        &completed,
+        &tracker,
     );
     // The first request's un-buffered body is still ahead of the next
     // head on `conn` — stream it to the remote (or swallow it when a
@@ -972,13 +1058,18 @@ fn pipeline_forward(
         // (wedge), while the blank head-end is lenient-skipped into
         // pendingData and the next head consults normally.
         let mut open_ungated = false;
+        // Once a gated `-4` chunk leaves the head incomplete the read
+        // tag re-arms as `-11`: every later chunk appends to
+        // pendingData and re-parses WITHOUT re-evaluating the gate —
+        // the gate is `-4`-dispatch only.
+        let mut armed = false;
         loop {
             match conn.read_line_bounded(64 * 1024) {
                 Ok(line) if line.is_empty() => return Ok(()),
                 Ok(line) => {
                     // `flags & 0x10` checked first in the -4 dispatch —
-                    // an upgraded flow forwards raw and clears 0x40 with
-                    // no parser involvement at all.
+                    // an upgraded flow forwards raw with no parser
+                    // involvement at all.
                     if upgraded.load(std::sync::atomic::Ordering::Relaxed) {
                         match remote.as_mut() {
                             Some(r) => {
@@ -995,10 +1086,19 @@ fn pipeline_forward(
                         continue;
                     }
                     let blank = line == b"\r\n" || line == b"\n";
-                    let gated = responded.load(std::sync::atomic::Ordering::Relaxed) > last_seen;
+                    // The gate is `0x40 && 0x8` — remote bytes arrived
+                    // since `updateRequestInfo` last cleared it AND a
+                    // response completed (or a mock answered). `-11`
+                    // continuations skip the evaluation entirely.
+                    let gated = armed
+                        || (responded.load(std::sync::atomic::Ordering::Relaxed) > last_seen
+                            && completed.load(std::sync::atomic::Ordering::Relaxed));
                     if open_ungated {
                         open_ungated = !blank;
                         if !gated {
+                            // mid-head continuation — no new
+                            // message_begin on the request grammar
+                            feed_shared_parser(&tracker, &line, &completed, &upgraded, false);
                             match remote.as_mut() {
                                 Some(r) => {
                                     if r.write_all(&line).is_err() || r.flush().is_err() {
@@ -1012,18 +1112,24 @@ fn pipeline_forward(
                             }
                             continue;
                         }
+                        gated_arm_enter(&tracker, &completed, &responded, &mut last_seen, blank);
+                        armed = true;
                         if blank {
+                            // lenient-skip into pendingData — the read
+                            // re-arms `-11`, so accumulation continues on
+                            // the locked arm, not a fresh `-4` dispatch
                             pending.extend_from_slice(&line);
-                        } else {
-                            void.extend_from_slice(&line);
-                            wedged = true;
+                            continue;
                         }
+                        void.extend_from_slice(&line);
+                        wedged = true;
                         continue 'heads;
                     }
                     if !gated {
                         // Ungated arm — `parseLocalData` verbatim: parseData
                         // ran only for side-effects, so the bytes forward
                         // raw whether or not they parse.
+                        feed_shared_parser(&tracker, &line, &completed, &upgraded, !blank);
                         match remote.as_mut() {
                             Some(r) => {
                                 if r.write_all(&line).is_err() || r.flush().is_err() {
@@ -1035,7 +1141,15 @@ fn pipeline_forward(
                         open_ungated = !blank;
                         continue;
                     }
-                    // Gated accumulation — a fresh head.
+                    // Gated arm entry — `parsePipelineRequestWithData:`
+                    // runs `updateRequestInfo` (clears `flags & 0x40`)
+                    // and `setType:1` (llhttp_reset into request mode)
+                    // before parseData; a non-blank first line then
+                    // fires `on_message_begin`, clearing `flags & 0x8`.
+                    if !armed {
+                        gated_arm_enter(&tracker, &completed, &responded, &mut last_seen, blank);
+                        armed = true;
+                    }
                     if head.is_empty() {
                         if blank {
                             // llhttp's lenient preamble skip — consumed,
@@ -1086,8 +1200,11 @@ fn pipeline_forward(
                         }
                         continue 'heads;
                     }
-                    let gated = responded.load(std::sync::atomic::Ordering::Relaxed) > last_seen;
+                    let gated = armed
+                        || (responded.load(std::sync::atomic::Ordering::Relaxed) > last_seen
+                            && completed.load(std::sync::atomic::Ordering::Relaxed));
                     if !gated {
+                        feed_shared_parser(&tracker, &head, &completed, &upgraded, !open_ungated);
                         match remote.as_mut() {
                             Some(r) => {
                                 if r.write_all(&head).is_err() || r.flush().is_err() {
@@ -1097,6 +1214,9 @@ fn pipeline_forward(
                             None => {}
                         }
                     } else {
+                        if !armed {
+                            gated_arm_enter(&tracker, &completed, &responded, &mut last_seen, true);
+                        }
                         void.extend_from_slice(&head);
                         wedged = true;
                     }
@@ -1283,6 +1403,7 @@ fn pipeline_forward(
                 // `sendHTTPRewriteMock` writes via `writeLocalWithEarlyData:`
                 // — it sets flags 0x40|0x8, so the next head re-consults.
                 responded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                completed.store(true, std::sync::atomic::Ordering::Relaxed);
                 if buffered.is_none() {
                     let _ = forward_body(&mut conn, None, frame);
                 }
@@ -1319,6 +1440,8 @@ fn pipeline_forward(
                 &epoch,
                 &responded,
                 &upgraded,
+                &completed,
+                &tracker,
             );
         }
         // `lookupWithPendingData:` — pendingData (lenient preamble and
@@ -5288,6 +5411,128 @@ mod tests {
         (addr, rx)
     }
 
+    /// Splits the first response around a `Content-Length` body:
+    /// answers the first head with `head` then `prefix` (a body
+    /// prefix), reports every later client chunk verbatim, writes
+    /// `tail` (the body remainder — the response's message_complete)
+    /// on the first post-prefix chunk, then answers each further
+    /// complete head with a canned `res-{from}` body. The head and
+    /// prefix go out as separate sends: a trailing fragment of one
+    /// big write can stall for seconds on this host's loopback.
+    fn split_body_origin(
+        head: &'static [u8],
+        prefix: &'static [u8],
+        tail: &'static [u8],
+        from: usize,
+    ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            // nodelay — a partial-body write must not sit behind Nagle
+            let _ = s.set_nodelay(true);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            loop {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        buf.extend_from_slice(&b[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..p + 4).collect();
+                            let _ = tx.send(head);
+                            break;
+                        }
+                    }
+                }
+            }
+            if s.write_all(head).is_err() || s.write_all(prefix).is_err() {
+                return;
+            }
+            let mut tailed = false;
+            let mut n_resp = from;
+            loop {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        buf.extend_from_slice(&b[..n]);
+                        let _ = tx.send(b[..n].to_vec());
+                        if !tailed {
+                            if s.write_all(tail).is_err() {
+                                return;
+                            }
+                            tailed = true;
+                        }
+                        while let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let _head: Vec<u8> = buf.drain(..p + 4).collect();
+                            let body = format!("res-{n_resp}");
+                            n_resp += 1;
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            if s.write_all(reply.as_bytes()).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (addr, rx)
+    }
+
+    /// Answers the first head with `reply` verbatim and every later
+    /// complete head with a canned `res-{from}` body, reporting each
+    /// drained head on the channel.
+    fn scripted_origin(
+        reply: &'static [u8],
+        mut n_resp: usize,
+    ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            let mut first = true;
+            loop {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        buf.extend_from_slice(&b[..n]);
+                        while let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..p + 4).collect();
+                            let _ = tx.send(head);
+                            let out = if first {
+                                first = false;
+                                reply.to_vec()
+                            } else {
+                                let body = format!("res-{n_resp}");
+                                n_resp += 1;
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                                .into_bytes()
+                            };
+                            if s.write_all(&out).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (addr, rx)
+    }
+
     /// `parseResponseWithData:` — the type-2 response parser pauses at a
     /// 101's message_complete; the server's first frame is already past
     /// the pause point, so the consume falls short and `flags |= 0x10`.
@@ -5395,6 +5640,254 @@ mod tests {
             vec!["o.test:80".to_string()],
             "still one dial — the latched flow never re-consults"
         );
+    }
+
+    /// The 101 latch fires in `on_message_complete` itself — the reply
+    /// needs no trailing frame. A bare `101 …\r\n\r\n` settles the flow
+    /// raw before any post-upgrade byte exists.
+    #[test]
+    fn a_bare_101_latches_without_trailing_bytes() {
+        let (origin, got) =
+            raw_origin(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n");
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult("FINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"GET http://u.test/chat HTTP/1.1\r\nHost: u.test\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .unwrap();
+        let rep = read_until_count(&mut c, b"101", 1);
+        assert!(String::from_utf8_lossy(&rep).contains("Switching Protocols"));
+        // the pump sets the latch before the client ever sees the head —
+        // a request-shaped blob still forwards raw, no consult, no dial
+        c.write_all(b"GET http://z.test/z HTTP/1.1\r\nHost: z.test\r\n\r\n")
+            .unwrap();
+        let acc = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let needle = b"z.test/z";
+        assert!(
+            acc.windows(needle.len()).any(|w| w == needle),
+            "the post-101 head stays raw on the same remote: {}",
+            String::from_utf8_lossy(&acc)
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["u.test:80".to_string()],
+            "one dial — the bare 101 latched on message_complete"
+        );
+    }
+
+    /// `flags & 0x8` — the consult gate needs a COMPLETED response, not
+    /// just response bytes. A head sent while the body is still in
+    /// flight takes the raw `parseLocalData` arm verbatim — the shared
+    /// type-2 parser consumes those bytes as the in-flight body, then
+    /// errors on the head-shaped rest, so the parser wedges dead and the
+    /// NEXT remote chunk latches `0x10`: everything after flows raw.
+    #[test]
+    fn a_head_sent_mid_body_forwards_raw_and_the_poison_latches() {
+        let (origin, got) = split_body_origin(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n",
+            b"res-0",
+            b"res-1",
+            2,
+        );
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult("FINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        // a generous read: loopback on this host has been seen holding a
+        // write's tail segment for seconds
+        fn read_for(c: &mut TcpStream, needle: &[u8], secs: u64) -> Vec<u8> {
+            let mut acc = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < deadline && !acc.windows(needle.len()).any(|w| w == needle) {
+                let mut b = [0u8; 2048];
+                match c.read(&mut b) {
+                    Ok(0) => break,
+                    Ok(m) => acc.extend_from_slice(&b[..m]),
+                    Err(_) if Instant::now() < deadline => continue,
+                    Err(_) => break,
+                }
+            }
+            acc
+        }
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_for(&mut c, b"Content-Length: 10", 12);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("200 OK"),
+            "the partial response head arrived: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        // mid-body — 0x40 set, 0x8 still low → raw arm, verbatim
+        c.write_all(b"GET http://w.test/b HTTP/1.1\r\nHost: w.test\r\n\r\n")
+            .unwrap();
+        // the client-fed head completes the parser's body count then
+        // dies on its tail — the remote tail chunk latches 0x10
+        let rep = read_for(&mut c, b"res-2", 12);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("res-2"),
+            "tail + the raw head's own reply flowed: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        c.write_all(b"GET http://q.test/c HTTP/1.1\r\nHost: q.test\r\n\r\n")
+            .unwrap();
+        let rep = read_for(&mut c, b"res-3", 12);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("res-3"),
+            "latched heads keep forwarding to the same remote: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        let mut acc = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match got.recv_timeout(Duration::from_secs(2)) {
+                Ok(chunk) => {
+                    acc.extend_from_slice(&chunk);
+                    if acc.windows(9).any(|w| w == b"q.test/c") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        for needle in [
+            b"GET http://w.test/b HTTP/1.1",
+            b"GET http://q.test/c HTTP/1.1",
+        ]
+        .into_iter()
+        {
+            assert!(
+                acc.windows(needle.len()).any(|w| w == needle),
+                "{:?} forwarded verbatim: {}",
+                String::from_utf8_lossy(needle),
+                String::from_utf8_lossy(&acc)
+            );
+        }
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["o.test:80".to_string()],
+            "one dial — mid-body + post-latch heads never consult"
+        );
+    }
+
+    /// A chunked response ends at its `0\r\n\r\n` terminator — the
+    /// message_complete there re-arms `0x8`, so the next head re-arms
+    /// the consult gate instead of riding raw.
+    #[test]
+    fn a_chunked_response_rearms_the_consult_gate() {
+        let (origin, _got) = scripted_origin(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nres-0\r\n0\r\n\r\n",
+            1,
+        );
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult("USER-AGENT,*stop*,REJECT\nFINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-0", 1);
+        assert!(String::from_utf8_lossy(&rep).contains("chunked"));
+        c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\nUser-Agent: stop\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"Content-Length: 0", 1);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("200 OK"),
+            "the consulted head took the reject answer: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["o.test:80".to_string()],
+            "one dial — the gate re-armed and consulted"
+        );
+    }
+
+    /// Head-only responses (204/304/1xx) complete at the blank line —
+    /// the gate re-arms without waiting for a body that never comes.
+    #[test]
+    fn a_head_only_response_rearms_the_consult_gate() {
+        let (origin, _got) = scripted_origin(b"HTTP/1.1 204 No Content\r\n\r\n", 1);
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult("USER-AGENT,*stop*,REJECT\nFINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"204", 1);
+        assert!(String::from_utf8_lossy(&rep).contains("No Content"));
+        c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\nUser-Agent: stop\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"Content-Length: 0", 1);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("200 OK"),
+            "post-204 head consulted: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(*targets.lock().unwrap(), vec!["o.test:80".to_string()]);
+    }
+
+    /// Two responses inside ONE remote chunk emit their begin/complete
+    /// pairs in order — the gate sees the settled `0x8`, not a mid-pair
+    /// state, and the next head consults.
+    #[test]
+    fn two_responses_in_one_remote_chunk_still_rearm() {
+        let (origin, _got) = scripted_origin(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nres-0\
+              HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nres-1",
+            2,
+        );
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult("USER-AGENT,*stop*,REJECT\nFINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        // req-b goes out before any response — ungated raw arm, both
+        // pipelined answers then land inside one remote chunk
+        c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 3);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("res-2"),
+            "the pair plus req-b's answer arrived: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        c.write_all(b"GET http://o.test/c HTTP/1.1\r\nHost: o.test\r\nUser-Agent: stop\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"Content-Length: 0", 1);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("200 OK"),
+            "the gate re-armed after the in-chunk pair: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(*targets.lock().unwrap(), vec!["o.test:80".to_string()]);
     }
 
     /// A CONNECT is not a plain-HTTP request — the same nameless REJECT

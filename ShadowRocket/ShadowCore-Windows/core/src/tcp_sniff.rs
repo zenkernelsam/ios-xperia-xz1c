@@ -2678,42 +2678,114 @@ impl HttpPipe {
 }
 
 /// `parseResponseWithData:`'s type-2 tracker for the shared-listener
-/// side. The binary feeds every remote chunk to the llhttp response
-/// parser and latches `flags |= 0x10` the moment the parser leaves
-/// bytes unconsumed (`v11 != length`) — an upgrade-complete pause after
-/// 101, or any parse error. The 0x10 arm then bypasses even the
-/// side-effect parse: every later client chunk takes `parseLocalData`
-/// raw, and pendingData never flushes (only the consult path sends it).
-/// `feed` reports that latch — once it fires, client→remote bytes are
-/// opaque forever.
+/// side — the *same* llhttp instance the `-4` arm's `parseData` calls
+/// feed, so it models the parser's flag-emitting callbacks, not just
+/// framing:
+///
+/// * `on_message_begin` clears `flags & (0x2|0x4|0x8|0x20)` — a response
+///   head starting lowers `0x8` again (`RespEv::Begin`).
+/// * `on_message_complete` with parser type 2 sets `flags | 8` — a fully
+///   consumed response re-arms the `-4` consult gate (`RespEv::Complete`).
+///   On a 101 it *also* sets `| 0x10` there and then — the upgrade latch
+///   does not wait for trailing bytes (`RespEv::Upgrade`).
+/// * `parseResponseWithData:` itself latches `| 0x10` whenever `parseData`
+///   consumed less than the chunk (`RespEv::Short`) — parse errors land
+///   at the error offset. On the CLIENT side the ungated `-4` arm marks
+///   the unread `0x20000000` instead, so callers apply `Short` only for
+///   remote bytes.
+/// * Once `0x10` is set both arms skip the parse entirely — the tracker
+///   goes quiet.
+/// * A llhttp error latches inside the parser: every later `parseData`
+///   returns instantly. Modeled as `dead` — no more events; on remote
+///   chunks the stale error offset keeps reading as a short consume, so
+///   `Short` keeps reporting.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RespEv {
+    Begin,
+    Complete,
+    Upgrade,
+    Short,
+}
+
 pub(crate) struct RespTracker {
     st: RespSt,
-    /// the parser paused at a 101's message-complete — any further byte
-    /// is past the pause point and latches 0x10 on arrival
-    upgraded: bool,
-    /// `flags & 0x10` — latched
-    done: bool,
+    /// `flags & 0x10` — latched: no parse runs and no events emit
+    latched: bool,
+    /// the parser's own error latch — events stop but `0x10` does not
+    /// rise by itself on the client-fed arm
+    dead: bool,
+    /// the current head already emitted `Begin`
+    begun: bool,
+    /// the shared parser is in type-2 (response) mode — set by
+    /// `parseResponseWithData:`'s `setType:2`, cleared by the gated
+    /// `-4` arm's `setType:1`. Client chunks fed while the parser is in
+    /// REQUEST mode follow a different grammar this tracker does not
+    /// model.
+    in_response: bool,
 }
 
 impl RespTracker {
     pub(crate) fn new() -> Self {
         RespTracker {
             st: RespSt::Head(Vec::new()),
-            upgraded: false,
-            done: false,
+            latched: false,
+            dead: false,
+            begun: false,
+            in_response: false,
         }
     }
 
-    /// Feed one remote chunk; returns the latched `flags & 0x10`.
-    pub(crate) fn feed(&mut self, chunk: &[u8]) -> bool {
-        if self.done {
-            return true;
+    /// `setType:` — the gated `-4` arm resets the shared parser into
+    /// request mode before feeding the new head (and the mock-answer
+    /// path resets it to response mode): llhttp's state and a latched
+    /// parse error both wipe. The stream-level `0x10` latch is
+    /// unaffected (and unreachable — the latched arm runs first).
+    pub(crate) fn reset(&mut self, response: bool) {
+        self.st = RespSt::Head(Vec::new());
+        self.begun = false;
+        self.dead = false;
+        self.in_response = response;
+    }
+
+    /// Whether the shared parser is currently in type-2 (response)
+    /// mode — the grammar an ungated client chunk would be parsed with.
+    pub(crate) fn is_response(&self) -> bool {
+        self.in_response
+    }
+
+    /// Feed one chunk; returns the ordered callback/flag events.
+    /// `remote` distinguishes the `-6` response path (a `Short` latches
+    /// `0x10`, and the chunk itself flips the parser to type-2) from the
+    /// ungated `-4` client arm (same shared parser — same grammar
+    /// side-effects — but a `Short` there is only the unread
+    /// `0x20000000`, and a chunk arriving while the parser is in request
+    /// mode feeds llhttp's REQUEST grammar instead, which this tracker
+    /// does not model).
+    pub(crate) fn feed(&mut self, chunk: &[u8], remote: bool) -> Vec<RespEv> {
+        let mut ev = Vec::new();
+        if self.latched {
+            return ev;
         }
-        if self.upgraded {
-            if !chunk.is_empty() {
-                self.done = true;
+        if remote {
+            // `parseResponseWithData:` — `setType:2` when the parser is
+            // still in request mode (that call also wipes a latched
+            // error, so `dead` clears on the mode switch)
+            if !self.in_response {
+                self.reset(true);
             }
-            return self.done;
+            self.in_response = true;
+        } else if !self.in_response {
+            return ev;
+        }
+        if self.dead {
+            if remote {
+                // stale error offset != chunk length → the arm latches
+                // `0x10` even though no callback runs — and with 0x10
+                // set, later chunks skip `parseData` entirely
+                ev.push(RespEv::Short);
+                self.latched = true;
+            }
+            return ev;
         }
         let mut rest: Vec<u8> = chunk.to_vec();
         loop {
@@ -2722,42 +2794,64 @@ impl RespTracker {
                     RespSt::Head(b) => b,
                     _ => unreachable!(),
                 };
+                if !self.begun && !rest.is_empty() {
+                    // first byte of a fresh message — `on_message_begin`
+                    // clears 0x8/0x4/0x2/0x20 on the stream
+                    ev.push(RespEv::Begin);
+                    self.begun = true;
+                }
                 buf.extend_from_slice(&rest);
                 rest.clear();
                 match scan_resp_head(&buf) {
-                    // consumed the whole chunk into an incomplete head —
-                    // `v11 == length`, no latch
                     HeadScan::More => {
                         self.st = RespSt::Head(buf);
-                        return false;
+                        return ev;
                     }
-                    // `parseData` stopped at the error offset — a short
-                    // consume latches 0x10
+                    // `parseData` stopped at the error offset
                     HeadScan::Bad => {
-                        self.done = true;
-                        return true;
+                        ev.push(RespEv::Short);
+                        self.dead = true;
+                        if remote {
+                            self.latched = true;
+                        }
+                        return ev;
                     }
                     HeadScan::Done(next, used) => {
                         rest = buf.split_off(used);
                         if matches!(next, RespSt::Opaque) && buf101(&buf) {
-                            // 101 — message_complete pauses the parser:
-                            // this chunk's tail is already unconsumed
-                            self.upgraded = true;
-                            self.st = RespSt::Opaque;
-                            if !rest.is_empty() {
-                                self.done = true;
-                            }
-                            return self.done;
+                            // 101 — message_complete sets `0x8 | 0x10`
+                            // and llhttp pauses for the upgrade: even a
+                            // clean head end is past the pause point
+                            ev.push(RespEv::Upgrade);
+                            self.latched = true;
+                            return ev;
                         }
                         self.st = next;
+                        if matches!(self.st, RespSt::Body(0)) {
+                            // CL:0 completes at headers — fall into the
+                            // re-armed head state
+                            self.st = RespSt::Head(Vec::new());
+                        }
+                        if matches!(self.st, RespSt::Head(_)) {
+                            // head-only codes (1xx/204/304) and zero
+                            // bodies fire message_complete on the spot
+                            self.begun = false;
+                            ev.push(RespEv::Complete);
+                        }
                     }
                 }
             } else {
                 if rest.is_empty() {
-                    return false;
+                    return ev;
                 }
+                let was_mid = !matches!(self.st, RespSt::Opaque | RespSt::Head(_));
                 let n = resp_consume(&mut self.st, &rest);
                 rest.drain(..n);
+                if was_mid && matches!(self.st, RespSt::Head(_)) {
+                    // body/chunked terminal drained — message_complete
+                    ev.push(RespEv::Complete);
+                    self.begun = false;
+                }
             }
         }
     }
@@ -3515,5 +3609,88 @@ mod tests {
         // the completing write re-arms again post-consult latch
         p.feed_resp(b"gth: 0\r\n\r\n");
         assert!(matches!(p.feed_req(HEAD2), PipeAct::Consult));
+    }
+
+    /// The ordered event stream — `on_message_begin` drops 0x8 per
+    /// fresh head, `message_complete` raises it, and a 101's complete
+    /// latches `0x10` on the spot.
+    #[test]
+    fn resp_tracker_begin_complete_upgrade_sequence() {
+        let mut t = RespTracker::new();
+        // remote feed flips the parser to type-2 (`parseResponseWithData:`)
+        let ev = t.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true);
+        assert_eq!(ev, vec![RespEv::Begin, RespEv::Complete]);
+        assert!(t.is_response());
+        // two pipelined responses in one chunk — begin/complete pairs
+        // in order, so the stream-side flags settle on the LAST
+        let ev = t.feed(
+            b"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+            true,
+        );
+        assert_eq!(
+            ev,
+            vec![
+                RespEv::Begin,
+                RespEv::Complete,
+                RespEv::Begin,
+                RespEv::Complete
+            ]
+        );
+        // a bare 101 — Upgrade latches immediately, no trailing bytes needed
+        let ev = t.feed(b"HTTP/1.1 101 Switching Protocols\r\n\r\n", true);
+        assert_eq!(ev, vec![RespEv::Begin, RespEv::Upgrade]);
+        // latched: nothing parses anymore
+        assert!(t.feed(b"HTTP/1.1 500\r\n\r\n", true).is_empty());
+    }
+
+    /// A body split across chunks completes only when the declared
+    /// length drains — mid-body the 0x8 gate stays low.
+    #[test]
+    fn resp_tracker_mid_body_then_complete() {
+        let mut t = RespTracker::new();
+        let ev = t.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab", true);
+        assert_eq!(ev, vec![RespEv::Begin]);
+        assert_eq!(t.feed(b"cd", true), vec![RespEv::Complete]);
+    }
+
+    /// The client-fed arm shares the parser but not the flag: a short
+    /// consume there is `0x20000000` (unread), and a parser error must
+    /// NOT raise 0x10 — it latches only once a REMOTE chunk meets the
+    /// stale error offset.
+    #[test]
+    fn resp_tracker_client_short_never_latches() {
+        let mut t = RespTracker::new();
+        let ev = t.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true);
+        assert_eq!(ev, vec![RespEv::Begin, RespEv::Complete]);
+        // client bytes parse as response grammar (type-2 still armed):
+        // malformed → dead, but the stream flag stays clean
+        let ev = t.feed(b"BOGUS RESPONSE\r\n\r\n", false);
+        assert_eq!(ev, vec![RespEv::Begin, RespEv::Short]);
+        // more client bytes: the parser error is latched inside llhttp,
+        // yet still no events — 0x10 only rises on the remote path
+        assert!(t.feed(b"more junk", false).is_empty());
+        // a remote chunk now hits the stale error → Short → latched
+        assert_eq!(
+            t.feed(b"HTTP/1.1 200 OK\r\n\r\n", true),
+            vec![RespEv::Short]
+        );
+        assert!(t.feed(b"anything", true).is_empty());
+    }
+
+    /// `setType:1` — a gated client arm wipes the parser error and the
+    /// response mode before the new head's parse.
+    #[test]
+    fn resp_tracker_reset_recovers_dead_and_mode() {
+        let mut t = RespTracker::new();
+        t.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true);
+        t.feed(b"junk", false); // dead inside the response grammar
+        t.reset(false);
+        assert!(!t.is_response());
+        // request mode: client chunks feed the request grammar — the
+        // tracker models no events there
+        assert!(t.feed(b"GET /x HTTP/1.1\r\n", false).is_empty());
+        // the next remote chunk re-enters response mode cleanly
+        let ev = t.feed(b"HTTP/1.1 204 No Content\r\n\r\n", true);
+        assert_eq!(ev, vec![RespEv::Begin, RespEv::Complete]);
     }
 }
