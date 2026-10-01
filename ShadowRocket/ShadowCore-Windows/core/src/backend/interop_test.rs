@@ -90,6 +90,15 @@ impl Drop for NodeProc {
 /// started` log line (works for UDP inbounds a TCP probe cannot see).
 /// Panics — never skips — when the exe is absent or refuses to listen.
 pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, NodeProc) {
+    sing_box_node_with_outbound(inbound_json, r#"{"type":"direct","tag":"out"}"#)
+}
+
+/// `sing_box_node` with an explicit `outbounds` member — for cells where
+/// sing-box is the *client* and the wire under test is our own inbound.
+pub(crate) fn sing_box_node_with_outbound(
+    inbound_json: &str,
+    outbound_json: &str,
+) -> (u16, NodeProc) {
     let cell = CELL.lock().unwrap_or_else(|e| e.into_inner());
     let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..\\.tools\\peers\\sing-box-1.14.1-windows-amd64\\sing-box.exe");
@@ -113,11 +122,12 @@ pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, NodeProc) {
         .to_string_lossy()
         .replace('\\', "/");
     let cfg = format!(
-        r#"{{"log":{{"level":"debug"}},"inbounds":[{}],"outbounds":[{{"type":"direct","tag":"out"}}]}}"#,
+        r#"{{"log":{{"level":"debug"}},"inbounds":[{}],"outbounds":[{}]}}"#,
         inbound_json
             .replace("__PORT__", &port.to_string())
             .replace("__CERT__", &cert)
-            .replace("__KEY__", &key)
+            .replace("__KEY__", &key),
+        outbound_json
     );
     let cfg_path = dir.join("config.json");
     std::fs::write(&cfg_path, &cfg).unwrap();
@@ -312,5 +322,80 @@ mod chain_tests {
             r#"{"type":"http","tag":"up","listen":"127.0.0.1","listen_port":__PORT__}"#,
             false,
         );
+    }
+}
+
+/// The reverse direction — sing-box as the *client* of our own socks5/http
+/// inbounds, so our server-side greeting and CONNECT parsing are checked
+/// against an implementation we did not write.
+#[cfg(test)]
+mod inbound_tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Boot our inbound on a thread with a Direct backend; returns its port.
+    fn serve_our_inbound(mode: crate::inbound::Mode) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let backend: Arc<dyn crate::backend::Backend> =
+            Arc::from(crate::backend::direct::new(&Default::default()).expect("direct"));
+        std::thread::spawn(move || crate::inbound::serve(l, backend, mode, None, false, None));
+        port
+    }
+
+    /// `CONNECT` through sing-box's own http inbound — its outbound then
+    /// speaks the protocol under test to our listener.
+    fn connect_via_sing_box(sb_port: u16, target: std::net::SocketAddr) -> TcpStream {
+        let mut c = TcpStream::connect(("127.0.0.1", sb_port)).unwrap();
+        c.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1024];
+        while !head.ends_with(b"\r\n\r\n") {
+            let n = c.read(&mut b).expect("connect reply");
+            assert!(n > 0, "sing-box closed the CONNECT");
+            head.extend_from_slice(&b[..n]);
+        }
+        let status = String::from_utf8_lossy(&head);
+        assert!(
+            status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200"),
+            "CONNECT rejected: {status}"
+        );
+        c
+    }
+
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn our_socks5_inbound_serves_a_sing_box_client() {
+        let our_port = serve_our_inbound(crate::inbound::Mode::Socks5);
+        let origin = echo_origin();
+        let inbound = r#"{"type":"http","tag":"in","listen":"127.0.0.1","listen_port":__PORT__}"#;
+        let outbound = format!(
+            r#"{{"type":"socks","tag":"up","server":"127.0.0.1","server_port":{our_port}}}"#
+        );
+        let (port, mut node_proc) = sing_box_node_with_outbound(inbound, &outbound);
+        let c = connect_via_sing_box(port, origin);
+        let mut s = crate::io_util::TcpStreamBox(c);
+        assert_echo(&mut s, b"SHADOWCORE-ORIGIN-OK", "sb-client/our-socks5");
+        let _ = node_proc.kill();
+    }
+
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn our_http_inbound_serves_a_sing_box_client() {
+        let our_port = serve_our_inbound(crate::inbound::Mode::Http);
+        let origin = echo_origin();
+        let inbound = r#"{"type":"http","tag":"in","listen":"127.0.0.1","listen_port":__PORT__}"#;
+        let outbound = format!(
+            r#"{{"type":"http","tag":"up","server":"127.0.0.1","server_port":{our_port}}}"#
+        );
+        let (port, mut node_proc) = sing_box_node_with_outbound(inbound, &outbound);
+        let c = connect_via_sing_box(port, origin);
+        let mut s = crate::io_util::TcpStreamBox(c);
+        assert_echo(&mut s, b"SHADOWCORE-ORIGIN-OK", "sb-client/our-http");
+        let _ = node_proc.kill();
     }
 }
