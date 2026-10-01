@@ -289,9 +289,11 @@ impl<S: Read + Write> ShadowTlsStream<S> {
     // ------------------------------------------------------------------
 
     /// `handshake3`'s ServerHello arm: `body[6..38]` is the server random;
-    /// seeds `rx`/`tx`, the XOR pad, and the TLS 1.3 flag.
+    /// seeds `rx`/`tx`, the XOR pad, and the TLS 1.3 flag. One-shot like
+    /// sing-shadowtls (`readHMAC == nil`): a TLS 1.3 HelloRetryRequest is
+    /// also a `serverHello` record and must not re-seed.
     fn server_hello(&mut self) {
-        if self.body.len() < 0x27 || self.body[0] != 2 {
+        if self.has_srand || self.body.len() < 0x27 || self.body[0] != 2 {
             return;
         }
         self.srand.copy_from_slice(&self.body[6..38]);
@@ -328,6 +330,13 @@ impl<S: Read + Write> ShadowTlsStream<S> {
         };
         rx.update(&self.body[4..]);
         if hmac_sum(rx, 4)[..4] != self.body[..4] {
+            if std::env::var_os("SC_STLS_TRACE").is_some() {
+                eprintln!(
+                    "stls: tag mismatch, hdr={:02x?} body[0..16]={:02x?}",
+                    &self.hdr[..5],
+                    &self.body[..self.body.len().min(16)]
+                );
+            }
             return false;
         }
         let pad = match self.xor_pad {
@@ -336,6 +345,15 @@ impl<S: Read + Write> ShadowTlsStream<S> {
         };
         for i in 4..self.body.len() {
             self.body[i] ^= pad[(i - 4) & 0x1F];
+        }
+        if std::env::var_os("SC_STLS_TRACE").is_some() {
+            eprintln!(
+                "stls: decoded {}B srand={:02x?} pad0={:02x?} body0={:02x?}",
+                self.body.len(),
+                &self.srand[..4],
+                &pad[..4],
+                &self.body[4..self.body.len().min(12)]
+            );
         }
         self.body.drain(..4);
         let l = (self.body.len() as u16).to_be_bytes();
@@ -350,6 +368,14 @@ impl<S: Read + Write> ShadowTlsStream<S> {
     fn pump_handshake(&mut self) -> io::Result<bool> {
         if !self.fill_record()? {
             return Ok(false);
+        }
+        if std::env::var_os("SC_STLS_TRACE").is_some() {
+            eprintln!(
+                "stls: hs frame type={:#04x} len={} body0={:#04x}",
+                self.hdr[0],
+                self.body_need,
+                self.body.first().copied().unwrap_or(0)
+            );
         }
         match self.hdr[0] {
             HANDSHAKE => {
@@ -369,6 +395,52 @@ impl<S: Read + Write> ShadowTlsStream<S> {
         }
         self.reset_frame();
         Ok(true)
+    }
+
+    /// v3 handshake tail — consume server records until one masked appdata
+    /// frame verifies. The mimic flight's plaintext is camouflage only and
+    /// is never delivered upward: rustls cannot complete this handshake
+    /// anyway because `forge_hello` rewrote the ClientHello's session id
+    /// *on the wire*, after rustls already hashed it into the handshake
+    /// transcript (PacketTunnel's `generateSessionId:` is an OpenSSL
+    /// hello-construction callback — the forged sid lands inside the
+    /// hashed bytes; rustls has no such hook). The v3 switch does not need
+    /// the mimic handshake to finish: the server only requires the forged
+    /// sid plus a correctly chained tagged frame.
+    fn wait_authorized(&mut self) -> io::Result<()> {
+        loop {
+            if !self.fill_record()? {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            if std::env::var_os("SC_STLS_TRACE").is_some() {
+                eprintln!(
+                    "stls: auth frame type={:#04x} len={} body0={:#04x}",
+                    self.hdr[0],
+                    self.body_need,
+                    self.body.first().copied().unwrap_or(0)
+                );
+            }
+            match self.hdr[0] {
+                HANDSHAKE => self.server_hello(),
+                CCS => {}
+                APPDATA => {
+                    if self.verify_and_decode() {
+                        self.reset_frame();
+                        return Ok(());
+                    }
+                    self.reset_frame();
+                    // An unmasked/failed-verify flight means the server
+                    // fell back (bad password, non-v3 peer) — reset like
+                    // the binary's `sendTLSAlert` path.
+                    return Err(self.alert_and_reset());
+                }
+                _ => {
+                    self.reset_frame();
+                    return Err(io::Error::from(io::ErrorKind::ConnectionReset));
+                }
+            }
+            self.reset_frame();
+        }
     }
 
     /// Forward the buffered record to the caller; v2 also feeds the
@@ -470,6 +542,10 @@ impl<S: Read + Write> ShadowTlsStream<S> {
             let mut rec: Vec<u8> = self.wrec.drain(..5 + len).collect();
             if rec[0] == HANDSHAKE && !self.sid_done && self.v3 && rec.len() > 5 && rec[5] == 1 {
                 self.sid_done = true;
+                if std::env::var_os("SC_STLS_TRACE").is_some() {
+                    let sid_len = rec.get(5 + 38).copied().unwrap_or(255);
+                    eprintln!("stls: clienthello sid_len={sid_len} rec_len={}", rec.len());
+                }
                 rec = self.forge_hello(rec);
             }
             if rec[0] == CCS {
@@ -746,9 +822,21 @@ pub fn connect(
             format!("bad peer {peer:?}: {e}"),
         )
     })?;
-    let conn = ClientConnection::new(Arc::new(config), name)
+    let mut conn = ClientConnection::new(Arc::new(config), name)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    {
+    if cfg.version == 3 {
+        // The forged session id only exists on the wire — rustls hashed the
+        // original hello — so the mimic handshake's encrypted flight can
+        // never authenticate for us. Per the v3 protocol that is fine: the
+        // server switches on the forged sid plus the chained tagged frame,
+        // not on the mimic handshake completing. Generate the ClientHello
+        // through rustls (`write_tls` emits just the pending first flight),
+        // then drive the parser until the server's masked frame verifies.
+        conn.write_tls(&mut stls)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("handshake: {e}")))?;
+        drop(conn);
+        stls.wait_authorized()?;
+    } else {
         let mut owned = StreamOwned::new(conn, &mut stls);
         while owned.conn.is_handshaking() {
             owned.conn.complete_io(&mut owned.sock).map_err(|e| {

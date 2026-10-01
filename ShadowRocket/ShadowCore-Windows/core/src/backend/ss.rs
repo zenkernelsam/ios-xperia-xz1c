@@ -3056,4 +3056,79 @@ mod tests {
         assert_udp_echo(&mut *chan, b"SHADOWCORE-ORIGIN-OK", "ss-udp/sing-box");
         let _ = node_proc.kill();
     }
+
+    /// shadow-tls v3 through sing-box — the mimic handshake is proxied to
+    /// a real rustls TLS server (quic.test leaf), the HMAC switch rides a
+    /// forged handshake record, then shadowsocks AEAD flows via the
+    /// inbound's `detour`. One cell pins the whole chain.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn shadowtls_wraps_shadowsocks_through_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_echo, echo_origin, sing_box_node};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use std::sync::Arc;
+
+        // The mimic target — sing-box relays the ClientHello/ServerHello
+        // flight here while it watches for the v3 switch.
+        let mimic_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mimic_port = mimic_l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        CertificateDer::from(crate::doq::tests::pem_der(
+                            crate::doq::tests::LEAF_PEM,
+                        )),
+                        CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::CA_PEM)),
+                    ],
+                    PrivateKeyDer::try_from(crate::doq::tests::pem_der(crate::doq::tests::KEY_PEM))
+                        .expect("key"),
+                )
+                .expect("tls cfg");
+            if let Ok((sock, _)) = mimic_l.accept() {
+                let conn = rustls::ServerConnection::new(Arc::new(cfg)).unwrap();
+                let mut owned = rustls::StreamOwned::new(conn, sock);
+                loop {
+                    match owned.conn.complete_io(&mut owned.sock) {
+                        Ok(_) => {
+                            if !owned.conn.is_handshaking() && !owned.conn.wants_write() {
+                                break;
+                            }
+                        }
+                        // The client abandons the mimic flight once the
+                        // v3 switch is authorized — EOF/reset here is the
+                        // server tearing down the camouflage session.
+                        Err(_) => return,
+                    }
+                }
+                let mut sink = [0u8; 4096];
+                while owned.read(&mut sink).map(|n| n > 0).unwrap_or(false) {}
+            }
+        });
+
+        let ss_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let origin = echo_origin();
+        let inbound = format!(
+            r#"{{"type":"shadowtls","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"version":3,"users":[{{"name":"t","password":"shadowcore-stls"}}],"handshake":{{"server":"127.0.0.1","server_port":{mimic_port}}},"detour":"ssin"}},{{"type":"shadowsocks","tag":"ssin","listen":"127.0.0.1","listen_port":{ss_port},"method":"aes-256-gcm","password":"shadowcore-ss"}}"#,
+        );
+        let (port, mut node_proc) = sing_box_node(&inbound);
+        let mut s = node("127.0.0.1", port);
+        s.password = "shadowcore-ss".into();
+        s.method = "aes-256-gcm".into();
+        s.plugin = "shadow-tls".into();
+        s.plugin_param =
+            r#"{"version":3,"host":"quic.test","password":"shadowcore-stls","allowInsecure":true}"#
+                .into();
+        let backend = new(&s).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the shadowtls-wrapped sing-box node");
+        assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "shadowtls+ss/sing-box");
+        let _ = node_proc.kill();
+    }
 }
