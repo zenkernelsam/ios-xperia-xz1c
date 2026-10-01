@@ -33,7 +33,10 @@ if (Test-Path -LiteralPath $shadowLlvm) {
     # Encoded rustflags keep the space in the project path intact.
     $shadowStatic = Join-Path $shadowTools 'lib-static'
     if (Test-Path -LiteralPath (Join-Path $shadowStatic 'libunwind.a')) {
-        $env:CARGO_ENCODED_RUSTFLAGS = "-L" + [char]0x1f + $shadowStatic
+        # +crt-static links libunwind.a (and the CRT) in, so the exe needs no
+        # runtime DLL beside it - the single-file deployment shape.
+        $env:CARGO_ENCODED_RUSTFLAGS = "-C" + [char]0x1f + "target-feature=+crt-static" +
+            [char]0x1f + "-L" + [char]0x1f + $shadowStatic
     }
 }
 if (Test-Path -LiteralPath (Join-Path $shadowTools 'go/bin/go.exe')) {

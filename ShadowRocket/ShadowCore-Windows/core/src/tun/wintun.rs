@@ -905,21 +905,10 @@ pub(crate) mod tests {
         let mut dev = Wintun::open(7).expect("create ShadowCore7 adapter");
         assert_eq!(dev.name(), "ShadowCore7");
         let (local, peer) = ("10.99.0.1", "10.99.0.2");
-        let status = Command::new("netsh")
-            .args([
-                "interface",
-                "ipv4",
-                "set",
-                "address",
-                "name=ShadowCore7",
-                "source=static",
-                &format!("address={local}"),
-                "mask=255.255.255.252",
-                "gateway=none",
-            ])
-            .status()
-            .expect("netsh");
-        assert!(status.success(), "netsh address assign failed");
+        assert!(
+            crate::set_addr_verified("ShadowCore7", local, "255.255.255.252"),
+            "netsh address assign failed"
+        );
 
         // host -> TUN: one echo request must be readable on the device.
         let _ping = Command::new("ping")
@@ -928,12 +917,22 @@ pub(crate) mod tests {
             .spawn();
         dev.set_nonblocking(true).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        // A fresh adapter also sources Windows traffic we did not ask for
+        // (IPv6 router/neighbour solicitations, LLMNR, mDNS). Skip anything
+        // that is not the v4 ICMP echo to the peer.
         let mut inbound = None;
         while std::time::Instant::now() < deadline {
             match dev.recv() {
                 Ok(p) => {
-                    inbound = Some(p.to_vec());
-                    break;
+                    let ours = p.len() >= 20
+                        && p[0] >> 4 == 4
+                        && p[9] == 1
+                        && p[12..16] == [10, 99, 0, 1]
+                        && p[16..20] == [10, 99, 0, 2];
+                    if ours {
+                        inbound = Some(p.to_vec());
+                        break;
+                    }
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -942,10 +941,6 @@ pub(crate) mod tests {
             }
         }
         let inbound = inbound.expect("host->TUN: no packet arrived");
-        assert_eq!(inbound[0] >> 4, 4, "IPv4 expected");
-        assert_eq!(inbound[9], 1, "ICMP expected");
-        assert_eq!(&inbound[12..16], &[10, 99, 0, 1], "src must be local");
-        assert_eq!(&inbound[16..20], &[10, 99, 0, 2], "dst must be peer");
 
         // TUN -> host: a UDP datagram to a socket bound on the interface
         // address is delivered to the listener by the OS. Windows duplicate

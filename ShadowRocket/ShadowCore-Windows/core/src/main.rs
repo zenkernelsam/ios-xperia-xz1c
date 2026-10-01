@@ -535,19 +535,8 @@ fn configure_tun_routes(ifname: &str, rules: Option<&rules::Rules>, pool: &udp_e
         false,
     );
     // `initWithAddresses:subnetMasks:` — pool base + 1 under /24.
-    if !run(
-        "netsh",
-        &[
-            "interface",
-            "ipv4",
-            "set",
-            "address",
-            &format!("name={ifname}"),
-            "source=static",
-            &format!("address={}", plan.ipv4_address),
-            "mask=255.255.255.0",
-        ],
-    ) {
+    let ipv4 = plan.ipv4_address.to_string();
+    if !set_addr_verified(ifname, &ipv4, "255.255.255.0") {
         eprintln!("tun: interface address assign failed (needs elevation)");
         return;
     }
@@ -716,20 +705,7 @@ fn tun_selftest() {
 /// numbers the link and brings it up.
 #[cfg(windows)]
 fn selftest_configure(ifname: &str, local: &str, _peer: &str) {
-    if !run(
-        "netsh",
-        &[
-            "interface",
-            "ipv4",
-            "set",
-            "address",
-            &format!("name={ifname}"),
-            "source=static",
-            &format!("address={local}"),
-            "mask=255.255.255.252",
-            "gateway=none",
-        ],
-    ) {
+    if !set_addr_verified(ifname, local, "255.255.255.252") {
         eprintln!("hint: configure it manually, then rerun:");
         eprintln!("  netsh interface ipv4 set address name=\"{ifname}\" source=static address={local} mask=255.255.255.252 gateway=none");
         std::process::exit(1);
@@ -827,6 +803,39 @@ fn run(prog: &str, args: &[&str]) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// `netsh interface ipv4 set address` can report success while a just-created
+/// adapter is still finalizing in the network stack, and the address then
+/// silently never lands. Verify the assignment actually stuck — bounded
+/// retries, not a blind fire-and-forget.
+#[cfg(windows)]
+fn set_addr_verified(ifname: &str, addr: &str, mask: &str) -> bool {
+    for _ in 0..10 {
+        run(
+            "netsh",
+            &[
+                "interface",
+                "ipv4",
+                "set",
+                "address",
+                &format!("name={ifname}"),
+                "source=static",
+                &format!("address={addr}"),
+                &format!("mask={mask}"),
+            ],
+        );
+        let ok = std::process::Command::new("netsh")
+            .args(["interface", "ipv4", "show", "addresses", ifname])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(addr))
+            .unwrap_or(false);
+        if ok {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    false
 }
 
 /// Install the DNS hijack when the config carries an upstream, and say which way it went.

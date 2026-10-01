@@ -2881,3 +2881,31 @@ A127 follow-up 15 — config/route/packet sweep, all consistent:
   Full `cargo test` 1568 passed / 3 parallel-load flakes (all pass
   solo: dns_direct_system timeout, map-local loopback read, poller
   dead-socket timing) — the known host-specific flake set.
+
+## A128 — first real UAC run: harness works, two test-side bugs + a packaging bug found and fixed
+
+First elevated run (`run.log`, exit 2) — cleanup verified no ShadowCore
+adapters remain, journal `copy=1 remove=1 env=3 pnp=0 leg=2 devicequery=8`:
+
+- leg1 `-tun-selftest`: EMPTY output, `exit=` unset. Root cause: the exe
+  imports `libunwind.dll` (rustc gnullvm spec emits `-lunwind`, ld.lld picks
+  the `.dll.a` import lib); the elevated shell has no toolchain dir on PATH →
+  loader failure before main. Fixed for real: `+crt-static` now in
+  windows-env.ps1 encoded rustflags + `.tools/lib-static/libunwind.a`
+  provisioned — exe imports only system DLLs, runs clean unelevated
+  (reaches `拒绝访问 (os error 5)` at adapter create). Also makes the binary
+  single-file — only wintun.dll needed beside it.
+- leg2 `a_real_wintun_adapter_round_trips_traffic`: `:945` panicked
+  `IPv4 expected, got 6` — the first packet a fresh adapter emits is
+  Windows' own IPv6 RS/NS noise. Fixed: recv loop now filters to the v4
+  ICMP echo (src local / dst peer) instead of asserting on packet #1.
+- leg2 `a_real_wintun_adapter_installs_the_route_plan`: `:1063`
+  `198.18.0.1 missing`. Route `9.9.9.9/32` DID land (earlier assert passed)
+  but `netsh set address` reported success (`确定`) while the address never
+  bound — netcfg registration races the just-created adapter and netsh
+  lies about it. Fixed: `set_addr_verified()` re-issues and checks
+  `show addresses` until the IP appears (10 tries × 250ms); applied to
+  `configure_tun_routes`, `selftest_configure`, and the roundtrip test's
+  own assign (which had the same silent-failure exposure).
+`cargo test --no-run` clean, `cargo fmt --check` clean. Re-run needs one
+more UAC click — queued for the user.
