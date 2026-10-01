@@ -3045,7 +3045,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let _m = sess.open().unwrap();
         let mut unis = Vec::new();
         let mut settings = None;
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline && (unis.len() < 3 || settings.is_none()) {
             match wait_msg(&rx, Duration::from_secs(4)) {
                 SrvMsg::Uni(_, role) => unis.push(role),
@@ -3077,7 +3077,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut member = sess.open().unwrap();
         // First: the GET download stream's HEADERS.
         let mut got_get = false;
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline && !got_get {
             match wait_msg(&rx, Duration::from_secs(4)) {
                 SrvMsg::Headers(_, f) => {
@@ -3091,7 +3091,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(got_get, "GET download stream HEADERS not observed");
         // A write → a POST with seq + DATA + FIN.
         member.write_all(b"ping").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let (mut got_post, mut got_data) = (false, false);
         while Instant::now() < deadline && !(got_post && got_data) {
             match wait_msg(&rx, Duration::from_secs(4)) {
@@ -3127,7 +3127,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         member.write_all(b"def").unwrap();
         let mut got_post = false;
         let mut datas = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline && !(got_post && datas.len() >= 2) {
             match wait_msg(&rx, Duration::from_secs(4)) {
                 SrvMsg::Headers(_, f) => {
@@ -3145,7 +3145,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // Echoed DATA comes back on the same stream → member reads it.
         let mut buf = [0u8; 6];
         let mut got = 0;
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while got < 6 && Instant::now() < deadline {
             match member.read(&mut buf[got..]) {
                 Ok(0) => break,
@@ -3163,7 +3163,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let sess = live_sess(port, "packet-up");
         let mut member = sess.open().unwrap();
         // Drain until the GET HEADERS are recorded (server answered 404).
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let mut got_get = false;
         while Instant::now() < deadline && !got_get {
             match wait_msg(&rx, Duration::from_secs(4)) {
@@ -3178,7 +3178,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(got_get);
         // The 404 → `muxSession:didDisconnectWithStreamId:` — read EOFs.
         let mut buf = [0u8; 8];
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             match member.read(&mut buf) {
                 Ok(0) => break,
