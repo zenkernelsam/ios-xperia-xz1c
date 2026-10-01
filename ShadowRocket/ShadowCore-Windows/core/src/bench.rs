@@ -133,13 +133,139 @@ mod tests {
 
     /// One `serve` accept loop with the Direct backend on a random port.
     fn spawn_proxy() -> std::net::SocketAddr {
+        spawn_proxy_with(
+            Arc::new(crate::backend::direct::Direct),
+            inbound::Mode::Socks5,
+        )
+    }
+
+    /// One `serve` accept loop over an arbitrary backend/inbound mode —
+    /// the cipher cells ride Shadowsocks, the framing cell HTTP CONNECT.
+    fn spawn_proxy_with(backend: Arc<dyn Backend>, mode: inbound::Mode) -> std::net::SocketAddr {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
-        let backend: Arc<dyn Backend> = Arc::new(crate::backend::direct::Direct);
         thread::spawn(move || {
-            inbound::serve(l, backend, inbound::Mode::Socks5, None, false, None);
+            inbound::serve(l, backend, mode, None, false, None);
         });
         addr
+    }
+
+    /// The independent Go interop peer as a Shadowsocks `-relay` node —
+    /// every cipher byte is encrypted by us and decrypted by code we did
+    /// not write, which is the whole point of a B0 cipher cell. Port 0
+    /// reports back on stdout; `None` = SKIP (peer binary absent).
+    fn spawn_ss_peer(method: &str) -> Option<(std::net::SocketAddr, std::process::Child)> {
+        use std::io::BufRead;
+        let exe = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "\\scripts\\interop\\interop-peer.exe"
+        );
+        if !std::path::Path::new(exe).exists() {
+            return None;
+        }
+        let mut child = std::process::Command::new(exe)
+            .args(["-relay", "-method", method, "0"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut line = String::new();
+        let mut rdr = std::io::BufReader::new(child.stdout.take()?);
+        if rdr.read_line(&mut line).is_err() {
+            let _ = child.kill();
+            return None;
+        }
+        // `listening 127.0.0.1:P shadowsocks method X` — then keep the
+        // pipe drained so target lines never fill it and stall the peer.
+        let addr = line
+            .strip_prefix("listening ")
+            .and_then(|s| s.split(' ').next())
+            .and_then(|s| s.parse().ok());
+        thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = rdr.read_to_end(&mut sink);
+        });
+        addr.map(|a| (a, child))
+    }
+
+    /// A competitor proxy: exe + JSON config, `listen_port` substituted
+    /// in. Readiness is a bounded connect probe on the listen port —
+    /// `None` = SKIP (binary absent or refused to start).
+    fn spawn_json_peer(
+        name: &str,
+        exe: &std::path::Path,
+        args: &[&str],
+        config: &str,
+    ) -> Option<(u16, std::process::Child)> {
+        if !exe.exists() {
+            return None;
+        }
+        // Reserve the listen port by probe-bind then release — a bench
+        // never fights for ports in parallel.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .ok()?
+            .local_addr()
+            .ok()?
+            .port();
+        let dir = std::env::temp_dir().join(format!("sc-bench-{name}-{port}"));
+        std::fs::create_dir_all(&dir).ok()?;
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, config.replace("__PORT__", &port.to_string())).ok()?;
+        let mut child = std::process::Command::new(exe)
+            .args(
+                args.iter()
+                    .map(|a| a.replace("__DIR__", &dir.to_string_lossy())),
+            )
+            .current_dir(exe.parent()?)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        for _ in 0..100 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return Some((port, child));
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        None
+    }
+
+    /// sing-box 1.14 as a socks→shadowsocks proxy under the same rig.
+    fn spawn_singbox(
+        peer: std::net::SocketAddr,
+        method: &str,
+    ) -> Option<(u16, std::process::Child)> {
+        let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..\\.tools\\peers\\sing-box-1.14.1-windows-amd64\\sing-box.exe");
+        let cfg = format!(
+            r#"{{"log":{{"level":"warn"}},"inbounds":[{{"type":"socks","tag":"in","listen":"127.0.0.1","listen_port":__PORT__}}],"outbounds":[{{"type":"shadowsocks","tag":"out","server":"{}","server_port":{},"method":"{}","password":"shadowcore-interop"}}]}}"#,
+            peer.ip(),
+            peer.port(),
+            method
+        );
+        spawn_json_peer(
+            "sing-box",
+            &exe,
+            &["run", "-c", "__DIR__\\config.json"],
+            &cfg,
+        )
+    }
+
+    /// Xray as the same shape: socks inbound, shadowsocks outbound.
+    fn spawn_xray(peer: std::net::SocketAddr, method: &str) -> Option<(u16, std::process::Child)> {
+        let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..\\.tools\\peers\\xray\\xray.exe");
+        let cfg = format!(
+            r#"{{"log":{{"loglevel":"warning"}},"inbounds":[{{"protocol":"socks","port":__PORT__,"listen":"127.0.0.1","settings":{{"auth":"noauth","udp":false}},"sniffing":{{"enabled":false}}}}],"outbounds":[{{"protocol":"shadowsocks","settings":{{"servers":[{{"address":"{}","port":{},"method":"{}","password":"shadowcore-interop"}}]}}}}]}}"#,
+            peer.ip(),
+            peer.port(),
+            method
+        );
+        spawn_json_peer("xray", &exe, &["run", "-c", "__DIR__\\config.json"], &cfg)
     }
 
     /// SOCKS5 handshake + CONNECT to `target`; returns the open stream
@@ -168,18 +294,48 @@ mod tests {
         (s, t0.elapsed())
     }
 
+    /// HTTP CONNECT handshake to `target` — the `Mode::Http` inbound's
+    /// tunnel path. Waits out the `\r\n\r\n`, checks the 200 status.
+    fn http_connect(
+        proxy: std::net::SocketAddr,
+        target: std::net::SocketAddr,
+    ) -> (TcpStream, Duration) {
+        let t0 = Instant::now();
+        let mut s = TcpStream::connect(proxy).unwrap();
+        let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut head = Vec::with_capacity(256);
+        let mut one = [0u8; 1];
+        loop {
+            let n = s.read(&mut one).unwrap();
+            if n == 0 {
+                panic!("CONNECT closed early");
+            }
+            head.push(one[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+            assert!(head.len() < 8192, "CONNECT head unbounded");
+        }
+        let line_end = head.windows(2).position(|w| w == b"\r\n").unwrap_or(0);
+        let status = String::from_utf8_lossy(&head[..line_end]);
+        assert!(status.contains(" 200"), "CONNECT refused: {status}");
+        (s, t0.elapsed())
+    }
+
     /// `concurrency` clients × `total` bytes each of upload, wall-timed.
     fn upload_run(
         proxy: std::net::SocketAddr,
         sink: std::net::SocketAddr,
         concurrency: usize,
         total: usize,
+        connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
     ) -> (f64, Duration) {
         let t0 = Instant::now();
         let mut hs = Vec::with_capacity(concurrency);
         for _ in 0..concurrency {
             hs.push(thread::spawn(move || {
-                let (mut s, _) = socks5_connect(proxy, sink);
+                let (mut s, _) = connect(proxy, sink);
                 let b = vec![0xA5u8; CHUNK];
                 let mut left = total;
                 while left > 0 {
@@ -204,6 +360,7 @@ mod tests {
         source: std::net::SocketAddr,
         concurrency: usize,
         total: usize,
+        connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
     ) -> (f64, f64) {
         let t0 = Instant::now();
         let mut hs = Vec::with_capacity(concurrency);
@@ -212,7 +369,7 @@ mod tests {
             let ttfbs = Arc::clone(&ttfbs);
             hs.push(thread::spawn(move || {
                 let t_in = Instant::now();
-                let (mut s, _) = socks5_connect(proxy, source);
+                let (mut s, _) = connect(proxy, source);
                 let mut b = vec![0u8; CHUNK];
                 let f0 = Instant::now();
                 let n = s.read(&mut b).unwrap();
@@ -277,14 +434,15 @@ mod tests {
         origin: std::net::SocketAddr,
         conc: usize,
         per_client: usize,
+        connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
     ) {
         let mut rates = Vec::new();
         for run in 0..4 {
             let (mbps, extra) = if up {
-                let (m, el) = upload_run(proxy, origin, conc, per_client);
+                let (m, el) = upload_run(proxy, origin, conc, per_client, connect);
                 (m, format!("wall_s={:.3}", el.as_secs_f64()))
             } else {
-                let (m, t) = download_run(proxy, origin, conc, per_client);
+                let (m, t) = download_run(proxy, origin, conc, per_client, connect);
                 (m, format!("ttfb_ms={:.2}", t))
             };
             if run == 0 {
@@ -297,28 +455,104 @@ mod tests {
         println!("B0 {label} median {:.1} MB/s", median(&rates));
     }
 
+    /// Direction × concurrency over one proxy/origin pair — the shared
+    /// matrix driver. A source writes exactly what one client asks for;
+    /// flooding more would bury the proxy under unread kernel-buffer
+    /// data and skew the cell (the c16 collapse was this harness bug).
+    fn matrix(
+        prefix: &str,
+        proxy: std::net::SocketAddr,
+        sink: std::net::SocketAddr,
+        concs: &[usize],
+        connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
+    ) {
+        let per = |c: usize| TOTAL / c;
+        for &conc in concs {
+            for (label, up) in [("up", true), ("dn", false)] {
+                let origin = if up { sink } else { source_origin(per(conc)) };
+                cell(
+                    &format!("{prefix}/{label}/c{conc}"),
+                    up,
+                    proxy,
+                    origin,
+                    conc,
+                    per(conc),
+                    connect,
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn b0_loopback_socks5_matrix() {
         let st0 = proc_stats();
         let (sink, _sink_bytes) = sink_origin();
         let proxy = spawn_proxy();
-        let per = |c: usize| TOTAL / c;
-        for conc in [1usize, 4, 16] {
-            for (label, up) in [("up", true), ("dn", false)] {
-                // A source writes exactly what one client asks for —
-                // flooding TOTAL per connection would bury the proxy
-                // under unread kernel-buffer data and skew the cell.
-                let origin = if up { sink } else { source_origin(per(conc)) };
-                cell(
-                    &format!("socks5/{label}/c{conc}"),
-                    up,
-                    proxy,
-                    origin,
-                    conc,
-                    per(conc),
-                );
+        matrix("socks5", proxy, sink, &[1, 4, 16], socks5_connect);
+        let st1 = proc_stats();
+        println!(
+            "B0 proc cpu_ms={:.0} ws_kib={} peak_ws_kib={} handles={}",
+            st1.cpu_ms - st0.cpu_ms,
+            st1.ws_kib,
+            st1.peak_ws_kib,
+            st1.handles
+        );
+    }
+
+    /// The HTTP-framing arm of the matrix: `Mode::Http` inbound, CONNECT
+    /// handshake per flow, then the same relay path the SOCKS5 cells
+    /// measure. Bare-vs-framed comparison is a W4 minimum.
+    #[test]
+    #[ignore]
+    fn b0_loopback_http_matrix() {
+        let st0 = proc_stats();
+        let (sink, _sink_bytes) = sink_origin();
+        let proxy = spawn_proxy_with(
+            Arc::new(crate::backend::direct::Direct),
+            inbound::Mode::Http,
+        );
+        matrix("http", proxy, sink, &[1, 16], http_connect);
+        let st1 = proc_stats();
+        println!(
+            "B0 proc cpu_ms={:.0} ws_kib={} peak_ws_kib={} handles={}",
+            st1.cpu_ms - st0.cpu_ms,
+            st1.ws_kib,
+            st1.peak_ws_kib,
+            st1.handles
+        );
+    }
+
+    /// The AEAD arm: our Shadowsocks backend against the independent Go
+    /// `-relay` peer, one matrix per cipher. A missing peer prints SKIP —
+    /// the interop gate's rule that SKIP never reads as PASS applies here.
+    #[test]
+    #[ignore]
+    fn b0_loopback_ss_matrix() {
+        let st0 = proc_stats();
+        let (sink, _sink_bytes) = sink_origin();
+        for method in ["aes-256-gcm", "chacha20-ietf-poly1305"] {
+            let Some((peer, mut child)) = spawn_ss_peer(method) else {
+                println!("B0 ss/{method} SKIP peer-missing");
+                continue;
+            };
+            let srv = crate::backend::Server {
+                kind: "Shadowsocks".into(),
+                host: peer.ip().to_string(),
+                port: peer.port(),
+                password: "shadowcore-interop".into(),
+                method: method.into(),
+                ..Default::default()
+            };
+            match crate::backend::ss::new(&srv) {
+                Ok(b) => {
+                    let proxy = spawn_proxy_with(b.into(), inbound::Mode::Socks5);
+                    let tag = format!("ss-{}", method.replace("-ietf-poly1305", ""));
+                    matrix(&tag, proxy, sink, &[1, 16], socks5_connect);
+                }
+                Err(e) => println!("B0 ss/{method} SKIP backend-{e}"),
             }
+            let _ = child.kill();
         }
         let st1 = proc_stats();
         println!(
@@ -328,5 +562,36 @@ mod tests {
             st1.peak_ws_kib,
             st1.handles
         );
+    }
+
+    /// W4's same-rig comparison: sing-box and xray each as a
+    /// socks→shadowsocks proxy onto the same Go relay, same cells as our
+    /// `ss-*` arm. Each absent/refused peer prints SKIP, never a number.
+    #[test]
+    #[ignore]
+    fn b0_loopback_competitor_matrix() {
+        let (sink, _sink_bytes) = sink_origin();
+        for method in ["aes-256-gcm", "chacha20-ietf-poly1305"] {
+            let Some((peer, mut peer_child)) = spawn_ss_peer(method) else {
+                println!("B0 peer/{method} SKIP peer-missing");
+                continue;
+            };
+            let fns: [(
+                &str,
+                fn(std::net::SocketAddr, &str) -> Option<(u16, std::process::Child)>,
+            ); 2] = [("sing-box", spawn_singbox), ("xray", spawn_xray)];
+            for (name, spawn) in fns {
+                match spawn(peer, method) {
+                    Some((port, mut child)) => {
+                        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                        let tag = format!("{name}-{}", method.replace("-ietf-poly1305", ""));
+                        matrix(&tag, addr, sink, &[1, 16], socks5_connect);
+                        let _ = child.kill();
+                    }
+                    None => println!("B0 {name}/{method} SKIP spawn-failed"),
+                }
+            }
+            let _ = peer_child.kill();
+        }
     }
 }
