@@ -634,28 +634,6 @@ fn apply_request_rewrites(
     mock
 }
 
-/// `requestBuffering` — `isRequestBodyRequired` makes the original read the
-/// whole request before executing; we can only frame a `Content-Length`
-/// body (chunked — documented residual).
-fn read_request_body(conn: &mut Conn, head: &[u8]) -> std::io::Result<Vec<u8>> {
-    let cl = head_header_value(head, "Content-Length")
-        .and_then(|v| String::from_utf8_lossy(v).trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut body = vec![0u8; cl];
-    let mut off = 0;
-    while off < cl {
-        match conn.read(&mut body[off..]) {
-            Ok(0) => {
-                body.truncate(off);
-                return Ok(body);
-            }
-            Ok(n) => off += n,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(body)
-}
-
 /// How the request body is framed after its head — the parser contract
 /// `isRequestCompleted` reduces to: chunked wins over Content-Length
 /// (RFC 9112 order), a declared length bounds, else no body.
@@ -949,6 +927,7 @@ fn pipeline_forward(
             if let Some(b) = &buffered {
                 let cl = b.len().to_string();
                 head_set_header(&mut req.head, "Content-Length", Some(cl.as_bytes()), false);
+                head_set_header(&mut req.head, "Transfer-Encoding", None, false);
             }
         }
         // `lastHost != host || lastPort != port` (or no remote yet — a
@@ -1216,6 +1195,13 @@ fn handle(
             }
         }
     }
+    // The body framing is read off the RAW head — `rewrite_head` deletes
+    // Transfer-Encoding, so asking `body_frame` after the rewrite would
+    // lose a chunked body.
+    let request_frame = match req.reply {
+        Reply::HttpForward => body_frame(&req.head),
+        _ => BodyFrame::None,
+    };
     // `rewriteRequestWithUrl:` re-pointed the dial; and for a forwarded
     // request the pending head takes `rewriteRequestWithHost:path:hop:` —
     // the nil-nil pass when no rewrite applied (`flags & 0x1800` arm).
@@ -1266,7 +1252,10 @@ fn handle(
                 // original read the whole Content-Length body before
                 // `executeWithHTTPRequest:` runs.
                 let mut body = match needs_body {
-                    true => Some(read_request_body(&mut conn, &req.head)?),
+                    // `requestBuffering` buffers the whole message —
+                    // chunked framing included, same parser contract as
+                    // the pipeline drain.
+                    true => Some(forward_body(&mut conn, None, request_frame)?),
                     false => None,
                 };
                 if let Some(m) =
@@ -1279,7 +1268,7 @@ fn handle(
                     // and dials only when a later head routes forward.
                     let _ = conn.write_all(&m.response_bytes());
                     let pending = match body.is_none() {
-                        true => body_frame(&req.head),
+                        true => request_frame,
                         false => BodyFrame::None,
                     };
                     let _ = conn.clear_timeouts();
@@ -1298,9 +1287,11 @@ fn handle(
                 }
                 if let Some(b) = body {
                     // `sendHTTPRewriteRequest` re-emits the message — the
-                    // head's Content-Length tracks the rewritten body.
+                    // head's Content-Length tracks the rewritten body,
+                    // and a chunked request is re-framed by length.
                     let cl = b.len().to_string();
                     head_set_header(&mut req.head, "Content-Length", Some(cl.as_bytes()), false);
+                    head_set_header(&mut req.head, "Transfer-Encoding", None, false);
                     rewrite_body = Some(b);
                 }
             }
@@ -1451,7 +1442,7 @@ fn handle(
             // the remote before the next head is parsed.
             let first_body = match rewrite_body {
                 Some(_) => BodyFrame::None,
-                None => body_frame(&req.head),
+                None => request_frame,
             };
             if let Some(e) = &entry {
                 e.stamp();
@@ -4296,6 +4287,76 @@ mod tests {
             vec!["o.test:80".to_string()],
             "the second request dialled after the mock"
         );
+    }
+
+    /// A chunked request body still forwards on the pipeline's framing —
+    /// `rewrite_head` strips `Transfer-Encoding` from the upstream head
+    /// (the binary's delete set), while the chunk bytes flow verbatim and
+    /// the next head still parses.
+    #[test]
+    fn a_pipelined_chunked_body_forwards_then_the_next_head_parses() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            // The upstream head lost Transfer-Encoding, so the origin sees
+            // head + raw chunk bytes + head — read until the second
+            // request line lands, then answer both.
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !buf.windows(9).any(|w| w == b"o.test/b ") {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&b[..n]),
+                }
+                if Instant::now() > deadline {
+                    break;
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nres-0\
+                  HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nres-1",
+            );
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult("FINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"POST http://o.test/up HTTP/1.1\r\nHost: o.test\r\nTransfer-Encoding: chunked\r\n\r\n\
+              4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n\
+              GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n",
+        )
+        .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 2);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("res-1"),
+            "the head after a chunked body still parsed"
+        );
+        let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            got.starts_with("POST /up HTTP/1.1\r\n"),
+            "the chunked TE raised hop, so the head normalized to origin-form: {got}"
+        );
+        assert!(
+            !got.contains("Transfer-Encoding"),
+            "rewrite_head's delete set strips TE upstream: {got}"
+        );
+        assert!(
+            got.contains("4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"),
+            "{got}"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(*targets.lock().unwrap(), vec!["o.test:80".to_string()]);
     }
     /// A REJECT mid-pipeline answers `reject200Data`'s empty 200 (the
     /// unnamed value-decode arm a DOMAIN rule takes), drains the declared

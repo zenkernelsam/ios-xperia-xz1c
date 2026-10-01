@@ -2548,3 +2548,14 @@ or swallowed by framing). `drain_request_body` is gone — `forward_body`
 covers drain/stream/buffer via `BodyFrame` (Content-Length or chunked).
 Test: `a_first_request_mock_keeps_the_connection_for_a_pipelined_forward`.
 `cargo test inbound::` 55/55.
+
+A127 follow-up 2 — chunked request bodies are framed on the RAW head:
+`rewrite_head` deletes Transfer-Encoding unconditionally (and a chunked
+TE itself raises hop, which also normalizes the head to origin-form), so
+`body_frame` must run before the rewrite. The buffered `requestBuffering`
+path now shares `forward_body` (chunked-aware) instead of the old
+Content-Length-only `read_request_body`, and a re-emitted head drops TE
+when Content-Length reframes the body. Test: chunked body → verbatim
+chunk bytes upstream → next pipelined head parses; upstream head is
+`POST /up` origin-form with TE stripped (binary behavior).
+`cargo test inbound::` 56/56.
