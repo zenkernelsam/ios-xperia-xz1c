@@ -1,0 +1,121 @@
+//! Shared harness for interop cells against peer implementations we did
+//! not write. `sing_box_node` spawns sing-box on loopback with a single
+//! inbound; `echo_origin` is the byte-echo it dials; `assert_echo` runs
+//! the marker round-trip with a stall deadline.
+#![cfg(test)]
+
+use std::io::{Read, Write};
+
+/// A loopback byte-echo origin for the node to dial.
+pub(crate) fn echo_origin() -> std::net::SocketAddr {
+    let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = origin.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in origin.incoming() {
+            let Ok(mut s) = s else { continue };
+            std::thread::spawn(move || {
+                let mut b = [0u8; 8192];
+                loop {
+                    match s.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if s.write_all(&b[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// sing-box on loopback with `inbound_json` as its only inbound (`__PORT__`
+/// substituted) and a direct outbound. Panics — never skips — when the exe
+/// is absent or refuses to listen.
+pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, std::process::Child) {
+    let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..\\.tools\\peers\\sing-box-1.14.1-windows-amd64\\sing-box.exe");
+    assert!(exe.exists(), "sing-box.exe missing under .tools/peers");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dir = std::env::temp_dir().join(format!("sc-sb-{port}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Test cert material is served from testdata — absolute, forward
+    // slashes so the JSON never has to escape a Windows path.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cert = root
+        .join("src/testdata/pfx_leaf.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let key = root
+        .join("src/testdata/pfx_key.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let cfg = format!(
+        r#"{{"log":{{"level":"warn"}},"inbounds":[{}],"outbounds":[{{"type":"direct","tag":"out"}}]}}"#,
+        inbound_json
+            .replace("__PORT__", &port.to_string())
+            .replace("__CERT__", &cert)
+            .replace("__KEY__", &key)
+    );
+    let cfg_path = dir.join("config.json");
+    std::fs::write(&cfg_path, &cfg).unwrap();
+    let mut child = std::process::Command::new(&exe)
+        .args(["run", "-c"])
+        .arg(&cfg_path)
+        .current_dir(exe.parent().unwrap())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sing-box");
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return (port, child);
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            panic!("sing-box exited before listening: {st}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    panic!("sing-box never listened on 127.0.0.1:{port}");
+}
+
+/// `bytes` through `conn` with a stall deadline — the shared drain shape.
+pub(crate) fn assert_echo(conn: &mut dyn crate::io_util::Stream, marker: &[u8], what: &str) {
+    conn.write_all(marker).expect("request");
+    conn.flush().expect("flush");
+    conn.set_nonblocking(true).expect("nonblocking");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match conn.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(marker.len()).any(|w| w == marker) {
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{what}: the node stalled; the echo never came back"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => panic!("{what}: read through the node: {e:?}"),
+        }
+    }
+    assert!(
+        got.windows(marker.len()).any(|w| w == marker),
+        "{what}: the echo never arrived; {} bytes came back",
+        got.len()
+    );
+}

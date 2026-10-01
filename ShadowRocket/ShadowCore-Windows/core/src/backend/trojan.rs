@@ -1194,4 +1194,28 @@ mod tests {
         s.proto_param = "not-a-cipher:pw".into();
         assert!(new(&s).is_err());
     }
+
+    /// Trojan over TLS against sing-box's own inbound — hash, request head,
+    /// and the TLS session all validated by an implementation we did not
+    /// write. `allow_insecure` because the fixture cert is only a transport
+    /// for the protocol check, not a name-verification exercise.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn trojan_tls_exchanges_with_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_echo, echo_origin, sing_box_node};
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"trojan","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-trojan"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let mut s = node("127.0.0.1", port);
+        s.tls = true;
+        s.sni = "pkcs12-test".into();
+        s.allow_insecure = true;
+        let backend = new(&s).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box trojan node");
+        assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "trojan+tls/sing-box");
+        let _ = node_proc.kill();
+    }
 }

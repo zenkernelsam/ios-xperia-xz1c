@@ -20,6 +20,8 @@ pub mod http;
 pub mod http2;
 pub mod http3;
 pub mod hysteria;
+#[cfg(test)]
+pub(crate) mod interop_test;
 pub mod kcptun;
 pub mod lua;
 pub mod masque;

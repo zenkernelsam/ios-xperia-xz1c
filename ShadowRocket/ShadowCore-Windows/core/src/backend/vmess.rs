@@ -2845,6 +2845,90 @@ mod tests {
         reaches_through("VLESS", "SHADOWCORE_VLESS_INTEROP");
     }
 
+    use crate::backend::interop_test::{assert_echo, echo_origin, sing_box_node};
+
+    /// VLESS/TCP against sing-box's own inbound — request head, dial, and
+    /// the response path all validated by code we did not write.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn vless_tcp_exchanges_with_a_sing_box_node() {
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"vless","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}]}"#,
+        );
+        let mut srv = node("VLESS");
+        srv.port = port;
+        srv.method = "none".into();
+        let backend = new(&srv).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box vless node");
+        assert_echo(&mut *conn, MARKER, "vless/sing-box");
+        let _ = node_proc.kill();
+    }
+
+    /// VMess/TCP aes-128-gcm through the same shape — sing-box's `auto`
+    /// security negotiates our request head's nibble.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn vmess_tcp_exchanges_with_a_sing_box_node() {
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"vmess","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}]}"#,
+        );
+        let mut srv = node("Vmess");
+        srv.port = port;
+        let backend = new(&srv).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box vmess node");
+        assert_echo(&mut *conn, MARKER, "vmess/sing-box");
+        let _ = node_proc.kill();
+    }
+
+    /// `obfs=websocket` — the flag-0x20 `DLWWSBackend` handshake and masked
+    /// binary frames, validated by sing-box's own vmess+ws inbound.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn vmess_ws_exchanges_with_a_sing_box_node() {
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"vmess","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}],"transport":{"type":"ws","path":"/ws","max_early_data":0}}"#,
+        );
+        let mut srv = node("Vmess");
+        srv.port = port;
+        srv.obfs = "websocket".into();
+        srv.path = "/ws".into();
+        let backend = new(&srv).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box vmess+ws node");
+        assert_echo(&mut *conn, MARKER, "vmess+ws/sing-box");
+        let _ = node_proc.kill();
+    }
+
+    /// VLESS rides the same ws transport flag — one more cell closes the
+    /// {vless,vmess}×{tcp,ws} interop square against the independent node.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn vless_ws_exchanges_with_a_sing_box_node() {
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"vless","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}],"transport":{"type":"ws","path":"/ws","max_early_data":0}}"#,
+        );
+        let mut srv = node("VLESS");
+        srv.port = port;
+        srv.method = "none".into();
+        srv.obfs = "websocket".into();
+        srv.path = "/ws".into();
+        let backend = new(&srv).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box vless+ws node");
+        assert_echo(&mut *conn, MARKER, "vless+ws/sing-box");
+        let _ = node_proc.kill();
+    }
+
     /// The `xtls == 2` splice path end-to-end: an Xray `vless+tls` inbound
     /// with `flow=xtls-rprx-vision` frames our writes and de-frames its own.
     #[test]
