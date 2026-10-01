@@ -1645,8 +1645,9 @@ impl Datagrams for VlessUdp {
 /// VLESS backend (flag 0x100000, `udp == 3`). The head is the cmd-3
 /// session head (`v19` forces `v27 = 0`), and each datagram then frames
 /// as `[metaLen:2BE][00 00 status 01 02][port+atype+addr][globalId:8BE
-/// on the first send][len:2BE][payload]`: `status` 1 marks the
-/// globalId-bearing first packet, 2 the steady ones.
+/// on the first send][len:2BE][payload]`, where `metaLen` covers the
+/// `00 00` id through the optional globalId (`v13 + 3`). `status` 1
+/// marks the globalId-bearing first packet, 2 the steady ones.
 struct VlessXudp {
     stream: Box<dyn Stream>,
     /// `sub_1001D28B4`'s serialized endpoint — `[port:2BE][atype][addr]`.
@@ -1698,28 +1699,28 @@ impl VlessXudp {
         Ok(())
     }
 
-    /// One `[metaLen][00 00][meta][len][payload]` packet off the wire
-    /// buffer. `metaLen` counts only `status` through the address
-    /// (`status option network port atype addr`), so the `00 00` prefix
-    /// is skipped on top — the binary's per-byte parser lands on
-    /// `chunkLength` the same way.
+    /// One `[metaLen][meta][len][payload]` packet off the wire buffer.
+    /// `metaLen` counts the whole meta region — the `00 00` id prefix
+    /// included — so `len` sits at `2 + metaLen`, exactly where the
+    /// binary's per-byte parser (`parseXUDPBuffer` states 0→14) lands on
+    /// `chunkLength` after skipping id/status/option/network/port/addr.
     fn take_packet(&mut self, buf: &mut [u8]) -> Option<usize> {
         let avail = &self.wire[self.wire_off..];
         if avail.len() < 4 {
             return None;
         }
         let meta = u16::from_be_bytes([avail[0], avail[1]]) as usize;
-        if avail.len() < 4 + meta + 2 {
+        if avail.len() < 2 + meta + 2 {
             return None;
         }
-        let len = u16::from_be_bytes([avail[4 + meta], avail[5 + meta]]) as usize;
-        if avail.len() < 4 + meta + 2 + len {
+        let len = u16::from_be_bytes([avail[2 + meta], avail[3 + meta]]) as usize;
+        if avail.len() < 2 + meta + 2 + len {
             return None;
         }
-        let payload = &avail[4 + meta + 2..4 + meta + 2 + len];
+        let payload = &avail[2 + meta + 2..2 + meta + 2 + len];
         let n = payload.len().min(buf.len());
         buf[..n].copy_from_slice(&payload[..n]);
-        self.wire_off += 4 + meta + 2 + len;
+        self.wire_off += 2 + meta + 2 + len;
         if self.wire_off == self.wire.len() {
             self.wire.clear();
             self.wire_off = 0;
@@ -1753,11 +1754,12 @@ impl Datagrams for VlessXudp {
             self.sent = true;
             self.global_id = XUDP_GLOBAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         }
-        // `v15 = v13 + 3`: the meta length counts `status + option +
-        // network + port + atype + addr` (+8 for the globalId) — the
-        // `00 00` prefix sits outside it.
+        // `v15 = v13 + 3`: the meta length is every byte between itself
+        // and the chunk length — `00 00` + `status + option + network +
+        // port + atype + addr` (+8 for the globalId). The binary counts
+        // the id prefix inside the field, so meta = 5 + addr (+8).
         let gid = if first && self.global_id != 0 { 8 } else { 0 };
-        let meta = 3 + self.addr.len() + gid;
+        let meta = 5 + self.addr.len() + gid;
         self.out.extend_from_slice(&(meta as u16).to_be_bytes());
         self.out.extend_from_slice(&[0, 0, status, 1, 2]);
         self.out.extend_from_slice(&self.addr);
@@ -3942,8 +3944,8 @@ mod tests {
 
     /// `backendXUDPPacketWithBuffer`: the first send carries status 1 and the
     /// 8-byte globalId; steady sends drop it and report status 2. The meta
-    /// length counts `status option network port atype addr` (+globalId) —
-    // the `00 00` prefix sits outside it.
+    /// length counts the whole meta region — `00 00` id included
+    /// (`v13 + 3`, i.e. 5 + addr + optional globalId).
     #[test]
     fn xudp_first_packet_carries_the_global_id_later_ones_do_not() {
         let (mut chan, st) = xudp_channel(&[]);
@@ -3951,8 +3953,8 @@ mod tests {
         let first = st.lock().unwrap().written.clone();
         // [metaLen][00 00 01 01 02][port+atype+addr][globalId:8][len][hi]
         let addr = [0, 80, 1, 1, 2, 3, 4]; // 1.2.3.4:80 = [port][atype][v4]
-        let meta = 3 + addr.len() + 8;
-        assert_eq!(first.len(), 2 + 2 + meta + 2 + 2);
+        let meta = 5 + addr.len() + 8;
+        assert_eq!(first.len(), 2 + meta + 2 + 2);
         assert_eq!(&first[..2], &[0, meta as u8][..]);
         assert_eq!(&first[2..7], &[0, 0, 1, 1, 2][..]);
         assert_eq!(&first[7..7 + addr.len()], &addr[..]);
@@ -3964,22 +3966,23 @@ mod tests {
         st.lock().unwrap().written.clear();
         chan.send(b"yo").expect("steady");
         let next = st.lock().unwrap().written.clone();
-        let meta2 = 3 + addr.len();
-        assert_eq!(next.len(), 2 + 2 + meta2 + 2 + 2);
+        let meta2 = 5 + addr.len();
+        assert_eq!(next.len(), 2 + meta2 + 2 + 2);
         assert_eq!(&next[..2], &[0, meta2 as u8][..]);
         assert_eq!(&next[2..5], &[0, 0, 2][..]); // status 2
         assert_eq!(&next[7..7 + addr.len()], &addr[..]);
-        let off2 = 4 + meta2;
+        let off2 = 2 + meta2;
         assert_eq!(&next[off2..off2 + 4], &[0, 2, b'y', b'o'][..]);
     }
 
     /// One whole packet reassembled across arbitrary read splits: the meta
-    /// region (`00 00` + metaLen bytes) is skipped whole, then `[len][data]`.
+    /// region (`metaLen` bytes, id prefix included) is skipped whole, then
+    /// `[len][data]`.
     #[test]
     fn xudp_recv_skips_meta_and_reassembles_split_packets() {
         // inbound status-2 packet to the same endpoint, payload "ping"
         let pkt = [
-            &[0, 10][..],
+            &[0, 12][..],
             &[0, 0, 2, 1, 2][..],
             &[0, 80, 1, 1, 2, 3, 4][..],
             &[0, 4][..],
