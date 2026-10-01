@@ -555,15 +555,15 @@ fn head_set_header(head: &mut Vec<u8>, name: &str, value: Option<&[u8]>, only_if
 }
 
 /// `executeWithHTTPRequest:` on the forwarded head — every matching rule's
-/// request-side header actions in rule order; a `map-local` mock aborts the
-/// run and is returned for `sendHTTPRewriteMock`. Request-side body actions
-/// (`isRequestBodyRequired`) count the set enabled but can't rewrite a
-/// streamed body — a documented residual; they still gate the consult like
-/// the binary does.
+/// request-side actions in rule order: header edits touch the pending
+/// head, a request body action rewrites the buffered body, and a
+/// `map-local` mock aborts the run and is returned for
+/// `sendHTTPRewriteMock`.
 fn apply_request_rewrites(
     rules: &crate::rules::Rules,
     url: &str,
     head: &mut Vec<u8>,
+    mut body: Option<&mut Vec<u8>>,
 ) -> Option<crate::rules::MapLocal> {
     if url.is_empty() {
         return None;
@@ -599,6 +599,20 @@ fn apply_request_rewrites(
                         }
                     }
                 },
+                // `DLWBodyRewriteAction executeWithString:` — the buffered
+                // body takes every regex/template pair in order.
+                crate::rules::RewriteAction::Body {
+                    response: false,
+                    replaces,
+                } => {
+                    if let Some(b) = body.as_deref_mut() {
+                        let mut s = String::from_utf8_lossy(b).into_owned();
+                        for (re, tpl) in replaces {
+                            s = re.replace_all(&s, tpl.as_str()).into_owned();
+                        }
+                        *b = s.into_bytes();
+                    }
+                }
                 crate::rules::RewriteAction::Mock(m) => {
                     mock = Some(crate::rules::MapLocal {
                         status: m.status,
@@ -610,13 +624,35 @@ fn apply_request_rewrites(
                     });
                     break 'outer;
                 }
-                // `http-response` actions and request body actions — the
-                // response/body phases need the MITM message pipeline.
+                // `http-response` actions need the response-side buffered
+                // message pipeline (ScriptStream/MITM) — parked.
                 _ => {}
             }
         }
     }
     mock
+}
+
+/// `requestBuffering` — `isRequestBodyRequired` makes the original read the
+/// whole request before executing; we can only frame a `Content-Length`
+/// body (chunked — documented residual).
+fn read_request_body(conn: &mut Conn, head: &[u8]) -> std::io::Result<Vec<u8>> {
+    let cl = head_header_value(head, "Content-Length")
+        .and_then(|v| String::from_utf8_lossy(v).trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; cl];
+    let mut off = 0;
+    while off < cl {
+        match conn.read(&mut body[off..]) {
+            Ok(0) => {
+                body.truncate(off);
+                return Ok(body);
+            }
+            Ok(n) => off += n,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(body)
 }
 
 /// `requestDraining` — the mock arm swallows the rest of the request: the
@@ -892,6 +928,7 @@ fn handle(
     // answers the client itself (`sendHTTPRewriteMock`) with no dial at all.
     // The consult runs on `stream.url` — the rewritten url when a url-rule
     // rewrote it — and on either carrier arm.
+    let mut rewrite_body: Option<Vec<u8>> = None;
     if req.reply == Reply::HttpForward {
         if let Some(consult) = &consult {
             let url = rewrite
@@ -899,14 +936,35 @@ fn handle(
                 .and_then(|r| r.url.as_deref())
                 .or(req.url.as_deref())
                 .unwrap_or("");
-            if let Some(m) = apply_request_rewrites(&consult.rules, url, &mut req.head) {
-                // `requestDraining = !isRequestCompleted` — swallow the
-                // declared body, then the connection drops on return
-                // (the original keeps keep-alive for a next request; ours
-                // closes — a documented residual).
-                let _ = conn.write_all(&m.response_bytes());
-                drain_request_body(&mut conn, &req.head);
-                return Ok(());
+            let (enabled, needs_body) = consult.rules.rewrite_request_gate(url);
+            if enabled {
+                // `requestBuffering` — a request body action makes the
+                // original read the whole Content-Length body before
+                // `executeWithHTTPRequest:` runs.
+                let mut body = match needs_body {
+                    true => Some(read_request_body(&mut conn, &req.head)?),
+                    false => None,
+                };
+                if let Some(m) =
+                    apply_request_rewrites(&consult.rules, url, &mut req.head, body.as_mut())
+                {
+                    // `requestDraining = !isRequestCompleted` — a body we
+                    // did not buffer is still in flight and gets
+                    // swallowed; the connection drops on return (the
+                    // original keeps keep-alive — a documented residual).
+                    let _ = conn.write_all(&m.response_bytes());
+                    if body.is_none() {
+                        drain_request_body(&mut conn, &req.head);
+                    }
+                    return Ok(());
+                }
+                if let Some(b) = body {
+                    // `sendHTTPRewriteRequest` re-emits the message — the
+                    // head's Content-Length tracks the rewritten body.
+                    let cl = b.len().to_string();
+                    head_set_header(&mut req.head, "Content-Length", Some(cl.as_bytes()), false);
+                    rewrite_body = Some(b);
+                }
             }
         }
     }
@@ -1030,11 +1088,17 @@ fn handle(
     if req.accept(&mut conn).is_err() {
         return Ok(());
     }
-    // `processAndSendData` — a forwarded request's head is the pending
-    // payload, written to the node verbatim before the relay owns both.
+    // `processAndSendData`/`sendHTTPRewriteRequest` — a forwarded request's
+    // head (plus the buffered, rewritten body when a body action ran) is
+    // the pending payload, written to the node before the relay owns both.
     let mut remote = remote;
     if !req.head.is_empty() && (remote.write_all(&req.head).is_err() || remote.flush().is_err()) {
         return Ok(());
+    }
+    if let Some(body) = rewrite_body {
+        if remote.write_all(&body).is_err() || remote.flush().is_err() {
+            return Ok(());
+        }
     }
     // The stream is live now: the eviction pass may only touch it once its
     // `lastActive` goes stale — byte movement stamps that field.
@@ -3442,6 +3506,53 @@ mod tests {
         h.join().unwrap().unwrap();
     }
 
+    /// `isRequestBodyRequired` buffers the whole `Content-Length` body,
+    /// `executeWithString:` runs the regex/template pairs on it, and the
+    /// re-serialized head carries the corrected length.
+    #[test]
+    fn a_body_rewrite_buffers_and_rewrites_the_request() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 4096];
+            let mut got = Vec::new();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            // Head + body may arrive split — read until the trailer.
+            while !got.ends_with(b"world world") {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&b[..n]),
+                }
+            }
+            tx.send(got).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult(
+            "[Body Rewrite]\n\
+             http-request body\\.test hello world\n\
+             FINAL,DIRECT\n",
+            None,
+            None,
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, Some(consult), None, None));
+        c.write_all(
+            b"POST http://body.test/x HTTP/1.1\r\nHost: body.test\r\nContent-Length: 11\r\n\r\nhello hello",
+        )
+        .unwrap();
+        let got = String::from_utf8_lossy(&rx.recv().unwrap()).into_owned();
+        assert!(got.contains("Content-Length: 11\r\n"), "{got}");
+        assert!(got.ends_with("world world"), "{got}");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
     /// `header-replace` only touches an existing field;
     /// `header-replace-regex` rewrites the value through its pattern.
     #[test]
@@ -3456,7 +3567,7 @@ mod tests {
         .unwrap();
         // replace-regex is appended after the plain replace — both run in
         // rule order on the evolving head.
-        assert!(apply_request_rewrites(&rules, "http://a.test/x", &mut head).is_none());
+        assert!(apply_request_rewrites(&rules, "http://a.test/x", &mut head, None).is_none());
         let s = String::from_utf8_lossy(&head).into_owned();
         assert!(!s.contains("X-Miss"), "replace skips absent fields: {s}");
         assert!(s.contains("X-B: swapped\r\n"), "{s}");

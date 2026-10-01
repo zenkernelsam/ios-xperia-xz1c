@@ -925,9 +925,14 @@ pub enum RewriteAction {
         value: String,
         replace: Option<regex::Regex>,
     },
-    /// `DLWBodyRewriteAction` — parsed and counted (`isRequestBodyRequired`),
-    /// but the buffered-message transform is parked with the MITM pipeline.
-    Body { response: bool, _pattern: String },
+    /// `DLWBodyRewriteAction` — `replaces` is the pattern string's
+    /// alternating `regex template` token pairs (each regex caseless, a
+    /// bad one dropped); `executeWithString:` runs them in order through
+    /// `stringByReplacingMatchesInString:withTemplate:`.
+    Body {
+        response: bool,
+        replaces: Vec<(regex::Regex, String)>,
+    },
     /// `DLWMapLocalAction` — `type` 1 / `actionType` 2; the request phase
     /// short-circuits into `sendHTTPRewriteMock`.
     Mock(MapLocal),
@@ -1341,23 +1346,36 @@ fn parse_header_rewrite_line(line: &str) -> Option<(String, RewriteAction)> {
 }
 
 /// `parseBodyWithString:` — `[type] <pattern> <body-pattern>`; unlike the
-/// header grammar the type token is REQUIRED (`(v5-1) <= 3`).
+/// header grammar the type token is REQUIRED (`(v5-1) <= 3`), and the
+/// jq types DO parse here (they count as request/response body actions
+/// but the transform needs a jq engine — parked).
 fn parse_body_rewrite_line(line: &str) -> Option<(String, RewriteAction)> {
     let mut t = RewriteTok::new(line);
-    let response = match t.next()?.as_str() {
-        "http-request" | "http-request-jq" => false,
-        "http-response" | "http-response-jq" => true,
+    let first = t.next()?;
+    let (response, jq) = match first.as_str() {
+        "http-request" => (false, false),
+        "http-request-jq" => (false, true),
+        "http-response" => (true, false),
+        "http-response-jq" => (true, true),
         _ => return None,
     };
     let pattern = t.next()?;
     let body = t.last()?;
-    Some((
-        pattern,
-        RewriteAction::Body {
-            response,
-            _pattern: body,
-        },
-    ))
+    // `initWithType:pattern:` — the body string tokenizes into
+    // alternating regex/template pairs (caseless, bad regexes dropped).
+    // jq types build a `DLWJQManager` instead — we keep the action (it
+    // counts toward the request gate) with no replaces.
+    let mut replaces = Vec::new();
+    if !jq {
+        let mut bt = RewriteTok::new(&body);
+        while let Some(re) = bt.next() {
+            let Some(template) = bt.next() else { break };
+            if let Ok(re) = regex::RegexBuilder::new(&re).case_insensitive(true).build() {
+                replaces.push((re, template));
+            }
+        }
+    }
+    Some((pattern, RewriteAction::Body { response, replaces }))
 }
 
 /// `parseMapLocalWithString:` — `<pattern> key=value …` where the value may

@@ -2481,3 +2481,21 @@ Tests: 7 new rules parse/layout cases + `header_rewrites_edit_the_
 forwarded_head`, `header_replace_variants`, `a_map_local_mock_answers_
 without_dialing`, `a_map_local_tiny_gif_serves_the_canned_body`.
 `cargo test inbound::` 49/49, `cargo test rules::` 85/85.
+
+## A125b — request-side `[Body Rewrite]` on the forward path
+
+`DLWBodyRewriteAction` decoded: the body pattern tokenizes into
+alternating `regex template` pairs (each caseless, bad regex dropped),
+`executeWithString:` runs them sequentially through
+`stringByReplacingMatchesInString:withTemplate:`. `-jq` types parse
+(count toward the gates) but transform via DLWJQManager — parked.
+`isRequestBodyRequired` now drives real `requestBuffering`: the inbound
+arm reads the declared `Content-Length` body before consulting, header
+and body actions run in rule order, `sendHTTPRewriteRequest`'s re-emit
+corrects Content-Length, and `requestDraining` is skipped when the body
+was already consumed. Chunked request bodies remain a residual (we
+frame by Content-Length; the binary's message parser tracks chunked).
+Response-side header/body/mock execution lives only in
+DLWScriptStream/DLWHTTP2ScriptHandler — still parked with MITM.
+Test: `a_body_rewrite_buffers_and_rewrites_the_request`.
+`cargo test inbound::` 50/50, `rules::` 85/85.
