@@ -2840,3 +2840,44 @@ A127 follow-up 14 — R011 W3 harness findings CLOSED (verified):
   stall-tree killed at 3s); `w3-admin-verify.ps1 -DryRun` -> PASS
   [DRY RUN] with all-zero journal and no beside-exe DLL copy
   (the R011-F02 evidence line is gone).
+
+A127 follow-up 15 — config/route/packet sweep, all consistent:
+  verified against corpus with zero code changes:
+  * `parseGeneral` key set — every engine-relevant key already modeled
+    (`prefer-ipv6` sets `ruleManager._preferIPv6` read only by the app
+    control-dispatcher packet; the engine's preferIPv6 is probe-derived
+    via `updateIPv6Preference` — our `update_ipv6_preference` matches).
+  * `tun-included-routes`/`tun-excluded-routes`/`bypass-tun`/`skip-proxy`
+    — `tunExcludedRoutes` unions the first two (set dedup); `tun_route.rs`
+    `plan()` clones the setupIPSettings composition incl. the Tailscale
+    CGNAT (100.64.0.0/10, fd7a:115c:a1e0::/48) excluded filter,
+    0.0.0.0-unless-/31, pool-subnet, 127.x, ::1 filters, the 8-subnet
+    covering set, pool route, marker route and hide-vpn-icon /31s.
+  * `force-http-engine-hosts` → `httpHostsTrie` → `httpMatchWithHost:port:`
+    (value lo16==1 && hi16==0xffff||port) → `startWithDomain:` matchType
+    3; port 80/8080 → 2. Our `tcp_sniff::match_type` + tunnel.rs gate
+    identical.
+  * `sendCloseMessage` (ProxyStream): SOCKS5 inbound → full
+    `socks5ResponseConnectWithStatus:1` when a request was parsed, bare
+    `\x05\x01` otherwise; HTTP → 503 blob incl. `Proxy-Connection: close`
+    — byte-identical. `sendUnavailableMessage` (TcpStream) same blob,
+    `closeAfterResponse` ordering matches.
+  * `requestTypeWithString:` — body actions 1..4 = request/response/
+    request-jq/response-jq (`(v5-1)<=3` body gate, `(v5-1)>=2` header
+    gate rejects -jq); `DLWBodyRewriteAction` type 3/4 builds the
+    jqManager, 1/2 the regex list. Header behaviors 1..4 = add/del/
+    replace/replace-regex. All clone-checked earlier.
+  * Rewrite-only responses have NO size cap — `responseLength` is only
+    compared when `_responseScript != nil` (`-[DLWScriptItem maxSize]`
+    on nil → 0 → skip), so our unbounded RespArm buffer is correct.
+    Overflow/parse-fail path `writeResponseMessage` flushes
+    `messageData` verbatim then raw-forwards the tail — same observable
+    bytes as our parse-error flush-then-raw.
+  * Script engine: `engine` key values = jsc (default)/webview/auto;
+    http-* types with auto→WebKit; no lua for [Script] (lua is only
+    for `type = lua` proxy backends — already implemented). The
+    [Script] surface therefore stays deferred pending a JS-engine
+    dependency decision.
+  Full `cargo test` 1568 passed / 3 parallel-load flakes (all pass
+  solo: dns_direct_system timeout, map-local loopback read, poller
+  dead-socket timing) — the known host-specific flake set.
