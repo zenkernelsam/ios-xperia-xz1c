@@ -819,8 +819,13 @@ fn spawn_response_pump(
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     mine: u64,
     responded: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    upgraded: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        // `parseResponseWithData:` — the response bytes feed a type-2
+        // llhttp before `writeLocalWithData:`; a consume that falls short
+        // (101 pause or an error) latches `flags |= 0x10`.
+        let mut resp_tracker = crate::tcp_sniff::RespTracker::new();
         let mut buf = [0u8; 16384];
         loop {
             match rd.read(&mut buf) {
@@ -843,6 +848,9 @@ fn spawn_response_pump(
                         break;
                     }
                     responded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if resp_tracker.feed(&buf[..n]) {
+                        upgraded.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if client.write_all(&buf[..n]).is_err() {
                         let _ = rd.shutdown_write();
                         break;
@@ -861,6 +869,7 @@ fn spawn_pump(
     client: Option<Box<dyn Stream>>,
     epoch: &std::sync::Arc<std::sync::atomic::AtomicU64>,
     responded: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    upgraded: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
     Some(spawn_response_pump(
         rd?,
@@ -868,6 +877,7 @@ fn spawn_pump(
         std::sync::Arc::clone(epoch),
         epoch.load(std::sync::atomic::Ordering::Relaxed),
         std::sync::Arc::clone(responded),
+        std::sync::Arc::clone(upgraded),
     ))
 }
 
@@ -913,12 +923,19 @@ fn pipeline_forward(
     } else {
         0
     }));
+    // `flags & 0x10` — the upgrade latch. `parseResponseWithData:` sets it
+    // the moment the type-2 response parser leaves bytes unconsumed (a
+    // 101's paused tail, or any response parse error); the `-4` arm then
+    // takes `parseLocalData` raw forever — no parse, no consult, and
+    // pendingData never flushes.
+    let upgraded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut last_seen = 0u64;
     let mut _pump = spawn_pump(
         remote.as_ref().and_then(|r| r.dup().ok()),
         conn.dup().ok(),
         &epoch,
         &responded,
+        &upgraded,
     );
     // The first request's un-buffered body is still ahead of the next
     // head on `conn` — stream it to the remote (or swallow it when a
@@ -959,6 +976,20 @@ fn pipeline_forward(
             match conn.read_line_bounded(64 * 1024) {
                 Ok(line) if line.is_empty() => return Ok(()),
                 Ok(line) => {
+                    // `flags & 0x10` checked first in the -4 dispatch —
+                    // an upgraded flow forwards raw and clears 0x40 with
+                    // no parser involvement at all.
+                    if upgraded.load(std::sync::atomic::Ordering::Relaxed) {
+                        match remote.as_mut() {
+                            Some(r) => {
+                                if r.write_all(&line).is_err() || r.flush().is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            None => {}
+                        }
+                        continue;
+                    }
                     if wedged {
                         void.extend_from_slice(&line);
                         continue;
@@ -1044,6 +1075,17 @@ fn pipeline_forward(
                         void.extend_from_slice(&head);
                         continue 'heads;
                     }
+                    if upgraded.load(std::sync::atomic::Ordering::Relaxed) {
+                        match remote.as_mut() {
+                            Some(r) => {
+                                if r.write_all(&head).is_err() || r.flush().is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            None => {}
+                        }
+                        continue 'heads;
+                    }
                     let gated = responded.load(std::sync::atomic::Ordering::Relaxed) > last_seen;
                     if !gated {
                         match remote.as_mut() {
@@ -1057,7 +1099,6 @@ fn pipeline_forward(
                     } else {
                         void.extend_from_slice(&head);
                         wedged = true;
-                        open_ungated = false;
                     }
                     continue 'heads;
                 }
@@ -1277,6 +1318,7 @@ fn pipeline_forward(
                 conn.dup().ok(),
                 &epoch,
                 &responded,
+                &upgraded,
             );
         }
         // `lookupWithPendingData:` — pendingData (lenient preamble and
@@ -5200,6 +5242,159 @@ mod tests {
         );
         drop(c);
         h.join().unwrap().unwrap();
+    }
+
+    /// An origin that answers the first head with a canned reply, then
+    /// hands every further client byte to the channel verbatim — the
+    /// post-latch side of an upgraded/malformed-response flow.
+    fn raw_origin(
+        reply: &'static [u8],
+    ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            loop {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        buf.extend_from_slice(&b[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let _head: Vec<u8> = buf.drain(..p + 4).collect();
+                            if s.write_all(reply).is_err() {
+                                return;
+                            }
+                            // bytes already queued past the head are
+                            // post-upgrade payload
+                            if !buf.is_empty() {
+                                let _ = tx.send(std::mem::take(&mut buf));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            while let Ok(n) = s.read(&mut b) {
+                if n == 0 {
+                    return;
+                }
+                let _ = tx.send(b[..n].to_vec());
+            }
+        });
+        (addr, rx)
+    }
+
+    /// `parseResponseWithData:` — the type-2 response parser pauses at a
+    /// 101's message_complete; the server's first frame is already past
+    /// the pause point, so the consume falls short and `flags |= 0x10`.
+    /// Every client byte after that takes `parseLocalData` raw — the
+    /// `-4` dispatch checks 0x10 FIRST, so even a GET-shaped blob
+    /// forwards verbatim on the same remote with no re-consult.
+    #[test]
+    fn an_upgrade_response_latches_the_pipeline_raw() {
+        let (origin, got) = raw_origin(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n\x81\x05hello",
+        );
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        // A rewrite to a different authority would dial — post-latch it
+        // must never be reached.
+        let consult = consult(
+            "[URL Rewrite]\n^http://(.*)$ http://else.test/$1 HEADER\n[Rule]\nFINAL,DIRECT\n",
+            None,
+            Some(direct),
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"GET http://u.test/chat HTTP/1.1\r\nHost: u.test\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .unwrap();
+        // `hello` only reaches the client after the pump fed it through
+        // the response tracker — the latch is already set here.
+        let rep = read_until_count(&mut c, b"hello", 1);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("101"),
+            "the upgrade reply arrived: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        // A tunnel frame, then a request-shaped blob — both raw.
+        c.write_all(b"\x81\x82\x37\xfa\x21\x8d").unwrap();
+        c.write_all(b"GET http://z.test/z HTTP/1.1\r\nHost: z.test\r\n\r\n")
+            .unwrap();
+        let mut acc = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match got.recv_timeout(Duration::from_secs(2)) {
+                Ok(chunk) => {
+                    acc.extend_from_slice(&chunk);
+                    if acc.windows(7).any(|w| w == b"z.test/") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let frame = b"\x81\x82\x37\xfa\x21\x8d";
+        assert!(
+            acc.windows(frame.len()).any(|w| w == frame),
+            "the tunnel frame forwarded raw: {}",
+            String::from_utf8_lossy(&acc)
+        );
+        let blob = b"GET http://z.test/z HTTP/1.1\r\n";
+        assert!(
+            acc.windows(blob.len()).any(|w| w == blob),
+            "even a request-shaped blob stays raw post-latch: {}",
+            String::from_utf8_lossy(&acc)
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["else.test:80".to_string()],
+            "one dial ever — the latched flow never re-consults"
+        );
+    }
+
+    /// Same latch from the error side: a malformed response head makes
+    /// `parseData` stop at the error offset — a short consume — and
+    /// `flags |= 0x10` settles the flow raw.
+    #[test]
+    fn a_malformed_response_latches_the_pipeline_too() {
+        let (origin, got) = raw_origin(b"HTTP/1.1 XYZ bogus\r\n\r\n");
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult("FINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"bogus", 1);
+        assert!(String::from_utf8_lossy(&rep).contains("XYZ bogus"));
+        c.write_all(b"GET http://w.test/w HTTP/1.1\r\nHost: w.test\r\n\r\n")
+            .unwrap();
+        let acc = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let needle = b"w.test/w";
+        assert!(
+            acc.windows(needle.len()).any(|w| w == needle),
+            "post-error-latch bytes forward raw: {}",
+            String::from_utf8_lossy(&acc)
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["o.test:80".to_string()],
+            "still one dial — the latched flow never re-consults"
+        );
     }
 
     /// A CONNECT is not a plain-HTTP request — the same nameless REJECT

@@ -2667,3 +2667,28 @@ A127 follow-up 7 — per-chunk gating, setType reset, split heads
   pipeline tests still green. `cargo test inbound::` 63/63 (exit 0);
   full `cargo test` 1524 pass, one h2mux timing flake (passes solo);
   rustfmt clean.
+
+A127 follow-up 8 — response-side `flags & 0x10` upgrade latch
+  (`RespTracker` in `core/src/tcp_sniff.rs`; `spawn_response_pump` +
+  `pipeline_forward` in `core/src/inbound/mod.rs`; decomp
+  `parseResponseWithData:`): the remote's response chunks feed a type-2
+  parser; the moment consume falls short of the chunk the stream
+  latches `flags |= 0x10`, and the `-4` arm checks 0x10 FIRST — ahead of
+  wedged and ahead of the 0x40 gate — so every later client byte takes
+  `parseLocalData` raw: no parse, no consult, no rewrite, pendingData
+  never flushes, and a nil remote drops bytes silently. Latch causes
+  modeled: a 101 whose trailing bytes sit in the same read
+  (`upgraded` -> first non-empty tail latches), a malformed response
+  head (short consume at the error offset), and any response parser
+  error. Fixed-length and chunked bodies re-arm the head state and do
+  NOT latch; a close-delimited (no CL/TE) body tracks `Opaque` which
+  consumes everything and also never latches — matching llhttp's
+  close-delimited handling. The latch is shared across pump
+  generations so a mid-upgrade rebind still inherits it. Regressions:
+  `an_upgrade_response_latches_the_pipeline_raw` (101 + same-chunk
+  trailing ws bytes; then a masked frame AND a GET-shaped blob to a
+  rewrite-primed authority both forward verbatim on the one dial) and
+  `a_malformed_response_latches_the_pipeline_too` (bad status line ->
+  raw). `cargo test inbound::` 65/65 (exit 0); full `cargo test` 1526
+  pass, one chain_proxy timing flake (passes solo, exit 0); rustfmt
+  clean.

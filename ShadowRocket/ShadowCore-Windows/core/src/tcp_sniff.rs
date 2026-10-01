@@ -2677,6 +2677,114 @@ impl HttpPipe {
     }
 }
 
+/// `parseResponseWithData:`'s type-2 tracker for the shared-listener
+/// side. The binary feeds every remote chunk to the llhttp response
+/// parser and latches `flags |= 0x10` the moment the parser leaves
+/// bytes unconsumed (`v11 != length`) — an upgrade-complete pause after
+/// 101, or any parse error. The 0x10 arm then bypasses even the
+/// side-effect parse: every later client chunk takes `parseLocalData`
+/// raw, and pendingData never flushes (only the consult path sends it).
+/// `feed` reports that latch — once it fires, client→remote bytes are
+/// opaque forever.
+pub(crate) struct RespTracker {
+    st: RespSt,
+    /// the parser paused at a 101's message-complete — any further byte
+    /// is past the pause point and latches 0x10 on arrival
+    upgraded: bool,
+    /// `flags & 0x10` — latched
+    done: bool,
+}
+
+impl RespTracker {
+    pub(crate) fn new() -> Self {
+        RespTracker {
+            st: RespSt::Head(Vec::new()),
+            upgraded: false,
+            done: false,
+        }
+    }
+
+    /// Feed one remote chunk; returns the latched `flags & 0x10`.
+    pub(crate) fn feed(&mut self, chunk: &[u8]) -> bool {
+        if self.done {
+            return true;
+        }
+        if self.upgraded {
+            if !chunk.is_empty() {
+                self.done = true;
+            }
+            return self.done;
+        }
+        let mut rest: Vec<u8> = chunk.to_vec();
+        loop {
+            if matches!(self.st, RespSt::Head(_)) {
+                let mut buf = match std::mem::replace(&mut self.st, RespSt::Opaque) {
+                    RespSt::Head(b) => b,
+                    _ => unreachable!(),
+                };
+                buf.extend_from_slice(&rest);
+                rest.clear();
+                match scan_resp_head(&buf) {
+                    // consumed the whole chunk into an incomplete head —
+                    // `v11 == length`, no latch
+                    HeadScan::More => {
+                        self.st = RespSt::Head(buf);
+                        return false;
+                    }
+                    // `parseData` stopped at the error offset — a short
+                    // consume latches 0x10
+                    HeadScan::Bad => {
+                        self.done = true;
+                        return true;
+                    }
+                    HeadScan::Done(next, used) => {
+                        rest = buf.split_off(used);
+                        if matches!(next, RespSt::Opaque) && buf101(&buf) {
+                            // 101 — message_complete pauses the parser:
+                            // this chunk's tail is already unconsumed
+                            self.upgraded = true;
+                            self.st = RespSt::Opaque;
+                            if !rest.is_empty() {
+                                self.done = true;
+                            }
+                            return self.done;
+                        }
+                        self.st = next;
+                    }
+                }
+            } else {
+                if rest.is_empty() {
+                    return false;
+                }
+                let n = resp_consume(&mut self.st, &rest);
+                rest.drain(..n);
+            }
+        }
+    }
+}
+
+/// eat response-body bytes; a completed response re-arms the head state
+fn resp_consume(st: &mut RespSt, buf: &[u8]) -> usize {
+    match st {
+        RespSt::Body(n) => {
+            let take = (*n as usize).min(buf.len());
+            *n -= take as u64;
+            if *n == 0 {
+                *st = RespSt::Head(Vec::new());
+            }
+            take
+        }
+        RespSt::Chunked(c) => {
+            let (n, done) = chunk_consume(c, buf);
+            if done {
+                *st = RespSt::Head(Vec::new());
+            }
+            n
+        }
+        RespSt::Opaque | RespSt::Head(_) => buf.len(),
+    }
+}
+
 /// whether the completed response head was a 101 — the
 /// `on_message_complete` arm raises `0x10` exactly there
 fn buf101(buf: &[u8]) -> bool {
