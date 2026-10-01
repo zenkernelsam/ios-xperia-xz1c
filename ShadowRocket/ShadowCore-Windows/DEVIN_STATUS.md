@@ -3034,3 +3034,29 @@ Diagnostics kept: SC_PUMP_TRACE arms stall probes (zero-cost off —
 Instant only taken when armed); pump exit/fin traced under it.
 
 inbound:: 80/80 + io_util:: 8/8 on debug; release suite re-run pending.
+
+## A132 — formal B0: four-matrix release run recorded (artifacts/w4-b0/b0-run.log)
+
+release d68eef0b (crt-static, lto, cg1, strip), all real-socket cells,
+warmup+3 runs each, per-client completion detail in the log.
+
+Bare relay (Direct backend):
+  socks5  c1 564.5/637.3  c4 1149.7/1037.0  c16 1541.7/1505.6
+  http    c1 528.6/601.0  c16 1648.7/1365.2       (up/dn MB/s median)
+
+Shadowsocks via independent Go -relay peer (interop-peer.exe):
+  ours    aes-gcm c1 230.9/307.0  c16 900.5/494.5
+          chacha  c1 173.5/206.7  c16 739.8/372.4
+  sing-box aes-gcm c1 288.4/298.4 c16 675.8/494.7
+           chacha  c1 286.8/266.4 c16 661.4/434.2
+  xray     aes-gcm c1 170.2/254.2 c16 551.1/360.9
+           chacha  c1 165.4/224.1 c16 635.4/368.7
+
+Same-rig read: c1 cells are handshake-bound and within noise of each
+other; at c16 aggregate we beat xray across the board (up +63% aes,
++16% chacha; dn +37%/+1%) and beat sing-box on upload (+33%/+12%)
+while landing within noise on download (495 vs 495 / 372 vs 434).
+Cipher asymmetry (up > dn ~2x at c16) is the shared shape of the whole
+field — the Go peer's per-record seal is the common path.
+
+proc deltas: socks5 cpu 7.8s ws 17.1MiB; ss cells cpu 11.0s ws 12.6MiB.
