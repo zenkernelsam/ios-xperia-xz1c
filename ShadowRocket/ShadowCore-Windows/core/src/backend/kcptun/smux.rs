@@ -3,30 +3,34 @@
 //!
 //!   `[version u8][cmd u8][length u16 LE][sid u32 LE][payload]`
 //!
-//!   cmd 0 SYN · 1 FIN · 2 PSH · 3 NOP · 4 UPD(v2)
-//!   versions must equal the session's; cmd < 5; violations close the
-//!   session (`notifyProtoError`).
+//!   cmd 0 SYN · 1 FIN · 2 PSH · 3 NOP · 4 UPD(v2); version < 3, cmd < 5 —
+//!   violations close the session (`closeWithReason:`). The parser never
+//!   compares the version byte to the negotiated session version. Every
+//!   non-UPD frame with a non-zero length is delivered as stream data
+//!   regardless of cmd; a zero-length FIN disconnects.
 //!
-//! v2 sliding window (xtaci smux `stream.go`):
-//!   `peerWindow` starts at `initialPeerWindow` = 262144;
-//!   `inflight = numWritten - peerConsumed` (u32 modular);
-//!   `win = peerWindow - inflight`; sends are `min(len, win)` split at
-//!   `MaxFrameSize` (32768);
-//!   received data drives `numRead`/`incr` — a cmdUPD
-//!   `[consumed u32][window u32 = MaxStreamBuffer]` goes out when
-//!   `incr >= MaxStreamBuffer/2` (32768) or on the stream's first read;
-//!   a received UPD stores `peerConsumed`/`peerWindow`.
+//! v2 sliding window (`doWriteData`/`kcpConsume:`/`parseMuxBuffer:`):
+//!   `peerWindow` starts at `initialPeerWindow` = 0x40000;
+//!   `inflight = numWritten - peerConsumed` (u32 modular; negative →
+//!   close "peer consumed more than sent"); `win = peerWindow - inflight`;
+//!   sends are `min(len, win)` split at 0x8000 (nocomp) / 32752 (snappy);
+//!   `numRead`/`increment` bump on wire ARRIVAL — a cmdUPD
+//!   `[consumed=numRead u32][window=0x200000 u32]` goes out once per
+//!   buffer for the last data stream when `increment >= 0x100000` or on
+//!   the stream's first delivery; a received UPD stores
+//!   `peerConsumed`/`peerWindow` (ignored entirely on v1).
 //!
 //! Client-side only (Shadowrocket never accepts smux streams); sid
 //! allocation follows the binary's `DLWMuxManager` — starts at 1, +1 per
 //! stream as a u16 — NOT upstream smux's `+2`.
 
-/// Maximum payload of one PSH frame (`MaxFrameSize`).
-pub(crate) const SMUX_FRAME_SIZE: usize = 32768;
-/// xtaci smux `MaxStreamBuffer`.
-pub(crate) const SMUX_STREAM_BUFFER: u32 = 65536;
-/// `initialPeerWindow` — the write window before the first UPD arrives.
-pub(crate) const SMUX_INITIAL_PEER_WINDOW: u32 = 262144;
+/// `DLWKcpStream init` — the write window before the first UPD arrives.
+pub(crate) const SMUX_INITIAL_PEER_WINDOW: u32 = 0x40000;
+/// `kcpConsume:`'s advertised window — the binary hardcodes 0x200000.
+pub(crate) const SMUX_UPD_WINDOW: u32 = 0x200000;
+/// `parseMuxBuffer:`'s UPD trigger — `increment >= 0x100000`, or a
+/// stream's first delivery (`numRead == increment`).
+pub(crate) const SMUX_UPD_THRESHOLD: u32 = 0x100000;
 
 pub(crate) const CMD_SYN: u8 = 0;
 pub(crate) const CMD_FIN: u8 = 1;
@@ -36,11 +40,13 @@ pub(crate) const CMD_UPD: u8 = 4;
 
 const HDR_LEN: usize = 8;
 
+/// `parseMuxBuffer:` emits exactly these: any non-UPD frame with a
+/// non-zero length delivers its bytes as stream data (cmd makes no
+/// difference — SYN/NOP payloads are delivered too, FIN-with-payload is
+/// data not disconnect); a zero-length cmd1 disconnects; cmd4 carries
+/// the v2 consumed/window pair.
 #[derive(Debug)]
 pub(crate) enum Frame {
-    Syn {
-        sid: u32,
-    },
     Fin {
         sid: u32,
     },
@@ -48,7 +54,6 @@ pub(crate) enum Frame {
         sid: u32,
         data: Vec<u8>,
     },
-    Nop,
     Upd {
         sid: u32,
         consumed: u32,
@@ -71,8 +76,9 @@ pub(crate) enum ParseError {
 
 impl MuxParser {
     /// Feed bytes; returns parsed frames. `Err` → protocol violation → the
-    /// caller closes the session.
-    pub fn feed(&mut self, version: u8, data: &[u8]) -> Result<Vec<Frame>, ParseError> {
+    /// caller closes the session. The binary checks only `version < 3` and
+    /// `cmd < 5` — it never compares the version byte to the session's.
+    pub fn feed(&mut self, data: &[u8]) -> Result<Vec<Frame>, ParseError> {
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
         loop {
@@ -83,39 +89,41 @@ impl MuxParser {
             let cmd = self.buf[1];
             let len = u16::from_le_bytes([self.buf[2], self.buf[3]]) as usize;
             let sid = u32::from_le_bytes(self.buf[4..8].try_into().unwrap());
-            if ver != version || ver >= 3 {
+            if ver >= 3 {
                 return Err(ParseError::BadVersion);
             }
             if cmd >= 5 {
                 return Err(ParseError::BadCommand);
             }
-            if self.buf.len() < HDR_LEN + len {
+            // cmd4 reads the two u32s at the payload start unconditionally
+            // (`*(u32*)p`, `*((u32*)p+1)`) — a shorter `len` reads into the
+            // following frame's bytes. Require 8 buffered bytes there so we
+            // see the same values the binary's overread would see.
+            let need = if cmd == CMD_UPD {
+                (HDR_LEN + len).max(HDR_LEN + 8)
+            } else {
+                HDR_LEN + len
+            };
+            if self.buf.len() < need {
                 break;
+            }
+            if cmd == CMD_UPD {
+                let consumed = u32::from_le_bytes(self.buf[8..12].try_into().unwrap());
+                let window = u32::from_le_bytes(self.buf[12..16].try_into().unwrap());
+                self.buf.drain(..HDR_LEN + len);
+                out.push(Frame::Upd {
+                    sid,
+                    consumed,
+                    window,
+                });
+                continue;
             }
             let payload = self.buf[HDR_LEN..HDR_LEN + len].to_vec();
             self.buf.drain(..HDR_LEN + len);
-            match cmd {
-                CMD_SYN => out.push(Frame::Syn { sid }),
-                CMD_FIN => out.push(Frame::Fin { sid }),
-                CMD_PSH => {
-                    if !payload.is_empty() {
-                        out.push(Frame::Psh { sid, data: payload });
-                    }
-                }
-                CMD_NOP => out.push(Frame::Nop),
-                CMD_UPD => {
-                    if payload.len() != 8 {
-                        return Err(ParseError::BadCommand);
-                    }
-                    let consumed = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                    let window = u32::from_le_bytes(payload[4..8].try_into().unwrap());
-                    out.push(Frame::Upd {
-                        sid,
-                        consumed,
-                        window,
-                    });
-                }
-                _ => unreachable!(),
+            if cmd == CMD_FIN && len == 0 {
+                out.push(Frame::Fin { sid });
+            } else if !payload.is_empty() {
+                out.push(Frame::Psh { sid, data: payload });
             }
         }
         Ok(out)
@@ -181,18 +189,19 @@ impl SmuxStream {
         (self.peer_window as i32 - inflight).max(0) as u32
     }
 
-    /// Record `n` freshly-read bytes; returns `Some(consumed)` when a UPD
-    /// frame should go out (`incr >= threshold` or the first read).
-    pub fn note_read(&mut self, n: usize) -> Option<u32> {
+    /// `parseMuxBuffer:`'s bookkeeping — counts bytes as they ARRIVE from
+    /// the wire (the binary bumps `numRead`/`increment` where it calls
+    /// `didReadData`, not where the app reads).
+    pub fn note_arrival(&mut self, n: usize) {
         self.num_read = self.num_read.wrapping_add(n as u32);
         self.incr = self.incr.wrapping_add(n as u32);
-        if self.incr >= SMUX_STREAM_BUFFER / 2 || self.num_read == n as u32 {
-            let c = self.num_read;
-            self.incr = 0;
-            Some(c)
-        } else {
-            None
-        }
+    }
+
+    /// `parseMuxBuffer:`'s post-buffer UPD check: the stream's first
+    /// delivery (`num_read == incr`) or `incr >= 0x100000` sends one
+    /// `kcpConsume(numRead)` and resets `increment`.
+    pub fn upd_due(&self) -> bool {
+        self.incr != 0 && (self.num_read == self.incr || self.incr >= SMUX_UPD_THRESHOLD)
     }
 
     /// A received UPD: `peerConsumed`/`peerWindow` update.

@@ -114,15 +114,24 @@ pub(crate) fn connect(addr: std::net::SocketAddr, cfg: Cfg) -> io::Result<Sessio
         kcp.setmtu(cfg.mtu as i32);
     }
     kcp.stream = true;
-    // `setupKcp`'s mode map; FEC-off forces `resend=2` on the config.
+    // `setupKcp`'s mode map. `custom` reads the config raw except that a
+    // zero interval/resend is first rewritten to 50/2 — the binary clamps
+    // the *value* (`if (!interval) setInterval(50)`), so an explicit 0
+    // gets the default too. nodelay/nocongestion pass through unclamped.
     let (nodelay, interval, resend, nc) = match cfg.mode.as_str() {
         "fast" => (0, 30, 2, 1),
         "fast2" => (1, 20, 2, 1),
         "fast3" => (1, 10, 2, 1),
         "custom" => (
             cfg.nodelay.unwrap_or(0),
-            cfg.interval.unwrap_or(50),
-            if fec_on { cfg.resend.unwrap_or(2) } else { 2 },
+            match cfg.interval {
+                Some(0) | None => 50,
+                Some(v) => v,
+            },
+            match cfg.resend {
+                Some(0) | None => 2,
+                Some(v) => v,
+            },
             cfg.nocongestion.unwrap_or(0),
         ),
         _ => (0, 40, 2, 1), // "normal" / unknown
@@ -409,8 +418,7 @@ impl Inner {
             } else {
                 msg
             };
-            let ver = self.cfg.smuxver;
-            match self.parser.feed(ver, &decoded) {
+            match self.parser.feed(&decoded) {
                 Ok(frames) => self.dispatch_frames(frames),
                 Err(ParseError::BadVersion) | Err(ParseError::BadCommand) => {
                     self.dead = Some("smux protocol error".into());
@@ -420,12 +428,14 @@ impl Inner {
         }
     }
 
+    /// `parseMuxBuffer:` + the trailing `kcpConsume` check. Data bytes are
+    /// booked as they arrive (`numRead`/`increment`), and at most ONE UPD
+    /// is emitted per buffer — for the LAST stream that carried data,
+    /// exactly like the binary's single `streamId` ivar.
     fn dispatch_frames(&mut self, frames: Vec<smux::Frame>) {
+        let mut last_data_sid = None;
         for f in frames {
             match f {
-                smux::Frame::Syn { .. } => {
-                    // client never accepts streams; a stray SYN is ignored.
-                }
                 smux::Frame::Fin { sid } => {
                     if let Some(s) = self.streams.get_mut(&sid) {
                         s.fin = true;
@@ -434,23 +444,39 @@ impl Inner {
                 smux::Frame::Psh { sid, data } => {
                     if let Some(s) = self.streams.get_mut(&sid) {
                         s.rx.extend(data.iter().copied());
+                        if self.cfg.smuxver == 2 {
+                            s.note_arrival(data.len());
+                            last_data_sid = Some(sid);
+                        }
                     }
                 }
-                smux::Frame::Nop => {}
                 smux::Frame::Upd {
                     sid,
                     consumed,
                     window,
                 } => {
-                    if self.cfg.smuxver != 2 {
-                        self.dead = Some("smux protocol error".into());
-                        return;
-                    }
-                    if let Some(s) = self.streams.get_mut(&sid) {
-                        s.update(consumed, window);
+                    // v1 has no `streams` dict at all — the binary's nil
+                    // lookup silently ignores a stray UPD; so do we.
+                    if self.cfg.smuxver == 2 {
+                        if let Some(s) = self.streams.get_mut(&sid) {
+                            s.update(consumed, window);
+                        }
                     }
                 }
             }
+        }
+        if let Some(sid) = last_data_sid {
+            let consumed = match self.streams.get(&sid) {
+                Some(s) if s.upd_due() => s.num_read,
+                _ => return,
+            };
+            let mut payload = [0u8; 8];
+            payload[..4].copy_from_slice(&consumed.to_le_bytes());
+            payload[4..].copy_from_slice(&smux::SMUX_UPD_WINDOW.to_le_bytes());
+            if let Some(s) = self.streams.get_mut(&sid) {
+                s.incr = 0;
+            }
+            self.send_frame(CMD_UPD, sid, &payload);
         }
     }
 
@@ -696,25 +722,11 @@ impl Inner {
         }
     }
 
-    /// A caller read consumed `n` bytes from `streams[sid].rx` — v2 emits a
-    /// cmdUPD when the threshold trips.
+    /// A caller read drained `n` bytes from `streams[sid].rx`. The binary
+    /// books v2 flow-control at parse time, not here — this only reaps
+    /// dead streams.
     fn note_stream_read(&mut self, sid: u32, n: usize) {
-        if self.cfg.smuxver != 2 || n == 0 {
-            self.gc_streams();
-            return;
-        }
-        let upd = {
-            let Some(s) = self.streams.get_mut(&sid) else {
-                return;
-            };
-            s.note_read(n)
-        };
-        if let Some(consumed) = upd {
-            let mut payload = [0u8; 8];
-            payload[..4].copy_from_slice(&consumed.to_le_bytes());
-            payload[4..].copy_from_slice(&smux::SMUX_STREAM_BUFFER.to_le_bytes());
-            self.send_frame(CMD_UPD, sid, &payload);
-        }
+        let _ = (sid, n);
         self.gc_streams();
     }
 

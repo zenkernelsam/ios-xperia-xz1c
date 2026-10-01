@@ -3294,3 +3294,84 @@ the live PacketTunnel IDB (ida-pro-mcp):
   fail-closed adapter preflight fires first. R011-F01/F02 re-verified.
 - W3-001 remains: all permission-free work done; real-adapter leg
   awaits reviewer approval then one user UAC run.
+
+
+## A141 - vmess packetaddr + SS sweep: two more fidelity fixes
+
+-  sets flag 0x80000 for 
+  whenever flag 0x40 (the vless mark) is absent — the cipher never gates
+  it. / then head the sentinel
+   and each packet self-describes
+  . Ours had wrongly gated on  and
+  still named the real endpoint — fixed:  substitutes
+  the sentinel on every cmd-UDP arm (h2/xhttp/kcp/cloak/gost/direct/
+  over),  wraps per-packet for any cipher. Commit
+  3ed12885;  re-pinned.
+-  verified: base64_encode_common
+  (...,1,0) is url-safe no-pad;  (packetaddr|xtls) sends
+  head-only early data, else head+min(maxLen,pending). Ours sends
+  head-only — consistent since dial-time pending is empty.
+- : AEAD ciphers (id 20/37) chunk at 4096 when
+  len>=16367 (the  unsigned test == ),
+   reframes >0xFFFE, zero passes through — our sealer identical.
+- : response-head spillover buf (flag 0x10000+0x20000),
+  http-obfs  gate ,
+  packetParser failure -> flag 0x100 kill — semantics matched.
+- SS / verified: UoT sentinel heads
+  ,  after the address, OTA arm for non-AEAD, TLS/WS wraps after the
+  seal.  forward/parse state machines byte-identical
+  to  (v1 addr-per-packet, v2 +addr once then len+payload).
+- SS padding RNG:  had modulo bias vs ;
+  now rejection-samples the 736-value tail. Commit 46fb1817.
+-  var7==8  arm traced: settings+104
+  is 2 for every SS method (ctor ), so the arm is
+  unreachable for Shadowsocks — belongs to another server's settings.
+  2022 UDP  layout (masked block0 salt8||ctr8, EID,
+   head) already matches .
+- TUIC verified: auth  on a uni stream (v5/v0),
+  v4 +FIN; v5 datagram frags  1150/0x47D caps;  identical.
+- Brook/Mieru/OpenConnect/TrustTunnel re-checked: dispatch flags, Mieru
+   datagram frame, OC CSTP flow all
+  match; OC DTLS data channel remains a documented gap (needs a DTLS
+  stack — deferred as a dependency decision).
+
+## A141 - vmess packetaddr + SS sweep: two more fidelity fixes
+
+- `backendConnectWithHost` sets flag 0x80000 for `isDatagram && udp==2`
+  whenever flag 0x40 (the vless mark) is absent — the cipher never gates
+  it. `backendWriteRequest`/`earlyDataToString` then head the sentinel
+  `sp.packet-addr.v2fly.arpa:0` and each packet self-describes
+  `[atype][addr][port]`. Ours had wrongly gated on `security=zero` and
+  still named the real endpoint — fixed: `udp_head_target` substitutes
+  the sentinel on every cmd-UDP arm (h2/xhttp/kcp/cloak/gost/direct/
+  over), `vmess_udp_addr` wraps per-packet for any cipher. Commit
+  3ed12885; `vmess_zero_wraps_each_packet_in_the_endpoint` re-pinned.
+- `earlyDataToStringWithMaxLength:` verified: base64_encode_common
+  (...,1,0) is url-safe no-pad; `flags&0x82000` (packetaddr|xtls) sends
+  head-only early data, else head+min(maxLen,pending). Ours sends
+  head-only — consistent since dial-time pending is empty.
+- `backendWriteVmessData`: AEAD ciphers (id 20/37) chunk at 4096 when
+  len>=16367 (the `len-16367 <= -16386` unsigned test == `len>=16367`),
+  `none` reframes >0xFFFE, zero passes through — our sealer identical.
+- `backendParseData`: response-head spillover buf (flag 0x10000+0x20000),
+  http-obfs `httpResponseParse` gate `(0x40010 set) && (8 set) && !(4)`,
+  packetParser failure -> flag 0x100 kill — semantics matched.
+- SS `handshakeBuffer:`/`backendWriteData:` verified: UoT sentinel heads
+  `sp[.v2].udp-over-tcp.arpa:0`, `[padlen:2][arc4random_uniform(0x384)
+  pad]` after the address, OTA arm for non-AEAD, TLS/WS wraps after the
+  seal. `DLWUoTPacketParser` forward/parse state machines byte-identical
+  to `SsUoT` (v1 addr-per-packet, v2 `01`+addr once then len+payload).
+- SS padding RNG: `u16 % 0x384` had modulo bias vs `arc4random_uniform`;
+  now rejection-samples the 736-value tail. Commit 46fb1817.
+- `DLWSSRelay::encryptData:` var7==8 `time|1` arm traced: settings+104
+  is 2 for every SS method (ctor `sub_10017AC88`), so the arm is
+  unreachable for Shadowsocks — belongs to another server's settings.
+  2022 UDP `sub_10010F918` layout (masked block0 salt8||ctr8, EID,
+  `[0][time8][padlen][seed?]` head) already matches `UdpSession::seal`.
+- TUIC verified: auth `[ver:2le][uuid][ekm32]` on a uni stream (v5/v0),
+  v4 `04||blake3(pass)`+FIN; v5 datagram frags `[05][02][assoc:2][pkt:2]
+  [ft][fi][len:2][addr|0xFF]` 1150/0x47D caps; `PacketCodec` identical.
+- Brook/Mieru/OpenConnect/TrustTunnel re-checked: dispatch flags, Mieru
+  `[00][len:2][000][addr][payload][FF]` datagram frame, OC CSTP flow all
+  match; OC DTLS data channel remains a documented gap (needs a DTLS
+  stack — deferred as a dependency decision).

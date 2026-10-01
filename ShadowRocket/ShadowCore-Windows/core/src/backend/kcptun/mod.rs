@@ -507,10 +507,45 @@ mod tests {
         smux::frame(2, smux::CMD_PSH, 7, b"hello", &mut out);
         smux::frame(2, smux::CMD_NOP, 0, &[], &mut out);
         let mut p = smux::MuxParser::default();
-        let frames = p.feed(2, &out[..5]).unwrap();
+        let frames = p.feed(&out[..5]).unwrap();
         assert!(frames.is_empty());
-        let frames = p.feed(2, &out[5..]).unwrap();
-        assert_eq!(frames.len(), 2);
+        let frames = p.feed(&out[5..]).unwrap();
+        // `parseMuxBuffer:` — empty NOP delivers nothing; the PSH payload
+        // arrives as one data frame.
+        assert_eq!(frames.len(), 1);
+        match &frames[0] {
+            smux::Frame::Psh { sid, data } => {
+                assert_eq!(*sid, 7);
+                assert_eq!(data, b"hello");
+            }
+            _ => panic!("expected Psh"),
+        }
+    }
+
+    /// `parseMuxBuffer:` accepts any version byte < 3 regardless of the
+    /// negotiated session version, rejects >= 3; a FIN carrying a payload
+    /// delivers data (only len==0 disconnects); UPD is read from the
+    /// payload start even when `len` lies.
+    #[test]
+    fn smux_binary_parser_quirks() {
+        let mut p = smux::MuxParser::default();
+        // version 0 frame inside what a v2 session would parse — accepted.
+        let mut out = Vec::new();
+        smux::frame(0, smux::CMD_PSH, 9, b"x", &mut out);
+        // a SYN-shaped frame (cmd0) carrying bytes → delivered as data.
+        smux::frame(2, smux::CMD_SYN, 9, b"syn-data", &mut out);
+        // FIN with payload → data, NOT a disconnect.
+        smux::frame(2, smux::CMD_FIN, 9, b"fin-data", &mut out);
+        // zero-length FIN → disconnect.
+        smux::frame(2, smux::CMD_FIN, 9, &[], &mut out);
+        let frames = p.feed(&out).unwrap();
+        assert_eq!(frames.len(), 4);
+        assert!(matches!(&frames[3], smux::Frame::Fin { sid: 9 }));
+        // version 3 → protocol error.
+        let mut p2 = smux::MuxParser::default();
+        let mut bad = Vec::new();
+        smux::frame(3, smux::CMD_PSH, 1, b"x", &mut bad);
+        assert!(p2.feed(&bad).is_err());
     }
 
     /// `-[DLWMuxSession isFull]` = `reuseTimes > maxReuseTimes ||
