@@ -1924,4 +1924,28 @@ mod tests {
             }
         }
     }
+
+    /// Hysteria2 over QUIC against sing-box's own inbound — the QUIC
+    /// handshake, auth, and TCP-request framing all checked by code we did
+    /// not write.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn hysteria2_exchanges_with_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_echo, echo_origin, sing_box_node};
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-hy2"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let mut s = srv("Hysteria2");
+        s.port = port;
+        s.password = "shadowcore-hy2".into();
+        s.sni = "pkcs12-test".into();
+        s.allow_insecure = true;
+        let backend = new(&s).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box hysteria2 node");
+        assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "hysteria2/sing-box");
+        let _ = node_proc.kill();
+    }
 }

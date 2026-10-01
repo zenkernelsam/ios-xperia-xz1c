@@ -32,8 +32,9 @@ pub(crate) fn echo_origin() -> std::net::SocketAddr {
 }
 
 /// sing-box on loopback with `inbound_json` as its only inbound (`__PORT__`
-/// substituted) and a direct outbound. Panics — never skips — when the exe
-/// is absent or refuses to listen.
+/// substituted) and a direct outbound. Readiness is the child's `server
+/// started` log line (works for UDP inbounds a TCP probe cannot see).
+/// Panics — never skips — when the exe is absent or refuses to listen.
 pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, std::process::Child) {
     let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..\\.tools\\peers\\sing-box-1.14.1-windows-amd64\\sing-box.exe");
@@ -57,7 +58,7 @@ pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, std::process::Child) {
         .to_string_lossy()
         .replace('\\', "/");
     let cfg = format!(
-        r#"{{"log":{{"level":"warn"}},"inbounds":[{}],"outbounds":[{{"type":"direct","tag":"out"}}]}}"#,
+        r#"{{"log":{{"level":"info"}},"inbounds":[{}],"outbounds":[{{"type":"direct","tag":"out"}}]}}"#,
         inbound_json
             .replace("__PORT__", &port.to_string())
             .replace("__CERT__", &cert)
@@ -70,20 +71,45 @@ pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, std::process::Child) {
         .arg(&cfg_path)
         .current_dir(exe.parent().unwrap())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn sing-box");
-    for _ in 0..100 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return (port, child);
+    // sing-box logs `<proto> server started` per inbound on stderr. UDP
+    // inbounds have no listen port a TCP probe can see, so the log line is
+    // the universal readiness signal.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let err = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(err).lines() {
+            let Ok(line) = line else { return };
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(line) => {
+                if line.contains("server started") || line.contains("listening") {
+                    return (port, child);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = child.kill();
+                panic!("sing-box closed its log before the inbound started");
+            }
         }
         if let Ok(Some(st)) = child.try_wait() {
             panic!("sing-box exited before listening: {st}");
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sing-box never started its inbound on 127.0.0.1:{port}"
+        );
     }
-    let _ = child.kill();
-    panic!("sing-box never listened on 127.0.0.1:{port}");
 }
 
 /// `bytes` through `conn` with a stall deadline — the shared drain shape.

@@ -1268,4 +1268,36 @@ mod tests {
             }
         }
     }
+
+    /// TUIC v5 over QUIC against sing-box's own inbound — uuid+ekm auth,
+    /// stream open, and the echo path checked by code we did not write.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn tuic_exchanges_with_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_echo, echo_origin, sing_box_node};
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"tuic","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014","password":"shadowcore-tuic"}],"congestion_control":"bbr","tls":{"enabled":true,"alpn":["tuic"],"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let s = Server {
+            kind: "TUIC".into(),
+            host: "127.0.0.1".into(),
+            port,
+            user: "de305d54-75b4-431b-adb2-eb6b9e546014".into(),
+            password: "shadowcore-tuic".into(),
+            sni: "pkcs12-test".into(),
+            // The binary's `setupQuicConnection` falls back to ALPN "h3" —
+            // sing-box's tuic inbound wants "tuic", set it like a real
+            // deployment against that implementation would.
+            alpn: "tuic".into(),
+            allow_insecure: true,
+            ..Default::default()
+        };
+        let backend = new(&s).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box tuic node");
+        assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "tuic/sing-box");
+        let _ = node_proc.kill();
+    }
 }
