@@ -49,11 +49,35 @@ pub(crate) fn udp_echo_origin() -> std::net::SocketAddr {
     addr
 }
 
+/// The peer child — kills on drop so a panicking cell never leaves the
+/// process (and the inherited pipe handles it keeps open) running.
+pub(crate) struct NodeProc(pub std::process::Child);
+
+impl std::ops::Deref for NodeProc {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for NodeProc {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for NodeProc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// sing-box on loopback with `inbound_json` as its only inbound (`__PORT__`
 /// substituted) and a direct outbound. Readiness is the child's `server
 /// started` log line (works for UDP inbounds a TCP probe cannot see).
 /// Panics — never skips — when the exe is absent or refuses to listen.
-pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, std::process::Child) {
+pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, NodeProc) {
     let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..\\.tools\\peers\\sing-box-1.14.1-windows-amd64\\sing-box.exe");
     assert!(exe.exists(), "sing-box.exe missing under .tools/peers");
@@ -111,7 +135,7 @@ pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, std::process::Child) {
         match rx.recv_timeout(std::time::Duration::from_millis(200)) {
             Ok(line) => {
                 if line.contains("server started") || line.contains("listening") {
-                    return (port, child);
+                    return (port, NodeProc(child));
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}

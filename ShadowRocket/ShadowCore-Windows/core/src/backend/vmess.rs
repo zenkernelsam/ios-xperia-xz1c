@@ -2929,6 +2929,54 @@ mod tests {
         let _ = node_proc.kill();
     }
 
+    /// `obfs=h2` over TLS — one `PUT` h2 stream carries the vmess conn
+    /// against sing-box's http transport.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn vmess_h2_exchanges_with_a_sing_box_node() {
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"vmess","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}],"transport":{"type":"http","host":["www.example.com"],"path":"/"},"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let mut srv = node("Vmess");
+        srv.port = port;
+        srv.obfs = "h2".into();
+        srv.path = "/".into();
+        srv.tls = true;
+        srv.sni = "pkcs12-test".into();
+        srv.allow_insecure = true;
+        let backend = new(&srv).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box vmess+h2 node");
+        assert_echo(&mut *conn, MARKER, "vmess+h2/sing-box");
+        let _ = node_proc.kill();
+    }
+
+    /// `obfs=grpc` over TLS — the POST+`application/grpc` member dialect
+    /// against sing-box's grpc transport (`service_name` → `/{svc}/Tun`).
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn vmess_grpc_exchanges_with_a_sing_box_node() {
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"vmess","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}],"transport":{"type":"grpc","service_name":"svc"},"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let mut srv = node("Vmess");
+        srv.port = port;
+        srv.obfs = "grpc".into();
+        srv.path = "svc".into();
+        srv.tls = true;
+        srv.sni = "pkcs12-test".into();
+        srv.allow_insecure = true;
+        let backend = new(&srv).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box vmess+grpc node");
+        assert_echo(&mut *conn, MARKER, "vmess+grpc/sing-box");
+        let _ = node_proc.kill();
+    }
+
     /// The `xtls == 2` splice path end-to-end: an Xray `vless+tls` inbound
     /// with `flow=xtls-rprx-vision` frames our writes and de-frames its own.
     #[test]
