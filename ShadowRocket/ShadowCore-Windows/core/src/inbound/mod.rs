@@ -687,7 +687,37 @@ pub(crate) struct RespArm {
 
 /// The shared cell the consult arm installs into and the response pump
 /// reads — `_httpRewriteSet` on the stream.
-type RespArmCell = std::sync::Mutex<Option<std::sync::Arc<RespArm>>>;
+pub(crate) struct RespArmCell {
+    cell: std::sync::Mutex<Option<std::sync::Arc<RespArm>>>,
+    /// The pump's per-chunk "maybe armed" read — a single atomic load on
+    /// the uncontended path, so a flow with nothing armed never locks.
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl RespArmCell {
+    fn new() -> RespArmCell {
+        RespArmCell {
+            cell: std::sync::Mutex::new(None),
+            armed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Store the arm — the hint publishes after the cell so a pump that
+    /// sees `armed` always finds the install.
+    fn set(&self, arm: Option<std::sync::Arc<RespArm>>) {
+        let has = arm.is_some();
+        *self.cell.lock().unwrap() = arm;
+        self.armed.store(has, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The pump's snapshot — lock-free while nothing is armed.
+    fn armed_snapshot(&self) -> Option<std::sync::Arc<RespArm>> {
+        if !self.armed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.cell.lock().unwrap().clone()
+    }
+}
 
 /// `startScriptResponseStream` — build the armed entry for a consulted
 /// url (`httpRewriteWithURLString:` + `isResponseEnabled`); None leaves
@@ -773,46 +803,51 @@ fn spawn_response_pump(
                     // message the chunk writes through (the binary's
                     // `_responseDraining` only rises in the async script
                     // completion, which this port does not model).
-                    let mut outgoing: Option<Vec<u8>> = None;
                     if resp_msg.is_none() {
-                        let arm = resp_arm.lock().unwrap().clone();
+                        let arm = resp_arm.armed_snapshot();
                         if let Some(a) = arm {
                             if a.enabled.load(std::sync::atomic::Ordering::Relaxed) {
                                 resp_msg = Some((crate::httpmsg::HttpMsg::response(), a));
                             }
                         }
                     }
-                    if let Some((m, a)) = resp_msg.as_mut() {
-                        if !m.feed(&buf[..n]) {
-                            // `writeResponseMessage` — the parse error
-                            // latches `_errData` (the whole chunk) and the
-                            // reserialized message flushes once; the
-                            // response path stays armed for a retry.
-                            outgoing = Some(m.message_data());
-                            resp_msg = None;
-                        } else if (a.needs_body && m.done) || (!a.needs_body && m.head_done) {
-                            // `isResponseEnabled` gate +
-                            // `executeWithHTTPResponse:` +
-                            // `sendHTTPRewriteResponse` — one messageData
-                            // write, then the message drops.
-                            if a.enabled.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                                crate::httpmsg::exec_actions(m, &a.actions, false);
+                    match resp_msg.as_mut() {
+                        Some((m, a)) => {
+                            let mut outgoing: Option<Vec<u8>> = None;
+                            if !m.feed(&buf[..n]) {
+                                // `writeResponseMessage` — the parse error
+                                // latches `_errData` (the whole chunk) and
+                                // the reserialized message flushes once;
+                                // the response path stays armed for a retry.
+                                outgoing = Some(m.message_data());
+                                resp_msg = None;
+                            } else if (a.needs_body && m.done) || (!a.needs_body && m.head_done) {
+                                // `isResponseEnabled` gate +
+                                // `executeWithHTTPResponse:` +
+                                // `sendHTTPRewriteResponse` — one
+                                // messageData write, then the message drops.
+                                if a.enabled.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                                    crate::httpmsg::exec_actions(m, &a.actions, false);
+                                }
+                                outgoing = Some(m.message_data());
+                                resp_msg = None;
                             }
-                            outgoing = Some(m.message_data());
-                            resp_msg = None;
+                            if let Some(d) = outgoing {
+                                if !d.is_empty() && client.write_all(&d).is_err() {
+                                    let _ = rd.shutdown_write();
+                                    break;
+                                }
+                            }
                         }
-                    } else {
-                        outgoing = Some(buf[..n].to_vec());
-                    }
-                    match outgoing {
-                        Some(d) if !d.is_empty() => {
-                            if client.write_all(&d).is_err() {
+                        // Fast path: nothing armed — the received bytes go
+                        // to the client without a copy, like the binary's
+                        // NSData write-through.
+                        None => {
+                            if client.write_all(&buf[..n]).is_err() {
                                 let _ = rd.shutdown_write();
                                 break;
                             }
                         }
-                        Some(_) => {}
-                        None => {}
                     }
                 }
                 Err(_) => break,
@@ -1345,7 +1380,7 @@ fn pipeline_forward(
         let (enabled, needs_body) = consult.rules.rewrite_request_gate(&url);
         // `startScriptResponseStream` — mount the response-side rewrite
         // state for the consulted url before the request leaves.
-        *resp_arm.lock().unwrap() = resp_arm_for(&consult.rules, &url);
+        resp_arm.set(resp_arm_for(&consult.rules, &url));
         let mut buffered: Option<Vec<u8>> = None;
         if enabled {
             if needs_body {
@@ -1743,7 +1778,7 @@ fn handle(
     // answers the client itself (`sendHTTPRewriteMock`) with no dial at all.
     // The consult runs on `stream.url` — the rewritten url when a url-rule
     // rewrote it — and on either carrier arm.
-    let resp_arm: std::sync::Arc<RespArmCell> = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let resp_arm: std::sync::Arc<RespArmCell> = std::sync::Arc::new(RespArmCell::new());
     let mut rewrite_body: Option<Vec<u8>> = None;
     if req.reply == Reply::HttpForward {
         if let Some(consult) = &consult {
@@ -1754,7 +1789,7 @@ fn handle(
                 .unwrap_or("");
             // `startScriptResponseStream` arms the response side first —
             // the rewrite set attaches to this consult's url.
-            *resp_arm.lock().unwrap() = resp_arm_for(&consult.rules, url);
+            resp_arm.set(resp_arm_for(&consult.rules, url));
             let (enabled, needs_body) = consult.rules.rewrite_request_gate(url);
             if enabled {
                 // `requestBuffering` — a request body action makes the

@@ -940,7 +940,7 @@ pub(crate) mod tests {
                 Err(e) => panic!("recv: {e}"),
             }
         }
-        let inbound = inbound.expect("host->TUN: no packet arrived");
+        inbound.expect("host->TUN: no packet arrived");
 
         // TUN -> host: a UDP datagram to a socket bound on the interface
         // address is delivered to the listener by the OS. Windows duplicate
