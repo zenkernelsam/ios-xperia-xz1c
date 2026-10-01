@@ -3169,3 +3169,82 @@ stderr receiver so the reader thread keeps logging post-startup lines
 silently stopped at "sing-box started").
 
 Full suite post-reboot: 1571/1571, 181 ignored, zero flakes.
+
+## A137 — shadowtls v3 interop unlocked: transcript divergence root-caused
+
+`handshake: cannot decrypt peer's message` was NOT a tag/XOR/HMAC bug —
+every wire byte verified correctly (tag chain matched, XOR pad correct,
+srand extraction right). Root cause: `forge_hello` rewrites the session
+id *on the wire* after rustls already hashed the original ClientHello
+into the handshake transcript. Mimic server keys its encrypted flight on
+the forged hello → TLS 1.3 handshake traffic secrets diverge → the first
+masked appdata record (once decoded, byte-identical to what the mimic
+sent) can never AEAD-decrypt on the client. PacketTunnel avoids this
+because `generateSessionId:` is an OpenSSL hello-construction callback —
+the forged sid is inside the hashed bytes. sing-box sidesteps it via a
+uTLS session-id hook (`generateSessionID` callback in
+sing-shadowtls v0.2.1 client.go). rustls offers neither hook.
+
+Protocol reading (sing-shadowtls v3_server.go/service.go): the server
+does NOT need the mimic handshake to complete — it verifies the forged
+sid, relays, then `copyByFrameUntilHMACMatches` switches on the first
+client appdata frame with `len>9` whose tag matches the
+`HMAC(pw)||srand||"C"` chain, closes `handshakeConn`, and hands the
+socket to the detour. The client's own mimic handshake success is
+camouflage fidelity only.
+
+Fix 4187b5dd: v3 `connect()` uses rustls solely to emit the ClientHello
+(`ClientConnection::write_tls` — no reads), then `wait_authorized()`
+consumes server records until a masked appdata frame verifies — that is
+the real proof of the peer. `server_hello()` gained the sing-shadowtls
+one-shot guard (`readHMAC == nil` parity) so a HelloRetryRequest cannot
+re-seed the chain. A failed/non-masked flight (server fallback on wrong
+password) resets via `sendTLSAlert` like the binary.
+
+Verified: new deterministic cell `shadowtls_wraps_shadowsocks_through_a_
+sing_box_node` — sing-box shadowtls v3 inbound + real rustls mimic
+server (quic.test leaf) + shadowsocks detour — echo round-trips, 5/5
+repeat runs deterministic. 10/10 parser unit tests green. sing_box group
+20/21 (the 1 miss was the known anytls timing flake — passes 3/3
+isolated; unrelated to this change).
+
+## A138 — live IDA verification of the shadowtls v3 state machine
+
+With ida-pro-mcp loaded on the PacketTunnel IDB, decompiled and
+line-matched against our parser:
+
+- `generateSessionId:hello:length:` (0x100235d00): `arc4random_buf(28)`,
+  HMAC-SHA1 keyed on the password over `hello[0..39] || rand28||0000 ||
+  hello[71..]`, writes `rand28||tag4` in place at `hello+39`. Byte-exact
+  with `forge_hello` — offsets, HMAC input layout, in-place overwrite.
+- `ssl_shadowtls_handshake` (0x100220930): version>=2 arms the parser
+  (`config|=0x100`); version==3 registers `sub_100220B6C` →
+  `generateSessionId:` through `sub_10035F570` (OpenSSL context hook at
+  +80). Confirms the forged sid lands INSIDE the hashed hello — the
+  binary's mimic handshake really completes; our v3 path abandons after
+  authorization because rustls has no equivalent hook (documented
+  divergence, wire-equivalent since the server only needs the forged
+  sid + chained tagged frame).
+- `handshake3` (0x10023615c): appdata arm clears bit0, verifies
+  `trunc4(rx(XORbody))==tag` under the pre-switch ctx, un-XORs, rewrites
+  len-4, re-sets bit0 — and on MISMATCH passes the raw frame through to
+  the TLS session (fallback design: TLS itself fails). Our equivalent
+  is alert_and_reset on mismatch — same fatal outcome.
+- `read3` (0x1002363c4): `data[10]&1` gate → errno54; filtering window
+  consumes pre-switch frames (`data[10]|0x40`, clears bit3); first miss
+  reseeds `HMAC(pw)||srand||"S"` then `verifyApplicationData(1)` —
+  body+tag chain, alert+54 on fail.
+- `write` (0x1002359d8): 0x4000 chunks; v3 `[17 03 03 n+4][tag4][pay]`
+  with tx chained payload-then-tag; `ssl_record.mac[18]` is BOTH the
+  post-CCS handshake-write swallow flag (permanent — never decremented
+  in the handshake arm) AND the literal-CCS replay byte counter ahead
+  of the first data frame — our `ccs_pending` + `CCS_RECORD` replay
+  matches exactly.
+- `verifyApplicationData:` (0x100235f34): `Update(body)` → sum4 vs
+  `ssl_header[5..9]`; a3=1 additionally chains the tag. Matches
+  `pump_data3`'s two verify arms.
+- `parse:length:inRead:` (0x1002355c4): byte-wise record scanner; the
+  v2 read arm feeds `HMAC(pw)` every inbound byte while state!=2 — our
+  `rx_v2` transcript feeding in `emit_frame` matches.
+
+Interop + live decompile now agree on every v3 semantic.
