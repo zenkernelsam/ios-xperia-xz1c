@@ -2909,3 +2909,27 @@ adapters remain, journal `copy=1 remove=1 env=3 pnp=0 leg=2 devicequery=8`:
   own assign (which had the same silent-failure exposure).
 `cargo test --no-run` clean, `cargo fmt --check` clean. Re-run needs one
 more UAC click — queued for the user.
+
+## A129 — QUIC/ICMP/UDP-policy sweep + release profile landed
+
+- `block-quic` — 3-value policy parse (`all-proxy`->1/`all`->2/
+  `always-allow`->3) already cloned (`quic_blocking_policy`), demux drops
+  UDP dport 443 (`isBlockAllQUIC`), per-flow `is_udp_reject_with_quic`
+  gates the meta (quic_matched set by real QUIC-Initial SNI sniff in
+  quic_sni.rs, flows meta → relay → backend param). Verified closed.
+- `icmp-auto-reply` — default-ON parse + icmp.rs echo rewrite +
+  udp_entry gate all present.
+- `udp-policy-not-supported-behaviour` — `REJECT` arm byte-identical
+  (`"udp relay unsupported"` refuse in the relay-unsupported branch).
+- `tcpClientDidReceiveData:` TUN dispatch verified against the corpus:
+  0x400-intercept / 0x4-parser / TLS-sniffer arms and the
+  appendPendingData-without-cap semantics all match tunnel.rs.
+- Release profile: `lto=true, codegen-units=1, strip=true` added; with
+  `+crt-static` the exe is 11,730,944 bytes (vs PacketTunnel 8,988,976)
+  importing ONLY system DLLs — single-file deploy, zero runtime DLL
+  dependencies (libunwind.dll eliminated). `shadowcore --version` runs
+  standalone.
+
+Still blocked on user: one more UAC run of `core\scripts\w3-admin-verify.ps1`
+to validate the A128 leg fixes (static exe + IPv6-noise filter +
+set_addr_verified) on the real adapter.

@@ -84,3 +84,12 @@ ruzstd = "=0.9.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_Security", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
+
+[profile.release]
+# Compact, fast binary parity with the ~8.6MB PacketTunnel Mach-O: fat LTO +
+# one codegen unit cross-crate-inlines the hot paths (fewer calls, fewer
+# copies) and strips all symbols. Unwinding stays — panic semantics are part
+# of the contract, and libunwind is linked statically anyway.
+lto = true
+codegen-units = 1
+strip = true
