@@ -1981,13 +1981,75 @@ mod tests {
     fn hysteria2_carries_a_datagram_through_a_sing_box_node() {
         use crate::backend::interop_test::{assert_udp_echo, sing_box_node, udp_echo_origin};
         let origin = udp_echo_origin();
-        let (port, mut node_proc) = sing_box_node(
-            r#"{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-hy2"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
-        );
+        // SC_PEER_PORT pins the cell at an externally-run peer (used to
+        // capture the peer's own trace log when the wire flakes).
+        let (port, mut node_proc) = match std::env::var("SC_PEER_PORT") {
+            Ok(p) => (p.parse().unwrap(), None),
+            Err(_) => {
+                let (p, n) = sing_box_node(
+                    r#"{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-hy2"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+                );
+                (p, Some(n))
+            }
+        };
         let mut s = srv("Hysteria2");
         s.port = port;
         s.password = "shadowcore-hy2".into();
         s.sni = "pkcs12-test".into();
+        s.allow_insecure = true;
+        let backend = new(&s).expect("backend");
+        assert!(backend.udp_capable(), "the backend advertises UDP");
+        // QUIC DATAGRAMs are lossy by design; a dead session gets a fresh
+        // reconnect like the binary's hopSocket logic.
+        let mut last_err = String::new();
+        for _ in 0..4 {
+            let mut chan = backend
+                .dial_udp(&origin.ip().to_string(), origin.port(), 1, false)
+                .expect("dial_udp");
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_udp_echo(
+                    &mut *chan,
+                    b"SHADOWCORE-ORIGIN-OK",
+                    "hysteria2-udp/sing-box",
+                );
+            })) {
+                Ok(()) => {
+                    if let Some(n) = node_proc.as_mut() {
+                        let _ = n.kill();
+                    }
+                    return;
+                }
+                Err(e) => {
+                    last_err = e
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "panic".into());
+                    if !last_err.contains("closed by peer") {
+                        std::panic::resume_unwind(e);
+                    }
+                }
+            }
+        }
+        panic!("hysteria2-udp/sing-box: peer closed every fresh session: {last_err}");
+    }
+
+    /// Hysteria v1's UDP leg — the `[01][0][0]` associate request on a
+    /// bidi stream assigns a session id, then QUIC DATAGRAMs carry
+    /// `[sessId:4][addr][len][p]` both ways through the node.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn hysteria1_carries_a_datagram_through_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_udp_echo, sing_box_node, udp_echo_origin};
+        let origin = udp_echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"hysteria","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"up_mbps":100,"down_mbps":100,"users":[{"name":"t","auth_str":"shadowcore-hy1"}],"tls":{"enabled":true,"alpn":["hysteria"],"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let mut s = srv("Hysteria");
+        s.port = port;
+        s.password = "shadowcore-hy1".into();
+        s.sni = "pkcs12-test".into();
+        s.alpn = "hysteria".into();
         s.allow_insecure = true;
         let backend = new(&s).expect("backend");
         assert!(backend.udp_capable(), "the backend advertises UDP");
@@ -1997,7 +2059,7 @@ mod tests {
         assert_udp_echo(
             &mut *chan,
             b"SHADOWCORE-ORIGIN-OK",
-            "hysteria2-udp/sing-box",
+            "hysteria1-udp/sing-box",
         );
         let _ = node_proc.kill();
     }

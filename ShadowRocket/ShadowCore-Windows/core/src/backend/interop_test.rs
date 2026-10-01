@@ -56,9 +56,12 @@ static CELL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The peer child — kills on drop so a panicking cell never leaves the
 /// process (and the inherited pipe handles it keeps open) running, then
-/// releases the cell lock.
+/// releases the cell lock. `_rx` keeps the stderr reader thread alive:
+/// dropping the receiver would make `send` fail and the reader exit,
+/// silently dropping every post-startup log line.
 pub(crate) struct NodeProc {
     ch: std::process::Child,
+    _rx: std::sync::mpsc::Receiver<String>,
     _cell: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -110,7 +113,7 @@ pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, NodeProc) {
         .to_string_lossy()
         .replace('\\', "/");
     let cfg = format!(
-        r#"{{"log":{{"level":"info"}},"inbounds":[{}],"outbounds":[{{"type":"direct","tag":"out"}}]}}"#,
+        r#"{{"log":{{"level":"debug"}},"inbounds":[{}],"outbounds":[{{"type":"direct","tag":"out"}}]}}"#,
         inbound_json
             .replace("__PORT__", &port.to_string())
             .replace("__CERT__", &cert)
@@ -128,13 +131,22 @@ pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, NodeProc) {
         .expect("spawn sing-box");
     // sing-box logs `<proto> server started` per inbound on stderr. UDP
     // inbounds have no listen port a TCP probe can see, so the log line is
-    // the universal readiness signal.
+    // the universal readiness signal. Every line also lands in
+    // `artifacts/tmp/sb-<port>.log` for postmortem when a cell flakes.
     let (tx, rx) = std::sync::mpsc::channel();
     let err = child.stderr.take().unwrap();
+    let log = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("artifacts/tmp")
+        .join(format!("sb-{port}.log"));
     std::thread::spawn(move || {
         use std::io::BufRead;
+        let mut log = std::fs::File::create(&log).ok();
         for line in std::io::BufReader::new(err).lines() {
             let Ok(line) = line else { return };
+            if let Some(f) = log.as_mut() {
+                use std::io::Write;
+                let _ = writeln!(f, "{line}");
+            }
             if tx.send(line).is_err() {
                 return;
             }
@@ -149,6 +161,7 @@ pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, NodeProc) {
                         port,
                         NodeProc {
                             ch: child,
+                            _rx: rx,
                             _cell: cell,
                         },
                     );

@@ -3002,6 +3002,45 @@ mod tests {
         let _ = node_proc.kill();
     }
 
+    /// vmess cmd-2 UDP associate on the same TCP session — the per-chunk
+    /// datagram framing round-trips through sing-box's vmess inbound.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn vmess_carries_a_datagram_through_a_sing_box_node() {
+        let origin = crate::backend::interop_test::udp_echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"vmess","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}]}"#,
+        );
+        let mut srv = node("Vmess");
+        srv.port = port;
+        let backend = new(&srv).expect("backend");
+        let mut chan = backend
+            .dial_udp(&origin.ip().to_string(), origin.port(), 1, false)
+            .expect("dial_udp");
+        crate::backend::interop_test::assert_udp_echo(&mut *chan, MARKER, "vmess-udp/sing-box");
+        let _ = node_proc.kill();
+    }
+
+    /// VLESS cmd-2 UDP associate — the plaintext head with the same
+    /// datagram framing through sing-box's vless inbound.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn vless_carries_a_datagram_through_a_sing_box_node() {
+        let origin = crate::backend::interop_test::udp_echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"vless","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}]}"#,
+        );
+        let mut srv = node("VLESS");
+        srv.port = port;
+        srv.method = "none".into();
+        let backend = new(&srv).expect("backend");
+        let mut chan = backend
+            .dial_udp(&origin.ip().to_string(), origin.port(), 1, false)
+            .expect("dial_udp");
+        crate::backend::interop_test::assert_udp_echo(&mut *chan, MARKER, "vless-udp/sing-box");
+        let _ = node_proc.kill();
+    }
+
     /// The `xtls == 2` splice path end-to-end: an Xray `vless+tls` inbound
     /// with `flow=xtls-rprx-vision` frames our writes and de-frames its own.
     #[test]
