@@ -2886,6 +2886,46 @@ mod tests {
         let _ = node_proc.kill();
     }
 
+    /// The same wire against a *different* codebase — xray's vmess
+    /// inbound is a second independent verdict on our request head and
+    /// aead framing.
+    #[test]
+    #[ignore = "needs .tools/peers xray — run with --ignored"]
+    fn vmess_tcp_exchanges_with_an_xray_node() {
+        let origin = echo_origin();
+        let (port, mut node_proc) = crate::backend::interop_test::xray_node(
+            r#"{"listen":"127.0.0.1","port":__PORT__,"protocol":"vmess","settings":{"clients":[{"id":"de305d54-75b4-431b-adb2-eb6b9e546014"}]}}"#,
+        );
+        let mut srv = node("Vmess");
+        srv.port = port;
+        let backend = new(&srv).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the xray vmess node");
+        assert_echo(&mut *conn, MARKER, "vmess/xray");
+        let _ = node_proc.kill();
+    }
+
+    /// VLESS's cleartext head against xray too — sing-box's vmess parser
+    /// and xray's vless parser come from different codebases entirely.
+    #[test]
+    #[ignore = "needs .tools/peers xray — run with --ignored"]
+    fn vless_tcp_exchanges_with_an_xray_node() {
+        let origin = echo_origin();
+        let (port, mut node_proc) = crate::backend::interop_test::xray_node(
+            r#"{"listen":"127.0.0.1","port":__PORT__,"protocol":"vless","settings":{"clients":[{"id":"de305d54-75b4-431b-adb2-eb6b9e546014"}],"decryption":"none"}}"#,
+        );
+        let mut srv = node("VLESS");
+        srv.port = port;
+        srv.method = "none".into();
+        let backend = new(&srv).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the xray vless node");
+        assert_echo(&mut *conn, MARKER, "vless/xray");
+        let _ = node_proc.kill();
+    }
+
     /// `obfs=websocket` — the flag-0x20 `DLWWSBackend` handshake and masked
     /// binary frames, validated by sing-box's own vmess+ws inbound.
     #[test]

@@ -193,6 +193,96 @@ pub(crate) fn sing_box_node_with_outbound(
     }
 }
 
+/// Xray as a second independent peer — same loopback shape as
+/// `sing_box_node` but driving `xray.exe` with its own config schema.
+/// Readiness is the `started` log line on stderr/stdout.
+#[allow(dead_code)]
+pub(crate) fn xray_node(inbound_json: &str) -> (u16, NodeProc) {
+    let cell = CELL.lock().unwrap_or_else(|e| e.into_inner());
+    let exe =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..\\.tools\\peers\\xray\\xray.exe");
+    assert!(exe.exists(), "xray.exe missing under .tools/peers");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dir = std::env::temp_dir().join(format!("sc-xr-{port}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = format!(
+        r#"{{"log":{{"loglevel":"warning"}},"inbounds":[{}],"outbounds":[{{"protocol":"freedom","tag":"out"}}]}}"#,
+        inbound_json.replace("__PORT__", &port.to_string())
+    );
+    let cfg_path = dir.join("config.json");
+    std::fs::write(&cfg_path, &cfg).unwrap();
+    let mut child = std::process::Command::new(&exe)
+        .args(["run", "-c"])
+        .arg(&cfg_path)
+        .current_dir(exe.parent().unwrap())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn xray");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pipes: [Box<dyn std::io::Read + Send>; 2] = [
+        Box::new(child.stderr.take().unwrap()),
+        Box::new(child.stdout.take().unwrap()),
+    ];
+    for pipe in pipes {
+        let tx = tx.clone();
+        let log = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("artifacts/tmp")
+            .join(format!("xr-{port}.log"));
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log)
+                .ok();
+            for line in std::io::BufReader::new(pipe).lines() {
+                let Ok(line) = line else { return };
+                if let Some(f) = log.as_mut() {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{line}");
+                }
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(line) => {
+                if line.contains("started") || line.contains("listening") {
+                    return (
+                        port,
+                        NodeProc {
+                            ch: child,
+                            _rx: rx,
+                            _cell: cell,
+                        },
+                    );
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = child.kill();
+                panic!("xray closed its log before the inbound started");
+            }
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            panic!("xray exited before listening: {st}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "xray never started its inbound on 127.0.0.1:{port}"
+        );
+    }
+}
+
 /// `bytes` through `conn` with a stall deadline — the shared drain shape.
 pub(crate) fn assert_echo(conn: &mut dyn crate::io_util::Stream, marker: &[u8], what: &str) {
     conn.write_all(marker).expect("request");
