@@ -229,8 +229,8 @@ pub struct Server {
     pub uuid: String,
     /// `alterId` — a string property in the original (`parseSettings` reads
     /// it via `intValue`: `"0"`→AEAD, empty/unparseable→`0xFFFFFFFF`,
-    /// else the legacy counter). Legacy alterId>0 vmess is unimplemented;
-    /// the field is kept for parse fidelity.
+    /// else the legacy counter). Only the literal `"0"` arms AEAD — every
+    /// other value, including absent, rides the legacy id chain.
     #[serde(default, alias = "alterId", deserialize_with = "de_stringish")]
     pub alter_id: String,
     /// `h2` in the original's server description — MASQUE's transport

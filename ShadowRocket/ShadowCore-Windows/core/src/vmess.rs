@@ -400,6 +400,132 @@ pub fn auth_id(cmd_key: &[u8; 16], unix_secs: i64) -> Result<[u8; 16], String> {
     aes128_block_encrypt(&kdf16(cmd_key, &[salt::AUTH_ID_KEY.as_bytes()]), &plain)
 }
 
+/// `sub_1001D1FBC`'s non-AEAD arm: the alterId credential table. Only the
+/// literal string `"0"` sets the settings' `+114` AEAD flag; every other
+/// spelling — empty, a leading-zero run, a sign, a non-number — lands here,
+/// with the derived chain holding `min(intValue, 64)` entries (`a3 >= 0`
+/// gate) and an empty chain keying the auth id on the uuid itself.
+pub struct LegacyIds {
+    /// Slot 0: `MD5(uuid ‖ "c48619fe-…")` — the request head's CFB key.
+    userid: [u8; 16],
+    /// Slot 2: the uuid, picked when the chain is empty.
+    uuid: [u8; 16],
+    /// Slots 3+: the `sub_1001D1E20` chain, rooted at the uuid.
+    ids: Vec<[u8; 16]>,
+}
+
+/// `parseSettings`'s alterId read: `isEqualToString:"0"` is caught before
+/// this; what reaches the ctor is `intValue` — leading whitespace, an
+/// optional sign, then the digit prefix — with length zero and a zero read
+/// both collapsing to -1.
+pub fn alter_id_value(text: &str) -> i64 {
+    if text.is_empty() {
+        return -1;
+    }
+    let s = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (neg, rest) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    // No digit run reads 0; a run that overflows i64 saturates the way
+    // `intValue` saturates rather than failing.
+    let v: i64 = if digits == 0 {
+        0
+    } else if let Ok(v) = rest[..digits].parse::<i64>() {
+        if neg {
+            -v
+        } else {
+            v
+        }
+    } else if neg {
+        i64::MIN
+    } else {
+        i64::MAX
+    };
+    if v == 0 {
+        -1
+    } else {
+        v
+    }
+}
+
+impl LegacyIds {
+    /// `sub_1001D1F00` + `sub_1001D1E20`: `min(alter, 64)` ids chained off the
+    /// uuid, each `MD5(prev ‖ "16167dc8-…")`, a collision re-feeding
+    /// "533eff8a-…" into the *same* context and re-finalizing — the digest
+    /// window the binary keeps alive after `sub_1002D9E50`.
+    pub fn new(uuid: &[u8; 16], alter: i64) -> LegacyIds {
+        const NEXT: &[u8] = b"16167dc8-16b6-4e6d-b8bb-65dd68113a81";
+        const RETRY: &[u8] = b"533eff8a-4113-4b10-b5ce-0f5d76b98cd2";
+        let n = if alter > 0 { alter.min(64) as usize } else { 0 };
+        let mut ids = Vec::with_capacity(n);
+        let mut prev = *uuid;
+        for _ in 0..n {
+            let mut m = Md5::new();
+            m.update(prev);
+            m.update(NEXT);
+            let mut id: [u8; 16] = m.clone().finalize().into();
+            while id == prev {
+                m.update(RETRY);
+                id = m.clone().finalize().into();
+            }
+            ids.push(id);
+            prev = id;
+        }
+        LegacyIds {
+            userid: cmd_key(uuid),
+            uuid: *uuid,
+            ids,
+        }
+    }
+}
+
+/// `arc4random_uniform`'s distribution: a rejection draw so the first
+/// `65536 % n` residues are not over-represented the way `x % n` would
+/// leave them.
+fn uniform_under(n: u16) -> u16 {
+    let bound = 65536u32 - 65536 % n as u32;
+    loop {
+        let mut b = [0u8; 2];
+        if getrandom::fill(&mut b).is_err() {
+            return 0;
+        }
+        let v = u16::from_le_bytes(b) as u32;
+        if v < bound {
+            return (v % n as u32) as u16;
+        }
+    }
+}
+
+/// One-shot AES-128-CFB — `EVP_CipherInit_ex` with the descriptor
+/// `sub_10038528C` hands the encryptor (nid for aes-128-cfb, 16-byte IV,
+/// stream segment size 128). A fresh context per call, since the binary
+/// re-inits on every region.
+fn cfb128(key: &[u8; 16], iv: &[u8; 16], buf: &mut [u8], encrypt: bool) {
+    use cipher04::KeyIvInit;
+    if encrypt {
+        cfb_mode::BufEncryptor::<aes04::Aes128>::new_from_slices(key, iv)
+            .expect("aes-128 cfb")
+            .encrypt(buf);
+    } else {
+        cfb_mode::BufDecryptor::<aes04::Aes128>::new_from_slices(key, iv)
+            .expect("aes-128 cfb")
+            .decrypt(buf);
+    }
+}
+
+/// `sub_100271474`: HMAC-MD5 — OpenSSL `HMAC_Init_ex` under the md5
+/// descriptor `sub_1002C4104` returns (nid 4, 16-byte digest, 64-byte block).
+fn hmac_md5(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
+    use hmac::{digest::KeyInit, Mac};
+    let mut m =
+        <hmac::Hmac<Md5> as KeyInit>::new_from_slice(key).expect("hmac accepts any key length");
+    m.update(msg);
+    m.finalize().into_bytes().into()
+}
+
 /// The address table of both protocols, split into the two parts whose *order*
 /// the two protocols disagree about, and with the type byte renamed.
 ///
@@ -481,9 +607,18 @@ pub fn request_header(
     unix_secs: i64,
     sec: Sec,
     masked: bool,
+    legacy: Option<&LegacyIds>,
 ) -> Result<(Vec<u8>, Keys), String> {
     let (addr, port) = addr_and_port(target)?;
-    request_header_inner(uuid, Some((&addr, port)), cmd, unix_secs, sec, masked)
+    request_header_inner(
+        uuid,
+        Some((&addr, port)),
+        cmd,
+        unix_secs,
+        sec,
+        masked,
+        legacy,
+    )
 }
 
 /// The mux session's head: `sub_1001D2A88` with `a3 == 0` — command 3 and no
@@ -494,8 +629,9 @@ pub fn request_header_mux(
     unix_secs: i64,
     sec: Sec,
     masked: bool,
+    legacy: Option<&LegacyIds>,
 ) -> Result<(Vec<u8>, Keys), String> {
-    request_header_inner(uuid, None, CMD_MUX, unix_secs, sec, masked)
+    request_header_inner(uuid, None, CMD_MUX, unix_secs, sec, masked, legacy)
 }
 
 fn request_header_inner(
@@ -505,6 +641,7 @@ fn request_header_inner(
     unix_secs: i64,
     sec: Sec,
     masked: bool,
+    legacy: Option<&LegacyIds>,
 ) -> Result<(Vec<u8>, Keys), String> {
     let mut body_iv = [0u8; 16];
     let mut body_key = [0u8; 16];
@@ -566,39 +703,78 @@ fn request_header_inner(
     }
     plain.extend_from_slice(&fnv1a32(&plain).to_be_bytes());
 
-    let key = cmd_key(uuid);
-    let auth = auth_id(&key, unix_secs)?;
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-
-    let len_path: [&[u8]; 3] = [salt::HEADER_LEN_IV.as_bytes(), &auth, &nonce];
-    let payload_path: [&[u8]; 3] = [salt::HEADER_PAYLOAD_IV.as_bytes(), &auth, &nonce];
-
-    let mut len_nonce = [0u8; 12];
-    len_nonce.copy_from_slice(&kdf(&key, &len_path)[..12]);
-    let len_key = kdf16(&key, &[salt::HEADER_LEN_KEY.as_bytes(), &auth, &nonce]);
-    let sealed_len = seal(
-        &len_key,
-        len_nonce,
-        &auth,
-        &(plain.len() as u16).to_be_bytes(),
-    )?;
-
-    let mut body_nonce = [0u8; 12];
-    body_nonce.copy_from_slice(&kdf(&key, &payload_path)[..12]);
-    let body_header_key = kdf16(&key, &[salt::HEADER_PAYLOAD_KEY.as_bytes(), &auth, &nonce]);
-    let sealed_header = seal(&body_header_key, body_nonce, &auth, &plain)?;
-
-    let mut wire = Vec::with_capacity(16 + sealed_len.len() + 8 + sealed_header.len());
-    wire.extend_from_slice(&auth);
-    wire.extend_from_slice(&sealed_len);
-    wire.extend_from_slice(&nonce);
-    wire.extend_from_slice(&sealed_header);
-
+    // The seal split is `sub_1001D2A88`'s `+114` branch: AEAD wraps the head
+    // in its own length+payload records; the legacy arm prepends an
+    // `HMAC-MD5` auth id over a jittered timestamp and CFB-seals the same
+    // plaintext under the table's slot-0 userid. `sub_1001D19E0` seeds the
+    // response pair at connect time — SHA-256 under AEAD, MD5 under legacy.
     let mut resp_key = [0u8; 16];
     let mut resp_iv = [0u8; 16];
-    resp_key.copy_from_slice(&Sha256::digest(body_key)[..16]);
-    resp_iv.copy_from_slice(&Sha256::digest(body_iv)[..16]);
+    let wire = match legacy {
+        None => {
+            let key = cmd_key(uuid);
+            let auth = auth_id(&key, unix_secs)?;
+            let mut nonce = [0u8; 8];
+            getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+
+            let len_path: [&[u8]; 3] = [salt::HEADER_LEN_IV.as_bytes(), &auth, &nonce];
+            let payload_path: [&[u8]; 3] = [salt::HEADER_PAYLOAD_IV.as_bytes(), &auth, &nonce];
+
+            let mut len_nonce = [0u8; 12];
+            len_nonce.copy_from_slice(&kdf(&key, &len_path)[..12]);
+            let len_key = kdf16(&key, &[salt::HEADER_LEN_KEY.as_bytes(), &auth, &nonce]);
+            let sealed_len = seal(
+                &len_key,
+                len_nonce,
+                &auth,
+                &(plain.len() as u16).to_be_bytes(),
+            )?;
+
+            let mut body_nonce = [0u8; 12];
+            body_nonce.copy_from_slice(&kdf(&key, &payload_path)[..12]);
+            let body_header_key =
+                kdf16(&key, &[salt::HEADER_PAYLOAD_KEY.as_bytes(), &auth, &nonce]);
+            let sealed_header = seal(&body_header_key, body_nonce, &auth, &plain)?;
+
+            let mut wire = Vec::with_capacity(16 + sealed_len.len() + 8 + sealed_header.len());
+            wire.extend_from_slice(&auth);
+            wire.extend_from_slice(&sealed_len);
+            wire.extend_from_slice(&nonce);
+            wire.extend_from_slice(&sealed_header);
+
+            resp_key.copy_from_slice(&Sha256::digest(body_key)[..16]);
+            resp_iv.copy_from_slice(&Sha256::digest(body_iv)[..16]);
+            wire
+        }
+        Some(ids) => {
+            // `time(0) + arc4random_uniform(61) - 30`, then the id pick:
+            // `arc4random_uniform(+113)` into the chain, or the uuid when the
+            // chain is empty. The auth id is `HMAC-MD5(id, be64 ts)` and the
+            // head runs through CFB keyed on the userid, its IV `MD5` of the
+            // little-endian timestamp repeated four times.
+            let ts = unix_secs + uniform_under(61) as i64 - 30;
+            let picked = match ids.ids.len() {
+                0 => &ids.uuid,
+                n => &ids.ids[uniform_under(n as u16) as usize],
+            };
+            let auth = hmac_md5(picked, &ts.to_be_bytes());
+            let mut iv_feed = [0u8; 32];
+            for c in iv_feed.chunks_mut(8) {
+                c.copy_from_slice(&ts.to_le_bytes());
+            }
+            let mut iv = [0u8; 16];
+            iv.copy_from_slice(&Md5::digest(iv_feed));
+            let mut ct = plain;
+            cfb128(&ids.userid, &iv, &mut ct, true);
+            let mut wire = Vec::with_capacity(16 + ct.len());
+            wire.extend_from_slice(&auth);
+            wire.extend_from_slice(&ct);
+
+            resp_key.copy_from_slice(&Md5::digest(body_key));
+            resp_iv.copy_from_slice(&Md5::digest(body_iv));
+            wire
+        }
+    };
     Ok((
         wire,
         Keys {
@@ -889,6 +1065,28 @@ pub fn open_response_head(keys: &Keys, sealed: &[u8]) -> Result<usize, String> {
         ));
     }
     Ok(plain.len())
+}
+
+/// `sub_1001D2F38`'s non-AEAD arm: the legacy head has no length record —
+/// the first four bytes open under CFB keyed by the seeded response pair
+/// (`sub_1001D19E0`'s MD5 pair, which is what `keys.resp_*` already carry),
+/// `[respAuth opt cmd M]` is checked and the `M` option bytes are skipped
+/// unopened. Returns the whole head's wire length so the caller can consume
+/// it; anything after it is body under the per-security framing.
+pub fn open_response_head_legacy(keys: &Keys, head: &[u8]) -> Result<usize, String> {
+    if head.len() < 4 {
+        return Err("a legacy response head needs its first four bytes".to_string());
+    }
+    let mut front = [0u8; 4];
+    front.copy_from_slice(&head[..4]);
+    cfb128(&keys.resp_key, &keys.resp_iv, &mut front, false);
+    if front[0] != keys.response_auth {
+        return Err(format!(
+            "the node answered with response auth {} instead of {}",
+            front[0], keys.response_auth
+        ));
+    }
+    Ok(4 + front[3] as usize)
 }
 
 #[cfg(test)]
@@ -1260,6 +1458,7 @@ mod tests {
                 1_700_000_000,
                 sec,
                 masked,
+                None,
             )
             .expect("header");
             assert!(wire.len() > 16 + RESP_LEN_RECORD + 8);
@@ -1302,6 +1501,7 @@ mod tests {
             1_700_000_000,
             Sec::AesGcm,
             true,
+            None,
         )
         .expect("header");
 
@@ -1314,6 +1514,7 @@ mod tests {
             1_700_000_000,
             Sec::AesGcm,
             true,
+            None,
         )
         .expect("again");
         assert_ne!(wire[..16], again[..16]);
@@ -1335,5 +1536,224 @@ mod tests {
             "the response is keyed by a hash"
         );
         assert_ne!(keys.resp_iv, keys.body_iv);
+    }
+
+    /// `-[DLWServer parseSettings]`'s alterId arm: the literal `"0"` is
+    /// caught by the caller; what reaches here is `length ? intValue : -1` —
+    /// a zero read (junk, a bare sign, whitespace, `"00"`) collapses to -1
+    /// alongside the empty string, a signed digit prefix parses, and an
+    /// overflowing run saturates the way `intValue` does.
+    #[test]
+    fn alter_id_reads_the_way_nsstring_intvalue_does() {
+        for (text, want) in [
+            ("", -1),
+            ("0", -1),
+            ("00", -1),
+            ("abc", -1),
+            ("   ", -1),
+            ("-", -1),
+            ("5", 5),
+            ("  12x", 12),
+            ("+7", 7),
+            ("-3", -3),
+            ("64", 64),
+            ("99999999999999999999999999", i64::MAX),
+        ] {
+            assert_eq!(alter_id_value(text), want, "alterId {text:?}");
+        }
+    }
+
+    /// `sub_1001D1F00`'s table: slot 0 is `MD5(uuid ‖ "c48619fe-…")` (the
+    /// `cmd_key` the AEAD arm also derives), slot 2 is the uuid itself, and
+    /// slots 3+ chain `MD5(prev ‖ "16167dc8-…")` — `min(intValue, 64)`
+    /// entries, a non-positive counter chaining nothing.
+    #[test]
+    fn the_legacy_id_table_chains_md5_off_the_uuid() {
+        const NEXT: &[u8] = b"16167dc8-16b6-4e6d-b8bb-65dd68113a81";
+        let uuid = parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811").expect("uuid");
+
+        let t = LegacyIds::new(&uuid, 2);
+        assert_eq!(t.userid, cmd_key(&uuid));
+        assert_eq!(t.uuid, uuid);
+        assert_eq!(t.ids.len(), 2);
+        let mut prev = uuid;
+        for want in t.ids.iter() {
+            let mut m = Md5::new();
+            m.update(prev);
+            m.update(NEXT);
+            let id: [u8; 16] = m.finalize().into();
+            assert_eq!(*want, id);
+            prev = id;
+        }
+
+        assert_eq!(LegacyIds::new(&uuid, 64).ids.len(), 64);
+        assert_eq!(
+            LegacyIds::new(&uuid, 100).ids.len(),
+            64,
+            "the chain clamps at 64"
+        );
+        for alter in [-1, 0] {
+            assert!(
+                LegacyIds::new(&uuid, alter).ids.is_empty(),
+                "a non-positive counter chains nothing"
+            );
+        }
+    }
+
+    /// `sub_100271474` is OpenSSL `HMAC_Init_ex` under the MD5 descriptor
+    /// `sub_1002C4104` hands it (nid 4, 16-byte digest, 64-byte block) — pin
+    /// it against the RFC 2202 HMAC-MD5 vector.
+    #[test]
+    fn hmac_md5_matches_the_rfc_2202_vector() {
+        let got = hmac_md5(&[0x0b; 16], b"Hi There");
+        let want: [u8; 16] = hex("9294727a3638bb1c13f48ef8158bfc9d").try_into().unwrap();
+        assert_eq!(got, want);
+    }
+
+    /// AES-128-CFB-128 against the NIST CFB128-AES128 vector, both
+    /// directions of the fresh-context primitive `sub_10038528C` deals out.
+    #[test]
+    fn cfb128_matches_the_nist_vector() {
+        let key: [u8; 16] = hex("2b7e151628aed2a6abf7158809cf4f3c").try_into().unwrap();
+        let iv: [u8; 16] = hex("000102030405060708090a0b0c0d0e0f").try_into().unwrap();
+        let mut block: [u8; 16] = hex("6bc1bee22e409f96e93d7e117393172a").try_into().unwrap();
+        cfb128(&key, &iv, &mut block, true);
+        assert_eq!(block, hex("3b3fd92eb72dad20333449f8e83cfb4a")[..]);
+        cfb128(&key, &iv, &mut block, false);
+        assert_eq!(block, hex("6bc1bee22e409f96e93d7e117393172a")[..]);
+    }
+
+    /// Decrypt a legacy request head by sweeping the ±30 s timestamp jitter —
+    /// the FNV tail names exactly one timestamp, and the recovered plaintext
+    /// is asserted field by field. Returns the plaintext.
+    fn open_legacy_head(wire: &[u8], userid: &[u8; 16], now: i64) -> Vec<u8> {
+        let mut hits = Vec::new();
+        for ts in now - 30..=now + 30 {
+            let mut feed = [0u8; 32];
+            for c in feed.chunks_mut(8) {
+                c.copy_from_slice(&ts.to_le_bytes());
+            }
+            let mut iv = [0u8; 16];
+            iv.copy_from_slice(&Md5::digest(feed));
+            let mut pt = wire[16..].to_vec();
+            cfb128(userid, &iv, &mut pt, false);
+            let n = pt.len();
+            if n >= 4 && fnv1a32(&pt[..n - 4]).to_be_bytes() == pt[n - 4..] {
+                hits.push((ts, pt));
+            }
+        }
+        assert_eq!(hits.len(), 1, "exactly one timestamp opens a valid head");
+        hits.pop().unwrap().1
+    }
+
+    /// The legacy wire is `HMAC-MD5(id, be64 ts±30) ‖ CFB(userid,
+    /// md5(le64 ts ×4), head)`, the head's plaintext layout identical to the
+    /// AEAD arm's — and `sub_1001D19E0`'s connect-time derivation seeds the
+    /// response pair with MD5, not the AEAD arm's SHA-256.
+    #[test]
+    fn the_legacy_request_head_decodes_inside_its_jitter_window() {
+        let uuid = parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811").expect("uuid");
+        let ids = LegacyIds::new(&uuid, 2);
+        let now = 1_700_000_000;
+        let (wire, keys) = request_header(
+            &uuid,
+            "example.com:443",
+            CMD_TCP,
+            now,
+            Sec::AesGcm,
+            true,
+            Some(&ids),
+        )
+        .expect("header");
+        assert!(wire.len() > 16);
+
+        let pt = open_legacy_head(&wire, &ids.userid, now);
+        assert_eq!(pt[0], VERSION);
+        assert_eq!(pt[33], keys.response_auth);
+        assert_eq!(pt[34], 13, "masked AEAD-family options");
+        assert_eq!(pt[35] & 0x0f, 3, "the gcm nibble");
+        assert_eq!(pt[37], CMD_TCP);
+        assert_eq!(&pt[38..40], &[0x01, 0xbb], "port 443 leads the address");
+
+        // The auth id names one chain id at the picked timestamp.
+        let matched = (now - 30..=now + 30).any(|ts| {
+            ids.ids
+                .iter()
+                .any(|id| wire[..16] == hmac_md5(id, &ts.to_be_bytes()))
+        });
+        assert!(matched, "the auth id is HMAC-MD5 over a chain id");
+
+        // The embedded body pair seeds the MD5 response pair.
+        let want_key: [u8; 16] = Md5::digest(&pt[17..33]).into();
+        let want_iv: [u8; 16] = Md5::digest(&pt[1..17]).into();
+        assert_eq!(keys.resp_key, want_key);
+        assert_eq!(keys.resp_iv, want_iv);
+        let aead_key: [u8; 16] = Sha256::digest(&pt[17..33])[..16].try_into().unwrap();
+        assert_ne!(keys.resp_key, aead_key, "legacy seeds MD5, not SHA-256");
+    }
+
+    /// `arc4random_uniform(0)` never runs — an empty chain picks the uuid
+    /// itself, so the auth id is `HMAC-MD5(uuid, be64 ts)`.
+    #[test]
+    fn an_empty_legacy_chain_authenticates_with_the_uuid() {
+        let uuid = parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811").expect("uuid");
+        let ids = LegacyIds::new(&uuid, -1);
+        let now = 1_700_000_000;
+        let (wire, _) = request_header(
+            &uuid,
+            "example.com:443",
+            CMD_TCP,
+            now,
+            Sec::None_,
+            false,
+            Some(&ids),
+        )
+        .expect("header");
+        let matched =
+            (now - 30..=now + 30).any(|ts| wire[..16] == hmac_md5(&uuid, &ts.to_be_bytes()));
+        assert!(matched, "the uuid itself is the picked id");
+    }
+
+    /// The mux arm of the same seal: command 3, no `[port][atype][addr]`
+    /// section — `sub_1001D28B4` is only called when `a3 != 0`.
+    #[test]
+    fn the_legacy_mux_head_carries_no_target() {
+        let uuid = seq16(0x20);
+        let ids = LegacyIds::new(&uuid, 1);
+        let now = 1_700_000_000;
+        let (wire, _) =
+            request_header_mux(&uuid, now, Sec::None_, false, Some(&ids)).expect("head");
+        let pt = open_legacy_head(&wire, &ids.userid, now);
+        assert_eq!(pt.len(), 42, "version..cmd, then only the checksum");
+        assert_eq!(pt[37], CMD_MUX);
+    }
+
+    /// `sub_1001D2810`: the legacy response head opens its first four bytes
+    /// under a fresh CFB context keyed by the seeded pair, checks the auth
+    /// echo, and the M option bytes ride in place — `4 + M` wire bytes
+    /// total, no length record in front.
+    #[test]
+    fn the_legacy_response_head_is_a_bare_cfb_record() {
+        let keys = Keys {
+            body_key: [1; 16],
+            body_iv: [2; 16],
+            resp_key: [3; 16],
+            resp_iv: [4; 16],
+            response_auth: 0xAB,
+        };
+        let mut head = vec![0xAB, 1, 0, 3, 0xAA, 0xBB, 0xCC];
+        cfb128(&keys.resp_key, &keys.resp_iv, &mut head, true);
+        assert_eq!(open_response_head_legacy(&keys, &head), Ok(7));
+
+        let mut bad = head.clone();
+        bad[0] ^= 1;
+        assert!(
+            open_response_head_legacy(&keys, &bad).is_err(),
+            "a wrong auth echo is refused"
+        );
+        assert!(
+            open_response_head_legacy(&keys, &head[..3]).is_err(),
+            "a head short of four bytes is refused"
+        );
     }
 }

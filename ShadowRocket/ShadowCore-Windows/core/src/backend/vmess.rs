@@ -322,34 +322,14 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             ))
         }
     }
-    // `parseSettings`'s alterId split: `"0"` → AEAD, empty/unparseable →
-    // `-1` (still AEAD), a positive int → the legacy alterId counter.
-    // Only the legacy arm changes the wire — it is unimplemented, so a
-    // positive alterId refuses loudly rather than emitting AEAD frames
-    // the server reads as garbage.
-    // `intValue` takes the leading digit run — "64abc" is 64, "abc" is 0.
-    let alter = srv.alter_id.trim_start();
-    let digits: String = alter
-        .chars()
-        .skip_while(|c| *c == '-' || *c == '+')
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    let alter_n = digits
-        .parse::<i64>()
-        .map_or(0, |v| if alter.starts_with('-') { -v } else { v });
-    if srv.kind == "Vmess" && alter_n > 0 {
-        return Err(format!(
-            "alterId {} selects the legacy VMess handshake, which is not implemented",
-            srv.alter_id
-        ));
-    }
     // A uuid is this backend's credential, and this subset of DLWServer has one
     // credential field, so it lives where the other backends keep theirs. A real
     // Shadowrocket config spells the field `uuid`; widening the subset is its own
     // change and is not smuggled in here.
     let uuid = vmess::parse_uuid(&srv.password)?;
+    let legacy = legacy_ids_for(srv, &uuid);
     match srv.kind.as_str() {
-        "Vmess" => Ok(Box::new(vmess_backend(srv, uuid))),
+        "Vmess" => Ok(Box::new(vmess_backend(srv, uuid, legacy))),
         "VLESS" => Ok(Box::new(Vless {
             srv: srv.clone(),
             uuid,
@@ -366,10 +346,27 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
     }
 }
 
-fn vmess_backend(srv: &Server, uuid: [u8; 16]) -> Vmess {
+/// `sub_1001D1FBC`'s `+114` gate — itself `-[DLWServer parseSettings]`'s
+/// alterId arm: only the literal string `"0"` arms the AEAD seal. Everything
+/// else — absent, empty, `"00"`, a sign, a non-number — builds the legacy id
+/// table, whose chain holds `min(intValue, 64)` entries (a non-positive read
+/// chains nothing, the uuid itself authenticating).
+fn legacy_ids_for(srv: &Server, uuid: &[u8; 16]) -> Option<vmess::LegacyIds> {
+    if srv.kind == "Vmess" && srv.alter_id != "0" {
+        Some(vmess::LegacyIds::new(
+            uuid,
+            vmess::alter_id_value(&srv.alter_id),
+        ))
+    } else {
+        None
+    }
+}
+
+fn vmess_backend(srv: &Server, uuid: [u8; 16], legacy: Option<vmess::LegacyIds>) -> Vmess {
     Vmess {
         srv: srv.clone(),
         uuid,
+        legacy,
         // `sub_1001D1FBC`'s method table: auto/empty/unrecognized →
         // aes-128-gcm, plus chacha20-poly1305, none and zero — and for
         // `isSingleQuic` (a4==2) the parse never runs, which leaves the
@@ -391,6 +388,9 @@ fn vmess_backend(srv: &Server, uuid: [u8; 16]) -> Vmess {
 struct Vmess {
     srv: Server,
     uuid: [u8; 16],
+    /// `settings+114 == 0` — the legacy alterId table when the config's
+    /// alterId is anything but the literal `"0"`.
+    legacy: Option<vmess::LegacyIds>,
     sec: Sec,
     /// `DLWMuxSessionGroup`: the sessions this node keeps (cmd-3 head, no
     /// target), reused until dead, full (`total > 7`), or idle-expired —
@@ -454,12 +454,20 @@ impl Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         member.write_all(&head)?;
         Ok(Box::new(
-            VmessStream::new(Box::new(member), keys, self.sec, self.masked(), false)
-                .map_err(invalid)?,
+            VmessStream::new(
+                Box::new(member),
+                keys,
+                self.sec,
+                self.masked(),
+                false,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
         ))
     }
 
@@ -475,13 +483,21 @@ impl Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         member.write_all(&head)?;
         member.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
-            stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
-                .map_err(invalid)?,
+            stream: VmessStream::new(
+                Box::new(member),
+                keys,
+                self.sec,
+                self.masked(),
+                true,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
             addr: vmess_udp_addr(&self.srv, &format!("{host}:{port}"))?,
         }))
     }
@@ -501,11 +517,20 @@ impl Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         member.write_all(&head)?;
         Ok(Box::new(
-            VmessStream::new(member, keys, self.sec, self.masked(), false).map_err(invalid)?,
+            VmessStream::new(
+                member,
+                keys,
+                self.sec,
+                self.masked(),
+                false,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
         ))
     }
 
@@ -521,13 +546,21 @@ impl Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         member.write_all(&head)?;
         member.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
-            stream: VmessStream::new(member, keys, self.sec, self.masked(), true)
-                .map_err(invalid)?,
+            stream: VmessStream::new(
+                member,
+                keys,
+                self.sec,
+                self.masked(),
+                true,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
             addr: vmess_udp_addr(&self.srv, &format!("{host}:{port}"))?,
         }))
     }
@@ -559,11 +592,24 @@ impl Vmess {
         if let Some(s) = mux_pick(&mut g, mux_idle_timeout(&self.srv)) {
             return Ok(s);
         }
-        let (head, keys) =
-            vmess::request_header_mux(&self.uuid, now_secs(), self.sec, self.masked())
-                .map_err(invalid)?;
+        let (head, keys) = vmess::request_header_mux(
+            &self.uuid,
+            now_secs(),
+            self.sec,
+            self.masked(),
+            self.legacy.as_ref(),
+        )
+        .map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head, &self.h2_pool)?;
-        let io = VmessStream::new(inner, keys, self.sec, self.masked(), false).map_err(invalid)?;
+        let io = VmessStream::new(
+            inner,
+            keys,
+            self.sec,
+            self.masked(),
+            false,
+            self.legacy.is_some(),
+        )
+        .map_err(invalid)?;
         let s = crate::mux_cool::MuxSession::new(Box::new(io), self.srv.supports_xudp())?;
         g.push(s.clone());
         Ok(s)
@@ -591,12 +637,20 @@ impl Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         member.write_all(&head)?;
         Ok(Box::new(
-            VmessStream::new(Box::new(member), keys, self.sec, self.masked(), false)
-                .map_err(invalid)?,
+            VmessStream::new(
+                Box::new(member),
+                keys,
+                self.sec,
+                self.masked(),
+                false,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
         ))
     }
 
@@ -612,13 +666,21 @@ impl Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         member.write_all(&head)?;
         member.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
-            stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
-                .map_err(invalid)?,
+            stream: VmessStream::new(
+                Box::new(member),
+                keys,
+                self.sec,
+                self.masked(),
+                true,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
             addr: vmess_udp_addr(&self.srv, &format!("{host}:{port}"))?,
         }))
     }
@@ -636,12 +698,20 @@ impl Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         member.write_all(&head)?;
         Ok(Box::new(
-            VmessStream::new(Box::new(member), keys, self.sec, self.masked(), false)
-                .map_err(invalid)?,
+            VmessStream::new(
+                Box::new(member),
+                keys,
+                self.sec,
+                self.masked(),
+                false,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
         ))
     }
 
@@ -657,13 +727,21 @@ impl Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         member.write_all(&head)?;
         member.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
-            stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
-                .map_err(invalid)?,
+            stream: VmessStream::new(
+                Box::new(member),
+                keys,
+                self.sec,
+                self.masked(),
+                true,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
             addr: vmess_udp_addr(&self.srv, &format!("{host}:{port}"))?,
         }))
     }
@@ -685,12 +763,20 @@ impl Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         member.write_all(&head)?;
         Ok(Box::new(
-            VmessStream::new(Box::new(member), keys, self.sec, self.masked(), false)
-                .map_err(invalid)?,
+            VmessStream::new(
+                Box::new(member),
+                keys,
+                self.sec,
+                self.masked(),
+                false,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
         ))
     }
 
@@ -707,13 +793,21 @@ impl Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         member.write_all(&head)?;
         member.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
-            stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
-                .map_err(invalid)?,
+            stream: VmessStream::new(
+                Box::new(member),
+                keys,
+                self.sec,
+                self.masked(),
+                true,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
             addr: vmess_udp_addr(&self.srv, &format!("{host}:{port}"))?,
         }))
     }
@@ -974,6 +1068,7 @@ impl Backend for Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head, &self.h2_pool)?;
@@ -982,7 +1077,15 @@ impl Backend for Vmess {
         // `backendEncodePacketWithBuffer:` plus `backendWriteVmessData` produce
         // (or the handshake carries it whole when `?ed=` embeds early data).
         Ok(Box::new(
-            VmessStream::new(inner, keys, self.sec, self.masked(), false).map_err(invalid)?,
+            VmessStream::new(
+                inner,
+                keys,
+                self.sec,
+                self.masked(),
+                false,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
         ))
     }
 
@@ -998,11 +1101,20 @@ impl Backend for Vmess {
             now_secs(),
             self.sec,
             self.masked(),
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         let inner = open_obfs_over(&self.srv, transport, &head, &self.h2_pool)?;
         Ok(Box::new(
-            VmessStream::new(inner, keys, self.sec, self.masked(), false).map_err(invalid)?,
+            VmessStream::new(
+                inner,
+                keys,
+                self.sec,
+                self.masked(),
+                false,
+                self.legacy.is_some(),
+            )
+            .map_err(invalid)?,
         ))
     }
 
@@ -1034,12 +1146,14 @@ impl Backend for Vmess {
             now_secs(),
             self.sec,
             false,
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         let inner = open_obfs_over(&self.srv, transport, &head, &self.h2_pool)?;
         inner.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
-            stream: VmessStream::new(inner, keys, self.sec, false, true).map_err(invalid)?,
+            stream: VmessStream::new(inner, keys, self.sec, false, true, self.legacy.is_some())
+                .map_err(invalid)?,
             addr: vmess_udp_addr(&self.srv, &target)?,
         }))
     }
@@ -1081,6 +1195,7 @@ impl Backend for Vmess {
             now_secs(),
             self.sec,
             false,
+            self.legacy.as_ref(),
         )
         .map_err(invalid)?;
         let inner = open_obfs(&self.srv, &head, &self.h2_pool)?;
@@ -1089,7 +1204,8 @@ impl Backend for Vmess {
         // `send` keeps the caller's plaintext on a full queue.
         inner.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
-            stream: VmessStream::new(inner, keys, self.sec, false, true).map_err(invalid)?,
+            stream: VmessStream::new(inner, keys, self.sec, false, true, self.legacy.is_some())
+                .map_err(invalid)?,
             addr: vmess_udp_addr(&self.srv, &target)?,
         }))
     }
@@ -1835,6 +1951,9 @@ enum In {
 
 struct ReadSide {
     keys: Keys,
+    /// The legacy response head is a bare CFB record — no sealed length
+    /// precedes it (`sub_1001D2F38`'s else arm).
+    legacy: bool,
     state: In,
     receiver: Body,
     /// Bytes read but not yet consumed as a whole record.
@@ -1871,6 +1990,7 @@ impl VmessStream {
         sec: Sec,
         masked: bool,
         datagram: bool,
+        legacy: bool,
     ) -> Result<VmessStream, String> {
         let sender = Body::new(sec, keys.body_key, keys.body_iv, masked, datagram)?;
         let receiver = Body::new(sec, keys.resp_key, keys.resp_iv, masked, datagram)?;
@@ -1883,6 +2003,7 @@ impl VmessStream {
             })),
             r: Arc::new(Mutex::new(ReadSide {
                 keys,
+                legacy,
                 state: In::HeadLen,
                 receiver,
                 wire: Vec::new(),
@@ -1900,6 +2021,28 @@ fn try_decode(r: &mut ReadSide) -> Result<Decoded, String> {
     loop {
         match r.state {
             In::HeadLen => {
+                if r.legacy {
+                    // `sub_1001D2F38`'s else arm: four CFB-opened bytes say
+                    // how long the head runs — `[auth opt cmd M]`, the M
+                    // option bytes following in place.
+                    let avail = r.wire.len() - r.wire_off;
+                    if avail < 4 {
+                        compact(&mut r.wire, &mut r.wire_off);
+                        return Ok(Decoded::Need);
+                    }
+                    let need = vmess::open_response_head_legacy(
+                        &r.keys,
+                        &r.wire[r.wire_off..r.wire_off + 4],
+                    )?;
+                    if avail < need {
+                        compact(&mut r.wire, &mut r.wire_off);
+                        return Ok(Decoded::Need);
+                    }
+                    r.wire_off += need;
+                    r.state = In::Body;
+                    compact(&mut r.wire, &mut r.wire_off);
+                    continue;
+                }
                 if r.wire.len() - r.wire_off < RESP_LEN_RECORD {
                     compact(&mut r.wire, &mut r.wire_off);
                     return Ok(Decoded::Need);
@@ -3224,7 +3367,7 @@ mod tests {
         if let Ok(c) = std::env::var("SHADOWCORE_INTEROP_CERT") {
             srv.hpkp = crate::tls::pin_hex_of_file(&c).expect("pin");
         }
-        let backend = vmess_backend(&srv, vmess::parse_uuid(&srv.password).unwrap());
+        let backend = vmess_backend(&srv, vmess::parse_uuid(&srv.password).unwrap(), None);
 
         let marker_a = b"GET /a HTTP/1.0\r\n\r\n";
         let marker_b = b"GET /b HTTP/1.0\r\n\r\n";
@@ -3565,7 +3708,7 @@ mod tests {
             let mut s = node("Vmess");
             s.obfs = "quic".into();
             s.method = method.into();
-            let v = vmess_backend(&s, vmess::parse_uuid(&s.password).unwrap());
+            let v = vmess_backend(&s, vmess::parse_uuid(&s.password).unwrap(), None);
             assert!(
                 matches!(v.sec, vmess::Sec::None_),
                 "obfs=quic + method {method:?} must stay security none"
@@ -3579,19 +3722,45 @@ mod tests {
     fn obfs_quic_disables_the_shake_masker() {
         let mut s = node("Vmess");
         s.obfs = "quic".into();
-        let v = vmess_backend(&s, vmess::parse_uuid(&s.password).unwrap());
+        let v = vmess_backend(&s, vmess::parse_uuid(&s.password).unwrap(), None);
         assert!(!v.masked(), "quic must not SHAKE-mask frame lengths");
 
         let mut s = node("Vmess");
         s.tls = true;
-        let v = vmess_backend(&s, vmess::parse_uuid(&s.password).unwrap());
+        let v = vmess_backend(&s, vmess::parse_uuid(&s.password).unwrap(), None);
         assert!(!v.masked(), "selfTLS must not SHAKE-mask frame lengths");
 
         let v = vmess_backend(
             &node("Vmess"),
             vmess::parse_uuid(&node("Vmess").password).unwrap(),
+            None,
         );
         assert!(v.masked(), "plain TCP keeps the SHAKE masker");
+    }
+
+    /// `-[DLWServer parseSettings]`'s gate at the builder level: only the
+    /// literal `"0"` leaves the AEAD seal armed — `"16"` builds a chain,
+    /// `"abc"`/`"00"`/absent all collapse to the uuid-only table, and VLESS
+    /// never builds one at all.
+    #[test]
+    fn only_the_literal_zero_alter_id_leaves_legacy_unarmed() {
+        let mut s = node("Vmess");
+        s.alter_id = "0".into();
+        let uuid = vmess::parse_uuid(&s.password).unwrap();
+        assert!(legacy_ids_for(&s, &uuid).is_none());
+        for alter in ["16", "abc", "", "00"] {
+            s.alter_id = alter.into();
+            assert!(
+                legacy_ids_for(&s, &uuid).is_some(),
+                "alterId {alter:?} rides the legacy table"
+            );
+        }
+        let mut v = node("VLESS");
+        v.alter_id = "16".into();
+        assert!(
+            legacy_ids_for(&v, &uuid).is_none(),
+            "VLESS has no alterId arm"
+        );
     }
 
     #[test]
@@ -3688,6 +3857,7 @@ mod tests {
             Sec::AesGcm,
             true,
             false,
+            false,
         )
         .expect("stream");
         (s, dead, fin)
@@ -3775,6 +3945,7 @@ mod tests {
             keys,
             Sec::AesGcm,
             true,
+            false,
             false,
         )
         .expect("stream");
