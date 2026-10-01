@@ -66,6 +66,15 @@ pub trait Stream: Read + Write + Send {
         false
     }
 
+    /// Connection-level failure teardown: kill the socket outright, which is
+    /// also how a pump wakes the sibling thread parked in a blocking read on
+    /// the same socket (the duplicated half shares the socket object). The
+    /// binary's `tcpSocketDidDisconnect:withError:` takes down the whole flow
+    /// — unlike a clean EOF, which only forwards a FIN via `shutdown_write`.
+    fn kill(&self) -> io::Result<()> {
+        self.shutdown_write()
+    }
+
     /// `SO_RCVTIMEO` for streams over a real socket — `setReadTimeout:`'s
     /// socket option. Transports without one (pipes, in-memory devices)
     /// accept the hint and ignore it.
@@ -105,6 +114,9 @@ impl Stream for TcpStreamBox {
     }
     fn shutdown_write(&self) -> io::Result<()> {
         self.0.shutdown(std::net::Shutdown::Write)
+    }
+    fn kill(&self) -> io::Result<()> {
+        self.0.shutdown(std::net::Shutdown::Both)
     }
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.0.set_nonblocking(on)
@@ -313,6 +325,9 @@ impl Stream for Conn {
     fn shutdown_write(&self) -> io::Result<()> {
         self.stream.shutdown(std::net::Shutdown::Write)
     }
+    fn kill(&self) -> io::Result<()> {
+        self.stream.shutdown(std::net::Shutdown::Both)
+    }
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.stream.set_nonblocking(on)
     }
@@ -323,34 +338,80 @@ impl Stream for Conn {
 
 /// One direction of a relay: copy until EOF, then forward the EOF as a FIN.
 fn pump(rd: &mut dyn Stream, wr: &mut dyn Stream) {
+    let trace = std::env::var_os("SC_PUMP_TRACE").is_some();
+    if trace {
+        eprintln!("[pump] start");
+    }
+    macro_rules! done {
+        ($why:expr) => {{
+            if trace {
+                eprintln!("[pump] exit: {}", $why);
+            }
+            return;
+        }};
+    }
     let mut buf = [0u8; 32 * 1024];
     loop {
+        let t = trace.then(std::time::Instant::now);
         match rd.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                if let Some(t) = t {
+                    if t.elapsed() > std::time::Duration::from_millis(200) {
+                        eprintln!("[pump] read-stall {:?} after {}b", t.elapsed(), n);
+                    }
+                }
+                let w = trace.then(std::time::Instant::now);
                 if wr.write_all(&buf[..n]).is_err() {
-                    return;
+                    let _ = wr.kill();
+                    let _ = rd.kill();
+                    done!("write error");
+                }
+                if let Some(w) = w {
+                    if w.elapsed() > std::time::Duration::from_millis(200) {
+                        eprintln!("[pump] write-stall {:?} on {}b", w.elapsed(), n);
+                    }
                 }
             }
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
+            Err(ref e) => {
+                // A reset is a flow-level death, not a half-close: kill both
+                // sockets so the sibling pump parked in `rd.read` on the peer
+                // socket wakes instead of waiting out the stream forever.
+                let _ = wr.kill();
+                let _ = rd.kill();
+                done!(&format!("read {:?}", e.kind()));
+            }
         }
+    }
+    if trace {
+        eprintln!("[pump] eof");
     }
     let _ = wr.flush();
     let _ = wr.shutdown_write();
+    if trace {
+        eprintln!("[pump] fin sent");
+    }
 }
 
 /// Copy bytes both ways until either side closes (half-close on shutdown).
-pub fn pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) {
+///
+/// Both streams must `dup` a read half; one that cannot is handed back so the
+/// caller can fall through to the polled pump instead of relaying nothing.
+pub fn pipe(
+    a: Box<dyn Stream>,
+    b: Box<dyn Stream>,
+) -> Result<(), (Box<dyn Stream>, Box<dyn Stream>)> {
     let (mut a_rd, mut b_rd) = match (a.dup(), b.dup()) {
         (Ok(x), Ok(y)) => (x, y),
-        _ => return,
+        _ => return Err((a, b)),
     };
     let mut a_wr = a;
     let mut b_wr = b;
     let t = thread::spawn(move || pump(&mut *a_rd, &mut *b_wr));
     pump(&mut *b_rd, &mut *a_wr);
     let _ = t.join();
+    Ok(())
 }
 
 /// One direction of the poll relay: bytes taken from the source that the sink

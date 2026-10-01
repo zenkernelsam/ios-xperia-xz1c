@@ -449,6 +449,9 @@ impl Stream for ActivityStream {
     fn shutdown_write(&self) -> std::io::Result<()> {
         self.inner.shutdown_write()
     }
+    fn kill(&self) -> std::io::Result<()> {
+        self.inner.kill()
+    }
     fn set_nonblocking(&self, on: bool) -> std::io::Result<()> {
         self.inner.set_nonblocking(on)
     }
@@ -762,7 +765,7 @@ fn spawn_response_pump(
         // llhttp before `writeLocalWithData:`; its callbacks raise
         // `flags | 8` on message_complete (`| 0x10` too on a 101), while
         // a consume that falls short latches `flags |= 0x10`.
-        let mut buf = [0u8; 16384];
+        let mut buf = [0u8; 32 * 1024];
         // `scriptStreamWriteLocalWithData:`'s `_responseMessage` — armed
         // chunks accumulate into it instead of writing through.
         let mut resp_msg: Option<(crate::httpmsg::HttpMsg, std::sync::Arc<RespArm>)> = None;
@@ -2796,38 +2799,47 @@ fn udp_associate(
 
 /// Move bytes both ways with the cheapest shape the pair allows.
 ///
-/// One thread running `poll_pipe` is the default, and that is a measured choice
-/// rather than an inherited one. A worker pool driving many relays in one poll
-/// set (`relay_pool`) is the shape that stops the thread count from growing with
-/// the connection count, but head to head it is 19% slower with one connection
-/// and 29% slower with sixteen: a worker pays a fixed cost per pass - draining
-/// its wakeup socket, taking the submission queue, and polling even when the
-/// relay it is about to advance was already known to be ready - and one loop per
-/// connection avoids all three by advancing its single relay and skipping the
-/// poll while bytes are moving. The numbers and the relay A/B that produced
-/// them live in `relay_pool`; until that cost is paid off the pool is reachable
-/// by setting `SHADOWCORE_RELAY_POOL`, so the comparison can be repeated
-/// against the shipping binary instead of by editing this file.
+/// For two streams that can split their read/write halves across threads,
+/// `pipe` — one blocking pump per direction — is the binary's own shape:
+/// `GCDAsyncSocket` services each direction on its own socket queue. The
+/// interleaved single-thread `poll_pipe` is reserved for streams that hold
+/// both directions under one lock (TLS session objects), where two pump
+/// threads would serialize on that lock anyway.
 ///
-/// `pipe` stays as the fallback for a stream with no descriptor to wait on,
-/// which the in-memory devices in tests are.
-fn relay(client: Box<dyn Stream>, remote: Box<dyn Stream>) -> Result<(), String> {
-    if client.poll_socket().is_some() && remote.poll_socket().is_some() {
-        #[cfg(unix)]
-        if relay_pool::enabled() {
-            if let Some(pool) = relay_pool::RelayPool::global() {
-                return pool.submit(client, remote).map_err(|e| e.to_string());
+/// A worker pool driving many relays in one poll set (`relay_pool`) is the
+/// shape that stops the thread count from growing with the connection
+/// count. The numbers and the relay A/B live in `relay_pool`; the pool is
+/// reachable by setting `SHADOWCORE_RELAY_POOL`, so the comparison can be
+/// repeated against the shipping binary instead of by editing this file.
+///
+/// `poll_pipe` also covers a pair that exposes descriptors but cannot split;
+/// a stream that can do neither is refused rather than left hanging. Setting
+/// `SC_RELAY_POLL` forces the polled pump even for shareable pairs, so the
+/// two shapes can be A/B'd without recompiling.
+fn relay(mut client: Box<dyn Stream>, mut remote: Box<dyn Stream>) -> Result<(), String> {
+    #[cfg(unix)]
+    if relay_pool::enabled() && client.poll_socket().is_some() && remote.poll_socket().is_some() {
+        if let Some(pool) = relay_pool::RelayPool::global() {
+            return pool.submit(client, remote).map_err(|e| e.to_string());
+        }
+    }
+    let force_poll = std::env::var_os("SC_RELAY_POLL").is_some();
+    if !force_poll && client.shareable_across_threads() && remote.shareable_across_threads() {
+        match pipe(client, remote) {
+            Ok(()) => return Ok(()),
+            Err((c, r)) => {
+                client = c;
+                remote = r;
             }
         }
+    }
+    if client.poll_socket().is_some() && remote.poll_socket().is_some() {
         return poll_pipe(client, remote).map_err(|e| e.to_string());
     }
-    if !remote.shareable_across_threads() {
-        // Better a precise refusal than a hang: this stream owns both
-        // directions and offers no descriptor, so neither shape can carry it.
-        return Err("it owns both directions and has no descriptor to poll".into());
-    }
-    pipe(client, remote);
-    Ok(())
+    // Better a precise refusal than a hang: this stream owns both
+    // directions and offers no descriptor to poll, so neither shape can
+    // carry it.
+    Err("it owns both directions and cannot split for a relay".into())
 }
 
 #[cfg(test)]

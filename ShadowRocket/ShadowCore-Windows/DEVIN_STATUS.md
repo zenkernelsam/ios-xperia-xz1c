@@ -2933,3 +2933,104 @@ more UAC click â€” queued for the user.
 Still blocked on user: one more UAC run of `core\scripts\w3-admin-verify.ps1`
 to validate the A128 leg fixes (static exe + IPv6-noise filter +
 set_addr_verified) on the real adapter.
+
+## A130 â€” perf parity: hot-path copy/lock removal + Nagle fidelity
+
+- Response pump fast path (`ef6688c3`): unarmed steady state no longer
+  does `buf[..n].to_vec()` per chunk â€” `client.write_all(&buf[..n])`
+  writes through, matching the binary's NSData write-through. Added an
+  `armed` AtomicBool hint on RespArmCell so the common path is one
+  Acquire load and zero mutex acquisitions (was: Mutex<Option<Arc>>
+  lock + Arc clone per chunk).
+- Nagle fidelity (`92de6eee`): corpus shows exactly two TCP setsockopt
+  calls in GCDAsyncSocket (create/doAccept), both SO_NOSIGPIPE
+  (Darwin-only). Zero TCP_NODELAY anywhere â€” the binary runs Nagle ON
+  on every stream. Removed all 35 `set_nodelay(true)` sites across
+  backend/inbound/tunnel production paths (two test-helper sockets
+  keep it for timing). `cargo check` clean (no unused-var fallout),
+  inbound 80/80.
+- `shouldCloseAfterRemoteSocketClosed` verified: pending-write queue
+  empty â†’ close now, else flag 0x1 deferred. Our blocking-write model
+  is pending-queue-free at EOF â‡’ close-now, semantically identical.
+- `redirect:` byte-exact already cloned (reject::redirect_response,
+  302 GET/HEAD / 307 else, 1-byte space body, tag -18 keepalive) and
+  wired in pipeline+TUN+forward paths.
+- `writeLocalWithEarlyData:` (sendHTTPRewriteMock) verified â€”
+  requestDraining = !isRequestCompleted + flags/lastX snapshot +
+  parser type 2; our mock arm matches.
+- `sendHTTP2RejectResponseForStreamId:` is DLWHTTP2MitmSession-scoped
+  (403 to a single H2 stream) â€” MITM surface, deferred as documented.
+- Listen backlog: binary hardcodes 128 (acceptOnInterface:port:
+  backlog:cellular:error:); Rust TcpListener::bind hardcodes 128 â€”
+  identical by coincidence.
+- writev/sendmsg present only inside bundled ngtcp2/nghttp3 (H3 QUIC
+  internals); main proxy path is single contiguous NSData writeData â€”
+  our write_all is equivalent.
+
+## A131 ¡ª W4 B0 loopback baseline landed; relay read-error teardown bug found+fixed
+
+ (src/bench.rs, #[ignore], release):
+SOCKS5 CONNECT ¡ú Direct backend ¡ú loopback origin; real sockets end to
+end; warmup + 3 timed runs per cell, 128 MiB aggregate per direction.
+
+Baseline (x86_64-pc-windows-gnullvm, +crt-static, lto/cg1/strip):
+  up/c1 465.9  dn/c1 441.7
+  up/c4 1144.1 dn/c4 939.3¨C1120.0
+  up/c16 1516.2¨C1573.7  dn/c16 1365.2¨C1636.7   (MB/s, median)
+  proc: cpu_ms¡Ö8.9k  ws¡Ö34MiB peak¡Ö81MiB  handles¡Ö770
+
+Two false leads retired honestly:
+- dn/c16 collapse to ~150 MB/s was a HARNESS bug: source origin wrote
+  128 MiB per connection while clients read 8 ¡ª the flood buried the
+  proxy under unread kernel-buffer data. Source now writes per-client
+  bytes only. Proxy code was never at fault.
+- poll_pipe vs pipe: under the fixed harness poll=1267.8 vs pipe=1636.7
+  at dn/c16 (~23% real gap, not 10x). pipe kept: it matches the binary
+  GCD per-direction socket-queue shape AND wins the A/B. SC_RELAY_POLL
+  env forces the polled pump for re-A/B.
+
+REAL bug found by the harness:  pump returned on read error
+without waking the sibling ¡ª a reset client left the remote¡úclient pump
+parked in a blocking read forever ( hung >60s, reproduced). Fixed: new  =
+shutdown(Both) for sockets ¡ª a pump now kills both ends on read/write
+error, matching  whole-flow teardown.
+Clean EOF still forwards graceful FIN (half-close preserved).
+Diagnostics kept: SC_PUMP_TRACE arms stall probes (zero-cost off ¡ª
+Instant only taken when armed); pump exit/fin traced under it.
+
+inbound:: 80/80 + io_util:: 8/8 on debug; release suite re-run pending
+(LTO link in progress at time of writing).
+
+## A131 â€” W4 B0 loopback baseline landed; relay read-error teardown bug found+fixed
+
+`bench::b0_loopback_socks5_matrix` (src/bench.rs, #[ignore], release):
+SOCKS5 CONNECT â†’ Direct backend â†’ loopback origin; real sockets end to
+end; warmup + 3 timed runs per cell, 128 MiB aggregate per direction.
+
+Baseline (x86_64-pc-windows-gnullvm, +crt-static, lto/cg1/strip):
+  up/c1 465.9  dn/c1 441.7
+  up/c4 1144.1 dn/c4 939.3-1120.0
+  up/c16 1516.2-1573.7  dn/c16 1365.2-1636.7   (MB/s, median)
+  proc: cpu_ms~8.9k  ws~34MiB peak~81MiB  handles~770
+
+Two false leads retired honestly:
+- dn/c16 collapse to ~150 MB/s was a HARNESS bug: the source origin wrote
+  128 MiB per connection while clients read 8 â€” the flood buried the
+  proxy under unread kernel-buffer data. Source now writes per-client
+  bytes only. Proxy code was never at fault.
+- poll_pipe vs pipe: under the fixed harness poll=1267.8 vs pipe=1636.7
+  at dn/c16 (~23% real gap, not 10x). pipe kept: it matches the binary
+  GCD per-direction socket-queue shape AND wins the A/B. SC_RELAY_POLL
+  env forces the polled pump for re-A/B.
+
+REAL bug found by the harness: the `pipe` pump returned on read error
+without waking the sibling â€” a reset client left the remoteâ†’client pump
+parked in a blocking read forever (`http_forward_reads_the_target_from_
+the_host_header` hung >60s, reproduced). Fixed: new `Stream::kill()` =
+shutdown(Both) for sockets â€” a pump now kills both ends on read/write
+error, matching `tcpSocketDidDisconnect:withError:` whole-flow teardown.
+Clean EOF still forwards graceful FIN (half-close preserved).
+Diagnostics kept: SC_PUMP_TRACE arms stall probes (zero-cost off â€”
+Instant only taken when armed); pump exit/fin traced under it.
+
+inbound:: 80/80 + io_util:: 8/8 on debug; release suite re-run pending.

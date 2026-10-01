@@ -11,6 +11,7 @@
 mod aegis;
 mod aez;
 mod backend;
+mod bench;
 mod buf;
 mod chain_proxy;
 mod cipher;

@@ -2487,26 +2487,55 @@ impl HttpPipe {
         }
         self.live = true;
         self.latched = false;
-        self.last_host = Some(self.cur_host.clone());
+        // `last*` shadows `cur*` — consult can move `cur*` mid-response;
+        // refresh on change only so a streaming chunk costs no allocs.
+        if self.last_host.as_deref() != Some(self.cur_host.as_str()) {
+            self.last_host = Some(self.cur_host.clone());
+        }
         self.last_port = self.cur_port;
-        self.last_url = Some(self.cur_url.clone());
+        if self.last_url.as_deref() != Some(self.cur_url.as_str()) {
+            self.last_url = Some(self.cur_url.clone());
+        }
         if self.settled {
             return;
         }
         // `parseResponseWithData:` — head bytes accumulate until the
-        // blank line, then the body machine bounds the response
-        let mut rest: Vec<u8> = chunk.to_vec();
+        // blank line, then the body machine bounds the response. The
+        // walk rides the caller's chunk: only a head that straddles a
+        // chunk boundary materializes a merged buffer.
+        let mut rest: &[u8] = chunk;
         loop {
             if matches!(self.resp, RespSt::Head(_)) {
-                let mut buf = match std::mem::replace(&mut self.resp, RespSt::Opaque) {
-                    RespSt::Head(b) => b,
+                let (scan_buf, kept): (Vec<u8>, usize) = match &mut self.resp {
+                    RespSt::Head(acc) if acc.is_empty() => match scan_resp_head(rest) {
+                        HeadScan::More => {
+                            *acc = rest.to_vec();
+                            return;
+                        }
+                        HeadScan::Bad => {
+                            self.settled = true;
+                            self.resp = RespSt::Opaque;
+                            return;
+                        }
+                        HeadScan::Done(next, used) => {
+                            if matches!(next, RespSt::Opaque) && buf101(rest) {
+                                self.settled = true;
+                            }
+                            rest = &rest[used..];
+                            self.resp = next;
+                            continue;
+                        }
+                    },
+                    RespSt::Head(acc) => {
+                        let kept = acc.len();
+                        acc.extend_from_slice(rest);
+                        (std::mem::take(acc), kept)
+                    }
                     _ => unreachable!(),
                 };
-                buf.extend_from_slice(&rest);
-                rest.clear();
-                match scan_resp_head(&buf) {
+                match scan_resp_head(&scan_buf) {
                     HeadScan::More => {
-                        self.resp = RespSt::Head(buf);
+                        self.resp = RespSt::Head(scan_buf);
                         return;
                     }
                     HeadScan::Bad => {
@@ -2515,10 +2544,10 @@ impl HttpPipe {
                     }
                     HeadScan::Done(next, used) => {
                         // a 101's message_complete raises 0x10
-                        if matches!(next, RespSt::Opaque) && buf101(&buf) {
+                        if matches!(next, RespSt::Opaque) && buf101(&scan_buf) {
                             self.settled = true;
                         }
-                        rest = buf.split_off(used);
+                        rest = &rest[used.saturating_sub(kept).min(rest.len())..];
                         self.resp = next;
                     }
                 }
@@ -2526,8 +2555,8 @@ impl HttpPipe {
                 if rest.is_empty() {
                     return;
                 }
-                let n = self.resp_consume(&rest);
-                rest.drain(..n);
+                let n = self.resp_consume(rest);
+                rest = &rest[n..];
                 if rest.is_empty() {
                     return;
                 }
