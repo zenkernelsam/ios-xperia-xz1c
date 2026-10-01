@@ -65,23 +65,27 @@
 FreeType.cpp 两处 baseline 已减 `kWonDescenderPad`（2px）。
 **验证**：`Documents/frames/*.bmp` → `sips -s format png` 看 が/ぎ/ざ/ぱ 下缘。
 
-## P1-2 构建戳（部分落地）
+## P1-2 构建戳（已落地 ✅，下次出包自带）
 
-- C++：`[won-build] patchset=0020` 已在 sink 挂载后输出；HOME 缺失有告警。
-- Dart `BUILD_STAMP` 注入（`--dart-define` + build_ipa.sh）**未做**。
-- 校验（C++ UTF-8 / Dart AOT UTF-16LE，查法不同）：
+- C++：`[won-build] patchset=0020`（sink 挂载后输出；HOME 缺失有告警）。
+- Dart：`WON_BUILD_STAMP=<git短哈希>-<yymmddHHMM>` 由 `build_app.sh ios`
+  经 `DART_DEFINES`(base64) 注入 → `String.fromEnvironment('WON_BUILD_STAMP')`
+  → 启动日志 `BUILD=...`。**已二进制验证**：AOT 快照里查到 `37901e8b-2610012029`。
+- 校验（注意：C++ 是 UTF-8；Dart AOT 里 ASCII 单字节存储、中文才是 UTF-16LE；
+  macOS 自带 `strings` **没有 `-e` 选项**，查中文用 python）：
   ```bash
-  strings -a Payload/Runner.app/Frameworks/Runner.framework/Runner | grep -a "won-build\|won-modal"
-  strings -a -e l Payload/Runner.app/Frameworks/App.framework/App | grep -a "输入空间保持"
+  strings -a Payload/Runner.app/Frameworks/flutter_engine_bridge.framework/flutter_engine_bridge | grep -a "won-build\|patchset=\|won-hang"
+  strings -a Payload/Runner.app/Frameworks/App.framework/App | grep -a "BUILD=\|WON_BUILD"
+  python3 -c "d=open('Payload/Runner.app/Frameworks/App.framework/App','rb').read(); print(d.count('启动流程开始'.encode('utf-16-le')))"
   ```
 
 ## P2 残留
 
-- `publish.sh` 支持「钉住回退版本」（自动清理删过用户要留的 36/37）
-- Dart BUILD_STAMP（P1-2 后半）
 - 会话 1（19:22）曾出现「资源未找到 → 失败页 → restart 不支持」——
   资源目录解析在**首次启动**有失败路径，0020 未动这块；若再现需查
   LiveContainer 资源部署时序。
+- （已完成）`publish.sh` 钉住回退版本：`dist/.keep` 每行一个版本号，
+  见 `dist/.keep.example`；Dart BUILD_STAMP 见 P1-2。
 
 ---
 

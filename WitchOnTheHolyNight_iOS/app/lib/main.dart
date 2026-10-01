@@ -25,6 +25,12 @@ import 'debug_log.dart';
 import 'engine_controller.dart';
 import 'game_root.dart';
 
+/// 构建戳：由 tools/build_app.sh 经 `DART_DEFINES`（base64）注入，
+/// 形如 `<git短哈希>-<yymmddHHMM>`。裸 `flutter build` / 不走脚本的
+/// 构建得到 'dev'，不影响功能。
+const String _kWonBuildStamp =
+    String.fromEnvironment('WON_BUILD_STAMP', defaultValue: 'dev');
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
@@ -152,6 +158,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       media.size.height * media.devicePixelRatio,
     );
     DLog.i('shell', '启动流程开始（Documents=${widget.documentsPath}）');
+    // 构建戳（P1-2）：build_app.sh 用 DART_DEFINES 注入「<git短哈希>-<时间>」。
+    // 日志第一屏就能确认跑的是哪批代码 —— 「是不是新包」不再靠猜。
+    DLog.i('shell', 'BUILD=$_kWonBuildStamp');
     // 先记「引擎库到底在不在」这个**一阶信号**。
     // 实测教训：资源缺失时我们会提前返回，导致整份日志里从来没有 FFI 状态 ——
     // 真机上就无法区分「只是没放资源」与「引擎静态库没链进来」。
