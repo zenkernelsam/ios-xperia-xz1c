@@ -131,11 +131,27 @@ class DLog {
   }
 
   /// 把一段多行文本（如引擎自身的启动日志）逐行并入。
+  ///
+  /// 按行内 spdlog 级别标签分流：形如 `[core] [error] …`。
+  /// 修正前所有行都按 [level]（默认 info）写入 → 引擎真实报错在统计里
+  /// 显示「ERROR 0 条」的假象。这里把 [error]/[critical]/[warn] 提级；
+  /// **[debug]/[trace] 故意不降级** —— 取证全靠它们（iOS 前缀映射等），
+  /// 若降级到 debug，release 构建（minLevel=info）会整段丢掉。
   static void block(String tag, String text, {DLogLevel level = DLogLevel.info}) {
     for (final line in const LineSplitter().convert(text)) {
       if (line.trim().isEmpty) continue;
-      instance._write(level, tag, line);
+      instance._write(_lineLevel(line, level), tag, line);
     }
+  }
+
+  static DLogLevel _lineLevel(String line, DLogLevel fallback) {
+    if (line.contains('[critical]') || line.contains('[error]')) {
+      return DLogLevel.error;
+    }
+    if (line.contains('[warn]') || line.contains('[warning]')) {
+      return DLogLevel.warn;
+    }
+    return fallback;
   }
 
   // ---- 读取（面板 / 导出）-------------------------------------------------

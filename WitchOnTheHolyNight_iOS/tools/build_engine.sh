@@ -117,8 +117,8 @@ apply_vcpkg_patch() {
     return 0
   fi
   log "应用 vcpkg 修复（${label}）：$patch_name"
-  ( cd "$VCPKG_ROOT" && git apply "$ROOT/patches/$patch_name" ) \
-    || die "补丁应用失败：${patch_name}（手动：cd _ref/vcpkg && git apply ../../patches/${patch_name}）"
+  ( cd "$VCPKG_ROOT" && git apply "$ROOT/patches/vcpkg/$patch_name" ) \
+    || die "补丁应用失败：${patch_name}（手动：cd _ref/vcpkg && git apply ../../patches/vcpkg/${patch_name}）"
 }
 
 # 把补丁应用到**引擎仓库**（用于引擎侧的 overlay 端口等；重拉引擎后会丢，所以幂等兜底）

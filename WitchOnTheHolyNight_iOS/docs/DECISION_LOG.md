@@ -269,3 +269,53 @@ macOS 上能等价验证。
 - 原生侧未捕获异常（NSException）**追加到同一文件** —— 闪退也要留线索；
 - 明确**不使用依赖进程身份的 API**（SchoolBox 实测：在 LiveContainer 里按宿主身份
   创建 background URLSession 会抛 ObjC 异常并杀掉宿主）。
+
+---
+
+## 决策 15（patchset=0020）· 真机卡死定因与修复包
+
+**取证**：`work/phone/WitchOnTheHolyNight-debug.log` 两局（19:26:10→39、
+19:27:05→25）死亡模式一致——反复「出帧尺寸稳定为 1024x576（连续 8 帧）→
+采纳并重建纹理」连击（一局 17 次），最后一行停在「采纳 2048x1024」，
+之后 Dart 静默 ~26s → 进程重启（iOS 看门狗杀）。
+
+**根因 A（帧尺寸基准错位，Dart 侧）**：`engine_controller.dart` 拿
+`_surfaceWidth/_surfaceHeight`（锁定**输入空间** 2096x1179）当「已采纳出帧
+尺寸」基准。凡出帧≠输入空间的界面（系统菜单 2048x1024 等），每 8 帧
+重新采纳→重建纹理→跳帧，部分路径还触发 `engine_set_surface_size` 改输入
+空间，构成正反馈。修复：独立 `_adoptedFrameWidth/Height` 做采纳基准；
+输入空间只在首组稳定尺寸≠请求值时同步一次；**纹理全程单 id**
+（原生 `EngineHostTexture.updateFrame` 自己 resize CVPixelBuffer）。
+
+**根因 B（追帧无上限，引擎侧）**：`TVPTimer::ProgressAllTimer()` 按墙钟
+逐槽补跑 onTimer 且无上限（`tTVPTimerThread::Execute` 有 `n>40` 丢弃）。
+CPU 回读慢路径上一次拖慢 → past 增大 → 补跑更多 → 更拖慢的正反馈，
+`engine_tick` 同步 FFI 永不返回 = 主线程冻死 → iOS 杀进程。已加 40-cap
+快进丢弃（`TVPTimer.cpp:127`）。
+
+**修复包清单（0020）**：
+- 引擎：`[won-hang]` 看门狗线程（create 起/destroy 停，只读原子量+主线程
+  CPU 增量，不碰 impl->mutex）；`WonApiScope` 相位标记推广到
+  tick/send_input/get_frame_desc/set_surface_size/read_frame_rgba；
+  删 `engine_tick` 里「读帧失败→伪造全 0 帧」兜底；patchset 哨兵升到
+  0020 并在 HOME 缺失时告警。
+- Dart：Bug A；手势重写（`_PointerTrack` 按 pointer 存 button/位置/
+  downSent；单指 down 延迟 100ms 判定窗；双指=右键仅抬起后一次；
+  三指=Ctrl；cancel 补 up）；`resume()` 复位 `_tickInFlight`；
+  tick 每 120 帧 drain 引擎日志；`DLog.block` 按行前缀分流级别；
+  启动/stop 时把 `$HOME/Documents/engine-runtime.log` 镜像到 App
+  Documents 的 `engine-runtime.prev.log`（native sink 会截断）。
+- FFI(dart)：`readFrameRgba*` 复用常驻原生缓冲（原每帧 ~8MB
+  calloc/free → 60fps ≈480MB/s 分配颠簸）。
+- 工程化：M4 补丁沉淀完成——`patches/0011-ios-fixes-bundle-0011-0020.patch`
+  合集 + `patches/vcpkg/`（0006/0007）归位，修了 fetch_engine.sh 对
+  vcpkg 补丁会 die 的隐患（子目录隔离）。
+
+**验证（本机）**：`build_engine.sh macos release` ✓（产物含
+`patchset=0020`/`won-hang` 字符串）；`flutter analyze` 0 issue；
+`smoke_case_sensitive.sh` 5/5；`test_scripts.sh` 79/79。
+**iOS 真机验证未做——不能宣布卡死已修**，验证清单见 PLAN_NEXT P0 节。
+
+**遗留嫌疑**：`Application->Run()` 在 `impl->mutex` 内执行；若 0020 包
+仍卡死，`[won-hang]` 的 API 名 + CPU 增量会区分「锁等待」与「忙等」，
+据此决定是否把 Run() 挪出锁。
