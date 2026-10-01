@@ -763,6 +763,7 @@ fn spawn_response_pump(
     mut client: Box<dyn Stream>,
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     mine: u64,
+    responded: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
@@ -775,6 +776,18 @@ fn spawn_response_pump(
                     break;
                 }
                 Ok(n) => {
+                    // `flags | 0x40` is set inside `tcpSocket:didReadData`
+                    // — remote bytes ARRIVING license the next pipelined
+                    // head's re-consult, before the local write. Marking
+                    // on read (not after the client write) reproduces the
+                    // serial-queue ordering: a head sent the moment the
+                    // response lands still sees the flag set. A superseded
+                    // dial's late bytes belong to a backend the binary has
+                    // already closed — they do not count.
+                    if epoch.load(std::sync::atomic::Ordering::Relaxed) != mine {
+                        break;
+                    }
+                    responded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if client.write_all(&buf[..n]).is_err() {
                         let _ = rd.shutdown_write();
                         break;
@@ -792,12 +805,14 @@ fn spawn_pump(
     rd: Option<Box<dyn Stream>>,
     client: Option<Box<dyn Stream>>,
     epoch: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    responded: &std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Option<std::thread::JoinHandle<()>> {
     Some(spawn_response_pump(
         rd?,
         client?,
         std::sync::Arc::clone(epoch),
         epoch.load(std::sync::atomic::Ordering::Relaxed),
+        std::sync::Arc::clone(responded),
     ))
 }
 
@@ -830,10 +845,25 @@ fn pipeline_forward(
     // The pump-generation counter — bumped before every `backendCloseSocket`
     // so a superseded pump's remote EOF cannot FIN the client mid-pipeline.
     let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+    // `flags & 0x40` — "remote bytes observed since the last consulted
+    // head" (`tcpSocket:didReadData` sets it; `updateRequestInfo` clears
+    // it). A pipelined head arriving before any response flowed takes
+    // the raw `parseLocalData` arm instead: forwarded verbatim, no
+    // re-consult, no rewrite.
+    // `sendHTTPRewriteMock` answered through `writeLocalWithEarlyData:` —
+    // that sets flags 0x40|0x8, so a mock-first connection enters the
+    // loop already response-observed.
+    let responded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(if remote.is_none() {
+        1
+    } else {
+        0
+    }));
+    let mut last_seen = 0u64;
     let mut _pump = spawn_pump(
         remote.as_ref().and_then(|r| r.dup().ok()),
         conn.dup().ok(),
         &epoch,
+        &responded,
     );
     // The first request's un-buffered body is still ahead of the next
     // head on `conn` — stream it to the remote (or swallow it when a
@@ -898,6 +928,41 @@ fn pipeline_forward(
         };
         let frame = body_frame(&head);
         let mut req = Request::http_forward(target, head, meta);
+        // `socket:didReadData`'s `-4` arm re-parses a pipelined head only
+        // when `flags & (0x40 | 8 | 0x1800)` all hold — 0x40 is set by
+        // remote bytes arriving since the last consulted head and cleared
+        // by `updateRequestInfo`. A head that beat the response goes to
+        // `parseLocalData`: head and body pass verbatim, no re-consult,
+        // no rewrite — and `lastResult`/`lastHost` are NOT re-seeded.
+        if responded.load(std::sync::atomic::Ordering::Relaxed) <= last_seen {
+            // With a live backend the block passes through verbatim; a
+            // closed backend (`backendCloseSocket` on a rejected rebind)
+            // leaves `writeRemoteWithData:` on nil — the bytes drop and
+            // the read loop continues.
+            match remote.as_mut() {
+                Some(r) => {
+                    if !pending.is_empty() {
+                        if r.write_all(&pending).is_err() {
+                            return Ok(());
+                        }
+                        pending.clear();
+                    }
+                    if r.write_all(&req.head).is_err() || r.flush().is_err() {
+                        return Ok(());
+                    }
+                    forward_body(&mut conn, Some(r), frame)?;
+                    let _ = r.flush();
+                }
+                None => {
+                    pending.clear();
+                    let _ = forward_body(&mut conn, None, frame);
+                }
+            }
+            continue 'heads;
+        }
+        // Consulted arm — `updateRequestInfo` latches the current
+        // remote-observed mark before this head's compare runs.
+        last_seen = responded.load(std::sync::atomic::Ordering::Relaxed);
         // The `parsePipelineRequestWithData:` reuse gate runs on the
         // request's ORIGINAL authority and url — before any rewrite —
         // against the previous request's effective `lastHost`/`lastUrl`.
@@ -930,6 +995,13 @@ fn pipeline_forward(
             },
             None => Again::Fresh,
         };
+        // `backendCloseSocket` runs BEFORE the fresh
+        // `lookupWithPendingData:` — a moved authority leaves the old
+        // backend closed even when the answer rejects or mocks locally.
+        if matches!(again, Again::Rebind) {
+            epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            drop(remote.take());
+        }
         let mut dial_override: Option<String> = None;
         let mut was_direct = false;
         let (pick, rewrite, regex_url) = match again {
@@ -1048,6 +1120,9 @@ fn pipeline_forward(
                 apply_request_rewrites(&consult.rules, &url, &mut req.head, buffered.as_mut())
             {
                 let _ = answers.write_all(&m.response_bytes());
+                // `sendHTTPRewriteMock` writes via `writeLocalWithEarlyData:`
+                // — it sets flags 0x40|0x8, so the next head re-consults.
+                responded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if buffered.is_none() {
                     let _ = forward_body(&mut conn, None, frame);
                 }
@@ -1060,11 +1135,9 @@ fn pipeline_forward(
             }
         }
         // `lastHost != host || lastPort != port` (or no remote yet — a
-        // mock answered first) → backendCloseSocket and a fresh dial;
-        // the `Rebind` arm closed the backend BEFORE its re-consult, so
-        // it dials again even when the fresh answer points back at the
-        // same authority. Otherwise the live remote carries the request.
-        if remote.is_none() || authority != current || matches!(again, Again::Rebind) {
+        // mock answered first, or `Rebind` already closed it) → fresh
+        // dial; otherwise the live remote carries the request.
+        if remote.is_none() || authority != current {
             let next = match carrier.dial(&req.target) {
                 Ok(r) => r,
                 Err(_) => {
@@ -1084,6 +1157,7 @@ fn pipeline_forward(
                 remote.as_ref().and_then(|r| r.dup().ok()),
                 conn.dup().ok(),
                 &epoch,
+                &responded,
             );
         }
         // Buffered incomplete bytes ride ahead of the head — the
@@ -4350,15 +4424,18 @@ mod tests {
         let h = thread::spawn(move || {
             handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
         });
-        c.write_all(
-            b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n\
-              GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n",
-        )
-        .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 2);
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
+        assert!(String::from_utf8_lossy(&rep).contains("res-0"));
+        // Only now does the binary's `flags & 0x40` hold — a head sent
+        // before the response takes the raw-forward arm, not the consult.
+        c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
         let text = String::from_utf8_lossy(&rep);
         assert!(
-            text.contains("res-0") && text.contains("res-1"),
+            text.contains("res-1"),
             "both replies arrived on one client conn: {text}"
         );
         let first = got.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -4400,15 +4477,20 @@ mod tests {
         let h = thread::spawn(move || {
             handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
         });
-        c.write_all(
-            b"GET http://a.test/1 HTTP/1.1\r\nHost: a.test\r\n\r\n\
-              GET http://b.test/2 HTTP/1.1\r\nHost: b.test\r\n\r\n",
-        )
-        .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 2);
+        c.write_all(b"GET http://a.test/1 HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
         assert!(
             String::from_utf8_lossy(&rep).contains("res-0"),
-            "both replies arrived: {}",
+            "the first reply arrived: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        c.write_all(b"GET http://b.test/2 HTTP/1.1\r\nHost: b.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("res-0"),
+            "the re-dialled reply arrived: {}",
             String::from_utf8_lossy(&rep)
         );
         assert!(a_got
@@ -4445,18 +4527,19 @@ mod tests {
         let h = thread::spawn(move || {
             handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
         });
-        c.write_all(
-            b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n\
-              GET http://mock.test/x HTTP/1.1\r\nHost: mock.test\r\n\r\n",
-        )
-        .unwrap();
-        let rep = read_until_all(&mut c, &[b"res-0", b"local!"]);
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_all(&mut c, &[b"res-0"]);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("res-0"),
+            "the first reply still arrived: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        c.write_all(b"GET http://mock.test/x HTTP/1.1\r\nHost: mock.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_all(&mut c, &[b"local!"]);
         let text = String::from_utf8_lossy(&rep);
         assert!(text.contains("http/1.1 200 OK\r\n"), "{text}");
-        assert!(
-            text.contains("res-0"),
-            "the first reply still arrived: {text}"
-        );
         drop(c);
         h.join().unwrap().unwrap();
         assert_eq!(
@@ -4519,11 +4602,21 @@ mod tests {
             let Ok((mut s, _)) = l.accept() else { return };
             let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
             // The upstream head lost Transfer-Encoding, so the origin sees
-            // head + raw chunk bytes + head — read until the second
-            // request line lands, then answer both.
+            // head + raw chunk bytes — answer res-0 on the head, then the
+            // pipelined GET lands (its own consulted head) → res-1.
             let mut buf = Vec::new();
             let mut b = [0u8; 4096];
             let deadline = Instant::now() + Duration::from_secs(8);
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&b[..n]),
+                }
+                if Instant::now() > deadline {
+                    break;
+                }
+            }
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nres-0");
             while !buf.windows(9).any(|w| w == b"o.test/b ") {
                 match s.read(&mut b) {
                     Ok(0) | Err(_) => break,
@@ -4534,10 +4627,7 @@ mod tests {
                 }
             }
             let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
-            let _ = s.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nres-0\
-                  HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nres-1",
-            );
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nres-1");
             std::thread::sleep(Duration::from_millis(300));
         });
         let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4549,11 +4639,14 @@ mod tests {
         });
         c.write_all(
             b"POST http://o.test/up HTTP/1.1\r\nHost: o.test\r\nTransfer-Encoding: chunked\r\n\r\n\
-              4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n\
-              GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n",
+              4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n",
         )
         .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 2);
+        let rep = read_until_count(&mut c, b"res-", 1);
+        assert!(String::from_utf8_lossy(&rep).contains("res-0"));
+        c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
         assert!(
             String::from_utf8_lossy(&rep).contains("res-1"),
             "the head after a chunked body still parsed"
@@ -4576,14 +4669,15 @@ mod tests {
         assert_eq!(*targets.lock().unwrap(), vec!["o.test:80".to_string()]);
     }
     /// A REJECT mid-pipeline answers `reject200Data`'s empty 200 (the
-    /// unnamed value-decode arm a DOMAIN rule takes), drains the declared
-    /// body, and the connection keeps serving. The reject did NOT move
-    /// `lastHost` to o.test — `updateRequestInfo` snapshots bad.test —
-    /// so the third request compares `bad.test != o.test` and takes the
-    /// `backendCloseSocket` + re-consult arm: a second dial to o.test.
+    /// unnamed value-decode arm a DOMAIN rule takes) and drains the
+    /// declared body. The reject went through `backendCloseSocket` first
+    /// (the authority moved) and `updateRequestInfo` re-snapshotted
+    /// bad.test — and since the reject wrote locally (`local writeData`,
+    /// no `flags | 0x40`), the next head takes the raw arm into the nil
+    /// backend: swallowed, never dialled, never answered.
     #[test]
     fn a_pipelined_reject_drains_and_keeps_serving() {
-        let (origin, got) = multi_origin(2);
+        let (origin, got) = canned_origin(1);
         let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
         let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
         let consult = consult("DOMAIN,bad.test,REJECT\nFINAL,DIRECT", None, Some(direct));
@@ -4591,34 +4685,42 @@ mod tests {
         let h = thread::spawn(move || {
             handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
         });
-        c.write_all(
-            b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n\
-              POST http://bad.test/x HTTP/1.1\r\nHost: bad.test\r\nContent-Length: 4\r\n\r\nbody\
-              GET http://o.test/c HTTP/1.1\r\nHost: o.test\r\n\r\n",
-        )
-        .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 2);
-        let text = String::from_utf8_lossy(&rep);
-        assert!(
-            text.contains("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"),
-            "the pipelined reject answered the canned empty 200: {text}"
-        );
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
+        assert!(String::from_utf8_lossy(&rep).contains("res-0"));
         assert!(got
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .contains("o.test/a"));
+        c.write_all(
+            b"POST http://bad.test/x HTTP/1.1\r\nHost: bad.test\r\nContent-Length: 4\r\n\r\nbody",
+        )
+        .unwrap();
+        let rep = read_until_count(&mut c, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", 1);
         assert!(
-            got.recv_timeout(Duration::from_secs(2))
-                .unwrap()
-                .contains("o.test/c"),
-            "the post-reject request was still served"
+            String::from_utf8_lossy(&rep).contains("Content-Length: 0"),
+            "the pipelined reject answered the canned empty 200: {}",
+            String::from_utf8_lossy(&rep)
         );
+        // The post-reject head beats any new response — the raw arm drops
+        // it into the closed backend: no second dial, no res-1.
+        c.write_all(b"GET http://o.test/c HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let _ = c.set_read_timeout(Some(Duration::from_millis(400)));
+        let mut b = [0u8; 512];
+        let got_extra = c.read(&mut b).unwrap_or(0);
+        assert_eq!(got_extra, 0, "the raw arm dropped the head: {b:?}");
         drop(c);
         h.join().unwrap().unwrap();
         assert_eq!(
             *targets.lock().unwrap(),
-            vec!["o.test:80".to_string(), "o.test:80".to_string()],
-            "the reject's authority displaced lastHost — the o.test remote re-dialled"
+            vec!["o.test:80".to_string()],
+            "only the first request dialled — the reject closed the backend"
+        );
+        assert!(
+            got.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the third head never reached an origin"
         );
     }
 
@@ -4652,6 +4754,12 @@ mod tests {
                                         body
                                     );
                                     let _ = s.write_all(reply.as_bytes());
+                                    // Keep-alive: hold the socket until
+                                    // the client goes away — a FIN here
+                                    // would FIN the proxy's client side
+                                    // mid-pipeline.
+                                    let mut drain = [0u8; 4096];
+                                    while matches!(s.read(&mut drain), Ok(n) if n > 0) {}
                                     break;
                                 }
                             }
@@ -4678,18 +4786,16 @@ mod tests {
         let h = thread::spawn(move || {
             handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
         });
-        c.write_all(
-            b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n\
-              GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\nUser-Agent: evilbot\r\n\r\n\
-              GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\nUser-Agent: evilbot\r\n\r\n",
-        )
-        .unwrap();
-        let rep = read_until_all(&mut c, &[b"res-0", b"res-1", b"Content-Length: 0"]);
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let _ = read_until_count(&mut c, b"res-0", 1);
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\nUser-Agent: evilbot\r\n\r\n")
+            .unwrap();
+        let _ = read_until_count(&mut c, b"res-1", 1);
+        c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\nUser-Agent: evilbot\r\n\r\n")
+            .unwrap();
+        let rep = read_until_all(&mut c, &[b"Content-Length: 0"]);
         let text = String::from_utf8_lossy(&rep);
-        assert!(
-            text.contains("res-0") && text.contains("res-1"),
-            "the same-url request was forwarded on the cached result: {text}"
-        );
         assert!(
             text.contains("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"),
             "the changed url re-consulted and took the UA reject: {text}"
@@ -4732,16 +4838,21 @@ mod tests {
         let h = thread::spawn(move || {
             handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
         });
-        c.write_all(
-            b"GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\n\r\n\
-              GET http://c.test/y HTTP/1.1\r\nHost: c.test\r\n\r\n",
-        )
-        .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 2);
-        let text = String::from_utf8_lossy(&rep);
+        c.write_all(b"GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
         assert!(
-            text.contains("res-0") && text.contains("res-1"),
-            "each dial carried one request: {text}"
+            String::from_utf8_lossy(&rep).contains("res-0"),
+            "the first dial's reply arrived: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        c.write_all(b"GET http://c.test/y HTTP/1.1\r\nHost: c.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("res-1"),
+            "the second dial's reply arrived: {}",
+            String::from_utf8_lossy(&rep)
         );
         let first = got.recv_timeout(Duration::from_secs(2)).unwrap();
         let second = got.recv_timeout(Duration::from_secs(2)).unwrap();

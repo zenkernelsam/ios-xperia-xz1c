@@ -2591,3 +2591,32 @@ response-observed + data-written + HTTP-flavoured) and
 `updateRequestInfo` clears 0x40/0x1000000 while seeding lastXxx.
 Test: `a_pipelined_binary_blob_over_the_line_cap_still_precedes_the_
 next_head`. `cargo test inbound::` 60/60 (exit 0); rustfmt clean.
+
+A127 follow-up 5 — the `flags & 0x40` response-observation gate is now
+modeled end-to-end: `socket:didReadData:` re-parses a pipelined head
+only when the stream saw remote bytes since the last consulted head
+(`tcpSocket:didReadData` sets 0x40 on remote read; `updateRequestInfo`
+clears it). `pipeline_forward` carries a `responded` counter the pump
+bumps on each remote read (gated to its dial generation — a superseded
+backend's late bytes neither license a consult nor reach the client,
+matching `backendCloseSocket`), and a `last_seen` snapshot the consulted
+arm latches. A head that beats its predecessor's response takes the raw
+`parseLocalData` arm: pending + head + framed body pass verbatim to the
+live backend with no re-consult/rewrite/re-seed, or drop silently into
+the nil backend left behind by a rejected rebind. `sendHTTPRewriteMock`'s
+`writeLocalWithEarlyData:` (0x40|0x8) is modeled too: mock-first
+connections enter the loop response-observed and mid-pipeline map-local
+answers bump the counter, while reject/redirect local writes do not —
+a head after a rejected rebind falls into the dead backend and the
+connection keeps reading without dialing. `backendCloseSocket` now runs
+BEFORE the fresh `lookupWithPendingData:` consult (LABEL_25 order), not
+after. Tests rewritten to PacketTunnel-realistic sequencing (send, read
+the reply, then send the next head — a burst after an unanswered request
+is the raw arm by design): same-remote reuse, cross-authority redial,
+rebind into the same rewritten target, map-local mid-pipeline, mock-first
+forward, chunked body → next head, reject-drain-then-raw-drop, same-url
+lastResult reuse. The multi_origin fixture now holds each conn open
+after replying (a closing origin's FIN legitimately half-closes the
+client — the flake that hid behind the earlier burst writes).
+`cargo test inbound::` 60/60 (exit 0); full `cargo test` 1520 pass,
+2 flaky dns_tunnel UDP-10054s (pass solo); rustfmt 1.9.0 clean.
