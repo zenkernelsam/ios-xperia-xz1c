@@ -247,3 +247,70 @@ pub(crate) fn assert_udp_echo(chan: &mut dyn crate::backend::Datagrams, marker: 
         }
     }
 }
+
+/// Chain-proxy interop — `DLWChainSocket`'s upstream handshake against
+/// sing-box's socks/http inbounds, with a real shadowsocks node behind
+/// the hop so the whole two-hop path is independently implemented.
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+
+    fn ss_node(port: u16) -> crate::backend::Server {
+        crate::backend::Server {
+            kind: "Shadowsocks".into(),
+            host: "127.0.0.1".into(),
+            port,
+            password: "shadowcore-ss".into(),
+            method: "aes-256-gcm".into(),
+            ..Default::default()
+        }
+    }
+
+    /// `up_json` is the chain upstream inbound on `__PORT__`; the ss node
+    /// sits beside it and only the upstream ever sees our socket.
+    fn chained_ss(up_json: &str, socks5: bool) {
+        let ss_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let origin = echo_origin();
+        let inbound = format!(
+            r#"{up_json},{{"type":"shadowsocks","tag":"ss","listen":"127.0.0.1","listen_port":{ss_port},"method":"aes-256-gcm","password":"shadowcore-ss"}}"#
+        );
+        let (port, mut node_proc) = sing_box_node(&inbound);
+        crate::chain_proxy::install(
+            true,
+            "127.0.0.1".into(),
+            port,
+            socks5,
+            String::new(),
+            String::new(),
+        );
+        let backend = crate::backend::ss::new(&ss_node(ss_port)).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the chained upstream");
+        assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "chain+ss/sing-box");
+        crate::chain_proxy::install(false, String::new(), 0, true, String::new(), String::new());
+        let _ = node_proc.kill();
+    }
+
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn socks5_chain_reaches_the_node_through_sing_box() {
+        chained_ss(
+            r#"{"type":"socks","tag":"up","listen":"127.0.0.1","listen_port":__PORT__}"#,
+            true,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn http_connect_chain_reaches_the_node_through_sing_box() {
+        chained_ss(
+            r#"{"type":"http","tag":"up","listen":"127.0.0.1","listen_port":__PORT__}"#,
+            false,
+        );
+    }
+}
