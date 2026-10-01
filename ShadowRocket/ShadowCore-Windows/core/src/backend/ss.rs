@@ -115,9 +115,16 @@ fn handshake_padding(srv: &Server, head: &mut Vec<u8>) {
     if !srv.padding {
         return;
     }
-    let mut b = [0u8; 2];
-    crate::ssr::rand_bytes(&mut b);
-    let n = (u16::from_be_bytes(b) % 0x384) as usize;
+    // `arc4random_uniform(0x384)` draws uniformly — rejection-sample the
+    // u16 tail (65536 = 72*900 + 736) so the distribution stays flat.
+    let n = loop {
+        let mut b = [0u8; 2];
+        crate::ssr::rand_bytes(&mut b);
+        let v = u16::from_be_bytes(b);
+        if v < 64800 {
+            break (v % 0x384) as usize;
+        }
+    };
     head.extend_from_slice(&(n as u16).to_be_bytes());
     let mut pad = vec![0u8; n];
     crate::ssr::rand_bytes(&mut pad);
