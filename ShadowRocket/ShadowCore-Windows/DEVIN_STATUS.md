@@ -2559,3 +2559,21 @@ when Content-Length reframes the body. Test: chunked body → verbatim
 chunk bytes upstream → next pipelined head parses; upstream head is
 `POST /up` origin-form with TE stripped (binary behavior).
 `cargo test inbound::` 56/56.
+
+A127 follow-up 3 — the `lastResult` cache is now modeled on
+`parsePipelineRequestWithData:`: `LastResult{host,port,url,regex_url,
+pick,rewrite}` seeds from the first request's decision; each pipelined
+head resolves Reuse (`regex_url`/`url` equality → cached pick, no
+re-consult), Fresh (same authority, new url → fresh `decide`, live
+backend kept) or Rebind (`lastHost`/`lastPort` differ →
+`backendCloseSocket` + fresh lookup + forced re-dial even into the same
+rewritten target). `updateRequestInfo` stores post-rewrite values.
+`pendingData` semantics: unparseable/partial chunks buffer and flush
+ahead of the next forwarded head; non-request-shaped first lines drop
+into pending alone so the next chunk re-parses cleanly. Response pumps
+carry a generation `epoch` — a superseded `backendCloseSocket` pump's
+remote EOF no longer FINs the shared client mid-pipeline (the redial
+test's res-1 truncation). New tests: same-url reuse without re-consult,
+authority-change forced redial into the same rewritten target,
+unparseable-chunk pending precede. `cargo test inbound::` 59/59
+(exit 0); rustfmt 1.9.0 check clean.
