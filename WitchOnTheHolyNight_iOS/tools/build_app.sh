@@ -90,7 +90,9 @@ if [ "$PLATFORM" = "macos" ]; then
     #   把 xp3 放在 game/ 里面的话一个都不会挂载，表现为启动报
     #   “Cannot find storage startup.tjs”（因为 startup.tjs 就在 data.xp3 里）。
     mkdir -p "$APP_BUNDLE/Contents/Resources/game"
-    rsync -a --exclude '*.xp3' "$GAME_SRC"/ "$APP_BUNDLE/Contents/Resources/game/"
+    rsync -a --exclude '*.xp3' \
+      --exclude '模拟器/' --exclude '*.apk' --exclude '*.exe' \
+      --exclude '.DS_Store' --exclude 'Thumbs.db' --exclude 'desktop.ini' "$GAME_SRC"/ "$APP_BUNDLE/Contents/Resources/game/"
     XP3_COUNT=0
     for _f in "$GAME_SRC"/*.xp3; do
       [ -f "$_f" ] || continue
@@ -163,7 +165,9 @@ else
     #   Runner.app/*.xp3       ← 归档放包根（工程目录的同级）
     rm -rf "$APP_BUNDLE/game"
     mkdir -p "$APP_BUNDLE/game"
-    rsync -a --exclude '*.xp3' "$GAME_SRC"/ "$APP_BUNDLE/game/"
+    rsync -a --exclude '*.xp3' \
+      --exclude '模拟器/' --exclude '*.apk' --exclude '*.exe' \
+      --exclude '.DS_Store' --exclude 'Thumbs.db' --exclude 'desktop.ini' "$GAME_SRC"/ "$APP_BUNDLE/game/"
     XP3_COUNT=0
     for _f in "$GAME_SRC"/*.xp3; do
       [ -f "$_f" ] || continue

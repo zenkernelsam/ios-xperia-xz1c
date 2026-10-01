@@ -139,7 +139,9 @@ pack() {
     rm -rf "$dest/game"
     rm -f "$dest"/*.xp3
     mkdir -p "$dest/game"
-    rsync -a --exclude '*.xp3' "$GAME_SRC"/ "$dest/game/"
+    rsync -a --exclude '*.xp3' \
+      --exclude '模拟器/' --exclude '*.apk' --exclude '*.exe' \
+      --exclude '.DS_Store' --exclude 'Thumbs.db' --exclude 'desktop.ini' "$GAME_SRC"/ "$dest/game/"
     local xp3_n=0
     for _f in "$GAME_SRC"/*.xp3; do
       [ -f "$_f" ] || continue

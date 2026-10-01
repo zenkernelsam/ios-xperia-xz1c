@@ -1,77 +1,60 @@
-## 当前状态（2026-10-02 晚，patchset=0023 已编译验证、待出包上真机）
+## 当前状态（2026-10-02 深夜，patchset=0024 编译验证通过、出包中）
 
-- **0022 包真机结果（22:25 会话）**：零拷贝通了 ✅
-  `AttachIOSurface: success (id=403, 2556x1179, fbo=2, tex=36)`、
-  `帧通路=IOSURFACE 零拷贝`、加载流畅。但**跑到第 2~3 场景卡死只剩 BGM**：
-  日志恰好停在 `@trans rule=crossfade time=2000 nowait=1`（22:25:38.983），
-  之后双日志同时中断，**无 [won-hang]** → 单个 FFI API 没卡 >3s。
-  tick 600→1200 存活 11s，debug 日志与 runtime 日志同时静默 ⇒
-  嫌疑集中到 **Dart↔平台线程的上屏链**（每帧 await `notifyFrameAvailable`
-  走 MethodChannel，平台线程若被合成器/GPU 拖死 → `_tickInFlight` 永久
-  为真 → tick 循环假死；BGM 是独立音频线程所以照响）。
-- **0023 改动**（针对该冻结，取证+疏解双管齐下）：
-  ① `notifyFrameAvailable` 改 **fire-and-forget**：发出即走、不 await
-    回执；回执里测耗时（>300ms 告警）与积压计数（>60/每300 告警
-    「上屏链已堵」）。彻底去掉 Dart 每帧等平台线程的同步点。
-  ② 帧看门狗改为**回执到达才重武装**：回执停了 5s 内 debug 日志留
-    「无新帧」；CPU 回读路同样补上重武装。
-  ③ 原生 `[won-hb]` 心跳：watchdog 线程每 5s 写
-    `alive tick=N (+Δ) api=<name>`——下次冻结后看 tick 是否还涨、
-    卡在哪个 api，一锤定音区分 engine_tick 死/Dart 死/平台线程死。
-  ④ `engine_pause/resume/destroy` 也挂 `WonApiScope`（拆卸期可观测）。
-  ⑤ iosurface/pbuffer 路 `glFlush→glFinish`（engine_api + ui_stubs）：
-    写完先等 GPU 完成再交 Flutter 合成，消除 ANGLE/Metal 与 Flutter
-    raster 对同一 IOSurface 的读写竞争；**若新日志显示 [won-hang] api=
-    engine_tick 且 CPU 增量≈0，就是 glFinish 在 Metal 侧互等 → 退回
-    glFlush 并改双缓冲**。
-- 详见 DECISION_LOG §0023。
+- **0023 包真机结果**：流畅度显著改善、跑到 tick=8400+ ✅；
+  但**厚重场景整屏冻结、连 Flutter 设置钮都点不动**——Dart isolate
+  本身被堵死（engine_tick 在 Dart 线程持 impl->mutex 跑，引擎内
+  glFinish/TJS 长阻塞 → FFI 冻结 → UI 同 isolate 饿死）。
+- **0023 迁移事故**：旧 migrator 只拷 game/ 内 49 个松散文件，
+  xp3 归档（同级散放）全漏 → 覆盖装 lite 后 `startup.tjs` 缺失；
+  `game/模拟器/Kirikiroid2_1.3.9.apk` 垃圾还被拷走。
+- **0024 改动**（结构修复 + 迁移修复）：
+  ① engine_tick 挪**独立原生工作线程**，Dart 侧变 60ms 有界派发器；
+  ② impl->mutex 全量改**超时 try-lock**（get_frame_desc/read_frame/
+    flag/fill_mode/surface_size/destroy/last_error）——引擎再卡
+    Dart/UI 不再陪葬，won-hb 照常报相位；
+  ③ `WonEglScope`：MakeCurrent/ReleaseCurrent RAII，tick 线程/
+    attach/resize 各自取用用完即还；AttachIOSurface 显式归还；
+  ④ GameMigrator 把 game/ 同级 .xp3 一并迁到 Documents 根，
+    排除 模拟器/apk/exe/.DS_Store 等垃圾；
+  ⑤ Resolver 要求候选或父目录 ≥1 个非零 xp3 才命中（残缺目录
+    不再伪装完整）；build_ipa/build_app 同步排除垃圾。
+- 详见 DECISION_LOG §0024。
 
-### 0020/0021/0022 定因存档
+### 0020~0023 定因存档
 
-- 上一轮：能进游戏、中文正常、点击精准、二指呼菜单 ✓
-- **0020 真机日志（19:26/19:27 两局）**：反复「采纳同一出帧尺寸+重建纹理」
-  → Bug A（采纳基准误用输入空间）已修。
-- **0021 真机日志（20:53 会话）**：无 [won-hang]（非锁死）；`past≈32` 稳态
-  = CPU 回读打满主线程 → 看门狗杀；变形闪回=过渡尺寸帧照常上屏。均已修，
-  但 IOSurface attach 在真机失败（FBO 0x0）。
-- **0022 修复实证**：attach 补 `MakeCurrent()` 后零拷贝真机打通；全屏/
-  cover/exitgame 同步落地（0022 三报已修，见 DECISION_LOG §0022）。
-- **未验证**：真机尚未跑 0023 包 ⇒ 冻结是否由 fire-and-forget+glFinish
-  解开、或 [won-hb] 给出新定位，待确认。
+- 0020：采纳基准错位（输入空间当基准）→ 修。
+- 0021：CPU 回读打满主线程 past≈32 → 零拷贝通路打开。
+- 0022：attach FBO 0x0（Dart 线程无 GL 上下文）→ MakeCurrent 修复，
+  零拷贝真机打通；全屏/cover/exitgame 落地。
+- 0023：fire-and-forget notify + [won-hb] 心跳 + glFinish；
+  真机证流畅度改善但重场景仍冻（Dart isolate 堵死）。
 
 **开工第一件事**：`git log --oneline -3` → `./tools/preflight.sh`。
 
 ---
 
-## P0 ⛔ 出 0023 真机包 + 验证（当前最高优先）
+## P0 ⛔ 出 0024 真机包 + 验证（当前最高优先）
 
 ```bash
 ./tools/build_engine.sh ios release && bash ./tools/chain_ios.sh
 ./tools/build_ipa.sh && ./tools/publish.sh
 ```
 
-**真机验证清单**（新一局日志 + `Documents/engine-runtime.log` 一起看）：
-1. `帧通路=IOSURFACE 零拷贝` 仍在；跑到第 3+ 场景不冻结；
-2. 若仍冻结，看 runtime 日志末尾的 `[won-hb] alive tick=N (+Δ) api=X`：
-   - tick 不再涨 + api=engine_tick ⇒ 引擎内卡死（CPU 增量≈0=锁/GPU 等，
-     ≈窗口时长=忙等；glFinish 是头号嫌疑，退 glFlush/双缓冲）；
-   - tick 还在涨但 debug 日志停 ⇒ Dart isolate 死（看 debug 末尾异常）；
-   - tick 涨 + debug 里 `notifyFrameAvailable 积压` 涨 ⇒ 平台线程/合成器死；
-3. debug 日志找 `运行中 5s 无新帧上屏` / `notifyFrameAvailable 耗时` /
-   `积压` 字样定位上屏链堵点；
-4. exitgame 应干净退回 LiveContainer；面板「填充：铺满」消黑边。
-5. 用户若再把日志放飞牛夹，`./tools/publish.sh --pull` 拉回。
-
-**残留嫌疑（按嫌疑度排序，验证后再动）**：
-- iOS CPU 回读通路的原生 `EngineHostTexture.updateFrame` 尺寸切换是否
-  线程安全（新机制下尺寸变时只 resize，不再换 id——若原生实现不
-  resize 会花屏/越界，先看代码再验证）；
-- `Application->Run()` 在 `impl->mutex` 内执行——若 0020 包仍卡死且
-  `[won-hang]` 显示卡在 tick 内锁等待，下一个实验是把 Run() 挪出锁
-  （PLAN 原「结构性根治」一节）。
+**真机验证清单**（两份日志一起看）：
+1. `帧通路=IOSURFACE 零拷贝` 在；厚重场景跑到终局不冻结，
+   **且冻结假象出现时右上角设置钮仍可点**（0024 的隔离目标）；
+2. 迁移链路：装全量 → 「迁移到 Documents」→ 覆盖装 lite →
+   直接启动成功（startup.tjs 来自同级 xp3）；
+   Documents/game 里**没有** 模拟器/*.apk/*.exe；
+3. 若仍冻结，`[won-hb] alive tick=N (+Δ) api=X` 判读：
+   - tick 停 + api=engine_tick(worker) ⇒ 引擎内卡死——但 UI 应仍活
+     （隔离生效的话），看 CPU 增量≈0 则 glFinish/锁，≈窗口则忙等；
+   - tick 涨 + debug 停 ⇒ Dart 死（0024 后理论上不可能，出现即新 bug）；
+   - tick 涨 + `notifyFrameAvailable 积压` 涨 ⇒ 合成器死 → 双缓冲；
+4. exitgame 干净退回；「填充：铺满」消黑边。
+5. 日志回收：`./tools/publish.sh --pull`。
 
 ---
-
 ## P1-1 文字底部被遮（降部补偿，patch 0018）
 
 机制：DroidSansFallback `ascender+descender ≈ 1.17em`，版面按

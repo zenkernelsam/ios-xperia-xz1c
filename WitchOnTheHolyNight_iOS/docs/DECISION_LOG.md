@@ -437,3 +437,43 @@ flutter analyze 0 / test 46/46 / test_scripts 79/79 / smoke 5/5；
 
 **验证**：macOS/iOS release 编译链接过；analyze 0 / test 46/46。
 **真机待验证**：见 PLAN_NEXT P0 清单的三类死因判读表。
+
+## 决策 17（patchset=0024）· 全 UI 冻结：tick 挪工作线程 + 超时锁；迁移漏拷同级 xp3
+
+**0023 真机证据**（23:0x 会话）：
+- 流畅度大幅改善，跑到 tick=8400+；`notifyFrameAvailable 耗时 326ms`
+  说明平台线程仍会被偶发拖住（fire-and-forget 已让循环不依赖回执）。
+- 但厚重场景仍整屏冻结、连 Flutter 自带按钮都点不动 —— Dart isolate
+  本身被堵死。根因：engine_tick 仍在 Dart 线程跑并持有 impl->mutex，
+  引擎内部（glFinish/Metal 提交/TJS 追帧）一旦长阻塞，Dart 每帧的
+  FFI 调用随之冻结，UI 线程同 isolate 一并饿死。
+- 迁移事故实证：旧 migrator 只递归拷 game/ 内文件（49 个松散文件），
+  而 xp3 归档在包内是 game/ 的**同级**（Runner.app 根）→ Documents
+  端一个归档都没有 → `Cannot find storage startup.tjs`；且把
+  `game/模拟器/Kirikiroid2_1.3.9.apk` 一并拷走。
+
+**改动**：
+1. engine_tick 拆两段：Dart 侧变 60ms 有界派发器；真实 tick 在专用
+   原生工作线程跑（EngineTickWorkerMain + EngineTickLocked）。
+2. impl->mutex 全量改超时 try-lock：engine_get_frame_desc /
+   read_frame_rgba / get_frame_rendered_flag / set_fill_mode /
+   set_surface_size / destroy / get_last_error —— 引擎卡住时这些
+   调用返回 BUSY/降级值而不是跟着死。flag 读超时返回 0 不刷屏。
+3. WonEglScope：MakeCurrent/ReleaseCurrent RAII —— tick 工作线程、
+   attach、surface resize 各自取用上下文、用完即还，杜绝跨线程
+   上下文归属串扰；AttachIOSurface 末尾显式 ReleaseCurrent。
+4. engine_destroy 先停工作线程（500ms join、卡死 detach 交给进程
+   退出清理）再清资源。
+5. GameMigrator：枚举 game/ 同级 .xp3 → 拷到 Documents 根（与引擎
+   AutoMountXP3 的父目录扫描布局一致）；松散文件仍进 game/；
+   排除 模拟器//*.apk//*.exe//.DS_Store/Thumbs.db/desktop.ini 并记日志。
+6. GameRootResolver：候选目录自身或父目录须存在 ≥1 个非零 xp3 才算
+   命中（残缺迁移目录不再伪装完整）；测试 fixture 补 dummy xp3。
+7. build_ipa.sh / build_app.sh：rsync 排除同上垃圾清单；
+   全量包打包前断言至少一个 xp3。
+
+**验证**：analyze 0 / test 47/47（新增同级 xp3 + 垃圾排除回归用例）/
+脚本全过 / smoke 5/5；macOS+iOS release 编译链接过；合集补丁
+0011-0024 重生成并在干净 worktree 逐字节核对。
+**真机待验证**：厚重场景 Flutter UI 全程可点；[won-hb] 若在引擎卡时
+继续报 api=engine_tick(worker) 即证明隔离成功；迁移→装 lite→启动链路。
