@@ -88,6 +88,9 @@ class EngineController extends ChangeNotifier {
   int _pendingWidth = 0;
   int _pendingHeight = 0;
   int _pendingSizeFrames = 0;
+  /// 连续「出帧尺寸 ≠ 已采纳尺寸」的 tick 数：超过 _unstableAdoptTicks 仍不
+  /// 稳定就强制采纳当前尺寸，防止引擎病态交替出尺寸时画面永久冻结。
+  int _unstableSizeTicks = 0;
   /// 上一次**真正上屏**的帧序号：用于跳过“引擎没出新帧”的空转（省下 8MB/帧）。
   int _lastRenderedSerial = -1;
   /// 是否已经把“输入坐标空间”同步给引擎。
@@ -504,8 +507,12 @@ class EngineController extends ChangeNotifier {
           //   ~128ms 一次无限循环 —— 真机日志同一尺寸“采纳并重建纹理”17 连击 /
           //   10 连击，是周期卡帧 + 花屏窗口 + CVPixelBuffer 内存颠簸的直接来源。
           const sizeStableNeeded = 8;
+          // 病态兜底：引擎若长期在不同尺寸间交替（各自都凑不满 8 连帧），
+          // 不上屏会让画面永久冻结；超时就强制采纳当前尺寸。
+          const unstableAdoptTicks = 90;
           if (desc.width != _adoptedFrameWidth ||
               desc.height != _adoptedFrameHeight) {
+            _unstableSizeTicks++;
             if (_pendingWidth == desc.width && _pendingHeight == desc.height) {
               _pendingSizeFrames++;
             } else {
@@ -513,10 +520,26 @@ class EngineController extends ChangeNotifier {
               _pendingHeight = desc.height;
               _pendingSizeFrames = 1;
             }
-            if (_pendingSizeFrames >= sizeStableNeeded) {
+            // ★ 1.0.52 修正（真机日志实证）：过渡期 pending 帧绝不上屏。
+            //   旧写法在攒满 8 帧之前会照常把过渡尺寸帧传上去并把 _frameWidth
+            //   同步过去——单指点对话时引擎短暂出 1120x672 又弹回 2096x1179
+            //   （日志 20:53:31 实测 ~265ms），显示框跟着变 → 用户看到的就是
+            //   「画面突然放大变形一下再弹回」。改为：pending 期间保持上一帧
+            //   显示（短暂定格 ~130ms），尺寸凑满 8 帧才一次切换到位。
+            if (_pendingSizeFrames < sizeStableNeeded &&
+                _unstableSizeTicks < unstableAdoptTicks) {
+              return;
+            }
+            if (_unstableSizeTicks >= unstableAdoptTicks &&
+                _pendingSizeFrames < sizeStableNeeded) {
+              DLog.w('engine', '出帧尺寸长期不稳定（$_unstableSizeTicks tick），'
+                  '强制采纳 ${desc.width}x${desc.height} 以避免画面冻结');
+            }
+            {
               DLog.i('engine', '引擎出帧尺寸稳定为 ${desc.width}x${desc.height} '
                   '（连续 $_pendingSizeFrames 帧）—— 采纳新出帧尺寸');
               _pendingSizeFrames = 0;
+              _unstableSizeTicks = 0;
               final int frameW = desc.width;
               final int frameH = desc.height;
               // ★ 关键分离（审查 H1 + 真机日志实证）：
@@ -562,6 +585,11 @@ class EngineController extends ChangeNotifier {
               DLog.i('engine', '跳过尺寸切换当帧（避免花屏闪过）');
               return;
             }
+          } else {
+            // 回到已采纳尺寸：清掉 pending，免得“B 出现几帧→回 A→B 再来”
+            // 这种交替把同一过渡尺寸分批凑满 8 帧造成误采纳。
+            _pendingSizeFrames = 0;
+            _unstableSizeTicks = 0;
           }
         }
         // 引擎没有出新帧时，不要做 8MB 的读回 + 上传。

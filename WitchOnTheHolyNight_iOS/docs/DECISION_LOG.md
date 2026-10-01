@@ -319,3 +319,42 @@ CPU 回读慢路径上一次拖慢 → past 增大 → 补跑更多 → 更拖�
 **遗留嫌疑**：`Application->Run()` 在 `impl->mutex` 内执行；若 0020 包
 仍卡死，`[won-hang]` 的 API 名 + CPU 增量会区分「锁等待」与「忙等」，
 据此决定是否把 Run() 挪出锁。
+
+---
+
+### 0021（2026-10-01 夜）：真机二报 —— iOS 零拷贝通路打通 + 变形闪回修复
+
+**新日志取证（20:53 会话，0020 包）**：
+- **无 [won-hang]**：引擎没有卡在某个 API >3s —— 不是锁死。
+- **卡死定因**：`past≈32` 稳态贯穿全程 = 每个 engine_tick 耗时 ~32ms。
+  CPU 回读每 tick 要搬 ~8MB×3（glReadPixels 同步停顿 + FFI 拷贝 +
+  MethodChannel 拷贝 + vImage BGRA 转换），60fps 目标下主线程被完全打满
+  （实测只有 ~31fps 余量），触摸/系统事件挤不进主线程 → iOS 看门狗
+  ~20s 杀进程 = 「画面冻住→闪退」。
+- **变形闪回定因**：`engine_get_frame_desc` 报的「出帧尺寸」实际是当帧
+  末尾的 `GL_VIEWPORT`——引擎内部渲染时切到过渡层（1120x672/2048x1024/
+  24x24）会让 desc 跟着变。单指点对话时引擎短暂出 1120x672 ~265ms
+  （日志 20:53:31 实测），旧代码 pending 期（<8帧）**照常上屏并把
+  _frameWidth 同步过去** → 显示框随过渡尺寸抖 = 用户看到的「突然放大」。
+
+**修复（patchset=0021）**：
+1. `krkr_egl_context.cpp`：摘掉 `AttachIOSurface` 的 `TARGET_OS_OSX` 门 ——
+   iOS ANGLE Metal 库已编译 `IOSurfaceSurfaceMtl`/`eglCreatePbufferFrom-
+   ClientBuffer`/`eglBindTexImage`（nm 实证），podspec 已链 IOSurface。
+   iOS SDK 无 umbrella header → 用 `<IOSurface/IOSurfaceRef.h>`。
+   若真机 attach 仍失败会照旧降级 CPU 回读（Dart 侧 331-367 有完整降级链）。
+2. `engine_api.cpp`：iosurface 模式下 `engine_get_frame_desc` 恒报
+   IOSurface 尺寸（不再读 viewport）→ desc 恒定 → Dart 永不换档；
+   attach 即写 `frame.width/height/stride/ready`。
+3. `engine_controller.dart`：过渡尺寸 pending 期**不上屏**（保留上一帧
+   ~130ms 定格，凑满 8 帧一次切到位）；`desc==adopted` 时复位 pending
+   （防交替分批凑满 8 帧误采纳）；新增 `_unstableSizeTicks>=90` 病态
+   兜底强制采纳（防永久冻结）。
+4. `TVPTimer.cpp`：`past` 告警阈值 8→96（稳态 32 不再每 tick 刷 warn，
+   日志 I/O 本身曾是拖慢因素之一）。
+
+**验证**：iOS release 编译链接通过；`patchset=0021` 字符串在合并库内；
+`AttachIOSurface`/`IOSurfaceLookup`/`eglCreatePbufferFromClientBuffer`
+符号齐备；flutter analyze 0 issue / test 46/46；合集补丁重新生成
+（顺带修正：旧 bundle 混入了 0005 等编号补丁的 hunk，可能造成双重应用）。
+**iOS 真机验证未做——装包后看 `帧通路=IOSURFACE 零拷贝` 日志行确认通路。**

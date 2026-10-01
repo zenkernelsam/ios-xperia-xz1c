@@ -1,36 +1,23 @@
-本补丁是 0011~0020 的**合集导出**（M4 补丁沉淀债）。
+From: WitchOnTheHolyNight iOS port
+Subject: [PATCH] iOS fixes bundle (patchsets 0011-0021)
 
-历史原因：0011~0019 期间各 Agent 直接在 _ref/KrKr2-Next 工作区上改，
-没有按惯例每改完立刻导出单补丁；到 0020 才统一沉淀。由于各改动在
-git 工作区里已经混成一个累积 diff，无法再无损拆回「一号一补丁」，
-故合并为本文件。每个 hunk 内的 `[WitchOnTheHolyNight patch NNNN]`
-注释保留了原始编号归属，读代码时以注释为准。
+合集补丁：覆盖 0011-0021 全部引擎侧改动（生成方式：在已应用
+0001-0005/0008-0009/0010 的基线树上取与当前工作区的差集，保证
+按序号应用后干净落上）。
 
-包含（按标记注释）：
-  0012 字体链/中文渲染相关（FontImpl/FreeType：CJK fallback、降部补偿）
-  0013 StorageImpl：iOS 路径/XP3 兄弟归档自动挂载修正
-  0014 SysInitImpl/SystemImpl：沙盒可写路径与 Personal/SpecialFolder
-  0015 engine_api：read_frame_rgba 删「无帧时伪造全0帧」兜底（谎报帧=花屏）
-  0016 iOS platform.mm：输入框/模态守卫（阻塞点取证与防护）
-  0017 Application.cpp / ui_stubs：Run() 与 UI 桩修正
-  0019 运行期取证：engine-runtime.log 文件 sink、patchset 哨兵、
-       ProgressAllTimer past 告警、tick 阶段标记、InputBox 守卫
-  0020 卡死修复包（本次导出时新加）：
-       - [won-hang] 看门狗线程：engine_create 启动 / destroy 停止，
-         只读 g_main_api 原子量 + 主线程 CPU 增量，不碰 impl->mutex；
-         API 相位标记推广到 send_input / get_frame_desc /
-         set_surface_size / read_frame_rgba / tick（WonApiScope RAII）
-       - engine_tick 删「读帧失败→伪造全0帧」分支（闪黑/花屏来源）
-       - TVPTimer::ProgressAllTimer 追帧加 40-cap
-         （对齐 tTVPTimerThread::Execute 的 n>40 丢弃语义，
-         断掉「拖慢→past增大→补跑更多onTimer→更拖慢」正反馈）
-       - [won-build] patchset=0020；HOME 缺失时显式告警
-  另含 Dart 侧：engine_ffi.dart readFrameRgba 复用原生缓冲
-       （原实现每帧 calloc/free ≈8MB，60fps ≈ 480MB/s 分配颠簸）
+0021 新增：
+- krkr_egl_context.cpp: AttachIOSurface 摘掉 TARGET_OS_OSX 门，
+  iOS 也走 IOSurface 零拷贝渲染（ANGLE Metal 的 IOSurfaceSurfaceMtl
+  在 iOS 上同样编译，缺的只是这道门）。iOS 无 umbrella header，
+  用 <IOSurface/IOSurfaceRef.h>。
+- engine_api.cpp: iosurface 模式下 engine_get_frame_desc 恒报
+  表面尺寸（免疫 GL_VIEWPORT 末尾层抖动 → Dart 侧不再反复换档）；
+  attach 成功即写 frame.width/height/stride/ready；patchset→0021。
+- TVPTimer.cpp: ProgressAllTimer 的 past 告警阈值 8→96
+  （CPU 回读稳态 past≈32，8 阈值每 tick 打 warn 反而加剧拖慢）。
 
-生成方式（可追溯）：worktree 打 0001~0010 → 拷入当前工作区修改文件 → git diff。
 diff --git a/bridge/engine_api/src/engine_api.cpp b/bridge/engine_api/src/engine_api.cpp
-index fc96613..90d3c15 100644
+index fc96613..f07e4e5 100644
 --- a/bridge/engine_api/src/engine_api.cpp
 +++ b/bridge/engine_api/src/engine_api.cpp
 @@ -28,14 +28,20 @@ void krkr_GetSurfaceDimensions(uint32_t*, uint32_t*);
@@ -202,15 +189,15 @@ index fc96613..90d3c15 100644
 +        attach_file_sink(tjs2_logger);
 +        attach_file_sink(plugin_logger);
 +        spdlog::flush_on(spdlog::level::trace);
-+        spdlog::info("[won-build] patchset=0020 runtime-log-file={}", wonLogPath);
++        spdlog::info("[won-build] patchset=0021 runtime-log-file={}", wonLogPath);
 +      } catch (const std::exception& e) {
-+        spdlog::warn("[won-build] patchset=0020 运行期日志文件 sink 创建失败：{}",
++        spdlog::warn("[won-build] patchset=0021 运行期日志文件 sink 创建失败：{}",
 +                     e.what());
 +      }
 +    } else {
 +      // [won 0020] HOME 缺失时文件 sink 整个不建——必须留痕，否则下次
 +      // 「日志文件不存在」会怀疑错方向。
-+      spdlog::warn("[won-build] patchset=0020 HOME 环境变量缺失，"
++      spdlog::warn("[won-build] patchset=0021 HOME 环境变量缺失，"
 +                   "engine-runtime.log 文件 sink 不可用");
 +    }
      g_startup_log_sink = std::make_shared<StartupLogSink>();
@@ -343,7 +330,27 @@ index fc96613..90d3c15 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1614,6 +1821,7 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1584,8 +1791,17 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+   }
+ 
+   FrameReadbackLayout layout;
+-  if (impl->frame.ready && impl->frame.width > 0 && impl->frame.height > 0 &&
+-      impl->frame.stride_bytes > 0) {
++  if (impl->render.iosurface_attached) {
++    // [WitchOnTheHolyNight patch 0021] IOSurface 模式下 desc 恒报表面尺寸。
++    // 回读路径的「出帧尺寸」其实是当帧末尾的 GL_VIEWPORT，引擎内部会切到
++    // 过渡层（1120x672/2048x1024/24x24…）导致 Dart 侧反复重建纹理——零拷贝
++    // 模式下 FBO 尺寸恒定，desc 也必须恒定，否则同样的抖动会传过来。
++    auto& egl = krkr::GetEngineEGLContext();
++    layout.width = egl.GetIOSurfaceWidth();
++    layout.height = egl.GetIOSurfaceHeight();
++    layout.stride_bytes = layout.width * 4u;
++  } else if (impl->frame.ready && impl->frame.width > 0 &&
++             impl->frame.height > 0 && impl->frame.stride_bytes > 0) {
+     layout.width = impl->frame.width;
+     layout.height = impl->frame.height;
+     layout.stride_bytes = impl->frame.stride_bytes;
+@@ -1614,6 +1830,7 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
                                     "out_pixels is null");
    }
  
@@ -351,7 +358,7 @@ index fc96613..90d3c15 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1642,15 +1850,19 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1642,15 +1859,19 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
      layout.height = impl->frame.height;
      layout.stride_bytes = impl->frame.stride_bytes;
    } else {
@@ -380,7 +387,7 @@ index fc96613..90d3c15 100644
    }
  
    const size_t required_size =
-@@ -1762,6 +1974,7 @@ engine_result_t engine_send_input(engine_handle_t handle,
+@@ -1762,6 +1983,7 @@ engine_result_t engine_send_input(engine_handle_t handle,
          "engine_input_event_t.struct_size is too small");
    }
  
@@ -388,6 +395,29 @@ index fc96613..90d3c15 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
+@@ -1877,6 +2099,13 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+           "failed to attach IOSurface as render target");
+     }
+     impl->render.iosurface_attached = true;
++    // [WitchOnTheHolyNight patch 0021] 把 frame 描述钉在表面尺寸：
++    // iosurface 模式 desc 供 Dart 判断显示几何，必须稳定（见
++    // engine_get_frame_desc 的 0021 注释）。
++    impl->frame.width = width;
++    impl->frame.height = height;
++    impl->frame.stride_bytes = width * 4u;
++    impl->frame.ready = true;
+     spdlog::info("engine_set_render_target_iosurface: attached id={} {}x{}",
+                  iosurface_id, width, height);
+ 
+@@ -1903,7 +2132,7 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+   return SetHandleErrorAndReturnLocked(
+       impl,
+       ENGINE_RESULT_NOT_SUPPORTED,
+-      "IOSurface render target is only supported on macOS");
++      "IOSurface render target is only supported on Apple platforms");
+ #endif
+ }
+ 
 diff --git a/bridge/flutter_engine_bridge/lib/src/ffi/engine_ffi.dart b/bridge/flutter_engine_bridge/lib/src/ffi/engine_ffi.dart
 index c97a35b..3118a47 100644
 --- a/bridge/flutter_engine_bridge/lib/src/ffi/engine_ffi.dart
@@ -491,7 +521,7 @@ index c97a35b..3118a47 100644
      return null;
    }
 diff --git a/cpp/core/base/impl/StorageImpl.cpp b/cpp/core/base/impl/StorageImpl.cpp
-index fd6d0ec..8626505 100644
+index c0a61d1..8626505 100644
 --- a/cpp/core/base/impl/StorageImpl.cpp
 +++ b/cpp/core/base/impl/StorageImpl.cpp
 @@ -326,7 +326,10 @@ static int _utf8_strcasecmp_nfc(const char *a, const char *b) {
@@ -539,8 +569,72 @@ index fd6d0ec..8626505 100644
                  ptr += prefixPath[i].length();
                  while(*ptr && *ptr == TJS_W('/'))
                      ++ptr;
-@@ -486,6 +497,9 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+@@ -484,80 +495,16 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+     name = newname;
+ }
  
+-//---------------------------------------------------------------------------
+-// [WitchOnTheHolyNight patch 0010] 大小写敏感文件系统的本地路径纠正
+-//
+-// 定位过程（用探针实测）：iOS 文件系统**区分大小写**，而 storage 名会被规范化为小写，
+-// 本地路径由 tTVPFileMedia::GetLocalName 产出 —— 归档打开 21 次全部经过它，
+-// 而 tTVPFileMedia::Open 只走 1 次、TVPGetLocalName 一次都不走，所以纠正必须放这里。
+-// 不修的话：兄弟 xp3 打不开 → AutoMountXP3 报 “Failed to open sibling archive”
+-//           → 启动报 Cannot find storage startup.tjs（真机实测）。
+-// macOS 默认大小写**不**敏感，所以这个 bug 在本机永远看不出来。
+-//
+-// 做法：**只在路径确实访问不了时**从根开始逐级用 readdir 做不区分大小写的匹配，
+-// 把真实大小写拼回来。能访问时（macOS 全部情况、iOS 的小写路径）零行为变化。
+-//---------------------------------------------------------------------------
+-#if defined(__APPLE__) || defined(__linux__)
+-static ttstr WonCaseCorrectLocalPathImpl(const ttstr &in) {
+-    std::string p = in.AsStdString();
+-    // ★ 实测踩到的坑：storage 名会带前导 “./”（探针看到的是
+-    //   in=./private/tmp/... ，而不是 /private/tmp/... ），直接判 p[0] != '/' 会
+-    //   在所有 iOS 路径上直接返回 —— 必须先把这一层去掉。
+-    if(p.size() > 1 && p[0] == '.' && p[1] == '/')
+-        p = p.substr(1); // "./private/..." → "/private/..."
+-    if(p.empty() || p[0] != '/')
+-        return in;
+-    if(access(p.c_str(), F_OK) == 0)
+-        return in; // 已能访问 —— 正常情况走这里，零开销
+-
+-    std::string out;
+-    size_t i = 1;
+-    while(i <= p.size()) {
+-        size_t j = p.find('/', i);
+-        if(j == std::string::npos)
+-            j = p.size();
+-        std::string comp = p.substr(i, j - i);
+-        if(comp.empty()) {
+-            i = j + 1;
+-            continue;
+-        }
+-        std::string cur = out + "/" + comp;
+-        if(access(cur.c_str(), F_OK) != 0) {
+-            DIR *d = opendir(out.empty() ? "/" : out.c_str());
+-            if(d) {
+-                struct dirent *e;
+-                while((e = readdir(d)) != nullptr) {
+-                    if(strcasecmp(e->d_name, comp.c_str()) == 0) {
+-                        cur = out + "/" + e->d_name;
+-                        break;
+-                    }
+-                }
+-                closedir(d);
+-            }
+-        }
+-        out = cur;
+-        i = j + 1;
+-    }
+-    if(!out.empty() && access(out.c_str(), F_OK) == 0) {
+-        spdlog::info("StorageImpl: [won] 大小写纠正 {} -> {}", p, out);
+-        return ttstr(out.c_str());
+-    }
+-    return in; // 纠正不动就保持原样，不强行失败
+-}
+-#endif
+-
  //---------------------------------------------------------------------------
  void tTVPFileMedia::GetLocalName(ttstr &name) {
 +    // 注（审查结论）：这里不需要做大小写纠正 ——
@@ -549,170 +643,39 @@ index fd6d0ec..8626505 100644
      ttstr tmp = name;
      GetLocallyAccessibleName(tmp);
      if(tmp.IsEmpty())
-@@ -1499,11 +1513,55 @@ void TVPAutoMountSiblingXP3Archives() {
- 
-     ttstr projBaseName = TVPExtractStorageName(projDir);
- 
-+    // --- [WitchOnTheHolyNight patch 0010 · 扫描层] --------------------------------
-+    // iOS/大小写敏感卷上，storage 名已被规范化为小写，用 parentStoragePath 去 opendir
-+    // 必然失败（真机日志：opendir failed for: .../documents/applications/...）
-+    // → 一个归档都找不到（探针实据：TVPOpenArchive 一次都不会被调到）
-+    //   → 启动报 Cannot find storage startup.tjs。
-+    // macOS 默认大小写**不**敏感，所以本机看不出来。
-+    //
-+    // 注意：这里只把**扫描/拼路径的基准**换成真实大小写，归档“打开”由
-+    // tTVPFileMedia::GetLocalName 里的大小写纠正层负责（两层必须同时存在，
-+    // 只上这一层会把 macOS 也弄坏 —— 已踩过）。
-+    // ---------------------------------------------------------------------------------
-+    extern ttstr TVPNativeProjectDir;
-+    bool wonHasNativeParent = false;
-+    try {
-+        if(!TVPNativeProjectDir.IsEmpty()) {
-+            ttstr nativeProjDir = TVPNativeProjectDir;
-+            tjs_int nlen = nativeProjDir.GetLen();
-+            while(nlen > 0 && (nativeProjDir[nlen - 1] == TJS_W('/') ||
-+                               nativeProjDir[nlen - 1] == TJS_W('\\')))
-+                nlen--;
-+            if(nlen > 0) {
-+                nativeProjDir = nativeProjDir.SubString(0, nlen);
-+                ttstr nativeParentPath = TVPExtractStoragePath(nativeProjDir);
-+                if(!nativeParentPath.IsEmpty() &&
-+                   nativeParentPath.AsStdString() != parentStoragePath.AsStdString()) {
-+                    DIR *wonProbe = opendir(nativeParentPath.AsStdString().c_str());
-+                    if(wonProbe) {
-+                        closedir(wonProbe);
-+                        spdlog::info("AutoMountXP3: [won] 大小写敏感文件系统：改用原始父目录 {}",
-+                                     nativeParentPath.AsStdString());
-+                        parentStoragePath = nativeParentPath;
-+                        wonHasNativeParent = true;
-+                    }
-+                }
-+            }
-+        }
-+    } catch(...) {
-+        spdlog::warn("AutoMountXP3: [won] 原始路径替换失败，继续用原值");
-+    }
-+
-     spdlog::info("AutoMountXP3: TVPProjectDir={}", TVPProjectDir.AsStdString());
-     spdlog::info("AutoMountXP3: parentStoragePath={}", parentStoragePath.AsStdString());
-     spdlog::info("AutoMountXP3: projBaseName={}", projBaseName.AsStdString());
- 
-     ttstr nativeParent = parentStoragePath;
-+    // 注意：[won] 若已换成真实大小的本地路径，就**不能**再过 TVPGetLocalName ——
-+    // 那个 API 只接受规范化（小写）的 storage 名，遇真实大小写会抛 “Not supported
-+    // media type”并直接 return，归档就全挂不上（已踩过）。
-+    if(!wonHasNativeParent) {
-     try {
-         TVPGetLocalName(nativeParent);
-     } catch(eTJSError &e) {
-@@ -1513,6 +1571,7 @@ void TVPAutoMountSiblingXP3Archives() {
-         spdlog::error("AutoMountXP3: TVPGetLocalName threw unknown exception");
-         return;
-     }
-+    }
- 
-     std::string parentPath = nativeParent.AsStdString();
-     spdlog::info("AutoMountXP3: nativeParent={}", parentPath);
-diff --git a/cpp/core/base/impl/SysInitImpl.cpp b/cpp/core/base/impl/SysInitImpl.cpp
-index 7bde22b..e27fbcb 100644
---- a/cpp/core/base/impl/SysInitImpl.cpp
-+++ b/cpp/core/base/impl/SysInitImpl.cpp
-@@ -10,6 +10,9 @@
- //---------------------------------------------------------------------------
- #include "tjsCommHead.h"
- 
-+// --- [WitchOnTheHolyNight patch 0005] 需要的声明 -------------------------------
-+extern const std::string &TVPGetInternalPreferencePath();
-+
- #include "FilePathUtil.h"
- // #include <delayimp.h>
- // #include <mmsystem.h>
-@@ -574,6 +577,19 @@ static void TVPInitProgramArgumentsAndDataPath(bool stop_after_datapath_got) {
-                 delete option;
- 
-         // set data path
-+        // --- [WitchOnTheHolyNight patch 0005] 托管模式：改用容器内**可写**目录 ------
-+        // 实测崩溃（SIGABRT，崩溃栈在 docs/OVERNIGHT_REPORT.md）：System.dataPath
-+        // 落在 App 包内（只读），游戏脚本写存档/配置时：
-+        //   tTVPLocalFileStream::~tTVPLocalFileStream — std::terminate — abort
-+        // 因为流的析构在打开/写入失败时会抛异常，而只读目录下必然失败。
-+        // 托管模式（TVPHostSuppressProcessExit=true，由 engine_api 设置）下把数据目录
-+        // 改指到容器内可写位置——复用引擎 Apple 端已有的
-+        // TVPGetInternalPreferencePath()（$HOME/Library/Application Support/krkr2/，会自建）。
-+        if(TVPHostSuppressProcessExit) {
-+            TVPNativeDataPath = ttstr(TVPGetInternalPreferencePath().c_str());
-+            if(TVPNativeDataPath.GetLastChar() != TJS_W('/'))
-+                TVPNativeDataPath += TJS_W('/');
-+        }
-         TVPDataPath = TVPNormalizeStorageName(TVPNativeDataPath);
-         TVPAddImportantLog(TVPFormatMessage(TVPInfoDataPath, TVPDataPath));
- 
-diff --git a/cpp/core/base/impl/SystemImpl.cpp b/cpp/core/base/impl/SystemImpl.cpp
-index 256c70e..13de18d 100644
---- a/cpp/core/base/impl/SystemImpl.cpp
-+++ b/cpp/core/base/impl/SystemImpl.cpp
-@@ -10,6 +10,12 @@
- //---------------------------------------------------------------------------
- #include "tjsCommHead.h"
- 
-+// --- [WitchOnTheHolyNight patch 0005] 需要的两个声明 ---------------------------
-+// 引擎没有为它们提供可用的头文件声明（TVPGetInternalPreferencePath 定义在
-+// environ/stubs/ui_stubs.cpp），这里就地声明。重复声明是合法的。
-+extern const std::string &TVPGetInternalPreferencePath();
-+extern bool TVPHostSuppressProcessExit;
-+
- // #include <shellapi.h>
- // #include <shlobj.h>
- 
-@@ -352,6 +358,15 @@ static ttstr TVPGetSpecialFolderPath(int csidl)
- // TVPGetPersonalPath
- //---------------------------------------------------------------------------
- ttstr TVPGetPersonalPath() {
-+    // [WitchOnTheHolyNight patch 0005] 托管模式：指向容器内可写目录。
-+    // 下面 #if 0 的那段是原 Windows 实现（取“我的文档”）；被禁用后函数退化为
-+    // TVPGetAppPath()（App 包内，只读）→ 写存档必失败，而流对象的析构会抛异常
-+    // 导致 std::terminate/SIGABRT（实测）。
-+    if(TVPHostSuppressProcessExit) {
-+        ttstr base(TVPGetInternalPreferencePath().c_str());
-+        if(base.GetLastChar() != TJS_W('/')) base += TJS_W('/');
-+        return base;
-+    }
- #if 0
-     // Retrieve personal directory;
-     // This usually refers "My Documents".
-@@ -377,6 +392,12 @@ ttstr TVPGetPersonalPath() {
- // TVPGetAppDataPath
- //---------------------------------------------------------------------------
- ttstr TVPGetAppDataPath() {
-+    // [WitchOnTheHolyNight patch 0005] 同 TVPGetPersonalPath：托管模式下必须可写。
-+    if(TVPHostSuppressProcessExit) {
-+        ttstr base(TVPGetInternalPreferencePath().c_str());
-+        if(base.GetLastChar() != TJS_W('/')) base += TJS_W('/');
-+        return base;
-+    }
- #if 0
-     // Retrieve application data directory;
-     // If this is not exist, returns application exe path.
-diff --git a/cpp/core/environ/Application.cpp b/cpp/core/environ/Application.cpp
-index c911908..68c1d2a 100644
---- a/cpp/core/environ/Application.cpp
-+++ b/cpp/core/environ/Application.cpp
-@@ -506,6 +506,15 @@ void tTVPApplication::BringToFront() {
+         TVPThrowExceptionMessage(TVPCannotGetLocalName, name);
+     name = tmp;
+-#if defined(__APPLE__) || defined(__linux__)
+-    // [won patch 0010] 见上方注释：这里是从 storage 名变成**本地路径**的真正收口，
+-    // 归档/字体/存档等所有本地文件访问一起受益（探针实测 21/21 都经过这里）。
+-    name = WonCaseCorrectLocalPathImpl(name);
+-#endif
  }
- #endif
- void tTVPApplication::ShowException(const ttstr &e) {
-+    // [WitchOnTheHolyNight patch 0003] 先把异常文本写进日志。
-+    // 原因：托管模式下弹框那条路会与宿主主线程死锁（实测 sample 栈可见），
-+    // 于是异常内容既不在对话框里（没显示出来）、也不在日志里（本来就不打印）——
-+    // 而它才是“启动为什么失败”的唯一答案。
-+    {
-+        tTJSNarrowStringHolder wonMsg(e.c_str());
-+        spdlog::error("[won-exception] 启动/运行异常：{}",
-+                      wonMsg.operator const char *());
-+    }
-     TVPShowSimpleMessageBox(e, TVPGetErrorDialogTitle());
-     TVPSystemUninit();
-     TVPExitApplication(0);
+ //---------------------------------------------------------------------------
+ 
+@@ -723,22 +670,16 @@ static tTVPArchive *(*ArchiveCreators[])(
+ // TVPOpenArchive
+ //---------------------------------------------------------------------------
+ tTVPArchive *TVPOpenArchive(const ttstr &name, bool normalizeFileName) {
+-    // [won probe] 归档打开入口探针：看 name 是什么、流是否建得起来、哪个 creator 成功。
+-    // （用于定位 iOS 大小写敏感卷上 “Failed to open sibling archive” 卡在哪一步）
+     tTJSBinaryStream *st = TVPCreateStream(name);
+-    spdlog::info("[won-probe] TVPOpenArchive name={} stream={}", name.AsStdString(),
+-                 st ? "ok" : "NULL");
+     if(!st)
+         return nullptr;
+     for(auto creator : ArchiveCreators) {
+         tTVPArchive *archive = creator(name, st, normalizeFileName);
+-        spdlog::info("[won-probe] TVPOpenArchive creator result={}", archive ? "hit" : "miss");
+         if(archive)
+             return archive;
+         st->SetPosition(0);
+     }
+     delete st;
+-    spdlog::warn("[won-probe] TVPOpenArchive 所有 creator 都未接受该流");
+     return nullptr;
+ }
+ 
 diff --git a/cpp/core/environ/apple/ios/platform.mm b/cpp/core/environ/apple/ios/platform.mm
 index 60e8519..d147f53 100644
 --- a/cpp/core/environ/apple/ios/platform.mm
@@ -764,42 +727,6 @@ index 60e8519..d147f53 100644
      __block int selectedIndex = -1;
      __block NSString *inputText = nil;
      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-diff --git a/cpp/core/environ/apple/macos/platform.mm b/cpp/core/environ/apple/macos/platform.mm
-index b2718fa..150469c 100644
---- a/cpp/core/environ/apple/macos/platform.mm
-+++ b/cpp/core/environ/apple/macos/platform.mm
-@@ -360,6 +360,31 @@ tjs_int TVPGetSystemFreeMemory() {
- 
- int TVPShowSimpleMessageBox(const ttstr &text, const ttstr &caption,
-                             const std::vector<ttstr> &vecButtons) {
-+    // ---------------------------------------------------------------------
-+    // [WitchOnTheHolyNight patch 0003] 托管模式下不打模态框
-+    //
-+    // 实测病因（sample 抓到的阻塞栈）：
-+    //   StartApplication → ShowException → TVPShowSimpleMessageBox
-+    //     → dispatch_sync(main_queue) → __DISPATCH_WAIT_FOR_QUEUE__ → __ulock_wait
-+    // 即：引擎在 **worker 线程**里启动失败要弹框，而弹框要同步等主队列；
-+    // 宿主（Flutter）占着主线程 → 两边互等，启动永久卡死（CPU 0%，日志不再增长）。
-+    //
-+    // 危害：不仅卡死，而且**异常文本也随之丢掉** —— 对话框没显示出来，
-+    // 日志里也没有，真正的病因（启动异常）就彻底看不见了。
-+    //
-+    // 所以托管模式（TVPHostSuppressProcessExit=true，由 engine_api 设置）下：
-+    // 只记日志、直接返回默认按钮，绝不阻塞。引擎自带的独立 App 不受影响
-+    // （那里主跑自己的 NSApplication 循环，弹框是正常行为）。
-+    // ---------------------------------------------------------------------
-+    if (TVPHostSuppressProcessExit) {
-+        tTJSNarrowStringHolder wonText(text.c_str());
-+        tTJSNarrowStringHolder wonCaption(caption.c_str());
-+        spdlog::error("[won-modal] (hosted, 已改为只记录不弹框) {}",
-+                      wonCaption.operator const char *());
-+        spdlog::error("[won-modal] {}", wonText.operator const char *());
-+        return 0;
-+    }
-+
-     // 确保在主线程执行UI操作
-     if (![NSThread isMainThread]) {
-         __block int result = -1;
 diff --git a/cpp/core/environ/stubs/ui_stubs.cpp b/cpp/core/environ/stubs/ui_stubs.cpp
 index 4341de5..8d174ba 100644
 --- a/cpp/core/environ/stubs/ui_stubs.cpp
@@ -837,7 +764,7 @@ index 4341de5..8d174ba 100644
              s_appHomeDirs.push_back(std::filesystem::current_path().string());
          }
 diff --git a/cpp/core/utils/win32/TVPTimer.cpp b/cpp/core/utils/win32/TVPTimer.cpp
-index 24c632e..5d2a59c 100644
+index 24c632e..704d8d5 100644
 --- a/cpp/core/utils/win32/TVPTimer.cpp
 +++ b/cpp/core/utils/win32/TVPTimer.cpp
 @@ -2,6 +2,8 @@
@@ -849,7 +776,7 @@ index 24c632e..5d2a59c 100644
  
  struct tTVPTimerImpl {
      tTVPTimerImpl *Prev = nullptr, *Next = nullptr;
-@@ -109,6 +111,26 @@ void tTVPTimerImpl::FireNext() {
+@@ -109,6 +111,29 @@ void tTVPTimerImpl::FireNext() {
  void TVPTimer::ProgressAllTimer() {
      uint32_t curTick = TVPGetRoughTickCount32();
      int past = curTick - _timer_idx._idx;
@@ -857,7 +784,10 @@ index 24c632e..5d2a59c 100644
 +    // 且**没有上限保护**（tTVPTimerThread 有 n>40 丢弃，这里没有）。一旦某帧被
 +    // 拖慢，past 会正反馈放大（16→50→3000…），表现就是“日志戛然而止、
 +    // CPU 100%、UI 全死但 BGM 还在”。这里把 past 打出来，一次就能定因。
-+    if(past > 8) {
++    // [WitchOnTheHolyNight patch 0021] 阈值 8→96：CPU 回读时代 tick 稳态
++    // 就是 ~32ms（past≈32），8 的阈值每 tick 打一条 warn，日志 I/O 本身
++    // 又加剧拖慢。96 ≈ 6 帧积压，超过才算真追帧事件。
++    if(past > 96) {
 +        spdlog::warn("[won-trace] ProgressAllTimer past={}", past);
 +    }
 +    // [WitchOnTheHolyNight patch 0020] 追帧上限：对齐 tTVPTimerThread::Execute
@@ -877,7 +807,7 @@ index 24c632e..5d2a59c 100644
          _timer_v1[_timer_idx._idx_v1].FireNext();
          ++_timer_idx._idx;
 diff --git a/cpp/core/visual/FontImpl.cpp b/cpp/core/visual/FontImpl.cpp
-index b5a1e85..eef9245 100644
+index b3a09b0..eef9245 100644
 --- a/cpp/core/visual/FontImpl.cpp
 +++ b/cpp/core/visual/FontImpl.cpp
 @@ -200,6 +200,31 @@ void TVPInitFontNames() {
@@ -912,52 +842,6 @@ index b5a1e85..eef9245 100644
          if(TVPEnumFontsProc(TVPGetAppPath() + "default.ttf"))
              break;
          if(TVPEnumFontsProc(TVPGetAppPath() + "default.ttc"))
-@@ -379,6 +404,45 @@ void TVPInitFontNames() {
-         }
-     }
- 
-+    // ---------------------------------------------------------------------
-+    // [WitchOnTheHolyNight patch 0001] 字体链路的可观测性
-+    //
-+    // 位置刻意放在最后：前面 app/fonts/*.ttf 那段也可能再注册字体，
-+    // 放在这里报的才是**最终状态**，与下面 TVPDefaultFontName.IsEmpty() 的判断同一时刻。
-+    //
-+    // 背景（本工程实测）：本作中文不靠 .tft 出字 —— 那 30 个 .tft 是原版日文字形集
-+    // （30 个文件字形数完全一致 = 2870，中文样本里的 为/这/孩 全部缺失），而是靠宿主机
-+    // 提供的 CJK TrueType：我们把 <game>/Kirikiroid2Preference.xml 的 default_font
-+    // 指向 font/DroidSansFallback.ttf。但引擎走 storage 路径枚举字体时**一条日志都不打**
-+    // （只有 POSIX 直读那条分支才打 "loaded system font:"），于是「枚举到了哪个字体、
-+    // 默认字体名解析成了什么」无从判断，真机上就只能看方框猜。
-+    //
-+    // 判读方式（两个坑已写在这里，避免明早误判）：
-+    //   1) **只看 `default font name =`**：是 Droid Sans Fallback 才说明我们的配置生效；
-+    //      若是 Hiragino/PingFang 系，才是真的没生效。
-+    //   2) count 用 TVPFontNames.GetCount()（真实计数）。**不要**改成
-+    //      TVPGetAllFontList() 的 size() —— 它的循环以 GetLast() 作哨兵，会漏掉最后一个
-+    //      元素，而默认字体恰好就是被漏掉的那个，成功时它会打印 0（误导性极强）。
-+    //   3) 若整段 [won-font] 都不在日志里：先别怀疑字体配置 —— 引擎的 spdlog 只在启动
-+    //      窗口内（g_runtime_startup_active）才进可读队列，窗口外的输出会被丢弃。
-+    //      此时看「首帧」是否出现，再另行确认。
-+    //
-+    // 该补丁纯诊断：不改任何行为，只把已有状态打出来。
-+    // ---------------------------------------------------------------------
-+    {
-+        spdlog::info("[won-font] enumerated font count = {}",
-+                     static_cast<int>(TVPFontNames.GetCount()));
-+        std::vector<ttstr> wonAllFonts;
-+        TVPGetAllFontList(wonAllFonts);
-+        for(size_t wonI = 0; wonI < wonAllFonts.size() && wonI < 8; ++wonI) {
-+            spdlog::info("[won-font] enumerated[{}] = {}",
-+                         static_cast<int>(wonI),
-+                         wonAllFonts[wonI].AsStdString());
-+        }
-+        spdlog::info("[won-font] default font name = {}",
-+                     TVPDefaultFontName.AsStdString());
-+    }
-+
-     if(TVPDefaultFontName.IsEmpty()) {
-         TVPShowSimpleMessageBox(
-             ("Could not found any font.\nPlease ensure that at "
 diff --git a/cpp/core/visual/FreeType.cpp b/cpp/core/visual/FreeType.cpp
 index 495b076..28bed5b 100644
 --- a/cpp/core/visual/FreeType.cpp
@@ -989,117 +873,72 @@ index 495b076..28bed5b 100644
      /*
      FT_Render_Glyph でレンダリングしないと以下の各値は取得できない
      tjs_int t = baseline - FTFace->glyph->bitmap_top;
-diff --git a/cpp/plugins/CMakeLists.txt b/cpp/plugins/CMakeLists.txt
-index b6183e0..74fec0d 100644
---- a/cpp/plugins/CMakeLists.txt
-+++ b/cpp/plugins/CMakeLists.txt
-@@ -28,7 +28,8 @@ target_sources(${PROJECT_NAME} PUBLIC
-     layerExRaster.cpp
-     layerExAreaAverage.cpp
-     layerExLongExposure.cpp
--    krkrlive2d.cpp
-+    # krkrlive2d.cpp 刻意不在此处列出：它依赖专有 Live2D Cubism SDK，
-+    # 只有 SDK 完整时才在下面条件性加入（见 [WitchOnTheHolyNight patch 0002]）。
-     krkrgles.cpp
-     drawDeviceD2DCompat.cpp
-     wfBasicEffectCompat.cpp
-@@ -72,6 +73,27 @@ file(GLOB_RECURSE CUBISM_FW_SOURCES
- # Exclude non-OpenGL renderers (already removed from tree, but safety net)
- list(FILTER CUBISM_FW_SOURCES EXCLUDE REGEX ".*/D3D9/.*|.*/D3D11/.*|.*/Vulkan/.*|.*/Metal/.*|.*/Cocos2d/.*")
+diff --git a/cpp/core/visual/ogl/krkr_egl_context.cpp b/cpp/core/visual/ogl/krkr_egl_context.cpp
+index b3f8d4c..8924632 100644
+--- a/cpp/core/visual/ogl/krkr_egl_context.cpp
++++ b/cpp/core/visual/ogl/krkr_egl_context.cpp
+@@ -12,13 +12,20 @@
  
-+# --- [WitchOnTheHolyNight patch 0002] -------------------------------------------------
-+# Live2D Cubism 是**专有 SDK**：仓库里只带了一个头文件
-+# （cubism/Core/include/Live2DCubismCore.h），Framework 源码与 Core 静态库
-+# 都需要自行放入。缺 SDK 时原 CMakeLists 会直接
-+#   add_library(CubismFramework STATIC <空列表>)
-+# 于是在 **generate 阶段**报 “No SOURCES given to target: CubismFramework”，
-+# 整个工程配置失败 —— 实测就卡在这里。
-+#
-+# 本作（魔法使之夜）**不使用 Live2D**，所以缺 SDK 时应优雅跳过，
-+# 而不是让构建硬失败。
-+# ---------------------------------------------------------------------------------
-+if(CUBISM_FW_SOURCES AND EXISTS ${CUBISM_CORE_DIR}/include/Live2DCubismCore.h)
-+    set(WON_CUBISM_AVAILABLE ON)
-+    message(STATUS "[won] Live2D Cubism SDK 完整 —— 启用 CubismFramework 与 krkrlive2d 插件")
-+else()
-+    set(WON_CUBISM_AVAILABLE OFF)
-+    message(STATUS "[won] Live2D Cubism SDK 不完整（缺 Framework 源码或 Core 库）"
-+                   " —— 跳过 CubismFramework 与 krkrlive2d 插件（本作不使用 Live2D）")
-+endif()
-+
-+if(WON_CUBISM_AVAILABLE)
- add_library(CubismFramework STATIC ${CUBISM_FW_SOURCES})
- target_include_directories(CubismFramework PUBLIC
-     ${CUBISM_FW_DIR}
-@@ -115,12 +137,23 @@ endif()
+ #if defined(__APPLE__)
+ #include <TargetConditionals.h>
++// [WitchOnTheHolyNight patch 0021] IOSurface 头/扩展在 iOS 同样可用：
++// ANGLE Metal 后端的 IOSurfaceSurfaceMtl 不区分 macOS/iOS，
++// IOSurfaceLookup 自 iOS 11 起是公开 API，podspec 已链 IOSurface.framework。
++// 注意：iOS SDK 没有 umbrella header <IOSurface/IOSurface.h>（那是 macOS 独有），
++// iOS 只能引 <IOSurface/IOSurfaceRef.h>。
+ #if TARGET_OS_OSX
+ #include <IOSurface/IOSurface.h>
++#else
++#include <IOSurface/IOSurfaceRef.h>
++#endif
+ #include <EGL/eglext.h>
+ #include <EGL/eglext_angle.h>
+ #include <GLES2/gl2ext.h>
+ #include <GLES2/gl2ext_angle.h>
+-#endif // TARGET_OS_OSX
+ #endif // __APPLE__
  
- target_link_libraries(CubismFramework PUBLIC ${CUBISM_CORE_LIB})
+ #if defined(__ANDROID__)
+@@ -311,12 +318,17 @@ void EGLContextManager::DestroySurface() {
+ }
  
-+# SDK 可用时用真实现；不可用时用空实现补上被引用的两个符号
-+# （TVPRegisterKrkrLive2DPluginAnchor / g_live2dRenderTarget）。
-+# 实测：只跳过 krkrlive2d.cpp 会在链接 engine_api 时报
-+#   Undefined symbols: "_TVPRegisterKrkrLive2DPluginAnchor", "_g_live2dRenderTarget"
-+    target_sources(${PROJECT_NAME} PUBLIC krkrlive2d.cpp)
-+else()
-+    target_sources(${PROJECT_NAME} PUBLIC krkrlive2d_stub.cpp)
-+endif()   # WON_CUBISM_AVAILABLE
-+
-+if(WON_CUBISM_AVAILABLE)
- target_include_directories(${PROJECT_NAME} PUBLIC
-     ${CUBISM_FW_DIR}
-     ${CUBISM_CORE_DIR}/include
- )
- target_compile_definitions(${PROJECT_NAME} PUBLIC CSM_TARGET_ANGLE_ES2)
- target_link_libraries(${PROJECT_NAME} PUBLIC CubismFramework)
-+endif()   # WON_CUBISM_AVAILABLE
+ // ---------------------------------------------------------------------------
+-// IOSurface FBO attachment (macOS zero-copy rendering)
++// IOSurface FBO attachment (Apple zero-copy rendering — macOS + iOS)
+ // ---------------------------------------------------------------------------
  
- target_include_directories(${PROJECT_NAME} PUBLIC ${KRKR2PLUGIN_PATH} ${KRKR2PLUGIN_PATH}/simplebinder})
- target_link_libraries(${PROJECT_NAME} PUBLIC krkr2core)
-diff --git a/cpp/plugins/fstat/main.cpp b/cpp/plugins/fstat/main.cpp
-index c3882d3..a614400 100644
---- a/cpp/plugins/fstat/main.cpp
-+++ b/cpp/plugins/fstat/main.cpp
-@@ -659,7 +659,24 @@ public:
-         }
-         dir = TVPNormalizeStorageName(dir);
-         TVPGetLocalName(dir);
--        const bool r = fs::create_directories(dir.AsNarrowStdString());
-+        // --- [WitchOnTheHolyNight patch 0004] 建不出目录不该是致命的 ---------
-+        // 实测：本作 storages.tjs 会尝试创建 System.dataPath + "patches/"，而托管运行
-+        // （App 包内只读 / 沙箱受限）下 fs::create_directories 直接抛
-+        //   filesystem error: in create_directories: Operation not permitted
-+        // 异常冒到 KAG 启动流程 → 整个游戏启动中止（日志里只能看到
-+        //   @line(82) storages.tjs / runtime requested termination during startup）。
-+        // 而该目录（放 *.xp3 补丁）是**可选**的：脚本自己就写着
-+        //   if(!Storages.isExistentDirectory(patchdir)) Storages.createDirectory(patchdir);
-+        // 所以这里把异常转成“失败返回值 + 日志”，行为与原本的 !r 分支一致。
-+        bool r = false;
-+        try {
-+            r = fs::create_directories(dir.AsNarrowStdString());
-+        } catch(const std::exception &e) {
-+            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectory 失败（已忽略）：")) + dir +
-+                      TJS_W(" —— ") + ttstr(e.what()));
-+        } catch(...) {
-+            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectory 未知异常（已忽略）：")) + dir);
-+        }
-         if(!r) {
-             TVPAddLog(ttstr(TJS_W("createDirectory : ")) + dir +
-                       TJS_W(" failed."));
-@@ -678,7 +695,16 @@ public:
-                 "'/' must be specified at the end of given directory name."));
-         }
-         TVPGetLocalName(dir);
--        const bool r = fs::create_directories(dir.AsNarrowStdString());
-+        // 同 createDirectory：[WitchOnTheHolyNight patch 0004] 不因建目录失败而中止
-+        bool r = false;
-+        try {
-+            r = fs::create_directories(dir.AsNarrowStdString());
-+        } catch(const std::exception &e) {
-+            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectoryNoNormalize 失败（已忽略）：")) + dir +
-+                      TJS_W(" —— ") + ttstr(e.what()));
-+        } catch(...) {
-+            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectoryNoNormalize 未知异常（已忽略）：")) + dir);
-+        }
-         if(!r) {
-             TVPAddLog(ttstr(TJS_W("createDirectory : ")) + dir +
-                       TJS_W(" failed."));
+ bool EGLContextManager::AttachIOSurface(uint32_t iosurface_id,
+                                          uint32_t width, uint32_t height) {
+-#if defined(__APPLE__) && TARGET_OS_OSX
++    // [WitchOnTheHolyNight patch 0021] 放开 TARGET_OS_OSX 门：
++    // iOS 真机日志证明 CPU 回读把主线程打满（past≈32 稳态 → watchdog 杀进程），
++    // 而 iOS ANGLE Metal 库实际已编译 IOSurfaceSurfaceMtl + eglCreatePbuffer-
++    // FromClientBuffer，缺的只是这道编译门。ANGLE 在 iOS 上 EGLDrawingBuffer-
++    // TextureTarget 恒为 EGL_TEXTURE_2D，eglBindTexImage 语义一致。
++#if defined(__APPLE__)
+     if (context_ == EGL_NO_CONTEXT) {
+         spdlog::error("AttachIOSurface: EGL context not initialized");
+         return false;
+@@ -342,8 +354,11 @@ bool EGLContextManager::AttachIOSurface(uint32_t iosurface_id,
+     eglGetConfigAttrib(display_, config_, EGL_BIND_TO_TEXTURE_TARGET_ANGLE,
+                        &textureTarget);
+     if (textureTarget == 0) {
+-        // Fallback: try EGL_TEXTURE_RECTANGLE_ANGLE (common on macOS Metal)
+-        textureTarget = EGL_TEXTURE_RECTANGLE_ANGLE;
++        // Fallback: Metal backend returns EGL_TEXTURE_2D on all platforms
++        // (rectangle textures don't work in the SPIR-V Metal backend),
++        // but keep the rectangle fallback for non-Metal macOS paths.
++        textureTarget = TARGET_OS_OSX ? EGL_TEXTURE_RECTANGLE_ANGLE
++                                      : EGL_TEXTURE_2D;
+     }
+     spdlog::info("AttachIOSurface: EGL_BIND_TO_TEXTURE_TARGET_ANGLE = 0x{:x}",
+                  textureTarget);
+@@ -446,7 +461,7 @@ bool EGLContextManager::AttachIOSurface(uint32_t iosurface_id,
+     (void)height;
+     spdlog::error("AttachIOSurface: not supported on this platform");
+     return false;
+-#endif // __APPLE__ && TARGET_OS_OSX
++#endif // __APPLE__
+ }
+ 
+ void EGLContextManager::DetachIOSurface() {
