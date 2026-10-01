@@ -1,4 +1,4 @@
-## 当前状态（2026-10-02 深夜，patchset=0024 编译验证通过、出包中）
+## 当前状态（2026-10-02 深夜，patchset=0025 已出包待真机验证）
 
 - **0023 包真机结果**：流畅度显著改善、跑到 tick=8400+ ✅；
   但**厚重场景整屏冻结、连 Flutter 设置钮都点不动**——Dart isolate
@@ -7,6 +7,14 @@
 - **0023 迁移事故**：旧 migrator 只拷 game/ 内 49 个松散文件，
   xp3 归档（同级散放）全漏 → 覆盖装 lite 后 `startup.tjs` 缺失；
   `game/模拟器/Kirikiroid2_1.3.9.apk` 垃圾还被拷走。
+- **0024 真机结果**：隔离生效但**全界面极度卡顿**——glFinish 在
+  ANGLE/Metal 上把命令队列排到 ~2.4s/tick（won-hb 每 5s 只 +2），
+  且派发器 cv_done 60ms 等待在同步 FFI 里堵死 Dart isolate（~13Hz）。
+- **0025 改动**（卡顿修复）：
+  ① glFinish→glFlush 回退（两处）——GPU 排空等待是负优化；
+  ② engine_tick 派发改纯 fire-and-forget，返回上一帧 last_result——
+    Dart isolate 永不被 FFI 内等待阻塞，UI 全程流畅；
+  ③ 追帧超限日志限流（稳态 past≈65 每 tick 刷 warn 的 I/O 去掉）。
 - **0024 改动**（结构修复 + 迁移修复）：
   ① engine_tick 挪**独立原生工作线程**，Dart 侧变 60ms 有界派发器；
   ② impl->mutex 全量改**超时 try-lock**（get_frame_desc/read_frame/
@@ -33,7 +41,7 @@
 
 ---
 
-## P0 ⛔ 出 0024 真机包 + 验证（当前最高优先）
+## P0 ⛔ 0025 真机验证（当前最高优先）
 
 ```bash
 ./tools/build_engine.sh ios release && bash ./tools/chain_ios.sh
