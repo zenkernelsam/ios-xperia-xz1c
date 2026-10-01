@@ -3087,3 +3087,22 @@ the default kill=shutdown_write: their protocol-level EOF IS the flow-end
 signal and wakes the sibling member read. Poll-only wrappers
 (shareable=false: fragment/tls/xhttp*/xtls/mux…) have no sibling pump to
 wake. Full debug suite: 1571/1571 pass, no flakes.
+
+## A134 — 7/7 sing-box interop cells (incl. TUIC), a9efbb71
+
+The pending TUIC cell now passes (0.28s). Two protocol details the cell
+forced us to document, both true to the binary: `setupQuicConnection`
+defaults ALPN to `h3` when `server.alpn` is unset — sing-box's tuic
+inbound wants `tuic`, so the test configures `alpn="tuic"` like a real
+deployment would (client side), and the peer's TLS block advertises
+`["tuic"]`. Without a server-side ALPN list quic-go rejects every offer
+with `no_application_protocol`.
+
+`sing_box_node` readiness moved from TCP-probe to the child's
+`server started`/`listening` stderr line — the only signal that works
+for UDP-only inbounds — plus `try_wait` early-exit detection and a 10s
+deadline.
+
+Cells green vs sing-box 1.14.1: vless tcp+ws, vmess tcp+ws, trojan tls,
+hysteria2, tuic. Known limitation stands: juicity has no sing-box
+inbound in this version (peer refused `unknown inbound type: juicity`).

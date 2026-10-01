@@ -1186,4 +1186,32 @@ mod tests {
             }
         }
     }
+
+    /// AnyTLS over TLS against sing-box's own inbound — the sha256
+    /// password frame, padding scheme, and session protocol checked by
+    /// code we did not write.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn anytls_exchanges_with_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_echo, echo_origin, sing_box_node};
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"anytls","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-anytls"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let s = crate::backend::Server {
+            kind: "AnyTLS".into(),
+            host: "127.0.0.1".into(),
+            port,
+            password: "shadowcore-anytls".into(),
+            sni: "pkcs12-test".into(),
+            allow_insecure: true,
+            ..Default::default()
+        };
+        let backend = new(&s).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box anytls node");
+        assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "anytls/sing-box");
+        let _ = node_proc.kill();
+    }
 }

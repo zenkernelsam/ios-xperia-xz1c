@@ -3012,4 +3012,26 @@ mod tests {
             }
         }
     }
+
+    /// AEAD against sing-box's own shadowsocks inbound — salt, HKDF
+    /// subkey, chunked AEAD records, and the target header all checked
+    /// by code we did not write.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn ss_exchanges_with_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_echo, echo_origin, sing_box_node};
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"shadowsocks","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"method":"aes-256-gcm","password":"shadowcore-ss"}"#,
+        );
+        let mut s = node("127.0.0.1", port);
+        s.password = "shadowcore-ss".into();
+        s.method = "aes-256-gcm".into();
+        let backend = new(&s).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box shadowsocks node");
+        assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "shadowsocks/sing-box");
+        let _ = node_proc.kill();
+    }
 }

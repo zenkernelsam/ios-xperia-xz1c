@@ -1948,4 +1948,29 @@ mod tests {
         assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "hysteria2/sing-box");
         let _ = node_proc.kill();
     }
+
+    /// Hysteria v1 over QUIC against sing-box's own hysteria inbound —
+    /// the 0x03 hello carries the raw `password` bytes; sing-box compares
+    /// them against `auth_str`. ALPN `hysteria` is the v1 wire name.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn hysteria1_exchanges_with_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_echo, echo_origin, sing_box_node};
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"hysteria","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"up_mbps":100,"down_mbps":100,"users":[{"name":"t","auth_str":"shadowcore-hy1"}],"tls":{"enabled":true,"alpn":["hysteria"],"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let mut s = srv("Hysteria");
+        s.port = port;
+        s.password = "shadowcore-hy1".into();
+        s.sni = "pkcs12-test".into();
+        s.alpn = "hysteria".into();
+        s.allow_insecure = true;
+        let backend = new(&s).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box hysteria node");
+        assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "hysteria1/sing-box");
+        let _ = node_proc.kill();
+    }
 }
