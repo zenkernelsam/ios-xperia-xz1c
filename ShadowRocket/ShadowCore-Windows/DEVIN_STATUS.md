@@ -3106,3 +3106,66 @@ deadline.
 Cells green vs sing-box 1.14.1: vless tcp+ws, vmess tcp+ws, trojan tls,
 hysteria2, tuic. Known limitation stands: juicity has no sing-box
 inbound in this version (peer refused `unknown inbound type: juicity`).
+
+## A135 — 17/17 sing-box interop cells incl. UDP legs, e21e9355
+
+Deterministic loopback cells against sing-box 1.14.1, all passing at
+default test parallelism (3.13s serialized):
+
+TCP exchanges: vless tcp/ws/grpc, vmess tcp/ws/h2/grpc, trojan tls,
+hysteria v1+v2, tuic v5, anytls, shadowsocks aes-256-gcm.
+Datagrams: hysteria2 QUIC-DATAGRAM, anytls UoT-v2, trojan
+UDP-associate, native ss-udp.
+
+Protocol details the cells pinned down (all faithful to the binary):
+- `setupQuicConnection` ALPN defaults to `h3`; tuic/hysteria1 need the
+  deployment's `alpn=` configured (sing-box wants "tuic"/"hysteria").
+- h2 obfs authority defaults to `www.example.com` (binary's own
+  obfsHost-empty fallback); sing-box's http transport host check must
+  match it.
+- grpc `service_name:svc` ↔ our `path:"svc"` → `/svc/Tun`, same shape.
+- hysteria1 hello carries raw `password` bytes ↔ sing-box `auth_str`.
+
+Harness hardening along the way: NodeProc drop-kills the child so a
+panicking cell can't orphan sing-box with inherited pipe handles (the
+thing that used to wedge the pipeline reader), and a process-wide lock
+serializes cells — 17 concurrent sing-box instances + QUIC handshakes
+stampeded loopback.
+
+Not covered by sing-box peers (recorded, not failures): juicity
+(unknown inbound), snell (every version rejected), shadowtls (needs a
+real TLS handshake detour chain). The xhttp3 `live_stream_one_single_stream`
+one-off failure under full-suite load is a deadline flake — passes 6/6
+isolated and the module is 21/21.
+
+## A136 — hy2 UDP flake root-caused: SETTINGS_H3_DATAGRAM misadvertisement
+
+The intermittent `closed by peer: 51` / `Application error 0x33 (local)`
+on the hysteria2 UDP cell was a real protocol bug, not a peer race:
+0x33 = http3 ErrCodeDatagramError in sagernet/quic-go
+v0.61.0-sing-box-mod.7. Advertising SETTINGS_H3_DATAGRAM (0x33) makes
+sing-box's h3.Server spawn its RFC 9297 quarter-stream-id demuxer,
+which races the hysteria2 service's own `loopMessages` for every QUIC
+DATAGRAM. When the demuxer won, our raw hy2 frame parsed as garbage →
+conn close 0x33; a valid-but-unmapped quarter id silently ate the
+datagram instead (the deadline-miss second failure shape). ~25% of
+sessions flaked; retry-with-fresh-session did not help because the
+second session raced the same demuxer.
+
+Binary check: every decompiled `setupHTTP3` site (DLWHysteriaSession
+0x10019d4ec, DLWHTTP3Session, DLWXHTTP3Socket, DLWDoqSocket) writes
+only `qpack_max_dtable_capacity=4096` + `qpack_blocked_streams=100`
+over `nghttp3_settings_default_versioned` — the binary never sets
+h3_datagram anywhere, matching the official hy2 client which likewise
+advertises QUIC transport datagrams but not the H3-level setting.
+
+Fix 85d64f60: `h3::settings_payload` drops the setting entirely —
+identical bytes to the binary. Masque keeps its RFC 9297
+quarter-stream-id datagram format (that is the wire shape, independent
+of the setting). Verified: 10/10 serial + 8/8 parallel 20-cell rounds
+clean (was ~25% per-run before). Harness: NodeProc now holds the
+stderr receiver so the reader thread keeps logging post-startup lines
+(the channel used to die with the local rx drop — every old sb-*.log
+silently stopped at "sing-box started").
+
+Full suite post-reboot: 1571/1571, 181 ignored, zero flakes.
