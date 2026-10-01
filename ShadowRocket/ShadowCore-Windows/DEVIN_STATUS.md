@@ -2649,3 +2649,21 @@ A127 follow-up 6 — llhttp error latch & the wedge split
   pendingData is NOT flushed on the raw arm. `cargo test inbound::`
   61/61 (exit 0); full `cargo test` 1521 pass, same 2 flaky udp/tls
   timers pass solo; rustfmt clean.
+
+A127 follow-up 7 — per-chunk gating, setType reset, split heads
+  (`pipeline_forward`, `core/src/inbound/mod.rs`; decomp -4 arm tail +
+  LABEL_21/LABEL_41): the gate is evaluated per ARRIVING CHUNK, not per
+  head. Ungated chunks take `parseLocalData` verbatim — mid-head bytes
+  included — so lines now forward raw as they land, with `open_ungated`
+  tracking only the head boundary. A head whose front already left raw
+  and whose tail arrives gated hits `setType:1`'s parser RESET: a
+  header-line tail is a fresh-parse INVALID_METHOD → the latch wedges;
+  the blank head-end is lenient-skipped into pendingData and prepends
+  the NEXT consulted head (`pending` restored for that path, flushing
+  ahead of the head at `lookupWithPendingData:`). Regressions:
+  `a_head_split_across_the_response_boundary_wedges_on_its_tail` and
+  `a_blank_tail_pends_and_the_next_head_consults` — the latter also
+  proves the stray-CRLF completes the raw half at the origin. All prior
+  pipeline tests still green. `cargo test inbound::` 63/63 (exit 0);
+  full `cargo test` 1524 pass, one h2mux timing flake (passes solo);
+  rustfmt clean.

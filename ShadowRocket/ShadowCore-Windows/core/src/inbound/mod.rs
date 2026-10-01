@@ -932,24 +932,29 @@ fn pipeline_forward(
             let _ = forward_body(&mut conn, None, first_body);
         }
     }
-    // The `pendingData` analog: an incomplete head's early bytes. Our
-    // `head` buffer already plays that role (bytes accumulate across
-    // reads until `\r\n\r\n`), so the only other producer is the parser-
-    // error path — and llhttp's `error` field LATCHES
-    // (`llhttp__internal_execute` returns a set error before reading more
-    // input): once a gated parse fails, every later chunk fails
-    // instantly, lands in `appendPendingData`, and is never forwarded —
-    // the connection wedges while staying open. `wedged` drains that
-    // tail into `void` since it observably goes nowhere.
+    // `pendingData` — bytes the gated parser consumed without completing
+    // a message (`setPendingData:` / `appendPendingData:`). A leading
+    // blank line is lenient-skipped into it; it flushes ahead of the
+    // next consulted head. A parse ERROR is different: llhttp's `error`
+    // field LATCHES (`llhttp__internal_execute` returns a set error
+    // before reading more input), so once a gated parse fails every
+    // later chunk fails instantly into `appendPendingData` and nothing
+    // is ever forwarded — the connection wedges open. `wedged` drains
+    // that tail into `void`, which observably goes nowhere.
+    let mut pending: Vec<u8> = Vec::new();
     let mut void: Vec<u8> = Vec::new();
     let mut wedged = false;
     'heads: loop {
-        // Read one request head; EOF ends the connection. On the gated
-        // arm a first line that isn't request-shaped is a parser error —
-        // it wedges the stream; on the raw arm the same chunk still takes
-        // `parseLocalData` verbatim, because parseData's side-effect
-        // failure does not gate the forward.
         let mut head = Vec::new();
+        // The `-4` arm's gate is evaluated per arriving chunk, and on the
+        // UNGATED arm every chunk takes `parseLocalData` raw — mid-head
+        // bytes included. `open_ungated` tracks that boundary: a head
+        // whose early lines already left raw. If the gate opens while
+        // such a head is still in flight, its tail hits a parser RESET
+        // by `setType:1` — a header line alone is a fresh-parse error
+        // (wedge), while the blank head-end is lenient-skipped into
+        // pendingData and the next head consults normally.
+        let mut open_ungated = false;
         loop {
             match conn.read_line_bounded(64 * 1024) {
                 Ok(line) if line.is_empty() => return Ok(()),
@@ -958,8 +963,11 @@ fn pipeline_forward(
                         void.extend_from_slice(&line);
                         continue;
                     }
-                    if head.is_empty() && !request_line_shaped(&line) {
-                        if responded.load(std::sync::atomic::Ordering::Relaxed) <= last_seen {
+                    let blank = line == b"\r\n" || line == b"\n";
+                    let gated = responded.load(std::sync::atomic::Ordering::Relaxed) > last_seen;
+                    if open_ungated {
+                        open_ungated = !blank;
+                        if !gated {
                             match remote.as_mut() {
                                 Some(r) => {
                                     if r.write_all(&line).is_err() || r.flush().is_err() {
@@ -968,67 +976,76 @@ fn pipeline_forward(
                                 }
                                 None => {}
                             }
+                            if blank {
+                                continue 'heads;
+                            }
+                            continue;
+                        }
+                        if blank {
+                            pending.extend_from_slice(&line);
                         } else {
                             void.extend_from_slice(&line);
                             wedged = true;
                         }
+                        continue 'heads;
+                    }
+                    if !gated {
+                        // Ungated arm — `parseLocalData` verbatim: parseData
+                        // ran only for side-effects, so the bytes forward
+                        // raw whether or not they parse.
+                        match remote.as_mut() {
+                            Some(r) => {
+                                if r.write_all(&line).is_err() || r.flush().is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            None => {}
+                        }
+                        open_ungated = !blank;
                         continue;
                     }
-                    // A header line without a colon is llhttp's
-                    // INVALID_HEADER_TOKEN — same error split as the
-                    // first line.
-                    if !head.is_empty() && line != b"\r\n" && line != b"\n" && !line.contains(&b':')
-                    {
-                        head.extend_from_slice(&line);
-                        if responded.load(std::sync::atomic::Ordering::Relaxed) <= last_seen {
-                            match remote.as_mut() {
-                                Some(r) => {
-                                    if r.write_all(&head).is_err() || r.flush().is_err() {
-                                        return Ok(());
-                                    }
-                                }
-                                None => {}
-                            }
-                        } else {
-                            void.extend_from_slice(&head);
-                            wedged = true;
+                    // Gated accumulation — a fresh head.
+                    if head.is_empty() {
+                        if blank {
+                            // llhttp's lenient preamble skip — consumed,
+                            // buffered, no error.
+                            pending.extend_from_slice(&line);
+                            continue;
                         }
+                        if !request_line_shaped(&line) {
+                            void.extend_from_slice(&line);
+                            wedged = true;
+                            continue 'heads;
+                        }
+                    } else if !blank && !line.contains(&b':') {
+                        // INVALID_HEADER_TOKEN — a header line carries a
+                        // colon or the parser errors out.
+                        void.extend_from_slice(&head);
+                        void.extend_from_slice(&line);
+                        wedged = true;
                         continue 'heads;
                     }
                     head.extend_from_slice(&line);
-                    // Over-cap accumulation can never complete a head —
-                    // the same error/wedge-vs-raw split applies.
                     if head.len() > 64 * 1024 {
-                        if responded.load(std::sync::atomic::Ordering::Relaxed) <= last_seen {
-                            match remote.as_mut() {
-                                Some(r) => {
-                                    if r.write_all(&head).is_err() || r.flush().is_err() {
-                                        return Ok(());
-                                    }
-                                }
-                                None => {}
-                            }
-                        } else {
-                            void.extend_from_slice(&head);
-                            wedged = true;
-                        }
+                        void.extend_from_slice(&head);
+                        wedged = true;
                         continue 'heads;
                     }
-                    if line == b"\r\n" || line == b"\n" {
+                    if blank {
                         break;
                     }
                 }
                 // A byte run with no `\n` in 64KiB can never complete a
-                // head — the same parse-error split: wedged on the gated
-                // arm, raw-forwarded on the raw arm, and a partial head
-                // in flight goes with it either way.
+                // head — the same split: raw on the ungated arm, wedge
+                // on the gated arm (and a mid-head tail wedges too).
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                     head.extend_from_slice(&conn.take_buffered());
                     if wedged {
                         void.extend_from_slice(&head);
                         continue 'heads;
                     }
-                    if responded.load(std::sync::atomic::Ordering::Relaxed) <= last_seen {
+                    let gated = responded.load(std::sync::atomic::Ordering::Relaxed) > last_seen;
+                    if !gated {
                         match remote.as_mut() {
                             Some(r) => {
                                 if r.write_all(&head).is_err() || r.flush().is_err() {
@@ -1040,6 +1057,7 @@ fn pipeline_forward(
                     } else {
                         void.extend_from_slice(&head);
                         wedged = true;
+                        open_ungated = false;
                     }
                     continue 'heads;
                 }
@@ -1061,31 +1079,6 @@ fn pipeline_forward(
         };
         let frame = body_frame(&head);
         let mut req = Request::http_forward(target, head, meta);
-        // `socket:didReadData`'s `-4` arm re-parses a pipelined head only
-        // when `flags & (0x40 | 8 | 0x1800)` all hold — 0x40 is set by
-        // remote bytes arriving since the last consulted head and cleared
-        // by `updateRequestInfo`. A head that beat the response goes to
-        // `parseLocalData`: head and body pass verbatim, no re-consult,
-        // no rewrite — and `lastResult`/`lastHost` are NOT re-seeded.
-        if responded.load(std::sync::atomic::Ordering::Relaxed) <= last_seen {
-            // With a live backend the block passes through verbatim; a
-            // closed backend (`backendCloseSocket` on a rejected rebind)
-            // leaves `writeRemoteWithData:` on nil — the bytes drop and
-            // the read loop continues.
-            match remote.as_mut() {
-                Some(r) => {
-                    if r.write_all(&req.head).is_err() || r.flush().is_err() {
-                        return Ok(());
-                    }
-                    forward_body(&mut conn, Some(r), frame)?;
-                    let _ = r.flush();
-                }
-                None => {
-                    let _ = forward_body(&mut conn, None, frame);
-                }
-            }
-            continue 'heads;
-        }
         // Consulted arm — `updateRequestInfo` latches the current
         // remote-observed mark before this head's compare runs.
         last_seen = responded.load(std::sync::atomic::Ordering::Relaxed);
@@ -1286,12 +1279,18 @@ fn pipeline_forward(
                 &responded,
             );
         }
-        // The head rides to the remote exactly as received — the binary's
-        // `pendingData` at this point only ever held earlier chunks of
-        // this same head, which our `head` buffer already contains whole.
+        // `lookupWithPendingData:` — pendingData (lenient preamble and
+        // gated-incomplete bytes) flushes ahead of the consulted head.
         let sent_head = match remote.as_mut() {
-            Some(r) => r.write_all(&req.head).is_ok() && r.flush().is_ok(),
-            None => false,
+            Some(r) => {
+                let pending_ok = pending.is_empty() || r.write_all(&pending).is_ok();
+                pending.clear();
+                pending_ok && r.write_all(&req.head).is_ok() && r.flush().is_ok()
+            }
+            None => {
+                pending.clear();
+                false
+            }
         };
         if !sent_head {
             return Ok(());
@@ -5110,6 +5109,94 @@ mod tests {
             rep.is_empty(),
             "wedged — open but silent: {}",
             String::from_utf8_lossy(&rep)
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A head SPLIT across the response boundary: its first line leaves
+    /// raw on the ungated arm, then res-0 raises `flags & 0x40` — and the
+    /// gated `-4` arm runs `setType:1` first, so the arriving tail feeds
+    /// a RESET llhttp. A header line alone is INVALID_METHOD → the
+    /// parser latches and the pipeline wedges; the remote keeps only
+    /// the head's raw half.
+    #[test]
+    fn a_head_split_across_the_response_boundary_wedges_on_its_tail() {
+        let (origin, got) = canned_origin(2);
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(
+            origin,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
+        let consult = consult("FINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        // The next head's first line races res-0 — sent before it is
+        // observed, so it leaves raw.
+        c.write_all(b"GET http://o.test/b HTTP/1.1\r\n").unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
+        assert!(String::from_utf8_lossy(&rep).contains("res-0"));
+        // Now gated: the tail hits a reset parser — "Host:" alone is not
+        // a request line.
+        c.write_all(b"Host: o.test\r\n\r\n").unwrap();
+        let _first = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            got.recv_timeout(Duration::from_secs(2)).is_err(),
+            "the reset parser errors on the tail — no second message"
+        );
+        let rep = read_for(&mut c, 1200);
+        assert!(rep.is_empty(), "wedged: {}", String::from_utf8_lossy(&rep));
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// Same split, but the gated tail is the blank head-end: llhttp
+    /// lenient-skips leading CRLFs, so the `\r\n` lands in pendingData
+    /// with no error — and the NEXT head consults, its forward carrying
+    /// the stray blank ahead of it (the origin sees req-b's head
+    /// completed by exactly that byte pair).
+    #[test]
+    fn a_blank_tail_pends_and_the_next_head_consults() {
+        let (origin, got) = canned_origin(3);
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(
+            origin,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
+        let consult = consult("FINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        // req-b's lines leave raw — everything but its terminating CRLF.
+        c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
+        assert!(String::from_utf8_lossy(&rep).contains("res-0"));
+        // Gated now: the blank tail is lenient preamble — pendingData.
+        c.write_all(b"\r\n").unwrap();
+        // The next head consults and forwards pending + head — the stray
+        // CRLF completes req-b at the origin.
+        c.write_all(b"GET http://o.test/c HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 2);
+        let rep = String::from_utf8_lossy(&rep);
+        assert!(rep.contains("res-1"), "req-b completed: {rep}");
+        assert!(rep.contains("res-2"), "req-c consulted: {rep}");
+        let _first = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            second.starts_with("GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n"),
+            "the raw half plus the pended CRLF: {second}"
+        );
+        let third = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            third.starts_with("GET http://o.test/c HTTP/1.1\r\n"),
+            "the consulted head: {third}"
         );
         drop(c);
         h.join().unwrap().unwrap();
