@@ -94,9 +94,10 @@ pub fn marshal(
     if status == STATUS_NEW {
         out.push(network);
         if loopback {
-            // The binary's self-connect marker — `16777343` and `2130771968`
-            // laid down little-endian, verbatim.
-            out.extend_from_slice(&[0x01, 0x00, 0x00, 0x7F, 0xFF, 0xFF, 0x00]);
+            // The binary's self-connect marker — `2130771968`
+            // (0x7F010000) and `16777343` (0x0100007F) overlapping at
+            // byte 3, laid down little-endian: port 0 + IPv4 127.0.0.1.
+            out.extend_from_slice(&[0x00, 0x00, 0x01, 0x7F, 0x00, 0x00, 0x01]);
         } else {
             let mlen = meta_len_of(payload).min(payload.len());
             out.extend_from_slice(&payload[..mlen]);
@@ -927,6 +928,19 @@ mod tests {
         assert_eq!(u16::from_be_bytes([f[0], f[1]]), 4 + 1 + 7);
         assert_eq!(f[5], 0);
         assert_eq!(f.len(), 6 + 1 + 7);
+    }
+
+    /// The loopback New frame substitutes the endpoint metadata with the
+    /// binary's self-connect marker — `v18[0] = 0x7F010000` and
+    /// `*(dword*)(v18+3) = 0x0100007F` overlapping at byte 3, little-endian:
+    /// port 0, atype IPv4, `127.0.0.1`.
+    #[test]
+    fn new_frame_loopback_addr_marker() {
+        let f = marshal(9, STATUS_NEW, NET_TCP, b"", false, true);
+        assert_eq!(
+            &f[..],
+            &[0, 12, 0, 9, 1, 0, 1, 0, 0, 1, 0x7F, 0, 0, 1][..]
+        );
     }
 
     /// Keep and End frames: `metaLen = 4`, option reflects data presence.
