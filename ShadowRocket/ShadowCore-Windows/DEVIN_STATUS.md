@@ -2539,3 +2539,12 @@ re-dial, pipelined map-local answer, and reject-drain-continue.
 the only failure is the unrelated flaky
 `tls::tests::shutdown_write_queues_close_notify_once_and_fins_after_the_drain`
 (passes solo).
+
+A127 follow-up — the map-local/mock first-request arm no longer drops
+the connection: after `requestDraining` it enters the pipeline loop
+with no remote and dials only when a later head routes forward
+(`pipeline_forward` takes `Option<remote>`; a first body is forwarded
+or swallowed by framing). `drain_request_body` is gone — `forward_body`
+covers drain/stream/buffer via `BodyFrame` (Content-Length or chunked).
+Test: `a_first_request_mock_keeps_the_connection_for_a_pipelined_forward`.
+`cargo test inbound::` 55/55.

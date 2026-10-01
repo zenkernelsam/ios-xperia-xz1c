@@ -656,26 +656,6 @@ fn read_request_body(conn: &mut Conn, head: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(body)
 }
 
-/// `requestDraining` — the mock arm swallows the rest of the request: the
-/// queued bytes plus however much of the `Content-Length` body is still
-/// in flight. A chunked/absent body ends the drain immediately (the
-/// message parser's completion is the binary's line, `Content-Length` is
-/// the one we can read off the head).
-fn drain_request_body(conn: &mut Conn, head: &[u8]) {
-    let cl = head_header_value(head, "Content-Length")
-        .and_then(|v| String::from_utf8_lossy(v).trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut left = cl;
-    let mut sink = [0u8; 4096];
-    while left > 0 {
-        let n = left.min(sink.len());
-        match conn.read(&mut sink[..n]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => left -= n,
-        }
-    }
-}
-
 /// How the request body is framed after its head — the parser contract
 /// `isRequestCompleted` reduces to: chunked wins over Content-Length
 /// (RFC 9112 order), a declared length bounds, else no body.
@@ -706,7 +686,7 @@ fn body_frame(head: &[u8]) -> BodyFrame {
 /// One body fragment onward — streamed to `remote`, or buffered into
 /// `sink` when the caller is collecting the body for a rewrite.
 fn fwd_fragment(
-    remote: &mut Option<&mut dyn Stream>,
+    remote: &mut Option<&mut Box<dyn Stream>>,
     sink: &mut Vec<u8>,
     b: &[u8],
 ) -> std::io::Result<()> {
@@ -725,7 +705,7 @@ fn fwd_fragment(
 /// bytes when `remote` is None (the buffered-rewrite/drain path).
 fn forward_body(
     conn: &mut Conn,
-    remote: Option<&mut dyn Stream>,
+    remote: Option<&mut Box<dyn Stream>>,
     frame: BodyFrame,
 ) -> std::io::Result<Vec<u8>> {
     let mut remote = remote;
@@ -783,13 +763,13 @@ fn forward_body(
 /// `relaySocketDidClose:`'s client half — a pump copying remote bytes to
 /// the client; on remote EOF the client gets the FIN (the binary closes
 /// the stream) and on client-write failure the remote's write side is
-/// shut so the request loop's next write fails fast.
+/// shut so the request loop's next write fails fast. Both ends arrive
+/// already duplicated so the pump borrows nothing.
 fn spawn_response_pump(
-    remote: &mut Box<dyn Stream>,
+    mut rd: Box<dyn Stream>,
     mut client: Box<dyn Stream>,
-) -> Option<std::thread::JoinHandle<()>> {
-    let mut rd = remote.dup().ok()?;
-    Some(std::thread::spawn(move || {
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
         loop {
             match rd.read(&mut buf) {
@@ -806,7 +786,16 @@ fn spawn_response_pump(
                 Err(_) => break,
             }
         }
-    }))
+    })
+}
+
+/// Spawn the remote→client pump for the current dial, when both stream
+/// halves duplicate cleanly.
+fn spawn_pump(
+    rd: Option<Box<dyn Stream>>,
+    client: Option<Box<dyn Stream>>,
+) -> Option<std::thread::JoinHandle<()>> {
+    Some(spawn_response_pump(rd?, client?))
 }
 
 /// `parsePipelineRequestWithData:` — a forwarded connection keeps the
@@ -818,7 +807,7 @@ fn spawn_response_pump(
 /// direction is a raw pump per dial generation.
 fn pipeline_forward(
     mut conn: Conn,
-    mut remote: Box<dyn Stream>,
+    remote: Option<Box<dyn Stream>>,
     consult: Arc<Consult>,
     mut carrier: Arc<dyn Backend>,
     mut current: String,
@@ -830,11 +819,20 @@ fn pipeline_forward(
             "client stream cannot be duplicated",
         ));
     };
-    let mut _pump = spawn_response_pump(&mut remote, conn.dup()?);
+    let mut remote = remote;
+    let mut _pump = spawn_pump(remote.as_ref().and_then(|r| r.dup().ok()), conn.dup().ok());
     // The first request's un-buffered body is still ahead of the next
-    // head on `conn` — stream it to the remote first.
-    forward_body(&mut conn, Some(&mut *remote), first_body)?;
-    let _ = remote.flush();
+    // head on `conn` — stream it to the remote (or swallow it when a
+    // mock answered before any dial existed).
+    match remote.as_mut() {
+        Some(r) => {
+            forward_body(&mut conn, Some(r), first_body)?;
+            let _ = r.flush();
+        }
+        None => {
+            let _ = forward_body(&mut conn, None, first_body);
+        }
+    }
     loop {
         // Read one request head; EOF/malformed ends the connection.
         let mut head = Vec::new();
@@ -953,9 +951,10 @@ fn pipeline_forward(
                 head_set_header(&mut req.head, "Content-Length", Some(cl.as_bytes()), false);
             }
         }
-        // `lastHost != host || lastPort != port` → backendCloseSocket and a
-        // fresh dial; otherwise the live remote carries the request.
-        if authority != current {
+        // `lastHost != host || lastPort != port` (or no remote yet — a
+        // mock answered first) → backendCloseSocket and a fresh dial;
+        // otherwise the live remote carries the request.
+        if remote.is_none() || authority != current {
             let next = match carrier.dial(&req.target) {
                 Ok(r) => r,
                 Err(_) => {
@@ -966,21 +965,29 @@ fn pipeline_forward(
                 }
             };
             drop(remote);
-            remote = next;
+            remote = Some(next);
             current = authority;
-            _pump = spawn_response_pump(&mut remote, conn.dup()?);
+            _pump = spawn_pump(remote.as_ref().and_then(|r| r.dup().ok()), conn.dup().ok());
         }
-        if remote.write_all(&req.head).is_err() || remote.flush().is_err() {
+        let sent_head = match remote.as_mut() {
+            Some(r) => r.write_all(&req.head).is_ok() && r.flush().is_ok(),
+            None => false,
+        };
+        if !sent_head {
             return Ok(());
         }
         match buffered {
             Some(b) => {
-                if remote.write_all(&b).is_err() || remote.flush().is_err() {
+                let sent = match remote.as_mut() {
+                    Some(r) => r.write_all(&b).is_ok() && r.flush().is_ok(),
+                    None => false,
+                };
+                if !sent {
                     return Ok(());
                 }
             }
             None => {
-                forward_body(&mut conn, Some(&mut *remote), frame)?;
+                forward_body(&mut conn, remote.as_mut(), frame)?;
             }
         }
     }
@@ -1267,13 +1274,27 @@ fn handle(
                 {
                     // `requestDraining = !isRequestCompleted` — a body we
                     // did not buffer is still in flight and gets
-                    // swallowed; the connection drops on return (the
-                    // original keeps keep-alive — a documented residual).
+                    // swallowed — then the parser keeps serving this
+                    // connection: the pipeline loop runs with no remote
+                    // and dials only when a later head routes forward.
                     let _ = conn.write_all(&m.response_bytes());
-                    if body.is_none() {
-                        drain_request_body(&mut conn, &req.head);
+                    let pending = match body.is_none() {
+                        true => body_frame(&req.head),
+                        false => BodyFrame::None,
+                    };
+                    let _ = conn.clear_timeouts();
+                    if let Some(e) = &entry {
+                        e.stamp();
+                        e.state.store(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    return Ok(());
+                    return pipeline_forward(
+                        conn,
+                        None,
+                        Arc::clone(consult),
+                        carrier,
+                        String::new(),
+                        pending,
+                    );
                 }
                 if let Some(b) = body {
                     // `sendHTTPRewriteRequest` re-emits the message — the
@@ -1436,7 +1457,7 @@ fn handle(
                 e.stamp();
                 e.state.store(1, std::sync::atomic::Ordering::Relaxed);
             }
-            return pipeline_forward(conn, remote, consult, carrier, authority, first_body);
+            return pipeline_forward(conn, Some(remote), consult, carrier, authority, first_body);
         }
     }
     let client: Box<dyn Stream> = match &entry {
@@ -4237,6 +4258,45 @@ mod tests {
         );
     }
 
+    /// The map-local arm keeps the connection after answering —
+    /// `requestDraining` swallows the declared body and the HTTP parser
+    /// runs on: the next head routes forward and dials for real.
+    #[test]
+    fn a_first_request_mock_keeps_the_connection_for_a_pipelined_forward() {
+        let (origin, got) = canned_origin(1);
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult(
+            "[Map Local]\nmock\\.test data=local!\nFINAL,DIRECT\n",
+            None,
+            Some(direct),
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"POST http://mock.test/x HTTP/1.1\r\nHost: mock.test\r\nContent-Length: 3\r\n\r\nabc\
+              GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n",
+        )
+        .unwrap();
+        let rep = read_until_all(&mut c, &[b"local!", b"res-0"]);
+        let text = String::from_utf8_lossy(&rep);
+        assert!(text.contains("http/1.1 200 OK\r\n"), "{text}");
+        assert!(
+            got.recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .contains("o.test/a"),
+            "the pipelined forward request reached the origin"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["o.test:80".to_string()],
+            "the second request dialled after the mock"
+        );
+    }
     /// A REJECT mid-pipeline answers `reject200Data`'s empty 200 (the
     /// unnamed value-decode arm a DOMAIN rule takes), drains the declared
     /// body, and the connection keeps serving — the third request still
