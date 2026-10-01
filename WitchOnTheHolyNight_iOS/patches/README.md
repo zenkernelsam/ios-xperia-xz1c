@@ -42,15 +42,18 @@ git 仓库，补丁绝不能混放，否则 `fetch_engine.sh` 会在引擎树上
   ./tools/fetch_engine.sh     # 会自动应用，并打印「已应用/跳过」
   ```
 
-## 编号缺口说明（0011~0020 是合集）
+## 编号缺口说明（0011~0023 是合集）
 
-`0011-ios-fixes-bundle-0011-0020.patch` 是补丁 0011~0020 的**合集导出**：
+`0011-ios-fixes-bundle-0011-0023.patch` 是补丁 0011~0023 的**合集导出**：
 历任 Agent 在 `_ref` 工作区手改而没即时导出，到 0020 才统一沉淀，
 工作区累积 diff 已无法无损拆回「一号一补丁」。每个 hunk 内的
-`[WitchOnTheHolyNight patch NNNN]` 注释保留了原始编号归属，读代码以注释为准。
-合集内容清单见该补丁的文件头注释。
+`[WitchOnTheHolyNight patch NNNN]` / `[0023]` 注释保留了原始编号归属，
+读代码以注释为准。合集内容清单见该补丁的文件头注释。
 
-后续新补丁从 **0021** 起编号，回到「一号一补丁、改完即导出」。
+生成方式（可复现）：`git worktree` 建基线 = HEAD + 应用 0001~0010 并提交，
+把工作区全部变更文件拷贝进基线，`git diff --cached` 即合集。
+
+后续新补丁从 **0024** 起编号，回到「一号一补丁、改完即导出」。
 
 ## vcpkg 侧补丁
 
@@ -68,4 +71,4 @@ vcpkg 的 `scripts/vcpkg-tools.json` cmake 版本修正**不是补丁**——由
 | 编号 | 目的 | 状态 |
 |---|---|---|
 | 0001 | **注册 CJK 字体**：启动早期把 `font/DroidSansFallback.ttf` 注册进字体系统（等价 `System.addFont`），否则中文整屏方框（依据见 `docs/P0_PROBE_REPORT.md` §6.2） | ✅ 已在 0011 合集内 |
-| 0002 | 评估项：为 iOS 补 `engine_set_render_target_iosurface`（当前仅 macOS 实现），把帧通路从 CPU 回读换成零拷贝 | 待评估（依据是面板记录的降级原因） |
+| 0002 | 为 iOS 补 `engine_set_render_target_iosurface`（零拷贝帧通路） | ✅ 0021/0022 落地，真机已跑通（attach id=403）；0023 修首转场冻结 |

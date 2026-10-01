@@ -93,6 +93,9 @@ class EngineController extends ChangeNotifier {
   int _unstableSizeTicks = 0;
   /// 上一次**真正上屏**的帧序号：用于跳过“引擎没出新帧”的空转（省下 8MB/帧）。
   int _lastRenderedSerial = -1;
+  // [0023] fire-and-forget 上屏：已发出未回执的 textureFrameAvailable 数。
+  // 若平台线程被合成器/GPU 拖死，这里会持续上涨并在日志里留痕。
+  int _pendingNotifies = 0;
   /// 是否已经把“输入坐标空间”同步给引擎。
   ///
   /// ★ 只能做一次（真机实测教训）：游戏自己会改分辨率，若每帧都“跟随出帧尺寸
@@ -406,7 +409,15 @@ class EngineController extends ChangeNotifier {
   void _startFrameWatchdog({bool forceReport = false}) {
     _frameWatchdog?.cancel();
     _frameWatchdog = Timer(frameWatchdogTimeout, () {
-      if (_firstFrameLogged && !forceReport) return;
+      // [patch 0023] 首帧之后 watchdog 也要报：运行中「帧停摆」就是冻结判据。
+      // 区分法：本日志若持续静默 + runtime 日志 [won-hb] 的 tick 还在涨
+      // ⇒ Dart isolate 死了（平台线程 MethodChannel 卡死所致）；
+      // tick 也停 ⇒ 引擎侧停 → 再看 [won-hang]。
+      if (_firstFrameLogged && !forceReport) {
+        DLog.e('engine', '运行中 ${frameWatchdogTimeout.inSeconds}s 无新帧上屏 '
+            '（tick=$_tickCount 通路=${_framePath.name}）—— 画面冻结判据触发');
+        return;
+      }
       DLog.e('engine', '自看门狗武装起 ${frameWatchdogTimeout.inSeconds} 秒内没有新帧 '
           '（tick=$_tickCount 通路=${_framePath.name}）—— '
           '若是刚启动/正在加载资源，这属于正常；若长时间如此则是黑屏/没在渲染，'
@@ -480,11 +491,42 @@ class EngineController extends ChangeNotifier {
   Future<void> _presentFrame(int session) async {
     switch (_framePath) {
       case FramePath.iosurface:
+        // [patch 0023] 上屏链两个 await 都计时：notifyFrameAvailable 走
+        // MethodChannel → 平台线程 → textureFrameAvailable；平台线程若被
+        // 合成器拖死，这里会永远不返回 → _tickInFlight 卡死 = 真机实证过的
+        // 「画面冻结+BGM还在响」模式。>300ms 即留痕。
+        var t0 = DateTime.now();
         final hasNewFrame = await _bridge.engineGetFrameRenderedFlag();
         if (session != _session) return;
         if (hasNewFrame && _textureId != null) {
-          await _bridge.notifyFrameAvailable(textureId: _textureId!);
-          _noteFirstFrame('notifyFrameAvailable');
+          // [0023] fire-and-forget：textureFrameAvailable 语义上只是
+          // 「给纹理打了个脏标记」，回执只是送达确认。旧代码每帧 await 它，
+          // 平台线程一旦被合成器/GPU 拖死，_tickInFlight 永久为真 → 整个
+          // tick 循环假死（真机实证的「画面冻结+BGM还在响」）。改为发出即走，
+          // 回执只用于测耗时/积压告警；积压 >60 说明送达链已堵。
+          t0 = DateTime.now();
+          _pendingNotifies++;
+          if (_pendingNotifies == 60 || _pendingNotifies % 300 == 0) {
+            DLog.w('engine', 'notifyFrameAvailable 积压=$_pendingNotifies '
+                '（tick=$_tickCount）—— 平台线程不回执，上屏链已堵');
+          }
+          unawaited(_bridge
+              .notifyFrameAvailable(textureId: _textureId!)
+              .then((_) {
+            _pendingNotifies--;
+            final ms = DateTime.now().difference(t0).inMilliseconds;
+            if (ms > 300) {
+              DLog.w('engine', 'notifyFrameAvailable 耗时 ${ms}ms '
+                  '（tick=$_tickCount）—— 平台线程被拖住');
+            }
+            // 回执到达才算这一帧真的交出去了：在这里重武装看门狗，
+            // 连回执都不来时 5s 内 debug 日志会留下「无新帧」。
+            _noteFirstFrame('notifyFrameAvailable');
+            _startFrameWatchdog();
+          }).catchError((Object e) {
+            _pendingNotifies--;
+            DLog.w('engine', 'notifyFrameAvailable 回执异常: $e');
+          }));
         }
       case FramePath.cpuReadback:
         final desc = await _bridge.engineGetFrameDesc();
@@ -640,6 +682,7 @@ class EngineController extends ChangeNotifier {
           notifyListeners();
         }
         _noteFirstFrame('updateTextureRgba');
+        _startFrameWatchdog();   // [0023] 同 iosurface 路：上屏即重武装
         _lastRenderedSerial = desc.frameSerial;
         // 导出帧：首帧 + 之后每隔 ~5 秒各一张。
         // 为什么要间隔：实测只导前 3 帧会得到 3 张**全白** —— 启动后 2 秒内

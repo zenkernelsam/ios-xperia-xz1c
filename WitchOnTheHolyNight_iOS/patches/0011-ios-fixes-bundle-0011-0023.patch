@@ -1,38 +1,11 @@
-From: WitchOnTheHolyNight iOS port
-Subject: [PATCH] iOS fixes bundle (patchsets 0011-0022)
-
-合集补丁：覆盖 0011-0022 全部引擎侧改动（生成方式：在已应用
-0001-0005/0008-0009/0010 的基线树上取与当前工作区的差集，保证
-按序号应用后干净落上）。
-
-0021 新增：
-- krkr_egl_context.cpp: AttachIOSurface 摘掉 TARGET_OS_OSX 门，
-  iOS 也走 IOSurface 零拷贝渲染（ANGLE Metal 的 IOSurfaceSurfaceMtl
-  在 iOS 上同样编译，缺的只是这道门）。iOS 无 umbrella header，
-  用 <IOSurface/IOSurfaceRef.h>。
-- engine_api.cpp: iosurface 模式 engine_get_frame_desc 报表面尺寸。
-- engine_controller.dart（在 app 仓，不在本补丁）: 过渡尺寸 pending
-  不上屏 + 90tick 兜底。
-- TVPTimer.cpp: past 告警阈值 8→96。
-
-0022 新增：
-- krkr_egl_context.cpp: AttachIOSurface 补 MakeCurrent——
-  EGL current 是线程私有的，attach 跑在 Dart 线程而上下文是
-  启动 worker 建的，不 current 则全部 GL 调用落空
-  （真机实证 FBO status=0x0 → 零拷贝 attach 失败降级）。
-- engine_api.h/cpp + ffi 链：新增 engine_set_fill_mode/get_fill_mode
-  （0=信箱 1=铺满裁顶 2=拉伸），仅零拷贝通路生效。
-- ui_stubs.cpp: iWindowLayer::SetFullScreenMode 落地为 cover 铺满
-  + UpdateDrawBuffer cover/stretch 视口（负偏移让 GPU 裁剪）。
-- TVPWindow.h: SetFullScreenMode/GetFullScreenMode 改 virtual
-  （原来非虚内联空桩，游戏侧全屏按钮永远打不到实现）。
-- TVPScreen.cpp: 报真实表面尺寸（游戏「适应显示器」的依据）。
-- WindowImpl.cpp: TVPEnumerateAllDisplayModes 单表面平台返回
-  当前表面模式（否则游戏全屏候选为空）。
-- FlutterEngineBridgePlugin.swift: deinit 不再对已死 registrar
-  unregisterTexture（真机 SIGSEGV：deinit+_Block_release+Flutter 层）。
-- engine_api.cpp: patchset=0022。
-
+## iOS 移植补丁合集（0011-0023）
+##
+## 生成方式：KrKr2-Next HEAD + patches/0001-0010 作基线，与工作区逐文件取差集。
+## 覆盖：frame_serial/尺寸稳定、won-hang 看门狗+won-hb 心跳+WonApiScope、
+## IOSurface 零拷贝（Attach MakeCurrent + glFinish + fill-mode cover/stretch）、
+## 全屏/真实屏幕尺寸、exitgame 终止处理、deinit 安全、readFrameRgba 复用缓冲、
+## ProgressAllTimer 40-cap、字体降部补偿、XP3/路径/FFI 绑定等。
+## 详见 docs/DECISION_LOG.md §0011-§0023。
 diff --git a/bridge/engine_api/include/engine_api.h b/bridge/engine_api/include/engine_api.h
 index 5ea1abf..6f2a710 100644
 --- a/bridge/engine_api/include/engine_api.h
@@ -60,7 +33,7 @@ index 5ea1abf..6f2a710 100644
   * Returns last error message as UTF-8 null-terminated string.
   * The returned pointer remains valid until next API call on the same handle.
 diff --git a/bridge/engine_api/src/engine_api.cpp b/bridge/engine_api/src/engine_api.cpp
-index fc96613..c9abd30 100644
+index fc96613..0c48f5b 100644
 --- a/bridge/engine_api/src/engine_api.cpp
 +++ b/bridge/engine_api/src/engine_api.cpp
 @@ -28,14 +28,20 @@ void krkr_GetSurfaceDimensions(uint32_t*, uint32_t*);
@@ -84,7 +57,7 @@ index fc96613..c9abd30 100644
  #include "environ/EngineLoop.h"
  #include "environ/MainScene.h"
  #include "base/StorageIntf.h"
-@@ -145,6 +151,113 @@ bool g_runtime_startup_active = false;
+@@ -145,6 +151,129 @@ bool g_runtime_startup_active = false;
  engine_handle_t g_runtime_startup_owner = nullptr;
  std::once_flag g_loggers_init_once;
  std::shared_ptr<spdlog::sinks::sink> g_startup_log_sink;
@@ -104,6 +77,8 @@ index fc96613..c9abd30 100644
 +// 即 ProgressAllTimer 追帧正反馈）。
 +std::atomic<bool> g_watchdog_stop{false};
 +std::thread g_watchdog_thread;
++// [0023] 心跳用的 tick 计数（engine_tick 末尾自增；独立原子量，不依赖 impl）
++std::atomic<uint64_t> g_won_tick_count{0};
 +#if defined(__APPLE__)
 +mach_port_t g_watchdog_main_thread = MACH_PORT_NULL;
 +#endif
@@ -138,9 +113,23 @@ index fc96613..c9abd30 100644
 +  uint64_t lastCpuMs = WonCpuMsOfMainThread();
 +  const char* lastApi = nullptr;
 +  uint64_t lastReportMs = 0;
++  // [patch 0023] 心跳：5s 一行 [won-hb]。关键判据 —— 真机出现过
++  // 「画面冻结+BGM继续+无 won-hang」：心跳若继续跳 = Dart isolate
++  // 卡死而引擎线程活着；心跳也停 = 整个进程/本线程死了；
++  // tick 数继续涨但 Dart 没上屏 = 光栅/compositor 侧冻结。
++  uint64_t lastHbMs = 0;
++  uint64_t lastHbTick = 0;
 +  while (!g_watchdog_stop.load()) {
 +    std::this_thread::sleep_for(std::chrono::milliseconds(250));
 +    const char* api = g_main_api.load();
++    const uint64_t nowMs = WonNowMs();
++    if (nowMs - lastHbMs >= 5000) {
++      const uint64_t tick = g_won_tick_count.load();
++      spdlog::info("[won-hb] alive tick={} (+{}) api={}", tick,
++                   tick - lastHbTick, api ? api : "-");
++      lastHbMs = nowMs;
++      lastHbTick = tick;
++    }
 +    if (api == nullptr) {
 +      lastApi = nullptr;
 +      lastCpuMs = WonCpuMsOfMainThread();
@@ -198,7 +187,7 @@ index fc96613..c9abd30 100644
  constexpr size_t kMaxStartupLogs = 4000;
  
  void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg);
-@@ -209,6 +322,47 @@ void EnsureRuntimeLoggersInitialized() {
+@@ -209,6 +338,47 @@ void EnsureRuntimeLoggersInitialized() {
      auto core_logger = EnsureNamedLogger("core");
      auto tjs2_logger = EnsureNamedLogger("tjs2");
      auto plugin_logger = EnsureNamedLogger("plugin");
@@ -232,21 +221,21 @@ index fc96613..c9abd30 100644
 +        attach_file_sink(tjs2_logger);
 +        attach_file_sink(plugin_logger);
 +        spdlog::flush_on(spdlog::level::trace);
-+        spdlog::info("[won-build] patchset=0022 runtime-log-file={}", wonLogPath);
++        spdlog::info("[won-build] patchset=0023 runtime-log-file={}", wonLogPath);
 +      } catch (const std::exception& e) {
-+        spdlog::warn("[won-build] patchset=0022 运行期日志文件 sink 创建失败：{}",
++        spdlog::warn("[won-build] patchset=0023 运行期日志文件 sink 创建失败：{}",
 +                     e.what());
 +      }
 +    } else {
 +      // [won 0020] HOME 缺失时文件 sink 整个不建——必须留痕，否则下次
 +      // 「日志文件不存在」会怀疑错方向。
-+      spdlog::warn("[won-build] patchset=0022 HOME 环境变量缺失，"
++      spdlog::warn("[won-build] patchset=0023 HOME 环境变量缺失，"
 +                   "engine-runtime.log 文件 sink 不可用");
 +    }
      g_startup_log_sink = std::make_shared<StartupLogSink>();
      auto attach_sink = [](const std::shared_ptr<spdlog::logger>& logger) {
        if (logger == nullptr || g_startup_log_sink == nullptr) {
-@@ -299,7 +453,13 @@ void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg) {
+@@ -299,7 +469,13 @@ void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg) {
    engine_handle_s* target = nullptr;
    {
      std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
@@ -261,7 +250,7 @@ index fc96613..c9abd30 100644
        return;
      }
      if (!IsHandleLiveLocked(g_runtime_startup_owner)) {
-@@ -550,6 +710,33 @@ engine_result_t OpenGameCore(engine_handle_t handle,
+@@ -550,6 +726,33 @@ engine_result_t OpenGameCore(engine_handle_t handle,
                     normalized_game_root_path.c_str());
  #endif
      spdlog::default_logger()->flush();
@@ -295,7 +284,7 @@ index fc96613..c9abd30 100644
      Application->StartApplication(ttstr(normalized_game_root_path.c_str()));
      spdlog::info("engine_open_game: StartApplication returned successfully");
  #if defined(__ANDROID__)
-@@ -707,6 +894,8 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
+@@ -707,6 +910,8 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
    impl->owner_thread = std::this_thread::get_id();
    impl->runtime_owner = false;
  
@@ -304,7 +293,15 @@ index fc96613..c9abd30 100644
    auto handle = reinterpret_cast<engine_handle_t>(impl);
    {
      std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
-@@ -778,6 +967,8 @@ engine_result_t engine_destroy(engine_handle_t handle) {
+@@ -719,6 +924,7 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
+ }
+ 
+ engine_result_t engine_destroy(engine_handle_t handle) {
++  WonApiScope api_scope("engine_destroy"); // [0023] 拆卸期也要可观测
+   if (handle == nullptr) {
+     SetThreadError(nullptr);
+     return ENGINE_RESULT_OK;
+@@ -778,6 +984,8 @@ engine_result_t engine_destroy(engine_handle_t handle) {
      TVPTerminateCode = 0;
    }
  
@@ -313,7 +310,7 @@ index fc96613..c9abd30 100644
    delete impl;
    SetThreadError(nullptr);
    return ENGINE_RESULT_OK;
-@@ -1222,7 +1413,25 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1222,7 +1430,25 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
    // TVPDrawSceneOnce() only restores GL state and calls SwapBuffer,
    // which is insufficient.
    if (::Application) {
@@ -339,7 +336,7 @@ index fc96613..c9abd30 100644
    }
    ::TVPDrawSceneOnce(0);
  
-@@ -1269,14 +1478,10 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1269,22 +1495,25 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
        impl->frame.stride_bytes = layout.stride_bytes;
        impl->frame.ready = true;
        impl->frame.serial += 1;
@@ -357,7 +354,39 @@ index fc96613..c9abd30 100644
    } else {
      // IOSurface mode — just increment frame serial, no readback needed.
      // The render output is already in the shared IOSurface.
-@@ -1489,6 +1694,7 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
+-    glFlush(); // Ensure GPU commands are submitted
++    // [patch 0023] glFlush → glFinish：IOSurface 是**单缓冲**且被 Flutter
++    // 合成器同时持有——flush 只提交不等待，「本帧还在写、合成器在读 /
++    // 下帧又开写」的竞态全靠 Metal 隐式同步兜底，真机出现过冻结且无
++    // won-hang。glFinish 把 GPU 写完钉进本次 tick：① 消掉读写重叠窗口；
++    // ② 若 GPU 侧真在等待，等待被搬进 engine_tick → won-hang 能看见。
++    glFinish();
+     impl->frame.serial += 1;
+     impl->frame.ready = true;
+   }
+ 
++  g_won_tick_count.fetch_add(1, std::memory_order_relaxed);
++
+   ClearHandleErrorLocked(impl);
+   SetThreadError(nullptr);
+ #if defined(__ANDROID__)
+@@ -1302,6 +1531,7 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+ }
+ 
+ engine_result_t engine_pause(engine_handle_t handle) {
++  WonApiScope api_scope("engine_pause");
+   std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
+   engine_handle_s* impl = nullptr;
+   auto result = ValidateHandleLocked(handle, &impl);
+@@ -1343,6 +1573,7 @@ engine_result_t engine_pause(engine_handle_t handle) {
+ }
+ 
+ engine_result_t engine_resume(engine_handle_t handle) {
++  WonApiScope api_scope("engine_resume");
+   std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
+   engine_handle_s* impl = nullptr;
+   auto result = ValidateHandleLocked(handle, &impl);
+@@ -1489,6 +1720,7 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
                                     "width and height must be > 0");
    }
  
@@ -365,7 +394,7 @@ index fc96613..c9abd30 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1565,6 +1771,7 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+@@ -1565,6 +1797,7 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
          "engine_frame_desc_t.struct_size is too small");
    }
  
@@ -373,7 +402,7 @@ index fc96613..c9abd30 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1584,8 +1791,17 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+@@ -1584,8 +1817,17 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
    }
  
    FrameReadbackLayout layout;
@@ -393,7 +422,7 @@ index fc96613..c9abd30 100644
      layout.width = impl->frame.width;
      layout.height = impl->frame.height;
      layout.stride_bytes = impl->frame.stride_bytes;
-@@ -1614,6 +1830,7 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1614,6 +1856,7 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
                                     "out_pixels is null");
    }
  
@@ -401,7 +430,7 @@ index fc96613..c9abd30 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1642,15 +1859,19 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1642,15 +1885,19 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
      layout.height = impl->frame.height;
      layout.stride_bytes = impl->frame.stride_bytes;
    } else {
@@ -430,7 +459,7 @@ index fc96613..c9abd30 100644
    }
  
    const size_t required_size =
-@@ -1762,6 +1983,7 @@ engine_result_t engine_send_input(engine_handle_t handle,
+@@ -1762,6 +2009,7 @@ engine_result_t engine_send_input(engine_handle_t handle,
          "engine_input_event_t.struct_size is too small");
    }
  
@@ -438,7 +467,7 @@ index fc96613..c9abd30 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1877,6 +2099,13 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+@@ -1877,6 +2125,13 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
            "failed to attach IOSurface as render target");
      }
      impl->render.iosurface_attached = true;
@@ -452,7 +481,7 @@ index fc96613..c9abd30 100644
      spdlog::info("engine_set_render_target_iosurface: attached id={} {}x{}",
                   iosurface_id, width, height);
  
-@@ -1903,7 +2132,7 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+@@ -1903,7 +2158,7 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
    return SetHandleErrorAndReturnLocked(
        impl,
        ENGINE_RESULT_NOT_SUPPORTED,
@@ -461,7 +490,7 @@ index fc96613..c9abd30 100644
  #endif
  }
  
-@@ -2143,6 +2372,44 @@ const char* engine_get_last_error(engine_handle_t handle) {
+@@ -2143,6 +2398,44 @@ const char* engine_get_last_error(engine_handle_t handle) {
    return impl->last_error.c_str();
  }
  
@@ -506,7 +535,7 @@ index fc96613..c9abd30 100644
  }  // extern "C"
  
  #else
-@@ -2832,6 +3099,37 @@ const char* engine_get_last_error(engine_handle_t handle) {
+@@ -2832,6 +3125,37 @@ const char* engine_get_last_error(engine_handle_t handle) {
    return impl->last_error.c_str();
  }
  
@@ -971,7 +1000,7 @@ index 60e8519..d147f53 100644
      __block NSString *inputText = nil;
      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 diff --git a/cpp/core/environ/stubs/ui_stubs.cpp b/cpp/core/environ/stubs/ui_stubs.cpp
-index 4341de5..559f6e3 100644
+index 4341de5..f92fb07 100644
 --- a/cpp/core/environ/stubs/ui_stubs.cpp
 +++ b/cpp/core/environ/stubs/ui_stubs.cpp
 @@ -12,6 +12,7 @@
@@ -1055,7 +1084,27 @@ index 4341de5..559f6e3 100644
              vpW = static_cast<GLsizei>(fbW);
              vpH = static_cast<GLsizei>(static_cast<float>(fbW) / texAspect);
              vpY = static_cast<GLsizei>((fbH - vpH) / 2);
-@@ -540,6 +591,7 @@ private:
+@@ -361,12 +412,13 @@ public:
+ 
+         if (g_postDrawHook) g_postDrawHook();
+ 
+-        // In IOSurface/WindowSurface mode, glFlush() is sufficient —
+-        // IOSurface has GPU-GPU sync, and WindowSurface (SurfaceTexture)
+-        // is synchronized by eglSwapBuffers in TVPForceSwapBuffer.
+-        // In Pbuffer mode, glFinish() is required because the legacy
+-        // path uses glReadPixels which needs GPU to be done.
+-        if (egl.HasIOSurface() || egl.HasNativeWindow()) {
++        // [patch 0023] WindowSurface(SurfaceTexture) 由 eglSwapBuffers 自带
++        // 同步；其余路（IOSurface/Pbuffer）一律 glFinish —— IOSurface 单缓冲
++        // 与合成器并发共享，flush 留下「还在写就被读 / 下一帧覆盖写」竞态；
++        // 且若有 GPU 侧等待，等进 tick 内 → [won-hang] 能定因（真机出现过
++        // 「冻结+BGM+无 won-hang」，等待必须可观测）。VN 负载下 glFinish
++        // 的 GPU 气泡开销可接受。
++        if (egl.HasNativeWindow()) {
+             glFlush();
+         } else {
+             glFinish();
+@@ -540,6 +592,7 @@ private:
      tjs_int height_;
      bool active_;
      bool closing_;
@@ -1063,7 +1112,7 @@ index 4341de5..559f6e3 100644
  
      // Cached mouse position in surface coordinates.
      // Updated by EngineLoop on pointer events, read by GetCursorPos().
-@@ -679,6 +731,31 @@ const std::vector<std::string> &TVPGetApplicationHomeDirectory() {
+@@ -679,6 +732,31 @@ const std::vector<std::string> &TVPGetApplicationHomeDirectory() {
              while (!dir.empty() && dir.back() == '/')
                  dir.pop_back();
              s_appHomeDirs.push_back(dir);

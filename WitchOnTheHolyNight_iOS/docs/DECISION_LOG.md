@@ -403,3 +403,37 @@ IMG_6858/6859）：「可以流畅加载游戏了」，但：
 flutter analyze 0 / test 46/46 / test_scripts 79/79 / smoke 5/5；
 合集补丁重生成并在干净 worktree 验证逐字节一致（0011-0022）。
 **真机待验证**：`帧通路=IOSURFACE 零拷贝`、全屏按钮、exitgame 干净退出。
+
+## 决策 16（patchset=0023）· 零拷贝首转场冻结：取证 + 疏解
+
+**0022 真机证据**（22:25 会话，两份日志同源）：
+- `AttachIOSurface: success (id=403, 2556x1179, fbo=2, tex=36)`、
+  `帧通路=IOSURFACE 零拷贝` —— 0022 的 MakeCurrent 修复实证有效。
+- 加载/前两场景流畅；日志在 `@trans rule=crossfade time=2000 nowait=1`
+  （22:25:38.983）处戛然而止，双日志同时静默，**无 [won-hang]**。
+- 含义：没有任何单一 FFI API 卡 >3s（watchdog 未触发），BGM 活着
+  （独立音频线程）→ 冻结点在 Dart isolate 侧而非引擎内。
+- 唯一与 Dart↔平台同步相关的每帧 await 是 `notifyFrameAvailable`
+  （MethodChannel → 平台线程 → textureFrameAvailable）。平台线程若被
+  合成器/GPU 拖住（首个重负载 crossfade 恰好是触发点），回执永不返回
+  → `_tickInFlight` 永久为真 → tick 循环整体假死。完全吻合现场。
+
+**改动**：
+1. `engine_controller.dart` iosurface 路：`notifyFrameAvailable` 改
+   **fire-and-forget**（unawaited + .then 回执计时 + `_pendingNotifies`
+   积压计数，>60/每300 告警）。发出即走，Dart 循环不再依赖平台线程
+   回执。帧看门狗移到回执里重武装——回执断了 5s 内留「无新帧」。
+2. `engine_api.cpp`：`[won-hb]` 心跳——watchdog 线程每 5s 写
+   `alive tick=N (+Δ) api=X`（`g_won_tick_count` 在 tick 末尾 ++）。
+   下次冻结后三类死因一行区分：tick 不涨 api=engine_tick=引擎内；
+   tick 涨+debug 停=Dart 死；tick 涨+积压涨=平台线程死。
+3. `WonApiScope` 补挂 `engine_pause/resume/destroy`（拆卸期可观测）。
+4. iosurface/pbuffer 路 `glFlush→glFinish`（engine_api.cpp 与
+   ui_stubs.cpp 两处）：写完先等 GPU 完成再交 Flutter 读同一
+   IOSurface，消除 ANGLE Metal 队列与 Flutter raster 队列间无隐式
+   同步的读写竞争。**风险自知**：若 glFinish 自身在 Metal 侧互等，
+   新日志会显示 [won-hang] api=engine_tick + CPU 增量≈0 → 届时退回
+   glFlush 并改 IOSurface 双缓冲轮换。
+
+**验证**：macOS/iOS release 编译链接过；analyze 0 / test 46/46。
+**真机待验证**：见 PLAN_NEXT P0 清单的三类死因判读表。
