@@ -470,7 +470,7 @@ impl Vmess {
         let mut member = sess.open()?;
         let (head, keys) = vmess::request_header(
             &self.uuid,
-            &format!("{host}:{port}"),
+            &udp_head_target(&self.srv, host, port),
             vmess::CMD_UDP,
             now_secs(),
             self.sec,
@@ -482,7 +482,7 @@ impl Vmess {
         Ok(Box::new(VmessUdp {
             stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
                 .map_err(invalid)?,
-            addr: vmess_udp_addr(&self.srv, self.sec, &format!("{host}:{port}"))?,
+            addr: vmess_udp_addr(&self.srv, &format!("{host}:{port}"))?,
         }))
     }
 
@@ -516,7 +516,7 @@ impl Vmess {
         let mut member = sess.open()?;
         let (head, keys) = vmess::request_header(
             &self.uuid,
-            &format!("{host}:{port}"),
+            &udp_head_target(&self.srv, host, port),
             vmess::CMD_UDP,
             now_secs(),
             self.sec,
@@ -528,7 +528,7 @@ impl Vmess {
         Ok(Box::new(VmessUdp {
             stream: VmessStream::new(member, keys, self.sec, self.masked(), true)
                 .map_err(invalid)?,
-            addr: vmess_udp_addr(&self.srv, self.sec, &format!("{host}:{port}"))?,
+            addr: vmess_udp_addr(&self.srv, &format!("{host}:{port}"))?,
         }))
     }
 
@@ -607,7 +607,7 @@ impl Vmess {
         let mut member = crate::backend::kcptun::open(&sess)?;
         let (head, keys) = vmess::request_header(
             &self.uuid,
-            &format!("{host}:{port}"),
+            &udp_head_target(&self.srv, host, port),
             vmess::CMD_UDP,
             now_secs(),
             self.sec,
@@ -619,7 +619,7 @@ impl Vmess {
         Ok(Box::new(VmessUdp {
             stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
                 .map_err(invalid)?,
-            addr: vmess_udp_addr(&self.srv, self.sec, &format!("{host}:{port}"))?,
+            addr: vmess_udp_addr(&self.srv, &format!("{host}:{port}"))?,
         }))
     }
 
@@ -652,7 +652,7 @@ impl Vmess {
         let mut member = sess.open()?;
         let (head, keys) = vmess::request_header(
             &self.uuid,
-            &format!("{host}:{port}"),
+            &udp_head_target(&self.srv, host, port),
             vmess::CMD_UDP,
             now_secs(),
             self.sec,
@@ -664,7 +664,7 @@ impl Vmess {
         Ok(Box::new(VmessUdp {
             stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
                 .map_err(invalid)?,
-            addr: vmess_udp_addr(&self.srv, self.sec, &format!("{host}:{port}"))?,
+            addr: vmess_udp_addr(&self.srv, &format!("{host}:{port}"))?,
         }))
     }
 
@@ -702,7 +702,7 @@ impl Vmess {
         let mut member = sess.open()?;
         let (head, keys) = vmess::request_header(
             &self.uuid,
-            &format!("{host}:{port}"),
+            &udp_head_target(&self.srv, host, port),
             vmess::CMD_UDP,
             now_secs(),
             self.sec,
@@ -714,7 +714,7 @@ impl Vmess {
         Ok(Box::new(VmessUdp {
             stream: VmessStream::new(Box::new(member), keys, self.sec, self.masked(), true)
                 .map_err(invalid)?,
-            addr: vmess_udp_addr(&self.srv, self.sec, &format!("{host}:{port}"))?,
+            addr: vmess_udp_addr(&self.srv, &format!("{host}:{port}"))?,
         }))
     }
 }
@@ -1029,7 +1029,7 @@ impl Backend for Vmess {
         let target = format!("{host}:{port}");
         let (head, keys) = vmess::request_header(
             &self.uuid,
-            &target,
+            &udp_head_target(&self.srv, host, port),
             vmess::CMD_UDP,
             now_secs(),
             self.sec,
@@ -1040,7 +1040,7 @@ impl Backend for Vmess {
         inner.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
             stream: VmessStream::new(inner, keys, self.sec, false, true).map_err(invalid)?,
-            addr: vmess_udp_addr(&self.srv, self.sec, &target)?,
+            addr: vmess_udp_addr(&self.srv, &target)?,
         }))
     }
 
@@ -1076,7 +1076,7 @@ impl Backend for Vmess {
         let target = format!("{host}:{port}");
         let (head, keys) = vmess::request_header(
             &self.uuid,
-            &target,
+            &udp_head_target(&self.srv, host, port),
             vmess::CMD_UDP,
             now_secs(),
             self.sec,
@@ -1090,7 +1090,7 @@ impl Backend for Vmess {
         inner.set_nonblocking(true)?;
         Ok(Box::new(VmessUdp {
             stream: VmessStream::new(inner, keys, self.sec, false, true).map_err(invalid)?,
-            addr: vmess_udp_addr(&self.srv, self.sec, &target)?,
+            addr: vmess_udp_addr(&self.srv, &target)?,
         }))
     }
 }
@@ -2161,9 +2161,12 @@ struct VmessUdp {
 }
 
 /// `sub_1001D2980` writes the endpoint `[atype][addr][port]` — the vmess
-/// head's order — ahead of the packet payload.
-fn vmess_udp_addr(srv: &Server, sec: vmess::Sec, target: &str) -> io::Result<Vec<u8>> {
-    if srv.udp != 2 || sec != vmess::Sec::Zero {
+/// head's order — ahead of the packet payload. Flag `0x80000` is set for
+/// any non-session Vmess datagram with `udp=2` (`backendConnectWithHost`
+/// LABEL_51), independent of the cipher — the head then names the
+/// `sp.packet-addr.v2fly.arpa` sentinel and each packet self-describes.
+fn vmess_udp_addr(srv: &Server, target: &str) -> io::Result<Vec<u8>> {
+    if srv.udp != 2 {
         return Ok(Vec::new());
     }
     let (addr, port) = vmess::addr_and_port(target).map_err(invalid)?;
@@ -2171,6 +2174,22 @@ fn vmess_udp_addr(srv: &Server, sec: vmess::Sec, target: &str) -> io::Result<Vec
     out.extend_from_slice(&addr);
     out.extend_from_slice(&port);
     Ok(out)
+}
+
+/// `backendWriteRequest`'s `0x80000` arm substitutes the real endpoint
+/// with the v2fly packet-addr sentinel — the server reads each packet's
+/// own `[atype][addr][port]` prefix instead.
+const PACKET_ADDR_TARGET: &str = "sp.packet-addr.v2fly.arpa:0";
+
+/// The cmd-UDP head's target: the sentinel under `udp=2`, else the real
+/// destination. Session transports (h2/xhttp/kcp/cloak/gost) take the
+/// same substitution — flag `0x40` marks the vless type, not them.
+fn udp_head_target(srv: &Server, host: &str, port: u16) -> String {
+    if srv.udp == 2 {
+        PACKET_ADDR_TARGET.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 impl Datagrams for VmessUdp {
@@ -4011,30 +4030,31 @@ mod tests {
         );
     }
 
-    /// `0x80000`: `security=zero` + `udp=2` wraps `[atype][addr][port]` per
-    /// packet; any other security writes the bare payload.
+    /// `0x80000`: `udp=2` wraps `[atype][addr][port]` per packet for a
+    /// non-vless Vmess backend regardless of cipher (`flags & 0x40` marks
+    /// the vless type, not the cipher), and the head names the v2fly
+    /// packet-addr sentinel instead of the real endpoint.
     #[test]
     fn vmess_zero_wraps_each_packet_in_the_endpoint() {
         let mut srv = node("Vmess");
         srv.method = "zero".into();
         srv.udp = 2;
         assert_eq!(
-            vmess_udp_addr(&srv, vmess::Sec::Zero, "1.2.3.4:80").unwrap(),
+            vmess_udp_addr(&srv, "1.2.3.4:80").unwrap(),
+            vec![1, 1, 2, 3, 4, 0, 80]
+        );
+        srv.method = "aes-128-gcm".into();
+        assert_eq!(
+            vmess_udp_addr(&srv, "1.2.3.4:80").unwrap(),
             vec![1, 1, 2, 3, 4, 0, 80]
         );
         assert_eq!(
-            vmess_udp_addr(&srv, vmess::Sec::AesGcm, "1.2.3.4:80")
-                .unwrap()
-                .len(),
-            0
+            udp_head_target(&srv, "1.2.3.4", 80),
+            "sp.packet-addr.v2fly.arpa:0"
         );
         srv.udp = 3;
-        assert_eq!(
-            vmess_udp_addr(&srv, vmess::Sec::Zero, "1.2.3.4:80")
-                .unwrap()
-                .len(),
-            0
-        );
+        assert_eq!(vmess_udp_addr(&srv, "1.2.3.4:80").unwrap().len(), 0);
+        assert_eq!(udp_head_target(&srv, "1.2.3.4", 80), "1.2.3.4:80");
     }
 
     // ---- VLESS Encryption (`EncVlessStream`) -------------------------

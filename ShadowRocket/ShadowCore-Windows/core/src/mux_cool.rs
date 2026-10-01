@@ -937,10 +937,7 @@ mod tests {
     #[test]
     fn new_frame_loopback_addr_marker() {
         let f = marshal(9, STATUS_NEW, NET_TCP, b"", false, true);
-        assert_eq!(
-            &f[..],
-            &[0, 12, 0, 9, 1, 0, 1, 0, 0, 1, 0x7F, 0, 0, 1][..]
-        );
+        assert_eq!(&f[..], &[0, 12, 0, 9, 1, 0, 1, 0, 0, 1, 0x7F, 0, 0, 1][..]);
     }
 
     /// Keep and End frames: `metaLen = 4`, option reflects data presence.
