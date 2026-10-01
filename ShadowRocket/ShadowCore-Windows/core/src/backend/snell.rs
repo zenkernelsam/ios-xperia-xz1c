@@ -788,6 +788,9 @@ impl Stream for Snell13 {
     fn shutdown_write(&self) -> io::Result<()> {
         self.inner.shutdown_write()
     }
+    fn kill(&self) -> io::Result<()> {
+        self.inner.kill()
+    }
 }
 
 /// The v4/v5 record stream: `WriteSide`/`ReadSide` under the same lock shape

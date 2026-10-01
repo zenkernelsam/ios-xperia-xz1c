@@ -1554,6 +1554,12 @@ impl Stream for SsStream {
         // a pure control operation and works in either mode.
         self.tcp.shutdown(Shutdown::Write)
     }
+
+    fn kill(&self) -> io::Result<()> {
+        // Flow death, not a half-close: drop both directions on the wire so
+        // the sibling pump parked in a read on the duplicated half wakes.
+        self.tcp.shutdown(Shutdown::Both)
+    }
 }
 
 /// The same record layer over an arbitrary `Stream` transport — a TLS session
@@ -1850,6 +1856,10 @@ impl Stream for RecordStream {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         io.shutdown_write()
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        self.io.lock().expect("transport").kill()
     }
 }
 

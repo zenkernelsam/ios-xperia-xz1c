@@ -462,6 +462,10 @@ impl Stream for HttpObfs {
         self.inner.shutdown_write()
     }
 
+    fn kill(&self) -> io::Result<()> {
+        self.inner.kill()
+    }
+
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.inner.set_nonblocking(on)
     }

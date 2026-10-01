@@ -2528,6 +2528,10 @@ impl Stream for EncVlessStream {
     fn shutdown_write(&self) -> io::Result<()> {
         self.inner.shutdown_write()
     }
+
+    fn kill(&self) -> io::Result<()> {
+        self.inner.kill()
+    }
 }
 
 pub struct VlessStream {
@@ -2642,6 +2646,10 @@ impl Stream for VlessStream {
 
     fn shutdown_write(&self) -> io::Result<()> {
         self.inner.shutdown_write()
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        self.inner.kill()
     }
 }
 

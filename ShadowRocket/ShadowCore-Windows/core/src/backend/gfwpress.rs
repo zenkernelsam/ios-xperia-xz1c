@@ -422,6 +422,9 @@ impl Stream for GfwStream {
     fn shutdown_write(&self) -> io::Result<()> {
         self.io.shutdown_write()
     }
+    fn kill(&self) -> io::Result<()> {
+        self.io.kill()
+    }
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.io.set_nonblocking(on)
     }

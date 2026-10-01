@@ -355,6 +355,9 @@ impl crate::io_util::Stream for ResponseStrip {
     fn shutdown_write(&self) -> std::io::Result<()> {
         self.io.shutdown_write()
     }
+    fn kill(&self) -> std::io::Result<()> {
+        self.io.kill()
+    }
 }
 
 /// `obfs=http` on `DLWSSBackend` — flag 4: the FIRST ciphertext (the
@@ -468,6 +471,9 @@ impl crate::io_util::Stream for HttpWrap {
     }
     fn shutdown_write(&self) -> std::io::Result<()> {
         self.io.shutdown_write()
+    }
+    fn kill(&self) -> std::io::Result<()> {
+        self.io.kill()
     }
 }
 
@@ -764,6 +770,9 @@ impl crate::io_util::Stream for TlsObfs {
     fn shutdown_write(&self) -> std::io::Result<()> {
         self.io.shutdown_write()
     }
+    fn kill(&self) -> std::io::Result<()> {
+        self.io.kill()
+    }
 }
 
 /// The `httpResponseParse` read half shared by `ResponseStrip` (whole
@@ -881,6 +890,9 @@ impl crate::io_util::Stream for SeedStream {
     }
     fn shutdown_write(&self) -> std::io::Result<()> {
         self.io.shutdown_write()
+    }
+    fn kill(&self) -> std::io::Result<()> {
+        self.io.kill()
     }
 }
 

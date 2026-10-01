@@ -524,6 +524,10 @@ impl Stream for SsrStream {
         }
         io.shutdown_write()
     }
+
+    fn kill(&self) -> io::Result<()> {
+        self.io.lock().expect("ssr transport").kill()
+    }
 }
 
 /// `DLWSSRRelay` — `DLWSSRelay` plus the SSR protocol's per-datagram hooks:
