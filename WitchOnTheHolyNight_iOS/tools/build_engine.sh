@@ -217,12 +217,25 @@ log "引擎产物就绪：$ARTIFACT ($(du -h "$ARTIFACT" | cut -f1))"
 #   · 字符串：我们的字体诊断补丁是否编进去（否则日志里根本不会有 [won-font]）。
 check_engine_artifact() {
   local lib="$1" label="$2"
-  if nm -g "$lib" 2>/dev/null | grep -q "engine_open_game_async"; then
+  # 实测（1.0.50 构建）：libtool 刚写完 27MB 的 .a 瞬间，nm/strings 偶发
+  # 读不到完整目录 → 两条检查同时误报「找不到」。重试两次再判失败。
+  local i sym_ok=no font_ok=no
+  for i in 1 2 3; do
+    if nm -g "$lib" 2>/dev/null | grep -q "engine_open_game_async"; then
+      sym_ok=yes
+    fi
+    if strings -a "$lib" 2>/dev/null | grep -q "won-font"; then
+      font_ok=yes
+    fi
+    [ "$sym_ok" = yes ] && [ "$font_ok" = yes ] && break
+    sleep 1
+  done
+  if [ "$sym_ok" = yes ]; then
     log "  ✓ ${label}：引擎 C API 符号存在（engine_open_game_async）"
   else
     log "  ! ${label}：找不到 engine_open_game_async —— 产物可能不完整，建议重新编译"
   fi
-  if strings -a "$lib" 2>/dev/null | grep -q "won-font"; then
+  if [ "$font_ok" = yes ]; then
     log "  ✓ ${label}：字体诊断补丁已编入（字符串 [won-font] 存在）"
   else
     log "  ! ${label}：产物里没有 [won-font] 字符串 —— 补丁未生效？检查 patches/ 是否已应用"
