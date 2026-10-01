@@ -738,16 +738,71 @@ fn forward_body(
     Ok(sink)
 }
 
-/// llhttp's first-line gate reduced: an uppercase method token then a
-/// space. Anything else can never complete a request head — the parser
+/// llhttp's request-line gate reduced: a known method token, a target,
+/// and an `HTTP/` version. Anything else errors at offset 0 — the parser
 /// consumes nothing, so the chunk lands in `pendingData` and head
-/// accumulation restarts on the next line.
+/// accumulation restarts on the next line. The method table is llhttp's
+/// own (lenient flags in `setType:` widen versions, not methods).
 fn request_line_shaped(line: &[u8]) -> bool {
-    let tok = match line.iter().position(|&c| c == b' ') {
-        Some(i) => &line[..i],
-        None => return false,
+    let mut parts = line.split(|&c| c == b' ');
+    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
     };
-    !tok.is_empty() && tok.iter().all(|c| c.is_ascii_uppercase())
+    const METHODS: &[&[u8]] = &[
+        b"ACL",
+        b"ANNOUNCE",
+        b"BIND",
+        b"CHECKOUT",
+        b"CONNECT",
+        b"COPY",
+        b"DELETE",
+        b"DESCRIBE",
+        b"FLUSH",
+        b"GET",
+        b"GET_PARAMETER",
+        b"HEAD",
+        b"LINK",
+        b"LOCK",
+        b"M-SEARCH",
+        b"MERGE",
+        b"MKACTIVITY",
+        b"MKCALENDAR",
+        b"MKCOL",
+        b"MOVE",
+        b"NOTIFY",
+        b"OPTIONS",
+        b"PATCH",
+        b"PAUSE",
+        b"PLAY",
+        b"POST",
+        b"PRI",
+        b"PROPFIND",
+        b"PROPPATCH",
+        b"PURGE",
+        b"PUT",
+        b"QUERY",
+        b"REBIND",
+        b"RECORD",
+        b"REDIRECT",
+        b"REPORT",
+        b"SEARCH",
+        b"SETUP",
+        b"SET_PARAMETER",
+        b"SOURCE",
+        b"SUBSCRIBE",
+        b"TEARDOWN",
+        b"TRACE",
+        b"UNBIND",
+        b"UNLINK",
+        b"UNLOCK",
+        b"UNSUBSCRIBE",
+    ];
+    METHODS.contains(&method)
+        && !target.is_empty()
+        && version.len() >= 6
+        && version.starts_with(b"HTTP/")
+        && version[5].is_ascii_digit()
 }
 
 /// `relaySocketDidClose:`'s client half — a pump copying remote bytes to
@@ -877,29 +932,86 @@ fn pipeline_forward(
             let _ = forward_body(&mut conn, None, first_body);
         }
     }
-    // The `pendingData` analog: bytes that arrived but did not complete a
-    // message stay buffered (`flags & 4 == 0` → appendPendingData + read
-    // -11) — they are never answered and never dropped; the next forward
-    // sends them ahead of its head, exactly as the binary's
-    // appendPendingData+parseLocalData does.
-    let mut pending: Vec<u8> = Vec::new();
+    // The `pendingData` analog: an incomplete head's early bytes. Our
+    // `head` buffer already plays that role (bytes accumulate across
+    // reads until `\r\n\r\n`), so the only other producer is the parser-
+    // error path — and llhttp's `error` field LATCHES
+    // (`llhttp__internal_execute` returns a set error before reading more
+    // input): once a gated parse fails, every later chunk fails
+    // instantly, lands in `appendPendingData`, and is never forwarded —
+    // the connection wedges while staying open. `wedged` drains that
+    // tail into `void` since it observably goes nowhere.
+    let mut void: Vec<u8> = Vec::new();
+    let mut wedged = false;
     'heads: loop {
-        // Read one request head; EOF ends the connection. A completed
-        // first line that isn't request-shaped is an unparseable chunk —
-        // `flags & 4 == 0` → appendPendingData, keep reading (the bytes
-        // are buffered, never answered, and prefix the next forward).
+        // Read one request head; EOF ends the connection. On the gated
+        // arm a first line that isn't request-shaped is a parser error —
+        // it wedges the stream; on the raw arm the same chunk still takes
+        // `parseLocalData` verbatim, because parseData's side-effect
+        // failure does not gate the forward.
         let mut head = Vec::new();
         loop {
             match conn.read_line_bounded(64 * 1024) {
                 Ok(line) if line.is_empty() => return Ok(()),
                 Ok(line) => {
-                    if head.is_empty() && !request_line_shaped(&line) {
-                        pending.extend_from_slice(&line);
+                    if wedged {
+                        void.extend_from_slice(&line);
                         continue;
                     }
+                    if head.is_empty() && !request_line_shaped(&line) {
+                        if responded.load(std::sync::atomic::Ordering::Relaxed) <= last_seen {
+                            match remote.as_mut() {
+                                Some(r) => {
+                                    if r.write_all(&line).is_err() || r.flush().is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                                None => {}
+                            }
+                        } else {
+                            void.extend_from_slice(&line);
+                            wedged = true;
+                        }
+                        continue;
+                    }
+                    // A header line without a colon is llhttp's
+                    // INVALID_HEADER_TOKEN — same error split as the
+                    // first line.
+                    if !head.is_empty() && line != b"\r\n" && line != b"\n" && !line.contains(&b':')
+                    {
+                        head.extend_from_slice(&line);
+                        if responded.load(std::sync::atomic::Ordering::Relaxed) <= last_seen {
+                            match remote.as_mut() {
+                                Some(r) => {
+                                    if r.write_all(&head).is_err() || r.flush().is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                                None => {}
+                            }
+                        } else {
+                            void.extend_from_slice(&head);
+                            wedged = true;
+                        }
+                        continue 'heads;
+                    }
                     head.extend_from_slice(&line);
+                    // Over-cap accumulation can never complete a head —
+                    // the same error/wedge-vs-raw split applies.
                     if head.len() > 64 * 1024 {
-                        pending.extend_from_slice(&head);
+                        if responded.load(std::sync::atomic::Ordering::Relaxed) <= last_seen {
+                            match remote.as_mut() {
+                                Some(r) => {
+                                    if r.write_all(&head).is_err() || r.flush().is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                                None => {}
+                            }
+                        } else {
+                            void.extend_from_slice(&head);
+                            wedged = true;
+                        }
                         continue 'heads;
                     }
                     if line == b"\r\n" || line == b"\n" {
@@ -907,23 +1019,44 @@ fn pipeline_forward(
                     }
                 }
                 // A byte run with no `\n` in 64KiB can never complete a
-                // head — llhttp's unconsumed tail lands in `pendingData`
-                // and the stream keeps reading, it is not a close.
+                // head — the same parse-error split: wedged on the gated
+                // arm, raw-forwarded on the raw arm, and a partial head
+                // in flight goes with it either way.
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    if !head.is_empty() {
-                        pending.extend_from_slice(&head);
+                    head.extend_from_slice(&conn.take_buffered());
+                    if wedged {
+                        void.extend_from_slice(&head);
+                        continue 'heads;
                     }
-                    let drained = conn.take_buffered();
-                    pending.extend_from_slice(&drained);
+                    if responded.load(std::sync::atomic::Ordering::Relaxed) <= last_seen {
+                        match remote.as_mut() {
+                            Some(r) => {
+                                if r.write_all(&head).is_err() || r.flush().is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            None => {}
+                        }
+                    } else {
+                        void.extend_from_slice(&head);
+                        wedged = true;
+                    }
                     continue 'heads;
                 }
                 Err(_) => return Ok(()),
             }
         }
         let Some((target, meta)) = http::parse_forward_head(&head) else {
-            // The parser did not finish a message — the head is buffered
-            // into `pendingData`, not closed.
-            pending.extend_from_slice(&head);
+            // A completed head that carries no authority still consults
+            // in the binary — the lookup fails on a nil host. Our consult
+            // needs a target, so the closest faithful shape is the
+            // `backendCloseSocket` half of that arm: drop the remote and
+            // keep serving, the head itself going nowhere.
+            if remote.is_some() {
+                epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                drop(remote.take());
+            }
+            void.extend_from_slice(&head);
             continue;
         };
         let frame = body_frame(&head);
@@ -941,12 +1074,6 @@ fn pipeline_forward(
             // the read loop continues.
             match remote.as_mut() {
                 Some(r) => {
-                    if !pending.is_empty() {
-                        if r.write_all(&pending).is_err() {
-                            return Ok(());
-                        }
-                        pending.clear();
-                    }
                     if r.write_all(&req.head).is_err() || r.flush().is_err() {
                         return Ok(());
                     }
@@ -954,7 +1081,6 @@ fn pipeline_forward(
                     let _ = r.flush();
                 }
                 None => {
-                    pending.clear();
                     let _ = forward_body(&mut conn, None, frame);
                 }
             }
@@ -1160,26 +1286,13 @@ fn pipeline_forward(
                 &responded,
             );
         }
-        // Buffered incomplete bytes ride ahead of the head — the
-        // binary's pendingData survives across requests and is flushed
-        // first on every forward.
+        // The head rides to the remote exactly as received — the binary's
+        // `pendingData` at this point only ever held earlier chunks of
+        // this same head, which our `head` buffer already contains whole.
         let sent_head = match remote.as_mut() {
-            Some(r) => {
-                if pending.is_empty() {
-                    r.write_all(&req.head).is_ok()
-                } else {
-                    let mut out = std::mem::take(&mut pending);
-                    out.extend_from_slice(&req.head);
-                    r.write_all(&out).is_ok()
-                }
-            }
+            Some(r) => r.write_all(&req.head).is_ok() && r.flush().is_ok(),
             None => false,
         };
-        let sent_head = sent_head
-            && match remote.as_mut() {
-                Some(r) => r.flush().is_ok(),
-                None => false,
-            };
         if !sent_head {
             return Ok(());
         }
@@ -4867,14 +4980,41 @@ mod tests {
         );
     }
 
-    /// `flags & 4 == 0` — a chunk that never completes a message lands in
-    /// `pendingData` instead of closing the socket, and the buffered
-    /// bytes precede the next forwarded head verbatim.
+    /// Read the client for `ms`, returning what arrived — unlike
+    /// `read_until_count` a timeout is a verdict, not a panic. Each read
+    /// is bounded at 150ms so the deadline is honored instead of
+    /// blocking inside one long recv.
+    fn read_for(c: &mut TcpStream, ms: u64) -> Vec<u8> {
+        let _ = c.set_read_timeout(Some(Duration::from_millis(150)));
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let mut rep = Vec::new();
+        let mut b = [0u8; 2048];
+        while Instant::now() < deadline {
+            match c.read(&mut b) {
+                Ok(0) => {
+                    rep.push(0); // an EOF marker — distinguishes close from silence
+                    return rep;
+                }
+                Ok(n) => rep.extend_from_slice(&b[..n]),
+                Err(_) => {}
+            }
+        }
+        rep
+    }
+
+    /// Gated arm (`flags & 0x40` observed): a chunk llhttp rejects is a
+    /// parse ERROR — and llhttp's `error` field latches
+    /// (`llhttp__internal_execute` returns it before consuming more
+    /// input). Every later chunk fails instantly, lands in
+    /// `appendPendingData`, and is never forwarded: the pipeline wedges
+    /// while the socket stays open.
     #[test]
-    fn a_pipelined_unparseable_chunk_buffers_then_precedes_the_next_head() {
+    fn a_gated_parse_error_wedges_the_pipeline() {
         let (origin, got) = canned_origin(2);
-        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(
+            origin,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
         let consult = consult("FINAL,DIRECT", None, Some(direct));
         let (mut c, s) = pair();
         let h = thread::spawn(move || {
@@ -4887,31 +5027,66 @@ mod tests {
         c.write_all(b"GARBAGE-NOT-A-REQUEST\r\n").unwrap();
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
-        assert!(
-            String::from_utf8_lossy(&rep).contains("res-1"),
-            "the valid head after garbage was still served: {}",
-            String::from_utf8_lossy(&rep)
-        );
         let _first = got.recv_timeout(Duration::from_secs(2)).unwrap();
-        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(
-            second.starts_with("GARBAGE-NOT-A-REQUEST\r\nGET http://o.test/b HTTP/1.1\r\n"),
-            "the buffered chunk rode ahead of the head: {second}"
+            got.recv_timeout(Duration::from_secs(2)).is_err(),
+            "a wedged parser never produces a second message"
+        );
+        let rep = read_for(&mut c, 1200);
+        assert!(
+            rep.is_empty(),
+            "no response — but no EOF either (the wedge keeps reading): {}",
+            String::from_utf8_lossy(&rep)
         );
         drop(c);
         h.join().unwrap().unwrap();
     }
 
-    /// Post-request binary payload (an upgraded protocol's frames) has no
-    /// `\n` and exceeds any line cap — llhttp leaves it unconsumed into
-    /// `pendingData` and the connection keeps reading; the blob rides
-    /// ahead of the next head instead of killing the socket.
+    /// Same bytes on the UNGATED arm (`flags & 0x40` clear — no response
+    /// seen yet): `parseData`'s error does not gate `parseLocalData`, so
+    /// the garbage and the next head both pass to the remote verbatim.
     #[test]
-    fn a_pipelined_binary_blob_over_the_line_cap_still_precedes_the_next_head() {
+    fn an_ungated_parse_error_still_forwards_raw() {
         let (origin, got) = canned_origin(2);
-        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(
+            origin,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
+        let consult = consult("FINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        // Written BEFORE res-0 is observed — the gate never engages.
+        c.write_all(b"GARBAGE-NOT-A-REQUEST\r\n").unwrap();
+        c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 2);
+        let rep = String::from_utf8_lossy(&rep);
+        assert!(rep.contains("res-0") && rep.contains("res-1"), "{rep}");
+        let _first = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            second.starts_with("GARBAGE-NOT-A-REQUEST\r\nGET http://o.test/b HTTP/1.1\r\n"),
+            "the raw arm passed the chunk verbatim: {second}"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A post-request binary payload (an upgraded protocol's frames) has
+    /// no `\n` and exceeds any line cap — on the gated arm that is the
+    /// same llhttp error: the parser latches, the tail appends to
+    /// `pendingData` forever, and the socket stays open but silent.
+    #[test]
+    fn a_gated_binary_blob_over_the_line_cap_wedges_the_pipeline() {
+        let (origin, got) = canned_origin(2);
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(
+            origin,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
         let consult = consult("FINAL,DIRECT", None, Some(direct));
         let (mut c, s) = pair();
         let h = thread::spawn(move || {
@@ -4925,23 +5100,16 @@ mod tests {
         c.write_all(&blob).unwrap();
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
-        assert!(
-            String::from_utf8_lossy(&rep).contains("res-1"),
-            "the head after the binary blob was still served: {}",
-            String::from_utf8_lossy(&rep)
-        );
         let _first = got.recv_timeout(Duration::from_secs(2)).unwrap();
-        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(
-            second.starts_with(&"A".repeat(16)),
-            "pendingData led: {}",
-            &second[..64]
+            got.recv_timeout(Duration::from_secs(2)).is_err(),
+            "the wedged parser never delivers the trailing head"
         );
+        let rep = read_for(&mut c, 1200);
         assert!(
-            second.len() > blob.len(),
-            "the head followed the blob: {}",
-            second.len()
+            rep.is_empty(),
+            "wedged — open but silent: {}",
+            String::from_utf8_lossy(&rep)
         );
         drop(c);
         h.join().unwrap().unwrap();

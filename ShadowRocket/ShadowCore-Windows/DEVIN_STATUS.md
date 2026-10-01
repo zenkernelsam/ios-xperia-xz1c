@@ -2620,3 +2620,32 @@ after replying (a closing origin's FIN legitimately half-closes the
 client — the flake that hid behind the earlier burst writes).
 `cargo test inbound::` 60/60 (exit 0); full `cargo test` 1520 pass,
 2 flaky dns_tunnel UDP-10054s (pass solo); rustfmt 1.9.0 clean.
+
+A127 follow-up 6 — llhttp error latch & the wedge split
+  (`pipeline_forward`, `core/src/inbound/mod.rs`; decomp
+  `llhttp__internal_execute` + `socket:didReadData:` -4/-11 arms +
+  `parseLocalData:`): llhttp's `error` field LATCHES — once a parse
+  fails, every later `execute` returns instantly — so on the GATED arm
+  (flags & 0x40 set) an unparseable chunk is not "buffered then flushed":
+  it wedges. Every later chunk fails instantly into `appendPendingData`
+  and nothing is ever forwarded again, while the socket keeps reading.
+  Implemented as a `wedged` latch draining into `void`, with the
+  distinguishing gate kept per chunk: the SAME bytes on the UNGATED arm
+  still take `parseLocalData` verbatim (parseData's side-effect failure
+  does not gate the forward). Parse-error conditions modeled: first
+  line not request-shaped (llhttp known-method table), a colon-less
+  header line (INVALID_HEADER_TOKEN), over-64KiB accumulation, and
+  newline-less over-cap byte runs (InvalidData). Removed the earlier
+  incorrect pending-flush-ahead-of-head semantics — pendingData's
+  legitimate content (an incomplete head's early chunks) is already the
+  `head` buffer's own role. Tests rewritten to the wedge contract:
+  `a_gated_parse_error_wedges_the_pipeline` and
+  `a_gated_binary_blob_over_the_line_cap_wedges_the_pipeline` assert no
+  second message AND no EOF inside the wedge window (the origin's own
+  8s idle teardown was masquerading as a wedge close — `read_for` now
+  bounds each recv at 150ms so its deadline is honored), and the new
+  `an_ungated_parse_error_still_forwards_raw` pins the raw arm. Earlier
+  misread corrected: `parseLocalData:` is writeRemote+resume-read only —
+  pendingData is NOT flushed on the raw arm. `cargo test inbound::`
+  61/61 (exit 0); full `cargo test` 1521 pass, same 2 flaky udp/tls
+  timers pass solo; rustfmt clean.
