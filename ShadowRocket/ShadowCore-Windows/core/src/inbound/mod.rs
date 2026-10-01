@@ -676,6 +676,316 @@ fn drain_request_body(conn: &mut Conn, head: &[u8]) {
     }
 }
 
+/// How the request body is framed after its head — the parser contract
+/// `isRequestCompleted` reduces to: chunked wins over Content-Length
+/// (RFC 9112 order), a declared length bounds, else no body.
+#[derive(Clone, Copy, PartialEq)]
+enum BodyFrame {
+    None,
+    Len(usize),
+    Chunks,
+}
+
+fn body_frame(head: &[u8]) -> BodyFrame {
+    if let Some(te) = head_header_value(head, "Transfer-Encoding") {
+        if te
+            .split(|&c| c == b',')
+            .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"chunked"))
+        {
+            return BodyFrame::Chunks;
+        }
+    }
+    match head_header_value(head, "Content-Length")
+        .and_then(|v| String::from_utf8_lossy(v).trim().parse::<usize>().ok())
+    {
+        Some(n) if n > 0 => BodyFrame::Len(n),
+        _ => BodyFrame::None,
+    }
+}
+
+/// One body fragment onward — streamed to `remote`, or buffered into
+/// `sink` when the caller is collecting the body for a rewrite.
+fn fwd_fragment(
+    remote: &mut Option<&mut dyn Stream>,
+    sink: &mut Vec<u8>,
+    b: &[u8],
+) -> std::io::Result<()> {
+    match remote.as_deref_mut() {
+        Some(r) => r.write_all(b),
+        None => {
+            sink.extend_from_slice(b);
+            Ok(())
+        }
+    }
+}
+
+/// Copy `n` bytes `conn -> remote` (a Content-Length body) — or the whole
+/// chunk stream for `Chunks`: each `<hex>\r\n` line then `n+2` bytes, a
+/// `0` chunk then trailer lines to the blank line. Returns the buffered
+/// bytes when `remote` is None (the buffered-rewrite/drain path).
+fn forward_body(
+    conn: &mut Conn,
+    remote: Option<&mut dyn Stream>,
+    frame: BodyFrame,
+) -> std::io::Result<Vec<u8>> {
+    let mut remote = remote;
+    let mut sink = Vec::new();
+    match frame {
+        BodyFrame::None => {}
+        BodyFrame::Len(n) => {
+            let mut left = n;
+            while left > 0 {
+                let chunk = conn.read_n(left.min(65536))?;
+                if chunk.is_empty() {
+                    break;
+                }
+                left -= chunk.len();
+                fwd_fragment(&mut remote, &mut sink, &chunk)?;
+            }
+        }
+        BodyFrame::Chunks => loop {
+            let line = conn.read_line_bounded(4096)?;
+            if line.is_empty() {
+                break;
+            }
+            fwd_fragment(&mut remote, &mut sink, &line)?;
+            let text = String::from_utf8_lossy(&line);
+            let size =
+                usize::from_str_radix(text.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+            if size == 0 {
+                // Terminal chunk: trailer lines until the blank one.
+                loop {
+                    let t = conn.read_line_bounded(4096)?;
+                    if t.is_empty() {
+                        break;
+                    }
+                    fwd_fragment(&mut remote, &mut sink, &t)?;
+                    if t == b"\r\n" || t == b"\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut left = size + 2; // data + CRLF
+            while left > 0 {
+                let chunk = conn.read_n(left.min(65536))?;
+                if chunk.is_empty() {
+                    break;
+                }
+                left -= chunk.len();
+                fwd_fragment(&mut remote, &mut sink, &chunk)?;
+            }
+        },
+    }
+    Ok(sink)
+}
+
+/// `relaySocketDidClose:`'s client half — a pump copying remote bytes to
+/// the client; on remote EOF the client gets the FIN (the binary closes
+/// the stream) and on client-write failure the remote's write side is
+/// shut so the request loop's next write fails fast.
+fn spawn_response_pump(
+    remote: &mut Box<dyn Stream>,
+    mut client: Box<dyn Stream>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let mut rd = remote.dup().ok()?;
+    Some(std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match rd.read(&mut buf) {
+                Ok(0) => {
+                    let _ = client.shutdown_write();
+                    break;
+                }
+                Ok(n) => {
+                    if client.write_all(&buf[..n]).is_err() {
+                        let _ = rd.shutdown_write();
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }))
+}
+
+/// `parsePipelineRequestWithData:` — a forwarded connection keeps the
+/// HTTP parser on the client stream: every completed pipelined head
+/// re-runs the consult (reject/redirect/mock answer on the live socket),
+/// and a head aimed at a different `host:port` drops the remote and
+/// re-dials (`backendCloseSocket` + a fresh `lookupWithPendingData:`).
+/// Same-authority heads ride the existing remote. The remote→client
+/// direction is a raw pump per dial generation.
+fn pipeline_forward(
+    mut conn: Conn,
+    mut remote: Box<dyn Stream>,
+    consult: Arc<Consult>,
+    mut carrier: Arc<dyn Backend>,
+    mut current: String,
+    first_body: BodyFrame,
+) -> std::io::Result<()> {
+    let Some(mut answers) = conn.dup().ok() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "client stream cannot be duplicated",
+        ));
+    };
+    let mut _pump = spawn_response_pump(&mut remote, conn.dup()?);
+    // The first request's un-buffered body is still ahead of the next
+    // head on `conn` — stream it to the remote first.
+    forward_body(&mut conn, Some(&mut *remote), first_body)?;
+    let _ = remote.flush();
+    loop {
+        // Read one request head; EOF/malformed ends the connection.
+        let mut head = Vec::new();
+        let complete = loop {
+            match conn.read_line_bounded(64 * 1024) {
+                Ok(line) if line.is_empty() => break false,
+                Ok(line) => {
+                    head.extend_from_slice(&line);
+                    if head.len() > 64 * 1024 {
+                        return Ok(());
+                    }
+                    if line == b"\r\n" || line == b"\n" {
+                        break true;
+                    }
+                }
+                Err(_) => return Ok(()),
+            }
+        };
+        if !complete {
+            return Ok(());
+        }
+        let Some((target, meta)) = http::parse_forward_head(&head) else {
+            return Ok(());
+        };
+        let frame = body_frame(&head);
+        let mut req = Request::http_forward(target, head, meta);
+        let mut dial_override: Option<String> = None;
+        let mut was_direct = false;
+        let (pick, rewrite) = decide(&req, &consult);
+        match pick {
+            Pick::Reject { name, value } => {
+                match crate::reject::reject_data(name.as_deref(), value, true) {
+                    Some(answer) => {
+                        let _ = answers.write_all(&answer);
+                    }
+                    None => {}
+                }
+                // `requestDraining` — swallow the declared body and keep
+                // serving this connection.
+                let _ = forward_body(&mut conn, None, frame);
+                continue;
+            }
+            Pick::Redirect { url } => {
+                let _ = answers.write_all(&crate::reject::redirect_response(
+                    &url,
+                    req.method_get_or_head,
+                ));
+                let _ = forward_body(&mut conn, None, frame);
+                continue;
+            }
+            Pick::Drop => return Ok(()),
+            Pick::Refuse => {
+                let _ = answers.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n",
+                );
+                return Ok(());
+            }
+            Pick::Direct { backend: b, .. } => {
+                carrier = b;
+                was_direct = true;
+            }
+            Pick::Proxy {
+                backend: b, dial, ..
+            } => {
+                if let Some(b) = b {
+                    carrier = b;
+                }
+                dial_override = dial;
+            }
+        }
+        if let Some(rw) = &rewrite {
+            req.head =
+                crate::tcp_sniff::rewrite_head(&req.head, rw.host.as_deref(), rw.path.as_deref());
+            req.target = rw.target.clone();
+        } else {
+            req.head = crate::tcp_sniff::rewrite_head(&req.head, None, None);
+        }
+        // `lastHost`/`lastPort` compare the *stream's* authority — the
+        // rewrite's host re-point counts, `alwaysIPAddress`'s resolved
+        // dial override and the [Host] map do not (they're dial-only).
+        let authority = req.target.clone();
+        if let Some(d) = dial_override {
+            req.target = d;
+        }
+        if was_direct {
+            let (h, p) = split_target(&req.target);
+            if let Some(mapped) = consult.rules.resolve_ptr(h) {
+                req.target = format!("{mapped}:{p}");
+            }
+        }
+        // The declarative rewrite set on the new head — the same
+        // `scriptRequestWithBlock:` arm the first request took.
+        let url = rewrite
+            .as_ref()
+            .and_then(|r| r.url.as_deref())
+            .or(req.url.as_deref())
+            .unwrap_or("")
+            .to_string();
+        let (enabled, needs_body) = consult.rules.rewrite_request_gate(&url);
+        let mut buffered: Option<Vec<u8>> = None;
+        if enabled {
+            if needs_body {
+                buffered = Some(forward_body(&mut conn, None, frame)?);
+            }
+            if let Some(m) =
+                apply_request_rewrites(&consult.rules, &url, &mut req.head, buffered.as_mut())
+            {
+                let _ = answers.write_all(&m.response_bytes());
+                if buffered.is_none() {
+                    let _ = forward_body(&mut conn, None, frame);
+                }
+                continue;
+            }
+            if let Some(b) = &buffered {
+                let cl = b.len().to_string();
+                head_set_header(&mut req.head, "Content-Length", Some(cl.as_bytes()), false);
+            }
+        }
+        // `lastHost != host || lastPort != port` → backendCloseSocket and a
+        // fresh dial; otherwise the live remote carries the request.
+        if authority != current {
+            let next = match carrier.dial(&req.target) {
+                Ok(r) => r,
+                Err(_) => {
+                    let _ = answers.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n",
+                    );
+                    return Ok(());
+                }
+            };
+            drop(remote);
+            remote = next;
+            current = authority;
+            _pump = spawn_response_pump(&mut remote, conn.dup()?);
+        }
+        if remote.write_all(&req.head).is_err() || remote.flush().is_err() {
+            return Ok(());
+        }
+        match buffered {
+            Some(b) => {
+                if remote.write_all(&b).is_err() || remote.flush().is_err() {
+                    return Ok(());
+                }
+            }
+            None => {
+                forward_body(&mut conn, Some(&mut *remote), frame)?;
+            }
+        }
+    }
+}
+
 /// `socket:didAcceptNewSocket:` — the share-listener accept gate. A peer
 /// whose address cannot be parsed is disconnected outright; a non-loopback
 /// peer is disconnected unless a share feature (`config & 0x18`) is on.
@@ -911,6 +1221,10 @@ fn handle(
     } else if req.reply == Reply::HttpForward {
         req.head = crate::tcp_sniff::rewrite_head(&req.head, None, None);
     }
+    // The stream authority `lastHost`/`lastPort` compare against on the
+    // next pipelined request — the rewrite's re-point counts, the
+    // dial-only overrides do not.
+    let authority = req.target.clone();
     if let Some(d) = dial_override {
         req.target = d;
     }
@@ -1098,13 +1412,33 @@ fn handle(
     if !req.head.is_empty() && (remote.write_all(&req.head).is_err() || remote.flush().is_err()) {
         return Ok(());
     }
-    if let Some(body) = rewrite_body {
-        if remote.write_all(&body).is_err() || remote.flush().is_err() {
+    if let Some(body) = &rewrite_body {
+        if remote.write_all(body).is_err() || remote.flush().is_err() {
             return Ok(());
         }
     }
     // The stream is live now: the eviction pass may only touch it once its
     // `lastActive` goes stale — byte movement stamps that field.
+    if req.reply == Reply::HttpForward {
+        if let Some(consult) = consult {
+            // `socket:didReadData:`'s -11 arm — the client side of a
+            // forwarded connection keeps parsing: each pipelined head
+            // re-consults and may answer or re-dial. The remote→client
+            // direction is a raw pump inside `pipeline_forward`. The
+            // first request's declared body (when it wasn't buffered for
+            // a body rewrite) still sits on `conn` — it is streamed to
+            // the remote before the next head is parsed.
+            let first_body = match rewrite_body {
+                Some(_) => BodyFrame::None,
+                None => body_frame(&req.head),
+            };
+            if let Some(e) = &entry {
+                e.stamp();
+                e.state.store(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return pipeline_forward(conn, remote, consult, carrier, authority, first_body);
+        }
+    }
     let client: Box<dyn Stream> = match &entry {
         Some(e) => {
             e.stamp();
@@ -3656,6 +3990,296 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
         drop(c);
         h.join().unwrap().unwrap();
+    }
+
+    /// A backend whose dial target picks a local listener — for the
+    /// pipeline re-dial tests.
+    struct ByName(
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Vec<(String, std::net::SocketAddr)>,
+    );
+    impl Backend for ByName {
+        fn name(&self) -> &str {
+            "by-name"
+        }
+        fn dial(&self, target: &str) -> std::io::Result<Box<dyn Stream>> {
+            self.0.lock().unwrap().push(target.to_string());
+            let addr = self
+                .1
+                .iter()
+                .find(|(k, _)| k == target)
+                .map(|(_, a)| *a)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "unmapped"))?;
+            Ok(Box::new(TcpStreamBox(TcpStream::connect(addr)?)))
+        }
+    }
+
+    /// An origin that answers `requests` heads on one accepted conn —
+    /// each reply is `HTTP/1.1 200 OK` with a `res-N` body — then holds
+    /// briefly so the proxy sees the close after the last answer.
+    fn canned_origin(requests: usize) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            let mut done = 0;
+            while done < requests {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&b[..n]);
+                        while let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..p + 4).collect();
+                            let _ = tx.send(String::from_utf8_lossy(&head).into_owned());
+                            let body = format!("res-{done}");
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            if s.write_all(reply.as_bytes()).is_err() {
+                                return;
+                            }
+                            done += 1;
+                            if done >= requests {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        (addr, rx)
+    }
+
+    /// Read the client until `marker` appears `n` times (or a 5s
+    /// deadline) — pipelined answers can arrive in any chunking.
+    fn read_until_count(c: &mut TcpStream, marker: &[u8], n: usize) -> Vec<u8> {
+        let mut rep = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let seen = rep.windows(marker.len()).filter(|w| *w == marker).count();
+            if seen >= n {
+                return rep;
+            }
+            let mut b = [0u8; 2048];
+            match c.read(&mut b) {
+                Ok(0) => return rep,
+                Ok(m) => rep.extend_from_slice(&b[..m]),
+                Err(_) => return rep,
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {marker:?} x{n}: {}",
+                String::from_utf8_lossy(&rep)
+            );
+        }
+    }
+
+    /// Read the client until every marker has appeared (or a 5s
+    /// deadline) — an answer and a mock can arrive in either order.
+    fn read_until_all(c: &mut TcpStream, markers: &[&[u8]]) -> Vec<u8> {
+        let mut rep = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if markers
+                .iter()
+                .all(|m| rep.windows(m.len()).any(|w| w == *m))
+            {
+                return rep;
+            }
+            let mut b = [0u8; 2048];
+            match c.read(&mut b) {
+                Ok(0) => return rep,
+                Ok(m) => rep.extend_from_slice(&b[..m]),
+                Err(_) => return rep,
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {markers:?}: {}",
+                String::from_utf8_lossy(&rep)
+            );
+        }
+    }
+
+    /// `parsePipelineRequestWithData:` — a completed second head on the
+    /// forwarded client socket re-runs the consult; the same authority
+    /// (`lastHost`/`lastPort` unchanged) rides the existing remote — one
+    /// dial, two requests on one upstream connection.
+    #[test]
+    fn a_pipelined_second_request_rides_the_same_remote() {
+        let (origin, got) = canned_origin(2);
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult("FINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n\
+              GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n",
+        )
+        .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 2);
+        let text = String::from_utf8_lossy(&rep);
+        assert!(
+            text.contains("res-0") && text.contains("res-1"),
+            "both replies arrived on one client conn: {text}"
+        );
+        let first = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            first.starts_with("GET http://o.test/a HTTP/1.1\r\n"),
+            "{first}"
+        );
+        assert!(
+            second.starts_with("GET http://o.test/b HTTP/1.1\r\n"),
+            "{second}"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["o.test:80".to_string()],
+            "same authority = one dial"
+        );
+    }
+
+    /// `lastHost != host` — a pipelined head at a different authority
+    /// drops the old remote and re-dials (`backendCloseSocket` + a fresh
+    /// `lookupWithPendingData:`).
+    #[test]
+    fn a_pipelined_request_to_a_new_authority_redials() {
+        let (a_addr, a_got) = canned_origin(1);
+        let (b_addr, b_got) = canned_origin(1);
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(ByName(
+            Arc::clone(&targets),
+            vec![
+                ("a.test:80".to_string(), a_addr),
+                ("b.test:80".to_string(), b_addr),
+            ],
+        ));
+        let consult = consult("FINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"GET http://a.test/1 HTTP/1.1\r\nHost: a.test\r\n\r\n\
+              GET http://b.test/2 HTTP/1.1\r\nHost: b.test\r\n\r\n",
+        )
+        .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 2);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("res-0"),
+            "both replies arrived: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        assert!(a_got
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .starts_with("GET http://a.test/1"));
+        assert!(b_got
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .starts_with("GET http://b.test/2"));
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["a.test:80".to_string(), "b.test:80".to_string()],
+            "the authority change closed the old remote and re-dialled"
+        );
+    }
+
+    /// The second head runs the same consult — a pipelined request that
+    /// hits `[Map Local]` takes the canned answer on the live socket and
+    /// never dials.
+    #[test]
+    fn a_pipelined_request_can_be_answered_by_map_local() {
+        let (origin, _got) = canned_origin(1);
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult(
+            "[Map Local]\nmock\\.test status-code=200 data=local!\nFINAL,DIRECT\n",
+            None,
+            Some(direct),
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n\
+              GET http://mock.test/x HTTP/1.1\r\nHost: mock.test\r\n\r\n",
+        )
+        .unwrap();
+        let rep = read_until_all(&mut c, &[b"res-0", b"local!"]);
+        let text = String::from_utf8_lossy(&rep);
+        assert!(text.contains("http/1.1 200 OK\r\n"), "{text}");
+        assert!(
+            text.contains("res-0"),
+            "the first reply still arrived: {text}"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["o.test:80".to_string()],
+            "the mock never dialled"
+        );
+    }
+
+    /// A REJECT mid-pipeline answers `reject200Data`'s empty 200 (the
+    /// unnamed value-decode arm a DOMAIN rule takes), drains the declared
+    /// body, and the connection keeps serving — the third request still
+    /// reaches the origin.
+    #[test]
+    fn a_pipelined_reject_drains_and_keeps_serving() {
+        let (origin, got) = canned_origin(2);
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult("DOMAIN,bad.test,REJECT\nFINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n\
+              POST http://bad.test/x HTTP/1.1\r\nHost: bad.test\r\nContent-Length: 4\r\n\r\nbody\
+              GET http://o.test/c HTTP/1.1\r\nHost: o.test\r\n\r\n",
+        )
+        .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 2);
+        let text = String::from_utf8_lossy(&rep);
+        assert!(
+            text.contains("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"),
+            "the pipelined reject answered the canned empty 200: {text}"
+        );
+        assert!(got
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .contains("o.test/a"));
+        assert!(
+            got.recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .contains("o.test/c"),
+            "the post-reject request was still served"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+        assert_eq!(
+            *targets.lock().unwrap(),
+            vec!["o.test:80".to_string()],
+            "the reject never dialled and the third request reused the remote"
+        );
     }
 
     /// A CONNECT is not a plain-HTTP request — the same nameless REJECT

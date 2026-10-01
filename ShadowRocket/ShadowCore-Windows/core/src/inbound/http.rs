@@ -90,6 +90,57 @@ pub fn handshake(c: &mut Conn, auth: Option<&ShareAuth>) -> Result<Request, Stri
     Ok(Request::http_forward(target, head, meta))
 }
 
+/// `parsePipelineRequestWithData:`'s head side — re-parse a pipelined
+/// request head (already buffered verbatim) the same way `handshake`
+/// reads one: method + request-target, the metadata-capture headers, and
+/// the resolved `host:port`. `None` on a head that isn't a request.
+pub(crate) fn parse_forward_head(head: &[u8]) -> Option<(String, super::HttpMeta)> {
+    let end = head.windows(2).position(|w| w == b"\r\n")?;
+    let text = String::from_utf8_lossy(&head[..end]);
+    let mut parts = text.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    if method.is_empty() || method.eq_ignore_ascii_case("CONNECT") {
+        // A CONNECT mid-stream is not a forward head (`method != 5` arm).
+        return None;
+    }
+    let target = parts.next().unwrap_or("");
+    let mut meta = super::HttpMeta {
+        url: target.to_string(),
+        method_get_or_head: method.eq_ignore_ascii_case("GET")
+            || method.eq_ignore_ascii_case("HEAD"),
+        ..Default::default()
+    };
+    let mut host_header: Option<Vec<u8>> = None;
+    let mut pos = end + 2;
+    while pos < head.len() {
+        let line_end = head[pos..]
+            .iter()
+            .position(|&c| c == b'\n')
+            .map(|i| pos + i + 1)
+            .unwrap_or(head.len());
+        let line = head[pos..line_end]
+            .strip_suffix(b"\r\n")
+            .unwrap_or(&head[pos..line_end]);
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&x| x == b':') {
+            let name = &line[..colon];
+            let value = &line[colon + 1..];
+            if name.eq_ignore_ascii_case(b"host") {
+                host_header = Some(value.to_vec());
+            } else if name.eq_ignore_ascii_case(b"user-agent") {
+                meta.user_agent = Some(String::from_utf8_lossy(trim_ascii(value)).into_owned());
+            } else if name.eq_ignore_ascii_case(b"x-surge-policy") {
+                meta.policy = Some(String::from_utf8_lossy(trim_ascii(value)).into_owned());
+            }
+        }
+        pos = line_end;
+    }
+    Some((forward_target(target, host_header.as_deref())?, meta))
+}
+
 /// `splitNetLocation:host:port:` over the authority an `http://` URI or a
 /// `Host` header carries — `host:port`, with 80 when the port is absent or
 /// out of `intValue`'s accepted range.

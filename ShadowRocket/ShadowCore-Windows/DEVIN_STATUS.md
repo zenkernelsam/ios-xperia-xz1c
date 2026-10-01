@@ -2511,3 +2511,31 @@ when `features & 2`, the MITM-size buffer) and `backendNextReadLength`
 when the backend declares a frame size. Ours was 30s read+write during
 handshake — now 5s read-only, writes untimed, relay unchanged.
 `cargo test inbound::` 50/50.
+
+## A127 — `parsePipelineRequestWithData:` — forwarded-conn keep-alive loop
+
+A forwarded (`0x1800`-flag) HTTP connection now keeps parsing the client
+stream instead of falling into a blind one-shot relay, matching the
+`-11` read arm: each completed head re-runs the full consult
+(`ruleOfUrl:userAgent:host:port:` + the declarative rewrite set +
+map-local/reject/redirect arms answered on the live socket, body
+drained per `requestDraining`), rewrites the head via
+`rewriteRequestWithHost:path:hop:`, and compares the stream authority
+(`lastHost`/`lastPort`, post-url-rewrite, pre dial-override/[Host]) —
+same authority reuses the remote, changed authority drops it
+(`backendCloseSocket`) and re-dials through the newly picked carrier.
+Bodies frame by Content-Length or chunked per `isRequestCompleted`;
+the remote→client side is a raw pump per dial generation. Residual:
+a re-dialed remote's old pump thread lingers until the origin closes
+(write-FIN sent via drop; no read shutdown exists on `Stream`).
+
+`http::parse_forward_head` parses a buffered head — forward_target
+resolution, UA/X-Surge-Policy/url capture, GET-or-HEAD flag —
+rejecting mid-stream CONNECT (still `connectUnsupported`'s close).
+
+Regression: same-authority reuse (1 dial/2 requests), authority-change
+re-dial, pipelined map-local answer, and reject-drain-continue.
+`cargo test inbound::` 54/54 (x5 stable), `cargo test` 1515+ pass;
+the only failure is the unrelated flaky
+`tls::tests::shutdown_write_queues_close_notify_once_and_fins_after_the_drain`
+(passes solo).
