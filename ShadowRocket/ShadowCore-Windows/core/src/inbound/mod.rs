@@ -614,6 +614,17 @@ fn apply_request_rewrites(
                         *b = s.into_bytes();
                     }
                 }
+                // `DLWJQManager processJSONString:` — the jq program's first
+                // output replaces the buffered body; failures pass it
+                // through untouched.
+                crate::rules::RewriteAction::Jq {
+                    response: false,
+                    program,
+                } => {
+                    if let Some(b) = body.as_deref_mut() {
+                        *b = crate::jq::run(program, b);
+                    }
+                }
                 crate::rules::RewriteAction::Mock(m) => {
                     mock = Some(crate::rules::MapLocal {
                         status: m.status,
@@ -4466,6 +4477,101 @@ mod tests {
         let got = String::from_utf8_lossy(&rx.recv().unwrap()).into_owned();
         assert!(got.contains("Content-Length: 11\r\n"), "{got}");
         assert!(got.ends_with("world world"), "{got}");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `http-request-jq` — `DLWJQManager processJSONString:`: the buffered
+    /// body is the jq input, the first output re-serializes it, and the
+    /// head's `Content-Length` tracks the rewritten size.
+    #[test]
+    fn a_jq_rewrite_buffers_and_rewrites_the_json_body() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 4096];
+            let mut got = Vec::new();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            while !got.ends_with(br#"{"count":2,"tag":"x","extra":"yes"}"#) {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&b[..n]),
+                }
+            }
+            tx.send(got).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult(
+            "[Body Rewrite]\n\
+             http-request-jq jq\\.test .count = 2 | .extra = \"yes\"\n\
+             FINAL,DIRECT\n",
+            None,
+            None,
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, Some(consult), None, None));
+        c.write_all(
+            b"POST http://jq.test/x HTTP/1.1\r\nHost: jq.test\r\nContent-Length: 21\r\n\r\n{\"count\":1,\"tag\":\"x\"}",
+        )
+        .unwrap();
+        let got = String::from_utf8_lossy(&rx.recv().unwrap()).into_owned();
+        // 21 -> 35 bytes: the head's Content-Length tracks the rewrite.
+        assert!(got.contains("Content-Length: 35\r\n"), "{got}");
+        assert!(
+            got.ends_with(r#"{"count":2,"tag":"x","extra":"yes"}"#),
+            "{got}"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A body that is not JSON passes a jq rewrite untouched —
+    /// `jv_parse` invalid short-circuits `processJSONString:`.
+    #[test]
+    fn a_jq_rewrite_leaves_a_non_json_body_alone() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 4096];
+            let mut got = Vec::new();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            while !got.ends_with(b"plain text body") {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&b[..n]),
+                }
+            }
+            tx.send(got).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult(
+            "[Body Rewrite]\n\
+             http-request-jq jq2\\.test .count = 2\n\
+             FINAL,DIRECT\n",
+            None,
+            None,
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, Some(consult), None, None));
+        c.write_all(
+            b"POST http://jq2.test/x HTTP/1.1\r\nHost: jq2.test\r\nContent-Length: 15\r\n\r\nplain text body",
+        )
+        .unwrap();
+        let got = String::from_utf8_lossy(&rx.recv().unwrap()).into_owned();
+        assert!(got.contains("Content-Length: 15\r\n"), "{got}");
+        assert!(got.ends_with("plain text body"), "{got}");
         drop(c);
         h.join().unwrap().unwrap();
     }

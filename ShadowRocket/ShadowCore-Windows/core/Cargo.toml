@@ -69,6 +69,13 @@ reed-solomon-erasure = "6.0.0"
 pbkdf2 = "0.13.0"
 twofish = "0.8"
 ml-kem = { version = "=0.2.3", features = ["deterministic"] }
+# `http-request-jq`/`http-response-jq` body rewrites — the original links the
+# C jq engine (`DLWJQManager` wraps `jq_init`/`jq_compile`); jaq is the pure-
+# Rust implementation so the program compiles and runs identically without
+# vendoring C.
+jaq-core = "=3.1.1"
+jaq-json = "=2.0.3"
+jaq-std = "=3.0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_Security", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }

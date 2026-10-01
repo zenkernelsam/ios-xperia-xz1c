@@ -35,6 +35,7 @@ mod h3;
 mod icmp;
 mod inbound;
 mod io_util;
+mod jq;
 mod lea;
 mod mux_cool;
 mod net;

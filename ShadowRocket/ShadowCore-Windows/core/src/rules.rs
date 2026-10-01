@@ -912,8 +912,8 @@ impl RegexRule {
 // (`-[DLWHTTPRewriteManager lookupWithUrlString:]` → `match:` is
 // `rangeOfFirstMatchInString`, i.e. unanchored).
 
-/// `DLWHTTPRewriteAction` — `type` 1 request / 2 response (the `-jq` pair
-/// 3/4 never survives the parsers); `actionType` 0 header, 1 body, 2 mock.
+/// `DLWHTTPRewriteAction` — `type` 1 request / 2 response / 3 request-jq /
+/// 4 response-jq; `actionType` 0 header, 1 body, 2 mock.
 pub enum RewriteAction {
     /// `DLWHeaderRewriteAction`. `behavior`: 1 `header-add`, 2 `header-del`,
     /// 3 `header-replace`, 4 `header-replace-regex`.
@@ -933,6 +933,13 @@ pub enum RewriteAction {
         response: bool,
         replaces: Vec<(regex::Regex, String)>,
     },
+    /// `DLWBodyRewriteAction` type 3/4 — the pattern tail is a jq program;
+    /// `executeWithString:` feeds the buffered body through
+    /// `DLWJQManager processJSONString:` (JSON in, first output out — a
+    /// string unquoted, anything else compact-serialized; any failure
+    /// returns the body untouched). The program text is stored rather than
+    /// the compiled filter so the rules stay `Send + Sync`.
+    Jq { response: bool, program: String },
     /// `DLWMapLocalAction` — `type` 1 / `actionType` 2; the request phase
     /// short-circuits into `sendHTTPRewriteMock`.
     Mock(MapLocal),
@@ -1094,7 +1101,7 @@ impl HttpRewrite {
     pub fn request_enabled(&self) -> bool {
         self.actions.iter().any(|a| match a {
             RewriteAction::Header { response, .. } => !response,
-            RewriteAction::Body { response, .. } => !response,
+            RewriteAction::Body { response, .. } | RewriteAction::Jq { response, .. } => !response,
             RewriteAction::Mock(_) => true,
         })
     }
@@ -1102,9 +1109,9 @@ impl HttpRewrite {
     /// `isRequestBodyRequired` — a request-side body action makes the
     /// original buffer the whole request before acting.
     pub fn request_body_required(&self) -> bool {
-        self.actions
-            .iter()
-            .any(|a| matches!(a, RewriteAction::Body { response, .. } if !response))
+        self.actions.iter().any(|a| {
+            matches!(a, RewriteAction::Body { response, .. } | RewriteAction::Jq { response, .. } if !response)
+        })
     }
 }
 
@@ -1346,9 +1353,9 @@ fn parse_header_rewrite_line(line: &str) -> Option<(String, RewriteAction)> {
 }
 
 /// `parseBodyWithString:` — `[type] <pattern> <body-pattern>`; unlike the
-/// header grammar the type token is REQUIRED (`(v5-1) <= 3`), and the
-/// jq types DO parse here (they count as request/response body actions
-/// but the transform needs a jq engine — parked).
+/// header grammar the type token is REQUIRED (`(v5-1) <= 3`). The jq types
+/// build a `DLWJQManager` — `initWithType:pattern:` returns nil when
+/// `jq_compile` fails, so a bad program drops the whole rule line.
 fn parse_body_rewrite_line(line: &str) -> Option<(String, RewriteAction)> {
     let mut t = RewriteTok::new(line);
     let first = t.next()?;
@@ -1361,18 +1368,26 @@ fn parse_body_rewrite_line(line: &str) -> Option<(String, RewriteAction)> {
     };
     let pattern = t.next()?;
     let body = t.last()?;
+    if jq {
+        if !crate::jq::compiles(&body) {
+            return None;
+        }
+        return Some((
+            pattern,
+            RewriteAction::Jq {
+                response,
+                program: body,
+            },
+        ));
+    }
     // `initWithType:pattern:` — the body string tokenizes into
     // alternating regex/template pairs (caseless, bad regexes dropped).
-    // jq types build a `DLWJQManager` instead — we keep the action (it
-    // counts toward the request gate) with no replaces.
     let mut replaces = Vec::new();
-    if !jq {
-        let mut bt = RewriteTok::new(&body);
-        while let Some(re) = bt.next() {
-            let Some(template) = bt.next() else { break };
-            if let Ok(re) = regex::RegexBuilder::new(&re).case_insensitive(true).build() {
-                replaces.push((re, template));
-            }
+    let mut bt = RewriteTok::new(&body);
+    while let Some(re) = bt.next() {
+        let Some(template) = bt.next() else { break };
+        if let Ok(re) = regex::RegexBuilder::new(&re).case_insensitive(true).build() {
+            replaces.push((re, template));
         }
     }
     Some((pattern, RewriteAction::Body { response, replaces }))
@@ -6720,10 +6735,11 @@ mod tests {
             .is_none());
     }
 
-    /// The `-jq` types never survive `parseHeaderRewriteWithString:` —
-    /// `(v5-1) <= 3` bounds the accepted type index.
+    /// `parseHeaderWithString:` — a `-jq` type fails the `(v5-1) <= 1` gate
+    /// even in the header grammar, so only the plain `http-response` line
+    /// registers.
     #[test]
-    fn jq_rewrite_types_do_not_parse() {
+    fn jq_types_do_not_parse_in_the_header_grammar() {
         let rules = load(
             "[Header Rewrite]\n\
              http-request-jq x\\.test header-add A b\n\
@@ -6777,6 +6793,40 @@ mod tests {
         assert_eq!(rules.rewrite_request_gate("http://d.test/"), (false, false));
         // A map-local action counts as request-enabled on its own.
         assert_eq!(rules.rewrite_request_gate("http://e.test/"), (true, false));
+    }
+
+    /// `parseBodyWithString:` types 3/4 — a `http-request-jq` line's tail is
+    /// the jq program verbatim (spaces included); `jq_compile` failing drops
+    /// the line, and the action still counts as request-body-required.
+    #[test]
+    fn a_jq_body_rewrite_parses_and_gates_the_body() {
+        let rules = load(
+            "[Body Rewrite]\n\
+             http-request-jq j\\.test .a = 2\n\
+             http-response-jq k\\.test .b = 3\n\
+             http-request-jq bad\\.test this is | not jq\n",
+        )
+        .unwrap();
+        let j = rules
+            .rewrite_rules_matching("j.test")
+            .next()
+            .and_then(|r| {
+                r.actions.iter().find_map(|a| match a {
+                    RewriteAction::Jq { response, program } => Some((*response, program.clone())),
+                    _ => None,
+                })
+            })
+            .unwrap();
+        assert_eq!(j, (false, ".a = 2".to_string()));
+        assert_eq!(rules.rewrite_request_gate("http://j.test/"), (true, true));
+        // The response-jq action parses but is response-side.
+        assert!(rules
+            .rewrite_rules_matching("k.test")
+            .flat_map(|r| &r.actions)
+            .any(|a| matches!(a, RewriteAction::Jq { response: true, .. })));
+        assert_eq!(rules.rewrite_request_gate("http://k.test/"), (false, false));
+        // `jq_compile` failed → `initWithType:pattern:` nil → line dropped.
+        assert_eq!(rules.rewrite_rules_matching("bad.test").count(), 0);
     }
 
     /// `parseMapLocalWithString:` — `status-code` under 100 stores 200,

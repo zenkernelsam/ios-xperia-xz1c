@@ -2746,3 +2746,29 @@ A127 follow-up 10 — read-side verification sweep, no divergence; four
     script mode (`requestHeaders`/`scriptStreamWriteRemote*` — the
     `DLWLuaBackend` protocol engine is implemented; per-flow script
     hooks on proxy streams are not).
+
+A127 follow-up 11 — `http-request-jq`/`http-response-jq` implemented
+  (`core/src/jq.rs` new; `rules.rs`, `inbound/mod.rs`, `Cargo.toml`):
+  `DLWJQManager` wraps libjq (`jq_init`/`jq_compile` at
+  `initWithType:pattern:` — a failed compile drops the rule line);
+  `processJSONString:` (0x1001d6430) parses the body via `jv_parse`,
+  runs `jq_start`/`jq_next`, returns the FIRST output — JV_KIND_STRING
+  raw (no quotes), any other kind re-serialized compact — and passes the
+  input through on invalid JSON, a jq error, or an empty output stream.
+  Implemented with jaq (`jaq-core 3.1.1`, `jaq-std 3.0.3`,
+  `jaq-json 2.0.3` — pure Rust, no C): `RewriteAction::Jq{response,
+  program}` stores the program text (compiled `Filter` is !Send; the
+  rules are Arc-shared, so compile happens per execution — the rewrite
+  path is rare). `request_enabled`/`request_body_required` count it,
+  so the body is buffered before the transform and the head's
+  `Content-Length` is re-pinned afterwards. The `-jq` pair still fails
+  `(v5-1) >= 2` in the header grammar (line dropped). Regressions:
+  jq:: 7 unit tests (rewrite, unquoted string, non-JSON/error/empty
+  pass-through, first-output-only, compile gate) +
+  rules::a_jq_body_rewrite_parses_and_gates_the_body +
+  inbound::a_jq_rewrite_buffers_and_rewrites_the_json_body (21->35B
+  body, CL 35 asserted) +
+  inbound::a_jq_rewrite_leaves_a_non_json_body_alone. Focused
+  inbound::+rules::+jq:: 165/165 (exit 0); full `cargo test` 1543 pass,
+  3 parallel-load flakes (2 dns_tunnel upstream-refusal/merge timing +
+  a_pipelined_reject loopback) all pass solo (exit 0); rustfmt clean.
