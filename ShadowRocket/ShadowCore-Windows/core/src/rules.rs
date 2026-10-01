@@ -914,6 +914,7 @@ impl RegexRule {
 
 /// `DLWHTTPRewriteAction` — `type` 1 request / 2 response / 3 request-jq /
 /// 4 response-jq; `actionType` 0 header, 1 body, 2 mock.
+#[derive(Clone)]
 pub enum RewriteAction {
     /// `DLWHeaderRewriteAction`. `behavior`: 1 `header-add`, 2 `header-del`,
     /// 3 `header-replace`, 4 `header-replace-regex`.
@@ -949,6 +950,7 @@ pub enum RewriteAction {
 /// default 200), a `header` dict (`"k: v|k: v"`), and a `data-type` body:
 /// `file` (0), `base64` (2), `tiny-gif` (1), `video` (4), else the `data`
 /// string utf8 (3).
+#[derive(Clone)]
 pub struct MapLocal {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -1033,7 +1035,7 @@ const CANNED_MP4_B64: &str = "AAAAGGZ0eXBpc29tAAAAAGlzb21tcDQxAAAACGZyZWUAAAAmbW
 
 /// `NSHTTPURLResponse httpMessageDescriptionForResponseCode:` — the reason
 /// table used for the mock status line.
-fn status_reason(code: u16) -> &'static str {
+pub(crate) fn status_reason(code: u16) -> &'static str {
     match code {
         100 => "Continue",
         101 => "Switching Protocols",
@@ -1111,6 +1113,27 @@ impl HttpRewrite {
     pub fn request_body_required(&self) -> bool {
         self.actions.iter().any(|a| {
             matches!(a, RewriteAction::Body { response, .. } | RewriteAction::Jq { response, .. } if !response)
+        })
+    }
+
+    /// `-[DLWHTTPRewriteSet isResponseEnabled]` — `responseEnabled` defaults
+    /// on; the counter gate is any response-side header or body action
+    /// (`addAction:` bumps `responseHeaderCount`/`responseBodyCount`; a mock
+    /// counts on the request side only).
+    pub fn response_enabled(&self) -> bool {
+        self.actions.iter().any(|a| match a {
+            RewriteAction::Header { response, .. }
+            | RewriteAction::Body { response, .. }
+            | RewriteAction::Jq { response, .. } => *response,
+            RewriteAction::Mock(_) => false,
+        })
+    }
+
+    /// `isResponseBodyRequired` — a response-side body action makes the
+    /// original buffer the whole response before acting.
+    pub fn response_body_required(&self) -> bool {
+        self.actions.iter().any(|a| {
+            matches!(a, RewriteAction::Body { response, .. } | RewriteAction::Jq { response, .. } if *response)
         })
     }
 }
@@ -3525,6 +3548,19 @@ impl Rules {
         for r in self.http_reviews_iter(url) {
             enabled |= r.request_enabled();
             body |= r.request_body_required();
+        }
+        (enabled, body)
+    }
+
+    /// The response-side gate — `isResponseEnabled`/`isResponseBodyRequired`
+    /// over the matched rules. Body-required means the original buffers the
+    /// whole response through `DLWHTTPMessage` before rewriting.
+    pub fn rewrite_response_gate(&self, url: &str) -> (bool, bool) {
+        let mut enabled = false;
+        let mut body = false;
+        for r in self.http_reviews_iter(url) {
+            enabled |= r.response_enabled();
+            body |= r.response_body_required();
         }
         (enabled, body)
     }

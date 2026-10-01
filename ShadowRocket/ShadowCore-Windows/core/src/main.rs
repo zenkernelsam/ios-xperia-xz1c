@@ -32,6 +32,7 @@ mod group_test;
 mod h2;
 mod h2mux;
 mod h3;
+mod httpmsg;
 mod icmp;
 mod inbound;
 mod io_util;

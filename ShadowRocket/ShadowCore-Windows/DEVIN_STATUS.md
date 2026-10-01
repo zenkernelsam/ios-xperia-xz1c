@@ -2772,3 +2772,30 @@ A127 follow-up 11 — `http-request-jq`/`http-response-jq` implemented
   inbound::+rules::+jq:: 165/165 (exit 0); full `cargo test` 1543 pass,
   3 parallel-load flakes (2 dns_tunnel upstream-refusal/merge timing +
   a_pipelined_reject loopback) all pass solo (exit 0); rustfmt clean.
+
+A127 follow-up 12 — response-side HTTP rewrites (`http-response*`):
+  the `DLWHTTPMessage` model (`core/src/httpmsg.rs`) plus the armed
+  response pump and per-consult `RespArm`/`RespArmCell` now cover the
+  binary's `scriptStreamWriteLocalWithData:` semantics: a matched
+  response-side set buffers the answer, head-only actions emit at head
+  completion while body actions wait for `done`, `exec_actions` runs
+  header ops / regex body / jq / mock in rule order, `unzipBody`
+  decodes CE/TE before body actions, `messageData` reserializes and
+  the one-shot `enabled` flag is consumed (`_responseEnabled` semantic
+  — later responses pass raw until the next consult re-arms).
+  Fidelity fix found by test: `begin_message` (llhttp
+  `on_message_begin`) must fire at the first real token of the next
+  message, NOT on a keep-alive preamble CRLF — a `\r\n` coalesced with
+  the body tail was wiping `done` before the pump's gate saw it.
+  Environment finding: this host's loopback intermittently holds the
+  final fragment of an outbound stream until a following segment or
+  the socket drops (seen before as the 8s stall); test origins now
+  send a sacrificial trailing `\r\n` (`raw_origin` always,
+  `padded_canned_origin` for the multi-response case) — protocol-legal
+  keep-alive preamble that the parser skips. Assertions switched from
+  `ends_with` to `contains` where the padding can trail the body.
+  Tests: 5 inbound integration tests (header-add, body regex+CL
+  reframe, jq reframe, per-consult one-shot/raw, gzip decode+rewrite);
+  inbound:: 78/78 (exit 0); httpmsg:: 17/17 (exit 0); full
+  `cargo test` 1569 passed 0 failed 157 ignored in 54.83s (exit 0);
+  cargo fmt --check clean (exit 0).

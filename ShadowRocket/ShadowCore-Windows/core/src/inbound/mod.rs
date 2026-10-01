@@ -501,150 +501,6 @@ fn head_header_value<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {
     None
 }
 
-/// `setHeaderField:value:` / `removeHeaderField:` — collapse every `name`
-/// line into one `name: value` (or drop them all when `value` is None),
-/// appended ahead of the closing blank line. `only_if_present` is
-/// `header-replace`'s gate.
-fn head_set_header(head: &mut Vec<u8>, name: &str, value: Option<&[u8]>, only_if_present: bool) {
-    let mut lines: Vec<Vec<u8>> = Vec::new();
-    let mut found = false;
-    let mut pos = match head.iter().position(|&c| c == b'\n') {
-        Some(i) => i + 1,
-        None => return,
-    };
-    let request_line_end = pos;
-    while pos < head.len() {
-        let end = head[pos..]
-            .iter()
-            .position(|&c| c == b'\n')
-            .map(|i| pos + i + 1)
-            .unwrap_or(head.len());
-        let bare = head[pos..end]
-            .strip_suffix(b"\r\n")
-            .unwrap_or(&head[pos..end]);
-        if bare.is_empty() {
-            break;
-        }
-        let matches = bare
-            .iter()
-            .position(|&c| c == b':')
-            .map(|c| bare[..c].eq_ignore_ascii_case(name.as_bytes()))
-            .unwrap_or(false);
-        if matches {
-            found = true;
-        } else {
-            lines.push(bare.to_vec());
-        }
-        pos = end;
-    }
-    if only_if_present && !found {
-        return;
-    }
-    let mut out = head[..request_line_end].to_vec();
-    for l in lines {
-        out.extend_from_slice(&l);
-        out.extend_from_slice(b"\r\n");
-    }
-    if let Some(v) = value {
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(v);
-        out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b"\r\n");
-    *head = out;
-}
-
-/// `executeWithHTTPRequest:` on the forwarded head — every matching rule's
-/// request-side actions in rule order: header edits touch the pending
-/// head, a request body action rewrites the buffered body, and a
-/// `map-local` mock aborts the run and is returned for
-/// `sendHTTPRewriteMock`.
-fn apply_request_rewrites(
-    rules: &crate::rules::Rules,
-    url: &str,
-    head: &mut Vec<u8>,
-    mut body: Option<&mut Vec<u8>>,
-) -> Option<crate::rules::MapLocal> {
-    if url.is_empty() {
-        return None;
-    }
-    let mut mock = None;
-    'outer: for rule in rules.rewrite_rules_matching(url) {
-        for act in &rule.actions {
-            match act {
-                crate::rules::RewriteAction::Header {
-                    response: false,
-                    behavior,
-                    name,
-                    value,
-                    replace,
-                } => match behavior {
-                    // header-add → `setHeaderField:` unconditionally.
-                    1 => head_set_header(head, name, Some(value.as_bytes()), false),
-                    // header-del → `names` (the `|` split), each removed.
-                    2 => {
-                        for n in name.split('|') {
-                            head_set_header(head, n.trim(), None, false);
-                        }
-                    }
-                    // header-replace → only when the field exists.
-                    3 => head_set_header(head, name, Some(value.as_bytes()), true),
-                    // header-replace-regex → value through
-                    // `stringByReplacingMatchesInString:withTemplate:`.
-                    _ => {
-                        if let (Some(re), Some(cur)) = (replace, head_header_value(head, name)) {
-                            let cur = String::from_utf8_lossy(cur).into_owned();
-                            let nv = re.replace_all(&cur, value.as_str());
-                            head_set_header(head, name, Some(nv.as_bytes()), false);
-                        }
-                    }
-                },
-                // `DLWBodyRewriteAction executeWithString:` — the buffered
-                // body takes every regex/template pair in order.
-                crate::rules::RewriteAction::Body {
-                    response: false,
-                    replaces,
-                } => {
-                    if let Some(b) = body.as_deref_mut() {
-                        let mut s = String::from_utf8_lossy(b).into_owned();
-                        for (re, tpl) in replaces {
-                            s = re.replace_all(&s, tpl.as_str()).into_owned();
-                        }
-                        *b = s.into_bytes();
-                    }
-                }
-                // `DLWJQManager processJSONString:` — the jq program's first
-                // output replaces the buffered body; failures pass it
-                // through untouched.
-                crate::rules::RewriteAction::Jq {
-                    response: false,
-                    program,
-                } => {
-                    if let Some(b) = body.as_deref_mut() {
-                        *b = crate::jq::run(program, b);
-                    }
-                }
-                crate::rules::RewriteAction::Mock(m) => {
-                    mock = Some(crate::rules::MapLocal {
-                        status: m.status,
-                        headers: m.headers.clone(),
-                        data_type: m.data_type,
-                        file: m.file.clone(),
-                        mime: m.mime.clone(),
-                        data: m.data.clone(),
-                    });
-                    break 'outer;
-                }
-                // `http-response` actions need the response-side buffered
-                // message pipeline (ScriptStream/MITM) — parked.
-                _ => {}
-            }
-        }
-    }
-    mock
-}
-
 /// How the request body is framed after its head — the parser contract
 /// `isRequestCompleted` reduces to: chunked wins over Content-Length
 /// (RFC 9112 order), a declared length bounds, else no body.
@@ -816,6 +672,42 @@ fn request_line_shaped(line: &[u8]) -> bool {
         && version[5].is_ascii_digit()
 }
 
+/// `startScriptResponseStream`'s mounted rewrite state for one consult —
+/// the matched rule actions plus the set's `responseEnabled` one-shot
+/// (`executeWithHTTPResponse:` flips it off, so a later response on the
+/// same consult is raw until the next consult arms a fresh cell entry).
+pub(crate) struct RespArm {
+    pub actions: std::sync::Arc<Vec<crate::rules::RewriteAction>>,
+    /// `isResponseBodyRequired` — buffer to message-complete rather than
+    /// header-complete before executing.
+    pub needs_body: bool,
+    /// `_responseEnabled` — consumed by the first execution.
+    enabled: std::sync::atomic::AtomicBool,
+}
+
+/// The shared cell the consult arm installs into and the response pump
+/// reads — `_httpRewriteSet` on the stream.
+type RespArmCell = std::sync::Mutex<Option<std::sync::Arc<RespArm>>>;
+
+/// `startScriptResponseStream` — build the armed entry for a consulted
+/// url (`httpRewriteWithURLString:` + `isResponseEnabled`); None leaves
+/// the response path raw.
+fn resp_arm_for(rules: &crate::rules::Rules, url: &str) -> Option<std::sync::Arc<RespArm>> {
+    let (enabled, needs_body) = rules.rewrite_response_gate(url);
+    if !enabled {
+        return None;
+    }
+    let actions = rules
+        .rewrite_rules_matching(url)
+        .flat_map(|r| r.actions.iter().cloned())
+        .collect();
+    Some(std::sync::Arc::new(RespArm {
+        actions: std::sync::Arc::new(actions),
+        needs_body,
+        enabled: std::sync::atomic::AtomicBool::new(true),
+    }))
+}
+
 /// `relaySocketDidClose:`'s client half — a pump copying remote bytes to
 /// the client. Remote EOF closes the client only while this pump still
 /// owns the connection `epoch`: a `backendCloseSocket` generation that a
@@ -833,6 +725,7 @@ fn spawn_response_pump(
     upgraded: std::sync::Arc<std::sync::atomic::AtomicBool>,
     completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tracker: std::sync::Arc<std::sync::Mutex<crate::tcp_sniff::RespTracker>>,
+    resp_arm: std::sync::Arc<RespArmCell>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         // `parseResponseWithData:` — the response bytes feed the type-2
@@ -840,6 +733,9 @@ fn spawn_response_pump(
         // `flags | 8` on message_complete (`| 0x10` too on a 101), while
         // a consume that falls short latches `flags |= 0x10`.
         let mut buf = [0u8; 16384];
+        // `scriptStreamWriteLocalWithData:`'s `_responseMessage` — armed
+        // chunks accumulate into it instead of writing through.
+        let mut resp_msg: Option<(crate::httpmsg::HttpMsg, std::sync::Arc<RespArm>)> = None;
         loop {
             match rd.read(&mut buf) {
                 Ok(0) => {
@@ -873,9 +769,50 @@ fn spawn_response_pump(
                             Short => upgraded.store(true, std::sync::atomic::Ordering::Relaxed),
                         }
                     }
-                    if client.write_all(&buf[..n]).is_err() {
-                        let _ = rd.shutdown_write();
-                        break;
+                    // `scriptStreamWriteLocalWithData:` — with no armed
+                    // message the chunk writes through (the binary's
+                    // `_responseDraining` only rises in the async script
+                    // completion, which this port does not model).
+                    let mut outgoing: Option<Vec<u8>> = None;
+                    if resp_msg.is_none() {
+                        let arm = resp_arm.lock().unwrap().clone();
+                        if let Some(a) = arm {
+                            if a.enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                resp_msg = Some((crate::httpmsg::HttpMsg::response(), a));
+                            }
+                        }
+                    }
+                    if let Some((m, a)) = resp_msg.as_mut() {
+                        if !m.feed(&buf[..n]) {
+                            // `writeResponseMessage` — the parse error
+                            // latches `_errData` (the whole chunk) and the
+                            // reserialized message flushes once; the
+                            // response path stays armed for a retry.
+                            outgoing = Some(m.message_data());
+                            resp_msg = None;
+                        } else if (a.needs_body && m.done) || (!a.needs_body && m.head_done) {
+                            // `isResponseEnabled` gate +
+                            // `executeWithHTTPResponse:` +
+                            // `sendHTTPRewriteResponse` — one messageData
+                            // write, then the message drops.
+                            if a.enabled.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                                crate::httpmsg::exec_actions(m, &a.actions, false);
+                            }
+                            outgoing = Some(m.message_data());
+                            resp_msg = None;
+                        }
+                    } else {
+                        outgoing = Some(buf[..n].to_vec());
+                    }
+                    match outgoing {
+                        Some(d) if !d.is_empty() => {
+                            if client.write_all(&d).is_err() {
+                                let _ = rd.shutdown_write();
+                                break;
+                            }
+                        }
+                        Some(_) => {}
+                        None => {}
                     }
                 }
                 Err(_) => break,
@@ -953,6 +890,7 @@ fn spawn_pump(
     upgraded: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     completed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     tracker: &std::sync::Arc<std::sync::Mutex<crate::tcp_sniff::RespTracker>>,
+    resp_arm: &std::sync::Arc<RespArmCell>,
 ) -> Option<std::thread::JoinHandle<()>> {
     Some(spawn_response_pump(
         rd?,
@@ -963,6 +901,7 @@ fn spawn_pump(
         std::sync::Arc::clone(upgraded),
         std::sync::Arc::clone(completed),
         std::sync::Arc::clone(tracker),
+        std::sync::Arc::clone(resp_arm),
     ))
 }
 
@@ -984,6 +923,7 @@ fn pipeline_forward(
     mut current: String,
     first_body: BodyFrame,
     mut last: Option<LastResult>,
+    resp_arm: std::sync::Arc<RespArmCell>,
 ) -> std::io::Result<()> {
     let Some(mut answers) = conn.dup().ok() else {
         return Err(std::io::Error::new(
@@ -1033,6 +973,7 @@ fn pipeline_forward(
         &upgraded,
         &completed,
         &tracker,
+        &resp_arm,
     );
     // The first request's un-buffered body is still ahead of the next
     // head on `conn` — stream it to the remote (or swallow it when a
@@ -1402,28 +1343,49 @@ fn pipeline_forward(
             .unwrap_or("")
             .to_string();
         let (enabled, needs_body) = consult.rules.rewrite_request_gate(&url);
+        // `startScriptResponseStream` — mount the response-side rewrite
+        // state for the consulted url before the request leaves.
+        *resp_arm.lock().unwrap() = resp_arm_for(&consult.rules, &url);
         let mut buffered: Option<Vec<u8>> = None;
         if enabled {
             if needs_body {
                 buffered = Some(forward_body(&mut conn, None, frame)?);
             }
-            if let Some(m) =
-                apply_request_rewrites(&consult.rules, &url, &mut req.head, buffered.as_mut())
-            {
-                let _ = answers.write_all(&m.response_bytes());
-                // `sendHTTPRewriteMock` writes via `writeLocalWithEarlyData:`
-                // — it sets flags 0x40|0x8, so the next head re-consults.
-                responded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                completed.store(true, std::sync::atomic::Ordering::Relaxed);
-                if buffered.is_none() {
-                    let _ = forward_body(&mut conn, None, frame);
+            // `processAndSendData` → `scriptStreamWriteRemoteWithData:` —
+            // the head (and a buffered body) feed a `DLWHTTPMessage`;
+            // actions mutate it and `messageData` reserializes.
+            let mut msg = crate::httpmsg::HttpMsg::request();
+            let mut feed_ok = msg.feed(&req.head);
+            if feed_ok {
+                if let Some(b) = &buffered {
+                    feed_ok = msg.feed(b);
                 }
-                continue;
             }
-            if let Some(b) = &buffered {
-                let cl = b.len().to_string();
-                head_set_header(&mut req.head, "Content-Length", Some(cl.as_bytes()), false);
-                head_set_header(&mut req.head, "Transfer-Encoding", None, false);
+            if feed_ok && if needs_body { msg.done } else { msg.head_done } {
+                let actions: Vec<crate::rules::RewriteAction> = consult
+                    .rules
+                    .rewrite_rules_matching(&url)
+                    .flat_map(|r| r.actions.iter().cloned())
+                    .collect();
+                if !crate::httpmsg::exec_actions(&mut msg, &actions, true) {
+                    // `sendHTTPRewriteMock` writes via
+                    // `writeLocalWithEarlyData:` — it sets flags
+                    // 0x40|0x8, so the next head re-consults.
+                    let _ = answers.write_all(&msg.message_data());
+                    responded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    completed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if buffered.is_none() {
+                        // `requestDraining = !isRequestCompleted` — the
+                        // in-flight body is swallowed.
+                        let _ = forward_body(&mut conn, None, frame);
+                    }
+                    continue;
+                }
+            }
+            req.head = msg.message_data();
+            if buffered.is_some() {
+                // The body rode inside `messageData`.
+                buffered = Some(Vec::new());
             }
         }
         // `lastHost != host || lastPort != port` (or no remote yet — a
@@ -1453,6 +1415,7 @@ fn pipeline_forward(
                 &upgraded,
                 &completed,
                 &tracker,
+                &resp_arm,
             );
         }
         // `lookupWithPendingData:` — pendingData (lenient preamble and
@@ -1780,6 +1743,7 @@ fn handle(
     // answers the client itself (`sendHTTPRewriteMock`) with no dial at all.
     // The consult runs on `stream.url` — the rewritten url when a url-rule
     // rewrote it — and on either carrier arm.
+    let resp_arm: std::sync::Arc<RespArmCell> = std::sync::Arc::new(std::sync::Mutex::new(None));
     let mut rewrite_body: Option<Vec<u8>> = None;
     if req.reply == Reply::HttpForward {
         if let Some(consult) = &consult {
@@ -1788,54 +1752,77 @@ fn handle(
                 .and_then(|r| r.url.as_deref())
                 .or(req.url.as_deref())
                 .unwrap_or("");
+            // `startScriptResponseStream` arms the response side first —
+            // the rewrite set attaches to this consult's url.
+            *resp_arm.lock().unwrap() = resp_arm_for(&consult.rules, url);
             let (enabled, needs_body) = consult.rules.rewrite_request_gate(url);
             if enabled {
                 // `requestBuffering` — a request body action makes the
                 // original read the whole Content-Length body before
                 // `executeWithHTTPRequest:` runs.
-                let mut body = match needs_body {
+                let body = match needs_body {
                     // `requestBuffering` buffers the whole message —
                     // chunked framing included, same parser contract as
                     // the pipeline drain.
                     true => Some(forward_body(&mut conn, None, request_frame)?),
                     false => None,
                 };
-                if let Some(m) =
-                    apply_request_rewrites(&consult.rules, url, &mut req.head, body.as_mut())
-                {
-                    // `requestDraining = !isRequestCompleted` — a body we
-                    // did not buffer is still in flight and gets
-                    // swallowed — then the parser keeps serving this
-                    // connection: the pipeline loop runs with no remote
-                    // and dials only when a later head routes forward.
-                    let _ = conn.write_all(&m.response_bytes());
-                    let pending = match body.is_none() {
-                        true => request_frame,
-                        false => BodyFrame::None,
-                    };
-                    let _ = conn.clear_timeouts();
-                    if let Some(e) = &entry {
-                        e.stamp();
-                        e.state.store(1, std::sync::atomic::Ordering::Relaxed);
+                // `processAndSendData` → `scriptStreamWriteRemoteWithData:` —
+                // the pending head feeds a `DLWHTTPMessage`; actions then
+                // mutate the message and `messageData` reserializes it.
+                let mut msg = crate::httpmsg::HttpMsg::request();
+                let mut feed_ok = msg.feed(&req.head);
+                if feed_ok {
+                    if let Some(b) = &body {
+                        feed_ok = msg.feed(b);
                     }
-                    return pipeline_forward(
-                        conn,
-                        None,
-                        Arc::clone(consult),
-                        carrier,
-                        String::new(),
-                        pending,
-                        last,
-                    );
                 }
-                if let Some(b) = body {
-                    // `sendHTTPRewriteRequest` re-emits the message — the
-                    // head's Content-Length tracks the rewritten body,
-                    // and a chunked request is re-framed by length.
-                    let cl = b.len().to_string();
-                    head_set_header(&mut req.head, "Content-Length", Some(cl.as_bytes()), false);
-                    head_set_header(&mut req.head, "Transfer-Encoding", None, false);
-                    rewrite_body = Some(b);
+                if feed_ok && if needs_body { msg.done } else { msg.head_done } {
+                    let actions: Vec<crate::rules::RewriteAction> = consult
+                        .rules
+                        .rewrite_rules_matching(url)
+                        .flat_map(|r| r.actions.iter().cloned())
+                        .collect();
+                    if !crate::httpmsg::exec_actions(&mut msg, &actions, true) {
+                        // `sendHTTPRewriteMock` — `messageData` on the
+                        // mock-loaded message IS the client answer.
+                        // `requestDraining = !isRequestCompleted` — a body
+                        // we did not buffer is still in flight and gets
+                        // swallowed — then the parser keeps serving this
+                        // connection: the pipeline loop runs with no
+                        // remote and dials only when a later head routes
+                        // forward.
+                        let _ = conn.write_all(&msg.message_data());
+                        let pending = match body.is_none() {
+                            true => request_frame,
+                            false => BodyFrame::None,
+                        };
+                        let _ = conn.clear_timeouts();
+                        if let Some(e) = &entry {
+                            e.stamp();
+                            e.state.store(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return pipeline_forward(
+                            conn,
+                            None,
+                            Arc::clone(consult),
+                            carrier,
+                            String::new(),
+                            pending,
+                            last,
+                            resp_arm,
+                        );
+                    }
+                }
+                // `sendHTTPRewriteRequest`/`writeRequestMessage` —
+                // messageData re-emits the head; a buffered body rode
+                // inside the message (Content-Length already corrected by
+                // the executor; a chunked request decodes in the parser
+                // and re-frames by length), so the consumed flag rides an
+                // empty body slot — nothing streams separately.
+                req.head = msg.message_data();
+                if body.is_some() {
+                    rewrite_body = Some(Vec::new());
                 }
             }
         }
@@ -1999,6 +1986,7 @@ fn handle(
                 authority,
                 first_body,
                 last,
+                resp_arm,
             );
         }
     }
@@ -4580,7 +4568,7 @@ mod tests {
     /// `header-replace-regex` rewrites the value through its pattern.
     #[test]
     fn header_replace_variants() {
-        let mut head = b"GET /x HTTP/1.1\r\nHost: a.test\r\nX-B: abc123\r\n\r\n".to_vec();
+        let head = b"GET /x HTTP/1.1\r\nHost: a.test\r\nX-B: abc123\r\n\r\n".to_vec();
         let rules = crate::rules::load(
             "[Header Rewrite]\n\
              a\\.test header-replace X-Miss no\n\
@@ -4588,10 +4576,16 @@ mod tests {
              a\\.test header-replace-regex X-B [0-9]+ #\n",
         )
         .unwrap();
-        // replace-regex is appended after the plain replace — both run in
-        // rule order on the evolving head.
-        assert!(apply_request_rewrites(&rules, "http://a.test/x", &mut head, None).is_none());
-        let s = String::from_utf8_lossy(&head).into_owned();
+        // `scriptStreamWriteRemoteWithData:` — the head feeds a
+        // DLWHTTPMessage and reserializes through `messageData`.
+        let mut msg = crate::httpmsg::HttpMsg::request();
+        assert!(msg.feed(&head) && msg.head_done);
+        let actions: Vec<crate::rules::RewriteAction> = rules
+            .rewrite_rules_matching("http://a.test/x")
+            .flat_map(|r| r.actions.iter().cloned())
+            .collect();
+        assert!(crate::httpmsg::exec_actions(&mut msg, &actions, true));
+        let s = String::from_utf8_lossy(&msg.message_data()).into_owned();
         assert!(!s.contains("X-Miss"), "replace skips absent fields: {s}");
         assert!(s.contains("X-B: swapped\r\n"), "{s}");
     }
@@ -5494,7 +5488,13 @@ mod tests {
                         buf.extend_from_slice(&b[..n]);
                         if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             let _head: Vec<u8> = buf.drain(..p + 4).collect();
-                            if s.write_all(reply).is_err() {
+                            // This host's loopback holds the last
+                            // fragment of an outbound stream until a
+                            // following segment or the socket drops, so a
+                            // trailing `\r\n` is sent as sacrificial
+                            // padding — the parser skips it as a
+                            // keep-alive preamble on the next response.
+                            if s.write_all(reply).is_err() || s.write_all(b"\r\n").is_err() {
                                 return;
                             }
                             // bytes already queued past the head are
@@ -6358,5 +6358,270 @@ mod tests {
             vec!["10.0.0.9:443".to_string()],
             "the [Host] entry re-pointed the direct dial"
         );
+    }
+
+    /// `startScriptResponseStream` + `scriptStreamWriteLocalWithData:` —
+    /// an `http-response header-add` rule buffers the answer head into a
+    /// `DLWHTTPMessage`, mutates it, and `messageData` reserializes to the
+    /// client.
+    #[test]
+    fn a_response_header_add_rewrites_the_answer() {
+        let (origin, _rx) =
+            raw_origin(b"HTTP/1.1 200 OK\r\nServer: orig\r\nContent-Length: 3\r\n\r\nok!");
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult(
+            "[Header Rewrite]\n\
+             http-response o\\.test header-add X-RW yes\n\
+             FINAL,DIRECT",
+            None,
+            Some(direct),
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"ok!", 1);
+        let s = String::from_utf8_lossy(&rep);
+        assert!(s.contains("X-RW: yes\r\n"), "the added header: {s}");
+        assert!(s.contains("Server: orig\r\n"), "kept fields: {s}");
+        assert!(s.contains("Content-Length: 3\r\n"), "{s}");
+        // the origin's sacrificial `\r\n` may trail the body
+        assert!(s.contains("\r\n\r\nok!"), "{s}");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `http-response` body rewrite — the whole message buffers
+    /// (`isResponseBodyRequired`), `executeWithString:` runs the regex,
+    /// `Content-Length` tracks the new body.
+    #[test]
+    fn a_response_body_rewrite_reframes_length() {
+        let (origin, _rx) = raw_origin(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc");
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(
+            origin,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
+        let consult = consult(
+            "[Body Rewrite]\n\
+             http-response o\\.test b LONGERB\n\
+             FINAL,DIRECT",
+            None,
+            Some(direct),
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"aLONGERBc", 1);
+        let s = String::from_utf8_lossy(&rep);
+        assert!(s.contains("Content-Length: 9\r\n"), "CL reframed: {s}");
+        assert!(s.contains("\r\n\r\naLONGERBc"), "{s}");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `http-response-jq` — the buffered body runs through the jq program.
+    #[test]
+    fn a_response_body_jq_rewrite() {
+        let (origin, _rx) = raw_origin(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"count\":1}",
+        );
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(
+            origin,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
+        let consult = consult(
+            "[Body Rewrite]\n\
+             http-response-jq o\\.test .count = 2\n\
+             FINAL,DIRECT",
+            None,
+            Some(direct),
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"\"count\":2", 1);
+        let s = String::from_utf8_lossy(&rep);
+        // `{"count":2}` reframes to 11 bytes.
+        assert!(s.contains("Content-Length: 11\r\n"), "reframed length: {s}");
+        assert!(s.contains("{\"count\":2}"), "{s}");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A chunked response: the message parser decodes the framing, a body
+    /// action runs on the payload, and `unzipBody` clears the TE header —
+    /// the answer goes out length-framed.
+    #[test]
+    fn a_chunked_response_rewrite_reframes() {
+        let (origin, _rx) = raw_origin(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        );
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(
+            origin,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
+        let consult = consult(
+            "[Body Rewrite]\n\
+             http-response o\\.test abc xyz\n\
+             FINAL,DIRECT",
+            None,
+            Some(direct),
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"xyz", 1);
+        let s = String::from_utf8_lossy(&rep);
+        assert!(s.contains("Content-Length: 3\r\n"), "CL set: {s}");
+        assert!(!s.contains("chunked"), "unzipBody cleared TE: {s}");
+        assert!(s.contains("\r\n\r\nxyz"), "{s}");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `canned_origin` whose non-final replies carry a trailing `\r\n` —
+    /// this host's loopback holds the last fragment of an outbound
+    /// stream until a following segment or the socket drops, so the
+    /// padding is sacrificed to flush the rewrite; the parser skips it
+    /// as keep-alive preamble.
+    fn padded_canned_origin(
+        requests: usize,
+    ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            let mut done = 0;
+            while done < requests {
+                match s.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&b[..n]);
+                        while let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..p + 4).collect();
+                            let _ = tx.send(String::from_utf8_lossy(&head).into_owned());
+                            let body = format!("res-{done}");
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            done += 1;
+                            let tail: &[u8] = if done < requests { b"\r\n" } else { b"" };
+                            if s.write_all(reply.as_bytes()).is_err() || s.write_all(tail).is_err()
+                            {
+                                return;
+                            }
+                            if done >= requests {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(String::new());
+            drop(s);
+        });
+        (addr, rx)
+    }
+
+    /// One-shot per consult: `executeWithHTTPResponse:` consumes
+    /// `_responseEnabled`, so a pipelined request whose url matches gets
+    /// its answer rewritten while a second url that matches nothing
+    /// passes raw.
+    #[test]
+    fn a_response_rewrite_arms_per_consult() {
+        let (origin, got) = padded_canned_origin(2);
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(
+            origin,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
+        let consult = consult(
+            "[Header Rewrite]\n\
+             http-response hit\\.test header-add X-RW yes\n\
+             FINAL,DIRECT",
+            None,
+            Some(direct),
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://hit.test/a HTTP/1.1\r\nHost: hit.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-0", 1);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("X-RW: yes"),
+            "first answer rewritten: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        c.write_all(b"GET http://miss.test/b HTTP/1.1\r\nHost: miss.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-1", 1);
+        let s = String::from_utf8_lossy(&rep);
+        assert!(!s.contains("X-RW"), "unmatched url stays raw: {s}");
+        assert!(s.contains("res-1"), "{s}");
+        let _ = got.recv_timeout(Duration::from_secs(2));
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// A gzipped answer: `unzipBody` decodes it before the body action
+    /// runs and clears `Content-Encoding`; the outgoing bytes carry the
+    /// rewritten plaintext and a corrected length.
+    #[test]
+    fn a_gzipped_response_decodes_before_the_body_action() {
+        use std::io::Write as _;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(b"abc").unwrap();
+        let gz = e.finish().unwrap();
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(&gz);
+        let reply: &'static [u8] = Box::leak(reply.into_boxed_slice());
+        let (origin, _rx) = raw_origin(reply);
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(
+            origin,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        ));
+        let consult = consult(
+            "[Body Rewrite]\n\
+             http-response o\\.test abc xyz\n\
+             FINAL,DIRECT",
+            None,
+            Some(direct),
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"xyz", 1);
+        let s = String::from_utf8_lossy(&rep);
+        assert!(s.contains("Content-Length: 3\r\n"), "CL reframed: {s}");
+        assert!(!s.contains("Content-Encoding"), "CE cleared: {s}");
+        assert!(s.contains("\r\n\r\nxyz"), "{s}");
+        drop(c);
+        h.join().unwrap().unwrap();
     }
 }
