@@ -468,6 +468,177 @@ impl Stream for ActivityStream {
     }
 }
 
+/// `valueForHeaderField:` — the first header line's value in `head`
+/// (`Name: value`), compared case-insensitively.
+fn head_header_value<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    let mut pos = head.iter().position(|&c| c == b'\n')? + 1;
+    while pos < head.len() {
+        let end = head[pos..]
+            .iter()
+            .position(|&c| c == b'\n')
+            .map(|i| pos + i + 1)
+            .unwrap_or(head.len());
+        let bare = head[pos..end]
+            .strip_suffix(b"\r\n")
+            .unwrap_or(&head[pos..end]);
+        if bare.is_empty() {
+            break;
+        }
+        if let Some(c) = bare.iter().position(|&c| c == b':') {
+            let (n, v) = bare.split_at(c);
+            if n.eq_ignore_ascii_case(name.as_bytes()) {
+                let v = &v[1..];
+                let v = match v.strip_prefix(b" ") {
+                    Some(t) => t,
+                    None => v,
+                };
+                return Some(v);
+            }
+        }
+        pos = end;
+    }
+    None
+}
+
+/// `setHeaderField:value:` / `removeHeaderField:` — collapse every `name`
+/// line into one `name: value` (or drop them all when `value` is None),
+/// appended ahead of the closing blank line. `only_if_present` is
+/// `header-replace`'s gate.
+fn head_set_header(head: &mut Vec<u8>, name: &str, value: Option<&[u8]>, only_if_present: bool) {
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut found = false;
+    let mut pos = match head.iter().position(|&c| c == b'\n') {
+        Some(i) => i + 1,
+        None => return,
+    };
+    let request_line_end = pos;
+    while pos < head.len() {
+        let end = head[pos..]
+            .iter()
+            .position(|&c| c == b'\n')
+            .map(|i| pos + i + 1)
+            .unwrap_or(head.len());
+        let bare = head[pos..end]
+            .strip_suffix(b"\r\n")
+            .unwrap_or(&head[pos..end]);
+        if bare.is_empty() {
+            break;
+        }
+        let matches = bare
+            .iter()
+            .position(|&c| c == b':')
+            .map(|c| bare[..c].eq_ignore_ascii_case(name.as_bytes()))
+            .unwrap_or(false);
+        if matches {
+            found = true;
+        } else {
+            lines.push(bare.to_vec());
+        }
+        pos = end;
+    }
+    if only_if_present && !found {
+        return;
+    }
+    let mut out = head[..request_line_end].to_vec();
+    for l in lines {
+        out.extend_from_slice(&l);
+        out.extend_from_slice(b"\r\n");
+    }
+    if let Some(v) = value {
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(v);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    *head = out;
+}
+
+/// `executeWithHTTPRequest:` on the forwarded head — every matching rule's
+/// request-side header actions in rule order; a `map-local` mock aborts the
+/// run and is returned for `sendHTTPRewriteMock`. Request-side body actions
+/// (`isRequestBodyRequired`) count the set enabled but can't rewrite a
+/// streamed body — a documented residual; they still gate the consult like
+/// the binary does.
+fn apply_request_rewrites(
+    rules: &crate::rules::Rules,
+    url: &str,
+    head: &mut Vec<u8>,
+) -> Option<crate::rules::MapLocal> {
+    if url.is_empty() {
+        return None;
+    }
+    let mut mock = None;
+    'outer: for rule in rules.rewrite_rules_matching(url) {
+        for act in &rule.actions {
+            match act {
+                crate::rules::RewriteAction::Header {
+                    response: false,
+                    behavior,
+                    name,
+                    value,
+                    replace,
+                } => match behavior {
+                    // header-add → `setHeaderField:` unconditionally.
+                    1 => head_set_header(head, name, Some(value.as_bytes()), false),
+                    // header-del → `names` (the `|` split), each removed.
+                    2 => {
+                        for n in name.split('|') {
+                            head_set_header(head, n.trim(), None, false);
+                        }
+                    }
+                    // header-replace → only when the field exists.
+                    3 => head_set_header(head, name, Some(value.as_bytes()), true),
+                    // header-replace-regex → value through
+                    // `stringByReplacingMatchesInString:withTemplate:`.
+                    _ => {
+                        if let (Some(re), Some(cur)) = (replace, head_header_value(head, name)) {
+                            let cur = String::from_utf8_lossy(cur).into_owned();
+                            let nv = re.replace_all(&cur, value.as_str());
+                            head_set_header(head, name, Some(nv.as_bytes()), false);
+                        }
+                    }
+                },
+                crate::rules::RewriteAction::Mock(m) => {
+                    mock = Some(crate::rules::MapLocal {
+                        status: m.status,
+                        headers: m.headers.clone(),
+                        data_type: m.data_type,
+                        file: m.file.clone(),
+                        mime: m.mime.clone(),
+                        data: m.data.clone(),
+                    });
+                    break 'outer;
+                }
+                // `http-response` actions and request body actions — the
+                // response/body phases need the MITM message pipeline.
+                _ => {}
+            }
+        }
+    }
+    mock
+}
+
+/// `requestDraining` — the mock arm swallows the rest of the request: the
+/// queued bytes plus however much of the `Content-Length` body is still
+/// in flight. A chunked/absent body ends the drain immediately (the
+/// message parser's completion is the binary's line, `Content-Length` is
+/// the one we can read off the head).
+fn drain_request_body(conn: &mut Conn, head: &[u8]) {
+    let cl = head_header_value(head, "Content-Length")
+        .and_then(|v| String::from_utf8_lossy(v).trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut left = cl;
+    let mut sink = [0u8; 4096];
+    while left > 0 {
+        let n = left.min(sink.len());
+        match conn.read(&mut sink[..n]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => left -= n,
+        }
+    }
+}
+
 /// `socket:didAcceptNewSocket:` — the share-listener accept gate. A peer
 /// whose address cannot be parsed is disconnected outright; a non-loopback
 /// peer is disconnected unless a share feature (`config & 0x18`) is on.
@@ -715,6 +886,30 @@ fn handle(
             }
         }
     }
+    // `scriptRequestWithBlock:` — a forwarded head whose url matches an
+    // `[Header Rewrite]`/`[Map Local]` rule takes the buffered-message path:
+    // request header actions edit the pending head, and a map-local mock
+    // answers the client itself (`sendHTTPRewriteMock`) with no dial at all.
+    // The consult runs on `stream.url` — the rewritten url when a url-rule
+    // rewrote it — and on either carrier arm.
+    if req.reply == Reply::HttpForward {
+        if let Some(consult) = &consult {
+            let url = rewrite
+                .as_ref()
+                .and_then(|r| r.url.as_deref())
+                .or(req.url.as_deref())
+                .unwrap_or("");
+            if let Some(m) = apply_request_rewrites(&consult.rules, url, &mut req.head) {
+                // `requestDraining = !isRequestCompleted` — swallow the
+                // declared body, then the connection drops on return
+                // (the original keeps keep-alive for a next request; ours
+                // closes — a documented residual).
+                let _ = conn.write_all(&m.response_bytes());
+                drain_request_body(&mut conn, &req.head);
+                return Ok(());
+            }
+        }
+    }
     let remote = match carrier.dial(&req.target) {
         Ok(remote) => {
             // `PolicyFeedback success` — the connect arm: `setFails:0`
@@ -948,6 +1143,10 @@ struct Rewrite {
     target: String,
     host: Option<Vec<u8>>,
     path: Option<Vec<u8>>,
+    /// The substituted url `rewriteRequestWithUrl:` stores on the stream —
+    /// `scriptRequestWithBlock:` consults the rewrite set on THIS url, not
+    /// the original request-target.
+    url: Option<String>,
 }
 
 /// `lookupWithPendingData:result:` reduced to the fields a socket request
@@ -1079,6 +1278,7 @@ fn decide(req: &Request, consult: &Arc<Consult>) -> (Pick, Option<Rewrite>) {
                     target: format!("{dial_host}:{p}"),
                     host: h.map(String::into_bytes),
                     path: tail.map(String::into_bytes),
+                    url: Some(u.clone()),
                 };
                 return (
                     // `connectToProxyHost:` runs on the rewritten
@@ -3199,6 +3399,147 @@ mod tests {
             String::from_utf8_lossy(&rep)
         );
         assert!(seen.lock().unwrap().is_empty(), "nothing was dialled");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `scriptRequestWithBlock:` — a `[Header Rewrite]` rule whose pattern
+    /// hits the request url edits the forwarded head before the dial:
+    /// `header-add` sets the field, `header-del` removes its `|`-split names.
+    #[test]
+    fn header_rewrites_edit_the_forwarded_head() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 4096];
+            let n = s.read(&mut b).unwrap();
+            tx.send(b[..n].to_vec()).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult(
+            "[Header Rewrite]\n\
+             example\\.com header-add X-New yes\n\
+             example\\.com header-del X-A\n\
+             FINAL,DIRECT\n",
+            None,
+            None,
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || handle(s, backend, Mode::Http, Some(consult), None, None));
+        c.write_all(b"GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\nX-A: b\r\n\r\n")
+            .unwrap();
+        let got = String::from_utf8_lossy(&rx.recv().unwrap()).into_owned();
+        assert!(got.contains("X-New: yes\r\n"), "header-add ran: {got}");
+        assert!(!got.contains("X-A:"), "header-del ran: {got}");
+        assert!(got.contains("Host: example.com\r\n"));
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `header-replace` only touches an existing field;
+    /// `header-replace-regex` rewrites the value through its pattern.
+    #[test]
+    fn header_replace_variants() {
+        let mut head = b"GET /x HTTP/1.1\r\nHost: a.test\r\nX-B: abc123\r\n\r\n".to_vec();
+        let rules = crate::rules::load(
+            "[Header Rewrite]\n\
+             a\\.test header-replace X-Miss no\n\
+             a\\.test header-replace X-B swapped\n\
+             a\\.test header-replace-regex X-B [0-9]+ #\n",
+        )
+        .unwrap();
+        // replace-regex is appended after the plain replace — both run in
+        // rule order on the evolving head.
+        assert!(apply_request_rewrites(&rules, "http://a.test/x", &mut head).is_none());
+        let s = String::from_utf8_lossy(&head).into_owned();
+        assert!(!s.contains("X-Miss"), "replace skips absent fields: {s}");
+        assert!(s.contains("X-B: swapped\r\n"), "{s}");
+    }
+
+    /// `[Map Local]` — the mock short-circuits the dial: the client gets the
+    /// canned response (`http/1.1` status line, corrected Content-Length)
+    /// and nothing reaches the backend.
+    #[test]
+    fn a_map_local_mock_answers_without_dialing() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Targets(Arc::clone(&seen));
+        let consult = consult(
+            "[Map Local]\n\
+             mock\\.test status-code=404 data=nope\n\
+             FINAL,DIRECT\n",
+            None,
+            None,
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(backend), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://mock.test/x HTTP/1.1\r\nHost: mock.test\r\n\r\n")
+            .unwrap();
+        let mut rep = Vec::new();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !rep.ends_with(b"nope") {
+            let mut b = [0u8; 512];
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => rep.extend_from_slice(&b[..n]),
+                Err(_) => break,
+            }
+            assert!(Instant::now() < deadline, "no mock reply arrived");
+        }
+        let s = String::from_utf8_lossy(&rep);
+        assert!(s.starts_with("http/1.1 404 Not Found\r\n"), "{s}");
+        assert!(s.contains("Content-Length: 4\r\n"));
+        assert!(s.ends_with("\r\n\r\nnope"));
+        assert!(seen.lock().unwrap().is_empty(), "nothing was dialled");
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// `data-type=tiny-gif` through the full path — a 43-byte GIF body with
+    /// `image/gif` and no dial.
+    #[test]
+    fn a_map_local_tiny_gif_serves_the_canned_body() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Targets(Arc::clone(&seen));
+        let consult = consult(
+            "[Map Local]\nimg\\.test data-type=tiny-gif\nFINAL,DIRECT\n",
+            None,
+            None,
+        );
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(backend), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://img.test/p.gif HTTP/1.1\r\nHost: img.test\r\n\r\n")
+            .unwrap();
+        let mut rep = Vec::new();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rep.len() < 4 || !rep.ends_with(&[0x00, 0x3b]) {
+            let mut b = [0u8; 512];
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => rep.extend_from_slice(&b[..n]),
+                Err(_) => break,
+            }
+            assert!(Instant::now() < deadline, "no mock reply arrived");
+        }
+        assert!(rep.starts_with(b"http/1.1 200 OK\r\n"));
+        assert!(
+            rep.windows(23).any(|w| w == b"Content-Type: image/gif"),
+            "{}",
+            String::from_utf8_lossy(&rep)
+        );
+        assert!(rep.windows(43).any(|w| w.starts_with(b"GIF89a")));
+        assert!(seen.lock().unwrap().is_empty());
         drop(c);
         h.join().unwrap().unwrap();
     }

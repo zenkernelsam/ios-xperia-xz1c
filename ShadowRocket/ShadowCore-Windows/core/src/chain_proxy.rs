@@ -607,6 +607,49 @@ pub(crate) mod base64 {
         }
         out
     }
+
+    /// `initWithBase64EncodedString:options:0` — strict alphabet; `=` or
+    /// any non-alphabet byte ends the input (`NSData` returns whatever
+    /// decoded so far, which is nil for a bad first quad).
+    pub fn decode(s: &str) -> Result<Vec<u8>, String> {
+        fn val(c: u8) -> Option<u32> {
+            match c {
+                b'A'..=b'Z' => Some((c - b'A') as u32),
+                b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+                b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+        let mut out = Vec::with_capacity(s.len() / 4 * 3);
+        let mut quad = [0u32; 4];
+        let mut n = 0usize;
+        for &c in s.as_bytes() {
+            match val(c) {
+                Some(v) => {
+                    quad[n] = v;
+                    n += 1;
+                    if n == 4 {
+                        let w = (quad[0] << 18) | (quad[1] << 12) | (quad[2] << 6) | quad[3];
+                        out.extend_from_slice(&w.to_be_bytes()[1..]);
+                        n = 0;
+                    }
+                }
+                None => break,
+            }
+        }
+        match n {
+            0 => {}
+            2 => out.push((((quad[0] << 18) | (quad[1] << 12)) >> 16) as u8),
+            3 => {
+                let w = (quad[0] << 18) | (quad[1] << 12) | (quad[2] << 6);
+                out.extend_from_slice(&w.to_be_bytes()[1..3]);
+            }
+            _ => return Err(format!("bad base64 length ({})", s.len())),
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

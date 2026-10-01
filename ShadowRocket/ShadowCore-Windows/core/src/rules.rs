@@ -902,6 +902,566 @@ impl RegexRule {
     }
 }
 
+// -- http rewrite rules ------------------------------------------------------
+//
+// `DLWHTTPRewriteManager` — fed by the `header-rewrites` / `body-rewrites` /
+// `map-locals` store keys (`-[DLWRuleManager parseHTTPRewrites]`), which the
+// config surface writes as the `[Header Rewrite]` / `[Body Rewrite]` /
+// `[Map Local]` sections. Rules keyed by pattern merge across sections
+// (`_ruleMap`); a lookup collects EVERY rule whose pattern matches the url
+// (`-[DLWHTTPRewriteManager lookupWithUrlString:]` → `match:` is
+// `rangeOfFirstMatchInString`, i.e. unanchored).
+
+/// `DLWHTTPRewriteAction` — `type` 1 request / 2 response (the `-jq` pair
+/// 3/4 never survives the parsers); `actionType` 0 header, 1 body, 2 mock.
+pub enum RewriteAction {
+    /// `DLWHeaderRewriteAction`. `behavior`: 1 `header-add`, 2 `header-del`,
+    /// 3 `header-replace`, 4 `header-replace-regex`.
+    Header {
+        response: bool,
+        behavior: u8,
+        /// The name token; `header-del` splits it on `|` into `names`.
+        name: String,
+        value: String,
+        replace: Option<regex::Regex>,
+    },
+    /// `DLWBodyRewriteAction` — parsed and counted (`isRequestBodyRequired`),
+    /// but the buffered-message transform is parked with the MITM pipeline.
+    Body { response: bool, _pattern: String },
+    /// `DLWMapLocalAction` — `type` 1 / `actionType` 2; the request phase
+    /// short-circuits into `sendHTTPRewriteMock`.
+    Mock(MapLocal),
+}
+
+/// `DLWMapLocalAction` — `status-code` (an int under 100 falls back to the
+/// default 200), a `header` dict (`"k: v|k: v"`), and a `data-type` body:
+/// `file` (0), `base64` (2), `tiny-gif` (1), `video` (4), else the `data`
+/// string utf8 (3).
+pub struct MapLocal {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub data_type: u8,
+    /// `data-type=file`: served lazily from `MapLocal/<data>` like
+    /// `-[DLWMapLocalFile path]` resolves — relative to the process cwd.
+    pub file: Option<String>,
+    /// `mimeTypeForFileExtension:` output for `file`, else nil.
+    pub mime: Option<String>,
+    /// Resolved at parse for string/base64/tiny-gif/video.
+    pub data: Vec<u8>,
+}
+
+impl MapLocal {
+    /// `-[DLWMapLocalAction data]` — file rows read the file at serve time,
+    /// missing/unreadable is `NSData data` (empty).
+    pub fn body(&self) -> Vec<u8> {
+        if self.data_type == 0 {
+            if let Some(name) = &self.file {
+                if let Ok(b) = std::fs::read(std::path::Path::new("MapLocal").join(name)) {
+                    return b;
+                }
+            }
+            Vec::new()
+        } else {
+            self.data.clone()
+        }
+    }
+
+    /// `-[DLWMapLocalAction contentType]` — video `video/mp4`, string
+    /// `text/plain`, tiny-gif `image/gif`, file's extension mime else
+    /// `application/octet-stream`.
+    pub fn content_type(&self) -> &str {
+        match self.data_type {
+            4 => "video/mp4",
+            3 => "text/plain",
+            1 => "image/gif",
+            _ => self.mime.as_deref().unwrap_or("application/octet-stream"),
+        }
+    }
+
+    /// `executeMockAction:` + `-[DLWHTTPMessage messageData]` — the canned
+    /// response written to the client: `http/1.1 <status> <reason>` (the
+    /// binary's literal lowercase version field), the header dict, then
+    /// `Content-Length` and a `Content-Type` the dict didn't already carry.
+    pub fn response_bytes(&self) -> Vec<u8> {
+        let body = self.body();
+        let mut out = format!(
+            "http/1.1 {} {}\r\n",
+            self.status,
+            status_reason(self.status)
+        )
+        .into_bytes();
+        let mut has_ct = false;
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case("Content-Type") {
+                has_ct = true;
+            }
+            out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        }
+        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        if !has_ct {
+            out.extend_from_slice(format!("Content-Type: {}\r\n", self.content_type()).as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&body);
+        out
+    }
+}
+
+/// The 43-byte transparent GIF the binary embeds (`unk_1007E75C0`) for
+/// `data-type=tiny-gif` — `GIF89a` 1x1.
+const TINY_GIF: &[u8] = &[
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x01, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4c, 0x01, 0x00, 0x3b,
+];
+
+/// The 665-byte canned mp4 (`unk_1007E75D0`) for `data-type=video` — an
+/// `isom`-boxed placeholder clip, embedded as base64.
+const CANNED_MP4_B64: &str = "AAAAGGZ0eXBpc29tAAAAAGlzb21tcDQxAAAACGZyZWUAAAAmbWRhdCELUCh9wBQ+4cAhC1AAfcAAPuHAIQtQAH3AAD7hwAAAAlNtb292AAAAbG12aGQAAAAAxzFHd8cxR3cAAV+QAAAYfQABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAAAG2lvZHMAAAAAEA0AT////xX/DgQAAAACAAABxHRyYWsAAABcdGtoZAAAAAfHMUd3xzFHdwAAAAIAAAAAAAAYfQAAAAAAAAAAAAAAAAEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAWBtZGlhAAAAIG1kaGQAAAAAxzFHd8cxR3cAAKxEAAAL/xXHAAAAAAA0aGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kIE1lZGlhIEhhbmRsZXIAAAABBG1pbmYAAAAQc21oZAAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAAyHN0YmwAAABkc3RzZAAAAAAAAAABAAAAVG1wNGEAAAAAAAAAAQAAAAAAAAAAAAIAEAAAAACsRAAAAAAAMGVzZHMAAAAAA4CAgB8AQBAEgICAFEAVAAYAAAANdQAADXUFgICAAhIQBgECAAAAGHN0dHMAAAAAAAAAAQAAAAMAAAQAAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAADAAAAAQAAABRzdHN6AAAAAAAAAAoAAAADAAAAFHN0Y28AAAAAAAAAAQAAACg=";
+
+/// `NSHTTPURLResponse httpMessageDescriptionForResponseCode:` — the reason
+/// table used for the mock status line.
+fn status_reason(code: u16) -> &'static str {
+    match code {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        305 => "Use Proxy",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Request Entity Too Large",
+        414 => "Request-URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Requested Range Not Satisfiable",
+        417 => "Expectation Failed",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        _ => "",
+    }
+}
+
+/// `DLWHTTPRewriteRule` — one pattern with the merged action list every
+/// section line sharing the pattern appended (`_ruleMap` dedupes).
+pub struct HttpRewrite {
+    re: regex::Regex,
+    pub actions: Vec<RewriteAction>,
+}
+
+impl HttpRewrite {
+    /// `-[DLWHTTPRewriteRule match:]` — `rangeOfFirstMatchInString`, so the
+    /// pattern only has to find a substring of the url.
+    pub fn matches(&self, url: &str) -> bool {
+        self.re.is_match(url)
+    }
+
+    /// `-[DLWHTTPRewriteSet isRequestEnabled]` — `requestEnabled` defaults
+    /// on; the counter gate is "any request-side action at all" (`addAction:`
+    /// bumps requestHeaderCount for header-request AND mock actions alike —
+    /// actionType!=0 or type==1 both land on the same counter).
+    pub fn request_enabled(&self) -> bool {
+        self.actions.iter().any(|a| match a {
+            RewriteAction::Header { response, .. } => !response,
+            RewriteAction::Body { response, .. } => !response,
+            RewriteAction::Mock(_) => true,
+        })
+    }
+
+    /// `isRequestBodyRequired` — a request-side body action makes the
+    /// original buffer the whole request before acting.
+    pub fn request_body_required(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|a| matches!(a, RewriteAction::Body { response, .. } if !response))
+    }
+}
+
+/// `DLWRewriteRuleParser` — the tokenizer `[Header Rewrite]`/`[Map Local]`/
+/// `[Body Rewrite]` lines share: whitespace-separated tokens, `'`/`"`
+/// quoting with `\` escapes, and `nextKey` which ends a token at `=` and
+/// consumes it (`_foundEqal`).
+struct RewriteTok<'a> {
+    s: &'a [u8],
+    i: usize,
+    found_equal: bool,
+}
+
+impl<'a> RewriteTok<'a> {
+    fn new(s: &'a str) -> Self {
+        RewriteTok {
+            s: s.as_bytes(),
+            i: 0,
+            found_equal: false,
+        }
+    }
+
+    /// `skipWhitespaces` — runetype 0x4000 (the space mask).
+    fn skip_ws(&mut self) {
+        while self.i < self.s.len() && (self.s[self.i] as char).is_whitespace() {
+            self.i += 1;
+        }
+    }
+
+    fn is_end(&self, c: u8) -> bool {
+        if self.found_equal {
+            c == b'='
+        } else {
+            (c as char).is_whitespace()
+        }
+    }
+
+    /// `processQuotedTokenWithQuoteChar:` — the output carries the quote
+    /// chars: a close quote followed by an end char (or end of string)
+    /// returns the token with the outer pair stripped; a close quote with
+    /// more token after it enters the post-quote mode where the quotes stay
+    /// and the next end char is consumed. `\` escapes only the quote char.
+    fn quoted(&mut self, q: u8) -> String {
+        let mut out: Vec<u8> = vec![q];
+        self.i += 1;
+        let mut past_close = false;
+        while self.i < self.s.len() {
+            let c = self.s[self.i];
+            if c == b'\\' {
+                self.i += 1;
+                if self.i >= self.s.len() {
+                    out.push(b'\\');
+                    break;
+                }
+                let n = self.s[self.i];
+                if n == q {
+                    out.push(n);
+                } else {
+                    out.push(b'\\');
+                    out.push(n);
+                }
+                self.i += 1;
+                continue;
+            }
+            if past_close && self.is_end(c) {
+                self.i += 1;
+                break;
+            }
+            out.push(c);
+            self.i += 1;
+            if c == q {
+                if self.i >= self.s.len() || self.is_end(self.s[self.i]) {
+                    out.remove(0);
+                    out.pop();
+                    break;
+                }
+                past_close = true;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// `nextToken` — a quoted or whitespace-bounded token.
+    fn next(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.i >= self.s.len() {
+            return None;
+        }
+        let c = self.s[self.i];
+        if c == b'\'' || c == b'"' {
+            return Some(self.quoted(c));
+        }
+        let start = self.i;
+        while self.i < self.s.len() && !self.is_end(self.s[self.i]) {
+            self.i += 1;
+        }
+        (self.i > start).then(|| String::from_utf8_lossy(&self.s[start..self.i]).into_owned())
+    }
+
+    /// `nextKey` — a token ending at `=`; the `=` itself is consumed.
+    fn next_key(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.i >= self.s.len() {
+            return None;
+        }
+        self.found_equal = true;
+        let c = self.s[self.i];
+        let key = if c == b'\'' || c == b'"' {
+            Some(self.quoted(c))
+        } else {
+            let start = self.i;
+            while self.i < self.s.len() && !self.is_end(self.s[self.i]) {
+                self.i += 1;
+            }
+            if self.i == start {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&self.s[start..self.i]).into_owned())
+            }
+        };
+        self.i += 1; // past the '='
+        self.found_equal = false;
+        key
+    }
+
+    /// `lastToken` — the rest of the line verbatim, except a leading
+    /// `'`/`"` that closes as the LAST char is stripped (the binary opens
+    /// quoted mode, deletes the opener on a terminal close, and keeps inner
+    /// quotes); `\` escapes only the active quote char, else stays literal.
+    fn last(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.i >= self.s.len() {
+            return None;
+        }
+        let s = self.s;
+        let mut out: Vec<u8> = Vec::new();
+        let mut q = 0u8;
+        let mut quoted = false;
+        let c0 = s[self.i];
+        if c0 == b'"' || c0 == b'\'' {
+            out.push(c0);
+            self.i += 1;
+            q = c0;
+            quoted = true;
+        }
+        while self.i < s.len() {
+            let c = s[self.i];
+            if c == b'\\' {
+                self.i += 1;
+                if self.i >= s.len() {
+                    out.push(b'\\');
+                    break;
+                }
+                let n = s[self.i];
+                if n != q {
+                    out.push(b'\\');
+                }
+                out.push(n);
+                self.i += 1;
+                continue;
+            }
+            if quoted && c == q {
+                if self.i + 1 == s.len() {
+                    out.remove(0);
+                    self.i += 1;
+                    break;
+                }
+                quoted = false;
+            }
+            out.push(c);
+            self.i += 1;
+        }
+        Some(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+/// `-[DLWHTTPRewriteManager parseHeaderRewriteWithString:]` — one line:
+/// `[http-request|http-response] <pattern> header-<behavior> …`. An
+/// untyped line is a request rule; the `-jq` types (3/4) never parse.
+fn parse_header_rewrite_line(line: &str) -> Option<(String, RewriteAction)> {
+    let mut t = RewriteTok::new(line);
+    let first = t.next()?;
+    let (response, pattern) = match first.as_str() {
+        "http-request" => (false, t.next()?),
+        "http-response" => (true, t.next()?),
+        "http-request-jq" | "http-response-jq" => return None,
+        _ => (false, first),
+    };
+    let behavior = match t.next()?.as_str() {
+        "header-add" => 1,
+        "header-del" => 2,
+        "header-replace" => 3,
+        "header-replace-regex" => 4,
+        _ => return None,
+    };
+    Some((
+        pattern,
+        match behavior {
+            // `name value` — value is `lastToken` (the rest of the line).
+            1 | 3 => {
+                let name = t.next()?;
+                let value = t.last()?;
+                RewriteAction::Header {
+                    response,
+                    behavior,
+                    name,
+                    value,
+                    replace: None,
+                }
+            }
+            // `name` — `lastToken`; the pipe-separated `names` derive at use.
+            2 => RewriteAction::Header {
+                response,
+                behavior,
+                name: t.last()?,
+                value: String::new(),
+                replace: None,
+            },
+            // `name regex value` — `regularExpressionWithPattern:options:1`
+            // (caseless match).
+            _ => {
+                let name = t.next()?;
+                let pat = t.next()?;
+                let value = t.last()?;
+                let replace = regex::RegexBuilder::new(&pat)
+                    .case_insensitive(true)
+                    .build()
+                    .ok()?;
+                RewriteAction::Header {
+                    response,
+                    behavior,
+                    name,
+                    value,
+                    replace: Some(replace),
+                }
+            }
+        },
+    ))
+}
+
+/// `parseBodyWithString:` — `[type] <pattern> <body-pattern>`; unlike the
+/// header grammar the type token is REQUIRED (`(v5-1) <= 3`).
+fn parse_body_rewrite_line(line: &str) -> Option<(String, RewriteAction)> {
+    let mut t = RewriteTok::new(line);
+    let response = match t.next()?.as_str() {
+        "http-request" | "http-request-jq" => false,
+        "http-response" | "http-response-jq" => true,
+        _ => return None,
+    };
+    let pattern = t.next()?;
+    let body = t.last()?;
+    Some((
+        pattern,
+        RewriteAction::Body {
+            response,
+            _pattern: body,
+        },
+    ))
+}
+
+/// `parseMapLocalWithString:` — `<pattern> key=value …` where the value may
+/// be quoted (`mapLocalDictionary` pairs `nextKey`/`nextToken`, each
+/// `dlw_trim`'d).
+fn parse_map_local_line(line: &str) -> Option<(String, RewriteAction)> {
+    let mut t = RewriteTok::new(line);
+    let pattern = t.next()?;
+    let mut local = MapLocal {
+        status: 200,
+        headers: Vec::new(),
+        data_type: 3,
+        file: None,
+        mime: None,
+        data: Vec::new(),
+    };
+    // `mapLocalDictionary` — `nextKey`/`nextToken` pairs, each `dlw_trim`'d;
+    // a key with no value token breaks the loop (the pair is dropped).
+    while let Some(key) = t.next_key() {
+        let Some(value) = t.next() else { break };
+        let key = key.trim().to_string();
+        let value = value.trim().to_string();
+        match key.as_str() {
+            // `status-code` — an int under 100 stores 200.
+            "status-code" => {
+                let v: i64 = value.parse().unwrap_or(0);
+                local.status = if v >= 100 { v as u16 } else { 200 };
+            }
+            "data-type" => match value.as_str() {
+                "file" => local.data_type = 0,
+                "base64" => local.data_type = 2,
+                "tiny-gif" => local.data_type = 1,
+                "video" => local.data_type = 4,
+                _ => local.data_type = 3,
+            },
+            "data" => {
+                local.file = Some(value.clone());
+                local.data = value.into_bytes();
+            }
+            // `header` — `k: v|k: v` pairs split on the first `:`.
+            "header" => {
+                for pair in value.split('|') {
+                    if let Some((k, v)) = pair.split_once(':') {
+                        local
+                            .headers
+                            .push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // `setValuesForKeysWithDictionary:` resolves `data` by type: file keeps
+    // the name + derives the mime from its extension, base64 decodes, the
+    // canned types ignore `data`, anything else is the string's utf8.
+    match local.data_type {
+        0 => {
+            let name = local.file.take().unwrap_or_default();
+            local.mime = mime_for_extension(name.rsplit('.').next().filter(|e| *e != name));
+            local.file = (!name.is_empty()).then_some(name);
+        }
+        1 => local.data = TINY_GIF.to_vec(),
+        2 => {
+            let b64 = String::from_utf8_lossy(&local.data).into_owned();
+            local.data = crate::chain_proxy::base64::decode(&b64).unwrap_or_default();
+        }
+        4 => {
+            local.data = crate::chain_proxy::base64::decode(CANNED_MP4_B64).unwrap_or_default();
+        }
+        _ => {}
+    }
+    Some((pattern, RewriteAction::Mock(local)))
+}
+
+/// `UTTypeCopyPreferredTagWithClass(kUTTagClassMIMEType)` — the small
+/// extension→mime table `mimeTypeForFileExtension:` effectively resolves.
+fn mime_for_extension(ext: Option<&str>) -> Option<String> {
+    let e = ext?.to_ascii_lowercase();
+    Some(
+        match e.as_str() {
+            "txt" | "text" | "log" => "text/plain",
+            "htm" | "html" => "text/html",
+            "css" => "text/css",
+            "js" => "application/javascript",
+            "json" => "application/json",
+            "xml" => "application/xml",
+            "gif" => "image/gif",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "svg" => "image/svg+xml",
+            "webp" => "image/webp",
+            "ico" => "image/x-icon",
+            "mp4" | "m4v" => "video/mp4",
+            "mp3" => "audio/mpeg",
+            "wav" => "audio/wav",
+            "pdf" => "application/pdf",
+            "zip" => "application/zip",
+            "wasm" => "application/wasm",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
 // -- logical rules -----------------------------------------------------------
 
 /// `DLWLogicalRuleMeta` — the fields a logical rule reads. `dest_ip` is nil
@@ -2578,6 +3138,13 @@ pub struct Rules {
     user_agents: Vec<(String, Entry)>,
     /// `urlRewrites` — the `[URL Rewrite]` section compiled to `DLWRegexRule`s.
     url_rewrites: Vec<RegexRule>,
+    /// `httpRewriteManager._parsedRules` — `[Header Rewrite]` /
+    /// `[Body Rewrite]` / `[Map Local]` actions merged by pattern
+    /// (`_ruleMap`); `lookupWithUrlString:` collects every match.
+    pub http_rewrites: Vec<HttpRewrite>,
+    /// `_ruleMap` — pattern → index into `http_rewrites` so the same
+    /// pattern across sections merges its actions.
+    rewrite_map: HashMap<String, usize>,
     /// `rewriteEnable` — `[General] rewrite-enable`, default true.
     rewrite_enable: bool,
     /// `alwaysRejectUrlRewrite` — `[General] always-reject-url-rewrite`,
@@ -2881,6 +3448,56 @@ impl Rules {
             0 => Some(rec.ip_with_type(1).unwrap_or_else(|| rec.query_value())),
             _ => None,
         }
+    }
+
+    /// `-[DLWHTTPRewriteManager addAction:]` — merge by pattern
+    /// (`_ruleMap`); the rule itself compiles with NSRegularExpression
+    /// options 1 (caseless). A bad pattern logs and drops the line —
+    /// `parseHTTPRewrites`' block keeps going on nil.
+    fn add_http_rewrite(&mut self, pattern: &str, action: RewriteAction) -> Result<(), String> {
+        match self.rewrite_map.get(pattern) {
+            Some(&i) => self.http_rewrites[i].actions.push(action),
+            None => {
+                let re = regex::RegexBuilder::new(pattern)
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|e| format!("http rewrite pattern {pattern:?}: {e}"))?;
+                self.rewrite_map
+                    .insert(pattern.to_string(), self.http_rewrites.len());
+                self.http_rewrites.push(HttpRewrite {
+                    re,
+                    actions: vec![action],
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `lookupWithUrlString:` — every rule whose pattern matches, in
+    /// insertion order (`parsedRules` enumerates in `addRule:` order).
+    pub fn rewrite_rules_matching<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> impl Iterator<Item = &'a HttpRewrite> + 'a {
+        self.http_reviews_iter(url)
+    }
+
+    /// `scriptRequestWithBlock:`'s request gate for one url —
+    /// `isRequestScriptEnabled` without the script leg: any matched rule
+    /// that is request-enabled (header/mock/body action). Body-required
+    /// means the original buffers the whole request first.
+    pub fn rewrite_request_gate(&self, url: &str) -> (bool, bool) {
+        let mut enabled = false;
+        let mut body = false;
+        for r in self.http_reviews_iter(url) {
+            enabled |= r.request_enabled();
+            body |= r.request_body_required();
+        }
+        (enabled, body)
+    }
+
+    fn http_reviews_iter<'a>(&'a self, url: &'a str) -> impl Iterator<Item = &'a HttpRewrite> + 'a {
+        self.http_rewrites.iter().filter(move |r| r.matches(url))
     }
 
     /// `setupMmdb`/`mmdbWithName:` — the two databases are looked up by their
@@ -3543,6 +4160,8 @@ impl Default for Rules {
             final_value: DEFAULT_FINAL | (0x20 << 8) | 0xFFFF_0000,
             user_agents: Vec::new(),
             url_rewrites: Vec::new(),
+            http_rewrites: Vec::new(),
+            rewrite_map: HashMap::new(),
             rewrite_enable: true,
             always_reject_url_rewrite: false,
             routing_type: 0,
@@ -3744,6 +4363,16 @@ enum Section {
     /// `[Proxy Group]` — `name = type, items…, k=v…` lines feeding
     /// `policyGroups`.
     ProxyGroup,
+    /// `[Header Rewrite]` — `[type] pattern header-*` lines feeding
+    /// `header-rewrites` (`parseHeaderRewriteWithString:`).
+    HeaderRewrite,
+    /// `[Body Rewrite]` — `type pattern body-pattern` lines feeding
+    /// `body-rewrites` (`parseBodyRewriteWithString:` — the type token is
+    /// required here, unlike the header grammar's request default).
+    BodyRewrite,
+    /// `[Map Local]` — `pattern k=v …` lines feeding `map-locals`
+    /// (`parseMapLocalWithString:`).
+    MapLocal,
     Other,
 }
 
@@ -3767,6 +4396,9 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                 "url rewrite" => Section::UrlRewrite,
                 "host" => Section::Host,
                 "proxy group" => Section::ProxyGroup,
+                "header rewrite" => Section::HeaderRewrite,
+                "body rewrite" => Section::BodyRewrite,
+                "map local" => Section::MapLocal,
                 _ => Section::Other,
             };
             continue;
@@ -3820,6 +4452,24 @@ fn load_into(rules: &mut Rules, text: &str, sets: &HashMap<String, String>) -> R
                     }
                     rules.policy_groups.insert(group.name.clone(), group);
                 }
+            }
+            continue;
+        }
+        // `parseHTTPRewrites` — the three section parsers each produce a
+        // (pattern, action) pair that `addAction:` merges by pattern.
+        if section == Section::HeaderRewrite
+            || section == Section::BodyRewrite
+            || section == Section::MapLocal
+        {
+            let parsed = match section {
+                Section::HeaderRewrite => parse_header_rewrite_line(line),
+                Section::BodyRewrite => parse_body_rewrite_line(line),
+                _ => parse_map_local_line(line),
+            };
+            if let Some((pattern, action)) = parsed {
+                rules
+                    .add_http_rewrite(&pattern, action)
+                    .map_err(|e| format!("line {}: {e}", lineno + 1))?;
             }
             continue;
         }
@@ -6013,5 +6663,212 @@ mod tests {
         assert!(outer.server.is_none());
         // The settled inner reports vpn through the wrapper's accessor.
         assert!(outer.is_vpn());
+    }
+
+    // -- http rewrite parsing (`parseHTTPRewrites`) ----------------------
+
+    /// `[Header Rewrite]` and `[Map Local]` lines sharing one pattern land
+    /// on the same `DLWHTTPRewriteRule` (`_ruleMap` dedupes by pattern).
+    #[test]
+    fn rewrite_sections_merge_actions_by_pattern() {
+        let rules = load(
+            "[Header Rewrite]\n\
+             ^x\\.test header-add X-A one\n\
+             [Map Local]\n\
+             ^x\\.test status-code=404 data=hi\n",
+        )
+        .unwrap();
+        let rules: Vec<_> = rules.rewrite_rules_matching("x.test").collect();
+        assert_eq!(rules.len(), 1, "same pattern = one rule");
+        assert_eq!(rules[0].actions.len(), 2);
+    }
+
+    /// `-[DLWHTTPRewriteRule match:]` is `rangeOfFirstMatchInString` —
+    /// unanchored and caseless (NSRegularExpression options 1).
+    #[test]
+    fn rewrite_match_is_caseless_and_unanchored() {
+        let rules = load("[Header Rewrite]\nexample\\.com header-add X-A b\n").unwrap();
+        assert!(rules
+            .rewrite_rules_matching("HTTP://EXAMPLE.COM/x")
+            .next()
+            .is_some());
+        assert!(rules
+            .rewrite_rules_matching("http://a/b.example.com/c")
+            .next()
+            .is_some());
+        assert!(rules
+            .rewrite_rules_matching("http://other.test/")
+            .next()
+            .is_none());
+    }
+
+    /// The `-jq` types never survive `parseHeaderRewriteWithString:` —
+    /// `(v5-1) <= 3` bounds the accepted type index.
+    #[test]
+    fn jq_rewrite_types_do_not_parse() {
+        let rules = load(
+            "[Header Rewrite]\n\
+             http-request-jq x\\.test header-add A b\n\
+             http-response x\\.test header-add R b\n",
+        )
+        .unwrap();
+        let rules: Vec<_> = rules.rewrite_rules_matching("x.test").collect();
+        assert_eq!(rules.len(), 1);
+        assert!(
+            matches!(
+                rules[0].actions[0],
+                RewriteAction::Header { response: true, .. }
+            ),
+            "only the http-response line survived"
+        );
+    }
+
+    /// The tokenizer's quoting: a double-quoted value keeps its inner
+    /// whitespace; `\'`/`\"` escapes pass through.
+    #[test]
+    fn rewrite_tokens_support_quoting() {
+        let rules = load("[Header Rewrite]\nx\\.test header-add X-A \"v with spaces\"\n").unwrap();
+        let rule = rules.rewrite_rules_matching("x.test").next().unwrap();
+        match &rule.actions[0] {
+            RewriteAction::Header { name, value, .. } => {
+                assert_eq!(name, "X-A");
+                assert_eq!(value, "v with spaces");
+            }
+            _ => panic!("header action"),
+        }
+    }
+
+    /// `isRequestEnabled`/`isRequestBodyRequired` — the request gate counts
+    /// request-side actions of any type; a response-only rule keeps it shut.
+    #[test]
+    fn rewrite_request_gate_counts_only_request_actions() {
+        let rules = load(
+            "[Header Rewrite]\n\
+             http-request a\\.test header-add X b\n\
+             http-response b\\.test header-add X b\n\
+             [Body Rewrite]\n\
+             http-request c\\.test body-regex\n\
+             http-response d\\.test body-regex\n\
+             [Map Local]\n\
+             e\\.test data=hi\n",
+        )
+        .unwrap();
+        assert_eq!(rules.rewrite_request_gate("http://a.test/"), (true, false));
+        assert_eq!(rules.rewrite_request_gate("http://b.test/"), (false, false));
+        assert_eq!(rules.rewrite_request_gate("http://c.test/"), (true, true));
+        assert_eq!(rules.rewrite_request_gate("http://d.test/"), (false, false));
+        // A map-local action counts as request-enabled on its own.
+        assert_eq!(rules.rewrite_request_gate("http://e.test/"), (true, false));
+    }
+
+    /// `parseMapLocalWithString:` — `status-code` under 100 stores 200,
+    /// `header` splits on `|` into `k:v` pairs, `data-type` selects the
+    /// body's decoder.
+    #[test]
+    fn map_local_fields_decode() {
+        let rules = load(
+            "[Map Local]\n\
+             m\\.test status-code=404 header=X-A:b|X-C:d data-type=text data=hello\n\
+             low\\.test status-code=42 data=x\n",
+        )
+        .unwrap();
+        let m = rules
+            .rewrite_rules_matching("m.test")
+            .next()
+            .and_then(|r| {
+                r.actions.iter().find_map(|a| match a {
+                    RewriteAction::Mock(m) => Some(m),
+                    _ => None,
+                })
+            })
+            .unwrap();
+        assert_eq!(m.status, 404);
+        assert_eq!(
+            m.headers,
+            vec![
+                ("X-A".to_string(), "b".to_string()),
+                ("X-C".to_string(), "d".to_string())
+            ]
+        );
+        assert_eq!(m.body(), b"hello");
+        assert_eq!(m.content_type(), "text/plain");
+        let low = rules
+            .rewrite_rules_matching("low.test")
+            .next()
+            .and_then(|r| {
+                r.actions.iter().find_map(|a| match a {
+                    RewriteAction::Mock(m) => Some(m),
+                    _ => None,
+                })
+            })
+            .unwrap();
+        assert_eq!(low.status, 200, "an int under 100 stores 200");
+    }
+
+    /// `data-type=tiny-gif` serves the binary's 43-byte canned GIF;
+    /// `data-type=base64` decodes the `data` value.
+    #[test]
+    fn map_local_canned_bodies() {
+        let rules = load(
+            "[Map Local]\n\
+             g\\.test data-type=tiny-gif\n\
+             v\\.test data-type=video\n\
+             b\\.test data-type=base64 data=aGk=\n",
+        )
+        .unwrap();
+        let pick = |u: &str| {
+            rules
+                .rewrite_rules_matching(u)
+                .next()
+                .and_then(|r| {
+                    r.actions.iter().find_map(|a| match a {
+                        RewriteAction::Mock(m) => Some(m.body()),
+                        _ => None,
+                    })
+                })
+                .unwrap()
+        };
+        let gif = pick("g.test");
+        assert_eq!(gif.len(), 43);
+        assert_eq!(&gif[..6], b"GIF89a");
+        assert_eq!(pick("v.test").len(), 665, "the canned mp4");
+        assert_eq!(pick("b.test"), b"hi");
+    }
+
+    /// `executeMockAction:` — the status line is `http/1.1` lowercase, the
+    /// `header` dict precedes an always-corrected `Content-Length`, and a
+    /// `Content-Type` is appended when the dict lacks one.
+    #[test]
+    fn map_local_response_bytes_layout() {
+        let rules = load(
+            "[Map Local]\n\
+             a\\.test status-code=404 header=X-A:b data=nine-nine\n\
+             b\\.test header=Content-Type:application/json data={}\n",
+        )
+        .unwrap();
+        let resp = |u: &str| {
+            rules
+                .rewrite_rules_matching(u)
+                .next()
+                .and_then(|r| {
+                    r.actions.iter().find_map(|a| match a {
+                        RewriteAction::Mock(m) => Some(m.response_bytes()),
+                        _ => None,
+                    })
+                })
+                .unwrap()
+        };
+        let a = String::from_utf8_lossy(&resp("a.test")).into_owned();
+        assert!(a.starts_with("http/1.1 404 Not Found\r\n"), "{a}");
+        assert!(a.contains("X-A: b\r\n"));
+        assert!(a.contains("Content-Length: 9\r\n"), "real body length");
+        assert!(
+            a.contains("Content-Type: text/plain\r\n"),
+            "synthesized type"
+        );
+        assert!(a.ends_with("\r\n\r\nnine-nine"));
+        let b = String::from_utf8_lossy(&resp("b.test")).into_owned();
+        assert_eq!(b.matches("Content-Type").count(), 1, "dict type wins");
+        assert!(b.contains("Content-Type: application/json\r\n"));
     }
 }

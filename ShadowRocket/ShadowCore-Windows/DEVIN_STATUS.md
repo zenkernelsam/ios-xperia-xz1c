@@ -2441,3 +2441,43 @@ stream host before `lookupHost:` runs).
 Test `a_direct_dial_maps_the_host_through_the_host_table` records the
 dial as `10.0.0.9:443` for a `probe.test` CONNECT.
 `cargo test inbound::` — 45 pass / 0 fail.
+
+## A125 — `DLWHTTPRewriteManager`: declarative `[Header Rewrite]`/`[Body Rewrite]`/`[Map Local]`
+
+`parseHTTPRewrites` feeds the manager from the `header-rewrites` /
+`body-rewrites` / `map-locals` store keys (config sections of the same
+names). Rules merge by pattern (`_ruleMap`), compile caseless
+(NSRegularExpression options 1), and `lookupWithUrlString:` collects
+EVERY matching rule (`rangeOfFirstMatchInString`, unanchored).
+- `DLWRewriteRuleParser` tokenizer ported bit-faithful: `nextToken`/
+  `nextKey` (`foundEqal` makes `=` the end char and consumes it),
+  `processQuotedTokenWithQuoteChar:` keeps the quotes unless the close
+  quote is terminal (post-quote mode consumes the next end char),
+  `lastToken` strips only a terminal closing quote and `\` escapes only
+  the active quote char. `mapLocalDictionary` pairs are `dlw_trim`'d
+  nextKey/nextToken and a missing value drops the pair.
+- Grammar: `[type] pattern header-<add|del|replace|replace-regex>`,
+  `[type] pattern body-regex`, `pattern k=v…` — the `-jq` types never
+  survive (`(v5-1) <= 3`). `header-del` splits names on `|`;
+  `header-replace` needs the field; `header-replace-regex` runs the
+  value through a caseless NSRegularExpression.
+- `DLWMapLocalAction`: `status-code` <100 → 200; `header` splits `|`
+  pairs on `:`; `data-type` file(0)/tiny-gif(1)/base64(2)/text(3)/
+  video(4); file rows resolve `MapLocal/<name>` lazily with the
+  extension→mime table; tiny-gif = the binary's 43-byte GIF89a, video =
+  the extracted 665-byte isom mp4. `executeMockAction:` serializes
+  `http/1.1 <status> <reason>` (lowercase literal) + dict headers +
+  always-corrected Content-Length + synthesized Content-Type.
+- Inbound integration (`scriptRequestWithBlock:`): a forwarded request
+  (`Reply::HttpForward`) whose url — the rewritten url when a url-rule
+  re-pointed it — matches runs request-side header actions on the
+  pending head, and a map-local action answers the client and skips the
+  dial (`sendHTTPRewriteMock`), draining the declared Content-Length.
+  `isRequestEnabled` counts any request-side action incl. mocks;
+  `isRequestBodyRequired` (request body action) is exposed via
+  `rewrite_request_gate` but the buffered-message transform itself is
+  parked with the MITM pipeline — response-side actions likewise.
+Tests: 7 new rules parse/layout cases + `header_rewrites_edit_the_
+forwarded_head`, `header_replace_variants`, `a_map_local_mock_answers_
+without_dialing`, `a_map_local_tiny_gif_serves_the_canned_body`.
+`cargo test inbound::` 49/49, `cargo test rules::` 85/85.
